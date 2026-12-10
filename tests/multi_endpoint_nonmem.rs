@@ -64,7 +64,7 @@
 //! N*log(2π) constant, matching ferx's convention) = -60.0971.
 
 use ferx_core::parser::model_parser::{parse_model_file, parse_model_string};
-use ferx_core::{fit, read_nonmem_csv, EstimationMethod, FitOptions, GradientMethod};
+use ferx_core::{fit, read_nonmem_csv, EstimationMethod, FitOptions};
 use std::path::Path;
 
 // ── NONMEM 7.5.1 FOCEI reference (MINIMIZATION SUCCESSFUL) ──
@@ -85,10 +85,7 @@ fn population() -> ferx_core::types::Population {
 /// once. The OFV must match NONMEM's to within cross-engine FOCEI tolerance —
 /// validating the per-CMT likelihood independent of either optimizer.
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn objective_matches_nonmem_at_reference_params() {
     // Same structural model as examples/pkpd_nonmem.ferx, parameters FIXed at
     // NONMEM's MLE (sigmas on the SD scale that ferx reports).
@@ -130,7 +127,6 @@ fn objective_matches_nonmem_at_reference_params() {
 
     let mut opts = FitOptions::default();
     opts.method = EstimationMethod::FoceI;
-    opts.gradient_method = GradientMethod::Fd;
     opts.run_covariance_step = false;
     opts.verbose = false;
 
@@ -151,10 +147,7 @@ fn objective_matches_nonmem_at_reference_params() {
 /// SDs, and the ETA_CL variance (OMEGA) close to NONMEM. The OMEGA check is the
 /// acceptance criterion for issue #99 (see the module note).
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn fit_recovers_theta_and_per_cmt_sigma() {
     let model =
         parse_model_file(Path::new("examples/pkpd_nonmem.ferx")).expect("example must parse");
@@ -162,45 +155,24 @@ fn fit_recovers_theta_and_per_cmt_sigma() {
 
     let mut opts = FitOptions::default();
     opts.method = EstimationMethod::FoceI;
-    opts.gradient_method = GradientMethod::Fd;
     opts.run_covariance_step = false;
     opts.verbose = false;
 
     let r = fit(&model, &pop, &model.default_params, &opts).expect("fit must converge");
 
-    let theta: std::collections::HashMap<&str, f64> = r
-        .theta_names
-        .iter()
-        .map(|s| s.as_str())
-        .zip(r.theta.iter().copied())
-        .collect();
+    let theta: std::collections::HashMap<&str, f64> =
+        r.theta_names.iter().map(|s| s.as_str()).zip(r.theta.iter().copied()).collect();
     let rel = |got: f64, want: f64| (got - want).abs() / want.abs();
 
     // Fixed effects: within 5% of NONMEM.
-    assert!(
-        rel(theta["TVCL"], NM_TVCL) < 0.05,
-        "TVCL {:?}",
-        theta.get("TVCL")
-    );
-    assert!(
-        rel(theta["TVV"], NM_TVV) < 0.05,
-        "TVV {:?}",
-        theta.get("TVV")
-    );
-    assert!(
-        rel(theta["TVKE0"], NM_TVKE0) < 0.05,
-        "TVKE0 {:?}",
-        theta.get("TVKE0")
-    );
+    assert!(rel(theta["TVCL"], NM_TVCL) < 0.05, "TVCL {:?}", theta.get("TVCL"));
+    assert!(rel(theta["TVV"], NM_TVV) < 0.05, "TVV {:?}", theta.get("TVV"));
+    assert!(rel(theta["TVKE0"], NM_TVKE0) < 0.05, "TVKE0 {:?}", theta.get("TVKE0"));
 
     // Per-CMT residual SDs: within 12% of NONMEM (the crux of the per-CMT
     // feature — proportional on CMT=1, additive on CMT=2).
     let sd = |name: &str| -> f64 {
-        let i = r
-            .sigma_names
-            .iter()
-            .position(|s| s == name)
-            .expect("sigma present");
+        let i = r.sigma_names.iter().position(|s| s == name).expect("sigma present");
         r.sigma[i]
     };
     assert!(

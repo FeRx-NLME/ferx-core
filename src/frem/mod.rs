@@ -11,11 +11,14 @@
 //! 2. [`transform_dataset_for_frem`] — augment dataset with covariate pseudo-observations
 //! 3. [`generate_frem_model`] — write a new `.ferx` model file with extended parameters
 //! 4. Fit the resulting FREM model normally
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
+use crate::columns::{ambiguous_column_message, case_twin, column_match, ColumnMatch};
 use crate::types::{CompiledModel, Population, RateMode};
 use nalgebra::DMatrix;
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Prior-fit parameter values used to seed a generated FREM model's initial
@@ -123,33 +126,48 @@ fn reject_non_gaussian_endpoints(base_model: &CompiledModel) -> Result<(), Strin
 }
 
 pub fn transform_dataset_for_frem(
-    population: &Population,
-    base_model: &CompiledModel,
-    covariates: &[String],
-    categorical_covariates: &[String],
-    missing_value: Option<f64>,
+    population: &Population, base_model: &CompiledModel, covariates: &[String],
+    categorical_covariates: &[String], missing_value: Option<f64>,
 ) -> Result<(String, FremDataInfo), String> {
     let missing_val = missing_value.unwrap_or(-99.0);
     reject_non_gaussian_endpoints(base_model)?;
-    // Validate covariates exist in the dataset.
+    // Two requested names that differ only in case would generate the same `TV_*`
+    // and `ETA_*_FREM` names, or resolve to one column read twice; refuse them as
+    // written, before resolution can merge them (#3533).
+    reject_covariate_case_twins(covariates)?;
+    // Resolve each covariate to the data header it reads, and read its values under
+    // that header everywhere below (#3533): a case-insensitive existence check over an
+    // exact read let `WT` over a column `wt` pass, then read every value as missing.
+    let mut resolved = Vec::with_capacity(covariates.len());
     for cov in covariates {
-        let found = population
-            .covariate_names
-            .iter()
-            .any(|n| n.eq_ignore_ascii_case(cov));
-        if !found {
-            return Err(format!(
+        resolved.push(frem_data_column(population, cov)?.ok_or_else(|| {
+            format!(
                 "FREM covariate '{}' not found in dataset (available: {:?})",
                 cov, population.covariate_names
-            ));
-        }
+            )
+        })?);
     }
+    let covariates = &resolved[..];
+    // A categorical resolves by the same rule, so `race` over a column `RACE` is
+    // expanded into indicators. One that reads no column is refused: kept as written,
+    // it would find no levels and leave its covariate modelled as continuous.
+    let categorical_covariates = categorical_covariates
+        .iter()
+        .map(|c| {
+            frem_data_column(population, c)?.ok_or_else(|| {
+                format!(
+                    "FREM categorical covariate '{}' not found in dataset (available: {:?})",
+                    c, population.covariate_names
+                )
+            })
+        })
+        .collect::<Result<Vec<String>, String>>()?;
 
     // ── Categorical expansion ──────────────────────────────────────
     // For each categorical covariate with K > 2 levels, expand into K-1
     // indicator variables. Binary (K=2) categoricals are kept as-is.
     let mut expansions: HashMap<String, CategoricalExpansion> = HashMap::new();
-    for cat_name in categorical_covariates {
+    for cat_name in &categorical_covariates {
         // Collect unique levels across all subjects, excluding missing values.
         let mut level_counts: HashMap<i64, usize> = HashMap::new();
         for subj in &population.subjects {
@@ -165,24 +183,15 @@ pub fn transform_dataset_for_frem(
         }
 
         // Reference level = most frequent.
-        let reference = *level_counts
-            .iter()
-            .max_by_key(|(_, &count)| count)
-            .unwrap()
-            .0;
+        let reference = *level_counts.iter().max_by_key(|(_, &count)| count).unwrap().0;
 
         // Non-reference levels, sorted ascending.
-        let mut other_levels: Vec<i64> = level_counts
-            .keys()
-            .copied()
-            .filter(|&l| l != reference)
-            .collect();
+        let mut other_levels: Vec<i64> =
+            level_counts.keys().copied().filter(|&l| l != reference).collect();
         other_levels.sort();
 
-        let indicator_names: Vec<String> = other_levels
-            .iter()
-            .map(|l| format!("{}_{}", cat_name, l))
-            .collect();
+        let indicator_names: Vec<String> =
+            other_levels.iter().map(|l| format!("{}_{}", cat_name, l)).collect();
         let indicator_levels: Vec<f64> = other_levels.iter().map(|&l| l as f64).collect();
 
         expansions.insert(
@@ -219,11 +228,7 @@ pub fn transform_dataset_for_frem(
                     return None;
                 }
                 let level = exp.indicator_levels[pos];
-                return Some(if (*original_val - level).abs() < 0.5 {
-                    1.0
-                } else {
-                    0.0
-                });
+                return Some(if (*original_val - level).abs() < 0.5 { 1.0 } else { 0.0 });
             }
         }
         // Not an indicator — look up the original covariate.
@@ -360,16 +365,8 @@ pub fn transform_dataset_for_frem(
                     RateMode::Fixed => format!("{}", dose.rate),
                 },
                 "1".to_string(), // MDV
-                if dose.ii > 0.0 {
-                    format!("{}", dose.ii)
-                } else {
-                    "0".to_string()
-                }, // II
-                if dose.ss {
-                    "1".to_string()
-                } else {
-                    "0".to_string()
-                }, // SS
+                if dose.ii > 0.0 { format!("{}", dose.ii) } else { "0".to_string() }, // II
+                if dose.ss { "1".to_string() } else { "0".to_string() }, // SS
                 "0".to_string(), // CENS
                 "0".to_string(), // FREMTYPE
             ];
@@ -404,11 +401,8 @@ pub fn transform_dataset_for_frem(
         }
 
         // Original PK observation rows.
-        for (j, (&time, &dv)) in subject
-            .obs_times
-            .iter()
-            .zip(subject.observations.iter())
-            .enumerate()
+        for (j, (&time, &dv)) in
+            subject.obs_times.iter().zip(subject.observations.iter()).enumerate()
         {
             let cmt = subject.obs_cmts.get(j).copied().unwrap_or(1);
             let cens_flag = subject.cens.get(j).copied().unwrap_or(0);
@@ -433,9 +427,7 @@ pub fn transform_dataset_for_frem(
         // Sort by (time, evid_priority) to ensure chronological order.
         // Within the same time: doses first, then pseudo-obs, then PK obs.
         records.sort_by(|a, b| {
-            a.0.partial_cmp(&b.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.1.cmp(&b.1))
+            a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1))
         });
 
         for (_, _, row_str) in &records {
@@ -455,6 +447,59 @@ pub fn transform_dataset_for_frem(
     Ok((csv, info))
 }
 
+/// The data header `cov` reads by the column name rule (`columns::column_match`), or
+/// `None` when no header does. Two headers that `cov` matches only by case, none
+/// spelt as written, are refused with `E_FREM_AMBIGUOUS_COLUMN` (#3533).
+fn frem_data_column(population: &Population, cov: &str) -> Result<Option<String>, String> {
+    match column_match(population.covariate_names.iter().map(|n| (n.as_str(), n)), cov) {
+        ColumnMatch::One(n) => Ok(Some(n.clone())),
+        ColumnMatch::None => Ok(None),
+        ColumnMatch::Ambiguous(names) => Err(format!(
+            "E_FREM_AMBIGUOUS_COLUMN: {}.",
+            ambiguous_column_message(&format!("FREM covariate `{cov}`"), "data columns", &names)
+        )),
+    }
+}
+
+/// Refuse a `fit_init` whose θ names, or whose η names, hold two that differ only in
+/// case (#3533). The warm start matches names case-insensitively, so the second would
+/// get the first one's value. The parser refuses such a model, but a hand-built
+/// [`FremFitInit`] never passes through it. Called by both public entry points.
+fn reject_fit_init_case_twins(fit_init: Option<&FremFitInit>) -> Result<(), String> {
+    let Some(fi) = fit_init else { return Ok(()) };
+    let theta: Vec<&str> = fi.theta.iter().map(|(n, _)| n.as_str()).collect();
+    let eta: Vec<&str> = fi.eta_names.iter().map(String::as_str).collect();
+    for (kind, names) in [("theta", theta), ("eta", eta)] {
+        if let Some((i, j)) = case_twin(&names) {
+            return Err(format!(
+                "E_FREM_CASE_TWINS: the supplied `fit` names {kind} `{}` and {kind} `{}`, \
+                 which differ only in case. The warm start matches names case-insensitively, \
+                 so both would get one value. Rename one.",
+                names[i], names[j]
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse covariates whose upper-case names collide (`WT` with `wt`, #3533): each
+/// becomes `TV_<UPPER>` and `ETA_<UPPER>_FREM`, so the generated model would declare
+/// one θ and one η twice.
+fn reject_covariate_case_twins(covariate_names: &[String]) -> Result<(), String> {
+    let upper: Vec<String> = covariate_names.iter().map(|n| n.to_uppercase()).collect();
+    for (i, u) in upper.iter().enumerate() {
+        if let Some(j) = upper[i + 1..].iter().position(|v| v == u) {
+            return Err(format!(
+                "E_FREM_CASE_TWINS: FREM covariates `{}` and `{}` would both generate \
+                 `TV_{u}` and `ETA_{u}_FREM`. Select one of them.",
+                covariate_names[i],
+                covariate_names[i + 1 + j]
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Generate a FREM `.ferx` model file from a base model and FREM metadata.
 ///
 /// The generated model extends the base with:
@@ -465,12 +510,11 @@ pub fn transform_dataset_for_frem(
 /// - Individual parameters for covariates: `COV_X = TV_X + ETA_X_FREM`
 /// - FREM fit options mapping FREMTYPE → (theta, eta) predictions
 pub fn generate_frem_model(
-    base_model_text: &str,
-    base_model: &CompiledModel,
-    frem_info: &FremDataInfo,
-    output_data_path: &Path,
-    fit_init: Option<&FremFitInit>,
+    base_model_text: &str, base_model: &CompiledModel, frem_info: &FremDataInfo,
+    output_data_path: &Path, fit_init: Option<&FremFitInit>,
 ) -> Result<String, String> {
+    reject_fit_init_case_twins(fit_init)?;
+    reject_covariate_case_twins(&frem_info.covariate_names)?;
     // Parse the base model text to extract blocks.
     let blocks = parse_blocks(base_model_text)?;
 
@@ -488,10 +532,14 @@ pub fn generate_frem_model(
         Regex::new(r"(?i)^\s*theta\s+(\w+)\s*\(\s*([0-9eE.+-]+)").unwrap()
     });
     let theta_init_re = &*THETA_INIT_RE;
+    let mut declared_thetas = HashSet::new();
     if let Some(params_lines) = blocks.get("parameters") {
         for line in params_lines {
             let trimmed = line.trim();
             if trimmed.starts_with("theta ") {
+                if let Some(m) = theta_init_re.captures(trimmed) {
+                    declared_thetas.insert(m[1].to_ascii_uppercase());
+                }
                 let out = match fit_init {
                     Some(fi) => override_theta_init(trimmed, fi, &theta_init_re),
                     None => trimmed.to_string(),
@@ -501,14 +549,41 @@ pub fn generate_frem_model(
         }
     }
 
+    // An auto-declared shape θ (`ETA_CL ~ boxcox()`, #1716) has no `theta` line to
+    // override: under `fit_init`, name it on its `[eta_shape]` line and declare it at the
+    // fit's value, as every other θ is warm-started.
+    let mut eta_shape_lines = blocks.get("eta_shape").cloned().unwrap_or_default();
+    let init_of = |n: &str| {
+        let fi = fit_init?;
+        let (_, v) = fi.theta.iter().find(|(m, _)| m.eq_ignore_ascii_case(n))?;
+        v.is_finite().then(|| v.to_string())
+    };
+    for line in &mut eta_shape_lines {
+        if let Some((named, decl)) = crate::parser::eta_shape::pin_auto_theta(line, init_of) {
+            *line = named;
+            model.push_str(&format!("  {decl}\n"));
+        }
+    }
+
+    // `density t()` and other auto-shapes are named during parsing. The emitted
+    // copula uses those names, so give each missing declaration its compiled bounds.
+    let params = &base_model.default_params;
+    for &k in base_model.eta_densities.iter().flat_map(|d| d.shape_thetas()) {
+        let name = &base_model.theta_names[k];
+        if declared_thetas.insert(name.to_ascii_uppercase()) {
+            let init = init_of(name).unwrap_or_else(|| params.theta[k].to_string());
+            let fixed = if params.theta_fixed[k] { ", FIX" } else { "" };
+            model.push_str(&format!(
+                "  theta {name}({init}, {}, {}{fixed})\n",
+                params.theta_lower[k], params.theta_upper[k],
+            ));
+        }
+    }
+
     // Add fixed covariate thetas.
     for (k, cov_name) in frem_info.covariate_names.iter().enumerate() {
         let mean = frem_info.covariate_means[k];
-        model.push_str(&format!(
-            "  theta TV_{}({}, FIX)\n",
-            cov_name.to_uppercase(),
-            mean
-        ));
+        model.push_str(&format!("  theta TV_{}({}, FIX)\n", cov_name.to_uppercase(), mean));
     }
     model.push('\n');
 
@@ -545,13 +620,7 @@ pub fn generate_frem_model(
     let free = &base_model.default_params.omega.free_mask;
     let standalone_ruv = ruv_eta.filter(|&k| (0..n_base).all(|j| j == k || !free[(k, j)]));
     if let Some(k) = standalone_ruv {
-        let fix = if base_model
-            .default_params
-            .omega_fixed
-            .get(k)
-            .copied()
-            .unwrap_or(false)
-        {
+        let fix = if base_model.default_params.omega_fixed.get(k).copied().unwrap_or(false) {
             " FIX"
         } else {
             ""
@@ -565,10 +634,8 @@ pub fn generate_frem_model(
     let n_pk = block_base.len();
     let n_total = n_pk + n_cov;
 
-    let mut all_eta_names: Vec<String> = block_base
-        .iter()
-        .map(|&i| base_model.eta_names[i].clone())
-        .collect();
+    let mut all_eta_names: Vec<String> =
+        block_base.iter().map(|&i| base_model.eta_names[i].clone()).collect();
     for cov_name in &frem_info.covariate_names {
         all_eta_names.push(format!("ETA_{}_FREM", cov_name.to_uppercase()));
     }
@@ -602,44 +669,53 @@ pub fn generate_frem_model(
     // Gaussian one) and every covariate ETA is a `normal` margin, the Gaussian
     // pseudo-observation FREM reads. On one line, so the clause sits on the declaration.
     let eta_names_str = all_eta_names.join(", ");
-    if !base_model.eta_densities.is_empty() {
+    // Median-one untruncated lognormals use Gaussian latents in the base model.
+    // The original expressions copied below still expect their lognormal effects.
+    let median_lognormal: HashSet<&str> = base_model
+        .eta_param_info
+        .iter()
+        .filter(|eta| {
+            eta.distribution.as_ref().is_some_and(|d| {
+                d.form == "density" && d.kind == "lognormal" && d.truncation.is_none()
+            })
+        })
+        .map(|eta| eta.eta_name.as_str())
+        .collect();
+    if !base_model.eta_densities.is_empty() || !median_lognormal.is_empty() {
         let mut margins = Vec::with_capacity(n_total);
         for &i in &block_base {
-            let d = base_model
-                .eta_densities
-                .iter()
-                .find(|d| d.etas.contains(&i));
+            let d = base_model.eta_densities.iter().find(|d| d.etas().contains(&i));
             margins.push(match d {
+                None if median_lognormal.contains(base_model.eta_names[i].as_str()) => {
+                    "lognormal".to_string()
+                }
                 None => "normal".to_string(),
                 Some(d) => {
-                    if d.etas.len() > 1 || d.trunc.is_some() || !d.margins.is_empty() {
+                    if d.etas().len() > 1 || d.is_truncated() || d.has_margins() {
                         return Err(format!(
                             "prepare_frem: `{}` follows a `{}` block, truncation or copula; FREM \
                              joins its ETA into a copula, so it takes a univariate `density`",
                             base_model.eta_names[i],
-                            d.kind.name()
+                            d.kind().name()
                         ));
                     }
                     let names: Vec<&str> = d
-                        .shape_thetas
+                        .shape_thetas()
                         .iter()
                         .map(|&k| base_model.theta_names[k].as_str())
                         .collect();
                     if names.is_empty() {
-                        d.kind.name().to_string()
+                        d.kind().name().to_string()
                     } else {
-                        format!("{}({})", d.kind.name(), names.join(", "))
+                        format!("{}({})", d.kind().name(), names.join(", "))
                     }
                 }
             });
         }
         margins.extend((0..n_cov).map(|_| "normal".to_string()));
         // Named, as `copula(…)` requires: margin k belongs to block ETA k.
-        let margins: Vec<String> = all_eta_names
-            .iter()
-            .zip(&margins)
-            .map(|(e, m)| format!("{e} = {m}"))
-            .collect();
+        let margins: Vec<String> =
+            all_eta_names.iter().zip(&margins).map(|(e, m)| format!("{e} = {m}")).collect();
         let vals: Vec<String> = (0..n_total)
             .flat_map(|i| (0..=i).map(move |j| (i, j)))
             .map(|(i, j)| format!("{:.6e}", omega_matrix[i][j]))
@@ -700,10 +776,7 @@ pub fn generate_frem_model(
     // Add covariate individual parameters.
     for cov_name in &frem_info.covariate_names {
         let upper = cov_name.to_uppercase();
-        model.push_str(&format!(
-            "  COV_{} = TV_{} + ETA_{}_FREM\n",
-            upper, upper, upper
-        ));
+        model.push_str(&format!("  COV_{} = TV_{} + ETA_{}_FREM\n", upper, upper, upper));
     }
     model.push('\n');
 
@@ -726,12 +799,18 @@ pub fn generate_frem_model(
     // `CP = A*1000/V`) rescales every prediction, which the estimator then
     // compensates by collapsing a PK typical value (TVCL drove to ~1e-2 instead
     // of ~7 on the workshop FREM model). Copy each block as-is when present.
-    for block_name in ["scaling", "odes"] {
-        if let Some(block_lines) = blocks.get(block_name) {
-            if block_lines
-                .iter()
-                .any(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
-            {
+    // [eta_shape] (#1716) shapes the base model's ETAs, which FREM keeps by name; its
+    // new covariate ETAs are unshaped. Without it the FREM run would fit the unshaped
+    // model, and an auto-declared shape θ (`boxcox()` → `LAMBDA_ETA_CL`) exists only
+    // through this block, so it is carried verbatim too.
+    for block_name in ["scaling", "odes", "eta_shape"] {
+        let block_lines = if block_name == "eta_shape" {
+            Some(&eta_shape_lines).filter(|l| !l.is_empty())
+        } else {
+            blocks.get(block_name)
+        };
+        if let Some(block_lines) = block_lines {
+            if block_lines.iter().any(|l| !l.trim().is_empty() && !l.trim().starts_with('#')) {
                 model.push_str(&format!("[{}]\n", block_name));
                 for line in block_lines {
                     let trimmed = line.trim();
@@ -783,12 +862,8 @@ pub fn generate_frem_model(
     let mut frem_preds: Vec<String> = Vec::new();
     for cov_name in &frem_info.covariate_names {
         let upper = cov_name.to_uppercase();
-        let ft = frem_info
-            .fremtype_map
-            .iter()
-            .find(|(n, _)| n == cov_name)
-            .map(|(_, v)| *v)
-            .unwrap();
+        let ft =
+            frem_info.fremtype_map.iter().find(|(n, _)| n == cov_name).map(|(_, v)| *v).unwrap();
         frem_preds.push(format!("TV_{}/ETA_{}_FREM:{}", upper, upper, ft));
     }
     model.push_str(&format!("  frem_predictions = {}\n", frem_preds.join(", ")));
@@ -807,14 +882,8 @@ pub fn generate_frem_model(
 /// malformed `FremFitInit` whose `eta_names` is longer than the matrix is
 /// dimensioned — so an inconsistent public-API input degrades gracefully.
 fn fit_omega_value(fit_init: &FremFitInit, name_i: &str, name_j: &str) -> Option<f64> {
-    let idx_i = fit_init
-        .eta_names
-        .iter()
-        .position(|n| n.eq_ignore_ascii_case(name_i))?;
-    let idx_j = fit_init
-        .eta_names
-        .iter()
-        .position(|n| n.eq_ignore_ascii_case(name_j))?;
+    let idx_i = fit_init.eta_names.iter().position(|n| n.eq_ignore_ascii_case(name_i))?;
+    let idx_j = fit_init.eta_names.iter().position(|n| n.eq_ignore_ascii_case(name_j))?;
     if idx_i >= fit_init.omega.nrows() || idx_j >= fit_init.omega.ncols() {
         return None;
     }
@@ -864,21 +933,12 @@ fn override_theta_init(line: &str, fit_init: &FremFitInit, re: &Regex) -> String
         return line.to_string();
     };
     let name = &caps[1];
-    let value = match fit_init
-        .theta
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(name))
-    {
+    let value = match fit_init.theta.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
         Some((_, v)) => *v,
         None => return line.to_string(),
     };
     let init_span = caps.get(2).unwrap();
-    format!(
-        "{}{}{}",
-        &line[..init_span.start()],
-        value,
-        &line[init_span.end()..]
-    )
+    format!("{}{}{}", &line[..init_span.start()], value, &line[init_span.end()..])
 }
 
 /// Resolve which covariates (and their categorical/continuous split) go into the
@@ -896,8 +956,7 @@ fn override_theta_init(line: &str, fit_init: &FremFitInit, re: &Regex) -> String
 ///   (an escape hatch for callers that don't go through a `[covariates]` block's
 ///   kinds).
 fn resolve_frem_covariates(
-    covariate_filter: &[String],
-    categorical_override: Option<&[String]>,
+    covariate_filter: &[String], categorical_override: Option<&[String]>,
     covariate_decls: Option<&[crate::types::CovariateDecl]>,
 ) -> Result<(Vec<String>, Vec<String>), String> {
     use crate::types::CovariateKind;
@@ -907,19 +966,15 @@ fn resolve_frem_covariates(
     let decls = match covariate_decls {
         Some(d) if !d.is_empty() => d,
         Some(_) => {
-            return Err(
-                "The model's [covariates] block is empty. Declare at least one \
+            return Err("The model's [covariates] block is empty. Declare at least one \
                         covariate (each tagged continuous or categorical) for FREM to fold in."
-                    .to_string(),
-            );
+                .to_string());
         }
         None => {
-            return Err(
-                "FREM needs covariates declared in the model's [covariates] block (each \
+            return Err("FREM needs covariates declared in the model's [covariates] block (each \
                         tagged continuous or categorical). The model has no [covariates] block — \
                         add one listing the covariates to fold into the FREM model."
-                    .to_string(),
-            );
+                .to_string());
         }
     };
 
@@ -929,25 +984,24 @@ fn resolve_frem_covariates(
     } else {
         let mut sel: Vec<&crate::types::CovariateDecl> = Vec::with_capacity(covariate_filter.len());
         for name in covariate_filter {
-            // Match the declaration case-insensitively, consistent with how
-            // covariates are matched against the dataset elsewhere; the declared
-            // (canonical) name is what gets used downstream.
-            let decl = decls
-                .iter()
-                .find(|d| d.name.eq_ignore_ascii_case(name))
-                .ok_or_else(|| {
-                    format!(
+            // Match the declaration by the column name rule (#3533): as written, else
+            // the one declaration `name` is the upper- or lower-case spelling of. The
+            // declared (canonical) name is what gets used downstream.
+            let decl = match column_match(decls.iter().map(|d| (d.name.as_str(), d)), name) {
+                ColumnMatch::One(d) => d,
+                ColumnMatch::None => {
+                    return Err(format!(
                         "FREM covariate '{}' is not declared in the model's [covariates] block. \
                          The `covariates` argument selects a subset of the declared covariates \
                          (declared: {}).",
                         name,
-                        decls
-                            .iter()
-                            .map(|d| d.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                })?;
+                        decls.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                ColumnMatch::Ambiguous(names) => {
+                    return Err(ambiguous_declaration(name, &names));
+                }
+            };
             // Reject duplicates so we never emit a covariate (and its eta /
             // FREMTYPE rows) twice, which would produce a degenerate model.
             if sel.iter().any(|d| d.name == decl.name) {
@@ -965,17 +1019,25 @@ fn resolve_frem_covariates(
     let cats: Vec<String> = match categorical_override {
         Some(c) if !c.is_empty() => {
             // The override must reference covariates actually in the FREM set,
-            // else it silently points at a covariate that won't be modelled.
+            // else it silently points at a covariate that won't be modelled. Each
+            // resolves by the column name rule to its selected (canonical) name.
+            let mut cats = Vec::with_capacity(c.len());
             for cov in c {
-                if !names.iter().any(|n| n.eq_ignore_ascii_case(cov)) {
-                    return Err(format!(
-                        "FREM categorical override '{}' is not among the selected covariates ({}).",
-                        cov,
-                        names.join(", ")
-                    ));
+                match column_match(names.iter().map(|n| (n.as_str(), n)), cov) {
+                    ColumnMatch::One(n) => cats.push(n.clone()),
+                    ColumnMatch::None => {
+                        return Err(format!(
+                            "FREM categorical override '{}' is not among the selected covariates ({}).",
+                            cov,
+                            names.join(", ")
+                        ));
+                    }
+                    ColumnMatch::Ambiguous(twins) => {
+                        return Err(ambiguous_declaration(cov, &twins))
+                    }
                 }
             }
-            c.to_vec()
+            cats
         }
         _ => selected
             .iter()
@@ -984,6 +1046,19 @@ fn resolve_frem_covariates(
             .collect(),
     };
     Ok((names, cats))
+}
+
+/// A FREM covariate name that two or more `[covariates]` declarations match only by
+/// case, none as written (#3533).
+fn ambiguous_declaration(name: &str, twins: &[&str]) -> String {
+    format!(
+        "E_FREM_AMBIGUOUS_COLUMN: {}.",
+        ambiguous_column_message(
+            &format!("FREM covariate `{name}`"),
+            "[covariates] declarations",
+            twins
+        )
+    )
 }
 
 /// The conversion-time advisory for an estimated θ no closed-form mu-reference
@@ -1039,25 +1114,18 @@ fn unanchored_theta_warnings(with_eta: &[String], no_eta: &[String]) -> Vec<Stri
 /// prior behaviour of copying the declared inits verbatim.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_frem(
-    model_path: &Path,
-    data_path: &Path,
-    covariates: &[String],
-    categorical_covariates: Option<&[String]>,
-    output_model_path: Option<&Path>,
-    output_data_path: Option<&Path>,
-    missing_value: Option<f64>,
-    fit_init: Option<&FremFitInit>,
+    model_path: &Path, data_path: &Path, covariates: &[String],
+    categorical_covariates: Option<&[String]>, output_model_path: Option<&Path>,
+    output_data_path: Option<&Path>, missing_value: Option<f64>, fit_init: Option<&FremFitInit>,
 ) -> Result<FremPrepareResult, String> {
     use crate::io::datareader::read_nonmem_csv_mapped;
+    reject_fit_init_case_twins(fit_init)?;
 
     // Full parse so the optional `[covariates]` block is available for fallback.
     // One read (#1752): the FREM model is generated from the same text that was
     // parsed, not from a later read of the file.
-    let crate::io::model_source::ModelSource {
-        text: base_text,
-        parsed,
-        ..
-    } = crate::io::model_source::ModelSource::read(model_path)?;
+    let crate::io::model_source::ModelSource { text: base_text, parsed, .. } =
+        crate::io::model_source::ModelSource::read(model_path)?;
     let base_model = &parsed.model;
     reject_non_gaussian_endpoints(base_model)?;
     // Honour the model's `[data]` column mapping (#730) so FREM prep reads the
@@ -1083,10 +1151,7 @@ pub fn prepare_frem(
     )?;
 
     // Determine output paths.
-    let model_stem = model_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("model");
+    let model_stem = model_path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
     let model_dir = model_path.parent().unwrap_or_else(|| Path::new("."));
 
     let default_model_path = model_dir.join(format!("{}_frem.ferx", model_stem));
@@ -1213,17 +1278,11 @@ mod tests {
         let ws = unanchored_theta_warnings(&names(&["TVCL", "LAMBDA"]), &[]);
         assert_eq!(ws.len(), 1, "{ws:?}");
         let w = &ws[0];
-        assert!(
-            w.starts_with("FREM conversion: estimated parameter(s) [TVCL, LAMBDA] "),
-            "{w}"
-        );
+        assert!(w.starts_with("FREM conversion: estimated parameter(s) [TVCL, LAMBDA] "), "{w}");
         for frag in with_eta_sentences {
             assert!(w.contains(frag), "missing {frag:?} in: {w}");
         }
-        assert!(
-            !w.contains("no associated ETA") && !w.contains("Add an ETA"),
-            "{w}"
-        );
+        assert!(!w.contains("no associated ETA") && !w.contains("Add an ETA"), "{w}");
 
         let ws = unanchored_theta_warnings(&[], &names(&["TVKA"]));
         assert_eq!(ws.len(), 1, "{ws:?}");
@@ -1233,14 +1292,9 @@ mod tests {
 
         let ws = unanchored_theta_warnings(&names(&["LAMBDA"]), &names(&["TVKA"]));
         assert_eq!(ws.len(), 2, "{ws:?}");
+        assert!(ws.iter().any(|w| w.contains("[TVKA] have no associated ETA")), "{ws:?}");
         assert!(
-            ws.iter()
-                .any(|w| w.contains("[TVKA] have no associated ETA")),
-            "{ws:?}"
-        );
-        assert!(
-            ws.iter()
-                .any(|w| w.contains("[LAMBDA]") && w.contains(with_eta_sentences[0])),
+            ws.iter().any(|w| w.contains("[LAMBDA]") && w.contains(with_eta_sentences[0])),
             "{ws:?}"
         );
     }
@@ -1317,7 +1371,6 @@ mod tests {
     fn make_test_population() -> Population {
         let subjects = vec![
             Subject {
-                obs_rgroup: Vec::new(),
                 id: "1".to_string(),
                 doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
                 obs_times: vec![1.0, 2.0, 4.0],
@@ -1330,28 +1383,10 @@ mod tests {
                     m.insert("AGE".to_string(), 30.0);
                     m
                 },
-                dose_covariates: Vec::new(),
-                obs_covariates: Vec::new(),
-                pk_only_times: Vec::new(),
-                pk_only_raw_times: Vec::new(),
-                reset_period_times: Vec::new(),
-                pk_only_covariates: Vec::new(),
-                reset_times: Vec::new(),
-                reset_covariates: Vec::new(),
                 cens: vec![0, 0, 0],
-                occasions: Vec::new(),
-                obs_l2: Vec::new(),
-                dose_occasions: Vec::new(),
-                reset_occasions: Vec::new(),
-                pk_only_occasions: Vec::new(),
-                fremtype: Vec::new(),
-                obs_records: Vec::new(),
-                endpoint_covariates: Vec::new(),
-                filled_cells: Vec::new(),
-                simulated_mixnum: None,
+                ..Default::default()
             },
             Subject {
-                obs_rgroup: Vec::new(),
                 id: "2".to_string(),
                 doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
                 obs_times: vec![1.0, 2.0],
@@ -1364,25 +1399,8 @@ mod tests {
                     m.insert("AGE".to_string(), 40.0);
                     m
                 },
-                dose_covariates: Vec::new(),
-                obs_covariates: Vec::new(),
-                pk_only_times: Vec::new(),
-                pk_only_raw_times: Vec::new(),
-                reset_period_times: Vec::new(),
-                pk_only_covariates: Vec::new(),
-                reset_times: Vec::new(),
-                reset_covariates: Vec::new(),
                 cens: vec![0, 0],
-                occasions: Vec::new(),
-                obs_l2: Vec::new(),
-                dose_occasions: Vec::new(),
-                reset_occasions: Vec::new(),
-                pk_only_occasions: Vec::new(),
-                fremtype: Vec::new(),
-                obs_records: Vec::new(),
-                endpoint_covariates: Vec::new(),
-                filled_cells: Vec::new(),
-                simulated_mixnum: None,
+                ..Default::default()
             },
         ];
         Population {
@@ -1397,91 +1415,35 @@ mod tests {
 
     fn make_test_model() -> CompiledModel {
         CompiledModel {
-            residual_serial: None,
-            priors: Vec::new(),
-            prior_from_fit: None,
-            covariate_model: None,
-            has_conditional_eta_params: false,
-            name: "test".into(),
             pk_model: PkModel::OneCptOral,
-            error_model: ErrorModel::Proportional,
             error_spec: ErrorSpec::Single(ErrorModel::Proportional),
-            residual_correlations: Vec::new(),
             pk_param_fn: Box::new(|_, _, _, _t: f64| PkParams::default()),
             n_theta: 3,
             n_eta: 3,
-            n_epsilon: 1,
-            n_kappa: 0,
             theta_names: vec!["TVCL".into(), "TVV".into(), "TVKA".into()],
             eta_names: vec!["ETA_CL".into(), "ETA_V".into(), "ETA_KA".into()],
-            kappa_names: Vec::new(),
             indiv_param_names: vec!["CL".into(), "V".into(), "KA".into()],
             indiv_param_partials: IndivParamPartials::empty(),
-            default_params: ModelParameters {
-                residual_correlations: Vec::new(),
-                residual_correlation_fixed: Vec::new(),
-                theta: vec![0.2, 10.0, 1.5],
-                theta_names: vec!["TVCL".into(), "TVV".into(), "TVKA".into()],
-                theta_lower: vec![0.001, 0.1, 0.01],
-                theta_upper: vec![10.0, 500.0, 50.0],
-                theta_fixed: vec![false, false, false],
-                omega: OmegaMatrix::from_diagonal(
-                    &[0.09, 0.04, 0.30],
-                    vec!["ETA_CL".into(), "ETA_V".into(), "ETA_KA".into()],
-                ),
-                omega_fixed: vec![false, false, false],
-                sigma: SigmaVector {
-                    values: vec![0.02],
-                    names: vec!["PROP_ERR".into()],
-                },
-                sigma_fixed: vec![false],
-                omega_iov: None,
-                kappa_fixed: Vec::new(),
-                mixture: None,
-            },
             omega_init_as_sd: vec![false, false, false],
-            sigma_init_as_sd: vec![false],
-            kappa_init_as_sd: Vec::new(),
-            kappa_weights: Vec::new(),
-            mu_refs: HashMap::new(),
-            covariate_mu_refs: Vec::new(),
-            kappa_mu_refs: HashMap::new(),
             tv_fn: Some(Box::new(|_t, _c| vec![0.2, 10.0, 1.5])),
             pk_indices: vec![0, 1, 4],
             eta_map: vec![0, 1, 2],
             pk_idx_f64: vec![0.0, 1.0, 4.0],
             sel_flat: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-            dose_attr_map: Default::default(),
-            ode_spec: None,
-            diffusion_theta_start: None,
-            diffusion_state_indices: Vec::new(),
-            bloq_method: BloqMethod::Drop,
             referenced_covariates: vec![],
-            gradient_method: GradientMethod::Fd,
-            parse_warnings: Vec::new(),
-            eta_param_info: Vec::new(),
-            kappa_param_types: Vec::new(),
-            kappa_distributions: Vec::new(),
-            theta_transform: Vec::new(),
-            theta_eta_linked: Vec::new(),
-            #[cfg(feature = "nn")]
-            covariate_nns: Vec::new(),
-            scaling: ScalingSpec::None,
-            log_transform: false,
-            dv_pre_logged: false,
-            derived_exprs: vec![],
-            output_columns: vec![],
-            #[cfg(feature = "survival")]
-            endpoints: std::collections::BTreeMap::new(),
-            frem_config: None,
-            residual_error_eta: None,
-            analytical_init: Vec::new(),
-            analytic_readout: None,
-            eta_densities: Vec::new(),
-            kappa_densities: Vec::new(),
-            ruv_magnitude: None,
-            absorption_ode_equivalent: None,
-            mixture: None,
+            ..crate::types::test_helpers::bare_model(ModelParameters {
+                theta: vec![0.2, 10.0, 1.5],
+                theta_names: vec!["TVCL".into(), "TVV".into(), "TVKA".into()],
+                theta_lower: vec![0.001, 0.1, 0.01],
+                theta_upper: vec![10.0, 500.0, 50.0],
+                theta_fixed: vec![false, false, false],
+                omega_fixed: vec![false, false, false],
+                sigma: SigmaVector { values: vec![0.02], names: vec!["PROP_ERR".into()] },
+                ..crate::types::test_helpers::bare_params(OmegaMatrix::from_diagonal(
+                    &[0.09, 0.04, 0.30],
+                    vec!["ETA_CL".into(), "ETA_V".into(), "ETA_KA".into()],
+                ))
+            })
         }
     }
 
@@ -1534,23 +1496,11 @@ mod tests {
         // parameters (e.g. MAT) drift when the FREM model is re-fit.
         let mut pop = make_test_population();
         // Subject 1: RATE=-2 (ModeledDuration, D{cmt}).
-        pop.subjects[0].doses = vec![DoseEvent::modeled(
-            0.0,
-            100.0,
-            1,
-            false,
-            0.0,
-            RateMode::ModeledDuration,
-        )];
+        pop.subjects[0].doses =
+            vec![DoseEvent::modeled(0.0, 100.0, 1, false, 0.0, RateMode::ModeledDuration)];
         // Subject 2: RATE=-1 (ModeledRate, R{cmt}).
-        pop.subjects[1].doses = vec![DoseEvent::modeled(
-            0.0,
-            100.0,
-            1,
-            false,
-            0.0,
-            RateMode::ModeledRate,
-        )];
+        pop.subjects[1].doses =
+            vec![DoseEvent::modeled(0.0, 100.0, 1, false, 0.0, RateMode::ModeledRate)];
         let model = make_test_model();
         let covs = vec!["WT".to_string(), "AGE".to_string()];
         let (csv, _) = transform_dataset_for_frem(&pop, &model, &covs, &[], None).unwrap();
@@ -1658,13 +1608,8 @@ mod tests {
         let covs = vec!["WT".to_string(), "AGE".to_string()];
         let (_, info) = transform_dataset_for_frem(&pop, &model, &covs, &[], None).unwrap();
 
-        let result = generate_frem_model(
-            base_text,
-            &model,
-            &info,
-            Path::new("test_frem_data.csv"),
-            None,
-        );
+        let result =
+            generate_frem_model(base_text, &model, &info, Path::new("test_frem_data.csv"), None);
         assert!(result.is_ok());
 
         let model_text = result.unwrap();
@@ -1694,27 +1639,7 @@ mod tests {
 
     #[test]
     fn test_generate_frem_model_omega_dimensions() {
-        let base_text = r"
-[parameters]
-  theta TVCL(0.2, 0.001, 10.0)
-  theta TVV(10.0, 0.1, 500.0)
-  theta TVKA(1.5, 0.01, 50.0)
-  omega ETA_CL ~ 0.09
-  omega ETA_V  ~ 0.04
-  omega ETA_KA ~ 0.30
-  sigma PROP_ERR ~ 0.02
-
-[individual_parameters]
-  CL = TVCL * exp(ETA_CL)
-  V  = TVV  * exp(ETA_V)
-  KA = TVKA * exp(ETA_KA)
-
-[structural_model]
-  pk one_cpt_oral(cl=CL, v=V, ka=KA)
-
-[error_model]
-  DV ~ proportional(PROP_ERR)
-";
+        let base_text = crate::test_models::ONE_CPT_ORAL_2;
 
         let pop = make_test_population();
         let model = make_test_model();
@@ -1729,10 +1654,7 @@ mod tests {
         let bracket_start = model_text[block_start..].find('[').unwrap() + block_start;
         let bracket_end = model_text[bracket_start..].find(']').unwrap() + bracket_start;
         let values_str = &model_text[bracket_start + 1..bracket_end];
-        let n_values: usize = values_str
-            .split(',')
-            .filter(|s| !s.trim().is_empty())
-            .count();
+        let n_values: usize = values_str.split(',').filter(|s| !s.trim().is_empty()).count();
         assert_eq!(n_values, 10); // 4*(4+1)/2
     }
 
@@ -1741,27 +1663,7 @@ mod tests {
         // Issue #239: when a prior fit is supplied, its theta/omega estimates
         // seed the generated FREM model's PK init values instead of the base
         // model file's declared inits.
-        let base_text = r"
-[parameters]
-  theta TVCL(0.2, 0.001, 10.0)
-  theta TVV(10.0, 0.1, 500.0)
-  theta TVKA(1.5, 0.01, 50.0)
-  omega ETA_CL ~ 0.09
-  omega ETA_V  ~ 0.04
-  omega ETA_KA ~ 0.30
-  sigma PROP_ERR ~ 0.02
-
-[individual_parameters]
-  CL = TVCL * exp(ETA_CL)
-  V  = TVV  * exp(ETA_V)
-  KA = TVKA * exp(ETA_KA)
-
-[structural_model]
-  pk one_cpt_oral(cl=CL, v=V, ka=KA)
-
-[error_model]
-  DV ~ proportional(PROP_ERR)
-";
+        let base_text = crate::test_models::ONE_CPT_ORAL_2;
 
         let pop = make_test_population();
         let model = make_test_model();
@@ -1778,14 +1680,9 @@ mod tests {
             omega: DMatrix::from_diagonal(&nalgebra::DVector::from_vec(vec![0.11, 0.05, 0.28])),
         };
 
-        let model_text = generate_frem_model(
-            base_text,
-            &model,
-            &info,
-            Path::new("test.csv"),
-            Some(&fit_init),
-        )
-        .unwrap();
+        let model_text =
+            generate_frem_model(base_text, &model, &info, Path::new("test.csv"), Some(&fit_init))
+                .unwrap();
 
         // Fitted theta values replace the declared inits, bounds untouched.
         assert!(
@@ -1811,27 +1708,11 @@ mod tests {
             .lines()
             .map(|l| l.trim().trim_end_matches(','))
             .filter(|l| !l.is_empty())
-            .map(|l| {
-                l.split(',')
-                    .map(|v| v.trim().parse::<f64>().unwrap())
-                    .collect()
-            })
+            .map(|l| l.split(',').map(|v| v.trim().parse::<f64>().unwrap()).collect())
             .collect();
-        assert!(
-            (rows[0][0] - 0.11).abs() < 1e-9,
-            "ETA_CL diag: {:?}",
-            rows[0]
-        );
-        assert!(
-            (rows[1][1] - 0.05).abs() < 1e-9,
-            "ETA_V diag: {:?}",
-            rows[1]
-        );
-        assert!(
-            (rows[2][2] - 0.28).abs() < 1e-9,
-            "ETA_KA diag: {:?}",
-            rows[2]
-        );
+        assert!((rows[0][0] - 0.11).abs() < 1e-9, "ETA_CL diag: {:?}", rows[0]);
+        assert!((rows[1][1] - 0.05).abs() < 1e-9, "ETA_V diag: {:?}", rows[1]);
+        assert!((rows[2][2] - 0.28).abs() < 1e-9, "ETA_KA diag: {:?}", rows[2]);
     }
 
     #[test]
@@ -1841,27 +1722,7 @@ mod tests {
         // declared omega) instead of panicking on an out-of-bounds index inside
         // `fit_omega_value`. The base model has 3 PK etas; here `omega` is only
         // 2x2, so the ETA_KA lookup (index 2) is out of range.
-        let base_text = r"
-[parameters]
-  theta TVCL(0.2, 0.001, 10.0)
-  theta TVV(10.0, 0.1, 500.0)
-  theta TVKA(1.5, 0.01, 50.0)
-  omega ETA_CL ~ 0.09
-  omega ETA_V  ~ 0.04
-  omega ETA_KA ~ 0.30
-  sigma PROP_ERR ~ 0.02
-
-[individual_parameters]
-  CL = TVCL * exp(ETA_CL)
-  V  = TVV  * exp(ETA_V)
-  KA = TVKA * exp(ETA_KA)
-
-[structural_model]
-  pk one_cpt_oral(cl=CL, v=V, ka=KA)
-
-[error_model]
-  DV ~ proportional(PROP_ERR)
-";
+        let base_text = crate::test_models::ONE_CPT_ORAL_2;
 
         let pop = make_test_population();
         let model = make_test_model();
@@ -1878,14 +1739,9 @@ mod tests {
 
         // Must not panic; the in-range ETA_CL/ETA_V entries are seeded from the
         // fit, ETA_KA falls back to the declared 0.30.
-        let model_text = generate_frem_model(
-            base_text,
-            &model,
-            &info,
-            Path::new("test.csv"),
-            Some(&fit_init),
-        )
-        .unwrap();
+        let model_text =
+            generate_frem_model(base_text, &model, &info, Path::new("test.csv"), Some(&fit_init))
+                .unwrap();
 
         let block_start = model_text.find("block_omega").unwrap();
         let bracket_start = model_text[block_start..].find('[').unwrap() + block_start;
@@ -1894,28 +1750,12 @@ mod tests {
             .lines()
             .map(|l| l.trim().trim_end_matches(','))
             .filter(|l| !l.is_empty())
-            .map(|l| {
-                l.split(',')
-                    .map(|v| v.trim().parse::<f64>().unwrap())
-                    .collect()
-            })
+            .map(|l| l.split(',').map(|v| v.trim().parse::<f64>().unwrap()).collect())
             .collect();
-        assert!(
-            (rows[0][0] - 0.11).abs() < 1e-9,
-            "ETA_CL diag: {:?}",
-            rows[0]
-        );
-        assert!(
-            (rows[1][1] - 0.05).abs() < 1e-9,
-            "ETA_V diag: {:?}",
-            rows[1]
-        );
+        assert!((rows[0][0] - 0.11).abs() < 1e-9, "ETA_CL diag: {:?}", rows[0]);
+        assert!((rows[1][1] - 0.05).abs() < 1e-9, "ETA_V diag: {:?}", rows[1]);
         // ETA_KA out of range in fit omega -> declared 0.30 retained.
-        assert!(
-            (rows[2][2] - 0.30).abs() < 1e-9,
-            "ETA_KA diag: {:?}",
-            rows[2]
-        );
+        assert!((rows[2][2] - 0.30).abs() < 1e-9, "ETA_KA diag: {:?}", rows[2]);
     }
 
     #[test]
@@ -1953,11 +1793,7 @@ mod tests {
         assert!(w[0].contains("eta names"));
 
         // Nothing to compare (empty fit) -> no advisory.
-        let empty = FremFitInit {
-            theta: vec![],
-            eta_names: vec![],
-            omega: DMatrix::zeros(0, 0),
-        };
+        let empty = FremFitInit { theta: vec![], eta_names: vec![], omega: DMatrix::zeros(0, 0) };
         assert!(fit_init_name_warnings(&model, &empty).is_empty());
     }
 
@@ -1984,10 +1820,7 @@ mod tests {
             "theta TVV(10.0, 0.1, 500.0)"
         );
         // Line the regex cannot parse -> returned unchanged.
-        assert_eq!(
-            override_theta_init("theta MALFORMED", &fit, &re),
-            "theta MALFORMED"
-        );
+        assert_eq!(override_theta_init("theta MALFORMED", &fit, &re), "theta MALFORMED");
     }
 
     #[test]
@@ -2064,10 +1897,95 @@ mod tests {
             .expect("generated FREM model parses");
     }
 
+    /// #1721 review: the base model's `[eta_shape]` is carried into the FREM model, so the
+    /// FREM run fits the shaped model, and an auto-declared shape θ (`boxcox()` →
+    /// `LAMBDA_ETA_CL`) is declared there too. Dies under: the block dropped (the generated
+    /// model reads `exp(ETA_CL)` unshaped and declares no λ).
+    #[test]
+    fn test_generate_frem_model_keeps_eta_shape() {
+        let base_text = r"
+[parameters]
+  theta TVCL(0.2, 0.001, 10.0)
+  theta TVV(10.0, 0.1, 500.0)
+  theta TVKA(1.5, 0.01, 50.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V  ~ 0.04
+  omega ETA_KA ~ 0.30
+  sigma PROP_ERR ~ 0.02
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV  * exp(ETA_V)
+  KA = TVKA * exp(ETA_KA)
+
+[eta_shape]
+  ETA_CL ~ boxcox()
+
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+";
+        let pop = make_test_population();
+        let model = make_test_model();
+        let covs = vec!["WT".to_string()];
+        let (_, info) = transform_dataset_for_frem(&pop, &model, &covs, &[], None).unwrap();
+        let model_text =
+            generate_frem_model(base_text, &model, &info, Path::new("test.csv"), None).unwrap();
+        assert!(
+            model_text.contains("[eta_shape]") && model_text.contains("ETA_CL ~ boxcox()"),
+            "{model_text}"
+        );
+        let frem = crate::parser::model_parser::parse_model_string(&model_text)
+            .expect("generated FREM model parses");
+        assert!(frem.theta_names.iter().any(|n| n == "LAMBDA_ETA_CL"), "{:?}", frem.theta_names);
+        // The shape is read: the same FREM model without the block gives another CL at
+        // ETA_CL = 0.5 (Box-Cox at λ = 0.01 maps 0.5 to 0.50125).
+        let unshaped_text = model_text.replace("[eta_shape]", "").replace("ETA_CL ~ boxcox()", "");
+        let unshaped = crate::parser::model_parser::parse_model_string(&unshaped_text)
+            .expect("the unshaped twin parses");
+        let at = |m: &CompiledModel| {
+            let mut eta = vec![0.0; m.n_eta];
+            eta[0] = 0.5;
+            let th: Vec<f64> = m
+                .theta_names
+                .iter()
+                .map(|n| {
+                    let k = frem.theta_names.iter().position(|x| x == n).unwrap();
+                    frem.default_params.theta[k]
+                })
+                .collect();
+            format!("{:?}", (m.pk_param_fn)(&th, &eta, &std::collections::HashMap::new(), 0.0))
+        };
+        assert_ne!(at(&frem), at(&unshaped), "the FREM model reads ETA_CL unshaped");
+
+        // #1721 review r3, row 1: under `fit_init` the auto-declared λ warm-starts from the
+        // fit like every other θ, instead of restarting at its default 0.01. Dies under: the
+        // `pin_auto_theta` pass dropped (λ back at 0.01). Review r4, row A: FREM hands the
+        // helper raw lines, so the commented line must pin too. Dies under: the comment not
+        // stripped in `pin_auto_theta` (the commented case falls back to 0.01).
+        let fit_init = FremFitInit {
+            theta: vec![("TVCL".into(), 0.3), ("LAMBDA_ETA_CL".into(), -0.42)],
+            eta_names: vec![],
+            omega: DMatrix::zeros(0, 0),
+        };
+        let commented = base_text.replace("ETA_CL ~ boxcox()", "ETA_CL ~ boxcox()  # heavy tail");
+        for text in [base_text, commented.as_str()] {
+            let warm =
+                generate_frem_model(text, &model, &info, Path::new("test.csv"), Some(&fit_init))
+                    .unwrap();
+            assert!(warm.contains("ETA_CL ~ boxcox(LAMBDA_ETA_CL)"), "{warm}");
+            let warm = crate::parser::model_parser::parse_model_string(&warm)
+                .expect("the warm-started FREM model parses");
+            let k = warm.theta_names.iter().position(|n| n == "LAMBDA_ETA_CL").expect("λ declared");
+            assert_eq!(warm.default_params.theta[k], -0.42, "{text}");
+        }
+    }
+
     /// FREM-converts `base_text` (covariates WT, AGE) and parses the result.
     fn frem_convert_and_parse(
-        base_text: &str,
-        fit_init: Option<&FremFitInit>,
+        base_text: &str, fit_init: Option<&FremFitInit>,
     ) -> (String, CompiledModel) {
         let base =
             crate::parser::model_parser::parse_model_string(base_text).expect("base model parses");
@@ -2087,6 +2005,55 @@ mod tests {
             .iter()
             .position(|n| n == name)
             .unwrap_or_else(|| panic!("no eta {name} in {:?}", model.eta_names))
+    }
+
+    #[test]
+    fn frem_preserves_lognormal_margins_and_declares_automatic_density_shapes() {
+        let text = "[parameters]\n  theta CL0(0.2)\n  theta V0(10.0)\n  \
+                    omega ETA_CL ~ 0.09 density lognormal\n  omega ETA_V ~ 0.04\n  \
+                    sigma ADD ~ 0.1 (sd)\n\n[individual_parameters]\n  CL = CL0 * ETA_CL\n  \
+                    V = V0 * exp(ETA_V)\n\n[structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
+                    [error_model]\n  DV ~ additive(ADD)\n";
+        let mixed = text.replace("omega ETA_V ~ 0.04", "omega ETA_V ~ 0.04 density t()");
+        for base_text in [text, mixed.as_str()] {
+            let (generated, model) = frem_convert_and_parse(base_text, None);
+            assert!(generated.contains("ETA_CL = lognormal"), "{generated}");
+            let params = &model.default_params;
+            let mut eta = nalgebra::DVector::zeros(model.n_eta);
+            let cl = eta_index(&model, "ETA_CL");
+            for latent in [0.0_f64, -0.3] {
+                eta[cl] = latent;
+                let pk = (model.pk_param_fn)(&params.theta, eta.as_slice(), &HashMap::new(), 0.0);
+                assert!((pk.cl() - 0.2 * latent.exp()).abs() < 1e-14);
+            }
+            if base_text == mixed.as_str() {
+                assert!(model.theta_names.iter().any(|name| name == "NU_ETA_V"));
+            }
+
+            // With additive error the conditional FOCE and FOCEI objectives agree.
+            // An observed covariate row has its own σ; scoring it as PK breaks equality.
+            let mut s = make_test_population().subjects.remove(0);
+            s.fremtype = vec![100, 0, 0];
+            s.observations[0] = 75.005;
+            eta.fill(0.0);
+            let h = DMatrix::from_element(s.observations.len(), model.n_eta, 0.2);
+            let objective = |interaction| {
+                crate::stats::likelihood::foce_subject_nll(
+                    &model,
+                    &s,
+                    &params.theta,
+                    &eta,
+                    &h,
+                    &params.omega,
+                    &params.sigma.values,
+                    &[],
+                    interaction,
+                )
+            };
+            let (foce, focei) = (objective(false), objective(true));
+            assert!(foce.is_finite() && focei.is_finite());
+            assert!((foce - focei).abs() < 1e-9, "FOCE {foce} vs FOCEI {focei}");
+        }
     }
 
     const IIV_ON_RUV_BASE: &str = r"
@@ -2140,11 +2107,7 @@ mod tests {
         );
 
         let ruv = eta_index(&m, "ETA_RUV");
-        assert_eq!(
-            m.residual_error_eta,
-            Some(ruv),
-            "iiv_on_ruv no longer binds ETA_RUV"
-        );
+        assert_eq!(m.residual_error_eta, Some(ruv), "iiv_on_ruv no longer binds ETA_RUV");
         let om = &m.default_params.omega.matrix;
         let (cl, v) = (eta_index(&m, "ETA_CL"), eta_index(&m, "ETA_V"));
         assert_eq!(om[(cl, cl)], 0.11, "ETA_CL lost its fitted variance");
@@ -2182,17 +2145,10 @@ mod tests {
         let (text, m) = frem_convert_and_parse(&base, None);
 
         let block_line = text.lines().find(|l| l.contains("block_omega")).unwrap();
-        assert!(
-            block_line.contains("ETA_RUV"),
-            "correlated ETA_RUV left the block:\n{text}"
-        );
+        assert!(block_line.contains("ETA_RUV"), "correlated ETA_RUV left the block:\n{text}");
         let om = &m.default_params.omega.matrix;
         let (cl, ruv) = (eta_index(&m, "ETA_CL"), eta_index(&m, "ETA_RUV"));
-        assert_eq!(
-            om[(cl, ruv)],
-            0.01,
-            "ETA_CL × ETA_RUV covariance lost:\n{text}"
-        );
+        assert_eq!(om[(cl, ruv)], 0.01, "ETA_CL × ETA_RUV covariance lost:\n{text}");
         for cov in ["ETA_WT_FREM", "ETA_AGE_FREM"] {
             let c = eta_index(&m, cov);
             assert_eq!(om[(ruv, c)], 0.0, "ETA_RUV × {cov} is not zero:\n{text}");
@@ -2237,10 +2193,7 @@ mod tests {
         let mut map = std::collections::HashMap::new();
         map.insert(100u16, (0usize, 1usize)); // FREMTYPE 100 -> (theta 0, eta 1) OBSERVED
         map.insert(300u16, (0usize, 3usize)); // FREMTYPE 300 -> (theta 0, eta 3) MISSING
-        let fc = FremConfig {
-            fremtype_to_indices: map,
-            covariate_sigma_index: 0,
-        };
+        let fc = FremConfig { fremtype_to_indices: map, covariate_sigma_index: 0 };
         let mut subj = make_test_population().subjects.remove(0);
         subj.obs_times = vec![1.0, 1.0];
         subj.obs_raw_times = vec![1.0, 1.0];
@@ -2260,11 +2213,7 @@ mod tests {
             )
             .expect("Some when at least one covariate observed");
 
-        assert_eq!(
-            sampled,
-            vec![0, 2, 3],
-            "missing cov eta 3 joins the sampled PK set"
-        );
+        assert_eq!(sampled, vec![0, 2, 3], "missing cov eta 3 joins the sampled PK set");
         assert_eq!(observed, vec![1], "only eta 1 (FREMTYPE 100) is observed");
         assert_eq!(d.len(), 1);
         assert!((d[0] - (7.0 - 0.2)).abs() < 1e-12, "d = cov_obs - TV");
@@ -2330,11 +2279,7 @@ mod tests {
     }
 
     fn decl(name: &str, kind: CovariateKind) -> CovariateDecl {
-        CovariateDecl {
-            levels: None,
-            name: name.to_string(),
-            kind,
-        }
+        CovariateDecl { levels: None, name: name.to_string(), kind }
     }
 
     #[test]
@@ -2358,10 +2303,7 @@ mod tests {
         // Map FREMTYPE 100 -> (theta TVCL idx 0, eta ETA_V idx 1).
         let mut map = std::collections::HashMap::new();
         map.insert(100u16, (0usize, 1usize));
-        model.frem_config = Some(FremConfig {
-            fremtype_to_indices: map,
-            covariate_sigma_index: 0,
-        });
+        model.frem_config = Some(FremConfig { fremtype_to_indices: map, covariate_sigma_index: 0 });
 
         let mut subj = make_test_population().subjects.remove(0); // 3 obs
         subj.fremtype = vec![0, 100, 0];
@@ -2397,19 +2339,14 @@ mod tests {
         // Filtering to a covariate not in the block is an error.
         let decls = vec![decl("WT", CovariateKind::Continuous)];
         let err = resolve_frem_covariates(&["AGE".to_string()], None, Some(&decls)).unwrap_err();
-        assert!(
-            err.contains("AGE") && err.contains("[covariates]"),
-            "got: {err}"
-        );
+        assert!(err.contains("AGE") && err.contains("[covariates]"), "got: {err}");
     }
 
     #[test]
     fn resolve_covariates_categorical_override() {
         // The override forces the categorical split regardless of block kinds.
-        let decls = vec![
-            decl("WT", CovariateKind::Continuous),
-            decl("SEX", CovariateKind::Categorical),
-        ];
+        let decls =
+            vec![decl("WT", CovariateKind::Continuous), decl("SEX", CovariateKind::Categorical)];
         let (covs, cats) =
             resolve_frem_covariates(&[], Some(&["WT".to_string()]), Some(&decls)).unwrap();
         assert_eq!(covs, vec!["WT", "SEX"]);
@@ -2427,15 +2364,11 @@ mod tests {
 
     #[test]
     fn resolve_covariates_filter_rejects_duplicates() {
-        let decls = vec![
-            decl("WT", CovariateKind::Continuous),
-            decl("AGE", CovariateKind::Continuous),
-        ];
+        let decls =
+            vec![decl("WT", CovariateKind::Continuous), decl("AGE", CovariateKind::Continuous)];
         // Exact and case-variant duplicates both error.
-        assert!(
-            resolve_frem_covariates(&["WT".to_string(), "WT".to_string()], None, Some(&decls))
-                .is_err()
-        );
+        assert!(resolve_frem_covariates(&["WT".to_string(), "WT".to_string()], None, Some(&decls))
+            .is_err());
         let err =
             resolve_frem_covariates(&["WT".to_string(), "wt".to_string()], None, Some(&decls))
                 .unwrap_err();
@@ -2445,18 +2378,180 @@ mod tests {
     #[test]
     fn resolve_covariates_categorical_override_must_be_selected() {
         // An override naming a covariate that isn't in the FREM set is an error.
-        let decls = vec![
-            decl("WT", CovariateKind::Continuous),
-            decl("SEX", CovariateKind::Categorical),
-        ];
+        let decls =
+            vec![decl("WT", CovariateKind::Continuous), decl("SEX", CovariateKind::Categorical)];
         // SEX is excluded by the filter, so overriding it categorical is invalid.
-        let err = resolve_frem_covariates(
+        let err =
+            resolve_frem_covariates(&["WT".to_string()], Some(&["SEX".to_string()]), Some(&decls))
+                .unwrap_err();
+        assert!(err.contains("not among the selected"), "got: {err}");
+    }
+
+    /// #3533 regression (L135): `covariates = ["WT"]` over a data column `wt` reads
+    /// the column. Dies under: the case-insensitive existence check over an exact read
+    /// restored (every value reads as missing, so the transform refuses).
+    #[test]
+    fn a_covariate_reads_its_column_by_the_name_rule() {
+        let mut pop = make_test_population();
+        pop.covariate_names = vec!["wt".to_string(), "AGE".to_string()];
+        for s in &mut pop.subjects {
+            let v = s.covariates.remove("WT").unwrap();
+            s.covariates.insert("wt".to_string(), v);
+        }
+        let (csv, info) =
+            transform_dataset_for_frem(&pop, &make_test_model(), &["WT".to_string()], &[], None)
+                .expect("`WT` reads the column `wt`");
+        assert_eq!(info.covariate_names, ["wt"]);
+        assert_eq!(info.covariate_means, [75.0]);
+        // One pseudo-observation per subject, carrying its value.
+        assert!(csv.contains("\n1,1,70,0,0,1,0,0,0,0,0,100,"), "{csv}");
+        assert!(csv.contains("\n2,1,80,0,0,1,0,0,0,0,0,100,"), "{csv}");
+    }
+
+    /// #3533: a covariate two data columns match only by case, neither as written,
+    /// is refused rather than read from the first.
+    #[test]
+    fn a_covariate_matching_two_columns_by_case_is_refused() {
+        let mut pop = make_test_population();
+        pop.covariate_names = vec!["Wt".to_string(), "wT".to_string()];
+        let err =
+            transform_dataset_for_frem(&pop, &make_test_model(), &["WT".to_string()], &[], None)
+                .unwrap_err();
+        assert!(err.starts_with("E_FREM_AMBIGUOUS_COLUMN: FREM covariate `WT`"), "{err}");
+        assert!(err.contains("`Wt` and `wT`"), "{err}");
+    }
+
+    /// #3533: θ or η names in a hand-built `FremFitInit` that differ only in case are
+    /// refused by both public entry points. Dies under: the `reject_fit_init_case_twins`
+    /// call removed from either (`generate_frem_model` then warm-starts both twins from
+    /// the first; `prepare_frem` goes on to read the missing model file instead).
+    #[test]
+    fn fit_init_case_twins_are_refused_by_both_entry_points() {
+        let model = make_test_model();
+        let (_, info) = transform_dataset_for_frem(
+            &make_test_population(),
+            &model,
             &["WT".to_string()],
-            Some(&["SEX".to_string()]),
-            Some(&decls),
+            &[],
+            None,
+        )
+        .unwrap();
+        let theta_twins = FremFitInit {
+            theta: vec![("TVCL".to_string(), 0.111), ("tvcl".to_string(), 0.555)],
+            eta_names: vec!["ETA_CL".into()],
+            omega: DMatrix::from_element(1, 1, 0.1),
+        };
+        let eta_twins = FremFitInit {
+            theta: vec![("TVCL".to_string(), 0.111)],
+            eta_names: vec!["ETA_CL".into(), "eta_cl".into()],
+            omega: DMatrix::from_element(2, 2, 0.1),
+        };
+        let missing = Path::new("/nonexistent/3533/model.ferx");
+        for (fi, kind, b) in [(&theta_twins, "theta", "tvcl"), (&eta_twins, "eta", "eta_cl")] {
+            let want = format!("{kind} `{b}`, which differ only in case");
+            let generated = generate_frem_model(
+                crate::test_models::ONE_CPT_ORAL_2,
+                &model,
+                &info,
+                Path::new("t.csv"),
+                Some(fi),
+            )
+            .unwrap_err();
+            let prepared =
+                prepare_frem(missing, missing, &[], None, None, None, None, Some(fi)).unwrap_err();
+            for err in [generated, prepared] {
+                assert!(err.starts_with("E_FREM_CASE_TWINS: "), "{kind}: {err}");
+                assert!(err.contains(&want), "{kind}: {err}");
+                assert!(err.ends_with("both would get one value. Rename one."), "{kind}: {err}");
+            }
+        }
+    }
+
+    /// #3533: selecting `WT` and `wt` together would generate `TV_WT` and
+    /// `ETA_WT_FREM` twice; refused before any name is built, by
+    /// `transform_dataset_for_frem` on the names as written (over two columns, or over
+    /// a lone `WT` both resolve to) and by `generate_frem_model` on a hand-built
+    /// `FremDataInfo`. Dies under: either `reject_covariate_case_twins` call removed
+    /// (the transform then reads `WT` twice, or the model declares `TV_WT` twice).
+    #[test]
+    fn covariates_whose_generated_names_collide_are_refused() {
+        let mut two_columns = make_test_population();
+        two_columns.covariate_names = vec!["WT".to_string(), "wt".to_string()];
+        for s in &mut two_columns.subjects {
+            s.covariates.insert("wt".to_string(), 1.0 + s.covariates["WT"]);
+        }
+        let model = make_test_model();
+        let twins = ["WT".to_string(), "wt".to_string()];
+        let want = "E_FREM_CASE_TWINS: FREM covariates `WT` and `wt` would both generate \
+                    `TV_WT` and `ETA_WT_FREM`. Select one of them.";
+        for pop in [&two_columns, &make_test_population()] {
+            let err = transform_dataset_for_frem(pop, &model, &twins, &[], None).unwrap_err();
+            assert_eq!(err, want, "{:?}", pop.covariate_names);
+        }
+        let (_, mut info) = transform_dataset_for_frem(
+            &make_test_population(),
+            &model,
+            &["WT".to_string(), "AGE".to_string()],
+            &[],
+            None,
+        )
+        .unwrap();
+        info.covariate_names[1] = "wt".to_string();
+        info.fremtype_map[1].0 = "wt".to_string();
+        let err = generate_frem_model(
+            crate::test_models::ONE_CPT_ORAL_2,
+            &model,
+            &info,
+            Path::new("t.csv"),
+            None,
         )
         .unwrap_err();
-        assert!(err.contains("not among the selected"), "got: {err}");
+        assert_eq!(err, want);
+    }
+
+    /// #3533: a categorical resolves to its column by the name rule, so `race` over a
+    /// column `RACE` is expanded into indicators (before, it found no levels and RACE
+    /// was modelled as continuous). One that reads no column (`Race`) is refused
+    /// rather than silently left unexpanded. Dies under: the categorical map restored
+    /// to `c.clone()` (first assertion), or its not-found error turned back into a
+    /// fallback to the name as written (second).
+    #[test]
+    fn a_categorical_resolves_by_the_name_rule_and_a_missing_one_is_refused() {
+        let pop = make_test_population_with_race();
+        let model = make_test_model();
+        let covs = ["WT".to_string(), "RACE".to_string()];
+        let (_, info) =
+            transform_dataset_for_frem(&pop, &model, &covs, &["race".to_string()], None).unwrap();
+        assert_eq!(info.covariate_names, ["WT", "RACE_2", "RACE_3"]);
+        let err = transform_dataset_for_frem(&pop, &model, &covs, &["Race".to_string()], None)
+            .unwrap_err();
+        assert!(err.starts_with("FREM categorical covariate 'Race' not found in dataset"), "{err}");
+    }
+
+    /// #3533: with `WT` and `wt` both declared, `covariates = ["wt"]` selects `wt`.
+    /// Dies under: the first case-insensitive `find` restored (selects `WT`).
+    #[test]
+    fn resolve_covariates_filter_selects_the_declaration_spelt_as_written() {
+        let decls =
+            vec![decl("WT", CovariateKind::Continuous), decl("wt", CovariateKind::Categorical)];
+        let (covs, cats) =
+            resolve_frem_covariates(&["wt".to_string()], None, Some(&decls)).unwrap();
+        assert_eq!((covs, cats), (vec!["wt".to_string()], vec!["wt".to_string()]));
+        // `WT` over `Wt` and `wT`, neither spelt as written: refused, not the first.
+        let twins =
+            vec![decl("Wt", CovariateKind::Continuous), decl("wT", CovariateKind::Continuous)];
+        let err = resolve_frem_covariates(&["WT".to_string()], None, Some(&twins)).unwrap_err();
+        assert!(err.starts_with("E_FREM_AMBIGUOUS_COLUMN: FREM covariate `WT`"), "{err}");
+        assert!(err.contains("`Wt` and `wT`"), "{err}");
+    }
+
+    /// #3533: a categorical override resolves to the selected declaration's name.
+    #[test]
+    fn resolve_covariates_categorical_override_is_canonicalised() {
+        let decls = vec![decl("WT", CovariateKind::Continuous)];
+        let (_, cats) =
+            resolve_frem_covariates(&[], Some(&["wt".to_string()]), Some(&decls)).unwrap();
+        assert_eq!(cats, ["WT"]);
     }
 
     fn make_test_population_with_race() -> Population {
@@ -2464,7 +2559,6 @@ mod tests {
         // 3 subjects with RACE: 1 (most common), 2, 3
         for (id, race) in &[("1", 1.0), ("2", 1.0), ("3", 2.0), ("4", 3.0)] {
             subjects.push(Subject {
-                obs_rgroup: Vec::new(),
                 id: id.to_string(),
                 doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
                 obs_times: vec![1.0],
@@ -2477,25 +2571,8 @@ mod tests {
                     m.insert("RACE".to_string(), *race);
                     m
                 },
-                dose_covariates: Vec::new(),
-                obs_covariates: Vec::new(),
-                pk_only_times: Vec::new(),
-                pk_only_raw_times: Vec::new(),
-                reset_period_times: Vec::new(),
-                pk_only_covariates: Vec::new(),
-                reset_times: Vec::new(),
-                reset_covariates: Vec::new(),
                 cens: vec![0],
-                occasions: Vec::new(),
-                obs_l2: Vec::new(),
-                dose_occasions: Vec::new(),
-                reset_occasions: Vec::new(),
-                pk_only_occasions: Vec::new(),
-                fremtype: Vec::new(),
-                obs_records: Vec::new(),
-                endpoint_covariates: Vec::new(),
-                filled_cells: Vec::new(),
-                simulated_mixnum: None,
+                ..Default::default()
             });
         }
         Population {
@@ -2564,8 +2641,7 @@ mod tests {
         // NCI-like binary covariate (levels 0, 1) should NOT be expanded.
         let mut pop = make_test_population();
         for (i, subj) in pop.subjects.iter_mut().enumerate() {
-            subj.covariates
-                .insert("NCI".to_string(), if i == 0 { 0.0 } else { 1.0 });
+            subj.covariates.insert("NCI".to_string(), if i == 0 { 0.0 } else { 1.0 });
         }
         pop.covariate_names.push("NCI".to_string());
 
@@ -2615,10 +2691,7 @@ mod tests {
             let parts: Vec<&str> = l.split(',').collect();
             parts[id_col] == "2" && parts[ft_col] == "200"
         });
-        assert!(
-            subj2_ht.is_none(),
-            "Subject 2 should not have HT pseudo-obs (HT is missing)"
-        );
+        assert!(subj2_ht.is_none(), "Subject 2 should not have HT pseudo-obs (HT is missing)");
 
         // Subject 1 should have the HT pseudo-obs row.
         let subj1_ht = lines.iter().find(|l| {
@@ -2635,7 +2708,6 @@ mod tests {
         let mut pop = make_test_population();
         // Add a third subject.
         pop.subjects.push(Subject {
-            obs_rgroup: Vec::new(),
             id: "3".to_string(),
             observations: vec![3.0],
             obs_times: vec![1.0],
@@ -2649,25 +2721,8 @@ mod tests {
                 m.insert("RACE".to_string(), 2.0);
                 m
             },
-            dose_covariates: Vec::new(),
-            obs_covariates: Vec::new(),
-            pk_only_times: Vec::new(),
-            pk_only_raw_times: Vec::new(),
-            reset_period_times: Vec::new(),
-            pk_only_covariates: Vec::new(),
-            reset_times: Vec::new(),
-            reset_covariates: Vec::new(),
             cens: vec![0],
-            occasions: Vec::new(),
-            obs_l2: Vec::new(),
-            dose_occasions: Vec::new(),
-            reset_occasions: Vec::new(),
-            pk_only_occasions: Vec::new(),
-            fremtype: Vec::new(),
-            obs_records: Vec::new(),
-            endpoint_covariates: Vec::new(),
-            filled_cells: Vec::new(),
-            simulated_mixnum: None,
+            ..Default::default()
         });
         // Subject 1: RACE=1, Subject 2: RACE=-99
         pop.subjects[0].covariates.insert("RACE".to_string(), 1.0);
@@ -2698,10 +2753,7 @@ mod tests {
             let parts: Vec<&str> = l.split(',').collect();
             parts[id_col] == "2" && parts[ft_col] == "200"
         });
-        assert!(
-            subj2_race.is_none(),
-            "Subject 2 should not have RACE pseudo-obs (missing)"
-        );
+        assert!(subj2_race.is_none(), "Subject 2 should not have RACE pseudo-obs (missing)");
     }
 
     #[test]
@@ -2724,9 +2776,7 @@ mod tests {
     #[test]
     fn a_non_gaussian_endpoint_is_rejected_by_name() {
         let src = std::fs::read_to_string("examples/pktte_joint.ferx").unwrap();
-        let m = crate::parser::model_parser::parse_full_model(&src)
-            .unwrap()
-            .model;
+        let m = crate::parser::model_parser::parse_full_model(&src).unwrap().model;
         let (pop, _) = crate::api::read_population_for(
             &m,
             &None,
@@ -2739,10 +2789,7 @@ mod tests {
         .unwrap();
         let err = transform_dataset_for_frem(&pop, &m, &["WT".to_string()], &[], None)
             .expect_err("joint model must be refused");
-        assert!(
-            err.contains("E_FREM_NON_GAUSSIAN_ENDPOINT") && err.contains("CMT [3]"),
-            "{err}"
-        );
+        assert!(err.contains("E_FREM_NON_GAUSSIAN_ENDPOINT") && err.contains("CMT [3]"), "{err}");
 
         let err = prepare_frem(
             Path::new("examples/pktte_joint.ferx"),
@@ -2759,9 +2806,7 @@ mod tests {
 
         // The binary arm of `has_non_gaussian()` trips the same guard.
         let src = std::fs::read_to_string("examples/binary_logistic.ferx").unwrap();
-        let m = crate::parser::model_parser::parse_full_model(&src)
-            .unwrap()
-            .model;
+        let m = crate::parser::model_parser::parse_full_model(&src).unwrap().model;
         let (pop, _) = crate::api::read_population_for(
             &m,
             &None,
@@ -2774,9 +2819,6 @@ mod tests {
         .unwrap();
         let err = transform_dataset_for_frem(&pop, &m, &["X".to_string()], &[], None)
             .expect_err("binary model must be refused");
-        assert!(
-            err.contains("E_FREM_NON_GAUSSIAN_ENDPOINT") && err.contains("CMT [3]"),
-            "{err}"
-        );
+        assert!(err.contains("E_FREM_NON_GAUSSIAN_ENDPOINT") && err.contains("CMT [3]"), "{err}");
     }
 }

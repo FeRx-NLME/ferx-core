@@ -49,7 +49,6 @@ This is the contents of [`examples/warfarin_data_selection.ferx`](https://github
 [fit_options]
   method   = foce
   maxiter  = 300
-  gradient = fd
 ```
 
 The `[data_selection]` block accepts two optional directives:
@@ -61,7 +60,9 @@ The `[data_selection]` block accepts two optional directives:
 
 Only one of `ignore` / `accept` may be specified per model.
 
-The filter expression can reference any column in the dataset (`DV`, `TIME`, `OCC`, `CMT`, covariates, …). Dose rows (`EVID = 1`) are never dropped regardless of the filter, preserving dose history for all subjects.
+The filter expression can reference any column in the dataset (`DV`, `TIME`, `OCC`, `CMT`, covariates, …). Dose rows (`EVID = 1`) are filtered like any other row: a dose row that matches an `ignore` rule, or fails an `accept` rule, is dropped and counted as an excluded dose in the exclusion summary. A subject left with observations but no dose gets a warning that its predictions will be undefined.
+
+The example's `ignore = DV < 1.0` keeps the doses only because their `DV` is missing (`.`), and a comparison on a missing cell never matches. If your dose rows carry `DV = 0`, guard the rule with `ignore = EVID == 0 && DV < 1.0`; see [Missing and unreadable cells](../model-file/data-selection.qmd#missing-and-unreadable-cells).
 
 ## Running the fit
 
@@ -84,12 +85,12 @@ The console summary reports how many observations were excluded:
 Data: 32 subjects, 192 observations (12 excluded by data_selection)
 ```
 
-Excluded rows do not contribute to the OFV, EBE optimisation, or sdtab output. Dose rows are always retained.
+Excluded rows do not contribute to the OFV, EBE optimisation, or sdtab output. An excluded dose row is removed from the subject's dose history, so later predictions no longer include it.
 
 ## Tips
 
 - **Prefer `ignore` for LLOQ exclusion** — `ignore = DV < lloq` is the direct analogue of NONMEM `IGNORE=(DV.LT.lloq)`.
-- **Column names are case-insensitive** — `ignore = dv < 1.0` and `ignore = DV < 1.0` are equivalent.
+- **Standard column names are case-insensitive** — `ignore = dv < 1.0` and `ignore = DV < 1.0` are equivalent. A covariate column reads the header spelt as written, else its one all-upper- or all-lower-case spelling ([Supported columns](../model-file/data-selection.qmd#supported-columns)).
 - **Combine with `[data_selection]` for study-design subsets**: `accept = OCC == 1` restricts the fit to the first occasion without touching the data file.
-- **Dose rows are protected**: the engine never excludes EVID=1 rows, so PK history is always complete even when observations are filtered.
+- **Dose rows are filtered too**: a rule meant for observations can remove doses. Restrict it with `EVID == 0 && …` when it should touch observations only. An `accept` rule keeps only the rows it matches, doses included, so `accept = OCC == 1` also drops the doses of later occasions.
 - **LOQ-censored observations**: if you use the M3 method (`[fit_options] bloq = m3`) alongside `[data_selection]`, set the filter so censored rows (`CENS != 0`) are *not* excluded — the M3 likelihood uses them. Use a tighter filter or remove the `ignore` entirely and rely on M3 alone.

@@ -1,0 +1,26 @@
+# Closed-form twin of init_seed_tie_fit.ferx (#3142): `pk one_cpt_iv` with an
+# `[initial_conditions]` baseline in place of `[odes] init(...)`. NONMEM lays `A_0` down at a
+# subject's first record, so IDs 8 / 9 of trough_tie.csv (first record at TIME 10) read the
+# seed, 14, at 10. Judged against trough_tie.ctl's closed forms by tests/trough_tie.rs.
+
+[parameters]
+  theta TVCL(5.0, 0.0, 1e15)
+  theta TVV(50.0, 0.0, 1e15)
+  theta TVBASE(10.0, 0.0, 1e15)
+  sigma PROP ~ 0.01
+[individual_parameters]
+  CL   = TVCL
+  V    = TVV
+  BASE = TVBASE * WT
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[initial_conditions]
+  init(central) = BASE
+[covariates]
+  WT continuous
+[error_model]
+  DV ~ proportional(PROP)
+[fit_options]
+  method = focei
+  maxiter = 0
+  covariance = false

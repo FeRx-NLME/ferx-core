@@ -83,7 +83,7 @@
 //!   integrator does traverse `(0, ALAG]`, but the compartment is empty there, so the
 //!   `TAD` term multiplies zero.
 //! - `tad_lag_A.ctl` / `tad_lag_B.ctl` — single-dose and two-dose controls;
-//!   outputs in `results/tad_lag_{A,B}.{ext,lst}`.
+//!   outputs in `results/tad_lag_{A,B}.{ext,nm.json}`.
 //! - `tad_lag_{A,B}_fit.ferx` — the matching ferx models.
 //! - `data/tad_lag_{A,B}.csv` — the same CSVs (dose `CMT=1`, obs `CMT=1`, so no
 //!   re-keying is needed between engines).
@@ -141,9 +141,7 @@ const MODEL: &str = r"
 /// brittle to any unrelated stepper or `inner_tol` change, so it gets its own, looser bound
 /// that still rejects its own pre-#1070 delta of 0.107.
 fn run_anchor(data: &str, nonmem_ofv: f64, tolerance: f64) {
-    let model = parse_full_model(MODEL)
-        .expect("TAD + lagtime model must parse")
-        .model;
+    let model = parse_full_model(MODEL).expect("TAD + lagtime model must parse").model;
     let pop = read_nonmem_csv(Path::new(data), None, None).expect("anchor data must load");
 
     let opts = FitOptions {
@@ -173,9 +171,7 @@ fn run_anchor(data: &str, nonmem_ofv: f64, tolerance: f64) {
     // "the analytic chain carries the lagtime term" from "something quietly stopped
     // claiming the model" (#1070).
     assert!(
-        res.gradient_method_inner
-            .to_lowercase()
-            .contains("analytic"),
+        res.gradient_method_inner.to_lowercase().contains("analytic"),
         "#1070: a TAD-reading RHS under an estimated lagtime must be served analytically, \
          but the inner gradient reports `{}`",
         res.gradient_method_inner
@@ -188,13 +184,16 @@ fn run_anchor(data: &str, nonmem_ofv: f64, tolerance: f64) {
     // is not: any per-subject decline reaching these 12 subjects would send the fit to FD,
     // which is also right here (see the table above), so the OFV assertion would still pass
     // while the model-level string still read "analytic" and this anchor quietly stopped
-    // exercising the analytic chain at all. The FD-fallback warning IS per-subject.
+    // exercising the analytic chain at all. The FD-fallback warning IS per-subject: one
+    // phrase per producer, as it is written (inner, outer, compiled plan). The filter this
+    // replaced matched none of them (#3510 review r2, F1).
     let fd_fallbacks: Vec<&String> = res
         .warnings
         .iter()
         .filter(|w| {
-            let l = w.to_lowercase();
-            l.contains("finite difference") || l.contains("fd fallback") || l.contains("falls back")
+            w.contains("use finite-difference inner gradients")
+                || w.contains("could not be given the exact analytic outer gradient")
+                || w.contains("W_PLAN_FD_FALLBACK")
         })
         .collect();
     assert!(

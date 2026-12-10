@@ -90,11 +90,7 @@ fn bc_model(lambda: f64) -> String {
     )
 }
 fn td_model() -> String {
-    model(
-        "TVCL * exp(tdist(ETA_CL, NU))",
-        "  theta NU(5.0, 3.0, 100.0, FIX)",
-        "",
-    )
+    model("TVCL * exp(tdist(ETA_CL, NU))", "  theta NU(5.0, 3.0, 100.0, FIX)", "")
 }
 
 /// The ferx FOCEI evaluation at the declared parameters (`outer_maxiter = 0`
@@ -102,11 +98,8 @@ fn td_model() -> String {
 fn evaluate(src: &str) -> (FitResult, Population) {
     let parsed = parse_full_model(src).expect("the ferx model must parse");
     let pop = read_nonmem_csv(Path::new(DATA), None, None).expect("the dataset must load");
-    let options = FitOptions {
-        outer_maxiter: 0,
-        run_covariance_step: false,
-        ..parsed.fit_options.clone()
-    };
+    let options =
+        FitOptions { outer_maxiter: 0, run_covariance_step: false, ..parsed.fit_options.clone() };
     let result = fit(&parsed.model, &pop, &parsed.model.default_params, &options)
         .expect("the evaluation must run");
     assert!(result.ofv.is_finite(), "ferx OFV is not finite");
@@ -118,12 +111,8 @@ fn nonmem_rows(file: &str, skip: usize) -> Vec<HashMap<String, f64>> {
     let text = std::fs::read_to_string(Path::new("nonmem_anchor/results").join(file))
         .unwrap_or_else(|e| panic!("{file} must be readable: {e}"));
     let mut lines = text.lines().skip(skip);
-    let header: Vec<String> = lines
-        .next()
-        .expect("a header line")
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
+    let header: Vec<String> =
+        lines.next().expect("a header line").split_whitespace().map(str::to_string).collect();
     lines
         .map(|l| {
             header
@@ -174,19 +163,18 @@ fn worst_errors(result: &FitResult, pop: &Population, stem: &str) -> (f64, f64) 
 
 /// One shaped arm against NONMEM: ΔOFV vs the null, posthoc η, `IPRED`. Also
 /// asserts the evaluation ran on the analytic gradient, not an FD fallback —
-/// the dual path is what a shaped ETA must not lose.
+/// the compiled plan is what a shaped ETA must not lose.
 ///
 /// Unlike `additive_covariate_nonmem_anchor`'s dataset, this one shows no
 /// absolute-objective offset between the engines, so the absolute OFV is
 /// checked too, not only the difference.
 ///
-/// Measured worst over the three arms (Linux aarch64 via `tools/linux-test.sh`
-/// and macOS arm64 print the same digits): ΔOFV
-/// 1.9e-7, absolute OFV 1.3e-7, posthoc η 2.7e-8, `IPRED` 4.3e-8 relative — the
-/// null twin alone reads η 1.3e-8 / `IPRED` 2.5e-8, so the transform adds
-/// nothing measurable. Bounds 2e-6 (OFV) / 3e-7 (η) / 5e-7 (`IPRED`): ~10×
-/// headroom, and six orders below the smallest shape effect anchored (ΔOFV
-/// 0.72).
+/// Measured worst over the three arms after the port to compiled plans (#2939), the same
+/// digits on Linux aarch64 (`tools/linux-test.sh`) and macOS arm64: ΔOFV 4.8e-8, absolute
+/// OFV 3.3e-8, posthoc η 2.2e-8, `IPRED` 3.0e-8 relative — the null twin alone reads η
+/// 1.5e-8 / `IPRED` 2.3e-8, so the transform adds nothing measurable. Bounds 5e-7 (OFV) /
+/// 3e-7 (η) / 5e-7 (`IPRED`): 10–17× headroom, and six orders below the smallest shape
+/// effect anchored (ΔOFV 0.72).
 fn check_arm(src: &str, stem: &str, nm_ofv: f64) {
     let (null, _) = evaluate(&null_model());
     let (arm, pop) = evaluate(src);
@@ -202,15 +190,8 @@ fn check_arm(src: &str, stem: &str, nm_ofv: f64) {
         (d_ferx - d_nm).abs(),
         arm.ofv
     );
-    assert!(
-        (d_ferx - d_nm).abs() < 2e-6,
-        "{stem}: ΔOFV {d_ferx} vs {d_nm}"
-    );
-    assert!(
-        (arm.ofv - nm_ofv).abs() < 2e-6,
-        "{stem}: OFV {} vs {nm_ofv}",
-        arm.ofv
-    );
+    assert!((d_ferx - d_nm).abs() < 5e-7, "{stem}: ΔOFV {d_ferx} vs {d_nm}");
+    assert!((arm.ofv - nm_ofv).abs() < 5e-7, "{stem}: OFV {} vs {nm_ofv}", arm.ofv);
     assert!(eta < 3e-7, "{stem}: worst η error {eta:e}");
     assert!(ipred < 5e-7, "{stem}: worst IPRED error {ipred:e}");
 }
@@ -253,7 +234,7 @@ fn the_null_twin_matches_nonmem() {
         r.ofv
     );
     assert!(
-        eta < 3e-7 && ipred < 5e-7 && (r.ofv - NM_OFV_NULL).abs() < 2e-6,
+        eta < 3e-7 && ipred < 5e-7 && (r.ofv - NM_OFV_NULL).abs() < 5e-7,
         "null: η {eta:e}, IPRED {ipred:e}"
     );
 }
@@ -271,15 +252,9 @@ fn the_shape_is_what_is_being_anchored() {
         ("eta_shape_td", NM_OFV_TD),
     ] {
         let d = nm - NM_OFV_NULL;
-        assert!(
-            d.abs() > 0.5,
-            "{stem}: the shape moves NONMEM's objective by {d}"
-        );
+        assert!(d.abs() > 0.5, "{stem}: the shape moves NONMEM's objective by {d}");
         let (eta, _) = worst_errors(&null, &pop, stem);
-        assert!(
-            eta > 1e-2,
-            "{stem}: an unshaped model is {eta:e} from the shaped EBEs"
-        );
+        assert!(eta > 1e-2, "{stem}: an unshaped model is {eta:e} from the shaped EBEs");
     }
 }
 
@@ -290,11 +265,7 @@ fn the_shape_is_what_is_being_anchored() {
 #[test]
 fn saem_estimates_a_free_shape_theta() {
     use ferx_core::types::EstimationMethod;
-    let src = model(
-        "TVCL * exp(boxcox(ETA_CL, LAMBDA))",
-        "  theta LAMBDA(0.01, -3.0, 3.0)",
-        "",
-    );
+    let src = model("TVCL * exp(boxcox(ETA_CL, LAMBDA))", "  theta LAMBDA(0.01, -3.0, 3.0)", "");
     let parsed = parse_full_model(&src).expect("the ferx model must parse");
     let pop = read_nonmem_csv(Path::new(DATA), None, None).expect("the dataset must load");
     let options = FitOptions {
@@ -310,9 +281,5 @@ fn saem_estimates_a_free_shape_theta() {
     assert!(r.ofv.is_finite(), "SAEM OFV {}", r.ofv);
     let i = r.theta_names.iter().position(|n| n == "LAMBDA").unwrap();
     eprintln!("SAEM λ after 50 iterations: {}", r.theta[i]);
-    assert!(
-        r.theta[i].is_finite() && (r.theta[i] - 0.01).abs() > 1e-3,
-        "λ = {}",
-        r.theta[i]
-    );
+    assert!(r.theta[i].is_finite() && (r.theta[i] - 0.01).abs() > 1e-3, "λ = {}", r.theta[i]);
 }

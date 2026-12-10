@@ -1,4 +1,12 @@
 [toolchain]
-# The Enzyme autodiff path was retired (Dual2 analytic sensitivities replace it),
-# so a stock nightly toolchain is sufficient — no custom Enzyme channel needed.
-channel = "nightly"
+# Stable: the toolchain users build with (ferx-r forces it too). Nothing here needs an
+# unstable feature; the one nightly left is the dated pin in tools/update-public-api.sh,
+# which rustdoc JSON needs (#3238).
+channel = "stable"
+# rust-analyzer so find-references works in agent sessions: grep and tree-sitter
+# miss `crate::…`-qualified and macro-generated uses (#2637). CI never reads this
+# list — every workflow job that runs cargo sets `RUSTUP_TOOLCHAIN`, which makes
+# rustup ignore this file (components included), and each job installs exactly the
+# components it uses.
+# `tests/ci_toolchain_override.rs` pins that every such job keeps the override.
+components = ["rust-analyzer", "clippy", "rustfmt"]

@@ -9,6 +9,8 @@ ferx-core models are defined in `.ferx` files using a declarative DSL. Each file
 
 Fitting a model-based meta-analysis of arm-level summary data? Start at [Model-based meta-analysis: start here](mbma.qmd).
 
+Response data without drug concentrations? See [K-PD Models](kpd.qmd).
+
 ## Block Overview
 
 | Block | Required | Purpose |
@@ -32,6 +34,7 @@ Fitting a model-based meta-analysis of arm-level summary data? Start at [Model-b
 | `[scaling]` | No | Compartment scaling / observation readouts |
 | `[simulation]` | No | Define a simulation trial design |
 | `[binary_model]` | No | Binary / logistic endpoint (needs `--features survival`) |
+| `[count_model]` | No | Poisson / negative-binomial count endpoint (needs `--features survival`) |
 | `[event_model]` | No | Time-to-event endpoint (needs `--features survival`) |
 | `[markov_model]` | No | Continuous-time Markov endpoint (needs `--features markov`) |
 
@@ -51,8 +54,9 @@ likewise the set *this* build accepts, so a default build does not advertise
 `[initial_values]` is **not** a block. Initial estimates are declared inline in
 `[parameters]` (`theta NAME(init, lower, upper)`, `omega NAME ~ variance`); the
 separate block predates that and has not been read for several releases. A file
-still carrying one is now rejected with `E_DEPRECATED_BLOCK` naming the
-replacement — delete the block.
+still carrying one parses, with a `W_DEPRECATED_BLOCK` warning naming the
+replacement: the block's contents are ignored, exactly as they have been for
+several releases, so deleting it cannot change the fit — delete the block.
 
 ## Model name
 

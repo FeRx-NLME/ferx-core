@@ -134,19 +134,14 @@ fn wrapper_calls(src: &str) -> Vec<(usize, String)> {
     out
 }
 
-/// `(file under src/, trimmed line)` of the emptiness tests that ask about the
+/// `(repo-relative file, trimmed line)` of the emptiness tests that ask about the
 /// `block_sigma` declaration itself, not about whether `R` is dense.
 const ALLOWED: &[(&str, &str, &str)] = &[
     // Reporting: the `block_sigma` ρ is reported as its own block (a serial ρ is a θ).
     (
-        "src/io/output.rs",
-        "if !result.residual_correlations.is_empty() {",
-        "reports the block_sigma rows",
-    ),
-    (
-        "src/io/fitrx.rs",
-        "let residual_correlation_fixed_resolved = if w.sigma.residual_correlations.is_empty() {",
-        "round-trips the block_sigma FIX flags",
+        "crates/ferx-model/src/types/estimates_json.rs",
+        "if result.residual_correlations.is_empty() {",
+        "block_sigma_section: reports the block_sigma rows (moved from output.rs, #2911; into ferx-model, #3041)",
     ),
     (
         "src/estimation/uncertainty_samples.rs",
@@ -158,9 +153,22 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "if template.residual_correlations.is_empty() {",
         "SE of the packed block_sigma ρ coordinates; None (not Some([])) without any",
     ),
+    // The SDE variance recording has θ‖σ leaves and no `block_sigma` ρ leaves (#3126, #3127):
+    // a declared ρ declines to FD. A serial correlation on an SDE model never reaches it: model
+    // validation refuses it (`E_RESIDUAL_CORRELATION_SCOPE`, `scope_refuses_m3_and_sde`).
+    (
+        "crates/ferx-model/src/sens/ode_adjoint.rs",
+        "if model.is_sde() && !model.residual_correlations.is_empty() {",
+        "recorder_in_scope: block_sigma × SDE has no ρ leaves on the EKF variance recording",
+    ),
+    (
+        "crates/ferx-model/src/sens/ode_adjoint.rs",
+        "if !model.residual_correlations.is_empty() {",
+        "record_sde_rows: the same decline for the per-row callers that skip the model gate",
+    ),
     // The declaration's own validation.
     (
-        "src/parser/model_parser.rs",
+        "crates/ferx-model/src/parser/model_parser.rs",
         "if correlations.is_empty() {",
         "validate_residual_correlations: checks the declared block_sigma pairs",
     ),
@@ -182,7 +190,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     // Per-observation diagonal: the within-observation `combined(...)` term is a
     // property of the block_sigma pairs, never of R's off-diagonal shape.
     (
-        "src/stats/residual_error.rs",
+        "crates/ferx-model/src/stats/residual_error.rs",
         "if correlations.is_empty() {",
         "variance_at_with_correlations (and its unguarded `_raw` twin, #2441) / \
          compute_r_diag_with_correlations / compute_iwres_with_correlations: diagonal only",
@@ -192,7 +200,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
 /// How many times each allowed `(file, line)` may occur.
 fn allowed_count(file: &str, line: &str) -> usize {
     match (file, line) {
-        ("src/stats/residual_error.rs", "if correlations.is_empty() {") => 4,
+        ("crates/ferx-model/src/stats/residual_error.rs", "if correlations.is_empty() {") => 4,
         _ => 1,
     }
 }
@@ -206,12 +214,12 @@ where
     // directory to `tests/slow_test_path_filter.rs`.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut sources = Vec::new();
-    rust_sources(&root.join("src"), &mut sources);
-    assert!(
-        sources.len() > 50,
-        "found only {} sources under src/",
-        sources.len()
-    );
+    // The engine is split across two crates (#3041): the model/numerics layer lives in
+    // `crates/ferx-model`, so a guard that walked only `src/` would silently stop seeing it.
+    for dir in ["src", "crates/ferx-model/src"] {
+        rust_sources(&root.join(dir), &mut sources);
+    }
+    assert!(sources.len() > 50, "found only {} engine sources", sources.len());
     let mut hits = Vec::new();
     for path in &sources {
         let src = std::fs::read_to_string(path).expect("source file is valid UTF-8");
@@ -246,11 +254,7 @@ fn the_scanners_see_gates_and_calls_and_skip_test_modules() {
     let prod = production_part(src);
     let gates: Vec<usize> = emptiness_tests(&prod).into_iter().map(|(n, _)| n).collect();
     // 16: a rustfmt-wrapped chain; 20 is the same shape on a non-correlation field.
-    assert_eq!(
-        gates,
-        vec![1, 4, 13, 16],
-        "gates on lines 1, 4, 13 and 16 only"
-    );
+    assert_eq!(gates, vec![1, 4, 13, 16], "gates on lines 1, 4, 13 and 16 only");
     let calls: Vec<usize> = wrapper_calls(&prod).into_iter().map(|(n, _)| n).collect();
     assert_eq!(calls, vec![5, 7], "wrapper calls on lines 5 and 7 only");
 }
@@ -291,10 +295,8 @@ fn no_production_code_tests_residual_correlations_for_emptiness() {
 
 #[test]
 fn no_production_code_calls_a_block_sigma_only_dense_builder() {
-    let offenders: Vec<String> = scan(wrapper_calls)
-        .into_iter()
-        .map(|(f, n, l)| format!("{f}:{n}: {l}"))
-        .collect();
+    let offenders: Vec<String> =
+        scan(wrapper_calls).into_iter().map(|(f, n, l)| format!("{f}:{n}: {l}")).collect();
     assert!(
         offenders.is_empty(),
         "production code calls a `pub` dense-R builder that takes `&[ResidualCorrelation]`. \

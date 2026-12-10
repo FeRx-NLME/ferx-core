@@ -1,5 +1,5 @@
 $PROBLEM #1716 density anchor: `density lognormal` as its affine Gaussian twin
-; ferx: `omega ETA_CL ~ 0.2 density lognormal`, CL = TVCL * ETA_CL: the effect has
+; ferx: `omega ETA_CL ~ 0.2 density lognormal_mean` (named `lognormal` when this ran), CL = TVCL * ETA_CL: the effect has
 ; mean 1 and variance 0.2, so ln(effect) ~ N(-S/2, S), S = ln(1 + 0.2). NONMEM has no
 ; such prior, but the same marginal model is this Gaussian stream:
 ;   CL = TVCL * EXP(SQRT(S)*ETA(1) - S/2), ETA(1) ~ N(0, 1) FIX.

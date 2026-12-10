@@ -9,7 +9,7 @@
 //!
 //! # BIC variants
 //!
-//! `FitResult::bic` is the classical `OFV + p·ln(n_obs)`. Pharmpy's `iivsearch`
+//! `FitResult::bic` is the classical `ofv_data + p·ln(n_obs)`. Pharmpy's `iivsearch`
 //! and `modelsearch` rank on the Delattre et al. (2014) *mixed* BIC instead,
 //! which penalises population parameters of the random-effects class on
 //! `ln(n_subjects)` and the rest on `ln(n_obs)` — ranking IIV structures on the
@@ -28,6 +28,8 @@
 //! initial estimates is ranked on an OFV that says nothing about the model.
 //! [`check_strictness`] evaluates the pyDarwin-style gates and returns the
 //! *reasons*, so a search report can say why a candidate was excluded.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use nalgebra::DMatrix;
 use serde::{Deserialize, Serialize};
@@ -56,27 +58,10 @@ pub enum BicType {
     Fixed,
 }
 
-impl BicInputs {
-    /// Total free parameters in the tally; equals `FitResult::n_parameters`
-    /// for a result produced by `fit()`.
-    pub fn n_free(&self) -> usize {
-        self.theta_random + self.theta_fixed + self.omega + self.kappa + self.sigma
-    }
-
-    /// Free parameters penalised on `ln(n_subjects)` by the mixed BIC.
-    pub fn n_random_class(&self) -> usize {
-        self.theta_random + self.omega + self.kappa + if self.sigma_random { self.sigma } else { 0 }
-    }
-
-    /// Free parameters penalised on `ln(n_obs)` by the mixed BIC.
-    pub fn n_fixed_class(&self) -> usize {
-        self.theta_fixed + if self.sigma_random { 0 } else { self.sigma }
-    }
-}
-
 /// The BIC of a fit under one of the four penalty conventions.
 ///
-/// `OFV + penalty`, where the penalty is:
+/// `FitResult::ofv_data + penalty`: the −2 log L without any prior penalty (#3399), as
+/// in `FitResult::bic`. The penalty is:
 ///
 /// | kind     | penalty |
 /// |----------|---------|
@@ -90,15 +75,16 @@ impl BicInputs {
 /// time-to-event records). `Fixed` therefore reproduces `FitResult::bic`
 /// exactly.
 ///
-/// Returns `NaN` when the tally cannot support the penalty: a bundle saved
-/// before the tally existed (all-zero counts with `n_parameters > 0`), or a
-/// zero subject / record count under a convention that needs its log. A
-/// count of zero never needs a log — every variant is `ofv` for a fit with no
+/// Returns `NaN` when the fit has no information criterion (`FitResult::bic` is `None`,
+/// #2973), or when the tally cannot support the penalty: a hand-built result
+/// (all-zero counts with `n_parameters > 0`), or a zero subject / record count under a convention that needs its log. A
+/// count of zero never needs a log — every variant is `ofv_data` for a fit with no
 /// free parameter, whatever `n_subjects` / `n_obs` say — so the four variants
 /// agree on such a fit and `Fixed` stays equal to `FitResult::bic` on it.
 pub fn bic(result: &FitResult, kind: BicType) -> f64 {
     let inp = &result.bic_inputs;
-    if inp.n_free() != result.n_parameters {
+    // No likelihood, no information criterion (#2973): a SAEM objective is not one.
+    if result.bic.is_none() || inp.n_free() != result.n_parameters {
         return f64::NAN;
     }
     let ln_subj = || {
@@ -128,16 +114,15 @@ pub fn bic(result: &FitResult, kind: BicType) -> f64 {
         BicType::Fixed => term(result.n_parameters, &ln_obs),
         BicType::Random => term(result.n_parameters, &ln_subj),
         BicType::Iiv => term(inp.omega, &ln_subj),
-        BicType::Mixed => match (
-            term(inp.n_random_class(), &ln_subj),
-            term(inp.n_fixed_class(), &ln_obs),
-        ) {
-            (Some(r), Some(f)) => Some(r + f),
-            _ => None,
-        },
+        BicType::Mixed => {
+            match (term(inp.n_random_class(), &ln_subj), term(inp.n_fixed_class(), &ln_obs)) {
+                (Some(r), Some(f)) => Some(r + f),
+                _ => None,
+            }
+        }
     };
     match penalty {
-        Some(p) => result.ofv + p,
+        Some(p) => result.ofv_data + p,
         None => f64::NAN,
     }
 }
@@ -149,16 +134,10 @@ pub fn bic(result: &FitResult, kind: BicType) -> f64 {
 /// model must report one count. A level FIX-ed in `template` (one ferx froze, #1891)
 /// stays held: it is estimated by neither.
 pub(crate) fn counted_held_mask(
-    model: &CompiledModel,
-    template: &ModelParameters,
-    held_mask: &[bool],
+    model: &CompiledModel, template: &ModelParameters, held_mask: &[bool],
 ) -> Vec<bool> {
     let mut out = held_mask.to_vec();
-    for i in model
-        .indiv_param_partials
-        .theta_blocks
-        .profiled_theta_indices()
-    {
+    for i in model.indiv_param_partials.theta_blocks().profiled_theta_indices() {
         if !template.theta_fixed.get(i).copied().unwrap_or(false) {
             if let Some(h) = out.get_mut(i) {
                 *h = false;
@@ -177,21 +156,16 @@ pub(crate) fn counted_held_mask(
 /// segment's free entries land in one class, except `θ`, whose entries split on
 /// `CompiledModel::theta_eta_linked`.
 pub(crate) fn bic_inputs_for(
-    model: &CompiledModel,
-    template: &ModelParameters,
-    held_mask: &[bool],
-    n_obs: usize,
+    model: &CompiledModel, template: &ModelParameters, held_mask: &[bool], n_obs: usize,
 ) -> BicInputs {
     let n_theta = template.theta.len();
     let n_omega = omega_packed_len(template.omega.dim(), template.omega.diagonal);
     let n_sigma = template.sigma.values.len();
-    let n_iov = template
-        .omega_iov
+    let n_iov = template.omega_iov.as_ref().map_or(0, |m| omega_packed_len(m.dim(), m.diagonal));
+    let (n_mix_omega, n_mix_sigma) = template
+        .mixture
         .as_ref()
-        .map_or(0, |m| omega_packed_len(m.dim(), m.diagonal));
-    let (n_mix_omega, n_mix_sigma) = template.mixture.as_ref().map_or((0, 0), |mix| {
-        (mix.omega_override_addr.len(), mix.sigma_override_addr.len())
-    });
+        .map_or((0, 0), |mix| (mix.omega_override_addr.len(), mix.sigma_override_addr.len()));
     let n_rho = template.residual_correlations.len();
     debug_assert_eq!(
         held_mask.len(),
@@ -200,9 +174,7 @@ pub(crate) fn bic_inputs_for(
     );
 
     let free = |range: std::ops::Range<usize>| -> usize {
-        held_mask
-            .get(range)
-            .map_or(0, |seg| seg.iter().filter(|&&h| !h).count())
+        held_mask.get(range).map_or(0, |seg| seg.iter().filter(|&&h| !h).count())
     };
     let mut out = BicInputs {
         n_obs,
@@ -238,11 +210,12 @@ pub(crate) fn bic_inputs_for(
 ///
 /// `Default` is the pyDarwin posture: require convergence, do not require a
 /// covariance step, reject a condition number above 1000 or a parameter
-/// correlation above 0.95 *when a covariance matrix is present*, reject
-/// boundary estimates and init stalls. [`Strictness::none`] turns every gate
+/// correlation above 0.95 or a θ relative standard error above 1000 % *when a
+/// covariance matrix is present*, reject boundary estimates and init stalls.
+/// The RSE bound is ferx's addition to the pyDarwin posture (#1557). [`Strictness::none`] turns every gate
 /// off for a "rank everything, report everything" run.
 ///
-/// The two threshold gates are evaluated only when their input exists — a fit
+/// The three threshold gates are evaluated only when their input exists — a fit
 /// without a covariance matrix has no condition number to test. Combine them
 /// with `require_covariance` to make them mandatory; on their own they report
 /// the untestable case in [`StrictnessVerdict::skipped`] rather than failing
@@ -282,6 +255,20 @@ pub struct Strictness {
     /// Also fails a regularized covariance step — see
     /// [`max_condition_number`](Self::max_condition_number).
     pub max_correlation: Option<f64>,
+    /// Fail when any free θ's relative standard error, `100·SE/|θ|`, exceeds
+    /// this percentage — the RSE the `InflatedRse` warning reports, read by the
+    /// same function, so the gate and the warning agree on which θ have one (a
+    /// θ with `|θ| ≤ 1e-12` or a non-finite SE has none). θ only; Ω and σ are
+    /// not read. Default 1000: far above the warning's 50 %, so it excludes a
+    /// non-identified candidate — a collapsed peripheral whose covariance step
+    /// did not floor, with a well-conditioned matrix and RSEs in the tens of
+    /// thousands of percent (#1557) — not one that is merely imprecise.
+    ///
+    /// Also fails a regularized covariance step — see
+    /// [`max_condition_number`](Self::max_condition_number): a floored SE
+    /// understates the true one, so an RSE read from it could pass a fit it
+    /// should not.
+    pub max_rse_pct: Option<f64>,
     /// Fail a fit with a θ pinned to a declared bound — the predicate
     /// `bootstrap`'s `skip_estimate_near_boundary` applies
     /// ([`estimate_near_boundary`]).
@@ -308,6 +295,7 @@ impl Default for Strictness {
             require_covariance: false,
             max_condition_number: Some(1000.0),
             max_correlation: Some(0.95),
+            max_rse_pct: Some(1000.0),
             reject_on_boundary: true,
             reject_init_stall: true,
         }
@@ -322,6 +310,7 @@ impl Strictness {
             require_covariance: false,
             max_condition_number: None,
             max_correlation: None,
+            max_rse_pct: None,
             reject_on_boundary: false,
             reject_init_stall: false,
         }
@@ -338,7 +327,7 @@ pub struct StrictnessVerdict {
     /// gate and the value that tripped it.
     pub failures: Vec<String>,
     /// Gates that were enabled but had no input to test on this fit (no
-    /// covariance matrix, no initial estimates on an old bundle). Not failures,
+    /// covariance matrix, no initial estimates on a hand-built result). Not failures,
     /// but a search report should show them.
     pub skipped: Vec<String>,
 }
@@ -348,8 +337,7 @@ pub fn check_strictness(result: &FitResult, s: &Strictness) -> StrictnessVerdict
     let mut v = StrictnessVerdict::default();
 
     if s.require_converged && !result.converged {
-        v.failures
-            .push("did not converge (`converged = false`)".to_string());
+        v.failures.push("did not converge (`converged = false`)".to_string());
     }
 
     if s.require_covariance {
@@ -388,8 +376,7 @@ pub fn check_strictness(result: &FitResult, s: &Strictness) -> StrictnessVerdict
                 v.failures.push("condition number is NaN".to_string());
             }
             Some(cn) if cn > max_cn => {
-                v.failures
-                    .push(format!("condition number {cn:.4e} exceeds {max_cn:.4e}"));
+                v.failures.push(format!("condition number {cn:.4e} exceeds {max_cn:.4e}"));
             }
             Some(_) => {}
             None => v.skipped.push(
@@ -405,10 +392,7 @@ pub fn check_strictness(result: &FitResult, s: &Strictness) -> StrictnessVerdict
                 let n = result.covariance_matrix.as_ref().map_or(0, |c| c.nrows());
                 let names = crate::io::output::packed_param_names(result, n);
                 let name = |k: usize| {
-                    names
-                        .get(k)
-                        .cloned()
-                        .unwrap_or_else(|| format!("packed coordinate {k}"))
+                    names.get(k).cloned().unwrap_or_else(|| format!("packed coordinate {k}"))
                 };
                 v.failures.push(format!(
                     "parameter correlation |r| = {r:.4} exceeds {max_r:.4} ({} ~ {})",
@@ -424,7 +408,33 @@ pub fn check_strictness(result: &FitResult, s: &Strictness) -> StrictnessVerdict
         }
     }
 
-    // #1512: both gates above read the covariance matrix, and on a fit whose Hessian
+    if let Some(max_rse) = s.max_rse_pct {
+        match &result.se_theta {
+            Some(se) => {
+                let hits = theta_rses_above(
+                    &result.theta,
+                    &result.theta_fixed,
+                    &result.theta_names,
+                    se,
+                    max_rse,
+                );
+                if !hits.is_empty() {
+                    let list: Vec<String> =
+                        hits.iter().map(|(n, _, _, rse)| format!("{n} ({rse:.1}%)")).collect();
+                    v.failures.push(format!(
+                        "relative standard error exceeds {max_rse:.1}%: {}",
+                        list.join(", ")
+                    ));
+                }
+            }
+            None => v.skipped.push(
+                "relative standard error: no standard errors (covariance step not run or failed)"
+                    .to_string(),
+            ),
+        }
+    }
+
+    // #1512: the condition-number and correlation gates above read the covariance matrix, and on a fit whose Hessian
     // eigenvalue floor fired that matrix is not the inverse of the fit's Hessian. The floor
     // replaces a direction of near-zero (or negative) curvature with a finite one, so a
     // collapsed compartment — V2 → 0 with Q free — leaves no |r| = 1 and no large
@@ -441,23 +451,26 @@ pub fn check_strictness(result: &FitResult, s: &Strictness) -> StrictnessVerdict
     // reported variance it loads on. With the relative `floor = 1e-10·λ_max` and some `q_k² ≥ 1/n_free`,
     // that puts a reported variance ≥ ~5e11/(n_free·λ_max) — a parameter determined ~1e10×
     // worse than the best direction — so even a `minor` floor sits on a non-identified model.
-    if (s.max_condition_number.is_some() || s.max_correlation.is_some())
+    //
+    // The RSE gate reads the same matrix's diagonal, and a floored SE understates the true one
+    // (the floor raises the near-zero eigenvalue the variance divides by), so it triggers
+    // this failure too.
+    if (s.max_condition_number.is_some() || s.max_correlation.is_some() || s.max_rse_pct.is_some())
         && covariance_regularized(result)
     {
         v.failures.push(
             "covariance matrix regularized: the Hessian had a direction of negative or \
              near-zero curvature that the covariance step's eigenvalue floor replaced, so the \
-             condition number and correlations read from it describe the floored matrix, not \
+             condition number, correlations and standard errors read from it describe the \
+             floored matrix, not \
              the fit (see the `covariance_regularized` warning)"
                 .to_string(),
         );
     }
 
     if s.reject_on_boundary {
-        if let Some(entry) = result
-            .warnings_structured
-            .iter()
-            .find(|w| w.category == WarningCode::BoundaryEstimate)
+        if let Some(entry) =
+            result.warnings_structured.iter().find(|w| w.category == WarningCode::BoundaryEstimate)
         {
             let names: Vec<String> = entry
                 .details
@@ -471,13 +484,8 @@ pub fn check_strictness(result: &FitResult, s: &Strictness) -> StrictnessVerdict
                         .collect()
                 })
                 .unwrap_or_default();
-            let what = if names.is_empty() {
-                entry.message.clone()
-            } else {
-                names.join(", ")
-            };
-            v.failures
-                .push(format!("estimate pinned to a declared bound: {what}"));
+            let what = if names.is_empty() { entry.message.clone() } else { names.join(", ") };
+            v.failures.push(format!("estimate pinned to a declared bound: {what}"));
         }
     }
 
@@ -501,6 +509,31 @@ pub fn check_strictness(result: &FitResult, s: &Strictness) -> StrictnessVerdict
     v
 }
 
+/// Free (non-fixed) θ whose relative standard error `100·se/|θ|` exceeds
+/// `threshold_pct`, as `(name, estimate, se, rse_pct)`. A θ with `|θ| ≤ 1e-12`
+/// or a non-finite SE has no RSE and is never listed. The one definition behind
+/// both the `InflatedRse` warning and [`Strictness::max_rse_pct`].
+pub(crate) fn theta_rses_above(
+    theta: &[f64], theta_fixed: &[bool], theta_names: &[String], se: &[f64], threshold_pct: f64,
+) -> Vec<(String, f64, f64, f64)> {
+    let mut hits = Vec::new();
+    for (i, &est) in theta.iter().enumerate() {
+        if theta_fixed.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let se_i = se.get(i).copied().unwrap_or(f64::NAN);
+        if est.abs() <= 1e-12 || !se_i.is_finite() {
+            continue;
+        }
+        let rse = 100.0 * se_i / est.abs();
+        if rse.is_finite() && rse > threshold_pct {
+            let name = theta_names.get(i).cloned().unwrap_or_else(|| format!("THETA{}", i + 1));
+            hits.push((name, est, se_i, rse));
+        }
+    }
+    hits
+}
+
 /// Whether any θ estimate is pinned to a declared optimizer bound — the
 /// predicate behind `bootstrap`'s `skip_estimate_near_boundary` filter and
 /// [`Strictness::reject_on_boundary`].
@@ -510,10 +543,7 @@ pub fn check_strictness(result: &FitResult, s: &Strictness) -> StrictnessVerdict
 /// safety limits) is reported as `ParameterAtRunawayGuard` instead and demotes
 /// `converged` (#1118); it is not a boundary estimate in this sense.
 pub fn estimate_near_boundary(result: &FitResult) -> bool {
-    result
-        .warnings_structured
-        .iter()
-        .any(|w| w.category == WarningCode::BoundaryEstimate)
+    result.warnings_structured.iter().any(|w| w.category == WarningCode::BoundaryEstimate)
 }
 
 /// Whether the covariance step's Hessian eigenvalue floor fired on this fit (#1512).
@@ -526,8 +556,7 @@ pub fn estimate_near_boundary(result: &FitResult) -> bool {
 fn covariance_regularized(result: &FitResult) -> bool {
     result.warnings_structured.iter().any(|w| {
         w.category == WarningCode::CovarianceRegularized
-            && w.message
-                .starts_with(crate::estimation::cov_diagnostics::REGULARIZED_PREFIX)
+            && w.message.starts_with(crate::estimation::cov_diagnostics::REGULARIZED_PREFIX)
     })
 }
 
@@ -577,8 +606,7 @@ pub const INIT_STALL_REL_TOL: f64 = 1e-2;
 /// [`Strictness::reject_init_stall`].
 ///
 /// `None` when the result carries nothing to judge by: no comparable initial
-/// estimates (a `.fitrx` bundle saved before they were recorded, or
-/// shape-mismatched vectors), or free coordinates only in segments it has no
+/// estimates (a hand-built result, or shape-mismatched vectors), or free coordinates only in segments it has no
 /// initials for.
 pub fn stalled_at_init(result: &FitResult) -> Option<bool> {
     // Nothing free cannot stall. `n_parameters` counts every packed segment,
@@ -676,8 +704,8 @@ pub fn max_abs_correlation(result: &FitResult) -> Option<f64> {
 /// `kappa_is_diagonal`, never inferred from the matrix size (the packed
 /// vector also carries mixture-override and `block_sigma` coordinates, and a
 /// guessed layout would embed the Jacobian over the wrong coordinates). A
-/// result that did not record the layout — a `.fitrx` bundle saved before
-/// #1177, a hand-built result — is returned as stored, packed scale and all.
+/// hand-built result, which does not record the layout, is returned as stored, packed
+/// scale and all.
 /// `None` without a covariance matrix.
 pub fn natural_scale_covariance(result: &FitResult) -> Option<DMatrix<f64>> {
     let cov = result.covariance_matrix.as_ref()?;
@@ -715,9 +743,8 @@ pub fn natural_scale_covariance(result: &FitResult) -> Option<DMatrix<f64>> {
 fn max_abs_correlation_indexed(result: &FitResult) -> Option<(f64, usize, usize)> {
     let cov = natural_scale_covariance(result)?;
     let n = cov.nrows().min(cov.ncols());
-    let usable: Vec<usize> = (0..n)
-        .filter(|&i| cov[(i, i)] > 0.0 && cov[(i, i)].is_finite())
-        .collect();
+    let usable: Vec<usize> =
+        (0..n).filter(|&i| cov[(i, i)] > 0.0 && cov[(i, i)].is_finite()).collect();
     if usable.len() < 2 {
         return None;
     }

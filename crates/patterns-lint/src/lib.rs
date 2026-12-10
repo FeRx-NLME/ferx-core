@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 pub mod baseline;
 pub mod nan_fold;
+pub mod recorded_value_read;
 pub mod scope;
 
 /// One finding.
@@ -42,10 +43,7 @@ impl std::fmt::Display for Finding {
 /// The repo root: two levels above this crate's manifest.
 pub fn repo_root() -> PathBuf {
     let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    here.ancestors()
-        .nth(2)
-        .map(Path::to_path_buf)
-        .unwrap_or(here)
+    here.ancestors().nth(2).map(Path::to_path_buf).unwrap_or(here)
 }
 
 pub fn default_baseline_path(root: &Path) -> PathBuf {
@@ -55,7 +53,9 @@ pub fn default_baseline_path(root: &Path) -> PathBuf {
 /// Lint one source text as if it lived at `rel`.
 pub fn lint_source(rel: &str, text: &str, whole_test: bool) -> Result<Vec<Finding>, String> {
     let ast = syn::parse_file(text).map_err(|e| format!("{rel}: cannot parse: {e}"))?;
-    Ok(nan_fold::lint_file(rel, text, &ast, whole_test))
+    let mut out = nan_fold::lint_file(rel, text, &ast, whole_test);
+    out.extend(recorded_value_read::lint_file(rel, text, &ast, whole_test));
+    Ok(out)
 }
 
 /// The result of scanning a tree.
@@ -81,14 +81,10 @@ pub fn scan(root: &Path) -> Result<Scan, String> {
     use std::sync::{mpsc, Arc};
 
     let paths = scope::source_paths(root)?;
-    let index: BTreeMap<PathBuf, usize> = paths
-        .iter()
-        .enumerate()
-        .map(|(i, (_, abs))| (abs.clone(), i))
-        .collect();
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .clamp(1, paths.len().max(1));
+    let index: BTreeMap<PathBuf, usize> =
+        paths.iter().enumerate().map(|(i, (_, abs))| (abs.clone(), i)).collect();
+    let workers =
+        std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, paths.len().max(1));
 
     type Edges = Result<Vec<(PathBuf, bool)>, String>;
     let (edge_tx, edge_rx) = mpsc::channel::<(usize, Edges)>();
@@ -133,6 +129,7 @@ pub fn scan(root: &Path) -> Result<Scan, String> {
                 let mut out = Vec::new();
                 for (i, text, ast) in &mine {
                     out.extend(nan_fold::lint_file(&paths[*i].0, text, ast, flags[*i]));
+                    out.extend(recorded_value_read::lint_file(&paths[*i].0, text, ast, flags[*i]));
                 }
                 Ok(out)
             }));
@@ -153,10 +150,7 @@ pub fn scan(root: &Path) -> Result<Scan, String> {
             }
         }
         let flags = (errors.is_empty()).then(|| {
-            let initial = paths
-                .iter()
-                .map(|(rel, _)| scope::path_is_test_by_name(rel))
-                .collect();
+            let initial = paths.iter().map(|(rel, _)| scope::path_is_test_by_name(rel)).collect();
             Arc::new(scope::propagate(initial, &edges))
         });
         for tx in &flag_txs {
@@ -182,11 +176,7 @@ pub fn scan(root: &Path) -> Result<Scan, String> {
     let files = paths
         .into_iter()
         .zip(flags.iter())
-        .map(|((rel, abs), &whole_test)| scope::SourceFile {
-            rel,
-            abs,
-            whole_test,
-        })
+        .map(|((rel, abs), &whole_test)| scope::SourceFile { rel, abs, whole_test })
         .collect();
     Ok(Scan { files, findings })
 }

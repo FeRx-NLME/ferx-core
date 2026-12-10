@@ -6,14 +6,17 @@
 //!
 //! SIR provides a non-parametric estimate of parameter uncertainty that is
 //! more robust than the asymptotic covariance matrix.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
+use crate::cold_sort::ColdSort;
 use crate::diagnostics::EngineError;
 use crate::estimation::covariance::{free_coordinate_units, unit_coordinate_scales, CoordUnits};
 use crate::estimation::inner_optimizer::{run_inner_loop_warm_map, InnerSolvePolicy};
 use crate::estimation::outer_optimizer::pop_nll_opts;
 use crate::estimation::parameterization::{
-    compute_mu_k, coordinate_names, coordinate_values, pack_with_bounds, packed_segments,
-    unpack_params, PackedBounds, PackedStart,
+    compute_mu_k, coordinate_columns, coordinate_names, coordinate_values, pack_with_bounds,
+    packed_segments, unpack_params, PackedBounds, PackedStart,
 };
 use crate::estimation::uncertainty_samples::{
     admissible_values, bounds_to_draw_scale, from_draw_scale, log_abs_jacobian,
@@ -24,19 +27,30 @@ use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rand_distr::{weighted::WeightedIndex, ChiSquared, Distribution, StandardNormal};
-use rayon::prelude::*;
+
+pub(crate) use crate::estimation::sir_settings::percentile_ci;
+pub use crate::estimation::sir_settings::{SirDiagnostics, SirDrawOutcome, SirSettings};
 
 /// Results from the SIR procedure.
 #[derive(Debug, Clone)]
 pub struct SirResult {
-    /// 95% CI (2.5th, 97.5th percentile) for each theta on original scale
+    /// 95% CI for each theta on its natural (reported) scale.
+    ///
+    /// Every `ci_*` is computed the same way (#1864): unpack each of the
+    /// `n_resamples` resampled vectors (unweighted: the importance weights are
+    /// spent by the resampling) with
+    /// [`unpack_params`],
+    /// read the parameter's natural-scale value, and take the 2.5th and 97.5th
+    /// percentiles under Hyndman–Fan type 7 (R's `quantile()` default): with
+    /// the values sorted ascending as `x[0..n]` and `h = (n − 1)·p`, the
+    /// `p`-quantile is `(1 − g)·x[⌊h⌋] + g·x[⌊h⌋ + 1]`, `g = h − ⌊h⌋`.
     pub ci_theta: Vec<(f64, f64)>,
-    /// 95% CI for each omega diagonal element
+    /// 95% CI for each omega diagonal element, as a variance (see `ci_theta`).
     pub ci_omega: Vec<(f64, f64)>,
-    /// 95% CI for each sigma
+    /// 95% CI for each sigma, as `ModelParameters::sigma` holds it (see `ci_theta`).
     pub ci_sigma: Vec<(f64, f64)>,
     /// 95% CI for each IOV kappa variance (the `omega_iov` diagonal, packed
-    /// order). Empty when the model declares no kappa (#1705).
+    /// order; see `ci_theta`). Empty when the model declares no kappa (#1705).
     pub ci_kappa: Vec<(f64, f64)>,
     /// Effective sample size (ESS = 1 / sum(w_k^2))
     pub effective_sample_size: f64,
@@ -44,84 +58,20 @@ pub struct SirResult {
     /// `FitOptions.sir_keep_samples = true`. `None` otherwise.
     /// Length equals `FitOptions.sir_resamples` when populated.
     pub resamples_packed: Option<Vec<Vec<f64>>>,
+    /// One descriptor per column of `resamples_packed` — name, block, packing —
+    /// in pack order (#1863). `Some` exactly when `resamples_packed` is.
+    pub resamples_columns: Option<Vec<crate::estimation::parameterization::PackedColumn>>,
     /// Diagnostics about the proposal that callers should surface to the user
     /// — currently the rank deficiency and the bound-driven shrinkage the
     /// proposal needed (#1021). Empty on a clean run.
     pub warnings: Vec<String>,
+    /// The per-draw record (#3540), retained when
+    /// `FitOptions.sir_keep_diagnostics = true` (the default). `None` otherwise.
+    pub diagnostics: Option<SirDiagnostics>,
     /// Every setting these draws were scored under, read off the options
     /// `run_sir_core` was handed — so it records what ran, including a value
     /// the caller tightened on the way in (an LTBS fit's `inner_tol`) (#1758).
     pub settings: SirSettings,
-}
-
-/// Every [`FitOptions`] setting that changes a SIR result, as one SIR run used
-/// it (#1758). Carried on [`FitResult::sir_settings`] so a later
-/// [`run_sir`](crate::run_sir) on that fit re-scores under the same settings by
-/// default, and so a reader can tell which scale, degrees of freedom and seed
-/// produced the reported intervals.
-///
-/// Recorded inside `run_sir_core` from the options it scored with, never by a
-/// caller, so the record cannot disagree with the draws.
-///
-/// `method` and `interaction` are not here: they already ride on the
-/// [`FitResult`] (`method`, `interaction`), and which of them SIR scores is
-/// [`run_sir`](crate::run_sir)'s business (#1710).
-///
-/// `Default` is `SirSettings::from_options(&FitOptions::default())`, the
-/// settings of a SIR run that changed nothing.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct SirSettings {
-    /// `sir_samples`: proposal draws.
-    pub samples: usize,
-    /// `sir_resamples`: draws kept by the resampling step.
-    pub resamples: usize,
-    /// The seed the draws used, resolved: `sir_seed`, or the built-in default
-    /// when that was unset. So the run is reproducible from this field alone.
-    pub seed: u64,
-    /// `sir_df`: Student-t proposal degrees of freedom.
-    pub df: f64,
-    /// `sir_scale`: the scale SIR's flat prior is flat on (#1723).
-    pub scale: SirScale,
-    /// `sir_keep_samples`: whether the resampled vectors were retained.
-    pub keep_samples: bool,
-    /// The inner-loop and ODE settings each draw's EBE re-solve and objective ran
-    /// under (#426). The same record a fit carries on
-    /// [`FitResult::scoring_settings`](crate::FitResult::scoring_settings), taken here
-    /// from the options SIR was handed. `inner_restarts` is recorded for completeness:
-    /// the draws are warm-started and run no inner multi-start.
-    pub scoring: crate::ScoringSettings,
-}
-
-/// The SIR seed when `sir_seed` is unset.
-const DEFAULT_SIR_SEED: u64 = 12345;
-
-impl SirSettings {
-    /// The settings a SIR run under `options` uses: each field copied, the seed
-    /// resolved to the built-in default when `options.sir_seed` is `None`.
-    pub fn from_options(options: &FitOptions) -> Self {
-        Self {
-            samples: options.sir_samples,
-            resamples: options.sir_resamples,
-            seed: options.sir_seed.unwrap_or(DEFAULT_SIR_SEED),
-            df: options.sir_df,
-            scale: options.sir_scale,
-            keep_samples: options.sir_keep_samples,
-            scoring: crate::ScoringSettings::from_options(options),
-        }
-    }
-
-    /// The first field outside the `[fit_options]` domain, if any (#1770): `df`, then the
-    /// scoring half. Fields are named as the record names them (`df`, not `sir_df`).
-    pub(crate) fn check_domain(&self) -> Result<(), crate::estimation::fit_inputs::OutOfDomain> {
-        crate::estimation::fit_inputs::sir_df_in_domain("df", self.df)?;
-        self.scoring.check_domain()
-    }
-}
-
-impl Default for SirSettings {
-    fn default() -> Self {
-        Self::from_options(&FitOptions::default())
-    }
 }
 
 impl SirResult {
@@ -228,10 +178,7 @@ pub(crate) struct FloorProbe {
 /// and only under [`SirScale::Packed`] — a healthy run spends nothing on it,
 /// and under `Natural` the target has no box-dependent shelf to report.
 pub(crate) fn low_ess_warning(
-    ess: f64,
-    n_samples: usize,
-    scale: SirScale,
-    heaviest: &HeaviestDraw,
+    ess: f64, n_samples: usize, scale: SirScale, heaviest: &HeaviestDraw,
     probe: impl FnOnce() -> Vec<FloorProbe>,
 ) -> Option<String> {
     if ess >= SIR_LOW_ESS {
@@ -324,10 +271,7 @@ pub(crate) fn floor_probe_coords(params: &ModelParameters, fixed: &[bool]) -> Ve
     let mut out = Vec::new();
     let mut block = |start: usize, om: &OmegaMatrix| {
         let mut rows: Vec<FloorProbeCoord> = (0..om.dim())
-            .map(|_| FloorProbeCoord {
-                diag: usize::MAX,
-                row_off: Vec::new(),
-            })
+            .map(|_| FloorProbeCoord { diag: usize::MAX, row_off: Vec::new() })
             .collect();
         for (off, (r, c)) in
             crate::estimation::parameterization::lower_tri_iter(om.dim(), om.diagonal).enumerate()
@@ -363,9 +307,7 @@ impl FloorProbeCoord {
 /// to 0 too; the bounds screen then rejects the point and the variance is not
 /// flagged — the conservative outcome.
 pub(crate) fn floor_probe_point(
-    x_hat: &[f64],
-    bounds: &PackedBounds,
-    c: &FloorProbeCoord,
+    x_hat: &[f64], bounds: &PackedBounds, c: &FloorProbeCoord,
 ) -> Vec<f64> {
     let mut x = x_hat.to_vec();
     x[c.diag] = bounds.lower[c.diag];
@@ -387,12 +329,8 @@ pub(crate) fn floor_probe_point(
 /// start even cold, #2382). Such a point is dropped, as a non-finite one is; with no
 /// baseline there is no probe.
 pub(crate) fn floor_probe(
-    x_hat: &[f64],
-    bounds: &PackedBounds,
-    params: &ModelParameters,
-    fixed: &[bool],
-    coord_names: &[String],
-    cancel: &Option<crate::cancel::CancelFlag>,
+    x_hat: &[f64], bounds: &PackedBounds, params: &ModelParameters, fixed: &[bool],
+    coord_names: &[String], cancel: &Option<crate::cancel::CancelFlag>,
     ofv_at: impl Fn(&ModelParameters, &[f64]) -> Option<f64>,
 ) -> Vec<FloorProbe> {
     // The baseline is `ofv_at` at the estimate, not the caller's `ofv_hat`:
@@ -440,10 +378,7 @@ pub(crate) fn floor_probe(
 /// with `C` the free-block proposal covariance and `∇ log|J|` the gradient of
 /// [`log_abs_jacobian_natural`] there; clamped into the draw-scale box.
 pub(crate) fn natural_centre(
-    y_hat: &[f64],
-    cov_free: &DMatrix<f64>,
-    grad_free: &DVector<f64>,
-    free_idx: &[usize],
+    y_hat: &[f64], cov_free: &DMatrix<f64>, grad_free: &DVector<f64>, free_idx: &[usize],
     draw_bounds: &PackedBounds,
 ) -> Vec<f64> {
     let shift = cov_free * grad_free;
@@ -458,16 +393,14 @@ pub(crate) fn natural_centre(
 /// gradient in the packed coordinates (`log_abs_jacobian_natural_grad`), chained through a
 /// logit θ's `y → x` map.
 fn natural_log_jac_gradient(
-    y_hat: &[f64],
-    free_idx: &[usize],
-    logit_coords: &[LogitThetaCoord],
-    params: &ModelParameters,
-    fixed: &[bool],
+    model: &CompiledModel, y_hat: &[f64], free_idx: &[usize], logit_coords: &[LogitThetaCoord],
+    params: &ModelParameters, fixed: &[bool],
 ) -> DVector<f64> {
     let mut x = y_hat.to_vec();
     from_draw_scale(&mut x, logit_coords);
-    let mut g =
-        crate::estimation::uncertainty_samples::log_abs_jacobian_natural_grad(&x, params, fixed);
+    let mut g = crate::estimation::uncertainty_samples::log_abs_jacobian_natural_grad(
+        model, &x, params, fixed,
+    );
     for c in logit_coords {
         g[c.index] *= c.dx_dy(x[c.index]);
     }
@@ -477,60 +410,37 @@ fn natural_log_jac_gradient(
 /// Describe the draw with the largest normalised weight: its share and the free
 /// coordinate it moves furthest in marginal proposal standard deviations.
 fn heaviest_draw(
-    normalized_weights: &[f64],
-    z_vectors: &[Vec<f64>],
-    samples: &[Vec<f64>],
-    proposal_chol: &DMatrix<f64>,
-    free_idx: &[usize],
-    free_names: &[String],
+    normalized_weights: &[f64], z_vectors: &[Vec<f64>], samples: &[Vec<f64>],
+    proposal_chol: &DMatrix<f64>, free_idx: &[usize], free_names: &[String],
     params: &ModelParameters,
 ) -> HeaviestDraw {
     let (k, &share) =
-        normalized_weights
-            .iter()
-            .enumerate()
-            .fold((0, &f64::NEG_INFINITY), |best, (i, w)| {
-                if *w > *best.1 {
-                    (i, w)
-                } else {
-                    best
-                }
-            });
+        normalized_weights.iter().enumerate().fold((0, &f64::NEG_INFINITY), |best, (i, w)| {
+            if *w > *best.1 {
+                (i, w)
+            } else {
+                best
+            }
+        });
     let delta = proposal_chol * DVector::from_column_slice(&z_vectors[k]);
-    let (a, t) = (0..free_idx.len())
-        .map(|a| (a, delta[a] / proposal_chol.row(a).norm()))
-        .fold((0, 0.0f64), |best, (a, t)| {
+    let (a, t) = (0..free_idx.len()).map(|a| (a, delta[a] / proposal_chol.row(a).norm())).fold(
+        (0, 0.0f64),
+        |best, (a, t)| {
             if t.abs() > best.1.abs() {
                 (a, t)
             } else {
                 best
             }
-        });
+        },
+    );
     let values = coordinate_values(&unpack_params(&samples[k], params));
-    HeaviestDraw {
-        share,
-        name: free_names[a].clone(),
-        sd_units: t,
-        value: values[free_idx[a]],
-    }
+    HeaviestDraw { share, name: free_names[a].clone(), sd_units: t, value: values[free_idx[a]] }
 }
 
-/// Why a proposal sample contributed no weight. Tallied so a run in which
-/// *every* sample is rejected can say which check did the rejecting (#1021).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SampleOutcome {
-    Accepted,
-    /// Packed coordinate index that fell outside its bound.
-    OutOfBounds(usize),
-    /// In bounds, but failed `admissible_values`: a non-finite θ, or a
-    /// non-positive σ / Ω / κ variance.
-    InadmissibleValues,
-    NonFiniteOfv,
-    /// A subject was rejected at its inner start even when re-solved cold, so the draw has
-    /// no score ([`sir_draw_ofv`] returned `None`, #2382).
-    StartRejected,
-    Cancelled,
-}
+/// Why a proposal sample contributed no weight: the public per-draw outcome
+/// (#3540). Tallied so a run in which *every* sample is rejected can say which
+/// check did the rejecting (#1021).
+type SampleOutcome = SirDrawOutcome;
 
 /// A SIR proposal that has been made safe to sample from, plus a record of
 /// what had to be done to the raw covariance to get there.
@@ -588,21 +498,13 @@ impl ConditionedProposal {
 /// listed combination") points at nothing. In that case fall back to the three
 /// largest loadings whatever their magnitude (#1037).
 fn describe_direction(eigenvectors: &DMatrix<f64>, col: usize, names: &[String]) -> String {
-    let mut loadings: Vec<(usize, f64)> = (0..eigenvectors.nrows())
-        .map(|k| (k, eigenvectors[(k, col)]))
-        .collect();
-    loadings.sort_by(|a, b| {
-        b.1.abs()
-            .partial_cmp(&a.1.abs())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let mut loadings: Vec<(usize, f64)> =
+        (0..eigenvectors.nrows()).map(|k| (k, eigenvectors[(k, col)])).collect();
+    loadings.sort_by(|a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap_or(std::cmp::Ordering::Equal));
     if loadings.is_empty() {
         return "no dominant parameter".to_string();
     }
-    let n_above = loadings
-        .iter()
-        .take_while(|(_, v)| v.abs() >= DIRECTION_LOADING_MIN)
-        .count();
+    let n_above = loadings.iter().take_while(|(_, v)| v.abs() >= DIRECTION_LOADING_MIN).count();
     let n_report = if n_above == 0 { 3 } else { n_above.min(3) };
     loadings.truncate(n_report);
     loadings
@@ -621,10 +523,7 @@ fn describe_direction(eigenvectors: &DMatrix<f64>, col: usize, names: &[String])
 /// (`sir_df = normal`) the multivariate normal, whose t formulas are `∞ / ∞` (#1819).
 fn proposal_log_density(nu: f64, d: f64, log_det: f64, quad_form: f64) -> f64 {
     let (log_norm, log_kernel) = if nu.is_infinite() {
-        (
-            -(d / 2.0) * (2.0 * std::f64::consts::PI).ln(),
-            -0.5 * quad_form,
-        )
+        (-(d / 2.0) * (2.0 * std::f64::consts::PI).ln(), -0.5 * quad_form)
     } else {
         (
             lgamma((nu + d) / 2.0)
@@ -659,10 +558,7 @@ fn proposal_log_density(nu: f64, d: f64, log_det: f64, quad_form: f64) -> f64 {
 ///    estimate sitting exactly on its bound still yields a PD proposal instead
 ///    of aborting SIR with "no positive eigenvalue".
 fn proposal_sd_caps(
-    x_hat: &[f64],
-    bounds: &PackedBounds,
-    free_idx: &[usize],
-    sir_df: f64,
+    x_hat: &[f64], bounds: &PackedBounds, free_idx: &[usize], sir_df: f64,
 ) -> Vec<f64> {
     // Var(t_nu) = nu / (nu - 2), undefined at or below 2 df — there the raw
     // Cholesky scale is the only finite proxy available. The normal proposal
@@ -677,9 +573,7 @@ fn proposal_sd_caps(
     free_idx
         .iter()
         .map(|&i| {
-            let room = (x_hat[i] - bounds.lower[i])
-                .min(bounds.upper[i] - x_hat[i])
-                .max(0.0);
+            let room = (x_hat[i] - bounds.lower[i]).min(bounds.upper[i] - x_hat[i]).max(0.0);
             let floor = (bounds.upper[i] - bounds.lower[i]).max(0.0) * PROPOSAL_MIN_ROOM_FRAC;
             room.max(floor) * 2.0 / PROPOSAL_BOUND_SIGMAS / t_inflation
         })
@@ -705,17 +599,10 @@ fn proposal_sd_caps(
 /// variances around `1/floor` (1e7 and up in packed log-space), which without a
 /// cap puts every single draw outside the bounds (#1021).
 pub(crate) fn condition_free_proposal(
-    sub_cov: &DMatrix<f64>,
-    sd_caps: &[f64],
-    names: &[String],
-    units: &[CoordUnits],
+    sub_cov: &DMatrix<f64>, sd_caps: &[f64], names: &[String], units: &[CoordUnits],
 ) -> Result<ConditionedProposal, String> {
     let n = sub_cov.nrows();
-    debug_assert_eq!(
-        n,
-        sub_cov.ncols(),
-        "condition_free_proposal needs a square block"
-    );
+    debug_assert_eq!(n, sub_cov.ncols(), "condition_free_proposal needs a square block");
     debug_assert_eq!(n, sd_caps.len(), "one sd cap per free coordinate");
     debug_assert_eq!(n, units.len(), "one unit flag per free coordinate");
 
@@ -734,12 +621,10 @@ pub(crate) fn condition_free_proposal(
     };
     let eig = cond.symmetric_eigen();
     if eig.eigenvalues.iter().any(|v| !v.is_finite()) {
-        return Err(
-            "SIR proposal covariance has non-finite eigenvalues — the covariance step \
+        return Err("SIR proposal covariance has non-finite eigenvalues — the covariance step \
              produced an unusable matrix; re-run the fit with `covariance = true` and \
              check the covariance warnings."
-                .to_string(),
-        );
+            .to_string());
     }
     // Pass 1 — cap each direction at the widest variance that keeps
     // ±(PROPOSAL_BOUND_SIGMAS / 2) standard deviations inside the usable room of
@@ -811,7 +696,7 @@ pub(crate) fn condition_free_proposal(
         // keep the proposal strictly PD so the Cholesky below succeeds.
         lambdas[i] = lam.max(1e-12);
     }
-    capped.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    capped.cold_sort_by(&|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
     // A healthy block must not be perturbed. Round-tripping it through `V Λ Vᵀ`
     // changes it at ~1e-16 relative, which changes every drawn sample and
@@ -822,11 +707,8 @@ pub(crate) fn condition_free_proposal(
     // through `D` either; the conditioned one is factored in `C`'s and mapped back,
     // `L_Σ = D · L_C`.
     let untouched = (0..n).all(|i| lambdas[i] == eig.eigenvalues[i]);
-    let chol = untouched
-        .then(|| sym.cholesky().map(|c| c.l()))
-        .flatten()
-        .map(Ok)
-        .unwrap_or_else(|| {
+    let chol = untouched.then(|| sym.cholesky().map(|c| c.l())).flatten().map(Ok).unwrap_or_else(
+        || {
             let cov_raw =
                 &eig.eigenvectors * DMatrix::from_diagonal(&lambdas) * eig.eigenvectors.transpose();
             let cov = (&cov_raw + cov_raw.transpose()) * 0.5;
@@ -848,7 +730,8 @@ pub(crate) fn condition_free_proposal(
                     Some(d) => DMatrix::from_fn(n, n, |i, j| d[i] * l[(i, j)]),
                     None => l,
                 })
-        })?;
+        },
+    )?;
     // `|Σ| = |C| · Π dᵢ²`.
     let log_det_scale: f64 = scales.iter().flatten().map(|di| 2.0 * di.ln()).sum();
 
@@ -874,9 +757,7 @@ pub(crate) fn condition_free_proposal(
 /// shrinks the explosive direction would take the θ's variance with it (0.04 → 8e-9 at
 /// `ρ = 1e-4` on the test's block).
 fn proposal_unit_scales(
-    sym: &DMatrix<f64>,
-    sd_caps: &[f64],
-    units: &[CoordUnits],
+    sym: &DMatrix<f64>, sd_caps: &[f64], units: &[CoordUnits],
 ) -> Option<Vec<f64>> {
     let theta_only: Vec<CoordUnits> = units
         .iter()
@@ -900,9 +781,7 @@ fn proposal_unit_scales(
 /// reports the rejection tally, the coordinates whose bounds were overshot, and
 /// the proposal's rank/shrinkage diagnostics (#1021).
 fn all_invalid_weights_message(
-    outcomes: &[SampleOutcome],
-    coord_names: &[String],
-    conditioned: &ConditionedProposal,
+    outcomes: &[SampleOutcome], coord_names: &[String], conditioned: &ConditionedProposal,
 ) -> String {
     let mut n_bounds = 0usize;
     let mut n_inadmissible = 0usize;
@@ -912,7 +791,7 @@ fn all_invalid_weights_message(
     let mut per_coord: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     for o in outcomes {
         match *o {
-            SampleOutcome::OutOfBounds(i) => {
+            SampleOutcome::OutOfBounds { index: i } => {
                 n_bounds += 1;
                 *per_coord.entry(i).or_insert(0) += 1;
             }
@@ -936,7 +815,7 @@ fn all_invalid_weights_message(
     );
     if !per_coord.is_empty() {
         let mut top: Vec<(usize, usize)> = per_coord.into_iter().collect();
-        top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        top.cold_sort_by(&|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         top.truncate(3);
         let listed = top
             .iter()
@@ -974,16 +853,14 @@ fn all_invalid_weights_message(
 /// variances, no sign condition on θ (#1701). The first out-of-bounds
 /// coordinate is recorded so a total rejection can name it (#1021).
 fn screen_draw(
-    x_k: &[f64],
-    bounds: &PackedBounds,
-    template: &ModelParameters,
+    x_k: &[f64], bounds: &PackedBounds, template: &ModelParameters,
 ) -> Result<ModelParameters, SampleOutcome> {
     let out_of_bounds = x_k
         .iter()
         .zip(bounds.lower.iter().zip(bounds.upper.iter()))
         .position(|(&x, (&lo, &hi))| x < lo || x > hi);
     if let Some(i) = out_of_bounds {
-        return Err(SampleOutcome::OutOfBounds(i));
+        return Err(SampleOutcome::OutOfBounds { index: i });
     }
     let params_k = unpack_params(x_k, template);
     if !admissible_values(&params_k) {
@@ -1007,31 +884,21 @@ fn screen_draw(
 ///   [`FitResult::ebe_kappas`](crate::FitResult::ebe_kappas)), which `fit()` and
 ///   [`run_sir`](crate::run_sir) hand, so a draw re-solves κ from κ̂ rather than from 0
 ///   (#2261). `η̂` alone remains valid.
-/// * `proposal_cov` - Covariance matrix in packed (log-transformed) parameter space
+/// * `proposal_cov` - Covariance matrix in packed (log-transformed) parameter space. A
+///   coordinate collapsed on the internal guard whose diagonal here is exactly zero (the
+///   covariance step held it, #2797) is held at its estimate like a `FIX` parameter and not
+///   sampled (#2816)
 /// * `ofv_hat` - the **data** OFV (−2 log L) at the estimates, i.e. what every
 ///   optimizer reports as `OuterResult::ofv`. Under parameter priors (#254) the
 ///   penalty is added internally, to this baseline and to every draw alike, so
 ///   callers pass the clean value and cannot get the two halves out of step.
 /// * `options` - Fit options containing SIR settings
 pub fn run_sir_core(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    eta_hats: &[DVector<f64>],
-    proposal_cov: &DMatrix<f64>,
-    ofv_hat: f64,
-    options: &FitOptions,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    eta_hats: &[DVector<f64>], proposal_cov: &DMatrix<f64>, ofv_hat: f64, options: &FitOptions,
 ) -> Result<SirResult, String> {
-    run_sir_core_coded(
-        model,
-        population,
-        params,
-        eta_hats,
-        proposal_cov,
-        ofv_hat,
-        options,
-    )
-    .map_err(|e| e.to_string())
+    run_sir_core_coded(model, population, params, eta_hats, proposal_cov, ofv_hat, options)
+        .map_err(|e| e.to_string())
 }
 
 /// [`run_sir_core`], refusing with an [`EngineError`](crate::EngineError) that carries
@@ -1045,13 +912,8 @@ pub fn run_sir_core(
 /// through it `fit()`'s in-fit SIR, keep the text, unchanged.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_sir_core_coded(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    eta_hats: &[DVector<f64>],
-    proposal_cov: &DMatrix<f64>,
-    ofv_hat: f64,
-    options: &FitOptions,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    eta_hats: &[DVector<f64>], proposal_cov: &DMatrix<f64>, ofv_hat: f64, options: &FitOptions,
 ) -> Result<SirResult, crate::EngineError> {
     // #1212: the math kernel is public API in its own right, so it opens the fit-scoped ODE
     // scope too rather than relying on its caller having done so. Inside `fit()` the current
@@ -1062,39 +924,17 @@ pub(crate) fn run_sir_core_coded(
     // `inner_optimizer` / `ebe_warm_start` the scope carries — the same `options`
     // `SirSettings` is stamped from — on this thread and on every worker, and nothing
     // outlives the call. Inside `fit()` the worker already carries these values.
-    crate::api::with_fit_scope(options, || {
-        run_sir_core_scoped(
-            model,
-            population,
-            params,
-            eta_hats,
-            proposal_cov,
-            ofv_hat,
-            options,
-        )
+    crate::pool::with_fit_scope(options, || {
+        run_sir_core_scoped(model, population, params, eta_hats, proposal_cov, ofv_hat, options)
     })?
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_sir_core_scoped(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    eta_hats: &[DVector<f64>],
-    proposal_cov: &DMatrix<f64>,
-    ofv_hat: f64,
-    options: &FitOptions,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    eta_hats: &[DVector<f64>], proposal_cov: &DMatrix<f64>, ofv_hat: f64, options: &FitOptions,
 ) -> Result<SirResult, crate::EngineError> {
-    run_sir_in_box(
-        model,
-        population,
-        params,
-        eta_hats,
-        proposal_cov,
-        ofv_hat,
-        options,
-        |_| {},
-    )
+    run_sir_in_box(model, population, params, eta_hats, proposal_cov, ofv_hat, options, |_| {})
 }
 
 /// [`run_sir_core_scoped`] with a hook on the packed box before anything reads
@@ -1102,13 +942,8 @@ fn run_sir_core_scoped(
 /// variance floors with it, which no public input can do.
 #[allow(clippy::too_many_arguments)]
 fn run_sir_in_box(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    eta_hats: &[DVector<f64>],
-    proposal_cov: &DMatrix<f64>,
-    ofv_hat: f64,
-    options: &FitOptions,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    eta_hats: &[DVector<f64>], proposal_cov: &DMatrix<f64>, ofv_hat: f64, options: &FitOptions,
     adjust_box: impl FnOnce(&mut PackedBounds),
 ) -> Result<SirResult, crate::EngineError> {
     let n_samples = options.sir_samples;
@@ -1120,14 +955,14 @@ fn run_sir_in_box(
     // parameters whose shape is not the model's, so `E_PARAM_SHAPE` (#2044).
     match (model.mixture.is_some(), params.mixture.is_some()) {
         (true, false) => {
-            return Err(crate::api::param_shape(
+            return Err(crate::entry_refusals::param_shape(
                 "run_sir_core: the model declares [mixture] but the parameters carry \
                  no per-class Ω/Σ (ModelParameters::mixture is None); build them with \
                  fitted_params_from_result or pass the fit's own parameters.",
             ))
         }
         (false, true) => {
-            return Err(crate::api::param_shape(
+            return Err(crate::entry_refusals::param_shape(
                 "run_sir_core: the parameters carry per-class Ω/Σ \
                  (ModelParameters::mixture) but the model declares no [mixture].",
             ))
@@ -1136,14 +971,12 @@ fn run_sir_in_box(
     }
 
     if n_resamples > n_samples {
-        return Err(crate::api::sir_options(
-            "sir_resamples must be <= sir_samples",
-        ));
+        return Err(crate::entry_refusals::sir_options("sir_resamples must be <= sir_samples"));
     }
     // `[fit_options]`' domain, not `ChiSquared`'s (`nu > 0`): a df in (0, 1) would run, and
     // be recorded in a `sir.settings` the `.fitrx` reader refuses (#1770).
-    crate::estimation::fit_inputs::sir_df_in_domain("sir_df", options.sir_df)
-        .map_err(|e| crate::api::sir_options(e.to_string()))?;
+    crate::estimation::population_check::sir_df_in_domain("sir_df", options.sir_df)
+        .map_err(|e| crate::entry_refusals::sir_options(e.to_string()))?;
 
     // Pack ML estimates as the proposal center. The FIX mask and the box come
     // out of the same walk (#1252) — both are consulted below, and building the
@@ -1187,7 +1020,7 @@ fn run_sir_in_box(
     // already `L · p(x)` with no flat prior left to move to the reported scale;
     // the natural Jacobian would tilt the prior the fit was estimated under.
     if options.sir_scale == SirScale::Natural && priors.is_active() {
-        return Err(crate::api::sir_options(
+        return Err(crate::entry_refusals::sir_options(
             "sir_scale = natural is not defined for a model with prior(...): the SIR \
              target is already the likelihood times the declared prior on the packed scale, \
              so there is no flat prior to move to the reported scale. Use sir_scale = packed.",
@@ -1195,12 +1028,24 @@ fn run_sir_in_box(
     }
 
     if proposal_cov.nrows() != n_packed || proposal_cov.ncols() != n_packed {
-        return Err(crate::api::fit_input_model(format!(
+        return Err(crate::entry_refusals::fit_input_model(format!(
             "Covariance matrix dimensions ({},{}) don't match packed parameters ({})",
             proposal_cov.nrows(),
             proposal_cov.ncols(),
             n_packed,
         )));
+    }
+
+    // A random-effect variance the covariance step held on its guard (#2797: a
+    // `CollapsedAtGuard` coordinate whose row of the matrix is zero) is a FIX parameter of
+    // that matrix, so it is one here too (#2816) and SIR equals the same fit with it `FIX`.
+    // The gate reads the *proposal*: a floored `R` or a non-PD fallback has no zero row
+    // there, so a collapse that step did not hold stays sampled. It reads the proposal's
+    // diagonal, so it runs after the shape check above (#2830 review r1 #1).
+    for p in crate::api::held_guard_coordinates(params) {
+        if crate::estimation::parameterization::step_held(Some(proposal_cov), p) {
+            fixed_mask[p] = true;
+        }
     }
 
     // Restrict the proposal to the free subspace. `compute_covariance` zeroes
@@ -1215,7 +1060,7 @@ fn run_sir_in_box(
     let free_idx: Vec<usize> = (0..n_packed).filter(|&i| !fixed_mask[i]).collect();
     let n_free = free_idx.len();
     if n_free == 0 {
-        return Err(crate::api::sir_nothing_to_sample(
+        return Err(crate::entry_refusals::sir_nothing_to_sample(
             "run_sir_core: every packed parameter is FIX — nothing to sample.",
         ));
     }
@@ -1258,12 +1103,7 @@ fn run_sir_in_box(
     let coord_names = coordinate_names(params);
     let free_names: Vec<String> = free_idx
         .iter()
-        .map(|&i| {
-            coord_names
-                .get(i)
-                .cloned()
-                .unwrap_or_else(|| format!("packed[{i}]"))
-        })
+        .map(|&i| coord_names.get(i).cloned().unwrap_or_else(|| format!("packed[{i}]")))
         .collect();
     let sd_caps = proposal_sd_caps(&y_hat, &draw_bounds, &free_idx, options.sir_df);
     let free_units =
@@ -1283,17 +1123,15 @@ fn run_sir_in_box(
     // centre is `ŷ` itself and nothing below differs from before #1723.
     let natural = options.sir_scale == SirScale::Natural;
     let centre = if natural {
-        let grad = natural_log_jac_gradient(&y_hat, &free_idx, &logit_coords, params, &fixed_mask);
+        let grad =
+            natural_log_jac_gradient(model, &y_hat, &free_idx, &logit_coords, params, &fixed_mask);
         let cov_free = &proposal_chol * proposal_chol.transpose();
         natural_centre(&y_hat, &cov_free, &grad, &free_idx, &draw_bounds)
     } else {
         y_hat.clone()
     };
-    let log_jac_nat_hat = if natural {
-        log_abs_jacobian_natural(&x_hat, params, &fixed_mask)
-    } else {
-        0.0
-    };
+    let log_jac_nat_hat =
+        if natural { log_abs_jacobian_natural(&x_hat, params, &fixed_mask) } else { 0.0 };
 
     // Log-determinant of the conditioned free-block proposal covariance (for
     // density computation). Uses n_free, matching the Student-t dimensionality.
@@ -1308,10 +1146,7 @@ fn run_sir_in_box(
     let mut rng = StdRng::seed_from_u64(settings.seed);
 
     if options.verbose {
-        eprintln!(
-            "  SIR: drawing {} samples, resampling {}...",
-            n_samples, n_resamples
-        );
+        eprintln!("  SIR: drawing {} samples, resampling {}...", n_samples, n_resamples);
     }
 
     // Step 1: Pre-generate all samples (RNG is sequential).
@@ -1327,7 +1162,7 @@ fn run_sir_in_box(
     } else {
         Some(
             ChiSquared::new(nu)
-                .map_err(|e| crate::api::sir_options(format!("sir_df invalid: {e}")))?,
+                .map_err(|e| crate::entry_refusals::sir_options(format!("sir_df invalid: {e}")))?,
         )
     };
 
@@ -1375,67 +1210,56 @@ fn run_sir_in_box(
         // The prior half, at this draw. `x_k` is already the packed vector the penalty
         // is defined on. A no-op (`+ 0.0`) for an unpriored fit, so those weights stay
         // bit-identical.
-        sir_draw_ofv(
-            model,
-            population,
-            params_k,
-            params,
-            eta_hats,
-            class_etas.as_deref(),
-            options,
-        )
-        .map(|ofv| ofv + priors.penalty(x_k))
+        sir_draw_ofv(model, population, params_k, params, eta_hats, class_etas.as_deref(), options)
+            .map(|ofv| ofv + priors.penalty(x_k))
     };
 
-    let (log_weights, outcomes): (Vec<f64>, Vec<SampleOutcome>) = samples
-        .par_iter()
-        .zip(z_vectors.par_iter())
-        .map(|(x_k, z)| {
-            if crate::cancel::is_cancelled(&options.cancel) {
-                return (f64::NEG_INFINITY, SampleOutcome::Cancelled);
-            }
-            let params_k = match screen_draw(x_k, &bounds, params) {
-                Ok(p) => p,
-                Err(outcome) => return (f64::NEG_INFINITY, outcome),
-            };
-
-            let Some(ofv_k) = ofv_at(&params_k, x_k) else {
-                return (f64::NEG_INFINITY, SampleOutcome::StartRejected);
-            };
-            if !ofv_k.is_finite() {
-                return (f64::NEG_INFINITY, SampleOutcome::NonFiniteOfv);
-            }
-
-            let dofv = ofv_k - ofv_hat;
-
-            // Log Student-t proposal density at x_k.
+    let scored: Vec<(SampleOutcome, ScoredDraw)> =
+        crate::par::map(samples.len().min(z_vectors.len()), |k| {
+            let (x_k, z) = (&samples[k], &z_vectors[k]);
+            // Log Student-t proposal density at x_k, defined for every draw.
             // z holds the scaled standardised residual L^{-1}(x_k - x_hat), so
             // the quadratic form is z^T z (already in the scaled space).
             let quad_form: f64 = z.iter().map(|zi| zi * zi).sum();
             let log_q_k = proposal_log_density(nu, d, log_det_proposal, quad_form);
+            let log_q = log_q_k - log_q_hat;
+            if crate::cancel::is_cancelled(&options.cancel) {
+                return (SampleOutcome::Cancelled, ScoredDraw::rejected(log_q, f64::NAN));
+            }
+
+            let params_k = match screen_draw(x_k, &bounds, params) {
+                Ok(p) => p,
+                Err(outcome) => return (outcome, ScoredDraw::rejected(log_q, f64::NAN)),
+            };
 
             // The proposal density is on the draw scale, the target on the
             // packed scale: `π_y(y) = π_x(x(y)) |dx/dy|`. Taken relative to the
             // centre, like `log_q_hat`; exactly 0 with no logit coordinate.
+            // Defined for every draw in the box.
             let mut log_jac = log_abs_jacobian(x_k, &logit_coords) - log_jac_hat;
             if natural {
                 log_jac += log_abs_jacobian_natural(x_k, params, &fixed_mask) - log_jac_nat_hat;
             }
 
+            let Some(ofv_k) = ofv_at(&params_k, x_k) else {
+                return (SampleOutcome::StartRejected, ScoredDraw::rejected(log_q, log_jac));
+            };
+            if !ofv_k.is_finite() {
+                return (SampleOutcome::NonFiniteOfv, ScoredDraw::rejected(log_q, log_jac));
+            }
+
+            let dofv = ofv_k - ofv_hat;
+
             // Importance weight: log w_k = -0.5 * dOFV_k + log|dx/dy| - log_q_k + log_q_hat
-            (
-                -0.5 * dofv + log_jac - log_q_k + log_q_hat,
-                SampleOutcome::Accepted,
-            )
-        })
-        .unzip();
+            let log_weight = -0.5 * dofv + log_jac - log_q_k + log_q_hat;
+            (SampleOutcome::Accepted, ScoredDraw { log_weight, dofv, log_q, log_jac })
+        });
+    let log_weights: Vec<f64> = scored.iter().map(|(_, s)| s.log_weight).collect();
+    let outcomes: Vec<SampleOutcome> = scored.iter().map(|(o, _)| *o).collect();
 
     // Step 2: Normalize weights using log-sum-exp trick
-    let max_log_w = log_weights
-        .iter()
-        .cloned()
-        .filter(|w| w.is_finite())
-        .fold(f64::NEG_INFINITY, f64::max);
+    let max_log_w =
+        log_weights.iter().cloned().filter(|w| w.is_finite()).fold(f64::NEG_INFINITY, f64::max);
 
     if max_log_w == f64::NEG_INFINITY {
         return Err(EngineError::uncoded(all_invalid_weights_message(
@@ -1445,10 +1269,7 @@ fn run_sir_in_box(
         )));
     }
 
-    let weights: Vec<f64> = log_weights
-        .iter()
-        .map(|lw| (lw - max_log_w).exp())
-        .collect();
+    let weights: Vec<f64> = log_weights.iter().map(|lw| (lw - max_log_w).exp()).collect();
     let sum_w: f64 = weights.iter().sum();
     let normalized_weights: Vec<f64> = weights.iter().map(|w| w / sum_w).collect();
 
@@ -1497,9 +1318,8 @@ fn run_sir_in_box(
     // Step 3: Resample with replacement proportional to weights
     let weighted_dist = WeightedIndex::new(&weights)
         .map_err(|e| EngineError::uncoded(format!("Failed to build weighted sampler: {}", e)))?;
-    let resampled_indices: Vec<usize> = (0..n_resamples)
-        .map(|_| weighted_dist.sample(&mut rng))
-        .collect();
+    let resampled_indices: Vec<usize> =
+        (0..n_resamples).map(|_| weighted_dist.sample(&mut rng)).collect();
 
     // Step 4: Unpack resampled parameter vectors and compute CIs
     let n_theta = params.theta.len();
@@ -1533,15 +1353,23 @@ fn run_sir_in_box(
     let ci_sigma: Vec<(f64, f64)> = sigma_samples.iter().map(|s| percentile_ci(s)).collect();
     let ci_kappa: Vec<(f64, f64)> = kappa_samples.iter().map(|s| percentile_ci(s)).collect();
 
-    let resamples_packed = if options.sir_keep_samples {
-        Some(
-            resampled_indices
-                .iter()
-                .map(|&idx| samples[idx].clone())
-                .collect(),
-        )
+    let diagnostics = options.sir_keep_diagnostics.then(|| SirDiagnostics {
+        ofv_hat,
+        columns: coordinate_columns(params),
+        dofv: scored.iter().map(|(_, s)| s.dofv).collect(),
+        log_proposal_density: scored.iter().map(|(_, s)| s.log_q).collect(),
+        log_jacobian: scored.iter().map(|(_, s)| s.log_jac).collect(),
+        log_weight: log_weights.clone(),
+        outcome: outcomes.clone(),
+        draws_packed: samples.clone(),
+        resampled_indices: resampled_indices.clone(),
+    });
+
+    let (resamples_packed, resamples_columns) = if options.sir_keep_samples {
+        let draws = resampled_indices.iter().map(|&idx| samples[idx].clone()).collect();
+        (Some(draws), Some(coordinate_columns(params)))
     } else {
-        None
+        (None, None)
     };
 
     Ok(SirResult {
@@ -1551,9 +1379,30 @@ fn run_sir_in_box(
         ci_kappa,
         effective_sample_size: ess,
         resamples_packed,
+        resamples_columns,
         warnings,
         settings,
+        diagnostics,
     })
+}
+
+/// One draw's terms of its importance weight, as the weight loop scored them
+/// (#3540): the log-weight, and the parts the diagnostics record keeps.
+#[derive(Clone, Copy)]
+struct ScoredDraw {
+    log_weight: f64,
+    dofv: f64,
+    /// `log q_k − log q̂`.
+    log_q: f64,
+    log_jac: f64,
+}
+
+impl ScoredDraw {
+    /// A draw that earned no weight: log-weight `−∞` and no ΔOFV, with whichever of
+    /// its proposal and Jacobian terms are defined (`NaN` otherwise).
+    fn rejected(log_q: f64, log_jac: f64) -> Self {
+        Self { log_weight: f64::NEG_INFINITY, dofv: f64::NAN, log_q, log_jac }
+    }
 }
 
 /// The **data** objective (−2 log L, no prior) SIR scores one draw with: the objective
@@ -1591,13 +1440,9 @@ fn run_sir_in_box(
 ///
 /// [`mixture_ofv`]: crate::estimation::mixture::mixture_ofv
 pub(crate) fn sir_draw_ofv(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    eta_params: &ModelParameters,
-    eta_hats: &[DVector<f64>],
-    class_etas: Option<&[Vec<DVector<f64>>]>,
-    options: &FitOptions,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    eta_params: &ModelParameters, eta_hats: &[DVector<f64>],
+    class_etas: Option<&[Vec<DVector<f64>>]>, options: &FitOptions,
 ) -> Option<f64> {
     if model.mixture.is_some() {
         use crate::estimation::mixture::mixture_ofv;
@@ -1648,10 +1493,7 @@ pub(crate) struct DrawEbes {
 ///
 /// [`mixture_ofv`]: crate::estimation::mixture::mixture_ofv
 pub(crate) fn sir_class_etas(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    options: &FitOptions,
+    model: &CompiledModel, population: &Population, params: &ModelParameters, options: &FitOptions,
 ) -> Option<Vec<Vec<DVector<f64>>>> {
     model.mixture.as_ref()?;
     Some(
@@ -1686,12 +1528,8 @@ pub(crate) fn sir_class_etas(
 /// placeholder's place (#2382); every other subject keeps its warm solve. The count left in
 /// [`DrawEbes::n_start_rejected`] is of subjects rejected cold as well.
 pub(crate) fn sir_draw_ebes(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    eta_params: &ModelParameters,
-    eta_hats: &[DVector<f64>],
-    options: &FitOptions,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    eta_params: &ModelParameters, eta_hats: &[DVector<f64>], options: &FitOptions,
 ) -> DrawEbes {
     let mu_k = compute_mu_k(model, &params.theta, options.mu_referencing);
     // The stage policy carries the fit's seed and, for a FOCE fit, the frozen-variance
@@ -1718,19 +1556,11 @@ pub(crate) fn sir_draw_ebes(
     };
     let (mut etas, mut h_matrices, stats, mut kappas, rejected) = solve(population, Some(eta_hats));
     if stats.n_start_rejected == 0 {
-        return DrawEbes {
-            etas,
-            h_matrices,
-            kappas,
-            n_start_rejected: 0,
-        };
+        return DrawEbes { etas, h_matrices, kappas, n_start_rejected: 0 };
     }
     let retry: Vec<usize> = (0..rejected.len()).filter(|&i| rejected[i]).collect();
     let cold_pop = Population {
-        subjects: retry
-            .iter()
-            .map(|&i| population.subjects[i].clone())
-            .collect(),
+        subjects: retry.iter().map(|&i| population.subjects[i].clone()).collect(),
         covariate_names: population.covariate_names.clone(),
         dv_column: population.dv_column.clone(),
         input_columns: population.input_columns.clone(),
@@ -1743,12 +1573,7 @@ pub(crate) fn sir_draw_ebes(
         h_matrices[i] = cold_h[j].clone();
         kappas[i] = cold_kappas[j].clone();
     }
-    DrawEbes {
-        etas,
-        h_matrices,
-        kappas,
-        n_start_rejected: cold_stats.n_start_rejected,
-    }
+    DrawEbes { etas, h_matrices, kappas, n_start_rejected: cold_stats.n_start_rejected }
 }
 
 /// Whether `a` and `b` are the same point bit for bit in every value the draw scorer reads:
@@ -1781,9 +1606,9 @@ fn same_point(a: &ModelParameters, b: &ModelParameters) -> bool {
 /// model with no kappa. Only the diagonal, like `ci_omega`: a `block_kappa`'s
 /// covariances get no interval on either side.
 fn kappa_variances(p: &ModelParameters) -> Vec<f64> {
-    p.omega_iov.as_ref().map_or_else(Vec::new, |iov| {
-        (0..iov.dim()).map(|j| iov.matrix[(j, j)]).collect()
-    })
+    p.omega_iov
+        .as_ref()
+        .map_or_else(Vec::new, |iov| (0..iov.dim()).map(|j| iov.matrix[(j, j)]).collect())
 }
 
 /// Log-gamma function via the Lanczos approximation (g=7, n=9 coefficients).
@@ -1809,21 +1634,6 @@ fn lgamma(x: f64) -> f64 {
     }
     let t = xm1 + G + 0.5;
     0.5 * (2.0 * std::f64::consts::PI).ln() + (xm1 + 0.5) * t.ln() - t + sum.ln()
-}
-
-/// Compute 2.5th and 97.5th percentiles from a sample.
-pub(crate) fn percentile_ci(values: &[f64]) -> (f64, f64) {
-    if values.is_empty() {
-        return (f64::NAN, f64::NAN);
-    }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = sorted.len();
-    let lo_idx = ((n as f64) * 0.025).floor() as usize;
-    let hi_idx = ((n as f64) * 0.975).ceil() as usize;
-    let lo = sorted[lo_idx.min(n - 1)];
-    let hi = sorted[hi_idx.min(n - 1)];
-    (lo, hi)
 }
 
 #[cfg(test)]
@@ -1877,8 +1687,10 @@ mod tests {
             ci_kappa: Vec::new(),
             effective_sample_size: 10.0,
             resamples_packed: None,
+            resamples_columns: None,
             warnings: Vec::new(),
             settings: SirSettings::default(),
+            diagnostics: None,
         };
         assert_eq!(r.kappa_ci(), None);
         r.ci_kappa = vec![(0.02, 0.12)];
@@ -1959,11 +1771,7 @@ mod tests {
                 ..FitOptions::default()
             };
             let r = run_sir_core(&model, &pop, &params, &etas, &cov, 0.0, &opts)?;
-            Ok(r.resamples_packed
-                .expect("kept")
-                .iter()
-                .map(|x| x[3])
-                .collect())
+            Ok(r.resamples_packed.expect("kept").iter().map(|x| x[3]).collect())
         };
 
         let x = run("0.999", 0.5).expect("sir");
@@ -2004,15 +1812,173 @@ mod tests {
         let n_packed = crate::estimation::parameterization::packed_len(&params);
         let cov = DMatrix::identity(n_packed, n_packed);
         let etas = vec![DVector::zeros(2); pop.subjects.len()];
-        let opts = FitOptions {
-            verbose: false,
-            ..FitOptions::default()
-        };
+        let opts = FitOptions { verbose: false, ..FitOptions::default() };
         let e = run_sir_core_coded(&model, &pop, &params, &etas, &cov, 0.0, &opts).unwrap_err();
         assert_eq!(e.code(), Some("E_LOGIT_THETA_OUT_OF_RANGE"));
         assert_eq!(e.block(), Some("parameters"));
         assert_eq!(e.to_string(), err);
     }
+    /// #3540: a draw the box rejects keeps its proposal density in the per-draw
+    /// record (the density is defined for every draw), with a `NaN` ΔOFV and
+    /// Jacobian and a `−∞` log-weight; an accepted draw has all four finite. A
+    /// tight box on `TVCL` and a wide proposal give both kinds. Mutation: return
+    /// the rejected terms before computing the proposal density (`log_q` is `NaN`).
+    #[test]
+    fn sir_record_keeps_the_proposal_density_of_a_rejected_draw() {
+        let model = crate::parser::model_parser::parse_model_string(
+            "
+[parameters]
+  theta TVCL(5.0, 4.0, 6.0)
+  theta TVV(50.0, FIX)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.15 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+",
+        )
+        .expect("parse");
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("d.csv");
+        std::fs::write(
+            &data,
+            "ID,TIME,AMT,EVID,CMT,DV,MDV\n\
+             1,0,100,1,1,.,1\n1,1,0,0,1,1.8,0\n1,4,0,0,1,1.3,0\n\
+             2,0,100,1,1,.,1\n2,1,0,0,1,2.1,0\n2,4,0,0,1,1.6,0\n",
+        )
+        .unwrap();
+        let pop = crate::io::datareader::read_nonmem_csv(&data, None, None).unwrap();
+        let params = model.default_params.clone();
+        let n_packed = crate::estimation::parameterization::packed_len(&params);
+        let mut cov = DMatrix::identity(n_packed, n_packed) * 0.01;
+        cov[(0, 0)] = 0.25; // ln TVCL: sd 0.5 against a box of ln(4..6)
+        cov[(1, 1)] = 0.0; // FIX
+        let etas = vec![DVector::zeros(1); pop.subjects.len()];
+        let opts = FitOptions {
+            sir_samples: 100,
+            sir_resamples: 50,
+            sir_seed: Some(3540),
+            verbose: false,
+            ..FitOptions::default()
+        };
+        assert!(opts.sir_keep_diagnostics, "premise: kept by default");
+        let r = run_sir_core(&model, &pop, &params, &etas, &cov, 0.0, &opts).expect("sir");
+        let d = r.diagnostics.expect("record");
+        let (mut n_out, mut n_in) = (0, 0);
+        for k in 0..opts.sir_samples {
+            assert!(d.log_proposal_density[k].is_finite(), "draw {k}");
+            match d.outcome[k] {
+                SirDrawOutcome::OutOfBounds { index } => {
+                    n_out += 1;
+                    assert_eq!(index, 0, "draw {k}: only TVCL can leave its box");
+                    assert!(d.dofv[k].is_nan() && d.log_jacobian[k].is_nan(), "draw {k}");
+                    assert_eq!(d.log_weight[k], f64::NEG_INFINITY, "draw {k}");
+                }
+                SirDrawOutcome::Accepted => {
+                    n_in += 1;
+                    assert!(d.dofv[k].is_finite() && d.log_weight[k].is_finite(), "draw {k}");
+                    assert_eq!(d.log_jacobian[k], 0.0, "draw {k}: packed target, no logit θ");
+                }
+                other => panic!("draw {k}: unexpected {other:?}"),
+            }
+        }
+        assert!(n_out > 0 && n_in > 0, "premise: both kinds ({n_out} out, {n_in} in)");
+    }
+
+    /// #1864: every reported `ci_*` is what a consumer recomputes from
+    /// `resamples_packed` with the rule documented on `SirResult::ci_theta`
+    /// (and in `docs/estimation/sir.qmd`): unpack each row, read the natural
+    /// value (Ω as a variance), take Hyndman–Fan type 7 at 0.025 / 0.975. The
+    /// oracle below is written from that text, not from `percentile_ci`.
+    /// Mutations: the old nearest-rank rule, a dropped blend, or Ω read as an SD
+    /// each break an endpoint here. 199 resamples puts `g = 0.95` / `0.05` on
+    /// both sides, so a blend that swaps `g` and `1 − g` dies too.
+    #[test]
+    fn sir_cis_are_type7_percentiles_of_the_unpacked_resamples() {
+        let model = crate::parser::model_parser::parse_model_string(
+            "
+[parameters]
+  theta TVCL(5.0, 0.01, 100)
+  theta TVV(50.0, -1000, 1000)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.15 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+",
+        )
+        .expect("parse");
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("d.csv");
+        std::fs::write(
+            &data,
+            "ID,TIME,AMT,EVID,CMT,DV,MDV\n\
+             1,0,100,1,1,.,1\n1,1,0,0,1,1.8,0\n1,4,0,0,1,1.3,0\n\
+             2,0,100,1,1,.,1\n2,1,0,0,1,2.1,0\n2,4,0,0,1,1.6,0\n",
+        )
+        .unwrap();
+        let pop = crate::io::datareader::read_nonmem_csv(&data, None, None).unwrap();
+        let params = model.default_params.clone();
+        let n_packed = crate::estimation::parameterization::packed_len(&params);
+        let mut cov = DMatrix::identity(n_packed, n_packed) * 0.01;
+        cov[(1, 1)] = 4.0; // TVV packs as θ itself (negative lower bound)
+        let etas = vec![DVector::zeros(1); pop.subjects.len()];
+        let opts = FitOptions {
+            sir_samples: 400,
+            sir_resamples: 199,
+            sir_keep_samples: true,
+            sir_seed: Some(1864),
+            verbose: false,
+            ..FitOptions::default()
+        };
+        let r = run_sir_core(&model, &pop, &params, &etas, &cov, 0.0, &opts).expect("sir");
+        let rows = r.resamples_packed.as_ref().expect("kept");
+        assert_eq!(rows.len(), 199);
+
+        let type7 = |mut x: Vec<f64>, p: f64| -> f64 {
+            assert!(x.iter().all(|v| v.is_finite()));
+            x.sort_by(|a, b| a.total_cmp(b));
+            let h = (x.len() - 1) as f64 * p;
+            let (j, g) = (h.floor() as usize, h - h.floor());
+            if g == 0.0 {
+                x[j]
+            } else {
+                (1.0 - g) * x[j] + g * x[j + 1]
+            }
+        };
+        let unpacked: Vec<ModelParameters> =
+            rows.iter().map(|x| unpack_params(x, &params)).collect();
+        let ci = |f: &dyn Fn(&ModelParameters) -> f64| -> (f64, f64) {
+            let v: Vec<f64> = unpacked.iter().map(f).collect();
+            (type7(v.clone(), 0.025), type7(v, 0.975))
+        };
+        let want_theta = [ci(&|p| p.theta[0]), ci(&|p| p.theta[1])];
+        let want_omega = [ci(&|p| p.omega.matrix[(0, 0)])];
+        let want_sigma = [ci(&|p| p.sigma.values[0])];
+        assert_eq!(r.ci_theta, want_theta);
+        assert_eq!(r.ci_omega, want_omega);
+        assert_eq!(r.ci_sigma, want_sigma);
+        assert!(r.ci_kappa.is_empty());
+        // Non-degenerate: each interval has width, so the rank chosen matters.
+        for (lo, hi) in want_theta.iter().chain(&want_omega).chain(&want_sigma) {
+            assert!(hi > lo, "degenerate interval ({lo}, {hi})");
+        }
+    }
+
     // Target sd of ln θ is 6.9/sqrt(12) = 2.0, so 4000 resamples give SE >= 0.03
     // (more after weighting); measured error 0.005. 0.25 is ~5 SE and 6x short
     // of the 1.6 gap to the no-Jacobian target.
@@ -2039,11 +2005,7 @@ mod tests {
             }
         }
         let expected_log_det = (0.01_f64 * 0.04 - 0.002 * 0.002).ln();
-        assert!(
-            (c.log_det - expected_log_det).abs() < 1e-12,
-            "{}",
-            c.log_det
-        );
+        assert!((c.log_det - expected_log_det).abs() < 1e-12, "{}", c.log_det);
     }
 
     /// #1021: the covariance step floors non-identified Hessian eigenvalues
@@ -2062,17 +2024,10 @@ mod tests {
             c.capped_dirs[0]
         );
         let round = &c.chol * c.chol.transpose();
-        assert!(
-            round[(0, 0)] <= 1.0 + 1e-9,
-            "variance not capped: {}",
-            round[(0, 0)]
-        );
+        assert!(round[(0, 0)] <= 1.0 + 1e-9, "variance not capped: {}", round[(0, 0)]);
         // The identified direction is left alone.
         assert!((round[(1, 1)] - 0.01).abs() < 1e-12, "{}", round[(1, 1)]);
-        assert!(c
-            .warnings()
-            .iter()
-            .any(|w| w.contains("shrunk") && w.contains("P0")));
+        assert!(c.warnings().iter().any(|w| w.contains("shrunk") && w.contains("P0")));
     }
 
     /// The near-null floor must be anchored on the *capped* spectrum. Anchored
@@ -2152,9 +2107,9 @@ mod tests {
     #[test]
     fn all_invalid_weights_message_reports_tally_and_offenders() {
         let outcomes = vec![
-            SampleOutcome::OutOfBounds(1),
-            SampleOutcome::OutOfBounds(1),
-            SampleOutcome::OutOfBounds(0),
+            SampleOutcome::OutOfBounds { index: 1 },
+            SampleOutcome::OutOfBounds { index: 1 },
+            SampleOutcome::OutOfBounds { index: 0 },
             SampleOutcome::NonFiniteOfv,
             SampleOutcome::InadmissibleValues,
         ];
@@ -2213,11 +2168,7 @@ mod tests {
         )
         .expect("parse");
         let params = model.default_params.clone();
-        let PackedStart {
-            packed: x_hat,
-            bounds,
-            ..
-        } = pack_with_bounds(&params);
+        let PackedStart { packed: x_hat, bounds, .. } = pack_with_bounds(&params);
         // SLOPE packs on its natural scale, so the packed value is θ itself.
         assert_eq!(x_hat[1], -1.0);
         let screen = |x: &[f64], b: &PackedBounds| screen_draw(x, b, &params).map(|p| p.theta);
@@ -2227,10 +2178,7 @@ mod tests {
 
         let mut outside = x_hat.clone();
         outside[1] = -6.0;
-        assert_eq!(
-            screen(&outside, &bounds),
-            Err(SampleOutcome::OutOfBounds(1))
-        );
+        assert_eq!(screen(&outside, &bounds), Err(SampleOutcome::OutOfBounds { index: 1 }));
 
         // Packed layout: TVCL, SLOPE, TVV, ln L(ETA_CL), ln σ.
         let wide = PackedBounds {
@@ -2277,10 +2225,7 @@ mod tests {
     #[test]
     fn proposal_sd_caps_use_the_nearer_bound() {
         let x_hat = vec![(0.5_f64).ln()];
-        let bounds = PackedBounds {
-            lower: vec![(1e-10_f64).ln()],
-            upper: vec![(100.0_f64).ln()],
-        };
+        let bounds = PackedBounds { lower: vec![(1e-10_f64).ln()], upper: vec![(100.0_f64).ln()] };
         // 30 df: t inflation sqrt(30/28) = 1.035, small enough to read the
         // geometry through.
         let caps = proposal_sd_caps(&x_hat, &bounds, &[0], 30.0);
@@ -2302,19 +2247,11 @@ mod tests {
     /// nearer-bound room — the two agree exactly there (before the t correction).
     #[test]
     fn proposal_sd_caps_match_the_box_half_width_when_centred() {
-        let bounds = PackedBounds {
-            lower: vec![-6.0],
-            upper: vec![6.0],
-        };
+        let bounds = PackedBounds { lower: vec![-6.0], upper: vec![6.0] };
         // 1e12 df ⇒ t inflation ≈ 1, isolating the geometry.
         let caps = proposal_sd_caps(&[0.0], &bounds, &[0], 1e12);
         let width_cap = (bounds.upper[0] - bounds.lower[0]) / PROPOSAL_BOUND_SIGMAS;
-        assert!(
-            (caps[0] - width_cap).abs() < 1e-6,
-            "{} vs {}",
-            caps[0],
-            width_cap
-        );
+        assert!((caps[0] - width_cap).abs() < 1e-6, "{} vs {}", caps[0], width_cap);
     }
 
     /// The Student-t proposal draws are `sqrt(nu/(nu-2))` wider than the
@@ -2322,17 +2259,11 @@ mod tests {
     /// statement about the draws, not about the scale matrix.
     #[test]
     fn proposal_sd_caps_compensate_the_student_t_inflation() {
-        let bounds = PackedBounds {
-            lower: vec![-4.0],
-            upper: vec![4.0],
-        };
+        let bounds = PackedBounds { lower: vec![-4.0], upper: vec![4.0] };
         let wide = proposal_sd_caps(&[0.0], &bounds, &[0], 1e12);
         let heavy = proposal_sd_caps(&[0.0], &bounds, &[0], 5.0);
         let ratio = wide[0] / heavy[0];
-        assert!(
-            (ratio - (5.0_f64 / 3.0).sqrt()).abs() < 1e-6,
-            "t inflation not applied: {ratio}"
-        );
+        assert!((ratio - (5.0_f64 / 3.0).sqrt()).abs() < 1e-6, "t inflation not applied: {ratio}");
         // Degrees of freedom at or below 2 have no finite variance; fall back to
         // the raw scale rather than dividing by a NaN.
         let df2 = proposal_sd_caps(&[0.0], &bounds, &[0], 2.0);
@@ -2344,10 +2275,7 @@ mod tests {
     /// positive eigenvalue"; a sliver of room keeps the proposal PD.
     #[test]
     fn proposal_sd_caps_floor_the_room_for_an_estimate_on_its_bound() {
-        let bounds = PackedBounds {
-            lower: vec![-6.0],
-            upper: vec![6.0],
-        };
+        let bounds = PackedBounds { lower: vec![-6.0], upper: vec![6.0] };
         let caps = proposal_sd_caps(&[6.0], &bounds, &[0], 5.0);
         assert!(caps[0] > 0.0, "a zero cap would abort SIR: {}", caps[0]);
         let expected =
@@ -2362,10 +2290,7 @@ mod tests {
     /// Only free coordinates get a cap, and they line up with `free_idx`.
     #[test]
     fn proposal_sd_caps_follow_the_free_index_map() {
-        let bounds = PackedBounds {
-            lower: vec![-6.0, -2.0, -8.0],
-            upper: vec![6.0, 2.0, 5.0],
-        };
+        let bounds = PackedBounds { lower: vec![-6.0, -2.0, -8.0], upper: vec![6.0, 2.0, 5.0] };
         let caps = proposal_sd_caps(&[0.0, 0.0, 0.0], &bounds, &[0, 2], 1e12);
         assert_eq!(caps.len(), 2);
         assert!((caps[0] - 3.0).abs() < 1e-6, "{}", caps[0]);
@@ -2429,9 +2354,7 @@ mod tests {
     /// entry relative to `sqrt(Σᵢᵢ Σⱼⱼ)`, and the log-determinant against `+ 2 ln k`, absolute:
     /// the worst gap.
     fn worst_gap_to_rescaled(
-        c: &ConditionedProposal,
-        reference: &ConditionedProposal,
-        k: f64,
+        c: &ConditionedProposal, reference: &ConditionedProposal, k: f64,
     ) -> f64 {
         let f = |i: usize| if i == 1 { k } else { 1.0 };
         let got = &c.chol * c.chol.transpose();
@@ -2440,11 +2363,7 @@ mod tests {
         assert!(worst.is_finite(), "k = {k}: log_det {}", c.log_det);
         for i in 0..got.nrows() {
             for j in 0..got.ncols() {
-                assert!(
-                    got[(i, j)].is_finite(),
-                    "k = {k}: Σ({i},{j}) = {}",
-                    got[(i, j)]
-                );
+                assert!(got[(i, j)].is_finite(), "k = {k}: Σ({i},{j}) = {}", got[(i, j)]);
                 let scale = (want[(i, i)] * want[(j, j)]).sqrt() * f(i) * f(j);
                 worst = worst.max((got[(i, j)] - want[(i, j)] * f(i) * f(j)).abs() / scale);
             }
@@ -2466,11 +2385,7 @@ mod tests {
         );
         let caps = [1.0, 1.0, 1.0];
         let reference = condition_free_proposal(&cov, &caps, &names(3), &theta_at_1(3)).unwrap();
-        assert!(
-            reference.warnings().is_empty(),
-            "{:?}",
-            reference.warnings()
-        );
+        assert!(reference.warnings().is_empty(), "{:?}", reference.warnings());
         for k in [1e6, 1e-6] {
             let (cov_k, caps_k) = rescale_coord_1(&cov, &caps, k);
             let c = condition_free_proposal(&cov_k, &caps_k, &names(3), &theta_at_1(3)).unwrap();
@@ -2554,9 +2469,7 @@ mod tests {
         let cov = DMatrix::from_row_slice(
             3,
             3,
-            &[
-                0.013, 0.0021, -0.0007, 0.0021, 0.041, 0.0033, -0.0007, 0.0033, 0.0089,
-            ],
+            &[0.013, 0.0021, -0.0007, 0.0021, 0.041, 0.0033, -0.0007, 0.0033, 0.0089],
         );
         let c = condition_free_proposal(&cov, &[1.0, 1.0, 1.0], &names(3), &dimless(3)).unwrap();
         let expected = cov.clone().cholesky().expect("input is PD").l();
@@ -2604,12 +2517,25 @@ mod tests {
         assert!(!d.contains("P2"), "{d}");
     }
 
+    /// #1864: the bounds are Hyndman–Fan type 7, so symmetric. On `1..=200`,
+    /// `h = 199 × 0.025 = 4.975`: `x[4] + 0.975 = 5.975` and its mirror
+    /// `195.025`, what R's `quantile(1:200, c(0.025, 0.975))` prints. The
+    /// nearest-rank rule this replaced gives `(6, 197)`, one rank up on both
+    /// sides; dropping the blend (`sorted[lo]`) gives `(5, 195)`. Shuffled input
+    /// pins the sort.
     #[test]
     fn test_percentile_ci_sorted() {
-        let values: Vec<f64> = (0..1000).map(|i| i as f64 / 1000.0).collect();
+        let mut values: Vec<f64> = (1..=200).map(f64::from).collect();
+        values.reverse();
+        values.swap(3, 150);
         let (lo, hi) = percentile_ci(&values);
-        assert!(lo >= 0.02 && lo <= 0.03, "lo={}", lo);
-        assert!(hi >= 0.97 && hi <= 0.98, "hi={}", hi);
+        assert!((lo - 5.975).abs() < 1e-12, "lo={lo}");
+        assert!((hi - 195.025).abs() < 1e-12, "hi={hi}");
+        assert!((lo - 1.0 - (200.0 - hi)).abs() < 1e-12, "asymmetric: ({lo}, {hi})");
+        // Default `sir_resamples = 250`: `h = 6.225` and `242.775`.
+        let v: Vec<f64> = (0..250).map(f64::from).collect();
+        let (lo, hi) = percentile_ci(&v);
+        assert!((lo - 6.225).abs() < 1e-12 && (hi - 242.775).abs() < 1e-12, "({lo}, {hi})");
     }
 
     #[test]
@@ -2632,11 +2558,7 @@ mod tests {
         assert!((lgamma(1.0)).abs() < 1e-12);
         assert!((lgamma(2.0)).abs() < 1e-12);
         let expected_half = (std::f64::consts::PI.sqrt()).ln();
-        assert!(
-            (lgamma(0.5) - expected_half).abs() < 1e-10,
-            "lgamma(0.5)={}",
-            lgamma(0.5)
-        );
+        assert!((lgamma(0.5) - expected_half).abs() < 1e-10, "lgamma(0.5)={}", lgamma(0.5));
         // lgamma(5) = ln(4!) = ln(24)
         assert!((lgamma(5.0) - 24.0_f64.ln()).abs() < 1e-10);
     }
@@ -2717,22 +2639,14 @@ mod tests {
             };
             let r = run_sir_core(&model, &pop, &params, &etas, &cov, 0.0, &opts)
                 .unwrap_or_else(|e| panic!("df = {df}: {e}"));
-            let x: Vec<f64> = r
-                .resamples_packed
-                .expect("kept")
-                .iter()
-                .map(|x| x[0])
-                .collect();
+            let x: Vec<f64> = r.resamples_packed.expect("kept").iter().map(|x| x[0]).collect();
             let mean = x.iter().sum::<f64>() / x.len() as f64;
             let var = x.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / x.len() as f64;
             (r.effective_sample_size, mean, var.sqrt())
         };
         let (ess, mean, sd) = run(f64::INFINITY);
         assert!(ess.is_finite() && ess > 1.0, "ESS {ess}");
-        assert!(
-            mean.is_finite() && sd.is_finite() && sd > 0.0,
-            "{mean} {sd}"
-        );
+        assert!(mean.is_finite() && sd.is_finite() && sd > 0.0, "{mean} {sd}");
     }
 
     /// #1819: at `nu = ∞` the proposal density is the multivariate normal's, the
@@ -2754,10 +2668,7 @@ mod tests {
     /// Mutation: let `∞` reach `nu / (nu - 2)` (NaN caps).
     #[test]
     fn proposal_sd_caps_treat_an_infinite_df_as_uninflated() {
-        let bounds = PackedBounds {
-            lower: vec![-1.0],
-            upper: vec![3.0],
-        };
+        let bounds = PackedBounds { lower: vec![-1.0], upper: vec![3.0] };
         let inf = proposal_sd_caps(&[0.5], &bounds, &[0], f64::INFINITY);
         let raw = proposal_sd_caps(&[0.5], &bounds, &[0], 2.0);
         assert!(inf[0].is_finite(), "{}", inf[0]);
@@ -2787,5 +2698,88 @@ mod tests {
             "Student-t (nu=1000) vs MVN: diff = {:.4e}",
             (log_t - log_mvn).abs()
         );
+    }
+
+    /// #1863: kept resamples carry one descriptor per column, in pack order, and
+    /// `PackingKind::unpack` on each column reproduces the `ci_*` intervals under
+    /// `percentile_ci` exactly — θ and σ as unpacked, an Ω diagonal as `L²`. The
+    /// identity-packed θ (`SHIFT`, negative lower bound) is the column a "θ is
+    /// log" reader misreads: its `exp`-mapped interval is asserted to differ, so
+    /// the row can fail. Without kept samples there is no descriptor. Mutations:
+    /// `Some(coordinate_columns(..))` regardless of `sir_keep_samples` (the last
+    /// assertion), a `Log`/`Identity` swap (the `SHIFT` row).
+    #[test]
+    fn kept_resamples_describe_their_columns_and_reproduce_the_intervals() {
+        let model_src = "
+[parameters]
+  theta TVCL(5.0, 0.01, 100)
+  theta TVV(50.0, FIX)
+  theta TVKA(1.5, FIX)
+  theta SHIFT(0.02, -0.5, 0.5)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.15 (sd)
+
+[individual_parameters]
+  CL = (TVCL + SHIFT) * exp(ETA_CL)
+  V  = TVV
+  KA = TVKA
+
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+";
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("d.csv");
+        std::fs::write(
+            &data,
+            "ID,TIME,AMT,EVID,CMT,DV,MDV\n\
+             1,0,100,1,1,.,1\n1,1,0,0,1,1.2,0\n1,4,0,0,1,1.4,0\n\
+             2,0,100,1,1,.,1\n2,1,0,0,1,1.0,0\n2,4,0,0,1,1.6,0\n",
+        )
+        .unwrap();
+        let pop = crate::io::datareader::read_nonmem_csv(&data, None, None).unwrap();
+        let model = crate::parser::model_parser::parse_model_string(model_src).expect("parse");
+        let params = model.default_params.clone();
+        let n_packed = crate::estimation::parameterization::packed_len(&params);
+        let mut cov = DMatrix::zeros(n_packed, n_packed);
+        for (k, v) in [(0, 0.04), (3, 1e-4), (4, 0.04), (5, 0.04)] {
+            cov[(k, k)] = v;
+        }
+        let etas = vec![DVector::zeros(1); pop.subjects.len()];
+        let run = |keep: bool| {
+            let opts = FitOptions {
+                sir_samples: 600,
+                sir_resamples: 300,
+                sir_keep_samples: keep,
+                sir_seed: Some(7),
+                verbose: false,
+                ..FitOptions::default()
+            };
+            run_sir_core(&model, &pop, &params, &etas, &cov, 0.0, &opts).expect("sir")
+        };
+        let r = run(true);
+        let cols = r.resamples_columns.as_ref().expect("columns kept with the draws");
+        assert_eq!(cols, &coordinate_columns(&params));
+        let draws = r.resamples_packed.as_ref().expect("kept");
+        let ci_of = |k: usize, f: &dyn Fn(f64) -> f64| {
+            percentile_ci(
+                &draws.iter().map(|d| f(cols[k].packing.unpack(d[k]))).collect::<Vec<_>>(),
+            )
+        };
+        let same = |f: f64| f;
+        for k in 0..4 {
+            assert_eq!(ci_of(k, &same), r.ci_theta[k], "{}", cols[k].name);
+        }
+        assert_eq!(ci_of(4, &|l| l * l), r.ci_omega[0], "ETA_CL");
+        assert_eq!(ci_of(5, &same), r.ci_sigma[0], "PROP_ERR");
+
+        assert_eq!(cols[3].packing, crate::estimation::parameterization::PackingKind::Identity);
+        assert!(r.ci_theta[3].0 < r.ci_theta[3].1, "SHIFT interval is not a point");
+        assert_ne!(ci_of(3, &f64::exp), r.ci_theta[3], "exp on an identity column");
+
+        let bare = run(false);
+        assert!(bare.resamples_packed.is_none() && bare.resamples_columns.is_none());
     }
 }

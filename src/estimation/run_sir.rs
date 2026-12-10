@@ -19,6 +19,8 @@
 //!   reading the hash-verified model file; pass both to avoid it.
 //! - A fit that carries a population fingerprint (every fit since #1685) refuses
 //!   any population, supplied or re-read, that is not the one it was given.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use crate::estimation::uncertainty_samples::fitted_params_from_result;
 use crate::types::*;
@@ -40,22 +42,6 @@ use nalgebra::DVector;
 fn replace_sir_warnings(warnings: &mut Vec<String>, sir_warnings: &[String]) {
     warnings.retain(|w| !w.starts_with("SIR: ") && !w.starts_with("SIR failed: "));
     warnings.extend(sir_warnings.iter().map(|w| format!("SIR: {w}")));
-}
-
-/// The **data** −2 log L of a completed fit — what `sir::run_sir_core` takes as
-/// its `ofv_hat` (#254).
-///
-/// `FitResult::ofv` is the *penalized* total once a `prior(...)` is declared, so
-/// handing it to `run_sir_core` — which adds the penalty itself — counts the
-/// penalty twice. Today that cancels, because `dofv` only ever enters normalized
-/// log-weights, but the contract is what the next reader will rely on.
-///
-/// `ofv - ofv_prior` rather than the `ofv_data` field, because both are
-/// `#[serde(default)]`: a `FitResult` deserialized from a pre-#254 YAML carries
-/// `ofv_data = 0.0`, whereas `ofv_prior = 0.0` is the truth there. One spelling
-/// is therefore correct for an old fit and a new one alike.
-fn data_ofv(fit: &FitResult) -> f64 {
-    fit.ofv - fit.ofv_prior
 }
 
 /// Run SIR against an existing fit. Returns a new `FitResult` that is a clone
@@ -103,7 +89,7 @@ fn data_ofv(fit: &FitResult) -> f64 {
 ///   the `iov_column` constraint above for IOV models), routed by the model so
 ///   a joint model's event rows come back as event records (#1199). A supplied
 ///   population read without that routing is rejected (`E_ENDPOINT_UNROUTED`).
-/// - `options`: the settings recorded in [`SirSettings`](crate::estimation::sir::SirSettings)
+/// - `options`: the settings recorded in [`SirSettings`](crate::estimation::sir_settings::SirSettings)
 ///   (`sir_samples`, `sir_resamples`, `sir_seed`, `sir_df`, `sir_scale`,
 ///   `sir_keep_samples`, `inner_maxiter`, `inner_tol`, `mu_referencing`, `n_agq`,
 ///   `inner_optimizer`, `ebe_warm_start` and the six `ode_*` overrides), plus
@@ -118,7 +104,7 @@ fn data_ofv(fit: &FitResult) -> f64 {
 ///   settings from `fit.scoring_settings`, the stage that produced the estimates, the
 ///   same way (#1806): its draws are re-scored under the inner-loop and ODE settings
 ///   `sir = true` would have used. The SIR-only settings, seed included, have no record
-///   on such a fit and come from `options`. A fit with neither record (a `.fitrx` written before #1758) uses `options` as
+///   on such a fit and come from `options`. A fit with neither record uses `options` as
 ///   given. Without a SIR record, an unset `sir_seed` falls back to `fit.sir_seed`
 ///   (the seed such a fit was given). `inner_optimizer` and
 ///   `ebe_warm_start` hold for this call's draws only; nothing outlives the call (#426).
@@ -136,12 +122,9 @@ fn data_ofv(fit: &FitResult) -> f64 {
 /// from the fit (#1704). A class override's fitted value is read from
 /// [`FitResult::mixture_overrides`], which every `fit()` records and `.fitrx` keeps
 /// (#1765), else from a usable `packed_estimate`; for a mixture model with at least
-/// one override, a fit with neither (built in R, or a bundle saved before #1765 /
-/// #1815) returns an error (see [`fitted_params_from_result`]).
+/// one override, a fit with neither (built in R) returns an error (see [`fitted_params_from_result`]).
 pub fn run_sir(
-    fit: &FitResult,
-    model: Option<&CompiledModel>,
-    population: Option<&Population>,
+    fit: &FitResult, model: Option<&CompiledModel>, population: Option<&Population>,
     options: &FitOptions,
 ) -> Result<FitResult, crate::diagnostics::EngineError> {
     // #1758: the fit's recorded SIR settings, wherever the caller left the default. Resolved
@@ -156,7 +139,7 @@ pub fn run_sir(
     // `ode_method` would be ignored and the sampled OFVs would come from a different
     // integration accuracy than the fit being refined. The scope also puts the sample
     // fan-out on a pool whose workers carry the same settings.
-    crate::api::with_fit_scope(options, || run_sir_scoped(fit, model, population, options))?
+    crate::pool::with_fit_scope(options, || run_sir_scoped(fit, model, population, options))?
 }
 
 /// `options` with every SIR setting the caller left at its default taken from
@@ -195,13 +178,15 @@ fn resolve_sir_options(fit: &FitResult, options: &FitOptions) -> FitOptions {
     recorded!(sir_df = rec.df);
     recorded!(sir_scale = rec.scale);
     recorded!(sir_keep_samples = rec.keep_samples);
+    // `sir_keep_diagnostics` is not taken from the record (#3540): it changes no result,
+    // only what is kept, and the record of a bundle written before #3540 reads `false`,
+    // which would otherwise override the caller's default `true` and leave no way to ask
+    // `run_sir` for the per-draw record on such a fit.
     o
 }
 
 fn run_sir_scoped(
-    fit: &FitResult,
-    model: Option<&CompiledModel>,
-    population: Option<&Population>,
+    fit: &FitResult, model: Option<&CompiledModel>, population: Option<&Population>,
     options: &FitOptions,
 ) -> Result<FitResult, crate::diagnostics::EngineError> {
     // Hash verification runs before the covariance check so a stale-input
@@ -217,30 +202,41 @@ fn run_sir_scoped(
         crate::estimation::fit_inputs::resolve_fit_inputs(fit, model, population, "run_sir")?;
     let model_ref = inputs.model();
     let pop_ref = inputs.population();
+    // The plans' keys read these fingerprints; the plans leave with the call.
+    let _prints = crate::parser::model_parser::rhs_regcode::kernel_jit::register(
+        model_ref,
+        &pop_ref.subjects,
+    );
 
     // Re-runs the inner loop (EBEs → the prediction walk), so it needs the same
     // dose-compartment precondition `fit()` enforces (#375) — a `Result`-returning
     // API must not abort the process from inside the walk. Mirrors `run_covariance`.
-    crate::diagnostics::first_error(&crate::api::check_dose_compartments(model_ref, pop_ref))?;
+    crate::diagnostics::first_error(&crate::model_checks::check_dose_compartments(
+        model_ref, pop_ref,
+    ))?;
     // …and the endpoint-routing precondition (#1199), as `fit()` enforces it: SIR on
     // a population read model-blind would resample the Gaussian half of a joint
     // likelihood. The re-read above is routed; this covers a supplied population.
-    crate::diagnostics::first_error(&crate::api::check_endpoint_routing(
+    crate::diagnostics::first_error(&crate::model_checks::check_endpoint_routing(
         model_ref, pop_ref, true,
     ))?;
     // A caller's `ode_method = Linear` asserts the exact path, as it does for `fit()` (#852).
-    crate::diagnostics::first_error(&crate::api::check_ode_method_linear(model_ref, options))
-        .map_err(|e| e.in_context("run_sir"))?;
+    crate::diagnostics::first_error(&crate::model_checks::check_ode_method_linear(
+        model_ref, options,
+    ))
+    .map_err(|e| e.in_context("run_sir"))?;
     // A drug-driven CTMM generator reading a TIME-dependent disposition is scored under a
     // frozen TIME=0 `[odes]` solve (#1918). `fit()` refuses it; a fit from before that
     // refusal, or a caller-supplied `FitResult`, must not have it re-scored here.
     #[cfg(feature = "markov")]
-    crate::diagnostics::first_error(&crate::api::check_ctmm_time_dependent_pk_diags(model_ref))?;
+    crate::diagnostics::first_error(&crate::model_checks::check_ctmm_time_dependent_pk_diags(
+        model_ref,
+    ))?;
     // …and the data-dependent covariate axis of the same freeze (#1854): a time-varying
     // covariate on an endpoint read at the baseline snapshot — for a drug-driven CTMM, one
     // reaching the disposition its `[odes]` solve integrates. `fit()` refuses it (#741).
     #[cfg(feature = "survival")]
-    crate::diagnostics::first_error(&crate::api::check_survival_tv_covariates(
+    crate::diagnostics::first_error(&crate::model_checks::check_survival_tv_covariates(
         model_ref, pop_ref,
     ))?;
 
@@ -252,7 +248,7 @@ fn run_sir_scoped(
 
     // --- Sanity-check dimensions ------------------------------------------
     if !fit.subjects.is_empty() && fit.subjects[0].eta.len() != model_ref.n_eta {
-        return Err(crate::api::fit_input_model(format!(
+        return Err(crate::entry_refusals::fit_input_model(format!(
             "fit.subjects[0] has eta dim {} but model has n_eta = {}. \
              Subject EBEs are inconsistent with the supplied model.",
             fit.subjects[0].eta.len(),
@@ -281,7 +277,7 @@ fn run_sir_scoped(
 
     // --- Now require a covariance matrix to seed the proposal -------------
     let cov = fit.covariance_matrix.as_ref().ok_or_else(|| {
-        crate::api::fit_input_missing(
+        crate::entry_refusals::fit_input_missing(
             "run_sir requires fit.covariance_matrix; re-run the original fit \
              with the covariance step enabled (FitOptions.run_covariance_step = \
              true, or `covariance = true` in the model file's [fit_options]).",
@@ -295,7 +291,9 @@ fn run_sir_scoped(
         &params,
         &warm,
         cov,
-        data_ofv(fit),
+        // The data OFV (#254): `run_sir_core` adds the prior penalty itself, so the
+        // penalized `fit.ofv` would count it twice.
+        fit.ofv_data,
         options,
     )?;
 
@@ -304,6 +302,9 @@ fn run_sir_scoped(
     replace_sir_warnings(&mut out.warnings, &sir.warnings);
     crate::estimation::fit_inputs::note_unrecorded_fd_route(fit, model_ref, &mut out.warnings);
     inputs.note_warnings(&mut out.warnings);
+    // Subjects whose compiled plan failed in this step and took finite differences (#2786);
+    // the scope's failures leave with `_prints`, so this reads them first.
+    crate::api::postfit::refresh_plan_fd_fallback(model_ref, pop_ref, "the SIR step", &mut out);
     crate::api::rebuild_warnings_structured(&mut out);
     crate::api::apply_sir_result(&mut out, Some(&sir), None);
     Ok(out)
@@ -330,10 +331,7 @@ mod tests {
         ];
         replace_sir_warnings(&mut warnings, &sir);
         assert_eq!(warnings.len(), 3, "{warnings:?}");
-        assert!(
-            warnings[2].starts_with("SIR: proposal was shrunk"),
-            "{warnings:?}"
-        );
+        assert!(warnings[2].starts_with("SIR: proposal was shrunk"), "{warnings:?}");
 
         // Idempotent: a second pass over the same kernel output adds nothing.
         replace_sir_warnings(&mut warnings, &sir);
@@ -410,21 +408,12 @@ mod tests {
         )
         .expect("fit must converge");
 
-        assert_eq!(
-            fit.model_path.as_deref(),
-            Some(model_path.to_str().unwrap())
-        );
+        assert_eq!(fit.model_path.as_deref(), Some(model_path.to_str().unwrap()));
         assert_eq!(fit.data_path.as_deref(), Some(data_path.to_str().unwrap()));
         assert_eq!(fit.model_hash.as_deref().map(|s| s.len()), Some(64));
         assert_eq!(fit.data_hash.as_deref().map(|s| s.len()), Some(64));
-        assert_eq!(
-            fit.model_hash.as_deref(),
-            Some(sha256_file(&model_path).unwrap().as_str())
-        );
-        assert_eq!(
-            fit.data_hash.as_deref(),
-            Some(sha256_file(&data_path).unwrap().as_str())
-        );
+        assert_eq!(fit.model_hash.as_deref(), Some(sha256_file(&model_path).unwrap().as_str()));
+        assert_eq!(fit.data_hash.as_deref(), Some(sha256_file(&data_path).unwrap().as_str()));
     }
 
     #[test]
@@ -432,11 +421,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (model_path, data_path) = copy_example_to_tempdir(dir.path());
 
-        let opts = FitOptions {
-            verbose: false,
-            run_covariance_step: false,
-            ..FitOptions::default()
-        };
+        let opts =
+            FitOptions { verbose: false, run_covariance_step: false, ..FitOptions::default() };
         let fit = fit_from_files(
             model_path.to_str().unwrap(),
             Some(data_path.to_str().unwrap()),
@@ -471,10 +457,7 @@ mod tests {
 
         // Tamper with the model file (append whitespace — enough to flip the
         // SHA-256). The next run_sir call must refuse.
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&model_path)
-            .unwrap();
+        let mut f = std::fs::OpenOptions::new().append(true).open(&model_path).unwrap();
         writeln!(f, "  ").unwrap();
         drop(f);
 
@@ -492,9 +475,7 @@ mod tests {
     /// centralises the skip pattern so the SIR happy-path tests don't fail
     /// spuriously.
     fn fit_with_cov_or_skip(
-        model_path: &str,
-        data_path: &str,
-        opts: FitOptions,
+        model_path: &str, data_path: &str, opts: FitOptions,
     ) -> Option<FitResult> {
         let fit = fit_from_files(model_path, Some(data_path), None, Some(opts))
             .expect("fit must converge");
@@ -593,10 +574,7 @@ mod tests {
         ))
         .expect("parse warfarin_iov.ferx")
         .model;
-        assert!(
-            iov_model.n_kappa > 0,
-            "warfarin_iov.ferx must declare kappa"
-        );
+        assert!(iov_model.n_kappa > 0, "warfarin_iov.ferx must declare kappa");
 
         let err = run_sir(&fit, Some(&iov_model), None, &opts).unwrap_err();
         assert!(
@@ -609,8 +587,7 @@ mod tests {
     /// The bits of a SIR CI vector, so `assert_eq!` compares exactly and a `NaN`
     /// endpoint cannot compare equal to anything but the same `NaN`.
     fn ci_bits(ci: &Option<Vec<(f64, f64)>>) -> Option<Vec<(u64, u64)>> {
-        ci.as_ref()
-            .map(|v| v.iter().map(|(a, b)| (a.to_bits(), b.to_bits())).collect())
+        ci.as_ref().map(|v| v.iter().map(|(a, b)| (a.to_bits(), b.to_bits())).collect())
     }
 
     /// #1705: `sir_ci_kappa` is filled on **both** SIR paths and they agree to the
@@ -659,47 +636,23 @@ mod tests {
         bare.sir_ess = None;
         let standalone = run_sir(&bare, Some(model), Some(pop), &opts).expect("run_sir");
 
-        let k_fit = fit
-            .sir_ci_kappa
-            .as_ref()
-            .expect("in-fit SIR filled no sir_ci_kappa");
-        let k_sa = standalone
-            .sir_ci_kappa
-            .as_ref()
-            .expect("standalone run_sir filled no sir_ci_kappa");
+        let k_fit = fit.sir_ci_kappa.as_ref().expect("in-fit SIR filled no sir_ci_kappa");
+        let k_sa =
+            standalone.sir_ci_kappa.as_ref().expect("standalone run_sir filled no sir_ci_kappa");
         assert_eq!(k_fit.len(), fit.kappa_names.len(), "one CI per kappa");
         for &(lo, hi) in k_fit {
             assert!(lo.is_finite() && hi.is_finite(), "κ CI [{lo}, {hi}]");
-            assert!(
-                0.0 < lo && lo <= hi,
-                "κ CI [{lo}, {hi}] is not a variance interval"
-            );
+            assert!(0.0 < lo && lo <= hi, "κ CI [{lo}, {hi}] is not a variance interval");
         }
         assert_eq!(
             ci_bits(&standalone.sir_ci_kappa),
             ci_bits(&fit.sir_ci_kappa),
             "κ: {k_sa:?} vs {k_fit:?}"
         );
-        assert_eq!(
-            ci_bits(&standalone.sir_ci_theta),
-            ci_bits(&fit.sir_ci_theta),
-            "θ"
-        );
-        assert_eq!(
-            ci_bits(&standalone.sir_ci_omega),
-            ci_bits(&fit.sir_ci_omega),
-            "Ω"
-        );
-        assert_eq!(
-            ci_bits(&standalone.sir_ci_sigma),
-            ci_bits(&fit.sir_ci_sigma),
-            "σ"
-        );
-        assert_eq!(
-            standalone.sir_ess.map(f64::to_bits),
-            fit.sir_ess.map(f64::to_bits),
-            "ESS"
-        );
+        assert_eq!(ci_bits(&standalone.sir_ci_theta), ci_bits(&fit.sir_ci_theta), "θ");
+        assert_eq!(ci_bits(&standalone.sir_ci_omega), ci_bits(&fit.sir_ci_omega), "Ω");
+        assert_eq!(ci_bits(&standalone.sir_ci_sigma), ci_bits(&fit.sir_ci_sigma), "σ");
+        assert_eq!(standalone.sir_ess.map(f64::to_bits), fit.sir_ess.map(f64::to_bits), "ESS");
     }
 
     #[test]
@@ -721,10 +674,7 @@ mod tests {
         };
 
         // Append a comment line so the CSV still parses but the hash flips.
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&data_path)
-            .unwrap();
+        let mut f = std::fs::OpenOptions::new().append(true).open(&data_path).unwrap();
         writeln!(f, "# tampered").unwrap();
         drop(f);
 
@@ -762,10 +712,7 @@ mod tests {
         // run_sir_detects_modified_data_file.
         {
             use std::io::Write;
-            let mut f = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&model_path)
-                .unwrap();
+            let mut f = std::fs::OpenOptions::new().append(true).open(&model_path).unwrap();
             writeln!(f, "# tampered").unwrap();
         }
 
@@ -901,56 +848,27 @@ mod tests {
         );
     }
 
-    /// `run_sir_core` adds the prior penalty to the `ofv_hat` it is handed
-    /// (#254), so what `run_sir` passes has to be the **data** OFV.
-    ///
-    /// Both spellings that look right are wrong on one of these two inputs, and
-    /// each is a distinct mutation: returning `fit.ofv` (the bug this replaced)
-    /// reddens the priored case only, and returning `fit.ofv_data` reddens the
-    /// legacy case only — `ofv_data` is `#[serde(default)]`, so a `FitResult`
-    /// deserialized from a pre-#254 YAML carries `0.0` there.
-    #[test]
-    fn data_ofv_strips_the_prior_penalty_and_survives_a_legacy_fit() {
-        // A priored fit: ofv is the penalized total, ofv_data the data half.
-        let mut fit = FitResult {
-            ofv: 110.0,
-            ofv_prior: 10.0,
-            ofv_data: 100.0,
-            ..crate::types::test_helpers::empty_fit_result()
-        };
-        assert_eq!(data_ofv(&fit), 100.0);
-        assert_ne!(
-            data_ofv(&fit),
-            fit.ofv,
-            "passing the penalized total would double-count the penalty"
-        );
-
-        // A pre-#254 fit read back from YAML: neither new field was serialized,
-        // so both default to 0.0 and the whole objective is the data half.
-        fit.ofv = 100.0;
-        fit.ofv_prior = 0.0;
-        fit.ofv_data = 0.0;
-        assert_eq!(data_ofv(&fit), 100.0);
-    }
-
     // ── #1758: run_sir repeats the fit's own SIR ───────────────────────────
 
     /// A record with every field off its default, so each `recorded!` line has a
     /// value to take that the caller's default options do not already hold.
-    fn off_default_settings() -> crate::estimation::sir::SirSettings {
-        crate::estimation::sir::SirSettings {
+    fn off_default_settings() -> crate::estimation::sir_settings::SirSettings {
+        crate::estimation::sir_settings::SirSettings {
             samples: 321,
             resamples: 123,
             seed: 4242,
             df: 3.0,
             scale: SirScale::Natural,
             keep_samples: true,
+            // The default: `run_sir` does not take this one from the record (#3540).
+            keep_diagnostics: true,
             scoring: crate::ScoringSettings {
                 inner_maxiter: 17,
                 inner_tol: 3e-4,
                 inner_restarts: 4,
                 inner_screen: 7,
                 inner_twin_seed: false,
+                inner_kick: false,
                 mu_referencing: false,
                 n_agq: 5,
                 inner_optimizer: InnerOptimizer::Lbfgs,
@@ -982,16 +900,13 @@ mod tests {
         fit.sir_settings = Some(rec.clone());
         let d = FitOptions::default();
         assert_ne!(
-            crate::estimation::sir::SirSettings::from_options(&d),
+            crate::estimation::sir_settings::SirSettings::from_options(&d),
             rec,
             "premise: the record differs from the defaults"
         );
 
         let resolved = resolve_sir_options(&fit, &d);
-        assert_eq!(
-            crate::estimation::sir::SirSettings::from_options(&resolved),
-            rec
-        );
+        assert_eq!(crate::estimation::sir_settings::SirSettings::from_options(&resolved), rec);
 
         // The caller's explicit, non-default value wins over the record.
         let caller = FitOptions {
@@ -1016,8 +931,8 @@ mod tests {
         fit.sir_settings = None;
         let resolved = resolve_sir_options(&fit, &caller);
         assert_eq!(
-            crate::estimation::sir::SirSettings::from_options(&resolved),
-            crate::estimation::sir::SirSettings::from_options(&caller)
+            crate::estimation::sir_settings::SirSettings::from_options(&resolved),
+            crate::estimation::sir_settings::SirSettings::from_options(&caller)
         );
     }
 
@@ -1034,10 +949,7 @@ mod tests {
         let unset = FitOptions::default();
         assert_eq!(unset.sir_seed, None, "premise: the caller sets no seed");
         assert_eq!(resolve_sir_options(&fit, &unset).sir_seed, Some(7));
-        let explicit = FitOptions {
-            sir_seed: Some(1),
-            ..FitOptions::default()
-        };
+        let explicit = FitOptions { sir_seed: Some(1), ..FitOptions::default() };
         assert_eq!(resolve_sir_options(&fit, &explicit).sir_seed, Some(1));
     }
 
@@ -1060,7 +972,7 @@ mod tests {
             sir.scoring != stage && stage != caller && sir.scoring != caller,
             "premise: three distinct sources"
         );
-        let scored = |sir_rec: Option<&crate::estimation::sir::SirSettings>,
+        let scored = |sir_rec: Option<&crate::estimation::sir_settings::SirSettings>,
                       stage_rec: Option<&crate::ScoringSettings>| {
             let mut fit = crate::types::test_helpers::minimal_fit_result();
             fit.sir_settings = sir_rec.cloned();
@@ -1083,6 +995,8 @@ mod tests {
         bare.sir_ci_kappa = None;
         bare.sir_ess = None;
         bare.sir_resamples_packed = None;
+        bare.sir_resamples_columns = None;
+        bare.sir_diagnostics = None;
         bare.sir_seed = None;
         bare
     }
@@ -1092,9 +1006,7 @@ mod tests {
     /// once with the record and **default** options. The second must repeat the
     /// in-fit SIR to the bit; the first must not, or the row tests nothing.
     fn assert_run_sir_repeats_in_fit_sir(
-        prep: &crate::api::PreparedRun,
-        opts: &FitOptions,
-        row: &str,
+        prep: &crate::api::PreparedRun, opts: &FitOptions, row: &str,
     ) -> FitResult {
         let model = &prep.parsed.model;
         let pop = &prep.population;
@@ -1104,7 +1016,7 @@ mod tests {
         assert!(ess_fit.is_finite(), "{row}: in-fit ESS {ess_fit}");
         assert_eq!(
             fit.sir_settings,
-            Some(crate::estimation::sir::SirSettings::from_options(opts)),
+            Some(crate::estimation::sir_settings::SirSettings::from_options(opts)),
             "{row}: the fit records what it scored under"
         );
 
@@ -1127,10 +1039,7 @@ mod tests {
             "{row}: premise — default options must score differently, or this row tests nothing"
         );
 
-        let quiet = FitOptions {
-            verbose: false,
-            ..FitOptions::default()
-        };
+        let quiet = FitOptions { verbose: false, ..FitOptions::default() };
         let out =
             run_sir(&sir_outputs_cleared(&fit), Some(model), Some(pop), &quiet).expect("run_sir");
         assert_eq!(
@@ -1139,21 +1048,9 @@ mod tests {
             "{row}: ESS {:?} vs in-fit {ess_fit}",
             out.sir_ess
         );
-        assert_eq!(
-            ci_bits(&out.sir_ci_theta),
-            ci_bits(&fit.sir_ci_theta),
-            "{row}: θ"
-        );
-        assert_eq!(
-            ci_bits(&out.sir_ci_omega),
-            ci_bits(&fit.sir_ci_omega),
-            "{row}: Ω"
-        );
-        assert_eq!(
-            ci_bits(&out.sir_ci_sigma),
-            ci_bits(&fit.sir_ci_sigma),
-            "{row}: σ"
-        );
+        assert_eq!(ci_bits(&out.sir_ci_theta), ci_bits(&fit.sir_ci_theta), "{row}: θ");
+        assert_eq!(ci_bits(&out.sir_ci_omega), ci_bits(&fit.sir_ci_omega), "{row}: Ω");
+        assert_eq!(ci_bits(&out.sir_ci_sigma), ci_bits(&fit.sir_ci_sigma), "{row}: σ");
         assert_eq!(out.sir_settings, fit.sir_settings, "{row}: settings");
         assert_eq!(out.sir_seed, fit.sir_seed, "{row}: seed");
         fit
@@ -1186,21 +1083,132 @@ mod tests {
         let prep = crate::api::prepare_run("examples/warfarin.ferx", Some("data/warfarin.csv"))
             .expect("prepare warfarin");
         let base = warfarin_sir_opts(&prep);
-        let natural = FitOptions {
-            sir_scale: SirScale::Natural,
-            ..base.clone()
-        };
+        let natural = FitOptions { sir_scale: SirScale::Natural, ..base.clone() };
         assert_run_sir_repeats_in_fit_sir(&prep, &natural, "sir_scale = natural");
-        let df3 = FitOptions {
-            sir_df: 3.0,
-            ..base.clone()
-        };
+        let df3 = FitOptions { sir_df: 3.0, ..base.clone() };
         assert_run_sir_repeats_in_fit_sir(&prep, &df3, "sir_df = 3");
-        let maxiter5 = FitOptions {
-            inner_maxiter: 5,
-            ..base
-        };
+        let maxiter5 = FitOptions { inner_maxiter: 5, ..base };
         assert_run_sir_repeats_in_fit_sir(&prep, &maxiter5, "inner_maxiter = 5");
+    }
+
+    /// #3540: the per-draw record is the run the intervals came from, and keeping
+    /// it changes nothing else. One warfarin fit with the default
+    /// `sir_keep_diagnostics = true` (and `sir_keep_samples`), then:
+    ///
+    /// * the same SIR with the record off (`run_sir` with `sir_keep_diagnostics =
+    ///   false`) has the same ESS, intervals and resamples, bit for bit, and no record.
+    ///   Mutation: anything in the weight loop that moves a bit when diagnostics are on.
+    /// * a fit whose record says `keep_diagnostics = false` (every bundle written before
+    ///   #3540 reads so) still gets a record from `run_sir` with default options.
+    ///   Mutation: take `sir_keep_diagnostics` from the record (no record comes back).
+    /// * the ESS re-derived from `log_weight` is `sir_ess` bit for bit (mutation:
+    ///   record the normalised weights, or `log_q_k − log_q̂` in place of the weight);
+    ///   `draws_packed[resampled_indices]` is `sir_resamples_packed` (mutation:
+    ///   record `0..n_resamples`, or draws in another order); the θ intervals
+    ///   recomputed from those draws under #1864 are `sir_ci_theta`.
+    /// * an accepted draw has a finite log-weight equal to its recorded terms, and
+    ///   every other one `−∞` with a `NaN` ΔOFV and a finite proposal density.
+    /// * `run_sir` on the fit with default options reproduces the record (epic #1759).
+    #[test]
+    fn sir_keep_diagnostics_records_the_draws_the_intervals_came_from() {
+        let prep = crate::api::prepare_run("examples/warfarin.ferx", Some("data/warfarin.csv"))
+            .expect("prepare warfarin");
+        let opts = FitOptions { sir_keep_samples: true, ..warfarin_sir_opts(&prep) };
+        assert!(opts.sir_keep_diagnostics, "premise: on by default");
+        let model = &prep.parsed.model;
+        let pop = &prep.population;
+        let fit = crate::api::fit(model, pop, &prep.init_params, &opts).expect("fit");
+        let d = fit.sir_diagnostics.as_ref().expect("diagnostics kept");
+        assert_eq!(fit.sir_settings.as_ref().map(|s| s.keep_diagnostics), Some(true));
+
+        let quiet = FitOptions { verbose: false, ..FitOptions::default() };
+        let no_keep = FitOptions { sir_keep_diagnostics: false, ..quiet.clone() };
+        let off = run_sir(&sir_outputs_cleared(&fit), Some(model), Some(pop), &no_keep)
+            .expect("run_sir, record off");
+        assert!(off.sir_diagnostics.is_none(), "off: no record");
+        assert_eq!(off.sir_ess.map(f64::to_bits), fit.sir_ess.map(f64::to_bits), "off: ESS");
+        assert_eq!(ci_bits(&off.sir_ci_theta), ci_bits(&fit.sir_ci_theta), "off: θ");
+        assert_eq!(ci_bits(&off.sir_ci_omega), ci_bits(&fit.sir_ci_omega), "off: Ω");
+        assert_eq!(ci_bits(&off.sir_ci_sigma), ci_bits(&fit.sir_ci_sigma), "off: σ");
+        assert_eq!(off.sir_resamples_packed, fit.sir_resamples_packed, "off: resamples");
+        let mut old = sir_outputs_cleared(&fit);
+        old.sir_settings.as_mut().expect("record").keep_diagnostics = false;
+        let old = run_sir(&old, Some(model), Some(pop), &quiet).expect("run_sir, old record");
+        assert!(old.sir_diagnostics.is_some(), "a record kept under the caller's default");
+
+        // Shapes.
+        let n = opts.sir_samples;
+        let params = fitted_params_from_result(&fit, model).expect("params");
+        assert_eq!(d.columns, crate::estimation::parameterization::coordinate_columns(&params));
+        assert_eq!(d.draws_packed.len(), n);
+        assert!(d.draws_packed.iter().all(|x| x.len() == d.columns.len()));
+        for (name, v) in [
+            ("dofv", &d.dofv),
+            ("log_proposal_density", &d.log_proposal_density),
+            ("log_jacobian", &d.log_jacobian),
+            ("log_weight", &d.log_weight),
+        ] {
+            assert_eq!(v.len(), n, "{name}");
+        }
+        assert_eq!(d.outcome.len(), n);
+        assert_eq!(d.resampled_indices.len(), opts.sir_resamples);
+        assert!(d.ofv_hat.is_finite() && (d.ofv_hat - fit.ofv).abs() < 1e-6, "{}", d.ofv_hat);
+
+        // Each draw's weight is its recorded terms; a rejected draw has none.
+        let mut n_accepted = 0;
+        for k in 0..n {
+            if d.outcome[k] == crate::estimation::sir::SirDrawOutcome::Accepted {
+                n_accepted += 1;
+                let terms = -0.5 * d.dofv[k] + d.log_jacobian[k] - d.log_proposal_density[k];
+                assert!(d.log_weight[k].is_finite() && terms.is_finite(), "draw {k}");
+                // Only the association differs (`log_q` is recorded relative to `log q̂`):
+                // worst measured 7.1e-15 over the 200 draws.
+                assert!((d.log_weight[k] - terms).abs() < 1e-12, "draw {k}");
+            } else {
+                assert_eq!(d.log_weight[k], f64::NEG_INFINITY, "draw {k}");
+                assert!(d.dofv[k].is_nan() && d.log_proposal_density[k].is_finite(), "draw {k}");
+            }
+        }
+        assert!(n_accepted > opts.sir_resamples, "premise: {n_accepted} accepted");
+
+        // The ESS from the log-weights, as `run_sir_in_box` derives it.
+        let max_lw = d
+            .log_weight
+            .iter()
+            .copied()
+            .filter(|w| w.is_finite())
+            .fold(f64::NEG_INFINITY, f64::max); // nan-ok: the accepted draws' weights are asserted finite above
+        let w: Vec<f64> = d.log_weight.iter().map(|lw| (lw - max_lw).exp()).collect();
+        let sum_w: f64 = w.iter().sum();
+        let w: Vec<f64> = w.iter().map(|x| x / sum_w).collect();
+        assert_eq!(
+            crate::stats::util::ess_from_weights(&w).to_bits(),
+            fit.sir_ess.expect("ESS").to_bits(),
+            "ESS from log_weight"
+        );
+
+        // The resamples, and the intervals from them.
+        let picked: Vec<Vec<f64>> =
+            d.resampled_indices.iter().map(|&k| d.draws_packed[k].clone()).collect();
+        assert_eq!(Some(&picked), fit.sir_resamples_packed.as_ref(), "resampled draws");
+        let thetas: Vec<Vec<f64>> = picked
+            .iter()
+            .map(|x| crate::estimation::parameterization::unpack_params(x, &params).theta)
+            .collect();
+        let ci: Vec<(f64, f64)> = (0..params.theta.len())
+            .map(|j| {
+                let col: Vec<f64> = thetas.iter().map(|t| t[j]).collect();
+                crate::estimation::sir::percentile_ci(&col)
+            })
+            .collect();
+        assert_eq!(ci_bits(&Some(ci)), ci_bits(&fit.sir_ci_theta), "θ CIs from the draws");
+
+        // `run_sir` repeats the in-fit record.
+        let again =
+            run_sir(&sir_outputs_cleared(&fit), Some(model), Some(pop), &quiet).expect("run_sir");
+        let as_json = |r: &FitResult| serde_json::to_value(&r.sir_diagnostics).expect("json");
+        assert!(again.sir_diagnostics.is_some(), "run_sir: record kept");
+        assert_eq!(as_json(&again), as_json(&fit), "run_sir: the in-fit record");
     }
 
     /// T6 (#1758): the ODE twin. `mm_iv` (Michaelis–Menten, the smallest ODE
@@ -1239,10 +1247,7 @@ mod tests {
     fn run_sir_records_the_settings_it_ran_not_the_inputs() {
         let prep = crate::api::prepare_run("examples/warfarin.ferx", Some("data/warfarin.csv"))
             .expect("prepare warfarin");
-        let opts = FitOptions {
-            sir_df: 3.0,
-            ..warfarin_sir_opts(&prep)
-        };
+        let opts = FitOptions { sir_df: 3.0, ..warfarin_sir_opts(&prep) };
         let model = &prep.parsed.model;
         let pop = &prep.population;
         let fit = crate::api::fit(model, pop, &prep.init_params, &opts).expect("fit");
@@ -1276,10 +1281,7 @@ mod tests {
         let (prep, fit) = fitrx_round_trip_repeats_the_in_fit_sir(3.0);
         let (model, pop) = (&prep.parsed.model, &prep.population);
         let ess_fit = fit.sir_ess.expect("in-fit SIR ran");
-        let quiet = FitOptions {
-            verbose: false,
-            ..FitOptions::default()
-        };
+        let quiet = FitOptions { verbose: false, ..FitOptions::default() };
         // Premise: the same fit with its EBEs at six decimals, as a pre-#1847 bundle
         // stores them, does not repeat it — so the bit identity above is the exact write's.
         let mut rounded = sir_outputs_cleared(&fit);
@@ -1315,10 +1317,7 @@ mod tests {
     ) -> (crate::api::PreparedRun, FitResult) {
         let prep = crate::api::prepare_run("examples/warfarin.ferx", Some("data/warfarin.csv"))
             .expect("prepare warfarin");
-        let opts = FitOptions {
-            sir_df,
-            ..warfarin_sir_opts(&prep)
-        };
+        let opts = FitOptions { sir_df, ..warfarin_sir_opts(&prep) };
         let model = &prep.parsed.model;
         let pop = &prep.population;
         let fit = crate::api::fit(model, pop, &prep.init_params, &opts).expect("fit");
@@ -1335,22 +1334,11 @@ mod tests {
         )
         .expect("save");
         let loaded = crate::io::fitrx::load_fit(&path).expect("load").fit;
-        assert_eq!(
-            loaded.sir_settings, fit.sir_settings,
-            "df {sir_df}: record round-trips"
-        );
+        assert_eq!(loaded.sir_settings, fit.sir_settings, "df {sir_df}: record round-trips");
 
-        let quiet = FitOptions {
-            verbose: false,
-            ..FitOptions::default()
-        };
-        let out = run_sir(
-            &sir_outputs_cleared(&loaded),
-            Some(model),
-            Some(pop),
-            &quiet,
-        )
-        .expect("run_sir");
+        let quiet = FitOptions { verbose: false, ..FitOptions::default() };
+        let out = run_sir(&sir_outputs_cleared(&loaded), Some(model), Some(pop), &quiet)
+            .expect("run_sir");
 
         let ess = out.sir_ess.expect("standalone SIR ran");
         assert!(ess.is_finite(), "ESS {ess}");
@@ -1359,11 +1347,7 @@ mod tests {
             ess_fit.to_bits(),
             "df {sir_df}: the reloaded fit must repeat the in-fit SIR: ESS {ess} vs {ess_fit}"
         );
-        assert_eq!(
-            ci_bits(&out.sir_ci_theta),
-            ci_bits(&fit.sir_ci_theta),
-            "df {sir_df}: θ"
-        );
+        assert_eq!(ci_bits(&out.sir_ci_theta), ci_bits(&fit.sir_ci_theta), "df {sir_df}: θ");
 
         (prep, fit)
     }
@@ -1393,26 +1377,13 @@ mod from_fit_bindings {
     /// selection from the re-read: `Select` is refused on the subject count (a panic in
     /// the inner loop before #1622).
     #[test]
-    #[cfg_attr(
-        not(feature = "slow-tests"),
-        ignore = "slow: opt in with --features slow-tests"
-    )]
+    #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
     fn the_re_read_equals_the_model_bound_on_the_fit_data() {
-        for kind in [
-            Kind::Plain,
-            Kind::Median,
-            Kind::Level,
-            Kind::LevelMedian,
-            Kind::Select,
-        ] {
+        for kind in [Kind::Plain, Kind::Median, Kind::Level, Kind::LevelMedian, Kind::Select] {
             let c = sir_case(kind);
-            let want = run_sir(
-                &c.fit,
-                Some(&c.prep.parsed.model),
-                Some(&c.prep.population),
-                &c.opts,
-            )
-            .unwrap_or_else(|e| panic!("{kind:?} oracle: {e}"));
+            let want =
+                run_sir(&c.fit, Some(&c.prep.parsed.model), Some(&c.prep.population), &c.opts)
+                    .unwrap_or_else(|e| panic!("{kind:?} oracle: {e}"));
             let got =
                 run_sir(&c.fit, None, None, &c.opts).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
             let ess = want.sir_ess.expect("the oracle reports an ESS");
@@ -1425,11 +1396,9 @@ mod from_fit_bindings {
                 want.sir_ess
             );
             let ci = |f: &FitResult| {
-                f.sir_ci_theta.as_ref().map(|v| {
-                    v.iter()
-                        .map(|(a, b)| (a.to_bits(), b.to_bits()))
-                        .collect::<Vec<_>>()
-                })
+                f.sir_ci_theta
+                    .as_ref()
+                    .map(|v| v.iter().map(|(a, b)| (a.to_bits(), b.to_bits())).collect::<Vec<_>>())
             };
             assert!(ci(&want).is_some(), "{kind:?}");
             assert_eq!(ci(&got), ci(&want), "{kind:?}: sir_ci_theta bits");
@@ -1447,14 +1416,9 @@ mod from_fit_bindings {
         let mut fit = c.fit.clone();
         fit.data_bindings = Default::default();
         let design = design(&c);
-        let err = run_sir(
-            &fit,
-            Some(&design.parsed.model),
-            Some(&c.prep.population),
-            &c.opts,
-        )
-        .map(|_| ())
-        .expect_err("refused");
+        let err = run_sir(&fit, Some(&design.parsed.model), Some(&c.prep.population), &c.opts)
+            .map(|_| ())
+            .expect_err("refused");
         assert!(
             err.to_string().starts_with(
                 "run_sir: this fit records no data-derived bindings (an older `.fitrx`), so \

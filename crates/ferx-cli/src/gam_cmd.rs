@@ -60,7 +60,7 @@ fn parse_spline_df(args: &[String]) -> Result<Vec<usize>, String> {
                 }
                 _ => {
                     return Err(
-                        "--spline-df requires a positive integer (e.g. --spline-df 3)".into(),
+                        "--spline-df requires a positive integer (e.g. --spline-df 3)".into()
                     )
                 }
             }
@@ -100,14 +100,8 @@ fn parse_threads(args: &[String]) -> Result<Option<usize>, String> {
 }
 
 /// Flags that consume the following token as their value.
-const VALUE_FLAGS: &[&str] = &[
-    "--data",
-    "--from-fit",
-    "--csv",
-    "--spline-df",
-    "--shrink",
-    "--threads",
-];
+const VALUE_FLAGS: &[&str] =
+    &["--data", "--from-fit", "--csv", "--spline-df", "--shrink", "--threads"];
 /// Boolean (no-value) flags.
 const BOOL_FLAGS: &[&str] = &["--no-fit", "--no-linear", "--no-csv", "-h", "--help"];
 
@@ -163,28 +157,36 @@ fn model_path(args: &[String]) -> Result<&str, String> {
 ///
 /// The `outer_maxiter == 0` short-circuit lives in `optimize_population` (the
 /// `_ =>` arm in `api/fit.rs`), so it only applies to methods that actually
-/// reach that arm. Two families do not:
+/// reach that arm. `gn` and `gn_hybrid` go to `gauss_newton::run_foce_gn`
+/// instead, which runs zero GN iterations and skips the hybrid's FOCEI polish
+/// at `outer_maxiter = 0` (#3261), so they are allowed too. **SAEM / IMP /
+/// IMPMAP / Bayes / VI** each dispatch to their own runner first, so
+/// `outer_maxiter = 0` has no effect at all. The exception is `imp_eval_only`
+/// (NONMEM `EONLY=1`), which evaluates `-2 log L` at the fixed input parameters
+/// without updating them — that is already what `--no-fit` asks for, so it is
+/// allowed.
 ///
-/// - **SAEM / IMP / IMPMAP / Bayes / VI** each dispatch to their own runner
-///   first, so `outer_maxiter = 0` has no effect at all. The exception is
-///   `imp_eval_only` (NONMEM `EONLY=1`), which evaluates `-2 log L` at the
-///   fixed input parameters without updating them — that is already what
-///   `--no-fit` asks for, so it is allowed.
-/// - **`gn_hybrid`** is dispatched to `gauss_newton::run_foce_gn` alongside
-///   `gn`, bypassing `optimize_population` entirely. Its GN loop is
-///   `0..outer_maxiter` and so does run zero iterations — but it then falls
-///   through to the FOCEI polish, which **hard-sets**
-///   `polish_options.outer_maxiter = 100` (`estimation/gauss_newton.rs`)
-///   rather than deriving it from `options`. So `--no-fit` on a `gn_hybrid`
-///   model would quietly perform a 100-iteration estimation. Pure `gn` is safe,
-///   but only because it returns before reaching that polish.
+/// A hand copy of ferx-core's `EstimationMethod::evaluates_at_maxiter_zero`
+/// (which is not public); keep the two in step.
 fn no_fit_supported(m: ferx_core::EstimationMethod, imp_eval_only: bool) -> bool {
     use ferx_core::EstimationMethod::*;
     match m {
         Imp => imp_eval_only,
-        Saem | Impmap | Bayes | Vi | FoceGnHybrid => false,
+        Saem | Impmap | Bayes | Vi => false,
         _ => true,
     }
+}
+
+/// The `--no-fit` refusal for a method `no_fit_supported` rejects.
+fn no_fit_refusal(m: ferx_core::EstimationMethod) -> String {
+    format!(
+        "--no-fit is not supported with method '{}': \
+         outer_maxiter=0 only short-circuits the FOCE/BFGS and Gauss-Newton \
+         outer loops. SAEM, IMP, IMPMAP, Bayes, and VI have their own runners, \
+         which would run a full estimation. Run the fit first and use --from-fit \
+         instead.",
+        m.label()
+    )
 }
 
 /// `gam_screen` pairs `fit.subjects[i]` with `population.subjects[i]` **by
@@ -200,8 +202,7 @@ fn no_fit_supported(m: ferx_core::EstimationMethod, imp_eval_only: bool) -> bool
 /// own docs call the worst outcome for a tool whose entire output is an
 /// ordering. Compare the ids and refuse instead.
 fn check_subject_alignment(
-    fit: &ferx_core::FitResult,
-    population: &ferx_core::Population,
+    fit: &ferx_core::FitResult, population: &ferx_core::Population,
 ) -> Result<(), String> {
     if fit.subjects.len() != population.subjects.len() {
         return Err(format!(
@@ -238,15 +239,11 @@ fn check_subject_alignment(
 /// overwrite the target. `create_dir` fails rather than following an existing
 /// entry, which makes claiming the directory the atomic step.
 fn population_from_model_source(
-    model_source: &str,
-    data_path: &str,
+    model_source: &str, data_path: &str,
 ) -> Result<ferx_core::Population, String> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let dir = std::env::temp_dir().join(format!("ferx-gam-{}-{nanos:x}", std::process::id()));
     std::fs::create_dir(&dir)
         .map_err(|e| format!("cannot create temporary directory {}: {e}", dir.display()))?;
@@ -255,12 +252,8 @@ fn population_from_model_source(
     let result = (|| {
         std::fs::write(&model_file, model_source)
             .map_err(|e| format!("cannot write temporary model file: {e}"))?;
-        let path = model_file
-            .to_str()
-            .ok_or("temporary model path is not valid UTF-8")?;
-        Ok(ferx_core::prepare_run(path, Some(data_path))
-            .map_err(|e| e.to_string())?
-            .population)
+        let path = model_file.to_str().ok_or("temporary model path is not valid UTF-8")?;
+        Ok(ferx_core::prepare_run(path, Some(data_path)).map_err(|e| e.to_string())?.population)
     })();
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -359,24 +352,14 @@ fn run_gam(args: &[String]) -> Result<i32, String> {
         if no_fit {
             // NONMEM MAXEVAL=0 equivalent: compute EBEs at initial params only.
             // Guard: the outer_maxiter=0 short-circuit only applies to methods
-            // that go through optimize_population (FOCE, Laplace, GN, …); see
-            // `no_fit_supported` for the two families that do not.
+            // that go through optimize_population or run_foce_gn (FOCE, Laplace,
+            // GN, …); see `no_fit_supported` for the runners that do not.
             let opts = &prepared.parsed.fit_options;
             let eval_only = opts.imp_eval_only;
-            if let Some(bad) = opts
-                .method_chain()
-                .into_iter()
-                .find(|m| !no_fit_supported(*m, eval_only))
+            if let Some(bad) =
+                opts.method_chain().into_iter().find(|m| !no_fit_supported(*m, eval_only))
             {
-                return Err(format!(
-                    "--no-fit is not supported with method '{}': \
-                     outer_maxiter=0 only short-circuits the FOCE/BFGS \
-                     outer loop. SAEM, IMP, IMPMAP, Bayes, and VI have their \
-                     own runners, and gn_hybrid falls through to a FOCEI polish \
-                     with a hard-coded 100 iterations — all of which would run a \
-                     full estimation. Run the fit first and use --from-fit instead.",
-                    bad.label()
-                ));
+                return Err(no_fit_refusal(bad));
             }
             prepared.parsed.fit_options.outer_maxiter = 0;
         }
@@ -385,7 +368,7 @@ fn run_gam(args: &[String]) -> Result<i32, String> {
             "Model: {}  ({} subjects, {} observations)",
             prepared.parsed.model.name,
             prepared.population.subjects.len(),
-            prepared.population.n_obs(),
+            prepared.population.n_scored_records(),
         );
         eprintln!("Covariates: {:?}", prepared.population.covariate_names);
 
@@ -419,9 +402,7 @@ fn run_gam(args: &[String]) -> Result<i32, String> {
         "GAM: {:.1} ms  ({} ETAs x {} covariates)",
         t0.elapsed().as_secs_f64() * 1000.0,
         gam.eta_results.len(),
-        gam.eta_results
-            .first()
-            .map_or(0, |e| e.covariate_scores.len()),
+        gam.eta_results.first().map_or(0, |e| e.covariate_scores.len()),
     );
 
     // Warnings.
@@ -435,9 +416,8 @@ fn run_gam(args: &[String]) -> Result<i32, String> {
     // default `{stem}-gam.csv` matches how a plain `ferx` run writes
     // `{model}-sdtab.csv` next to the model.
     if !no_csv {
-        let out_path = csv_flag
-            .map(String::from)
-            .unwrap_or_else(|| format!("{model_stem}-gam.csv"));
+        let out_path =
+            csv_flag.map(String::from).unwrap_or_else(|| format!("{model_stem}-gam.csv"));
         write_gam_csv(&gam, &out_path)?;
         eprintln!("GAM results written to {out_path}");
     }
@@ -450,9 +430,7 @@ fn run_gam(args: &[String]) -> Result<i32, String> {
 /// This is the body of the main fit path's `--gam` flag. It lives here, rather
 /// than inline in `main`, so it is reachable from a test — `main` itself is not.
 pub fn run_after_fit(
-    fit: &ferx_core::FitResult,
-    population: &ferx_core::Population,
-    model_stem: &str,
+    fit: &ferx_core::FitResult, population: &ferx_core::Population, model_stem: &str,
 ) -> Result<String, String> {
     let gam = gam_screen(fit, population, &GamOptions::default());
     for w in &gam.warnings {
@@ -476,10 +454,7 @@ fn print_gam_table(gam: &ferx_tools::gam::GamResult) {
         if eta_res.covariate_scores.is_empty() {
             println!("  (no covariates screened)");
         } else {
-            println!(
-                "  {:>12}  {:>10}  {:>8}  {:>8}  form",
-                "covariate", "delta_aic", "aic", "r2"
-            );
+            println!("  {:>12}  {:>10}  {:>8}  {:>8}  form", "covariate", "delta_aic", "aic", "r2");
             for s in &eta_res.covariate_scores {
                 let form = match &s.best_form {
                     ferx_tools::gam::CovariateForm::Linear => "Linear".to_string(),
@@ -567,10 +542,7 @@ mod tests {
             "m.ferx"
         );
         // ... and `d.csv` here.
-        assert_eq!(
-            model_path(&args(&["--data", "d.csv", "m.ferx"])).unwrap(),
-            "m.ferx"
-        );
+        assert_eq!(model_path(&args(&["--data", "d.csv", "m.ferx"])).unwrap(), "m.ferx");
         // A repeated value flag consumes each of its own values.
         assert_eq!(
             model_path(&args(&[
@@ -589,10 +561,7 @@ mod tests {
 
     #[test]
     fn the_model_file_is_found_in_the_ordinary_position() {
-        assert_eq!(
-            model_path(&args(&["m.ferx", "--data", "d.csv"])).unwrap(),
-            "m.ferx"
-        );
+        assert_eq!(model_path(&args(&["m.ferx", "--data", "d.csv"])).unwrap(), "m.ferx");
     }
 
     #[test]
@@ -672,10 +641,7 @@ mod tests {
 
     #[test]
     fn parse_threads_positive_integer_works() {
-        assert_eq!(
-            parse_threads(&args(&["m.ferx", "--threads", "4"])).unwrap(),
-            Some(4)
-        );
+        assert_eq!(parse_threads(&args(&["m.ferx", "--threads", "4"])).unwrap(), Some(4));
     }
 
     #[test]
@@ -740,16 +706,23 @@ mod tests {
     }
 
     #[test]
-    fn no_fit_supported_rejects_gn_hybrid() {
-        // `gn_hybrid` bypasses `optimize_population` (it dispatches to
-        // `gauss_newton::run_foce_gn` alongside `gn`), and its FOCEI polish
-        // hard-sets `outer_maxiter = 100` rather than reading it from the
-        // options — so `--no-fit` would run a full 100-iteration estimation.
-        // Pure `gn` returns before that polish and stays allowed.
+    fn no_fit_supported_allows_gn_hybrid() {
+        // At `outer_maxiter = 0` `run_foce_gn` skips the hybrid's FOCEI polish,
+        // so `--no-fit` evaluates once, as on pure `gn` (#3261). The refusal
+        // for the runners that still search no longer names the hybrid.
         use ferx_core::EstimationMethod::*;
-        assert!(!no_fit_supported(FoceGnHybrid, false));
-        assert!(!no_fit_supported(FoceGnHybrid, true));
+        assert!(no_fit_supported(FoceGnHybrid, false));
+        assert!(no_fit_supported(FoceGnHybrid, true));
         assert!(no_fit_supported(FoceGn, false));
+        let msg = no_fit_refusal(Saem);
+        assert!(
+            msg.contains("method 'SAEM'") && msg.contains("SAEM, IMP, IMPMAP, Bayes, and VI"),
+            "{msg}"
+        );
+        assert!(msg.contains("--from-fit"), "{msg}");
+        for stale in ["gn_hybrid", "polish", "100"] {
+            assert!(!msg.contains(stale), "{stale} in {msg}");
+        }
     }
 
     #[test]
@@ -822,14 +795,7 @@ mod tests {
     fn no_fit_runs_end_to_end_and_writes_the_csv() {
         let dir = tempfile::tempdir().expect("tempdir");
         let csv = dir.path().join("gam.csv");
-        let code = run(&args(&[
-            MODEL,
-            "--data",
-            DATA,
-            "--no-fit",
-            "--csv",
-            csv.to_str().unwrap(),
-        ]));
+        let code = run(&args(&[MODEL, "--data", DATA, "--no-fit", "--csv", csv.to_str().unwrap()]));
         assert_eq!(code, 0);
 
         let text = std::fs::read_to_string(&csv).expect("gam csv written");
@@ -856,11 +822,7 @@ mod tests {
 
         let code = run(&args(&[MODEL, "--data", DATA, "--no-fit", "--no-csv"]));
         assert_eq!(code, 0);
-        assert!(
-            !default_path.exists(),
-            "--no-csv wrote {}",
-            default_path.display()
-        );
+        assert!(!default_path.exists(), "--no-csv wrote {}", default_path.display());
     }
 
     #[test]

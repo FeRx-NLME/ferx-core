@@ -17,12 +17,15 @@
 //!
 //! Wired to the public file-driven entry point [`crate::simulate_adaptive_from_spec`]
 //! in S2.3 (#391).
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use crate::diagnostics::Diagnostic;
 use crate::ode::OdeOutputFn;
 use crate::sim::adaptive::{
-    AdaptiveAction, AdaptiveDosingSpec, AdaptiveRoute, AdaptiveRule, Comparison, ControllerCtx,
-    ControllerDecision, DoseAction, DoseStep, IntervalStep, MonitorSpec, ObserveMode,
+    dose_plan_violation, percent_step, AdaptiveAction, AdaptiveDosingSpec, AdaptiveRoute,
+    AdaptiveRule, ControllerCtx, ControllerDecision, DoseAction, DoseGrid, DosePlanViolation,
+    DoseStep, IntervalStep, MonitorSpec, ObserveMode, SubjectDosePlan,
 };
 use crate::types::CompiledModel;
 
@@ -30,24 +33,6 @@ use crate::types::CompiledModel;
 /// `when signal <op> <value>` rules compare. The engine-side half declares its
 /// `observe` monitor under this same name so the two always agree.
 pub(crate) const ADAPTIVE_SIGNAL: &str = "signal";
-
-impl AdaptiveRule {
-    /// Does the observed `signal` satisfy this rule's comparison?
-    ///
-    /// `Eq` uses exact `f64` equality deliberately — it is the user-written
-    /// `signal == <value>` semantics; titrating on an exact equality is unusual
-    /// but it is what the rule says, not a tolerance we get to invent.
-    #[allow(clippy::float_cmp)]
-    fn matches(&self, signal: f64) -> bool {
-        match self.op {
-            Comparison::Lt => signal < self.threshold,
-            Comparison::Le => signal <= self.threshold,
-            Comparison::Gt => signal > self.threshold,
-            Comparison::Ge => signal >= self.threshold,
-            Comparison::Eq => signal == self.threshold,
-        }
-    }
-}
 
 /// A compiled, stateful controller for one `(subject, replicate)`.
 ///
@@ -59,6 +44,9 @@ struct AdaptiveController {
     // ── plan (immutable) ──
     route: AdaptiveRoute,
     dose_bounds: (f64, f64),
+    /// The dose grid (`round_to`, #944): every dose this controller sets lands on it.
+    /// `None` without `round_to`, where doses are only clamped to `dose_bounds`.
+    grid: Option<DoseGrid>,
     confirm: u32,
     rules: Vec<AdaptiveRule>,
     levels: Option<Vec<f64>>,
@@ -81,24 +69,39 @@ struct AdaptiveController {
 }
 
 impl AdaptiveController {
-    #[allow(clippy::float_cmp)] // start_dose ∈ levels is guaranteed by the parser
-    fn new(spec: &AdaptiveDosingSpec) -> Self {
-        let level = match &spec.levels {
-            Some(l) => l.iter().position(|&x| x == spec.start_dose).unwrap_or(0),
+    /// The controller for one subject: the block's rules and route, run from that
+    /// subject's dose plan (#944). `plan` passed `dose_plan_violation`, so `start_dose`
+    /// is a rung of `levels` when there is a ladder.
+    #[allow(clippy::float_cmp)] // start_dose ∈ levels is checked before any subject runs
+    fn new(spec: &AdaptiveDosingSpec, plan: &SubjectDosePlan) -> Self {
+        let level = match &plan.levels {
+            Some(l) => l.iter().position(|&x| x == plan.start_dose).unwrap_or(0),
             None => 0,
         };
         let rung = match (&spec.intervals, spec.start_interval) {
             (Some(l), Some(d)) => l.iter().position(|&x| x == d).unwrap_or(0),
             _ => 0,
         };
+        // The start dose goes onto the grid by the same path as every step (#944). A
+        // plan that passed `dose_plan_violation` has a grid whenever `round_to` is set.
+        let grid = spec.dose_grid(plan.dose_bounds);
+        // V7 refuses bounds with no multiple before any subject runs; without it a set
+        // `round_to` would fall back to the unrounded clamp here, silently.
+        debug_assert!(
+            spec.round_to.is_none() || grid.is_some(),
+            "round_to is set but dose_bounds {:?} hold no multiple of it (V7 not checked)",
+            plan.dose_bounds
+        );
+        let dose = grid.map_or(plan.start_dose, |g| g.place(plan.start_dose));
         Self {
             route: spec.route.clone(),
-            dose_bounds: spec.dose_bounds,
+            dose_bounds: plan.dose_bounds,
+            grid,
             confirm: spec.confirm,
             rules: spec.rules.clone(),
-            levels: spec.levels.clone(),
+            levels: plan.levels.clone(),
             intervals: spec.intervals.clone(),
-            dose: spec.start_dose,
+            dose,
             level,
             rung,
             last_rule: None,
@@ -111,10 +114,7 @@ impl AdaptiveController {
     /// `confirm` debounce, and return the dose action(s).
     fn decide(&mut self, ctx: &ControllerCtx) -> ControllerDecision {
         if self.stopped {
-            return ControllerDecision {
-                actions: vec![],
-                rule: None,
-            };
+            return ControllerDecision { actions: vec![], rule: None };
         }
         // The engine-side half always declares the `signal` monitor this
         // controller reads, so `None` is an internal wiring bug, not user input;
@@ -122,12 +122,7 @@ impl AdaptiveController {
         // signal.
         let signal = match ctx.signal(ADAPTIVE_SIGNAL) {
             Some(v) => v,
-            None => {
-                return ControllerDecision {
-                    actions: self.emit_dose(self.dose),
-                    rule: None,
-                }
-            }
+            None => return ControllerDecision { actions: self.emit_dose(self.dose), rule: None },
         };
 
         let matched = self.rules.iter().position(|r| r.matches(signal));
@@ -156,16 +151,10 @@ impl AdaptiveController {
                 let step = self.rules[idx].interval;
                 let mut actions = self.apply(action);
                 actions.extend(self.step_interval(step));
-                return ControllerDecision {
-                    actions,
-                    rule: Some(rule),
-                };
+                return ControllerDecision { actions, rule: Some(rule) };
             }
         }
-        ControllerDecision {
-            actions: self.emit_dose(self.dose),
-            rule: None,
-        }
+        ControllerDecision { actions: self.emit_dose(self.dose), rule: None }
     }
 
     fn apply(&mut self, action: AdaptiveAction) -> Vec<DoseAction> {
@@ -184,6 +173,9 @@ impl AdaptiveController {
                 self.emit_dose(self.dose)
             }
             AdaptiveAction::Maintain => self.emit_dose(self.dose),
+            // `AdaptiveAction` is `#[non_exhaustive]` and defined in ferx-model (#3041); a new
+            // variant breaks the tripwire next to its definition, which points here.
+            _ => unreachable!("an `AdaptiveAction` this controller does not know"),
         }
     }
 
@@ -195,23 +187,29 @@ impl AdaptiveController {
         let rung = match step {
             IntervalStep::Lengthen => (self.rung + 1).min(ladder.len() - 1),
             IntervalStep::Shorten => self.rung.saturating_sub(1),
+            // Same tripwire as `apply` (ferx-model `sim::adaptive`, #3041).
+            _ => unreachable!("an `IntervalStep` this controller does not know"),
         };
         if rung == self.rung {
             return None;
         }
         self.rung = rung;
-        Some(DoseAction::SetInterval {
-            interval: ladder[rung],
-        })
+        Some(DoseAction::SetInterval { interval: ladder[rung] })
     }
 
-    /// Move the running dose one step up/down, clamped to `dose_bounds`.
+    /// Move the running dose one step up/down, clamped to `dose_bounds` — or, with
+    /// `round_to`, placed on the dose grid (rounded, then clamped to the aligned bounds,
+    /// #944). The placed dose is what is carried, so the next step starts from the dose
+    /// actually given, and a re-issue (`emit_dose`) gives it as is, never rounding it again. A step
+    /// the grid absorbs leaves the dose unchanged, as a step clamped at a bound does.
     fn step_dose(&mut self, step: DoseStep, up: bool) {
         let (lo, hi) = self.dose_bounds;
         match (step, &self.levels) {
             (DoseStep::Percent(p), _) => {
-                let factor = if up { 1.0 + p / 100.0 } else { 1.0 - p / 100.0 };
-                self.dose = (self.dose * factor).clamp(lo, hi);
+                self.dose = match &self.grid {
+                    Some(g) => g.step_percent(self.dose, p, up),
+                    None => percent_step(self.dose, p, up).clamp(lo, hi),
+                };
             }
             (DoseStep::Level, Some(levels)) => {
                 self.level = if up {
@@ -237,11 +235,9 @@ impl AdaptiveController {
         }
         match self.route {
             AdaptiveRoute::Bolus { cmt } => vec![DoseAction::Bolus { amt: dose, cmt }],
-            AdaptiveRoute::Infuse { cmt, over } => vec![DoseAction::Infuse {
-                amt: dose,
-                cmt,
-                rate: dose / over,
-            }],
+            AdaptiveRoute::Infuse { cmt, over } => {
+                vec![DoseAction::Infuse { amt: dose, cmt, rate: dose / over }]
+            }
         }
     }
 }
@@ -252,16 +248,213 @@ impl AdaptiveController {
 /// running state (dose / `confirm` streak / titration rung), so a controller's
 /// state never leaks across `(subject, replicate)` runs — the isolation
 /// [`crate::api::simulate_adaptive`] makes structural via a factory rather than a
-/// shared closure. The controller reads its signal under [`ADAPTIVE_SIGNAL`].
+/// shared closure. The controller reads its signal under [`ADAPTIVE_SIGNAL`]. Each
+/// call takes the subject's dose plan (#944), so no dose value is shared across
+/// subjects either.
 #[allow(clippy::type_complexity)] // a controller factory is inherently nested Fn/FnMut
 pub(crate) fn build_adaptive_controller(
     spec: &AdaptiveDosingSpec,
-) -> impl Fn() -> Box<dyn FnMut(&ControllerCtx) -> ControllerDecision> {
-    let template = AdaptiveController::new(spec);
-    move || {
-        let mut controller = template.clone();
+) -> impl Fn(&SubjectDosePlan) -> Box<dyn FnMut(&ControllerCtx) -> ControllerDecision> {
+    let spec = spec.clone();
+    move |plan: &SubjectDosePlan| {
+        let mut controller = AdaptiveController::new(&spec, plan);
         Box::new(move |ctx: &ControllerCtx| controller.decide(ctx))
     }
+}
+
+/// The `[adaptive_dosing]` dose expressions compiled against the model (#944), one per
+/// [`AdaptiveDosingSpec::dose_expressions`] entry, in that order.
+pub(crate) struct CompiledDoseExprs {
+    exprs: Vec<CompiledDoseExpr>,
+}
+
+struct CompiledDoseExpr {
+    key: &'static str,
+    eval: OdeOutputFn,
+    covariates: Vec<String>,
+    /// What it reads of the subject (`check_adaptive_dose_expression`'s return).
+    reads: crate::parser::model_parser::DoseExprReads,
+}
+
+/// A subject's own values at the first decision, for the dose expressions that read
+/// them (#944): its `[η | κ]` and the PK they give there. A supplied subject passes its
+/// supplied η with κ = 0; an oracle subject its drawn η and first-occasion κ.
+pub(crate) struct SubjectValues<'a> {
+    pub eta: &'a [f64],
+    pub pk: &'a crate::types::PkParams,
+}
+
+/// One subject's dose plan, or the first invariant it breaks.
+pub(crate) struct ResolvedDosePlan {
+    pub plan: SubjectDosePlan,
+    /// The covariates the expressions read, with the values read, in first-read order.
+    pub reads: Vec<(String, f64)>,
+    pub violation: Option<DosePlanViolation>,
+}
+
+impl CompiledDoseExprs {
+    /// The data covariates the expressions read, each once, with the first key that
+    /// reads it.
+    pub(crate) fn covariates(&self) -> Vec<(&'static str, &str)> {
+        let mut out: Vec<(&'static str, &str)> = Vec::new();
+        for e in &self.exprs {
+            for c in &e.covariates {
+                if !out.iter().any(|(_, n)| n == c) {
+                    out.push((e.key, c));
+                }
+            }
+        }
+        out
+    }
+
+    /// The subject values the expressions read (individual parameters a draw reaches,
+    /// random effects, `MIXNUM`), each once, with the first key that reads it.
+    pub(crate) fn subject_value_reads(&self) -> Vec<(&'static str, &str)> {
+        first_reads(&self.exprs, |r| &r.subject_values)
+    }
+
+    /// Whether any expression reads a subject value, so that a subject may be dosed from
+    /// it only when that value is known (or under `dose_knowledge = oracle`).
+    pub(crate) fn reads_subject_values(&self) -> bool {
+        self.exprs.iter().any(|e| !e.reads.subject_values.is_empty())
+    }
+
+    /// Whether any expression reads an individual parameter, a draw-free one included:
+    /// every such read needs the subject's PK at the first decision.
+    pub(crate) fn reads_indiv_params(&self) -> bool {
+        self.exprs.iter().any(|e| !e.reads.indiv_params.is_empty())
+    }
+
+    /// Evaluate every dose value of `spec` for one subject, from `theta`, the
+    /// covariates `covs` in force at the first decision, and — when an expression reads
+    /// them — the subject's own values `subject` there (#944).
+    ///
+    /// The parser refuses a state and `TIME` (`check_adaptive_dose_expression`), and
+    /// `compile_adaptive` refuses them again on a spec built in code, so the state slice
+    /// is zeros that no expression reads. With `subject` absent the PK and η slices are
+    /// zeros too; the caller passes `None` only when [`Self::reads_indiv_params`] and
+    /// [`Self::reads_subject_values`] are both false.
+    pub(crate) fn resolve(
+        &self, spec: &AdaptiveDosingSpec, model: &CompiledModel, theta: &[f64],
+        covs: &std::collections::HashMap<String, f64>, subject: Option<&SubjectValues<'_>>,
+    ) -> ResolvedDosePlan {
+        let n_states = model.ode_spec.as_ref().map_or(0, |o| o.n_states);
+        let states = vec![0.0; n_states];
+        let zero_pk = crate::types::PkParams::default();
+        let zero_eta = vec![0.0; model.n_eta + model.n_kappa];
+        let (pk, eta) = match subject {
+            Some(v) => (v.pk, v.eta),
+            None => (&zero_pk, zero_eta.as_slice()),
+        };
+        let mut values = self.exprs.iter().map(|e| (e.eval)(&states, &pk.values, theta, eta, covs));
+        let mut value = |v: &crate::sim::adaptive::DoseValue| match v.as_literal() {
+            Some(x) => x,
+            None => values.next().expect("one compiled expression per dose expression, in order"),
+        };
+        // `dose_expressions` order: start_dose, the two bounds, then the levels.
+        let start_dose = value(&spec.start_dose);
+        let dose_bounds = (value(&spec.dose_bounds.0), value(&spec.dose_bounds.1));
+        let levels = spec.levels.as_ref().map(|l| l.iter().map(&mut value).collect::<Vec<f64>>());
+        let plan = SubjectDosePlan { start_dose, dose_bounds, levels };
+        let mut reads: Vec<(String, f64)> = self
+            .covariates()
+            .into_iter()
+            .map(|(_, c)| {
+                (c.to_string(), crate::parser::model_parser::output_covariate_read(covs, c))
+            })
+            .collect();
+        // Every individual parameter read, then the random effects and `MIXNUM`.
+        let indiv = first_reads(&self.exprs, |r| &r.indiv_params);
+        let others = self.subject_value_reads();
+        let mut names: Vec<&str> = indiv.into_iter().map(|(_, n)| n).collect();
+        for (_, n) in others {
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        reads.extend(
+            names.into_iter().map(|n| (n.to_string(), subject_value_read(model, pk, eta, n))),
+        );
+        ResolvedDosePlan { violation: dose_plan_violation(spec, &plan), plan, reads }
+    }
+}
+
+/// Each name `pick` lists across `exprs`, once, with the first key that reads it.
+fn first_reads<'a>(
+    exprs: &'a [CompiledDoseExpr],
+    pick: impl Fn(&'a crate::parser::model_parser::DoseExprReads) -> &'a Vec<String>,
+) -> Vec<(&'static str, &'a str)> {
+    let mut out: Vec<(&'static str, &str)> = Vec::new();
+    for e in exprs {
+        for n in pick(&e.reads) {
+            if !out.iter().any(|(_, m)| m == n) {
+                out.push((e.key, n));
+            }
+        }
+    }
+    out
+}
+
+/// The value a dose expression reads for subject value `name` — the slot
+/// `build_y_output_fn` reads it from: an individual parameter's PK slot, a random
+/// effect's η, or the mixture class. For the "reads" sentence of a refusal, so it
+/// reports the value the expression used.
+fn subject_value_read(
+    model: &CompiledModel, pk: &crate::types::PkParams, eta: &[f64], name: &str,
+) -> f64 {
+    if name == "MIXNUM" {
+        return crate::parser::model_parser::current_mixture_class() as f64;
+    }
+    if let Some(i) = model.indiv_param_names.iter().position(|n| n == name) {
+        return pk.values[model.pk_indices.get(i).copied().unwrap_or(i)];
+    }
+    model.eta_names.iter().position(|n| n == name).map_or(f64::NAN, |i| eta[i])
+}
+
+/// Compile every dose expression of `spec` (#944) through the same
+/// `build_y_output_fn` an `observe` expression goes through, after refusing the reads
+/// a dose expression may not make (the parser's check, again, for a spec built in
+/// code).
+pub(crate) fn compile_dose_exprs(
+    model: &CompiledModel, spec: &AdaptiveDosingSpec,
+) -> Result<CompiledDoseExprs, String> {
+    let state_names: &[String] = model.ode_spec.as_ref().map_or(&[], |o| o.state_names.as_slice());
+    let mut exprs = Vec::new();
+    for (key, src) in spec.dose_expressions() {
+        let reads = crate::parser::model_parser::check_adaptive_dose_expression(
+            src,
+            key,
+            model,
+            &spec.observe_declared_covariates,
+            spec.at[0],
+            spec.dose_knowledge,
+        )?;
+        let context = format!("[adaptive_dosing] {key}");
+        let mut warnings: Vec<String> = Vec::new();
+        let (eval, _program, covariates) = crate::parser::model_parser::build_y_output_fn(
+            src,
+            &context,
+            &model.theta_names,
+            &model.eta_names,
+            &model.indiv_param_names,
+            &model.pk_indices,
+            state_names,
+            &model.kappa_names,
+            &[],
+            &[],
+            &spec.observe_declared_covariates,
+            &[],
+            &mut warnings,
+            &mut Vec::new(),
+        )?;
+        exprs.push(CompiledDoseExpr { key, eval, covariates, reads });
+    }
+    let compiled = CompiledDoseExprs { exprs };
+    crate::parser::model_parser::check_dose_knowledge_used(
+        spec.dose_knowledge,
+        compiled.reads_subject_values(),
+    )?;
+    Ok(compiled)
 }
 
 /// Compile a latent (`Ipred`) `observe` expression into the engine's
@@ -282,9 +475,7 @@ pub(crate) fn build_adaptive_controller(
 /// model reads a declared `T` as the data column in `[scaling]` and as the
 /// model-time built-in here (#1028).
 pub(crate) fn compile_observe(
-    model: &CompiledModel,
-    observe: &str,
-    declared_covariates: &[String],
+    model: &CompiledModel, observe: &str, declared_covariates: &[String],
 ) -> Result<(OdeOutputFn, Vec<String>), String> {
     let ode = model.ode_spec.as_ref().ok_or_else(|| {
         "[adaptive_dosing] requires an ODE model (the analytical engine is a follow-up)".to_string()
@@ -343,16 +534,19 @@ pub(crate) struct CompiledAdaptive {
     /// file-driven entry validates these against the data's covariate columns so a
     /// misspelt covariate fails loudly instead of silently reading 0.0.
     pub observe_covariates: Vec<String>,
-    /// Mints a fresh controller per `(subject, replicate)` (state isolation).
+    /// The dose expressions (#944), evaluated per subject before any subject runs.
+    pub dose_exprs: CompiledDoseExprs,
+    /// Mints a fresh controller per `(subject, replicate)` (state isolation), from that
+    /// subject's dose plan (#944).
     #[allow(clippy::type_complexity)]
-    pub make_controller: Box<dyn Fn() -> Box<dyn FnMut(&ControllerCtx) -> ControllerDecision>>,
+    pub make_controller:
+        Box<dyn Fn(&SubjectDosePlan) -> Box<dyn FnMut(&ControllerCtx) -> ControllerDecision>>,
 }
 
 /// Compile a declarative spec against its model into the engine-ready
 /// [`CompiledAdaptive`] bundle (#391 S2.2).
 pub(crate) fn compile_adaptive(
-    model: &CompiledModel,
-    spec: &AdaptiveDosingSpec,
+    model: &CompiledModel, spec: &AdaptiveDosingSpec,
 ) -> Result<CompiledAdaptive, Diagnostic> {
     // Re-check the spec's cross-field invariants here too: the struct is `pub`
     // with `pub` fields, so a programmatically-built spec may not have passed
@@ -372,9 +566,7 @@ pub(crate) fn compile_adaptive(
         // own readout — `observe = None` makes the driver read `read_observable(cmt)`
         // — and its σ from that cmt's `[error_model]`, so the two share one source
         // and can never be on different scales.
-        let cmt = spec
-            .assay_cmt
-            .expect("validate() requires assay_cmt under with_assay_error");
+        let cmt = spec.assay_cmt.expect("validate() requires assay_cmt under with_assay_error");
         if cmt == 0 || cmt > ode.n_states {
             return Err(crate::api::adaptive_spec(format!(
                 "[adaptive_dosing]: assay_cmt = {cmt} is out of range (model has {} compartment(s))",
@@ -385,20 +577,20 @@ pub(crate) fn compile_adaptive(
     } else {
         // Ipred: titrate on the compiled `observe` expression (no measurement
         // noise); the monitor `cmt` is unused (placeholder 1).
-        let observe_src = spec
-            .observe
-            .as_deref()
-            .expect("validate() requires observe without with_assay_error");
+        let observe_src =
+            spec.observe.as_deref().expect("validate() requires observe without with_assay_error");
         let (out_fn, cov) = compile_observe(model, observe_src, &spec.observe_declared_covariates)
             .map_err(crate::api::adaptive_spec)?;
         (ObserveMode::Ipred, Some(out_fn), cov, 1)
     };
     let monitors = vec![MonitorSpec::new(ADAPTIVE_SIGNAL, cmt, mode)];
+    let dose_exprs = compile_dose_exprs(model, spec).map_err(crate::api::adaptive_spec)?;
     let factory = build_adaptive_controller(spec);
     Ok(CompiledAdaptive {
         monitors,
         observe,
         observe_covariates,
+        dose_exprs,
         make_controller: Box::new(factory),
     })
 }
@@ -406,16 +598,13 @@ pub(crate) fn compile_adaptive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::adaptive::Comparison;
     use crate::sim::adaptive::DoseStep;
     use std::collections::HashMap;
 
     fn spec(
-        start_dose: f64,
-        route: AdaptiveRoute,
-        dose_bounds: (f64, f64),
-        confirm: u32,
-        levels: Option<Vec<f64>>,
-        rules: Vec<AdaptiveRule>,
+        start_dose: f64, route: AdaptiveRoute, dose_bounds: (f64, f64), confirm: u32,
+        levels: Option<Vec<f64>>, rules: Vec<AdaptiveRule>,
     ) -> AdaptiveDosingSpec {
         AdaptiveDosingSpec {
             observe: Some("central".to_string()),
@@ -423,13 +612,16 @@ mod tests {
             with_assay_error: false,
             assay_cmt: None,
             at: vec![24.0, 48.0],
-            start_dose,
+            start_dose: start_dose.into(),
             route,
-            dose_bounds,
+            dose_bounds: (dose_bounds.0.into(), dose_bounds.1.into()),
             confirm,
-            levels,
+            levels: levels.map(|l| l.into_iter().map(Into::into).collect()),
             target_window: None,
             auc_target: None,
+            round_to: None,
+            dose_knowledge: Default::default(),
+            decision_covariates: Default::default(),
             rules,
             intervals: None,
             start_interval: None,
@@ -437,19 +629,14 @@ mod tests {
     }
 
     fn rule(op: Comparison, threshold: f64, action: AdaptiveAction) -> AdaptiveRule {
-        AdaptiveRule {
-            op,
-            threshold,
-            action,
-            interval: None,
-        }
+        AdaptiveRule { op, threshold, action, interval: None }
     }
 
     /// Drive a fresh controller through a sequence of signal values, returning the
     /// action list each decision produced.
     fn run(spec: &AdaptiveDosingSpec, signals: &[f64]) -> Vec<Vec<DoseAction>> {
         let factory = build_adaptive_controller(spec);
-        let mut controller = factory();
+        let mut controller = factory(&spec.literal_dose_plan().expect("a block of numbers"));
         let empty_cov: HashMap<String, f64> = HashMap::new();
         signals
             .iter()
@@ -483,11 +670,7 @@ mod tests {
             (0.0, 400.0),
             1,
             None,
-            vec![rule(
-                Comparison::Lt,
-                10.0,
-                AdaptiveAction::Increase(DoseStep::Percent(25.0)),
-            )],
+            vec![rule(Comparison::Lt, 10.0, AdaptiveAction::Increase(DoseStep::Percent(25.0)))],
         );
         let out = run(&s, &[50.0, 50.0]); // signal never < 10
         assert_eq!(out[0], bolus(100.0, 1));
@@ -502,11 +685,7 @@ mod tests {
             (0.0, 400.0),
             1,
             None,
-            vec![rule(
-                Comparison::Lt,
-                10.0,
-                AdaptiveAction::Increase(DoseStep::Percent(25.0)),
-            )],
+            vec![rule(Comparison::Lt, 10.0, AdaptiveAction::Increase(DoseStep::Percent(25.0)))],
         );
         let out = run(&s, &[5.0]);
         assert_eq!(out[0], bolus(125.0, 1));
@@ -520,11 +699,7 @@ mod tests {
             (0.0, 1000.0),
             2,
             None,
-            vec![rule(
-                Comparison::Lt,
-                10.0,
-                AdaptiveAction::Increase(DoseStep::Percent(25.0)),
-            )],
+            vec![rule(Comparison::Lt, 10.0, AdaptiveAction::Increase(DoseStep::Percent(25.0)))],
         );
         // signal < 10 at every decision; confirm = 2 ⇒ act on every 2nd consecutive match.
         let out = run(&s, &[5.0, 5.0, 5.0, 5.0]);
@@ -532,6 +707,62 @@ mod tests {
         assert_eq!(out[1], bolus(125.0, 1)); // streak 2 → +25%, reset
         assert_eq!(out[2], bolus(125.0, 1)); // streak 1 → re-issue
         assert_eq!(out[3], bolus(156.25, 1)); // streak 2 → +25% again
+    }
+
+    /// A decision where no rule matches breaks the `confirm` streak (#947).
+    /// Deleting both no-match resets in `decide` (`last_rule = None` and
+    /// `streak = 0`) reddens this test: decision 3 then fires (125). Deleting
+    /// either reset alone is an equivalent mutant: the other one still makes
+    /// the next match start a fresh streak at 1.
+    #[test]
+    fn non_matching_decision_breaks_the_confirm_streak() {
+        let s = spec(
+            100.0,
+            AdaptiveRoute::Bolus { cmt: 1 },
+            (0.0, 1000.0),
+            2,
+            None,
+            vec![rule(Comparison::Lt, 10.0, AdaptiveAction::Increase(DoseStep::Percent(25.0)))],
+        );
+        // Straddle: two consecutive breaches fire the rule, so the rule can act
+        // and only the break below stops it.
+        let consecutive = run(&s, &[5.0, 5.0]);
+        assert_eq!(consecutive[1], bolus(125.0, 1));
+        // Breaches separated by a non-matching decision never reach confirm = 2.
+        let broken = run(&s, &[5.0, 50.0, 5.0, 5.0]);
+        assert_eq!(broken[0], bolus(100.0, 1)); // streak 1 → re-issue
+        assert_eq!(broken[1], bolus(100.0, 1)); // no match → streak cleared
+        assert_eq!(broken[2], bolus(100.0, 1)); // streak 1 again, not 2
+        assert_eq!(broken[3], bolus(125.0, 1)); // streak 2 → fires: it restarted at 1, not 0
+    }
+
+    /// A match on a different rule restarts the `confirm` streak (#947).
+    /// Mutant (g), the guard `self.last_rule == Some(idx)` replaced by `true`
+    /// in `decide`, carries rule A's streak into rule B, so B fires at
+    /// decision 2 (75) and this test reddens.
+    #[test]
+    fn switching_rules_restarts_the_confirm_streak() {
+        let s = spec(
+            100.0,
+            AdaptiveRoute::Bolus { cmt: 1 },
+            (0.0, 1000.0),
+            2,
+            None,
+            vec![
+                rule(Comparison::Lt, 10.0, AdaptiveAction::Increase(DoseStep::Percent(25.0))),
+                rule(Comparison::Gt, 90.0, AdaptiveAction::Decrease(DoseStep::Percent(25.0))),
+            ],
+        );
+        // Straddle: two consecutive matches of rule B fire it, so the second
+        // rule can act and only the switch below stops it.
+        let consecutive = run(&s, &[95.0, 95.0]);
+        assert_eq!(consecutive[1], bolus(75.0, 1));
+        // A, B, A: each decision matches a different rule than the one before,
+        // so every streak restarts at 1 and nothing reaches confirm = 2.
+        let switching = run(&s, &[5.0, 95.0, 5.0]);
+        assert_eq!(switching[0], bolus(100.0, 1)); // A, streak 1
+        assert_eq!(switching[1], bolus(100.0, 1)); // B, streak 1
+        assert_eq!(switching[2], bolus(100.0, 1)); // A, streak 1
     }
 
     #[test]
@@ -542,11 +773,7 @@ mod tests {
             (10.0, 400.0),
             1,
             None,
-            vec![rule(
-                Comparison::Gt,
-                20.0,
-                AdaptiveAction::Decrease(DoseStep::Percent(50.0)),
-            )],
+            vec![rule(Comparison::Gt, 20.0, AdaptiveAction::Decrease(DoseStep::Percent(50.0)))],
         );
         let out = run(&s, &[30.0, 30.0, 30.0]); // 100 → 50 → 25 → 12.5? clamp at 10
         assert_eq!(out[0], bolus(50.0, 1));
@@ -560,22 +787,10 @@ mod tests {
         // not a zero-amount dose: an `Infuse { amt: 0 }` would carry `rate = 0`,
         // which the driver's up-front action validation rejects (`rate > 0`),
         // erroring the whole run. Both routes must emit `Hold` instead.
-        let decrease_100 = || {
-            vec![rule(
-                Comparison::Gt,
-                1.0,
-                AdaptiveAction::Decrease(DoseStep::Percent(100.0)),
-            )]
-        };
+        let decrease_100 =
+            || vec![rule(Comparison::Gt, 1.0, AdaptiveAction::Decrease(DoseStep::Percent(100.0)))];
         // Bolus route (previously a zero bolus the driver silently skipped).
-        let s = spec(
-            100.0,
-            AdaptiveRoute::Bolus { cmt: 1 },
-            (0.0, 400.0),
-            1,
-            None,
-            decrease_100(),
-        );
+        let s = spec(100.0, AdaptiveRoute::Bolus { cmt: 1 }, (0.0, 400.0), 1, None, decrease_100());
         assert_eq!(run(&s, &[50.0])[0], vec![DoseAction::Hold]);
 
         // Infuse route: previously emitted `Infuse { amt: 0, rate: 0 }`, the
@@ -600,16 +815,8 @@ mod tests {
             1,
             Some(vec![50.0, 100.0, 150.0, 200.0]),
             vec![
-                rule(
-                    Comparison::Lt,
-                    1.0,
-                    AdaptiveAction::Increase(DoseStep::Level),
-                ),
-                rule(
-                    Comparison::Gt,
-                    3.0,
-                    AdaptiveAction::Decrease(DoseStep::Level),
-                ),
+                rule(Comparison::Lt, 1.0, AdaptiveAction::Increase(DoseStep::Level)),
+                rule(Comparison::Gt, 3.0, AdaptiveAction::Decrease(DoseStep::Level)),
             ],
         );
         // start at level idx 1 (=100). up, up (saturate at 200), then down.
@@ -681,11 +888,7 @@ mod tests {
             None,
             vec![
                 rule(Comparison::Gt, 10.0, AdaptiveAction::Hold), // matches first for signal 50
-                rule(
-                    Comparison::Gt,
-                    20.0,
-                    AdaptiveAction::Decrease(DoseStep::Percent(50.0)),
-                ),
+                rule(Comparison::Gt, 20.0, AdaptiveAction::Decrease(DoseStep::Percent(50.0))),
             ],
         );
         let out = run(&s, &[50.0]);
@@ -700,11 +903,7 @@ mod tests {
             (0.0, 1000.0),
             1,
             None,
-            vec![rule(
-                Comparison::Lt,
-                10.0,
-                AdaptiveAction::Increase(DoseStep::Percent(50.0)),
-            )],
+            vec![rule(Comparison::Lt, 10.0, AdaptiveAction::Increase(DoseStep::Percent(50.0)))],
         );
         let factory = build_adaptive_controller(&s);
         let empty_cov: HashMap<String, f64> = HashMap::new();
@@ -721,11 +920,12 @@ mod tests {
         };
         // Drive controller A twice (100 → 150 → 225); a fresh controller B must
         // start from 100 again, proving no shared state.
-        let mut a = factory();
+        let plan = s.literal_dose_plan().expect("a block of numbers");
+        let mut a = factory(&plan);
         let _ = a(&ctx);
         let a2 = a(&ctx).actions;
         assert_eq!(a2, bolus(225.0, 1));
-        let mut b = factory();
+        let mut b = factory(&plan);
         let b1 = b(&ctx).actions;
         assert_eq!(b1, bolus(150.0, 1));
     }
@@ -769,9 +969,7 @@ mod tests {
 "#;
 
     fn mk_spec(
-        observe: &str,
-        with_assay_error: bool,
-        assay_cmt: Option<usize>,
+        observe: &str, with_assay_error: bool, assay_cmt: Option<usize>,
     ) -> AdaptiveDosingSpec {
         AdaptiveDosingSpec {
             // `observe` is the latent (Ipred) signal; under assay error there is no
@@ -781,13 +979,16 @@ mod tests {
             with_assay_error,
             assay_cmt,
             at: vec![24.0, 48.0],
-            start_dose: 100.0,
+            start_dose: (100.0).into(),
             route: AdaptiveRoute::Bolus { cmt: 1 },
-            dose_bounds: (0.0, 400.0),
+            dose_bounds: ((0.0).into(), (400.0).into()),
             confirm: 1,
             levels: None,
             target_window: None,
             auc_target: None,
+            round_to: None,
+            dose_knowledge: Default::default(),
+            decision_covariates: Default::default(),
             rules: vec![rule(Comparison::Gt, 1000.0, AdaptiveAction::Hold)],
             intervals: None,
             start_interval: None,
@@ -805,18 +1006,14 @@ mod tests {
         let pk = (model.pk_param_fn)(&theta, &eta, &cov, 0.0);
         // central amount = 200, V = 50 ⇒ concentration 4.0 — NOT the raw amount 200.
         let v = observe(&[200.0], &pk.values, &theta, &eta, &cov);
-        assert!(
-            (v - 4.0).abs() < 1e-9,
-            "expected concentration 4.0, got {v}"
-        );
+        assert!((v - 4.0).abs() < 1e-9, "expected concentration 4.0, got {v}");
     }
 
     #[test]
     fn compile_observe_requires_ode_model() {
         let model = parse_full_model(ANALYTICAL_MODEL).unwrap().model;
-        let err = compile_observe(&model, "central / V", &[])
-            .err()
-            .expect("analytical model must error");
+        let err =
+            compile_observe(&model, "central / V", &[]).err().expect("analytical model must error");
         assert!(err.contains("requires an ODE model"), "got: {err}");
     }
 
@@ -827,20 +1024,14 @@ mod tests {
         assert_eq!(ipred.monitors.len(), 1);
         assert_eq!(ipred.monitors[0].name, ADAPTIVE_SIGNAL);
         assert_eq!(ipred.monitors[0].mode, ObserveMode::Ipred);
-        assert!(
-            ipred.observe.is_some(),
-            "Ipred compiles the observe expression"
-        );
+        assert!(ipred.observe.is_some(), "Ipred compiles the observe expression");
 
         // Dv: the signal is the noised model output named by `assay_cmt`; its value
         // comes from the model's own readout, so no `observe` expression is compiled.
         let dv = compile_adaptive(&model, &mk_spec("", true, Some(1))).unwrap();
         assert_eq!(dv.monitors[0].mode, ObserveMode::Dv);
         assert_eq!(dv.monitors[0].cmt, 1);
-        assert!(
-            dv.observe.is_none(),
-            "Dv reads the model output, not a re-typed expression"
-        );
+        assert!(dv.observe.is_none(), "Dv reads the model output, not a re-typed expression");
     }
 
     #[test]
@@ -850,19 +1041,13 @@ mod tests {
         let err = compile_adaptive(&model, &mk_spec("", true, None))
             .err()
             .expect("with_assay_error needs assay_cmt");
-        assert!(
-            err.message.contains("requires `assay_cmt"),
-            "needs assay_cmt: {err:?}"
-        );
+        assert!(err.message.contains("requires `assay_cmt"), "needs assay_cmt: {err:?}");
         assert_eq!(err.code, "E_ADAPTIVE_SPEC", "{err:?}");
         // a measured output beyond the model's compartments
         let err = compile_adaptive(&model, &mk_spec("", true, Some(3)))
             .err()
             .expect("out-of-range assay_cmt must error");
-        assert!(
-            err.message.contains("out of range"),
-            "out of range: {err:?}"
-        );
+        assert!(err.message.contains("out of range"), "out of range: {err:?}");
         assert_eq!(err.code, "E_ADAPTIVE_SPEC", "{err:?}");
     }
 
@@ -871,19 +1056,10 @@ mod tests {
     /// `spec` with an interval ladder and `start_interval`; the rules carry their own
     /// interval effects.
     fn interval_spec(
-        confirm: u32,
-        intervals: &[f64],
-        start: f64,
-        rules: Vec<AdaptiveRule>,
+        confirm: u32, intervals: &[f64], start: f64, rules: Vec<AdaptiveRule>,
     ) -> AdaptiveDosingSpec {
-        let mut s = spec(
-            100.0,
-            AdaptiveRoute::Bolus { cmt: 1 },
-            (0.0, 400.0),
-            confirm,
-            None,
-            rules,
-        );
+        let mut s =
+            spec(100.0, AdaptiveRoute::Bolus { cmt: 1 }, (0.0, 400.0), confirm, None, rules);
         s.intervals = Some(intervals.to_vec());
         s.start_interval = Some(start);
         s
@@ -956,11 +1132,7 @@ mod tests {
                     IntervalStep::Lengthen,
                 ),
                 with_interval(
-                    rule(
-                        Comparison::Gt,
-                        20.0,
-                        AdaptiveAction::Decrease(DoseStep::Percent(50.0)),
-                    ),
+                    rule(Comparison::Gt, 20.0, AdaptiveAction::Decrease(DoseStep::Percent(50.0))),
                     IntervalStep::Lengthen,
                 ),
             ],
@@ -996,11 +1168,7 @@ mod tests {
     #[test]
     fn rule_label_names_both_effects() {
         let r = with_interval(
-            rule(
-                Comparison::Gt,
-                20.0,
-                AdaptiveAction::Decrease(DoseStep::Percent(25.0)),
-            ),
+            rule(Comparison::Gt, 20.0, AdaptiveAction::Decrease(DoseStep::Percent(25.0))),
             IntervalStep::Lengthen,
         );
         assert_eq!(r.label(), "signal > 20 : decrease 25%, lengthen");
@@ -1009,5 +1177,148 @@ mod tests {
             IntervalStep::Shorten,
         );
         assert_eq!(r.label(), "signal < 10 : shorten");
+    }
+
+    // ── round_to: the dose grid (#944 PR3) ─────────────────────────────────────────
+    //
+    // The oracles are hand-computed: with `s = 250` every grid dose is an exact integer,
+    // so each expected amount is compared by bits.
+
+    /// `spec` with `round_to = 250`, bolus, confirm 1, and the one rule `rule_action`
+    /// firing whenever the signal is below 10.
+    fn grid_spec(start: f64, bounds: (f64, f64), action: AdaptiveAction) -> AdaptiveDosingSpec {
+        let mut s = spec(
+            start,
+            AdaptiveRoute::Bolus { cmt: 1 },
+            bounds,
+            1,
+            None,
+            vec![rule(Comparison::Lt, 10.0, action)],
+        );
+        s.round_to = Some(250.0);
+        s
+    }
+
+    /// Like [`run`], keeping the rule each decision names.
+    fn decisions(spec: &AdaptiveDosingSpec, signals: &[f64]) -> Vec<ControllerDecision> {
+        let factory = build_adaptive_controller(spec);
+        let mut controller = factory(&spec.literal_dose_plan().expect("a block of numbers"));
+        let empty_cov: HashMap<String, f64> = HashMap::new();
+        signals
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                let mut sig = HashMap::new();
+                sig.insert(ADAPTIVE_SIGNAL.to_string(), s);
+                controller(&ControllerCtx {
+                    t: i as f64,
+                    state: &[],
+                    covariates: &empty_cov,
+                    history: &[],
+                    decision_index: i,
+                    signals: &sig,
+                    interval: None,
+                })
+            })
+            .collect()
+    }
+
+    fn amt(actions: &[DoseAction]) -> f64 {
+        match actions {
+            [DoseAction::Bolus { amt, .. }] => *amt,
+            other => panic!("expected one bolus, got {other:?}"),
+        }
+    }
+
+    /// 500 → +30% → 750 → +30% → 1000: each step starts from the dose actually given.
+    /// Carrying the unrounded 650 would give 845 → 750 at the second step (#944 audit 1
+    /// row 15). The third decision fires no rule and re-issues 1000 as is.
+    ///
+    /// Mutation: `step_dose` carries `x` and only the emitted amount is rounded.
+    #[test]
+    fn round_to_carries_the_rounded_dose() {
+        let s =
+            grid_spec(500.0, (250.0, 4000.0), AdaptiveAction::Increase(DoseStep::Percent(30.0)));
+        let out = run(&s, &[0.0, 0.0, 50.0]);
+        assert_eq!(amt(&out[0]).to_bits(), 750.0f64.to_bits(), "{out:?}");
+        assert_eq!(amt(&out[1]).to_bits(), 1000.0f64.to_bits(), "{out:?}");
+        assert_eq!(amt(&out[2]).to_bits(), 1000.0f64.to_bits(), "{out:?}");
+    }
+
+    /// `hi = 1150, s = 250`: a step to 1300 rounds to 1250, then clamps to the aligned
+    /// 1000. Clamping first gives 1150, which rounds to 1250, above the written bound
+    /// (#944 audit 1 row 13).
+    ///
+    /// Mutation: clamp to the raw bounds, then round.
+    #[test]
+    fn round_to_rounds_then_clamps_to_the_aligned_bound() {
+        let s =
+            grid_spec(1000.0, (250.0, 1150.0), AdaptiveAction::Increase(DoseStep::Percent(30.0)));
+        let out = run(&s, &[0.0]);
+        assert_eq!(amt(&out[0]).to_bits(), 1000.0f64.to_bits(), "{out:?}");
+    }
+
+    /// The start dose takes the same path as a step: 375 is a tie between 250 and 500
+    /// and goes up; 100 with a lower bound of `1e-6` rounds to 0, and the aligned lower
+    /// bound, 250, lifts it — a dose, not a hold (#944 audit 1 row 14).
+    ///
+    /// Mutations: the start dose not placed on the grid; ties sent down; the aligned
+    /// lower bound taken as the raw `lo`.
+    #[test]
+    fn round_to_places_the_start_dose_on_the_grid() {
+        let maintain = AdaptiveAction::Maintain;
+        let tie = grid_spec(375.0, (1e-6, 4000.0), maintain.clone());
+        assert_eq!(amt(&run(&tie, &[50.0])[0]).to_bits(), 500.0f64.to_bits());
+        let lifted = grid_spec(100.0, (1e-6, 4000.0), maintain);
+        assert_eq!(amt(&run(&lifted, &[50.0])[0]).to_bits(), 250.0f64.to_bits());
+    }
+
+    /// 500 +10% is 550, which rounds back to 500: the rule fires and the dose stays —
+    /// the same record a step clamped at a bound produces (`rule_fired`, unchanged
+    /// `amt`). The next step from the carried 500 is again absorbed, not 605 → 500.
+    ///
+    /// Mutation: an absorbed step reported as no rule.
+    #[test]
+    fn round_to_an_absorbed_step_names_the_rule_and_keeps_the_dose() {
+        let s =
+            grid_spec(500.0, (250.0, 4000.0), AdaptiveAction::Increase(DoseStep::Percent(10.0)));
+        let out = decisions(&s, &[0.0, 0.0]);
+        for (i, d) in out.iter().enumerate() {
+            assert_eq!(amt(&d.actions).to_bits(), 500.0f64.to_bits(), "decision {i}");
+            assert!(d.rule.is_some(), "decision {i}: the rule that fired is named");
+        }
+    }
+
+    /// A grid that already holds every dose the controller would set leaves the run
+    /// unchanged: 1000 → +50% 1500 → −50% 750 → +100% 1500 on `s = 250` with the bounds
+    /// on the grid and never reached. The actions equal those without `round_to`, by
+    /// bits (#944 D2, second half).
+    ///
+    /// Mutation: rounding that moves an on-grid value (e.g. a tie bias of a whole step).
+    #[test]
+    fn round_to_on_a_grid_holding_every_dose_equals_no_round_to() {
+        let mut s = spec(
+            1000.0,
+            AdaptiveRoute::Bolus { cmt: 1 },
+            (250.0, 4000.0),
+            1,
+            None,
+            vec![
+                rule(Comparison::Lt, 10.0, AdaptiveAction::Increase(DoseStep::Percent(50.0))),
+                rule(Comparison::Gt, 90.0, AdaptiveAction::Decrease(DoseStep::Percent(50.0))),
+                rule(Comparison::Lt, 20.0, AdaptiveAction::Increase(DoseStep::Percent(100.0))),
+            ],
+        );
+        let signals = [0.0, 95.0, 15.0, 50.0];
+        let plain = run(&s, &signals);
+        s.round_to = Some(250.0);
+        let gridded = run(&s, &signals);
+        let bits = |o: &[Vec<DoseAction>]| o.iter().map(|a| amt(a).to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&plain), bits(&gridded), "{plain:?} vs {gridded:?}");
+        assert_eq!(
+            bits(&plain),
+            [1500.0f64, 750.0, 1500.0, 1500.0].map(f64::to_bits),
+            "the doses are the ones named above: {plain:?}"
+        );
     }
 }

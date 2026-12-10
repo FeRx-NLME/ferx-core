@@ -1,0 +1,334 @@
+//! `correlation <kind>(RHO) by COL[, COL…]` in `[error_model]` (#1081): what it
+//! compiles to, and every refusal, each pinned on its message.
+
+use crate::parser::model_parser::parse_model_string;
+use crate::types::{ResidualSerial, ResidualSerialKind};
+
+/// A one-compartment model; `error` is the whole `[error_model]` body and `params`
+/// is appended to `[parameters]`.
+fn text(params: &str, indiv_extra: &str, error: &str) -> String {
+    format!(
+        "[parameters]\n  theta TVCL(1.0, 0.01, 10.0)\n  theta TVV(10.0, 0.1, 100.0)\n{params}  \
+         omega ETA_CL ~ 0.09\n  sigma PROP_ERR ~ 0.2 (sd)\n  sigma ADD_ERR ~ 1.0 (sd)\n\
+         [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V  = TVV{indiv_extra}\n\
+         [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n{error}\n"
+    )
+}
+
+const RHO: &str = "  theta RHO(0.3, -0.4, 0.95)\n";
+
+fn err(params: &str, error: &str) -> String {
+    match parse_model_string(&text(params, "", error)) {
+        Ok(_) => panic!("expected a parse error for:\n{error}"),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn a_correlation_line_compiles_to_its_structure() {
+    for (kind, want) in [
+        ("cs", ResidualSerialKind::Cs),
+        ("AR1", ResidualSerialKind::Ar1),
+        ("car1", ResidualSerialKind::Car1),
+    ] {
+        let m = parse_model_string(&text(
+            RHO,
+            "",
+            &format!("  DV ~ combined(PROP_ERR, ADD_ERR)\n  correlation {kind}(RHO) by ARM  # arm"),
+        ))
+        .expect("parses");
+        assert_eq!(
+            m.residual_serial,
+            Some(ResidualSerial { kind: want, rho_theta: 2, by: vec!["ARM".into()] })
+        );
+        // `by` columns are required data columns, and ρ counts as used.
+        assert!(m.referenced_covariates.contains(&"ARM".to_string()));
+        assert!(m.parse_warnings.iter().all(|w| !w.contains("RHO")), "{:?}", m.parse_warnings);
+        assert!(m.residual_is_dense());
+    }
+}
+
+#[test]
+fn several_by_columns_parse_with_or_without_parentheses() {
+    for by in ["(STUDY, ARM)", "STUDY, ARM", "STUDY,ARM"] {
+        let m = parse_model_string(&text(
+            RHO,
+            "",
+            &format!("  DV ~ combined(PROP_ERR, ADD_ERR)\n  correlation cs(RHO) by {by}"),
+        ))
+        .expect("parses");
+        assert_eq!(
+            m.residual_serial.unwrap().by,
+            vec!["STUDY".to_string(), "ARM".to_string()],
+            "{by}"
+        );
+    }
+}
+
+/// `ρ` FIXed at 0 drops the line, as a `FIX` zero `block_sigma` off-diagonal is:
+/// the model is the independent one. Any other FIX value keeps it.
+#[test]
+fn rho_fixed_at_zero_drops_the_line() {
+    let line = "  DV ~ combined(PROP_ERR, ADD_ERR)\n  correlation cs(RHO) by ARM";
+    let dropped = parse_model_string(&text("  theta RHO(0.0) FIX\n", "", line)).expect("parses");
+    assert_eq!(dropped.residual_serial, None);
+    assert!(!dropped.residual_is_dense());
+    // still not reported unused: the user wrote it for the line
+    assert!(
+        dropped.parse_warnings.iter().all(|w| !w.contains("RHO")),
+        "{:?}",
+        dropped.parse_warnings
+    );
+    let kept = parse_model_string(&text("  theta RHO(0.2) FIX\n", "", line)).expect("parses");
+    assert!(kept.residual_serial.is_some());
+    let free_zero =
+        parse_model_string(&text("  theta RHO(0.0, -0.4, 0.9)\n", "", line)).expect("parses");
+    assert!(free_zero.residual_serial.is_some(), "a free ρ at 0 is kept");
+}
+
+#[test]
+fn an_unknown_structure_lists_the_supported_ones() {
+    let e = err(RHO, "  DV ~ combined(PROP_ERR, ADD_ERR)\n  correlation car2(RHO) by ARM");
+    assert_eq!(
+        e,
+        "[error_model] `correlation car2(…)`: unknown structure `car2`. Supported: `cs`, `ar1`, \
+         `car1`."
+    );
+}
+
+#[test]
+fn a_malformed_line_shows_the_expected_form() {
+    for bad in [
+        "correlation cs(RHO)",
+        "correlation cs RHO by ARM",
+        "correlation cs(RHO) by",
+        "correlation cs(RHO, 0.5) by ARM",
+    ] {
+        let e = err(RHO, &format!("  DV ~ combined(PROP_ERR, ADD_ERR)\n  {bad}"));
+        assert_eq!(
+            e,
+            format!(
+                "[error_model]: cannot read `{bad}`. Expected `correlation <structure>(THETA) by \
+                 COLUMN`, e.g. `correlation cs(RHO) by ARM`, where <structure> is one of: `cs`, \
+                 `ar1`, `car1`."
+            )
+        );
+    }
+}
+
+#[test]
+fn a_second_correlation_line_is_refused() {
+    let e = err(
+        RHO,
+        "  DV ~ combined(PROP_ERR, ADD_ERR)\n  correlation cs(RHO) by ARM\n  correlation ar1(RHO) by ARM",
+    );
+    assert_eq!(
+        e,
+        "[error_model] has more than one `correlation` line; a model takes one residual \
+         correlation structure"
+    );
+}
+
+#[test]
+fn rho_must_be_a_declared_theta() {
+    let e = err(RHO, "  DV ~ combined(PROP_ERR, ADD_ERR)\n  correlation cs(R0) by ARM");
+    assert_eq!(
+        e,
+        "[error_model] `correlation cs(R0)`: `R0` is not a theta declared in [parameters]. The \
+         correlation is an ordinary theta, e.g. `theta R0(0.3, -0.2, 0.95)`."
+    );
+}
+
+/// The ρ θ read by a model expression too would carry a second gradient channel.
+#[test]
+fn rho_used_elsewhere_is_refused() {
+    let src = text(
+        RHO,
+        " * (1 + RHO)",
+        "  DV ~ combined(PROP_ERR, ADD_ERR)\n  correlation cs(RHO) by ARM",
+    );
+    let e = parse_model_string(&src).expect_err("refused");
+    assert_eq!(
+        e,
+        "[error_model] `correlation cs(RHO)`: theta `RHO` is also used by a model expression. \
+         The correlation of a `correlation` line is a parameter of its own; declare a separate \
+         theta for it."
+    );
+    // the same model without the second use parses
+    assert!(parse_model_string(&src.replace(" * (1 + RHO)", "")).is_ok());
+}
+
+#[test]
+fn per_cmt_and_selected_error_models_are_refused() {
+    let line = "\n  correlation cs(RHO) by ARM";
+    let e = err(RHO, &format!("  CMT=1: DV ~ additive(ADD_ERR){line}"));
+    assert_eq!(
+        e,
+        "[error_model] `correlation cs(RHO)` is not supported with per-CMT (multi-endpoint) error \
+         models: the correlation applies to one endpoint's rows."
+    );
+    let e = err(
+        RHO,
+        &format!(
+            "  if (FREE == 0) {{ DV ~ additive(ADD_ERR) }} else {{ DV ~ additive(PROP_ERR) }}{line}"
+        ),
+    );
+    assert_eq!(
+        e,
+        "[error_model] `correlation cs(RHO)` is not supported with a covariate-selected \
+         (`if … else`) error model."
+    );
+}
+
+/// `iiv_on_ruv` scales `R` as a whole and leaves its correlations alone, so it sits next
+/// to a `correlation` line in either order (#2656), both resolved to what they name.
+#[test]
+fn a_correlation_line_composes_with_iiv_on_ruv_in_either_order() {
+    let corr = "  correlation ar1(RHO) by ARM";
+    let ruv = "  iiv_on_ruv = ETA_RUV";
+    let statement = "  DV ~ combined(PROP_ERR, ADD_ERR)";
+    for body in [format!("{statement}\n{corr}\n{ruv}"), format!("{statement}\n{ruv}\n{corr}")] {
+        let m = parse_model_string(&text(&format!("{RHO}  omega ETA_RUV ~ 0.1\n"), "", &body))
+            .expect("parses");
+        assert_eq!(m.residual_error_eta, Some(0), "{body}");
+        assert_eq!(
+            m.residual_serial.as_ref().map(|c| c.kind),
+            Some(ResidualSerialKind::Ar1),
+            "{body}"
+        );
+    }
+}
+
+/// `iiv_on_ruv` is a block-level modifier, so it sits beside an `if … else` selected
+/// error model too (#2656), before or after it. That is the only way a `block_sigma`
+/// across paired rows, whose two rows take different sigmas, can carry it.
+#[test]
+fn iiv_on_ruv_sits_beside_a_selected_error_model() {
+    let selected = "  if (FREE == 0) {\n    DV ~ proportional(PROP_ERR)\n  } else {\n    \
+                    DV ~ proportional(ADD_ERR)\n  }";
+    let ruv = "  iiv_on_ruv = ETA_RUV  # on both branches";
+    for body in [format!("{selected}\n{ruv}"), format!("{ruv}\n{selected}")] {
+        let src = text("  omega ETA_RUV ~ 0.1\n", "", &body).replace(
+            "  sigma PROP_ERR ~ 0.2 (sd)\n  sigma ADD_ERR ~ 1.0 (sd)\n",
+            "  block_sigma (PROP_ERR, ADD_ERR) = [0.04, 0.01, 1.0]\n",
+        );
+        let m = parse_model_string(&src).expect("parses");
+        assert_eq!(m.residual_error_eta, Some(0), "{body}");
+        assert!(matches!(m.error_spec, crate::types::ErrorSpec::Selected { .. }), "{body}");
+        assert_eq!(m.residual_correlations.len(), 1, "{body}");
+    }
+    let twice = format!("{selected}\n{ruv}\n  iiv_on_ruv = ETA_CL");
+    assert_eq!(
+        err("  omega ETA_RUV ~ 0.1\n", &twice),
+        "[error_model] has more than one `iiv_on_ruv = ...` entry"
+    );
+    // A name that is no omega is refused the same way on this form.
+    assert_eq!(
+        err("", &format!("{selected}\n{ruv}")),
+        "[error_model] iiv_on_ruv = ETA_RUV: no `omega ETA_RUV ~ ...` declared in [parameters] \
+         (the residual-error random effect must be a declared omega)"
+    );
+}
+
+/// #2656 review: the line scales every branch, so inside one branch it would fit a model
+/// other than the one written. Refused in the `if` branch, the `else` branch and a nested
+/// `else if`, each naming the η, with the same line after the closing brace still accepted.
+#[test]
+fn iiv_on_ruv_inside_a_selected_branch_is_refused() {
+    let want = "[error_model] `iiv_on_ruv = ETA_RUV` is inside an `if/else` branch. It scales \
+                every branch, so write it after the closing `}`.";
+    let (a, b) = ("    DV ~ proportional(PROP_ERR)\n", "    DV ~ proportional(ADD_ERR)\n");
+    let ruv = "    iiv_on_ruv = ETA_RUV  # meant for this branch\n";
+    for (label, body) in [
+        ("if", format!("  if (FREE == 0) {{\n{a}{ruv}  }} else {{\n{b}  }}")),
+        ("else", format!("  if (FREE == 0) {{\n{a}  }} else {{\n{b}{ruv}  }}")),
+        (
+            "else if",
+            format!(
+                "  if (FREE == 0) {{\n{a}  }} else if (FREE == 1) {{\n{ruv}{b}  }} else {{\n{a}  }}"
+            ),
+        ),
+    ] {
+        assert_eq!(err("  omega ETA_RUV ~ 0.1\n", &body), want, "{label}");
+    }
+    // The depth returns to 0 at the closing brace, so the same line right after it parses.
+    let beside = format!("  if (FREE == 0) {{\n{a}  }} else {{\n{b}  }}\n{ruv}");
+    let src = text("  omega ETA_RUV ~ 0.1\n", "", &beside);
+    assert_eq!(parse_model_string(&src).expect("beside").residual_error_eta, Some(0));
+}
+
+#[test]
+fn a_correlation_line_next_to_block_sigma_is_refused() {
+    let src = text(RHO, "", "  DV ~ combined(PROP_ERR, ADD_ERR)\n  correlation ar1(RHO) by ARM")
+        .replace(
+            "  sigma PROP_ERR ~ 0.2 (sd)\n  sigma ADD_ERR ~ 1.0 (sd)\n",
+            "  block_sigma (PROP_ERR, ADD_ERR) = [0.04, 0.01, 1.0]\n",
+        );
+    assert_eq!(
+        parse_model_string(&src).expect_err("refused"),
+        "[error_model] `correlation ar1(RHO)` is not supported in a model that also declares \
+         `block_sigma`: the two are different residual correlations, and a model takes one."
+    );
+}
+
+/// #1081 follow-up: a `by` column the model expressions do not read is not reported
+/// as an undeclared covariate "used in model expressions" — its type changes
+/// nothing. The same column read by an expression too still is. Both sides, and the
+/// column is a required data column either way.
+#[test]
+fn a_by_column_alone_is_not_an_undeclared_expression_covariate() {
+    let line = "  DV ~ combined(PROP_ERR, ADD_ERR)\n  correlation cs(RHO) by ARM";
+    let with_block = |indiv_extra: &str| {
+        parse_model_string(&format!(
+            "{}[covariates]\n  WT continuous\n",
+            text(RHO, indiv_extra, line)
+        ))
+        .expect("parses")
+    };
+    let undeclared = |m: &crate::types::CompiledModel| {
+        m.parse_warnings
+            .iter()
+            .find(|w| w.starts_with("Covariate(s) used in model expressions"))
+            .cloned()
+    };
+    let by_only = with_block("");
+    assert_eq!(undeclared(&by_only), None, "{:?}", by_only.parse_warnings);
+    assert!(by_only.referenced_covariates.contains(&"ARM".to_string()));
+    let also_read = with_block(" * (1 + 0 * ARM)");
+    let w = undeclared(&also_read).expect("an expression read is reported");
+    assert!(w.contains(": ARM."), "{w}");
+}
+
+/// #2912: the `abpm_keizer` block verbatim — an `if (DVID == 1) … else …` with an additive
+/// sigma per branch, two *independent* sigmas (no `block_sigma`), and `iiv_on_ruv` on the
+/// line after the closing brace. #2656's test above pairs the form with a `block_sigma`;
+/// this is the plain two-readout case, and a `[data]` block ahead of `[parameters]` as the
+/// shipped file has. Reported as a regression from a ferx-r build that predates #2656.
+#[test]
+fn iiv_on_ruv_after_an_if_else_with_independent_sigmas_parses() {
+    let block = "  if (DVID == 1) {\n    DV ~ additive(PROP_ERR)\n  } else {\n    \
+                 DV ~ additive(ADD_ERR)\n  }\n  iiv_on_ruv = ETA_RUV";
+    let body = text("  omega ETA_RUV ~ 0.1\n", "", block);
+    for src in [body.clone(), format!("[data]\n  path = data.csv\n\n{body}")] {
+        let m = parse_model_string(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        assert_eq!(m.residual_error_eta, Some(0), "ETA_RUV is declared ahead of ETA_CL");
+        let crate::types::ErrorSpec::Selected { .. } = m.error_spec else {
+            panic!("expected a selected error model, got {:?}", m.error_spec);
+        };
+        assert!(m.residual_correlations.is_empty());
+        assert!(m.referenced_covariates.contains(&"DVID".to_string()));
+    }
+}
+
+/// #2928 review round 6: a correlation θ that the mean also reads would identify ρ apart from
+/// the line, but no such model reaches the gate: the parser refuses a correlation θ that any
+/// model expression reads.
+#[test]
+fn a_correlation_theta_read_by_the_mean_is_refused_at_parse() {
+    let src = "[parameters]\n  theta TVE0(10.0, 0.1, 100.0)\n  theta RHO(0.3, 0.0, 0.95)\n  \
+               omega ETA_E0 ~ 1.0\n  sigma ADD_ERR ~ 0.5 (sd)\n[individual_parameters]\n  \
+               E0 = TVE0 + ETA_E0\n[structural_model]\n  y = E0 + RHO * TIME\n[error_model]\n  \
+               DV ~ additive(ADD_ERR)\n  correlation cs(RHO) by ID\n";
+    let err = parse_model_string(src).expect_err("RHO in the mean");
+    assert!(err.contains("theta `RHO` is also used by a model expression"), "{err}");
+}

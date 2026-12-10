@@ -16,7 +16,7 @@
 //! `api::postfit::collapsed_coordinates`) while the OFV falls as it rises. One evaluation
 //! answers it: the objective with each floored θ at [`FLOOR_PROBE_REL`] of its start. If
 //! the probe is no lower, the floor is a genuine boundary optimum and the fit is returned
-//! untouched. Otherwise the fit is restarted from its own estimates with the floored θ
+//! with only its evaluation count moved. Otherwise the fit is restarted from its own estimates with the floored θ
 //! (and any variance coordinate on its lower rail, which a collapsed θ drags with it) back
 //! at their starts. Measured on A2, that restart lands on NONMEM's optimum (Δ ≈ 2.5e-8)
 //! from every start that collapses. A restart that ends no lower, or on the floor again,
@@ -86,9 +86,7 @@ pub(crate) fn near_floor_thetas(result: &ModelParameters, start: &ModelParameter
 
 /// `result` with each floored θ at [`FLOOR_PROBE_REL`] of its start.
 pub(crate) fn probe_params(
-    result: &ModelParameters,
-    start: &ModelParameters,
-    floored: &[usize],
+    result: &ModelParameters, start: &ModelParameters, floored: &[usize],
 ) -> ModelParameters {
     let mut p = result.clone();
     for &i in floored {
@@ -125,10 +123,7 @@ pub(crate) fn restart_params(result: &ModelParameters, start: &ModelParameters) 
 /// classifies the text this site emits; filed under `optimizer_health` on "resumed from the
 /// best point seen".
 pub(crate) fn floor_restart_warning(
-    names: &[String],
-    floor_ofv: f64,
-    probe_ofv: f64,
-    restarted_ofv: f64,
+    names: &[String], floor_ofv: f64, probe_ofv: f64, restarted_ofv: f64,
 ) -> String {
     format!(
         "Outer optimization stopped with {} on ferx's internal 1e-10 log-packing floor, where \
@@ -182,12 +177,8 @@ pub(crate) struct NearFloorProbe<T> {
 /// under `convergence` on "not reported as converged", which `classify_warning` tests before
 /// "resumed from the best point seen".
 pub(crate) fn floor_refloored_warning(
-    names: &[String],
-    floor_ofv: f64,
-    probe_ofv: f64,
-    restarted_names: &[String],
-    near: Option<&NearFloorStop>,
-    restarted_ofv: f64,
+    names: &[String], floor_ofv: f64, probe_ofv: f64, restarted_names: &[String],
+    near: Option<&NearFloorStop>, restarted_ofv: f64,
 ) -> String {
     let mut clauses = Vec::new();
     if !restarted_names.is_empty() {
@@ -213,11 +204,7 @@ pub(crate) fn floor_refloored_warning(
         clauses.push(format!(
             "{} below 1/1000 of {} start{} ({}), where the objective still falls as {} rise{} \
              (OFV {:.6} with {} at {}, against {:.6} where it stopped{budget})",
-            near.thetas
-                .iter()
-                .map(|t| t.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", "),
+            near.thetas.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", "),
             if n == 1 { "its" } else { "their" },
             if n == 1 { "" } else { "s" },
             list(|t| t.value),
@@ -246,9 +233,7 @@ pub(crate) fn floor_refloored_warning(
 /// The warning of a floor stop the restart did not improve on. Filed under `convergence` on
 /// "not reported as converged".
 pub(crate) fn floor_not_converged_warning(
-    names: &[String],
-    floor_ofv: f64,
-    probe_ofv: f64,
+    names: &[String], floor_ofv: f64, probe_ofv: f64,
 ) -> String {
     format!(
         "Outer optimization stopped with {} on ferx's internal 1e-10 log-packing floor, where \
@@ -261,12 +246,746 @@ pub(crate) fn floor_not_converged_warning(
     )
 }
 
+/// How far above its internal lower guard, in packed ln-SD units, a free variance coordinate
+/// is probed on the guard (#2832). Measured stops short of the guard sat 1.20 (Linux, the
+/// `[mixture]` override of `mix_override_collapse.csv` under BOBYQA), 1.00 (the same on
+/// macOS), 0.85 (its base ω with the labels swapped), 0.63 and 0.30 (tighter stops) above
+/// it: 0.8 units of headroom over the worst. The probe adopts only a lower OFV, so the span
+/// bounds what the check costs (one evaluation per coordinate inside it), not what it can
+/// get wrong.
+pub(crate) const RAIL_PROBE_SPAN: f64 = 2.0;
+
+/// Where the resumed run starts a railed coordinate, in packed units above its guard (the
+/// probe evaluates it **on** the guard). Measured on Linux aarch64 with
+/// `mix_override_collapse.csv` under BOBYQA (#2832): resumed from exactly the guard, the
+/// labels-swapped base ω walked 1.2e-4 back off it and stopped there, within `xtol` but not
+/// on the guard, so it was not held; resumed from 1e-3 above, the override and the base ω
+/// both ended exactly on the guard (−37.396982 / −37.396686, the base held).
+pub(crate) const RAIL_RESTART_ABOVE: f64 = 1e-3;
+
+/// What a near-rail coordinate is, for the warning's wording and the scale of its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RailFamily {
+    /// An Ω or κ diagonal whose variance is its Cholesky diagonal squared (a diagonal Ω, a
+    /// block's first row), or a `[mixture]` Ω override. Its value is the variance.
+    RandomEffect,
+    /// A later row of a block Ω or κ: the coordinate near the guard is the Cholesky diagonal
+    /// `L_ii`, the SD left once the earlier η are known, while `Ω_ii = Σ_j L_ij²` need not be
+    /// small (#2839 review, row 5). Its value is `L_ii`.
+    BlockFactor,
+    /// A σ, or a `[mixture]` σ override. Its value is the SD.
+    ResidualError,
+}
+
+/// A free variance coordinate a run stopped just above its internal lower guard
+/// ([`near_rail_variances`]): its packed index, its name as the estimate table shows it
+/// (`ETA_CL_MIX2` for a class-2 override), its family, and its value on that family's
+/// scale.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RailCandidate {
+    pub(crate) index: usize,
+    pub(crate) name: String,
+    pub(crate) family: RailFamily,
+    pub(crate) value: f64,
+}
+
+/// The free log-packed variance coordinates of `result` — Ω and κ diagonals (a block's
+/// `L_ii`), σ, and `[mixture]` overrides — within [`RAIL_PROBE_SPAN`] above their internal
+/// lower guard but not on it (#2832). On the guard they are
+/// `api::postfit::collapsed_coordinates`, which the warning and the hold already read; FIXed
+/// ones cannot move; off-diagonals and ρ have no lower rail that means collapse. The bounds
+/// walk is `api::postfit::runaway_guard_estimates`': the optimizer's own packing and box.
+pub(crate) fn near_rail_variances(result: &ModelParameters) -> Vec<RailCandidate> {
+    let on_rail: Vec<usize> =
+        crate::api::postfit::collapsed_coordinates(result).into_iter().map(|(i, _)| i).collect();
+    // "Not on the guard" is the collapse walk's alone (it admits the few ULPs a scaled
+    // clamp leaves), not a second `x > lo`: two gates rejecting the same inputs would leave
+    // each untestable (AGENTS.md). Every variance lower bound is a finite constant (a FIXed
+    // one's is its packed value), so no finiteness gate either (#2839 review, row 7).
+    free_variance_coordinates(result, |i, x, lo| x <= lo + RAIL_PROBE_SPAN && !on_rail.contains(&i))
+}
+
+/// The free log-packed variance coordinates of `result` (Ω and κ diagonals, a block's
+/// `L_ii`, σ, `[mixture]` overrides) for which `keep(index, packed, lower guard)` holds, each
+/// with its name, family and value: the walk [`near_rail_variances`] and
+/// [`collapsed_variances`] share. The bounds walk is `api::postfit::runaway_guard_estimates`':
+/// the optimizer's own packing and box.
+fn free_variance_coordinates(
+    result: &ModelParameters, keep: impl Fn(usize, f64, f64) -> bool,
+) -> Vec<RailCandidate> {
+    use crate::estimation::parameterization::{
+        coordinate_kinds, coordinate_names, coordinate_values, pack_with_bounds, PackedStart,
+    };
+    let PackedStart { packed, bounds, fixed, moves: _ } = pack_with_bounds(result);
+    let names = coordinate_names(result);
+    let values = coordinate_values(result);
+    let kinds = coordinate_kinds(result);
+    (result.theta.len()..packed.len())
+        .filter_map(|i| {
+            let (x, lo) = (packed[i], *bounds.lower.get(i)?);
+            let value = values.get(i).copied().unwrap_or(f64::NAN);
+            let (family, value) = match kinds.get(i)? {
+                // A block's later row: the reported variance is not the packed factor
+                // squared. Read from the values themselves, so the test is the one the
+                // reader would make, not a second walk of the block layout.
+                PackedCoordKind::OmegaDiagonal
+                    if ((2.0 * x).exp() - value).abs() > 1e-9 * value.abs() =>
+                {
+                    (RailFamily::BlockFactor, x.exp())
+                }
+                PackedCoordKind::OmegaDiagonal => (RailFamily::RandomEffect, value),
+                PackedCoordKind::Sigma => (RailFamily::ResidualError, value),
+                _ => return None,
+            };
+            (!fixed.get(i).copied().unwrap_or(false) && keep(i, x, lo)).then(|| RailCandidate {
+                index: i,
+                name: names.get(i).cloned().unwrap_or_default(),
+                family,
+                value,
+            })
+        })
+        .collect()
+}
+
+/// `result` with each packed coordinate of `idx` at `above` over its internal lower guard
+/// (`0.0`: on it), everything else where it is, and the user's θ FIX mask (`start`'s), for
+/// the reason [`restart_params`] gives.
+pub(crate) fn at_rail_params(
+    result: &ModelParameters, start: &ModelParameters, idx: &[usize], above: f64,
+) -> ModelParameters {
+    let crate::estimation::parameterization::PackedStart { mut packed, bounds, .. } =
+        crate::estimation::parameterization::pack_with_bounds(result);
+    for &i in idx {
+        if let (Some(x), Some(&lo)) = (packed.get_mut(i), bounds.lower.get(i)) {
+            *x = lo + above;
+        }
+    }
+    let mut p = unpack_params(&packed, result);
+    p.theta_fixed = start.theta_fixed.clone();
+    p
+}
+
+/// How far below its start, in packed ln-SD units, a free variance coordinate must have
+/// fallen to be probed for a collapse that is not a minimum (#3005): `ln(1/FLOOR_PROBE_REL)/2`,
+/// so a variance (Ω diagonal, `L_ii²`, σ²) below [`FLOOR_PROBE_REL`] = 1/1000 of its start.
+/// The probe raises it back to exactly that fraction, the θ floor probe's rule.
+pub(crate) fn collapse_depth() -> f64 {
+    -0.5 * FLOOR_PROBE_REL.ln()
+}
+
+/// The free log-packed variance coordinates of `result` that fell more than
+/// [`collapse_depth`] below their start (`start`, the template the optimizer began from):
+/// those whose variance is under 1/1000 of its start (#3005).
+///
+/// Every variance is packed as a log SD (a log-Cholesky diagonal for Ω), so the packed
+/// gradient is the natural one times `2·ω²`: a variance an outer step has thrown three orders
+/// of magnitude down reads a near-zero gradient wherever it lands, even where the objective
+/// still falls as it rises. The C-QTc fit of #3005 stopped `converged` with ω²_slope at
+/// 0.0062 (start 600, optimum 652) and a natural-scale slope of −0.0015, a packed gradient of
+/// −1.9e-5 — under tolerance, 0.72 OFV above the optimum. Where it lands is not the test:
+/// that stop was 2.5 ln-units above the guard, and a fit of the same model to data simulated
+/// at ω²_slope = 652 stopped at 3.1e-5, inside rail completion's span, 0.77 OFV above its
+/// optimum at 87. Rail completion probes such a coordinate the other way, on its guard, so it
+/// can answer only for a collapse that *is* downhill; a coordinate in its span, or on the
+/// guard itself, is a candidate here as well, probed upward.
+pub(crate) fn collapsed_variances(
+    result: &ModelParameters, start: &ModelParameters,
+) -> Vec<RailCandidate> {
+    let x_start = pack_params(start);
+    let depth = collapse_depth();
+    free_variance_coordinates(result, |i, x, _| x_start.get(i).is_some_and(|&s| x < s - depth))
+}
+
+/// `result` with each packed coordinate of `idx` at `below` under its packed **start**
+/// (`0.0`: the start itself, the re-inflation a collapse restart begins from; [`collapse_depth`]:
+/// the probe point), everything else where it is, and the user's θ FIX mask, for the reason
+/// [`restart_params`] gives.
+pub(crate) fn below_start_params(
+    result: &ModelParameters, start: &ModelParameters, idx: &[usize], below: f64,
+) -> ModelParameters {
+    let mut packed = pack_params(result);
+    let x_start = pack_params(start);
+    for &i in idx {
+        if let (Some(x), Some(&s)) = (packed.get_mut(i), x_start.get(i)) {
+            *x = s - below;
+        }
+    }
+    let mut p = unpack_params(&packed, result);
+    p.theta_fixed = start.theta_fixed.clone();
+    p
+}
+
+/// How many rounds of completions [`escape_floor`] runs while an adopted restart leaves a
+/// run some completion has not read (#3005 review). Each round that repeats costs at most a
+/// few full outer optimizations, so the bound is small; what is still unread after the last
+/// round is verified without a restart.
+pub(crate) const COMPLETION_ROUNDS: usize = 2;
+
+/// Which short stop a completion probes: a variance just above its internal lower guard,
+/// probed on it (#2832), or one collapsed far below its start, probed back up (#3005). The
+/// decision ([`resolve_short_stop`]) is the same; the probe point, the restart point and the
+/// warnings' wording differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShortStop {
+    Rail,
+    Collapse,
+}
+
+/// The warning's list of short-stop coordinates, each with its value where the run stopped
+/// and the OFV of its own probe: on the guard (`Rail`), or raised to 1/1000 of its initial
+/// value (`Collapse`).
+fn rail_list(kind: ShortStop, downhill: &[(RailCandidate, f64)]) -> String {
+    let probed_at = match kind {
+        ShortStop::Rail => "on the guard",
+        ShortStop::Collapse => "raised to 1/1000 of its initial value",
+    };
+    downhill
+        .iter()
+        .map(|(c, probe_ofv)| {
+            let (family, scale) = match c.family {
+                RailFamily::RandomEffect => ("random effect", "variance"),
+                RailFamily::BlockFactor => ("random effect", "conditional SD in its block"),
+                RailFamily::ResidualError => ("residual error", "SD"),
+            };
+            format!(
+                "the {family} {} ({scale} {:.3e}; OFV {probe_ofv:.6} with it {probed_at})",
+                c.name, c.value
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Where a rail probe was judged: the stop re-scored evaluation-only, at the budget the
+/// probes ran at (#2839 review, row 4).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RailScore {
+    pub(crate) at_ofv: f64,
+    pub(crate) inner_maxiter: usize,
+}
+
+/// Where `n` short-stop coordinates sit, as the warnings say it.
+fn short_where(kind: ShortStop, n: usize) -> &'static str {
+    match (kind, n) {
+        (ShortStop::Rail, _) => "just above ferx's internal lower guard",
+        (ShortStop::Collapse, 1) => "below 1/1000 of its initial value",
+        (ShortStop::Collapse, _) => "below 1/1000 of their initial values",
+    }
+}
+
+/// The sentence every short-stop warning opens with: where the run stopped, and what is
+/// lower. When the re-scored stop does not print as the run's OFV, it is named with its
+/// budget, so the two figures for one point do not read as a contradiction (the #2632
+/// review, row 1, rule). A collapse stop also says why a gradient optimizer stopped there
+/// (#3005): the variance is packed as a log SD, so its gradient is scaled by the variance.
+fn rail_stop_sentence(
+    kind: ShortStop, downhill: &[(RailCandidate, f64)], stop_ofv: f64, at: RailScore,
+) -> String {
+    let budget = if format!("{:.6}", at.at_ofv) == format!("{stop_ofv:.6}") {
+        String::new()
+    } else {
+        format!(
+            " (re-scored {:.6} at `inner_maxiter = {}`, as the probes were)",
+            at.at_ofv, at.inner_maxiter
+        )
+    };
+    let why = match kind {
+        ShortStop::Rail => "",
+        ShortStop::Collapse => {
+            " Variances are optimized on a log scale, where the gradient of a collapsed \
+             one is scaled down by its own size, so the optimizer read the point as \
+             stationary; it is not a minimum."
+        }
+    };
+    format!(
+        "Outer optimization stopped at OFV {stop_ofv:.6}{budget} with {} {}, where the \
+         objective is still falling.{why}",
+        rail_list(kind, downhill),
+        short_where(kind, downhill.len()),
+    )
+}
+
+fn it_them(n: usize) -> &'static str {
+    if n == 1 {
+        "it"
+    } else {
+        "them"
+    }
+}
+
+/// How a short-stop restart began, as the warnings say it.
+fn resumed_from(kind: ShortStop, n: usize) -> String {
+    match kind {
+        ShortStop::Rail => format!("resumed from just above the guard with {} there", it_them(n)),
+        ShortStop::Collapse => format!(
+            "resumed with {} re-inflated to the initial value{}",
+            it_them(n),
+            if n == 1 { "" } else { "s" }
+        ),
+    }
+}
+
+/// The warning of an adopted short-stop completion: rail (#2832) or collapse (#3005). Filed
+/// under `optimizer_health` on "resumed from just above the guard" / "re-inflated to the
+/// initial value". Says only what is new: an adopted rail point is on the guard, so the
+/// post-fit collapse warning names the coordinates again with its own remedy.
+fn short_restart_warning(
+    kind: ShortStop, downhill: &[(RailCandidate, f64)], stop_ofv: f64, at: RailScore,
+    restarted_ofv: f64,
+) -> String {
+    format!(
+        "{} It was {} and reached OFV = {restarted_ofv:.6}; the reported estimates are from \
+         the resumed run.",
+        rail_stop_sentence(kind, downhill, stop_ofv, at),
+        resumed_from(kind, downhill.len()),
+    )
+}
+
+/// The warning of an adopted rail completion (#2832). See [`short_restart_warning`].
+#[cfg(test)]
+pub(crate) fn rail_restart_warning(
+    downhill: &[(RailCandidate, f64)], stop_ofv: f64, at: RailScore, restarted_ofv: f64,
+) -> String {
+    short_restart_warning(ShortStop::Rail, downhill, stop_ofv, at, restarted_ofv)
+}
+
+/// The adopted collapse completion's warning (#3005). See [`short_restart_warning`].
+#[cfg(test)]
+pub(crate) fn collapse_restart_warning(
+    downhill: &[(RailCandidate, f64)], stop_ofv: f64, at: RailScore, restarted_ofv: f64,
+) -> String {
+    short_restart_warning(ShortStop::Collapse, downhill, stop_ofv, at, restarted_ofv)
+}
+
+/// The remedy the not-converged short-stop warnings end with. Optimizer-neutral: the
+/// completions run after every outer optimizer, so naming one would advise a fit already on
+/// it (#2839 review, row 6).
+fn short_remedy(kind: ShortStop) -> &'static str {
+    match kind {
+        ShortStop::Rail => "tighten `outer_xtol`, or try another `optimizer`",
+        ShortStop::Collapse => {
+            "try another `optimizer` or `method = gn_hybrid`, or start the variance closer \
+             to its expected estimate"
+        }
+    }
+}
+
+/// The warning of a short-stop completion whose resumed run ended no lower. Filed under
+/// `convergence` on "not reported as converged".
+fn short_not_converged_warning(
+    kind: ShortStop, downhill: &[(RailCandidate, f64)], stop_ofv: f64, at: RailScore,
+) -> String {
+    format!(
+        "{} A run {} found no lower point, so the fit is not reported as converged: {}.",
+        rail_stop_sentence(kind, downhill, stop_ofv, at),
+        resumed_from(kind, downhill.len()),
+        short_remedy(kind),
+    )
+}
+
+/// The warning of a verification-only stage whose probe was downhill (#3005 review): the
+/// point was reached by a run a completion had already resumed, the restart budget is
+/// spent, so it is reported as it stands and is not converged. Filed under `convergence` on
+/// "not reported as converged".
+fn short_unresolved_warning(
+    kind: ShortStop, downhill: &[(RailCandidate, f64)], stop_ofv: f64, at: RailScore,
+) -> String {
+    format!(
+        "{} It was reached by a run that had already been resumed, so it was not resumed \
+         again; the fit is not reported as converged: {}.",
+        rail_stop_sentence(kind, downhill, stop_ofv, at),
+        short_remedy(kind),
+    )
+}
+
+/// The warning of a rail completion whose resumed run ended no lower (#2832). See
+/// [`short_not_converged_warning`].
+#[cfg(test)]
+pub(crate) fn rail_not_converged_warning(
+    downhill: &[(RailCandidate, f64)], stop_ofv: f64, at: RailScore,
+) -> String {
+    short_not_converged_warning(ShortStop::Rail, downhill, stop_ofv, at)
+}
+
+/// The collapse twin of [`rail_not_converged_warning`] (#3005).
+#[cfg(test)]
+pub(crate) fn collapse_not_converged_warning(
+    downhill: &[(RailCandidate, f64)], stop_ofv: f64, at: RailScore,
+) -> String {
+    short_not_converged_warning(ShortStop::Collapse, downhill, stop_ofv, at)
+}
+
+/// The warning of an adopted short-stop completion whose resumed run stopped short again,
+/// with the objective still falling there (#2839 review, row 3): lower than the first stop,
+/// so it is reported, but no more a minimum. Names what the **resumed** run left short,
+/// which need not be what the first stop did. Filed under `convergence` on "not reported as
+/// converged", which `classify_warning` tests before the health phrase.
+fn short_again_warning(
+    kind: ShortStop, downhill: &[(RailCandidate, f64)], stop_ofv: f64, at: RailScore,
+    restarted_ofv: f64, again: &[(RailCandidate, f64)],
+) -> String {
+    format!(
+        "{} It was {} and reached OFV = {restarted_ofv:.6}, but stopped with {} {} again. \
+         The reported estimates are from the resumed run, and the fit is not reported as \
+         converged: {}.",
+        rail_stop_sentence(kind, downhill, stop_ofv, at),
+        resumed_from(kind, downhill.len()),
+        rail_list(kind, again),
+        match kind {
+            ShortStop::Rail => "just above the guard",
+            ShortStop::Collapse => short_where(kind, again.len()),
+        },
+        short_remedy(kind),
+    )
+}
+
+/// The collapse case of [`short_again_warning`] (#3005).
+#[cfg(test)]
+pub(crate) fn collapse_again_warning(
+    downhill: &[(RailCandidate, f64)], stop_ofv: f64, at: RailScore, restarted_ofv: f64,
+    again: &[(RailCandidate, f64)],
+) -> String {
+    short_again_warning(ShortStop::Collapse, downhill, stop_ofv, at, restarted_ofv, again)
+}
+
+/// One rail probe of a fit ([`probe_rail`]): its downhill candidates with their probe OFVs,
+/// the evaluations it spent, and the re-scored fit the probes were judged against.
+struct RailProbed {
+    downhill: Vec<(RailCandidate, f64)>,
+    evals: usize,
+    at: RailScore,
+}
+
+/// The rail probe of `fit`: `None` when it has no candidate (no evaluation spent). Else the
+/// fit is re-scored evaluation-only (`score`) and each candidate is probed alone on its
+/// guard (`probe`) at that same budget, and a candidate is downhill when its `ranked` probe
+/// is lower than the re-scored fit's by more than [`FLOOR_PROBE_GAIN`]. Both sides at one
+/// budget, as the #2629 near-floor probe scores both: a probe that moves a variance the EBEs
+/// read is a cold start for them, and judged against the run's own in-run score it reads a
+/// budget difference as a slope (#2839 review, row 4). A re-score that is not finite
+/// probes nothing. Each evaluation counts.
+fn probe_rail<T: StoppedFit>(
+    fit: &T, candidates_of: &impl Fn(&T) -> Vec<RailCandidate>, score: &impl Fn(&T) -> T,
+    probe: &impl Fn(&T, usize) -> T, ranked: &impl Fn(&T) -> f64, inner_maxiter: usize,
+) -> Option<RailProbed> {
+    let candidates = candidates_of(fit);
+    if candidates.is_empty() {
+        return None;
+    }
+    let at = score(fit);
+    let at_ofv = at.ofv();
+    let mut evals = 1;
+    let downhill = if ofv_is_valid(at_ofv) {
+        evals += candidates.len();
+        candidates
+            .into_iter()
+            .filter_map(|c| {
+                let p = probe(fit, c.index);
+                (ofv_is_valid(p.ofv()) && ranked(&at) - ranked(&p) > FLOOR_PROBE_GAIN).then(|| {
+                    let ofv = p.ofv();
+                    (c, ofv)
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Some(RailProbed { downhill, evals, at: RailScore { at_ofv, inner_maxiter } })
+}
+
+/// The decision behind rail completion (#2832), pure so every branch is unit-testable
+/// without a fit: [`resolve_short_stop`] with [`ShortStop::Rail`], carrying the θ floor
+/// escape's warning (`escape`) when that escape ran on the way to `first`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_rail_completion<T: StoppedFit>(
+    first: T, escape: Option<String>, candidates_of: impl Fn(&T) -> Vec<RailCandidate>,
+    score: impl Fn(&T) -> T, probe: impl Fn(&T, usize) -> T,
+    restart: impl FnOnce(&T, &[usize]) -> T, ranked: impl Fn(&T) -> f64, inner_maxiter: usize,
+    verbose: bool,
+) -> T {
+    resolve_short_stop(
+        ShortStop::Rail,
+        first,
+        escape.into_iter().collect(),
+        candidates_of,
+        score,
+        probe,
+        |t: &T, idx: &[usize]| Some(restart(t, idx)),
+        ranked,
+        inner_maxiter,
+        verbose,
+    )
+    .0
+}
+
+/// The decision behind a short-stop completion — rail (#2832) or collapse (#3005) — pure so
+/// every branch is unit-testable without a fit. [`probe_rail`] probes the stop
+/// (`candidates_of`, `score`, `probe`, at `inner_maxiter`); `restart(stop, idx)` resumes the
+/// fit with every coordinate of `idx` moved (on its guard for a rail stop, back at its start
+/// for a collapse). Each candidate is probed on its own: a joint probe would miss a downhill
+/// coordinate whenever an uphill one (a small but real variance) rode along. The downhill
+/// candidates move together and the fit is resumed once; the resumed run is adopted only on
+/// a strictly lower `ranked` objective. Otherwise the stop is kept and is not converged: a
+/// point with a downhill probe is not a minimum. No downhill probe returns `first` with only
+/// its evaluation count moved (#2839 review, row 8: every probe is booked, restart or not).
+///
+/// An adopted resumed run is probed the same way (#2839 review, row 3): one that stopped
+/// short again, with the objective still falling there, is reported — it is lower than the
+/// first stop — but not converged, as the θ escape treats a restart that lands on the floor
+/// again.
+///
+/// A `restart` that returns `None` makes the stage verification-only (#3005 review): a
+/// downhill probe then keeps the stop, not converged, with
+/// [`short_unresolved_warning`]'s text, and no run is resumed.
+///
+/// `carried` are the warnings of the earlier stages that produced `first` — the θ floor
+/// escape's, a collapse completion's — when they adopted a new run: an adopted resumed run
+/// is a new result, so it carries them ahead of its own, and when there are any, a `first`
+/// they left not converged leaves the resumed run not converged either — the resumed run
+/// starts from that point, so it cannot clear that verdict. Returns the reported fit and the
+/// warnings a later stage must carry: `carried` when `first` is kept (it still holds them),
+/// with this stage's own appended when a resumed run is adopted.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_short_stop<T: StoppedFit>(
+    kind: ShortStop, first: T, carried: Vec<String>,
+    candidates_of: impl Fn(&T) -> Vec<RailCandidate>, score: impl Fn(&T) -> T,
+    probe: impl Fn(&T, usize) -> T, restart: impl FnOnce(&T, &[usize]) -> Option<T>,
+    ranked: impl Fn(&T) -> f64, inner_maxiter: usize, verbose: bool,
+) -> (T, Vec<String>) {
+    let Some(probed) = probe_rail(&first, &candidates_of, &score, &probe, &ranked, inner_maxiter)
+    else {
+        return (first, carried);
+    };
+    let mut first = first;
+    if probed.downhill.is_empty() {
+        *first.evals_mut() += probed.evals;
+        return (first, carried);
+    }
+    let RailProbed { downhill, evals: n_probes, at } = probed;
+    let stop_ofv = first.ofv();
+    if verbose {
+        eprintln!(
+            "Outer optimizer stopped with {} {} (OFV {stop_ofv:.6}); {}.",
+            downhill.iter().map(|(c, _)| c.name.as_str()).collect::<Vec<_>>().join(", "),
+            short_where(kind, downhill.len()),
+            match kind {
+                ShortStop::Rail => "resuming from the guard",
+                ShortStop::Collapse => "resuming from the initial value",
+            },
+        );
+    }
+    let idx: Vec<usize> = downhill.iter().map(|(c, _)| c.index).collect();
+    let Some(mut second) = restart(&first, &idx) else {
+        // Verification only: the restart budget is spent, so the stop is kept and, having
+        // a downhill probe, is not a minimum.
+        *first.evals_mut() += n_probes;
+        *first.converged_mut() = false;
+        first.warnings_mut().push(short_unresolved_warning(kind, &downhill, stop_ofv, at));
+        return (first, carried);
+    };
+    if !(ofv_is_valid(second.ofv()) && ranked(&second) < ranked(&first)) {
+        *first.evals_mut() += *second.evals_mut() + n_probes;
+        *first.covariance_secs_mut() += *second.covariance_secs_mut();
+        *first.converged_mut() = false;
+        first.warnings_mut().push(short_not_converged_warning(kind, &downhill, stop_ofv, at));
+        return (first, carried);
+    }
+    *second.evals_mut() += *first.evals_mut() + n_probes;
+    *second.covariance_secs_mut() += *first.covariance_secs_mut();
+    // The resumed run measures "left its start" against the point it was resumed from,
+    // a few ULPs to a few ln-units from where the first stopped, so a resumed run that
+    // barely moves reports `left_init = Some(false)` and runs the #2506 start probe on it
+    // (measured: `a_fit_with_a_real_budget_is_not_flagged_as_stalled`). The published
+    // verdict answers "are the estimates still on the user's start" (#1277 review), and a
+    // first run that left it is answered: the resumed run only continued from there.
+    if first.start_verdict_mut().map(|(l, _)| *l) == Some(Some(true)) {
+        if let Some((left, stationary)) = second.start_verdict_mut() {
+            *left = Some(true);
+            *stationary = false;
+        }
+    }
+    if !carried.is_empty() && !*first.converged_mut() {
+        *second.converged_mut() = false;
+    }
+    second.warnings_mut().extend(carried.iter().cloned());
+    let again = probe_rail(&second, &candidates_of, &score, &probe, &ranked, inner_maxiter);
+    if let Some(a) = &again {
+        *second.evals_mut() += a.evals;
+    }
+    let w = match again.filter(|a| !a.downhill.is_empty()) {
+        None => short_restart_warning(kind, &downhill, stop_ofv, at, second.ofv()),
+        Some(a) => {
+            *second.converged_mut() = false;
+            short_again_warning(kind, &downhill, stop_ofv, at, second.ofv(), &a.downhill)
+        }
+    };
+    second.warnings_mut().push(w.clone());
+    let mut carried = carried;
+    carried.push(w);
+    (second, carried)
+}
+
+/// The tests' handle on the short-stop completions: switches that turn rail completion
+/// (#2832) and collapse completion (#3005) off, and a record of the coordinates either
+/// probed, each in its own record ([`PROBED`](rail_switch::PROBED),
+/// [`COLLAPSE_PROBED`](rail_switch::COLLAPSE_PROBED)). Process-global, not thread-local,
+/// because `fit()` runs [`escape_floor`] on a pool thread; a test that sets a switch or reads
+/// a record holds [`LOCK`](rail_switch::LOCK) for its whole body. With a switch off a fit behaves as
+/// it did before that completion landed, so a test that never takes the lock cannot be
+/// broken by one that does. The lock does **not** keep other tests' fits out of `PROBED`:
+/// any fit with a short-stop variance pushes into it, from any thread, so a test asserts
+/// only on names its own fixture alone uses (#2839 review, row 1).
+#[cfg(test)]
+pub(crate) mod rail_switch {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    pub(crate) static OFF: AtomicBool = AtomicBool::new(false);
+    pub(crate) static COLLAPSE_OFF: AtomicBool = AtomicBool::new(false);
+    pub(crate) static PROBED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    pub(crate) static COLLAPSE_PROBED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    pub(crate) static LOCK: Mutex<()> = Mutex::new(());
+}
+
+fn completion_enabled(kind: ShortStop) -> bool {
+    #[cfg(test)]
+    {
+        let off = match kind {
+            ShortStop::Rail => &rail_switch::OFF,
+            ShortStop::Collapse => &rail_switch::COLLAPSE_OFF,
+        };
+        !off.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = kind;
+        true
+    }
+}
+
+/// A short-stop completion on the run [`escape_floor`] is about to report: after the θ
+/// escape, which resets rail variances to their starts, so it reads the point that is
+/// actually reported. Skipped, like the θ escape, for an evaluation-only or cancelled fit
+/// and a non-finite objective. The candidates, probe and restart points are the kind's:
+/// [`near_rail_variances`] probed on the guard and resumed from [`RAIL_RESTART_ABOVE`] over
+/// it (#2832), or [`collapsed_variances`] probed at [`collapse_depth`] below their start and
+/// resumed from the start itself (#3005). With `restart_allowed` false the stage only
+/// verifies: a downhill probe demotes `converged` and nothing is resumed. Returns what
+/// [`resolve_short_stop`] does.
+#[allow(clippy::too_many_arguments)]
+fn complete_short_stop<T: StoppedFit>(
+    kind: ShortStop, restart_allowed: bool, reported: T, carried: Vec<String>,
+    start: &ModelParameters, options: &FitOptions,
+    run: impl Fn(&ModelParameters, &FitOptions) -> T, penalty: impl Fn(&ModelParameters) -> f64,
+) -> (T, Vec<String>) {
+    if !completion_enabled(kind)
+        || !runs_outer_optimizer(options)
+        || crate::cancel::is_cancelled(&options.cancel)
+        || !ofv_is_valid(reported.ofv())
+    {
+        return (reported, carried);
+    }
+    // The stop and its probes are scored at one budget, at least the default — the rule of
+    // `rescored_start` (#2619) and the #2629 near-floor probe (#2839 review, row 4).
+    let inner_maxiter = options.inner_maxiter.max(FitOptions::default().inner_maxiter);
+    let scored = FitOptions {
+        outer_maxiter: 0,
+        run_covariance_step: false,
+        inner_maxiter,
+        optimizer_trace: false,
+        ..options.clone()
+    };
+    let candidates_of = |p: &ModelParameters| match kind {
+        ShortStop::Rail => near_rail_variances(p),
+        ShortStop::Collapse => collapsed_variances(p, start),
+    };
+    resolve_short_stop(
+        kind,
+        reported,
+        carried,
+        |r: &T| candidates_of(r.params()),
+        |r: &T| run(r.params(), &scored),
+        |r: &T, i| {
+            #[cfg(test)]
+            if let Some(c) = candidates_of(r.params()).into_iter().find(|c| c.index == i) {
+                match kind {
+                    ShortStop::Rail => &rail_switch::PROBED,
+                    ShortStop::Collapse => &rail_switch::COLLAPSE_PROBED,
+                }
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(c.name);
+            }
+            let probe = match kind {
+                ShortStop::Rail => at_rail_params(r.params(), start, &[i], 0.0),
+                ShortStop::Collapse => {
+                    below_start_params(r.params(), start, &[i], collapse_depth())
+                }
+            };
+            run(&probe, &scored)
+        },
+        |r: &T, idx| {
+            let resumed = match kind {
+                ShortStop::Rail => at_rail_params(r.params(), start, idx, RAIL_RESTART_ABOVE),
+                ShortStop::Collapse => below_start_params(r.params(), start, idx, 0.0),
+            };
+            restart_allowed.then(|| run(&resumed, options))
+        },
+        |r| r.ofv() + penalty(r.params()),
+        inner_maxiter,
+        options.verbose,
+    )
+}
+
+/// The θ floor escape ([`escape_floor_from`]) on a run a completion just adopted (#3005
+/// review, round 2): that run is a fresh outer optimization, so it can stop with a θ on the
+/// log-packing floor while the objective still falls as it rises, exactly the stop the first
+/// escape rejects. `carried` are the warnings of the stages behind it, as
+/// [`resolve_short_stop`] hands them on. Returns the fit to report, the warnings the next
+/// stage carries, and whether a θ restart was adopted.
+///
+/// An adopted θ restart is a new result: it carries `carried` ahead of its own escape
+/// warning, and when there are any, a `reported` they left not converged leaves it not
+/// converged too (the rule of [`resolve_short_stop`]). A θ restart that ended no lower keeps
+/// `reported` (which already holds `carried`), not converged, and its warning is carried on
+/// so a later adopted run keeps that verdict. No θ on the floor costs nothing.
+fn refloor<T: StoppedFit>(
+    reported: T, carried: Vec<String>, start: &ModelParameters, options: &FitOptions,
+    run: impl Fn(&ModelParameters, &FitOptions) -> T, penalty: impl Fn(&ModelParameters) -> f64,
+) -> (T, Vec<String>, bool) {
+    let mut reported = reported;
+    let was_converged = *reported.converged_mut();
+    let (mut out, warning, adopted) = escape_floor_from(reported, start, options, run, penalty);
+    let Some(w) = warning else {
+        return (out, carried, false);
+    };
+    let mut carried = carried;
+    if adopted {
+        if !carried.is_empty() && !was_converged {
+            *out.converged_mut() = false;
+        }
+        let warnings = out.warnings_mut();
+        let own = warnings.pop();
+        warnings.extend(carried.iter().cloned());
+        warnings.extend(own);
+    }
+    carried.push(w);
+    (out, carried, adopted)
+}
+
 /// Run `run` from `start`, then escape the log-packing floor as described in the module
-/// doc. `run(params, options)` is the outer optimizer — the profiled or the unprofiled one
-/// — and is called at most six times: the fit, the evaluation-only probe
-/// (`outer_maxiter = 0`, no covariance step), the restart, the re-score of the restart's
-/// point and the probe of any θ it left below its probe point (#2629, two calls), and the
-/// start's re-score below.
+/// doc, then complete a variance collapsed far below its start while the objective still
+/// falls as it rises (#3005), then one stopped short of its guard (#2832), both through
+/// [`complete_short_stop`]. `run(params, options)` is the outer optimizer — the profiled or
+/// the unprofiled one. Besides the fit itself it is called for: the θ escape's
+/// evaluation-only probe (`outer_maxiter = 0`, no covariance step), restart, and the
+/// re-score of the restart's point and probe of any θ it left below its probe point (#2629,
+/// two calls); for each completion, a re-score of the stop and one evaluation-only probe
+/// per candidate, and — only when a probe is downhill — the restart and the same re-score
+/// and probes of the restart's own candidates; for each adopted restart, the θ escape again
+/// ([`refloor`]), and the other completion's checks, in at most [`COMPLETION_ROUNDS`] rounds
+/// and one verification pass; and the start's re-score below. A fit with no
+/// candidate of either kind spends nothing on the completions.
 /// `penalty` is added to `OuterResult::ofv` when the two fits are ranked (priors, NN
 /// regularisation), as `optimize_nlopt` ranks its attempts.
 ///
@@ -279,15 +998,79 @@ pub(crate) fn floor_not_converged_warning(
 ///
 /// A start that scored `∞` is first re-scored by [`rescored_start`] (#2619).
 pub(crate) fn escape_floor<T: StoppedFit>(
-    start: &ModelParameters,
-    options: &FitOptions,
-    n_subj: usize,
-    run: impl Fn(&ModelParameters, &FitOptions) -> T,
-    penalty: impl Fn(&ModelParameters) -> f64,
+    start: &ModelParameters, options: &FitOptions, n_subj: usize,
+    run: impl Fn(&ModelParameters, &FitOptions) -> T, penalty: impl Fn(&ModelParameters) -> f64,
 ) -> T {
     let first = run(start, options);
+    // Every later evaluation-only call (`outer_maxiter = 0`: the probes, the re-scores, the
+    // start's re-score) runs with the checkpoint sink off, so its own incumbent cannot
+    // replace the fit's checkpoint (#2628). Restarts are outer optimizations and keep it.
+    let run = |p: &ModelParameters, o: &FitOptions| {
+        if o.outer_maxiter == 0 {
+            crate::io::checkpoint::suspended(|| run(p, o))
+        } else {
+            run(p, o)
+        }
+    };
     let mut fit_start = *first.start_eval();
-    let mut reported = escape_floor_from(first, start, options, &run, &penalty);
+    let (reported, escape, _) = escape_floor_from(first, start, options, &run, &penalty);
+    // Collapse first: its restart re-inflates a variance from far below its start, and the
+    // run it adopts can stop with a variance just above the guard, which rail completion
+    // then reads. Every restart a stage adopts is a full outer optimization, and the stage
+    // re-checks it only for its own kind (#3005 review): a rail restart can collapse a
+    // variance, and a restart of either kind can put a θ on the log-packing floor. So an
+    // adopted run is marked unread for the other completion and goes through the θ floor
+    // escape again ([`refloor`]); a θ restart that escape adopts is unread for both. The
+    // completions run while something is unread, at most `COMPLETION_ROUNDS` rounds; what is
+    // still unread after the last is verified without a restart, so a short stop there
+    // demotes `converged` instead of being reported as a minimum. Each stage hands the next
+    // the warnings it must carry; an adopted stage grows that list, which is how adoption is
+    // read here.
+    let mut reported = reported;
+    let mut carried: Vec<String> = escape.into_iter().collect();
+    let (mut unread_collapse, mut unread_rail) = (true, true);
+    for _ in 0..COMPLETION_ROUNDS {
+        if !(unread_collapse || unread_rail) {
+            break;
+        }
+        for kind in [ShortStop::Collapse, ShortStop::Rail] {
+            let unread = match kind {
+                ShortStop::Collapse => &mut unread_collapse,
+                ShortStop::Rail => &mut unread_rail,
+            };
+            if !std::mem::replace(unread, false) {
+                continue;
+            }
+            let before = carried.len();
+            let (r, c) =
+                complete_short_stop(kind, true, reported, carried, start, options, &run, &penalty);
+            reported = r;
+            carried = c;
+            if carried.len() == before {
+                continue;
+            }
+            match kind {
+                ShortStop::Collapse => unread_rail = true,
+                ShortStop::Rail => unread_collapse = true,
+            }
+            let (r, c, theta_restarted) =
+                refloor(reported, carried, start, options, &run, &penalty);
+            reported = r;
+            carried = c;
+            if theta_restarted {
+                unread_collapse = true;
+                unread_rail = true;
+            }
+        }
+    }
+    for (kind, unread) in [(ShortStop::Collapse, unread_collapse), (ShortStop::Rail, unread_rail)] {
+        if unread {
+            let (r, c) =
+                complete_short_stop(kind, false, reported, carried, start, options, &run, &penalty);
+            reported = r;
+            carried = c;
+        }
+    }
     let ranked = reported.ofv() + penalty(reported.params());
     if ranked.is_finite() {
         fit_start = rescored_start(fit_start, start, options, &run);
@@ -329,9 +1112,7 @@ pub(crate) fn escape_floor<T: StoppedFit>(
 /// gets here with an `∞` start: its report is that same failed evaluation, `∞`, which the
 /// caller's finite-report gate declines (#2626 review, row 3).
 fn rescored_start<T: StoppedFit>(
-    fit_start: Option<StartEval>,
-    start: &ModelParameters,
-    options: &FitOptions,
+    fit_start: Option<StartEval>, start: &ModelParameters, options: &FitOptions,
     run: impl Fn(&ModelParameters, &FitOptions) -> T,
 ) -> Option<StartEval> {
     let budget = FitOptions::default().inner_maxiter;
@@ -360,46 +1141,42 @@ fn rescored_start<T: StoppedFit>(
     }
 }
 
-/// [`escape_floor`] after its first run: the probe and the restart.
+/// [`escape_floor`] after its first run: the probe and the restart. Also returns the
+/// escape's warning when it ran, for rail completion to carry ([`resolve_rail_completion`]).
+/// [`resolve_floor_escape`] calls its `restart` exactly when it goes on to push its one
+/// warning onto the result it returns, so that call is the marker.
 fn escape_floor_from<T: StoppedFit>(
-    first: T,
-    start: &ModelParameters,
-    options: &FitOptions,
-    run: impl Fn(&ModelParameters, &FitOptions) -> T,
-    penalty: impl Fn(&ModelParameters) -> f64,
-) -> T {
+    first: T, start: &ModelParameters, options: &FitOptions,
+    run: impl Fn(&ModelParameters, &FitOptions) -> T, penalty: impl Fn(&ModelParameters) -> f64,
+) -> (T, Option<String>, bool) {
     if !runs_outer_optimizer(options)
         || crate::cancel::is_cancelled(&options.cancel)
         || !ofv_is_valid(first.ofv())
     {
-        return first;
+        return (first, None, false);
     }
     let floored = floored_thetas(first.params(), start);
     if floored.is_empty() {
-        return first;
+        return (first, None, false);
     }
-    let eval_only = FitOptions {
-        outer_maxiter: 0,
-        run_covariance_step: false,
-        ..options.clone()
-    };
+    let escaped = std::cell::Cell::new(false);
+    let eval_only = FitOptions { outer_maxiter: 0, run_covariance_step: false, ..options.clone() };
     let probe = run(&probe_params(first.params(), start, &floored), &eval_only);
     let names_of = |idx: &[usize]| -> Vec<String> {
         idx.iter()
             .map(|&i| {
-                start
-                    .theta_names
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| format!("THETA{}", i + 1))
+                start.theta_names.get(i).cloned().unwrap_or_else(|| format!("THETA{}", i + 1))
             })
             .collect()
     };
-    resolve_floor_escape(
+    let (mut out, adopted) = resolve_floor_escape(
         first,
         &names_of(&floored),
         &probe,
-        |stopped| run(&restart_params(stopped.params(), start), options),
+        |stopped| {
+            escaped.set(true);
+            run(&restart_params(stopped.params(), start), options)
+        },
         |r| r.ofv() + penalty(r.params()),
         |r| names_of(&floored_thetas(r.params(), start)),
         |r| {
@@ -422,14 +1199,8 @@ fn escape_floor_from<T: StoppedFit>(
             // run's budget is 42.790440, above the restart's 42.788001, so the gate declined;
             // at the default budget the point is the same 42.788001 and the probe 42.766729.
             // The same rule as `rescored_start` (#2619).
-            let inner_maxiter = options
-                .inner_maxiter
-                .max(FitOptions::default().inner_maxiter);
-            let scored = FitOptions {
-                inner_maxiter,
-                optimizer_trace: false,
-                ..eval_only.clone()
-            };
+            let inner_maxiter = options.inner_maxiter.max(FitOptions::default().inner_maxiter);
+            let scored = FitOptions { inner_maxiter, optimizer_trace: false, ..eval_only.clone() };
             Some(NearFloorProbe {
                 thetas,
                 inner_maxiter,
@@ -438,7 +1209,9 @@ fn escape_floor_from<T: StoppedFit>(
             })
         },
         options.verbose,
-    )
+    );
+    let warning = if escaped.get() { out.warnings_mut().last().cloned() } else { None };
+    (out, warning, adopted)
 }
 
 /// What [`escape_floor`] and [`resolve_floor_escape`] read and write of a fit:
@@ -455,6 +1228,11 @@ pub(crate) trait StoppedFit {
     /// The fit's first evaluation ([`OuterResult::start_eval`]).
     fn start_eval(&self) -> &Option<StartEval>;
     fn start_eval_mut(&mut self) -> &mut Option<StartEval>;
+    /// The start verdicts measured against the user's start: [`OuterResult::left_init`]
+    /// and [`OuterResult::stationary_start`]. `None` for a fit that carries neither.
+    fn start_verdict_mut(&mut self) -> Option<(&mut Option<bool>, &mut bool)> {
+        None
+    }
 }
 
 impl StoppedFit for OuterResult {
@@ -482,16 +1260,20 @@ impl StoppedFit for OuterResult {
     fn start_eval_mut(&mut self) -> &mut Option<StartEval> {
         &mut self.start_eval
     }
+    fn start_verdict_mut(&mut self) -> Option<(&mut Option<bool>, &mut bool)> {
+        Some((&mut self.left_init, &mut self.stationary_start))
+    }
 }
 
 /// The decision behind [`escape_floor`], pure so every branch is unit-testable without a
 /// fit: given the stopped fit, the names of its floored θ and the probe, return the fit to
-/// report. `restart` runs only when the probe's `ranked` objective is lower than the
+/// report, and whether it is the adopted restart (`true`) rather than `first`. `restart` runs only when the probe's `ranked` objective is lower than the
 /// stop's by more than [`FLOOR_PROBE_GAIN`] — ranked, so the gate and the adoption below
 /// judge the same objective when priors or an NN penalty are on (#2460 review, row 6). The
 /// restart is adopted only on a strictly lower `ranked` objective, so the escape never
 /// reports a higher one. `floored_in` names the θ a result left on the floor, so a restart
-/// that collapses again is caught and named. The probe counts as one evaluation.
+/// that collapses again is caught and named. The probe counts as one evaluation, with or
+/// without a restart, and whether or not it scored finite: it ran.
 ///
 /// `near_floor` asks the same of an adopted restart's θ left below its probe point
 /// ([`near_floor_thetas`], #2629): `None` when there are none (or the fit was cancelled),
@@ -509,18 +1291,17 @@ impl StoppedFit for OuterResult {
 /// `fit_inner` books them as covariance and not as estimation (#2460 review, row 7). The
 /// probe is evaluation-only and runs no covariance step.
 pub(crate) fn resolve_floor_escape<T: StoppedFit>(
-    first: T,
-    names: &[String],
-    probe: &T,
-    restart: impl FnOnce(&T) -> T,
-    ranked: impl Fn(&T) -> f64,
-    floored_in: impl Fn(&T) -> Vec<String>,
-    near_floor: impl FnOnce(&T) -> Option<NearFloorProbe<T>>,
-    verbose: bool,
-) -> T {
+    first: T, names: &[String], probe: &T, restart: impl FnOnce(&T) -> T,
+    ranked: impl Fn(&T) -> f64, floored_in: impl Fn(&T) -> Vec<String>,
+    near_floor: impl FnOnce(&T) -> Option<NearFloorProbe<T>>, verbose: bool,
+) -> (T, bool) {
     let probe_ofv = probe.ofv();
+    let mut first = first;
     if !(ofv_is_valid(probe_ofv) && ranked(&first) - ranked(probe) > FLOOR_PROBE_GAIN) {
-        return first;
+        // The probe ran, so it is counted, whatever it scored — a non-finite one too
+        // (#2839 review, row 8). Rail completion's rule: `resolve_rail_completion`.
+        *first.evals_mut() += 1;
+        return (first, false);
     }
     let floor_ofv = first.ofv();
     if verbose {
@@ -530,16 +1311,13 @@ pub(crate) fn resolve_floor_escape<T: StoppedFit>(
             names.join(", "),
         );
     }
-    let mut first = first;
     let mut second = restart(&first);
     if !(ofv_is_valid(second.ofv()) && ranked(&second) < ranked(&first)) {
         *first.evals_mut() += *second.evals_mut() + 1;
         *first.covariance_secs_mut() += *second.covariance_secs_mut();
         *first.converged_mut() = false;
-        first
-            .warnings_mut()
-            .push(floor_not_converged_warning(names, floor_ofv, probe_ofv));
-        return first;
+        first.warnings_mut().push(floor_not_converged_warning(names, floor_ofv, probe_ofv));
+        return (first, false);
     }
     *second.evals_mut() += *first.evals_mut() + 1;
     *second.covariance_secs_mut() += *first.covariance_secs_mut();
@@ -560,17 +1338,10 @@ pub(crate) fn resolve_floor_escape<T: StoppedFit>(
         floor_restart_warning(names, floor_ofv, probe_ofv, second.ofv())
     } else {
         *second.converged_mut() = false;
-        floor_refloored_warning(
-            names,
-            floor_ofv,
-            probe_ofv,
-            &again,
-            near.as_ref(),
-            second.ofv(),
-        )
+        floor_refloored_warning(names, floor_ofv, probe_ofv, &again, near.as_ref(), second.ofv())
     };
     second.warnings_mut().push(w);
-    second
+    (second, true)
 }
 
 #[cfg(test)]

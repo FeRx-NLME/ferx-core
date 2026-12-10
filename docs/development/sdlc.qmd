@@ -268,12 +268,16 @@ after each major feature) and not yet on GitHub — a known gap to formalize.
 | `ci.yml` | PR, merge queue, push to `main` | `Check` (compile-only, incl. the `survival` / `markov` / `slow-tests` feature combos), `Tests + coverage (core k/6)` (`--tests --features ci` split over six runners by `tools/ci-test-shard.py` — integration binaries whole, the lib unit tests by module, #2167; instrumented on `--profile ci-cov` — runs the Tier-1/2 suite with the `debug_assert!` guards live), `Tests + coverage (core)` (uploads the six shard reports as the one patch-coverage report), `Tests + coverage (TTE/CTMM endpoints k/4)` (`--features ci,markov,nn`: the lib unit tests and only the endpoint test binaries of `tools/ci-endpoint-tests.txt`, split the same way), `Tests + coverage (TTE/CTMM endpoints)` (uploads those four reports as one), `Tests (release semantics)` (`--lib` on the **`ci-fast`** profile, so the guards are compiled out and release overflow semantics are exercised — see below), `Clippy`, `Format`, `Public API baseline` (diffs `api/ferx-core-public-api.txt`), `Changelog` (validates `changelog.d/` fragments); **`Tests + coverage (full, slow-tests)`** on weekly schedule / manual |
 | `changelog.yml` | PR, incl. label changes | `Changelog fragment` — a PR touching user-facing source must add a `changelog.d/` fragment or carry the `no-changelog` label |
 | `slow-tests.yml` | nightly 06:00 UTC, Sundays 07:00 UTC (`full-nn`), manual, push to `main` touching the suite's inputs | Tier-3 fits to convergence on `--profile ci-test`: `Slow regression tests (core k/4)` (the whole workspace suite split over four runners by `tools/ci-test-shard.py`, #2182), `Slow regression tests (core)` (the one verdict over the four shards), `Slow regression tests (nn)` (the lib unit tests and `tools/slow-nn-tests.txt` with `nn` on), `Slow regression tests (nn test set)`; on Sundays `full-nn k/4` instead — see [Slow tests, sharded](#slow-tests-sharded) |
+| `golden-fits.yml` | nightly 04:30 UTC, manual | `Golden fit set (Linux)`: the reference models of `tools/golden-fits/models.tsv` fitted at the last release and at head, diffed into the job summary; report-only until 2026-12-07, then fails outside the measured band — see [Golden fit set](golden-fits.qmd) |
+| `peak-memory.yml` | nightly 05:00 UTC, manual | `Peak memory (Linux)`: the shipped (`--release`, mimalloc) `ferx` binary's peak RSS on the synthetic 9-state stiff ODE probe `tools/peak-memory/stiff_pkpd.ferx`, for one evaluation and a short fit with the covariance step; fails on growth beyond 25 % over `tools/peak-memory/baseline.json` — see [Peak-memory probe](peak-memory.qmd) |
 | `mutants.yml` | nightly 01:30 UTC, manual | cargo-mutants over the previous UTC day's merges to `main`: `Plan mutants`, `Mutants (k/N)` (N sized from the selection), `Mutants summary` (survivors as `file:line` + mutation in the job summary; an untested tail goes to a follow-up pass on the same commit); report-only — see [Nightly mutants](#nightly-mutants) |
 | `docs.yml` | push to `main` touching `docs/**` | `quarto render` → deploy to `gh-pages` |
 | `release.yml` | tag `v*` or manual | GitHub release with generated notes |
 
 > Note: `RAYON_NUM_THREADS=1` is pinned in CI so cargo owns the test
-> parallelism on 2-core runners. Don't remove it.
+> parallelism on 2-core runners. Don't remove it. Since #2800 it also sizes
+> every unpinned `fit()` to one worker (before, fits ignored it and ran the
+> engine default); a test that pins `threads` is unaffected.
 
 #### Merge queue {#merge-queue}
 
@@ -574,17 +578,19 @@ finds *zero* inputs. It writes `robots.txt` and `sitemap.xml`, renders not one
 page, prints no warning and **exits 0**. The script stages `docs/` outside the
 dot directory in that case, and fails loudly if a render produces no pages.
 
-### 8.6 Build portability (stock nightly)
+### 8.6 Build portability (stable)
 
-ferx-core builds on a **stock nightly** toolchain — no custom compiler. The exact
-FOCE/FOCEI and HMC gradients come from hand-rolled analytic `Dual2` sensitivities
-(`sens/`), and models outside the provider's scope fall back to finite differences.
+ferx-core builds, lints and tests on the **stable** toolchain users build it with
+— no custom compiler, no nightly-only code. The exact FOCE/FOCEI and HMC gradients
+come from hand-rolled analytic `Dual2` sensitivities (`sens/`), and models outside
+the provider's scope fall back to finite differences.
 
-In fact there is no nightly-only code left, which is why the three coverage jobs
-in `ci.yml` override `RUSTUP_TOOLCHAIN` to **stable**: stable's rustc version
-holds for ~6 weeks against nightly's daily bump, keeping their instrumented build
-cache warm. `rust-toolchain.toml` still pins nightly as the default, and `Check` /
-`Clippy` / `Format` run on it.
+`rust-toolchain.toml` pins `stable`, and every workflow sets `RUSTUP_TOOLCHAIN:
+stable` (#3238), so the slow-test anchors and golden fits measure the same
+compiler the ferx R package ships with. A stable rustc also holds for ~6 weeks, so
+a moved fit number points at a merge rather than a daily toolchain roll. The one
+exception is the `Public API baseline` job: rustdoc JSON needs a nightly, so it
+pins a dated one in `tools/update-public-api.sh`.
 
 - **Keep the build toolchain-light.** Standard-Rust users (Mac / Linux / Windows)
   and CI install ferx with `cargo build` alone. Do not reintroduce a dependency on
@@ -595,10 +601,12 @@ cache warm. `rust-toolchain.toml` still pins nightly as the default, and `Check`
 ### 8.7 The public-API gate
 
 The repo is a cargo workspace: the root package is the `ferx-core` **library**,
-with `crates/ferx-tools` (multi-fit tooling — bootstrap, covariate search,
-cross-validation) and `crates/ferx-cli` (the `ferx` binary) stacked on top. The
+with `crates/ferx-tools` (multi-fit tooling — bootstrap, GAM screening),
+`crates/ferx-search` (model-space search) and `crates/ferx-cli` (the `ferx`
+binary) stacked on top. The
 boundary rule is *`ferx-core` = one model, one dataset, one fit; `ferx-tools` =
-many fits*. Statistical kernels stay in core; orchestration of repeated fits does
+many fits of a given model; `ferx-search` = many fits over a space of models*, and
+the dependency runs `ferx-search` → `ferx-tools` → `ferx-core` only. Statistical kernels stay in core; orchestration of repeated fits does
 not.
 
 Members can only reach `ferx-core` through its `pub` API, so the way that
@@ -615,7 +623,7 @@ tools/update-public-api.sh --check  # what CI runs
 
 `#[doc(hidden)]` is banned outright (`tests/public_api_boundary.rs`): `cargo
 public-api` omits such items, so the attribute is a working bypass of this gate,
-not a style question. And anything `ferx-tools` needs must also be reachable from
+not a style question. And anything a member needs must also be reachable from
 ferx-r, which consumes `ferx-core` as an ordinary external crate — an API that
 only makes sense "because we're in the same workspace" is the wrong API.
 
@@ -644,8 +652,13 @@ one job by default: Docker Desktop's default 8 GB VM runs out of memory at two
 jobs on the full slow sweep (`--jobs N` once you have raised Docker's memory).
 Before cargo starts, the container prints a
 `ferx-platform: Linux/<arch> <libc> <rustc>` marker, which tooling uses to tell a
-Linux log from a macOS one. Build caches live in the Docker volumes
-`ferx-linux-target` and `ferx-linux-registry` (`--amd64` uses its own pair);
+Linux log from a macOS one. The first run builds a local image (`rust:1` plus
+cmake), and every run installs the toolchain `rust-toolchain.toml` names, so the
+container follows CI's stable and rebuilds once per stable release. Build caches
+live in Docker volumes: the registry and toolchain are shared, and each worktree
+gets its own `ferx-linux-target-<hash>` volume (about 25 GB once built), so one
+tree's run never links against another's artifacts. A run into an empty target
+volume first checks the Docker VM's free space (`--amd64` uses its own volumes);
 `tools/linux-test.sh --help` shows how to remove them.
 
 To get the x86_64 CI digits of a test that *passes* — whose `eprintln!` output
@@ -665,7 +678,7 @@ Trunk-based, so a release is a **tag on `main`**:
 
 1. Confirm `main` is green (CI), ferx-core ↔ ferx-r are in sync, docs are
    current, and the relevant `Cargo.toml` / `DESCRIPTION` versions are bumped.
-   *(Current: ferx-core `0.4.0`, ferx-r `0.4.0`.)*
+   *(Current: ferx-core `0.5.0`, ferx-r `0.4.0`.)*
    Assemble the changelog in the same release PR:
    `tools/changelog.sh assemble X.Y.Z` writes the `changelog.d/` fragments
    into `CHANGELOG.md` under `## [X.Y.Z] - <date>`, updates the compare links
@@ -674,6 +687,9 @@ Trunk-based, so a release is a **tag on `main`**:
    does, merge `main` back in and assemble again: the `Changelog fragment` check
    fails a release PR that leaves a fragment pending, and `release.yml` refuses
    a tag whose tree still has one (`tools/changelog.sh released <tag>`).
+   In the same PR, clear `accepted` in `tools/golden-fits/bands.json`: the new
+   release becomes the golden set's baseline, which absorbs those changes (see
+   [Golden fit set](golden-fits.qmd#an-intentional-change)).
 2. Tag `main` with `vX.Y.Z` (e.g. `v0.3.0`). `release.yml` builds the GitHub
    release and generates notes.
 3. Point users at the **tagged release**, not an arbitrary `main` commit.
@@ -688,7 +704,9 @@ Trunk-based, so a release is a **tag on `main`**:
    cargo publish --workspace --exclude docs-lint --dry-run   # then without --dry-run
    ```
 
-   Cargo publishes `ferx-core` → `ferx-tools` → `ferx-cli` in dependency order.
+   Cargo publishes `ferx-model` → `ferx-core` → `ferx-tools` → `ferx-search` → `ferx-cli` in
+   dependency order. `ferx-model` shares `ferx-core`'s version (#3041). `ferx-search` is LGPL-3.0-or-later, the others MIT (#3183);
+   `tools/preflight.sh licenses` checks that each tarball carries its texts.
    A published version can be yanked but never replaced, so check the dry-run's
    file list (`cargo package -p <crate> --list`) first.
 
@@ -713,8 +731,8 @@ form. User-facing breaking changes also carry **migration notes** (PR template).
 
 **Distribution.** Releases are **GitHub releases** built by `release.yml` on
 each `vX.Y.Z` tag. Since `0.4.0`, `ferx-core`, `ferx-tools` and `ferx-cli` are
-also published to **crates.io** (step 5 above); `docs-lint` is `publish =
-false`. ferx-r is installed from source / GitHub (`R CMD INSTALL`, e.g.
+also published to **crates.io** (step 5 above), joined by `ferx-model` and `ferx-search` from
+0.5.0; `docs-lint` and `patterns-lint` are `publish = false`. ferx-r is installed from source / GitHub (`R CMD INSTALL`, e.g.
 `remotes::install_github`). If we later publish to a CRAN-style channel, add
 that step here.
 
@@ -845,9 +863,9 @@ posture: push these checks into CI rather than bolt them on later.
   demand).
 - **Dependabot** (`.github/dependabot.yml`) opens weekly `cargo` and
   `github-actions` update PRs for ferx-core. *(ferx-r: still to add.)*
-- Pin the nightly toolchain (`rust-toolchain.toml`) and bump it deliberately;
-  a toolchain roll should not silently change numerical behaviour
-  ([§8](#cicd-and-quality-gates)).
+- Pin the stable channel (`rust-toolchain.toml`), and the public-API job's dated
+  nightly; bump the latter deliberately. A toolchain roll should not silently
+  change numerical behaviour ([§8](#cicd-and-quality-gates)).
 
 **Native / unsafe code.** Review any `unsafe` and the **extendr FFI boundary**
 (`src/rust/src/lib.rs` in ferx-r) with extra care — a memory-safety bug there

@@ -42,10 +42,21 @@ pub enum GradientMethodKind {
     NotApplicable,
 }
 
+/// The label an earlier engine wrote for the analytic route (`.fitrx` bundles and fit YAMLs
+/// saved by it still carry it).
+pub(crate) const LEGACY_ANALYTIC_LABEL: &str = "analytic (Dual2)";
+
+/// Whether a stored route label names the analytic route: today's [`GradientMethodKind::Analytic`]
+/// or the legacy [`LEGACY_ANALYTIC_LABEL`]. The one place labels are compared against it, so a
+/// result an earlier engine wrote reads the same as one this engine writes.
+pub(crate) fn is_analytic_label(label: &str) -> bool {
+    label == GradientMethodKind::Analytic.as_str() || label == LEGACY_ANALYTIC_LABEL
+}
+
 impl GradientMethodKind {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Analytic => "analytic (Dual2)",
+            Self::Analytic => "analytic",
             Self::FiniteDifferences => "finite differences",
             Self::NotApplicable => "N/A",
         }
@@ -56,7 +67,7 @@ impl GradientMethodKind {
 ///
 /// Best-case, model-level mirror of the per-subject route
 /// `estimation::inner_optimizer::analytic_inner_grad_supported` runs. The reported method is
-/// the union of the three in-scope inner routes — closed-form / CTMM, the light `Dual1` ODE
+/// the union of the three in-scope inner routes — closed-form / CTMM, the compiled-plan ODE
 /// walk (#410), and the stacked-η IOV walk — computed by the shared
 /// `inner_reports_analytic_model` predicate that `fd_fallback_warning` reads too, so the
 /// reported label and the FD-fallback warning cannot drift (#378 task B / #926). Otherwise
@@ -64,16 +75,11 @@ impl GradientMethodKind {
 /// model "finite differences".
 ///
 /// Per-subject fallbacks are reported by `gradient_route_summary` (banner) and
-/// `fd_fallback_warning`: **TV-cov + LTBS** on a closed-form model (the event-driven inner
-/// walk declines LTBS, so every such subject runs FD), and out-of-scope ODE subjects (oral
-/// infusion into a built-in absorption compartment, a rate-defined infusion under `F ≠ 1`).
-/// Steady-state and modeled-duration doses are **analytic** on the ODE event-driven walk, not
-/// FD (#914 / #530). A model with a non-Gaussian endpoint reports analytic when every
-/// endpoint has an exact η-channel (`analytic_inner_grad_supported_model`, #2482) and FD otherwise
-/// (#1861); a subject whose record that channel still declines — an ODE hazard beside a
-/// steady-state dose — is the FD-fallback warning's to report.
+/// `fd_fallback_warning`. Every model the parser accepts is in the plan recorders' scope
+/// (#2786), so a subject on finite differences is either the user's `gradient = fd` or a
+/// recorder defect, which `W_PLAN_FD_FALLBACK` names.
 pub fn gradient_method_inner(_build: &BuildInfo, model: &CompiledModel) -> GradientMethodKind {
-    if crate::estimation::inner_optimizer::inner_reports_analytic_model(model) {
+    if crate::estimation::inner_settings::inner_reports_analytic_model(model) {
         GradientMethodKind::Analytic
     } else {
         GradientMethodKind::FiniteDifferences
@@ -88,9 +94,10 @@ pub fn gradient_method_inner(_build: &BuildInfo, model: &CompiledModel) -> Gradi
 /// force FD — mirroring the live dispatch in `outer_optimizer` (PR #381 review
 /// #4), so the report tracks the headline feature instead of always reading
 /// "finite differences". Otherwise:
-/// - NLopt-based: NLopt uses its own internal FD.
+/// - `gradient = fd`: finite differences.
 /// - BOBYQA: derivative-free — no outer gradient at all.
-/// - GN/GnHybrid: BHHH outer approximation — always FD.
+/// - GN/GnHybrid: the BHHH outer approximation over exact per-subject scores, on the same
+///   scope and override as the FOCE family.
 /// - SAEM/IMP/Bayes: no outer gradient step.
 ///
 /// (A per-fit `reconverge_gradient_interval` override can still force FD; this
@@ -103,7 +110,7 @@ pub fn gradient_method_inner(_build: &BuildInfo, model: &CompiledModel) -> Gradi
 /// the analytic outer gradient", not "did it":
 ///
 /// - A subject the adjoint declines at runtime is salvaged onto a per-subject gradient —
-///   held-EBE in `population_gradient_sens_mixed` (#1529), reconverged FD in `_iov_mixed` —
+///   the adjoint at its EBE re-solved at the trial point, else reconverged FD (#3004) —
 ///   while this keeps reporting `Analytic` — correctly, for the model.
 /// - A `reconverge_gradient_interval` override forces the reconverged-FD gradient without
 ///   changing this report, as the paragraph above already notes.
@@ -114,10 +121,7 @@ pub fn gradient_method_inner(_build: &BuildInfo, model: &CompiledModel) -> Gradi
 /// this label (#1154) — the same division of labour [`gradient_method_inner`] has with
 /// `inner_optimizer::fd_fallback_warning`.
 pub fn gradient_method_outer(
-    _build: &BuildInfo,
-    method: EstimationMethod,
-    optimizer: Optimizer,
-    model: &CompiledModel,
+    _build: &BuildInfo, method: EstimationMethod, optimizer: Optimizer, model: &CompiledModel,
 ) -> GradientMethodKind {
     match method {
         EstimationMethod::Saem
@@ -126,36 +130,46 @@ pub fn gradient_method_outer(
         | EstimationMethod::Bayes => GradientMethodKind::NotApplicable,
         // VI's gradient route is per-subject and reported on `FitResult::vi`
         // (`n_fd_subjects`), not as a single population-wide classification: the
-        // analytic `Dual2` η-gradient serves most subjects while any it declines
+        // analytic plan η-gradient serves most subjects while any it declines
         // fall back to finite differences individually.
         EstimationMethod::Vi => GradientMethodKind::NotApplicable,
         // AGQ always differentiates the quadrature marginal itself — the posterior-weighted
         // score over the nodes plus the grid-response term, neither of which re-solves the
-        // inner loop. What varies is only the θ/σ score: analytic from the `Dual2` provider
-        // where it reaches, finite-differenced at fixed η otherwise (TTE, categorical, ODE,
-        // M3, LTBS…). Report that distinction, not a scope gate — there isn't one.
+        // inner loop. What varies is only the θ/σ score: analytic from the plan provider
+        // where it reaches, finite-differenced at fixed η where the adjoint declines a subject
+        // (a model no recorder serves, a plan failure at a point). Report that distinction, not a scope gate — there isn't one.
         // Laplace is AGQ at one node — same objective, same gradient, so same report.
         EstimationMethod::Laplace => {
-            if crate::estimation::agq::analytic_score_supported_model(model) {
+            let analytic = crate::estimation::gauss_hermite::analytic_score_supported_model(model);
+            let (resolved, _) = crate::estimation::outer_policy::resolve_outer_optimizer(
+                crate::api::stage_optimizer_request(method, optimizer),
+                model,
+                model.mixture.is_some(),
+                analytic,
+            );
+            if resolved == Optimizer::Bobyqa {
+                GradientMethodKind::NotApplicable
+            } else if analytic {
                 GradientMethodKind::Analytic
             } else {
                 GradientMethodKind::FiniteDifferences
             }
         }
+        // Gauss-Newton takes each subject's θ block from the exact fixed-η contractions
+        // (`fixed_eta_theta_contractions`) and its ω/σ block in closed form, on the same scope
+        // and the same `gradient = fd` override as the FOCE family.
         EstimationMethod::FoceGn | EstimationMethod::FoceGnHybrid => {
-            GradientMethodKind::FiniteDifferences
+            if crate::sens::provider::analytic_outer_gradient_available(model) {
+                GradientMethodKind::Analytic
+            } else {
+                GradientMethodKind::FiniteDifferences
+            }
         }
         EstimationMethod::Foce | EstimationMethod::FoceI => {
-            // A FOCE / FOCEI stage scores under the flag its method implies
-            // (`crate::types::interaction_for`: FOCEI on, FOCE off, whatever the
-            // caller's `FitOptions::interaction` says), so `method` alone fixes it
-            // here; this function does not receive the options.
-            let interaction = crate::types::interaction_for(method, false);
             // Resolved by the outer loop's own dispatch rule (#1540), so a mixture
-            // model's `auto` → BOBYQA downgrade reports "no outer gradient" here too.
-            let analytic =
-                crate::sens::provider::analytic_outer_gradient_for_interaction(model, interaction);
-            let (resolved, _) = crate::estimation::outer_optimizer::resolve_outer_optimizer(
+            // model's replaced / resolved optimizer is the one reported here too.
+            let analytic = crate::sens::provider::analytic_outer_gradient_available(model);
+            let (resolved, _) = crate::estimation::outer_policy::resolve_outer_optimizer(
                 optimizer,
                 model,
                 model.mixture.is_some(),
@@ -217,10 +231,7 @@ mod tests {
     #[test]
     fn inner_analytical_auto_returns_analytic() {
         let m = test_helpers::parsed_analytical_model(GradientMethod::Auto);
-        assert_eq!(
-            gradient_method_inner(&ci_build(), &m),
-            GradientMethodKind::Analytic
-        );
+        assert_eq!(gradient_method_inner(&ci_build(), &m), GradientMethodKind::Analytic);
     }
 
     #[test]
@@ -230,19 +241,13 @@ mod tests {
         // step reconverges its EBEs at the tighter `cov_inner_tol`.
         let mut m = test_helpers::parsed_analytical_model(GradientMethod::Auto);
         m.log_transform = true;
-        assert_eq!(
-            gradient_method_inner(&ci_build(), &m),
-            GradientMethodKind::Analytic
-        );
+        assert_eq!(gradient_method_inner(&ci_build(), &m), GradientMethodKind::Analytic);
     }
 
     #[test]
     fn inner_user_forces_fd_returns_fd() {
         let m = test_helpers::analytical_model(GradientMethod::Fd);
-        assert_eq!(
-            gradient_method_inner(&ad_build(), &m),
-            GradientMethodKind::FiniteDifferences
-        );
+        assert_eq!(gradient_method_inner(&ad_build(), &m), GradientMethodKind::FiniteDifferences);
     }
 
     #[test]
@@ -300,13 +305,23 @@ mod tests {
         );
     }
 
+    /// Gauss-Newton's per-subject θ block is exact wherever the FOCE family's is, and both
+    /// follow `gradient = fd`. Mutation: GN reported `FiniteDifferences` unconditionally (the
+    /// old label) -> the first assertion fails; GN ignoring the override -> the second.
     #[test]
-    fn outer_gn_always_fd() {
-        let m = test_helpers::analytical_model(GradientMethod::Auto);
-        assert_eq!(
-            gradient_method_outer(&ad_build(), EstimationMethod::FoceGn, Optimizer::Bobyqa, &m),
-            GradientMethodKind::FiniteDifferences
-        );
+    fn outer_gn_is_analytic_unless_fd_is_forced() {
+        for method in [EstimationMethod::FoceGn, EstimationMethod::FoceGnHybrid] {
+            let m = test_helpers::parsed_analytical_model(GradientMethod::Auto);
+            assert_eq!(
+                gradient_method_outer(&ad_build(), method, Optimizer::Bobyqa, &m),
+                GradientMethodKind::Analytic
+            );
+            let fd = test_helpers::parsed_analytical_model(GradientMethod::Fd);
+            assert_eq!(
+                gradient_method_outer(&ad_build(), method, Optimizer::Bobyqa, &fd),
+                GradientMethodKind::FiniteDifferences
+            );
+        }
     }
 
     /// #486 σ-magnitude FOCE port: a custom / time-varying residual-magnitude model
@@ -333,34 +348,26 @@ mod tests {
         );
         // A user-forced concrete gradient optimizer under FOCE also reports Analytic.
         assert_eq!(
-            gradient_method_outer(
-                &ad_build(),
-                EstimationMethod::Foce,
-                Optimizer::NloptLbfgs,
-                &m
-            ),
+            gradient_method_outer(&ad_build(), EstimationMethod::Foce, Optimizer::NloptLbfgs, &m),
             GradientMethodKind::Analytic,
             "FOCE + magnitude with a forced gradient optimizer reports the analytic method"
         );
     }
 
-    /// A mixture model left on `auto` runs derivative-free BOBYQA
-    /// (`resolve_outer_optimizer`'s mixture arm), so it has no outer gradient to
-    /// report (#1540). The non-mixture twin — same structural model, in analytic
-    /// scope — must still report `Analytic` under `auto`, or the pair does not
-    /// straddle the gate. An explicit NLopt gradient optimizer is honoured under a
-    /// mixture; an explicit built-in BFGS is replaced by BOBYQA.
+    /// A mixture model left on `auto` runs NLopt L-BFGS on the exact mixture gradient
+    /// (`resolve_outer_optimizer`'s mixture arm, #3025; BOBYQA before), so it reports
+    /// the analytic outer gradient like its non-mixture twin. An explicit NLopt
+    /// gradient optimizer is honoured, an explicit built-in BFGS is replaced by NLopt
+    /// L-BFGS (analytic), and an explicit `bobyqa` is the one derivative-free choice.
     ///
-    /// Mutation that must redden this: resolving through `Optimizer::resolve_auto`
-    /// again (the pre-#1540 code), which reports the mixture `auto` arm `Analytic`.
+    /// Mutation that must redden this: resolving a mixture's `auto` / built-in BFGS to
+    /// BOBYQA again (the pre-#3025 rule), which reports `N/A` here.
     #[test]
-    fn outer_mixture_auto_reports_no_outer_gradient() {
+    fn outer_mixture_auto_reports_the_analytic_outer_gradient() {
         let params = "[parameters]\n  theta TVCL(1.0, 0.001, 100.0)\n  theta TVV(10.0, 0.1, 1000.0)\n  theta MIXL(0.0, -10.0, 10.0)\n  omega ETA_CL ~ 0.1\n  sigma EPS ~ 0.01\n";
         let body = "[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n[structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ proportional(EPS)\n";
         let parse = |s: &str| crate::parser::model_parser::parse_model_string(s).expect("parse");
-        let mix = parse(&format!(
-            "{params}[mixture]\n  nsub = 2\n  logit(1) = MIXL\n{body}"
-        ));
+        let mix = parse(&format!("{params}[mixture]\n  nsub = 2\n  logit(1) = MIXL\n{body}"));
         let plain = parse(&format!("{params}{body}"));
         assert!(mix.mixture.is_some() && plain.mixture.is_none());
         let outer = |opt, m: &CompiledModel| {
@@ -373,8 +380,13 @@ mod tests {
         );
         assert_eq!(
             outer(Optimizer::Auto, &mix),
+            GradientMethodKind::Analytic,
+            "mixture + `auto` runs L-BFGS on the exact mixture gradient"
+        );
+        assert_eq!(
+            outer(Optimizer::Bobyqa, &mix),
             GradientMethodKind::NotApplicable,
-            "mixture + `auto` runs BOBYQA: no outer gradient"
+            "an explicit bobyqa is honoured under a mixture: no outer gradient"
         );
         assert_eq!(
             outer(Optimizer::NloptLbfgs, &mix),
@@ -383,8 +395,8 @@ mod tests {
         );
         assert_eq!(
             outer(Optimizer::Bfgs, &mix),
-            GradientMethodKind::NotApplicable,
-            "an explicit built-in BFGS is replaced by BOBYQA under a mixture"
+            GradientMethodKind::Analytic,
+            "an explicit built-in BFGS is replaced by NLopt L-BFGS under a mixture"
         );
     }
 }

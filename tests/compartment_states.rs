@@ -6,7 +6,7 @@
 use ferx_core::parser::model_parser::parse_model_string;
 use ferx_core::read_nonmem_csv;
 use ferx_core::types::{DoseEvent, Population};
-use ferx_core::{fit, FitOptions};
+use ferx_core::{fit, FitOptions, FitResult};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -72,11 +72,7 @@ fn analytical_1cpt_iv_compartments_equals_ipred() {
             .iter()
             .find(|(n, _)| n == "C_central")
             .expect("C_central column must exist");
-        assert_eq!(
-            c_central.1.len(),
-            sr.ipred.len(),
-            "C_central must have same length as IPRED"
-        );
+        assert_eq!(c_central.1.len(), sr.ipred.len(), "C_central must have same length as IPRED");
         for (j, (&cmpt, &ip)) in c_central.1.iter().zip(sr.ipred.iter()).enumerate() {
             assert!(
                 (cmpt - ip).abs() < 1e-10,
@@ -247,27 +243,15 @@ fn analytical_1cpt_oral_depot_and_central() {
     let result = fit(&model, &pop, &model.default_params, &opts).expect("fit must not error");
 
     for sr in &result.subjects {
-        let depot_col = sr
-            .extra_columns
-            .iter()
-            .find(|(n, _)| n == "A_depot")
-            .expect("A_depot must exist");
-        let central_col = sr
-            .extra_columns
-            .iter()
-            .find(|(n, _)| n == "C_central")
-            .expect("C_central must exist");
+        let depot_col =
+            sr.extra_columns.iter().find(|(n, _)| n == "A_depot").expect("A_depot must exist");
+        let central_col =
+            sr.extra_columns.iter().find(|(n, _)| n == "C_central").expect("C_central must exist");
         for (j, &d) in depot_col.1.iter().enumerate() {
-            assert!(
-                d >= 0.0,
-                "depot amount at obs {j} must be non-negative, got {d}"
-            );
+            assert!(d >= 0.0, "depot amount at obs {j} must be non-negative, got {d}");
         }
         for (j, (&c, &ip)) in central_col.1.iter().zip(sr.ipred.iter()).enumerate() {
-            assert!(
-                (c - ip).abs() < 1e-10,
-                "C_central at obs {j}: {c:.6} != ipred {ip:.6}"
-            );
+            assert!((c - ip).abs() < 1e-10, "C_central at obs {j}: {c:.6} != ipred {ip:.6}");
         }
     }
 }
@@ -300,31 +284,16 @@ fn parse_integral_compartment_subscript_sets_uses_compartments() {
     let result = parse_model_string(MODEL).expect("model must parse");
     let derived = &result.derived_exprs;
 
-    let auc_c0 = derived
-        .iter()
-        .find(|s| s.name == "AUC_C0")
-        .expect("AUC_C0 must be present");
-    if let ferx_core::types::DerivedKind::Integral {
-        uses_compartments, ..
-    } = &auc_c0.kind
-    {
+    let auc_c0 = derived.iter().find(|s| s.name == "AUC_C0").expect("AUC_C0 must be present");
+    if let ferx_core::types::DerivedKind::Integral { uses_compartments, .. } = &auc_c0.kind {
         assert!(uses_compartments, "AUC_C0 must have uses_compartments=true");
     } else {
         panic!("AUC_C0 must be Integral kind");
     }
 
-    let auc_ip = derived
-        .iter()
-        .find(|s| s.name == "AUC_IP")
-        .expect("AUC_IP must be present");
-    if let ferx_core::types::DerivedKind::Integral {
-        uses_compartments, ..
-    } = &auc_ip.kind
-    {
-        assert!(
-            !uses_compartments,
-            "AUC_IP must have uses_compartments=false"
-        );
+    let auc_ip = derived.iter().find(|s| s.name == "AUC_IP").expect("AUC_IP must be present");
+    if let ferx_core::types::DerivedKind::Integral { uses_compartments, .. } = &auc_ip.kind {
+        assert!(!uses_compartments, "AUC_IP must have uses_compartments=false");
     } else {
         panic!("AUC_IP must be Integral kind");
     }
@@ -400,22 +369,15 @@ fn ode_2cpt_effect_compartment_derived() {
     let result = fit(&model, &pop, &model.default_params, &opts).expect("fit must not error");
 
     for sr in &result.subjects {
-        let ce_col = sr
-            .extra_columns
-            .iter()
-            .find(|(n, _)| n == "Ce")
-            .expect("Ce column must exist");
+        let ce_col =
+            sr.extra_columns.iter().find(|(n, _)| n == "Ce").expect("Ce column must exist");
         let ce_named_col = sr
             .extra_columns
             .iter()
             .find(|(n, _)| n == "Ce_named")
             .expect("Ce_named column must exist");
 
-        assert_eq!(
-            ce_col.1.len(),
-            sr.ipred.len(),
-            "Ce must have same length as IPRED"
-        );
+        assert_eq!(ce_col.1.len(), sr.ipred.len(), "Ce must have same length as IPRED");
 
         for (j, (&by_idx, &by_name)) in ce_col.1.iter().zip(ce_named_col.1.iter()).enumerate() {
             assert!(
@@ -457,10 +419,7 @@ fn ode_integral_over_compartment() {
     // Parse-time check: both integrands reference a compartment state, so
     // uses_compartments must be true for each.
     for spec in &model.derived_exprs {
-        if let ferx_core::types::DerivedKind::Integral {
-            uses_compartments, ..
-        } = &spec.kind
-        {
+        if let ferx_core::types::DerivedKind::Integral { uses_compartments, .. } = &spec.kind {
             assert!(
                 uses_compartments,
                 "{} integral must have uses_compartments=true (references ODE state)",
@@ -475,11 +434,8 @@ fn ode_integral_over_compartment() {
     let result = fit(&model, &pop, &model.default_params, &opts).expect("fit must not error");
 
     for sr in &result.subjects {
-        let auc_col = sr
-            .extra_columns
-            .iter()
-            .find(|(n, _)| n == "AUC_Ce")
-            .expect("AUC_Ce column must exist");
+        let auc_col =
+            sr.extra_columns.iter().find(|(n, _)| n == "AUC_Ce").expect("AUC_Ce column must exist");
         let auc_named_col = sr
             .extra_columns
             .iter()
@@ -598,11 +554,7 @@ fn analytical_2cpt_oral_peripheral_states() {
         let periph_n = col!("periph_named");
 
         for (j, &d) in depot.iter().enumerate() {
-            assert!(
-                d >= 0.0,
-                "subject {}: depot at obs {j} must be >= 0, got {d}",
-                sr.id
-            );
+            assert!(d >= 0.0, "subject {}: depot at obs {j} must be >= 0, got {d}", sr.id);
         }
         for (j, (&c, &ip)) in central.iter().zip(sr.ipred.iter()).enumerate() {
             assert!(
@@ -612,11 +564,7 @@ fn analytical_2cpt_oral_peripheral_states() {
             );
         }
         for (j, &p) in periph.iter().enumerate() {
-            assert!(
-                p >= 0.0,
-                "subject {}: peripheral at obs {j} must be >= 0, got {p}",
-                sr.id
-            );
+            assert!(p >= 0.0, "subject {}: peripheral at obs {j} must be >= 0, got {p}", sr.id);
         }
         // Named access must equal subscript access.
         for (j, (&d0, &dn)) in depot.iter().zip(depot_n.iter()).enumerate() {
@@ -718,18 +666,10 @@ fn analytical_3cpt_iv_peripheral_states() {
             );
         }
         for (j, &p) in periph1.iter().enumerate() {
-            assert!(
-                p >= 0.0,
-                "subject {}: peripheral1 at obs {j} must be >= 0, got {p}",
-                sr.id
-            );
+            assert!(p >= 0.0, "subject {}: peripheral1 at obs {j} must be >= 0, got {p}", sr.id);
         }
         for (j, &p) in periph2.iter().enumerate() {
-            assert!(
-                p >= 0.0,
-                "subject {}: peripheral2 at obs {j} must be >= 0, got {p}",
-                sr.id
-            );
+            assert!(p >= 0.0, "subject {}: peripheral2 at obs {j} must be >= 0, got {p}", sr.id);
         }
         // Named access must equal subscript access.
         for (j, (&c0, &cn)) in central.iter().zip(cent_n.iter()).enumerate() {
@@ -830,11 +770,7 @@ fn analytical_3cpt_oral_peripheral_states() {
         let p2_n = col!("p2_n");
 
         for (j, &d) in depot.iter().enumerate() {
-            assert!(
-                d >= 0.0,
-                "subject {}: depot at obs {j} must be >= 0, got {d}",
-                sr.id
-            );
+            assert!(d >= 0.0, "subject {}: depot at obs {j} must be >= 0, got {d}", sr.id);
         }
         for (j, (&c, &ip)) in central.iter().zip(sr.ipred.iter()).enumerate() {
             assert!(
@@ -844,18 +780,10 @@ fn analytical_3cpt_oral_peripheral_states() {
             );
         }
         for (j, &p) in periph1.iter().enumerate() {
-            assert!(
-                p >= 0.0,
-                "subject {}: peripheral1 at obs {j} must be >= 0, got {p}",
-                sr.id
-            );
+            assert!(p >= 0.0, "subject {}: peripheral1 at obs {j} must be >= 0, got {p}", sr.id);
         }
         for (j, &p) in periph2.iter().enumerate() {
-            assert!(
-                p >= 0.0,
-                "subject {}: peripheral2 at obs {j} must be >= 0, got {p}",
-                sr.id
-            );
+            assert!(p >= 0.0, "subject {}: peripheral2 at obs {j} must be >= 0, got {p}", sr.id);
         }
         // Named access must equal subscript access.
         for (j, (&d0, &dn)) in depot.iter().zip(depot_n.iter()).enumerate() {
@@ -1091,10 +1019,7 @@ const TWO_CPT_IV_ODE_EFFECT_MODEL: &str = "
 ";
 
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn auc_ce_2cpt_iv_effect_convergence_and_analytical_ref() {
     let model = parse_model_string(TWO_CPT_IV_ODE_EFFECT_MODEL).expect("model must parse");
     let population = read_nonmem_csv(Path::new("data/two_cpt_iv.csv"), None, None)
@@ -1106,11 +1031,7 @@ fn auc_ce_2cpt_iv_effect_convergence_and_analytical_ref() {
     let result =
         fit(&model, &population, &model.default_params, &opts).expect("fit must not error");
 
-    assert!(
-        result.ofv.is_finite(),
-        "OFV must be finite, got {}",
-        result.ofv
-    );
+    assert!(result.ofv.is_finite(), "OFV must be finite, got {}", result.ofv);
 
     let mut auc_ce_vec: Vec<f64> = Vec::new();
     let mut auc_central_vec: Vec<f64> = Vec::new();
@@ -1304,11 +1225,7 @@ fn ode_integral_over_compartment_with_evid3_reset() {
 
         let n_obs = sr.ipred.len();
         assert_eq!(auc_pre_vals.len(), n_obs, "AUC_pre must have n_obs values");
-        assert_eq!(
-            auc_post_vals.len(),
-            n_obs,
-            "AUC_post must have n_obs values"
-        );
+        assert_eq!(auc_post_vals.len(), n_obs, "AUC_post must have n_obs values");
         assert_eq!(c_cmt0_vals.len(), n_obs, "C_cmt0 must have n_obs values");
 
         // ── Session 0: observations at t ≤ 12 (indices 0..=3 in obs_times) ──
@@ -1318,11 +1235,8 @@ fn ode_integral_over_compartment_with_evid3_reset() {
         // At initial theta (CL=2, V=10) the expected trapezoidal AUC_pre ≈ 452
         // (see module-level comment). We allow a wide range to accommodate any
         // parameter movement over 2 outer iterations.
-        let auc_pre_finite: Vec<f64> = auc_pre_vals
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .collect();
+        let auc_pre_finite: Vec<f64> =
+            auc_pre_vals.iter().copied().filter(|v| v.is_finite()).collect();
         assert!(
             !auc_pre_finite.is_empty(),
             "subject {}: at least one finite AUC_pre expected (session 0 observations)",
@@ -1344,11 +1258,8 @@ fn ode_integral_over_compartment_with_evid3_reset() {
         // Key regression assertion: after an EVID=3 reset at t=12 the ODE
         // state is zeroed, so the integral over [12,24] must be ≈0.
         // Without fdbbc95 the integral returns ≈41 mg·h (reset ignored).
-        let auc_post_finite: Vec<f64> = auc_post_vals
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .collect();
+        let auc_post_finite: Vec<f64> =
+            auc_post_vals.iter().copied().filter(|v| v.is_finite()).collect();
         assert!(
             !auc_post_finite.is_empty(),
             "subject {}: at least one finite AUC_post expected (session 1 observations)",
@@ -1482,11 +1393,8 @@ fn ode_integral_over_compartment_with_evid4_reset() {
         let auc_post_vals = col!("AUC_post");
 
         // ── Session 0 (t ≤ 12) — AUC_pre is finite ───────────────────────
-        let auc_pre_finite: Vec<f64> = auc_pre_vals
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .collect();
+        let auc_pre_finite: Vec<f64> =
+            auc_pre_vals.iter().copied().filter(|v| v.is_finite()).collect();
         assert!(
             !auc_pre_finite.is_empty(),
             "subject {}: at least one finite AUC_pre expected",
@@ -1502,11 +1410,8 @@ fn ode_integral_over_compartment_with_evid4_reset() {
         }
 
         // ── Session 1 (t > 12) — AUC_post must be > 0 (new 50 mg dose) ──
-        let auc_post_finite: Vec<f64> = auc_post_vals
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .collect();
+        let auc_post_finite: Vec<f64> =
+            auc_post_vals.iter().copied().filter(|v| v.is_finite()).collect();
         assert!(
             !auc_post_finite.is_empty(),
             "subject {}: at least one finite AUC_post expected (EVID=4 re-dose should \
@@ -1576,16 +1481,9 @@ fn out_of_range_compartment_index_returns_nan() {
     let result = fit(&model, &pop, &model.default_params, &opts).expect("fit must not error");
 
     for sr in &result.subjects {
-        let c_valid = sr
-            .extra_columns
-            .iter()
-            .find(|(n, _)| n == "C_valid")
-            .expect("C_valid must exist");
-        let c_oor = sr
-            .extra_columns
-            .iter()
-            .find(|(n, _)| n == "C_oor")
-            .expect("C_oor must exist");
+        let c_valid =
+            sr.extra_columns.iter().find(|(n, _)| n == "C_valid").expect("C_valid must exist");
+        let c_oor = sr.extra_columns.iter().find(|(n, _)| n == "C_oor").expect("C_oor must exist");
 
         // C_valid should equal IPRED (not NaN)
         for &v in &c_valid.1 {
@@ -1613,19 +1511,7 @@ fn out_of_range_compartment_index_returns_nan() {
 // returning wrong superposition values instead of NaN.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Regression: analytical model + EVID=3 reset + `integral(compartments[0])`.
-///
-/// Before the fix the grid-integral path called `analytical_state_at_times`
-/// on the reset subject, which does plain superposition and returns ≈41 mg·h
-/// for the post-reset window [12, 24] — identical to the pre-fdbbc95 ODE bug.
-///
-/// After the fix, the analytical branch returns empty states for reset subjects,
-/// so the integral evaluates to NaN (< 2 grid-points inside the session window).
-///
-/// Also verifies that `W_DERIVED_CMT_RESET_ANALYTICAL` is emitted.
-#[test]
-fn analytical_integral_over_compartment_with_evid3_reset_returns_nan() {
-    const MODEL: &str = "
+const RESET_DERIVED_MODEL: &str = "
 [parameters]
   theta CL(2.0, 0.01, 50.0)
   theta V(10.0, 0.1, 500.0)
@@ -1652,30 +1538,43 @@ fn analytical_integral_over_compartment_with_evid3_reset_returns_nan() {
   maxiter  = 2
   gradient = fd
 ";
-    let model = parse_model_string(MODEL).expect("model must parse");
-    // Reuse the same EVID=3 population as the ODE regression test
-    let pop = {
-        let obs_times = vec![1.0, 4.0, 8.0, 12.0, 16.0, 20.0, 24.0];
-        let n = obs_times.len();
-        Population {
-            covariate_names: vec![],
-            dv_column: "DV".into(),
-            input_columns: vec![],
-            exclusions: None,
-            warnings: vec![],
-            subjects: vec![{
-                let mut s = common::subject(
-                    "1",
-                    vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
-                    obs_times,
-                    vec![8.2, 4.5, 2.0, 0.9, 0.05, 0.05, 0.05],
-                    vec![1; n],
-                );
-                s.reset_times = vec![12.0];
-                s
-            }],
-        }
-    };
+
+/// One `one_cpt_iv` subject dosed at `t = 0`, with EVID=3 resets at `reset_times`.
+fn reset_derived_population(reset_times: Vec<f64>) -> Population {
+    let obs_times = vec![1.0, 4.0, 8.0, 12.0, 16.0, 20.0, 24.0];
+    let n = obs_times.len();
+    let mut s = common::subject(
+        "1",
+        vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+        obs_times,
+        vec![8.2, 4.5, 2.0, 0.9, 0.05, 0.05, 0.05],
+        vec![1; n],
+    );
+    s.reset_times = reset_times;
+    Population {
+        covariate_names: vec![],
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+        subjects: vec![s],
+    }
+}
+
+/// Regression: analytical model + EVID=3 reset + `integral(compartments[0])`.
+///
+/// Before the fix the grid-integral path called `analytical_state_at_times`
+/// on the reset subject, which does plain superposition and returns ≈41 mg·h
+/// for the post-reset window [12, 24] — identical to the pre-fdbbc95 ODE bug.
+///
+/// After the fix, the analytical branch returns empty states for reset subjects,
+/// so the integral evaluates to NaN (< 2 grid-points inside the session window).
+///
+/// Also verifies that `W_DERIVED_CMT_RESET_ANALYTICAL` is emitted.
+#[test]
+fn analytical_integral_over_compartment_with_evid3_reset_returns_nan() {
+    let model = parse_model_string(RESET_DERIVED_MODEL).expect("model must parse");
+    let pop = reset_derived_population(vec![12.0]);
     let mut opts = FitOptions::default();
     opts.verbose = false;
 
@@ -1683,10 +1582,7 @@ fn analytical_integral_over_compartment_with_evid3_reset_returns_nan() {
 
     // W_DERIVED_CMT_RESET_ANALYTICAL must be emitted
     assert!(
-        result
-            .warnings
-            .iter()
-            .any(|w| w.contains("W_DERIVED_CMT_RESET_ANALYTICAL")),
+        result.warnings.iter().any(|w| w.contains("W_DERIVED_CMT_RESET_ANALYTICAL")),
         "expected W_DERIVED_CMT_RESET_ANALYTICAL warning; got: {:?}",
         result.warnings
     );
@@ -1732,6 +1628,42 @@ fn analytical_integral_over_compartment_with_evid3_reset_returns_nan() {
                  this returned ≈41 mg·h (reset ignored in analytical superposition)",
                 sr.id
             );
+        }
+    }
+}
+
+/// #3094: a reset on the subject's first record (the common NONMEM layout, every first dose
+/// written `EVID=4`) re-seeds the state the solve starts from, so it applies nothing:
+/// superposition serves the states, the `[derived]` compartment columns are finite and equal
+/// the same subject's with no reset, and `W_DERIVED_CMT_RESET_ANALYTICAL` is absent. The
+/// reset at `t = 12` above is the straddle: it still blanks the columns and warns.
+#[test]
+fn analytical_derived_compartments_ignore_a_first_record_reset() {
+    let model = parse_model_string(RESET_DERIVED_MODEL).expect("model must parse");
+    let mut opts = FitOptions::default();
+    opts.verbose = false;
+    let run = |reset_times: Vec<f64>| {
+        fit(&model, &reset_derived_population(reset_times), &model.default_params, &opts)
+            .expect("fit must not error")
+    };
+    let (first, none) = (run(vec![0.0]), run(vec![]));
+    assert!(
+        !first.warnings.iter().any(|w| w.contains("W_DERIVED_CMT_RESET_ANALYTICAL")),
+        "a first-record reset warned: {:?}",
+        first.warnings
+    );
+    for name in ["AUC_pre", "AUC_post", "C_cmt0"] {
+        let col = |r: &FitResult| -> Vec<f64> {
+            let sr = &r.subjects[0];
+            sr.extra_columns.iter().find(|(n, _)| n == name).expect("column").1.clone()
+        };
+        let (got, want) = (col(&first), col(&none));
+        assert_eq!(got.len(), want.len(), "{name}");
+        for (j, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            assert!(g.is_finite() && w.is_finite(), "{name}[{j}]: {g} vs {w}");
+            // The reset still routes IPRED through the event walk, so the fits agree to
+            // rounding, not bits.
+            assert!((g - w).abs() <= 1e-6 * w.abs().max(1.0), "{name}[{j}]: {g} vs {w}");
         }
     }
 }
@@ -1824,10 +1756,7 @@ fn analytical_tv_covariate_with_compartments_derived_emits_warning() {
 
     // Warning must be emitted.
     assert!(
-        result
-            .warnings
-            .iter()
-            .any(|w| w.contains("W_DERIVED_CMT_TV_ANALYTICAL")),
+        result.warnings.iter().any(|w| w.contains("W_DERIVED_CMT_TV_ANALYTICAL")),
         "expected W_DERIVED_CMT_TV_ANALYTICAL warning; got: {:?}",
         result.warnings
     );
@@ -1896,10 +1825,7 @@ fn ode_tv_covariate_with_compartments_derived_emits_warning() {
 
     // Warning must be emitted.
     assert!(
-        result
-            .warnings
-            .iter()
-            .any(|w| w.contains("W_DERIVED_CMT_TV_ODE")),
+        result.warnings.iter().any(|w| w.contains("W_DERIVED_CMT_TV_ODE")),
         "expected W_DERIVED_CMT_TV_ODE warning; got: {:?}",
         result.warnings
     );
@@ -1976,10 +1902,7 @@ fn analytical_tv_covariate_integral_of_compartment_is_nan() {
     let result = fit(&model, &pop, &model.default_params, &opts).expect("fit must not error");
 
     assert!(
-        result
-            .warnings
-            .iter()
-            .any(|w| w.contains("W_DERIVED_CMT_TV_ANALYTICAL")),
+        result.warnings.iter().any(|w| w.contains("W_DERIVED_CMT_TV_ANALYTICAL")),
         "expected W_DERIVED_CMT_TV_ANALYTICAL; got: {:?}",
         result.warnings
     );
@@ -2084,10 +2007,7 @@ fn analytical_oral_depot_infusion_integral_of_compartment_is_nan() {
     let result = fit(&model, &pop, &model.default_params, &opts).expect("fit must not error");
 
     assert!(
-        result
-            .warnings
-            .iter()
-            .any(|w| w.contains("W_DERIVED_CMT_ORAL_DEPOT_INFUSION_ANALYTICAL")),
+        result.warnings.iter().any(|w| w.contains("W_DERIVED_CMT_ORAL_DEPOT_INFUSION_ANALYTICAL")),
         "expected W_DERIVED_CMT_ORAL_DEPOT_INFUSION_ANALYTICAL; got: {:?}",
         result.warnings
     );
@@ -2218,10 +2138,7 @@ fn iov_analytical_integral_of_compartment_is_nan() {
 
     // W_DERIVED_CMT_IOV_UNSUPPORTED must be emitted when kappas are present.
     assert!(
-        result
-            .warnings
-            .iter()
-            .any(|w| w.contains("W_DERIVED_CMT_IOV_UNSUPPORTED")),
+        result.warnings.iter().any(|w| w.contains("W_DERIVED_CMT_IOV_UNSUPPORTED")),
         "expected W_DERIVED_CMT_IOV_UNSUPPORTED warning; got: {:?}",
         result.warnings
     );
@@ -2368,11 +2285,7 @@ fn ode_with_scaling_ipred_is_correctly_scaled() {
             .1
             .as_slice();
 
-        assert_eq!(
-            cmt0_col.len(),
-            sr.ipred.len(),
-            "cmt0 and ipred must have the same length"
-        );
+        assert_eq!(cmt0_col.len(), sr.ipred.len(), "cmt0 and ipred must have the same length");
 
         for (j, (&raw, &ip)) in cmt0_col.iter().zip(sr.ipred.iter()).enumerate() {
             assert!(
@@ -2498,4 +2411,245 @@ fn derived_integral_on_a_model_time_ode_rhs_is_finite() {
             sr.id
         );
     }
+}
+
+/// A closed-form transit model, 1-cpt or 2-cpt, with `[derived]` reads of every compartment and
+/// grid integrals of `depot` and `central` over `[0, 8]`.
+fn transit_derived_model(two_cpt: bool) -> String {
+    let (thetas, extra, pk) = if two_cpt {
+        (
+            "  theta TVQ(8.0, 0.1, 100.0)\n  theta TVV2(80.0, 5.0, 900.0)\n",
+            "  Q  = TVQ\n  V2 = TVV2\n",
+            "pk two_cpt_transit(cl=CL, v1=V, q=Q, v2=V2, n=NTR, mtt=MTT)",
+        )
+    } else {
+        ("", "", "pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)")
+    };
+    format!(
+        "
+[parameters]
+  theta TVCL(5.0, 0.1, 100.0)
+  theta TVV(50.0, 5.0, 500.0)
+{thetas}  omega ETA_CL ~ 0.09
+  sigma PROP ~ 0.15 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+{extra}  NTR = 2.4
+  MTT = 1.5
+
+[structural_model]
+  {pk}
+
+[error_model]
+  DV ~ proportional(PROP)
+
+[derived]
+  DEP = depot
+  CEN = central
+  AUC_DEP = integral(depot, from=0, to=8, step=0.1)
+  AUC_CEN = integral(central, from=0, to=8, step=0.1)
+
+[fit_options]
+  method     = focei
+  maxiter    = 0
+  covariance = false
+"
+    )
+}
+
+/// #3179: a closed-form transit subject its ODE twin serves (an `SS=1` dose, an infusion)
+/// gets the twin's states in the closed form's `[depot, central(, peripheral)]` layout —
+/// `depot` the undelivered kernel mass, central and peripheral as concentrations — and they
+/// equal the closed form's own states on a subject it can serve with the same input:
+///
+/// * the `SS=1` dose (`II = 2`, short enough that earlier pulses are still absorbing) against
+///   an explicit train of 201 boluses ending at the same record (the dropped tail is
+///   `e^{−0.1·402}` of the central amount);
+/// * the 2 h infusion against 4000 boluses at the window's midpoints (the midpoint rule's
+///   error is `O(h²)`, `h = 5e-4`).
+///
+/// Realised worst relative gap, over every state of both models (macOS arm64): depot 4.3e-8,
+/// central 2.5e-5, peripheral 8.9e-6 (the twin's integrator tolerance on the `SS=1` run-in);
+/// the bounds 1e-6 and 2e-4 keep ≥ 8× headroom. Dropping the `/ V` (or
+/// `/ V2`) is off by the volume; dropping the `SS=1` train's earlier pulses from `depot`, or
+/// reading an infusion's depot as a bolus's, misses by ≥ 10 %.
+#[test]
+fn twin_served_transit_states_match_the_closed_form() {
+    let obs = [0.0, 0.5, 1.0, 2.0, 3.0, 4.0, 8.0, 11.5];
+    // An interval shorter than the kernel's tail, so earlier pulses are still in the depot.
+    let ii = 2.0;
+    let ss_obs = [0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.9];
+    let t0 = 200.0 * ii;
+    let ss_twin = {
+        let dose = DoseEvent::new(t0, 100.0, 1, 0.0, true, ii);
+        common::subject("ss", vec![dose], ss_obs.map(|t| t0 + t).to_vec(), vec![1.0; 8], vec![2; 8])
+    };
+    let ss_oracle = {
+        let doses = (0..=200).map(|k| DoseEvent::new(k as f64 * ii, 100.0, 1, 0.0, false, 0.0));
+        common::subject(
+            "ss_o",
+            doses.collect(),
+            ss_twin.obs_times.clone(),
+            vec![1.0; 8],
+            vec![2; 8],
+        )
+    };
+    let inf_twin = {
+        let dose = DoseEvent::new(0.0, 100.0, 1, 50.0, false, 0.0);
+        common::subject("inf", vec![dose], obs.to_vec(), vec![1.0; 8], vec![2; 8])
+    };
+    let inf_oracle = {
+        let k = 4000;
+        let h = 2.0 / k as f64;
+        let doses = (0..k)
+            .map(|i| DoseEvent::new((i as f64 + 0.5) * h, 100.0 / k as f64, 1, 0.0, false, 0.0));
+        common::subject("inf_o", doses.collect(), obs.to_vec(), vec![1.0; 8], vec![2; 8])
+    };
+    let mut worst = [0.0_f64; 3];
+    for two_cpt in [false, true] {
+        let model = parse_model_string(&transit_derived_model(two_cpt)).expect("model must parse");
+        let theta = &model.default_params.theta;
+        for (twin, oracle) in [(&ss_twin, &ss_oracle), (&inf_twin, &inf_oracle)] {
+            assert!(model.effective_for(twin).ode_spec.is_some(), "{} is twin-served", twin.id);
+            assert!(model.effective_for(oracle).ode_spec.is_none(), "{} is closed-form", oracle.id);
+            let (ipred, got) =
+                ferx_core::pk::compute_predictions_with_states(&model, twin, theta, &[0.0]);
+            let (_, want) =
+                ferx_core::pk::compute_predictions_with_states(&model, oracle, theta, &[0.0]);
+            assert_eq!(got.len(), obs.len(), "{}: one state row per observation", twin.id);
+            for (j, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    g.len(),
+                    if two_cpt { 3 } else { 2 },
+                    "{}: the closed form's layout",
+                    twin.id
+                );
+                assert_eq!(g.len(), w.len());
+                // central is what IPRED reads.
+                assert!(
+                    (g[1] - ipred[j]).abs() <= 1e-12 * ipred[j],
+                    "{}: {g:?} vs {}",
+                    twin.id,
+                    ipred[j]
+                );
+                for (i, (&a, &b)) in g.iter().zip(w).enumerate() {
+                    assert!(a.is_finite() && b >= 0.0, "{} obs {j} state {i}: {a} vs {b}", twin.id);
+                    // Before the infusion starts both are exactly 0.
+                    let rel = if b == 0.0 { a.abs() } else { (a - b).abs() / b };
+                    assert!(rel.is_finite(), "non-finite gap {rel}");
+                    worst[i] = worst[i].max(rel);
+                    let tol = if i == 0 { 1e-6 } else { 2e-4 };
+                    assert!(
+                        rel < tol,
+                        "{} (two_cpt {two_cpt}) obs {j} state {i}: twin {a} vs closed form {b} \
+                         (rel {rel:e})",
+                        twin.id
+                    );
+                }
+            }
+        }
+    }
+    eprintln!("worst relative gap [depot, central, peripheral]: {worst:?}");
+}
+
+/// #3179: the `[derived]` grid integrals of a twin-served transit subject map the twin's
+/// states as the per-observation reads do — for subjects whose observations take one dense
+/// pass (an `SS=1` dose, an infusion) and for ones on the twin's event-driven walk (a `CL`
+/// that reads `TIME`, which before #3179 read `NaN`). The grid always reads the walk, on each
+/// readout's side. With an observation at every grid point, each grid trapezoid equals the
+/// trapezoid of the per-observation column; `CEN` is the sdtab `IPRED`; nothing is warned.
+/// Realised worst relative gap (macOS arm64): 1.8e-7 where the observations took the dense
+/// pass (two integrations at the default tolerances; bound 2e-6) and 0 where they took the
+/// walk too (a readout at a record time reads the walk's own state there; bound 1e-12). A bolus
+/// recorded at the window's end is outside the integral (its right end is the left limit,
+/// review 2), though the observation there counts it; the 100 it adds is 3 % of the depot AUC.
+/// Dropping the grid side's `/ V` or its `depot` misses by the volume, or by the whole depot
+/// AUC.
+#[test]
+fn twin_served_transit_grid_integrals_agree_with_the_per_obs_reads() {
+    let plain = transit_derived_model(false);
+    let time =
+        plain.replace("CL = TVCL * exp(ETA_CL)", "CL = TVCL * exp(ETA_CL) * (1 + 0.05 * TIME)");
+    let times: Vec<f64> = (0..=80).map(|k| k as f64 * 0.1).collect();
+    let dv: Vec<f64> = times.iter().map(|t| 1.0 + 0.1 * t).collect();
+    let n = times.len();
+    let ss = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0)];
+    let infusion = vec![DoseEvent::new(0.0, 100.0, 1, 50.0, false, 0.0)];
+    // A bolus recorded at the window's right end, `to = 8`, where the grid reads the left limit
+    // (review 2): the observation there counts it, the integral must not.
+    let mut at_end = infusion.clone();
+    at_end.push(DoseEvent::new(8.0, 100.0, 1, 0.0, false, 0.0));
+    let mut worst = [0.0_f64; 2];
+    for (src, regimens, slot) in [
+        (&plain, vec![ss, infusion.clone(), at_end.clone()], 0),
+        (&time, vec![infusion, at_end], 1),
+    ] {
+        let parsed =
+            ferx_core::parser::model_parser::parse_full_model(src).expect("model must parse");
+        let model = parsed.model;
+        let subjects: Vec<_> = regimens
+            .into_iter()
+            .enumerate()
+            .map(|(i, doses)| {
+                common::subject(&i.to_string(), doses, times.clone(), dv.clone(), vec![2; n])
+            })
+            .collect();
+        let dosed_at_end: Vec<bool> =
+            subjects.iter().map(|s| s.doses.iter().any(|d| d.time == 8.0)).collect();
+        for sub in &subjects {
+            assert!(model.effective_for(sub).ode_spec.is_some(), "the twin serves {}", sub.id);
+        }
+        let pop = Population {
+            covariate_names: vec![],
+            dv_column: "DV".into(),
+            input_columns: vec![],
+            exclusions: None,
+            warnings: vec![],
+            subjects,
+        };
+        let mut opts = parsed.fit_options;
+        opts.verbose = false;
+        let result = fit(&model, &pop, &model.default_params, &opts).expect("fit must not error");
+        assert!(
+            !result.warnings.iter().any(|w| w.starts_with("W_DERIVED_CMT")),
+            "{:?}",
+            result.warnings
+        );
+        for (sr, &end_dose) in result.subjects.iter().zip(&dosed_at_end) {
+            let col = |name: &str| {
+                sr.extra_columns.iter().find(|(c, _)| c == name).expect("column").1.clone()
+            };
+            for (c, ip) in col("CEN").iter().zip(&sr.ipred) {
+                assert!((c - ip).abs() <= 1e-12 * ip.abs(), "{}: CEN {c} vs IPRED {ip}", sr.id);
+            }
+            for (read, auc) in [("DEP", "AUC_DEP"), ("CEN", "AUC_CEN")] {
+                let mut r = col(read);
+                assert!(
+                    r.iter().all(|x| x.is_finite()) && r.iter().any(|&x| x > 0.0),
+                    "{}: {read}",
+                    sr.id
+                );
+                if end_dose && read == "DEP" {
+                    // The observation at 8 holds the new dose (F = 1); the grid's left limit
+                    // there does not.
+                    let jump = r[n - 1] - r[n - 2];
+                    assert!(jump > 90.0, "{}: the dose at 8 must be in DEP there: {jump}", sr.id);
+                    r[n - 1] -= 100.0;
+                }
+                let trapz: f64 = r.windows(2).map(|w| 0.05 * (w[0] + w[1])).sum();
+                let grid = col(auc)[0];
+                let rel = (grid - trapz).abs() / trapz;
+                assert!(rel.is_finite(), "non-finite gap {rel}");
+                worst[slot] = worst[slot].max(rel);
+                assert!(
+                    rel < [2e-6, 1e-12][slot],
+                    "{} {auc}: grid {grid} vs per-obs trapezoid {trapz} (rel {rel:e})",
+                    sr.id
+                );
+            }
+        }
+    }
+    eprintln!("worst grid vs per-obs relative gap [dense pass, walk]: {worst:?}");
 }

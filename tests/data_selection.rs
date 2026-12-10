@@ -43,25 +43,17 @@ const MODEL_SRC: &str = r"
 
 #[test]
 fn parser_populates_ignore_exprs() {
-    let src = format!(
-        "{}\n[data_selection]\n  ignore = DV < 1.0\n  ignore = EVID != 0\n",
-        MODEL_SRC
-    );
+    let src =
+        format!("{}\n[data_selection]\n  ignore = DV < 1.0\n  ignore = EVID != 0\n", MODEL_SRC);
     let parsed = parse_full_model(&src).expect("parse ok");
-    assert_eq!(
-        parsed.fit_options.ignore_exprs,
-        vec!["DV < 1.0", "EVID != 0"]
-    );
+    assert_eq!(parsed.fit_options.ignore_exprs, vec!["DV < 1.0", "EVID != 0"]);
     assert!(parsed.fit_options.accept_exprs.is_empty());
 }
 
 #[test]
 fn parser_accepts_c_eq_c_and_bare_shorthand() {
     // NONMEM `IGNORE(C.EQ.C)` spellings must parse at the block level.
-    let src = format!(
-        "{}\n[data_selection]\n  ignore = C == C\n  ignore = C\n",
-        MODEL_SRC
-    );
+    let src = format!("{}\n[data_selection]\n  ignore = C == C\n  ignore = C\n", MODEL_SRC);
     let parsed = parse_full_model(&src).expect("parse ok");
     assert_eq!(parsed.fit_options.ignore_exprs, vec!["C == C", "C"]);
 }
@@ -76,20 +68,15 @@ fn parser_populates_accept_exprs() {
 
 #[test]
 fn parser_populates_ignore_subjects() {
-    let src = format!(
-        "{}\n[data_selection]\n  ignore_subjects = [1, 3]\n",
-        MODEL_SRC
-    );
+    let src = format!("{}\n[data_selection]\n  ignore_subjects = [1, 3]\n", MODEL_SRC);
     let parsed = parse_full_model(&src).expect("parse ok");
     assert_eq!(parsed.fit_options.ignore_subjects, vec!["1", "3"]);
 }
 
 #[test]
 fn parser_deduplicates_identical_exprs() {
-    let src = format!(
-        "{}\n[data_selection]\n  ignore = DV < 1.0\n  ignore = DV < 1.0\n",
-        MODEL_SRC
-    );
+    let src =
+        format!("{}\n[data_selection]\n  ignore = DV < 1.0\n  ignore = DV < 1.0\n", MODEL_SRC);
     let parsed = parse_full_model(&src).expect("parse ok");
     // Second identical line must be silently deduplicated.
     assert_eq!(parsed.fit_options.ignore_exprs, vec!["DV < 1.0"]);
@@ -97,23 +84,14 @@ fn parser_deduplicates_identical_exprs() {
 
 #[test]
 fn parser_rejects_pipe_or() {
-    let src = format!(
-        "{}\n[data_selection]\n  ignore = DV < 1.0 || EVID == 0\n",
-        MODEL_SRC
-    );
-    assert!(
-        parse_full_model(&src).is_err(),
-        "expected parse error for ||"
-    );
+    let src = format!("{}\n[data_selection]\n  ignore = DV < 1.0 || EVID == 0\n", MODEL_SRC);
+    assert!(parse_full_model(&src).is_err(), "expected parse error for ||");
 }
 
 #[test]
 fn parser_rejects_unknown_key() {
     let src = format!("{}\n[data_selection]\n  bad_key = something\n", MODEL_SRC);
-    assert!(
-        parse_full_model(&src).is_err(),
-        "expected parse error for unknown key"
-    );
+    assert!(parse_full_model(&src).is_err(), "expected parse error for unknown key");
 }
 
 // ─── SelectionFilter unit tests ──────────────────────────────────────────────
@@ -217,19 +195,13 @@ fn read_filtered_population_excludes_low_dv_obs() {
     let excl = filtered.exclusions.as_ref().expect("exclusions present");
     // one_cpt_iv.csv has 100 non-header rows.
     assert_eq!(excl.n_records_total, 100);
-    assert!(
-        excl.n_obs_excluded > 0,
-        "at least one obs row with DV < 1.0 must be excluded"
-    );
+    assert!(excl.n_obs_excluded > 0, "at least one obs row with DV < 1.0 must be excluded");
     // Dose rows carry DV='.' (missing → NaN), so `DV < 1.0` must NOT catch them.
     assert_eq!(
         excl.n_dose_excluded, 0,
         "dose rows have missing DV and must not match a DV comparison"
     );
-    assert!(
-        filtered.n_obs() < n_obs_all,
-        "filtered population has fewer observations"
-    );
+    assert!(filtered.n_obs() < n_obs_all, "filtered population has fewer observations");
     assert!(
         excl.fired_ignore.iter().any(|s| s.contains("DV < 1.0")),
         "fired_ignore must record the matching clause"
@@ -265,10 +237,7 @@ fn ignore_c_eq_c_drops_comment_rows() {
             "clause `{clause}` must drop exactly the C-labelled comment row"
         );
         let excl = filtered.exclusions.as_ref().expect("exclusions present");
-        assert_eq!(
-            excl.n_obs_excluded, 1,
-            "clause `{clause}`: one obs excluded"
-        );
+        assert_eq!(excl.n_obs_excluded, 1, "clause `{clause}`: one obs excluded");
     }
 
     let _ = std::fs::remove_file(&path);
@@ -318,8 +287,73 @@ fn fit_result_carries_exclusions() {
 
     let result = fit(&model, &pop, &model.default_params, &opts).expect("fit ok");
     let excl = result.exclusions.as_ref().expect("exclusions on FitResult");
+    assert!(excl.n_obs_excluded > 0, "fit result carries positive obs exclusion count");
+}
+
+// ─── #3493: a filter reads one of two columns spelt alike ─────────────────────
+
+/// A one-compartment model reading no covariate, `ignore = {clause}`.
+fn twin_model(clause: &str) -> String {
+    format!("{MODEL_SRC}\n[data_selection]\n  ignore = {clause}\n")
+}
+
+/// 16 subjects, a dose and an observation each, with `cells` under `headers`.
+fn twin_data(headers: &str, cells: &str) -> tempfile::NamedTempFile {
+    let mut csv = format!("ID,TIME,DV,EVID,AMT,CMT,MDV,{headers}\n");
+    for id in 1..=16 {
+        csv += &format!("{id},0,.,1,100,1,1,{cells}\n{id},2,5.0,0,.,1,0,{cells}\n");
+    }
+    let mut f = tempfile::Builder::new().suffix(".csv").tempfile().expect("temp file");
+    std::io::Write::write_all(&mut f, csv.as_bytes()).expect("write");
+    f
+}
+
+fn filter_of(o: &FitOptions) -> SelectionFilter {
+    SelectionFilter::from_opts(&o.ignore_exprs, &o.accept_exprs, &o.ignore_subjects).unwrap()
+}
+
+/// T8 — the read `fit_from_files` makes, with no `[covariates]` block: headers
+/// `BW, bw` (20, 40) and `ignore = BW >= 30` read `BW` for every subject, so all
+/// 16 are kept. Before #3493 each subject read either column (a fresh map per
+/// subject), keeping 4–13 of 16. One read; the unit test
+/// `a_case_twin_reads_one_column_whatever_the_map_order` owns the order straddle.
+#[test]
+fn a_filter_on_a_case_twin_reads_the_column_it_names_for_every_subject() {
+    let data = twin_data("BW,bw", "20,40");
+    for (clause, kept) in [("BW >= 30", 16), ("bw >= 30", 0)] {
+        let parsed = parse_full_model(&twin_model(clause)).expect("parse ok");
+        let (pop, _) = ferx_core::api::read_population_for(
+            &parsed.model,
+            &parsed.covariate_decls,
+            data.path().to_str().unwrap(),
+            None,
+            None,
+            Some(&filter_of(&parsed.fit_options)),
+            &parsed.column_map,
+        )
+        .unwrap_or_else(|e| panic!("{clause}: {e}"));
+        assert_eq!(pop.subjects.len(), kept, "{clause}");
+    }
+}
+
+/// The refusal reaches the simulation read too (`simulate()` reads through
+/// `read_population_for_simulation`).
+#[test]
+fn an_ambiguous_filter_column_refuses_the_simulation_read() {
+    let data = twin_data("Bw,bW", "20,40");
+    let parsed = parse_full_model(&twin_model("BW >= 30")).expect("parse ok");
+    let err = ferx_core::api::read_population_for_simulation(
+        &parsed.model,
+        &parsed.covariate_decls,
+        data.path().to_str().unwrap(),
+        None,
+        None,
+        Some(&filter_of(&parsed.fit_options)),
+        &parsed.column_map,
+    )
+    .expect_err("ambiguous");
     assert!(
-        excl.n_obs_excluded > 0,
-        "fit result carries positive obs exclusion count"
+        err.starts_with("E_FILTER_AMBIGUOUS_COLUMN: [data_selection] ignore condition"),
+        "{err}"
     );
 }

@@ -7,14 +7,13 @@ use nalgebra::DMatrix;
 
 // ── BIC variants ────────────────────────────────────────────────────────────
 
-/// Pharmpy's `pheno` example (`tests/testdata/nonmem/pheno_real.mod`): 59
-/// subjects, 155 observations, three θ (all reaching an η-bearing parameter:
-/// `TVCL = THETA(1)*WGT`, `TVV = THETA(2)*WGT*(1+THETA(3))`), two diagonal Ω,
-/// one σ. OFV from `pheno_real.ext`; the four BIC values are the
-/// `calculate_bic` docstring's own outputs on that fit.
+/// A 59-subject, 155-observation fit: three θ, all reaching an η-bearing
+/// parameter, two diagonal Ω, one σ. The same tally is anchored against an
+/// external BIC oracle in `crates/ferx-search/tests/bic_pharmpy_anchor.rs`.
 fn pheno_like() -> FitResult {
     let mut r = minimal_fit_result();
     r.ofv = 586.27605628188053;
+    r.ofv_data = r.ofv;
     r.n_subjects = 59;
     r.n_obs = 155;
     r.n_parameters = 6;
@@ -31,35 +30,12 @@ fn pheno_like() -> FitResult {
 }
 
 #[test]
-fn bic_variants_match_pharmpy_calculate_bic_on_pheno() {
-    let r = pheno_like();
-    let pharmpy = [
-        (BicType::Mixed, 611.7071686216575),
-        (BicType::Fixed, 616.5366069867251),
-        (BicType::Random, 610.741280948644),
-        (BicType::Iiv, 594.4311311730211),
-    ];
-    // All four sit a constant 3.3e-9 above `OFV + penalty` on the `.ext` OFV —
-    // Pharmpy reads its OFV from a differently-rounded source — so the
-    // penalties are anchored through the *differences* between variants,
-    // which cancel that offset, and the absolute values to 1e-8.
-    for (kind, want) in pharmpy {
-        let got = bic(&r, kind);
-        assert!((got - want).abs() < 1e-8, "{kind:?}: {got} vs {want}");
-    }
-    let offset = bic(&r, BicType::Fixed) - 616.5366069867251;
-    for (kind, want) in pharmpy {
-        let got = bic(&r, kind) - offset;
-        assert!((got - want).abs() < 1e-12, "{kind:?}: {got} vs {want}");
-    }
-}
-
-#[test]
 fn bic_variants_match_hand_computed_penalties() {
     // ofv 100; 20 subjects, 200 obs; θ 2 random + 1 fixed-class, Ω 3 (block),
     // κ 1, σ 2 with iiv_on_ruv → σ joins the random class.
     let mut r = minimal_fit_result();
     r.ofv = 100.0;
+    r.ofv_data = r.ofv;
     r.n_subjects = 20;
     r.n_parameters = 9;
     r.bic_inputs = BicInputs {
@@ -88,8 +64,42 @@ fn bic_variants_match_hand_computed_penalties() {
 fn bic_fixed_reproduces_fit_result_bic_bit_for_bit() {
     // The same expression `fit()` evaluates, so `Fixed` is not merely close.
     let mut r = pheno_like();
-    r.bic = r.ofv + r.n_parameters as f64 * (r.bic_inputs.n_obs as f64).ln();
-    assert_eq!(bic(&r, BicType::Fixed).to_bits(), r.bic.to_bits());
+    r.bic = Some(r.ofv_data + r.n_parameters as f64 * (r.bic_inputs.n_obs as f64).ln());
+    assert_eq!(bic(&r, BicType::Fixed).to_bits(), r.bic.unwrap().to_bits());
+}
+
+/// #3399: on a priored fit every variant adds its penalty to the data half of the
+/// objective, as `fit()` does for `FitResult::bic`, not to the penalized total.
+/// Mutation: `result.ofv` in `bic()`.
+#[test]
+fn bic_variants_leave_out_the_prior_penalty() {
+    let mut r = pheno_like();
+    r.ofv = 110.0;
+    r.ofv_data = 100.0;
+    r.ofv_prior = 10.0;
+    let ls = 59f64.ln();
+    let lo = 155f64.ln();
+    for (kind, want) in [
+        (BicType::Mixed, 100.0 + 5.0 * ls + lo),
+        (BicType::Iiv, 100.0 + 2.0 * ls),
+        (BicType::Random, 100.0 + 6.0 * ls),
+        (BicType::Fixed, 100.0 + 6.0 * lo),
+    ] {
+        let got = bic(&r, kind);
+        assert!((got - want).abs() < 1e-12, "{kind:?}: {got} vs {want}");
+    }
+}
+
+/// #3399: an infinite prior penalty leaves the BIC at its data value, as it leaves
+/// `FitResult::bic`. Mutations: `result.ofv` (infinite) and `ofv - ofv_prior` (NaN).
+#[test]
+fn bic_of_a_fit_with_an_infinite_prior_penalty_is_its_data_value() {
+    let mut r = pheno_like();
+    let data_only = bic(&r, BicType::Fixed);
+    assert!(data_only.is_finite());
+    r.ofv_prior = f64::INFINITY;
+    r.ofv = f64::INFINITY;
+    assert_eq!(bic(&r, BicType::Fixed), data_only);
 }
 
 #[test]
@@ -97,16 +107,8 @@ fn bic_is_nan_when_the_tally_is_missing_or_degenerate() {
     // A pre-#1177 bundle: all-zero tally against a non-zero parameter count.
     let mut r = pheno_like();
     r.bic_inputs = BicInputs::default();
-    for kind in [
-        BicType::Mixed,
-        BicType::Iiv,
-        BicType::Random,
-        BicType::Fixed,
-    ] {
-        assert!(
-            bic(&r, kind).is_nan(),
-            "{kind:?} must be NaN without a tally"
-        );
+    for kind in [BicType::Mixed, BicType::Iiv, BicType::Random, BicType::Fixed] {
+        assert!(bic(&r, kind).is_nan(), "{kind:?} must be NaN without a tally");
     }
     // A tally that does not partition n_parameters is refused too.
     let mut r = pheno_like();
@@ -127,6 +129,7 @@ fn bic_mixed_needs_only_the_logs_its_classes_use() {
     // record count went unrecorded): ln(n_obs) is never taken.
     let mut r = minimal_fit_result();
     r.ofv = 50.0;
+    r.ofv_data = r.ofv;
     r.n_subjects = 10;
     r.n_parameters = 2;
     r.bic_inputs = BicInputs {
@@ -145,20 +148,18 @@ fn bic_mixed_needs_only_the_logs_its_classes_use() {
 /// A fit with no free parameter has penalty 0 under every convention, whatever
 /// `n_subjects` / `n_obs` say — so `Fixed` stays `FitResult::bic` on an old
 /// all-FIX bundle that recorded neither count, rather than NaN while the other
-/// three return `ofv`.
+/// three return `ofv_data`. A prior penalty (`ofv` 52) stays out of it, as it does
+/// with free parameters (#3399).
 #[test]
-fn bic_of_a_fit_with_no_free_parameter_is_the_ofv_under_every_convention() {
+fn bic_of_a_fit_with_no_free_parameter_is_the_data_ofv_under_every_convention() {
     let mut r = minimal_fit_result();
-    r.ofv = 42.0;
+    r.ofv = 52.0;
+    r.ofv_data = 42.0;
+    r.ofv_prior = 10.0;
     r.n_parameters = 0;
     r.bic_inputs = BicInputs::default(); // n_obs = 0
     r.n_subjects = 0;
-    for kind in [
-        BicType::Mixed,
-        BicType::Iiv,
-        BicType::Random,
-        BicType::Fixed,
-    ] {
+    for kind in [BicType::Mixed, BicType::Iiv, BicType::Random, BicType::Fixed] {
         assert_eq!(bic(&r, kind), 42.0, "{kind:?}");
     }
 }
@@ -166,10 +167,7 @@ fn bic_of_a_fit_with_no_free_parameter_is_the_ofv_under_every_convention() {
 #[test]
 fn bic_type_serde_uses_snake_case_tokens() {
     assert_eq!(serde_json::to_string(&BicType::Mixed).unwrap(), "\"mixed\"");
-    assert_eq!(
-        serde_json::from_str::<BicType>("\"iiv\"").unwrap(),
-        BicType::Iiv
-    );
+    assert_eq!(serde_json::from_str::<BicType>("\"iiv\"").unwrap(), BicType::Iiv);
     assert_eq!(BicType::default(), BicType::Mixed);
 }
 
@@ -184,9 +182,7 @@ const WARFARIN_TAIL: &str = r#"
 "#;
 
 fn model_free_dim(model_text: &str) -> usize {
-    parse_model_string(model_text)
-        .expect("model parses")
-        .free_packed_dim()
+    parse_model_string(model_text).expect("model parses").free_packed_dim()
 }
 
 fn tally(model_text: &str, n_obs: usize) -> BicInputs {
@@ -350,10 +346,7 @@ fn strictness_none_passes_everything() {
 fn require_converged_fails_an_unconverged_fit() {
     let mut r = clean_fit();
     r.converged = false;
-    let s = Strictness {
-        require_converged: true,
-        ..Strictness::none()
-    };
+    let s = Strictness { require_converged: true, ..Strictness::none() };
     let v = check_strictness(&r, &s);
     assert!(!v.passed);
     assert_eq!(v.failures.len(), 1);
@@ -364,10 +357,7 @@ fn require_converged_fails_an_unconverged_fit() {
 
 #[test]
 fn require_covariance_names_each_non_computed_status() {
-    let s = Strictness {
-        require_covariance: true,
-        ..Strictness::none()
-    };
+    let s = Strictness { require_covariance: true, ..Strictness::none() };
     let mut r = clean_fit();
     assert!(check_strictness(&r, &s).passed);
 
@@ -399,10 +389,7 @@ fn require_covariance_names_each_non_computed_status() {
 /// zero-width intervals. `require_covariance` reads the ESS it recorded.
 #[test]
 fn require_covariance_rejects_a_collapsed_sir_fallback() {
-    let s = Strictness {
-        require_covariance: true,
-        ..Strictness::none()
-    };
+    let s = Strictness { require_covariance: true, ..Strictness::none() };
     let mut r = clean_fit();
     r.covariance_status = CovarianceStatus::SirFallback;
     r.covariance_matrix = None;
@@ -438,10 +425,7 @@ fn require_covariance_rejects_a_collapsed_sir_fallback() {
 
 #[test]
 fn max_condition_number_fails_above_threshold_and_skips_without_one() {
-    let s = Strictness {
-        max_condition_number: Some(1000.0),
-        ..Strictness::none()
-    };
+    let s = Strictness { max_condition_number: Some(1000.0), ..Strictness::none() };
     let mut r = clean_fit();
     r.cov_condition_number = Some(999.0);
     assert!(check_strictness(&r, &s).passed);
@@ -449,10 +433,7 @@ fn max_condition_number_fails_above_threshold_and_skips_without_one() {
     r.cov_condition_number = Some(1.4e6);
     let v = check_strictness(&r, &s);
     assert!(!v.passed);
-    assert!(
-        v.failures[0].starts_with("condition number 1.4000e6"),
-        "{v:?}"
-    );
+    assert!(v.failures[0].starts_with("condition number 1.4000e6"), "{v:?}");
 
     // Singular correlation matrix → +∞, which exceeds any finite threshold.
     r.cov_condition_number = Some(f64::INFINITY);
@@ -471,11 +452,7 @@ fn max_condition_number_fails_above_threshold_and_skips_without_one() {
 /// 3×3 covariance whose (0,1) correlation is exactly `r01`, the rest 0.
 fn cov_with_corr(r01: f64) -> DMatrix<f64> {
     // var = 4, 9, 1 → sd = 2, 3, 1 → cov01 = r·6
-    DMatrix::from_row_slice(
-        3,
-        3,
-        &[4.0, r01 * 6.0, 0.0, r01 * 6.0, 9.0, 0.0, 0.0, 0.0, 1.0],
-    )
+    DMatrix::from_row_slice(3, 3, &[4.0, r01 * 6.0, 0.0, r01 * 6.0, 9.0, 0.0, 0.0, 0.0, 1.0])
 }
 
 #[test]
@@ -500,10 +477,7 @@ fn max_abs_correlation_reads_the_whole_matrix() {
 
 #[test]
 fn max_correlation_fails_above_threshold_naming_the_pair() {
-    let s = Strictness {
-        max_correlation: Some(0.95),
-        ..Strictness::none()
-    };
+    let s = Strictness { max_correlation: Some(0.95), ..Strictness::none() };
     let mut r = clean_fit();
     r.covariance_matrix = Some(cov_with_corr(0.94));
     assert!(check_strictness(&r, &s).passed);
@@ -511,10 +485,7 @@ fn max_correlation_fails_above_threshold_naming_the_pair() {
     r.covariance_matrix = Some(cov_with_corr(-0.96));
     let v = check_strictness(&r, &s);
     assert!(!v.passed);
-    assert!(
-        v.failures[0].contains("0.9600") && v.failures[0].contains("CL ~ V"),
-        "{v:?}"
-    );
+    assert!(v.failures[0].contains("0.9600") && v.failures[0].contains("CL ~ V"), "{v:?}");
 
     r.covariance_matrix = None;
     let v = check_strictness(&r, &s);
@@ -527,10 +498,7 @@ fn max_correlation_fails_above_threshold_naming_the_pair() {
 /// `theta_names[k]` (which does not exist) or a bare index.
 #[test]
 fn max_correlation_names_an_omega_coordinate_by_its_packed_name() {
-    let s = Strictness {
-        max_correlation: Some(0.95),
-        ..Strictness::none()
-    };
+    let s = Strictness { max_correlation: Some(0.95), ..Strictness::none() };
     let mut r = clean_fit();
     // 3 θ + 2 diagonal Ω + 1 σ = 6 packed coordinates; (0, 3) is CL ~ Ω_CL.
     let mut cov = DMatrix::<f64>::identity(6, 6);
@@ -588,20 +556,13 @@ fn max_correlation_reads_block_omega_on_the_natural_scale() {
     assert!(natural_r < 0.95, "natural |r| = {natural_r}");
     assert!((max_abs_correlation(&r).unwrap() - natural_r).abs() < 1e-12);
 
-    let s = Strictness {
-        max_correlation: Some(0.95),
-        ..Strictness::none()
-    };
+    let s = Strictness { max_correlation: Some(0.95), ..Strictness::none() };
     assert!(check_strictness(&r, &s).passed);
 
     // The transform is the delta method with the same Jacobian `se_omega`
     // uses: the natural variance of ω₁₁ = L₁₁² from x = ln L₁₁ is (2·ω₁₁)²·var(x).
     let want = (2.0 * 0.09_f64).powi(2) * 0.01;
-    assert!(
-        (natural[(3, 3)] - want).abs() < 1e-12,
-        "{}",
-        natural[(3, 3)]
-    );
+    assert!((natural[(3, 3)] - want).abs() < 1e-12, "{}", natural[(3, 3)]);
 }
 
 /// The layout is read from the result, never inferred from the matrix size:
@@ -637,11 +598,7 @@ fn natural_scale_covariance_transforms_a_block_kappa_beside_a_diagonal_omega() {
     r.omega_is_diagonal = Some(true);
     r.kappa_names = vec!["KAPPA_CL".into(), "KAPPA_V".into()];
     r.kappa_fixed = vec![false, false];
-    r.omega_iov = Some(DMatrix::from_row_slice(
-        2,
-        2,
-        &[0.09, -0.012, -0.012, 0.0416],
-    ));
+    r.omega_iov = Some(DMatrix::from_row_slice(2, 2, &[0.09, -0.012, -0.012, 0.0416]));
     r.kappa_is_diagonal = Some(false);
     // 3 θ + 2 Ω + 1 σ + 3 κ Cholesky = 9; κ coordinates 6, 7, 8.
     let mut cov = DMatrix::<f64>::identity(9, 9) * 0.01;
@@ -660,13 +617,7 @@ fn natural_scale_covariance_transforms_a_block_kappa_beside_a_diagonal_omega() {
     // The gate names the pair by its κ packed name.
     r.covariance_matrix = Some(cov);
     r.kappa_is_diagonal = None; // unrecorded κ layout: κ left as stored → fails
-    let v = check_strictness(
-        &r,
-        &Strictness {
-            max_correlation: Some(0.95),
-            ..Strictness::none()
-        },
-    );
+    let v = check_strictness(&r, &Strictness { max_correlation: Some(0.95), ..Strictness::none() });
     assert!(!v.passed && v.failures[0].contains("KAPPA_V"), "{v:?}");
 }
 
@@ -689,10 +640,7 @@ fn natural_scale_covariance_is_the_stored_matrix_without_a_block_omega() {
 
 #[test]
 fn reject_on_boundary_is_the_bootstrap_predicate() {
-    let s = Strictness {
-        reject_on_boundary: true,
-        ..Strictness::none()
-    };
+    let s = Strictness { reject_on_boundary: true, ..Strictness::none() };
     let mut r = clean_fit();
     assert!(!estimate_near_boundary(&r));
     assert!(check_strictness(&r, &s).passed);
@@ -707,10 +655,7 @@ fn reject_on_boundary_is_the_bootstrap_predicate() {
     // itself is the reason.
     r.warnings_structured = vec![boundary_warning(false)];
     let v = check_strictness(&r, &s);
-    assert!(
-        v.failures[0].contains("TVKA (50.0000 at upper bound)"),
-        "{v:?}"
-    );
+    assert!(v.failures[0].contains("TVKA (50.0000 at upper bound)"), "{v:?}");
 
     // A runaway-guard hit is not a boundary estimate; `converged` covers it.
     r.warnings_structured = vec![WarningEntry {
@@ -861,18 +806,9 @@ fn stalled_at_init_prefers_the_optimizers_own_verdict() {
     assert_eq!(stalled_at_init(&r), Some(false));
     r.left_init = Some(false);
     assert_eq!(stalled_at_init(&r), Some(true));
-    let v = check_strictness(
-        &r,
-        &Strictness {
-            reject_init_stall: true,
-            ..Strictness::none()
-        },
-    );
+    let v = check_strictness(&r, &Strictness { reject_init_stall: true, ..Strictness::none() });
     assert!(!v.passed);
-    assert!(
-        v.failures[0].starts_with("stalled at the initial estimates"),
-        "{v:?}"
-    );
+    assert!(v.failures[0].starts_with("stalled at the initial estimates"), "{v:?}");
 
     // And the reverse: a sub-1 % natural move the optimizer counted as escape.
     r.theta[1] = r.theta_init[1] * 1.005;
@@ -901,10 +837,7 @@ fn stalled_at_init_is_none_without_comparable_initials() {
 
 #[test]
 fn reject_init_stall_names_the_751_signature() {
-    let s = Strictness {
-        reject_init_stall: true,
-        ..Strictness::none()
-    };
+    let s = Strictness { reject_init_stall: true, ..Strictness::none() };
     // A candidate that never left its initial estimates.
     let mut r = minimal_fit_result();
     r.converged = true; // #751 before the fix: reported converged at init
@@ -936,31 +869,19 @@ fn verdict_lists_every_failed_gate_in_field_order() {
     r.covariance_status = CovarianceStatus::Failed;
     r.covariance_matrix = Some(cov_with_corr(0.99));
     r.cov_condition_number = Some(5e4);
+    r.se_theta = Some(vec![0.01, 100.0, 0.005]); // V: 5000 %
     r.warnings_structured.push(boundary_warning(true));
     r.theta_init = r.theta.clone();
     r.omega_init = r.omega.clone();
     r.sigma_init = r.sigma.clone();
-    let s = Strictness {
-        require_covariance: true,
-        ..Strictness::default()
-    };
+    let s = Strictness { require_covariance: true, ..Strictness::default() };
     let v = check_strictness(&r, &s);
     assert!(!v.passed);
-    let heads: Vec<&str> = v
-        .failures
-        .iter()
-        .map(|f| f.split_whitespace().next().unwrap())
-        .collect();
+    let heads: Vec<&str> =
+        v.failures.iter().map(|f| f.split_whitespace().next().unwrap()).collect();
     assert_eq!(
         heads,
-        [
-            "did",
-            "covariance",
-            "condition",
-            "parameter",
-            "estimate",
-            "stalled"
-        ],
+        ["did", "covariance", "condition", "parameter", "relative", "estimate", "stalled"],
         "{v:?}"
     );
     assert!(v.skipped.is_empty());
@@ -974,6 +895,7 @@ fn strictness_serde_fills_missing_keys_from_default() {
     assert!(s.require_converged);
     assert_eq!(s.max_condition_number, Some(1000.0));
     assert_eq!(s.max_correlation, Some(0.95));
+    assert_eq!(s.max_rse_pct, Some(1000.0));
     let none: Strictness = serde_json::from_str("{}").unwrap();
     assert_eq!(none, Strictness::default());
 }
@@ -1010,8 +932,8 @@ fn regularized_warning() -> WarningEntry {
 /// The failure reason, pinned whole: every clause of it is a claim a search report prints.
 const REGULARIZED_FAILURE: &str = "covariance matrix regularized: the Hessian had a direction \
      of negative or near-zero curvature that the covariance step's eigenvalue floor replaced, \
-     so the condition number and correlations read from it describe the floored matrix, not \
-     the fit (see the `covariance_regularized` warning)";
+     so the condition number, correlations and standard errors read from it describe the \
+     floored matrix, not the fit (see the `covariance_regularized` warning)";
 
 /// #1512: a collapsed peripheral compartment (V2 → 0, Q free) leaves one flat Hessian
 /// direction, the eigenvalue floor replaces it, and the matrix the condition-number and
@@ -1030,40 +952,32 @@ const REGULARIZED_FAILURE: &str = "covariance matrix regularized: the Hessian ha
 #[test]
 fn a_regularized_covariance_fails_the_matrix_reading_gates() {
     let mut r = clean_fit();
-    let cond_only = Strictness {
-        max_condition_number: Some(1000.0),
-        ..Strictness::none()
-    };
-    let corr_only = Strictness {
-        max_correlation: Some(0.95),
-        ..Strictness::none()
-    };
-    // The premise: without the warning, both numeric gates pass this matrix.
+    let cond_only = Strictness { max_condition_number: Some(1000.0), ..Strictness::none() };
+    let corr_only = Strictness { max_correlation: Some(0.95), ..Strictness::none() };
+    let rse_only = Strictness { max_rse_pct: Some(1000.0), ..Strictness::none() };
+    // The premise: without the warning, every numeric gate passes this matrix.
     assert!(check_strictness(&r, &cond_only).passed);
     assert!(check_strictness(&r, &corr_only).passed);
+    assert!(check_strictness(&r, &rse_only).passed);
     assert!(check_strictness(&r, &Strictness::default()).passed);
 
     // A different covariance-step note is not a floored Hessian — including the non-finite
     // cross-partial note, which shares the `CovarianceRegularized` code but floors nothing.
-    r.warnings_structured.push(WarningEntry {
-        category: WarningCode::CovarianceStep,
-        ..regularized_warning()
-    });
+    r.warnings_structured
+        .push(WarningEntry { category: WarningCode::CovarianceStep, ..regularized_warning() });
     r.warnings_structured.push(WarningEntry {
         message: "Covariance step: off-diagonal FD stencil(s) non-finite for TVCL, TVV. \
                   SE for these parameter(s) may be over-optimistic."
             .into(),
         ..regularized_warning()
     });
-    assert!(
-        check_strictness(&r, &Strictness::default()).passed,
-        "other_category / offdiag_note"
-    );
+    assert!(check_strictness(&r, &Strictness::default()).passed, "other_category / offdiag_note");
 
     r.warnings_structured.push(regularized_warning());
     for (label, s) in [
         ("cond_only", &cond_only),
         ("corr_only", &corr_only),
+        ("rse_only", &rse_only),
         ("default", &Strictness::default()),
     ] {
         let v = check_strictness(&r, s);
@@ -1072,11 +986,87 @@ fn a_regularized_covariance_fails_the_matrix_reading_gates() {
         assert_eq!(v.failures[0], REGULARIZED_FAILURE, "{label}");
     }
 
-    // Neither matrix-reading gate enabled: nothing reads the floored matrix.
+    // No covariance-reading gate enabled: nothing reads the floored matrix.
     let others_on = Strictness {
         max_condition_number: None,
         max_correlation: None,
+        max_rse_pct: None,
         ..Strictness::default()
     };
     assert!(check_strictness(&r, &others_on).passed);
+}
+
+/// #1557: a collapsed peripheral whose covariance step did **not** floor leaves a
+/// well-conditioned matrix (measured on warfarin's one-peripheral candidate: condition
+/// number 12.5, max |r| 0.84) and RSEs of 64 087 % (TVQ) and 27 005 % (TVV2); before the RSE
+/// gate, `Strictness::default()` passed it with `failures = []`.
+///
+/// The fixture keeps `clean_fit`'s condition number (5.0) and zero correlations, so only the
+/// RSE gate can fail it. Straddle: V's RSE at exactly 1000 % passes (the bound is strict), at
+/// the measured 27 005 % fails, under the default. Mutations: dropping the gate or the
+/// default reddens the `collapsed` arm; `>=` for `>` reddens the `at_bound` arm; reading a
+/// fixed θ or a θ at zero (`theta_rses_above`'s skips) reddens those arms; failing instead of
+/// skipping when there are no SEs reddens the `no_se` arm.
+#[test]
+fn max_rse_pct_fails_an_unfloored_collapse_the_matrix_gates_pass() {
+    let base = clean_fit();
+    // clean_fit: V = 2.0, se 0.02 → RSE 1 %.
+    assert_eq!(base.theta_names[1], "V");
+    assert_eq!(base.theta[1], 2.0);
+    let with_v_se = |se: f64| {
+        let mut r = clean_fit();
+        r.se_theta.as_mut().unwrap()[1] = se;
+        r
+    };
+    let rse_only = Strictness { max_rse_pct: Some(1000.0), ..Strictness::none() };
+    let matrix_gates = Strictness { max_rse_pct: None, ..Strictness::default() };
+    assert_eq!(Strictness::default().max_rse_pct, Some(1000.0));
+
+    // 100·20/2 = 1000 % exactly.
+    let at_bound = with_v_se(20.0);
+    assert!(check_strictness(&at_bound, &Strictness::default()).passed, "at_bound");
+
+    // 27 005 %.
+    let collapsed = with_v_se(540.1);
+    // The premise: the matrix-reading gates pass it, as they did on the measured fit.
+    assert!(check_strictness(&collapsed, &matrix_gates).passed, "premise");
+    for (label, s) in [("rse_only", &rse_only), ("default", &Strictness::default())] {
+        let v = check_strictness(&collapsed, s);
+        assert!(!v.passed, "collapsed / {label}: {v:?}");
+        assert_eq!(
+            v.failures,
+            vec!["relative standard error exceeds 1000.0%: V (27005.0%)".to_string()],
+            "{label}"
+        );
+        assert!(v.skipped.is_empty(), "{label}: {v:?}");
+    }
+
+    // Free θ only, and only a θ with an RSE.
+    let mut fixed = collapsed.clone();
+    fixed.theta_fixed[1] = true;
+    assert!(check_strictness(&fixed, &rse_only).passed, "fixed");
+    let mut at_zero = collapsed.clone();
+    at_zero.theta[1] = 0.0;
+    assert!(check_strictness(&at_zero, &rse_only).passed, "at_zero");
+
+    // No SEs: nothing to read — skipped, not failed or silently passed.
+    let mut no_se = collapsed;
+    no_se.se_theta = None;
+    let v = check_strictness(&no_se, &rse_only);
+    assert!(v.passed, "no_se: {v:?}");
+    assert_eq!(v.skipped.len(), 1, "no_se: {v:?}");
+    assert!(v.skipped[0].starts_with("relative standard error:"), "{v:?}");
+}
+
+/// #2973: a fit with no information criterion (`FitResult::bic` is `None`) has no BIC of any
+/// type, whatever its `ofv` holds. Mutation: drop the `bic.is_none()` arm of `bic()`.
+#[test]
+fn bic_variants_are_nan_without_a_likelihood() {
+    let mut r = pheno_like();
+    r.bic = None;
+    for kind in [BicType::Mixed, BicType::Iiv, BicType::Random, BicType::Fixed] {
+        assert!(bic(&r, kind).is_nan(), "{kind:?}");
+    }
+    r.bic = Some(100.0);
+    assert!(bic(&r, BicType::Fixed).is_finite());
 }

@@ -1,16 +1,16 @@
 //! `ferx ruvsearch` — residual-error model search (#1182).
 //!
 //! Thin by construction (#1114 A5): parse flags, load the `.ferxsearch`
-//! file, call [`ferx_tools::ruvsearch::run_ruvsearch`], print the step
+//! file, call [`ferx_search::ruvsearch::run_ruvsearch`], print the step
 //! table, pick an exit code. Every decision about candidates, tests and
-//! selection lives in `ferx-tools`.
+//! selection lives in `ferx-search`.
 
 use std::path::PathBuf;
 
-use ferx_tools::ruvsearch::{
+use ferx_search::ruvsearch::{
     default_dir, render_summary, run_ruvsearch, RuvsearchEvent, RuvsearchOptions, RuvsearchRun,
 };
-use ferx_tools::search::SearchConfig;
+use ferx_search::search::SearchConfig;
 
 use crate::covsearch_cmd::{flag, parse_threads, scan_args, value};
 
@@ -105,29 +105,20 @@ fn run_ruvsearch_command(args: &[String]) -> Result<i32, String> {
     eprintln!(
         "Data:       {} subjects, {} observations",
         base.prepared.population.subjects.len(),
-        base.prepared.population.n_obs()
+        base.prepared.population.n_scored_records()
     );
     eprintln!(
         "Search:     p = {}, groups = {}, max_iter = {}{}{}",
         options.p_value,
         options.groups,
         options.max_iter,
-        if options.cwres_prescreen {
-            ", CWRES pre-screen"
-        } else {
-            ""
-        },
+        if options.cwres_prescreen { ", CWRES pre-screen" } else { "" },
         if options.skip.is_empty() {
             String::new()
         } else {
             format!(
                 ", skipping {}",
-                options
-                    .skip
-                    .iter()
-                    .map(|f| f.label())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                options.skip.iter().map(|f| f.label()).collect::<Vec<_>>().join(", ")
             )
         }
     );
@@ -146,11 +137,7 @@ fn run_ruvsearch_command(args: &[String]) -> Result<i32, String> {
             RuvsearchEvent::BaseFinished { ofv } => {
                 eprintln!("Proportional base: OFV {ofv:.3}")
             }
-            RuvsearchEvent::IterationStarted {
-                iteration,
-                candidates,
-                screening,
-            } => eprintln!(
+            RuvsearchEvent::IterationStarted { iteration, candidates, screening } => eprintln!(
                 "Iteration {iteration}: {} {candidates} candidate{}...",
                 if screening { "screening" } else { "fitting" },
                 if candidates == 1 { "" } else { "s" }
@@ -159,15 +146,9 @@ fn run_ruvsearch_command(args: &[String]) -> Result<i32, String> {
                 Some(f) => eprintln!("Iteration {iteration}: refitting {} on the data", f.label()),
                 None => eprintln!("Iteration {iteration}: no candidate beat the cutoff on CWRES"),
             },
-            RuvsearchEvent::IterationFinished {
-                iteration,
-                selected,
-            } => match selected {
+            RuvsearchEvent::IterationFinished { iteration, selected } => match selected {
                 Some((feature, ofv)) => {
-                    eprintln!(
-                        "Iteration {iteration}: added {} (OFV {ofv:.3})",
-                        feature.label()
-                    )
+                    eprintln!("Iteration {iteration}: added {} (OFV {ofv:.3})", feature.label())
                 }
                 None => eprintln!("Iteration {iteration}: nothing accepted"),
             },
@@ -183,12 +164,7 @@ fn run_ruvsearch_command(args: &[String]) -> Result<i32, String> {
     let result = run_ruvsearch(
         &config,
         &base,
-        RuvsearchRun {
-            dir: Some(dir.clone()),
-            threads,
-            cancel: None,
-            progress: Some(&progress),
-        },
+        RuvsearchRun { dir: Some(dir.clone()), threads, cancel: None, progress: Some(&progress) },
     )?;
 
     print!("{}", render_summary(&result));
@@ -201,8 +177,8 @@ fn run_ruvsearch_command(args: &[String]) -> Result<i32, String> {
     }
     eprintln!(
         "Step table written to {}; final model to {}",
-        ferx_tools::ruvsearch::steps_path(&dir).display(),
-        ferx_tools::ruvsearch::final_model_path(&dir).display()
+        ferx_search::ruvsearch::steps_path(&dir).display(),
+        ferx_search::ruvsearch::final_model_path(&dir).display()
     );
     Ok(if result.cancelled { 130 } else { 0 })
 }
@@ -268,27 +244,10 @@ mod tests {
 
     #[test]
     fn run_rejects_two_files_and_a_missing_file_and_prints_help() {
-        assert_eq!(
-            run(&args(&[
-                "ferx",
-                "ruvsearch",
-                "a.ferxsearch",
-                "b.ferxsearch"
-            ])),
-            1
-        );
+        assert_eq!(run(&args(&["ferx", "ruvsearch", "a.ferxsearch", "b.ferxsearch"])), 1);
         assert_eq!(run(&args(&["ferx", "ruvsearch", "nope.ferxsearch"])), 1);
         assert_eq!(run(&args(&["ferx", "ruvsearch", "-h"])), 0);
         assert_eq!(run(&args(&["ferx", "ruvsearch"])), 1);
-        assert_eq!(
-            run(&args(&[
-                "ferx",
-                "ruvsearch",
-                "x.ferxsearch",
-                "--samples",
-                "3"
-            ])),
-            1
-        );
+        assert_eq!(run(&args(&["ferx", "ruvsearch", "x.ferxsearch", "--samples", "3"])), 1);
     }
 }

@@ -7,7 +7,7 @@ description-meta: "The .ferxsearch file: a TOML search configuration whose space
 
 > **Maturity: alpha** — see [Feature Maturity](../maturity.qmd) for what this means.
 
-Every automated model-development tool in `ferx-tools` — covariate search,
+Every automated model-development tool in `ferx-search` — covariate search,
 structural search, variability search — is the same loop: generate a candidate
 model, fit it, rank it. What differs between runs is *what to search over*, and
 that is configuration, not model. The
@@ -46,6 +46,7 @@ cutoff = 3.84
 require_converged    = true
 max_condition_number = 1000.0
 max_correlation      = 0.95
+max_rse_pct          = 1000.0
 reject_on_boundary   = true
 
 [run]
@@ -272,7 +273,13 @@ lower-is-better:
 | `aic` | `FitResult::aic` |
 | `bic` / `bic_mixed` | the mixed BIC — Pharmpy's default and the one its structural and IIV searches rank on |
 | `bic_iiv`, `bic_random`, `bic_fixed` | the other three `calculate_bic` conventions (#1177) |
-| `penalized` | pyDarwin's penalized fitness (#1185): OFV + 10 per estimated θ / Ω / σ element + 100 per failure (non-convergence, no covariance step, \|r\| > 0.95, condition number > 1000), `[rank.penalties]` overlaying any charge — see [Global model search](global-search.qmd#penalized-fitness). The default for `globalsearch`; usable by every tool |
+| `penalized` | pyDarwin-style penalized fitness (#1185): OFV + 10 per estimated θ / Ω / σ element + 100 per failure (non-convergence, no covariance step, \|r\| > 0.95, condition number > 1000), `[rank.penalties]` overlaying any charge — see [Global model search](global-search.qmd#penalized-fitness). The default for `globalsearch`; usable by every tool |
+
+A candidate whose fit reports a SAEM objective — a SAEM fit under the default `saem_ofv = saem`,
+whose objective is not a likelihood and has no AIC/BIC — stops the run with an error naming
+`saem_ofv = imp`, whether it was fitted, resumed, or reused from another directory; set
+`saem_ofv = imp` (or `agq` / `focei`) in the candidates' `[fit_options]`. A fit with no AIC/BIC
+for another reason (a non-finite objective) is judged by the strictness gate as before.
 
 `cutoff` is the improvement a candidate must show over its parent, on the
 criterion's own scale; how a tool applies it (a ΔOFV in an SCM step, a ΔBIC in
@@ -280,9 +287,12 @@ a structural search) is the tool's, and omitting it leaves the tool's default.
 
 `[strictness]` maps one-to-one onto `ferx-core`'s `Strictness` predicate
 (#1177): `require_converged`, `require_covariance`, `max_condition_number`,
-`max_correlation`, `reject_on_boundary`, `reject_init_stall`. Every key is
-optional; an unstated key keeps the engine default. While either threshold
-is enabled (both are by default), a candidate whose covariance step had to floor a Hessian
+`max_correlation`, `max_rse_pct`, `reject_on_boundary`, `reject_init_stall`.
+Every key is optional; an unstated key keeps the engine default.
+`max_rse_pct` (default 1000) excludes a candidate with a free θ whose relative
+standard error exceeds that percentage — a collapsed compartment whose
+covariance matrix is otherwise well-conditioned (#1557). While any threshold
+is enabled (all three are by default), a candidate whose covariance step had to floor a Hessian
 eigenvalue is excluded too, since the floor hides exactly the collapse the
 thresholds look for (#1512; see
 [Strictness](../api/fitting.qmd#strictness-check_strictness)). Under automation an init
@@ -301,8 +311,9 @@ single fit), `cache_dir` (the journal a `resume = true` run picks up from,
 relative to the file), `resume` (a journalled candidate is not refitted, but
 its cached fit *is* re-judged under the gate and re-scored under the
 criterion in force, so a gate the engine has since tightened — #1512 — applies
-to a run interrupted before it; only a row whose `fits/<hash>.json` is gone
-keeps the verdict it was written with), and `reuse_from` (a list of *other*
+to a run interrupted before it; a candidate whose `fits/<hash>.json` is gone
+or unreadable is refitted rather than ranked on the criterion its row was
+written with, which an older build may have defined differently — #3421), and `reuse_from` (a list of *other*
 searches' directories, relative to the file, whose cached fits every step
 of this run may reuse — a candidate another tool already fitted to the same
 data with the same settings is re-scored under this file's `[rank]` and
@@ -312,7 +323,7 @@ data with the same settings is re-scored under this file's `[rank]` and
 ## From Rust
 
 ```rust
-use ferx_tools::search::SearchConfig;
+use ferx_search::search::SearchConfig;
 
 let cfg = SearchConfig::load("warfarin.ferxsearch")?;   // parsed + coverage-checked
 let base = cfg.load_base()?;                              // model text, parsed model, data

@@ -35,7 +35,7 @@ Each sweep, for each chain, cycles these blocks:
    prior's $\mathrm{chol}(\Omega)$), followed by componentwise sweeps with a
    step per η. Gradient-guided **HMC** replaces it when requested
    (`n_leapfrog > 0`, an analytical-PK model, no IOV, no mixture). The HMC
-   gradient is the exact analytic `Dual2` η-gradient — the same one FOCEI uses.
+   gradient is the exact analytic η-gradient (compiled plans) — the same one FOCEI uses.
    Every chain starts each subject's η at its empirical Bayes estimate (EBE) at
    the initial parameters; see [Why the chains start at the EBEs](#why-the-chains-start-at-the-ebes).
 
@@ -65,8 +65,9 @@ Each sweep, for each chain, cycles these blocks:
    is covered by a log mu-reference or such a covariate mu-reference.
 
 4. **(remaining θ, σ) block** — a random-walk Metropolis step in unconstrained
-   space (log where the lower bound is ≥ 0) for any θ the conjugate move does
-   not draw and for σ, with objective $\sum_i \mathrm{nll}_i$ (η and Ω fixed,
+   space (log where the lower bound is ≥ 0, logit for a θ used as
+   `inv_logit(logit(θ) + η)`) for any θ the conjugate move does not draw and
+   for σ, with objective $\sum_i \mathrm{nll}_i$ (η and Ω fixed,
    so the η-prior term cancels in the acceptance ratio).
 
 Step sizes adapt during warmup toward a ~0.234 acceptance rate (0.44 for the
@@ -268,7 +269,11 @@ evidence; a single-chain run is warned about for this reason.
 Defaults are weakly-informative (≈ flat given typical data): $\Omega \sim
 \mathcal{W}^{-1}(n_\eta + 2,\ \Omega_0)$ centred at the initial Ω, and
 $\theta,\ \log\sigma \sim \mathcal{N}(\text{init},\ \mathrm{sd}=10)$ on the
-unconstrained scale. The θ the conjugate mu-reference move draws have a flat
+unconstrained scale. For a θ used as `inv_logit(logit(θ) + η)` that scale is
+logit θ, whatever its declared bounds: every draw lies strictly inside (0, 1).
+On the log scale a draw above 1 could be accepted when the upper bound is above
+1, where the clamped logit makes the likelihood flat (issue #1554). A free such
+θ must start strictly inside (0, 1). The θ the conjugate mu-reference move draws have a flat
 prior on their linear scale (log θ for a typical value, θ for a covariate
 coefficient). All θ priors are truncated to the declared bounds.
 User-specifiable priors in the `.ferx` DSL are planned.

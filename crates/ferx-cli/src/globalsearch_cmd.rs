@@ -1,26 +1,26 @@
 //! `ferx globalsearch` — global model search, GA or exhaustive (#1185).
 //!
 //! Thin by construction (#1114 A5): parse flags, load the `.ferxsearch`
-//! file, call [`ferx_tools::globalsearch::run_globalsearch`], print the
+//! file, call [`ferx_search::globalsearch::run_globalsearch`], print the
 //! model table, pick an exit code. Every decision about the grid, the
-//! fitness and the selection lives in `ferx-tools`.
+//! fitness and the selection lives in `ferx-search`.
 
 use std::path::PathBuf;
 
-use ferx_tools::globalsearch::{
+use ferx_search::globalsearch::{
     default_dir, render_summary, run_globalsearch, GlobalsearchEvent, GlobalsearchOptions,
     GlobalsearchRun,
 };
-use ferx_tools::search::SearchConfig;
+use ferx_search::search::SearchConfig;
 
 use crate::covsearch_cmd::{flag, parse_threads, scan_args, value};
 
 pub const GLOBALSEARCH_USAGE: &str = "\
 Usage: ferx globalsearch <search.ferxsearch> [options]
 
-Global model search — pyDarwin's genetic algorithm, or exhaustive enumeration,
-over one grid of structural and covariate choices, ranked on pyDarwin's
-penalized fitness. The .ferxsearch file names the base model and data, the
+Global model search — a pyDarwin-style genetic algorithm, or exhaustive
+enumeration, over one grid of structural and covariate choices, ranked on a
+pyDarwin-style penalized fitness. The .ferxsearch file names the base model and data, the
 grid as MFL (every structural category is an axis with its values as alleles,
 every `COVARIATE?` pair an axis with `none` and each of its forms), the
 criterion in [rank] (`penalized` by default: OFV + 10 per estimated
@@ -97,10 +97,8 @@ fn run_globalsearch_command(args: &[String]) -> Result<i32, String> {
     };
     let threads = parse_threads(args)?;
     let quiet = flag(args, "--quiet");
-    let reuse_from: Vec<PathBuf> = value(args, "--reuse-from")?
-        .map(PathBuf::from)
-        .into_iter()
-        .collect();
+    let reuse_from: Vec<PathBuf> =
+        value(args, "--reuse-from")?.map(PathBuf::from).into_iter().collect();
 
     let mut config = SearchConfig::load(&config_path)?;
     // Refuse a file the grid cannot lay out before the dataset is read.
@@ -122,7 +120,7 @@ fn run_globalsearch_command(args: &[String]) -> Result<i32, String> {
     eprintln!(
         "Data:       {} subjects, {} observations",
         base.prepared.population.subjects.len(),
-        base.prepared.population.n_obs()
+        base.prepared.population.n_scored_records()
     );
     eprintln!("Space:      {}", config.mfl.render());
     eprintln!(
@@ -146,11 +144,7 @@ fn run_globalsearch_command(args: &[String]) -> Result<i32, String> {
             GlobalsearchEvent::InputFinished { ofv, criterion } => {
                 eprintln!("Input model: OFV {ofv:.3}, criterion {criterion:.3}")
             }
-            GlobalsearchEvent::BatchStarted {
-                step,
-                proposed,
-                candidates,
-            } => eprintln!(
+            GlobalsearchEvent::BatchStarted { step, proposed, candidates } => eprintln!(
                 "{step}: fitting {candidates} new model{} of {proposed} proposed...",
                 if candidates == 1 { "" } else { "s" }
             ),
@@ -186,8 +180,8 @@ fn run_globalsearch_command(args: &[String]) -> Result<i32, String> {
     }
     eprintln!(
         "Model table written to {}; final model to {}",
-        ferx_tools::globalsearch::models_path(&dir).display(),
-        ferx_tools::globalsearch::final_model_path(&dir).display()
+        ferx_search::globalsearch::models_path(&dir).display(),
+        ferx_search::globalsearch::final_model_path(&dir).display()
     );
     Ok(if result.cancelled { 130 } else { 0 })
 }
@@ -202,27 +196,10 @@ mod tests {
 
     #[test]
     fn run_rejects_two_files_and_a_missing_file_and_prints_help() {
-        assert_eq!(
-            run(&args(&[
-                "ferx",
-                "globalsearch",
-                "a.ferxsearch",
-                "b.ferxsearch"
-            ])),
-            1
-        );
+        assert_eq!(run(&args(&["ferx", "globalsearch", "a.ferxsearch", "b.ferxsearch"])), 1);
         assert_eq!(run(&args(&["ferx", "globalsearch", "nope.ferxsearch"])), 1);
         assert_eq!(run(&args(&["ferx", "globalsearch", "-h"])), 0);
         assert_eq!(run(&args(&["ferx", "globalsearch"])), 1);
-        assert_eq!(
-            run(&args(&[
-                "ferx",
-                "globalsearch",
-                "x.ferxsearch",
-                "--samples",
-                "3"
-            ])),
-            1
-        );
+        assert_eq!(run(&args(&["ferx", "globalsearch", "x.ferxsearch", "--samples", "3"])), 1);
     }
 }

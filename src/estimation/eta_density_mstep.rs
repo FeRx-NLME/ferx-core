@@ -22,8 +22,10 @@
 //! one prior implementation ([`crate::stats::eta_density::correction_g`] beside the
 //! Gaussian term), so it is exact.
 
+use ferx_model::internal::EtaDensityInternal;
+
+use crate::sens::jet::DualT;
 use crate::sens::num::PkNum;
-use crate::sens::rtape::DualT;
 use crate::stats::eta_density::{correction_g, EtaDensity};
 use crate::types::CompiledModel;
 use nalgebra::{DMatrix, DVector};
@@ -70,12 +72,22 @@ fn from_unit<T: PkNum>(phi: T, lo: f64, hi: f64) -> T {
 }
 
 impl DensityMstep {
+    /// Keep each density block at the previous iterate while updating the Gaussian
+    /// blocks. The density M-step owns those blocks and starts from that iterate.
+    pub(crate) fn restore_omega_blocks(&self, omega: &mut DMatrix<f64>, previous: &DMatrix<f64>) {
+        for group in &self.groups {
+            for &i in group.etas() {
+                for &j in group.etas() {
+                    omega[(i, j)] = previous[(i, j)];
+                }
+            }
+        }
+    }
+
     /// The state for `model`'s density groups, or `None` for a Gaussian model. `omega_fixed`
     /// and `theta_fixed` are per ETA and per θ; `theta_bounds` are the natural-scale bounds.
     pub(crate) fn new(
-        model: &CompiledModel,
-        omega_fixed: &[bool],
-        theta_fixed: &[bool],
+        model: &CompiledModel, omega_fixed: &[bool], theta_fixed: &[bool],
         theta_bounds: &[(f64, f64)],
     ) -> Option<Self> {
         Self::for_groups(&model.eta_densities, omega_fixed, theta_fixed, theta_bounds)
@@ -84,24 +96,15 @@ impl DensityMstep {
     /// [`Self::new`] for κ: the model's κ density groups, against Ω_IOV, `kappa_fixed`
     /// per κ.
     pub(crate) fn for_kappas(
-        model: &CompiledModel,
-        kappa_fixed: &[bool],
-        theta_fixed: &[bool],
+        model: &CompiledModel, kappa_fixed: &[bool], theta_fixed: &[bool],
         theta_bounds: &[(f64, f64)],
     ) -> Option<Self> {
-        Self::for_groups(
-            &model.kappa_densities,
-            kappa_fixed,
-            theta_fixed,
-            theta_bounds,
-        )
+        Self::for_groups(&model.kappa_densities, kappa_fixed, theta_fixed, theta_bounds)
     }
 
     /// The state for `groups`, `None` without any.
     pub(crate) fn for_groups(
-        groups: &[EtaDensity],
-        omega_fixed: &[bool],
-        theta_fixed: &[bool],
+        groups: &[EtaDensity], omega_fixed: &[bool], theta_fixed: &[bool],
         theta_bounds: &[(f64, f64)],
     ) -> Option<Self> {
         if groups.is_empty() {
@@ -110,13 +113,11 @@ impl DensityMstep {
         let layouts: Vec<GroupLayout> = groups
             .iter()
             .map(|d| {
-                let n = d.etas.len();
-                let omega_free = !d
-                    .etas
-                    .iter()
-                    .any(|&a| omega_fixed.get(a).copied().unwrap_or(false));
+                let n = d.etas().len();
+                let omega_free =
+                    !d.etas().iter().any(|&a| omega_fixed.get(a).copied().unwrap_or(false));
                 let shapes = d
-                    .shape_thetas
+                    .shape_thetas()
                     .iter()
                     .map(|&k| {
                         let (lo, hi) = theta_bounds[k];
@@ -138,40 +139,48 @@ impl DensityMstep {
             })
             .collect();
         let info = vec![None; layouts.len()];
-        Some(Self {
-            groups: groups.to_vec(),
-            layouts,
-            info,
-        })
+        Some(Self { groups: groups.to_vec(), layouts, info })
     }
 
     /// The θ indices this M-step owns: every free shape θ. The data M-step must leave them
     /// alone (they enter the prior only).
     pub(crate) fn owned_thetas(&self) -> Vec<usize> {
-        self.layouts
-            .iter()
-            .flat_map(|l| l.shapes.iter().filter_map(|s| s.map(|s| s.0)))
-            .collect()
+        self.layouts.iter().flat_map(|l| l.shapes.iter().filter_map(|s| s.map(|s| s.0))).collect()
     }
 
     /// One SAEM step for every group on the current latent draws `etas` (one per subject),
     /// at SA gain `gamma`, writing the new Ω blocks into `omega` and shape θs into `theta`
     /// (natural scale).
     pub(crate) fn sa_step(
-        &mut self,
-        _model: &CompiledModel,
-        etas: &[Vec<f64>],
-        omega: &mut DMatrix<f64>,
-        theta: &mut [f64],
+        &mut self, model: &CompiledModel, etas: &[Vec<f64>], omega: &mut DMatrix<f64>,
+        theta: &mut [f64], gamma: f64,
+    ) {
+        self.sa_step_where(model, etas, &|_, _| true, omega, theta, gamma);
+    }
+
+    /// [`Self::sa_step`] with each group stepping on the subjects `keep(group, subject)`
+    /// admits: under a `[mixture]` ω override (#2669 review, finding 9) a class's subjects
+    /// leave the base step of the overridden group only, not of every density group.
+    pub(crate) fn sa_step_where(
+        &mut self, _model: &CompiledModel, etas: &[Vec<f64>],
+        keep: &dyn Fn(&EtaDensity, usize) -> bool, omega: &mut DMatrix<f64>, theta: &mut [f64],
         gamma: f64,
     ) {
-        let draws: Vec<(&[f64], f64)> = etas.iter().map(|e| (e.as_slice(), 1.0)).collect();
         for g in 0..self.layouts.len() {
             let layout = self.layouts[g].clone();
             if layout.dim() == 0 {
                 continue;
             }
             let d = &self.groups[g];
+            let draws: Vec<(&[f64], f64)> = etas
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| keep(d, i))
+                .map(|(_, e)| (e.as_slice(), 1.0))
+                .collect();
+            if draws.is_empty() {
+                continue;
+            }
             let psi = pack(d, &layout, omega, theta);
             let Some((s, j)) = score_and_info(d, &layout, &psi, &draws, omega, theta) else {
                 continue;
@@ -192,10 +201,7 @@ impl DensityMstep {
     /// The MCEM M-step: maximise `Σ w ln p(z; ψ)` over importance-weighted draws
     /// (`(z, w)`, the weights of each subject summing to 1) by Fisher scoring.
     pub(crate) fn maximise(
-        &self,
-        _model: &CompiledModel,
-        draws: &[(&[f64], f64)],
-        omega: &mut DMatrix<f64>,
+        &self, _model: &CompiledModel, draws: &[(&[f64], f64)], omega: &mut DMatrix<f64>,
         theta: &mut [f64],
     ) {
         for (g, layout) in self.layouts.iter().enumerate() {
@@ -288,21 +294,16 @@ impl BlockPrior {
 /// Under any [`BlockPrior`]; the inverse Wishart is the conjugate update's own.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mh_group_omega_prior(
-    d: &EtaDensity,
-    etas: &[Vec<f64>],
-    omega: &mut DMatrix<f64>,
-    theta: &[f64],
-    prior: &BlockPrior,
-    step: f64,
-    rng: &mut impl rand::Rng,
+    d: &EtaDensity, etas: &[Vec<f64>], omega: &mut DMatrix<f64>, theta: &[f64], prior: &BlockPrior,
+    step: f64, rng: &mut impl rand::Rng,
 ) -> bool {
     use rand_distr::{Distribution, StandardNormal, Uniform};
-    let n = d.etas.len();
+    let n = d.etas().len();
     let diag = d.diagonal_omega();
     let layout = GroupLayout {
         omega_free: true,
         diag,
-        shapes: vec![None; d.shape_thetas.len()],
+        shapes: vec![None; d.shape_thetas().len()],
         n_chol: if diag { n } else { n * (n + 1) / 2 },
     };
     let log_target = |psi: &DVector<f64>| -> f64 {
@@ -332,10 +333,8 @@ pub(crate) fn mh_group_omega_prior(
         }),
     );
     let (l0, l1) = (log_target(&psi0), log_target(&psi1));
-    let log_u = Uniform::new(0.0f64, 1.0)
-        .map_or(0.0, |u| u.sample(rng))
-        .max(f64::MIN_POSITIVE)
-        .ln();
+    let log_u =
+        Uniform::new(0.0f64, 1.0).map_or(0.0, |u| u.sample(rng)).max(f64::MIN_POSITIVE).ln();
     if l1.is_finite() && log_u < l1 - l0 {
         let mut theta_scratch = theta.to_vec();
         unpack(d, &layout, &psi1, omega, &mut theta_scratch);
@@ -349,8 +348,8 @@ pub(crate) fn mh_group_omega_prior(
 fn pack(d: &EtaDensity, l: &GroupLayout, omega: &DMatrix<f64>, theta: &[f64]) -> DVector<f64> {
     let mut v = Vec::with_capacity(l.dim());
     if l.omega_free {
-        let n = d.etas.len();
-        let block = DMatrix::from_fn(n, n, |i, j| omega[(d.etas[i], d.etas[j])]);
+        let n = d.etas().len();
+        let block = DMatrix::from_fn(n, n, |i, j| omega[(d.etas()[i], d.etas()[j])]);
         let chol = block.clone().cholesky().map(|c| c.l()).unwrap_or_else(|| {
             DMatrix::from_diagonal(&block.diagonal().map(|x| x.max(1e-12).sqrt()))
         });
@@ -372,17 +371,14 @@ fn pack(d: &EtaDensity, l: &GroupLayout, omega: &DMatrix<f64>, theta: &[f64]) ->
 
 /// Write `ψ` back into `omega` and `theta`.
 fn unpack(
-    d: &EtaDensity,
-    l: &GroupLayout,
-    psi: &DVector<f64>,
-    omega: &mut DMatrix<f64>,
+    d: &EtaDensity, l: &GroupLayout, psi: &DVector<f64>, omega: &mut DMatrix<f64>,
     theta: &mut [f64],
 ) {
     if l.omega_free {
-        let n = d.etas.len();
+        let n = d.etas().len();
         let lch = chol_from(l, n, &psi.as_slice()[..l.n_chol]);
-        for (i, &a) in d.etas.iter().enumerate() {
-            for (j, &b) in d.etas.iter().enumerate() {
+        for (i, &a) in d.etas().iter().enumerate() {
+            for (j, &b) in d.etas().iter().enumerate() {
                 omega[(a, b)] = (0..n).map(|k| lch[i][k] * lch[j][k]).sum();
             }
         }
@@ -420,24 +416,17 @@ fn chol_of<T: PkNum>(n: usize, p: &[T]) -> Vec<Vec<T>> {
 
 /// `ln p(z_g; ψ)` (the full group log-density, normalising constants included) over `T`.
 fn group_log_density<T: PkNum>(
-    d: &EtaDensity,
-    l: &GroupLayout,
-    psi: &[T],
-    z: &[f64],
-    omega: &DMatrix<f64>,
-    theta: &[f64],
+    d: &EtaDensity, l: &GroupLayout, psi: &[T], z: &[f64], omega: &DMatrix<f64>, theta: &[f64],
 ) -> T {
-    let n = d.etas.len();
+    let n = d.etas().len();
     let c = |v: f64| T::from_f64(v);
     // L of the block: from ψ when free, from Ω when FIXed.
     let lch: Vec<Vec<T>> = if l.omega_free {
         chol_from(l, n, &psi[..l.n_chol])
     } else {
-        let block = DMatrix::from_fn(n, n, |i, j| omega[(d.etas[i], d.etas[j])]);
+        let block = DMatrix::from_fn(n, n, |i, j| omega[(d.etas()[i], d.etas()[j])]);
         let lf = block.clone().cholesky().map(|ch| ch.l()).unwrap_or(block);
-        (0..n)
-            .map(|i| (0..n).map(|j| c(lf[(i, j)])).collect())
-            .collect()
+        (0..n).map(|i| (0..n).map(|j| c(lf[(i, j)])).collect()).collect()
     };
     // L⁻¹ by forward substitution, then Ω⁻¹ = L⁻ᵀL⁻¹ and ln|Ω| = 2 Σ ln L_ii.
     let mut li = vec![vec![c(0.0); n]; n];
@@ -473,20 +462,12 @@ fn group_log_density<T: PkNum>(
         }
     }
     // The group on its own: η positions 0..n, its shape θs at 0..m.
-    let local = EtaDensity {
-        kind: d.kind,
-        etas: (0..n).collect(),
-        shape_thetas: (0..d.shape_thetas.len()).collect(),
-        trunc: d.trunc,
-        margins: d.margins.clone(),
-        log_anchors: Vec::new(),
-        family: d.family.clone(),
-    };
+    let local = d.local_mstep_group();
     let mut free = 0;
     let shape_vals: Vec<T> = l
         .shapes
         .iter()
-        .zip(&d.shape_thetas)
+        .zip(d.shape_thetas())
         .map(|(sp, &k)| match sp {
             Some((_, lo, hi)) => {
                 let v = from_unit(psi[l.n_chol + free], *lo, *hi);
@@ -503,19 +484,15 @@ fn group_log_density<T: PkNum>(
 
 /// The group's latent draw out of a full η vector.
 fn group_z(d: &EtaDensity, eta: &[f64]) -> Vec<f64> {
-    d.etas.iter().map(|&a| eta[a]).collect()
+    d.etas().iter().map(|&a| eta[a]).collect()
 }
 
 /// `(s, J)`: the weighted score `Σ w ∇ψ ln p` and the weighted outer-product information
 /// `Σ w ∇ψ ln p ∇ψ ln pᵀ`, from one forward dual per `ψ` coordinate per draw. `None` when a
 /// term is not finite.
 fn score_and_info(
-    d: &EtaDensity,
-    l: &GroupLayout,
-    psi: &DVector<f64>,
-    draws: &[(&[f64], f64)],
-    omega: &DMatrix<f64>,
-    theta: &[f64],
+    d: &EtaDensity, l: &GroupLayout, psi: &DVector<f64>, draws: &[(&[f64], f64)],
+    omega: &DMatrix<f64>, theta: &[f64],
 ) -> Option<(DVector<f64>, DMatrix<f64>)> {
     let m = l.dim();
     let mut s = DVector::zeros(m);
@@ -524,12 +501,8 @@ fn score_and_info(
     for &(eta, w) in draws {
         let z = group_z(d, eta);
         for k in 0..m {
-            let p: Vec<DualT<1, f64>> = (0..m)
-                .map(|i| DualT {
-                    v: psi[i],
-                    g: [if i == k { 1.0 } else { 0.0 }],
-                })
-                .collect();
+            let p: Vec<DualT<1, f64>> =
+                (0..m).map(|i| DualT { v: psi[i], g: [if i == k { 1.0 } else { 0.0 }] }).collect();
             gi[k] = group_log_density(d, l, &p, &z, omega, theta).g[0];
         }
         if !gi.iter().all(|v| v.is_finite()) {
@@ -543,12 +516,8 @@ fn score_and_info(
 
 /// `Σ w ln p(z; ψ)` at `f64`.
 fn objective(
-    d: &EtaDensity,
-    l: &GroupLayout,
-    psi: &DVector<f64>,
-    draws: &[(&[f64], f64)],
-    omega: &DMatrix<f64>,
-    theta: &[f64],
+    d: &EtaDensity, l: &GroupLayout, psi: &DVector<f64>, draws: &[(&[f64], f64)],
+    omega: &DMatrix<f64>, theta: &[f64],
 ) -> f64 {
     draws
         .iter()
@@ -561,13 +530,8 @@ fn objective(
 /// `psi + step`, halved until the objective on these draws does not fall (at most 30
 /// halvings; `psi` itself if none qualifies).
 fn backtrack(
-    d: &EtaDensity,
-    l: &GroupLayout,
-    psi: &DVector<f64>,
-    step: &DVector<f64>,
-    draws: &[(&[f64], f64)],
-    omega: &DMatrix<f64>,
-    theta: &[f64],
+    d: &EtaDensity, l: &GroupLayout, psi: &DVector<f64>, step: &DVector<f64>,
+    draws: &[(&[f64], f64)], omega: &DMatrix<f64>, theta: &[f64],
 ) -> DVector<f64> {
     let f0 = objective(d, l, psi, draws, omega, theta);
     let mut t = 1.0;

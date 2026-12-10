@@ -1,0 +1,32 @@
+# #3366 fixture: two-compartment IV bolus with a block Omega on CL, V and V2.
+# Data: data.csv, written by make_data.py (see its header). From these initial values the
+# default FOCEI fit converges with rho(ETA_CL, ETA_V) near 1, so the #3366 probe refits from
+# its theta and sigma with this initial Omega (3.15 lower on macOS arm64, 0.08 on Linux arm64).
+
+[parameters]
+  theta TVCL(25.0, 0.1, 500.0)
+  theta TVV(15.0,  0.5, 500.0)
+  theta TVQ(8.0,   0.1, 500.0)
+  theta TVV2(12.0, 0.5, 500.0)
+  block_omega (ETA_CL, ETA_V, ETA_V2) = [
+    0.1,
+    0.05, 0.2,
+    0.05, 0.05, 0.15
+  ]
+  sigma PROP_ERR ~ 0.2 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV  * exp(ETA_V)
+  Q  = TVQ
+  V2 = TVV2 * exp(ETA_V2)
+
+[structural_model]
+  pk two_cpt_iv(cl=CL, v1=V, q=Q, v2=V2)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+
+[fit_options]
+  method     = focei
+  covariance = false

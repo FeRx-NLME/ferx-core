@@ -6,17 +6,18 @@
 # of your branch). See #1114.
 #
 # Boundary rule: `ferx-core` = one model, one dataset, one fit. `ferx-tools` =
-# many fits, resampling, model-space search. Statistical kernels stay in core;
-# orchestration of repeated fits lives in tools. `ferx-core` never depends on
-# either member (A1); the public-API baseline in `api/ferx-core-public-api.txt`
-# is what keeps the boundary honest (A2).
+# many fits of a given model (resampling, screening), `ferx-search` = many fits
+# over a space of models. Statistical kernels stay in core; orchestration of
+# repeated fits lives in the members. `ferx-search` -> `ferx-tools` ->
+# `ferx-core`, never the reverse (A1, #3185); the public-API baseline in
+# `api/ferx-core-public-api.txt` is what keeps the boundary honest (A2).
 [workspace]
 # `crates/docs-lint` is dev tooling, not part of the boundary above: it is a
 # member so it gets rustfmt / clippy / `cargo test`, it depends on nothing (not
 # even `ferx-core`), and nothing depends on it. See #1163. `crates/patterns-lint`
 # (#2634) is the same kind of member: source-pattern lints over test code, which
 # depends on no workspace crate (only `syn`) and which nothing depends on.
-members = ["crates/ferx-tools", "crates/ferx-cli", "crates/docs-lint", "crates/patterns-lint"]
+members = ["crates/ferx-model", "crates/ferx-tools", "crates/ferx-search", "crates/ferx-cli", "crates/docs-lint", "crates/patterns-lint"]
 # Required to PRESERVE existing behaviour, not to change it: a standalone
 # edition-2021 package gets resolver v2 implicitly, but inside a workspace the
 # root package's edition no longer implies it — cargo would warn and fall back
@@ -27,7 +28,7 @@ resolver = "2"
 
 [package]
 name = "ferx-core"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Nonlinear Mixed Effects modeling engine with FOCE/FOCEI estimation"
 license = "MIT"
@@ -55,6 +56,9 @@ readme = "README.md"
 exclude = [
   "data/mbma_naproxen*",
   "examples/mbma_naproxen.ferx",
+  # Regenerates tools/peak-memory/stiff_pkpd.csv (#3081) from repo paths that are
+  # themselves excluded (`tools/*`), so in the tarball it is an example that cannot run.
+  "examples/generate_peak_memory.rs",
   "api/*",
   # Repo infrastructure, not crate content. None of it is needed to build or
   # document the crate, and together it is roughly 7.5 MB of a 19.6 MB tarball.
@@ -81,15 +85,15 @@ default = []
 # The Enzyme autodiff sensitivity path was retired in favour of the hand-rolled
 # `Dual2` analytic sensitivities (`sens/`) for FOCE/FOCEI; `ci` remains as a no-op
 # so existing `--features ci` invocations keep working.
-ci = []
+ci = ["ferx-model/ci"]
 # Opt-in support for neural-network-based covariate models (DCM) and
 # dynamics (low-dim NODE). See `plans/dcm-and-low-dim-node.md`. No new
 # runtime deps — the MLP runs on top of `nalgebra`.
-nn = []
+nn = ["ferx-model/nn"]
 # TTE/survival/categorical non-Gaussian endpoint support.
 # Default-off while Phase 1 is in development; promoted to default-on after
 # nlmixr2/NONMEM validation (see plans/tte-survival-markov.md Phase 1).
-survival = []
+survival = ["ferx-model/survival"]
 # Continuous-time Markov models (CTMM). Matrix-exponential transition
 # probabilities + exact Van Loan gradients on top of nalgebra's `expm`; no new
 # runtime deps. Default-off while maturing; promote after CAV-dataset / `msm`
@@ -99,12 +103,19 @@ survival = []
 # the shared non-Gaussian endpoint machinery (the `EndpointLikelihood` enum,
 # per-CMT dispatch, discrete-state datareader routing), which lives behind the
 # `survival` gate (D8). Turning on `markov` therefore turns on that trunk.
-markov = ["survival"]
+markov = ["survival", "ferx-model/markov"]
 # Heavy fit-based tests (5–60 min wall each on a 2-core CI runner).
 # Default `cargo test` `#[ignore]`s them; a nightly/manual job opts in.
-slow-tests = []
+slow-tests = ["ferx-model/slow-tests"]
 
 [dependencies]
+# `version` is what the published crate depends on: cargo drops `path` when it packages
+# `ferx-core`, so `ferx-model` is published too, at the same version, ahead of it (#3041).
+# EXACT (`=`), not caret: ferx-core reaches ferx-model internals (`ferx_model::internal`,
+# widened members) that carry no semver promise, so a published ferx-core must never
+# resolve against a later ferx-model. Bump it with the package version; pinned by
+# `tests/public_api_boundary.rs`.
+ferx-model = { path = "crates/ferx-model", version = "=0.5.0" }
 nalgebra = "0.35"
 csv = "1.3"
 serde = { version = "1", features = ["derive"] }
@@ -113,11 +124,17 @@ serde = { version = "1", features = ["derive"] }
 # reads back — can return an estimate one bit from the one that was written.
 # Every consumer here is numeric output that is meant to reload as itself.
 serde_json = { version = "1", features = ["float_roundtrip"] }
-zip = { version = "9", default-features = false, features = ["deflate"] }
+# `deflate-flate2-zlib-rs`, not `deflate`: the latter also links the zopfli encoder,
+# which zip uses only for a compression level above 9 — never requested here, so
+# bundles are byte-identical without it.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 rayon = "1.10"
 rand = "0.10"
 rand_distr = "0.6"
-regex = "1.11"
+# Trimmed feature set: the model-text patterns need Unicode `\w`/`\s`/`\b` and `(?i)` case
+# folding (the keyword gate in the parser is pinned to agree with them on NBSP, `K`
+# (Kelvin), `İ`, ...), but never `\p{..}` classes, scripts or the perf-only engines.
+regex = { version = "1.11", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
 thiserror = "2"
 nlopt = "0.8"
 argmin = { version = "0.11", features = ["serde1"] }
@@ -126,16 +143,19 @@ tempfile = "3"
 sha2 = "0.11"
 sobol = "1.0"
 # Native code for the ODE right-hand side (`parser/rhs_jit.rs`). Not a feature: every
-# consumer (`ferx-cli`, `ferx-tools`, ferx-r) depends on `ferx-core` with
+# consumer (`ferx-cli`, `ferx-tools`, `ferx-search`, ferx-r) depends on `ferx-core` with
 # `default-features = false`, so a default feature would be off exactly where it matters.
 # A host Cranelift cannot target falls back to the register code at runtime.
-cranelift-codegen = "0.137"
+# No default features: `timing` (pass timers nothing reads) is the one default we can
+# drop — `std`/`unwind` are required by cranelift-jit anyway, `host-arch` is the ISA.
+cranelift-codegen = { version = "0.137", default-features = false, features = ["std", "host-arch"] }
 cranelift-frontend = "0.137"
 cranelift-jit = "0.137"
 cranelift-module = "0.137"
 cranelift-native = "0.137"
 
 [dev-dependencies]
+ferx-model = { path = "crates/ferx-model", features = ["test-support"] }
 approx = "0.5"
 # Parses the whole fit YAML in tests, so a writer that breaks the document fails (#2268).
 # serde-saphyr, not serde_yaml: the latter is deprecated and pulls in the

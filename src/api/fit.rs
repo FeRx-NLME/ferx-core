@@ -1,38 +1,16 @@
-#![allow(unused_imports)]
 //! Extracted verbatim from `api/mod.rs` (production peel). See the module-
 //! doc / Key Modules table for the split rationale.
 use super::*;
-use crate::diagnostics::{first_error, CheckReport, Diagnostic, EngineError};
+use crate::diagnostics::{first_error, EngineError};
 use crate::estimation::outer_optimizer::optimize_population;
-use crate::estimation::parameterization::{
-    chol_lt_idx, lower_tri_iter, omega_packed_len, theta_packs_log,
-};
+use crate::estimation::parameterization::theta_packs_log;
 use crate::estimation::saem;
-use crate::io::datareader::{
-    read_nonmem_csv_filtered_mapped, read_nonmem_csv_mapped,
-    read_nonmem_csv_with_covariates_filtered_mapped, read_nonmem_csv_with_covariates_mapped,
-    SelectionFilter, ERR_COV_MISSING_COLUMNS, ERR_COV_NON_NUMERIC,
-};
 use crate::pk;
-use crate::propensity_match::MatchMethod;
-use crate::sim::adaptive::{
-    AdaptiveRun, AdaptiveSubjectMetrics, ControllerCtx, DecisionLogEntry, DoseAction,
-    DoseLedgerEntry, MonitorSpec,
-};
-use crate::stats::likelihood::{
-    build_frem_r_override, compute_cwres, foce_subject_nll, foce_subject_nll_iov,
-};
-use crate::stats::residual_error::{
-    compute_iwres_with_correlations, compute_r_matrix_with_correlations,
-    compute_r_matrix_with_correlations_scaled, iwres_autocorrelation,
-};
-use crate::types::*;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 use nalgebra::{DMatrix, DVector};
-use rand::{RngExt, SeedableRng};
+use rand::SeedableRng;
 use rand_distr::{Distribution, Normal};
-use rayon::prelude::*;
-use std::collections::HashMap;
-use std::path::Path;
 use std::time::Instant;
 
 /// Where a run's optimizer trace is written when `FitOptions::optimizer_trace`
@@ -87,9 +65,10 @@ fn build_neural_network_infos(model: &CompiledModel) -> Vec<NeuralNetworkInfo> {
 ///
 /// Each subject is classified on the engine that serves it at the fitted `(θ, η̂)`
 /// ([`pk::effective_model_for_eval`], the same call `compute_predictions_with_states`
-/// makes), so a closed-form transit/IG subject rerouted to its ODE twin is reported as
-/// ODE, not as NaN. IOV subjects (non-empty κ) are skipped: their states are empty for
-/// a different reason, `W_DERIVED_CMT_IOV_UNSUPPORTED`.
+/// makes). A closed-form transit/IG subject rerouted to its ODE twin gets the twin's exact
+/// states mapped into the closed form's layout (#3179), so it warns about nothing. IOV
+/// subjects (non-empty κ) are skipped: their states are empty for a different reason,
+/// `W_DERIVED_CMT_IOV_UNSUPPORTED`.
 ///
 /// | engine | TV covariate or `TIME`-reading individual params | states | warning |
 /// |---|---|---|---|
@@ -97,6 +76,7 @@ fn build_neural_network_infos(model: &CompiledModel) -> Vec<NeuralNetworkInfo> {
 /// | analytical | either or both | empty → NaN | `_TV_ANALYTICAL` |
 /// | ODE | neither (a reset, or an `[odes]` RHS reading time, keeps one snapshot) | exact | — |
 /// | ODE | either or both | disposition frozen at the first observation | `_TV_ODE` |
+/// | ODE twin of a closed-form transit/IG | any | the twin's, exact, mapped | — |
 ///
 /// The analytical row's `TIME` column asks [`pk::model_uses_time_anywhere`], the
 /// predicate its state routing asks; the ODE row's asks
@@ -104,10 +84,7 @@ fn build_neural_network_infos(model: &CompiledModel) -> Vec<NeuralNetworkInfo> {
 /// its own subjects, so a fit with only a `TIME`-reading model is not told about
 /// covariates it does not have.
 pub(crate) fn derived_cmt_time_varying_warnings(
-    model: &CompiledModel,
-    population: &Population,
-    theta: &[f64],
-    eta_hats: &[DVector<f64>],
+    model: &CompiledModel, population: &Population, theta: &[f64], eta_hats: &[DVector<f64>],
     kappas: &[Vec<DVector<f64>>],
 ) -> Vec<String> {
     // (any subject with a TV covariate, any subject on a TIME-reading model), per engine.
@@ -119,6 +96,9 @@ pub(crate) fn derived_cmt_time_varying_warnings(
         }
         let eta = eta_hats.get(i).map_or(&[][..], |e| e.as_slice());
         let m = pk::effective_model_for_eval(model, subject, theta, eta);
+        if model.ode_spec.is_none() && m.ode_spec.is_some() {
+            continue;
+        }
         let (slot, tv_cov, time) = if m.ode_spec.is_some() {
             if !pk::ode_cmt_states_approximate(m, subject) {
                 continue;
@@ -162,6 +142,10 @@ pub(crate) fn derived_cmt_time_varying_warnings(
 }
 
 #[cfg(test)]
+#[path = "tests/phase_release_tests.rs"]
+mod phase_release_tests;
+
+#[cfg(test)]
 #[path = "tests/dw_autocorrelation_warning_tests.rs"]
 mod dw_autocorrelation_warning_tests;
 
@@ -191,9 +175,7 @@ mod nn_regularization_warning_tests;
 /// (#690); when both are given, `data_path` overrides the model's, with a
 /// warning recorded on the result (see [`resolve_data_path`]).
 pub fn fit_from_files(
-    model_path: &str,
-    data_path: Option<&str>,
-    covariate_columns: Option<&[&str]>,
+    model_path: &str, data_path: Option<&str>, covariate_columns: Option<&[&str]>,
     options: Option<FitOptions>,
 ) -> Result<FitResult, EngineError> {
     // Parse the full model so an authoritative `[covariates]` block is visible
@@ -204,10 +186,7 @@ pub fn fit_from_files(
     // and `model_text` all come from this one read, so an edit to the file while
     // the fit runs cannot bind against a different version than was parsed.
     let crate::io::model_source::ModelSource {
-        text: model_text,
-        hash: model_hash,
-        mut parsed,
-        ..
+        text: model_text, hash: model_hash, mut parsed, ..
     } = crate::api::run::read_model_source(model_path)?;
     // A `[covariates]` declaration takes precedence over the explicit
     // `covariate_columns` argument; otherwise fall back to the argument (or
@@ -216,12 +195,14 @@ pub fn fit_from_files(
     // The settings the data are read with, recorded on the fit (#1685): the model
     // file's `[data]` renames, `[covariates]` and `[data_selection]`, with the
     // caller's selection clauses merged in. The file's `[fit_options]` are ignored
-    // here by design — its `iov_column` included, so none is read — but its
-    // `[data_selection]` is not.
-    let mut reader_settings = ReaderSettings::from_parsed(&parsed).with_call_selection(&opts);
+    // here by design, its `iov_column` included: the occasion column read is the
+    // caller's `opts.iov_column` (#832), or none. Its `[data_selection]` is not
+    // ignored.
+    let mut reader_settings =
+        super::run::with_call_selection(ReaderSettings::from_parsed(&parsed), &opts);
     reader_settings.fallback_columns =
         covariate_columns.map(|c| c.iter().map(|s| s.to_string()).collect::<Vec<String>>());
-    reader_settings.iov_column = None;
+    reader_settings.iov_column = opts.iov_column.clone();
     // The options handed to `fit()` have to carry the merged clauses too, or
     // `CmtConsumer::DataSelectionFilter` is asked about an empty list and withholds
     // `W_CMT_DEFAULTED` on a fit that really was filtered on a compartment the reader
@@ -234,7 +215,7 @@ pub fn fit_from_files(
         ..opts
     };
     let (data_path, data_path_warning) = resolve_data_path(parsed.data_path.as_deref(), data_path)
-        .map_err(super::entry_refusals::data_path_missing)?;
+        .map_err(crate::entry_refusals::data_path_missing)?;
     let data_path = data_path.as_str();
     // One read of the dataset (#2140): the population and `data_hash` are the same
     // bytes, so a CSV edited while the fit runs is not recorded as the fitted data.
@@ -281,17 +262,13 @@ pub fn fit_from_files(
 /// For the FOCE/FOCEI path the requested optimizer is resolved through
 /// `estimation::outer_optimizer::resolve_outer_optimizer` — the function the outer loop
 /// itself dispatches on — and not a second copy of the rule (#1540). `auto` is reported
-/// with what it resolved to (e.g. `auto (nlopt_lbfgs)`, #490). A mixture model sends
-/// `auto` to BOBYQA, which `Optimizer::resolve_auto` alone does not know about, and it
-/// replaces an explicit optimizer that cannot carry the mixture objective (built-in
-/// BFGS/L-BFGS, trust-region) with BOBYQA too; that replacement is reported as `bobyqa`,
-/// and the outer loop's downgrade warning says why. `has_mixture` is the same
+/// with what it resolved to (e.g. `auto (nlopt_lbfgs)`, #490). A mixture model replaces an
+/// explicit optimizer that cannot carry the mixture objective (built-in BFGS/L-BFGS,
+/// trust-region) with what `auto` resolves to (#3025); that replacement is reported under
+/// its own label (e.g. `nlopt_lbfgs`), and the outer loop's downgrade warning says why. `has_mixture` is the same
 /// `init_params.mixture.is_some()` the outer loop keys on.
 pub(crate) fn reported_optimizer_label(
-    method: EstimationMethod,
-    options: &FitOptions,
-    model: &CompiledModel,
-    has_mixture: bool,
+    method: EstimationMethod, options: &FitOptions, model: &CompiledModel, has_mixture: bool,
 ) -> String {
     match method {
         EstimationMethod::Saem => "saem".to_string(),
@@ -303,14 +280,11 @@ pub(crate) fn reported_optimizer_label(
         EstimationMethod::Impmap => "impmap-bobyqa".to_string(),
         EstimationMethod::Imp => "imp-bobyqa".to_string(),
         _ => {
-            let (resolved, _) = crate::estimation::outer_optimizer::resolve_outer_optimizer(
-                options.optimizer,
+            let (resolved, _) = crate::estimation::outer_policy::resolve_outer_optimizer(
+                stage_optimizer_request(method, options.optimizer),
                 model,
                 has_mixture,
-                crate::sens::provider::analytic_outer_gradient_for_interaction(
-                    model,
-                    options.interaction,
-                ),
+                crate::sens::provider::analytic_outer_gradient_available(model),
             );
             if options.optimizer == Optimizer::Auto {
                 format!("auto ({})", resolved.label())
@@ -351,12 +325,15 @@ pub(crate) fn bobyqa_scale_warning(optimizer: Optimizer, dim: usize) -> Option<S
 /// (`whitened_residual_autocorrelation`). The statistic then reports dependence the
 /// line does **not** explain, so the advice is about the line first: under `cs`
 /// every pair of a block correlates equally, and serial dependence that decays with
-/// the lag is what `ar1` models (measured on the naproxen MBMA at NONMEM's optima:
-/// `cs` leaves DW 1.43, `ar1` 1.69).
+/// the lag is what `ar1` models (measured on the naproxen MBMA at NONMEM's optima,
+/// with the statistic split by arm and pair-normalised since #2798: `cs` leaves DW
+/// 1.63, `ar1` 1.96 — the classic whole-subject form read 1.43 and 1.69).
+///
+/// `across_blocks` is [`dw_across_blocks`]: `Some` when the statistic paired rows of
+/// consecutive blocks (#2858). The positive text then says so and names the line that
+/// would correlate them, since no structure of the line as written can.
 pub(crate) fn dw_autocorrelation_warning_decorrelated(
-    dw: f64,
-    line: &str,
-    kind: crate::types::ResidualSerialKind,
+    dw: f64, line: &str, kind: crate::types::ResidualSerialKind, across_blocks: Option<SubjectLine>,
 ) -> Option<String> {
     if !dw.is_finite() {
         return None;
@@ -380,9 +357,18 @@ pub(crate) fn dw_autocorrelation_warning_decorrelated(
                  dependent."
             }
         };
+        let across = match &across_blocks {
+            None => String::new(),
+            Some(by) => format!(
+                " The blocks of this line follow one another in time, so the statistic \
+                 also pairs rows of consecutive blocks, which the line leaves \
+                 independent.{}",
+                by.sentence(kind)
+            ),
+        };
         Some(format!(
             "Positive autocorrelation remains {what}: the within-group correlation does \
-             not explain it.{advice}"
+             not explain it.{advice}{across}"
         ))
     } else if dw > 2.5 {
         Some(format!(
@@ -394,33 +380,285 @@ pub(crate) fn dw_autocorrelation_warning_decorrelated(
     }
 }
 
+/// How a `correlation` line that spans a subject is written (#2858): `by` the
+/// subject column when every subject's id is a number, else `by` a placeholder
+/// column with what it has to be. A `by` column is read as a number, so on a text
+/// id the line `by ID` puts every row in no block.
+///
+/// The subject column is named as the data spell it. `by` is case-sensitive while
+/// the reader's `ID` role is not: on a file whose header is `id`, the line `by ID`
+/// is refused ("covariate(s) not found in data (case-sensitive): ID"). A
+/// `[data] ID = SUBJ` mapping renames the column, and `by ID` then reads it
+/// (measured: the same objective as on a file with an `ID` header).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SubjectLine {
+    /// `by` this column: the data's subject column, `ID` unless spelt otherwise.
+    ById(String),
+    ByNumericColumn,
+}
+
+impl SubjectLine {
+    pub(crate) fn of(prepared: &Population) -> Self {
+        if prepared.subjects.iter().all(|s| s.id.parse::<f64>().is_ok()) {
+            // The header as written; a population built without a file has none.
+            let header = prepared
+                .input_columns
+                .iter()
+                .find(|c| c.eq_ignore_ascii_case("ID"))
+                .map_or("ID", String::as_str);
+            SubjectLine::ById(header.to_string())
+        } else {
+            SubjectLine::ByNumericColumn
+        }
+    }
+
+    fn column(&self) -> &str {
+        match self {
+            SubjectLine::ById(header) => header,
+            SubjectLine::ByNumericColumn => "COL",
+        }
+    }
+
+    /// The sentence naming the line that spans a subject, for a model whose
+    /// `correlation` line has structure `kind` (review of #2883, row 1).
+    ///
+    /// Under `ar1` / `car1` only the `by` changes. Under `cs` the structure has to
+    /// change too: compound symmetry over a whole subject is the covariance a
+    /// subject-level random effect gives, so next to an additive one ρ and its
+    /// variance are not identified together. Measured on
+    /// `tests/data/dw_sequential_algebraic/rich.csv`: `cs(RHO) by ID` converges to
+    /// −132.318001, the objective of the model without a line, with ρ left at 0.30.
+    fn sentence(&self, kind: crate::types::ResidualSerialKind) -> String {
+        let (by, clause) = (self.column(), self.clause());
+        match kind {
+            crate::types::ResidualSerialKind::Cs => format!(
+                " A `correlation ar1(RHO) by {by}` line correlates all rows of one \
+                 subject{clause}, decaying with the number of visits between them; \
+                 `car1(RHO)` decays it with the time between rows instead. `cs` over a \
+                 whole subject is the correlation a subject-level random effect already \
+                 gives, so it would add nothing."
+            ),
+            crate::types::ResidualSerialKind::Ar1 | crate::types::ResidualSerialKind::Car1 => {
+                format!(" A line `by {by}` correlates all rows of one subject{clause}.")
+            }
+        }
+    }
+
+    fn clause(&self) -> &'static str {
+        match self {
+            SubjectLine::ById(_) => "",
+            SubjectLine::ByNumericColumn => {
+                ", with COL a numeric data column that has one value per subject \
+                 (`ID` is not numeric in this data)"
+            }
+        }
+    }
+}
+
+/// The fewest cross-block pairs [`dw_cross_block_warning`] reads (#2858). The
+/// Durbin–Watson statistic over `n` independent pairs has a standard deviation of
+/// about `2/√n`, so the 1.5 threshold is `√n/4` deviations below 2: 1.96 at 62
+/// pairs. Measured on independent rows in `cross_block_dw_is_calibrated_on_white_noise`:
+/// a false-positive rate of 2.25% at 62 pairs, 13.3% at 20. The pooled warning has no such
+/// floor; this one is a second look at a subset, so it gets one.
+pub(crate) const DW_CROSS_BLOCK_MIN_PAIRS: usize = 62;
+
+/// The warning for positive autocorrelation **between consecutive blocks** of a
+/// `correlation` line (#2858), or `None`. `cross` is `whitened_cross_block_dw`: the
+/// count of lag pairs that join two blocks in time and the statistic over them.
+/// `pooled` is the fit's `dw_statistic`.
+///
+/// It speaks only when the pooled warning does not (`pooled` not below 1.5): that
+/// one already names the subject line when the statistic paired across blocks. The
+/// case it exists for is a line `by` the visits with several rows per visit, where
+/// the pairs inside a block, which the line models, outnumber the ones across and
+/// pull the pooled statistic into the band.
+///
+/// A non-finite `pooled` is silent. No fit reaches it: every pair that joins two
+/// blocks is also a pooled pair, so the pooled statistic is finite whenever this
+/// one is.
+pub(crate) fn dw_cross_block_warning(
+    cross: (usize, f64), pooled: f64, line: &str, kind: crate::types::ResidualSerialKind,
+    by: &SubjectLine,
+) -> Option<String> {
+    let (pairs, dw) = cross;
+    if pairs < DW_CROSS_BLOCK_MIN_PAIRS
+        || !dw.is_finite()
+        || dw >= 1.5
+        || !pooled.is_finite()
+        || pooled < 1.5
+    {
+        return None;
+    }
+    Some(format!(
+        "Positive autocorrelation between consecutive blocks of `{line}` (Durbin-Watson = \
+         {dw:.2} over the {pairs} pairs that join two blocks; {pooled:.2} over all pairs). \
+         The blocks follow one another in time, and the line leaves rows of different \
+         blocks independent.{}",
+        by.sentence(kind)
+    ))
+}
+
+/// Whether the decorrelated statistic paired rows **across** residual blocks on
+/// `prepared` (#2858), and if so how a line spanning the subject is written: some
+/// subject has more than one block and its blocks run in time
+/// (`residual_blocks_run_in_time`), so `split_by_residual_group` joined them.
+pub(crate) fn dw_across_blocks(prepared: &Population) -> Option<SubjectLine> {
+    prepared
+        .subjects
+        .iter()
+        .any(|s| {
+            s.obs_rgroup.windows(2).any(|w| w[0] != w[1])
+                && crate::stats::residual_error::residual_blocks_run_in_time(s)
+        })
+        .then(|| SubjectLine::of(prepared))
+}
+
+/// Which remedies the positive-DW warning may name (#2798): only ones the fitted
+/// model can take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DwAdvice {
+    /// A model with compartments (closed form or ODE): today's structural advice,
+    /// byte for byte.
+    Compartmental,
+    /// A compartment-free model ([`CompiledModel::is_algebraic`]): it has no
+    /// absorption, compartment, `ka` or `F` to change, so the advice is a
+    /// `correlation` line `by` the group whose rows may be dependent — `group` is
+    /// the name such a line can read, or `None` when the model declares no grouping
+    /// a `by` can name.
+    Algebraic { group: Option<String> },
+    /// A compartment-free model whose subjects carry occasions that all **run in
+    /// time** (#2858): the statistic was taken across them, so a `correlation` line
+    /// has to span the subject. A line `by` the occasions cannot, as a block never
+    /// joins rows of two occasions. `by` is how the line that does is written.
+    AlgebraicInTime { by: SubjectLine },
+}
+
+/// The [`DwAdvice`] for `model` fitted under `options` on `prepared` (#2798).
+///
+/// `group` names a grouping only when the statistic **split** there (#2829): when
+/// some subject of `prepared` (the population the fit scored) has occasions that do
+/// not run in time (`occasions_run_in_time`). It is then what a `correlation … by`
+/// line would have to write to read that grouping:
+/// - nested levels: the **innermost** level's **name** — `by ARM` naming a level
+///   reads its groups nested by key (`residual_level`), where its column would read
+///   the column within `ID` and merge arms of different studies;
+/// - `iov_column`, which a **single** `level X by COL in ID` also sets (the parser
+///   writes the level's column into it): that **column**. A one-level model has no
+///   named level a `by` can read (`residual_level` needs more than one).
+///
+/// When no subject is split and some subject carries more than one occasion, the
+/// statistic paired rows **across** occasions that run in time, and the advice is
+/// [`DwAdvice::AlgebraicInTime`] (#2858), whatever declared the occasions (a column,
+/// a level, nested levels or a derived rule): a line `by` that grouping is the one
+/// line that cannot model those pairs. Measured on `tests/data/dw_sequential_algebraic`:
+/// with one row per occasion `ar1(RHO) by OCC` leaves the OFV at −37.739613 and ρ at
+/// its initial value, where `by ID` reaches −124.232414.
+///
+/// Otherwise `group` is `None`: the model declares no grouping, or no subject has
+/// two occasions. Also `None` for
+/// occasions a derived rule wrote (`iov_occasion = dose` / `time(...)` on a model
+/// with a kappa, `run::occasions_are_derived`): they come from the timeline, so no
+/// column labels them, and the rule overrides `iov_column`. On one running clock
+/// such labels are in time anyway; on a clock that restarts, `time(...)` windows
+/// come back and are split at, and this arm is what keeps the overridden column out.
+///
+/// `options`, not `model.fit_options`, because the column a fit groups by is the
+/// caller's (#1783).
+pub(crate) fn dw_advice(
+    model: &CompiledModel, options: &FitOptions, prepared: &Population,
+) -> DwAdvice {
+    if !model.is_algebraic() {
+        return DwAdvice::Compartmental;
+    }
+    let split_at_occasions =
+        prepared.subjects.iter().any(|s| !crate::stats::residual_error::occasions_run_in_time(s));
+    if !split_at_occasions {
+        // More than one label in some subject: only then is there a pair that
+        // crosses occasions for the advice to speak about.
+        let across_occasions =
+            prepared.subjects.iter().any(|s| s.occasions.windows(2).any(|w| w[0] != w[1]));
+        if across_occasions {
+            return DwAdvice::AlgebraicInTime { by: SubjectLine::of(prepared) };
+        }
+    }
+    let group = if !split_at_occasions {
+        None
+    } else if let Some(levels) = model.nested_levels() {
+        levels.levels.last().map(|l| l.name.clone())
+    } else if crate::api::run::occasions_are_derived(model, options) {
+        None
+    } else {
+        options.iov_column.clone()
+    };
+    DwAdvice::Algebraic { group }
+}
+
 /// The pooled-IWRES autocorrelation warning for a Durbin-Watson statistic, or
 /// `None` when `dw` is non-finite or inside the `[1.5, 2.5]` band.
 ///
+/// The positive text depends on `advice` (#2798): a compartmental model gets the
+/// structural remedies, a compartment-free one a `correlation` line. The negative
+/// text does not.
+///
 /// A free function rather than an inline block so the exact text is reachable
 /// from a unit test without running a fit (the suffix dropped below outlived
-/// #1285 precisely because nothing tested it), and deliberately independent of
-/// the model: it used to append " For ODE models, SDE process noise may also
-/// help." whenever `model.ode_spec` was present. `[diffusion]` is not that
-/// remedy. The EKF propagates the state covariance and never corrects the state
-/// mean with the observed data (#1285), so the fitted object is the
+/// #1285 precisely because nothing tested it), and deliberately the same for an
+/// ODE and a closed-form model (only a compartment-free one differs): it used
+/// to append " For ODE models, SDE process noise may also help." whenever
+/// `model.ode_spec` was present. `[diffusion]` is not that remedy. The EKF
+/// propagates the state covariance and never corrects the state mean with the
+/// observed data (#1285), so the fitted object is the
 /// deterministic ODE mean with an inflated residual variance: it re-weights the
 /// fit rather than supplying the missing dynamics the statistic is reporting.
 /// Measured on a 2-cpt population fitted as 1-cpt, one variable changed:
-/// adding `central ~ 0.01` moved DW from 0.40 to 0.77 — still below the
+/// adding `central ~ 0.01` moved DW (the classic form, before #2798) from 0.40 to
+/// 0.77 — still below the
 /// threshold, so the warning fires again — while CL moved from 0.99 to 2.49
 /// against a truth of 1.0. The hint returns with the mean update.
-pub(crate) fn dw_autocorrelation_warning(dw: f64) -> Option<String> {
+pub(crate) fn dw_autocorrelation_warning(dw: f64, advice: &DwAdvice) -> Option<String> {
     if !dw.is_finite() {
         return None;
     }
     if dw < 1.5 {
-        Some(format!(
-            "Positive IWRES autocorrelation detected (Durbin-Watson = {:.2}). \
-             Structural model may be missing dynamics. Consider a transit \
-             absorption model, additional compartment, or IOV on ka/F.",
-            dw
-        ))
+        let what = format!("Positive IWRES autocorrelation detected (Durbin-Watson = {dw:.2}).");
+        // The `correlation` line is FOCE/FOCEI only (validation.rs, #1081), and `cs`
+        // is never suggested: over a kappa-carrying grouping it is refused
+        // (E_RESIDUAL_CORRELATION_CONFOUNDED_KAPPA).
+        const CAR1_AND_METHOD: &str = "`car1(RHO)` decays the correlation with the time \
+             between rows instead. The line needs method = foce or focei.";
+        Some(match advice {
+            DwAdvice::Compartmental => format!(
+                "{what} Structural model may be missing dynamics. Consider a transit \
+                 absorption model, additional compartment, or IOV on ka/F."
+            ),
+            DwAdvice::Algebraic { group: Some(g) } => format!(
+                "{what} Rows of one `{g}` group may share what the structural model \
+                 leaves out. A `correlation ar1(RHO) by {g}` line in [error_model] lets \
+                 them correlate, decaying with the number of visits between them; \
+                 {CAR1_AND_METHOD}"
+            ),
+            DwAdvice::AlgebraicInTime { by } => {
+                let (by, column) = (by.column(), by.clause());
+                format!(
+                    "{what} Consecutive rows of one subject may share what the structural \
+                     model leaves out, across its occasions too: they follow one another in \
+                     time, so the statistic pairs rows of different occasions. A \
+                     `correlation ar1(RHO) by {by}` line in [error_model] correlates all rows \
+                     of one subject{column}, decaying with the number of visits between \
+                     them; {CAR1_AND_METHOD} A line `by` the occasions themselves cannot \
+                     model this: a block never joins rows of two occasions."
+                )
+            }
+            DwAdvice::Algebraic { group: None } => format!(
+                "{what} Rows of one subject may share what the structural model leaves \
+                 out, such as the visits of one arm or occasion. A `correlation \
+                 ar1(RHO) by COL` line in [error_model] lets them correlate, with COL any \
+                 data column that labels the group (the innermost level's name when \
+                 levels are nested); {CAR1_AND_METHOD} A `level` for that grouping with a \
+                 `kappa … at` it can absorb the shared part instead."
+            ),
+        })
     } else if dw > 2.5 {
         Some(format!(
             "Negative IWRES autocorrelation detected (Durbin-Watson = {:.2}). \
@@ -439,15 +677,15 @@ pub(crate) fn dw_autocorrelation_warning(dw: f64) -> Option<String> {
 /// (negative lower bound) by `sigma * N(0,1)`. Omega and sigma are left
 /// unchanged — their starting values are typically less important than theta.
 pub(crate) fn perturb_init(
-    params: &ModelParameters,
-    start_idx: usize,
-    sigma: f64,
-    base_seed: u64,
+    params: &ModelParameters, start_idx: usize, sigma: f64, base_seed: u64,
 ) -> ModelParameters {
     if start_idx == 0 {
         return params.clone();
     }
-    let mut rng = rand::rngs::SmallRng::seed_from_u64(base_seed.wrapping_add(start_idx as u64));
+    let mut rng = rand::rngs::SmallRng::seed_from_u64(crate::rng::stream_seed(
+        base_seed,
+        &[start_idx as u64],
+    ));
     let normal = Normal::new(0.0_f64, 1.0_f64).expect("normal dist");
     let mut p = params.clone();
     for (i, t) in p.theta.iter_mut().enumerate() {
@@ -463,6 +701,62 @@ pub(crate) fn perturb_init(
         *t = t.clamp(lo, hi);
     }
     p
+}
+
+/// The seed of one sampler (SAEM, Bayes, IMP, IMPMAP) on multi-start start `k`: start 0
+/// keeps the user's seed, every later start hashes `(base, k)` (#3021: `base + k` made
+/// start `k` under seed `s` replay start `k - 1` under seed `s + 1`).
+pub(crate) fn per_start_seed(base: u64, k: usize) -> u64 {
+    if k == 0 {
+        base
+    } else {
+        crate::rng::stream_seed(base, &[k as u64])
+    }
+}
+
+/// The options multi-start start `k > 0` runs with:
+/// - `saem_seed` / `bayes_seed`: when the method chain runs that sampler, derived by
+///   [`per_start_seed`] from the user's seed, or from the sampler's own default when it
+///   is unset, so each start gets a different MH/MCMC trajectory. A chain without the
+///   sampler keeps the user's value, so the result does not report a seed nothing used.
+///   The Bayes sampler keys off `bayes_seed`, so without it every start runs an
+///   identical RNG trajectory (differing only by the perturbed init): wasted compute and
+///   false multi-start robustness. Start 0 keeps the user's seeds for reproducibility.
+/// - `imp_seed` / `impmap_seed` stay shared on purpose: they also seed the IS evaluation
+///   that every start's ranked OFV comes from, and common draws are what make two starts
+///   on the same optimum score the same. Per-start IS draws would make `select_start`
+///   pick the luckiest Monte Carlo noise and break `StartSpread`'s 1.0 OFV agreement.
+/// - `global_search`: CRS2-LM ignores the starting point and samples freely in
+///   `[lower, upper]`, so running it on starts 1..n overrides the perturbation and makes
+///   multi-start a no-op for those starts. It runs on start 0 only.
+pub(crate) fn per_start_options(options: &FitOptions, k: usize) -> FitOptions {
+    let chain = if options.methods.is_empty() {
+        std::slice::from_ref(&options.method)
+    } else {
+        options.methods.as_slice()
+    };
+    let derive = |runs: bool, s: Option<u64>, default: u64| {
+        if runs {
+            Some(per_start_seed(s.unwrap_or(default), k))
+        } else {
+            s
+        }
+    };
+    let runs = |m: EstimationMethod| chain.contains(&m);
+    FitOptions {
+        saem_seed: derive(
+            runs(EstimationMethod::Saem),
+            options.saem_seed,
+            crate::estimation::saem::SAEM_DEFAULT_SEED,
+        ),
+        bayes_seed: derive(
+            runs(EstimationMethod::Bayes),
+            options.bayes_seed,
+            crate::estimation::bayes::BAYES_DEFAULT_SEED,
+        ),
+        global_search: false,
+        ..options.clone()
+    }
 }
 
 /// Multi-start ranking: should the candidate `(c_ofv, c_conv)` replace the
@@ -482,12 +776,95 @@ pub(crate) fn perturb_init(
 /// OFV is non-finite and therefore also invalid, so it can never block a finite
 /// valid candidate. See `estimation::outer_optimizer::ofv_is_valid`.
 pub(crate) fn multistart_prefers(b_ofv: f64, b_conv: bool, c_ofv: f64, c_conv: bool) -> bool {
-    let valid = crate::estimation::outer_optimizer::ofv_is_valid;
+    let valid = crate::estimation::outer_policy::ofv_is_valid;
     match (valid(b_ofv), valid(c_ofv)) {
         (false, true) => true,
         (true, false) => false,
         _ => (!b_conv && c_conv) || (b_conv == c_conv && c_ofv < b_ofv),
     }
+}
+
+/// Pick the start a multi-start fit returns, and record what every start did (#2867).
+///
+/// `results` is one entry per start, in start order. Returns the winner (`None` when every
+/// start failed), the failed starts' `start k: <error>` texts, and one [`StartRecord`] per
+/// start with `selected` set on the winner's row.
+///
+/// The ranking is [`multistart_prefers`] over `rank_ofv` and `converged`, first start
+/// winning a tie. The records are written beside it and never read by it. `penalized` says
+/// `rank_ofv` is not the reported OFV (`nn_l2` / `nn_smooth`), so each row carries it as
+/// `objective`.
+pub(crate) fn select_start(
+    results: Vec<(usize, Result<FitResult, EngineError>)>, rank_ofv: impl Fn(&FitResult) -> f64,
+    penalized: bool,
+) -> (Option<(usize, FitResult)>, Vec<String>, Vec<StartRecord>) {
+    let mut best: Option<(usize, FitResult)> = None;
+    let mut failed_starts: Vec<String> = Vec::new();
+    let mut starts: Vec<StartRecord> = Vec::with_capacity(results.len());
+    for (k, res) in results {
+        match res {
+            Ok(mut r) => {
+                // The status reads `warnings_structured`, which a start's result does not
+                // carry yet: classify its warnings first, or the row misses every critical
+                // warning that is not typed at source. Idempotent, and the winner is rebuilt
+                // again once the fit-level notes are added.
+                rebuild_warnings_structured(&mut r);
+                let status = r.status();
+                let ofv = Some(r.ofv).filter(|v| v.is_finite());
+                starts.push(StartRecord {
+                    start: k,
+                    ofv,
+                    penalized,
+                    objective: ofv
+                        .filter(|_| penalized)
+                        .map(|_| rank_ofv(&r))
+                        .filter(|v| v.is_finite()),
+                    converged: r.converged,
+                    status: Some(status.token().to_string()),
+                    status_reasons: status.reasons().iter().map(|x| x.label()).collect(),
+                    n_iterations: r.n_iterations,
+                    wall_time_secs: r.wall_time_secs,
+                    theta: r.theta.clone(),
+                    selected: false,
+                    error: None,
+                    error_code: None,
+                });
+                let better = match &best {
+                    None => true,
+                    Some((_, b)) => {
+                        multistart_prefers(rank_ofv(b), b.converged, rank_ofv(&r), r.converged)
+                    }
+                };
+                if better {
+                    best = Some((k, r));
+                }
+            }
+            Err(e) => {
+                starts.push(StartRecord {
+                    start: k,
+                    ofv: None,
+                    penalized: false,
+                    objective: None,
+                    converged: false,
+                    status: None,
+                    status_reasons: Vec::new(),
+                    n_iterations: 0,
+                    wall_time_secs: 0.0,
+                    theta: Vec::new(),
+                    selected: false,
+                    error: Some(e.to_string()),
+                    error_code: e.code().map(str::to_string),
+                });
+                failed_starts.push(format!("start {k}: {e}"));
+            }
+        }
+    }
+    if let Some((k, _)) = &best {
+        if let Some(row) = starts.iter_mut().find(|s| s.start == *k) {
+            row.selected = true;
+        }
+    }
+    (best, failed_starts, starts)
 }
 
 pub(crate) use crate::estimation::nn_reg::applies_nn_regularization;
@@ -499,18 +876,13 @@ pub(crate) use crate::estimation::nn_reg::applies_nn_regularization;
 /// them — an earlier non-FOCE stage in a chain like `[saem, focei]` is fine,
 /// since the regularized stage is the one whose estimates are reported.
 pub(crate) fn nn_regularization_unapplied_warning(
-    model: &CompiledModel,
-    options: &FitOptions,
-    chain: &[EstimationMethod],
+    model: &CompiledModel, options: &FitOptions, chain: &[EstimationMethod],
 ) -> Option<String> {
-    let set: Vec<&str> = [
-        ("nn_l2", options.nn_l2_lambda),
-        ("nn_smooth", options.nn_smooth_lambda),
-    ]
-    .into_iter()
-    .filter(|(_, l)| *l > 0.0)
-    .map(|(k, _)| k)
-    .collect();
+    let set: Vec<&str> = [("nn_l2", options.nn_l2_lambda), ("nn_smooth", options.nn_smooth_lambda)]
+        .into_iter()
+        .filter(|(_, l)| *l > 0.0)
+        .map(|(k, _)| k)
+        .collect();
     if set.is_empty() || !model.has_covariate_nn() {
         return None;
     }
@@ -534,9 +906,10 @@ pub(crate) fn nn_regularization_unapplied_warning(
 /// When `options.threads` is `Some(n)`, the fit runs inside a scoped rayon
 /// pool of `n` workers, so this setting is per-call (different fits in the
 /// same process can use different thread counts). When `None`, the shared
-/// big-stack fit pool is used, sized to available cores minus one and capped
-/// at 8 (#707) unless a front end declared a width with
-/// [`configure_global_thread_pool`](crate::configure_global_thread_pool).
+/// big-stack fit pool is used, sized to the width a front end declared with
+/// [`configure_global_thread_pool`](crate::configure_global_thread_pool) if any,
+/// else a positive `RAYON_NUM_THREADS` (#2800), else available cores minus one,
+/// at least two where two cores exist, capped at 8 (#707).
 /// Rayon's own global pool is not used either way, and `--threads N` no longer
 /// sizes it (#1460).
 ///
@@ -552,12 +925,18 @@ pub(crate) fn nn_regularization_unapplied_warning(
 /// pruned, log-transformed or given derived occasions — which `run_sir`,
 /// `run_covariance` and `load_fit` check the population they run on against.
 pub fn fit(
-    model: &CompiledModel,
-    population: &Population,
-    init_params: &ModelParameters,
+    model: &CompiledModel, population: &Population, init_params: &ModelParameters,
     options: &FitOptions,
 ) -> Result<FitResult, EngineError> {
-    let mut result = fit_unstamped(model, population, init_params, options)?;
+    // A refused or failed fit has no `FitResult` to carry the reader's warnings, so
+    // the error carries them: an entry refusal can be caused by what they report, e.g.
+    // `W_FILTER_COLUMN_ABSENT` on an `accept` that emptied the population (#3209).
+    let mut result = fit_unstamped(model, population, init_params, options).map_err(|e| {
+        e.with_warnings(crate::api::validation::reported_reader_warnings(
+            model, options, population,
+        ))
+    })?;
+    crate::parser::model_parser::rhs_regcode::kernel_jit::report();
     // Under a derived `iov_occasion` rule the fit overwrites the occasion labels, so
     // the ones the population carries are not part of what it was given (#1685
     // review r1 #1): `run_model_with_data` hands back its population with them set.
@@ -581,12 +960,14 @@ pub fn fit(
 /// without kappa, the rule overriding `iov_column` (`had_column`), and DV ≤ 0
 /// under LTBS. The single-occasion refusal and the occasion-count warning stay
 /// in `fit()`.
+///
+/// The pruned population decides each subject's route (engine, predictions,
+/// compartment states). `[derived]` and `[output]` read covariate values from the
+/// population handed in here, before the prune (`fit_inner`'s `values`), so the
+/// prune never changes an output value (#3456).
 pub(crate) fn fitted_population<'a>(
-    model: &CompiledModel,
-    rule: &IovOccasionRule,
-    had_column: bool,
-    population: std::borrow::Cow<'a, Population>,
-    warnings: &mut Vec<String>,
+    model: &CompiledModel, rule: &IovOccasionRule, had_column: bool,
+    population: std::borrow::Cow<'a, Population>, warnings: &mut Vec<String>,
 ) -> std::borrow::Cow<'a, Population> {
     // If any subject has per-event covariate snapshots that don't carry
     // a variation in covariates the model actually references (e.g.
@@ -666,9 +1047,7 @@ pub(crate) fn fitted_population<'a>(
 }
 
 fn fit_unstamped(
-    model: &CompiledModel,
-    population: &Population,
-    init_params: &ModelParameters,
+    model: &CompiledModel, population: &Population, init_params: &ModelParameters,
     options: &FitOptions,
 ) -> Result<FitResult, EngineError> {
     // #426: this call's `inner_optimizer` / `ebe_warm_start` are armed by `install_on_fit_pool`
@@ -720,40 +1099,31 @@ fn fit_unstamped(
     crate::api::check_theta_length(model, &init_params.theta)?;
     // #1716: the combinations a `density` random effect is not carried beside yet.
     if let Some(m) = crate::stats::eta_density::fit_refusal(model, options, init_params) {
-        return Err(crate::api::entry_refusals::density_unsupported(m));
+        return Err(crate::entry_refusals::density_unsupported(m));
     }
     crate::api::check_param_shape(model, &crate::api::ParamBlock::all_of(init_params))?;
-    // Mixture models (#977). Phase 3 wires the K-fold log-sum-exp FOCE/FOCEI
-    // objective via the derivative-free (BOBYQA) outer optimizer. Estimators the mixture
-    // objective is not wired for, FOCEI quadrature and per-class Ω/Σ under Bayes are
+    // Mixture models (#977). The K-fold log-sum-exp objective runs the outer optimizer
+    // `resolve_outer_optimizer` picks, `auto` as for a single population (#3025).
+    // Estimators the mixture objective is not wired for and per-class Ω/Σ under Bayes are
     // refused rather than silently ignoring the mixture structure; so are `init_params`
     // with no per-class Ω/Σ (`E_PARAM_SHAPE` / `E_MIXTURE_METHOD`, #1788). Inter-occasion
     // variability under a mixture fits (#985): the per-class inner solve carries the shared
-    // base `omega_iov`, and the outer gradient routes to FD.
-    first_error(&crate::api::validation::check_mixture_options(
-        model,
-        options,
-        init_params,
-    ))?;
-    // Start the SS-equilibration non-convergence sink clean so a prior in-process call's residue
-    // can't leak into this fit's warnings; drained back out just before `Ok(result)` (#867).
-    crate::dosing::clear_ss_nonconvergence_warnings();
+    // base `omega_iov`, and the outer gradient is the exact one at every class's modes
+    // (`mixture_gradient_salvaged`).
+    first_error(&crate::api::validation::check_mixture_options(model, options, init_params))?;
+    // The run's SS non-convergence notes are its search's and leave with this scope; the fit
+    // reports those of its pass at the estimates (`ss_notes_at_estimates`, #1522).
+    let _ss_run = crate::dosing::run_scope();
     // Reject one_cpt_transit + unsupported feature (SS/IOV/TV-cov/infusion, #386)
     // before any prediction reaches the superposition dispatch's `unreachable!` arms.
     // `E_TRANSIT_UNSUPPORTED` / `E_IG_UNSUPPORTED`, as `ferx check` and `predict` (#1772).
-    first_error(&check_absorption_closed_form_support_diags(
-        model, population,
-    ))?;
-    // Reject a twin-less transit closed form that starts in the flip-flop regime (#776):
+    first_error(&check_absorption_closed_form_support_diags(model, population))?;
+    // Reject a twin-less IG closed form that starts in the flip-flop regime (#776):
     // it returns an identically-zero profile that silently degenerates the objective and,
     // unlike a twin-carrying model, has no ODE twin to reroute to. Parameter-dependent, so
     // evaluated at η = 0 typical values here rather than in `check_absorption_closed_form_support`.
-    // `E_TRANSIT_FLIP_FLOP` / `E_IG_FLIP_FLOP` (#1772).
-    first_error(&check_absorption_flip_flop_no_twin_diags(
-        model,
-        population,
-        &init_params.theta,
-    ))?;
+    // `E_IG_FLIP_FLOP` (#1772; transit has no flip-flop regime, #3258).
+    first_error(&check_absorption_flip_flop_no_twin_diags(model, population, &init_params.theta))?;
     // Reject a depot-referencing analytic Form C readout on reset subjects (#650):
     // the depot amount can't be superposed across an EVID=3/4 reset, so predicting
     // would silently read a zero depot. Fail loudly instead.
@@ -770,13 +1140,8 @@ fn fit_unstamped(
     // (ODE-accumulated hazard) — reject rather than mis-fit (#741).
     #[cfg(feature = "survival")]
     first_error(&check_survival_tv_covariates(model, population))?;
-    // The `TIME` axis of the same freeze: an ODE-accumulated hazard integrates the
-    // disposition at its TIME=0 snapshot while the Gaussian half reads `$PK` at every
-    // record, so a TIME-dependent CL/V/init would put the two halves of the objective on
-    // different concentration curves (#1853).
-    #[cfg(feature = "survival")]
-    first_error(&check_survival_time_dependent_pk_diags(model))?;
-    // The same freeze on a drug-driven CTMM generator's `[odes]` solve (#1918).
+    // A TIME-dependent disposition on a drug-driven CTMM generator's `[odes]` solve
+    // (#1918). The ODE-accumulated hazard's state pass reads `$PK` per record (#1920).
     #[cfg(feature = "markov")]
     first_error(&check_ctmm_time_dependent_pk_diags(model))?;
     // Binary/categorical (#760): reject an observed state outside {0,1} up front. The
@@ -784,17 +1149,13 @@ fn fit_unstamped(
     // binary from ordinal), so the Bernoulli endpoint must reject `state ≥ 2` itself —
     // fail-loud rather than silently score a non-binary code. `E_BINARY_STATE` (#1788).
     #[cfg(feature = "survival")]
-    first_error(&crate::api::validation::check_binary_states(
-        model, population,
-    ))?;
+    first_error(&crate::api::validation::check_binary_states(model, population))?;
     // CTMM (#759): an observed DV code that is not one of the endpoint's declared `states`,
     // or out-of-order observation times, either of which would otherwise fold into a
     // silent sentinel. `E_CTMM_RECORDS` (#1788). A time-inhomogeneous Q(t) on a hand-built
     // model with no ODE system is refused above, fail-closed, by the #1918 check.
     #[cfg(feature = "markov")]
-    first_error(&crate::api::validation::check_ctmm_records(
-        model, population,
-    ))?;
+    first_error(&crate::api::validation::check_ctmm_records(model, population))?;
     // LTBS sanity checks for hand-built `CompiledModel`s. The parser already enforces
     // these for `.ferx` models, but a Rust caller could otherwise set `log_transform =
     // true` together with a proportional/combined error, a per-CMT spec or an SDE, which
@@ -820,9 +1181,7 @@ fn fit_unstamped(
     // this cap. `E_AGQ_GRID_TOO_LARGE`, the code it gives the η-only grid (#1788). The
     // helper counts `K` after a derived `iov_occasion` rule has labelled the population,
     // as `fitted_population` below labels it.
-    first_error(&crate::api::validation::check_agq_grid_iov(
-        model, population, options,
-    ))?;
+    first_error(&crate::api::validation::check_agq_grid_iov(model, population, options))?;
     let mut ltbs_warnings: Vec<String> = Vec::new();
     let derive_occ = crate::api::run::occasions_are_derived(model, options);
     let pop_pruned = fitted_population(
@@ -870,22 +1229,44 @@ fn fit_unstamped(
     drop(ode_solver_override);
     drop(bloq_override);
 
+    // What the estimators score: the records up to each subject's last scored one (#2778).
+    // Everything above ran on every record. `pop_ref` stays for the outputs reading past it.
+    let scored = crate::api::scored_population(model, std::borrow::Cow::Borrowed(pop_ref));
+    let scored_ref: &Population = &scored;
+
     // Single-start fast path (default)
     if options.n_starts <= 1 {
-        let run = || fit_inner(model, pop_ref, init_params, options);
+        // #3366: a converged fit with a near-singular Ω correlation is refit once from its
+        // own θ̂/σ̂ with the initial Ω, on the same pool, and warns when that lands lower.
+        // Compared on the objective the fits minimised, as multi-start ranks them.
+        let nn_reg = crate::estimation::nn_reg::NnRegularizer::build(model, population, options);
+        let ranking = super::lower_optimum_probe::Ranking {
+            rank: |r: &FitResult| r.ofv + nn_reg.penalty_value(&r.theta),
+            penalized: nn_reg.is_active(),
+        };
+        let run = || {
+            fit_inner(model, scored_ref, pop_ref, population, init_params, options).map(|result| {
+                let probe = super::lower_optimum_probe::lower_optimum_warning(
+                    &result,
+                    init_params,
+                    options,
+                    &ranking,
+                    |start, opts| fit_inner(model, scored_ref, pop_ref, population, start, opts),
+                );
+                (result, probe)
+            })
+        };
         // A pinned positive `threads` builds a fit-scoped pool sized to it (and surfaces a
         // build failure as `Err`, as before). The unpinned default reuses the shared
         // big-stack pool; if that one-time build ever failed we run on the ambient pool
         // rather than turning a previously-successful default fit into an `Err`.
         let res = install_on_fit_pool(options, run)?;
-        return res.map(|mut result| {
-            result.warnings.splice(0..0, ltbs_warnings);
-            // Surface any SS-equilibration non-convergence seen during this (default, single-start)
-            // fit's prediction passes (#867). This is the common path — `n_starts` defaults to 1 —
-            // so it must drain the sink too, not just the multi-start arm below.
-            for w in crate::dosing::take_ss_nonconvergence_warnings() {
-                result.warnings.push(w);
+        return res.map(|(mut result, probe)| {
+            if let Some((msg, entry)) = probe {
+                result.warnings.push(msg);
+                result.warnings_structured.push(entry);
             }
+            result.warnings.splice(0..0, ltbs_warnings);
             rebuild_warnings_structured(&mut result);
             result
         });
@@ -901,8 +1282,6 @@ fn fit_unstamped(
     // replicate-level pool *and* the full-width shared pool underneath every replicate
     // (#1115). Unpinned, the shared big-stack pool handles both levels as before.
     let base_seed: u64 = options.multi_start_seed.unwrap_or(42);
-    let base_saem_seed: u64 = options.saem_seed.unwrap_or(12345);
-    let base_bayes_seed: u64 = options.bayes_seed.unwrap_or(12345);
     let n = options.n_starts;
     let sigma = options.start_sigma;
 
@@ -920,34 +1299,17 @@ fn fit_unstamped(
     }
 
     let par_starts = || -> Vec<(usize, Result<FitResult, EngineError>)> {
-        (0..n)
-            .into_par_iter()
-            .map(|k| {
-                let init_k = perturb_init(init_params, k, sigma, base_seed);
-                // Per-start option overrides for k > 0:
-                // - saem_seed / bayes_seed: derive from base so each start gets a different
-                //   MH/MCMC trajectory. The Bayes sampler keys off bayes_seed, so without
-                //   perturbing it every start runs an identical RNG trajectory (differing
-                //   only by the perturbed init) — wasted compute and false multi-start
-                //   robustness. Start 0 keeps the user's seeds for reproducibility.
-                // - global_search: CRS2-LM ignores the starting point and samples freely in
-                //   [lower, upper], so running it on starts 1..n overrides the perturbation
-                //   and makes multi-start a no-op for those starts. Only run it on start 0.
-                let opts_k_storage;
-                let opts_ref: &FitOptions = if k == 0 {
-                    options
-                } else {
-                    opts_k_storage = FitOptions {
-                        saem_seed: Some(base_saem_seed.wrapping_add(k as u64)),
-                        bayes_seed: Some(base_bayes_seed.wrapping_add(k as u64)),
-                        global_search: false,
-                        ..options.clone()
-                    };
-                    &opts_k_storage
-                };
-                (k, fit_inner(model, pop_ref, &init_k, opts_ref))
-            })
-            .collect()
+        crate::par::map(n, |k| {
+            let init_k = perturb_init(init_params, k, sigma, base_seed);
+            let opts_k_storage;
+            let opts_ref: &FitOptions = if k == 0 {
+                options
+            } else {
+                opts_k_storage = per_start_options(options, k);
+                &opts_k_storage
+            };
+            (k, fit_inner(model, scored_ref, pop_ref, population, &init_k, opts_ref))
+        })
     };
 
     // Run the start fan-out on the pinned fit-scoped pool when `threads` is set, else on the
@@ -962,24 +1324,7 @@ fn fit_unstamped(
     // opposite of what the penalty asks for. `+ 0.0` when unregularized.
     let nn_reg = crate::estimation::nn_reg::NnRegularizer::build(model, population, options);
     let rank_ofv = |r: &FitResult| r.ofv + nn_reg.penalty_value(&r.theta);
-    let mut best: Option<(usize, FitResult)> = None;
-    let mut failed_starts: Vec<String> = Vec::new();
-    for (k, res) in results {
-        match res {
-            Ok(r) => {
-                let better = match &best {
-                    None => true,
-                    Some((_, b)) => {
-                        multistart_prefers(rank_ofv(b), b.converged, rank_ofv(&r), r.converged)
-                    }
-                };
-                if better {
-                    best = Some((k, r));
-                }
-            }
-            Err(e) => failed_starts.push(format!("start {k}: {e}")),
-        }
-    }
+    let (best, failed_starts, starts) = select_start(results, rank_ofv, nn_reg.is_active());
 
     match best {
         // Every start failed: say *why*, or a search table reads "All
@@ -1003,19 +1348,11 @@ fn fit_unstamped(
                 result.warnings.push(format!(
                     "No multi-start run converged ({n} starts); returning best OFV from start {k}"
                 ));
-            } else if k > 0 {
-                result.warnings.push(format!(
-                    "Multi-start: best result from start {k}/{n} (OFV = {:.4})",
-                    result.ofv
-                ));
             }
-            // Surface any SS-equilibration non-convergence seen during this fit's prediction passes
-            // (#867). The capped nonlinear pulse-train can silently under-report the SS trough and
-            // bias estimates low; the sink deduplicated it across every objective evaluation and
-            // multi-start replicate to a single message.
-            for w in crate::dosing::take_ss_nonconvergence_warnings() {
-                result.warnings.push(w);
-            }
+            // #2867: what the starts did, on every multi-start fit — "all agree" is the
+            // answer the user ran multi-start for, so it is said when start 0 wins too.
+            result.warnings.push(StartSpread::of(&starts).line());
+            result.starts = starts;
             rebuild_warnings_structured(&mut result);
             Ok(result)
         }
@@ -1033,9 +1370,7 @@ fn fit_unstamped(
 /// mirroring only the two outer gates suppressed the #621 warning for every
 /// group the resolver drops, which is exactly where it is true (#918 review).
 pub(crate) fn saem_active_covariate_group_etas<'m>(
-    model: &'m CompiledModel,
-    population: &Population,
-    init_params: &ModelParameters,
+    model: &'m CompiledModel, population: &Population, init_params: &ModelParameters,
     options: &FitOptions,
 ) -> Vec<&'m str> {
     if !options.mu_referencing || model.mixture.is_some() {
@@ -1063,9 +1398,7 @@ pub(crate) fn saem_active_covariate_group_etas<'m>(
 /// split (`saem_mixture_closed_form_pairs`), so under IOV or `mu_referencing =
 /// false`, where the switched θ really is numerical, nothing is returned.
 pub(crate) fn saem_active_mixture_switched_etas<'m>(
-    model: &'m CompiledModel,
-    init_params: &ModelParameters,
-    options: &FitOptions,
+    model: &'m CompiledModel, init_params: &ModelParameters, options: &FitOptions,
 ) -> Vec<&'m str> {
     if !options.mu_referencing || model.mixture.is_none() {
         return Vec::new();
@@ -1096,8 +1429,7 @@ pub(crate) fn saem_active_mixture_switched_etas<'m>(
 /// `mu_referencing = false` is the case the warning exists for (#621, #918
 /// review). Pass `&[]` where no group runs.
 pub(crate) fn saem_non_mu_referenced_individual_params_warning(
-    model: &CompiledModel,
-    active_group_etas: &[&str],
+    model: &CompiledModel, active_group_etas: &[&str],
 ) -> Option<String> {
     let mut names = Vec::new();
     for (param_name, &eta_idx) in model.indiv_param_names.iter().zip(model.eta_map.iter()) {
@@ -1148,10 +1480,7 @@ pub(crate) fn saem_non_mu_referenced_individual_params_warning(
 /// the penalized objective, as `optimize_nlopt` ranks its attempts. The #2461 check that
 /// the reported objective is not above the fit's start runs inside, on the reported run.
 fn floor_escaped(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    options: &FitOptions,
+    model: &CompiledModel, population: &Population, params: &ModelParameters, options: &FitOptions,
     run: impl Fn(&ModelParameters, &FitOptions) -> crate::estimation::outer_optimizer::OuterResult,
 ) -> crate::estimation::outer_optimizer::OuterResult {
     let nn_reg = crate::estimation::nn_reg::NnRegularizer::build(model, population, options);
@@ -1163,52 +1492,267 @@ fn floor_escaped(
     })
 }
 
-/// Fits in progress in this process: [`LastFitOut`] guards.
-static FITS_IN_PROGRESS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Held for the whole of one [`fit_inner`], on the single-start and the multi-start arm
-/// alike. Dropping the guard of the **last** fit in progress runs `on_last`, so a finishing
-/// fit never releases the tapes of another that is still recording on a shared pool.
-struct LastFitOut {
-    count: &'static std::sync::atomic::AtomicUsize,
-    on_last: fn(),
-}
-
-impl LastFitOut {
-    fn enter(count: &'static std::sync::atomic::AtomicUsize, on_last: fn()) -> Self {
-        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        LastFitOut { count, on_last }
+/// The optimizer a stage hands to the outer loop. A Laplace stage turns `auto` into NLopt
+/// L-BFGS (the quadrature objective has an analytic gradient and BOBYQA false-converges on
+/// it); a mixture takes the same promotion, as `resolve_outer_optimizer`'s mixture rule
+/// sends its `auto` to L-BFGS on the exact mixture gradient for every method (#3025). An
+/// explicit choice is never changed.
+pub(crate) fn stage_optimizer_request(method: EstimationMethod, requested: Optimizer) -> Optimizer {
+    if matches!(method, EstimationMethod::Laplace) && requested == Optimizer::Auto {
+        Optimizer::NloptLbfgs
+    } else {
+        requested
     }
 }
 
-impl Drop for LastFitOut {
-    fn drop(&mut self) {
-        if self.count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-            (self.on_last)();
+/// The adaptive-Gauss–Hermite `−2 log L` at `params`, with the EBEs reconverged there: the
+/// grid is centred on the conditional mode and scaled by its Hessian, so a mode carried over
+/// from another method would misplace it. `opts` is a quadrature stage's options
+/// (`agq_nodes()` is `Some`); its inner tolerance, Hessian seed and anchor are used as given.
+/// Shared by the `agq_eval_only` stage and the `saem_ofv = agq` readout (#2973), so the two
+/// agree at the same parameters.
+#[allow(clippy::type_complexity)]
+fn agq_marginal_at(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    warm: Option<&[DVector<f64>]>, opts: &FitOptions,
+) -> (f64, Vec<DVector<f64>>, Vec<DMatrix<f64>>, Vec<Vec<DVector<f64>>>) {
+    let n_nodes = opts.agq_nodes().unwrap_or(1);
+    let mu_k = crate::estimation::parameterization::compute_mu_k(
+        model,
+        &params.theta,
+        opts.mu_referencing,
+    );
+    // Seeded like the estimator stages and `run_covariance` (#1389): at a loose
+    // `inner_tol` the seeded and unseeded solves stop at η̂ that differ at the
+    // ~1e-11 level, and this OFV should agree with the one a preceding
+    // Laplace/AGQ stage reported at the same parameters.
+    let (eta_hats, h_matrices, _stats, kappas) =
+        crate::estimation::inner_optimizer::run_inner_loop_warm_seeded(
+            model,
+            population,
+            params,
+            opts.inner_maxiter,
+            opts.inner_tol,
+            warm,
+            Some(&mu_k),
+            opts.min_obs_for_convergence_check as usize,
+            opts.inner_restarts,
+            crate::estimation::inner_optimizer::InnerHessianSeed::for_options(opts),
+            opts,
+            crate::estimation::inner_optimizer::PrevEtas::Solved,
+        );
+    let nll = crate::estimation::agq::agq_population_nll(
+        model,
+        population,
+        params,
+        &eta_hats,
+        &kappas,
+        n_nodes,
+        opts.hessian_anchor(),
+    );
+    (2.0 * nll, eta_hats, h_matrices, kappas)
+}
+
+/// The warning for a covariance step skipped under a kink or edge density (#2669 review,
+/// finding 1).
+fn density_no_covariance_warning(kind: &str, eta: &str) -> String {
+    format!(
+        "W_DENSITY_NO_COVARIANCE: covariance step and SIR skipped: `{eta}` follows `density \
+         {kind}`, which has a kink or an edge where its density is positive. The covariance \
+         step differentiates the FOCE/Laplace objective, which reads a prior curvature this \
+         kind does not have, so its standard errors would not be valid. Fit with `method = \
+         bayes` for posterior intervals."
+    )
+}
+
+/// The objective a SAEM fit reports at its final estimates (#2973), by `saem_ofv`: NONMEM's
+/// SAEM objective (accumulated during the run), the importance-sampled `−2 log L` (NONMEM
+/// `IMP EONLY=1`) or the adaptive-quadrature one. `prev` is the SAEM stage's result, whose
+/// EBEs and Hessians seed the evaluator and whose `ofv` (the FOCE/Laplace objective) is kept
+/// as `SaemObjective::foce_ofv`. An `Err` (or a non-finite value) is the caller's cue to fall
+/// back, with a warning.
+fn saem_reported_objective(
+    model: &CompiledModel, population: &Population,
+    prev: &crate::estimation::outer_optimizer::OuterResult, opts: &FitOptions, kind: SaemOfv,
+) -> Result<(f64, SaemObjective, Option<ImportanceSamplingResult>), String> {
+    match kind {
+        SaemOfv::Focei => Err("saem_ofv = focei reports the FOCE/Laplace objective".into()),
+        SaemOfv::Saem => {
+            let ofv = prev.saem_objective_value.filter(|v| v.is_finite()).ok_or_else(|| {
+                crate::estimation::saem_objective::unsupported(model)
+                    .unwrap_or(
+                        "the run had no convergence-phase draw, or a subject's joint \
+                             density was not finite",
+                    )
+                    .to_string()
+            })?;
+            let obj = SaemObjective {
+                kind,
+                mc_standard_error: None,
+                n_samples: None,
+                n_nodes: None,
+                foce_ofv: prev.ofv,
+            };
+            Ok((ofv, obj, None))
+        }
+        SaemOfv::Imp => {
+            let mut o = opts.clone();
+            o.imp_samples = opts.saem_ofv_samples;
+            o.imp_adapt_samples = opts.saem_ofv_pilot_samples;
+            let is = if model.mixture.is_some() {
+                crate::estimation::importance_sampling::run_importance_sampling_mixture(
+                    model,
+                    population,
+                    &prev.params,
+                    &o,
+                )
+            } else {
+                crate::estimation::importance_sampling::run_importance_sampling(
+                    model,
+                    population,
+                    &prev.params,
+                    &prev.eta_hats,
+                    &prev.h_matrices,
+                    &prev.kappas,
+                    &o,
+                )
+            }?;
+            let obj = SaemObjective {
+                kind,
+                mc_standard_error: Some(is.mc_standard_error),
+                n_samples: Some(is.n_samples),
+                n_nodes: None,
+                foce_ofv: prev.ofv,
+            };
+            Ok((is.minus2_log_likelihood, obj, Some(is)))
+        }
+        SaemOfv::Agq => {
+            let n_nodes = opts.saem_ofv_nodes;
+            if model.mixture.is_some() {
+                return Err("saem_ofv = agq does not support mixture models".into());
+            }
+            if model.n_eta == 0 {
+                return Err("saem_ofv = agq needs at least one random effect".into());
+            }
+            if model.n_eta > 3 {
+                return Err(format!(
+                    "saem_ofv = agq grids {n_nodes}^n_eta nodes per subject and is limited to \
+                     three random effects (this model has {})",
+                    model.n_eta
+                ));
+            }
+            // The model-file parser checks this range; a `FitOptions` built in code does not
+            // pass through it, and `gauss_hermite` asserts it.
+            if !(2..=crate::estimation::gauss_hermite::MAX_AGQ_NODES).contains(&n_nodes) {
+                return Err(format!(
+                    "saem_ofv_nodes must be in 2..={}, got {n_nodes}",
+                    crate::estimation::gauss_hermite::MAX_AGQ_NODES
+                ));
+            }
+            // IOV stacks every occasion's κ into the grid (d = n_η + n_occ·n_κ), which the
+            // n_η bound above does not see: cap the grid itself, as `check_agq_grid_iov` does
+            // for an AGQ stage.
+            if model.n_kappa > 0 {
+                let max_occ = population
+                    .subjects
+                    .iter()
+                    .map(crate::stats::stacked_layout::group_count)
+                    .max()
+                    .unwrap_or(0);
+                let d = crate::stats::stacked_layout::stacked_width(
+                    model.n_eta,
+                    model.n_kappa,
+                    max_occ,
+                );
+                let grid = crate::estimation::agq::grid_size(n_nodes, d);
+                if grid > crate::estimation::agq::MAX_AGQ_GRID {
+                    return Err(format!(
+                        "with IOV the quadrature grid stacks {d} random effects \
+                         ({n_nodes}^{d} nodes per subject, above the {} limit)",
+                        crate::estimation::agq::MAX_AGQ_GRID
+                    ));
+                }
+            }
+            // Evaluated exactly as an `agq_eval_only` stage would be at these estimates: a
+            // `laplace` stage with `n_agq = saem_ofv_nodes`, at the tolerance quadrature
+            // needs (`fit_inner` tightens a quadrature stage's `inner_tol` the same way).
+            let mut o = opts.clone();
+            o.method = EstimationMethod::Laplace;
+            o.methods = Vec::new();
+            o.interaction =
+                crate::types::interaction_for(EstimationMethod::Laplace, opts.interaction);
+            o.n_agq = n_nodes;
+            o.inner_tol = o.inner_tol.min(1e-8);
+            let warm =
+                crate::estimation::outer_optimizer::joint_warm_starts(&prev.eta_hats, &prev.kappas);
+            let (ofv, ..) = agq_marginal_at(model, population, &prev.params, Some(&warm), &o);
+            let obj = SaemObjective {
+                kind,
+                mc_standard_error: None,
+                n_samples: None,
+                n_nodes: Some(n_nodes),
+                foce_ofv: prev.ofv,
+            };
+            Ok((ofv, obj, None))
         }
     }
 }
 
-/// Release the outer gradient's vector tape once no fit is in progress (#2481 §2.7): each
-/// worker keeps its peak recording's buffers between subjects, and past the fits nothing
-/// needs them at that size. On a Rayon worker (the fit pool) every worker of that pool is
-/// trimmed; off one, only this thread, so the release never builds Rayon's global pool
-/// (#1460).
-fn release_worker_tapes() {
-    if rayon::current_thread_index().is_some() {
-        rayon::broadcast(|_| crate::sens::vtape::vtape_trim(0));
-    } else {
-        crate::sens::vtape::vtape_trim(0);
+/// The occasion label of each κ̂ in `kappas` (#3424), parallel to it: each fitted
+/// subject's `iov_occasion_groups` labels, the order every estimator sizes its κ̂ by. A
+/// subject with no κ̂ (its inner solve failed) gets none; a model without κ gives no labels.
+fn kappa_occasion_labels(
+    model: &CompiledModel, population: &Population, kappas: &[Vec<DVector<f64>>],
+) -> Vec<Vec<u32>> {
+    if model.n_kappa == 0 {
+        return Vec::new();
     }
+    population
+        .subjects
+        .iter()
+        .zip(kappas)
+        .map(|(s, k)| {
+            if k.is_empty() {
+                return Vec::new();
+            }
+            let labels = crate::stats::likelihood::iov_group_labels(s);
+            debug_assert_eq!(labels.len(), k.len(), "κ̂ are sized by iov_occasion_groups");
+            labels
+        })
+        .collect()
 }
 
+/// One fit of `population`, the records the estimators score (`scored_population`, #2778).
+/// `all_records` is the same population with every record, for the data warnings and the
+/// `[derived]` outputs, whose grids run past the last observation. `values` is
+/// `all_records` before `fitted_population` pruned it: the covariate values the
+/// `[derived]` and `[output]` columns read (#3456).
 fn fit_inner(
-    model: &CompiledModel,
-    population: &Population,
-    init_params: &ModelParameters,
-    options: &FitOptions,
+    model: &CompiledModel, population: &Population, all_records: &Population, values: &Population,
+    init_params: &ModelParameters, options: &FitOptions,
 ) -> Result<FitResult, EngineError> {
-    let _tapes = LastFitOut::enter(&FITS_IN_PROGRESS, release_worker_tapes);
+    // `SS=1` doses into a `zero_order()` compartment are lowered to the infusions they are
+    // once, here, not by a clone of the subject in every walk (#2786). Validation has seen
+    // the data as read.
+    let attr_map = model.active_dose_attr_map();
+    let lowered = crate::dosing::lower_population_zero_order_ss(population, attr_map);
+    // The data as read: the data warnings below describe what the user wrote, not the lowered
+    // infusions (`RATE=-2`, `D1`) the engines walk, which are absent from their data and model.
+    let all_records_read: &Population = all_records;
+    let all_lowered = (!std::ptr::eq(population, all_records))
+        .then(|| crate::dosing::lower_population_zero_order_ss(all_records, attr_map));
+    let all_records: &Population = match (&all_lowered, &lowered) {
+        (Some(a), _) => &**a,
+        (None, l) => &**l,
+    };
+    let population: &Population = &lowered;
+    // The plans' keys read this fit's fingerprints instead of hashing per lookup.
+    let _prints =
+        crate::parser::model_parser::rhs_regcode::kernel_jit::register(model, &population.subjects);
+    // The fit's last phase boundary (#3077): whatever the last plan consumer is — the settle
+    // check applies to integrated models only — the plans and every worker's caches go here,
+    // before the registration above ends the scope.
+    let _release_last_phase = crate::parser::model_parser::rhs_regcode::kernel_jit::ReleaseOnDrop;
     // LTBS needs the inner EBE loop converged tighter than the default for
     // reproducible standard errors (see `FitOptions::effective_inner_tol` /
     // `LTBS_FIT_INNER_TOL`). Resolve it once here so both the outer optimisation and
@@ -1219,10 +1763,7 @@ fn fit_inner(
     let options = {
         let eff = options.effective_inner_tol(model.uses_closed_form_ltbs_inner());
         if eff < options.inner_tol {
-            ltbs_opts = FitOptions {
-                inner_tol: eff,
-                ..options.clone()
-            };
+            ltbs_opts = FitOptions { inner_tol: eff, ..options.clone() };
             &ltbs_opts
         } else {
             options
@@ -1355,9 +1896,8 @@ fn fit_inner(
 
     // Reset gradient timing counters for this fit so FERX_TIME_GRADIENTS
     // readouts are per-call rather than cumulative across a long R session.
-    let time_gradients = std::env::var("FERX_TIME_GRADIENTS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let time_gradients = crate::estimation::inner_optimizer::GRADIENT_TIMINGS
+        .arm(std::env::var("FERX_TIME_GRADIENTS").ok().as_deref());
     if time_gradients {
         crate::estimation::inner_optimizer::GRADIENT_TIMINGS.reset();
     }
@@ -1385,12 +1925,9 @@ fn fit_inner(
         eprintln!(
             "  {} subjects, {} observations",
             population.subjects.len(),
-            population.n_obs()
+            population.n_scored_records()
         );
-        eprintln!(
-            "  {} thetas, {} etas, {} sigmas",
-            model.n_theta, model.n_eta, model.n_epsilon
-        );
+        eprintln!("  {} thetas, {} etas, {} sigmas", model.n_theta, model.n_eta, model.n_epsilon);
         // Report the route each method actually uses. Gradient-based estimators
         // (FOCE/FOCEI/GN) are driven by the inner-loop gradient; IMP consumes
         // the EBE Hessian built via that same route. SAEM is sampling-based, so
@@ -1449,16 +1986,13 @@ fn fit_inner(
     // #254: refuse a prior that cannot be applied, before any optimizer runs.
     // See `check_parameter_priors` for why an unapplied prior is an error and
     // not a warning.
-    first_error(&crate::api::validation::check_parameter_priors(
-        model,
-        init_params,
-        options,
-    ))?;
+    first_error(&crate::api::validation::check_parameter_priors(model, init_params, options))?;
 
     // An initial estimate that packs strictly outside its own box and is
     // silently clamped there (#1251). Computed **once**, into a local: it
     // returns a mix of errors (a θ outside the user's own declared range) and
-    // warnings (the internal Ω / Σ / hidden-θ-cap rails), and `first_error`
+    // warnings (the internal Ω / Σ / hidden-θ-cap rails, and that same θ on an
+    // evaluation-only run, #2865), and `first_error`
     // consumes only the errors. The non-errors are pushed into
     // `accumulated_warnings` at the `option_diags` block below — which is not
     // declared until ~50 lines from here, so this cannot simply be inlined.
@@ -1474,10 +2008,7 @@ fn fit_inner(
     // What the covariance step differentiates: a `profile`d block's levels (#1065) are
     // re-profiled inside its stencil, not stenciled, so its cost and its scale routing
     // read the structural count.
-    let profiled = model
-        .indiv_param_partials
-        .theta_blocks
-        .profiled_theta_indices();
+    let profiled = model.indiv_param_partials.theta_blocks().profiled_theta_indices();
     let n_params_pre = held_mask
         .iter()
         .enumerate()
@@ -1487,11 +2018,7 @@ fn fit_inner(
     // Probe NLopt algorithm availability only when global_search will actually
     // run — otherwise the CRS2-LM warning is misleading for users who never
     // requested it.
-    let nlopt_missing = if options.global_search {
-        probe_nlopt_algorithms()
-    } else {
-        Vec::new()
-    };
+    let nlopt_missing = if options.global_search { probe_nlopt_algorithms() } else { Vec::new() };
 
     // Covariance step cost warning: fire before chain so user sees it
     // immediately. The count is checked arithmetic, so an absurd parameter
@@ -1499,13 +2026,8 @@ fn fit_inner(
     // but suppress the numeric estimate. No note at all when the step will run
     // an estimator that builds no `R` (#1803).
     // The route is predicted from the covariance step's own scope walk (#2054): no note on
-    // the analytic R-matrix, and on the #1514 salvage the note names the declined subset.
-    let covariance_route = crate::estimation::covariance::predicted_r_route(
-        model,
-        population,
-        options,
-        init_params.mixture.is_some(),
-    );
+    // the analytic R-matrix.
+    let covariance_route = crate::estimation::covariance::predicted_r_route(model, options);
     let covariance_cost = crate::estimation::covariance::pre_fit_covariance_cost(
         n_params_pre,
         options,
@@ -1548,13 +2070,8 @@ fn fit_inner(
     //
     // Through the shared filter, so `ferx check` suppresses exactly what `fit()`
     // does — see `reader_warning_suppressed`.
-    accumulated_warnings.extend(
-        population
-            .warnings
-            .iter()
-            .filter(|w| !crate::api::validation::reader_warning_suppressed(model, options, w))
-            .cloned(),
-    );
+    accumulated_warnings
+        .extend(crate::api::validation::reported_reader_warnings(model, options, population));
 
     // Inner-gradient FD-fallback notice for the gradient-driven methods: if some
     // (but not all) subjects fall outside the analytic (adjoint) scope, surface
@@ -1571,10 +2088,17 @@ fn fit_inner(
                 | EstimationMethod::Laplace
         )
     }) {
-        if let Some(w) = crate::estimation::inner_optimizer::fd_fallback_warning(
+        if let Some(w) = crate::estimation::inner_optimizer::fd_fallback_warning_skipping(
             model,
             population,
             &init_params.theta,
+            // Every stage skips a refused subject's EBE search (`InnerSolvePolicy::skip_refused`).
+            chain.iter().all(|&m| {
+                crate::estimation::inner_optimizer::skips_refused_subjects(&FitOptions {
+                    method: m,
+                    ..options.clone()
+                })
+            }),
         ) {
             accumulated_warnings.push(w);
         }
@@ -1585,8 +2109,8 @@ fn fit_inner(
     // is only knowable once the gradient has run — `outer_optimizer::optimize_population`
     // owns the runtime log and pushes the warning onto its own `OuterResult::warnings`.
     // A probe at this point would have to guess a parameter point, and the provider's
-    // declines are parameter-dependent (`moving_bounds_separable` reads the resolved
-    // infusion windows and lag times), so a guess reports fallbacks that never happen.
+    // declines are parameter-dependent (an EBE off a strict mode, a non-finite plan result),
+    // so a guess reports fallbacks that never happen.
 
     // Emit NLopt / covariance warnings before any work starts.
     accumulated_warnings.extend(nlopt_missing.iter().cloned());
@@ -1596,13 +2120,13 @@ fn fit_inner(
     // `check_model_data_warnings` so `ferx check` reports the same findings;
     // message text is unchanged. Probed against `population` (not the pruned
     // copy) and `init_params`, matching the historical inline checks.
-    for d in check_model_data_warnings(model, population, init_params) {
+    for d in check_model_data_warnings(model, all_records_read, init_params) {
         accumulated_warnings.push(d.message);
     }
     // Fit-only, so not in the bundle above that `simulate()` shares (#2459). Reads the
     // censoring method through `bloq_in_force`, armed by `fit_unstamped` (#1824).
     if let Some(d) =
-        crate::api::validation::check_zero_dv_magnitude_only(model, population, init_params)
+        crate::api::validation::check_zero_dv_magnitude_only(model, all_records_read, init_params)
     {
         accumulated_warnings.push(d.message);
     }
@@ -1618,7 +2142,8 @@ fn fit_inner(
         accumulated_warnings.push(d.message.clone());
     }
     // The warning half of the packed-start-in-box check (#1251) — the internal
-    // Ω / Σ / hidden-θ-cap rails. Its error half was consumed by `first_error`
+    // Ω / Σ / hidden-θ-cap rails, a value the packer moved, and a θ outside its
+    // declared range on an evaluation-only run (#2865). Its error half was consumed by `first_error`
     // above, on the same `Vec`, for exactly the reason the comment above gives.
     for d in start_box_diags.iter().filter(|d| !d.is_error()) {
         accumulated_warnings.push(d.message.clone());
@@ -1635,14 +2160,12 @@ fn fit_inner(
     }
     // A `[covariate_nn]` input the data drive into saturation (#2549).
     #[cfg(feature = "nn")]
-    for d in crate::api::validation::check_nn_input_scale(model, population) {
+    for d in crate::api::validation::check_nn_input_scale(model, all_records_read) {
         accumulated_warnings.push(d.message);
     }
-    if let Some(note) = crate::estimation::covariance::pre_fit_covariance_cost_note(
-        n_params_pre,
-        covariance_cost,
-        covariance_route,
-    ) {
+    if let Some(note) =
+        crate::estimation::covariance::pre_fit_covariance_cost_note(n_params_pre, covariance_cost)
+    {
         accumulated_warnings.push(note);
     }
 
@@ -1657,27 +2180,6 @@ fn fit_inner(
         accumulated_warnings.extend(suggested.warnings);
     }
 
-    // Warn if any subject has a non-numeric ID.  sdtab() parses subject IDs
-    // as f64 and falls back to a 1-based loop index when parsing fails; the
-    // fallback produces a misleading ID column that breaks downstream joins.
-    // NONMEM data always uses numeric IDs, so this fires only for malformed
-    // input.
-    let non_numeric_ids: Vec<&str> = population
-        .subjects
-        .iter()
-        .filter(|s| s.id.parse::<f64>().is_err())
-        .map(|s| s.id.as_str())
-        .collect();
-    if !non_numeric_ids.is_empty() {
-        accumulated_warnings.push(format!(
-            "Non-numeric subject IDs detected ({} subject(s), e.g. {:?}). \
-             The sdtab ID column will fall back to a 1-based loop index for \
-             these subjects, which will break any downstream join by ID.",
-            non_numeric_ids.len(),
-            non_numeric_ids.first().unwrap_or(&""),
-        ));
-    }
-
     // Capture initial parameter values after NCA override so the stored
     // values reflect what the optimizer actually started from.  Placed here
     // rather than at the top of the function so that inits_from_nca-derived
@@ -1689,6 +2191,8 @@ fn fit_inner(
 
     let mut total_iterations: usize = 0;
     let mut is_result: Option<ImportanceSamplingResult> = None;
+    // `Some` once a SAEM stage's `ofv` was replaced by its IS / quadrature −2 log L (#2973).
+    let mut saem_objective: Option<SaemObjective> = None;
     // Which stage last **wrote** `result.ofv` — i.e. who owns the number this fit
     // will publish as `FitResult::ofv` (#1303).
     //
@@ -1714,6 +2218,12 @@ fn fit_inner(
     //
     // `None` only until the first stage writes one.
     let mut objective_stage: Option<EstimationMethod> = None;
+    // The options of the stage that owns the published objective, so the post-fit ODE
+    // tolerance check (#2994) re-scores *that* objective under that stage's own method,
+    // `n_agq` and inner settings — an estimating Laplace stage tightens `inner_tol`, which the
+    // top-level options do not carry (#2994 review r2). `None` while no stage the check can
+    // re-score owns it.
+    let mut objective_stage_opts: Option<FitOptions> = None;
     // A VI stage's result must survive later stages of a chain: `method = [vi, imp]`
     // is the *recommended* way to finish a VI fit, and reading `vi` off only the
     // final stage would silently discard it exactly when it was used correctly.
@@ -1853,10 +2363,8 @@ fn fit_inner(
                     } else {
                         "its model/data integrity hashes are unavailable"
                     };
-                    let msg = format!(
-                        "Ignoring checkpoint {} ({}); starting fresh.",
-                        ckpt_path, reason
-                    );
+                    let msg =
+                        format!("Ignoring checkpoint {} ({}); starting fresh.", ckpt_path, reason);
                     if options.verbose {
                         eprintln!("{msg}");
                     }
@@ -1908,9 +2416,7 @@ fn fit_inner(
         // estimates land ~3% off NONMEM LAPLACIAN. L-BFGS on the analytic gradient matches
         // NONMEM to 4-5 significant figures on every parameter, in 0.39 s against FOCEI's
         // 0.29 s. See docs/estimation/agq.qmd. An explicit `optimizer = ...` is honoured.
-        if matches!(method, EstimationMethod::Laplace) && stage_opts.optimizer == Optimizer::Auto {
-            stage_opts.optimizer = Optimizer::NloptLbfgs;
-        }
+        stage_opts.optimizer = stage_optimizer_request(method, stage_opts.optimizer);
         // The **quadrature** methods need a tighter EBE than plain FOCE/FOCEI: their analytic
         // grid gradient assumes b̂ is exactly the mode (Bartlett identity), so a loose b̂ from
         // a poor start yields a non-descent direction that stalls the outer optimizer.
@@ -1939,6 +2445,39 @@ fn fit_inner(
             stage_opts.run_covariance_step = false;
             stage_opts.sir = false;
         }
+        // FOCE without interaction under a density (#2669 review): the Sheiner–Beal marginal
+        // integrates η as Gaussian, so it takes the conditional form instead, and its OFV is
+        // not like-for-like with the Gaussian twin's FOCE OFV.
+        if model.has_densities()
+            && !stage_opts.interaction
+            && matches!(
+                method,
+                EstimationMethod::Foce | EstimationMethod::FoceGn | EstimationMethod::FoceGnHybrid
+            )
+            && !accumulated_warnings.iter().any(|w| w.starts_with("W_DENSITY_FOCE_CONDITIONAL"))
+        {
+            accumulated_warnings.push(
+                "W_DENSITY_FOCE_CONDITIONAL: FOCE without interaction scores a `density` random \
+                 effect with the conditional (FOCEI-style) form, because the Sheiner–Beal \
+                 marginal it uses for Gaussian models integrates η as Gaussian. Its OFV is \
+                 therefore not comparable with the FOCE OFV of a Gaussian model; use FOCEI \
+                 (`interaction = true`) for both models when comparing them."
+                    .to_string(),
+            );
+        }
+        // A density with a kink or an edge (#2669 review, finding 1): the covariance step
+        // differentiates the FOCE/FOCEI/AGQ objective, which reads a prior curvature such a
+        // kind does not have, and SIR's proposal is that step's matrix. Skipped, with the
+        // reason, rather than reported as standard errors.
+        if stage_opts.run_covariance_step || stage_opts.sir {
+            if let Some((k, eta)) = crate::stats::eta_density::kink_kind(model, &stage_params) {
+                stage_opts.run_covariance_step = false;
+                stage_opts.sir = false;
+                if !accumulated_warnings.iter().any(|w| w.starts_with("W_DENSITY_NO_COVARIANCE")) {
+                    accumulated_warnings.push(density_no_covariance_warning(k.name(), &eta));
+                }
+            }
+        }
         // `of_run`, not `from_options`: a model stamped `gradient = fd` (or an SDE model)
         // ran this stage on finite differences under `Auto` options, and the record must
         // say so (#1835).
@@ -1953,12 +2492,7 @@ fn fit_inner(
         last_scoring = Some(stage_scoring);
 
         if options.verbose && n_stages > 1 {
-            eprintln!(
-                "\n── Stage {}/{}: {} ──",
-                stage_idx + 1,
-                n_stages,
-                method.label()
-            );
+            eprintln!("\n── Stage {}/{}: {} ──", stage_idx + 1, n_stages, method.label());
         }
 
         // AGQ evaluation-only stage (`agq_eval_only`): not an estimator. Reconverges the
@@ -1972,48 +2506,17 @@ fn fit_inner(
         // modes) would put the grid in the wrong place. Deterministic throughout, which is
         // the whole point relative to `method = [..., imp]` with `imp_eval_only`.
         if method == EstimationMethod::Laplace && stage_opts.agq_eval_only {
-            let n_nodes = stage_opts.agq_nodes().unwrap_or(1);
-            let mu_k = crate::estimation::parameterization::compute_mu_k(
-                model,
-                &stage_params.theta,
-                stage_opts.mu_referencing,
-            );
-            // Seeded like the estimator stages and `run_covariance` (#1389): at a loose
-            // `inner_tol` the seeded and unseeded solves stop at η̂ that differ at the
-            // ~1e-11 level, and this stage's OFV should agree with the one a preceding
-            // Laplace/AGQ stage reported at the same parameters. Warm from the preceding
-            // stage's joint mode, κ̂ included, so an IOV subject does not restart κ at 0
-            // (#2261).
+            // Warm from the preceding stage's joint mode, κ̂ included, so an IOV subject does
+            // not restart κ at 0 (#2261).
             let warm = result.as_ref().map(|r| {
                 crate::estimation::outer_optimizer::joint_warm_starts(&r.eta_hats, &r.kappas)
             });
-            let (eta_hats, h_matrices, _stats, kappas) =
-                crate::estimation::inner_optimizer::run_inner_loop_warm_seeded(
-                    model,
-                    population,
-                    &stage_params,
-                    stage_opts.inner_maxiter,
-                    stage_opts.inner_tol,
-                    warm.as_deref(),
-                    Some(&mu_k),
-                    stage_opts.min_obs_for_convergence_check as usize,
-                    stage_opts.inner_restarts,
-                    crate::estimation::inner_optimizer::InnerHessianSeed::for_options(&stage_opts),
-                    &stage_opts,
-                );
-            let nll = crate::estimation::agq::agq_population_nll(
-                model,
-                population,
-                &stage_params,
-                &eta_hats,
-                &kappas,
-                n_nodes,
-                stage_opts.hessian_anchor(),
-            );
-            let ofv = 2.0 * nll;
+            let (ofv, eta_hats, h_matrices, kappas) =
+                agq_marginal_at(model, population, &stage_params, warm.as_deref(), &stage_opts);
             // This stage writes `result.ofv` on both branches, so it owns the
             // published objective even though it estimates nothing (#1303).
             objective_stage = Some(method);
+            objective_stage_opts = Some(stage_opts.clone());
             match result.as_mut() {
                 // Chained: keep the estimator's parameters and replace only the OFV, so the
                 // reported objective is the quadrature marginal at the point it reached.
@@ -2033,39 +2536,16 @@ fn fit_inner(
                             ofv,
                         );
                     result = Some(crate::estimation::outer_optimizer::OuterResult {
-                        params: stage_params.clone(),
                         ofv,
                         converged,
-                        n_iterations: 0,
                         eta_hats,
                         h_matrices,
                         kappas,
-                        covariance_matrix: None,
-                        // No covariance step on an evaluation-only stage, so no
-                        // estimator to name (#1382).
-                        covariance_method: None,
-                        covariance_wall_time_secs: 0.0,
                         warnings: gate_warning.into_iter().collect(),
-                        saem_mu_ref_m_step_evals_saved: None,
-                        saem_n_subjects_hmc: None,
-                        saem_mh_accept_tail: None,
-                        ebe_convergence_warnings: 0,
-                        max_unconverged_subjects: 0,
-                        total_ebe_fallbacks: 0,
-                        total_ebe_nm_polished: 0,
-                        final_gradient: None,
-                        final_gradient_source: None,
-                        sir_fallback_proposal: None,
-                        impmap_trace: None,
-                        bayes: None,
-                        cond_dist: None,
-                        packed_estimate: None,
-                        left_init: None,
-                        stationary_start: false,
-                        vi: None,
-                        start_eval: None,
-                        mcem_lowest_objective: None,
-                        mixture_posteriors: None,
+                        // No covariance step on an evaluation-only stage, so no estimator to name (#1382).
+                        ..crate::estimation::outer_optimizer::OuterResult::from_params(
+                            stage_params.clone(),
+                        )
                     });
                 }
             }
@@ -2105,6 +2585,7 @@ fn fit_inner(
                         stage_opts.inner_restarts,
                         crate::estimation::inner_optimizer::InnerHessianSeed::None,
                         &stage_opts,
+                        crate::estimation::inner_optimizer::PrevEtas::Placeholder,
                     );
                 let nll = crate::estimation::outer_optimizer::pop_nll(
                     model,
@@ -2124,6 +2605,7 @@ fn fit_inner(
                 // `result.ofv` alone, so `objective_stage` must stay pointing at
                 // that estimator — which is the #1303 review's P1.
                 objective_stage = Some(method);
+                objective_stage_opts = None;
                 let ofv = 2.0 * nll;
                 let mut converged = true;
                 let gate_warning = crate::estimation::outer_optimizer::gate_converged_on_objective(
@@ -2131,39 +2613,16 @@ fn fit_inner(
                     ofv,
                 );
                 result = Some(crate::estimation::outer_optimizer::OuterResult {
-                    params: stage_params.clone(),
                     ofv,
                     converged,
-                    n_iterations: 0,
                     eta_hats,
                     h_matrices,
                     kappas,
-                    covariance_matrix: None,
-                    // No covariance step on an evaluation-only stage, so no
-                    // estimator to name (#1382).
-                    covariance_method: None,
-                    covariance_wall_time_secs: 0.0,
                     warnings: gate_warning.into_iter().collect(),
-                    saem_mu_ref_m_step_evals_saved: None,
-                    saem_n_subjects_hmc: None,
-                    saem_mh_accept_tail: None,
-                    ebe_convergence_warnings: 0,
-                    max_unconverged_subjects: 0,
-                    total_ebe_fallbacks: 0,
-                    total_ebe_nm_polished: 0,
-                    final_gradient: None,
-                    final_gradient_source: None,
-                    sir_fallback_proposal: None,
-                    impmap_trace: None,
-                    bayes: None,
-                    cond_dist: None,
-                    packed_estimate: None,
-                    left_init: None,
-                    stationary_start: false,
-                    mixture_posteriors: None,
-                    vi: None,
-                    start_eval: None,
-                    mcem_lowest_objective: None,
+                    // No covariance step on an evaluation-only stage, so no estimator to name (#1382).
+                    ..crate::estimation::outer_optimizer::OuterResult::from_params(
+                        stage_params.clone(),
+                    )
                 });
             }
             let prev = result.as_ref().expect(
@@ -2235,6 +2694,29 @@ fn fit_inner(
                             msg
                         });
                     }
+                    // `[saem, imp]` + `imp_eval_only` is NONMEM's `SAEM` → `IMP EONLY=1`
+                    // workflow spelled out: as NONMEM's final `$EST` step's value does, its IS
+                    // value becomes the reported objective under `saem_ofv = saem` (the
+                    // default) or `imp` (#2973). This is the terminal stage (validation), so
+                    // nothing later overwrites it.
+                    let after_saem =
+                        chain[..stage_idx].iter().rev().find(|m| !eval_only_methods.contains(m))
+                            == Some(&EstimationMethod::Saem);
+                    if after_saem
+                        && matches!(stage_opts.saem_ofv, SaemOfv::Saem | SaemOfv::Imp)
+                        && r.minus2_log_likelihood.is_finite()
+                    {
+                        if let Some(prev) = result.as_mut() {
+                            saem_objective = Some(SaemObjective {
+                                kind: SaemOfv::Imp,
+                                mc_standard_error: Some(r.mc_standard_error),
+                                n_samples: Some(r.n_samples),
+                                n_nodes: None,
+                                foce_ofv: prev.ofv,
+                            });
+                            prev.ofv = r.minus2_log_likelihood;
+                        }
+                    }
                     is_result = Some(r);
                 }
                 Err(e) => {
@@ -2256,7 +2738,7 @@ fn fit_inner(
                 // Warm-start the first MAP inner loop from the preceding stage's
                 // EBEs when chained (e.g. [focei, impmap] / [saem, impmap]).
                 let warm = result.as_ref().map(|r| r.eta_hats.as_slice());
-                crate::estimation::impmap::run_impmap(
+                crate::estimation::impmap::run_impmap_stage(
                     model,
                     population,
                     &stage_params,
@@ -2291,7 +2773,7 @@ fn fit_inner(
                 // reaches here. Warm-start from the preceding stage's EBEs when
                 // chained (e.g. [saem, imp]).
                 let warm = result.as_ref().map(|r| r.eta_hats.as_slice());
-                crate::estimation::impmap::run_imp(
+                crate::estimation::impmap::run_imp_stage(
                     model,
                     population,
                     &stage_params,
@@ -2312,12 +2794,7 @@ fn fit_inner(
             // parameters; `check_profiled_levels` has refused every method but foce, focei
             // and laplace at one node. A run that did not leave its start is probed
             // (#2591), as on every other outer optimizer.
-            _ if !model
-                .indiv_param_partials
-                .theta_blocks
-                .profiled_names()
-                .is_empty() =>
-            {
+            _ if !model.indiv_param_partials.theta_blocks().profiled_names().is_empty() => {
                 floor_escaped(model, population, &stage_params, &stage_opts, |p, o| {
                     crate::estimation::profile::optimize_profiled_probed(model, population, p, o)
                 })
@@ -2338,10 +2815,8 @@ fn fit_inner(
         }
         stage_params = stage_result.params.clone();
         total_iterations += stage_result.n_iterations;
-        for w in stage_result
-            .warnings
-            .iter()
-            .filter(|w| keep_gn_zero_eta_warning(w, is_last_estimating))
+        for w in
+            stage_result.warnings.iter().filter(|w| keep_gn_zero_eta_warning(w, is_last_estimating))
         {
             accumulated_warnings.push(if n_stages > 1 {
                 format!("[{}] {}", method.label(), w)
@@ -2352,7 +2827,69 @@ fn fit_inner(
         // An estimating stage replaces the whole `OuterResult`, objective included,
         // so it becomes the owner of the published `ofv` (#1303).
         objective_stage = Some(method);
+        objective_stage_opts = Some(stage_opts.clone());
         result = Some(stage_result);
+
+        // SAEM's reported objective (#2973): by default NONMEM's SAEM objective (SAEMOBJ),
+        // or by `saem_ofv` the importance-sampled / quadrature −2 log L; the FOCE/Laplace
+        // value moves to `SaemObjective::foce_ofv`. A chain that carries its own evaluator
+        // stage after SAEM (`imp_eval_only` / `agq_eval_only`) is explicit and handled by
+        // that stage; an eval-only flag naming a method the chain does not run is inert and
+        // does not count. Best-effort like the IMP marginal below: a model the evaluator
+        // cannot score keeps the FOCE/Laplace `ofv`, with a warning.
+        if method == EstimationMethod::Saem
+            && is_last_estimating
+            && stage_idx + 1 == chain.len()
+            && stage_opts.saem_ofv != SaemOfv::Focei
+        {
+            let prev = result.as_mut().expect("stage result was just set");
+            let mut tried = stage_opts.saem_ofv;
+            let outcome = loop {
+                let attempt = saem_reported_objective(model, population, prev, &stage_opts, tried)
+                    .and_then(|x| {
+                        if x.0.is_finite() {
+                            Ok(x)
+                        } else {
+                            Err(format!("the value is not finite ({})", x.0))
+                        }
+                    });
+                match attempt {
+                    Ok(x) => break Some(x),
+                    Err(e) if tried == SaemOfv::Saem => {
+                        accumulated_warnings.push(format!(
+                            "saem_ofv = saem unavailable ({e}); reporting the importance-sampled \
+                             −2 log L instead."
+                        ));
+                        tried = SaemOfv::Imp;
+                    }
+                    Err(e) if tried == SaemOfv::Agq => {
+                        accumulated_warnings.push(format!(
+                            "saem_ofv = agq unavailable ({e}); reporting the importance-sampled \
+                             −2 log L instead."
+                        ));
+                        tried = SaemOfv::Imp;
+                    }
+                    Err(e) => {
+                        accumulated_warnings.push(format!(
+                            "SAEM objective: importance-sampled −2 log L skipped ({e}); \
+                             reporting the FOCE/Laplace OFV."
+                        ));
+                        break None;
+                    }
+                }
+            };
+            if let Some((ofv, obj, is)) = outcome {
+                if let Some(msg) = is
+                    .as_ref()
+                    .and_then(crate::estimation::importance_sampling::marginal_reliability_warning)
+                {
+                    accumulated_warnings.push(msg);
+                }
+                prev.ofv = ofv;
+                saem_objective = Some(obj);
+                is_result = is;
+            }
+        }
 
         // NONMEM-comparable IMP / IMPMAP objective. The reported `OuterResult.ofv`
         // is a final FOCE *Laplace* pass (kept for cross-method AIC/BIC
@@ -2370,38 +2907,13 @@ fn fit_inner(
         if is_last_estimating && matches!(method, EstimationMethod::Imp | EstimationMethod::Impmap)
         {
             let r = result.as_ref().expect("stage result was just set");
-            let mut marg_opts = stage_opts.clone();
-            // `run_importance_sampling` reads the `imp_*` knobs; for IMPMAP map the
-            // `impmap_*` knobs onto them so the final eval mirrors the method's
-            // own sample count / proposal df / seed.
-            if method == EstimationMethod::Impmap {
-                marg_opts.imp_samples = stage_opts.impmap_samples;
-                marg_opts.imp_seed = stage_opts.impmap_seed;
-                marg_opts.imp_low_ess_threshold = stage_opts.impmap_low_ess_threshold;
-                // A Gaussian IMPMAP proposal (`impmap_proposal_df = ∞`, opt-in)
-                // is one the IS evaluator could sample (#2651), but its light
-                // tails leave the weights unbounded. The marginal is
-                // proposal-independent in expectation, so evaluate under a
-                // finite-t proposal instead (heavier tails ⇒ bounded weights).
-                // The default `impmap_proposal_df = 4` passes through unchanged.
-                let df = stage_opts.impmap_proposal_df;
-                marg_opts.imp_proposal_df = if df.is_finite() && df >= 1.0 { df } else { 5.0 };
-            }
-            let marg_call = if model.mixture.is_some() {
-                crate::estimation::importance_sampling::run_importance_sampling_mixture(
-                    model, population, &r.params, &marg_opts,
-                )
-            } else {
-                crate::estimation::importance_sampling::run_importance_sampling(
-                    model,
-                    population,
-                    &r.params,
-                    &r.eta_hats,
-                    &r.h_matrices,
-                    &r.kappas,
-                    &marg_opts,
-                )
-            };
+            let marg_call = crate::estimation::impmap::evaluate_final_marginal(
+                model,
+                population,
+                r,
+                &stage_opts,
+                method,
+            );
             match marg_call {
                 Ok(is) => {
                     if let Some(msg) =
@@ -2429,6 +2941,50 @@ fn fit_inner(
     }
 
     let mut result = result.expect("method chain must have at least one stage");
+    // A density with a kink or an edge (#2669 review, finding 1): the FOCE/Laplace pass an
+    // IMP / IMPMAP fit reports, and the one SAEM keeps as a diagnostic, read a prior
+    // curvature the kind does not have. IMP reports its importance-sampling marginal
+    // instead, which scores the prior itself; no number is reported where none is valid.
+    let mut ofv_is_importance_sampling = false;
+    if let Some((k, eta)) = crate::stats::eta_density::kink_kind(model, &stage_params) {
+        // The last estimating stage, or the evaluator of an evaluation-only run.
+        let last = chain
+            .iter()
+            .rev()
+            .copied()
+            .find(|m| !eval_only_methods.contains(m))
+            .or_else(|| chain.last().copied());
+        if let Some(o) = saem_objective.as_mut() {
+            o.foce_ofv = f64::NAN;
+        }
+        // A trailing `agq_eval_only` stage's quadrature is the reported `ofv`, and it
+        // integrates the prior itself: it stands.
+        let reports_laplace = !options.agq_eval_only
+            && (matches!(last, Some(EstimationMethod::Imp | EstimationMethod::Impmap))
+                || (last == Some(EstimationMethod::Saem) && saem_objective.is_none()));
+        if reports_laplace {
+            match is_result.as_ref().filter(|is| is.minus2_log_likelihood.is_finite()) {
+                Some(is) => {
+                    result.ofv = is.minus2_log_likelihood;
+                    ofv_is_importance_sampling = true;
+                }
+                None => {
+                    result.ofv = f64::NAN;
+                    accumulated_warnings.push(format!(
+                        "W_DENSITY_NO_OBJECTIVE: `{eta}` follows `density {}`, which has a kink \
+                         or an edge, so the FOCE/Laplace objective does not apply to it, and no \
+                         importance-sampling −2 log L was evaluated to report instead: `ofv` is \
+                         NaN and there is no AIC or BIC. See the warning above for why the \
+                         marginal is missing.",
+                        k.name()
+                    ));
+                }
+            }
+        }
+    }
+    // Estimation is over: its plans go before the post-fit phases record their own, so the
+    // post-fit peak replaces the estimation plateau instead of stacking on it (#3077).
+    crate::parser::model_parser::rhs_regcode::kernel_jit::release_fit_plans();
     // Overwrite with chain-aware totals
     result.n_iterations = total_iterations;
 
@@ -2459,40 +3015,22 @@ fn fit_inner(
 
     result.warnings = accumulated_warnings;
 
-    // Thread efficiency warnings (post-chain, uses n_threads_used captured above).
-    let n_subjects = population.subjects.len();
-    if n_subjects > 0 && n_threads_used > n_subjects {
-        // `threads = 0` is not a valid Rayon pool size, so for n_subjects = 1
-        // we still suggest a 1-thread pool.
-        let suggested = n_subjects.max(1);
-        result.warnings.push(format!(
-            "{} threads configured but only {} subject(s) — consider threads = {} to reduce \
-             scheduling overhead (no speed benefit beyond n_subjects)",
-            n_threads_used, n_subjects, suggested
-        ));
-    }
-    // SAEM-specific: MH scheduling has higher per-subject overhead than FOCE.
-    // Skip when n_subjects < 2 (n_subjects/2 = 0 is meaningless and the prior
-    // warning already covers the n_threads > n_subjects case).
-    if chain.iter().any(|&m| m == EstimationMethod::Saem) && n_subjects >= 2 {
-        let suggested = (n_subjects / 2).max(1);
-        if n_threads_used > suggested {
-            result.warnings.push(format!(
-                "SAEM with more threads than subjects/2 may be slower due to MH scheduling \
-                 overhead. Consider threads = {} for SAEM.",
-                suggested
-            ));
-        }
-    }
+    // Thread warnings (post-chain, uses n_threads_used captured above): where the count
+    // came from, an unusable `RAYON_NUM_THREADS`, oversubscribed cores (#2800, #1811), and
+    // more workers than subjects.
+    result.warnings.extend(crate::pool::fit_thread_warnings(
+        options.threads,
+        n_threads_used,
+        population.subjects.len(),
+        chain.iter().any(|&m| m == EstimationMethod::Saem),
+    ));
 
     // Compute per-subject diagnostics. For a mixture (#985) each subject's
     // diagnostics are evaluated under its own MIXEST class: `result.eta_hats` are
     // the winning class's EBEs, so predictions built with `MIXNUM` at the class-1
     // default would mix a class-2 η̂ with class-1 typical values.
-    let mixest_classes: Option<Vec<usize>> = result
-        .mixture_posteriors
-        .as_ref()
-        .map(|mp| mp.mixest.clone());
+    let mixest_classes: Option<Vec<usize>> =
+        result.mixture_posteriors.as_ref().map(|mp| mp.mixest.clone());
     // Report the last estimating stage using the same evaluator classification as
     // covariance and diagnostics. Neither evaluation-only IMP nor an AGQ readout
     // changes the estimator that produced the parameters. Preserve the full chain.
@@ -2527,59 +3065,57 @@ fn fit_inner(
     // subjects (#1329) and `SolverStatsScope` is thread-local — a scope held on this thread
     // would have reported zero of everything. The `bool` is what the `.then()` used to decide.
     let ode_model = integrates_odes(model);
-    let (mut subjects, mut ode_solver_stats) = compute_subject_results(
-        model,
-        population,
-        &result.params,
-        &result.eta_hats,
-        &result.h_matrices,
-        &result.kappas,
-        options.interaction,
-        mixest_classes.as_deref(),
-        ode_model,
-    );
-    // The prediction sweep above is `f64`, so the guard's jet-finiteness clause — the one
-    // decision only a dual solve can take (#1204) — leaves no trace in it. One analytic
-    // sensitivity solve per subject is what makes that clause reportable: the solve the fit's
-    // gradient ran throughout, run once more at the estimates the fit reports. No-ops for
-    // every model not on the analytic ODE sensitivity path, and for every FD fit.
-    //
-    // It gets its **own** scopes, and exactly one field crosses back. Sharing the prediction
-    // pass's scope would double every step, clamp and escalation count across two different
-    // solves — and worse, a `min_dt` clamp that happened only in the gradient solve would
-    // fire the warning's clamp clause, which tells the user their *predictions* were
-    // freeze-padded. Only `auto_stiff_rejected_jets` describes something the prediction pass
-    // structurally cannot observe, so only it is carried over.
-    if ode_model {
-        ode_solver_stats.auto_stiff_rejected_jets = sweep_sensitivity_solver_stats(
+    // A quadrature objective's own `(n_agq, anchor)`, so each subject's contribution is its
+    // term (#3149). Not a mixture's: its class-marginal is not split by subject.
+    let agq_term = objective_stage_opts
+        .as_ref()
+        .filter(|_| mixest_classes.is_none())
+        .and_then(|o| Some((o.agq_nodes()?, o.hessian_anchor())));
+    let t_subject_results = std::time::Instant::now();
+    // The SS non-convergence notes this fit reports are this pass's, at its estimates (#1522).
+    let ((mut subjects, ode_solver_stats), ss_notes) = crate::dosing::ss_notes_at_estimates(|| {
+        compute_subject_results(
             model,
             population,
             &result.params,
             &result.eta_hats,
+            &result.h_matrices,
+            &result.kappas,
+            options.interaction,
             mixest_classes.as_deref(),
+            agq_term,
+            ode_model,
         )
-        .auto_stiff_rejected_jets;
-    }
+    });
+    result.warnings.extend(ss_notes);
+    let subject_results_wall_time_secs = t_subject_results.elapsed().as_secs_f64();
+    // No second, sensitivity sweep here (#3076). One used to run the analytic η-Hessian per
+    // subject at the estimates, for the one counter an `f64` pass cannot set,
+    // `auto_stiff_rejected_jets` — but the derivative solves are compiled plans whose ODE loops
+    // integrate on the value lane, where the jet clause cannot fire either, so it read zero
+    // while costing gigabytes on a large ODE model.
 
     // Mixture (#977 Phase 5): thread the converged per-subject posteriors onto
     // each SubjectResult so output.rs can emit the PMIX_1..PMIX_K and MIXEST
     // columns. MIXEST is stored 1-based to match the NONMEM `MIXEST` convention.
     if let Some(mp) = &result.mixture_posteriors {
-        for (sr, (pmix, mixest)) in subjects
-            .iter_mut()
-            .zip(mp.pmix.iter().zip(mp.mixest.iter()))
-        {
+        for (sr, (pmix, mixest)) in subjects.iter_mut().zip(mp.pmix.iter().zip(mp.mixest.iter())) {
             sr.pmix = Some(pmix.clone());
             sr.mixest = Some(mixest + 1);
         }
+        // #2907: a fit that ends with two classes merged, or one class empty, has fewer
+        // distinct classes than `nsub` — often a local optimum the user should know about.
+        let collapse = crate::estimation::mixture::merged_classes_from(&mp.class_nll, &mp.pmix);
+        result.warnings.extend(crate::estimation::mixture::merged_classes_warning(&collapse));
     }
 
     // Post-fit: compute [derived] and [output] columns, and populate per_obs_tad
     // (with individual lagtime) for the mandatory TAD column in output.rs.
-    if !model.derived_exprs.is_empty() || !model.output_columns.is_empty() || model.has_lagtime() {
+    if !model.derived_exprs.is_empty() || !model.output_columns.is_empty() || model.has_dose_lag() {
         compute_extra_output_columns(
             model,
-            population,
+            all_records,
+            values,
             &result.params.theta,
             &result.kappas,
             &mut subjects,
@@ -2600,22 +3136,51 @@ fn fit_inner(
             // `population` already carries the labels a derived `iov_occasion` rule gives
             // (`fitted_population`), so there is no rule to apply here (#1980).
             None,
+            options.npde_match,
         )?;
         // The reference distribution's flip-flop count (#1928) has no other channel: the
         // η = 0 refusal and the #785 EBE warning never see the reference draws. Only that
         // one — the no-occasion warning is the fit's own, already reported for the fit.
-        result.warnings.extend(
-            npde_warnings
-                .into_iter()
-                .filter(|w| w.starts_with("W_SIMULATED_FLIP_FLOP")),
-        );
+        result
+            .warnings
+            .extend(npde_warnings.into_iter().filter(|w| w.starts_with("W_SIMULATED_FLIP_FLOP")));
         for (sr, sn) in subjects.iter_mut().zip(per_subj) {
             sr.npde = sn.npde;
             sr.npd = sn.npd;
+            sr.epred = sn.epred;
+            sr.pwres = sn.pwres;
         }
     }
 
-    let n_obs = population.n_obs();
+    // The single-event time-to-event records' npde (#1889), from draws of their own, so
+    // the Gaussian scores above are what they are without it. A model with no TTE
+    // endpoint makes no call. An input the score would be wrong on (repeated events,
+    // competing risks, left truncation, an interval-censored record) and a failed
+    // reference simulation are a warning, never a failed fit: those fits succeeded
+    // before the score existed.
+    #[cfg(feature = "survival")]
+    if options.npde_nsim > 0 && !model.tte_cmts().is_empty() {
+        let (scores, npde_warnings) = crate::stats::npde::compute_tte_npde_for_fit(
+            model,
+            population,
+            &result.params,
+            options.npde_nsim,
+            options.npde_seed,
+            None,
+        );
+        if let Some(per_subj) = scores {
+            // One score per record, in `tte_rows` order; a subject with no TTE record
+            // has neither. Zipped by subject, never flattened.
+            for (sr, scores) in subjects.iter_mut().zip(per_subj) {
+                for (row, score) in sr.tte_rows.iter_mut().zip(scores) {
+                    row.npde = score.npde;
+                }
+            }
+        }
+        result.warnings.extend(npde_warnings);
+    }
+
+    let n_obs = population.n_scored_records();
     // #1065: a profiled block's levels are held from the optimizer but estimated from
     // the data, so they count — the profiled and unprofiled fits of one model report one
     // `n_parameters` and one BIC.
@@ -2643,27 +3208,26 @@ fn fit_inner(
     let prior_summary = prior_set.summarize(&packed_final);
     let ofv_data = result.ofv;
     let ofv = ofv_data + ofv_prior;
-    let aic = ofv_data + 2.0 * n_params as f64;
-    // BIC = OFV + k·ln(n). For TTE-only models n_obs == 0 (no Gaussian records),
-    // giving ln(0) = -inf. Use total record count (Gaussian + TTE) so BIC is finite.
-    #[cfg(feature = "survival")]
-    let n_for_bic: usize = n_obs
-        + population
-            .subjects
-            .iter()
-            .map(|s| s.obs_records.len())
-            .sum::<usize>();
-    #[cfg(not(feature = "survival"))]
-    let n_for_bic: usize = n_obs;
-    let bic = if n_for_bic > 0 {
-        ofv_data + n_params as f64 * (n_for_bic as f64).ln()
-    } else {
-        f64::NAN
+    // The SAEM objective (`saem_ofv = saem`) is NONMEM's SAEMOBJ, not a likelihood: no
+    // information criterion exists for it, so AIC/BIC are `None` (#2973). Every other
+    // reported objective (FOCE/Laplace, IS, AGQ) is a likelihood and they are built from it.
+    let ic_ofv: Option<f64> = match &saem_objective {
+        Some(o) if o.kind == SaemOfv::Saem => None,
+        _ => Some(ofv_data),
     };
+    // A non-finite value (a VI fit with no objective, a record-free BIC) is `None` too: one
+    // way to say "no information criterion", and a `.fitrx` round trip that is lossless.
+    let aic = ic_ofv.map(|o| o + 2.0 * n_params as f64).filter(|v| v.is_finite());
+    // BIC = ofv_data + k·ln(n), n every scored record (Gaussian and non-Gaussian), so an
+    // endpoint-only fit's BIC is finite.
+    let bic = ic_ofv
+        .filter(|_| n_obs > 0)
+        .map(|o| o + n_params as f64 * (n_obs as f64).ln())
+        .filter(|v| v.is_finite());
     // Delattre class tally behind the BIC variants (#1177): the same packed
     // held mask `n_params` was counted from, split by segment.
     let bic_inputs =
-        crate::model_selection::bic_inputs_for(model, init_params, &counted_mask, n_for_bic);
+        crate::model_selection::bic_inputs_for(model, init_params, &counted_mask, n_obs);
     debug_assert_eq!(
         bic_inputs.n_free(),
         n_params,
@@ -2675,6 +3239,8 @@ fn fit_inner(
         extract_standard_errors(&result.covariance_matrix, &result.params);
     let se_residual_correlations =
         extract_residual_correlation_se(&result.covariance_matrix, &result.params);
+    let se_mixture_overrides =
+        crate::api::extract_mixture_override_se(&result.covariance_matrix, &result.params);
 
     // Optional SIR step
     let mut warnings = result.warnings;
@@ -2683,6 +3249,9 @@ fn fit_inner(
     // `rebuild_warnings_structured` prefers these over re-classifying the string.
     let mut native_warnings: Vec<WarningEntry> = Vec::new();
 
+    // A `[derived]` IPRED/PRED read on a dense model grid (#3423) for a subject whose
+    // prediction engine has no readouts: NaN, said once.
+    warnings.extend(crate::pk::readouts::dense_unsupported_warning(model, &all_records.subjects));
     // Warn when [derived] expressions that reference compartments[i] will
     // silently evaluate to NaN due to unsupported model/subject configurations.
     // Gate on `uses_compartments` so that a `[derived]` block with only IPRED/DV
@@ -2704,7 +3273,7 @@ fn fit_inner(
         // actually serves it (#1855).
         warnings.extend(derived_cmt_time_varying_warnings(
             model,
-            population,
+            all_records,
             &result.params.theta,
             &result.eta_hats,
             &result.kappas,
@@ -2718,7 +3287,9 @@ fn fit_inner(
         // An `[odes] init(...)` re-seeded at a reset reads the reset row's own snapshot
         // in the state pass, as `ipred` does (#1133, #2133); only the disposition stays
         // at the first-observation snapshot, which W_DERIVED_CMT_TV_ODE above covers.
-        if model.ode_spec.is_none() && population.subjects.iter().any(|s| s.has_resets()) {
+        // A reset on the subject's first record is a no-op, so its states exist (#3094).
+        if model.ode_spec.is_none() && all_records.subjects.iter().any(|s| s.has_effective_resets())
+        {
             warnings.push(
                 "W_DERIVED_CMT_RESET_ANALYTICAL: analytical model with EVID=3/4 \
                  reset events — compartment states and compartment-based integrals \
@@ -2750,7 +3321,7 @@ fn fit_inner(
         // per-obs compartment states return empty (→ NaN) rather than report
         // silently-wrong amounts.
         if model.ode_spec.is_none()
-            && population
+            && all_records
                 .subjects
                 .iter()
                 .any(|s| crate::pk::dose_needs_event_walk(model.pk_model, s))
@@ -2779,15 +3350,9 @@ fn fit_inner(
     // `final_method`, not `options.method` (the chain's last stage): under `[foce, imp]` +
     // `imp_eval_only` the estimates are FOCE-M3 though the last stage is IMP (#1726).
     if matches!(model.bloq_in_force(), BloqMethod::M3)
-        && matches!(
-            final_method,
-            EstimationMethod::Foce | EstimationMethod::FoceGn
-        )
+        && matches!(final_method, EstimationMethod::Foce | EstimationMethod::FoceGn)
         && !options.interaction
-        && population
-            .subjects
-            .iter()
-            .any(|s| s.has_censored_observation())
+        && population.subjects.iter().any(|s| s.has_censored_observation())
     {
         warnings.push(
             "M3 censoring under FOCE uses non-interaction (Sheiner–Beal) semantics; \
@@ -2901,11 +3466,14 @@ fn fit_inner(
 
     // Flush and close the trace file; capture path for FitResult. Guarded on
     // having installed one — see the `trace_installed` comment above.
-    let trace_path = if trace_installed {
-        crate::estimation::trace::finish()
-    } else {
-        None
-    };
+    let trace_path = if trace_installed { crate::estimation::trace::finish() } else { None };
+    // The file is a temporary one, so the fit keeps its text. `None` here leaves
+    // `trace_path` as the only record, which a bundle cannot carry.
+    let trace_csv = trace_path.as_deref().and_then(|path| {
+        std::fs::read_to_string(path)
+            .map_err(|e| warnings.push(format!("could not read trace file {path}: {e}")))
+            .ok()
+    });
 
     // Estimation completed: delete the resume checkpoint (nothing left to
     // resume). Any post-estimation error below still returns Err, but a fresh
@@ -3015,26 +3583,34 @@ fn fit_inner(
         // subjects (#2038) and rereads the label from them (#2265) — after the
         // de-duplication, which matches the estimator's copy on the sentence both
         // share before any reread.
-        // The contributions are the post-hoc FOCE/FOCEI score whatever produced the
-        // objective, so the source says which, and the scorer splits out the terms the
-        // predictions cannot describe (#2267).
+        // The source says what the contributions score, and the scorer splits out the terms
+        // the predictions cannot describe (#2267): under quadrature only the data terms, as
+        // the FOCE/FOCEI curvature parts are not parts of its term (#3149). The quadrature
+        // term itself is then scored first, so a subject with no non-Gaussian data term
+        // still names the term that failed (#3195).
         let source = ContributionSource::of(
             objective_stage,
             options,
             mixest_classes.is_some(),
             ofv_prior,
+            saem_objective.as_ref().map(|o| o.kind),
         );
         let scorer = |i: usize, data: &Subject, s: &SubjectResult| {
-            contribution_terms(
+            let quadrature = agq_term.map(|(n_agq, _)| super::postfit::ContributionTerm {
+                name: format!("quadrature marginal (n_agq = {n_agq})"),
+                nll: s.ofv_contribution / 2.0,
+            });
+            let data_terms = contribution_terms(
                 model,
                 data,
                 &result.params,
                 &s.eta,
-                result.h_matrices.get(i),
+                result.h_matrices.get(i).filter(|_| agq_term.is_none()),
                 options.interaction,
                 result.kappas.get(i).map_or(&[][..], |k| k.as_slice()),
                 mixest_classes.as_ref().and_then(|m| m.get(i).copied()),
-            )
+            );
+            quadrature.into_iter().chain(data_terms).collect()
         };
         let msg = name_nonfinite_subjects(
             msg,
@@ -3050,7 +3626,9 @@ fn fit_inner(
         warnings.push(msg);
         native_warnings.push(entry);
     }
-    if let Some((msg, entry)) = runaway_guard_warning(&mut converged, &result.params) {
+    if let Some((msg, entry)) =
+        runaway_guard_warning_for(&mut converged, &result.params, result.covariance_matrix.as_ref())
+    {
         warnings.push(msg);
         native_warnings.push(entry);
     }
@@ -3071,6 +3649,18 @@ fn fit_inner(
         warnings.push(msg);
         native_warnings.push(entry);
     }
+    // Every IMP / IMPMAP run stops at its iteration limit, finished or not (#2686).
+    if let Some((msg, entry)) = mcem_settling_warning(
+        &mut converged,
+        result.mcem_objective_trail.as_ref(),
+        is_result.as_ref().map(|r| crate::estimation::impmap::FinalMarginal {
+            value: r.minus2_log_likelihood,
+            mc_se: r.mc_standard_error,
+        }),
+    ) {
+        warnings.push(msg);
+        native_warnings.push(entry);
+    }
     // ODE-solver health at the final estimates (#1080 Part B): min-`dt` clamps, `auto`
     // escalations, and escalations the guard discarded — none of which any production path
     // reported before. Emitted typed at source, at `Info` severity when the only thing to
@@ -3082,6 +3672,95 @@ fn fit_inner(
     ) {
         warnings.push(msg);
         native_warnings.push(entry);
+    }
+    // The final `H` of an integrated model on the FD route, where the tighter solve the
+    // Jacobian runs at could not finish (#2701). That solve is no part of the prediction
+    // pass, so `ode_solver_stats` above cannot see it. A mixture's objective reads every
+    // contributing class's `H`, of which `result` keeps one, so its evaluation counted them.
+    let fd_h_redone = result.mixture_posteriors.as_ref().map_or_else(
+        || {
+            crate::estimation::inner_optimizer::fd_h_subjects_redone(
+                model,
+                population,
+                &result.params,
+                &result.eta_hats,
+                &result.kappas,
+            )
+        },
+        |posteriors| posteriors.n_fd_h_redone,
+    );
+    if let Some((msg, entry)) =
+        super::postfit::fd_h_not_tightened_warning(fd_h_redone, population.subjects.len())
+    {
+        warnings.push(msg);
+        native_warnings.push(entry);
+    }
+    // Whether the OFV is settled at the ODE tolerance the fit integrated at (#2994): the EBEs
+    // and the objective re-solved once at one decade tighter. The objective checked is the
+    // one published, so its stage is the tracked owner of `ofv` (`objective_stage`), not
+    // `final_method`: a trailing `agq_eval_only` readout publishes its quadrature marginal
+    // while the stored modes stay the estimator's, so its check runs under the readout's own
+    // options; an estimating owner is checked under its own stage options too, not the
+    // top-level ones. Both sides re-find the modes the same way from the stored ones, so only
+    // the tolerance differs between them (#2994 review r7). A mixture's
+    // objective is the K-class marginal, which this single-population re-score would not
+    // reproduce, and the Monte-Carlo estimators publish an objective it does not compute, so
+    // both are out of scope.
+    let mut ofv_settlement_wall_time_secs = 0.0;
+    {
+        use crate::estimation::ode_tolerance_check as otc;
+        use crate::parser::model_parser::rhs_regcode::kernel_jit::release_fit_plans;
+        // The owner's options are recorded by every stage this check can re-score; an
+        // `imp_eval_only` owner records none and is out of scope anyway.
+        let stage = objective_stage_opts.filter(|o| otc::method_in_scope(o.method));
+        if let (Some(stage), None) = (stage, &result.mixture_posteriors) {
+            // The check re-records every subject at a tighter solver override, which a plan
+            // carries (`Plan::ode_override`): it starts from no plans of the phases before it
+            // (SIR's draws, the output columns) and leaves none behind (#3077).
+            let shift = if otc::tightened_override(model, &stage).is_none() {
+                None
+            } else if !stage.ode_ofv_check {
+                // With the check off, the post-fit pass is the only solver-health reading at
+                // the final estimates, so a damaged solve is not called unaffected (#3154).
+                let unreliable = otc::unclean_integration(&ode_solver_stats).is_some();
+                let (msg, entry) = super::postfit::ode_ofv_check_off_warning(unreliable);
+                warnings.push(msg);
+                native_warnings.push(entry);
+                None
+            } else {
+                let t_check = std::time::Instant::now();
+                release_fit_plans();
+                let shift = otc::ofv_tolerance_shift(
+                    model,
+                    population,
+                    &result.params,
+                    &result.eta_hats,
+                    &result.kappas,
+                    &stage,
+                );
+                release_fit_plans();
+                // A check cancelled mid-pass did not run: its time stays `0.0`.
+                if shift.is_some() {
+                    ofv_settlement_wall_time_secs = t_check.elapsed().as_secs_f64();
+                }
+                shift
+            };
+            match shift {
+                Some(Ok(shift)) => {
+                    if let Some((msg, entry)) = super::postfit::ode_ofv_not_settled_warning(&shift)
+                    {
+                        warnings.push(msg);
+                        native_warnings.push(entry);
+                    }
+                }
+                Some(Err(unchecked)) => {
+                    let (msg, entry) = super::postfit::ode_ofv_not_checked_warning(&unchecked);
+                    warnings.push(msg);
+                    native_warnings.push(entry);
+                }
+                None => {}
+            }
+        }
     }
     // Twin-less transit/IG absorption closed form whose fitted per-subject EBE crosses
     // into the flip-flop regime — a silently degenerate subject the η = 0 fit-start
@@ -3109,6 +3788,11 @@ fn fit_inner(
 
     // Under a `correlation` line the raw IWRES are correlated by construction; the
     // statistic is taken on them decorrelated by the fitted `R` instead (#1081).
+    // Either way each subject's series is split at its residual blocks and at its
+    // occasions when these are parallel (#2798); blocks and occasions that run in
+    // time stay one series (#2829, #2858).
+    // Both are read off `population` — the prepared one this fit scored, whose
+    // occasions carry the `iov_column`, a derived rule's labels or the level cells.
     let (iwres_lag1_r, dw_statistic) = if model.residual_serial.is_some() {
         crate::stats::residual_error::whitened_residual_autocorrelation(
             model,
@@ -3117,14 +3801,19 @@ fn fit_inner(
             &subjects,
         )
     } else {
-        iwres_autocorrelation(&subjects)
+        crate::stats::residual_error::grouped_iwres_autocorrelation(population, &subjects)
     };
 
     // Covariance status. Bayesian fits report posterior credible intervals
     // instead of a Hessian covariance, so the covariance step is never
-    // "requested" for them (reporting it as FAILED would be misleading).
+    // "requested" for them (reporting it as FAILED would be misleading). Nor is
+    // it for a chain with no estimating stage — a standalone `imp_eval_only` /
+    // `agq_eval_only` evaluation owns no step (`covariance_stage`), so with the
+    // default `covariance = true` it read FAILED with no warning, and
+    // `FitResult::status` then printed a covariance failure that never happened
+    // (#2799 r1).
     let covariance_status = resolve_covariance_status(
-        options.run_covariance_step && result.bayes.is_none(),
+        options.run_covariance_step && result.bayes.is_none() && !options.evaluation_only_chain(),
         result.covariance_matrix.is_some(),
         sir_fallback_result.is_some(),
     );
@@ -3134,64 +3823,47 @@ fn fit_inner(
     let (cov_eigenvalues, cov_condition_number) =
         cov_diagnostics(result.covariance_matrix.as_ref());
 
-    // Derive per-eta lognormal flags from mu_refs, keyed by eta name.
-    // Etas absent from mu_refs (conditional / complex / logit) are treated as
-    // additive (false) and a warning is added when they participate in a block.
+    // Per-eta mu-ref log flags, stored on `FitResult::eta_log_transformed`
+    // (and in `.fitrx`). The parameter-scale correlation does not read them:
+    // it is keyed on each ETA's type alone (#3256), because the flag is false
+    // for a log-normal kappa inside `exp(ETA_V + KAPPA_V)`.
     let eta_log_transformed: Vec<bool> = result
         .params
         .omega
         .eta_names
         .iter()
-        .map(|name| {
-            model
-                .mu_refs
-                .get(name)
-                .map(|r| r.log_transformed())
-                .unwrap_or(false)
-        })
+        .map(|name| model.mu_refs.get(name).map(|r| r.log_transformed()).unwrap_or(false))
         .collect();
 
-    let omega_param_corr = compute_param_corr(
-        &result.params.omega.matrix,
-        &eta_log_transformed,
-        &result.params.omega.eta_names,
-        "omega_param_corr",
-        &mut warnings,
-    );
-
-    let omega_iov_param_corr = result.params.omega_iov.as_ref().and_then(|iov| {
-        let kappa_log: Vec<bool> = model
-            .kappa_names
-            .iter()
-            .map(|name| {
-                model
-                    .kappa_mu_refs
-                    .get(name)
-                    .map(|r| r.log_transformed())
-                    .unwrap_or(false)
-            })
-            .collect();
-        compute_param_corr(
-            &iov.matrix,
-            &kappa_log,
-            &model.kappa_names,
-            "omega_iov_param_corr",
-            &mut warnings,
-        )
-    });
+    let (omega_param_corr, omega_iov_param_corr) =
+        super::postfit::param_corrs(model, &result.params, population, &mut warnings);
 
     // DW autocorrelation warnings
-    let dw_warning = match (
-        &model.residual_serial,
-        crate::api::validation::residual_correlation_line(model),
-    ) {
-        (Some(serial), Some(line)) => {
-            dw_autocorrelation_warning_decorrelated(dw_statistic, &line, serial.kind)
-        }
-        _ => dw_autocorrelation_warning(dw_statistic),
+    let serial_line = model
+        .residual_serial
+        .as_ref()
+        .zip(crate::api::validation::residual_correlation_line(model));
+    let across_blocks = serial_line.as_ref().and_then(|_| dw_across_blocks(population));
+    let dw_warning = match &serial_line {
+        Some((serial, line)) => dw_autocorrelation_warning_decorrelated(
+            dw_statistic,
+            line,
+            serial.kind,
+            across_blocks.clone(),
+        ),
+        None => dw_autocorrelation_warning(dw_statistic, &dw_advice(model, options, population)),
     };
     if let Some(msg) = dw_warning {
         warnings.push(msg);
+    }
+    if let (Some((serial, line)), Some(by)) = (&serial_line, &across_blocks) {
+        let cross = crate::stats::residual_error::whitened_cross_block_dw(
+            model,
+            population,
+            &result.params,
+            &subjects,
+        );
+        warnings.extend(dw_cross_block_warning(cross, dw_statistic, line, serial.kind, by));
     }
     // The published method is `None` whenever the step produced no matrix, so the method
     // gate inside is the only gate (#2415 review row 3).
@@ -3206,6 +3878,8 @@ fn fit_inner(
 
     let mut fit_result = FitResult {
         restored_from_checkpoint: false,
+        cov_fixed: Vec::new(),
+        interface_extras: None,
         // #1111: the `[covariate_model]` echo, joined to the θ this fit
         // estimated. Filled in just below, once `fit_result` owns the θ vector.
         covariate_relations: Vec::new(),
@@ -3213,6 +3887,8 @@ fn fit_inner(
         method_chain: chain.clone(),
         method_wall_times_secs,
         covariance_wall_time_secs,
+        ofv_settlement_wall_time_secs,
+        subject_results_wall_time_secs,
         converged,
         ofv,
         ofv_data,
@@ -3245,6 +3921,12 @@ fn fit_inner(
             .mixture
             .as_ref()
             .and_then(crate::estimation::parameterization::mixture_override_values),
+        // Each override's name, class, packed row and FIX state, so a renderer can label it
+        // (#2833).
+        mixture_override_params: crate::estimation::parameterization::mixture_override_params(
+            &result.params,
+        ),
+        se_mixture_overrides,
         left_init: result.left_init,
         stationary_start: result.stationary_start,
         omega_is_diagonal: Some(result.params.omega.diagonal),
@@ -3273,7 +3955,11 @@ fn fit_inner(
         sir_ci_kappa: None,
         sir_ess: None,
         sir_resamples_packed: None,
+        sir_resamples_columns: None,
+        sir_diagnostics: None,
         importance_sampling: is_result,
+        saem_objective,
+        ofv_is_importance_sampling,
         impmap_trace: result.impmap_trace.clone(),
         bayes: result.bayes.clone(),
         vi: vi_result.clone(),
@@ -3284,11 +3970,7 @@ fn fit_inner(
         // Left empty unless a kappa actually carries a weight, so an ordinary
         // IOV fit's YAML/fitrx output is byte-identical to before #1031.
         kappa_weights: if model.has_weighted_kappa() {
-            model
-                .kappa_weights
-                .iter()
-                .map(|w| w.as_ref().map(|w| w.expr.clone()))
-                .collect()
+            model.kappa_weights.iter().map(|w| w.as_ref().map(|w| w.expr.clone())).collect()
         } else {
             Vec::new()
         },
@@ -3297,13 +3979,13 @@ fn fit_inner(
         shrinkage_kappa,
         shrinkage_kappa_by_occ,
         ebe_kappas: result.kappas.clone(),
-        kappa_levels: nested_kappa
-            .as_ref()
-            .map_or_else(Vec::new, |f| f.kappa_levels.clone()),
+        ebe_kappa_occasions: kappa_occasion_labels(model, population, &result.kappas),
+        kappa_levels: nested_kappa.as_ref().map_or_else(Vec::new, |f| f.kappa_levels.clone()),
         ebe_kappas_by_level: nested_kappa.map_or_else(Vec::new, |f| f.by_level),
         saem_mu_ref_m_step_evals_saved: result.saem_mu_ref_m_step_evals_saved,
         saem_n_subjects_hmc: result.saem_n_subjects_hmc,
         saem_mh_accept_tail: result.saem_mh_accept_tail,
+        mstep_optimizer_used: result.mstep_optimizer_used,
         gradient_method_inner: grad_inner.as_str().to_string(),
         gradient_method_outer: grad_outer.as_str().to_string(),
         uses_ode_solver: model.is_ode_based(),
@@ -3321,6 +4003,7 @@ fn fit_inner(
         nlopt_missing_algorithms: nlopt_missing,
         covariance_n_evals_estimated,
         trace_path,
+        trace_csv,
         ebe_convergence_warnings: result.ebe_convergence_warnings,
         max_unconverged_subjects: result.max_unconverged_subjects,
         total_ebe_fallbacks: result.total_ebe_fallbacks,
@@ -3344,16 +4027,24 @@ fn fit_inner(
         eta_param_info: model.eta_param_info.clone(),
         kappa_param_types: model.kappa_param_types.clone(),
         kappa_distributions: model.kappa_distributions.clone(),
+        typical_values: crate::stats::eta_density::typical_values(model),
+        eta_effect_quantile_ci: Vec::new(),
         data_bindings: model.data_bindings().clone(),
         theta_transform: model.theta_transform.clone(),
-        sigma_types: model
+        theta_lower: result.params.theta_lower.clone(),
+        sigma_types: model.error_spec.sigma_types(result.params.sigma.values.len()),
+        sigma_log_scale: model
             .error_spec
-            .sigma_types(result.params.sigma.values.len()),
+            .sigma_log_scale(result.params.sigma.values.len(), model.log_transform),
+        sigma_magnitude: (0..result.params.sigma.values.len())
+            .map(|k| model.ruv_magnitude.as_ref().is_some_and(|m| m.scales_slot(k)))
+            .collect(),
         cov_eigenvalues,
         cov_condition_number,
         bic_inputs,
-        profiled_blocks: model.indiv_param_partials.theta_blocks.profiled_names(),
+        profiled_blocks: model.indiv_param_partials.theta_blocks().profiled_names(),
         profiled_levels_at_bound,
+        held_at_bound: Vec::new(),
         eta_log_transformed,
         omega_param_corr,
         omega_iov_param_corr,
@@ -3374,9 +4065,14 @@ fn fit_inner(
         obs_time_range,
         final_gradient: result.final_gradient.clone(),
         final_gradient_source: result.final_gradient_source.clone(),
+        newton_decrement: result.newton_decrement,
+        optimizer_stop: result.optimizer_stop.clone(),
+        eval_budget_spent: result.eval_budget_spent,
+        evaluation_only: options.evaluation_only_run(),
         optimizer: optimizer_label,
         n_starts: options.n_starts,
         multi_start_seed: options.multi_start_seed,
+        starts: Vec::new(),
         saem_seed: options.saem_seed,
         sir_seed: None,
         sir_settings: None,
@@ -3389,11 +4085,12 @@ fn fit_inner(
         } else {
             None
         },
+        npde_match: options.npde_match.filter(|_| options.npde_nsim > 0),
         bloq_method: model.bloq_in_force().label().to_string(),
         outer_maxiter: options.outer_maxiter,
         outer_gtol: options.outer_gtol,
         inits_from_nca: options.inits_from_nca.map(|m| {
-            use crate::suggest_start::NcaInit;
+            use crate::types::NcaInit;
             match m {
                 NcaInit::Nca => "nca",
                 NcaInit::Sweep => "nca_sweep",
@@ -3412,11 +4109,10 @@ fn fit_inner(
         exclusions: population.exclusions.clone(),
     };
     // The normal SIR when it ran, else the non-PD fallback's (#1713).
-    apply_sir_result(
-        &mut fit_result,
-        sir_result.as_ref(),
-        sir_fallback_result.as_ref(),
-    );
+    apply_sir_result(&mut fit_result, sir_result.as_ref(), sir_fallback_result.as_ref());
+    // The 95% intervals of the distribution ETAs' reported percentiles (#2669).
+    fit_result.eta_effect_quantile_ci =
+        crate::estimation::uncertainty_samples::eta_effect_quantile_cis(&fit_result, model, 500);
 
     if time_gradients {
         let (an_c, an_n, fd_c, fd_n, jac_an_c, jac_an_n, jac_fd_c, jac_fd_n) =
@@ -3470,9 +4166,29 @@ fn fit_inner(
     // predicate it surfaces (`crate::stalled_at_init`) reads the assembled
     // `FitResult` — `left_init`, `theta_init`/`theta`, and the fixed masks —
     // none of which exist as one object before this point.
-    if let Some((msg, entry)) = crate::api::stalled_at_init_warning(&fit_result) {
+    if let Some((msg, entry)) = crate::api::stalled_at_init_warning(&fit_result, options) {
         fit_result.warnings.push(msg);
         fit_result.warnings_structured.push(entry);
+    }
+
+    // Which engine ran the `[odes]` RHS, when it was not native code (#2681): a property
+    // of the model, reported once per fit rather than per stage of a chain.
+    if let Some((msg, entry)) = crate::api::postfit::ode_rhs_route_warning(model) {
+        fit_result.warnings.push(msg);
+        fit_result.warnings_structured.push(entry);
+    }
+    // Subjects whose compiled plan failed and took finite differences instead (#2786).
+    // Counted once: the warning and both route labels read the same counts.
+    if let Some(c) = crate::parser::model_parser::rhs_regcode::kernel_jit::plan_failure_counts(
+        model,
+        &population.subjects,
+    ) {
+        // The realised route, not the model's: those subjects ran finite differences.
+        crate::api::postfit::apply_plan_failures(
+            &mut fit_result,
+            Some(&c),
+            population.subjects.len(),
+        );
     }
 
     // The `[covariate_model]` echo (#1111): the relations as declared, joined to
@@ -3485,6 +4201,15 @@ fn fit_inner(
         fit_result.se_theta.as_ref(),
         &fit_result.theta_fixed,
     );
+    // #2797: every coordinate whose SE is not available because it sits on a bound, from
+    // the reported estimate — after any floor-escape restart, which wraps the whole
+    // estimator run, its covariance step included, so the list and the matrix describe one
+    // point. Before `cov_fixed`, which marks the collapses the step held.
+    crate::api::apply_held_at_bound(&result.params, &mut fit_result);
+    // The final parameters, not `init_params`: an estimator can hold more than it was
+    // given, as SAEM does a mixture's σ overrides, and the step ran on these.
+    fit_result.cov_fixed =
+        crate::estimation::parameterization::cov_fixed_mask(&result.params, &fit_result);
 
     Ok(fit_result)
 }
@@ -3505,10 +4230,7 @@ mod bobyqa_scale_warning_tests {
         let w = bobyqa_scale_warning(Optimizer::Bobyqa, BOBYQA_MAX_DIM + 1)
             .expect("an explicit bobyqa at this size must not be a silent hour");
         assert!(w.contains("optimizer = bobyqa"), "{w}");
-        assert!(
-            w.contains("nlopt_lbfgs"),
-            "the message must name the way out: {w}"
-        );
+        assert!(w.contains("nlopt_lbfgs"), "the message must name the way out: {w}");
     }
 
     #[test]
@@ -3557,42 +4279,5 @@ mod trace_file_path_tests {
         for _ in 0..1_000 {
             assert!(seen.insert(trace_file_path()), "duplicate trace path");
         }
-    }
-}
-
-#[cfg(test)]
-mod last_fit_out_tests {
-    use super::LastFitOut;
-    use std::sync::atomic::AtomicUsize;
-
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
-    thread_local! {
-        static RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-    fn release() {
-        RELEASES.with(|r| r.set(r.get() + 1));
-    }
-
-    /// Review r1 #2: the tape release runs once, when the last of overlapping fits ends —
-    /// not when the first does, which would trim the tapes another fit is still recording on.
-    /// Mutation: release on every drop → 2 after the first fit ends.
-    #[test]
-    fn the_tapes_are_released_when_the_last_fit_ends() {
-        let first = LastFitOut::enter(&COUNT, release);
-        let second = LastFitOut::enter(&COUNT, release);
-        drop(first);
-        assert_eq!(
-            RELEASES.with(|r| r.get()),
-            0,
-            "another fit is still in progress"
-        );
-        drop(second);
-        assert_eq!(RELEASES.with(|r| r.get()), 1, "the last fit out releases");
-        drop(LastFitOut::enter(&COUNT, release));
-        assert_eq!(
-            RELEASES.with(|r| r.get()),
-            2,
-            "a lone fit releases on its own"
-        );
     }
 }

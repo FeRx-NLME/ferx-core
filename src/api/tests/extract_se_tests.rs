@@ -8,23 +8,14 @@ use nalgebra::DMatrix;
 fn make_template(omega_iov: Option<OmegaMatrix>, kappa_fixed: Vec<bool>) -> ModelParameters {
     let omega = OmegaMatrix::from_diagonal(&[0.09], vec!["ETA_CL".into()]);
     ModelParameters {
-        residual_correlations: Vec::new(),
-        residual_correlation_fixed: Vec::new(),
         theta: vec![5.0],
         theta_names: vec!["TVCL".into()],
         theta_lower: vec![0.1],
         theta_upper: vec![50.0],
         theta_fixed: vec![false],
-        omega,
-        omega_fixed: vec![false],
-        sigma: SigmaVector {
-            values: vec![0.05],
-            names: vec!["PROP_ERR".into()],
-        },
-        sigma_fixed: vec![false],
         omega_iov,
         kappa_fixed,
-        mixture: None,
+        ..crate::types::test_helpers::bare_params(omega)
     }
 }
 
@@ -42,23 +33,14 @@ fn test_se_omega_block_n3_full_lower_triangle() {
     mat[(2, 2)] = 0.16;
     let omega = OmegaMatrix::from_matrix(mat, vec!["E1".into(), "E2".into(), "E3".into()], false);
     let template = ModelParameters {
-        residual_correlations: Vec::new(),
-        residual_correlation_fixed: Vec::new(),
         theta: vec![5.0],
         theta_names: vec!["TVCL".into()],
         theta_lower: vec![0.1],
         theta_upper: vec![50.0],
         theta_fixed: vec![false],
-        omega,
         omega_fixed: vec![false; 3],
-        sigma: SigmaVector {
-            values: vec![0.05],
-            names: vec!["PROP_ERR".into()],
-        },
-        sigma_fixed: vec![false],
-        omega_iov: None,
         kappa_fixed: vec![],
-        mixture: None,
+        ..crate::types::test_helpers::bare_params(omega)
     };
     // Packed layout: theta(1) + omega_block(6) + sigma(1) = 8.
     // Within the omega block (start = 1): L[0,0]=1, L[1,0]=2, L[2,0]=3,
@@ -107,23 +89,14 @@ fn test_se_omega_block_offdiag_positive() {
     mat[(1, 0)] = 0.02;
     let omega = OmegaMatrix::from_matrix(mat, vec!["E1".into(), "E2".into()], false);
     let template = ModelParameters {
-        residual_correlations: Vec::new(),
-        residual_correlation_fixed: Vec::new(),
         theta: vec![5.0],
         theta_names: vec!["TVCL".into()],
         theta_lower: vec![0.1],
         theta_upper: vec![50.0],
         theta_fixed: vec![false],
-        omega,
         omega_fixed: vec![false; 2],
-        sigma: SigmaVector {
-            values: vec![0.05],
-            names: vec!["PROP_ERR".into()],
-        },
-        sigma_fixed: vec![false],
-        omega_iov: None,
         kappa_fixed: vec![],
-        mixture: None,
+        ..crate::types::test_helpers::bare_params(omega)
     };
     // Packed: theta(1) + omega_block(3) + sigma(1) = 5.  Identity cov.
     let cov = Some(DMatrix::<f64>::identity(5, 5));
@@ -148,23 +121,14 @@ fn test_se_omega_block_offdiag_positive() {
 fn test_se_omega_diagonal_unchanged() {
     let omega = OmegaMatrix::from_diagonal(&[0.04, 0.09], vec!["E1".into(), "E2".into()]);
     let template = ModelParameters {
-        residual_correlations: Vec::new(),
-        residual_correlation_fixed: Vec::new(),
         theta: vec![5.0],
         theta_names: vec!["TVCL".into()],
         theta_lower: vec![0.1],
         theta_upper: vec![50.0],
         theta_fixed: vec![false],
-        omega,
         omega_fixed: vec![false; 2],
-        sigma: SigmaVector {
-            values: vec![0.05],
-            names: vec!["PROP_ERR".into()],
-        },
-        sigma_fixed: vec![false],
-        omega_iov: None,
         kappa_fixed: vec![],
-        mixture: None,
+        ..crate::types::test_helpers::bare_params(omega)
     };
     // Packed layout: theta(1) + omega_diag(2) + sigma(1) = 4. Identity cov.
     let cov = Some(DMatrix::<f64>::identity(4, 4));
@@ -187,23 +151,13 @@ fn test_se_theta_respects_packing_scale() {
     // theta[1] = BETA, lower -10 < 0   → identity-packed (can be negative)
     let omega = OmegaMatrix::from_diagonal(&[0.04], vec!["E1".into()]);
     let template = ModelParameters {
-        residual_correlations: Vec::new(),
-        residual_correlation_fixed: Vec::new(),
         theta: vec![2.0, 0.25],
         theta_names: vec!["TVCL".into(), "BETA".into()],
         theta_lower: vec![0.1, -10.0],
         theta_upper: vec![50.0, 10.0],
         theta_fixed: vec![false, false],
-        omega,
-        omega_fixed: vec![false],
-        sigma: SigmaVector {
-            values: vec![0.05],
-            names: vec!["PROP_ERR".into()],
-        },
-        sigma_fixed: vec![false],
-        omega_iov: None,
         kappa_fixed: vec![],
-        mixture: None,
+        ..crate::types::test_helpers::bare_params(omega)
     };
     // Packed layout: theta(2) + omega(1) + sigma(1) = 4.
     // Set diagonal so packed SEs are theta:0.1, theta:0.3 (the rest unused here).
@@ -215,11 +169,7 @@ fn test_se_theta_respects_packing_scale() {
     let (se_theta, _, _, _) = extract_standard_errors(&Some(cov), &template);
     let se = se_theta.unwrap();
     // log-packed: SE = theta * SE(x) = 2.0 * 0.1 = 0.2
-    assert!(
-        (se[0] - 0.2).abs() < 1e-12,
-        "log-packed theta SE = {}",
-        se[0]
-    );
+    assert!((se[0] - 0.2).abs() < 1e-12, "log-packed theta SE = {}", se[0]);
     // identity-packed: SE = SE(x) = 0.3 (NOT 0.25 * 0.3 = 0.075)
     assert!(
         (se[1] - 0.3).abs() < 1e-12,
@@ -307,17 +257,11 @@ fn test_se_residual_correlation_uses_the_trailing_rho_slot() {
 
     let iov = OmegaMatrix::from_diagonal(&[0.02], vec!["KAPPA_CL".into()]);
     let mut template = make_template(Some(iov), vec![false]);
-    template.sigma = SigmaVector {
-        values: vec![0.3, 1.0],
-        names: vec!["PROP_ERR".into(), "ADD_ERR".into()],
-    };
+    template.sigma =
+        SigmaVector { values: vec![0.3, 1.0], names: vec!["PROP_ERR".into(), "ADD_ERR".into()] };
     template.sigma_fixed = vec![false; 2];
     let rho = 0.6_f64;
-    template.residual_correlations = vec![ResidualCorrelation {
-        sigma_i: 1,
-        sigma_j: 0,
-        rho,
-    }];
+    template.residual_correlations = vec![ResidualCorrelation { sigma_i: 1, sigma_j: 0, rho }];
     template.residual_correlation_fixed = vec![false];
 
     // 1 theta + 1 omega + 2 sigma + 1 kappa + 1 rho = 6, rho last.
@@ -351,19 +295,100 @@ fn test_se_residual_correlation_truncated_cov_reports_zero() {
     use super::extract_residual_correlation_se;
 
     let mut template = make_template(None, Vec::new());
-    template.sigma = SigmaVector {
-        values: vec![0.3, 1.0],
-        names: vec!["PROP_ERR".into(), "ADD_ERR".into()],
-    };
+    template.sigma =
+        SigmaVector { values: vec![0.3, 1.0], names: vec!["PROP_ERR".into(), "ADD_ERR".into()] };
     template.sigma_fixed = vec![false; 2];
-    template.residual_correlations = vec![ResidualCorrelation {
-        sigma_i: 1,
-        sigma_j: 0,
-        rho: 0.4,
-    }];
+    template.residual_correlations = vec![ResidualCorrelation { sigma_i: 1, sigma_j: 0, rho: 0.4 }];
     template.residual_correlation_fixed = vec![false];
     // Packed length is 5; hand it a 3×3.
     let cov = DMatrix::<f64>::identity(3, 3);
     let se = extract_residual_correlation_se(&Some(cov), &template).expect("rho SE");
     assert_eq!(se, vec![0.0]);
+}
+
+// ── [mixture] per-class overrides (#2833) ────────────────────────────────
+
+/// θ, a diagonal Ω, two σ, a κ, one Ω override (class 2 on `ETA_CL`), one σ override
+/// (class 2 on `ADD_ERR`) and one ρ — every segment of the packed vector, so an offset
+/// that forgets one lands on a neighbour. Packed:
+/// `[TVCL, ETA_CL, PROP_ERR, ADD_ERR, KAPPA_CL, ETA_CL_MIX2, ADD_ERR_MIX2, ρ]`.
+fn override_template() -> ModelParameters {
+    let iov = OmegaMatrix::from_diagonal(&[0.02], vec!["KAPPA_CL".into()]);
+    let mut template = make_template(Some(iov), vec![false]);
+    template.sigma =
+        SigmaVector { values: vec![0.3, 1.0], names: vec!["PROP_ERR".into(), "ADD_ERR".into()] };
+    template.sigma_fixed = vec![false; 2];
+    template.residual_correlations = vec![ResidualCorrelation { sigma_i: 1, sigma_j: 0, rho: 0.6 }];
+    template.residual_correlation_fixed = vec![false];
+    let class2_omega = OmegaMatrix::from_diagonal(&[0.25], vec!["ETA_CL".into()]);
+    let class2_sigma = SigmaVector { values: vec![0.3, 0.7], names: template.sigma.names.clone() };
+    template.mixture = Some(MixtureParams {
+        omega: vec![template.omega.clone(), class2_omega],
+        sigma: vec![template.sigma.clone(), class2_sigma],
+        omega_override_addr: vec![(1, 0)],
+        omega_override_fixed: vec![false],
+        sigma_override_addr: vec![(1, 1)],
+        sigma_override_fixed: vec![false],
+    });
+    template
+}
+
+/// #2833: an override's SE is read at its own packed row and put on the scale
+/// `mixture_overrides` reports — `SE(var) = 2·var·SE(ln sd)` for Ω, `SE(σ) = σ·SE(ln σ)`
+/// for Σ. The Ω rule is exact only because an Ω override is accepted on a diagonal base
+/// alone (`mixture_block_omega_override_rejected`); lifting that refusal breaks it.
+///
+/// Mutations, each a different number here: forget κ in the offset (reads rows 4/5, not
+/// 5/6); swap the Ω/Σ scaling; drop the factor 2; map the Σ rows through
+/// `omega_override_addr` (reads the class-2 Ω, not σ). A fixed override reports `0.0`.
+#[test]
+fn test_se_mixture_overrides_read_their_own_rows_on_the_natural_scale() {
+    use super::extract_mixture_override_se;
+
+    let template = override_template();
+    let n = 8;
+    let mut cov = DMatrix::<f64>::zeros(n, n);
+    for i in 0..n {
+        cov[(i, i)] = ((i + 1) as f64).powi(2); // SE on the packed scale = i + 1
+    }
+    let cov = Some(cov);
+
+    let params = crate::estimation::parameterization::mixture_override_params(&template);
+    let got: Vec<_> = params
+        .iter()
+        .map(|p| (p.name.as_str(), p.kind, p.index, p.class, p.packed_index, p.fixed))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("ETA_CL_MIX2", ParameterKind::Omega, 0, 2, 5, false),
+            ("ADD_ERR_MIX2", ParameterKind::Sigma, 1, 2, 6, false),
+        ]
+    );
+
+    let se = extract_mixture_override_se(&cov, &template).expect("override SEs");
+    // Ω: 2 · 0.25 · 6 = 3.0.  Σ: 0.7 · 7 = 4.9.
+    assert_eq!(se.len(), 2);
+    approx::assert_relative_eq!(se[0], 3.0, max_relative = 1e-12);
+    approx::assert_relative_eq!(se[1], 4.9, max_relative = 1e-12);
+    // The base SEs and ρ's are untouched by the override segment.
+    let (_, se_omega, se_sigma, se_kappa) = extract_standard_errors(&cov, &template);
+    approx::assert_relative_eq!(se_omega.unwrap()[0], 2.0 * 0.09 * 2.0, max_relative = 1e-12);
+    approx::assert_relative_eq!(se_sigma.unwrap()[1], 1.0 * 4.0, max_relative = 1e-12);
+    approx::assert_relative_eq!(se_kappa.unwrap()[0], 2.0 * 0.02 * 5.0, max_relative = 1e-12);
+    let rho = super::extract_residual_correlation_se(&cov, &template).unwrap();
+    approx::assert_relative_eq!(rho[0], 8.0 * (1.0 - 0.36), max_relative = 1e-12);
+
+    // A FIX σ override is marked fixed and reports 0.0; the Ω override keeps its SE.
+    let mut fixed = template.clone();
+    fixed.mixture.as_mut().unwrap().sigma_override_fixed = vec![true];
+    let params = crate::estimation::parameterization::mixture_override_params(&fixed);
+    assert_eq!(params.iter().map(|p| p.fixed).collect::<Vec<_>>(), [false, true]);
+    let se = extract_mixture_override_se(&cov, &fixed).unwrap();
+    assert_eq!(se[1], 0.0);
+    approx::assert_relative_eq!(se[0], 3.0, max_relative = 1e-12);
+
+    // No matrix → no SEs; no override → none at all.
+    assert!(extract_mixture_override_se(&None, &template).is_none());
+    assert!(extract_mixture_override_se(&cov, &make_template(None, vec![])).is_none());
 }

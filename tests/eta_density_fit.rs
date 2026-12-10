@@ -71,6 +71,88 @@ fn short(method: EstimationMethod, interaction: bool) -> FitOptions {
     }
 }
 
+#[test]
+fn estimated_density_shapes_are_owned_once_and_count_as_used() {
+    let shared = DENSITY_WARFARIN.replace("density gamma", "density t(NU)");
+    let error = parse_full_model(&shared).err().expect("shared free shape must be refused");
+    assert!(error.contains("`NU`") && error.contains("used more than once"), "{error}");
+
+    let data_read = DENSITY_WARFARIN.replace("CL = TVCL * ETA_CL", "CL = NU * TVCL * ETA_CL");
+    let error = parse_full_model(&data_read).err().expect("shape read by model must be refused");
+    assert!(error.contains("`NU`") && error.contains("also read by the model"), "{error}");
+
+    let fixed = shared.replace("theta NU(10.0, 2.5, 100.0)", "theta NU(10.0, 2.5, 100.0, FIX)");
+    assert!(parse_full_model(&fixed).is_ok(), "a fixed shape can be shared");
+    let parsed = parse_full_model(DENSITY_WARFARIN).unwrap();
+    assert!(parsed.model.parse_warnings.iter().all(|w| !w.contains("theta 'NU'")));
+}
+
+#[test]
+fn foce_refuses_a_pgg_shape_that_can_go_below_two() {
+    let (_, pop) = model_and_data();
+    let text = DENSITY_WARFARIN
+        .replace("theta NU(10.0, 2.5, 100.0)", "theta NU(2.5, 0.5, 10.0)")
+        .replace("density t(NU)", "density pgg(NU)");
+    let model = parse_full_model(&text).unwrap().model;
+    let result =
+        ferx_core::fit(&model, &pop, &model.default_params, &short(EstimationMethod::FoceI, true));
+    let error = result.err().expect("the free shape can reach a singular curvature").to_string();
+    assert!(error.contains("density pgeneralizedgaussian"), "{error}");
+}
+
+/// With Γ(mean 1, variance 1), the latent is log Γ and its second moment
+/// is about 1.98. Resetting the density M-step to that moment biases ω.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn saem_recovers_a_large_gamma_variance() {
+    let text = "[parameters]\n  theta TV(10, FIX)\n  omega E ~ 0.4 density gamma\n  \
+                sigma ADD ~ 0.1 FIX (sd)\n\n[individual_parameters]\n  P = TV * E\n\n\
+                [structural_model]\n  y = P\n\n[error_model]\n  DV ~ additive(ADD)\n";
+    let model = parse_full_model(text).unwrap().model;
+    let template = Population {
+        subjects: vec![ferx_core::Subject {
+            id: "1".into(),
+            obs_times: vec![1.0],
+            obs_cmts: vec![1],
+            observations: vec![10.0],
+            cens: vec![0],
+            ..Default::default()
+        }],
+        covariate_names: Vec::new(),
+        dv_column: "DV".into(),
+        input_columns: Vec::new(),
+        exclusions: None,
+        warnings: Vec::new(),
+    };
+    let mut truth = model.default_params.clone();
+    truth.omega = ferx_core::OmegaMatrix::from_matrix(
+        nalgebra::DMatrix::from_element(1, 1, 1.0),
+        truth.omega.eta_names.clone(),
+        true,
+    );
+    let simulations = ferx_core::simulate_with_seed(&model, &template, &truth, 300, 2669).unwrap();
+    let mut population = template.clone();
+    population.subjects = simulations
+        .into_iter()
+        .map(|row| {
+            let SimOutcome::Continuous { value } = row.outcome else { panic!("expected a DV") };
+            let mut subject = template.subjects[0].clone();
+            subject.id = row.sim.to_string();
+            subject.observations[0] = value;
+            subject
+        })
+        .collect();
+    assert_eq!(population.subjects.len(), 300);
+    let options = FitOptions {
+        saem_n_exploration: 100,
+        saem_n_convergence: 200,
+        ..short(EstimationMethod::Saem, true)
+    };
+    let result = ferx_core::fit(&model, &population, &model.default_params, &options).unwrap();
+    let omega = result.omega[(0, 0)];
+    assert!((0.7..1.3).contains(&omega), "SAEM ω={omega}, truth 1.0");
+}
+
 /// Each estimator that scores a density returns a finite objective after a few
 /// iterations. SAEM's density M-step and Bayes's Metropolis moves shift ν and the
 /// gamma's ω off their initial values (under SAEM the data M-step pins ν, so only the
@@ -87,26 +169,12 @@ fn every_density_estimator_runs() {
         (EstimationMethod::Bayes, true),
         (EstimationMethod::Vi, true),
     ] {
-        let r = ferx_core::fit(
-            &model,
-            &pop,
-            &model.default_params,
-            &short(method, interaction),
-        )
-        .unwrap_or_else(|e| panic!("{method:?}: {e}"));
-        assert!(
-            r.ofv.is_finite() && r.ofv.abs() < 1e10,
-            "{method:?}: OFV {}",
-            r.ofv
-        );
-        if matches!(
-            method,
-            EstimationMethod::Saem | EstimationMethod::Bayes | EstimationMethod::Vi
-        ) {
-            assert_ne!(
-                r.theta[3], model.default_params.theta[3],
-                "{method:?} moves ν"
-            );
+        let r = ferx_core::fit(&model, &pop, &model.default_params, &short(method, interaction))
+            .unwrap_or_else(|e| panic!("{method:?}: {e}"));
+        assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "{method:?}: OFV {}", r.ofv);
+        if matches!(method, EstimationMethod::Saem | EstimationMethod::Bayes | EstimationMethod::Vi)
+        {
+            assert_ne!(r.theta[3], model.default_params.theta[3], "{method:?} moves ν");
             assert_ne!(r.omega[(0, 0)], 0.09, "{method:?} moves the gamma's ω");
         }
     }
@@ -139,9 +207,7 @@ fn variant(omegas: &str, indiv: &str, extra: &str) -> ferx_core::types::Compiled
             indiv,
         )
         + extra;
-    parse_full_model(&src)
-        .unwrap_or_else(|e| panic!("{e}\n{src}"))
-        .model
+    parse_full_model(&src).unwrap_or_else(|e| panic!("{e}\n{src}")).model
 }
 
 /// The omega-line forms beyond a single kind — a Gaussian copula of two margins, a
@@ -164,7 +230,7 @@ fn every_omega_line_form_fits() {
         (
             "mvlognormal",
             variant(
-                "  block_omega (ETA_CL, ETA_V) = [0.09, 0.01, 0.04] density lognormal\n  omega ETA_KA ~ 0.30 density t(NU)\n",
+                "  block_omega (ETA_CL, ETA_V) = [0.09, 0.01, 0.04] density lognormal_mean\n  omega ETA_KA ~ 0.30 density t(NU)\n",
                 "  CL = TVCL * ETA_CL\n  V  = TVV  * ETA_V\n  KA = TVKA * exp(ETA_KA)\n",
                 "",
             ),
@@ -190,11 +256,7 @@ fn every_omega_line_form_fits() {
         for method in [EstimationMethod::FoceI, EstimationMethod::Saem] {
             let r = ferx_core::fit(model, &pop, &model.default_params, &short(method, true))
                 .unwrap_or_else(|e| panic!("{name} {method:?}: {e}"));
-            assert!(
-                r.ofv.is_finite() && r.ofv.abs() < 1e10,
-                "{name} {method:?}: OFV {}",
-                r.ofv
-            );
+            assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "{name} {method:?}: OFV {}", r.ofv);
             if method == EstimationMethod::Saem {
                 assert_ne!(r.omega[(0, 0)], 0.09, "{name}: SAEM moves the density's ω");
             }
@@ -227,17 +289,10 @@ fn a_kappa_density_fits() {
     let model = parsed.model;
     assert_eq!(model.kappa_densities.len(), 1);
     for method in [EstimationMethod::FoceI, EstimationMethod::Saem] {
-        let opts = FitOptions {
-            iov_column: Some("OCC".into()),
-            ..short(method, true)
-        };
+        let opts = FitOptions { iov_column: Some("OCC".into()), ..short(method, true) };
         let r = ferx_core::fit(&model, &pop, &model.default_params, &opts)
             .unwrap_or_else(|e| panic!("{method:?}: {e}"));
-        assert!(
-            r.ofv.is_finite() && r.ofv.abs() < 1e10,
-            "{method:?}: OFV {}",
-            r.ofv
-        );
+        assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "{method:?}: OFV {}", r.ofv);
         if method == EstimationMethod::Saem {
             let k = r.omega_iov.as_ref().expect("an IOV Ω")[(0, 0)];
             assert_ne!(k, 0.04, "SAEM moves the κ density's ω");
@@ -258,14 +313,10 @@ fn a_kappa_density_fits() {
 #[test]
 fn bayes_omega_priors_run() {
     let (model, pop) = model_and_data();
-    for prior in [
-        ferx_core::types::OmegaPrior::Wishart,
-        ferx_core::types::OmegaPrior::Lkj { eta: 2.0 },
-    ] {
-        let opts = FitOptions {
-            bayes_omega_prior: prior,
-            ..short(EstimationMethod::Bayes, true)
-        };
+    for prior in
+        [ferx_core::types::OmegaPrior::Wishart, ferx_core::types::OmegaPrior::Lkj { eta: 2.0 }]
+    {
+        let opts = FitOptions { bayes_omega_prior: prior, ..short(EstimationMethod::Bayes, true) };
         let r = ferx_core::fit(&model, &pop, &model.default_params, &opts)
             .unwrap_or_else(|e| panic!("{prior:?}: {e}"));
         assert!(r.ofv.is_finite(), "{prior:?}: OFV {}", r.ofv);
@@ -279,20 +330,14 @@ fn bayes_omega_priors_run() {
 #[test]
 fn a_density_eta_reports_its_distribution() {
     let (model, pop) = model_and_data();
-    let r = ferx_core::fit(
-        &model,
-        &pop,
-        &model.default_params,
-        &short(EstimationMethod::FoceI, true),
-    )
-    .expect("FOCEI fit");
+    let r =
+        ferx_core::fit(&model, &pop, &model.default_params, &short(EstimationMethod::FoceI, true))
+            .expect("FOCEI fit");
     let note = ferx_core::io::output::eta_distribution_note(&r, 0).expect("ETA_CL's note");
     // The gamma's effect has mean 1 and variance ω exactly, so its CV is 100·√ω.
     let cv = 100.0 * r.omega[(0, 0)].sqrt();
     assert!(
-        note.starts_with(&format!(
-            "density gamma (mean 1, CV% = {cv:.1}): 5/50/95% = "
-        )),
+        note.starts_with(&format!("density gamma (mean 1, CV% = {cv:.1}): 5/50/95% = ")),
         "{note} (CV {cv})"
     );
     let [lo, mid, hi] = ferx_core::io::output::eta_effect_quantiles(&r, 0).expect("quantiles");
@@ -302,7 +347,7 @@ fn a_density_eta_reports_its_distribution() {
     let sd = (r.omega[(1, 1)] * nu / (nu - 2.0)).sqrt();
     let t_note = ferx_core::io::output::eta_distribution_note(&r, 1).expect("ETA_V's note");
     assert!(
-        t_note.starts_with(&format!("density t(NU) (mean 0, SD = {sd:.4}): ")),
+        t_note.starts_with(&format!("density t(NU), ω = scale² (mean 0, SD = {sd:.4}): ")),
         "{t_note} (SD {sd})"
     );
     // The EBE table on the effect's scale: `exp(ẑ)` for the gamma, the EBE itself for
@@ -321,16 +366,22 @@ fn a_density_eta_reports_its_distribution() {
     let latent = (r.subjects.iter().map(|s| s.eta[0].powi(2)).sum::<f64>() / n).sqrt();
     let gaussian = 1.0 - latent / r.omega[(0, 0)].sqrt();
     assert!(r.shrinkage_eta[0].is_finite() && want.is_finite() && gaussian.is_finite());
-    assert!(
-        (r.shrinkage_eta[0] - want).abs() < 1e-12,
-        "{} vs {want}",
-        r.shrinkage_eta[0]
-    );
-    assert!(
-        (r.shrinkage_eta[0] - gaussian).abs() > 1e-6,
-        "the scale matters here"
-    );
+    assert!((r.shrinkage_eta[0] - want).abs() < 1e-12, "{} vs {want}", r.shrinkage_eta[0]);
+    assert!((r.shrinkage_eta[0] - gaussian).abs() > 1e-6, "the scale matters here");
     assert_eq!(ferx_core::io::output::eta_distribution_note(&r, 2), None);
+    // Which summary each typical value is (#2669): the gamma's TVCL the mean of CL, the
+    // symmetric t's TVV and the Gaussian TVKA medians.
+    let tv: Vec<(String, String, &str)> = r
+        .typical_values
+        .iter()
+        .map(|v| (v.theta.clone(), v.parameter.clone(), v.statistic.label()))
+        .collect();
+    for want in [("TVCL", "CL", "mean"), ("TVV", "V", "median"), ("TVKA", "KA", "median")] {
+        assert!(
+            tv.iter().any(|(t, p, st)| (t.as_str(), p.as_str(), *st) == want),
+            "{want:?} in {tv:?}"
+        );
+    }
     let rows = ferx_core::io::output::format_omega_rows_from(
         &ferx_core::io::output::OmegaRowsInput::from_result(&r),
         Default::default(),
@@ -343,10 +394,7 @@ fn a_density_eta_reports_its_distribution() {
     assert!(yaml.contains("    distribution: gamma\n"), "{yaml}");
     assert!(yaml.contains("    effect_quantiles_5_50_95: ["), "{yaml}");
     assert!(yaml.contains("    effect_mean: 1.000000\n"), "{yaml}");
-    assert!(
-        yaml.contains(&format!("    effect_cv_pct: {cv:.2}\n")),
-        "{yaml}"
-    );
+    assert!(yaml.contains(&format!("    effect_cv_pct: {cv:.2}\n")), "{yaml}");
     eprintln!("{rows}");
 }
 
@@ -355,10 +403,7 @@ fn a_density_eta_reports_its_distribution() {
 /// back. Every fit-side test scores the density on data it did not draw, so only this
 /// round trip sees a sampler that draws another distribution than the one scored.
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_simulated_gamma_clearance_is_recovered() {
     let (model, template) = model_and_data();
     let mut truth = model.default_params.clone();
@@ -414,8 +459,9 @@ fn a_simulated_gamma_clearance_is_recovered() {
 
 /// A kind with a kink or a positive-density edge (`laplace`, `uniform`, `pareto`, …) is
 /// refused under every method that reads the prior's curvature at the EBE — FOCE, FOCEI,
-/// the GN pair, Laplace, and VI's Laplace objective — with `E_DENSITY_UNSUPPORTED` naming
-/// IMP / SAEM / Bayes, which score it exactly and run. A smooth kind (`gamma`) is not
+/// the GN pair, Laplace, VI's Laplace objective and SAEM's `saem_ofv = focei` — with
+/// `E_DENSITY_UNSUPPORTED` naming IMP / SAEM / Bayes, which run it and report a number that
+/// scores its prior. A smooth kind (`gamma`) is not
 /// refused under FOCEI: the gate is the kind, not the presence of a density.
 #[test]
 fn a_kink_kind_is_refused_where_curvature_is_read() {
@@ -437,26 +483,50 @@ fn a_kink_kind_is_refused_where_curvature_is_read() {
         let e = ferx_core::fit(&kink, &pop, &kink.default_params, &short(method, true))
             .expect_err(&format!("{method:?} refuses a kink kind"));
         let code = e.diagnostic().map(|d| d.code.clone());
-        assert_eq!(
-            code.as_deref(),
-            Some("E_DENSITY_UNSUPPORTED"),
-            "{method:?}: {e}"
-        );
+        assert_eq!(code.as_deref(), Some("E_DENSITY_UNSUPPORTED"), "{method:?}: {e}");
         let msg = e.to_string();
-        assert!(
-            msg.contains("density laplace") && msg.contains("method = imp"),
-            "{msg}"
-        );
+        assert!(msg.contains("density laplace") && msg.contains("method = imp"), "{msg}");
     }
-    for method in [
-        EstimationMethod::Imp,
-        EstimationMethod::Saem,
-        EstimationMethod::Bayes,
-    ] {
-        let r = ferx_core::fit(&kink, &pop, &kink.default_params, &short(method, true))
-            .unwrap_or_else(|e| panic!("{method:?} scores a kink kind exactly: {e}"));
+    // Where a kink kind runs, the reported number is one that scores its prior (#2669
+    // review, finding 1). IMP: `ofv` is the IS marginal itself, labelled so; SAEM: its own
+    // objective, with no FOCE/Laplace diagnostic; and the covariance step, which reads the
+    // FOCE curvature, is skipped with `W_DENSITY_NO_COVARIANCE` rather than reported.
+    for method in [EstimationMethod::Imp, EstimationMethod::Saem, EstimationMethod::Bayes] {
+        let o = FitOptions { run_covariance_step: true, ..short(method, true) };
+        let r = ferx_core::fit(&kink, &pop, &kink.default_params, &o)
+            .unwrap_or_else(|e| panic!("{method:?} runs a kink kind: {e}"));
         assert!(r.ofv.is_finite(), "{method:?}: OFV {}", r.ofv);
+        assert!(r.covariance_matrix.is_none(), "{method:?}: a covariance matrix");
+        match method {
+            EstimationMethod::Imp => {
+                let is = r.importance_sampling.as_ref().expect("the IS marginal");
+                assert!(r.ofv_is_importance_sampling);
+                assert_eq!(r.ofv_data.to_bits(), is.minus2_log_likelihood.to_bits());
+                assert!(
+                    r.warnings.iter().any(|w| w.starts_with("W_DENSITY_NO_COVARIANCE")),
+                    "{:?}",
+                    r.warnings
+                );
+            }
+            EstimationMethod::Saem => {
+                let so = r.saem_objective.as_ref().expect("SAEM's own objective");
+                assert!(so.foce_ofv.is_nan(), "FOCE diagnostic {}", so.foce_ofv);
+                assert!(
+                    r.warnings.iter().any(|w| w.starts_with("W_DENSITY_NO_COVARIANCE")),
+                    "{:?}",
+                    r.warnings
+                );
+            }
+            _ => assert!(!r.ofv_is_importance_sampling),
+        }
     }
+    // SAEM reporting the FOCE objective reads the curvature: refused.
+    let o = FitOptions {
+        saem_ofv: ferx_core::types::SaemOfv::Focei,
+        ..short(EstimationMethod::Saem, true)
+    };
+    let e = ferx_core::fit(&kink, &pop, &kink.default_params, &o).expect_err("saem_ofv = focei");
+    assert!(e.to_string().contains("saem_ofv = focei"), "{e}");
     // The other side of the gate: a smooth kind under FOCEI runs (`every_density_
     // estimator_runs` uses gamma and t).
     let (smooth, _) = model_and_data();
@@ -467,6 +537,284 @@ fn a_kink_kind_is_refused_where_curvature_is_read() {
         &short(EstimationMethod::FoceI, true)
     )
     .is_ok());
+}
+
+/// Adaptive quadrature integrates a kink kind's prior (#2669 review, finding 1): its
+/// Hessian only places the nodes. So an AGQ evaluation of a one-ETA `density laplace`
+/// model is accepted, and at 15 nodes equals the importance-sampling −2 log L. Measured on
+/// warfarin: IS 284.69396 ± 0.0056 (K = 200 000); AGQ 284.6949 / 284.6881 / 284.6893 /
+/// 284.6887 at 5 / 9 / 15 / 21 nodes; 3 nodes 284.80. The bound is 4 Monte Carlo SEs at
+/// K = 20 000.
+/// Dies under: AGQ refused for a kink kind, or a quadrature that misses the kink.
+#[test]
+fn agq_integrates_a_kink_kind_to_the_is_marginal() {
+    let src = r#"
+[parameters]
+  theta TVCL(0.15, 0.001, 10.0)
+  theta TVV(8.0, 0.1, 500.0)
+  theta TVKA(1.0, 0.01, 50.0)
+  omega ETA_CL ~ 0.09 density laplace
+  sigma PROP_ERR ~ 0.1 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+  KA = TVKA
+
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+"#;
+    let parsed = parse_full_model(src).unwrap();
+    let (pop, _) = read_population_for(
+        &parsed.model,
+        &parsed.covariate_decls,
+        "data/warfarin.csv",
+        None,
+        None,
+        None,
+        &[],
+    )
+    .unwrap();
+    let m = &parsed.model;
+    let o = FitOptions {
+        method: EstimationMethod::Imp,
+        imp_eval_only: true,
+        imp_samples: 20_000,
+        run_covariance_step: false,
+        ..FitOptions::default()
+    };
+    let r = ferx_core::fit(m, &pop, &m.default_params, &o).unwrap();
+    let is = r.importance_sampling.as_ref().unwrap();
+    assert!(r.ofv_is_importance_sampling && r.ofv == is.minus2_log_likelihood);
+    let o = FitOptions {
+        method: EstimationMethod::Laplace,
+        agq_eval_only: true,
+        n_agq: 15,
+        run_covariance_step: false,
+        ..FitOptions::default()
+    };
+    let agq = ferx_core::fit(m, &pop, &m.default_params, &o).expect("AGQ runs a kink kind").ofv;
+    let gap = (agq - is.minus2_log_likelihood).abs();
+    eprintln!(
+        "AGQ(15) {agq:.5} vs IS {:.5} ± {:.5}",
+        is.minus2_log_likelihood, is.mc_standard_error
+    );
+    assert!(gap < 4.0 * is.mc_standard_error, "gap {gap:.5}, SE {:.5}", is.mc_standard_error);
+    // One node is Laplace, which reads the curvature: refused.
+    let o = FitOptions { n_agq: 1, ..o };
+    let e = ferx_core::fit(m, &pop, &m.default_params, &o).expect_err("Laplace refused");
+    assert!(e.to_string().contains("follows `density laplace`"), "{e}");
+}
+
+/// VI's density M-step writes only its own slots (#2669 review, finding 8): a FIXed θ keeps
+/// its declared value bit for bit over a run (a full `unpack → pack` each iteration drifted
+/// it by an ULP at a time), under both `vi_omega_update` modes, and the Adam mode runs with
+/// the density's slots owned by the M-step.
+/// Dies under: the repack restored, or the density slots left to Adam as well.
+#[test]
+fn vi_density_mstep_leaves_other_slots_bit_exact() {
+    let src = DENSITY_WARFARIN
+        .replace("theta TVKA(1.5, 0.01, 50.0)", "theta TVKA(1.4537, 0.01, 50.0) FIX");
+    let parsed = parse_full_model(&src).unwrap();
+    let (pop, _) = read_population_for(
+        &parsed.model,
+        &parsed.covariate_decls,
+        "data/warfarin.csv",
+        None,
+        None,
+        None,
+        &[],
+    )
+    .unwrap();
+    let m = &parsed.model;
+    let ka = m.theta_names.iter().position(|n| n == "TVKA").unwrap();
+    for update in
+        [ferx_core::types::ViOmegaUpdate::ClosedForm, ferx_core::types::ViOmegaUpdate::Adam]
+    {
+        let o = FitOptions {
+            vi_iters: 60,
+            vi_omega_update: update,
+            ..short(EstimationMethod::Vi, true)
+        };
+        let r = ferx_core::fit(m, &pop, &m.default_params, &o).unwrap();
+        assert_eq!(
+            r.theta[ka].to_bits(),
+            m.default_params.theta[ka].to_bits(),
+            "{update:?}: {}",
+            r.theta[ka]
+        );
+        assert!(r.omega[(0, 0)].is_finite() && r.omega[(0, 0)] > 0.0, "{update:?}");
+    }
+}
+
+/// The covariance step runs on a density model (#2669 review, finding 14): FOCEI on the
+/// gamma CL + t(ν) V model returns a finite, positive SE for the density ω's and for the
+/// shape θ ν, which enters the prior only. Every other density test runs with the step off.
+/// Dies under: the step declining density subjects, a shape θ left out of its matrix, or a
+/// sentinel-sized SE.
+#[test]
+fn the_covariance_step_gives_density_parameters_an_se() {
+    let (model, pop) = model_and_data();
+    let o = FitOptions {
+        outer_maxiter: 40,
+        run_covariance_step: true,
+        ..short(EstimationMethod::FoceI, true)
+    };
+    let r = ferx_core::fit(&model, &pop, &model.default_params, &o).unwrap();
+    let se_theta = r.se_theta.as_ref().expect("θ SEs");
+    let nu = r.theta_names.iter().position(|n| n == "NU").unwrap();
+    // Measured (macOS): SE(ν) = 1178 with ν at its upper bound 100 (warfarin is close to
+    // Gaussian, so ν runs to the bound and its SE is wide), SE(ω) = 0.0129 and 0.0047 at
+    // ω = 0.0289 and 0.0094. The upper bounds are ~10× those (#2669 review r2, row 14): a
+    // sentinel-sized SE (1e10, f64::MAX) fails them.
+    assert!(
+        se_theta[nu].is_finite() && se_theta[nu] > 0.0 && se_theta[nu] < 1.2e4,
+        "SE(ν) = {}",
+        se_theta[nu]
+    );
+    assert!(r.se_omega.is_some(), "ω SEs");
+    for i in 0..2 {
+        let se =
+            ferx_core::types::omega_se_at(&r.se_omega, r.omega.nrows(), i, i).unwrap_or(f64::NAN);
+        assert!(se.is_finite() && se > 0.0 && se < 0.15, "SE(ω_{i}) = {se}");
+    }
+}
+
+/// A density model stays on the exact adjoint engine (the compiled per-subject plans,
+/// #2939): FOCEI, FOCE and Laplace fits, with the covariance step, on a closed form and on a
+/// nonlinear `[odes]` twin (so the ODE adjoint runs, not the matrix exponential), report the
+/// exact inner and outer gradient routes and no finite-difference fallback: no
+/// `W_PLAN_FD_FALLBACK` (a plan that failed at run time) and no outer FD decline.
+/// Dies under: any density term the plan recorder cannot record (a value read, an unknown
+/// `JetFn`), which sends the subject to FD and raises one of the two warnings.
+#[test]
+fn density_fits_stay_on_the_exact_adjoint() {
+    let ode = DENSITY_WARFARIN.replace(
+        "[structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)",
+        "[structural_model]\n  ode(obs_cmt=central, states=[depot, central])\n\n\
+         [odes]\n  d/dt(depot)   = -KA * depot\n  \
+         d/dt(central) =  KA * depot / V - (CL/V) * central / (1 + central / 1000)",
+    );
+    assert_ne!(ode, DENSITY_WARFARIN, "fixture: the ODE twin was built");
+    for (label, src) in [("closed form", DENSITY_WARFARIN), ("ode", ode.as_str())] {
+        let parsed = parse_full_model(src).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let (pop, _) = read_population_for(
+            &parsed.model,
+            &parsed.covariate_decls,
+            "data/warfarin.csv",
+            None,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        let m = &parsed.model;
+        for (method, interaction, n_agq) in [
+            (EstimationMethod::FoceI, true, 1),
+            (EstimationMethod::Foce, false, 1),
+            (EstimationMethod::Laplace, true, 1),
+        ] {
+            let o = FitOptions {
+                n_agq,
+                run_covariance_step: method == EstimationMethod::FoceI,
+                ..short(method, interaction)
+            };
+            let r = ferx_core::fit(m, &pop, &m.default_params, &o)
+                .unwrap_or_else(|e| panic!("{label} {method:?}: {e}"));
+            assert_eq!(r.uses_ode_solver, label == "ode", "{label}: fixture route");
+            let fd: Vec<&String> = r
+                .warnings
+                .iter()
+                .filter(|w| {
+                    w.starts_with("W_PLAN_FD_FALLBACK")
+                        || w.contains("could not be given the exact analytic outer gradient")
+                })
+                .collect();
+            assert!(fd.is_empty(), "{label} {method:?}: {fd:?}");
+            for g in [&r.gradient_method_inner, &r.gradient_method_outer] {
+                assert!(!g.to_ascii_lowercase().contains("fd"), "{label} {method:?}: {g}");
+            }
+            eprintln!(
+                "{label} {method:?}: inner {}, outer {}, ofv {}",
+                r.gradient_method_inner, r.gradient_method_outer, r.ofv
+            );
+        }
+    }
+}
+
+/// FOCE without interaction on an IOV model with a BSV and a κ density (#1716) scores
+/// every subject in the conditional form (`likelihood.rs`, the IOV dispatcher's density
+/// arm) and returns a finite objective that the same fit with interaction does not share.
+/// Dies under: the IOV density arm routed to Sheiner–Beal (a Gaussian marginal that does
+/// not carry the density), which makes FOCE and FOCEI read the same prior term.
+#[test]
+fn foce_without_interaction_scores_an_iov_density_model() {
+    let prep = ferx_core::prepare_run(
+        "examples/warfarin_iov_eta_density.ferx",
+        Some("data/warfarin_iov.csv"),
+    )
+    .expect("prepare");
+    let (m, pop) = (&prep.parsed.model, &prep.population);
+    let ofv = |interaction: bool| {
+        let o = ferx_core::types::FitOptions {
+            method: if interaction {
+                ferx_core::types::EstimationMethod::FoceI
+            } else {
+                ferx_core::types::EstimationMethod::Foce
+            },
+            interaction,
+            outer_maxiter: 2,
+            run_covariance_step: false,
+            ..ferx_core::types::FitOptions::default()
+        };
+        ferx_core::fit(m, pop, &prep.init_params, &o).expect("fits").ofv
+    };
+    let (foce, focei) = (ofv(false), ofv(true));
+    eprintln!("IOV density: FOCE {foce}, FOCEI {focei}");
+    assert!(foce.is_finite() && focei.is_finite());
+    assert_ne!(foce, focei);
+}
+
+/// IMP and VI on an IOV model with a κ density (#1716): each runs its density M-step on
+/// the κ group too (the occasion segments of the draws, against Ω_IOV), so the κ variance
+/// leaves its initial value and stays finite and positive.
+/// Dies under: the κ segments left out of the density M-step (Ω_IOV would stay at 0.01).
+#[test]
+fn imp_and_vi_move_a_kappa_density_block() {
+    use ferx_core::types::{EstimationMethod as M, FitOptions};
+    let prep = ferx_core::prepare_run(
+        "examples/warfarin_iov_eta_density.ferx",
+        Some("data/warfarin_iov.csv"),
+    )
+    .expect("prepare");
+    let (m, pop) = (&prep.parsed.model, &prep.population);
+    let init = prep.init_params.omega_iov.as_ref().expect("IOV").matrix[(0, 0)];
+    for (label, o) in [
+        (
+            "imp",
+            FitOptions {
+                method: M::Imp,
+                imp_iterations: 2,
+                imp_samples: 40,
+                ..FitOptions::default()
+            },
+        ),
+        (
+            "vi",
+            FitOptions { method: M::Vi, vi_iters: 15, vi_mc_samples: 2, ..FitOptions::default() },
+        ),
+    ] {
+        let o = FitOptions { run_covariance_step: false, ..o };
+        let t0 = std::time::Instant::now();
+        let r = ferx_core::fit(m, pop, &prep.init_params, &o)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let k = r.omega_iov.as_ref().expect("Ω_IOV")[(0, 0)];
+        eprintln!("{label}: κ variance {init} → {k} ({:.1} s)", t0.elapsed().as_secs_f64());
+        assert!(k.is_finite() && k > 0.0 && k != init, "{label}: {k}");
+    }
 }
 
 /// Every kind of copula (#1716) fits: one representative of each class on a `copula`
@@ -495,7 +843,7 @@ fn every_copula_family_fits() {
         "copula (ETA_CL, ETA_V) ~ clayton(CA)",
         "copula (ETA_CL, ETA_V) ~ bb1(CA, CB)",
         "copula (ETA_CL, ETA_V) ~ galambos(CA)",
-        "copula (ETA_CL, ETA_V) ~ bb4(CA, CA)",
+        "copula (ETA_CL, ETA_V) ~ bb4(CA, CB)",
         "copula (ETA_CL, ETA_V) ~ fgm(WA)",
         "copula (ETA_CL, ETA_V) ~ plackett(CC)",
         "copula (ETA_CL, ETA_V) ~ survival(gumbel(CB))",
@@ -510,41 +858,17 @@ fn every_copula_family_fits() {
             &short(EstimationMethod::FoceI, true),
         )
         .unwrap_or_else(|e| panic!("{c} FOCEI: {e}"));
-        assert!(
-            r.ofv.is_finite() && r.ofv.abs() < 1e10,
-            "{c}: OFV {}",
-            r.ofv
-        );
+        assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "{c}: OFV {}", r.ofv);
         assert_eq!(r.omega[(0, 1)], 0.0, "{c}: the copula block stays diagonal");
     }
     let clayton = line("copula (ETA_CL, ETA_V) ~ clayton(CA)");
-    let th = clayton
-        .theta_names
-        .iter()
-        .position(|n| n == "CA")
-        .expect("θ");
+    let th = clayton.theta_names.iter().position(|n| n == "CA").expect("θ");
     for method in [EstimationMethod::Saem, EstimationMethod::Bayes] {
-        let r = ferx_core::fit(
-            &clayton,
-            &pop,
-            &clayton.default_params,
-            &short(method, true),
-        )
-        .unwrap_or_else(|e| panic!("clayton {method:?}: {e}"));
-        assert!(
-            r.ofv.is_finite() && r.ofv.abs() < 1e10,
-            "{method:?}: OFV {}",
-            r.ofv
-        );
-        assert_eq!(
-            r.omega[(0, 1)],
-            0.0,
-            "{method:?}: the copula block stays diagonal"
-        );
-        assert_ne!(
-            r.theta[th], clayton.default_params.theta[th],
-            "{method:?} moves the copula θ"
-        );
+        let r = ferx_core::fit(&clayton, &pop, &clayton.default_params, &short(method, true))
+            .unwrap_or_else(|e| panic!("clayton {method:?}: {e}"));
+        assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "{method:?}: OFV {}", r.ofv);
+        assert_eq!(r.omega[(0, 1)], 0.0, "{method:?}: the copula block stays diagonal");
+        assert_ne!(r.theta[th], clayton.default_params.theta[th], "{method:?} moves the copula θ");
     }
     let t_block = variant(
         "  block_omega (ETA_CL, ETA_V) = [0.09, 0.01, 0.04] density copula(ETA_CL = gamma, ETA_V = normal, family = t())\n  omega ETA_KA ~ 0.30\n",
@@ -552,18 +876,9 @@ fn every_copula_family_fits() {
         "",
     );
     for method in [EstimationMethod::FoceI, EstimationMethod::Saem] {
-        let r = ferx_core::fit(
-            &t_block,
-            &pop,
-            &t_block.default_params,
-            &short(method, true),
-        )
-        .unwrap_or_else(|e| panic!("t copula {method:?}: {e}"));
-        assert!(
-            r.ofv.is_finite() && r.ofv.abs() < 1e10,
-            "t copula {method:?}: OFV {}",
-            r.ofv
-        );
+        let r = ferx_core::fit(&t_block, &pop, &t_block.default_params, &short(method, true))
+            .unwrap_or_else(|e| panic!("t copula {method:?}: {e}"));
+        assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "t copula {method:?}: OFV {}", r.ofv);
     }
 }
 
@@ -573,10 +888,7 @@ fn every_copula_family_fits() {
 /// copula's density off its CDF) are separate code, so only a round trip sees them
 /// describe different copulas.
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_simulated_clayton_copula_is_recovered() {
     let (base, template) = model_and_data();
     let _ = base;

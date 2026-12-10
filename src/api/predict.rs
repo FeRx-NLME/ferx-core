@@ -1,39 +1,10 @@
-#![allow(unused_imports)]
 //! Extracted verbatim from `api/mod.rs` (production peel). See the module-
 //! doc / Key Modules table for the split rationale.
 use super::*;
-use crate::diagnostics::{first_error, CheckReport, Diagnostic, EngineError};
-use crate::estimation::outer_optimizer::optimize_population;
-use crate::estimation::parameterization::{
-    chol_lt_idx, lower_tri_iter, omega_packed_len, theta_packs_log,
-};
-use crate::estimation::saem;
-use crate::io::datareader::{
-    read_nonmem_csv_filtered_mapped, read_nonmem_csv_mapped,
-    read_nonmem_csv_with_covariates_filtered_mapped, read_nonmem_csv_with_covariates_mapped,
-    SelectionFilter, ERR_COV_MISSING_COLUMNS, ERR_COV_NON_NUMERIC,
-};
+use crate::diagnostics::{first_error, EngineError};
 use crate::pk;
-use crate::propensity_match::MatchMethod;
-use crate::sim::adaptive::{
-    AdaptiveRun, AdaptiveSubjectMetrics, ControllerCtx, DecisionLogEntry, DoseAction,
-    DoseLedgerEntry, MonitorSpec,
-};
-use crate::stats::likelihood::{
-    build_frem_r_override, compute_cwres, foce_subject_nll, foce_subject_nll_iov,
-};
-use crate::stats::residual_error::{
-    compute_iwres_with_correlations, compute_r_matrix_with_correlations,
-    compute_r_matrix_with_correlations_scaled, iwres_autocorrelation,
-};
-use crate::types::*;
-use nalgebra::{DMatrix, DVector};
-use rand::{RngExt, SeedableRng};
-use rand_distr::{Distribution, Normal};
-use rayon::prelude::*;
-use std::collections::HashMap;
-use std::path::Path;
-use std::time::Instant;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 /// Predict concentrations for a population using given parameters (no random effects).
 ///
@@ -63,9 +34,7 @@ use std::time::Instant;
 /// Exactly the `Err` of [`predict_diag`] for the same input: the bare check message `fit()`
 /// gives for that precondition (#898).
 pub fn predict(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
 ) -> Result<Vec<PredictionResult>, EngineError> {
     predict_diag(model, population, params).map(|out| out.results)
 }
@@ -129,7 +98,8 @@ pub struct PredictionOutput {
 /// block is the one exception to `fit()`'s text: it reports `E_THETA_LEVELS_UNBOUND`'s message,
 /// as the simulate paths do, followed by that diagnostic's suggestion for `predict` (#1644).
 /// A θ whose length is not the model's is refused as the simulate paths refuse it,
-/// with `E_THETA_LENGTH`'s message (#1615).
+/// with `E_THETA_LENGTH`'s message (#1615), and a residual correlation whose σ index is past
+/// the model's σ or whose ρ is outside `[−1, 1]` with `E_PARAM_SHAPE` (#1838).
 /// An input failing several at once reports the first in *this* function's order, which is
 /// not `fit()`'s.
 /// [`predict`] returns that same text. Adding another check is explicitly *not* how a
@@ -139,21 +109,17 @@ pub struct PredictionOutput {
 /// diagnostic `ferx check` reports for the same refusal — its `code()`, `block()` and
 /// `suggestion()` — or none where `ferx check` has no code for it (#1746).
 pub fn predict_diag(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
 ) -> Result<PredictionOutput, EngineError> {
     // Start the process-global SS-equilibration non-convergence sink clean, then drain it into
     // this pass's `warnings` (#867, #1652) — the order `simulate_with_options_diag` uses. Without
     // the clear, a note left by an earlier non-draining caller would be reported as this pass's.
+    let _ss_run = crate::dosing::run_scope();
     crate::dosing::clear_ss_nonconvergence_warnings();
     let out = predict_diag_undrained(model, population, params)?;
     let mut warnings = crate::dosing::take_ss_nonconvergence_warnings();
     warnings.extend(out.warnings);
-    Ok(PredictionOutput {
-        results: out.results,
-        warnings,
-    })
+    Ok(PredictionOutput { results: out.results, warnings })
 }
 
 /// [`predict_diag`] without touching the process-global SS non-convergence sink: the same rows,
@@ -165,9 +131,7 @@ pub fn predict_diag(
 /// start of a multi-start `fit()`, whose starts run concurrently, so one start's sweep would
 /// delete a note another start's objective passes had written (#1652 review r1 #1).
 pub(crate) fn predict_diag_undrained(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
 ) -> Result<PredictionOutput, EngineError> {
     // `predict()` runs no data-check (unlike `fit()`); guard the one
     // model-aware dose precondition so a modeled-`RATE` dose can't reach the
@@ -184,14 +148,16 @@ pub(crate) fn predict_diag_undrained(
     // predicted 0, a long one dropped its tail. After the unbound-block arm, whose θ
     // count is not yet the bound model's, so that refusal names the real cause.
     super::check_theta_length(model, &params.theta)?;
+    // The residual correlations only (#1838): a σ index past the model's σ is the same
+    // malformed set `simulate()` and NPDE refuse. Ω / σ / Ω_IOV are not read here (η = 0).
+    super::check_param_shape(
+        model,
+        &[super::ParamBlock::Correlations(&params.residual_correlations)],
+    )?;
     // A bound block on a population never bound for it has no index column to gather
     // on: name the binder before the covariate check, which leaves that column out
     // (#1647).
-    first_error(&check_level_index_columns(
-        model,
-        population,
-        LevelDataEntry::Run,
-    ))?;
+    first_error(&check_level_index_columns(model, population, LevelDataEntry::Run))?;
     // Every identifier the parser could not bind resolves as a covariate, and a
     // covariate absent from the data reads as 0.0 — so an undefined name anywhere in
     // the model (notably `[scaling]`, #1028) silently collapsed the prediction. `fit()`
@@ -215,22 +181,16 @@ pub(crate) fn predict_diag_undrained(
     // it into, so an unroutable infusion errors here with subject/time context
     // instead of panicking deep inside the event-driven walk (#375).
     first_error(&check_dose_compartments(model, population))?;
-    first_error(&check_absorption_closed_form_support_diags(
-        model, population,
-    ))?;
-    first_error(&check_absorption_flip_flop_no_twin_diags(
-        model,
-        population,
-        &params.theta,
-    ))?;
+    first_error(&check_absorption_closed_form_support_diags(model, population))?;
+    first_error(&check_absorption_flip_flop_no_twin_diags(model, population, &params.theta))?;
     // A time-varying covariate on a survival hazard would be silently frozen — refuse
     // rather than return a subtly wrong prediction / simulation (#741; as fit() does).
     #[cfg(feature = "survival")]
     first_error(&check_survival_tv_covariates(model, population))?;
-    // Same freeze on the `TIME` axis (#1853; as fit() does).
-    #[cfg(feature = "survival")]
-    first_error(&check_survival_time_dependent_pk_diags(model))?;
     first_error(&check_analytic_readout_support(model, population))?;
+    // An observed CMT with no `y[CMT=N]` / per-CMT scaling entry reads back as NaN (#3225);
+    // refuse it as `E_PER_CMT_SCALING`, as fit() does.
+    first_error(&check_per_cmt_scaling(model, population))?;
     first_error(&check_absorption_dosing(model, population))?;
     // CTMM (#759) has no prediction path: its records live in `obs_records`, which the
     // Gaussian loop below never visits, so a CTMM-only model would silently return an
@@ -248,15 +208,15 @@ pub(crate) fn predict_diag_undrained(
     // are simply absent, exactly as a binary endpoint's are (occupancy prediction is #820).
     #[cfg(feature = "markov")]
     if model.has_dtmm() && population.subjects.iter().all(|s| s.obs_times.is_empty()) {
-        return Err(super::entry_refusals::ctmm_unsupported(
-            "predict() does not support a [markov_model] `type = dtmm` endpoint yet, and this \
-             population has no continuous observations either — so the call would return an \
-             empty vec. DTMM state prediction is a later slice.",
+        return Err(crate::entry_refusals::dtmm_unsupported(
+            "predict() returns continuous predictions only, and this population has none — so \
+             the call would return an empty vec. A [markov_model] `type = dtmm` endpoint's \
+             one-step state probabilities come from predict_categorical().",
         ));
     }
     #[cfg(feature = "markov")]
     if model.has_ctmm() && population.subjects.iter().all(|s| s.obs_times.is_empty()) {
-        return Err(super::entry_refusals::ctmm_unsupported(
+        return Err(crate::entry_refusals::ctmm_unsupported(
             "predict() does not support a [markov_model] (CTMM) endpoint yet, and this population \
              has no continuous observations either — so the call would return an empty vec rather \
              than an occupancy π(t). State-occupancy prediction is a later slice (#820).",
@@ -300,7 +260,13 @@ pub(crate) fn predict_diag_undrained(
         }
         (results, stats)
     };
-    let predict_subjects = || assemble(population.subjects.par_iter().map(predict_one).collect());
+    // The run this call belongs to, carried onto the pool worker that runs `predict_subjects`
+    // (its tasks read it: the SS note sink is per run, #2067).
+    let run = crate::parser::model_parser::rhs_regcode::kernel_jit::current_fit();
+    let predict_subjects = || {
+        let subjects = &population.subjects;
+        assemble(crate::par::map(subjects.len(), |i| predict_one(&subjects[i])))
+    };
     let predict_subjects_serial =
         || assemble(population.subjects.iter().map(predict_one).collect());
 
@@ -315,9 +281,16 @@ pub(crate) fn predict_diag_undrained(
             predict_subjects()
         }
     } else {
-        match super::pool::default_fit_pool() {
-            Some(pool) if pool.current_num_threads() > 1 => pool.install(predict_subjects),
-            Some(pool) => pool.install(predict_subjects_serial),
+        match crate::pool::default_fit_pool() {
+            Some(pool) if pool.current_num_threads() > 1 => pool.install(|| {
+                crate::parser::model_parser::rhs_regcode::kernel_jit::in_fit(run, predict_subjects)
+            }),
+            Some(pool) => pool.install(|| {
+                crate::parser::model_parser::rhs_regcode::kernel_jit::in_fit(
+                    run,
+                    predict_subjects_serial,
+                )
+            }),
             None if rayon::current_num_threads() > 1 => predict_subjects(),
             None => predict_subjects_serial(),
         }
@@ -343,7 +316,10 @@ pub struct PredictionResult {
 }
 
 /// Category probabilities for every binary-endpoint record in the population
-/// (#760 Slice 1b) — the categorical analogue of [`predict_survival`].
+/// (#760 Slice 1b) — the categorical analogue of [`predict_survival`]. Also the mean count of
+/// every count record (#2877) and, with the `markov` feature, the one-step state
+/// probabilities of every `[markov_model] type = dtmm` record after a subject's first,
+/// conditioned on the observed previous state and indexed in `states = [...]` order (#3319).
 ///
 /// [`predict`] cannot serve this: its [`PredictionResult`] carries a single `f64`,
 /// and a categorical prediction is a probability vector (§8.8.1). It is a separate
@@ -366,12 +342,11 @@ pub struct PredictionResult {
 /// (`E_THETA_LEVELS_DATA_MISMATCH`, #1762), and a covariate the model reads anywhere that the
 /// data lacks: model-wide, as `predict_diag` checks it, so the selector of a
 /// covariate-selected `[error_model]` is required though this entry never reads it
-/// (`E_MISSING_COVARIATE`). These are the only checks it makes.
+/// (`E_MISSING_COVARIATE`). A DTMM record `fit()` would refuse is `E_CTMM_RECORDS`. These
+/// are the only checks it makes.
 #[cfg(feature = "survival")]
 pub fn predict_categorical(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
 ) -> Result<Vec<EndpointPredictionResult>, EngineError> {
     // Same guard `predict()` and `fit()` apply: a time-varying covariate on the linear
     // predictor would be silently frozen at its baseline value, since `LinearPredictorFn`
@@ -385,11 +360,7 @@ pub fn predict_categorical(
     unbound_level_refusal(model, "predict_categorical")?;
     // θ against the model's layout, as `predict()` checks it (#1615).
     super::check_theta_length(model, &params.theta)?;
-    first_error(&check_level_index_columns(
-        model,
-        population,
-        LevelDataEntry::Run,
-    ))?;
+    first_error(&check_level_index_columns(model, population, LevelDataEntry::Run))?;
     first_error(&check_covariates(model, population))?;
     // And the routing precondition `predict()` applies (#1199): `predict_binary` walks
     // `obs_records`, so a population read model-blind — its binary rows in the
@@ -399,10 +370,20 @@ pub fn predict_categorical(
     // A categorical value outside its relation's levels takes the reference factor
     // on the linear predictor too (#1740).
     first_error(&check_covariate_levels(model, population))?;
+    // A DTMM record is predicted from its observed previous state (#3319): an undeclared
+    // code, out-of-order times or an undeclared observed step are refused as `fit()`
+    // refuses them, not skipped.
+    #[cfg(feature = "markov")]
+    if model.has_dtmm() {
+        first_error(&super::validation::check_ctmm_records(model, population))?;
+    }
     let zero_eta = vec![0.0_f64; model.n_eta + model.n_kappa];
     let mut results = Vec::new();
     for subject in &population.subjects {
         crate::categorical::predict_binary(model, subject, &params.theta, &zero_eta, &mut results);
+        crate::categorical::predict_count(model, subject, &params.theta, &zero_eta, &mut results);
+        #[cfg(feature = "markov")]
+        crate::markov::dtmm::predict_dtmm(model, subject, &params.theta, &zero_eta, &mut results);
     }
     Ok(results)
 }
@@ -498,8 +479,7 @@ pub(crate) fn grid_median_from_cumhaz(time_grid: &[f64], cum_haz: &[f64]) -> f64
 ///
 /// # Errors
 ///
-/// A time-varying covariate on a hazard, an individual parameter that reads `TIME` and
-/// reaches an ODE-accumulated hazard (#1853), a dose into a compartment the model cannot
+/// A time-varying covariate on a hazard, a dose into a compartment the model cannot
 /// deliver into, or a categorical covariate value outside its `[covariate_model]` relation's
 /// levels (#1740) is an `Err` carrying the text `fit()` gives for that precondition (#898).
 /// A θ whose length is not the model's is `E_THETA_LENGTH`'s message (#1615). And
@@ -514,10 +494,7 @@ pub(crate) fn grid_median_from_cumhaz(time_grid: &[f64], cum_haz: &[f64]) -> f64
 /// Exactly the `Err` of [`predict_survival_diag`] for the same input.
 #[cfg(feature = "survival")]
 pub fn predict_survival(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    time_grid: &[f64],
+    model: &CompiledModel, population: &Population, params: &ModelParameters, time_grid: &[f64],
 ) -> Result<Vec<SurvivalPredictionResult>, EngineError> {
     predict_survival_diag(model, population, params, time_grid).map(|out| out.results)
 }
@@ -561,10 +538,7 @@ pub struct SurvivalPredictionOutput {
 /// returns exactly this function's `Err`.
 #[cfg(feature = "survival")]
 pub fn predict_survival_diag(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    time_grid: &[f64],
+    model: &CompiledModel, population: &Population, params: &ModelParameters, time_grid: &[f64],
 ) -> Result<SurvivalPredictionOutput, EngineError> {
     predict_survival_output(model, population, params, None, time_grid)
 }
@@ -595,11 +569,8 @@ pub fn predict_survival_diag(
 /// model's (in the model's order), or when a population subject has no supplied row.
 #[cfg(feature = "survival")]
 pub fn predict_survival_at_etas_diag(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    etas: &super::SuppliedEtas,
-    time_grid: &[f64],
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    etas: &super::SuppliedEtas, time_grid: &[f64],
 ) -> Result<SurvivalPredictionOutput, EngineError> {
     predict_survival_output(model, population, params, Some(etas), time_grid)
 }
@@ -608,14 +579,12 @@ pub fn predict_survival_at_etas_diag(
 /// `None` is the population (η = 0) curve.
 #[cfg(feature = "survival")]
 fn predict_survival_output(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    etas: Option<&super::SuppliedEtas>,
-    time_grid: &[f64],
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    etas: Option<&super::SuppliedEtas>, time_grid: &[f64],
 ) -> Result<SurvivalPredictionOutput, EngineError> {
     // The order `predict_diag` uses (#867, #1652): start the sink clean, then drain it ahead
     // of the rest of the bundle.
+    let _ss_run = crate::dosing::run_scope();
     crate::dosing::clear_ss_nonconvergence_warnings();
     let (results, stats) = predict_survival_rows(model, population, params, etas, time_grid)?;
     let mut warnings = crate::dosing::take_ss_nonconvergence_warnings();
@@ -634,11 +603,8 @@ fn predict_survival_output(
 /// (resolved after every other check); without, at η = 0.
 #[cfg(feature = "survival")]
 fn predict_survival_rows(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    etas: Option<&super::SuppliedEtas>,
-    time_grid: &[f64],
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    etas: Option<&super::SuppliedEtas>, time_grid: &[f64],
 ) -> Result<(Vec<SurvivalPredictionResult>, crate::ode::OdeSolverStats), EngineError> {
     // Deliberately no `check_absorption_flip_flop_no_twin` guard here (unlike
     // `predict`/`simulate`): a survival prediction cannot be corrupted by a degenerate
@@ -654,9 +620,6 @@ fn predict_survival_rows(
     // baseline covariate snapshot — a time-varying covariate on the hazard would be
     // silently applied at its baseline, so refuse instead (#741).
     first_error(&check_survival_tv_covariates(model, population))?;
-    // Same freeze on the `TIME` axis — this entry point is the one that reports `H`/`h`
-    // off the frozen snapshot (#1853; as fit() does).
-    first_error(&check_survival_time_dependent_pk_diags(model))?;
     // `predict_diag`'s level and covariate checks, in its order (#1763): an unbound
     // level block, a population not bound for the bound block, or a covariate the data
     // lacks each returned `Ok` here — `NaN` survival for the first two, the covariate
@@ -664,11 +627,7 @@ fn predict_survival_rows(
     unbound_level_refusal(model, "predict_survival")?;
     // θ against the model's layout, as `predict()` checks it (#1615).
     super::check_theta_length(model, &params.theta)?;
-    first_error(&check_level_index_columns(
-        model,
-        population,
-        LevelDataEntry::Run,
-    ))?;
+    first_error(&check_level_index_columns(model, population, LevelDataEntry::Run))?;
     first_error(&check_covariates(model, population))?;
 
     // A joint PK-TTE hazard reads a PK prediction, so an unroutable dose silently
@@ -696,6 +655,7 @@ fn predict_survival_rows(
             model,
             population,
             etas,
+            &params.theta,
             super::adaptive_inputs::SuppliedEtasEntry::PredictSurvival,
         )?
         .into_iter()

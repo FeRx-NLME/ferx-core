@@ -29,7 +29,7 @@ mod common;
 
 use ferx_core::api::read_population_for;
 use ferx_core::parser::model_parser::parse_model_string;
-use ferx_core::types::Population;
+use ferx_core::types::{EstimationMethod, Population};
 use ferx_core::{fit, simulate_with_seed, FitOptions, SimOutcome, SimulationResult};
 
 // ── Model strings ────────────────────────────────────────────────────────────
@@ -331,11 +331,7 @@ fn fit_opts() -> FitOptions {
     // Default is already FOCEI / outer_maxiter = 500 / interaction = true — i.e.
     // run-to-convergence. We only quiet it and request the covariance step so the
     // comparison table can report SEs.
-    FitOptions {
-        verbose: false,
-        run_covariance_step: true,
-        ..FitOptions::default()
-    }
+    FitOptions { verbose: false, run_covariance_step: true, ..FitOptions::default() }
 }
 
 /// `n` bare TTE subjects (one placeholder Event each on CMT 2) used only as a
@@ -375,10 +371,7 @@ fn competing_pop_from_sims(sims: &[SimulationResult]) -> Population {
     for r in sims {
         match &r.outcome {
             SimOutcome::Event { time, observed } => {
-                by_id
-                    .entry(r.id.clone())
-                    .or_default()
-                    .push((r.cmt, *time, *observed));
+                by_id.entry(r.id.clone()).or_default().push((r.cmt, *time, *observed));
             }
             _ => panic!("expected an Event outcome for a competing-risks simulation"),
         }
@@ -392,11 +385,7 @@ fn competing_pop_from_sims(sims: &[SimulationResult]) -> Population {
                 .into_iter()
                 .map(|(cmt, time, observed)| ObsRecord::Event {
                     time,
-                    event_type: if observed {
-                        EventType::Exact
-                    } else {
-                        EventType::RightCensored
-                    },
+                    event_type: if observed { EventType::Exact } else { EventType::RightCensored },
                     entry_time: 0.0,
                     cmt,
                 })
@@ -492,11 +481,7 @@ fn joint_pktte_pop_from_sims(template: &Population, sims: &[SimulationResult]) -
         if let Some((time, observed, cmt)) = ev_by_id.get(&s.id) {
             s.obs_records = vec![ObsRecord::Event {
                 time: *time,
-                event_type: if *observed {
-                    EventType::Exact
-                } else {
-                    EventType::RightCensored
-                },
+                event_type: if *observed { EventType::Exact } else { EventType::RightCensored },
                 entry_time: 0.0,
                 cmt: *cmt,
             }];
@@ -621,10 +606,7 @@ fn joint_pktte_event_times_match_model_survival() {
 
     // PIT: V_i = exp(−Ĥ(T_i)) via the independent oracle; sorted for the KS sweep.
     let hgrid = cumhaz_grid(DOSE, CL, V, KA, H0, BETA, HORIZON);
-    let mut u: Vec<f64> = times
-        .iter()
-        .map(|&t| (-interp_at(&hgrid, t)).exp())
-        .collect();
+    let mut u: Vec<f64> = times.iter().map(|&t| (-interp_at(&hgrid, t)).exp()).collect();
     u.sort_by(|a, b| a.partial_cmp(b).expect("event times are finite"));
 
     // Kolmogorov–Smirnov statistic against the FULLY-SPECIFIED Uniform(0,1) (truth
@@ -705,10 +687,7 @@ fn joint_pktte_ss_sim_template(n: usize, horizon: f64, ii: f64) -> Population {
 /// starts above every `-log U`, so the sampler fires every subject's event at `t = 0` and the
 /// assertions below trip before any parameter band is reached.
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn joint_pktte_ss_dosing_sse_recovers_pk_and_omega() {
     use ferx_core::{simulate_with_options, SimulateOptions};
     // 100, not the sibling's 300, and the difference is measured rather than taste. Every
@@ -738,11 +717,7 @@ fn joint_pktte_ss_dosing_sse_recovers_pk_and_omega() {
     let event_times: Vec<f64> = sims
         .iter()
         .filter_map(|r| match r.outcome {
-            SimOutcome::Event {
-                observed: true,
-                time,
-                ..
-            } => Some(time),
+            SimOutcome::Event { observed: true, time, .. } => Some(time),
             _ => None,
         })
         .collect();
@@ -771,11 +746,8 @@ fn joint_pktte_ss_dosing_sse_recovers_pk_and_omega() {
     // steady-state equilibration per subject. Everything else is `fit_opts()`: FOCEI,
     // `outer_maxiter = 500`, i.e. still run-to-convergence, which is the point of the arm.
     // The shared helper is left alone so the sibling tests keep reporting SEs.
-    let opts_fit = FitOptions {
-        verbose: false,
-        run_covariance_step: false,
-        ..FitOptions::default()
-    };
+    let opts_fit =
+        FitOptions { verbose: false, run_covariance_step: false, ..FitOptions::default() };
     let r = fit(&model, &fit_pop, &model.default_params, &opts_fit)
         .expect("SS-dosed joint SSE fit must succeed");
 
@@ -786,26 +758,13 @@ fn joint_pktte_ss_dosing_sse_recovers_pk_and_omega() {
          BETA={beta:.4}(0.30; collinear) omega^2={omega2:.4}(0.09) OFV={:.3}",
         r.ofv
     );
-    assert!(
-        r.ofv.is_finite(),
-        "SS-dosed joint fit OFV is not finite: {}",
-        r.ofv
-    );
+    assert!(r.ofv.is_finite(), "SS-dosed joint fit OFV is not finite: {}", r.ofv);
 
-    // **Deliberately NOT asserted here: the absence of an SS non-convergence warning.**
-    // It is asserted at `maxiter = 0` instead, by
-    // `ss_chz_nonmem_anchor::a_joint_steady_state_fit_does_not_bank_the_run_in_into_the_objective`,
-    // and that is the right place for it. Measured here: a run-to-convergence fit *does*
-    // collect the #867 warning, because the optimizer legitimately visits theta where no
-    // periodic steady state exists at `II = 12` —
-    //
-    //   "per-cycle carryover is not contracting (ratio ~ 1.000), indicating no periodic
-    //    steady state exists — the mean input rate meets or exceeds the maximum elimination"
-    //
-    // — which is a true statement about that theta, not #1210's spurious one. The two are
-    // indistinguishable by message text, so asserting emptiness across an optimization would
-    // be asserting that the optimizer never explores a slow-elimination corner. The final
-    // estimates are healthy (`ke = 0.102`, `KA = 1.01`), which is what this arm checks.
+    // No SS non-convergence warning: the optimizer visits theta where no periodic steady state
+    // exists at `II = 12`, which collected the #867 warning until a fit reported only the notes
+    // of its pass at the estimates (#1522); the final estimates have one (`ke = 0.102`).
+    let ss: Vec<_> = r.warnings.iter().filter(|w| w.contains("(SS=1)")).collect();
+    assert!(ss.is_empty(), "{ss:?}");
 
     // Measured, then banded around the measurement with truth inside:
     // CL/V = 0.101679 (truth 0.1), KA = 1.0121 (1.0), omega^2 = 0.0932 (0.09).
@@ -819,18 +778,9 @@ fn joint_pktte_ss_dosing_sse_recovers_pk_and_omega() {
     // A band on `CL` alone would be a wide "sane-range" guard on a non-identified parameter,
     // which is precisely what `joint_pktte_sse_recovers_pk_and_omega` warns against.
     let ke = cl / v;
-    assert!(
-        (0.095..0.108).contains(&ke),
-        "CL/V not recovered: {ke} (truth 0.1; CL={cl}, V={v})"
-    );
-    assert!(
-        (0.95..1.08).contains(&ka),
-        "KA not recovered: {ka} (truth 1.0)"
-    );
-    assert!(
-        (0.07..0.115).contains(&omega2),
-        "omega^2(CL) not recovered: {omega2} (truth 0.09)"
-    );
+    assert!((0.095..0.108).contains(&ke), "CL/V not recovered: {ke} (truth 0.1; CL={cl}, V={v})");
+    assert!((0.95..1.08).contains(&ka), "KA not recovered: {ka} (truth 1.0)");
+    assert!((0.07..0.115).contains(&omega2), "omega^2(CL) not recovered: {omega2} (truth 0.09)");
 }
 
 /// **Slice 2.2 SSE** — license-free round-trip validator for the joint PK-TTE
@@ -913,25 +863,13 @@ fn joint_pktte_sse_recovers_pk_and_omega() {
     // over 0.99–1.08 and V over 9.73–10.50 while CL/V stayed within 0.1024–0.1044
     // (truth 0.1). The band below holds every arm with the truth inside.
     let ke = cl / v;
-    assert!(
-        (0.095..0.110).contains(&ke),
-        "CL/V not recovered: {ke} (truth 0.1; CL={cl}, V={v})"
-    );
-    assert!(
-        (0.92..1.08).contains(&ka),
-        "KA not recovered: {ka} (truth 1.0)"
-    );
-    assert!(
-        (0.05..0.13).contains(&omega2),
-        "omega^2(CL) not recovered: {omega2} (truth 0.09)"
-    );
+    assert!((0.095..0.110).contains(&ke), "CL/V not recovered: {ke} (truth 0.1; CL={cl}, V={v})");
+    assert!((0.92..1.08).contains(&ka), "KA not recovered: {ka} (truth 1.0)");
+    assert!((0.05..0.13).contains(&omega2), "omega^2(CL) not recovered: {omega2} (truth 0.09)");
     // (H0, BETA) are intentionally not band-checked here — see the doc comment and
     // `joint_pktte_event_times_match_model_survival`. Only require they stayed in the
     // feasible region (a NaN / sign-blown hazard would surface as a non-finite OFV).
-    assert!(
-        h0 > 0.0 && beta.is_finite(),
-        "hazard params must stay feasible"
-    );
+    assert!(h0 > 0.0 && beta.is_finite(), "hazard params must stay feasible");
     assert!(r.ofv.is_finite(), "joint PK-TTE SSE OFV must be finite");
 }
 
@@ -951,10 +889,7 @@ fn rtte_pop_from_sims(sims: &[SimulationResult]) -> Population {
     for r in sims {
         match r.outcome {
             SimOutcome::Event { time, observed } => {
-                by_id
-                    .entry(r.id.clone())
-                    .or_default()
-                    .push((r.cmt, time, observed));
+                by_id.entry(r.id.clone()).or_default().push((r.cmt, time, observed));
             }
             ref o => panic!("expected an Event outcome for an RTTE simulation, got {o:?}"),
         }
@@ -968,11 +903,7 @@ fn rtte_pop_from_sims(sims: &[SimulationResult]) -> Population {
                 .into_iter()
                 .map(|(cmt, time, observed)| ObsRecord::Event {
                     time,
-                    event_type: if observed {
-                        EventType::Exact
-                    } else {
-                        EventType::RightCensored
-                    },
+                    event_type: if observed { EventType::Exact } else { EventType::RightCensored },
                     entry_time: 0.0,
                     cmt,
                 })
@@ -1045,11 +976,7 @@ fn rtte_forward_event_times_match_model_survival() {
     let cumhaz = |t: f64| (t / SCALE).powf(SHAPE);
     let mut by_id: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     for r in &sims {
-        if let SimOutcome::Event {
-            time,
-            observed: true,
-        } = r.outcome
-        {
+        if let SimOutcome::Event { time, observed: true } = r.outcome {
             by_id.entry(r.id.clone()).or_default().push(time);
         }
     }
@@ -1084,10 +1011,7 @@ fn rtte_forward_event_times_match_model_survival() {
         d = d.max((i as f64 + 1.0) / n - vi).max(vi - i as f64 / n);
     }
     let crit = 1.36 / n.sqrt();
-    eprintln!(
-        "[PIT-RTTE] increments={} KS D={d:.4} vs 5% critical {crit:.4}",
-        v.len()
-    );
+    eprintln!("[PIT-RTTE] increments={} KS D={d:.4} vs 5% critical {crit:.4}", v.len());
     assert!(
         d < crit,
         "RTTE forward sampler fails the KS goodness-of-fit against the model survival: \
@@ -1107,11 +1031,7 @@ fn rtte_event_counts(sims: &[SimulationResult], n: usize) -> Vec<f64> {
             *c += 1;
         }
     }
-    assert_eq!(
-        by_id.len(),
-        n,
-        "every subject must appear (via its censor row)"
-    );
+    assert_eq!(by_id.len(), n, "every subject must appear (via its censor row)");
     by_id.values().map(|&c| c as f64).collect()
 }
 
@@ -1250,10 +1170,7 @@ fn rtte_sse_forward_exponential_recovers_rate() {
 /// this seed's realized fit; a re-broken guard drops the event count to zero and trips
 /// the first assertion long before the parameter bands.
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn rtte_sse_forward_gompertz_declining_recovers_negative_gamma() {
     use ferx_core::{simulate_with_options, SimulateOptions};
     const N: usize = 1200;
@@ -1306,25 +1223,17 @@ fn rtte_sse_forward_gompertz_declining_recovers_negative_gamma() {
         "[SSE-RTTE-GOMPERTZ] FOCEI α={alpha:.5} (truth 0.15) γ={gamma:.5} (truth −0.03) OFV={:.4}",
         r.ofv
     );
-    assert!(
-        (0.11..0.19).contains(&alpha),
-        "α not recovered: got {alpha:.5}, expected ~0.15"
-    );
+    assert!((0.11..0.19).contains(&alpha), "α not recovered: got {alpha:.5}, expected ~0.15");
     assert!(
         (-0.06..-0.012).contains(&gamma),
         "γ not recovered as a declining hazard: got {gamma:.5}, expected ~−0.03 — it must stay \
          clearly negative, not collapse toward 0 (the pre-fix simulate→fit inconsistency)"
     );
-    assert!(
-        r.ofv.is_finite(),
-        "declining-Gompertz RTTE SSE OFV must be finite"
-    );
+    assert!(r.ofv.is_finite(), "declining-Gompertz RTTE SSE OFV must be finite");
 }
 
-const RTTE_SIM_ANCHOR_CSV: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/reference/rtte_exponential_sim/rtte_sim.csv"
-);
+const RTTE_SIM_ANCHOR_CSV: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/reference/rtte_exponential_sim/rtte_sim.csv");
 
 /// **Slice 3.3 cross-tool simulation anchor** (the external, AGENTS.md-required leg).
 /// ferx *simulated* `tests/reference/rtte_exponential_sim/rtte_sim.csv` (300 subjects,
@@ -1334,7 +1243,7 @@ const RTTE_SIM_ANCHOR_CSV: &str = concat!(
 /// external corroboration that the RTTE **simulator** is correct — a biased sampler
 /// would move both engines off the data-generating values.
 ///
-/// NONMEM LAPLACE (`nonmem.lst`, telescoping-AG `$PRED`): TVLAMBDA = 0.15617,
+/// NONMEM LAPLACE (`nonmem.nm.json`, telescoping-AG `$PRED`): TVLAMBDA = 0.15617,
 /// ω² = 0.12801, OFV = 5557.266. ferx FOCEI fits the identical file through the real
 /// datareader and must reproduce them to a few significant figures (this reuses the
 /// Slice 3.1 finding that ferx FOCEI ≡ NONMEM LAPLACE for constant-hazard RTTE). The ω²
@@ -1343,7 +1252,7 @@ const RTTE_SIM_ANCHOR_CSV: &str = concat!(
 /// by `rtte_sampler_injects_correct_frailty_variance`.
 #[test]
 fn rtte_sim_anchor_ferx_matches_nonmem() {
-    // NONMEM LAPLACE on the same ferx-simulated file (see nonmem.lst / nonmem.ext).
+    // NONMEM LAPLACE on the same ferx-simulated file (see nonmem.nm.json / nonmem.ext).
     const NM_LAMBDA: f64 = 0.15617;
     const NM_OMEGA2: f64 = 0.12801;
     const NM_OFV: f64 = 5557.266;
@@ -1374,10 +1283,8 @@ fn rtte_sim_anchor_ferx_matches_nonmem() {
     );
 }
 
-const REF_CSV: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/reference/tte_exponential/tte_exp.csv"
-);
+const REF_CSV: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/reference/tte_exponential/tte_exp.csv");
 
 /// `survival::survreg(Surv(TIME,DV) ~ 1, dist="exponential")` on `tte_exp.csv`.
 /// Closed form `lambda = events / sum(time) = 82 / 1100.6`. Regenerate via
@@ -1467,11 +1374,7 @@ fn tte_sse_competing_risks_recovers_truth() {
     let template = common::tte_competing_pop(&vec![(T_CENSOR, 0u8); N]);
 
     let sims = simulate_with_seed(&truth, &template, &truth.default_params, 1, SEED).unwrap();
-    assert_eq!(
-        sims.len(),
-        2 * N,
-        "two rows per subject (one per cause CMT)"
-    );
+    assert_eq!(sims.len(), 2 * N, "two rows per subject (one per cause CMT)");
 
     // Cause-specific observed-event fractions (a subject contributes to at most one).
     let (mut f2, mut f3) = (0usize, 0usize);
@@ -1489,19 +1392,12 @@ fn tte_sse_competing_risks_recovers_truth() {
     // λ_A:λ_B = 0.10:0.06 ⇒ cause 2 (higher rate) produces more events; with τ=14 the
     // all-cause event rate is high, so both causes are well-populated and some subjects
     // are administratively censored.
-    assert!(
-        frac2 > frac3,
-        "cause 2 (higher rate) must produce more events"
-    );
+    assert!(frac2 > frac3, "cause 2 (higher rate) must produce more events");
     assert!(frac2 > 0.05 && frac3 > 0.05, "both causes must fire");
 
     let model = parse_model_string(COMPETING_FIT).expect("competing fit model must parse");
     let pop = competing_pop_from_sims(&sims);
-    assert_eq!(
-        pop.subjects.len(),
-        N,
-        "one fit subject per simulated subject"
-    );
+    assert_eq!(pop.subjects.len(), N, "one fit subject per simulated subject");
 
     let r = fit(&model, &pop, &model.default_params, &fit_opts()).expect("SSE fit must succeed");
     let (la, lb, om) = (r.theta[0], r.theta[1], r.omega[(0, 0)]);
@@ -1514,14 +1410,8 @@ fn tte_sse_competing_risks_recovers_truth() {
     // are the headline competing-risks guard: a wrong cause→CMT routing, a dropped
     // censoring row, or a factor-of-2 in either hazard breaks them. (Deterministic
     // under RAYON_NUM_THREADS=1, as CI pins; seed-fixed values λ_A≈0.098, λ_B≈0.061.)
-    assert!(
-        (0.090..0.110).contains(&la),
-        "lambda_A not recovered: {la:.5}"
-    );
-    assert!(
-        (0.052..0.070).contains(&lb),
-        "lambda_B not recovered: {lb:.5}"
-    );
+    assert!((0.090..0.110).contains(&la), "lambda_A not recovered: {la:.5}");
+    assert!((0.052..0.070).contains(&lb), "lambda_B not recovered: {lb:.5}");
 
     // The SHARED frailty ω² is weakly identified (the −2LL is flat over a wide ω²
     // range — #469) AND over-estimated by FOCEI-Laplace at this all-cause event
@@ -1563,14 +1453,8 @@ fn tte_convergence_exponential_mixed() {
     // `tests/reference/tte_exponential/expected.md` — every tool fits *this* file,
     // so they should agree with each other regardless of the 0.1/0.25 truth. The
     // bands here are only a gross-failure guard.
-    assert!(
-        (0.06..0.14).contains(&lambda),
-        "lambda_pop off: got {lambda:.5}, expected ~0.1"
-    );
-    assert!(
-        (0.12..0.50).contains(&omega2),
-        "omega^2 off: got {omega2:.5}, expected ~0.25"
-    );
+    assert!((0.06..0.14).contains(&lambda), "lambda_pop off: got {lambda:.5}, expected ~0.1");
+    assert!((0.12..0.50).contains(&omega2), "omega^2 off: got {omega2:.5}, expected ~0.25");
     assert!(r.ofv.is_finite(), "OFV must be finite");
 }
 
@@ -1586,10 +1470,7 @@ fn tte_convergence_exponential_fixed_matches_survreg() {
 
     let r = fit(&model, &pop, &model.default_params, &fit_opts()).expect("fit must succeed");
     let lambda = r.theta[0];
-    eprintln!(
-        "[fixed] lambda = {lambda:.6} (survreg {SURVREG_LAMBDA:.6}), OFV = {:.4}",
-        r.ofv
-    );
+    eprintln!("[fixed] lambda = {lambda:.6} (survreg {SURVREG_LAMBDA:.6}), OFV = {:.4}", r.ofv);
 
     let rel_err = (lambda - SURVREG_LAMBDA).abs() / SURVREG_LAMBDA;
     assert!(
@@ -1607,10 +1488,8 @@ fn tte_convergence_exponential_fixed_matches_survreg() {
 
 // ── RTTE (repeated TTE, clock-forward) — tests/reference/rtte_exponential ──────
 
-const RTTE_REF_CSV: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/reference/rtte_exponential/rtte_exp.csv"
-);
+const RTTE_REF_CSV: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/reference/rtte_exponential/rtte_exp.csv");
 
 const RTTE_FIT_FIXED: &str = r"
 [parameters]
@@ -1671,11 +1550,11 @@ fn rtte_convergence_fixed_matches_mle() {
 }
 
 /// Cross-tool: a mixed-effects (frailty) RTTE FOCEI fit must reproduce NONMEM LAPLACE and
-/// the exact Poisson-lognormal GLMM MLE on the committed dataset — TVLAMBDA ≈ 0.1406,
-/// omega^2 ≈ 0.1645, OFV ≈ 1748.49 (see `tests/reference/rtte_exponential/expected.md`).
-/// FOCEI is deterministic, so the bands are tight. The frailty omega^2 is well-identified
-/// here because the data is event-rich; the Karlsson Laplace bias is a low-event-rate
-/// effect, so FOCEI, SAEM, NONMEM and the GLMM all coincide on this design.
+/// the Laplace-approximated Poisson-lognormal GLMM (`glmer` default `nAGQ = 1`) on the
+/// committed dataset — TVLAMBDA ≈ 0.1406, omega^2 ≈ 0.1645, OFV ≈ 1748.49 (see
+/// `tests/reference/rtte_exponential/expected.md`). FOCEI is deterministic, so the bands
+/// are tight. All three are the Laplace approximation; the exact MLE (adaptive quadrature)
+/// is TVLAMBDA 0.14089, omega^2 0.16078, which SAEM targets instead (#3496).
 #[test]
 fn rtte_convergence_mixed_matches_nonmem() {
     let model = parse_model_string(RTTE_FIT_MIXED).expect("mixed RTTE model must parse");
@@ -1689,7 +1568,7 @@ fn rtte_convergence_mixed_matches_nonmem() {
         r.ofv
     );
 
-    // NONMEM LAPLACE: 0.140618 / 0.164496 / 1748.493. Poisson-LN GLMM MLE: 0.14062 / 0.16455.
+    // NONMEM LAPLACE: 0.140618 / 0.164496 / 1748.493. GLMM nAGQ = 1: 0.14062 / 0.16455.
     assert!(
         (0.132..0.150).contains(&lambda),
         "TVLAMBDA {lambda:.5} off the NONMEM/GLMM value ~0.1406"
@@ -1698,10 +1577,172 @@ fn rtte_convergence_mixed_matches_nonmem() {
         (0.140..0.190).contains(&omega2),
         "omega^2 {omega2:.5} off the NONMEM/GLMM value ~0.1645"
     );
+    assert!((r.ofv - 1748.493).abs() < 0.2, "OFV {:.4} must match NONMEM LAPLACE 1748.493", r.ofv);
+}
+
+/// The exact maximum-likelihood ω² of the frailty RTTE anchor: Poisson-lognormal GLMM on
+/// the per-subject counts by adaptive Gauss-Hermite quadrature (`glmer(nAGQ = 25)`, and a
+/// 4001-node grid, both 0.160776; TVLAMBDA 0.140889). `count_equivalence.R` prints it.
+/// SAEM targets this value.
+const RTTE_EXACT_OMEGA2: f64 = 0.160776;
+
+/// The Laplace-approximation ω² of the same model (`glmer` default `nAGQ = 1`, NONMEM
+/// LAPLACE 0.164496, ferx FOCEI 0.164552). The SAEM tests below used it as "the exact
+/// MLE" until #3496; it is 0.0038 above the exact value.
+const RTTE_LAPLACE_OMEGA2: f64 = 0.16455;
+
+/// Mean and standard error of the SAEM frailty ω² over `seeds` on the committed RTTE
+/// dataset. The fit starts at `(lambda0, omega0)` and runs the reference 400 + 200
+/// iterations unless `set` changes the options.
+fn rtte_saem_seed_mean_omega(
+    seeds: std::ops::RangeInclusive<u64>, (lambda0, omega0): (f64, f64),
+    set: impl Fn(&mut FitOptions),
+) -> (f64, f64) {
+    let src = RTTE_FIT_MIXED
+        .replace("TVLAMBDA(0.15,", &format!("TVLAMBDA({lambda0},"))
+        .replace("~ 0.09", &format!("~ {omega0}"));
+    let model = parse_model_string(&src).expect("mixed RTTE model must parse");
+    assert_eq!(model.default_params.theta[0], lambda0, "the start TVLAMBDA reached the model");
+    assert_eq!(model.default_params.omega.matrix[(0, 0)], omega0, "the start ω² reached it");
+    let (pop, _cov) = read_population_for(&model, &None, RTTE_REF_CSV, None, None, None, &[])
+        .expect("reference CSV reads");
+    let w: Vec<f64> = seeds
+        .map(|seed| {
+            let mut opts = FitOptions {
+                method: EstimationMethod::Saem,
+                saem_n_exploration: 400,
+                saem_n_convergence: 200,
+                saem_seed: Some(seed),
+                run_covariance_step: false,
+                verbose: false,
+                ..FitOptions::default()
+            };
+            set(&mut opts);
+            let r = fit(&model, &pop, &model.default_params, &opts).expect("SAEM fit");
+            let omega2 = r.omega[(0, 0)];
+            assert!(omega2.is_finite() && omega2 > 0.0 && omega2 < 10.0, "seed {seed}: {omega2}");
+            omega2
+        })
+        .collect();
+    let n = w.len() as f64;
+    let mean = w.iter().sum::<f64>() / n;
+    let sd = (w.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+    (mean, sd / n.sqrt())
+}
+
+/// The model file's start.
+const RTTE_DEFAULT_START: (f64, f64) = (0.15, 0.09);
+
+/// #3433: SAEM's seed-mean frailty `omega^2` on `rtte_exponential` must land on the exact
+/// MLE within 1 SE of the 20-seed mean. Under the old `1/(k − K1)` convergence step it
+/// sat low: the step forgets the exploration phase's end state only like `k^-(1−r)` at an
+/// EM rate `r` near 1. The pair asserts both sides: the default step passes, `alpha = 1`
+/// fails.
+///
+/// Measured on macOS arm64, seeds 1–20: default (alpha 0.6) mean 0.1603, SE 0.0039 (0.1
+/// SE from the exact MLE); alpha = 1 mean 0.1521, SE 0.0050 (1.7 SE). The single-seed
+/// draw scatters by ±0.04, so only a mean over seeds is an anchor. Seeds 21–40 at the
+/// default give 0.1550, SE 0.0041 (1.4 SE): at 400 + 200 iterations ω² is still climbing
+/// (#3495), and this seed set is the one the band was chosen on.
+///
+/// Until #3496 the band was 2 SE around the Laplace value 0.16455, read as the exact MLE,
+/// and the residual gap was put down to an E-step offset. There is none:
+/// `rtte_saem_fixed_point_is_the_exact_mle` below.
+#[test]
+fn rtte_saem_seed_mean_omega_matches_exact_mle() {
+    let default_alpha = FitOptions::default().saem_step_exponent;
+    assert!(default_alpha < 1.0, "the default step must not be the plain 1/k");
+    let (mean, se) = rtte_saem_seed_mean_omega(1..=20, RTTE_DEFAULT_START, |_| {});
+    let (mean_1k, se_1k) =
+        rtte_saem_seed_mean_omega(1..=20, RTTE_DEFAULT_START, |o| o.saem_step_exponent = 1.0);
+    eprintln!(
+        "[rtte saem seeds 1-20] alpha {default_alpha}: mean {mean:.4} SE {se:.4} | \
+         alpha 1: mean {mean_1k:.4} SE {se_1k:.4} | exact MLE {RTTE_EXACT_OMEGA2}"
+    );
     assert!(
-        (r.ofv - 1748.493).abs() < 0.2,
-        "OFV {:.4} must match NONMEM LAPLACE 1748.493",
-        r.ofv
+        (mean - RTTE_EXACT_OMEGA2).abs() <= se,
+        "default SAEM seed-mean omega^2 {mean:.4} (SE {se:.4}) is not within 1 SE of the \
+         exact MLE {RTTE_EXACT_OMEGA2}"
+    );
+    assert!(
+        RTTE_EXACT_OMEGA2 - mean_1k > se_1k,
+        "the alpha = 1 control ({mean_1k:.4}, SE {se_1k:.4}) no longer sits low — the pair \
+         has stopped straddling the band"
+    );
+}
+
+/// #3496: SAEM's fixed point on the frailty anchor is the exact MLE. Started there, with
+/// Ω held through the first 50 iterations (`omega_burnin`) and a long convergence phase
+/// at the default `n_mh_steps`, the 20-seed mean ω² lands within 1 SE of it, and is
+/// resolvably away from the Laplace value 0.16455 that the earlier tests called the MLE.
+///
+/// That issue reported an E-step offset: started at 0.16455 the fit settled about 0.002
+/// lower. The start was the Laplace estimate, not the MLE; the exact MLE is 0.0038 below
+/// it, and the fit was walking down to it at an EM rate near 1. Measured on macOS arm64
+/// with the release CLI, 40 seeds, `n_convergence` 10000: started at the exact MLE
+/// 0.16121 (SE 0.00053), started at the Laplace estimate 0.16140 (SE 0.00061), from the
+/// model file's start 0.16190 (SE 0.00060). At fixed (θ, Ω) at the exact MLE the
+/// conditional-distribution chain gives mean E[η²] 0.16076–0.16092 over four seeds
+/// against the quadrature 0.16078, and `mh_kernels_sample_the_exact_conditional_moments`
+/// pins the kernels against quadrature.
+///
+/// This test, macOS arm64, seeds 1–20, `n_convergence` 10000: 0.16144 (SE 0.00079), 0.8
+/// SE from the exact MLE and 3.9 SE from the Laplace value. At 3000 the mean was as close
+/// (0.16061, SE 0.00136) but only 2.9 SE from the Laplace value, hence the longer chain.
+/// More release-CLI seeds from the exact start: 80 seeds at 10000, 0.16102 (SE 0.00038);
+/// 40 seeds at 30000, 0.16014 (SE 0.00051). No offset is left to resolve.
+#[test]
+fn rtte_saem_fixed_point_is_the_exact_mle() {
+    let (mean, se) = rtte_saem_seed_mean_omega(1..=20, (0.140889, RTTE_EXACT_OMEGA2), |o| {
+        o.saem_omega_burnin = 50;
+        o.saem_n_convergence = 10_000;
+    });
+    eprintln!("[rtte saem fixed point] seeds 1-20 omega^2 mean {mean:.5} SE {se:.5}");
+    assert!(
+        (mean - RTTE_EXACT_OMEGA2).abs() <= se,
+        "SAEM started at the exact MLE settled at {mean:.5} ± {se:.5}, off {RTTE_EXACT_OMEGA2}"
+    );
+    assert!(
+        RTTE_LAPLACE_OMEGA2 - mean > 3.0 * se,
+        "{mean:.5} ± {se:.5} cannot tell the exact MLE from the Laplace value \
+         {RTTE_LAPLACE_OMEGA2}"
+    );
+}
+
+/// PX-SAEM (#3495) speeds up the climb of the frailty ω² that a long plain chain is still
+/// making: at the same `n_convergence` 2000, `saem_px` lands within 1 SE of the exact
+/// MLE and plain SAEM does not. The pair differs only in `saem_px`.
+///
+/// At the reference 400 + 200 iterations `saem_px` overshoots instead: seeds 1–20 0.16436
+/// (SE 0.00172), 2.1 SE above the exact MLE. #3495 tuned it against the Laplace value
+/// 0.16455, which it hits. Long chains settle on the exact MLE (release CLI, 40 seeds,
+/// started there, `n_convergence` 10000: 0.16110, SE 0.00044), so the overshoot is in
+/// the path, not the fixed point.
+///
+/// This test, macOS arm64, seeds 1–20: `saem_px` 0.16046 (SE 0.00088, 0.4 SE from the exact
+/// MLE), plain 0.15844 (SE 0.00130, 1.8 SE below).
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn rtte_saem_px_seed_mean_omega_matches_exact_mle() {
+    let set = |px: bool| {
+        move |o: &mut FitOptions| {
+            o.saem_px = px;
+            o.saem_n_convergence = 2000;
+        }
+    };
+    let (mean, se) = rtte_saem_seed_mean_omega(1..=20, RTTE_DEFAULT_START, set(true));
+    let (plain, plain_se) = rtte_saem_seed_mean_omega(1..=20, RTTE_DEFAULT_START, set(false));
+    eprintln!(
+        "[rtte saem_px] seeds 1-20 omega^2 mean {mean:.5} SE {se:.5}; plain {plain:.5} SE \
+         {plain_se:.5}"
+    );
+    assert!(
+        (mean - RTTE_EXACT_OMEGA2).abs() < se,
+        "saem_px mean {mean:.5} ± {se:.5} off the exact MLE {RTTE_EXACT_OMEGA2}"
+    );
+    assert!(
+        RTTE_EXACT_OMEGA2 - plain > plain_se,
+        "plain SAEM {plain:.5} ± {plain_se:.5} reached the exact MLE"
     );
 }
 
@@ -1792,23 +1833,10 @@ fn rtte_reset_convergence_mixed_matches_nonmem() {
     );
 
     // NONMEM LAPLACE: 5.15939 / 1.52987 / 0.13225 / 3175.863.
-    assert!(
-        (5.0..5.35).contains(&scale),
-        "scale {scale:.5} off the NONMEM value ~5.16"
-    );
-    assert!(
-        (1.45..1.60).contains(&shape),
-        "shape {shape:.5} off the NONMEM value ~1.53"
-    );
-    assert!(
-        (0.10..0.17).contains(&omega2),
-        "omega^2 {omega2:.5} off the NONMEM value ~0.132"
-    );
-    assert!(
-        (r.ofv - 3175.863).abs() < 0.3,
-        "OFV {:.4} must match NONMEM LAPLACE 3175.863",
-        r.ofv
-    );
+    assert!((5.0..5.35).contains(&scale), "scale {scale:.5} off the NONMEM value ~5.16");
+    assert!((1.45..1.60).contains(&shape), "shape {shape:.5} off the NONMEM value ~1.53");
+    assert!((0.10..0.17).contains(&omega2), "omega^2 {omega2:.5} off the NONMEM value ~0.132");
+    assert!((r.ofv - 3175.863).abs() < 0.3, "OFV {:.4} must match NONMEM LAPLACE 3175.863", r.ofv);
 }
 
 /// Cross-tool, exact: a FIXED-EFFECTS (n_eta=0) competing-risks exponential fit
@@ -1897,10 +1925,8 @@ const WEIBULL_FIT_FIXED: &str = r"
   shape  = TVSHAPE
 ";
 
-const WEIBULL_REF_CSV: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/reference/tte_weibull/tte_weibull.csv"
-);
+const WEIBULL_REF_CSV: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/reference/tte_weibull/tte_weibull.csv");
 
 // survreg(Surv(TIME,DV)~1, dist="weibull") on tte_weibull.csv, mapped to ferx's
 // (scale, shape) via shape = 1/scale_sr, scale = exp(intercept). See survreg.R.
@@ -1919,25 +1945,15 @@ fn tte_sse_weibull_recovers_truth() {
     const SEED: u64 = 20260622;
 
     let truth = parse_model_string(WEIBULL_TRUTH).expect("truth model must parse");
-    let sims = simulate_with_seed(
-        &truth,
-        &tte_sim_template(N, T_CENSOR),
-        &truth.default_params,
-        1,
-        SEED,
-    )
-    .unwrap();
+    let sims =
+        simulate_with_seed(&truth, &tte_sim_template(N, T_CENSOR), &truth.default_params, 1, SEED)
+            .unwrap();
 
     let pairs = sims_to_pairs(&sims);
 
     let model = parse_model_string(WEIBULL_FIT).expect("fit model must parse");
-    let r = fit(
-        &model,
-        &common::tte_pop_from_pairs(&pairs),
-        &model.default_params,
-        &fit_opts(),
-    )
-    .expect("SSE fit must succeed");
+    let r = fit(&model, &common::tte_pop_from_pairs(&pairs), &model.default_params, &fit_opts())
+        .expect("SSE fit must succeed");
 
     let scale = r.theta[0];
     let shape = r.theta[1];
@@ -1947,14 +1963,8 @@ fn tte_sse_weibull_recovers_truth() {
     );
 
     // Structural parameters recover tightly under FOCEI.
-    assert!(
-        (18.5..21.5).contains(&scale),
-        "scale not recovered: got {scale:.4}, expected ~20"
-    );
-    assert!(
-        (1.85..2.15).contains(&shape),
-        "shape not recovered: got {shape:.4}, expected ~2"
-    );
+    assert!((18.5..21.5).contains(&scale), "scale not recovered: got {scale:.4}, expected ~20");
+    assert!((1.85..2.15).contains(&shape), "shape not recovered: got {shape:.4}, expected ~2");
     // omega^2 (frailty on the *shape* — a nonlinear hazard parameter) is materially
     // OVER-estimated by FOCEI-Laplace: this seed deterministically gives ~0.344 vs a
     // true 0.20 (+72%), and the bias does NOT vanish as the true omega^2 shrinks
@@ -2035,14 +2045,8 @@ fn tte_convergence_weibull_mixed() {
     );
 
     // Gross-failure guard; exact estimates are tabulated in expected.md.
-    assert!(
-        (15.0..26.0).contains(&scale),
-        "scale off: got {scale:.4}, expected ~20"
-    );
-    assert!(
-        (1.5..2.8).contains(&shape),
-        "shape off: got {shape:.4}, expected ~2"
-    );
+    assert!((15.0..26.0).contains(&scale), "scale off: got {scale:.4}, expected ~20");
+    assert!((1.5..2.8).contains(&shape), "shape off: got {shape:.4}, expected ~2");
     // On this single n=100 realisation ferx's shape-frailty omega^2 is ~0.176 — on the
     // NONMEM LAPLACIAN (0.175) / nlmixr2 FOCEI (0.173) consensus. Before #469 ferx read
     // 0.204 here: the derivative-free BOBYQA outer optimizer false-converged on the
@@ -2084,10 +2088,8 @@ const GOMPERTZ_FIT: &str = r"
   loghr  = LHR * TRT
 ";
 
-const GOMPERTZ_REF_CSV: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/reference/tte_gompertz/tte_gompertz.csv"
-);
+const GOMPERTZ_REF_CSV: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/reference/tte_gompertz/tte_gompertz.csv");
 
 /// Frailty-Gompertz SSE truth (BSV on gamma) — recover alpha, gamma, omega^2.
 const GOMPERTZ_TRUTH_FRAILTY: &str = r"
@@ -2141,18 +2143,9 @@ fn tte_convergence_gompertz_rct_recovers() {
         r.ofv
     );
 
-    assert!(
-        (0.0012..0.0045).contains(&alpha),
-        "alpha off: got {alpha:.6}, expected ~0.00248"
-    );
-    assert!(
-        (0.0025..0.0070).contains(&gamma),
-        "gamma off: got {gamma:.6}, expected ~0.00450"
-    );
-    assert!(
-        (-1.3..-0.3).contains(&loghr),
-        "loghr off: got {loghr:.4}, expected ~-0.8"
-    );
+    assert!((0.0012..0.0045).contains(&alpha), "alpha off: got {alpha:.6}, expected ~0.00248");
+    assert!((0.0025..0.0070).contains(&gamma), "gamma off: got {gamma:.6}, expected ~0.00450");
+    assert!((-1.3..-0.3).contains(&loghr), "loghr off: got {loghr:.4}, expected ~-0.8");
     assert!(r.ofv.is_finite(), "OFV must be finite");
 }
 
@@ -2164,25 +2157,15 @@ fn tte_sse_gompertz_recovers_truth() {
     const SEED: u64 = 20260623;
 
     let truth = parse_model_string(GOMPERTZ_TRUTH_FRAILTY).expect("truth model must parse");
-    let sims = simulate_with_seed(
-        &truth,
-        &tte_sim_template(N, T_CENSOR),
-        &truth.default_params,
-        1,
-        SEED,
-    )
-    .unwrap();
+    let sims =
+        simulate_with_seed(&truth, &tte_sim_template(N, T_CENSOR), &truth.default_params, 1, SEED)
+            .unwrap();
 
     let pairs = sims_to_pairs(&sims);
 
     let model = parse_model_string(GOMPERTZ_FIT_FRAILTY).expect("fit model must parse");
-    let r = fit(
-        &model,
-        &common::tte_pop_from_pairs(&pairs),
-        &model.default_params,
-        &fit_opts(),
-    )
-    .expect("SSE fit must succeed");
+    let r = fit(&model, &common::tte_pop_from_pairs(&pairs), &model.default_params, &fit_opts())
+        .expect("SSE fit must succeed");
 
     let alpha = r.theta[0];
     let gamma = r.theta[1];
@@ -2197,10 +2180,7 @@ fn tte_sse_gompertz_recovers_truth() {
         (0.0012..0.0028).contains(&alpha),
         "alpha not recovered: got {alpha:.5}, expected ~0.002"
     );
-    assert!(
-        (0.043..0.060).contains(&gamma),
-        "gamma not recovered: got {gamma:.5}, expected ~0.05"
-    );
+    assert!((0.043..0.060).contains(&gamma), "gamma not recovered: got {gamma:.5}, expected ~0.05");
     // omega^2 (frailty on *gamma*, a nonlinear hazard parameter) is over-estimated by
     // FOCEI-Laplace — this seed deterministically gives ~0.081 vs truth 0.05 (+62%),
     // the same nonlinear-frailty limitation seen for the Weibull shape (#440). As for
@@ -2278,11 +2258,7 @@ fn joint_pktte_focei_fit_completes() {
             let censored = event_times[i] >= 30.0;
             s.obs_records = vec![ObsRecord::Event {
                 time: event_times[i],
-                event_type: if censored {
-                    EventType::RightCensored
-                } else {
-                    EventType::Exact
-                },
+                event_type: if censored { EventType::RightCensored } else { EventType::Exact },
                 entry_time: 0.0,
                 cmt: 2,
             }];
@@ -2301,11 +2277,7 @@ fn joint_pktte_focei_fit_completes() {
     let mut opts = FitOptions::default();
     opts.verbose = false;
     match fit(&model, &pop, &model.default_params, &opts) {
-        Ok(r) => assert!(
-            r.ofv.is_finite(),
-            "joint PK-TTE FOCEI OFV must be finite; got {}",
-            r.ofv
-        ),
+        Ok(r) => assert!(r.ofv.is_finite(), "joint PK-TTE FOCEI OFV must be finite; got {}", r.ofv),
         Err(e) => panic!("joint PK-TTE FOCEI fit must not error: {e}"),
     }
 }

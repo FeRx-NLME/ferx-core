@@ -27,9 +27,7 @@ fn main() {
     use ferx_core::{simulate_with_options, SimOutcome, SimulateOptions};
     use std::collections::BTreeMap;
 
-    let out = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "rtte_sim.csv".into());
+    let out = std::env::args().nth(1).unwrap_or_else(|| "rtte_sim.csv".into());
     const N: usize = 300;
     const HORIZON: f64 = 20.0;
     const SEED: u64 = 20260709;
@@ -72,6 +70,7 @@ fn main() {
                 pk_only_covariates: vec![],
                 reset_times: vec![],
                 reset_covariates: vec![],
+                cmt_toggles: Vec::new(),
                 cens: vec![],
                 occasions: vec![],
                 obs_l2: Vec::new(),
@@ -164,6 +163,7 @@ fn main() {
                 pk_only_covariates: vec![],
                 reset_times: vec![],
                 reset_covariates: vec![],
+                cmt_toggles: Vec::new(),
                 cens: vec![],
                 occasions: vec![],
                 obs_l2: Vec::new(),

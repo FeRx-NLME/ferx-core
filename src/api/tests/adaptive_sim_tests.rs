@@ -2,8 +2,10 @@ use super::*;
 use crate::parser::model_parser::{parse_full_model, parse_model_string};
 use crate::sim::adaptive::{
     AdaptiveAction, AdaptiveDosingSpec, AdaptiveRoute, AdaptiveRule, Comparison, ControllerCtx,
-    DoseAction, DoseStep, MonitorSpec, ObserveMode,
+    DoseAction, DoseStep, MonitorSpec, ObserveMode, ObservedSignal,
 };
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 use std::collections::HashMap;
 
 // 1-cpt IV ODE, state = central amount, readout y = central (amount units).
@@ -11,49 +13,15 @@ use std::collections::HashMap;
 // but **not referenced** by CL, so predictions are η-invariant and the whole
 // simulation is effectively deterministic — the bit-exact oracle below relies
 // on this (a drawn-but-unused η leaves the trajectory at the η=0 value).
-const ODE_NO_IIV: &str = r#"
-[parameters]
-  theta TVCL(5.0, 0.1, 50.0)
-  theta TVV(50.0, 1.0, 500.0)
-  omega ETA_CL ~ 0.09
-  sigma PROP ~ 0.04
-[individual_parameters]
-  CL = TVCL
-  V  = TVV
-[structural_model]
-  ode(states=[central])
-[odes]
-  d/dt(central) = -(CL / V) * central
-[scaling]
-  y = central
-[error_model]
-  DV ~ proportional(PROP)
-"#;
+const ODE_NO_IIV: &str = crate::test_models::ODE_1;
 
 // Same structural model, with between-subject variability on CL.
-const ODE_IIV: &str = r#"
-[parameters]
-  theta TVCL(5.0, 0.1, 50.0)
-  theta TVV(50.0, 1.0, 500.0)
-  omega ETA_CL ~ 0.09
-  sigma PROP ~ 0.04
-[individual_parameters]
-  CL = TVCL * exp(ETA_CL)
-  V  = TVV
-[structural_model]
-  ode(states=[central])
-[odes]
-  d/dt(central) = -(CL / V) * central
-[scaling]
-  y = central
-[error_model]
-  DV ~ proportional(PROP)
-"#;
+const ODE_IIV: &str = crate::test_models::ODE_5;
 
 // IOV ODE model (#701): a per-occasion κ on CL over a near-degenerate BSV η
 // (the parser requires an omega). A seeded run's η and per-occasion κ are both
 // reconstructed exactly and checked against `predict_iov`.
-const ODE_IOV: &str = r#"
+pub(super) const ODE_IOV: &str = r#"
 [parameters]
   theta TVCL(5.0, 0.1, 50.0)
   theta TVV(50.0, 1.0, 500.0)
@@ -309,41 +277,23 @@ const ODE_TV_MRATE: &str = r#"
   DV ~ proportional(PROP)
 "#;
 
-fn subj(id: &str, obs_times: Vec<f64>, doses: Vec<DoseEvent>) -> Subject {
+pub(super) fn subj(id: &str, obs_times: Vec<f64>, doses: Vec<DoseEvent>) -> Subject {
     let n = obs_times.len();
     let n_dose = doses.len();
     Subject {
-        obs_rgroup: Vec::new(),
         id: id.to_string(),
         doses,
         obs_times,
-        obs_raw_times: Vec::new(),
         observations: vec![0.0; n],
         obs_cmts: vec![1; n],
-        covariates: HashMap::new(),
-        dose_covariates: Vec::new(),
-        obs_covariates: Vec::new(),
-        pk_only_times: Vec::new(),
-        pk_only_raw_times: Vec::new(),
-        reset_period_times: Vec::new(),
-        pk_only_covariates: Vec::new(),
-        reset_times: Vec::new(),
-        reset_covariates: Vec::new(),
         cens: vec![0; n],
         occasions: vec![1u32; n],
-        obs_l2: Vec::new(),
         dose_occasions: vec![1u32; n_dose],
-        reset_occasions: Vec::new(),
-        pk_only_occasions: Vec::new(),
-        fremtype: Vec::new(),
-        obs_records: vec![],
-        endpoint_covariates: Vec::new(),
-        filled_cells: Vec::new(),
-        simulated_mixnum: None,
+        ..Default::default()
     }
 }
 
-fn population(subjects: Vec<Subject>) -> Population {
+pub(super) fn population(subjects: Vec<Subject>) -> Population {
     Population {
         subjects,
         covariate_names: Vec::new(),
@@ -356,8 +306,98 @@ fn population(subjects: Vec<Subject>) -> Population {
 
 /// A fixed 100 mg bolus into cmt 1 at every decision — the degenerate
 /// (state-independent) controller.
-fn fixed_bolus() -> impl FnMut(&ControllerCtx) -> Vec<DoseAction> {
+pub(super) fn fixed_bolus() -> impl FnMut(&ControllerCtx) -> Vec<DoseAction> {
     |_ctx: &ControllerCtx| vec![DoseAction::Bolus { amt: 100.0, cmt: 1 }]
+}
+
+/// #3482: a 1-cpt ODE whose `F` is `1 + 0.01·TIME`. η (and, with `kappa`, κ) sit on an
+/// unused `X`, so CL, V and F carry no random effect: an adaptive run equals `predict()`
+/// at η = 0 on its realized doses, and `F` at a decision is the closed form at its `TIME`.
+pub(super) fn time_f_model(kappa: bool) -> CompiledModel {
+    let src = format!(
+        r#"
+[parameters]
+  theta TVCL(5.0, 0.1, 50.0)
+  theta TVV(50.0, 1.0, 500.0)
+  omega ETA_X ~ 0.09
+  {k}
+  sigma PROP ~ 0.04
+[individual_parameters]
+  CL = TVCL
+  V  = TVV
+  X  = exp(ETA_X{kk})
+  f  = 1.0 + 0.01 * TIME
+[structural_model]
+  ode(states=[central])
+[odes]
+  d/dt(central) = -(CL / V) * central
+[scaling]
+  y = central / V
+[error_model]
+  DV ~ proportional(PROP)
+"#,
+        k = if kappa { "kappa KAPPA_X ~ 0.09" } else { "" },
+        kk = if kappa { " + KAPPA_X" } else { "" }
+    );
+    let model = crate::parser::model_parser::parse_model_string(&src).expect("parse");
+    assert_eq!(model.n_kappa, usize::from(kappa));
+    model
+}
+
+/// The #3482 observation records: decisions at 0 and 24 sit on one, 12 and 36 fall
+/// between them (the records in force there are at 6 and 30).
+pub(super) const TIME_F_OBS: [f64; 7] = [0.0, 6.0, 18.0, 24.0, 30.0, 42.0, 48.0];
+pub(super) const TIME_F_DECISIONS: [f64; 4] = [0.0, 12.0, 24.0, 36.0];
+
+/// [`time_f_model`] under [`fixed_bolus`] at [`TIME_F_DECISIONS`], every verifier on.
+pub(super) fn run_time_f(kappa: bool) -> (CompiledModel, AdaptiveSimulationResult) {
+    let model = time_f_model(kappa);
+    let pop = population(vec![subj("1", TIME_F_OBS.to_vec(), vec![])]);
+    let opts = AdaptiveSimulateOptions {
+        seed: Some(1),
+        decision_times: TIME_F_DECISIONS.to_vec(),
+        ..Default::default()
+    };
+    let res = simulate_adaptive(&model, &pop, &model.default_params, 1, fixed_bolus, &opts)
+        .unwrap_or_else(|e| panic!("iov={kappa}: the run must pass every verifier: {e}"));
+    (model, res)
+}
+
+/// The degenerate oracle under a `TIME`-reading `F`, on both arms (#3482): every IPRED of
+/// the adaptive run equals, to the bit, `predict()` on the realized doses as dose records.
+/// NONMEM runs `$PK` at a dose record's own `TIME`, which is `predict()`'s rule (#1969), so
+/// a decision between records must read its own `TIME` too. Reading the record in force's
+/// `TIME` instead (the non-IOV rule before #3482) leaves the static twin by 4.2e-2 at t = 18.
+#[test]
+fn degenerate_oracle_under_a_time_reading_f_is_bit_identical_on_both_arms() {
+    for kappa in [false, true] {
+        let (model, res) = run_time_f(kappa);
+        // Non-degenerate: the realized F is the closed form at each decision's TIME, and the
+        // record-TIME rule (1.06 at 12, 1.30 at 36) gives another value at two of them.
+        let f: Vec<f64> = res.ledger.iter().map(|e| e.f_applied).collect();
+        let want: Vec<f64> = TIME_F_DECISIONS.iter().map(|t| 1.0 + 0.01 * t).collect();
+        assert_eq!(f, want, "iov={kappa}: F at each decision's TIME");
+        let doses: Vec<DoseEvent> = res
+            .ledger
+            .iter()
+            .map(|e| DoseEvent::new(e.time, e.amt, e.cmt, 0.0, false, 0.0))
+            .collect();
+        let spop = population(vec![subj("1", TIME_F_OBS.to_vec(), doses)]);
+        let preds = predict(&model, &spop, &model.default_params).expect("predict");
+        assert_eq!(res.trajectories.len(), TIME_F_OBS.len());
+        for (tr, p) in res.trajectories.iter().zip(&preds) {
+            assert_eq!(tr.time, p.time);
+            assert!(tr.ipred.is_finite() && tr.ipred > 0.0, "iov={kappa}: {}", tr.ipred);
+            assert_eq!(
+                tr.ipred.to_bits(),
+                p.pred.to_bits(),
+                "iov={kappa} t={}: adaptive {} vs predict() {}",
+                tr.time,
+                tr.ipred,
+                p.pred
+            );
+        }
+    }
 }
 
 /// A controller that never doses — `Hold` at every decision. Proves a pre-scheduled
@@ -395,10 +435,8 @@ fn degenerate_oracle_matches_static_predict() {
 
     // Static reference: same doses pre-scheduled, run through predict() (η=0,
     // IPRED) — exactly what the realized ledger encodes.
-    let static_doses: Vec<DoseEvent> = decisions
-        .iter()
-        .map(|&t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0))
-        .collect();
+    let static_doses: Vec<DoseEvent> =
+        decisions.iter().map(|&t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0)).collect();
     let static_pop = population(vec![subj("1", obs.clone(), static_doses)]);
     let preds = predict(&model, &static_pop, &model.default_params).unwrap();
 
@@ -421,11 +459,7 @@ fn degenerate_oracle_matches_static_predict() {
 fn infuse_at_second_decision() -> impl FnMut(&ControllerCtx) -> Vec<DoseAction> {
     |ctx: &ControllerCtx| {
         if ctx.decision_index == 1 {
-            vec![DoseAction::Infuse {
-                amt: 120.0,
-                cmt: 1,
-                rate: 5.0,
-            }]
+            vec![DoseAction::Infuse { amt: 120.0, cmt: 1, rate: 5.0 }]
         } else {
             vec![DoseAction::Hold]
         }
@@ -471,10 +505,8 @@ fn adaptive_reset_matches_static_predict() {
 
     // Static reference: the realized doses pre-scheduled on a subject carrying the
     // same reset, scored by predict() (η=0, event-driven, reset honored).
-    let static_doses: Vec<DoseEvent> = decisions
-        .iter()
-        .map(|&t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0))
-        .collect();
+    let static_doses: Vec<DoseEvent> =
+        decisions.iter().map(|&t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0)).collect();
     let mut static_subject = subj("1", obs.clone(), static_doses);
     static_subject.reset_times = vec![reset_at];
     let static_pop = population(vec![static_subject]);
@@ -530,10 +562,7 @@ fn adaptive_reset_reseeds_init_from_the_reset_rows_covariates() {
     };
 
     let base = with_cov(subj("1", obs.clone(), vec![]));
-    assert!(
-        base.has_tv_covariates(),
-        "the subject must take the TV path"
-    );
+    assert!(base.has_tv_covariates(), "the subject must take the TV path");
     let pop = population(vec![base]);
     let opts = AdaptiveSimulateOptions {
         seed: Some(7),
@@ -544,10 +573,8 @@ fn adaptive_reset_reseeds_init_from_the_reset_rows_covariates() {
         .expect("adaptive sim runs and passes the frozen-replay verifier");
     assert_eq!(res.ledger.len(), 3, "a bolus at every decision");
 
-    let static_doses: Vec<DoseEvent> = decisions
-        .iter()
-        .map(|&t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0))
-        .collect();
+    let static_doses: Vec<DoseEvent> =
+        decisions.iter().map(|&t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0)).collect();
     let static_pop = population(vec![with_cov(subj("1", obs.clone(), static_doses))]);
     let preds = predict(&model, &static_pop, &model.default_params).unwrap();
 
@@ -658,33 +685,19 @@ fn adaptive_reset_turns_off_spanning_infusion_matches_static_predict() {
         decision_times: decisions.clone(),
         ..Default::default() // verify = true
     };
-    let res = simulate_adaptive(
-        &model,
-        &pop,
-        &model.default_params,
-        1,
-        infuse_at_second_decision,
-        &opts,
-    )
-    .expect("adaptive reset+infusion sim runs and passes the reset-aware verifier");
+    let res =
+        simulate_adaptive(&model, &pop, &model.default_params, 1, infuse_at_second_decision, &opts)
+            .expect("adaptive reset+infusion sim runs and passes the reset-aware verifier");
     assert_eq!(res.ledger.len(), 1, "exactly one infusion, at t=24");
     assert!(res.ledger[0].rate > 0.0, "the realized dose is an infusion");
 
     // Static reference: the realized infusion pre-scheduled on a subject carrying the
     // same reset, scored by predict() (event-driven, reset floor turns the infusion off).
     let e = &res.ledger[0];
-    let mut static_subject = subj(
-        "1",
-        obs.clone(),
-        vec![DoseEvent::new(e.time, e.amt, e.cmt, e.rate, false, 0.0)],
-    );
+    let mut static_subject =
+        subj("1", obs.clone(), vec![DoseEvent::new(e.time, e.amt, e.cmt, e.rate, false, 0.0)]);
     static_subject.reset_times = vec![reset_at];
-    let preds = predict(
-        &model,
-        &population(vec![static_subject]),
-        &model.default_params,
-    )
-    .unwrap();
+    let preds = predict(&model, &population(vec![static_subject]), &model.default_params).unwrap();
 
     assert_eq!(res.trajectories.len(), obs.len());
     // Locate the t=42 (post-reset) trajectory and assert it washed out.
@@ -736,19 +749,9 @@ fn adaptive_iov_matches_predict_iov_with_reconstructed_kappa() {
         .expect("adaptive IOV sim runs and passes the default verifier");
     assert_eq!(res.ledger.len(), 4, "a dose at every decision");
 
-    // Reconstruct the BSV η exactly as `run_adaptive_population` drew it: the same
-    // seeded `StdRng`, one N(0,1) per η for this single (sim 1, subject "1"), then
-    // Ω's Cholesky. (With `seed` set, the assay/κ streams don't touch this rng, so
-    // the η draw is the only consumer — reproducible here.)
-    use rand::SeedableRng;
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
-    let z_eta: Vec<f64> = (0..model.n_eta).map(|_| rng.sample(normal)).collect();
-    let eta_bsv: Vec<f64> = (&model.default_params.omega.chol
-        * nalgebra::DVector::from_column_slice(&z_eta))
-    .iter()
-    .copied()
-    .collect();
+    // Reconstruct the BSV η exactly as `run_adaptive_population` drew it: subject "1"'s
+    // η substream at (sim 1, draw 1), then Ω's Cholesky.
+    let eta_bsv = reconstruct_eta_bsv(&model, seed, "1");
 
     // Reconstruct the exact per-occasion κ from the seeded substream (the same
     // derivation `run_adaptive_population` uses: κ_g = chol(Ω_IOV) · z, z keyed by
@@ -760,10 +763,7 @@ fn adaptive_iov_matches_predict_iov_with_reconstructed_kappa() {
             let z: Vec<f64> = (0..model.n_kappa)
                 .map(|k| crate::sim::adaptive::kappa_standard_normal(base, g, k))
                 .collect();
-            (&omega_iov.chol * nalgebra::DVector::from_column_slice(&z))
-                .iter()
-                .copied()
-                .collect()
+            (&omega_iov.chol * nalgebra::DVector::from_column_slice(&z)).iter().copied().collect()
         })
         .collect();
     assert!(
@@ -845,15 +845,7 @@ fn adaptive_iov_reset_matches_predict_iov_and_zeros_state() {
 
     // Reconstruct BSV η and the per-occasion κ exactly as `run_adaptive_population` drew
     // them (identical derivation to `adaptive_iov_matches_predict_iov_with_reconstructed_kappa`).
-    use rand::SeedableRng;
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
-    let z_eta: Vec<f64> = (0..model.n_eta).map(|_| rng.sample(normal)).collect();
-    let eta_bsv: Vec<f64> = (&model.default_params.omega.chol
-        * nalgebra::DVector::from_column_slice(&z_eta))
-    .iter()
-    .copied()
-    .collect();
+    let eta_bsv = reconstruct_eta_bsv(&model, seed, "1");
     let omega_iov = model.default_params.omega_iov.as_ref().expect("omega_iov");
     let base_seed = crate::sim::adaptive::subject_kappa_base_seed(seed, "1", 1);
     let kappas: Vec<Vec<f64>> = (0..decisions.len())
@@ -861,10 +853,7 @@ fn adaptive_iov_reset_matches_predict_iov_and_zeros_state() {
             let z: Vec<f64> = (0..model.n_kappa)
                 .map(|k| crate::sim::adaptive::kappa_standard_normal(base_seed, g, k))
                 .collect();
-            (&omega_iov.chol * nalgebra::DVector::from_column_slice(&z))
-                .iter()
-                .copied()
-                .collect()
+            (&omega_iov.chol * nalgebra::DVector::from_column_slice(&z)).iter().copied().collect()
         })
         .collect();
     assert!(
@@ -1012,11 +1001,8 @@ fn fresh_controller_per_subject_prevents_state_leak() {
         subj("B", vec![1.0], vec![]),
         subj("C", vec![1.0], vec![]),
     ]);
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(1),
-        decision_times: vec![0.0],
-        ..Default::default()
-    };
+    let opts =
+        AdaptiveSimulateOptions { seed: Some(1), decision_times: vec![0.0], ..Default::default() };
     let make = || {
         let mut calls = 0usize;
         move |_ctx: &ControllerCtx| {
@@ -1058,23 +1044,15 @@ fn replicate_tags_are_stamped_on_every_row() {
     let sims: std::collections::BTreeSet<usize> = res.ledger.iter().map(|e| e.sim).collect();
     assert_eq!(sims, [1, 2].into_iter().collect());
     assert!(res.ledger.iter().all(|e| e.draw == 1));
-    assert!(res
-        .trajectories
-        .iter()
-        .all(|t| t.draw == 1 && (t.sim == 1 || t.sim == 2)));
-    assert!(res
-        .decisions
-        .iter()
-        .all(|d| d.draw == 1 && (d.sim == 1 || d.sim == 2)));
+    assert!(res.trajectories.iter().all(|t| t.draw == 1 && (t.sim == 1 || t.sim == 2)));
+    assert!(res.decisions.iter().all(|d| d.draw == 1 && (d.sim == 1 || d.sim == 2)));
 }
 
 #[test]
 fn same_seed_is_deterministic() {
     let model = parse_model_string(ODE_IIV).expect("parse");
-    let pop = population(vec![
-        subj("1", vec![6.0, 30.0], vec![]),
-        subj("2", vec![6.0, 30.0], vec![]),
-    ]);
+    let pop =
+        population(vec![subj("1", vec![6.0, 30.0], vec![]), subj("2", vec![6.0, 30.0], vec![])]);
     let opts = AdaptiveSimulateOptions {
         seed: Some(7),
         decision_times: vec![0.0, 24.0],
@@ -1087,11 +1065,7 @@ fn same_seed_is_deterministic() {
 
     let ip =
         |r: &AdaptiveSimulationResult| r.trajectories.iter().map(|t| t.ipred).collect::<Vec<_>>();
-    assert_eq!(
-        ip(&a),
-        ip(&b),
-        "IPRED trajectories must be seed-reproducible"
-    );
+    assert_eq!(ip(&a), ip(&b), "IPRED trajectories must be seed-reproducible");
     assert_eq!(a.ledger, b.ledger);
     assert_eq!(a.decisions, b.decisions);
 }
@@ -1100,10 +1074,7 @@ fn same_seed_is_deterministic() {
 fn rejects_analytical_model() {
     let model = parse_model_string(ANALYTICAL).expect("parse analytical");
     let pop = population(vec![subj("1", vec![6.0], vec![])]);
-    let opts = AdaptiveSimulateOptions {
-        decision_times: vec![0.0],
-        ..Default::default()
-    };
+    let opts = AdaptiveSimulateOptions { decision_times: vec![0.0], ..Default::default() };
     let err = simulate_adaptive(&model, &pop, &model.default_params, 1, fixed_bolus, &opts)
         .expect_err("analytical model must be rejected");
     assert!(err.to_string().contains("ODE"), "got: {err}");
@@ -1192,15 +1163,8 @@ fn adaptive_loading_dose_changes_trajectory_positive_control() {
         obs.clone(),
         vec![DoseEvent::new(0.0, 500.0, 1, 0.0, false, 0.0)],
     )]);
-    let r_load = simulate_adaptive(
-        &model,
-        &with_load,
-        &model.default_params,
-        1,
-        hold_all,
-        &opts,
-    )
-    .expect("loading-dose run");
+    let r_load = simulate_adaptive(&model, &with_load, &model.default_params, 1, hold_all, &opts)
+        .expect("loading-dose run");
 
     let no_dose = population(vec![subj("1", obs.clone(), vec![])]);
     let r_none = simulate_adaptive(&model, &no_dose, &model.default_params, 1, hold_all, &opts)
@@ -1211,10 +1175,7 @@ fn adaptive_loading_dose_changes_trajectory_positive_control() {
         "loading dose must be visible at t=6, got {}",
         r_load.trajectories[0].ipred
     );
-    assert_eq!(
-        r_none.trajectories[0].ipred, 0.0,
-        "dose-free Hold: nothing in the system"
-    );
+    assert_eq!(r_none.trajectories[0].ipred, 0.0, "dose-free Hold: nothing in the system");
 }
 
 #[test]
@@ -1241,9 +1202,7 @@ fn adaptive_loading_dose_plus_titration_matches_static_predict() {
     // Static reference: loading regimen + the realized controller doses.
     let mut static_doses = loading.clone();
     static_doses.extend(
-        res.ledger
-            .iter()
-            .map(|e| DoseEvent::new(e.time, e.amt, e.cmt, e.rate, false, 0.0)),
+        res.ledger.iter().map(|e| DoseEvent::new(e.time, e.amt, e.cmt, e.rate, false, 0.0)),
     );
     let static_pop = population(vec![subj("1", obs.clone(), static_doses)]);
     let preds = predict(&model, &static_pop, &model.default_params).unwrap();
@@ -1282,9 +1241,7 @@ fn adaptive_ss_base_dose_matches_static_predict() {
 
     let mut static_doses = vec![ss];
     static_doses.extend(
-        res.ledger
-            .iter()
-            .map(|e| DoseEvent::new(e.time, e.amt, e.cmt, e.rate, false, 0.0)),
+        res.ledger.iter().map(|e| DoseEvent::new(e.time, e.amt, e.cmt, e.rate, false, 0.0)),
     );
     let static_pop = population(vec![subj("1", obs.clone(), static_doses)]);
     let preds = predict(&model, &static_pop, &model.default_params).unwrap();
@@ -1321,9 +1278,7 @@ fn adaptive_base_infusion_matches_static_predict() {
 
     let mut static_doses = vec![inf];
     static_doses.extend(
-        res.ledger
-            .iter()
-            .map(|e| DoseEvent::new(e.time, e.amt, e.cmt, e.rate, false, 0.0)),
+        res.ledger.iter().map(|e| DoseEvent::new(e.time, e.amt, e.cmt, e.rate, false, 0.0)),
     );
     let static_pop = population(vec![subj("1", obs.clone(), static_doses)]);
     let preds = predict(&model, &static_pop, &model.default_params).unwrap();
@@ -1350,11 +1305,8 @@ fn adaptive_base_loading_under_tv_covariate_matches_closed_form() {
     // of the assertion). Mutation: freezing the segment PK at the t=0 CRCL=100 would give
     // k=0.1 and a far smaller trajectory (301 → 90 vs 91 → 8).
     let model = parse_model_string(ODE_TV_COV).expect("parse TV-cov ODE model");
-    let mut s = subj(
-        "1",
-        vec![0.0, 24.0, 48.0],
-        vec![DoseEvent::new(0.0, 1000.0, 1, 0.0, false, 0.0)],
-    );
+    let mut s =
+        subj("1", vec![0.0, 24.0, 48.0], vec![DoseEvent::new(0.0, 1000.0, 1, 0.0, false, 0.0)]);
     s.covariates = HashMap::from([("CRCL".to_string(), 100.0)]);
     s.obs_covariates = vec![
         HashMap::from([("CRCL".to_string(), 100.0)]),
@@ -1370,10 +1322,7 @@ fn adaptive_base_loading_under_tv_covariate_matches_closed_form() {
     };
     let res = simulate_adaptive(&model, &pop, &model.default_params, 1, hold_all, &opts)
         .expect("base loading × TV covariate runs and passes the base-aware verifier");
-    assert!(
-        res.ledger.is_empty(),
-        "controller holds — the loading dose is the only dose"
-    );
+    assert!(res.ledger.is_empty(), "controller holds — the loading dose is the only dose");
 
     // k = CL/V = (5·50/100)/50 = 0.05 /h in each 24 h segment (end-of-interval CRCL = 50).
     let decay = (-0.05_f64 * 24.0).exp();
@@ -1536,11 +1485,8 @@ fn adaptive_base_dose_f_under_tv_covariate_matches_closed_form() {
     // central compartment (a stale t=0 F=0.8 would inject 800 — the mutation this pins). It then
     // decays over 24 h at k = CL/V = 0.1/h. Independent hand-checked closed form.
     let model = parse_model_string(ODE_TV_F).expect("parse TV-F ODE model");
-    let mut s = subj(
-        "1",
-        vec![0.0, 24.0, 48.0],
-        vec![DoseEvent::new(24.0, 1000.0, 1, 0.0, false, 0.0)],
-    );
+    let mut s =
+        subj("1", vec![0.0, 24.0, 48.0], vec![DoseEvent::new(24.0, 1000.0, 1, 0.0, false, 0.0)]);
     s.covariates = HashMap::from([("CRCL".to_string(), 100.0)]);
     s.obs_covariates = vec![
         HashMap::from([("CRCL".to_string(), 100.0)]),
@@ -1606,10 +1552,7 @@ fn adaptive_base_infusion_under_tv_covariate_matches_closed_form() {
     };
     let res = simulate_adaptive(&model, &pop, &model.default_params, 1, hold_all, &opts)
         .expect("base infusion × TV covariate runs and passes the base-aware verifier");
-    assert!(
-        res.ledger.is_empty(),
-        "controller holds — the base infusion is the only dose"
-    );
+    assert!(res.ledger.is_empty(), "controller holds — the base infusion is the only dose");
 
     let a1 = (500.0 / 0.1) * (1.0 - (-0.1_f64).exp()); // end of the 1 h infusion, k = 0.1
     let a24 = a1 * (-0.06_f64 * 23.0).exp(); // decay under CRCL=60 (k = 0.06)
@@ -1644,18 +1587,8 @@ fn adaptive_base_infusion_end_colliding_with_a_decision_dose_applies_it_once() {
     // catches. The run needs the time-varying path (CRCL changes): the replay runs only there.
     let model = parse_model_string(ODE_TV_COV).expect("parse TV-cov ODE model");
     for (label, infusion, decision, ends_after) in [
-        (
-            "ends after",
-            DoseEvent::new(0.1, 103.0, 1, 5.0, false, 0.0),
-            20.7,
-            true,
-        ),
-        (
-            "ends before",
-            DoseEvent::new(0.2, 239.0, 1, 10.0, false, 0.0),
-            24.1,
-            false,
-        ),
+        ("ends after", DoseEvent::new(0.1, 103.0, 1, 5.0, false, 0.0), 20.7, true),
+        ("ends before", DoseEvent::new(0.2, 239.0, 1, 10.0, false, 0.0), 24.1, false),
     ] {
         let end = infusion.time + infusion.bioavailable_infusion(1.0).1;
         let gap = end - decision;
@@ -1683,24 +1616,18 @@ fn adaptive_base_infusion_end_colliding_with_a_decision_dose_applies_it_once() {
         assert_eq!(res.ledger.len(), 1, "{label}: one controller bolus");
 
         // `predict()` on base ∪ ledger. The bolus row is a record there and governs
-        // (12, decision], which on the adaptive walk obs@30 governs — so it carries obs@30's
-        // CRCL; that restates the governing rule, it is not what this test is about.
+        // (12, decision], as the decision does on the adaptive walk (#2895) — so it carries
+        // the row the decision carries, LOCF from obs@12 (CRCL 100). That restates the
+        // governing rule; it is not what this test is about.
         let mut realized = s;
-        realized.doses = vec![
-            infusion,
-            DoseEvent::new(decision, 100.0, 1, 0.0, false, 0.0),
-        ];
-        realized.dose_covariates = vec![crcl_1148(100.0), crcl_1148(60.0)];
+        realized.doses = vec![infusion, DoseEvent::new(decision, 100.0, 1, 0.0, false, 0.0)];
+        realized.dose_covariates = vec![crcl_1148(100.0), crcl_1148(100.0)];
         realized.dose_occasions = vec![1; 2];
         let mut pop = population(vec![realized]);
         pop.covariate_names = vec!["CRCL".to_string()];
         let want = predict(&model, &pop, &model.default_params).unwrap();
         let got = ipred_at_1148(&res, 30.0);
-        let p30 = want
-            .iter()
-            .find(|p| (p.time - 30.0).abs() < 1e-9)
-            .unwrap()
-            .pred;
+        let p30 = want.iter().find(|p| (p.time - 30.0).abs() < 1e-9).unwrap().pred;
         assert!(got.is_finite() && p30.is_finite(), "{label}: {got} / {p30}");
         // Measured: bit-identical on both geometries. The 1e-9 band is this file's
         // degenerate-oracle convention; a doubled bolus is ≥ 57 away.
@@ -1720,11 +1647,8 @@ fn adaptive_base_loading_plus_titration_under_tv_covariate_passes_verifier() {
     // now carrying the base dose's F in `dose_f`) must accept the run — exercising the
     // `verify_adaptive_frozen_replay` TV branch with a non-empty base slice.
     let model = parse_model_string(ODE_TV_COV).expect("parse TV-cov ODE model");
-    let mut s = subj(
-        "1",
-        vec![0.0, 24.0, 48.0],
-        vec![DoseEvent::new(0.0, 500.0, 1, 0.0, false, 0.0)],
-    );
+    let mut s =
+        subj("1", vec![0.0, 24.0, 48.0], vec![DoseEvent::new(0.0, 500.0, 1, 0.0, false, 0.0)]);
     s.covariates = HashMap::from([("CRCL".to_string(), 100.0)]);
     s.obs_covariates = vec![
         HashMap::from([("CRCL".to_string(), 100.0)]),
@@ -1762,10 +1686,8 @@ fn adaptive_base_ss_dose_with_tv_covariate_is_rejected() {
     ];
     let mut pop = population(vec![s]);
     pop.covariate_names = vec!["CRCL".to_string()];
-    let opts = AdaptiveSimulateOptions {
-        decision_times: vec![0.0, 24.0, 48.0],
-        ..Default::default()
-    };
+    let opts =
+        AdaptiveSimulateOptions { decision_times: vec![0.0, 24.0, 48.0], ..Default::default() };
     let err = simulate_adaptive(&model, &pop, &model.default_params, 1, fixed_bolus, &opts)
         .expect_err("SS base dose × TV covariate must be rejected");
     assert!(
@@ -1780,11 +1702,8 @@ fn adaptive_base_lagged_dose_with_tv_covariate_is_rejected() {
     // #930 scope: a lagged base dose under a time-varying covariate is a typed error (the TV
     // frozen-replay engine carries no base lag yet), never a silently un-lagged integration.
     let model = parse_model_string(ODE_TV_LAG).expect("parse TV-cov + lag ODE model");
-    let mut s = subj(
-        "1",
-        vec![6.0, 30.0, 54.0],
-        vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
-    );
+    let mut s =
+        subj("1", vec![6.0, 30.0, 54.0], vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)]);
     s.covariates = HashMap::from([("CRCL".to_string(), 100.0)]);
     s.obs_covariates = vec![
         HashMap::from([("CRCL".to_string(), 100.0)]),
@@ -1793,10 +1712,8 @@ fn adaptive_base_lagged_dose_with_tv_covariate_is_rejected() {
     ];
     let mut pop = population(vec![s]);
     pop.covariate_names = vec!["CRCL".to_string()];
-    let opts = AdaptiveSimulateOptions {
-        decision_times: vec![0.0, 24.0, 48.0],
-        ..Default::default()
-    };
+    let opts =
+        AdaptiveSimulateOptions { decision_times: vec![0.0, 24.0, 48.0], ..Default::default() };
     let err = simulate_adaptive(&model, &pop, &model.default_params, 1, fixed_bolus, &opts)
         .expect_err("lagged base dose × TV covariate must be rejected");
     assert!(
@@ -1819,14 +1736,7 @@ fn adaptive_base_modeled_rate_dose_with_tv_covariate_is_rejected() {
     let mut s = subj(
         "1",
         vec![0.0, 24.0, 48.0],
-        vec![DoseEvent::modeled(
-            0.0,
-            1000.0,
-            1,
-            false,
-            0.0,
-            crate::types::RateMode::ModeledRate,
-        )],
+        vec![DoseEvent::modeled(0.0, 1000.0, 1, false, 0.0, crate::types::RateMode::ModeledRate)],
     );
     s.covariates = HashMap::from([("CRCL".to_string(), 100.0)]);
     s.obs_covariates = vec![
@@ -1836,10 +1746,8 @@ fn adaptive_base_modeled_rate_dose_with_tv_covariate_is_rejected() {
     ];
     let mut pop = population(vec![s]);
     pop.covariate_names = vec!["CRCL".to_string()];
-    let opts = AdaptiveSimulateOptions {
-        decision_times: vec![0.0, 24.0, 48.0],
-        ..Default::default()
-    };
+    let opts =
+        AdaptiveSimulateOptions { decision_times: vec![0.0, 24.0, 48.0], ..Default::default() };
     let err = simulate_adaptive(&model, &pop, &model.default_params, 1, fixed_bolus, &opts)
         .expect_err("modeled-RATE base dose × TV covariate must be rejected");
     assert!(
@@ -1857,11 +1765,8 @@ fn adaptive_base_input_rate_dose_with_tv_covariate_is_rejected() {
     // a plain fixed bolus (not SS, not lagged, not modeled-RATE), so `input_rate_consumes_cmt` is
     // the sole arm that rejects it (mutation: drop that arm and the dose is accepted).
     let model = parse_model_string(ODE_TV_ABSORB).expect("parse TV-cov + absorption ODE model");
-    let mut s = subj(
-        "1",
-        vec![0.0, 24.0, 48.0],
-        vec![DoseEvent::new(0.0, 1000.0, 1, 0.0, false, 0.0)],
-    );
+    let mut s =
+        subj("1", vec![0.0, 24.0, 48.0], vec![DoseEvent::new(0.0, 1000.0, 1, 0.0, false, 0.0)]);
     s.covariates = HashMap::from([("CRCL".to_string(), 100.0)]);
     s.obs_covariates = vec![
         HashMap::from([("CRCL".to_string(), 100.0)]),
@@ -1870,10 +1775,8 @@ fn adaptive_base_input_rate_dose_with_tv_covariate_is_rejected() {
     ];
     let mut pop = population(vec![s]);
     pop.covariate_names = vec!["CRCL".to_string()];
-    let opts = AdaptiveSimulateOptions {
-        decision_times: vec![0.0, 24.0, 48.0],
-        ..Default::default()
-    };
+    let opts =
+        AdaptiveSimulateOptions { decision_times: vec![0.0, 24.0, 48.0], ..Default::default() };
     let err = simulate_adaptive(&model, &pop, &model.default_params, 1, fixed_bolus, &opts)
         .expect_err("input-rate base dose × TV covariate must be rejected");
     assert!(
@@ -1883,19 +1786,12 @@ fn adaptive_base_input_rate_dose_with_tv_covariate_is_rejected() {
     );
 }
 
-/// Reconstruct the exact BSV η a seeded single-subject `simulate_adaptive` run drew for
-/// (sim 1, subject `id`): the seeded `StdRng`, one N(0,1) per η, then Ω's Cholesky. With
-/// `seed` set the assay/κ streams don't touch this rng, so the η draw is its only consumer —
-/// reproducible here. Mirrors `run_adaptive_population`'s BSV draw.
-fn reconstruct_eta_bsv(model: &CompiledModel, seed: u64) -> Vec<f64> {
-    use rand::SeedableRng;
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
-    let z_eta: Vec<f64> = (0..model.n_eta).map(|_| rng.sample(normal)).collect();
-    (&model.default_params.omega.chol * nalgebra::DVector::from_column_slice(&z_eta))
-        .iter()
-        .copied()
-        .collect()
+/// Reconstruct the exact BSV η a seeded `simulate_adaptive` run drew for (sim 1, draw 1,
+/// subject `id`): the subject's id-keyed η substream (#947), then Ω's Cholesky. The one
+/// place the tests rebuild a drawn η, so a change of η key is edited here alone.
+pub(super) fn reconstruct_eta_bsv(model: &CompiledModel, seed: u64, id: &str) -> Vec<f64> {
+    let z = crate::sim::adaptive::subject_eta_standard_normals(seed, id, 1, model.n_eta);
+    (&model.default_params.omega.chol * nalgebra::DVector::from_vec(z)).iter().copied().collect()
 }
 
 /// Reconstruct the exact per-occasion κ a seeded run drew for (subject `id`, sim 1):
@@ -1910,10 +1806,7 @@ fn reconstruct_kappas(model: &CompiledModel, seed: u64, id: &str, n_occ: usize) 
             let z: Vec<f64> = (0..model.n_kappa)
                 .map(|k| crate::sim::adaptive::kappa_standard_normal(base, g, k))
                 .collect();
-            (&omega_iov.chol * nalgebra::DVector::from_column_slice(&z))
-                .iter()
-                .copied()
-                .collect()
+            (&omega_iov.chol * nalgebra::DVector::from_column_slice(&z)).iter().copied().collect()
         })
         .collect()
 }
@@ -1949,12 +1842,9 @@ fn adaptive_base_loading_under_iov_matches_predict_iov() {
     };
     let res = simulate_adaptive(&model, &pop, &model.default_params, 1, hold_all, &opts)
         .expect("adaptive IOV base-loading sim runs and passes the default verifiers");
-    assert!(
-        res.ledger.is_empty(),
-        "controller holds — only the base loading dose"
-    );
+    assert!(res.ledger.is_empty(), "controller holds — only the base loading dose");
 
-    let eta_bsv = reconstruct_eta_bsv(&model, seed);
+    let eta_bsv = reconstruct_eta_bsv(&model, seed, "1");
     let kappas = reconstruct_kappas(&model, seed, "1", decisions.len());
     assert!(
         kappas.iter().any(|k| k[0].abs() > 1e-6),
@@ -1962,11 +1852,8 @@ fn adaptive_base_loading_under_iov_matches_predict_iov() {
     );
 
     // Static reference: predict_iov on the base loading dose with occasion = decision window.
-    let mut static_subject = subj(
-        "1",
-        obs.clone(),
-        vec![DoseEvent::new(0.0, 1000.0, 1, 0.0, false, 0.0)],
-    );
+    let mut static_subject =
+        subj("1", obs.clone(), vec![DoseEvent::new(0.0, 1000.0, 1, 0.0, false, 0.0)]);
     static_subject.occasions = obs
         .iter()
         .map(|&t| crate::pk::occasion_of(&decisions, t).expect("obs in a window") as u32)
@@ -2019,10 +1906,7 @@ fn adaptive_base_dose_f_under_iov_matches_closed_form() {
     };
     let res = simulate_adaptive(&model, &pop, &model.default_params, 1, hold_all, &opts)
         .expect("base dose F × IOV runs and passes the verifiers");
-    assert!(
-        res.ledger.is_empty(),
-        "controller holds — the base dose is the only dose"
-    );
+    assert!(res.ledger.is_empty(), "controller holds — the base dose is the only dose");
 
     // Reconstruct the exact per-occasion κ_F; occasion 1 governs the dose at t=24.
     let kappas = reconstruct_kappas(&model, seed, "1", decisions.len());
@@ -2185,23 +2069,14 @@ fn adaptive_base_infusion_under_iov_matches_predict_iov() {
     };
     let res = simulate_adaptive(&model, &pop, &model.default_params, 1, hold_all, &opts)
         .expect("base infusion × IOV runs and passes the default verifiers");
-    assert!(
-        res.ledger.is_empty(),
-        "controller holds — only the base infusion"
-    );
+    assert!(res.ledger.is_empty(), "controller holds — only the base infusion");
 
-    let eta_bsv = reconstruct_eta_bsv(&model, seed);
+    let eta_bsv = reconstruct_eta_bsv(&model, seed, "1");
     let kappas = reconstruct_kappas(&model, seed, "1", decisions.len());
-    assert!(
-        kappas.iter().any(|k| k[0].abs() > 1e-6),
-        "reconstructed κ must be nonzero"
-    );
+    assert!(kappas.iter().any(|k| k[0].abs() > 1e-6), "reconstructed κ must be nonzero");
 
-    let mut static_subject = subj(
-        "1",
-        obs.clone(),
-        vec![DoseEvent::new(0.0, 1000.0, 1, 1000.0, false, 0.0)],
-    );
+    let mut static_subject =
+        subj("1", obs.clone(), vec![DoseEvent::new(0.0, 1000.0, 1, 1000.0, false, 0.0)]);
     static_subject.occasions = obs
         .iter()
         .map(|&t| crate::pk::occasion_of(&decisions, t).expect("obs in a window") as u32)
@@ -2241,16 +2116,13 @@ fn adaptive_base_multiple_doses_across_occasions_pass_verifiers() {
     // each base dose decays under its window's clearance. Base boluses at t=0 (occasion 0) and
     // t=24 (occasion 1); observations sit off the dose times.
     //
-    // Oracle note — why NOT `predict_iov` here: the adaptive driver assigns a segment's occasion
-    // from the last observation/EVID=2 record crossed (`segment_occ_at`, the #701 decision-window
-    // / end-of-interval convention — the clearance in effect *during* the segment, the physically
-    // faithful choice for real-time feedback). `predict_iov` follows the #104 OCC-column
-    // convention (the segment ending at a *dose* record uses that dose's occasion). The two agree
-    // when every segment ends at an observation (Test A, the mrgsolve anchor), but differ for a
-    // base dose at an occasion boundary with no coincident observation — as here — so `predict_iov`
-    // is not a valid oracle for this configuration. The driver's own verifiers are; the
-    // independent-engine multi-occasion check is the mrgsolve anchor. See
-    // `compute_event_pk_params_iov`'s docstring.
+    // Oracle note: this test asserts the driver's own verifiers only. `predict_iov` would be a
+    // valid oracle here too. A base dose row is a record in the driver (#1148), so the segment
+    // ending at the dose at 24 takes that dose's occasion under both conventions; measured on
+    // #2771, this fixture gives `predict_iov`'s predictions to 2e-16 relative. What does differ
+    // from `predict_iov` is a CONTROLLER dose whose first data record at or after it falls on or
+    // past the next decision. See `compute_event_pk_params_iov`'s docstring and
+    // `adaptive_equals_predict_iov_when_a_record_follows_each_dose_within_its_occasion`.
     let model = parse_model_string(ODE_IOV).expect("parse IOV ODE model");
     let doses = vec![
         DoseEvent::new(0.0, 1000.0, 1, 0.0, false, 0.0), // occasion 0
@@ -2267,10 +2139,7 @@ fn adaptive_base_multiple_doses_across_occasions_pass_verifiers() {
     // and the bit-exact frozen replay of the two-dose trajectory must both pass.
     let res = simulate_adaptive(&model, &pop, &model.default_params, 1, hold_all, &opts)
         .expect("two base doses across occasions run and pass the frozen-replay + #748 verifiers");
-    assert!(
-        res.ledger.is_empty(),
-        "controller holds — only the two base doses"
-    );
+    assert!(res.ledger.is_empty(), "controller holds — only the two base doses");
     // Liveness: both base doses are integrated (every trough is a positive decayed amount).
     assert!(
         res.trajectories.iter().all(|t| t.ipred > 0.0),
@@ -2307,28 +2176,17 @@ fn adaptive_base_regimen_with_reset_matches_static_predict() {
     };
     let res = simulate_adaptive(&model, &pop, &model.default_params, 1, fixed_bolus, &opts)
         .expect("adaptive base+reset sim runs and passes the reset-aware verifier");
-    assert_eq!(
-        res.ledger.len(),
-        2,
-        "a controller bolus at each of the two decisions"
-    );
+    assert_eq!(res.ledger.len(), 2, "a controller bolus at each of the two decisions");
 
     // Static reference: the base regimen + the realized controller doses pre-scheduled on a
     // subject carrying the same reset, scored by predict() (η=0, event-driven, reset honored).
     let mut static_doses = vec![base_dose];
     static_doses.extend(
-        res.ledger
-            .iter()
-            .map(|e| DoseEvent::new(e.time, e.amt, e.cmt, e.rate, false, 0.0)),
+        res.ledger.iter().map(|e| DoseEvent::new(e.time, e.amt, e.cmt, e.rate, false, 0.0)),
     );
     let mut static_subject = subj("1", obs.clone(), static_doses);
     static_subject.reset_times = vec![reset_at];
-    let preds = predict(
-        &model,
-        &population(vec![static_subject]),
-        &model.default_params,
-    )
-    .unwrap();
+    let preds = predict(&model, &population(vec![static_subject]), &model.default_params).unwrap();
 
     assert_eq!(res.trajectories.len(), obs.len());
     for (traj, pred) in res.trajectories.iter().zip(preds.iter()) {
@@ -2407,12 +2265,7 @@ fn adaptive_base_infusion_spanning_reset_is_turned_off() {
     // Oracle: the with-reset run reproduces predict() on the same base infusion + reset.
     let mut static_subject = subj("1", obs.clone(), vec![base_inf]);
     static_subject.reset_times = vec![reset_at];
-    let preds = predict(
-        &model,
-        &population(vec![static_subject]),
-        &model.default_params,
-    )
-    .unwrap();
+    let preds = predict(&model, &population(vec![static_subject]), &model.default_params).unwrap();
     for (traj, pred) in res.trajectories.iter().zip(preds.iter()) {
         assert!(
             (traj.ipred - pred.pred).abs() <= 1e-6 + 1e-4 * pred.pred.abs(),
@@ -2459,12 +2312,8 @@ fn adaptive_evid4_reset_plus_dose_matches_static_predict() {
 
     // The EVID=4 dose survives its own reset: t=18 reads 300·exp(-0.1·6) ≈ 165, not ~0 (which
     // a reset that also wiped its coincident dose would give).
-    let y18 = res
-        .trajectories
-        .iter()
-        .find(|x| (x.time - 18.0).abs() < 1e-12)
-        .expect("t=18 row")
-        .ipred;
+    let y18 =
+        res.trajectories.iter().find(|x| (x.time - 18.0).abs() < 1e-12).expect("t=18 row").ipred;
     assert!(
         y18 > 100.0,
         "the EVID=4 dose must land AFTER its coincident reset (t=18 ≈ 165), got {y18}"
@@ -2472,18 +2321,11 @@ fn adaptive_evid4_reset_plus_dose_matches_static_predict() {
 
     let mut static_doses = vec![loading, evid4_dose];
     static_doses.extend(
-        res.ledger
-            .iter()
-            .map(|e| DoseEvent::new(e.time, e.amt, e.cmt, e.rate, false, 0.0)),
+        res.ledger.iter().map(|e| DoseEvent::new(e.time, e.amt, e.cmt, e.rate, false, 0.0)),
     );
     let mut static_subject = subj("1", obs.clone(), static_doses);
     static_subject.reset_times = vec![reset_at];
-    let preds = predict(
-        &model,
-        &population(vec![static_subject]),
-        &model.default_params,
-    )
-    .unwrap();
+    let preds = predict(&model, &population(vec![static_subject]), &model.default_params).unwrap();
     for (traj, pred) in res.trajectories.iter().zip(preds.iter()) {
         assert!(
             (traj.ipred - pred.pred).abs() <= 1e-6 + 1e-4 * pred.pred.abs(),
@@ -2528,18 +2370,11 @@ fn adaptive_ss_base_dose_with_reset_matches_static_predict() {
 
     let mut static_doses = vec![ss];
     static_doses.extend(
-        res.ledger
-            .iter()
-            .map(|e| DoseEvent::new(e.time, e.amt, e.cmt, e.rate, false, 0.0)),
+        res.ledger.iter().map(|e| DoseEvent::new(e.time, e.amt, e.cmt, e.rate, false, 0.0)),
     );
     let mut static_subject = subj("1", obs.clone(), static_doses);
     static_subject.reset_times = vec![reset_at];
-    let preds = predict(
-        &model,
-        &population(vec![static_subject]),
-        &model.default_params,
-    )
-    .unwrap();
+    let preds = predict(&model, &population(vec![static_subject]), &model.default_params).unwrap();
     for (traj, pred) in res.trajectories.iter().zip(preds.iter()) {
         assert!(
             (traj.ipred - pred.pred).abs() <= 1e-6 + 1e-4 * pred.pred.abs(),
@@ -2578,12 +2413,7 @@ fn base_reset_cells() -> Vec<(&'static str, Vec<DoseEvent>)> {
         ),
         (
             "dose train across the reset",
-            vec![
-                bolus(3.0, 200.0),
-                bolus(15.0, 200.0),
-                bolus(27.0, 200.0),
-                bolus(39.0, 200.0),
-            ],
+            vec![bolus(3.0, 200.0), bolus(15.0, 200.0), bolus(27.0, 200.0), bolus(39.0, 200.0)],
         ),
     ]
 }
@@ -2592,18 +2422,14 @@ fn base_reset_cells() -> Vec<(&'static str, Vec<DoseEvent>)> {
 /// time-varying walk integrates under its own clearance.
 fn base_reset_crcl(t: f64) -> HashMap<String, f64> {
     let steps = [100.0, 100.0, 80.0, 60.0, 50.0, 40.0, 70.0, 55.0];
-    let i = BASE_RESET_OBS
-        .iter()
-        .rposition(|&o| o <= t + 1e-12)
-        .unwrap_or(0);
+    let i = BASE_RESET_OBS.iter().rposition(|&o| o <= t + 1e-12).unwrap_or(0);
     crcl_1148(steps[i])
 }
 
 /// The realized regimen, base ∪ ledger, in time order: a controller dose sorts before a base
 /// dose at the same instant, as the driver applies it.
 fn base_reset_realized(
-    base: &[DoseEvent],
-    ledger: &[crate::sim::adaptive::DoseLedgerEntry],
+    base: &[DoseEvent], ledger: &[crate::sim::adaptive::DoseLedgerEntry],
 ) -> Vec<DoseEvent> {
     let mut doses: Vec<DoseEvent> = ledger
         .iter()
@@ -2651,11 +2477,7 @@ fn adaptive_base_regimen_with_reset_under_tv_covariate_matches_static_predict() 
 
         let mut realized = pop.subjects[0].clone();
         realized.doses = base_reset_realized(&base, &res.ledger);
-        realized.dose_covariates = realized
-            .doses
-            .iter()
-            .map(|d| base_reset_crcl(d.time))
-            .collect();
+        realized.dose_covariates = realized.doses.iter().map(|d| base_reset_crcl(d.time)).collect();
         realized.dose_occasions = vec![1; realized.doses.len()];
         let mut static_pop = pop.clone();
         static_pop.subjects = vec![realized];
@@ -2663,11 +2485,7 @@ fn adaptive_base_regimen_with_reset_under_tv_covariate_matches_static_predict() 
 
         assert_eq!(res.trajectories.len(), preds.len(), "{label}");
         for (traj, pred) in res.trajectories.iter().zip(preds.iter()) {
-            assert!(
-                traj.ipred.is_finite() && pred.pred.is_finite(),
-                "{label}: t={}",
-                traj.time
-            );
+            assert!(traj.ipred.is_finite() && pred.pred.is_finite(), "{label}: t={}", traj.time);
             // Measured: 0 on all 32 rows (macOS arm64). The band is this file's
             // degenerate-oracle one; a reset that left the base drug in moves t=20 by ≥ 250.
             assert!(
@@ -2725,11 +2543,7 @@ fn adaptive_base_regimen_with_reset_under_tv_init_reseeds_from_the_reset_row() {
 
         let mut realized = pop.subjects[0].clone();
         realized.doses = base_reset_realized(&base, &res.ledger);
-        realized.dose_covariates = realized
-            .doses
-            .iter()
-            .map(|d| base_reset_crcl(d.time))
-            .collect();
+        realized.dose_covariates = realized.doses.iter().map(|d| base_reset_crcl(d.time)).collect();
         realized.dose_occasions = vec![1; realized.doses.len()];
         let mut static_pop = pop.clone();
         static_pop.subjects = vec![realized];
@@ -2737,11 +2551,7 @@ fn adaptive_base_regimen_with_reset_under_tv_init_reseeds_from_the_reset_row() {
 
         assert_eq!(res.trajectories.len(), preds.len(), "{label}");
         for (traj, pred) in res.trajectories.iter().zip(preds.iter()) {
-            assert!(
-                traj.ipred.is_finite() && pred.pred.is_finite(),
-                "{label}: t={}",
-                traj.time
-            );
+            assert!(traj.ipred.is_finite() && pred.pred.is_finite(), "{label}: t={}", traj.time);
             // Measured: 0 on all 32 rows (macOS arm64). A seed read from the LOCF record (80)
             // instead moves t=20 by 150·e^{-0.2} ≈ 123.
             assert!(
@@ -2782,15 +2592,7 @@ fn adaptive_base_regimen_with_reset_under_iov_matches_predict_iov() {
     let decisions = BASE_RESET_DECISIONS.to_vec();
     let obs = BASE_RESET_OBS.to_vec();
 
-    use rand::SeedableRng;
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
-    let z_eta: Vec<f64> = (0..model.n_eta).map(|_| rng.sample(normal)).collect();
-    let eta_bsv: Vec<f64> = (&model.default_params.omega.chol
-        * nalgebra::DVector::from_column_slice(&z_eta))
-    .iter()
-    .copied()
-    .collect();
+    let eta_bsv = reconstruct_eta_bsv(&model, seed, "1");
     let omega_iov = model.default_params.omega_iov.as_ref().expect("omega_iov");
     let kappa_seed = crate::sim::adaptive::subject_kappa_base_seed(seed, "1", 1);
     let kappas: Vec<Vec<f64>> = (0..decisions.len())
@@ -2798,10 +2600,7 @@ fn adaptive_base_regimen_with_reset_under_iov_matches_predict_iov() {
             let z: Vec<f64> = (0..model.n_kappa)
                 .map(|k| crate::sim::adaptive::kappa_standard_normal(kappa_seed, g, k))
                 .collect();
-            (&omega_iov.chol * nalgebra::DVector::from_column_slice(&z))
-                .iter()
-                .copied()
-                .collect()
+            (&omega_iov.chol * nalgebra::DVector::from_column_slice(&z)).iter().copied().collect()
         })
         .collect();
     // The reset's window and the windows either side of it must differ, or a dose integrated
@@ -2851,11 +2650,7 @@ fn adaptive_base_regimen_with_reset_under_iov_matches_predict_iov() {
 
         assert_eq!(res.trajectories.len(), preds.len(), "{label}");
         for (traj, &pred) in res.trajectories.iter().zip(preds.iter()) {
-            assert!(
-                traj.ipred.is_finite() && pred.is_finite(),
-                "{label}: t={}",
-                traj.time
-            );
+            assert!(traj.ipred.is_finite() && pred.is_finite(), "{label}: t={}", traj.time);
             // Measured: 0 on all 32 rows (macOS arm64), as in
             // `adaptive_iov_matches_predict_iov_with_reconstructed_kappa`, whose band this is.
             assert!(
@@ -2916,11 +2711,7 @@ fn adaptive_base_dose_coincident_with_decision_is_observed_pre_dose() {
 
     // The witness: the rescue fired, so the controller read the pre-dose trough (≈45 < 100).
     // Post-dose observation (the pre-fix bug) would have read ≈545 > 100 and held (empty ledger).
-    assert_eq!(
-        res.ledger.len(),
-        1,
-        "rescue must fire off the pre-dose trough"
-    );
+    assert_eq!(res.ledger.len(), 1, "rescue must fire off the pre-dose trough");
     assert_eq!(res.ledger[0].amt, 999.0);
     assert_eq!(res.ledger[0].time, 24.0);
 
@@ -2928,9 +2719,7 @@ fn adaptive_base_dose_coincident_with_decision_is_observed_pre_dose() {
     // sit on the dose grid {0, 24}, so reactive and static segment identically (bit-exact).
     let mut static_doses = base;
     static_doses.extend(
-        res.ledger
-            .iter()
-            .map(|e| DoseEvent::new(e.time, e.amt, e.cmt, e.rate, false, 0.0)),
+        res.ledger.iter().map(|e| DoseEvent::new(e.time, e.amt, e.cmt, e.rate, false, 0.0)),
     );
     let static_pop = population(vec![subj("1", obs.clone(), static_doses)]);
     let preds = predict(&model, &static_pop, &model.default_params).unwrap();
@@ -2983,10 +2772,7 @@ fn adaptive_base_regimen_controller_dose_before_base_anchors_tafd_globally() {
     );
     assert_eq!(res.ledger.len(), 1, "one controller dose at t=0");
     assert_eq!(res.ledger[0].time, 0.0);
-    assert!(
-        res.trajectories[0].ipred > 0.0,
-        "TAFD-forced trajectory is actually integrated"
-    );
+    assert!(res.trajectories[0].ipred > 0.0, "TAFD-forced trajectory is actually integrated");
 }
 
 #[test]
@@ -3052,8 +2838,7 @@ fn dv_monitor_without_error_model_is_rejected() {
     let err = simulate_adaptive(&model, &pop, &params, 1, fixed_bolus, &opts)
         .expect_err("DV monitor with no error model must be rejected");
     assert!(
-        err.to_string()
-            .contains("requests DV observation on compartment 1 but no [error_model]"),
+        err.to_string().contains("requests DV observation on compartment 1 but no [error_model]"),
         "got: {err}"
     );
 }
@@ -3071,24 +2856,11 @@ fn verify_can_be_disabled() {
         verify,
         ..Default::default()
     };
-    let checked = simulate_adaptive(
-        &model,
-        &pop,
-        &model.default_params,
-        1,
-        fixed_bolus,
-        &mk(true),
-    )
-    .expect("verified run");
-    let unchecked = simulate_adaptive(
-        &model,
-        &pop,
-        &model.default_params,
-        1,
-        fixed_bolus,
-        &mk(false),
-    )
-    .expect("unverified run");
+    let checked = simulate_adaptive(&model, &pop, &model.default_params, 1, fixed_bolus, &mk(true))
+        .expect("verified run");
+    let unchecked =
+        simulate_adaptive(&model, &pop, &model.default_params, 1, fixed_bolus, &mk(false))
+            .expect("unverified run");
     assert_eq!(checked.ledger, unchecked.ledger);
     let ip =
         |r: &AdaptiveSimulationResult| r.trajectories.iter().map(|t| t.ipred).collect::<Vec<_>>();
@@ -3127,10 +2899,7 @@ fn dv_monitor_run_passes_default_verifier() {
         .expect("DV run passes the verifier");
     assert_eq!(res.decisions.len(), 3);
     // The DV value the controller saw is recorded, tagged as the Dv mode.
-    assert!(res
-        .decisions
-        .iter()
-        .all(|d| d.observed_signals[0].mode == ObserveMode::Dv));
+    assert!(res.decisions.iter().all(|d| d.observed_signals[0].mode == ObserveMode::Dv));
 }
 
 #[test]
@@ -3163,10 +2932,7 @@ fn dv_monitor_collapses_to_ipred_as_sigma_to_zero() {
     // do. (The exact bit-for-bit collapse is pinned at the driver level with a
     // literal zero-variance resolver.)
     let schedule = |r: &AdaptiveSimulationResult| {
-        r.ledger
-            .iter()
-            .map(|e| (e.time, e.amt, e.cmt, e.rate))
-            .collect::<Vec<_>>()
+        r.ledger.iter().map(|e| (e.time, e.amt, e.cmt, e.rate)).collect::<Vec<_>>()
     };
     assert_eq!(
         schedule(&dv),
@@ -3182,25 +2948,17 @@ fn adding_dv_monitor_does_not_perturb_eta_trajectory() {
     // bit-identical. Uses ODE_IIV (η on CL) and a signal-independent controller,
     // so any trajectory difference could only come from a shifted η draw.
     let model = parse_model_string(ODE_IIV).expect("parse");
-    let pop = population(vec![
-        subj("1", vec![6.0, 30.0], vec![]),
-        subj("2", vec![6.0, 30.0], vec![]),
-    ]);
+    let pop =
+        population(vec![subj("1", vec![6.0, 30.0], vec![]), subj("2", vec![6.0, 30.0], vec![])]);
     let opts = |monitors: Vec<MonitorSpec>| AdaptiveSimulateOptions {
         seed: Some(3),
         decision_times: vec![0.0, 24.0],
         monitors,
         ..Default::default()
     };
-    let no_mon = simulate_adaptive(
-        &model,
-        &pop,
-        &model.default_params,
-        3,
-        fixed_bolus,
-        &opts(vec![]),
-    )
-    .expect("no monitor");
+    let no_mon =
+        simulate_adaptive(&model, &pop, &model.default_params, 3, fixed_bolus, &opts(vec![]))
+            .expect("no monitor");
     let with_dv = simulate_adaptive(
         &model,
         &pop,
@@ -3242,11 +3000,7 @@ fn dv_assay_draws_are_permutation_invariant() {
     let r_ba = simulate_adaptive(&model, &pop_ba, &params, 1, dv_threshold, &opts).expect("ba");
 
     let ledger_for = |r: &AdaptiveSimulationResult, id: &str| {
-        r.ledger
-            .iter()
-            .filter(|e| e.subject == id)
-            .map(|e| (e.time, e.amt))
-            .collect::<Vec<_>>()
+        r.ledger.iter().filter(|e| e.subject == id).map(|e| (e.time, e.amt)).collect::<Vec<_>>()
     };
     assert_eq!(
         ledger_for(&r_ab, "A"),
@@ -3380,13 +3134,16 @@ fn simple_titration_spec() -> AdaptiveDosingSpec {
         with_assay_error: false,
         assay_cmt: None,
         at: vec![0.0, 24.0],
-        start_dose: 100.0,
+        start_dose: (100.0).into(),
         route: AdaptiveRoute::Bolus { cmt: 1 },
-        dose_bounds: (0.0, 400.0),
+        dose_bounds: ((0.0).into(), (400.0).into()),
         confirm: 1,
         levels: None,
         target_window: None,
         auc_target: None,
+        round_to: None,
+        dose_knowledge: Default::default(),
+        decision_covariates: Default::default(),
         rules: vec![AdaptiveRule {
             op: Comparison::Lt,
             threshold: 50.0,
@@ -3407,16 +3164,10 @@ fn from_spec_degenerate_oracle_matches_static_predict() {
     // verifier (on by default) also passes. Like its programmatic twin above, the
     // assertion is a 1e-9 relative band, not bit equality (#1151).
     let parsed = parse_full_model(SPEC_DEGENERATE).expect("parse model + block");
-    let spec = parsed
-        .adaptive_dosing
-        .as_ref()
-        .expect("[adaptive_dosing] present");
+    let spec = parsed.adaptive_dosing.as_ref().expect("[adaptive_dosing] present");
     let obs = vec![6.0, 30.0, 54.0];
     let pop = population(vec![subj("1", obs.clone(), vec![])]);
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(1),
-        ..Default::default()
-    };
+    let opts = AdaptiveSimulateOptions { seed: Some(1), ..Default::default() };
     let res = simulate_adaptive_from_spec(
         &parsed.model,
         &pop,
@@ -3428,10 +3179,7 @@ fn from_spec_degenerate_oracle_matches_static_predict() {
     .expect("declarative adaptive sim runs");
 
     assert_eq!(res.ledger.len(), 3, "100 mg re-issued at every decision");
-    assert!(
-        res.ledger.iter().all(|e| e.amt == 100.0),
-        "fixed start_dose, never titrated"
-    );
+    assert!(res.ledger.iter().all(|e| e.amt == 100.0), "fixed start_dose, never titrated");
     // No `when` rule ever fires here, so every dose is a re-issue: `rule_fired`
     // records the route, never a fabricated rule (#391 S2 traceability).
     assert!(
@@ -3440,10 +3188,8 @@ fn from_spec_degenerate_oracle_matches_static_predict() {
     );
 
     // Static reference: the same fixed schedule pre-scheduled through predict().
-    let static_doses: Vec<DoseEvent> = [0.0, 24.0, 48.0]
-        .iter()
-        .map(|&t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0))
-        .collect();
+    let static_doses: Vec<DoseEvent> =
+        [0.0, 24.0, 48.0].iter().map(|&t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0)).collect();
     let static_pop = population(vec![subj("1", obs.clone(), static_doses)]);
     let preds = predict(&parsed.model, &static_pop, &parsed.model.default_params).unwrap();
     assert_eq!(res.trajectories.len(), preds.len());
@@ -3490,10 +3236,7 @@ const SPEC_TV_COV: &str = r#"
 fn tv_cov_pop(crcls: &[f64], obs: &[f64]) -> Population {
     let mut s = subj("1", obs.to_vec(), vec![]);
     s.covariates = HashMap::from([("CRCL".to_string(), crcls[0])]);
-    s.obs_covariates = crcls
-        .iter()
-        .map(|&c| HashMap::from([("CRCL".to_string(), c)]))
-        .collect();
+    s.obs_covariates = crcls.iter().map(|&c| HashMap::from([("CRCL".to_string(), c)])).collect();
     let mut pop = population(vec![s]);
     pop.covariate_names = vec!["CRCL".to_string()];
     pop
@@ -3566,10 +3309,7 @@ fn from_spec_supports_time_varying_covariate() {
     let parsed = parse_full_model(SPEC_TV_COV).expect("model + block parse");
     let spec = parsed.adaptive_dosing.as_ref().expect("[adaptive_dosing]");
     let obs = vec![0.0, 24.0, 48.0, 72.0, 96.0];
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(1),
-        ..Default::default()
-    };
+    let opts = AdaptiveSimulateOptions { seed: Some(1), ..Default::default() };
 
     // TV run: the verifier (on by default) passing is itself the bookkeeping
     // check for the per-event path.
@@ -3614,18 +3354,12 @@ fn from_spec_supports_time_varying_covariate_with_infusion() {
     // engine (`adaptive_frozen_replay_tv`). The default-on verifier passing
     // confirms the per-event bookkeeping for infusions, not just boluses.
     let mut parsed = parse_full_model(SPEC_TV_COV).expect("model + block parse");
-    parsed
-        .adaptive_dosing
-        .as_mut()
-        .expect("[adaptive_dosing]")
-        .route = AdaptiveRoute::Infuse { cmt: 1, over: 2.0 };
+    parsed.adaptive_dosing.as_mut().expect("[adaptive_dosing]").route =
+        AdaptiveRoute::Infuse { cmt: 1, over: 2.0 };
     let spec = parsed.adaptive_dosing.as_ref().unwrap();
     let obs = vec![0.0, 24.0, 48.0, 72.0, 96.0];
     let pop = tv_cov_pop(&[100.0, 80.0, 60.0, 45.0, 35.0], &obs);
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(1),
-        ..Default::default()
-    };
+    let opts = AdaptiveSimulateOptions { seed: Some(1), ..Default::default() };
     let res = simulate_adaptive_from_spec(
         &parsed.model,
         &pop,
@@ -3657,10 +3391,7 @@ fn adaptive_auc_target_follows_a_time_varying_covariate() {
     let obs = vec![0.0, 24.0, 48.0, 72.0, 96.0];
     let crcl = [100.0, 80.0, 60.0, 45.0, 35.0];
     let pop = tv_cov_pop(&crcl, &obs);
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(1),
-        ..Default::default()
-    };
+    let opts = AdaptiveSimulateOptions { seed: Some(1), ..Default::default() };
     let res = simulate_adaptive_from_spec(
         &parsed.model,
         &pop,
@@ -3732,10 +3463,7 @@ fn adaptive_rejects_malformed_absorption_fractions() {
     let spec = parsed.adaptive_dosing.as_ref().expect("[adaptive_dosing]");
     let loading = DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
     let pop = population(vec![subj("1", vec![0.0, 24.0, 48.0], vec![loading])]);
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(1),
-        ..Default::default()
-    };
+    let opts = AdaptiveSimulateOptions { seed: Some(1), ..Default::default() };
     let err = simulate_adaptive_from_spec(
         &parsed.model,
         &pop,
@@ -3764,10 +3492,7 @@ fn from_spec_supports_time_varying_covariate_with_iov() {
     let obs = vec![0.0, 24.0, 48.0, 72.0, 96.0];
     let pop = tv_cov_pop(&[100.0, 80.0, 60.0, 45.0, 35.0], &obs);
     let run = |seed: u64| {
-        let opts = AdaptiveSimulateOptions {
-            seed: Some(seed),
-            ..Default::default()
-        };
+        let opts = AdaptiveSimulateOptions { seed: Some(seed), ..Default::default() };
         simulate_adaptive_from_spec(
             &parsed.model,
             &pop,
@@ -3803,7 +3528,6 @@ fn adaptive_auc_target_follows_iov() {
     use super::adaptive_auc_tv_tests::{
         assert_window_aucs, exact_window_aucs, reconstructed_kappa, Seg, AUC_TOL,
     };
-    use rand::SeedableRng;
     let mut parsed = parse_full_model(SPEC_IOV).expect("model + block parse");
     let adaptive = parsed.adaptive_dosing.as_mut().expect("[adaptive_dosing]");
     adaptive.auc_target = Some((400.0, 600.0));
@@ -3811,19 +3535,14 @@ fn adaptive_auc_target_follows_iov() {
     let obs = vec![0.0, 24.0, 48.0, 72.0, 96.0];
     let pop = population(vec![subj("1", obs.clone(), vec![])]);
     let seed = 1;
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(seed),
-        ..Default::default()
-    };
+    let opts = AdaptiveSimulateOptions { seed: Some(seed), ..Default::default() };
     let m = &parsed.model;
     let res = simulate_adaptive_from_spec(m, &pop, &m.default_params, 1, &spec, &opts)
         .expect("auc_target on an IOV model runs and verifies");
 
-    // The BSV η, drawn first from the run seed (see
+    // The BSV η, from subject "1"'s η substream (see
     // `adaptive_iov_matches_predict_iov_with_reconstructed_kappa`).
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let z: f64 = rng.sample(rand_distr::Normal::new(0.0, 1.0).unwrap());
-    let eta = m.default_params.omega.chol[(0, 0)] * z;
+    let eta = reconstruct_eta_bsv(m, seed, "1")[0];
     let kappa = reconstructed_kappa(m, seed, obs.len());
     assert!(
         kappa.windows(2).all(|w| (w[1] - w[0]).abs() > 0.05),
@@ -3861,10 +3580,7 @@ fn adaptive_auc_target_integrates_a_reset_window() {
     let mut subject = subj("1", vec![24.0, 48.0], vec![]);
     subject.reset_times = vec![36.0];
     let pop = population(vec![subject]);
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(1),
-        ..Default::default()
-    };
+    let opts = AdaptiveSimulateOptions { seed: Some(1), ..Default::default() };
     let ke = 0.1_f64;
     let w0 = (100.0 / ke) * (1.0 - (-ke * 24.0).exp());
     let a24 = 100.0 * (-ke * 24.0).exp() + 100.0;
@@ -3983,11 +3699,8 @@ fn adaptive_rejects_non_ascending_or_duplicate_decision_times() {
     let model = parse_model_string(ODE_IOV).expect("parse IOV model");
     let pop = population(vec![subj("1", vec![0.0, 24.0, 48.0], vec![])]);
     let run = |dts: Vec<f64>| {
-        let opts = AdaptiveSimulateOptions {
-            seed: Some(1),
-            decision_times: dts,
-            ..Default::default()
-        };
+        let opts =
+            AdaptiveSimulateOptions { seed: Some(1), decision_times: dts, ..Default::default() };
         simulate_adaptive(&model, &pop, &model.default_params, 1, fixed_bolus, &opts)
     };
     // Out of order.
@@ -4003,10 +3716,7 @@ fn adaptive_rejects_non_ascending_or_duplicate_decision_times() {
         "error should cite the ordering: {err}"
     );
     // The ascending control still runs.
-    assert!(
-        run(vec![0.0, 24.0, 48.0]).is_ok(),
-        "ascending schedule runs"
-    );
+    assert!(run(vec![0.0, 24.0, 48.0]).is_ok(), "ascending schedule runs");
 }
 
 #[test]
@@ -4074,10 +3784,7 @@ fn from_spec_supports_time_dependent_pk() {
     // the per-event path.
     let obs = vec![6.0, 30.0, 54.0, 78.0, 90.0];
     let pop = population(vec![subj("1", obs, vec![])]);
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(1),
-        ..Default::default()
-    };
+    let opts = AdaptiveSimulateOptions { seed: Some(1), ..Default::default() };
 
     let tp = parse_full_model(TIME_MODEL).expect("TIME model parses");
     assert!(
@@ -4131,13 +3838,16 @@ fn from_spec_three_witnesses_equals_handwritten_closure() {
         with_assay_error: false,
         assay_cmt: None,
         at: at.clone(),
-        start_dose: 100.0,
+        start_dose: (100.0).into(),
         route: AdaptiveRoute::Bolus { cmt: 1 },
-        dose_bounds: (0.0, 1000.0),
+        dose_bounds: ((0.0).into(), (1000.0).into()),
         confirm: 1,
         levels: None,
         target_window: None,
         auc_target: None,
+        round_to: None,
+        dose_knowledge: Default::default(),
+        decision_covariates: Default::default(),
         rules: vec![AdaptiveRule {
             op: Comparison::Lt,
             threshold: 50.0,
@@ -4147,10 +3857,7 @@ fn from_spec_three_witnesses_equals_handwritten_closure() {
         intervals: None,
         start_interval: None,
     };
-    let spec_opts = AdaptiveSimulateOptions {
-        seed: Some(7),
-        ..Default::default()
-    };
+    let spec_opts = AdaptiveSimulateOptions { seed: Some(7), ..Default::default() };
     let from_spec =
         simulate_adaptive_from_spec(&model, &pop, &model.default_params, 1, &spec, &spec_opts)
             .expect("declarative run");
@@ -4175,10 +3882,7 @@ fn from_spec_three_witnesses_equals_handwritten_closure() {
     let programmatic = simulate_adaptive(&model, &pop, &model.default_params, 1, make, &prog_opts)
         .expect("programmatic run");
 
-    assert!(
-        !from_spec.ledger.is_empty(),
-        "the ladder must fire and dose"
-    );
+    assert!(!from_spec.ledger.is_empty(), "the ladder must fire and dose");
     // Identical *dosing* — every realized-dose field matches bit-for-bit. The
     // one field that legitimately differs is the audit-only `rule_fired`: the
     // declarative path now names the rung that fired, while a hand-written
@@ -4219,32 +3923,18 @@ fn from_spec_three_witnesses_equals_handwritten_closure() {
     // the programmatic ledger (arbitrary controller, no rules) records the
     // dose by its route.
     assert!(
-        from_spec
-            .ledger
-            .iter()
-            .all(|e| e.rule_fired == "signal < 50 : increase 25%"),
+        from_spec.ledger.iter().all(|e| e.rule_fired == "signal < 50 : increase 25%"),
         "declarative rule_fired names the rung that fired: {:?}",
-        from_spec
-            .ledger
-            .iter()
-            .map(|e| e.rule_fired.as_str())
-            .collect::<Vec<_>>()
+        from_spec.ledger.iter().map(|e| e.rule_fired.as_str()).collect::<Vec<_>>()
     );
     assert!(
         programmatic.ledger.iter().all(|e| e.rule_fired == "bolus"),
         "programmatic rule_fired records the route, not a rule"
     );
-    assert_eq!(
-        from_spec.decisions, programmatic.decisions,
-        "and the identical decision log"
-    );
+    assert_eq!(from_spec.decisions, programmatic.decisions, "and the identical decision log");
     let ip =
         |r: &AdaptiveSimulationResult| r.trajectories.iter().map(|t| t.ipred).collect::<Vec<_>>();
-    assert_eq!(
-        ip(&from_spec),
-        ip(&programmatic),
-        "and identical trajectories"
-    );
+    assert_eq!(ip(&from_spec), ip(&programmatic), "and identical trajectories");
 }
 
 #[test]
@@ -4259,10 +3949,7 @@ fn from_spec_closed_loop_converges_into_target_band() {
     // One observation after the last decision (336) so the schedule's last time
     // is the global max; the convergence assertions read the decision log.
     let pop = population(vec![subj("P", vec![342.0], vec![])]);
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(3),
-        ..Default::default()
-    };
+    let opts = AdaptiveSimulateOptions { seed: Some(3), ..Default::default() };
     let res = simulate_adaptive_from_spec(
         &parsed.model,
         &pop,
@@ -4278,11 +3965,7 @@ fn from_spec_closed_loop_converges_into_target_band() {
     assert_eq!(n, 15, "every-24h-from-0-to-336 ⇒ 15 decisions");
 
     // Started below the band ...
-    assert!(
-        signal_at(1) < 8.0,
-        "decision 1 trough {} should start below the band",
-        signal_at(1)
-    );
+    assert!(signal_at(1) < 8.0, "decision 1 trough {} should start below the band", signal_at(1));
     // ... and converged into it: the last three troughs sit inside [8, 13].
     for d in (n - 3)..n {
         let s = signal_at(d);
@@ -4309,10 +3992,7 @@ fn from_spec_observe_reads_the_time_builtin_at_the_decision() {
     let parsed = parse_full_model(SPEC_TIME_OBSERVE).expect("observe = TIME parses");
     let spec = parsed.adaptive_dosing.as_ref().expect("block present");
     let pop = population(vec![subj("P", vec![60.0], vec![])]);
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(3),
-        ..Default::default()
-    };
+    let opts = AdaptiveSimulateOptions { seed: Some(3), ..Default::default() };
     let res = simulate_adaptive_from_spec(
         &parsed.model,
         &pop,
@@ -4368,10 +4048,7 @@ fn from_spec_observe_t_alias_loses_to_a_declared_covariate() {
     s.covariates.insert("T".to_string(), 60.0);
     let mut pop = population(vec![s]);
     pop.covariate_names = vec!["T".to_string()];
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(3),
-        ..Default::default()
-    };
+    let opts = AdaptiveSimulateOptions { seed: Some(3), ..Default::default() };
     let res = simulate_adaptive_from_spec(
         &parsed.model,
         &pop,
@@ -4409,11 +4086,7 @@ fn from_spec_observe_t_alias_fold_warns_at_parse_time() {
     // The unambiguous `TIME` spelling stays quiet.
     let parsed_time = parse_full_model(SPEC_TIME_OBSERVE).expect("TIME parses");
     assert!(
-        !parsed_time
-            .model
-            .parse_warnings
-            .iter()
-            .any(|w| w.contains("model-time built-in")),
+        !parsed_time.model.parse_warnings.iter().any(|w| w.contains("model-time built-in")),
         "`TIME` must not warn, got {:?}",
         parsed_time.model.parse_warnings
     );
@@ -4423,16 +4096,13 @@ fn from_spec_observe_t_alias_fold_warns_at_parse_time() {
 fn from_spec_metrics_track_titration_and_window() {
     // End-to-end: the per-subject metrics row is populated from the same run's
     // ledger + decision log, keyed by (subject, draw, sim), and the
-    // `pct_time_in_window` metric reads the spec's `target_window`. Uses the
+    // `pct_readings_in_window` metric reads the spec's `target_window`. Uses the
     // converging titration with the band [8, 13] declared as the target.
     let parsed = parse_full_model(SPEC_TITRATE).expect("parse titrating block");
     let mut spec = parsed.adaptive_dosing.clone().expect("block present");
     spec.target_window = Some((8.0, 13.0));
     let pop = population(vec![subj("P", vec![342.0], vec![])]);
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(3),
-        ..Default::default()
-    };
+    let opts = AdaptiveSimulateOptions { seed: Some(3), ..Default::default() };
     let res = simulate_adaptive_from_spec(
         &parsed.model,
         &pop,
@@ -4461,14 +4131,15 @@ fn from_spec_metrics_track_titration_and_window() {
     assert_eq!(m.cumulative_dose, ledger_sum);
     assert!(m.signal_min.is_some() && m.signal_max.is_some() && m.signal_mean.is_some());
 
-    // pct_time_in_window re-derives from the decision log's observed troughs.
+    // pct_readings_in_window re-derives from the decision log's latent troughs (#946; this
+    // Ipred block's latent equals its value).
     let n = res.decisions.len();
     let in_band = res
         .decisions
         .iter()
-        .filter(|d| (8.0..=13.0).contains(&d.observed_signals[0].value))
+        .filter(|d| (8.0..=13.0).contains(&d.observed_signals[0].latent))
         .count();
-    assert_eq!(m.pct_time_in_window, Some(in_band as f64 / n as f64));
+    assert_eq!(m.pct_readings_in_window, Some(in_band as f64 / n as f64));
     // No `auc_target` on this spec ⇒ the window AUC is skipped and the
     // exposure metric stays unreported.
     assert_eq!(m.auc_target_attainment, None);
@@ -4486,10 +4157,7 @@ fn from_spec_reports_auc_target_attainment() {
     let parsed = parse_full_model(SPEC_TITRATE).expect("parse titrating block");
     let mut spec = parsed.adaptive_dosing.clone().expect("block present");
     let pop = population(vec![subj("P", vec![342.0], vec![])]);
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(3),
-        ..Default::default()
-    };
+    let opts = AdaptiveSimulateOptions { seed: Some(3), ..Default::default() };
     let run = |spec: &crate::sim::adaptive::AdaptiveDosingSpec| {
         simulate_adaptive_from_spec(
             &parsed.model,
@@ -4558,10 +4226,7 @@ fn auc_attainment_is_scored_over_realized_windows_after_discontinuation() {
     spec.auc_target = Some((1.0, f64::INFINITY));
 
     let pop = population(vec![subj("P", vec![342.0], vec![])]);
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(1),
-        ..Default::default()
-    };
+    let opts = AdaptiveSimulateOptions { seed: Some(1), ..Default::default() };
     let res = simulate_adaptive_from_spec(
         &parsed.model,
         &pop,
@@ -4583,11 +4248,7 @@ fn auc_attainment_is_scored_over_realized_windows_after_discontinuation() {
     // the invariant that makes realized-window scoring lose no dosed window — a
     // declarative `Stop` never carries a final dose, so there is no dose issued
     // *at* the stop whose (dropped) post-stop window would have mattered.
-    assert_eq!(
-        res.ledger.len(),
-        1,
-        "one realized dose; the Stop dosed nothing"
-    );
+    assert_eq!(res.ledger.len(), 1, "one realized dose; the Stop dosed nothing");
 
     // Scored over the ONE realized window [0, 24] ⇒ 1.0. (Old planned-horizon
     // behavior: ~3 of 14 scheduled windows in band ⇒ ~0.214, so this fails on it.)
@@ -4599,14 +4260,11 @@ fn from_spec_metrics_degenerate_run_has_no_changes() {
     // The metrics half of the degenerate oracle: a block that never titrates
     // re-issues a fixed 100 mg at each of the 3 decisions, so the metrics show no
     // dose changes, no holds, no discontinuation, and — with no `target_window`
-    // declared — `pct_time_in_window` is unreported.
+    // declared — `pct_readings_in_window` is unreported.
     let parsed = parse_full_model(SPEC_DEGENERATE).expect("parse model + block");
     let spec = parsed.adaptive_dosing.as_ref().expect("block present");
     let pop = population(vec![subj("1", vec![6.0, 30.0, 54.0], vec![])]);
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(1),
-        ..Default::default()
-    };
+    let opts = AdaptiveSimulateOptions { seed: Some(1), ..Default::default() };
     let res = simulate_adaptive_from_spec(
         &parsed.model,
         &pop,
@@ -4625,7 +4283,7 @@ fn from_spec_metrics_degenerate_run_has_no_changes() {
     assert_eq!(m.n_holds, 0);
     assert!(!m.discontinued);
     assert_eq!(m.cumulative_dose, 300.0);
-    assert_eq!(m.pct_time_in_window, None, "no target_window in the block");
+    assert_eq!(m.pct_readings_in_window, None, "no target_window in the block");
 }
 
 #[test]
@@ -4635,16 +4293,10 @@ fn from_spec_rejects_decision_times_in_opts() {
     let model = parse_model_string(ODE_NO_IIV).expect("parse");
     let spec = simple_titration_spec();
     let pop = population(vec![subj("1", vec![6.0], vec![])]);
-    let opts = AdaptiveSimulateOptions {
-        decision_times: vec![0.0, 24.0],
-        ..Default::default()
-    };
+    let opts = AdaptiveSimulateOptions { decision_times: vec![0.0, 24.0], ..Default::default() };
     let err = simulate_adaptive_from_spec(&model, &pop, &model.default_params, 1, &spec, &opts)
         .unwrap_err();
-    assert!(
-        err.to_string().contains("opts.decision_times"),
-        "got: {err}"
-    );
+    assert!(err.to_string().contains("opts.decision_times"), "got: {err}");
 }
 
 #[test]
@@ -4716,13 +4368,16 @@ fn from_spec_dv_collapses_to_ipred_as_sigma_to_zero() {
         with_assay_error: false,
         assay_cmt: None,
         at: at.clone(),
-        start_dose: 100.0,
+        start_dose: (100.0).into(),
         route: AdaptiveRoute::Bolus { cmt: 1 },
-        dose_bounds: (0.0, 1000.0),
+        dose_bounds: ((0.0).into(), (1000.0).into()),
         confirm: 1,
         levels: None,
         target_window: None,
         auc_target: None,
+        round_to: None,
+        dose_knowledge: Default::default(),
+        decision_covariates: Default::default(),
         rules: vec![AdaptiveRule {
             op: Comparison::Lt,
             threshold: 50.0,
@@ -4749,20 +4404,14 @@ fn from_spec_dv_collapses_to_ipred_as_sigma_to_zero() {
         *s = 1e-12;
     }
 
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(5),
-        ..Default::default()
-    };
+    let opts = AdaptiveSimulateOptions { seed: Some(5), ..Default::default() };
     let ipred = simulate_adaptive_from_spec(&model, &pop, &params, 1, &ipred_spec, &opts)
         .expect("ipred run");
     let dv =
         simulate_adaptive_from_spec(&model, &pop, &params, 1, &dv_spec, &opts).expect("dv run");
 
     let schedule = |r: &AdaptiveSimulationResult| {
-        r.ledger
-            .iter()
-            .map(|e| (e.time, e.amt, e.cmt))
-            .collect::<Vec<_>>()
+        r.ledger.iter().map(|e| (e.time, e.amt, e.cmt)).collect::<Vec<_>>()
     };
     assert!(!dv.ledger.is_empty(), "the ladder fired");
     assert_eq!(
@@ -4779,23 +4428,15 @@ fn from_spec_is_deterministic_under_a_fixed_seed() {
     // subjects and replicates.
     let model = parse_model_string(ODE_IIV).expect("parse");
     let spec = simple_titration_spec();
-    let pop = population(vec![
-        subj("A", vec![6.0, 30.0], vec![]),
-        subj("B", vec![6.0, 30.0], vec![]),
-    ]);
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(42),
-        ..Default::default()
-    };
+    let pop =
+        population(vec![subj("A", vec![6.0, 30.0], vec![]), subj("B", vec![6.0, 30.0], vec![])]);
+    let opts = AdaptiveSimulateOptions { seed: Some(42), ..Default::default() };
     let r1 = simulate_adaptive_from_spec(&model, &pop, &model.default_params, 2, &spec, &opts)
         .expect("run 1");
     let r2 = simulate_adaptive_from_spec(&model, &pop, &model.default_params, 2, &spec, &opts)
         .expect("run 2");
     assert_eq!(r1.ledger, r2.ledger, "same seed ⇒ identical ledger");
-    assert_eq!(
-        r1.decisions, r2.decisions,
-        "same seed ⇒ identical decisions"
-    );
+    assert_eq!(r1.decisions, r2.decisions, "same seed ⇒ identical decisions");
 }
 
 #[test]
@@ -4808,21 +4449,13 @@ fn from_spec_runs_the_shipped_tdm_example() {
     use std::path::Path;
     let parsed = parse_full_model_file(Path::new("examples/adaptive_tdm_titration.ferx"))
         .expect("the shipped TDM example must parse");
-    let spec = parsed
-        .adaptive_dosing
-        .as_ref()
-        .expect("example declares an [adaptive_dosing] block");
+    let spec =
+        parsed.adaptive_dosing.as_ref().expect("example declares an [adaptive_dosing] block");
     // Dose-free subjects; a trough is sampled just before each q12h decision,
     // with a final observation past the last infusion's end.
     let obs = vec![11.9, 23.9, 35.9, 47.9, 59.9, 71.9, 83.9, 95.9, 108.0];
-    let pop = population(vec![
-        subj("p1", obs.clone(), vec![]),
-        subj("p2", obs.clone(), vec![]),
-    ]);
-    let opts = AdaptiveSimulateOptions {
-        seed: Some(2024),
-        ..Default::default()
-    };
+    let pop = population(vec![subj("p1", obs.clone(), vec![]), subj("p2", obs.clone(), vec![])]);
+    let opts = AdaptiveSimulateOptions { seed: Some(2024), ..Default::default() };
     let res = simulate_adaptive_from_spec(
         &parsed.model,
         &pop,
@@ -4843,27 +4476,7 @@ fn from_spec_runs_the_shipped_tdm_example() {
 
 /// `[fit_options] ode_max_steps` starved to a handful of steps, so the driver's segments give
 /// up and freeze-pad their tails. Same structural model as `ODE_NO_IIV`.
-const ODE_STARVED_BUDGET: &str = r#"
-[parameters]
-  theta TVCL(5.0, 0.1, 50.0)
-  theta TVV(50.0, 1.0, 500.0)
-  omega ETA_CL ~ 0.09
-  sigma PROP ~ 0.04
-[individual_parameters]
-  CL = TVCL
-  V  = TVV
-[structural_model]
-  ode(states=[central])
-[odes]
-  d/dt(central) = -(CL / V) * central
-[scaling]
-  y = central
-[error_model]
-  DV ~ proportional(PROP)
-[fit_options]
-  ode_method = rk45
-  ode_max_steps = 2
-"#;
+const ODE_STARVED_BUDGET: &str = crate::test_models::ODE_4;
 
 /// `simulate_adaptive` opens a `SolverStatsScope`, so its runs carry the ODE-solver
 /// diagnostics (#1304 item 2) and the model/data bundle (#1280).
@@ -4896,19 +4509,10 @@ fn simulate_adaptive_carries_the_solver_diagnostics_of_its_own_run() {
     };
 
     let starved = parse_model_string(ODE_STARVED_BUDGET).expect("parse starved-budget model");
-    let res = simulate_adaptive(
-        &starved,
-        &pop,
-        &starved.default_params,
-        1,
-        fixed_bolus,
-        &opts,
-    )
-    .expect("adaptive sim runs");
+    let res = simulate_adaptive(&starved, &pop, &starved.default_params, 1, fixed_bolus, &opts)
+        .expect("adaptive sim runs");
     assert!(
-        res.warnings
-            .iter()
-            .any(|w| w.contains("W_ODE_SOLVER_DIAGNOSTICS")),
+        res.warnings.iter().any(|w| w.contains("W_ODE_SOLVER_DIAGNOSTICS")),
         "a starved adaptive run must name its solver trouble: {:?}",
         res.warnings
     );
@@ -4926,10 +4530,7 @@ fn simulate_adaptive_carries_the_solver_diagnostics_of_its_own_run() {
     // is spelled out rather than dropped, so this stays a straddle instead of quietly widening
     // into "anything goes".
     assert!(
-        !clean
-            .warnings
-            .iter()
-            .any(|w| w.contains("W_ODE_SOLVER_DIAGNOSTICS")),
+        !clean.warnings.iter().any(|w| w.contains("W_ODE_SOLVER_DIAGNOSTICS")),
         "and a clean one must carry no solver diagnostic: {:?}",
         clean.warnings
     );
@@ -4949,11 +4550,7 @@ fn simulate_adaptive_carries_the_solver_diagnostics_of_its_own_run() {
          warning; a second entry means something else started firing: {:?}",
         clean.warnings
     );
-    assert!(
-        others[0].contains("not referenced in any model expression"),
-        "{:?}",
-        clean.warnings
-    );
+    assert!(others[0].contains("not referenced in any model expression"), "{:?}", clean.warnings);
 }
 
 // ===================== #1151: a model-time-reading [odes] RHS =====================
@@ -5093,11 +4690,7 @@ fn tad_closed_form(doses: &[f64], obs: &[f64]) -> Vec<f64> {
 /// `predict()`. The frozen-replay verifier runs too (default `verify: true`), so its `Ok` is
 /// part of every caller's assertion.
 fn tad_oracle_cell(
-    src: &str,
-    decisions: &[f64],
-    dose_idx: Vec<usize>,
-    obs: &[f64],
-    base: Vec<DoseEvent>,
+    src: &str, decisions: &[f64], dose_idx: Vec<usize>, obs: &[f64], base: Vec<DoseEvent>,
 ) -> (Vec<f64>, Vec<f64>) {
     let model = parse_model_string(src).expect("parse model-time-reading ODE model");
     let pop = population(vec![subj("1", obs.to_vec(), base.clone())]);
@@ -5124,21 +4717,14 @@ fn tad_oracle_cell(
     let static_pop = population(vec![subj("1", obs.to_vec(), static_doses)]);
     let preds = predict(&model, &static_pop, &model.default_params).unwrap();
 
-    (
-        res.trajectories.iter().map(|t| t.ipred).collect(),
-        preds.iter().map(|p| p.pred).collect(),
-    )
+    (res.trajectories.iter().map(|t| t.ipred).collect(), preds.iter().map(|p| p.pred).collect())
 }
 
 /// The `Err` from a `simulate_adaptive` run that must be refused (#1151). `verify: false`, so
 /// the error can only come from the driver's own guard — with the verifier on, a `NaN`
 /// trajectory would be caught by the replay instead and the message would be the verifier's.
 fn tad_refusal_error(
-    src: &str,
-    decisions: &[f64],
-    dose_idx: Vec<usize>,
-    obs: &[f64],
-    base: Vec<DoseEvent>,
+    src: &str, decisions: &[f64], dose_idx: Vec<usize>, obs: &[f64], base: Vec<DoseEvent>,
 ) -> String {
     tad_refusal(src, decisions, dose_idx, obs, base)
         .expect("an unanchored dose clock must be refused, not returned as NaN")
@@ -5147,11 +4733,7 @@ fn tad_refusal_error(
 /// [`tad_refusal_error`] without the expectation: `Some(message)` when the run is refused,
 /// `None` when it returns — for a cell whose failure message must say which mechanism missed.
 fn tad_refusal(
-    src: &str,
-    decisions: &[f64],
-    dose_idx: Vec<usize>,
-    obs: &[f64],
-    base: Vec<DoseEvent>,
+    src: &str, decisions: &[f64], dose_idx: Vec<usize>, obs: &[f64], base: Vec<DoseEvent>,
 ) -> Option<String> {
     let model = parse_model_string(src).expect("parse model-time-reading ODE model");
     let pop = population(vec![subj("1", obs.to_vec(), base)]);
@@ -5192,11 +4774,7 @@ fn worst_rel(got: &[f64], want: &[f64], what: &str) -> f64 {
     for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
         assert!(g.is_finite(), "{what}: got[{i}] = {g} is not finite");
         assert!(w.is_finite(), "{what}: want[{i}] = {w} is not finite");
-        let rel = if w == 0.0 {
-            g.abs()
-        } else {
-            (g - w).abs() / w.abs()
-        };
+        let rel = if w == 0.0 { g.abs() } else { (g - w).abs() / w.abs() };
         worst = worst.max(rel);
     }
     worst
@@ -5435,10 +5013,7 @@ fn adaptive_tad_rhs_refuses_the_window_before_the_first_dose() {
     );
     // #936: the window opens at the subject's first record (t=6), not at t=0 — nothing is
     // integrated before the origin.
-    assert!(
-        err.contains("(6, 12]"),
-        "must name the refused window: {err}"
-    );
+    assert!(err.contains("(6, 12]"), "must name the refused window: {err}");
     // Sentence 2 — which read is affected.
     assert!(
         err.contains("The observation at t=9 is read off that segment"),
@@ -5456,10 +5031,7 @@ fn adaptive_tad_rhs_refuses_the_window_before_the_first_dose() {
         "must say the anchoring dose is undecided, and may never be decided: {err}"
     );
     // Sentence 4 — the fixes, and the case neither fix covers.
-    assert!(
-        err.contains("pre-scheduled base regimen"),
-        "must offer the base-regimen fix: {err}"
-    );
+    assert!(err.contains("pre-scheduled base regimen"), "must offer the base-regimen fix: {err}");
     assert!(
         err.contains("dose at a decision at or before the subject's first record"),
         "must offer the earlier-decision fix: {err}"
@@ -5488,11 +5060,7 @@ fn adaptive_tad_rhs_refuses_the_window_before_the_first_dose() {
         &[6.0, 9.0, 20.0, 40.0],
         vec![],
     );
-    let vs_static = worst_rel(
-        &fixed,
-        &fixed_static,
-        "advice applied: adaptive vs predict()",
-    );
+    let vs_static = worst_rel(&fixed, &fixed_static, "advice applied: adaptive vs predict()");
     assert!(
         vs_static <= 1e-12,
         "with the advice applied the run must match predict(): worst rel {vs_static:e}"
@@ -5516,13 +5084,7 @@ fn adaptive_tad_rhs_refusal_tracks_the_first_dose_not_the_first_decision() {
     // segments are a prefix of the integrated walk (a dose is only ever appended), so the
     // first refused segment always starts at the origin; this test pins the `t_end` side,
     // which is the half that can differ.
-    let err = tad_refusal_error(
-        ODE_TAD_NO_IIV,
-        &[0.0, 24.0],
-        vec![1],
-        &[10.0, 15.0, 30.0],
-        vec![],
-    );
+    let err = tad_refusal_error(ODE_TAD_NO_IIV, &[0.0, 24.0], vec![1], &[10.0, 15.0, 30.0], vec![]);
 
     assert!(err.contains("`TAD`"), "must name the slot: {err}");
     assert!(
@@ -5577,23 +5139,11 @@ fn adaptive_tafd_rhs_refuses_the_window_before_the_first_dose() {
     //
     // Mutation that reddens it: key the guard on `TAD` alone. `ODE_TAFD`'s RHS never reads
     // `TAD`, so the run returns `Ok` with `[NaN, NaN, NaN]` (measured).
-    let err = tad_refusal_error(
-        ODE_TAFD,
-        &[12.0, 36.0],
-        vec![0, 1],
-        &[6.0, 20.0, 40.0],
-        vec![],
-    );
+    let err = tad_refusal_error(ODE_TAFD, &[12.0, 36.0], vec![0, 1], &[6.0, 20.0, 40.0], vec![]);
 
     assert!(err.contains("`TAFD`"), "must name TAFD: {err}");
-    assert!(
-        !err.contains("`TAD`"),
-        "TAD is anchored here — it is not the unanchored slot: {err}"
-    );
-    assert!(
-        err.contains("(6, 12]"),
-        "must name the refused window: {err}"
-    );
+    assert!(!err.contains("`TAD`"), "TAD is anchored here — it is not the unanchored slot: {err}");
+    assert!(err.contains("(6, 12]"), "must name the refused window: {err}");
 }
 
 #[test]
@@ -5608,13 +5158,8 @@ fn adaptive_time_reading_rhs_is_not_refused_before_the_first_dose() {
     // its derivative, and without the model-time key it has no candidate slot at all. (Before
     // the #1534 review moved the guard after the solve, the `pk_reads_model_time()` mutation
     // alone killed this test, which is how the per-spelling split was pinned.)
-    let (adaptive, static_pred) = tad_oracle_cell(
-        ODE_TIME_NO_IIV,
-        &[12.0, 36.0],
-        vec![0, 1],
-        &[6.0, 20.0, 40.0],
-        vec![],
-    );
+    let (adaptive, static_pred) =
+        tad_oracle_cell(ODE_TIME_NO_IIV, &[12.0, 36.0], vec![0, 1], &[6.0, 20.0, 40.0], vec![]);
 
     // Default solver tolerances on this fixture (the point is the absence of a refusal, not a
     // sharp oracle), so the bound is the two engines' measured noise floor: worst rel 5.2e-7.
@@ -5643,13 +5188,8 @@ fn adaptive_autonomous_rhs_is_not_refused_before_the_first_dose() {
     // dependence test the spelling checks still find no candidate slot. That redundancy is
     // deliberate — it is the "belt" a future narrowing of either half would land on — but it
     // means this test's guarantee is "a working run keeps working", not a single-mutation kill.
-    let (adaptive, static_pred) = tad_oracle_cell(
-        ODE_NO_IIV,
-        &[12.0, 36.0],
-        vec![0, 1],
-        &[6.0, 20.0, 40.0],
-        vec![],
-    );
+    let (adaptive, static_pred) =
+        tad_oracle_cell(ODE_NO_IIV, &[12.0, 36.0], vec![0, 1], &[6.0, 20.0, 40.0], vec![]);
 
     // Measured worst rel: 0e0 — the two engines are BIT-identical here, so the bound is bit
     // equality rather than a band whose every order would be decoration (#1534 review,
@@ -5755,13 +5295,8 @@ fn adaptive_tad_in_an_untaken_branch_is_not_refused() {
     // anchor moves this window's derivative and the trajectory is finite and verifier-clean.
     let decisions = [12.0, 36.0];
     let obs = [6.0, 20.0, 40.0];
-    let (adaptive, static_pred) = tad_oracle_cell(
-        ODE_TAD_IN_UNTAKEN_BRANCH,
-        &decisions,
-        vec![0, 1],
-        &obs,
-        vec![],
-    );
+    let (adaptive, static_pred) =
+        tad_oracle_cell(ODE_TAD_IN_UNTAKEN_BRANCH, &decisions, vec![0, 1], &obs, vec![]);
 
     assert_eq!(
         adaptive[0], 0.0,
@@ -5908,13 +5443,7 @@ fn adaptive_tad_rhs_refuses_when_the_controller_never_doses() {
     // wording holds on the cell that falsifies the unconditional version.
     //
     // Mutation that reddens it: restore either unconditional sentence.
-    let err = tad_refusal_error(
-        ODE_TAD_NO_IIV,
-        &[12.0, 36.0],
-        vec![],
-        &[6.0, 20.0, 40.0],
-        vec![],
-    );
+    let err = tad_refusal_error(ODE_TAD_NO_IIV, &[12.0, 36.0], vec![], &[6.0, 20.0, 40.0], vec![]);
 
     assert!(err.contains("`TAD`"), "must name the slot: {err}");
     assert!(
@@ -5935,10 +5464,7 @@ fn adaptive_tad_rhs_refuses_when_the_controller_never_doses() {
     let static_pop = population(vec![subj("1", vec![6.0, 20.0, 40.0], vec![])]);
     let preds = predict(&model, &static_pop, &model.default_params).unwrap();
     let static_pred: Vec<f64> = preds.iter().map(|p| p.pred).collect();
-    assert_eq!(
-        static_pred[0], 0.0,
-        "the t=0 read is the empty compartment: {static_pred:?}"
-    );
+    assert_eq!(static_pred[0], 0.0, "the t=0 read is the empty compartment: {static_pred:?}");
     assert!(
         static_pred[1..].iter().all(|v| v.is_nan()),
         "predict() has no anchor on a dose-free record either, so the message must not claim \
@@ -6121,18 +5647,8 @@ fn adaptive_unrelated_divergence_is_not_blamed_on_the_dose_clock() {
     // (past `X`'s pole at t=2) because its state is non-finite — under both verifier settings,
     // and by naming the state, never the dose clock.
     for (schedule, decisions, dose_idx, refused_at) in [
-        (
-            "doses at 12 and 36",
-            vec![12.0, 36.0],
-            vec![0, 1],
-            "decision 0 at t=12",
-        ),
-        (
-            "a first decision, a dose, at 18",
-            vec![18.0],
-            vec![0],
-            "decision 0 at t=18",
-        ),
+        ("doses at 12 and 36", vec![12.0, 36.0], vec![0, 1], "decision 0 at t=12"),
+        ("a first decision, a dose, at 18", vec![18.0], vec![0], "decision 0 at t=18"),
     ] {
         for verify in [false, true] {
             let opts = AdaptiveSimulateOptions {
@@ -6271,24 +5787,14 @@ fn adaptive_run_with_a_diverged_state_serves_nan_and_does_not_verify() {
     assert_eq!(d.len(), 3);
 
     // Before the dose both are an empty compartment, integrated, and bit-identical.
-    assert_eq!(
-        d[0].to_bits(),
-        c[0].to_bits(),
-        "pre-dose row: {d:?} vs {c:?}"
-    );
+    assert_eq!(d[0].to_bits(), c[0].to_bits(), "pre-dose row: {d:?} vs {c:?}");
     assert!(d[0].is_finite());
     // The control is the closed form (η on CL has variance 1e-10, so ≤ ~3e-5 relative).
     for (i, t) in [(1, 20.0), (2, 40.0)] {
         let want = 100.0 * (-0.1f64 * (t - 1.0)).exp();
-        assert!(
-            c[i].is_finite() && (c[i] - want).abs() <= 1e-3 * want,
-            "control {c:?}"
-        );
+        assert!(c[i].is_finite() && (c[i] - want).abs() <= 1e-3 * want, "control {c:?}");
         // The diverged run serves nothing it did not integrate.
-        assert!(
-            d[i].is_nan(),
-            "t={t} must be NaN, not a frozen value: {d:?}"
-        );
+        assert!(d[i].is_nan(), "t={t} must be NaN, not a frozen value: {d:?}");
     }
 
     // The warning names the cause and gives no solver advice for it.
@@ -6297,17 +5803,11 @@ fn adaptive_run_with_a_diverged_state_serves_nan_and_does_not_verify() {
         .iter()
         .find(|w| w.contains("W_ODE_SOLVER_DIAGNOSTICS"))
         .unwrap_or_else(|| panic!("a solver warning: {:?}", diverged.warnings));
-    assert!(
-        solver_msg.contains("had a state become non-finite"),
-        "{solver_msg}"
-    );
+    assert!(solver_msg.contains("had a state become non-finite"), "{solver_msg}");
     assert!(solver_msg.contains("simulate_adaptive"), "{solver_msg}");
     assert!(!solver_msg.contains("rodas5p"), "{solver_msg}");
     assert!(
-        !control
-            .warnings
-            .iter()
-            .any(|w| w.contains("W_ODE_SOLVER_DIAGNOSTICS")),
+        !control.warnings.iter().any(|w| w.contains("W_ODE_SOLVER_DIAGNOSTICS")),
         "{:?}",
         control.warnings
     );
@@ -6319,8 +5819,7 @@ fn adaptive_run_with_a_diverged_state_serves_nan_and_does_not_verify() {
         Err(e) => e,
     };
     assert!(
-        e.to_string()
-            .contains("frozen-schedule replay verification failed")
+        e.to_string().contains("frozen-schedule replay verification failed")
             && e.to_string().contains("cannot confirm it"),
         "{e}"
     );
@@ -6373,14 +5872,8 @@ fn adaptive_run_with_nan_rows_from_the_rhs_does_not_verify() {
     };
 
     for verify in [false, true] {
-        match simulate_adaptive(
-            &model,
-            &pop,
-            &model.default_params,
-            1,
-            fixed_bolus,
-            &opts(verify),
-        ) {
+        match simulate_adaptive(&model, &pop, &model.default_params, 1, fixed_bolus, &opts(verify))
+        {
             Ok(r) => panic!(
                 "a decision on a NaN state must be refused (verify={verify}, #1578); rows {:?}",
                 r.trajectories.iter().map(|s| s.ipred).collect::<Vec<_>>()
@@ -6431,10 +5924,9 @@ fn adaptive_tad_consumed_by_a_comparison_is_refused() {
     }
 
     let pop = population(vec![subj("1", obs.clone(), vec![])]);
-    for (shape, src) in [
-        ("if (TAD < 5)", ODE_TAD_IN_A_COMPARISON),
-        ("min(TAD, 24)", ODE_TAD_IN_A_MIN),
-    ] {
+    for (shape, src) in
+        [("if (TAD < 5)", ODE_TAD_IN_A_COMPARISON), ("min(TAD, 24)", ODE_TAD_IN_A_MIN)]
+    {
         let model = parse_model_string(src).expect("parse comparison-TAD model");
         for verify in [false, true] {
             let opts = AdaptiveSimulateOptions {
@@ -6485,22 +5977,13 @@ fn adaptive_tad_consumed_by_a_comparison_is_refused() {
 
     // The advice is true for this class too: a controller dose at the subject's first record
     // (t=0) leaves no unanchored window, and the run is valid and equal to `predict()`.
-    let (fixed, fixed_static) = tad_oracle_cell(
-        ODE_TAD_IN_A_COMPARISON,
-        &[0.0, 12.0, 36.0],
-        vec![0, 1, 2],
-        &obs,
-        vec![],
-    );
+    let (fixed, fixed_static) =
+        tad_oracle_cell(ODE_TAD_IN_A_COMPARISON, &[0.0, 12.0, 36.0], vec![0, 1, 2], &obs, vec![]);
     // Measured worst rel 5.1e-12, at t=20: the RHS switches arm at `TAD` = 5 (t = 5 and 17),
     // which neither engine breaks on, so the gap is their two step sequences' error across it
     // at `ode_reltol = 1e-12` — as in the untaken-branch cell at default tolerances. The bound
     // carries 20× headroom, against the factor-3.3 gap the unanchored run had at t=6.
-    let vs_static = worst_rel(
-        &fixed,
-        &fixed_static,
-        "advice applied: adaptive vs predict()",
-    );
+    let vs_static = worst_rel(&fixed, &fixed_static, "advice applied: adaptive vs predict()");
     assert!(
         vs_static <= 1e-10,
         "with the advice applied the run must match predict(): worst rel {vs_static:e} \
@@ -6581,34 +6064,18 @@ fn adaptive_tad_rhs_refuses_over_a_pre_dose_window_longer_than_the_clock_survive
     // #936: the record at t=0 is what makes `(0, L]` a real pre-dose window. Without it the
     // subject's first event is the dose at L itself, the run's origin, and nothing is
     // integrated before it — the run is then valid, not refused.
-    let err = tad_refusal_error(
-        ODE_EXP_TAD,
-        &[800.0, 812.0],
-        vec![0, 1],
-        &[0.0, 806.0, 820.0],
-        vec![],
-    );
+    let err =
+        tad_refusal_error(ODE_EXP_TAD, &[800.0, 812.0], vec![0, 1], &[0.0, 806.0, 820.0], vec![]);
     assert!(err.contains("`TAD`"), "must name the slot: {err}");
-    assert!(
-        err.contains("(0, 800]"),
-        "must name the refused window: {err}"
-    );
+    assert!(err.contains("(0, 800]"), "must name the refused window: {err}");
 
     // The 600 h control. Under the counterfactual it was the other side of a straddle — the
     // `t_start` stand-in alone repaired it, since `exp(600)` is finite — so the window length
     // moved the cell across that check's boundary. The dependence test has no such boundary,
     // and refuses both.
-    let control = tad_refusal_error(
-        ODE_EXP_TAD,
-        &[600.0, 612.0],
-        vec![0, 1],
-        &[0.0, 606.0, 620.0],
-        vec![],
-    );
-    assert!(
-        control.contains("(0, 600]"),
-        "the shorter window must be refused too: {control}"
-    );
+    let control =
+        tad_refusal_error(ODE_EXP_TAD, &[600.0, 612.0], vec![0, 1], &[0.0, 606.0, 620.0], vec![]);
+    assert!(control.contains("(0, 600]"), "the shorter window must be refused too: {control}");
 }
 
 #[test]
@@ -6635,10 +6102,7 @@ fn adaptive_tad_rhs_refuses_when_the_clock_is_one_of_two_causes() {
         vec![],
     );
     assert!(err.contains("`TAD`"), "must name the slot: {err}");
-    assert!(
-        err.contains("(0, 12]"),
-        "must name the refused window: {err}"
-    );
+    assert!(err.contains("(0, 12]"), "must name the refused window: {err}");
     assert!(
         err.contains("The observation at t=6 is read off that segment"),
         "must name the read in the window: {err}"
@@ -6697,10 +6161,7 @@ fn adaptive_tad_rhs_refuses_a_long_window_whose_clock_term_survives_only_forward
         vec![],
     );
     assert!(err.contains("`TAD`"), "must name the slot: {err}");
-    assert!(
-        err.contains("(0, 800]"),
-        "must name the refused window: {err}"
-    );
+    assert!(err.contains("(0, 800]"), "must name the refused window: {err}");
 }
 
 // ============ #1535: the dependence test's probe — the anchor and the grid ============
@@ -6824,11 +6285,7 @@ fn adaptive_tad_dependence_is_judged_at_a_first_dose_on_the_window_end() {
     let (adaptive, static_pred) =
         tad_oracle_cell(ODE_TAD_CLAMPED_BELOW, &decisions, vec![0, 1], &obs, vec![]);
     // Measured worst rel 4.3e-16.
-    let vs_static = worst_rel(
-        &adaptive,
-        &static_pred,
-        "`max(TAD, 0)`: adaptive vs predict()",
-    );
+    let vs_static = worst_rel(&adaptive, &static_pred, "`max(TAD, 0)`: adaptive vs predict()");
     assert!(
         vs_static <= 1e-12,
         "`max(TAD, 0)` takes its unanchored arm on every TAD a schedule can give the window, so \
@@ -6853,19 +6310,13 @@ fn adaptive_tad_dependence_is_probed_inside_the_window_not_only_at_its_ends() {
     // add a `t_start` anchor back (the control is refused).
     let decisions = [12.0, 36.0];
     let obs = [0.0, 6.0, 20.0, 40.0];
-    let err = tad_refusal(
-        ODE_TAD_IN_AN_INTERIOR_WINDOW,
-        &decisions,
-        vec![0, 1],
-        &obs,
-        vec![],
-    )
-    .unwrap_or_else(|| {
-        panic!(
+    let err = tad_refusal(ODE_TAD_IN_AN_INTERIOR_WINDOW, &decisions, vec![0, 1], &obs, vec![])
+        .unwrap_or_else(|| {
+            panic!(
             "`TAD` in (-8, -6) is seen only at the grid's interior points: probing the window's \
              ends alone lets it run unrefused"
         )
-    });
+        });
     assert!(
         err.contains("`TAD`") && err.contains("(0, 12]"),
         "must name the slot and the window: {err}"
@@ -6881,11 +6332,7 @@ fn adaptive_tad_dependence_is_probed_inside_the_window_not_only_at_its_ends() {
         "the control moves the window to the positive side"
     );
     let (adaptive, static_pred) = tad_oracle_cell(&positive, &decisions, vec![0, 1], &obs, vec![]);
-    let vs_static = worst_rel(
-        &adaptive,
-        &static_pred,
-        "`TAD` in (2, 4): adaptive vs predict()",
-    );
+    let vs_static = worst_rel(&adaptive, &static_pred, "`TAD` in (2, 4): adaptive vs predict()");
     assert!(
         vs_static <= 1e-8,
         "no schedule gives the pre-dose window a positive clock, so `TAD` in (2, 4) must run and \
@@ -6905,10 +6352,7 @@ fn adaptive_tad_dependence_is_probed_inside_the_window_not_only_at_its_ends() {
 /// in `[-12, 0]` on `(0, 12]` and never saw it.
 fn ode_tad_below_minus_20() -> String {
     let src = ODE_TAD_IN_A_COMPARISON.replacen("if (TAD < 5.0)", "if (TAD < -20.0)", 1);
-    assert_ne!(
-        src, ODE_TAD_IN_A_COMPARISON,
-        "the fixture moves the threshold"
-    );
+    assert_ne!(src, ODE_TAD_IN_A_COMPARISON, "the fixture moves the threshold");
     src
 }
 
@@ -6964,9 +6408,7 @@ fn adaptive_finite_pre_dose_window_is_judged_at_the_first_realized_dose() {
                 "{clock}, {leg}: must name the slot and the first window: {err}"
             );
             assert!(
-                err.contains(&format!(
-                    "anchored at the first dose this run gave, at {dose_time}"
-                )),
+                err.contains(&format!("anchored at the first dose this run gave, at {dose_time}")),
                 "{clock}, {leg}: must name the dose that anchors it: {err}"
             );
             assert!(
@@ -6996,10 +6438,7 @@ fn adaptive_finite_pre_dose_window_is_judged_at_the_first_realized_dose() {
     )
     .expect_err("verify: true must refuse too")
     .to_string();
-    assert!(
-        err.contains("(0, 12]") && err.contains("at t=36"),
-        "verify: true: {err}"
-    );
+    assert!(err.contains("(0, 12]") && err.contains("at t=36"), "verify: true: {err}");
     assert!(
         !err.contains("frozen-schedule replay verification failed"),
         "the driver refuses before the verifier runs: {err}"
@@ -7048,11 +6487,7 @@ fn adaptive_finite_pre_dose_window_is_judged_on_its_trajectory() {
     let gate40 = ode_state_and_time_gate("40.0");
     let gate20 = ode_state_and_time_gate("20.0");
     for src in [&issue_f2, &gate40, &gate20] {
-        assert_ne!(
-            src.as_str(),
-            ODE_INIT50_AUTONOMOUS,
-            "the fixture adds the gate"
-        );
+        assert_ne!(src.as_str(), ODE_INIT50_AUTONOMOUS, "the fixture adds the gate");
     }
     assert_eq!(
         gate40.replacen("central > 40.0", "central > 20.0", 1),
@@ -7064,10 +6499,7 @@ fn adaptive_finite_pre_dose_window_is_judged_on_its_trajectory() {
     // dose at 12 `central` is above 40 again and its `TAD` arm runs anchored, switching off at
     // `central = 40`, which neither engine breaks on — so its bound carries 40× headroom;
     // threshold 40, 1.6e-15, where `min(TAD, 0)` is 0 once dosed and the arm is the decay.
-    for (leg, src, bound) in [
-        ("issue F2", &issue_f2, 1e-10),
-        ("threshold 40", &gate40, 1e-12),
-    ] {
+    for (leg, src, bound) in [("issue F2", &issue_f2, 1e-10), ("threshold 40", &gate40, 1e-12)] {
         let (adaptive, static_pred) = tad_oracle_cell(src, &decisions, vec![0, 1], &obs, vec![]);
         let vs_static = worst_rel(&adaptive, &static_pred, leg);
         assert!(
@@ -7084,10 +6516,7 @@ fn adaptive_finite_pre_dose_window_is_judged_on_its_trajectory() {
         err.contains("`TAD`") && err.contains("(0, 12]") && err.contains("at t=12"),
         "threshold 20: must name the slot, the window and the dose: {err}"
     );
-    assert!(
-        !err.contains("non-finite state"),
-        "threshold 20: the state stayed finite: {err}"
-    );
+    assert!(!err.contains("non-finite state"), "threshold 20: the state stayed finite: {err}");
 }
 
 #[test]
@@ -7159,10 +6588,7 @@ fn adaptive_window_auc_keeps_the_clock_probe_on_its_own_samples() {
     let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     assert_eq!(bits(&auc40.predictions), bits(&plain40.predictions));
     assert_eq!(aucs40.len(), 2);
-    assert!(
-        aucs40.iter().all(|a| a.is_finite() && *a > 0.0),
-        "{aucs40:?}"
-    );
+    assert!(aucs40.iter().all(|a| a.is_finite() && *a > 0.0), "{aucs40:?}");
 
     let (plain20, _) = run(&ode_state_and_time_gate("20.0"), false);
     let (auc20, _) = run(&ode_state_and_time_gate("20.0"), true);
@@ -7299,11 +6725,7 @@ fn adaptive_diverged_window_that_only_a_later_anchor_saves_is_named_as_a_diverge
     // A change that judges a diverged window at the realized dose would redden this test — and
     // should then rewrite the docs' "What the check cannot see" paragraph with it.
     let src = ODE_INIT50_AUTONOMOUS
-        .replacen(
-            "ode(states=[central])",
-            "ode(obs_cmt=central, states=[central, Y])",
-            1,
-        )
+        .replacen("ode(states=[central])", "ode(obs_cmt=central, states=[central, Y])", 1)
         .replacen(
             "  init(central) = 50.0\n",
             "  init(central) = 50.0\n  init(Y) = 1.0\n  if (TAD < -20.0 || TIME > 12.0) { d/dt(Y) \
@@ -7378,11 +6800,7 @@ fn origin_closed_form(init0: f64, t0: f64, doses: &[f64], obs: &[f64]) -> Vec<f6
 /// One reactive run with a controller dosing 100 into cmt 1 at the decisions in `dose_idx`.
 /// Returns the IPREDs and, per decision, the `(t, central)` the controller read.
 fn origin_run(
-    pop: &Population,
-    model: &CompiledModel,
-    decisions: &[f64],
-    dose_idx: Vec<usize>,
-    verify: bool,
+    pop: &Population, model: &CompiledModel, decisions: &[f64], dose_idx: Vec<usize>, verify: bool,
 ) -> Result<(Vec<f64>, Vec<(f64, f64)>), String> {
     let reads = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(f64, f64)>::new()));
     let opts = AdaptiveSimulateOptions {
@@ -7428,10 +6846,7 @@ fn origin_static(model: &CompiledModel, subject: Subject) -> Vec<f64> {
 /// engine side so a failure says which leg drifted.
 fn assert_rel(got: &[f64], want: &[f64], tol: f64, what: &str) {
     let worst = worst_rel(got, want, what);
-    assert!(
-        worst <= tol,
-        "{what}: worst rel {worst:e} > {tol:e} (got={got:?}, want={want:?})"
-    );
+    assert!(worst <= tol, "{what}: worst rel {worst:e} > {tol:e} (got={got:?}, want={want:?})");
 }
 
 #[test]
@@ -7452,20 +6867,13 @@ fn adaptive_origin_at_first_record_matches_closed_form() {
     let (driver, _) = origin_run(&pop, &model, &decisions, vec![0], false).expect("driver");
     let closed = origin_closed_form(50.0, 6.0, &[12.0], &obs);
     assert_rel(&driver, &closed, 1e-10, "driver vs closed form");
-    assert_eq!(
-        driver[0], 50.0,
-        "the read at the origin is the init baseline"
-    );
+    assert_eq!(driver[0], 50.0, "the read at the origin is the init baseline");
 
     let (checked, _) =
         origin_run(&pop, &model, &decisions, vec![0], true).expect("the verifier agrees");
     let static_pred = origin_static(
         &model,
-        subj(
-            "1",
-            obs.to_vec(),
-            vec![DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0)],
-        ),
+        subj("1", obs.to_vec(), vec![DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0)]),
     );
     assert_rel(&checked, &static_pred, 1e-10, "driver vs predict()");
 }
@@ -7484,11 +6892,7 @@ fn adaptive_hold_before_first_record_does_not_evolve_state() {
     let pop = population(vec![subj("1", obs.to_vec(), vec![])]);
 
     let (driver, reads) = origin_run(&pop, &model, &decisions, vec![1], true).expect("run");
-    assert_eq!(
-        reads[0],
-        (0.0, 50.0),
-        "the decision before the origin reads the init state"
-    );
+    assert_eq!(reads[0], (0.0, 50.0), "the decision before the origin reads the init state");
     // The reading at the decision at 12 is 50·e^{-0.6}, six hours after the origin — not
     // 50·e^{-1.2}, which a t=0 origin would give.
     let want12 = 50.0 * (-K_936 * 6.0).exp();
@@ -7522,11 +6926,7 @@ fn adaptive_controller_dose_before_first_record_is_the_origin() {
     assert_rel(&driver, &closed, 1e-10, "driver vs closed form");
     let static_pred = origin_static(
         &model,
-        subj(
-            "1",
-            obs.to_vec(),
-            vec![DoseEvent::new(2.0, 100.0, 1, 0.0, false, 0.0)],
-        ),
+        subj("1", obs.to_vec(), vec![DoseEvent::new(2.0, 100.0, 1, 0.0, false, 0.0)]),
     );
     assert_rel(&driver, &static_pred, 1e-10, "driver vs predict()");
 }
@@ -7587,17 +6987,10 @@ fn adaptive_static_pk_only_record_is_the_origin() {
 
     let (checked, _) =
         origin_run(&pop, &model, &decisions, vec![0], true).expect("the verifier agrees");
-    assert_eq!(
-        checked, driver,
-        "verify: true must not change the trajectory"
-    );
+    assert_eq!(checked, driver, "verify: true must not change the trajectory");
     let static_pred = origin_static(
         &model,
-        with_record(subj(
-            "1",
-            obs.to_vec(),
-            vec![DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0)],
-        )),
+        with_record(subj("1", obs.to_vec(), vec![DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0)])),
     );
     assert_rel(&driver, &static_pred, 1e-10, "driver vs predict()");
 }
@@ -7626,10 +7019,7 @@ fn adaptive_tv_origin_matches_predict_and_the_verifier_sees_it() {
         s
     };
     let base = with_cov(subj("1", obs.to_vec(), vec![]));
-    assert!(
-        base.has_tv_covariates(),
-        "the subject must take the TV path"
-    );
+    assert!(base.has_tv_covariates(), "the subject must take the TV path");
     let pop = population(vec![base]);
 
     let (driver, _) = origin_run(&pop, &model, &decisions, vec![0], false).expect("driver");
@@ -7637,18 +7027,9 @@ fn adaptive_tv_origin_matches_predict_and_the_verifier_sees_it() {
     assert_rel(&driver, &closed, 1e-9, "DRIVER side: driver vs closed form");
     let static_pred = origin_static(
         &model,
-        with_cov(subj(
-            "1",
-            obs.to_vec(),
-            vec![DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0)],
-        )),
+        with_cov(subj("1", obs.to_vec(), vec![DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0)])),
     );
-    assert_rel(
-        &driver,
-        &static_pred,
-        1e-9,
-        "DRIVER side: driver vs predict()",
-    );
+    assert_rel(&driver, &static_pred, 1e-9, "DRIVER side: driver vs predict()");
 
     let checked = origin_run(&pop, &model, &decisions, vec![0], true);
     assert!(
@@ -7699,15 +7080,7 @@ fn adaptive_iov_origin_matches_predict_iov() {
 
     let (driver, _) = origin_run(&pop, &model, &decisions, vec![1, 2], false).expect("driver");
 
-    use rand::SeedableRng;
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
-    let z_eta: Vec<f64> = (0..model.n_eta).map(|_| rng.sample(normal)).collect();
-    let eta_bsv: Vec<f64> = (&model.default_params.omega.chol
-        * nalgebra::DVector::from_column_slice(&z_eta))
-    .iter()
-    .copied()
-    .collect();
+    let eta_bsv = reconstruct_eta_bsv(&model, seed, "1");
     let omega_iov = model.default_params.omega_iov.as_ref().expect("omega_iov");
     let kbase = crate::sim::adaptive::subject_kappa_base_seed(seed, "1", 1);
     let kappas: Vec<Vec<f64>> = (0..decisions.len())
@@ -7715,10 +7088,7 @@ fn adaptive_iov_origin_matches_predict_iov() {
             let z: Vec<f64> = (0..model.n_kappa)
                 .map(|k| crate::sim::adaptive::kappa_standard_normal(kbase, g, k))
                 .collect();
-            (&omega_iov.chol * nalgebra::DVector::from_column_slice(&z))
-                .iter()
-                .copied()
-                .collect()
+            (&omega_iov.chol * nalgebra::DVector::from_column_slice(&z)).iter().copied().collect()
         })
         .collect();
     assert!(
@@ -7740,10 +7110,7 @@ fn adaptive_iov_origin_matches_predict_iov() {
         &eta_bsv,
         &kappas,
     );
-    assert_eq!(
-        driver[0], 50.0,
-        "DRIVER side: the read at the origin is init"
-    );
+    assert_eq!(driver[0], 50.0, "DRIVER side: the read at the origin is init");
     assert_rel(&driver, &preds, 1e-9, "DRIVER side: driver vs predict_iov");
 
     let checked = origin_run(&pop, &model, &decisions, vec![1, 2], true);
@@ -7809,10 +7176,7 @@ fn adaptive_tad_rhs_refuses_an_observation_free_window_after_a_reset_origin() {
     let err = origin_run(&pop, &model, &[12.0, 36.0], vec![0, 1], false)
         .expect_err("a reset-anchored origin before an unanchored window must be refused");
     assert!(err.contains("`TAD`"), "must name the slot: {err}");
-    assert!(
-        err.contains("(0, 12]"),
-        "must name the refused window: {err}"
-    );
+    assert!(err.contains("(0, 12]"), "must name the refused window: {err}");
     assert!(
         err.contains(
             "No observation is read off that segment, but the state integrated there carries \
@@ -7842,17 +7206,8 @@ fn adaptive_reset_as_first_record_is_the_origin() {
     let (driver, _) = origin_run(&pop, &model, &[0.0, 12.0], vec![1], true).expect("run");
     let closed = origin_closed_form(50.0, 4.0, &[12.0], &obs);
     // Measured: 6.0e-13 against the closed form.
-    assert_rel(
-        &driver,
-        &closed,
-        1e-10,
-        "driver vs closed form (origin at the reset)",
-    );
-    let mut st = subj(
-        "1",
-        obs.to_vec(),
-        vec![DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0)],
-    );
+    assert_rel(&driver, &closed, 1e-10, "driver vs closed form (origin at the reset)");
+    let mut st = subj("1", obs.to_vec(), vec![DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0)]);
     st.reset_times = vec![4.0];
     let static_pred = origin_static(&model, st);
     assert_rel(&driver, &static_pred, 1e-10, "driver vs predict()");
@@ -7875,11 +7230,8 @@ fn adaptive_auc_pass_holds_init_before_the_origin() {
     pk[crate::types::PK_IDX_F] = 1.0;
     let base = subj("1", vec![6.0, 20.0, 40.0], vec![]);
     let spec = MonitorSpec::new("A", 1, ObserveMode::Ipred);
-    let mons = vec![crate::sim::adaptive::AdaptiveMonitor {
-        spec: &spec,
-        observe: None,
-        obs_scale: None,
-    }];
+    let mons =
+        vec![crate::sim::adaptive::AdaptiveMonitor { spec: &spec, observe: None, obs_scale: None }];
     let mut decide =
         |ctx: &crate::sim::adaptive::ControllerCtx| crate::sim::adaptive::ControllerDecision {
             actions: if ctx.t == 12.0 {
@@ -7930,10 +7282,7 @@ fn adaptive_auc_pass_holds_init_before_the_origin() {
     // 2 000× below the pre-origin mutation's effect.
     for i in 1..3 {
         let rel = ((aucs[i] - want[i]) / want[i]).abs();
-        assert!(
-            rel <= 5e-5,
-            "window {i}: rel {rel:e} (aucs={aucs:?}, want={want:?})"
-        );
+        assert!(rel <= 5e-5, "window {i}: rel {rel:e} (aucs={aucs:?}, want={want:?})");
     }
 }
 
@@ -8026,9 +7375,7 @@ fn pop_1571(cov: Option<&str>) -> Population {
 }
 
 fn run_1571(
-    src: &str,
-    cov: Option<&str>,
-    verify: bool,
+    src: &str, cov: Option<&str>, verify: bool,
 ) -> Result<AdaptiveSimulationResult, String> {
     let model = parse_model_string(src).expect("parse");
     let opts = AdaptiveSimulateOptions {
@@ -8037,15 +7384,8 @@ fn run_1571(
         verify,
         ..Default::default()
     };
-    simulate_adaptive(
-        &model,
-        &pop_1571(cov),
-        &model.default_params,
-        1,
-        fixed_bolus,
-        &opts,
-    )
-    .map_err(|e| e.to_string())
+    simulate_adaptive(&model, &pop_1571(cov), &model.default_params, 1, fixed_bolus, &opts)
+        .map_err(|e| e.to_string())
 }
 
 /// Assert the straddle for one model on the programmatic entry point, under both
@@ -8062,10 +7402,7 @@ fn assert_programmatic_straddle(src: &str, cov: &str, want: &str) {
         let err = run_1571(src, None, verify).expect_err(&format!(
             "verify={verify}: {cov} absent from the data must be an Err, not a silent 0.0"
         ));
-        assert!(
-            err.contains(cov) && err.contains(want),
-            "verify={verify}: got: {err}"
-        );
+        assert!(err.contains(cov) && err.contains(want), "verify={verify}: got: {err}");
     }
 }
 
@@ -8148,6 +7485,101 @@ const ODE_1571_SELECTED: &str = r#"
   FREE continuous
 "#;
 
+/// The adaptive options and spec every #2741 form check runs under: `pop_1571`'s subject
+/// carries `FREE`, so every data check passes. `dv` adds a `Dv` monitor on CMT 1 (the
+/// programmatic path) and assay error on the spec, so the assay draws through the
+/// magnitude; without it the run reads no residual error at all.
+fn ruv_magnitude_run(
+    src: &str, dv: bool,
+) -> (
+    Result<AdaptiveSimulationResult, crate::diagnostics::EngineError>,
+    Result<AdaptiveSimulationResult, crate::diagnostics::EngineError>,
+) {
+    let model = parse_model_string(src).expect("parse");
+    let pop = pop_1571(Some("FREE"));
+    let opts = AdaptiveSimulateOptions {
+        seed: Some(1),
+        decision_times: vec![12.0, 36.0],
+        monitors: if dv { vec![MonitorSpec::new("A", 1, ObserveMode::Dv)] } else { Vec::new() },
+        ..Default::default()
+    };
+    let programmatic =
+        simulate_adaptive(&model, &pop, &model.default_params, 1, fixed_bolus, &opts);
+    let mut spec = simple_titration_spec();
+    if dv {
+        spec.observe = None;
+        spec.with_assay_error = true;
+        spec.assay_cmt = Some(1);
+    }
+    let spec_opts = AdaptiveSimulateOptions { seed: Some(1), ..Default::default() };
+    let spec =
+        simulate_adaptive_from_spec(&model, &pop, &model.default_params, 1, &spec, &spec_opts);
+    (programmatic, spec)
+}
+
+/// #2741 T11: every residual-error magnitude form runs through both public entry points,
+/// with and without assay error. #2746 refused them all (`E_ADAPTIVE_UNSUPPORTED`) while
+/// the assay drew from the bare σ; the assay now applies the magnitude, so the refusal is
+/// gone. The forms: a σ multiplier, a `weight =`, a `power(σ, P)` exponent, and a
+/// magnitude on a `CMT=N:` line, each with its bare twin asserted different.
+///
+/// Regression: the refusal restored, on any form or either entry point.
+#[test]
+fn both_entry_points_run_every_ruv_magnitude_form() {
+    const SELECTED_BLOCK: &str = "  if (FREE == 0) {\n    DV ~ proportional(PROP_TOTAL)\n  } \
+                                  else {\n    DV ~ proportional(PROP_UNBOUND)\n  }";
+    let single = ODE_1571_SELECTED.replace(SELECTED_BLOCK, "  DV ~ proportional(PROP_TOTAL)");
+    let cmt_lines = ODE_1571_SELECTED.replace(
+        SELECTED_BLOCK,
+        "  CMT=1: DV ~ proportional(PROP_TOTAL)\n  CMT=2: DV ~ proportional(PROP_UNBOUND)",
+    );
+    assert_ne!(single, ODE_1571_SELECTED, "the bare twin must differ");
+    assert_ne!(cmt_lines, ODE_1571_SELECTED, "the CMT twin must differ");
+
+    let forms = [
+        (
+            "multiplier",
+            single.replace("proportional(PROP_TOTAL)", "proportional(PROP_TOTAL * (1.0 + FREE))"),
+        ),
+        (
+            "weight",
+            single.replace(
+                "DV ~ proportional(PROP_TOTAL)",
+                "DV ~ combined(PROP_TOTAL, PROP_UNBOUND) weight = (1.0 + FREE)",
+            ),
+        ),
+        (
+            "power",
+            single
+                .replace(
+                    "theta TVV(50.0, 1.0, 500.0)",
+                    "theta TVV(50.0, 1.0, 500.0)\n  theta POW(3.0, 0.1, 5.0)",
+                )
+                .replace("proportional(PROP_TOTAL)", "power(PROP_TOTAL, POW)"),
+        ),
+        (
+            "CMT line",
+            cmt_lines
+                .replace("proportional(PROP_TOTAL)", "proportional(PROP_TOTAL * (1.0 + FREE))"),
+        ),
+    ];
+    for (name, src) in &forms {
+        assert!(
+            src != &single && src != &cmt_lines,
+            "{name}: the magnitude twin must differ from its bare twin"
+        );
+        assert!(
+            parse_model_string(src).unwrap().has_custom_ruv_magnitude(),
+            "{name}: a magnitude form"
+        );
+        for dv in [false, true] {
+            let (p, s) = ruv_magnitude_run(src, dv);
+            assert!(p.is_ok(), "{name}, dv {dv}, simulate_adaptive: {:?}", p.err());
+            assert!(s.is_ok(), "{name}, dv {dv}, from_spec: {:?}", s.err());
+        }
+    }
+}
+
 #[test]
 fn both_entry_points_reject_a_selected_error_model_through_the_shared_helper() {
     // #658 was pinned only on `reject_selected_error_for_adaptive` directly, so deleting
@@ -8172,19 +7604,9 @@ fn both_entry_points_reject_a_selected_error_model_through_the_shared_helper() {
     let spec = simple_titration_spec();
     let spec_opts = AdaptiveSimulateOptions::default();
 
-    let err = simulate_adaptive(
-        &selected,
-        &pop,
-        &selected.default_params,
-        1,
-        fixed_bolus,
-        &opts,
-    )
-    .expect_err("simulate_adaptive must reject a Selected error model");
-    assert!(
-        err.to_string().contains(want),
-        "simulate_adaptive: got: {err}"
-    );
+    let err = simulate_adaptive(&selected, &pop, &selected.default_params, 1, fixed_bolus, &opts)
+        .expect_err("simulate_adaptive must reject a Selected error model");
+    assert!(err.to_string().contains(want), "simulate_adaptive: got: {err}");
     let err = simulate_adaptive_from_spec(
         &selected,
         &pop,
@@ -8194,20 +7616,13 @@ fn both_entry_points_reject_a_selected_error_model_through_the_shared_helper() {
         &spec_opts,
     )
     .expect_err("simulate_adaptive_from_spec must reject a Selected error model");
-    assert!(
-        err.to_string().contains(want),
-        "simulate_adaptive_from_spec: got: {err}"
-    );
+    assert!(err.to_string().contains(want), "simulate_adaptive_from_spec: got: {err}");
 
     let ok = simulate_adaptive(&single, &pop, &single.default_params, 1, fixed_bolus, &opts);
     assert!(ok.is_ok(), "simulate_adaptive twin: {:?}", ok.err());
     let ok =
         simulate_adaptive_from_spec(&single, &pop, &single.default_params, 1, &spec, &spec_opts);
-    assert!(
-        ok.is_ok(),
-        "simulate_adaptive_from_spec twin: {:?}",
-        ok.err()
-    );
+    assert!(ok.is_ok(), "simulate_adaptive_from_spec twin: {:?}", ok.err());
 
     // The CHANGELOG's order claim: with the selector column itself missing, the data
     // checks run first, so the programmatic path names `FREE`, not the #658 restriction.
@@ -8345,11 +7760,11 @@ fn adaptive_driver_wipes_a_dose_an_ss_record_reset() {
 
 // ─── #1148: the record a decision reads ──────────────────────────────────────────────
 //
-// One record supplies everything a decision at `t` reads — the controller's covariates,
-// the PK behind its readouts, and the PK behind an injected dose's `F`: the latest data
-// record at or before `t` (dose / EVID=2 / obs / EVID=3-4 reset), co-timed records in the
-// dense engine's order `Reset < Dose < EVID=2 < Obs` with the last one winning; with no
-// such record, the baseline covariates and the t=0 snapshot.
+// One record supplies the covariates a decision at `t` reads — for the controller, its
+// readouts and an injected dose's `F`: the latest data record at or before `t` (dose /
+// EVID=2 / obs / EVID=3-4 reset), co-timed records in the dense engine's order
+// `Reset < Dose < EVID=2 < Obs` with the last one winning; with no such record, the
+// baseline covariates. `TIME` is the decision's own (#3482).
 //
 // Every fixture runs `simulate_adaptive` (the reactive driver, `ode_predictions_adaptive_impl`)
 // with the default-on frozen-replay and snapshot verifiers. There is no `Dual2` / FD path on
@@ -8396,9 +7811,7 @@ type Seen1148 = Vec<(f64, f64, f64)>;
 /// Run `simulate_adaptive` with a fixed 100-unit bolus at every decision, capturing the
 /// controller's context. Default-on verifiers.
 fn run_capture_1148(
-    model: &CompiledModel,
-    s: Subject,
-    decisions: &[f64],
+    model: &CompiledModel, s: Subject, decisions: &[f64],
 ) -> (AdaptiveSimulationResult, Seen1148) {
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Seen1148::new()));
     let make = {
@@ -8434,37 +7847,25 @@ fn ipred_at_1148(res: &AdaptiveSimulationResult, t: f64) -> f64 {
 }
 
 fn crcl_seen_at_1148(seen: &Seen1148, t: f64) -> f64 {
-    seen.iter()
-        .find(|s| (s.0 - t).abs() < 1e-9)
-        .unwrap_or_else(|| panic!("no decision at t={t}"))
-        .1
+    seen.iter().find(|s| (s.0 - t).abs() < 1e-9).unwrap_or_else(|| panic!("no decision at t={t}")).1
 }
 
 /// `predict()` on the realized doses — each dose row carrying `dose_cov` — for an
 /// independent engine: the dense walk, whose reset-row rule is NONMEM-anchored by
 /// `reset_init_snapshot_J`.
 fn predict_realized_1148(
-    model: &CompiledModel,
-    mut s: Subject,
-    res: &AdaptiveSimulationResult,
+    model: &CompiledModel, mut s: Subject, res: &AdaptiveSimulationResult,
     dose_cov: Option<Vec<HashMap<String, f64>>>,
 ) -> Vec<(f64, f64)> {
-    s.doses = res
-        .ledger
-        .iter()
-        .map(|e| DoseEvent::new(e.time, e.amt, 1, 0.0, false, 0.0))
-        .collect();
+    s.doses =
+        res.ledger.iter().map(|e| DoseEvent::new(e.time, e.amt, 1, 0.0, false, 0.0)).collect();
     s.dose_occasions = vec![1; s.doses.len()];
     if let Some(dc) = dose_cov {
         s.dose_covariates = dc;
     }
     let mut pop = population(vec![s]);
     pop.covariate_names = vec!["CRCL".to_string()];
-    predict(model, &pop, &model.default_params)
-        .unwrap()
-        .iter()
-        .map(|p| (p.time, p.pred))
-        .collect()
+    predict(model, &pop, &model.default_params).unwrap().iter().map(|p| (p.time, p.pred)).collect()
 }
 
 /// P1 / P3 fixture: baseline CRCL 90, obs@12 (90), EVID=3 reset@24 (30), obs@42 (30);
@@ -8609,11 +8010,7 @@ fn adaptive_decision_at_a_reset_and_obs_tie_reads_the_obs() {
 /// P2 / P4 fixture: a 50-unit BASE dose row at 24 carrying CRCL 30, no reset; obs@12 (90),
 /// obs@42 (30); decisions at 0 and 36.
 fn base_dose_subject_1148() -> Subject {
-    let mut s = subj(
-        "1",
-        vec![12.0, 42.0],
-        vec![DoseEvent::new(24.0, 50.0, 1, 0.0, false, 0.0)],
-    );
+    let mut s = subj("1", vec![12.0, 42.0], vec![DoseEvent::new(24.0, 50.0, 1, 0.0, false, 0.0)]);
     s.covariates = crcl_1148(90.0);
     s.obs_covariates = vec![crcl_1148(90.0), crcl_1148(30.0)];
     s.dose_covariates = vec![crcl_1148(30.0)];
@@ -8659,11 +8056,7 @@ fn adaptive_decision_before_any_record_reads_the_baseline() {
         s.covariates = crcl_1148(90.0);
         s.obs_covariates = vec![crcl_1148(60.0)];
         let (res, seen) = run_capture_1148(&model, s, &[0.0]);
-        assert_eq!(
-            crcl_seen_at_1148(&seen, 0.0),
-            90.0,
-            "{label}: ctx CRCL at t=0"
-        );
+        assert_eq!(crcl_seen_at_1148(&seen, 0.0), 90.0, "{label}: ctx CRCL at t=0");
         let got = ipred_at_1148(&res, 12.0);
         assert!(
             (got - want).abs() <= band_1148(want),
@@ -8680,12 +8073,8 @@ fn cotimed_same_kind_subject_1599(kind: &str, first: f64, second: f64) -> Subjec
     let mut s = match kind {
         "obs" => {
             let mut s = subj("1", vec![12.0, 24.0, 24.0, 42.0], vec![]);
-            s.obs_covariates = vec![
-                crcl_1148(90.0),
-                crcl_1148(first),
-                crcl_1148(second),
-                crcl_1148(second),
-            ];
+            s.obs_covariates =
+                vec![crcl_1148(90.0), crcl_1148(first), crcl_1148(second), crcl_1148(second)];
             s
         }
         "dose" => {
@@ -8776,11 +8165,7 @@ fn adaptive_state_past_cotimed_final_rows_carries_the_last() {
     s.covariates = crcl_1148(90.0);
     s.obs_covariates = vec![crcl_1148(90.0), crcl_1148(60.0), crcl_1148(30.0)];
     let (_, seen) = run_capture_1148(&model, s, &[0.0, 36.0]);
-    let state36 = seen
-        .iter()
-        .find(|v| (v.0 - 36.0).abs() < 1e-9)
-        .expect("a decision at 36")
-        .2;
+    let state36 = seen.iter().find(|v| (v.0 - 36.0).abs() < 1e-9).expect("a decision at 36").2;
     let want = 100.0 * (-2.16f64).exp();
     assert!(
         (state36 - want).abs() <= band_1148(want),
@@ -8790,22 +8175,26 @@ fn adaptive_state_past_cotimed_final_rows_carries_the_last() {
 }
 
 #[test]
-fn adaptive_state_before_a_reset_is_integrated_under_the_reset_row() {
-    // T6 (#1148, P9). `ODE_TV_COV`: CL = 5·CRCL/100. A decision@18 sits between obs@12 (90)
-    // and a reset@24 (30), with no record between it and the reset. The segment (12, 18] is
-    // governed by the record that terminates it (#1073) — the reset row — so the state the
-    // decision reads is 100·e^(−0.09·12)·e^(−0.03·6) = 28.365403. Skipping the reset to the
-    // next record ahead (obs@42) gave 23.693414 in the arm where obs@42 carries 60.
+fn adaptive_state_before_a_reset_is_integrated_under_the_decisions_record() {
+    // T6 (#1148, P9), revised by #2895. `ODE_TV_COV`: CL = 5·CRCL/100. A decision@18 sits
+    // between obs@12 (90) and a reset@24 (30). The decision is itself a record (#2895), so it
+    // terminates (12, 18] under the row it carries — LOCF, obs@12's 90 — and the state the
+    // decision reads is 100·e^(−0.09·18) = 19.789870. The reset row now governs only
+    // (18, 24], which the reset overwrites; its rule stays visible through the window AUC
+    // (`auc_target_reads_a_reset_rows_own_kappa`). Before #2895 the reset row governed
+    // (12, 18] and gave 28.365403, and skipping the reset to obs@42 gave 23.693414 (CRCL 60).
     //
-    // The twin arm (obs@42 = 30) agrees under both rules: it is the control that makes the
-    // pair straddle the gate, and the straddle is asserted, so the pair cannot quietly turn
-    // tautological.
+    // obs@42 carries CRCL 60, so skipping the reset (the pre-#1148 rule) is a distinct value
+    // too; both old rules are asserted away from the one checked. A second arm with obs@42 at
+    // 30 was dropped: since #2895 it asserts the same number (#2948 review row 6).
     let model = parse_model_string(ODE_TV_COV).expect("parse TV-cov ODE model");
     let a12 = 100.0 * (-0.09f64 * 12.0).exp();
-    let want = a12 * (-0.03f64 * 6.0).exp();
+    let want = 100.0 * (-0.09f64 * 18.0).exp();
+    let reset_governed = a12 * (-0.03f64 * 6.0).exp();
     let skip_reset = |crcl42: f64| a12 * (-(0.1 * crcl42 / 100.0) * 6.0f64).exp();
-    assert!((skip_reset(60.0) - want).abs() > 1.0 && (skip_reset(30.0) - want).abs() < 1e-12);
-    for crcl42 in [60.0, 30.0] {
+    assert!((reset_governed - want).abs() > 1.0 && (skip_reset(60.0) - want).abs() > 1.0);
+    {
+        let crcl42 = 60.0;
         let mut s = subj("1", vec![12.0, 42.0], vec![]);
         s.covariates = crcl_1148(90.0);
         s.obs_covariates = vec![crcl_1148(90.0), crcl_1148(crcl42)];
@@ -8813,15 +8202,11 @@ fn adaptive_state_before_a_reset_is_integrated_under_the_reset_row() {
         s.reset_covariates = vec![crcl_1148(30.0)];
         s.reset_occasions = vec![1];
         let (res, seen) = run_capture_1148(&model, s.clone(), &[0.0, 18.0]);
-        let state18 = seen
-            .iter()
-            .find(|x| (x.0 - 18.0).abs() < 1e-9)
-            .expect("a decision at 18")
-            .2;
+        let state18 = seen.iter().find(|x| (x.0 - 18.0).abs() < 1e-9).expect("a decision at 18").2;
         assert!(
             (state18 - want).abs() <= band_1148(want),
-            "arm obs@42 = {crcl42}: ctx.state@18 = {state18}, want the reset-governed \
-             {want:.6} (skipping the reset to obs@42 gives {:.6})",
+            "arm obs@42 = {crcl42}: ctx.state@18 = {state18}, want the decision-governed \
+             {want:.6} (before #2895: the reset row {reset_governed:.6}, skipping it {:.6})",
             skip_reset(crcl42)
         );
 
@@ -8914,11 +8299,7 @@ fn adaptive_carry_past_the_final_instant_takes_the_last_co_timed_record() {
     // Dose then Obs, so the obs is left in force: (24, 30] runs at k = 0.06, as `predict()`'s
     // dense walk does. Taking the first record (the dose row) would run it at k = 0.03.
     let model = parse_model_string(ODE_TV_COV).expect("parse TV-cov ODE model");
-    let mut s = subj(
-        "1",
-        vec![12.0, 24.0],
-        vec![DoseEvent::new(24.0, 50.0, 1, 0.0, false, 0.0)],
-    );
+    let mut s = subj("1", vec![12.0, 24.0], vec![DoseEvent::new(24.0, 50.0, 1, 0.0, false, 0.0)]);
     s.covariates = crcl_1148(90.0);
     s.obs_covariates = vec![crcl_1148(90.0), crcl_1148(60.0)];
     s.dose_covariates = vec![crcl_1148(30.0)];
@@ -8929,11 +8310,7 @@ fn adaptive_carry_past_the_final_instant_takes_the_last_co_timed_record() {
     let a24 = 100.0 * (-0.09f64 * 12.0).exp() * (-0.03f64 * 12.0).exp() + 50.0;
     let want = a24 * (-0.06f64 * 6.0).exp();
     let first_record = a24 * (-0.03f64 * 6.0).exp();
-    let state30 = seen
-        .iter()
-        .find(|x| (x.0 - 30.0).abs() < 1e-9)
-        .expect("a decision at 30")
-        .2;
+    let state30 = seen.iter().find(|x| (x.0 - 30.0).abs() < 1e-9).expect("a decision at 30").2;
     assert!(
         (state30 - want).abs() <= band_1148(want),
         "ctx.state@30 = {state30}: past the final instant the carry must be the obs@24 \
@@ -8943,18 +8320,11 @@ fn adaptive_carry_past_the_final_instant_takes_the_last_co_timed_record() {
 
     // The trajectory still agrees with `predict()` on the realized doses (base dose kept).
     let mut st = s;
-    st.doses.extend(
-        res.ledger
-            .iter()
-            .map(|e| DoseEvent::new(e.time, e.amt, 1, 0.0, false, 0.0)),
-    );
+    st.doses.extend(res.ledger.iter().map(|e| DoseEvent::new(e.time, e.amt, 1, 0.0, false, 0.0)));
     st.doses.sort_by(|a, b| a.time.total_cmp(&b.time));
     st.dose_occasions = vec![1; st.doses.len()];
-    st.dose_covariates = st
-        .doses
-        .iter()
-        .map(|d| crcl_1148(if d.time == 24.0 { 30.0 } else { 90.0 }))
-        .collect();
+    st.dose_covariates =
+        st.doses.iter().map(|d| crcl_1148(if d.time == 24.0 { 30.0 } else { 90.0 })).collect();
     let mut pop = population(vec![st]);
     pop.covariate_names = vec!["CRCL".to_string()];
     let preds = predict(&model, &pop, &model.default_params).unwrap();
@@ -8989,18 +8359,12 @@ fn both_adaptive_entries_refuse_a_theta_of_the_wrong_length() {
     };
     let parsed = parse_full_model(SPEC_DEGENERATE).expect("parse model + block");
     let spec = parsed.adaptive_dosing.as_ref().expect("block");
-    let spec_opts = AdaptiveSimulateOptions {
-        seed: Some(1),
-        ..Default::default()
-    };
+    let spec_opts = AdaptiveSimulateOptions { seed: Some(1), ..Default::default() };
     for n in [1usize, 3] {
         let params = super::theta_length_gate_tests::with_theta_len(&model.default_params, n);
         let want = format!("the supplied theta has {n} values but this model has 2");
         match simulate_adaptive(&model, &pop, &params, 1, fixed_bolus, &opts) {
-            Err(e) => assert!(
-                e.to_string().contains(&want),
-                "simulate_adaptive, θ len {n}: {e}"
-            ),
+            Err(e) => assert!(e.to_string().contains(&want), "simulate_adaptive, θ len {n}: {e}"),
             Ok(_) => panic!("simulate_adaptive accepted a θ of length {n}"),
         }
         let params =
@@ -9063,10 +8427,7 @@ fn both_adaptive_entries_refuse_a_mis_shaped_omega_sigma_or_omega_iov() {
 
     let parsed = parse_full_model(SPEC_DEGENERATE).expect("parse model + block");
     let spec = parsed.adaptive_dosing.as_ref().expect("block");
-    let spec_opts = AdaptiveSimulateOptions {
-        seed: Some(1),
-        ..Default::default()
-    };
+    let spec_opts = AdaptiveSimulateOptions { seed: Some(1), ..Default::default() };
     for cell in shape_cells(&parsed.model.default_params) {
         match simulate_adaptive_from_spec(&parsed.model, &pop, &cell.params, 1, spec, &spec_opts) {
             Err(e) => assert_refused(&e, &cell, "simulate_adaptive_from_spec"),
@@ -9104,21 +8465,22 @@ fn assay_residual_variance_reads_the_parameter_sets_correlation() {
         rho: -0.9,
         ..model.residual_correlations[0].clone()
     }];
-    let fitted = super::adaptive::assay_resid_var(&model, &params, 1, 10.0, 1.0)
-        .expect("cmt 1 has an error model");
+    let cov = HashMap::new();
+    let row =
+        crate::sim::adaptive::AssayRow { cmt: 1, ipred: 10.0, time: 0.0, tad: 0.0, cov: &cov };
+    let var = |params: &ModelParameters, ruv_scale: f64| {
+        super::adaptive::assay_resid_var(&model, params, &row, ruv_scale)
+            .expect("a bare model has no magnitude to refuse")
+            .expect("cmt 1 has an error model")
+    };
+    let fitted = var(&params, 1.0);
     assert!((fitted - 1.4).abs() < 1e-12, "fitted ρ: {fitted}, want 1.4");
     // ruv_scale multiplies the whole variance.
-    let scaled = super::adaptive::assay_resid_var(&model, &params, 1, 10.0, 2.0).unwrap();
-    assert!(
-        (scaled - 2.8).abs() < 1e-12,
-        "ruv_scale 2: {scaled}, want 2.8"
-    );
+    let scaled = var(&params, 2.0);
+    assert!((scaled - 2.8).abs() < 1e-12, "ruv_scale 2: {scaled}, want 2.8");
     params.residual_correlations.clear();
-    let declared = super::adaptive::assay_resid_var(&model, &params, 1, 10.0, 1.0).unwrap();
-    assert!(
-        (declared - 7.0).abs() < 1e-12,
-        "fallback: {declared}, want 7"
-    );
+    let declared = var(&params, 1.0);
+    assert!((declared - 7.0).abs() < 1e-12, "fallback: {declared}, want 7");
 }
 
 // ── #2371 / #2528: an `ADDL`-implied base dose on the adaptive path ─────────────────────
@@ -9161,27 +8523,39 @@ const ODE_IOV_X_2371: &str = r#"
 
 /// A dose at 0 whose `ADDL` implies doses at 12 and 24, observed at 6 (`X = 1`), 18 and 30
 /// (`X = x_after`). The dose at 12 is governed by the observation at 18, the one at 24 by
-/// the observation at 30. With `occ`, an `OCC` column holds each row's decision window.
+/// the observation at 30. With `occ` it is the static equivalent of an adaptive run: an `OCC`
+/// column holds each row's decision window, and an `EVID=2` row sits at every decision with
+/// `X` filled LOCF (#2895), unless a data row is there already.
 fn addl_csv_2371(decisions: &[f64], x_after: f64, occ: bool) -> String {
-    let cell = |t: f64| {
+    let x_at = |t: f64| if t >= 18.0 { x_after } else { 1.0 };
+    let mut rows: Vec<(f64, String)> = vec![
+        (0.0, "1,0,.,1,1,100,2,12,1".to_string()),
+        (6.0, "1,6,5,0,0,.,.,.,1".to_string()),
+        (18.0, format!("1,18,5,0,0,.,.,.,{x_after}")),
+        (30.0, format!("1,30,5,0,0,.,.,.,{x_after}")),
+    ];
+    if occ {
+        // A data row at the decision already is that record; a second, co-timed one would
+        // only move `predict_iov` by a few ULP.
+        let data_at: Vec<f64> = rows.iter().map(|r| r.0).collect();
+        rows.extend(
+            decisions
+                .iter()
+                .filter(|t| !data_at.contains(t))
+                .map(|&t| (t, format!("1,{t},.,2,1,.,.,.,{}", x_at(t)))),
+        );
+    }
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut csv = format!("ID,TIME,DV,EVID,MDV,AMT,ADDL,II,X{}\n", if occ { ",OCC" } else { "" });
+    for (t, row) in rows {
+        csv.push_str(&row);
         if occ {
-            format!(
-                ",{}",
-                crate::pk::occasion_of(decisions, t).expect("a row before the first decision")
-            )
-        } else {
-            String::new()
+            let g = crate::pk::occasion_of(decisions, t).expect("a row before the first decision");
+            csv.push_str(&format!(",{g}"));
         }
-    };
-    format!(
-        "ID,TIME,DV,EVID,MDV,AMT,ADDL,II,X{}\n1,0,.,1,1,100,2,12,1{}\n1,6,5,0,0,.,.,.,1{}\n\
-         1,18,5,0,0,.,.,.,{x_after}{}\n1,30,5,0,0,.,.,.,{x_after}{}\n",
-        if occ { ",OCC" } else { "" },
-        cell(0.0),
-        cell(6.0),
-        cell(18.0),
-        cell(30.0)
-    )
+        csv.push('\n');
+    }
+    csv
 }
 
 /// The degenerate oracle (#2371): a holding controller over the `ADDL` regimen against
@@ -9192,15 +8566,11 @@ fn addl_csv_2371(decisions: &[f64], x_after: f64, occ: bool) -> String {
 /// caller names: whether the implied dose at 12 and its governing record (the observation
 /// at 18) fall in different decision windows.
 fn iov_implied_dose_oracle(
-    decisions: &[f64],
-    x_after: f64,
-    straddles: bool,
+    decisions: &[f64], x_after: f64, straddles: bool,
 ) -> (Vec<f64>, Vec<f64>) {
     let model = parse_model_string(ODE_IOV_X_2371).expect("parse");
     let subject = read_subject_2371(&addl_csv_2371(decisions, x_after, false), "X", None);
-    let implied = subject.doses[1]
-        .implied
-        .expect("the dose at 12 is ADDL-implied");
+    let implied = subject.doses[1].implied().expect("the dose at 12 is ADDL-implied");
     assert_eq!((subject.doses[1].time, implied.gov_time), (12.0, 18.0));
     assert_eq!(
         crate::pk::occasion_of(decisions, 12.0) != crate::pk::occasion_of(decisions, 18.0),
@@ -9228,26 +8598,12 @@ fn iov_implied_dose_oracle(
         &model,
         &static_subject,
         &model.default_params.theta,
-        &reconstruct_eta_bsv(&model, seed),
+        &reconstruct_eta_bsv(&model, seed, "1"),
         &kappas,
     );
     let got: Vec<f64> = res.trajectories.iter().map(|r| r.ipred).collect();
     assert_eq!(got.len(), want.len());
     (got, want)
-}
-
-/// Worst relative difference, `NaN`-safe: a non-finite value fails rather than folds away.
-fn worst_rel_2371(got: &[f64], want: &[f64]) -> f64 {
-    got.iter()
-        .zip(want)
-        .map(|(g, w)| {
-            assert!(
-                g.is_finite() && w.is_finite(),
-                "non-finite IPRED: {g} / {w}"
-            );
-            (g - w).abs() / w.abs()
-        })
-        .fold(0.0, f64::max)
 }
 
 fn bits_2371(v: &[f64]) -> Vec<u64> {
@@ -9256,18 +8612,13 @@ fn bits_2371(v: &[f64]) -> Vec<u64> {
 
 #[test]
 fn an_implied_dose_across_a_decision_boundary_takes_its_governing_records_kappa() {
-    // #2371. Decisions at 0 and 15: the implied dose at 12 is in window 0, the observation at
-    // 18 that governs it in window 1, and X steps 1 → 2 there. Before the fix the dose's
-    // snapshot took window 0's κ with window 1's X: 5.6e-2 off at t=18 (25.83 → 27.29).
-    // Measured after: 8.3e-16 relative (about 6 ULP). The boundary at 15 is no record, so the
-    // driver breaks the interval [12, 18] there and `predict_iov` does not; the decision-
-    // on-a-record case below, which shares everything but that break, is bit-identical.
+    // #2371, revised by #2895. Decisions at 0 and 15: the implied dose at 12 is in window 0,
+    // and X steps 1 → 2 at the observation at 18. Before #2371 the dose's snapshot took window
+    // 0's κ with window 1's X (5.6e-2 off at t=18). Since #2895 the decision at 15 is a record
+    // and governs the dose, so it runs under window 1's κ and the LOCF X = 1; the static
+    // reference carries an `EVID=2` row at 15, so both engines break there and agree to the bit.
     let (got, want) = iov_implied_dose_oracle(&[0.0, 15.0], 2.0, true);
-    let worst = worst_rel_2371(&got, &want);
-    assert!(
-        worst <= 1e-12,
-        "adaptive {got:?} vs predict_iov {want:?}: worst rel {worst:e}"
-    );
+    assert_eq!(bits_2371(&got), bits_2371(&want), "adaptive {got:?} vs predict_iov {want:?}");
 }
 
 #[test]
@@ -9276,11 +8627,7 @@ fn an_implied_dose_across_a_decision_boundary_with_a_constant_covariate_is_exact
     // driver was 4.7e-2 off at t=18 here — the parent-row rule (#1909's alternative) keeps
     // that κ and fails this oracle too.
     let (got, want) = iov_implied_dose_oracle(&[0.0, 15.0], 1.0, true);
-    assert_eq!(
-        bits_2371(&got),
-        bits_2371(&want),
-        "adaptive {got:?} vs predict_iov {want:?}"
-    );
+    assert_eq!(bits_2371(&got), bits_2371(&want), "adaptive {got:?} vs predict_iov {want:?}");
 }
 
 #[test]
@@ -9289,11 +8636,7 @@ fn an_implied_dose_whose_governing_record_opens_a_window_is_exact() {
     // the dose at 12 is in window 0, its governing record in window 1, X steps — and no
     // break sits inside [12, 18], so the driver integrates what `predict_iov` integrates.
     let (got, want) = iov_implied_dose_oracle(&[0.0, 18.0], 2.0, true);
-    assert_eq!(
-        bits_2371(&got),
-        bits_2371(&want),
-        "adaptive {got:?} vs predict_iov {want:?}"
-    );
+    assert_eq!(bits_2371(&got), bits_2371(&want), "adaptive {got:?} vs predict_iov {want:?}");
 }
 
 #[test]
@@ -9302,11 +8645,7 @@ fn an_implied_dose_in_its_governing_records_window_is_exact() {
     // one window (and the dose at 24 with the observation at 30 in the next), so the old and
     // new rules agree. Exact before and after; the straddle is asserted false.
     let (got, want) = iov_implied_dose_oracle(&[0.0, 20.0], 2.0, false);
-    assert_eq!(
-        bits_2371(&got),
-        bits_2371(&want),
-        "adaptive {got:?} vs predict_iov {want:?}"
-    );
+    assert_eq!(bits_2371(&got), bits_2371(&want), "adaptive {got:?} vs predict_iov {want:?}");
 }
 
 /// The #2528 fixture: a dose at 0 (CRCL 100), an observation at 6 (CRCL 100), observations at
@@ -9331,29 +8670,22 @@ fn assert_decision_skips_the_implied_dose(model_src: &str, label: &str) {
     let addl = read_subject_2371(crcl_csv_2528(true), "CRCL", None);
     // The straddle under the old rule: the implied dose at 12 is the latest base-regimen entry
     // before 15, and it carries the CRCL of the observation at 18.
-    assert!(
-        addl.doses[1].implied.is_some(),
-        "{label}: the dose at 12 is implied"
-    );
-    assert_eq!(
-        addl.dose_cov(1)["CRCL"],
-        50.0,
-        "{label}: it carries obs@18's CRCL"
-    );
+    assert!(addl.doses[1].implied().is_some(), "{label}: the dose at 12 is implied");
+    assert_eq!(addl.dose_cov(1)["CRCL"], 50.0, "{label}: it carries obs@18's CRCL");
     let rows = read_subject_2371(crcl_csv_2528(false), "CRCL", None);
-    assert!(
-        rows.doses.iter().all(|d| d.implied.is_none()),
-        "{label}: no implied dose"
-    );
+    assert!(rows.doses.iter().all(|d| d.implied().is_none()), "{label}: no implied dose");
 
     // F = 0.8·CRCL/100, k = 0.1/h. In both runs: the base dose at 0 and the bolus at 0 (F 0.8)
     // and the bolus at 15 under the in-force CRCL 100 (F 0.8). The base dose at 12 enters
-    // with its own F: 0.4 when implied (its governing record's CRCL, #1909), 0.8 as a row.
+    // with its own F: 0.8 as a row; implied, it takes its governing record's CRCL (#1909),
+    // and with every decision a record (#2895) that is the decision at 15, which carries the
+    // LOCF row (CRCL 100, F 0.8) — so the two runs agree. Before #2895 it was obs@18's 50
+    // (F 0.4).
     let e = |dt: f64| (-0.1f64 * dt).exp();
     let ipred18 = |f12: f64, f15: f64| {
         100.0 * (0.8 + 0.8) * e(18.0) + 100.0 * f12 * e(6.0) + 100.0 * f15 * e(3.0)
     };
-    for (subject, f12, kind) in [(addl, 0.4, "ADDL"), (rows, 0.8, "rows")] {
+    for (subject, f12, kind) in [(addl, 0.8, "ADDL"), (rows, 0.8, "rows")] {
         let (res, seen) = run_capture_1148(&model, subject, &[0.0, 15.0]);
         assert_eq!(
             crcl_seen_at_1148(&seen, 15.0),
@@ -9361,11 +8693,7 @@ fn assert_decision_skips_the_implied_dose(model_src: &str, label: &str) {
             "{label}/{kind}: the decision at 15 must read the latest record's CRCL 100, not \
              the 50 first recorded at 18"
         );
-        let (got, want, future) = (
-            ipred_at_1148(&res, 18.0),
-            ipred18(f12, 0.8),
-            ipred18(f12, 0.4),
-        );
+        let (got, want, future) = (ipred_at_1148(&res, 18.0), ipred18(f12, 0.8), ipred18(f12, 0.4));
         assert!(
             (got - want).abs() <= band_1148(want),
             "{label}/{kind}: IPRED@18 = {got}; the bolus at 15 under CRCL 100 gives {want:.6}, \
@@ -9419,8 +8747,7 @@ fn trough_tie_2532_population() -> Population {
 /// Run the #2532 subject with a holding controller that records the state it reads at each
 /// decision; returns the run and those `(t, central)` reads.
 fn run_trough_tie_2532(
-    model: &CompiledModel,
-    seed: u64,
+    model: &CompiledModel, seed: u64,
 ) -> (AdaptiveSimulationResult, Vec<(f64, f64)>) {
     let pop = trough_tie_2532_population();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -9455,7 +8782,7 @@ fn iov_trough_before_a_cotimed_base_dose_reads_pre_dose_2532() {
     let decisions = [0.0, 18.0];
     let (res, reads) = run_trough_tie_2532(&model, seed);
 
-    let eta_bsv = reconstruct_eta_bsv(&model, seed);
+    let eta_bsv = reconstruct_eta_bsv(&model, seed, "1");
     let kappas = reconstruct_kappas(&model, seed, "1", decisions.len());
     assert!(
         (kappas[0][0] - kappas[1][0]).abs() > 1e-3,
@@ -9472,11 +8799,7 @@ fn iov_trough_before_a_cotimed_base_dose_reads_pre_dose_2532() {
         .iter()
         .map(|d| crate::pk::occasion_of(&decisions, d.time).expect("dose in a window") as u32)
         .collect();
-    assert_eq!(
-        static_subject.occasions,
-        vec![0, 1, 1],
-        "the trough is in window 1"
-    );
+    assert_eq!(static_subject.occasions, vec![0, 1, 1], "the trough is in window 1");
     let preds = crate::pk::predict_iov(
         &model,
         &static_subject,
@@ -9525,16 +8848,10 @@ fn non_iov_trough_before_a_cotimed_base_dose_stays_pre_dose_2532() {
     let (res, reads) = run_trough_tie_2532(&model, 7);
     let trough = 100.0 * (-1.8f64).exp(); // 16.529889
     let ipred: Vec<f64> = res.trajectories.iter().map(|t| t.ipred).collect();
-    let want = [
-        100.0 * (-0.6f64).exp(),
-        trough,
-        trough * (-1.2f64).exp() + 100.0 * (-1.2f64).exp(),
-    ];
+    let want =
+        [100.0 * (-0.6f64).exp(), trough, trough * (-1.2f64).exp() + 100.0 * (-1.2f64).exp()];
     for (got, want) in ipred.iter().zip(want) {
-        assert!(
-            (got - want).abs() < 1e-6,
-            "IPRED {got} != closed form {want}"
-        );
+        assert!((got - want).abs() < 1e-6, "IPRED {got} != closed form {want}");
     }
     assert!(
         (reads[1].1 - trough).abs() < 1e-6,
@@ -9545,14 +8862,11 @@ fn non_iov_trough_before_a_cotimed_base_dose_stays_pre_dose_2532() {
 
 #[test]
 fn constant_path_trough_at_a_derived_break_agrees_with_predict_2532() {
-    // #2532 review r1: the dose rule moved only on the time-varying walk. On the constant
-    // path the frozen replay is the static engine, which stays band-only (first break) with
-    // its dual / state twins (#2534), so the driver must too — this pins the two together.
-    // An infusion of 2.96 at RATE 1 from 5.1 ends at `5.1 + 2.96`, one ULP below 8.06: a
-    // derived break with the reader's nudged trough on it, and the bolus at 8.06 inside its
-    // band. Handing the constant driver the real next break fires that bolus one break later
-    // than the replay does, and the verifier refuses the run. Agreement, not a value: when
-    // #2534 moves the static engine, both sides move together.
+    // #2532 review r1: on the constant path the frozen replay is the static engine, so the
+    // driver must fire each dose at the break the engine does, or the verifier refuses the
+    // run. An infusion of 2.96 at RATE 1 from 5.1 ends at `5.1 + 2.96`, one ULP below 8.06:
+    // a derived break with the reader's nudged trough on it, and the bolus at 8.06 inside
+    // its band. Since #2534 both fire that bolus at its own break; this pins the two together.
     let csv = "ID,TIME,DV,EVID,AMT,RATE,CMT,MDV
 1,0,0,1,100,0,1,1
 1,5.1,0,1,2.96,1,1,1
@@ -9564,16 +8878,8 @@ fn constant_path_trough_at_a_derived_break_agrees_with_predict_2532() {
     std::io::Write::write_all(&mut f, csv.as_bytes()).unwrap();
     let pop = crate::io::datareader::read_nonmem_csv(f.path(), None, None).unwrap();
     let trough = pop.subjects[0].obs_times[0];
-    assert_eq!(
-        trough,
-        8.06f64.next_down(),
-        "premise: the reader nudged the trough"
-    );
-    assert_eq!(
-        5.1 + 2.96,
-        trough,
-        "premise: the infusion ends on the trough's bits"
-    );
+    assert_eq!(trough, 8.06f64.next_down(), "premise: the reader nudged the trough");
+    assert_eq!(5.1 + 2.96, trough, "premise: the infusion ends on the trough's bits");
 
     let model = parse_model_string(ODE_NO_IIV).expect("parse ODE model");
     let opts = AdaptiveSimulateOptions {
@@ -9662,15 +8968,9 @@ fn start_interval_off_grid_is_refused_before_any_subject() {
     assert!(msg.contains("t=12 and t=24"), "{msg}");
     // The grid is named as the caller wrote it (`decision_times`), not as the declarative
     // block's `at`.
-    assert!(
-        msg.contains("every due time must land on a point of `decision_times`"),
-        "{msg}"
-    );
+    assert!(msg.contains("every due time must land on a point of `decision_times`"), "{msg}");
     assert!(!msg.contains("`at`"), "{msg}");
-    assert!(
-        !msg.contains("subject"),
-        "refused before any subject: {msg}"
-    );
+    assert!(!msg.contains("subject"), "refused before any subject: {msg}");
     // A non-positive interval is refused the same way.
     opts.start_interval = Some(0.0);
     let err = simulate_adaptive(&model, &pop, &model.default_params, 1, fixed_bolus, &opts)
@@ -9683,11 +8983,7 @@ fn start_interval_off_grid_is_refused_before_any_subject() {
     let err = simulate_adaptive(&model, &pop, &model.default_params, 1, fixed_bolus, &opts)
         .expect_err("1e-10 cannot advance on this grid");
     assert_eq!(err.code(), Some("E_ADAPTIVE_OPTIONS"), "{err}");
-    assert!(
-        err.to_string()
-            .contains("shorter than the review grid's matching tolerance"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("shorter than the review grid's matching tolerance"), "{err}");
 }
 
 /// A controller's `SetInterval` that lands off the grid is a controller-action refusal that
@@ -9784,16 +9080,14 @@ fn iov_decision_before_the_first_record_verifies_and_matches_predict_iov_2125() 
         .expect("a decision before the first record passes the replay verifier");
     assert_eq!(res.ledger.len(), 1, "one bolus, at 2");
 
-    let eta_bsv = reconstruct_eta_bsv(&model, seed);
+    let eta_bsv = reconstruct_eta_bsv(&model, seed, "1");
     let kappas = reconstruct_kappas(&model, seed, "1", decisions.len());
     assert!(
         (kappas[0][0] - kappas[1][0]).abs() > 1e-3,
         "the two windows' κ must differ, else the occasion is unobserved"
     );
     let mut static_subject = pop.subjects[0].clone();
-    static_subject
-        .doses
-        .push(crate::types::DoseEvent::new(2.0, 100.0, 1, 0.0, false, 0.0));
+    static_subject.doses.push(crate::types::DoseEvent::new(2.0, 100.0, 1, 0.0, false, 0.0));
     static_subject.occasions = static_subject
         .obs_times
         .iter()
@@ -9842,4 +9136,394 @@ fn iov_decision_before_the_first_record_verifies_and_matches_predict_iov_2125() 
     // The hold at 0.5 read the seeded state, not a decayed one.
     let reads = seen.lock().unwrap().clone();
     assert_eq!(reads[0], (0.5, 100.0));
+}
+
+/// Under IOV the adaptive run equals `predict_iov` on its static equivalent (#2771, #2895)
+/// on every record layout: the realized doses plus an `EVID=2` record at each decision with
+/// no data row, every row's occasion its decision window. A fixed bolus at decisions 0, 24,
+/// 48 and 72.
+///
+/// Until #2895 this test asserted that the last three layouts *differ* (5.3e-2, 4.5e-1 and
+/// 9.4e-2). Those gaps were mostly the reference's: it handed `predict_iov` the κ in
+/// decision order, while `predict_iov` indexes them by `iov_occasion_groups` (observation
+/// occasions first), which differs exactly on these layouts. Against a correct reference
+/// main was 1.7e-3 / 1.9e-3 apart on them, the engine side #2895 fixed.
+///
+/// Measured on macOS arm64: bit-identical on all seven layouts.
+#[test]
+fn adaptive_equals_predict_iov_when_a_record_follows_each_dose_within_its_occasion() {
+    let model = parse_model_string(ODE_IOV).expect("parse IOV ODE model");
+    let decisions = vec![0.0, 24.0, 48.0, 72.0];
+    let seed = 20260708u64;
+    let layouts: [&[f64]; 7] = [
+        &[0.0, 24.0, 48.0, 72.0],
+        &[0.0, 23.0, 47.0, 71.0],
+        &[0.0, 30.0, 47.0, 71.0],
+        &[0.0, 23.0, 47.0],
+        &[0.0, 12.0, 48.0, 72.0],
+        &[0.0, 23.0, 50.0, 71.0],
+        &[0.0, 72.0],
+    ];
+
+    // The η and κ the run draws, as in `adaptive_iov_matches_predict_iov_with_reconstructed_kappa`.
+    let eta_bsv = reconstruct_eta_bsv(&model, seed, "1");
+    let omega_iov = model.default_params.omega_iov.as_ref().expect("omega_iov");
+    let base = crate::sim::adaptive::subject_kappa_base_seed(seed, "1", 1);
+    let kappas: Vec<Vec<f64>> = (0..decisions.len())
+        .map(|g| {
+            let z: Vec<f64> = (0..model.n_kappa)
+                .map(|k| crate::sim::adaptive::kappa_standard_normal(base, g, k))
+                .collect();
+            (&omega_iov.chol * nalgebra::DVector::from_column_slice(&z)).iter().copied().collect()
+        })
+        .collect();
+    for pair in kappas.windows(2) {
+        assert!(
+            (pair[0][0] - pair[1][0]).abs() > 0.05,
+            "κ must differ across adjacent occasions for the fixture to see it: {kappas:?}"
+        );
+    }
+
+    for obs in layouts {
+        let pop = population(vec![subj("1", obs.to_vec(), vec![])]);
+        let opts = AdaptiveSimulateOptions {
+            seed: Some(seed),
+            decision_times: decisions.clone(),
+            ..Default::default() // verify = true: the frozen replay passes on every layout
+        };
+        let res = simulate_adaptive(&model, &pop, &model.default_params, 1, fixed_bolus, &opts)
+            .expect("adaptive IOV sim runs and passes the default verifier");
+        assert_eq!(res.ledger.len(), 4, "{obs:?}: a dose at every decision");
+
+        let static_doses: Vec<DoseEvent> = res
+            .ledger
+            .iter()
+            .map(|e| DoseEvent::new(e.time, e.amt, e.cmt, e.rate, false, 0.0))
+            .collect();
+        let occasion = |t: f64| crate::pk::occasion_of(&decisions, t).expect("in a window") as u32;
+        let mut static_subject = subj("1", obs.to_vec(), static_doses);
+        static_subject.occasions = obs.iter().map(|&t| occasion(t)).collect();
+        static_subject.dose_occasions = res.ledger.iter().map(|e| occasion(e.time)).collect();
+        let records: Vec<f64> = decisions.iter().copied().filter(|t| !obs.contains(t)).collect();
+        static_subject.pk_only_occasions = records.iter().map(|&t| occasion(t)).collect();
+        static_subject.pk_only_raw_times = records.clone();
+        static_subject.pk_only_times = records;
+        let ordered: Vec<Vec<f64>> = crate::stats::likelihood::iov_occasion_groups(&static_subject)
+            .iter()
+            .map(|(o, _)| kappas[*o as usize].clone())
+            .collect();
+        let preds = crate::pk::predict_iov(
+            &model,
+            &static_subject,
+            &model.default_params.theta,
+            &eta_bsv,
+            &ordered,
+        );
+        assert_eq!(res.trajectories.len(), preds.len(), "{obs:?}");
+        let got: Vec<u64> = res.trajectories.iter().map(|t| t.ipred.to_bits()).collect();
+        let want: Vec<u64> = preds.iter().map(|p| p.to_bits()).collect();
+        assert_eq!(got, want, "observations {obs:?}: adaptive must equal predict_iov");
+    }
+}
+
+// ----- #946 PR1.5: outcome metrics are scored on the latent signal -----------------
+
+/// The straddle pair for #946: one spec read under `Ipred` and under `Dv` (assay noise
+/// at the model's own σ, 20% proportional), same seed. The only rule never fires, so
+/// every decision re-issues `start_dose` and the dose schedule — hence the latent
+/// trajectory — cannot depend on the mode. Then the metrics, scored on the latent
+/// signal, must be equal across the pair, while the ledger's `value` must differ
+/// (the noise is still recorded for decision audit).
+///
+/// Regressions it exists to catch: scoring the metrics on `value` again (the `Dv`
+/// metrics move off the `Ipred` ones), and swapping `value`/`latent` at the monitor
+/// loop's constructor (the `Dv` latent stops matching the `Ipred` reading).
+#[test]
+fn dv_monitor_metrics_are_scored_on_latent_signal_946() {
+    let model = parse_model_string(ODE_NO_IIV).expect("parse");
+    let at: Vec<f64> = (0..=10).map(|k| 24.0 * k as f64).collect();
+    let pop = population(vec![subj("1", vec![6.0, 30.0], vec![])]);
+    let window = (9.0, 10.0);
+    let ipred_spec = AdaptiveDosingSpec {
+        observe: Some("central".to_string()),
+        observe_declared_covariates: Vec::new(),
+        with_assay_error: false,
+        assay_cmt: None,
+        at,
+        start_dose: (100.0).into(),
+        route: AdaptiveRoute::Bolus { cmt: 1 },
+        dose_bounds: ((0.0).into(), (1000.0).into()),
+        confirm: 1,
+        levels: None,
+        target_window: Some(window),
+        auc_target: None,
+        round_to: None,
+        dose_knowledge: Default::default(),
+        decision_covariates: Default::default(),
+        // Never fires (an amount is never negative): every decision re-issues 100.
+        rules: vec![AdaptiveRule {
+            op: Comparison::Lt,
+            threshold: -1.0,
+            action: AdaptiveAction::Increase(DoseStep::Percent(25.0)),
+            interval: None,
+        }],
+        intervals: None,
+        start_interval: None,
+    };
+    let dv_spec = AdaptiveDosingSpec {
+        observe: None,
+        with_assay_error: true,
+        assay_cmt: Some(1),
+        ..ipred_spec.clone()
+    };
+    let opts = AdaptiveSimulateOptions { seed: Some(11), ..Default::default() };
+    let ipred =
+        simulate_adaptive_from_spec(&model, &pop, &model.default_params, 1, &ipred_spec, &opts)
+            .expect("ipred run");
+    let dv = simulate_adaptive_from_spec(&model, &pop, &model.default_params, 1, &dv_spec, &opts)
+        .expect("dv run");
+
+    // Precondition: the schedule is mode-independent, so the latent trajectory is too.
+    let schedule = |r: &AdaptiveSimulationResult| {
+        r.ledger.iter().map(|e| (e.time.to_bits(), e.amt.to_bits())).collect::<Vec<_>>()
+    };
+    assert_eq!(schedule(&ipred), schedule(&dv), "the never-firing rule re-issues 100");
+    assert_eq!(ipred.decisions.len(), 11);
+    assert_eq!(dv.decisions.len(), 11);
+
+    let bits = |r: &AdaptiveSimulationResult, f: fn(&ObservedSignal) -> f64| {
+        r.decisions.iter().map(|d| f(&d.observed_signals[0]).to_bits()).collect::<Vec<_>>()
+    };
+    // Ipred: latent == value bit-for-bit.
+    assert_eq!(bits(&ipred, |s| s.latent), bits(&ipred, |s| s.value), "Ipred latent == value");
+    // Dv: its latent is the Ipred reading bit-for-bit (kills a value/latent swap at
+    // the constructor) ...
+    assert_eq!(bits(&dv, |s| s.latent), bits(&ipred, |s| s.value), "Dv latent == Ipred value");
+    // ... while its value carries the assay draw (noise still recorded).
+    assert_ne!(bits(&dv, |s| s.value), bits(&dv, |s| s.latent), "Dv value is noised");
+
+    // The straddle itself: scored on the noised values, the Dv run's metrics would
+    // differ from the latent ones, in the window count *and* the summary. Without
+    // this the equality below could hold for a fixture whose noise moves nothing.
+    let in_window = |vals: &[f64]| vals.iter().filter(|&&v| v >= window.0 && v <= window.1).count();
+    let vals = |r: &AdaptiveSimulationResult, f: fn(&ObservedSignal) -> f64| {
+        r.decisions.iter().map(|d| f(&d.observed_signals[0])).collect::<Vec<_>>()
+    };
+    let (noised, latent) = (vals(&dv, |s| s.value), vals(&dv, |s| s.latent));
+    assert!(noised.iter().chain(&latent).all(|v| v.is_finite()));
+    assert_ne!(
+        in_window(&noised),
+        in_window(&latent),
+        "noise must flip a reading across the window"
+    );
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    assert_ne!(mean(&noised).to_bits(), mean(&latent).to_bits());
+
+    // Latent scoring: the pair's metrics are equal, bit-for-bit.
+    let (mi, md) = (&ipred.metrics[0], &dv.metrics[0]);
+    assert_eq!(md.signal_min.map(f64::to_bits), mi.signal_min.map(f64::to_bits));
+    assert_eq!(md.signal_max.map(f64::to_bits), mi.signal_max.map(f64::to_bits));
+    assert_eq!(md.signal_mean.map(f64::to_bits), mi.signal_mean.map(f64::to_bits));
+    assert_eq!(md.pct_readings_in_window, mi.pct_readings_in_window);
+    assert_eq!(
+        md.pct_readings_in_window,
+        Some(in_window(&latent) as f64 / latent.len() as f64),
+        "pct_readings_in_window counts latent readings in the window"
+    );
+}
+
+// ----- #947: η on a substream keyed by subject id ---------------------------
+
+/// Two correlated η on CL and V, so each η component and Ω's off-diagonal reach IPRED.
+/// `{omega}` is spliced in, so a run's `params` can carry an Ω other than the declared one.
+fn ode_eta_key(omega: &str) -> String {
+    format!(
+        r"
+[parameters]
+  theta TVCL(5.0, 0.1, 50.0)
+  theta TVV(50.0, 1.0, 500.0)
+  block_omega (ETA_CL, ETA_V) = [{omega}]
+  sigma PROP ~ 0.04
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV * exp(ETA_V)
+[structural_model]
+  ode(states=[central])
+[odes]
+  d/dt(central) = -(CL / V) * central
+[scaling]
+  y = central / V
+[error_model]
+  DV ~ proportional(PROP)
+"
+    )
+}
+
+const ETA_KEY_OBS: [f64; 3] = [2.0, 8.0, 20.0];
+const ETA_KEY_SEED: u64 = 947;
+
+fn eta_key_pop(ids: &[&str]) -> Population {
+    population(ids.iter().map(|id| subj(id, ETA_KEY_OBS.to_vec(), vec![])).collect())
+}
+
+fn eta_key_opts(n_reps: usize) -> AdaptiveSimulateOptions {
+    AdaptiveSimulateOptions {
+        seed: Some(ETA_KEY_SEED),
+        decision_times: vec![0.0, 4.0, 12.0],
+        monitors: vec![MonitorSpec::new("A", 1, ObserveMode::Ipred)],
+        n_reps,
+        ..Default::default()
+    }
+}
+
+/// Subject `id`'s IPRED rows in replicate `sim`, in row order. Rep 1 only: the run keeps
+/// no trajectory rows for a later assay rep.
+fn eta_key_rows(r: &AdaptiveSimulationResult, id: &str, sim: usize) -> Vec<u64> {
+    r.trajectories
+        .iter()
+        .filter(|t| t.id == id && t.sim == sim)
+        .map(|t| t.ipred.to_bits())
+        .collect()
+}
+
+/// The `Ipred` signal subject `id` read at each decision of `(sim, rep)`: the η of a
+/// later assay rep is seen here, not in the trajectory rows. Decisions at 4 and 12 read a
+/// concentration that depends on both η.
+fn eta_key_signals(r: &AdaptiveSimulationResult, id: &str, sim: usize, rep: usize) -> Vec<u64> {
+    let v: Vec<u64> = r
+        .decisions
+        .iter()
+        .filter(|d| d.subject == id && d.sim == sim && d.rep == rep)
+        .map(|d| d.observed_signals[0].value.to_bits())
+        .collect();
+    assert_eq!(v.len(), 3, "{id}, sim {sim}, rep {rep}: one signal per decision");
+    v
+}
+
+/// The η a drawn subject runs at is re-derived from its key with no code shared with the
+/// draw: this test's own fold of the key (salt, id hash, `replicate_key(sim, 1, 1)`), its
+/// own `StdRng` normals and its own Cholesky factor of the run's Ω. A second run at that η,
+/// supplied, must give the drawn run's trajectory and every rep's signals bit for bit. The
+/// run's `params` carry an
+/// Ω other than the declared one, so a draw under the declared Ω is seen too (the check
+/// `tests/adaptive_fitted_params.rs` made before it moved to supplied η).
+///
+/// Regressions: the η key keyed by the assay rep (`replicate_key(sim, draw, rep)`) → rep 2
+/// differs; keyed at rep 0 → every row differs; the factor taken from the declared Ω →
+/// every row differs.
+#[test]
+fn drawn_eta_rederives_from_its_id_key() {
+    use crate::sim::adaptive::{combine_seed, replicate_key, stable_hash_str, ETA_PURPOSE_SALT};
+    use rand::SeedableRng;
+    use rand_distr::{Distribution, Normal};
+
+    let model = parse_model_string(&ode_eta_key("0.09, 0.02, 0.04")).expect("parse");
+    let params =
+        parse_model_string(&ode_eta_key("0.16, -0.05, 0.09")).expect("parse").default_params;
+    assert_ne!(params.omega.matrix, model.default_params.omega.matrix, "run Ω is not the declared");
+    let ids = ["3", "7"];
+    let (n_sim, n_reps) = (2, 2);
+    let pop = eta_key_pop(&ids);
+    let opts = eta_key_opts(n_reps);
+    let drawn = simulate_adaptive(&model, &pop, &params, n_sim, fixed_bolus, &opts).expect("drawn");
+
+    let factor = params.omega.matrix.clone().cholesky().expect("Ω is positive definite").l();
+    let rederive = |id: &str, sim: usize| -> Vec<f64> {
+        let key = replicate_key(sim, 1, 1) as u64;
+        let s = combine_seed(ETA_KEY_SEED ^ ETA_PURPOSE_SALT, stable_hash_str(id));
+        let mut rng = rand::rngs::StdRng::seed_from_u64(combine_seed(s, key));
+        let normal = Normal::new(0.0, 1.0).unwrap();
+        let z: Vec<f64> = (0..model.n_eta).map(|_| normal.sample(&mut rng)).collect();
+        (&factor * nalgebra::DVector::from_vec(z)).iter().copied().collect()
+    };
+    for sim in 1..=n_sim {
+        let etas: Vec<Vec<f64>> = ids.iter().map(|id| rederive(id, sim)).collect();
+        for (id, eta) in ids.iter().zip(&etas) {
+            assert!(eta.iter().all(|e| e.is_finite() && e.abs() > 1e-6), "{id}: η {eta:?}");
+        }
+        let table = SuppliedEtas::from_table(
+            ids.iter().map(|s| s.to_string()).collect(),
+            model.eta_names.clone(),
+            etas,
+        )
+        .expect("valid table");
+        let inputs = AdaptiveInputs::new(&params).with_etas(&table);
+        let at = simulate_adaptive_with_inputs(&model, &pop, &inputs, 1, fixed_bolus, &opts)
+            .expect("supplied");
+        for id in ids {
+            let got = eta_key_rows(&drawn, id, sim);
+            assert_eq!(got.len(), ETA_KEY_OBS.len(), "{id}, sim {sim}: row count");
+            assert_eq!(got, eta_key_rows(&at, id, 1), "{id}, sim {sim}: drawn vs re-derived η");
+            for rep in 1..=n_reps {
+                assert_eq!(
+                    eta_key_signals(&drawn, id, sim, rep),
+                    eta_key_signals(&at, id, 1, rep),
+                    "{id}, sim {sim}, rep {rep}: signals at drawn vs re-derived η"
+                );
+            }
+        }
+    }
+}
+
+/// The point of keying η by subject id (#947, option A): subject "7"'s η is the same in a
+/// run of {3, 7, 9}, a run of {7} alone and a run of {9, 7, 3}, in every replicate.
+///
+/// Regression: the sequential draw (one `StdRng` from the seed across subjects) → "7" is
+/// the second draw in the first run and the first in the second, and every row differs.
+#[test]
+fn a_subjects_eta_is_the_same_in_any_subset_and_order() {
+    let model = parse_model_string(&ode_eta_key("0.09, 0.02, 0.04")).expect("parse");
+    let run = |ids: &[&str]| {
+        simulate_adaptive(
+            &model,
+            &eta_key_pop(ids),
+            &model.default_params,
+            2,
+            fixed_bolus,
+            &eta_key_opts(1),
+        )
+        .expect("run")
+    };
+    let (all, alone, reversed) = (run(&["3", "7", "9"]), run(&["7"]), run(&["9", "7", "3"]));
+    for sim in 1..=2 {
+        let want = eta_key_rows(&all, "7", sim);
+        assert_eq!(want.len(), ETA_KEY_OBS.len(), "sim {sim}: row count");
+        assert_eq!(eta_key_rows(&alone, "7", sim), want, "sim {sim}: {{7}} vs {{3, 7, 9}}");
+        assert_eq!(
+            eta_key_rows(&reversed, "7", sim),
+            want,
+            "sim {sim}: {{9, 7, 3}} vs {{3, 7, 9}}"
+        );
+    }
+    // Straddle: the subjects' trajectories differ, so equal rows are not a shared-η artefact.
+    assert_ne!(eta_key_rows(&all, "3", 1), eta_key_rows(&all, "7", 1), "3 and 7 share an η");
+    assert_ne!(eta_key_rows(&all, "7", 1), eta_key_rows(&all, "7", 2), "sims share an η");
+}
+
+/// η stays fixed across the assay replicates of one draw (#946, #947): with no κ and no
+/// assay noise, every rep of a subject reads the same signals, bit for bit.
+///
+/// Regression: the η key keyed by the rep (`replicate_key(sim, draw, rep)`) → reps 2 and 3
+/// differ from rep 1.
+#[test]
+fn eta_is_fixed_across_assay_replicates() {
+    let model = parse_model_string(&ode_eta_key("0.09, 0.02, 0.04")).expect("parse");
+    let n_reps = 3;
+    let res = simulate_adaptive(
+        &model,
+        &eta_key_pop(&["3", "7"]),
+        &model.default_params,
+        1,
+        fixed_bolus,
+        &eta_key_opts(n_reps),
+    )
+    .expect("run");
+    for id in ["3", "7"] {
+        let first = eta_key_signals(&res, id, 1, 1);
+        for rep in 2..=n_reps {
+            assert_eq!(eta_key_signals(&res, id, 1, rep), first, "{id}: rep {rep} vs rep 1");
+        }
+    }
+    // Straddle: the signals see η, so two subjects' differ.
+    assert_ne!(eta_key_signals(&res, "3", 1, 1), eta_key_signals(&res, "7", 1, 1), "3 vs 7");
 }

@@ -64,7 +64,7 @@ const PARALLEL_AT_NONMEM_OPTIMUM: &str = r"
 
 /// 1-cpt mixed zero+first-order model at **NONMEM's final values**
 /// (`nonmem_anchor/results/mixed_zero_first.ext`, MINIMIZATION SUCCESSFUL —
-/// covariance step flagged, see the run's `.lst`). `FZO1 = 1 - FZO` is the declared
+/// covariance step flagged, see the run's `.nm.json`). `FZO1 = 1 - FZO` is the declared
 /// complement. The proportional `sigma` is the SD `√0.0252075 = 0.158769`.
 const MIXED_AT_NONMEM_OPTIMUM: &str = r"
 [parameters]
@@ -103,9 +103,7 @@ const MIXED_AT_NONMEM_OPTIMUM: &str = r"
 /// Evaluate ferx's FOCEI marginal objective at NONMEM's optimum (no outer steps,
 /// NONMEM-equivalent ODE accuracy) on the ferx-keyed matched dataset.
 fn ferx_ofv_at_optimum(model_src: &str, data: &str) -> f64 {
-    let model = parse_full_model(model_src)
-        .expect("anchor model must parse")
-        .model;
+    let model = parse_full_model(model_src).expect("anchor model must parse").model;
     let pop = read_nonmem_csv(Path::new(data), None, None).expect("anchor data must load");
 
     let mut opts = FitOptions::default();
@@ -118,11 +116,7 @@ fn ferx_ofv_at_optimum(model_src: &str, data: &str) -> f64 {
     opts.inner_tol = 1e-6;
 
     let result = fit(&model, &pop, &model.default_params, &opts).expect("anchor fit must run");
-    assert!(
-        result.ofv.is_finite(),
-        "OFV must be finite, got {}",
-        result.ofv
-    );
+    assert!(result.ofv.is_finite(), "OFV must be finite, got {}", result.ofv);
     result.ofv
 }
 

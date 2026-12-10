@@ -76,10 +76,7 @@ struct Refs {
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn bayes_on_a_gamma_clearance_matches_stan() {
     let refs: Refs = serde_json::from_str(
         &std::fs::read_to_string(Path::new("stan_anchor/results/warfarin_gamma_cl.json"))
@@ -135,10 +132,7 @@ fn bayes_on_a_gamma_clearance_matches_stan() {
         worst_rhat = worst_rhat.max(s.rhat);
         let se = (s.mcse * s.mcse + stan.mcse * stan.mcse).sqrt();
         let z = (s.mean - stan.mean).abs() / se;
-        assert!(
-            stan.rhat < 1.01,
-            "the Stan reference for {stan_name} has not converged"
-        );
+        assert!(stan.rhat < 1.01, "the Stan reference for {stan_name} has not converged");
         // The twin's own V/KA posterior is bimodal (R̂ 1.4–1.5 at these bounds); only its
         // converged parameters serve as the "must differ" reference.
         let zt = if twin.rhat < 1.01 {
@@ -157,10 +151,7 @@ fn bayes_on_a_gamma_clearance_matches_stan() {
             farthest_from_twin = (zt, ferx_name);
         }
     }
-    assert!(
-        worst_rhat < 1.01,
-        "ferx's chains disagree: worst R̂ {worst_rhat:.3}"
-    );
+    assert!(worst_rhat < 1.01, "ferx's chains disagree: worst R̂ {worst_rhat:.3}");
     assert!(worst.0 < Z_MAX, "worst {:.2} SE ({})", worst.0, worst.1);
     assert!(
         farthest_from_twin.0 > TWIN_Z_MIN,

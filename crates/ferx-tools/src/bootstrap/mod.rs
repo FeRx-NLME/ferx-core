@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use ferx_core::cancel::is_cancelled;
+use ferx_core::columns::{ambiguous_column_message, column_match, ColumnMatch};
 use ferx_core::types::CovarianceFallback;
 use ferx_core::{
     fit, CancelFlag, CompiledModel, FitOptions, FitResult, ModelParameters, OmegaMatrix,
@@ -55,11 +56,7 @@ pub enum BootstrapEvent {
     /// actually do. `replicates` is what is still to be fitted, so a `--resume`
     /// run reports what is left rather than what the whole run was, and
     /// `reused` is what it read off disk instead.
-    Started {
-        replicates: usize,
-        reused: usize,
-        base_fit: bool,
-    },
+    Started { replicates: usize, reused: usize, base_fit: bool },
     /// The fit on the original dataset finished. Not emitted when there is no
     /// base fit to run (`run_base_model = false`, or a resume that reuses it).
     BaseFitDone,
@@ -97,12 +94,7 @@ pub enum BootstrapEvent {
     /// `dofv` is the replicate's Δofv, or `None` when it was skipped (the
     /// replicate's own fit failed) or the evaluation failed — the empty
     /// `delta_ofv` cell of `raw_results.csv`.
-    DeltaOfvDone {
-        completed: usize,
-        total: usize,
-        sample: usize,
-        dofv: Option<f64>,
-    },
+    DeltaOfvDone { completed: usize, total: usize, sample: usize, dofv: Option<f64> },
     /// The run is over. Emitted after the last fit on a run that succeeds, and
     /// on the way out of one that fails, so a sink that has seen `Started` is
     /// always told where to stop. On success the summary and the CSV artefacts
@@ -175,10 +167,7 @@ struct FinishGuard<'a> {
 
 impl<'a> FinishGuard<'a> {
     fn new(progress: Option<ProgressFn<'a>>) -> Self {
-        Self {
-            progress,
-            pending: true,
-        }
+        Self { progress, pending: true }
     }
 
     fn finish(&mut self) {
@@ -542,11 +531,7 @@ fn is_fixed(template: &ModelParameters, coord: Coord) -> bool {
 /// silently means something different the moment an eta is added.
 pub fn parameter_names(template: &ModelParameters) -> Vec<String> {
     let eta = &template.omega.eta_names;
-    let kappa = template
-        .omega_iov
-        .as_ref()
-        .map(|iov| iov.eta_names.clone())
-        .unwrap_or_default();
+    let kappa = template.omega_iov.as_ref().map(|iov| iov.eta_names.clone()).unwrap_or_default();
     coordinates(template)
         .into_iter()
         .map(|c| match c {
@@ -598,8 +583,7 @@ pub fn flatten_estimates(template: &ModelParameters, result: &FitResult) -> Vec<
 /// where core does not report an SE: `se_kappa` carries only the IOV diagonal
 /// variances, so an IOV covariance has no reported SE at all.
 fn flat_standard_errors(
-    template: &ModelParameters,
-    result: &FitResult,
+    template: &ModelParameters, result: &FitResult,
 ) -> Option<Vec<Option<f64>>> {
     result.se_theta.as_ref()?;
     let n_eta = template.omega.dim();
@@ -658,10 +642,7 @@ pub fn params_from_estimates(template: &ModelParameters, flat: &[f64]) -> ModelP
         template.omega.diagonal,
         template.omega.free_mask.clone(),
     );
-    params.sigma = SigmaVector {
-        values: sigma,
-        names: template.sigma.names.clone(),
-    };
+    params.sigma = SigmaVector { values: sigma, names: template.sigma.names.clone() };
     params.omega_iov = match (omega_iov, &template.omega_iov) {
         (Some(m), Some(t)) => Some(OmegaMatrix::from_matrix_with_mask(
             m,
@@ -684,14 +665,10 @@ pub fn params_from_estimates(template: &ModelParameters, flat: &[f64]) -> ModelP
 /// never declares as a covariate (so it is not on the subject at all), and the
 /// values are compared as *strings*, so a non-numeric group label works.
 ///
-/// Enforces PsN's rule that the column take exactly one value per individual —
-/// "the algorithm requires that an individual can unambiguously be categorized
-/// according to the stratification variable" — naming the offending subject.
+/// Enforces that the column takes exactly one value per individual, as PsN also
+/// requires, naming the offending subject.
 pub fn strata_from_csv(
-    data_path: &str,
-    column_map: &[(String, String)],
-    population: &Population,
-    stratify_on: &str,
+    data_path: &str, column_map: &[(String, String)], population: &Population, stratify_on: &str,
 ) -> Result<Strata, String> {
     let id_header = column_map
         .iter()
@@ -705,22 +682,16 @@ pub fn strata_from_csv(
         .map_err(|e| format!("--stratify-on: cannot read the header row of `{data_path}`: {e}"))?
         .clone();
 
-    let find = |name: &str| {
-        headers
-            .iter()
-            .position(|h| h.trim().eq_ignore_ascii_case(name))
-    };
-    let id_col = id_header
-        .as_deref()
-        .and_then(find)
-        .or_else(|| find("ID"))
+    let trimmed: Vec<&str> = headers.iter().map(str::trim).collect();
+    let id_col = id_column(&trimmed, id_header.as_deref())?
         .ok_or_else(|| format!("--stratify-on: no ID column found in `{data_path}`"))?;
-    let strat_col = find(stratify_on).ok_or_else(|| {
-        format!(
-            "--stratify-on: column `{stratify_on}` is not in `{data_path}`. Columns present: {:?}",
-            headers.iter().collect::<Vec<_>>()
-        )
-    })?;
+    let strat_col = header_match(&trimmed, stratify_on, &format!("--stratify-on `{stratify_on}`"))?
+        .ok_or_else(|| {
+            format!(
+                "--stratify-on: column `{stratify_on}` is not in `{data_path}`. Columns present: {:?}",
+                headers.iter().collect::<Vec<_>>()
+            )
+        })?;
 
     let mut by_id: HashMap<String, String> = HashMap::new();
     for record in reader.records() {
@@ -760,6 +731,52 @@ pub fn strata_from_csv(
     Ok(Strata::from_labels(&labels, stratify_on))
 }
 
+/// The header a user-written name reads, by `column_match` (#3532): the header
+/// spelt as written, else the one it is the all-upper or all-lower spelling of.
+/// `Ok(None)` when none matches; `Err` when several do and none is spelt as written.
+fn header_match(headers: &[&str], name: &str, what: &str) -> Result<Option<usize>, String> {
+    match column_match(headers.iter().copied().zip(0..), name) {
+        ColumnMatch::One(i) => Ok(Some(i)),
+        ColumnMatch::None => Ok(None),
+        ColumnMatch::Ambiguous(names) => Err(format!(
+            "E_BOOTSTRAP_AMBIGUOUS_COLUMN: {}",
+            ambiguous_column_message(what, "columns", &names)
+        )),
+    }
+}
+
+/// The subject-id column of the header row (#3532). A `[data]`-mapped header
+/// (`ID = Subj`) is user-written and resolves through `header_match`; absent, it
+/// is an error, as in the data reader, never a fall-back to `ID`. The canonical
+/// `ID` reads a header of any casing but refuses case twins (`ID,id`). Once the
+/// reader applies the same rule (#3529 for `ID` twins, #3530 for the mapped
+/// header), the bootstrap and the reader cannot read different columns for one role.
+// TODO(#3529): call the reader's shared record-column twin check once it lands.
+fn id_column(headers: &[&str], mapped: Option<&str>) -> Result<Option<usize>, String> {
+    if let Some(mapped) = mapped {
+        let what = format!("--stratify-on: the `[data]` ID column `{mapped}`");
+        return match header_match(headers, mapped, &what)? {
+            Some(i) => Ok(Some(i)),
+            None => Err(format!(
+                "{what} is not in the dataset headers {}",
+                headers.iter().map(|h| format!("`{h}`")).collect::<Vec<_>>().join(", ")
+            )),
+        };
+    }
+    let ids: Vec<usize> =
+        (0..headers.len()).filter(|&i| headers[i].eq_ignore_ascii_case("ID")).collect();
+    match ids[..] {
+        [] => Ok(None),
+        [i] => Ok(Some(i)),
+        _ => Err(format!(
+            "E_DATA_AMBIGUOUS_RECORD_COLUMN: --stratify-on: the headers {} are case twins of \
+             the record column `ID`, so it cannot be told which one holds the subject id. \
+             Rename all but one",
+            ids.iter().map(|&i| format!("`{}`", headers[i])).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
 // ── the run ─────────────────────────────────────────────────────────────────
 
 /// Fit options for a replicate: quiet, single-threaded, no covariance step
@@ -786,9 +803,7 @@ pub fn strata_from_csv(
 /// whatever the model file's own `FitOptions` carried and a run without one is
 /// left exactly as it was.
 fn replicate_options(
-    base: &FitOptions,
-    keep_covariance: bool,
-    cancel: &Option<CancelFlag>,
+    base: &FitOptions, keep_covariance: bool, cancel: &Option<CancelFlag>,
 ) -> FitOptions {
     let mut o = base.clone();
     o.verbose = false;
@@ -853,17 +868,11 @@ fn diagnostics_from(result: &FitResult) -> (bool, bool, bool) {
     let near_boundary = ferx_core::estimate_near_boundary(result);
     let cov_ok = ferx_core::check_strictness(
         result,
-        &Strictness {
-            require_covariance: true,
-            ..Strictness::none()
-        },
+        &Strictness { require_covariance: true, ..Strictness::none() },
     )
     .passed;
     let cov_warnings = result.warnings_structured.iter().any(|w| {
-        matches!(
-            w.category,
-            WarningCode::CovarianceRegularized | WarningCode::CovarianceStep
-        )
+        matches!(w.category, WarningCode::CovarianceRegularized | WarningCode::CovarianceStep)
     });
     (near_boundary, cov_ok, cov_warnings)
 }
@@ -918,8 +927,7 @@ fn reject_mixture_model(params: &ModelParameters) -> Result<(), String> {
 /// Resampling with replacement necessarily renames the duplicate copies of a
 /// subject (see [`resample::build_population`]), so a model that reads `ID` as a
 /// covariate would silently see different values than it did in the base fit.
-/// PsN documents the same hazard as a known bug — "model code that relies on ID
-/// numbers will lead to errors" — and leaves it to the user. Fail instead.
+/// PsN documents the same hazard and leaves it to the user. Fail instead.
 fn reject_id_dependent_model(model: &CompiledModel) -> Result<(), String> {
     reject_id_dependent(&model.referenced_covariates)
 }
@@ -928,22 +936,19 @@ fn reject_id_dependent_model(model: &CompiledModel) -> Result<(), String> {
 /// unit-tested without constructing a whole [`CompiledModel`].
 fn reject_id_dependent(referenced: &[String]) -> Result<(), String> {
     if referenced.iter().any(|c| c.eq_ignore_ascii_case("id")) {
-        return Err(
-            "this model uses `ID` as a covariate, which the bootstrap cannot support: \
+        return Err("this model uses `ID` as a covariate, which the bootstrap cannot support: \
              resampling with replacement draws the same subject more than once, and the \
              copies must enter the fit as independent individuals, so their IDs are \
              necessarily renamed. Re-express the covariate on a column that describes the \
              subject (study, arm, group) rather than identifies it."
-                .to_string(),
-        );
+            .to_string());
     }
     Ok(())
 }
 
 /// Run the bootstrap.
 pub fn run_bootstrap(
-    prepared: &PreparedRun,
-    options: &BootstrapOptions,
+    prepared: &PreparedRun, options: &BootstrapOptions,
 ) -> Result<BootstrapResult, BootstrapError> {
     run_bootstrap_with_progress(prepared, options, None)
 }
@@ -968,9 +973,7 @@ pub fn run_bootstrap(
 /// recorded: its `Err` cannot be told apart from a genuine failure, and a
 /// failure is what `resume` declines to refit.
 pub fn run_bootstrap_with_progress(
-    prepared: &PreparedRun,
-    options: &BootstrapOptions,
-    progress: Option<ProgressFn<'_>>,
+    prepared: &PreparedRun, options: &BootstrapOptions, progress: Option<ProgressFn<'_>>,
 ) -> Result<BootstrapResult, BootstrapError> {
     let emit = |event: BootstrapEvent| {
         if let Some(sink) = progress {
@@ -992,12 +995,8 @@ pub fn run_bootstrap_with_progress(
 
     let template = &prepared.init_params;
     let names = parameter_names(template);
-    let subject_ids: Vec<String> = prepared
-        .population
-        .subjects
-        .iter()
-        .map(|s| s.id.clone())
-        .collect();
+    let subject_ids: Vec<String> =
+        prepared.population.subjects.iter().map(|s| s.id.clone()).collect();
 
     let strata = match &options.stratify_on {
         None => Strata::unstratified(subject_ids.len()),
@@ -1023,12 +1022,8 @@ pub fn run_bootstrap_with_progress(
         .collect();
 
     // ── resume ──────────────────────────────────────────────────────────────
-    let manifest = RunManifest::new(
-        options,
-        prepared.model_hash.clone(),
-        prepared.data_hash.clone(),
-        &names,
-    );
+    let manifest =
+        RunManifest::new(options, prepared.model_hash.clone(), prepared.data_hash.clone(), &names);
     let (reused_original, reused) = if options.resume {
         let dir = options
             .directory
@@ -1076,11 +1071,8 @@ pub fn run_bootstrap_with_progress(
     };
 
     // ── the base fit ────────────────────────────────────────────────────────
-    let base_options = replicate_options(
-        &prepared.parsed.fit_options,
-        options.keep_covariance,
-        &cancel,
-    );
+    let base_options =
+        replicate_options(&prepared.parsed.fit_options, options.keep_covariance, &cancel);
     let original = match reused_original {
         // A resumed run must **not** refit the base model. `--update-inits`
         // starts every replicate from its estimates, and a second fit can land
@@ -1164,12 +1156,7 @@ pub fn run_bootstrap_with_progress(
         }
         let population = resample::build_population(&prepared.population, replicate);
         let started = Instant::now();
-        let outcome = fit(
-            &prepared.parsed.model,
-            &population,
-            &replicate_init,
-            &base_options,
-        );
+        let outcome = fit(&prepared.parsed.model, &population, &replicate_init, &base_options);
         let seconds = started.elapsed().as_secs_f64();
         let mut how = ReplicateOutcome::Failed;
         let result = match outcome {
@@ -1228,11 +1215,8 @@ pub fn run_bootstrap_with_progress(
         Some(result)
     };
 
-    let todo: Vec<Replicate> = draws
-        .iter()
-        .filter(|d| !already_done.contains(&d.index))
-        .cloned()
-        .collect();
+    let todo: Vec<Replicate> =
+        draws.iter().filter(|d| !already_done.contains(&d.index)).cloned().collect();
 
     // Exactly `width` replicates are live at once (#1329). The previous shape —
     // a `par_iter` over `todo` on a `width`-worker pool — bounded the *workers*
@@ -1322,9 +1306,7 @@ pub fn run_bootstrap_with_progress(
 /// the only unsafe outcome is *keeping* a row that does not belong to this run,
 /// which is what [`RunManifest::check_compatible`] rules out.
 fn load_resumable(
-    dir: &std::path::Path,
-    manifest: &RunManifest,
-    options: &BootstrapOptions,
+    dir: &std::path::Path, manifest: &RunManifest, options: &BootstrapOptions,
 ) -> Result<(Option<ReplicateResult>, Vec<ReplicateResult>), String> {
     let raw = journal::raw_results_path(dir);
     if !raw.exists() {
@@ -1373,25 +1355,22 @@ fn load_resumable(
     // caller asked not to have. Through the CLI the manifest refuses that
     // transition before reaching here (it also changes where every replicate
     // starts); this covers a library caller that built its own manifest.
-    let original = original
-        .filter(|_| options.run_base_model)
-        .filter(|r| keep(r));
+    let original = original.filter(|_| options.run_base_model).filter(|r| keep(r));
     Ok((original, kept))
 }
 
 /// Recompute the summary of a finished run from its `raw_results.csv`, under a
 /// different set of exclusion criteria — PsN's `-summarize`.
 ///
-/// Refits nothing. This is what the "too many samples were filtered out" case in
-/// the PsN guide's recovery section asks for: the estimates are already on disk,
+/// Refits nothing. This serves a run whose filters excluded more replicates than
+/// intended: the estimates are already on disk,
 /// and so are the diagnostics the filters read, so changing
 /// `--no-skip-minimization-terminated` (say) is a re-read, not a re-run.
 ///
 /// Rewrites `bootstrap_results.csv` and `bootstrap_diagnostics.csv` in place and
 /// returns the new summary.
 pub fn resummarize(
-    directory: &std::path::Path,
-    options: &BootstrapOptions,
+    directory: &std::path::Path, options: &BootstrapOptions,
 ) -> Result<BootstrapSummary, String> {
     options.validate()?;
     let raw = directory.join("raw_results.csv");
@@ -1446,14 +1425,9 @@ pub fn resummarize(
 // name the same values once more for one call site.
 #[allow(clippy::too_many_arguments)]
 fn compute_delta_ofv(
-    prepared: &PreparedRun,
-    template: &ModelParameters,
-    ofv_original: f64,
-    base_options: &FitOptions,
-    replicates: &mut [ReplicateResult],
-    width: usize,
-    progress: Option<ProgressFn<'_>>,
-    cancel: &Option<CancelFlag>,
+    prepared: &PreparedRun, template: &ModelParameters, ofv_original: f64,
+    base_options: &FitOptions, replicates: &mut [ReplicateResult], width: usize,
+    progress: Option<ProgressFn<'_>>, cancel: &Option<CancelFlag>,
 ) -> Result<(), String> {
     let mut eval = base_options.clone();
     eval.outer_maxiter = 0;
@@ -1511,9 +1485,7 @@ fn compute_delta_ofv(
 /// `Some(0)` is one lane rather than none, matching the old `Some(_)` arm, which
 /// ran the replicates serially.
 fn replicate_lane_width(threads: Option<usize>, n_todo: usize) -> usize {
-    threads
-        .unwrap_or_else(rayon::current_num_threads)
-        .clamp(1, n_todo.max(1))
+    threads.unwrap_or_else(rayon::current_num_threads).clamp(1, n_todo.max(1))
 }
 
 /// Non-fixed parameters — the chi-square degrees of freedom for the Δofv
@@ -1525,10 +1497,7 @@ fn count_estimated(template: &ModelParameters) -> usize {
     // two flags. Getting this wrong writes a chi-square reference with too few
     // degrees of freedom, which makes the Δofv distribution look better than it
     // is — the one direction a diagnostic must never fail in.
-    coordinates(template)
-        .into_iter()
-        .filter(|c| !is_fixed(template, *c))
-        .count()
+    coordinates(template).into_iter().filter(|c| !is_fixed(template, *c)).count()
 }
 
 #[cfg(test)]

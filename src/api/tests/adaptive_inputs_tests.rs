@@ -9,7 +9,6 @@ use super::*;
 use crate::diagnostics::EngineError;
 use crate::parser::model_parser::parse_model_string;
 use crate::sim::adaptive::{ControllerCtx, DoseAction, MonitorSpec, ObserveMode};
-use std::collections::HashMap;
 
 // 1-cpt IV ODE with BSV on CL, so a subject's IPRED reads its η.
 const ODE_IIV: &str = r#"
@@ -58,40 +57,20 @@ const OBS: [f64; 4] = [4.0, 20.0, 28.0, 44.0];
 
 /// One subject on the base regimen: 100 at each decision time.
 fn subject(id: &str) -> Subject {
-    let doses: Vec<DoseEvent> = DECISIONS
-        .iter()
-        .map(|&t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0))
-        .collect();
+    let doses: Vec<DoseEvent> =
+        DECISIONS.iter().map(|&t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0)).collect();
     let n = OBS.len();
     let n_dose = doses.len();
     Subject {
-        obs_rgroup: Vec::new(),
         id: id.to_string(),
         doses,
         obs_times: OBS.to_vec(),
-        obs_raw_times: Vec::new(),
         observations: vec![0.0; n],
         obs_cmts: vec![1; n],
-        covariates: HashMap::new(),
-        dose_covariates: Vec::new(),
-        obs_covariates: Vec::new(),
-        pk_only_times: Vec::new(),
-        pk_only_raw_times: Vec::new(),
-        reset_period_times: Vec::new(),
-        pk_only_covariates: Vec::new(),
-        reset_times: Vec::new(),
-        reset_covariates: Vec::new(),
         cens: vec![0; n],
         occasions: vec![1u32; n],
-        obs_l2: Vec::new(),
         dose_occasions: vec![1u32; n_dose],
-        reset_occasions: Vec::new(),
-        pk_only_occasions: Vec::new(),
-        fremtype: Vec::new(),
-        obs_records: vec![],
-        endpoint_covariates: Vec::new(),
-        filled_cells: Vec::new(),
-        simulated_mixnum: None,
+        ..Default::default()
     }
 }
 
@@ -139,8 +118,8 @@ fn ipred(res: &AdaptiveSimulationResult, id: &str, sim: usize) -> Vec<u64> {
     v
 }
 
-/// B2: a supplied subject still consumes its draw from the η stream. Subjects 1 and
-/// 3 must get the η an all-drawn run with the same seed gives them, in both
+/// B2: each η is keyed by its subject id (#947), so a supplied subject 2 moves no
+/// other subject's η. Subjects 1 and 3 must get the η an all-drawn run with the same seed gives them, in both
 /// replicates, while subject 2 (supplied) must not.
 #[test]
 fn supplied_subject_keeps_the_eta_stream_of_the_others() {
@@ -172,11 +151,8 @@ fn supplied_subject_keeps_the_eta_stream_of_the_others() {
             "subject 2, replicate {sim}: its supplied η was not used"
         );
     }
-    let flags: Vec<(&str, usize, bool)> = mixed
-        .metrics
-        .iter()
-        .map(|m| (m.subject.as_str(), m.sim, m.eta_supplied))
-        .collect();
+    let flags: Vec<(&str, usize, bool)> =
+        mixed.metrics.iter().map(|m| (m.subject.as_str(), m.sim, m.eta_supplied)).collect();
     assert_eq!(
         flags,
         vec![
@@ -279,11 +255,7 @@ fn supplied_eta_is_fixed_across_replicates_and_the_assay_reads_params_sigma() {
         "the supplied η was redrawn between replicates"
     );
     let signal = |res: &AdaptiveSimulationResult, sim: usize| -> Vec<f64> {
-        res.decisions
-            .iter()
-            .filter(|d| d.sim == sim)
-            .map(|d| d.observed_signals[0].value)
-            .collect()
+        res.decisions.iter().filter(|d| d.sim == sim).map(|d| d.observed_signals[0].value).collect()
     };
     // Straddle: the assay is redrawn, so the equality above is not between two copies
     // of one replicate.
@@ -298,11 +270,7 @@ fn supplied_eta_is_fixed_across_replicates_and_the_assay_reads_params_sigma() {
     let mut compared = 0;
     let mut worst = 0.0f64;
     for sim in 1..=2 {
-        for ((f, va), vb) in signal(&latent, sim)
-            .iter()
-            .zip(signal(&a, sim))
-            .zip(signal(&b, sim))
-        {
+        for ((f, va), vb) in signal(&latent, sim).iter().zip(signal(&a, sim)).zip(signal(&b, sim)) {
             if *f == 0.0 {
                 continue; // before the first dose: nothing to scale
             }
@@ -374,37 +342,16 @@ fn supplied_eta_refusals_carry_their_code_and_text() {
     let code = "E_SUPPLIED_ETAS".to_string();
 
     assert_eq!(
-        refusal(SuppliedEtas::from_table(
-            vec!["1".into(), "2".into()],
-            names(),
-            vec![vec![0.1]]
-        )),
-        (
-            code.clone(),
-            "2 subject ID(s) but 1 row(s) of η".to_string()
-        )
+        refusal(SuppliedEtas::from_table(vec!["1".into(), "2".into()], names(), vec![vec![0.1]])),
+        (code.clone(), "2 subject ID(s) but 1 row(s) of η".to_string())
     );
     assert_eq!(
-        refusal(SuppliedEtas::from_table(
-            vec!["1".into()],
-            names(),
-            vec![vec![0.1, 0.2]]
-        )),
-        (
-            code.clone(),
-            "subject '1' has 2 η but 1 are named; a row gives every η".to_string()
-        )
+        refusal(SuppliedEtas::from_table(vec!["1".into()], names(), vec![vec![0.1, 0.2]])),
+        (code.clone(), "subject '1' has 2 η but 1 are named; a row gives every η".to_string())
     );
     assert_eq!(
-        refusal(SuppliedEtas::from_table(
-            vec!["1".into()],
-            names(),
-            vec![vec![f64::NAN]]
-        )),
-        (
-            code.clone(),
-            "subject '1' has a non-finite ETA_CL = NaN".to_string()
-        )
+        refusal(SuppliedEtas::from_table(vec!["1".into()], names(), vec![vec![f64::NAN]])),
+        (code.clone(), "subject '1' has a non-finite ETA_CL = NaN".to_string())
     );
     assert_eq!(
         refusal(SuppliedEtas::from_table(
@@ -412,10 +359,44 @@ fn supplied_eta_refusals_carry_their_code_and_text() {
             names(),
             vec![vec![0.1], vec![0.2]]
         )),
-        (
-            code.clone(),
-            "subject ID '1' appears more than once".to_string()
-        )
+        (code.clone(), "subject ID '1' appears more than once".to_string())
+    );
+    // A model that dropped an `omega ETA_Z ~ 0 FIX` placeholder (#3150): η supplied for the
+    // declared shape (both names) are refused, and the refusal says which η is gone.
+    let dropped = parse_model_string(
+        &ODE_IIV
+            .replace(
+                "  omega ETA_CL ~ 0.09
+",
+                "  omega ETA_CL ~ 0.09
+  omega ETA_Z ~ 0 FIX
+",
+            )
+            .replace("exp(ETA_CL)", "exp(ETA_CL + ETA_Z)"),
+    )
+    .expect("parse");
+    assert_eq!(dropped.eta_names, ["ETA_CL"]);
+    let declared_shape = SuppliedEtas::from_table(
+        vec!["1".into()],
+        vec!["ETA_CL".into(), "ETA_Z".into()],
+        vec![vec![0.1, 0.0]],
+    )
+    .expect("table");
+    let pop1 = population(&["1"]);
+    let inputs = AdaptiveInputs::new(&dropped.default_params).with_etas(&declared_shape);
+    let (c, m) = refusal(simulate_adaptive_with_inputs(
+        &dropped,
+        &pop1,
+        &inputs,
+        1,
+        hold_all,
+        &options(1, ObserveMode::Ipred),
+    ));
+    assert_eq!(c, "E_SUPPLIED_ETAS");
+    assert!(
+        m.starts_with("the supplied η are named [ETA_CL, ETA_Z] but the model's are [ETA_CL]; ")
+            && m.contains("Note: W_ZERO_FIX_ETA_DROPPED: omega ETA_Z ~ 0 FIX is held at 0"),
+        "{m}"
     );
     // `from_fit`'s own refusal (a fit of another model) is in
     // `tests/adaptive_supplied_etas.rs`, which has a fit to hand it.
@@ -423,9 +404,7 @@ fn supplied_eta_refusals_carry_their_code_and_text() {
     let pop = population(&["1", "2", "3"]);
     let opts = options(1, ObserveMode::Ipred);
     let run = |e: &SuppliedEtas, policy: UnmatchedSubjects| {
-        let inputs = AdaptiveInputs::new(&model.default_params)
-            .with_etas(e)
-            .with_unmatched(policy);
+        let inputs = AdaptiveInputs::new(&model.default_params).with_etas(e).with_unmatched(policy);
         simulate_adaptive_with_inputs(&model, &pop, &inputs, 1, hold_all, &opts)
     };
     let wrong_names =
@@ -555,4 +534,154 @@ fn unmatched_list_is_capped_at_ten() {
          '8', '9', '10' and 2 more. Supply their η, or pass `UnmatchedSubjects::Draw` to \
          draw theirs from Ω"
     );
+}
+
+// ── #3424 T7: supplied κ (`with_kappas`, `from_fit`) and the by-label resolver ──────────
+
+fn kappa_names() -> Vec<String> {
+    vec!["KAPPA_CL".to_string()]
+}
+
+/// `with_kappas` refuses each malformed table, by its full text. Regressions: delete any
+/// one check → its row is accepted.
+#[test]
+fn with_kappas_refusals_carry_their_code_and_text() {
+    let base = || etas(&[("1", 0.0)]);
+    let code = "E_SUPPLIED_ETAS".to_string();
+    let cases: [(Vec<&str>, Vec<u32>, Vec<Vec<f64>>, &str); 5] = [
+        (
+            vec!["1", "1"],
+            vec![1],
+            vec![vec![0.1], vec![0.2]],
+            "2 subject ID(s), 1 occasion(s) and 2 row(s) of κ; give one of each per row",
+        ),
+        (
+            vec!["1"],
+            vec![1],
+            vec![vec![0.1], vec![0.2]],
+            "1 subject ID(s), 1 occasion(s) and 2 row(s) of κ; give one of each per row",
+        ),
+        (
+            vec!["1"],
+            vec![2],
+            vec![vec![0.1, 0.2]],
+            "subject '1' occasion 2 has 2 κ but 1 are named; a row gives every κ",
+        ),
+        (
+            vec!["1"],
+            vec![2],
+            vec![vec![f64::INFINITY]],
+            "subject '1' occasion 2 has a non-finite KAPPA_CL = inf",
+        ),
+        (
+            vec!["1", "1"],
+            vec![3, 3],
+            vec![vec![0.1], vec![0.2]],
+            "subject '1' occasion 3 appears more than once",
+        ),
+    ];
+    for (ids, occ, rows, text) in cases {
+        let ids = ids.into_iter().map(String::from).collect();
+        assert_eq!(
+            refusal(base().with_kappas(ids, occ, kappa_names(), rows)),
+            (code.clone(), text.to_string())
+        );
+    }
+    // Nearest accepted: the same occasion for two subjects, two occasions for one.
+    let ok = base().with_kappas(
+        vec!["1".into(), "2".into(), "1".into()],
+        vec![3, 3, 4],
+        kappa_names(),
+        vec![vec![0.1], vec![0.2], vec![0.3]],
+    );
+    assert!(ok.is_ok(), "{ok:?}");
+}
+
+/// A subject of `ODE_IOV_ETA_UNREAD` whose observed occasions are 5 then 3, with a
+/// dose-only occasion 8: its groups are [5, 3, 8].
+fn three_occasion_subject(id: &str) -> Subject {
+    let mut s = subject(id);
+    s.occasions = vec![5, 5, 3, 3];
+    s.dose_occasions = vec![8, 3];
+    s
+}
+
+/// The resolver keys κ by label, never by position: rows given out of group order land
+/// on their labels, and a label without a row draws (`None`). Regression: index the
+/// supplied rows by position → the first group (label 5) takes label 3's κ.
+#[test]
+fn supplied_kappa_is_matched_to_each_group_by_label() {
+    let model = parse_model_string(ODE_IOV_ETA_UNREAD).expect("parse");
+    let mut pop = population(&["1"]);
+    pop.subjects[0] = three_occasion_subject("1");
+    let e = SuppliedEtas::from_table(vec!["1".into()], vec!["ETA_V".into()], vec![vec![0.0]])
+        .unwrap()
+        .with_kappas(
+            vec!["1".into(), "1".into()],
+            vec![3, 5],
+            kappa_names(),
+            vec![vec![0.3], vec![0.5]],
+        )
+        .unwrap();
+    let resolved = super::adaptive_inputs::resolve_for_simulate(
+        &model,
+        &pop,
+        &e,
+        None,
+        &model.default_params.theta,
+    )
+    .unwrap();
+    assert_eq!(resolved[0].kappas, Some(vec![Some(vec![0.5]), Some(vec![0.3]), None]));
+    // No κ supplied: every group draws.
+    let eta_only =
+        SuppliedEtas::from_table(vec!["1".into()], vec!["ETA_V".into()], vec![vec![0.0]]);
+    let resolved = super::adaptive_inputs::resolve_for_simulate(
+        &model,
+        &pop,
+        &eta_only.unwrap(),
+        None,
+        &model.default_params.theta,
+    );
+    assert_eq!(resolved.unwrap()[0].kappas, None);
+}
+
+/// `from_fit` on an IOV fit carries each κ̂ under its label: the same as the table form.
+/// Regressions: drop the κ̂ from `from_fit` → no κ; zip the κ̂ with positions instead of
+/// `ebe_kappa_occasions` → other labels.
+#[test]
+fn from_fit_carries_each_kappa_hat_under_its_label() {
+    let model = parse_model_string(ODE_IOV_ETA_UNREAD).expect("parse");
+    let mut fit = crate::types::test_helpers::minimal_fit_result();
+    fit.eta_names = vec!["ETA_V".into()];
+    for (s, eta) in fit.subjects.iter_mut().zip([0.1, -0.2]) {
+        s.eta = nalgebra::DVector::from_vec(vec![eta]);
+    }
+    fit.kappa_names = kappa_names();
+    let k = |v: f64| nalgebra::DVector::from_vec(vec![v]);
+    fit.ebe_kappas = vec![vec![k(0.5), k(0.3), k(0.8)], vec![k(-0.4)]];
+    fit.ebe_kappa_occasions = vec![vec![5, 3, 8], vec![2]];
+    let want = SuppliedEtas::from_table(
+        vec!["S1".into(), "S2".into()],
+        vec!["ETA_V".into()],
+        vec![vec![0.1], vec![-0.2]],
+    )
+    .unwrap()
+    .with_kappas(
+        vec!["S1".into(), "S1".into(), "S1".into(), "S2".into()],
+        vec![5, 3, 8, 2],
+        kappa_names(),
+        vec![vec![0.5], vec![0.3], vec![0.8], vec![-0.4]],
+    )
+    .unwrap();
+    assert_eq!(SuppliedEtas::from_fit(&fit, &model).unwrap(), want);
+    // A model without κ: the η alone, as before #3424.
+    fit.kappa_names.clear();
+    fit.ebe_kappas = vec![Vec::new(), Vec::new()];
+    fit.ebe_kappa_occasions.clear();
+    let eta_only = SuppliedEtas::from_table(
+        vec!["S1".into(), "S2".into()],
+        vec!["ETA_V".into()],
+        vec![vec![0.1], vec![-0.2]],
+    );
+    assert_eq!(SuppliedEtas::from_fit(&fit, &model).unwrap(), eta_only.unwrap());
 }

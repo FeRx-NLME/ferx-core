@@ -11,7 +11,7 @@
 //!
 //! There was no production gate anywhere in `src/api` or `src/estimation` tying the
 //! boolean to a finite objective, so every consumer that keys on it — the R
-//! wrapper, `ferx-tools`' model-space search via `Strictness::require_converged`,
+//! wrapper, `ferx-search`'s model-space search via `Strictness::require_converged`,
 //! an agent reading the fit YAML — was told the run succeeded. #1296 had already
 //! added a warning naming the abandoned walks; a warning is easier to ignore than
 //! a flag is to misread.
@@ -28,8 +28,8 @@ use crate::estimation::outer_optimizer::{
 };
 use crate::parser::model_parser::parse_model_string;
 use crate::types::{BloqMethod, ViFinalOfv, WarningCode, WarningSeverity};
-
-use std::collections::HashMap;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  G1 — the reported regression, end to end
@@ -38,23 +38,7 @@ use std::collections::HashMap;
 /// A one-compartment closed form — no ODE solve, so a chain test that has to run
 /// two real estimators stays inside the Tier-1 time budget.
 fn one_cpt_model() -> CompiledModel {
-    parse_model_string(
-        r#"
-[parameters]
-  theta TVCL(1.0, 0.1, 50.0)
-  theta TVV(10.0, 1.0, 500.0)
-  omega ETA_CL ~ 0.04
-  sigma PROP ~ 0.04
-[individual_parameters]
-  CL = TVCL * exp(ETA_CL)
-  V  = TVV
-[structural_model]
-  pk one_cpt_iv(cl=CL, v=V)
-[error_model]
-  DV ~ proportional(PROP)
-"#,
-    )
-    .expect("parse")
+    parse_model_string(crate::test_models::ONE_CPT_IV_3).expect("parse")
 }
 
 /// The #1296 model: a rapid-equilibrium two-state ODE, benign at `KFAST = 1`.
@@ -93,33 +77,13 @@ pub(super) fn subject_with_dose_time(id: &str, dose_time: f64, scale: f64) -> Su
     let obs_times = vec![0.5, 2.0, 8.0, 24.0];
     let observations = obs_times.iter().map(|t| scale * 50.0 / (1.0 + t)).collect();
     Subject {
-        obs_rgroup: Vec::new(),
         id: id.into(),
         doses: vec![DoseEvent::new(dose_time, 100.0, 1, 0.0, false, 0.0)],
         obs_times,
-        obs_raw_times: Vec::new(),
         observations,
         obs_cmts: vec![1, 1, 1, 1],
-        covariates: HashMap::new(),
-        dose_covariates: Vec::new(),
-        obs_covariates: Vec::new(),
-        pk_only_times: Vec::new(),
-        pk_only_raw_times: Vec::new(),
-        reset_period_times: Vec::new(),
-        pk_only_covariates: Vec::new(),
-        reset_times: Vec::new(),
-        reset_covariates: Vec::new(),
         cens: vec![0; 4],
-        occasions: Vec::new(),
-        obs_l2: Vec::new(),
-        dose_occasions: Vec::new(),
-        reset_occasions: Vec::new(),
-        pk_only_occasions: Vec::new(),
-        fremtype: Vec::new(),
-        obs_records: vec![],
-        endpoint_covariates: Vec::new(),
-        filled_cells: Vec::new(),
-        simulated_mixnum: None,
+        ..Default::default()
     }
 }
 
@@ -139,7 +103,7 @@ fn one_iteration_opts() -> FitOptions {
 /// The fixture is #1296's, unchanged, and the premise it asserts is the reason this
 /// is reachable at all: nothing upstream rejects the population. `check_model_data`
 /// checks dose *attributes* (`ALAG`/`F`/`D`/`R`, #1286), not record *times*, so the
-/// subject reaches the engine, the `timeline_has_non_finite` guard `NaN`-fills it,
+/// subject reaches the engine, the `times_have_non_finite` guard `NaN`-fills it,
 /// and the objective is `NaN` for the whole population — including the healthy
 /// subject, which is #1235's "one bad subject in ten destroys the objective for
 /// everyone".
@@ -204,11 +168,7 @@ fn a_fit_whose_objective_is_nan_is_not_reported_converged() {
         .unwrap_or_else(|| {
             panic!(
                 "the demotion must carry a typed warning naming the objective; got {:?}",
-                result
-                    .warnings_structured
-                    .iter()
-                    .map(|w| &w.message)
-                    .collect::<Vec<_>>()
+                result.warnings_structured.iter().map(|w| &w.message).collect::<Vec<_>>()
             )
         });
     assert_eq!(
@@ -229,11 +189,7 @@ fn a_fit_whose_objective_is_nan_is_not_reported_converged() {
     // and keeps the typed one. Without that explicit de-duplication a user reads
     // the same paragraph twice.
     assert_eq!(
-        result
-            .warnings
-            .iter()
-            .filter(|w| w.contains(NONFINITE_OBJECTIVE_TOKEN))
-            .count(),
+        result.warnings.iter().filter(|w| w.contains(NONFINITE_OBJECTIVE_TOKEN)).count(),
         1,
         "the plain-text warnings must carry it exactly once — that is what the CLI and the \
          fit YAML print: {:?}",
@@ -368,12 +324,7 @@ fn the_gate_rejects_the_finite_sentinel_not_only_nan() {
             msg.contains(what),
             "the message must name which way it failed; ofv = {ofv:?} is `{what}`: {msg}"
         );
-        for other in [
-            "NaN",
-            "infinite",
-            "at the divergence sentinel",
-            "too large to be a fit",
-        ] {
+        for other in ["NaN", "infinite", "at the divergence sentinel", "too large to be a fit"] {
             assert!(
                 other == what || !msg.contains(other),
                 "ofv = {ofv:?} is `{what}`, and the message also says `{other}`: {msg}"
@@ -453,7 +404,7 @@ fn a_run_that_already_failed_still_reports_an_unusable_objective() {
 /// `ViFinalOfv::None`'s argument is that no number is safer than a number that
 /// looks like an OFV and is not one. A blanket "demote whenever the objective is
 /// non-finite" would therefore report `converged: false` for **every default VI
-/// fit** — a false alarm on the common path, and one `ferx-tools`'
+/// fit** — a false alarm on the common path, and one `ferx-search`'s
 /// `require_converged` would turn into a rejected search candidate.
 ///
 /// Both directions are asserted, because either alone is satisfied by a wrong
@@ -471,18 +422,12 @@ fn vi_publishing_no_objective_is_exempt_but_vi_publishing_one_is_not() {
         vi_final_ofv: ViFinalOfv::None,
         ..Default::default()
     };
-    let laplace_vi = FitOptions {
-        vi_final_ofv: ViFinalOfv::Laplace,
-        ..default_vi.clone()
-    };
+    let laplace_vi = FitOptions { vi_final_ofv: ViFinalOfv::Laplace, ..default_vi.clone() };
 
     assert!(publishes_no_objective(EstimationMethod::Vi, &default_vi));
     assert!(!publishes_no_objective(EstimationMethod::Vi, &laplace_vi));
     // Not a property of the method on its own, and not one any other method has.
-    assert!(!publishes_no_objective(
-        EstimationMethod::FoceI,
-        &default_vi
-    ));
+    assert!(!publishes_no_objective(EstimationMethod::FoceI, &default_vi));
 
     let mut converged = true;
     assert!(
@@ -495,10 +440,7 @@ fn vi_publishing_no_objective_is_exempt_but_vi_publishing_one_is_not() {
         .is_none(),
         "the default VI NaN is a declaration that no objective was published, not a failed one"
     );
-    assert!(
-        converged,
-        "every default VI fit would otherwise report converged: false"
-    );
+    assert!(converged, "every default VI fit would otherwise report converged: false");
 
     let mut converged = true;
     let (msg, entry) = crate::api::nonfinite_objective_warning(
@@ -589,10 +531,7 @@ fn a_trailing_eval_only_imp_stage_does_not_claim_vis_deliberate_nan() {
     // The regression: VI's declaration that it published no objective must not be
     // read as IMP's failure to produce one.
     assert!(
-        !result
-            .warnings
-            .iter()
-            .any(|w| w.contains(NONFINITE_OBJECTIVE_TOKEN)),
+        !result.warnings.iter().any(|w| w.contains(NONFINITE_OBJECTIVE_TOKEN)),
         "the deliberate VI NaN was reported as a non-finite-objective failure: {:?}",
         result.warnings
     );
@@ -677,10 +616,7 @@ fn an_agq_readout_owns_the_objective_it_writes() {
         result.ofv
     );
     assert!(
-        result
-            .warnings
-            .iter()
-            .any(|w| w.contains(NONFINITE_OBJECTIVE_TOKEN)),
+        result.warnings.iter().any(|w| w.contains(NONFINITE_OBJECTIVE_TOKEN)),
         "{:?}",
         result.warnings
     );
@@ -877,9 +813,7 @@ fn the_optimizer_publishes_its_own_gated_verdict_not_only_fit() {
         out.ofv
     );
     assert!(
-        out.warnings
-            .iter()
-            .any(|w| w.contains(NONFINITE_OBJECTIVE_TOKEN)),
+        out.warnings.iter().any(|w| w.contains(NONFINITE_OBJECTIVE_TOKEN)),
         "the reason travels on the OuterResult too, not only on the FitResult: {:?}",
         out.warnings
     );
@@ -935,7 +869,9 @@ fn every_published_convergence_verdict_is_gated_on_its_objective() {
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
+    // Both engine trees: half the engine lives in `crates/ferx-model` since #3041.
     rust_sources(&root.join("src"), &mut files);
+    rust_sources(&root.join("crates/ferx-model/src"), &mut files);
     files.sort();
     assert!(
         files.len() > 100,
@@ -965,7 +901,11 @@ fn every_published_convergence_verdict_is_gated_on_its_objective() {
         let lines: Vec<&str> = text.lines().collect();
         let end = lines
             .iter()
-            .position(|l| l.starts_with("mod ") && l.contains("test") && l.ends_with('{'))
+            .position(|l| {
+                l.trim_start_matches("pub(crate) ").trim_start_matches("pub ").starts_with("mod ")
+                    && l.contains("test")
+                    && l.ends_with('{')
+            })
             .unwrap_or(lines.len());
         let lines = &lines[..end];
 
@@ -1077,14 +1017,12 @@ fn shifted_subject(id: &str) -> Subject {
 
 /// The contribution source of a FOCEI fit: the contributions are its own terms.
 fn foce_source() -> ContributionSource {
-    ContributionSource::of(EstimationMethod::FoceI, &FitOptions::default(), false, 0.0)
+    ContributionSource::of(EstimationMethod::FoceI, &FitOptions::default(), false, 0.0, None)
 }
 
 /// A term scorer for a model with no separately scored term.
 fn no_terms(
-    _: usize,
-    _: &Subject,
-    _: &SubjectResult,
+    _: usize, _: &Subject, _: &SubjectResult,
 ) -> Vec<crate::api::postfit::ContributionTerm> {
     Vec::new()
 }
@@ -1188,19 +1126,14 @@ fn the_warning_names_each_unusable_subject_with_its_first_bad_record() {
          NaN, every observation's likelihood term usable on its own; every IPRED and PRED \
          finite)."
     );
-    assert_eq!(
-        entry.message, full,
-        "the structured message and the string one say the same thing"
-    );
+    assert_eq!(entry.message, full, "the structured message and the string one say the same thing");
 
     let details = entry.details.as_ref().expect("the gate's payload");
     assert_eq!(
         details["reason"], "at the divergence sentinel",
         "the gate's own keys are kept: {details}"
     );
-    let subjects = details["unusable_subjects"]
-        .as_array()
-        .expect("an unusable_subjects array");
+    let subjects = details["unusable_subjects"].as_array().expect("an unusable_subjects array");
     assert_eq!(
         subjects,
         &vec![
@@ -1255,11 +1188,7 @@ fn a_warning_with_no_unusable_subject_says_why_it_names_nobody() {
     );
     assert_eq!(entry.message, out);
     let details = entry.details.as_ref().expect("payload");
-    assert_eq!(
-        details["unusable_subjects"],
-        serde_json::json!([]),
-        "{details}"
-    );
+    assert_eq!(details["unusable_subjects"], serde_json::json!([]), "{details}");
     assert_eq!(details["ofv_prior"], 0.0, "{details}");
 
     let large: Vec<SubjectResult> = ["A", "B"]
@@ -1298,10 +1227,7 @@ fn a_warning_with_no_unusable_subject_says_why_it_names_nobody() {
     );
     assert_eq!(
         (&details["reason"], &details["reason_read_from"]),
-        (
-            &serde_json::json!("at the divergence sentinel"),
-            &serde_json::json!("total")
-        ),
+        (&serde_json::json!("at the divergence sentinel"), &serde_json::json!("total")),
         "a 2e20 objective over subjects summing to 1.2e14 is not their sum: {details}"
     );
 }
@@ -1342,17 +1268,9 @@ fn a_subject_not_matched_to_its_data_is_named_without_a_time() {
         "{full}"
     );
     let subjects = entry.details.as_ref().expect("payload")["unusable_subjects"].clone();
-    assert_eq!(
-        subjects[0]["first_time"],
-        serde_json::Value::Null,
-        "{subjects}"
-    );
+    assert_eq!(subjects[0]["first_time"], serde_json::Value::Null, "{subjects}");
     assert_eq!(subjects[0]["nonfinite_predictions"], 1, "{subjects}");
-    assert_eq!(
-        subjects[0]["first_unusable_term_time"],
-        serde_json::Value::Null,
-        "{subjects}"
-    );
+    assert_eq!(subjects[0]["first_unusable_term_time"], serde_json::Value::Null, "{subjects}");
     assert_eq!(
         subjects[0]["unusable_terms"],
         serde_json::Value::Null,
@@ -1387,16 +1305,9 @@ fn a_non_finite_written_time_is_carried_as_null() {
         &no_terms,
     );
     assert!(full.ends_with("the first at TIME NaN)."), "{full}");
-    assert!(
-        full.contains("the first at TIME NaN (DV 5.555555555555555, IPRED NaN);"),
-        "{full}"
-    );
+    assert!(full.contains("the first at TIME NaN (DV 5.555555555555555, IPRED NaN);"), "{full}");
     let subjects = entry.details.as_ref().expect("payload")["unusable_subjects"].clone();
-    assert_eq!(
-        subjects[0]["first_time"],
-        serde_json::Value::Null,
-        "{subjects}"
-    );
+    assert_eq!(subjects[0]["first_time"], serde_json::Value::Null, "{subjects}");
     assert_eq!(subjects[0]["nonfinite_predictions"], 1, "{subjects}");
 }
 
@@ -1565,15 +1476,12 @@ fn a_negative_covariate_on_every_record_names_its_subject() {
 
     let control = evaluate(&model, &warfarin_with_wt(NegativeWt::Nowhere));
     assert!(
-        crate::estimation::outer_optimizer::ofv_is_valid(control.ofv),
+        crate::estimation::outer_policy::ofv_is_valid(control.ofv),
         "premise: WT = 70 everywhere is a healthy fit; ofv = {}",
         control.ofv
     );
     assert!(
-        !control
-            .warnings
-            .iter()
-            .any(|w| w.contains(NONFINITE_OBJECTIVE_TOKEN)),
+        !control.warnings.iter().any(|w| w.contains(NONFINITE_OBJECTIVE_TOKEN)),
         "{:?}",
         control.warnings
     );
@@ -1603,6 +1511,59 @@ fn a_negative_covariate_on_every_record_names_its_subject() {
     );
 }
 
+/// **N5q — the same subject under quadrature names the quadrature term, not the FOCE/FOCEI
+/// curvature part** (#3149, #3166 review, #3195). N5's fit names `Gaussian residual term =
+/// NaN, curvature (H̃ not positive definite) = NaN` for subject 3; under `laplace` the
+/// contribution is the quadrature term, whose parts those are not, so the subject is named
+/// (its predictions are `NaN`) with that term alone as its failed term. A differential pair
+/// on one population: FOCEI names the parts and Laplace the quadrature term, so a gate that
+/// is always open or always shut fails one half.
+///
+/// Mutations (run): drop the `.filter(|_| agq_term.is_none())` on the scorer's `h_matrices`
+/// → the Laplace half names the FOCEI parts too; drop the scorer's quadrature term → the
+/// Laplace sentence ends without a term clause and `failed_terms` is empty (#3195).
+#[test]
+fn a_quadrature_fits_unusable_subject_names_its_quadrature_term() {
+    let model = wt_power_model(false);
+    let pop = warfarin_with_wt(NegativeWt::EveryRecord);
+    let run = |method: EstimationMethod| {
+        let opts = FitOptions {
+            method,
+            outer_maxiter: 0,
+            run_covariance_step: false,
+            threads: Some(1),
+            ..Default::default()
+        };
+        fit(&model, &pop, &model.default_params, &opts).expect("fit")
+    };
+    let focei = run(EstimationMethod::FoceI);
+    let (_, subjects) = named_subjects(&focei);
+    assert_eq!(subjects.len(), 1, "{subjects:?}");
+    assert_eq!(
+        subjects[0]["failed_terms"].as_array().map(Vec::len),
+        Some(2),
+        "premise: FOCEI names its Gaussian and curvature parts: {subjects:?}"
+    );
+
+    let laplace = run(EstimationMethod::Laplace);
+    let (message, subjects) = named_subjects(&laplace);
+    assert_eq!(subjects.len(), 1, "only subject 3 is named: {subjects:?}");
+    assert_eq!(subjects[0]["id"], "3");
+    assert_eq!(subjects[0]["nonfinite_predictions"], 11, "{subjects:?}");
+    assert_eq!(
+        subjects[0]["failed_terms"],
+        serde_json::json!([{"term": "quadrature marginal (n_agq = 1)", "nll": 1e20}]),
+        "{subjects:?}"
+    );
+    assert!(
+        message.ends_with(
+            "a non-finite IPRED or PRED on 11 of 11 observations, the first at TIME 0.5, \
+             failed term: quadrature marginal (n_agq = 1) = 1e20)."
+        ),
+        "{message}"
+    );
+}
+
 /// **N6 — end to end, one bad record, on both engines.** A negative `WT` on subject
 /// 3's fourth observation only: each engine carries the `NaN` into that record and
 /// every later one, and the sentence names the first of them.
@@ -1628,11 +1589,7 @@ fn a_negative_covariate_on_one_record_names_the_record() {
             ),
             "{engine}: {message}"
         );
-        assert_eq!(
-            subjects.len(),
-            1,
-            "{engine}: only subject 3 is named: {subjects:?}"
-        );
+        assert_eq!(subjects.len(), 1, "{engine}: only subject 3 is named: {subjects:?}");
     }
 }
 
@@ -1674,10 +1631,7 @@ fn a_runaway_residual_error_eta_names_every_record() {
             "an unusable likelihood term on 4 of 4 observations, the first at TIME 0.5 \
              (DV 33.333333333333336, IPRED 1);",
         ),
-        (
-            0.0,
-            "every observation's likelihood term usable on its own;",
-        ),
+        (0.0, "every observation's likelihood term usable on its own;"),
     ] {
         let mut a = crate::types::test_helpers::dummy_subject("A", 2, 4);
         a.ofv_contribution = 2e20;
@@ -1715,10 +1669,7 @@ fn a_censored_record_is_scored_by_its_m3_term() {
     a.ofv_contribution = 2e20;
     a.ipred[0] = 0.0;
     for (bloq, want) in [
-        (
-            BloqMethod::M3,
-            "every observation's likelihood term usable on its own;",
-        ),
+        (BloqMethod::M3, "every observation's likelihood term usable on its own;"),
         (
             BloqMethod::Drop,
             "an unusable likelihood term on 1 of 4 observations, the first at TIME 0.5 \
@@ -1818,9 +1769,7 @@ fn a_runaway_ebe_names_the_record_with_the_unusable_term_on_both_engines() {
                 "{engine} at DV {dv}: {subjects:?}"
             );
             assert!(
-                message.contains(&format!(
-                    "observations, the first at TIME 0 (DV {dv}, IPRED "
-                )),
+                message.contains(&format!("observations, the first at TIME 0 (DV {dv}, IPRED ")),
                 "{engine} at DV {dv}: the term clause names TIME 0: {message}"
             );
             assert!(
@@ -1834,11 +1783,8 @@ fn a_runaway_ebe_names_the_record_with_the_unusable_term_on_both_engines() {
 /// One subject `A` (`shifted_subject`) whose first record reads `dv`, named by a
 /// sentinel warning with `ipred0` as that record's `IPRED`; returns the sentence.
 fn name_first_record(
-    model: &CompiledModel,
-    params: &crate::types::ModelParameters,
-    mixest: Option<&[usize]>,
-    dv: f64,
-    ipred0: f64,
+    model: &CompiledModel, params: &crate::types::ModelParameters, mixest: Option<&[usize]>,
+    dv: f64, ipred0: f64,
 ) -> String {
     let mut data = shifted_subject("A");
     data.observations[0] = dv;
@@ -1896,10 +1842,7 @@ fn a_negative_prediction_is_scored_as_the_scorer_scores_it() {
     let got = name_first_record(&m, p, None, 20.0, -1.0);
     assert!(got.contains(NAMES_NONE), "IPRED −1: {got}");
     let got = name_first_record(&m, p, None, 20.0, 0.0);
-    assert!(
-        got.contains(&format!("{NAMES_FIRST} (DV 20, IPRED 0);")),
-        "IPRED 0: {got}"
-    );
+    assert!(got.contains(&format!("{NAMES_FIRST} (DV 20, IPRED 0);")), "IPRED 0: {got}");
 }
 
 /// Two classes of one proportional error: class 1's σ is `1e-7` (sd), class 2's `0.5`.
@@ -1981,6 +1924,7 @@ fn a_mixture_subject_is_selected_under_its_fitted_class() {
             &[Vec::new()],
             true,
             Some(&[class]),
+            None,
             false,
         );
         let c = subjects[0].ofv_contribution;
@@ -2000,16 +1944,10 @@ fn a_mixture_subject_is_selected_under_its_fitted_class() {
         (c, unnamed, got)
     };
     let (c2, unnamed2, got2) = run(1);
-    assert!(
-        c2.is_finite() && c2 < 1e14,
-        "class 2: contribution {c2} is usable"
-    );
+    assert!(c2.is_finite() && c2 < 1e14, "class 2: contribution {c2} is usable");
     assert!(unnamed2, "class 2 is not named: {got2}");
     let (c1, unnamed1, got1) = run(0);
-    assert!(
-        !(c1 < 1e14),
-        "premise, class 1: contribution {c1} past the cutoff"
-    );
+    assert!(!(c1 < 1e14), "premise, class 1: contribution {c1} past the cutoff");
     assert!(
         !unnamed1
             && got1.contains(
@@ -2058,10 +1996,7 @@ fn the_fitted_residual_correlation_is_the_one_scored() {
     let mut fitted = declared.clone();
     fitted.residual_correlations[0].rho = -1.0;
     let got = name_first_record(&m, &fitted, None, 30.0, 10.0);
-    assert!(
-        got.contains(&format!("{NAMES_FIRST} (DV 30, IPRED 10);")),
-        "fitted ρ = −1: {got}"
-    );
+    assert!(got.contains(&format!("{NAMES_FIRST} (DV 30, IPRED 10);")), "fitted ρ = −1: {got}");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2069,10 +2004,7 @@ fn the_fitted_residual_correlation_is_the_one_scored() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn term(name: &str, nll: f64) -> crate::api::postfit::ContributionTerm {
-    crate::api::postfit::ContributionTerm {
-        name: name.into(),
-        nll,
-    }
+    crate::api::postfit::ContributionTerm { name: name.into(), nll }
 }
 
 /// **T1 — the sentence names the term that failed.**
@@ -2118,10 +2050,7 @@ fn the_sentence_names_the_term_that_failed() {
             "T" | "X" => vec![term("time-to-event on CMT 2", 1e20)],
             "U" => vec![term("time-to-event on CMT 2", 3.25)],
             "V" => vec![term("IOV + FREM refusal", 1e18)],
-            "W" => vec![
-                term("time-to-event on CMT 2", f64::NAN),
-                term("categorical", 1e20),
-            ],
+            "W" => vec![term("time-to-event on CMT 2", f64::NAN), term("categorical", 1e20)],
             other => panic!("{other}"),
         }
     };
@@ -2152,10 +2081,7 @@ fn the_sentence_names_the_term_that_failed() {
     );
     let details = entry.details.as_ref().expect("payload");
     assert_eq!(details["contribution_score"], "FOCEI", "{details}");
-    assert_eq!(
-        details["contributions_are_objective_terms"], true,
-        "{details}"
-    );
+    assert_eq!(details["contributions_are_objective_terms"], true, "{details}");
     let failed: Vec<&serde_json::Value> = details["unusable_subjects"]
         .as_array()
         .expect("subjects")
@@ -2179,12 +2105,15 @@ fn the_sentence_names_the_term_that_failed() {
 /// **T2 — which objectives the post-hoc score is a term of.** Classified by the
 /// objective published, not the estimator: every `2·pop_nll` objective (FOCE family,
 /// SAEM, IMP, IMPMAP, VI's Laplace final OFV) sums the contributions
-/// `compute_subject_results` scores; quadrature, BAYES's posterior-mean NLL, a mixture
-/// marginal and an interaction mismatch are named, with node count and mixture.
+/// `compute_subject_results` scores, and so does quadrature, scored with its own term
+/// (#3149); BAYES's posterior-mean NLL, a SAEM objective that replaced `2·pop_nll`
+/// (SAEMOBJ, IS or AGQ readout, #3168), a mixture marginal and an interaction mismatch
+/// are named, with node count and mixture.
 ///
-/// Mutation (run): drop any clause of `same` → its row fires; drop the `n_agq`, BAYES
-/// or mixture suffix → its row fires; go back to a FOCE-family method list → the
-/// SAEM/IMP/IMPMAP/VI rows fire.
+/// Mutation (run): drop any clause of `same` → its row fires; drop the BAYES or mixture
+/// suffix, or the `n_agq` suffix of the quadrature `score` → its row fires; go back to a
+/// FOCE-family method list → the SAEM/IMP/IMPMAP/VI rows fire; drop `saem.is_none()`
+/// from `same` → every SAEM-objective row fires.
 #[test]
 fn the_contribution_source_names_every_objective_it_is_not_a_term_of() {
     use EstimationMethod::*;
@@ -2193,23 +2122,19 @@ fn the_contribution_source_names_every_objective_it_is_not_a_term_of() {
         n_agq,
         ..FitOptions::default()
     };
-    let cases: [(EstimationMethod, bool, usize, bool, &str, Option<&str>); 15] = [
+    let cases: [(EstimationMethod, bool, usize, bool, &str, Option<&str>); 16] = [
         (Foce, false, 1, false, "FOCE", None),
         (FoceI, true, 1, false, "FOCEI", None),
         (FoceGn, true, 1, false, "FOCEI", None),
         (FoceGnHybrid, false, 1, false, "FOCE", None),
-        (FoceI, true, 3, false, "FOCEI", Some("FOCEI (n_agq = 3)")),
-        (Laplace, true, 1, false, "FOCEI", Some("LAPLACE")),
-        (
-            Laplace,
-            true,
-            5,
-            false,
-            "FOCEI",
-            Some("LAPLACE (n_agq = 5)"),
-        ),
-        // SAEM, IMP, IMPMAP and VI's `vi_final_ofv = laplace` publish `2·pop_nll`,
-        // the sum of these scores (review r1).
+        // A non-mixture quadrature objective is scored with its own term (#3149).
+        (FoceI, true, 3, false, "FOCEI (n_agq = 3)", None),
+        (Laplace, true, 1, false, "LAPLACE", None),
+        (Laplace, true, 5, false, "LAPLACE (n_agq = 5)", None),
+        (Laplace, true, 1, true, "FOCEI", Some("LAPLACE mixture")),
+        // SAEM under `saem_ofv = focei`, IMP, IMPMAP and VI's `vi_final_ofv = laplace`
+        // publish `2·pop_nll`, the sum of these scores (review r1). Other SAEM objectives
+        // are below.
         (Saem, true, 1, false, "FOCEI", None),
         (Imp, false, 1, false, "FOCE", None),
         (Impmap, true, 1, false, "FOCEI", None),
@@ -2222,39 +2147,53 @@ fn the_contribution_source_names_every_objective_it_is_not_a_term_of() {
         (Foce, true, 1, false, "FOCEI", Some("FOCE")),
     ];
     for (method, interaction, n_agq, mixture, score, objective) in cases {
-        let got = ContributionSource::of(method, &opts(interaction, n_agq), mixture, 0.0);
+        let got = ContributionSource::of(method, &opts(interaction, n_agq), mixture, 0.0, None);
         assert_eq!(
-            (got.score, got.objective.as_deref()),
+            (got.score.as_str(), got.objective.as_deref()),
             (score, objective),
             "{method:?}, interaction {interaction}, n_agq {n_agq}, mixture {mixture}"
+        );
+    }
+    // A SAEM objective that replaced `2·pop_nll` (`FitResult::saem_objective`, #3168) is not
+    // the sum of the post-hoc scores, whichever readout it is, mixture or not.
+    use crate::types::SaemOfv;
+    let saem_cases: [(SaemOfv, bool, bool, &str, &str); 5] = [
+        (SaemOfv::Saem, true, false, "FOCEI", "SAEM (SAEMOBJ)"),
+        (SaemOfv::Saem, false, false, "FOCE", "SAEM (SAEMOBJ)"),
+        (SaemOfv::Imp, true, false, "FOCEI", "SAEM importance-sampled"),
+        (SaemOfv::Agq, true, false, "FOCEI", "SAEM adaptive-quadrature"),
+        (SaemOfv::Imp, true, true, "FOCEI", "SAEM importance-sampled mixture"),
+    ];
+    for (kind, interaction, mixture, score, objective) in saem_cases {
+        let got = ContributionSource::of(Saem, &opts(interaction, 1), mixture, 0.0, Some(kind));
+        assert_eq!(
+            (got.score.as_str(), got.objective.as_deref()),
+            (score, Some(objective)),
+            "{kind:?}, interaction {interaction}, mixture {mixture}"
         );
     }
 }
 
 /// **T3 — an objective the contributions are not terms of says so, and says why it
-/// names nobody.** The same subjects under the FOCEI source and a Laplace one: with no
+/// names nobody.** The same subjects under the FOCEI source and a BAYES one: with no
 /// unusable contribution the FOCEI warning gives N2's sum sentence, and the
-/// Laplace one the sentence saying its objective is not split; with one, the
-/// Laplace list is followed by the caveat.
+/// BAYES one the sentence saying its objective is not split; with one, the
+/// BAYES list is followed by the caveat.
 ///
-/// Without unusable contributions the Laplace sentence says the scores cannot locate the
+/// Without unusable contributions the BAYES sentence says the scores cannot locate the
 /// failure and reports their sum on both sides of the cutoff (review r6: it used to
-/// attribute the failure to a part of Laplace the score does not share, which does not
+/// attribute the failure to a part of the objective the score does not share, which does not
 /// follow when the scores themselves sum past the cutoff).
 ///
 /// Mutation (run): restore the unconditional `named.is_empty()` return → the "No
 /// subject can be named" assertion fires; drop the caveat → the second assertion
 /// fires; append either under the FOCEI source → the two controls fire; swap the sum's
-/// two arms → both Laplace sentences fire.
+/// two arms → both BAYES sentences fire.
 #[test]
 fn a_non_foce_objective_says_whose_contributions_it_lists_or_why_it_names_nobody() {
     let pop = population_of(vec![shifted_subject("A"), shifted_subject("B")]);
-    let laplace = ContributionSource::of(
-        EstimationMethod::Laplace,
-        &FitOptions::default(),
-        false,
-        0.0,
-    );
+    let bayes =
+        ContributionSource::of(EstimationMethod::Bayes, &FitOptions::default(), false, 0.0, None);
     let healthy = [
         crate::types::test_helpers::dummy_subject("A", 1, 4),
         crate::types::test_helpers::dummy_subject("B", 1, 4),
@@ -2276,7 +2215,7 @@ fn a_non_foce_objective_says_whose_contributions_it_lists_or_why_it_names_nobody
         &no_terms,
     );
     assert!(
-        !control.contains("LAPLACE") && !control.contains("not split by subject"),
+        !control.contains("BAYES") && !control.contains("not split by subject"),
         "a FOCEI objective's contributions are its terms: {control}"
     );
 
@@ -2289,18 +2228,18 @@ fn a_non_foce_objective_says_whose_contributions_it_lists_or_why_it_names_nobody
         &one_cpt_model(),
         &one_cpt_model().default_params,
         None,
-        &laplace,
+        &bayes,
         &no_terms,
     );
     assert_eq!(
         nobody.strip_prefix(&msg).expect("kept"),
         " No subject can be named: every subject's post-hoc FOCEI contribution at these \
-         estimates is usable, but the LAPLACE objective is not their sum and ferx does not \
-         split it by subject, so these scores cannot locate its failure; their sum (24.68) \
-         is usable."
+         estimates is usable, but the BAYES posterior-mean objective is not their sum and \
+         ferx does not split it by subject, so these scores cannot locate its failure; their \
+         sum (24.68) is usable."
     );
     // The other side of the sum (review r6): scores each usable whose sum is past the
-    // cutoff are reported as such, not as evidence the failure is Laplace's own.
+    // cutoff are reported as such, not as evidence the failure is the objective's own.
     let large: Vec<SubjectResult> = ["A", "B"]
         .iter()
         .map(|id| {
@@ -2318,7 +2257,7 @@ fn a_non_foce_objective_says_whose_contributions_it_lists_or_why_it_names_nobody
         &one_cpt_model(),
         &one_cpt_model().default_params,
         None,
-        &laplace,
+        &bayes,
         &no_terms,
     );
     assert!(
@@ -2329,16 +2268,29 @@ fn a_non_foce_objective_says_whose_contributions_it_lists_or_why_it_names_nobody
         "{past}"
     );
     let details = entry.details.as_ref().expect("payload");
-    assert_eq!(
-        details["unusable_subjects"],
-        serde_json::json!([]),
-        "{details}"
-    );
-    assert_eq!(
-        details["contributions_are_objective_terms"], false,
-        "{details}"
-    );
+    assert_eq!(details["unusable_subjects"], serde_json::json!([]), "{details}");
+    assert_eq!(details["contributions_are_objective_terms"], false, "{details}");
     assert_eq!(entry.message, nobody);
+
+    // A quadrature objective's usable contributions are its own terms (#3149).
+    let quadrature =
+        ContributionSource::of(EstimationMethod::Laplace, &FitOptions::default(), false, 0.0, None);
+    let (msg, mut entry) = sentinel_warning();
+    let own = name_nonfinite_subjects(
+        msg,
+        &mut entry,
+        &healthy,
+        &pop,
+        &one_cpt_model(),
+        &one_cpt_model().default_params,
+        None,
+        &quadrature,
+        &no_terms,
+    );
+    assert!(
+        own.contains("every subject's LAPLACE contribution at these estimates is usable, and"),
+        "{own}"
+    );
 
     let (msg, mut entry) = sentinel_warning();
     let control = name_nonfinite_subjects(
@@ -2352,10 +2304,7 @@ fn a_non_foce_objective_says_whose_contributions_it_lists_or_why_it_names_nobody
         &foce_source(),
         &no_terms,
     );
-    assert!(
-        control.ends_with("every IPRED and PRED finite)."),
-        "{control}"
-    );
+    assert!(control.ends_with("every IPRED and PRED finite)."), "{control}");
 
     let (msg, mut entry) = sentinel_warning();
     let listed = name_nonfinite_subjects(
@@ -2366,15 +2315,15 @@ fn a_non_foce_objective_says_whose_contributions_it_lists_or_why_it_names_nobody
         &one_cpt_model(),
         &one_cpt_model().default_params,
         None,
-        &laplace,
+        &bayes,
         &no_terms,
     );
     assert!(
         listed.ends_with(
             "B (contribution 2e20, every observation's likelihood term usable on its own; \
              every IPRED and PRED finite). These are post-hoc FOCEI \
-             contributions at the EBEs, not terms of the LAPLACE objective, which ferx does \
-             not split by subject."
+             contributions at the EBEs, not terms of the BAYES posterior-mean objective, which \
+             ferx does not split by subject."
         ),
         "{listed}"
     );
@@ -2405,11 +2354,7 @@ fn overflowing_tte(overflow: bool) -> (CompiledModel, Population) {
     let mut lines = text.lines();
     let mut csv = format!("{},Z\n", lines.next().expect("header"));
     for line in lines {
-        let z = if overflow && line.starts_with("3,") {
-            "1000"
-        } else {
-            "0"
-        };
+        let z = if overflow && line.starts_with("3,") { "1000" } else { "0" };
         csv.push_str(&format!("{line},{z}\n"));
     }
     let mut f = tempfile::NamedTempFile::new().unwrap();
@@ -2430,13 +2375,14 @@ fn overflowing_tte(overflow: bool) -> (CompiledModel, Population) {
 /// **T4 — end to end, the issue's TTE reproduction, on a FOCE-family objective and a
 /// Laplace one.** Subject 3 of a TTE-only population has an overflowing hazard. Before
 /// #2267 it was named "every IPRED and PRED finite", which it meets trivially: it has
-/// no Gaussian prediction. Now the sentence names the TTE term at its sentinel, and
-/// under Laplace says the contributions are FOCEI ones. The control (`Z = 0`) pins that
+/// no Gaussian prediction. Now the sentence names the TTE term at its sentinel, under
+/// Laplace too, whose contributions are its own terms (#3149) and which lists that
+/// quadrature term first (#3195). The control (`Z = 0`) pins that
 /// the naming is caused by the overflow and that a healthy fit stays silent.
 ///
 /// Mutation (run): pass a scorer returning no term in `fit_inner` → the "failed
-/// term" clause is missing; pass `ContributionSource::of(EstimationMethod::FoceI, …)`
-/// there → the Laplace caveat is missing.
+/// term" clause is missing; pass `ContributionSource::of(EstimationMethod::Bayes, …)`
+/// there → a caveat follows the list.
 #[cfg(feature = "survival")]
 #[test]
 fn an_overflowing_hazard_names_its_time_to_event_term() {
@@ -2451,28 +2397,29 @@ fn an_overflowing_hazard_names_its_time_to_event_term() {
         };
         fit(&model, &pop, &model.default_params, &opts).expect("fit")
     };
-    let subject_3 = "3 (contribution 2e20, no Gaussian observation, failed term: \
-                     time-to-event on CMT 2 = 1e20).";
-    for (method, tail) in [
-        (EstimationMethod::FoceI, String::new()),
+    let tte = serde_json::json!({"term": "time-to-event on CMT 2", "nll": 1e20});
+    // Under Laplace the subject's own quadrature term is listed first (#3195).
+    let quadrature = serde_json::json!({"term": "quadrature marginal (n_agq = 1)", "nll": 1e20});
+    for (method, clause, failed) in [
+        (
+            EstimationMethod::FoceI,
+            "failed term: time-to-event on CMT 2 = 1e20",
+            serde_json::json!([tte.clone()]),
+        ),
         (
             EstimationMethod::Laplace,
-            " These are post-hoc FOCEI contributions at the EBEs, not terms of the LAPLACE \
-             objective, which ferx does not split by subject."
-                .to_string(),
+            "failed terms: quadrature marginal (n_agq = 1) = 1e20, time-to-event on CMT 2 = 1e20",
+            serde_json::json!([quadrature, tte.clone()]),
         ),
     ] {
         let control = run(method, false);
         assert!(
-            crate::estimation::outer_optimizer::ofv_is_valid(control.ofv),
+            crate::estimation::outer_policy::ofv_is_valid(control.ofv),
             "{method:?}: premise: Z = 0 is a healthy fit; ofv = {}",
             control.ofv
         );
         assert!(
-            !control
-                .warnings
-                .iter()
-                .any(|w| w.contains(NONFINITE_OBJECTIVE_TOKEN)),
+            !control.warnings.iter().any(|w| w.contains(NONFINITE_OBJECTIVE_TOKEN)),
             "{method:?}: {:?}",
             control.warnings
         );
@@ -2481,31 +2428,27 @@ fn an_overflowing_hazard_names_its_time_to_event_term() {
         let (message, subjects) = named_subjects(&result);
         let want = format!(
             " 1 of 30 subjects have an objective contribution that is itself unusable: \
-             {subject_3}{tail}"
+             3 (contribution 2e20, no Gaussian observation, {clause})."
         );
         assert!(message.ends_with(&want), "{method:?}: {message}");
-        assert_eq!(
-            subjects[0]["failed_terms"],
-            serde_json::json!([{"term": "time-to-event on CMT 2", "nll": 1e20}]),
-            "{method:?}"
-        );
+        assert_eq!(subjects[0]["failed_terms"], failed, "{method:?}");
     }
 }
 
 /// **T5 — the prior penalty is named, before and after a list.** An unusable prior
 /// alongside a named subject is appended after the list; alongside none it is the
-/// reason given, ahead of the Laplace and sum explanations; and a usable prior enters
+/// reason given, ahead of the BAYES and sum explanations; and a usable prior enters
 /// the sum, so `6e13 + 6e13 + 5` reads as the sum past the cutoff with the prior
 /// quoted. The end-to-end form is G5's last assertion.
 ///
 /// Mutation (run): drop the `prior_failed` arm → the second assertion reads the
-/// Laplace sentence; drop the post-list clause → the first fires; leave the prior out
+/// BAYES sentence; drop the post-list clause → the first fires; leave the prior out
 /// of `total` or of the clause → the third fires.
 #[test]
 fn an_unusable_prior_penalty_is_named_as_a_population_level_term() {
     let pop = population_of(vec![shifted_subject("A"), shifted_subject("B")]);
     let source =
-        |method, prior| ContributionSource::of(method, &FitOptions::default(), false, prior);
+        |method, prior| ContributionSource::of(method, &FitOptions::default(), false, prior, None);
     let mut b = crate::types::test_helpers::dummy_subject("B", 1, 4);
     b.ofv_contribution = 2e20;
     let one_bad = [crate::types::test_helpers::dummy_subject("A", 1, 4), b];
@@ -2545,7 +2488,7 @@ fn an_unusable_prior_penalty_is_named_as_a_population_level_term() {
         &one_cpt_model(),
         &one_cpt_model().default_params,
         None,
-        &source(EstimationMethod::Laplace, f64::INFINITY),
+        &source(EstimationMethod::Bayes, f64::INFINITY),
         &no_terms,
     );
     assert_eq!(
@@ -2596,10 +2539,7 @@ fn a_term_is_judged_on_the_ofv_scale_and_shown_raw() {
     let mut a = crate::types::test_helpers::dummy_subject("A", 1, 0);
     a.ofv_contribution = 2e14;
     let scorer = |_: usize, _: &Subject, _: &SubjectResult| {
-        vec![
-            term("time-to-event on CMT 2", 6e13),
-            term("categorical", 4e13),
-        ]
+        vec![term("time-to-event on CMT 2", 6e13), term("categorical", 4e13)]
     };
     let (msg, mut entry) = sentinel_warning();
     let full = name_nonfinite_subjects(
@@ -2629,11 +2569,7 @@ fn a_term_is_judged_on_the_ofv_scale_and_shown_raw() {
 /// A one-compartment IV bolus with proportional error, one η on `CL`, optionally under
 /// `bloq_method = m3`.
 fn proportional_iv(m3: bool) -> CompiledModel {
-    let fit_options = if m3 {
-        "[fit_options]\n  bloq_method = m3\n"
-    } else {
-        ""
-    };
+    let fit_options = if m3 { "[fit_options]\n  bloq_method = m3\n" } else { "" };
     parse_model_string(&format!(
         r#"
 [parameters]
@@ -2689,10 +2625,7 @@ fn a_finite_zero_prediction_names_the_gaussian_residual_term() {
         };
         let control = fit(&model, &pop(false), &model.default_params, &opts).expect("fit");
         assert!(
-            !control
-                .warnings
-                .iter()
-                .any(|w| w.contains(NONFINITE_OBJECTIVE_TOKEN)),
+            !control.warnings.iter().any(|w| w.contains(NONFINITE_OBJECTIVE_TOKEN)),
             "{method:?}: {:?}",
             control.warnings
         );
@@ -2701,14 +2634,9 @@ fn a_finite_zero_prediction_names_the_gaussian_residual_term() {
         let (message, subjects) = named_subjects(&result);
         assert_eq!(subjects.len(), 1, "{method:?}: {subjects:?}");
         assert_eq!(subjects[0]["id"], "3");
-        let failed = subjects[0]["failed_terms"]
-            .as_array()
-            .expect("failed_terms");
+        let failed = subjects[0]["failed_terms"].as_array().expect("failed_terms");
         assert_eq!(
-            failed
-                .iter()
-                .map(|t| t["term"].as_str().unwrap())
-                .collect::<Vec<_>>(),
+            failed.iter().map(|t| t["term"].as_str().unwrap()).collect::<Vec<_>>(),
             vec![residual],
             "{method:?}: only the residual term fails: {message}"
         );
@@ -2776,16 +2704,10 @@ fn each_branch_records_the_parts_of_its_own_contribution() {
     let independent = model.residual_cov_at(&params);
     let serial = |rho: f64| ResidualCov {
         pairs: &[],
-        serial: Some(SerialCov {
-            kind: ResidualSerialKind::Cs,
-            rho,
-        }),
+        serial: Some(SerialCov { kind: ResidualSerialKind::Cs, rho }),
     };
     let ebe = |subject: &Subject| {
-        let opts = FitOptions {
-            method: EstimationMethod::FoceI,
-            ..Default::default()
-        };
+        let opts = FitOptions { method: EstimationMethod::FoceI, ..Default::default() };
         crate::estimation::inner_optimizer::find_ebe_for_stage(
             &model, subject, &params, 200, 1e-8, None, None, 0, &opts,
         )
@@ -2827,7 +2749,7 @@ fn each_branch_records_the_parts_of_its_own_contribution() {
     let twice_sum = |list: &[(String, f64)]| list.iter().map(|(_, v)| 2.0 * v).sum::<f64>();
     let failing = |list: &[(String, f64)]| -> Vec<String> {
         list.iter()
-            .filter(|(_, v)| !crate::estimation::outer_optimizer::ofv_is_valid(2.0 * v))
+            .filter(|(_, v)| !crate::estimation::outer_policy::ofv_is_valid(2.0 * v))
             .map(|(n, _)| n.clone())
             .collect()
     };
@@ -2866,11 +2788,7 @@ fn each_branch_records_the_parts_of_its_own_contribution() {
             &q_ebe,
             serial(0.5),
             true,
-            vec![
-                "Gaussian residual term",
-                "random-effect prior",
-                "curvature log-determinant",
-            ],
+            vec!["Gaussian residual term", "random-effect prior", "curvature log-determinant"],
         ),
     ];
     for (label, subject, e, cov, interaction, want) in branches {
@@ -2894,13 +2812,7 @@ fn each_branch_records_the_parts_of_its_own_contribution() {
     // The straddles: the r3 splitter's row-wise FOCEI parts are not the FOCE contribution,
     // and the independent-row FOCEI marginal is not the dense one.
     let foce = contribution(&censored, &c_ebe.eta, &c_ebe.h_matrix, independent, false);
-    let rowwise = twice_sum(&parts(
-        &censored,
-        &c_ebe.eta,
-        &c_ebe.h_matrix,
-        independent,
-        true,
-    ));
+    let rowwise = twice_sum(&parts(&censored, &c_ebe.eta, &c_ebe.h_matrix, independent, true));
     let dense = contribution(&quantified, &q_ebe.eta, &q_ebe.h_matrix, serial(0.5), true);
     let undense = contribution(&quantified, &q_ebe.eta, &q_ebe.h_matrix, independent, true);
     eprintln!(
@@ -2913,10 +2825,8 @@ fn each_branch_records_the_parts_of_its_own_contribution() {
     // `inf`), so the residual fails too. The prior is asserted to be named, and its value.
     let runaway = DVector::from_vec(vec![1e8]);
     let prior = parts(&censored, &runaway, &c_ebe.h_matrix, independent, true);
-    let (_, prior_nll) = prior
-        .iter()
-        .find(|(n, _)| n == "random-effect prior")
-        .expect("prior part");
+    let (_, prior_nll) =
+        prior.iter().find(|(n, _)| n == "random-effect prior").expect("prior part");
     assert!(
         *prior_nll > 1e17 && failing(&prior).contains(&"random-effect prior".to_string()),
         "{prior:?}"
@@ -2937,13 +2847,7 @@ fn each_branch_records_the_parts_of_its_own_contribution() {
     // Compound symmetry at ρ = 1.5 over four rows has eigenvalue 1 − ρ < 0: the dense `R`
     // does not factor, while every row's own variance is usable.
     assert_eq!(
-        failing(&parts(
-            &quantified,
-            &q_ebe.eta,
-            &q_ebe.h_matrix,
-            serial(1.5),
-            true
-        )),
+        failing(&parts(&quantified, &q_ebe.eta, &q_ebe.h_matrix, serial(1.5), true)),
         vec!["Gaussian residual covariance R (not positive definite)".to_string()],
     );
 }
@@ -2974,15 +2878,9 @@ fn proportional_iov() -> CompiledModel {
 /// Subject `id` of [`proportional_iov`], dosed at `dose_times` (one per occasion).
 fn iov_subject(id: &str, dose_times: [f64; 2], scale: f64) -> Subject {
     let mut s = subject_with_dose_time(id, dose_times[0], scale);
-    s.doses = dose_times
-        .iter()
-        .map(|&t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0))
-        .collect();
+    s.doses = dose_times.iter().map(|&t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0)).collect();
     s.obs_times = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
-    s.observations = [36.0, 28.0, 21.0, 34.0, 26.0, 19.0]
-        .iter()
-        .map(|y| scale * y)
-        .collect();
+    s.observations = [36.0, 28.0, 21.0, 34.0, 26.0, 19.0].iter().map(|y| scale * y).collect();
     s.obs_cmts = vec![1; 6];
     s.cens = vec![0; 6];
     s.occasions = vec![1, 1, 1, 2, 2, 2];
@@ -3023,10 +2921,7 @@ fn an_iov_subject_names_the_part_of_its_stacked_marginal_that_failed() {
         };
         let control = fit(&model, &pop(false), &model.default_params, &opts).expect("fit");
         assert!(
-            !control
-                .warnings
-                .iter()
-                .any(|w| w.contains(NONFINITE_OBJECTIVE_TOKEN)),
+            !control.warnings.iter().any(|w| w.contains(NONFINITE_OBJECTIVE_TOKEN)),
             "{method:?}: {:?}",
             control.warnings
         );
@@ -3045,9 +2940,7 @@ fn an_iov_subject_names_the_part_of_its_stacked_marginal_that_failed() {
             .collect();
         assert_eq!(failed, vec![residual], "{method:?}: {message}");
         assert!(
-            message.contains(&format!(
-                "every IPRED and PRED finite, failed term: {residual} = "
-            )),
+            message.contains(&format!("every IPRED and PRED finite, failed term: {residual} = ")),
             "{method:?}: {message}"
         );
     }
@@ -3083,26 +2976,19 @@ fn an_iov_subjects_parts_sum_to_its_stacked_contribution() {
     .expect("one κ per occasion");
     let failing = |list: &[(String, f64)]| -> Vec<String> {
         list.iter()
-            .filter(|(_, v)| !crate::estimation::outer_optimizer::ofv_is_valid(2.0 * v))
+            .filter(|(_, v)| !crate::estimation::outer_policy::ofv_is_valid(2.0 * v))
             .map(|(n, _)| n.clone())
             .collect()
     };
     for (interaction, names, broken) in [
         (
             true,
-            vec![
-                "Gaussian residual term",
-                "random-effect prior",
-                "curvature log-determinant",
-            ],
+            vec!["Gaussian residual term", "random-effect prior", "curvature log-determinant"],
             "curvature (H̃ not positive definite)",
         ),
         (
             false,
-            vec![
-                "linearized residual term",
-                "linearized covariance log-determinant",
-            ],
+            vec!["linearized residual term", "linearized covariance log-determinant"],
             "linearized covariance R̃ (not positive definite)",
         ),
     ] {
@@ -3135,10 +3021,7 @@ fn an_iov_subjects_parts_sum_to_its_stacked_contribution() {
             c.is_finite() && failing(&parts).is_empty(),
             "interaction {interaction}: {parts:?} vs {c}"
         );
-        eprintln!(
-            "interaction {interaction}: contribution {c}, gap {:e}",
-            (summed - c).abs()
-        );
+        eprintln!("interaction {interaction}: contribution {c}, gap {:e}", (summed - c).abs());
         assert!(
             (summed - c).abs() <= 1e-12 * c.abs().max(1.0),
             "interaction {interaction}: 2·Σ parts = {summed}, contribution = {c}"
@@ -3217,7 +3100,7 @@ fn warning_at(ofv: f64, method: EstimationMethod) -> (String, crate::types::Warn
 /// | `1.44e20` under `1.44e20·(1 + 1e-10)` | sentinel | too large | yes: rounding | too large |
 /// | `1.99e20` under a `2e20` objective | sentinel | — | no: 0.5% out | sentinel |
 /// | `NaN` objective | `NaN` | — | no: not finite | `NaN` |
-/// | `1.44e20` under Laplace | sentinel | — | no: not its terms | sentinel |
+/// | `1.44e20` under BAYES | sentinel | — | no: not its terms | sentinel |
 /// | `9.99e13` under `1e14` | too large | — | no: sum usable | too large |
 ///
 /// The first and the third straddle the term check: the same kind of finite subject
@@ -3233,7 +3116,7 @@ fn warning_at(ofv: f64, method: EstimationMethod) -> (String, crate::types::Warn
 /// * drop the agreement check → the "another point" and "0.5% out" rows read "too large";
 /// * `REREAD_AGREEMENT = 1e-2` (the first version) → the "0.5% out" row reads "too large";
 ///   `1e-11` → the "rounding" row reads `total`;
-/// * drop `source.objective.is_none()` → the Laplace row reads "too large";
+/// * drop `source.objective.is_none()` → the BAYES row reads "too large";
 /// * drop `!ofv_is_valid(total)` → the last row reads `subjects`;
 /// * rebuild the message without the reread → every relabelled row's prefix fires;
 /// * keep `details["reason"]` from the total → the first two rows' `reason` fires.
@@ -3243,10 +3126,7 @@ fn the_label_is_read_from_the_subjects_when_they_are_the_objective() {
     let pop = population_of(vec![shifted_subject("A"), shifted_subject("B")]);
     let hazard = |_: usize, s: &Subject, _: &SubjectResult| {
         if s.id == "A" {
-            vec![
-                term("time-to-event on CMT 2", 1e20),
-                term("Gaussian residual", 2.5e19),
-            ]
+            vec![term("time-to-event on CMT 2", 1e20), term("Gaussian residual", 2.5e19)]
         } else {
             Vec::new()
         }
@@ -3264,90 +3144,24 @@ fn the_label_is_read_from_the_subjects_when_they_are_the_objective() {
         &'a str,
     );
     let rows: [Row<'_>; 10] = [
-        (
-            "unclamped",
-            1.44e20,
-            1.44e20 + 12.34,
-            foce,
-            &no_terms,
-            large,
-            "subjects",
-        ),
-        (
-            "refusal",
-            2e18,
-            2e18 + 12.34,
-            foce,
-            &no_terms,
-            sentinel,
-            "subjects",
-        ),
-        (
-            "hazard term",
-            2.5e20,
-            2.5e20 + 12.34,
-            foce,
-            &hazard,
-            sentinel,
-            "subjects",
-        ),
-        (
-            "NaN contribution",
-            f64::NAN,
-            2e20 + 12.34,
-            foce,
-            &no_terms,
-            sentinel,
-            "subjects",
-        ),
-        (
-            "another point",
-            1.44e20,
-            2e20,
-            foce,
-            &no_terms,
-            sentinel,
-            "total",
-        ),
-        (
-            "rounding",
-            1.44e20,
-            1.44e20 * (1.0 + 1e-10),
-            foce,
-            &no_terms,
-            large,
-            "subjects",
-        ),
-        (
-            "0.5% out", 1.99e20, 2e20, foce, &no_terms, sentinel, "total",
-        ),
-        (
-            "NaN objective",
-            f64::NAN,
-            f64::NAN,
-            foce,
-            &no_terms,
-            "NaN",
-            "total",
-        ),
+        ("unclamped", 1.44e20, 1.44e20 + 12.34, foce, &no_terms, large, "subjects"),
+        ("refusal", 2e18, 2e18 + 12.34, foce, &no_terms, sentinel, "subjects"),
+        ("hazard term", 2.5e20, 2.5e20 + 12.34, foce, &hazard, sentinel, "subjects"),
+        ("NaN contribution", f64::NAN, 2e20 + 12.34, foce, &no_terms, sentinel, "subjects"),
+        ("another point", 1.44e20, 2e20, foce, &no_terms, sentinel, "total"),
+        ("rounding", 1.44e20, 1.44e20 * (1.0 + 1e-10), foce, &no_terms, large, "subjects"),
+        ("0.5% out", 1.99e20, 2e20, foce, &no_terms, sentinel, "total"),
+        ("NaN objective", f64::NAN, f64::NAN, foce, &no_terms, "NaN", "total"),
         (
             "not its terms",
             1.44e20,
             1.44e20 + 12.34,
-            EstimationMethod::Laplace,
+            EstimationMethod::Bayes,
             &no_terms,
             sentinel,
             "total",
         ),
-        (
-            "sum usable",
-            4.995e13,
-            1e14,
-            foce,
-            &no_terms,
-            large,
-            "total",
-        ),
+        ("sum usable", 4.995e13, 1e14, foce, &no_terms, large, "total"),
     ];
     for (row, a_contribution, ofv, method, scorer, reason, read_from) in rows {
         let mut a = crate::types::test_helpers::dummy_subject("A", 1, 4);
@@ -3357,7 +3171,7 @@ fn the_label_is_read_from_the_subjects_when_they_are_the_objective() {
             b.ofv_contribution = 4.995e13;
         }
         let (msg, mut entry) = warning_at(ofv, method);
-        let source = ContributionSource::of(method, &FitOptions::default(), false, 0.0);
+        let source = ContributionSource::of(method, &FitOptions::default(), false, 0.0, None);
         let out = name_nonfinite_subjects(
             msg,
             &mut entry,
@@ -3437,20 +3251,8 @@ fn a_fit_rereads_an_unclamped_subject_past_1e20_as_too_large() {
     let plain: &dyn Fn() -> CompiledModel = &one_cpt_model;
     let priored: &dyn Fn() -> CompiledModel = &priored;
     for (case, model, method, dv, total_reads) in [
-        (
-            "#2265, FOCEI",
-            plain,
-            EstimationMethod::FoceI,
-            12000.0,
-            REASON_AT_SENTINEL,
-        ),
-        (
-            "#2265, FOCE",
-            plain,
-            EstimationMethod::Foce,
-            12000.0,
-            REASON_AT_SENTINEL,
-        ),
+        ("#2265, FOCEI", plain, EstimationMethod::FoceI, 12000.0, REASON_AT_SENTINEL),
+        ("#2265, FOCE", plain, EstimationMethod::Foce, 12000.0, REASON_AT_SENTINEL),
         (
             "past the cutoff, priored, FOCEI",
             priored,
@@ -3470,29 +3272,17 @@ fn a_fit_rereads_an_unclamped_subject_past_1e20_as_too_large() {
         let mut a = subject_with_dose_time("A", 1.0, 1.0);
         a.observations[0] = dv;
         let pop = population_of(vec![a, subject_with_dose_time("B", 0.0, 1.0)]);
-        let opts = FitOptions {
-            method,
-            outer_maxiter: 3,
-            ..one_iteration_opts()
-        };
+        let opts = FitOptions { method, outer_maxiter: 3, ..one_iteration_opts() };
         let result = fit(&model, &pop, &model.default_params, &opts).expect("fit");
 
         let a = &result.subjects[0];
-        assert_eq!(
-            a.ipred[0], 0.0,
-            "{case}: the pre-dose prediction is exactly 0"
-        );
+        assert_eq!(a.ipred[0], 0.0, "{case}: the pre-dose prediction is exactly 0");
         assert!(
             a.ofv_contribution.is_finite() && a.ofv_contribution != 2.0 * SUBJECT_SENTINEL_NLL,
             "{case}: A is large on its own terms, not clamped: {}",
             a.ofv_contribution
         );
-        assert_eq!(
-            nonfinite_objective_reason(result.ofv),
-            total_reads,
-            "{case}: {}",
-            result.ofv
-        );
+        assert_eq!(nonfinite_objective_reason(result.ofv), total_reads, "{case}: {}", result.ofv);
 
         let entry = result
             .warnings_structured
@@ -3501,22 +3291,12 @@ fn a_fit_rereads_an_unclamped_subject_past_1e20_as_too_large() {
             // sentence quotes `ofv_data`, so the de-duplication keeps it too.
             .find(|w| w.message.contains(NONFINITE_OBJECTIVE_TOKEN) && w.details.is_some())
             .unwrap_or_else(|| {
-                panic!(
-                    "{case}: no {NONFINITE_OBJECTIVE_TOKEN}: {:?}",
-                    result.warnings
-                )
+                panic!("{case}: no {NONFINITE_OBJECTIVE_TOKEN}: {:?}", result.warnings)
             });
         let details = entry.details.as_ref().expect("payload");
-        let ofv = details["ofv"]
-            .as_f64()
-            .expect("a finite objective is a number");
+        let ofv = details["ofv"].as_f64().expect("a finite objective is a number");
         let prior = details["ofv_prior"].as_f64().expect("the prior");
-        let clamped_total = result
-            .subjects
-            .iter()
-            .map(|s| s.ofv_contribution)
-            .sum::<f64>()
-            + prior;
+        let clamped_total = result.subjects.iter().map(|s| s.ofv_contribution).sum::<f64>() + prior;
         assert!(clamped_total.is_finite(), "{case}: {clamped_total}");
         let gap = (clamped_total - ofv).abs() / ofv.abs();
         let ulp = f64::from_bits(ofv.to_bits() + 1) - ofv;
@@ -3539,9 +3319,7 @@ fn a_fit_rereads_an_unclamped_subject_past_1e20_as_too_large() {
         assert_eq!(details["reason"], REASON_TOO_LARGE, "{case}: {details}");
         assert_eq!(details["reason_read_from"], "subjects", "{case}: {details}");
         assert!(
-            entry
-                .message
-                .starts_with(&nonfinite_objective_message(ofv, REASON_TOO_LARGE)),
+            entry.message.starts_with(&nonfinite_objective_message(ofv, REASON_TOO_LARGE)),
             "{case}: the gate's sentence carries the reread label: {}",
             entry.message
         );
@@ -3581,8 +3359,7 @@ fn a_sum_past_the_cutoff_names_its_largest_contributions() {
         &no_terms,
     );
     assert_eq!(
-        out.strip_prefix(&msg)
-            .expect("the label agrees, so the sentence is kept"),
+        out.strip_prefix(&msg).expect("the label agrees, so the sentence is kept"),
         " No subject can be named: every subject's post-hoc FOCEI contribution at these \
          estimates is usable, but their sum (156000000000000.0) is past the cutoff. The \
          objective fails only as a sum; the 10 largest of 12, together 96% of the sum of \
@@ -3593,15 +3370,8 @@ fn a_sum_past_the_cutoff_names_its_largest_contributions() {
     );
     let details = entry.details.as_ref().expect("payload");
     let largest = details["largest_subjects"].as_array().expect("an array");
-    assert_eq!(
-        largest.len(),
-        crate::api::postfit::NONFINITE_SUBJECTS_NAMED,
-        "{details}"
-    );
-    assert_eq!(
-        largest[0],
-        serde_json::json!({"id": "S12", "ofv_contribution": 2.4e13})
-    );
+    assert_eq!(largest.len(), crate::api::postfit::NONFINITE_SUBJECTS_NAMED, "{details}");
+    assert_eq!(largest[0], serde_json::json!({"id": "S12", "ofv_contribution": 2.4e13}));
     assert_eq!(details["reason_read_from"], "subjects", "{details}");
 }
 
@@ -3682,15 +3452,15 @@ fn poisoned(
     mut model: CompiledModel,
     poison: impl Fn(&[f64], &[f64], &mut crate::types::PkParams) + Send + Sync + 'static,
 ) -> CompiledModel {
-    let base = std::mem::replace(
-        &mut model.pk_param_fn,
-        Box::new(|_, _, _, _| unreachable!()),
-    );
+    let base = std::mem::replace(&mut model.pk_param_fn, Box::new(|_, _, _, _| unreachable!()));
     model.pk_param_fn = Box::new(move |theta, eta, cov, time| {
         let mut pk = base(theta, eta, cov, time);
         poison(theta, eta, &mut pk);
         pk
     });
+    // The poisoned closure is no longer the parsed program, so no program may stand in for it:
+    // a compiled plan (#2786) records the program and would predict the unpoisoned model.
+    model.indiv_param_partials = crate::types::IndivParamPartials::empty();
     model
 }
 
@@ -3735,16 +3505,11 @@ fn a_diverged_marginal_reaches_the_published_verdict() {
         agq_eval_only: true,
         ..estimating.clone()
     };
-    for (name, opts) in [
-        ("estimating", estimating),
-        ("readout", readout),
-        ("agq readout", agq_readout),
-    ] {
+    for (name, opts) in
+        [("estimating", estimating), ("readout", readout), ("agq readout", agq_readout)]
+    {
         let bad = fit(&spiked, &pop, &spiked.default_params, &opts).expect("fit");
-        let is = bad
-            .importance_sampling
-            .as_ref()
-            .expect("marginal published");
+        let is = bad.importance_sampling.as_ref().expect("marginal published");
         assert!(
             is.minus2_log_likelihood >= 1e14,
             "premise ({name}): a diverged marginal, got {}",
@@ -3753,61 +3518,390 @@ fn a_diverged_marginal_reaches_the_published_verdict() {
         assert!(bad.ofv.is_finite(), "premise ({name}): ofv {}", bad.ofv);
         assert!(!bad.converged, "{name}: {:?}", bad.warnings);
         let has_token = |w: &String| w.starts_with(NONFINITE_MARGINAL_TOKEN);
+        assert!(bad.warnings.iter().any(has_token), "{name}: {:?}", bad.warnings);
         assert!(
-            bad.warnings.iter().any(has_token),
-            "{name}: {:?}",
-            bad.warnings
-        );
-        assert!(
-            bad.warnings_structured
-                .iter()
-                .any(|e| e.message.starts_with(NONFINITE_MARGINAL_TOKEN)),
+            bad.warnings_structured.iter().any(|e| e.message.starts_with(NONFINITE_MARGINAL_TOKEN)),
             "{name}: the typed entry was dropped"
         );
 
         let good = fit(&plain, &pop, &plain.default_params, &opts).expect("fit");
-        let is = good
-            .importance_sampling
-            .as_ref()
-            .expect("marginal published");
+        let is = good.importance_sampling.as_ref().expect("marginal published");
         assert!(is.minus2_log_likelihood < 1e14, "{name}: plain model");
-        assert!(
-            !good.warnings.iter().any(has_token),
-            "{name}: {:?}",
-            good.warnings
-        );
+        assert!(!good.warnings.iter().any(has_token), "{name}: {:?}", good.warnings);
         assert!(good.converged, "{name}: {:?}", good.warnings);
     }
 }
 
-/// The rise arm through `fit()`: `mcem_lowest_objective` has to survive from the loop to
-/// the gate. The fit starts at the truth of noiseless additive-error data, so iteration 1
-/// sets a low baseline; once the first M-step moves TVCL the model predicts nothing, no
-/// parameter can win that back, and the marginal ends far above it without nearing the
-/// divergence cutoffs. An additive σ matters: a proportional one absorbs the change of
-/// scale. The plain model is the twin.
+/// A published marginal, for the settling tests.
+fn final_marginal(value: f64, mc_se: f64) -> Option<crate::estimation::impmap::FinalMarginal> {
+    Some(crate::estimation::impmap::FinalMarginal { value, mc_se })
+}
+
+/// A trail of `n` iterations: a first third that is never read, then two windows whose
+/// floors are `previous` and `last`.
+fn settling_trail(
+    n: usize, previous: f64, last: f64, mc_se: f64, label: &str,
+) -> crate::estimation::impmap::McemObjectiveTrail {
+    let third = n / 3;
+    let mut objectives = vec![1e9; n - 2 * third];
+    objectives.extend(vec![previous; third]);
+    objectives.extend(vec![last; third]);
+    let map = label == "IMPMAP";
+    crate::estimation::impmap::McemObjectiveTrail {
+        objectives,
+        mc_se: vec![mc_se; n],
+        label: label.to_string(),
+        iterations_option: if map { "impmap_iterations" } else { "imp_iterations" },
+        samples_option: if map { "impmap_samples" } else { "imp_samples" },
+        proposal_option: if map { "impmap_proposal_df" } else { "imp_proposal_df" },
+    }
+}
+
+/// Each sentence of the falling arm, and its discriminators with their negatives: the
+/// advice is "more iterations", not the plateau arm's, and IMPMAP's option is its own.
 #[test]
-fn a_risen_marginal_reaches_the_published_verdict() {
-    use crate::api::postfit::{MCEM_OBJECTIVE_ROSE_TOKEN, NONFINITE_MARGINAL_TOKEN};
-    let additive = || {
-        parse_model_string(
-            r#"
+fn a_falling_objective_demotes_the_fit_and_asks_for_iterations() {
+    use crate::api::postfit::MCEM_NOT_SETTLED_TOKEN;
+    let mut trail = settling_trail(150, 1036.04, 1005.52, 0.29, "IMP");
+    trail.mc_se[50..100].fill(0.4);
+    let mut converged = true;
+    let (msg, entry) =
+        mcem_settling_warning(&mut converged, Some(&trail), final_marginal(1004.72, 0.23))
+            .expect("the vancomycin run passed");
+    assert!(!converged);
+    assert!(msg.starts_with(&format!("{MCEM_NOT_SETTLED_TOKEN}: IMP: ")), "{msg}");
+    assert!(msg.contains("still falling"), "{msg}");
+    assert!(msg.contains("limit of 150 iterations"), "{msg}");
+    assert!(msg.contains("converged: false"), "{msg}");
+    assert!(msg.contains("from 1036.04 to 1005.52"), "{msg}");
+    assert!(msg.contains("two windows of 50 iterations"), "{msg}");
+    assert!(msg.contains("Monte-Carlo SEs 0.40 and 0.29"), "{msg}");
+    assert!(msg.contains("short of the optimum"), "{msg}");
+    assert!(msg.contains("Raise `imp_iterations`"), "{msg}");
+    assert!(!msg.contains("imp_samples"), "{msg}");
+    assert!(!msg.contains("impmap"), "{msg}");
+    assert_eq!(entry.severity, WarningSeverity::Critical);
+    assert_eq!(entry.category, WarningCode::Convergence);
+    let details = entry.details.as_ref().unwrap();
+    assert_eq!(details["reason"], "falling");
+    assert_eq!(details["window"], 50);
+    assert_eq!(details["previous_floor"], 1036.04);
+    assert_eq!(details["floor"], 1005.52);
+    assert_eq!(details["previous_mc_se"], 0.4);
+    assert_eq!(details["mc_se"], 0.29);
+
+    let trail = settling_trail(150, 1036.04, 1005.52, 0.29, "IMPMAP");
+    let (msg, _) = mcem_settling_warning(&mut true, Some(&trail), None).expect("IMPMAP passed");
+    assert!(msg.contains(": IMPMAP: "), "{msg}");
+    assert!(msg.contains("Raise `impmap_iterations`"), "{msg}");
+    assert!(!msg.contains("`imp_iterations`"), "{msg}");
+}
+
+/// Each sentence of the marginal arm. Its advice is about sampling, and more iterations
+/// would not help: cefepime's floor is flat.
+#[test]
+fn a_floor_above_the_marginal_demotes_the_fit_and_asks_for_better_sampling() {
+    use crate::api::postfit::MCEM_NOT_SETTLED_TOKEN;
+    let trail = settling_trail(150, 4327.48, 4330.41, 2.54, "IMP");
+    let mut converged = true;
+    let (msg, entry) =
+        mcem_settling_warning(&mut converged, Some(&trail), final_marginal(4288.06, 1.09))
+            .expect("the cefepime run passed");
+    assert!(!converged);
+    assert!(msg.starts_with(&format!("{MCEM_NOT_SETTLED_TOKEN}: IMP: ")), "{msg}");
+    assert!(msg.contains("stayed well above"), "{msg}");
+    assert!(msg.contains("converged: false"), "{msg}");
+    assert!(msg.contains("last 50 iterations"), "{msg}");
+    assert!(msg.contains("floor was 4330.41"), "{msg}");
+    assert!(msg.contains("marginal of 4288.06"), "{msg}");
+    assert!(msg.contains("Monte-Carlo SE 2.54"), "{msg}");
+    assert!(msg.contains("(SE 1.09)"), "{msg}");
+    assert!(msg.contains("not sampling the posterior well"), "{msg}");
+    assert!(msg.contains("short of the optimum"), "{msg}");
+    assert!(msg.contains("Raise `imp_samples`"), "{msg}");
+    assert!(msg.contains("heavy-tailed proposal (`imp_proposal_df`)"), "{msg}");
+    assert!(msg.contains("chain a FOCE/FOCEI stage first"), "{msg}");
+    assert!(!msg.contains("imp_iterations"), "{msg}");
+    assert!(!msg.contains("impmap"), "{msg}");
+    assert_eq!(entry.severity, WarningSeverity::Critical);
+    assert_eq!(entry.category, WarningCode::Convergence);
+    let details = entry.details.as_ref().unwrap();
+    assert_eq!(details["reason"], "above_marginal");
+    assert_eq!(details["window"], 50);
+    assert_eq!(details["floor"], 4330.41);
+    assert_eq!(details["marginal"], 4288.06);
+    assert_eq!(details["marginal_mc_se"], 1.09);
+    assert_eq!(details["mc_se"], 2.54);
+
+    let trail = settling_trail(150, 4327.48, 4330.41, 2.54, "IMPMAP");
+    let (msg, _) = mcem_settling_warning(&mut true, Some(&trail), final_marginal(4288.06, 1.09))
+        .expect("IMPMAP passed");
+    assert!(msg.contains("Raise `impmap_samples`"), "{msg}");
+    assert!(msg.contains("(`impmap_proposal_df`)"), "{msg}");
+    assert!(!msg.contains("`imp_samples`"), "{msg}");
+}
+
+/// A run too short to test is told so and keeps its verdict, good or bad.
+#[test]
+fn a_run_too_short_to_test_keeps_its_verdict_and_hears_why() {
+    use crate::api::postfit::MCEM_SETTLING_UNTESTED_TOKEN;
+    let trail = settling_trail(29, 200.0, 100.0, 0.1, "IMP");
+    let mut converged = true;
+    let (msg, entry) = mcem_settling_warning(&mut converged, Some(&trail), None).expect("no note");
+    assert!(converged);
+    assert!(
+        msg.starts_with(&format!("{MCEM_SETTLING_UNTESTED_TOKEN}: IMP: 29 iteration(s)")),
+        "{msg}"
+    );
+    assert!(msg.contains("only says the run did not diverge"), "{msg}");
+    assert!(msg.contains("`imp_iterations` of at least 30"), "{msg}");
+    assert_eq!(entry.severity, WarningSeverity::Warning);
+    assert_eq!(entry.category, WarningCode::Convergence);
+    let details = entry.details.as_ref().unwrap();
+    assert_eq!(details["iterations"], 29);
+    assert_eq!(details["needed"], 30);
+
+    let mut converged = false;
+    assert!(mcem_settling_warning(&mut converged, Some(&trail), None).is_some());
+    assert!(!converged);
+}
+
+/// A run long enough to test whose trace cannot be read is a different case from a short
+/// one: it is demoted, and it is not told to raise its iterations.
+#[test]
+fn an_unreadable_trace_is_demoted_and_not_blamed_on_its_length() {
+    use crate::api::postfit::{MCEM_NOT_SETTLED_TOKEN, MCEM_SETTLING_UNTESTED_TOKEN};
+    let mut trail = settling_trail(150, 100.0, 100.0, 0.1, "IMP");
+    trail.objectives[100..145].fill(f64::NAN);
+    let mut converged = true;
+    let (msg, entry) = mcem_settling_warning(&mut converged, Some(&trail), None).expect("no note");
+    assert!(!converged);
+    assert!(msg.starts_with(&format!("{MCEM_NOT_SETTLED_TOKEN}: IMP: ")), "{msg}");
+    assert!(!msg.contains(MCEM_SETTLING_UNTESTED_TOKEN), "{msg}");
+    assert!(msg.contains("trace cannot be read"), "{msg}");
+    assert!(msg.contains("converged: false"), "{msg}");
+    assert!(msg.contains("last two windows of 50 iterations"), "{msg}");
+    assert!(msg.contains("only 5 finite value(s)"), "{msg}");
+    assert!(msg.contains("reading a window takes 10"), "{msg}");
+    assert!(msg.contains("no usable likelihood"), "{msg}");
+    assert!(msg.contains("before relying on the estimates"), "{msg}");
+    assert!(!msg.contains("imp_iterations"), "{msg}");
+    assert!(!msg.contains("too few to test"), "{msg}");
+    assert_eq!(entry.severity, WarningSeverity::Critical);
+    assert_eq!(entry.category, WarningCode::Convergence);
+    let details = entry.details.as_ref().unwrap();
+    assert_eq!(details["reason"], "unusable_trace");
+    assert_eq!(details["window"], 50);
+    assert_eq!(details["usable"], 5);
+    assert_eq!(details["needed"], 10);
+}
+
+/// A settled run, and a fit with no MCEM stage, leave the verdict alone either way.
+#[test]
+fn a_settled_run_and_a_non_mcem_fit_are_left_alone() {
+    let settled = settling_trail(150, 100.0, 100.0, 0.1, "IMP");
+    for verdict in [true, false] {
+        let mut converged = verdict;
+        assert!(mcem_settling_warning(&mut converged, Some(&settled), final_marginal(100.0, 0.1))
+            .is_none());
+        assert!(mcem_settling_warning(&mut converged, None, final_marginal(1.0, 0.1)).is_none());
+        assert_eq!(converged, verdict);
+    }
+}
+
+/// The trail has to survive from the loop to the gate. Without it, this note is missing.
+#[test]
+fn a_short_mcem_fit_is_told_its_verdict_was_not_tested() {
+    use crate::api::postfit::MCEM_SETTLING_UNTESTED_TOKEN;
+    let model = parse_model_string(crate::test_models::ONE_CPT_IV_2).expect("parse");
+    let subject = |id: &str| {
+        let mut s = subject_with_dose_time(id, 0.0, 1.0);
+        s.observations = s
+            .obs_times
+            .iter()
+            .enumerate()
+            .map(|(j, t)| 10.0 * (-0.1 * t).exp() * if j % 2 == 0 { 1.05 } else { 0.95 })
+            .collect();
+        s
+    };
+    let pop = population_of(vec![subject("1"), subject("2"), subject("3")]);
+    let opts = FitOptions {
+        methods: vec![EstimationMethod::Imp],
+        imp_iterations: 3,
+        imp_samples: 50,
+        imp_auto: false,
+        imp_seed: Some(7),
+        run_covariance_step: false,
+        threads: Some(1),
+        ..Default::default()
+    };
+    let res = fit(&model, &pop, &model.default_params, &opts).expect("fit");
+    let note = res
+        .warnings_structured
+        .iter()
+        .find(|w| w.message.starts_with(MCEM_SETTLING_UNTESTED_TOKEN))
+        .unwrap_or_else(|| panic!("{:?}", res.warnings));
+    assert!(note.message.contains("IMP: 3 iteration(s)"), "{}", note.message);
+    assert_eq!(note.severity, WarningSeverity::Warning);
+    assert!(res.converged, "{:?}", res.warnings);
+
+    let focei = FitOptions { methods: vec![EstimationMethod::FoceI], ..opts };
+    let res = fit(&model, &pop, &model.default_params, &focei).expect("fit");
+    assert!(
+        !res.warnings.iter().any(|w| w.contains(MCEM_SETTLING_UNTESTED_TOKEN)),
+        "{:?}",
+        res.warnings
+    );
+}
+
+/// A one-compartment model, starting from Ω = `omega`.
+fn slow_em_model(omega: f64) -> CompiledModel {
+    parse_model_string(&format!(
+        r#"
 [parameters]
   theta TVCL(1.0, 0.1, 50.0)
-  theta TVV(10.0, 1.0, 500.0)
-  omega ETA_CL ~ 0.04
-  sigma ADD ~ 0.04
+  theta TVV(10.0, 1.0, 500.0, FIX)
+  omega ETA_CL ~ {omega}
+  sigma PROP ~ 0.01 FIX
 [individual_parameters]
   CL = TVCL * exp(ETA_CL)
   V  = TVV
 [structural_model]
   pk one_cpt_iv(cl=CL, v=V)
 [error_model]
-  DV ~ additive(ADD)
-"#,
-        )
-        .expect("parse")
+  DV ~ proportional(PROP)
+"#
+    ))
+    .expect("parse")
+}
+
+/// Twenty subjects whose clearances spread widely, for [`slow_em_model`].
+fn slow_em_pop() -> Population {
+    let subject = |i: usize| {
+        let mut s = subject_with_dose_time(&i.to_string(), 0.0, 1.0);
+        let cl = (2.4 * (((i * 37 % 101) as f64) / 101.0 - 0.5)).exp();
+        s.observations = s.obs_times.iter().map(|t| 10.0 * (-cl / 10.0 * t).exp()).collect();
+        s
     };
+    population_of((0..20).map(subject).collect())
+}
+
+/// The falling arm through `fit()`. EM grows a far-too-small Ω slowly, so 30 iterations
+/// end with the objective still dropping. The twin differs only in starting Ω near its
+/// estimate, so it settles on the same data and schedule.
+#[test]
+fn a_run_stopped_while_falling_reaches_the_published_verdict() {
+    use crate::api::postfit::MCEM_NOT_SETTLED_TOKEN;
+    let model = slow_em_model;
+    let pop = slow_em_pop();
+    let opts = FitOptions {
+        methods: vec![EstimationMethod::Imp],
+        imp_iterations: 30,
+        imp_samples: 100,
+        imp_auto: false,
+        imp_seed: Some(7),
+        run_covariance_step: false,
+        threads: Some(1),
+        ..Default::default()
+    };
+    let has_token = |w: &String| w.starts_with(MCEM_NOT_SETTLED_TOKEN);
+
+    let tiny = model(0.001);
+    let bad = fit(&tiny, &pop, &tiny.default_params, &opts).expect("fit");
+    assert!(bad.warnings.iter().any(has_token), "{:?}", bad.warnings);
+    assert!(!bad.converged, "{:?}", bad.warnings);
+    let entry = bad
+        .warnings_structured
+        .iter()
+        .find(|w| w.message.starts_with(MCEM_NOT_SETTLED_TOKEN))
+        .expect("typed entry");
+    assert_eq!(entry.severity, WarningSeverity::Critical);
+    assert_eq!(entry.details.as_ref().unwrap()["reason"], "falling");
+
+    let near = model(0.4);
+    let good = fit(&near, &pop, &near.default_params, &opts).expect("fit");
+    assert!(!good.warnings.iter().any(has_token), "{:?}", good.warnings);
+    assert!(good.converged, "{:?}", good.warnings);
+
+    // The marginal arm, on the settled model. Five normal draws per subject miss the
+    // posterior every iteration, and the final marginal, with its fresh proposal, does
+    // not. The entry has to quote the marginal `fit()` publishes.
+    let starved =
+        FitOptions { imp_samples: 5, imp_proposal_df: f64::INFINITY, imp_averaging: 1, ..opts };
+    let bad = fit(&near, &pop, &near.default_params, &starved).expect("fit");
+    assert!(!bad.converged, "{:?}", bad.warnings);
+    let entry = bad
+        .warnings_structured
+        .iter()
+        .find(|w| w.message.starts_with(MCEM_NOT_SETTLED_TOKEN))
+        .unwrap_or_else(|| panic!("{:?}", bad.warnings));
+    let details = entry.details.as_ref().unwrap();
+    assert_eq!(details["reason"], "above_marginal");
+    let published = bad.importance_sampling.as_ref().expect("marginal published");
+    assert_eq!(details["marginal"], published.minus2_log_likelihood);
+    assert_eq!(details["marginal_mc_se"], published.mc_standard_error);
+}
+
+/// `run_imp` and `run_impmap` are public, so a direct caller reads `converged` with no
+/// `fit()` behind it. Both arms, on the fixtures of the `fit()` test above. `run_impmap`
+/// shares the verdict; `each_mcem_driver_publishes_its_trail` pins that it gets there.
+#[test]
+fn a_direct_estimator_call_gets_the_settling_verdict() {
+    use crate::api::postfit::MCEM_NOT_SETTLED_TOKEN;
+    use crate::estimation::impmap::run_imp;
+    let pop = slow_em_pop();
+    let opts = FitOptions {
+        imp_iterations: 30,
+        imp_samples: 100,
+        imp_auto: false,
+        imp_seed: Some(7),
+        run_covariance_step: false,
+        threads: Some(1),
+        ..Default::default()
+    };
+    let notice = |r: &crate::estimation::outer_optimizer::OuterResult| {
+        r.warnings.iter().find(|w| w.starts_with(MCEM_NOT_SETTLED_TOKEN)).cloned()
+    };
+
+    let tiny = slow_em_model(0.001);
+    let bad = run_imp(&tiny, &pop, &tiny.default_params, None, &opts).expect("imp");
+    assert!(!bad.converged, "{:?}", bad.warnings);
+    let msg = notice(&bad).unwrap_or_else(|| panic!("{:?}", bad.warnings));
+    assert!(msg.contains("still falling"), "{msg}");
+    assert!(msg.contains("`imp_iterations`"), "{msg}");
+
+    let near = slow_em_model(0.4);
+    let good = run_imp(&near, &pop, &near.default_params, None, &opts).expect("imp");
+    assert!(good.converged, "{:?}", good.warnings);
+    assert_eq!(notice(&good), None);
+
+    // The marginal arm needs the marginal, which a stage does not compute.
+    let starved = FitOptions {
+        imp_samples: 5,
+        imp_proposal_df: f64::INFINITY,
+        imp_averaging: 1,
+        ..opts.clone()
+    };
+    let bad = run_imp(&near, &pop, &near.default_params, None, &starved).expect("imp");
+    assert!(!bad.converged, "{:?}", bad.warnings);
+    let msg = notice(&bad).unwrap_or_else(|| panic!("{:?}", bad.warnings));
+    assert!(msg.contains("stayed well above"), "{msg}");
+}
+
+/// The rise arm through `fit()`: `mcem_lowest_objective` has to survive from the loop to
+/// the gate. The fit starts near the truth of additive-error data, so iteration 1 sets a
+/// low baseline; once the first M-step moves TVCL the model predicts nothing, no
+/// parameter can win that back, and the marginal ends far above it without nearing the
+/// divergence cutoffs. An additive σ matters: a proportional one absorbs the change of
+/// scale. The plain model is the twin.
+///
+/// The data carry ±5 % so the twin has an optimum. On exact data the objective has no
+/// minimum: σ falls every iteration, the averaged estimate lags the last one, and the
+/// marginal reads 8.06 above the lowest iteration, over the 7.28 this scale allows (#2718).
+#[test]
+fn a_risen_marginal_reaches_the_published_verdict() {
+    use crate::api::postfit::{MCEM_OBJECTIVE_ROSE_TOKEN, NONFINITE_MARGINAL_TOKEN};
+    let additive = || parse_model_string(crate::test_models::ONE_CPT_IV_2).expect("parse");
     let worsening = poisoned(additive(), |theta, _, pk| {
         if (theta[0] - 1.0).abs() > 1e-6 {
             pk.values[1] = 1e6;
@@ -3819,7 +3913,8 @@ fn a_risen_marginal_reaches_the_published_verdict() {
         s.observations = s
             .obs_times
             .iter()
-            .map(|t| 10.0 * (-0.1 * t).exp())
+            .enumerate()
+            .map(|(j, t)| 10.0 * (-0.1 * t).exp() * if j % 2 == 0 { 1.05 } else { 0.95 })
             .collect();
         s
     };
@@ -3837,17 +3932,12 @@ fn a_risen_marginal_reaches_the_published_verdict() {
     let has_token = |w: &String| w.starts_with(MCEM_OBJECTIVE_ROSE_TOKEN);
 
     let bad = fit(&worsening, &pop, &worsening.default_params, &opts).expect("fit");
-    let marginal = bad
-        .importance_sampling
-        .as_ref()
-        .expect("marginal published")
-        .minus2_log_likelihood;
+    let marginal =
+        bad.importance_sampling.as_ref().expect("marginal published").minus2_log_likelihood;
     assert!(marginal < 1e14, "premise: below the cutoff, got {marginal}");
     assert!(bad.warnings.iter().any(has_token), "{:?}", bad.warnings);
     assert!(
-        !bad.warnings
-            .iter()
-            .any(|w| w.starts_with(NONFINITE_MARGINAL_TOKEN)),
+        !bad.warnings.iter().any(|w| w.starts_with(NONFINITE_MARGINAL_TOKEN)),
         "{:?}",
         bad.warnings
     );

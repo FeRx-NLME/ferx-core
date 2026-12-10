@@ -22,6 +22,7 @@ The optional `[output]` block lists additional columns to include in the sdtab b
 | Individual parameters | `CL`, `V` | EBE-derived per-subject value |
 | Derived column names | `AUC`, `Cmax` | Defined in the `[derived]` block |
 | Eta names | `ETA_CL`, `ETA_V` | ETAs are not sdtab columns; declaration is ignored with `W_OUTPUT_DUPLICATE` |
+| `MIXNUM` | `MIXNUM` | `[mixture]` models only: the subject's class — simulated, else the fitted `MIXEST` — never a data column of that name ([mixture output](../estimation/mixture.qmd#output)) |
 
 ### Mandatory minimum (always present)
 
@@ -40,12 +41,27 @@ tabled `G`, `ETA`, `IPRED` and `PRED`, that recipe reproduces its `CWRES`
 column to 1e-4 (#1182). `IWRES` is `(y − IPRED) / SD(IPRED)`, the individual
 weighted residual. Both are `NaN` on censored records.
 
+## Name matching
+
+A covariate or individual-parameter name matches as `[derived]` reads it
+([derived](derived.qmd)): as written, in all upper case or in all lower case.
+`wt` echoes a `WT` column; `Wt` echoes neither `WT` nor `wt`, and is refused
+with `E_OUTPUT_UNKNOWN_COLUMN` naming the column it matches only in case. When
+two names of one source match, the one spelt exactly as written wins: with data
+columns `WT` and `wt`, `WT` echoes `WT` and `wt` echoes `wt`. Two matches and
+none spelt as written (columns `Wt` and `wT`, listed as `WT`) are refused with
+`E_OUTPUT_AMBIGUOUS_COLUMN`. Data columns come before individual parameters.
+Both refusals happen before the run, by `fit()`, `simulate()` and `ferx check`
+(#3476). A `[derived]` name matches in any case.
+
 ## Diagnostics
 
 | Code | Severity | Cause |
 |------|----------|-------|
-| `E_OUTPUT_UNKNOWN_COLUMN` | error | A name is not a covariate, individual parameter, or derived expression |
+| `E_OUTPUT_UNKNOWN_COLUMN` | error | A name is not a covariate, individual parameter, or derived expression, or matches one only in case |
+| `E_OUTPUT_AMBIGUOUS_COLUMN` | error | A name matches two data columns of one subject, or two individual parameters, only by case, none spelt as written |
 | `W_OUTPUT_DUPLICATE` | warning | A name is already in the mandatory minimum |
+| `W_OUTPUT_MIXNUM_IS_CLASS` | warning | `MIXNUM` on a `[mixture]` model whose data also carry a `MIXNUM` column: the sdtab column is the class, not that data |
 
 ## Interaction with `[derived]`
 

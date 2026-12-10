@@ -1,37 +1,19 @@
-#![allow(unused_imports)]
 //! Extracted verbatim from `api/mod.rs` (production peel). See the module-
 //! doc / Key Modules table for the split rationale.
 use super::*;
-use crate::diagnostics::{first_error, CheckReport, Diagnostic, EngineError};
-use crate::estimation::outer_optimizer::optimize_population;
-use crate::estimation::parameterization::{
-    chol_lt_idx, lower_tri_iter, omega_packed_len, theta_packs_log,
-};
-use crate::estimation::saem;
-use crate::io::datareader::{
-    read_nonmem_csv_filtered_mapped, read_nonmem_csv_mapped,
-    read_nonmem_csv_with_covariates_filtered_mapped, read_nonmem_csv_with_covariates_mapped,
-    SelectionFilter, ERR_COV_MISSING_COLUMNS, ERR_COV_NON_NUMERIC,
-};
+use crate::api::adaptive_inputs::SuppliedSubject;
+use crate::diagnostics::{first_error, EngineError};
 use crate::pk;
 use crate::propensity_match::MatchMethod;
-use crate::sim::adaptive::{
-    AdaptiveRun, AdaptiveSubjectMetrics, ControllerCtx, DecisionLogEntry, DoseAction,
-    DoseLedgerEntry, MonitorSpec,
-};
-use crate::stats::likelihood::{build_frem_r_override, foce_subject_nll_iov};
 use crate::stats::residual_error::{
-    compute_iwres_with_correlations, compute_r_matrix_with_correlations_cov,
-    compute_r_matrix_with_correlations_scaled_cov, iwres_autocorrelation,
+    compute_r_matrix_with_correlations_cov, compute_r_matrix_with_correlations_scaled_cov,
 };
-use crate::types::*;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 use nalgebra::{DMatrix, DVector};
 use rand::{RngExt, SeedableRng};
-use rand_distr::{Distribution, Normal};
-use rayon::prelude::*;
-use std::collections::HashMap;
-use std::path::Path;
-use std::time::Instant;
+
+pub use crate::sim_result::SimulationResult;
 
 /// Simulate observations from a model with given parameters (random seed).
 ///
@@ -53,10 +35,7 @@ use std::time::Instant;
 /// simulation path yet. The text is exactly the `Err` [`simulate_with_options`] returns for
 /// the same input (#898).
 pub fn simulate(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    n_sim: usize,
+    model: &CompiledModel, population: &Population, params: &ModelParameters, n_sim: usize,
 ) -> Result<Vec<SimulationResult>, EngineError> {
     let mut rng = rand::rng();
     simulate_inner(model, population, params, n_sim, run_root(None), &mut rng)
@@ -71,22 +50,12 @@ pub fn simulate(
 /// As [`simulate`]: a precondition failure is the `Err` [`simulate_with_options`] returns for
 /// the same input (#898).
 pub fn simulate_with_seed(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    n_sim: usize,
+    model: &CompiledModel, population: &Population, params: &ModelParameters, n_sim: usize,
     seed: u64,
 ) -> Result<Vec<SimulationResult>, EngineError> {
     use rand::SeedableRng;
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    simulate_inner(
-        model,
-        population,
-        params,
-        n_sim,
-        run_root(Some(seed)),
-        &mut rng,
-    )
+    simulate_inner(model, population, params, n_sim, run_root(Some(seed)), &mut rng)
 }
 
 /// The root a run's keyed substreams derive from (the mixture class, #2163): its seed, or
@@ -134,14 +103,88 @@ pub struct SimulateOptions {
 }
 
 /// What a `simulate*` entry point lets its caller supply as the TTE administrative
-/// horizon, for [`validate_tte_simulatable`]'s refusal when one is required.
-#[cfg(feature = "survival")]
+/// horizon. It carries the value and is the one owner of the option's name, which both
+/// horizon refusals quote: `validate_tte_simulatable`'s (a required horizon is missing) and
+/// `check_horizon_value`'s (the supplied value is unusable).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TteHorizon {
-    /// The entry point takes a horizon; this is the one supplied (`None`: not set).
+    /// `[simulation] horizon` or `SimulateOptions.horizon`, as supplied (`None`: not set).
     Given(Option<f64>),
-    /// The entry point takes none (`simulate_with_uncertainty`).
-    NotAccepted,
+    /// `SimulateUncertaintyOptions.horizon`, as supplied (`None`: not set). The same
+    /// requirement as [`TteHorizon::Given`]; a separate variant only so the refusal names
+    /// the option this caller can set (#1774, #2003).
+    Uncertainty(Option<f64>),
+}
+
+impl TteHorizon {
+    /// The supplied horizon (`None`: not set).
+    fn value(self) -> Option<f64> {
+        match self {
+            TteHorizon::Given(h) | TteHorizon::Uncertainty(h) => h,
+        }
+    }
+
+    /// The API option this caller sets, as the value refusals name it.
+    fn option_name(self) -> &'static str {
+        match self {
+            TteHorizon::Given(_) => "SimulateOptions.horizon",
+            TteHorizon::Uncertainty(_) => "SimulateUncertaintyOptions.horizon",
+        }
+    }
+
+    /// Every way this caller can set the horizon, for the "set ..." half of the refusal
+    /// when a required one is missing. The options path is also reached from a
+    /// `[simulation]` block, so it names that key first.
+    #[cfg(feature = "survival")]
+    fn how_to_set(self) -> String {
+        let option = self.option_name();
+        match self {
+            TteHorizon::Given(_) => format!("`[simulation] horizon` (or `{option}`)"),
+            TteHorizon::Uncertainty(_) => format!("`{option}`"),
+        }
+    }
+}
+
+/// The value checks every horizon-taking `simulate*` entry point applies to a supplied
+/// horizon: finite and `> 0`, and not below any subject's TTE entry time. The refusal names
+/// the option the caller set (`TteHorizon::option_name`). `None` passes.
+///
+/// The `.ferx` parser already rejects a non-finite / non-positive horizon, but a direct
+/// caller of the API must get the same guard: a NaN window makes every `t_event < window`
+/// test false (silent NaN event times), and a `<= 0` horizon censors every subject at or
+/// before entry (#522 review).
+#[cfg_attr(not(feature = "survival"), allow(unused_variables))]
+fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(), EngineError> {
+    let option_name = horizon.option_name();
+    let Some(h) = horizon.value() else {
+        return Ok(());
+    };
+    if !h.is_finite() || h <= 0.0 {
+        return Err(crate::entry_refusals::simulate_horizon(format!(
+            "{option_name} must be finite and > 0 (got {h})"
+        )));
+    }
+    // A horizon below a subject's TTE entry_time would censor it before it entered
+    // observation (a row with time = h < entry_time). The `[simulation]`-block path always
+    // enters at 0, but a left-truncated population passed to the API must be rejected
+    // (#522 review).
+    #[cfg(feature = "survival")]
+    for subject in &population.subjects {
+        for record in &subject.obs_records {
+            let crate::types::ObsRecord::Event { entry_time, .. } = record else {
+                continue;
+            };
+            if *entry_time > h {
+                return Err(crate::entry_refusals::simulate_horizon(format!(
+                    "{option_name} ({h}) is below subject '{}' entry_time \
+                     ({entry_time}); the administrative horizon must be ≥ every \
+                     subject's entry time",
+                    subject.id
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validate the preventable preconditions of TTE event-time simulation, returning a
@@ -181,34 +224,25 @@ pub(crate) enum TteHorizon {
 /// during integration, per subject: that subject is censored at the window and named in
 /// a `W_TTE_SOLVE_FAILED` warning (#2087), never silently.
 ///
-/// `horizon` says what the caller could have supplied. Where a horizon is required and
-/// missing, a caller that takes one is told to set it (`E_SIMULATE_HORIZON`); a caller
-/// that takes none (`simulate_with_uncertainty`) cannot act on that, so it is told the
-/// model cannot be simulated there and where it can (`E_TTE_NOT_SIMULATABLE`, #1774).
+/// `horizon` carries the supplied horizon and says which option the caller reads it from.
+/// Where a horizon is required and missing, the refusal (`E_SIMULATE_HORIZON`) names that
+/// option, never one the caller cannot set (#1774): `[simulation] horizon` /
+/// `SimulateOptions.horizon` for the options path, `SimulateUncertaintyOptions.horizon`
+/// for `simulate_with_uncertainty` (#2003).
 #[cfg(feature = "survival")]
 pub(crate) fn validate_tte_simulatable(
-    model: &CompiledModel,
-    population: &Population,
-    horizon: TteHorizon,
+    model: &CompiledModel, population: &Population, horizon: TteHorizon,
 ) -> Result<(), EngineError> {
-    use super::entry_refusals::{simulate_horizon, tte_not_simulatable};
+    use crate::entry_refusals::{simulate_horizon, tte_not_simulatable};
     // The refusal for a required horizon that is missing or not finite and positive.
     // `what` names the endpoint kind, `why` the reason it needs one.
-    let missing_horizon = |what: &str, why: &str| match horizon {
-        TteHorizon::Given(_) => simulate_horizon(format!(
+    let set_it = horizon.how_to_set();
+    let horizon = horizon.value();
+    let missing_horizon = |what: &str, why: &str| {
+        simulate_horizon(format!(
             "{what} simulation requires a finite, positive administrative horizon: set \
-             `[simulation] horizon` (or `SimulateOptions.horizon`). {why}"
-        )),
-        TteHorizon::NotAccepted => tte_not_simulatable(format!(
-            "{what} simulation requires a finite, positive administrative horizon, and \
-             `simulate_with_uncertainty` takes none (`SimulateUncertaintyOptions` has no \
-             horizon). {why} Simulate this model with `simulate_with_options` and \
-             `SimulateOptions.horizon` instead."
-        )),
-    };
-    let horizon = match horizon {
-        TteHorizon::Given(h) => h,
-        TteHorizon::NotAccepted => None,
+             {set_it}. {why}"
+        ))
     };
     use crate::types::{EndpointLikelihood, HazardSpec, ObsRecord, TteRecurrence};
 
@@ -220,29 +254,17 @@ pub(crate) fn validate_tte_simulatable(
     let is_rtte = |cmt: &usize| {
         matches!(
             model.endpoints.get(cmt),
-            Some(EndpointLikelihood::Tte {
-                recurrence: TteRecurrence::Repeated { .. },
-                ..
-            })
+            Some(EndpointLikelihood::Tte { recurrence: TteRecurrence::Repeated { .. }, .. })
         )
     };
     let is_single_tte = |cmt: &usize| {
         matches!(
             model.endpoints.get(cmt),
-            Some(EndpointLikelihood::Tte {
-                recurrence: TteRecurrence::Single,
-                ..
-            })
+            Some(EndpointLikelihood::Tte { recurrence: TteRecurrence::Single, .. })
         )
     };
     let has_rtte = model.endpoints.values().any(|e| {
-        matches!(
-            e,
-            EndpointLikelihood::Tte {
-                recurrence: TteRecurrence::Repeated { .. },
-                ..
-            }
-        )
+        matches!(e, EndpointLikelihood::Tte { recurrence: TteRecurrence::Repeated { .. }, .. })
     });
     if has_rtte {
         // A finite, positive administrative horizon bounds the recurrent stream.
@@ -307,20 +329,11 @@ pub(crate) fn validate_tte_simulatable(
     let is_ode_tte = |cmt: &usize| {
         matches!(
             model.endpoints.get(cmt),
-            Some(EndpointLikelihood::Tte {
-                hazard: HazardSpec::OdeAccumulated { .. },
-                ..
-            })
+            Some(EndpointLikelihood::Tte { hazard: HazardSpec::OdeAccumulated { .. }, .. })
         )
     };
     if !model.endpoints.values().any(|e| {
-        matches!(
-            e,
-            EndpointLikelihood::Tte {
-                hazard: HazardSpec::OdeAccumulated { .. },
-                ..
-            }
-        )
+        matches!(e, EndpointLikelihood::Tte { hazard: HazardSpec::OdeAccumulated { .. }, .. })
     }) {
         return Ok(());
     }
@@ -376,8 +389,7 @@ pub(crate) fn validate_tte_simulatable(
 /// boundary. Silently substituting the model's *initial* Ω_IOV is not an option: it
 /// would under- or over-disperse every simulated occasion with no diagnostic.
 pub(crate) fn validate_iov_simulatable(
-    model: &CompiledModel,
-    params: &ModelParameters,
+    model: &CompiledModel, params: &ModelParameters,
 ) -> Result<(), EngineError> {
     if model.n_kappa > 0 && params.omega_iov.is_none() {
         // `E_PARAM_SHAPE`'s cause, "no Ω_IOV on a model with κ", so its code (#1774); the
@@ -388,7 +400,7 @@ pub(crate) fn validate_iov_simulatable(
              with the fitted IOV covariance (see `fitted_params_from_result`) before simulating",
             model.n_kappa
         );
-        return Err(super::entry_refusals::param_shape(message));
+        return Err(crate::entry_refusals::param_shape(message));
     }
     if let Some(omega_iov) = &params.omega_iov {
         crate::stats::nested_levels::check_cross_level_omega_iov(model, &omega_iov.matrix)?;
@@ -421,25 +433,16 @@ pub(crate) fn check_theta_length(model: &CompiledModel, theta: &[f64]) -> Result
          theta by position, so these values would be read against the wrong parameters",
         theta.len()
     );
-    let blocks: Vec<&str> = model
-        .theta_blocks()
-        .level_blocks()
-        .iter()
-        .map(|d| d.name())
-        .collect();
+    let blocks: Vec<&str> = model.theta_blocks().level_blocks().iter().map(|d| d.name()).collect();
     if !blocks.is_empty() {
         message.push_str(&format!(
             ". The model declares the theta level block(s) {}, whose theta count is set by \
              the data the model was bound against. A fit's theta fits only a design bound \
              against that fit's level bindings, which give the design the fit's theta layout",
-            blocks
-                .iter()
-                .map(|b| format!("`{b}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
+            blocks.iter().map(|b| format!("`{b}`")).collect::<Vec<_>>().join(", ")
         ));
     }
-    Err(super::entry_refusals::theta_length(message))
+    Err(crate::entry_refusals::theta_length(message))
 }
 
 /// The shape of one random-effect or residual block a caller supplied, for
@@ -448,31 +451,37 @@ pub(crate) fn check_theta_length(model: &CompiledModel, theta: &[f64]) -> Result
 /// Ω and Ω_IOV carry `(rows, cols)`, not one dimension (#1833): a 1×2 block has the
 /// model's row count, and a row-count check admitted it into a Cholesky that panicked.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum ParamBlock {
+pub(crate) enum ParamBlock<'a> {
     /// Ω's `(rows, cols)`.
     Omega((usize, usize)),
     /// σ's length.
     Sigma(usize),
     /// Ω_IOV's `(rows, cols)`, `None` when absent.
     OmegaIov(Option<(usize, usize)>),
+    /// The `block_sigma` correlations, whose `sigma_i` / `sigma_j` index σ (#1838).
+    /// Pass it after [`ParamBlock::Sigma`], so a short σ is reported as such.
+    Correlations(&'a [crate::types::ResidualCorrelation]),
 }
 
-impl ParamBlock {
-    /// Ω, σ and Ω_IOV of a parameter set. An `OmegaMatrix`'s fields are `pub`, so a
-    /// struct-literal one can be non-square too: read the matrix, not `dim()`.
-    pub(crate) fn all_of(params: &ModelParameters) -> [ParamBlock; 3] {
+impl<'a> ParamBlock<'a> {
+    /// Ω, σ, Ω_IOV and the residual correlations of a parameter set. An
+    /// `OmegaMatrix`'s fields are `pub`, so a struct-literal one can be non-square
+    /// too: read the matrix, not `dim()`.
+    pub(crate) fn all_of(params: &'a ModelParameters) -> [ParamBlock<'a>; 4] {
         let shape = |m: &crate::types::OmegaMatrix| m.matrix.shape();
         [
             ParamBlock::Omega(shape(&params.omega)),
             ParamBlock::Sigma(params.sigma.values.len()),
             ParamBlock::OmegaIov(params.omega_iov.as_ref().map(shape)),
+            ParamBlock::Correlations(&params.residual_correlations),
         ]
     }
 }
 
-/// Refuse an Ω, σ or Ω_IOV whose dimension is not the model's (#1764), or an Ω /
-/// Ω_IOV that is not square (#1833), as `E_PARAM_SHAPE` — the sibling of
-/// [`check_theta_length`].
+/// Refuse an Ω, σ or Ω_IOV whose dimension is not the model's (#1764), an Ω /
+/// Ω_IOV that is not square (#1833), or a residual correlation whose σ index is past
+/// the model's σ or whose ρ is not a finite value in `[−1, 1]` (#1838), as
+/// `E_PARAM_SHAPE` — the sibling of [`check_theta_length`].
 ///
 /// One gate per boundary where a block enters, never one per entry point (#1833). A
 /// caller handing over `ModelParameters` gates them here through [`ParamBlock::all_of`];
@@ -486,12 +495,11 @@ impl ParamBlock {
 /// solve (`Gemv: dimensions mismatch`), a short σ panicked indexing the residual
 /// variance, a long σ or an Ω_IOV on a model without κ ran to `Ok` with the block
 /// silently ignored, and a fit with no Ω_IOV was run post hoc on the model's initial
-/// one. `predict` and the survival predictors read none of the three (η = 0), so they
-/// do not call this; `compute_npde_npd` leaves out an absent Ω_IOV, which it documents
+/// one. `predict` reads none of Ω, σ and Ω_IOV (η = 0), so it passes only the residual
+/// correlations (#1838); the survival predictors call none of this; `compute_npde_npd` leaves out an absent Ω_IOV, which it documents
 /// as κ = 0.
 pub(crate) fn check_param_shape(
-    model: &CompiledModel,
-    supplied: &[ParamBlock],
+    model: &CompiledModel, supplied: &[ParamBlock],
 ) -> Result<(), EngineError> {
     let by_position = |what: &str| {
         format!(
@@ -506,41 +514,63 @@ pub(crate) fn check_param_shape(
         )
     };
     let want = &model.default_params;
+    // The placeholder ηs a model dropped (#3150) are why its Ω is smaller than the one written.
+    let dropped_note = |m: &CompiledModel| {
+        crate::types::dropped_zero_eta_note(m).map_or(String::new(), |n| format!(". Note: {n}"))
+    };
     for block in supplied {
         let message = match *block {
             ParamBlock::Omega((r, c)) if r != c => not_square("omega", (r, c)),
             ParamBlock::OmegaIov(Some((r, c))) if r != c => not_square("omega_iov", (r, c)),
             ParamBlock::Omega((got, _)) if got != want.omega.dim() => format!(
-                "the supplied omega is {got}×{got} but this model has {} eta; {}",
+                "the supplied omega is {got}×{got} but this model has {} eta; {}{}",
                 want.omega.dim(),
-                by_position("random effects")
+                by_position("random effects"),
+                dropped_note(model),
             ),
             ParamBlock::Sigma(got) if got != want.sigma.values.len() => format!(
                 "the supplied sigma has {got} values but this model has {}; {}",
                 want.sigma.values.len(),
                 by_position("residual errors")
             ),
-            ParamBlock::OmegaIov(got) => match (
-                got.map(|(r, _)| r),
-                want.omega_iov.as_ref().map(|m| m.dim()),
-            ) {
-                (Some(g), Some(w)) if g != w => format!(
-                    "the supplied omega_iov is {g}×{g} but this model has {w} kappa; {}",
-                    by_position("random effects")
-                ),
-                (None, Some(w)) => format!(
-                    "the supplied parameters carry no omega_iov but this model has {w} kappa; \
+            ParamBlock::OmegaIov(got) => {
+                match (got.map(|(r, _)| r), want.omega_iov.as_ref().map(|m| m.dim())) {
+                    (Some(g), Some(w)) if g != w => format!(
+                        "the supplied omega_iov is {g}×{g} but this model has {w} kappa; {}{}",
+                        by_position("random effects"),
+                        dropped_note(model),
+                    ),
+                    (None, Some(w)) => format!(
+                        "the supplied parameters carry no omega_iov but this model has {w} kappa; \
                      without it every occasion would get the same parameters"
-                ),
-                (Some(g), None) => format!(
-                    "the supplied parameters carry a {g}×{g} omega_iov but this model has no \
+                    ),
+                    (Some(g), None) => format!(
+                        "the supplied parameters carry a {g}×{g} omega_iov but this model has no \
                      kappa; the inter-occasion variability it describes would be dropped"
-                ),
-                _ => continue,
-            },
+                    ),
+                    _ => continue,
+                }
+            }
+            ParamBlock::Correlations(pairs) => {
+                // Past σ's end, `variance_at_scaled` read `NaN` and simulate / NPDE
+                // returned `Ok` with every DV / score `NaN` (#1838).
+                let n = want.sigma.values.len();
+                let Some(c) = pairs
+                    .iter()
+                    .find(|c| c.sigma_i >= n || c.sigma_j >= n || !(-1.0..=1.0).contains(&c.rho))
+                else {
+                    continue;
+                };
+                format!(
+                    "the supplied residual correlation (sigma {}, sigma {}, rho = {}) is not \
+                     valid for this model's {n} sigma values; each index must be below {n} \
+                     and rho a finite value in [-1, 1]",
+                    c.sigma_i, c.sigma_j, c.rho
+                )
+            }
             _ => continue,
         };
-        return Err(super::entry_refusals::param_shape(message));
+        return Err(crate::entry_refusals::param_shape(message));
     }
     Ok(())
 }
@@ -558,9 +588,7 @@ pub(crate) fn check_param_shape(
 /// path. `simulate()` runs no `check_model_data`, so without these a modeled-`RATE` dose
 /// (#324), an unroutable dose compartment (#375), an unsupported transit / IG closed form, a
 /// twin-less flip-flop typical value, a time-varying covariate on a hazard (#741 — it would
-/// be silently frozen), an individual parameter that reads `TIME` and reaches an
-/// ODE-accumulated hazard (#1853 — the same freeze on the `TIME` axis, and
-/// `draw_ode_tte_latent` root-finds that frozen snapshot for its event times), a
+/// be silently frozen), a
 /// depot-reading analytic readout on a subject superposition cannot reconstruct (#650 / #375 /
 /// #1488) or a malformed built-in absorption input rate (#588) reaches the emitter and
 /// produces wrong rows or a panic deep in the prediction loop.
@@ -572,9 +600,7 @@ pub(crate) fn check_param_shape(
 /// verdict each time. A `checked` for any other model or population is ignored, so the
 /// argument can save work but never a check. The return is the proof for the next call.
 fn check_simulate_preconditions<'a>(
-    model: &'a CompiledModel,
-    population: &'a Population,
-    params: &ModelParameters,
+    model: &'a CompiledModel, population: &'a Population, params: &ModelParameters,
     checked: Option<DrawIndependentChecked<'_>>,
 ) -> Result<DrawIndependentChecked<'a>, EngineError> {
     let theta = &params.theta;
@@ -587,14 +613,10 @@ fn check_simulate_preconditions<'a>(
         _ => DrawIndependentChecked::run(model, population)?,
     };
     // ρ's range at the value drawn at (#1976).
-    first_error(&super::validation::check_residual_correlation_value(
-        model, population, params,
-    ))?;
+    first_error(&super::validation::check_residual_correlation_value(model, population, params))?;
     // The one closed-form guard that reads θ: a draw can land in the flip-flop regime
     // its point estimate is clear of.
-    first_error(&check_absorption_flip_flop_no_twin_diags(
-        model, population, theta,
-    ))?;
+    first_error(&check_absorption_flip_flop_no_twin_diags(model, population, theta))?;
     Ok(checked)
 }
 
@@ -612,31 +634,43 @@ impl<'a> DrawIndependentChecked<'a> {
     /// reads the model's own default θ, the same for every draw.
     fn run(model: &'a CompiledModel, population: &'a Population) -> Result<Self, EngineError> {
         super::note_draw_independent_run();
+        // A `[mixture]` class is drawn per subject id (`mixture_class_uniform`), so two
+        // subjects with one id would draw the same class (#3469). Without `[mixture]` η
+        // and ε come from the sequential stream, which keys nothing on the id.
+        if model.mixture.is_some() {
+            crate::entry_refusals::repeated_subject_id(
+                population,
+                "On a [mixture] model each subject's mixture class is drawn per subject id, so \
+                 the two subjects would draw the same class.",
+            )?;
+        }
         // Nested levels (#1082 PR4): the κ draw groups records by their level labels, so a
         // record with none is refused, as `fit()` refuses it.
         first_error(&super::validation::check_level_labels(model, population))?;
         // The `correlation` line (#1976): the data checks `fit()` runs (RESET / TIES).
-        first_error(&super::validation::check_residual_correlation_data(
-            model, population,
-        ))?;
+        first_error(&super::validation::check_residual_correlation_data(model, population))?;
         first_error(&check_modeled_dose_rates(model, population))?;
         first_error(&check_dose_compartments(model, population))?;
-        first_error(&check_absorption_closed_form_support_diags(
-            model, population,
-        ))?;
+        first_error(&check_absorption_closed_form_support_diags(model, population))?;
         #[cfg(feature = "survival")]
         first_error(&check_survival_tv_covariates(model, population))?;
-        // Same freeze on the `TIME` axis — `draw_ode_tte_latent` root-finds the same frozen
-        // snapshot for its event times (#1853; as fit() does).
-        #[cfg(feature = "survival")]
-        first_error(&check_survival_time_dependent_pk_diags(model))?;
         // A Form C readout of the oral depot amount on a subject whose doses superposition
         // cannot reconstruct — an EVID=3/4 reset (#650) or a dose outside the default
         // compartment (#375). Without it a release build returns rows from a phantom depot
         // and a debug build panics in `pk::analytical_state_at_times` (#1488; as fit() and
         // predict_diag() do).
         first_error(&check_analytic_readout_support(model, population))?;
+        // An observed CMT with no `y[CMT=N]` / per-CMT scaling entry would simulate NaN
+        // rows (#3225); refuse it as `E_PER_CMT_SCALING`, as fit() does.
+        first_error(&check_per_cmt_scaling(model, population))?;
         first_error(&check_absorption_dosing(model, population))?;
+        // A DTMM chain (#3319) starts at each subject's first observed state and runs in
+        // record order: an undeclared code or out-of-order times are refused as `fit()`
+        // refuses them (`E_CTMM_RECORDS`), not dropped by the row sampler.
+        #[cfg(feature = "markov")]
+        if model.has_dtmm() {
+            first_error(&super::validation::check_ctmm_records(model, population))?;
+        }
         Ok(Self { model, population })
     }
 
@@ -652,10 +686,7 @@ impl<'a> DrawIndependentChecked<'a> {
 /// simulation diagnostics ([`SimulationOutput::warnings`]). Use the `_diag` form when a
 /// degenerate-subject warning (#762 / #763) must be surfaced (e.g. a population VPC).
 pub fn simulate_with_options(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    n_sim: usize,
+    model: &CompiledModel, population: &Population, params: &ModelParameters, n_sim: usize,
     opts: &SimulateOptions,
 ) -> Result<Vec<SimulationResult>, EngineError> {
     simulate_with_options_impl(model, population, params, n_sim, opts, false).map(|o| o.results)
@@ -680,8 +711,10 @@ pub fn simulate_with_options(
 /// rows and any non-fatal warnings. [`simulate_with_options`] is the thin wrapper that returns
 /// only the rows.
 ///
-/// Five sources feed `warnings`, in this order: per-subject simulation diagnostics (a
-/// degenerate hazard draw, #763; a degenerate recurrent stream skipped, #762), one
+/// Six sources feed `warnings`, in this order: per-subject simulation diagnostics (a
+/// degenerate recurrent stream skipped, #762; a failed event-time solve, #2087), one
+/// `W_TTE_DEGENERATE_HAZARD` line per subject and CMT whose analytic hazard draw
+/// degenerated, with the replicates it happened in (#763, #1648), one
 /// `W_SIMULATED_FLIP_FLOP` count of the simulated individuals dosed before one of their
 /// observations whose sampled η entered a twin-less transit / IG closed form's flip-flop
 /// regime, so their entire dose-driven concentration was clamped to zero (#1823), capped
@@ -698,10 +731,7 @@ pub fn simulate_with_options(
 /// `[derived]` / `[output]` values each simulated subject was drawn with, one row per
 /// `(draw, sim, id)` (#2505); [`SimulatedParameters`] documents the convention.
 pub fn simulate_with_options_diag(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    n_sim: usize,
+    model: &CompiledModel, population: &Population, params: &ModelParameters, n_sim: usize,
     opts: &SimulateOptions,
 ) -> Result<SimulationOutput, EngineError> {
     simulate_with_options_impl(model, population, params, n_sim, opts, true)
@@ -709,32 +739,88 @@ pub fn simulate_with_options_diag(
 
 /// [`simulate_with_options_diag`], building the drawn-parameter table only when
 /// `with_parameters` (#2505): the row-only wrapper discards it, so it does not pay for it.
-fn simulate_with_options_impl(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    n_sim: usize,
-    opts: &SimulateOptions,
-    with_parameters: bool,
+/// `vpc_tte` calls it for the rows and warnings without the table (#1886).
+pub(super) fn simulate_with_options_impl(
+    model: &CompiledModel, population: &Population, params: &ModelParameters, n_sim: usize,
+    opts: &SimulateOptions, with_parameters: bool,
+) -> Result<SimulationOutput, EngineError> {
+    simulate_with_options_tallied(
+        model,
+        population,
+        params,
+        n_sim,
+        opts,
+        with_parameters,
+        None,
+        None,
+    )
+}
+
+/// Simulate each subject of `population` at its own supplied random effects (#3424): the η
+/// row `etas` carries for its ID, and on an IOV model the κ it carries for each occasion
+/// label. Nothing else changes from [`simulate_with_options_diag`]: the same rows,
+/// warnings and [`SimulationOutput::parameters`], the residual error still drawn.
+///
+/// Built with [`SuppliedEtas::from_fit`] and simulated on the fitted data (with
+/// `opts.iov_occasion` the fit's [`FitResult::iov_occasion`]), each subject's
+/// [`SimulationResult::ipred`] at its observation times is the fit's sdtab `IPRED`. On a
+/// new design, it is the fitted individual's prediction under that design.
+///
+/// κ are matched **by occasion label**, never by position: an occasion whose label carries
+/// a supplied κ is simulated at it, any other occasion (a new one) draws its κ from Ω_IOV,
+/// as [`simulate_with_options_diag`] draws every κ. That draw shows in
+/// [`SimulationOutput::parameters`]. Without supplied κ every occasion draws.
+///
+/// No η normal is drawn for a supplied subject, so its residual stream is not the one a
+/// run without supplied η draws at the same seed. A supplied η̂ is treated as exact, which
+/// is optimistic for a subject with few observations (high shrinkage).
+///
+/// # Errors
+///
+/// `E_SUPPLIED_ETAS` for `opts.match_method` (matching reassigns drawn η, so it is an
+/// alternative to supplied η), a `[mixture]` model, η or κ names that are not the
+/// model's, a population subject without an η row or (when κ are supplied) without κ, a
+/// fit's κ̂ without occasion labels or with `opts.iov_occasion` not the fit's
+/// [`FitResult::iov_occasion`] (`None` counts as `Column`), and supplied κ on a model with
+/// nested levels.
+/// Otherwise as [`simulate_with_options_diag`].
+pub fn simulate_at_etas_diag(
+    model: &CompiledModel, population: &Population, params: &ModelParameters, etas: &SuppliedEtas,
+    n_sim: usize, opts: &SimulateOptions,
+) -> Result<SimulationOutput, EngineError> {
+    if opts.match_method.is_some() {
+        return Err(crate::entry_refusals::supplied_etas(
+            "`SimulateOptions::match_method` cannot be combined with supplied random effects: \
+             matching reassigns drawn η to subjects, and supplied η are not drawn. Leave \
+             `match_method` unset, or call `simulate_with_options_diag` to match drawn η",
+        ));
+    }
+    simulate_with_options_tallied(model, population, params, n_sim, opts, true, None, Some(etas))
+}
+
+/// [`simulate_with_options_impl`], handing the run's `W_TTE_DEGENERATE_HAZARD` tally to
+/// `degenerate_out` instead of rendering it into the warnings, when given. A caller that
+/// simulates one reference in several runs (`compute_tte_npde`'s batches) folds the
+/// tallies with `DegenerateHazardTally::absorb` and renders once, so each (subject, CMT)
+/// is one line counted over every replicate, not one line per run.
+pub(crate) fn simulate_with_options_tallied(
+    model: &CompiledModel, population: &Population, params: &ModelParameters, n_sim: usize,
+    opts: &SimulateOptions, with_parameters: bool,
+    mut degenerate_out: Option<&mut DegenerateHazardTally>, supplied: Option<&SuppliedEtas>,
 ) -> Result<SimulationOutput, EngineError> {
     use rand::SeedableRng;
 
     // Start the SS-equilibration non-convergence sink clean, then drain it into this run's
     // `warnings` at each return (#867): a capped nonlinear pulse-train can silently under-report
     // the SS trough, biasing simulated concentrations low.
+    let _ss_run = crate::dosing::run_scope();
     crate::dosing::clear_ss_nonconvergence_warnings();
 
     // A derived rule on a nested model would regroup its level cells (#1082 PR4), the
     // refusal `fit()` gives the same rule.
     if let Some(levels) = model.nested_levels() {
-        if opts
-            .iov_occasion
-            .as_ref()
-            .is_some_and(|r| *r != IovOccasionRule::Column)
-        {
-            return Err(super::entry_refusals::level_mixed_with_iov_rule(
-                &levels.levels[0].name,
-            ));
+        if opts.iov_occasion.as_ref().is_some_and(|r| *r != IovOccasionRule::Column) {
+            return Err(crate::entry_refusals::level_mixed_with_iov_rule(&levels.levels[0].name));
         }
     }
     // A model-side occasion rule's labels come first (#1955), so every step below sees
@@ -742,6 +828,20 @@ fn simulate_with_options_impl(
     // model's level cells are assigned here instead (#1082 PR4).
     let derived = with_derived_occasions(model, population, opts.iov_occasion.as_ref());
     let population: &Population = &derived;
+    // Supplied random effects (#3424) are matched on the derived labels, so a κ̂ keyed by
+    // a label `iov_occasion` derived finds its occasion.
+    let supplied = supplied
+        .map(|etas| {
+            let rule = opts.iov_occasion.as_ref();
+            super::adaptive_inputs::resolve_for_simulate(
+                model,
+                population,
+                etas,
+                rule,
+                &params.theta,
+            )
+        })
+        .transpose()?;
     let iov_warning = no_occasion_warning(
         params.omega_iov.is_some(),
         population,
@@ -775,38 +875,8 @@ fn simulate_with_options_impl(
     // list.
     first_error(&check_simulation_data(model, population))?;
 
-    // Validate the TTE horizon on the library path too — the `.ferx` parser
-    // already rejects a non-finite / non-positive horizon, but a direct caller of
-    // this API must get the same guard: a NaN window makes every `t_event < window`
-    // test false (silent NaN event times), and a `<= 0` horizon censors every
-    // subject at or before entry (#522 review).
-    if let Some(h) = opts.horizon {
-        if !h.is_finite() || h <= 0.0 {
-            return Err(super::entry_refusals::simulate_horizon(format!(
-                "SimulateOptions.horizon must be finite and > 0 (got {h})"
-            )));
-        }
-        // A horizon below a subject's TTE entry_time would censor it before it
-        // entered observation (a row with time = h < entry_time). The
-        // `[simulation]`-block path always enters at 0, but a left-truncated
-        // population passed to this API must be rejected (#522 review).
-        #[cfg(feature = "survival")]
-        for subject in &population.subjects {
-            for record in &subject.obs_records {
-                let crate::types::ObsRecord::Event { entry_time, .. } = record else {
-                    continue;
-                };
-                if *entry_time > h {
-                    return Err(super::entry_refusals::simulate_horizon(format!(
-                        "SimulateOptions.horizon ({h}) is below subject '{}' entry_time \
-                         ({entry_time}); the administrative horizon must be ≥ every \
-                         subject's entry time",
-                        subject.id
-                    )));
-                }
-            }
-        }
-    }
+    // Validate the TTE horizon on the library path too (#522 review).
+    check_horizon_value(population, TteHorizon::Given(opts.horizon))?;
 
     let mut rng: rand::rngs::StdRng = match opts.seed {
         Some(s) => rand::rngs::StdRng::seed_from_u64(s),
@@ -837,6 +907,7 @@ fn simulate_with_options_impl(
         None => {
             let mut warnings = Vec::new();
             let mut flip_flop = SimulatedFlipFlopTally::default();
+            let mut degenerate = DegenerateHazardTally::default();
             // One scope around the whole pass, not one per subject: this loop is serial (the
             // RNG draw order is part of `simulate`'s contract), so the thread-local scope sees
             // every subject's integrations. #1304.
@@ -848,31 +919,40 @@ fn simulate_with_options_impl(
                     n_sim,
                     1,
                     None,
+                    supplied.as_deref(),
                     opts.horizon,
                     Some(checked),
                     class_root,
                     &mut rng,
                     &mut warnings,
                     &mut flip_flop,
+                    &mut degenerate,
                     with_parameters.then_some(&mut table),
                 )
             });
             let results = results?;
+            match degenerate_out.as_deref_mut() {
+                Some(out) => *out = degenerate,
+                None => warnings.extend(degenerate.warnings_by_replicate()),
+            }
             warnings.extend(flip_flop.warning(model));
             warnings.extend(crate::dosing::take_ss_nonconvergence_warnings());
             warnings.extend(iov_warning);
             // Only this branch: a propensity-matched run reassigns the draws by each
             // subject's posthoc η, covariate η included, which is the remedy named here.
-            warnings.extend(frem_drawn_eta_warning(
-                model,
-                population.subjects.len(),
-                &population.subjects,
-                "To keep each subject's PK with its own covariates, set \
-                 `SimulateOptions::match_method`, which reassigns the drawn etas by matching \
-                 them to each subject's posthoc eta (approximately), or simulate the fitted \
-                 subjects from the FREM fit's EBEs with `simulate_adaptive_with_inputs` and \
-                 `SuppliedEtas`.",
-            ));
+            // A run at supplied η draws none, so the warning's premise is false (#3424).
+            if supplied.is_none() {
+                warnings.extend(frem_drawn_eta_warning(
+                    model,
+                    population.subjects.len(),
+                    &population.subjects,
+                    "To keep each subject's PK with its own covariates, set \
+                     `SimulateOptions::match_method`, which reassigns the drawn etas by \
+                     matching them to each subject's posthoc eta (approximately), or simulate \
+                     the fitted subjects at the FREM fit's EBEs with `simulate_at_etas_diag` \
+                     and `SuppliedEtas::from_fit`.",
+                ));
+            }
             warnings.extend(super::non_fit_diagnostics(
                 model,
                 population,
@@ -880,91 +960,16 @@ fn simulate_with_options_impl(
                 &stats,
                 super::SolverStatsPhase::Simulate,
             ));
-            return Ok(SimulationOutput {
-                results,
-                warnings,
-                parameters: table,
-            });
+            return Ok(SimulationOutput { results, warnings, parameters: table });
         }
     };
 
-    // Matching pairs each subject with a drawn η by its posthoc η, and on a `[mixture]`
-    // model both belong to a class: the posthoc pass below estimates every subject under
-    // class 1, and the pool is drawn from one Ω (#2163).
-    if model.mixture.is_some() {
-        return Err(super::entry_refusals::propensity_input(
-            "propensity-score matching is not supported on a [mixture] model: each \
-             subject's posthoc eta would be estimated under class 1 rather than its own \
-             class. Simulate without `match_method`; each subject then draws its class from \
-             the mixing probabilities",
-        ));
-    }
-    if population.subjects.is_empty() {
-        return Err(super::entry_refusals::propensity_input(
-            "propensity-score matching requires a non-empty observed population",
-        ));
-    }
-    if let Some(s) = population
-        .subjects
-        .iter()
-        .find(|s| s.observations.is_empty())
-    {
-        return Err(super::entry_refusals::propensity_input(format!(
-            "propensity-score matching requires observations for every subject \
-             (to compute posthoc etas); subject '{}' has none",
-            s.id
-        )));
-    }
-    // A `DV = .` design template read by `read_population_for_simulation` (#957)
-    // has rows but NaN observations, so the emptiness check above no longer
-    // catches it. Its posthoc EBE would be optimized against a NaN objective —
-    // either tripping the non-finite-eta guard below with a misleading "did not
-    // converge", or (if the inner optimizer hands back its finite starting eta)
-    // matching every subject on all-zero etas and returning an arbitrary
-    // assignment. Reject it here with the real cause.
-    if let Some(s) = population
-        .subjects
-        .iter()
-        .find(|s| s.observations.iter().any(|v| !v.is_finite()))
-    {
-        return Err(super::entry_refusals::propensity_input(format!(
-            "propensity-score matching requires finite observations for every subject \
-             (to compute posthoc etas); subject '{}' has non-finite DV values. A `DV = .` \
-             design template carries NaN placeholders — match against the observed dataset \
-             instead",
-            s.id
-        )));
-    }
-
-    // Fitted (posthoc) BSV etas depend only on the observed data + params, so
-    // compute them once and reuse across replicates. The inner-loop budget here
-    // is a self-contained MAP pass (this entry point takes no FitOptions); the
-    // tolerances only need to localize each EBE well enough to match on, not to
-    // reproduce a specific fit's inner settings.
-    let (eta_hats, _h, _stats, _kappas) = crate::estimation::inner_optimizer::run_inner_loop_warm(
-        model, population, params, 100, 1e-6, None, None, 1, 0,
-    );
-
-    // A divergent EBE can come back non-finite (`find_ebe` only gates its
-    // `converged` flag on a finite nll, not the returned eta). A NaN/Inf eta
-    // would poison the Mahalanobis cost matrix and make the optimal-assignment
-    // solver spin forever (NaN compares false against every candidate), so fail
-    // loudly here instead.
-    if let Some((i, _)) = eta_hats
-        .iter()
-        .enumerate()
-        .find(|(_, e)| e.iter().any(|x| !x.is_finite()))
-    {
-        return Err(EngineError::uncoded(format!(
-            "propensity-score matching: the posthoc eta for subject '{}' is \
-             non-finite (its EBE did not converge); cannot match",
-            population.subjects[i].id
-        )));
-    }
+    let eta_hats = propensity_fitted_etas(model, population, params, "Simulate")?;
 
     let omega_inv = &params.omega.inv;
     let mut warnings = Vec::new();
     let mut flip_flop = SimulatedFlipFlopTally::default();
+    let mut degenerate = DegenerateHazardTally::default();
     // Same scope the non-propensity branch opens. Both branches, not the shared chokepoint
     // below them: `simulate_inner_with_draw` is also what `simulate_with_uncertainty_diag`
     // calls once per draw, and that caller opens one scope around all of its draws (with its
@@ -977,16 +982,22 @@ fn simulate_with_options_impl(
             n_sim,
             1,
             Some((&eta_hats, omega_inv, method)),
+            None,
             opts.horizon,
             Some(checked),
             class_root,
             &mut rng,
             &mut warnings,
             &mut flip_flop,
+            &mut degenerate,
             with_parameters.then_some(&mut table),
         )
     });
     let results = results?;
+    match degenerate_out {
+        Some(out) => *out = degenerate,
+        None => warnings.extend(degenerate.warnings_by_replicate()),
+    }
     warnings.extend(flip_flop.warning(model));
     warnings.extend(crate::dosing::take_ss_nonconvergence_warnings());
     warnings.extend(iov_warning);
@@ -997,20 +1008,112 @@ fn simulate_with_options_impl(
         &stats,
         super::SolverStatsPhase::Simulate,
     ));
-    Ok(SimulationOutput {
-        results,
-        warnings,
-        parameters: table,
-    })
+    Ok(SimulationOutput { results, warnings, parameters: table })
+}
+
+/// The fitted (posthoc) η propensity-score matching pairs each subject's design with
+/// (#396): one MAP pass over the observed `population` at `params`, shared by
+/// `simulate_with_options` and the matched NPDE reference (`compute_npde_npd`, #3388).
+///
+/// Refused with `E_PROPENSITY_INPUT` on a `[mixture]` model, an empty population, a
+/// subject with no observations or a non-finite `DV`; an EBE that comes back non-finite
+/// is an uncoded `Err`. `retry` opens the mixture refusal's remedy (`"Simulate"`).
+pub(crate) fn propensity_fitted_etas(
+    model: &CompiledModel, population: &Population, params: &ModelParameters, retry: &str,
+) -> Result<Vec<DVector<f64>>, EngineError> {
+    // Matching pairs each subject with a drawn η by its posthoc η, and on a `[mixture]`
+    // model both belong to a class: the posthoc pass below estimates every subject under
+    // class 1, and the pool is drawn from one Ω (#2163).
+    if model.mixture.is_some() {
+        return Err(crate::entry_refusals::propensity_input(format!(
+            "propensity-score matching is not supported on a [mixture] model: each \
+             subject's posthoc eta would be estimated under class 1 rather than its own \
+             class. {retry} without `match_method`; each subject then draws its class from \
+             the mixing probabilities"
+        )));
+    }
+    if population.subjects.is_empty() {
+        return Err(crate::entry_refusals::propensity_input(
+            "propensity-score matching requires a non-empty observed population",
+        ));
+    }
+    if let Some(s) = population.subjects.iter().find(|s| s.observations.is_empty()) {
+        return Err(crate::entry_refusals::propensity_input(format!(
+            "propensity-score matching requires observations for every subject \
+             (to compute posthoc etas); subject '{}' has none",
+            s.id
+        )));
+    }
+    // A `DV = .` design template read by `read_population_for_simulation` (#957)
+    // has rows but NaN observations, so the emptiness check above no longer
+    // catches it. Its posthoc EBE would be optimized against a NaN objective —
+    // either tripping the non-finite-eta guard below with a misleading "did not
+    // converge", or (if the inner optimizer hands back its finite starting eta)
+    // matching every subject on all-zero etas and returning an arbitrary
+    // assignment. Reject it here with the real cause.
+    if let Some(s) =
+        population.subjects.iter().find(|s| s.observations.iter().any(|v| !v.is_finite()))
+    {
+        return Err(crate::entry_refusals::propensity_input(format!(
+            "propensity-score matching requires finite observations for every subject \
+             (to compute posthoc etas); subject '{}' has non-finite DV values. A `DV = .` \
+             design template carries NaN placeholders — match against the observed dataset \
+             instead",
+            s.id
+        )));
+    }
+
+    // Fitted (posthoc) BSV etas depend only on the observed data + params, so
+    // compute them once and reuse across replicates. The inner-loop budget here
+    // is a self-contained MAP pass (neither caller takes FitOptions); the
+    // tolerances only need to localize each EBE well enough to match on, not to
+    // reproduce a specific fit's inner settings.
+    let (eta_hats, _h, _stats, _kappas) = crate::estimation::inner_optimizer::run_inner_loop_warm(
+        model, population, params, 100, 1e-6, None, None, 1, 0,
+    );
+
+    // A divergent EBE can come back non-finite (`find_ebe` only gates its
+    // `converged` flag on a finite nll, not the returned eta). A NaN/Inf eta
+    // would poison the Mahalanobis cost matrix and make the optimal-assignment
+    // solver spin forever (NaN compares false against every candidate), so fail
+    // loudly here instead.
+    if let Some((i, _)) =
+        eta_hats.iter().enumerate().find(|(_, e)| e.iter().any(|x| !x.is_finite()))
+    {
+        return Err(EngineError::uncoded(format!(
+            "propensity-score matching: the posthoc eta for subject '{}' is \
+             non-finite (its EBE did not converge); cannot match",
+            population.subjects[i].id
+        )));
+    }
+    Ok(eta_hats)
+}
+
+#[cfg(feature = "survival")]
+use crate::survival::DegenerateHazardTally;
+
+/// Without the `survival` feature there is no TTE endpoint and so nothing to tally: the
+/// stand-in keeps the chokepoint's signature the same in both builds.
+#[cfg(not(feature = "survival"))]
+#[derive(Default)]
+pub(crate) struct DegenerateHazardTally;
+
+#[cfg(not(feature = "survival"))]
+impl DegenerateHazardTally {
+    fn count_draw(&mut self, _n_sim: usize) {}
+
+    fn warnings_by_replicate(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn warnings_by_draw(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 fn simulate_inner<R: rand::Rng>(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    n_sim: usize,
-    class_root: u64,
-    rng: &mut R,
+    model: &CompiledModel, population: &Population, params: &ModelParameters, n_sim: usize,
+    class_root: u64, rng: &mut R,
 ) -> Result<Vec<SimulationResult>, EngineError> {
     // `simulate` / `simulate_with_seed` carry no horizon; the per-record window
     // applies. An explicit `[simulation] horizon` enters via `simulate_with_options`.
@@ -1032,12 +1135,15 @@ fn simulate_inner<R: rand::Rng>(
         1,
         None,
         None,
+        None,
         // No entry point ahead of this one ran the list.
         None,
         class_root,
         rng,
         &mut warnings,
         &mut flip_flop,
+        // Dropped, as the flip-flop tally is: these entry points return rows only.
+        &mut DegenerateHazardTally::default(),
         None,
     )
 }
@@ -1057,7 +1163,12 @@ pub(crate) fn obs_row_time(subject: &Subject, j: usize) -> f64 {
 fn emit_subject_rows<R: rand::Rng>(
     model: &CompiledModel,
     subject: &Subject,
+    // The subject's position in the population: what the #1648 tally keys on, since two
+    // subjects may share an id.
+    subject_index: usize,
     kappa_draw: Option<&crate::stats::nested_levels::KappaDraw>,
+    // Each occasion group's supplied κ (#3424), `None` per group to draw it; `None`: draw all.
+    given_kappas: Option<&[Option<Vec<f64>>]>,
     params: &ModelParameters,
     eta_slice: &[f64],
     draw: usize,
@@ -1067,11 +1178,13 @@ fn emit_subject_rows<R: rand::Rng>(
     rng: &mut R,
     results: &mut Vec<SimulationResult>,
     warnings: &mut Vec<String>,
+    degenerate: &mut DegenerateHazardTally,
 ) -> DrawnPrediction {
-    // `horizon` and `warnings` are consumed only by the TTE path below; without the
-    // `survival` feature there are no TTE endpoints, so discard them to avoid unused-arg warns.
+    // `horizon`, `warnings` and `degenerate` are consumed only by the TTE path below;
+    // without the `survival` feature there are no TTE endpoints, so discard them to avoid
+    // unused-arg warns.
     #[cfg(not(feature = "survival"))]
-    let _ = (horizon, &mut *warnings);
+    let _ = (horizon, &mut *warnings, &mut *degenerate, subject_index);
 
     // Predict IPRED. For IOV models (`n_kappa > 0`) route through the
     // occasion-aware `predict_iov`, drawing one independent κ ~ N(0, Ω_IOV) per
@@ -1099,26 +1212,10 @@ fn emit_subject_rows<R: rand::Rng>(
         // refuses a nested subject without cells), so it is present for every κ model.
         // The factor is the declared Ω_IOV's, a zero κ exactly 0 (#1605).
         let kappa_factor = crate::stats::nested_levels::KappaDraw::factor(model, omega_iov);
-        kappas = kappa_draw
-            .expect("simulate_inner_with_draw builds a KappaDraw per subject of a kappa model")
-            .draw(&kappa_factor, normal, rng);
-        // #1716: each occasion's κ under the model's κ density groups.
-        for kap in kappas.iter_mut() {
-            crate::stats::eta_density::redraw_latents(
-                &model.kappa_densities,
-                &omega_iov.matrix,
-                &params.theta,
-                kap,
-                rng,
-            );
-        }
-        pk::predict_iov(
-            model,
-            subject,
-            &params.theta,
-            &eta_slice[..model.n_eta],
-            &kappas,
-        )
+        let kappa_draw = kappa_draw
+            .expect("simulate_inner_with_draw builds a KappaDraw per subject of a kappa model");
+        kappas = kappa_draw.draw_effects(model, params, &kappa_factor, normal, rng, given_kappas);
+        pk::predict_iov(model, subject, &params.theta, &eta_slice[..model.n_eta], &kappas)
     } else {
         pk::compute_predictions_with_tv(model, subject, &params.theta, eta_slice)
     };
@@ -1194,19 +1291,28 @@ fn emit_subject_rows<R: rand::Rng>(
     }
 
     // TTE simulation path (requires survival feature)
+    // A degenerate analytic hazard draw (#763) goes to the run's tally, which reports each
+    // (subject, CMT) once (#1648), not to `warnings` once per replicate.
     #[cfg(feature = "survival")]
-    crate::survival::simulate_tte(
-        model,
-        subject,
-        &params.theta,
-        eta_slice,
-        draw,
-        sim,
-        horizon,
-        rng,
-        results,
-        warnings,
-    );
+    {
+        let mut degenerate_cmts = Vec::new();
+        crate::survival::simulate_tte_reporting(
+            model,
+            subject,
+            &params.theta,
+            eta_slice,
+            draw,
+            sim,
+            horizon,
+            rng,
+            results,
+            warnings,
+            &mut degenerate_cmts,
+        );
+        for cmt in degenerate_cmts {
+            degenerate.record(subject_index, &subject.id, cmt, draw, sim);
+        }
+    }
 
     // Binary / discrete-endpoint simulation path (#760 Slice 1b). Like the TTE path
     // above, these rows live in `obs_records` and are invisible to the Gaussian
@@ -1214,6 +1320,32 @@ fn emit_subject_rows<R: rand::Rng>(
     // contributed zero rows to `simulate()` and raised no error.
     #[cfg(feature = "survival")]
     crate::categorical::simulate_binary(
+        model,
+        subject,
+        &params.theta,
+        eta_slice,
+        draw,
+        sim,
+        rng,
+        results,
+        warnings,
+    );
+    // Count endpoints (#2877), on the same stream right after the binary draws.
+    #[cfg(feature = "survival")]
+    crate::categorical::simulate_count(
+        model,
+        subject,
+        &params.theta,
+        eta_slice,
+        draw,
+        sim,
+        rng,
+        results,
+        warnings,
+    );
+    // DTMM state chains (#3319), on the same stream right after the count draws.
+    #[cfg(feature = "markov")]
+    crate::markov::dtmm::simulate_dtmm(
         model,
         subject,
         &params.theta,
@@ -1247,8 +1379,7 @@ struct DrawnPrediction {
 /// independent draws for a model that asks for correlated ones — is the worse of
 /// the two failures.
 pub(crate) fn draw_correlations<'a>(
-    model: &'a CompiledModel,
-    params: &'a ModelParameters,
+    model: &'a CompiledModel, params: &'a ModelParameters,
 ) -> crate::stats::residual_error::ResidualCov<'a> {
     if model.residual_cov_at(params).is_dense() {
         model.residual_cov_at(params)
@@ -1270,16 +1401,10 @@ pub(crate) fn draw_correlations<'a>(
 /// rows) take a cheap per-row draw and skip the factorization entirely.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn correlated_residual_draw<R: rand::Rng>(
-    model: &CompiledModel,
-    subject: &Subject,
-    sigma_values: &[f64],
+    model: &CompiledModel, subject: &Subject, sigma_values: &[f64],
     /* live correlations, resolved by the caller */
-    residual_cov: crate::stats::residual_error::ResidualCov<'_>,
-    ipreds: &[f64],
-    ruv_scale: f64,
-    ruv_mult: Option<&[Vec<f64>]>,
-    normal: rand_distr::Normal<f64>,
-    rng: &mut R,
+    residual_cov: crate::stats::residual_error::ResidualCov<'_>, ipreds: &[f64], ruv_scale: f64,
+    ruv_mult: Option<&[Vec<f64>]>, normal: rand_distr::Normal<f64>, rng: &mut R,
 ) -> DVector<f64> {
     let err_keys = model.error_spec.obs_keys(subject);
     // A `correlation` line's blocks are the subject's `obs_rgroup`: assigned once per
@@ -1351,19 +1476,11 @@ pub(crate) fn correlated_residual_draw<R: rand::Rng>(
 /// by [`correlated_residual_draw`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_correlated_residual_rows<R: rand::Rng>(
-    model: &CompiledModel,
-    subject: &Subject,
-    params: &ModelParameters,
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters,
     /* live correlations, resolved by the caller */
-    residual_cov: crate::stats::residual_error::ResidualCov<'_>,
-    ipreds: &[f64],
-    ruv_scale: f64,
-    ruv_mult: Option<&[Vec<f64>]>,
-    draw: usize,
-    sim: usize,
-    normal: rand_distr::Normal<f64>,
-    rng: &mut R,
-    results: &mut Vec<SimulationResult>,
+    residual_cov: crate::stats::residual_error::ResidualCov<'_>, ipreds: &[f64], ruv_scale: f64,
+    ruv_mult: Option<&[Vec<f64>]>, draw: usize, sim: usize, normal: rand_distr::Normal<f64>,
+    rng: &mut R, results: &mut Vec<SimulationResult>,
 ) {
     let eps = correlated_residual_draw(
         model,
@@ -1403,10 +1520,7 @@ const MIXTURE_CLASS_PURPOSE_SALT: u64 = 0x4D1C_C1A5_5E5E_0001;
 /// cannot change a subject's class.
 pub(crate) fn mixture_class_uniform(root: u64, subject_id: &str, draw: usize, sim: usize) -> f64 {
     use crate::sim::adaptive::{combine_seed, stable_hash_str};
-    let s = combine_seed(
-        root ^ MIXTURE_CLASS_PURPOSE_SALT,
-        stable_hash_str(subject_id),
-    );
+    let s = combine_seed(root ^ MIXTURE_CLASS_PURPOSE_SALT, stable_hash_str(subject_id));
     let key = combine_seed(combine_seed(s, draw as u64), sim as u64);
     rand::rngs::StdRng::seed_from_u64(key).random::<f64>()
 }
@@ -1439,13 +1553,11 @@ pub(crate) fn pick_mixture_class(logp: &[f64], u: f64) -> usize {
 /// the residual variance. `ModelParameters` is a public struct, so a hand-built one can
 /// carry any of these.
 pub(crate) fn check_mixture_param_shape(
-    model: &CompiledModel,
-    spec: &MixtureSpec,
-    params: &ModelParameters,
+    model: &CompiledModel, spec: &MixtureSpec, params: &ModelParameters,
 ) -> Result<(), EngineError> {
     let k = spec.n_classes;
     let Some(mp) = params.mixture.as_ref() else {
-        return Err(super::entry_refusals::param_shape(format!(
+        return Err(crate::entry_refusals::param_shape(format!(
             "this model declares a [mixture] of {k} classes, but the supplied parameters carry \
              no per-class omega/sigma (`mixture: None`); every class would be simulated at the \
              base omega and sigma, dropping any omega(k)/sigma(k) override. Pass the parsed \
@@ -1484,7 +1596,7 @@ pub(crate) fn check_mixture_param_shape(
         })
     };
     match message {
-        Some(m) => Err(super::entry_refusals::param_shape(m)),
+        Some(m) => Err(crate::entry_refusals::param_shape(m)),
         None => Ok(()),
     }
 }
@@ -1501,16 +1613,9 @@ pub(crate) fn check_mixture_param_shape(
 /// per-class block of another shape, as `E_PARAM_SHAPE` ([`check_mixture_param_shape`]).
 pub(crate) enum SimClasses<'a> {
     /// No `[mixture]`: `params`, and the factor η is drawn with.
-    Single {
-        params: &'a ModelParameters,
-        eta_factor: std::borrow::Cow<'a, DMatrix<f64>>,
-    },
+    Single { params: &'a ModelParameters, eta_factor: std::borrow::Cow<'a, DMatrix<f64>> },
     /// A `[mixture]` model: each class's parameters and η factor, 0-based.
-    Mixture {
-        spec: &'a MixtureSpec,
-        root: u64,
-        classes: Vec<(ModelParameters, DMatrix<f64>)>,
-    },
+    Mixture { spec: &'a MixtureSpec, root: u64, classes: Vec<(ModelParameters, DMatrix<f64>)> },
 }
 
 /// One simulated subject's class: its parameters, the factor its η is drawn with, and,
@@ -1539,9 +1644,7 @@ impl<'a> SimClasses<'a> {
     /// class ([`check_mixture_param_shape`]); this is the one gate every simulate path —
     /// `simulate*`, the adaptive driver and the NPDE reference — passes through.
     pub(crate) fn new(
-        model: &'a CompiledModel,
-        params: &'a ModelParameters,
-        root: u64,
+        model: &'a CompiledModel, params: &'a ModelParameters, root: u64,
     ) -> Result<Self, EngineError> {
         let declared = &model.default_params;
         let Some(spec) = model.mixture.as_ref() else {
@@ -1579,11 +1682,7 @@ impl<'a> SimClasses<'a> {
                 (class_params, factor)
             })
             .collect();
-        Ok(SimClasses::Mixture {
-            spec,
-            root,
-            classes,
-        })
+        Ok(SimClasses::Mixture { spec, root, classes })
     }
 
     /// How many classes [`SimClass::index`] ranges over: 1 without a `[mixture]`.
@@ -1598,17 +1697,10 @@ impl<'a> SimClasses<'a> {
     /// long as the subject is being simulated: its guard is what `MIXNUM` reads.
     pub(crate) fn enter(&self, subject: &Subject, draw: usize, sim: usize) -> SimClass<'_> {
         match self {
-            SimClasses::Single { params, eta_factor } => SimClass {
-                index: 0,
-                params,
-                eta_factor,
-                _mixnum: None,
-            },
-            SimClasses::Mixture {
-                spec,
-                root,
-                classes,
-            } => {
+            SimClasses::Single { params, eta_factor } => {
+                SimClass { index: 0, params, eta_factor, _mixnum: None }
+            }
+            SimClasses::Mixture { spec, root, classes } => {
                 let logp = crate::parser::model_parser::eval_mixing_log_probs(
                     spec,
                     &classes[0].0.theta,
@@ -1634,21 +1726,18 @@ impl<'a> SimClasses<'a> {
 /// `crate::propensity_match`). `None` is the standard per-subject independent
 /// draw and reproduces the previous behaviour byte-for-byte (same RNG draw
 /// order).
+///
+/// `supplied`, when `Some` (only with `matched = None`), holds each population subject's
+/// supplied η and κ (`resolve_for_simulate`, #3424): the subject is simulated at them and
+/// draws no η normals; a κ group without a supplied κ still draws.
 #[allow(clippy::too_many_arguments)]
 fn simulate_inner_with_draw<R: rand::Rng>(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    n_sim: usize,
-    draw: usize,
-    matched: Option<(&[DVector<f64>], &nalgebra::DMatrix<f64>, MatchMethod)>,
-    horizon: Option<f64>,
-    checked: Option<DrawIndependentChecked<'_>>,
-    class_root: u64,
-    rng: &mut R,
-    warnings: &mut Vec<String>,
-    flip_flop: &mut SimulatedFlipFlopTally,
-    mut table: Option<&mut SimulatedParameters>,
+    model: &CompiledModel, population: &Population, params: &ModelParameters, n_sim: usize,
+    draw: usize, matched: Option<(&[DVector<f64>], &nalgebra::DMatrix<f64>, MatchMethod)>,
+    supplied: Option<&[SuppliedSubject]>, horizon: Option<f64>,
+    checked: Option<DrawIndependentChecked<'_>>, class_root: u64, rng: &mut R,
+    warnings: &mut Vec<String>, flip_flop: &mut SimulatedFlipFlopTally,
+    degenerate: &mut DegenerateHazardTally, mut table: Option<&mut SimulatedParameters>,
 ) -> Result<Vec<SimulationResult>, EngineError> {
     use rand_distr::Normal;
 
@@ -1679,19 +1768,20 @@ fn simulate_inner_with_draw<R: rand::Rng>(
     // sampled). Fail loud rather than return garbage — fit() supports CTMM, simulate()
     // does not. Mirrors the survival guards above; the CLI `--simulate` path returns this
     // as a clean Err in `run_model_simulate`. This is the single simulate chokepoint.
-    // DTMM (#2473) likewise: its records are discrete states the Gaussian emitter never
-    // visits, so a simulation would silently drop them.
+    // DTMM (#3319) is simulated by its row sampler (`simulate_dtmm`), which, like the
+    // likelihood, evaluates the transition probabilities at BSV η only: a κ would be
+    // silently ignored, so IOV is refused here as `fit()` refuses it.
     #[cfg(feature = "markov")]
-    if model.has_dtmm() {
-        return Err(super::entry_refusals::ctmm_unsupported(
-            "simulate()/predict() does not support a [markov_model] `type = dtmm` endpoint yet \
-             — its discrete-time state chain has no simulation path, so its records would be \
-             silently dropped. DTMM simulation is a later slice.",
+    if model.has_dtmm() && model.n_kappa > 0 {
+        return Err(crate::entry_refusals::dtmm_unsupported(
+            "simulate() does not support a [markov_model] `type = dtmm` endpoint together with \
+             inter-occasion variability ([iov] / κ): its transition probabilities are evaluated \
+             with per-subject (BSV) η only, so κ would be ignored.",
         ));
     }
     #[cfg(feature = "markov")]
     if model.has_ctmm() {
-        return Err(super::entry_refusals::ctmm_unsupported(
+        return Err(crate::entry_refusals::ctmm_unsupported(
             "simulate()/predict() does not support a [markov_model] (CTMM) endpoint yet — its \
              discrete-state trajectory has no simulation path, so the Gaussian emitter would \
              produce meaningless all-zero observations. CTMM simulation is a later slice.",
@@ -1740,6 +1830,10 @@ fn simulate_inner_with_draw<R: rand::Rng>(
 
     let mut results = Vec::new();
 
+    // Past every refusal above: this draw's `n_sim` replicates are simulated, so they are
+    // the denominator the #1648 degenerate-hazard lines report against.
+    degenerate.count_draw(n_sim);
+
     for sim_idx in 0..n_sim {
         let sim = sim_idx + 1;
         // What each subject of this replicate was drawn with, for the parameter table
@@ -1755,27 +1849,28 @@ fn simulate_inner_with_draw<R: rand::Rng>(
                 let SimClasses::Single { eta_factor, .. } = &classes else {
                     unreachable!("propensity matching is refused on a [mixture] model")
                 };
-                let n = population.subjects.len();
-                let pool: Vec<DVector<f64>> = (0..n)
-                    .map(|_| {
-                        let z: Vec<f64> = (0..n_eta).map(|_| rng.sample(normal)).collect();
-                        let mut eta = &**eta_factor * DVector::from_column_slice(&z);
+                // The pool comes from the replicate's own stream, keyed off the run seed,
+                // not `rng`: the matched NPDE reference draws it the same way, so one seed
+                // gives both the same η per subject and replicate (#3388).
+                let etas = crate::propensity_match::draw_matched_etas(
+                    &mut crate::propensity_match::pool_rng(class_root, sim_idx),
+                    eta_factor,
+                    fitted,
+                    omega_inv,
+                    method,
+                    |eta, rng| {
                         // #1716: a density group draws its own latent.
                         crate::stats::eta_density::redraw_latents(
                             &model.eta_densities,
                             &params.omega.matrix,
                             &params.theta,
-                            eta.as_mut_slice(),
+                            eta,
                             rng,
-                        );
-                        eta
-                    })
-                    .collect();
-                let assign = crate::propensity_match::match_draws_to_fitted(
-                    &pool, fitted, omega_inv, method,
+                        )
+                    },
                 );
                 for (i, subject) in population.subjects.iter().enumerate() {
-                    let mut eta_slice: Vec<f64> = pool[assign[i]].iter().copied().collect();
+                    let mut eta_slice: Vec<f64> = etas[i].iter().copied().collect();
                     eta_slice.resize(n_eta + model.n_kappa, 0.0);
                     // #1823: on a twin-less transit / IG closed form this η can sit past
                     // the tilting abscissa, where the closed form clamps the whole profile
@@ -1788,7 +1883,9 @@ fn simulate_inner_with_draw<R: rand::Rng>(
                     let predicted = emit_subject_rows(
                         model,
                         subject,
+                        i,
                         kappa_draws.get(i),
+                        None,
                         params,
                         &eta_slice,
                         draw,
@@ -1798,6 +1895,7 @@ fn simulate_inner_with_draw<R: rand::Rng>(
                         rng,
                         &mut results,
                         &mut *warnings,
+                        &mut *degenerate,
                     );
                     if table.is_some() {
                         drawn.push(DrawnSubject::new(
@@ -1814,25 +1912,27 @@ fn simulate_inner_with_draw<R: rand::Rng>(
                     // The subject's mixture class (#2163), held until its rows are out.
                     let class = classes.enter(subject, draw, sim);
                     let first_row = results.len();
-                    // Sample eta from N(0, Omega); append zero kappas for IOV models.
-                    let z: Vec<f64> = (0..n_eta).map(|_| rng.sample(normal)).collect();
-                    let z_vec = DVector::from_column_slice(&z);
-                    let eta = class.eta_factor * z_vec;
-                    let mut eta_slice: Vec<f64> = eta.iter().copied().collect();
-                    // #1716: a density group draws its own latent.
-                    crate::stats::eta_density::redraw_latents(
-                        &model.eta_densities,
-                        &class.params.omega.matrix,
-                        &class.params.theta,
-                        &mut eta_slice,
-                        rng,
-                    );
+                    // The subject's supplied η (#3424), drawing no η normals; otherwise
+                    // draw η from the model's prior. Append zero kappas for IOV models.
+                    let given = supplied.map(|s| &s[i]);
+                    let mut eta_slice: Vec<f64> = match given {
+                        Some(g) => g.eta.clone(),
+                        None => crate::stats::eta_density::draw_eta_latents(
+                            model,
+                            class.params,
+                            class.eta_factor,
+                            normal,
+                            rng,
+                        ),
+                    };
                     eta_slice.resize(n_eta + model.n_kappa, 0.0);
                     flip_flop.observe(model, subject, &params.theta, &eta_slice);
                     let predicted = emit_subject_rows(
                         model,
                         subject,
+                        i,
                         kappa_draws.get(i),
+                        given.and_then(|g| g.kappas.as_deref()),
                         class.params,
                         &eta_slice,
                         draw,
@@ -1842,6 +1942,7 @@ fn simulate_inner_with_draw<R: rand::Rng>(
                         rng,
                         &mut results,
                         &mut *warnings,
+                        &mut *degenerate,
                     );
                     // Every row the subject emitted — Gaussian, TTE and categorical alike —
                     // reports the class it ran under (#2372).
@@ -1886,15 +1987,10 @@ struct DrawnSubject {
 impl DrawnSubject {
     /// `rows` are the rows the subject emitted, Gaussian ones first, one per IPRED.
     fn new(
-        eta: &[f64],
-        predicted: DrawnPrediction,
-        mixnum: Option<usize>,
-        rows: &[SimulationResult],
+        eta: &[f64], predicted: DrawnPrediction, mixnum: Option<usize>, rows: &[SimulationResult],
     ) -> Self {
-        let values = rows[..predicted.ipreds.len()]
-            .iter()
-            .map(|r| r.outcome.continuous_value())
-            .collect();
+        let values =
+            rows[..predicted.ipreds.len()].iter().map(|r| r.outcome.continuous_value()).collect();
         Self {
             eta: eta.to_vec(),
             kappas: predicted.kappas,
@@ -1908,9 +2004,7 @@ impl DrawnSubject {
     /// occasion's κ, or zeros for one with no group — the selection
     /// `compute_extra_output_columns` makes for the sdtab.
     fn eta_at(
-        &self,
-        model: &CompiledModel,
-        layout: &crate::stats::stacked_layout::StackedLayout,
+        &self, model: &CompiledModel, layout: &crate::stats::stacked_layout::StackedLayout,
         occ: u32,
     ) -> Vec<f64> {
         let mut full = Vec::with_capacity(self.eta.len() + model.n_kappa);
@@ -1944,13 +2038,8 @@ fn reported_individual_indices(model: &CompiledModel) -> Vec<usize> {
 /// value. A column whose value differs across one subject's observation rows is named in
 /// [`SimulatedParameters::varying`].
 fn append_drawn_parameters(
-    model: &CompiledModel,
-    population: &Population,
-    theta: &[f64],
-    draw: usize,
-    sim: usize,
-    drawn: &[DrawnSubject],
-    table: &mut SimulatedParameters,
+    model: &CompiledModel, population: &Population, theta: &[f64], draw: usize, sim: usize,
+    drawn: &[DrawnSubject], table: &mut SimulatedParameters,
 ) {
     let reported = reported_individual_indices(model);
     let derived = drawn_derived_columns(model, population, theta, drawn);
@@ -1963,7 +2052,7 @@ fn append_drawn_parameters(
         let layout = crate::stats::stacked_layout::StackedLayout::of(model, subject);
         let n_obs = subject.obs_times.len();
         let values_at = |j: usize| -> Vec<f64> {
-            let occ = subject.occasions.get(j).copied().unwrap_or(0);
+            let occ = crate::pk::obs_row_occasion(subject, j).unwrap_or(u32::MAX);
             model.indiv_param_values(
                 theta,
                 &d.eta_at(model, &layout, occ),
@@ -2028,10 +2117,7 @@ fn same_value(a: f64, b: f64) -> bool {
 /// draws in place of the EBEs: its η and κ, the class it ran under, its IPRED, and its
 /// simulated values as `DV`. Empty when the model declares neither block.
 fn drawn_derived_columns(
-    model: &CompiledModel,
-    population: &Population,
-    theta: &[f64],
-    drawn: &[DrawnSubject],
+    model: &CompiledModel, population: &Population, theta: &[f64], drawn: &[DrawnSubject],
 ) -> Vec<Vec<(String, Vec<f64>)>> {
     if model.derived_exprs.is_empty() && model.output_columns.is_empty() {
         return Vec::new();
@@ -2048,9 +2134,7 @@ fn drawn_derived_columns(
         .iter()
         .zip(drawn)
         .map(|(subject, d)| {
-            let _mix_guard = d
-                .mixnum
-                .map(crate::parser::model_parser::MixtureClassGuard::enter);
+            let _mix_guard = d.mixnum.map(crate::parser::model_parser::MixtureClassGuard::enter);
             let n_obs = d.ipreds.len();
             // States are not reconstructed on the IOV path, as for a fitted IOV subject.
             let compartment_states = if model.n_kappa == 0 {
@@ -2067,6 +2151,8 @@ fn drawn_derived_columns(
                 cwres: vec![f64::NAN; n_obs],
                 npde: Vec::new(),
                 npd: Vec::new(),
+                epred: Vec::new(),
+                pwres: Vec::new(),
                 ofv_contribution: f64::NAN,
                 cens: subject.cens.clone(),
                 n_obs,
@@ -2075,7 +2161,6 @@ fn drawn_derived_columns(
                 extra_columns: Vec::new(),
                 per_obs_tad: Vec::new(),
                 compartment_states,
-                #[cfg(feature = "survival")]
                 discrete_rows: Vec::new(),
                 #[cfg(feature = "survival")]
                 tte_rows: Vec::new(),
@@ -2084,21 +2169,15 @@ fn drawn_derived_columns(
         .collect();
     let kappas: Vec<Vec<DVector<f64>>> = drawn
         .iter()
-        .map(|d| {
-            d.kappas
-                .iter()
-                .map(|k| DVector::from_column_slice(k))
-                .collect()
-        })
+        .map(|d| d.kappas.iter().map(|k| DVector::from_column_slice(k)).collect())
         .collect();
-    let mixest: Option<Vec<usize>> = model.mixture.is_some().then(|| {
-        drawn
-            .iter()
-            .map(|d| d.mixnum.map_or(0, |k| k - 1))
-            .collect()
-    });
+    let mixest: Option<Vec<usize>> = model
+        .mixture
+        .is_some()
+        .then(|| drawn.iter().map(|d| d.mixnum.map_or(0, |k| k - 1)).collect());
     super::compute_extra_output_columns(
         model,
+        &simulated,
         &simulated,
         theta,
         &kappas,
@@ -2127,6 +2206,13 @@ pub struct SimulateUncertaintyOptions {
     pub method: crate::estimation::uncertainty_samples::UncertaintyMethod,
     /// Optional seed for reproducibility. `None` draws from entropy.
     pub seed: Option<u64>,
+    /// Administrative horizon for TTE endpoints, the same one for every draw: the
+    /// uncertainty twin of [`SimulateOptions::horizon`], validated by the same code. When
+    /// `Some(h)`, every TTE subject is administratively censored at `h` regardless of its
+    /// record's `time`. Required (finite and `> 0`) for a repeated-event (`type = rtte`) or
+    /// ODE-accumulated (joint PK-TTE) hazard, which have no implicit window; `None` keeps
+    /// the per-record window otherwise. No effect on Gaussian endpoints (#2003).
+    pub horizon: Option<f64>,
 }
 
 /// Simulate observations while propagating parameter uncertainty.
@@ -2144,12 +2230,15 @@ pub struct SimulateUncertaintyOptions {
 /// ([`FitResult::iov_occasion`]) has the population's occasion labels re-derived with that
 /// rule first, as `fit()` derived them, so κ is drawn per occasion (#1955).
 ///
+/// For a TTE endpoint, `opts.horizon` is the administrative censoring horizon of every
+/// draw. A repeated-event or ODE-accumulated hazard requires one (`E_SIMULATE_HORIZON`
+/// otherwise), as on [`simulate_with_options`]. Each draw is simulated the way that
+/// function simulates the draw's parameters under the same horizon (#2003).
+///
 /// Thin wrapper over [`simulate_with_uncertainty_diag`] that discards its
 /// [`SimulationOutput::warnings`]; the rows are the same, bit for bit.
 pub fn simulate_with_uncertainty(
-    model: &CompiledModel,
-    population: &Population,
-    fit_result: &FitResult,
+    model: &CompiledModel, population: &Population, fit_result: &FitResult,
     opts: &SimulateUncertaintyOptions,
 ) -> Result<Vec<SimulationResult>, EngineError> {
     simulate_with_uncertainty_impl(model, population, fit_result, opts, false).map(|o| o.results)
@@ -2159,7 +2248,9 @@ pub fn simulate_with_uncertainty(
 /// [`simulate_with_options_diag`].
 ///
 /// `results` is exactly what [`simulate_with_uncertainty`] returns. `warnings` carries, in this
-/// order: the per-subject simulation diagnostics (a degenerate hazard draw, #763 / #762), one
+/// order: the per-subject simulation diagnostics (#762, #2087), one `W_TTE_DEGENERATE_HAZARD`
+/// line per subject and CMT whose analytic hazard draw degenerated, with the number of
+/// replicates and the uncertainty draws it happened in (#763, #1648), one
 /// `W_UNCERTAINTY_DRAWS_SKIPPED` warning naming every draw skipped because it landed in the
 /// flip-flop regime of a twin-less transit / IG closed form (#786, #1485), one
 /// `W_SIMULATED_FLIP_FLOP` count of the eligible individuals *inside* the draws that ran
@@ -2173,7 +2264,7 @@ pub fn simulate_with_uncertainty(
 /// collected over every draw. `postfit::non_fit_diagnostics` documents what that bundle
 /// includes and leaves out.
 ///
-/// Refuses, with the `E_TRANSIT_FLIP_FLOP` / `E_IG_FLIP_FLOP` code `simulate()` uses, when the
+/// Refuses, with the `E_IG_FLIP_FLOP` code `simulate()` uses, when the
 /// fit's point estimate is itself in that flip-flop regime, or when every one of `n > 0` draws
 /// is skipped.
 ///
@@ -2185,9 +2276,7 @@ pub fn simulate_with_uncertainty(
 /// individual parameters and `[derived]` / `[output]` values each subject was simulated
 /// with, under its draw's θ (#2505). A skipped draw has no rows.
 pub fn simulate_with_uncertainty_diag(
-    model: &CompiledModel,
-    population: &Population,
-    fit_result: &FitResult,
+    model: &CompiledModel, population: &Population, fit_result: &FitResult,
     opts: &SimulateUncertaintyOptions,
 ) -> Result<SimulationOutput, EngineError> {
     simulate_with_uncertainty_impl(model, population, fit_result, opts, true)
@@ -2196,16 +2285,14 @@ pub fn simulate_with_uncertainty_diag(
 /// [`simulate_with_uncertainty_diag`], building the drawn-parameter table only when
 /// `with_parameters` (#2505).
 fn simulate_with_uncertainty_impl(
-    model: &CompiledModel,
-    population: &Population,
-    fit_result: &FitResult,
-    opts: &SimulateUncertaintyOptions,
-    with_parameters: bool,
+    model: &CompiledModel, population: &Population, fit_result: &FitResult,
+    opts: &SimulateUncertaintyOptions, with_parameters: bool,
 ) -> Result<SimulationOutput, EngineError> {
     use rand::SeedableRng;
 
     // Start the SS-equilibration non-convergence sink clean, as `simulate_with_options_diag`
     // does, so this run's `warnings` carry only its own capped equilibrations (#867).
+    let _ss_run = crate::dosing::run_scope();
     crate::dosing::clear_ss_nonconvergence_warnings();
 
     // The occasions the fit derived (#1955): `FitResult::iov_occasion` is the rule it ran
@@ -2228,11 +2315,11 @@ fn simulate_with_uncertainty_impl(
     // Ω / σ / Ω_IOV (#1764, #1833) are refused by `fitted_params_from_result` below,
     // before any draw: a second gate here rejected exactly the same inputs.
 
-    // A repeated-event or ODE-accumulated TTE simulation needs a finite horizon, which this
-    // uncertainty path does not expose — validate once here rather than per draw, and say
-    // so rather than ask for an option the caller cannot set (#1774).
+    // A repeated-event or ODE-accumulated TTE simulation needs a finite horizon. Validated
+    // once here rather than per draw (and so before any draw); a missing one is refused
+    // naming this entry point's own option (#1774, #2003).
     #[cfg(feature = "survival")]
-    validate_tte_simulatable(model, population, TteHorizon::NotAccepted)?;
+    validate_tte_simulatable(model, population, TteHorizon::Uncertainty(opts.horizon))?;
 
     // Parity with `fit()`: reject a referenced covariate absent from the data
     // rather than silently reading it as 0.0 (a `Selected` error-model selector
@@ -2240,6 +2327,9 @@ fn simulate_with_uncertainty_impl(
     // κ or a weighted residual, a non-positive weight before it collapses to zero
     // (#1031 / #1029 / #1083).
     first_error(&check_simulation_data(model, population))?;
+
+    // The same value checks, at the same position, as `simulate_with_options` (#2003).
+    check_horizon_value(population, TteHorizon::Uncertainty(opts.horizon))?;
 
     let mut rng: rand::rngs::StdRng = match opts.seed {
         Some(seed) => rand::rngs::StdRng::seed_from_u64(seed),
@@ -2253,11 +2343,7 @@ fn simulate_with_uncertainty_impl(
     // The point estimate itself must be simulatable (#1485): `simulate()` refuses a θ in the
     // flip-flop regime of a twin-less transit / IG closed form, and drawing around it would
     // otherwise skip most draws and return the rest as if the point estimate were sound.
-    first_error(&check_absorption_flip_flop_no_twin_diags(
-        model,
-        population,
-        &template.theta,
-    ))?;
+    first_error(&check_absorption_flip_flop_no_twin_diags(model, population, &template.theta))?;
     // The sampler's input refusals carry their codes (#2044).
     let draws = crate::estimation::uncertainty_samples::draw_parameter_samples_coded(
         fit_result,
@@ -2301,7 +2387,7 @@ fn simulate_with_uncertainty_impl(
         &population.subjects,
         "`simulate_with_uncertainty` has no matching option: to keep each subject's PK with \
          its own covariates, use `simulate_with_options` with `SimulateOptions::match_method`, \
-         or `simulate_adaptive_with_inputs` with the FREM fit's EBEs as `SuppliedEtas`.",
+         or `simulate_at_etas_diag` with the FREM fit's EBEs as `SuppliedEtas::from_fit`.",
     ));
     sim_warnings.extend(super::non_fit_diagnostics(
         model,
@@ -2310,24 +2396,19 @@ fn simulate_with_uncertainty_impl(
         &stats,
         super::SolverStatsPhase::SimulateUncertainty,
     ));
-    Ok(SimulationOutput {
-        results,
-        warnings: sim_warnings,
-        parameters: table,
-    })
+    Ok(SimulationOutput { results, warnings: sim_warnings, parameters: table })
 }
 
 /// The per-draw loop of [`simulate_with_uncertainty_diag`], appending each draw's rows to
-/// `results`. Split out so the caller can run it inside one solver-stats scope.
-fn simulate_uncertainty_draws(
-    model: &CompiledModel,
-    population: &Population,
-    draws: &[ModelParameters],
-    opts: &SimulateUncertaintyOptions,
-    class_root: u64,
-    rng: &mut rand::rngs::StdRng,
-    results: &mut Vec<SimulationResult>,
-    sim_warnings: &mut Vec<String>,
+/// `results`. Split out so the caller can run it inside one solver-stats scope, and
+/// `pub(super)` so a test can hand it parameter sets directly: the samplers consume the
+/// run's RNG before the first simulated subject, so only here can a draw equal to the
+/// point estimate be compared with `simulate_with_options` at the same RNG position (#2003).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn simulate_uncertainty_draws(
+    model: &CompiledModel, population: &Population, draws: &[ModelParameters],
+    opts: &SimulateUncertaintyOptions, class_root: u64, rng: &mut rand::rngs::StdRng,
+    results: &mut Vec<SimulationResult>, sim_warnings: &mut Vec<String>,
     mut table: Option<&mut SimulatedParameters>,
 ) -> Result<(), EngineError> {
     // 1-based indices of the skipped draws, and the first one's reason (#1485).
@@ -2339,6 +2420,9 @@ fn simulate_uncertainty_draws(
     // tallied individual is an η within an otherwise serviceable draw — so both warnings
     // can fire on one run.
     let mut flip_flop = SimulatedFlipFlopTally::default();
+    // One #1648 tally across the same draws: a (subject, CMT) whose analytic hazard draw
+    // degenerated is reported once, against the replicates and draws that ran.
+    let mut degenerate = DegenerateHazardTally::default();
     // The draw-independent half of the chokepoint's list, run once at the first draw that is
     // simulated (#1288). Not "at draw 1": the skip below can pass over draw 1, and a check
     // keyed to it would then never run. Lazily, so a run whose every draw is skipped is
@@ -2372,65 +2456,31 @@ fn simulate_uncertainty_draws(
             k + 1,
             None,
             None,
+            opts.horizon,
             Some(proof),
             class_root,
             rng,
             sim_warnings,
             &mut flip_flop,
+            &mut degenerate,
             table.as_deref_mut(),
         )?;
         results.append(&mut rows);
     }
+    // After every per-subject line and before the two run-level findings below. A run whose
+    // every draw was skipped simulated nothing, so this is empty when the refusal fires.
+    sim_warnings.extend(degenerate.warnings_by_draw());
     if let Some(reason) = first_reason {
         if skipped.len() == draws.len() {
-            first_error(&all_uncertainty_draws_skipped_diags(
-                model,
-                draws.len(),
-                &reason,
-            ))?;
+            first_error(&all_uncertainty_draws_skipped_diags(draws.len(), &reason))?;
         }
-        sim_warnings.push(uncertainty_draws_skipped_warning(
-            model,
-            &skipped,
-            draws.len(),
-        ));
+        sim_warnings.push(uncertainty_draws_skipped_warning(model, &skipped, draws.len()));
     }
     // After the skip warning, so the coarser finding (a θ the closed form cannot serve at
     // all) is read first. Not before the `?` above: a run whose every draw was skipped is
     // refused, and it simulated no individual to tally anyway.
     sim_warnings.extend(flip_flop.warning(model));
     Ok(())
-}
-
-/// A single simulated observation.
-///
-/// `draw` is the uncertainty draw index (1-based). For `simulate()` /
-/// `simulate_with_seed()`, which use point-estimate parameters, `draw` is
-/// always `1`. For `simulate_with_uncertainty()` it spans
-/// `1..=n_uncertainty_draws`. `sim` is the replicate index *within* a draw.
-#[derive(Debug, Clone)]
-pub struct SimulationResult {
-    pub draw: usize,
-    pub sim: usize,
-    pub id: String,
-    /// For Gaussian rows: the scheduled observation time from the subject's grid.
-    /// For TTE rows: the sampled event time (equals `SimOutcome::Event::time`; the
-    /// outer field exists for uniform iteration without matching on `outcome`).
-    pub time: f64,
-    /// CMT column value for this observation row. For Gaussian subjects this mirrors the data
-    /// file's CMT (e.g. 1 for a central-compartment PK endpoint — not necessarily 0). For TTE
-    /// rows (requires `survival` feature) it matches the `[event_model] cmt` declaration.
-    pub cmt: usize,
-    /// Individual prediction at η (Gaussian path only; NAN for non-Gaussian).
-    pub ipred: f64,
-    /// Simulated observation outcome.  For Gaussian: `SimOutcome::Continuous { value }`.
-    /// For TTE (requires `survival` feature): `SimOutcome::Event { time, observed }`.
-    pub outcome: SimOutcome,
-    /// The mixture class (`MIXNUM`, 1-based) this row's subject was simulated under in its
-    /// `(draw, sim)` replicate (#2372): `Some(k)` on a `[mixture]` model, `None` otherwise.
-    /// NONMEM's `$TABLE MIXNUM` under `$SIMULATION`. Every row of one subject in one
-    /// replicate carries the same class; the class is redrawn per replicate (#2163).
-    pub mixnum: Option<usize>,
 }
 
 /// One simulated subject's drawn parameters in one `(draw, sim)` replicate (#2505) — a row
@@ -2517,7 +2567,8 @@ impl SimulatedParameters {
 /// no event (#763), or a hazard so extreme its recurrent stream is skipped rather than
 /// materialised (#762) — is handled *per subject* (censored / skipped, the run
 /// continues) and named here, instead of silently vanishing into the censored rows or
-/// aborting the whole run. Since #1280 / #1304 it also carries the shared non-fit diagnostics
+/// aborting the whole run. A degenerate hazard draw is named once per subject and CMT for
+/// the whole run, with the replicates affected, not once per replicate (#1648). Since #1280 / #1304 it also carries the shared non-fit diagnostics
 /// bundle: parse warnings, data-reader warnings, the model/data checks (`W_STEADY_STATE_*`,
 /// `W_SDE_*`, `W_NEGATIVE_LAGTIME`, …), experimental-feature notices, and this pass's
 /// ODE-solver diagnostics (`W_ODE_SOLVER_DIAGNOSTICS`). Empty for a clean simulation of a

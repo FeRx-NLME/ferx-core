@@ -86,12 +86,15 @@ on:
       - 'examples/**'                       # `.ferx` models the anchors load (e.g. the adaptive vanco suite)
       - 'nonmem_anchor/**'                  # committed NONMEM control streams, data and `.phi` references
       - 'src/**'                            # everything linked into the fits
+      - 'stan_anchor/**'                    # Stan reference models + draws the density posterior anchor reads (#2669)
       - 'tests/**'                          # the gated fits themselves + the shared tests/common harness
       - 'tools/**'                          # scripts CI itself executes (preflight, the API baseline)
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTUP_TOOLCHAIN: nightly
+  # Stable, like every per-PR test job and the build ferx-r ships (#3238), so these
+  # anchors measure the toolchain users build with.
+  RUSTUP_TOOLCHAIN: stable
   RAYON_NUM_THREADS: 1
 
 jobs:
@@ -108,13 +111,18 @@ jobs:
   # a shard's share of it per the plan's M8), and a shard takes 42 min: 70% of a
   # 60-min inner budget. The full-nn budget (95) is the same construction with nn's
   # extra lib tests on one shard, and stays unmeasured until a full-nn run lands.
-  # Each job ceiling adds 15 min for checkout, toolchain and cache restore. `summary`
+  # Each job ceiling adds 15 min for checkout, toolchain and cache restore. The core
+  # ceiling adds 15 more for the canakinumab fetch step's cap (#1938), which only the
+  # core leg runs, and 2 for the cargo step's `--kill-after=2m` grace: 15 setup + 15
+  # fetch + 60 inner + 2 kill-after = 92. Without the fetch's 15 a slow fetch on a
+  # shard near its 60-min budget would push the job past its ceiling, and a job killed
+  # by `timeout-minutes` is `cancelled`, not red (see the cargo step). `summary`
   # warns when a shard passes 70% of its budget, so the next rebalance arrives as a
   # warning, not as a red night.
   shards:
     name: Slow regression tests (${{ matrix.leg }} ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ matrix.leg == 'core' && 75 || 110 }}
+    timeout-minutes: ${{ matrix.leg == 'core' && 92 || 110 }}
     strategy:
       # A failing shard must NOT cancel the others: every shard reports, like
       # `--no-fail-fast` within one.
@@ -124,22 +132,8 @@ jobs:
         shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
-      - name: Install nightly toolchain
-        run: rustup toolchain install nightly --profile minimal
-
-      - name: Drop the runner image's stable toolchain from the cache key (#2184)
-        # rust-cache hashes EVERY installed toolchain into its key (`rustup toolchain
-        # list`), including the stable the runner image ships. While a new image rolls out,
-        # two runners with the same nightly get different keys: on `fcad163d` the core leg
-        # (image 20261018.339, stable 1.99.1) missed under `897d571a` while the nn leg
-        # (20261012.334, stable 1.99.0) hit `f7f40fb1`. Nothing here uses stable —
-        # `RUSTUP_TOOLCHAIN: nightly` is set workflow-wide — so the toolchain part of the
-        # key now follows the nightly alone (Cargo.lock, the manifests and the job still
-        # count). `rustup default nightly` first, so the default never names a removed
-        # toolchain; the uninstall exits 0 when an image ships no stable at all.
-        run: |
-          rustup default nightly
-          rustup toolchain uninstall stable
+      - name: Install stable toolchain
+        run: rustup toolchain install stable --profile minimal
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -157,13 +151,14 @@ jobs:
           # `success() || CACHE_ON_FAILURE`). A run cancelled during the ~30 s dependency
           # compile of a miss saves part of `deps/`; later runs are exact hits, which
           # rust-cache never re-saves, so each rebuilds the missing crates (≤ ~26 s) until
-          # the next nightly rolls the key — within a day. `save-if` cannot tell a cancel
-          # apart (it is read at job start), and a cold miss on every red run costs more.
+          # the key rolls (a stable release; daily while this ran nightly, before #3238).
+          # `save-if` cannot tell a cancel apart (it is read at job start), and a cold
+          # miss on every red run costs more.
           #
           # Measured over 70 jobs (35 runs on main, 2026-10-17..20), this is a small win,
           # not the 6 min #2184 first suspected. 19 jobs missed: 10 races (an earlier
-          # same-key run was still going), 8 new keys (6 nightly, 2 runner image — the
-          # step above), 1 after red runs that saved nothing (this setting). A miss costs
+          # same-key run was still going), 8 new keys (6 nightly toolchain rolls, from
+          # before #3238, and 2 runner image), 1 after red runs that saved nothing (this setting). A miss costs
           # ~26 s of dependency builds (median; hits 16.6 vs misses 17.4 min mean); the
           # 11–15 vs 17–20 min compile split is the runner draw, not the cache.
           cache-on-failure: true
@@ -190,13 +185,29 @@ jobs:
         #
         # `continue-on-error`: a Europe PMC outage must not cost the rest of the suite.
         # Every core shard sets FERX_REQUIRE_EXTERNAL_DATA=1, so a failed fetch still
-        # turns the run red, through the anchor's own panic, which names the cause. The
-        # 15-minute cap keeps a hung download inside the job ceiling.
+        # turns the run red, through the anchor's own panic, which names the cause.
+        #
+        # Time (#1938, #2818, #2824). The script's own budget is `--deadline-seconds 720`
+        # (12 min) across all attempts and backoffs. The attempts spread over it (waits
+        # doubling from 15 s to a 120 s cap: with fast failures, starts at 0, 15, 45, …
+        # 465, 540 s), so a few-minute outage is waited out, and none starts in the last
+        # 180 s, which are kept for one full download (the slowest measured took 174 s,
+        # run 42608366633). The response
+        # headers are waited for only until the deadline, and before every body read the
+        # socket timeout is re-capped at the time left, so a trickling, stalling or silent
+        # server ends there and the script prints which attempt failed how. Should that
+        # re-cap ever be unavailable, the worst case is the deadline plus one
+        # `--timeout 120`: 840 s, still inside the 15-min (900 s) step cap, which is the
+        # 15 the core job ceiling reserves for this step (see `timeout-minutes` above).
+        # `tests/mbma_canakinumab_fetch_script.rs` checks both sums. A wrong upstream
+        # hash is a failed attempt that is retried, never an accepted file; the exit
+        # message reads the complete downloads' hashes: one wrong hash on ≥ 2 → the
+        # file changed (re-pin), ≥ 2 different → flaky, fewer than 2 → re-run.
         if: matrix.leg == 'core' && steps.plan.outputs.present == 'true'
         continue-on-error: true
         timeout-minutes: 15
         run: |
-          python3 tools/mbma_canakinumab_fetch.py
+          python3 tools/mbma_canakinumab_fetch.py --deadline-seconds 720 --timeout 120
           python3 tools/mbma_canakinumab_fetch.py --check
 
       - name: cargo test (ci-test profile + slow-tests)
@@ -225,10 +236,10 @@ jobs:
         #
         # `--workspace` with PACKAGE-QUALIFIED features (#1114): without
         # `--workspace` this builds the root `ferx-core` package only, so a
-        # Tier-3 test in `crates/ferx-tools/tests/` stays `#[ignore]`d in every
+        # Tier-3 test in a member's `tests/` stays `#[ignore]`d in every
         # job that exists and never runs anywhere. The features have to be
         # qualified because `ci`/`survival` are not features of the members and
-        # `slow-tests` is declared by both `ferx-core` and `ferx-tools` — an
+        # `slow-tests` is declared by `ferx-core`, `ferx-tools` and `ferx-search` — an
         # unqualified name would resolve to the root package's and leave the
         # member's gate closed.
         #
@@ -251,7 +262,7 @@ jobs:
           timeout --signal=INT --kill-after=2m ${{ matrix.leg == 'core' && '60m' || '95m' }} \
             python3 tools/ci-test-shard.py run slow ${{ matrix.shard }} ${{ strategy.job-total }} --lib-parts 1 --manifest manifest -- \
               --workspace --exclude docs-lint --exclude patterns-lint --no-default-features \
-              --features ${{ matrix.leg == 'core' && 'ferx-core/ci,ferx-core/survival,ferx-core/slow-tests,ferx-tools/slow-tests' || 'ferx-core/ci,ferx-core/survival,ferx-core/nn,ferx-core/slow-tests,ferx-tools/slow-tests' }} \
+              --features ${{ matrix.leg == 'core' && 'ferx-core/ci,ferx-core/survival,ferx-core/slow-tests,ferx-tools/slow-tests,ferx-search/slow-tests,ferx-cli/search' || 'ferx-core/ci,ferx-core/survival,ferx-core/nn,ferx-core/slow-tests,ferx-tools/slow-tests,ferx-search/slow-tests,ferx-cli/search' }} \
               --profile ci-test --no-fail-fast ${{ inputs.nocapture && '-- --nocapture' || '' }} \
             || { code=$?; \
                  if [ "$code" -eq 124 ]; then \
@@ -308,13 +319,8 @@ jobs:
     timeout-minutes: 85
     steps:
       - uses: actions/checkout@v7
-      - name: Install nightly toolchain
-        run: rustup toolchain install nightly --profile minimal
-      - name: Drop the runner image's stable toolchain from the cache key (#2184)
-        # See the same step on `shards`.
-        run: |
-          rustup default nightly
-          rustup toolchain uninstall stable
+      - name: Install stable toolchain
+        run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-slow-nn
@@ -326,7 +332,7 @@ jobs:
           timeout --signal=INT --kill-after=2m 70m \
             python3 tools/ci-test-shard.py run slow-nn 1 1 --lib-parts 1 --list-all --manifest manifest -- \
               --workspace --exclude docs-lint --exclude patterns-lint --no-default-features \
-              --features ferx-core/ci,ferx-core/survival,ferx-core/nn,ferx-core/slow-tests,ferx-tools/slow-tests \
+              --features ferx-core/ci,ferx-core/survival,ferx-core/nn,ferx-core/slow-tests,ferx-tools/slow-tests,ferx-search/slow-tests,ferx-cli/search \
               --profile ci-test --no-fail-fast ${{ inputs.nocapture && '-- --nocapture' || '' }} \
             || { code=$?; \
                  if [ "$code" -eq 124 ]; then \

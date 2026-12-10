@@ -2,6 +2,18 @@ use super::*;
 use crate::stats::eta_density::{redraw_latents, DensityKind};
 use rand::SeedableRng;
 
+#[test]
+fn gaussian_update_preserves_the_previous_density_covariance_block() {
+    let m = model_with(vec![EtaDensity::test_group(DensityKind::StudentT, vec![0, 2], vec![0])]);
+    let previous = DMatrix::from_row_slice(3, 3, &[0.4, 0.0, 0.1, 0.0, 0.2, 0.0, 0.1, 0.0, 0.3]);
+    let sufficient = DMatrix::from_row_slice(3, 3, &[1.4, 0.0, 0.5, 0.0, 0.8, 0.0, 0.5, 0.0, 1.3]);
+    let expected = DMatrix::from_row_slice(3, 3, &[0.4, 0.0, 0.1, 0.0, 0.8, 0.0, 0.1, 0.0, 0.3]);
+    let density = DensityMstep::new(&m, &[false; 3], &[true], &[(2.0, 8.0)]).unwrap();
+    let mut omega = sufficient;
+    density.restore_omega_blocks(&mut omega, &previous);
+    assert_eq!(omega, expected);
+}
+
 /// A model shell carrying only density groups, enough for the M-step.
 fn model_with(densities: Vec<EtaDensity>) -> CompiledModel {
     let mut m = crate::types::test_helpers::analytical_model(crate::types::GradientMethod::Auto);
@@ -34,46 +46,17 @@ fn draws(model: &CompiledModel, omega: &DMatrix<f64>, theta: &[f64], n: usize) -
 #[test]
 fn the_mcem_mstep_recovers_the_simulation_truth() {
     let model = model_with(vec![
-        EtaDensity {
-            kind: DensityKind::Gamma,
-            etas: vec![0],
-            shape_thetas: vec![],
-            trunc: None,
-            margins: vec![],
-            log_anchors: Vec::new(),
-            family: None,
-        },
-        EtaDensity {
-            kind: DensityKind::Beta,
-            etas: vec![1],
-            shape_thetas: vec![0],
-            trunc: None,
-            margins: vec![],
-            log_anchors: Vec::new(),
-            family: None,
-        },
-        EtaDensity {
-            kind: DensityKind::StudentT,
-            etas: vec![2],
-            shape_thetas: vec![1],
-            trunc: None,
-            margins: vec![],
-            log_anchors: Vec::new(),
-            family: None,
-        },
+        EtaDensity::test_group(DensityKind::Gamma, vec![0], vec![]),
+        EtaDensity::test_group(DensityKind::Beta, vec![1], vec![0]),
+        EtaDensity::test_group(DensityKind::StudentT, vec![2], vec![1]),
     ]);
     let truth_omega = DMatrix::from_diagonal(&DVector::from_vec(vec![0.15, 0.02, 0.09]));
     let truth_theta = [0.3, 6.0];
     let zs = draws(&model, &truth_omega, &truth_theta, 40_000);
     let w = 1.0 / zs.len() as f64;
     let weighted: Vec<(&[f64], f64)> = zs.iter().map(|z| (z.as_slice(), w)).collect();
-    let ms = DensityMstep::new(
-        &model,
-        &[false; 3],
-        &[false; 2],
-        &[(0.001, 0.999), (2.1, 100.0)],
-    )
-    .expect("density groups");
+    let ms = DensityMstep::new(&model, &[false; 3], &[false; 2], &[(0.001, 0.999), (2.1, 100.0)])
+        .expect("density groups");
     let mut omega = DMatrix::from_diagonal(&DVector::from_vec(vec![0.3, 0.04, 0.2]));
     let mut theta = vec![0.5, 20.0];
     ms.maximise(&model, &weighted, &mut omega, &mut theta);
@@ -100,15 +83,7 @@ fn the_mcem_mstep_recovers_the_simulation_truth() {
 /// A FIXed ω and a FIXed shape θ are left where they are.
 #[test]
 fn a_fixed_parameter_is_not_moved() {
-    let model = model_with(vec![EtaDensity {
-        kind: DensityKind::Beta,
-        etas: vec![0],
-        shape_thetas: vec![0],
-        trunc: None,
-        margins: vec![],
-        log_anchors: Vec::new(),
-        family: None,
-    }]);
+    let model = model_with(vec![EtaDensity::test_group(DensityKind::Beta, vec![0], vec![0])]);
     let omega0 = DMatrix::from_element(1, 1, 0.03);
     let zs = draws(&model, &DMatrix::from_element(1, 1, 0.02), &[0.3], 2_000);
     let weighted: Vec<(&[f64], f64)> = zs.iter().map(|z| (z.as_slice(), 1.0 / 2_000.0)).collect();
@@ -147,33 +122,14 @@ fn every_omega_prior_is_its_textbook_density() {
         let d = [o[(0, 0)], o[(1, 1)]];
         let r = o[(0, 1)] / (d[0] * d[1]).sqrt();
         (eta - 1.0) * (1.0 - r * r).ln()
-            + d.iter()
-                .zip(b)
-                .map(|(&w, &bi)| -(a + 1.0) * w.ln() - bi / w)
-                .sum::<f64>()
+            + d.iter().zip(b).map(|(&w, &bi)| -(a + 1.0) * w.ln() - bi / w).sum::<f64>()
             - 0.5 * (d[0].ln() + d[1].ln())
     };
     let pri = [
+        (BlockPrior::InverseWishart { nu, lambda: lam.clone() }, iw(&o1) - iw(&o2)),
+        (BlockPrior::Wishart { nu, lambda: lam.clone() }, wi(&o1) - wi(&o2)),
         (
-            BlockPrior::InverseWishart {
-                nu,
-                lambda: lam.clone(),
-            },
-            iw(&o1) - iw(&o2),
-        ),
-        (
-            BlockPrior::Wishart {
-                nu,
-                lambda: lam.clone(),
-            },
-            wi(&o1) - wi(&o2),
-        ),
-        (
-            BlockPrior::Lkj {
-                eta: 2.5,
-                a: 1.5,
-                b: vec![0.045, 0.025],
-            },
+            BlockPrior::Lkj { eta: 2.5, a: 1.5, b: vec![0.045, 0.025] },
             lkj(&o1, 2.5, 1.5, &[0.045, 0.025]) - lkj(&o2, 2.5, 1.5, &[0.045, 0.025]),
         ),
     ];
@@ -183,17 +139,56 @@ fn every_omega_prior_is_its_textbook_density() {
     }
     // LKJ on one variance is its inverse gamma.
     let one = DMatrix::from_element(1, 1, 0.08);
-    let ig = BlockPrior::InverseWishart {
-        nu: 1.0,
-        lambda: DMatrix::from_element(1, 1, 0.1),
-    };
-    let lk = BlockPrior::Lkj {
-        eta: 3.0,
-        a: 0.5,
-        b: vec![0.05],
-    };
+    let ig = BlockPrior::InverseWishart { nu: 1.0, lambda: DMatrix::from_element(1, 1, 0.1) };
+    let lk = BlockPrior::Lkj { eta: 3.0, a: 0.5, b: vec![0.05] };
     let two = DMatrix::from_element(1, 1, 0.15);
     let d_ig = ig.log_density(&one) - ig.log_density(&two);
     let d_lk = lk.log_density(&one) - lk.log_density(&two);
     assert!((d_ig - d_lk).abs() < 1e-12, "{d_ig} vs {d_lk}");
+}
+
+/// Under a `[mixture]` ω override on one density ETA, a class's subjects leave the base
+/// step of that ETA's group only (#2669 review, finding 9): the other group steps on every
+/// subject, exactly as an unfiltered step does, and the overridden group on the kept ones,
+/// exactly as a step on that subset does.
+/// Dies under: the filter applied to every group (the pre-fix SAEM), or to none.
+#[test]
+fn a_class_override_filters_only_its_own_group() {
+    let g = |kind, eta| EtaDensity::test_group(kind, vec![eta], Vec::new());
+    let model = model_with(vec![g(DensityKind::Gamma, 0), g(DensityKind::InvGamma, 1)]);
+    let omega = DMatrix::from_diagonal(&DVector::from_vec(vec![0.09, 0.05]));
+    let etas = draws(&model, &omega, &[], 400);
+    // Subjects 0, 3, 6, … are in the class that overrides ETA 0's ω.
+    let in_class = |i: usize| i % 3 == 0;
+    let keep = |d: &EtaDensity, i: usize| !(in_class(i) && d.etas().contains(&0));
+    let step = |etas: &[Vec<f64>], masked: bool| {
+        let mut dm = DensityMstep::new(&model, &[false; 2], &[], &[]).unwrap();
+        let mut om = DMatrix::from_diagonal(&DVector::from_vec(vec![0.2, 0.2]));
+        if masked {
+            dm.sa_step_where(&model, etas, &keep, &mut om, &mut [], 1.0);
+        } else {
+            dm.sa_step(&model, etas, &mut om, &mut [], 1.0);
+        }
+        om
+    };
+    let masked = step(&etas, true);
+    let all = step(&etas, false);
+    let kept: Vec<Vec<f64>> =
+        etas.iter().enumerate().filter(|&(i, _)| !in_class(i)).map(|(_, e)| e.clone()).collect();
+    let subset = step(&kept, false);
+    assert_eq!(
+        masked[(1, 1)].to_bits(),
+        all[(1, 1)].to_bits(),
+        "{} vs {}",
+        masked[(1, 1)],
+        all[(1, 1)]
+    );
+    assert_eq!(
+        masked[(0, 0)].to_bits(),
+        subset[(0, 0)].to_bits(),
+        "{} vs {}",
+        masked[(0, 0)],
+        subset[(0, 0)]
+    );
+    assert_ne!(masked[(0, 0)], all[(0, 0)]);
 }

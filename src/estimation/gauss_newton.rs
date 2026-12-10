@@ -13,15 +13,16 @@
 ///
 /// This approach mirrors NONMEM's modified Gauss-Newton algorithm and typically
 /// converges in 10-30 iterations vs 100+ for first-order methods.
-use crate::estimation::inner_optimizer::{run_inner_loop_warm_seeded, InnerHessianSeed};
+use crate::estimation::inner_optimizer::{run_inner_loop_warm_seeded, InnerHessianSeed, PrevEtas};
 use crate::estimation::outer_optimizer::pop_nll;
 use crate::estimation::outer_optimizer::OuterResult;
 use crate::estimation::parameterization::{compute_mu_k, *};
 use crate::estimation::trust_region::{adaptive_steihaug_budget, solve_trust_region_subproblem};
 use crate::stats::likelihood::{chol_log_det, compute_r_tilde, is_usable_subject_nll};
 use crate::types::*;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 use nalgebra::{DMatrix, DVector};
-use rayon::prelude::*;
 
 /// The #1006 post-fit warning carried by a **pure** Gauss-Newton run that ends
 /// unconverged on a fixed-effects-only model (`n_eta = 0`).
@@ -59,13 +60,144 @@ pub(crate) fn gn_scale(x: &[f64], options: &FitOptions) -> Vec<f64> {
     }
 }
 
+/// Trust radius (scaled space) below which the region counts as collapsed for the
+/// small-change stop (#2738). The radius starts at 1 and is divided by 4 per rejection, so
+/// this is five net rejections in. A step capped by a radius this small says nothing
+/// about the gradient: its OFV change is small *because* the step is small, and on
+/// `warfarin_bloq` (+10.6 OFV above FOCEI, max |grad| 34.7) and `pkpd_nonmem` such a step
+/// at a radius of 1e-5…3e-8 ended the loop as converged.
+pub(crate) const GN_COLLAPSED_RADIUS: f64 = 1e-3;
+
+/// Warning for a loop that ended because the trust radius fell below `1e-10` after a
+/// rejected step. Worded "without convergence" so `classify_warning` files it
+/// `Critical`/`Convergence`: it is the run's one non-convergence message (#1049).
+pub(crate) const GN_COLLAPSE_WARNING: &str =
+    "Gauss-Newton: trust radius collapsed without convergence";
+
+/// [`GN_COLLAPSE_WARNING`]'s twin for a radius exhausted by degenerate-BHHH retries.
+pub(crate) const GN_DEGENERATE_COLLAPSE_WARNING: &str =
+    "Gauss-Newton: degenerate BHHH Hessian, trust radius collapsed without convergence";
+
+/// The run spent `maxiter` iterations without a stop rule ending it (#1049: only then).
+pub(crate) const GN_BUDGET_WARNING: &str =
+    "Gauss-Newton: max iterations reached without convergence";
+
+/// The warning `method = gn` carries when the population has fewer subjects than free
+/// parameters (#2438): the BHHH information `Σᵢ gᵢgᵢᵀ` is one rank-one term per subject, so
+/// it is singular by construction, and the trust-region steps it models can stall along the
+/// directions it does not see (`pktte_joint`: 6 subjects, 7 free parameters, every step
+/// after iteration 5 rejected). `gn_hybrid` finishes with an L-BFGS polish that needs no BHHH.
+/// Owed only to plain `gn` (not `gn_hybrid`) that ends unconverged with fewer subjects than
+/// free parameters, else `None`; `fit` drops it from a GN stage a later stage re-optimises
+/// ([`is_gn_rank_deficient_warning`], `postfit::keep_gn_zero_eta_warning`).
+///
+/// Two more states owe nothing, because the message would name the wrong cause:
+/// - `stepped = false`: the loop took no step — `outer_maxiter = 0` is an evaluation (#2799),
+///   or the user cancelled — so nothing stalled.
+/// - `penalised = true`: parameter priors or the covariate-NN penalty add their curvature to
+///   the BHHH system (`assemble` in `run_foce_gn`), so the matrix GN steps on is no longer
+///   bounded by one rank per subject.
+pub(crate) fn gn_rank_deficient_warning(
+    converged: bool, stepped: bool, penalised: bool, n_subjects: usize, n_free: usize,
+    method: EstimationMethod,
+) -> Option<String> {
+    if converged
+        || !stepped
+        || penalised
+        || n_subjects >= n_free
+        || method == EstimationMethod::FoceGnHybrid
+    {
+        return None;
+    }
+    let subjects = if n_subjects == 1 { "subject" } else { "subjects" };
+    Some(format!(
+        "{GN_RANK_DEFICIENT_HEAD}{n_subjects} {subjects} for {n_free}{GN_RANK_DEFICIENT_MID}\
+         {n_subjects} and is singular; its steps can stall short of the optimum. Use method = \
+         gn_hybrid, or a different optimizer."
+    ))
+}
+
+/// The opening of [`gn_rank_deficient_warning`].
+const GN_RANK_DEFICIENT_HEAD: &str = "Gauss-Newton (BHHH): ";
+/// The fixed middle of [`gn_rank_deficient_warning`], between the two counts.
+const GN_RANK_DEFICIENT_MID: &str = " free parameters, so the BHHH information has rank at most ";
+
+/// Whether `warning` is [`gn_rank_deficient_warning`]'s, by its fixed head **and** middle, so
+/// another `Gauss-Newton (BHHH): …` warning is not mistaken for it.
+pub(crate) fn is_gn_rank_deficient_warning(warning: &str) -> bool {
+    warning.starts_with(GN_RANK_DEFICIENT_HEAD) && warning.contains(GN_RANK_DEFICIENT_MID)
+}
+
+/// Whether an accepted step ends the GN loop as converged on the small-change rule:
+/// the OFV moved by less than `1e-6` relative, from iteration 4 on, **and** the radius the
+/// step was solved under had not collapsed (`radius ≥ GN_COLLAPSED_RADIUS`, #2738). Below
+/// that radius a small change says nothing about the gradient, so the loop goes on and
+/// ends on the collapse or the budget with `converged = false`.
+///
+/// There is deliberately no "interior step" exception: a Steihaug step strictly inside
+/// the region is not evidence of stationarity, because truncated CG also returns its
+/// partial iterate there when it exhausts its iteration budget with a large residual. A
+/// genuinely converging run is not held back by this either: near the optimum the model
+/// predicts well (`rho > 0.75`), so each accepted step doubles the radius and it is back
+/// above the floor within a few iterations.
+///
+/// `radius` is the radius the step was solved under, not the post-acceptance one (an
+/// accepted `rho > 0.75` step doubles it).
+pub(crate) fn gn_small_change_converged(rel_change: f64, iter: usize, radius: f64) -> bool {
+    rel_change < 1e-6 && iter > 3 && radius >= GN_COLLAPSED_RADIUS
+}
+
+/// Whether a small OFV change at a collapsed trust radius (#2738) is convergence (#2974): the
+/// BHHH Newton decrement at the point, `sᵀS⁻¹s` over its per-subject rows in OFV units
+/// (`outer_optimizer::bhhh_newton_decrement`), is at most the outer optimizer's
+/// `LATCH_MAX_PREDICTED_GAIN`. A stall far from the optimum (#2738's warfarin_bloq stop, +10.6
+/// OFV with `|g|` 34.7) predicts a gain far above it; `None` (no free coordinate, a non-finite
+/// row) is not convergence.
+pub(crate) fn gn_collapsed_stop_converged(decrement: Option<f64>) -> bool {
+    decrement.is_some_and(|d| d <= crate::estimation::outer_optimizer::LATCH_MAX_PREDICTED_GAIN)
+}
+
+/// The BHHH Newton decrement over GN's rows at `x`, with the covariate-NN and prior penalties
+/// the GN system adds (their gradient and curvature, in OFV units), as the outer optimizer
+/// forms it.
+fn gn_rows_decrement(
+    rows: &[Vec<f64>], nn_reg: &crate::estimation::nn_reg::NnRegularizer,
+    priors: &crate::estimation::priors::PriorSet, x: &[f64], init_params: &ModelParameters,
+    bounds: &PackedBounds, fixed: &[bool],
+) -> Option<f64> {
+    let n = x.len();
+    let mut penalty_grad = vec![0.0; n];
+    let mut penalty_hess = DMatrix::zeros(n, n);
+    if nn_reg.is_active() {
+        let theta = unpack_params(x, init_params).theta;
+        nn_reg.add_packed_gradient(&theta, &mut penalty_grad);
+        nn_reg.add_packed_hessian(&theta, &mut |i, j, v| penalty_hess[(i, j)] += v);
+    }
+    if priors.is_active() {
+        priors.add_gradient(x, &mut penalty_grad);
+        priors.add_hessian(&mut |i, j, v| penalty_hess[(i, j)] += v);
+    }
+    crate::estimation::outer_optimizer::bhhh_newton_decrement(
+        rows,
+        &penalty_grad,
+        &penalty_hess,
+        x,
+        bounds,
+        fixed,
+    )
+}
+
+/// Whether a pure Gauss–Newton loop spent its iteration budget (#2799): it ran (`maxiter >
+/// 0`) and no stop rule, collapse or cancel broke out of it before the range ended.
+pub(crate) fn gn_loop_budget_spent(maxiter: usize, exited_early: bool) -> bool {
+    maxiter > 0 && !exited_early
+}
+
 /// Run FOCE estimation using a Gauss-Newton optimizer.
 ///
 /// Returns the same `OuterResult` as `optimize_population`.
 pub fn run_foce_gn(
-    model: &CompiledModel,
-    population: &Population,
-    init_params: &ModelParameters,
+    model: &CompiledModel, population: &Population, init_params: &ModelParameters,
     options: &FitOptions,
 ) -> OuterResult {
     let n_subj = population.subjects.len();
@@ -107,10 +239,7 @@ pub fn run_foce_gn(
     // grows — each censored row contributes less Fisher information than its
     // Gaussian counterpart, biasing the outer-product Hessian small-sample.
     if matches!(model.bloq_in_force(), BloqMethod::M3)
-        && population
-            .subjects
-            .iter()
-            .any(|s| s.has_censored_observation())
+        && population.subjects.iter().any(|s| s.has_censored_observation())
     {
         warnings.push(
             "Gauss-Newton (BHHH) approximation may be inaccurate with M3 censoring; \
@@ -121,11 +250,8 @@ pub fn run_foce_gn(
 
     if verbose {
         eprintln!("Starting FOCE Gauss-Newton estimation...");
-        eprintln!("  {} subjects, {} observations", n_subj, population.n_obs());
-        eprintln!(
-            "  {} packed parameters, initial trust radius={:.4}",
-            n_packed, trust_radius
-        );
+        eprintln!("  {} subjects, {} observations", n_subj, population.n_scored_records());
+        eprintln!("  {} packed parameters, initial trust radius={:.4}", n_packed, trust_radius);
     }
 
     // Initial inner loop
@@ -143,18 +269,11 @@ pub fn run_foce_gn(
         options.inner_restarts,
         InnerHessianSeed::for_options(options),
         options,
+        PrevEtas::Placeholder,
     );
 
     let mut ofv_clean = 2.0
-        * pop_nll(
-            model,
-            population,
-            &params,
-            &eta_hats,
-            &h_matrices,
-            &kappas,
-            options.interaction,
-        );
+        * pop_nll(model, population, &params, &eta_hats, &h_matrices, &kappas, options.interaction);
     let mut ofv = ofv_clean + nn_reg.penalty_value(&params.theta) + priors.penalty(&x);
 
     if verbose {
@@ -164,59 +283,175 @@ pub fn run_foce_gn(
     let mut converged = false;
     // Best accepted iterate, so an interrupted run's checkpoint holds it (#1317).
     let mut best = crate::estimation::outer_optimizer::BestPoint::new();
+    // #2777: rejected steps in a row that no bound clamped, and the subjects whose
+    // EBE-response term `tᵢ` has been dropped from the gradient after such a run
+    // (`dominant_ebe_response_subject`). Sticky for the rest of the fit.
+    let mut unclamped_stalls: usize = 0;
+    let mut raw_score_subjects: Vec<usize> = Vec::new();
+    // The rows of the system at the current `x` (and modes), kept across rejected steps.
+    let mut rows_at_x: Option<Vec<Vec<f64>>> = None;
 
+    // #2799: the loop ran out of `maxiter` iterations — no stop rule, collapse or cancel
+    // ended it. Every `break` below sets `exited_early`, so a run that falls off the end of
+    // the range spent its budget. `maxiter = 0` runs no iteration and spends nothing (an
+    // evaluation).
+    let mut exited_early = false;
+    // The last accepted step changed the OFV by less than `1e-6` relative at a collapsed
+    // radius (#2738): convergence is then decided at the next point from the BHHH Newton
+    // decrement over that point's rows (`gn_collapsed_stop_converged`).
+    let mut small_change_at_collapse = false;
+    // The user cancelled: the run was cut short, not stalled (#2438's rank warning).
+    let mut cancelled = false;
     for iter in 1..=maxiter {
         if crate::cancel::is_cancelled(&options.cancel) {
             if verbose {
                 eprintln!("  GN iter {:>3}: cancelled by user", iter);
             }
             warnings.push("cancelled by user".to_string());
+            cancelled = true;
+            exited_early = true;
             break;
         }
 
         // ---- Build the BHHH system ----
-        // Gradient + outer-product Hessian approximation
-        let (mut grad, mut h_bhhh) = build_gn_system(
-            &x,
-            init_params,
-            model,
-            population,
-            &eta_hats,
-            &h_matrices,
-            &kappas,
-            &bounds,
-            options,
-        );
-        // Covariate-NN penalty: ∇P into the gradient, its curvature (exact 2λ
-        // on the L2 weight diagonal, Gauss–Newton `2λ·Σ ∂C/∂w ∂C/∂wᵀ` for the
-        // smoothness term) into the BHHH system, so the quadratic model
-        // predicts the penalized objective it is stepping on.
-        if nn_reg.is_active() {
-            let theta_x = unpack_params(&x, init_params).theta;
-            nn_reg.add_packed_gradient(&theta_x, grad.as_mut_slice());
-            nn_reg.add_packed_hessian(&theta_x, &mut |i, j, v| h_bhhh[(i, j)] += v);
+        // Each subject's row `dᵢ` (the total derivative, #2974): gradient `2·Σ dᵢ`, BHHH
+        // matrix `4·Σ dᵢdᵢᵀ`. A rejected step leaves `x` and the modes where they were, so
+        // the rows are kept until a step is accepted rather than rebuilt (each is an adjoint
+        // pass, or `2·n_free` inner solves where the adjoint does not serve the subject).
+        let mut subj_rows = match rows_at_x.take() {
+            Some(r) => r,
+            None => {
+                gn_log('B');
+                let taken_back: Vec<(usize, &DMatrix<f64>)> =
+                    raw_score_subjects.iter().map(|&s| (s, &h_matrices[s])).collect();
+                gn_subject_rows(
+                    &x,
+                    init_params,
+                    model,
+                    population,
+                    &eta_hats,
+                    &kappas,
+                    &bounds,
+                    options,
+                    &taken_back,
+                )
+            }
+        };
+        // The system's gradient and BHHH matrix from the rows, with the covariate-NN penalty
+        // (∇P into the gradient, its curvature — exact 2λ on the L2 weight diagonal,
+        // Gauss–Newton `2λ·Σ ∂C/∂w ∂C/∂wᵀ` for the smoothness term — into the BHHH system, so
+        // the quadratic model predicts the penalized objective it is stepping on) and the
+        // parameter priors (#254; already in packed space; guarded on `is_active` so an
+        // unpriored fit takes a byte-identical path).
+        let assemble = |rows: &[Vec<f64>]| {
+            let (mut grad, mut h_bhhh) = sum_rows(rows, n_packed);
+            if nn_reg.is_active() {
+                let theta_x = unpack_params(&x, init_params).theta;
+                nn_reg.add_packed_gradient(&theta_x, grad.as_mut_slice());
+                nn_reg.add_packed_hessian(&theta_x, &mut |i, j, v| h_bhhh[(i, j)] += v);
+            }
+            if priors.is_active() {
+                priors.add_gradient(&x, grad.as_mut_slice());
+                priors.add_hessian(&mut |i, j, v| h_bhhh[(i, j)] += v);
+            }
+            (grad, h_bhhh)
+        };
+        let (mut grad, mut h_bhhh) = assemble(&subj_rows);
+
+        // #2777: one subject whose EBE mode sits near a fold can own the step
+        // direction through its `tᵢ = dᵢ − gᵢ`, which is exact at the point and wrong over
+        // any step GN can take. After a run of unclamped rejections, take such a subject
+        // back to its raw score `gᵢ`. Only the coordinates the step can move count: a FIX
+        // one, or one held on its bound, played no part in the rejections.
+        //
+        // Since #2974 the subject's row `dᵢ` is in the BHHH matrix as well as the gradient,
+        // so the take-back replaces the row and the system is summed afresh (no `+4ggᵀ −
+        // 4ddᵀ` update, whose cancellation is of the size of the row). `tᵢ = dᵢ − gᵢ` is
+        // formed only when the stall test asks, from the fixed-mode scores of every subject;
+        // a subject already taken back is built as `gᵢ` by the row pass above.
+        if unclamped_stalls >= GN_DOMINANT_SUBJECT_STALLS && take_back_applies(model, options) {
+            let held = bound_active_outward(&x, &grad, &bounds);
+            let free: Vec<bool> = (0..n_packed).map(|i| !fixed_mask[i] && !held[i]).collect();
+            let all: Vec<usize> = (0..n_subj).collect();
+            let mut raw = raw_scores(
+                &all,
+                &x,
+                init_params,
+                model,
+                population,
+                &eta_hats,
+                &h_matrices,
+                &kappas,
+                &bounds,
+                options,
+            );
+            let per_subj_t: Vec<Vec<f64>> = subj_rows
+                .iter()
+                .zip(&raw)
+                .map(|(d, g)| d.iter().zip(g).map(|(a, b)| a - b).collect())
+                .collect();
+            if let Some(s) = dominant_ebe_response_subject(&per_subj_t, &grad, &gn_scale, &free) {
+                subj_rows[s] = std::mem::take(&mut raw[s]);
+                (grad, h_bhhh) = assemble(&subj_rows);
+                raw_score_subjects.push(s);
+                warnings.push(format!(
+                    "Gauss-Newton: subject {} dominated the gradient through its EBE \
+                     response (a mode that moves sharply with the parameters) and stalled \
+                     the trust region; its raw score is used for the rest of the fit",
+                    population.subjects[s].id
+                ));
+                if verbose {
+                    eprintln!(
+                        "  GN iter {:>3}: subject {} dominates the EBE-response term, \
+                         using its raw score",
+                        iter, population.subjects[s].id
+                    );
+                }
+            }
+            unclamped_stalls = 0;
         }
-        // Parameter priors (#254): same two contributions, already in packed
-        // space. Guarded on `is_active` for the same reason — an unpriored fit
-        // must take a byte-identical path.
-        if priors.is_active() {
-            priors.add_gradient(&x, grad.as_mut_slice());
-            priors.add_hessian(&mut |i, j, v| h_bhhh[(i, j)] += v);
+        // A small change at a collapsed radius (#2738) is convergence when the quadratic model
+        // over this point's rows has less than `LATCH_MAX_PREDICTED_GAIN` OFV left to gain
+        // (#2974): with exact rows the ratio test turns into noise there (each predicted
+        // decrease falls below the objective's re-solve noise), so the radius keeps
+        // collapsing at a point that is already the optimum.
+        if small_change_at_collapse {
+            let decrement = gn_rows_decrement(
+                &subj_rows,
+                &nn_reg,
+                &priors,
+                &x,
+                init_params,
+                &bounds,
+                &fixed_mask,
+            );
+            if gn_collapsed_stop_converged(decrement) {
+                converged = true;
+                if verbose {
+                    eprintln!(
+                        "  GN iter {:>3}: converged at a collapsed radius, BHHH Newton \
+                         decrement {:.2e}",
+                        iter,
+                        decrement.unwrap_or(f64::NAN)
+                    );
+                }
+                exited_early = true;
+                break;
+            }
         }
+        rows_at_x = Some(subj_rows);
 
         // Zero gradient rows / BHHH rows & cols for FIX parameters, and set
         // their diagonal to 1. The clamp at step-application keeps x[i] at its
         // pinned value; this form guarantees the Cholesky solve gives
         // `delta[i] = 0` exactly (rather than relying on the clamp to hide a
-        // large, meaningless step).
+        // large, meaningless step). A coordinate on a bound whose descent points
+        // out of the box is held the same way for this iteration (#2777); read
+        // after any raw-score switch above, which can change the gradient's sign.
+        let held = bound_active_outward(&x, &grad, &bounds);
         for i in 0..n_packed {
-            if fixed_mask[i] {
-                grad[i] = 0.0;
-                for j in 0..n_packed {
-                    h_bhhh[(i, j)] = 0.0;
-                    h_bhhh[(j, i)] = 0.0;
-                }
-                h_bhhh[(i, i)] = 1.0;
+            if fixed_mask[i] || held[i] {
+                hold_coordinate(&mut grad, &mut h_bhhh, i);
             }
         }
 
@@ -246,23 +481,21 @@ pub fn run_foce_gn(
         let delta_s = solve_trust_region_subproblem(&grad_s, &h_s, trust_radius, cg_budget);
 
         // Predicted decrease in the scaled quadratic model: -gᵀδ - ½ δᵀHδ
-        let h_s_delta_s = &h_s * &delta_s;
-        let pred_reduction = -grad_s.dot(&delta_s) - 0.5 * delta_s.dot(&h_s_delta_s);
+        let pred_reduction = model_reduction(&grad_s, &h_s, &delta_s);
 
         if pred_reduction < 1e-10 {
             if grad_s.norm() < 1e-8 {
                 // Gradient is genuinely zero — true stationary point.
                 converged = true;
                 if verbose {
-                    eprintln!(
-                        "  GN iter {:>3}: predicted reduction negligible, converged",
-                        iter
-                    );
+                    eprintln!("  GN iter {:>3}: predicted reduction negligible, converged", iter);
                 }
+                exited_early = true;
                 break;
             } else {
                 // Degenerate BHHH: near-zero quadratic improvement despite a
                 // non-zero gradient. Shrink the trust radius and retry.
+                gn_log('R');
                 trust_radius /= 4.0;
                 if trust_radius < 1e-10 {
                     if verbose {
@@ -271,9 +504,8 @@ pub fn run_foce_gn(
                             iter
                         );
                     }
-                    warnings.push(
-                        "Gauss-Newton: degenerate BHHH Hessian, trust radius collapsed".to_string(),
-                    );
+                    warnings.push(GN_DEGENERATE_COLLAPSE_WARNING.to_string());
+                    exited_early = true;
                     break;
                 }
                 if verbose {
@@ -290,13 +522,25 @@ pub fn run_foce_gn(
         let delta =
             DVector::from_iterator(n_packed, (0..n_packed).map(|i| delta_s[i] * gn_scale[i]));
         let mut x_try = x.clone();
+        let mut clamped = false;
         for i in 0..n_packed {
             x_try[i] = (x[i] + delta[i]).clamp(bounds.lower[i], bounds.upper[i]);
+            clamped |= x_try[i] != x[i] + delta[i];
         }
+        // rho is measured against the reduction the model predicts for the step
+        // actually taken. On the unclamped `delta_s` a clamped coordinate still
+        // claims its share, so rho is a fixed ratio below 0.25 at every radius and
+        // the region collapses (#2777, `one_cpt_transit`: 0.214 down to 1e-10).
+        let pred_taken = if clamped {
+            taken_step_reduction(&grad_s, &h_s, &x, &x_try, &gn_scale)
+        } else {
+            pred_reduction
+        };
 
         let params_try = unpack_params(&x_try, init_params);
         let try_mu_k = compute_mu_k(model, &params_try.theta, options.mu_referencing);
-        // Warm from the accepted point's whole mode, κ̂ with η̂ (#2261).
+        // Warm from the accepted point's whole mode, κ̂ with η̂ (#2261) — a solve's output,
+        // so an exactly-zero EBE among them is not re-solved as a cold start.
         let warm = crate::estimation::outer_optimizer::joint_warm_starts(&eta_hats, &kappas);
         let (eta_try, h_try, _, kap_try) = run_inner_loop_warm_seeded(
             model,
@@ -310,6 +554,7 @@ pub fn run_foce_gn(
             options.inner_restarts,
             InnerHessianSeed::for_options(options),
             options,
+            PrevEtas::Solved,
         );
         let ofv_try_clean = 2.0
             * pop_nll(
@@ -324,19 +569,20 @@ pub fn run_foce_gn(
         let ofv_try =
             ofv_try_clean + nn_reg.penalty_value(&params_try.theta) + priors.penalty(&x_try);
 
-        // TR ratio: actual OFV decrease vs quadratic model decrease.
-        // rho < 0 or non-finite OFV → reject.
-        let rho = if ofv_try.is_finite() {
-            (ofv - ofv_try) / pred_reduction
-        } else {
-            -1.0
-        };
+        let rho = tr_ratio(ofv, ofv_try, pred_taken);
 
         let radius_before = trust_radius;
         let (new_radius, accepted) = update_trust_radius(rho, trust_radius, delta_max);
         trust_radius = new_radius;
 
+        if accepted || clamped {
+            unclamped_stalls = 0;
+        } else {
+            unclamped_stalls += 1;
+        }
+
         if !accepted {
+            gn_log('R');
             // Trace: rejected step — use radius_before so the column records
             // the radius that was active when the step was attempted, consistent
             // with accepted-step rows (which also log the post-accept radius).
@@ -367,7 +613,8 @@ pub fn run_foce_gn(
                 if verbose {
                     eprintln!("  GN iter {:>3}: trust radius collapsed, stopping", iter);
                 }
-                warnings.push("Gauss-Newton: trust radius collapsed".to_string());
+                warnings.push(GN_COLLAPSE_WARNING.to_string());
+                exited_early = true;
                 break;
             }
             if verbose {
@@ -384,6 +631,8 @@ pub fn run_foce_gn(
         let rel_change = ofv_change / ofv.abs().max(1.0);
 
         x = x_try;
+        gn_log('A');
+        rows_at_x = None;
         let prev_ofv_clean = ofv_clean;
         ofv = ofv_try;
         ofv_clean = ofv_try_clean;
@@ -435,25 +684,42 @@ pub fn run_foce_gn(
             );
         }
 
-        // Check convergence
-        if rel_change < 1e-6 && iter > 3 {
+        // Check convergence. A small change on a boundary step at a collapsed radius is
+        // not convergence (#2738): the loop continues to the collapse or the budget.
+        if gn_small_change_converged(rel_change, iter, radius_before) {
             converged = true;
             if verbose {
                 eprintln!("  Converged: relative OFV change = {:.2e}", rel_change);
             }
+            exited_early = true;
             break;
+        }
+        small_change_at_collapse = rel_change < 1e-6 && iter > 3;
+        if verbose && small_change_at_collapse {
+            eprintln!(
+                "  GN iter {:>3}: small OFV change at a collapsed trust radius \
+                 ({:.2e}), not taken as convergence",
+                iter, radius_before
+            );
         }
     }
 
+    let gn_budget_spent = gn_loop_budget_spent(maxiter, exited_early);
+    // #1049: one non-convergence message per stop. A collapse or a cancel already pushed
+    // its own reason; "max iterations" is true only when the budget ran out.
+    if gn_budget_spent && !converged {
+        warnings.push(GN_BUDGET_WARNING.to_string());
+    }
     if !converged {
-        warnings.push("Gauss-Newton: max iterations reached without convergence".to_string());
         // #1006: at n_eta = 0 an unconverged pure-GN run is the state that
         // predicts a badly wrong answer — there is no inner EBE loop to absorb
         // a poor start, so the BHHH step can collapse orders of magnitude above
         // the optimum (8940 OFV units off on the `one_cpt_iv_pooled` anchor).
-        // `gn_hybrid` is exempt: its FOCEI polish re-optimises from here and
-        // recovers the optimum. A hand-written `method = [gn, focei]` chain
-        // earns the same exemption, but this function cannot see it — `api::fit`
+        // `gn_hybrid` is exempt: at `maxiter ≥ 1` its FOCEI polish re-optimises
+        // from here and recovers the optimum. At `maxiter = 0` there is no polish
+        // (#3261) and the run is an evaluation, unconverged by request, so the
+        // exemption still holds; pure `gn` warns there (not measured). A
+        // hand-written `method = [gn, focei]` chain earns the same exemption, but this function cannot see it — `api::fit`
         // blanks `stage_opts.methods` per stage — so that case is suppressed by
         // name in `fit_inner` via [`GN_ZERO_ETA_NONCONVERGENCE_WARNING`].
         // `ferx check` flags the same combination up front as
@@ -462,20 +728,22 @@ pub fn run_foce_gn(
             warnings.push(GN_ZERO_ETA_NONCONVERGENCE_WARNING.to_string());
         }
     }
+    // #2438: with fewer subjects than free parameters the BHHH is singular, the likely reason
+    // the loop stalled.
+    let n_free = fixed_mask.iter().filter(|&&f| !f).count();
+    warnings.extend(gn_rank_deficient_warning(
+        converged,
+        maxiter > 0 && !cancelled,
+        priors.is_active() || nn_reg.is_active(),
+        n_subj,
+        n_free,
+        options.method,
+    ));
 
     // Recompute gradient at the final accepted x so the stored value is always
     // at the converged point (mid-loop capture would be off by one step).
-    let (grad_final, _) = build_gn_system(
-        &x,
-        init_params,
-        model,
-        population,
-        &eta_hats,
-        &h_matrices,
-        &kappas,
-        &bounds,
-        options,
-    );
+    let (grad_final, _) =
+        build_gn_system(&x, init_params, model, population, &eta_hats, &kappas, &bounds, options);
     let gn_params = unpack_params(&x, init_params);
     // `final_gradient` is the gradient of the objective GN minimised, i.e.
     // penalized under covariate-NN regularization (see `FitResult::final_gradient`).
@@ -494,14 +762,14 @@ pub fn run_foce_gn(
     // Penalized: this is what the FOCEI polish below is ranked against.
     let gn_ofv = ofv;
     let gn_ofv_clean = ofv_clean;
-    let do_polish = matches!(options.method, EstimationMethod::FoceGnHybrid);
+    // At `outer_maxiter = 0` the hybrid is an evaluation, exactly like pure GN: the
+    // polish must not search (#3261).
+    let do_polish = matches!(options.method, EstimationMethod::FoceGnHybrid)
+        && crate::estimation::outer_optimizer::runs_outer_optimizer(options);
 
     // ---- Optional hybrid: polish with FOCEI from GN result ----
     if do_polish && verbose {
-        eprintln!(
-            "GN phase done (OFV={:.4}). Polishing with FOCEI...",
-            gn_ofv_clean
-        );
+        eprintln!("GN phase done (OFV={:.4}). Polishing with FOCEI...", gn_ofv_clean);
     }
 
     if !do_polish {
@@ -536,10 +804,18 @@ pub fn run_foce_gn(
             warnings: cov_warnings,
             sir_fallback_proposal,
             method: covariance_method,
+            newton_decrement,
+            non_stationary_optimum,
         } = out;
         warnings.extend(cov_warnings);
+        // #2785: the GN stop rule is a small step, which a stall satisfies too.
+        crate::estimation::covariance::demote_non_stationary_optimum(
+            non_stationary_optimum,
+            &mut converged,
+            &mut warnings,
+        );
 
-        // #1303: `converged` here is the LM loop's own stop rule (a small
+        // #1303: `converged` here is the GN loop's own stop rule (a small
         // parameter/objective step), which a run whose objective went `NaN`
         // partway can still satisfy. Gate it on the objective this result
         // publishes.
@@ -556,7 +832,6 @@ pub fn run_foce_gn(
 
         let (final_gradient, final_gradient_source) = final_gradient.unzip();
         return OuterResult {
-            params: gn_params,
             ofv: gn_ofv_clean,
             converged,
             n_iterations: maxiter,
@@ -567,30 +842,17 @@ pub fn run_foce_gn(
             covariance_method,
             covariance_wall_time_secs,
             warnings,
-            saem_mu_ref_m_step_evals_saved: None,
-            saem_n_subjects_hmc: None,
-            saem_mh_accept_tail: None,
-            ebe_convergence_warnings: 0,
-            max_unconverged_subjects: 0,
-            total_ebe_fallbacks: 0,
-            total_ebe_nm_polished: 0,
             final_gradient,
             final_gradient_source,
             sir_fallback_proposal,
-            impmap_trace: None,
-            bayes: None,
-            cond_dist: None,
             // Exact packed vector this cov step used (`compute_covariance(&x, …)`).
             // Pure GN optimizes in packed Cholesky space, so `x`'s omega block is
             // the exact factor `L`; reused by `run_covariance` for a bit-for-bit
             // covariance instead of re-decomposing `omega` (#816 follow-up).
             packed_estimate: Some(x.clone()),
-            left_init: None,
-            stationary_start: false,
-            mixture_posteriors: None,
-            vi: None,
-            start_eval: None,
-            mcem_lowest_objective: None,
+            newton_decrement,
+            eval_budget_spent: gn_budget_spent,
+            ..OuterResult::from_params(gn_params)
         };
     }
 
@@ -627,28 +889,21 @@ pub fn run_foce_gn(
     // optimum's clean OFV is ≥ the unregularized GN optimum's by construction).
     let polish_penalized = polish_result.ofv
         + nn_reg.penalty_value(&polish_result.params.theta)
-        + priors.penalty(&crate::estimation::parameterization::pack_params(
-            &polish_result.params,
-        ));
+        + priors.penalty(&crate::estimation::parameterization::pack_params(&polish_result.params));
     let polish_accepted = polish_penalized < gn_ofv;
     // Moved out first: the arms below take the rest of `polish_result` apart.
     // A kept GN result gets pure GN's EBE check (#2097): the polish's own final
     // re-solve checked the polish's estimates, not these.
-    absorb_polish_warnings(
-        &mut warnings,
-        polish_result.warnings,
-        polish_accepted,
-        || {
-            gn_ebe_check(
-                model,
-                population,
-                &gn_params,
-                (&eta_hats, &h_matrices, &kappas, gn_ofv_clean),
-                options,
-                &mut converged,
-            )
-        },
-    );
+    absorb_polish_warnings(&mut warnings, polish_result.warnings, polish_accepted, || {
+        gn_ebe_check(
+            model,
+            population,
+            &gn_params,
+            (&eta_hats, &h_matrices, &kappas, gn_ofv_clean),
+            options,
+            &mut converged,
+        )
+    });
     if polish_accepted {
         if verbose {
             eprintln!(
@@ -680,9 +935,7 @@ pub fn run_foce_gn(
         // `zip` also enforces the pairing: a polish that somehow carried a
         // gradient without a source (or the reverse) yields `None` rather than a
         // half-populated pair.
-        final_gradient = polish_result
-            .final_gradient
-            .zip(polish_result.final_gradient_source);
+        final_gradient = polish_result.final_gradient.zip(polish_result.final_gradient_source);
     } else {
         if verbose {
             eprintln!("  FOCEI polish did not improve (GN result kept)");
@@ -719,8 +972,16 @@ pub fn run_foce_gn(
         warnings: cov_warnings,
         sir_fallback_proposal,
         method: covariance_method,
+        newton_decrement,
+        non_stationary_optimum,
     } = out;
     warnings.extend(cov_warnings);
+    // #2785: whichever half supplied the estimate, it is not a stationary point.
+    crate::estimation::covariance::demote_non_stationary_optimum(
+        non_stationary_optimum,
+        &mut converged,
+        &mut warnings,
+    );
 
     // #1303 — the hybrid's verdict is `polish_result.converged || converged`, an
     // OR that can keep a `true` from whichever half did *not* supply `final_ofv`.
@@ -737,7 +998,6 @@ pub fn run_foce_gn(
 
     let (final_gradient, final_gradient_source) = final_gradient.unzip();
     OuterResult {
-        params: final_params,
         ofv: final_ofv,
         converged,
         n_iterations: maxiter,
@@ -748,28 +1008,17 @@ pub fn run_foce_gn(
         covariance_method,
         covariance_wall_time_secs,
         warnings,
-        saem_mu_ref_m_step_evals_saved: None,
-        saem_n_subjects_hmc: None,
-        saem_mh_accept_tail: None,
-        ebe_convergence_warnings: 0,
-        max_unconverged_subjects: 0,
-        total_ebe_fallbacks: 0,
-        total_ebe_nm_polished: 0,
         final_gradient,
         final_gradient_source,
         sir_fallback_proposal,
-        impmap_trace: None,
-        bayes: None,
-        cond_dist: None,
         // Exact packed vector this stage's covariance step used (see above);
         // reused by `run_covariance` for a bit-for-bit covariance (#816 follow-up).
         packed_estimate: Some(final_packed),
-        left_init: None,
-        stationary_start: false,
-        mixture_posteriors: None,
-        vi: None,
-        start_eval: None,
-        mcem_lowest_objective: None,
+        newton_decrement,
+        // `eval_budget_spent` stays false: the hybrid's estimate is the FOCEI polish's or the GN
+        // phase's; the polish runs its own fixed 100-evaluation budget, not the user's `maxiter`,
+        // so neither half's budget is the fit's to report (#2799).
+        ..OuterResult::from_params(final_params)
     }
 }
 
@@ -785,14 +1034,16 @@ pub fn run_foce_gn(
 /// runs instead (`kept_gn_check`, [`gn_ebe_check`] in production, #2097) — only then,
 /// since it costs a cold inner pass.
 ///
-/// A separate function because the rejected side cannot be pinned through
-/// `run_foce_gn`: the polish starts at the GN endpoint and keeps its best point,
-/// so it is rejected only on an exact tie, and no fixture ties on every
-/// platform — the one tried did on macOS and lost by 3.5e-4 OFV on Linux CI.
+/// A polish is rejected whenever its penalized objective is not below the GN result:
+/// on an exact tie, or when the EBE guard rejects every evaluation it makes (an
+/// `inner_maxiter` too small to converge cold at the GN endpoint), so that it reports
+/// its start re-scored by a cold re-solve, which can land above the GN result
+/// (`gn_hybrid_discards_a_polish_that_scores_above_the_gn_result` in
+/// `tests/gn_convergence.rs`, #2519). A separate function because the in-crate
+/// fixture reaches only the accepted side through `run_foce_gn`, so the unit tests
+/// pin the rejected side here.
 fn absorb_polish_warnings(
-    warnings: &mut Vec<String>,
-    polish: Vec<String>,
-    accepted: bool,
+    warnings: &mut Vec<String>, polish: Vec<String>, accepted: bool,
     kept_gn_check: impl FnOnce() -> Vec<String>,
 ) {
     if accepted {
@@ -808,12 +1059,9 @@ fn absorb_polish_warnings(
 /// re-solves cold beside them, diagnostic only — GN keeps reporting its own EBEs and OFV
 /// — and returns the warnings, demoting `converged` when the cold solve beats them.
 fn gn_ebe_check(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
     (etas, h_mats, kappas, ofv): (&[DVector<f64>], &[DMatrix<f64>], &[Vec<DVector<f64>>], f64),
-    options: &FitOptions,
-    converged: &mut bool,
+    options: &FitOptions, converged: &mut bool,
 ) -> Vec<String> {
     let (_, warnings) = crate::estimation::outer_optimizer::final_ebe_check(
         model,
@@ -837,6 +1085,18 @@ fn gn_trace_method_phase(method: EstimationMethod) -> (&'static str, &'static st
     }
 }
 
+/// TR ratio ρ: actual OFV decrease over the quadratic model's predicted decrease.
+///
+/// A non-finite trial OFV, or a clamped step the model no longer predicts to descend
+/// (`pred_taken ≤ 0`, or NaN), gives −1, so `update_trust_radius` rejects it.
+fn tr_ratio(ofv: f64, ofv_try: f64, pred_taken: f64) -> f64 {
+    if ofv_try.is_finite() && pred_taken > 0.0 {
+        (ofv - ofv_try) / pred_taken
+    } else {
+        -1.0
+    }
+}
+
 /// Update the trust radius based on the TR ratio ρ = actual / predicted reduction.
 ///
 /// Returns `(new_radius, accepted)`:
@@ -851,6 +1111,106 @@ fn update_trust_radius(rho: f64, current: f64, delta_max: f64) -> (f64, bool) {
     } else {
         (current, true)
     }
+}
+
+/// Take coordinate `i` out of the trust-region subproblem: zero its gradient entry and
+/// its BHHH row and column, and set the diagonal to 1, so the solve returns
+/// `delta[i] = 0` exactly. Used for FIX coordinates and for bound-active ones
+/// ([`bound_active_outward`]).
+fn hold_coordinate(grad: &mut DVector<f64>, h: &mut DMatrix<f64>, i: usize) {
+    let n = grad.len();
+    grad[i] = 0.0;
+    for j in 0..n {
+        h[(i, j)] = 0.0;
+        h[(j, i)] = 0.0;
+    }
+    h[(i, i)] = 1.0;
+}
+
+/// Coordinates sitting on a packed bound whose descent direction `−grad` points out of
+/// the box (#2777). The step clamps them back to the bound, so the coordinate never
+/// moves; left in the subproblem it still bends the rest of the step toward it and
+/// claims part of the predicted reduction. Holding them like FIX coordinates for the
+/// iteration is the projected (active-set) trust region. A coordinate on a bound
+/// whose gradient points back inside stays free.
+fn bound_active_outward(x: &[f64], grad: &DVector<f64>, bounds: &PackedBounds) -> Vec<bool> {
+    (0..x.len())
+        .map(|i| {
+            (x[i] >= bounds.upper[i] && grad[i] < 0.0) || (x[i] <= bounds.lower[i] && grad[i] > 0.0)
+        })
+        .collect()
+}
+
+/// Reduction the quadratic model `m(s) = gᵀs + ½ sᵀHs` predicts for the step `s`:
+/// `−gᵀs − ½ sᵀHs`.
+fn model_reduction(g: &DVector<f64>, h: &DMatrix<f64>, s: &DVector<f64>) -> f64 {
+    -g.dot(s) - 0.5 * s.dot(&(h * s))
+}
+
+/// [`model_reduction`] for the step actually taken from `x` to the clamped `x_try`,
+/// in the scaled space the model was built in (#2777). A coordinate the clamp held still
+/// contributes nothing, where the unclamped step would credit it its full share.
+fn taken_step_reduction(
+    g_s: &DVector<f64>, h_s: &DMatrix<f64>, x: &[f64], x_try: &[f64], scale: &[f64],
+) -> f64 {
+    let taken_s =
+        DVector::from_iterator(x.len(), (0..x.len()).map(|i| (x_try[i] - x[i]) / scale[i]));
+    model_reduction(g_s, h_s, &taken_s)
+}
+
+/// Consecutive rejected, unclamped steps after which GN looks for one subject whose
+/// EBE-response term `tᵢ` sets the step direction ([`dominant_ebe_response_subject`]).
+/// Three rejections shrink the radius 64×: a step direction that is right at the point
+/// but wrong over every usable radius (#2777) already shows by then, while an ordinary
+/// overshoot is usually fixed by one or two shrinks.
+const GN_DOMINANT_SUBJECT_STALLS: usize = 3;
+
+/// How many times the next-largest subject's `‖tᵢ‖` the largest must be to count as
+/// dominant. #2777's private ODE IOV model measured 4919 against 1.0.
+const GN_DOMINANT_SUBJECT_RATIO: f64 = 10.0;
+
+/// The subject whose EBE-response term `tᵢ` alone sets GN's step direction, if any (#2777).
+///
+/// A subject whose EBE mode sits near a fold has a correct `tᵢ = dᵢ − gᵢ` at the point,
+/// but the slope changes over a distance far smaller than any step GN can take, so a
+/// direction it dominates is wrong at every radius and the trust region collapses. A
+/// subject qualifies when, in the scaled space the step is solved in (`scale`), its
+/// `‖tᵢ‖∞` is at least [`GN_DOMINANT_SUBJECT_RATIO`] times every other subject's, and on
+/// some coordinate its contribution `2·tᵢ[k]` outweighs the rest of the gradient
+/// `grad[k] − 2·tᵢ[k]`. With fewer than two subjects there is nothing to compare against.
+/// Both tests read only the coordinates `free` marks: a FIX coordinate, or one held on
+/// its bound, never entered the steps that were rejected.
+fn dominant_ebe_response_subject(
+    per_subj_t: &[Vec<f64>], grad: &DVector<f64>, scale: &[f64], free: &[bool],
+) -> Option<usize> {
+    if per_subj_t.len() < 2 {
+        return None;
+    }
+    let norms: Vec<f64> = per_subj_t
+        .iter()
+        .map(|t| {
+            t.iter()
+                .zip(scale)
+                .zip(free)
+                .filter(|(_, &f)| f)
+                .map(|((tk, sk), _)| (tk * sk).abs())
+                .fold(0.0, f64::max)
+        })
+        .collect();
+    if norms.iter().any(|m| !m.is_finite()) {
+        return None;
+    }
+    let (s, &top) = norms.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
+    let runner_up =
+        norms.iter().enumerate().filter(|&(i, _)| i != s).map(|(_, &m)| m).fold(0.0, f64::max);
+    if top <= 0.0 || top < GN_DOMINANT_SUBJECT_RATIO * runner_up {
+        return None;
+    }
+    let sets_direction = per_subj_t[s]
+        .iter()
+        .enumerate()
+        .any(|(k, &tk)| free[k] && (2.0 * tk).abs() > (grad[k] - 2.0 * tk).abs());
+    sets_direction.then_some(s)
 }
 
 // ── Analytical gradient helpers ──────────────────────────────────────────────
@@ -876,7 +1236,8 @@ fn update_trust_radius(rho: f64, current: f64, delta_max: f64) -> (f64, bool) {
 //   dL = 0.5 * sum_j (d r_j) * ((R^{-1})_jj - A_j^2)
 //
 // Theta x[k] (log-packed or identity):
-//   d(ipreds) from forward FD of compute_predictions_with_tv
+//   d(ipreds) contracted exactly (`fixed_eta_theta_contractions`, one recording + one reverse
+//   sweep); a per-theta difference only where the recorders decline or `gradient = fd`
 //   d(f0) = d(ipreds),  d(r) via chain rule through residual variance
 //   dv = -d(f0)
 //   dL = -A^T d(f0)  +  0.5 * (sum_j d(r_j) * ((R^{-1})_jj - A_j^2))
@@ -927,12 +1288,15 @@ thread_local! {
     static THETA_FD_FORCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether the per-θ difference quotient is forced (tests only; always `false` otherwise).
-fn theta_fd_forced() -> bool {
+/// Whether the per-θ difference quotient is forced: by the user's `gradient = fd` (model,
+/// `FitOptions` or the fit-scoped flag, the same predicate the FOCE family and the reported
+/// `gradient_method_outer` read), or by the test switch.
+fn theta_fd_forced(model: &CompiledModel) -> bool {
     #[cfg(test)]
-    return THETA_FD_FORCE.with(|c| c.get());
-    #[cfg(not(test))]
-    false
+    if THETA_FD_FORCE.with(|c| c.get()) {
+        return true;
+    }
+    crate::types::GradientMethod::forced_fd(model)
 }
 
 /// Analytical per-subject FOCE NLL gradient for non-IOV, non-ODE, non-M3 models.
@@ -940,19 +1304,13 @@ fn theta_fd_forced() -> bool {
 /// Returns `None` if the Cholesky of R_tilde fails (degenerate parameters) so
 /// the caller can fall back to central FD.
 ///
-/// The gradient is exact for omega and sigma packed parameters. For theta packed
-/// parameters, uses forward FD of `compute_predictions_with_tv` only (cheap —
-/// no matrix work per perturbation).
+/// The gradient is exact in every packed parameter: ω and σ in closed form, θ through the
+/// exact fixed-η contractions (`fixed_eta_theta_contractions`). The per-θ difference of
+/// `compute_predictions_with_tv` runs only where the recorders decline or `gradient = fd`.
 #[allow(clippy::too_many_arguments)]
 fn subject_nll_pop_grad_analytical(
-    x: &[f64],
-    template: &ModelParameters,
-    model: &CompiledModel,
-    population: &Population,
-    subj_idx: usize,
-    eta_hat: &DVector<f64>,
-    h_matrix: &DMatrix<f64>,
-    bounds: &PackedBounds,
+    x: &[f64], template: &ModelParameters, model: &CompiledModel, population: &Population,
+    subj_idx: usize, eta_hat: &DVector<f64>, h_matrix: &DMatrix<f64>, bounds: &PackedBounds,
     options: &FitOptions,
 ) -> Option<(f64, Vec<f64>)> {
     use crate::pk;
@@ -993,17 +1351,13 @@ fn subject_nll_pop_grad_analytical(
     let ipreds = pk::compute_predictions_with_tv(model, subject, &params.theta, eta_hat.as_slice());
 
     let h_eta = h_matrix * eta_hat;
-    let f0: Vec<f64> = ipreds
-        .iter()
-        .enumerate()
-        .map(|(j, &ip)| ip - h_eta[j])
-        .collect();
+    let f0: Vec<f64> = ipreds.iter().enumerate().map(|(j, &ip)| ip - h_eta[j]).collect();
 
     // FOCE (no interaction): evaluate R at the population prediction f(η=0),
     // matching `foce_subject_nll_standard`. f0 = f(η̂) − H·η̂ can cross zero on
     // a nonlinear model and make R̃ ill-conditioned; f(η=0) is always sensible.
     // Additive error is f-independent → keep f0 (bit-identical, no extra eval).
-    let use_pop_var = model.error_spec.has_f_dependent_variance();
+    let use_pop_var = model.has_f_dependent_variance();
     let zeros_eta = vec![0.0_f64; n_eta];
     let pop_preds: Vec<f64> = if use_pop_var {
         pk::compute_predictions_with_tv(model, subject, &params.theta, &zeros_eta)
@@ -1032,11 +1386,7 @@ fn subject_nll_pop_grad_analytical(
 
     let v: DVector<f64> = DVector::from_iterator(
         n_obs,
-        subject
-            .observations
-            .iter()
-            .zip(f0.iter())
-            .map(|(&y, &f)| y - f),
+        subject.observations.iter().zip(f0.iter()).map(|(&y, &f)| y - f),
     );
     let solved_a = chol.solve(&v);
     let nll = 0.5 * (v.dot(&solved_a) + chol_log_det(&chol_l));
@@ -1045,9 +1395,8 @@ fn subject_nll_pop_grad_analytical(
     let rinv_diag = r_inv_diag(&chol_l);
 
     // Pre-compute C^{-1} H columns for omega gradient: each w_i = C^{-1} h_i
-    let h_cols_solved: Vec<Vec<f64>> = (0..n_eta)
-        .map(|i| fwd_solve(&chol_l, h_matrix.column(i).as_slice()))
-        .collect();
+    let h_cols_solved: Vec<Vec<f64>> =
+        (0..n_eta).map(|i| fwd_solve(&chol_l, h_matrix.column(i).as_slice())).collect();
 
     // For block omega: get the Cholesky factor of omega (L_omega)
     let l_omega = &params.omega.chol; // nalgebra DMatrix, lower triangular
@@ -1070,9 +1419,7 @@ fn subject_nll_pop_grad_analytical(
                     &m[j],
                 ),
                 None => {
-                    model
-                        .error_spec
-                        .dvar_df(obs_keys[j], r_pred_point[j], &params.sigma.values)
+                    model.error_spec.dvar_df(obs_keys[j], r_pred_point[j], &params.sigma.values)
                 }
             };
             0.5 * dvdf * (rinv_diag[j] - solved_a[j] * solved_a[j])
@@ -1080,22 +1427,18 @@ fn subject_nll_pop_grad_analytical(
         .collect();
     let exact = {
         use crate::sens::ode_provider::adjoint::fixed_eta_theta_contractions as contract;
-        let mean: Vec<f64> = (0..n_obs)
-            .map(|j| -solved_a[j] + if use_pop_var { 0.0 } else { c_var[j] })
-            .collect();
-        let at_mode = contract(model, subject, &params.theta, eta_hat.as_slice(), |_| {
-            Some(vec![mean])
-        });
+        let mean: Vec<f64> =
+            (0..n_obs).map(|j| -solved_a[j] + if use_pop_var { 0.0 } else { c_var[j] }).collect();
+        let at_mode =
+            contract(model, subject, &params.theta, eta_hat.as_slice(), |_| Some(vec![mean]));
         let at_pop = if use_pop_var {
-            contract(model, subject, &params.theta, &zeros_eta, |_| {
-                Some(vec![c_var.clone()])
-            })
+            contract(model, subject, &params.theta, &zeros_eta, |_| Some(vec![c_var.clone()]))
         } else {
             Some(vec![vec![0.0; n_theta]])
         };
         at_mode.zip(at_pop)
     };
-    if let Some((at_mode, at_pop)) = exact.filter(|_| !theta_fd_forced()) {
+    if let Some((at_mode, at_pop)) = exact.filter(|_| !theta_fd_forced(model)) {
         for k in 0..n_theta {
             if fixed_mask[k] {
                 continue;
@@ -1113,7 +1456,7 @@ fn subject_nll_pop_grad_analytical(
 
             // d(ipreds)/dx_k: FD perturb theta and re-evaluate predictions.
             let d_ipreds: Vec<f64> = {
-                let h = fd_step(eps, x[k], fd_step_floor(template, &model.default_params, k));
+                let h = fd_step(eps, x[k], fd_step_floor(template, model, k));
                 let xk_plus = (x[k] + h).min(bounds.upper[k]);
                 let actual_h = xk_plus - x[k];
                 if actual_h.abs() < 1e-16 {
@@ -1140,7 +1483,7 @@ fn subject_nll_pop_grad_analytical(
             // is always FD. Cheap (one extra prediction eval per free θ) and only on
             // the f-dependent path. For additive error `dr_j == 0`, so it is unused.
             let d_pop_preds: Vec<f64> = if use_pop_var {
-                let h = fd_step(eps, x[k], fd_step_floor(template, &model.default_params, k));
+                let h = fd_step(eps, x[k], fd_step_floor(template, model, k));
                 let xk_plus = (x[k] + h).min(bounds.upper[k]);
                 let actual_h = xk_plus - x[k];
                 if actual_h.abs() < 1e-16 {
@@ -1182,20 +1525,15 @@ fn subject_nll_pop_grad_analytical(
                             &params.sigma.values,
                             &m[j],
                         ),
-                        None => model
-                            .error_spec
-                            .dvar_df(obs_keys[j], pred_j, &params.sigma.values),
+                        None => model.error_spec.dvar_df(obs_keys[j], pred_j, &params.sigma.values),
                     };
                     dvdf * dp_j
                 })
                 .collect();
 
             // dL = -A^T d(f0) + 0.5 * sum_j dr_j * ((R^{-1})_jj - A_j^2)
-            let data_term: f64 = solved_a
-                .iter()
-                .zip(d_ipreds.iter())
-                .map(|(&a_j, &df_j)| -a_j * df_j)
-                .sum();
+            let data_term: f64 =
+                solved_a.iter().zip(d_ipreds.iter()).map(|(&a_j, &df_j)| -a_j * df_j).sum();
             let r_term: f64 = dr
                 .iter()
                 .zip(rinv_diag.iter().zip(solved_a.iter()))
@@ -1230,12 +1568,8 @@ fn subject_nll_pop_grad_analytical(
             // L[:,i] has sub-diagonal entries and we must use the full uᵢ.
             let l_ii = l_omega[(row, row)];
             let c_inv_w = &h_cols_solved[row]; // C⁻¹ hᵢ
-            let w_dot_a: f64 = h_matrix
-                .column(row)
-                .iter()
-                .zip(solved_a.iter())
-                .map(|(h, a)| h * a)
-                .sum();
+            let w_dot_a: f64 =
+                h_matrix.column(row).iter().zip(solved_a.iter()).map(|(h, a)| h * a).sum();
             if template.omega.diagonal {
                 // Fast path: uᵢ = L[i,i]·hᵢ, so C⁻¹uᵢ = L[i,i]·(C⁻¹hᵢ).
                 let w_sq: f64 = c_inv_w.iter().map(|&x| x * x).sum();
@@ -1246,9 +1580,7 @@ fn subject_nll_pop_grad_analytical(
                 let l_col: Vec<f64> = (0..n_eta).map(|r| l_omega[(r, row)]).collect();
                 let u: Vec<f64> = (0..n_obs)
                     .map(|obs_j| {
-                        (0..n_eta)
-                            .map(|eta_i| h_matrix[(obs_j, eta_i)] * l_col[eta_i])
-                            .sum::<f64>()
+                        (0..n_eta).map(|eta_i| h_matrix[(obs_j, eta_i)] * l_col[eta_i]).sum::<f64>()
                     })
                     .collect();
                 let c_inv_u = fwd_solve(&chol_l, &u);
@@ -1264,20 +1596,14 @@ fn subject_nll_pop_grad_analytical(
             let l_col: Vec<f64> = (0..n_eta).map(|r| l_omega[(r, col)]).collect();
             let u: Vec<f64> = (0..n_obs)
                 .map(|obs_j| {
-                    (0..n_eta)
-                        .map(|eta_i| h_matrix[(obs_j, eta_i)] * l_col[eta_i])
-                        .sum::<f64>()
+                    (0..n_eta).map(|eta_i| h_matrix[(obs_j, eta_i)] * l_col[eta_i]).sum::<f64>()
                 })
                 .collect();
             let c_inv_u = fwd_solve(&chol_l, &u);
             let c_inv_w = &h_cols_solved[row];
             let u_dot_a: f64 = u.iter().zip(solved_a.iter()).map(|(ui, ai)| ui * ai).sum();
-            let w_dot_a: f64 = h_matrix
-                .column(row)
-                .iter()
-                .zip(solved_a.iter())
-                .map(|(h, a)| h * a)
-                .sum();
+            let w_dot_a: f64 =
+                h_matrix.column(row).iter().zip(solved_a.iter()).map(|(h, a)| h * a).sum();
             let trace_term: f64 = c_inv_w.iter().zip(c_inv_u.iter()).map(|(w, u)| w * u).sum();
             grad[k] = trace_term - w_dot_a * u_dot_a;
         }
@@ -1305,9 +1631,7 @@ fn subject_nll_pop_grad_analytical(
                     &params.sigma.values,
                     &m[j],
                 ),
-                None => model
-                    .error_spec
-                    .dvar_dlogsigma(obs_keys[j], ks, f_j, &params.sigma.values),
+                None => model.error_spec.dvar_dlogsigma(obs_keys[j], ks, f_j, &params.sigma.values),
             })
             .collect();
         let g: f64 = dr_k
@@ -1338,8 +1662,9 @@ fn subject_nll_pop_grad_analytical(
 /// Like the SB path, η̂ and H (= a) are held fixed under all parameter
 /// perturbations — the "fixed-EBE" gradient. The chain rule then closes
 /// cheaply on small (n_eta × n_eta) Hessian matrices:
-///   - **θ_k**: 1 forward-FD call on `compute_predictions_with_tv` per θ_k,
-///     then `0.5·Σⱼ (αⱼ + βⱼ·qⱼ) · ∂fⱼ/∂θ_k` where
+///   - **θ_k**: `0.5·Σⱼ (αⱼ + βⱼ·qⱼ) · ∂fⱼ/∂θ_k`, the contraction taken exactly by one
+///     recording and one reverse sweep (`fixed_eta_theta_contractions`; a per-θ central
+///     difference only where the recorders decline or `gradient = fd`), where
 ///     αⱼ = −2·errⱼ/Rⱼ + dⱼ·(Rⱼ − errⱼ²)/Rⱼ²    (data_ll piece)
 ///     βⱼ = −dⱼ/Rⱼ² + dⱼ·d2ⱼ/Rⱼ² − dⱼ³/Rⱼ³     (log|H̃| piece via chain on R, c̃)
 ///     qⱼ = aⱼ'·H̃⁻¹·aⱼ                          (pre-computed once)
@@ -1354,8 +1679,8 @@ fn subject_nll_pop_grad_analytical(
 ///   - **σ_s**: closed form using ∂R/∂log σ_s and ∂d/∂log σ_s on the same
 ///     scalar `qⱼ` reservoir.
 ///
-/// **Cost** is the same order as the SB analytical path: one prediction call
-/// per non-fixed θ, then a single per-obs sweep for the inner accumulators.
+/// **Cost** is the same order as the SB analytical path: one recorded contraction for θ,
+/// then a single per-obs sweep for the inner accumulators.
 /// The n_eta × n_eta matrix ops (Cholesky, inverse, G product) are
 /// constant-cost on n_eta ≲ 10 — far cheaper than the n_obs × n_obs Cholesky
 /// the SB path uses.
@@ -1363,65 +1688,10 @@ fn subject_nll_pop_grad_analytical(
 /// Returns `None` (caller falls back to central FD) when `H̃` is not PD.
 #[allow(clippy::too_many_arguments)]
 fn subject_nll_pop_grad_analytical_laplace(
-    x: &[f64],
-    template: &ModelParameters,
-    model: &CompiledModel,
-    population: &Population,
-    subj_idx: usize,
-    eta_hat: &DVector<f64>,
-    h_matrix: &DMatrix<f64>,
-    bounds: &PackedBounds,
+    x: &[f64], template: &ModelParameters, model: &CompiledModel, population: &Population,
+    subj_idx: usize, eta_hat: &DVector<f64>, h_matrix: &DMatrix<f64>, bounds: &PackedBounds,
     options: &FitOptions,
 ) -> Option<(f64, Vec<f64>)> {
-    subject_nll_pop_grad_analytical_laplace_cached(
-        x, template, model, population, subj_idx, eta_hat, h_matrix, bounds, options,
-    )
-    .map(|(nll, grad, _)| (nll, grad))
-}
-
-/// Per-subject Laplace intermediates the FOCEI θ/Ω/σ gradient already forms,
-/// captured so the outer optimizer's #274 EBE-response correction can reuse
-/// them instead of recomputing the predictions and re-factorising `H̃`. Every field
-/// is evaluated at the same `(η̂, parameter)` point as the gradient that
-/// produced it, so a correction built from the cache is bit-identical to one
-/// that recomputes from scratch. See [`subject_eta_response_correction`].
-pub(crate) struct LaplaceGradCache {
-    /// Per-observation residual variance `Rⱼ`.
-    pub r_diag: Vec<f64>,
-    /// Per-observation `dⱼ = ∂R/∂f`.
-    pub d_vec: Vec<f64>,
-    /// Per-observation `d2ⱼ = ∂²R/∂f²`.
-    pub d2_vec: Vec<f64>,
-    /// `G = a'diag(1/R)a` (the `hrh` accumulator — `H̃` without the `½c̃'c̃` and
-    /// `Ω⁻¹` terms).
-    pub hrh: DMatrix<f64>,
-    /// `H̃⁻¹`.
-    pub htilde_inv: DMatrix<f64>,
-    /// Per-observation `qⱼ = aⱼ'H̃⁻¹aⱼ`.
-    pub q: Vec<f64>,
-    /// Per-packed-parameter GN gradient EBE-response correction:
-    /// `t_i[k] = −½ Σⱼ (q̃ⱼ/Rⱼ) · ∂fⱼ/∂θ_k`
-    /// where `q̃ⱼ = (H̃⁻¹ gη)' aⱼ` and `gη[m] = Σⱼ βⱼ qⱼ a_{j,m}`.
-    /// Only the theta block (indices `0..n_theta`) is filled; omega/sigma stay zero (#1817).
-    /// Used by `build_gn_system` to correct the fixed-η̂ Laplace gradient for the
-    /// `log|H̃|` EBE-response term the envelope theorem drops.
-    pub gn_theta_correction: Vec<f64>,
-}
-
-/// As [`subject_nll_pop_grad_analytical_laplace`], but also returns the
-/// [`LaplaceGradCache`] of reusable per-subject intermediates.
-#[allow(clippy::too_many_arguments)]
-fn subject_nll_pop_grad_analytical_laplace_cached(
-    x: &[f64],
-    template: &ModelParameters,
-    model: &CompiledModel,
-    population: &Population,
-    subj_idx: usize,
-    eta_hat: &DVector<f64>,
-    h_matrix: &DMatrix<f64>,
-    bounds: &PackedBounds,
-    options: &FitOptions,
-) -> Option<(f64, Vec<f64>, LaplaceGradCache)> {
     use crate::pk;
 
     // The Almquist Laplace gradient now supports both `ErrorSpec::Single` and
@@ -1463,9 +1733,7 @@ fn subject_nll_pop_grad_analytical_laplace_cached(
         return None;
     }
 
-    let err: Vec<f64> = (0..n_obs)
-        .map(|j| subject.observations[j] - ipreds[j])
-        .collect();
+    let err: Vec<f64> = (0..n_obs).map(|j| subject.observations[j] - ipreds[j]).collect();
     // #484/#1029: per-observation residual-magnitude multiplier. The caller
     // routes a *θ-dependent* magnitude to the FD fallback (there is no direct
     // `∂V/∂θ` channel in this assembly), so what reaches here is θ-free — a
@@ -1553,37 +1821,7 @@ fn subject_nll_pop_grad_analytical_laplace_cached(
     let log_det_omega = omega.log_det;
     let nll = 0.5 * (data_ll + eta_prior + log_det_omega + log_det_htilde);
 
-    // ── GN gradient EBE-response correction coefficients ─────────────────────
-    // The fixed-η̂ Laplace gradient drops the log|H̃| EBE-response curvature
-    // (envelope theorem zeros the inner NLL but not log|H̃|).  The total gradient
-    // correction for θ_k is t_i[k] = -½ Σⱼ (q̃ⱼ/Rⱼ) · ∂fⱼ/∂θ_k, where:
-    //   gη[m] = Σⱼ βⱼ qⱼ a_{j,m}   (∂log|H̃|/∂η, a-fixed)
-    //   w     = H̃⁻¹ gη              (IFT: dη̂/dθ_k = -H̃⁻¹ · Σⱼ (aⱼ/Rⱼ) ∂fⱼ/∂θ_k)
-    //   q̃ⱼ   = w' · aⱼ             (per-obs scalar)
-    // Accumulated in the theta FD loop below into `gn_theta_correction`.
-    // Identically zero for additive error (βⱼ = 0 when d = 0).
-    let mut g_eta_gn = DVector::zeros(n_eta);
-    for j in 0..n_obs {
-        let aj = h_matrix.row(j);
-        let beta_j = logdet_htilde_beta(d_vec[j], d2_vec[j], 1.0 / r_diag[j]);
-        let coef = beta_j * q[j];
-        for m in 0..n_eta {
-            g_eta_gn[m] += coef * aj[m];
-        }
-    }
-    let w_gn = &htilde_inv * &g_eta_gn;
-    let mut q_tilde = vec![0.0f64; n_obs];
-    for j in 0..n_obs {
-        let aj = h_matrix.row(j);
-        let mut s = 0.0;
-        for m in 0..n_eta {
-            s += w_gn[m] * aj[m];
-        }
-        q_tilde[j] = s;
-    }
-    let mut gn_theta_correction = vec![0.0f64; n];
-
-    // ── Theta gradient (forward FD on predictions; closed-form chain rest) ──
+    // ── Theta gradient (exact contraction of ∂f/∂θ; closed-form chain rest) ──
     // Per-obs scalar coeff combines data_ll and log|H̃| contributions:
     //   per_j = αⱼ + βⱼ·qⱼ
     //   αⱼ   = −2·errⱼ/Rⱼ + dⱼ·(Rⱼ − errⱼ²)/Rⱼ²
@@ -1603,26 +1841,24 @@ fn subject_nll_pop_grad_analytical_laplace_cached(
 
     let mut grad = vec![0.0f64; n];
     // θ enters through the predictions alone (a θ-dependent residual magnitude is routed
-    // away by the caller), so its block is two contractions of `∂f/∂θ` at η̂ — the
-    // objective's and the #274 correction's — taken exactly by one recording and one
-    // reverse sweep (`fixed_eta_theta_contractions`). The per-θ central difference below
-    // remains only where the recorders decline.
-    let corr_w: Vec<f64> = (0..n_obs).map(|j| -(q_tilde[j] / r_diag[j])).collect();
+    // away by the caller), so its block is one contraction of `∂f/∂θ` at η̂ — the
+    // objective's — taken exactly by one recording and one reverse sweep
+    // (`fixed_eta_theta_contractions`). The per-θ central difference below remains only
+    // where the recorders decline.
     let exact = crate::sens::ode_provider::adjoint::fixed_eta_theta_contractions(
         model,
         subject,
         &params.theta,
         eta_hat.as_slice(),
-        |_| Some(vec![theta_per_j.clone(), corr_w]),
+        |_| Some(vec![theta_per_j.clone()]),
     );
-    if let Some(rows) = exact.filter(|_| !theta_fd_forced()) {
+    if let Some(rows) = exact.filter(|_| !theta_fd_forced(model)) {
         for k in 0..n_theta {
             if fixed_mask[k] {
                 continue;
             }
             let pack = theta_packing_jacobian(params.theta[k], template.theta_lower[k]);
             grad[k] = 0.5 * pack * rows[0][k];
-            gn_theta_correction[k] = 0.5 * pack * rows[1][k];
         }
     } else {
         let eps = 1e-5;
@@ -1635,7 +1871,7 @@ fn subject_nll_pop_grad_analytical_laplace_cached(
             // of a second prediction call. Both perturbations are clamped to bounds
             // and the actual span is used as the denominator (degrades gracefully to
             // one-sided at a boundary).
-            let h = fd_step(eps, x[k], fd_step_floor(template, &model.default_params, k));
+            let h = fd_step(eps, x[k], fd_step_floor(template, model, k));
             let xk_plus = (x[k] + h).min(bounds.upper[k]);
             let xk_minus = (x[k] - h).max(bounds.lower[k]);
             let actual_h = xk_plus - xk_minus;
@@ -1678,14 +1914,11 @@ fn subject_nll_pop_grad_analytical_laplace_cached(
                 continue;
             }
             let mut s = 0.0f64;
-            let mut s_corr = 0.0f64;
             for j in 0..n_obs {
                 let df = (num_lhs[j] - num_rhs[j]) / denom;
                 s += theta_per_j[j] * df;
-                s_corr += -(q_tilde[j] / r_diag[j]) * df;
             }
             grad[k] = 0.5 * s;
-            gn_theta_correction[k] = 0.5 * s_corr;
         }
     }
 
@@ -1741,10 +1974,9 @@ fn subject_nll_pop_grad_analytical_laplace_cached(
     //   (combined or proportional), and 0 for additive — the analytical
     //   SB path takes the same `dvar_dlogsigma{,_scaled}` per observation).
     //
-    // Resolve SigmaType through `error_spec` (the same dispatcher every other
-    // variance call uses), not `model.error_model`, so this stays internally
-    // consistent under any future refactor that lets the two diverge.
-    let sigma_types = error_spec.sigma_types(n_sigma);
+    // Resolve the `f`-dependent slot through `error_spec` (the same dispatcher
+    // every other variance call uses), not `model.error_model`, so this stays
+    // internally consistent under any future refactor that lets the two diverge.
     let sigma_start = omega_start + omega_entries.len();
     for ks in 0..n_sigma {
         let k = sigma_start + ks;
@@ -1763,12 +1995,19 @@ fn subject_nll_pop_grad_analytical_laplace_cached(
                 None => error_spec.dvar_dlogsigma(err_keys[j], ks, ipreds[j], sigma_values),
             })
             .collect();
-        // ∂d/∂log σ_s. For proportional and combined, d = 2·σ_prop²·f, so
-        // ∂d/∂log σ_prop = 2·d and ∂d/∂log σ_add = 0. For additive d = 0
-        // identically.
-        let dd_factor = match sigma_types.get(ks).copied() {
-            Some(SigmaType::Proportional) => 2.0,
-            _ => 0.0,
+        // ∂d/∂log σ_s, per row. `d = ∂R/∂f` is carried by the one slot of the row's
+        // endpoint whose loading reads `f`, and is quadratic in that slot's σ: for
+        // proportional and combined, d = 2·σ_prop²·f, so ∂d/∂log σ_prop = 2·d and
+        // ∂d/∂log σ_add = 0; for `LogCombined` (#2729) it is the additive slot,
+        // d = −2·σ_add²·exp(−2f). For additive d = 0 identically. Decided on the
+        // row's own key: under `PerCmt` a σ that reads `f` on one endpoint is
+        // absent from another's rows, whose `d` it must not scale.
+        let dd_factor = |j: usize| {
+            if error_spec.slot_reads_f(err_keys[j], ks, n_sigma) {
+                2.0
+            } else {
+                0.0
+            }
         };
 
         let mut s_acc = 0.0_f64;
@@ -1780,7 +2019,7 @@ fn subject_nll_pop_grad_analytical_laplace_cached(
             let d = d_vec[j];
             let e = err[j];
             let dr = dr_per_obs[j];
-            let dd = d * dd_factor;
+            let dd = d * dd_factor(j);
             // data_ll piece: ∂R·(1/R − err²/R²) = ∂R·(R − err²)/R²
             let data_term = dr * (r - e * e) * inv_r2;
             // log|H̃| piece via chain on R and on c̃:
@@ -1803,23 +2042,13 @@ fn subject_nll_pop_grad_analytical_laplace_cached(
         return None;
     }
 
-    let cache = LaplaceGradCache {
-        r_diag,
-        d_vec,
-        d2_vec,
-        hrh,
-        htilde_inv,
-        q,
-        gn_theta_correction,
-    };
-    Some((nll, grad, cache))
+    Some((nll, grad))
 }
 
 /// Per-observation coefficient of the `qⱼ = aⱼ'H̃⁻¹aⱼ` reservoir in the `log|H̃|`
 /// chain rule along the prediction axis: `βⱼ = −dⱼ/Rⱼ² + dⱼ·d2ⱼ/Rⱼ² − dⱼ³/Rⱼ³`,
-/// where `dⱼ = ∂R/∂f` and `d2ⱼ = ∂²R/∂f²`. Shared by the Laplace θ-gradient
-/// (`∂log|H̃|/∂θ` via `df/dθ`) and the #274 EBE-response correction
-/// (`∂log|H̃|/∂η` via `df/dη = a`), so the formula lives in one place.
+/// where `dⱼ = ∂R/∂f` and `d2ⱼ = ∂²R/∂f²`. Read by the Laplace θ-gradient
+/// (`∂log|H̃|/∂θ` via `df/dθ`).
 #[inline]
 fn logdet_htilde_beta(d: f64, d2: f64, inv_r: f64) -> f64 {
     let inv_r2 = inv_r * inv_r;
@@ -1827,146 +2056,11 @@ fn logdet_htilde_beta(d: f64, d2: f64, inv_r: f64) -> f64 {
     -d * inv_r2 + d * d2 * inv_r2 - d * d * d * inv_r3
 }
 
-/// Leading-order estimate of the per-subject `log|H̃|` EBE-response gradient term
-/// that the fixed-η̂ analytic Laplace gradient drops.
-///
-/// The analytic Laplace gradient computes `∂NLL_i/∂θ` holding η̂ fixed and
-/// invoking the envelope theorem — which zeros only the *inner* objective
-/// (`data_ll + η'Ω⁻¹η`), NOT `log|H̃|`. The true total gradient therefore carries
-/// an extra term:
-/// ```text
-///   dΦ_i/dθ = ∂NLL_i/∂θ + (∂NLL_i/∂η)·(dη̂_i/dθ),   ∂NLL_i/∂η = ½ ∂log|H̃_i|/∂η
-///   t_i[k]  = ½ (∂log|H̃_i|/∂η)' · (dη̂_i/dθ_k)
-/// ```
-/// Adding `t_i` back to the covariance-step gradient (only) makes the central FD
-/// of that gradient recover the full marginal Hessian `∇²(−2logL)` — including the
-/// EBE-response cross-curvature `Δ = d/dθ[½ ∂log|H̃|/∂η · dη̂/dθ]` that the non-IOV
-/// stencil otherwise omits (the term the IOV scalar-OFV-2nd-difference captures).
-///
-/// For a mu-referenced `θ_k ↔ η_{j'}` every factor is already formed by the
-/// Laplace gradient, so this reduces to a few `n_eta × n_eta` products:
-/// ```text
-///   gη_i[m] = Σ_j β_j q_j a_{j,m}        (= ∂log|H̃_i|/∂η_m, a-fixed / Fisher approx)
-///   G_i     = a'diag(1/R)a   (= hrh),    dη̂_i/dθ_k = −H̃_i⁻¹ G_i[:,j']   (IFT, GN)
-///   t_i[k]  = −½ ( G_i · H̃_i⁻¹ · gη_i )_{j'}
-/// ```
-/// Returns `None` on an ill-conditioned point (caller then skips the correction).
-/// Covers the **mu-ref θ block** (`m_k = G[:,j']`). The σ SE is corrected
-/// indirectly through the θ/σ off-diagonals (matrix coupling), so no σ-direct term
-/// is needed. The ω block (closed form `m_k = ∂Ω⁻¹/∂x_k·η̂`) is deferred: its
-/// `z_i·(H̃⁻¹g^η)_i` form lacks the θ block's `G·H̃⁻¹ ≈ I` cancellation, so it is
-/// sensitive to the leading-order `g^η` (dropped `∂²f/∂η²`) and overshoots
-/// large-IIV components — see issue #274.
-///
-/// `cache` carries the per-subject Laplace intermediates (`R`, `d`, `d2`, `G`,
-/// `H̃⁻¹`, `q`) the FOCEI gradient already formed at this point. The outer
-/// optimizer's fixed-EBE gradient passes `Some(..)` so the correction does not
-/// recompute the predictions or re-factorise `H̃`. Pass `None` to have the
-/// correction re-derive them itself (the covariance step's score assembly and
-/// the unit tests).
-///
-/// Also returns `None` wherever [`closed_form_fixed_ebe_grad_ok`] refuses, so the
-/// correction and the score it corrects share one predicate (#1779). The cache is
-/// the Almquist closed form's, which carries none of the terms that gate excludes:
-/// on a joint PK + TTE subject it has no hazard term, on an IOV subject no κ. The
-/// correction is zero today (#338 Part A); once #1817 makes it non-zero, a cache
-/// built past the gate would make it wrong there silently.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn subject_eta_response_correction(
-    cache: Option<&LaplaceGradCache>,
-    x: &[f64],
-    template: &ModelParameters,
-    model: &CompiledModel,
-    population: &Population,
-    subj_idx: usize,
-    eta_hat: &DVector<f64>,
-    h_matrix: &DMatrix<f64>,
-    kappas: &[DVector<f64>],
-    bounds: &PackedBounds,
-    options: &FitOptions,
-) -> Option<Vec<f64>> {
-    // Sibling debug_assert to the Laplace gradient (which forms the `cache` this
-    // reuses): the `log|H̃|` EBE-response term is part of the FOCEI marginal only.
-    // For FOCE (no interaction) it is not a term of the objective and adding it
-    // would corrupt the gradient/covariance. Every production caller already
-    // gates on `options.interaction` (the FOCE paths never build the cache, so
-    // they never reach here); this assert guards direct callers.
-    debug_assert!(
-        options.interaction,
-        "subject_eta_response_correction called with options.interaction=false; \
-         the log|H̃| EBE-response correction is a FOCEI-only term"
-    );
-    if !closed_form_fixed_ebe_grad_ok(model, template, kappas) {
-        return None;
-    }
-    let n = x.len();
-    let n_eta = model.n_eta;
-    let n_obs = population.subjects[subj_idx].observations.len();
-    if n_eta == 0 || n_obs == 0 {
-        return Some(vec![0.0; n]);
-    }
-
-    // Reuse the gradient's per-subject intermediates when the outer gradient
-    // already formed them; otherwise re-derive them by running
-    // the cached Laplace gradient here. Either way the intermediates are the same
-    // `R/d/d2/G/H̃⁻¹/q` the gradient uses, so the correction is unchanged. The
-    // cache is kept live for #1817 (the ω/σ blocks below will reuse it).
-    let owned;
-    let c: &LaplaceGradCache = match cache {
-        Some(c) => c,
-        None => {
-            let (_, _, computed) = subject_nll_pop_grad_analytical_laplace_cached(
-                x, template, model, population, subj_idx, eta_hat, h_matrix, bounds, options,
-            )?;
-            owned = computed;
-            &owned
-        }
-    };
-
-    // gη_m = Σ_j β_j q_j a_{j,m}: the η-gradient of log|H̃| under the same a-fixed
-    // chain the θ-gradient uses (q_j = a_j'H̃⁻¹a_j; β_j the log|H̃| coefficient).
-    let mut g_eta = DVector::<f64>::zeros(n_eta);
-    for j in 0..n_obs {
-        let aj = h_matrix.row(j);
-        let beta_j = logdet_htilde_beta(c.d_vec[j], c.d2_vec[j], 1.0 / c.r_diag[j]);
-        let coef = beta_j * c.q[j];
-        for m in 0..n_eta {
-            g_eta[m] += coef * aj[m];
-        }
-    }
-
-    // #338 Part A removed the mu-referenced θ-block EBE-response shortcut that
-    // consumed `u = G·H̃⁻¹·gη` (`t_i[k] = −½·u[j']` for a mu-ref θ_k↔η_{j'}). The
-    // EXACT form is `t_i[k] = −½·gη[j']`, but it is net-negative: it hurt slsqp
-    // badly (−1175/−1163 on two_cpt_oral_cov) and only marginally helped bfgs,
-    // because the `gη = ∂log|H̃|/∂η` factor is itself a-fixed (an exact correction
-    // needs 3rd-order sensitivities). `u` is still formed (binding `_u`) so the
-    // full cache — including its `hrh`/`htilde_inv` blocks — stays live for the
-    // #1817 ω/σ work; the returned correction is zero.
-    let _u = &c.hrh * (&c.htilde_inv * &g_eta);
-    let t = vec![0.0f64; n];
-
-    // The ω and σ EBE-response blocks are intentionally omitted: an ω block was
-    // prototyped (closed form via z=Ω⁻¹η̂, w=H̃⁻¹gη, p=Ω⁻¹w) but, lacking the θ
-    // block's G·H̃⁻¹≈I cancellation, it is exposed to the dropped ∂²f/∂η² and
-    // overshoots weakly-identified ω — it adds nothing for the optimizer (slsqp
-    // reaches the true minimum on the θ block alone) and is below the covariance
-    // step's FD-conditioning noise floor. Deferred to #1817 (needs analytic
-    // second-order sensitivities). The σ SE is corrected indirectly via the θ/σ
-    // off-diagonals.
-
-    if t.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    Some(t)
-}
-
 /// Whether a subject's fixed-EBE packed gradient may take one of the closed forms
 /// (Almquist Laplace / Sheiner–Beal) rather than central FD over `subject_nll_at`.
 ///
-/// The **single** gate for both [`subject_nll_pop_grad`] and
-/// [`subject_nll_pop_grad_with_cache`] (#1529 review). They used to spell it out
-/// separately and had drifted: the cached twin omitted the θ-dependent-magnitude
+/// The **single** gate for every closed-form dispatch of [`subject_nll_pop_grad`] (#1529
+/// review). Two spellings of it once drifted: the cached twin omitted the θ-dependent-magnitude
 /// exclusion, so a θ-dependent `power(σ, θ)` / magnitude expression took a closed form
 /// that lacks the direct `∂R/∂θ` channel. Every exclusion here is a term the closed
 /// forms do not carry but `subject_nll_at` does:
@@ -1985,14 +2079,14 @@ pub(crate) fn subject_eta_response_correction(
 ///   PK error model, so the covariate σ had no score, the PK σ got a spurious one, and
 ///   the returned NLL was not the objective's.
 pub(crate) fn closed_form_fixed_ebe_grad_ok(
-    model: &CompiledModel,
-    template: &ModelParameters,
-    kappas: &[DVector<f64>],
+    model: &CompiledModel, template: &ModelParameters, kappas: &[DVector<f64>],
 ) -> bool {
     !matches!(model.bloq_in_force(), BloqMethod::M3)
         && kappas.is_empty()
         && model.residual_error_eta.is_none()
         && !model.has_theta_dependent_ruv_magnitude()
+        // A magnitude reading `IPRED` (#3121) is not a per-row constant in `f`.
+        && !model.ruv_reads_prediction()
         && !model.residual_cov_at(template).is_dense()
         && !model.has_non_gaussian()
         && model.frem_config.is_none()
@@ -2005,8 +2099,8 @@ pub(crate) fn closed_form_fixed_ebe_grad_ok(
 ///
 /// Holding η̂ fixed is exact for the inner NLL (envelope theorem) but not for log|H̃|. On
 /// a Gaussian model the exact adjoint gradient carries the dropped
-/// `∂_η log|H̃| · dη̂/dθ` term, GN and trust-region add it back from
-/// `LaplaceGradCache::gn_theta_correction`, and with additive error it is zero anyway.
+/// `∂_η log|H̃| · dη̂/dθ` term (GN and trust-region take it too since #2974,
+/// [`gn_subject_rows`]), and with additive error it is zero anyway.
 /// A TTE or discrete data term adds `H_data(η)` — `λe^η t` for an exponential
 /// hazard, `p(1−p)` for a Bernoulli — which is strongly η-dependent, while the FD branch
 /// these models take (see [`closed_form_fixed_ebe_grad_ok`]) has no correction. The term
@@ -2017,7 +2111,10 @@ pub(crate) fn closed_form_fixed_ebe_grad_ok(
 /// An η-free model has no H̃ to differentiate, so it keeps the fixed-EBE score. A CTMM
 /// endpoint is left out on purpose: there the reconverged score did not reach BOBYQA's
 /// optimum either, because the objective itself moves 0.73 OFV with the FD Hessian step —
-/// a different defect, with its own issue.
+/// a different defect, with its own issue. (This is the NLopt salvage's rule. `method = gn` is
+/// refused on CTMM, `E_CTMM_GN_UNSUPPORTED`; trust region and the covariance `S` take each
+/// subject's total derivative there, which the adjoint serves — matched to the reconverged
+/// oracle to 2e-6 in `the_row_is_the_reconverged_total_derivative_on_binary_and_ctmm_endpoints`.)
 pub(crate) fn fixed_ebe_score_drops_ebe_response(model: &CompiledModel) -> bool {
     #[cfg(feature = "markov")]
     if model.has_ctmm() {
@@ -2026,117 +2123,6 @@ pub(crate) fn fixed_ebe_score_drops_ebe_response(model: &CompiledModel) -> bool 
     // A density's prior curvature `½∇²c` moves with η̂ as a TTE / discrete data term's
     // Hessian does (#1716).
     model.n_eta > 0 && (model.has_tte() || model.has_discrete() || model.has_densities())
-}
-
-/// The per-subject term `tᵢ` that GN and trust-region add to the raw fixed-EBE score `gᵢ`
-/// in their **gradient**, `2·Σ(gᵢ + tᵢ)`. Their BHHH Hessian `4·Σ gᵢgᵢᵀ` stays on `gᵢ`.
-///
-/// For a model inside [`fixed_ebe_score_drops_ebe_response`] the FD branch returns no
-/// `cache`, so `tᵢ` is the gap to this subject's total derivative: `tᵢ = dᵢ − gᵢ`, `dᵢ` the
-/// adjoint's exact packed gradient (`subject_adjoint_gradient_at`, which carries the mode
-/// response), or for a subject it declines the reconverged difference
-/// (`outer_optimizer::subject_reconverged_fd_gradient`). The gradient is then `2·Σ dᵢ`, the
-/// same one the outer optimizers take. The Hessian keeps
-/// the raw score, as it does for a Gaussian FOCEI model whose `gᵢ` also lacks `tᵢ`; folding
-/// `dᵢ` into the outer product as well measured worse (see `build_gn_system`).
-///
-/// This fixes `method = gn` on a single-endpoint TTE model (`examples/tte_exponential.ferx`:
-/// 166.4983 reported as converged → 166.4395, BOBYQA 166.4394). It does not rescue GN on the
-/// joint PK + TTE example, which fails to converge with or without it (71.92 before, 72.63
-/// after, optimum 66.975); `gn_hybrid` reaches the optimum on both.
-///
-/// An IOV subject (`kappas` non-empty) takes `dᵢ` from
-/// `outer_optimizer::subject_iov_outer_gradient` on **every** model, Gaussian included: the
-/// raw IOV score holds κ̂ and η̂ fixed, and the GN path has no closed-form correction for
-/// them. It is the same per-subject gradient the NLopt IOV route sums — the exact adjoint
-/// where it takes the subject (at `pt`, unpacked once by the caller and `None` where the
-/// NLopt route would not ask the adjoint either), else the reconverged-FD salvage. Without
-/// it `method = gn` stopped on `examples/warfarin_iov.ferx` at 331.762270 reporting
-/// convergence, near its initial estimates, against the L-BFGS optimum 308.830465 (#2455).
-/// The adjoint's `dᵢ` is not masked on FIX'd coordinates; `build_gn_system` zeroes them.
-///
-/// Otherwise, or when the subject is repelled (`nll` unusable, `gᵢ` or `dᵢ` non-finite),
-/// it is the closed form's `gn_theta_correction`, or zero without a cache.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn ebe_response_correction(
-    x: &[f64],
-    template: &ModelParameters,
-    model: &CompiledModel,
-    population: &Population,
-    subj_idx: usize,
-    eta_hat: &DVector<f64>,
-    kappas: &[DVector<f64>],
-    pt: Option<&crate::sens::ode_provider::adjoint::PackedPoint<'_>>,
-    nll: f64,
-    gi: &[f64],
-    cache: Option<&LaplaceGradCache>,
-    bounds: &PackedBounds,
-    options: &FitOptions,
-) -> Vec<f64> {
-    if !kappas.is_empty() && is_usable_subject_nll(nll) && gi.iter().all(|v| v.is_finite()) {
-        let stacked = crate::estimation::outer_optimizer::joint_warm_start(eta_hat, kappas);
-        let di = crate::estimation::outer_optimizer::subject_iov_outer_gradient(
-            x,
-            template,
-            model,
-            &population.subjects[subj_idx],
-            pt,
-            &stacked,
-            bounds,
-            options,
-        );
-        if di.iter().all(|v| v.is_finite()) {
-            return di.iter().zip(gi).map(|(d, g)| d - g).collect();
-        }
-    }
-    if kappas.is_empty()
-        && fixed_ebe_score_drops_ebe_response(model)
-        && is_usable_subject_nll(nll)
-        && gi.iter().all(|v| v.is_finite())
-    {
-        let subject = &population.subjects[subj_idx];
-        // The exact total derivative `dᵢ` — the adjoint's packed gradient carries the mode
-        // response the fixed-EBE score drops. IOV subjects took the arm above.
-        let exact = crate::estimation::covariance::stacked_mode(model, subject, eta_hat, None)
-            .and_then(|b| {
-                let pt = crate::sens::ode_provider::adjoint::PackedPoint::new(template, x)?;
-                crate::sens::ode_provider::adjoint::subject_adjoint_gradient_at(
-                    model,
-                    subject,
-                    &pt,
-                    &b,
-                    if options.interaction {
-                        crate::sens::ode_provider::adjoint::Objective::Focei
-                    } else {
-                        crate::sens::ode_provider::adjoint::Objective::Foce
-                    },
-                )
-            })
-            .filter(|d| d.len() == gi.len() && d.iter().all(|v| v.is_finite()));
-        // A subject the adjoint declines takes the reconverged difference.
-        let di = exact
-            .map(|mut d| {
-                for (v, &fixed) in d.iter_mut().zip(&packed_fixed_mask(template)) {
-                    if fixed {
-                        *v = 0.0;
-                    }
-                }
-                d
-            })
-            .or_else(|| {
-                Some(
-                    crate::estimation::outer_optimizer::subject_reconverged_fd_gradient(
-                        x, template, model, subject, eta_hat, bounds, options,
-                    ),
-                )
-            });
-        if let Some(di) = di.filter(|d| d.iter().all(|v| v.is_finite())) {
-            return di.iter().zip(gi).map(|(d, g)| d - g).collect();
-        }
-    }
-    cache
-        .map(|c| c.gn_theta_correction.clone())
-        .unwrap_or_else(|| vec![0.0; x.len()])
 }
 
 /// The Sheiner–Beal (non-INTER) closed form's scope **on top of**
@@ -2167,16 +2153,9 @@ pub(crate) fn sheiner_beal_scope_ok(model: &CompiledModel) -> bool {
 ///
 /// Returns `(nll_i, gradient_i)` where `gradient_i[j] = d(nll_i)/d(x[j])`.
 pub(crate) fn subject_nll_pop_grad(
-    x: &[f64],
-    template: &ModelParameters,
-    model: &CompiledModel,
-    population: &Population,
-    subj_idx: usize,
-    eta_hat: &DVector<f64>,
-    h_matrix: &DMatrix<f64>,
-    kappas: &[DVector<f64>],
-    bounds: &PackedBounds,
-    options: &FitOptions,
+    x: &[f64], template: &ModelParameters, model: &CompiledModel, population: &Population,
+    subj_idx: usize, eta_hat: &DVector<f64>, h_matrix: &DMatrix<f64>, kappas: &[DVector<f64>],
+    bounds: &PackedBounds, options: &FitOptions,
 ) -> (f64, Vec<f64>) {
     // IOV uses the FD path below: the per-subject NLL is now the proper
     // augmented marginal (`foce_subject_nll_iov`, issue #101) whose gradient
@@ -2248,7 +2227,7 @@ pub(crate) fn subject_nll_pop_grad(
     // columns rebuilt from θ, as production's held objective rebuilds them (a non-Gaussian
     // term over the BSV block). The central difference below remains for an endpoint
     // without an exact channel and a decline outside the recorders' scope.
-    if !theta_fd_forced() {
+    if !theta_fd_forced(model) {
         let subject = &population.subjects[subj_idx];
         // Under IOV the score is taken at the stacked `[η̂, κ̂]`.
         let stacked: Option<Vec<f64>> = if kappas.is_empty() {
@@ -2329,7 +2308,7 @@ pub(crate) fn subject_nll_pop_grad(
         if fixed_mask[j] {
             continue;
         }
-        let h = fd_step(eps, x[j], fd_step_floor(template, &model.default_params, j));
+        let h = fd_step(eps, x[j], fd_step_floor(template, model, j));
         let xj_plus = (x[j] + h).min(bounds.upper[j]);
         let xj_minus = (x[j] - h).max(bounds.lower[j]);
         let actual_2h = xj_plus - xj_minus;
@@ -2365,14 +2344,8 @@ pub(crate) fn subject_nll_pop_grad(
 
         x_work[j] = x[j];
 
-        grad[j] = masked_fd_component(
-            nll_plus,
-            nll_minus,
-            nll_base_masked,
-            x[j],
-            xj_plus,
-            xj_minus,
-        );
+        grad[j] =
+            masked_fd_component(nll_plus, nll_minus, nll_base_masked, x[j], xj_plus, xj_minus);
     }
 
     (nll_base_raw, grad)
@@ -2387,12 +2360,7 @@ pub(crate) fn subject_nll_pop_grad(
 /// `xp == x_j` (or `xm == x_j`), and the one-sided quotient was `0/0 = NaN`, which
 /// escaped into the population gradient (#1529 review).
 fn masked_fd_component(
-    nll_plus: f64,
-    nll_minus: f64,
-    nll_base: f64,
-    xj: f64,
-    xp: f64,
-    xm: f64,
+    nll_plus: f64, nll_minus: f64, nll_base: f64, xj: f64, xp: f64, xm: f64,
 ) -> f64 {
     const MIN_STEP: f64 = 1e-16;
     let deriv = (nll_plus - nll_minus) / (xp - xm);
@@ -2414,110 +2382,90 @@ fn masked_fd_component(
     }
 }
 
-/// [`subject_nll_pop_grad`] that additionally returns the [`LaplaceGradCache`]
-/// when this subject took the FOCEI Laplace analytical path — letting the outer
-/// gradient's #274 EBE-response correction reuse the predictions and `H̃`
-/// factorisation rather than recomputing them. The cache is `None` for FOCE, for
-/// anything [`closed_form_fixed_ebe_grad_ok`] excludes (the FD-fallback path), and
-/// when the Laplace gradient bails (non-PD `H̃`);
-/// in every `None` case the returned `(nll, grad)` is exactly what
-/// [`subject_nll_pop_grad`] returns, so callers can treat this as a drop-in.
-///
-/// On the rare Laplace bail the analytical path is attempted twice (once here,
-/// once inside the delegated `subject_nll_pop_grad`); this only happens on an
-/// ill-conditioned point that was going to fall back to FD anyway.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn subject_nll_pop_grad_with_cache(
-    x: &[f64],
-    template: &ModelParameters,
-    model: &CompiledModel,
-    population: &Population,
-    subj_idx: usize,
-    eta_hat: &DVector<f64>,
-    h_matrix: &DMatrix<f64>,
-    kappas: &[DVector<f64>],
-    bounds: &PackedBounds,
-    options: &FitOptions,
-) -> (f64, Vec<f64>, Option<LaplaceGradCache>) {
-    // Same gate as `subject_nll_pop_grad`'s Laplace arm; anything it excludes goes to
-    // the FD fallback there (see `closed_form_fixed_ebe_grad_ok`).
-    if options.interaction && closed_form_fixed_ebe_grad_ok(model, template, kappas) {
-        if let Some((nll, grad, cache)) = subject_nll_pop_grad_analytical_laplace_cached(
-            x, template, model, population, subj_idx, eta_hat, h_matrix, bounds, options,
-        ) {
-            return (nll, grad, Some(cache));
-        }
-    }
-    let (nll, grad) = subject_nll_pop_grad(
-        x, template, model, population, subj_idx, eta_hat, h_matrix, kappas, bounds, options,
-    );
-    (nll, grad, None)
-}
-
 /// Build the Gauss-Newton linear system: gradient and BHHH approximate Hessian
-/// of the FOCE population objective.
-///
-/// Calls `subject_nll_pop_grad` in parallel over subjects (rayon `par_iter`).
-/// Each subject contributes its per-subject NLL gradient g_i; the totals are:
-///   grad(OFV) = 2 * Σ_i g_i
-///   H_bhhh(OFV) ≈ 4 * Σ_i g_i g_i^T   (BHHH approximation)
+/// of the FOCE population objective, from every subject's row `dᵢ` ([`gn_subject_rows`]):
+///   grad(OFV) = 2 * Σ_i d_i
+///   H_bhhh(OFV) ≈ 4 * Σ_i d_i d_i^T   (BHHH approximation)
+#[allow(clippy::too_many_arguments)]
 fn build_gn_system(
-    x: &[f64],
-    template: &ModelParameters,
-    model: &CompiledModel,
-    population: &Population,
-    eta_hats: &[DVector<f64>],
-    h_matrices: &[DMatrix<f64>],
-    kappas: &[Vec<DVector<f64>>],
-    bounds: &PackedBounds,
+    x: &[f64], template: &ModelParameters, model: &CompiledModel, population: &Population,
+    eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], bounds: &PackedBounds,
     options: &FitOptions,
 ) -> (DVector<f64>, DMatrix<f64>) {
-    let n = x.len();
-    let n_subj = population.subjects.len();
-    // One unpack for the population, read by every IOV subject's outer gradient (#2455).
-    // Gated on the NLopt dispatch's `analytic_outer_gradient_available`: `gradient_method = fd`
-    // or a model outside the adjoint's scope gets `None`, so every IOV subject takes the
-    // reconverged-FD salvage. (NLopt also honours `reconverge_gradient_interval`; GN reads
-    // no such option.)
-    let pt = crate::sens::provider::analytic_outer_gradient_available(model)
-        .then(|| crate::sens::ode_provider::adjoint::PackedPoint::new(template, x))
-        .flatten();
+    let rows =
+        gn_subject_rows(x, template, model, population, eta_hats, kappas, bounds, options, &[]);
+    sum_rows(&rows, x.len())
+}
 
-    // For FOCEI (interaction) the fixed-η̂ analytic gradient drops the `log|H̃|`
-    // EBE-response term `t_i` (the #274/#289 Δ, envelope theorem zeros the inner
-    // objective but not `log|H̃|`). Adding it back gives the gradient optimizer
-    // the full marginal gradient, so it reaches the true minimum instead of
-    // stalling above it (warfarin FOCEI -276.6 → -286.0). We reuse the Laplace
-    // cache the gradient already formed, so the correction costs one extra
-    // n_eta×n_eta solve per subject (no re-derivation); identically zero for
-    // additive error.
-    //
-    // `t_i` is a *curvature* term (∂log|H̃|/∂η · dη̂/dθ), NOT part of the score.
-    // It is added to the GRADIENT only; the BHHH Hessian `4·Σ gᵢgᵢᵀ` must stay
-    // on the raw score `gᵢ` (folding `t_i` into the outer product corrupts the
-    // Hessian and sends GN to a spurious point). So each subject returns
-    // `(nll, gᵢ_raw, t_i)` separately.
-    let per_subj: Vec<(f64, Vec<f64>, Vec<f64>)> = (0..n_subj)
-        .into_par_iter()
-        .map(|i| {
-            let kap_i = if i < kappas.len() {
-                kappas[i].as_slice()
-            } else {
-                &[]
-            };
-            let (nll, gi, cache) = subject_nll_pop_grad_with_cache(
-                x,
-                template,
-                model,
-                population,
-                i,
-                &eta_hats[i],
-                &h_matrices[i],
-                kap_i,
-                bounds,
-                options,
-            );
-            let ti = ebe_response_correction(
+// Test watch of the step loop on this thread: `B` a build of the rows, `R` a rejected step,
+// `A` an accepted one. Rows are rebuilt only at a new `x`, so no `B` follows an `R` before an `A`.
+#[cfg(test)]
+thread_local! {
+    static GN_LOG: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+#[cfg(test)]
+fn gn_log(c: char) {
+    GN_LOG.with(|l| l.borrow_mut().push(c));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn gn_log(_: char) {}
+
+/// `(2·Σ rowᵢ, 4·Σ rowᵢrowᵢᵀ)`: GN's gradient and BHHH matrix from the subjects' rows.
+fn sum_rows(rows: &[Vec<f64>], n: usize) -> (DVector<f64>, DMatrix<f64>) {
+    let mut grad = DVector::zeros(n);
+    let mut h_bhhh = DMatrix::zeros(n, n);
+    for d in rows {
+        let d = DVector::from_column_slice(d);
+        grad += 2.0 * &d;
+        h_bhhh.ger(4.0, &d, &d, 1.0);
+    }
+    (grad, h_bhhh)
+}
+
+/// Every subject's GN row (#2974): its total derivative `dᵢ = dnllᵢ/dx`, the mode re-estimated
+/// at every `x` — the subject's term of the outer gradient, and the covariance step's `S` row
+/// ([`crate::estimation::covariance::subject_total_score`]). FIX coordinates are zeroed.
+///
+/// Before #2974 GN took the fixed-mode score `gᵢ` (η̂, `H`, κ̂ held; its θ axis a forward
+/// difference of the predictions on the closed forms) for the BHHH matrix and `gᵢ + tᵢ` for the
+/// gradient, `tᵢ = dᵢ − gᵢ` the EBE-response gap (#2740, #2455). The gradient was already
+/// `2·Σ dᵢ` on every FOCEI and IOV model; the BHHH matrix now uses the same rows, so the
+/// quadratic model is the outer product of the gradient's own terms. FOCE takes `dᵢ` too: its
+/// fixed-mode score is not the gradient of its objective either.
+///
+/// `raw` lists the subjects #2777 has taken back to their fixed-mode score `gᵢ` (with the
+/// subject's `H`); their rows are built as `gᵢ` directly, with no `dᵢ` computed to be thrown
+/// away.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gn_subject_rows(
+    x: &[f64], template: &ModelParameters, model: &CompiledModel, population: &Population,
+    eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], bounds: &PackedBounds,
+    options: &FitOptions, raw: &[(usize, &DMatrix<f64>)],
+) -> Vec<Vec<f64>> {
+    let fixed = packed_fixed_mask(template);
+    let pt = crate::sens::ode_provider::adjoint::PackedPoint::new(template, x);
+    crate::par::map(population.subjects.len(), |i| {
+        let kap_i = kappas.get(i).map_or(&[][..], |k| k.as_slice());
+        let mut row = match raw.iter().find(|&&(s, _)| s == i) {
+            Some(&(_, h)) => {
+                subject_nll_pop_grad(
+                    x,
+                    template,
+                    model,
+                    population,
+                    i,
+                    &eta_hats[i],
+                    h,
+                    kap_i,
+                    bounds,
+                    options,
+                )
+                .1
+            }
+            None => crate::estimation::covariance::subject_total_score(
                 x,
                 template,
                 model,
@@ -2526,45 +2474,63 @@ fn build_gn_system(
                 &eta_hats[i],
                 kap_i,
                 pt.as_ref(),
-                nll,
-                &gi,
-                cache.as_ref(),
                 bounds,
                 options,
-            );
-            (nll, gi, ti)
-        })
-        .collect();
+            ),
+        };
+        zero_fixed(&mut row, &fixed);
+        row
+    })
+}
 
-    // For OFV = 2 * Σ nll_i:
-    //   grad(OFV)    = 2 * Σ (g_i + t_i)   (score + EBE-response curvature)
-    //   H_bhhh(OFV) ≈ 4 * Σ g_i g_i^T      (raw score outer product only)
-    // The raw score holds the outer product even under #1778, where `g_i + t_i` is itself
-    // a score (the reconverged one) and so the BHHH information identity would apply to
-    // it. Measured on the corrected-outer-product variant: `examples/tte_exponential.ferx`
-    // 166.4395 → 166.4397 and `examples/pktte_joint.ferx` 72.6344 → 72.9746, both worse.
-    let mut grad = DVector::zeros(n);
-    let mut h_bhhh = DMatrix::zeros(n, n);
-    for (_, gi, ti) in &per_subj {
-        let gi_vec = DVector::from_column_slice(gi);
-        grad += 2.0 * &gi_vec;
-        for (k, &tk) in ti.iter().enumerate() {
-            grad[k] += 2.0 * tk;
-        }
-        h_bhhh += 4.0 * &gi_vec * gi_vec.transpose();
-    }
-    // A FIX'd coordinate has zero gradient. The raw `gᵢ` and both FD `dᵢ` already skip it,
-    // but the IOV adjoint `dᵢ` does not, so its `tᵢ` would carry the free derivative there:
-    // 10.76 on TVKA in `gn_iov_2455`, reported as `FitResult.final_gradient` by the
-    // `grad_final` recompute (the step loop zeroes fixed rows itself). The NLopt IOV
-    // assembly masks the same way after summing (#2455 review, row 1).
-    for (g, fixed) in grad.iter_mut().zip(packed_fixed_mask(template)) {
-        if fixed {
-            *g = 0.0;
+/// Zero the FIX coordinates of a row.
+fn zero_fixed(row: &mut [f64], fixed: &[bool]) {
+    for (v, &f) in row.iter_mut().zip(fixed) {
+        if f {
+            *v = 0.0;
         }
     }
+}
 
-    (grad, h_bhhh)
+/// Subjects `which`' fixed-mode scores `gᵢ` (η̂, `H`, κ̂ held at `x`, FIX coordinates zeroed):
+/// what #2777 takes a subject whose mode sits near a fold back to, and what `tᵢ = dᵢ − gᵢ`
+/// is formed against.
+#[allow(clippy::too_many_arguments)]
+fn raw_scores(
+    which: &[usize], x: &[f64], template: &ModelParameters, model: &CompiledModel,
+    population: &Population, eta_hats: &[DVector<f64>], h_matrices: &[DMatrix<f64>],
+    kappas: &[Vec<DVector<f64>>], bounds: &PackedBounds, options: &FitOptions,
+) -> Vec<Vec<f64>> {
+    let fixed = packed_fixed_mask(template);
+    crate::par::map(which.len(), |k| {
+        let i = which[k];
+        let kap_i = kappas.get(i).map_or(&[][..], |k| k.as_slice());
+        let (_, mut g) = subject_nll_pop_grad(
+            x,
+            template,
+            model,
+            population,
+            i,
+            &eta_hats[i],
+            &h_matrices[i],
+            kap_i,
+            bounds,
+            options,
+        );
+        zero_fixed(&mut g, &fixed);
+        g
+    })
+}
+
+/// Whether #2777's take-back can apply to this model: the models whose fixed-mode score
+/// `gᵢ` differs from the row `dᵢ` by an EBE response the take-back exists to drop. Every
+/// FOCEI model with η, a TTE / discrete endpoint, and IOV. A Gaussian FOCE subject without
+/// IOV is out: `gᵢ` is the Sheiner–Beal fixed-mode score, which is not the gradient of the
+/// FOCE objective either, so the swap would replace a correct row by a different wrong one
+/// and the stalled run has nothing to gain from it.
+fn take_back_applies(model: &CompiledModel, options: &FitOptions) -> bool {
+    model.n_kappa > 0
+        || (model.n_eta > 0 && (options.interaction || model.has_tte() || model.has_discrete()))
 }
 
 /// Compute FOCE NLL for a single subject at given parameters with fixed EBEs.
@@ -2573,14 +2539,8 @@ fn build_gn_system(
 /// non-empty, delegates to `foce_subject_nll_iov` which builds per-occasion
 /// predictions using `[bsv_eta, kappa_k]` and adds kappa priors.
 fn subject_nll_at(
-    model: &CompiledModel,
-    population: &Population,
-    subj_idx: usize,
-    params: &ModelParameters,
-    eta_hat: &DVector<f64>,
-    h_matrix: &DMatrix<f64>,
-    kappas: &[DVector<f64>],
-    options: &FitOptions,
+    model: &CompiledModel, population: &Population, subj_idx: usize, params: &ModelParameters,
+    eta_hat: &DVector<f64>, h_matrix: &DMatrix<f64>, kappas: &[DVector<f64>], options: &FitOptions,
 ) -> f64 {
     use crate::stats::likelihood::foce_subject_nll_iov;
     let subject = &population.subjects[subj_idx];
@@ -2622,8 +2582,8 @@ mod tests {
     use super::*;
     use crate::estimation::parameterization::{compute_bounds, pack_params};
     use crate::types::{
-        BloqMethod, CompiledModel, DoseEvent, ErrorModel, FitOptions, GradientMethod,
-        ModelParameters, OmegaMatrix, PkModel, PkParams, Population, SigmaVector, Subject,
+        CompiledModel, DoseEvent, ErrorModel, FitOptions, GradientMethod, ModelParameters,
+        OmegaMatrix, PkParams, Population, SigmaVector, Subject,
     };
     use nalgebra::{DMatrix, DVector};
     use std::collections::HashMap;
@@ -2631,34 +2591,11 @@ mod tests {
     fn make_model() -> CompiledModel {
         let omega = OmegaMatrix::from_diagonal(&[0.04], vec!["ETA_CL".into()]);
         let default_params = ModelParameters {
-            residual_correlations: Vec::new(),
-            residual_correlation_fixed: Vec::new(),
-            theta: vec![5.0, 50.0],
-            theta_names: vec!["TVCL".into(), "TVV".into()],
-            theta_lower: vec![0.1, 5.0],
-            theta_upper: vec![50.0, 500.0],
-            theta_fixed: vec![false; 2],
-            omega,
-            omega_fixed: vec![false],
-            sigma: SigmaVector {
-                values: vec![0.1],
-                names: vec!["PROP_ERR".into()],
-            },
-            sigma_fixed: vec![false],
-            omega_iov: None,
-            kappa_fixed: Vec::new(),
-            mixture: None,
+            sigma: SigmaVector { values: vec![0.1], names: vec!["PROP_ERR".into()] },
+            ..crate::types::test_helpers::bare_params(omega)
         };
         CompiledModel {
-            residual_serial: None,
-            priors: Vec::new(),
-            prior_from_fit: None,
-            covariate_model: None,
             name: "gn_test".into(),
-            pk_model: PkModel::OneCptIv,
-            error_model: ErrorModel::Proportional,
-            error_spec: crate::types::ErrorSpec::Single(ErrorModel::Proportional),
-            residual_correlations: Vec::new(),
             pk_param_fn: Box::new(
                 |theta: &[f64], eta: &[f64], _: &HashMap<String, f64>, _t: f64| {
                     let mut p = PkParams::default();
@@ -2667,93 +2604,22 @@ mod tests {
                     p
                 },
             ),
-            n_theta: 2,
-            n_eta: 1,
-            n_epsilon: 1,
-            n_kappa: 0,
-            kappa_names: Vec::new(),
-            theta_names: vec!["TVCL".into(), "TVV".into()],
-            eta_names: vec!["ETA_CL".into()],
-            indiv_param_names: vec!["CL".into(), "V".into()],
-            indiv_param_partials: crate::types::IndivParamPartials::empty(),
-            default_params,
-            omega_init_as_sd: vec![false],
-            sigma_init_as_sd: vec![false],
-            kappa_init_as_sd: Vec::new(),
-            kappa_weights: Vec::new(),
-            mu_refs: HashMap::new(),
-            covariate_mu_refs: Vec::new(),
-            kappa_mu_refs: HashMap::new(),
-            tv_fn: None,
-            pk_indices: vec![0, 1],
-            eta_map: vec![0],
-            pk_idx_f64: vec![0.0, 1.0],
-            sel_flat: vec![1.0, 0.0],
-            ode_spec: None,
-            dose_attr_map: Default::default(),
-            diffusion_theta_start: None,
-            diffusion_state_indices: Vec::new(),
-            bloq_method: BloqMethod::Drop,
-            referenced_covariates: Vec::new(),
-            gradient_method: GradientMethod::Fd,
-            parse_warnings: Vec::new(),
-            has_conditional_eta_params: false,
-            eta_param_info: Vec::new(),
-            kappa_param_types: Vec::new(),
-            kappa_distributions: Vec::new(),
-            theta_transform: Vec::new(),
-            theta_eta_linked: Vec::new(),
-            #[cfg(feature = "nn")]
-            covariate_nns: Vec::new(),
-            scaling: ScalingSpec::None,
-            log_transform: false,
-            dv_pre_logged: false,
-            derived_exprs: vec![],
-            output_columns: vec![],
-            #[cfg(feature = "survival")]
-            endpoints: std::collections::BTreeMap::new(),
-            frem_config: None,
-            residual_error_eta: None,
-            analytical_init: Vec::new(),
-            analytic_readout: None,
-            eta_densities: Vec::new(),
-            kappa_densities: Vec::new(),
-            ruv_magnitude: None,
-            absorption_ode_equivalent: None,
-            mixture: None,
+            ..crate::types::test_helpers::bare_model(default_params)
         }
     }
 
     fn make_population() -> Population {
         let subjects = (0..3)
             .map(|_| Subject {
-                obs_rgroup: Vec::new(),
                 id: "S1".into(),
                 doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
                 obs_times: vec![1.0, 4.0, 8.0],
-                obs_raw_times: Vec::new(),
                 observations: vec![25.0, 15.0, 9.0],
                 obs_cmts: vec![1, 1, 1],
-                covariates: HashMap::new(),
-                dose_covariates: Vec::new(),
-                obs_covariates: Vec::new(),
-                pk_only_times: Vec::new(),
-                pk_only_raw_times: Vec::new(),
-                reset_period_times: Vec::new(),
-                pk_only_covariates: Vec::new(),
-                reset_times: Vec::new(),
-                reset_covariates: Vec::new(),
                 cens: vec![0, 0, 0],
                 occasions: vec![1, 1, 1],
-                obs_l2: Vec::new(),
                 dose_occasions: vec![1],
-                reset_occasions: Vec::new(),
-                pk_only_occasions: Vec::new(),
-                fremtype: Vec::new(),
-                obs_records: vec![],
-                endpoint_covariates: Vec::new(),
-                filled_cells: Vec::new(),
-                simulated_mixnum: None,
+                ..Default::default()
             })
             .collect();
         Population {
@@ -2783,34 +2649,107 @@ mod tests {
         let spec = ErrorSpec::Single(ErrorModel::Combined);
 
         // Slot 0 and slot 1 keep their derivatives.
-        let d0: Vec<f64> = pred
-            .iter()
-            .map(|&f| spec.dvar_dlogsigma(0, 0, f, &sigmas))
-            .collect();
+        let d0: Vec<f64> = pred.iter().map(|&f| spec.dvar_dlogsigma(0, 0, f, &sigmas)).collect();
         assert!((d0[0] - 2.0 * 0.04 * 4.0).abs() < 1e-12, "{d0:?}");
-        let d1: Vec<f64> = pred
-            .iter()
-            .map(|&f| spec.dvar_dlogsigma(0, 1, f, &sigmas))
-            .collect();
+        let d1: Vec<f64> = pred.iter().map(|&f| spec.dvar_dlogsigma(0, 1, f, &sigmas)).collect();
         assert!(d1.iter().all(|v| (v - 2.0 * 0.01).abs() < 1e-12), "{d1:?}");
 
         // Slot 2 is not loaded by a `combined` error model, so ∂R/∂log σ₂ ≡ 0.
-        let d2: Vec<f64> = pred
-            .iter()
-            .map(|&f| spec.dvar_dlogsigma(0, 2, f, &sigmas))
-            .collect();
+        let d2: Vec<f64> = pred.iter().map(|&f| spec.dvar_dlogsigma(0, 2, f, &sigmas)).collect();
         assert!(d2.iter().all(|v| *v == 0.0), "{d2:?}");
 
         // The other two error models load one sigma; a second one is inert
         // for them too, so the three arms cannot drift apart.
         for em in [ErrorModel::Additive, ErrorModel::Proportional] {
             let spec = ErrorSpec::Single(em);
-            let d: Vec<f64> = pred
-                .iter()
-                .map(|&f| spec.dvar_dlogsigma(0, 1, f, &sigmas))
-                .collect();
+            let d: Vec<f64> = pred.iter().map(|&f| spec.dvar_dlogsigma(0, 1, f, &sigmas)).collect();
             assert!(d.iter().all(|v| *v == 0.0), "{em:?}: {d:?}");
         }
+    }
+
+    /// #2438: plain `gn` that ends unconverged (`outer_maxiter = 2`; this fixture still stalls
+    /// at OFV 5.7e4 after 100) warns, once, when the population has fewer subjects than free
+    /// parameters, since its BHHH is then singular by construction. One more subject,
+    /// `gn_hybrid`, a `maxiter = 0` evaluation (no step taken) and a prior (its curvature is in
+    /// the system) do not warn. A FIX parameter is not counted. `make_model` has 4 free
+    /// parameters, `make_population` 3.
+    #[test]
+    fn gn_warns_when_its_bhhh_is_rank_deficient_by_construction() {
+        let model = make_model();
+        let pop = make_population();
+        let opts = FitOptions {
+            method: crate::types::EstimationMethod::FoceGn,
+            outer_maxiter: 2,
+            run_covariance_step: false,
+            ..FitOptions::default()
+        };
+        // A literal head, not `is_gn_rank_deficient_warning`, so a mutation of that predicate
+        // cannot hide a warning from this test (its own test is in `tests_cov_diagnostics`).
+        let rank_with =
+            |m: &CompiledModel, p: &Population, init: &ModelParameters, o: &FitOptions| {
+                let res = run_foce_gn(m, p, init, o);
+                // Plain `gn` must end unconverged, or a "no warning" case would pass on the
+                // converged gate; `gn_hybrid`'s polish converges here (OFV 28.6).
+                if o.method == EstimationMethod::FoceGn {
+                    assert!(!res.converged, "the fixture must end unconverged");
+                }
+                res.warnings
+                    .into_iter()
+                    .filter(|w| w.starts_with("Gauss-Newton (BHHH): "))
+                    .collect::<Vec<String>>()
+            };
+        let rank = |p: &Population, o: &FitOptions| rank_with(&model, p, &model.default_params, o);
+        assert_eq!(
+            rank(&pop, &opts),
+            ["Gauss-Newton (BHHH): 3 subjects for 4 free parameters, so the BHHH information \
+              has rank at most 3 and is singular; its steps can stall short of the optimum. Use \
+              method = gn_hybrid, or a different optimizer."]
+        );
+        let mut four = pop.clone();
+        four.subjects.push(Subject { id: "4".into(), ..pop.subjects[0].clone() });
+        assert!(rank(&four, &opts).is_empty(), "as many subjects as parameters");
+        let hybrid =
+            FitOptions { method: crate::types::EstimationMethod::FoceGnHybrid, ..opts.clone() };
+        assert!(rank(&pop, &hybrid).is_empty(), "gn_hybrid");
+        // An evaluation took no step, so it did not stall (#2799's `maxiter = 0`).
+        assert!(rank(&pop, &FitOptions { outer_maxiter: 0, ..opts.clone() }).is_empty(), "eval");
+        // FIX TVV: 3 free coordinates, so 3 subjects no longer warn and 2 do, counting 3.
+        let mut fixed = model.default_params.clone();
+        fixed.theta_fixed[1] = true;
+        assert!(rank_with(&model, &pop, &fixed, &opts).is_empty(), "FIX TVV, 3 subjects");
+        let mut two = pop.clone();
+        two.subjects.truncate(2);
+        assert_eq!(
+            rank_with(&model, &two, &fixed, &opts),
+            ["Gauss-Newton (BHHH): 2 subjects for 3 free parameters, so the BHHH information \
+              has rank at most 2 and is singular; its steps can stall short of the optimum. Use \
+              method = gn_hybrid, or a different optimizer."]
+        );
+        // A prior puts its own curvature into the BHHH system, so the bound no longer holds.
+        let mut priored = make_model();
+        priored.priors.push(crate::types::ParameterPrior {
+            name: "TVCL".into(),
+            value: 5.0,
+            spread: crate::types::PriorSpread::Rse(0.3),
+            kind: None,
+        });
+        assert!(
+            rank_with(&priored, &pop, &priored.default_params, &opts).is_empty(),
+            "a prior is in the system"
+        );
+        // A fit that converged is not told it stalled. No `gn` fixture with fewer subjects than
+        // parameters converges, so that gate, and the covariate-NN half of `penalised`, are
+        // pinned on the function.
+        let fn_warns = |converged, stepped, penalised| {
+            gn_rank_deficient_warning(converged, stepped, penalised, 3, 4, EstimationMethod::FoceGn)
+                .is_some()
+        };
+        assert!(fn_warns(false, true, false));
+        assert!(!fn_warns(true, true, false), "converged");
+        assert!(!fn_warns(false, false, false), "no step taken");
+        assert!(!fn_warns(false, true, true), "penalised");
+        assert!(gn_rank_deficient_warning(false, true, false, 1, 2, EstimationMethod::FoceGn)
+            .is_some_and(|w| w.starts_with("Gauss-Newton (BHHH): 1 subject for")));
     }
 
     /// #816 follow-up regression: GN and its FOCEI hybrid both optimize in packed
@@ -2838,9 +2777,8 @@ mod tests {
                 ..FitOptions::default()
             };
             let res = run_foce_gn(&model, &pop, &model.default_params, &opts);
-            let packed = res
-                .packed_estimate
-                .unwrap_or_else(|| panic!("{name} must carry packed_estimate"));
+            let packed =
+                res.packed_estimate.unwrap_or_else(|| panic!("{name} must carry packed_estimate"));
             assert_eq!(
                 packed.len(),
                 packed_len(&model.default_params),
@@ -2849,160 +2787,81 @@ mod tests {
         }
     }
 
-    /// The `log|H̃|` EBE-response correction (#274) must vanish for additive error:
-    /// `∂R/∂f = 0` ⇒ `β_j = 0` ⇒ `g^η = 0` ⇒ every `t_i[k] = 0`. This is the Δ=0
-    /// control that guarantees the correction is inert when there is no η-σ
-    /// interaction (additive residual variance), so additive-error SEs are
-    /// unchanged. Contrast: the proportional model gives a non-zero correction.
+    /// #2738: the small-change stop counts only off a collapsed radius. Each pair differs
+    /// in one input and straddles one condition. The first row is the `warfarin_bloq` tail
+    /// (rel 5.02e-7 at iteration 31, step at radius 9.5e-6), which the old
+    /// `rel_change < 1e-6 && iter > 3` rule called converged. A small step strictly inside
+    /// a collapsed radius is not convergence either: truncated CG returns such a step when
+    /// it exhausts its budget with a large residual (review of #2738), so the rule takes no
+    /// step norm at all. Mutations: drop the radius conjunct (the old rule) → the first row
+    /// passes; `>=` → `>` at the floor → the floor row fails; drop either original
+    /// conjunct → its row fails.
     #[test]
-    fn eta_response_correction_zero_for_additive_nonzero_for_proportional() {
-        let pop = make_population();
-        let eta_hat = DVector::from_vec(vec![0.15]);
-        let h = DMatrix::from_column_slice(3, 1, &[-0.20, -0.50, -0.60]);
-        let mut opts = FitOptions::default();
-        opts.interaction = true;
-        opts.mu_referencing = true;
-
-        let mu = || {
-            let mut m = HashMap::new();
-            m.insert(
-                "ETA_CL".to_string(),
-                crate::types::MuRef {
-                    theta_name: "TVCL".to_string(),
-                    transform: MuTransform::Log,
-                },
-            );
-            m
-        };
-
-        // The theta-block EBE-response correction (mu-ref shortcut) was removed
-        // in #338 Part A. The omega and sigma blocks are intentionally omitted
-        // (#1817). The correction now always returns zero.
-        let mut model = make_model();
-        model.mu_refs = mu();
-        let template = model.default_params.clone();
-        let x = pack_params(&template);
-        let bounds = compute_bounds(&template);
-        let t = subject_eta_response_correction(
-            None,
-            &x,
-            &template,
-            &model,
-            &pop,
-            0,
-            &eta_hat,
-            &h,
-            &[],
-            &bounds,
-            &opts,
-        )
-        .expect("correction computes");
-        for (k, &v) in t.iter().enumerate() {
-            assert_eq!(
-                v, 0.0,
-                "EBE-response correction must be zero at packed param {k}"
-            );
-        }
+    fn small_change_is_not_convergence_at_a_collapsed_radius() {
+        // Collapsed radius: not convergence, at any relative change.
+        assert!(!gn_small_change_converged(5.02e-7, 31, 9.5367e-6));
+        assert!(!gn_small_change_converged(4.57e-9, 16, 2.9802e-8));
+        // Same step under a radius that had not collapsed: the old verdict stands.
+        assert!(gn_small_change_converged(5.02e-7, 31, 0.5));
+        assert!(gn_small_change_converged(5.02e-7, 31, GN_COLLAPSED_RADIUS));
+        assert!(!gn_small_change_converged(5.02e-7, 31, GN_COLLAPSED_RADIUS * 0.999));
+        // The two original conditions still gate it.
+        assert!(!gn_small_change_converged(2e-6, 31, 0.5));
+        assert!(!gn_small_change_converged(5.02e-7, 3, 0.5));
+        assert!(gn_small_change_converged(5.02e-7, 4, 0.5));
     }
 
-    /// #1779: the `log|H̃|` EBE-response correction must decline through
-    /// `closed_form_fixed_ebe_grad_ok` itself, on every arm. Called with `cache = None`
-    /// (the covariance step's score assembly does) it re-derives the Almquist Laplace
-    /// cache, which carries none of the terms the gate excludes.
-    ///
-    /// Each closed cell shuts one arm of the open cell's model, so a guard spelled as
-    /// any subset of the gate fails the cell it leaves out — including the `kappas`
-    /// argument dropped for `&[]`, which the IOV cell (a real `kappa`, two occasions)
-    /// catches. The open cell fails a
-    /// guard stuck closed. Every cell has PK rows and an η, so none is decided by the
-    /// `n_eta == 0 || n_obs == 0` early return. The non-Gaussian arm needs `survival`
-    /// and is `non_gaussian::eta_response_correction_declines_through_the_fixed_ebe_gate`.
+    /// A small change at a collapsed radius (#2738) is convergence exactly when the point's
+    /// BHHH Newton decrement is at most `LATCH_MAX_PREDICTED_GAIN` (#2974). Mutations: `<=` ->
+    /// `<` -> the threshold row fails; accept `None` -> the `None` row fails; drop the gate
+    /// (always converged) -> the far-stall row fails.
     #[test]
-    fn eta_response_correction_follows_every_arm_of_the_fixed_ebe_gate() {
-        let combined = "DV ~ combined(PROP_ERR, ADD_ERR)";
-        let open = weighted_gn_model(combined, "");
-        let mut m3 = weighted_gn_model(combined, "");
-        m3.bloq_method = BloqMethod::M3;
-        let ruv_eta = weighted_gn_model(
-            &format!("{combined}\n  iiv_on_ruv = ETA_RUV"),
-            "  omega ETA_RUV ~ 0.05\n",
-        );
+    fn a_collapsed_stop_is_convergence_only_with_nothing_left_to_gain() {
+        use crate::estimation::outer_optimizer::LATCH_MAX_PREDICTED_GAIN as MAX;
+        assert!(gn_collapsed_stop_converged(Some(1e-9)));
+        assert!(gn_collapsed_stop_converged(Some(MAX)));
+        assert!(!gn_collapsed_stop_converged(Some(MAX * (1.0 + 1e-12))));
+        // #2738's warfarin_bloq stall: +10.6 OFV from the optimum, |g| 34.7.
+        assert!(!gn_collapsed_stop_converged(Some(10.6)));
+        assert!(!gn_collapsed_stop_converged(None));
+        assert!(!gn_collapsed_stop_converged(Some(f64::NAN)));
+    }
+
+    /// #1049: a stop that is not a spent budget carries its own reason and not
+    /// "max iterations reached". A cancel set before the first iteration exits through the
+    /// cancel `break`; before #1049 it also carried the budget message. The collapse
+    /// messages are non-convergence, so they classify `Critical`/`Convergence`, the class
+    /// the budget message had — dropping it must not downgrade a collapsed run.
+    #[test]
+    fn an_early_stop_does_not_claim_the_iteration_budget() {
+        use std::path::Path;
+        let model =
+            crate::parser::model_parser::parse_model_file(Path::new("examples/one_cpt_iv.ferx"))
+                .expect("model parses");
+        let pop = crate::read_nonmem_csv(Path::new("data/one_cpt_iv.csv"), None, None)
+            .expect("data loads");
+        let flag = crate::cancel::CancelFlag::new();
+        flag.cancel();
+        let opts = FitOptions {
+            method: EstimationMethod::FoceGn,
+            outer_maxiter: 5,
+            run_covariance_step: false,
+            cancel: Some(flag),
+            ..Default::default()
+        };
+        let res = run_foce_gn(&model, &pop, &model.default_params, &opts);
+        assert!(!res.converged);
+        assert!(res.warnings.iter().any(|w| w == "cancelled by user"), "{:?}", res.warnings);
         assert!(
-            ruv_eta.residual_error_eta.is_some(),
-            "fixture precondition: an η on the residual error"
+            !res.warnings.iter().any(|w| w == GN_BUDGET_WARNING),
+            "a cancel is not a spent budget: {:?}",
+            res.warnings
         );
-        let theta_ruv = weighted_gn_model(
-            "DV ~ combined(PROP_ERR, ADD_ERR * (1.0 + RUV_W * WPSE))",
-            "  theta RUV_W(0.30, 0.01, 5.0)\n",
-        );
-        assert!(
-            theta_ruv.has_theta_dependent_ruv_magnitude(),
-            "fixture precondition: a θ-dependent RUV magnitude"
-        );
-        let block_sigma = crate::parser::model_parser::parse_model_string(
-            "[parameters]\n  theta TVCL(1.0, 0.1, 10.0)\n  theta TVV(10.0, 1.0, 100.0)\n  \
-             omega ETA_CL ~ 0.04\n  block_sigma (PROP_ERR, ADD_ERR) = [0.01, 0.02, 0.25]\n\
-             [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V  = TVV\n\
-             [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  \
-             DV ~ combined(PROP_ERR, ADD_ERR)\n[covariates]\n  WPSE continuous\n",
-        )
-        .expect("block_sigma model parses");
-        assert!(
-            !block_sigma.default_params.residual_correlations.is_empty(),
-            "fixture precondition: a live residual correlation"
-        );
-        // The open model with a κ on CL, and a subject whose third row is a second
-        // occasion — the shape `kappas_per_subject[i]` is non-empty for in production.
-        let iov = crate::parser::model_parser::parse_model_string(
-            "[parameters]\n  theta TVCL(1.0, 0.1, 10.0)\n  theta TVV(10.0, 1.0, 100.0)\n  \
-             omega ETA_CL ~ 0.04\n  kappa KAPPA_CL ~ 0.02\n  sigma PROP_ERR ~ 0.10 (sd)\n  \
-             sigma ADD_ERR ~ 0.50 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL + \
-             KAPPA_CL)\n  V  = TVV\n[structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\
-             [error_model]\n  DV ~ combined(PROP_ERR, ADD_ERR)\n[covariates]\n  WPSE continuous\n",
-        )
-        .expect("IOV model parses");
-        assert_eq!(iov.n_kappa, 1, "fixture precondition: one κ");
-        let iov_kappas = [DVector::from_vec(vec![0.1]), DVector::from_vec(vec![-0.1])];
-        let pop = weighted_gn_population();
-        let mut iov_pop = weighted_gn_population();
-        iov_pop.subjects[0].occasions = vec![1, 1, 2];
-        iov_pop.subjects[0].dose_occasions = vec![1];
-        let mut opts = FitOptions::default();
-        opts.interaction = true;
-        for (label, model, pop, kappas, gate_open) in [
-            ("open", &open, &pop, &[][..], true),
-            ("IOV κ", &iov, &iov_pop, &iov_kappas[..], false),
-            ("M3", &m3, &pop, &[][..], false),
-            ("η on RUV", &ruv_eta, &pop, &[][..], false),
-            (
-                "θ-dependent RUV magnitude",
-                &theta_ruv,
-                &pop,
-                &[][..],
-                false,
-            ),
-            ("block_sigma", &block_sigma, &pop, &[][..], false),
-        ] {
-            let template = model.default_params.clone();
-            assert_eq!(
-                closed_form_fixed_ebe_grad_ok(model, &template, kappas),
-                gate_open,
-                "{label}: fixture precondition: the gate's state"
-            );
-            let n_eta = model.n_eta;
-            assert!(n_eta >= 1, "{label}: fixture precondition: an η");
-            let eta_hat = DVector::from_element(n_eta, 0.15);
-            let h = DMatrix::from_fn(3, n_eta, |r, _| -0.2 * (r + 1) as f64);
-            let x = pack_params(&template);
-            let bounds = compute_bounds(&template);
-            let t = subject_eta_response_correction(
-                None, &x, &template, model, pop, 0, &eta_hat, &h, kappas, &bounds, &opts,
-            );
-            assert_eq!(
-                t.is_some(),
-                gate_open,
-                "{label}: the correction must follow closed_form_fixed_ebe_grad_ok, got {t:?}"
-            );
+        for w in [GN_COLLAPSE_WARNING, GN_DEGENERATE_COLLAPSE_WARNING, GN_BUDGET_WARNING] {
+            let c = crate::types::classify_warning(w);
+            assert_eq!(c.severity, crate::types::WarningSeverity::Critical, "{w}");
+            assert_eq!(c.category.as_str(), "convergence", "{w}");
+            assert!(!w.contains("max iterations") || w == GN_BUDGET_WARNING);
         }
     }
 
@@ -3011,10 +2870,7 @@ mod tests {
     fn test_update_trust_radius_expands_on_good_step() {
         let (radius, accepted) = update_trust_radius(0.9, 1.0, 10.0);
         assert!(accepted, "rho=0.9 must accept");
-        assert!(
-            (radius - 2.0).abs() < 1e-12,
-            "radius must double: got {radius}"
-        );
+        assert!((radius - 2.0).abs() < 1e-12, "radius must double: got {radius}");
     }
 
     /// update_trust_radius: rho > 0.75 caps at delta_max.
@@ -3022,10 +2878,35 @@ mod tests {
     fn test_update_trust_radius_capped_at_delta_max() {
         let (radius, accepted) = update_trust_radius(0.9, 6.0, 10.0);
         assert!(accepted);
-        assert!(
-            (radius - 10.0).abs() < 1e-12,
-            "radius must be capped at 10: got {radius}"
-        );
+        assert!((radius - 10.0).abs() < 1e-12, "radius must be capped at 10: got {radius}");
+    }
+
+    /// tr_ratio: a non-finite trial OFV or a step not predicted to descend gives −1, which
+    /// `update_trust_radius` rejects; a finite predicted descent gives the plain ratio
+    /// (#2519). Reddens on `else { -1.0 }` → `1.0`, `0.25` or `0.2`; on `&&` → `||`;
+    /// on `pred_taken > 0.0` → `>= 0.0`; on dropping either operand of the `&&`; and on
+    /// `!(pred_taken <= 0.0)`, which lets a NaN `pred_taken` through.
+    #[test]
+    fn tr_ratio_rejects_a_non_finite_or_non_descending_trial() {
+        let (ofv, ok) = (10.0, 8.0);
+        let rejected = [
+            ("NaN trial OFV", ofv, f64::NAN, 1.0),
+            ("+inf trial OFV", ofv, f64::INFINITY, 1.0),
+            ("-inf trial OFV", ofv, f64::NEG_INFINITY, 1.0),
+            ("pred_taken = 0", ofv, ok, 0.0),
+            ("pred_taken < 0", ofv, ok, -0.5),
+            ("pred_taken NaN", ofv, ok, f64::NAN),
+        ];
+        for (case, ofv, ofv_try, pred) in rejected {
+            let rho = tr_ratio(ofv, ofv_try, pred);
+            assert_eq!(rho.to_bits(), (-1.0f64).to_bits(), "{case}: rho {rho}");
+            assert!(!update_trust_radius(rho, 1.0, 10.0).1, "{case}: step accepted");
+        }
+        // Finite descent: (10 − 8) / 4 = 0.5, accepted. Pins that the reject arm is not
+        // the only one reached.
+        let rho = tr_ratio(ofv, ok, 4.0);
+        assert_eq!(rho, 0.5);
+        assert!(update_trust_radius(rho, 1.0, 10.0).1);
     }
 
     /// update_trust_radius: rho < 0.25 shrinks (÷ 4) and rejects.
@@ -3033,10 +2914,7 @@ mod tests {
     fn test_update_trust_radius_shrinks_and_rejects_on_poor_step() {
         let (radius, accepted) = update_trust_radius(0.1, 1.0, 10.0);
         assert!(!accepted, "rho=0.1 must reject");
-        assert!(
-            (radius - 0.25).abs() < 1e-12,
-            "radius must quarter: got {radius}"
-        );
+        assert!((radius - 0.25).abs() < 1e-12, "radius must quarter: got {radius}");
     }
 
     /// update_trust_radius: 0.25 ≤ rho ≤ 0.75 keeps radius and accepts.
@@ -3044,10 +2922,7 @@ mod tests {
     fn test_update_trust_radius_keeps_radius_on_moderate_step() {
         let (radius, accepted) = update_trust_radius(0.5, 1.0, 10.0);
         assert!(accepted, "rho=0.5 must accept");
-        assert!(
-            (radius - 1.0).abs() < 1e-12,
-            "radius must stay at 1.0: got {radius}"
-        );
+        assert!((radius - 1.0).abs() < 1e-12, "radius must stay at 1.0: got {radius}");
     }
 
     /// update_trust_radius: rho = 0.25 exactly falls into the "keep, accept" branch
@@ -3056,10 +2931,7 @@ mod tests {
     fn test_update_trust_radius_boundary_rho_0_25() {
         let (radius, accepted) = update_trust_radius(0.25, 1.0, 10.0);
         assert!(accepted, "rho=0.25 must accept (boundary of shrink branch)");
-        assert!(
-            (radius - 1.0).abs() < 1e-12,
-            "radius must stay at 1.0 for rho=0.25: got {radius}"
-        );
+        assert!((radius - 1.0).abs() < 1e-12, "radius must stay at 1.0 for rho=0.25: got {radius}");
     }
 
     /// update_trust_radius: rho = 0.75 exactly falls into the "keep, accept" branch
@@ -3068,19 +2940,306 @@ mod tests {
     fn test_update_trust_radius_boundary_rho_0_75() {
         let (radius, accepted) = update_trust_radius(0.75, 1.0, 10.0);
         assert!(accepted, "rho=0.75 must accept (boundary of expand branch)");
-        assert!(
-            (radius - 1.0).abs() < 1e-12,
-            "radius must stay at 1.0 for rho=0.75: got {radius}"
+        assert!((radius - 1.0).abs() < 1e-12, "radius must stay at 1.0 for rho=0.75: got {radius}");
+    }
+
+    /// #2777: a coordinate on a bound is held only when `−grad` points out of the box.
+    /// Each bound is checked on both signs of the gradient, and an interior coordinate
+    /// with either sign stays free.
+    #[test]
+    fn bound_active_outward_holds_only_coordinates_pushed_out_of_the_box() {
+        let bounds = PackedBounds { lower: vec![0.0; 6], upper: vec![1.0; 6] };
+        let x = [1.0, 1.0, 0.0, 0.0, 0.5, 0.5];
+        let grad = DVector::from_vec(vec![-1.0, 1.0, 1.0, -1.0, -1.0, 1.0]);
+        assert_eq!(
+            bound_active_outward(&x, &grad, &bounds),
+            vec![true, false, true, false, false, false]
         );
     }
 
-    /// Verify that build_gn_system returns a gradient and BHHH Hessian with
-    /// correct dimensions and that the gradient matches a sequential central-FD
-    /// reference to within numerical noise.
+    /// #2777: the held coordinate gets `delta = 0` from the subproblem, and the rest of
+    /// the step is the one the reduced system gives.
+    #[test]
+    fn a_held_coordinate_does_not_move_in_the_trust_region_step() {
+        let mut g = DVector::from_vec(vec![-2.0, 1.0]);
+        let mut h = DMatrix::from_row_slice(2, 2, &[2.0, 0.5, 0.5, 1.0]);
+        hold_coordinate(&mut g, &mut h, 0);
+        assert_eq!(g, DVector::from_vec(vec![0.0, 1.0]));
+        assert_eq!(h, DMatrix::from_row_slice(2, 2, &[1.0, 0.0, 0.0, 1.0]));
+        let step = solve_trust_region_subproblem(&g, &h, 10.0, 10);
+        assert_eq!(step[0], 0.0);
+        assert!((step[1] + 1.0).abs() < 1e-12, "got {step:?}");
+        // −gᵀs − ½sᵀHs at s = (0, −1): 1 − 0.5.
+        assert!((model_reduction(&g, &h, &step) - 0.5).abs() < 1e-12);
+    }
+
+    /// #2777: rho is measured against the step taken. With coordinate 0 already on its
+    /// upper bound, the clamp turns the proposed `(1, −1)` into `(0, −1)`; the reduction
+    /// must be the model's on `(0, −1)`, here 0.5, not on `(1, −1)` (1.5), which credits
+    /// the coordinate that never moved. The scale divides the taken step back into the
+    /// model's space.
+    #[test]
+    fn the_predicted_reduction_is_for_the_clamped_step() {
+        let g = DVector::from_vec(vec![-2.0, 1.0]);
+        let h = DMatrix::from_row_slice(2, 2, &[2.0, 0.0, 0.0, 1.0]);
+        let x = [1.0, 0.0];
+        let x_try = [1.0, -1.0];
+        assert!((taken_step_reduction(&g, &h, &x, &x_try, &[1.0, 1.0]) - 0.5).abs() < 1e-12);
+        assert!((model_reduction(&g, &h, &DVector::from_vec(vec![1.0, -1.0])) - 1.5).abs() < 1e-12);
+        // Scale 2 on coordinate 1: the taken −1 is −0.5 in the model's space,
+        // −gᵀs − ½sᵀHs = 0.5 − 0.125.
+        assert!((taken_step_reduction(&g, &h, &x, &x_try, &[1.0, 2.0]) - 0.375).abs() < 1e-12);
+    }
+
+    /// #2777: a step that crosses a bound before the coordinate is active is judged on
+    /// the step taken. Unbounded, this fixture's TVV ends at 49.868 from its start of 50;
+    /// a lower bound of 49.95 sits between the two, so the first step clamps TVV. On the
+    /// taken step the first iteration is accepted and the fit moves onto the bound; on
+    /// the unclamped prediction rho credits the clamped share and rejects it, and the
+    /// one-iteration fit stays at the start.
+    #[test]
+    fn a_step_clamped_by_a_bound_is_judged_on_the_step_taken() {
+        let mut model = make_model();
+        model.default_params.theta_lower[1] = 49.9999;
+        model.default_params.omega_fixed = vec![true];
+        model.default_params.sigma_fixed = vec![true];
+        let pop = make_population();
+        let opts = FitOptions {
+            method: EstimationMethod::FoceGn,
+            outer_maxiter: 1,
+            run_covariance_step: false,
+            ..Default::default()
+        };
+        let res = run_foce_gn(&model, &pop, &model.default_params, &opts);
+        assert!(
+            (res.params.theta[1] / 49.9999 - 1.0).abs() < 1e-12,
+            "the first step must be accepted onto the TVV bound: TVV = {}",
+            res.params.theta[1]
+        );
+    }
+
+    /// #2777: a subject is dominant only when its scaled `‖tᵢ‖∞` is at least 10× every
+    /// other subject's *and* it outweighs the rest of the gradient on some coordinate.
+    /// Each condition is broken alone, and the passing case is the issue's measured one
+    /// (4919 against 1.0 on TVQ, the rest of the gradient −184).
+    #[test]
+    fn dominant_ebe_response_subject_needs_both_dominance_and_direction() {
+        let scale = [1.0, 1.0];
+        let free = [true, true];
+        let others = vec![vec![1.0, 0.2]; 4];
+        let with = |t: Vec<f64>| {
+            let mut all = others.clone();
+            all.insert(2, t);
+            all
+        };
+        // grad = 2·Σtᵢ + rest, with rest = (−184 − 8, 30) so the rest of the gradient
+        // on k = 0 is −184 once the dominant 2·4919 is removed.
+        let grad_for = |ts: &[Vec<f64>], rest: [f64; 2]| {
+            DVector::from_iterator(
+                2,
+                (0..2).map(|k| rest[k] + 2.0 * ts.iter().map(|t| t[k]).sum::<f64>()),
+            )
+        };
+        let ts = with(vec![4919.0, 3.0]);
+        let g = grad_for(&ts, [-192.0, 30.0]);
+        assert_eq!(dominant_ebe_response_subject(&ts, &g, &scale, &free), Some(2));
+
+        // Under 10× the runner-up: not dominant.
+        let ts = with(vec![9.0, 0.0]);
+        let g = grad_for(&ts, [-192.0, 30.0]);
+        assert_eq!(dominant_ebe_response_subject(&ts, &g, &scale, &free), None);
+
+        // Dominant over the subjects, but the rest of the gradient outweighs it on
+        // every coordinate.
+        let ts = with(vec![4919.0, 3.0]);
+        let g = grad_for(&ts, [1e5, 1e5]);
+        assert_eq!(dominant_ebe_response_subject(&ts, &g, &scale, &free), None);
+
+        // The comparison is made in the scaled space the step is solved in: the same
+        // `tᵢ` stops dominating when its coordinate is scaled down below the others'.
+        let ts = with(vec![4919.0, 0.0]);
+        let g = grad_for(&ts, [-192.0, 30.0]);
+        assert_eq!(dominant_ebe_response_subject(&ts, &g, &[1e-4, 1.0], &free), None);
+
+        // A held or FIX coordinate does not count (#2777 review). Each mask is broken
+        // alone. Norm: dominant only through coordinate 0; on coordinate 1 alone its 1.0
+        // is 5× the others' 0.2, under the ratio, while it does outweigh the rest of the
+        // gradient there (rest 0 once its 2·1.0 is removed), so only the norm's mask
+        // rejects it.
+        let ts = with(vec![4919.0, 1.0]);
+        let g = grad_for(&ts, [-192.0, -1.6]);
+        assert_eq!(
+            dominant_ebe_response_subject(&ts, &g, &scale, &[false, true]),
+            None,
+            "the norm must read only free coordinates"
+        );
+        // Direction: dominant on both coordinates, but outweighs the rest only on 0.
+        let ts = with(vec![4919.0, 4919.0]);
+        let g = grad_for(&ts, [-192.0, 1e6]);
+        assert_eq!(dominant_ebe_response_subject(&ts, &g, &scale, &[true, true]), Some(2));
+        assert_eq!(
+            dominant_ebe_response_subject(&ts, &g, &scale, &[false, true]),
+            None,
+            "the direction test must read only free coordinates"
+        );
+
+        // One subject has nothing to be dominant over; a non-finite `tᵢ` is not ranked.
+        let one = vec![vec![4919.0, 0.0]];
+        assert_eq!(
+            dominant_ebe_response_subject(&one, &grad_for(&one, [0.0, 0.0]), &scale, &free),
+            None
+        );
+        let ts = with(vec![f64::NAN, 0.0]);
+        assert_eq!(dominant_ebe_response_subject(&ts, &DVector::zeros(2), &scale, &free), None);
+    }
+
+    pub(super) fn warfarin_for_gn(n_subj: usize) -> (CompiledModel, Population, FitOptions) {
+        let (model, pop, opts) = crate::estimation::inner_optimizer::test_helpers::load_iov_fixture(
+            include_str!("../../examples/warfarin.ferx"),
+            "data/warfarin.csv",
+            n_subj,
+        );
+        let opts = FitOptions {
+            interaction: true,
+            method: EstimationMethod::FoceGn,
+            run_covariance_step: false,
+            ..opts
+        };
+        (model, pop, opts)
+    }
+
+    /// #2978 review, item 6: a rejected step leaves `x` and the modes where they were, so the
+    /// rows are not rebuilt for the next iteration; they are rebuilt after an accepted step.
+    /// The fixture must contain a rejection (asserted), else the absence of `R` then `B` is
+    /// vacuous. Mutation: drop the `rows_at_x` keep (`rows_at_x = None` on every iteration) and
+    /// a `B` follows the `R`.
+    #[test]
+    #[cfg_attr(
+        not(feature = "slow-tests"),
+        ignore = "slow: a GN population fit; opt in with --features slow-tests"
+    )]
+    fn gn_keeps_its_rows_across_a_rejected_step() {
+        let (model, pop, opts) = warfarin_for_gn(6);
+        let opts = FitOptions { outer_maxiter: 30, ..opts };
+        GN_LOG.with(|l| l.borrow_mut().clear());
+        let _ = run_foce_gn(&model, &pop, &model.default_params, &opts);
+        let log = GN_LOG.with(|l| l.borrow().clone());
+        eprintln!("GN step log: {log}");
+        assert!(log.contains('R'), "fixture precondition: a step is rejected: {log}");
+        assert!(log.contains("AB"), "rows are rebuilt at a new point: {log}");
+        assert!(
+            !log.contains("RB"),
+            "rows were rebuilt at an unchanged x after a rejection: {log}"
+        );
+    }
+
+    /// #2978 review, item 4: a subject taken back (#2777) has its row built as the fixed-mode
+    /// score `gᵢ` directly (no `dᵢ` computed and swapped out), every other row stays `dᵢ`
+    /// bit for bit. The fixture keeps `gᵢ` and `dᵢ` visibly apart (asserted). Mutation: ignore
+    /// the `raw` list in `gn_subject_rows` and the taken-back row stays `dᵢ`.
+    #[test]
+    fn a_taken_back_subjects_row_is_its_raw_score_and_the_rest_keep_theirs() {
+        let (model, pop, opts) = warfarin_for_gn(3);
+        let template = &model.default_params;
+        let x = pack_params(template);
+        let bounds = compute_bounds(template);
+        let mu_k = compute_mu_k(&model, &template.theta, opts.mu_referencing);
+        let (mut etas, mut hs) = (Vec::new(), Vec::new());
+        for s in &pop.subjects {
+            let ebe = crate::estimation::inner_optimizer::find_ebe_for_stage(
+                &model,
+                s,
+                template,
+                1000,
+                1e-12,
+                None,
+                Some(&mu_k),
+                0,
+                &opts,
+            );
+            etas.push(ebe.eta);
+            hs.push(ebe.h_matrix);
+        }
+        let kappas = vec![vec![]; pop.subjects.len()];
+        let all = gn_subject_rows(&x, template, &model, &pop, &etas, &kappas, &bounds, &opts, &[]);
+        let taken = gn_subject_rows(
+            &x,
+            template,
+            &model,
+            &pop,
+            &etas,
+            &kappas,
+            &bounds,
+            &opts,
+            &[(1, &hs[1])],
+        );
+        let (_, mut g) = subject_nll_pop_grad(
+            &x,
+            template,
+            &model,
+            &pop,
+            1,
+            &etas[1],
+            &hs[1],
+            &[],
+            &bounds,
+            &opts,
+        );
+        zero_fixed(&mut g, &packed_fixed_mask(template));
+        assert_eq!(taken[0], all[0], "subject 0 keeps its row");
+        assert_eq!(taken[2], all[2], "subject 2 keeps its row");
+        assert_eq!(taken[1], g, "the taken-back row is the raw score");
+        assert!(taken[1].iter().chain(&all[1]).all(|v| v.is_finite()), "rows finite");
+        let gap = taken[1].iter().zip(&all[1]).fold(0.0_f64, |m, (a, b)| m.max((a - b).abs())); // nan-ok: asserted finite above
+        eprintln!("taken-back row vs total derivative: {gap:.3e}");
+        assert!(gap > 1e-3, "fixture precondition: gᵢ and dᵢ differ: {gap:.3e}");
+    }
+
+    /// #2978 review, item 5: the #2777 take-back applies where the pre-#2974 EBE-response
+    /// term `tᵢ` could be non-zero (FOCEI with η, a TTE / discrete endpoint, IOV), not to a
+    /// Gaussian FOCE subject, whose raw score is the Sheiner–Beal fixed-mode score and not the
+    /// FOCE gradient. Each guard conjunct is read on both sides.
+    #[test]
+    fn the_take_back_applies_only_where_the_raw_score_is_the_pre_2974_row() {
+        let foce = FitOptions { interaction: false, ..FitOptions::default() };
+        let focei = FitOptions { interaction: true, ..FitOptions::default() };
+        let model = make_model();
+        assert!(model.n_eta > 0 && model.n_kappa == 0);
+        assert!(take_back_applies(&model, &focei), "FOCEI with η");
+        assert!(!take_back_applies(&model, &foce), "Gaussian FOCE without IOV");
+        let mut iov = make_model();
+        iov.n_kappa = 1;
+        assert!(take_back_applies(&iov, &foce), "IOV under FOCE");
+        let mut eta_free = make_model();
+        eta_free.n_eta = 0;
+        assert!(!take_back_applies(&eta_free, &focei), "no η");
+    }
+
+    /// `build_gn_system` returns a gradient and BHHH Hessian of the right shape, a symmetric
+    /// matrix, and a gradient equal to the central difference of the population objective with
+    /// every subject's FOCE mode re-solved at each probe — the total derivative GN steps along
+    /// since #2974 (FOCE included).
+    ///
+    /// On `examples/warfarin.ferx`, which the adjoint serves, so the system's rows are the
+    /// adjoint's and the oracle (a population-level reconverged difference) is an independent
+    /// computation; on the hand-built [`make_model`], which is outside the adjoint's scope, the
+    /// rows are themselves a reconverged difference and the comparison would be one finite
+    /// difference against another (#2978 review). The precondition asserts the adjoint is the
+    /// path under test.
     #[test]
     fn test_build_gn_system_gradient_matches_fd_reference() {
-        let model = make_model();
-        let population = make_population();
+        let (model, population, options) =
+            crate::estimation::inner_optimizer::test_helpers::load_iov_fixture(
+                include_str!("../../examples/warfarin.ferx"),
+                "data/warfarin.csv",
+                4,
+            );
+        let options = FitOptions { interaction: false, ..options };
+        assert!(
+            crate::sens::provider::analytic_outer_gradient_available(&model)
+                && GradientMethod::effective(&model, &options) != GradientMethod::Fd,
+            "fixture precondition: the rows come from the adjoint, not a reconverged difference"
+        );
         let template = &model.default_params;
         let n_subj = population.subjects.len();
 
@@ -3088,15 +3247,24 @@ mod tests {
         let bounds = compute_bounds(template);
         let n = x.len();
 
-        // h_matrix shape: (n_obs × n_eta) — here 3 observations, 1 eta
-        let n_obs = 3;
-        let n_eta = 1;
-        let eta_hats: Vec<DVector<f64>> = (0..n_subj).map(|_| DVector::zeros(n_eta)).collect();
-        let h_matrices: Vec<nalgebra::DMatrix<f64>> = (0..n_subj)
-            .map(|_| nalgebra::DMatrix::zeros(n_obs, n_eta))
-            .collect();
+        let mu_k = compute_mu_k(&model, &template.theta, options.mu_referencing);
+        let (mut eta_hats, mut h_matrices) = (Vec::new(), Vec::new());
+        for s in &population.subjects {
+            let ebe = crate::estimation::inner_optimizer::find_ebe_for_stage(
+                &model,
+                s,
+                template,
+                1000,
+                1e-12,
+                None,
+                Some(&mu_k),
+                0,
+                &options,
+            );
+            eta_hats.push(ebe.eta);
+            h_matrices.push(ebe.h_matrix);
+        }
         let kappas: Vec<Vec<DVector<f64>>> = vec![vec![]; n_subj];
-        let options = FitOptions::default();
 
         let (grad, h_bhhh) = build_gn_system(
             &x,
@@ -3104,18 +3272,14 @@ mod tests {
             &model,
             &population,
             &eta_hats,
-            &h_matrices,
             &kappas,
             &bounds,
             &options,
         );
 
-        // Dimensions
         assert_eq!(grad.len(), n);
         assert_eq!(h_bhhh.nrows(), n);
         assert_eq!(h_bhhh.ncols(), n);
-
-        // BHHH Hessian must be symmetric and positive semi-definite (all eigenvalues >= 0)
         for i in 0..n {
             for j in 0..n {
                 assert!(
@@ -3124,64 +3288,25 @@ mod tests {
                 );
             }
         }
-
-        // Gradient must be finite
-        for (k, g) in grad.iter().enumerate() {
-            assert!(g.is_finite(), "gradient[{k}] is not finite");
+        let reference = crate::estimation::outer_optimizer::reconverged_fd_gradient(
+            &x,
+            template,
+            &model,
+            &population,
+            &eta_hats,
+            &kappas,
+            &bounds,
+            &options,
+        );
+        let mut worst = 0.0f64;
+        for (j, (g, r)) in grad.iter().zip(&reference).enumerate() {
+            assert!(g.is_finite() && r.is_finite(), "gradient[{j}]: {g} vs {r}");
+            let rel = (g - r).abs() / (1.0 + r.abs());
+            assert!(rel.is_finite(), "gradient[{j}]: gap {rel}");
+            worst = worst.max(rel);
+            assert!(rel < 1e-5, "gradient[{j}]: GN {g:.6e}, reconverged FD {r:.6e}, rel {rel:.2e}");
         }
-
-        // Cross-check: sequential central-FD reference must agree with the
-        // parallel result to within FD numerical noise (~1e-6 relative).
-        let eps = 1e-4;
-        for j in 0..n {
-            let mut xp = x.clone();
-            let mut xm = x.clone();
-            xp[j] += eps * (1.0 + x[j].abs());
-            xm[j] -= eps * (1.0 + x[j].abs());
-            let actual_2h = xp[j] - xm[j];
-
-            let params_p = unpack_params(&xp, template);
-            let params_m = unpack_params(&xm, template);
-
-            let nll_p: f64 = (0..n_subj)
-                .map(|i| {
-                    subject_nll_at(
-                        &model,
-                        &population,
-                        i,
-                        &params_p,
-                        &eta_hats[i],
-                        &h_matrices[i],
-                        &[],
-                        &options,
-                    )
-                })
-                .sum();
-            let nll_m: f64 = (0..n_subj)
-                .map(|i| {
-                    subject_nll_at(
-                        &model,
-                        &population,
-                        i,
-                        &params_m,
-                        &eta_hats[i],
-                        &h_matrices[i],
-                        &[],
-                        &options,
-                    )
-                })
-                .sum();
-
-            let ref_grad_j = 2.0 * (nll_p - nll_m) / actual_2h;
-            let tol = 1e-4 * (1.0 + ref_grad_j.abs());
-            assert!(
-                (grad[j] - ref_grad_j).abs() < tol,
-                "gradient[{j}]: parallel={:.6e}, reference={:.6e}, diff={:.2e}",
-                grad[j],
-                ref_grad_j,
-                (grad[j] - ref_grad_j).abs()
-            );
-        }
+        eprintln!("GN gradient vs reconverged FD: worst rel {worst:.3e}");
     }
 
     /// Verify that the analytical gradient path agrees with central FD to tight
@@ -3195,7 +3320,6 @@ mod tests {
 
         let x = pack_params(template);
         let bounds = compute_bounds(template);
-        let n = x.len();
 
         let n_obs = 3;
         let n_eta = 1;
@@ -3231,53 +3355,23 @@ mod tests {
             &[],
             &options,
         );
-        assert!(
-            (nll_an - nll_ref).abs() < 1e-10,
-            "nll mismatch: {nll_an} vs {nll_ref}"
+        assert!((nll_an - nll_ref).abs() < 1e-10, "nll mismatch: {nll_an} vs {nll_ref}");
+
+        // Omega and sigma components should be machine-accurate; theta can
+        // differ due to forward vs central FD — allow 1% relative tolerance.
+        assert_grad_matches_central_fd(
+            "analytical",
+            &grad_an,
+            &x,
+            template,
+            &model,
+            &population,
+            &eta_hat,
+            &h_matrix,
+            &options,
+            1e-5,
+            0.01,
         );
-
-        let eps = 1e-5;
-        for j in 0..n {
-            let mut xp = x.clone();
-            let mut xm = x.clone();
-            xp[j] += eps * (1.0 + x[j].abs());
-            xm[j] -= eps * (1.0 + x[j].abs());
-            let actual_2h = xp[j] - xm[j];
-            let pp = unpack_params(&xp, template);
-            let pm = unpack_params(&xm, template);
-            let np = subject_nll_at(
-                &model,
-                &population,
-                0,
-                &pp,
-                &eta_hat,
-                &h_matrix,
-                &[],
-                &options,
-            );
-            let nm = subject_nll_at(
-                &model,
-                &population,
-                0,
-                &pm,
-                &eta_hat,
-                &h_matrix,
-                &[],
-                &options,
-            );
-            let ref_j = (np - nm) / actual_2h;
-
-            // Omega and sigma components should be machine-accurate; theta can
-            // differ due to forward vs central FD — allow 1% relative tolerance.
-            let tol = 0.01 * (1.0 + ref_j.abs()).max(1e-8);
-            assert!(
-                (grad_an[j] - ref_j).abs() < tol,
-                "analytical grad[{j}]: {:.6e}, fd ref: {:.6e}, diff: {:.2e}",
-                grad_an[j],
-                ref_j,
-                (grad_an[j] - ref_j).abs()
-            );
-        }
     }
 
     /// Verify that the analytical gradient is correct when H is non-zero —
@@ -3291,7 +3385,6 @@ mod tests {
 
         let x = pack_params(template);
         let bounds = compute_bounds(template);
-        let n = x.len();
 
         let n_obs = 3;
         let n_eta = 1;
@@ -3331,52 +3424,22 @@ mod tests {
             &[],
             &options,
         );
-        assert!(
-            (nll_an - nll_ref).abs() < 1e-10,
-            "nll mismatch: {nll_an} vs {nll_ref}"
-        );
+        assert!((nll_an - nll_ref).abs() < 1e-10, "nll mismatch: {nll_an} vs {nll_ref}");
 
         // Gradient must agree with central-FD reference
-        let eps = 1e-5;
-        for j in 0..n {
-            let mut xp = x.clone();
-            let mut xm = x.clone();
-            xp[j] += eps * (1.0 + x[j].abs());
-            xm[j] -= eps * (1.0 + x[j].abs());
-            let actual_2h = xp[j] - xm[j];
-            let pp = unpack_params(&xp, template);
-            let pm = unpack_params(&xm, template);
-            let np = subject_nll_at(
-                &model,
-                &population,
-                0,
-                &pp,
-                &eta_hat,
-                &h_matrix,
-                &[],
-                &options,
-            );
-            let nm = subject_nll_at(
-                &model,
-                &population,
-                0,
-                &pm,
-                &eta_hat,
-                &h_matrix,
-                &[],
-                &options,
-            );
-            let ref_j = (np - nm) / actual_2h;
-
-            let tol = 0.01 * (1.0 + ref_j.abs()).max(1e-8);
-            assert!(
-                (grad_an[j] - ref_j).abs() < tol,
-                "nonzero-H: analytical grad[{j}]={:.6e}, fd ref={:.6e}, diff={:.2e}",
-                grad_an[j],
-                ref_j,
-                (grad_an[j] - ref_j).abs()
-            );
-        }
+        assert_grad_matches_central_fd(
+            "nonzero-H: analytical",
+            &grad_an,
+            &x,
+            template,
+            &model,
+            &population,
+            &eta_hat,
+            &h_matrix,
+            &options,
+            1e-5,
+            0.01,
+        );
     }
 
     /// (Previously verified the analytical gradient under `interaction=true`;
@@ -3392,7 +3455,6 @@ mod tests {
 
         let x = pack_params(template);
         let bounds = compute_bounds(template);
-        let n = x.len();
 
         let n_obs = 3;
         let n_eta = 1;
@@ -3430,46 +3492,19 @@ mod tests {
             "interaction nll mismatch: {nll_an} vs {nll_ref}"
         );
 
-        let eps = 1e-5;
-        for j in 0..n {
-            let mut xp = x.clone();
-            let mut xm = x.clone();
-            xp[j] += eps * (1.0 + x[j].abs());
-            xm[j] -= eps * (1.0 + x[j].abs());
-            let actual_2h = xp[j] - xm[j];
-            let pp = unpack_params(&xp, template);
-            let pm = unpack_params(&xm, template);
-            let np = subject_nll_at(
-                &model,
-                &population,
-                0,
-                &pp,
-                &eta_hat,
-                &h_matrix,
-                &[],
-                &options,
-            );
-            let nm = subject_nll_at(
-                &model,
-                &population,
-                0,
-                &pm,
-                &eta_hat,
-                &h_matrix,
-                &[],
-                &options,
-            );
-            let ref_j = (np - nm) / actual_2h;
-
-            let tol = 0.01 * (1.0 + ref_j.abs()).max(1e-8);
-            assert!(
-                (grad_an[j] - ref_j).abs() < tol,
-                "interaction: analytical grad[{j}]={:.6e}, fd ref={:.6e}, diff={:.2e}",
-                grad_an[j],
-                ref_j,
-                (grad_an[j] - ref_j).abs()
-            );
-        }
+        assert_grad_matches_central_fd(
+            "interaction: analytical",
+            &grad_an,
+            &x,
+            template,
+            &model,
+            &population,
+            &eta_hat,
+            &h_matrix,
+            &options,
+            1e-5,
+            0.01,
+        );
     }
 
     /// Verify that `subject_nll_pop_grad` returns (nll, gradient) where the
@@ -3483,7 +3518,6 @@ mod tests {
 
         let x = pack_params(template);
         let bounds = compute_bounds(template);
-        let n = x.len();
 
         let n_obs = 3;
         let n_eta = 1;
@@ -3518,10 +3552,7 @@ mod tests {
             &[],
             &options,
         );
-        assert!(
-            (nll - nll_ref).abs() < 1e-12,
-            "nll mismatch: {nll} vs {nll_ref}"
-        );
+        assert!((nll - nll_ref).abs() < 1e-12, "nll mismatch: {nll} vs {nll_ref}");
 
         // Gradient must be finite
         for (j, g) in grad.iter().enumerate() {
@@ -3529,46 +3560,270 @@ mod tests {
         }
 
         // Each gradient component must agree with sequential central-FD reference
-        let eps = 1e-4;
-        for j in 0..n {
-            let mut xp = x.clone();
-            let mut xm = x.clone();
-            xp[j] += eps * (1.0 + x[j].abs());
-            xm[j] -= eps * (1.0 + x[j].abs());
-            let actual_2h = xp[j] - xm[j];
+        assert_grad_matches_central_fd(
+            "grad",
+            &grad,
+            &x,
+            template,
+            &model,
+            &population,
+            &eta_hat,
+            &h_matrix,
+            &options,
+            1e-4,
+            1e-4,
+        );
+    }
 
-            let params_p = unpack_params(&xp, template);
-            let params_m = unpack_params(&xm, template);
-            let nll_p = subject_nll_at(
-                &model,
-                &population,
-                0,
-                &params_p,
-                &eta_hat,
-                &h_matrix,
-                &[],
-                &options,
-            );
-            let nll_m = subject_nll_at(
-                &model,
-                &population,
-                0,
-                &params_m,
-                &eta_hat,
-                &h_matrix,
-                &[],
-                &options,
-            );
-            let ref_j = (nll_p - nll_m) / actual_2h;
-
-            let tol = 1e-4 * (1.0 + ref_j.abs());
+    /// #2740 / #2974: on a Gaussian FOCEI model GN's per-subject row `dᵢ` must be the total
+    /// derivative of the objective it evaluates — the central difference of the subject NLL
+    /// with η̂ re-solved warm at every point (`subject_reconverged_fd_gradient`) — not the
+    /// fixed-EBE score.
+    ///
+    /// One example per path the defect lived on: `warfarin_bloq` (M3, the kernel score,
+    /// where `tᵢ` was zero), `schnider` and `pkpd_nonmem` (the Almquist closed form, whose
+    /// correction drops cross terms and has no Ω/σ block; `pkpd_nonmem` also per-CMT
+    /// error). Taken at the initial estimates, away from the optimum, where the trust
+    /// region collapsed. Each case also asserts the **old** gradient misses the oracle by
+    /// far more than the tolerance, so the test fails on the pre-#2740 routing.
+    #[test]
+    fn gn_gradient_is_the_total_derivative_on_gaussian_focei_models() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let cases = [
+            ("examples/warfarin_bloq.ferx", "data/warfarin_bloq.csv"),
+            ("examples/schnider.ferx", "data/schnider_propofol.csv"),
+            ("examples/pkpd_nonmem.ferx", "data/pkpd_nonmem.csv"),
+        ];
+        for (m, d) in cases {
+            let prep =
+                crate::api::prepare_run(&format!("{root}/{m}"), Some(&format!("{root}/{d}")))
+                    .unwrap();
+            let model = &prep.parsed.model;
+            let template = &prep.init_params;
+            let options = &prep.parsed.fit_options;
             assert!(
-                (grad[j] - ref_j).abs() < tol,
-                "grad[{j}]: subject_nll_pop_grad={:.6e}, ref={:.6e}",
-                grad[j],
-                ref_j,
+                options.interaction && model.n_eta > 0,
+                "{m}: fixture precondition: FOCEI with η"
+            );
+            assert!(
+                !fixed_ebe_score_drops_ebe_response(model),
+                "{m}: fixture precondition: Gaussian, outside the #1778 routing"
+            );
+            let x = pack_params(template);
+            let bounds = compute_bounds(template);
+            let pt = crate::sens::ode_provider::adjoint::PackedPoint::new(template, &x);
+            let (mut worst_new, mut worst_old) = (0.0f64, 0.0f64);
+            for i in 0..3 {
+                let s = &prep.population.subjects[i];
+                let ebe = crate::estimation::inner_optimizer::find_ebe(
+                    model, s, template, 500, 1e-10, None, None, 0,
+                );
+                let (_, gi) = subject_nll_pop_grad(
+                    &x,
+                    template,
+                    model,
+                    &prep.population,
+                    i,
+                    &ebe.eta,
+                    &ebe.h_matrix,
+                    &[],
+                    &bounds,
+                    options,
+                );
+                let di = crate::estimation::covariance::subject_total_score(
+                    &x,
+                    template,
+                    model,
+                    &prep.population,
+                    i,
+                    &ebe.eta,
+                    &[],
+                    pt.as_ref(),
+                    &bounds,
+                    options,
+                );
+                let fd = crate::estimation::outer_optimizer::subject_reconverged_fd_gradient(
+                    &x, template, model, s, &ebe.eta, &bounds, options,
+                );
+                let tag = format!("{m} subject {i}");
+                assert!(
+                    gi.iter().chain(&di).chain(&fd).all(|v| v.is_finite()),
+                    "{tag}: every side must be finite: g {gi:?}, d {di:?}, fd {fd:?}"
+                );
+                assert!(fd.iter().all(|e| e.is_finite()));
+                let scale = fd.iter().fold(1.0f64, |a, v| a.max(v.abs()));
+                for k in 0..x.len() {
+                    let new = (di[k] - fd[k]).abs() / scale;
+                    let old = (gi[k] - fd[k]).abs() / scale;
+                    assert!(new.is_finite() && old.is_finite(), "{tag}: coordinate {k}");
+                    worst_new = worst_new.max(new);
+                    worst_old = worst_old.max(old);
+                }
+            }
+            // Measured (Linux, #2740): new 1.1e-7 / 2.2e-5 / 2.6e-6 for warfarin_bloq / schnider /
+            // pkpd_nonmem — the new bound is the central difference's own truncation with ~5×
+            // headroom. "old" is the fixed-mode score `gᵢ` alone, which GN's BHHH matrix used
+            // before #2974; the floor sits below it.
+            eprintln!("[#2740] {m}: new {worst_new:.3e}, old {worst_old:.3e} (rel. to ‖fd‖∞)");
+            assert!(worst_new < 1e-4, "{m}: GN gradient vs reconverged FD {worst_new:.3e}");
+            assert!(
+                worst_old > 1e-2,
+                "{m}: the old gradient must miss the oracle (non-degenerate fixture), \
+                 got {worst_old:.3e}"
             );
         }
+    }
+
+    /// #2740 review / #2974: the per-subject row (`covariance::subject_total_score`, GN's and
+    /// the covariance `S`'s) must honour `gradient = fd` from every source the rest of the
+    /// crate reads — the model's flag, the caller's `FitOptions`, and the fit-scoped flag
+    /// `fit()` arms on its threads — by taking the reconverged difference instead of the
+    /// adjoint. Each forced side must equal the difference **bit for bit**; the unforced
+    /// control must equal the adjoint called directly, which differs from the difference in
+    /// the bits. A gate that ignores one source fails that side alone (each names itself).
+    #[test]
+    fn total_derivative_row_honours_forced_fd_from_every_source() {
+        use crate::sens::ode_provider::adjoint;
+        let root = env!("CARGO_MANIFEST_DIR");
+        let prep = crate::api::prepare_run(
+            &format!("{root}/examples/warfarin_bloq.ferx"),
+            Some(&format!("{root}/data/warfarin_bloq.csv")),
+        )
+        .unwrap();
+        let base_model = &prep.parsed.model;
+        assert!(
+            crate::sens::provider::analytic_outer_gradient_available(base_model),
+            "fixture precondition: the adjoint serves this model"
+        );
+        let template = &prep.init_params;
+        let x = pack_params(template);
+        let bounds = compute_bounds(template);
+        let s = &prep.population.subjects[0];
+        let base_opts = prep.parsed.fit_options.clone();
+        let ebe = crate::estimation::inner_optimizer::find_ebe(
+            base_model, s, template, 500, 1e-10, None, None, 0,
+        );
+        let pt = adjoint::PackedPoint::new(template, &x).unwrap();
+        let row = |model: &CompiledModel, opts: &FitOptions| {
+            let d = crate::estimation::covariance::subject_total_score(
+                &x,
+                template,
+                model,
+                &prep.population,
+                0,
+                &ebe.eta,
+                &[],
+                Some(&pt),
+                &bounds,
+                opts,
+            );
+            let fd = crate::estimation::outer_optimizer::subject_reconverged_fd_gradient(
+                &x, template, model, s, &ebe.eta, &bounds, opts,
+            );
+            (d, fd)
+        };
+
+        // Unforced control: the adjoint, bit for bit.
+        let (d, fd) = row(base_model, &base_opts);
+        let di = adjoint::subject_adjoint_gradient_at(
+            base_model,
+            s,
+            &pt,
+            ebe.eta.as_slice(),
+            adjoint::Objective::Focei,
+        )
+        .expect("in the adjoint's scope");
+        assert!(d.iter().chain(&di).chain(&fd).all(|v| v.is_finite()));
+        assert_eq!(d, di, "unforced: the row must be the adjoint's");
+        assert_ne!(d, fd, "fixture precondition: adjoint and FD differ in the bits");
+
+        // Forced, one source at a time.
+        let fd_opts = FitOptions { gradient_method: GradientMethod::Fd, ..base_opts.clone() };
+        let (d, fd) = row(base_model, &fd_opts);
+        assert_eq!(d, fd, "FitOptions gradient = fd must take the reconverged FD");
+        {
+            let _armed = crate::types::arm_forced_fd(true);
+            let (d, fd) = row(base_model, &base_opts);
+            assert_eq!(d, fd, "the fit-scoped gradient = fd must take the reconverged FD");
+        }
+        let mut fd_model = crate::api::prepare_run(
+            &format!("{root}/examples/warfarin_bloq.ferx"),
+            Some(&format!("{root}/data/warfarin_bloq.csv")),
+        )
+        .unwrap()
+        .parsed
+        .model;
+        fd_model.gradient_method = GradientMethod::Fd;
+        let (d, fd) = row(&fd_model, &base_opts);
+        assert_eq!(d, fd, "model gradient = fd must take the reconverged FD");
+    }
+
+    /// #2740, the GN call site: on a Gaussian FOCEI model `build_gn_system`'s gradient must
+    /// be `2·Σ dᵢ`, the reconverged central difference of the objective at the EBEs. It dies
+    /// if `build_gn_system`'s rows fall back to the M3 kernel score `2·Σ gᵢ`.
+    /// `warfarin_bloq`, first four subjects, at the initial estimates.
+    #[test]
+    fn gn_system_gradient_is_the_reconverged_fd_on_a_focei_model() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mut prep = crate::api::prepare_run(
+            &format!("{root}/examples/warfarin_bloq.ferx"),
+            Some(&format!("{root}/data/warfarin_bloq.csv")),
+        )
+        .unwrap();
+        prep.population.subjects.truncate(4);
+        let model = &prep.parsed.model;
+        let template = &prep.init_params;
+        let options = &prep.parsed.fit_options;
+        assert!(options.interaction, "fixture precondition: FOCEI");
+        let x = pack_params(template);
+        let bounds = compute_bounds(template);
+        let (eta_hats, _, _, kappas) = crate::estimation::inner_optimizer::run_inner_loop_warm(
+            model,
+            &prep.population,
+            template,
+            500,
+            1e-10,
+            None,
+            None,
+            0,
+            0,
+        );
+        let (grad, _) = build_gn_system(
+            &x,
+            template,
+            model,
+            &prep.population,
+            &eta_hats,
+            &kappas,
+            &bounds,
+            options,
+        );
+        let mut want = vec![0.0f64; x.len()];
+        for (i, s) in prep.population.subjects.iter().enumerate() {
+            let fd = crate::estimation::outer_optimizer::subject_reconverged_fd_gradient(
+                &x,
+                template,
+                model,
+                s,
+                &eta_hats[i],
+                &bounds,
+                options,
+            );
+            for k in 0..x.len() {
+                want[k] += 2.0 * fd[k];
+            }
+        }
+        assert!(
+            grad.iter().chain(&want).all(|v| v.is_finite()),
+            "every side must be finite: gn {grad:?}, fd {want:?}"
+        );
+        assert!(want.iter().all(|e| e.is_finite()));
+        let scale = want.iter().fold(1.0f64, |a, v| a.max(v.abs()));
+        let gaps: Vec<f64> = grad.iter().zip(&want).map(|(g, w)| (g - w).abs() / scale).collect();
+        assert!(gaps.iter().all(|e| e.is_finite()));
+        let off = gaps.iter().fold(0.0f64, |a, &e| a.max(e));
+        eprintln!("[#2740] build_gn_system vs reconverged FD: {off:.3e} (rel. to ‖fd‖∞)");
+        assert!(off < 1e-4, "GN gradient vs reconverged FD {off:.3e}: gn {grad:?}, fd {want:?}");
     }
 
     /// FOCEI INTER (Almquist Laplace) analytical pop-gradient — checks NLL
@@ -3588,26 +3843,10 @@ mod tests {
     fn the_fixed_ebe_score_is_exact_past_the_closed_forms() {
         let root = env!("CARGO_MANIFEST_DIR");
         let cases: [(&str, &str, Option<bool>); 5] = [
-            (
-                "examples/warfarin_bloq.ferx",
-                "data/warfarin_bloq.csv",
-                None,
-            ),
-            (
-                "examples/warfarin_ode.ferx",
-                "data/warfarin.csv",
-                Some(false),
-            ),
-            (
-                "examples/warfarin_ode.ferx",
-                "data/warfarin.csv",
-                Some(true),
-            ),
-            (
-                "examples/iiv_on_ruv.ferx",
-                "nonmem_anchor/iiv_on_ruv.csv",
-                None,
-            ),
+            ("examples/warfarin_bloq.ferx", "data/warfarin_bloq.csv", None),
+            ("examples/warfarin_ode.ferx", "data/warfarin.csv", Some(false)),
+            ("examples/warfarin_ode.ferx", "data/warfarin.csv", Some(true)),
+            ("examples/iiv_on_ruv.ferx", "nonmem_anchor/iiv_on_ruv.csv", None),
             (
                 "examples/correlated_residual_combined.ferx",
                 "data/correlated_residual_combined.csv",
@@ -3663,9 +3902,7 @@ mod tests {
                     "{tag}: objective {nll_e} vs {nll_f}"
                 );
                 assert!(
-                    g_e.iter()
-                        .zip(&g_f)
-                        .any(|(a, b)| a.to_bits() != b.to_bits()),
+                    g_e.iter().zip(&g_f).any(|(a, b)| a.to_bits() != b.to_bits()),
                     "{tag}: exact branch did not run"
                 );
                 let scale = g_f.iter().fold(1.0f64, |a, &v| a.max(v.abs()));
@@ -3761,17 +3998,9 @@ mod tests {
             };
             let (nll_e, g_e) = run(false);
             let (nll_f, g_f) = run(true);
-            assert_eq!(
-                nll_e.to_bits(),
-                nll_f.to_bits(),
-                "interaction = {interaction}"
-            );
+            assert_eq!(nll_e.to_bits(), nll_f.to_bits(), "interaction = {interaction}");
             for k in n_theta..g_e.len() {
-                assert_eq!(
-                    g_e[k].to_bits(),
-                    g_f[k].to_bits(),
-                    "Ω/σ [{k}], {interaction}"
-                );
+                assert_eq!(g_e[k].to_bits(), g_f[k].to_bits(), "Ω/σ [{k}], {interaction}");
             }
             assert!(
                 (0..n_theta).any(|k| g_e[k].to_bits() != g_f[k].to_bits()),
@@ -3795,14 +4024,8 @@ mod tests {
     /// orders below the production fallback's single central quotient.
     #[allow(clippy::too_many_arguments)]
     fn richardson_held_grad(
-        x: &[f64],
-        template: &ModelParameters,
-        model: &CompiledModel,
-        population: &Population,
-        i: usize,
-        eta_hat: &DVector<f64>,
-        h_matrix: &DMatrix<f64>,
-        kappas: &[DVector<f64>],
+        x: &[f64], template: &ModelParameters, model: &CompiledModel, population: &Population,
+        i: usize, eta_hat: &DVector<f64>, h_matrix: &DMatrix<f64>, kappas: &[DVector<f64>],
         options: &FitOptions,
     ) -> Vec<f64> {
         let f = |xv: &[f64]| {
@@ -3861,10 +4084,7 @@ mod tests {
                 .find(|s| !s.obs_records.is_empty())
                 .unwrap()
                 .clone();
-            let pop = Population {
-                subjects: vec![s],
-                ..prep.population.clone()
-            };
+            let pop = Population { subjects: vec![s], ..prep.population.clone() };
             cases.push((m.into(), prep.parsed.model, pop));
         }
         let binary = crate::parser::model_parser::parse_model_string(
@@ -3908,6 +4128,7 @@ mod tests {
                     model,
                     s,
                     &template.theta,
+                    &[],
                     eta_hat.as_slice(),
                 )
                 .unwrap()
@@ -3935,14 +4156,9 @@ mod tests {
                 let (nll_e, g_e) = run(false);
                 let (nll_f, g_f) = run(true);
                 let nll_gap = (nll_e - nll_f).abs() / (1.0 + nll_f.abs());
+                assert!(nll_gap < 1e-10, "{tag}: objective {nll_e} vs production {nll_f}");
                 assert!(
-                    nll_gap < 1e-10,
-                    "{tag}: objective {nll_e} vs production {nll_f}"
-                );
-                assert!(
-                    g_e.iter()
-                        .zip(&g_f)
-                        .any(|(a, b)| a.to_bits() != b.to_bits()),
+                    g_e.iter().zip(&g_f).any(|(a, b)| a.to_bits() != b.to_bits()),
                     "{tag}: the exact branch did not run"
                 );
                 let rich = richardson_held_grad(
@@ -3976,7 +4192,6 @@ mod tests {
 
         let x = pack_params(template);
         let bounds = compute_bounds(template);
-        let n = x.len();
 
         let n_obs = 3;
         let n_eta = 1;
@@ -4019,57 +4234,25 @@ mod tests {
             &[],
             &options,
         );
-        assert!(
-            (nll - nll_ref).abs() < 1e-12,
-            "Laplace nll mismatch: {nll} vs {nll_ref}"
-        );
+        assert!((nll - nll_ref).abs() < 1e-12, "Laplace nll mismatch: {nll} vs {nll_ref}");
 
         for (j, g) in grad.iter().enumerate() {
             assert!(g.is_finite(), "Laplace grad[{j}] not finite");
         }
 
-        let eps = 1e-4;
-        for j in 0..n {
-            let mut xp = x.clone();
-            let mut xm = x.clone();
-            xp[j] += eps * (1.0 + x[j].abs());
-            xm[j] -= eps * (1.0 + x[j].abs());
-            let actual_2h = xp[j] - xm[j];
-
-            let params_p = unpack_params(&xp, template);
-            let params_m = unpack_params(&xm, template);
-            let nll_p = subject_nll_at(
-                &model,
-                &population,
-                0,
-                &params_p,
-                &eta_hat,
-                &h_matrix,
-                &[],
-                &options,
-            );
-            let nll_m = subject_nll_at(
-                &model,
-                &population,
-                0,
-                &params_m,
-                &eta_hat,
-                &h_matrix,
-                &[],
-                &options,
-            );
-            let ref_j = (nll_p - nll_m) / actual_2h;
-
-            let tol = 1e-4 * (1.0 + ref_j.abs());
-            assert!(
-                (grad[j] - ref_j).abs() < tol,
-                "Laplace grad[{j}]: analytical={:.6e}, FD-ref={:.6e}, diff={:.3e}, tol={:.3e}",
-                grad[j],
-                ref_j,
-                grad[j] - ref_j,
-                tol,
-            );
-        }
+        assert_grad_matches_central_fd(
+            "Laplace",
+            &grad,
+            &x,
+            template,
+            &model,
+            &population,
+            &eta_hat,
+            &h_matrix,
+            &options,
+            1e-4,
+            1e-4,
+        );
     }
 
     /// Almquist Laplace analytical gradient — combined error variant. The
@@ -4083,28 +4266,80 @@ mod tests {
     /// well above the 1e-4·(1+|ref|) tolerance).
     #[test]
     fn test_subject_nll_pop_grad_analytical_laplace_combined_error() {
+        laplace_two_sigma_grad_matches_fd(
+            ErrorModel::Combined,
+            ErrorSpec::Single(ErrorModel::Combined),
+            vec![0.3, 0.3],
+            None,
+        );
+    }
+
+    /// The same under LTBS combined error (#2729), where `∂R/∂f` lives on the
+    /// *additive* slot (`d = −2·σ_add²·exp(−2f)`): a `dd_factor` keyed on the
+    /// proportional `SigmaType` puts the `2·d` on the wrong σ. The fixture's
+    /// predictions are ~2, so `σ_add = 0.6` makes `σ_add/F ≈ σ_prop`.
+    #[test]
+    fn test_subject_nll_pop_grad_analytical_laplace_log_combined_error() {
+        laplace_two_sigma_grad_matches_fd(
+            ErrorModel::LogCombined,
+            ErrorSpec::Single(ErrorModel::LogCombined),
+            vec![0.3, 0.6],
+            None,
+        );
+    }
+
+    /// Two `LogCombined` endpoints, each with its own σ pair, rows alternating
+    /// between them: the σ that carries `∂R/∂f` differs by row, so `∂d/∂log σ` must
+    /// be decided on each row's own key. Deciding it once on key `0` — which no
+    /// endpoint has — drops it for every σ, and the additive σ gradients miss
+    /// the FD reference (#2729 review).
+    #[test]
+    fn test_subject_nll_pop_grad_analytical_laplace_log_combined_per_cmt() {
+        let endpoint = |sigma_idx: Vec<usize>| crate::types::EndpointError {
+            error_model: ErrorModel::LogCombined,
+            sigma_idx,
+        };
+        let spec = ErrorSpec::PerCmt(HashMap::from([
+            (2, endpoint(vec![0, 1])),
+            (3, endpoint(vec![2, 3])),
+        ]));
+        laplace_two_sigma_grad_matches_fd(
+            ErrorModel::LogCombined,
+            spec,
+            vec![0.3, 0.6, 0.2, 0.9],
+            Some(vec![2, 3, 2]),
+        );
+    }
+
+    fn laplace_two_sigma_grad_matches_fd(
+        em: ErrorModel, spec: ErrorSpec, sigma: Vec<f64>, obs_cmts: Option<Vec<usize>>,
+    ) {
         let mut model = make_model();
-        model.error_model = ErrorModel::Combined;
-        model.error_spec = ErrorSpec::Single(ErrorModel::Combined);
+        model.error_model = em;
+        model.error_spec = spec;
+        model.log_transform = em == ErrorModel::LogCombined;
+        let n_sigma = sigma.len();
         // Combined needs two sigmas — replace template's single-σ vector and
         // keep model.n_epsilon / model.sigma_init_as_sd in sync to avoid any
         // downstream code path that reads those fields tripping on a length
         // mismatch with `template.sigma.values`.
         let mut template = model.default_params.clone();
         template.sigma = SigmaVector {
-            values: vec![0.3, 0.3],
-            names: vec!["PROP_ERR".into(), "ADD_ERR".into()],
+            values: sigma,
+            names: (0..n_sigma).map(|k| format!("SIGMA_{k}")).collect(),
         };
-        template.sigma_fixed = vec![false, false];
+        template.sigma_fixed = vec![false; n_sigma];
         model.default_params = template.clone();
-        model.n_epsilon = 2;
-        model.sigma_init_as_sd = vec![false, false];
+        model.n_epsilon = n_sigma;
+        model.sigma_init_as_sd = vec![false; n_sigma];
         let template = &model.default_params;
 
-        let population = make_population();
+        let mut population = make_population();
+        if let Some(cmts) = obs_cmts {
+            population.subjects[0].obs_cmts = cmts;
+        }
         let x = pack_params(template);
         let bounds = compute_bounds(template);
-        let n = x.len();
 
         let n_obs = 3;
         let n_eta = 1;
@@ -4143,46 +4378,19 @@ mod tests {
             "Laplace (combined) nll mismatch: {nll} vs {nll_ref}"
         );
 
-        let eps = 1e-4;
-        for j in 0..n {
-            let mut xp = x.clone();
-            let mut xm = x.clone();
-            xp[j] += eps * (1.0 + x[j].abs());
-            xm[j] -= eps * (1.0 + x[j].abs());
-            let actual_2h = xp[j] - xm[j];
-            let params_p = unpack_params(&xp, template);
-            let params_m = unpack_params(&xm, template);
-            let nll_p = subject_nll_at(
-                &model,
-                &population,
-                0,
-                &params_p,
-                &eta_hat,
-                &h_matrix,
-                &[],
-                &options,
-            );
-            let nll_m = subject_nll_at(
-                &model,
-                &population,
-                0,
-                &params_m,
-                &eta_hat,
-                &h_matrix,
-                &[],
-                &options,
-            );
-            let ref_j = (nll_p - nll_m) / actual_2h;
-            let tol = 1e-4 * (1.0 + ref_j.abs());
-            assert!(
-                (grad[j] - ref_j).abs() < tol,
-                "Laplace combined grad[{j}]: analytical={:.6e}, FD-ref={:.6e}, diff={:.3e}, tol={:.3e}",
-                grad[j],
-                ref_j,
-                grad[j] - ref_j,
-                tol,
-            );
-        }
+        assert_grad_matches_central_fd(
+            "Laplace combined",
+            &grad,
+            &x,
+            template,
+            &model,
+            &population,
+            &eta_hat,
+            &h_matrix,
+            &options,
+            1e-4,
+            1e-4,
+        );
     }
 
     /// Almquist Laplace analytical gradient — **multi-eta block omega**. This
@@ -4211,34 +4419,12 @@ mod tests {
             OmegaMatrix::from_matrix(omega_matrix, vec!["ETA_CL".into(), "ETA_V".into()], false);
 
         let default_params = ModelParameters {
-            residual_correlations: Vec::new(),
-            residual_correlation_fixed: Vec::new(),
-            theta: vec![5.0, 50.0],
-            theta_names: vec!["TVCL".into(), "TVV".into()],
-            theta_lower: vec![0.1, 5.0],
-            theta_upper: vec![50.0, 500.0],
-            theta_fixed: vec![false; 2],
-            omega,
             omega_fixed: vec![false, false],
-            sigma: SigmaVector {
-                values: vec![0.1],
-                names: vec!["PROP_ERR".into()],
-            },
-            sigma_fixed: vec![false],
-            omega_iov: None,
-            kappa_fixed: Vec::new(),
-            mixture: None,
+            sigma: SigmaVector { values: vec![0.1], names: vec!["PROP_ERR".into()] },
+            ..crate::types::test_helpers::bare_params(omega)
         };
         let model = CompiledModel {
-            residual_serial: None,
-            priors: Vec::new(),
-            prior_from_fit: None,
-            covariate_model: None,
             name: "gn_block_omega_test".into(),
-            pk_model: PkModel::OneCptIv,
-            error_model: ErrorModel::Proportional,
-            error_spec: crate::types::ErrorSpec::Single(ErrorModel::Proportional),
-            residual_correlations: Vec::new(),
             pk_param_fn: Box::new(
                 |theta: &[f64], eta: &[f64], _: &HashMap<String, f64>, _t: f64| {
                     let mut p = PkParams::default();
@@ -4247,60 +4433,11 @@ mod tests {
                     p
                 },
             ),
-            n_theta: 2,
             n_eta: 2,
-            n_epsilon: 1,
-            n_kappa: 0,
-            kappa_names: Vec::new(),
-            theta_names: vec!["TVCL".into(), "TVV".into()],
             eta_names: vec!["ETA_CL".into(), "ETA_V".into()],
-            indiv_param_names: vec!["CL".into(), "V".into()],
-            indiv_param_partials: crate::types::IndivParamPartials::empty(),
-            default_params,
             omega_init_as_sd: vec![false, false],
-            sigma_init_as_sd: vec![false],
-            kappa_init_as_sd: Vec::new(),
-            kappa_weights: Vec::new(),
-            mu_refs: HashMap::new(),
-            covariate_mu_refs: Vec::new(),
-            kappa_mu_refs: HashMap::new(),
-            tv_fn: None,
-            pk_indices: vec![0, 1],
             eta_map: vec![0, 1],
-            pk_idx_f64: vec![0.0, 1.0],
-            sel_flat: vec![1.0, 0.0],
-            ode_spec: None,
-            dose_attr_map: Default::default(),
-            diffusion_theta_start: None,
-            diffusion_state_indices: Vec::new(),
-            bloq_method: BloqMethod::Drop,
-            referenced_covariates: Vec::new(),
-            gradient_method: GradientMethod::Fd,
-            parse_warnings: Vec::new(),
-            has_conditional_eta_params: false,
-            eta_param_info: Vec::new(),
-            kappa_param_types: Vec::new(),
-            kappa_distributions: Vec::new(),
-            theta_transform: Vec::new(),
-            theta_eta_linked: Vec::new(),
-            #[cfg(feature = "nn")]
-            covariate_nns: Vec::new(),
-            scaling: ScalingSpec::None,
-            log_transform: false,
-            dv_pre_logged: false,
-            derived_exprs: vec![],
-            output_columns: vec![],
-            #[cfg(feature = "survival")]
-            endpoints: std::collections::BTreeMap::new(),
-            frem_config: None,
-            residual_error_eta: None,
-            analytical_init: Vec::new(),
-            analytic_readout: None,
-            eta_densities: Vec::new(),
-            kappa_densities: Vec::new(),
-            ruv_magnitude: None,
-            absorption_ode_equivalent: None,
-            mixture: None,
+            ..crate::types::test_helpers::bare_model(default_params)
         };
 
         let template = &model.default_params;
@@ -4357,46 +4494,19 @@ mod tests {
             "Laplace block-omega nll mismatch: {nll} vs {nll_ref}"
         );
 
-        let eps = 1e-4;
-        for j in 0..n {
-            let mut xp = x.clone();
-            let mut xm = x.clone();
-            xp[j] += eps * (1.0 + x[j].abs());
-            xm[j] -= eps * (1.0 + x[j].abs());
-            let actual_2h = xp[j] - xm[j];
-            let params_p = unpack_params(&xp, template);
-            let params_m = unpack_params(&xm, template);
-            let nll_p = subject_nll_at(
-                &model,
-                &population,
-                0,
-                &params_p,
-                &eta_hat,
-                &h_matrix,
-                &[],
-                &options,
-            );
-            let nll_m = subject_nll_at(
-                &model,
-                &population,
-                0,
-                &params_m,
-                &eta_hat,
-                &h_matrix,
-                &[],
-                &options,
-            );
-            let ref_j = (nll_p - nll_m) / actual_2h;
-            let tol = 1e-4 * (1.0 + ref_j.abs());
-            assert!(
-                (grad[j] - ref_j).abs() < tol,
-                "Laplace block-omega grad[{j}]: analytical={:.6e}, FD-ref={:.6e}, diff={:.3e}, tol={:.3e}",
-                grad[j],
-                ref_j,
-                grad[j] - ref_j,
-                tol,
-            );
-        }
+        assert_grad_matches_central_fd(
+            "Laplace block-omega",
+            &grad,
+            &x,
+            template,
+            &model,
+            &population,
+            &eta_hat,
+            &h_matrix,
+            &options,
+            1e-4,
+            1e-4,
+        );
     }
 
     /// Almquist Laplace analytical gradient — **Additive error**. Exercises
@@ -4415,10 +4525,7 @@ mod tests {
         // (the default make_model observations span 9..25, so σ_add ≈ 2
         // gives R ≈ 4 — finite gradients without R → 0 risk).
         let mut template = model.default_params.clone();
-        template.sigma = SigmaVector {
-            values: vec![2.0],
-            names: vec!["ADD_ERR".into()],
-        };
+        template.sigma = SigmaVector { values: vec![2.0], names: vec!["ADD_ERR".into()] };
         template.sigma_fixed = vec![false];
         model.default_params = template.clone();
         let template = &model.default_params;
@@ -4426,7 +4533,6 @@ mod tests {
         let population = make_population();
         let x = pack_params(template);
         let bounds = compute_bounds(template);
-        let n = x.len();
 
         let n_obs = 3;
         let n_eta = 1;
@@ -4465,40 +4571,44 @@ mod tests {
             "Laplace (additive) nll mismatch: {nll} vs {nll_ref}"
         );
 
-        let eps = 1e-4;
-        for j in 0..n {
-            let mut xp = x.clone();
-            let mut xm = x.clone();
+        assert_grad_matches_central_fd(
+            "Laplace additive",
+            &grad,
+            &x,
+            template,
+            &model,
+            &population,
+            &eta_hat,
+            &h_matrix,
+            &options,
+            1e-4,
+            1e-4,
+        );
+    }
+
+    /// Central-difference check of a packed gradient `grad` at `x` against
+    /// `subject_nll_at` for subject 0 at fixed `eta_hat` / `h_matrix`: coordinate `j` is
+    /// stepped by `eps·(1 + |x_j|)` each way and must agree within `rtol·(1 + |FD_j|)`.
+    #[allow(clippy::too_many_arguments)]
+    fn assert_grad_matches_central_fd(
+        label: &str, grad: &[f64], x: &[f64], template: &ModelParameters, model: &CompiledModel,
+        population: &Population, eta_hat: &DVector<f64>, h_matrix: &nalgebra::DMatrix<f64>,
+        options: &FitOptions, eps: f64, rtol: f64,
+    ) {
+        for j in 0..x.len() {
+            let mut xp = x.to_vec();
+            let mut xm = x.to_vec();
             xp[j] += eps * (1.0 + x[j].abs());
             xm[j] -= eps * (1.0 + x[j].abs());
-            let actual_2h = xp[j] - xm[j];
-            let params_p = unpack_params(&xp, template);
-            let params_m = unpack_params(&xm, template);
-            let nll_p = subject_nll_at(
-                &model,
-                &population,
-                0,
-                &params_p,
-                &eta_hat,
-                &h_matrix,
-                &[],
-                &options,
-            );
-            let nll_m = subject_nll_at(
-                &model,
-                &population,
-                0,
-                &params_m,
-                &eta_hat,
-                &h_matrix,
-                &[],
-                &options,
-            );
-            let ref_j = (nll_p - nll_m) / actual_2h;
-            let tol = 1e-4 * (1.0 + ref_j.abs());
+            let nll = |v: &[f64]| {
+                let params = unpack_params(v, template);
+                subject_nll_at(model, population, 0, &params, eta_hat, h_matrix, &[], options)
+            };
+            let ref_j = (nll(&xp) - nll(&xm)) / (xp[j] - xm[j]);
+            let tol = rtol * (1.0 + ref_j.abs());
             assert!(
                 (grad[j] - ref_j).abs() < tol,
-                "Laplace additive grad[{j}]: analytical={:.6e}, FD-ref={:.6e}, diff={:.3e}, tol={:.3e}",
+                "{label} grad[{j}]: analytical={:.6e}, FD-ref={:.6e}, diff={:.3e}, tol={:.3e}",
                 grad[j],
                 ref_j,
                 grad[j] - ref_j,
@@ -4513,34 +4623,14 @@ mod tests {
         let omega = OmegaMatrix::from_diagonal(&[0.09], vec!["ETA_CL".into()]);
         let omega_iov = OmegaMatrix::from_diagonal(&[0.04], vec!["KAPPA_CL".into()]);
         let default_params = ModelParameters {
-            residual_correlations: Vec::new(),
-            residual_correlation_fixed: Vec::new(),
-            theta: vec![5.0, 50.0],
-            theta_names: vec!["TVCL".into(), "TVV".into()],
             theta_lower: vec![0.01, 1.0],
             theta_upper: vec![100.0, 500.0],
-            theta_fixed: vec![false; 2],
-            omega,
-            omega_fixed: vec![false],
-            sigma: SigmaVector {
-                values: vec![0.05],
-                names: vec!["PROP_ERR".into()],
-            },
-            sigma_fixed: vec![false],
             omega_iov: Some(omega_iov),
             kappa_fixed: vec![false],
-            mixture: None,
+            ..crate::types::test_helpers::bare_params(omega)
         };
         CompiledModel {
-            residual_serial: None,
-            priors: Vec::new(),
-            prior_from_fit: None,
-            covariate_model: None,
             name: "iov_gn_test".into(),
-            pk_model: PkModel::OneCptIv,
-            error_model: ErrorModel::Proportional,
-            error_spec: crate::types::ErrorSpec::Single(ErrorModel::Proportional),
-            residual_correlations: Vec::new(),
             pk_param_fn: Box::new(
                 |theta: &[f64], eta: &[f64], _: &HashMap<String, f64>, _t: f64| {
                     let mut p = PkParams::default();
@@ -4550,92 +4640,23 @@ mod tests {
                     p
                 },
             ),
-            n_theta: 2,
-            n_eta: 1,
-            n_epsilon: 1,
             n_kappa: 1,
             kappa_names: vec!["KAPPA_CL".into()],
-            theta_names: vec!["TVCL".into(), "TVV".into()],
-            eta_names: vec!["ETA_CL".into()],
-            indiv_param_names: vec!["CL".into(), "V".into()],
-            indiv_param_partials: crate::types::IndivParamPartials::empty(),
-            default_params,
-            omega_init_as_sd: vec![false],
-            sigma_init_as_sd: vec![false],
             kappa_init_as_sd: vec![false],
-            kappa_weights: Vec::new(),
-            mu_refs: HashMap::new(),
-            covariate_mu_refs: Vec::new(),
-            kappa_mu_refs: HashMap::new(),
-            tv_fn: None,
-            pk_indices: vec![0, 1],
-            eta_map: vec![0],
-            pk_idx_f64: vec![0.0, 1.0],
-            sel_flat: vec![1.0, 0.0],
-            ode_spec: None,
-            dose_attr_map: Default::default(),
-            diffusion_theta_start: None,
-            diffusion_state_indices: Vec::new(),
-            bloq_method: BloqMethod::Drop,
-            referenced_covariates: Vec::new(),
-            gradient_method: GradientMethod::Fd,
-            parse_warnings: Vec::new(),
-            has_conditional_eta_params: false,
-            eta_param_info: Vec::new(),
-            kappa_param_types: Vec::new(),
-            kappa_distributions: Vec::new(),
-            theta_transform: Vec::new(),
-            theta_eta_linked: Vec::new(),
-            #[cfg(feature = "nn")]
-            covariate_nns: Vec::new(),
-            scaling: ScalingSpec::None,
-            log_transform: false,
-            dv_pre_logged: false,
-            derived_exprs: vec![],
-            output_columns: vec![],
-            #[cfg(feature = "survival")]
-            endpoints: std::collections::BTreeMap::new(),
-            frem_config: None,
-            residual_error_eta: None,
-            analytical_init: Vec::new(),
-            analytic_readout: None,
-            eta_densities: Vec::new(),
-            kappa_densities: Vec::new(),
-            ruv_magnitude: None,
-            absorption_ode_equivalent: None,
-            mixture: None,
+            ..crate::types::test_helpers::bare_model(default_params)
         }
     }
 
     fn make_iov_population_gn() -> Population {
         let subject = Subject {
-            obs_rgroup: Vec::new(),
             id: "1".into(),
             doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
             obs_times: vec![0.5, 1.0, 2.0, 3.0, 5.0, 8.0],
-            obs_raw_times: Vec::new(),
             observations: vec![40.0, 32.0, 25.0, 38.0, 22.0, 14.0],
             obs_cmts: vec![1; 6],
-            covariates: HashMap::new(),
-            dose_covariates: Vec::new(),
-            obs_covariates: Vec::new(),
-            pk_only_times: Vec::new(),
-            pk_only_raw_times: Vec::new(),
-            reset_period_times: Vec::new(),
-            pk_only_covariates: Vec::new(),
-            reset_times: Vec::new(),
-            reset_covariates: Vec::new(),
             cens: vec![0; 6],
             occasions: vec![1, 1, 1, 2, 2, 2],
-            obs_l2: Vec::new(),
-            dose_occasions: Vec::new(),
-            reset_occasions: Vec::new(),
-            pk_only_occasions: Vec::new(),
-            fremtype: Vec::new(),
-            obs_records: vec![],
-            endpoint_covariates: Vec::new(),
-            filled_cells: Vec::new(),
-            simulated_mixnum: None,
+            ..Default::default()
         };
         Population {
             subjects: vec![subject],
@@ -4660,10 +4681,7 @@ mod tests {
         let template = &model.default_params;
         let x = pack_params(template);
         let bounds = compute_bounds(template);
-        let options = FitOptions {
-            interaction: false,
-            ..FitOptions::default()
-        };
+        let options = FitOptions { interaction: false, ..FitOptions::default() };
 
         use crate::estimation::inner_optimizer::run_inner_loop_warm;
         let (eta_hats, h_mats, _, kappas_all) =
@@ -4742,10 +4760,7 @@ mod tests {
         let mut worst = 0.0f64;
         for (m, d) in [
             ("examples/warfarin_iov.ferx", "data/warfarin_iov.csv"),
-            (
-                "examples/warfarin_iov_ode_bloq.ferx",
-                "data/warfarin_iov_bloq.csv",
-            ),
+            ("examples/warfarin_iov_ode_bloq.ferx", "data/warfarin_iov_bloq.csv"),
         ] {
             let prep =
                 crate::api::prepare_run(&format!("{root}/{m}"), Some(&format!("{root}/{d}")))
@@ -4764,10 +4779,7 @@ mod tests {
             for i in 0..population.subjects.len() {
                 assert!(!kappas_all[i].is_empty(), "{m}: subject {i} has occasions");
                 for interaction in [false, true] {
-                    let options = FitOptions {
-                        interaction,
-                        ..FitOptions::default()
-                    };
+                    let options = FitOptions { interaction, ..FitOptions::default() };
                     let run = |force: bool| {
                         THETA_FD_FORCE.with(|c| c.set(force));
                         let r = subject_nll_pop_grad(
@@ -4788,14 +4800,9 @@ mod tests {
                     let (nll_e, g_e) = run(false);
                     let (nll_f, g_f) = run(true);
                     let nll_gap = (nll_e - nll_f).abs() / (1.0 + nll_f.abs());
+                    assert!(nll_gap < 1e-10, "{m}: objective {nll_e} vs production {nll_f}");
                     assert!(
-                        nll_gap < 1e-10,
-                        "{m}: objective {nll_e} vs production {nll_f}"
-                    );
-                    assert!(
-                        g_e.iter()
-                            .zip(&g_f)
-                            .any(|(a, b)| a.to_bits() != b.to_bits()),
+                        g_e.iter().zip(&g_f).any(|(a, b)| a.to_bits() != b.to_bits()),
                         "{m}: the exact branch did not run"
                     );
                     let rich = richardson_held_grad(
@@ -4824,6 +4831,83 @@ mod tests {
         assert!(worst < 1e-6, "{worst:.2e}");
     }
 
+    /// An SDE subject's fixed-EBE score (the covariance step's S-matrix and the held salvage
+    /// read it) is exact: the EKF variance rows' θ and σ adjoints are in it. Exact branch
+    /// against the forced difference quotient of production's held objective.
+    #[test]
+    fn the_fixed_ebe_score_is_exact_for_an_sde_subject() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let prep = crate::api::prepare_run(
+            &format!("{root}/examples/warfarin_sde.ferx"),
+            Some(&format!("{root}/data/warfarin.csv")),
+        )
+        .unwrap();
+        // The example's model at a tight integrator tolerance, so the quotient differences the
+        // filter's discretisation and not its error control.
+        let src = std::fs::read_to_string(format!("{root}/examples/warfarin_sde.ferx")).unwrap();
+        let mut model = crate::parser::model_parser::parse_model_string(&src).unwrap();
+        let ode = model.ode_spec.as_mut().unwrap();
+        ode.solver_opts.reltol = 1e-11;
+        ode.solver_opts.abstol = 1e-13;
+        let model = &model;
+        assert!(model.is_sde());
+        let mut template = prep.init_params.clone();
+        template.theta_fixed.fill(false);
+        template.omega_fixed.fill(false);
+        template.sigma_fixed.fill(false);
+        let template = &template;
+        let x = pack_params(template);
+        let bounds = compute_bounds(template);
+        let mut worst = 0.0f64;
+        for interaction in [false, true] {
+            let options = FitOptions { interaction, ..FitOptions::default() };
+            for i in 0..3 {
+                let s = &prep.population.subjects[i];
+                let ebe = crate::estimation::inner_optimizer::find_ebe(
+                    model, s, template, 200, 1e-8, None, None, 0,
+                );
+                let run = |force: bool| {
+                    THETA_FD_FORCE.with(|c| c.set(force));
+                    let r = subject_nll_pop_grad(
+                        &x,
+                        template,
+                        model,
+                        &prep.population,
+                        i,
+                        &ebe.eta,
+                        &ebe.h_matrix,
+                        &[],
+                        &bounds,
+                        &options,
+                    );
+                    THETA_FD_FORCE.with(|c| c.set(false));
+                    r
+                };
+                let (nll_e, g_e) = run(false);
+                let (nll_f, g_f) = run(true);
+                let tag = format!("interaction={interaction} subject {i}");
+                assert!(
+                    (nll_e - nll_f).abs() <= 1e-9 * (1.0 + nll_f.abs()),
+                    "{tag}: {nll_e} vs {nll_f}"
+                );
+                assert!(
+                    g_e.iter().zip(&g_f).any(|(a, b)| a.to_bits() != b.to_bits()),
+                    "{tag}: exact branch did not run"
+                );
+                assert!(g_f.iter().all(|v| v.is_finite()), "{tag}");
+                let scale = g_f.iter().fold(1.0f64, |a, &v| a.max(v.abs()));
+                for (a, b) in g_e.iter().zip(&g_f) {
+                    assert!(a.is_finite() && b.is_finite(), "{tag}");
+                    worst = worst.max((a - b).abs() / scale); // nan-ok: a, b, scale finite asserted above; scale >= 1
+                }
+            }
+        }
+        eprintln!("sde fixed-EBE score vs the central difference: worst {worst:.2e} of the row");
+        // Measured 7.0e-7 at tolerance 1e-11 (1.6e-2 at the default tolerance: the quotient
+        // then differences the integrator's error control); 14× headroom.
+        assert!(worst < 1e-5, "{worst:.2e}");
+    }
+
     /// #338 Part A quantification: with the mu-ref H-column gradient shortcut
     /// removed, the outer GN gradient from `build_gn_system` is **bit-identical**
     /// whether `mu_referencing` is on or off — even when `model.mu_refs` is fully
@@ -4841,10 +4925,7 @@ mod tests {
             let mut m = HashMap::new();
             m.insert(
                 "ETA_CL".to_string(),
-                crate::types::MuRef {
-                    theta_name: "TVCL".to_string(),
-                    transform: MuTransform::Log,
-                },
+                crate::types::MuRef { theta_name: "TVCL".to_string(), transform: MuTransform::Log },
             );
             m
         };
@@ -4858,16 +4939,10 @@ mod tests {
         let x = pack_params(template);
         let bounds = compute_bounds(template);
 
-        let n_obs = 3;
-        let n_eta = 1;
-        // Non-zero eta_hat and H so the (now-removed) EBE-response correction
-        // would have carried real weight under the old mu-ref shortcut — a
-        // residual mu-ref branch would show up as a non-zero gradient delta.
+        // A non-zero eta_hat so a residual mu-ref branch would show up as a non-zero gradient
+        // delta.
         let eta_hats: Vec<DVector<f64>> =
             (0..n_subj).map(|_| DVector::from_vec(vec![0.15])).collect();
-        let h_matrices: Vec<DMatrix<f64>> = (0..n_subj)
-            .map(|_| DMatrix::from_column_slice(n_obs, n_eta, &[-0.20, -0.50, -0.60]))
-            .collect();
         let kappas: Vec<Vec<DVector<f64>>> = vec![vec![]; n_subj];
 
         let mut opts_off = FitOptions::default();
@@ -4882,7 +4957,6 @@ mod tests {
             &model,
             &population,
             &eta_hats,
-            &h_matrices,
             &kappas,
             &bounds,
             &opts_off,
@@ -4893,7 +4967,6 @@ mod tests {
             &model,
             &population,
             &eta_hats,
-            &h_matrices,
             &kappas,
             &bounds,
             &opts_on,
@@ -4925,11 +4998,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let path = format!(
-            "/tmp/ferx_trace_gn_param_{}_{}.csv",
-            std::process::id(),
-            nanos
-        );
+        let path = format!("/tmp/ferx_trace_gn_param_{}_{}.csv", std::process::id(), nanos);
         crate::estimation::trace::init(path.clone(), &coord_names).unwrap();
         let opts = FitOptions {
             method: EstimationMethod::FoceGn,
@@ -4955,9 +5024,7 @@ mod tests {
             let c: Vec<String> = row.split(',').map(String::from).collect();
             assert_eq!(c.len(), fixed + 2 * n_coords, "GN row column count");
             // GN rows must now carry a finite grad_norm (the review fix).
-            let gn: f64 = c[gn_idx]
-                .parse()
-                .expect("GN grad_norm must be finite, not NA");
+            let gn: f64 = c[gn_idx].parse().expect("GN grad_norm must be finite, not NA");
             let mut sq = 0.0;
             for i in (fixed + n_coords)..(fixed + 2 * n_coords) {
                 sq += c[i].parse::<f64>().unwrap().powi(2);
@@ -5023,15 +5090,10 @@ mod tests {
         check_gn_grad_matches_fd_on(model, &weighted_gn_population(), interaction);
     }
 
-    /// Checks **both** `subject_nll_pop_grad` and its cached twin
-    /// `subject_nll_pop_grad_with_cache` (the fixed-EBE gradient the outer loop charges a
-    /// declined subject, #1529). The two used to carry separate closed-form gates, and the
-    /// cached one lacked the θ-dependent-magnitude exclusion — green here while only the
-    /// uncached leg was checked.
+    /// Checks `subject_nll_pop_grad`, the fixed-EBE gradient the outer loop charges a
+    /// declined subject (#1529), against central FD of the shared objective.
     fn check_gn_grad_matches_fd_on(
-        model: &CompiledModel,
-        population: &Population,
-        interaction: bool,
+        model: &CompiledModel, population: &Population, interaction: bool,
     ) {
         let eta_hat = DVector::from_vec(vec![0.05]);
         // Non-zero η-Jacobian so the log|H̃| / c̃ terms — which read R and ∂R/∂f,
@@ -5043,13 +5105,8 @@ mod tests {
     /// Central FD of the objective, `subject_nll_at` at fixed η̂ and η-Jacobian, at the
     /// packed point `x` of the model's default parameters, step `1e-5·(1 + |x_j|)`.
     fn objective_fd_gradient(
-        model: &CompiledModel,
-        population: &Population,
-        subject: usize,
-        x: &[f64],
-        eta_hat: &DVector<f64>,
-        h_matrix: &DMatrix<f64>,
-        options: &FitOptions,
+        model: &CompiledModel, population: &Population, subject: usize, x: &[f64],
+        eta_hat: &DVector<f64>, h_matrix: &DMatrix<f64>, options: &FitOptions,
     ) -> Vec<f64> {
         let template = &model.default_params;
         let eps = 1e-5;
@@ -5082,12 +5139,8 @@ mod tests {
     /// fixtures whose shape is not the one-η / three-observation default (an `n_eta = 0`
     /// TTE model has an empty η̂ and no Gaussian rows at all).
     fn check_gn_grad_matches_fd_at(
-        model: &CompiledModel,
-        population: &Population,
-        subject: usize,
-        eta_hat: &DVector<f64>,
-        h_matrix: &DMatrix<f64>,
-        interaction: bool,
+        model: &CompiledModel, population: &Population, subject: usize, eta_hat: &DVector<f64>,
+        h_matrix: &DMatrix<f64>, interaction: bool,
     ) {
         let template = &model.default_params;
         let x = pack_params(template);
@@ -5096,18 +5149,6 @@ mod tests {
         options.interaction = interaction;
 
         let (nll, grad) = subject_nll_pop_grad(
-            &x,
-            template,
-            model,
-            population,
-            subject,
-            eta_hat,
-            h_matrix,
-            &[],
-            &bounds,
-            &options,
-        );
-        let (nll_c, grad_c, _) = subject_nll_pop_grad_with_cache(
             &x,
             template,
             model,
@@ -5137,22 +5178,16 @@ mod tests {
         let fd_ref =
             objective_fd_gradient(model, population, subject, &x, eta_hat, h_matrix, &options);
         for (j, &fd) in fd_ref.iter().enumerate() {
-            for (leg, g) in [("uncached", &grad), ("cached", &grad_c)] {
-                let rel = (g[j] - fd).abs() / fd.abs().max(1e-6);
-                assert!(
-                    rel < 2e-3,
-                    "{leg} GN grad[{j}] (interaction={interaction}): analytic={:.6e}, \
-                     fd={:.6e}, rel={:.2e}",
-                    g[j],
-                    fd,
-                    rel
-                );
-            }
+            let rel = (grad[j] - fd).abs() / fd.abs().max(1e-6);
+            assert!(
+                rel < 2e-3,
+                "GN grad[{j}] (interaction={interaction}): analytic={:.6e}, fd={:.6e}, \
+                 rel={:.2e}",
+                grad[j],
+                fd,
+                rel
+            );
         }
-        assert!(
-            (nll_c - nll_ref).abs() < 1e-9,
-            "cached GN NLL disagrees with the shared marginal: {nll_c} vs {nll_ref}"
-        );
     }
 
     /// `block_sigma` (#1529 review): the closed forms build a diagonal `R` from
@@ -5175,11 +5210,7 @@ mod tests {
             !model.default_params.residual_correlations.is_empty(),
             "fixture precondition: the model must carry a live residual correlation"
         );
-        assert!(!closed_form_fixed_ebe_grad_ok(
-            &model,
-            &model.default_params,
-            &[]
-        ));
+        assert!(!closed_form_fixed_ebe_grad_ok(&model, &model.default_params, &[]));
         let mut population = weighted_gn_population();
         population.covariate_names.clear();
         check_gn_grad_matches_fd_on(&model, &population, true);
@@ -5240,6 +5271,21 @@ mod tests {
             "  theta RUV_W(0.30, 0.01, 5.0)\n",
         );
         assert!(model.has_theta_dependent_ruv_magnitude());
+        check_gn_grad_matches_fd(&model, true);
+        check_gn_grad_matches_fd(&model, false);
+    }
+
+    /// A θ-*free* magnitude that reads `IPRED` (#3121) on the additive slot: the θ gate
+    /// does not fire, so only `ruv_reads_prediction` in `closed_form_fixed_ebe_grad_ok`
+    /// routes it to the FD fallback. The closed forms decide `∂d/∂log σ` by whether the
+    /// slot's *loading* reads `f` (`slot_reads_f`), which an additive slot does not, so on
+    /// them the additive σ's gradient drops its `h(f)` slope. Mutation, run by hand:
+    /// dropping that gate fails the Laplace leg at `grad[3]` (σ_add), rel 3.9e-2. A weakly
+    /// f-dependent `sqrt(1 + IPRED)` passed under the same mutation, hence the `exp`.
+    #[test]
+    fn ipred_magnitude_gn_grad_matches_fd_via_fallback() {
+        let model = weighted_gn_model("DV ~ combined(PROP_ERR, ADD_ERR * exp(0.3 * IPRED))", "");
+        assert!(model.ruv_reads_prediction() && !model.has_theta_dependent_ruv_magnitude());
         check_gn_grad_matches_fd(&model, true);
         check_gn_grad_matches_fd(&model, false);
     }
@@ -5362,9 +5408,8 @@ mod tests {
 
     /// #2023's routing, as a straddle: the FREM fixture shuts the fixed-EBE gate, and the
     /// same model with `frem_config` cleared opens it, so the FREM clause is what decides.
-    /// The gate also governs the FOCEI `log|H̃|` EBE-response term and, through it, the
-    /// covariance step's `s` / `rsr` subject score, which must match the central FD of
-    /// the objective on every coordinate. Measured worst rel 2.3e-6, bounded at 1e-4; with
+    /// The gate also governs the FOCEI `log|H̃|` EBE-response term, and the fixed-EBE score
+    /// (GN's BHHH rows) must match the central FD of the objective on every coordinate. Measured worst rel 2.3e-6, bounded at 1e-4; with
     /// the gate open the closed form scores `TV_WT` −1120 against FD −70.
     #[test]
     fn frem_routes_every_fixed_ebe_consumer_to_the_fd_fallback() {
@@ -5388,31 +5433,7 @@ mod tests {
         let bounds = compute_bounds(&template);
         let mut options = FitOptions::default();
         options.interaction = true;
-        let correction = |m: &CompiledModel| {
-            subject_eta_response_correction(
-                None,
-                &x,
-                &template,
-                m,
-                &population,
-                0,
-                &eta_hat,
-                &h_matrix,
-                &[],
-                &bounds,
-                &options,
-            )
-        };
-        assert!(
-            correction(&non_frem).is_some(),
-            "fixture precondition: without FREM the EBE-response term is computed"
-        );
-        assert!(
-            correction(&model).is_none(),
-            "a FREM model must decline the closed-form EBE-response term"
-        );
-
-        let score = crate::estimation::covariance::fixed_ebe_subject_score(
+        let (_, score) = subject_nll_pop_grad(
             &x,
             &template,
             &model,
@@ -5431,7 +5452,7 @@ mod tests {
             let rel = (s - f).abs() / f.abs().max(1e-6);
             assert!(
                 rel < 1e-4,
-                "the covariance score of a FREM subject is the objective's gradient: \
+                "the fixed-EBE score of a FREM subject is the objective's gradient: \
                  score[{j}] = {s:.6e}, FD {f:.6e}, rel {rel:.2e}"
             );
             worst = worst.max(rel);
@@ -5475,10 +5496,7 @@ mod tests {
 
         // gn_hybrid control: identical unconverged GN phase, but the FOCEI
         // polish makes the targeted warning inapplicable.
-        let hybrid_opts = FitOptions {
-            method: EstimationMethod::FoceGnHybrid,
-            ..opts.clone()
-        };
+        let hybrid_opts = FitOptions { method: EstimationMethod::FoceGnHybrid, ..opts.clone() };
         let res = run_foce_gn(&model, &pop, &model.default_params, &hybrid_opts);
         assert!(
             !res.warnings.iter().any(is_targeted),
@@ -5496,6 +5514,46 @@ mod tests {
             "mixed-effects gn must not carry the #1006 warning: {:?}",
             res.warnings
         );
+    }
+
+    /// #2799 r1 #2: pure Gauss–Newton publishes `eval_budget_spent` when its loop runs off
+    /// the end of `maxiter`, and not when a stop rule ends it or no iteration runs. The
+    /// 2-iteration run cannot converge (the only normal convergence branch needs `iter > 3`);
+    /// the 200-iteration run on `one_cpt_iv` converges and breaks out (the pooled `n_eta = 0`
+    /// model never converges under pure GN, #1006, so it cannot be the twin). `maxiter = 0` is an
+    /// evaluation. Mutation: drop the `exited_early = true` on the relative-change stop (the
+    /// one this fixture converges through) → the converging run reads `true`; drop the
+    /// `maxiter > 0` conjunct → the evaluation reads `true`; fill `false` → the short run.
+    /// The cancel, collapse and zero-gradient breaks set the same flag and are not reached here.
+    #[test]
+    fn pure_gn_reports_a_spent_iteration_budget() {
+        use std::path::Path;
+        let model =
+            crate::parser::model_parser::parse_model_file(Path::new("examples/one_cpt_iv.ferx"))
+                .expect("model parses");
+        let pop = crate::read_nonmem_csv(Path::new("data/one_cpt_iv.csv"), None, None)
+            .expect("data loads");
+        let run = |maxiter: usize| {
+            let opts = FitOptions {
+                method: EstimationMethod::FoceGn,
+                outer_maxiter: maxiter,
+                run_covariance_step: false,
+                ..Default::default()
+            };
+            run_foce_gn(&model, &pop, &model.default_params, &opts)
+        };
+        let short = run(2);
+        assert!(!short.converged, "a 2-iteration GN budget cannot converge");
+        assert!(short.eval_budget_spent, "{:?}", short.warnings);
+        assert!(short.warnings.iter().any(|w| w == GN_BUDGET_WARNING), "{:?}", short.warnings);
+        let long = run(200);
+        assert!(long.converged, "the straddle needs a converging twin: {:?}", long.warnings);
+        assert!(!long.eval_budget_spent);
+        assert!(!long.warnings.iter().any(|w| w == GN_BUDGET_WARNING));
+        assert!(!run(0).eval_budget_spent, "an evaluation spends no budget");
+        assert!(!gn_loop_budget_spent(0, false));
+        assert!(gn_loop_budget_spent(3, false));
+        assert!(!gn_loop_budget_spent(3, true));
     }
 
     /// `gn_hybrid` options with the FOCEI polish reached through `run_foce_gn`.
@@ -5535,10 +5593,7 @@ mod tests {
             &model,
             &pop,
             &model.default_params,
-            &FitOptions {
-                method: crate::types::EstimationMethod::FoceGn,
-                ..opts.clone()
-            },
+            &FitOptions { method: crate::types::EstimationMethod::FoceGn, ..opts.clone() },
         );
         let hybrid = run_foce_gn(&model, &pop, &model.default_params, &opts);
         assert!(
@@ -5584,10 +5639,7 @@ mod tests {
             &model,
             &pop,
             &model.default_params,
-            &FitOptions {
-                method: crate::types::EstimationMethod::FoceGn,
-                ..opts.clone()
-            },
+            &FitOptions { method: crate::types::EstimationMethod::FoceGn, ..opts.clone() },
         );
         let hybrid = run_foce_gn(&model, &pop, &model.default_params, &opts);
         assert!(
@@ -5610,19 +5662,13 @@ mod tests {
     /// `run_foce_gn` launches it — an oracle for the polish's warnings and OFV
     /// computed outside the merge under test.
     fn standalone_polish(
-        model: &CompiledModel,
-        pop: &Population,
-        start: &ModelParameters,
-        opts: &FitOptions,
+        model: &CompiledModel, pop: &Population, start: &ModelParameters, opts: &FitOptions,
     ) -> (OuterResult, OuterResult) {
         let pure = run_foce_gn(
             model,
             pop,
             start,
-            &FitOptions {
-                method: crate::types::EstimationMethod::FoceGn,
-                ..opts.clone()
-            },
+            &FitOptions { method: crate::types::EstimationMethod::FoceGn, ..opts.clone() },
         );
         let polish_opts = FitOptions {
             method: EstimationMethod::Foce,
@@ -5648,10 +5694,7 @@ mod tests {
     const POLISH_WARNING: &str = "Outer optimization did not converge";
 
     fn lbfgs_hybrid_opts() -> FitOptions {
-        FitOptions {
-            optimizer: crate::types::Optimizer::Lbfgs,
-            ..hybrid_opts(false)
-        }
+        FitOptions { optimizer: crate::types::Optimizer::Lbfgs, ..hybrid_opts(false) }
     }
 
     /// #2098: an accepted polish's warnings are the fit's. The merge used to move
@@ -5687,17 +5730,15 @@ mod tests {
         );
 
         let hybrid = run_foce_gn(&model, &pop, &model.default_params, &opts);
-        assert_eq!(
-            hybrid.ofv, polish.ofv,
-            "the hybrid reports the polish's OFV"
-        );
+        assert_eq!(hybrid.ofv, polish.ofv, "the hybrid reports the polish's OFV");
         assert!(
             hybrid.warnings.iter().any(|w| w == POLISH_WARNING),
             "the accepted polish's warning must reach the fit, got {:?}",
             hybrid.warnings
         );
-        // The GN phase's own record of how the polish's start was reached stays.
-        for w in &pure.warnings {
+        // The GN phase's own record of how the polish's start was reached stays. `pure` runs
+        // that phase as plain `gn`, whose rank warning (#2438) the hybrid does not raise.
+        for w in pure.warnings.iter().filter(|w| !is_gn_rank_deficient_warning(w)) {
             assert!(
                 hybrid.warnings.contains(w),
                 "GN-phase warning {w:?} dropped: {:?}",
@@ -5751,7 +5792,9 @@ mod tests {
     /// 57706.3 → 28.6 from every start tried, and the polish budget is hard-coded
     /// to 100 evaluations inside `run_foce_gn`, so it cannot be starved into
     /// losing.) A future edit that adds gradient handling to the `else` arm needs
-    /// its own fixture; this one would not see it.
+    /// its own fixture; this one would not see it. A rejected polish is reached by
+    /// `gn_hybrid_discards_a_polish_that_scores_above_the_gn_result`
+    /// (`tests/gn_convergence.rs`, #2519).
     #[test]
     fn the_gn_phase_reports_its_own_gradient_under_the_optimizer_label() {
         let model = make_model();
@@ -5760,10 +5803,7 @@ mod tests {
             &model,
             &pop,
             &model.default_params,
-            &FitOptions {
-                method: crate::types::EstimationMethod::FoceGn,
-                ..hybrid_opts(false)
-            },
+            &FitOptions { method: crate::types::EstimationMethod::FoceGn, ..hybrid_opts(false) },
         );
         assert!(
             res.final_gradient.is_some(),
@@ -5775,6 +5815,58 @@ mod tests {
             "and `report_final_gradient = false` must not suppress a gradient the \
              optimizer produced anyway"
         );
+    }
+
+    /// At `outer_maxiter = 0` the hybrid is an evaluation: bit-equal to pure GN at
+    /// `outer_maxiter = 0`, unconverged, its polish never run (#3261). Compared with
+    /// GN, not with the input: the pack/unpack round trip moves θ by ~2.2e-16 on every
+    /// method.
+    ///
+    /// Measured with the guard deleted (macOS arm64): the polish runs and the hybrid
+    /// reports OFV 28.616820 against GN's 57706.314556, a gap of 57677.7, so the
+    /// mutation cannot pass by accident.
+    ///
+    /// The other side of the gate: at `outer_maxiter = 1` the polish still runs, so a
+    /// guard that also skipped it there (`outer_maxiter > 1`) reddens this test
+    /// (#3272 review r1, row 1). Measured (macOS arm64): hybrid OFV 28.616770 against
+    /// GN's 57703.314634; the 1-unit margin leaves the gap 57674.7 of headroom.
+    #[test]
+    fn the_hybrid_at_maxiter_zero_evaluates_like_pure_gn() {
+        let model = make_model();
+        let pop = make_population();
+        let run = |method, outer_maxiter| {
+            run_foce_gn(
+                &model,
+                &pop,
+                &model.default_params,
+                &FitOptions { method, outer_maxiter, ..hybrid_opts(true) },
+            )
+        };
+        let (gn1, hybrid1) = (
+            run(crate::types::EstimationMethod::FoceGn, 1),
+            run(crate::types::EstimationMethod::FoceGnHybrid, 1),
+        );
+        assert!(gn1.ofv.is_finite() && hybrid1.ofv.is_finite(), "{} {}", gn1.ofv, hybrid1.ofv);
+        assert!(
+            hybrid1.ofv < gn1.ofv - 1.0,
+            "at maxiter 1 the polish must run: hybrid {} vs gn {}",
+            hybrid1.ofv,
+            gn1.ofv
+        );
+        let gn = run(crate::types::EstimationMethod::FoceGn, 0);
+        let hybrid = run(crate::types::EstimationMethod::FoceGnHybrid, 0);
+        let bits = |r: &OuterResult| -> Vec<u64> {
+            let p = &r.params;
+            std::iter::once(r.ofv)
+                .chain(p.theta.iter().copied())
+                .chain(p.omega.matrix.iter().copied())
+                .chain(p.sigma.values.iter().copied())
+                .map(f64::to_bits)
+                .collect()
+        };
+        assert_eq!(bits(&hybrid), bits(&gn), "OFV, θ, Ω, σ must be GN's evaluation, bit for bit");
+        assert!(!gn.converged && !hybrid.converged, "an evaluation does not converge");
+        assert_eq!(hybrid.final_gradient_source, gn.final_gradient_source);
     }
 
     // ── Non-Gaussian data terms reach the fixed-EBE gradient ──
@@ -5810,11 +5902,7 @@ mod tests {
         fn event(time: f64, exact: bool) -> ObsRecord {
             ObsRecord::Event {
                 time,
-                event_type: if exact {
-                    EventType::Exact
-                } else {
-                    EventType::RightCensored
-                },
+                event_type: if exact { EventType::Exact } else { EventType::RightCensored },
                 entry_time: 0.0,
                 cmt: 2,
             }
@@ -5846,10 +5934,7 @@ mod tests {
                 .into_iter()
                 .enumerate()
                 .map(|(i, (t, exact, age))| {
-                    let mut s = Subject {
-                        id: format!("{}", i + 1),
-                        ..Default::default()
-                    };
+                    let mut s = Subject { id: format!("{}", i + 1), ..Default::default() };
                     s.covariates.insert("AGE".into(), age);
                     s.obs_records = vec![event(t, exact)];
                     s
@@ -5866,19 +5951,9 @@ mod tests {
                 ),
             ] {
                 let model = parse(&src);
-                assert!(
-                    model.has_tte(),
-                    "{label}: fixture precondition: a TTE endpoint"
-                );
-                assert_eq!(
-                    model.n_eta, 0,
-                    "{label}: fixture precondition: no random effects"
-                );
-                assert!(!closed_form_fixed_ebe_grad_ok(
-                    &model,
-                    &model.default_params,
-                    &[]
-                ));
+                assert!(model.has_tte(), "{label}: fixture precondition: a TTE endpoint");
+                assert_eq!(model.n_eta, 0, "{label}: fixture precondition: no random effects");
+                assert!(!closed_form_fixed_ebe_grad_ok(&model, &model.default_params, &[]));
                 // The straddle: Sheiner–Beal's extra conditions on top of the gate,
                 // read off the predicate `sb_ok` itself rather than a paraphrase.
                 // Asserted both ways, so the placeholder spelling cannot silently stop
@@ -5931,11 +6006,7 @@ mod tests {
         fn joint_pk_tte_fixed_ebe_grad_matches_fd_via_fallback() {
             let model = parse(&format!("{JOINT_GAUSSIAN}{JOINT_TTE_BLOCK}"));
             assert!(model.has_tte(), "fixture precondition: a TTE endpoint");
-            assert!(!closed_form_fixed_ebe_grad_ok(
-                &model,
-                &model.default_params,
-                &[]
-            ));
+            assert!(!closed_form_fixed_ebe_grad_ok(&model, &model.default_params, &[]));
             let pop = population(&[], vec![joint_subject()]);
             check_gn_grad_matches_fd_on(&model, &pop, true);
             check_gn_grad_matches_fd_on(&model, &pop, false);
@@ -5957,15 +6028,8 @@ mod tests {
                 model.has_discrete() && !model.has_tte(),
                 "fixture precondition: a discrete endpoint and no TTE one"
             );
-            assert!(!closed_form_fixed_ebe_grad_ok(
-                &model,
-                &model.default_params,
-                &[]
-            ));
-            let mut s = Subject {
-                id: "1".into(),
-                ..Default::default()
-            };
+            assert!(!closed_form_fixed_ebe_grad_ok(&model, &model.default_params, &[]));
+            let mut s = Subject { id: "1".into(), ..Default::default() };
             s.covariates.insert("X".into(), 0.8);
             s.obs_records = [(0.0, 1), (1.0, 0), (2.0, 1)]
                 .into_iter()
@@ -6026,10 +6090,7 @@ mod tests {
                  THX * X + ETA_I\n",
             );
             assert!(binary.has_discrete());
-            let mut s = Subject {
-                id: "1".into(),
-                ..Default::default()
-            };
+            let mut s = Subject { id: "1".into(), ..Default::default() };
             s.covariates.insert("X".into(), 0.8);
             s.obs_records = [(0.0, 1), (1.0, 0), (2.0, 1)]
                 .into_iter()
@@ -6048,10 +6109,7 @@ mod tests {
                  TVLAM * exp(ETA_L)\n",
             );
             assert!(tte.has_tte());
-            let mut s = Subject {
-                id: "1".into(),
-                ..Default::default()
-            };
+            let mut s = Subject { id: "1".into(), ..Default::default() };
             s.obs_records = vec![event(7.0, true)];
             let tte_pop = population(&[], vec![s]);
 
@@ -6067,10 +6125,7 @@ mod tests {
                      exp(LQ01 + ETA_Q)\n  transition asleep -> awake  = exp(LQ10)\n",
                 );
                 assert!(ctmm.has_ctmm());
-                let mut s = Subject {
-                    id: "1".into(),
-                    ..Default::default()
-                };
+                let mut s = Subject { id: "1".into(), ..Default::default() };
                 s.obs_records = [(0.0, 0), (1.5, 1), (3.0, 1), (5.0, 0)]
                     .into_iter()
                     .map(|(time, state)| ObsRecord::DiscreteState {
@@ -6094,10 +6149,8 @@ mod tests {
             let mut rough = Vec::new();
             for (label, model, pop) in cells {
                 let fds = theta0_fds(&model, &pop);
-                let worst = fds
-                    .iter()
-                    .map(|g| (g - fds[0]).abs() / fds[0].abs())
-                    .fold(0.0_f64, f64::max);
+                let worst =
+                    fds.iter().map(|g| (g - fds[0]).abs() / fds[0].abs()).fold(0.0_f64, f64::max);
                 eprintln!("{label}: θ-FD across steps {fds:?}, relative spread {worst:.3e}");
                 if !(worst < tol) {
                     rough.push(format!("{label}: relative spread {worst:.3e} over {fds:?}"));
@@ -6121,10 +6174,7 @@ mod tests {
         #[test]
         fn non_gaussian_objective_is_invariant_to_the_eta_loading() {
             let subject = || {
-                let mut s = Subject {
-                    id: "1".into(),
-                    ..Default::default()
-                };
+                let mut s = Subject { id: "1".into(), ..Default::default() };
                 s.covariates.insert("X".into(), 0.8);
                 s.obs_records = [(0.0, 1), (1.0, 0), (2.0, 1)]
                     .into_iter()
@@ -6149,16 +6199,7 @@ mod tests {
                 ));
                 let eta = DVector::from_vec(vec![0.3 / k]);
                 let h = DMatrix::zeros(0, 1);
-                subject_nll_at(
-                    &model,
-                    &pop,
-                    0,
-                    &model.default_params,
-                    &eta,
-                    &h,
-                    &[],
-                    &options,
-                )
+                subject_nll_at(&model, &pop, 0, &model.default_params, &eta, &h, &[], &options)
             };
             let unit = objective(1.0);
             assert!(unit.is_finite());
@@ -6171,11 +6212,7 @@ mod tests {
                     split.push(format!("K = {k:e}: {got} vs {unit} (|Δ| {d:.3e})"));
                 }
             }
-            assert!(
-                split.is_empty(),
-                "objective depends on η's units:\n{}",
-                split.join("\n")
-            );
+            assert!(split.is_empty(), "objective depends on η's units:\n{}", split.join("\n"));
         }
 
         /// A CTMM endpoint takes the same exclusion. The binary fixture pins the gate's
@@ -6198,15 +6235,8 @@ mod tests {
                 "fixture precondition: a CTMM endpoint and neither a TTE nor a discrete one"
             );
             assert!(!sheiner_beal_scope_ok(&model));
-            assert!(!closed_form_fixed_ebe_grad_ok(
-                &model,
-                &model.default_params,
-                &[]
-            ));
-            let mut s = Subject {
-                id: "1".into(),
-                ..Default::default()
-            };
+            assert!(!closed_form_fixed_ebe_grad_ok(&model, &model.default_params, &[]));
+            let mut s = Subject { id: "1".into(), ..Default::default() };
             // Both transitions and a stay, so both log-intensities carry a θ-gradient.
             s.obs_records = [(0.0, 0), (1.5, 1), (3.0, 1), (5.0, 0)]
                 .into_iter()
@@ -6221,325 +6251,6 @@ mod tests {
             let (eta, h) = (DVector::zeros(0), DMatrix::zeros(0, 0));
             for interaction in [true, false] {
                 check_gn_grad_matches_fd_at(&model, &pop, 0, &eta, &h, interaction);
-            }
-        }
-
-        /// #1779, the gate's non-Gaussian arm: the `log|H̃|` EBE-response correction
-        /// re-derives the Almquist Laplace cache from the Gaussian rows when called with
-        /// `cache = None` (the covariance step's score assembly does). On a joint subject
-        /// that cache has no hazard or transition term, so the correction must decline
-        /// through the same gate as the score it corrects. The Gaussian-only spelling of
-        /// the same model is the open side, so a gate stuck closed fails here too. One
-        /// cell per endpoint kind `has_non_gaussian` covers, so a guard spelled
-        /// `has_tte()` fails the binary cell and `has_tte() || has_discrete()` the CTMM
-        /// one, as for the gate itself in the two tests above. The Gaussian arms are
-        /// `tests::eta_response_correction_follows_every_arm_of_the_fixed_ebe_gate`.
-        ///
-        /// Without the gate the joint subject got `Some(zeros)` — it has three PK rows and
-        /// an η, so it passed the `n_eta == 0 || n_obs == 0` early return. The value is
-        /// zero either way today (#338 Part A); the regression this catches is the cache
-        /// being built at all, which #1817 would turn into a wrong number.
-        ///
-        /// The second subject has the endpoint records and no PK rows, so it is the one
-        /// that early return sees. It pins the gate *before* that return: moved after it,
-        /// the subject reads `Some(zeros)` under a joint model, a correction the gate
-        /// refused.
-        #[test]
-        fn eta_response_correction_declines_through_the_fixed_ebe_gate() {
-            let states = |cmt: usize, path: &[(f64, usize)]| -> Vec<ObsRecord> {
-                path.iter()
-                    .map(|&(time, state)| ObsRecord::DiscreteState {
-                        time,
-                        raw_time: time,
-                        state,
-                        cmt,
-                    })
-                    .collect()
-            };
-            // Only the CTMM cell below pushes, and only under `markov`.
-            #[cfg_attr(not(feature = "markov"), allow(unused_mut))]
-            let mut cases = vec![
-                ("Gaussian-only", String::new(), vec![], true),
-                (
-                    "joint PK + TTE",
-                    JOINT_TTE_BLOCK.to_string(),
-                    vec![event(7.0, true)],
-                    false,
-                ),
-                (
-                    "joint PK + binary",
-                    "[binary_model]\n  cmt   = 3\n  logit = TVLAM\n".to_string(),
-                    states(3, &[(2.0, 1), (6.0, 0)]),
-                    false,
-                ),
-            ];
-            #[cfg(feature = "markov")]
-            cases.push((
-                "joint PK + CTMM",
-                "[markov_model]\n  type   = ctmm\n  cmt    = 5\n  states = [awake=0, \
-                 asleep=1]\n  transition awake  -> asleep = TVLAM\n  transition asleep -> \
-                 awake  = TVLAM\n"
-                    .to_string(),
-                states(5, &[(0.0, 0), (3.0, 1), (6.0, 0)]),
-                false,
-            ));
-            let eta_hat = DVector::from_vec(vec![0.15]);
-            let h = [
-                DMatrix::from_column_slice(3, 1, &[-0.20, -0.50, -0.60]),
-                DMatrix::zeros(0, 1),
-            ];
-            let mut opts = FitOptions::default();
-            opts.interaction = true;
-            for (label, endpoint, records, gate_open) in cases {
-                let model = parse(&format!("{JOINT_GAUSSIAN}{endpoint}"));
-                let template = model.default_params.clone();
-                assert_eq!(
-                    closed_form_fixed_ebe_grad_ok(&model, &template, &[]),
-                    gate_open,
-                    "{label}: fixture precondition: the gate's state"
-                );
-                assert_eq!(model.n_eta, 1, "{label}: fixture precondition: one η");
-                let mut joint = joint_subject();
-                joint.obs_records = records.clone();
-                let endpoint_only = Subject {
-                    id: "2".into(),
-                    obs_records: records,
-                    ..Default::default()
-                };
-                let pop = population(&[], vec![joint, endpoint_only]);
-                assert!(
-                    pop.subjects[1].observations.is_empty(),
-                    "{label}: fixture precondition: subject 2 reaches the n_obs == 0 early return"
-                );
-                let x = pack_params(&template);
-                let bounds = compute_bounds(&template);
-                for (subj, h) in h.iter().enumerate() {
-                    let id = &pop.subjects[subj].id;
-                    let t = subject_eta_response_correction(
-                        None,
-                        &x,
-                        &template,
-                        &model,
-                        &pop,
-                        subj,
-                        &eta_hat,
-                        h,
-                        &[],
-                        &bounds,
-                        &opts,
-                    );
-                    assert_eq!(
-                        t.is_some(),
-                        gate_open,
-                        "{label}, subject {id}: the correction must follow \
-                         closed_form_fixed_ebe_grad_ok, got {t:?}"
-                    );
-                }
-            }
-        }
-
-        /// #1778: for a model whose fixed-EBE score is biased, GN's and trust-region's
-        /// gradient `2·Σ(gᵢ + tᵢ)` must be the **total** derivative `2·Σ dᵢ` — the one the
-        /// outer dispatcher takes, the adjoint's exact gradient at the mode — so
-        /// [`ebe_response_correction`] returns exactly the gap `dᵢ − gᵢ`, and `dᵢ` agrees with
-        /// the reconverged difference of the objective to that oracle's accuracy. Dropping that routing leaves `tᵢ = 0` on the FD path and the sum
-        /// short by the gap, which is the defect: L-BFGS, SLSQP, MMA, trust-region and GN
-        /// all stopped above the optimum on `examples/tte_exponential.ferx`.
-        ///
-        /// One cell per arm of [`fixed_ebe_score_drops_ebe_response`], each asserted on
-        /// **both** sides of the gate in this one test, so forcing either branch reddens it:
-        /// a guard spelled `has_tte()` fails the binary cell, one spelled
-        /// `has_tte() || has_discrete()` fails the CTMM cell, one without the CTMM
-        /// early return fails it the other way, and one without `n_eta > 0` fails the
-        /// η-free TTE cell. The Gaussian-only cell is the open side — there `tᵢ` stays the
-        /// closed form's `gn_theta_correction` and the corrected score is *not* the
-        /// reconverged one, so a gate stuck open fails here.
-        ///
-        /// The gap is asserted non-degenerate: with `tᵢ = 0` the identity `gᵢ + tᵢ = dᵢ`
-        /// would hold only because `gᵢ` already equalled `dᵢ`, and the test would pin
-        /// nothing. Realised ‖t‖∞ is printed and bounded below.
-        #[test]
-        fn ebe_response_correction_is_the_reconverged_score_when_the_score_is_biased() {
-            let states = |cmt: usize, path: &[(f64, usize)]| -> Vec<ObsRecord> {
-                path.iter()
-                    .map(|&(time, state)| ObsRecord::DiscreteState {
-                        time,
-                        raw_time: time,
-                        state,
-                        cmt,
-                    })
-                    .collect()
-            };
-            #[cfg_attr(not(feature = "markov"), allow(unused_mut))]
-            let mut cases = vec![
-                ("Gaussian-only", String::new(), vec![], false),
-                (
-                    "joint PK + TTE",
-                    JOINT_TTE_BLOCK.to_string(),
-                    vec![event(7.0, true)],
-                    true,
-                ),
-                (
-                    "joint PK + binary",
-                    "[binary_model]\n  cmt   = 3\n  logit = TVLAM + ETA_CL\n".to_string(),
-                    states(3, &[(2.0, 1), (6.0, 0)]),
-                    true,
-                ),
-            ];
-            #[cfg(feature = "markov")]
-            cases.push((
-                "joint PK + CTMM",
-                "[markov_model]\n  type   = ctmm\n  cmt    = 5\n  states = [awake=0, \
-                 asleep=1]\n  transition awake  -> asleep = TVLAM\n  transition asleep -> \
-                 awake  = TVLAM\n"
-                    .to_string(),
-                states(5, &[(0.0, 0), (3.0, 1), (6.0, 0)]),
-                false,
-            ));
-            let mut opts = FitOptions::default();
-            opts.interaction = true;
-
-            for (label, endpoint, records, biased) in cases {
-                let model = parse(&format!("{JOINT_GAUSSIAN}{endpoint}"));
-                assert_eq!(model.n_eta, 1, "{label}: fixture precondition: one η");
-                assert_eq!(
-                    fixed_ebe_score_drops_ebe_response(&model),
-                    biased,
-                    "{label}: fixture precondition: the #1778 routing"
-                );
-                let mut joint = joint_subject();
-                joint.obs_records = records;
-                let pop = population(&[], vec![joint]);
-                let template = model.default_params.clone();
-                let x = pack_params(&template);
-                let bounds = compute_bounds(&template);
-                // At the mode, as GN differentiates (its η̂ are the fit's EBEs).
-                let eta_hat = crate::estimation::inner_optimizer::find_ebe(
-                    &model,
-                    &pop.subjects[0],
-                    &template,
-                    500,
-                    1e-12,
-                    None,
-                    None,
-                    0,
-                )
-                .eta;
-                let h_matrix = crate::sens::ode_provider::adjoint::exact_eta_jacobian(
-                    &model,
-                    &pop.subjects[0],
-                    &template.theta,
-                    eta_hat.as_slice(),
-                )
-                .unwrap();
-
-                let (nll, gi, cache) = subject_nll_pop_grad_with_cache(
-                    &x,
-                    &template,
-                    &model,
-                    &pop,
-                    0,
-                    &eta_hat,
-                    &h_matrix,
-                    &[],
-                    &bounds,
-                    &opts,
-                );
-                let ti = ebe_response_correction(
-                    &x,
-                    &template,
-                    &model,
-                    &pop,
-                    0,
-                    &eta_hat,
-                    &[],
-                    None,
-                    nll,
-                    &gi,
-                    cache.as_ref(),
-                    &bounds,
-                    &opts,
-                );
-                let pt =
-                    crate::sens::ode_provider::adjoint::PackedPoint::new(&template, &x).unwrap();
-                let di = crate::sens::ode_provider::adjoint::subject_adjoint_gradient_at(
-                    &model,
-                    &pop.subjects[0],
-                    &pt,
-                    eta_hat.as_slice(),
-                    crate::sens::ode_provider::adjoint::Objective::Focei,
-                )
-                .unwrap();
-                let fd = crate::estimation::outer_optimizer::subject_reconverged_fd_gradient(
-                    &x,
-                    &template,
-                    &model,
-                    &pop.subjects[0],
-                    &eta_hat,
-                    &bounds,
-                    &opts,
-                );
-                // Fold nothing before every side is known finite: `f64::max` discards
-                // `NaN`, so a diverged solve would otherwise pass on the healthy
-                // coordinates alone.
-                for (what, v) in [
-                    ("score", &gi),
-                    ("correction", &ti),
-                    ("exact", &di),
-                    ("reconverged", &fd),
-                ] {
-                    assert!(
-                        v.iter().all(|c| c.is_finite()),
-                        "{label}: the {what} must be finite, got {v:?}"
-                    );
-                }
-                let worst = gi
-                    .iter()
-                    .zip(&ti)
-                    .zip(&di)
-                    .fold(0.0_f64, |m, ((g, t), d)| m.max(((g + t) - d).abs()));
-                let t_inf = ti.iter().fold(0.0_f64, |m, t| m.max(t.abs()));
-                eprintln!("[#1778] {label}: ‖g+t−d‖∞ = {worst:.3e}, ‖t‖∞ = {t_inf:.3e}");
-
-                let scale = di.iter().fold(1.0f64, |m, v| m.max(v.abs()));
-                let vs_fd = di
-                    .iter()
-                    .zip(&fd)
-                    .fold(0.0_f64, |m, (d, f)| m.max((d - f).abs() / scale));
-                eprintln!("[#1778] {label}: exact vs reconverged FD {vs_fd:.3e}");
-                if biased {
-                    // `g + (d − g)` read against `d`: rounding only.
-                    assert!(
-                        worst < 1e-12,
-                        "{label}: the corrected score must be the total derivative, \
-                         off by {worst:.3e}"
-                    );
-                    // The exact total derivative is the reconverged score's: within the
-                    // central difference's own truncation at its 1e-4 step.
-                    assert!(vs_fd < 1e-4, "{label}: exact vs reconverged {vs_fd:.3e}");
-                    // At the mode the gap is the #1778 `½∂_η log|H̃|·dη̂/dθ` term; a floor
-                    // keeps the identity above from holding merely because `t` is zero.
-                    assert!(
-                        t_inf > 1e-3,
-                        "{label}: the gap must be non-degenerate, got ‖t‖∞ = {t_inf:.3e}"
-                    );
-                } else {
-                    assert_eq!(
-                        ti,
-                        cache
-                            .as_ref()
-                            .map(|c| c.gn_theta_correction.clone())
-                            .unwrap_or_else(|| vec![0.0; x.len()]),
-                        "{label}: an out-of-scope model keeps the closed-form correction"
-                    );
-                    // The live fixed-EBE gap at the mode (its `log|H̃|` response), which
-                    // these models are *not* routed to close.
-                    assert!(
-                        worst > 1e-3,
-                        "{label}: an out-of-scope model must keep the fixed-EBE score, \
-                         but it already equals the reconverged one to {worst:.3e}"
-                    );
-                }
             }
         }
 
@@ -6564,15 +6275,12 @@ mod tests {
             );
         }
 
-        /// #1778, the GN call site: on a model whose fixed-EBE score is biased,
-        /// `build_gn_system` must return the total-derivative gradient `2·dᵢ` (the adjoint's,
-        /// at the mode) and keep the BHHH
-        /// matrix on the raw score, `4·gᵢgᵢᵀ`. The helper test above pins
-        /// [`ebe_response_correction`] itself; this one dies if `build_gn_system` stops
-        /// calling it (the gradient falls back to `2·gᵢ`) or folds the corrected score
-        /// into the outer product — the variant measured worse on both TTE examples.
+        /// #1778 / #2974, the GN call site: on a model whose fixed-EBE score is biased,
+        /// `build_gn_system` returns the total-derivative gradient `2·dᵢ` (the adjoint's, at
+        /// the mode) and the BHHH matrix `4·dᵢdᵢᵀ` from the same row. It dies if either
+        /// falls back to the raw score `gᵢ`, which the fixture keeps visibly biased.
         #[test]
-        fn gn_system_takes_the_reconverged_gradient_and_the_raw_bhhh() {
+        fn gn_system_takes_the_total_derivative_for_the_gradient_and_the_bhhh() {
             let model = parse(&format!("{JOINT_GAUSSIAN}{JOINT_TTE_BLOCK}"));
             assert!(fixed_ebe_score_drops_ebe_response(&model));
             let mut joint = joint_subject();
@@ -6599,6 +6307,7 @@ mod tests {
                 &model,
                 &pop.subjects[0],
                 &template.theta,
+                &[],
                 eta_hat.as_slice(),
             )
             .unwrap();
@@ -6609,12 +6318,11 @@ mod tests {
                 &model,
                 &pop,
                 std::slice::from_ref(&eta_hat),
-                std::slice::from_ref(&h_matrix),
                 &[vec![]],
                 &bounds,
                 &opts,
             );
-            let (_, gi, _) = subject_nll_pop_grad_with_cache(
+            let (_, gi) = subject_nll_pop_grad(
                 &x,
                 &template,
                 &model,
@@ -6639,14 +6347,10 @@ mod tests {
                 grad.iter().chain(&gi).chain(&di).all(|v| v.is_finite()),
                 "every side must be finite: grad {grad:?}, g {gi:?}, d {di:?}"
             );
-            let off_reconverged = grad
-                .iter()
-                .zip(&di)
-                .fold(0.0_f64, |m, (g, d)| m.max((g - 2.0 * d).abs()));
-            let raw_gap = gi
-                .iter()
-                .zip(&di)
-                .fold(0.0_f64, |m, (g, d)| m.max((2.0 * (g - d)).abs()));
+            let off_reconverged =
+                grad.iter().zip(&di).fold(0.0_f64, |m, (g, d)| m.max((g - 2.0 * d).abs())); // nan-ok: grad, g and d asserted finite above
+            let raw_gap =
+                gi.iter().zip(&di).fold(0.0_f64, |m, (g, d)| m.max((2.0 * (g - d)).abs())); // nan-ok: grad, g and d asserted finite above
             eprintln!(
                 "[#1778] GN: ‖grad − 2d‖∞ = {off_reconverged:.3e}, ‖2g − 2d‖∞ = {raw_gap:.3e}"
             );
@@ -6659,17 +6363,136 @@ mod tests {
                 raw_gap > 1e-3,
                 "fixture precondition: the raw score must be visibly biased, gap {raw_gap:.3e}"
             );
-            let g = DVector::from_column_slice(&gi);
-            assert_eq!(
-                h_bhhh,
-                4.0 * &g * g.transpose(),
-                "the BHHH matrix stays on the raw fixed-EBE score"
-            );
+            // #2974: the BHHH matrix is built from the same row as the gradient.
+            let d = DVector::from_column_slice(&di);
+            let mut want = DMatrix::zeros(d.len(), d.len());
+            want.ger(4.0, &d, &d, 1.0);
+            assert_eq!(h_bhhh, want, "the BHHH matrix is 4·d dᵀ, the gradient's own row");
+        }
+
+        /// #2978 review, item 9: the row (`covariance::subject_total_score`, GN's and S's) on a
+        /// `[binary_model]` endpoint and a CTMM one, against the reconverged central difference of
+        /// the subject's objective, with the fixed-mode score `gᵢ` visibly off it (so the bound
+        /// discriminates). Which engine served the row is printed: a CTMM subject that falls to the
+        /// reconverged difference equals the oracle by construction, and the cell then pins the
+        /// routing (the row is the total derivative), not the adjoint.
+        #[test]
+        fn the_row_is_the_reconverged_total_derivative_on_binary_and_ctmm_endpoints() {
+            let states = |cmt: usize, path: &[(f64, usize)]| -> Vec<ObsRecord> {
+                path.iter()
+                    .map(|&(time, state)| ObsRecord::DiscreteState {
+                        time,
+                        raw_time: time,
+                        state,
+                        cmt,
+                    })
+                    .collect()
+            };
+            #[cfg_attr(not(feature = "markov"), allow(unused_mut))]
+            let mut cases = vec![(
+                "joint PK + binary",
+                "[binary_model]\n  cmt   = 3\n  logit = TVLAM + ETA_CL\n".to_string(),
+                states(3, &[(2.0, 1), (6.0, 0)]),
+            )];
+            #[cfg(feature = "markov")]
+            cases.push((
+                "joint PK + CTMM",
+                "[markov_model]\n  type   = ctmm\n  cmt    = 5\n  states = [awake=0, \
+             asleep=1]\n  transition awake  -> asleep = TVLAM\n  transition asleep -> \
+             awake  = TVLAM\n"
+                    .to_string(),
+                states(5, &[(0.0, 0), (3.0, 1), (6.0, 0)]),
+            ));
+            for (label, endpoint, records) in cases {
+                let model = parse(&format!("{JOINT_GAUSSIAN}{endpoint}"));
+                let mut joint = joint_subject();
+                joint.obs_records = records;
+                let pop = population(&[], vec![joint]);
+                let template = model.default_params.clone();
+                let x = pack_params(&template);
+                let bounds = compute_bounds(&template);
+                let mut opts = FitOptions::default();
+                opts.interaction = true;
+                let eta_hat = crate::estimation::inner_optimizer::find_ebe(
+                    &model,
+                    &pop.subjects[0],
+                    &template,
+                    500,
+                    1e-12,
+                    None,
+                    None,
+                    0,
+                )
+                .eta;
+                let h_matrix = crate::sens::ode_provider::adjoint::exact_eta_jacobian(
+                    &model,
+                    &pop.subjects[0],
+                    &template.theta,
+                    &[],
+                    eta_hat.as_slice(),
+                )
+                .unwrap();
+                let pt = crate::sens::ode_provider::adjoint::PackedPoint::new(&template, &x);
+                let d = crate::estimation::covariance::subject_total_score(
+                    &x,
+                    &template,
+                    &model,
+                    &pop,
+                    0,
+                    &eta_hat,
+                    &[],
+                    pt.as_ref(),
+                    &bounds,
+                    &opts,
+                );
+                let fd = crate::estimation::outer_optimizer::subject_reconverged_fd_gradient(
+                    &x,
+                    &template,
+                    &model,
+                    &pop.subjects[0],
+                    &eta_hat,
+                    &bounds,
+                    &opts,
+                );
+                let (_, g) = subject_nll_pop_grad(
+                    &x,
+                    &template,
+                    &model,
+                    &pop,
+                    0,
+                    &eta_hat,
+                    &h_matrix,
+                    &[],
+                    &bounds,
+                    &opts,
+                );
+                for (what, v) in [("row", &d), ("reconverged", &fd), ("raw", &g)] {
+                    assert!(
+                        v.iter().all(|c| c.is_finite()),
+                        "{label}: {what} must be finite: {v:?}"
+                    );
+                }
+                let scale = fd.iter().fold(1.0_f64, |m, v| m.max(v.abs())); // nan-ok: finite asserted above
+                let vs_fd =
+                    d.iter().zip(&fd).fold(0.0_f64, |m, (a, b)| m.max((a - b).abs() / scale)); // nan-ok: finite asserted above
+                let raw_gap =
+                    g.iter().zip(&fd).fold(0.0_f64, |m, (a, b)| m.max((a - b).abs() / scale)); // nan-ok: finite asserted above
+                eprintln!(
+                    "[#2978] {label}: adjoint available {}, row vs reconverged {vs_fd:.3e}, \
+                 raw score vs reconverged {raw_gap:.3e}",
+                    crate::sens::provider::analytic_outer_gradient_available(&model)
+                );
+                assert!(vs_fd < 1e-4, "{label}: row vs reconverged {vs_fd:.3e}");
+                assert!(
+                    raw_gap > 1e-3,
+                    "{label}: straddle, the raw score must miss the oracle: {raw_gap:.3e}"
+                );
+            }
         }
     }
 
     /// #2455: `method = gn` on an IOV model. The raw IOV score holds η̂ and κ̂ fixed, and
-    /// before #2455 [`ebe_response_correction`] returned zero for every IOV subject, so GN's
+    /// before #2455 GN's EBE-response correction was zero for every IOV subject, so its
     /// gradient was `2·Σ gᵢ` and the fit stopped near its initial estimates
     /// (`examples/warfarin_iov.ferx`: 331.762270 reported converged, optimum 308.830465).
     mod gn_iov_2455 {
@@ -6704,6 +6527,8 @@ mod tests {
             raw: Vec<f64>,
             /// `4·Σ gᵢgᵢᵀ`, summed in `build_gn_system`'s order.
             raw_bhhh: DMatrix<f64>,
+            /// GN's per-subject rows `dᵢ` (#2974).
+            rows: Vec<Vec<f64>>,
             /// The oracle: central FD of the production population objective with the
             /// EBEs (η̂ and κ̂) re-solved at every probe. Not the per-subject salvage
             /// under test.
@@ -6720,14 +6545,13 @@ mod tests {
                 kappas.iter().all(|k| !k.is_empty()),
                 "fixture precondition: every subject carries κ̂, so every one takes the IOV arm"
             );
-            let (grad, h_bhhh) = build_gn_system(
-                &x, &template, model, pop, &ehs, &hms, &kappas, &bounds, opts,
-            );
+            let (grad, h_bhhh) =
+                build_gn_system(&x, &template, model, pop, &ehs, &kappas, &bounds, opts);
             let n = x.len();
             let mut raw = vec![0.0; n];
             let mut raw_bhhh = DMatrix::zeros(n, n);
             for i in 0..pop.subjects.len() {
-                let (_, gi, _) = subject_nll_pop_grad_with_cache(
+                let (_, gi) = subject_nll_pop_grad(
                     &x, &template, model, pop, i, &ehs[i], &hms[i], &kappas[i], &bounds, opts,
                 );
                 let g = DVector::from_column_slice(&gi);
@@ -6738,13 +6562,9 @@ mod tests {
             }
             let reference =
                 reconverged_fd_gradient(&x, &template, model, pop, &ehs, &kappas, &bounds, opts);
-            Sides {
-                grad,
-                h_bhhh,
-                raw,
-                raw_bhhh,
-                reference,
-            }
+            let rows =
+                gn_subject_rows(&x, &template, model, pop, &ehs, &kappas, &bounds, opts, &[]);
+            Sides { grad, h_bhhh, raw, raw_bhhh, rows, reference }
         }
 
         /// `‖a − b‖∞` after asserting every component on both sides is finite —
@@ -6754,21 +6574,15 @@ mod tests {
                 a.iter().chain(b).all(|v| v.is_finite()),
                 "[#2455] {side}: {what} must be finite: {a:?} vs {b:?}"
             );
-            a.iter()
-                .zip(b)
-                .fold(0.0_f64, |m, (p, q)| m.max((p - q).abs()))
+            a.iter().zip(b).fold(0.0_f64, |m, (p, q)| m.max((p - q).abs()))
         }
 
         /// GN's gradient must be the reconverged one, and main's raw score must not be —
         /// both in one test, so the fixture cannot drift to a point where the κ̂ response
         /// happens to vanish and the parity holds by itself.
         fn assert_gn_takes_the_iov_outer_gradient(side: &str, s: &Sides, parity: f64, gap: f64) {
-            let off = max_gap(
-                side,
-                "GN gradient vs reconverged FD",
-                s.grad.as_slice(),
-                &s.reference,
-            );
+            let off =
+                max_gap(side, "GN gradient vs reconverged FD", s.grad.as_slice(), &s.reference);
             let raw_off = max_gap(side, "raw 2Σg vs reconverged FD", &s.raw, &s.reference);
             eprintln!(
                 "[#2455] {side}: ‖grad − ref‖∞ = {off:.3e}, ‖2Σg − ref‖∞ = {raw_off:.3e}, \
@@ -6795,16 +6609,13 @@ mod tests {
                 crate::sens::provider::analytic_outer_gradient_available(&model),
                 "fixture precondition: the adjoint is available for this model"
             );
-            let opts = FitOptions {
-                interaction: true,
-                ..FitOptions::default()
-            };
+            let opts = FitOptions { interaction: true, ..FitOptions::default() };
             let s = sides(&model, &pop, &opts);
             assert_gn_takes_the_iov_outer_gradient("adjoint", &s, PARITY_ADJOINT, RAW_GAP);
         }
 
         /// The FD-salvage side: `gradient_method = fd` declines the adjoint, so every
-        /// subject takes `subject_reconverged_fd_gradient_iov`.
+        /// subject takes `subject_reconverged_fd_gradient`.
         #[test]
         fn gn_takes_the_fd_salvage_iov_outer_gradient() {
             let (mut model, pop) = warfarin_iov(4);
@@ -6813,10 +6624,7 @@ mod tests {
                 !crate::sens::provider::analytic_outer_gradient_available(&model),
                 "fixture precondition: `gradient_method = fd` declines the adjoint"
             );
-            let opts = FitOptions {
-                interaction: true,
-                ..FitOptions::default()
-            };
+            let opts = FitOptions { interaction: true, ..FitOptions::default() };
             let s = sides(&model, &pop, &opts);
             assert_gn_takes_the_iov_outer_gradient("FD-salvage", &s, PARITY_FD, RAW_GAP);
         }
@@ -6845,10 +6653,7 @@ mod tests {
                     1,
                     "{side}: fixture precondition: exactly one packed coordinate is FIX'd"
                 );
-                let opts = FitOptions {
-                    interaction: true,
-                    ..FitOptions::default()
-                };
+                let opts = FitOptions { interaction: true, ..FitOptions::default() };
                 let s = sides(&model, &pop, &opts);
                 for (k, _) in fixed.iter().enumerate().filter(|(_, &f)| f) {
                     assert_eq!(
@@ -6861,78 +6666,26 @@ mod tests {
             }
         }
 
-        /// A repelled IOV subject keeps the fallback: an unusable `nll` (the sentinel) or a
-        /// non-finite raw score `gᵢ` must not be turned into `dᵢ − gᵢ`. Without a cache the
-        /// fallback is zero. The live control — the same subject, usable `nll`, finite
-        /// `gᵢ` — must give a non-zero `tᵢ`, so the zeros are the gates' doing (#2455 review,
-        /// row 2).
+        /// #2974: the BHHH matrix is the outer product of the gradient's own rows,
+        /// `4·Σ dᵢdᵢᵀ` with `dᵢ` the IOV subject's total derivative, so `H` and the
+        /// gradient come from one vector per subject — and it is not the raw IOV score's
+        /// `4·Σ gᵢgᵢᵀ` (the pre-#2974 matrix), which holds η̂ and κ̂ fixed.
         #[test]
-        fn a_repelled_iov_subject_keeps_the_zero_correction() {
-            let (model, pop) = warfarin_iov(1);
-            let template = model.default_params.clone();
-            let x = pack_params(&template);
-            let bounds = compute_bounds(&template);
-            let opts = FitOptions {
-                interaction: true,
-                ..FitOptions::default()
-            };
-            let (ehs, hms, _, kappas) =
-                run_inner_loop_warm(&model, &pop, &template, 500, 1e-10, None, None, 0, 0);
-            let (nll, gi, _) = subject_nll_pop_grad_with_cache(
-                &x, &template, &model, &pop, 0, &ehs[0], &hms[0], &kappas[0], &bounds, &opts,
-            );
-            let pt = crate::sens::ode_provider::adjoint::PackedPoint::new(&template, &x);
-            let t = |nll: f64, gi: &[f64]| {
-                ebe_response_correction(
-                    &x,
-                    &template,
-                    &model,
-                    &pop,
-                    0,
-                    &ehs[0],
-                    &kappas[0],
-                    pt.as_ref(),
-                    nll,
-                    gi,
-                    None,
-                    &bounds,
-                    &opts,
-                )
-            };
-            let live = t(nll, &gi);
-            assert!(
-                is_usable_subject_nll(nll) && live.iter().any(|v| *v != 0.0),
-                "control: a usable subject takes a non-zero IOV correction, got {live:?}"
-            );
-            let sentinel = t(crate::stats::likelihood::SUBJECT_SENTINEL_NLL, &gi);
-            assert_eq!(
-                sentinel,
-                vec![0.0; x.len()],
-                "[#2455] an unusable nll must keep the zero fallback"
-            );
-            let mut bad_gi = gi.clone();
-            bad_gi[0] = f64::NAN;
-            let nan = t(nll, &bad_gi);
-            assert_eq!(
-                nan,
-                vec![0.0; x.len()],
-                "[#2455] a non-finite gᵢ must keep the zero fallback"
-            );
-        }
-
-        /// The BHHH matrix stays on the raw score `4·Σ gᵢgᵢᵀ`, to the bit: folding `dᵢ`
-        /// into the outer product is the variant #1778 measured worse.
-        #[test]
-        fn gn_iov_bhhh_stays_on_the_raw_score() {
+        fn gn_iov_bhhh_is_the_outer_product_of_the_total_derivative() {
             let (model, pop) = warfarin_iov(4);
-            let opts = FitOptions {
-                interaction: true,
-                ..FitOptions::default()
-            };
+            let opts = FitOptions { interaction: true, ..FitOptions::default() };
             let s = sides(&model, &pop, &opts);
-            assert_eq!(
-                s.h_bhhh, s.raw_bhhh,
-                "[#2455] the BHHH matrix must stay on the raw IOV score"
+            let n = s.grad.len();
+            let mut want = DMatrix::zeros(n, n);
+            for d in &s.rows {
+                let d = DVector::from_column_slice(d);
+                want.ger(4.0, &d, &d, 1.0);
+            }
+            assert_eq!(s.h_bhhh, want, "[#2974] H = 4·Σ dᵢdᵢᵀ");
+            let gap = (&s.h_bhhh - &s.raw_bhhh).abs().max();
+            assert!(
+                gap > 1e-3 * s.raw_bhhh.abs().max(),
+                "[#2974] straddle: the raw IOV score's matrix must differ, gap {gap:.3e}"
             );
         }
 
@@ -6947,5 +6700,116 @@ mod tests {
         const PARITY_ADJOINT: f64 = 1e-4;
         const PARITY_FD: f64 = 1e-8;
         const RAW_GAP: f64 = 1.0;
+    }
+}
+
+/// #2974: GN's system is built from the subject rows `dᵢ`, the total derivative.
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+    use crate::estimation::parameterization::pack_with_bounds;
+
+    /// `examples/warfarin.ferx` on four subjects at its initial values, each mode solved.
+    fn fixture(
+        interaction: bool,
+    ) -> (CompiledModel, Population, FitOptions, Vec<DVector<f64>>, Vec<DMatrix<f64>>) {
+        let (model, pop, opts) = crate::estimation::inner_optimizer::test_helpers::load_iov_fixture(
+            include_str!("../../examples/warfarin.ferx"),
+            "data/warfarin.csv",
+            4,
+        );
+        let opts = FitOptions { interaction, ..opts };
+        let p = &model.default_params;
+        let mu_k = compute_mu_k(&model, &p.theta, opts.mu_referencing);
+        let (mut etas, mut hs) = (Vec::new(), Vec::new());
+        for s in &pop.subjects {
+            let ebe = crate::estimation::inner_optimizer::find_ebe_for_stage(
+                &model,
+                s,
+                p,
+                1000,
+                1e-10,
+                None,
+                Some(&mu_k),
+                0,
+                &opts,
+            );
+            etas.push(ebe.eta);
+            hs.push(ebe.h_matrix);
+        }
+        (model, pop, opts, etas, hs)
+    }
+
+    /// The gradient is `2·Σ dᵢ` and the BHHH matrix `4·Σ dᵢdᵢᵀ`, bit for bit, with every row
+    /// the adjoint's exact total derivative — for FOCEI and FOCE. Under the pre-#2974 rows the
+    /// matrix was `4·Σ gᵢgᵢᵀ` with `gᵢ` the fixed-mode score, which misses `dᵢ` by far more
+    /// than rounding, so the equality fails on it (the straddle is asserted below).
+    #[test]
+    fn gn_system_is_the_outer_product_of_the_total_derivative_rows() {
+        for interaction in [true, false] {
+            let (model, pop, opts, etas, hs) = fixture(interaction);
+            let template = &model.default_params;
+            let start = pack_with_bounds(template);
+            let (x, bounds) = (&start.packed, &start.bounds);
+            let kappas = vec![Vec::new(); pop.subjects.len()];
+            let (grad, h) =
+                build_gn_system(x, template, &model, &pop, &etas, &kappas, bounds, &opts);
+            let rows =
+                gn_subject_rows(x, template, &model, &pop, &etas, &kappas, bounds, &opts, &[]);
+            let pt = crate::sens::ode_provider::adjoint::PackedPoint::new(template, x).unwrap();
+            let objective = if interaction {
+                crate::sens::ode_provider::adjoint::Objective::Focei
+            } else {
+                crate::sens::ode_provider::adjoint::Objective::Foce
+            };
+            let (mut want_g, mut want_h) =
+                (DVector::zeros(x.len()), DMatrix::zeros(x.len(), x.len()));
+            let raw = raw_scores(
+                &(0..pop.subjects.len()).collect::<Vec<_>>(),
+                x,
+                template,
+                &model,
+                &pop,
+                &etas,
+                &hs,
+                &kappas,
+                bounds,
+                &opts,
+            );
+            let mut gap = 0.0f64;
+            for (i, s) in pop.subjects.iter().enumerate() {
+                let d = crate::sens::ode_provider::adjoint::subject_adjoint_gradient_at(
+                    &model,
+                    s,
+                    &pt,
+                    etas[i].as_slice(),
+                    objective,
+                )
+                .expect("the adjoint serves warfarin");
+                assert_eq!(rows[i], d, "row {i} is the adjoint's total derivative");
+                for (a, b) in d.iter().zip(&raw[i]) {
+                    assert!(a.is_finite() && b.is_finite());
+                    gap = gap.max((a - b).abs() / b.abs().max(1.0));
+                }
+                let dv = DVector::from_column_slice(&d);
+                want_g += 2.0 * &dv;
+                want_h.ger(4.0, &dv, &dv, 1.0);
+            }
+            assert_eq!(grad, want_g, "interaction {interaction}: gradient");
+            assert_eq!(h, want_h, "interaction {interaction}: BHHH matrix");
+            eprintln!("interaction {interaction}: worst |dᵢ − gᵢ| rel {gap:.3e}");
+            assert!(gap > 1e-3, "straddle: the fixed-mode rows must differ: {gap:.3e}");
+        }
+    }
+
+    /// `sum_rows` is the system the step loop assembles from the rows (and reassembles after
+    /// a #2777 take-back replaces one): `2·Σ rowᵢ` and `4·Σ rowᵢrowᵢᵀ`.
+    #[test]
+    fn sum_rows_is_the_gradient_and_bhhh_of_the_rows() {
+        let rows = vec![vec![1.0, -2.0], vec![0.5, 3.0]];
+        let (g, h) = sum_rows(&rows, 2);
+        assert_eq!(g, DVector::from_vec(vec![3.0, 2.0]));
+        let want = DMatrix::from_row_slice(2, 2, &[5.0, -2.0, -2.0, 52.0]);
+        assert_eq!(h, want);
     }
 }

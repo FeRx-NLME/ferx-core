@@ -28,6 +28,17 @@ If you don't want *every* declared covariate in the FREM model, pass a
 included, and each must be declared in the block. The filter never introduces
 covariates the model hasn't declared, nor changes their kind.
 
+A name in the filter, and each covariate's and categorical's data column, is
+matched as it is written, else as the one declaration or column it is the
+all-upper- or all-lower-case spelling of (`wt` selects `WT`). A name that two
+of them match only by case is refused with `E_FREM_AMBIGUOUS_COLUMN`, and a
+categorical that matches no column is refused rather than left unexpanded. Two
+requested covariates that differ only in case (`WT` with `wt`) are refused with
+`E_FREM_CASE_TWINS`, since both would generate `TV_WT` and `ETA_WT_FREM`; so is
+a fit passed to warm-start the FREM model that names two θ, or two η, differing
+only in case. The parser already refuses such a model
+(`E_PARAMETERS_CASE_TWINS`, #3533).
+
 ## How it works
 
 1. **Data augmentation**: For each subject, pseudo-observation rows are added
@@ -228,8 +239,11 @@ FREM models is tracked in [#1365](https://github.com/FeRx-NLME/ferx-core/issues/
   PK is not. The `_diag` entry points and adaptive results report this as
   `W_FREM_DRAWN_ETA`
   ([#2245](https://github.com/FeRx-NLME/ferx-core/issues/2245)). Two routes keep
-  the association: supply the FREM fit's EBEs as `SuppliedEtas` to an adaptive
-  simulation (exact, for the fitted subjects only; see
+  the association: simulate the fitted subjects at the FREM fit's EBEs with
+  `simulate_at_etas_diag()` and `SuppliedEtas::from_fit` (exact, for the fitted
+  subjects only; see
+  [Simulating the fitted subjects at their EBEs](../api/simulation.qmd#simulate-at-etas);
+  an adaptive simulation takes them too, see
   [Supplied individual values](../model-file/adaptive-dosing.qmd#supplied-individual-values)),
   or set `SimulateOptions::match_method` on `simulate_with_options()`, which
   reassigns the drawn η by matching them to each subject's posthoc η

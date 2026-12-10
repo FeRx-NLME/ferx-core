@@ -10,6 +10,8 @@
 //! gates in the check reject overlapping inputs and a green suite is not evidence
 //! any of them is load-bearing. Every one was mutated in turn; the test named in
 //! each doc comment is the one that went red.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use super::*;
 use crate::diagnostics::Severity;
@@ -36,9 +38,7 @@ const CODE: &str = "W_AUTO_OPTIMIZER_FOLLOWS_GRADIENT";
 /// loop use?". This sets both, as the stamped engine path does — the *unstamped* path each source covers alone is
 /// what `an_unstamped_model_still_warns…` and `an_engine_forced_fd_is_silent…` take.
 fn coupled_case(
-    gradient: GradientMethod,
-    optimizer: Optimizer,
-    method: EstimationMethod,
+    gradient: GradientMethod, optimizer: Optimizer, method: EstimationMethod,
 ) -> Vec<Diagnostic> {
     let model = analytical_model(gradient);
     let opts = FitOptions {
@@ -48,10 +48,7 @@ fn coupled_case(
         interaction: matches!(method, EstimationMethod::FoceI),
         ..Default::default()
     };
-    check_model_options(&model, &opts)
-        .into_iter()
-        .filter(|d| d.code == CODE)
-        .collect()
+    check_model_options(&model, &opts).into_iter().filter(|d| d.code == CODE).collect()
 }
 
 /// The reported case: an analytic-scope model, `gradient = fd`, `optimizer` left at
@@ -73,11 +70,7 @@ fn fd_on_an_analytic_model_warns_and_names_both_optimizers() {
     // The optimizer that ran, and the one the unforced arm will run. Asserted by
     // the labels the rest of the output uses (`FitResult.optimizer` prints
     // `auto (bobyqa)`), so the user can match the two up without the docs.
-    assert!(
-        d.message.contains("bobyqa"),
-        "must name what auto resolved to: {}",
-        d.message
-    );
+    assert!(d.message.contains("bobyqa"), "must name what auto resolved to: {}", d.message);
     assert!(
         d.message.contains("nlopt_lbfgs"),
         "must name what auto would have resolved to under gradient = auto: {}",
@@ -95,12 +88,7 @@ fn fd_on_an_analytic_model_warns_and_names_both_optimizers() {
 #[test]
 fn auto_gradient_is_silent() {
     assert!(
-        coupled_case(
-            GradientMethod::Auto,
-            Optimizer::Auto,
-            EstimationMethod::FoceI
-        )
-        .is_empty(),
+        coupled_case(GradientMethod::Auto, Optimizer::Auto, EstimationMethod::FoceI).is_empty(),
         "no gradient override, no coupling"
     );
 }
@@ -148,9 +136,7 @@ fn an_out_of_scope_model_is_silent_because_fd_changed_nothing() {
         ..Default::default()
     };
     assert!(
-        !check_model_options(&model, &opts)
-            .iter()
-            .any(|d| d.code == CODE),
+        !check_model_options(&model, &opts).iter().any(|d| d.code == CODE),
         "auto resolves to bobyqa on this model with or without the override"
     );
 }
@@ -175,7 +161,7 @@ fn an_engine_forced_fd_is_silent_because_the_user_set_nothing() {
     // The counterfactual alone *would* fire here — that is what makes the options
     // gate load-bearing rather than belt-and-braces.
     assert_ne!(
-        Optimizer::Auto.resolve_auto(&model, true),
+        Optimizer::Auto.resolve_auto(&model),
         Optimizer::Auto.resolve_auto_given_analytic(
             &model,
             crate::sens::provider::analytic_outer_gradient_in_scope(&model)
@@ -183,9 +169,7 @@ fn an_engine_forced_fd_is_silent_because_the_user_set_nothing() {
         "fixture must be one the counterfactual gate alone would flag"
     );
     assert!(
-        !check_model_options(&model, &opts)
-            .iter()
-            .any(|d| d.code == CODE),
+        !check_model_options(&model, &opts).iter().any(|d| d.code == CODE),
         "the user did not write `gradient = fd`; do not report a coupling they did not cause"
     );
 }
@@ -210,11 +194,8 @@ fn methods_that_never_consult_resolve_auto_are_silent() {
         );
     }
     // …and the three that do.
-    for method in [
-        EstimationMethod::Foce,
-        EstimationMethod::FoceI,
-        EstimationMethod::FoceGnHybrid,
-    ] {
+    for method in [EstimationMethod::Foce, EstimationMethod::FoceI, EstimationMethod::FoceGnHybrid]
+    {
         assert_eq!(
             coupled_case(GradientMethod::Fd, Optimizer::Auto, method).len(),
             1,
@@ -244,7 +225,7 @@ fn above_the_bobyqa_dimension_threshold_nothing_is_coupled() {
         "fixture must clear the threshold, else this tests the ordinary arm"
     );
     assert_eq!(
-        Optimizer::Auto.resolve_auto(&model, true),
+        Optimizer::Auto.resolve_auto(&model),
         Optimizer::NloptLbfgs,
         "above the threshold `auto` takes L-BFGS even on an FD gradient"
     );
@@ -257,9 +238,7 @@ fn above_the_bobyqa_dimension_threshold_nothing_is_coupled() {
         ..Default::default()
     };
     assert!(
-        !check_model_options(&model, &opts)
-            .iter()
-            .any(|d| d.code == CODE),
+        !check_model_options(&model, &opts).iter().any(|d| d.code == CODE),
         "the optimizer did not move, so there is no coupling to report"
     );
 }
@@ -284,20 +263,14 @@ fn the_warning_is_warning_severity_so_fit_forwards_it() {
 #[test]
 fn resolve_auto_is_unchanged_by_the_split() {
     for (model, expected) in [
-        (
-            analytical_model(GradientMethod::Auto),
-            Optimizer::NloptLbfgs,
-        ),
+        (analytical_model(GradientMethod::Auto), Optimizer::NloptLbfgs),
         (analytical_model(GradientMethod::Fd), Optimizer::Bobyqa),
         (ode_model(GradientMethod::Auto), Optimizer::Bobyqa),
         (ode_model(GradientMethod::Fd), Optimizer::Bobyqa),
     ] {
-        assert_eq!(Optimizer::Auto.resolve_auto(&model, true), expected);
+        assert_eq!(Optimizer::Auto.resolve_auto(&model), expected);
         // Idempotent for every non-`Auto` variant, as before.
-        assert_eq!(
-            Optimizer::Slsqp.resolve_auto(&model, true),
-            Optimizer::Slsqp
-        );
+        assert_eq!(Optimizer::Slsqp.resolve_auto(&model), Optimizer::Slsqp);
     }
 }
 
@@ -337,28 +310,20 @@ fn an_unstamped_model_still_warns_because_the_options_carry_the_fd() {
         GradientMethod::Auto,
         "fixture must be UNSTAMPED, else it cannot reproduce the ferx check path"
     );
-    let diags: Vec<_> = check_model_options(&model, &opts)
-        .into_iter()
-        .filter(|d| d.code == CODE)
-        .collect();
-    assert_eq!(
-        diags.len(),
-        1,
-        "ferx check must see the coupling it advertises, got {diags:?}"
-    );
+    let diags: Vec<_> =
+        check_model_options(&model, &opts).into_iter().filter(|d| d.code == CODE).collect();
+    assert_eq!(diags.len(), 1, "ferx check must see the coupling it advertises, got {diags:?}");
     assert!(diags[0].message.contains("bobyqa"));
 }
 
-/// The same finding's negative half: an **SDE** model reaches the loop on FD because
-/// `GradientMethod::effective` forces it, not because the user asked — so `ferx check`
-/// must stay silent there even though the effective gradient is `Fd`.
+/// The same finding's negative half: an **SDE** model has an exact gradient (the adjoint
+/// carries the EKF's process-noise variance as kernel rows), so `GradientMethod::effective`
+/// no longer forces it to FD and `ferx check` stays silent — nothing moved the optimizer.
 ///
-/// Also pins `effective` itself, since it is now the one rule the two production
-/// stamps and this check all read: a mutation making it ignore `is_sde` would leave
-/// an SDE fit reading `Auto` in `resolve_gradient_method` and silently claiming an
-/// analytic gradient it has no path for.
+/// Also pins `effective` itself, the one rule the two production stamps and this check
+/// read: a mutation restoring the `is_sde` clause makes it answer `Fd` here.
 #[test]
-fn an_sde_model_is_forced_to_fd_by_the_engine_and_stays_silent() {
+fn an_sde_model_keeps_the_requested_gradient_and_stays_silent() {
     let mut model = analytical_model(GradientMethod::Auto);
     // `is_sde()` is `diffusion_theta_start.is_some()` — the θ index at which the
     // `[diffusion]` block's parameters begin.
@@ -374,29 +339,27 @@ fn an_sde_model_is_forced_to_fd_by_the_engine_and_stays_silent() {
     };
     assert_eq!(
         GradientMethod::effective(&model, &user_asked_auto),
-        GradientMethod::Fd,
-        "an SDE model has no analytic-sensitivity path; the engine forces FD"
+        GradientMethod::Auto,
+        "an SDE model has an analytic-sensitivity path; the engine forces nothing"
     );
     assert!(
-        !check_model_options(&model, &user_asked_auto)
-            .iter()
-            .any(|d| d.code == CODE),
+        !check_model_options(&model, &user_asked_auto).iter().any(|d| d.code == CODE),
         "the user wrote no `gradient` line; do not report a coupling they did not cause"
     );
 }
 
-/// **Finding 2 — a mixture fit was told its optimizer moved when it had not.**
+/// **Finding 2 — a mixture fit and the optimizer-follows-gradient warning.**
 ///
-/// `optimize_population` special-cases mixtures: `optimizer = auto` is BOBYQA for a
-/// mixture *whatever* the gradient situation, because the label-switching
-/// multimodality is what the choice is about. The first cut asked `resolve_auto`,
-/// which knows nothing of that arm, so an analytic-scope mixture with `gradient = fd`
-/// was told it had swapped `nlopt_lbfgs` for `bobyqa` — a swap that never happened.
+/// Since #3025 a mixture's `auto` follows the gradient exactly as a single population's
+/// does (L-BFGS on the exact mixture gradient, BOBYQA when `gradient = fd` removes it),
+/// so the coupling is real for a mixture and the warning must fire for it too. Before
+/// #3025 `auto` was BOBYQA whatever the gradient, and the warning was (rightly) silent.
+/// Both sides go through `resolve_outer_optimizer`, the rule the outer loop runs.
 ///
-/// The straddle is asserted: the same model *without* the mixture does warn, so this
-/// test cannot pass by the fixture having drifted out of analytic scope.
+/// The straddle is asserted: the same model without the mixture warns, so this test
+/// cannot pass by the fixture having drifted out of analytic scope.
 #[test]
-fn a_mixture_fit_is_silent_because_auto_is_bobyqa_either_way() {
+fn a_mixture_fit_warns_like_its_single_population_twin() {
     let mut model = analytical_model(GradientMethod::Fd);
     let opts = FitOptions {
         method: EstimationMethod::FoceI,
@@ -407,15 +370,12 @@ fn a_mixture_fit_is_silent_because_auto_is_bobyqa_either_way() {
     };
     // Without the mixture this model is the warning's positive case…
     assert_eq!(
-        check_model_options(&model, &opts)
-            .iter()
-            .filter(|d| d.code == CODE)
-            .count(),
+        check_model_options(&model, &opts).iter().filter(|d| d.code == CODE).count(),
         1,
         "the non-mixture twin must warn, or this test proves nothing about mixtures"
     );
 
-    // …and with it, both arms run BOBYQA, so there is nothing to report.
+    // …and with it, the mixture's `auto` follows the gradient the same way.
     model.default_params.mixture = Some(crate::types::MixtureParams {
         omega: vec![model.default_params.omega.clone()],
         sigma: vec![model.default_params.sigma.clone()],
@@ -425,21 +385,31 @@ fn a_mixture_fit_is_silent_because_auto_is_bobyqa_either_way() {
         sigma_override_fixed: Vec::new(),
     });
     assert_eq!(
-        crate::estimation::outer_optimizer::resolve_outer_optimizer(
+        crate::estimation::outer_policy::resolve_outer_optimizer(
             Optimizer::Auto,
             &model,
             true,
             true,
         )
         .0,
-        Optimizer::Bobyqa,
-        "a mixture resolves `auto` to BOBYQA even with an analytic gradient available"
+        Optimizer::NloptLbfgs,
+        "a mixture resolves `auto` to L-BFGS when the analytic gradient is available"
     );
-    assert!(
-        !check_model_options(&model, &opts)
-            .iter()
-            .any(|d| d.code == CODE),
-        "a mixture's `auto` is BOBYQA with or without the gradient override"
+    assert_eq!(
+        crate::estimation::outer_optimizer::resolve_outer_optimizer(
+            Optimizer::Auto,
+            &model,
+            true,
+            false,
+        )
+        .0,
+        Optimizer::Bobyqa,
+        "…and to BOBYQA when `gradient = fd` removes it"
+    );
+    assert_eq!(
+        check_model_options(&model, &opts).iter().filter(|d| d.code == CODE).count(),
+        1,
+        "a mixture's `auto` moves with the gradient override, so the coupling is reported"
     );
 }
 
@@ -467,21 +437,14 @@ fn an_evaluation_only_fit_is_silent_because_no_optimizer_runs() {
         !crate::estimation::outer_optimizer::runs_outer_optimizer(&mk(0)),
         "maxiter = 0 constructs no optimizer"
     );
-    assert!(crate::estimation::outer_optimizer::runs_outer_optimizer(
-        &mk(1)
-    ));
+    assert!(crate::estimation::outer_optimizer::runs_outer_optimizer(&mk(1)));
 
     assert!(
-        !check_model_options(&model, &mk(0))
-            .iter()
-            .any(|d| d.code == CODE),
+        !check_model_options(&model, &mk(0)).iter().any(|d| d.code == CODE),
         "no optimizer ran, so none of it moved"
     );
     assert_eq!(
-        check_model_options(&model, &mk(1))
-            .iter()
-            .filter(|d| d.code == CODE)
-            .count(),
+        check_model_options(&model, &mk(1)).iter().filter(|d| d.code == CODE).count(),
         1,
         "the straddle: one outer iteration is enough to reach the optimizer"
     );

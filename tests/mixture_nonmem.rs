@@ -115,12 +115,8 @@ const MODEL: &str = r"
     ignore = "slow: opt in with --features slow-tests (NONMEM mixture cross-check)"
 )]
 fn mixture_fit_matches_nonmem() {
-    let pop: ferx_core::Population = read_nonmem_csv(
-        Path::new("tests/nonmem/mixture_iv.csv"),
-        Some(&["WT"]),
-        None,
-    )
-    .unwrap();
+    let pop: ferx_core::Population =
+        read_nonmem_csv(Path::new("tests/nonmem/mixture_iv.csv"), Some(&["WT"]), None).unwrap();
     let model = parse_model_string(MODEL).unwrap();
 
     let mut opts = FitOptions::default();
@@ -142,23 +138,22 @@ fn mixture_fit_matches_nonmem() {
     // ── Estimated typical values ────────────────────────────────────────────
     let th = &res.theta;
     let rel = |a: f64, b: f64| (a - b).abs() / b.abs();
-    assert!(
-        rel(th[0], NM_TVCL1) < 0.05,
-        "TVCL1 {} vs {}",
-        th[0],
-        NM_TVCL1
-    );
-    assert!(
-        rel(th[1], NM_TVCL2) < 0.05,
-        "TVCL2 {} vs {}",
-        th[1],
-        NM_TVCL2
-    );
+    assert!(rel(th[0], NM_TVCL1) < 0.05, "TVCL1 {} vs {}", th[0], NM_TVCL1);
+    assert!(rel(th[1], NM_TVCL2) < 0.05, "TVCL2 {} vs {}", th[1], NM_TVCL2);
     assert!(rel(th[2], NM_TVV) < 0.05, "TVV {} vs {}", th[2], NM_TVV);
 
     // Mixing fraction: ferx logit → p(1) = σ(MIXL), compared to NONMEM P(1).
     let p1 = 1.0 / (1.0 + (-th[3]).exp());
     assert!((p1 - NM_P1).abs() < 0.05, "p(1) {} vs NONMEM {}", p1, NM_P1);
+
+    // Two distinct classes at the NONMEM optimum: the merged-class check stays silent
+    // (#2907; the largest per-subject class log Bayes factor here is 11.45, against the
+    // threshold of 1).
+    assert!(
+        !res.warnings.iter().any(|w| w.contains("W_MIXTURE_MERGED_CLASSES")),
+        "{:?}",
+        res.warnings
+    );
 
     // ── Standard errors vs NONMEM $COVARIANCE (#983 Phase 6) ────────────────────
     // The mixture covariance step now runs (it was skipped before): its FD Hessian
@@ -167,43 +162,17 @@ fn mixture_fit_matches_nonmem() {
     // pure Hessian-inverse estimator ferx also computes (NONMEM's default sandwich
     // R^-1 S R^-1 would differ by the usual 10-25% between the two estimators).
     // Observed agreement is <1% on all four (`.ext` `-1000000001` row).
-    let se = res
-        .se_theta
-        .as_ref()
-        .expect("mixture fit now reports theta SEs (#983)");
-    assert!(
-        res.covariance_matrix.is_some(),
-        "mixture covariance matrix present"
-    );
+    let se = res.se_theta.as_ref().expect("mixture fit now reports theta SEs (#983)");
+    assert!(res.covariance_matrix.is_some(), "mixture covariance matrix present");
     let rel_se = |a: f64, b: f64| (a - b).abs() / b.abs();
-    assert!(
-        rel_se(se[0], NM_SE_TVCL1) < 0.03,
-        "SE TVCL1 {} vs {}",
-        se[0],
-        NM_SE_TVCL1
-    );
-    assert!(
-        rel_se(se[1], NM_SE_TVCL2) < 0.03,
-        "SE TVCL2 {} vs {}",
-        se[1],
-        NM_SE_TVCL2
-    );
-    assert!(
-        rel_se(se[2], NM_SE_TVV) < 0.03,
-        "SE TVV {} vs {}",
-        se[2],
-        NM_SE_TVV
-    );
+    assert!(rel_se(se[0], NM_SE_TVCL1) < 0.03, "SE TVCL1 {} vs {}", se[0], NM_SE_TVCL1);
+    assert!(rel_se(se[1], NM_SE_TVCL2) < 0.03, "SE TVCL2 {} vs {}", se[1], NM_SE_TVCL2);
+    assert!(rel_se(se[2], NM_SE_TVV) < 0.03, "SE TVV {} vs {}", se[2], NM_SE_TVV);
     // Mixing fraction SE: ferx MIXL is on the logit scale; delta-method to p(1),
     // p = σ(MIXL) ⇒ dp/dMIXL = p(1−p), so SE(p) = p(1−p)·SE(MIXL). NONMEM
     // parameterizes P(1)=THETA(4) directly, so its SE is already on the p-scale.
     let se_p1 = p1 * (1.0 - p1) * se[3];
-    assert!(
-        rel_se(se_p1, NM_SE_P1) < 0.03,
-        "SE p(1) {} vs {}",
-        se_p1,
-        NM_SE_P1
-    );
+    assert!(rel_se(se_p1, NM_SE_P1) < 0.03, "SE p(1) {} vs {}", se_p1, NM_SE_P1);
 
     // ── Per-subject MIXEST classification agreement ─────────────────────────
     assert_eq!(res.subjects.len(), NM_MIXEST.len());
@@ -216,13 +185,7 @@ fn mixture_fit_matches_nonmem() {
     }
     // Classification must agree on every subject (the two engines compute the
     // same posterior at the same optimum).
-    assert_eq!(
-        agree,
-        NM_MIXEST.len(),
-        "MIXEST agreement {}/{}",
-        agree,
-        NM_MIXEST.len()
-    );
+    assert_eq!(agree, NM_MIXEST.len(), "MIXEST agreement {}/{}", agree, NM_MIXEST.len());
 }
 
 // ── NONMEM 7.5.1 METHOD=SAEM reference (mixture_iv_saem.ctl / .ext) ──────────
@@ -250,9 +213,8 @@ const NM_SAEM_MIXEST: [usize; 30] = [
 /// first is the seed the single-realization version of this test shipped with;
 /// the rest are the arbitrary seeds of the sweep recorded in #1053, so the
 /// distribution measured there describes exactly this set.
-const SAEM_ANCHOR_SEEDS: [u64; 10] = [
-    20250818, 1, 7, 42, 1234, 99991, 20240101, 555555, 8675309, 20260823,
-];
+const SAEM_ANCHOR_SEEDS: [u64; 10] =
+    [20250818, 1, 7, 42, 1234, 99991, 20240101, 555555, 8675309, 20260823];
 
 /// SAEM under a mixture (#985): NONMEM `METHOD=SAEM` cross-check. Same
 /// two-clearance-class model and data as `mixture_fit_matches_nonmem`, estimated
@@ -306,12 +268,8 @@ const SAEM_ANCHOR_SEEDS: [u64; 10] = [
     ignore = "slow: opt in with --features slow-tests (NONMEM SAEM mixture cross-check)"
 )]
 fn saem_mixture_fit_matches_nonmem_saem() {
-    let pop: ferx_core::Population = read_nonmem_csv(
-        Path::new("tests/nonmem/mixture_iv.csv"),
-        Some(&["WT"]),
-        None,
-    )
-    .unwrap();
+    let pop: ferx_core::Population =
+        read_nonmem_csv(Path::new("tests/nonmem/mixture_iv.csv"), Some(&["WT"]), None).unwrap();
     let model = parse_model_string(MODEL).unwrap();
 
     let k = SAEM_ANCHOR_SEEDS.len() as f64;
@@ -328,6 +286,9 @@ fn saem_mixture_fit_matches_nonmem_saem() {
         opts.saem_n_exploration = 1000;
         opts.saem_n_convergence = 1000;
         opts.saem_seed = Some(seed);
+        // The OFV check below is against NONMEM FOCEI (#2973: the default is now the IS value,
+        // which is anchored by `imp_mixture_marginal_matches_nonmem`).
+        opts.saem_ofv = ferx_core::types::SaemOfv::Focei;
 
         let res = fit(&model, &pop, &model.default_params, &opts).expect("SAEM mixture fit Ok");
         let th = &res.theta;
@@ -416,11 +377,7 @@ fn saem_mixture_fit_matches_nonmem_saem() {
     // classification is stable.
     let modal_agree = (0..NM_SAEM_MIXEST.len())
         .filter(|&i| {
-            let modal = if 2 * class1_votes[i] >= SAEM_ANCHOR_SEEDS.len() {
-                1
-            } else {
-                2
-            };
+            let modal = if 2 * class1_votes[i] >= SAEM_ANCHOR_SEEDS.len() { 1 } else { 2 };
             modal == NM_SAEM_MIXEST[i]
         })
         .count();
@@ -509,10 +466,7 @@ fn saem_covariate_mixing_separates_and_recovers_beta() {
 
     let res = fit(&model, &pop, &model.default_params, &opts).expect("covariate SAEM fit Ok");
     let th = &res.theta;
-    eprintln!(
-        "cov SAEM: TVCL1={:.3} TVCL2={:.3} BWT={:.3}",
-        th[0], th[1], th[4]
-    );
+    eprintln!("cov SAEM: TVCL1={:.3} TVCL2={:.3} BWT={:.3}", th[0], th[1], th[4]);
 
     // Classes separated (low vs high clearance).
     assert!(th[0] < 1.6, "TVCL1 (low class) {} should be near 1", th[0]);
@@ -551,12 +505,8 @@ fn saem_covariate_mixing_separates_and_recovers_beta() {
     ignore = "slow: opt in with --features slow-tests (Bayes mixture)"
 )]
 fn bayes_mixture_recovers_optimum() {
-    let pop: ferx_core::Population = read_nonmem_csv(
-        Path::new("tests/nonmem/mixture_iv.csv"),
-        Some(&["WT"]),
-        None,
-    )
-    .unwrap();
+    let pop: ferx_core::Population =
+        read_nonmem_csv(Path::new("tests/nonmem/mixture_iv.csv"), Some(&["WT"]), None).unwrap();
     let model = parse_model_string(MODEL).unwrap();
     let mut opts = FitOptions::default();
     opts.method = ferx_core::EstimationMethod::Bayes;
@@ -575,24 +525,9 @@ fn bayes_mixture_recovers_optimum() {
 
     // Posterior mean recovers the mixture MLE (the two class clearances are the
     // discriminating quantities — the sampler must separate them).
-    assert!(
-        rel(th[0], NM_TVCL1) < 0.10,
-        "Bayes TVCL1 {} vs {}",
-        th[0],
-        NM_TVCL1
-    );
-    assert!(
-        rel(th[1], NM_TVCL2) < 0.10,
-        "Bayes TVCL2 {} vs {}",
-        th[1],
-        NM_TVCL2
-    );
-    assert!(
-        rel(th[2], NM_TVV) < 0.05,
-        "Bayes TVV {} vs {}",
-        th[2],
-        NM_TVV
-    );
+    assert!(rel(th[0], NM_TVCL1) < 0.10, "Bayes TVCL1 {} vs {}", th[0], NM_TVCL1);
+    assert!(rel(th[1], NM_TVCL2) < 0.10, "Bayes TVCL2 {} vs {}", th[1], NM_TVCL2);
+    assert!(rel(th[2], NM_TVV) < 0.05, "Bayes TVV {} vs {}", th[2], NM_TVV);
     assert!((p1 - NM_P1).abs() < 0.08, "Bayes p(1) {} vs {}", p1, NM_P1);
 
     // Marginal OFV (K-fold log-sum-exp) comparable to the FOCEI optimum.
@@ -604,10 +539,7 @@ fn bayes_mixture_recovers_optimum() {
     );
 
     // Per-subject MIXEST populated (recomputed at the posterior mean).
-    assert!(
-        res.subjects.iter().all(|s| s.mixest.is_some()),
-        "MIXEST populated"
-    );
+    assert!(res.subjects.iter().all(|s| s.mixest.is_some()), "MIXEST populated");
 }
 
 // NONMEM IMP objective (mixture_iv_saem.ext TABLE NO. 2, the `METHOD=IMP
@@ -626,18 +558,11 @@ const NM_IMP_MARGINAL: f64 = 300.8707;
     ignore = "slow: opt in with --features slow-tests (NONMEM IMP mixture marginal)"
 )]
 fn imp_mixture_marginal_matches_nonmem() {
-    let pop: ferx_core::Population = read_nonmem_csv(
-        Path::new("tests/nonmem/mixture_iv.csv"),
-        Some(&["WT"]),
-        None,
-    )
-    .unwrap();
+    let pop: ferx_core::Population =
+        read_nonmem_csv(Path::new("tests/nonmem/mixture_iv.csv"), Some(&["WT"]), None).unwrap();
     let model = parse_model_string(MODEL).unwrap();
     let mut opts = FitOptions::default();
-    opts.methods = vec![
-        ferx_core::EstimationMethod::Saem,
-        ferx_core::EstimationMethod::Imp,
-    ];
+    opts.methods = vec![ferx_core::EstimationMethod::Saem, ferx_core::EstimationMethod::Imp];
     opts.interaction = true;
     opts.saem_n_exploration = 600;
     opts.saem_n_convergence = 800;
@@ -676,12 +601,8 @@ fn impmap_estimating_mixture_recovers_optimum() {
     // responsibility-weighted M-steps must recover the mixture MLE. Ω/Σ FIXed, so
     // the estimated quantities are the two class clearances, V, and the mixing
     // logit. Anchored to the shared optimum (NONMEM FOCEI `mixture_iv.ctl`).
-    let pop: ferx_core::Population = read_nonmem_csv(
-        Path::new("tests/nonmem/mixture_iv.csv"),
-        Some(&["WT"]),
-        None,
-    )
-    .unwrap();
+    let pop: ferx_core::Population =
+        read_nonmem_csv(Path::new("tests/nonmem/mixture_iv.csv"), Some(&["WT"]), None).unwrap();
     let model = parse_model_string(MODEL).unwrap();
     let mut opts = FitOptions::default();
     opts.method = ferx_core::EstimationMethod::Impmap;
@@ -730,29 +651,11 @@ fn impmap_estimating_mixture_recovers_optimum() {
     // The EM estimator settles slightly below FOCEI's TVCL1/TVCL2 (NONMEM's
     // mu-referenced IMPMAP does the same), so this is the looser of the two
     // checks; before #996 the weighted M-step alone left TVCL2 at ≈ 2.60.
-    assert!(
-        rel(th[0], NM_TVCL1) < 0.05,
-        "IMPMAP TVCL1 {} vs FOCEI {}",
-        th[0],
-        NM_TVCL1
-    );
-    assert!(
-        rel(th[1], NM_TVCL2) < 0.03,
-        "IMPMAP TVCL2 {} vs FOCEI {}",
-        th[1],
-        NM_TVCL2
-    );
-    assert!(
-        rel(th[2], NM_TVV) < 0.05,
-        "IMPMAP TVV {} vs {}",
-        th[2],
-        NM_TVV
-    );
+    assert!(rel(th[0], NM_TVCL1) < 0.05, "IMPMAP TVCL1 {} vs FOCEI {}", th[0], NM_TVCL1);
+    assert!(rel(th[1], NM_TVCL2) < 0.03, "IMPMAP TVCL2 {} vs FOCEI {}", th[1], NM_TVCL2);
+    assert!(rel(th[2], NM_TVV) < 0.05, "IMPMAP TVV {} vs {}", th[2], NM_TVV);
     assert!((p1 - NM_P1).abs() < 0.05, "IMPMAP p(1) {} vs {}", p1, NM_P1);
-    assert!(
-        res.subjects.iter().all(|s| s.mixest.is_some()),
-        "MIXEST populated"
-    );
+    assert!(res.subjects.iter().all(|s| s.mixest.is_some()), "MIXEST populated");
 
     // The class-aware shift is what buys this: with `mu_referencing = false`
     // every θ falls back to the importance-weighted M-step alone (the pre-#996
@@ -762,10 +665,7 @@ fn impmap_estimating_mixture_recovers_optimum() {
     let res_off =
         fit(&model, &pop, &model.default_params, &opts_off).expect("IMPMAP mixture fit Ok");
     let th_off = &res_off.theta;
-    eprintln!(
-        "IMPMAP mixture (mu_referencing off): TVCL1={:.4} TVCL2={:.4}",
-        th_off[0], th_off[1]
-    );
+    eprintln!("IMPMAP mixture (mu_referencing off): TVCL1={:.4} TVCL2={:.4}", th_off[0], th_off[1]);
     assert!(
         rel(th[1], NM_IMPMAP_MU_TVCL2) < rel(th_off[1], NM_IMPMAP_MU_TVCL2),
         "class-aware TVCL2 {} must beat the numerical M-step's {} (target {})",
@@ -788,16 +688,10 @@ fn impmap_estimating_mixture_recovers_optimum() {
 /// below the reverted one.
 #[test]
 fn imp_estimating_mixture_cold_start_does_not_collapse() {
-    let pop: ferx_core::Population = read_nonmem_csv(
-        Path::new("tests/nonmem/mixture_iv.csv"),
-        Some(&["WT"]),
-        None,
-    )
-    .unwrap();
+    let pop: ferx_core::Population =
+        read_nonmem_csv(Path::new("tests/nonmem/mixture_iv.csv"), Some(&["WT"]), None).unwrap();
     let model = parse_model_string(
-        &MODEL
-            .replace("TVCL1(1.2,", "TVCL1(0.5,")
-            .replace("TVCL2(2.5,", "TVCL2(6.0,"),
+        &MODEL.replace("TVCL1(1.2,", "TVCL1(0.5,").replace("TVCL2(2.5,", "TVCL2(6.0,"),
     )
     .unwrap();
     let mut opts = FitOptions::default();
@@ -825,4 +719,188 @@ fn imp_estimating_mixture_cold_start_does_not_collapse() {
         res.theta[0],
         res.theta[1]
     );
+}
+
+// ── #2907: the post-fit merged-class check on the public fixture ────────────────
+
+/// The `mixture_iv` model with Ω and Σ estimated: the variant with a real collapsed local
+/// optimum at OFV 310.02, where the classes nearly merge and ω_CL absorbs the bimodality
+/// (#2739).
+fn free_omega_model(cl1: &str, cl2: &str) -> String {
+    MODEL
+        .replace("TVCL1(1.2,", &format!("TVCL1({cl1},"))
+        .replace("TVCL2(2.5,", &format!("TVCL2({cl2},"))
+        .replace("~ 0.09 FIX", "~ 0.09")
+        .replace("~ 0.04 FIX", "~ 0.04")
+}
+
+fn merged_warning(res: &ferx_core::FitResult) -> Option<&String> {
+    res.warnings.iter().find(|w| w.starts_with("W_MIXTURE_MERGED_CLASSES"))
+}
+
+/// Evaluation-only (`outer_maxiter = 0`), so it returns immediately. The pair straddles the
+/// check: identical classes (both clearances 1.7, mixing logit 0) give every subject a
+/// factor of exactly 0 and warn, naming the pair; the test's own separated start
+/// (1.2 / 2.5) does not.
+#[test]
+fn merged_class_warning_straddles_identical_and_separated_starts() {
+    let pop: ferx_core::Population =
+        read_nonmem_csv(Path::new("tests/nonmem/mixture_iv.csv"), Some(&["WT"]), None).unwrap();
+    let mut opts = FitOptions::default();
+    opts.interaction = true;
+    opts.outer_maxiter = 0;
+    opts.run_covariance_step = false;
+
+    let same = parse_model_string(&free_omega_model("1.7", "1.7")).unwrap();
+    let res = fit(&same, &pop, &same.default_params, &opts).expect("eval Ok");
+    let w = merged_warning(&res).unwrap_or_else(|| panic!("{:?}", res.warnings));
+    assert!(w.contains("classes 1 and 2 have merged"), "{w}");
+    assert!(!w.contains("empty"), "{w}");
+
+    let apart = parse_model_string(&free_omega_model("1.2", "2.5")).unwrap();
+    let res = fit(&apart, &pop, &apart.default_params, &opts).expect("eval Ok");
+    assert_eq!(merged_warning(&res), None, "{:?}", res.warnings);
+}
+
+/// `free_omega_model` started at a converged point: class clearances, `TVV`, the mixing
+/// logit, ω_CL (variance) and σ (variance, `FitResult::sigma[0]` squared).
+fn at_point(cl: [&str; 2], tvv: &str, mixl: &str, omega: &str, sigma: &str) -> String {
+    free_omega_model(cl[0], cl[1])
+        .replace("TVV(10.0,", &format!("TVV({tvv},"))
+        .replace("MIXL(0.0,", &format!("MIXL({mixl},"))
+        .replace("ETA_CL ~ 0.09", &format!("ETA_CL ~ {omega}"))
+        .replace("EPS ~ 0.04", &format!("EPS ~ {sigma}"))
+}
+
+/// The two optima the check has to tell apart, each evaluated where an L-BFGS fit of
+/// `free_omega_model` stopped (Linux aarch64, at `2adf12df1`): the collapsed one (OFV
+/// 310.023414, from the near-symmetric start 1.70 / 1.701) and the two-class one (299.863507,
+/// from 1.70 / 1.71). Evaluation-only, so it returns immediately and does not depend on
+/// which optimizer path reaches either point: the collapsed optimum is a saddle (the analytic
+/// R-matrix at this point has min eigenvalue −3.950e-2 against a max of 5.490e3, measured by a
+/// covariance step here; at the two-class point it is positive definite), and since #2837's verification leg L-BFGS leaves it
+/// from every start probed but 1.70 / 1.701.
+///
+/// The largest per-subject log Bayes factor between the classes is 0.009 at this collapsed
+/// point (printed by the warning; the 1.70 / 1.71 collapse #2907 measured on macOS, at
+/// clearances 1.707 / 1.762, gave 0.092) and 15.05 at the two-class optimum (#2907). The
+/// threshold of 1 sits 111× above the first and 15× below the second, so a threshold moved
+/// below 0.009 or above 15.05 reddens this test; 0.05 does not. The OFV pins say each
+/// evaluation is at the optimum it names, so the straddle cannot quietly move.
+#[test]
+fn merged_class_warning_straddles_the_collapsed_and_two_class_optima() {
+    let pop: ferx_core::Population =
+        read_nonmem_csv(Path::new("tests/nonmem/mixture_iv.csv"), Some(&["WT"]), None).unwrap();
+    let mut opts = FitOptions::default();
+    opts.interaction = true;
+    opts.outer_maxiter = 0;
+    opts.run_covariance_step = false;
+
+    let collapsed = parse_model_string(&at_point(
+        ["1.7316342766132369", "1.737077753419827"],
+        "10.0020552886836",
+        "2.6722693344139327e-5",
+        "0.3533686843257903",
+        "0.04465298555116565",
+    ))
+    .unwrap();
+    let res = fit(&collapsed, &pop, &collapsed.default_params, &opts).expect("eval Ok");
+    eprintln!("collapsed point: OFV {:.9}, gap {:.3e}", res.ofv, res.ofv - 310.023414);
+    assert!(
+        (res.ofv - 310.023414).abs() < OPTIMUM_OFV_TOL,
+        "collapsed point OFV {}, expected 310.023414",
+        res.ofv
+    );
+    let w = merged_warning(&res).unwrap_or_else(|| panic!("{:?}", res.warnings));
+    eprintln!("collapsed point: {w}");
+    assert!(w.contains("classes 1 and 2 have merged"), "{w}");
+    assert!(!w.contains("empty"), "{w}");
+
+    let separated = parse_model_string(&at_point(
+        ["0.9849159310408131", "2.865842012891312"],
+        "10.011058212743439",
+        "-0.11034155617148868",
+        "0.06819704679148172",
+        "0.044572542095625216",
+    ))
+    .unwrap();
+    let res = fit(&separated, &pop, &separated.default_params, &opts).expect("eval Ok");
+    eprintln!("two-class point: OFV {:.9}, gap {:.3e}", res.ofv, res.ofv - 299.863507);
+    assert!(
+        (res.ofv - 299.863507).abs() < OPTIMUM_OFV_TOL,
+        "two-class point OFV {}, expected 299.863507",
+        res.ofv
+    );
+    assert_eq!(merged_warning(&res), None, "{:?}", res.warnings);
+}
+
+/// How far an evaluation at a stored optimum may sit from the OFV the fit reported there.
+/// Realised: −3.607e-7 (collapsed) and −4.840e-7 (two-class), identical on Linux aarch64 and
+/// macOS arm64, most of it the expected values' rounding to six decimals; 20× headroom. The
+/// two optima are 10.16 apart.
+const OPTIMUM_OFV_TOL: f64 = 1e-5;
+
+/// From clearances 1.70 / 1.71, which the start check of #2749 cannot call symmetric, both
+/// optimizers reach the two-class optimum. Before #2837 L-BFGS stopped on the collapsed
+/// saddle (310.02); its verification leg now leaves it. Measured (Linux aarch64, at
+/// `2adf12df1`): L-BFGS 299.863507 from 1.70 / 1.71 and from the eight other starts whose class
+/// clearances are 0.005 to 0.20 apart (1.705 / 1.71 to 1.60 / 1.80); only 1.70 / 1.701, 0.001
+/// apart, still ends at 310.023414.
+#[test]
+#[cfg_attr(
+    not(feature = "slow-tests"),
+    ignore = "slow: opt in with --features slow-tests (mixture fits to convergence)"
+)]
+fn near_symmetric_start_reaches_the_two_class_optimum() {
+    let pop: ferx_core::Population =
+        read_nonmem_csv(Path::new("tests/nonmem/mixture_iv.csv"), Some(&["WT"]), None).unwrap();
+    let model = parse_model_string(&free_omega_model("1.70", "1.71")).unwrap();
+    let mut opts = FitOptions::default();
+    opts.interaction = true;
+    opts.run_covariance_step = false;
+
+    opts.optimizer = ferx_core::Optimizer::NloptLbfgs;
+    let lbfgs = fit(&model, &pop, &model.default_params, &opts).expect("fit Ok");
+    assert!(
+        lbfgs.ofv < 300.5,
+        "L-BFGS from 1.70 / 1.71 OFV {}, expected the two-class 299.86",
+        lbfgs.ofv
+    );
+    assert_eq!(merged_warning(&lbfgs), None, "{:?}", lbfgs.warnings);
+
+    opts.optimizer = ferx_core::Optimizer::Bobyqa;
+    let separated = fit(&model, &pop, &model.default_params, &opts).expect("fit Ok");
+    assert!(
+        separated.ofv < 300.5,
+        "BOBYQA from 1.70 / 1.71 OFV {}, expected the two-class 299.86",
+        separated.ofv
+    );
+    assert_eq!(merged_warning(&separated), None, "{:?}", separated.warnings);
+}
+
+/// An empty class: the mixing logit held at −9 (p(1) ≈ 1.2e-4) leaves class 1 with a largest
+/// posterior of 3.05e-4 across subjects (measured, macOS arm64, `ci-fast`), 33× under the
+/// 1e-2 threshold. Its largest factor against class 2 is 1.20, so the merged test alone
+/// would miss it; the warning must call it empty.
+#[test]
+#[cfg_attr(
+    not(feature = "slow-tests"),
+    ignore = "slow: opt in with --features slow-tests (mixture fit to convergence)"
+)]
+fn held_tiny_mixing_fraction_warns_empty_class() {
+    let pop: ferx_core::Population =
+        read_nonmem_csv(Path::new("tests/nonmem/mixture_iv.csv"), Some(&["WT"]), None).unwrap();
+    let model = parse_model_string(
+        &free_omega_model("1.2", "2.5")
+            .replace("theta MIXL(0.0, -10.0, 10.0)", "theta MIXL(-9.0, -10.0, 10.0) FIX"),
+    )
+    .unwrap();
+    let mut opts = FitOptions::default();
+    opts.interaction = true;
+    opts.run_covariance_step = false;
+    opts.optimizer = ferx_core::Optimizer::NloptLbfgs;
+    let res = fit(&model, &pop, &model.default_params, &opts).expect("fit Ok");
+    let w = merged_warning(&res).unwrap_or_else(|| panic!("{:?}", res.warnings));
+    assert!(w.contains("class 1 is empty"), "{w}");
+    assert!(!w.contains("have merged"), "{w}");
 }

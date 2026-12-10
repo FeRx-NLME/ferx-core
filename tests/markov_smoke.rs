@@ -51,10 +51,7 @@ mod ctmm_smoke {
 ";
 
     fn smoke_opts() -> FitOptions {
-        FitOptions {
-            outer_maxiter: 3,
-            ..Default::default()
-        }
+        FitOptions { outer_maxiter: 3, ..Default::default() }
     }
 
     fn has_error(diags: &[Diagnostic], code: &str) -> bool {
@@ -67,11 +64,7 @@ mod ctmm_smoke {
     fn ctmm_model_parses() {
         let model = parse_model_string(FIXED_MODEL).expect("FIXED_MODEL must parse");
         match model.endpoints.get(&5) {
-            Some(EndpointLikelihood::Ctmm {
-                n_states,
-                state_codes,
-                ..
-            }) => {
+            Some(EndpointLikelihood::Ctmm { n_states, state_codes, .. }) => {
                 assert_eq!(*n_states, 2);
                 assert_eq!(state_codes, &vec![0, 1]);
             }
@@ -139,10 +132,7 @@ mod ctmm_smoke {
         let fd = parse_model_string(&format!("{MIXED_MODEL}\n[fit_options]\n  gradient = fd\n"))
             .unwrap();
 
-        let opts = FitOptions {
-            outer_maxiter: 12,
-            ..Default::default()
-        };
+        let opts = FitOptions { outer_maxiter: 12, ..Default::default() };
         let ra = fit(&analytic, &pop, &analytic.default_params, &opts).expect("analytic fit");
         let rf = fit(&fd, &pop, &fd.default_params, &opts).expect("fd fit");
 
@@ -190,14 +180,8 @@ mod ctmm_smoke {
         let err = fit(&model, &pop, &model.default_params, &smoke_opts())
             .expect_err("DV = 2 on a CTMM CMT must be rejected")
             .to_string();
-        assert!(
-            err.contains("cmt = 5"),
-            "message should name the CMT, got: {err}"
-        );
-        assert!(
-            err.contains("DV 2"),
-            "message should name the code, got: {err}"
-        );
+        assert!(err.contains("cmt = 5"), "message should name the CMT, got: {err}");
+        assert!(err.contains("DV 2"), "message should name the code, got: {err}");
     }
 
     /// The Gauss-Newton gradient is Gaussian-specific, so `method = gn` on a CTMM model is
@@ -205,10 +189,7 @@ mod ctmm_smoke {
     #[test]
     fn ctmm_gauss_newton_rejected() {
         let model = parse_model_string(FIXED_MODEL).unwrap();
-        let opts = FitOptions {
-            method: EstimationMethod::FoceGn,
-            ..Default::default()
-        };
+        let opts = FitOptions { method: EstimationMethod::FoceGn, ..Default::default() };
         assert!(
             has_error(&check_model_options(&model, &opts), "E_CTMM_GN_UNSUPPORTED"),
             "method = gn + CTMM must be rejected"
@@ -370,13 +351,46 @@ mod ctmm_smoke {
         .is_err());
     }
 
-    /// A transition intensity that references `TIME` is rejected at parse: the CTMM is
-    /// time-homogeneous (the generator is built outside any model-time scope), so `TIME`
-    /// would silently resolve to 0 and drop the time term.
+    /// A transition intensity that references `TIME` is rejected at parse, for a
+    /// time-homogeneous and a drug-driven generator alike, and for an mCTMM: no CTMM path
+    /// evaluates an intensity inside a model-time scope, so `TIME` would silently resolve
+    /// to 0 and drop the time term (#3275). The message's remedy (a clock ODE state)
+    /// parses as a drug-driven generator. Cell 7 of the plan (DTMM + `TIME` is accepted) is
+    /// pinned by `time_term_reads_the_current_record` in `src/markov/dtmm_tests.rs`, not
+    /// here. Where the clock starts counting is pinned by `ctmm_clock_state_origin`.
     #[test]
     fn ctmm_intensity_references_time_rejected() {
-        // Direct TIME in an intensity.
-        const DIRECT: &str = r"
+        const EXPECTED: &str = "[markov_model]: a transition intensity references TIME. \
+             Intensities are evaluated without the record time, for a time-homogeneous and a \
+             drug-driven generator alike, so TIME would silently read 0. For an intensity \
+             that changes over time, reference a state of an ODE model in the transition: a \
+             drug concentration, or a clock `d/dt(clock) = 1`, which counts time from the \
+             subject's first dose, Gaussian observation, EVID 2 row or reset (from TIME 0 if \
+             it has none) and restarts at an EVID 3/4 reset. See the drug-driven intensities \
+             section of the [markov_model] docs.";
+        // Every refused cell, checked in one pass so a mutation reports each cell it reddens.
+        let mut refused: Vec<(&str, String)> = Vec::new();
+        let generator_states_of = |label: &str, src: &str| {
+            let model = parse_model_string(src).unwrap_or_else(|e| panic!("{label}: {e}"));
+            match model.endpoints.get(&5) {
+                Some(EndpointLikelihood::Ctmm { generator_states, .. }) => generator_states.clone(),
+                other => panic!("{label}: expected a Ctmm endpoint, got {other:?}"),
+            }
+        };
+
+        // `drug(tail)` rewrites the drug-driven fixture's `awake -> asleep` intensity tail;
+        // `with_lt` adds an [individual_parameters] value `LT = SLOPE * TIME` (the
+        // [individual_parameters] cells need the full scaffold, or they fail on a missing
+        // block before the TIME gate).
+        assert!(DRUG_DRIVEN_MODEL.contains("SLOPE * (central / V))"));
+        assert!(DRUG_DRIVEN_MODEL.contains("  KA = TVKA\n"));
+        let drug = |tail: &str| DRUG_DRIVEN_MODEL.replace("SLOPE * (central / V))", tail);
+        let with_lt =
+            |src: String| src.replace("  KA = TVKA\n", "  KA = TVKA\n  LT = SLOPE * TIME\n");
+
+        // Cells 1–2: time-homogeneous generator (no state in the intensity), TIME directly
+        // in a bare CTMM / through an [individual_parameters] value.
+        const HOMOG: &str = r"
 [parameters]
   theta LQ01(-0.7, -6.0, 3.0)
   theta LQ10(-1.2, -6.0, 3.0)
@@ -389,31 +403,94 @@ mod ctmm_smoke {
   transition a -> b = exp(LQ01 + BT * TIME)
   transition b -> a = exp(LQ10)
 ";
-        let err = parse_model_string(DIRECT)
-            .expect_err("a direct TIME reference in a CTMM intensity must be rejected");
-        assert!(err.contains("TIME"), "message should name TIME, got: {err}");
+        refused.push(("cell 1", HOMOG.to_string()));
+        refused.push(("cell 2", with_lt(drug("LT)"))));
+        // Cell 2's scaffold is homogeneous: its TIME-free twin reads no state.
+        assert!(
+            generator_states_of("cell 2 twin", &drug("LQ10)")).is_empty(),
+            "cell 2 must be time-homogeneous"
+        );
 
-        // TIME reached transitively through an [individual_parameters] value.
-        const VIA_INDIV: &str = r"
+        // Cells 3–5: drug-driven generator (`central / V` in the intensity). Cell 5 is the
+        // TIME-free twin of cell 3, one term apart: the TIME term alone causes the refusal.
+        refused.push(("cell 3", drug("SLOPE * (central / V) + SLOPE * TIME)")));
+        refused.push(("cell 4", with_lt(drug("SLOPE * (central / V) + LT)"))));
+        assert_eq!(
+            generator_states_of("cell 5", &drug("SLOPE * (central / V))")),
+            vec![("central".to_string(), 1)],
+            "cell 5: the TIME-free twin of cell 3 must parse as drug-driven"
+        );
+
+        // Cell 6: the remedy the message offers — a clock state, with the scaffold it needs
+        // ([structural_model] ode(...), [individual_parameters], [error_model], σ FIXed) —
+        // parses as a drug-driven generator that reads `clock`.
+        const CLOCK: &str = r"
 [parameters]
   theta LQ01(-0.7, -6.0, 3.0)
   theta LQ10(-1.2, -6.0, 3.0)
-  theta BT(0.1, -5.0, 5.0)
+  theta SLOPE(0.1, -5.0, 5.0)
+  sigma ADD ~ 1.0 FIX
 
 [individual_parameters]
-  LQ = LQ01 + BT * TIME
+  ONE = 1
+
+[structural_model]
+  ode(obs_cmt=clock, states=[clock])
+
+[odes]
+  d/dt(clock) = ONE
+
+[error_model]
+  DV ~ additive(ADD)
 
 [markov_model]
   type   = ctmm
   cmt    = 5
-  states = [a=0, b=1]
-  transition a -> b = exp(LQ)
-  transition b -> a = exp(LQ10)
+  states = [awake=0, asleep=1]
+  transition awake  -> asleep = exp(LQ01 + SLOPE * clock)
+  transition asleep -> awake  = exp(LQ10)
 ";
-        assert!(
-            parse_model_string(VIA_INDIV).is_err(),
-            "TIME reached through an [individual_parameters] value must be rejected"
+        assert_eq!(
+            generator_states_of("cell 6", CLOCK),
+            vec![("clock".to_string(), 0)],
+            "cell 6: the clock remedy must be a drug-driven generator reading `clock`"
         );
+
+        // Cell 8: an mCTMM derives its transitions from `tau`/`lp`/`cutpoints`, which feed
+        // the same gate; TIME in each key, and through an [individual_parameters] value
+        // feeding `tau`, carries the same text. The fixture is the drug-driven scaffold with
+        // its [markov_model] block swapped for an mCTMM one.
+        let scaffold = &DRUG_DRIVEN_MODEL[..DRUG_DRIVEN_MODEL
+            .find("[markov_model]")
+            .expect("fixture has a [markov_model] block")];
+        let mctmm = |keys: &str| {
+            format!(
+                "{scaffold}[markov_model]\n  type = mctmm\n  cmt = 5\n  \
+                 states = [none=0, mild=1, severe=2]\n{keys}"
+            )
+        };
+        const CUTS: &str = "  cutpoints = [LQ10, LQ10 + exp(SLOPE)]\n";
+        refused.push(("cell 8 tau", mctmm(&format!("  tau = exp(LQ01 + 0.1 * TIME)\n{CUTS}"))));
+        refused
+            .push(("cell 8 lp", mctmm(&format!("  tau = exp(LQ01)\n  lp = 0.1 * TIME\n{CUTS}"))));
+        refused.push((
+            "cell 8 cutpoints",
+            mctmm("  tau = exp(LQ01)\n  cutpoints = [LQ10 + 0.1 * TIME, LQ10 + exp(SLOPE)]\n"),
+        ));
+        refused.push(("cell 8 indiv", with_lt(mctmm(&format!("  tau = exp(LQ01 + LT)\n{CUTS}")))));
+        // The mCTMM fixture parses without TIME, so the refusals above are the TIME term's.
+        generator_states_of("cell 8 twin", &mctmm(&format!("  tau = exp(LQ01)\n{CUTS}")));
+
+        // Each refused cell carries the full text; collect every miss before failing.
+        let misses: Vec<String> = refused
+            .iter()
+            .filter_map(|(label, src)| match parse_model_string(src) {
+                Err(e) if e.to_string() == EXPECTED => None,
+                Err(e) => Some(format!("{label}: wrong error: {e}")),
+                Ok(_) => Some(format!("{label}: parsed, expected the TIME refusal")),
+            })
+            .collect();
+        assert!(misses.is_empty(), "expected:\n{EXPECTED}\nmisses:\n{}", misses.join("\n"));
     }
 
     /// A CTMM endpoint has no simulation path yet: `simulate()` fails loud (panics at the
@@ -517,29 +594,17 @@ mod ctmm_smoke {
             Ok(out) => panic!("predict_diag accepted CTMM: {} rows", out.results.len()),
         };
         assert!(
-            err.to_string()
-                .contains("predict() does not support a [markov_model] (CTMM)"),
+            err.to_string().contains("predict() does not support a [markov_model] (CTMM)"),
             "{err}"
         );
         assert!(err.to_string().contains("#820"), "{err}");
 
-        let opts = SimulateOptions {
-            seed: Some(1),
-            ..Default::default()
-        };
+        let opts = SimulateOptions { seed: Some(1), ..Default::default() };
         let err = simulate_with_options(&model, &pop, params, 1, &opts)
             .expect_err("simulate_with_options must refuse CTMM");
-        assert!(
-            err.to_string()
-                .contains("does not support a [markov_model] (CTMM)"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("does not support a [markov_model] (CTMM)"), "{err}");
         assert!(err.to_string().contains("no simulation path"), "{err}");
-        assert!(
-            err.to_string()
-                .contains("CTMM simulation is a later slice."),
-            "{err}"
-        );
+        assert!(err.to_string().contains("CTMM simulation is a later slice."), "{err}");
     }
 
     /// Out-of-order CTMM observation times are rejected at fit setup (the datareader sorts
@@ -688,11 +753,9 @@ mod ctmm_smoke {
         let model = parse_model_string(DRUG_DRIVEN_MODEL).expect("drug-driven CTMM must parse");
         let ep = model.endpoints.get(&5).expect("CTMM endpoint on CMT 5");
         let (generator_fn, generator_states) = match ep {
-            EndpointLikelihood::Ctmm {
-                generator_fn,
-                generator_states,
-                ..
-            } => (generator_fn, generator_states),
+            EndpointLikelihood::Ctmm { generator_fn, generator_states, .. } => {
+                (generator_fn, generator_states)
+            }
             other => panic!("expected a Ctmm endpoint, got {other:?}"),
         };
         // `central` is ODE state index 1 (states = [depot, central]); it is the only state
@@ -709,14 +772,8 @@ mod ctmm_smoke {
         let q_low = generator_fn(theta, &[], &std::collections::HashMap::new(), &[0.0, 0.0]);
         let q_high = generator_fn(theta, &[], &std::collections::HashMap::new(), &[0.0, 20.0]);
         // central = 0 ⇒ conc 0 ⇒ rate exp(-0.7); central = 20 ⇒ conc 2 ⇒ rate exp(-0.5).
-        assert!(
-            (q_low[(0, 1)] - (-0.7_f64).exp()).abs() < 1e-9,
-            "q_low {q_low}"
-        );
-        assert!(
-            (q_high[(0, 1)] - (-0.5_f64).exp()).abs() < 1e-9,
-            "q_high {q_high}"
-        );
+        assert!((q_low[(0, 1)] - (-0.7_f64).exp()).abs() < 1e-9, "q_low {q_low}");
+        assert!((q_high[(0, 1)] - (-0.5_f64).exp()).abs() < 1e-9, "q_high {q_high}");
         // The state-independent transition (asleep→awake = exp(LQ10)) is unchanged.
         assert!((q_low[(1, 0)] - q_high[(1, 0)]).abs() < 1e-12);
     }
@@ -762,10 +819,7 @@ mod ctmm_smoke {
   transition awake  -> asleep = exp(LQ01 + SLOPE * (central / V))
   transition asleep -> awake  = exp(LQ10)
 ";
-        assert!(
-            parse_model_string(OK).is_ok(),
-            "baseline (no name collision) must parse"
-        );
+        assert!(parse_model_string(OK).is_ok(), "baseline (no name collision) must parse");
 
         // Declaring a covariate named `central` — the same name as an ODE state the
         // intensity references — must be rejected.
@@ -820,19 +874,13 @@ mod ctmm_smoke {
   transition awake  -> asleep = exp(LQ01 + EXTRA * (central / V))
   transition asleep -> awake  = exp(LQ10)
 ";
-        assert!(
-            parse_model_string(OK).is_ok(),
-            "baseline (no name collision) must parse"
-        );
+        assert!(parse_model_string(OK).is_ok(), "baseline (no name collision) must parse");
 
         // Rename the driver theta to `central` — the same name as the referenced ODE state.
         // The transition's `central` then binds to the theta, so the state driver is silently
         // lost; the parser must reject the collision.
         let collide = OK
-            .replace(
-                "theta EXTRA(0.1, -5.0, 5.0)",
-                "theta central(0.1, -5.0, 5.0)",
-            )
+            .replace("theta EXTRA(0.1, -5.0, 5.0)", "theta central(0.1, -5.0, 5.0)")
             .replace("LQ01 + EXTRA * (central / V)", "LQ01 + central");
         let err = parse_model_string(&collide)
             .expect_err("a state/parameter name collision must be rejected");
@@ -900,12 +948,7 @@ mod ctmm_smoke {
         );
         s.obs_records = [(0.2_f64, 0usize), (0.6, 0), (1.5, 0), (2.5, 1)]
             .iter()
-            .map(|&(time, state)| ObsRecord::DiscreteState {
-                time,
-                raw_time: time,
-                state,
-                cmt: 5,
-            })
+            .map(|&(time, state)| ObsRecord::DiscreteState { time, raw_time: time, state, cmt: 5 })
             .collect();
 
         let nll = ctmm_subject_nll(&model, &s, theta, &[]);
@@ -913,6 +956,100 @@ mod ctmm_smoke {
             nll.is_finite() && nll < SENTINEL,
             "a pre-dose state observation must score finite, not repel (got {nll})"
         );
+    }
+
+    /// Where the clock state that the TIME refusal recommends starts counting (#3275): at the
+    /// subject's first dose, Gaussian observation, EVID 2 row or reset (state rows and every
+    /// other non-Gaussian endpoint row live in `obs_records` and do not count), from 0 when
+    /// it has none, and again from 0 at an EVID 3/4 reset. Each claim is a pair of
+    /// subjects whose clock origin is the same under it, plus a control whose origin differs
+    /// (so the pair is not equal for an origin-blind reason). The state rows are identical
+    /// and all after every origin.
+    #[test]
+    fn ctmm_clock_state_origin() {
+        use ferx_core::markov::endpoint::ctmm_subject_nll;
+        use ferx_core::types::{DoseEvent, ObsRecord, Subject};
+
+        const M: &str = r"
+[parameters]
+  theta KE(0.3, 0.01, 10.0)
+  theta LQ01(-0.7, -6.0, 3.0)
+  theta LQ10(-1.2, -6.0, 3.0)
+  theta SLOPE(0.3, -5.0, 5.0)
+  sigma ADD ~ 1.0 FIX
+
+[individual_parameters]
+  KEi = KE
+  ONE = 1
+
+[structural_model]
+  ode(obs_cmt=dummy, states=[dummy, clock])
+
+[odes]
+  d/dt(dummy) = -KEi * dummy
+  d/dt(clock) = ONE
+
+[error_model]
+  DV ~ additive(ADD)
+
+[markov_model]
+  type   = ctmm
+  cmt    = 5
+  states = [awake=0, asleep=1]
+  transition awake  -> asleep = exp(LQ01 + SLOPE * clock)
+  transition asleep -> awake  = exp(LQ10)
+";
+        let model = parse_model_string(M).expect("clock model must parse");
+        let theta = &model.default_params.theta;
+        // `doses` into `dummy` (CMT 1), Gaussian obs on `dummy`, resets; same state rows.
+        let nll = |doses: &[f64], obs: &[f64], resets: &[f64]| {
+            let mut s: Subject = common::subject(
+                "1",
+                doses.iter().map(|&t| DoseEvent::new(t, 10.0, 1, 0.0, false, 0.0)).collect(),
+                obs.to_vec(),
+                vec![1.0; obs.len()],
+                vec![1; obs.len()],
+            );
+            s.reset_times = resets.to_vec();
+            s.obs_records = [(5.0_f64, 0usize), (6.0, 1), (8.0, 0), (9.5, 1)]
+                .iter()
+                .map(|&(time, state)| ObsRecord::DiscreteState {
+                    time,
+                    raw_time: time,
+                    state,
+                    cmt: 5,
+                })
+                .collect();
+            let v = ctmm_subject_nll(&model, &s, theta, &[]);
+            assert!(v.is_finite() && v < 1e20, "NLL must be finite and not the sentinel: {v}");
+            v
+        };
+        let first_dose_3 = nll(&[3.0], &[], &[]);
+        let obs_1_then_dose_3 = nll(&[3.0], &[1.0], &[]);
+        let dose_1 = nll(&[1.0], &[], &[]);
+        let state_rows_only = nll(&[], &[], &[]);
+        let dose_0 = nll(&[0.0], &[], &[]);
+        let dose_0_reset_4 = nll(&[0.0], &[], &[4.0]);
+        let dose_4 = nll(&[4.0], &[], &[]);
+
+        let gaps = [
+            ("obs at 1 then dose at 3 == dose at 1", (obs_1_then_dose_3 - dose_1).abs()),
+            ("state rows only == dose at 0", (state_rows_only - dose_0).abs()),
+            ("dose at 0, reset at 4 == dose at 4", (dose_0_reset_4 - dose_4).abs()),
+        ];
+        let controls = [
+            ("obs at 1 then dose at 3 != dose at 3", (obs_1_then_dose_3 - first_dose_3).abs()),
+            ("state rows only != dose at 1", (state_rows_only - dose_1).abs()),
+            ("dose at 0, reset at 4 != dose at 0", (dose_0_reset_4 - dose_0).abs()),
+        ];
+        // Measured: every pair is bit-identical (the dose into `dummy` never reaches the
+        // clock), and the controls differ by 0.227, 0.192 and 0.426.
+        for (what, gap) in gaps {
+            assert!(gap == 0.0, "{what}: gap {gap}");
+        }
+        for (what, gap) in controls {
+            assert!(gap > 1e-2, "{what}: gap {gap} (the pair would be equal for any origin)");
+        }
     }
 
     /// An unconstrained (non-`exp`) linear intensity driven **negative** by the concentration
@@ -967,19 +1104,11 @@ mod ctmm_smoke {
         );
         s.obs_records = [(0.2_f64, 0usize), (0.8, 1), (1.6, 0)]
             .iter()
-            .map(|&(time, state)| ObsRecord::DiscreteState {
-                time,
-                raw_time: time,
-                state,
-                cmt: 5,
-            })
+            .map(|&(time, state)| ObsRecord::DiscreteState { time, raw_time: time, state, cmt: 5 })
             .collect();
 
         let nll = ctmm_subject_nll(&model, &s, theta, &[]);
-        assert!(
-            nll >= SENTINEL,
-            "a negative off-diagonal intensity must repel (got {nll})"
-        );
+        assert!(nll >= SENTINEL, "a negative off-diagonal intensity must repel (got {nll})");
     }
 
     /// Degenerate anchor for the Slice-3 integration (#817): with `SLOPE = 0` the generator
@@ -996,12 +1125,7 @@ mod ctmm_smoke {
         let mut subj = common::subject("1", vec![], vec![], vec![], vec![]);
         subj.obs_records = [(0.0, 0), (0.7, 1), (1.9, 0), (3.1, 1)]
             .iter()
-            .map(|&(time, state)| ObsRecord::DiscreteState {
-                time,
-                raw_time: time,
-                state,
-                cmt: 5,
-            })
+            .map(|&(time, state)| ObsRecord::DiscreteState { time, raw_time: time, state, cmt: 5 })
             .collect();
 
         // Drug-driven model, but with SLOPE forced to 0 (index 5: [TVCL,TVV,TVKA,LQ01,LQ10,SLOPE]).
@@ -1043,12 +1167,7 @@ mod ctmm_smoke {
         );
         subj.obs_records = [(0.5, 0), (1.0, 1), (2.0, 1), (4.0, 0)]
             .iter()
-            .map(|&(time, state)| ObsRecord::DiscreteState {
-                time,
-                raw_time: time,
-                state,
-                cmt: 5,
-            })
+            .map(|&(time, state)| ObsRecord::DiscreteState { time, raw_time: time, state, cmt: 5 })
             .collect();
 
         let drug = parse_model_string(DRUG_DRIVEN_MODEL).unwrap();
@@ -1131,22 +1250,14 @@ mod ctmm_smoke {
         let obs = [(0.5_f64, 0usize), (1.3, 1), (2.6, 0), (5.0, 1)];
         subj.obs_records = obs
             .iter()
-            .map(|&(time, state)| ObsRecord::DiscreteState {
-                time,
-                raw_time: time,
-                state,
-                cmt: 5,
-            })
+            .map(|&(time, state)| ObsRecord::DiscreteState { time, raw_time: time, state, cmt: 5 })
             .collect();
 
         // Closed-form 2-state transition matrix expm(Q₀·G) for Q₀=[[-a,a],[b,-b]].
         let exact_2state = |a: f64, b: f64, g: f64| -> [[f64; 2]; 2] {
             let lam = a + b;
             let e = (-lam * g).exp();
-            [
-                [(b + a * e) / lam, (a - a * e) / lam],
-                [(b - b * e) / lam, (a + b * e) / lam],
-            ]
+            [[(b + a * e) / lam, (a - a * e) / lam], [(b - b * e) / lam, (a + b * e) / lam]]
         };
         let mut expected = 0.0_f64;
         for w in obs.windows(2) {
@@ -1233,26 +1344,17 @@ mod ctmm_smoke {
             s
         };
         let good = ctmm_subject_nll(&model, &mk(100.0, &ok_obs), theta, &[]);
-        assert!(
-            good.is_finite() && good < SENTINEL,
-            "baseline NLL {good} must be finite"
-        );
+        assert!(good.is_finite() && good < SENTINEL, "baseline NLL {good} must be finite");
 
         // #6: decreasing time between two same-state records → repel.
         let dec_obs = [(2.6_f64, 0usize), (1.3, 0)];
         let dec = ctmm_subject_nll(&model, &mk(100.0, &dec_obs), theta, &[]);
-        assert!(
-            dec >= SENTINEL,
-            "decreasing-time pair must repel (got {dec})"
-        );
+        assert!(dec >= SENTINEL, "decreasing-time pair must repel (got {dec})");
 
         // #7: an enormous bolus drives C(t)=central/V huge, so the intensity Ai·C diverges
         // (|q·dt| ≫ MAX_EXP_ARG_ABS) → repel rather than integrate a hung/overflowed solve.
         let huge = ctmm_subject_nll(&model, &mk(1e20, &ok_obs), theta, &[]);
-        assert!(
-            huge >= SENTINEL,
-            "diverged intensity must repel (got {huge})"
-        );
+        assert!(huge >= SENTINEL, "diverged intensity must repel (got {huge})");
     }
 
     /// End-to-end: a **mixed-effects** drug-driven CTMM (a random effect on `CL` flows through
@@ -1408,10 +1510,7 @@ mod ctmm_smoke {
         let model =
             parse_model_string(M).expect("a [markov_model] with no `type` defaults to ctmm");
         assert!(
-            matches!(
-                model.endpoints.get(&5),
-                Some(EndpointLikelihood::Ctmm { .. })
-            ),
+            matches!(model.endpoints.get(&5), Some(EndpointLikelihood::Ctmm { .. })),
             "omitting `type` must yield a Ctmm endpoint"
         );
     }
@@ -1481,10 +1580,7 @@ mod mctmm_smoke {
                 assert_eq!(*n_states, 3);
                 assert_eq!(state_codes, &vec![0, 1, 2]);
                 assert!(generator_states.is_empty(), "no ODE state ⇒ homogeneous");
-                assert!(
-                    generator_program.is_some(),
-                    "θ-only generator is dual-evaluable"
-                );
+                assert!(generator_program.is_some(), "θ-only generator is dual-evaluable");
                 let q = generator_fn(&model.default_params.theta, &[], &Default::default(), &[]);
                 assert_eq!(q[(0, 2)], 0.0);
                 assert_eq!(q[(2, 0)], 0.0);
@@ -1507,9 +1603,7 @@ mod mctmm_smoke {
     /// Every malformed mCTMM block is rejected with a message naming the problem.
     #[test]
     fn mctmm_parser_rejections() {
-        let e = err_of(&block(&format!(
-            "{GOOD}  transition none -> mild = exp(LTAU)\n"
-        )));
+        let e = err_of(&block(&format!("{GOOD}  transition none -> mild = exp(LTAU)\n")));
         assert!(e.contains("remove the `transition` lines"), "{e}");
 
         let e = err_of(&block(
@@ -1517,9 +1611,7 @@ mod mctmm_smoke {
         ));
         assert!(e.contains("requires `tau"), "{e}");
 
-        let e = err_of(&block(
-            "  states = [none=0, mild=1, severe=2]\n  tau = exp(LTAU)\n",
-        ));
+        let e = err_of(&block("  states = [none=0, mild=1, severe=2]\n  tau = exp(LTAU)\n"));
         assert!(e.contains("requires `cutpoints"), "{e}");
 
         let e = err_of(&block(
@@ -1531,10 +1623,7 @@ mod mctmm_smoke {
         let e = err_of(&block(
             "  states = [none=0, severe=2, mild=1]\n  tau = exp(LTAU)\n  cutpoints = [C1, C1 + exp(LD2)]\n",
         ));
-        assert!(
-            e.contains("increasing code order") && e.contains("severe=2"),
-            "{e}"
-        );
+        assert!(e.contains("increasing code order") && e.contains("severe=2"), "{e}");
 
         let e = err_of(&block(
             "  states = [none=0, mild=1, severe=2]\n  tau = exp(LTAU)\n  cutpoints = C1\n",
@@ -1593,11 +1682,7 @@ mod mctmm_smoke {
 ";
         let model = parse_model_string(src).expect("drug-driven mctmm parses");
         match model.endpoints.get(&5) {
-            Some(EndpointLikelihood::Ctmm {
-                generator_states,
-                generator_program,
-                ..
-            }) => {
+            Some(EndpointLikelihood::Ctmm { generator_states, generator_program, .. }) => {
                 assert_eq!(generator_states.len(), 1, "central drives Q(t)");
                 assert_eq!(generator_states[0].0, "central");
                 // The occupancy-ODE path differentiates the intensities through the dual
@@ -1618,10 +1703,7 @@ mod mctmm_smoke {
             "examples/mctmm_3state.ferx",
             Some("data/mctmm_3state.csv"),
             None,
-            Some(FitOptions {
-                outer_maxiter: 3,
-                ..Default::default()
-            }),
+            Some(FitOptions { outer_maxiter: 3, ..Default::default() }),
         )
         .expect("mctmm fit must return Ok");
         assert!(res.ofv.is_finite(), "OFV must be finite, got {}", res.ofv);

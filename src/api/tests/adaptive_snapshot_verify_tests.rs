@@ -3,6 +3,8 @@ use crate::parser::model_parser::parse_model_string;
 use crate::sim::adaptive::{
     kappa_standard_normal, subject_kappa_base_seed, ControllerCtx, DoseAction,
 };
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 use std::collections::HashMap;
 
 // IOV (per-occasion κ on CL) × a time-varying covariate (CRCL) on CL — the exact
@@ -27,8 +29,8 @@ const IOV_TVCOV: &str = r#"
   DV ~ proportional(PROP)
 "#;
 
-// Same structural model without IOV — exercises the TV-only branch (event_pk
-// present, eta_occ / decision_pk absent).
+// Same structural model without IOV — exercises the TV-only branch (event_pk and the
+// readout present, eta_occ absent).
 const TVCOV_NO_IOV: &str = r#"
 [parameters]
   theta TVCL(1.0, 0.1, 50.0)
@@ -57,33 +59,15 @@ fn tv_subject() -> Subject {
     let base = HashMap::from([("CRCL".to_string(), 100.0)]);
     let lo = HashMap::from([("CRCL".to_string(), 50.0)]);
     Subject {
-        obs_rgroup: Vec::new(),
         id: "S1".into(),
-        doses: Vec::new(),
         obs_times: vec![6.0, 24.0],
-        obs_raw_times: Vec::new(),
         observations: vec![0.0, 0.0],
         obs_cmts: vec![1, 1],
         covariates: base,
-        dose_covariates: Vec::new(),
         obs_covariates: vec![lo.clone(), lo],
-        pk_only_times: Vec::new(),
-        pk_only_raw_times: Vec::new(),
-        reset_period_times: Vec::new(),
-        pk_only_covariates: Vec::new(),
-        reset_times: Vec::new(),
-        reset_covariates: Vec::new(),
         cens: vec![0, 0],
         occasions: vec![1, 1],
-        obs_l2: Vec::new(),
-        dose_occasions: Vec::new(),
-        reset_occasions: Vec::new(),
-        pk_only_occasions: Vec::new(),
-        fremtype: Vec::new(),
-        obs_records: vec![],
-        endpoint_covariates: Vec::new(),
-        filled_cells: Vec::new(),
-        simulated_mixnum: None,
+        ..Default::default()
     }
 }
 
@@ -112,10 +96,7 @@ fn tv_subject_with_dose() -> Subject {
 /// a third, independent orchestration used only to hand the check a *correct*
 /// build (accepted) and known-corrupt copies (rejected).
 fn canonical_iov(
-    model: &CompiledModel,
-    params: &ModelParameters,
-    subject: &Subject,
-    eta_slice: &[f64],
+    model: &CompiledModel, params: &ModelParameters, subject: &Subject, eta_slice: &[f64],
     decision_times: &[f64],
 ) -> (Vec<Vec<f64>>, Vec<PkParams>, crate::pk::EventPkParams) {
     let n_eta = model.n_eta;
@@ -126,9 +107,8 @@ fn canonical_iov(
     let mut eta_occ = Vec::with_capacity(n_occ);
     let mut decision_pk = Vec::with_capacity(n_occ);
     for g in 0..n_occ {
-        let zk: Vec<f64> = (0..model.n_kappa)
-            .map(|k| kappa_standard_normal(kappa_base, g, k))
-            .collect();
+        let zk: Vec<f64> =
+            (0..model.n_kappa).map(|k| kappa_standard_normal(kappa_base, g, k)).collect();
         let kappa_g = &omega_iov.chol * DVector::from_column_slice(&zk);
         let mut e: Vec<f64> = eta_slice[..n_eta].to_vec();
         e.extend(kappa_g.iter().copied());
@@ -138,12 +118,7 @@ fn canonical_iov(
             subject,
             &subject.covariates,
         );
-        decision_pk.push((model.pk_param_fn)(
-            &params.theta,
-            &e,
-            dcov,
-            decision_times[g],
-        ));
+        decision_pk.push((model.pk_param_fn)(&params.theta, &e, dcov, decision_times[g]));
         eta_occ.push(e);
     }
     let event_pk = crate::pk::compute_event_pk_params_iov(
@@ -173,7 +148,7 @@ fn accepts_a_canonical_iov_build() {
         &eta_slice,
         &decisions,
         SEED,
-        SIM,
+        (1, SIM, 1),
         Some(&eta_occ),
         Some(&decision_pk),
         Some(&event_pk),
@@ -211,13 +186,13 @@ fn catches_decision_pk_frozen_at_t0_covariate() {
         &eta_slice,
         &decisions,
         SEED,
-        SIM,
+        (1, SIM, 1),
         Some(&eta_occ),
         Some(&decision_pk),
         Some(&event_pk),
     )
     .expect_err("a frozen-t0 decision_pk must be rejected");
-    assert!(err.contains("decision_pk[1]"), "names the slot: {err}");
+    assert!(err.contains("readout[1]"), "names the slot: {err}");
     assert!(err.contains("#748"), "references the issue: {err}");
 }
 
@@ -239,7 +214,7 @@ fn catches_corrupted_occasion_kappa() {
         &eta_slice,
         &decisions,
         SEED,
-        SIM,
+        (1, SIM, 1),
         Some(&eta_occ),
         Some(&decision_pk),
         Some(&event_pk),
@@ -266,7 +241,7 @@ fn catches_corrupted_event_pk_snapshot() {
         &eta_slice,
         &decisions,
         SEED,
-        SIM,
+        (1, SIM, 1),
         Some(&eta_occ),
         Some(&decision_pk),
         Some(&event_pk),
@@ -286,11 +261,7 @@ fn catches_corrupted_pk_only_snapshot() {
     let decisions = vec![0.0, 12.0, 24.0];
     let (eta_occ, decision_pk, mut event_pk) =
         canonical_iov(&model, &params, &subject, &eta_slice, &decisions);
-    assert_eq!(
-        event_pk.pk_only.len(),
-        1,
-        "the EVID=2 record must yield a pk_only snapshot"
-    );
+    assert_eq!(event_pk.pk_only.len(), 1, "the EVID=2 record must yield a pk_only snapshot");
     event_pk.pk_only[0].values[0] += 1.0; // corrupt CL at the pk-only record
     let err = verify_adaptive_snapshots(
         &model,
@@ -299,7 +270,7 @@ fn catches_corrupted_pk_only_snapshot() {
         &eta_slice,
         &decisions,
         SEED,
-        SIM,
+        (1, SIM, 1),
         Some(&eta_occ),
         Some(&decision_pk),
         Some(&event_pk),
@@ -322,11 +293,7 @@ fn catches_corrupted_dose_snapshot() {
     let decisions = vec![0.0, 12.0, 24.0];
     let (eta_occ, decision_pk, mut event_pk) =
         canonical_iov(&model, &params, &subject, &eta_slice, &decisions);
-    assert_eq!(
-        event_pk.dose.len(),
-        1,
-        "the base dose must yield a per-dose snapshot (#931)"
-    );
+    assert_eq!(event_pk.dose.len(), 1, "the base dose must yield a per-dose snapshot (#931)");
     // Sanity: the canonical (correct) build passes before we corrupt it.
     verify_adaptive_snapshots(
         &model,
@@ -335,7 +302,7 @@ fn catches_corrupted_dose_snapshot() {
         &eta_slice,
         &decisions,
         SEED,
-        SIM,
+        (1, SIM, 1),
         Some(&eta_occ),
         Some(&decision_pk),
         Some(&event_pk),
@@ -350,7 +317,7 @@ fn catches_corrupted_dose_snapshot() {
         &eta_slice,
         &decisions,
         SEED,
-        SIM,
+        (1, SIM, 1),
         Some(&eta_occ),
         Some(&decision_pk),
         Some(&event_pk),
@@ -370,15 +337,10 @@ fn an_implied_doses_parent_lag_is_part_of_the_canonical_dose_snapshot() {
     let params = model.default_params.clone();
     let mut subject = tv_subject_with_dose();
     let mut implied = DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0);
-    implied.implied = Some(crate::types::ImpliedDose {
-        parent: 0,
-        param_time: 24.0,
-        gov_time: 24.0,
-    });
+    *implied.implied_mut() =
+        Some(crate::types::ImpliedDose { parent: 0, param_time: 24.0, gov_time: 24.0 });
     subject.doses.push(implied);
-    subject
-        .dose_covariates
-        .push(HashMap::from([("CRCL".to_string(), 50.0)]));
+    subject.dose_covariates.push(HashMap::from([("CRCL".to_string(), 50.0)]));
     subject.dose_occasions.push(0);
     let eta_slice = vec![0.0; model.n_eta + model.n_kappa];
     let decisions = vec![0.0, 12.0, 24.0];
@@ -398,7 +360,7 @@ fn an_implied_doses_parent_lag_is_part_of_the_canonical_dose_snapshot() {
             &eta_slice,
             &decisions,
             SEED,
-            SIM,
+            (1, SIM, 1),
             Some(&eta_occ),
             Some(&decision_pk),
             Some(event_pk),
@@ -417,36 +379,65 @@ fn catches_missized_occasion_arrays() {
     let subject = tv_subject();
     let eta_slice = vec![0.0; model.n_eta + model.n_kappa];
     let decisions = vec![0.0, 12.0, 24.0];
-    let (mut eta_occ, decision_pk, event_pk) =
+    let (eta_occ, decision_pk, event_pk) =
         canonical_iov(&model, &params, &subject, &eta_slice, &decisions);
-    eta_occ.pop(); // length 2, not 3
-    let err = verify_adaptive_snapshots(
-        &model,
-        &params,
-        &subject,
-        &eta_slice,
-        &decisions,
-        SEED,
-        SIM,
-        Some(&eta_occ),
-        Some(&decision_pk),
-        Some(&event_pk),
-    )
-    .expect_err("a mis-sized occasion array must be rejected");
+    let verify = |eta_occ: &[Vec<f64>], readout: &[PkParams]| {
+        verify_adaptive_snapshots(
+            &model,
+            &params,
+            &subject,
+            &eta_slice,
+            &decisions,
+            SEED,
+            (1, SIM, 1),
+            Some(eta_occ),
+            Some(readout),
+            Some(&event_pk),
+        )
+    };
+    let short_eta = &eta_occ[..2]; // length 2, not 3
+    let err = verify(short_eta, &decision_pk).expect_err("a mis-sized eta_occ must be rejected");
+    assert!(err.contains("occasion snapshot arrays are mis-sized"), "names eta_occ: {err}");
+    // The readout alone short (#3482): its own message, not the occasion array's.
+    let err = verify(&eta_occ, &decision_pk[..2]).expect_err("a short readout must be rejected");
     assert!(
-        err.contains("mis-sized"),
-        "explains the size mismatch: {err}"
+        err.contains("the decision readout is mis-sized: expected 3") && err.contains("got 2"),
+        "names the readout and both sizes: {err}"
     );
+    assert!(!err.contains("occasion snapshot"), "not the occasion array's message: {err}");
+}
+
+/// The non-IOV readout as `run_adaptive_population` builds it (#3482): `pk_param_fn` under η
+/// at the LOCF row and at `time(t)` for each decision `t` — the decision's own `TIME` in a
+/// canonical build. `tv_subject` has no reset, so the written `TIME` is `t` itself.
+fn readout_at(
+    model: &CompiledModel, params: &ModelParameters, subject: &Subject, eta_slice: &[f64],
+    decision_times: &[f64], time: impl Fn(f64) -> f64,
+) -> Vec<PkParams> {
+    let records = crate::ode::predictions::AdaptiveRecordIndex::new(subject, subject.doses.len());
+    decision_times
+        .iter()
+        .map(|&t| {
+            let cov = crate::ode::predictions::locf_decision_cov(
+                &records,
+                t,
+                subject,
+                &subject.covariates,
+            );
+            (model.pk_param_fn)(&params.theta, eta_slice, cov, time(t))
+        })
+        .collect()
 }
 
 #[test]
 fn accepts_and_checks_tv_only_path() {
-    // Non-IOV TV-covariate path: event_pk present, eta_occ / decision_pk absent.
+    // Non-IOV TV-covariate path: event_pk and the readout present, eta_occ absent.
     let model = parse_model_string(TVCOV_NO_IOV).expect("parse");
     let params = model.default_params.clone();
     let subject = tv_subject();
     let eta_slice = vec![0.0; model.n_eta + model.n_kappa]; // n_kappa == 0
     let decisions = vec![0.0, 12.0, 24.0];
+    let readout = readout_at(&model, &params, &subject, &eta_slice, &decisions, |t| t);
     let mut event_pk =
         crate::pk::compute_event_pk_params(&model, &subject, &params.theta, &eta_slice);
     verify_adaptive_snapshots(
@@ -456,12 +447,28 @@ fn accepts_and_checks_tv_only_path() {
         &eta_slice,
         &decisions,
         SEED,
-        SIM,
+        (1, SIM, 1),
+        None,
+        Some(&readout),
+        Some(&event_pk),
+    )
+    .expect("a canonical TV-only build must pass");
+
+    // A per-event run must carry the readout every decision reads (#3482).
+    let err = verify_adaptive_snapshots(
+        &model,
+        &params,
+        &subject,
+        &eta_slice,
+        &decisions,
+        SEED,
+        (1, SIM, 1),
         None,
         None,
         Some(&event_pk),
     )
-    .expect("a canonical TV-only build must pass");
+    .expect_err("a per-event run without a readout must be rejected");
+    assert!(err.contains("no decision readout"), "{err}");
 
     event_pk.obs[1].values[1] += 1.0;
     let err = verify_adaptive_snapshots(
@@ -471,13 +478,62 @@ fn accepts_and_checks_tv_only_path() {
         &eta_slice,
         &decisions,
         SEED,
-        SIM,
+        (1, SIM, 1),
         None,
-        None,
+        Some(&readout),
         Some(&event_pk),
     )
     .expect_err("a corrupted TV-only event_pk must be rejected");
     assert!(err.contains("event_pk.obs[1]"), "names the slot: {err}");
+}
+
+/// T5 (#3482): off IOV, a readout built at the record in force's `TIME` instead of the
+/// decision's is rejected, naming the decision. `CL` reads `TIME`; the decision at 12 falls
+/// between the records at 6 and 24, so its record's `TIME` (6) is not its own (12), while
+/// the decisions at 0 (before every record: baseline, `TIME` 0) and 24 (on a record) agree.
+///
+/// This check is the only one that sees a wrong readout on a run that never doses: C2'
+/// (`verify_dose_f`) re-derives only a dose's `F`, and the frozen replay reuses the readout.
+#[test]
+fn a_non_iov_readout_at_the_records_time_is_rejected() {
+    let model = parse_model_string(&TVCOV_NO_IOV.replace(
+        "CL = TVCL * (CRCL / 100.0) * exp(ETA_CL)",
+        "CL = TVCL * (CRCL / 100.0) * exp(ETA_CL) * (1.0 + 0.01 * TIME)",
+    ))
+    .expect("parse");
+    let params = model.default_params.clone();
+    let subject = tv_subject();
+    let eta_slice = vec![0.0; model.n_eta];
+    let decisions = vec![0.0, 12.0, 24.0];
+    let event_pk = crate::pk::compute_event_pk_params(&model, &subject, &params.theta, &eta_slice);
+    let verify = |readout: &[PkParams]| {
+        verify_adaptive_snapshots(
+            &model,
+            &params,
+            &subject,
+            &eta_slice,
+            &decisions,
+            SEED,
+            (1, SIM, 1),
+            None,
+            Some(readout),
+            Some(&event_pk),
+        )
+    };
+    let at_decision = readout_at(&model, &params, &subject, &eta_slice, &decisions, |t| t);
+    verify(&at_decision).expect("the decision's own TIME passes");
+
+    // The record in force's TIME: 0 before the first record (t = 6), else the last record.
+    let record_time = |t: f64| [6.0, 24.0].iter().rev().copied().find(|&r| r <= t).unwrap_or(0.0);
+    let at_record = readout_at(&model, &params, &subject, &eta_slice, &decisions, record_time);
+    // The straddle: the two readouts part at 12 only.
+    let parts: Vec<bool> =
+        at_decision.iter().zip(&at_record).map(|(a, r)| !pk_bits_eq(a, r)).collect();
+    assert_eq!(parts, [false, true, false]);
+    let err = verify(&at_record).expect_err("the record's TIME is rejected");
+    assert!(err.contains("readout[1] (decision at t=12)"), "names the decision: {err}");
+    assert!(err.contains("or a decision read at another TIME (#3482)"), "{err}");
+    assert!(err.contains("so the replay cannot catch it (#748)"), "{err}");
 }
 
 #[test]
@@ -489,7 +545,16 @@ fn constant_path_is_a_noop() {
     let eta_slice = vec![0.0; model.n_eta + model.n_kappa];
     let decisions = vec![0.0, 12.0, 24.0];
     verify_adaptive_snapshots(
-        &model, &params, &subject, &eta_slice, &decisions, SEED, SIM, None, None, None,
+        &model,
+        &params,
+        &subject,
+        &eta_slice,
+        &decisions,
+        SEED,
+        (1, SIM, 1),
+        None,
+        None,
+        None,
     )
     .expect("the constant path performs no snapshot checks");
 }
@@ -504,38 +569,18 @@ fn wired_into_a_real_reactive_tvcov_iov_run() {
     let decisions = vec![0.0, 24.0, 48.0, 72.0];
     // Obs coincide with decisions; CRCL declines across the horizon.
     let crcls = [100.0, 80.0, 60.0, 40.0];
-    let obs_covariates: Vec<HashMap<String, f64>> = crcls
-        .iter()
-        .map(|&c| HashMap::from([("CRCL".to_string(), c)]))
-        .collect();
+    let obs_covariates: Vec<HashMap<String, f64>> =
+        crcls.iter().map(|&c| HashMap::from([("CRCL".to_string(), c)])).collect();
     let subject = Subject {
-        obs_rgroup: Vec::new(),
         id: "S1".into(),
-        doses: Vec::new(),
         obs_times: decisions.clone(),
-        obs_raw_times: Vec::new(),
         observations: vec![0.0; decisions.len()],
         obs_cmts: vec![1; decisions.len()],
         covariates: base,
-        dose_covariates: Vec::new(),
         obs_covariates,
-        pk_only_times: Vec::new(),
-        pk_only_raw_times: Vec::new(),
-        reset_period_times: Vec::new(),
-        pk_only_covariates: Vec::new(),
-        reset_times: Vec::new(),
-        reset_covariates: Vec::new(),
         cens: vec![0; decisions.len()],
         occasions: vec![1; decisions.len()],
-        obs_l2: Vec::new(),
-        dose_occasions: Vec::new(),
-        reset_occasions: Vec::new(),
-        pk_only_occasions: Vec::new(),
-        fremtype: Vec::new(),
-        obs_records: vec![],
-        endpoint_covariates: Vec::new(),
-        filled_cells: Vec::new(),
-        simulated_mixnum: None,
+        ..Default::default()
     };
     let pop = Population {
         subjects: vec![subject],
@@ -563,10 +608,7 @@ fn rejects_iov_arrays_without_omega_iov() {
     // typed error rather than unwrap-panic.
     let model = parse_model_string(TVCOV_NO_IOV).expect("parse"); // omega_iov = None
     let params = model.default_params.clone();
-    assert!(
-        params.omega_iov.is_none(),
-        "TVCOV_NO_IOV must have no omega_iov"
-    );
+    assert!(params.omega_iov.is_none(), "TVCOV_NO_IOV must have no omega_iov");
     let subject = tv_subject();
     let eta_slice = vec![0.0; model.n_eta + model.n_kappa];
     let decisions = vec![0.0, 12.0, 24.0];
@@ -580,7 +622,7 @@ fn rejects_iov_arrays_without_omega_iov() {
         &eta_slice,
         &decisions,
         SEED,
-        SIM,
+        (1, SIM, 1),
         Some(&eta_occ),
         Some(&decision_pk),
         Some(&event_pk),
@@ -608,7 +650,7 @@ fn rejects_iov_run_missing_event_pk() {
         &eta_slice,
         &decisions,
         SEED,
-        SIM,
+        (1, SIM, 1),
         Some(&eta_occ),
         Some(&decision_pk),
         None,
@@ -636,7 +678,7 @@ fn catches_event_pk_length_mismatch() {
         &eta_slice,
         &decisions,
         SEED,
-        SIM,
+        (1, SIM, 1),
         Some(&eta_occ),
         Some(&decision_pk),
         Some(&event_pk),
@@ -680,22 +722,12 @@ fn records_subject_1599() -> Subject {
     ];
     s.dose_occasions = vec![0; 6];
     s.pk_only_times = vec![10.0, 20.0, 50.0, 80.0, 80.0];
-    s.pk_only_covariates = vec![
-        row_1599(4.0),
-        row_1599(5.0),
-        row_1599(13.0),
-        row_1599(18.0),
-        row_1599(19.0),
-    ];
+    s.pk_only_covariates =
+        vec![row_1599(4.0), row_1599(5.0), row_1599(13.0), row_1599(18.0), row_1599(19.0)];
     s.pk_only_occasions = vec![1; 5];
     s.reset_times = vec![10.0, 25.0, 40.0, 60.0, 60.0];
-    s.reset_covariates = vec![
-        row_1599(1.0),
-        row_1599(9.0),
-        row_1599(11.0),
-        row_1599(14.0),
-        row_1599(15.0),
-    ];
+    s.reset_covariates =
+        vec![row_1599(1.0), row_1599(9.0), row_1599(11.0), row_1599(14.0), row_1599(15.0)];
     s.reset_occasions = vec![1; 5];
     s
 }
@@ -707,41 +739,17 @@ fn decision_covs_by_scan_picks_the_record_in_force() {
     let s = records_subject_1599();
     let cases: [(f64, f64, &str); 12] = [
         (30.0, 8.0, "a later record replaces an earlier one"),
-        (
-            5.0,
-            0.0,
-            "before the first record: the baseline, not the first record ahead",
-        ),
-        (
-            10.0,
-            7.0,
-            "obs over EVID=2 / dose / reset, and the LAST of two co-timed obs",
-        ),
-        (
-            22.0,
-            5.0,
-            "carried forward from the latest record (EVID=2@20)",
-        ),
+        (5.0, 0.0, "before the first record: the baseline, not the first record ahead"),
+        (10.0, 7.0, "obs over EVID=2 / dose / reset, and the LAST of two co-timed obs"),
+        (22.0, 5.0, "carried forward from the latest record (EVID=2@20)"),
         (25.0, 9.0, "a reset is a record"),
-        (
-            10.0 - 1e-13,
-            7.0,
-            "a record within EVENT_MATCH_TOL after the decision counts",
-        ),
+        (10.0 - 1e-13, 7.0, "a record within EVENT_MATCH_TOL after the decision counts"),
         (15.0, 7.0, "carried forward across a gap"),
         (41.0, 10.0, "dose over a co-timed reset"),
         (50.0, 13.0, "EVID=2 over a co-timed dose"),
         (60.0, 15.0, "the LAST of two co-timed resets"),
-        (
-            70.0,
-            17.0,
-            "the LAST of two co-timed doses, nothing above them",
-        ),
-        (
-            80.0,
-            19.0,
-            "the LAST of two co-timed EVID=2 rows, nothing above them",
-        ),
+        (70.0, 17.0, "the LAST of two co-timed doses, nothing above them"),
+        (80.0, 19.0, "the LAST of two co-timed EVID=2 rows, nothing above them"),
     ];
     let times: Vec<f64> = cases.iter().map(|c| c.0).collect();
     let got = super::adaptive::decision_covs_by_scan(&s, &times);
@@ -767,11 +775,8 @@ fn decision_covs_by_scan_skips_an_implied_dose() {
     let row = |v: f64| HashMap::from([("ROW".to_string(), v)]);
     let implied = |t: f64, gov: f64| {
         let mut d = DoseEvent::new(t, 10.0, 1, 0.0, false, 0.0);
-        d.implied = Some(crate::types::ImpliedDose {
-            parent: 0,
-            param_time: gov,
-            gov_time: gov,
-        });
+        *d.implied_mut() =
+            Some(crate::types::ImpliedDose { parent: 0, param_time: gov, gov_time: gov });
         d
     };
     let mut s = tv_subject_with_dose();
@@ -788,10 +793,7 @@ fn decision_covs_by_scan_skips_an_implied_dose() {
     s.covariates = row(0.0);
     let times = [15.0, 27.0];
     let got = super::adaptive::decision_covs_by_scan(&s, &times);
-    assert_eq!(
-        got[0]["ROW"], 2.0,
-        "t=15: the observation at 6, not the implied dose's ROW 3"
-    );
+    assert_eq!(got[0]["ROW"], 2.0, "t=15: the observation at 6, not the implied dose's ROW 3");
     assert_eq!(
         got[1]["ROW"], 4.0,
         "t=27: the dose row at 24, not the co-timed implied dose's ROW 5"

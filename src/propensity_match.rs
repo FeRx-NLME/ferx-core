@@ -28,6 +28,7 @@
 //! "optimal" was best on average in simulation, but other methods can win on
 //! particular datasets, hence all three are exposed (#396).
 
+use crate::cold_sort::ColdSort;
 use nalgebra::{DMatrix, DVector};
 
 /// Squared Mahalanobis distance between two eta vectors under `Ω⁻¹`.
@@ -60,11 +61,7 @@ pub fn mahalanobis_sq(a: &[f64], b: &[f64], omega_inv: &DMatrix<f64>) -> f64 {
 /// arbitrarily but deterministically.
 pub fn optimal_assignment(cost: &DMatrix<f64>) -> Vec<usize> {
     let n = cost.nrows();
-    assert_eq!(
-        cost.ncols(),
-        n,
-        "optimal_assignment requires a square matrix"
-    );
+    assert_eq!(cost.ncols(), n, "optimal_assignment requires a square matrix");
     // Non-finite costs would make the shortest-path search never terminate (a
     // NaN compares false against every candidate). Callers must screen them out
     // (e.g. `simulate_with_options` rejects non-finite posthoc etas upstream).
@@ -150,11 +147,7 @@ pub fn optimal_assignment(cost: &DMatrix<f64>) -> Vec<usize> {
 /// neighbour matching of `MatchIt(method = "nearest")`.
 pub fn greedy_assignment(cost: &DMatrix<f64>) -> Vec<usize> {
     let n = cost.nrows();
-    assert_eq!(
-        cost.ncols(),
-        n,
-        "greedy_assignment requires a square matrix"
-    );
+    assert_eq!(cost.ncols(), n, "greedy_assignment requires a square matrix");
     let mut used = vec![false; n];
     let mut assign = vec![0usize; n];
     for i in 0..n {
@@ -184,16 +177,10 @@ fn mahalanobis_norm(a: &[f64], omega_inv: &DMatrix<f64>) -> f64 {
 /// Dense rank of each eta by its Mahalanobis norm, ascending. Returns a vector
 /// of rank positions `0..n` (ties broken by index, so a stable permutation).
 fn ranks_by_norm(etas: &[DVector<f64>], omega_inv: &DMatrix<f64>) -> Vec<f64> {
-    let scores: Vec<f64> = etas
-        .iter()
-        .map(|e| mahalanobis_norm(e.as_slice(), omega_inv))
-        .collect();
+    let scores: Vec<f64> = etas.iter().map(|e| mahalanobis_norm(e.as_slice(), omega_inv)).collect();
     let mut order: Vec<usize> = (0..scores.len()).collect();
-    order.sort_by(|&a, &b| {
-        scores[a]
-            .partial_cmp(&scores[b])
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.cmp(&b))
+    order.cold_sort_by(&|&a, &b| {
+        scores[a].partial_cmp(&scores[b]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b))
     });
     let mut rank = vec![0.0f64; scores.len()];
     for (r, &idx) in order.iter().enumerate() {
@@ -205,9 +192,7 @@ fn ranks_by_norm(etas: &[DVector<f64>], omega_inv: &DMatrix<f64>) -> Vec<f64> {
 /// Squared-Mahalanobis cost matrix: rows = subjects (`fitted`), columns = drawn
 /// `pool`. `cost[(i, j)] = d²(fitted[i], pool[j])` under `Ω⁻¹`.
 fn mahalanobis_cost(
-    pool: &[DVector<f64>],
-    fitted: &[DVector<f64>],
-    omega_inv: &DMatrix<f64>,
+    pool: &[DVector<f64>], fitted: &[DVector<f64>], omega_inv: &DMatrix<f64>,
 ) -> DMatrix<f64> {
     let n = fitted.len();
     let mut cost = DMatrix::zeros(n, n);
@@ -219,18 +204,7 @@ fn mahalanobis_cost(
     cost
 }
 
-/// How drawn etas are reassigned to subjects per replicate. See the module docs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MatchMethod {
-    /// Global minimum total Mahalanobis distance (linear assignment).
-    /// `MatchIt(method = "optimal")`. Recommended default.
-    Optimal,
-    /// Greedy nearest-neighbour in subject order, 1:1 without replacement.
-    /// `MatchIt(method = "nearest", distance = "mahalanobis")`.
-    Nearest,
-    /// Pair by Mahalanobis-norm rank (k-th order statistic to k-th).
-    Rank,
-}
+pub use ferx_model::propensity_match::MatchMethod;
 
 /// For each subject (indexed by `fitted`), pick the drawn pool index that
 /// matches the subject's fitted eta under the `Ω⁻¹` metric, using `method`.
@@ -239,10 +213,7 @@ pub enum MatchMethod {
 /// has length `n` with `assign[i]` the `pool` index assigned to subject `i`
 /// (a permutation of `0..n`).
 pub fn match_draws_to_fitted(
-    pool: &[DVector<f64>],
-    fitted: &[DVector<f64>],
-    omega_inv: &DMatrix<f64>,
-    method: MatchMethod,
+    pool: &[DVector<f64>], fitted: &[DVector<f64>], omega_inv: &DMatrix<f64>, method: MatchMethod,
 ) -> Vec<usize> {
     let n = fitted.len();
     assert_eq!(pool.len(), n, "pool and fitted must have equal length");
@@ -265,6 +236,51 @@ pub fn match_draws_to_fitted(
             greedy_assignment(&cost)
         }
     }
+}
+
+/// The RNG stream replicate `replicate` (0-based) draws its matched pool from, keyed off
+/// the run's seed `root`: `stream_seed(root, &[MATCH_POOL_STREAM, replicate])`. Shared by
+/// the matched `simulate_with_options` (root = `SimulateOptions::seed`) and the matched
+/// NPDE reference (root = the effective `npde_seed`), so one public seed pairs every
+/// subject with the same η in every replicate on both (#3388). Two words, apart from a
+/// subject's one-word `[i]` NPDE stream.
+pub(crate) fn pool_rng(root: u64, replicate: usize) -> rand::rngs::StdRng {
+    use rand::SeedableRng;
+    rand::rngs::StdRng::seed_from_u64(crate::rng::stream_seed(
+        root,
+        &[MATCH_POOL_STREAM, replicate as u64],
+    ))
+}
+
+/// Tags the matched pools' RNG streams in [`pool_rng`].
+const MATCH_POOL_STREAM: u64 = u64::MAX;
+
+/// One replicate's matched η per subject: draws a pool of `fitted.len()` etas
+/// `η = eta_factor · z`, `z ~ N(0, I)` (`eta_factor.ncols()` normals per draw, in
+/// pool order), assigns them with [`match_draws_to_fitted`], and returns the pool
+/// draw each subject was assigned, in subject order. The one draw-and-assign step
+/// shared by the matched `simulate_with_options` and the matched NPDE reference
+/// (#3388), each replicate on its [`pool_rng`] stream. `redraw` turns each Gaussian
+/// draw into the model's random effects before matching: a `density` group draws its
+/// own latent there (#1716, `crate::stats::eta_density::redraw_latents`), from the same
+/// stream, so both callers keep drawing the same η.
+pub(crate) fn draw_matched_etas<R: rand::Rng>(
+    rng: &mut R, eta_factor: &DMatrix<f64>, fitted: &[DVector<f64>], omega_inv: &DMatrix<f64>,
+    method: MatchMethod, mut redraw: impl FnMut(&mut [f64], &mut R),
+) -> Vec<DVector<f64>> {
+    use rand_distr::Distribution;
+    // `Normal(0, 1)`, not `StandardNormal`: the draw `simulate_with_options` always made.
+    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
+    let pool: Vec<DVector<f64>> = (0..fitted.len())
+        .map(|_| {
+            let z: Vec<f64> = (0..eta_factor.ncols()).map(|_| normal.sample(rng)).collect();
+            let mut eta = eta_factor * DVector::from_column_slice(&z);
+            redraw(eta.as_mut_slice(), rng);
+            eta
+        })
+        .collect();
+    let assign = match_draws_to_fitted(&pool, fitted, omega_inv, method);
+    assign.into_iter().map(|j| pool[j].clone()).collect()
 }
 
 #[cfg(test)]
@@ -368,13 +384,22 @@ mod tests {
             DVector::from_vec(vec![-2.0, 1.0]),
         ];
         let pool = fitted.clone();
-        for method in [
-            MatchMethod::Optimal,
-            MatchMethod::Nearest,
-            MatchMethod::Rank,
-        ] {
+        for method in [MatchMethod::Optimal, MatchMethod::Nearest, MatchMethod::Rank] {
             let assign = match_draws_to_fitted(&pool, &fitted, &omega_inv, method);
             assert_eq!(assign, vec![0, 1, 2], "method {method:?}");
+        }
+    }
+
+    #[test]
+    fn label_round_trips_through_from_str() {
+        for m in MatchMethod::ALL {
+            assert_eq!(m.label().parse::<MatchMethod>(), Ok(m));
+            assert_eq!(m.label().to_uppercase().parse::<MatchMethod>(), Ok(m));
+        }
+        assert_eq!("greedy".parse::<MatchMethod>(), Err("greedy".to_string()));
+        for m in MatchMethod::ALL {
+            let token = serde_json::to_value(m).unwrap();
+            assert_eq!(token, serde_json::Value::String(m.label().into()), "serde vs label");
         }
     }
 

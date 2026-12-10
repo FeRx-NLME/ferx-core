@@ -168,13 +168,8 @@ pub(crate) fn writes() -> usize {
 /// being resumed from is preserved until a newer state replaces it.
 #[allow(clippy::too_many_arguments)]
 pub fn init(
-    path: String,
-    ferx_version: String,
-    model_hash: Option<String>,
-    data_hash: Option<String>,
-    method_chain: Vec<String>,
-    coord_names: Vec<String>,
-    interval_secs: u64,
+    path: String, ferx_version: String, model_hash: Option<String>, data_hash: Option<String>,
+    method_chain: Vec<String>, coord_names: Vec<String>, interval_secs: u64,
 ) {
     SINK.with(|s| {
         *s.borrow_mut() = Some(Sink {
@@ -252,6 +247,17 @@ pub fn maybe_write(iter: usize, ofv: f64, packed: &[f64]) {
             WRITES.with(|w| w.set(w.get() + 1));
         }
     });
+}
+
+/// Run `f` with this thread's sink set aside, then put it back unchanged (its clock
+/// included). For evaluations a fit makes after its own optimization stopped, such as
+/// `floor_escape`'s probes: their incumbent is a point the fit does not report, so a write
+/// from inside them would replace the fit's checkpoint with it (#2628).
+pub(crate) fn suspended<R>(f: impl FnOnce() -> R) -> R {
+    let sink = SINK.with(|s| s.borrow_mut().take());
+    let out = f();
+    SINK.with(|s| *s.borrow_mut() = sink);
+    out
 }
 
 /// Successful completion: drop the sink and delete the checkpoint file. The
@@ -395,10 +401,7 @@ mod tests {
         assert!(!is_due(), "not due immediately with a 1h interval");
         maybe_write(1, 1.0, &[0.5]);
         maybe_write(2, 0.9, &[0.4]);
-        assert!(
-            load(&path).is_none(),
-            "no checkpoint should exist for a sub-interval run"
-        );
+        assert!(load(&path).is_none(), "no checkpoint should exist for a sub-interval run");
         abandon();
         remove(&path);
     }
@@ -447,10 +450,7 @@ mod tests {
         assert!(load(&path).is_some());
         abandon();
         assert!(!is_active());
-        assert!(
-            load(&path).is_some(),
-            "abandon must leave the checkpoint for later resume"
-        );
+        assert!(load(&path).is_some(), "abandon must leave the checkpoint for later resume");
         remove(&path);
     }
 

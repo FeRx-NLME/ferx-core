@@ -125,11 +125,7 @@ fn population_of(subject: &Subject, n: usize) -> Population {
 }
 
 fn build(
-    model: &CompiledModel,
-    subject: &Subject,
-    warm: &[f64],
-    steps: usize,
-    defensive: f64,
+    model: &CompiledModel, subject: &Subject, warm: &[f64], steps: usize, defensive: f64,
     counters: &ImhCounters,
 ) -> ImhProposal {
     let theta = model.default_params.theta.clone();
@@ -204,10 +200,7 @@ fn maha_is_the_inflated_quadratic_form() {
         let d = DVector::from_vec(vec![eta[0] - eta_hat[0], eta[1] - eta_hat[1]]);
         let want = d.dot(&(&p * &d)) / c;
         let got = prop.maha_for_test(&eta);
-        assert!(
-            (got - want).abs() < 1e-12,
-            "maha({eta:?}) = {got}, want {want}"
-        );
+        assert!((got - want).abs() < 1e-12, "maha({eta:?}) = {got}, want {want}");
     }
 }
 
@@ -243,10 +236,7 @@ fn draws_realise_the_scale_matrix() {
     // transposed solve swaps a 0.028 variance for a 0.10 one (a 260 % error).
     for (got, w) in cov.iter().zip(want3.iter()) {
         let rel = (got - w).abs() / w.abs().max(1e-12);
-        assert!(
-            rel < 3e-2,
-            "draw covariance {got:.6} vs {w:.6} (rel {rel:.3e})"
-        );
+        assert!(rel < 3e-2, "draw covariance {got:.6} vs {w:.6} (rel {rel:.3e})");
     }
 }
 
@@ -291,26 +281,13 @@ fn defensive_mixture_density_is_normalised() {
 #[test]
 fn eigen_floor_repairs_an_indefinite_precision() {
     let bad = DMatrix::from_row_slice(2, 2, &[1.0, 2.0, 2.0, 1.0]); // eigenvalues 3, −1
-    assert!(
-        bad.clone().cholesky().is_none(),
-        "fixture is not indefinite"
-    );
+    assert!(bad.clone().cholesky().is_none(), "fixture is not indefinite");
     let l = floored_cholesky(&bad).expect("eigen floor must repair an indefinite precision");
-    let mut vals: Vec<f64> = (&l * l.transpose())
-        .symmetric_eigen()
-        .eigenvalues
-        .iter()
-        .copied()
-        .collect();
+    let mut vals: Vec<f64> =
+        (&l * l.transpose()).symmetric_eigen().eigenvalues.iter().copied().collect();
     vals.sort_by(f64::total_cmp);
-    assert!(
-        vals[0] > 0.0,
-        "repaired precision is still not PD: {vals:?}"
-    );
-    assert!(
-        (vals[1] - 3.0).abs() < 1e-9,
-        "repair moved the healthy eigenvalue: {vals:?}"
-    );
+    assert!(vals[0] > 0.0, "repaired precision is still not PD: {vals:?}");
+    assert!((vals[1] - 3.0).abs() < 1e-9, "repair moved the healthy eigenvalue: {vals:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -319,10 +296,7 @@ fn eigen_floor_repairs_an_indefinite_precision() {
 
 /// Central finite-difference Jacobian `∂f_j/∂η_a` of the production predictor.
 fn fd_jacobian(
-    model: &CompiledModel,
-    subject: &Subject,
-    theta: &[f64],
-    eta: &[f64],
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
 ) -> DMatrix<f64> {
     let n_obs = subject.obs_times.len();
     let h = 1e-6;
@@ -331,10 +305,8 @@ fn fd_jacobian(
         let (mut up, mut dn) = (eta.to_vec(), eta.to_vec());
         up[a] += h;
         dn[a] -= h;
-        let (fu, fd) = (
-            predictions(model, subject, theta, &up),
-            predictions(model, subject, theta, &dn),
-        );
+        let (fu, fd) =
+            (predictions(model, subject, theta, &up), predictions(model, subject, theta, &dn));
         for j in 0..n_obs {
             jac[(j, a)] = (fu[j] - fd[j]) / (2.0 * h);
         }
@@ -360,10 +332,19 @@ fn conditional_precision_matches_the_fd_hessian_at_zero_residual() {
     subject.observations = predictions(&model, &subject, &theta, &eta_star);
 
     // The production pair: `J` and the `f` it rides with, from one dual sweep.
-    let (jac, f) = super::eta_jacobian_and_preds(&model, &subject, &theta, &eta_star)
+    let (jac, f, _) = super::eta_jacobian_and_preds(&model, &subject, &theta, None, &eta_star)
         .expect("analytic Jacobian in scope");
     let h_tilde = crate::stats::likelihood::conditional_eta_precision(
-        &model, &subject, &theta, &eta_star, &f, &jac, &omega, &sigma, true,
+        &model,
+        &subject,
+        &theta,
+        &eta_star,
+        &f,
+        &[],
+        &jac,
+        &omega,
+        &sigma,
+        true,
     )
     .expect("curvature in scope");
 
@@ -389,10 +370,7 @@ fn conditional_precision_matches_the_fd_hessian_at_zero_residual() {
             let (g, w) = (h_tilde[(a, b)], fd[(a, b)]);
             assert!(g.is_finite() && w.is_finite(), "non-finite curvature entry");
             let rel = (g - w).abs() / w.abs();
-            assert!(
-                rel < 1e-6,
-                "H̃[{a},{b}] = {g} vs FD Hessian {w} (rel {rel:e})"
-            );
+            assert!(rel < 1e-6, "H̃[{a},{b}] = {g} vs FD Hessian {w} (rel {rel:e})");
         }
     }
 }
@@ -413,7 +391,7 @@ fn conditional_precision_halves_match_their_closed_forms_under_proportional_erro
     let subject = well_conditioned_subject();
     let eta = [0.2, -0.1];
     let n_obs = subject.obs_times.len();
-    let (jac_dual, f_dual) = super::eta_jacobian_and_preds(&model, &subject, &theta, &eta)
+    let (jac_dual, f_dual, _) = super::eta_jacobian_and_preds(&model, &subject, &theta, None, &eta)
         .expect("analytic Jacobian in scope");
     let jac_fd = fd_jacobian(&model, &subject, &theta, &eta);
     // The closed forms below use the value path's `f`; the curvature gets the
@@ -423,22 +401,38 @@ fn conditional_precision_halves_match_their_closed_forms_under_proportional_erro
     let sigma2 = sigma[0] * sigma[0];
 
     let with = crate::stats::likelihood::conditional_eta_precision(
-        &model, &subject, &theta, &eta, &f_dual, &jac_dual, &omega, &sigma, true,
+        &model,
+        &subject,
+        &theta,
+        &eta,
+        &f_dual,
+        &[],
+        &jac_dual,
+        &omega,
+        &sigma,
+        true,
     )
     .unwrap();
     let without = crate::stats::likelihood::conditional_eta_precision(
-        &model, &subject, &theta, &eta, &f_dual, &jac_dual, &omega, &sigma, false,
+        &model,
+        &subject,
+        &theta,
+        &eta,
+        &f_dual,
+        &[],
+        &jac_dual,
+        &omega,
+        &sigma,
+        false,
     )
     .unwrap();
 
     for a in 0..2 {
         for b in 0..2 {
-            let hrh: f64 = (0..n_obs)
-                .map(|j| jac_fd[(j, a)] * jac_fd[(j, b)] / (sigma2 * f[j] * f[j]))
-                .sum();
-            let inter: f64 = (0..n_obs)
-                .map(|j| 2.0 * jac_fd[(j, a)] * jac_fd[(j, b)] / (f[j] * f[j]))
-                .sum();
+            let hrh: f64 =
+                (0..n_obs).map(|j| jac_fd[(j, a)] * jac_fd[(j, b)] / (sigma2 * f[j] * f[j])).sum();
+            let inter: f64 =
+                (0..n_obs).map(|j| 2.0 * jac_fd[(j, a)] * jac_fd[(j, b)] / (f[j] * f[j])).sum();
             let want_without = hrh + omega.inv[(a, b)];
             let want_inter = inter;
             let got_inter = with[(a, b)] - without[(a, b)];
@@ -446,10 +440,7 @@ fn conditional_precision_halves_match_their_closed_forms_under_proportional_erro
             // Jacobian's truncation. Bound 1e-8 (~100×).
             let r1 = (without[(a, b)] - want_without).abs() / want_without.abs();
             let r2 = (got_inter - want_inter).abs() / want_inter.abs();
-            assert!(
-                r1.is_finite() && r1 < 1e-8,
-                "HᵀR⁻¹H+Ω⁻¹ [{a},{b}] rel {r1:e}"
-            );
+            assert!(r1.is_finite() && r1 < 1e-8, "HᵀR⁻¹H+Ω⁻¹ [{a},{b}] rel {r1:e}");
             assert!(r2.is_finite() && r2 < 1e-8, "½C̃ᵀC̃ [{a},{b}] rel {r2:e}");
         }
     }
@@ -461,21 +452,11 @@ fn conditional_precision_halves_match_their_closed_forms_under_proportional_erro
 
 fn chain_moments_imh(n_steps: usize, seed: u64, drop_q_ratio: bool) -> (Moments, Moments) {
     let model = parse_model_string(IV_MODEL).expect("parse");
-    chain_moments_imh_on(
-        &model,
-        &well_conditioned_subject(),
-        n_steps,
-        seed,
-        drop_q_ratio,
-    )
+    chain_moments_imh_on(&model, &well_conditioned_subject(), n_steps, seed, drop_q_ratio)
 }
 
 fn chain_moments_imh_on(
-    model: &CompiledModel,
-    subject: &Subject,
-    n_steps: usize,
-    seed: u64,
-    drop_q_ratio: bool,
+    model: &CompiledModel, subject: &Subject, n_steps: usize, seed: u64, drop_q_ratio: bool,
 ) -> (Moments, Moments) {
     let (model, subject) = (model.clone(), subject.clone());
     let theta = model.default_params.theta.clone();
@@ -534,11 +515,7 @@ fn chain_moments_rw(n_steps: usize, seed: u64) -> (Moments, Moments) {
 }
 
 fn chain_moments_rw_on(
-    model: &CompiledModel,
-    subject: &Subject,
-    n_steps: usize,
-    seed: u64,
-    rw_scale: f64,
+    model: &CompiledModel, subject: &Subject, n_steps: usize, seed: u64, rw_scale: f64,
 ) -> (Moments, Moments) {
     let (model, subject) = (model.clone(), subject.clone());
     let theta = model.default_params.theta.clone();
@@ -602,12 +579,7 @@ fn imh_chain_matches_a_long_random_walk() {
             rw.mean
         );
         let rel_sd = (imh.sd() - rw.sd()).abs() / rw.sd();
-        assert!(
-            rel_sd < 4e-2,
-            "{name}: IMH sd {:.6} vs RW sd {:.6}",
-            imh.sd(),
-            rw.sd()
-        );
+        assert!(rel_sd < 4e-2, "{name}: IMH sd {:.6} vs RW sd {:.6}", imh.sd(), rw.sd());
     }
 }
 
@@ -689,10 +661,7 @@ fn imh_accepts_far_more_often_than_the_prior_shaped_block_move() {
     // far flatter than its curvature at the mode and 5 % of proposals are prior
     // draws. Bounds: 0.55 absolute, and 3× the random walk (realised 3.9×).
     assert!(r_imh > 0.55, "IMH acceptance {r_imh:.3}");
-    assert!(
-        r_imh > 3.0 * r_rw,
-        "IMH {r_imh:.3} not materially above RW {r_rw:.3}"
-    );
+    assert!(r_imh > 3.0 * r_rw, "IMH {r_imh:.3} not materially above RW {r_rw:.3}");
     // And the counters saw exactly those proposals.
     let snap = counters.snapshot();
     assert_eq!((snap.proposals, snap.accepts), (n as u64, acc_imh as u64));
@@ -712,15 +681,8 @@ fn imh_survives_a_conditional_far_flatter_than_its_mode_curvature() {
 
     let probe = build(&model, &subject, &[0.0, 0.0], 30, 0.0, &counters);
     // Assert the straddle so this cannot quietly become an easy conditional.
-    assert!(
-        probe.eta_hat[0] > 1.0,
-        "mode no longer far from zero: {:?}",
-        probe.eta_hat
-    );
-    assert!(
-        probe.maha_for_test(&[0.0, 0.0]) > 100.0,
-        "start no longer far out"
-    );
+    assert!(probe.eta_hat[0] > 1.0, "mode no longer far from zero: {:?}", probe.eta_hat);
+    assert!(probe.maha_for_test(&[0.0, 0.0]) > 100.0, "start no longer far out");
 
     let run = |defensive: f64| {
         let prop = build(&model, &subject, &[0.0, 0.0], 30, defensive, &counters);
@@ -748,15 +710,9 @@ fn imh_survives_a_conditional_far_flatter_than_its_mode_curvature() {
     };
     let (acc_off, eta_off) = run(0.0);
     let (acc_on, eta_on) = run(0.05);
-    assert_eq!(
-        acc_off, 0,
-        "a pure Laplace sampler is no longer stuck here ({acc_off}/200)"
-    );
+    assert_eq!(acc_off, 0, "a pure Laplace sampler is no longer stuck here ({acc_off}/200)");
     assert_eq!(eta_off, vec![0.0, 0.0]);
-    assert!(
-        acc_on > 100,
-        "the defensive mixture did not unstick the chain: {acc_on}/200"
-    );
+    assert!(acc_on > 100, "the defensive mixture did not unstick the chain: {acc_on}/200");
     assert!(
         (eta_on[0] - probe.eta_hat[0]).abs() < 0.5,
         "the defensive chain did not reach the mode: η = {eta_on:?}, η̂ = {:?}",
@@ -784,20 +740,10 @@ fn gn_map_reaches_a_stationary_point() {
     // Guard the fixture: the cold start must not already be the mode.
     let g0 = grad(&[0.0, 0.0]);
     assert!(g0 > 1.0, "cold start already stationary (|g| = {g0:e})");
-    let gn = build(
-        &model,
-        &subject,
-        &[0.0, 0.0],
-        IMH_GN_MAX_STEPS,
-        0.05,
-        &ImhCounters::default(),
-    );
+    let gn = build(&model, &subject, &[0.0, 0.0], IMH_GN_MAX_STEPS, 0.05, &ImhCounters::default());
     let g = grad(&gn.eta_hat);
     // Realised: 3.1e-3 from a cold-start norm of 6.2. Bound 2e-2 (~6×).
-    assert!(
-        g.is_finite() && g < 2e-2,
-        "GN mode is not stationary: |g| = {g:e}"
-    );
+    assert!(g.is_finite() && g < 2e-2, "GN mode is not stationary: |g| = {g:e}");
 }
 
 /// The cost claims the table is built on: a cold refresh spends gradients and
@@ -810,10 +756,7 @@ fn a_warm_gn_refresh_costs_one_gradient_and_one_jacobian() {
     let cold = ImhCounters::default();
     let mode = build(&model, &subject, &[0.0, 0.0], IMH_GN_MAX_STEPS, 0.05, &cold).eta_hat;
     let c = cold.snapshot();
-    assert!(
-        c.map_grad_evals > 1 && c.map_jac_evals >= 1,
-        "cold refresh did no search: {c:?}"
-    );
+    assert!(c.map_grad_evals > 1 && c.map_jac_evals >= 1, "cold refresh did no search: {c:?}");
     assert_eq!((c.refreshes, c.proposals), (1, 0));
 
     let warm = ImhCounters::default();
@@ -835,15 +778,7 @@ fn a_warm_gn_refresh_costs_one_gradient_and_one_jacobian() {
 fn a_near_mode_refresh_steps_without_re_curving() {
     let model = parse_model_string(IV_MODEL).expect("parse");
     let subject = well_conditioned_subject();
-    let mode = build(
-        &model,
-        &subject,
-        &[0.0, 0.0],
-        30,
-        0.05,
-        &ImhCounters::default(),
-    )
-    .eta_hat;
+    let mode = build(&model, &subject, &[0.0, 0.0], 30, 0.05, &ImhCounters::default()).eta_hat;
     let near = [mode[0] + 0.01, mode[1] - 0.005];
     let c = ImhCounters::default();
     let _ = build(&model, &subject, &near, IMH_GN_MAX_STEPS, 0.05, &c);
@@ -872,24 +807,27 @@ fn one_gn_step_is_capped_by_the_trust_region() {
     // Far on the other side of the prior from the stress fixture's mode
     // (η_CL ≈ 1.5), where the first Newton step is long.
     const START: [f64; 2] = [-1.0, 0.0];
-    let (jac, f) = super::eta_jacobian_and_preds(&model, &subject, &theta, &START).unwrap();
+    let (jac, f, _) =
+        super::eta_jacobian_and_preds(&model, &subject, &theta, None, &START).unwrap();
     let h0 = crate::stats::likelihood::conditional_eta_precision(
-        &model, &subject, &theta, &START, &f, &jac, &omega, &sigma, true,
+        &model,
+        &subject,
+        &theta,
+        &START,
+        &f,
+        &[],
+        &jac,
+        &omega,
+        &sigma,
+        true,
     )
     .unwrap();
     let g0 = analytic_eta_nll_gradient(&model, &subject, &theta, &START, &omega, &sigma).unwrap();
-    let newton = h0
-        .clone()
-        .cholesky()
-        .unwrap()
-        .solve(&DVector::from_vec(g0.clone()));
+    let newton = h0.clone().cholesky().unwrap().solve(&DVector::from_vec(g0.clone()));
     let uncapped = DVector::from_vec(g0).dot(&newton).sqrt();
     // Realised 3.97 against the cap of 3: an uncapped step would land 0.97 past
     // where the capped one does, far outside the 1e-9 the assertion allows.
-    assert!(
-        uncapped > 1.2 * GN_STEP_MAHA_CAP,
-        "fixture's first step is not capped: {uncapped}"
-    );
+    assert!(uncapped > 1.2 * GN_STEP_MAHA_CAP, "fixture's first step is not capped: {uncapped}");
 
     let one = build(&model, &subject, &START, 1, 0.05, &ImhCounters::default());
     let d = DVector::from_vec(vec![one.eta_hat[0] - START[0], one.eta_hat[1] - START[1]]);
@@ -907,21 +845,11 @@ fn one_gn_step_is_capped_by_the_trust_region() {
 fn imh_with_a_no_eta_theta_under_bobyqa_warns() {
     use crate::estimation::saem::imh_noeta_theta_warning;
     let w = imh_noeta_theta_warning(true, true, false).expect("the measured losing pairing");
-    for needle in [
-        "saem_kernel = imh",
-        "no eta",
-        "BOBYQA",
-        "+5.2",
-        "`mstep_solver = score_sa`",
-    ] {
+    for needle in ["saem_kernel = imh", "no eta", "BOBYQA", "+5.2", "`mstep_solver = score_sa`"] {
         assert!(w.contains(needle), "warning missing {needle:?}: {w}");
     }
     assert_eq!(imh_noeta_theta_warning(false, true, false), None, "rw");
-    assert_eq!(
-        imh_noeta_theta_warning(true, false, false),
-        None,
-        "every theta mu-referenced"
-    );
+    assert_eq!(imh_noeta_theta_warning(true, false, false), None, "every theta mu-referenced");
     assert_eq!(imh_noeta_theta_warning(true, true, true), None, "score_sa");
 
     // End to end: V without an η is estimated by the numerical M-step.
@@ -939,20 +867,12 @@ fn imh_with_a_no_eta_theta_under_bobyqa_warns() {
             .iter()
             .any(|w| w.contains("single-draw BOBYQA"))
     };
-    assert!(
-        warned(&noeta, &imh_opts(1)),
-        "no warning on the losing pairing"
-    );
-    let sa = FitOptions {
-        saem_mstep_solver: crate::types::SaemMstepSolver::ScoreSa,
-        ..imh_opts(1)
-    };
+    assert!(warned(&noeta, &imh_opts(1)), "no warning on the losing pairing");
+    let sa =
+        FitOptions { saem_mstep_solver: crate::types::SaemMstepSolver::ScoreSa, ..imh_opts(1) };
     assert!(!warned(&noeta, &sa), "warned under score_sa");
     let full = parse_model_string(IV_MODEL).expect("parse");
-    assert!(
-        !warned(&full, &imh_opts(1)),
-        "warned with every theta mu-referenced"
-    );
+    assert!(!warned(&full, &imh_opts(1)), "warned with every theta mu-referenced");
 }
 
 /// A Newton step on a badly non-quadratic objective can overshoot; the trust
@@ -964,25 +884,14 @@ fn gn_map_stays_in_the_prior_ball_on_the_stress_fixture() {
     let subject = stress_subject();
     // 20 steps, not 5: this mode is ~20 conditional SDs from the cold start and
     // each step is capped at 3. In a fit the cached η̂ carries forward instead.
-    let prop = build(
-        &model,
-        &subject,
-        &[0.0, 0.0],
-        20,
-        0.05,
-        &ImhCounters::default(),
-    );
+    let prop = build(&model, &subject, &[0.0, 0.0], 20, 0.05, &ImhCounters::default());
     let maha = quad_form(&omega2(0.09, 0.09).inv, &prop.eta_hat);
     assert!(
         maha.is_finite() && maha < GN_RUNAWAY_MAHA_PER_ETA * 2.0,
         "GN left the prior ball: η̂ = {:?}, ηᵀΩ⁻¹η = {maha}",
         prop.eta_hat
     );
-    assert!(
-        prop.eta_hat[0] > 1.0,
-        "GN did not reach the mode: η̂ = {:?}",
-        prop.eta_hat
-    );
+    assert!(prop.eta_hat[0] > 1.0, "GN did not reach the mode: η̂ = {:?}", prop.eta_hat);
 }
 
 // ---------------------------------------------------------------------------
@@ -992,13 +901,7 @@ fn gn_map_stays_in_the_prior_ball_on_the_stress_fixture() {
 /// One iteration's counters as population totals with per-call nanosecond costs
 /// dialled in directly.
 fn snap(
-    props: u64,
-    grads: u64,
-    jacs: u64,
-    n_subj: u64,
-    ns_nll: u64,
-    ns_grad: u64,
-    ns_jac: u64,
+    props: u64, grads: u64, jacs: u64, n_subj: u64, ns_nll: u64, ns_grad: u64, ns_jac: u64,
 ) -> ImhSnapshot {
     ImhSnapshot {
         proposals: props,
@@ -1028,42 +931,23 @@ fn cost_estimate_and_warning_separate_the_measured_benches() {
     assert!((b1.grad_ratio - 6.016).abs() < 0.01 && (b1.jac_ratio - 8.403).abs() < 0.01);
     // 2 + (2.40 × 6.016 + 1.50 × 8.403) / 5 = 7.41 → 1.23× the 6-step walk.
     assert!((b1.imh_cost - 7.410).abs() < 0.01, "B1: {b1:?}");
-    assert_eq!(
-        imh_cost_warning(&b1),
-        None,
-        "B1 is within budget: {:.2}x",
-        b1.ratio()
-    );
+    assert_eq!(imh_cost_warning(&b1), None, "B1 is within budget: {:.2}x", b1.ratio());
 
     let b5 = estimate_imh_cost(&snap(200, 445, 250, 100, 4926, 110068, 117379), 2, 5, 6).unwrap();
     // 2 + (4.45 × 22.344 + 2.50 × 23.828) / 5 = 33.80 → 5.63×.
     assert!((b5.imh_cost - 33.804).abs() < 0.01, "B5: {b5:?}");
     let w = imh_cost_warning(&b5).expect("B5 is 5.6x the walk");
     // Every number and both levers the sentence names.
-    for needle in [
-        "33.8",
-        "6 the block",
-        "5.6x",
-        "22.3",
-        "23.8",
-        "saem_imh_refresh",
-        "saem_kernel = rw",
-    ] {
+    for needle in
+        ["33.8", "6 the block", "5.6x", "22.3", "23.8", "saem_imh_refresh", "saem_kernel = rw"]
+    {
         assert!(w.contains(needle), "warning missing {needle:?}: {w}");
     }
 
     // The boundary itself: exactly 1.5× is silent, just above is not.
-    let at = ImhCostEstimate {
-        grad_ratio: 1.0,
-        jac_ratio: 1.0,
-        imh_cost: 9.0,
-        rw_cost: 6.0,
-    };
+    let at = ImhCostEstimate { grad_ratio: 1.0, jac_ratio: 1.0, imh_cost: 9.0, rw_cost: 6.0 };
     assert_eq!(imh_cost_warning(&at), None);
-    let over = ImhCostEstimate {
-        imh_cost: 9.01,
-        ..at
-    };
+    let over = ImhCostEstimate { imh_cost: 9.01, ..at };
     assert!(imh_cost_warning(&over).is_some());
 }
 
@@ -1089,11 +973,7 @@ fn the_cost_estimate_needs_a_complete_measurement() {
 #[test]
 fn the_cost_estimate_prices_declined_attempts_too() {
     let all_ok = snap(200, 445, 250, 100, 385, 2316, 3235);
-    let half_declined = ImhSnapshot {
-        refreshes: 50,
-        declines: 50,
-        ..all_ok
-    };
+    let half_declined = ImhSnapshot { refreshes: 50, declines: 50, ..all_ok };
     let a = estimate_imh_cost(&all_ok, 2, 5, 6).unwrap().imh_cost;
     let b = estimate_imh_cost(&half_declined, 2, 5, 6).unwrap().imh_cost;
     assert!(a.is_finite() && b.is_finite());
@@ -1109,10 +989,7 @@ fn the_cost_estimate_prices_declined_attempts_too() {
 #[test]
 fn imh_model_gate_rejects_the_shapes_the_curvature_does_not_score() {
     let ok = parse_model_string(IV_MODEL).expect("parse");
-    assert!(
-        imh_supported_model(&ok),
-        "a plain analytic 1-cpt IV model must be in scope"
-    );
+    assert!(imh_supported_model(&ok), "a plain analytic 1-cpt IV model must be in scope");
 
     let mut ltbs = parse_model_string(IV_MODEL).expect("parse");
     ltbs.log_transform = true;
@@ -1123,23 +1000,16 @@ fn imh_model_gate_rejects_the_shapes_the_curvature_does_not_score() {
     assert!(!imh_supported_model(&iov), "IOV must be out of scope");
 
     let mut corr = parse_model_string(IV_MODEL).expect("parse");
-    corr.residual_correlations
-        .push(crate::types::ResidualCorrelation {
-            sigma_i: 0,
-            sigma_j: 0,
-            rho: 0.5,
-        });
-    assert!(
-        !imh_supported_model(&corr),
-        "block_sigma must be out of scope"
-    );
+    corr.residual_correlations.push(crate::types::ResidualCorrelation {
+        sigma_i: 0,
+        sigma_j: 0,
+        rho: 0.5,
+    });
+    assert!(!imh_supported_model(&corr), "block_sigma must be out of scope");
 
     let mut ruv = parse_model_string(IV_MODEL).expect("parse");
     ruv.residual_error_eta = Some(1);
-    assert!(
-        !imh_supported_model(&ruv),
-        "iiv_on_ruv must be out of scope"
-    );
+    assert!(!imh_supported_model(&ruv), "iiv_on_ruv must be out of scope");
 
     let mut m3 = parse_model_string(IV_MODEL).expect("parse");
     m3.bloq_method = crate::types::BloqMethod::M3;
@@ -1160,9 +1030,7 @@ fn imh_opts(seed: u64) -> FitOptions {
 }
 
 fn last_imh() -> ImhSnapshot {
-    LAST_IMH_SNAPSHOT
-        .with(|c| c.get())
-        .expect("run_saem records its counters")
+    LAST_IMH_SNAPSHOT.with(|c| c.get()).expect("run_saem records its counters")
 }
 
 /// Every arm of the decision, in gate order, and the warning each one produces.
@@ -1186,41 +1054,20 @@ fn the_kernel_decision_and_its_warnings() {
     assert_eq!(obs_per_subject_per_eta(&sparse, 0), None);
 
     let on = imh_opts(1);
-    let rw = FitOptions {
-        saem_kernel: SaemKernel::RandomWalk,
-        ..on.clone()
-    };
-    assert_eq!(
-        imh_kernel_decision(&model, &rich, &rw, false),
-        ImhDecision::NotRequested
-    );
-    assert_eq!(
-        imh_kernel_decision(&model, &rich, &on, false),
-        ImhDecision::On
-    );
-    assert_eq!(
-        imh_kernel_decision(&model, &rich, &on, true),
-        ImhDecision::DeclinedHmc
-    );
+    let rw = FitOptions { saem_kernel: SaemKernel::RandomWalk, ..on.clone() };
+    assert_eq!(imh_kernel_decision(&model, &rich, &rw, false), ImhDecision::NotRequested);
+    assert_eq!(imh_kernel_decision(&model, &rich, &on, false), ImhDecision::On);
+    assert_eq!(imh_kernel_decision(&model, &rich, &on, true), ImhDecision::DeclinedHmc);
     assert_eq!(
         imh_kernel_decision(&model, &sparse, &on, false),
         ImhDecision::DeclinedInformation { ratio: 1.0 }
     );
     // `0` disables the information gate.
-    let forced = FitOptions {
-        saem_imh_min_obs_per_eta: 0.0,
-        ..on.clone()
-    };
-    assert_eq!(
-        imh_kernel_decision(&model, &sparse, &forced, false),
-        ImhDecision::On
-    );
+    let forced = FitOptions { saem_imh_min_obs_per_eta: 0.0, ..on.clone() };
+    assert_eq!(imh_kernel_decision(&model, &sparse, &forced, false), ImhDecision::On);
     let mut ltbs = parse_model_string(IV_MODEL).expect("parse");
     ltbs.log_transform = true;
-    assert_eq!(
-        imh_kernel_decision(&ltbs, &rich, &on, false),
-        ImhDecision::DeclinedScope
-    );
+    assert_eq!(imh_kernel_decision(&ltbs, &rich, &on, false), ImhDecision::DeclinedScope);
 
     assert_eq!(imh_decline_warning(ImhDecision::On, 2.0, 2), None);
     assert_eq!(imh_decline_warning(ImhDecision::NotRequested, 2.0, 2), None);
@@ -1234,16 +1081,10 @@ fn the_kernel_decision_and_its_warnings() {
         "Set `saem_imh_min_obs_per_eta = 0` to force the kernel on",
         "using the Metropolis-Hastings random walk",
     ] {
-        assert!(
-            info.contains(needle),
-            "info warning missing {needle:?}: {info}"
-        );
+        assert!(info.contains(needle), "info warning missing {needle:?}: {info}");
     }
     let scope = imh_decline_warning(ImhDecision::DeclinedScope, 2.0, 2).unwrap();
-    assert!(
-        scope.contains("outside the scope") && scope.contains("LTBS"),
-        "{scope}"
-    );
+    assert!(scope.contains("outside the scope") && scope.contains("LTBS"), "{scope}");
     let hmc = imh_decline_warning(ImhDecision::DeclinedHmc, 2.0, 2).unwrap();
     assert!(hmc.contains("HMC, which owns the primary kernel"), "{hmc}");
 
@@ -1257,14 +1098,8 @@ fn the_kernel_decision_and_its_warnings() {
 #[test]
 fn rw_scale_reads_only_random_walk_evidence() {
     assert!(rw_scale_has_evidence(false, 6));
-    assert!(
-        !rw_scale_has_evidence(true, 6),
-        "an IMH-served iteration is not RW evidence"
-    );
-    assert!(
-        !rw_scale_has_evidence(false, 0),
-        "no proposals is no evidence"
-    );
+    assert!(!rw_scale_has_evidence(true, 6), "an IMH-served iteration is not RW evidence");
+    assert!(!rw_scale_has_evidence(false, 0), "no proposals is no evidence");
 }
 
 /// End to end: inside a fit the kernel runs, refreshes on the stated interval,
@@ -1291,17 +1126,10 @@ fn the_kernel_runs_inside_a_fit_and_a_declined_fit_runs_none_of_it() {
     // Realised 0.80 (seed 7); the random walk targets 0.40.
     assert!(rate > 0.6, "IMH acceptance {rate:.3} inside a fit");
     assert!(r.ofv.is_finite());
-    assert!(!r
-        .warnings
-        .iter()
-        .any(|w| w.contains("saem_kernel = imh requested")));
+    assert!(!r.warnings.iter().any(|w| w.contains("saem_kernel = imh requested")));
     // Every subject-iteration was served by the IMH kernel, so the block random
     // walk never ran — not even after it, as a second primary move.
-    assert_eq!(
-        LAST_RW_BLOCK_CALLS.with(|c| c.get()),
-        0,
-        "the random walk ran under IMH"
-    );
+    assert_eq!(LAST_RW_BLOCK_CALLS.with(|c| c.get()), 0, "the random walk ran under IMH");
 
     let mut sparse = pop.clone();
     for s in sparse.subjects.iter_mut() {
@@ -1312,20 +1140,14 @@ fn the_kernel_runs_inside_a_fit_and_a_declined_fit_runs_none_of_it() {
         s.occasions.truncate(2);
     }
     let r = run_saem(&model, &sparse, &model.default_params, &imh_opts(7)).expect("SAEM runs");
-    assert_eq!(
-        last_imh(),
-        ImhSnapshot::default(),
-        "a declined fit touched the kernel"
-    );
+    assert_eq!(last_imh(), ImhSnapshot::default(), "a declined fit touched the kernel");
     assert_eq!(
         LAST_RW_BLOCK_CALLS.with(|c| c.get()),
         12 * 6,
         "the declined fit is the random walk"
     );
     assert!(
-        r.warnings
-            .iter()
-            .any(|w| w.contains("saem_imh_min_obs_per_eta")),
+        r.warnings.iter().any(|w| w.contains("saem_imh_min_obs_per_eta")),
         "no decline warning: {:?}",
         r.warnings
     );
@@ -1350,22 +1172,11 @@ fn imh_acceptance_never_steers_the_random_walk_scale() {
             ..imh_opts(5)
         };
         run_saem(&model, &pop, &model.default_params, &base).expect("SAEM runs");
-        assert_eq!(
-            last_imh().declines,
-            0,
-            "{rule:?}: a refresh declined, so the RW ran"
-        );
+        assert_eq!(last_imh().declines, 0, "{rule:?}: a refresh declined, so the RW ran");
         let imh = LAST_BLOCK_STEP_SCALES.with(|c| c.borrow().clone());
-        assert_eq!(
-            imh,
-            vec![0.3; 4],
-            "{rule:?}: IMH acceptance moved the RW scale"
-        );
+        assert_eq!(imh, vec![0.3; 4], "{rule:?}: IMH acceptance moved the RW scale");
 
-        let rw = FitOptions {
-            saem_kernel: SaemKernel::RandomWalk,
-            ..base
-        };
+        let rw = FitOptions { saem_kernel: SaemKernel::RandomWalk, ..base };
         run_saem(&model, &pop, &model.default_params, &rw).expect("SAEM runs");
         let moved = LAST_BLOCK_STEP_SCALES.with(|c| c.borrow().clone());
         assert!(
@@ -1391,10 +1202,7 @@ fn a_seeded_imh_fit_is_reproducible() {
     };
     let (a, b, c) = (fit(3), fit(3), fit(4));
     assert_eq!(a, b, "same seed, different estimates");
-    assert_ne!(
-        a, c,
-        "the seed does not reach the estimates — the comparison above is vacuous"
-    );
+    assert_ne!(a, c, "the seed does not reach the estimates — the comparison above is vacuous");
 }
 
 /// The default `saem_kernel` must not build a single proposal or spend a single
@@ -1404,16 +1212,9 @@ fn default_fit_options_leave_the_imh_kernel_untouched() {
     assert_eq!(FitOptions::default().saem_kernel, SaemKernel::RandomWalk);
     let model = parse_model_string(IV_MODEL).expect("parse");
     let pop = population_of(&well_conditioned_subject(), 3);
-    let opts = FitOptions {
-        saem_kernel: SaemKernel::RandomWalk,
-        ..imh_opts(1)
-    };
+    let opts = FitOptions { saem_kernel: SaemKernel::RandomWalk, ..imh_opts(1) };
     let _ = run_saem(&model, &pop, &model.default_params, &opts).expect("SAEM runs");
-    assert_eq!(
-        last_imh(),
-        ImhSnapshot::default(),
-        "a default SAEM run touched the IMH kernel"
-    );
+    assert_eq!(last_imh(), ImhSnapshot::default(), "a default SAEM run touched the IMH kernel");
 }
 
 // ---------------------------------------------------------------------------
@@ -1446,11 +1247,7 @@ fn a_refresh_starts_from_the_previous_centre_or_the_prior_mean() {
         seen.push(warm.to_vec());
         Some(sentinel_prop(&[0.9, -0.2]))
     });
-    assert_eq!(
-        seen[1],
-        vec![0.7, -0.4],
-        "a warm build must start at the previous centre"
-    );
+    assert_eq!(seen[1], vec![0.7, -0.4], "a warm build must start at the previous centre");
     // A decline drops the centre: the next build is cold again.
     slot.refresh_if_due_with(6, 3, 2, |_| None);
     assert!(slot.prop.is_none());
@@ -1516,42 +1313,21 @@ fn the_prior_ball_rejects_the_step_that_crosses_it() {
 fn unusable_imh_knobs_fall_back_to_their_defaults_with_a_warning() {
     let ok = imh_opts(1);
     let (k, w) = imh_knobs(&ok);
-    assert_eq!(
-        k,
-        ImhKnobs {
-            defensive: 0.05,
-            min_obs_per_eta: 2.0
-        }
-    );
+    assert_eq!(k, ImhKnobs { defensive: 0.05, min_obs_per_eta: 2.0 });
     assert!(w.is_empty(), "{w:?}");
-    let edge = FitOptions {
-        saem_imh_defensive: 0.5,
-        saem_imh_min_obs_per_eta: 0.0,
-        ..ok.clone()
-    };
+    let edge = FitOptions { saem_imh_defensive: 0.5, saem_imh_min_obs_per_eta: 0.0, ..ok.clone() };
     let (k, w) = imh_knobs(&edge);
     assert_eq!((k.defensive, k.min_obs_per_eta), (0.5, 0.0));
     assert!(w.is_empty(), "{w:?}");
 
     for bad in [f64::NAN, -0.1, 0.6] {
-        let o = FitOptions {
-            saem_imh_defensive: bad,
-            ..ok.clone()
-        };
+        let o = FitOptions { saem_imh_defensive: bad, ..ok.clone() };
         let (k, w) = imh_knobs(&o);
         assert_eq!(k.defensive, 0.05, "{bad}");
-        assert_eq!(
-            w,
-            vec![format!(
-                "saem_imh_defensive = {bad} is outside [0, 0.5]; using 0.05"
-            )]
-        );
+        assert_eq!(w, vec![format!("saem_imh_defensive = {bad} is outside [0, 0.5]; using 0.05")]);
     }
     for bad in [f64::NAN, f64::INFINITY, -1.0] {
-        let o = FitOptions {
-            saem_imh_min_obs_per_eta: bad,
-            ..ok.clone()
-        };
+        let o = FitOptions { saem_imh_min_obs_per_eta: bad, ..ok.clone() };
         let (k, w) = imh_knobs(&o);
         assert_eq!(k.min_obs_per_eta, 2.0, "{bad}");
         assert_eq!(
@@ -1604,10 +1380,7 @@ fn a_fit_with_unusable_imh_knobs_runs_on_the_defaults() {
             r.warnings
         );
     }
-    let rw = FitOptions {
-        saem_kernel: SaemKernel::RandomWalk,
-        ..bad
-    };
+    let rw = FitOptions { saem_kernel: SaemKernel::RandomWalk, ..bad };
     let r = run_saem(&model, &rich, &model.default_params, &rw).expect("SAEM runs");
     assert!(
         !r.warnings.iter().any(|w| w.contains("saem_imh_")),
@@ -1647,24 +1420,19 @@ fn every_scope_condition_declines_on_its_own() {
     assert!(ode.ode_spec.is_some() && ode.tv_fn.is_none());
     assert!(imh_supported_model(&ode), "an ODE model must be in scope");
 
-    // The same ODE with a `[diffusion]` block — an SDE, whose EKF likelihood the
-    // dual ODE walk does not record — differs in that one block.
+    // The same ODE with a `[diffusion]` block — an SDE — is in scope too: the refresh
+    // reads the EKF variance rows off the subject's recording
+    // (`sde_imh_proposal_is_the_exact_objective_s`).
     let sde = parse_model_string(&format!("{ode_src}[diffusion]\n  central ~ 0.05 FIX\n"))
         .expect("SDE twin parses");
     assert!(sde.is_sde());
-    assert!(
-        !imh_supported_model(&sde),
-        "an SDE model must be out of scope"
-    );
+    assert!(imh_supported_model(&sde), "an SDE model must be in scope");
 
     // An ODE the recorder declines (no compiled RHS program to walk over duals),
     // differing from the in-scope ODE in that one field.
     let mut no_rhs = parse_model_string(ode_src).expect("parse");
     no_rhs.ode_spec.as_mut().unwrap().rhs_program = None;
-    assert!(
-        !imh_supported_model(&no_rhs),
-        "an ODE the dual walk declines must be out of scope"
-    );
+    assert!(!imh_supported_model(&no_rhs), "an ODE the dual walk declines must be out of scope");
 
     let mixture = parse_model_string(
         "\
@@ -1690,10 +1458,7 @@ fn every_scope_condition_declines_on_its_own() {
     )
     .expect("mixture twin parses");
     assert!(mixture.mixture.is_some());
-    assert!(
-        !imh_supported_model(&mixture),
-        "a mixture must be out of scope"
-    );
+    assert!(!imh_supported_model(&mixture), "a mixture must be out of scope");
 
     let mut frem = parse_model_string(IV_MODEL).expect("parse");
     frem.frem_config = Some(crate::types::FremConfig {
@@ -1758,10 +1523,7 @@ fn the_banner_and_the_run_agree_on_hmc_for_a_mixture() {
     )
     .expect("mixture twin parses");
     let plain = parse_model_string(IV_MODEL).expect("parse");
-    let opts = FitOptions {
-        saem_n_leapfrog: 5,
-        ..imh_opts(1)
-    };
+    let opts = FitOptions { saem_n_leapfrog: 5, ..imh_opts(1) };
     assert!(crate::estimation::saem::saem_uses_hmc(&plain, &opts));
     assert!(!crate::estimation::saem::saem_uses_hmc(&mixture, &opts));
     let banner = crate::estimation::saem::saem_sampler_summary(&mixture, &opts);
@@ -1802,22 +1564,24 @@ fn the_mixing_tally_leaves_the_imh_move_out() {
     assert_eq!(prop, cw_prop, "IMH proposals reached the mixing tally");
 }
 
-/// Captured on `main` f8955c24 (macOS arm64) by running this test's body there:
-/// θ (2), Ω (2×2, column-major), σ (1), the SAEM objective.
+/// θ (2), Ω (2×2, column-major), σ (1), the SAEM objective. Originally captured on `main`
+/// f8955c24 (macOS arm64); re-captured on Linux x86_64 under #3021, which re-keyed the
+/// per-subject E-step streams (`stream_seed`), so every draw moved (θ₁ 2.7158 → 2.6976).
 const FROZEN_LEN: usize = 8;
 const FROZEN_MAIN: [f64; FROZEN_LEN] = [
-    f64::from_bits(0x4005b9e068362eda),
-    f64::from_bits(0x403308f6f0f08f9c),
-    f64::from_bits(0x3fba2eb62a8bc775),
+    f64::from_bits(0x4005949fc23c16ad),
+    f64::from_bits(0x4032e90e1d76cd3d),
+    f64::from_bits(0x3fb9d33220d5b90d),
     0.0,
     0.0,
-    f64::from_bits(0x3f6e0970b0407fdd),
-    f64::from_bits(0x3fa543cf2f825db8),
-    f64::from_bits(0xc049b5cf65530c04),
+    f64::from_bits(0x3f7223960bfe95f2),
+    f64::from_bits(0x3fa742ba0442093a),
+    f64::from_bits(0xc049913536369f76),
 ];
 
-/// The default path frozen against `main` (f8955c24): a seeded random-walk fit's
-/// estimates and objective, captured there with this exact fixture. Any change
+/// The default path, frozen: a seeded random-walk fit's estimates and objective with
+/// this exact fixture (captured on `main` f8955c24, re-captured under #3021 when the
+/// per-subject E-step streams were re-keyed; see `FROZEN_MAIN`). Any change
 /// to the default E-step — an extra RNG draw, a reordered proposal, a scale
 /// controller fed differently — moves these far past the tolerance (one extra
 /// draw moves θ in the third figure), while the tolerance absorbs a last-bit
@@ -1858,6 +1622,9 @@ fn the_default_random_walk_fit_matches_main() {
         saem_n_exploration: 8,
         saem_n_convergence: 8,
         saem_seed: Some(11),
+        // The frozen values predate #3433's default step exponent; this pins the
+        // E-step, so it keeps the 1/k convergence step it was captured under.
+        saem_step_exponent: 1.0,
         run_covariance_step: false,
         ..Default::default()
     };
@@ -1888,10 +1655,7 @@ fn a_non_gaussian_endpoint_declines_the_kernel() {
     );
     let tte = parse_model_string(&src).expect("joint PK + TTE parses");
     assert!(tte.has_non_gaussian());
-    assert!(
-        !imh_supported_model(&tte),
-        "a non-Gaussian endpoint must be out of scope"
-    );
+    assert!(!imh_supported_model(&tte), "a non-Gaussian endpoint must be out of scope");
 }
 
 /// A stuck independence sampler is reported on its own scale, in a sentence
@@ -1924,39 +1688,19 @@ fn the_production_refresh_seeds_from_zero_then_the_previous_centre() {
     let omega = omega2(0.09, 0.09);
     let c = ImhCounters::default();
     let from = |warm: &[f64]| {
-        refresh_proposal(
-            &model,
-            &subject,
-            &theta,
-            &omega,
-            &sigma,
-            warm,
-            IMH_GN_MAX_STEPS,
-            0.05,
-            &c,
-        )
-        .unwrap()
-        .eta_hat
+        refresh_proposal(&model, &subject, &theta, &omega, &sigma, warm, IMH_GN_MAX_STEPS, 0.05, &c)
+            .unwrap()
+            .eta_hat
     };
     let mut slot = ImhSlot::default();
     slot.refresh_if_due(0, 2, &model, &subject, &theta, &omega, &sigma, 0.05, &c);
     let cold = slot.prop.as_ref().unwrap().eta_hat.clone();
     assert_eq!(cold, from(&[0.0, 0.0]), "the cold build did not start at 0");
-    assert!(
-        cold[0] < 1.4,
-        "five steps reached the mode, so the seed is not observable: {cold:?}"
-    );
+    assert!(cold[0] < 1.4, "five steps reached the mode, so the seed is not observable: {cold:?}");
     slot.refresh_if_due(2, 2, &model, &subject, &theta, &omega, &sigma, 0.05, &c);
     let warm = slot.prop.as_ref().unwrap().eta_hat.clone();
-    assert_eq!(
-        warm,
-        from(&cold),
-        "the warm build did not start at the previous centre"
-    );
-    assert_ne!(
-        warm, cold,
-        "the warm build did not step, so it is not observable"
-    );
+    assert_eq!(warm, from(&cold), "the warm build did not start at the previous centre");
+    assert_ne!(warm, cold, "the warm build did not step, so it is not observable");
 }
 
 /// The stuck warning is wired into the run: with the threshold raised above
@@ -1968,9 +1712,7 @@ fn the_stuck_warning_reaches_the_fit_result() {
     let model = parse_model_string(IV_MODEL).expect("parse");
     let pop = population_of(&well_conditioned_subject(), 3);
     let has = |r: &crate::estimation::outer_optimizer::OuterResult| {
-        r.warnings
-            .iter()
-            .any(|w| w.starts_with("saem_kernel = imh accepted"))
+        r.warnings.iter().any(|w| w.starts_with("saem_kernel = imh accepted"))
     };
     let r = run_saem(&model, &pop, &model.default_params, &imh_opts(6)).expect("SAEM runs");
     assert!(last_imh().accepts > 0);
@@ -1979,29 +1721,18 @@ fn the_stuck_warning_reaches_the_fit_result() {
     let r = run_saem(&model, &pop, &model.default_params, &imh_opts(6));
     IMH_STUCK_OVERRIDE.with(|c| c.set(None));
     let r = r.expect("SAEM runs");
-    assert!(
-        has(&r),
-        "the stuck warning never reached the result: {:?}",
-        r.warnings
-    );
+    assert!(has(&r), "the stuck warning never reached the result: {:?}", r.warnings);
     // And it reports the convergence-phase window, not the run: 3 subjects × 2
     // proposals × the 6 convergence iterations, against the run's 12.
     let (conv_acc, conv_prop) = crate::estimation::saem::LAST_IMH_CONV.with(|c| c.get());
     let run_prop = last_imh().proposals;
     assert_eq!((conv_prop, run_prop), (36, 72));
-    let w = r
-        .warnings
-        .iter()
-        .find(|w| w.starts_with("saem_kernel = imh accepted"))
-        .unwrap();
+    let w = r.warnings.iter().find(|w| w.starts_with("saem_kernel = imh accepted")).unwrap();
     let want = format!(
         "saem_kernel = imh accepted {:.2}% of its {conv_prop} proposals over the convergence phase",
         conv_acc as f64 / conv_prop as f64 * 100.0
     );
-    assert!(
-        w.starts_with(&want),
-        "{w}\nwanted the convergence window: {want}"
-    );
+    assert!(w.starts_with(&want), "{w}\nwanted the convergence window: {want}");
 }
 
 // ---------------------------------------------------------------------------
@@ -2115,28 +1846,19 @@ fn mm_well_conditioned_subject() -> Subject {
 fn the_ode_fixture_is_multi_dose_nonlinear_and_in_scope() {
     let model = parse_model_string(MM_ODE_MODEL).expect("parse");
     assert!(model.ode_spec.is_some() && model.tv_fn.is_none());
-    assert!(
-        imh_supported_model(&model),
-        "the MM ODE model must be in scope"
-    );
+    assert!(imh_supported_model(&model), "the MM ODE model must be in scope");
     let theta = model.default_params.theta.clone();
     let subject = mm_subject(vec![0.0; MM_OBS_TIMES.len()]);
     let f = predictions(&model, &subject, &theta, &[0.0, 0.0]);
     // Just before the second dose the concentration is still a sizeable share of
     // the first dose's peak (100 / 20 = 5): the second dose's incoming side is live.
     let before = f[MM_OBS_TIMES.iter().position(|&t| t == 11.5).unwrap()];
-    assert!(
-        before > 0.5,
-        "no residual drug at the second dose: C(11.5) = {before}"
-    );
+    assert!(before > 0.5, "no residual drug at the second dose: C(11.5) = {before}");
     // ... and near KM = 2, where MM elimination is far from linear.
     assert!(f[0] > 2.0, "C(0.5) = {} never reaches KM", f[0]);
     // The second dose raises the concentration above the residual.
     let after = f[MM_OBS_TIMES.iter().position(|&t| t == 12.5).unwrap()];
-    assert!(
-        after > before + 3.0,
-        "second dose did not land: {before} → {after}"
-    );
+    assert!(after > before + 3.0, "second dose did not land: {before} → {after}");
 }
 
 /// Dual-vs-FD parity of the η-Jacobian on the ODE fixture: the production pair
@@ -2148,7 +1870,7 @@ fn ode_eta_jacobian_matches_fd_across_a_second_dose() {
     let theta = model.default_params.theta.clone();
     let subject = mm_well_conditioned_subject();
     let eta = [0.2, -0.1];
-    let (jac, f) = super::eta_jacobian_and_preds(&model, &subject, &theta, &eta)
+    let (jac, f, _) = super::eta_jacobian_and_preds(&model, &subject, &theta, None, &eta)
         .expect("ODE η-Jacobian in scope");
     let jac_fd = fd_jacobian(&model, &subject, &theta, &eta);
     let f_val = predictions(&model, &subject, &theta, &eta);
@@ -2166,10 +1888,7 @@ fn ode_eta_jacobian_matches_fd_across_a_second_dose() {
     // Both sides of the second dose carry η-sensitivity in both coordinates.
     for t in [11.5, 12.5] {
         let j = MM_OBS_TIMES.iter().position(|&x| x == t).unwrap();
-        assert!(
-            jac[(j, 0)].abs() > 1e-2 && jac[(j, 1)].abs() > 1e-2,
-            "J row at t={t} dead"
-        );
+        assert!(jac[(j, 0)].abs() > 1e-2 && jac[(j, 1)].abs() > 1e-2, "J row at t={t} dead");
     }
     // Realised: f bit-identical (0), worst J rel 1.2e-8 (FD truncation at
     // h = 1e-6 over a 1e-10-tolerance solve). Bounds 1e-9 / 1e-6 (~80×); at the
@@ -2192,10 +1911,19 @@ fn ode_conditional_precision_matches_the_fd_hessian_at_zero_residual() {
     let mut subject = mm_subject(vec![0.0; MM_OBS_TIMES.len()]);
     subject.observations = predictions(&model, &subject, &theta, &eta_star);
 
-    let (jac, f) = super::eta_jacobian_and_preds(&model, &subject, &theta, &eta_star)
+    let (jac, f, _) = super::eta_jacobian_and_preds(&model, &subject, &theta, None, &eta_star)
         .expect("ODE η-Jacobian in scope");
     let h_tilde = crate::stats::likelihood::conditional_eta_precision(
-        &model, &subject, &theta, &eta_star, &f, &jac, &omega, &sigma, true,
+        &model,
+        &subject,
+        &theta,
+        &eta_star,
+        &f,
+        &[],
+        &jac,
+        &omega,
+        &sigma,
+        true,
     )
     .expect("curvature in scope");
 
@@ -2238,11 +1966,7 @@ fn ode_conditional_precision_matches_the_fd_hessian_at_zero_residual() {
 /// edge-to-peak density ratio, which must be negligible for the box to hold
 /// the mass.
 fn grid_posterior_moments(
-    model: &CompiledModel,
-    subject: &Subject,
-    lo: [f64; 2],
-    hi: [f64; 2],
-    n: [usize; 2],
+    model: &CompiledModel, subject: &Subject, lo: [f64; 2], hi: [f64; 2], n: [usize; 2],
 ) -> ([(f64, f64); 2], f64) {
     let theta = model.default_params.theta.clone();
     let sigma = model.default_params.sigma.values.clone();
@@ -2300,10 +2024,7 @@ fn mm_quadrature_reference() -> [(f64, f64); 2] {
         let subject = mm_well_conditioned_subject();
         let (want, edge) =
             grid_posterior_moments(&model, &subject, [-1.6, -0.8], [0.6, 0.6], [111, 71]);
-        assert!(
-            edge < 1e-9,
-            "grid box truncates the posterior (edge/peak {edge:e})"
-        );
+        assert!(edge < 1e-9, "grid box truncates the posterior (edge/peak {edge:e})");
         want
     })
 }
@@ -2327,16 +2048,8 @@ fn ode_imh_chain_matches_the_quadrature_posterior() {
         assert!(imh.mean.is_finite() && mean.is_finite() && sd > 0.0);
         let dm = (imh.mean - mean).abs() / sd;
         let ds = (imh.sd() - sd).abs() / sd;
-        assert!(
-            dm < 0.1,
-            "{name}: IMH mean {:.6} vs grid {mean:.6} ({dm:.3} sd)",
-            imh.mean
-        );
-        assert!(
-            ds < 0.08,
-            "{name}: IMH sd {:.6} vs grid {sd:.6} (rel {ds:.3})",
-            imh.sd()
-        );
+        assert!(dm < 0.1, "{name}: IMH mean {:.6} vs grid {mean:.6} ({dm:.3} sd)", imh.mean);
+        assert!(ds < 0.08, "{name}: IMH sd {:.6} vs grid {sd:.6} (rel {ds:.3})", imh.sd());
     }
 }
 
@@ -2357,10 +2070,7 @@ fn ode_dropping_the_q_ratio_visibly_biases_the_chain() {
         })
         .fold(0.0_f64, f64::max);
     // Realised 0.34 (seed 11); the bound in the test above is 0.08.
-    assert!(
-        worst > 0.2,
-        "dropping the q-ratio did not move the chain (worst sd rel {worst:.3})"
-    );
+    assert!(worst > 0.2, "dropping the q-ratio did not move the chain (worst sd rel {worst:.3})");
 }
 
 /// An ODE fit takes the kernel end to end (#2639): every refresh is served by
@@ -2374,22 +2084,172 @@ fn an_ode_fit_runs_the_kernel_without_declines() {
     let used = last_imh();
     assert_eq!(used.proposals, 12 * 4 * 2, "{used:?}");
     assert_eq!(used.refreshes, 6 * 4, "{used:?}");
-    assert_eq!(
-        used.declines, 0,
-        "an ODE subject declined its refresh: {used:?}"
-    );
+    assert_eq!(used.declines, 0, "an ODE subject declined its refresh: {used:?}");
     assert!(used.accepts > 0, "{used:?}");
     assert!(r.ofv.is_finite());
     assert!(
-        !r.warnings
-            .iter()
-            .any(|w| w.contains("saem_kernel = imh requested")),
+        !r.warnings.iter().any(|w| w.contains("saem_kernel = imh requested")),
         "{:?}",
         r.warnings
     );
-    assert_eq!(
-        LAST_RW_BLOCK_CALLS.with(|c| c.get()),
-        0,
-        "the random walk ran under IMH"
+    assert_eq!(LAST_RW_BLOCK_CALLS.with(|c| c.get()), 0, "the random walk ran under IMH");
+}
+
+/// `IV_MODEL` as an SDE: the same one-compartment IV system as an ODE over amounts, with
+/// process noise on `central` large enough that the EKF variance is a live share of each
+/// row's `V` (`p_obs` 30–170 against a residual 90–400 on the fixture).
+const SDE_IV_MODEL: &str = "\
+[parameters]
+  theta TVCL(1.0, 0.01, 50.0)
+  theta TVV(20.0, 1.0, 500.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V  ~ 0.09
+  sigma PROP_ERR ~ 0.04
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV  * exp(ETA_V)
+[structural_model]
+  ode(obs_cmt=central, states=[central])
+[odes]
+  d/dt(central) = -CL / V * central
+[diffusion]
+  central ~ 20
+[error_model]
+  DV ~ proportional(PROP_ERR)
+";
+
+/// The SDE twin's subject: its own predictions at `η = (0.25, −0.15)` with the ±4 % ripple.
+fn sde_subject(model: &CompiledModel) -> Subject {
+    let theta = model.default_params.theta.clone();
+    let mut subject = iv_subject(vec![0.0; 6]);
+    let preds = predictions(model, &subject, &theta, &[0.25, -0.15]);
+    let ripple = [1.04, 0.97, 1.02, 0.96, 1.03, 0.98];
+    subject.observations = preds.iter().zip(ripple).map(|(p, r)| p * r).collect();
+    subject
+}
+
+/// IMH on an SDE subject: the refresh's gradient and curvature read the EKF variance rows off
+/// the subject's plan. The proposal's centre is the mode of the exact objective
+/// (`individual_nll`, which runs `ekf_rows`) to the search's own stop: the Newton step its
+/// central differences give there is shorter than `GN_CONVERGED_MAHA` in the precision's
+/// metric. Its precision is `conditional_eta_precision` over production's own `ekf_rows`
+/// (the plan's variance rows are the filter's, bit for bit) up to the curvature's staleness
+/// (`GN_RECURVE_MAHA`), and without the rows (the pre-fix refresh) it is a different matrix.
+/// Dies when the refresh's gradient or curvature drops the variance rows.
+#[test]
+fn sde_imh_proposal_is_the_exact_objective_s() {
+    let model = parse_model_string(SDE_IV_MODEL).expect("parse");
+    assert!(model.is_sde() && imh_supported_model(&model));
+    let subject = sde_subject(&model);
+    let theta = model.default_params.theta.clone();
+    let sigma = model.default_params.sigma.values.clone();
+    let omega = omega2(0.09, 0.09);
+    let counters = ImhCounters::default();
+    let prop = build(&model, &subject, &[0.0, 0.0], 30, 0.05, &counters);
+    let eta = prop.eta_hat.clone();
+    let nll = |e: &[f64]| individual_nll(&model, &subject, &theta, e, &omega, &sigma);
+    let mut g = DVector::zeros(2);
+    for a in 0..2 {
+        let h = 1e-5;
+        let (mut up, mut dn) = (eta.clone(), eta.clone());
+        up[a] += h;
+        dn[a] -= h;
+        g[a] = (nll(&up) - nll(&dn)) / (2.0 * h);
+        assert!(g[a].is_finite());
+    }
+    let p_obs =
+        crate::stats::likelihood::ekf_rows(&model, &subject, &theta, &eta, &sigma, &[], None).1;
+    let (jac, f, p_plan) =
+        super::eta_jacobian_and_preds(&model, &subject, &theta, Some(&sigma), &eta)
+            .expect("in scope");
+    let prec = |p: &[f64]| {
+        crate::stats::likelihood::conditional_eta_precision(
+            &model, &subject, &theta, &eta, &f, p, &jac, &omega, &sigma, true,
+        )
+        .expect("curvature in scope")
+    };
+    let (want, without) = (prec(&p_obs), prec(&[]));
+    let got = &prop.chol_l * prop.chol_l.transpose();
+    let rel = |a: &DMatrix<f64>, b: &DMatrix<f64>| (a - b).norm() / b.norm();
+    assert!(
+        p_plan.iter().zip(&p_obs).all(|(a, b)| a.is_finite() && b.is_finite()),
+        "non-finite precision"
     );
+    let worst_p =
+        p_plan.iter().zip(&p_obs).fold(0.0f64, |w, (a, b)| w.max((a - b).abs() / b.abs())); // nan-ok: operands asserted finite above; b is a positive precision entry
+    let step = g.dot(&want.clone().cholesky().expect("SPD").solve(&g)).sqrt();
+    eprintln!(
+        "sde IMH: Newton step at the centre {step:.2e}, plan vs ekf_rows {worst_p:.2e}, \
+         precision vs production's {:.2e}, without the rows {:.2e}",
+        rel(&got, &want),
+        rel(&without, &want)
+    );
+    assert!(p_obs.iter().all(|&p| p > 1.0), "the variance rows are live: {p_obs:?}");
+    assert!(step < super::GN_CONVERGED_MAHA, "the centre is not the mode: {step:.2e}");
+    // Measured 0: the same filter on the same values.
+    assert!(worst_p == 0.0, "the plan's rows are not the filter's: {worst_p:.2e}");
+    // Measured 5.1e-2 (a curvature built within `GN_RECURVE_MAHA` of the centre; 1.25e-2
+    // before the filter's mean update, #1285) against
+    // 5.2e-1 without the variance rows. Bound 0.1, 5× under the control.
+    assert!(rel(&got, &want) < 1e-1, "{:.2e}", rel(&got, &want));
+    assert!(rel(&without, &want) > 0.3, "the variance rows do not move H̃");
+}
+
+/// End to end on an SDE population: SAEM's IMH kernel runs (no refresh declines, no subject
+/// on the random walk) and accepts at an independence sampler's rate.
+#[test]
+fn imh_runs_an_sde_fit() {
+    let model = parse_model_string(SDE_IV_MODEL).expect("parse");
+    let pop = population_of(&sde_subject(&model), 6);
+    let r = run_saem(&model, &pop, &model.default_params, &imh_opts(7)).expect("SAEM runs");
+    let used = last_imh();
+    assert_eq!(used.proposals, 12 * 6 * 2, "{used:?}");
+    assert_eq!(used.declines, 0, "{used:?}");
+    let rate = used.accepts as f64 / used.proposals as f64;
+    eprintln!("sde IMH acceptance {rate:.3}");
+    assert!(rate > 0.5, "IMH acceptance {rate:.3}");
+    assert!(r.ofv.is_finite());
+}
+
+/// `mstep_optimizer` reaches the numerical M-step of a SAEM fit: each value runs the solver it
+/// names and no other (`[bobyqa, lbfgs, newton]` solves on this thread), and every fit
+/// finishes with a finite objective.
+#[test]
+fn mstep_optimizer_reaches_the_saem_m_step() {
+    use crate::estimation::saem::MSTEP_ROUTE;
+    use crate::types::MstepOptimizer::{Auto, Bobyqa, Lbfgs, Newton};
+    // `TVV` has no ETA, so the closed-form steps do not own it: a numerical θ/σ M-step runs.
+    let model = parse_model_string(
+        &IV_MODEL
+            .replace("V  = TVV  * exp(ETA_V)", "V  = TVV")
+            .replace("  omega ETA_V  ~ 0.09\n", ""),
+    )
+    .expect("parse");
+    let pop = population_of(&well_conditioned_subject(), 6);
+    let mut ofv = Vec::new();
+    for opt in [Auto, Bobyqa, Lbfgs, Newton] {
+        MSTEP_ROUTE.with(|c| c.set([0; 3]));
+        let o = FitOptions {
+            method: EstimationMethod::Saem,
+            saem_n_exploration: 6,
+            saem_n_convergence: 6,
+            saem_seed: Some(3),
+            run_covariance_step: false,
+            mstep_optimizer: opt,
+            ..Default::default()
+        };
+        let r = run_saem(&model, &pop, &model.default_params, &o).expect("SAEM runs");
+        let used = MSTEP_ROUTE.with(|c| c.get());
+        let want = match opt {
+            Bobyqa => used[0] > 0 && used[1] == 0 && used[2] == 0,
+            Lbfgs => used[0] == 0 && used[1] > 0 && used[2] == 0,
+            // `auto` is `newton` on this in-scope model, and the fit records it.
+            Newton | Auto => used[0] == 0 && used[1] == 0 && used[2] > 0,
+        };
+        assert!(want, "{opt:?}: solves by [bobyqa, lbfgs, newton] = {used:?}");
+        let resolved = if opt == Auto { Newton } else { opt };
+        assert_eq!(r.mstep_optimizer_used.as_deref(), Some(resolved.as_str()), "{opt:?}");
+        ofv.push(r.ofv);
+    }
+    assert!(ofv.iter().all(|v| v.is_finite()), "{ofv:?}");
 }

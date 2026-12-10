@@ -72,11 +72,12 @@
 //! contribution is not small. The contribution is only known after `nll(η_j)` is evaluated,
 //! which is the entire cost. Dimensionality is therefore bounded by [`MAX_AGQ_GRID`]
 //! instead, and a sparse (Smolyak) rule is the real answer for `d = 5..8` (issue #251).
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use crate::sens::ode_provider::adjoint::ModeOut;
 use crate::stats::stacked_layout::{kappa_range, stacked_width};
 use nalgebra::{DMatrix, DVector};
-use rayon::prelude::*;
 use std::f64::consts::PI;
 use std::sync::OnceLock;
 
@@ -89,48 +90,29 @@ use crate::stats::likelihood::{
 use crate::stats::util::log_sum_exp as logsumexp;
 use crate::types::{CompiledModel, HessianAnchor, ModelParameters, Population, Subject};
 
-/// Upper bound on `n_agq`. Beyond ~20 nodes the Golub–Welsch eigenproblem starts to lose
-/// the extreme nodes to round-off, and the marginal accuracy gain is nil for any realistic
-/// NLME integrand.
-pub const MAX_AGQ_NODES: usize = 21;
-
-static GAUSS_HERMITE_RULES: [OnceLock<(Vec<f64>, Vec<f64>, Vec<f64>)>; MAX_AGQ_NODES] =
-    [const { OnceLock::new() }; MAX_AGQ_NODES];
-
-pub(crate) fn cached_gauss_hermite(n: usize) -> (&'static [f64], &'static [f64], &'static [f64]) {
-    assert!((1..=MAX_AGQ_NODES).contains(&n));
-    let (nodes, weights, log_weights) = GAUSS_HERMITE_RULES[n - 1].get_or_init(|| {
-        let (nodes, weights) = gauss_hermite(n);
-        let log_weights = weights.iter().map(|w| w.ln()).collect();
-        (nodes, weights, log_weights)
-    });
-    (nodes, weights, log_weights)
-}
+pub use crate::estimation::gauss_hermite::{
+    analytic_score_supported, analytic_score_supported_model, MAX_AGQ_NODES,
+};
+pub(crate) use crate::estimation::gauss_hermite::{cached_gauss_hermite, gauss_hermite};
 
 fn cached_log_weights_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("FERX_NO_AGQ_LOG_WEIGHT_CACHE")
-            .map(|v| v != "1")
-            .unwrap_or(true)
+        std::env::var("FERX_NO_AGQ_LOG_WEIGHT_CACHE").map(|v| v != "1").unwrap_or(true)
     })
 }
 
 fn laplace_one_point_fast_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("FERX_NO_LAPLACE_ONE_POINT_FAST")
-            .map(|v| v != "1")
-            .unwrap_or(true)
+        std::env::var("FERX_NO_LAPLACE_ONE_POINT_FAST").map(|v| v != "1").unwrap_or(true)
     })
 }
 
 fn laplace_mode_nll_reuse_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("FERX_NO_LAPLACE_MODE_NLL_REUSE")
-            .map(|v| v != "1")
-            .unwrap_or(true)
+        std::env::var("FERX_NO_LAPLACE_MODE_NLL_REUSE").map(|v| v != "1").unwrap_or(true)
     })
 }
 
@@ -149,36 +131,6 @@ pub(crate) type TerminalLaplaceWork = (Option<DMatrix<f64>>, f64);
 /// overflowing — callers compare against [`MAX_AGQ_GRID`] and reject long before that.
 pub fn grid_size(n_nodes: usize, n_eta: usize) -> usize {
     n_nodes.saturating_pow(n_eta as u32)
-}
-
-/// Gauss–Hermite nodes and weights for the *physicists'* weight `e^{−x²}` (so the weights
-/// sum to `√π`), via Golub–Welsch: the nodes are the eigenvalues of the symmetric
-/// tridiagonal Jacobi matrix with zero diagonal and off-diagonal `β_k = √(k/2)`, and the
-/// weights are `√π · v_{0,k}²` from the first component of each unit eigenvector.
-///
-/// Computing them beats a hard-coded table: it is exact at every `n` (no transcription
-/// risk), and `n = 1` falls out as the 1×1 zero matrix → node `0`, weight `√π`, which is
-/// precisely what makes AGQ collapse to Laplace.
-pub(crate) fn gauss_hermite(n: usize) -> (Vec<f64>, Vec<f64>) {
-    debug_assert!(n >= 1, "gauss_hermite needs at least one node");
-    let mut j = DMatrix::<f64>::zeros(n, n);
-    for k in 1..n {
-        let beta = (k as f64 / 2.0).sqrt();
-        j[(k - 1, k)] = beta;
-        j[(k, k - 1)] = beta;
-    }
-    let eig = j.symmetric_eigen();
-    let sqrt_pi = PI.sqrt();
-    let mut pairs: Vec<(f64, f64)> = (0..n)
-        .map(|k| {
-            let v0 = eig.eigenvectors[(0, k)];
-            (eig.eigenvalues[k], sqrt_pi * v0 * v0)
-        })
-        .collect();
-    // Ascending node order: the grid is then deterministic and reproducible run to run,
-    // independent of whatever order the eigensolver happened to converge in.
-    pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("GH nodes are finite"));
-    pairs.into_iter().unzip()
 }
 
 /// The per-subject **integration variable** and its prior.
@@ -236,6 +188,10 @@ pub(crate) struct PopulationEvaluation {
     /// Each subject's packed score, when every subject has one (#2549): the BHHH decrement's
     /// rows at a tolerance stop.
     scores: Option<Vec<Vec<f64>>>,
+    /// Each subject's stacked mode the score was taken at when its pass polished an off-mode
+    /// start (`None` where it was served as handed): the objective was evaluated there too, and
+    /// the caller's EBE store adopts it.
+    polished: Vec<Option<Vec<f64>>>,
     /// How each subject's score was formed, in subject order (for the outer FD-fallback
     /// warning).
     routes: Vec<ScoreRoute>,
@@ -246,11 +202,13 @@ pub(crate) struct PopulationEvaluation {
 pub(crate) enum ScoreRoute {
     /// The adjoint's exact `dFᵢ/dx`.
     Exact,
-    /// The adjoint's held-EBE score (no EBE response):
-    /// `adjoint::subject_adjoint_held_ebe_score`.
-    HeldEbe,
-    /// The reconverged finite-difference score.
-    Reconverged,
+    /// The adjoint's exact `dFᵢ/dx` at the subject's EBE re-solved at the trial point (the
+    /// runtime-declined subject's salvage; the re-solved mode is handed back as polished).
+    ResolvedExact,
+    /// The reconverged finite-difference score. `structural`: no recorder serves the
+    /// subject at any point ([`crate::estimation::outer_optimizer::is_structural_decline`]),
+    /// as against a runtime decline whose re-solved exact route failed too.
+    Reconverged { structural: bool },
 }
 
 impl ScoreRoute {
@@ -258,10 +216,17 @@ impl ScoreRoute {
     fn record(self, log: &crate::estimation::outer_optimizer::OuterFdDeclineLog, i: usize) {
         match self {
             ScoreRoute::Exact => {}
-            ScoreRoute::HeldEbe => log.record(i),
-            ScoreRoute::Reconverged => {
+            ScoreRoute::ResolvedExact => {
                 log.record(i);
-                log.record_structural(i);
+                log.record_exact(i);
+            }
+            ScoreRoute::Reconverged { structural } => {
+                log.record(i);
+                if structural {
+                    log.record_structural(i);
+                } else {
+                    log.record_reconverged(i);
+                }
             }
         }
     }
@@ -295,19 +260,11 @@ impl Stack {
                 (inv, sd)
             }
             _ => {
-                let sd = (0..n_eta)
-                    .map(|i| params.omega.matrix[(i, i)].max(0.0).sqrt())
-                    .collect();
+                let sd = (0..n_eta).map(|i| params.omega.matrix[(i, i)].max(0.0).sqrt()).collect();
                 (params.omega.inv.clone(), sd)
             }
         };
-        Self {
-            n_eta,
-            n_kappa,
-            n_occ,
-            omega_joint_inv,
-            prior_sd,
-        }
+        Self { n_eta, n_kappa, n_occ, omega_joint_inv, prior_sd }
     }
 
     /// Dimension of the integration variable.
@@ -321,9 +278,8 @@ impl Stack {
 
     fn split<'a>(&self, b: &'a [f64]) -> (&'a [f64], Vec<&'a [f64]>) {
         let eta = &b[..self.n_eta];
-        let kappas = (0..self.n_occ)
-            .map(|k| &b[kappa_range(self.n_eta, self.n_kappa, k)])
-            .collect();
+        let kappas =
+            (0..self.n_occ).map(|k| &b[kappa_range(self.n_eta, self.n_kappa, k)]).collect();
         (eta, kappas)
     }
 
@@ -331,20 +287,14 @@ impl Stack {
     /// IOV-aware likelihood when the subject has occasions; both are the model's *real*
     /// likelihood, not a surrogate.
     fn nll_at(
-        &self,
-        model: &CompiledModel,
-        subject: &Subject,
-        params: &ModelParameters,
-        b: &[f64],
-        scratch: &mut pk::EventPkParams,
-        schedule: Option<&pk::event_driven::EventSchedule>,
+        &self, model: &CompiledModel, subject: &Subject, params: &ModelParameters, b: &[f64],
+        scratch: &mut pk::EventPkParams, schedule: Option<&pk::event_driven::EventSchedule>,
     ) -> f64 {
         // Low-call-count sites (FD sweeps, single-node scoring): hoist nothing, just
         // allocate scratch for this one call and dispatch through the shared branch.
         let err_keys = (!self.is_iov()).then(|| model.error_spec.obs_keys(subject));
-        let ruv_mult = (!self.is_iov())
-            .then(|| model.ruv_obs_mult(subject, &params.theta))
-            .flatten();
+        let ruv_mult =
+            (!self.is_iov()).then(|| model.ruv_obs_mult(subject, &params.theta)).flatten();
         self.nll_at_with_recycle(
             model,
             subject,
@@ -368,18 +318,10 @@ impl Stack {
     /// kept in sync.
     #[allow(clippy::too_many_arguments)]
     fn nll_at_with_recycle(
-        &self,
-        model: &CompiledModel,
-        subject: &Subject,
-        params: &ModelParameters,
-        b: &[f64],
-        scratch: &mut pk::EventPkParams,
-        schedule: Option<&pk::event_driven::EventSchedule>,
-        err_keys: Option<&[usize]>,
-        ruv_mult: Option<&[Vec<f64>]>,
-        pred_recycle: &mut Vec<f64>,
-        eta_work: &mut DVector<f64>,
-        prior_work: &mut DVector<f64>,
+        &self, model: &CompiledModel, subject: &Subject, params: &ModelParameters, b: &[f64],
+        scratch: &mut pk::EventPkParams, schedule: Option<&pk::event_driven::EventSchedule>,
+        err_keys: Option<&[usize]>, ruv_mult: Option<&[Vec<f64>]>, pred_recycle: &mut Vec<f64>,
+        eta_work: &mut DVector<f64>, prior_work: &mut DVector<f64>,
     ) -> f64 {
         if !self.is_iov() {
             return individual_nll_into_prepared_with_schedule(
@@ -443,7 +385,8 @@ impl Stack {
     }
 }
 
-/// Central-difference Hessian of the exact conditional NLL w.r.t. the integration variable
+/// Recorder-defect safety net (never a scope route): central-difference Hessian of the exact
+/// conditional NLL w.r.t. the integration variable
 /// `b` at `b_hat` (see [`Stack`] — `b = η`, or `[η, κ₁..κ_K]` under IOV).
 ///
 /// Step `hᵢ = max(ε^¼ · √Ω_joint,ᵢᵢ, 1e-4)`: `ε^¼` is the standard second-difference step (it
@@ -451,21 +394,16 @@ impl Stack {
 /// that is each coordinate's natural unit. The `1e-4` floor keeps a near-zero (or FIXed-small)
 /// prior variance from driving `h` so small that `ε/h²` swamps the curvature.
 fn fd_posterior_hessian(
-    model: &CompiledModel,
-    subject: &Subject,
-    params: &ModelParameters,
-    stack: &Stack,
-    b_hat: &[f64],
-    scratch: &mut pk::EventPkParams,
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, stack: &Stack,
+    b_hat: &[f64], scratch: &mut pk::EventPkParams,
     schedule: Option<&pk::event_driven::EventSchedule>,
 ) -> DMatrix<f64> {
     let d = stack.d();
     let mut nll_at =
         |b: &[f64]| -> f64 { stack.nll_at(model, subject, params, b, scratch, schedule) };
 
-    let steps: Vec<f64> = (0..d)
-        .map(|i| (f64::EPSILON.powf(0.25) * stack.prior_sd[i]).max(1e-4))
-        .collect();
+    let steps: Vec<f64> =
+        (0..d).map(|i| (f64::EPSILON.powf(0.25) * stack.prior_sd[i]).max(1e-4)).collect();
 
     let f0 = nll_at(b_hat);
     let mut h = DMatrix::<f64>::zeros(d, d);
@@ -505,9 +443,11 @@ fn fd_posterior_hessian(
 ///
 /// * [`HessianAnchor::Exact`] → the exact conditional Hessian `∂²nll/∂b²`. This is
 ///   Laplace / adaptive GH quadrature. Taken **analytically** from the unified recording
-///   (`adjoint::exact_inner_hessian`) wherever it serves the subject, and from the
-///   `2d²+1`-evaluation [`fd_posterior_hessian`] sweep only outside it (TTE, categorical),
-///   whose likelihood has no `PkNum` twin.
+///   (`adjoint::exact_inner_hessian`) for every subject of every model. Its declines
+///   (`adjoint::HessianDecline`) are points the objective repels too, so there the anchor is
+///   `None` (the sentinel). Only a point the exact Hessian declines **and the objective
+///   scores** — a plan that failed, a recorder defect — takes the `2d²+1`-evaluation
+///   [`fd_posterior_hessian`] sweep, as the gradient and inner paths take theirs.
 /// * [`HessianAnchor::GaussNewton`] → the Almquist `H̃`, the *same* Hessian FOCEI's own
 ///   objective and gradient use, so `focei` with `n_agq > 1` is a genuine quadrature
 ///   refinement of FOCEI.
@@ -521,30 +461,26 @@ fn fd_posterior_hessian(
 ///
 /// Returns `None` when a Gauss-Newton anchor is out of the provider's scope (the caller then
 /// yields the NLL sentinel, and `api::check_model_options` rejects `focei, n_agq > 1` outside
-/// that scope up front so this does not surprise a fit at runtime). The `Exact` arm always
-/// yields a matrix, falling back to FD.
+/// that scope up front so this does not surprise a fit at runtime), and for the exact anchor
+/// where the Hessian declines at a point the objective itself repels (non-finite or the
+/// sentinel): the consistent repel, with no finite difference of a value that is not there.
 fn anchor_hessian(
-    anchor: HessianAnchor,
-    model: &CompiledModel,
-    subject: &Subject,
-    params: &ModelParameters,
-    stack: &Stack,
-    b_hat: &[f64],
-    scratch: &mut pk::EventPkParams,
+    anchor: HessianAnchor, model: &CompiledModel, subject: &Subject, params: &ModelParameters,
+    stack: &Stack, b_hat: &[f64], scratch: &mut pk::EventPkParams,
     schedule: Option<&pk::event_driven::EventSchedule>,
 ) -> Option<DMatrix<f64>> {
     match anchor {
         HessianAnchor::Exact => {
-            // The exact Hessian from the unified recording (every engine it serves), before
-            // any finite difference.
             if let Some(h) = crate::sens::ode_provider::adjoint::exact_inner_hessian(
                 model, subject, params, b_hat,
             ) {
                 return Some(h);
             }
-            Some(fd_posterior_hessian(
-                model, subject, params, stack, b_hat, scratch, schedule,
-            ))
+            // A decline at a point the value path scores is a plan defect (see above).
+            let at_mode = stack.nll_at(model, subject, params, b_hat, scratch, schedule);
+            is_usable_subject_nll(at_mode).then(|| {
+                fd_posterior_hessian(model, subject, params, stack, b_hat, scratch, schedule)
+            })
         }
         HessianAnchor::GaussNewton => {
             crate::sens::ode_provider::adjoint::exact_htilde(model, subject, params, b_hat)
@@ -561,14 +497,8 @@ fn anchor_hessian(
 /// population rather than once per subject.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn agq_subject_nll(
-    model: &CompiledModel,
-    subject: &Subject,
-    params: &ModelParameters,
-    stack: &Stack,
-    b_hat: &[f64],
-    nodes: &[f64],
-    log_weights: &[f64],
-    anchor: HessianAnchor,
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, stack: &Stack,
+    b_hat: &[f64], nodes: &[f64], log_weights: &[f64], anchor: HessianAnchor,
     schedule: Option<&pk::event_driven::EventSchedule>,
 ) -> f64 {
     agq_subject_evaluate(
@@ -592,9 +522,7 @@ pub(crate) fn agq_subject_nll(
 /// prior-scale fallback. `build_proposal` keeps the jitter for its importance-sampling
 /// callers, whose proposal is a sampling density, not part of the objective.
 pub(crate) fn agq_proposal(
-    h: &DMatrix<f64>,
-    omega_inv: &DMatrix<f64>,
-    d: usize,
+    h: &DMatrix<f64>, omega_inv: &DMatrix<f64>, d: usize,
 ) -> Option<crate::estimation::importance_sampling::Proposal> {
     crate::estimation::importance_sampling::Proposal::from_precision(h, d)
         .or_else(|| build_proposal(h, omega_inv, d))
@@ -610,25 +538,14 @@ pub(crate) fn agq_proposal(
 /// [`cacheable_schedule`] path.
 #[allow(clippy::too_many_arguments)]
 fn agq_subject_evaluate(
-    model: &CompiledModel,
-    subject: &Subject,
-    params: &ModelParameters,
-    stack: &Stack,
-    b_hat: &[f64],
-    nodes: &[f64],
-    log_weights: &[f64],
-    anchor: HessianAnchor,
-    schedule: Option<&pk::event_driven::EventSchedule>,
-    terminal_hessian: Option<&DMatrix<f64>>,
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, stack: &Stack,
+    b_hat: &[f64], nodes: &[f64], log_weights: &[f64], anchor: HessianAnchor,
+    schedule: Option<&pk::event_driven::EventSchedule>, terminal_hessian: Option<&DMatrix<f64>>,
     terminal_mode_nll: Option<f64>,
 ) -> f64 {
     let d = stack.d();
     let mut scratch = pk::EventPkParams::with_capacity_for(subject);
-    let local_schedule = if schedule.is_none() {
-        cacheable_schedule(model, subject)
-    } else {
-        None
-    };
+    let local_schedule = if schedule.is_none() { cacheable_schedule(model, subject) } else { None };
     let schedule = schedule.or(local_schedule.as_ref());
 
     // No random effects: the "integral" is a point mass and AGQ degenerates to the
@@ -642,16 +559,7 @@ fn agq_subject_evaluate(
         .then(|| terminal_hessian.cloned())
         .flatten()
         .or_else(|| {
-            anchor_hessian(
-                anchor,
-                model,
-                subject,
-                params,
-                stack,
-                b_hat,
-                &mut scratch,
-                schedule,
-            )
+            anchor_hessian(anchor, model, subject, params, stack, b_hat, &mut scratch, schedule)
         });
     let Some(h) = h else {
         // Gauss-Newton anchor out of the recorder's scope (guarded up front by
@@ -674,16 +582,10 @@ fn agq_subject_evaluate(
     // normalization term algebraically.
     if nodes.len() == 1 && laplace_one_point_fast_enabled() {
         let reusable_nll = terminal_mode_nll.filter(|_| laplace_mode_nll_reuse_enabled());
-        let mode_nll = reusable_nll.map_or_else(
-            || stack.nll_at(model, subject, params, b_hat, &mut scratch, schedule),
-            |nll| nll,
-        );
+        let mode_nll = reusable_nll
+            .unwrap_or_else(|| stack.nll_at(model, subject, params, b_hat, &mut scratch, schedule));
         let nll = mode_nll + 0.5 * proposal.log_det_inv_scale;
-        return if nll.is_finite() {
-            nll
-        } else {
-            SUBJECT_SENTINEL_NLL
-        };
+        return if nll.is_finite() { nll } else { SUBJECT_SENTINEL_NLL };
     }
 
     let terms = agq_terms(
@@ -711,15 +613,9 @@ fn agq_subject_evaluate(
 /// with `logsumexp`.
 #[allow(clippy::too_many_arguments)]
 fn agq_terms(
-    model: &CompiledModel,
-    subject: &Subject,
-    params: &ModelParameters,
-    stack: &Stack,
-    b_hat: &[f64],
-    nodes: &[f64],
-    log_weights: &[f64],
-    proposal: &crate::estimation::importance_sampling::Proposal,
-    scratch: &mut pk::EventPkParams,
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, stack: &Stack,
+    b_hat: &[f64], nodes: &[f64], log_weights: &[f64],
+    proposal: &crate::estimation::importance_sampling::Proposal, scratch: &mut pk::EventPkParams,
     schedule: Option<&pk::event_driven::EventSchedule>,
 ) -> Vec<f64> {
     let d = stack.d();
@@ -730,9 +626,7 @@ fn agq_terms(
     let mut step = vec![0.0f64; d];
     let mut b = vec![0.0f64; d];
     let err_keys = (!stack.is_iov()).then(|| model.error_spec.obs_keys(subject));
-    let ruv_mult = (!stack.is_iov())
-        .then(|| model.ruv_obs_mult(subject, &params.theta))
-        .flatten();
+    let ruv_mult = (!stack.is_iov()).then(|| model.ruv_obs_mult(subject, &params.theta)).flatten();
     let mut pred_recycle = Vec::new();
     let mut eta_work = DVector::zeros(stack.n_eta);
     let mut prior_work = DVector::zeros(stack.n_eta);
@@ -787,27 +681,13 @@ fn agq_terms(
 /// [`agq_subject_nll`] under a chosen Hessian anchor (`Exact` is Laplace's).
 #[cfg(test)]
 pub(crate) fn agq_subject_objective_anchored(
-    model: &CompiledModel,
-    subject: &Subject,
-    params: &ModelParameters,
-    eta_hat: &[f64],
-    n_agq: usize,
-    anchor: HessianAnchor,
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta_hat: &[f64],
+    n_agq: usize, anchor: HessianAnchor,
 ) -> f64 {
     let stack = Stack::new(model, params, 0);
     let (nodes, weights) = gauss_hermite(n_agq);
     let log_weights: Vec<f64> = weights.iter().map(|w| w.ln()).collect();
-    agq_subject_nll(
-        model,
-        subject,
-        params,
-        &stack,
-        eta_hat,
-        &nodes,
-        &log_weights,
-        anchor,
-        None,
-    )
+    agq_subject_nll(model, subject, params, &stack, eta_hat, &nodes, &log_weights, anchor, None)
 }
 
 /// One subject's term of [`agq_population_nll`] at its joint mode `(η̂, κ̂)`: the same
@@ -816,13 +696,21 @@ pub(crate) fn agq_subject_objective_anchored(
 /// [`agq_population_nll`] term for term. The profile solve scores each subject with it
 /// under `laplace` (#2107).
 pub(crate) fn agq_subject_term(
-    model: &CompiledModel,
-    subject: &Subject,
-    params: &ModelParameters,
-    eta_hat: &[f64],
-    kappas: &[nalgebra::DVector<f64>],
-    n_nodes: usize,
-    anchor: HessianAnchor,
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta_hat: &[f64],
+    kappas: &[nalgebra::DVector<f64>], n_nodes: usize, anchor: HessianAnchor,
+) -> f64 {
+    agq_subject_term_with_work(model, subject, params, eta_hat, kappas, n_nodes, anchor, None, None)
+}
+
+/// [`agq_subject_term`] with the caller's hoisted `schedule` and the inner solve's
+/// `terminal` work (its exact Hessian at the mode, and the mode's NLL), as the population
+/// objective takes them: the same arithmetic on the same mode, minus a second provider pass.
+/// The mixture objective scores each class's subject with it (#3025).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn agq_subject_term_with_work(
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta_hat: &[f64],
+    kappas: &[nalgebra::DVector<f64>], n_nodes: usize, anchor: HessianAnchor,
+    schedule: Option<&pk::event_driven::EventSchedule>, terminal: Option<&TerminalLaplaceWork>,
 ) -> f64 {
     let (nodes, weights, cached_log_weights) = cached_gauss_hermite(n_nodes);
     let uncached_log_weights;
@@ -843,9 +731,9 @@ pub(crate) fn agq_subject_term(
         nodes,
         log_weights,
         anchor,
-        None,
-        None,
-        None,
+        schedule,
+        terminal.and_then(|t| t.0.as_ref()),
+        terminal.map(|t| t.1),
     )
 }
 
@@ -857,12 +745,8 @@ pub(crate) fn agq_subject_term(
 /// folds along thread-count-dependent split boundaries and f64 addition is not associative,
 /// which would make the OFV depend on the thread count (#703).
 pub fn agq_population_nll(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    eta_hats: &[nalgebra::DVector<f64>],
-    kappas: &[Vec<nalgebra::DVector<f64>>],
-    n_nodes: usize,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    eta_hats: &[nalgebra::DVector<f64>], kappas: &[Vec<nalgebra::DVector<f64>>], n_nodes: usize,
     anchor: HessianAnchor,
 ) -> f64 {
     agq_population_nll_impl(
@@ -883,14 +767,9 @@ pub fn agq_population_nll(
 /// on the same `analytic_score_supported` predicate for exactly that reason.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn agq_population_nll_prepared(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    eta_hats: &[nalgebra::DVector<f64>],
-    kappas: &[Vec<nalgebra::DVector<f64>>],
-    n_nodes: usize,
-    anchor: HessianAnchor,
-    schedules: Option<&[Option<pk::event_driven::EventSchedule>]>,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    eta_hats: &[nalgebra::DVector<f64>], kappas: &[Vec<nalgebra::DVector<f64>>], n_nodes: usize,
+    anchor: HessianAnchor, schedules: Option<&[Option<pk::event_driven::EventSchedule>]>,
     terminal_work: Option<&[TerminalLaplaceWork]>,
 ) -> f64 {
     agq_population_nll_impl(
@@ -908,14 +787,9 @@ pub(crate) fn agq_population_nll_prepared(
 
 #[allow(clippy::too_many_arguments)]
 fn agq_population_nll_impl(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    eta_hats: &[nalgebra::DVector<f64>],
-    kappas: &[Vec<nalgebra::DVector<f64>>],
-    n_nodes: usize,
-    anchor: HessianAnchor,
-    schedules: Option<&[Option<pk::event_driven::EventSchedule>]>,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    eta_hats: &[nalgebra::DVector<f64>], kappas: &[Vec<nalgebra::DVector<f64>>], n_nodes: usize,
+    anchor: HessianAnchor, schedules: Option<&[Option<pk::event_driven::EventSchedule>]>,
     terminal_work: Option<&[TerminalLaplaceWork]>,
 ) -> f64 {
     let (nodes, weights, cached_log_weights) = cached_gauss_hermite(n_nodes);
@@ -926,30 +800,26 @@ fn agq_population_nll_impl(
         uncached_log_weights = weights.iter().map(|w| w.ln()).collect::<Vec<_>>();
         &uncached_log_weights
     };
-    let per_subject: Vec<f64> = population
-        .subjects
-        .par_iter()
-        .enumerate()
-        .map(|(i, subject)| {
-            let subj_kappas = kappas.get(i).map(Vec::as_slice).unwrap_or(&[]);
-            let stack = Stack::new(model, params, subj_kappas.len());
-            let b_hat = stack_mode(eta_hats[i].as_slice(), subj_kappas);
-            let schedule = schedules.and_then(|s| s[i].as_ref());
-            agq_subject_evaluate(
-                model,
-                subject,
-                params,
-                &stack,
-                &b_hat,
-                nodes,
-                log_weights,
-                anchor,
-                schedule,
-                terminal_work.and_then(|all| all[i].0.as_ref()),
-                terminal_work.map(|all| all[i].1),
-            )
-        })
-        .collect();
+    let per_subject: Vec<f64> = crate::par::map(population.subjects.len(), |i| {
+        let subject = &population.subjects[i];
+        let subj_kappas = kappas.get(i).map(Vec::as_slice).unwrap_or(&[]);
+        let stack = Stack::new(model, params, subj_kappas.len());
+        let b_hat = stack_mode(eta_hats[i].as_slice(), subj_kappas);
+        let schedule = schedules.and_then(|s| s[i].as_ref());
+        agq_subject_evaluate(
+            model,
+            subject,
+            params,
+            &stack,
+            &b_hat,
+            nodes,
+            log_weights,
+            anchor,
+            schedule,
+            terminal_work.and_then(|all| all[i].0.as_ref()),
+            terminal_work.map(|all| all[i].1),
+        )
+    });
     per_subject.iter().sum()
 }
 
@@ -958,18 +828,12 @@ fn agq_population_nll_impl(
 /// only the small per-subject objective and packed score survive for ordered reduction.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn agq_population_evaluate(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    template: &ModelParameters,
-    x: &[f64],
-    eta_hats: &[nalgebra::DVector<f64>],
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    template: &ModelParameters, x: &[f64], eta_hats: &[nalgebra::DVector<f64>],
     kappas: &[Vec<nalgebra::DVector<f64>>],
-    bounds: &crate::estimation::parameterization::PackedBounds,
-    options: &crate::types::FitOptions,
-    n_nodes: usize,
-    anchor: HessianAnchor,
-    want_eta_dx: bool,
+    bounds: &crate::estimation::parameterization::PackedBounds, options: &crate::types::FitOptions,
+    n_nodes: usize, anchor: HessianAnchor, want_eta_dx: bool,
+    declines: Option<&crate::estimation::outer_optimizer::OuterFdDeclineLog>,
 ) -> PopulationEvaluation {
     agq_population_evaluate_impl(
         model,
@@ -986,6 +850,7 @@ pub(crate) fn agq_population_evaluate(
         None,
         None,
         want_eta_dx,
+        declines,
     )
 }
 
@@ -994,20 +859,13 @@ pub(crate) fn agq_population_evaluate(
 /// [`agq_population_nll_prepared`]. Used only by the FOCEI/Laplace/AGQ outer hot loop.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn agq_population_evaluate_with_schedules(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    template: &ModelParameters,
-    x: &[f64],
-    eta_hats: &[nalgebra::DVector<f64>],
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    template: &ModelParameters, x: &[f64], eta_hats: &[nalgebra::DVector<f64>],
     kappas: &[Vec<nalgebra::DVector<f64>>],
-    bounds: &crate::estimation::parameterization::PackedBounds,
-    options: &crate::types::FitOptions,
-    n_nodes: usize,
-    anchor: HessianAnchor,
-    schedules: &[Option<pk::event_driven::EventSchedule>],
-    terminal_work: &[TerminalLaplaceWork],
-    want_eta_dx: bool,
+    bounds: &crate::estimation::parameterization::PackedBounds, options: &crate::types::FitOptions,
+    n_nodes: usize, anchor: HessianAnchor, schedules: &[Option<pk::event_driven::EventSchedule>],
+    terminal_work: &[TerminalLaplaceWork], want_eta_dx: bool,
+    declines: Option<&crate::estimation::outer_optimizer::OuterFdDeclineLog>,
 ) -> PopulationEvaluation {
     agq_population_evaluate_impl(
         model,
@@ -1024,6 +882,7 @@ pub(crate) fn agq_population_evaluate_with_schedules(
         Some(schedules),
         Some(terminal_work),
         want_eta_dx,
+        declines,
     )
 }
 
@@ -1044,48 +903,49 @@ fn agq_population_evaluate_impl(
     terminal_work: Option<&[TerminalLaplaceWork]>,
     // Whether each subject's mode response `dη̂ᵢ/dx` is formed with its score (#2549).
     want_eta_dx: bool,
+    // The fit's decline log: a declined subject's structural probe is asked once per fit.
+    declines: Option<&crate::estimation::outer_optimizer::OuterFdDeclineLog>,
 ) -> PopulationEvaluation {
     let (nodes, weights) = gauss_hermite(n_nodes);
     let log_weights: Vec<f64> = weights.iter().map(|w| w.ln()).collect();
-    let context = SubjectScoreContext::new(model, template, x, options, bounds, false);
+    let context = SubjectScoreContext::new(model, template, x, options, bounds, false)
+        .with_declines(declines);
 
     let exact_anchor = matches!(anchor, HessianAnchor::Exact);
-    let per_subject: Vec<(f64, Option<(Vec<f64>, ScoreRoute)>, ModeOut)> = population
-        .subjects
-        .par_iter()
-        .enumerate()
-        .map(|(i, subject)| {
+    let per_subject: Vec<(f64, Option<(Vec<f64>, ScoreRoute)>, ModeOut)> =
+        crate::par::map(population.subjects.len(), |i| {
+            let subject = &population.subjects[i];
             let subj_kappas = kappas.get(i).map(Vec::as_slice).unwrap_or(&[]);
             let stack = Stack::new(model, params, subj_kappas.len());
             let b_hat = stack_mode(eta_hats[i].as_slice(), subj_kappas);
             let cached_schedule = schedules.and_then(|s| s[i].as_ref());
-            let local_schedule = if cached_schedule.is_none() {
-                cacheable_schedule(model, subject)
-            } else {
-                None
-            };
+            let local_schedule =
+                if cached_schedule.is_none() { cacheable_schedule(model, subject) } else { None };
             let schedule = cached_schedule.or(local_schedule.as_ref());
             // The score first: under the exact anchor its pass forms the exact inner Hessian
             // at the mode, which the objective's anchor then takes instead of recomputing it
             // (#2549) — the same kernel on the same mode.
-            let mut mode = ModeOut {
-                want_dx: want_eta_dx,
-                want_hessian: exact_anchor,
-                ..ModeOut::default()
-            };
+            let mut mode =
+                ModeOut { want_dx: want_eta_dx, want_hessian: exact_anchor, ..ModeOut::default() };
             let score = context.score_routed_with_mode(
+                Some(i),
                 subject,
                 eta_hats[i].as_slice(),
                 subj_kappas,
                 true,
                 &mut mode,
             );
+            // A pass that polished the start to the mode took its score, and formed its exact
+            // Hessian, there: the objective is evaluated at that same mode, so the value and
+            // the gradient are of one function.
+            let b_eval =
+                mode.eta_polished.as_deref().filter(|p| p.len() == b_hat.len()).unwrap_or(&b_hat);
             let nll = agq_subject_evaluate(
                 model,
                 subject,
                 params,
                 &stack,
-                &b_hat,
+                b_eval,
                 &nodes,
                 &log_weights,
                 anchor,
@@ -1094,8 +954,7 @@ fn agq_population_evaluate_impl(
                 terminal_work.map(|all| all[i].1),
             );
             (nll, score, mode)
-        })
-        .collect();
+        });
     let nll = per_subject.iter().map(|(nll, _, _)| nll).sum();
     let gradient = per_subject.iter().try_fold(
         vec![0.0; x.len()],
@@ -1108,20 +967,18 @@ fn agq_population_evaluate_impl(
     );
     let routes = per_subject
         .iter()
-        .map(|(_, s, _)| s.as_ref().map_or(ScoreRoute::Reconverged, |s| s.1))
+        .map(|(_, s, _)| s.as_ref().map_or(ScoreRoute::Reconverged { structural: true }, |s| s.1))
         .collect();
-    let scores: Option<Vec<Vec<f64>>> = per_subject
-        .iter()
-        .map(|(_, s, _)| s.as_ref().map(|(g, _)| g.clone()))
-        .collect();
-    let (eta_dx, mode_hessians): (Vec<_>, Vec<_>) = per_subject
-        .into_iter()
-        .map(|(_, _, m)| (m.eta_dx, m.hessian))
-        .unzip();
+    let scores: Option<Vec<Vec<f64>>> =
+        per_subject.iter().map(|(_, s, _)| s.as_ref().map(|(g, _)| g.clone())).collect();
+    let polished = per_subject.iter().map(|(_, _, m)| m.eta_polished.clone()).collect();
+    let (eta_dx, mode_hessians): (Vec<_>, Vec<_>) =
+        per_subject.into_iter().map(|(_, _, m)| (m.eta_dx, m.hessian)).unzip();
     PopulationEvaluation {
         nll,
         gradient,
         routes,
+        polished,
         eta_dx: want_eta_dx.then_some(eta_dx),
         mode_hessians: (want_eta_dx && exact_anchor).then_some(mode_hessians),
         scores,
@@ -1149,21 +1006,6 @@ fn stack_mode(eta_hat: &[f64], kappas: &[nalgebra::DVector<f64>]) -> Vec<f64> {
 // rebuild and no inner re-solve. A subject outside the adjoint's scope takes the
 // reconverged per-subject finite difference (`SubjectScoreContext::finite_difference_score`).
 
-/// Alias kept for `build_info::gradient_method_outer`, which reports scope by model.
-/// Identical to [`analytic_score_supported`] — the predicate is purely model-level.
-pub fn analytic_score_supported_model(model: &CompiledModel) -> bool {
-    analytic_score_supported(model)
-}
-
-/// Whether the AGQ/Laplace analytic score applies to `model`: **the same predicate
-/// FOCE/FOCEI gate on** ([`analytic_outer_gradient_available`](crate::sens::provider::analytic_outer_gradient_available)),
-/// with no separate copy, so widening the adjoint's scope extends FOCE, FOCEI, AGQ and Laplace
-/// together (#251). Model-level only: a subject the adjoint declines at run time takes the
-/// per-subject finite-difference score.
-pub fn analytic_score_supported(model: &CompiledModel) -> bool {
-    crate::sens::provider::analytic_outer_gradient_available(model)
-}
-
 /// Whether AGQ/Laplace supplies its own outer gradient for `model` — always: each
 /// subject's score is the adjoint's exact `dFᵢ/dx` where it serves the subject (every block,
 /// `block_sigma`'s ρ included) and the per-subject finite-difference score
@@ -1184,20 +1026,13 @@ pub fn analytic_gradient_available(model: &CompiledModel) -> bool {
 ///
 /// `out` is the population accumulator; this adds `∂F_i/∂x` into it.
 fn agq_subject_packed_gradient(
-    model: &CompiledModel,
-    subject: &Subject,
-    pt: &crate::sens::ode_provider::adjoint::PackedPoint<'_>,
-    b_hat: &[f64],
-    n_agq: usize,
-    anchor: HessianAnchor,
-    out: &mut [f64],
+    model: &CompiledModel, subject: &Subject,
+    pt: &crate::sens::ode_provider::adjoint::PackedPoint<'_>, b_hat: &[f64], n_agq: usize,
+    anchor: HessianAnchor, out: &mut [f64],
 ) -> Option<()> {
     // AGQ (either anchor, any node count) by the adjoint (`sens::ode_provider::adjoint`).
     use crate::sens::ode_provider::adjoint::{subject_adjoint_gradient_at, Objective};
-    let objective = Objective::Agq {
-        n_agq,
-        exact: matches!(anchor, HessianAnchor::Exact),
-    };
+    let objective = Objective::Agq { n_agq, exact: matches!(anchor, HessianAnchor::Exact) };
     let g = subject_adjoint_gradient_at(model, subject, pt, b_hat, objective)?;
     if g.len() != out.len() || !g.iter().all(|v| v.is_finite()) {
         return None;
@@ -1228,16 +1063,20 @@ pub(crate) struct SubjectScoreContext<'a> {
     /// `x` unpacked once for every subject this context scores (`None` when `x` is not
     /// `template`'s packed length, which the adjoint declines).
     point: Option<crate::sens::ode_provider::adjoint::PackedPoint<'a>>,
+    /// The fit's decline log, which remembers a subject whose structural probe answered "no"
+    /// ([`crate::estimation::outer_optimizer::OuterFdDeclineLog::is_structural`]) so a declined
+    /// subject pays the recording once per fit, not once per evaluation.
+    declines: Option<&'a crate::estimation::outer_optimizer::OuterFdDeclineLog>,
+    /// Test hook: how many structural probes (recordings) this context ran.
+    #[cfg(test)]
+    pub(crate) probes: std::sync::atomic::AtomicUsize,
 }
 
 impl<'a> SubjectScoreContext<'a> {
     pub(crate) fn new(
-        model: &'a CompiledModel,
-        template: &'a ModelParameters,
-        x: &'a [f64],
+        model: &'a CompiledModel, template: &'a ModelParameters, x: &'a [f64],
         options: &'a crate::types::FitOptions,
-        bounds: &'a crate::estimation::parameterization::PackedBounds,
-        force_fd: bool,
+        bounds: &'a crate::estimation::parameterization::PackedBounds, force_fd: bool,
     ) -> Self {
         let (nodes, weights, _) =
             cached_gauss_hermite(options.agq_nodes().expect("quadrature stage"));
@@ -1253,64 +1092,66 @@ impl<'a> SubjectScoreContext<'a> {
             force_fd: force_fd || !analytic_gradient_available(model),
             fd_inner_tol: crate::estimation::inner_optimizer::stencil_inner_tol(options.inner_tol),
             point: crate::sens::ode_provider::adjoint::PackedPoint::new(template, x),
+            declines: None,
+            #[cfg(test)]
+            probes: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// This context asking `log` before it probes whether a decline is structural.
+    pub(crate) fn with_declines(
+        self, log: Option<&'a crate::estimation::outer_optimizer::OuterFdDeclineLog>,
+    ) -> Self {
+        Self { declines: log, ..self }
     }
 
     /// This context with its finite-difference score re-solving at `tol`.
     pub(crate) fn with_fd_inner_tol(self, tol: f64) -> Self {
-        Self {
-            fd_inner_tol: tol,
-            ..self
-        }
+        Self { fd_inner_tol: tol, ..self }
     }
 
     /// Negative-log-likelihood score: the exact `dFᵢ/dx`, else the reconverged
-    /// finite-difference score. The covariance step's form, which never takes a held-EBE
-    /// score into `S`.
+    /// finite-difference score. The covariance step's form, which re-solves per probe rather
+    /// than take the re-solved-EBE score into `S`.
     pub(crate) fn score(
-        &self,
-        subject: &Subject,
-        eta: &[f64],
-        kappas: &[nalgebra::DVector<f64>],
+        &self, subject: &Subject, eta: &[f64], kappas: &[nalgebra::DVector<f64>],
     ) -> Option<Vec<f64>> {
-        self.score_routed(subject, eta, kappas, false)
-            .map(|(g, _)| g)
+        self.score_routed(subject, eta, kappas, false).map(|(g, _)| g)
     }
 
-    /// [`Self::score`], and with `held_ok` the optimizer's salvage between the two: a
-    /// subject whose mode identity the adjoint declines takes the held-EBE score
-    /// ([`ScoreRoute::HeldEbe`]) rather than `2·n_x` EBE re-solves — what FOCE/FOCEI do with
-    /// the same subject. Not under IOV, whose FOCEI salvage is the reconverged one.
+    /// [`Self::score`], and with `resolve_ok` the optimizer's salvage between the two: a
+    /// subject the adjoint declines at the held mode is scored exactly at its EBE re-solved
+    /// at the trial point ([`ScoreRoute::ResolvedExact`]), one inner solve and one adjoint
+    /// pass rather than `2·n_x` re-solves; the covariance step's form re-solves per probe.
     pub(crate) fn score_routed(
-        &self,
-        subject: &Subject,
-        eta: &[f64],
-        kappas: &[nalgebra::DVector<f64>],
-        held_ok: bool,
+        &self, subject: &Subject, eta: &[f64], kappas: &[nalgebra::DVector<f64>], resolve_ok: bool,
     ) -> Option<(Vec<f64>, ScoreRoute)> {
-        self.score_routed_with_mode(subject, eta, kappas, held_ok, &mut ModeOut::default())
+        self.score_routed_with_mode(None, subject, eta, kappas, resolve_ok, &mut ModeOut::default())
     }
 
     /// [`Self::score_routed`], with what `mode` asks for about the subject's mode
     /// ([`ModeOut`]: its response, its exact inner Hessian) formed by the same adjoint pass.
-    /// Exact route only; on any other `mode` comes back empty (#2549).
+    /// Exact route only; on any other `mode` comes back empty (#2549). `index` is the subject's
+    /// place in the fit, which keys the decline log's kept answer.
+    ///
+    /// Whether a decline is structural is asked (a recording) only where the answer is used: the
+    /// optimizer's salvage (`resolve_ok`) routes on it, and the label it puts on a reconverged
+    /// score is what the fit's warning reports. Without `resolve_ok` (the covariance step, the
+    /// predicted-gain scores) the label is discarded and reads `structural: false`.
     pub(crate) fn score_routed_with_mode(
-        &self,
-        subject: &Subject,
-        eta: &[f64],
-        kappas: &[nalgebra::DVector<f64>],
-        held_ok: bool,
-        mode: &mut ModeOut,
+        &self, index: Option<usize>, subject: &Subject, eta: &[f64],
+        kappas: &[nalgebra::DVector<f64>], resolve_ok: bool, mode: &mut ModeOut,
     ) -> Option<(Vec<f64>, ScoreRoute)> {
         mode.clear();
         if crate::cancel::is_cancelled(&self.options.cancel) {
             return None;
         }
         let joint_warm = stack_mode(eta, kappas);
+        let mut structural = true;
         if !self.force_fd {
             // The adjoint (any node count, either anchor): the exact `dFᵢ/dx`.
             use crate::sens::ode_provider::adjoint::{
-                subject_adjoint_gradient_and_mode_at, subject_adjoint_held_ebe_score_at, Objective,
+                subject_adjoint_gradient_and_mode_at, Objective,
             };
             let objective = Objective::Agq {
                 n_agq: self.nodes.len(),
@@ -1329,32 +1170,97 @@ impl<'a> SubjectScoreContext<'a> {
                 Some(g)
             };
             if let Some(pt) = &self.point {
-                let b = &joint_warm[..];
                 let exact = subject_adjoint_gradient_and_mode_at(
-                    self.model, subject, pt, b, objective, mode,
+                    self.model,
+                    subject,
+                    pt,
+                    &joint_warm,
+                    objective,
+                    mode,
                 );
                 if let Some(g) = accept(exact) {
                     return Some((g, ScoreRoute::Exact));
                 }
                 mode.clear();
-                if held_ok && self.model.n_kappa == 0 {
-                    let held =
-                        subject_adjoint_held_ebe_score_at(self.model, subject, pt, b, objective);
-                    if let Some(g) = accept(held) {
-                        return Some((g, ScoreRoute::HeldEbe));
+                structural = resolve_ok && {
+                    let probe = || {
+                        #[cfg(test)]
+                        self.probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        crate::estimation::outer_optimizer::is_structural_decline(
+                            self.model,
+                            subject,
+                            self.template,
+                            &joint_warm,
+                        )
+                    };
+                    match (self.declines, index) {
+                        (Some(log), Some(i)) => log.is_structural(i, probe),
+                        _ => probe(),
                     }
+                };
+                if resolve_ok && !structural {
+                    // The EBE re-solved at the trial point is stationary, so the mode
+                    // identity the held `η̂` lacked holds there: the exact score, with the
+                    // EBE response. The mode is handed back as polished, so the objective
+                    // is evaluated at the `η̂` the gradient differentiated at.
+                    if let Some((g, b)) = self.exact_at_resolved_ebe(subject, pt, &joint_warm, mode)
+                    {
+                        if let Some(g) = accept(Some(g)) {
+                            mode.eta_polished.get_or_insert(b);
+                            return Some((g, ScoreRoute::ResolvedExact));
+                        }
+                    }
+                    mode.clear();
                 }
             }
         }
-        self.finite_difference_score(subject, &joint_warm)
-            .map(|g| (g, ScoreRoute::Reconverged))
+        self.finite_difference_score(subject, &joint_warm, false)
+            .map(|g| (g, ScoreRoute::Reconverged { structural }))
     }
 
-    fn reconverged_nll(&self, subject: &Subject, xv: &[f64], joint_warm: &[f64]) -> Option<f64> {
+    /// The exact score at the subject's EBE re-solved at `self.x` (warm from `warm`, the
+    /// stacked `[η̂, κ̂…]`) at the FD stencil's tight tolerance, with the stacked mode it was
+    /// taken at. `None` when the re-solve is unresolved or the adjoint declines there too.
+    fn exact_at_resolved_ebe(
+        &self, subject: &Subject, pt: &crate::sens::ode_provider::adjoint::PackedPoint<'_>,
+        warm: &[f64], mode: &mut ModeOut,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
         use crate::estimation::parameterization::{compute_mu_k, unpack_params};
-        if crate::cancel::is_cancelled(&self.options.cancel) {
+        let p = unpack_params(self.x, self.template);
+        let mu = compute_mu_k(self.model, &p.theta, self.options.mu_referencing);
+        let ebe = crate::estimation::inner_optimizer::find_ebe_for_stage(
+            self.model,
+            subject,
+            &p,
+            self.options.inner_maxiter,
+            crate::estimation::fd_resolution::tight_tol(self.options.inner_tol),
+            Some(warm),
+            Some(&mu),
+            0,
+            self.options,
+        );
+        if !crate::estimation::fd_resolution::ebe_resolved(&ebe) {
             return None;
         }
+        let b = stack_mode(ebe.eta.as_slice(), &ebe.kappas);
+        let objective = crate::sens::ode_provider::adjoint::Objective::Agq {
+            n_agq: self.nodes.len(),
+            exact: matches!(self.options.hessian_anchor(), HessianAnchor::Exact),
+        };
+        let g = crate::sens::ode_provider::adjoint::subject_adjoint_gradient_and_mode_at(
+            self.model, subject, pt, &b, objective, mode,
+        )?;
+        Some((g, b))
+    }
+
+    /// Subject `subject`'s AGQ objective at `xv` with its mode re-solved at the score's inner
+    /// tolerance or, `tight`, at its #2406 twin's τ/100, which also rejects a solve that fell to
+    /// Nelder–Mead.
+    fn reconverged_nll(
+        &self, subject: &Subject, xv: &[f64], joint_warm: &[f64], tight: bool,
+    ) -> Option<f64> {
+        use crate::estimation::fd_resolution::{ebe_resolved, tight_tol};
+        use crate::estimation::parameterization::{compute_mu_k, unpack_params};
         let p = unpack_params(xv, self.template);
         let mu = compute_mu_k(self.model, &p.theta, self.options.mu_referencing);
         let ebe = crate::estimation::inner_optimizer::find_ebe(
@@ -1362,13 +1268,14 @@ impl<'a> SubjectScoreContext<'a> {
             subject,
             &p,
             self.options.inner_maxiter,
-            self.fd_inner_tol,
+            if tight { tight_tol(self.fd_inner_tol) } else { self.fd_inner_tol },
             Some(joint_warm),
             Some(&mu),
             self.options.inner_restarts,
         );
         if ebe.hard_reject
             || !ebe.converged
+            || (tight && !ebe_resolved(&ebe))
             || !ebe.nll.is_finite()
             || ebe.nll >= SUBJECT_SENTINEL_NLL
         {
@@ -1390,35 +1297,63 @@ impl<'a> SubjectScoreContext<'a> {
         is_usable_subject_nll(nll).then_some(nll)
     }
 
-    fn finite_difference_score(&self, subject: &Subject, joint_warm: &[f64]) -> Option<Vec<f64>> {
-        self.reconverged_nll(subject, self.x, joint_warm)?;
-        let mut g = vec![0.0; self.x.len()];
-        for k in 0..self.x.len() {
-            if self.fixed[k] {
-                continue;
-            }
-            let floor = crate::estimation::parameterization::fd_step_floor(
-                self.template,
-                &self.model.default_params,
-                k,
-            );
-            let h = crate::estimation::parameterization::fd_step(1e-4, self.x[k], floor);
-            let mut xp = self.x.to_vec();
-            let mut xm = self.x.to_vec();
-            xp[k] = (self.x[k] + h).min(self.bounds.upper[k]);
-            xm[k] = (self.x[k] - h).max(self.bounds.lower[k]);
-            let width = xp[k] - xm[k];
-            if width.abs() < 1e-16 {
-                continue;
-            }
-            let fp = self.reconverged_nll(subject, &xp, joint_warm)?;
-            let fm = self.reconverged_nll(subject, &xm, joint_warm)?;
-            g[k] = (fp - fm) / width;
-            if !g[k].is_finite() {
-                return None;
-            }
+    /// The reconverged finite-difference score from the stacked mode `joint_warm`: a mixture
+    /// class's per-term salvage (#3025).
+    pub(crate) fn reconverged_score(
+        &self, subject: &Subject, joint_warm: &[f64],
+    ) -> Option<Vec<f64>> {
+        self.finite_difference_score(subject, joint_warm, true)
+    }
+
+    /// The reconverged central difference of the subject's AGQ objective, through the outer
+    /// gradient's [`central_diff_until_cancel`](crate::estimation::outer_optimizer::central_diff_until_cancel),
+    /// so a `|θ₀|`-floored step passes the #2406 resolution gate (#2678). `None` when the
+    /// objective at `x` is not usable. With `salvage`, a probe that fails takes the helper's
+    /// one-sided difference against the centre (both failing leaves that coordinate 0).
+    /// Without it, a probe that fails at a coordinate's first step declines the score, as
+    /// before #2678; one that fails only at a floor the gate grew to keeps what the smaller
+    /// floors resolved, the gate's own policy. A coordinate the helper zeroed for a
+    /// non-finite difference declines it too, as before #2992 (#3097); `salvage` keeps the 0.
+    ///
+    /// Cancel (#2776, #3136): the wrapper skips every probe once `options.cancel` is set, so
+    /// the centre solve — which it does not see — is polled here, and a non-`salvage` score
+    /// declines a cancelled stencil: a skipped probe never reaches `eval`, so `missing` cannot
+    /// record it. The flag is monotonic, so the poll after the stencil sees every cut.
+    fn finite_difference_score(
+        &self, subject: &Subject, joint_warm: &[f64], salvage: bool,
+    ) -> Option<Vec<f64>> {
+        use crate::estimation::parameterization::{fd_step, fd_step_floors};
+        if crate::cancel::is_cancelled(&self.options.cancel) {
+            return None;
         }
-        Some(g)
+        self.reconverged_nll(subject, self.x, joint_warm, false)?;
+        let floor = fd_step_floors(self.template, self.model);
+        let first_step = |xv: &[f64]| {
+            (0..xv.len()).find(|&k| xv[k] != self.x[k]).is_none_or(|k| {
+                (xv[k] - self.x[k]).abs() <= fd_step(1e-4, self.x[k], floor[k]) * (1.0 + 1e-12)
+            })
+        };
+        let missing = std::cell::Cell::new(false);
+        let tight = |xv: &[f64]| self.reconverged_nll(subject, xv, joint_warm, true);
+        let g = crate::estimation::outer_optimizer::central_diff_until_cancel(
+            self.x,
+            &self.fixed,
+            &floor,
+            self.bounds,
+            &self.options.cancel,
+            |xv| {
+                let v = self.reconverged_nll(subject, xv, joint_warm, false);
+                missing.set(missing.get() || (v.is_none() && first_step(xv)));
+                v.unwrap_or(f64::NAN)
+            },
+            tight,
+        );
+        // Lazy: the salvage reads no decline, so it polls no cancel here (#3137 review r1).
+        let keep = salvage
+            || !(missing.get()
+                || !g.nonfinite.is_empty()
+                || crate::cancel::is_cancelled(&self.options.cancel));
+        keep.then_some(g.grad)
     }
 }
 
@@ -1452,37 +1387,34 @@ pub(crate) fn population_gradient_mixed(
                 slot.hessians = evaluation.mode_hessians;
             }
             slot.scores = evaluation.scores;
+            slot.polished = evaluation.polished;
         }
         return evaluation.gradient;
     }
     let want_eta_dx = eta_dx.as_ref().is_some_and(|s| s.want_dx);
     let want_hessian = want_eta_dx && matches!(options.hessian_anchor(), HessianAnchor::Exact);
-    let context = SubjectScoreContext::new(model, template, x, options, bounds, force_fd);
-    let scores: Vec<_> = population
-        .subjects
-        .par_iter()
-        .enumerate()
-        .map(|(i, subject)| {
-            let mut mode = ModeOut {
-                want_dx: want_eta_dx,
-                want_hessian,
-                ..ModeOut::default()
-            };
-            let score = context.score_routed_with_mode(
-                subject,
-                eta_hats[i].as_slice(),
-                kappas.get(i).map(Vec::as_slice).unwrap_or(&[]),
-                true,
-                &mut mode,
-            );
-            (score, mode)
-        })
-        .collect();
+    let context = SubjectScoreContext::new(model, template, x, options, bounds, force_fd)
+        .with_declines(declines);
+    let scores: Vec<_> = crate::par::map(population.subjects.len(), |i| {
+        let subject = &population.subjects[i];
+        let mut mode = ModeOut { want_dx: want_eta_dx, want_hessian, ..ModeOut::default() };
+        let score = context.score_routed_with_mode(
+            Some(i),
+            subject,
+            eta_hats[i].as_slice(),
+            kappas.get(i).map(Vec::as_slice).unwrap_or(&[]),
+            true,
+            &mut mode,
+        );
+        (score, mode)
+    });
     let mut result = vec![0.0; x.len()];
     let mut per = Vec::with_capacity(scores.len());
     let mut hessians = Vec::with_capacity(scores.len());
     let mut rows = Vec::with_capacity(scores.len());
+    let mut polished = Vec::with_capacity(scores.len());
     for (i, (score, mode)) in scores.into_iter().enumerate() {
+        polished.push(mode.eta_polished);
         per.push(mode.eta_dx);
         hessians.push(mode.hessian);
         let (score, route) = score?;
@@ -1500,6 +1432,7 @@ pub(crate) fn population_gradient_mixed(
             slot.hessians = want_hessian.then_some(hessians);
         }
         slot.scores = Some(rows);
+        slot.polished = polished;
     }
     result.iter().all(|v| v.is_finite()).then_some(result)
 }
@@ -1508,9 +1441,7 @@ pub(crate) fn population_gradient_mixed(
 /// reach (declined, a held or finite-difference score, a singular inner Hessian) is
 /// predicted not to move, as under FOCE(I).
 fn assemble_eta_dx(
-    per: Vec<Option<Vec<nalgebra::DVector<f64>>>>,
-    eta_hats: &[nalgebra::DVector<f64>],
-    np: usize,
+    per: Vec<Option<Vec<nalgebra::DVector<f64>>>>, eta_hats: &[nalgebra::DVector<f64>], np: usize,
 ) -> Vec<Vec<nalgebra::DVector<f64>>> {
     per.into_iter()
         .zip(eta_hats)
@@ -1529,32 +1460,22 @@ fn assemble_eta_dx(
 /// order** so the result cannot depend on the thread count (#703), exactly as
 /// [`agq_population_nll`] does for the objective.
 pub fn agq_population_gradient(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    template: &ModelParameters,
-    x: &[f64],
-    eta_hats: &[nalgebra::DVector<f64>],
-    kappas: &[Vec<nalgebra::DVector<f64>>],
-    n_nodes: usize,
-    anchor: HessianAnchor,
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    template: &ModelParameters, x: &[f64], eta_hats: &[nalgebra::DVector<f64>],
+    kappas: &[Vec<nalgebra::DVector<f64>>], n_nodes: usize, anchor: HessianAnchor,
 ) -> Option<Vec<f64>> {
     let n_packed = x.len();
     let _ = params;
     // One unpack for the population: every subject is at the same packed point.
     let pt = crate::sens::ode_provider::adjoint::PackedPoint::new(template, x)?;
-    let per_subject: Vec<Option<Vec<f64>>> = population
-        .subjects
-        .par_iter()
-        .enumerate()
-        .map(|(i, subject)| {
-            let subj_kappas = kappas.get(i).map(Vec::as_slice).unwrap_or(&[]);
-            let b_hat = stack_mode(eta_hats[i].as_slice(), subj_kappas);
-            let mut g = vec![0.0f64; n_packed];
-            agq_subject_packed_gradient(model, subject, &pt, &b_hat, n_nodes, anchor, &mut g)
-                .map(|()| g)
-        })
-        .collect();
+    let per_subject: Vec<Option<Vec<f64>>> = crate::par::map(population.subjects.len(), |i| {
+        let subject = &population.subjects[i];
+        let subj_kappas = kappas.get(i).map(Vec::as_slice).unwrap_or(&[]);
+        let b_hat = stack_mode(eta_hats[i].as_slice(), subj_kappas);
+        let mut g = vec![0.0f64; n_packed];
+        agq_subject_packed_gradient(model, subject, &pt, &b_hat, n_nodes, anchor, &mut g)
+            .map(|()| g)
+    });
 
     let mut out = vec![0.0f64; n_packed];
     for g in per_subject {
@@ -1573,6 +1494,44 @@ pub fn agq_population_gradient(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3009 review 2: a runtime-declined subject served at its re-solved EBE records as
+    /// exact; a reconverged route records "structural" only when no recorder serves the
+    /// subject, and a runtime decline whose exact route failed as plain reconverged. Each
+    /// kind and its negatives in one test, so forcing a route onto another's record reddens it.
+    #[test]
+    fn score_routes_are_recorded_as_their_own_kind() {
+        use crate::estimation::outer_optimizer::{outer_fd_fallback_warning, OuterFdDeclineLog};
+        let mut pop = crate::io::datareader::read_nonmem_csv(
+            std::path::Path::new("data/warfarin.csv"),
+            None,
+            None,
+        )
+        .expect("data");
+        pop.subjects.truncate(1);
+        let record = |route: ScoreRoute| {
+            let log = OuterFdDeclineLog::new(1);
+            route.record(&log, 0);
+            log
+        };
+        let warn = |route: ScoreRoute| outer_fd_fallback_warning(&pop, &record(route));
+        assert!(warn(ScoreRoute::Exact).is_none(), "an exact route is no decline");
+        // Served exactly at the re-solved EBE: no fallback ran, so no warning, and the log
+        // counts it exact; the reconverged routes are not.
+        let resolved = record(ScoreRoute::ResolvedExact);
+        assert!(outer_fd_fallback_warning(&pop, &resolved).is_none());
+        assert!(resolved.all_declines_exact());
+        assert!(!record(ScoreRoute::Reconverged { structural: false }).all_declines_exact());
+        let structural = warn(ScoreRoute::Reconverged { structural: true }).expect("warns");
+        assert!(structural.contains("no analytic recorder serves them"), "{structural}");
+        let runtime = warn(ScoreRoute::Reconverged { structural: false }).expect("warns");
+        assert!(
+            runtime.contains("reconverged finite-difference outer gradients")
+                && !runtime.contains("no analytic recorder serves them")
+                && !runtime.contains("every parameter point"),
+            "{runtime}"
+        );
+    }
 
     #[test]
     fn inline_iov_slice_table_is_bitwise_identical_to_legacy_allocation() {
@@ -1629,24 +1588,7 @@ mod tests {
     // reference carries no inner-solver noise floor and the step can be chosen for
     // truncation alone.
 
-    const M3_MODEL: &str = r#"
-[parameters]
-  theta TVCL(0.2, 0.001, 10.0)
-  theta TVV(10.0, 0.1, 500.0)
-  theta TVKA(1.5, 0.01, 50.0)
-  omega ETA_CL ~ 0.09
-  omega ETA_V  ~ 0.04
-  omega ETA_KA ~ 0.30
-  sigma PROP_ERR ~ 0.04
-[individual_parameters]
-  CL = TVCL * exp(ETA_CL)
-  V  = TVV  * exp(ETA_V)
-  KA = TVKA * exp(ETA_KA)
-[structural_model]
-  pk one_cpt_oral(cl=CL, v=V, ka=KA)
-[error_model]
-  DV ~ proportional(PROP_ERR)
-"#;
+    const M3_MODEL: &str = crate::test_models::ONE_CPT_ORAL_4;
 
     const RUV_MODEL: &str = r#"
 [parameters]
@@ -1691,36 +1633,17 @@ mod tests {
     /// A subject with realistic nonzero residuals, built from the model at a reference eta.
     fn score_subject(model: &CompiledModel, theta: &[f64], times: &[f64]) -> Subject {
         use crate::types::DoseEvent;
-        use std::collections::HashMap;
+
         let n = times.len();
         let mut subject = Subject {
-            obs_rgroup: Vec::new(),
             id: "1".to_string(),
             doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
             obs_times: times.to_vec(),
-            obs_raw_times: Vec::new(),
             observations: vec![0.0; n],
             obs_cmts: vec![1; n],
-            covariates: HashMap::new(),
-            dose_covariates: Vec::new(),
-            obs_covariates: Vec::new(),
-            pk_only_times: Vec::new(),
-            pk_only_raw_times: Vec::new(),
-            reset_period_times: Vec::new(),
-            pk_only_covariates: Vec::new(),
-            reset_times: Vec::new(),
-            reset_covariates: Vec::new(),
             cens: vec![0; n],
             occasions: vec![1; n],
-            obs_l2: Vec::new(),
-            dose_occasions: Vec::new(),
-            reset_occasions: Vec::new(),
-            pk_only_occasions: Vec::new(),
-            fremtype: Vec::new(),
-            obs_records: vec![],
-            endpoint_covariates: Vec::new(),
-            filled_cells: Vec::new(),
-            simulated_mixnum: None,
+            ..Default::default()
         };
         let eta_ref = [0.12, -0.08, 0.2];
         let preds = crate::pk::compute_predictions_with_tv(model, &subject, theta, &eta_ref);
@@ -1758,11 +1681,7 @@ mod tests {
             (EstimationMethod::FoceI, HessianAnchor::GaussNewton),
             (EstimationMethod::Laplace, HessianAnchor::Exact),
         ] {
-            let options = FitOptions {
-                method,
-                n_agq: 3,
-                ..FitOptions::default()
-            };
+            let options = FitOptions { method, n_agq: 3, ..FitOptions::default() };
             let evaluation = agq_population_evaluate(
                 &model,
                 &population,
@@ -1776,6 +1695,7 @@ mod tests {
                 3,
                 anchor,
                 false,
+                None,
             );
             let terms_only =
                 agq_population_nll(&model, &population, &params, &eta_hats, &kappas, 3, anchor);
@@ -1886,10 +1806,7 @@ mod tests {
         for n in 1..=MAX_AGQ_NODES {
             let (x, w) = gauss_hermite(n);
             let total: f64 = w.iter().sum();
-            assert!(
-                (total - PI.sqrt()).abs() < 1e-10,
-                "n={n}: weights sum to {total}, want √π"
-            );
+            assert!((total - PI.sqrt()).abs() < 1e-10, "n={n}: weights sum to {total}, want √π");
             // ∫ x² e^{−x²} dx = √π/2 — needs degree 2, exact for every n ≥ 2.
             if n >= 2 {
                 let m2: f64 = x.iter().zip(w.iter()).map(|(xi, wi)| wi * xi * xi).sum();
@@ -1928,10 +1845,7 @@ mod tests {
             .collect();
         let agq = 0.5 * PI.ln() + 0.5 * h.ln() - logsumexp(&terms);
         let laplace = nll(m) + 0.5 * h.ln();
-        assert!(
-            (agq - laplace).abs() < 1e-12,
-            "1-node AGQ {agq} != Laplace {laplace}"
-        );
+        assert!((agq - laplace).abs() < 1e-12, "1-node AGQ {agq} != Laplace {laplace}");
     }
 
     /// With enough nodes AGQ must recover the *exact* marginal on an integrand where the
@@ -1987,15 +1901,10 @@ mod tests {
         // genuine Gauss–Hermite truncation, not a defect: the transformed integrand here is
         // exp(−z⁴/3), which no finite polynomial rule integrates exactly. A regression in
         // the transform or the constants would miss by O(0.1), not O(1e-6).
-        let errs: Vec<f64> = [1usize, 3, 7, 21]
-            .iter()
-            .map(|&n| (agq_with(n) - want).abs())
-            .collect();
+        let errs: Vec<f64> =
+            [1usize, 3, 7, 21].iter().map(|&n| (agq_with(n) - want).abs()).collect();
         for w in errs.windows(2) {
-            assert!(
-                w[1] < w[0],
-                "AGQ error must shrink with node count, got {errs:?}"
-            );
+            assert!(w[1] < w[0], "AGQ error must shrink with node count, got {errs:?}");
         }
         assert!(
             *errs.last().unwrap() < 1e-5,
@@ -2107,6 +2016,60 @@ mod tests {
         );
     }
 
+    /// G15: the `Exact` anchor declines at a point the objective repels. A non-finite mode has
+    /// no exact Hessian (the recording is not served there) and the value path scores it as the
+    /// sentinel / non-finite, so the anchor is `None` (the consistent repel) and no finite
+    /// difference of a value that is not there is taken. At the converged mode of the same
+    /// subject it is a real matrix (the straddle, so a mutation to "always `None`" fails too).
+    /// Mutation: drop the `is_usable_subject_nll` gate -> the NaN point returns `Some(NaN ..)`.
+    #[test]
+    fn the_exact_anchor_is_none_at_a_point_the_objective_repels() {
+        use crate::estimation::inner_optimizer::find_ebe;
+        let model = parse_model_string(M3_MODEL).expect("parse");
+        let theta = [0.22, 11.0, 1.4];
+        let subject = score_subject(&model, &theta, &[0.5, 1.0, 2.0, 4.0, 8.0, 24.0]);
+        let mut params = model.default_params.clone();
+        params.theta = theta.to_vec();
+        let stack = Stack::new(&model, &params, 0);
+        let mut scratch = pk::EventPkParams::with_capacity_for(&subject);
+        let schedule = cacheable_schedule(&model, &subject);
+        let at = |b: &[f64], scratch: &mut pk::EventPkParams| {
+            anchor_hessian(
+                HessianAnchor::Exact,
+                &model,
+                &subject,
+                &params,
+                &stack,
+                b,
+                scratch,
+                schedule.as_ref(),
+            )
+        };
+        let ebe = find_ebe(&model, &subject, &params, 200, 1e-11, None, None, 0);
+        let h = at(ebe.eta.as_slice(), &mut scratch).expect("a real Hessian at the mode");
+        assert!(h.iter().all(|v| v.is_finite()));
+        let nan = vec![f64::NAN; stack.d()];
+        assert!(
+            crate::sens::ode_provider::adjoint::exact_inner_hessian(
+                &model, &subject, &params, &nan
+            )
+            .is_none(),
+            "fixture: the exact Hessian declines at a non-finite mode"
+        );
+        assert!(
+            !crate::stats::likelihood::is_usable_subject_nll(stack.nll_at(
+                &model,
+                &subject,
+                &params,
+                &nan,
+                &mut scratch,
+                schedule.as_ref()
+            )),
+            "fixture: the objective repels it"
+        );
+        assert!(at(&nan, &mut scratch).is_none());
+    }
+
     #[test]
     fn grid_size_saturates_instead_of_overflowing() {
         assert_eq!(grid_size(3, 4), 81);
@@ -2139,9 +2102,7 @@ mod tests {
         assert!(!no_reset.has_resets());
 
         let mut reset_subject = score_subject(&model, &params.theta, &[0.5, 1.0, 2.0, 4.0, 8.0]);
-        reset_subject
-            .doses
-            .push(DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0));
+        reset_subject.doses.push(DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0));
         reset_subject.reset_times = vec![12.0];
         let preds = crate::pk::compute_predictions_with_tv(
             &model,
@@ -2176,11 +2137,7 @@ mod tests {
             (EstimationMethod::FoceI, HessianAnchor::GaussNewton),
             (EstimationMethod::Laplace, HessianAnchor::Exact),
         ] {
-            let options = FitOptions {
-                method,
-                n_agq: 3,
-                ..FitOptions::default()
-            };
+            let options = FitOptions { method, n_agq: 3, ..FitOptions::default() };
             let uncached_nll =
                 agq_population_nll(&model, &population, &params, &eta_hats, &kappas, 3, anchor);
             let cached_nll = agq_population_nll_prepared(
@@ -2326,6 +2283,7 @@ mod tests {
                 3,
                 anchor,
                 false,
+                None,
             );
             let cached_eval = agq_population_evaluate_with_schedules(
                 &model,
@@ -2342,6 +2300,7 @@ mod tests {
                 &schedules,
                 &terminal_work,
                 false,
+                None,
             );
             assert_eq!(uncached_eval.nll.to_bits(), cached_eval.nll.to_bits());
             let (uncached_grad, cached_grad) = (
@@ -2373,6 +2332,7 @@ mod tests {
                     Some(&schedules),
                     None,
                     false,
+                    None,
                 );
                 let reused_one = agq_population_evaluate_impl(
                     &model,
@@ -2389,6 +2349,7 @@ mod tests {
                     Some(&schedules),
                     Some(&terminal_work),
                     false,
+                    None,
                 );
                 assert_eq!(fresh_one.nll.to_bits(), reused_one.nll.to_bits());
                 for (fresh, reused) in fresh_one
@@ -2414,10 +2375,8 @@ mod tests {
             warfarin_iov_fixture,
         };
         let (model, pop, opts) = warfarin_iov_fixture();
-        let opts = crate::types::FitOptions {
-            method: crate::types::EstimationMethod::Laplace,
-            ..opts
-        };
+        let opts =
+            crate::types::FitOptions { method: crate::types::EstimationMethod::Laplace, ..opts };
         let p = &model.default_params;
         let x = crate::estimation::parameterization::pack_params(p);
         let bounds = crate::estimation::parameterization::compute_bounds(p);
@@ -2428,13 +2387,255 @@ mod tests {
         let rec = on_one_thread(|| {
             record_inner_solves(|| {
                 let context = SubjectScoreContext::new(&model, p, &x, &opts, &bounds, true);
-                context
-                    .score(subject, etas[0].as_slice(), &kappas[0])
-                    .expect("the FD score")
+                context.score(subject, etas[0].as_slice(), &kappas[0]).expect("the FD score")
             })
             .1
         });
         assert_starts_at_modes("AGQ FD score", &rec, |_| true, &pop, &etas, &kappas);
         assert_solves_at_stencil_tol("AGQ FD score", &rec, |_| true, opts.inner_tol);
+    }
+
+    /// #3136: the AGQ reconverged FD score routes its cancel through
+    /// `central_diff_until_cancel`, as the outer reconverged gradients do (#2776). A cancel
+    /// solves no further probe and declines the score; the salvage keeps what it had.
+    ///
+    /// The first probe's poll is measured on the salvage, which polls only before its centre
+    /// solve and once per probe (each one inner solve) — no entry check, no decline read — so
+    /// `polls − (solves − 1)` is the stencil's own pre-probe polls and follows the centre poll
+    /// if that moves, but not the decline read: dropping the decline's cancel term must fail on
+    /// "a cancelled stencil is no score", not shift the cut (#3137 review r1). `score` adds one
+    /// entry poll before that. The cut-at-centre cases are the fixed polls before each centre
+    /// solve: with the centre poll deleted they land on the first probe's and the centre gets
+    /// solved — on the salvage path that poll is the only guard (`reconverged_score` has none).
+    #[test]
+    fn a_cancelled_agq_fd_score_solves_no_probe() {
+        use crate::cancel::CancelFlag;
+        use crate::estimation::inner_optimizer::record_inner_solves;
+        use crate::estimation::inner_optimizer::test_helpers::{
+            on_one_thread, warfarin_iov_fixture,
+        };
+        let (model, pop, opts) = warfarin_iov_fixture();
+        let opts =
+            crate::types::FitOptions { method: crate::types::EstimationMethod::Laplace, ..opts };
+        let p = &model.default_params;
+        let x = crate::estimation::parameterization::pack_params(p);
+        let bounds = crate::estimation::parameterization::compute_bounds(p);
+        let (etas, _, _, kappas) = crate::estimation::inner_optimizer::run_inner_loop_warm(
+            &model, &pop, p, 200, 1e-8, None, None, 0, 0,
+        );
+        let subject = &pop.subjects[0];
+        let joint_warm = stack_mode(etas[0].as_slice(), &kappas[0]);
+        // (result, inner solves) of `score` (salvage off) or `reconverged_score` (salvage on).
+        let run = |flag: Option<CancelFlag>, salvage: bool| {
+            let opts = crate::types::FitOptions { cancel: flag, ..opts.clone() };
+            on_one_thread(|| {
+                let (g, rec) = record_inner_solves(|| {
+                    let context = SubjectScoreContext::new(&model, p, &x, &opts, &bounds, true);
+                    if salvage {
+                        context.reconverged_score(subject, &joint_warm)
+                    } else {
+                        context.score(subject, etas[0].as_slice(), &kappas[0])
+                    }
+                });
+                (g, rec.solve_tols.len())
+            })
+        };
+
+        let (live, solves) = run(None, false);
+        let live = live.expect("fixture: the uncancelled FD score");
+        assert!(solves > 2, "fixture: the stencil must solve probes ({solves})");
+        assert!(live.iter().any(|v| *v != 0.0), "fixture: a non-trivial score");
+        let budget = 1_000_000;
+        let counter = CancelFlag::trip_after(budget);
+        let (salvage_live, salvage_solves) = run(Some(counter.clone()), true);
+        assert_eq!(salvage_live, Some(live.clone()), "the salvage of a clean stencil");
+        assert_eq!(salvage_solves, solves, "fixture: one stencil on both paths");
+        let polls = budget - counter.polls_left().expect("a countdown");
+        // Polls before the salvage's first probe: the centre poll.
+        let first_probe = (polls + 1)
+            .checked_sub(solves)
+            .unwrap_or_else(|| panic!("{polls} polls for {solves} solves: a probe went unpolled"));
+
+        let (cut, n) = run(Some(CancelFlag::trip_after(1)), false);
+        assert_eq!((cut, n), (None, 0), "a cancel at the centre poll solved {n} probes");
+        let (cut, n) = run(Some(CancelFlag::trip_after(0)), true);
+        assert_eq!((cut, n), (None, 0), "a cancel at the salvage's centre poll solved {n}");
+
+        // `score`'s entry poll comes first.
+        let (cut, n) = run(Some(CancelFlag::trip_after(first_probe + 1)), false);
+        assert_eq!(n, 1, "a cancel after the centre solved {n} (only the centre may run)");
+        assert_eq!(cut, None, "a cancelled stencil is no score");
+
+        let (salvaged, n) = run(Some(CancelFlag::trip_after(first_probe)), true);
+        assert_eq!(n, 1, "the salvage solved {n} after a cancel");
+        let salvaged = salvaged.expect("the salvage keeps its centre");
+        assert_eq!(salvaged.len(), live.len());
+        assert!(salvaged.iter().all(|v| *v == 0.0), "skipped probes left {salvaged:?}");
+    }
+
+    /// #3098: one subject of `data/two_cpt_oral_cov.csv` on a one-compartment model whose only
+    /// free coordinate is a covariate exponent `BETA` (packed coordinate [`WALLED_BETA`]),
+    /// declared at 1e-4 so it is identity-packed with floor 1e-4 and the #2406 gate grows its
+    /// step, and whose objective is missing above `BETA = wall`: there `V = 1e-300`, whose
+    /// predictions the likelihood does not score. (`V ≤ 0`, or `V = 0`, would not do: the
+    /// subject scores a finite ~2.6e13 there.) Hands `f` the Laplace FD-score context (forced
+    /// FD) at the declared point, the subject, its mode and `x`.
+    fn with_walled_beta<R>(
+        wall: f64, inner_maxiter: usize,
+        f: impl FnOnce(&SubjectScoreContext<'_>, &Subject, &DVector<f64>, &[f64]) -> R,
+    ) -> R {
+        let src = format!(
+            "[parameters]
+  theta TVCL(4.0, 0.1, 100.0) FIX
+  theta TVV(60.0, 1.0, 500.0) FIX
+  theta TVKA(1.0, 0.01, 10.0) FIX
+  theta BETA(1e-4, -5.0, 5.0)
+  omega ETA_CL ~ 0.15 FIX
+  omega ETA_V ~ 0.15 FIX
+  sigma PROP_ERR ~ 0.1 (sd) FIX
+[individual_parameters]
+  CL = TVCL * (CRCL / 100)^(BETA + 0.5) * exp(ETA_CL)
+  V = (if (BETA > {wall:e}) 1e-300 else TVV) * exp(ETA_V)
+  KA = TVKA
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+"
+        );
+        let model = parse_model_string(&src).expect("model parses");
+        let mut pop =
+            crate::read_nonmem_csv(std::path::Path::new("data/two_cpt_oral_cov.csv"), None, None)
+                .expect("data loads");
+        pop.subjects.truncate(1);
+        let opts = crate::types::FitOptions {
+            method: crate::types::EstimationMethod::Laplace,
+            inner_maxiter,
+            ..Default::default()
+        };
+        let p = &model.default_params;
+        let x = crate::estimation::parameterization::pack_params(p);
+        let bounds = crate::estimation::parameterization::compute_bounds(p);
+        let (etas, _, _, _) = crate::estimation::inner_optimizer::run_inner_loop_warm(
+            &model, &pop, p, 200, 1e-8, None, None, 0, 0,
+        );
+        let context = SubjectScoreContext::new(&model, p, &x, &opts, &bounds, true);
+        let floors = crate::estimation::parameterization::fd_step_floors(p, &model);
+        let free: Vec<usize> = (0..x.len()).filter(|&k| !context.fixed[k]).collect();
+        assert_eq!(free, [WALLED_BETA], "fixture: BETA is the one free coordinate");
+        assert_eq!((x[WALLED_BETA], floors[WALLED_BETA]), (1e-4, 1e-4), "fixture: BETA floored");
+        f(&context, &pop.subjects[0], &etas[0], &x)
+    }
+
+    /// `BETA`'s packed coordinate in [`with_walled_beta`].
+    const WALLED_BETA: usize = 3;
+
+    /// `x` with `BETA` moved by `d`, as the stencil probes it.
+    fn beta_at(x: &[f64], d: f64) -> Vec<f64> {
+        let mut v = x.to_vec();
+        v[WALLED_BETA] += d;
+        v
+    }
+
+    /// The step of `BETA` at floor `floor`.
+    fn beta_step(x: &[f64], floor: f64) -> f64 {
+        crate::estimation::parameterization::fd_step(1e-4, x[WALLED_BETA], floor)
+    }
+
+    /// #3098: the AGQ score's #2406 twin (`reconverged_nll(.., tight = true)`) rejects a re-solve
+    /// that fell to Nelder–Mead, though it converged. `inner_maxiter = 2` from a warm start
+    /// 1e-2 off the mode leaves BFGS short, and the certified fallback converges — at τ and at
+    /// τ/100 alike — so the τ probe keeps it and only the twin's `ebe_resolved` clause turns
+    /// it away. Mutation: dropping `(tight && !ebe_resolved(&ebe))` fails "the twin kept".
+    #[test]
+    fn the_agq_twin_rejects_a_converged_nelder_mead_resolve() {
+        use crate::estimation::fd_resolution::tight_tol;
+        with_walled_beta(1.0, 2, |context, subject, eta, x| {
+            let warm: Vec<f64> = eta.iter().map(|v| v + 1e-2).collect();
+            let p = crate::estimation::parameterization::unpack_params(x, context.template);
+            let mu = crate::estimation::parameterization::compute_mu_k(
+                context.model,
+                &p.theta,
+                context.options.mu_referencing,
+            );
+            let ebe = crate::estimation::inner_optimizer::find_ebe(
+                context.model,
+                subject,
+                &p,
+                context.options.inner_maxiter,
+                tight_tol(context.fd_inner_tol),
+                Some(&warm),
+                Some(&mu),
+                context.options.inner_restarts,
+            );
+            assert!(
+                ebe.converged && ebe.used_fallback && !ebe.hard_reject && ebe.nll.is_finite(),
+                "fixture: the τ/100 re-solve is not a converged fallback"
+            );
+            let loose = context.reconverged_nll(subject, x, &warm, false);
+            assert!(loose.is_some_and(f64::is_finite), "fixture: the τ probe keeps it: {loose:?}");
+            let tight = context.reconverged_nll(subject, x, &warm, true);
+            assert_eq!(tight, None, "the twin kept a Nelder–Mead re-solve");
+        });
+    }
+
+    /// #3098: a probe missing at `BETA`'s first step. Its + probe at floor 1e-4 is past the
+    /// wall, so the gate has no difference at any floor and the coordinate falls back to the
+    /// ungated one-sided difference at its own floor. The forced-FD score (`score`, no
+    /// salvage) declines; `reconverged_score` (#3025's salvage) keeps that one-sided
+    /// difference, bit for bit. Mutations: ignoring `salvage` fails "the salvage declined";
+    /// `first_step` reading false everywhere fails "a first-step miss kept the score".
+    #[test]
+    fn an_agq_fd_score_missing_at_the_first_step_declines_but_the_salvage_keeps_it() {
+        let h = |x: &[f64]| beta_step(x, 1e-4);
+        with_walled_beta(1e-4 + 1e-8, 200, |context, subject, eta, x| {
+            let warm = eta.as_slice();
+            let at = |d: f64| context.reconverged_nll(subject, &beta_at(x, d), warm, false);
+            assert!(h(x) > 1e-8, "fixture: the first step crosses the wall");
+            assert_eq!(at(h(x)), None, "fixture: the + probe is missing");
+            let (f0, fm) = (at(0.0).expect("the centre"), at(-h(x)).expect("the − probe"));
+            assert_eq!(context.score(subject, warm, &[]), None, "a first-step miss kept the score");
+            let g = context.reconverged_score(subject, warm).expect("the salvage declined");
+            let xm = x[WALLED_BETA] - h(x);
+            let one_sided = (f0 - fm) / (x[WALLED_BETA] - xm);
+            assert!(one_sided.is_finite() && one_sided != 0.0, "fixture: {one_sided}");
+            assert_eq!(g[WALLED_BETA].to_bits(), one_sided.to_bits(), "{g:?} vs {one_sided}");
+        });
+    }
+
+    /// #3098: a probe missing only at a floor the gate grew to. The wall sits between the first
+    /// step (floor 1e-4) and floor 1e-3's. At the first step the τ/100 difference's numerator
+    /// is below the noise guard (`|f₊ − f₋| ≈ 1.5e-8` against `√ε·|f| ≈ 1.6e-6`), so the gate
+    /// cannot accept there on any platform and grows to 1e-3, whose + probe is past the wall,
+    /// then to the cap with every larger + probe missing too. No floor after the first has a
+    /// τ/100 difference to compare with it, so it keeps the first step's, and the forced-FD
+    /// score keeps it as well: the miss is not at the first step. (An earlier version put the
+    /// wall at floor 1e-2 and leaned on floor 1e-3's τ and τ/100 solves stopping at the same
+    /// iterate, which held on macOS and not on Linux.) Mutation: `first_step` reading true
+    /// everywhere fails "a grown-floor miss declined".
+    #[test]
+    fn an_agq_fd_score_missing_only_at_a_grown_floor_keeps_the_smaller_floor() {
+        use crate::estimation::fd_resolution::NOISE_GUARD;
+        with_walled_beta(1e-4 + 5e-8, 200, |context, subject, eta, x| {
+            let warm = eta.as_slice();
+            let at =
+                |d: f64, tight: bool| context.reconverged_nll(subject, &beta_at(x, d), warm, tight);
+            let (h0, h1) = (beta_step(x, 1e-4), beta_step(x, 1e-3));
+            assert!(h0 < 5e-8 && h1 > 5e-8, "fixture: the wall sits between {h0:e} and {h1:e}");
+            assert_eq!(at(h1, false), None, "fixture: floor 1e-3's + probe is missing");
+            assert!(at(h0, false).is_some(), "fixture: the first step's + probe is not");
+            let (fp, fm) = (at(h0, true).expect("+"), at(-h0, true).expect("−"));
+            let guard = NOISE_GUARD * f64::EPSILON.sqrt() * fp.abs().max(fm.abs());
+            assert!(
+                (fp - fm).abs() < guard,
+                "fixture: the first step could be accepted ({:e} vs guard {guard:e})",
+                (fp - fm).abs()
+            );
+            let (xp, xm) = (x[WALLED_BETA] + h0, x[WALLED_BETA] - h0);
+            let kept = (fp - fm) / (xp - xm);
+            assert!(kept.is_finite() && kept != 0.0, "fixture: {kept}");
+            let g = context.score(subject, warm, &[]).expect("a grown-floor miss declined");
+            assert_eq!(g[WALLED_BETA].to_bits(), kept.to_bits(), "{g:?} vs {kept}");
+        });
     }
 }

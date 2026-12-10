@@ -80,13 +80,7 @@ fn population(doses: Vec<DoseEvent>, obs_times: Vec<f64>) -> Population {
         input_columns: vec![],
         exclusions: None,
         warnings: vec![],
-        subjects: vec![common::subject(
-            "1",
-            doses,
-            obs_times,
-            vec![0.0; n],
-            vec![2; n],
-        )],
+        subjects: vec![common::subject("1", doses, obs_times, vec![0.0; n], vec![2; n])],
     }
 }
 
@@ -123,10 +117,7 @@ fn assert_equiv(label: &str, lag: bool, fbio: bool, pop: &Population, rtol: f64)
 
 #[test]
 fn transit_single_dose_matches_ode() {
-    let pop = population(
-        vec![bolus(0.0, 100.0)],
-        vec![0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0],
-    );
+    let pop = population(vec![bolus(0.0, 100.0)], vec![0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0]);
     assert_equiv("single", false, false, &pop, RTOL);
 }
 
@@ -134,13 +125,7 @@ fn transit_single_dose_matches_ode() {
 fn transit_multidose_matches_ode() {
     let doses = vec![bolus(0.0, 100.0), bolus(12.0, 100.0), bolus(24.0, 100.0)];
     let obs = vec![0.5, 2.0, 6.0, 11.5, 13.0, 18.0, 23.5, 26.0, 36.0, 48.0];
-    assert_equiv(
-        "multidose",
-        false,
-        false,
-        &population(doses, obs),
-        ACCUM_RTOL,
-    );
+    assert_equiv("multidose", false, false, &population(doses, obs), ACCUM_RTOL);
 }
 
 /// A transit model with a mid-profile `TIME` switch on CL. The closed-form shorthand
@@ -180,9 +165,7 @@ fn transit_time_desugar_matches_hand_written_ode() {
          [scaling]\n  obs_scale = V\n\n\
          [error_model]\n  DV ~ proportional(PROP)\n"
     );
-    let sh = parse_full_model(&shorthand)
-        .expect("shorthand transit+TIME parses")
-        .model;
+    let sh = parse_full_model(&shorthand).expect("shorthand transit+TIME parses").model;
     let hd = parse_full_model(&hand_ode).expect("hand ODE parses").model;
     // The shorthand stays a closed-form transit model but carries the ODE equivalent that
     // predict()/the gradient route TIME/TV-cov subjects to.
@@ -191,10 +174,7 @@ fn transit_time_desugar_matches_hand_written_ode() {
         "transit + TIME shorthand carries an ODE equivalent (primary stays closed-form)"
     );
 
-    let pop = population(
-        vec![bolus(0.0, 100.0)],
-        vec![0.5, 2.0, 4.0, 5.9, 6.1, 8.0, 12.0, 24.0],
-    );
+    let pop = population(vec![bolus(0.0, 100.0)], vec![0.5, 2.0, 4.0, 5.9, 6.1, 8.0, 12.0, 24.0]);
     let ps = predict(&sh, &pop, &sh.default_params).unwrap();
     let ph = predict(&hd, &pop, &hd.default_params).unwrap();
     assert_eq!(ps.len(), ph.len());
@@ -213,61 +193,57 @@ fn transit_time_desugar_matches_hand_written_ode() {
         "observations must straddle the TIME switch"
     );
 
-    // Compartment/state columns (sdtab `[derived]`) must ALSO route to the equivalent — the
-    // analytical states path has no valid states for a TIME/TV-cov transit subject and would
-    // return NaN. They must be finite and match the hand-written ODE twin's states.
-    let subj = &pop.subjects[0];
+    // The twin's states in the closed form's `[depot, central]` layout `[derived]` names them
+    // by (#3179; empty before it, #1580): `central` is the concentration the hand ODE predicts,
+    // and the depot only empties.
     let eta = vec![0.0; sh.n_eta];
-    let (_, sh_states) =
-        ferx_core::pk::compute_predictions_with_states(&sh, subj, &sh.default_params.theta, &eta);
-    let (_, hd_states) =
-        ferx_core::pk::compute_predictions_with_states(&hd, subj, &hd.default_params.theta, &eta);
-    assert!(
-        !sh_states.is_empty()
-            && sh_states
-                .iter()
-                .all(|s| !s.is_empty() && s.iter().all(|x| x.is_finite())),
-        "transit + TIME compartment states must be finite (not the NaN the analytical path returns)"
+    let (_, sh_states) = ferx_core::pk::compute_predictions_with_states(
+        &sh,
+        &pop.subjects[0],
+        &sh.default_params.theta,
+        &eta,
     );
-    assert_eq!(sh_states.len(), hd_states.len());
-    for (a, b) in sh_states.iter().zip(hd_states.iter()) {
-        assert_eq!(a.len(), b.len());
-        for (x, y) in a.iter().zip(b.iter()) {
-            assert!(
-                (x - y).abs() <= ATOL + RTOL * x.abs(),
-                "state mismatch: desugared {x:.6} vs hand ODE {y:.6}"
-            );
-        }
+    assert_eq!(sh_states.len(), ph.len(), "one state row per observation");
+    for (st, y) in sh_states.iter().zip(&ph) {
+        assert_eq!(st.len(), 2, "[depot, central]");
+        assert!(st[0].is_finite() && st[0] >= 0.0, "t={}: depot {}", y.time, st[0]);
+        assert!(
+            (st[1] - y.pred).abs() <= 1e-9 + 1e-9 * y.pred.abs(),
+            "t={:.3}: central {} vs hand ODE {}",
+            y.time,
+            st[1],
+            y.pred
+        );
     }
+    assert!(sh_states.windows(2).all(|w| w[1][0] <= w[0][0]), "the depot only empties");
 }
 
-/// Flip-flop transit: when the individual parameters put `ke = CL/V ≥ KTR`
-/// (absorption no faster than elimination), the exponential-tilting closed form is
-/// outside its convergence domain and clamps the prediction — and its gradient — to
-/// `0`. `predict()` must instead route the closed-form model to its ODE `transit()`
-/// twin (valid in that regime), so the shorthand's predictions equal the
-/// hand-written ODE's and are non-zero. Old behaviour: all-zero predictions with a
-/// `W_TRANSIT_FLIP_FLOP` warning.
+/// Flip-flop transit: individual parameters with `ke = CL/V ≥ KTR` (absorption no faster than
+/// elimination). The closed form serves this regime (#3258; it used to clamp to `0` and the
+/// model was rerouted to its ODE twin), so `predict()` on the shorthand evaluates the closed
+/// form, and it must equal both the hand-written ODE `transit()` model (the twin's leg, G5:
+/// reverting the twin's own fixes still reddens it) and NONMEM.
 ///
 /// NONMEM anchor for this exact design (CL=2, V=4, N=3, MTT=20 ⇒ ke=0.5 ≥ KTR=0.2;
 /// dose 100). A NONMEM 7.6.0 ADVAN13 transit model (`transit()` `R_in` into central,
 /// no KA — `nonmem_anchor/flip_flop_transit.ctl`) `$SIMULATION` gives the typical
-/// profile ferx reproduces here:
+/// profile:
 ///
-/// | t | ferx (ODE twin) | NONMEM IPRED |
-/// |---|-----------------|--------------|
-/// |  1 | 0.001287 | 0.0012866 |
-/// |  4 | 0.153537 | 0.15354   |
-/// |  8 | 0.912002 | 0.91199   |
-/// | 16 | 2.157863 | 2.1579    |
-/// | 24 | 1.726720 | 1.7268    |
-/// | 48 | 0.136263 | 0.13625   |
-/// | 72 | 0.004038 | 0.0040378 |
+/// | t | NONMEM IPRED |
+/// |---|--------------|
+/// |  1 | 0.0012866 |
+/// |  4 | 0.15354   |
+/// |  8 | 0.91199   |
+/// | 16 | 2.1579    |
+/// | 24 | 1.7268    |
+/// | 48 | 0.13625   |
+/// | 72 | 0.0040378 |
 ///
-/// Agreement is at the ODE-solver tolerance (RK45 vs ADVAN13 TOL=9, ~1e-4), so the
-/// flip-flop routing is NONMEM-anchored, not just self-consistent with the twin.
+/// NONMEM's table carries five significant figures and ADVAN13 runs at TOL=9, so the bound
+/// against it is set from the realised error below; the hand ODE is at default RK45
+/// tolerance (~1e-4).
 #[test]
-fn transit_flip_flop_routes_to_ode_twin() {
+fn transit_flip_flop_closed_form_matches_ode_and_nonmem() {
     // ke = CL/V = 2/4 = 0.5; KTR = (n+1)/mtt = 4/20 = 0.2 ⇒ ke ≥ KTR (flip-flop):
     // slow depot absorption rate-limits a faster disposition.
     let header = "\
@@ -295,25 +271,27 @@ fn transit_flip_flop_routes_to_ode_twin() {
          [scaling]\n  obs_scale = V\n\n\
          [error_model]\n  DV ~ proportional(PROP)\n"
     );
-    let sh = parse_full_model(&shorthand)
-        .expect("flip-flop shorthand parses")
-        .model;
+    let sh = parse_full_model(&shorthand).expect("flip-flop shorthand parses").model;
     let hd = parse_full_model(&hand_ode).expect("hand ODE parses").model;
-    // Primary stays closed-form; it carries the ODE twin the flip-flop reroute uses.
-    assert!(
-        sh.ode_spec.is_none() && sh.absorption_ode_equivalent.is_some(),
-        "flip-flop transit shorthand keeps a closed-form primary + an ODE twin"
-    );
+    assert!(sh.ode_spec.is_none(), "flip-flop transit shorthand is a closed form");
 
-    let pop = population(
-        vec![bolus(0.0, 100.0)],
-        vec![1.0, 4.0, 8.0, 16.0, 24.0, 48.0, 72.0],
-    );
+    let pop = population(vec![bolus(0.0, 100.0)], vec![1.0, 4.0, 8.0, 16.0, 24.0, 48.0, 72.0]);
     let ps = predict(&sh, &pop, &sh.default_params).unwrap();
     let ph = predict(&hd, &pop, &hd.default_params).unwrap();
     assert_eq!(ps.len(), ph.len());
     assert!(!ps.is_empty());
-    // The reroute makes the closed-form model predict its ODE twin's profile …
+    // The closed form against NONMEM …
+    const NONMEM_IPRED: [f64; 7] =
+        [0.0012866, 0.15354, 0.91199, 2.1579, 1.7268, 0.13625, 0.0040378];
+    let mut worst = 0.0_f64;
+    for (x, w) in ps.iter().zip(NONMEM_IPRED) {
+        let rel = ((x.pred - w) / w).abs();
+        assert!(rel.is_finite(), "t={}: {} vs NONMEM {w}", x.time, x.pred);
+        worst = worst.max(rel); // nan-ok: asserted finite above
+    }
+    println!("#3258 1-cpt flip-flop closed form vs NONMEM: worst relative error {worst:.2e}");
+    assert!(worst <= FLIP_FLOP_NONMEM_TOL, "closed form vs NONMEM: {worst:.2e}");
+    // … and against the hand-written ODE.
     for (x, y) in ps.iter().zip(ph.iter()) {
         assert!(
             (x.pred - y.pred).abs() <= ATOL + RTOL * x.pred.abs(),
@@ -323,20 +301,191 @@ fn transit_flip_flop_routes_to_ode_twin() {
             y.pred
         );
     }
-    // … and those predictions are real, not the clamped `0` the closed form returns
-    // in the flip-flop regime (guards against a vacuous 0 == 0 pass).
-    assert!(
-        ps.iter().map(|p| p.pred).fold(0.0_f64, f64::max) > 0.5,
-        "flip-flop predictions must be non-zero (closed form alone clamps to 0)"
-    );
 }
 
-/// Flip-flop routing on the **gradient** path, fit to convergence (slow): fitting
-/// the closed-form shorthand on flip-flop data must reach the same optimum as
-/// fitting the hand-written ODE twin. The inner (η) and outer (θ) sensitivity
-/// dispatchers route through the same reroute (`effective_model_for_eval`), so both
-/// loops evaluate the ODE twin, and at the optimum the two objectives coincide.
-/// Old behaviour: the shorthand's all-zero flip-flop predictions collapse a
+/// [`transit_flip_flop_closed_form_matches_ode_and_nonmem`]'s bound against NONMEM: measured
+/// worst 3.6e-5 (macOS arm64), the table's own five-figure rounding (up to 5e-5). 1e-4 leaves
+/// ~3× headroom.
+const FLIP_FLOP_NONMEM_TOL: f64 = 1e-4;
+
+/// `(analytical, hand ODE)` `.ferx` pair for a static 2-cpt (`two_cpt`) or 1-cpt transit model
+/// at the given `MTT`, with the hand ODE at `ode_reltol = 1e-12`: the oracle T6 compares
+/// against. `CL 5, V1 50, Q 10, V2 100, n 4` (2-cpt: `α = 0.373`, `β = 0.027`); 1-cpt drops `Q`,
+/// `V2`, so `ke = 0.1`.
+fn flip_flop_pair(two_cpt: bool, mtt: f64) -> (String, String) {
+    let (thetas, indiv, pk, odes, scale) = if two_cpt {
+        (
+            "  theta TVCL(5.0, 0.01, 100.0)\n  theta TVV1(50.0, 1.0, 1000.0)\n  \
+             theta TVQ(10.0, 0.01, 200.0)\n  theta TVV2(100.0, 1.0, 2000.0)\n",
+            "  CL = TVCL * exp(ETA_CL)\n  V1 = TVV1\n  Q = TVQ\n  V2 = TVV2\n",
+            "pk two_cpt_transit(cl=CL, v1=V1, q=Q, v2=V2, n=NTR, mtt=MTT)",
+            "ode(obs_cmt=central, states=[central, periph])\n\n[odes]\n  \
+             d/dt(central) = transit(n=NTR, mtt=MTT) - (CL/V1 + Q/V1) * central + (Q/V2) * periph\n  \
+             d/dt(periph)  = (Q/V1) * central - (Q/V2) * periph",
+            "V1",
+        )
+    } else {
+        (
+            "  theta TVCL(5.0, 0.01, 100.0)\n  theta TVV1(50.0, 1.0, 1000.0)\n",
+            "  CL = TVCL * exp(ETA_CL)\n  V1 = TVV1\n",
+            "pk one_cpt_transit(cl=CL, v=V1, n=NTR, mtt=MTT)",
+            "ode(obs_cmt=central, states=[central])\n\n[odes]\n  \
+             d/dt(central) = transit(n=NTR, mtt=MTT) - (CL/V1) * central",
+            "V1",
+        )
+    };
+    let header = format!(
+        "[parameters]\n{thetas}  theta TVNTR(4.0, 0.0, 20.0)\n  theta TVMTT({mtt}, 0.05, 50.0)\n  \
+         omega ETA_CL ~ 0.09\n  sigma PROP ~ 0.01 (sd)\n\n\
+         [individual_parameters]\n{indiv}  NTR = TVNTR\n  MTT = TVMTT\n\n"
+    );
+    let an =
+        format!("{header}[structural_model]\n  {pk}\n\n[error_model]\n  DV ~ proportional(PROP)\n");
+    let ode = format!(
+        "{header}[structural_model]\n  {odes}\n\n[scaling]\n  obs_scale = {scale}\n\n\
+         [error_model]\n  DV ~ proportional(PROP)\n\n[fit_options]\n  ode_reltol = 1e-12\n  \
+         ode_abstol = 1e-14\n"
+    );
+    (an, ode)
+}
+
+/// 56 doses of 200, 12 h apart (BID for four weeks), observed through accumulation, at steady
+/// state and in the washout, with a window of `1e-3` h after the last dose's first sample.
+fn bid_four_weeks() -> Population {
+    let doses = (0..56).map(|j| bolus(12.0 * j as f64, 200.0)).collect();
+    population(
+        doses,
+        vec![0.5, 2.0, 5.0, 10.0, 30.0, 100.0, 300.0, 672.5, 672.501, 673.5, 675.0, 680.0],
+    )
+}
+
+/// T6 (#3258): the static transit closed form serves the flip-flop regime, multi-dose, 1-cpt
+/// and 2-cpt, on both sides of `KTR`: it matches an ODE `transit()` model at
+/// `ode_reltol = 1e-12` (a better oracle there than at default tolerance: 3e-13 vs 6e-5,
+/// plan P7). `MTT = 1.5` is far below flip-flop (`KTR = 3.3`), `MTT = 20` (`KTR = 0.25`) puts
+/// 1-cpt `ke = 0.1` below and 2-cpt `α = 0.373` above (a mixed subject, `β < KTR ≤ α`), and
+/// `MTT = 60` (`KTR = 0.083`) puts every rate above. Each row's straddle is asserted. Dies when
+/// the 1-cpt clamp `!(ke < KTR) → 0` or the 2-cpt `α < KTR` domain test is restored (each
+/// reddens its own model's flip-flop row) or when the series arm is wrong.
+#[test]
+fn transit_flip_flop_static_closed_form_matches_tight_ode() {
+    let pop = bid_four_weeks();
+    let mut worst = 0.0_f64;
+    for (two_cpt, mtt, fast_rate) in [
+        (false, 1.5, 0.1),
+        (false, 60.0, 0.1),
+        (true, 1.5, 0.3732),
+        (true, 20.0, 0.3732),
+        (true, 60.0, 0.3732),
+    ] {
+        let ktr = 5.0 / mtt;
+        let label = format!("{}-cpt MTT {mtt}", if two_cpt { 2 } else { 1 });
+        // The straddle: these rows are in flip-flop or not, as named.
+        assert_eq!(fast_rate >= ktr, mtt >= 20.0, "{label}: fastest rate {fast_rate} vs KTR {ktr}");
+        let (an_src, ode_src) = flip_flop_pair(two_cpt, mtt);
+        let an = parse_full_model(&an_src).expect("analytic parses").model;
+        let ode = parse_full_model(&ode_src).expect("hand ODE parses").model;
+        assert!(an.ode_spec.is_none(), "{label}: the closed form is the primary");
+        let pa = predict(&an, &pop, &an.default_params).unwrap();
+        let po = predict(&ode, &pop, &ode.default_params).unwrap();
+        assert_eq!(pa.len(), po.len());
+        for (x, y) in pa.iter().zip(&po) {
+            assert!(x.pred.is_finite() && x.pred > 0.0, "{label} t={}: {}", x.time, x.pred);
+            let rel = ((x.pred - y.pred) / y.pred).abs();
+            assert!(rel.is_finite(), "{label} t={}", x.time);
+            worst = worst.max(rel); // nan-ok: asserted finite above
+            assert!(
+                rel <= STATIC_VS_TIGHT_ODE_TOL,
+                "{label} t={}: closed form {} vs ODE {} (rel {rel:.2e})",
+                x.time,
+                x.pred,
+                y.pred
+            );
+        }
+    }
+    println!("#3258 static closed form vs tight ODE: worst relative error {worst:.2e}");
+}
+
+/// [`transit_flip_flop_static_closed_form_matches_tight_ode`]'s bound: measured worst 1.65e-9
+/// (macOS arm64), the ODE's own error at `1e-12` over a 56-dose month (the closed form is
+/// 2e-15 from the exact values, T6b). 1e-8 leaves 6× headroom; the twin at default
+/// tolerance is 6e-5 off, and a wrong arm or a clamp is off by order one.
+const STATIC_VS_TIGHT_ODE_TOL: f64 = 1e-8;
+
+/// PRED of the 56-dose 2-cpt subject of [`bid_four_weeks`] (n = 4, `CL 5, V1 50, Q 10, V2 100`)
+/// at `MTT = 1.5` and `MTT = 20` (flip-flop, `α = 0.373 ≥ KTR = 0.25`), exact to 30+ digits
+/// outside ferx and outside the ODE twin, which shares dose resolution with the closed form
+/// (#1079): `nonmem_anchor/transit_flipflop_closed_form.py`, Python `decimal` at 80 digits,
+/// superposing the elementary convolution at both macro-rates. The `672.501` sample is not in
+/// the script's grid; it is checked against the tight ODE above instead.
+const DECIMAL_PRED_MTT_1_5: [f64; 11] = [
+    1.06890758414833463e-1,
+    2.56465018839942218e+0,
+    1.65255292695207709e+0,
+    8.10006198647281734e-1,
+    2.30216783711145320e+0,
+    4.00132565155703498e+0,
+    2.38549674926347089e+0,
+    2.34419833751756028e+0,
+    2.26670854800362365e+0,
+    2.16282480771554634e+0,
+    1.87622322127523281e+0,
+];
+const DECIMAL_PRED_MTT_20: [f64; 11] = [
+    8.94102298936871009e-7,
+    6.22642177832227404e-4,
+    2.83348108642827615e-2,
+    2.60682538045351742e-1,
+    1.52839286608586311e+0,
+    3.06206030930341198e+0,
+    3.34619596198456848e+0,
+    3.34892705191235576e+0,
+    3.34830369591499304e+0,
+    3.33624993063942066e+0,
+    3.18086274858395531e+0,
+];
+
+/// T6b (#3258): the 2-cpt static engine against exact values computed outside ferx, in and out
+/// of flip-flop. Dies when the series arm is off (by a term, a weight, or a sign of `y`) or the
+/// 2-cpt flip-flop clamp is restored (the `MTT = 20` row goes to zero).
+#[test]
+fn two_cpt_transit_flip_flop_matches_the_decimal_closed_form() {
+    let pop = bid_four_weeks();
+    let mut worst = 0.0_f64;
+    for (mtt, want) in [(1.5, DECIMAL_PRED_MTT_1_5), (20.0, DECIMAL_PRED_MTT_20)] {
+        let (an_src, _) = flip_flop_pair(true, mtt);
+        let an = parse_full_model(&an_src).expect("parses").model;
+        let got: Vec<_> = predict(&an, &pop, &an.default_params)
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.time != 672.501)
+            .collect();
+        assert_eq!(got.len(), want.len());
+        for (p, w) in got.iter().zip(want) {
+            let rel = ((p.pred - w) / w).abs();
+            assert!(rel.is_finite(), "MTT {mtt} t={}: {} vs {w}", p.time, p.pred);
+            worst = worst.max(rel); // nan-ok: asserted finite above
+            assert!(
+                rel <= DECIMAL_PRED_TOL,
+                "MTT {mtt} t={}: {} vs {w} (rel {rel:.2e})",
+                p.time,
+                p.pred
+            );
+        }
+    }
+    println!("#3258 2-cpt static vs decimal: worst relative error {worst:.2e}");
+}
+
+/// [`two_cpt_transit_flip_flop_matches_the_decimal_closed_form`]'s bound: measured worst
+/// 2.1e-15 (macOS arm64). 2e-14 leaves 10× headroom.
+const DECIMAL_PRED_TOL: f64 = 2e-14;
+
+/// Flip-flop on the **gradient** path, fit to convergence (slow): fitting the closed-form
+/// shorthand on flip-flop data must reach the same optimum as fitting the hand-written ODE.
+/// Since #3258 the shorthand's inner (η) and outer (θ) loops evaluate the closed form itself
+/// (they used to be rerouted to the ODE twin), so the two objectives are one function up to the
+/// ODE's integration error: the hand ODE is evaluated at tight tolerance for that comparison.
+/// Old behaviour, before the reroute: the shorthand's all-zero flip-flop predictions collapse a
 /// proportional objective, so it never tracks the ODE fit.
 ///
 /// #2339: until the log-packing floor escape, **both** L-BFGS fits put TVNTR (declared
@@ -352,10 +501,7 @@ fn transit_flip_flop_routes_to_ode_twin() {
 /// shorthand's gradient fit converges off the floor, and the hand ODE fitted by BOBYQA
 /// (−228.192) lands on the same optimum within the band.
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn transit_flip_flop_fit_matches_ode_twin() {
     let header = "\
 [parameters]
@@ -384,6 +530,13 @@ fn transit_flip_flop_fit_matches_ode_twin() {
     );
     let sh = parse_full_model(&shorthand).expect("parses").model;
     let hd = parse_full_model(&hand_ode).expect("parses").model;
+    // The same hand ODE integrated tightly: the reference the closed form's objective is
+    // compared with (at default tolerance the ODE's own error is the 6.9e-3 OFV gap, #3431 r1).
+    let hd_tight = parse_full_model(&format!(
+        "{hand_ode}\n[fit_options]\n  ode_reltol = 1e-10\n  ode_abstol = 1e-12\n"
+    ))
+    .expect("parses")
+    .model;
 
     // Simulate flip-flop observations from the ODE twin (truth), a small panel.
     let obs_t = vec![2.0, 6.0, 12.0, 24.0, 48.0, 96.0];
@@ -399,10 +552,7 @@ fn transit_flip_flop_fit_matches_ode_twin() {
             )
         })
         .collect();
-    let mut pop = Population {
-        subjects,
-        ..population(vec![bolus(0.0, 100.0)], obs_t.clone())
-    };
+    let mut pop = Population { subjects, ..population(vec![bolus(0.0, 100.0)], obs_t.clone()) };
     let sims = ferx_core::simulate_with_seed(&hd, &pop, &hd.default_params, 1, 4321).unwrap();
     for s in pop.subjects.iter_mut() {
         s.observations = sims
@@ -421,9 +571,11 @@ fn transit_flip_flop_fit_matches_ode_twin() {
     assert!(ra.converged, "shorthand fit: {:?}", ra.warnings);
     assert!(ra.theta[2] > 0.1, "TVNTR on the floor: {}", ra.theta[2]);
 
-    // One objective: the hand ODE evaluated at the shorthand's optimum. Realised gap 0 to the
-    // printed 1e-6 (Linux aarch64); a reroute that stopped evaluating the ODE twin moves it
-    // by the flip-flop collapse, O(100) OFV.
+    // One objective: the tightly integrated hand ODE evaluated at the shorthand's optimum.
+    // Realised gap 2.1e-8 (macOS arm64), so the bound 2e-7; at default ODE tolerance it was
+    // 6.9e-3 (Linux, slow-tests run 47404264446), the
+    // integration error the closed form removed. A closed form that left the flip-flop domain
+    // (the old clamp) moves it by the collapse, O(100) OFV.
     let mut at = hd.default_params.clone();
     at.theta = ra.theta.clone();
     at.omega = ferx_core::types::OmegaMatrix::from_matrix(
@@ -432,17 +584,17 @@ fn transit_flip_flop_fit_matches_ode_twin() {
         at.omega.diagonal,
     );
     at.sigma.values = ra.sigma.clone();
-    let eval = FitOptions {
-        outer_maxiter: 0,
-        ..opts.clone()
-    };
-    let e = fit(&hd, &pop, &at, &eval).expect("ODE eval ok");
+    let eval = FitOptions { outer_maxiter: 0, ..opts.clone() };
+    let tight = fit(&hd_tight, &pop, &at, &eval).expect("tight ODE eval ok");
+    eprintln!("tight hand ODE at the shorthand's optimum: {} vs {}", tight.ofv, ra.ofv);
     assert!(
-        e.ofv.is_finite() && (e.ofv - ra.ofv).abs() < 1e-4,
-        "hand ODE at the shorthand's optimum {} vs shorthand {}",
-        e.ofv,
+        tight.ofv.is_finite() && (tight.ofv - ra.ofv).abs() < 2e-7,
+        "tight hand ODE at the shorthand's optimum {} vs shorthand {}",
+        tight.ofv,
         ra.ofv
     );
+    // The default-tolerance hand ODE at that point: the start of the #2461 check below.
+    let e = fit(&hd, &pop, &at, &eval).expect("ODE eval ok");
 
     // #2461: the hand ODE's L-BFGS fit *started at* that optimum. Its first evaluation is
     // rejected by the EBE guard (one of four subjects' inner loops falls back to
@@ -456,10 +608,7 @@ fn transit_flip_flop_fit_matches_ode_twin() {
     // than the plateau bound, and a run that does carries `W_ABOVE_START`.
     let from_opt = fit(&hd, &pop, &at, &opts).expect("ODE fit from the optimum ok");
     let bound = e.ofv + 1e-3 * (1.0 + e.ofv.abs());
-    let above = from_opt
-        .warnings
-        .iter()
-        .any(|w| w.contains("W_ABOVE_START"));
+    let above = from_opt.warnings.iter().any(|w| w.contains("W_ABOVE_START"));
     eprintln!(
         "hand ODE L-BFGS from the optimum: OFV {:.6} (start {:.6}), converged {}, W_ABOVE_START {}",
         from_opt.ofv, e.ofv, from_opt.converged, above
@@ -473,15 +622,15 @@ fn transit_flip_flop_fit_matches_ode_twin() {
     );
 
     // The hand ODE fitted on its own, by BOBYQA (see above for why not L-BFGS): the same
-    // optimum. Realised rel 1.5e-3 (−228.192 vs −228.540).
+    // optimum. Before #3258, at default ODE tolerance on both sides: rel 1.5e-3 (−228.192 vs
+    // −228.540). Since #3258 the shorthand is exact, so the ODE is integrated tightly here too:
+    // at default tolerance its fit landed 5.5e-3 off (macOS arm64), the ODE's own error. Realised
+    // rel 4.3e-9 (macOS arm64); the band 1e-7 leaves room for the optimizers' stopping points.
     let ro = fit(
-        &hd,
+        &hd_tight,
         &pop,
         &hd.default_params,
-        &FitOptions {
-            optimizer: ferx_core::types::Optimizer::Bobyqa,
-            ..opts.clone()
-        },
+        &FitOptions { optimizer: ferx_core::types::Optimizer::Bobyqa, ..opts.clone() },
     )
     .expect("flip-flop ODE fit ok");
     assert!(ro.converged, "hand ODE BOBYQA fit: {:?}", ro.warnings);
@@ -492,8 +641,9 @@ fn transit_flip_flop_fit_matches_ode_twin() {
         ro.ofv
     );
     let rel = (ra.ofv - ro.ofv).abs() / ro.ofv.abs().max(1.0);
+    eprintln!("shorthand vs tight hand ODE BOBYQA: rel {rel:.2e}");
     assert!(
-        rel < 5e-3,
+        rel < 1e-7,
         "flip-flop shorthand converged OFV {:.4} vs ODE {:.4} (rel {:.2e})",
         ra.ofv,
         ro.ofv,
@@ -503,19 +653,13 @@ fn transit_flip_flop_fit_matches_ode_twin() {
 
 #[test]
 fn transit_with_lagtime_matches_ode() {
-    let pop = population(
-        vec![bolus(0.0, 100.0)],
-        vec![0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0],
-    );
+    let pop = population(vec![bolus(0.0, 100.0)], vec![0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0]);
     assert_equiv("lagtime", true, false, &pop, RTOL);
 }
 
 #[test]
 fn transit_with_bioavailability_matches_ode() {
-    let pop = population(
-        vec![bolus(0.0, 100.0)],
-        vec![0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0],
-    );
+    let pop = population(vec![bolus(0.0, 100.0)], vec![0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0]);
     assert_equiv("fbio", false, true, &pop, RTOL);
 }
 
@@ -544,13 +688,8 @@ fn transit_ofv_matches_ode() {
     let n = obs_t.len();
     let mut subjects = Vec::new();
     for (i, fac) in [0.85_f64, 1.0, 1.15].into_iter().enumerate() {
-        let mut s = common::subject(
-            &format!("{}", i + 1),
-            dose(),
-            obs_t.clone(),
-            vec![0.0; n],
-            vec![2; n],
-        );
+        let mut s =
+            common::subject(&format!("{}", i + 1), dose(), obs_t.clone(), vec![0.0; n], vec![2; n]);
         s.observations = preds.iter().map(|p| (p.pred * fac).max(1e-6)).collect();
         subjects.push(s);
     }
@@ -580,9 +719,7 @@ fn transit_ofv_matches_ode() {
 /// `fit()` the basic analytic transit model on `pop`, expecting an early `Err`.
 fn transit_fit_err(pop: &Population) -> String {
     let (an_src, _) = build_pair(false, false);
-    let model = parse_full_model(&an_src)
-        .expect("transit model parses")
-        .model;
+    let model = parse_full_model(&an_src).expect("transit model parses").model;
     fit(&model, pop, &model.default_params, &FitOptions::default())
         .expect_err("fit should reject the unsupported transit configuration")
         .to_string()
@@ -645,10 +782,8 @@ fn build_iov_pair() -> (String, String) {
 /// t=0) still has drug on board when occ 1's observations (t=13, 18) are taken, so occ 1's
 /// `KAPPA_CL` governs that tail — exactly the case a per-dose superposition gets wrong (#104).
 fn iov_subject() -> Population {
-    let mut pop = population(
-        vec![bolus(0.0, 100.0), bolus(12.0, 100.0)],
-        vec![1.0, 6.0, 13.0, 18.0],
-    );
+    let mut pop =
+        population(vec![bolus(0.0, 100.0), bolus(12.0, 100.0)], vec![1.0, 6.0, 13.0, 18.0]);
     pop.subjects[0].occasions = vec![0, 0, 1, 1];
     pop.subjects[0].dose_occasions = vec![0, 1];
     pop
@@ -666,12 +801,7 @@ fn transit_iov_multidose_matches_hand_written_ode_forcing() {
     let ode = parse_full_model(&ode_src).expect("ODE parses").model;
     // Occasion 0 = [0,24): doses at 0, 12; occasion 1 = [24,48): doses at 24, 36.
     let mut pop = population(
-        vec![
-            bolus(0.0, 100.0),
-            bolus(12.0, 100.0),
-            bolus(24.0, 100.0),
-            bolus(36.0, 100.0),
-        ],
+        vec![bolus(0.0, 100.0), bolus(12.0, 100.0), bolus(24.0, 100.0), bolus(36.0, 100.0)],
         vec![1.0, 6.0, 13.0, 20.0, 25.0, 30.0, 37.0, 44.0],
     );
     pop.subjects[0].occasions = vec![0, 0, 0, 0, 1, 1, 1, 1];
@@ -726,12 +856,8 @@ fn transit_iov_now_served_by_ode_equivalent() {
 #[test]
 fn transit_iov_matches_hand_written_ode_forcing() {
     let (an_src, ode_src) = build_iov_pair();
-    let an = parse_full_model(&an_src)
-        .expect("analytic IOV transit parses")
-        .model;
-    let ode = parse_full_model(&ode_src)
-        .expect("ODE IOV transit parses")
-        .model;
+    let an = parse_full_model(&an_src).expect("analytic IOV transit parses").model;
+    let ode = parse_full_model(&ode_src).expect("ODE IOV transit parses").model;
     let pop = iov_subject();
     let subject = &pop.subjects[0];
 
@@ -743,11 +869,7 @@ fn transit_iov_matches_hand_written_ode_forcing() {
     let pa = ferx_core::pk::predict_iov(&an, subject, theta, &eta_bsv, &kappas);
     let po = ferx_core::pk::predict_iov(&ode, subject, theta, &eta_bsv, &kappas);
     assert_eq!(pa.len(), po.len(), "prediction count mismatch");
-    assert_eq!(
-        pa.len(),
-        subject.obs_times.len(),
-        "one prediction per observation"
-    );
+    assert_eq!(pa.len(), subject.obs_times.len(), "one prediction per observation");
     // Kappa must actually move the predictions (guards against a silent kappa=0 path).
     let pa0 = ferx_core::pk::predict_iov(&an, subject, theta, &eta_bsv, &[vec![0.0], vec![0.0]]);
     assert!(
@@ -802,12 +924,8 @@ fn build_iov_on_v_pair() -> (String, String) {
 #[test]
 fn transit_iov_on_v_matches_hand_written_ode_forcing() {
     let (an_src, ode_src) = build_iov_on_v_pair();
-    let an = parse_full_model(&an_src)
-        .expect("analytic IOV-on-V transit parses")
-        .model;
-    let ode = parse_full_model(&ode_src)
-        .expect("ODE IOV-on-V transit parses")
-        .model;
+    let an = parse_full_model(&an_src).expect("analytic IOV-on-V transit parses").model;
+    let ode = parse_full_model(&ode_src).expect("ODE IOV-on-V transit parses").model;
     let pop = iov_subject();
     let subject = &pop.subjects[0];
     let theta = &an.default_params.theta;
@@ -816,11 +934,7 @@ fn transit_iov_on_v_matches_hand_written_ode_forcing() {
 
     let pa = ferx_core::pk::predict_iov(&an, subject, theta, &eta_bsv, &kappas);
     let po = ferx_core::pk::predict_iov(&ode, subject, theta, &eta_bsv, &kappas);
-    assert_eq!(
-        pa.len(),
-        subject.obs_times.len(),
-        "one prediction per observation"
-    );
+    assert_eq!(pa.len(), subject.obs_times.len(), "one prediction per observation");
     // κ on V must move the predictions (the κ-dependent obs_scale=V divisor and ke=CL/V).
     let pa0 = ferx_core::pk::predict_iov(&an, subject, theta, &eta_bsv, &[vec![0.0], vec![0.0]]);
     assert!(
@@ -852,21 +966,13 @@ fn transit_iov_without_twin_rejected() {
         CL = TVCL * exp(ETA_CL + KAPPA_CL)\n  V = TVV\n  NTR = TVNTR\n  MTT = TVMTT\n\n\
         [structural_model]\n  pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)\n\n\
         [error_model]\n  DV ~ proportional(PROP)\n";
-    let model = parse_full_model(src)
-        .expect("transit + [scaling] parses")
-        .model;
-    assert!(
-        model.absorption_ode_equivalent.is_none(),
-        "a [scaling] block suppresses the ODE twin"
-    );
+    let model = parse_full_model(src).expect("transit + [scaling] parses").model;
+    assert!(model.absorption_ode_equivalent.is_none(), "a [scaling] block suppresses the ODE twin");
     let pop = iov_subject();
     let e = fit(&model, &pop, &model.default_params, &FitOptions::default())
         .expect_err("twin-less IOV transit should be rejected")
         .to_string();
-    assert!(
-        e.contains("IOV"),
-        "expected an IOV-rejection message, got: {e}"
-    );
+    assert!(e.contains("IOV"), "expected an IOV-rejection message, got: {e}");
 }
 
 /// A plain `one_cpt_transit` model with time-varying covariates now **works**: the closed
@@ -878,10 +984,7 @@ fn transit_iov_without_twin_rejected() {
 fn transit_tv_covariate_now_served_by_ode_equivalent() {
     let (an_src, _) = build_pair(false, false);
     let model = parse_full_model(&an_src).expect("parses").model;
-    assert!(
-        model.absorption_ode_equivalent.is_some(),
-        "plain transit carries an ODE equivalent"
-    );
+    assert!(model.absorption_ode_equivalent.is_some(), "plain transit carries an ODE equivalent");
     let mut pop = population(vec![bolus(0.0, 100.0)], vec![1.0, 4.0]);
     // Give the subject time-varying covariates (non-empty per-observation maps).
     pop.subjects[0].obs_covariates = vec![
@@ -944,32 +1047,20 @@ fn transit_cmt_zero_is_the_default_depot_not_rejected() {
     let obs = vec![1.0, 4.0, 8.0];
     let depot = predict(
         &model,
-        &population(
-            vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
-            obs.clone(),
-        ),
+        &population(vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)], obs.clone()),
         &model.default_params,
     )
     .unwrap();
     let default_cmt = predict(
         &model,
-        &population(
-            vec![DoseEvent::new(0.0, 100.0, 0, 0.0, false, 0.0)],
-            obs.clone(),
-        ),
+        &population(vec![DoseEvent::new(0.0, 100.0, 0, 0.0, false, 0.0)], obs.clone()),
         &model.default_params,
     )
     .unwrap();
-    assert!(
-        depot.iter().any(|p| p.pred > 0.0),
-        "control must be non-trivial"
-    );
+    assert!(depot.iter().any(|p| p.pred > 0.0), "control must be non-trivial");
     assert_eq!(default_cmt.len(), depot.len());
     for (a, b) in default_cmt.iter().zip(depot.iter()) {
-        assert_eq!(
-            a.pred, b.pred,
-            "CMT=0 must predict like the CMT=1 depot dose"
-        );
+        assert_eq!(a.pred, b.pred, "CMT=0 must predict like the CMT=1 depot dose");
     }
     // CMT=2 is a genuine non-depot target and stays rejected.
     let central = DoseEvent::new(0.0, 100.0, 2, 0.0, false, 0.0);
@@ -999,13 +1090,8 @@ fn transit_ode_template_matches_pk() {
          [error_model]\n  DV ~ proportional(PROP)\n"
     );
     let pk = parse_full_model(&pk_src).expect("pk parses").model;
-    let tmpl = parse_full_model(&tmpl_src)
-        .expect("ode_template parses")
-        .model;
-    let pop = population(
-        vec![bolus(0.0, 100.0)],
-        vec![0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0],
-    );
+    let tmpl = parse_full_model(&tmpl_src).expect("ode_template parses").model;
+    let pop = population(vec![bolus(0.0, 100.0)], vec![0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0]);
     let pp = predict(&pk, &pop, &pk.default_params).unwrap();
     let pt = predict(&tmpl, &pop, &tmpl.default_params).unwrap();
     for (x, y) in pp.iter().zip(pt.iter()) {
@@ -1117,19 +1203,14 @@ fn transit_ss_dose_predicts_via_ode_twin() {
 /// record of the speed-up (#386). Runtimes are logged for the nightly record; the analytic
 /// path is the fast one (~28× locally at 50×12). Gated out of the per-PR job.
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn transit_analytic_vs_ode_fit_benchmark() {
     use ferx_core::simulate_with_seed;
     use std::time::Instant;
     let (an_src, ode_src) = build_pair(false, false);
     let an = parse_full_model(&an_src).unwrap().model;
     let ode = parse_full_model(&ode_src).unwrap().model;
-    let obs_t = vec![
-        0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0,
-    ];
+    let obs_t = vec![0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0];
     let n = obs_t.len();
     let subjects: Vec<_> = (1..=30)
         .map(|i| {
@@ -1142,10 +1223,7 @@ fn transit_analytic_vs_ode_fit_benchmark() {
             )
         })
         .collect();
-    let mut pop = Population {
-        subjects,
-        ..population(vec![bolus(0.0, 100.0)], obs_t.clone())
-    };
+    let mut pop = Population { subjects, ..population(vec![bolus(0.0, 100.0)], obs_t.clone()) };
     let sims = simulate_with_seed(&ode, &pop, &ode.default_params, 1, 12345).unwrap();
     for s in pop.subjects.iter_mut() {
         s.observations = sims
@@ -1266,10 +1344,7 @@ fn assert_equiv_2cpt(label: &str, lag: bool, fbio: bool, pop: &Population, rtol:
 
 #[test]
 fn two_cpt_transit_single_dose_matches_ode() {
-    let pop = population(
-        vec![bolus(0.0, 100.0)],
-        vec![0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0],
-    );
+    let pop = population(vec![bolus(0.0, 100.0)], vec![0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0]);
     assert_equiv_2cpt("2cpt single", false, false, &pop, RTOL);
 }
 
@@ -1284,19 +1359,13 @@ fn two_cpt_transit_multidose_matches_ode() {
 
 #[test]
 fn two_cpt_transit_with_lagtime_matches_ode() {
-    let pop = population(
-        vec![bolus(0.0, 100.0)],
-        vec![0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0],
-    );
+    let pop = population(vec![bolus(0.0, 100.0)], vec![0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0]);
     assert_equiv_2cpt("2cpt lagtime", true, false, &pop, RTOL);
 }
 
 #[test]
 fn two_cpt_transit_with_bioavailability_matches_ode() {
-    let pop = population(
-        vec![bolus(0.0, 100.0)],
-        vec![0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0],
-    );
+    let pop = population(vec![bolus(0.0, 100.0)], vec![0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0]);
     assert_equiv_2cpt("2cpt fbio", false, true, &pop, RTOL);
 }
 
@@ -1350,17 +1419,12 @@ fn two_cpt_transit_time_desugar_matches_hand_written_ode() {
     let sh = parse_full_model(&shorthand)
         .expect("2-cpt transit + TIME parses (was rejected before the twin existed)")
         .model;
-    let hd = parse_full_model(&hand_ode)
-        .expect("hand 2-cpt ODE parses")
-        .model;
+    let hd = parse_full_model(&hand_ode).expect("hand 2-cpt ODE parses").model;
     assert!(
         sh.ode_spec.is_none() && sh.absorption_ode_equivalent.is_some(),
         "2-cpt transit + TIME shorthand must carry an ODE equivalent (primary stays closed-form)"
     );
-    let pop = population(
-        vec![bolus(0.0, 100.0)],
-        vec![0.5, 2.0, 4.0, 5.9, 6.1, 8.0, 12.0, 24.0],
-    );
+    let pop = population(vec![bolus(0.0, 100.0)], vec![0.5, 2.0, 4.0, 5.9, 6.1, 8.0, 12.0, 24.0]);
     let ps = predict(&sh, &pop, &sh.default_params).unwrap();
     let ph = predict(&hd, &pop, &hd.default_params).unwrap();
     assert_eq!(ps.len(), ph.len());
@@ -1395,13 +1459,8 @@ fn two_cpt_transit_ofv_matches_ode() {
     let n = obs_t.len();
     let mut subjects = Vec::new();
     for (i, fac) in [0.85_f64, 1.0, 1.15].into_iter().enumerate() {
-        let mut s = common::subject(
-            &format!("{}", i + 1),
-            dose(),
-            obs_t.clone(),
-            vec![0.0; n],
-            vec![2; n],
-        );
+        let mut s =
+            common::subject(&format!("{}", i + 1), dose(), obs_t.clone(), vec![0.0; n], vec![2; n]);
         s.observations = preds.iter().map(|p| (p.pred * fac).max(1e-6)).collect();
         subjects.push(s);
     }
@@ -1457,11 +1516,7 @@ fn two_cpt_transit_short_fit_drives_analytic_sens() {
     opts.run_covariance_step = false;
     let r = fit(&model, &pop, &model.default_params, &opts)
         .expect("short 2cpt transit FOCEI fit should return Ok");
-    assert!(
-        r.ofv.is_finite(),
-        "2cpt transit fit OFV not finite: {}",
-        r.ofv
-    );
+    assert!(r.ofv.is_finite(), "2cpt transit fit OFV not finite: {}", r.ofv);
 }
 
 /// Two-compartment closed-form transit with an `SS=1` dose reroutes to its 2-cpt ODE twin
@@ -1474,70 +1529,71 @@ fn two_cpt_transit_steady_state_matches_ode() {
     assert_equiv_2cpt("2cpt ss", false, false, &pop, ACCUM_RTOL);
 }
 
-/// Flip-flop regime (fast macro-rate `α ≥ KTR`): the analytic 2-cpt transit closed
-/// form returns an identically-zero profile, which silently degenerates a
-/// proportional-error objective. `check_model_data_warnings` must surface a
-/// `W_TRANSIT_FLIP_FLOP` typical-value warning (#634 review finding 3). A huge MTT
-/// (→ tiny `KTR = (n+1)/mtt`) pushes the typical disposition into that regime.
+/// T9 (#3258): a 2-cpt transit model in the flip-flop regime (fast macro-rate `α ≥ KTR`) at
+/// its typical values raises no flip-flop diagnostic — its closed form serves that regime —
+/// while the inverse-Gaussian model with the same disposition past its own abscissa still
+/// raises `W_IG_FLIP_FLOP` (the discriminator and its negative). A huge MTT (→ tiny
+/// `KTR = (n+1)/mtt`) pushes the typical disposition into the regime. Dies when the transit
+/// arm of `absorption_flip_flop_at` or the transit `W_TRANSIT_FLIP_FLOP` branch is restored
+/// (first assertion), or when the IG warning is dropped with it (second).
 #[test]
-fn two_cpt_transit_flip_flop_warns() {
+fn two_cpt_transit_flip_flop_does_not_warn_but_ig_still_does() {
     use ferx_core::api::check_model_data_warnings;
     let (an_src, _) = build_pair_2cpt(false, false);
-    let mut model = parse_full_model(&an_src).expect("parses").model;
-    let mtt_i = model
-        .default_params
-        .theta_names
-        .iter()
-        .position(|n| n == "TVMTT")
-        .expect("has TVMTT");
-    model.default_params.theta[mtt_i] = 50.0; // KTR = 4/50 = 0.08 < α ≈ 0.19
+    let ig_src = an_src.replace("  MTT = TVMTT\n", "  MTT = TVMTT\n  CV2 = 0.5\n").replace(
+        "pk two_cpt_transit(cl=CL, v1=V1, q=Q, v2=V2, n=NTR, mtt=MTT)",
+        "pk two_cpt_ig(cl=CL, v1=V1, q=Q, v2=V2, mat=MTT, cv2=CV2)",
+    );
     let pop = population(vec![bolus(0.0, 100.0)], vec![1.0, 4.0, 8.0]);
-    let diags = check_model_data_warnings(&model, &pop, &model.default_params);
-    assert!(
-        diags.iter().any(|d| d.code == "W_TRANSIT_FLIP_FLOP"),
-        "expected W_TRANSIT_FLIP_FLOP, got: {:?}",
-        diags.iter().map(|d| &d.code).collect::<Vec<_>>()
-    );
-    // And the valid default (small MTT) must *not* warn.
-    let clean = parse_full_model(&an_src).expect("parses").model;
-    let ok = check_model_data_warnings(&clean, &pop, &clean.default_params);
-    assert!(
-        !ok.iter().any(|d| d.code == "W_TRANSIT_FLIP_FLOP"),
-        "in-domain params must not warn flip-flop"
-    );
+    for (family, src) in [("transit", &an_src), ("ig", &ig_src)] {
+        let mut model = parse_full_model(src).expect("parses").model;
+        let mtt_i =
+            model.default_params.theta_names.iter().position(|n| n == "TVMTT").expect("TVMTT");
+        // KTR = 4/50 = 0.08 and IG's 1/(2·50·0.5) = 0.02, both < α ≈ 0.19.
+        model.default_params.theta[mtt_i] = 50.0;
+        let diags = check_model_data_warnings(&model, &pop, &model.default_params);
+        let flip: Vec<_> = diags.iter().filter(|d| d.message.contains("flip-flop")).collect();
+        if family == "transit" {
+            assert!(flip.is_empty(), "transit has no flip-flop diagnostic, got: {flip:?}");
+        } else {
+            assert!(
+                flip.len() == 1 && flip[0].code == "W_IG_FLIP_FLOP",
+                "the IG model past its abscissa still warns: {diags:?}"
+            );
+            assert!(!flip[0].message.contains("transit"), "{}", flip[0].message);
+        }
+    }
 }
 
-/// 2-cpt flip-flop (`α ≥ KTR`): like [`transit_flip_flop_routes_to_ode_twin`] but
-/// for the 2-cpt closed form (whose domain guard is on the fast macro-rate `α`).
-/// A huge MTT (→ tiny KTR) puts the typical profile in the flip-flop regime; the
-/// closed-form model must then predict its ODE twin's non-zero profile rather than
-/// the clamped 0.
+/// 2-cpt flip-flop (`α ≥ KTR`): like [`transit_flip_flop_closed_form_matches_ode_and_nonmem`]
+/// but for the 2-cpt closed form. A huge MTT (→ tiny KTR) puts the typical profile in the
+/// flip-flop regime; the closed form serves it (#3258) and predicts the hand-written ODE's
+/// non-zero profile, not the clamped 0 it used to.
 #[test]
-fn two_cpt_transit_flip_flop_routes_to_ode_twin() {
+fn two_cpt_transit_flip_flop_closed_form_matches_ode() {
     let (an_src, ode_src) = build_pair_2cpt(false, false);
-    let mut an = parse_full_model(&an_src)
-        .expect("2-cpt transit parses")
-        .model;
+    let mut an = parse_full_model(&an_src).expect("2-cpt transit parses").model;
     let mut ode = parse_full_model(&ode_src).expect("2-cpt ODE parses").model;
     // MTT = 50 ⇒ KTR = (n+1)/mtt = 0.08 < α ≈ 0.19 (flip-flop), on both models.
     for m in [&mut an, &mut ode] {
-        let i = m
-            .default_params
-            .theta_names
-            .iter()
-            .position(|n| n == "TVMTT")
-            .expect("has TVMTT");
+        let i = m.default_params.theta_names.iter().position(|n| n == "TVMTT").expect("has TVMTT");
         m.default_params.theta[i] = 50.0;
     }
     assert!(
         an.ode_spec.is_none() && an.absorption_ode_equivalent.is_some(),
         "2-cpt flip-flop shorthand keeps a closed-form primary + an ODE twin"
     );
-
-    let pop = population(
-        vec![bolus(0.0, 100.0)],
-        vec![2.0, 8.0, 24.0, 48.0, 96.0, 168.0],
+    assert!(
+        ferx_core::pk::compute_predictions_with_tv(
+            &an,
+            &population(vec![bolus(0.0, 100.0)], vec![2.0]).subjects[0],
+            &an.default_params.theta,
+            &[0.0],
+        )[0] > 0.0,
+        "the closed form itself serves the flip-flop regime"
     );
+
+    let pop = population(vec![bolus(0.0, 100.0)], vec![2.0, 8.0, 24.0, 48.0, 96.0, 168.0]);
     let pa = predict(&an, &pop, &an.default_params).unwrap();
     let po = predict(&ode, &pop, &ode.default_params).unwrap();
     assert_eq!(pa.len(), po.len());
@@ -1551,100 +1607,42 @@ fn two_cpt_transit_flip_flop_routes_to_ode_twin() {
         );
     }
     assert!(
-        pa.iter().map(|p| p.pred).fold(0.0_f64, f64::max) > 0.1,
-        "2-cpt flip-flop predictions must be non-zero (closed form clamps to 0)"
-    );
-
-    // Twin-carrying flip-flop: the warning is the *informational* auto-routed one.
-    let diags = ferx_core::api::check_model_data_warnings(&an, &pop, &an.default_params);
-    let w = diags
-        .iter()
-        .find(|d| d.code == "W_TRANSIT_FLIP_FLOP")
-        .expect("flip-flop warns");
-    assert!(
-        w.message.contains("automatically evaluates"),
-        "twin flip-flop must be informational (auto-routed), got: {}",
-        w.message
+        pa.iter().all(|p| p.pred.is_finite()) && pa.iter().any(|p| p.pred > 0.1),
+        "2-cpt flip-flop predictions must be non-zero (the closed form used to clamp to 0)"
     );
 }
 
 /// A flip-flop transit model made twin-less by a user `[scaling]` block (or `[odes]` /
-/// `[initial_conditions]`) cannot be desugared to an ODE twin, so there is nothing to reroute
-/// to. Rather than silently returning a zero profile, it is a **hard error** at every entry
-/// point (#776): `fit()` returns `Err` and no `W_TRANSIT_FLIP_FLOP` warning fires (that
-/// informational note is reserved for the twin-carrying, auto-rerouted case). (A `lagtime=` /
-/// `f=` transit model now gets a twin and auto-routes instead — see #735.)
+/// `[initial_conditions]`) has no ODE twin, and needs none: its closed form serves the
+/// flip-flop regime (#3258). It used to be refused at every entry point (`E_TRANSIT_FLIP_FLOP`,
+/// #776); now `fit()`, `predict()` and `simulate()` all run, the predictions are the
+/// closed form's non-zero profile, and no flip-flop diagnostic fires. Dies when the twin-less
+/// refusal or the 1-cpt clamp is restored.
 #[test]
-fn transit_flip_flop_without_twin_is_rejected() {
-    // ke = CL/V = 0.5 ≥ KTR = 4/20 = 0.2 (flip-flop); the [scaling] block declines the
-    // desugar, so there is no ODE twin to reroute to — a hard error (#776), not a warning.
-    let src = TWIN_LESS_FLIP_FLOP_SRC;
-    let model = parse_full_model(src)
-        .expect("[scaling] transit parses")
-        .model;
+fn transit_flip_flop_without_twin_fits_predicts_and_simulates() {
+    // ke = CL/V = 0.5 ≥ KTR = 4/20 = 0.2 (flip-flop); the [scaling] block declines the desugar.
+    let model = parse_full_model(TWIN_LESS_FLIP_FLOP_SRC).expect("[scaling] transit parses").model;
     assert!(
         model.absorption_ode_equivalent.is_none(),
         "a [scaling] transit model has no ODE twin (the desugar declines it)"
     );
     // The inert `obs_scale = 1` must not double-scale the closed form (no #712 warning).
     assert!(
-        !model
-            .parse_warnings
-            .iter()
-            .any(|w| w.contains("divides by")),
+        !model.parse_warnings.iter().any(|w| w.contains("divides by")),
         "twin-less fixture must not emit the obs_scale double-scale warning: {:?}",
         model.parse_warnings
     );
     let pop = population(vec![bolus(0.0, 100.0)], vec![1.0, 4.0, 12.0]);
-
-    // fit() rejects it with a clear, actionable error (not a silent zero-degenerate fit).
-    let e = fit(&model, &pop, &model.default_params, &FitOptions::default())
-        .expect_err("twin-less flip-flop must be rejected")
-        .to_string();
-    assert!(
-        e.contains("flip-flop") && e.contains("no ODE twin"),
-        "expected an actionable twin-less flip-flop error, got: {e}"
-    );
-
-    // It is an error now — no longer surfaced as the informational W_TRANSIT_FLIP_FLOP
-    // warning (that warning is reserved for the twin-carrying, auto-rerouted case).
+    let preds = predict(&model, &pop, &model.default_params).expect("predict() serves it");
+    assert!(preds.iter().all(|p| p.pred > 0.0 && p.pred.is_finite()), "{preds:?}");
+    ferx_core::simulate_with_seed(&model, &pop, &model.default_params, 1, 42)
+        .expect("simulate_with_seed() serves it");
+    let opts = FitOptions { outer_maxiter: 2, ..FitOptions::default() };
+    fit(&model, &pop, &model.default_params, &opts).expect("fit() serves it");
     let diags = ferx_core::api::check_model_data_warnings(&model, &pop, &model.default_params);
     assert!(
-        !diags.iter().any(|d| d.code == "W_TRANSIT_FLIP_FLOP"),
-        "twin-less flip-flop is a hard error, not a warning"
-    );
-}
-
-/// The twin-less flip-flop reject also fires on the `predict()` path — via a panic,
-/// mirroring the other transit-support rejects (`assert_transit_support`) (#776).
-#[test]
-fn transit_flip_flop_without_twin_errs_in_predict() {
-    let model = parse_full_model(TWIN_LESS_FLIP_FLOP_SRC)
-        .expect("[scaling] transit parses")
-        .model;
-    let pop = population(vec![bolus(0.0, 100.0)], vec![1.0, 4.0, 12.0]);
-    let err =
-        predict(&model, &pop, &model.default_params).expect_err("predict() must refuse this input");
-    assert!(
-        err.to_string().contains("flip-flop regime"),
-        "unexpected Err: {err}"
-    );
-}
-
-/// The reject also fires on the `simulate()` path — a panic through the
-/// `simulate_inner_with_draw` chokepoint, mirroring the other transit-support
-/// rejects (#776).
-#[test]
-fn transit_flip_flop_without_twin_errs_in_simulate() {
-    let model = parse_full_model(TWIN_LESS_FLIP_FLOP_SRC)
-        .expect("[scaling] transit parses")
-        .model;
-    let pop = population(vec![bolus(0.0, 100.0)], vec![1.0, 4.0, 12.0]);
-    let err = ferx_core::simulate_with_seed(&model, &pop, &model.default_params, 1, 42)
-        .expect_err("simulate_with_seed() must refuse this input");
-    assert!(
-        err.to_string().contains("flip-flop regime"),
-        "unexpected Err: {err}"
+        !diags.iter().any(|d| d.message.contains("flip-flop")),
+        "no flip-flop diagnostic for transit: {diags:?}"
     );
 }
 
@@ -1692,10 +1690,7 @@ fn transit_flipflop_lag_f_autoroutes_and_matches_twin() {
         "a flip-flop lag/f transit closed form must now auto-route to an ODE twin (#735)"
     );
     let ode = parse_full_model(&ode_src).expect("ODE parses").model;
-    let pop = population(
-        vec![bolus(0.0, 100.0)],
-        vec![1.0, 2.0, 4.0, 8.0, 12.0, 24.0],
-    );
+    let pop = population(vec![bolus(0.0, 100.0)], vec![1.0, 2.0, 4.0, 8.0, 12.0, 24.0]);
     let pa = predict(&an, &pop, &an.default_params).unwrap();
     let po = predict(&ode, &pop, &ode.default_params).unwrap();
     assert_eq!(pa.len(), po.len());
@@ -1735,17 +1730,10 @@ fn transit_flipflop_noncanonical_lag_f_alias_matches_canonical() {
              [error_model]\n  DV ~ proportional(PROP)\n"
         )
     };
-    let canonical = parse_full_model(&mk("LAGTIME", "F"))
-        .expect("canonical parses")
-        .model;
-    let aliased = parse_full_model(&mk("LAG", "FBIO"))
-        .expect("aliased parses")
-        .model;
+    let canonical = parse_full_model(&mk("LAGTIME", "F")).expect("canonical parses").model;
+    let aliased = parse_full_model(&mk("LAG", "FBIO")).expect("aliased parses").model;
     assert!(aliased.absorption_ode_equivalent.is_some());
-    let pop = population(
-        vec![bolus(0.0, 100.0)],
-        vec![1.0, 2.0, 4.0, 8.0, 12.0, 24.0],
-    );
+    let pop = population(vec![bolus(0.0, 100.0)], vec![1.0, 2.0, 4.0, 8.0, 12.0, 24.0]);
     let pc = predict(&canonical, &pop, &canonical.default_params).unwrap();
     let pl = predict(&aliased, &pop, &aliased.default_params).unwrap();
     assert_eq!(pc.len(), pl.len());
@@ -1829,11 +1817,12 @@ V1 = TVF\n\n\
     );
 }
 
-/// #735 collision guard: the declined-twin flip-flop `f=V1` model reaches the *clean* twin-less
-/// flip-flop rejection (`predict()` returns an `Err` naming the "flip-flop regime"), NOT the
-/// internal "same PK slot" build panic it hit before the guard.
+/// #735 collision guard: the declined-twin flip-flop `f=V1` model predicts, NOT the internal
+/// "same PK slot" build panic it hit before the guard. It used to reach the twin-less flip-flop
+/// refusal; since #3258 the closed form serves flip-flop, so `predict()` returns its profile:
+/// `F = 0.7` times the same model without `f`.
 #[test]
-fn transit_flipflop_f_param_named_disposition_slot_predict_errs_cleanly() {
+fn transit_flipflop_f_param_named_disposition_slot_predicts_in_closed_form() {
     let src = "\
 [parameters]\n  theta TVCL(2.0, 0.001, 50.0)\n  theta TVV(4.0, 0.1, 500.0)\n  \
 theta TVNTR(3.0, 0.0, 20.0)\n  theta TVMTT(20.0, 0.05, 200.0)\n  theta TVF(0.7, 0.01, 1.0)\n  \
@@ -1844,12 +1833,12 @@ V1 = TVF\n\n\
 [error_model]\n  DV ~ proportional(PROP)\n";
     let model = parse_full_model(src).expect("parses").model;
     let pop = population(vec![bolus(0.0, 100.0)], vec![1.0, 4.0, 12.0]);
-    let err =
-        predict(&model, &pop, &model.default_params).expect_err("predict() must refuse this input");
-    assert!(
-        err.to_string().contains("flip-flop regime"),
-        "unexpected Err: {err}"
-    );
+    let got = predict(&model, &pop, &model.default_params).expect("predict() serves it");
+    let no_f = parse_full_model(&src.replace(", f=V1)", ")")).expect("parses").model;
+    let want = predict(&no_f, &pop, &no_f.default_params).expect("predict() serves it");
+    for (g, w) in got.iter().zip(&want) {
+        assert!(w.pred > 0.0 && (g.pred - 0.7 * w.pred).abs() <= 1e-12 * w.pred, "{g:?} vs {w:?}");
+    }
 }
 
 /// #735 shadow guard, **stray reserved-name** case (exercises the `f` arm's decline branch): an
@@ -1977,17 +1966,10 @@ fn build_iov_pair_2cpt() -> (String, String) {
 #[test]
 fn two_cpt_transit_iov_matches_hand_written_ode_forcing() {
     let (an_src, ode_src) = build_iov_pair_2cpt();
-    let an = parse_full_model(&an_src)
-        .expect("analytic 2cpt IOV transit parses")
-        .model;
-    let ode = parse_full_model(&ode_src)
-        .expect("ODE 2cpt IOV transit parses")
-        .model;
+    let an = parse_full_model(&an_src).expect("analytic 2cpt IOV transit parses").model;
+    let ode = parse_full_model(&ode_src).expect("ODE 2cpt IOV transit parses").model;
     assert_eq!(an.n_kappa, 1);
-    assert!(
-        an.absorption_ode_equivalent.is_some(),
-        "2cpt IOV transit carries an ODE twin"
-    );
+    assert!(an.absorption_ode_equivalent.is_some(), "2cpt IOV transit carries an ODE twin");
     let pop = iov_subject();
     let subject = &pop.subjects[0];
     assert!(
@@ -2051,19 +2033,14 @@ fn two_cpt_transit_tv_covariate_now_served_by_ode_equivalent() {
 /// forcing on a 2-cpt disposition must converge to the **same** estimates on identical
 /// simulated data (fit-level equivalence + the speed record, #386 PR D). Gated.
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn two_cpt_transit_analytic_vs_ode_fit_benchmark() {
     use ferx_core::simulate_with_seed;
     use std::time::Instant;
     let (an_src, ode_src) = build_pair_2cpt(false, false);
     let an = parse_full_model(&an_src).unwrap().model;
     let ode = parse_full_model(&ode_src).unwrap().model;
-    let obs_t = vec![
-        0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0,
-    ];
+    let obs_t = vec![0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0];
     let n = obs_t.len();
     let subjects: Vec<_> = (1..=30)
         .map(|i| {
@@ -2076,10 +2053,7 @@ fn two_cpt_transit_analytic_vs_ode_fit_benchmark() {
             )
         })
         .collect();
-    let mut pop = Population {
-        subjects,
-        ..population(vec![bolus(0.0, 100.0)], obs_t.clone())
-    };
+    let mut pop = Population { subjects, ..population(vec![bolus(0.0, 100.0)], obs_t.clone()) };
     let sims = simulate_with_seed(&ode, &pop, &ode.default_params, 1, 12345).unwrap();
     for s in pop.subjects.iter_mut() {
         s.observations = sims
@@ -2138,13 +2112,8 @@ fn two_cpt_transit_ode_template_matches_pk() {
          [error_model]\n  DV ~ proportional(PROP)\n"
     );
     let pk = parse_full_model(&pk_src).expect("pk parses").model;
-    let tmpl = parse_full_model(&tmpl_src)
-        .expect("ode_template parses")
-        .model;
-    let pop = population(
-        vec![bolus(0.0, 100.0)],
-        vec![0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0],
-    );
+    let tmpl = parse_full_model(&tmpl_src).expect("ode_template parses").model;
+    let pop = population(vec![bolus(0.0, 100.0)], vec![0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0]);
     let pp = predict(&pk, &pop, &pk.default_params).unwrap();
     let pt = predict(&tmpl, &pop, &tmpl.default_params).unwrap();
     for (x, y) in pp.iter().zip(pt.iter()) {
@@ -2168,10 +2137,6 @@ fn two_cpt_transit_compartment_names() {
     let m = parse_full_model(&an_src).unwrap().model;
     assert_eq!(
         m.analytical_compartment_names(),
-        &[
-            "depot".to_string(),
-            "central".to_string(),
-            "peripheral".to_string()
-        ]
+        &["depot".to_string(), "central".to_string(), "peripheral".to_string()]
     );
 }

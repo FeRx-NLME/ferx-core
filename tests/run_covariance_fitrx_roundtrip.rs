@@ -38,9 +38,16 @@
 //! A platform on which Laplace also lands bit-identical fails the premise loudly; it
 //! cannot pass without testing anything.
 //!
+//! Since #2706 the premise also holds by construction, on a row of its own: the Laplace
+//! FD-R fit's packed vector is swapped for a neighbour within a few ulps that unpacks to the
+//! same reported estimates bit for bit (so it is still `Usable`) but is not `pack(params)`.
+//! A round-off-level change upstream of the fit (#2706 moved every fixture row's end point
+//! onto one that round-trips) can no longer leave the set without a discriminating row.
+//!
 //! Mutations — route `PackedEstimate::Usable` to the fallback arm in `run_covariance`:
 //! the claim dies on the first row whose premise holds (warfarin FOCE on macOS arm64,
-//! #1929; warfarin Laplace on Linux/aarch64, #1847). `load_fit` reads
+//! #1929; warfarin Laplace on Linux/aarch64, #1847), and the constructed row finds no
+//! neighbour that moves the step (measured, #2706). `load_fit` reads
 //! `packed_estimate: None`: the bundle assert dies first, on row one; with that assert
 //! removed, the claim dies on the same row as above.
 //!
@@ -63,53 +70,18 @@ const MIN_DISCRIMINATING: usize = 1;
 /// (`analytic_cov_hessian = false`) amplify that change by the stencil's `ε/h²`, so they
 /// discriminate by construction; the claim is asserted on every row either way.
 const ROWS: [(&str, &str, EstimationMethod, bool); 7] = [
-    (
-        "examples/warfarin.ferx",
-        "data/warfarin.csv",
-        EstimationMethod::Foce,
-        true,
-    ),
-    (
-        "examples/two_cpt_oral_cov.ferx",
-        "data/two_cpt_oral_cov.csv",
-        EstimationMethod::FoceI,
-        true,
-    ),
+    ("examples/warfarin.ferx", "data/warfarin.csv", EstimationMethod::Foce, true),
+    ("examples/two_cpt_oral_cov.ferx", "data/two_cpt_oral_cov.csv", EstimationMethod::FoceI, true),
     // Review r1 #3: the docs' Laplace claim.
-    (
-        "examples/warfarin.ferx",
-        "data/warfarin.csv",
-        EstimationMethod::Laplace,
-        true,
-    ),
+    ("examples/warfarin.ferx", "data/warfarin.csv", EstimationMethod::Laplace, true),
     // The issue's "done when" fixture.
-    (
-        "examples/warfarin_iov.ferx",
-        "data/warfarin_iov.csv",
-        EstimationMethod::FoceI,
-        true,
-    ),
-    (
-        "examples/warfarin.ferx",
-        "data/warfarin.csv",
-        EstimationMethod::Foce,
-        false,
-    ),
-    (
-        "examples/two_cpt_oral_cov.ferx",
-        "data/two_cpt_oral_cov.csv",
-        EstimationMethod::FoceI,
-        false,
-    ),
+    ("examples/warfarin_iov.ferx", "data/warfarin_iov.csv", EstimationMethod::FoceI, true),
+    ("examples/warfarin.ferx", "data/warfarin.csv", EstimationMethod::Foce, false),
+    ("examples/two_cpt_oral_cov.ferx", "data/two_cpt_oral_cov.csv", EstimationMethod::FoceI, false),
     // The premise row: the Laplace fit's packed vector does not survive `pack(unpack(x))`
     // (log-packed TVKA moves one ulp through `ln(exp(x))`), and the FD stencil steps from
     // that vector, so without it every stencil point moves.
-    (
-        "examples/warfarin.ferx",
-        "data/warfarin.csv",
-        EstimationMethod::Laplace,
-        false,
-    ),
+    ("examples/warfarin.ferx", "data/warfarin.csv", EstimationMethod::Laplace, false),
 ];
 
 struct Fitted {
@@ -121,11 +93,7 @@ struct Fitted {
 
 /// `row` labels every panic: two rows share `model_path` (warfarin FOCE and Laplace).
 fn fit_inline(
-    row: &str,
-    model_path: &str,
-    data_path: &str,
-    method: EstimationMethod,
-    analytic_cov: bool,
+    row: &str, model_path: &str, data_path: &str, method: EstimationMethod, analytic_cov: bool,
 ) -> Fitted {
     let prep =
         prepare_run(model_path, Some(data_path)).unwrap_or_else(|e| panic!("{row}: prepare: {e}"));
@@ -146,29 +114,14 @@ fn fit_inline(
         "{row}: the engine this file names moved: {}",
         fit.gradient_method_inner
     );
-    assert!(
-        fit.packed_estimate.is_some(),
-        "{row}: a packed-space fit must carry packed_estimate"
-    );
-    Fitted {
-        model,
-        population,
-        fit,
-        analytic_cov,
-    }
+    assert!(fit.packed_estimate.is_some(), "{row}: a packed-space fit must carry packed_estimate");
+    Fitted { model, population, fit, analytic_cov }
 }
 
 fn reload(f: &Fitted) -> FitResult {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fit.fitrx");
-    save_fit(
-        &f.fit,
-        &f.population,
-        "model\n",
-        &path,
-        SaveFitOptions::default(),
-    )
-    .expect("save_fit");
+    save_fit(&f.fit, &f.population, "model\n", &path, SaveFitOptions::default()).expect("save_fit");
     load_fit(&path).expect("load_fit").fit
 }
 
@@ -191,15 +144,9 @@ fn bits_of(fit: &FitResult, what: &str) -> (Vec<u64>, Vec<u64>) {
         .as_ref()
         .unwrap_or_else(|| panic!("{what}: covariance step produced no matrix"));
     assert!(cov.iter().all(|x| x.is_finite()), "{what}: non-finite cov");
-    let se = fit
-        .se_theta
-        .as_ref()
-        .unwrap_or_else(|| panic!("{what}: no se_theta"));
+    let se = fit.se_theta.as_ref().unwrap_or_else(|| panic!("{what}: no se_theta"));
     assert!(se.iter().all(|x| x.is_finite()), "{what}: non-finite se");
-    (
-        cov.iter().map(|x| x.to_bits()).collect(),
-        se.iter().map(|x| x.to_bits()).collect(),
-    )
+    (cov.iter().map(|x| x.to_bits()).collect(), se.iter().map(|x| x.to_bits()).collect())
 }
 
 /// Max |Δ| of two bit vectors read back as `f64`. Both sides are finite (`bits_of`),
@@ -216,11 +163,7 @@ fn max_gap(a: &[u64], b: &[u64]) -> f64 {
 /// reload (no packed vector) and the inline step when their bits differ, `None` when
 /// they are bit-identical.
 fn roundtrip_row(
-    row: &str,
-    model_path: &str,
-    data_path: &str,
-    method: EstimationMethod,
-    analytic_cov: bool,
+    row: &str, model_path: &str, data_path: &str, method: EstimationMethod, analytic_cov: bool,
 ) -> Option<f64> {
     let f = fit_inline(row, model_path, data_path, method, analytic_cov);
     let inline = bits_of(&f.fit, &format!("{row} inline"));
@@ -230,10 +173,7 @@ fn roundtrip_row(
             .packed_estimate
             .as_deref()
             .map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()),
-        f.fit
-            .packed_estimate
-            .as_deref()
-            .map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()),
+        f.fit.packed_estimate.as_deref().map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()),
         "{row}: the bundle must carry the packed vector bit for bit"
     );
     assert!(
@@ -263,6 +203,61 @@ fn reload_repeats_inline_covariance() {
                 identical.push(row);
             }
         }
+    }
+    // A row whose premise holds by construction (#2706). The fixture rows' premises rest on
+    // their end point failing `pack(unpack(x))` by an ulp, which moves with the platform
+    // (#1929) and with any round-off-level change upstream. Here the Laplace FD-R fit's
+    // packed vector is replaced by a neighbour that unpacks to the *same* reported θ, Ω, σ
+    // bit for bit (so `run_covariance` must take it as the fit's own, `Usable`) but is not
+    // `pack(params)`: the legacy re-pack cannot land on it, and the FD stencil steps from
+    // it. Such neighbours exist wherever `exp` or the Cholesky map several floats to one
+    // value; the first one found within a few ulps of each coordinate is used.
+    {
+        let row = "examples/warfarin.ferx Laplace (FD R), a packed neighbour of the same estimates";
+        let mut f = fit_inline(
+            row,
+            "examples/warfarin.ferx",
+            "data/warfarin.csv",
+            EstimationMethod::Laplace,
+            false,
+        );
+        let x0 = f.fit.packed_estimate.clone().expect("packed");
+        let mut legacy_fit = f.fit.clone();
+        legacy_fit.packed_estimate = None;
+        let legacy = covariance_bits(&f, &legacy_fit, &format!("{row} legacy"));
+        let mut found = None;
+        'search: for k in 0..x0.len() {
+            let (mut up, mut down) = (x0[k], x0[k]);
+            for _ in 0..8 {
+                up = up.next_up();
+                down = down.next_down();
+                for v in [up, down] {
+                    f.fit.packed_estimate.as_mut().unwrap()[k] = v;
+                    let inline = covariance_bits(&f, &f.fit, &format!("{row} inline"));
+                    if inline != legacy {
+                        found = Some(inline);
+                        break 'search;
+                    }
+                }
+            }
+            f.fit.packed_estimate.as_mut().unwrap()[k] = x0[k];
+        }
+        let inline = found.unwrap_or_else(|| {
+            panic!(
+                "{row}: no packed neighbour within 8 ulps both unpacks to the estimates and \
+                 moves the step"
+            )
+        });
+        let reloaded = covariance_bits(&f, &reload(&f), &format!("{row} reloaded"));
+        assert!(
+            reloaded == inline,
+            "{row}: claim — run_covariance on the reloaded fit must repeat the in-memory step"
+        );
+        eprintln!(
+            "premise {row}: max |legacy - inline| = {:e}",
+            max_gap(&legacy.0, &inline.0).max(max_gap(&legacy.1, &inline.1))
+        );
+        discriminating.push(row.to_string());
     }
     eprintln!("premise held on {discriminating:?}; failed on {identical:?}");
     assert!(

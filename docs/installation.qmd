@@ -5,16 +5,21 @@ description: "Install ferx on Linux, macOS, or Windows; build the Rust NLME engi
 
 # Installation
 
-ferx-core builds with a recent **nightly** Rust toolchain (pinned in
-`rust-toolchain.toml`) — `cargo build` is all you need. The exact FOCE/FOCEI
-and HMC gradients come from hand-rolled analytic `Dual2` sensitivities where
-available, with finite differences used elsewhere. A stock nightly suffices.
+ferx-core builds on the standard **stable** Rust toolchain, which its
+`rust-toolchain.toml` pins, so inside the checkout `cargo build` is all you
+need and rustup fetches anything missing for you. rustup does not update a
+stable you already have, so if rustup was installed before, run
+`rustup update stable` first. The exact FOCE/FOCEI and HMC
+gradients come from hand-rolled analytic `Dual2` sensitivities where
+available, with finite differences used elsewhere. The
+[ferx R package](#installing-the-ferx-r-package) builds on stable too.
 
 Pick your platform:
 
 - [**Linux**](#linux) — fully supported
 - [**macOS**](#macos) — supported (Intel and Apple Silicon)
 - [**Windows**](#windows) — supported (native, or via WSL2)
+- [**Docker**](#docker) — the `ferx` CLI without installing Rust
 
 ---
 
@@ -25,10 +30,9 @@ Pick your platform:
 Tested on Ubuntu 22.04/24.04; other distributions work with package-manager adjustments.
 
 ```bash
-# rustup + nightly (provides cargo):
+# rustup, which installs stable Rust (provides cargo):
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
-rustup toolchain install nightly --profile minimal
 
 # Build tools + the NLopt C library (the only non-Rust dependency):
 sudo apt update
@@ -46,16 +50,15 @@ Supported on Intel and Apple Silicon.
 xcode-select --install          # Xcode Command Line Tools (clang, git)
 brew install nlopt
 
+# rustup, which installs stable Rust (provides cargo):
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
-rustup toolchain install nightly --profile minimal
 ```
 
 ### Windows
 
 ferx-core builds natively on Windows with the MSVC toolchain. Install
-[rustup](https://rustup.rs) and a nightly toolchain (`rustup toolchain install
-nightly`); the NLopt crate builds via CMake (install the
+[rustup](https://rustup.rs), which installs the stable toolchain; the NLopt crate builds via CMake (install the
 [Build Tools for Visual Studio](https://visualstudio.microsoft.com/downloads/) if
 the link step complains). WSL2 with the [Linux](#linux) instructions also works
 and is convenient if you already use a Unix workflow.
@@ -136,9 +139,57 @@ This should print a successful model fit with parameter estimates.
 
 ---
 
+## Docker
+
+To use the `ferx` CLI without installing Rust, run the public image
+`ghcr.io/ferx-nlme/ferx-r` (`linux/amd64` and `linux/arm64`). It is published
+from the ferx-r repository and carries R, the ferx R package and the `ferx` binary. The
+binary is built with the `ci`, `nn` and `survival` features, at the ferx-core
+commit that ferx-r's `src/rust/Cargo.lock` pins.
+
+Mount your project at `/work`, the image's working directory:
+
+```bash
+docker run --rm -v "$PWD:/work" ghcr.io/ferx-nlme/ferx-r:latest \
+  ferx model.ferx --data data.csv
+docker run --rm -v "$PWD:/work" ghcr.io/ferx-nlme/ferx-r:latest \
+  ferx check model.ferx
+```
+
+That commit can lag ferx-core `main`, so a CLI flag or model-file feature
+described in this book may not be in the image yet. To see which ferx-core
+commit the image contains, and compare it with the feature you need:
+
+```bash
+docker run --rm ghcr.io/ferx-nlme/ferx-r:latest cat /usr/local/share/ferx-core-rev
+```
+
+The `latest` tag is the newest ferx-r `main` build and moves. From ferx-r 0.5.0
+on, `release` follows the newest release and `X.Y.Z` names one release; a
+version tag is never replaced, so pin one for reproducible work.
+
+When several containers share a node, pass `--threads N` to match the cores each
+job was given. Inside a container ferx does not see a Kubernetes CPU request
+without a limit, or a Slurm allocation not enforced through cgroups, so by
+default it may use more threads than the job has.
+
+The R side, image digests, derived images and the RStudio image are covered in
+the [ferx-r README](https://github.com/FeRx-NLME/ferx-r#docker) and the
+[ferx book's installation chapter](https://ferx-nlme.org/ferx-book/chapters/01-installation.html#sec-docker).
+
+---
+
 ## Installing the ferx R package
 
-The R package handles the Rust build for you:
+The R package handles the Rust build for you. A standard **stable** Rust
+toolchain is all it needs, and the first install compiles the
+engine, so it takes a few minutes. The build selects stable itself through
+rustup; on Windows that is the GNU-ABI toolchain
+(`stable-x86_64-pc-windows-gnu`), not the MSVC one listed under
+[Windows](#windows) above, which is for building from source (see the
+[ferx-r README](https://github.com/FeRx-NLME/ferx-r#windows)). If the build
+picks the wrong compiler, check `Sys.which("rustc")` and any
+`RUSTUP_TOOLCHAIN` in `~/.Renviron`. To install:
 
 ```r
 pak::pak("FeRx-NLME/ferx-r")
@@ -204,11 +255,6 @@ sudo dnf install NLopt-devel
 ---
 
 ## Troubleshooting
-
-### `"error: the option 'Z' is only accepted on the nightly compiler"`
-Your shell (or R) is finding a non-nightly `rustc`. Check `rustc --version` and
-your `PATH`. For R, verify `Sys.which("rustc")` and `~/.Renviron`. ferx-core
-builds on the nightly toolchain pinned in `rust-toolchain.toml`.
 
 ### The build fails on NLopt
 Install the NLopt C library for your platform (see [Dependencies](#dependencies)).

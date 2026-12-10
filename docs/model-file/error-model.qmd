@@ -39,8 +39,9 @@ which named the line at fault. See
 
 The accepted forms are `DV ~ additive(SIGMA)`, `DV ~ proportional(SIGMA)`,
 `DV ~ combined(SIGMA_PROP, SIGMA_ADD)`, [`DV ~ power(SIGMA, EXPONENT)`](#power),
-the two log-transform-both-sides spellings `DV ~ log_additive(SIGMA)` and
-`log(DV) ~ additive(SIGMA)`, a [`CMT=N:`](#multiple-endpoints-per-cmt-error-models)
+the log-transform-both-sides spellings `DV ~ log_additive(SIGMA)`,
+`log(DV) ~ additive(SIGMA)`, `DV ~ log_combined(SIGMA_PROP, SIGMA_ADD)` and
+`log(DV) ~ combined(SIGMA_PROP, SIGMA_ADD)`, a [`CMT=N:`](#multiple-endpoints-per-cmt-error-models)
 prefix on any of them, the [`weight = <expr>`](#residual-weighting-weight-...)
 modifier, [`iiv_on_ruv = ETA_NAME`](#iiv-on-residual-error-iiv_on_ruv) alongside a
 statement, and the [covariate-selected `if/else`](#covariate-selected-error-models-ifelse)
@@ -336,19 +337,20 @@ A bare sigma name keeps the legacy behaviour exactly ($m_k \equiv 1$).
 - An expression argument must reference **exactly one** declared sigma — the one
   whose magnitude it scales.
 - The magnitude may depend only on `TIME`, declared covariates, thetas, and the
-  scaled sigma. It may **not** depend on a random effect (η), on an individual
-  parameter, or on the prediction (`IPRED`/`PRED`/`DV`) — the multiplier must be
-  independent of the inner empirical-Bayes loop. `TAD` — the data-derived time
+  scaled sigma (and on η-free names assigned in `[individual_parameters]`, see
+  [below](#magnitude-indiv-names)), and on the individual prediction `IPRED`
+  ([below](#magnitude-ipred)). It may **not** depend on a random effect (η), on an
+  η-dependent individual parameter, on `PRED` or on `DV`. `TAD` — the data-derived time
   after dose, steady-state aware, no lag time (#1182) — is available beside
   `TIME`; `TAFD` is not. `TAD` groups a dose and an observation at the same
-  `TIME` as Pharmpy's `add_time_after_dose` does: the observation belongs to
-  the *previous* dose, so a trough drawn at the dosing time reads `TAD = II`,
-  not `0` (an observation at an `SS` dose's time, or at the first dose, stays
-  with that dose). An observation **before the first dose** is Pharmpy's dose
-  group `0` and reads its offset from the subject's first pre-dose record —
-  `0` for a lone baseline sample, never a missing value. The sdtab `TAD`
-  column keeps NONMEM's record-order convention: `0` on the dosing-time row,
-  empty before the first dose. Because `TAD` here is engine-computed, a
+  `TIME` by dose group, as [`ruvsearch`](../tools/ruvsearch.qmd) does: the
+  observation belongs to the *previous* dose (`TAD = II`, not `0`), or to
+  group `0` at the first dose. At an `SS` dose, record order decides: listed
+  after it reads `0`. An observation **before the first dose** is dose group
+  `0`: its offset from the first pre-dose record, `0` for a lone baseline,
+  never missing. The sdtab `TAD`
+  column keeps NONMEM's record-order convention: `0` on the dosing-time row
+  listed after its dose, empty before the first dose. Because `TAD` here is engine-computed, a
   dataset column of that name cannot reach the error model while every other
   block reads it; a model that declares a `TAD` covariate *and* reads `TAD` in
   an `[error_model]` expression is rejected at parse time.
@@ -384,6 +386,215 @@ A bare sigma name keeps the legacy behaviour exactly ($m_k \equiv 1$).
   finite-difference fallback — correct, just slower. A magnitude built only from
   covariates and `TIME` — including every `weight =` model — has no direct-θ
   channel at all, and keeps the fast closed forms everywhere.
+
+### Reading the prediction (`IPRED`) {#magnitude-ipred}
+
+> **Maturity: experimental** ([#3121](https://github.com/FeRx-NLME/ferx-core/issues/3121)).
+
+A magnitude may read `IPRED`, so the residual SD can be any function of the prediction,
+not only the built-in loadings (`proportional`, `combined`, [`power`](#power)). This is
+the usual residual for arm-level summary data in model-based meta-analysis, where the SD
+of an arm mean models the within-arm SD as a function of the response and divides it
+by √N. The NONMEM `$ERROR`
+
+```nonmem
+W = THETA(8)*EXP(THETA(9)*IPRED)/SQRT(NIND)
+Y = IPRED + W*EPS(1)          ; $SIGMA 1 FIX
+```
+
+is, in ferx:
+
+```
+[parameters]
+  theta A(1.0, 0.01, 100.0)
+  theta B(0.1, -5.0, 5.0)
+  sigma EPS ~ 1.0 (variance) FIX
+
+[error_model]
+  DV ~ additive(EPS * A * exp(B * IPRED) / sqrt(NIND))
+```
+
+The magnitude `h(IPRED, TIME, covariates, θ)` multiplies its sigma's loading, so the
+variance contribution is `(loading · h · σ)²`.
+
+- **Scale.** `IPRED` is the natural-scale prediction, as NONMEM's `IPR`. Under
+  log-transform-both-sides (`log(DV) ~ …`), where the residual is scored on the log
+  prediction, `IPRED` reads its exponential (floored as the LTBS log is).
+- **Operators.** Around `IPRED` an expression may use `+ - * / ^`, `exp`, `log`, `sqrt`,
+  `abs` and `inv_logit`; anything else (`floor`, an inline `if`, `min`, `max`, …) is
+  refused by name. The parts that do not read `IPRED` are unrestricted.
+- **Where it is refused.** `weight =` stays a property of the datum, so it cannot read
+  `IPRED`: write the factor into the magnitude, `additive(SIGMA * h(IPRED))`, which is
+  the same model. A `power(...)` exponent cannot read it either. A name assigned on the
+  prediction side (`[structural_model]`, `[scaling]`, an `[odes]` state) is refused with
+  its own message: only the prediction itself is readable, as `IPRED`. A dataset column
+  named `IPRED` declared in `[covariates]` is refused too, since the magnitude would read
+  the prediction while the rest of the model reads the column: rename the column to read
+  it, or drop it from `[covariates]` to read the prediction.
+- **Estimation.** Under FOCEI and in the EBE search the variance moves with η through
+  `IPRED`. Plain FOCE holds it at the population prediction, as it does for
+  `proportional`. The inner and outer gradients, and the covariance R-matrix, are
+  analytic under FOCE, FOCEI, Laplace and AGQ. The Gauss-Newton closed forms assume a
+  magnitude constant in the prediction, so those subjects take GN's finite-difference
+  fallback.
+- **Initial check.** `E_RUV_MAGNITUDE_NONPOSITIVE` evaluates the magnitude at the η = 0
+  prediction of the initial estimates, and names that `IPRED` (natural scale).
+
+#### Comparison with NONMEM {#magnitude-ipred-nonmem-anchor}
+
+NONMEM 7.6.0, natural-scale naproxen arm means (`nonmem_anchor/ipred_magnitude*.ctl`,
+`tests/ipred_magnitude_nonmem_anchor.rs`), SD `A·exp(B·IPRED)/sqrt(NIND)`:
+
+| quantity | NONMEM | \|ferx − NONMEM\| |
+|---|---:|---:|
+| FOCEI OFV, initial estimates | −143.048727 | 3.5e-8 |
+| FOCE (no `INTER`) OFV, initial estimates, `EMAX` log-normal | −71.564006 | 3.3e-8 |
+| FOCEI OFV at NONMEM's optimum | −171.185236 | 5.6e-8 |
+| no random effects, OFV at NONMEM's optimum | −36.321932 | 2.1e-14 |
+| POSTHOC η̂ / IPRED / IWRES / CWRES | — | 3.0e-7 / 2.2e-7 / 1.1e-6 / 1.9e-8 |
+| fitted OFV | −171.185236 | 3.7e-9 (ferx lower) |
+| fitted `A`, `B` | 4.47106, −0.170729 | ≤ 3e-5 relative on every θ |
+
+### Names assigned in `[individual_parameters]` {#magnitude-indiv-names}
+
+A name assigned in `[individual_parameters]` reads its assigned value in a
+magnitude expression, as in every other block (#2915). The definition is
+substituted into the expression, so it is held to the same rules as text written
+inline. That works when the name is assigned **once, at top level, without a
+random effect** (directly or through an earlier name):
+
+```
+[individual_parameters]
+  ISPK = 1
+  WTN  = WT / 70
+  RUVF = RUV_K * WTN
+
+[error_model]
+  DV ~ additive(S * ISPK * RUVF)
+```
+
+A name that depends on η (an individual parameter such as `CL`), on `MIXNUM`, or
+on a neural-network output, or that is assigned more than once or inside an
+`if/else` branch, has no single η-free value to substitute and is rejected with
+that reason. A covariate the substituted definition reads must be declared in
+`[covariates]`, like one written in the expression itself. A name that is
+neither declared nor assigned is rejected too, since it would silently read `0`.
+
+Because the error model evaluates the substituted definition at each
+observation, a name it alone reads may depend on `TIME`
+(`WSD = if (TIME > 168) 3 else 1`, then `DV ~ additive(WSD * S)`) without
+making the model time-varying: it takes the same route, and gives the same OFV,
+as the `TIME` expression written inside `[error_model]` (#3349). A `TIME` read
+that reaches a name any other block reads, a dose attribute (`F1`, `ALAG1`, …)
+or a name assigned inside an `if` still sends an ODE model down the slower
+per-event route.
+
+This includes a θ that the block reassigns under its own name — `theta CL` with
+`CL = CL * exp(ETA_CL)`. In the error model `CL` means the assigned value, as in
+`[structural_model]`, not the raw θ: that one is rejected for its η, while an
+η-free `RUV_K = RUV_K * WT / 70` is substituted. To read the θ itself, give the
+individual parameter a different name (`theta TVCL`, `CL = TVCL * …`).
+
+Two more refusals keep the error model from reading a different value than the
+rest of the model: a name the block assigns that `[error_model]` would read as
+its own built-in (`TAD`, `MACHEPS`) or as the scaled sigma — rename the
+variable — and a definition that would grow past 10,000 expression nodes once
+every name in it is substituted (a deep chain of intermediates that each read
+the previous one twice).
+
+### With adaptive dosing {#magnitude-adaptive}
+
+Adaptive dosing (`simulate_adaptive*`) applies the residual-error magnitude to a `Dv`
+monitor's assay draw, as `simulate()` applies it to an observation row
+([#2741](https://github.com/FeRx-NLME/ferx-core/issues/2741)). This covers a magnitude
+expression, a [`weight =`](#residual-weighting-weight-...), a [`power(...)`](#power)
+exponent and a magnitude on a `CMT=N:` line, with IIV on the residual error,
+`block_sigma`, FREM and `MIXNUM`. The magnitude is evaluated at the decision:
+
+- **Covariates**: the row in force at the decision.
+- **`TIME`**: the time as written, the same value the monitor reads.
+- **`TAD`**: the time after the last dose given *before* the reading, the base regimen
+  plus the controller's own earlier doses. A dose decided at the same decision comes
+  after the reading. Before any dose, `TAD` is the time since the subject's first
+  record, so a first dose decided at 4 on a subject with a record at 0 reads `TAD = 4`.
+
+A magnitude that evaluates to zero, a negative number or a non-finite value at a
+decision stops the run with `E_RUV_MAGNITUDE_NONPOSITIVE`. The data check behind that
+code sees the observation rows only, at the initial θ. A decision can sit on a row it
+never evaluates, such as an `EVID=2` row, and the run can use a θ it never evaluated,
+such as a fitted one. A model without a magnitude draws exactly what it drew before.
+
+### On `CMT=N:` lines and in `if/else` branches {#endpoint-magnitude}
+
+A magnitude expression works on a [`CMT=N:`](#multiple-endpoints-per-cmt-error-models)
+line and inside a [covariate-selected `if/else`](#covariate-selected-error-models-ifelse)
+branch, under the same rules as a plain line
+([#2731](https://github.com/FeRx-NLME/ferx-core/issues/2731)). This is the usual joint
+model, a residual per endpoint with a factor on one of them:
+
+```
+[error_model]
+  CMT=1: DV ~ additive(S * (1.0 + (TPF - 1.0) * EARLY))
+  CMT=2: DV ~ additive(U)
+```
+
+The NONMEM spelling of the same idea sets the factor on one endpoint only:
+
+```fortran
+IF (CMT.EQ.2) THEN
+  IF (TAD.LT.3) PROP=THETA(6)*THETA(12)
+  IF (TAD.GE.3) PROP=THETA(6)
+ENDIF
+```
+
+The expression applies to the rows of its own endpoint, so two endpoints can share a sigma
+under different factors:
+
+```
+[error_model]
+  if (EARLY > 0.5) {
+    DV ~ additive(S * TPF)
+  } else {
+    DV ~ additive(S)
+  }
+```
+
+Restrictions on these forms:
+
+- **One statement cannot use a sigma twice with a factor.** `combined(S * TPF, S)` is
+  rejected, because a row holds one multiplier per sigma. Declare a second sigma.
+- **`weight =` and `power(...)` stay refused** on `CMT=N:` lines and in `if/else` branches.
+  Write the factor as a magnitude expression instead of a `weight =`.
+- **Adaptive dosing** (`simulate_adaptive*`) applies a `CMT=N:` magnitude to the assay
+  draw of a `Dv` monitor on that compartment, as it applies
+  [every magnitude](#magnitude-adaptive). It refuses a covariate-selected error model in
+  any case.
+
+#### Comparison with NONMEM {#endpoint-magnitude-nonmem-anchor}
+
+FOCEI objective at fixed parameters against NONMEM 7.5.1 at `MAXEVAL=0`, on a simulated
+two-dose, two-endpoint dataset where `EARLY` changes within each subject
+(`nonmem_anchor/ruv_endpoint_magnitude_*.ctl`, exercised by
+`tests/ruv_endpoint_magnitude_nonmem_anchor.rs`):
+
+| model | NONMEM 7.5.1 | ferx |
+|---|---:|---:|
+| factor on `CMT=1`, own sigma on `CMT=2` | −354.349028 | −354.349028 |
+| the same model at a second point | −294.153412 | −294.153412 |
+| single-statement workaround of the first row | −354.349028 | −354.349028 |
+| `TAD` factor on the proportional half of a `combined` endpoint | −185.934433 | −185.934433 |
+| one sigma on both endpoints, factor on one | −282.091324 | −282.091324 |
+| `if/else` branches sharing a sigma, factor on one | −200.188323 | −200.188323 |
+
+The largest gap is 6.8e-8. In ferx the `CMT=N:` lines and the single-statement workaround
+give the same objective. The workaround is:
+
+```
+DV ~ additive(S * ((1.0 + (TPF - 1.0) * EARLY) * (1.0 - ISUR) + TRU * ISUR))
+```
+
+It estimates the second endpoint's SD as the ratio `TRU = sd2/sd1` and needs both endpoints
+to share one error type, which the `CMT=N:` form does not.
 
 ## Residual weighting (`weight = ...`)
 
@@ -479,6 +690,47 @@ That term depends only on the data, so it is identical for every model fitted to
 the same rows with the same weight column and cancels out of every ΔOFV,
 likelihood-ratio test, and AIC comparison. Only the absolute number differs from
 a published figure.
+
+### OFV conventions across tools {#ofv-conventions}
+
+Two constants separate one tool's objective from another's: the `N·log 2π` term
+(`N` = number of observations), and the Jacobian of a weighting written as a
+change of variable. ferx reports `−2 log L` **without** `N·log 2π`, the NONMEM
+convention, on the **natural scale** of `DV`. `W` is the `weight =` expression: a
+**standard-deviation** factor, so a row's residual variance is $W^2\sigma^2$. A
+precision weight $w = 1/W^2$ (what `DV·√w` uses) carries the same information.
+
+To turn another tool's figure into ferx's `weight = W` OFV, add:
+
+| Run | Its reported figure | Add |
+|---|---|---|
+| ferx, `DV ~ additive(S) weight = W` | `ofv` | 0 |
+| NONMEM, natural scale, `Y = F + W*EPS(1)` | `OBJECTIVE FUNCTION VALUE WITHOUT CONSTANT` (`#OBJV`) | 0 |
+| NONMEM, same model | `... WITH CONSTANT` | $-N\log 2\pi$ |
+| ferx / NONMEM hand-built: `DV/W` in the data, prediction `/W`, the same σ as the `weight =` fit | OFV without constant | $+\sum_j 2\ln W_j$ |
+| nlmixr2 FOCEi hand-built with a precision weight: `DV·√w`, prediction `·√w`, `add()` sd the same as the `weight =` fit's σ | `fit$objf` (any `adjLik`) | $-\sum_j \ln w_j \;=\; +\sum_j 2\ln W_j$ |
+| nlmixr2, same fit | $-2\,$`logLik(fit)` | $-N\log 2\pi - \sum_j \ln w_j$ |
+
+Measured on one dataset (6 subjects, 18 rows, `W` from 0.3 to 2.5, a model linear
+in its only η so FOCE is the exact marginal), every run at the same initial
+estimates (`maxiter = 0` / `MAXEVAL=0` / `est = "posthoc"`), against the exact
+Gaussian marginal computed outside all three tools:
+
+| | Natural scale | Hand-built |
+|---|---|---|
+| exact marginal, no `N·log 2π` | 44.0745525243 | 41.1483038026 |
+| ferx (`weight = W` / `y = E0/W`) | 44.0745525243 | 41.1483038026 |
+| NONMEM 7.6.0 `#OBJV` | 44.0745525243 | 41.1483038026 |
+| nlmixr2 7.0.1 (nlmixr2est 7.1.0) `objf` | — | 41.1483038026 |
+
+The difference between the columns is $\sum_j 2\ln W_j = 2.9262487217$ for this
+data, and $N\log 2\pi = 33.0817871954$ is what nlmixr2's `−2·logLik` adds. In
+nlmixr2's FOCEi `objf` the `adjLik` switch changes nothing: it gave the same
+figure set to `TRUE` and `FALSE`.
+
+Both constants depend only on the data, so they cancel from every ΔOFV between
+models fitted to the same rows with the same weights. They matter only when an
+absolute objective is compared across tools, or against a published figure.
 
 ### Rules and restrictions (current)
 
@@ -585,11 +837,85 @@ $$
 \text{Var}(\log DV) = \sigma^2, \qquad \text{IWRES} = \frac{\log DV - \log f}{\sigma}
 $$
 
+### Combined proportional + additive error on the log scale {#ltbs-combined}
+
+```
+[parameters]
+  sigma PROP ~ 0.1 (sd)    # log scale (unitless), ≈ the CV
+  sigma ADD  ~ 0.05 (sd)   # natural DV units
+
+[error_model]
+  log(DV) ~ combined(PROP, ADD)     # DV on the natural scale
+  # or: DV ~ log_combined(PROP, ADD) # DV already log-transformed
+```
+
+On the log scale a proportional error is a constant, and a natural-scale additive
+error `a` becomes `a/f` (the delta method), so the variance is
+
+$$
+\text{Var}(\log DV) = \text{PROP}^2 + \frac{\text{ADD}^2}{f^2},
+$$
+
+NONMEM's `Y = LOG(IPR) + W*EPS(1)` with `W = SQRT(PROP**2 + ADD**2/IPR**2)`.
+**`ADD` is in natural `DV` units**, unlike every other LTBS σ, which is on the log
+scale; `PROP` is on the log scale. `f` is the natural-scale prediction, before the
+log.
+
+The variance grows without bound as `f → 0`. ferx floors the prediction at
+`1e-12` before taking its log — the same floor every LTBS model uses — and the
+floored value is the `f` that divides `ADD`. A NONMEM control stream reproduces it
+with `IF (IPR.LT.1E-12) IPR=1E-12` ahead of both `LOG(IPR)` and `W`. A model that
+floors `IPR` at a larger value by hand (`IF (IPR.LT.0.01) IPR=0.01`) is a different
+model below that value.
+
+A magnitude expression applies per argument, so a factor on the proportional part
+only is written on that argument: `log(DV) ~ combined(PROP * (if (TIME < 3) FAC else
+1), ADD)`. `weight = W` scales the additive argument, as for `combined`: dividing `DV`
+and `f` by `W` leaves the log residual unchanged and turns `ADD/f` into `ADD·W/f`.
+
+The variance depends on the prediction, so the FOCEI interaction term is live, and
+FOCE reads the variance at the population prediction. All estimators, IWRES/CWRES,
+`iiv_on_ruv` and simulation (drawn on the log scale) go through the same variance.
+`ADD → 0` reduces to `log(DV) ~ additive(PROP)`.
+
+#### Comparison with NONMEM {#ltbs-combined-nonmem-anchor}
+
+A one-compartment oral fixture whose concentrations fall from ~9 to ~0.06, so both
+terms are live, with one observation per subject at `t = 0` that sits on the floor
+(`tests/nonmem/ltbs_combined*.ctl`, `tests/ltbs_combined_nonmem_anchor.rs`). NONMEM
+7.6.0 at `MAXEVAL=0`; both ferx spellings give the same objective to the printed digit:
+
+| evaluation point | NONMEM 7.6.0 | ferx |
+|---|---:|---:|
+| FOCEI, initial estimates | 482.533241 | 482.533241 |
+| FOCE, initial estimates | 1464.351396 | 1464.351396 |
+| FOCEI, NONMEM's final estimates | 417.230486 | 417.230486 |
+
 ### Restrictions
 
-- **Additive only.** LTBS pairs with additive error on the log scale; `log(DV) ~
-  proportional(...)` / `combined(...)` are rejected at parse time.
-- **Single endpoint.** Not supported with per-CMT (multi-endpoint) error models.
+- **Additive or combined only.** LTBS pairs with additive error on the log scale or
+  the combined form above; `log(DV) ~ proportional(...)` / `power(...)` are rejected
+  at parse time.
+- **Per-endpoint: every endpoint or none.** `CMT=N:` lines may be LTBS — the
+  issue's case is plasma and urine, each with its own `PROP` and `ADD`:
+
+  ```
+  [error_model]
+    CMT=2: log(DV) ~ combined(PROP_P, ADD_P)   # plasma, mg/L
+    CMT=3: log(DV) ~ combined(PROP_U, ADD_U)   # cumulative urine, mg
+  ```
+
+  The log transform is model-wide (every prediction and, under `log(DV)`, every
+  `DV` is logged), so a block mixing log-scale and natural-scale lines, or
+  `log(DV) ~ ...` with `DV ~ log_...(...)`, is refused. An argument may carry a
+  [magnitude](#endpoint-magnitude) here too, so the
+  motivating model's early-time factor on the plasma `PROP` alone is
+  `CMT=2: log(DV) ~ combined(PROP_P * (if (TAD < 3) FAC else 1), ADD_P)`.
+  Matched to NONMEM 7.6.0 at `MAXEVAL=0` on a seeded plasma + urine fixture
+  (`tests/ltbs_combined_cmt_nonmem_anchor.rs`): FOCEI 1236.250155, FOCE
+  1279.711094, 1020.297559 at NONMEM's final estimates, and 1265.165067 with the
+  factor, within 1e-7 (the ODE solvers' tolerance). Covariate-selected (`if/else`)
+  error models stay single-scale.
 - **No SDE.** Not supported with a `[diffusion]` (SDE/EKF) model.
 - **BLOQ/M3 is supported** — the LLOQ is log-transformed alongside `DV`.
 - A non-positive `DV` under `log(DV) ~ additive(...)` cannot be log-transformed;
@@ -647,6 +973,8 @@ Rules and restrictions:
   for what the warning covers and when it stays silent.
 - **Estimation method.** Supported with FOCE/FOCEI, the Gauss-Newton
   optimizers, and SAEM (optionally followed by `imp`).
+- **Magnitude expressions** are accepted on a `CMT=N:` line
+  ([details](#endpoint-magnitude)).
 
 A complete worked model lives in [`examples/emax_pkpd.ferx`](https://github.com/FeRx-NLME/ferx-core/blob/main/examples/emax_pkpd.ferx)
 — an oral 1-compartment PK model with an effect-compartment Emax PD readout,
@@ -767,6 +1095,11 @@ Rules and restrictions:
   selector covariate absent from the data is a hard `E_MISSING_COVARIATE` error,
   never silently read as 0.
 
+### Magnitude expressions in a branch
+
+A sigma argument in a branch may be a magnitude expression, and two branches may share a
+sigma under different factors. See [the rules](#endpoint-magnitude).
+
 ### Comparison with NONMEM
 
 The equivalent NONMEM `$ERROR` block selects the residual error with `IF`:
@@ -788,17 +1121,41 @@ no synthetic `CMT` recoding required on either side.
 
 **All sigma parameters are estimated and reported on the standard-deviation scale**, not the variance scale. This is true for both proportional and additive components, and for both elements of a combined error model.
 
-In particular:
+The initial value is read as a **variance** unless it is marked `(sd)`, as for `omega`: `sigma PROP_ERR ~ 0.01` and `sigma PROP_ERR ~ 0.1 (sd)` both start at SD 0.1, a 10% CV. A bare `sigma PROP_ERR ~ 0.1` starts at SD √0.1 ≈ 0.316.
 
-| Error model       | Initial value `sigma = X` means …                                       |
-|-------------------|--------------------------------------------------------------------------|
-| `proportional`    | The residual SD scales as `X · f`, i.e. **CV% = `X · 100`**             |
-| `additive`        | The residual SD is `X` in the units of `DV` (no CV interpretation)     |
-| `combined`        | First sigma is proportional (CV-style), second is additive (units of `DV`) |
+What the reported SD `σ` means, and the CV% printed beside it:
 
-So `sigma PROP_ERR ~ 0.1` for a proportional model is a **10% CV** initial value, not 1%. Likewise, the SE on a proportional sigma is on the SD scale — multiply by 100 for an SE in CV-percentage points.
+| Error model | `σ` is … | CV% |
+|---|---|---|
+| `proportional` | the residual SD relative to `f` (`Y = f·(1 + ε)`) | `σ · 100` |
+| `additive` | the residual SD in the units of `DV` | none |
+| `combined` | first σ proportional, second additive | first only, `σ · 100` |
+| `log(DV) ~ additive` / `log_additive` | the residual SD of `log(DV)` | `√(exp(σ²) − 1) · 100` |
+| `log(DV) ~ combined` / `log_combined` | first σ (PROP): the SD of `log(DV)`; second σ (ADD): in the units of `DV` | first only, `√(exp(σ²) − 1) · 100` |
 
-The fitted YAML emits both the SD (`estimate`) and the variance (`variance: estimate²`); for proportional components it also emits `cv_pct = estimate · 100` so downstream tooling does not have to re-derive it.
+Under log-transform-both-sides, `Y = log(f) + ε` makes the natural-scale observation `f·exp(ε)`, log-normal, so its CV is the exact log-normal one, the same formula as a log-normal ETA's. `σ · 100` is only its first-order approximation: σ = 0.3 is a 30.7% CV, and σ = 0.5 a 53.3% CV (#3236).
+
+A σ scaled per observation — by [`weight =`](#residual-weighting-weight-...), a [magnitude expression](#time-varying-covariate-dependent-magnitude) or a [`power`](#power) exponent — prints no CV%, on either scale. Its residual SD is `σ · m_i`, so `σ` alone gives the CV only at magnitude 1, which the data may never reach: `log(DV) ~ additive(S) weight = W` has a log-scale SD of `σ · W_i`. In a `combined` model only the scaled component loses its CV%. Compute the CV at a magnitude you care about from `σ · m` (#3251).
+
+The SE on a proportional sigma is on the SD scale: multiply by 100 for an SE in CV-percentage points.
+
+The fitted YAML emits both the SD (`estimate`) and the variance (`variance: estimate²`), and the same `cv_pct` as the console for every component that has one, so downstream tooling does not have to re-derive it.
+
+### Printing the SIGMA rows from a wrapper
+
+A wrapper prints the engine's SIGMA rows rather than computing its own CV%, as it does for the OMEGA rows. `format_sigma_row(&SigmaRow, SigmaRowsOptions)` in `ferx_core::io::output` returns one row, newline included. `SigmaRow` holds the facts the wrapper copied from the fit: name, σ, `sigma_type`, `log_scale` (`FitResult::sigma_log_scale`), `magnitude` (`FitResult::sigma_magnitude`), fixed, SE (`None` prints `N/A`) and `init_as_sd`. A `[mixture]` per-class σ override is a `SigmaRow` with its base's type and scale.
+
+The default options print what the CLI and `format_summary()` print. The options add what a wrapper's print may want:
+
+| Option | Adds |
+|---|---|
+| `type_tag` | `[proportional]` or `[additive]` after the name, in a 14-wide column |
+| `variance` | `var = σ²` in the note |
+| `additive_sd` | `SD = σ` in the note of an additive σ |
+| `init_as_sd` | `[initial specified as SD]` after the SE of a σ declared `(sd)` |
+| `name_width` | the width the name is padded to (20 by default) |
+
+The CV% in the note is always the engine's: `σ · 100` for a proportional σ, `√(exp(σ²) − 1) · 100` for an SD on the log scale, none for one in `DV` units or scaled per observation.
 
 ## Examples
 
@@ -964,11 +1321,8 @@ under `method = foce` / `method = focei` (the EKF variance is added to the dense
 `R`) but are rejected under `method = saem`, whose M-step data term does not yet
 include the process-noise inflation.
 
-An estimated correlation is also why `method = laplace` (and `focei` with
-`n_agq > 1`) falls back to the reconverged finite-difference outer gradient: the
-AGQ score has no rho block, so it is declined rather than reporting a zero
-gradient for a coordinate the objective actually depends on. Fits are correct,
-just slower. A `FIX`ed block keeps the analytic score.
+Under `method = laplace` (and `focei` with `n_agq > 1`) the AGQ score covers every
+block, an estimated ρ included, so the exact outer gradient is kept.
 
 An **estimated** correlation additionally restricts method *chains*. Only `foce`,
 `focei` and `laplace` move the off-diagonal; the other supported estimators read
@@ -1036,12 +1390,12 @@ Both loops of a `foce` / `focei` correlated fit run **exact analytic gradients**
 same dense-`R` derivative kernels the objective uses (`compute_dr_df_matrices`,
 `compute_d2r_df2_matrices`), so the inner EBE η-gradient and the outer θ/Ω/σ
 gradient are noise-free and the `auto` optimizer resolves to a gradient-based
-method. The OFV is unchanged (Eval 1 on the anchor below is still 18.722087). In
-the analytic scope (analytical 1-/2-/3-cpt, single endpoint) the correlation only
-couples the σ-loadings *within* one observation, so `R` stays diagonal and the
+method. The OFV is unchanged (Eval 1 on the anchor below is still 18.722087). When
+the correlation couples the σ-loadings *within* one observation, `R` stays diagonal and the
 dense assembly reduces to the scalar contractions fed correlation-aware `(R, ∂R/∂f,
-∂²R/∂f²)`; a genuine cross-endpoint off-diagonal `R` (which needs a per-CMT /
-Form-C readout) falls back to per-subject finite differences.
+∂²R/∂f²)`; a cross-endpoint off-diagonal `R` (a per-CMT / Form-C readout) takes the dense
+kernel and is exact as well — a two-endpoint `[odes]` fit with a `block_sigma` across the
+endpoints reports `gradient: analytic` and no finite-difference subject.
 
 Validation: `examples/correlated_residual_combined.ferx` and
 `nonmem_anchor/correlated_residual_combined.ctl` run the same fixed-parameter
@@ -1125,8 +1479,7 @@ Notes and constraints:
   exact outer θ/Ω/σ gradient — the residual-eta enters through the variance scale
   `exp(2·ETA_RUV)`, contributing the Almquist interaction column to `H̃` and the
   matching `∂NLL/∂η_ruv = Σ(1−ε²/v)` data term. The inner EBE gradient is analytic
-  too except under LTBS, where it keeps finite differences (the established LTBS
-  choice). Since #2093 IOV and M3-BLOQ `iiv_on_ruv` models are exact too: the
+  too, LTBS included. Since #2093 IOV and M3-BLOQ `iiv_on_ruv` models are exact too: the
   adjoint serves their outer gradient, and their inner gradient is the analytic
   stacked one (pinned against FD, M3 × IOV × `iiv_on_ruv` included).
 

@@ -17,7 +17,7 @@ NONMEM-compatible data through a command-line interface, Rust API, and
 
 - **FOCE/FOCEI estimation** -- First-Order Conditional Estimation with optional interaction, the gold standard for PopPK
 - **SAEM estimation** -- Stochastic Approximation EM for robust convergence on complex models
-- **Gauss-Newton (BHHH)** -- Fast outer optimizer with Levenberg-Marquardt damping, plus a GN+FOCEI hybrid
+- **Gauss-Newton (BHHH)** -- Fast outer optimizer with a trust region, plus a GN+FOCEI hybrid
 - **Importance Sampling (IMP) and SIR** -- For exact likelihood estimation and posterior sampling
 - **Analytical PK solutions** -- Built-in one-, two-, and three-compartment models (IV bolus, oral, infusion) with numerical stability guarantees
 - **ODE solver** -- Dormand-Prince RK45 adaptive integrator for custom kinetic models (e.g. Michaelis-Menten), plus Rosenbrock (`rodas4` / `rodas5p` / `rosenbrock23`) steppers for stiff systems
@@ -45,7 +45,7 @@ NONMEM-compatible data through a command-line interface, Rust API, and
 | Analytical PK | Yes | Yes | Yes (`linCmt()`) | Yes | Yes |
 | ODE models | Yes | Yes | Yes | Yes | Yes |
 | Open source | Yes | No | Yes | No | No |
-| License | MIT | Proprietary | GPL (≥ 3) | Proprietary^[Free academic license for non-commercial use.] | Proprietary^[Free academic access for non-commercial research and education.] |
+| License | MIT; search tools LGPL (≥ 3) | Proprietary | GPL (≥ 3) | Proprietary^[Free academic license for non-commercial use.] | Proprietary^[Free academic access for non-commercial research and education.] |
 
 Method coverage is broadly the same across these engines: NONMEM has offered
 SAEM, importance sampling and Bayesian estimation alongside FOCE since NONMEM 7,
@@ -82,13 +82,17 @@ src/                -- the ferx-core engine (one model, one dataset, one fit)
   estimation/       -- FOCE/FOCEI, SAEM, Gauss-Newton, IMP, SIR, trust-region
   stats/            -- Likelihood and residual computations
   io/               -- Data reading and output writing
-  sens/             -- Analytic derivatives (PkNum duals, the adjoint recorder and tapes)
+  sens/             -- Analytic derivatives (PkNum kernels, the adjoint and its compiled per-subject plans)
   nn/               -- Neural network components (DCM / NODE)
 crates/
-  ferx-tools/       -- Workflows that run many fits (bootstrap, model searches)
+  ferx-tools/       -- Workflows that run many fits of one model (bootstrap, GAM screening)
+  ferx-search/      -- Model-space searches (structure, variability, covariates, amd)
   ferx-cli/         -- The `ferx` command-line binary
 ```
 
 ## License
 
-ferx-core is released under the [MIT License](https://github.com/FeRx-NLME/ferx-core/blob/main/LICENSE).
+ferx-core, ferx-tools and the ferx-cli source are released under the [MIT
+License](https://github.com/FeRx-NLME/ferx-core/blob/main/LICENSE). The
+model-search crate, ferx-search, is LGPL-3.0-or-later, and the `ferx` binary
+links it; see [License](license.qmd) for the details and `ferx --licenses`.

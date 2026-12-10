@@ -1,7 +1,6 @@
 use super::fit;
 use crate::parser::model_parser::parse_full_model;
 use crate::types::*;
-use std::collections::HashMap;
 
 /// 1-cpt IV ODE model with a [diffusion] block on the central compartment.
 /// Sigma (ADD) is fixed so that the diffusion parameter must absorb residual
@@ -89,33 +88,15 @@ fn make_sde_population() -> Population {
     let subjects = dvs
         .iter()
         .map(|(id, obs)| Subject {
-            obs_rgroup: Vec::new(),
             id: id.to_string(),
             doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
             obs_times: obs_times.clone(),
-            obs_raw_times: Vec::new(),
             observations: obs.clone(),
             obs_cmts: vec![1; 3],
-            covariates: HashMap::new(),
-            dose_covariates: Vec::new(),
-            obs_covariates: Vec::new(),
-            pk_only_times: Vec::new(),
-            pk_only_raw_times: Vec::new(),
-            reset_period_times: Vec::new(),
-            pk_only_covariates: Vec::new(),
-            reset_times: Vec::new(),
-            reset_covariates: Vec::new(),
             cens: vec![0; 3],
             occasions: vec![1u32; 3],
-            obs_l2: Vec::new(),
             dose_occasions: vec![1u32],
-            reset_occasions: Vec::new(),
-            pk_only_occasions: Vec::new(),
-            fremtype: Vec::new(),
-            obs_records: vec![],
-            endpoint_covariates: Vec::new(),
-            filled_cells: Vec::new(),
-            simulated_mixnum: None,
+            ..Default::default()
         })
         .collect();
     Population {
@@ -140,7 +121,6 @@ fn fast_foce_opts() -> FitOptions {
         interaction: false,
         mu_referencing: false,
         optimizer: Optimizer::Slsqp,
-        lbfgs_memory: 5,
         verbose: false,
         ..FitOptions::default()
     }
@@ -157,28 +137,18 @@ fn test_sde_fit_smoke() {
     let result = fit(&parsed.model, &pop, &parsed.model.default_params, &opts)
         .expect("SDE fit should succeed");
     assert!(result.uses_sde, "uses_sde must be true");
-    assert!(
-        result.ofv.is_finite(),
-        "OFV must be finite, got {}",
-        result.ofv
-    );
+    assert!(result.ofv.is_finite(), "OFV must be finite, got {}", result.ofv);
     let diff_idx = result
         .theta_names
         .iter()
         .position(|n| n == "DIFF_CENTRAL")
         .expect("DIFF_CENTRAL must be in theta_names");
     let diff_val = result.theta[diff_idx];
-    assert!(
-        diff_val > 0.0,
-        "DIFF_CENTRAL must be positive, got {diff_val}"
-    );
+    assert!(diff_val > 0.0, "DIFF_CENTRAL must be positive, got {diff_val}");
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn test_sde_ofv_le_base_ofv() {
     // Reference: the OFV from the identical model fit without the
     // [diffusion] block (BASE_MODEL_SRC). Since [diffusion] adds an extra
@@ -194,22 +164,12 @@ fn test_sde_ofv_le_base_ofv() {
     let opts = fast_foce_opts();
 
     let parsed_base = parse_full_model(BASE_MODEL_SRC).expect("base model should parse");
-    let base_result = fit(
-        &parsed_base.model,
-        &pop,
-        &parsed_base.model.default_params,
-        &opts,
-    )
-    .expect("base fit should succeed");
+    let base_result = fit(&parsed_base.model, &pop, &parsed_base.model.default_params, &opts)
+        .expect("base fit should succeed");
 
     let parsed_sde = parse_full_model(SDE_MODEL_SRC).expect("SDE model should parse");
-    let sde_result = fit(
-        &parsed_sde.model,
-        &pop,
-        &parsed_sde.model.default_params,
-        &opts,
-    )
-    .expect("SDE fit should succeed");
+    let sde_result = fit(&parsed_sde.model, &pop, &parsed_sde.model.default_params, &opts)
+        .expect("SDE fit should succeed");
 
     assert!(
         sde_result.ofv <= base_result.ofv + 1.0,
@@ -229,33 +189,13 @@ fn sde_gn_returns_error() {
         // Minimal single-subject population (no data needed — error fires before fitting).
         use crate::types::{DoseEvent, Population, Subject};
         let subj = Subject {
-            obs_rgroup: Vec::new(),
             id: "1".into(),
             doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
             obs_times: vec![1.0],
-            obs_raw_times: Vec::new(),
             observations: vec![1.0],
             obs_cmts: vec![1],
-            covariates: HashMap::new(),
-            dose_covariates: Vec::new(),
-            obs_covariates: Vec::new(),
-            pk_only_times: Vec::new(),
-            pk_only_raw_times: Vec::new(),
-            reset_period_times: Vec::new(),
-            pk_only_covariates: Vec::new(),
-            reset_times: Vec::new(),
-            reset_covariates: Vec::new(),
             cens: vec![0],
-            occasions: Vec::new(),
-            obs_l2: Vec::new(),
-            dose_occasions: Vec::new(),
-            reset_occasions: Vec::new(),
-            pk_only_occasions: Vec::new(),
-            fremtype: Vec::new(),
-            obs_records: vec![],
-            endpoint_covariates: Vec::new(),
-            filled_cells: Vec::new(),
-            simulated_mixnum: None,
+            ..Default::default()
         };
         Population {
             subjects: vec![subj],
@@ -268,10 +208,7 @@ fn sde_gn_returns_error() {
     };
 
     for method in [EstimationMethod::FoceGn, EstimationMethod::FoceGnHybrid] {
-        let opts = FitOptions {
-            method,
-            ..FitOptions::default()
-        };
+        let opts = FitOptions { method, ..FitOptions::default() };
         let result = fit(&parsed.model, &pop, &parsed.model.default_params, &opts);
         assert!(result.is_err(), "expected error for {:?} + SDE", method);
         let msg = result.unwrap_err().to_string();
@@ -295,28 +232,22 @@ fn sde_emits_experimental_warning() {
         .find(|d| d.code == "W_EXPERIMENTAL_SDE")
         .expect("SDE model should emit W_EXPERIMENTAL_SDE");
     assert_eq!(exp.severity, crate::diagnostics::Severity::Warning);
-    assert_eq!(
-        crate::types::classify_warning(&exp.message)
-            .category
-            .as_str(),
-        "experimental"
-    );
+    assert_eq!(crate::types::classify_warning(&exp.message).category.as_str(), "experimental");
 
     // #1285 (#1350 row 10a): "experimental" alone does not tell a user *what*
-    // is fitted. The message must keep saying that the state mean is never
-    // corrected by the data — that, not the maturity label, is why a
-    // `[diffusion]` fit cannot be read as a filtered state and why its sdtab
-    // IWRES reads over-dispersed. Mutation: delete that sentence from
-    // `check_experimental_features`.
+    // is fitted. Since #1285 the filter corrects its state with the data, and the
+    // message says the fit scores its one-step-ahead predictions — and no longer
+    // that the mean is never corrected. Mutation: restoring the old sentence.
     //
     // The category assertion above is load-bearing for the wording: the
     // `classify_warning` chain tests "autocorrelation" / "durbin" *before*
-    // "experimental feature", so a future edit that explains the limitation in
+    // "experimental feature", so a future edit that explains the filter in
     // those words would silently re-file this warning under
     // `dw_autocorrelation`.
     assert!(
-        exp.message.contains("never corrected by the observed data"),
-        "W_EXPERIMENTAL_SDE must say the EKF leaves the state mean uncorrected: {}",
+        exp.message.contains("one-step-ahead predictions")
+            && !exp.message.contains("never corrected"),
+        "W_EXPERIMENTAL_SDE must say what an SDE fit scores: {}",
         exp.message
     );
 
@@ -333,8 +264,8 @@ fn sde_emits_experimental_warning() {
 /// #1263: dosing features the EKF/SDE path silently drops must **warn**, mirroring the
 /// `W_SDE_RESET` precedent, rather than return a plausible wrong number.
 ///
-/// `solve_ekf` never calls `DoseAttrMap::lagtime` at all. The gap does not fail and is not
-/// visible in `IPRED` (the likelihood takes only `p_obs` from the filter). The `SS=1`
+/// `solve_ekf` never calls `DoseAttrMap::lagtime` at all. The gap does not fail; it is in the
+/// filter's predictions the fit scores (`IPRED`, #1285). The `SS=1`
 /// gap that sat next to it (`W_SDE_STEADY_STATE`) closed on #1260 — the filter now
 /// equilibrates the record, so the warning is gone and the population that used to
 /// raise it is asserted clean below.
@@ -458,6 +389,21 @@ mod sde_unsupported_dosing_warnings {
         );
     }
 
+    /// `W_SDE_RESET` names a reset the EKF ignores. One on the subject's first record (every
+    /// first dose written `EVID=4`) re-seeds the state the filter starts from, so ignoring it
+    /// changes nothing and it does not warn (#3094); one after the first dose still does.
+    #[test]
+    fn a_first_record_reset_under_diffusion_does_not_warn() {
+        let with_resets = |reset_times: Vec<f64>| {
+            let mut pop = make_sde_population();
+            pop.subjects[0].reset_times = reset_times;
+            codes(SDE_MODEL_SRC, &pop).contains(&"W_SDE_RESET".to_string())
+        };
+        assert!(with_resets(vec![2.0]), "a reset after the dose must warn");
+        assert!(!with_resets(vec![0.0]), "a first-record reset is a no-op");
+        assert!(!with_resets(vec![]));
+    }
+
     /// The message has to name the workaround, not just the gap — a warning that says
     /// only "not supported" leaves the user with a silently wrong objective and no move.
     #[test]
@@ -466,10 +412,8 @@ mod sde_unsupported_dosing_warnings {
         let ml = &parsed_lag.model;
         let lag_diags =
             super::super::check_model_data_warnings(ml, &make_sde_population(), &ml.default_params);
-        let lag = lag_diags
-            .iter()
-            .find(|d| d.code == "W_SDE_LAGTIME")
-            .expect("W_SDE_LAGTIME present");
+        let lag =
+            lag_diags.iter().find(|d| d.code == "W_SDE_LAGTIME").expect("W_SDE_LAGTIME present");
         assert_eq!(lag.severity, crate::diagnostics::Severity::Warning);
         assert!(
             lag.message.contains("record time"),
@@ -547,12 +491,9 @@ mod sde_steady_state_scores_like_the_explicit_train {
     fn ofv(pop: &Population) -> (f64, Vec<String>) {
         let parsed = parse_full_model(MM_SDE_SRC).expect("model parses");
         let m = &parsed.model;
-        let opts = FitOptions {
-            outer_maxiter: 0,
-            run_covariance_step: false,
-            ..FitOptions::default()
-        }
-        .quiet();
+        let opts =
+            FitOptions { outer_maxiter: 0, run_covariance_step: false, ..FitOptions::default() }
+                .quiet();
         let fit = fit(m, pop, &m.default_params, &opts).expect("evaluation succeeds");
         assert!(fit.ofv.is_finite(), "non-finite objective {}", fit.ofv);
         (fit.ofv, fit.warnings)
@@ -562,23 +503,23 @@ mod sde_steady_state_scores_like_the_explicit_train {
     fn one_ss_record_scores_like_forty_one_explicit_doses() {
         let ss = subject(vec![DoseEvent::new(480.0, 100.0, 1, 0.0, true, 12.0)]);
         let train = subject(
-            (0..=40)
-                .map(|k| DoseEvent::new(12.0 * k as f64, 100.0, 1, 0.0, false, 0.0))
-                .collect(),
+            (0..=40).map(|k| DoseEvent::new(12.0 * k as f64, 100.0, 1, 0.0, false, 0.0)).collect(),
         );
         let single = subject(vec![DoseEvent::new(480.0, 100.0, 1, 0.0, false, 0.0)]);
         let (got, warnings) = ofv(&ss);
         let (want, _) = ofv(&train);
         let (was, _) = ofv(&single);
-        // Measured: bit-identical (10.125356 both). The straddle is measured against the
+        // Measured: 10.125362 vs 10.125364 (2e-6: the EBE now converges on the exact kernel
+        // gradient, so the two subjects stop at slightly different points; they were
+        // bit-identical on the FD gradient). The straddle is measured against the
         // OLD behaviour itself, not inferred from the control below: with the `SS=1` hook
         // in `solve_ekf` disabled, this arm scores **9.290403** — 0.835 *below* the train,
         // `p_obs` 55 % low at the first sample and 2–3 % low after the first update on an
-        // `IPRED` that is the ODE path's and so already equilibrated. The bound sits six
+        // `IPRED` that is the ODE path's and so already equilibrated. The bound sits four
         // orders inside that gap. (The issue's 120.53 was on DVs with more residual
         // leverage.)
         assert!(
-            (got - want).abs() < 1e-6,
+            (got - want).abs() < 1e-4,
             "SS=1 record scores {got:.6} against the explicit train's {want:.6}"
         );
         // Non-degeneracy of the flag: the `SS=0` control scores 15.2427, a 5.12 gap. That is
@@ -595,5 +536,195 @@ mod sde_steady_state_scores_like_the_explicit_train {
                 || w.contains("Steady-state doses are not yet equilibrated")),
             "the retired SS warning must not reach the fit: {warnings:?}"
         );
+    }
+}
+
+/// `examples/warfarin_sde.ferx` fits on the exact gradient: no `gradient = fd` line, and a
+/// FOCE fit on a small population reports no finite-difference fallback. Dies when an SDE
+/// subject declines the adjoint (the variance rows fail to record) and falls back per subject.
+#[test]
+fn the_warfarin_sde_example_fits_without_a_finite_difference_fallback() {
+    let src =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/warfarin_sde.ferx"))
+            .expect("example readable");
+    assert!(!src.contains("gradient_method"), "the example must not pin FD");
+    let parsed = parse_full_model(&src).expect("example parses");
+    assert!(parsed.model.is_sde());
+    let opts = FitOptions { outer_maxiter: 3, optimizer: Optimizer::Auto, ..fast_foce_opts() };
+    let fit = fit(&parsed.model, &make_sde_population(), &parsed.model.default_params, &opts)
+        .expect("fit runs");
+    assert!(fit.ofv.is_finite());
+    let fd: Vec<_> = fit.warnings.iter().filter(|w| w.contains("finite-difference")).collect();
+    assert!(fd.is_empty(), "FD fallback reported: {fd:?}");
+}
+
+/// The same example with the covariance step on: the R-matrix through the variance rows and
+/// the held-EBE score run, and no warning anywhere reports a finite-difference route.
+#[test]
+fn the_warfarin_sde_example_reports_no_fd_fallback_with_a_covariance_step() {
+    let src =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/warfarin_sde.ferx"))
+            .expect("example readable");
+    let parsed = parse_full_model(&src).expect("example parses");
+    let opts = FitOptions {
+        outer_maxiter: 3,
+        optimizer: Optimizer::Auto,
+        run_covariance_step: true,
+        ..fast_foce_opts()
+    };
+    let fit = fit(&parsed.model, &make_sde_population(), &parsed.model.default_params, &opts)
+        .expect("fit runs");
+    assert!(fit.ofv.is_finite());
+    assert!(fit.covariance_matrix.is_some(), "the covariance step must run");
+    let fd: Vec<_> = fit
+        .warnings
+        .iter()
+        .filter(|w| w.contains("finite-difference") || w.contains("finite difference"))
+        .collect();
+    assert!(fd.is_empty(), "FD fallback reported: {fd:?}");
+}
+
+/// #1285: the filter reads one parameter set per subject, at its baseline covariates. A kappa
+/// under `[diffusion]` is refused before a fit; a time-varying covariate the model reads warns.
+/// Each against its control: the same model without `[diffusion]`, and a static covariate.
+mod sde_one_parameter_set {
+    use super::*;
+
+    fn src(kappa: bool, diffusion: bool, wt: bool) -> String {
+        format!(
+            "[parameters]\n  theta TVCL(5.0, 0.1, 50.0)\n  theta TVV(50.0, 1.0, 500.0)\n  \
+             omega ETA_CL ~ 0.09\n{}  sigma ADD ~ 1.0 FIX\n[individual_parameters]\n  \
+             CL = TVCL * exp(ETA_CL{}){}\n  V = TVV\n[structural_model]\n  \
+             ode(obs_cmt=central, states=[central])\n[odes]\n  d/dt(central) = -(CL/V) * central\n\
+             {}[error_model]\n  DV ~ additive(ADD)\n[fit_options]\n  method = foce\n{}",
+            if kappa { "  kappa KAPPA_CL ~ 0.04\n" } else { "" },
+            if kappa { " + KAPPA_CL" } else { "" },
+            if wt { " * WT / 70" } else { "" },
+            if diffusion { "[diffusion]\n  central ~ 0.5\n" } else { "" },
+            if kappa { "  iov_column = OCC\n" } else { "" },
+        )
+    }
+
+    fn model(kappa: bool, diffusion: bool, wt: bool) -> CompiledModel {
+        parse_full_model(&src(kappa, diffusion, wt)).expect("model parses").model
+    }
+
+    #[test]
+    fn a_kappa_under_diffusion_is_refused() {
+        let refused = |m: &CompiledModel| {
+            super::super::check_model_options(m, &fast_foce_opts()).iter().any(|d| {
+                d.code == "E_SDE_INCOMPATIBLE"
+                    && d.severity == crate::diagnostics::Severity::Error
+                    && d.message.contains("kappa")
+            })
+        };
+        assert!(refused(&model(true, true, false)), "kappa × [diffusion] must be refused");
+        assert!(!refused(&model(true, false, false)), "kappa without [diffusion] is an IOV fit");
+        assert!(!refused(&model(false, true, false)), "[diffusion] without kappa is an SDE fit");
+    }
+
+    /// The filter conditions on Gaussian records only: M3 censoring and FREM pseudo-observations
+    /// under `[diffusion]` are refused (#1285 review), each against the same model without the
+    /// block and the SDE model without the shape.
+    #[test]
+    fn m3_and_frem_under_diffusion_are_refused() {
+        let refused = |m: &CompiledModel, what: &str| {
+            super::super::check_model_options(m, &fast_foce_opts()).iter().any(|d| {
+                d.code == "E_SDE_INCOMPATIBLE"
+                    && d.severity == crate::diagnostics::Severity::Error
+                    && d.message.contains(what)
+            })
+        };
+        let m3 = |diffusion: bool| {
+            let mut m = model(false, diffusion, false);
+            m.bloq_method = BloqMethod::M3;
+            m
+        };
+        let frem = |diffusion: bool| {
+            let mut m = model(false, diffusion, false);
+            m.frem_config = Some(FremConfig {
+                fremtype_to_indices: std::collections::HashMap::from([(100, (0, 0))]),
+                covariate_sigma_index: 0,
+            });
+            m
+        };
+        assert!(refused(&m3(true), "bloq_method = m3"), "M3 × [diffusion] must be refused");
+        assert!(!refused(&m3(false), "bloq_method = m3"), "M3 alone is an M3 fit");
+        assert!(refused(&frem(true), "FREM"), "FREM × [diffusion] must be refused");
+        assert!(!refused(&frem(false), "FREM"), "FREM alone is a FREM fit");
+        let sde = model(false, true, false);
+        assert!(!refused(&sde, "bloq_method = m3") && !refused(&sde, "FREM"), "plain SDE");
+    }
+
+    #[test]
+    fn a_time_varying_covariate_under_diffusion_warns() {
+        let pop = |varies: bool| {
+            let mut p = make_sde_population();
+            for s in &mut p.subjects {
+                s.covariates.insert("WT".into(), 70.0);
+                let w = |v: f64| std::collections::HashMap::from([("WT".to_string(), v)]);
+                s.obs_covariates = vec![w(70.0), w(70.0), w(if varies { 80.0 } else { 70.0 })];
+            }
+            p
+        };
+        let warns = |m: &CompiledModel, p: &Population| {
+            super::super::check_model_data_warnings(m, p, &m.default_params)
+                .iter()
+                .find(|d| d.code == "W_SDE_TV_COVARIATE")
+                .map(|d| d.message.clone())
+        };
+        let msg = warns(&model(false, true, true), &pop(true)).expect("must warn");
+        assert!(msg.starts_with("4 subject(s)") && msg.contains("first value"), "{msg}");
+        assert!(warns(&model(false, true, true), &pop(false)).is_none(), "a static WT");
+        assert!(warns(&model(false, false, true), &pop(true)).is_none(), "no [diffusion]");
+        assert!(warns(&model(false, true, false), &pop(true)).is_none(), "WT not read");
+    }
+}
+
+/// #1285: an SDE fit's sdtab reports what its objective scores. `IPRED` is the filter's
+/// one-step-ahead prediction (`ekf_rows`), and `IWRES` is the innovation over
+/// `sqrt(R + P)`. Controls: the ODE prediction and the `sqrt(R)` scaling are each a different
+/// number on this fixture, so reverting either half fails.
+#[test]
+fn sde_sdtab_reports_the_filtered_prediction_and_its_variance() {
+    let m = parse_full_model(SDE_MODEL_SRC).expect("parse").model;
+    let mut pop = make_sde_population();
+    pop.subjects.truncate(1);
+    let p = m.default_params.clone();
+    let eta = nalgebra::DVector::from_vec(vec![0.05]);
+    let h = nalgebra::DMatrix::from_column_slice(3, 1, &[-9.0, -27.0, -36.0]);
+    let (subjects, _) = super::postfit::compute_subject_results(
+        &m,
+        &pop,
+        &p,
+        std::slice::from_ref(&eta),
+        std::slice::from_ref(&h),
+        &[Vec::new()],
+        false,
+        None,
+        None,
+        false,
+    );
+    let (s, r) = (&pop.subjects[0], &subjects[0]);
+    let (f, pv) = crate::stats::likelihood::ekf_rows(
+        &m,
+        s,
+        &p.theta,
+        eta.as_slice(),
+        &p.sigma.values,
+        &p.residual_correlations,
+        None,
+    );
+    let ode = crate::pk::compute_predictions_with_tv(&m, s, &p.theta, eta.as_slice());
+    let rv = p.sigma.values[0] * p.sigma.values[0];
+    for j in 0..3 {
+        let y = s.observations[j];
+        assert_eq!(r.ipred[j].to_bits(), f[j].to_bits(), "row {j}: IPRED is the filter's");
+        let want = (y - f[j]) / (rv + pv[j]).sqrt();
+        assert!((r.iwres[j] - want).abs() <= 1e-12 * want.abs().max(1.0), "row {j}: {r:?}");
+        if j > 0 {
+            assert!((f[j] - ode[j]).abs() > 1e-3, "row {j}: the filter must have moved");
+            assert!(pv[j] > 1e-3 * rv, "row {j}: P must be live");
+        }
     }
 }
