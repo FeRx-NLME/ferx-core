@@ -3005,18 +3005,22 @@ pub(crate) fn ebe_screen_moved_warning(ids: &[String]) -> Option<String> {
 }
 
 /// The user-facing message for subjects whose EBE the inner search's objective-stall stop
-/// certified at a raw ‖∇f‖ ≥ `STALL_GNORM` that no stall escape checked (#3205): none ran (an FD
-/// gradient, the escapes spent) or its samples were not finite. Filed under `ebe_not_stationary`.
+/// certified at a raw ‖∇f‖ ≥ `STALL_GNORM` that no stall escape checked (#3205): none ran (no
+/// analytic inner gradient, a model with no detected kink and no `inner_kick`, the escapes spent,
+/// or a multi-start descent, which never escapes) or its samples were not finite. Filed under
+/// `ebe_not_stationary`.
 pub(crate) fn ebe_not_stationary_warning(ids: &[String]) -> Option<String> {
     (!ids.is_empty()).then(|| {
         format!(
             "W_EBE_NOT_STATIONARY: at the final parameters, the empirical Bayes estimates of {} \
              were accepted where the inner search stalled at a gradient norm of 1 or more, and \
-             the point was not checked for a minimum. On a non-smooth individual objective (a \
-             clipped prediction) this is a kink the search could not cross; their EBEs, \
-             objective contributions and the diagnostics built on them may be off. The kink \
-             escape runs only on an analytic gradient, and on a model with no detected kink only \
-             with `inner_kick = true`.",
+             the point was not checked for a minimum. Their EBEs, objective contributions and \
+             the diagnostics built on them may be off. On a non-smooth individual objective (a \
+             clipped prediction) the stall is a kink the search could not cross; under \
+             `gradient = fd` on a smooth one it can be the gradient's own noise. The kink escape \
+             that checks such a point runs only on an analytic inner gradient, where the model \
+             supports one, on a model with no detected kink only with `inner_kick = true`, and \
+             at most 25 times per solve.",
             counted_subjects(ids)
         )
     })
