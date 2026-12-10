@@ -15128,13 +15128,13 @@ fn a_verified_start_keeps_the_reported_points_own_ebe_start_dependence_warning()
     assert_eq!(sorted(result.warnings), sorted(vec![moved(&["A", "B"]), verdict.clone()]));
     let result = verified_start_result(run(vec![worse(&["A"])]), false, run(vec![]), true);
     assert!(result.warnings.is_empty(), "{:?}", result.warnings);
-    // The basin-shift warning states the verdict ("not reported as converged"), so it stays the
-    // probe's whichever point wins; the unmoved run's is not carried in.
+    // The basin-shift warning states the verdict ("not reported as converged"), which is the
+    // probe's, so the unmoved run's is not carried in whichever point wins. (A verified probe
+    // never carries one of its own: `start_probe_verdict` needs `probe.converged`, and the
+    // basin shift demotes it.)
     for start_wins in [true, false] {
         let result = verified_start_result(run(vec![]), true, run(vec![shift.clone()]), start_wins);
         assert!(result.warnings.is_empty(), "start wins = {start_wins}: {:?}", result.warnings);
-        let result = verified_start_result(run(vec![shift.clone()]), true, run(vec![]), start_wins);
-        assert_eq!(result.warnings, vec![shift.clone()], "start wins = {start_wins}");
     }
 }
 
