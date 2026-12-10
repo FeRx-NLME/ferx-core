@@ -4008,6 +4008,77 @@ fn cold_consistency_rejection_warning(best_seen_ofv: Option<f64>, cold_ofv: f64)
     ))
 }
 
+/// How far [`objective_jumps`] moves the packed parameters.
+const JUMP_STEP: f64 = 1e-6;
+/// The change in one subject's OFV term over [`JUMP_STEP`] that counts as a jump. A slope
+/// would need a subject gradient of 1e4 to reach it.
+const JUMP_MIN: f64 = 0.01;
+
+/// Each subject's OFV change over a [`JUMP_STEP`] move from `x` down the gradient `g`, with
+/// the EBEs at both ends re-solved from the same modes at the verification legs' tolerance:
+/// what a line search sees at its smallest steps (#2713). `None` for a zero or non-finite `g`.
+fn objective_jumps(
+    model: &CompiledModel, population: &Population, init_params: &ModelParameters, x: &[f64],
+    g: &[f64], modes: &[DVector<f64>], bounds: &PackedBounds, options: &FitOptions,
+) -> Option<Vec<f64>> {
+    if !g.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let norm = g.iter().fold(0.0_f64, |m, v| m.max(v.abs())); // nan-ok: all finite, checked above
+    if norm == 0.0 {
+        return None;
+    }
+    let moved: Vec<f64> = (0..x.len())
+        .map(|k| (x[k] - JUMP_STEP * g[k] / norm).clamp(bounds.lower[k], bounds.upper[k]))
+        .collect();
+    let score = |xv: &[f64]| {
+        let p = unpack_params(xv, init_params);
+        let mu_k = compute_mu_k(model, &p.theta, options.mu_referencing);
+        let (etas, hms, _, kappas) = run_inner_loop_warm_seeded(
+            model,
+            population,
+            &p,
+            options.inner_maxiter,
+            options.inner_tol.min(UNPROFILED_VERIFY_INNER_TOL),
+            Some(modes),
+            Some(&mu_k),
+            options.min_obs_for_convergence_check as usize,
+            options.inner_restarts,
+            InnerHessianSeed::for_options(options),
+            options,
+            PrevEtas::Solved,
+        );
+        subject_nlls(model, population, &p, &etas, &hms, &kappas, options.interaction)
+    };
+    let (here, there) = (score(x), score(&moved));
+    Some(here.iter().zip(&there).map(|(a, b)| 2.0 * (b - a)).collect())
+}
+
+/// What [`objective_jumps`] says about a line search NLopt gave up on (#2713).
+fn objective_jump_warning(changes: &[f64]) -> String {
+    const LEAD: &str = "The outer optimizer's line search failed (NLopt `Failure`) and the fit \
+                        is not reported as converged";
+    // A non-finite change is a jump too.
+    let jumps: Vec<f64> =
+        changes.iter().copied().filter(|c| !(c.abs() <= JUMP_MIN)).map(f64::abs).collect();
+    if jumps.is_empty() {
+        return format!(
+            "{LEAD}. Objective jumps at the final estimates do not explain it: moving the \
+             parameters by {JUMP_STEP:e} changes no subject's objective by more than {JUMP_MIN}."
+        );
+    }
+    format!(
+        "{LEAD}, where the objective jumps: moving the parameters by {JUMP_STEP:e} changes the \
+         objective of {n} of {total} subjects by more than {JUMP_MIN} each (largest \
+         {worst:.4}), although their EBEs start from the same modes. Jumps larger \
+         than the remaining descent can stop a line search. If the model has `[odes]`, refit with a tighter \
+         `ode_reltol` and `ode_abstol`: integration error can cause them.",
+        n = jumps.len(),
+        total = changes.len(),
+        worst = jumps.iter().copied().max_by(f64::total_cmp).unwrap_or(f64::NAN),
+    )
+}
+
 /// Per-subject outer gradients `∂nllᵢ/∂x` (packed) at `x` of the objective the fit
 /// minimises (FOCE, FOCEI, quadrature, or a mixture's log-sum-exp), from the optimizer's
 /// exact entry points, for [`bhhh_newton_decrement`] (#1934). `None` when any subject has
@@ -8339,6 +8410,32 @@ fn optimize_nlopt_attempt_probed(
         // #2194: say why, next to the generic "did not converge" line below.
         if !converged {
             warnings.extend(cold_consistency_rejection_warning(best_seen_ofv, consistency_ofv));
+            // #2713: whether the objective or the search is why a line search failed. The
+            // per-subject term is neither a quadrature's nor a mixture's.
+            let failed = matches!(result, Err((nlopt::FailState::Failure, _)));
+            let gradient = last_gradient.lock().unwrap().clone();
+            if let Some(g) = gradient.filter(|_| {
+                failed
+                    && !final_is_mixture
+                    && options.agq_nodes().is_none()
+                    && !feasibility.no_feasible()
+                    && !crate::cancel::is_cancelled(&options.cancel)
+            }) {
+                let modes = joint_warm_starts(&final_ehs, &final_kappas);
+                warnings.extend(
+                    objective_jumps(
+                        model,
+                        population,
+                        init_params,
+                        &x0,
+                        &g,
+                        &modes,
+                        &bounds,
+                        options,
+                    )
+                    .map(|c| objective_jump_warning(&c)),
+                );
+            }
         }
         if options.verbose {
             let flat_tail = feasible_evals.saturating_sub(last_sig_feasible_eval);

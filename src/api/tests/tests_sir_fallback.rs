@@ -233,6 +233,17 @@ fn tagged_sir(tag: f64) -> crate::estimation::sir::SirResult {
         }]),
         warnings: Vec::new(),
         settings,
+        diagnostics: Some(crate::estimation::sir::SirDiagnostics {
+            ofv_hat: tag,
+            columns: Vec::new(),
+            draws_packed: vec![vec![tag]],
+            dofv: vec![tag],
+            log_proposal_density: vec![tag],
+            log_jacobian: vec![tag],
+            log_weight: vec![tag],
+            outcome: vec![crate::estimation::sir::SirDrawOutcome::Accepted],
+            resampled_indices: vec![0],
+        }),
     }
 }
 
@@ -245,6 +256,7 @@ fn assert_sir_fields_from(out: &FitResult, sir: &crate::estimation::sir::SirResu
     assert_eq!(out.sir_ess, Some(sir.effective_sample_size), "{who}: ESS");
     assert_eq!(out.sir_resamples_packed, sir.resamples_packed, "{who}: resamples");
     assert_eq!(out.sir_resamples_columns, sir.resamples_columns, "{who}: columns");
+    assert_eq!(out.sir_diagnostics, sir.diagnostics, "{who}: diagnostics");
     assert_eq!(out.sir_seed, Some(sir.settings.seed), "{who}: seed");
     assert_eq!(out.sir_settings.as_ref(), Some(&sir.settings), "{who}: settings");
 }
@@ -291,6 +303,7 @@ fn apply_sir_result_clears_every_field_when_sir_did_not_run() {
     assert_eq!(out.sir_ess, None);
     assert_eq!(out.sir_resamples_packed, None);
     assert_eq!(out.sir_resamples_columns, None);
+    assert_eq!(out.sir_diagnostics, None);
     assert_eq!(out.sir_seed, None);
     assert_eq!(out.sir_settings, None);
 }

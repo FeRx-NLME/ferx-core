@@ -27,12 +27,13 @@ pub mod output {
     #[allow(unused_imports)]
     pub(crate) use ferx_model::io::output::*;
     pub use ferx_model::io::output::{
-        block_summary, compact_theta_blocks, format_comparison, format_kappa_rows_from,
-        format_omega_rows_from, format_summary, offdiag_corrs, parameter_table, print_results,
-        sdtab, write_conddist_csv, write_conddist_outputs, write_conddist_samples_csv,
-        write_covtab_csv, write_estimates_yaml, write_result_json, write_sdtab_csv, EtaLinkedTheta,
-        KappaRowsInput, KappaRowsOptions, OffDiagCorr, OffDiagCorrSource, OmegaRowsInput,
-        OmegaRowsOptions, THETA_BLOCK_COMPACT_MIN,
+        block_summary, compact_theta_blocks, eta_distribution, eta_distribution_note,
+        eta_effect_quantiles, eta_effects, format_comparison, format_kappa_rows_from,
+        format_omega_rows_from, format_summary, kappa_distribution, kappa_distribution_note,
+        offdiag_corrs, parameter_table, print_results, sdtab, write_conddist_csv,
+        write_conddist_outputs, write_conddist_samples_csv, write_covtab_csv, write_estimates_yaml,
+        write_result_json, write_sdtab_csv, EtaLinkedTheta, KappaRowsInput, KappaRowsOptions,
+        OffDiagCorr, OffDiagCorrSource, OmegaRowsInput, OmegaRowsOptions, THETA_BLOCK_COMPACT_MIN,
     };
     pub use ferx_model::io::output::{format_sigma_row, SigmaRow, SigmaRowsOptions};
 }

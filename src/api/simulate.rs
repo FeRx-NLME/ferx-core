@@ -833,7 +833,13 @@ pub(crate) fn simulate_with_options_tallied(
     let supplied = supplied
         .map(|etas| {
             let rule = opts.iov_occasion.as_ref();
-            super::adaptive_inputs::resolve_for_simulate(model, population, etas, rule)
+            super::adaptive_inputs::resolve_for_simulate(
+                model,
+                population,
+                etas,
+                rule,
+                &params.theta,
+            )
         })
         .transpose()?;
     let iov_warning = no_occasion_warning(
@@ -1208,10 +1214,7 @@ fn emit_subject_rows<R: rand::Rng>(
         let kappa_factor = crate::stats::nested_levels::KappaDraw::factor(model, omega_iov);
         let kappa_draw = kappa_draw
             .expect("simulate_inner_with_draw builds a KappaDraw per subject of a kappa model");
-        kappas = match given_kappas {
-            None => kappa_draw.draw(&kappa_factor, normal, rng),
-            Some(given) => kappa_draw.draw_given(given, &kappa_factor, normal, rng),
-        };
+        kappas = kappa_draw.draw_effects(model, params, &kappa_factor, normal, rng, given_kappas);
         pk::predict_iov(model, subject, &params.theta, &eta_slice[..model.n_eta], &kappas)
     } else {
         pk::compute_predictions_with_tv(model, subject, &params.theta, eta_slice)
@@ -1855,6 +1858,16 @@ fn simulate_inner_with_draw<R: rand::Rng>(
                     fitted,
                     omega_inv,
                     method,
+                    |eta, rng| {
+                        // #1716: a density group draws its own latent.
+                        crate::stats::eta_density::redraw_latents(
+                            &model.eta_densities,
+                            &params.omega.matrix,
+                            &params.theta,
+                            eta,
+                            rng,
+                        )
+                    },
                 );
                 for (i, subject) in population.subjects.iter().enumerate() {
                     let mut eta_slice: Vec<f64> = etas[i].iter().copied().collect();
@@ -1900,15 +1913,17 @@ fn simulate_inner_with_draw<R: rand::Rng>(
                     let class = classes.enter(subject, draw, sim);
                     let first_row = results.len();
                     // The subject's supplied η (#3424), drawing no η normals; otherwise
-                    // sample eta from N(0, Omega). Append zero kappas for IOV models.
+                    // draw η from the model's prior. Append zero kappas for IOV models.
                     let given = supplied.map(|s| &s[i]);
                     let mut eta_slice: Vec<f64> = match given {
                         Some(g) => g.eta.clone(),
-                        None => {
-                            let z: Vec<f64> = (0..n_eta).map(|_| rng.sample(normal)).collect();
-                            let z_vec = DVector::from_column_slice(&z);
-                            (class.eta_factor * z_vec).iter().copied().collect()
-                        }
+                        None => crate::stats::eta_density::draw_eta_latents(
+                            model,
+                            class.params,
+                            class.eta_factor,
+                            normal,
+                            rng,
+                        ),
                     };
                     eta_slice.resize(n_eta + model.n_kappa, 0.0);
                     flip_flop.observe(model, subject, &params.theta, &eta_slice);

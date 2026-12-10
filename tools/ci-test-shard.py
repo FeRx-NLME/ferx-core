@@ -217,6 +217,8 @@ def lib_groups(w):
     so a module whose `path::` contains another's is weighed with that one."""
     mods = {k[len(LIB):]: v for k, v in w.items() if k.startswith(LIB)}
     mods.pop(ROOT_TESTS, None)
+    # A weights file written before `module_of` mapped a root `tests::x` to ROOT_TESTS.
+    mods.pop("tests", None)
     groups = {}
     for m, secs in mods.items():
         owners = [a for a in mods if f"{a}::" in f"{m}::"]
@@ -800,10 +802,18 @@ def module_of(test):
     `*_tests` segment (`estimation::profile::tests::x` -> `estimation::profile`),
     `lib_tests::x` -> `lib_tests`; ROOT_TESTS for a test at the crate root."""
     segs = test.split("::")
-    if len(segs) == 1:
+    if len(segs) == 1 or segs[0] == "tests":
+        # A crate-root `tests::x` is no module worth a filter: `tests::` is a
+        # SUBSTRING of every `a::tests::x` and `a_tests::x`, so naming it in a
+        # part pulled the whole unit bundle into that part (core 1/6 ran 6821
+        # tests for 40+ min, the other lib part 199).
         return ROOT_TESTS
+    # `model_tests::` is the mirror of the model layer's source tree (#3041), not a
+    # test module itself: keep descending, or one `lib:model_tests` weight would
+    # make every model-layer unit test a single unsplittable block.
+    first = 1 if segs[0] == "model_tests" else 0
     for i, s in enumerate(segs):
-        if s == "tests" or s.endswith("_tests"):
+        if i >= first and (s == "tests" or s.endswith("_tests")):
             return "::".join(segs[: max(i, 1)])
     return "::".join(segs[:-1])
 

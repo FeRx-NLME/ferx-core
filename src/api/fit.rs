@@ -1097,6 +1097,10 @@ fn fit_unstamped(
     // gradient or the inner solve, and a long σ was carried into the result unused.
     // The same checks the post-fit entry points run; `fit` returns their message.
     crate::api::check_theta_length(model, &init_params.theta)?;
+    // #1716: the combinations a `density` random effect is not carried beside yet.
+    if let Some(m) = crate::stats::eta_density::fit_refusal(model, options, init_params) {
+        return Err(crate::entry_refusals::density_unsupported(m));
+    }
     crate::api::check_param_shape(model, &crate::api::ParamBlock::all_of(init_params))?;
     // Mixture models (#977). The K-fold log-sum-exp objective runs the outer optimizer
     // `resolve_outer_optimizer` picks, `auto` as for a single population (#3025).
@@ -1549,6 +1553,18 @@ fn agq_marginal_at(
         opts.hessian_anchor(),
     );
     (2.0 * nll, eta_hats, h_matrices, kappas)
+}
+
+/// The warning for a covariance step skipped under a kink or edge density (#2669 review,
+/// finding 1).
+fn density_no_covariance_warning(kind: &str, eta: &str) -> String {
+    format!(
+        "W_DENSITY_NO_COVARIANCE: covariance step and SIR skipped: `{eta}` follows `density \
+         {kind}`, which has a kink or an edge where its density is positive. The covariance \
+         step differentiates the FOCE/Laplace objective, which reads a prior curvature this \
+         kind does not have, so its standard errors would not be valid. Fit with `method = \
+         bayes` for posterior intervals."
+    )
 }
 
 /// The objective a SAEM fit reports at its final estimates (#2973), by `saem_ofv`: NONMEM's
@@ -2436,6 +2452,39 @@ fn fit_inner(
             stage_opts.run_covariance_step = false;
             stage_opts.sir = false;
         }
+        // FOCE without interaction under a density (#2669 review): the Sheiner–Beal marginal
+        // integrates η as Gaussian, so it takes the conditional form instead, and its OFV is
+        // not like-for-like with the Gaussian twin's FOCE OFV.
+        if model.has_densities()
+            && !stage_opts.interaction
+            && matches!(
+                method,
+                EstimationMethod::Foce | EstimationMethod::FoceGn | EstimationMethod::FoceGnHybrid
+            )
+            && !accumulated_warnings.iter().any(|w| w.starts_with("W_DENSITY_FOCE_CONDITIONAL"))
+        {
+            accumulated_warnings.push(
+                "W_DENSITY_FOCE_CONDITIONAL: FOCE without interaction scores a `density` random \
+                 effect with the conditional (FOCEI-style) form, because the Sheiner–Beal \
+                 marginal it uses for Gaussian models integrates η as Gaussian. Its OFV is \
+                 therefore not comparable with the FOCE OFV of a Gaussian model; use FOCEI \
+                 (`interaction = true`) for both models when comparing them."
+                    .to_string(),
+            );
+        }
+        // A density with a kink or an edge (#2669 review, finding 1): the covariance step
+        // differentiates the FOCE/FOCEI/AGQ objective, which reads a prior curvature such a
+        // kind does not have, and SIR's proposal is that step's matrix. Skipped, with the
+        // reason, rather than reported as standard errors.
+        if stage_opts.run_covariance_step || stage_opts.sir {
+            if let Some((k, eta)) = crate::stats::eta_density::kink_kind(model, &stage_params) {
+                stage_opts.run_covariance_step = false;
+                stage_opts.sir = false;
+                if !accumulated_warnings.iter().any(|w| w.starts_with("W_DENSITY_NO_COVARIANCE")) {
+                    accumulated_warnings.push(density_no_covariance_warning(k.name(), &eta));
+                }
+            }
+        }
         // `of_run`, not `from_options`: a model stamped `gradient = fd` (or an SDE model)
         // ran this stage on finite differences under `Auto` options, and the record must
         // say so (#1835).
@@ -2905,6 +2954,47 @@ fn fit_inner(
     }
 
     let mut result = result.expect("method chain must have at least one stage");
+    // A density with a kink or an edge (#2669 review, finding 1): the FOCE/Laplace pass an
+    // IMP / IMPMAP fit reports, and the one SAEM keeps as a diagnostic, read a prior
+    // curvature the kind does not have. IMP reports its importance-sampling marginal
+    // instead, which scores the prior itself; no number is reported where none is valid.
+    let mut ofv_is_importance_sampling = false;
+    if let Some((k, eta)) = crate::stats::eta_density::kink_kind(model, &stage_params) {
+        // The last estimating stage, or the evaluator of an evaluation-only run.
+        let last = chain
+            .iter()
+            .rev()
+            .copied()
+            .find(|m| !eval_only_methods.contains(m))
+            .or_else(|| chain.last().copied());
+        if let Some(o) = saem_objective.as_mut() {
+            o.foce_ofv = f64::NAN;
+        }
+        // A trailing `agq_eval_only` stage's quadrature is the reported `ofv`, and it
+        // integrates the prior itself: it stands.
+        let reports_laplace = !options.agq_eval_only
+            && (matches!(last, Some(EstimationMethod::Imp | EstimationMethod::Impmap))
+                || (last == Some(EstimationMethod::Saem) && saem_objective.is_none()));
+        if reports_laplace {
+            match is_result.as_ref().filter(|is| is.minus2_log_likelihood.is_finite()) {
+                Some(is) => {
+                    result.ofv = is.minus2_log_likelihood;
+                    ofv_is_importance_sampling = true;
+                }
+                None => {
+                    result.ofv = f64::NAN;
+                    accumulated_warnings.push(format!(
+                        "W_DENSITY_NO_OBJECTIVE: `{eta}` follows `density {}`, which has a kink \
+                         or an edge, so the FOCE/Laplace objective does not apply to it, and no \
+                         importance-sampling −2 log L was evaluated to report instead: `ofv` is \
+                         NaN and there is no AIC or BIC. See the warning above for why the \
+                         marginal is missing.",
+                        k.name()
+                    ));
+                }
+            }
+        }
+    }
     // Estimation is over: its plans go before the post-fit phases record their own, so the
     // post-fit peak replaces the estimation plateau instead of stacking on it (#3077).
     crate::parser::model_parser::rhs_regcode::kernel_jit::release_fit_plans();
@@ -3415,7 +3505,17 @@ fn fit_inner(
     crate::io::checkpoint::finish_success();
 
     // Shrinkage
-    let shrinkage_eta = compute_eta_shrinkage(&subjects, &result.params.omega.matrix);
+    let mut shrinkage_eta = compute_eta_shrinkage(&subjects, &result.params.omega.matrix);
+    // #1716: a density ETA's ω is its *effect's* variance and its latent is not centred
+    // at 0, so its shrinkage is taken on the effect: `1 − RMS(m(ẑ) − μ)/σ` with the
+    // kind's exact prior mean μ and SD σ; NaN where those have no closed form.
+    crate::stats::eta_density::effect_shrinkage(
+        model,
+        &result.params.theta,
+        &result.params.omega.matrix,
+        &subjects,
+        &mut shrinkage_eta,
+    );
     let shrinkage_eps = compute_eps_shrinkage(&subjects);
     // Nested levels (#1082 PR4): per-level κ̂, and each κ's shrinkage over the groups
     // of its own level, which replaces the per-cell pool. The per-slot breakdown has no
@@ -3879,8 +3979,10 @@ fn fit_inner(
         sir_ess: None,
         sir_resamples_packed: None,
         sir_resamples_columns: None,
+        sir_diagnostics: None,
         importance_sampling: is_result,
         saem_objective,
+        ofv_is_importance_sampling,
         impmap_trace: result.impmap_trace.clone(),
         bayes: result.bayes.clone(),
         vi: vi_result.clone(),
@@ -3947,6 +4049,9 @@ fn fit_inner(
         environment: crate::environment::detect(),
         eta_param_info: model.eta_param_info.clone(),
         kappa_param_types: model.kappa_param_types.clone(),
+        kappa_distributions: model.kappa_distributions.clone(),
+        typical_values: crate::stats::eta_density::typical_values(model),
+        eta_effect_quantile_ci: Vec::new(),
         data_bindings: model.data_bindings().clone(),
         theta_transform: model.theta_transform.clone(),
         theta_lower: result.params.theta_lower.clone(),
@@ -4028,6 +4133,9 @@ fn fit_inner(
     };
     // The normal SIR when it ran, else the non-PD fallback's (#1713).
     apply_sir_result(&mut fit_result, sir_result.as_ref(), sir_fallback_result.as_ref());
+    // The 95% intervals of the distribution ETAs' reported percentiles (#2669).
+    fit_result.eta_effect_quantile_ci =
+        crate::estimation::uncertainty_samples::eta_effect_quantile_cis(&fit_result, model, 500);
 
     if time_gradients {
         let (an_c, an_n, fd_c, fd_n, jac_an_c, jac_an_n, jac_fd_c, jac_fd_n) =

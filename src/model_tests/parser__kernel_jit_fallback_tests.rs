@@ -162,6 +162,7 @@ fn focei_converged() -> FitOptions {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn focei_falls_back_to_fd_inner_outer_and_covariance() {
     let (m, p) = example("examples/warfarin.ferx", "data/warfarin.csv");
     let (e, f) = pair(&m, &p, &focei_converged());
@@ -170,6 +171,7 @@ fn focei_falls_back_to_fd_inner_outer_and_covariance() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn foce_falls_back_to_fd() {
     let (m, p) = example("examples/warfarin.ferx", "data/warfarin.csv");
     // Five iterations, not three: since #3153 the opening step is a full capped step, and a
@@ -183,6 +185,7 @@ fn foce_falls_back_to_fd() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn laplace_and_agq_fall_back_to_fd() {
     let (m, p) = example("examples/warfarin.ferx", "data/warfarin.csv");
     let (e, f) = pair(&m, &p, &opts(EstimationMethod::Laplace));
@@ -250,6 +253,7 @@ fn saem_falls_back_to_fd() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn iov_falls_back_to_fd() {
     let (m, p) = example("examples/warfarin_iov.ferx", "data/warfarin_iov.csv");
     // Four iterations, not three, as in `foce_falls_back_to_fd` (6e-2 apart in OFV at three).
@@ -265,6 +269,7 @@ fn iov_falls_back_to_fd() {
 /// itself: the reconverged central difference a declined subject takes against the exact
 /// adjoint, per subject.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_falls_back_to_fd() {
     let (m, mut p) = example("examples/warfarin_sde.ferx", "data/warfarin_sde.csv");
     // Its finite differences re-run the filter per coordinate: a few subjects keep it short.

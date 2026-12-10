@@ -274,6 +274,12 @@ struct FitWire {
     importance_sampling: Option<ImportanceSamplingResult>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "nan_tolerant")]
     saem_objective: Option<crate::types::SaemObjective>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ofv_is_importance_sampling: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    typical_values: Vec<crate::types::TypicalValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    eta_effect_quantile_ci: Vec<Option<[[f64; 2]; 3]>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "nan_tolerant")]
     impmap_trace: Option<ImpmapTrace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -684,6 +690,10 @@ struct SirWire {
     /// The settings the draws were scored under (#1758).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settings: Option<SirSettingsWire>,
+    /// The per-draw record (#3540), when `sir_keep_diagnostics = true` was set.
+    /// Absent in bundles written before #3540, and whenever it was not kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<crate::estimation::sir_settings::SirDiagnostics>,
 }
 
 /// [`SirSettings`](crate::estimation::sir_settings::SirSettings) on the wire. The enums
@@ -702,6 +712,9 @@ struct SirSettingsWire {
     df: serde_json::Value,
     scale: String,
     keep_samples: bool,
+    /// Absent (`false`) in bundles written before #3540.
+    #[serde(default)]
+    keep_diagnostics: bool,
     /// Flattened (#426): the record is nested in memory (`SirSettings::scoring`) but
     /// flat on the wire.
     #[serde(flatten)]
@@ -757,6 +770,53 @@ fn check_resample_columns(
     }
 }
 
+/// `sir.diagnostics` is one record per proposal draw (#3540): every per-draw vector
+/// as long as `draws_packed` (and as `sir.settings.samples` when recorded), every
+/// draw one value per described column, `sir.settings.resamples` resampled indices,
+/// each naming a draw. A record that does not line up would pair a draw with another
+/// draw's weight or outcome, so the bundle is `Corrupt`.
+fn check_sir_diagnostics(
+    d: &crate::estimation::sir_settings::SirDiagnostics,
+    settings: Option<&crate::estimation::sir_settings::SirSettings>,
+) -> Result<(), FitrxError> {
+    let corrupt = |msg: String| Err(FitrxError::Corrupt(format!("sir.diagnostics: {msg}")));
+    let n = d.draws_packed.len();
+    if let Some(st) = settings {
+        if n != st.samples {
+            return corrupt(format!("{n} draws but sir.settings.samples is {}", st.samples));
+        }
+        if d.resampled_indices.len() != st.resamples {
+            return corrupt(format!(
+                "{} resampled indices but sir.settings.resamples is {}",
+                d.resampled_indices.len(),
+                st.resamples
+            ));
+        }
+    }
+    for (name, len) in [
+        ("dofv", d.dofv.len()),
+        ("log_proposal_density", d.log_proposal_density.len()),
+        ("log_jacobian", d.log_jacobian.len()),
+        ("log_weight", d.log_weight.len()),
+        ("outcome", d.outcome.len()),
+    ] {
+        if len != n {
+            return corrupt(format!("{name} has {len} entries for {n} draws"));
+        }
+    }
+    if let Some(k) = d.draws_packed.iter().position(|x| x.len() != d.columns.len()) {
+        return corrupt(format!(
+            "draws_packed[{k}] has {} values but columns describes {}",
+            d.draws_packed[k].len(),
+            d.columns.len()
+        ));
+    }
+    if let Some(&i) = d.resampled_indices.iter().find(|&&i| i >= n) {
+        return corrupt(format!("resampled index {i} names no draw of {n}"));
+    }
+    Ok(())
+}
+
 /// An enum's serde token: its `[fit_options]` spelling.
 fn enum_token<T: Serialize>(value: &T) -> String {
     match serde_json::to_value(value) {
@@ -791,6 +851,7 @@ impl From<&crate::estimation::sir_settings::SirSettings> for SirSettingsWire {
             },
             scale: enum_token(&s.scale),
             keep_samples: s.keep_samples,
+            keep_diagnostics: s.keep_diagnostics,
             scoring: ScoringSettingsWire::from(&s.scoring),
         }
     }
@@ -847,6 +908,7 @@ impl SirSettingsWire {
             df,
             scale: enum_from_token("sir.settings", "scale", self.scale)?,
             keep_samples: self.keep_samples,
+            keep_diagnostics: self.keep_diagnostics,
             scoring: self.scoring.into_settings("sir.settings")?,
         };
         settings.check_domain().map_err(|e| FitrxError::Corrupt(e.in_block("sir.settings")))?;
@@ -909,6 +971,10 @@ struct IovWire {
     /// Scale of each kappa, parallel to `kappa_names`, spelled as
     /// `eta_param_info`'s `param_type` (#1643).
     kappa_param_types: Vec<String>,
+    /// What each kappa follows when it carries a `density` (#1716), parallel to
+    /// `kappa_names`. Not written when no κ has one; defaulted for older bundles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    kappa_distributions: Vec<Option<crate::types::EtaDistribution>>,
     /// Each kappa's level, parallel to `kappa_names`, for a model with nested levels
     /// (#1082 PR4). Empty otherwise, and then not written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -987,6 +1053,9 @@ struct EtaParamInfoWire {
     param_type: String,
     linked_theta: Option<String>,
     individual_param_name: String,
+    /// #1716; absent from a fit saved before it.
+    #[serde(default)]
+    distribution: Option<crate::types::EtaDistribution>,
 }
 
 /// Row-major dense matrix serialization. `data.len() == rows * cols`.
@@ -1734,6 +1803,7 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
                 resamples_packed: r.sir_resamples_packed.clone(),
                 resamples_columns: r.sir_resamples_columns.clone(),
                 settings: r.sir_settings.as_ref().map(SirSettingsWire::from),
+                diagnostics: r.sir_diagnostics.clone(),
             })
         } else {
             None
@@ -1754,6 +1824,11 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
                 .iter()
                 .map(|&t| eta_param_type_to_str(t).into())
                 .collect(),
+            kappa_distributions: if r.kappa_distributions.iter().any(Option::is_some) {
+                r.kappa_distributions.clone()
+            } else {
+                Vec::new()
+            },
             kappa_levels: r.kappa_levels.clone(),
             levels: r
                 .ebe_kappas_by_level
@@ -1769,6 +1844,9 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
         bayes: r.bayes.clone(),
         importance_sampling: r.importance_sampling.clone(),
         saem_objective: r.saem_objective.clone(),
+        ofv_is_importance_sampling: r.ofv_is_importance_sampling,
+        typical_values: r.typical_values.clone(),
+        eta_effect_quantile_ci: r.eta_effect_quantile_ci.clone(),
         impmap_trace: r.impmap_trace.clone(),
         exclusions: r.exclusions.clone(),
         stalled_at_init: crate::model_selection::stalled_at_init(r),
@@ -1782,6 +1860,7 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
                 param_type: eta_param_type_to_str(i.param_type).into(),
                 linked_theta: i.linked_theta.clone(),
                 individual_param_name: i.individual_param_name.clone(),
+                distribution: i.distribution.clone(),
             })
             .collect(),
         model_name: r.model_name.clone(),
@@ -2128,14 +2207,15 @@ fn parse_level_kappa_csv(
 
 fn write_conddist_csv<W: Write>(w: &mut W, r: &FitResult, cd: &CondDist) -> Result<(), FitrxError> {
     writeln!(w, "ID,ETA,COND_MEAN,COND_SD,COND_MODE")?;
+    let effects = crate::io::output::eta_effects(r);
     for (i, s) in r.subjects.iter().enumerate() {
         let mean_i = cd.cond_mean.get(i);
         let sd_i = cd.cond_sd.get(i);
         for (j, eta_name) in r.eta_names.iter().enumerate() {
             let mean = mean_i.and_then(|m| m.get(j)).copied().unwrap_or(f64::NAN);
             let sd = sd_i.and_then(|v| v.get(j)).copied().unwrap_or(f64::NAN);
-            // The conditional mode is the EBE already on the subject result.
-            let mode = s.eta.get(j).copied().unwrap_or(f64::NAN);
+            // Write the effect at the latent mode, on the same scale as mean and SD.
+            let mode = effects[i].get(j).copied().unwrap_or(f64::NAN);
             let mut row = csv_escape(&s.id);
             row.push(',');
             row.push_str(&csv_escape(eta_name));
@@ -3317,6 +3397,7 @@ fn parse_ebe_kappas(
 fn parse_conddist_csv(csv: &str, fit: &FitResult) -> Result<CondDist, FitrxError> {
     let n_subjects = fit.subjects.len();
     let n_eta = fit.eta_names.len();
+    let effects = crate::io::output::eta_effects(fit);
 
     let mut rows_of = RowSubjects::new(fit.subjects.iter().map(|s| s.id.as_str()));
     let mut by_eta: HashMap<&str, usize> = HashMap::new();
@@ -3377,15 +3458,15 @@ fn parse_conddist_csv(csv: &str, fit: &FitResult) -> Result<CondDist, FitrxError
         };
         cond_mean[si][ei] = parse_or_nan(&fields[2])?;
         cond_sd[si][ei] = parse_or_nan(&fields[3])?;
-        // COND_MODE is the EBE already carried on `fit.subjects[si].eta` (from ebes.csv);
-        // validated for agreement, compared as the value both cells read back as, not as text
-        // (writers differ: six decimals before #1847, shortest round-trip after, R's own
-        // spelling in ferx-r). `+0` and `-0` agree, as in `run_covariance`'s EBE comparison,
-        // and two `NaN`s do.
-        let ebe = fit.subjects[si].eta.get(ei).copied().unwrap_or(f64::NAN);
+        // Current bundles report the effect at the EBE. Older bundles stored the
+        // latent EBE here, so also accept that exact value. Compare numbers across
+        // CSV writers, accepting signed zeros and a pair of NaNs.
+        let effect = effects[si].get(ei).copied().unwrap_or(f64::NAN);
+        let latent = fit.subjects[si].eta.get(ei).copied().unwrap_or(f64::NAN);
         let mode = parse_or_nan(&fields[4])?;
-        if mode != ebe && !(mode.is_nan() && ebe.is_nan()) {
-            let expected_mode = fmt_f64(ebe);
+        let matches_mode = |expected: f64| mode == expected || (mode.is_nan() && expected.is_nan());
+        if !matches_mode(effect) && !matches_mode(latent) {
+            let expected_mode = fmt_f64(effect);
             return Err(FitrxError::Corrupt(format!(
                 "conddist.csv: COND_MODE {:?} for ID {:?} ETA {:?} disagrees with EBE {:?}",
                 fields[4], fields[0], fields[1], expected_mode
@@ -3735,6 +3816,7 @@ fn wire_to_fit_result(
                 param_type: eta_param_type_from_str(&i.param_type)?,
                 linked_theta: i.linked_theta,
                 individual_param_name: i.individual_param_name,
+                distribution: i.distribution,
             })
         })
         .collect::<Result<_, _>>()?;
@@ -3744,6 +3826,8 @@ fn wire_to_fit_result(
     let omega_init = w.omega_init.into_dmatrix()?;
     let covariance_matrix = w.covariance_matrix.map(|m| m.into_dmatrix()).transpose()?;
 
+    let kappa_distributions =
+        w.iov.as_ref().map(|i| i.kappa_distributions.clone()).unwrap_or_default();
     let (
         omega_iov,
         kappa_names,
@@ -3800,9 +3884,14 @@ fn wire_to_fit_result(
         sir_resamples_packed,
         sir_resamples_columns,
         sir_settings,
+        sir_diagnostics,
     ) = match w.sir {
         Some(s) => {
             check_resample_columns(s.resamples_packed.as_deref(), s.resamples_columns.as_deref())?;
+            let settings = s.settings.map(SirSettingsWire::into_settings).transpose()?;
+            if let Some(d) = s.diagnostics.as_ref() {
+                check_sir_diagnostics(d, settings.as_ref())?;
+            }
             (
                 s.ci_theta,
                 s.ci_omega,
@@ -3811,10 +3900,11 @@ fn wire_to_fit_result(
                 s.ess,
                 s.resamples_packed,
                 s.resamples_columns,
-                s.settings.map(SirSettingsWire::into_settings).transpose()?,
+                settings,
+                s.diagnostics,
             )
         }
-        None => (None, None, None, None, None, None, None, None),
+        None => (None, None, None, None, None, None, None, None, None),
     };
     let scoring_settings =
         w.scoring_settings.map(|s| s.into_settings("scoring_settings")).transpose()?;
@@ -3899,8 +3989,12 @@ fn wire_to_fit_result(
         sir_ess,
         sir_resamples_packed,
         sir_resamples_columns,
+        sir_diagnostics,
         importance_sampling,
         saem_objective: w.saem_objective,
+        ofv_is_importance_sampling: w.ofv_is_importance_sampling,
+        typical_values: w.typical_values,
+        eta_effect_quantile_ci: w.eta_effect_quantile_ci,
         impmap_trace: w.impmap_trace,
         bayes: w.bayes,
         vi,
@@ -3961,6 +4055,7 @@ fn wire_to_fit_result(
         environment: w.environment,
         eta_param_info,
         kappa_param_types,
+        kappa_distributions,
         theta_transform,
         theta_lower: w.theta.lower.into_iter().map(|lo| lo.unwrap_or(f64::NEG_INFINITY)).collect(),
         sigma_types,
@@ -5353,6 +5448,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn density_conddist_mode_is_written_on_the_effect_scale() {
+        let model = crate::parser::model_parser::parse_model_string(
+            "[parameters]\n  theta TV(1)\n  omega E ~ 0.2 density lognormal\n  sigma S ~ 0.1\n\n\
+             [individual_parameters]\n  P = TV * E\n\n[structural_model]\n  y = P\n\n\
+             [error_model]\n  DV ~ additive(S)\n",
+        )
+        .unwrap();
+        let mut fit = minimal_fit_result();
+        let mut info = model.eta_param_info[0].clone();
+        info.eta_name = fit.eta_names[0].clone();
+        fit.eta_param_info = vec![info];
+        let dist = CondDist {
+            cond_mean: vec![vec![1.2, 0.2], vec![1.1, 0.2]],
+            cond_sd: vec![vec![0.1, 0.1]; 2],
+            samples: Vec::new(),
+            shrinkage: Vec::new(),
+            nsamp: 0,
+            burnin: 0,
+        };
+        let mut csv = Vec::new();
+        write_conddist_csv(&mut csv, &fit, &dist).unwrap();
+        let csv = String::from_utf8(csv).unwrap();
+        let first = csv.lines().nth(1).unwrap();
+        let latent = fit.subjects[0].eta[0];
+        let mode = first.rsplit(',').next().unwrap().parse::<f64>().unwrap();
+        assert_eq!(mode.to_bits(), latent.exp().to_bits());
+        assert!(parse_conddist_csv(&csv, &fit).is_ok());
+        let legacy_row = format!("{},{}", first.rsplit_once(',').unwrap().0, latent);
+        assert!(parse_conddist_csv(&csv.replacen(first, &legacy_row, 1), &fit).is_ok());
+    }
+
     /// #2092: a `conddist.csv` written by ferx-r's `ferx_save_fit` loads. R spells each
     /// double as the shortest of `%.15g` / `%.16g` / `%.17g` that reads back (two-digit
     /// exponent), and the cells below are R's own output. The check once compared text with
@@ -5474,6 +5601,150 @@ mod tests {
         }
     }
 
+    /// A SIR fit with a per-draw record (#3540): three draws over two columns —
+    /// one accepted, one out of bounds (at `+∞`, as a logit θ drawn past its limit
+    /// is), one with a non-finite OFV — resampled
+    /// four times with replacement, recorded under matching settings.
+    fn sir_fit_with_diagnostics() -> FitResult {
+        use crate::estimation::parameterization::{PackedBlock, PackedColumn, PackingKind};
+        use crate::estimation::sir_settings::{SirDiagnostics, SirDrawOutcome, SirSettings};
+        let col = |name: &str| PackedColumn {
+            name: name.into(),
+            block: PackedBlock::Theta,
+            packing: PackingKind::Log,
+        };
+        let mut r = minimal_fit_result();
+        r.sir_ess = Some(1.0);
+        r.sir_seed = Some(7);
+        r.sir_settings = Some(SirSettings {
+            samples: 3,
+            resamples: 4,
+            seed: 7,
+            keep_diagnostics: true,
+            ..SirSettings::default()
+        });
+        let nan = f64::NAN;
+        r.sir_diagnostics = Some(SirDiagnostics {
+            ofv_hat: 123.25,
+            columns: vec![col("CL"), col("V")],
+            draws_packed: vec![vec![0.1, 0.2], vec![f64::INFINITY, 0.3], vec![0.15, -0.1]],
+            dofv: vec![1.5, nan, nan],
+            log_proposal_density: vec![-0.75, -3.5, -1.25],
+            log_jacobian: vec![0.0, nan, 0.5],
+            log_weight: vec![0.0, f64::NEG_INFINITY, f64::NEG_INFINITY],
+            outcome: vec![
+                SirDrawOutcome::Accepted,
+                SirDrawOutcome::OutOfBounds { index: 0 },
+                SirDrawOutcome::NonFiniteOfv,
+            ],
+            resampled_indices: vec![0, 0, 0, 0],
+        });
+        r
+    }
+
+    /// #3540: the per-draw record survives the bundle bit for bit: `NaN` terms as
+    /// `NaN`, a zero weight as `−∞` and a rejected draw's `+∞` coordinate as `+∞` (not
+    /// the `NaN` a bare `null` reads as), and the outcomes travel as snake-case
+    /// tokens. Mutations: drop the field from either side of the wire (the record is
+    /// lost); read any vector with `serde_nan::vec` / `vec_vec` (its infinity comes
+    /// back `NaN`).
+    #[test]
+    fn roundtrip_keeps_sir_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sir_diagnostics.fitrx");
+        let r = sir_fit_with_diagnostics();
+        let wire = serde_json::to_value(build_fit_wire(&r)).unwrap();
+        assert_eq!(
+            wire["sir"]["diagnostics"]["outcome"],
+            serde_json::json!(["accepted", {"out_of_bounds": {"index": 0}}, "non_finite_ofv"])
+        );
+        assert_eq!(wire["sir"]["settings"]["keep_diagnostics"], serde_json::json!(true));
+        assert_eq!(
+            wire["sir"]["diagnostics"]["log_weight"],
+            serde_json::json!([0.0, "-inf", "-inf"])
+        );
+        assert_eq!(wire["sir"]["diagnostics"]["draws_packed"][1], serde_json::json!(["inf", 0.3]));
+        assert_eq!(wire["sir"]["diagnostics"]["dofv"], serde_json::json!([1.5, null, null]));
+        let p = dummy_population(&["S1", "S2"], 3);
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+        let loaded = load_fit(&path).unwrap().fit;
+        let (got, want) = (loaded.sir_diagnostics.unwrap(), r.sir_diagnostics.unwrap());
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got.log_weight), bits(&want.log_weight), "−∞ stays −∞");
+        assert_eq!(bits(&got.dofv), bits(&want.dofv));
+        assert_eq!(bits(&got.log_proposal_density), bits(&want.log_proposal_density));
+        assert_eq!(bits(&got.log_jacobian), bits(&want.log_jacobian));
+        assert_eq!(got.ofv_hat, want.ofv_hat);
+        assert_eq!(got.columns, want.columns);
+        let rows = |d: &[Vec<f64>]| d.iter().map(|r| bits(r)).collect::<Vec<_>>();
+        assert_eq!(rows(&got.draws_packed), rows(&want.draws_packed), "+∞ stays +∞");
+        assert_eq!(got.outcome, want.outcome);
+        assert_eq!(got.resampled_indices, want.resampled_indices);
+        assert_eq!(loaded.sir_settings, r.sir_settings);
+    }
+
+    /// #3540: a bundle written before the record existed (no `diagnostics`, no
+    /// `keep_diagnostics`) loads as `None` / `false`; a record that does not line
+    /// up is `Corrupt`, naming what disagrees. One case per check, each a single
+    /// edit of an otherwise loadable bundle, read with plain `serde_json` (any
+    /// reader of the record, not only `load_fit`). Mutations: delete any one check in
+    /// `check_sir_diagnostics` (its case loads); drop `draws_packed`'s `serde_nan`
+    /// adapter (the `+∞` draw's `"inf"` no longer loads). An unknown token is refused
+    /// too, not read as `NaN`.
+    #[test]
+    fn sir_diagnostics_absent_loads_and_misaligned_is_corrupt() {
+        let r = sir_fit_with_diagnostics();
+        let load = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = serde_json::to_value(build_fit_wire(&r)).unwrap();
+            edit(&mut value);
+            let wire: FitWire = serde_json::from_value(value).unwrap();
+            wire_to_fit_result(wire, r.subjects.clone(), Vec::new())
+        };
+        let intact = load(&|_| {}).unwrap_or_else(|e| panic!("the bundle as written: {e:?}"));
+        assert!(intact.sir_diagnostics.is_some());
+        let old = load(&|v| {
+            v["sir"].as_object_mut().unwrap().remove("diagnostics");
+            v["sir"]["settings"].as_object_mut().unwrap().remove("keep_diagnostics");
+        })
+        .unwrap_or_else(|e| panic!("a pre-#3540 bundle must load: {e:?}"));
+        assert_eq!(old.sir_diagnostics, None);
+        assert_eq!(old.sir_settings.map(|s| s.keep_diagnostics), Some(false));
+
+        let cases: [(&str, &dyn Fn(&mut serde_json::Value)); 6] = [
+            ("3 draws but sir.settings.samples is 4", &|v| {
+                v["sir"]["settings"]["samples"] = serde_json::json!(4);
+            }),
+            ("4 resampled indices but sir.settings.resamples is 5", &|v| {
+                v["sir"]["settings"]["resamples"] = serde_json::json!(5);
+            }),
+            ("dofv has 2 entries for 3 draws", &|v| {
+                v["sir"]["diagnostics"]["dofv"].as_array_mut().unwrap().pop();
+            }),
+            ("outcome has 2 entries for 3 draws", &|v| {
+                v["sir"]["diagnostics"]["outcome"].as_array_mut().unwrap().pop();
+            }),
+            ("draws_packed[1] has 1 values but columns describes 2", &|v| {
+                v["sir"]["diagnostics"]["draws_packed"][1].as_array_mut().unwrap().pop();
+            }),
+            ("resampled index 3 names no draw of 3", &|v| {
+                v["sir"]["diagnostics"]["resampled_indices"][2] = serde_json::json!(3);
+            }),
+        ];
+        for (want, edit) in cases {
+            match load(edit) {
+                Err(FitrxError::Corrupt(msg)) => {
+                    assert!(msg.contains("sir.diagnostics: ") && msg.contains(want), "{msg}")
+                }
+                other => panic!("{want}: expected Corrupt, got {:?}", other.map(|_| ())),
+            }
+        }
+        let mut d = serde_json::to_value(r.sir_diagnostics.as_ref().unwrap()).unwrap();
+        d["log_weight"][1] = serde_json::json!("Inf");
+        let err = serde_json::from_value::<crate::estimation::sir_settings::SirDiagnostics>(d)
+            .expect_err("an unknown token must not load");
+        assert!(err.to_string().contains(r#"got "Inf""#), "{err}");
+    }
+
     /// A SIR record with every field, and every enum, off its default — so a
     /// wire that dropped a field, or decoded a token to the default, differs.
     fn off_default_sir_settings() -> crate::estimation::sir_settings::SirSettings {
@@ -5484,6 +5755,7 @@ mod tests {
             df: 3.0,
             scale: crate::types::SirScale::Natural,
             keep_samples: true,
+            keep_diagnostics: false,
             scoring: off_default_scoring_settings(),
         }
     }

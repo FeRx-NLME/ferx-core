@@ -310,6 +310,96 @@ pub(super) fn fixed_bolus() -> impl FnMut(&ControllerCtx) -> Vec<DoseAction> {
     |_ctx: &ControllerCtx| vec![DoseAction::Bolus { amt: 100.0, cmt: 1 }]
 }
 
+/// #3482: a 1-cpt ODE whose `F` is `1 + 0.01·TIME`. η (and, with `kappa`, κ) sit on an
+/// unused `X`, so CL, V and F carry no random effect: an adaptive run equals `predict()`
+/// at η = 0 on its realized doses, and `F` at a decision is the closed form at its `TIME`.
+pub(super) fn time_f_model(kappa: bool) -> CompiledModel {
+    let src = format!(
+        r#"
+[parameters]
+  theta TVCL(5.0, 0.1, 50.0)
+  theta TVV(50.0, 1.0, 500.0)
+  omega ETA_X ~ 0.09
+  {k}
+  sigma PROP ~ 0.04
+[individual_parameters]
+  CL = TVCL
+  V  = TVV
+  X  = exp(ETA_X{kk})
+  f  = 1.0 + 0.01 * TIME
+[structural_model]
+  ode(states=[central])
+[odes]
+  d/dt(central) = -(CL / V) * central
+[scaling]
+  y = central / V
+[error_model]
+  DV ~ proportional(PROP)
+"#,
+        k = if kappa { "kappa KAPPA_X ~ 0.09" } else { "" },
+        kk = if kappa { " + KAPPA_X" } else { "" }
+    );
+    let model = crate::parser::model_parser::parse_model_string(&src).expect("parse");
+    assert_eq!(model.n_kappa, usize::from(kappa));
+    model
+}
+
+/// The #3482 observation records: decisions at 0 and 24 sit on one, 12 and 36 fall
+/// between them (the records in force there are at 6 and 30).
+pub(super) const TIME_F_OBS: [f64; 7] = [0.0, 6.0, 18.0, 24.0, 30.0, 42.0, 48.0];
+pub(super) const TIME_F_DECISIONS: [f64; 4] = [0.0, 12.0, 24.0, 36.0];
+
+/// [`time_f_model`] under [`fixed_bolus`] at [`TIME_F_DECISIONS`], every verifier on.
+pub(super) fn run_time_f(kappa: bool) -> (CompiledModel, AdaptiveSimulationResult) {
+    let model = time_f_model(kappa);
+    let pop = population(vec![subj("1", TIME_F_OBS.to_vec(), vec![])]);
+    let opts = AdaptiveSimulateOptions {
+        seed: Some(1),
+        decision_times: TIME_F_DECISIONS.to_vec(),
+        ..Default::default()
+    };
+    let res = simulate_adaptive(&model, &pop, &model.default_params, 1, fixed_bolus, &opts)
+        .unwrap_or_else(|e| panic!("iov={kappa}: the run must pass every verifier: {e}"));
+    (model, res)
+}
+
+/// The degenerate oracle under a `TIME`-reading `F`, on both arms (#3482): every IPRED of
+/// the adaptive run equals, to the bit, `predict()` on the realized doses as dose records.
+/// NONMEM runs `$PK` at a dose record's own `TIME`, which is `predict()`'s rule (#1969), so
+/// a decision between records must read its own `TIME` too. Reading the record in force's
+/// `TIME` instead (the non-IOV rule before #3482) leaves the static twin by 4.2e-2 at t = 18.
+#[test]
+fn degenerate_oracle_under_a_time_reading_f_is_bit_identical_on_both_arms() {
+    for kappa in [false, true] {
+        let (model, res) = run_time_f(kappa);
+        // Non-degenerate: the realized F is the closed form at each decision's TIME, and the
+        // record-TIME rule (1.06 at 12, 1.30 at 36) gives another value at two of them.
+        let f: Vec<f64> = res.ledger.iter().map(|e| e.f_applied).collect();
+        let want: Vec<f64> = TIME_F_DECISIONS.iter().map(|t| 1.0 + 0.01 * t).collect();
+        assert_eq!(f, want, "iov={kappa}: F at each decision's TIME");
+        let doses: Vec<DoseEvent> = res
+            .ledger
+            .iter()
+            .map(|e| DoseEvent::new(e.time, e.amt, e.cmt, 0.0, false, 0.0))
+            .collect();
+        let spop = population(vec![subj("1", TIME_F_OBS.to_vec(), doses)]);
+        let preds = predict(&model, &spop, &model.default_params).expect("predict");
+        assert_eq!(res.trajectories.len(), TIME_F_OBS.len());
+        for (tr, p) in res.trajectories.iter().zip(&preds) {
+            assert_eq!(tr.time, p.time);
+            assert!(tr.ipred.is_finite() && tr.ipred > 0.0, "iov={kappa}: {}", tr.ipred);
+            assert_eq!(
+                tr.ipred.to_bits(),
+                p.pred.to_bits(),
+                "iov={kappa} t={}: adaptive {} vs predict() {}",
+                tr.time,
+                tr.ipred,
+                p.pred
+            );
+        }
+    }
+}
+
 /// A controller that never doses — `Hold` at every decision. Proves a pre-scheduled
 /// base regimen (#702) is integrated on its own, with the controller adding nothing.
 fn hold_all() -> impl FnMut(&ControllerCtx) -> Vec<DoseAction> {
@@ -7670,11 +7760,11 @@ fn adaptive_driver_wipes_a_dose_an_ss_record_reset() {
 
 // ─── #1148: the record a decision reads ──────────────────────────────────────────────
 //
-// One record supplies everything a decision at `t` reads — the controller's covariates,
-// the PK behind its readouts, and the PK behind an injected dose's `F`: the latest data
-// record at or before `t` (dose / EVID=2 / obs / EVID=3-4 reset), co-timed records in the
-// dense engine's order `Reset < Dose < EVID=2 < Obs` with the last one winning; with no
-// such record, the baseline covariates and the t=0 snapshot.
+// One record supplies the covariates a decision at `t` reads — for the controller, its
+// readouts and an injected dose's `F`: the latest data record at or before `t` (dose /
+// EVID=2 / obs / EVID=3-4 reset), co-timed records in the dense engine's order
+// `Reset < Dose < EVID=2 < Obs` with the last one winning; with no such record, the
+// baseline covariates. `TIME` is the decision's own (#3482).
 //
 // Every fixture runs `simulate_adaptive` (the reactive driver, `ode_predictions_adaptive_impl`)
 // with the default-on frozen-replay and snapshot verifiers. There is no `Dual2` / FD path on
