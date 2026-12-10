@@ -3651,6 +3651,22 @@ fn test_apply_fit_option_known_applies() {
     assert!(apply_fit_option(&mut opts, "saem_px", "maybe").is_err());
 }
 
+/// `saem_step_exponent` accepts (0.5, 1] and rejects the rest by name (#3433).
+#[test]
+fn test_apply_fit_option_saem_step_exponent() {
+    let mut opts = FitOptions::default();
+    assert_eq!(opts.saem_step_exponent, 0.6);
+    assert_eq!(apply_fit_option(&mut opts, "saem_step_exponent", "1"), Ok(true));
+    assert_eq!(opts.saem_step_exponent, 1.0);
+    assert_eq!(apply_fit_option(&mut opts, "saem_step_exponent", "0.75"), Ok(true));
+    assert_eq!(opts.saem_step_exponent, 0.75);
+    for bad in ["0.5", "0.3", "1.2", "-1"] {
+        let err = apply_fit_option(&mut opts, "saem_step_exponent", bad).unwrap_err();
+        assert!(err.contains("saem_step_exponent") && err.contains("(0.5, 1]"), "{err}");
+    }
+    assert_eq!(opts.saem_step_exponent, 0.75);
+}
+
 /// `n_mh_steps` takes a count or the word `auto` (#1459), which is the default
 /// and is stored as the `SAEM_N_MH_STEPS_AUTO` sentinel for
 /// `estimation::saem::resolve_n_mh_steps` to expand against the dataset.
@@ -3936,6 +3952,17 @@ fn test_apply_fit_option_conddist_keys() {
 
     assert_eq!(apply_fit_option(&mut opts, "conddist_keep_samples", "true"), Ok(true));
     assert!(opts.saem_conddist_keep_samples);
+}
+
+/// #3540: `sir_keep_diagnostics` sets its own field, on by default, and refuses a
+/// non-boolean. Mutation: dispatch it to `sir_keep_samples` (the second assertion dies).
+#[test]
+fn test_apply_fit_option_sir_keep_diagnostics() {
+    let mut opts = FitOptions { sir_keep_samples: true, ..FitOptions::default() };
+    assert!(opts.sir_keep_diagnostics);
+    assert_eq!(apply_fit_option(&mut opts, "sir_keep_diagnostics", "false"), Ok(true));
+    assert!(!opts.sir_keep_diagnostics && opts.sir_keep_samples);
+    assert!(apply_fit_option(&mut opts, "sir_keep_diagnostics", "maybe").is_err());
 }
 
 #[test]
@@ -4572,6 +4599,7 @@ fn test_unsupported_warning_omits_framework_keys() {
         "sir_resamples",
         "sir_seed",
         "sir_keep_samples",
+        "sir_keep_diagnostics",
         "bloq_method",
         "bloq",
         "threads",

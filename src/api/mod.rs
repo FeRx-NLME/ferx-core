@@ -357,6 +357,9 @@ mod simulation_design_covariates_tests;
 #[cfg(test)]
 #[path = "tests/endpoint_routing_tests.rs"]
 mod endpoint_routing_tests;
+#[cfg(test)]
+#[path = "tests/endpoint_state_read_tests.rs"]
+mod endpoint_state_read_tests;
 
 #[cfg(test)]
 #[path = "tests/referenced_role_column_read_tests.rs"]
@@ -611,10 +614,10 @@ mod adaptive_auc_tv_tests;
 #[path = "tests/adaptive_obs_scale_tests.rs"]
 mod adaptive_obs_scale_tests;
 
-// #2559: a decision the reader's move of a reset put before that reset.
+// #3470: a decision at a tied reset's written TIME runs after that reset.
 #[cfg(test)]
-#[path = "tests/adaptive_moved_reset_tests.rs"]
-mod adaptive_moved_reset_tests;
+#[path = "tests/adaptive_tied_reset_tests.rs"]
+mod adaptive_tied_reset_tests;
 
 // #2756: a monitor's readout reads the TIME as written after a reset that restarts it.
 #[cfg(test)]
@@ -674,7 +677,7 @@ mod adaptive_baseline_pk_tests;
 // ── Tests: #748 independent adaptive-snapshot correctness check ──────────────
 //
 // The frozen-replay verifier reuses the precomputed snapshots (`eta_occ`,
-// `decision_pk`, `event_pk`) the driver was handed, so it validates their
+// the decision readout, `event_pk`) the driver was handed, so it validates their
 // *consumption*, not their *correctness* — a build-loop that feeds a leaf the
 // wrong covariate / occasion / κ passes it bit-exact. These tests pin the teeth of
 // `verify_adaptive_snapshots`, the independent re-derivation that closes that gap:

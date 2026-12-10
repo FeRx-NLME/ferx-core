@@ -117,7 +117,7 @@ pub const ODE_4: &str = r"
   ode_max_steps = 2
 ";
 
-/// Used by src/api/tests/adaptive_moved_reset_tests.rs, src/api/tests/adaptive_sim_tests.rs, src/api/tests/non_fit_diagnostics_tests.rs.
+/// Used by src/api/tests/adaptive_tied_reset_tests.rs, src/api/tests/adaptive_sim_tests.rs, src/api/tests/non_fit_diagnostics_tests.rs.
 pub const ODE_5: &str = r"
 [parameters]
   theta TVCL(5.0, 0.1, 50.0)

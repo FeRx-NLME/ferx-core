@@ -1,4 +1,5 @@
 use crate::cold_sort::ColdSort;
+use crate::columns::{ambiguous_column_message, column_match, ColumnMatch};
 use crate::io::filter_expr::{FilterClause, RowContext};
 use crate::types::{
     CovariateDecl, CovariateRow, CovariateTable, DoseEvent, ExclusionSummary, ObsRecord,
@@ -257,13 +258,29 @@ pub const CMT_FILTER_DELETED_MARKER: &str =
 pub const ERR_COV_MISSING_COLUMNS: &str =
     "[covariates]: declared covariate column(s) not found in data";
 /// Leading text of the "declared covariate value is not numeric" error.
+/// Prefix of the refusal of two or more headers that name one record column in
+/// different cases (`TIME,time`; #3529).
+const ERR_DATA_AMBIGUOUS_RECORD_COLUMN: &str = "E_DATA_AMBIGUOUS_RECORD_COLUMN";
+/// Prefix of the refusal of a user-written column name (`iov_column`) that two or
+/// more headers match only by case, none as written (#3529).
+const ERR_DATA_AMBIGUOUS_COLUMN: &str = "E_DATA_AMBIGUOUS_COLUMN";
 pub const ERR_COV_NON_NUMERIC: &str = "[covariates]: non-numeric value";
 
 /// Wall-clock gap between reset-delimited occasion segments when an EVID=3/4 reset's
-/// TIME is at or before an earlier record's (a restart, or a tie). The reset zeros every
-/// compartment, so the magnitude is numerically irrelevant; it only keeps the occasions
-/// from colliding on the sorted timeline.
+/// TIME is before an earlier record's (a restart). The reset zeros every compartment, so
+/// the magnitude is numerically irrelevant; it only keeps the occasions from colliding on
+/// the sorted timeline.
 const RESET_SEGMENT_GAP: f64 = 1.0;
+
+/// Engine-time gap between an EVID=3/4 reset and the earlier record whose TIME it ties
+/// (#3470). NONMEM runs such a reset at its written TIME, after the tied records; the gap
+/// orders it after them without moving it past a running infusion or `ADDL` train. It is
+/// 100× `EVENT_MATCH_TOL` (1e-12) and far above the 1e-15 break dedup, so no engine matches
+/// the reset to the tied record's break. One ULP is too small: measured on
+/// `nonmem_anchor/reset_tie`, the dual walk and the adaptive driver then fired the reset
+/// before a co-timed observation (err up to 4.8). The `$DES` `T` cost against 1 ULP is
+/// ≤ 7e-13 there.
+const RESET_TIE_GAP: f64 = 1e-10;
 
 /// Keep the elements of `v` whose entry in the parallel `keep` is true.
 fn retain_by<T>(v: &mut Vec<T>, keep: &[bool]) {
@@ -825,6 +842,34 @@ fn scores_a_row(subject: &Subject, markov: &HashSet<usize>) -> bool {
         || markov.iter().any(|&c| records.iter().filter(|r| on(r, c)).count() >= 2)
 }
 
+/// Which header a name reads, by `columns::column_match` over `headers` (#3529).
+fn header_match<'h>(headers: &'h [String], name: &str) -> ColumnMatch<'h, usize> {
+    column_match(headers.iter().enumerate().map(|(i, h)| (h.as_str(), i)), name)
+}
+
+/// The header that reads the record column `role` (upper case: `TIME`), after the
+/// `[data]` remap (#3529). One header of any casing reads (`Time`, `time`,
+/// `tIME`). Two or more headers spelt as `role` in different cases are
+/// `E_DATA_AMBIGUOUS_RECORD_COLUMN`, even when one is upper case: nobody wrote
+/// these names, so no spelling is preferred, and reading the first would let the
+/// header order decide the column.
+fn record_column(headers: &[String], role: &str) -> Result<Option<usize>, String> {
+    let twins: Vec<&str> =
+        headers.iter().filter(|h| h.eq_ignore_ascii_case(role)).map(|h| h.as_str()).collect();
+    if twins.len() > 1 {
+        return Err(format!(
+            "{ERR_DATA_AMBIGUOUS_RECORD_COLUMN}: the dataset headers {} all name the record \
+             column `{role}`, differing only in case, so which one holds `{role}` is \
+             ambiguous. Rename or drop all but one of them",
+            crate::levels::and_list(&twins)
+        ));
+    }
+    Ok(match header_match(headers, role) {
+        ColumnMatch::One(idx) => Some(idx),
+        _ => None,
+    })
+}
+
 /// `routing`: per-CMT endpoint routing, validated for disjointness up front.
 fn read_nonmem_csv_impl(
     input: CsvInput<'_>, covariate_columns: Option<&[&str]>, auto_extras: &[String],
@@ -872,8 +917,16 @@ fn read_nonmem_csv_impl(
                 })?;
             // Reject clobbering the IOV occasion column: renaming it would make
             // the later `iov_column` lookup fail with a misleading "not found".
+            // Compared by the header each name resolves to (#3529), not by name.
+            // An `iov_column` two headers match by case alone counts both as it:
+            // renaming one would leave the other to read as the occasion column.
             if let Some(iov) = iov_column {
-                if actual.eq_ignore_ascii_case(iov) {
+                let clobbers = match header_match(&headers, iov) {
+                    ColumnMatch::One(iov_idx) => iov_idx == idx,
+                    ColumnMatch::Ambiguous(names) => names.contains(&headers[idx].as_str()),
+                    ColumnMatch::None => false,
+                };
+                if clobbers {
                     return Err(format!(
                         "[data]: mapped column `{actual}` (renamed to `{target}`) is also the \
                          iov_column `{iov}`"
@@ -910,37 +963,49 @@ fn read_nonmem_csv_impl(
         |name: &str| -> Option<usize> { headers.iter().position(|h| h.eq_ignore_ascii_case(name)) };
     let col_idx_cs = |name: &str| -> Option<usize> { headers.iter().position(|h| h == name) };
 
-    let id_col = col_idx_ci("id").ok_or("Missing ID column")?;
-    let time_col = col_idx_ci("time").ok_or("Missing TIME column")?;
-    let dv_col = col_idx_ci("dv").ok_or("Missing DV column")?;
-    let evid_col = col_idx_ci("evid");
-    let amt_col = col_idx_ci("amt");
-    let cmt_col = col_idx_ci("cmt");
-    let rate_col = col_idx_ci("rate");
-    let mdv_col = col_idx_ci("mdv");
-    let ii_col = col_idx_ci("ii");
-    let ss_col = col_idx_ci("ss");
-    let cens_col = col_idx_ci("cens");
-    let addl_col = col_idx_ci("addl");
+    let id_col = record_column(&headers, "ID")?.ok_or("Missing ID column")?;
+    let time_col = record_column(&headers, "TIME")?.ok_or("Missing TIME column")?;
+    let dv_col = record_column(&headers, "DV")?.ok_or("Missing DV column")?;
+    let evid_col = record_column(&headers, "EVID")?;
+    let amt_col = record_column(&headers, "AMT")?;
+    let cmt_col = record_column(&headers, "CMT")?;
+    let rate_col = record_column(&headers, "RATE")?;
+    let mdv_col = record_column(&headers, "MDV")?;
+    let ii_col = record_column(&headers, "II")?;
+    let ss_col = record_column(&headers, "SS")?;
+    let cens_col = record_column(&headers, "CENS")?;
+    let addl_col = record_column(&headers, "ADDL")?;
     // TENTRY column: left-truncation / delayed-entry time for TTE rows.
     // Absent in Gaussian-only datasets; only read for `routing.tte` (Event) rows.
-    let tentry_col = col_idx_ci("tentry");
+    let tentry_col = record_column(&headers, "TENTRY")?;
     // L2 column: NONMEM level-2 grouping id. Records sharing an L2 value form one
     // correlated observation unit (`block_sigma` cross covariance). Optional.
-    let l2_col = col_idx_ci("l2");
+    let l2_col = record_column(&headers, "L2")?;
+    let fremtype_col = record_column(&headers, "FREMTYPE")?;
 
-    // FREMTYPE column (case-insensitive)
-    let fremtype_col: Option<usize> = col_idx_ci("fremtype");
-
-    // IOV occasion column (case-insensitive lookup of user-specified name)
-    let occ_col: Option<usize> = iov_column.and_then(|name| col_idx_ci(name));
-    if iov_column.is_some() && occ_col.is_none() {
-        return Err(format!("iov_column '{}' not found in dataset headers", iov_column.unwrap()));
-    }
+    // IOV occasion column: a user-written name, so it reads by `column_match`
+    // (#3529): the header spelt as written, else the single header it is the
+    // all-upper- or all-lower-case spelling of.
+    let occ_col: Option<usize> = match iov_column {
+        None => None,
+        Some(iov) => match header_match(&headers, iov) {
+            ColumnMatch::One(idx) => Some(idx),
+            ColumnMatch::None => {
+                return Err(format!("iov_column '{iov}' not found in dataset headers"));
+            }
+            ColumnMatch::Ambiguous(names) => {
+                let head = format!("iov_column `{iov}`");
+                return Err(format!(
+                    "{ERR_DATA_AMBIGUOUS_COLUMN}: {}.",
+                    ambiguous_column_message(&head, "data columns", &names)
+                ));
+            }
+        },
+    };
 
     let is_standard = |h: &str| {
         RECORD_COLUMNS.iter().any(|s| h.eq_ignore_ascii_case(s))
-            || iov_column.map_or(false, |iov| h.eq_ignore_ascii_case(iov))
+            || occ_col.map_or(false, |idx| h == headers[idx])
     };
 
     // Identify covariate columns (names preserved in their original case).
@@ -2446,13 +2511,14 @@ fn parse_subject(
     // Compartment on/off rows (#2732), in file order.
     let mut cmt_toggles: Vec<crate::types::CmtToggle> = Vec::new();
 
-    // Reset-delimited occasion segmentation. An EVID=3/4 reset whose TIME is at or
-    // before the latest earlier record (a restarting clock, or a tie with a record)
-    // begins a fresh occasion; sorting by absolute time would interleave such
-    // occasions and double the dose. Each such segment is shifted past the previous
-    // one, its running infusions and `ADDL` doses included, onto one monotonic
-    // timeline. A reset inside a running infusion or `ADDL` train, after every earlier
-    // record, stays at its written time, as in NONMEM (#1609). The reset zeros every
+    // Reset-delimited occasion segmentation. An EVID=3/4 reset whose TIME is before the
+    // latest earlier record (a restarting clock) begins a fresh occasion; sorting by
+    // absolute time would interleave such occasions and double the dose. Each such
+    // segment is shifted past the previous one, its running infusions and `ADDL` doses
+    // included, onto one monotonic timeline. A reset inside a running infusion or `ADDL`
+    // train, after every earlier record, stays at its written time, as in NONMEM (#1609);
+    // one tied with the latest earlier record runs `RESET_TIE_GAP` after it, so after the
+    // tied records and still inside the running dose (#3470). The reset zeros every
     // compartment, so predictions equal integrating each occasion separately while
     // keeping one set of random effects (NONMEM's EVID=4). `time_offset` is the
     // running shift; `max_eff_time` the latest shifted time, dose ends included.
@@ -2686,10 +2752,30 @@ fn parse_subject(
         // uses the shifted monotonic `time`.
         let raw_time = time;
 
-        // Occasion segmentation (see `time_offset`): a reset at or before the latest
-        // earlier record starts a new segment, shifted past the latest event.
-        if (evid == 3 || evid == 4) && time + time_offset <= max_rec_time {
-            time_offset = max_eff_time + RESET_SEGMENT_GAP - time;
+        // Occasion segmentation (see `time_offset`): a reset tied with the latest earlier
+        // record runs `RESET_TIE_GAP` after it, and a reset before it (a restart) starts a
+        // new segment, shifted past the latest event.
+        if evid == 3 || evid == 4 {
+            let written = time + time_offset;
+            if written == max_rec_time {
+                time_offset = (max_rec_time + RESET_TIE_GAP).max(max_rec_time.next_up()) - time;
+                // After a restart the offset is rounded, so `time + offset` can fall back
+                // onto the tied record (at engine 4.5e6, say). Every later row adds the same
+                // offset to a TIME at least as large, so it stays at or after the reset.
+                // The subtraction above is exact (Sterbenz) unless TIME < half the target,
+                // so the loop runs only when the offset exceeds TIME; then one ULP of the
+                // offset is at least half a ULP of the sum, and it exits within two steps.
+                // The bound is asserted so a floor lost from the line above fails fast
+                // instead of stepping through subnormals for hours (#3510 review r1, row 7).
+                let mut steps = 0;
+                while time + time_offset <= max_rec_time {
+                    time_offset = time_offset.next_up();
+                    steps += 1;
+                    debug_assert!(steps <= 2, "tie offset guard took {steps} steps at {time}");
+                }
+            } else if written < max_rec_time {
+                time_offset = max_eff_time + RESET_SEGMENT_GAP - time;
+            }
         }
         let time = time + time_offset;
         if time > max_eff_time {

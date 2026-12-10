@@ -1289,11 +1289,12 @@ fn adaptive_tv_frozen_replay_readout_time_matches_the_driver() {
     };
     let mut base = make_subject(vec![], obs_times.to_vec());
     base.obs_raw_times = raw.clone();
+    let recs = locf_decision_records(&decisions, &base, &event_pk, &obs_pk[0].values);
     let run = ode_predictions_adaptive_impl(
         &ode,
         &obs_pk[0].values,
         Some(&event_pk),
-        None,
+        Some(&recs),
         None,
         &[],
         &[],
@@ -1320,7 +1321,7 @@ fn adaptive_tv_frozen_replay_readout_time_matches_the_driver() {
         &ode,
         &obs_pk[0].values,
         &event_pk,
-        None,
+        Some(&recs),
         None,
         &[],
         &[],
@@ -1360,11 +1361,12 @@ fn adaptive_tv_covariate_controller_matches_static_event_driven() {
         rule: None,
     };
     let base = make_subject(vec![], times.to_vec());
+    let recs = locf_decision_records(&times, &base, &event_pk, &obs_pk[0].values);
     let run = ode_predictions_adaptive_impl(
         &ode,
         &obs_pk[0].values, // t=0 baseline — unused on the TV path
         Some(&event_pk),
-        None,
+        Some(&recs),
         None,
         &[],
         &[],
@@ -1468,11 +1470,12 @@ fn adaptive_tv_frozen_replay_is_bit_exact() {
         .map(|s| AdaptiveMonitor { spec: s, observe: None, obs_scale: None })
         .collect();
     let base = make_subject(vec![], obs_times.to_vec());
+    let recs = locf_decision_records(&decisions, &base, &event_pk, &obs_pk[0].values);
     let run = ode_predictions_adaptive_impl(
         &ode,
         &obs_pk[0].values,
         Some(&event_pk),
-        None,
+        Some(&recs),
         None,
         &[],
         &[],
@@ -1492,7 +1495,7 @@ fn adaptive_tv_frozen_replay_is_bit_exact() {
         &ode,
         &obs_pk[0].values,
         Some(&event_pk),
-        None,
+        Some(&recs),
         None,
         &[],
         &[],
@@ -1514,7 +1517,7 @@ fn adaptive_tv_frozen_replay_is_bit_exact() {
         &ode,
         &obs_pk[0].values,
         &event_pk,
-        None,
+        Some(&recs),
         None,
         &[],
         &[],
@@ -1903,11 +1906,12 @@ fn adaptive_tv_decision_between_records_reads_locf_covariate() {
         |_ctx: &ControllerCtx| ControllerDecision { actions: vec![DoseAction::Hold], rule: None };
     // Decisions at 12 and 36 fall *between* obs rows.
     let decisions = [0.0, 12.0, 36.0];
+    let recs = locf_decision_records(&decisions, &base, &event_pk, &event_pk.obs[0].values);
     let run = ode_predictions_adaptive_impl(
         &ode,
         &event_pk.obs[0].values,
         Some(&event_pk),
-        None,
+        Some(&recs),
         None,
         &[],
         &[],
@@ -1965,16 +1969,18 @@ fn adaptive_tv_sub_tolerance_decision_obs_pair_keeps_both_records() {
             actions: vec![DoseAction::Bolus { amt: 100.0, cmt: 1 }],
             rule: None,
         };
+        let decisions = [0.0, t_dec];
+        let recs = locf_decision_records(&decisions, &base, &event_pk, &event_pk.obs[0].values);
         let run = ode_predictions_adaptive_impl(
             &ode,
             &event_pk.obs[0].values,
             Some(&event_pk),
-            None,
+            Some(&recs),
             None,
             &[],
             &[],
             &base,
-            &[0.0, t_dec],
+            &decisions,
             &[],
             &mut decide,
             100,
@@ -1987,7 +1993,7 @@ fn adaptive_tv_sub_tolerance_decision_obs_pair_keeps_both_records() {
             &ode,
             &event_pk.obs[0].values,
             Some(&event_pk),
-            None,
+            Some(&recs),
             None,
             &[],
             &[],
@@ -2024,16 +2030,18 @@ fn adaptive_tv_decision_a_sub_tolerance_step_after_a_base_dose_keeps_its_break()
         actions: vec![DoseAction::Bolus { amt: 100.0, cmt: 1 }],
         rule: None,
     };
+    let decisions = [0.0, drifted];
+    let recs = locf_decision_records(&decisions, &base, &event_pk, &event_pk.obs[0].values);
     let run = ode_predictions_adaptive_impl(
         &ode,
         &event_pk.obs[0].values,
         Some(&event_pk),
-        None,
+        Some(&recs),
         None,
         &[],
         &[],
         &base,
-        &[0.0, drifted],
+        &decisions,
         &[],
         &mut decide,
         100,
@@ -2046,12 +2054,12 @@ fn adaptive_tv_decision_a_sub_tolerance_step_after_a_base_dose_keeps_its_break()
         &ode,
         &event_pk.obs[0].values,
         Some(&event_pk),
-        None,
+        Some(&recs),
         None,
         &[],
         &[],
         &base,
-        &[0.0, drifted],
+        &decisions,
         &run,
     )
     .unwrap_or_else(|e| panic!("the replay disagrees: {e}"));
@@ -2122,11 +2130,12 @@ fn adaptive_tv_record_merged_into_a_derived_break_is_rejected() {
             actions: vec![DoseAction::Hold],
             rule: None,
         };
+        let recs = locf_decision_records(&[0.0], &base, &event_pk, &pk.values);
         let err = ode_predictions_adaptive_impl(
             &ode,
             &pk.values,
             Some(&event_pk),
-            None,
+            Some(&recs),
             None,
             &[],
             &[],
@@ -2173,16 +2182,18 @@ fn adaptive_tv_pk_only_records_drive_per_event_pk() {
             actions: vec![DoseAction::Bolus { amt: 100.0, cmt: 1 }],
             rule: None,
         };
+        let decisions = [0.0, 24.0, 48.0];
+        let recs = locf_decision_records(&decisions, &base, &event_pk, &event_pk.obs[0].values);
         let run = ode_predictions_adaptive_impl(
             &ode,
             &event_pk.obs[0].values,
             Some(&event_pk),
-            None,
+            Some(&recs),
             None,
             &[],
             &[],
             &base,
-            &[0.0, 24.0, 48.0],
+            &decisions,
             &[],
             &mut decide,
             100,
@@ -2197,12 +2208,12 @@ fn adaptive_tv_pk_only_records_drive_per_event_pk() {
             &ode,
             &event_pk.obs[0].values,
             Some(&event_pk),
-            None,
+            Some(&recs),
             None,
             &[],
             &[],
             &base,
-            &[0.0, 24.0, 48.0],
+            &decisions,
             &run,
         )
         .expect("pk-only TV run matches the static replay");
@@ -2231,8 +2242,38 @@ fn iov_decision_records<'a>(
         times,
         pk: pk.to_vec(),
         cov: vec![&*NO_COVARIATES; times.len()],
-        readout: Some(pk.to_vec()),
+        readout: pk.to_vec(),
     }
+}
+
+/// The decision records (#2895, #3482) of a non-IOV driver test whose PK reads no `TIME`,
+/// as `run_adaptive_population` builds them under `decision_covariates = locf`: decision g
+/// reads, and its record carries, the snapshot of the record in force (else `baseline`)
+/// with that record's covariate row.
+fn locf_decision_records<'a>(
+    times: &'a [f64], subject: &'a Subject, event_pk: &crate::pk::EventPkParams, baseline: &[f64],
+) -> ferx_model::ode::predictions::DecisionRecords<'a> {
+    use ferx_model::ode::predictions::{AdaptiveRecord, AdaptiveRecordIndex};
+    let index = AdaptiveRecordIndex::new(subject, subject.doses.len());
+    let mut base = PkParams::default();
+    base.values[..baseline.len()].copy_from_slice(baseline);
+    let pk: Vec<PkParams> = times
+        .iter()
+        .map(|&t| match index.in_force(t) {
+            None => base,
+            Some(AdaptiveRecord::Reset(r)) => event_pk.reset[r],
+            Some(AdaptiveRecord::Dose(k)) => event_pk.dose[k],
+            Some(AdaptiveRecord::PkOnly(m)) => event_pk.pk_only[m],
+            Some(AdaptiveRecord::Obs(j)) => event_pk.obs[j],
+        })
+        .collect();
+    let cov = ferx_model::ode::predictions::decision_record_covs(
+        crate::sim::adaptive::DecisionCovariates::Locf,
+        &index,
+        times,
+        subject,
+    );
+    ferx_model::ode::predictions::DecisionRecords { times, pk: pk.clone(), cov, readout: pk }
 }
 
 #[test]
@@ -6496,7 +6537,7 @@ fn ode_reset_reseeds_each_reset_from_its_own_snapshot() {
 fn state_pass_reseeds_co_timed_resets_from_the_last_row() {
     // #2133: the state pass re-seeds a reset at its own row, and of two resets within
     // `EVENT_MATCH_TOL` the event-driven walk applies both in order, so the last row's
-    // seed survives. The reader shifts co-timed reset rows `RESET_SEGMENT_GAP` apart, so
+    // seed survives. The reader runs co-timed reset rows `RESET_TIE_GAP` apart (#3470), so
     // this pair is reachable only from a hand-built subject: no anchor can tell the first
     // match from the last. Reset 0 -> baseline 20, reset 1 -> baseline 35, then decay under
     // KIN = 10, KOUT = 2 to t = 7: 5 + 30·e^{−4} = 5.5496, against 5 + 15·e^{−4} = 5.2747
@@ -12571,12 +12612,13 @@ fn the_adaptive_driver_records_an_abandoned_walk() {
             vec![DoseEvent::new(dose_time, 100.0, 1, 0.0, false, 0.0)],
             vec![1.0, 4.0],
         );
+        let recs = locf_decision_records(&[0.0], &base, &event_pk, &event_pk.obs[0].values);
         let scope = crate::ode::solver::SolverStatsScope::enter();
         let out = ode_predictions_adaptive_impl(
             &ode,
             &event_pk.obs[0].values,
             Some(&event_pk),
-            None,
+            Some(&recs),
             None,
             &[],
             &[],
@@ -14625,7 +14667,7 @@ fn a_dose_recorded_before_an_evid3_reset_is_cancelled_on_every_ode_engine() {
 /// both cells on `ode_predictions`, `ode_predictions_with_states`, `ode_dense_solve_states`
 /// and `ode_predictions_adaptive`. The two event-driven engines stay green, since they walk
 /// records rather than a `saveat`. The EKF is asserted in `ode/ekf.rs`
-/// (`ekf_reader_split_tie_is_one_instant`).
+/// (`ekf_reader_split_tie_is_the_unsplit_pair`).
 #[test]
 fn a_reader_split_tie_is_read_on_every_ode_engine() {
     let t = 4.0f64;

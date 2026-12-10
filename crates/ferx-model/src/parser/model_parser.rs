@@ -1,5 +1,7 @@
 use crate::cold_sort::ColdSort;
-use crate::columns::{ambiguous_column_message, column_match, column_read_resolves, ColumnMatch};
+use crate::columns::{
+    ambiguous_column_message, case_twin, column_match, column_read_resolves, ColumnMatch,
+};
 use crate::parser::covariate_model::CovariateStatBindings;
 use crate::sens::num::NonRecRead;
 use crate::sim::adaptive::{
@@ -4357,6 +4359,28 @@ impl DataBindings {
     }
 }
 
+/// Refuse two θ, two η or two σ names that differ only in case (`theta TVCL`
+/// beside `theta tvcl`; #3533). A consumer matching a fit's names of one kind
+/// case-insensitively, such as the FREM warm start, would read the first twin's
+/// value for both. Names of different kinds are never matched against each other,
+/// so a pair across kinds (`theta prior`, `omega PRIOR`) is left alone.
+fn reject_parameter_case_twins(
+    theta: &[String], eta: &[String], sigma: &[String],
+) -> Result<(), String> {
+    for (kind, names) in [("theta", theta), ("omega", eta), ("sigma", sigma)] {
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        if let Some((i, j)) = case_twin(&names) {
+            return Err(format!(
+                "E_PARAMETERS_CASE_TWINS: [parameters] declares {kind} `{}` and {kind} `{}`, \
+                 whose names differ only in case. A name read case-insensitively (a FREM \
+                 warm start from a fit) would give both the first one's value. Rename one.",
+                names[i], names[j]
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// [`parse_full_model`] with every data-derived binding supplied.
 pub fn parse_full_model_with(
     content: &str, bindings: &ParseBindings,
@@ -4565,6 +4589,7 @@ pub fn parse_full_model_with(
             ));
         }
     }
+    reject_parameter_case_twins(&theta_names, &eta_names_bsv, &sigma_names)?;
     let n_theta;
     let n_eta = eta_names_bsv.len(); // BSV-only count
     let n_kappa = kappa_info.names_ordered.len();
@@ -7212,6 +7237,7 @@ pub fn parse_full_model_with(
                 &eta_names,
                 &indiv_stmts,
                 &model.kappa_names,
+                model.derived_state_names(),
                 &model.error_spec,
                 &mut endpoint_stmts,
             )?;
@@ -7248,6 +7274,7 @@ pub fn parse_full_model_with(
                 &eta_names,
                 &indiv_stmts,
                 &model.kappa_names,
+                model.derived_state_names(),
                 &model.error_spec,
                 &mut endpoint_stmts,
             )?;
@@ -9977,7 +10004,8 @@ pub fn parse_event_model_block(
 #[cfg(feature = "survival")]
 pub fn parse_binary_model_block(
     lines: &[String], theta_names: &[String], eta_names: &[String], indiv_stmts: &[Statement],
-    kappa_names: &[String], error_spec: &ErrorSpec, endpoint_stmts: &mut Vec<Statement>,
+    kappa_names: &[String], state_names: &[String], error_spec: &ErrorSpec,
+    endpoint_stmts: &mut Vec<Statement>,
 ) -> Result<
     (
         usize,
@@ -10039,7 +10067,9 @@ pub fn parse_binary_model_block(
                          under the key that names its link"
                     ));
                 }
-                predictor = Some((this, parse_scalar_expression(value, ctx)?));
+                let e = parse_scalar_expression(value, ctx)?;
+                refuse_key_state_read("binary_model", key, &e, state_names)?;
+                predictor = Some((this, e));
             }
             "link" => {
                 declared_link = Some(match value {
@@ -10110,6 +10140,7 @@ pub fn parse_binary_model_block(
         kappa_names,
         "binary_model",
     )?;
+    refuse_indiv_state_read("binary_model", &needed_indiv_stmts, state_names)?;
 
     // The same predictor in dual-evaluable form, for the analytic inner gradient (#2024).
     let lp_program = Some(build_endpoint_expr_program(
@@ -10144,6 +10175,75 @@ pub fn parse_binary_model_block(
     ))
 }
 
+/// Message prefix of an `E_ENDPOINT_READS_STATE` parse error (#3165).
+pub const ENDPOINT_READS_STATE: &str = "E_ENDPOINT_READS_STATE: ";
+
+/// Refuse a `[count_model]` / `[binary_model]` predictor that reads a PK state (#3165).
+/// The predictor is evaluated from θ, η, covariates, `[individual_parameters]` and `TIME`
+/// only. A state name parses as a covariate, so the fit refused it as a column missing from
+/// the data while `ferx check` passed; a `compartments[N]` read lowers to an unbound
+/// `__cmt_N` variable, which the endpoint compiled as a silent `0.0`. `visit` walks what
+/// `reader` names (a key, or an `[individual_parameters]` value). `state_names` is the
+/// model's ODE states, or its closed-form compartments; the first in that order is named,
+/// else the first `compartments[N]` read in name order.
+#[cfg(feature = "survival")]
+fn refuse_state_read(
+    block: &str, reader: &str, visit: impl FnOnce(&mut dyn FnMut(&Expression)),
+    state_names: &[String],
+) -> Result<(), String> {
+    let mut covs = std::collections::HashSet::new();
+    let mut cmt_reads = std::collections::BTreeSet::new();
+    visit(&mut |e: &Expression| match e {
+        Expression::Covariate(name) => {
+            covs.insert(name.clone());
+        }
+        Expression::Variable(name) if cmt_prefix_suffix(name).is_some() => {
+            cmt_reads.insert(name.clone());
+        }
+        _ => {}
+    });
+    let state = state_names.iter().find(|s| covs.contains(*s)).cloned().or_else(|| {
+        cmt_reads.into_iter().next().map(|n| match derived_cmt_index(&n) {
+            Some(i) => format!("compartments[{i}]"),
+            None => n,
+        })
+    });
+    match state {
+        None => Ok(()),
+        Some(state) => Err(format!(
+            "{ENDPOINT_READS_STATE}[{block}]: {reader} reads `{state}`, a PK state. Count and \
+             binary predictors are evaluated from θ, η, covariates, `[individual_parameters]` \
+             values and `TIME` only, not from PK states. Use an exposure summary computed from \
+             parameters and covariates in `[individual_parameters]` instead \
+             (e.g. `AUC = DOSE / CL`)."
+        )),
+    }
+}
+
+/// [`refuse_state_read`] on one key's expression, read directly.
+#[cfg(feature = "survival")]
+fn refuse_key_state_read(
+    block: &str, key: &str, expr: &Expression, state_names: &[String],
+) -> Result<(), String> {
+    refuse_state_read(block, &format!("`{key}`"), |f| visit_expr_nodes(expr, f), state_names)
+}
+
+/// [`refuse_state_read`] on each `[individual_parameters]` statement the predictor reaches
+/// (`needed` from [`restrict_and_validate_indiv_stmts`]), naming the value that reads the state.
+#[cfg(feature = "survival")]
+fn refuse_indiv_state_read(
+    block: &str, needed: &[Statement], state_names: &[String],
+) -> Result<(), String> {
+    for stmt in needed {
+        let stmt = std::slice::from_ref(stmt);
+        let names = assigned_vars_in_order(stmt).join("`, `");
+        let reader =
+            format!("the predictor reads the `[individual_parameters]` value `{names}`, which");
+        refuse_state_read(block, &reader, |f| visit_stmt_nodes(stmt, f), state_names)?;
+    }
+    Ok(())
+}
+
 /// Parse one `[count_model]` block — a Poisson / negative-binomial count endpoint (#2877).
 /// Mirrors [`parse_binary_model_block`] with a mean expression (and, for a negative
 /// binomial, a size expression) in place of the linear predictor.
@@ -10157,11 +10257,12 @@ pub fn parse_binary_model_block(
 ///   (variance `λ + λ²/r`; the dispersion is `α = 1/r`)
 ///
 /// Every expression reads the `[binary_model]` namespace: θ, η, covariates,
-/// `[individual_parameters]` and `TIME` (per record).
+/// `[individual_parameters]` and `TIME` (per record), never a PK state (#3165).
 #[cfg(feature = "survival")]
 pub fn parse_count_model_block(
     lines: &[String], theta_names: &[String], eta_names: &[String], indiv_stmts: &[Statement],
-    kappa_names: &[String], error_spec: &ErrorSpec, endpoint_stmts: &mut Vec<Statement>,
+    kappa_names: &[String], state_names: &[String], error_spec: &ErrorSpec,
+    endpoint_stmts: &mut Vec<Statement>,
 ) -> Result<
     (
         usize,
@@ -10237,13 +10338,17 @@ pub fn parse_count_model_block(
                          or as `log_lambda = …`"
                     ));
                 }
-                mean = Some((this, parse_scalar_expression(value, ctx)?));
+                let e = parse_scalar_expression(value, ctx)?;
+                refuse_key_state_read("count_model", key, &e, state_names)?;
+                mean = Some((this, e));
             }
             "r" => {
                 if size.is_some() {
                     return Err("[count_model]: `r` is given twice".to_string());
                 }
-                size = Some(parse_scalar_expression(value, ctx)?);
+                let e = parse_scalar_expression(value, ctx)?;
+                refuse_key_state_read("count_model", key, &e, state_names)?;
+                size = Some(e);
             }
             other => {
                 return Err(format!(
@@ -10311,6 +10416,7 @@ pub fn parse_count_model_block(
         kappa_names,
         "count_model",
     )?;
+    refuse_indiv_state_read("count_model", &needed_indiv_stmts, state_names)?;
     // Total (#3004): every parsed count predictor compiles, so the endpoint is served exactly.
     let param_program = Some(build_endpoint_expr_program(
         &exprs,
@@ -13009,6 +13115,17 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         "global_maxeval" => opts.global_maxeval = parse_usize("global_maxeval")?,
         "n_exploration" => opts.saem_n_exploration = parse_usize("n_exploration")?,
         "n_convergence" => opts.saem_n_convergence = parse_usize("n_convergence")?,
+        "saem_step_exponent" => {
+            let v = parse_f64(key)?;
+            // α ≤ ½ breaks the Robbins–Monro condition Σγ² < ∞ (#3433).
+            if !(v > 0.5 && v <= 1.0) {
+                return Err(format!(
+                    "fit option `{key}` must be in (0.5, 1] — the SAEM convergence-phase step \
+                     is (k − K1)^-α, and 1.0 is the classical 1/k (#3433), got {v}"
+                ));
+            }
+            opts.saem_step_exponent = v;
+        }
         // `auto` (the default) sizes the block kernel from the dataset — see
         // `estimation::saem::auto_n_mh_steps` (#1459). It is spelled out here
         // rather than left as a bare 0 so a model file can say what it means.
@@ -13270,6 +13387,7 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         "sir_resamples" => opts.sir_resamples = parse_usize("sir_resamples")?,
         "sir_seed" => opts.sir_seed = parse_u64_opt("sir_seed")?,
         "sir_keep_samples" => opts.sir_keep_samples = parse_bool("sir_keep_samples")?,
+        "sir_keep_diagnostics" => opts.sir_keep_diagnostics = parse_bool("sir_keep_diagnostics")?,
         "sir_df" => opts.sir_df = parse_proposal_df("sir_df", false)?,
         "sir_scale" => {
             opts.sir_scale = match value.trim().to_lowercase().as_str() {
@@ -36245,3 +36363,7 @@ mod tests;
 #[cfg(test)]
 #[path = "model_parser_param_consumer_tests.rs"]
 mod param_consumer_tests;
+
+#[cfg(test)]
+#[path = "model_parser_case_twins_tests.rs"]
+mod case_twins_tests;

@@ -1274,12 +1274,13 @@ pub fn closed_form_event_predictions<T: crate::sens::num::vm::VmNum>(
 /// Per observation the prediction and its exact `∂f/∂η` at `(θ, η)` (the stacked `[η, κ]`
 /// under IOV), from one recording of the unified recorder
 /// (`sens::ode_provider::adjoint`) — closed form, event walks, user ODEs, compartment-free
-/// models alike — or `None` for a subject no recorder serves. FREM pseudo-observation rows
-/// carry their exact `θ_i + η_e`.
+/// models alike — or `None` for a subject no recorder serves, and for an SDE model, whose
+/// predictions are its filter's and read σ (#1285). FREM pseudo-observation rows carry their
+/// exact `θ_i + η_e`.
 pub fn subject_eta_grad(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
 ) -> Option<Vec<ObsGrad>> {
-    crate::sens::ode_provider::adjoint::exact_obs_grads(model, subject, theta, eta)
+    crate::sens::ode_provider::adjoint::exact_obs_grads_in(model, subject, None, theta, None, eta)
 }
 
 /// `subject_eta_grad`'s `∂f/∂η` as a row-major `n_obs × n_eta` matrix.

@@ -203,7 +203,13 @@ pub(crate) fn iov_inner_subject_route(
     }
     let k_occasions = crate::stats::stacked_layout::group_count(subject);
     let stacked = vec![0.0; stacked_width(model.n_eta, model.n_kappa, k_occasions)];
-    crate::sens::ode_provider::adjoint::exact_obs_grads(model, subject, theta, &stacked)
+    crate::sens::ode_provider::adjoint::exact_obs_grads(
+        model,
+        subject,
+        theta,
+        &model.default_params.sigma.values,
+        &stacked,
+    )
 }
 
 /// Whether an IOV subject's residuals are correlated across rows by a `correlation … by`
@@ -425,7 +431,9 @@ fn subject_inner_runs_fd(
     if subject.obs_times.is_empty() && subject.obs_records.is_empty() {
         return false;
     }
-    crate::sens::ode_provider::adjoint::exact_obs_grads(model, subject, theta, eta).is_none()
+    // A scope probe: an SDE recording reads σ, whose value does not change what records.
+    let sigma = &model.default_params.sigma.values;
+    crate::sens::ode_provider::adjoint::exact_obs_grads(model, subject, theta, sigma, eta).is_none()
 }
 
 fn iov_fd_fallback_warning(
@@ -638,6 +646,12 @@ pub struct EbeResult {
     /// True when the cold multi-start's flip-flop twin seed (#2095) replaced the EBE the
     /// search would otherwise have returned. Named in the same warning as `screen_moved`.
     pub(crate) twin_moved: bool,
+    /// True when the cold IOV multi-start (#2730) replaced the point the descent from the
+    /// prior centre reached with one whose κ block lies elsewhere ([`kappa_block_moved`]):
+    /// the subject has a κ mode the descent misses. A swap that moves only η does not count.
+    /// On ODE + IOV the outer cache hands this subject's `κ̂` on as a seed and every other
+    /// subject's `η̂` alone (`outer_cache_warm_starts`, #3386).
+    pub(crate) iov_scan_moved: bool,
 }
 
 /// Positive conditional Gauss–Newton metric for dense-BFGS initialization.
@@ -856,7 +870,7 @@ pub(crate) fn analytic_terminal_work(
     // `∂f/∂η` and the exact Hessian from one tape-free recording each.
     use crate::sens::ode_provider::adjoint::{exact_eta_jacobian, exact_inner_hessian};
     let (mut jac, h) = (
-        exact_eta_jacobian(model, subject, &params.theta, eta)?,
+        exact_eta_jacobian(model, subject, &params.theta, &params.sigma.values, eta)?,
         exact_inner_hessian(model, subject, params, eta)?,
     );
     if jac.nrows() != subject.obs_times.len() {
@@ -1156,6 +1170,9 @@ pub struct InnerLoopStats {
     /// NLL). Any non-zero count forces the outer EBE guard to reject the trial,
     /// regardless of `max_unconverged_frac` or the `min_obs` filter (#603 review #1/#2).
     pub n_start_rejected: usize,
+    /// Per subject, in population order, `EbeResult::iov_scan_moved`: empty where the
+    /// pass did not report it (a mixture's or a stopped pass's counts).
+    pub(crate) iov_scan_moved: Vec<bool>,
 }
 
 /// The non-IOV inner-EBE cold seed: η = 0, except that every FREM covariate
@@ -2401,6 +2418,8 @@ pub(crate) struct PassRecord {
     pub(crate) eta: Vec<f64>,
     /// Per-cell κ̂; empty for a subject with no κ.
     pub(crate) kappas: Vec<Vec<f64>>,
+    /// [`EbeResult::iov_scan_moved`].
+    pub(crate) scan_moved: bool,
 }
 
 /// What [`record_inner_solves`] saw.
@@ -2662,6 +2681,7 @@ fn find_ebe_routed(
             hard_reject: true,
             screen_moved: false,
             twin_moved: false,
+            iov_scan_moved: false,
         };
     }
 
@@ -3065,6 +3085,7 @@ fn find_ebe_solve(
             hard_reject: false,
             screen_moved: false,
             twin_moved: false,
+            iov_scan_moved: false,
         });
     }
 
@@ -3245,6 +3266,13 @@ fn find_ebe_solve(
     // fused trial on, mm +19% instructions (232.7e9 → 277.4e9) and pk2_ode +3%. Those keep the
     // native value-only trial and take only the free direction, the gradient pass's value
     // landing in the objective memo.
+    //
+    // Re-measured for #2968 (fused trial on ODE, its plan value in the memo and the Armijo test;
+    // `RAYON_NUM_THREADS=1`, release, macOS arm64, whole-fit instructions retired, OFV
+    // unchanged): mm_oral 10.24e9 → 11.55e9 (+12.8%), warfarin_ode 0.990e9 → 1.023e9 (+3.4%),
+    // transit_2cpt 29.72e9 → 29.88e9 (+0.5%). It loses even on transit_2cpt, whose full step
+    // #2968 counted as accepted 84% of the time, so a per-subject acceptance-rate rule would not
+    // rescue it.
     let fuse_eligible = use_analytic
         && !enable_stall
         && !opted_out
@@ -3858,6 +3886,7 @@ fn find_ebe_solve(
         hard_reject: false,
         screen_moved,
         twin_moved,
+        iov_scan_moved: false,
     })
 }
 
@@ -3893,6 +3922,7 @@ fn ebe_h_matrix(
                 model,
                 subject,
                 &params.theta,
+                &params.sigma.values,
                 eta,
             )
             .filter(|rows| rows.len() == subject.obs_times.len())
@@ -3919,6 +3949,7 @@ fn ebe_h_matrix(
                     model,
                     subject,
                     &params.theta,
+                    &params.sigma.values,
                     eta,
                 )
             })
@@ -3931,8 +3962,11 @@ fn ebe_h_matrix(
             None => {
                 // FD Jacobian fallback for models no exact provider covers.
                 let t0 = GRADIENT_TIMINGS.start();
-                let j =
-                    compute_jacobian_fd(model, subject, &params.theta, eta, pk_scratch, schedule);
+                let j = if model.is_sde() {
+                    sde_jacobian_fd(model, subject, params, eta)
+                } else {
+                    compute_jacobian_fd(model, subject, &params.theta, eta, pk_scratch, schedule)
+                };
                 GRADIENT_TIMINGS.record_jac_fd(t0);
                 j
             }
@@ -4465,6 +4499,7 @@ fn find_ebe_iov_seeded(
             hard_reject: true,
             screen_moved: false,
             twin_moved: false,
+            iov_scan_moved: false,
         };
     }
 
@@ -4636,9 +4671,12 @@ fn find_ebe_iov_seeded(
     // Cost: `2·restarts` descents per scanned coordinate, so linear in the occasions, and
     // on cold solves only; the probes are objective evaluations, `2` per seed. The Sobol
     // screen and the twin seed stay off this path.
+    let mut iov_scan_moved = false;
     if restarts > 0 && !warm_start {
         #[cfg(test)]
         EBE_MULTISTARTS_STARTED.with(|n| n.set(n.get() + 1));
+        let descent = x.clone();
+        let mut axis_moved = false;
         let mut nll = obj(&x);
         let prior = iov_prior_diag(n_eta, n_kappa, k_occasions, nested, params);
         // An inert first-record reset does not count, as in `find_ebe_solve` (#2081, #3094).
@@ -4664,7 +4702,6 @@ fn find_ebe_iov_seeded(
                 })
                 .collect()
         };
-        let mut axis_moved = false;
         for mut cand in axis_seed_starts(&x, &centre, &scan_coord, &sds, restarts, bsv_omega) {
             #[cfg(test)]
             {
@@ -4702,6 +4739,10 @@ fn find_ebe_iov_seeded(
             }
         }
         MULTISTART_PROFILE.record(false, false, axis_moved);
+        // Only a move of the κ block is a κ mode the outer cache must hold (#3386): a scan
+        // that found a deeper η mode alone leaves κ to a descent from 0, as before #3176.
+        iov_scan_moved = axis_moved
+            && kappa_block_moved(&descent, &x, &mu, n_eta, n_kappa, k_occasions, nested, params);
     }
 
     // Kick restarts around the incumbent (#3159), on the flat `[ψ, κ_1, …, κ_K]`. Each probe is
@@ -4802,6 +4843,7 @@ fn find_ebe_iov_seeded(
         hard_reject: false,
         screen_moved: false,
         twin_moved: false,
+        iov_scan_moved,
     }
 }
 
@@ -4824,6 +4866,7 @@ fn refused_iov_ebe(model: &CompiledModel, subject: &Subject) -> EbeResult {
         hard_reject: false,
         screen_moved: false,
         twin_moved: false,
+        iov_scan_moved: false,
     }
 }
 
@@ -4872,6 +4915,7 @@ fn iov_ebe_h_matrix(
                 model,
                 subject,
                 &params.theta,
+                &params.sigma.values,
                 &stacked_hat,
             )
         })
@@ -7665,6 +7709,24 @@ fn ebe_prior_maha(eta: &[f64], omega: &crate::types::OmegaMatrix) -> f64 {
 /// shifted back out of ψ-space first, since the prior is centred on `μ`, not on 0. A model
 /// with no `omega_iov` contributes only the BSV block (its κ block is not a random effect
 /// with a prior to be far from).
+/// Whether the κ block of the flat `[ψ, κ_1, …, κ_K]` moved from `from` to `to` by more than
+/// `SCREEN_MIN_OMEGA_DIST` in the IOV prior's metric, whatever the ψ block did: the
+/// multi-start's swap found a κ mode, not only an η one (`EbeResult::iov_scan_moved`, #3386).
+#[allow(clippy::too_many_arguments)]
+fn kappa_block_moved(
+    from: &[f64], to: &[f64], mu: &[f64], n_eta: usize, n_kappa: usize, k_occasions: usize,
+    nested: Option<&crate::stats::nested_levels::NestedLayout>, params: &ModelParameters,
+) -> bool {
+    // ψ held at `μ`, so the BSV term is 0 and only the κ difference is measured.
+    let gap: Vec<f64> = mu
+        .iter()
+        .copied()
+        .chain(to[n_eta..].iter().zip(&from[n_eta..]).map(|(t, f)| t - f))
+        .collect();
+    iov_prior_maha(&gap, mu, n_eta, n_kappa, k_occasions, nested, params).sqrt()
+        > SCREEN_MIN_OMEGA_DIST
+}
+
 fn iov_prior_maha(
     x: &[f64], mu: &[f64], n_eta: usize, n_kappa: usize, k_occasions: usize,
     nested: Option<&crate::stats::nested_levels::NestedLayout>, params: &ModelParameters,
@@ -8388,6 +8450,51 @@ pub(crate) fn fd_h_subjects_redone(
         .count()
 }
 
+/// Central differences of `predict` over η (`n_obs × n_eta`), at the step
+/// [`with_fd_jacobian_integration`] chooses.
+fn fd_jacobian_of(
+    model: &CompiledModel, subject: &Subject, eta: &[f64],
+    predict: &mut dyn FnMut(&[f64]) -> Vec<f64>,
+) -> DMatrix<f64> {
+    let (n_obs, n_eta) = (subject.obs_times.len(), eta.len());
+    with_fd_jacobian_integration(model, n_obs, n_eta, |eps| {
+        let mut h = DMatrix::zeros(n_obs, n_eta);
+        let mut eta_pert = eta.to_vec();
+        for j in 0..n_eta {
+            let h_step = eps * (1.0 + eta[j].abs());
+            eta_pert[j] = eta[j] + h_step;
+            let preds_plus = predict(&eta_pert);
+            eta_pert[j] = eta[j] - h_step;
+            let preds_minus = predict(&eta_pert);
+            for i in 0..n_obs {
+                h[(i, j)] = (preds_plus[i] - preds_minus[i]) / (2.0 * h_step);
+            }
+            eta_pert[j] = eta[j];
+        }
+        h
+    })
+}
+
+/// [`compute_jacobian_fd`] of an SDE model: its predictions are the filter's
+/// (`ekf_rows`, #1285), which read σ and the observations.
+fn sde_jacobian_fd(
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta: &[f64],
+) -> DMatrix<f64> {
+    let ruv_mult = model.ruv_obs_mult(subject, &params.theta);
+    fd_jacobian_of(model, subject, eta, &mut |e| {
+        crate::stats::likelihood::ekf_rows(
+            model,
+            subject,
+            &params.theta,
+            e,
+            &params.sigma.values,
+            &params.residual_correlations,
+            ruv_mult.as_deref(),
+        )
+        .0
+    })
+}
+
 /// Compute Jacobian H = d(predictions)/d(eta) via finite differences.
 /// H is n_obs x n_eta.
 ///
@@ -8399,33 +8506,10 @@ fn compute_jacobian_fd(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
     scratch: &mut pk::EventPkParams, schedule: Option<&pk::event_driven::EventSchedule>,
 ) -> DMatrix<f64> {
-    let n_obs = subject.obs_times.len();
-    let n_eta = eta.len();
-
-    let mut h = with_fd_jacobian_integration(model, n_obs, n_eta, |eps| {
-        let mut h = DMatrix::zeros(n_obs, n_eta);
-        let mut eta_pert = eta.to_vec();
-
-        for j in 0..n_eta {
-            let h_step = eps * (1.0 + eta[j].abs());
-
-            eta_pert[j] = eta[j] + h_step;
-            let preds_plus = pk::compute_predictions_with_tv_into_with_schedule(
-                model, subject, theta, &eta_pert, scratch, schedule,
-            );
-
-            eta_pert[j] = eta[j] - h_step;
-            let preds_minus = pk::compute_predictions_with_tv_into_with_schedule(
-                model, subject, theta, &eta_pert, scratch, schedule,
-            );
-
-            for i in 0..n_obs {
-                h[(i, j)] = (preds_plus[i] - preds_minus[i]) / (2.0 * h_step);
-            }
-
-            eta_pert[j] = eta[j];
-        }
-        h
+    let mut h = fd_jacobian_of(model, subject, eta, &mut |e| {
+        pk::compute_predictions_with_tv_into_with_schedule(
+            model, subject, theta, e, scratch, schedule,
+        )
     });
 
     // Overwrite FREM pseudo-observation rows with exact analytical Jacobian.
@@ -8433,7 +8517,7 @@ fn compute_jacobian_fd(
     // ∂Y/∂η_j = 1 if j == m, 0 otherwise. The FD values for these rows
     // are noisy (esp. cross-terms that should be exactly 0) and corrupt
     // the posterior Hessian used by the IS proposal.
-    overwrite_frem_pseudo_obs_rows(&mut h, model, subject, n_eta);
+    overwrite_frem_pseudo_obs_rows(&mut h, model, subject, eta.len());
 
     h
 }
@@ -8678,6 +8762,7 @@ fn cancelled_ebe_placeholder(
         hard_reject: true,
         screen_moved: false,
         twin_moved: false,
+        iov_scan_moved: false,
     }
 }
 
@@ -8773,6 +8858,7 @@ impl GuardStop {
             n_fallback: self.fallback.load(Ordering::Relaxed),
             n_nm_polished: self.nm_polished.load(Ordering::Relaxed),
             n_start_rejected: self.start_rejected.load(Ordering::Relaxed),
+            iov_scan_moved: Vec::new(),
         }
     }
 
@@ -8881,6 +8967,7 @@ fn run_inner_loop_warm_map_impl<T: Send + Default>(
                 init: prev_etas.map(|pe| pe[i].as_slice().to_vec()),
                 eta: ebe.eta.as_slice().to_vec(),
                 kappas: ebe.kappas.iter().map(|k| k.as_slice().to_vec()).collect(),
+                scan_moved: ebe.iov_scan_moved,
             });
         }
     });
@@ -8896,6 +8983,7 @@ fn run_inner_loop_warm_map_impl<T: Send + Default>(
         // No `min_obs` filter: a hard reject forces trial rejection even for a single
         // short-record subject, which the `n_unconverged` filter would otherwise drop.
         n_start_rejected: results.iter().filter(|(r, _)| r.hard_reject).count(),
+        iov_scan_moved: results.iter().map(|(r, _)| r.iov_scan_moved).collect(),
     };
     let mut eta_hats = Vec::with_capacity(results.len());
     let mut h_matrices = Vec::with_capacity(results.len());

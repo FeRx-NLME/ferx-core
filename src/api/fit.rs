@@ -3856,6 +3856,7 @@ fn fit_inner(
         sir_ess: None,
         sir_resamples_packed: None,
         sir_resamples_columns: None,
+        sir_diagnostics: None,
         importance_sampling: is_result,
         saem_objective,
         impmap_trace: result.impmap_trace.clone(),

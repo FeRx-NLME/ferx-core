@@ -1660,19 +1660,16 @@ impl Subject {
     /// containing `obs_time` has no dose at or after its reset — which includes
     /// the no-doses-at-all case and a pure-reset (EVID=3) occasion with no
     /// subsequent dose; callers treat a non-finite result as an undefined TAFD
-    /// (NaN).
+    /// (NaN). Both comparisons are exact: a reset tied with the record before it runs
+    /// 1e-10 h after that record (#3470), so any slack moves the record across it.
     pub fn occasion_first_dose_time(&self, obs_time: f64) -> f64 {
         let seg_start = self
             .reset_times
             .iter()
             .copied()
-            .filter(|&r| r <= obs_time + 1e-9)
+            .filter(|&r| r <= obs_time)
             .fold(f64::NEG_INFINITY, f64::max);
-        self.doses
-            .iter()
-            .map(|d| d.time)
-            .filter(|&t| t >= seg_start - 1e-9)
-            .fold(f64::INFINITY, f64::min)
+        self.doses.iter().map(|d| d.time).filter(|&t| t >= seg_start).fold(f64::INFINITY, f64::min)
     }
 
     /// Every per-record covariate snapshot of the subject — observation, dose, PK-only,
@@ -5489,7 +5486,7 @@ pub struct CompiledModel {
     /// Index of the first diffusion theta in the theta vector, and the parallel
     /// mapping from diffusion-theta index to ODE state index.
     /// `None` when no `[diffusion]` block is present.
-    /// Used by `ekf_p_obs` to read current diffusion variances from `theta`
+    /// Used by `ekf_rows` to read current diffusion variances from `theta`
     /// without requiring mutation of `ode_spec` during estimation.
     pub diffusion_theta_start: Option<usize>,
     /// For each diffusion theta (offset from `diffusion_theta_start`),
@@ -8994,6 +8991,13 @@ pub struct FitResult {
     /// before #1863.
     #[serde(default)]
     pub sir_resamples_columns: Option<Vec<crate::estimation::parameterization::PackedColumn>>,
+    /// The per-draw SIR record (#3540): every proposal draw, its ΔOFV, proposal
+    /// density, Jacobian, log-weight and outcome, and the resampling order — what a
+    /// delta-OFV or resampling-proportion diagnostic is drawn from. `Some` whenever
+    /// SIR ran with `FitOptions.sir_keep_diagnostics = true` (the default); absent in `.fitrx`
+    /// bundles written before #3540. See [`SirDiagnostics`](crate::estimation::sir_settings::SirDiagnostics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sir_diagnostics: Option<crate::estimation::sir_settings::SirDiagnostics>,
     /// Importance-sampling marginal log-likelihood result. `Some` when an
     /// `Imp` stage ran in the method chain (`method = [..., imp]`). The
     /// `−2 log L_IS` value is lower-bias than the FOCE/Laplace `ofv` for
@@ -10253,6 +10257,17 @@ pub struct FitOptions {
     // SAEM-specific options
     pub saem_n_exploration: usize,
     pub saem_n_convergence: usize,
+    /// Exponent `α` of the convergence-phase SA step `γ_k = (k − K₁)^-α`
+    /// (#3433). Default `0.6`; `1.0` is the classical Robbins–Monro `1/(k − K₁)`
+    /// that ferx used before.
+    ///
+    /// When the fraction of missing information `r` is high, `1/k` forgets the
+    /// state the exploration phase ended in only like `k^-(1−r)`, so that
+    /// state's noise stays in the estimate (a frailty ω² on the
+    /// `rtte_exponential` anchor sat 2.5 seed-SE below the exact MLE). A
+    /// slower-decaying step forgets it faster, at the price of noisier
+    /// iterates. Must be in `(0.5, 1]`.
+    pub saem_step_exponent: f64,
     /// Number of block-kernel MH proposals per subject per SAEM outer
     /// iteration, or `0` — the default, written `n_mh_steps = auto` in a model
     /// file — to size it from the dataset.
@@ -10348,7 +10363,8 @@ pub struct FitOptions {
     /// drift).
     ///
     /// Below `1.0` the M-step result is blended in as `θ ← θ + γ_θ·(θ* − θ)`
-    /// during exploration and averaged at `γ = 1/(k−k1)` in convergence,
+    /// during exploration and averaged at the convergence-phase step
+    /// `γ = (k−k1)^-α` (see [`FitOptions::saem_step_exponent`]) after that,
     /// instead of assigned. That cap divides the number of EM steps the
     /// exploration phase amounts to, and was measured (#1415) to hold every
     /// theta with no ETA near its initial estimate rather than estimate it;
@@ -10525,6 +10541,14 @@ pub struct FitOptions {
     /// `simulate_with_uncertainty()`. Adds `n_resamples * n_packed * 8` bytes
     /// to the result; default `false`.
     pub sir_keep_samples: bool,
+    /// When `true` and SIR is enabled, the per-draw record of the SIR run
+    /// (every proposal draw, its ΔOFV, weight and outcome, and the resampling
+    /// order) is retained on `FitResult.sir_diagnostics` (#3540). Adds about
+    /// `sir_samples * (n_packed + 6) * 8` bytes to the result (about 170 KB at
+    /// the default 1000 draws of 15 parameters); default `true`, since that is
+    /// small. Set `false` to drop it from a large run.
+    /// Set via `[fit_options]` key `sir_keep_diagnostics`.
+    pub sir_keep_diagnostics: bool,
     /// Degrees of freedom for the Student-t SIR proposal distribution.
     /// Heavier tails than the normal improve ESS for parameters near boundaries
     /// (omega variances, constrained thetas). Default 5.0 follows Dosne (2017).
@@ -10993,6 +11017,7 @@ impl Default for FitOptions {
             global_maxeval: 0,
             saem_n_exploration: 150,
             saem_n_convergence: 250,
+            saem_step_exponent: 0.6,
             // 0 = `auto` (`estimation::saem::auto_n_mh_steps`, #1459).
             saem_n_mh_steps: 0,
             saem_adapt_interval: 50,
@@ -11027,6 +11052,7 @@ impl Default for FitOptions {
             sir_resamples: 250,
             sir_seed: None,
             sir_keep_samples: false,
+            sir_keep_diagnostics: true,
             sir_df: 5.0,
             sir_scale: SirScale::Packed,
             n_agq: 1,
@@ -12136,6 +12162,7 @@ pub fn framework_keys() -> &'static [&'static str] {
         "sir_resamples",
         "sir_seed",
         "sir_keep_samples",
+        "sir_keep_diagnostics",
         "sir_df",
         "sir_scale",
         "bloq_method",
@@ -12283,6 +12310,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "inner_optimizer",
             "n_exploration",
             "n_convergence",
+            "saem_step_exponent",
             "n_mh_steps",
             "n_leapfrog",
             "saem_n_leapfrog",

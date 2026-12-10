@@ -821,6 +821,7 @@ pub(crate) fn apply_sir_result(
     out.sir_ess = sir.map(|s| s.effective_sample_size);
     out.sir_resamples_packed = sir.and_then(|s| s.resamples_packed.clone());
     out.sir_resamples_columns = sir.and_then(|s| s.resamples_columns.clone());
+    out.sir_diagnostics = sir.and_then(|s| s.diagnostics.clone());
     out.sir_seed = sir.map(|s| s.settings.seed);
     out.sir_settings = sir.map(|s| s.settings.clone());
 }
@@ -950,7 +951,7 @@ pub(crate) fn compute_subject_results(
                     omega_iov,
                 )
             });
-            let (ipred, compartment_states) = if let Some(lin) = &iov_lin {
+            let (mut ipred, compartment_states) = if let Some(lin) = &iov_lin {
                 (lin.ipreds.clone(), vec![])
             } else if !kappas.is_empty() {
                 // κ shape mismatch (never produced by the EBE pipeline): the OFV below
@@ -988,6 +989,24 @@ pub(crate) fn compute_subject_results(
             // and CWRES diagnostics so they match the magnitude-aware OFV.
             let ruv_mult = model.ruv_obs_mult(subject, &params.theta);
 
+            // An SDE model's IPRED is its filter's one-step-ahead prediction, the one its
+            // objective scores (#1285); the state readouts stay the ODE's.
+            let sde_p_obs = if model.is_sde() {
+                let (f, p) = crate::stats::likelihood::ekf_rows(
+                    model,
+                    subject,
+                    &params.theta,
+                    eta.as_slice(),
+                    &params.sigma.values,
+                    &params.residual_correlations,
+                    ruv_mult.as_deref(),
+                );
+                ipred = f;
+                p
+            } else {
+                Vec::new()
+            };
+
             // IWRES (NaN on rows censored *for this fit* — see compute_cwres for
             // CWRES handling).
             let mut iwres = compute_iwres_with_correlations(
@@ -1009,6 +1028,14 @@ pub(crate) fn compute_subject_results(
                     if subject.fremtype.get(j).copied().unwrap_or(0) == 0 {
                         *w /= ruv_sd;
                     }
+                }
+            }
+            // An SDE row's innovation is scored against `R + P` (#1285), so its IWRES is too:
+            // `(y − f)/√R` rescaled by `√(R/(R + P))`.
+            for (j, &p) in sde_p_obs.iter().enumerate() {
+                let r = ((subject.observations[j] - ipred[j]) / iwres[j]).powi(2);
+                if r.is_finite() && r > 0.0 {
+                    iwres[j] *= (r / (r + p)).sqrt();
                 }
             }
             // Only a row the *fit* scored as censored is blanked: under the

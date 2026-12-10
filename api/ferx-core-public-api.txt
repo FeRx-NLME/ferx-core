@@ -684,6 +684,10 @@ pub use ferx_core::categorical::predict_binary
 pub use ferx_core::categorical::predict_count
 pub use ferx_core::categorical::simulate_binary
 pub use ferx_core::categorical::simulate_count
+pub mod ferx_core::columns
+pub use ferx_core::columns::ColumnMatch
+pub use ferx_core::columns::ambiguous_column_message
+pub use ferx_core::columns::column_match
 pub mod ferx_core::diagnostics
 pub use ferx_core::diagnostics::CheckReport
 pub use ferx_core::diagnostics::Diagnostic
@@ -851,12 +855,15 @@ pub use ferx_core::estimation::sens_outer_gradient::per_subject_packed_gradients
 pub use ferx_core::estimation::sens_outer_gradient::predict_warm_etas
 pub use ferx_core::estimation::sens_outer_gradient::subject_packed_gradient
 pub mod ferx_core::estimation::sir
+pub use ferx_core::estimation::sir::SirDiagnostics
+pub use ferx_core::estimation::sir::SirDrawOutcome
 pub use ferx_core::estimation::sir::SirSettings
 pub struct ferx_core::estimation::sir::SirResult
 pub ferx_core::estimation::sir::SirResult::ci_kappa: alloc::vec::Vec<(f64, f64)>
 pub ferx_core::estimation::sir::SirResult::ci_omega: alloc::vec::Vec<(f64, f64)>
 pub ferx_core::estimation::sir::SirResult::ci_sigma: alloc::vec::Vec<(f64, f64)>
 pub ferx_core::estimation::sir::SirResult::ci_theta: alloc::vec::Vec<(f64, f64)>
+pub ferx_core::estimation::sir::SirResult::diagnostics: core::option::Option<ferx_model::estimation::sir_settings::SirDiagnostics>
 pub ferx_core::estimation::sir::SirResult::effective_sample_size: f64
 pub ferx_core::estimation::sir::SirResult::resamples_columns: core::option::Option<alloc::vec::Vec<ferx_model::estimation::parameterization::PackedColumn>>
 pub ferx_core::estimation::sir::SirResult::resamples_packed: core::option::Option<alloc::vec::Vec<alloc::vec::Vec<f64>>>
