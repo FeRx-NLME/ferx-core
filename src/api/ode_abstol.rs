@@ -5,8 +5,9 @@
 //! `1e-6 × min(1, s)`, `s` the smallest magnitude the data puts on a state.
 
 use crate::estimation::ode_tolerance_check::ABSTOL_FLOOR;
-use crate::ode::solver::{arm_ode_solver_override, OdeSolverOverride, OdeSolverOverrideGuard};
-use crate::types::{CompiledModel, FitOptions, FitResult, Population};
+use crate::ode::solver::{arm_ode_solver_override, OdeSolverOverrideGuard};
+use crate::types::{CompiledModel, FitOptions, Population};
+use crate::ScoringSettings;
 #[allow(unused_imports)]
 use ferx_model::internal::*;
 use std::collections::HashMap;
@@ -78,11 +79,18 @@ pub fn pin_ode_abstol(model: &CompiledModel, population: &Population, options: &
     }
 }
 
-/// Arm the `ode_abstol` `fit` integrated at on this thread, for a simulation from that fit. A
-/// fit that records none (an older bundle) arms nothing.
-pub(super) fn arm_fit_ode_abstol(fit: &FitResult) -> Option<OdeSolverOverrideGuard> {
-    let abstol = Some(fit.scoring_settings.as_ref()?.ode_abstol);
-    Some(arm_ode_solver_override(OdeSolverOverride { abstol, ..Default::default() }))
+/// Arm the ODE solver settings a fit integrated at on this thread, for a run that starts from
+/// that fit (#2960, #3565): its record's six ODE fields through
+/// [`ScoringSettings::ode_options`], armed as `fit()` arms its own options. `None` (a fit that
+/// records none, e.g. an older bundle) arms nothing.
+///
+/// The one place a from-fit path applies the fit's settings;
+/// `tests/from_fit_paths_arm_the_fit_ode_settings.rs` checks that every such path calls it.
+pub(super) fn arm_fit_ode_settings(
+    record: Option<&ScoringSettings>,
+) -> Option<OdeSolverOverrideGuard> {
+    let options = record?.ode_options(&FitOptions::default());
+    Some(arm_ode_solver_override(options.ode_solver_override()))
 }
 
 #[cfg(test)]

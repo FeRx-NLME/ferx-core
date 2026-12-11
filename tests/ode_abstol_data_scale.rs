@@ -5,9 +5,10 @@
 //! are the same model. Under proportional error every term of −2LL shifts by `2·ln(1e-4)`, so
 //! `OFV_e4 = OFV_mgL + 2·n_obs·ln(1e-4)` exactly, up to integration error.
 
+use ferx_core::estimation::uncertainty_samples::fitted_params_from_result;
 use ferx_core::{
-    fit, predict, prepare_run, simulate_with_uncertainty, FitOptions, FitResult, PreparedRun,
-    SimulateUncertaintyOptions,
+    fit, predict, prepare_run, simulate_at_etas_diag, simulate_with_uncertainty, FitOptions,
+    FitResult, PreparedRun, SimulateOptions, SimulateUncertaintyOptions, SuppliedEtas,
 };
 
 const TIMES: [f64; 8] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0];
@@ -172,6 +173,79 @@ fn an_uncertainty_simulation_runs_at_the_fits_tolerance() {
     synced.parsed.model.sync_ode_solver_opts(&options);
     result.scoring_settings = None;
     assert_eq!(simulate(&synced, &result), from_fit);
+}
+
+/// A non-default `ode_reltol` in the record reaches `simulate_with_uncertainty` too (#3565),
+/// not only `ode_abstol`: the run equals one on a model synced to the record's tolerances.
+#[test]
+fn an_uncertainty_simulation_runs_at_the_fits_reltol() {
+    let p = prepared(UNIT, "");
+    let mut result = run(&p);
+    let n = ferx_core::estimation::parameterization::pack_params(&p.init_params).len();
+    result.covariance_matrix = Some(nalgebra::DMatrix::identity(n, n) * 1e-6);
+    let simulate = |p: &PreparedRun, r: &FitResult| -> Vec<u64> {
+        let opts = SimulateUncertaintyOptions {
+            n_uncertainty_draws: 2,
+            n_sim_per_draw: 1,
+            seed: Some(1),
+            ..Default::default()
+        };
+        simulate_with_uncertainty(&p.parsed.model, &p.population, r, &opts)
+            .expect("simulates")
+            .iter()
+            .map(|row| row.outcome.continuous_value().to_bits())
+            .collect()
+    };
+    let at_fit = simulate(&p, &result);
+    let mut tight = result.clone();
+    tight.scoring_settings.as_mut().unwrap().ode_reltol = 1e-10;
+    let from_tight = simulate(&p, &tight);
+    assert_ne!(from_tight, at_fit, "the reltol does not show: no straddle");
+    let mut synced = prepared(UNIT, "");
+    let options = FitOptions {
+        ode_reltol: 1e-10,
+        ode_abstol: recorded_abstol(&result),
+        ..p.parsed.fit_options.clone()
+    };
+    synced.parsed.model.sync_ode_solver_opts(&options);
+    tight.scoring_settings = None;
+    assert_eq!(simulate(&synced, &tight), from_tight);
+}
+
+/// The fit's subjects simulated at their EBEs (`SuppliedEtas::from_fit`) get the fit's IPRED:
+/// the η carry the fit's ODE settings (#3565), so the rows are the fit's bit for bit. Without the record they integrate at the
+/// model's tolerance, which on these ×1e-4 units is not the fit's.
+#[test]
+fn simulating_at_the_fits_etas_reproduces_its_ipred() {
+    let p = prepared(UNIT, "");
+    let result = run(&p);
+    let model = &p.parsed.model;
+    let params = fitted_params_from_result(&result, model).expect("params");
+    let worst = |r: &FitResult| -> f64 {
+        let etas = SuppliedEtas::from_fit(r, model).expect("etas");
+        let opts = SimulateOptions { seed: Some(1), ..Default::default() };
+        let out = simulate_at_etas_diag(model, &p.population, &params, &etas, 1, &opts)
+            .expect("simulates");
+        let mut worst = 0.0_f64;
+        for s in &r.subjects {
+            let got: Vec<f64> =
+                out.results.iter().filter(|row| row.id == s.id).map(|row| row.ipred).collect();
+            assert_eq!(got.len(), s.ipred.len(), "subject {}: row count", s.id);
+            for (g, w) in got.iter().zip(&s.ipred) {
+                assert!(g.is_finite() && w.is_finite(), "subject {}: {g} vs {w}", s.id);
+                worst = worst.max((g / w - 1.0).abs());
+            }
+        }
+        worst
+    };
+    let with_record = worst(&result);
+    let mut legacy = result.clone();
+    legacy.scoring_settings = None;
+    let without = worst(&legacy);
+    println!("worst relative IPRED difference: with record {with_record:e}, without {without:e}");
+    // Measured (macOS arm64): 0 (bit for bit) and 0.48.
+    assert_eq!(with_record, 0.0, "{with_record:e}");
+    assert!(without > 1e-4, "no straddle: {without:e}");
 }
 
 /// A call-time `ode_abstol` runs as written over a model file that pinned another value, `1e-6`

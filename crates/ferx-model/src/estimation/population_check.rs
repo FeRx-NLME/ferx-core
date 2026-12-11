@@ -426,6 +426,37 @@ impl ScoringSettings {
             ..options.clone()
         }
     }
+
+    /// `options` with its six ODE solver fields replaced by this record's: the settings a run
+    /// from the fit integrates at (#3565). Every path that starts from a fit goes through
+    /// this one mapping, so they cannot disagree on which fields a fit carries.
+    ///
+    /// `ode_abstol` is marked as set: the record holds the tolerance that ran, which on small
+    /// data is the default scaled down (#2960), so it must win over a model file's value
+    /// even where it equals the default. The other five follow the rule of
+    /// `FitOptions::ode_solver_override`, the one `fit()` arms by: a default value leaves
+    /// the model's own, as it did in the fit.
+    /// ```
+    /// use ferx_model::estimation::population_check::ScoringSettings;
+    /// use ferx_model::types::FitOptions;
+    /// let record = ScoringSettings { ode_reltol: 1e-10, ..Default::default() };
+    /// assert_eq!(record.ode_options(&FitOptions::default()).ode_reltol, 1e-10);
+    /// ```
+    pub fn ode_options(&self, options: &FitOptions) -> FitOptions {
+        let mut out = FitOptions {
+            ode_reltol: self.ode_reltol,
+            ode_abstol: self.ode_abstol,
+            ode_max_steps: self.ode_max_steps,
+            ode_method: self.ode_method,
+            ode_stiff_abort_after: self.ode_stiff_abort_after,
+            ode_auto_switch: self.ode_auto_switch,
+            ..options.clone()
+        };
+        if !out.sets_ode_abstol() {
+            out.user_set_keys.push("ode_abstol".to_string());
+        }
+        out
+    }
 }
 
 impl Default for ScoringSettings {
