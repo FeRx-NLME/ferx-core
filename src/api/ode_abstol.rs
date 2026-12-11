@@ -88,9 +88,12 @@ pub fn pin_ode_abstol(model: &CompiledModel, population: &Population, options: &
 /// - `Some(None)`, a fit that records none (#3579): the default options with the `ode_abstol`
 ///   `fit()` would pick for `population` (`scaled_ode_abstol`). A model whose file sets
 ///   `ode_abstol` keeps its own. This approximates the fit's tolerance: `population` is the one
-///   being run, not the fit's data, so the two agree only when their doses and DV share units.
-///   ferx-r keeps a newer bundle's record (ferx-r#857), so only a `FitResult` built or edited
-///   by hand reaches this case.
+///   being run, not the fit's data, so the two agree only when the same quantity sets both
+///   scales. A design without DV takes its scale from the smallest dose, where the fit's data
+///   usually took it from max|DV|, so in the same units it can come out looser. Today such a
+///   fit reaches this case from ferx-r as a bundle written by a newer ferx-core, whose record
+///   ferx-r drops whole; once ferx-r#857 keeps that record, only a `FitResult` built or edited
+///   by hand will.
 ///
 /// The one place a from-fit path applies the fit's settings;
 /// `tests/from_fit_paths_arm_the_fit_ode_settings.rs` checks that every such path calls it.
