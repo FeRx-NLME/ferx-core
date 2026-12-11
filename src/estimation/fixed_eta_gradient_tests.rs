@@ -3241,20 +3241,23 @@ fn fisher_information_is_exact_under_a_theta_free_magnitude() {
         }
     }
     let href = fd_packed_hessian(&model, &population, &theta, &sigma_values, &etas, 1e-4);
+    assert!(href.iter().all(|v| v.is_finite()), "reference Hessian is not finite");
+    assert!(info.iter().all(|v| v.is_finite()), "information is not finite");
     let scale = href.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     assert!(scale > 1.0, "reference Hessian is degenerate: max {scale:.3e}");
     // The θσ cross block must be live, or the `½ V_a V_b / V²` term is untested.
     let cross = (0..n_theta)
         .flat_map(|a| (n_theta..n).map(move |b| (a, b)))
-        .fold(0.0f64, |m, (a, b)| m.max(info[a * n + b].abs()));
+        .fold(0.0f64, |m, (a, b)| m.max(info[a * n + b].abs())); // nan-ok: `info` asserted finite above
     assert!(cross > 1e-3 * scale, "theta-sigma cross block is dead ({cross:.3e})");
     let mut worst = 0.0f64;
     for a in 0..n {
         assert!(info[a * n + a] > 1e-6 * scale, "coordinate {a} carries no information");
         for b in 0..n {
             let (got, want) = (info[a * n + b], href[a * n + b]);
-            assert!(got.is_finite() && want.is_finite(), "({a},{b}): {got} vs {want}");
-            worst = worst.max((got - want).abs() / want.abs().max(1e-3 * scale));
+            let err = (got - want).abs() / want.abs().max(1e-3 * scale);
+            assert!(err.is_finite(), "({a},{b}): {got} vs {want}");
+            worst = worst.max(err);
         }
     }
     eprintln!(
