@@ -512,15 +512,19 @@ fn a_cold_solve_worse_only_in_its_linearisation_gives_the_held_modes_back() {
         assert!(verified_stop_owes_a_restart(best, worse), "premise: {best} vs {worse}");
         let mut held_etas = held.etas.clone();
         held_etas[1][0] += 0.3;
-        let kept = keep_held_modes_cold_found(
+        let before = score(&cold);
+        let (kept, delta) = keep_held_modes_cold_found(
             &model,
             &pop,
             params,
-            &mut cold,
+            (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
             (&held_etas, &held.h_mats, &held.kappas),
             &options,
         );
         assert_eq!(kept, 1, "iov {iov}");
+        // The delta is what the population objective drops, to round-off.
+        let realised = score(&cold) - before;
+        assert!(delta < 0.0 && (delta - realised).abs() < 1e-9, "{delta} vs {realised}");
         assert_eq!(cold.h_mats[0], held.h_mats[0]);
         assert_eq!(cold.etas[1], held.etas[1], "iov {iov}: the better cold EBE stays");
         assert_eq!(cold.etas[2][0], held.etas[2][0] + 0.3, "iov {iov}: a short descent stays");
@@ -528,6 +532,48 @@ fn a_cold_solve_worse_only_in_its_linearisation_gives_the_held_modes_back() {
         cold.etas[2] = held.etas[2].clone();
         let after = score(&cold);
         assert!(!verified_stop_owes_a_restart(best, after), "iov {iov}: {best} vs {after}");
+    }
+}
+
+/// The collapse and rail probes' re-score of a stop (#3578): a subject the re-score found on
+/// the stop's mode, scored worse only through its `H`, gets the stop's EBE back and the
+/// re-score's objective drops by exactly that subject's term, back to the stop's. A re-score
+/// at other θ is not the stop's and is returned untouched.
+#[test]
+fn a_rescore_of_the_stop_is_settled_onto_its_modes() {
+    for iov in [false, true] {
+        let (model, pop) = cancel_fixture(iov);
+        let options = FitOptions::default();
+        let at = || evaluate_at_initial_params(&model, &pop, &model.default_params, &options);
+        let stop = at();
+        assert_eq!(stop.eta_hats.len(), pop.subjects.len(), "premise");
+        // The stop re-scored cold on the high side: subject 0's `H` ×4, its term with it.
+        let cold = || {
+            let mut c = at();
+            c.h_matrices[0] *= 4.0;
+            let p = &c.params;
+            c.ofv = 2.0
+                * pop_nll_opts(&model, &pop, p, &c.eta_hats, &c.h_matrices, &c.kappas, &options);
+            c
+        };
+        let gap = cold().ofv - stop.ofv;
+        assert!(gap > 1.0, "iov {iov} premise: {gap}");
+
+        let settled = settled_stop_rescore(&model, &pop, &options, &stop, cold());
+        assert!(
+            (settled.ofv - stop.ofv).abs() < 1e-9,
+            "iov {iov}: {} vs {}",
+            settled.ofv,
+            stop.ofv
+        );
+        assert_eq!(settled.h_matrices[0], stop.h_matrices[0]);
+
+        let mut moved = cold();
+        moved.params.theta[0] *= 1.01;
+        let (ofv, h) = (moved.ofv, moved.h_matrices[0].clone());
+        let untouched = settled_stop_rescore(&model, &pop, &options, &stop, moved);
+        assert_eq!(untouched.ofv.to_bits(), ofv.to_bits(), "iov {iov}");
+        assert_eq!(untouched.h_matrices[0], h);
     }
 }
 

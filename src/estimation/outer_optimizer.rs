@@ -3543,42 +3543,89 @@ fn cold_modes_solve(
 /// per-subject term is not [`subject_nll`]'s.
 fn keep_held_modes_cold_found(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
-    cold: &mut FinalInnerSolve, (etas, h_mats, kappas): EbeTriple<'_>, options: &FitOptions,
-) -> usize {
-    if options.agq_nodes().is_some() || etas.len() != population.subjects.len() {
-        return 0;
+    (cold_etas, cold_h_mats, cold_kappas): ColdTriple<'_>, (etas, h_mats, kappas): EbeTriple<'_>,
+    options: &FitOptions,
+) -> (usize, f64) {
+    let n = population.subjects.len();
+    if options.agq_nodes().is_some() || etas.len() != n || cold_etas.len() != n {
+        return (0, 0.0);
     }
-    let mut kept = 0;
+    let (mut kept, mut delta) = (0, 0.0);
     for (i, subject) in population.subjects.iter().enumerate() {
-        let (cold_kappa, held_kappa) = (
-            cold.kappas.get(i).map_or(&[][..], Vec::as_slice),
-            kappas.get(i).map_or(&[][..], Vec::as_slice),
-        );
+        let held_kappa = kappas.get(i).map_or(&[][..], Vec::as_slice);
+        let cold_kappa = cold_kappas.get(i).map_or(&[][..], Vec::as_slice);
         let term = |eta: &DVector<f64>, h: &DMatrix<f64>, kappa: &[DVector<f64>]| {
             2.0 * subject_nll(model, subject, params, eta, h, kappa, options.interaction)
         };
-        // `>` on a difference: a `NaN` side keeps the cold solve.
-        let cold_lost = term(&cold.etas[i], &cold.h_mats[i], cold_kappa)
-            - term(&etas[i], &h_mats[i], held_kappa)
-            > PLATEAU_OFV_THRESHOLD;
+        let gap = term(&cold_etas[i], &cold_h_mats[i], cold_kappa)
+            - term(&etas[i], &h_mats[i], held_kappa);
         let on_segment = |t: f64| {
-            let eta = &etas[i] + (&cold.etas[i] - &etas[i]) * t;
+            let eta = &etas[i] + (&cold_etas[i] - &etas[i]) * t;
             let kappa: Vec<DVector<f64>> =
                 held_kappa.iter().zip(cold_kappa).map(|(h, c)| h + (c - h) * t).collect();
             2.0 * individual_objective(model, subject, params, &eta, &kappa)
         };
-        // `<=` on a difference: a `NaN` side keeps the cold solve.
+        // `>` and `<=` on differences: a `NaN` side keeps the cold solve.
+        let cold_lost = gap > PLATEAU_OFV_THRESHOLD;
         let no_higher = on_segment(1.0) - on_segment(0.0) <= PLATEAU_OFV_THRESHOLD;
         if cold_lost && no_higher && one_basin(on_segment) {
-            cold.etas[i] = etas[i].clone();
-            cold.h_mats[i] = h_mats[i].clone();
-            if let Some(k) = cold.kappas.get_mut(i) {
+            cold_etas[i] = etas[i].clone();
+            cold_h_mats[i] = h_mats[i].clone();
+            if let Some(k) = cold_kappas.get_mut(i) {
                 *k = held_kappa.to_vec();
             }
             kept += 1;
+            delta -= gap;
         }
     }
-    kept
+    (kept, delta)
+}
+
+/// The cold side [`keep_held_modes_cold_found`] edits in place.
+type ColdTriple<'a> = (&'a mut [DVector<f64>], &'a mut [DMatrix<f64>], &'a mut [Vec<DVector<f64>>]);
+
+/// The collapse and rail probes' re-score of a stop (`floor_escape::complete_short_stop`), an
+/// evaluation-only run at the stop's own parameters, with each subject it found on the stop's
+/// reported mode but scored worse given that mode back ([`keep_held_modes_cold_found`], #3578),
+/// and its objective lowered by exactly what those subjects' terms drop. The re-score is cold,
+/// so on a kink it can land on the high side of a subject's FOCE term that the stop's own
+/// EBE sits on the low side of, and a probe that lands low reads a slope that is not there.
+/// A cold descent the probe budget stopped short stays cold: it is higher in the individual
+/// objective too, which is the budget difference #2839 (review, row 4) scores both sides at
+/// one budget for. A mixture's re-score is returned as it is: its per-subject term is not
+/// [`subject_nll`]'s.
+///
+/// On `clipped_decay` under `inner_kick = true` (macOS arm64) the re-score read −4836.111153
+/// at the stop, −4844.314733, against the probe's −4844.314030 with ETA_TH raised to 1/1000 of
+/// its start, and a leg was resumed that ended at the stop's OFV: 80 of the fit's 154 outer
+/// iterations.
+pub(crate) fn settled_stop_rescore(
+    model: &CompiledModel, population: &Population, options: &FitOptions, stop: &OuterResult,
+    mut at: OuterResult,
+) -> OuterResult {
+    if at.params.mixture.is_some() || at.params.theta != stop.params.theta {
+        return at;
+    }
+    let (kept, delta) = keep_held_modes_cold_found(
+        model,
+        population,
+        &at.params,
+        (&mut at.eta_hats, &mut at.h_matrices, &mut at.kappas),
+        (&stop.eta_hats, &stop.h_matrices, &stop.kappas),
+        options,
+    );
+    if kept > 0 {
+        if options.verbose {
+            eprintln!(
+                "Re-score of the stop: {kept} subject(s) on the stop's modes, scored worse \
+                 only through the linearisation; OFV {:.6} -> {:.6}.",
+                at.ofv,
+                at.ofv + delta
+            );
+        }
+        at.ofv += delta;
+    }
+    at
 }
 
 /// The interior points [`one_basin`] samples.
@@ -7974,11 +8021,11 @@ fn optimize_nlopt_attempt_probed(
                     .as_ref()
                     .filter(|inc| leg_certified && inc.xs == best_x)
                 {
-                    let kept = keep_held_modes_cold_found(
+                    let (kept, _) = keep_held_modes_cold_found(
                         model,
                         population,
                         &p,
-                        &mut cold,
+                        (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
                         (&inc.etas, &inc.h_mats, &inc.kappas),
                         options,
                     );
