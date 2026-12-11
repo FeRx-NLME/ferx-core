@@ -529,7 +529,7 @@ fn assert_mstep_arm_recovers_th_wt(name: &str, opts: FitOptions) {
 /// (`ADD_ERR * (1 + TVCL/100·WT)`), which is the case closest to in-scope — θ
 /// reaches the residual variance through a second channel the expected-information
 /// closed form does not carry — and which runs on the same data as the in-scope
-/// control. A θ-free magnitude (`weight = WT` alone) is in scope since #3064: it is
+/// control. A θ-free magnitude (`weight = WT` alone) is in scope since #3064: it
 /// reads no θ, so θ reaches the variance only through the prediction.
 ///
 /// It takes **three** edits, not one: the parser refuses `weight =` on a purely
