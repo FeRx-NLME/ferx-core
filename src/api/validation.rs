@@ -4164,16 +4164,18 @@ pub(crate) fn check_profiled_levels(
 }
 
 /// `W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE` (#2647): the estimates come from the FOCEI
-/// marginal (`focei` at one node, or `gn`/`gn_hybrid` with interaction) under
-/// `bloq_method = m3` and a residual variance that depends on the prediction. That
-/// marginal weights a censored row by its observed curvature, which turns negative once
-/// the prediction is above the LLOQ, so ω² is biased up and the OFV down. Additive error
-/// is exact there (FOCEI equals Laplace), and Laplace/AGQ use the exact curvature.
+/// `H̃` (`focei`, or `gn`/`gn_hybrid` with interaction) under `bloq_method = m3` and a
+/// residual variance that depends on the prediction. `H̃` weights a censored row by its
+/// observed curvature, which turns negative once the prediction is above the LLOQ, so ω²
+/// is biased up and the OFV down. `focei` with `n_agq > 1` warns too: its grid is anchored
+/// on the same `H̃` (`HessianAnchor::GaussNewton`), and its error there is unmeasured.
+/// Under additive error the censored curvature stays positive. Laplace and AGQ anchor on
+/// the exact Hessian.
 fn check_focei_m3_prediction_dependent_variance(
     model: &CompiledModel, options: &FitOptions,
 ) -> Option<Diagnostic> {
     let focei_marginal = |m: EstimationMethod| match m {
-        EstimationMethod::FoceI => FitOptions::agq_nodes_for(m, options.n_agq).is_none(),
+        EstimationMethod::FoceI => true,
         EstimationMethod::FoceGn | EstimationMethod::FoceGnHybrid => options.interaction,
         _ => false,
     };
@@ -4186,8 +4188,9 @@ fn check_focei_m3_prediction_dependent_variance(
             "bloq_method = m3 under the FOCEI objective with a residual variance that \
              depends on the prediction (proportional or combined error) biases omega \
              upward and the OFV downward: a censored row whose prediction is above the \
-             LLOQ subtracts curvature from the inner Hessian (#2647). Use method = laplace, \
-             or laplace with n_agq > 1, for M3 with this error model.",
+             LLOQ subtracts curvature from the inner Hessian (#2647). For M3 with this \
+             error model use adaptive quadrature (method = laplace with n_agq > 1); plain \
+             method = laplace fixes the OFV but can underestimate omega on sparse designs.",
         )
         .with_block("fit_options")
     })

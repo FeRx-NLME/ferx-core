@@ -412,15 +412,52 @@ fn focei_m3_warns_under_proportional_and_combined_error() {
     let hit = diags.iter().find(|d| d.code == FOCEI_M3).expect("focei + m3 + proportional");
     // A warning: `ferx check` stays valid and `fit()` still runs.
     assert_eq!(hit.severity, crate::diagnostics::Severity::Warning);
-    assert!(hit.message.contains("method = laplace"), "{}", hit.message);
+    assert!(hit.message.contains("n_agq > 1"), "{}", hit.message);
 
     model.error_spec = crate::types::ErrorSpec::Single(crate::types::ErrorModel::Combined);
     assert!(warns_focei_m3(&model, &options), "combined error depends on the prediction");
+
+    // FOCEI-anchored quadrature scales its grid by the same shrunken H̃.
+    let (model, mut options) = focei_m3_case();
+    options.n_agq = 5;
+    assert!(warns_focei_m3(&model, &options), "focei with n_agq > 1 must warn");
+
+    // An evaluation-only IMP stage does not produce the estimates: FOCEI still does.
+    let (model, mut options) = focei_m3_case();
+    options.methods = vec![EstimationMethod::FoceI, EstimationMethod::Imp];
+    options.imp_eval_only = true;
+    assert!(warns_focei_m3(&model, &options), "[focei, imp] + imp_eval_only must warn");
+    options.imp_eval_only = false;
+    assert!(!warns_focei_m3(&model, &options), "an estimating imp stage must not warn");
+}
+
+/// An additive error form whose magnitude reads `IPRED` (#3121) still has a variance that
+/// depends on the prediction: the model-level predicate, not the error form's, must gate.
+#[test]
+fn focei_m3_warns_for_an_additive_magnitude_that_reads_ipred() {
+    let src = |magnitude: &str| {
+        format!(
+            "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+             theta TVKA(1.2, 0.05, 20.0)\n  theta TH_B(0.4, 0.01, 5.0)\n  omega ETA_CL ~ 0.09\n  \
+             sigma ADD_ERR ~ 0.05 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  \
+             V = TVV\n  KA = TVKA\n[structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n\
+             [error_model]\n  DV ~ additive({magnitude})\n"
+        )
+    };
+    let options = focei_m3_case().1;
+    let reads =
+        crate::parser::model_parser::parse_model_string(&src("ADD_ERR * exp(-TH_B * IPRED)"))
+            .expect("parse IPRED magnitude");
+    assert!(!reads.error_spec.has_f_dependent_variance(), "the error form itself is additive");
+    assert!(warns_focei_m3(&reads, &options), "an IPRED-reading magnitude must warn");
+    let plain = crate::parser::model_parser::parse_model_string(&src("ADD_ERR * TH_B"))
+        .expect("parse theta magnitude");
+    assert!(!warns_focei_m3(&plain, &options), "a theta-only magnitude must not warn");
 }
 
 #[test]
 fn focei_m3_warning_is_silent_when_one_condition_fails() {
-    // Additive error: FOCEI's censored curvature is the exact one (FOCEI equals Laplace).
+    // Additive error: the censored curvature stays positive.
     let (mut model, options) = focei_m3_case();
     model.error_spec = crate::types::ErrorSpec::Single(crate::types::ErrorModel::Additive);
     assert!(!warns_focei_m3(&model, &options), "additive error must not warn");
@@ -430,14 +467,12 @@ fn focei_m3_warning_is_silent_when_one_condition_fails() {
     options.bloq_method = Some(BloqMethod::Drop);
     assert!(!warns_focei_m3(&model, &options), "bloq_method = drop must not warn");
 
-    // The recommended methods: Laplace, AGQ, and FOCEI-anchored quadrature.
+    // The recommended methods: Laplace and AGQ, anchored on the exact Hessian.
     let (model, mut options) = focei_m3_case();
     options.methods = vec![EstimationMethod::Laplace];
     assert!(!warns_focei_m3(&model, &options), "laplace must not warn");
     options.n_agq = 5;
     assert!(!warns_focei_m3(&model, &options), "AGQ must not warn");
-    options.methods = vec![EstimationMethod::FoceI];
-    assert!(!warns_focei_m3(&model, &options), "focei with n_agq > 1 must not warn");
 
     // A later Laplace stage produces the estimates.
     let (model, mut options) = focei_m3_case();
@@ -467,8 +502,12 @@ fn focei_m3_warning_follows_the_gn_interaction_flag() {
 #[test]
 fn focei_m3_warning_reaches_the_fit_result() {
     let m3 = run(BloqMethod::M3, None);
-    let hits: Vec<_> = m3.warnings.iter().filter(|w| w.contains("(#2647)")).collect();
+    let hits: Vec<_> = m3.warnings.iter().filter(|w| w.contains("inner Hessian (#2647)")).collect();
     assert_eq!(hits.len(), 1, "{:?}", m3.warnings);
     let drop = run(BloqMethod::Drop, None);
-    assert!(!drop.warnings.iter().any(|w| w.contains("(#2647)")), "{:?}", drop.warnings);
+    assert!(
+        !drop.warnings.iter().any(|w| w.contains("inner Hessian (#2647)")),
+        "{:?}",
+        drop.warnings
+    );
 }

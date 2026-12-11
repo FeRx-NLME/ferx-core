@@ -51,7 +51,7 @@
 //! | `E_SAEM_NO_RANDOM_EFFECTS`| `method = saem` anywhere in a chain on a model with `n_eta = 0` |
 //! | `E_METHOD_NO_RANDOM_EFFECTS` | `method = imp` / `impmap` / `bayes` anywhere in a chain on a model with `n_eta = 0` |
 //! | `W_GN_NO_RANDOM_EFFECTS`  | `method = gn` as the last estimating stage on a model with `n_eta = 0` (start-sensitive; prefer `gn_hybrid`) |
-//! | `W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE` | `bloq_method = m3` with the estimates from the FOCEI marginal (`focei` at one node, or `gn`/`gn_hybrid` with interaction) and a residual variance that depends on the prediction; ω² is biased up and the OFV down, use `laplace` or AGQ (#2647) |
+//! | `W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE` | `bloq_method = m3` with the estimates from the FOCEI marginal (`focei`, or `gn`/`gn_hybrid` with interaction) and a residual variance that depends on the prediction; ω² is biased up and the OFV down, use AGQ (#2647) |
 //! | `E_OPTIMIZER_IOV`         | `optimizer = trust_region` used with an IOV model |
 //! | `E_OPTIMIZER_AGQ`         | `optimizer = trust_region` used with a quadrature stage (`laplace`, or `focei` with `n_agq > 1`) |
 //! | `E_SIGMA_ORDER_MISMATCH`  | a single-endpoint `[error_model]` names its sigmas in an order other than the `[parameters]` declaration order |

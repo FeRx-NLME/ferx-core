@@ -504,7 +504,7 @@ FOCEI is more accurate when the residual variance depends on the predicted value
 
 ### FOCEI with M3 under a prediction-dependent variance {#focei-m3-prediction-dependent-variance}
 
-**Do not combine `method = focei` with `bloq_method = m3` when the residual variance depends on the prediction**: proportional, combined, or any error model whose variance changes with $f$. Use `method = laplace`, or AGQ (`method = laplace` with `n_agq > 1`), instead. NONMEM runs M3 only under `LAPLACIAN`. With additive error the combination is unaffected: FOCEI then coincides with Laplace. `ferx check` and `fit()` report this combination as `W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE`, also when the estimates come from `gn` or `gn_hybrid` with interaction. The estimator fix is open in [#2647](https://github.com/FeRx-NLME/ferx-core/issues/2647).
+**Do not combine `method = focei` with `bloq_method = m3` when the residual variance depends on the prediction**: proportional, combined, or any error model whose variance changes with $f$. Use AGQ (`method = laplace` with `n_agq > 1`) instead. Plain `method = laplace`, which is how NONMEM runs M3, removes the OFV error but underestimated ω² on the design below. With additive error the censored curvature stays positive and this bias does not arise; on that design, whose prediction is linear in η, FOCEI coincided with Laplace. `ferx check` and `fit()` report this combination as `W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE`. It also fires for `gn` or `gn_hybrid` with interaction, and for `focei` with `n_agq > 1`, whose quadrature grid is scaled by the same inner Hessian. The estimator fix is open in [#2647](https://github.com/FeRx-NLME/ferx-core/issues/2647).
 
 FOCEI weights each quantified row in the inner Hessian by its expected curvature, and each censored row by its observed curvature $-\partial^2 \log\Phi(z)/\partial f^2$, with $z = (\mathrm{LLOQ} - f)/\sqrt{R(f)}$. When $R$ grows with $f$, that curvature turns negative once the prediction is above the LLOQ. At a proportional CV of 0.3 and LLOQ 3.5 it is 0.422 at $f = 3$, −0.013 at $f = 4$ and −0.11 at $f = 5$ and 6. A negative weight shrinks the inner Hessian, so the FOCEI Gaussian is too wide: ω² is biased up and the OFV down.
 
@@ -520,6 +520,8 @@ Measured in ferx (#2647): $y = \theta + \eta + \varepsilon$, θ = 5, ω² = 1, 1
 | additive SD 1.5, LLOQ 5 (50 % censored) | `focei` | −1.7 % | +0.4 |
 
 The uncensored control isolates the censoring: it removes the ω² bias and the OFV deficit. Flooring the censored curvature at zero removes little of the bias, because most of it comes from mixing observed curvature on censored rows with expected curvature on quantified ones. On this small design `laplace` itself underestimates ω²; AGQ with `n_agq = 11` agreed with `n_agq = 21` to within 0.005 OFV and 0.02 % in ω².
+
+Not yet measured: `iiv_on_ruv` with additive error (its censored cross terms mix observed and expected curvature the same way), and `focei` with `n_agq > 1`. SAEM's estimates are not affected, but the OFV it reports is the FOCEI-M3 marginal and carries the same deficit; the warning does not cover SAEM. Under multiple endpoints the warning fires when any endpoint's variance depends on the prediction.
 
 ## Optimizer Options
 

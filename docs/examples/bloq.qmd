@@ -79,8 +79,9 @@ on the prediction ([#2647](https://github.com/FeRx-NLME/ferx-core/issues/2647)).
 simulated design with 22 % of rows censored at a proportional CV of 0.3, ω² came out
 8.6 % high and the OFV 15.3 low against AGQ. Here only 10 of 110 observations (9 %) are
 censored, and the estimates below still match NONMEM's LAPLACE M3 to ~4 significant
-figures. For M3 with proportional or combined error, prefer `method = laplace` (what
-NONMEM uses for M3) or AGQ (`n_agq > 1`). Additive error under `focei` is unaffected.
+figures. For M3 with proportional or combined error, prefer AGQ (`method = laplace`
+with `n_agq > 1`); plain `laplace` (what NONMEM uses for M3) fixes the OFV but can
+underestimate ω² on sparse designs. Additive error is not affected by this bias.
 The fit reports this as `W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE`. See
 [FOCEI with M3](../estimation/foce.qmd#focei-m3-prediction-dependent-variance).
 :::
@@ -139,8 +140,8 @@ diagnostics always describe the likelihood that was actually fitted (#1499).
   with INTER). Both have exact analytic gradients. On warfarin BLOQ the two land at
   meaningfully different `TVKA` (FOCE ≈ 0.71, FOCEI ≈ 0.81), exactly as the
   corresponding NONMEM runs do — pick the method to match your reference fit.
-  Under proportional or combined error, prefer `laplace` or AGQ over `focei`
-  (see the warning above).
+  Under proportional or combined error, prefer AGQ over `focei` (see the warning
+  above).
   (Earlier versions silently promoted censored subjects to FOCEI under
   `method = foce`.)
 - **Gauss-Newton caveat.** With `method = gn` or `gn_hybrid`, the BHHH

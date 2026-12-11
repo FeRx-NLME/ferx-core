@@ -3362,7 +3362,8 @@ fn fit_inner(
         warnings.push(
             "M3 censoring under FOCE uses non-interaction (Sheiner–Beal) semantics; \
              FOCE-M3 and FOCEI-M3 are different optima (as in NONMEM METHOD=1 LAPLACE \
-             with vs without INTER). Set method=focei for interaction semantics."
+             with vs without INTER). Set method=focei for interaction semantics, or method=laplace \
+             under proportional or combined error (#2647)."
                 .to_string(),
         );
     }
