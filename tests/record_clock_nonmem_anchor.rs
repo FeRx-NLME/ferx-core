@@ -57,6 +57,14 @@
 //!   NONMEM reads those rows as `MDV=1` records. Both twins match the `.tab` exactly (macOS
 //!   arm64). With those rows not records, a closed form is up to 2.03 off. NONMEM 7.5.1,
 //!   `.tab` at 17 significant figures.
+//! * `addl_trough` (#2369, folded in from PR #3453): an observation listed before an explicit
+//!   dose at an `ADDL`-implied dose's time sees the implied dose and not the explicit one. The
+//!   `addl_tie` model, nine cases (see the `.ctl`): that layout, its mirror, observations on
+//!   both sides of the explicit dose, the layout in a period whose `TIME` restarts, X changing
+//!   at the tie, the layout at `II = 6` (a tie below `TIME 8`, where two events one ULP apart
+//!   merge in the `[odes]` walks), and an `EVID=2` row at the tie in three orders. On `main`
+//!   ferx gave the observation both doses: 10.0 off at `TIME 12`. NONMEM 7.6.0, `.tab` at 17
+//!   significant figures.
 //!
 //! Tier 2: one `predict()` per anchor.
 
@@ -194,6 +202,13 @@ fn an_addl_implied_dose_runs_under_the_record_that_ends_its_interval_matches_non
     worst_pred_error("addl_tie", "addl_tie_ode", "addl_tie", pk_only);
 }
 
+#[test]
+fn an_implied_dose_at_a_trough_before_an_explicit_dose_matches_nonmem() {
+    // #2369: the observation listed before the explicit dose sees the implied dose only.
+    worst_pred_error("addl_trough", "addl_trough", "addl_trough", &[]);
+    worst_pred_error("addl_trough", "addl_trough_ode", "addl_trough", &[]);
+}
+
 #[cfg(feature = "survival")]
 #[test]
 fn an_endpoint_or_missing_dv_row_governs_an_addl_implied_dose_matches_nonmem() {
@@ -270,6 +285,11 @@ const PRED_TOL_17: f64 = 1e-12;
 // moves a PRED by 1.67 (ID 1 at `TIME 14`), and no affected row by less than 8.9e-2.
 const PRED_TOL_ROUTE_FORCING: f64 = 1e-8;
 
+/// `addl_trough` (#2369): the reader moves the explicit dose listed after a trough up
+/// `RESET_TIE_GAP` (1e-10), so `PRED` after it is off by the decay over 1e-10. Measured worst
+/// 7.7e-11 on both twins (macOS arm64, 29 observations); bound 2e-10.
+const PRED_TOL_TIE_GAP: f64 = 2e-10;
+
 /// The bound for `twin` against `anchor`'s `.tab`. It is set by how many significant figures
 /// the `.tab` prints, except for a twin whose own integration error is larger than that.
 fn pred_tol(anchor: &str, twin: &str) -> f64 {
@@ -280,6 +300,7 @@ fn pred_tol(anchor: &str, twin: &str) -> f64 {
         "evid2_clock" | "tied_evid2" | "tied_evid2_advan1" => PRED_TOL,
         "addl_tie" | "addl_f" | "addl_lag" | "addl_ftime" | "addl_lagt" | "addl_dx" | "addl_dt"
         | "addl_endpoint" => PRED_TOL_17,
+        "addl_trough" => PRED_TOL_TIE_GAP,
         other => panic!("{other}: no PRED bound; name its `.tab` precision in `pred_tol`"),
     }
 }
