@@ -1330,6 +1330,63 @@ fn ode_clock_switch_matches_closed_form_and_reconverged_fd() {
     }
 }
 
+/// A trajectory that crosses a moving switch and turns back within one step (#3558):
+/// `x = sin t` against a `C` just below its peak, or just above it. With
+/// `Y = ∫ max(sin t − C, 0) dt`, `dY/deta = −2·C·acos C` once past the window.
+///
+/// Both end points of such a step lie on one side. Without the search inside it, or with a
+/// search of one point, or of only the steps whose own ends come near `C`, `dY/deta` is off by
+/// 4e-2 for some of the windows and not others: an H that jumps with `C`.
+#[test]
+fn ode_grazed_switch_matches_closed_form_and_reconverged_fd() {
+    let src = r#"
+[parameters]
+  theta TC(0.97, 0.1, 5.0)
+  omega ETA_C ~ 0.1
+  sigma ADD ~ 0.2 (sd)
+[individual_parameters]
+  C = TC * exp(ETA_C)
+[structural_model]
+  ode(obs_cmt=a, states=[a, x, v])
+[odes]
+  init(v) = 1.0
+  d/dt(x) = v
+  d/dt(v) = -x
+  d/dt(a) = if (x > C) x - C else 0.0
+[error_model]
+  DV ~ additive(ADD)
+[fit_options]
+  ode_method = rk45
+"#;
+    let model = with_tol(parse_model_string(src).unwrap(), 1e-6, 1e-8);
+    let s = subject(&model, Vec::new(), &[0.0, 3.0], &[0.0]);
+    let params = &model.default_params;
+    let mut worst = (0.0_f64, 0.0);
+    for i in 0..=50 {
+        // From 3e-2 down to 1e-4 either side of the peak.
+        let d = 0.03 * (1.0_f64 / 300.0).powf(f64::from(i) / 50.0);
+        for c in [1.0 - d, 1.0 + d] {
+            let want = if c < 1.0 { -2.0 * c * c.acos() } else { 0.0 };
+            let jac = exact_eta_jacobian(&model, &s, &[c], &params.sigma.values, &[0.0])
+                .expect("analytic Jacobian");
+            let gap = (jac[(1, 0)] - want).abs();
+            assert!(gap.is_finite(), "C = {c}");
+            if gap > worst.0 {
+                worst = (gap, c);
+            }
+        }
+    }
+    eprintln!("grazed switch: worst dY/deta gap {:.3e} at C = {}", worst.0, worst.1);
+    // Worst realised 3.4e-5 (macOS arm64), where the solver's own error moves the window.
+    assert!(worst.0 < 3e-4, "dY/deta off by {:.3e} at C = {}", worst.0, worst.1);
+
+    let oracle = with_tol(parse_model_string(src).unwrap(), 1e-12, 1e-14);
+    let (gap, _) = fd_oracle_at(&model, &oracle, &s, params, true);
+    eprintln!("grazed switch: worst relative FOCEI gradient gap {gap:.3e}");
+    // Realised 2.7e-6 (macOS arm64).
+    assert!(gap < 3e-5, "worst relative gap {gap:.3e}");
+}
+
 /// As above with arms that also meet in slope and curvature: the `if` is `C²` across a switch
 /// every η moves.
 ///
