@@ -733,9 +733,11 @@ struct ScoringSettingsWire {
     inner_twin_seed: bool,
     /// The token (`auto` / `true` / `false`); a bundle written before #3219 holds a bool
     /// (`true` → `Always`, `false` → `Never`), and one written before #3159 no key, read
-    /// `Never`: such a fit never kicked, so its re-score must not kick.
+    /// `Never`: such a fit never kicked, so its re-score must not kick. Held raw so that an
+    /// unknown token is a `Corrupt` naming the key (`inner_kick_from_record`), not a
+    /// whole-file parse error.
     #[serde(default)]
-    inner_kick: crate::types::InnerKick,
+    inner_kick: Option<serde_json::Value>,
     mu_referencing: bool,
     n_agq: usize,
     inner_optimizer: String,
@@ -836,6 +838,16 @@ fn enum_from_token<T: serde::de::DeserializeOwned>(
         .map_err(|_| FitrxError::Corrupt(format!("unknown {block}.{field} {token:?}")))
 }
 
+/// The recorded `inner_kick`: no key is `Never` (see `ScoringSettingsWire::inner_kick`); an
+/// unknown token or a non-token value is `Corrupt`, as `enum_from_token` makes it.
+fn inner_kick_from_record(
+    block: &str, recorded: Option<serde_json::Value>,
+) -> Result<crate::types::InnerKick, FitrxError> {
+    let Some(v) = recorded else { return Ok(crate::types::InnerKick::Never) };
+    serde_json::from_value(v.clone())
+        .map_err(|_| FitrxError::Corrupt(format!("unknown {block}.inner_kick {v}")))
+}
+
 /// `sir.settings.df` for the multivariate-normal proposal: the `[fit_options] sir_df`
 /// token for `df = ∞` (#1819). `"mvn"` is also read, as the parser reads it.
 const SIR_DF_NORMAL: &str = "normal";
@@ -868,7 +880,7 @@ impl From<&crate::ScoringSettings> for ScoringSettingsWire {
             inner_restarts: s.inner_restarts,
             inner_screen: s.inner_screen,
             inner_twin_seed: s.inner_twin_seed,
-            inner_kick: s.inner_kick,
+            inner_kick: Some(serde_json::Value::String(enum_token(&s.inner_kick))),
             mu_referencing: s.mu_referencing,
             n_agq: s.n_agq,
             inner_optimizer: enum_token(&s.inner_optimizer),
@@ -933,7 +945,7 @@ impl ScoringSettingsWire {
             inner_restarts: self.inner_restarts,
             inner_screen: self.inner_screen,
             inner_twin_seed: self.inner_twin_seed,
-            inner_kick: self.inner_kick,
+            inner_kick: inner_kick_from_record(block, self.inner_kick)?,
             mu_referencing: self.mu_referencing,
             n_agq: self.n_agq,
             inner_optimizer: enum_from_token(block, "inner_optimizer", self.inner_optimizer)?,
@@ -7567,6 +7579,8 @@ mod tests {
             ("n_agq", serde_json::json!(0), serde_json::json!(1)),
             ("ode_stiff_abort_after", serde_json::json!(0), serde_json::json!(1)),
             ("inner_optimizer", serde_json::json!("Lbfgs"), serde_json::json!("lbfgs")),
+            ("inner_kick", serde_json::json!("maybe"), serde_json::json!("auto")),
+            ("inner_kick", serde_json::json!(2), serde_json::json!(false)),
             ("gradient_method", serde_json::json!("bogus"), serde_json::json!("fd")),
             ("gradient_method", serde_json::json!("ad"), serde_json::json!("auto")),
             ("nn_l2_lambda", serde_json::json!(-1.0), serde_json::json!(0.0)),
