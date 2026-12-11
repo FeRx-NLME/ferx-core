@@ -604,7 +604,7 @@ A missing Ω~IOV~ on `simulate()` reuses an existing code, since the cause is th
 | `W_VPC_KMMC_TIME_VARYING_COVARIATE` | warning | In `vpc_kmmc()`, the covariate changes over time within some subjects. The curve uses each subject's first value, not its value at the risk time. The message gives the count ([#1886](https://github.com/FeRx-NLME/ferx-core/issues/1886)). See [The curve](../estimation/tte.qmd#km-vpc-kmmc-curve). |
 | `W_VPC_EMPTY_STRATUM` | warning | A stratum of `vpc_tte()`, `vpc_rtte()` (its mean cumulative function) or `vpc_kmmc()` has no band point at any grid time, so its panel has nothing to compare against. The message names the stratum and the first reason that applies: fewer subjects than `min_at_risk` (`vpc_kmmc()`), every grid time past the last time of every replicate curve (with the latest), or too few replicate curves defined at any grid time (with the most, and the number a band point needs) ([#2947](https://github.com/FeRx-NLME/ferx-core/issues/2947)). See [The curve and the band](../estimation/tte.qmd#the-curve-and-the-band). |
 
-#### Time-to-event npde {#codes-npde-tte}
+#### NPDE {#codes-npde-tte}
 
 | Code | Severity | Meaning |
 |------|----------|---------|

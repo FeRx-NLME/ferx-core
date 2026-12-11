@@ -458,7 +458,8 @@ pub fn compute_npde_npd_diag(
             let Decorrelated { npde, pwres } =
                 npde_scores(&subject.observations, &subject.cens, &sims, bloq);
             let epred = epred(&sims);
-            let voided = voided_reason(n_obs, &subject.cens, nsim, bloq);
+            // The replicate count `npde_scores` blanked by, so the census cannot drift from it.
+            let voided = voided_reason(n_obs, &subject.cens, sims.ncols(), bloq);
             (SubjectNpde { npd, npde, epred, pwres }, flip_flop, (n_obs, voided))
         })
     });
