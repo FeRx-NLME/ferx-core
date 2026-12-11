@@ -428,7 +428,9 @@ pub(crate) fn install_on_pool_sized<R: Send>(n_threads: usize, f: impl FnOnce() 
     }
     // A thread with a fit's ODE settings armed (a run from a fit, #3565) fans out on a pool
     // whose workers carry them: the shared pool's workers carry none, and would integrate at
-    // the model's own options. Inline, on this armed thread, if that pool cannot be built.
+    // the model's own options. If that pool cannot be built, `f` runs on this thread, but its
+    // parallel loops then reach the ambient pool, whose workers integrate at the model's own
+    // options: the same fallback as `install_on_ferx_pool_sized`, only on a failed pool build.
     if let Some(ov) = crate::ode::solver::current_ode_override() {
         return match shared_fit_scope_pool(FitScope::from(ov), n_threads) {
             Ok(pool) => pool.install(f),
