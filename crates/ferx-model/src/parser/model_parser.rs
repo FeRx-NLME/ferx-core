@@ -13556,11 +13556,8 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         })
     };
     let parse_bool = |name: &str| -> Result<bool, String> {
-        match value.to_lowercase().as_str() {
-            "true" | "t" | "yes" | "1" | "on" => Ok(true),
-            "false" | "f" | "no" | "0" | "off" => Ok(false),
-            _ => Err(format!("fit option `{name}`: expected true/false, got `{value}`")),
-        }
+        bool_token(value)
+            .ok_or_else(|| format!("fit option `{name}`: expected true/false, got `{value}`"))
     };
     let parse_u64_opt = |name: &str| -> Result<Option<u64>, String> {
         if value.is_empty()
@@ -13628,7 +13625,11 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         "inner_maxiter" => opts.inner_maxiter = parse_usize("inner_maxiter")?,
         "inner_tol" => opts.inner_tol = parse_f64("inner_tol")?,
         "inner_restarts" => opts.inner_restarts = parse_usize("inner_restarts")?,
-        "inner_kick" => opts.inner_kick = parse_bool("inner_kick")?,
+        "inner_kick" => {
+            opts.inner_kick = InnerKick::from_token(value).ok_or_else(|| {
+                format!("fit option `inner_kick`: expected auto, true or false, got `{value}`")
+            })?
+        }
         "inner_screen" => opts.inner_screen = parse_usize("inner_screen")?,
         "inner_twin_seed" => opts.inner_twin_seed = parse_bool("inner_twin_seed")?,
         // Validated like its covariance-step sibling `fd_hessian_step`, not like

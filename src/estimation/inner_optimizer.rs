@@ -1096,10 +1096,15 @@ pub(crate) struct InnerSolvePolicy {
     pub(crate) skip_refused: bool,
     /// Restart from a small kick of each informative coordinate of the returned EBE and keep a
     /// lower mode ([`kink::kick_restarts`], #3159), where a second mode a barrier away is
-    /// otherwise reported as the subject's EBE. `[fit_options] inner_kick`, in every solve: kicked
-    /// in the final pass only, a fit's #833 recovery scores the warm, unkicked EBEs lower on OFV
-    /// and reports them (#3159 review). `false`, the `Default`.
-    pub(crate) kick: bool,
+    /// otherwise reported as the subject's EBE. `[fit_options] inner_kick`, in every stage
+    /// solve, gated by [`kink::kicks_allowed`]: kicked in the final pass only, a fit's #833
+    /// recovery scores the warm, unkicked EBEs lower on OFV and reports them (#3159 review).
+    /// `Never`, the `Default`.
+    pub(crate) kick: InnerKick,
+    /// A re-score at fixed parameters warm from a fit's final EBEs (the OFV settlement check,
+    /// #2994): `auto` does not kick there ([`kink::kicks_allowed`], #3219). `false`, the
+    /// `Default`.
+    pub(crate) settling: bool,
 }
 
 impl InnerSolvePolicy {
@@ -1122,6 +1127,7 @@ impl InnerSolvePolicy {
             unseeded_iov_warm: false,
             skip_refused: skips_refused_subjects(options),
             kick: options.inner_kick,
+            settling: false,
         }
     }
 
@@ -2455,6 +2461,8 @@ pub(crate) struct InnerRecording {
     /// Every terminal η-Jacobian [`ebe_h_matrix`] recorded afresh on the analytic route (no
     /// held or captured rows to reuse): its subject.
     pub(crate) fresh_jacobians: Vec<String>,
+    /// Every solve that ran [`kink::kick_restarts`], IOV or not: its subject (#3219).
+    pub(crate) kicked: Vec<String>,
     n_passes: usize,
     current_pass: Option<usize>,
 }
@@ -2722,6 +2730,7 @@ fn find_ebe_routed(
             policy.init_is_warm && !refused,
             if policy.unseeded_iov_warm { InnerHessianSeed::None } else { policy.seed },
             policy.kick,
+            policy.settling,
         );
         #[cfg(test)]
         with_recording(|r| {
@@ -3435,10 +3444,10 @@ fn find_ebe_solve(
             stop_precond,
             &stall_at,
             short_line_search,
-            &|| !kink::kink_suspected(model, policy.kick) && fd_taken.get() == 0,
+            &|| !kink::kink_suspected(model, kink::everywhere(policy.kick)) && fd_taken.get() == 0,
             // Not on every model (#3159 land): on by default it fired 390 times in a smooth
             // transit fit, and the EBEs it moved broke BOBYQA's convergence.
-            kink::kink_escape_allowed(model, use_analytic, policy.kick),
+            kink::kink_escape_allowed(model, use_analytic, kink::everywhere(policy.kick)),
         )
     };
 
@@ -3730,7 +3739,9 @@ fn find_ebe_solve(
     // Kick restarts around the incumbent (#3159): a second mode a barrier away. Each probe is
     // capped and cheap; the walk's end point is re-descended to the search's own tolerance
     // before it is compared and adopted (`kink::kick_restarts`'s `finish`, #3159 review).
-    if policy.kick {
+    if kink::kicks_allowed(model, use_analytic, policy.kick, policy.settling) {
+        #[cfg(test)]
+        with_recording(|r| r.kicked.push(subject.id.clone()));
         let sds: Vec<f64> =
             omega_prior_diag(&params.omega, n_eta).iter().map(|p| p.var.max(0.0).sqrt()).collect();
         let probe = |cand: &mut Vec<f64>| {
@@ -4097,6 +4108,7 @@ fn find_ebe_iov(
         init_is_mode,
         false,
         InnerHessianSeed::GaussNewton,
+        InnerKick::Never,
         false,
     )
 }
@@ -4107,7 +4119,8 @@ fn find_ebe_iov(
 fn find_ebe_iov_seeded(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, max_iter: usize, tol: f64,
     eta_init: Option<&[f64]>, mu_k: Option<&[f64]>, restarts: usize, ebe_variance: EbeVariance,
-    init_is_mode: bool, init_is_warm: bool, seed: InnerHessianSeed, kick: bool,
+    init_is_mode: bool, init_is_warm: bool, seed: InnerHessianSeed, kick: InnerKick,
+    settling: bool,
 ) -> EbeResult {
     let n_eta = model.n_eta;
     let n_kappa = model.n_kappa;
@@ -4598,8 +4611,8 @@ fn find_ebe_iov_seeded(
         None,
         &stall_at,
         false,
-        &|| !kink::kink_suspected(model, kick) && fd_taken.get() == 0,
-        kink::kink_escape_allowed(model, analytic_iov_inner, kick),
+        &|| !kink::kink_suspected(model, kink::everywhere(kick)) && fd_taken.get() == 0,
+        kink::kink_escape_allowed(model, analytic_iov_inner, kink::everywhere(kick)),
     );
     // On BFGS failure, recover exactly as the non-IOV `find_ebe` does (cold seed = prior
     // mode `bsv_psi = μ`, κ = 0): keep the lower-objective of {BFGS partial, NM restart}
@@ -4764,7 +4777,9 @@ fn find_ebe_iov_seeded(
     // Kick restarts around the incumbent (#3159), on the flat `[ψ, κ_1, …, κ_K]`. Each probe is
     // capped and cheap; the walk's end point is re-descended to the search's own tolerance
     // before it is compared and adopted (`kink::kick_restarts`'s `finish`, #3159 review).
-    if kick {
+    if kink::kicks_allowed(model, analytic_iov_inner, kick, settling) {
+        #[cfg(test)]
+        with_recording(|r| r.kicked.push(subject.id.clone()));
         let nll = obj(&x);
         let sds: Vec<f64> = iov_prior_diag(n_eta, n_kappa, k_occasions, nested, params)
             .iter()

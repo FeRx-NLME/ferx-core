@@ -3735,6 +3735,37 @@ fn test_apply_fit_option_known_applies() {
     assert!(apply_fit_option(&mut opts, "saem_px", "maybe").is_err());
 }
 
+/// #3219 T1b: `inner_kick` is `auto` by default and reads `auto` and every spelling of a bool
+/// `parse_bool` reads, in any case, so a file that wrote `inner_kick = on` before #3219 keeps
+/// its meaning. A bad token's error names the option, the value and all three values, not
+/// today's "expected true/false". Mutations: drop any alias or the `auto` arm (its row fails);
+/// map `false` to `Auto` (the `false` rows fail); the old message (the `auto` check fails).
+#[test]
+fn inner_kick_reads_auto_and_every_bool_spelling() {
+    use ferx_model::types::InnerKick::{Always, Auto, Never};
+    assert_eq!(FitOptions::default().inner_kick, Auto);
+    for (tokens, want) in [
+        (&["auto", "AUTO", "Auto"][..], Auto),
+        (&["true", "t", "yes", "1", "on", "TRUE", "On"][..], Always),
+        (&["false", "f", "no", "0", "off", "FALSE", "Off"][..], Never),
+    ] {
+        for &tok in tokens {
+            let mut opts = FitOptions {
+                inner_kick: if want == Auto { Never } else { Auto },
+                ..FitOptions::default()
+            };
+            assert_eq!(apply_fit_option(&mut opts, "inner_kick", tok), Ok(true), "{tok}");
+            assert_eq!(opts.inner_kick, want, "{tok}");
+        }
+    }
+    for bad in ["maybe", "2", ""] {
+        let err = apply_fit_option(&mut FitOptions::default(), "inner_kick", bad).unwrap_err();
+        for part in ["`inner_kick`", &format!("`{bad}`"), "auto", "true", "false"] {
+            assert!(err.contains(part), "{bad:?}: {err} lacks {part}");
+        }
+    }
+}
+
 /// `saem_step_exponent` accepts (0.5, 1] and rejects the rest by name (#3433).
 #[test]
 fn test_apply_fit_option_saem_step_exponent() {

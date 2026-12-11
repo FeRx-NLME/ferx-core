@@ -1483,7 +1483,9 @@ fn off_default_scoring() -> ScoringSettings {
         inner_restarts: 4,
         inner_screen: 7,
         inner_twin_seed: false,
-        inner_kick: true, // off-default (default is false)
+        // Off-default (`auto`), and the value every pre-#3219 record without `inner_kick = true`
+        // reads: a default caller (`auto`) takes it, so an old fit is re-scored unkicked.
+        inner_kick: crate::types::InnerKick::Never,
         mu_referencing: false,
         n_agq: 5,
         inner_optimizer: InnerOptimizer::Lbfgs,
@@ -1523,7 +1525,7 @@ fn scoring_record_fills_each_field_the_caller_left_default() {
         inner_restarts: 5,
         inner_screen: 8,
         inner_twin_seed: false,
-        inner_kick: true, // off-default (non-default caller keeps its value)
+        inner_kick: crate::types::InnerKick::Always, // off-default and off the record
         mu_referencing: false,
         n_agq: 6,
         inner_optimizer: InnerOptimizer::NelderMead,

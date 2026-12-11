@@ -5105,8 +5105,10 @@ fn only_exact_gradients_verify_an_ode_step() {
         assert!(inner_stall_enabled(&m, &s), "{label}: the premise, an ODE objective");
         let mut p = m.default_params.clone();
         p.residual_correlations[0].rho = -0.3;
+        // The unkicked arm is the default `auto`: on this unflagged model it must leave the
+        // verified step on, as `false` does (#3219, `kink::everywhere`).
         let policy = InnerSolvePolicy {
-            kick,
+            kick: if kick { InnerKick::Always } else { InnerKick::Auto },
             ..InnerSolvePolicy::for_stage(&stage, &m).with_prev_etas(PrevEtas::Solved)
         };
         let solve = |p: &ModelParameters, start: &[f64]| {
@@ -5342,6 +5344,7 @@ fn iov_solve_at_a_tight_tolerance_certifies_a_partial_at_its_mode() {
             false,
             false,
             InnerHessianSeed::None,
+            InnerKick::Never,
             false,
         )
     };
@@ -5945,6 +5948,7 @@ fn iov_solved_zero_start_is_seeded() {
             false,
             warm,
             InnerHessianSeed::GaussNewton,
+            InnerKick::Never,
             false,
         );
         let used = LAST_INITIAL_HESSIAN.with(|h| h.borrow().is_some());

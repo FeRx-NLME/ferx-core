@@ -2,10 +2,10 @@
 //!
 //! A prediction clipped at a threshold (`y = if (x − TH < 0) 0 else x − TH`) puts a kink in the
 //! individual objective wherever a record crosses it. Two things go wrong there, and each has
-//! its own remedy here. The kicks are behind `[fit_options] inner_kick`; the escape also runs
-//! by default where the parser found a kink on the prediction path ([`kink_escape_allowed`]: a
-//! smooth ODE objective can stall at a large gradient too, where the escape's moves made a
-//! BOBYQA fit non-smooth):
+//! its own remedy here. The kicks are behind `[fit_options] inner_kick` ([`kicks_allowed`]: by
+//! default on a flagged model, #3219); the escape also runs by default where the parser found a
+//! kink on the prediction path ([`kink_escape_allowed`]: a smooth ODE objective can stall at a
+//! large gradient too, where the escape's moves made a BOBYQA fit non-smooth):
 //!
 //! * **A stall at a kink** ([`stall_escape`]). BFGS arrives on the kink's valley floor, where the
 //!   gradient is large and points *across* the valley, every step along it raises the objective
@@ -20,7 +20,7 @@
 //!   in distance (0.01) and not reachable by any descent from the incumbent. A descent from a
 //!   small kick of each coordinate reaches it.
 
-use crate::types::CompiledModel;
+use crate::types::{CompiledModel, InnerKick};
 
 /// The gradient norm above which a stall is examined. The objective-stall stop's noise floor on
 /// a smooth ODE objective is at most about 6e-3 (measured on a 40-subject fit); a kink's is
@@ -48,6 +48,29 @@ const MAX_KICK_COORDS: usize = 16;
 /// handful (12 found every second mode on the fixture; 6 missed one by 2e-4, 3 missed two),
 /// and one that has not got there by then is not worth finishing.
 pub(super) const KICK_MAX_ITER: usize = 12;
+
+/// Whether `inner_kick` asks for the kicks, the stall escape and the kink-aware steps on every
+/// model, flagged or not: `true` only. The one reading of it the escape and #3282's verified
+/// step make, so `auto` cannot widen them on any site (#3219).
+pub(super) fn everywhere(kick: InnerKick) -> bool {
+    kick == InnerKick::Always
+}
+
+/// Whether an inner solve runs [`kick_restarts`] (#3219): `true` always, `false` never, `auto`
+/// where the stall escape runs by default ([`kink_escape_allowed`] without `inner_kick`: an
+/// analytic inner gradient on a model with a flagged kink), except in a settlement re-score
+/// (`settling`). That check re-scores fixed EBEs at a tighter tolerance; it measures
+/// tolerance sensitivity, not multimodality, and its passes start from the kicked modes. The
+/// one gate both primary solves (`find_ebe_solve`, `find_ebe_iov_seeded`) read.
+pub(super) fn kicks_allowed(
+    model: &CompiledModel, analytic: bool, kick: InnerKick, settling: bool,
+) -> bool {
+    match kick {
+        InnerKick::Always => true,
+        InnerKick::Never => false,
+        InnerKick::Auto => !settling && kink_escape_allowed(model, analytic, false),
+    }
+}
 
 /// Whether an inner solve may run [`stall_escape`] (#3210): on an analytic inner gradient
 /// (`analytic`), where the model has a kink on its prediction path

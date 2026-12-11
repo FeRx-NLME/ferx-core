@@ -10171,21 +10171,30 @@ pub struct FitOptions {
     /// unaffected — an alternate seed that reconverges to the same mode is not
     /// accepted — so `0` and the untriggered subjects stay bit-identical.
     pub inner_restarts: usize,
-    /// Restart every inner EBE solve from a small kick of each informative coordinate and keep a
-    /// lower mode (`[fit_options] inner_kick`, #3159). **Default `false`.** A clipped prediction
-    /// (`if (x - TH < 0) 0 else x - TH`) makes a second local minimum of a subject's individual
-    /// objective a barrier away from the first, which no descent from the first reaches; the
-    /// kicks do (at most 16 coordinates, two descents of at most 12 iterations each, per
-    /// subject and solve). A subject with one mode ends where it started. The search's solves
-    /// kick too: kicked in the final pass only, the #833 recovery reported the search's unkicked
-    /// EBEs, which score lower on OFV. The kicks run whether or not the model has a kink
-    /// (measured 2-20× on four fast ODE examples without one), so turn it on only for a model
-    /// with a clipped or thresholded prediction. It also turns on the stall escape for every
-    /// model: a stall at ‖∇‖ ≥ 1 is checked by gradient sampling, and left along the valley when
-    /// the sampled gradients' hull excludes zero. Without it the escape runs only on a model whose
-    /// prediction has a kink ([`CompiledModel::prediction_has_kink`], #3210), since a smooth ODE
-    /// objective stalls there too.
-    pub inner_kick: bool,
+    /// When an inner EBE solve restarts from a small kick of each informative coordinate and
+    /// keeps a lower mode (`[fit_options] inner_kick = auto | true | false`, #3159, #3219).
+    /// **Default [`InnerKick::Auto`].** A clipped prediction (`if (x - TH < 0) 0 else x - TH`)
+    /// makes a second local minimum of a subject's individual objective a barrier away from
+    /// the first, which no descent from the first reaches; the kicks do (at most 16
+    /// coordinates, two descents of at most 12 iterations each, per subject and solve). A
+    /// subject with one mode ends where it started.
+    ///
+    /// - `auto` kicks on a model whose prediction has a kink
+    ///   ([`CompiledModel::prediction_has_kink`], #3210) when the inner gradient is analytic,
+    ///   except in the OFV settlement check's re-score passes (#2994). On every other model
+    ///   it is `false`, bit for bit. On a flagged model the reported EBE can be the lower mode,
+    ///   so the OFV can move against `false`.
+    /// - `true` kicks in every solve that reads `inner_kick`, on every model (measured 2-20×
+    ///   on four fast ODE examples without a kink), and turns the stall escape on for every
+    ///   model. Solves that do not read it yet: #3395.
+    /// - `false` never kicks. The stall escape still runs on a flagged model.
+    ///
+    /// The search's solves kick too: kicked in the final pass only, the #833 recovery reported
+    /// the search's unkicked EBEs, which score lower on OFV. The stall escape checks a stall
+    /// at ‖∇‖ ≥ 1 by gradient sampling and leaves along the valley when the sampled
+    /// gradients' hull excludes zero; it runs on a flagged model under every value, since a
+    /// smooth ODE objective stalls there too.
+    pub inner_kick: InnerKick,
     /// Size of the inner multi-start's quasi-random screen (`[fit_options] inner_screen`,
     /// default `100`; set `0` to disable, #2013). Runs inside the cold multi-start
     /// [`inner_restarts`](Self::inner_restarts) gates, before its per-coordinate scan, so it
@@ -11118,7 +11127,7 @@ impl Default for FitOptions {
             // One Ω-scaled restart pass; only accepts a strictly-lower mode. See
             // `FitOptions::inner_restarts`.
             inner_restarts: 1,
-            inner_kick: false,
+            inner_kick: InnerKick::Auto,
             // #2013; see `FitOptions::inner_screen`.
             inner_screen: 100,
             // #2095; see `FitOptions::inner_twin_seed`.
@@ -11550,6 +11559,67 @@ impl MstepOptimizer {
             MstepOptimizer::Bobyqa => "bobyqa",
             MstepOptimizer::Lbfgs => "lbfgs",
             MstepOptimizer::Newton => "newton",
+        }
+    }
+}
+
+/// When an inner EBE solve runs the second-mode kicks, set via `[fit_options] inner_kick`
+/// (#3159, #3219); see [`FitOptions::inner_kick`]. Serialised as its token (`auto` / `true` /
+/// `false`). A record written before #3219 holds a bool, read as `true` → `Always`,
+/// `false` → `Never`. `Default` is `Never`, what a record without the key reads (its fit never
+/// kicked) and the historical solve; [`FitOptions::default`] sets `Auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+pub enum InnerKick {
+    /// Kick on a model whose prediction has a flagged kink, on the analytic inner gradient,
+    /// except in the passes that re-score a fit at fixed parameters. The option's default.
+    #[serde(rename = "auto")]
+    Auto,
+    /// Kick in every solve that reads `inner_kick`, on every model.
+    #[serde(rename = "true")]
+    Always,
+    /// Never kick.
+    #[default]
+    #[serde(rename = "false")]
+    Never,
+}
+
+/// The bool a `[fit_options]` token spells: `true t yes 1 on` / `false f no 0 off`, in any case.
+/// The one list every bool option and [`InnerKick`] read.
+pub(crate) fn bool_token(token: &str) -> Option<bool> {
+    match token.to_lowercase().as_str() {
+        "true" | "t" | "yes" | "1" | "on" => Some(true),
+        "false" | "f" | "no" | "0" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+impl InnerKick {
+    /// The value an `inner_kick` token names: `auto`, or any spelling of a bool
+    /// ([`bool_token`]), in any case.
+    pub(crate) fn from_token(token: &str) -> Option<Self> {
+        if token.eq_ignore_ascii_case("auto") {
+            return Some(Self::Auto);
+        }
+        bool_token(token).map(|b| if b { Self::Always } else { Self::Never })
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for InnerKick {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Recorded {
+            Bool(bool),
+            Token(String),
+        }
+        match Recorded::deserialize(d)? {
+            Recorded::Bool(true) => Ok(Self::Always),
+            Recorded::Bool(false) => Ok(Self::Never),
+            Recorded::Token(t) => Self::from_token(&t).ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "inner_kick: expected auto, true or false, got {t:?}"
+                ))
+            }),
         }
     }
 }

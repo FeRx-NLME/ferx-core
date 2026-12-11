@@ -3,7 +3,7 @@
 //! `types` can call it (#3041).
 use crate::diagnostics::EngineError;
 use crate::types::{CompiledModel, Population, PopulationDifference, PopulationFingerprint};
-use crate::types::{FitOptions, GradientMethod, InnerOptimizer};
+use crate::types::{FitOptions, GradientMethod, InnerKick, InnerOptimizer};
 
 /// The note for a fit whose population fingerprint was made with another encoding
 /// scheme (#1685): it cannot be compared, so the step runs as for a fit without one.
@@ -274,9 +274,13 @@ pub struct ScoringSettings {
     /// twin seed, so a post-hoc step re-scores it without one.
     #[serde(default)]
     pub inner_twin_seed: bool,
-    /// Whether the inner solve uses kick restarts (#3159).
+    /// `inner_kick`: when the inner solve uses kick restarts (#3159, #3219).
+    ///
+    /// A record written before #3219 holds a bool (`true` → `Always`, `false` → `Never`); one
+    /// written before #3159 has no key and reads `Never`: neither fit kicked by default, so a
+    /// post-hoc step re-scores it without kicks.
     #[serde(default)]
-    pub inner_kick: bool,
+    pub inner_kick: InnerKick,
     /// `mu_referencing`: the EBE warm start from μ-referenced typical values.
     pub mu_referencing: bool,
     /// `n_agq`: quadrature nodes of the scored marginal.
