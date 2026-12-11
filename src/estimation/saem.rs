@@ -1023,8 +1023,9 @@ fn sigma_log_se(
 ///   information block is built from per-observation `∂f/∂θ` rows and variance
 ///   derivatives that are not derived for censored, hazard or dense-`R` rows.
 /// * **`[covariate_nn]`** — its θ derivatives are assembled in output space.
-/// * a **residual magnitude** (#484/#1029) — θ reaches the residual variance
-///   through a channel the closed form does not carry.
+/// * a **residual magnitude that reads a θ** (#484/#1029) — θ reaches the residual
+///   variance through a channel the closed form does not carry. A θ-free magnitude
+///   (`weight = SE`, the MBMA form) is a per-observation constant and is in scope (#3064).
 ///
 /// **FREM is in scope** (#1421). Its covariate pseudo-observations predict
 /// `θ_cov + η_cov` with variance `σ_cov²`, so their `∂f/∂θ` is an ordinary
@@ -1065,8 +1066,10 @@ fn information_scope_gap(model: &CompiledModel) -> Option<&'static str> {
     if !model.covariate_nns.is_empty() {
         return Some("the model has a `[covariate_nn]` block");
     }
-    if model.has_custom_ruv_magnitude() {
-        return Some("the residual error carries a magnitude term");
+    // A θ-free magnitude (`weight = SE`, the MBMA form) is a per-observation constant, and the
+    // information stays exact (#3064).
+    if model.has_theta_dependent_ruv_magnitude() {
+        return Some("the residual error carries a magnitude term that reads a θ");
     }
     None
 }
@@ -2527,7 +2530,7 @@ fn class_sigma_subst(sigma_values: &[f64], over: &[(usize, f64)]) -> Option<Vec<
 /// Newton is an exact-curvature method: it serves exactly the models whose expected
 /// information has a closed form from the adjoint's per-observation sensitivities — the adjoint
 /// in scope, a plain Gaussian likelihood ([`information_scope_gap`]: no M3 censoring, TTE
-/// endpoint, correlated residual, `[covariate_nn]` θ or residual magnitude) and not a mixture
+/// endpoint, correlated residual, `[covariate_nn]` θ or θ-reading residual magnitude) and not a mixture
 /// (the information is not class-resolved). IOV is inside it: the adjoint records the stacked
 /// `[η | κ]`. Outside it Fisher scoring on forward-difference rows is not offered.
 pub(crate) fn newton_scope_gap(model: &CompiledModel, is_mixture: bool) -> Option<&'static str> {

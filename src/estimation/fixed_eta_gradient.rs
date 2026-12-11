@@ -594,8 +594,11 @@ pub(crate) fn obs_nll_subject_score_iov(
     // either way, so this changes no value.
     let any_theta_free = (0..n_theta).any(|i| lower[i] != upper[i]);
     // The information needs a per-observation `∂f_j/∂θ` (the adjoint's, below) and no second
-    // `∂V/∂θ` channel (a residual magnitude) nor an `NnGradPlan` θ.
-    let fisher_ok = want_fisher && nn_plan.is_none() && ruv_mult.is_none();
+    // `∂V/∂θ` channel (a residual magnitude that reads θ) nor an `NnGradPlan` θ. A θ-free
+    // magnitude (`weight = SE`, the MBMA form; #3064) is a per-observation constant that rides
+    // `V`, `dV/df` and `dV/dlog σ` above, so the information stays exact under it.
+    let magnitude_reads_theta = model.has_theta_dependent_ruv_magnitude();
+    let fisher_ok = want_fisher && nn_plan.is_none() && !magnitude_reads_theta;
     let mut df_packed: Vec<Vec<f64>> = vec![Vec::new(); if fisher_ok { n } else { 0 }];
     let exact = !any_theta_free
         || exact_theta_score(
@@ -604,7 +607,7 @@ pub(crate) fn obs_nll_subject_score_iov(
             theta,
             &stacked,
             &d_nll_d_f,
-            ruv_mult.is_some().then_some(sigma_values),
+            magnitude_reads_theta.then_some(sigma_values),
             theta_packs_log_mask,
             lower,
             upper,
@@ -1120,8 +1123,10 @@ fn obs_nll_subject_grad_impl(
     // Is the expected information (#1458) in scope for this subject? The closed
     // form needs a per-observation `∂f_j/∂x_a`, and the two cases below either
     // never form one (`NnGradPlan` differences in output space) or would need a
-    // second `∂V/∂θ` channel this formula does not carry (a residual magnitude).
-    // The *gradient* is exact in both — only the information is withheld, and
+    // second `∂V/∂θ` channel this formula does not carry (a residual magnitude
+    // that reads θ). A θ-free magnitude (`weight = SE`, the MBMA form; #3064) is a
+    // per-observation constant riding `V`, `dV/df` and `dV/dlog σ` above, so it
+    // stays in scope. The *gradient* is exact in both — only the information is withheld, and
     // the caller's gate turns that into a documented fallback rather than a
     // wrong Newton step.
     //
@@ -1131,7 +1136,8 @@ fn obs_nll_subject_grad_impl(
     // θ dependence (`dv_df = 0` above), and `obs_dvar_dlogsigma` gives the one
     // σ derivative it does have. Every term of `I_ab` below is then exact on
     // those rows too.
-    let fisher_ok = want_fisher && nn_plan.is_none() && ruv_mult.is_none();
+    let magnitude_reads_theta = model.has_theta_dependent_ruv_magnitude();
+    let fisher_ok = want_fisher && nn_plan.is_none() && !magnitude_reads_theta;
     // `∂f_j/∂x_a` in PACKED coordinates, per free θ coordinate. Empty for a
     // pinned coordinate, for every σ coordinate (predictions do not depend on
     // σ), and for the whole subject when the information is out of scope.
@@ -1188,7 +1194,7 @@ fn obs_nll_subject_grad_impl(
             theta,
             eta,
             &d_nll_d_f,
-            ruv_mult.is_some().then_some(sigma_values),
+            magnitude_reads_theta.then_some(sigma_values),
             theta_packs_log_mask,
             lower,
             upper,
