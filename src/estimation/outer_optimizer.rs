@@ -3235,11 +3235,14 @@ fn ebe_basin_shift_warning(
          parameters scores {gap:.4} OFV units *lower* than the objective the optimizer \
          minimised there ({cold_ofv:.4} vs {best_seen_ofv:.4}): {who} stayed in a higher \
          individual mode throughout the warm-started trajectory, so the parameters \
-         minimise that higher surrogate, {reported}, and the fit is not reported as \
-         converged. Refit starting from these estimates — the first inner solve of a new \
-         fit is cold, so it starts in the lower modes{remedy}"
+         minimise that higher surrogate, {reported}, and {NOT_REPORTED_CONVERGED}. Refit \
+         starting from these estimates — the first inner solve of a new fit is cold, so it \
+         starts in the lower modes{remedy}"
     )
 }
+
+/// What [`ebe_basin_shift_warning`] says of the verdict, and [`describes_its_point`] keys on.
+const NOT_REPORTED_CONVERGED: &str = "the fit is not reported as converged";
 
 /// Which objective a fit whose cold re-solve beat its own publishes, and whether the
 /// leg could have been restarted — the two facts [`ebe_basin_shift_warning`] states.
@@ -3792,8 +3795,9 @@ fn start_probe_due(
 /// retry ([`resolve_stall_retry`]).
 ///
 /// - `Some(false)` — the first attempt, a stall, with [`start_probe_stall_warning`]; retried.
-/// - `Some(true)` — [`verified_start_result`], with no restart cause: the probe ran the fit's
-///   restart chain, so it has had its restarts (#2905); no retry.
+/// - `Some(true)` — [`verified_start_result`] (the probe's warnings but for a start-dependence
+///   warning, which follows the reported point, #2904), with no restart cause: the probe ran
+///   the fit's restart chain, so it has had its restarts (#2905); no retry.
 /// - `None` — the first attempt, retried exactly when it did not leave its start. A probe
 ///   the budget cut before its verdict hands on the spent budget and its advice
 ///   ([`take_probe_budget`]).
@@ -3837,8 +3841,9 @@ fn settle_start_probe(
 ///
 /// - `Some(true)` — the probe's result, through [`verified_start_result`] as for the first
 ///   attempt ([`settle_start_probe`]): the restart's point is an optimum an independent run
-///   came back to, and the probe's own verdict and warnings stand, at the
-///   restart's point when that is at or below the probe's. One difference: the published
+///   came back to, and the probe's own verdict and warnings stand (but for a start-dependence
+///   warning, which follows the reported point, #2904), at the restart's point when that is at
+///   or below the probe's. One difference: the published
 ///   `left_init` is the reported point's own, measured from the user's start, and
 ///   `stationary_start` its negation, whichever point wins.
 /// - `Some(false)` — the probe's result as it is, verdict, warnings and displacement its own:
@@ -3910,6 +3915,12 @@ fn eval_budget_warning(outer_maxiter: usize) -> String {
 
 /// The result reported for a start the probe verified (#2506): the probe's `converged`
 /// verdict and warnings, as the probe produced them, at the **lower** of the two points.
+/// The one exception is a start-dependence warning that names the EBEs of the point it was
+/// raised at (`W_EBE_START_DEPENDENT`, but not the basin-shift form, which states the verdict):
+/// it follows the reported point (#2904). The post-fit diagnostics (shrinkage, EBE) are
+/// computed after this, on the reported point, so they follow it on their own; so is the
+/// covariance step on NLopt, where it is deferred. Off NLopt the covariance step ran inside
+/// each run, so its warnings stay the probe's (see the comment below).
 /// `start_wins` says the unmoved run's penalized objective is at or below the probe's;
 /// the probe stops on its own `ftol`, which on an OFV near 1000 lets it end ~1e-3 above
 /// a start that was already the optimum (measured on `two_cpt_iv`, Linux), and a fit
@@ -3950,8 +3961,21 @@ fn verified_start_result(
         probe.cond_dist = unmoved.cond_dist;
         probe.packed_estimate = unmoved.packed_estimate;
         probe.mixture_posteriors = unmoved.mixture_posteriors;
+        // A start-dependence warning that describes the EBEs at its point follows the
+        // reported point (#2904). Measured on the ODE twin of `tests/fixtures/flip_flop_pop`:
+        // the restart's own names 8 subjects, the probe's 7.
+        probe.warnings.retain(|w| !describes_its_point(w));
+        probe.warnings.extend(unmoved.warnings.into_iter().filter(|w| describes_its_point(w)));
     }
     probe
+}
+
+/// Whether `warning` is a start-dependence warning (#833, #2013) about the EBEs at the point it
+/// was raised at. The basin-shift one (#1565, [`ebe_basin_shift_warning`]) is not: it states the
+/// fit "is not reported as converged", so it goes with the verdict, which is the probe's.
+fn describes_its_point(warning: &str) -> bool {
+    classify_warning(warning).category == WarningCode::EbeStartDependent
+        && !warning.contains(NOT_REPORTED_CONVERGED)
 }
 
 /// The `FitResult` warning a fit carries when it stalled on its initial estimates and the
