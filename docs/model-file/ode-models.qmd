@@ -890,13 +890,17 @@ hardly notices. The analytic gradient does: an explicit stepper (`rk45`, and `au
 explicit) amplifies that noise in the fast binding mode into the η-derivatives, and at that model's
 true parameter values the OFV was 1119 where `vern7` and `rodas5p` give 429.89.
 
-So `[odes]` compiles every `B + sqrt(B*B + C)` written inline (`sqrt` or `^ 0.5`, `B*B` or `B^2`,
-in either order) as `P + (P*P + C) / (sqrt(B*B + C) - N)`, with `P = max(B, 0)` and
-`N = min(B, 0)`: the same function, accurate for either sign of `B`, with no branch. The model
-file needs no change. Two forms are not matched: a root held in its own variable
-(`S = sqrt(B*B + C)`, then `B + S`), and a difference (`sqrt(B*B + C) - B`, which cancels for
-`B > 0`). For `B < 0` write the first as `CF = 2 * KSS * CT / (S - B)`; it is `0/0` where `B ≥ 0`
-and `KSS * CT = 0`.
+So `[odes]` compiles `B + S`, with `S = sqrt(B*B + C)`, as `P + (P*P + C) / (S - N)`, with
+`P = max(B, 0)` and `N = min(B, 0)`: the same function, accurate for either sign of `B`, with no
+branch. The model file needs no change. `S` may also be `sqrt(B*B - D)`, written with `sqrt` or
+`^ 0.5`, `B*B` or `B^2`, and the radicand's terms in either order. The sums and differences
+`S - B`, `-B + S`, `B - S` and `-B - S` are matched too, so the complex-concentration form
+`B - sqrt(B*B - 4*Ctot*Rtot)` is included. So are both terms with the same literal factor or
+divisor (`0.5*B + 0.5*S`, `B/2 + S/2`), and an `S` held in an intermediate assigned once, as long
+as `B` and `C` read nothing assigned after it. A root inside a condition, a mixed factor and
+divisor (`0.5*B + S/2`), and any root outside `[odes]` are left as written. In
+`[individual_parameters]` or `[scaling]`, write `B + S` for `B < 0` as `C / (S - B)`, for example
+`CF = 2 * KSS * CT / (S - B)`; it is `0/0` where `B ≥ 0` and `C = 0`.
 
 ### Letting ferx pick the stepper (`ode_method = auto`) {#letting-ferx-pick-the-stepper-ode_method--auto}
 
