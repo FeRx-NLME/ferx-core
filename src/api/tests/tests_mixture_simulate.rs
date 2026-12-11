@@ -169,10 +169,14 @@ fn a_fit_carried_class_zero_is_recovered_from_the_class_declaration() {
         }
     }
     let tiny = |src: String| parse(&src.replace("EPS ~ 0.04", "EPS ~ 1e-14"));
-    let twin = tiny(
-        source(-1000.0, 0.09, "", Some(2), false)
-            .replace("omega ETA_CL ~ 0.09", "omega ETA_CL ~ 0.0 FIX"),
-    );
+    // The twin's only η is the placeholder, kept so it draws the class model's stream (#3381).
+    let twin = {
+        let _keep = crate::parser::model_parser::KeepZeroFixEtas::on();
+        tiny(
+            source(-1000.0, 0.09, "", Some(2), false)
+                .replace("omega ETA_CL ~ 0.09", "omega ETA_CL ~ 0.0 FIX"),
+        )
+    };
     let fit_carried = |m: &CompiledModel| {
         let mut p = m.default_params.clone();
         let names = p.omega.eta_names.clone();
@@ -208,6 +212,8 @@ fn a_fit_carried_class_zero_is_recovered_from_the_class_declaration() {
     // The override's flag is class 2's alone: class 1 keeps the base `0.0 FIX` and still
     // recovers its zero, although `omega(2)` declares the same η estimated.
     let class_1 = |src: String| {
+        // The one-class twin's only η is the placeholder: kept, as for `twin` (#3381).
+        let _keep = crate::parser::model_parser::KeepZeroFixEtas::on();
         let m = tiny(src.replace("omega ETA_CL ~ 0.09", "omega ETA_CL ~ 0.0 FIX"));
         let mut p = m.default_params.clone();
         let names = p.omega.eta_names.clone();

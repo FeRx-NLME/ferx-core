@@ -341,7 +341,11 @@ fn simulate_with_uncertainty_draws_a_fit_carried_fix_zero_as_zero() {
         // An ordinary σ: the shared 1e-10 sits below the σ rail, where the asymptotic
         // sampler rejects every draw. σ never reaches IPRED.
         .replace("sigma PROP ~ 1e-10 (sd)", "sigma PROP ~ 0.04");
-    let m = parse_model_string(&src).expect("#1605 FIX-θ fixture parses");
+    // The placeholder is the model's only η, which the parser would remove (#3381).
+    let m = {
+        let _keep = crate::parser::model_parser::KeepZeroFixEtas::on();
+        parse_model_string(&src).expect("#1605 FIX-θ fixture parses")
+    };
     let fit = super::simulate_with_uncertainty_tests::synthetic_fit(&m.default_params);
     // The fit carries the floor, not 0 — so this run reaches the recovery branch, not
     // `sim_chol`.

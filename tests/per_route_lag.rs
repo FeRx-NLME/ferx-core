@@ -737,12 +737,14 @@ fn per_route_lag_fixtures_fix_their_zero_variance_omega() {
         ("IGD_ROUTE_LAG", IGD_ROUTE_LAG),
         ("IGD_COMP_LAG", IGD_COMP_LAG),
     ] {
-        let params = parse_full_model(src)
-            .unwrap_or_else(|e| panic!("{name} parses: {e}"))
-            .model
-            .default_params;
+        let model = parse_full_model(src).unwrap_or_else(|e| panic!("{name} parses: {e}")).model;
+        let params = &model.default_params;
+        // A model whose only omegas are `~ 0.0 FIX` loses them (#3381), which keeps them off
+        // the rail too: the note that names them is what makes the guard non-vacuous then.
+        let removed = model.n_eta == 0
+            && model.parse_warnings.iter().any(|w| w.starts_with("W_ZERO_FIX_ETA_DROPPED"));
         assert!(
-            !params.omega_fixed.is_empty(),
+            removed || !params.omega_fixed.is_empty(),
             "{name} declares no omega, so this guard would be vacuous"
         );
         assert!(
