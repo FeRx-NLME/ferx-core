@@ -3522,9 +3522,11 @@ fn cold_modes_solve(
 /// Puts back the held modes of each subject the cold solve `cold` found **on** them but scored
 /// worse (#3578), and returns how many. A subject's cold term is compared with its held one, as
 /// [`subjects_cold_lost`] does. Where it is worse by more than [`PLATEAU_OFV_THRESHOLD`] while
-/// the cold EBE is no worse in the individual objective the inner search minimises (by the same
-/// threshold) and the two EBEs are one mode of it ([`one_basin`]), the gap is all in the FOCE
-/// linearisation and the held triple is kept. An EBE on a kink of a clipped prediction takes its
+/// the two EBEs score within the same threshold of each other in the individual objective the
+/// inner search minimises, on either side, and are one mode of it ([`one_basin`]), the gap is all
+/// in the FOCE linearisation and the held triple is kept. Both sides are bounded: a held EBE the
+/// cold one beats in the individual objective is not at its mode, and its lower term is not the
+/// FOCE term at a mode (review r1 of #3582, finding 2). An EBE on a kink of a clipped prediction takes its
 /// Jacobian, and so its FOCE term, from whichever side of the kink its last digits fall: the
 /// term jumps while the mode does not move. Two cases still read worse, as the consistency check
 /// (#1277) and the readout's re-solve (#833) need: a second mode, a barrier away, and a cold
@@ -3537,17 +3539,29 @@ fn cold_modes_solve(
 /// objective (−2LL) rose monotonically by 1.6e-4 from the held EBE to it; scored with the held
 /// `H` it was still 6.87 worse, so the jump is the Jacobian's, not only `H`'s. Under `lbfgs` the
 /// cold EBE was the *lower* one in the individual objective, by 1.09e-3, and 8.56 worse in its
-/// term. The same cold solve came back with `inner_kick = false` and at four times
+/// term: past the bound, so that stop stays cold (that fit did not reach this rule anyway, its
+/// warm leg ending `Failure`). The same cold solve came back with `inner_kick = false` and at four times
 /// `inner_maxiter`, so the kicks did not cause it. Read as start dependence, it cost two
-/// restarts and a start probe (342 outer iterations, 74 unkicked). Not under AGQ, whose
-/// per-subject term is not [`subject_nll`]'s.
+/// restarts and a start probe (342 outer iterations, 74 unkicked).
+///
+/// Not under AGQ, whose per-subject term is not [`subject_nll`]'s. Not where the individual
+/// objective the search minimises is not [`individual_objective`]: non-interaction FOCE with a
+/// prediction-dependent error model, whose search holds the variance at `R⁰`
+/// (`EbeVariance::Population`), and live `block_sigma` correlations that differ from the
+/// declared ones, which [`individual_objective`] reads (review r1, finding 3).
 fn keep_held_modes_cold_found(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
     (cold_etas, cold_h_mats, cold_kappas): ColdTriple<'_>, (etas, h_mats, kappas): EbeTriple<'_>,
     options: &FitOptions,
 ) -> (usize, f64) {
     let n = population.subjects.len();
-    if options.agq_nodes().is_some() || etas.len() != n || cold_etas.len() != n {
+    if options.agq_nodes().is_some()
+        || crate::estimation::inner_optimizer::EbeVariance::for_options(options, model)
+            == crate::estimation::inner_optimizer::EbeVariance::Population
+        || params.residual_correlations != model.residual_correlations
+        || etas.len() != n
+        || cold_etas.len() != n
+    {
         return (0, 0.0);
     }
     let (mut kept, mut delta) = (0, 0.0);
@@ -3566,9 +3580,13 @@ fn keep_held_modes_cold_found(
             2.0 * individual_objective(model, subject, params, &eta, &kappa)
         };
         // `>` and `<=` on differences: a `NaN` side keeps the cold solve.
-        let cold_lost = gap > PLATEAU_OFV_THRESHOLD;
-        let no_higher = on_segment(1.0) - on_segment(0.0) <= PLATEAU_OFV_THRESHOLD;
-        if cold_lost && no_higher && one_basin(on_segment) {
+        if !(gap > PLATEAU_OFV_THRESHOLD) {
+            continue;
+        }
+        let (held_end, cold_end) = (on_segment(0.0), on_segment(1.0));
+        if (cold_end - held_end).abs() <= PLATEAU_OFV_THRESHOLD
+            && one_basin(held_end, cold_end, on_segment)
+        {
             cold_etas[i] = etas[i].clone();
             cold_h_mats[i] = h_mats[i].clone();
             if let Some(k) = cold_kappas.get_mut(i) {
@@ -3631,14 +3649,16 @@ pub(crate) fn settled_stop_rescore(
 /// The interior points [`one_basin`] samples.
 const ONE_BASIN_SAMPLES: usize = 7;
 
-/// Whether `f` on `[0, 1]` (an objective along the segment between two EBEs) has no barrier:
-/// no interior sample rises above the higher end by more than [`PLATEAU_OFV_THRESHOLD`], and
-/// every value is finite. Two modes of an objective are separated by a barrier, so a segment
-/// with none joins one mode reached twice.
-fn one_basin(f: impl Fn(f64) -> f64) -> bool {
-    let top = f(0.0).max(f(1.0)); // nan-ok: a NaN end is caught below
+/// Whether `f` on `[0, 1]` (an objective along the segment between two EBEs, `f(0) = f0` and
+/// `f(1) = f1`, which the caller has already scored) has no barrier: no interior sample rises
+/// above the higher end by more than [`PLATEAU_OFV_THRESHOLD`], and every value is finite. Two
+/// modes of an objective are separated by a barrier, so a segment with none joins one mode
+/// reached twice.
+fn one_basin(f0: f64, f1: f64, f: impl Fn(f64) -> f64) -> bool {
+    let top = f0.max(f1); // nan-ok: a NaN end is caught below
     let n = ONE_BASIN_SAMPLES + 1;
-    [f(0.0), f(1.0)].iter().all(|v| v.is_finite())
+    f0.is_finite()
+        && f1.is_finite()
         && (1..n).all(|k| {
             let v = f(k as f64 / n as f64);
             v.is_finite() && v - top <= PLATEAU_OFV_THRESHOLD
@@ -7992,7 +8012,17 @@ fn optimize_nlopt_attempt_probed(
         );
         // The warm legs certified the stop by their own tolerance test, the condition under
         // which a cold solve's jump on a kink is read as one ([`keep_held_modes_cold_found`]).
-        let leg_certified = warm.0.is_ok();
+        // A budget (`MaxEvalReached`, `MaxTimeReached`) or `StopValReached` is an NLopt
+        // success too, but no tolerance test (review r1 of #3582, finding 4).
+        let leg_certified = matches!(
+            warm.0,
+            Ok((
+                nlopt::SuccessState::Success
+                    | nlopt::SuccessState::FtolReached
+                    | nlopt::SuccessState::XtolReached,
+                _
+            ))
+        );
         drive_leg_passes(
             warm,
             |v| v.1,

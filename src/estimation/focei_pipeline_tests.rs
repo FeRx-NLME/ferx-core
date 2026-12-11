@@ -466,23 +466,24 @@ fn a_cancelled_cold_round_solve_starts_nothing_and_seeds_no_leg() {
     assert_eq!(solve(), (false, 0));
 }
 
-/// #3578: [`one_basin`] reads a barrier between the two ends, not the gap between them. Ends far
-/// apart with nothing above the higher one are one mode (the `lbfgs` case: the cold EBE was the
-/// lower one), and a bump in the middle is a second mode once it clears
-/// [`PLATEAU_OFV_THRESHOLD`] above the higher end: the straddle at 0.9 and 1.1 of it. A
-/// non-finite sample, at an end or inside, is not read as one mode.
+/// #3578: [`one_basin`] reads a barrier between the two ends, not the gap between them (the
+/// caller bounds that gap). Ends far apart with nothing above the higher one have no barrier,
+/// and a bump in the middle is one once it clears [`PLATEAU_OFV_THRESHOLD`] above the higher
+/// end: the straddle at 0.9 and 1.1 of it. A non-finite sample, at an end or inside, is not
+/// read as one mode.
 #[test]
 fn one_basin_reads_a_barrier_not_the_gap_between_the_ends() {
     let tol = PLATEAU_OFV_THRESHOLD;
-    assert!(one_basin(|t| 8.0 * t), "a monotone segment, ends 8 apart");
-    assert!(one_basin(|t| -8.0 * t));
+    let ob = |f: &dyn Fn(f64) -> f64| one_basin(f(0.0), f(1.0), f);
+    assert!(ob(&|t| 8.0 * t), "a monotone segment, ends 8 apart");
+    assert!(ob(&|t| -8.0 * t));
     let bump = |c: f64| move |t: f64| c * (std::f64::consts::PI * t).sin();
-    assert!(one_basin(bump(0.9 * tol)));
-    assert!(!one_basin(bump(1.1 * tol)));
+    assert!(ob(&bump(0.9 * tol)));
+    assert!(!ob(&bump(1.1 * tol)));
     // Above the higher end, not the lower one: the same bump on a slope of 2·tol.
-    assert!(one_basin(move |t| 2.0 * tol * t + bump(0.9 * tol)(t)));
-    assert!(!one_basin(|t| if t == 0.5 { f64::NAN } else { 0.0 }));
-    assert!(!one_basin(|t| if t == 1.0 { f64::NAN } else { 0.0 }));
+    assert!(ob(&move |t| 2.0 * tol * t + bump(0.9 * tol)(t)));
+    assert!(!ob(&|t| if t == 0.5 { f64::NAN } else { 0.0 }));
+    assert!(!ob(&|t| if t == 1.0 { f64::NAN } else { 0.0 }));
 }
 
 /// #3578: a cold solve that scores a subject worse only through the FOCE linearisation, at the
@@ -492,7 +493,8 @@ fn one_basin_reads_a_barrier_not_the_gap_between_the_ends() {
 /// individual objective. The negatives, one per gate: a cold EBE nudged 0.3 (1.5 prior SDs) off
 /// the mode, which is a descent stopped short, higher in the individual objective too, stays
 /// cold (the #833 readout re-solves it); and a subject whose held EBE is the one off its mode
-/// keeps its better cold EBE.
+/// keeps its cold EBE even where the cold term loses (its `H` ×4 too): the cold EBE is lower in
+/// the individual objective, so the held one is not at its mode (review r1, finding 2).
 #[test]
 fn a_cold_solve_worse_only_in_its_linearisation_gives_the_held_modes_back() {
     for iov in [false, true] {
@@ -507,11 +509,12 @@ fn a_cold_solve_worse_only_in_its_linearisation_gives_the_held_modes_back() {
         let best = score(&held);
         let mut cold = held.clone();
         cold.h_mats[0] *= 4.0;
+        cold.h_mats[1] *= 4.0;
         cold.etas[2][0] += 0.3;
         let worse = score(&cold);
         assert!(verified_stop_owes_a_restart(best, worse), "premise: {best} vs {worse}");
         let mut held_etas = held.etas.clone();
-        held_etas[1][0] += 0.3;
+        held_etas[1][0] += 0.05;
         let before = score(&cold);
         let (kept, delta) = keep_held_modes_cold_found(
             &model,
@@ -526,19 +529,110 @@ fn a_cold_solve_worse_only_in_its_linearisation_gives_the_held_modes_back() {
         let realised = score(&cold) - before;
         assert!(delta < 0.0 && (delta - realised).abs() < 1e-9, "{delta} vs {realised}");
         assert_eq!(cold.h_mats[0], held.h_mats[0]);
-        assert_eq!(cold.etas[1], held.etas[1], "iov {iov}: the better cold EBE stays");
+        assert_eq!(cold.etas[1], held.etas[1], "iov {iov}: the cold EBE at the mode stays");
+        assert_eq!(cold.h_mats[1], &held.h_mats[1] * 4.0, "iov {iov}");
         assert_eq!(cold.etas[2][0], held.etas[2][0] + 0.3, "iov {iov}: a short descent stays");
-        // Without the stalled subject, the stop no longer owes a restart.
+        // Without the stalled subject and subject 1's `H`, the stop no longer owes a restart.
         cold.etas[2] = held.etas[2].clone();
+        cold.h_mats[1] = held.h_mats[1].clone();
         let after = score(&cold);
         assert!(!verified_stop_owes_a_restart(best, after), "iov {iov}: {best} vs {after}");
     }
 }
 
+/// #3578 review r1 (finding 5): a cold EBE that is a *second* mode stays cold, however its term
+/// compares. `CL = TVCL·exp(ETA_CL²)` is even in `ETA_CL`, and with `TVCL` at half the data's
+/// clearance the individual objective has two modes, ±a, with a barrier at 0. The held EBE is
+/// +a, the cold one its mirror −a: the same individual objective at both ends, so only the
+/// barrier tells them apart. The cold `H` ×4 makes the cold term lose, as in the test above.
+#[test]
+fn a_cold_solve_on_a_second_mode_stays_cold() {
+    let model = parse_model_string(
+        "[parameters]\n theta TVCL(2.5, 0.1, 50)\n theta TVV(50, 5, 500)\n omega ETA_CL ~ 1\n sigma PROP ~ 0.01\n[individual_parameters]\n CL = TVCL * exp(ETA_CL * ETA_CL)\n V = TVV\n F = 0.7\n ALAG = 0.3\n[structural_model]\n pk one_cpt_iv(cl=CL, v=V, f=F, lagtime=ALAG)\n[error_model]\n DV ~ proportional(PROP)",
+    )
+    .unwrap();
+    let (_, pop) = fixture(false, false);
+    let params = &model.default_params;
+    let options = FitOptions::default();
+    let mu_k = compute_mu_k(&model, &params.theta, true);
+    let seed: Vec<DVector<f64>> =
+        pop.subjects.iter().map(|_| DVector::from_element(1, 0.5)).collect();
+    let held = final_inner_solve(&model, &pop, params, &mu_k, Some(&seed), &options);
+    let subject = &pop.subjects[0];
+    let obj = |e: f64| {
+        2.0 * individual_objective(&model, subject, params, &DVector::from_element(1, e), &[])
+    };
+    let a = held.etas[0][0];
+    // Premise: an interior mode, its mirror equal, and the barrier at 0 well above the threshold.
+    assert!(a > 0.3, "the seeded mode: {a}");
+    assert!((obj(a) - obj(-a)).abs() < 1e-9, "{} vs {}", obj(a), obj(-a));
+    let barrier = obj(0.0) - obj(a);
+    assert!(barrier > 100.0 * PLATEAU_OFV_THRESHOLD, "barrier {barrier}");
+
+    let mut cold = held.clone();
+    cold.etas[0][0] = -a;
+    cold.h_mats[0] *= 4.0;
+    let (kept, delta) = keep_held_modes_cold_found(
+        &model,
+        &pop,
+        params,
+        (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
+        (&held.etas, &held.h_mats, &held.kappas),
+        &options,
+    );
+    assert_eq!((kept, delta), (0, 0.0));
+    assert_eq!(cold.etas[0][0], -a, "the second mode stays cold");
+}
+
+/// #3578 review r1 (finding 6): the configurations whose per-subject term or individual
+/// objective is not the rule's decline it, keeping the cold solve: AGQ (its term is not
+/// `subject_nll`'s), non-interaction FOCE with a prediction-dependent error model (its search
+/// holds `V` at `R⁰`), and live `block_sigma` correlations off the declared ones. The control is
+/// the first test's case: the default options keep the subject.
+#[test]
+fn the_rule_declines_where_its_objectives_are_not_the_fits() {
+    let (model, pop) = cancel_fixture(false);
+    let params = &model.default_params;
+    let mu_k = compute_mu_k(&model, &params.theta, true);
+    let held = final_inner_solve(&model, &pop, params, &mu_k, None, &FitOptions::default());
+    let kept = |p: &ModelParameters, options: &FitOptions| {
+        let mut cold = held.clone();
+        cold.h_mats[0] *= 4.0;
+        keep_held_modes_cold_found(
+            &model,
+            &pop,
+            p,
+            (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
+            (&held.etas, &held.h_mats, &held.kappas),
+            options,
+        )
+        .0
+    };
+    assert_eq!(kept(params, &FitOptions::default()), 1, "control");
+    let agq = FitOptions { method: EstimationMethod::Laplace, n_agq: 3, ..FitOptions::default() };
+    assert!(agq.agq_nodes().is_some(), "premise");
+    assert_eq!(kept(params, &agq), 0, "Laplace / AGQ");
+    // The fixture's proportional error is prediction-dependent.
+    let foce =
+        FitOptions { method: EstimationMethod::Foce, interaction: false, ..FitOptions::default() };
+    assert_eq!(
+        crate::estimation::inner_optimizer::EbeVariance::for_options(&foce, &model),
+        crate::estimation::inner_optimizer::EbeVariance::Population,
+        "premise"
+    );
+    assert_eq!(kept(params, &foce), 0, "frozen-variance FOCE");
+    let mut rho = params.clone();
+    rho.residual_correlations =
+        vec![crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 0, rho: 0.1 }];
+    assert_ne!(rho.residual_correlations, model.residual_correlations, "premise");
+    assert_eq!(kept(&rho, &FitOptions::default()), 0, "live ρ off the declared ρ");
+}
+
 /// The collapse and rail probes' re-score of a stop (#3578): a subject the re-score found on
 /// the stop's mode, scored worse only through its `H`, gets the stop's EBE back and the
 /// re-score's objective drops by exactly that subject's term, back to the stop's. A re-score
-/// at other θ is not the stop's and is returned untouched.
+/// at other θ is not the stop's, and a mixture's term is not `subject_nll`'s: both are
+/// returned untouched.
 #[test]
 fn a_rescore_of_the_stop_is_settled_onto_its_modes() {
     for iov in [false, true] {
@@ -567,6 +661,21 @@ fn a_rescore_of_the_stop_is_settled_onto_its_modes() {
             stop.ofv
         );
         assert_eq!(settled.h_matrices[0], stop.h_matrices[0]);
+
+        // A mixture's re-score is returned as it is: its term is not `subject_nll`'s.
+        let mut mixed = cold();
+        let (om, sg) = (mixed.params.omega.clone(), mixed.params.sigma.clone());
+        mixed.params.mixture = Some(crate::types::MixtureParams {
+            omega: vec![om.clone(), om],
+            sigma: vec![sg.clone(), sg],
+            omega_override_addr: Vec::new(),
+            omega_override_fixed: Vec::new(),
+            sigma_override_addr: Vec::new(),
+            sigma_override_fixed: Vec::new(),
+        });
+        let ofv = mixed.ofv;
+        let untouched = settled_stop_rescore(&model, &pop, &options, &stop, mixed);
+        assert_eq!(untouched.ofv.to_bits(), ofv.to_bits(), "iov {iov}: mixture");
 
         let mut moved = cold();
         moved.params.theta[0] *= 1.01;
