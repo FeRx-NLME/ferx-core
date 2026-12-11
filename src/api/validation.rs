@@ -4163,6 +4163,61 @@ pub(crate) fn check_profiled_levels(
     out
 }
 
+/// `W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE` (#2647): a fit under `bloq_method = m3` and a
+/// residual variance that depends on the prediction reports a number from the FOCEI `H̃`.
+/// `H̃` weights a censored row by its observed curvature, which turns negative once the
+/// prediction is above the LLOQ, so the FOCEI marginal is too wide. Two cases:
+/// - the estimates come from it (`focei`, or `gn`/`gn_hybrid` with interaction): ω² is
+///   biased up and the OFV down. `focei` with `n_agq > 1` counts: its grid is anchored on the
+///   same `H̃` (`HessianAnchor::GaussNewton`), and its error there is unmeasured;
+/// - SAEM's estimates do not use it, but under `saem_ofv = focei` with interaction its
+///   reported OFV is that marginal (`api::fit`'s `saem_ofv` readout), so only the OFV is low.
+///
+/// Under additive error the censored curvature stays positive. Laplace and AGQ anchor on
+/// the exact Hessian.
+fn check_focei_m3_prediction_dependent_variance(
+    model: &CompiledModel, options: &FitOptions,
+) -> Option<Diagnostic> {
+    if model.bloq_in_force() != crate::types::BloqMethod::M3 || !model.has_f_dependent_variance() {
+        return None;
+    }
+    let stage = options.covariance_stage()?;
+    // The flag that stage runs with, as the stage loop resolves it (#1710).
+    let interaction = crate::types::interaction_for(stage, options.interaction);
+    let message = match stage {
+        EstimationMethod::FoceI => FOCEI_M3_ESTIMATES,
+        EstimationMethod::FoceGn | EstimationMethod::FoceGnHybrid if interaction => {
+            FOCEI_M3_ESTIMATES
+        }
+        // `saem_ofv` is read only when SAEM is the chain's last stage (no evaluator after it).
+        EstimationMethod::Saem
+            if options.method_chain().last() == Some(&EstimationMethod::Saem)
+                && options.saem_ofv == crate::types::SaemOfv::Focei
+                && interaction =>
+        {
+            FOCEI_M3_SAEM_OFV
+        }
+        _ => return None,
+    };
+    Some(
+        Diagnostic::warning("W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE", message)
+            .with_block("fit_options"),
+    )
+}
+
+const FOCEI_M3_ESTIMATES: &str = "bloq_method = m3 under the FOCEI objective with a residual \
+     variance that depends on the prediction (proportional or combined error) biases omega \
+     upward and the OFV downward: a censored row whose prediction is above the LLOQ \
+     subtracts curvature from the inner Hessian (#2647). For M3 with this error model use \
+     adaptive quadrature (method = laplace with n_agq > 1); plain method = laplace fixes \
+     the OFV but can underestimate omega on sparse designs.";
+
+const FOCEI_M3_SAEM_OFV: &str = "saem_ofv = focei under bloq_method = m3 with a residual \
+     variance that depends on the prediction (proportional or combined error) reports an OFV \
+     biased downward; the SAEM estimates are not affected: a censored row whose prediction \
+     is above the LLOQ subtracts curvature from the inner Hessian (#2647). Use \
+     saem_ofv = agq or saem_ofv = imp for an OFV to compare.";
+
 /// Model + estimation-option *compatibility* checks that don't depend on data:
 /// estimation method vs an SDE (`[diffusion]`) model, IMP chain placement, and
 /// optimizer vs IOV. These mirror the guards at the top of `fit_inner`, so a
@@ -4284,6 +4339,10 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
             )
             .with_block("fit_options"),
         );
+    }
+
+    if let Some(d) = check_focei_m3_prediction_dependent_variance(model, options) {
+        diags.push(d);
     }
 
     // VI's scope limits are about the *objective*, not the gradient: its data term

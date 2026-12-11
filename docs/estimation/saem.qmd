@@ -1435,7 +1435,7 @@ ranking tools stop with an error naming `saem_ofv = imp`). Set `saem_ofv = imp`,
 `focei` for information criteria, built from that likelihood value; rank models by the
 importance-sampled objective (see
 [the `iiv_on_ruv` example](importance-sampling.qmd#adaptive-evaluation) for why the Laplace value
-is biased where SAEM is usually chosen).
+is biased where SAEM is usually chosen). Under `bloq_method = m3` with proportional or combined error, the FOCEI value (`saem_ofv = focei`, and the separately labelled FOCE/Laplace diagnostic) is also biased low; see [FOCEI with M3](foce.qmd#focei-m3-prediction-dependent-variance).
 
 ```
 [fit_options]

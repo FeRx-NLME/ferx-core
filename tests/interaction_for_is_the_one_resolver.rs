@@ -49,6 +49,12 @@ const ALLOWED: &[(&str, usize, &str)] = &[
          passes its flag to `interaction_for(Laplace, ..)` (#2973)",
     ),
     (
+        "src/api/validation.rs",
+        1,
+        "`W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE` resolves the estimating stage's flag \
+         through `interaction_for(stage, options.interaction)`, as the stage loop does (#2647)",
+    ),
+    (
         "src/api/postfit.rs",
         3,
         "`ContributionSource::of` takes the post-fit options and compares them to \

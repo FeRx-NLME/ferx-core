@@ -382,3 +382,176 @@ fn the_contributions_sum_to_an_iov_laplace_objective() {
     let sum: f64 = r.subjects.iter().map(|s| s.ofv_contribution).sum();
     assert!((sum - r.ofv).abs() < 1e-9, "Σ {sum} vs OFV {}", r.ofv);
 }
+
+// --- W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE (#2647) --------------------------------------
+
+const FOCEI_M3: &str = "W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE";
+
+/// The warning's one positive configuration: FOCEI at one node, `m3`, proportional error.
+/// Each negative below changes exactly one of these.
+fn focei_m3_case() -> (CompiledModel, FitOptions) {
+    let mut model = crate::types::test_helpers::analytical_model(GradientMethod::Fd);
+    model.error_spec = crate::types::ErrorSpec::Single(crate::types::ErrorModel::Proportional);
+    let options = FitOptions {
+        methods: vec![EstimationMethod::FoceI],
+        interaction: true,
+        bloq_method: Some(BloqMethod::M3),
+        ..Default::default()
+    };
+    (model, options)
+}
+
+fn warns_focei_m3(model: &CompiledModel, options: &FitOptions) -> bool {
+    check_model_options(model, options).iter().any(|d| d.code == FOCEI_M3)
+}
+
+#[test]
+fn focei_m3_warns_under_proportional_and_combined_error() {
+    let (mut model, options) = focei_m3_case();
+    let diags = check_model_options(&model, &options);
+    let hit = diags.iter().find(|d| d.code == FOCEI_M3).expect("focei + m3 + proportional");
+    // A warning: `ferx check` stays valid and `fit()` still runs.
+    assert_eq!(hit.severity, crate::diagnostics::Severity::Warning);
+    assert!(hit.message.contains("n_agq > 1"), "{}", hit.message);
+    // The estimates message, not SAEM's OFV-only one.
+    assert!(hit.message.contains("biases omega"), "{}", hit.message);
+    assert!(!hit.message.contains("SAEM"), "{}", hit.message);
+
+    model.error_spec = crate::types::ErrorSpec::Single(crate::types::ErrorModel::Combined);
+    assert!(warns_focei_m3(&model, &options), "combined error depends on the prediction");
+
+    // FOCEI-anchored quadrature scales its grid by the same shrunken H̃.
+    let (model, mut options) = focei_m3_case();
+    options.n_agq = 5;
+    assert!(warns_focei_m3(&model, &options), "focei with n_agq > 1 must warn");
+
+    // An evaluation-only IMP stage does not produce the estimates: FOCEI still does.
+    let (model, mut options) = focei_m3_case();
+    options.methods = vec![EstimationMethod::FoceI, EstimationMethod::Imp];
+    options.imp_eval_only = true;
+    assert!(warns_focei_m3(&model, &options), "[focei, imp] + imp_eval_only must warn");
+    options.imp_eval_only = false;
+    assert!(!warns_focei_m3(&model, &options), "an estimating imp stage must not warn");
+}
+
+/// An additive error form whose magnitude reads `IPRED` (#3121) still has a variance that
+/// depends on the prediction: the model-level predicate, not the error form's, must gate.
+#[test]
+fn focei_m3_warns_for_an_additive_magnitude_that_reads_ipred() {
+    let src = |magnitude: &str| {
+        format!(
+            "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+             theta TVKA(1.2, 0.05, 20.0)\n  theta TH_B(0.4, 0.01, 5.0)\n  omega ETA_CL ~ 0.09\n  \
+             sigma ADD_ERR ~ 0.05 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  \
+             V = TVV\n  KA = TVKA\n[structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n\
+             [error_model]\n  DV ~ additive({magnitude})\n"
+        )
+    };
+    let options = focei_m3_case().1;
+    let reads =
+        crate::parser::model_parser::parse_model_string(&src("ADD_ERR * exp(-TH_B * IPRED)"))
+            .expect("parse IPRED magnitude");
+    assert!(!reads.error_spec.has_f_dependent_variance(), "the error form itself is additive");
+    assert!(warns_focei_m3(&reads, &options), "an IPRED-reading magnitude must warn");
+    let plain = crate::parser::model_parser::parse_model_string(&src("ADD_ERR * TH_B"))
+        .expect("parse theta magnitude");
+    assert!(!warns_focei_m3(&plain, &options), "a theta-only magnitude must not warn");
+}
+
+#[test]
+fn focei_m3_warning_is_silent_when_one_condition_fails() {
+    // Additive error: the censored curvature stays positive.
+    let (mut model, options) = focei_m3_case();
+    model.error_spec = crate::types::ErrorSpec::Single(crate::types::ErrorModel::Additive);
+    assert!(!warns_focei_m3(&model, &options), "additive error must not warn");
+
+    // No M3: no censored term.
+    let (model, mut options) = focei_m3_case();
+    options.bloq_method = Some(BloqMethod::Drop);
+    assert!(!warns_focei_m3(&model, &options), "bloq_method = drop must not warn");
+
+    // The recommended methods: Laplace and AGQ, anchored on the exact Hessian.
+    let (model, mut options) = focei_m3_case();
+    options.methods = vec![EstimationMethod::Laplace];
+    assert!(!warns_focei_m3(&model, &options), "laplace must not warn");
+    options.n_agq = 5;
+    assert!(!warns_focei_m3(&model, &options), "AGQ must not warn");
+
+    // A later Laplace stage produces the estimates.
+    let (model, mut options) = focei_m3_case();
+    options.methods = vec![EstimationMethod::FoceI, EstimationMethod::Laplace];
+    assert!(!warns_focei_m3(&model, &options), "[focei, laplace] must not warn");
+
+    // Non-interaction FOCE has its own censored term (the FOCE-M3 note covers it).
+    let (model, mut options) = focei_m3_case();
+    options.methods = vec![EstimationMethod::Foce];
+    assert!(!warns_focei_m3(&model, &options), "foce must not warn");
+}
+
+#[test]
+fn focei_m3_warning_follows_the_gn_interaction_flag() {
+    // `gn` / `gn_hybrid` score the FOCEI marginal under `interaction`, the SB one without.
+    for gn in [EstimationMethod::FoceGn, EstimationMethod::FoceGnHybrid] {
+        let (model, mut options) = focei_m3_case();
+        options.methods = vec![gn];
+        assert!(warns_focei_m3(&model, &options), "{gn:?} with interaction must warn");
+        options.interaction = false;
+        assert!(!warns_focei_m3(&model, &options), "{gn:?} without interaction must not warn");
+    }
+}
+
+/// The warning reaches `FitResult::warnings` on the shipped BLOQ example, which runs this
+/// combination (`focei`, `m3`, proportional error).
+#[test]
+fn focei_m3_warning_reaches_the_fit_result() {
+    let m3 = run(BloqMethod::M3, None);
+    let hits: Vec<_> = m3.warnings.iter().filter(|w| w.contains("inner Hessian (#2647)")).collect();
+    assert_eq!(hits.len(), 1, "{:?}", m3.warnings);
+    let drop = run(BloqMethod::Drop, None);
+    assert!(
+        !drop.warnings.iter().any(|w| w.contains("inner Hessian (#2647)")),
+        "{:?}",
+        drop.warnings
+    );
+}
+
+fn focei_m3_message(model: &CompiledModel, options: &FitOptions) -> Option<String> {
+    check_model_options(model, options).into_iter().find(|d| d.code == FOCEI_M3).map(|d| d.message)
+}
+
+/// SAEM's estimates do not use the FOCEI `H̃`, but `saem_ofv = focei` reports its marginal
+/// as the OFV, so the warning fires with the OFV-only message, and only then.
+#[test]
+fn focei_m3_warning_covers_saem_ofv_focei_only() {
+    let saem = || {
+        let (model, mut options) = focei_m3_case();
+        options.methods = vec![EstimationMethod::Saem];
+        options.saem_ofv = crate::types::SaemOfv::Focei;
+        (model, options)
+    };
+    let (model, options) = saem();
+    let msg = focei_m3_message(&model, &options).expect("saem_ofv = focei must warn");
+    assert!(msg.contains("SAEM estimates are not affected"), "{msg}");
+    assert!(!msg.contains("biases omega"), "{msg}");
+
+    // The default SAEMOBJ, and the quadrature / IS readouts, do not use H̃.
+    for ofv in [crate::types::SaemOfv::Saem, crate::types::SaemOfv::Agq, crate::types::SaemOfv::Imp]
+    {
+        let (model, mut options) = saem();
+        options.saem_ofv = ofv;
+        assert!(focei_m3_message(&model, &options).is_none(), "saem_ofv = {ofv:?} must not warn");
+    }
+    // Without interaction the FOCE (Sheiner–Beal) objective is reported.
+    let (model, mut options) = saem();
+    options.interaction = false;
+    assert!(focei_m3_message(&model, &options).is_none(), "non-interaction SAEM must not warn");
+    // An evaluator stage after SAEM owns the OFV; `saem_ofv` is not read.
+    let (model, mut options) = saem();
+    options.methods = vec![EstimationMethod::Saem, EstimationMethod::Imp];
+    options.imp_eval_only = true;
+    assert!(focei_m3_message(&model, &options).is_none(), "[saem, imp] eval-only must not warn");
+    // Additive error: no bias to report.
+    let (mut model, options) = saem();
+    model.error_spec = crate::types::ErrorSpec::Single(crate::types::ErrorModel::Additive);
+    assert!(focei_m3_message(&model, &options).is_none(), "additive SAEM must not warn");
+}

@@ -255,7 +255,7 @@ On *analytical* (closed-form 1-/2-/3-cpt) models, **IIV-on-residual-error** (`ii
 
 #### M3 BLOQ under IOV {#analytic-scope-m3-iov}
 
-**M3 BLOQ combined with inter-occasion variability** is analytic across the full estimator matrix on closed-form models (FOCEI since #580; non-interaction **FOCE** and the triple **M3 + IOV + `iiv_on_ruv`** since #591): the censored `−logΦ((LLOQ−f)/√v)` data term and its `f`-derivatives ride the stacked `[η_bsv, κ]` assembly — entering the data gradient, the true inner Hessian, and (since #486) the Laplace `H̃` at FOCEI order, consistently with quantified rows and exactly as on the non-IOV M3 path. Under FOCEI the inner EBE and the outer θ/Ω/σ gradient match reconverged FD of the censored FOCEI marginal; under FOCE the censored rows leave the augmented Sheiner–Beal marginal and re-enter as the marginal tail probability `−logΦ((LLOQ−f0)/√R̃ⱼⱼ)`, R̃ⱼⱼ = HⱼΣ_bHⱼᵀ + R⁰ⱼ — the **same linearized-marginal moments the quantified rows use** (#646), matching the way Monolix's linearization likelihood treats censored data — so plain FOCE stays a consistent Sheiner–Beal objective for the whole subject (no silent promotion to FOCEI). FOCEI (a *conditional* first-order method) instead keeps the censored term at the conditional `f(η̂)`/`R⁰`, so FOCE-M3 and FOCEI-M3 are genuinely different optima. FOCEI is the conditional-family method NONMEM's `METHOD=1 LAPLACE` M3 belongs to (NONMEM cannot run M3 without LAPLACE) — but ferx's FOCEI drops the `∂²f/∂η²` second-order term that full Laplace keeps, so it matches NONMEM's Laplace M3 only **up to that FOCEI-vs-Laplace term** (ferx has no full-Laplace M3 mode yet). The ODE engine serves the same combinations, the M3 + IOV + `iiv_on_ruv` triple included.
+**M3 BLOQ combined with inter-occasion variability** is analytic across the full estimator matrix on closed-form models (FOCEI since #580; non-interaction **FOCE** and the triple **M3 + IOV + `iiv_on_ruv`** since #591): the censored `−logΦ((LLOQ−f)/√v)` data term and its `f`-derivatives ride the stacked `[η_bsv, κ]` assembly — entering the data gradient, the true inner Hessian, and (since #486) the Laplace `H̃` at FOCEI order, consistently with quantified rows and exactly as on the non-IOV M3 path. Under FOCEI the inner EBE and the outer θ/Ω/σ gradient match reconverged FD of the censored FOCEI marginal; under FOCE the censored rows leave the augmented Sheiner–Beal marginal and re-enter as the marginal tail probability `−logΦ((LLOQ−f0)/√R̃ⱼⱼ)`, R̃ⱼⱼ = HⱼΣ_bHⱼᵀ + R⁰ⱼ — the **same linearized-marginal moments the quantified rows use** (#646), matching the way Monolix's linearization likelihood treats censored data — so plain FOCE stays a consistent Sheiner–Beal objective for the whole subject (no silent promotion to FOCEI). FOCEI (a *conditional* first-order method) instead keeps the censored term at the conditional `f(η̂)`/`R⁰`, so FOCE-M3 and FOCEI-M3 are genuinely different optima. FOCEI is the conditional-family method NONMEM's `METHOD=1 LAPLACE` M3 belongs to (NONMEM cannot run M3 without LAPLACE) — but ferx's FOCEI drops the `∂²f/∂η²` second-order term that full Laplace keeps, so it matches NONMEM's Laplace M3 only **up to that FOCEI-vs-Laplace term** (`method = laplace` keeps it). Under a residual variance that depends on the prediction, FOCEI-M3 is biased; see [FOCEI with M3](#focei-m3-prediction-dependent-variance). The ODE engine serves the same combinations, the M3 + IOV + `iiv_on_ruv` triple included.
 
 #### Output scaling {#analytic-scope-output-scaling}
 
@@ -501,6 +501,27 @@ $$
 FOCEI is more accurate when the residual variance depends on the predicted value (proportional or combined error models), because it captures the interaction between random effects and residual error.
 
 > Almquist, J., et al. (2015). *Comparison of maximum a posteriori and conditional likelihood estimation in the FOCE method.* PAGE 24, Abstr 3516.
+
+### FOCEI with M3 under a prediction-dependent variance {#focei-m3-prediction-dependent-variance}
+
+**Do not combine `method = focei` with `bloq_method = m3` when the residual variance depends on the prediction**: proportional, combined, or any error model whose variance changes with $f$. Use AGQ (`method = laplace` with `n_agq > 1`) instead. Plain `method = laplace`, which is how NONMEM runs M3, removes the OFV error but underestimated ω² on the design below. With additive error the censored curvature stays positive and this bias does not arise; on that design, whose prediction is linear in η, FOCEI coincided with Laplace. `ferx check` and `fit()` report this combination as `W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE`. It also fires for `gn` or `gn_hybrid` with interaction, and for `focei` with `n_agq > 1`, whose quadrature grid is scaled by the same inner Hessian. The estimator fix is open in [#2647](https://github.com/FeRx-NLME/ferx-core/issues/2647).
+
+FOCEI weights each quantified row in the inner Hessian by its expected curvature, and each censored row by its observed curvature $-\partial^2 \log\Phi(z)/\partial f^2$, with $z = (\mathrm{LLOQ} - f)/\sqrt{R(f)}$. When $R$ grows with $f$, that curvature turns negative once the prediction is above the LLOQ. At a proportional CV of 0.3 and LLOQ 3.5 it is 0.422 at $f = 3$, −0.013 at $f = 4$ and −0.11 at $f = 5$ and 6. A negative weight shrinks the inner Hessian, so the FOCEI Gaussian is too wide: ω² is biased up and the OFV down.
+
+Measured in ferx (#2647): $y = \theta + \eta + \varepsilon$, θ = 5, ω² = 1, 100 subjects with 4 observations each, 10 simulated datasets per condition. Each entry is the mean difference from a `laplace` fit with `n_agq = 21` of the same dataset, with the range over the 10 datasets.
+
+| condition | method | ω² | ΔOFV |
+|---|---|---|---|
+| proportional CV 0.3, LLOQ 3.5 (22 % censored) | `focei` | +8.6 % (+2.2, +14.5) | −15.3 (−18.8, −11.1) |
+| same, censored curvature floored at 0 (prototype) | `focei` | +7.7 % | −13.7 |
+| same | `laplace` | −9.7 % | +1.3 |
+| same draws, uncensored | `focei` | +0.3 % | +3.2 |
+| additive SD 1.5, LLOQ 3.5 (23 % censored) | `focei` | −0.3 % | +0.1 |
+| additive SD 1.5, LLOQ 5 (50 % censored) | `focei` | −1.7 % | +0.4 |
+
+The uncensored control isolates the censoring: it removes the ω² bias and the OFV deficit. Flooring the censored curvature at zero removes little of the bias, because most of it comes from mixing observed curvature on censored rows with expected curvature on quantified ones. On this small design `laplace` itself underestimates ω²; AGQ with `n_agq = 11` agreed with `n_agq = 21` to within 0.005 OFV and 0.02 % in ω².
+
+Not yet measured: `iiv_on_ruv` with additive error (its censored cross terms mix observed and expected curvature the same way), and `focei` with `n_agq > 1`. SAEM's estimates are not affected. Under `saem_ofv = focei` its reported OFV is the FOCEI-M3 marginal and carries the same deficit, and the warning fires with an OFV-only message; the default `saem_ofv` (NONMEM's SAEM objective), `agq` and `imp` are not affected, unless their read-out fails and the fit falls back to the FOCE/Laplace OFV, which it reports in a separate warning. Under multiple endpoints the warning fires when any endpoint's variance depends on the prediction.
 
 ## Optimizer Options
 

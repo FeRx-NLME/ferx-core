@@ -70,6 +70,22 @@ The only two lines that differ from a plain fit are `bloq_method = m3` in
 `[fit_options]` and the added `CENS` column in the CSV. Nothing else in the
 model changes.
 
+::: {.callout-warning}
+## FOCEI with M3 and proportional error is biased
+
+This example runs `method = focei` with `bloq_method = m3` and proportional error.
+That combination biases ω² up and the OFV down whenever the residual variance depends
+on the prediction ([#2647](https://github.com/FeRx-NLME/ferx-core/issues/2647)). On a
+simulated design with 22 % of rows censored at a proportional CV of 0.3, ω² came out
+8.6 % high and the OFV 15.3 low against AGQ. Here only 10 of 110 observations (9 %) are
+censored, and the estimates below still match NONMEM's LAPLACE M3 to ~4 significant
+figures. For M3 with proportional or combined error, prefer AGQ (`method = laplace`
+with `n_agq > 1`); plain `laplace` (what NONMEM uses for M3) fixes the OFV but can
+underestimate ω² on sparse designs. Additive error is not affected by this bias.
+The fit reports this as `W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE`. See
+[FOCEI with M3](../estimation/foce.qmd#focei-m3-prediction-dependent-variance).
+:::
+
 ## Running
 
 ```bash
@@ -124,11 +140,14 @@ diagnostics always describe the likelihood that was actually fitted (#1499).
   with INTER). Both have exact analytic gradients. On warfarin BLOQ the two land at
   meaningfully different `TVKA` (FOCE ≈ 0.71, FOCEI ≈ 0.81), exactly as the
   corresponding NONMEM runs do — pick the method to match your reference fit.
+  Under proportional or combined error, prefer AGQ over `focei` (see the warning
+  above).
   (Earlier versions silently promoted censored subjects to FOCEI under
   `method = foce`.)
 - **Gauss-Newton caveat.** With `method = gn` or `gn_hybrid`, the BHHH
   information-matrix approximation degrades as the BLOQ fraction grows (each
   censored row carries less Fisher information than its Gaussian counterpart).
-  A warning is emitted; for >20% censoring prefer `focei`.
+  A warning is emitted; for >20% censoring prefer AGQ (`laplace` with `n_agq > 1`),
+  or `focei` under additive error.
 - **SAEM** optimizes θ/σ with M3 in the M-step directly, so no special handling
   is required beyond setting `bloq_method = m3`.
