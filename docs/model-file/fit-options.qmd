@@ -680,6 +680,13 @@ and does not void its subject's NPDE (#1499). NPDE also requires more replicates
 has observations (`npde_nsim > n_obs`) for a full-rank simulated covariance;
 otherwise that subject's NPDE is `NaN` (NPD is still computed).
 
+The fit reports each case. `W_NPDE_CENSORED_SUBJECTS` counts the subjects left without
+an NPDE by an M3-censored row, and the share of the observations they hold. Imputing
+the censored rows, so that these subjects are scored, is planned for 0.6.0 (#3575).
+`W_NPDE_RANK_DEFICIENT` counts the other subjects with `npde_nsim ≤ n_obs` and names the
+count `npde_nsim` must exceed to score them all. Both also come from `compute_npde_npd_diag()`
+(#3573).
+
 ### Time-to-event records {#npde-tte-records}
 
 With `npde_nsim > 0` a **single-event** time-to-event record gets a score in the

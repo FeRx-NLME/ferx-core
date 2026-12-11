@@ -3144,11 +3144,14 @@ fn fit_inner(
             options.npde_match,
         )?;
         // The reference distribution's flip-flop count (#1928) has no other channel: the
-        // η = 0 refusal and the #785 EBE warning never see the reference draws. Only that
-        // one — the no-occasion warning is the fit's own, already reported for the fit.
-        result
-            .warnings
-            .extend(npde_warnings.into_iter().filter(|w| w.starts_with("W_SIMULATED_FLIP_FLOP")));
+        // η = 0 refusal and the #785 EBE warning never see the reference draws. So do the
+        // counts of subjects left without an NPDE (#3573). Not the no-occasion warning:
+        // that one is the fit's own, already reported for the fit.
+        result.warnings.extend(npde_warnings.into_iter().filter(|w| {
+            ["W_SIMULATED_FLIP_FLOP", "W_NPDE_CENSORED_SUBJECTS", "W_NPDE_RANK_DEFICIENT"]
+                .iter()
+                .any(|code| w.starts_with(code))
+        }));
         for (sr, sn) in subjects.iter_mut().zip(per_subj) {
             sr.npde = sn.npde;
             sr.npd = sn.npd;
