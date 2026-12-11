@@ -31,6 +31,10 @@ use std::collections::HashMap;
 /// ([`SuppliedEtas::with_kappas`], or [`SuppliedEtas::from_fit`] on an IOV fit). Only
 /// [`simulate_at_etas_diag`](crate::simulate_at_etas_diag) reads them; an adaptive run
 /// draws κ.
+///
+/// From [`SuppliedEtas::from_fit`] it also carries the fit's ODE solver settings, which every
+/// run at these η integrates at (#3565). So it is not equal to the same rows from
+/// [`SuppliedEtas::from_table`], which run at the model's own settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SuppliedEtas {
     ids: Vec<String>,
@@ -39,7 +43,8 @@ pub struct SuppliedEtas {
     index: HashMap<String, usize>,
     kappas: Option<SuppliedKappas>,
     /// The ODE settings of the fit the η came from ([`from_fit`](Self::from_fit)), which a
-    /// run at them integrates at (#3565); `None` for a table.
+    /// run at them integrates at (#3565); `None` for a table. Part of the derived equality:
+    /// η from a fit and the same rows from a table run differently, so they are not equal.
     fit_ode: Option<crate::ScoringSettings>,
 }
 

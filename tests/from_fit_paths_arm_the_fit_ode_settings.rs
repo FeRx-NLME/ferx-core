@@ -72,23 +72,41 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// The name and visibility of a function declared on `line`, if it declares one.
 fn declared_fn(line: &str) -> Option<(String, bool)> {
-    let t = line.trim_start();
-    let (is_pub, rest) = if let Some(r) = t.strip_prefix("pub fn ") {
-        (true, r)
-    } else if let Some(r) = t.strip_prefix("fn ") {
-        (false, r)
+    let mut t = line.trim_start();
+    let is_pub = t.starts_with("pub ");
+    if let Some(r) = t.strip_prefix("pub ") {
+        t = r;
     } else if t.starts_with("pub(") {
-        (false, t.split_once(") fn ")?.1)
-    } else {
-        return None;
-    };
+        t = t.split_once(") ")?.1;
+    }
+    for qualifier in ["const ", "async ", "unsafe ", "extern \"C\" "] {
+        t = t.strip_prefix(qualifier).unwrap_or(t);
+    }
+    let rest = t.strip_prefix("fn ")?;
     let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
     (!name.is_empty()).then_some((name, is_pub))
 }
 
-/// The text between a signature's parameter parentheses.
+/// The text between a signature's parameter parentheses, after any generic parameters (whose
+/// `Fn(..)` bounds hold parentheses of their own). A `->` inside a bound is not a closing `>`.
 fn parameters(signature: &str) -> String {
-    let Some(open) = signature.find('(') else { return String::new() };
+    let Some(name_end) = signature.find("fn ").map(|k| k + 3) else { return String::new() };
+    let mut angle = 0;
+    let mut prev = ' ';
+    let mut open = None;
+    for (k, c) in signature[name_end..].char_indices() {
+        match c {
+            '<' => angle += 1,
+            '>' if prev != '-' => angle -= 1,
+            '(' if angle == 0 => {
+                open = Some(name_end + k);
+                break;
+            }
+            _ => {}
+        }
+        prev = c;
+    }
+    let Some(open) = open else { return String::new() };
     let mut depth = 0;
     for (k, c) in signature[open..].char_indices() {
         match c {
@@ -166,6 +184,16 @@ fn api_functions() -> Vec<Fn> {
         .collect()
 }
 
+/// Whether `body` arms the fit's settings for its own extent: the guard bound to a name (a
+/// `let _ =` drops it at once) and handed a record (`None` arms nothing).
+fn arms(body: &str) -> bool {
+    body.lines().map(str::trim).any(|t| {
+        let named = t.strip_prefix("let _").is_some_and(|r| r.starts_with(char::is_alphanumeric));
+        let argument = t.split_once(ARM).map(|(_, a)| a.trim_start());
+        named && argument.is_some_and(|a| !a.starts_with("None"))
+    })
+}
+
 /// What is wrong with `fns` against [`CLASSIFIED`]; empty when every path arms.
 fn offenders(fns: &[Fn]) -> Vec<String> {
     let by_name = |name: &str| -> Vec<&Fn> { fns.iter().filter(|f| f.name == name).collect() };
@@ -181,7 +209,7 @@ fn offenders(fns: &[Fn]) -> Vec<String> {
             continue;
         };
         let reached = match path {
-            Arms => f.body.contains(ARM),
+            Arms => arms(&f.body),
             Via(chain) => {
                 let mut caller = f.body.as_str();
                 chain.iter().all(|next| {
@@ -194,7 +222,7 @@ fn offenders(fns: &[Fn]) -> Vec<String> {
                         }
                         _ => false,
                     }
-                }) && caller.contains(ARM)
+                }) && arms(caller)
             }
             Inert(why) => !why.is_empty(),
         };
@@ -203,8 +231,10 @@ fn offenders(fns: &[Fn]) -> Vec<String> {
         }
     }
     for (name, _) in CLASSIFIED {
-        if !in_scope.iter().any(|f| f.name == *name) {
-            out.push(format!("`{name}` is classified but no longer in scope: drop its entry"));
+        match in_scope.iter().filter(|f| f.name == *name).count() {
+            0 => out.push(format!("`{name}` is classified but no longer in scope: drop its entry")),
+            1 => {}
+            n => out.push(format!("`{name}` names {n} entry points: one classification each")),
         }
     }
     out
@@ -264,6 +294,26 @@ fn an_unclassified_entry_point_and_a_stale_entry_redden_the_guard() {
     let found = offenders(&fns);
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].contains("`from_fit` is classified but no longer in scope"));
+
+    // A second `from_fit` elsewhere would inherit `Inert` by name: refused as ambiguous.
+    let src = "pub fn from_fit(fit: &FitResult) -> Vec<f64> {\n    integrate(fit)\n}\n";
+    let mut fns = api_functions();
+    fns.extend(functions(src, "synthetic.rs"));
+    let found = offenders(&fns);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("`from_fit` names 2 entry points"));
+}
+
+/// An arm that is not in force for the body does not count: a guard dropped at once, or no
+/// record handed over. A named guard over a record does.
+#[test]
+fn only_an_arm_in_force_counts() {
+    assert!(arms(
+        "    let _ode = super::ode_abstol::arm_fit_ode_settings(etas.fit_ode_settings());"
+    ));
+    assert!(!arms("    let _ = super::ode_abstol::arm_fit_ode_settings(etas.fit_ode_settings());"));
+    assert!(!arms("    let _ode = super::ode_abstol::arm_fit_ode_settings(None);"));
+    assert!(!arms("    super::ode_abstol::arm_fit_ode_settings(etas.fit_ode_settings());"));
 }
 
 /// The scan's own failure mode: a `#[cfg(test)]` item in the middle of a file must not end the
@@ -278,4 +328,10 @@ fn the_scan_skips_test_items_but_not_what_follows_them() {
     let src = "pub fn produce(x: (u8, u8)) -> Result<FitResult, E> {\n}\n";
     let f = &functions(src, "s.rs")[0];
     assert_eq!(f.params, "x: (u8, u8)");
+
+    // Generic bounds hold parentheses, and `->`, of their own; qualifiers do not hide a fn.
+    let src = "pub async fn g<C: Fn(u8) -> u8>(fit: &FitResult) -> u8 {\n}\n";
+    let f = &functions(src, "s.rs")[0];
+    assert!(f.is_pub && f.name == "g", "{}", f.name);
+    assert_eq!(f.params, "fit: &FitResult");
 }

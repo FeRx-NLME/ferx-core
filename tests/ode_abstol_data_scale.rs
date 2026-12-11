@@ -7,8 +7,9 @@
 
 use ferx_core::estimation::uncertainty_samples::fitted_params_from_result;
 use ferx_core::{
-    fit, predict, prepare_run, simulate_at_etas_diag, simulate_with_uncertainty, FitOptions,
-    FitResult, PreparedRun, SimulateOptions, SimulateUncertaintyOptions, SuppliedEtas,
+    fit, predict, prepare_run, simulate_adaptive_from_spec_with_inputs, simulate_at_etas_diag,
+    simulate_with_uncertainty, AdaptiveInputs, AdaptiveSimulateOptions, FitOptions, FitResult,
+    PreparedRun, SimulateOptions, SimulateUncertaintyOptions, SuppliedEtas,
 };
 
 const TIMES: [f64; 8] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0];
@@ -212,9 +213,9 @@ fn an_uncertainty_simulation_runs_at_the_fits_reltol() {
     assert_eq!(simulate(&synced, &tight), from_tight);
 }
 
-/// The fit's subjects simulated at their EBEs (`SuppliedEtas::from_fit`) get the fit's IPRED:
-/// the η carry the fit's ODE settings (#3565), so the rows are the fit's bit for bit. Without the record they integrate at the
-/// model's tolerance, which on these ×1e-4 units is not the fit's.
+/// The fit's subjects simulated at their EBEs (`SuppliedEtas::from_fit`) get the fit's IPRED: the η
+/// carry the fit's ODE settings (#3565), so the rows are the fit's bit for bit. Without the record
+/// they integrate at the model's tolerance, which on these ×1e-4 units is not the fit's.
 #[test]
 fn simulating_at_the_fits_etas_reproduces_its_ipred() {
     let p = prepared(UNIT, "");
@@ -233,6 +234,95 @@ fn simulating_at_the_fits_etas_reproduces_its_ipred() {
             assert_eq!(got.len(), s.ipred.len(), "subject {}: row count", s.id);
             for (g, w) in got.iter().zip(&s.ipred) {
                 assert!(g.is_finite() && w.is_finite(), "subject {}: {g} vs {w}", s.id);
+                let rel = (g / w - 1.0).abs();
+                assert!(rel.is_finite(), "subject {}: {g} vs {w}", s.id);
+                worst = worst.max(rel);
+            }
+        }
+        worst
+    };
+    let with_record = worst(&result);
+    let mut legacy = result.clone();
+    legacy.scoring_settings = None;
+    let without = worst(&legacy);
+    println!("worst relative IPRED difference: with record {with_record:e}, without {without:e}");
+    // Measured (macOS arm64): 0 (bit for bit) and 0.48.
+    assert_eq!(with_record, 0.0, "{with_record:e}");
+    assert!(without > 1e-4, "no straddle: {without:e}");
+}
+
+/// A `[derived]` integral of a from-fit simulation is the fit's: its per-subject fan-out runs
+/// on workers that carry the fit's ODE settings (#3565 review, finding 1). Without the record
+/// it is the model's tolerance's.
+#[test]
+fn derived_columns_at_the_fits_etas_match_the_fit() {
+    let p = prepared(UNIT, "[derived]\n  AUC = integral(IPRED, from=0, to=24)\n");
+    let result = run(&p);
+    let model = &p.parsed.model;
+    let params = fitted_params_from_result(&result, model).expect("params");
+    let fit_auc: Vec<f64> = result
+        .subjects
+        .iter()
+        .map(|s| {
+            let (_, col) = s.extra_columns.iter().find(|(n, _)| n == "AUC").expect("AUC column");
+            col[0]
+        })
+        .collect();
+    let worst = |r: &FitResult| -> f64 {
+        let etas = SuppliedEtas::from_fit(r, model).expect("etas");
+        let opts = SimulateOptions { seed: Some(1), ..Default::default() };
+        let out = simulate_at_etas_diag(model, &p.population, &params, &etas, 1, &opts)
+            .expect("simulates");
+        let k = out.parameters.derived_names.iter().position(|n| n == "AUC").expect("AUC");
+        let mut worst = 0.0_f64;
+        for (s, want) in r.subjects.iter().zip(&fit_auc) {
+            let row = out.parameters.rows.iter().find(|row| row.id == s.id).expect("row");
+            let rel = (row.derived[k] / want - 1.0).abs();
+            assert!(rel.is_finite(), "subject {}: {} vs {want}", s.id, row.derived[k]);
+            worst = worst.max(rel);
+        }
+        worst
+    };
+    let with_record = worst(&result);
+    let mut legacy = result.clone();
+    legacy.scoring_settings = None;
+    let without = worst(&legacy);
+    println!("worst relative AUC difference: with record {with_record:e}, without {without:e}");
+    // Measured (macOS arm64): 0 (bit for bit) and 1.0e-4.
+    assert_eq!(with_record, 0.0, "{with_record:e}");
+    assert!(without > 1e-5, "no straddle: {without:e}");
+}
+
+/// An adaptive run at the fit's η (`AdaptiveInputs::with_etas(SuppliedEtas::from_fit)`) integrates
+/// at the fit's ODE settings (#3565 review, finding 2). The controller holds, so the run is the
+/// fit's regimen and its IPRED the fit's; without the record it is the model's tolerance's.
+#[test]
+fn an_adaptive_run_at_the_fits_etas_matches_its_ipred() {
+    let hold = format!(
+        "[adaptive_dosing]\n  observe = central\n  at = [0]\n  start_dose = {}\n  \
+         route = bolus(cmt=1)\n  dose_bounds = [0, 1]\n  when signal >= 0 : hold\n",
+        20.0 * UNIT
+    );
+    let p = prepared(UNIT, &hold);
+    let result = run(&p);
+    let model = &p.parsed.model;
+    let spec = p.parsed.adaptive_dosing.as_ref().expect("[adaptive_dosing] present");
+    let params = fitted_params_from_result(&result, model).expect("params");
+    let worst = |r: &FitResult| -> f64 {
+        let etas = SuppliedEtas::from_fit(r, model).expect("etas");
+        let inputs = AdaptiveInputs::new(&params).with_etas(&etas);
+        let mut opts = AdaptiveSimulateOptions::default();
+        opts.seed = Some(1);
+        let out =
+            simulate_adaptive_from_spec_with_inputs(model, &p.population, &inputs, 1, spec, &opts)
+                .expect("adaptive run");
+        assert!(out.ledger.is_empty(), "the controller holds throughout");
+        let mut worst = 0.0_f64;
+        for s in &r.subjects {
+            let got: Vec<f64> =
+                out.trajectories.iter().filter(|t| t.id == s.id).map(|t| t.ipred).collect();
+            assert_eq!(got.len(), s.ipred.len(), "subject {}: row count", s.id);
+            for (g, w) in got.iter().zip(&s.ipred) {
                 let rel = (g / w - 1.0).abs();
                 assert!(rel.is_finite(), "subject {}: {g} vs {w}", s.id);
                 worst = worst.max(rel);

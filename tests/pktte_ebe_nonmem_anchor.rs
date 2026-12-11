@@ -180,3 +180,35 @@ fn ebes_and_the_curve_at_them_match_nonmem() {
         "(iii) h at ferx η̂ vs NONMEM HAZ: worst rel {wz:.3e} (measured 6.71e-9, Linux)"
     );
 }
+
+/// The curve at a fit's η (`SuppliedEtas::from_fit`) integrates at the fit's recorded ODE
+/// settings (#3565 review, finding 2), not the model's. The record is loosened to
+/// `ode_reltol = 1e-5` against the model's pinned `1e-9`: the curve then equals one on a model
+/// synced to the record, and differs from one without it.
+#[test]
+fn the_curve_at_the_fits_etas_integrates_at_its_settings() {
+    let (parsed, pop) = load();
+    let m = &parsed.model;
+    let opts = FitOptions { run_covariance_step: false, ..parsed.fit_options.clone() };
+    let mut fitted = fit(m, &pop, &m.default_params, &opts).expect("inner-only fit");
+    let grid = grid(&nonmem_rows());
+    let bits = |model: &ferx_core::types::CompiledModel, r: &ferx_core::FitResult| -> Vec<u64> {
+        let etas = SuppliedEtas::from_fit(r, model).expect("etas");
+        predict_survival_at_etas_diag(model, &pop, &model.default_params, &etas, &grid)
+            .expect("individual curves")
+            .results
+            .iter()
+            .flat_map(|row| {
+                assert!(row.cum_hazard.is_finite(), "subject {}: non-finite H", row.id);
+                [row.cum_hazard.to_bits(), row.hazard.to_bits()]
+            })
+            .collect()
+    };
+    fitted.scoring_settings.as_mut().expect("a fit records its settings").ode_reltol = 1e-5;
+    let loose = bits(m, &fitted);
+    let mut synced = parse_full_model(&std::fs::read_to_string(MODEL).unwrap()).unwrap();
+    let record = fitted.scoring_settings.take().unwrap();
+    synced.model.sync_ode_solver_opts(&record.ode_options(&synced.fit_options));
+    assert_eq!(bits(&synced.model, &fitted), loose, "the record's settings did not run");
+    assert_ne!(bits(m, &fitted), loose, "the reltol does not show: no straddle");
+}

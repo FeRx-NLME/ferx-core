@@ -428,8 +428,10 @@ impl ScoringSettings {
     }
 
     /// `options` with its six ODE solver fields replaced by this record's: the settings a run
-    /// from the fit integrates at (#3565). Every path that starts from a fit goes through
-    /// this one mapping, so they cannot disagree on which fields a fit carries.
+    /// from the fit integrates at (#3565). The from-fit simulation paths arm it, and the R
+    /// wrapper passes it to `CompiledModel::sync_ode_solver_opts`, so they cannot disagree on
+    /// which fields a fit carries. For arming or syncing only: as fit options for a model that
+    /// integrates nothing, its ODE keys are unused.
     ///
     /// `ode_abstol` is marked as set: the record holds the tolerance that ran, which on small
     /// data is the default scaled down (#2960), so it must win over a model file's value

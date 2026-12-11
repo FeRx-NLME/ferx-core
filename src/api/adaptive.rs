@@ -1005,8 +1005,8 @@ where
     crate::dosing::clear_ss_nonconvergence_warnings();
     let params = inputs.params;
     // A run from a fit (its uncertainty draws, or its η) integrates at that fit's ODE settings
-    // (#2960, #3565); the two inputs exclude each other. Arming this thread reaches every
-    // subject: the subject loop is serial.
+    // (#2960, #3565); the two inputs exclude each other. The subject loop is serial; a fan-out
+    // takes the armed settings to its workers (`pool::install_on_pool_sized`).
     let fit_ode = match (inputs.uncertainty, inputs.etas) {
         (Some((fit, _)), _) => fit.scoring_settings.as_ref(),
         (None, Some(etas)) => etas.fit_ode_settings(),
