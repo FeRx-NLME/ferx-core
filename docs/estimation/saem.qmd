@@ -622,6 +622,25 @@ All three solve the same problem — same objective, packed space, bounds and to
 they move to the same optimum; they are not a different estimator. An explicit `newton` on
 a model outside its scope still warns and runs `bobyqa`; `auto` does not.
 
+##### θ-free residual magnitudes {#saem-mstep-theta-free-magnitude}
+
+Newton's scope includes a residual magnitude that reads no θ (#3064): `weight = SE`, the MBMA
+weighting, reads no θ, so θ reaches the residual variance only through the prediction and the
+expected information keeps its closed form
+(checked against the observed Hessian on paired residuals). Before, every magnitude was
+excluded, and since BOBYQA runs to tolerance an SE-weighted MBMA fit paid for it in full.
+Measured on macOS arm64, SAEM fit time (median) and importance-sampled −2 log L
+(`saem_ofv = imp`, mean over seeds), `auto` (now Newton) against `bobyqa`:
+
+| Model | Seeds | `auto` | `bobyqa` | −2 log L, `auto` | −2 log L, `bobyqa` |
+|---|---|---|---|---|---|
+| `mbma_placebo` (ferx-r example, `weight = SE`, 22 θ, arm κ) | 5 | 0.17 s | 7.2 s | 98.01 | 98.34 |
+| naproxen MBMA in the `weight = WPSE` form (7 θ) | 25 | 0.10 s | 0.45 s | −172.00 | −172.05 |
+
+Paired by seed, `auto` − `bobyqa` is −0.32 (standard error 0.35) on `mbma_placebo` and 0.05
+(standard error 0.23) on naproxen: the same objective within seed noise. A magnitude that reads a θ, such as `σ·(1 + THETA·X)`, moves the variance
+directly and stays outside the scope.
+
 ##### Budget and scope {#saem-mstep-optimizer-budget}
 
 BOBYQA runs to its tolerance (`1e-7` relative) wherever it runs: `bobyqa` itself, the
@@ -636,7 +655,8 @@ SAEM's mixture arm (which keeps its pre-#1415 configuration) keep `maxiter · (n
 
 `newton` serves exactly the models whose expected information has a closed form from the
 adjoint: the adjoint in scope, a plain Gaussian likelihood (no M3 censoring, TTE endpoint,
-`block_sigma` residual correlation, `[covariate_nn]` θ or residual magnitude), and not a
+`block_sigma` residual correlation, `[covariate_nn]` θ or residual magnitude that reads a θ),
+and not a
 mixture (SAEM, IMP and IMPMAP alike). IOV is inside it. This is decided once per fit; on any
 other model the M-step runs `bobyqa`, and a warning in the fit's `warnings` names the
 property that put the model out of scope. Fisher scoring is never run on finite-difference
@@ -923,7 +943,8 @@ other **shrinks** it by averaging more draws into the one it forms. Both are
 Both are restricted to the plain Gaussian residual scope the expected
 information has a closed form on: no IOV, no [mixture](mixture.qmd), no M3, no
 time-to-event endpoint, no `block_sigma` residual correlation, no
-`[covariate_nn]` θ, no residual magnitude. FREM is in scope since #1421, which
+`[covariate_nn]` θ, no residual magnitude that reads a θ. A θ-free magnitude (`weight = SE`, the
+MBMA form) leaves θ reaching the variance only through the prediction and is in scope since #3064. FREM is in scope since #1421, which
 fixed the σ score of its covariate pseudo-observations. A model outside it keeps
 the historical solver and says so by name in the fit's warnings.
 

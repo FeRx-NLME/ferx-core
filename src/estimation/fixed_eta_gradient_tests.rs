@@ -1124,9 +1124,13 @@ fn fisher_information_zeroes_a_pinned_coordinate() {
 #[test]
 fn fisher_information_is_withheld_outside_the_gaussian_scope() {
     use crate::types::DoseEvent;
-    let model = crate::parser::model_parser::parse_model_string(crate::test_models::ONE_CPT_IV_14)
-        .expect("magnitude fixture parses");
-    assert!(model.has_custom_ruv_magnitude());
+    // A magnitude that reads a θ (#3064): θ reaches `V` directly. (`ONE_CPT_IV_14` itself reads
+    // only the covariate, which keeps the information: see the test below.)
+    let src = crate::test_models::ONE_CPT_IV_14
+        .replace("(1.0 + 0.5 * WPSE)", "(1.0 + TVV / 20.0 * WPSE)");
+    let model =
+        crate::parser::model_parser::parse_model_string(&src).expect("magnitude fixture parses");
+    assert!(model.has_custom_ruv_magnitude() && model.has_theta_dependent_ruv_magnitude());
     let theta = vec![1.0f64, 10.0];
     let sigma_values = vec![0.10f64, 0.50];
     let n_theta = theta.len();
@@ -2739,6 +2743,119 @@ fn a_fully_pinned_theta_block_skips_the_adjoint_and_keeps_the_sigma_score() {
     assert!(g_free[0].abs() > 1e-6 && g_one[1] == g_free[1]);
 }
 
+/// #3064 review r1 (finding 1): the IOV information under a θ-free magnitude, against the
+/// closed form. `proportional(PROP_ERR * W)` with a per-row `W ≠ 1` gives `V = σ²W²f²`, so
+/// `dV/df = 2σ²W²f` and `∂V/∂log σ = 2V`: every term of `f_a f_b / V + ½ V_a V_b / V²` carries
+/// `W`. Before the fix the σ row of the IOV information dropped the multiplier (`∂V/∂log σ`
+/// read as `2V/W²`), so the σσ entry came out `W⁴` too small and the θσ entries `W²` too small
+/// while the θθ block stayed right; `W` varies from 0.5 to 3 here, so neither cancels.
+#[test]
+fn the_iov_information_is_exact_under_a_theta_free_magnitude() {
+    use crate::types::DoseEvent;
+    let model = crate::parser::model_parser::parse_model_string(
+        "[parameters]\n  theta TVCL(5.0, 0.1, 50.0)\n  theta TVV(50.0, 5.0, 500.0)\n  \
+         omega ETA_CL ~ 0.09\n  kappa KAPPA_CL ~ 0.04\n  sigma PROP_ERR ~ 0.1 (sd)\n\
+         [individual_parameters]\n  CL = TVCL * exp(ETA_CL + KAPPA_CL)\n  V = TVV\n\
+         [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\
+         [error_model]\n  DV ~ proportional(PROP_ERR * W)\n\
+         [covariates]\n  W continuous\n",
+    )
+    .expect("fixture parses");
+    assert!(model.has_custom_ruv_magnitude() && !model.has_theta_dependent_ruv_magnitude());
+    let w = [0.5f64, 2.0, 3.0, 1.5, 2.5, 0.8];
+    let subject = Subject {
+        id: "1".into(),
+        doses: vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+        ],
+        dose_occasions: vec![1, 2],
+        occasions: vec![1, 1, 1, 2, 2, 2],
+        obs_cmts: vec![1; 6],
+        cens: vec![0; 6],
+        obs_times: vec![1.0, 3.0, 6.0, 13.0, 16.0, 20.0],
+        observations: vec![1.7, 1.2, 0.8, 2.1, 1.6, 1.0],
+        covariates: [("W".to_string(), 1.0)].into_iter().collect(),
+        obs_covariates: w.iter().map(|&x| [("W".to_string(), x)].into_iter().collect()).collect(),
+        ..Default::default()
+    };
+    let (theta, sigma, eta) = (vec![5.0f64, 50.0], vec![0.1f64], vec![0.1f64]);
+    let kappas = vec![vec![0.15f64], vec![-0.1]];
+    let (n_theta, n_sigma) = (2usize, 1usize);
+    let n = n_theta + n_sigma;
+    let mask = vec![true; n_theta];
+    let (lo, hi) = (vec![-1e30f64; n], vec![1e30f64; n]);
+    let mut scratch = EventPkParams::default();
+    let before = EXACT_THETA_SCORES.with(|c| c.get());
+    let (_, _, info) = obs_nll_subject_score_iov(
+        &model,
+        &subject,
+        &theta,
+        &sigma,
+        &eta,
+        &kappas,
+        &mask,
+        &lo,
+        &hi,
+        n_theta,
+        n_sigma,
+        &mut scratch,
+        true,
+        None,
+        None,
+    );
+    assert_eq!(EXACT_THETA_SCORES.with(|c| c.get()) - before, 1, "the adjoint must serve θ");
+    let info = info.expect("a θ-free magnitude keeps the IOV information");
+
+    let f0 = crate::pk::predict_iov(&model, &subject, &theta, &eta, &kappas);
+    let mut df = vec![vec![0.0f64; f0.len()]; n_theta];
+    for a in 0..n_theta {
+        let h = 1e-5 * theta[a];
+        let at = |d: f64| {
+            let mut t = theta.clone();
+            t[a] += d;
+            crate::pk::predict_iov(&model, &subject, &t, &eta, &kappas)
+        };
+        let (up, dn) = (at(h), at(-h));
+        for j in 0..f0.len() {
+            df[a][j] = theta[a] * (up[j] - dn[j]) / (2.0 * h);
+        }
+    }
+    let s2 = sigma[0] * sigma[0];
+    let mut want = vec![0.0f64; n * n];
+    for j in 0..f0.len() {
+        let m2 = w[j] * w[j];
+        let (f, v) = (f0[j], s2 * m2 * f0[j] * f0[j]);
+        let dv_df = 2.0 * s2 * m2 * f;
+        let dv: Vec<f64> =
+            (0..n).map(|a| if a < n_theta { dv_df * df[a][j] } else { 2.0 * v }).collect();
+        for a in 0..n {
+            for b in 0..n {
+                let fa = if a < n_theta { df[a][j] } else { 0.0 };
+                let fb = if b < n_theta { df[b][j] } else { 0.0 };
+                want[a * n + b] += fa * fb / v + 0.5 * dv[a] * dv[b] / (v * v);
+            }
+        }
+    }
+    assert!(want.iter().all(|x| x.is_finite()), "{want:?}");
+    assert!(info.iter().all(|x| x.is_finite()), "{info:?}");
+    let scale = want.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    assert!(scale > 1.0, "a flat information tests nothing ({scale})");
+    // The θσ cross block must be live, or a magnitude-blind `∂V/∂log σ` there is unseen.
+    assert!(want[n_theta].abs() > 1e-3 * scale, "θσ cross block is dead: {want:?}");
+    let mut worst = 0.0f64;
+    for a in 0..n {
+        for b in 0..n {
+            let err = (info[a * n + b] - want[a * n + b]).abs() / scale;
+            assert!(err.is_finite(), "({a},{b}): {} vs {}", info[a * n + b], want[a * n + b]);
+            worst = worst.max(err);
+        }
+    }
+    eprintln!("MEASURE IOV θ-free magnitude information vs closed form: worst {worst:.3e}");
+    // Measured 1.35e-10 (macOS arm64; the closed form's central differences); before the fix 7.6e-2.
+    assert!(worst < 1e-9, "IOV information vs closed form: {info:?} vs {want:?}");
+}
+
 /// The IOV score's expected information (`obs_nll_subject_score_iov`) against the closed
 /// form of a proportional-error model assembled independently from central differences of
 /// `predict_iov` (`V = σ²f²`, so `dV/df = 2σ²f`, `∂V/∂log σ = 2V`):
@@ -3142,4 +3259,143 @@ fn the_solve_entry_withholds_a_differenced_information_where_score_sa_takes_it()
     assert!(solve.2.is_none(), "the solve entry must not carry a differenced information");
     assert!(score_sa.2.is_some(), "score_sa takes the differenced rows");
     assert_eq!((solve.0, &solve.1), (score_sa.0, &score_sa.1));
+}
+
+/// #3064: under a residual magnitude that reads no θ, θ reaches `V` only through `f`, so the
+/// expected information stays exact — `Σ[∂f∂fᵀ/V + ½∂V∂Vᵀ/V²]` with the magnitude riding `V`,
+/// `dV/df` and `dV/dlog σ` — and Newton serves it. Two fixtures: `weight = WPSE` (the MBMA
+/// form, a per-row constant) and the same with an `IPRED` factor (#3121), which is θ-free but
+/// not constant — its `m′(f)` must reach `dV/df` (review r1, finding 5). Checked against the
+/// observed Hessian on paired residuals (`f ± √V` at each time, so the residual terms of the
+/// observed Hessian average out), as the magnitude-free test above. Every subject must take
+/// the adjoint (review r1, finding 4): forcing the FD route measured 1.86e-5, which the bound
+/// happens to catch, but the engine is asserted rather than left to the bound.
+#[test]
+fn fisher_information_is_exact_under_a_theta_free_magnitude() {
+    let ipred = crate::test_models::ONE_CPT_IV_14
+        .replace("(1.0 + 0.5 * WPSE)", "(1.0 + 0.5 * WPSE) * exp(0.3 * IPRED)");
+    assert_ne!(ipred, crate::test_models::ONE_CPT_IV_14, "the IPRED edit did not apply");
+    for (label, src) in [("WPSE", crate::test_models::ONE_CPT_IV_14), ("WPSE·IPRED", &ipred)] {
+        theta_free_magnitude_information_matches_the_observed_hessian(label, src);
+    }
+}
+
+fn theta_free_magnitude_information_matches_the_observed_hessian(label: &str, src: &str) {
+    use crate::types::{DoseEvent, Population};
+    let model =
+        crate::parser::model_parser::parse_model_string(src).expect("magnitude fixture parses");
+    assert!(model.has_custom_ruv_magnitude() && !model.has_theta_dependent_ruv_magnitude());
+    assert_eq!(model.ruv_reads_prediction(), label.contains("IPRED"), "{label}");
+    let theta = vec![1.0f64, 10.0];
+    let sigma_values = vec![0.10f64, 0.50];
+    let n_theta = theta.len();
+    let n_sigma = sigma_values.len();
+    let n = n_theta + n_sigma;
+    let times = [0.5f64, 1.0, 2.0, 4.0, 8.0, 12.0];
+    let wpse = [0.6f64, 0.8, 1.1, 1.4, 0.9, 1.7];
+    let etas = vec![vec![0.0f64], vec![0.15], vec![-0.1]];
+    let subjects: Vec<Subject> = etas
+        .iter()
+        .enumerate()
+        .map(|(i, eta)| {
+            let mut obs_times = Vec::new();
+            let mut obs_cov = Vec::new();
+            for (t, w) in times.iter().zip(wpse) {
+                for _ in 0..2 {
+                    obs_times.push(*t);
+                    obs_cov.push([("WPSE".to_string(), w)].into_iter().collect());
+                }
+            }
+            let m = obs_times.len();
+            let mut s = Subject {
+                id: format!("{}", i + 1),
+                doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+                obs_times,
+                observations: vec![0.0; m],
+                obs_cmts: vec![1; m],
+                cens: vec![0; m],
+                covariates: [("WPSE".to_string(), 1.0)].into_iter().collect(),
+                obs_covariates: obs_cov,
+                ..Default::default()
+            };
+            let mut scratch = EventPkParams::default();
+            let preds =
+                crate::pk::compute_predictions_with_tv_into(&model, &s, &theta, eta, &mut scratch);
+            let mult = model.ruv_obs_mult(&s, &theta).expect("a magnitude");
+            let keys: Vec<usize> = model.error_spec.obs_keys(&s).to_vec();
+            for j in 0..m {
+                let v = model.residual_variance_at_scaled(
+                    keys[j],
+                    preds[j],
+                    &sigma_values,
+                    Some(mult[j].as_slice()),
+                );
+                s.observations[j] = preds[j] + if j % 2 == 0 { 1.0 } else { -1.0 } * v.sqrt();
+            }
+            s
+        })
+        .collect();
+    let population = Population {
+        subjects,
+        covariate_names: vec!["WPSE".into()],
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+    };
+    let mask = vec![true; n_theta];
+    let lo = vec![-1e30f64; n];
+    let hi = vec![1e30f64; n];
+    let mut scratch = EventPkParams::default();
+    let mut info = vec![0.0f64; n * n];
+    let before = EXACT_THETA_SCORES.with(|c| c.get());
+    for (i, subject) in population.subjects.iter().enumerate() {
+        let (_, _, fi) = obs_nll_subject_grad_fisher(
+            &model,
+            subject,
+            &theta,
+            &sigma_values,
+            &etas[i],
+            &mask,
+            &lo,
+            &hi,
+            n_theta,
+            n_sigma,
+            &mut scratch,
+        );
+        let fi = fi.expect("a θ-free magnitude keeps the information");
+        for (a, v) in fi.iter().enumerate() {
+            info[a] += v;
+        }
+    }
+    assert_eq!(
+        EXACT_THETA_SCORES.with(|c| c.get()) - before,
+        population.subjects.len(),
+        "{label}: every subject must take the adjoint"
+    );
+    let href = fd_packed_hessian(&model, &population, &theta, &sigma_values, &etas, 1e-4);
+    assert!(href.iter().all(|v| v.is_finite()), "reference Hessian is not finite");
+    assert!(info.iter().all(|v| v.is_finite()), "information is not finite");
+    let scale = href.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    assert!(scale > 1.0, "reference Hessian is degenerate: max {scale:.3e}");
+    // The θσ cross block must be live, or the `½ V_a V_b / V²` term is untested.
+    let cross = (0..n_theta)
+        .flat_map(|a| (n_theta..n).map(move |b| (a, b)))
+        .fold(0.0f64, |m, (a, b)| m.max(info[a * n + b].abs())); // nan-ok: `info` asserted finite above
+    assert!(cross > 1e-3 * scale, "theta-sigma cross block is dead ({cross:.3e})");
+    let mut worst = 0.0f64;
+    for a in 0..n {
+        assert!(info[a * n + a] > 1e-6 * scale, "coordinate {a} carries no information");
+        for b in 0..n {
+            let (got, want) = (info[a * n + b], href[a * n + b]);
+            let err = (got - want).abs() / want.abs().max(1e-3 * scale);
+            assert!(err.is_finite(), "({a},{b}): {got} vs {want}");
+            worst = worst.max(err);
+        }
+    }
+    eprintln!(
+        "MEASURE {label} θ-free magnitude information vs observed Hessian: worst relative {worst:.3e}"
+    );
+    // Measured 4.07e-7 (macOS arm64); the bound keeps 5x headroom.
+    assert!(worst < 2e-6, "{label}: information vs observed Hessian: worst relative {worst:.3e}");
 }
