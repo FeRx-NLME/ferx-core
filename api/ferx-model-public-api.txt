@@ -956,13 +956,18 @@ pub fn ferx_model::parser::model_parser::ThetaBlocks::is_empty(&self) -> bool
 pub fn ferx_model::parser::model_parser::ThetaBlocks::level_blocks(&self) -> &[ferx_model::parser::model_parser::LevelBlockDecl]
 pub fn ferx_model::parser::model_parser::ThetaBlocks::level_count(&self, name: &str) -> core::option::Option<usize>
 pub fn ferx_model::parser::model_parser::ThetaBlocks::unbound_level_blocks(&self) -> &[alloc::string::String]
+pub struct ferx_model::parser::model_parser::ZeroFixDrops
+pub ferx_model::parser::model_parser::ZeroFixDrops::etas: alloc::vec::Vec<alloc::string::String>
+pub ferx_model::parser::model_parser::ZeroFixDrops::kappas: alloc::vec::Vec<alloc::string::String>
 pub const ferx_model::parser::model_parser::NN_WEIGHT_DIRECT_REFERENCE_MARKER: &str
 pub const ferx_model::parser::model_parser::ODE_INIT_REJECTED_BUILTINS: &[&str]
 pub const ferx_model::parser::model_parser::ODE_INIT_SCOPE_BUILTINS: &[&str]
 pub fn ferx_model::parser::model_parser::apply_fit_option(opts: &mut ferx_model::types::FitOptions, key: &str, value: &str) -> core::result::Result<bool, alloc::string::String>
 pub fn ferx_model::parser::model_parser::apply_method_option(opts: &mut ferx_model::types::FitOptions, value: &str) -> core::result::Result<(), alloc::string::String>
 pub fn ferx_model::parser::model_parser::known_block_names() -> alloc::vec::Vec<&'static str>
+pub fn ferx_model::parser::model_parser::parse_fit_options(lines: &[alloc::string::String]) -> core::result::Result<ferx_model::types::FitOptions, alloc::string::String>
 pub fn ferx_model::parser::model_parser::parse_method_token(token: &str) -> core::result::Result<ferx_model::types::EstimationMethod, alloc::string::String>
+pub fn ferx_model::parser::model_parser::zero_fix_drops(content: &str) -> core::result::Result<ferx_model::parser::model_parser::ZeroFixDrops, alloc::string::String>
 pub type ferx_model::parser::model_parser::LevelBindings = std::collections::hash::map::HashMap<alloc::string::String, ferx_model::parser::model_parser::LevelBinding>
 pub enum ferx_model::pk::absorption::InputRateKind
 pub ferx_model::pk::absorption::InputRateKind::FirstOrder

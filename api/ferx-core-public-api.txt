@@ -1420,10 +1420,13 @@ pub use ferx_core::parser::model_parser::ParseBindings
 pub use ferx_core::parser::model_parser::RuvMagDerivProgram
 pub use ferx_core::parser::model_parser::ScaleDerivProgram
 pub use ferx_core::parser::model_parser::ThetaBlocks
+pub use ferx_core::parser::model_parser::ZeroFixDrops
 pub use ferx_core::parser::model_parser::apply_fit_option
 pub use ferx_core::parser::model_parser::apply_method_option
 pub use ferx_core::parser::model_parser::known_block_names
+pub use ferx_core::parser::model_parser::parse_fit_options
 pub use ferx_core::parser::model_parser::parse_method_token
+pub use ferx_core::parser::model_parser::zero_fix_drops
 pub fn ferx_core::parser::model_parser::expand_prior_from_fit(model: &mut ferx_model::types::CompiledModel) -> core::result::Result<(), alloc::string::String>
 pub fn ferx_core::parser::model_parser::parse_full_model(content: &str) -> core::result::Result<ferx_model::types::ParsedModel, alloc::string::String>
 pub fn ferx_core::parser::model_parser::parse_full_model_bound(content: &str, level_bindings: &ferx_model::parser::model_parser::LevelBindings) -> core::result::Result<ferx_model::types::ParsedModel, alloc::string::String>
