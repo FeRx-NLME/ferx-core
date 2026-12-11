@@ -5,9 +5,11 @@
 //! are the same model. Under proportional error every term of −2LL shifts by `2·ln(1e-4)`, so
 //! `OFV_e4 = OFV_mgL + 2·n_obs·ln(1e-4)` exactly, up to integration error.
 
+use ferx_core::estimation::uncertainty_samples::fitted_params_from_result;
 use ferx_core::{
-    fit, predict, prepare_run, simulate_with_uncertainty, FitOptions, FitResult, PreparedRun,
-    SimulateUncertaintyOptions,
+    fit, predict, prepare_run, simulate_adaptive_from_spec_with_inputs, simulate_at_etas_diag,
+    simulate_with_uncertainty, AdaptiveInputs, AdaptiveSimulateOptions, FitOptions, FitResult,
+    PreparedRun, SimulateOptions, SimulateUncertaintyOptions, SuppliedEtas,
 };
 
 const TIMES: [f64; 8] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0];
@@ -174,6 +176,177 @@ fn an_uncertainty_simulation_runs_at_the_fits_tolerance() {
     assert_eq!(simulate(&synced, &result), from_fit);
 }
 
+/// A non-default `ode_reltol` in the record reaches `simulate_with_uncertainty` too (#3565),
+/// not only `ode_abstol`: the run equals one on a model synced to the record's tolerances.
+#[test]
+fn an_uncertainty_simulation_runs_at_the_fits_reltol() {
+    let p = prepared(UNIT, "");
+    let mut result = run(&p);
+    let n = ferx_core::estimation::parameterization::pack_params(&p.init_params).len();
+    result.covariance_matrix = Some(nalgebra::DMatrix::identity(n, n) * 1e-6);
+    let simulate = |p: &PreparedRun, r: &FitResult| -> Vec<u64> {
+        let opts = SimulateUncertaintyOptions {
+            n_uncertainty_draws: 2,
+            n_sim_per_draw: 1,
+            seed: Some(1),
+            ..Default::default()
+        };
+        simulate_with_uncertainty(&p.parsed.model, &p.population, r, &opts)
+            .expect("simulates")
+            .iter()
+            .map(|row| row.outcome.continuous_value().to_bits())
+            .collect()
+    };
+    let at_fit = simulate(&p, &result);
+    let mut tight = result.clone();
+    tight.scoring_settings.as_mut().unwrap().ode_reltol = 1e-10;
+    let from_tight = simulate(&p, &tight);
+    assert_ne!(from_tight, at_fit, "the reltol does not show: no straddle");
+    let mut synced = prepared(UNIT, "");
+    let options = FitOptions {
+        ode_reltol: 1e-10,
+        ode_abstol: recorded_abstol(&result),
+        ..p.parsed.fit_options.clone()
+    };
+    synced.parsed.model.sync_ode_solver_opts(&options);
+    tight.scoring_settings = None;
+    assert_eq!(simulate(&synced, &tight), from_tight);
+}
+
+/// The fit's subjects simulated at their EBEs (`SuppliedEtas::from_fit`) get the fit's IPRED: the η
+/// carry the fit's ODE settings (#3565), so the rows are the fit's bit for bit. Without the record
+/// they integrate at the model's tolerance, which on these ×1e-4 units is not the fit's.
+#[test]
+fn simulating_at_the_fits_etas_reproduces_its_ipred() {
+    let p = prepared(UNIT, "");
+    let result = run(&p);
+    let model = &p.parsed.model;
+    let params = fitted_params_from_result(&result, model).expect("params");
+    let worst = |r: &FitResult| -> f64 {
+        let etas = SuppliedEtas::from_fit(r, model).expect("etas");
+        let opts = SimulateOptions { seed: Some(1), ..Default::default() };
+        let out = simulate_at_etas_diag(model, &p.population, &params, &etas, 1, &opts)
+            .expect("simulates");
+        let mut worst = 0.0_f64;
+        for s in &r.subjects {
+            let got: Vec<f64> =
+                out.results.iter().filter(|row| row.id == s.id).map(|row| row.ipred).collect();
+            assert_eq!(got.len(), s.ipred.len(), "subject {}: row count", s.id);
+            for (g, w) in got.iter().zip(&s.ipred) {
+                assert!(g.is_finite() && w.is_finite(), "subject {}: {g} vs {w}", s.id);
+                let rel = (g / w - 1.0).abs();
+                assert!(rel.is_finite(), "subject {}: {g} vs {w}", s.id);
+                worst = worst.max(rel);
+            }
+        }
+        worst
+    };
+    let with_record = worst(&result);
+    let mut legacy = result.clone();
+    legacy.scoring_settings = None;
+    let without = worst(&legacy);
+    // A `.fitrx` that kept its record only in `sir_settings.scoring` (#1806) arms that one.
+    let mut sir_only = legacy.clone();
+    let scoring = result.scoring_settings.clone().expect("record");
+    sir_only.sir_settings =
+        Some(ferx_core::estimation::sir::SirSettings { scoring, ..Default::default() });
+    let from_sir = worst(&sir_only);
+    println!("worst relative IPRED difference: with record {with_record:e}, without {without:e}");
+    // Measured (macOS arm64): 0 (bit for bit) and 0.48.
+    assert_eq!(with_record, 0.0, "{with_record:e}");
+    assert_eq!(from_sir, 0.0, "the SIR record was not armed: {from_sir:e}");
+    assert!(without > 1e-4, "no straddle: {without:e}");
+}
+
+/// A `[derived]` integral of a from-fit simulation is the fit's: its per-subject fan-out runs
+/// on workers that carry the fit's ODE settings (#3565 review, finding 1). Without the record
+/// it is the model's tolerance's.
+#[test]
+fn derived_columns_at_the_fits_etas_match_the_fit() {
+    let p = prepared(UNIT, "[derived]\n  AUC = integral(IPRED, from=0, to=24)\n");
+    let result = run(&p);
+    let model = &p.parsed.model;
+    let params = fitted_params_from_result(&result, model).expect("params");
+    let fit_auc: Vec<f64> = result
+        .subjects
+        .iter()
+        .map(|s| {
+            let (_, col) = s.extra_columns.iter().find(|(n, _)| n == "AUC").expect("AUC column");
+            col[0]
+        })
+        .collect();
+    let worst = |r: &FitResult| -> f64 {
+        let etas = SuppliedEtas::from_fit(r, model).expect("etas");
+        let opts = SimulateOptions { seed: Some(1), ..Default::default() };
+        let out = simulate_at_etas_diag(model, &p.population, &params, &etas, 1, &opts)
+            .expect("simulates");
+        let k = out.parameters.derived_names.iter().position(|n| n == "AUC").expect("AUC");
+        let mut worst = 0.0_f64;
+        for (s, want) in r.subjects.iter().zip(&fit_auc) {
+            let row = out.parameters.rows.iter().find(|row| row.id == s.id).expect("row");
+            let rel = (row.derived[k] / want - 1.0).abs();
+            assert!(rel.is_finite(), "subject {}: {} vs {want}", s.id, row.derived[k]);
+            worst = worst.max(rel);
+        }
+        worst
+    };
+    let with_record = worst(&result);
+    let mut legacy = result.clone();
+    legacy.scoring_settings = None;
+    let without = worst(&legacy);
+    println!("worst relative AUC difference: with record {with_record:e}, without {without:e}");
+    // Measured (macOS arm64): 0 (bit for bit) and 1.0e-4.
+    assert_eq!(with_record, 0.0, "{with_record:e}");
+    assert!(without > 1e-5, "no straddle: {without:e}");
+}
+
+/// An adaptive run at the fit's η (`AdaptiveInputs::with_etas(SuppliedEtas::from_fit)`) integrates
+/// at the fit's ODE settings (#3565 review, finding 2). The controller holds, so the run is the
+/// fit's regimen and its IPRED the fit's; without the record it is the model's tolerance's.
+#[test]
+fn an_adaptive_run_at_the_fits_etas_matches_its_ipred() {
+    let hold = format!(
+        "[adaptive_dosing]\n  observe = central\n  at = [0]\n  start_dose = {}\n  \
+         route = bolus(cmt=1)\n  dose_bounds = [0, 1]\n  when signal >= 0 : hold\n",
+        20.0 * UNIT
+    );
+    let p = prepared(UNIT, &hold);
+    let result = run(&p);
+    let model = &p.parsed.model;
+    let spec = p.parsed.adaptive_dosing.as_ref().expect("[adaptive_dosing] present");
+    let params = fitted_params_from_result(&result, model).expect("params");
+    let worst = |r: &FitResult| -> f64 {
+        let etas = SuppliedEtas::from_fit(r, model).expect("etas");
+        let inputs = AdaptiveInputs::new(&params).with_etas(&etas);
+        let mut opts = AdaptiveSimulateOptions::default();
+        opts.seed = Some(1);
+        let out =
+            simulate_adaptive_from_spec_with_inputs(model, &p.population, &inputs, 1, spec, &opts)
+                .expect("adaptive run");
+        assert!(out.ledger.is_empty(), "the controller holds throughout");
+        let mut worst = 0.0_f64;
+        for s in &r.subjects {
+            let got: Vec<f64> =
+                out.trajectories.iter().filter(|t| t.id == s.id).map(|t| t.ipred).collect();
+            assert_eq!(got.len(), s.ipred.len(), "subject {}: row count", s.id);
+            for (g, w) in got.iter().zip(&s.ipred) {
+                let rel = (g / w - 1.0).abs();
+                assert!(rel.is_finite(), "subject {}: {g} vs {w}", s.id);
+                worst = worst.max(rel);
+            }
+        }
+        worst
+    };
+    let with_record = worst(&result);
+    let mut legacy = result.clone();
+    legacy.scoring_settings = None;
+    let without = worst(&legacy);
+    println!("worst relative IPRED difference: with record {with_record:e}, without {without:e}");
+    // Measured (macOS arm64): 0 (bit for bit) and 0.48.
+    assert_eq!(with_record, 0.0, "{with_record:e}");
+    assert!(without > 1e-4, "no straddle: {without:e}");
+}
+
 /// A call-time `ode_abstol` runs as written over a model file that pinned another value, `1e-6`
 /// too: compiled into the model is 1e-11, and the fit runs at what the call named.
 #[test]
@@ -203,4 +376,27 @@ fn the_record_names_a_model_files_own_tolerance() {
         ..FitOptions::default()
     };
     assert_eq!(recorded_abstol(&run(&p)), 1e-11);
+}
+
+/// The record names every ODE setting that ran, not only `ode_abstol`: a model file's pinned
+/// `ode_reltol` and `ode_method` under default call options (#3565 review, finding 5). A
+/// record copied from the options would hold the defaults, and a model synced to it would
+/// lose the pins.
+#[test]
+fn the_record_names_a_model_files_own_ode_settings() {
+    let mut p = prepared(UNIT, "  ode_reltol = 1e-9\n  ode_method = rodas5p\n");
+    p.parsed.fit_options = FitOptions {
+        outer_maxiter: 0,
+        run_covariance_step: false,
+        ode_ofv_check: false,
+        threads: Some(2),
+        ..FitOptions::default()
+    };
+    let default = FitOptions::default();
+    assert_ne!(default.ode_reltol, 1e-9, "premise: the pin is not the default");
+    assert_ne!(default.ode_method, ferx_core::ode::OdeMethod::Rodas5P, "premise");
+    let result = run(&p);
+    let record = result.scoring_settings.as_ref().expect("a FOCEI fit records its settings");
+    assert_eq!(record.ode_reltol, 1e-9);
+    assert_eq!(record.ode_method, ferx_core::ode::OdeMethod::Rodas5P);
 }

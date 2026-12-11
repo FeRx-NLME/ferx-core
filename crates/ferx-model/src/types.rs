@@ -6212,8 +6212,10 @@ impl CompiledModel {
     /// Sync an owned model when both paths have to agree.
     ///
     /// That includes a fit that set no `ode_abstol`, which runs at a value scaled to its data
-    /// (#2960). The value it used is `FitResult::scoring_settings`' `ode_abstol`: copy it into
-    /// `opts` and sync before predicting or simulating from the fit.
+    /// (#2960). Its ODE settings are `FitResult::scoring_settings`: pass
+    /// `scoring.ode_options(&parsed.fit_options)`
+    /// ([`ScoringSettings::ode_options`](crate::estimation::population_check::ScoringSettings::ode_options))
+    /// here before predicting or simulating from the fit (#3565).
     ///
     /// One asymmetry to know when reading the two together: this stamps all its fields
     /// unconditionally, so an `opts` field left at the `FitOptions` default overwrites a model

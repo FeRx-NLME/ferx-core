@@ -795,6 +795,10 @@ pub fn simulate_at_etas_diag(
              `match_method` unset, or call `simulate_with_options_diag` to match drawn η",
         ));
     }
+    // η from a fit integrate at that fit's ODE settings (#3565), as its IPRED did. The
+    // simulation loop is serial; its `[derived]` fan-out takes the armed settings to its
+    // workers (`pool::install_on_pool_sized`).
+    let _ode = super::ode_abstol::arm_fit_ode_settings(etas.fit_ode_settings());
     simulate_with_options_tallied(model, population, params, n_sim, opts, true, None, Some(etas))
 }
 
@@ -2290,9 +2294,11 @@ fn simulate_with_uncertainty_impl(
 ) -> Result<SimulationOutput, EngineError> {
     use rand::SeedableRng;
 
-    // The draws integrate at the fit's `ode_abstol` (#2960). Arming this thread reaches all of
-    // them: the draw loop is serial.
-    let _abstol = super::ode_abstol::arm_fit_ode_abstol(fit_result);
+    // The draws integrate at the fit's ODE settings (#2960, #3565). The draw loop is serial;
+    // its `[derived]` fan-out takes the armed settings to its workers
+    // (`pool::install_on_pool_sized`).
+    let _ode =
+        super::ode_abstol::arm_fit_ode_settings(super::ode_abstol::fit_ode_record(fit_result));
 
     // Start the SS-equilibration non-convergence sink clean, as `simulate_with_options_diag`
     // does, so this run's `warnings` carry only its own capped equilibrations (#867).

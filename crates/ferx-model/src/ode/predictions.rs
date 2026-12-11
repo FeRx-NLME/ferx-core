@@ -4132,6 +4132,14 @@ pub struct OdeSpec {
 
 impl OdeSpec {
     /// The solver options this spec is actually integrated at: its baked
+    /// [`solver_opts`](Self::solver_opts) with any fit-scoped override merged in, before
+    /// [`effective_solver_opts`](Self::effective_solver_opts) chooses the linear fast path:
+    /// the settings a run asked for, which a fit records (#3565). Integrate at the effective
+    /// options, never these.
+    pub(crate) fn requested_solver_opts(&self) -> crate::ode::OdeSolverOptions {
+        crate::ode::solver::effective_solver_options(self.solver_opts)
+    }
+
     /// [`solver_opts`](Self::solver_opts) with any fit-scoped override merged in (#1212).
     ///
     /// **Every integration path must read this, not the field.** `solver_opts` is stamped at
@@ -4148,7 +4156,7 @@ impl OdeSpec {
     /// a fit-scoped override. A named integrator is left alone, which is how a user opts out.
     pub(crate) fn effective_solver_opts(&self) -> crate::ode::OdeSolverOptions {
         use crate::ode::OdeMethod;
-        let mut opts = crate::ode::solver::effective_solver_options(self.solver_opts);
+        let mut opts = self.requested_solver_opts();
         match opts.method {
             OdeMethod::Auto if self.linear_eligible() => opts.method = OdeMethod::Linear,
             OdeMethod::Linear if !self.linear_eligible() => opts.method = OdeMethod::Auto,

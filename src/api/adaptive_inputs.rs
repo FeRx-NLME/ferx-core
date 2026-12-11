@@ -31,6 +31,10 @@ use std::collections::HashMap;
 /// ([`SuppliedEtas::with_kappas`], or [`SuppliedEtas::from_fit`] on an IOV fit). Only
 /// [`simulate_at_etas_diag`](crate::simulate_at_etas_diag) reads them; an adaptive run
 /// draws κ.
+///
+/// From [`SuppliedEtas::from_fit`] it also carries the fit's ODE solver settings, which every
+/// run at these η integrates at (#3565). So it is not equal to the same rows from
+/// [`SuppliedEtas::from_table`], which run at the model's own settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SuppliedEtas {
     ids: Vec<String>,
@@ -38,6 +42,10 @@ pub struct SuppliedEtas {
     rows: Vec<Vec<f64>>,
     index: HashMap<String, usize>,
     kappas: Option<SuppliedKappas>,
+    /// The ODE settings of the fit the η came from ([`from_fit`](Self::from_fit)), which a
+    /// run at them integrates at (#3565); `None` for a table. Part of the derived equality:
+    /// η from a fit and the same rows from a table run differently, so they are not equal.
+    fit_ode: Option<crate::ScoringSettings>,
 }
 
 /// The κ a [`SuppliedEtas`] carries (#3424).
@@ -534,7 +542,7 @@ impl SuppliedEtas {
                 return Err(refusal(format!("subject ID '{id}' appears more than once")));
             }
         }
-        Ok(Self { ids, names, rows, index, kappas: None })
+        Ok(Self { ids, names, rows, index, kappas: None, fit_ode: None })
     }
 
     /// Each subject's κ per occasion, one row per `(id, occasion label)` (#3424): `rows[r]`
@@ -618,6 +626,7 @@ impl SuppliedEtas {
             fit.eta_names.clone(),
             crate::io::output::eta_effects(fit),
         )?;
+        etas.fit_ode = super::ode_abstol::fit_ode_record(fit).cloned();
         if !fit.kappa_names.is_empty() {
             etas.kappas = Some(if fit.ebe_kappa_occasions.is_empty() {
                 SuppliedKappas::Unlabelled
@@ -644,6 +653,12 @@ impl SuppliedEtas {
             });
         }
         Ok(etas)
+    }
+
+    /// The recorded scoring settings of the fit these η came from, whose ODE fields a run at
+    /// them integrates at (#3565).
+    pub(crate) fn fit_ode_settings(&self) -> Option<&crate::ScoringSettings> {
+        self.fit_ode.as_ref()
     }
 
     /// The subject IDs, in the order given.

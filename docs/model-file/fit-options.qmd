@@ -394,11 +394,19 @@ Set one of these on a model that never integrates — an analytical PK model wit
 `ode_abstol` is in the units of the ODE states, so a fixed default would be too loose for data that are small in the units you chose. When `ode_abstol` is not set, a fit therefore runs at `1e-6 × min(1, s)`, and never tighter than `1e-14`. `s` is the smallest of ([#2960](https://github.com/FeRx-NLME/ferx-core/issues/2960)):
 
 - the largest `|DV|` of each continuous endpoint, on the natural scale (`DV ~ log_additive(...)` data are exponentiated). Censored rows, FREM covariate rows, and an endpoint whose DVs are all zero are left out; binary, categorical, count, Markov and time-to-event rows never count;
-- the smallest positive dose.
+- the smallest positive dose. A continuous infusion written as `AMT = 0`, `RATE > 0` has no dose amount, so it adds no scale.
 
-Data and doses at or above 1 keep `1e-6`. Concentrations up to `4e-4` give `4e-10`.
+Data and doses at or above 1 keep `1e-6`. Concentrations up to `4e-4` give `4e-10`. A dose below 1 beside data at or above 1 also tightens the fit, because states below `abstol / reltol` are then abstol-dominated. On three bundled `[odes]` examples with doses ×1e-3 (`mm_iv`, `mm_oral`, `kpd_nonlinear_a50`), the scaled default changed the fit's wall time by −18 %, −24 % and +51 % against `ode_abstol = 1e-6`, and the OFV by less than 0.01 (macOS arm64, release build; [#3565](https://github.com/FeRx-NLME/ferx-core/issues/3565)).
 
-To opt out, set the key: a value you write is used as written, `ode_abstol = 1e-6` included. The value a fit used is `ode_abstol` in the fit YAML and `FitResult::scoring_settings` in Rust. `simulate_with_uncertainty()`, `run_covariance()`, `run_sir()` and bootstrap replicates reuse it. Rust's `predict()` and `simulate()` are not given the fit and integrate at the model's own value, so copy the fit's value into `FitOptions::ode_abstol` and call `CompiledModel::sync_ode_solver_opts` first. A simulation with no fit behind it runs at the default `1e-6`.
+To opt out, set the key: a value you write is used as written, `ode_abstol = 1e-6` included. The value a fit used is `ode_abstol` in the fit YAML and `FitResult::scoring_settings` in Rust, beside the fit's other ODE settings. The Rust functions that start from the fit integrate at all of them: `simulate_with_uncertainty()`, adaptive runs from the fit, and `simulate_at_etas_diag()` / `predict_survival_at_etas_diag()` with `SuppliedEtas::from_fit` ([#3565](https://github.com/FeRx-NLME/ferx-core/issues/3565)). `run_covariance()` and `run_sir()` re-solve at the recorded settings wherever your options leave a field at its default (a recorded `ode_abstol` also over the model file's own). Bootstrap replicates refit at the original data's `ode_abstol` and the options you give them. Functions that take parameters, not the fit (e.g. `predict()`, `simulate()`, `vpc_tte()`, `vpc_kmmc()`, `vpc_cif()`, `vpc_rtte()`), integrate at the model's own values. Before calling them, apply the fit's settings to the model, starting from the model file's own `[fit_options]` so a pinned value is kept where the fit left it:
+
+```rust
+if let Some(scoring) = &fit.scoring_settings {
+    parsed.model.sync_ode_solver_opts(&scoring.ode_options(&parsed.fit_options));
+}
+```
+
+A simulation with no fit behind it runs at the default `1e-6`.
 
 #### The keys {#ode-tolerance-keys}
 

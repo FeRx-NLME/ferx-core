@@ -724,7 +724,13 @@ pub(crate) fn with_scoring_record(
     recorded!(inner_optimizer);
     recorded!(ebe_warm_start);
     recorded!(ode_reltol);
-    recorded!(ode_abstol);
+    // The record's `ode_abstol` is the one that ran (#2960), so it is marked set: at the
+    // default value too it must win over a model file's own, as `ScoringSettings::ode_options`
+    // has it. A caller who set the key keeps theirs, at any value (#3565).
+    if o.ode_abstol == d.ode_abstol && !o.sets_ode_abstol() {
+        o.ode_abstol = ode_abstol;
+        o.user_set_keys.push("ode_abstol".to_string());
+    }
     recorded!(ode_max_steps);
     recorded!(ode_method);
     recorded!(ode_stiff_abort_after);

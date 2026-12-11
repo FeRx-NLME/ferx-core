@@ -351,8 +351,8 @@ impl ScoringSettings {
     /// The record of a run of `model` under `options`: [`from_options`](Self::from_options)
     /// with `gradient_method` the route the run actually took — `Fd` when the model's own
     /// flag, the options' or an SDE model put it on finite differences (#1835).
-    /// Likewise `ode_abstol` is the one in force. `from_options` stays a pure copy of the
-    /// options; this is what a fit records.
+    /// Likewise the six ODE fields are the ones in force (#3565). `from_options` stays a pure
+    /// copy of the options; this is what a fit records.
     ///
     /// The retired `Ad` records as `Auto`: only `fit()` refuses it (`E_AD_RETIRED`), and a
     /// post-hoc `run_sir` handed it runs the analytic route, which is what `Auto` names. So a
@@ -362,13 +362,23 @@ impl ScoringSettings {
             GradientMethod::Ad => GradientMethod::Auto,
             g => g,
         };
-        // A model file's own `ode_abstol` wins over options left at the default, so the
-        // options alone do not name the tolerance that ran (#2960). Read on the run's own
-        // thread, where its override is armed.
-        let ode_abstol = model
-            .integrator_spec()
-            .map_or(options.ode_abstol, |s| s.effective_solver_opts().abstol);
-        Self { gradient_method, ode_abstol, ..Self::from_options(options) }
+        let run = Self { gradient_method, ..Self::from_options(options) };
+        // A model file's own ODE settings win over options left at the default, so the
+        // options alone do not name the settings that ran (#2960, #3565). Read on the run's
+        // own thread, where its override is armed, before the linear fast path is chosen: a
+        // linear model's `auto` is recorded as asked.
+        let Some(o) = model.integrator_spec().map(|s| s.requested_solver_opts()) else {
+            return run;
+        };
+        Self {
+            ode_reltol: o.reltol,
+            ode_abstol: o.abstol,
+            ode_max_steps: o.max_steps,
+            ode_method: o.method,
+            ode_stiff_abort_after: o.stiff_abort_after,
+            ode_auto_switch: o.auto_switch,
+            ..run
+        }
     }
 
     /// `options` with every scoring setting replaced by this record's, unconditionally:
@@ -425,6 +435,39 @@ impl ScoringSettings {
             gradient_method,
             ..options.clone()
         }
+    }
+
+    /// `options` with its six ODE solver fields replaced by this record's: the settings a run
+    /// from the fit integrates at (#3565). The from-fit simulation paths arm it, and the R
+    /// wrapper passes it to `CompiledModel::sync_ode_solver_opts`, so they cannot disagree on
+    /// which fields a fit carries. For arming or syncing only: as fit options for a model that
+    /// integrates nothing, its ODE keys are unused.
+    ///
+    /// `ode_abstol` is marked as set: the record holds the tolerance that ran, which on small
+    /// data is the default scaled down (#2960), so it must win over a model file's value
+    /// even where it equals the default. The other five follow the rule of
+    /// `FitOptions::ode_solver_override`, the one `fit()` arms by: a default value leaves
+    /// the model's own, as it did in the fit.
+    /// ```
+    /// use ferx_model::estimation::population_check::ScoringSettings;
+    /// use ferx_model::types::FitOptions;
+    /// let record = ScoringSettings { ode_reltol: 1e-10, ..Default::default() };
+    /// assert_eq!(record.ode_options(&FitOptions::default()).ode_reltol, 1e-10);
+    /// ```
+    pub fn ode_options(&self, options: &FitOptions) -> FitOptions {
+        let mut out = FitOptions {
+            ode_reltol: self.ode_reltol,
+            ode_abstol: self.ode_abstol,
+            ode_max_steps: self.ode_max_steps,
+            ode_method: self.ode_method,
+            ode_stiff_abort_after: self.ode_stiff_abort_after,
+            ode_auto_switch: self.ode_auto_switch,
+            ..options.clone()
+        };
+        if !out.sets_ode_abstol() {
+            out.user_set_keys.push("ode_abstol".to_string());
+        }
+        out
     }
 }
 

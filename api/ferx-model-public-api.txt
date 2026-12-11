@@ -315,6 +315,7 @@ pub ferx_model::estimation::population_check::ScoringSettings::ode_reltol: f64
 pub ferx_model::estimation::population_check::ScoringSettings::ode_stiff_abort_after: core::option::Option<u32>
 impl ferx_model::estimation::population_check::ScoringSettings
 pub fn ferx_model::estimation::population_check::ScoringSettings::from_options(options: &ferx_model::types::FitOptions) -> Self
+pub fn ferx_model::estimation::population_check::ScoringSettings::ode_options(&self, options: &ferx_model::types::FitOptions) -> ferx_model::types::FitOptions
 impl core::default::Default for ferx_model::estimation::population_check::ScoringSettings
 pub fn ferx_model::estimation::population_check::ScoringSettings::default() -> Self
 pub fn ferx_model::estimation::sens_outer_gradient::per_subject_packed_gradients(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, template: &ferx_model::types::ModelParameters, x: &[f64], eta_hats: &[nalgebra::base::alias::DVector<f64>], interaction: bool, mixture_class: core::option::Option<usize>) -> alloc::vec::Vec<core::option::Option<alloc::vec::Vec<f64>>>
