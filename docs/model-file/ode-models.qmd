@@ -905,8 +905,9 @@ either side (`0.5*B + 0.5*S`, `0.5*B + S*0.5`), or the same literal divisor (`B/
 either never assigned or assigned once, outside any `if`, before it. A root in the body of an
 `if` is rewritten like any other. `B` must be written the same way in the sum as in the square:
 `CT - (RT + KSS) + sqrt((CT - RT - KSS)^2 + C)` is not matched. A root inside an `if`'s
-condition, a mixed factor and divisor (`0.5*B + S/2`), and any root outside `[odes]` are left as
-written. Outside `[odes]`, write `B + S` for `B < 0` as `C / (S - B)`, for example
+condition or a `min`/`max` comparison (`max(X, Y)` compares `X >= Y`; the value it returns
+is rewritten), a mixed factor and divisor (`0.5*B + S/2`), and any root outside `[odes]` are
+left as written. Outside `[odes]`, write `B + S` for `B < 0` as `C / (S - B)`, for example
 `CF = 2 * KSS * CT / (S - B)`. Where `B ≥ 0` and `C = 0` its denominator is 0, and ferx's `/`
 returns 0 for a denominator below `1e-30`, not the root `B + S = 2B`.
 
