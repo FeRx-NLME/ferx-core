@@ -731,8 +731,11 @@ struct ScoringSettingsWire {
     inner_restarts: usize,
     inner_screen: usize,
     inner_twin_seed: bool,
+    /// The token (`auto` / `true` / `false`); a bundle written before #3219 holds a bool
+    /// (`true` → `Always`, `false` → `Never`), and one written before #3159 no key, read
+    /// `Never`: such a fit never kicked, so its re-score must not kick.
     #[serde(default)]
-    inner_kick: bool,
+    inner_kick: crate::types::InnerKick,
     mu_referencing: bool,
     n_agq: usize,
     inner_optimizer: String,
@@ -5768,7 +5771,7 @@ mod tests {
             inner_restarts: 4,
             inner_screen: 7,
             inner_twin_seed: false,
-            inner_kick: false,
+            inner_kick: crate::types::InnerKick::Never,
             mu_referencing: false,
             n_agq: 5,
             inner_optimizer: crate::types::InnerOptimizer::NelderMead,
@@ -7579,6 +7582,51 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{field} = {accept} must load: {e:?}"));
             assert!(loaded.scoring_settings.is_some(), "{field}");
         }
+    }
+
+    /// #3219 T1b: `inner_kick` travels as its `[fit_options]` token, and a bundle written
+    /// before #3219 still reads as the fit it records: the old bool `true` is `Always` and
+    /// `false` is `Never`, and a bundle without the key (before #3159) is `Never`, since none of
+    /// those fits kicked by default; only a new bundle carries `auto`. An unknown token does
+    /// not load. Mutations: the missing key read as `Auto` (the enum's `Default` moved), or the
+    /// bool `false` read as `Auto`, each fail their row.
+    #[test]
+    fn inner_kick_round_trips_as_its_token_and_an_old_bundle_reads_as_it_ran() {
+        use crate::types::InnerKick::{Always, Auto, Never};
+        let mut r = minimal_fit_result();
+        let edited = |kick: crate::types::InnerKick, edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut r = r.clone();
+            r.scoring_settings =
+                Some(crate::ScoringSettings { inner_kick: kick, ..off_default_scoring_settings() });
+            let mut value = serde_json::to_value(build_fit_wire(&r)).unwrap();
+            let token = value["scoring_settings"]["inner_kick"].clone();
+            edit(&mut value["scoring_settings"]);
+            let wire: Result<FitWire, _> = serde_json::from_value(value);
+            let read = wire
+                .ok()
+                .and_then(|w| wire_to_fit_result(w, r.subjects.clone(), Vec::new()).ok())
+                .map(|f| f.scoring_settings.expect("record").inner_kick);
+            (token, read)
+        };
+        for (kick, token) in [(Auto, "auto"), (Always, "true"), (Never, "false")] {
+            assert_eq!(edited(kick, &|_| ()), (serde_json::json!(token), Some(kick)), "{kick:?}");
+        }
+        for (old, want) in [(serde_json::json!(true), Always), (serde_json::json!(false), Never)] {
+            let (_, read) = edited(Auto, &|v| v["inner_kick"] = old.clone());
+            assert_eq!(read, Some(want), "old bool {old}");
+        }
+        let (_, read) = edited(Auto, &|v| {
+            v.as_object_mut().unwrap().remove("inner_kick").expect("premise: the key was written");
+        });
+        assert_eq!(read, Some(Never), "a bundle without the key");
+        let (_, read) = edited(Auto, &|v| v["inner_kick"] = "maybe".into());
+        assert_eq!(read, None, "an unknown token loaded");
+        // The same reading where `ScoringSettings` is serialised directly (`FitResult`'s JSON).
+        r.scoring_settings = Some(off_default_scoring_settings());
+        let mut v = serde_json::to_value(r.scoring_settings.as_ref().unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("inner_kick");
+        let back: crate::ScoringSettings = serde_json::from_value(v).unwrap();
+        assert_eq!(back.inner_kick, Never);
     }
 
     /// T8 (#1835): `gradient_method` on the wire, in both records. A bundle written before the

@@ -868,7 +868,7 @@ mod tests {
                 inner_restarts: 4,
                 inner_screen: 7,
                 inner_twin_seed: false,
-                inner_kick: false,
+                inner_kick: crate::types::InnerKick::Never,
                 mu_referencing: false,
                 n_agq: 5,
                 inner_optimizer: InnerOptimizer::Lbfgs,

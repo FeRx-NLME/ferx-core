@@ -296,7 +296,7 @@ pub fn ferx_model::estimation::parameterization::unpack_params(v: &[f64], templa
 pub struct ferx_model::estimation::population_check::ScoringSettings
 pub ferx_model::estimation::population_check::ScoringSettings::ebe_warm_start: bool
 pub ferx_model::estimation::population_check::ScoringSettings::gradient_method: ferx_model::types::GradientMethod
-pub ferx_model::estimation::population_check::ScoringSettings::inner_kick: bool
+pub ferx_model::estimation::population_check::ScoringSettings::inner_kick: ferx_model::types::InnerKick
 pub ferx_model::estimation::population_check::ScoringSettings::inner_maxiter: usize
 pub ferx_model::estimation::population_check::ScoringSettings::inner_optimizer: ferx_model::types::InnerOptimizer
 pub ferx_model::estimation::population_check::ScoringSettings::inner_restarts: usize
@@ -2175,6 +2175,12 @@ pub ferx_model::types::HessianAnchor::GaussNewton
 pub enum ferx_model::types::InfusionDef
 pub ferx_model::types::InfusionDef::DurationDefined
 pub ferx_model::types::InfusionDef::RateDefined
+pub enum ferx_model::types::InnerKick
+pub ferx_model::types::InnerKick::Always
+pub ferx_model::types::InnerKick::Auto
+pub ferx_model::types::InnerKick::Never
+impl<'de> serde_core::de::Deserialize<'de> for ferx_model::types::InnerKick
+pub fn ferx_model::types::InnerKick::deserialize<D: serde_core::de::Deserializer<'de>>(d: D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
 pub enum ferx_model::types::InnerOptimizer
 pub ferx_model::types::InnerOptimizer::Auto
 pub ferx_model::types::InnerOptimizer::Bfgs
@@ -2810,7 +2816,7 @@ pub ferx_model::types::FitOptions::impmap_seed: core::option::Option<u64>
 pub ferx_model::types::FitOptions::impmap_sobol: bool
 pub ferx_model::types::FitOptions::impmap_trace: bool
 pub ferx_model::types::FitOptions::inits_from_nca: core::option::Option<ferx_model::types::NcaInit>
-pub ferx_model::types::FitOptions::inner_kick: bool
+pub ferx_model::types::FitOptions::inner_kick: ferx_model::types::InnerKick
 pub ferx_model::types::FitOptions::inner_maxiter: usize
 pub ferx_model::types::FitOptions::inner_optimizer: ferx_model::types::InnerOptimizer
 pub ferx_model::types::FitOptions::inner_restarts: usize

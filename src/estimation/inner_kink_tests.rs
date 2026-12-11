@@ -2,8 +2,10 @@
 //! form, where the end-to-end fixture (`tests/inner_kink_nonsmooth.rs`) has none.
 
 use super::kink::{
-    kick_restarts, kink_escape_allowed, min_norm_hull, stall_escape, Stall, STALL_GNORM,
+    everywhere, kick_restarts, kicks_allowed, kink_escape_allowed, min_norm_hull, stall_escape,
+    Stall, STALL_GNORM,
 };
+use crate::types::InnerKick;
 
 /// `f = 10|x| + ½(y − 3)²`: a kink along `x = 0` whose floor falls toward `y = 3`. The gradient
 /// on the floor is `(±10, y − 3)`, across the valley, and every gradient step crosses the kink.
@@ -149,37 +151,24 @@ fn the_stall_escape_runs_on_an_analytic_gradient_with_a_kink_or_inner_kick() {
 }
 
 /// `find_ebe_for_stage` (`find_ebe_for_stage_with_prev`) kicks when its stage says `inner_kick`
-/// (#3212).
+/// (#3212), and by default (`auto`) on this flagged model (#3219): the stage forwards all three
+/// values.
 /// The clipped fixture of `tests/inner_kink_nonsmooth.rs` without IOV, occasion 1 only, subject
 /// 20 at the fixture's initial estimates: the unkicked solve ends in a second mode and the kicked
 /// one reaches the minimum, `[-0.292328, 0.568448]` (`oracle.py clipped.csv occ1`), as in
 /// `without_iov_the_kicks_reach_a_second_mode`. None of that test file's fits calls the
 /// stage solve (a print probe in it never fired), so they cannot see one that drops the kicks.
-/// Measured (macOS): kicked 2.9e-7, bound 1e-4; unkicked 3.4e-2, at `[-0.2724, 0.6029]`; with
-/// the policy literal mutated to `kick: false` the kicked solve ends 3.4e-2 away too.
+/// Measured (macOS): kicked 2.9e-7 (`true` and `auto` alike), bound 1e-4; unkicked 3.4e-2, at
+/// `[-0.2724, 0.6029]`; with the policy literal mutated to `kick: false` the kicked solve ends
+/// 3.4e-2 away too.
 #[test]
 fn a_stage_solve_kicks_when_the_stage_asks() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/clipped_decay");
-    let src = std::fs::read_to_string(dir.join("clipped.ferx")).unwrap();
-    let src = src
-        .replace("  kappa KAPPA_TH ~ 0.04\n", "")
-        .replace(" + KAPPA_TH", "")
-        .replace("  iov_column = OCC\n", "");
-    let parsed = crate::parser::model_parser::parse_full_model(&src).expect("model");
-    let csv: String = std::fs::read_to_string(dir.join("clipped.csv"))
-        .unwrap()
-        .lines()
-        .filter(|l| !l.ends_with(",2"))
-        .map(|l| l.to_owned() + "\n")
-        .collect();
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("occ1.csv");
-    std::fs::write(&path, csv).unwrap();
-    let pop = crate::io::datareader::read_nonmem_csv(&path, None, None).expect("data");
+    let (model, pop, opts) =
+        crate::estimation::inner_optimizer::test_helpers::clipped_fixture(false);
     let s = pop.subjects.iter().find(|s| s.id == "20").expect("subject 20");
-    let model = &parsed.model;
-    let dist = |kick: bool| {
-        let stage = crate::types::FitOptions { inner_kick: kick, ..parsed.fit_options.clone() };
+    let model = &model;
+    let dist = |kick: InnerKick| {
+        let stage = crate::types::FitOptions { inner_kick: kick, ..opts.clone() };
         let e = crate::estimation::inner_optimizer::find_ebe_for_stage(
             model,
             s,
@@ -193,9 +182,92 @@ fn a_stage_solve_kicks_when_the_stage_asks() {
         );
         assert!(e.eta.iter().all(|v| v.is_finite()), "{:?}", e.eta);
         let d = (e.eta[0] + 0.292328).abs().max((e.eta[1] - 0.568448).abs()); // nan-ok: asserted above
-        eprintln!("MEASURE kick {kick}: {d:.2e} {:?}", e.eta.as_slice());
+        eprintln!("MEASURE kick {kick:?}: {d:.2e} {:?}", e.eta.as_slice());
         d
     };
-    assert!(dist(false) > 1e-2, "premise: the unkicked stage solve stays in the second mode");
-    assert!(dist(true) < 1e-4, "the stage solve dropped the kicks");
+    assert!(
+        dist(InnerKick::Never) > 1e-2,
+        "premise: the unkicked stage solve stays in the second mode"
+    );
+    assert!(dist(InnerKick::Always) < 1e-4, "the stage solve dropped the kicks");
+    assert!(dist(InnerKick::Auto) < 1e-4, "the stage solve dropped the default kicks");
+}
+
+/// #3219 T1: the kicks' gate, all 24 cells of analytic × `inner_kick` × kink flag × settling.
+/// `true` kicks and `false` does not in every cell; `auto` kicks exactly where the stall escape
+/// runs by default (analytic and flagged) outside a settlement re-score. And `everywhere`, the
+/// one reading the escape and the verified step make of `inner_kick`, holds for `true` alone.
+/// Mutations: dropping any term of the `auto` arm, `&&` → `||`, `!settling` → `settling`,
+/// swapping the `true`/`false` arms, `everywhere` true for `auto`: each flips a cell.
+#[test]
+fn the_kicks_run_under_true_never_under_false_and_under_auto_where_the_escape_does() {
+    let mut model = crate::types::test_helpers::ode_model(crate::types::GradientMethod::Auto);
+    let mut n = 0;
+    for kick in [InnerKick::Auto, InnerKick::Always, InnerKick::Never] {
+        for analytic in [false, true] {
+            for kink in [false, true] {
+                for settling in [false, true] {
+                    model.prediction_has_kink = kink;
+                    let want = match kick {
+                        InnerKick::Always => true,
+                        InnerKick::Never => false,
+                        InnerKick::Auto => analytic && kink && !settling,
+                    };
+                    let got = kicks_allowed(&model, analytic, kick, settling);
+                    assert_eq!(
+                        got, want,
+                        "{kick:?}, analytic {analytic}, kink {kink}, settling {settling}"
+                    );
+                    n += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(n, 24);
+    assert_eq!(
+        [InnerKick::Auto, InnerKick::Always, InnerKick::Never].map(everywhere),
+        [false, true, false]
+    );
+}
+
+/// #3219 T3: on a model without a flagged kink the default (`auto`) runs no kick in a fit, on
+/// either kick site; `inner_kick = true` does (the discriminator, so a recording that counts
+/// nothing cannot pass). `warfarin_iov` as `[odes]` (no kink): its IOV subjects solve in
+/// `find_ebe_iov_seeded`, its `NO_OCC` copy in `find_ebe_solve`, both on the analytic inner
+/// gradient. One outer iteration, one thread, so every solve is recorded. Mutation: the kink
+/// term dropped from `kicks_allowed`'s `auto` arm → both sites kick and the `auto` count is
+/// positive.
+#[test]
+fn an_unflagged_model_runs_no_kick_by_default() {
+    use crate::estimation::inner_optimizer::record_inner_solves;
+    use crate::estimation::inner_optimizer::test_helpers::{
+        on_one_thread, warfarin_iov_ode_fixture,
+    };
+    let (model, pop, opts) = warfarin_iov_ode_fixture();
+    assert!(!model.prediction_has_kink, "premise: no flagged kink");
+    let kicked = |kick: InnerKick| {
+        let opts = crate::types::FitOptions { inner_kick: kick, ..opts.clone() };
+        let rec = on_one_thread(|| {
+            record_inner_solves(|| {
+                crate::estimation::outer_optimizer::optimize_population(
+                    &model,
+                    &pop,
+                    &model.default_params,
+                    &opts,
+                )
+            })
+            .1
+        });
+        let mut ids = rec.kicked;
+        ids.sort();
+        ids.dedup();
+        ids
+    };
+    assert_eq!(kicked(InnerKick::Auto), Vec::<String>::new(), "auto kicked an unflagged model");
+    let all: Vec<String> = {
+        let mut v: Vec<String> = pop.subjects.iter().map(|s| s.id.clone()).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(kicked(InnerKick::Always), all, "`true` kicks every subject, on both sites");
 }

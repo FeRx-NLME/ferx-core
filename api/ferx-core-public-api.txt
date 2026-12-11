@@ -90,6 +90,7 @@ pub use ferx_core::ImpmapTraceRow
 pub use ferx_core::ImportanceSamplingResult
 pub use ferx_core::IndivParamPartials
 pub use ferx_core::InfusionDef
+pub use ferx_core::InnerKick
 pub use ferx_core::InnerOptimizer
 pub use ferx_core::IntegralStep
 pub use ferx_core::IntegralWindow
@@ -1864,6 +1865,7 @@ pub use ferx_core::types::ImpmapTraceRow
 pub use ferx_core::types::ImportanceSamplingResult
 pub use ferx_core::types::IndivParamPartials
 pub use ferx_core::types::InfusionDef
+pub use ferx_core::types::InnerKick
 pub use ferx_core::types::InnerOptimizer
 pub use ferx_core::types::IntegralStep
 pub use ferx_core::types::IntegralWindow
