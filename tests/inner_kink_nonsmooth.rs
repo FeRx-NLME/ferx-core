@@ -334,7 +334,9 @@ fn a_trust_region_fit_names_the_stall_at_its_final_re_solve() {
 /// `W_EBE_START_DEPENDENT`, under both inner drivers. Before #3219 the default did not kick:
 /// on Linux bfgs ended unconverged at the optimum's OFV with `W_EBE_START_DEPENDENT` (298
 /// iterations) and lbfgs unconverged 2.66 above it (213 iterations), the search's unkicked
-/// EBEs not settling. Measured (Linux aarch64, `tools/linux-test.sh`): see the bound below.
+/// EBEs not settling. Measured (Linux aarch64, `tools/linux-test.sh`): bfgs 115 iterations,
+/// OFV −4844.314733058585; lbfgs 92, −4844.314733075267; worst gap to −4844.314733 7.5e-8,
+/// bound 1e-5. macOS: 342 and 327 iterations, the same OFV to 6 decimals.
 /// Mutation: the `auto` arm of `kicks_allowed` false. lbfgs is the arm that catches it on both
 /// platforms; on macOS the unkicked bfgs fit already converges (74 iterations).
 #[test]
@@ -354,6 +356,6 @@ fn the_default_full_fit_of_a_clipped_model_converges() {
         assert!(fit.converged, "{driver}: unconverged, {:?}", fit.warnings);
         let start_dependent = fit.warnings.iter().find(|w| w.contains("W_EBE_START_DEPENDENT"));
         assert_eq!(start_dependent, None, "{driver}");
-        assert!((fit.ofv - -4844.314733).abs() < 1e-3, "{driver}: OFV {:.6}", fit.ofv);
+        assert!((fit.ofv - -4844.314733).abs() < 1e-5, "{driver}: OFV {:.6}", fit.ofv);
     }
 }
