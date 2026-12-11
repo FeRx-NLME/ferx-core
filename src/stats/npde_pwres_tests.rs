@@ -300,7 +300,8 @@ fn epred_and_pwres_match_the_closed_form_moments_end_to_end() {
 /// censored row the NPDE and PWRES are `NaN` (the LLOQ would mix into the
 /// decorrelation), while EPRED — a prediction, like `PRED` — stays finite on every
 /// row, censored or not. And with `K <= n_obs` the covariance is singular, so the
-/// same split holds.
+/// same split holds. Each blanking is reported, under its own code (#3573 T3): the
+/// per-subject walk feeds the census, so `compute_npde_npd_diag` returns it.
 #[test]
 fn epred_is_emitted_where_pwres_is_masked() {
     let observed = [14.0, 10.0, 12.0];
@@ -308,16 +309,31 @@ fn epred_is_emitted_where_pwres_is_masked() {
     pop.subjects[0].cens = vec![0, 1, 0];
     model.bloq_method = BloqMethod::M3;
     assert!(model.bloq_in_force().is_censored_row(1));
-    let out = compute_npde_npd(&model, &pop, &model.default_params, 500, Some(1), None, None)
-        .expect("npde");
+    let (out, warnings) =
+        compute_npde_npd_diag(&model, &pop, &model.default_params, 500, Some(1), None, None)
+            .expect("npde");
     let s = &out[0];
     assert!(s.pwres.iter().chain(&s.npde).all(|v| v.is_nan()), "{s:?}");
     assert!(s.epred.iter().all(|v| v.is_finite()), "{s:?}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with(
+            "W_NPDE_CENSORED_SUBJECTS: NPDE and PWRES are blank (NaN) on every row of 1 of 1 \
+             subjects, which hold 3 of 3 observations (100%)."
+        ),
+        "{warnings:?}"
+    );
 
     let (model, pop) = end_to_end_model_and_population(&observed);
-    let out = compute_npde_npd(&model, &pop, &model.default_params, 3, Some(1), None, None)
-        .expect("npde");
+    let (out, warnings) =
+        compute_npde_npd_diag(&model, &pop, &model.default_params, 3, Some(1), None, None)
+            .expect("npde");
     let s = &out[0];
     assert!(s.pwres.iter().all(|v| v.is_nan()), "K = n_obs: {s:?}");
     assert!(s.epred.iter().all(|v| v.is_finite()), "K = n_obs: {s:?}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("W_NPDE_RANK_DEFICIENT: ") && warnings[0].ends_with("above 3."),
+        "{warnings:?}"
+    );
 }

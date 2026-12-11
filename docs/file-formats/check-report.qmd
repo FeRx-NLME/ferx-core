@@ -610,6 +610,8 @@ A missing Ω~IOV~ on `simulate()` reuses an existing code, since the cause is th
 |------|----------|---------|
 | `E_NPDE_TTE_INPUT` | error | An input the TTE npde (`compute_tte_npde()`) would score wrongly: no TTE endpoint, more than one (competing risks), a repeated-events endpoint, left truncation, an interval-censored record, more than one record per subject on the endpoint, a time that is not finite and non-negative, a duplicated subject id, no record on the endpoint, or `nsim = 0`. A fit with `npde_nsim > 0` reports the same input as the warning `W_NPDE_TTE_SKIPPED` and still succeeds. |
 | `W_NPDE_TTE_SKIPPED` | warning | A fit with `npde_nsim > 0` could not score its time-to-event records: a repeated-events endpoint, competing risks, left truncation, an interval-censored record, or a failed reference simulation. The warning quotes the reason. The `NPDE` / `NPD` cells of the TTE rows are blank; every other row is scored as usual and the fit succeeds. |
+| `W_NPDE_CENSORED_SUBJECTS` | warning | Under `bloq_method = m3`, some subjects have a censored row (`CENS != 0`), so their `NPDE` and `PWRES` are blank on every row. The warning gives their count, the total, and the share of observations they hold. `NPD` stays on their uncensored rows and `EPRED` on every row. Imputing the censored rows is planned for 0.6.0 (#3575). |
+| `W_NPDE_RANK_DEFICIENT` | warning | Some subjects without a censored row have at least as many observations as there are NPDE replicates, so their replicate covariance is singular and their `NPDE` and `PWRES` are blank on every row. The warning gives their count and the replicate count (`npde_nsim`, or `nsim` in a post-hoc call) above which all of them are scored. |
 
 #### Fit refusals {#codes-fit-refusals}
 
