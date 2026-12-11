@@ -37242,11 +37242,13 @@ fn zero_fix_placeholders_are_dropped_and_leave_the_model_written_without_them() 
 /// Everything that keeps a placeholder, one item at a time: an `iiv_on_ruv` that names it, a
 /// `[mixture]` per-class override, a zero block with one name read elsewhere (a block goes
 /// whole or not at all), and a model whose every η is a placeholder under a method chain that is
-/// not all FOCE, FOCEI or Laplace (SAEM / IMP / IMPMAP / Bayes refuse an η-free model, and GN and
-/// VI are not reliable on one, so none goes). Each is asserted both ways: the placeholder is
-/// still declared and the note is absent. Mutation: drop the `declared_once` condition and the
-/// mixture case drops its η; drop the `may_drop_every_eta` condition and the all-zero model loses
-/// every η under SAEM too.
+/// not all FOCE, FOCEI or Laplace (SAEM / IMP / IMPMAP / Bayes refuse an η-free model, `gn` is
+/// start-sensitive on one, and `gn_hybrid` / VI keep them as before, so none goes), or that
+/// declares a `kappa` or a `[mixture]`. Each is asserted both ways: the placeholder is still
+/// declared and the note is absent. Mutation: drop the `declared_once` condition and the mixture
+/// override case drops its η; drop the `may_drop_every_eta` condition and the all-zero model loses
+/// every η under SAEM too; drop its `[mixture]` condition and the all-zero `[mixture]` case loses
+/// its η.
 #[test]
 fn a_placeholder_that_anything_else_reads_keeps_its_declaration() {
     let z1 = "  omega ETA_Z1 ~ 0.0 FIX\n";
@@ -37312,6 +37314,11 @@ fn a_placeholder_that_anything_else_reads_keeps_its_declaration() {
         .replace("  sigma PROP", "  kappa KAPPA_CL ~ 0.05\n  sigma PROP")
         .replace("CL = TVCL * exp(ETA_Z1)", "CL = TVCL * exp(ETA_Z1 + KAPPA_CL)");
     kept("no η would remain beside a kappa", with_kappa, &["ETA_Z1", "ETA_Z2"]);
+    // A `[mixture]` whose only η is a placeholder no class override reads.
+    let mixture_all_zero = MIXTURE_2CLASS
+        .replace("  omega ETA_CL ~ 0.1\n", "  omega ETA_CL ~ 0.0 FIX\n")
+        .replace("  omega(2) ETA_CL ~ 0.4\n", "");
+    kept("no η would remain in a [mixture]", mixture_all_zero, &["ETA_CL"]);
     // Every η goes under the default method and under any chain that needs none (#3381).
     for fit in ["", "[fit_options]\n  method = foce\n", "[fit_options]\n  method = laplace\n"] {
         let m = parse_model_string(&format!("{all_zero}{fit}")).expect("parse");
