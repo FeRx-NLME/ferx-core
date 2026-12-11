@@ -237,15 +237,18 @@ fn a_non_iov_stall_the_escape_did_not_clear_is_named_in_a_warning() {
     assert_eq!(named(""), None);
 }
 
-/// #3205 from a fit that estimates, at the NLopt leg's final re-solve: one SLSQP evaluation under
-/// `gradient = fd` (L-BFGS inner) keeps the cold EBEs, and 17's cold solve stalled unchecked.
-/// Measured (macOS): 6 s, names `(17)`; `maxiter` 2 and 3 name the same.
+/// #3205 from a fit that estimates, at the NLopt leg's final re-solve: one MMA iteration under
+/// `gradient = fd` (L-BFGS inner), where 14's and 17's reported solves stalled unchecked.
+/// Measured: OFV −4816.343308100126 and `(14, 17)` on both Linux aarch64 and macOS, about 10 s.
+/// Of the 18 IOV cells probed (`bfgs`/`lbfgs` inner × SLSQP/L-BFGS/MMA × `maxiter` 1–3), this
+/// is the one where both platforms name the same subjects; SLSQP at `maxiter = 1` names `(17)`
+/// on macOS and no one on Linux.
 #[test]
 fn an_estimating_fit_names_the_stall_at_its_final_re_solve() {
-    let extra = "  inner_kick = true\n  gradient = fd\n  maxiter = 1\n  optimizer = slsqp\n";
+    let extra = "  inner_kick = true\n  gradient = fd\n  maxiter = 1\n  optimizer = mma\n";
     let fit = fit_with("lbfgs", extra);
     let w = not_stationary(&fit).expect("the FD fit warns");
-    assert!(w.contains("of 1 subject (17) were accepted"), "{w}");
+    assert!(w.contains("of 2 subjects (14, 17) were accepted"), "{w}");
 }
 
 /// #3205 at the trust region's final re-solve: subject 40 of `stall_iiv.csv` (non-IOV, L-BFGS
