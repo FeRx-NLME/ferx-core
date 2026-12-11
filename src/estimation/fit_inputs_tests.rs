@@ -2279,3 +2279,23 @@ fn ode_options_marks_a_default_valued_abstol_as_set() {
     let twice = rec.ode_options(&out);
     assert_eq!(twice.user_set_keys, out.user_set_keys, "the key is pushed once");
 }
+
+/// #3565: `with_scoring_record` marks the recorded `ode_abstol` set, so a post-hoc step
+/// (`run_covariance`, `run_sir`) arms it also at the default value, over a model file's own.
+/// Straddle: the caller's default options alone carry none. A caller who set the key keeps
+/// theirs.
+#[test]
+fn with_scoring_record_marks_the_recorded_abstol_set() {
+    let caller = FitOptions::default();
+    assert_eq!(caller.ode_solver_override().abstol, None, "premise: a default is no opinion");
+    let rec = ScoringSettings::default();
+    let out = with_scoring_record(Some(&rec), &caller);
+    assert_eq!(out.ode_solver_override().abstol, Some(rec.ode_abstol));
+
+    let mut set = FitOptions::default();
+    crate::parser::model_parser::apply_fit_option(&mut set, "ode_abstol", "1e-6").unwrap();
+    let rec = ScoringSettings { ode_abstol: 1e-9, ..ScoringSettings::default() };
+    let out = with_scoring_record(Some(&rec), &set);
+    assert_eq!(out.ode_abstol, 1e-6, "the caller's explicit key wins");
+    assert_eq!(out.user_set_keys.iter().filter(|k| *k == "ode_abstol").count(), 1);
+}

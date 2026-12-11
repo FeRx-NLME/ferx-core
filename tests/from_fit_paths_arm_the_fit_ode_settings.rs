@@ -7,16 +7,21 @@
 //! small-unit data is not the fit's (IPRED up to 48 % off in `tests/ode_abstol_data_scale.rs`).
 //! The type system cannot see this, so this test does.
 //!
-//! In scope is every `pub fn` under `src/api` whose signature names `FitResult`,
-//! `SuppliedEtas` or `AdaptiveInputs`. Each must be classified in [`CLASSIFIED`]: it arms
-//! (its body calls `arm_fit_ode_settings(`), it reaches one that does through a named chain
-//! of calls, or it integrates nothing. A new entry point fails here until it is classified.
-//! If it integrates, the fix is a call to `arm_fit_ode_settings`, not an `Inert` entry.
+//! In scope is every `pub fn` of ferx-core's and ferx-tools' production source whose parameters
+//! name `FitResult`, `SuppliedEtas` or `AdaptiveInputs`. Each must be classified in
+//! [`CLASSIFIED`]: it arms (its body calls `arm_fit_ode_settings(`), it reaches a function that
+//! arms or that re-scores the fit (`with_scoring_record(`, the post-hoc steps' resolver, which
+//! takes the record's ODE settings too) through a named chain of calls, or it integrates
+//! nothing. A new entry point fails here until it is classified. If it integrates, the fix is a
+//! call to `arm_fit_ode_settings`, not an `Inert` entry.
 
 use std::path::{Path, PathBuf};
 
 /// The one function that arms a fit's ODE settings (`src/api/ode_abstol.rs`).
 const ARM: &str = "arm_fit_ode_settings(";
+
+/// The post-hoc steps' resolver of a fit's record (`src/estimation/fit_inputs.rs`).
+const RESCORE: &str = "with_scoring_record(";
 
 /// The types whose presence in a signature puts a `pub fn` in scope.
 const FIT_TYPES: [&str; 3] = ["FitResult", "SuppliedEtas", "AdaptiveInputs"];
@@ -25,7 +30,7 @@ enum Route {
     /// The body calls [`ARM`].
     Arms,
     /// The body calls the first function, whose body calls the next, …, and the last one's
-    /// body calls [`ARM`].
+    /// body calls [`ARM`] or [`RESCORE`].
     Via(&'static [&'static str]),
     /// Integrates nothing; the reason says why.
     Inert(&'static str),
@@ -42,6 +47,21 @@ const CLASSIFIED: &[(&str, Route)] = &[
     ("with_uncertainty", Inert("an `AdaptiveInputs` builder: stores the fit")),
     ("with_etas", Inert("an `AdaptiveInputs` builder: stores the η")),
     ("from_fit", Inert("builds `SuppliedEtas`, which carry the fit's settings to the run")),
+    ("run_covariance", Via(&["resolve_scoring_options"])),
+    ("run_sir", Via(&["resolve_sir_options"])),
+    ("fitted_params_from_result", Inert("reads the estimates")),
+    ("draw_parameter_samples", Inert("draws θ, Ω, σ from the covariance or SIR resamples")),
+    ("save_fit", Inert("writes a bundle")),
+    ("save_fit_to_bytes", Inert("writes a bundle")),
+    ("save_fit_from_bundle", Inert("writes a bundle")),
+    ("bic", Inert("reads the OFV and parameter counts")),
+    ("check_strictness", Inert("reads the estimates and their bounds")),
+    ("estimate_near_boundary", Inert("reads the estimates and their bounds")),
+    ("stalled_at_init", Inert("reads the estimates and the initial values")),
+    ("max_abs_correlation", Inert("reads the covariance matrix")),
+    ("natural_scale_covariance", Inert("reads the covariance matrix")),
+    ("gam_screen", Inert("regresses the EBEs on covariates")),
+    ("flatten_estimates", Inert("reads the estimates")),
 ];
 
 /// One function of the scanned source.
@@ -59,7 +79,7 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("a source directory must be readable") {
         let path = entry.expect("a readable directory entry").path();
         if path.is_dir() {
-            if path.file_name().is_some_and(|n| n != "tests") {
+            if path.file_name().is_some_and(|n| n != "tests" && n != "model_tests") {
                 rust_sources(&path, out);
             }
         } else if path.extension().is_some_and(|e| e == "rs")
@@ -170,11 +190,12 @@ fn functions(src: &str, at: &str) -> Vec<Fn> {
     out
 }
 
-/// Every function of the production source under `src/api`.
+/// Every function of the production source of ferx-core and ferx-tools.
 fn api_functions() -> Vec<Fn> {
-    let api = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
-    rust_sources(&api, &mut files);
+    rust_sources(&repo.join("src"), &mut files);
+    rust_sources(&repo.join("crates").join("ferx-tools").join("src"), &mut files);
     files
         .iter()
         .flat_map(|p| {
@@ -185,9 +206,14 @@ fn api_functions() -> Vec<Fn> {
 }
 
 /// Whether `body` arms the fit's settings for its own extent: the guard bound to a name (a
-/// `let _ =` drops it at once) and handed a record (`None` arms nothing).
+/// `let _ =` drops it at once) and handed a record (`None` arms nothing). Read per statement,
+/// comments dropped, so a `let` that rustfmt splits over two lines still counts.
 fn arms(body: &str) -> bool {
-    body.lines().map(str::trim).any(|t| {
+    let code: Vec<&str> = body.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+    code.join(" ").split(';').any(|st| {
+        let t = st.split_whitespace().collect::<Vec<_>>().join(" ");
+        // A statement after a block (`if … { … }`) starts with that block's `}`.
+        let t = t.trim_start_matches(|c: char| c == '}' || c == '{' || c == ' ');
         let named = t.strip_prefix("let _").is_some_and(|r| r.starts_with(char::is_alphanumeric));
         let argument = t.split_once(ARM).map(|(_, a)| a.trim_start());
         named && argument.is_some_and(|a| !a.starts_with("None"))
@@ -222,7 +248,7 @@ fn offenders(fns: &[Fn]) -> Vec<String> {
                         }
                         _ => false,
                     }
-                }) && arms(caller)
+                }) && (arms(caller) || caller.contains(RESCORE))
             }
             Inert(why) => !why.is_empty(),
         };
@@ -243,8 +269,8 @@ fn offenders(fns: &[Fn]) -> Vec<String> {
 #[test]
 fn every_from_fit_entry_point_arms_the_fits_ode_settings() {
     let fns = api_functions();
-    // Measured: 573 of the 581 function declarations under src/api (the rest are test-only).
-    assert!(fns.len() > 500, "only {} functions under src/api: the scan broke", fns.len());
+    // Measured: 2566 functions in ferx-core's and ferx-tools' production source.
+    assert!(fns.len() > 2_000, "only {} functions scanned: the scan broke", fns.len());
     let offenders = offenders(&fns);
     assert!(
         offenders.is_empty(),
@@ -253,23 +279,32 @@ fn every_from_fit_entry_point_arms_the_fits_ode_settings() {
     );
 }
 
-/// The negative: deleting any one call of [`ARM`] from `src/api` reddens the guard, naming an
-/// entry point that ran through it. One mutation per call site.
+/// The negative: deleting any one call of [`ARM`] or [`RESCORE`] on a classified route reddens
+/// the guard, naming an entry point that ran through it. One mutation per call site.
 #[test]
 fn deleting_any_arm_call_reddens_the_guard() {
     let fns = api_functions();
-    let sites: Vec<usize> = (0..fns.len())
-        .filter(|&i| fns[i].body.contains(ARM) && fns[i].name != "arm_fit_ode_settings")
+    let on_route = ["resolve_scoring_options", "resolve_sir_options"];
+    let sites: Vec<(usize, &str)> = (0..fns.len())
+        .filter_map(|i| {
+            if fns[i].body.contains(ARM) && fns[i].name != "arm_fit_ode_settings" {
+                Some((i, ARM))
+            } else if on_route.contains(&fns[i].name.as_str()) && fns[i].body.contains(RESCORE) {
+                Some((i, RESCORE))
+            } else {
+                None
+            }
+        })
         .collect();
     assert_eq!(
         sites.len(),
-        4,
-        "the arm call sites moved: {:?}",
-        sites.iter().map(|&i| &fns[i].at).collect::<Vec<_>>()
+        6,
+        "the call sites moved: {:?}",
+        sites.iter().map(|&(i, _)| &fns[i].at).collect::<Vec<_>>()
     );
-    for &site in &sites {
+    for &(site, call) in &sites {
         let mut mutated = api_functions();
-        mutated[site].body = mutated[site].body.replace(ARM, "disarmed(");
+        mutated[site].body = mutated[site].body.replace(call, "disarmed(");
         let found = offenders(&mutated);
         assert!(
             found.iter().any(|o| o.contains("does not reach")),
@@ -314,6 +349,9 @@ fn only_an_arm_in_force_counts() {
     assert!(!arms("    let _ = super::ode_abstol::arm_fit_ode_settings(etas.fit_ode_settings());"));
     assert!(!arms("    let _ode = super::ode_abstol::arm_fit_ode_settings(None);"));
     assert!(!arms("    super::ode_abstol::arm_fit_ode_settings(etas.fit_ode_settings());"));
+    assert!(arms(
+        "    // a comment;\n    let _ode =\n        super::ode_abstol::arm_fit_ode_settings(r);"
+    ));
 }
 
 /// The scan's own failure mode: a `#[cfg(test)]` item in the middle of a file must not end the

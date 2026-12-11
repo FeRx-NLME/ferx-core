@@ -4,9 +4,10 @@
 //! concentration unit decide how accurate a fit is. With no explicit value, `fit()` runs at
 //! `1e-6 × min(1, s)`, `s` the smallest magnitude the data puts on a state.
 
+use crate::estimation::fit_inputs::PostHocStep;
 use crate::estimation::ode_tolerance_check::ABSTOL_FLOOR;
 use crate::ode::solver::{arm_ode_solver_override, OdeSolverOverrideGuard};
-use crate::types::{CompiledModel, FitOptions, Population};
+use crate::types::{CompiledModel, FitOptions, FitResult, Population};
 use crate::ScoringSettings;
 #[allow(unused_imports)]
 use ferx_model::internal::*;
@@ -91,6 +92,12 @@ pub(super) fn arm_fit_ode_settings(
 ) -> Option<OdeSolverOverrideGuard> {
     let options = record?.ode_options(&FitOptions::default());
     Some(arm_ode_solver_override(options.ode_solver_override()))
+}
+
+/// The record of the ODE settings a fit's estimates and EBEs ran under: its stage record,
+/// else, for a `.fitrx` that kept only the SIR's, that one (`scoring_record`, #3565).
+pub(super) fn fit_ode_record(fit: &FitResult) -> Option<&ScoringSettings> {
+    crate::estimation::fit_inputs::scoring_record(fit, PostHocStep::Covariance)
 }
 
 #[cfg(test)]

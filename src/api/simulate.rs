@@ -2297,7 +2297,8 @@ fn simulate_with_uncertainty_impl(
     // The draws integrate at the fit's ODE settings (#2960, #3565). The draw loop is serial;
     // its `[derived]` fan-out takes the armed settings to its workers
     // (`pool::install_on_pool_sized`).
-    let _ode = super::ode_abstol::arm_fit_ode_settings(fit_result.scoring_settings.as_ref());
+    let _ode =
+        super::ode_abstol::arm_fit_ode_settings(super::ode_abstol::fit_ode_record(fit_result));
 
     // Start the SS-equilibration non-convergence sink clean, as `simulate_with_options_diag`
     // does, so this run's `warnings` carry only its own capped equilibrations (#867).

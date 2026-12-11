@@ -1008,7 +1008,7 @@ where
     // (#2960, #3565); the two inputs exclude each other. The subject loop is serial; a fan-out
     // takes the armed settings to its workers (`pool::install_on_pool_sized`).
     let fit_ode = match (inputs.uncertainty, inputs.etas) {
-        (Some((fit, _)), _) => fit.scoring_settings.as_ref(),
+        (Some((fit, _)), _) => super::ode_abstol::fit_ode_record(fit),
         (None, Some(etas)) => etas.fit_ode_settings(),
         (None, None) => None,
     };

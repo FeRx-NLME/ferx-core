@@ -626,7 +626,7 @@ impl SuppliedEtas {
             fit.eta_names.clone(),
             crate::io::output::eta_effects(fit),
         )?;
-        etas.fit_ode = fit.scoring_settings.clone();
+        etas.fit_ode = super::ode_abstol::fit_ode_record(fit).cloned();
         if !fit.kappa_names.is_empty() {
             etas.kappas = Some(if fit.ebe_kappa_occasions.is_empty() {
                 SuppliedKappas::Unlabelled

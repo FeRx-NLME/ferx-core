@@ -351,8 +351,8 @@ impl ScoringSettings {
     /// The record of a run of `model` under `options`: [`from_options`](Self::from_options)
     /// with `gradient_method` the route the run actually took — `Fd` when the model's own
     /// flag, the options' or an SDE model put it on finite differences (#1835).
-    /// Likewise `ode_abstol` is the one in force. `from_options` stays a pure copy of the
-    /// options; this is what a fit records.
+    /// Likewise the six ODE fields are the ones in force (#3565). `from_options` stays a pure
+    /// copy of the options; this is what a fit records.
     ///
     /// The retired `Ad` records as `Auto`: only `fit()` refuses it (`E_AD_RETIRED`), and a
     /// post-hoc `run_sir` handed it runs the analytic route, which is what `Auto` names. So a
@@ -362,13 +362,23 @@ impl ScoringSettings {
             GradientMethod::Ad => GradientMethod::Auto,
             g => g,
         };
-        // A model file's own `ode_abstol` wins over options left at the default, so the
-        // options alone do not name the tolerance that ran (#2960). Read on the run's own
-        // thread, where its override is armed.
-        let ode_abstol = model
-            .integrator_spec()
-            .map_or(options.ode_abstol, |s| s.effective_solver_opts().abstol);
-        Self { gradient_method, ode_abstol, ..Self::from_options(options) }
+        let run = Self { gradient_method, ..Self::from_options(options) };
+        // A model file's own ODE settings win over options left at the default, so the
+        // options alone do not name the settings that ran (#2960, #3565). Read on the run's
+        // own thread, where its override is armed, before the linear fast path is chosen: a
+        // linear model's `auto` is recorded as asked.
+        let Some(o) = model.integrator_spec().map(|s| s.requested_solver_opts()) else {
+            return run;
+        };
+        Self {
+            ode_reltol: o.reltol,
+            ode_abstol: o.abstol,
+            ode_max_steps: o.max_steps,
+            ode_method: o.method,
+            ode_stiff_abort_after: o.stiff_abort_after,
+            ode_auto_switch: o.auto_switch,
+            ..run
+        }
     }
 
     /// `options` with every scoring setting replaced by this record's, unconditionally:

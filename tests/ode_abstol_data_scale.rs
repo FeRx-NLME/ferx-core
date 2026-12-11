@@ -245,9 +245,16 @@ fn simulating_at_the_fits_etas_reproduces_its_ipred() {
     let mut legacy = result.clone();
     legacy.scoring_settings = None;
     let without = worst(&legacy);
+    // A `.fitrx` that kept its record only in `sir_settings.scoring` (#1806) arms that one.
+    let mut sir_only = legacy.clone();
+    let scoring = result.scoring_settings.clone().expect("record");
+    sir_only.sir_settings =
+        Some(ferx_core::estimation::sir::SirSettings { scoring, ..Default::default() });
+    let from_sir = worst(&sir_only);
     println!("worst relative IPRED difference: with record {with_record:e}, without {without:e}");
     // Measured (macOS arm64): 0 (bit for bit) and 0.48.
     assert_eq!(with_record, 0.0, "{with_record:e}");
+    assert_eq!(from_sir, 0.0, "the SIR record was not armed: {from_sir:e}");
     assert!(without > 1e-4, "no straddle: {without:e}");
 }
 
@@ -369,4 +376,27 @@ fn the_record_names_a_model_files_own_tolerance() {
         ..FitOptions::default()
     };
     assert_eq!(recorded_abstol(&run(&p)), 1e-11);
+}
+
+/// The record names every ODE setting that ran, not only `ode_abstol`: a model file's pinned
+/// `ode_reltol` and `ode_method` under default call options (#3565 review, finding 5). A
+/// record copied from the options would hold the defaults, and a model synced to it would
+/// lose the pins.
+#[test]
+fn the_record_names_a_model_files_own_ode_settings() {
+    let mut p = prepared(UNIT, "  ode_reltol = 1e-9\n  ode_method = rodas5p\n");
+    p.parsed.fit_options = FitOptions {
+        outer_maxiter: 0,
+        run_covariance_step: false,
+        ode_ofv_check: false,
+        threads: Some(2),
+        ..FitOptions::default()
+    };
+    let default = FitOptions::default();
+    assert_ne!(default.ode_reltol, 1e-9, "premise: the pin is not the default");
+    assert_ne!(default.ode_method, ferx_core::ode::OdeMethod::Rodas5P, "premise");
+    let result = run(&p);
+    let record = result.scoring_settings.as_ref().expect("a FOCEI fit records its settings");
+    assert_eq!(record.ode_reltol, 1e-9);
+    assert_eq!(record.ode_method, ferx_core::ode::OdeMethod::Rodas5P);
 }
