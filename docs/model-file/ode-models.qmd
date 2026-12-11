@@ -886,7 +886,8 @@ of a quadratic, `0.5 * (B + sqrt(B * B + 4 * KSS * CT))`, with `B = CT - RT - KS
 target far exceeds the drug (`B` large and negative), this form subtracts two nearly equal
 numbers. On the model of [#2846](https://github.com/FeRx-NLME/ferx-core/issues/2846)
 (`B ≈ −4e7`, a root near `0.02`) the root was off by up to about `3e-8` relative near its
-operating point, and by up to `2e-5` as `CT` approached zero. The prediction
+operating point, and the error grows without bound as `CT` approaches zero: `2e-5` on that fit's
+trajectory, and the root rounds to 0 below `CT ≈ 1e-6`. The prediction
 hardly notices. The analytic gradient does: an explicit stepper (`rk45`, and `auto` while it stays
 explicit) amplifies that noise in the fast binding mode into the η-derivatives, and at that model's
 true parameter values the OFV was 1119 where `vern7` and `rodas5p` give 429.89.
@@ -899,7 +900,8 @@ values, as `vern7` does. `S` may also be `sqrt(B*B - D)`, written with `sqrt` or
 `S - B`, `-B + S`, `B - S` and `-B - S` are matched too, so the complex-concentration form
 `B - sqrt(B*B - 4*Ctot*Rtot)` is included. So are both terms with the same literal factor or
 divisor (`0.5*B + 0.5*S`, `B/2 + S/2`), and an `S` held in an intermediate assigned once, outside
-any `if`, when every name `B` and `C` read is assigned at most once, before it. `B` must be
+any `if`, when every name `B` and `C` read is either never assigned or assigned once, outside
+any `if`, before it. `B` must be
 written the same way in the sum as in the square: `CT - (RT + KSS) + sqrt((CT - RT - KSS)^2 + C)`
 is not matched. A root inside a condition, a mixed factor and divisor (`0.5*B + S/2`), and any
 root outside `[odes]` are left as written. Outside `[odes]`, write `B + S` for `B < 0` as
