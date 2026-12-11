@@ -7,9 +7,7 @@
 //! traits are sealed: nothing outside this crate can implement them.
 #![allow(clippy::too_many_arguments, clippy::wrong_self_convention, missing_docs)]
 #![allow(unused_imports)]
-pub use crate::columns::{
-    ambiguous_column_message, column_match, column_read_resolves, ColumnMatch,
-};
+pub use crate::column_rule::{case_twin, column_read_resolves};
 use crate::diagnostics::Diagnostic;
 use crate::diagnostics::EngineError;
 use crate::estimation::population_check::OutOfDomain;
@@ -48,6 +46,7 @@ use crate::sim::adaptive::AdaptiveRule;
 use crate::sim::adaptive::DoseGrid;
 use crate::sim::adaptive::IntervalStep;
 use crate::sim::adaptive::SubjectDosePlan;
+use crate::stats::eta_density::{DensityKind, EtaDensity};
 use crate::types::population_fingerprint::Difference;
 use crate::types::population_fingerprint::PopulationFingerprint;
 use crate::types::AbsorptionOdeEquivalent;
@@ -369,6 +368,7 @@ impl GradientMethodInternal for GradientMethod {
 impl sealed::Sealed for GradientMethod {}
 
 pub trait CompiledModelInternal: sealed::Sealed + Sized {
+    fn has_densities(&self) -> bool;
     fn derived_data_names(&self) -> &[(String, String)];
     fn derived_state_names(&self) -> &[String];
     fn ruv_reads_prediction(&self) -> bool;
@@ -403,6 +403,9 @@ pub trait CompiledModelInternal: sealed::Sealed + Sized {
     fn bloq_in_force(&self) -> BloqMethod;
 }
 impl CompiledModelInternal for CompiledModel {
+    fn has_densities(&self) -> bool {
+        self.has_densities()
+    }
     fn derived_data_names(&self) -> &[(String, String)] {
         Self::derived_data_names(self)
     }
@@ -534,6 +537,7 @@ pub trait FitOptionsInternal: sealed::Sealed + Sized {
     fn inner_settings(&self) -> crate::estimation::inner_settings::InnerSettings;
     fn forces_fd(&self) -> bool;
     fn ode_solver_override(&self) -> crate::ode::solver::OdeSolverOverride;
+    fn sets_ode_abstol(&self) -> bool;
     fn eval_only_methods(&self) -> Vec<EstimationMethod>;
     fn evaluation_only_chain(&self) -> bool;
     fn evaluation_only_run(&self) -> bool;
@@ -550,6 +554,9 @@ impl FitOptionsInternal for FitOptions {
     }
     fn ode_solver_override(&self) -> crate::ode::solver::OdeSolverOverride {
         FitOptions::ode_solver_override(self)
+    }
+    fn sets_ode_abstol(&self) -> bool {
+        FitOptions::sets_ode_abstol(self)
     }
     fn eval_only_methods(&self) -> Vec<EstimationMethod> {
         FitOptions::eval_only_methods(self)
@@ -1392,3 +1399,76 @@ impl ThetaBlocksFields for ThetaBlocks {
         &mut self.level_blocks
     }
 }
+
+pub trait DensityKindInternal: sealed::Sealed {
+    fn name(self) -> &'static str;
+}
+
+impl DensityKindInternal for DensityKind {
+    fn name(self) -> &'static str {
+        self.name()
+    }
+}
+
+impl sealed::Sealed for DensityKind {}
+
+pub trait EtaDensityInternal: sealed::Sealed + Sized {
+    fn etas(&self) -> &[usize];
+    fn shape_thetas(&self) -> &[usize];
+    fn log_anchors(&self) -> &[Option<usize>];
+    fn kind(&self) -> DensityKind;
+    fn is_truncated(&self) -> bool;
+    fn has_margins(&self) -> bool;
+    fn local_mstep_group(&self) -> Self;
+    fn normal_copula_group(etas: Vec<usize>) -> Self;
+    #[cfg(any(test, feature = "test-support"))]
+    fn test_group(kind: DensityKind, etas: Vec<usize>, shape_thetas: Vec<usize>) -> Self;
+}
+
+impl EtaDensityInternal for EtaDensity {
+    fn etas(&self) -> &[usize] {
+        &self.etas
+    }
+    fn shape_thetas(&self) -> &[usize] {
+        &self.shape_thetas
+    }
+    fn log_anchors(&self) -> &[Option<usize>] {
+        &self.log_anchors
+    }
+    fn kind(&self) -> DensityKind {
+        self.kind
+    }
+    fn is_truncated(&self) -> bool {
+        self.trunc.is_some()
+    }
+    fn has_margins(&self) -> bool {
+        !self.margins.is_empty()
+    }
+    /// A density group with local η and shape indices for the M-step score.
+    fn local_mstep_group(&self) -> Self {
+        Self {
+            kind: self.kind,
+            etas: (0..self.etas.len()).collect(),
+            shape_thetas: (0..self.shape_thetas.len()).collect(),
+            trunc: self.trunc,
+            margins: self.margins.clone(),
+            log_anchors: Vec::new(),
+        }
+    }
+    fn normal_copula_group(etas: Vec<usize>) -> Self {
+        Self {
+            kind: DensityKind::Copula,
+            margins: vec![DensityKind::Normal; etas.len()],
+            etas,
+            shape_thetas: Vec::new(),
+            trunc: None,
+            log_anchors: Vec::new(),
+        }
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn test_group(kind: DensityKind, etas: Vec<usize>, shape_thetas: Vec<usize>) -> Self {
+        Self { kind, etas, shape_thetas, trunc: None, margins: Vec::new(), log_anchors: Vec::new() }
+    }
+}
+
+impl sealed::Sealed for EtaDensity {}

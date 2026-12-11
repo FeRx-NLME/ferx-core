@@ -318,7 +318,7 @@ pub fn optimize_population(
                 None => (init_params, Vec::new(), preflight.etas, preflight.identity_scales),
             }
         };
-    let first_eval_etas = first_eval_etas.as_deref();
+    let first_eval_etas = first_eval_etas.as_ref();
 
     let mut result = match resolved {
         // `Auto` is resolved away above; group it with the NLopt path defensively.
@@ -358,7 +358,7 @@ pub fn optimize_population(
                 population,
                 init_params,
                 options,
-                first_eval_etas,
+                first_eval_etas.map(|m| m.etas.as_slice()),
             );
             let budget = options.outer_maxiter.saturating_sub(result.n_iterations);
             verify_unmoved_start(
@@ -396,6 +396,15 @@ pub fn optimize_population(
     result
 }
 
+/// The pre-flight's modes the first evaluation starts from (#2076): `etas` as
+/// [`FlatThetaPreflight::etas`] describes them, and which subjects its cold IOV multi-start
+/// moved (`EbeResult::iov_scan_moved`), the subjects whose κ the first evaluation hands on
+/// as a seed on ODE + IOV ([`outer_cache_warm_starts`], #3386).
+pub(crate) struct PreflightModes {
+    pub(crate) etas: Vec<DVector<f64>>,
+    pub(crate) scan_moved: Vec<bool>,
+}
+
 /// What the flat-theta pre-flight ([`freeze_flat_thetas`]) hands back to
 /// [`optimize_population`].
 struct FlatThetaPreflight {
@@ -407,7 +416,7 @@ struct FlatThetaPreflight {
     /// taken as warm starts ([`InnerSolvePolicy::init_is_mode`]); an IOV entry is `η̂` then
     /// each `κ̂` ([`joint_warm_starts`], #2217). `None` if nothing was solved or any
     /// subject did not converge.
-    etas: Option<Vec<DVector<f64>>>,
+    etas: Option<PreflightModes>,
     /// `(θ index, scale)` for each near-zero identity-packed θ the NLopt outer loop
     /// divides by its initial magnitude — see [`identity_theta_scales`] (#2159).
     /// Empty unless the caller asked for the probe.
@@ -626,7 +635,10 @@ fn freeze_flat_thetas(
     };
     FlatThetaPreflight {
         frozen,
-        etas: converged.iter().all(|&c| c).then(|| joint_warm_starts(&ehs, &kappas)),
+        etas: converged.iter().all(|&c| c).then(|| PreflightModes {
+            etas: joint_warm_starts(&ehs, &kappas),
+            scan_moved: base_stats.iov_scan_moved.clone(),
+        }),
         identity_scales,
     }
 }
@@ -983,6 +995,7 @@ fn evaluate_at_initial_params(
     // #2013: the IDs of the subjects whose EBE the Sobol screen moved, as on the
     // estimating path's final re-solve. Feeds the warning only.
     let mut screen_moved_ids: Vec<String> = Vec::new();
+    let mut kink_stall_ids: Vec<String> = Vec::new();
     let (eta_hats, h_matrices, kappas, ofv, mixture_posteriors) = if is_mixture {
         let m = crate::estimation::mixture::mixture_ofv(model, population, &params, options, None);
         // Carry PMIX/MIXEST like the converged path so an eval-only mixture run
@@ -1006,8 +1019,11 @@ fn evaluate_at_initial_params(
             h_mats: h_matrices,
             kappas,
             screen_moved_ids: moved_ids,
+            kink_stall_ids: stalled,
+            ..
         } = final_inner_solve(model, population, &params, &mu_k, None, options);
         screen_moved_ids = moved_ids;
+        kink_stall_ids = stalled;
         let ofv = 2.0
             * pop_nll_opts(model, population, &params, &eta_hats, &h_matrices, &kappas, options);
         (eta_hats, h_matrices, kappas, ofv, None)
@@ -1018,8 +1034,10 @@ fn evaluate_at_initial_params(
         eprintln!("outer_maxiter = 0: evaluation only, no optimization performed.");
     }
 
-    let mut warnings: Vec<String> =
-        ebe_screen_moved_warning(&screen_moved_ids).into_iter().collect();
+    let mut warnings: Vec<String> = ebe_screen_moved_warning(&screen_moved_ids)
+        .into_iter()
+        .chain(ebe_not_stationary_warning(&kink_stall_ids))
+        .collect();
     // Mixture (#983 Phase 6): the covariance step now builds its FD Hessian on the
     // K-fold mixture OFV (`compute_covariance` branches on `template.mixture`), so
     // it runs for mixtures exactly like the single-population path.
@@ -1598,6 +1616,10 @@ struct NloptState {
     /// adopted pass wrote them (so an exact-zero EBE is not re-multi-started); `Placeholder`
     /// for a cold start's zero fill.
     cached_etas_kind: PrevEtas,
+    /// Which subjects the pre-flight's scan moved ([`PreflightModes::scan_moved`]) while
+    /// `cached_etas` still hold its modes: the first adopted pass hands those subjects' κ on
+    /// as a seed ([`Self::scan_moved`], #3386). `None` once consumed or reset.
+    preflight_scan_moved: Option<Vec<bool>>,
     /// The incumbent's mode response `dη̂/dx` and the point it was taken at, for the
     /// Almquist Eq. 48 warm start `η̂ + (dη̂/dx)(x − x₀)`, taken whole (#2549,
     /// [`crate::estimation::sens_outer_gradient::predict_warm_etas`]).
@@ -1650,6 +1672,7 @@ impl NloptState {
             e.fill(0.0);
         }
         self.cached_etas_kind = PrevEtas::Placeholder;
+        self.preflight_scan_moved = None;
         self.pred_jac = None;
         self.pred_anchor.clear();
         self.seed_hessians = None;
@@ -1673,6 +1696,17 @@ impl NloptState {
     /// [`PrevEtas::after_pass`]).
     fn held_warm_starts(&self) -> Option<&[DVector<f64>]> {
         (self.cached_etas_kind != PrevEtas::Placeholder).then_some(self.cached_etas.as_slice())
+    }
+
+    /// [`outer_cache_warm_starts`]'s `scan_moved` for a pass that read this cache and
+    /// reported `stats`: its own flags when it started cold, the pre-flight's while its modes
+    /// are unconsumed, and otherwise `None`, which reads them off the held starts (#3386).
+    fn scan_moved<'a>(&'a self, stats: &'a InnerLoopStats) -> Option<&'a [bool]> {
+        if self.cached_etas_kind == PrevEtas::Placeholder {
+            Some(&stats.iov_scan_moved)
+        } else {
+            self.preflight_scan_moved.as_deref()
+        }
     }
 }
 
@@ -2073,7 +2107,8 @@ pub(crate) fn adopt_polished_modes(
     if polished.iter().all(Option::is_none) || model.has_nested_levels() {
         return;
     }
-    let theta = unpack_params(x, init_params).theta;
+    let unpacked = unpack_params(x, init_params);
+    let (theta, sigma) = (&unpacked.theta, &unpacked.sigma.values);
     let n_eta = model.n_eta;
     for (i, stacked) in polished.iter().enumerate() {
         let Some(stacked) = stacked else { continue };
@@ -2084,7 +2119,8 @@ pub(crate) fn adopt_polished_modes(
         let Some(jac) = crate::sens::ode_provider::adjoint::exact_eta_jacobian(
             model,
             &population.subjects[i],
-            &theta,
+            theta,
+            sigma,
             stacked,
         ) else {
             continue;
@@ -2109,6 +2145,7 @@ fn new_nlopt_state(
     NloptState {
         cached_etas: vec![DVector::zeros(n_eta); n_subj],
         cached_etas_kind: PrevEtas::Placeholder,
+        preflight_scan_moved: None,
         pred_jac: None,
         pred_anchor: Vec::new(),
         seed_hessians: None,
@@ -2843,6 +2880,9 @@ struct IncumbentSolve {
     /// Under the quadrature, each subject's packed score at `xs`, when this evaluation formed
     /// its gradient: the BHHH decrement a tolerance stop reads (#2549).
     scores: Option<Vec<Vec<f64>>>,
+    /// Which subjects' κ these modes hand on as a seed on ODE + IOV: the cache's seeds for
+    /// a warm evaluation, the scan's for a cold solve ([`outer_cache_warm_starts`], #3386).
+    kappa_seeded: Vec<bool>,
 }
 
 /// What a cold re-solve at the final estimates says about `reference_ofv` (#833).
@@ -2964,6 +3004,28 @@ pub(crate) fn ebe_screen_moved_warning(ids: &[String]) -> Option<String> {
     ))
 }
 
+/// The user-facing message for subjects whose EBE the inner search's objective-stall stop
+/// certified at a raw ‖∇f‖ ≥ `STALL_GNORM` that no stall escape checked (#3205): none ran (no
+/// analytic inner gradient, a model with no detected kink and no `inner_kick`, the escapes spent,
+/// or a multi-start descent, which never escapes) or its samples were not finite. Filed under
+/// `ebe_not_stationary`.
+pub(crate) fn ebe_not_stationary_warning(ids: &[String]) -> Option<String> {
+    (!ids.is_empty()).then(|| {
+        format!(
+            "W_EBE_NOT_STATIONARY: at the final parameters, the empirical Bayes estimates of {} \
+             were accepted where the inner search stalled at a gradient norm of 1 or more, and \
+             the point was not checked for a minimum. Their EBEs, objective contributions and \
+             the diagnostics built on them may be off. On a non-smooth individual objective (a \
+             clipped prediction) the stall is a kink the search could not cross; under \
+             `gradient = fd` on a smooth one it can be the gradient's own noise. The kink escape \
+             that checks such a point runs only on an analytic inner gradient, where the model \
+             supports one, on a model with no detected kink only with `inner_kick = true`, and \
+             at most 25 times per solve.",
+            counted_subjects(ids)
+        )
+    })
+}
+
 /// How far, in absolute OFV, a cold re-solve may land *below* best-seen before the run
 /// counts as optimized under trapped EBEs (#1565). Absolute because one subject's mode
 /// switch is worth the same at OFV 790 as at 65,000. Untrapped subjects agree to ~1e-4
@@ -3075,6 +3137,7 @@ fn absorb_cold_incumbent(
         &solve.etas,
         &solve.kappas,
         None,
+        Some(&solve.kappa_seeded),
     )));
     if ofv < state.best_ofv {
         state.best_ofv = ofv;
@@ -3172,11 +3235,14 @@ fn ebe_basin_shift_warning(
          parameters scores {gap:.4} OFV units *lower* than the objective the optimizer \
          minimised there ({cold_ofv:.4} vs {best_seen_ofv:.4}): {who} stayed in a higher \
          individual mode throughout the warm-started trajectory, so the parameters \
-         minimise that higher surrogate, {reported}, and the fit is not reported as \
-         converged. Refit starting from these estimates — the first inner solve of a new \
-         fit is cold, so it starts in the lower modes{remedy}"
+         minimise that higher surrogate, {reported}, and {NOT_REPORTED_CONVERGED}. Refit \
+         starting from these estimates — the first inner solve of a new fit is cold, so it \
+         starts in the lower modes{remedy}"
     )
 }
+
+/// What [`ebe_basin_shift_warning`] says of the verdict, and [`describes_its_point`] keys on.
+const NOT_REPORTED_CONVERGED: &str = "the fit is not reported as converged";
 
 /// Which objective a fit whose cold re-solve beat its own publishes, and whether the
 /// leg could have been restarted — the two facts [`ebe_basin_shift_warning`] states.
@@ -3282,9 +3348,25 @@ pub(crate) struct FinalPick {
     cold_lost_ids: Vec<String>,
     /// Under AGQ, which has no per-subject term: did a whole other candidate win?
     pub(crate) cold_replaced: bool,
+    /// #3205: the subjects whose reported EBE is the warm re-solve's in place of a lost cold one
+    /// (every one under AGQ when it won whole), and whose warm solve a stall certified unchecked.
+    /// The held candidate's stalls are not tracked (#3560).
+    warm_kink_stall_ids: Vec<String>,
 }
 
 impl FinalPick {
+    /// The subjects to name in `W_EBE_NOT_STATIONARY` (#3205), in population order: the cold
+    /// solve's `cold` stalls where its EBEs are still reported, and the warm re-solve's where its
+    /// EBEs replaced lost cold ones.
+    fn reported_kink_stall_ids(&self, population: &Population, cold: &[String]) -> Vec<String> {
+        let mut cold = cold.to_vec();
+        self.retain_cold_reported(&mut cold);
+        let ids = population.subjects.iter().map(|s| &s.id);
+        ids.filter(|id| cold.contains(id) || self.warm_kink_stall_ids.contains(id))
+            .cloned()
+            .collect()
+    }
+
     /// Drop the #2013 subjects whose reported EBEs are no longer the cold solve's, read off
     /// [`Self::cold_lost_ids`] rather than the source candidate (candidates at one mode differ
     /// by ~1e-6: 224 of 458 on #2646's CJ).
@@ -3313,6 +3395,7 @@ pub(crate) fn best_final_candidate(
     let mut candidates = vec![cold, warm];
     candidates.extend(held);
     let mut terms = None;
+    let mut source = Vec::new();
     if options.agq_nodes().is_none() {
         let per_candidate: Vec<Vec<f64>> = candidates
             .iter()
@@ -3321,7 +3404,8 @@ pub(crate) fn best_final_candidate(
             })
             .collect();
         let whole: Vec<f64> = candidates.iter().map(|c| c.3).collect();
-        let (parts, source) =
+        let parts;
+        (parts, source) =
             lowest_per_subject(&candidates, &per_candidate, reported_candidate(&whole));
         candidates.push(score_final_ebes(model, population, params, parts, options));
         let lowest = source.iter().enumerate().map(|(i, &c)| per_candidate[c][i]).collect();
@@ -3333,11 +3417,34 @@ pub(crate) fn best_final_candidate(
         let reported = per_candidate.get(pick).unwrap_or(lowest);
         subjects_cold_lost(population, &per_candidate[0], reported)
     });
+    // The per-subject candidate is pushed last.
+    let per_subject = (terms.is_some() && pick == candidates.len() - 1).then_some(&source[..]);
+    let cold_lost = terms.is_some().then_some(&cold_lost_ids[..]);
+    let warm_kink_stall_ids =
+        warm_reported_stalls(population, pick, per_subject, cold_lost, &s.kink_stall_ids);
     FinalPick {
         reported: candidates.swap_remove(pick),
         cold_lost_ids,
         cold_replaced: terms.is_none() && pick != 0,
+        warm_kink_stall_ids,
     }
+}
+
+/// #3205: the subjects of `warm` (the warm re-solve's, candidate 1, stalls) whose reported EBE is
+/// that re-solve's in place of a lost cold one. `pick` is the reported candidate; `per_subject`,
+/// when `pick` is the per-subject candidate, gives each subject's own. `cold_lost` is `None` under
+/// AGQ, where a whole candidate wins and every subject it reports replaced the cold one. A
+/// subject the cold solve still reports is the cold stalls' to name.
+fn warm_reported_stalls(
+    population: &Population, pick: usize, per_subject: Option<&[usize]>,
+    cold_lost: Option<&[String]>, warm: &[String],
+) -> Vec<String> {
+    let from_warm = |i: usize| per_subject.map_or(pick, |source| source[i]) == 1;
+    let replaced = |id: &String| cold_lost.is_none_or(|lost| lost.contains(id));
+    (population.subjects.iter().enumerate())
+        .filter(|&(i, subject)| from_warm(i) && replaced(&subject.id) && warm.contains(&subject.id))
+        .map(|(_, subject)| subject.id.clone())
+        .collect()
 }
 
 /// Which EBEs a final cold solve hands on: the cold ones, unless they missed the optimizer's
@@ -3365,7 +3472,12 @@ fn recover_final_ebes(
     if cold_missed || a_subject_missed {
         best_final_candidate(model, population, params, mu_k, options, cold, seed, held)
     } else {
-        FinalPick { reported: cold, cold_lost_ids: Vec::new(), cold_replaced: false }
+        FinalPick {
+            reported: cold,
+            cold_lost_ids: Vec::new(),
+            cold_replaced: false,
+            warm_kink_stall_ids: Vec::new(),
+        }
     }
 }
 
@@ -3378,6 +3490,10 @@ pub(crate) struct FinalInnerSolve {
     pub(crate) h_mats: Vec<DMatrix<f64>>,
     pub(crate) kappas: Vec<Vec<DVector<f64>>>,
     pub(crate) screen_moved_ids: Vec<String>,
+    /// The subjects whose EBE a stall certified unverified (`EbeResult::kink_stall`, #3205).
+    pub(crate) kink_stall_ids: Vec<String>,
+    /// Per subject, `EbeResult::iov_scan_moved` (#3386).
+    pub(crate) iov_scan_moved: Vec<bool>,
 }
 
 /// The final EBE re-solve at an outer path's estimates, cold when `seed` is `None` — shared
@@ -3409,7 +3525,7 @@ fn inner_solve_polled(
     seed: Option<&[DVector<f64>]>, options: &FitOptions,
     cancel: Option<&crate::cancel::CancelFlag>,
 ) -> FinalInnerSolve {
-    let (etas, h_mats, _, kappas, moved) = run_inner_loop_warm_map(
+    let (etas, h_mats, stats, kappas, moved) = run_inner_loop_warm_map(
         model,
         population,
         params,
@@ -3427,16 +3543,21 @@ fn inner_solve_polled(
             PrevEtas::Placeholder
         }),
         cancel,
-        |_, ebe| ebe.screen_moved || ebe.twin_moved,
+        |_, ebe| (ebe.screen_moved || ebe.twin_moved, ebe.kink_stall),
     );
-    let screen_moved_ids = population
-        .subjects
-        .iter()
-        .zip(&moved)
-        .filter(|&(_, &m)| m)
-        .map(|(subject, _)| subject.id.clone())
-        .collect();
-    FinalInnerSolve { etas, h_mats, kappas, screen_moved_ids }
+    let ids = |pick: fn(&(bool, bool)) -> bool| -> Vec<String> {
+        let subjects = population.subjects.iter().zip(&moved);
+        subjects.filter(|(_, m)| pick(m)).map(|(subject, _)| subject.id.clone()).collect()
+    };
+    let (screen_moved_ids, kink_stall_ids) = (ids(|m| m.0), ids(|m| m.1));
+    FinalInnerSolve {
+        etas,
+        h_mats,
+        kappas,
+        screen_moved_ids,
+        kink_stall_ids,
+        iov_scan_moved: stats.iov_scan_moved,
+    }
 }
 
 /// The final EBE check for an outer path that holds its optimizer's EBEs but no best-seen
@@ -3461,7 +3582,8 @@ pub(crate) fn final_ebe_check(
     }
     let mu_k = compute_mu_k(model, &params.theta, options.mu_referencing);
     let cold_solve = final_inner_solve(model, population, params, &mu_k, None, options);
-    let mut screen_moved_ids = cold_solve.screen_moved_ids;
+    let (mut screen_moved_ids, mut kink_stall_ids) =
+        (cold_solve.screen_moved_ids, cold_solve.kink_stall_ids);
     let cold = score_final_ebes(
         model,
         population,
@@ -3507,6 +3629,7 @@ pub(crate) fn final_ebe_check(
             cold_missed,
         );
         pick.retain_cold_reported(&mut screen_moved_ids);
+        kink_stall_ids = pick.reported_kink_stall_ids(population, &kink_stall_ids);
         (pick.reported, pick.cold_lost_ids)
     } else {
         let ids = subjects_cold_lost_to(
@@ -3517,10 +3640,16 @@ pub(crate) fn final_ebe_check(
             (&incumbent.0, &incumbent.1, &incumbent.2),
             options,
         );
+        // The incumbent is reported. A subject whose cold EBE it beat materially is in another
+        // mode, which the cold solve's stall says nothing about; one at the cold EBE's mode
+        // (within `BASIN_SHIFT_ABS_TOL`) keeps its name, as in `retain_cold_reported`. The
+        // incumbent's own stalls are not tracked (#3560).
+        kink_stall_ids.retain(|id| !ids.contains(id));
         (incumbent, ids)
     };
     warnings.extend(ebe_start_dependence_warning(cold_ofv, reported.3, &cold_lost_ids));
     warnings.extend(ebe_screen_moved_warning(&screen_moved_ids));
+    warnings.extend(ebe_not_stationary_warning(&kink_stall_ids));
     (reported, warnings)
 }
 
@@ -3666,8 +3795,9 @@ fn start_probe_due(
 /// retry ([`resolve_stall_retry`]).
 ///
 /// - `Some(false)` — the first attempt, a stall, with [`start_probe_stall_warning`]; retried.
-/// - `Some(true)` — [`verified_start_result`], with no restart cause: the probe ran the fit's
-///   restart chain, so it has had its restarts (#2905); no retry.
+/// - `Some(true)` — [`verified_start_result`] (the probe's warnings but for a start-dependence
+///   warning, which follows the reported point, #2904), with no restart cause: the probe ran
+///   the fit's restart chain, so it has had its restarts (#2905); no retry.
 /// - `None` — the first attempt, retried exactly when it did not leave its start. A probe
 ///   the budget cut before its verdict hands on the spent budget and its advice
 ///   ([`take_probe_budget`]).
@@ -3711,8 +3841,9 @@ fn settle_start_probe(
 ///
 /// - `Some(true)` — the probe's result, through [`verified_start_result`] as for the first
 ///   attempt ([`settle_start_probe`]): the restart's point is an optimum an independent run
-///   came back to, and the probe's own verdict and warnings stand, at the
-///   restart's point when that is at or below the probe's. One difference: the published
+///   came back to, and the probe's own verdict and warnings stand (but for a start-dependence
+///   warning, which follows the reported point, #2904), at the restart's point when that is at
+///   or below the probe's. One difference: the published
 ///   `left_init` is the reported point's own, measured from the user's start, and
 ///   `stationary_start` its negation, whichever point wins.
 /// - `Some(false)` — the probe's result as it is, verdict, warnings and displacement its own:
@@ -3784,6 +3915,12 @@ fn eval_budget_warning(outer_maxiter: usize) -> String {
 
 /// The result reported for a start the probe verified (#2506): the probe's `converged`
 /// verdict and warnings, as the probe produced them, at the **lower** of the two points.
+/// The one exception is a start-dependence warning that names the EBEs of the point it was
+/// raised at (`W_EBE_START_DEPENDENT`, but not the basin-shift form, which states the verdict):
+/// it follows the reported point (#2904). The post-fit diagnostics (shrinkage, EBE) are
+/// computed after this, on the reported point, so they follow it on their own; so is the
+/// covariance step on NLopt, where it is deferred. Off NLopt the covariance step ran inside
+/// each run, so its warnings stay the probe's (see the comment below).
 /// `start_wins` says the unmoved run's penalized objective is at or below the probe's;
 /// the probe stops on its own `ftol`, which on an OFV near 1000 lets it end ~1e-3 above
 /// a start that was already the optimum (measured on `two_cpt_iv`, Linux), and a fit
@@ -3824,8 +3961,21 @@ fn verified_start_result(
         probe.cond_dist = unmoved.cond_dist;
         probe.packed_estimate = unmoved.packed_estimate;
         probe.mixture_posteriors = unmoved.mixture_posteriors;
+        // A start-dependence warning that describes the EBEs at its point follows the
+        // reported point (#2904). Measured on the ODE twin of `tests/fixtures/flip_flop_pop`:
+        // the restart's own names 8 subjects, the probe's 7.
+        probe.warnings.retain(|w| !describes_its_point(w));
+        probe.warnings.extend(unmoved.warnings.into_iter().filter(|w| describes_its_point(w)));
     }
     probe
+}
+
+/// Whether `warning` is a start-dependence warning (#833, #2013) about the EBEs at the point it
+/// was raised at. The basin-shift one (#1565, [`ebe_basin_shift_warning`]) is not: it states the
+/// fit "is not reported as converged", so it goes with the verdict, which is the probe's.
+fn describes_its_point(warning: &str) -> bool {
+    classify_warning(warning).category == WarningCode::EbeStartDependent
+        && !warning.contains(NOT_REPORTED_CONVERGED)
 }
 
 /// The `FitResult` warning a fit carries when it stalled on its initial estimates and the
@@ -3967,6 +4117,77 @@ fn cold_consistency_rejection_warning(best_seen_ofv: Option<f64>, cold_ofv: f64)
          `inner_restarts` for a suspected second mode, and refit.",
         gap = cold_ofv - best,
     ))
+}
+
+/// How far [`objective_jumps`] moves the packed parameters.
+const JUMP_STEP: f64 = 1e-6;
+/// The change in one subject's OFV term over [`JUMP_STEP`] that counts as a jump. A slope
+/// would need a subject gradient of 1e4 to reach it.
+const JUMP_MIN: f64 = 0.01;
+
+/// Each subject's OFV change over a [`JUMP_STEP`] move from `x` down the gradient `g`, with
+/// the EBEs at both ends re-solved from the same modes at the verification legs' tolerance:
+/// what a line search sees at its smallest steps (#2713). `None` for a zero or non-finite `g`.
+fn objective_jumps(
+    model: &CompiledModel, population: &Population, init_params: &ModelParameters, x: &[f64],
+    g: &[f64], modes: &[DVector<f64>], bounds: &PackedBounds, options: &FitOptions,
+) -> Option<Vec<f64>> {
+    if !g.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let norm = g.iter().fold(0.0_f64, |m, v| m.max(v.abs())); // nan-ok: all finite, checked above
+    if norm == 0.0 {
+        return None;
+    }
+    let moved: Vec<f64> = (0..x.len())
+        .map(|k| (x[k] - JUMP_STEP * g[k] / norm).clamp(bounds.lower[k], bounds.upper[k]))
+        .collect();
+    let score = |xv: &[f64]| {
+        let p = unpack_params(xv, init_params);
+        let mu_k = compute_mu_k(model, &p.theta, options.mu_referencing);
+        let (etas, hms, _, kappas) = run_inner_loop_warm_seeded(
+            model,
+            population,
+            &p,
+            options.inner_maxiter,
+            options.inner_tol.min(UNPROFILED_VERIFY_INNER_TOL),
+            Some(modes),
+            Some(&mu_k),
+            options.min_obs_for_convergence_check as usize,
+            options.inner_restarts,
+            InnerHessianSeed::for_options(options),
+            options,
+            PrevEtas::Solved,
+        );
+        subject_nlls(model, population, &p, &etas, &hms, &kappas, options.interaction)
+    };
+    let (here, there) = (score(x), score(&moved));
+    Some(here.iter().zip(&there).map(|(a, b)| 2.0 * (b - a)).collect())
+}
+
+/// What [`objective_jumps`] says about a line search NLopt gave up on (#2713).
+fn objective_jump_warning(changes: &[f64]) -> String {
+    const LEAD: &str = "The outer optimizer's line search failed (NLopt `Failure`) and the fit \
+                        is not reported as converged";
+    // A non-finite change is a jump too.
+    let jumps: Vec<f64> =
+        changes.iter().copied().filter(|c| !(c.abs() <= JUMP_MIN)).map(f64::abs).collect();
+    if jumps.is_empty() {
+        return format!(
+            "{LEAD}. Objective jumps at the final estimates do not explain it: moving the \
+             parameters by {JUMP_STEP:e} changes no subject's objective by more than {JUMP_MIN}."
+        );
+    }
+    format!(
+        "{LEAD}, where the objective jumps: moving the parameters by {JUMP_STEP:e} changes the \
+         objective of {n} of {total} subjects by more than {JUMP_MIN} each (largest \
+         {worst:.4}), although their EBEs start from the same modes. Jumps larger \
+         than the remaining descent can stop a line search. If the model has `[odes]`, refit with a tighter \
+         `ode_reltol` and `ode_abstol`: integration error can cause them.",
+        n = jumps.len(),
+        total = changes.len(),
+        worst = jumps.iter().copied().max_by(f64::total_cmp).unwrap_or(f64::NAN),
+    )
 }
 
 /// Per-subject outer gradients `∂nllᵢ/∂x` (packed) at `x` of the objective the fit
@@ -4249,34 +4470,58 @@ pub(crate) fn joint_warm_starts(
 /// The warm starts the FOCE/FOCEI outer caches hand the next evaluation:
 /// [`joint_warm_starts`] (`η̂` then every `κ̂`, #2261), except on ODE + IOV.
 ///
-/// There the κ part is a fixed seed, not the last pass's `κ̂`: handing `κ̂` on made the
-/// objective path-dependent, since the BFGS partial depends on its start on the RK45 noise
-/// floor (#2508; busulfan: OFV moved 2–4e-3 on re-evaluation, 118 evaluations to the latch
-/// instead of 63). Nor can κ restart at 0: a non-zero `η̂` makes the start warm, so the
-/// multi-start never scans κ again and a subject with a second κ mode is scored in the one a
-/// descent from 0 reaches at every evaluation after the first (#3176; the public
-/// `iov_kappa_two_mode` fixture written in `[odes]` never left its start). The seed is the
-/// `κ̂` of a pass that started cold, which the multi-start scanned: each subject keeps the κ
-/// part of `held`, the warm starts the pass read, and takes `kappas` only where `held` is
-/// `None` or carries no κ: the pass started from the placeholder, `kappas` are a cold
-/// re-solve's, or a leg restarts at the incumbent's modes (whose `κ̂` descend from the seed).
+/// There a subject's κ part is a fixed seed or nothing, never the last pass's `κ̂`: handing
+/// `κ̂` on made the objective path-dependent, since the BFGS partial depends on its start on
+/// the RK45 noise floor (#2508; busulfan: OFV moved 2–4e-3 on re-evaluation, 118 evaluations
+/// to the latch instead of 63). The seed is the `κ̂` of a pass that started cold, whose
+/// multi-start scanned κ, and only for a subject whose scan moved it off the descent's mode
+/// (`EbeResult::iov_scan_moved`): a non-zero `η̂` makes every later start warm, so without
+/// the seed that subject is scored in the mode a descent from 0 reaches at every evaluation
+/// after the first (#3176; the `iov_kappa_two_mode` fixture written in `[odes]` never left
+/// its start). Every other subject gets `η̂` alone and κ restarts at 0, as before #3176: a
+/// seed held for a subject the scan did not move pinned it in one mode of a kinked,
+/// several-mode objective all along the trajectory (#3386: `clipped_decay` 1.6–2.6× the fit
+/// time, and on one seed an endpoint 0.14 OFV higher).
+///
+/// `scan_moved` says which subjects are seeded; `None` reads it off `held`, the warm starts
+/// the pass read: a subject whose start carried κ keeps that seed, the rest stay `η̂` alone.
+/// A seeded subject's κ is `held`'s where it carries one, this pass's `kappas` otherwise
+/// (`held` is `None` when the pass started from the placeholder, when `kappas` are a cold
+/// re-solve's, or when a leg restarts at the incumbent's modes, whose `κ̂` descend from the
+/// seed). A subject `scan_moved` does not cover is not seeded.
 pub(super) fn outer_cache_warm_starts(
     model: &CompiledModel, ehs: &[DVector<f64>], kappas: &[Vec<DVector<f64>>],
-    held: Option<&[DVector<f64>]>,
+    held: Option<&[DVector<f64>]>, scan_moved: Option<&[bool]>,
 ) -> Vec<DVector<f64>> {
     if !crate::estimation::inner_optimizer::is_ode_iov(model) {
         return joint_warm_starts(ehs, kappas);
     }
     ehs.iter()
         .enumerate()
-        .map(|(i, eta)| match held.and_then(|h| h.get(i)).filter(|h| h.len() > eta.len()) {
-            Some(seed) => DVector::from_iterator(
-                seed.len(),
-                eta.iter().chain(seed.iter().skip(eta.len())).copied(),
-            ),
-            None => joint_warm_start(eta, kappas.get(i).map(Vec::as_slice).unwrap_or(&[])),
+        .map(|(i, eta)| {
+            let seed = held.and_then(|h| h.get(i)).filter(|h| h.len() > eta.len());
+            let seeded = match scan_moved {
+                Some(moved) => moved.get(i).copied().unwrap_or(false),
+                None => seed.is_some(),
+            };
+            match (seeded, seed) {
+                (false, _) => eta.clone(),
+                (true, Some(seed)) => DVector::from_iterator(
+                    seed.len(),
+                    eta.iter().chain(seed.iter().skip(eta.len())).copied(),
+                ),
+                (true, None) => {
+                    joint_warm_start(eta, kappas.get(i).map(Vec::as_slice).unwrap_or(&[]))
+                }
+            }
         })
         .collect()
+}
+
+/// Which subjects of `warm` (an [`outer_cache_warm_starts`] result) carry a κ seed: the
+/// `scan_moved` an incumbent's modes are handed on under (#3386).
+fn kappa_seeded(warm: &[DVector<f64>], ehs: &[DVector<f64>]) -> Vec<bool> {
+    warm.iter().zip(ehs).map(|(w, e)| w.len() > e.len()).collect()
 }
 
 /// A mixture's per-class warm-start cache (`[class][subject]`): each class's modes through
@@ -4296,6 +4541,8 @@ fn mixture_cache_warm_starts(
                 etas,
                 modes.kappas.get(c).map(Vec::as_slice).unwrap_or(&[]),
                 held.and_then(|h| h.get(c)).map(Vec::as_slice),
+                // A class that started cold seeds where its own scan moved.
+                held.is_none().then(|| modes.scan_moved.get(c).map_or(&[][..], Vec::as_slice)),
             )
         })
         .collect()
@@ -4722,7 +4969,7 @@ pub(crate) enum RestartCause {
 /// reached, which resets L-BFGS's `(s, y)` memory and the trust region with it.
 pub(crate) fn optimize_nlopt(
     model: &CompiledModel, population: &Population, init_params: &ModelParameters,
-    options: &FitOptions, declines: &OuterFdDeclineLog, first_eval_etas: Option<&[DVector<f64>]>,
+    options: &FitOptions, declines: &OuterFdDeclineLog, first_eval_etas: Option<&PreflightModes>,
     identity_scales: &[(usize, f64)],
 ) -> OuterResult {
     // The attempts minimised the *penalized* objective (covariate-NN
@@ -5938,7 +6185,7 @@ pub(crate) fn unprofiled_verify_cap_warning(last_gain: f64, last_net: Option<f64
 fn optimize_nlopt_once(
     model: &CompiledModel, population: &Population, init_params: &ModelParameters,
     options: &FitOptions, hold_cap_at_init: bool, declines: &OuterFdDeclineLog,
-    restart: Option<RestartLeg<'_>>, first_eval_etas: Option<&[DVector<f64>]>,
+    restart: Option<RestartLeg<'_>>, first_eval_etas: Option<&PreflightModes>,
     identity_scales: &[(usize, f64)],
 ) -> (OuterResult, AttemptOutcome) {
     optimize_nlopt_attempt(
@@ -5987,7 +6234,7 @@ fn optimize_nlopt_once(
 fn optimize_nlopt_attempt(
     model: &CompiledModel, population: &Population, init_params: &ModelParameters,
     options: &FitOptions, hold_cap_at_init: bool, declines: &OuterFdDeclineLog,
-    restart: Option<RestartLeg<'_>>, first_eval_etas: Option<&[DVector<f64>]>,
+    restart: Option<RestartLeg<'_>>, first_eval_etas: Option<&PreflightModes>,
     identity_scales: &[(usize, f64)], defer_covariance: bool,
 ) -> (OuterResult, AttemptOutcome) {
     optimize_nlopt_attempt_probed(
@@ -6016,7 +6263,7 @@ fn optimize_nlopt_attempt(
 fn optimize_nlopt_attempt_probed(
     model: &CompiledModel, population: &Population, init_params: &ModelParameters,
     options: &FitOptions, hold_cap_at_init: bool, declines: &OuterFdDeclineLog,
-    restart: Option<RestartLeg<'_>>, first_eval_etas: Option<&[DVector<f64>]>,
+    restart: Option<RestartLeg<'_>>, first_eval_etas: Option<&PreflightModes>,
     identity_scales: &[(usize, f64)], defer_covariance: bool,
     start_probe: Option<(&StartProbe<'_>, ProbeWhen)>,
 ) -> (OuterResult, AttemptOutcome) {
@@ -6154,11 +6401,12 @@ fn optimize_nlopt_attempt_probed(
     // first evaluation — but only on a leg that starts there: not a restart leg (it
     // starts at the stalled estimates), and not after a global pre-search that moved
     // the start.
-    if let Some(etas) = first_eval_etas
-        .filter(|e| restart.is_none() && optimizer_start_s == x0_start_s && e.len() == n_subj)
+    if let Some(modes) = first_eval_etas
+        .filter(|m| restart.is_none() && optimizer_start_s == x0_start_s && m.etas.len() == n_subj)
     {
-        state.cached_etas = etas.to_vec();
+        state.cached_etas = modes.etas.clone();
         state.cached_etas_kind = PrevEtas::ModesHere;
+        state.preflight_scan_moved = Some(modes.scan_moved.clone());
     }
 
     // External counter mirrors state.n_evals — nlopt doesn't hand `state`
@@ -6391,6 +6639,7 @@ fn optimize_nlopt_attempt_probed(
                     n_fallback: m.ebe_stats.n_fallback,
                     n_nm_polished: m.ebe_stats.n_nm_polished,
                     n_start_rejected: m.ebe_stats.n_start_rejected,
+                    iov_scan_moved: Vec::new(),
                 };
                 let ofv = m.ofv;
                 // A derivative-free eval (`grad` is `None` — e.g. BOBYQA) never touches
@@ -6520,7 +6769,13 @@ fn optimize_nlopt_attempt_probed(
                 let warm = if params.mixture.is_some() {
                     state.cached_etas.clone()
                 } else {
-                    outer_cache_warm_starts(model, &solved.0, &solved.3, state.held_warm_starts())
+                    outer_cache_warm_starts(
+                        model,
+                        &solved.0,
+                        &solved.3,
+                        state.held_warm_starts(),
+                        state.scan_moved(&solved.2),
+                    )
                 };
                 cold_start = Some(ColdStart {
                     cached_etas: std::mem::replace(&mut state.cached_etas, warm),
@@ -6795,8 +7050,14 @@ fn optimize_nlopt_attempt_probed(
             // The next evaluation starts every subject at this one's whole mode, κ̂ with
             // η̂, rather than restarting an IOV subject's κ at 0 (#2261) — except on an
             // ODE + IOV model, see `outer_cache_warm_starts` (#2508, #3176).
-            state.cached_etas =
-                outer_cache_warm_starts(model, &ehs, &kappas, state.held_warm_starts());
+            state.cached_etas = outer_cache_warm_starts(
+                model,
+                &ehs,
+                &kappas,
+                state.held_warm_starts(),
+                state.scan_moved(&ebe_stats),
+            );
+            state.preflight_scan_moved = None;
             state.cached_etas_kind = state.cached_etas_kind.after_pass(true);
             // The next evaluation predicts its warm start from this incumbent's mode
             // response; a gradient-free evaluation keeps the last response, re-anchored here.
@@ -6820,6 +7081,7 @@ fn optimize_nlopt_attempt_probed(
             // twice.
             *best_solve_cl.lock().unwrap() = Some(IncumbentSolve {
                 xs: xs.to_vec(),
+                kappa_seeded: kappa_seeded(&state.cached_etas, &ehs),
                 etas: ehs,
                 h_mats: hms.clone(),
                 kappas: kappas.clone(),
@@ -7090,6 +7352,7 @@ fn optimize_nlopt_attempt_probed(
                                     kappas,
                                     class_etas: Vec::new(),
                                     scores: None,
+                                    kappa_seeded: cold_stats.iov_scan_moved.clone(),
                                 };
                                 let mut leg_tracker = leg_best.borrow_mut();
                                 let mut seen_tracker = best_seen_cl.lock().unwrap();
@@ -7381,12 +7644,19 @@ fn optimize_nlopt_attempt_probed(
             // held state is this point's. A pass needs that held state to compare against.
             let mut start_x = best_x.clone();
             let held = match next_start.replace(LegStart::Incumbent) {
-                LegStart::Incumbent => best_solve_cl
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .filter(|inc| inc.xs == best_x)
-                    .map(|inc| outer_cache_warm_starts(model, &inc.etas, &inc.kappas, None)),
+                LegStart::Incumbent => {
+                    best_solve_cl.lock().unwrap().as_ref().filter(|inc| inc.xs == best_x).map(
+                        |inc| {
+                            outer_cache_warm_starts(
+                                model,
+                                &inc.etas,
+                                &inc.kappas,
+                                None,
+                                Some(&inc.kappa_seeded),
+                            )
+                        },
+                    )
+                }
                 LegStart::ColdModes => {
                     let x_inc: Vec<f64> = best_x.iter().zip(&scale).map(|(v, s)| v * s).collect();
                     let p = unpack_params(&x_inc, init_params);
@@ -7420,7 +7690,13 @@ fn optimize_nlopt_attempt_probed(
                     if moved == 0 {
                         return None;
                     }
-                    Some(outer_cache_warm_starts(model, &cold.etas, &cold.kappas, None))
+                    Some(outer_cache_warm_starts(
+                        model,
+                        &cold.etas,
+                        &cold.kappas,
+                        None,
+                        Some(&cold.iov_scan_moved),
+                    ))
                 }
                 LegStart::NewtonStep => {
                     let incumbent = best_solve_cl.lock().unwrap();
@@ -7452,7 +7728,13 @@ fn optimize_nlopt_attempt_probed(
                         .zip(&scale)
                         .map(|(v, s)| v / s)
                         .collect();
-                    Some(outer_cache_warm_starts(model, &inc.etas, &inc.kappas, None))
+                    Some(outer_cache_warm_starts(
+                        model,
+                        &inc.etas,
+                        &inc.kappas,
+                        None,
+                        Some(&inc.kappa_seeded),
+                    ))
                 }
             };
             let mut state = opt_slot.take()?.recover_user_data();
@@ -7967,6 +8249,8 @@ fn optimize_nlopt_attempt_probed(
     // #2013: the IDs of the subjects whose EBE the cold solve's Sobol screen moved off the
     // mode the cold descent found. Feeds the warning only.
     let mut screen_moved_ids: Vec<String> = Vec::new();
+    // #3205: the subjects whose cold EBE a stall certified unverified. Feeds the warning only.
+    let mut kink_stall_ids: Vec<String> = Vec::new();
     // #2646: the subjects whose reported EBEs score materially below their cold ones.
     // Feeds the warning only.
     let mut cold_lost_ids: Vec<String> = Vec::new();
@@ -8018,6 +8302,7 @@ fn optimize_nlopt_attempt_probed(
             };
             // Only the cold solve can screen: the seeded re-solve below is warm.
             screen_moved_ids = cold_solve.screen_moved_ids;
+            kink_stall_ids = cold_solve.kink_stall_ids;
             let (cold_ehs, cold_hms, cold_kappas, cold) = score_final_ebes(
                 model,
                 population,
@@ -8121,6 +8406,7 @@ fn optimize_nlopt_attempt_probed(
                         cold_missed_the_incumbent,
                     );
                     pick.retain_cold_reported(&mut screen_moved_ids);
+                    kink_stall_ids = pick.reported_kink_stall_ids(population, &kink_stall_ids);
                     cold_lost_ids = pick.cold_lost_ids;
                     pick.reported
                 }
@@ -8239,6 +8525,32 @@ fn optimize_nlopt_attempt_probed(
         // #2194: say why, next to the generic "did not converge" line below.
         if !converged {
             warnings.extend(cold_consistency_rejection_warning(best_seen_ofv, consistency_ofv));
+            // #2713: whether the objective or the search is why a line search failed. The
+            // per-subject term is neither a quadrature's nor a mixture's.
+            let failed = matches!(result, Err((nlopt::FailState::Failure, _)));
+            let gradient = last_gradient.lock().unwrap().clone();
+            if let Some(g) = gradient.filter(|_| {
+                failed
+                    && !final_is_mixture
+                    && options.agq_nodes().is_none()
+                    && !feasibility.no_feasible()
+                    && !crate::cancel::is_cancelled(&options.cancel)
+            }) {
+                let modes = joint_warm_starts(&final_ehs, &final_kappas);
+                warnings.extend(
+                    objective_jumps(
+                        model,
+                        population,
+                        init_params,
+                        &x0,
+                        &g,
+                        &modes,
+                        &bounds,
+                        options,
+                    )
+                    .map(|c| objective_jump_warning(&c)),
+                );
+            }
         }
         if options.verbose {
             let flat_tail = feasible_evals.saturating_sub(last_sig_feasible_eval);
@@ -8324,6 +8636,7 @@ fn optimize_nlopt_attempt_probed(
     if let Some(w) = ebe_screen_moved_warning(&screen_moved_ids) {
         warnings.push(w);
     }
+    warnings.extend(ebe_not_stationary_warning(&kink_stall_ids));
     if latch_overrode_veto.load(Ordering::Relaxed) {
         warnings.push(veto_override_warning(*last_veto_gain.lock().unwrap()));
     }
@@ -8631,7 +8944,7 @@ pub(crate) fn bfgs_scale(
 
 fn optimize_bfgs(
     model: &CompiledModel, population: &Population, init_params: &ModelParameters,
-    options: &FitOptions, declines: &OuterFdDeclineLog, first_eval_etas: Option<&[DVector<f64>]>,
+    options: &FitOptions, declines: &OuterFdDeclineLog, first_eval_etas: Option<&PreflightModes>,
 ) -> OuterResult {
     let PackedStart { packed: mut x, bounds, .. } = pack_with_bounds(init_params);
     clamp_to_bounds(&mut x, &bounds);
@@ -8642,20 +8955,20 @@ fn optimize_bfgs(
     let mut warnings = Vec::new();
     // #2076: the first evaluation solves at `x`, where the flat-theta pre-flight
     // already solved; start it from the pre-flight's EBEs when it handed them over.
+    let first_eval_etas = first_eval_etas.filter(|m| m.etas.len() == n_subj);
     let mut cached_etas: Vec<DVector<f64>> = match first_eval_etas {
-        Some(etas) if etas.len() == n_subj => etas.to_vec(),
-        _ => vec![DVector::zeros(n_eta); n_subj],
+        Some(modes) => modes.etas.clone(),
+        None => vec![DVector::zeros(n_eta); n_subj],
     };
     // What `cached_etas` are. `ModesHere` while they still hold those converged modes,
     // unconsumed: the first `fdfg` call takes them as warm starts whatever their values
     // ([`InnerSolvePolicy::init_is_mode`]). Every `fdfg` result becomes the cache, so
     // from then on they are `Solved` — an exactly-zero EBE among them included.
-    let cached_etas_kind =
-        std::cell::Cell::new(if first_eval_etas.is_some_and(|e| e.len() == n_subj) {
-            PrevEtas::ModesHere
-        } else {
-            PrevEtas::Placeholder
-        });
+    let cached_etas_kind = std::cell::Cell::new(if first_eval_etas.is_some() {
+        PrevEtas::ModesHere
+    } else {
+        PrevEtas::Placeholder
+    });
 
     // Covariate-NN (DCM) regularizer. No-op when both λ are 0. Penalty is added
     // to the optimizer-facing `f_only`/`fdfg` values (and `fdfg`'s gradient) but
@@ -8717,88 +9030,93 @@ fn optimize_bfgs(
     // `predicted_from`: where `prev_etas` were predicted from, when they are predicted
     // starts (`run_inner_loop_predicted_map_cached`); `eta_dx`: where to put this point's mode
     // response, formed by the gradient's own sweeps.
-    let fdfg = |x: &[f64],
-                prev_etas: &[DVector<f64>],
-                predicted_from: Option<
-        crate::estimation::inner_optimizer::PredictedFromAll<'_>,
-    >,
-                grad_eval_idx: &mut usize,
-                incumbent: Option<(f64, &[f64])>,
-                eta_dx: Option<&mut crate::estimation::sens_outer_gradient::ModeResponses>|
-     -> (f64, Vec<f64>, Vec<DVector<f64>>, Vec<DMatrix<f64>>, Vec<f64>) {
-        let params = unpack_params(x, init_params);
-        let mu_k = compute_mu_k(model, &params.theta, options.mu_referencing);
-        let prev = cached_etas_kind.replace(PrevEtas::Solved);
-        let (mut ehs, mut hms, _, mut kappas, nll, _, contribs) = run_inner_loop_and_nll_prepared(
-            model,
-            population,
-            &params,
-            options,
-            Some(prev_etas),
-            predicted_from,
-            Some(&mu_k),
-            None,
-            None,
-            prev,
-            None, // the built-in BFGS loop polls between iterations (#574)
-            None,
-        );
-        let contribs: Vec<f64> = contribs.iter().map(|v| 2.0 * v).collect();
-        let ofv = 2.0 * nll;
-        // The value the optimizer ranks this point on, for the guard: the penalties are
-        // re-added below together with their gradients, in the original order, so the
-        // returned `f` and `g` are unchanged by this read.
-        let trial = OuterTrial {
-            ofv: ofv + nn_reg.penalty_value(&params.theta) + priors.penalty(x),
-            contribs: &contribs,
-            incumbent,
+    let fdfg =
+        |x: &[f64],
+         prev_etas: &[DVector<f64>],
+         predicted_from: Option<crate::estimation::inner_optimizer::PredictedFromAll<'_>>,
+         grad_eval_idx: &mut usize,
+         incumbent: Option<(f64, &[f64])>,
+         eta_dx: Option<&mut crate::estimation::sens_outer_gradient::ModeResponses>|
+         -> (f64, Vec<f64>, Vec<DVector<f64>>, Vec<DMatrix<f64>>, Vec<f64>) {
+            let params = unpack_params(x, init_params);
+            let mu_k = compute_mu_k(model, &params.theta, options.mu_referencing);
+            let prev = cached_etas_kind.replace(PrevEtas::Solved);
+            let (mut ehs, mut hms, stats, mut kappas, nll, _, contribs) =
+                run_inner_loop_and_nll_prepared(
+                    model,
+                    population,
+                    &params,
+                    options,
+                    Some(prev_etas),
+                    predicted_from,
+                    Some(&mu_k),
+                    None,
+                    None,
+                    prev,
+                    None, // the built-in BFGS loop polls between iterations (#574)
+                    None,
+                );
+            let contribs: Vec<f64> = contribs.iter().map(|v| 2.0 * v).collect();
+            let ofv = 2.0 * nll;
+            // The value the optimizer ranks this point on, for the guard: the penalties are
+            // re-added below together with their gradients, in the original order, so the
+            // returned `f` and `g` are unchanged by this read.
+            let trial = OuterTrial {
+                ofv: ofv + nn_reg.penalty_value(&params.theta) + priors.penalty(x),
+                contribs: &contribs,
+                incumbent,
+            };
+            // d(OFV)/d(x) = 2 · Σᵢ d(NLL_i)/d(x), and with `eta_dx` the mode response from the
+            // same sweeps.
+            let mut own = crate::estimation::sens_outer_gradient::ModeResponses::default();
+            let slot = eta_dx.unwrap_or(&mut own);
+            let mut g = population_gradient_with_agq_evaluation(
+                x,
+                n_subj,
+                init_params,
+                model,
+                population,
+                &ehs,
+                &hms,
+                &kappas,
+                &bounds,
+                options,
+                grad_eval_idx,
+                None,
+                trial,
+                declines,
+                Some(&mut *slot),
+            );
+            // A polished subject's `η̂` (and `H`) replace its off-mode ones in what comes back
+            // as the next solve's warm start.
+            adopt_polished_modes(
+                model,
+                population,
+                init_params,
+                x,
+                &slot.polished,
+                &mut ehs,
+                &mut hms,
+                &mut kappas,
+            );
+            // Penalized value + matching gradient fed to the optimizer (unregularized
+            // fits unchanged), in one pass. `ofv_at_fixed` above stays clean for
+            // final reporting.
+            let ofv = ofv + nn_reg.penalty_and_gradient(&params.theta, &mut g);
+            // Parameter priors (#254), value and gradient from one call, in the same
+            // packed space `g` is already expressed in.
+            let ofv = ofv + priors.penalty_and_gradient(x, &mut g);
+            let f = if ofv.is_finite() { ofv } else { 1e20 };
+            // The EBEs come back as the next solve's warm starts, κ̂ with η̂ (#2261), except
+            // on an ODE + IOV model (#2508, #3176).
+            let held = (prev != PrevEtas::Placeholder).then_some(prev_etas);
+            let scan_moved = match prev {
+                PrevEtas::Placeholder => Some(stats.iov_scan_moved.as_slice()),
+                PrevEtas::ModesHere => first_eval_etas.map(|m| m.scan_moved.as_slice()),
+                _ => None,
+            };
+            (f, g, outer_cache_warm_starts(model, &ehs, &kappas, held, scan_moved), hms, contribs)
         };
-        // d(OFV)/d(x) = 2 · Σᵢ d(NLL_i)/d(x), and with `eta_dx` the mode response from the
-        // same sweeps.
-        let mut own = crate::estimation::sens_outer_gradient::ModeResponses::default();
-        let slot = eta_dx.unwrap_or(&mut own);
-        let mut g = population_gradient_with_agq_evaluation(
-            x,
-            n_subj,
-            init_params,
-            model,
-            population,
-            &ehs,
-            &hms,
-            &kappas,
-            &bounds,
-            options,
-            grad_eval_idx,
-            None,
-            trial,
-            declines,
-            Some(&mut *slot),
-        );
-        // A polished subject's `η̂` (and `H`) replace its off-mode ones in what comes back
-        // as the next solve's warm start.
-        adopt_polished_modes(
-            model,
-            population,
-            init_params,
-            x,
-            &slot.polished,
-            &mut ehs,
-            &mut hms,
-            &mut kappas,
-        );
-        // Penalized value + matching gradient fed to the optimizer (unregularized
-        // fits unchanged), in one pass. `ofv_at_fixed` above stays clean for
-        // final reporting.
-        let ofv = ofv + nn_reg.penalty_and_gradient(&params.theta, &mut g);
-        // Parameter priors (#254), value and gradient from one call, in the same
-        // packed space `g` is already expressed in.
-        let ofv = ofv + priors.penalty_and_gradient(x, &mut g);
-        let f = if ofv.is_finite() { ofv } else { 1e20 };
-        // The EBEs come back as the next solve's warm starts, κ̂ with η̂ (#2261), except
-        // on an ODE + IOV model (#2508, #3176).
-        let held = (prev != PrevEtas::Placeholder).then_some(prev_etas);
-        (f, g, outer_cache_warm_starts(model, &ehs, &kappas, held), hms, contribs)
-    };
 
     // Per-element scale factors for the BFGS outer loop.
     let scale = bfgs_scale(&x, &bounds, init_params, options);
@@ -9478,6 +9796,7 @@ fn reporting_fd_gradient(
                 n_fallback: m.ebe_stats.n_fallback,
                 n_nm_polished: m.ebe_stats.n_nm_polished,
                 n_start_rejected: m.ebe_stats.n_start_rejected,
+                iov_scan_moved: Vec::new(),
             };
             (m.ofv, stats)
         } else {
@@ -9720,6 +10039,7 @@ pub(crate) fn is_structural_decline(
         model,
         subject,
         &init_params.theta,
+        &init_params.sigma.values,
         eta_hat,
     )
     .is_none()

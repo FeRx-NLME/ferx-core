@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use ferx_core::cancel::is_cancelled;
+use ferx_core::columns::{ambiguous_column_message, column_match, record_column, ColumnMatch};
 use ferx_core::types::CovarianceFallback;
 use ferx_core::{
     fit, CancelFlag, CompiledModel, FitOptions, FitResult, ModelParameters, OmegaMatrix,
@@ -681,18 +682,16 @@ pub fn strata_from_csv(
         .map_err(|e| format!("--stratify-on: cannot read the header row of `{data_path}`: {e}"))?
         .clone();
 
-    let find = |name: &str| headers.iter().position(|h| h.trim().eq_ignore_ascii_case(name));
-    let id_col = id_header
-        .as_deref()
-        .and_then(find)
-        .or_else(|| find("ID"))
+    let trimmed: Vec<&str> = headers.iter().map(str::trim).collect();
+    let id_col = id_column(&trimmed, id_header.as_deref())?
         .ok_or_else(|| format!("--stratify-on: no ID column found in `{data_path}`"))?;
-    let strat_col = find(stratify_on).ok_or_else(|| {
-        format!(
-            "--stratify-on: column `{stratify_on}` is not in `{data_path}`. Columns present: {:?}",
-            headers.iter().collect::<Vec<_>>()
-        )
-    })?;
+    let strat_col = header_match(&trimmed, stratify_on, &format!("--stratify-on `{stratify_on}`"))?
+        .ok_or_else(|| {
+            format!(
+                "--stratify-on: column `{stratify_on}` is not in `{data_path}`. Columns present: {:?}",
+                headers.iter().collect::<Vec<_>>()
+            )
+        })?;
 
     let mut by_id: HashMap<String, String> = HashMap::new();
     for record in reader.records() {
@@ -730,6 +729,41 @@ pub fn strata_from_csv(
         labels.push(label.clone());
     }
     Ok(Strata::from_labels(&labels, stratify_on))
+}
+
+/// The header a user-written name reads, by `column_match` (#3532): the header
+/// spelt as written, else the one it is the all-upper or all-lower spelling of.
+/// `Ok(None)` when none matches; `Err` when several do and none is spelt as written.
+fn header_match(headers: &[&str], name: &str, what: &str) -> Result<Option<usize>, String> {
+    match column_match(headers.iter().copied().zip(0..), name) {
+        ColumnMatch::One(i) => Ok(Some(i)),
+        ColumnMatch::None => Ok(None),
+        ColumnMatch::Ambiguous(names) => Err(format!(
+            "E_BOOTSTRAP_AMBIGUOUS_COLUMN: {}",
+            ambiguous_column_message(what, "columns", &names)
+        )),
+    }
+}
+
+/// The subject-id column of the header row (#3532). A `[data]`-mapped header
+/// (`ID = Subj`) is user-written and resolves through `header_match`; absent, it
+/// is an error, as in the data reader, never a fall-back to `ID`. The canonical
+/// `ID` is the data reader's own `record_column` (#3529): a header of any casing,
+/// case twins (`ID,id`) refused with the reader's message. Once the reader applies
+/// the mapped-header rule too (#3530), the bootstrap and the reader cannot read
+/// different columns for one role.
+fn id_column(headers: &[&str], mapped: Option<&str>) -> Result<Option<usize>, String> {
+    if let Some(mapped) = mapped {
+        let what = format!("--stratify-on: the `[data]` ID column `{mapped}`");
+        return match header_match(headers, mapped, &what)? {
+            Some(i) => Ok(Some(i)),
+            None => Err(format!(
+                "{what} is not in the dataset headers {}",
+                headers.iter().map(|h| format!("`{h}`")).collect::<Vec<_>>().join(", ")
+            )),
+        };
+    }
+    record_column(headers, "ID")
 }
 
 // ── the run ─────────────────────────────────────────────────────────────────
@@ -1026,8 +1060,11 @@ pub fn run_bootstrap_with_progress(
     };
 
     // ── the base fit ────────────────────────────────────────────────────────
-    let base_options =
+    let mut base_options =
         replicate_options(&prepared.parsed.fit_options, options.keep_covariance, &cancel);
+    // Every replicate integrates at the base fit's `ode_abstol`, not at one scaled to its own
+    // resampled data (#2960).
+    ferx_core::pin_ode_abstol(&prepared.parsed.model, &prepared.population, &mut base_options);
     let original = match reused_original {
         // A resumed run must **not** refit the base model. `--update-inits`
         // starts every replicate from its estimates, and a second fit can land

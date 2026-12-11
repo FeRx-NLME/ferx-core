@@ -1,0 +1,30 @@
+# #1285 anchor: a 1-cpt IV SDE over amounts, observed with additive error. NONMEM has no
+# Kalman filter, so `sde_kalman_{focei,laplace}.ctl` write the scalar filter in $PRED
+# (see `sde_kalman_gen.py`); `tests/sde_kalman_nonmem_anchor.rs` evaluates this model at
+# the same parameters.
+[parameters]
+  theta TVCL(5.0, 0.1, 50.0)
+  theta TVV(50.0, 1.0, 500.0) FIX
+  omega ETA_CL ~ 0.09
+  sigma ADD ~ 0.5 (sd) FIX
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+
+[structural_model]
+  ode(obs_cmt=central, states=[central])
+
+[odes]
+  d/dt(central) = -(CL/V) * central
+
+[diffusion]
+  central ~ 0.5 FIX
+
+[error_model]
+  DV ~ additive(ADD)
+
+[fit_options]
+  method = focei
+  ode_reltol = 1e-10
+  ode_abstol = 1e-10

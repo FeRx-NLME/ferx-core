@@ -364,10 +364,10 @@ against NONMEM 7.6.0 on #1810's seven tie cases, on an `[odes]` model and on
 
 A reset (`EVID=3`) at the tie replaces the state there, so the covariate rule
 above does not apply to it, but the trough rule still does. The reset is always
-the first record at its engine `TIME`: anything listed before it at that `TIME`
-starts a new period (see [System Resets](#system-resets-evid3-evid4)). So an
-observation in the tie is listed after the reset and reads the reset state, and
-when a dose follows it, it does not see the dose:
+the first record of its own at that `TIME`: one listed after other records at the
+same `TIME` runs just after them (see [System Resets](#system-resets-evid3-evid4)).
+So an observation listed after the reset reads the reset state, and when a dose
+follows it, it does not see the dose:
 
 ```csv
 ID,TIME,DV,EVID,AMT,MDV
@@ -478,6 +478,16 @@ the reset's `TIME`. Both stay at their written `TIME`, so `TIME`, `t` in `[odes]
 ferx moved such a reset past the end of the infusion or train, and every later row with
 it.
 
+A reset written at the same `TIME` as the record before it (an observation, a dose or
+another reset) also stays at that `TIME`, after the tied records, as in NONMEM
+(`nonmem_anchor/reset_tie`). A tied observation reads the state before the reset, a tied
+dose is cancelled, and a running infusion or `ADDL` train is cut as above. ferx orders
+the reset 1e-10 h after the tied record, and every later row with it, so `t` in `[odes]`
+reads the written clock to within 1e-10 h per tied reset before it (one unit in the last
+place of `TIME` from about 5 × 10⁵ h, where 1e-10 h rounds away). Before #3470 ferx moved such a reset past the
+latest event, a running infusion's end or the train's last dose included: a model reading
+`t` in `[odes]` was off NONMEM by up to 0.12 × (1 + |prediction|) after it.
+
 ### Stacked occasions with a restarting clock
 
 A common NONMEM idiom is to stack several independent dosing episodes under one
@@ -505,7 +515,9 @@ or double-dosed.
 Diagnostics are reported on the **raw** data clock: the `TIME` column of
 `{model}-sdtab.csv` (and `{model}-covtab.csv`) echoes the value you wrote, and
 `TAFD` / `TAD` reset per occasion (time after that occasion's first / most
-recent dose). The monotonic shift is purely internal to the prediction engine.
+recent dose). The monotonic shift is internal to the prediction engine, except that
+`t` in `[odes]` reads the shifted clock after a restart, where NONMEM's `$DES` `T`
+restarts with `TIME` ([#1978](https://github.com/FeRx-NLME/ferx-core/issues/1978)).
 
 > **`[derived]` integrals and stacked resets.** Integral columns with an absolute
 > window (`[from, to]` or a periodic `anchor`) are evaluated per occasion in raw
@@ -704,3 +716,5 @@ versions did:
 ## Column Name Case
 
 Column names are case-insensitive. `ID`, `Id`, and `id` are all recognized. Covariate columns preserve their case as declared in the CSV header.
+
+A name in the covariate list of `read_nonmem_csv` or `fit_from_files` (`covariate_columns`) or `read_population_for` (`fallback_columns`) reads the header spelt as written, otherwise the single header it is the all-upper- or all-lower-case spelling of: `WT` reads a lone `Wt`, but `Wt` does not read `WT`. A name two headers match only by case (`WT` over `Wt` and `wT`) is refused with `E_DATA_AMBIGUOUS_COLUMN` rather than taking whichever comes first ([#3531](https://github.com/FeRx-NLME/ferx-core/issues/3531)). A name declared in `[covariates]` must still be spelt exactly as its header.

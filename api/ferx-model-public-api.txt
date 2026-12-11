@@ -12,6 +12,13 @@ pub fn ferx_model::categorical::predict_binary(model: &ferx_model::types::Compil
 pub fn ferx_model::categorical::predict_count(model: &ferx_model::types::CompiledModel, subject: &ferx_model::types::Subject, theta: &[f64], eta: &[f64], results: &mut alloc::vec::Vec<ferx_model::types::EndpointPredictionResult>)
 pub fn ferx_model::categorical::simulate_binary<R: rand_core::Rng>(model: &ferx_model::types::CompiledModel, subject: &ferx_model::types::Subject, theta: &[f64], eta: &[f64], draw: usize, sim: usize, rng: &mut R, results: &mut alloc::vec::Vec<ferx_model::sim_result::SimulationResult>, warnings: &mut alloc::vec::Vec<alloc::string::String>)
 pub fn ferx_model::categorical::simulate_count<R: rand_core::Rng>(model: &ferx_model::types::CompiledModel, subject: &ferx_model::types::Subject, theta: &[f64], eta: &[f64], draw: usize, sim: usize, rng: &mut R, results: &mut alloc::vec::Vec<ferx_model::sim_result::SimulationResult>, warnings: &mut alloc::vec::Vec<alloc::string::String>)
+pub enum ferx_model::columns::ColumnMatch<'k, V>
+pub ferx_model::columns::ColumnMatch::Ambiguous(alloc::vec::Vec<&'k str>)
+pub ferx_model::columns::ColumnMatch::None
+pub ferx_model::columns::ColumnMatch::One(V)
+pub fn ferx_model::columns::ambiguous_column_message(head: &str, noun: &str, names: &[&str]) -> alloc::string::String
+pub fn ferx_model::columns::column_match<'k, V>(entries: impl core::iter::traits::collect::IntoIterator<Item = (&'k str, V)>, read: &str) -> ferx_model::columns::ColumnMatch<'k, V>
+pub fn ferx_model::columns::record_column<S: core::convert::AsRef<str>>(headers: &[S], role: &str) -> core::result::Result<core::option::Option<usize>, alloc::string::String>
 pub fn ferx_model::covariate_stats::assert_covariate_model_bound(model: &ferx_model::types::CompiledModel) -> core::result::Result<(), alloc::string::String>
 pub fn ferx_model::covariate_stats::bind_covariate_stats(parsed: &mut ferx_model::types::ParsedModel, model_text: &str, population: &ferx_model::types::Population) -> core::result::Result<(), ferx_model::diagnostics::EngineError>
 pub enum ferx_model::diagnostics::Severity
@@ -314,8 +321,27 @@ pub fn ferx_model::estimation::sens_outer_gradient::per_subject_packed_gradients
 pub fn ferx_model::estimation::sens_outer_gradient::per_subject_packed_gradients_iov(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, template: &ferx_model::types::ModelParameters, x: &[f64], eta_hats: &[nalgebra::base::alias::DVector<f64>], kappas: &[alloc::vec::Vec<nalgebra::base::alias::DVector<f64>>], interaction: bool) -> alloc::vec::Vec<core::option::Option<alloc::vec::Vec<f64>>>
 pub fn ferx_model::estimation::sens_outer_gradient::predict_warm_etas(prev_etas: &[nalgebra::base::alias::DVector<f64>], jacs: &[alloc::vec::Vec<nalgebra::base::alias::DVector<f64>>], x_prev: &[f64], x_new: &[f64]) -> alloc::vec::Vec<nalgebra::base::alias::DVector<f64>>
 pub fn ferx_model::estimation::sens_outer_gradient::subject_packed_gradient(model: &ferx_model::types::CompiledModel, subject: &ferx_model::types::Subject, template: &ferx_model::types::ModelParameters, x: &[f64], eta_hat: &[f64]) -> core::option::Option<alloc::vec::Vec<f64>>
+pub enum ferx_model::estimation::sir_settings::SirDrawOutcome
+pub ferx_model::estimation::sir_settings::SirDrawOutcome::Accepted
+pub ferx_model::estimation::sir_settings::SirDrawOutcome::Cancelled
+pub ferx_model::estimation::sir_settings::SirDrawOutcome::InadmissibleValues
+pub ferx_model::estimation::sir_settings::SirDrawOutcome::NonFiniteOfv
+pub ferx_model::estimation::sir_settings::SirDrawOutcome::OutOfBounds
+pub ferx_model::estimation::sir_settings::SirDrawOutcome::OutOfBounds::index: usize
+pub ferx_model::estimation::sir_settings::SirDrawOutcome::StartRejected
+pub struct ferx_model::estimation::sir_settings::SirDiagnostics
+pub ferx_model::estimation::sir_settings::SirDiagnostics::columns: alloc::vec::Vec<ferx_model::estimation::parameterization::PackedColumn>
+pub ferx_model::estimation::sir_settings::SirDiagnostics::dofv: alloc::vec::Vec<f64>
+pub ferx_model::estimation::sir_settings::SirDiagnostics::draws_packed: alloc::vec::Vec<alloc::vec::Vec<f64>>
+pub ferx_model::estimation::sir_settings::SirDiagnostics::log_jacobian: alloc::vec::Vec<f64>
+pub ferx_model::estimation::sir_settings::SirDiagnostics::log_proposal_density: alloc::vec::Vec<f64>
+pub ferx_model::estimation::sir_settings::SirDiagnostics::log_weight: alloc::vec::Vec<f64>
+pub ferx_model::estimation::sir_settings::SirDiagnostics::ofv_hat: f64
+pub ferx_model::estimation::sir_settings::SirDiagnostics::outcome: alloc::vec::Vec<ferx_model::estimation::sir_settings::SirDrawOutcome>
+pub ferx_model::estimation::sir_settings::SirDiagnostics::resampled_indices: alloc::vec::Vec<usize>
 pub struct ferx_model::estimation::sir_settings::SirSettings
 pub ferx_model::estimation::sir_settings::SirSettings::df: f64
+pub ferx_model::estimation::sir_settings::SirSettings::keep_diagnostics: bool
 pub ferx_model::estimation::sir_settings::SirSettings::keep_samples: bool
 pub ferx_model::estimation::sir_settings::SirSettings::resamples: usize
 pub ferx_model::estimation::sir_settings::SirSettings::samples: usize
@@ -375,6 +401,7 @@ pub ferx_model::io::output::EtaLinkedTheta::transform: core::option::Option<ferx
 pub ferx_model::io::output::EtaLinkedTheta::value: f64
 pub struct ferx_model::io::output::KappaRowsInput<'a>
 pub ferx_model::io::output::KappaRowsInput::covariance_status: ferx_model::types::CovarianceStatus
+pub ferx_model::io::output::KappaRowsInput::kappa_distribution_notes: alloc::vec::Vec<core::option::Option<alloc::string::String>>
 pub ferx_model::io::output::KappaRowsInput::kappa_fixed: &'a [bool]
 pub ferx_model::io::output::KappaRowsInput::kappa_levels: &'a [alloc::string::String]
 pub ferx_model::io::output::KappaRowsInput::kappa_names: &'a [alloc::string::String]
@@ -397,6 +424,7 @@ pub ferx_model::io::output::OffDiagCorr::name_i: &'a str
 pub ferx_model::io::output::OffDiagCorr::name_j: &'a str
 pub struct ferx_model::io::output::OmegaRowsInput<'a>
 pub ferx_model::io::output::OmegaRowsInput::covariance_status: ferx_model::types::CovarianceStatus
+pub ferx_model::io::output::OmegaRowsInput::eta_distribution_notes: alloc::vec::Vec<core::option::Option<alloc::string::String>>
 pub ferx_model::io::output::OmegaRowsInput::eta_linked_thetas: alloc::vec::Vec<core::option::Option<ferx_model::io::output::EtaLinkedTheta>>
 pub ferx_model::io::output::OmegaRowsInput::eta_names: &'a [alloc::string::String]
 pub ferx_model::io::output::OmegaRowsInput::eta_param_types: alloc::vec::Vec<core::option::Option<ferx_model::types::EtaParamType>>
@@ -431,11 +459,17 @@ pub const ferx_model::io::output::THETA_BLOCK_COMPACT_MIN: usize
 pub const ferx_model::io::output::TTE_RESIDUAL_COLUMNS: [&str; 4]
 pub fn ferx_model::io::output::block_summary(values: &[f64]) -> (f64, f64, f64)
 pub fn ferx_model::io::output::compact_theta_blocks(names: &[alloc::string::String]) -> alloc::vec::Vec<(alloc::string::String, core::ops::range::Range<usize>)>
+pub fn ferx_model::io::output::eta_distribution<'a>(result: &'a ferx_model::types::FitResult, name: &str) -> core::option::Option<&'a ferx_model::types::EtaDistribution>
+pub fn ferx_model::io::output::eta_distribution_note(result: &ferx_model::types::FitResult, i: usize) -> core::option::Option<alloc::string::String>
+pub fn ferx_model::io::output::eta_effect_quantiles(result: &ferx_model::types::FitResult, i: usize) -> core::option::Option<[f64; 3]>
+pub fn ferx_model::io::output::eta_effects(result: &ferx_model::types::FitResult) -> alloc::vec::Vec<alloc::vec::Vec<f64>>
 pub fn ferx_model::io::output::format_comparison(runs: &[(alloc::string::String, &ferx_model::types::FitResult)]) -> alloc::string::String
 pub fn ferx_model::io::output::format_kappa_rows_from(input: &ferx_model::io::output::KappaRowsInput<'_>, opts: ferx_model::io::output::KappaRowsOptions) -> alloc::string::String
 pub fn ferx_model::io::output::format_omega_rows_from(input: &ferx_model::io::output::OmegaRowsInput<'_>, opts: ferx_model::io::output::OmegaRowsOptions) -> alloc::string::String
 pub fn ferx_model::io::output::format_sigma_row(row: &ferx_model::io::output::SigmaRow<'_>, opts: ferx_model::io::output::SigmaRowsOptions) -> alloc::string::String
 pub fn ferx_model::io::output::format_summary(result: &ferx_model::types::FitResult) -> alloc::string::String
+pub fn ferx_model::io::output::kappa_distribution(result: &ferx_model::types::FitResult, k: usize) -> core::option::Option<&ferx_model::types::EtaDistribution>
+pub fn ferx_model::io::output::kappa_distribution_note(result: &ferx_model::types::FitResult, k: usize) -> core::option::Option<alloc::string::String>
 pub fn ferx_model::io::output::offdiag_corrs<'a>(m: &nalgebra::base::alias::DMatrix<f64>, param_corr: core::option::Option<&nalgebra::base::alias::DMatrix<f64>>, names: &'a [alloc::string::String], default_name: &'a str) -> alloc::vec::Vec<ferx_model::io::output::OffDiagCorr<'a>>
 pub fn ferx_model::io::output::parameter_table(result: &ferx_model::types::FitResult) -> alloc::string::String
 pub fn ferx_model::io::output::print_results(result: &ferx_model::types::FitResult)
@@ -733,6 +767,7 @@ pub ferx_model::ode::solver::ThresholdCrossing::Failed(alloc::string::String)
 pub ferx_model::ode::solver::ThresholdCrossing::ReachedEnd
 pub struct ferx_model::ode::solver::OdeSolverOptions
 pub ferx_model::ode::solver::OdeSolverOptions::abstol: f64
+pub ferx_model::ode::solver::OdeSolverOptions::abstol_pinned: bool
 pub ferx_model::ode::solver::OdeSolverOptions::auto_switch: bool
 pub ferx_model::ode::solver::OdeSolverOptions::initial_dt: f64
 pub ferx_model::ode::solver::OdeSolverOptions::max_steps: usize
@@ -804,6 +839,7 @@ pub ferx_model::ode::ThresholdOutcome::Crossed(f64)
 pub ferx_model::ode::ThresholdOutcome::SolveFailed(alloc::string::String)
 pub struct ferx_model::ode::OdeSolverOptions
 pub ferx_model::ode::OdeSolverOptions::abstol: f64
+pub ferx_model::ode::OdeSolverOptions::abstol_pinned: bool
 pub ferx_model::ode::OdeSolverOptions::auto_switch: bool
 pub ferx_model::ode::OdeSolverOptions::initial_dt: f64
 pub ferx_model::ode::OdeSolverOptions::max_steps: usize
@@ -1244,18 +1280,26 @@ impl ferx_model::sens::num::BranchCmp
 pub fn ferx_model::sens::num::BranchCmp::holds(self, a: f64, b: f64) -> bool
 #[non_exhaustive] pub enum ferx_model::sens::num::HostFn
 pub ferx_model::sens::num::HostFn::ForcingScale
+pub ferx_model::sens::num::HostFn::FrechetShape
 pub ferx_model::sens::num::HostFn::LuFactor
+pub ferx_model::sens::num::HostFn::NakagamiShape
 pub ferx_model::sens::num::HostFn::PadeSquarings
 pub ferx_model::sens::num::HostFn::RemEuclid
 pub ferx_model::sens::num::HostFn::Spectral
+pub ferx_model::sens::num::HostFn::WeibullShape
 pub enum ferx_model::sens::num::JetFn
+pub ferx_model::sens::num::JetFn::Atan
 pub ferx_model::sens::num::JetFn::ExpM1
 pub ferx_model::sens::num::JetFn::Exprel
 pub ferx_model::sens::num::JetFn::InvMills
+pub ferx_model::sens::num::JetFn::Ln1p
+pub ferx_model::sens::num::JetFn::LnBesselK1
 pub ferx_model::sens::num::JetFn::LnGamma
+pub ferx_model::sens::num::JetFn::Lnrel
 pub ferx_model::sens::num::JetFn::LogNormCdf
 pub ferx_model::sens::num::JetFn::Logistic
 pub ferx_model::sens::num::JetFn::NegLogNormCdf
+pub ferx_model::sens::num::JetFn::NormInvCdf
 pub ferx_model::sens::num::JetFn::Pnorm
 pub ferx_model::sens::num::JetFn::Softplus
 pub ferx_model::sens::num::JetFn::Tanh
@@ -1669,6 +1713,47 @@ pub fn ferx_model::stats::convergence::ess_bulk(chains: &[alloc::vec::Vec<f64>])
 pub fn ferx_model::stats::convergence::ess_tail(chains: &[alloc::vec::Vec<f64>]) -> f64
 pub fn ferx_model::stats::convergence::quantile_sorted(sorted: &[f64], q: f64) -> f64
 pub fn ferx_model::stats::convergence::split_rhat(chains: &[alloc::vec::Vec<f64>]) -> f64
+pub enum ferx_model::stats::eta_density::DensityKind
+pub ferx_model::stats::eta_density::DensityKind::Arcsine
+pub ferx_model::stats::eta_density::DensityKind::Beta
+pub ferx_model::stats::eta_density::DensityKind::BetaPrime
+pub ferx_model::stats::eta_density::DensityKind::Biweight
+pub ferx_model::stats::eta_density::DensityKind::Cauchy
+pub ferx_model::stats::eta_density::DensityKind::Chi
+pub ferx_model::stats::eta_density::DensityKind::ChiSq
+pub ferx_model::stats::eta_density::DensityKind::Copula
+pub ferx_model::stats::eta_density::DensityKind::Cosine
+pub ferx_model::stats::eta_density::DensityKind::Epanechnikov
+pub ferx_model::stats::eta_density::DensityKind::Erlang
+pub ferx_model::stats::eta_density::DensityKind::Exponential
+pub ferx_model::stats::eta_density::DensityKind::Frechet
+pub ferx_model::stats::eta_density::DensityKind::Gamma
+pub ferx_model::stats::eta_density::DensityKind::GeneralizedExtremeValue
+pub ferx_model::stats::eta_density::DensityKind::GeneralizedPareto
+pub ferx_model::stats::eta_density::DensityKind::Gumbel
+pub ferx_model::stats::eta_density::DensityKind::InvGamma
+pub ferx_model::stats::eta_density::DensityKind::InverseGaussian
+pub ferx_model::stats::eta_density::DensityKind::Kolmogorov
+pub ferx_model::stats::eta_density::DensityKind::Laplace
+pub ferx_model::stats::eta_density::DensityKind::Levy
+pub ferx_model::stats::eta_density::DensityKind::LogNormal
+pub ferx_model::stats::eta_density::DensityKind::LogNormalMean
+pub ferx_model::stats::eta_density::DensityKind::LogUniform
+pub ferx_model::stats::eta_density::DensityKind::Logistic
+pub ferx_model::stats::eta_density::DensityKind::LogitNormal
+pub ferx_model::stats::eta_density::DensityKind::NoncentralChiSq
+pub ferx_model::stats::eta_density::DensityKind::Normal
+pub ferx_model::stats::eta_density::DensityKind::NormalInverseGaussian
+pub ferx_model::stats::eta_density::DensityKind::PGeneralizedGaussian
+pub ferx_model::stats::eta_density::DensityKind::Pareto
+pub ferx_model::stats::eta_density::DensityKind::Rayleigh
+pub ferx_model::stats::eta_density::DensityKind::Semicircle
+pub ferx_model::stats::eta_density::DensityKind::StudentT
+pub ferx_model::stats::eta_density::DensityKind::SymTriangular
+pub ferx_model::stats::eta_density::DensityKind::Triweight
+pub ferx_model::stats::eta_density::DensityKind::Uniform
+pub ferx_model::stats::eta_density::DensityKind::Weibull
+pub struct ferx_model::stats::eta_density::EtaDensity
 pub enum ferx_model::stats::km::KmInputError
 pub ferx_model::stats::km::KmInputError::BadProbs
 pub ferx_model::stats::km::KmInputError::BadProbs::probs: [f64; 3]
@@ -2148,6 +2233,11 @@ pub ferx_model::types::ObsRecord::Event::cmt: usize
 pub ferx_model::types::ObsRecord::Event::entry_time: f64
 pub ferx_model::types::ObsRecord::Event::event_type: ferx_model::types::EventType
 pub ferx_model::types::ObsRecord::Event::time: f64
+pub enum ferx_model::types::OmegaPrior
+pub ferx_model::types::OmegaPrior::InverseWishart
+pub ferx_model::types::OmegaPrior::Lkj
+pub ferx_model::types::OmegaPrior::Lkj::eta: f64
+pub ferx_model::types::OmegaPrior::Wishart
 pub enum ferx_model::types::Optimizer
 pub ferx_model::types::Optimizer::Auto
 pub ferx_model::types::Optimizer::Bfgs
@@ -2274,6 +2364,12 @@ pub enum ferx_model::types::TteRecurrence
 pub ferx_model::types::TteRecurrence::Repeated
 pub ferx_model::types::TteRecurrence::Repeated::clock: ferx_model::types::RtteClock
 pub ferx_model::types::TteRecurrence::Single
+pub enum ferx_model::types::TypicalStatistic
+pub ferx_model::types::TypicalStatistic::GeometricMean
+pub ferx_model::types::TypicalStatistic::Mean
+pub ferx_model::types::TypicalStatistic::Median
+impl ferx_model::types::TypicalStatistic
+pub fn ferx_model::types::TypicalStatistic::label(self) -> &'static str
 pub enum ferx_model::types::ViEtaGrad
 pub ferx_model::types::ViEtaGrad::Analytic
 pub ferx_model::types::ViEtaGrad::Auto
@@ -2306,6 +2402,7 @@ pub ferx_model::types::WarningCode::CovarianceStep
 pub ferx_model::types::WarningCode::DataQuality
 pub ferx_model::types::WarningCode::DegenerateClearanceOrVolume
 pub ferx_model::types::WarningCode::DwAutocorrelation
+pub ferx_model::types::WarningCode::EbeNotStationary
 pub ferx_model::types::WarningCode::EbeStartDependent
 pub ferx_model::types::WarningCode::EpsShrinkage
 pub ferx_model::types::WarningCode::EtaNormality
@@ -2393,6 +2490,7 @@ pub ferx_model::types::CompiledModel::dv_pre_logged: bool
 pub ferx_model::types::CompiledModel::endpoints: alloc::collections::btree::map::BTreeMap<usize, ferx_model::types::EndpointLikelihood>
 pub ferx_model::types::CompiledModel::error_model: ferx_model::types::ErrorModel
 pub ferx_model::types::CompiledModel::error_spec: ferx_model::types::ErrorSpec
+pub ferx_model::types::CompiledModel::eta_densities: alloc::vec::Vec<ferx_model::stats::eta_density::EtaDensity>
 pub ferx_model::types::CompiledModel::eta_map: alloc::vec::Vec<i32>
 pub ferx_model::types::CompiledModel::eta_names: alloc::vec::Vec<alloc::string::String>
 pub ferx_model::types::CompiledModel::eta_param_info: alloc::vec::Vec<ferx_model::types::EtaParamInfo>
@@ -2401,6 +2499,8 @@ pub ferx_model::types::CompiledModel::gradient_method: ferx_model::types::Gradie
 pub ferx_model::types::CompiledModel::has_conditional_eta_params: bool
 pub ferx_model::types::CompiledModel::indiv_param_names: alloc::vec::Vec<alloc::string::String>
 pub ferx_model::types::CompiledModel::indiv_param_partials: ferx_model::parser::model_parser::IndivParamPartials
+pub ferx_model::types::CompiledModel::kappa_densities: alloc::vec::Vec<ferx_model::stats::eta_density::EtaDensity>
+pub ferx_model::types::CompiledModel::kappa_distributions: alloc::vec::Vec<core::option::Option<ferx_model::types::EtaDistribution>>
 pub ferx_model::types::CompiledModel::kappa_init_as_sd: alloc::vec::Vec<bool>
 pub ferx_model::types::CompiledModel::kappa_mu_refs: std::collections::hash::map::HashMap<alloc::string::String, ferx_model::types::MuRef>
 pub ferx_model::types::CompiledModel::kappa_names: alloc::vec::Vec<alloc::string::String>
@@ -2630,7 +2730,14 @@ pub ferx_model::types::ErrorSelector::branch_labels: alloc::vec::Vec<alloc::stri
 pub ferx_model::types::ErrorSelector::eval: ferx_model::types::ErrorSelectFn
 impl core::fmt::Debug for ferx_model::types::ErrorSelector
 pub fn ferx_model::types::ErrorSelector::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub struct ferx_model::types::EtaDistribution
+pub ferx_model::types::EtaDistribution::form: alloc::string::String
+pub ferx_model::types::EtaDistribution::kind: alloc::string::String
+pub ferx_model::types::EtaDistribution::shape_thetas: alloc::vec::Vec<alloc::string::String>
+pub ferx_model::types::EtaDistribution::truncation: core::option::Option<(core::option::Option<f64>, core::option::Option<f64>)>
+pub ferx_model::types::EtaDistribution::truncation_thetas: (core::option::Option<alloc::string::String>, core::option::Option<alloc::string::String>)
 pub struct ferx_model::types::EtaParamInfo
+pub ferx_model::types::EtaParamInfo::distribution: core::option::Option<ferx_model::types::EtaDistribution>
 pub ferx_model::types::EtaParamInfo::eta_name: alloc::string::String
 pub ferx_model::types::EtaParamInfo::individual_param_name: alloc::string::String
 pub ferx_model::types::EtaParamInfo::linked_theta: core::option::Option<alloc::string::String>
@@ -2650,6 +2757,7 @@ pub ferx_model::types::FitOptions::agq_eval_only: bool
 pub ferx_model::types::FitOptions::analytic_cov_hessian: bool
 pub ferx_model::types::FitOptions::bayes_chains: usize
 pub ferx_model::types::FitOptions::bayes_iters: usize
+pub ferx_model::types::FitOptions::bayes_omega_prior: ferx_model::types::OmegaPrior
 pub ferx_model::types::FitOptions::bayes_seed: core::option::Option<u64>
 pub ferx_model::types::FitOptions::bayes_thin: usize
 pub ferx_model::types::FitOptions::bayes_warmup: usize
@@ -2771,9 +2879,11 @@ pub ferx_model::types::FitOptions::saem_px: bool
 pub ferx_model::types::FitOptions::saem_scale_adaptation: ferx_model::types::ScaleAdaptation
 pub ferx_model::types::FitOptions::saem_scale_deadband: core::option::Option<(f64, f64)>
 pub ferx_model::types::FitOptions::saem_seed: core::option::Option<u64>
+pub ferx_model::types::FitOptions::saem_step_exponent: f64
 pub ferx_model::types::FitOptions::scale_params: bool
 pub ferx_model::types::FitOptions::sir: bool
 pub ferx_model::types::FitOptions::sir_df: f64
+pub ferx_model::types::FitOptions::sir_keep_diagnostics: bool
 pub ferx_model::types::FitOptions::sir_keep_samples: bool
 pub ferx_model::types::FitOptions::sir_resamples: usize
 pub ferx_model::types::FitOptions::sir_samples: usize
@@ -2840,6 +2950,7 @@ pub ferx_model::types::FitResult::ebe_kappas: alloc::vec::Vec<alloc::vec::Vec<na
 pub ferx_model::types::FitResult::ebe_kappas_by_level: alloc::vec::Vec<ferx_model::types::LevelKappaEbes>
 pub ferx_model::types::FitResult::environment: ferx_model::environment::EnvironmentInfo
 pub ferx_model::types::FitResult::error_model: ferx_model::types::ErrorModel
+pub ferx_model::types::FitResult::eta_effect_quantile_ci: alloc::vec::Vec<core::option::Option<[[f64; 2]; 3]>>
 pub ferx_model::types::FitResult::eta_log_transformed: alloc::vec::Vec<bool>
 pub ferx_model::types::FitResult::eta_names: alloc::vec::Vec<alloc::string::String>
 pub ferx_model::types::FitResult::eta_param_info: alloc::vec::Vec<ferx_model::types::EtaParamInfo>
@@ -2861,6 +2972,7 @@ pub ferx_model::types::FitResult::interaction: bool
 pub ferx_model::types::FitResult::interface_extras: core::option::Option<alloc::string::String>
 pub ferx_model::types::FitResult::iov_occasion: core::option::Option<ferx_model::types::IovOccasionRule>
 pub ferx_model::types::FitResult::iwres_lag1_r: f64
+pub ferx_model::types::FitResult::kappa_distributions: alloc::vec::Vec<core::option::Option<ferx_model::types::EtaDistribution>>
 pub ferx_model::types::FitResult::kappa_fixed: alloc::vec::Vec<bool>
 pub ferx_model::types::FitResult::kappa_init_as_sd: alloc::vec::Vec<bool>
 pub ferx_model::types::FitResult::kappa_is_diagonal: core::option::Option<bool>
@@ -2897,6 +3009,7 @@ pub ferx_model::types::FitResult::obs_time_range: core::option::Option<(f64, f64
 pub ferx_model::types::FitResult::ode_linear_exact: bool
 pub ferx_model::types::FitResult::ofv: f64
 pub ferx_model::types::FitResult::ofv_data: f64
+pub ferx_model::types::FitResult::ofv_is_importance_sampling: bool
 pub ferx_model::types::FitResult::ofv_prior: f64
 pub ferx_model::types::FitResult::ofv_settlement_wall_time_secs: f64
 pub ferx_model::types::FitResult::omega: nalgebra::base::alias::DMatrix<f64>
@@ -2948,6 +3061,7 @@ pub ferx_model::types::FitResult::sir_ci_kappa: core::option::Option<alloc::vec:
 pub ferx_model::types::FitResult::sir_ci_omega: core::option::Option<alloc::vec::Vec<(f64, f64)>>
 pub ferx_model::types::FitResult::sir_ci_sigma: core::option::Option<alloc::vec::Vec<(f64, f64)>>
 pub ferx_model::types::FitResult::sir_ci_theta: core::option::Option<alloc::vec::Vec<(f64, f64)>>
+pub ferx_model::types::FitResult::sir_diagnostics: core::option::Option<ferx_model::estimation::sir_settings::SirDiagnostics>
 pub ferx_model::types::FitResult::sir_ess: core::option::Option<f64>
 pub ferx_model::types::FitResult::sir_resamples_columns: core::option::Option<alloc::vec::Vec<ferx_model::estimation::parameterization::PackedColumn>>
 pub ferx_model::types::FitResult::sir_resamples_packed: core::option::Option<alloc::vec::Vec<alloc::vec::Vec<f64>>>
@@ -2967,6 +3081,7 @@ pub ferx_model::types::FitResult::total_ebe_fallbacks: u32
 pub ferx_model::types::FitResult::total_ebe_nm_polished: u32
 pub ferx_model::types::FitResult::trace_csv: core::option::Option<alloc::string::String>
 pub ferx_model::types::FitResult::trace_path: core::option::Option<alloc::string::String>
+pub ferx_model::types::FitResult::typical_values: alloc::vec::Vec<ferx_model::types::TypicalValue>
 pub ferx_model::types::FitResult::uses_ode_solver: bool
 pub ferx_model::types::FitResult::uses_sde: bool
 pub ferx_model::types::FitResult::vi: core::option::Option<ferx_model::types::ViResult>
@@ -3328,6 +3443,10 @@ pub ferx_model::types::TteObsDiagnostic::martingale: f64
 pub ferx_model::types::TteObsDiagnostic::npde: f64
 pub ferx_model::types::TteObsDiagnostic::pit: f64
 pub ferx_model::types::TteObsDiagnostic::time: f64
+pub struct ferx_model::types::TypicalValue
+pub ferx_model::types::TypicalValue::parameter: alloc::string::String
+pub ferx_model::types::TypicalValue::statistic: ferx_model::types::TypicalStatistic
+pub ferx_model::types::TypicalValue::theta: alloc::string::String
 #[non_exhaustive] pub struct ferx_model::types::ViResult
 pub ferx_model::types::ViResult::converged: bool
 pub ferx_model::types::ViResult::data_term: f64

@@ -821,6 +821,7 @@ pub(crate) fn apply_sir_result(
     out.sir_ess = sir.map(|s| s.effective_sample_size);
     out.sir_resamples_packed = sir.and_then(|s| s.resamples_packed.clone());
     out.sir_resamples_columns = sir.and_then(|s| s.resamples_columns.clone());
+    out.sir_diagnostics = sir.and_then(|s| s.diagnostics.clone());
     out.sir_seed = sir.map(|s| s.settings.seed);
     out.sir_settings = sir.map(|s| s.settings.clone());
 }
@@ -950,7 +951,7 @@ pub(crate) fn compute_subject_results(
                     omega_iov,
                 )
             });
-            let (ipred, compartment_states) = if let Some(lin) = &iov_lin {
+            let (mut ipred, compartment_states) = if let Some(lin) = &iov_lin {
                 (lin.ipreds.clone(), vec![])
             } else if !kappas.is_empty() {
                 // κ shape mismatch (never produced by the EBE pipeline): the OFV below
@@ -988,6 +989,24 @@ pub(crate) fn compute_subject_results(
             // and CWRES diagnostics so they match the magnitude-aware OFV.
             let ruv_mult = model.ruv_obs_mult(subject, &params.theta);
 
+            // An SDE model's IPRED is its filter's one-step-ahead prediction, the one its
+            // objective scores (#1285); the state readouts stay the ODE's.
+            let sde_p_obs = if model.is_sde() {
+                let (f, p) = crate::stats::likelihood::ekf_rows(
+                    model,
+                    subject,
+                    &params.theta,
+                    eta.as_slice(),
+                    &params.sigma.values,
+                    &params.residual_correlations,
+                    ruv_mult.as_deref(),
+                );
+                ipred = f;
+                p
+            } else {
+                Vec::new()
+            };
+
             // IWRES (NaN on rows censored *for this fit* — see compute_cwres for
             // CWRES handling).
             let mut iwres = compute_iwres_with_correlations(
@@ -1009,6 +1028,14 @@ pub(crate) fn compute_subject_results(
                     if subject.fremtype.get(j).copied().unwrap_or(0) == 0 {
                         *w /= ruv_sd;
                     }
+                }
+            }
+            // An SDE row's innovation is scored against `R + P` (#1285), so its IWRES is too:
+            // `(y − f)/√R` rescaled by `√(R/(R + P))`.
+            for (j, &p) in sde_p_obs.iter().enumerate() {
+                let r = ((subject.observations[j] - ipred[j]) / iwres[j]).powi(2);
+                if r.is_finite() && r > 0.0 {
+                    iwres[j] *= (r / (r + p)).sqrt();
                 }
             }
             // Only a row the *fit* scored as censored is blanked: under the
@@ -3936,9 +3963,10 @@ pub(crate) fn integrates_odes(model: &CompiledModel) -> bool {
 /// `FitOptions::default()`'s. Naming the defaults would tell a user running
 /// `ode_method = rodas5p` from their model file that `ode_method = auto` had misbehaved.
 ///
-/// Only two fields are read back out — `ode_method` and `ode_stiff_abort_after` — and that is
-/// asserted, not assumed: `the_solver_warning_reads_only_the_two_options_this_view_carries`
-/// scans the function's source, so a third `options.` read fails the test rather than silently
+/// Only three fields are read back out — `ode_method`, `ode_stiff_abort_after` and `ode_reltol`
+/// (which stiff method `auto` escalates to, #3206) — and that is asserted, not assumed:
+/// `the_solver_warning_reads_only_the_options_this_view_carries` scans the function's source,
+/// so a fourth `options.` read fails the test rather than silently
 /// reporting a default through this view.
 ///
 /// A closed-form model with an [`AbsorptionOdeEquivalent`](crate::types::AbsorptionOdeEquivalent)
@@ -3953,7 +3981,25 @@ pub(crate) fn solver_reporting_options(model: &CompiledModel) -> FitOptions {
     FitOptions {
         ode_method: solver.method,
         ode_stiff_abort_after: solver.stiff_abort_after,
+        ode_reltol: solver.reltol,
         ..Default::default()
+    }
+}
+
+/// The `FitOptions` view [`ode_solver_diagnostics_warning`] reads in `fit()`: each of the
+/// fields it reads is the caller's value where the caller set one, and otherwise the model
+/// file's pin ([`solver_reporting_options`]), the same rule the integrator applies through
+/// `FitOptions::ode_solver_override` (#1212). Reading the caller's options straight through
+/// would name `ode_method = auto` for a model that pins `rk45` and is fitted with default
+/// options (#3273).
+pub(crate) fn fit_reporting_options(model: &CompiledModel, options: &FitOptions) -> FitOptions {
+    let set = options.ode_solver_override();
+    let pinned = solver_reporting_options(model);
+    FitOptions {
+        ode_method: set.method.unwrap_or(pinned.ode_method),
+        ode_stiff_abort_after: set.stiff_abort_after.unwrap_or(pinned.ode_stiff_abort_after),
+        ode_reltol: set.reltol.unwrap_or(pinned.ode_reltol),
+        ..options.clone()
     }
 }
 
@@ -4369,12 +4415,19 @@ pub(crate) fn ode_solver_diagnostics_warning(
              {explicit}, no escalation was rejected, and no step clamped at the minimum step \
              size.{switched_info_clause} {provenance} Informational. The escalated \
              segments are the ones the stiffness probe judged stiff, a verdict that can be wrong \
-             on a model that is not stiff. To skip the probe, name a stiff method (ode_method = \
-             rodas5p or rodas4), which then runs every segment. Pin {explicit} only if those \
-             segments are not stiff: on a stiff system it can exhaust its step budget, \
-             freeze-pad them and return {wrong}, which W_ODE_SOLVER_DIAGNOSTICS reports. \
+             on a model that is not stiff. To skip the probe, name the stiff method \
+             (ode_method = {stiff}, the one auto escalated to), which then runs every segment. \
+             Pin {explicit} only if those segments are not stiff: on a stiff system it can \
+             exhaust its step budget, freeze-pad them and return {wrong}, which \
+             W_ODE_SOLVER_DIAGNOSTICS reports. \
              Compare the results against a stiff method before keeping it.",
             explicit = crate::ode::OdeMethod::EXPLICIT_FALLBACK.as_str(),
+            // #3206: the method `auto` escalates to, not a fixed pair.
+            stiff = crate::ode::stiffness::stiff_method_for(&crate::ode::OdeSolverOptions {
+                reltol: options.ode_reltol,
+                ..Default::default()
+            })
+            .as_str(),
             wrong = phase.wrong_result(),
             at = phase.at_label(),
             provenance = phase.provenance(),

@@ -1007,9 +1007,9 @@ fn test_reset_co_timed_with_a_post_dose_obs_stays() {
 
 #[test]
 fn test_trough_before_a_co_timed_reset_reads_the_pre_reset_state() {
-    // The other file order: obs, EVID=3, dose. The reset shifts the rest of the record past
-    // the observation (`RESET_SEGMENT_GAP`), so the observation is pre-reset and nothing at
-    // its time needs the #614 move, and the reset is not moved either.
+    // The other file order: obs, EVID=3, dose. The reset ties with the observation, so it
+    // and the dose after it run `RESET_TIE_GAP` later (#3470): the observation is
+    // pre-reset, nothing at its time needs the #614 move, and the dose follows the reset.
     let csv = "ID,TIME,DV,EVID,AMT\n\
                    1,0,.,1,100\n\
                    1,30,5.0,0,.\n\
@@ -1019,7 +1019,8 @@ fn test_trough_before_a_co_timed_reset_reads_the_pre_reset_state() {
     let pop = read_nonmem_csv(f.path(), None, None).unwrap();
     let subj = &pop.subjects[0];
     assert_eq!(subj.obs_times, vec![30.0]);
-    assert_eq!(subj.reset_times, vec![31.0]);
+    assert_eq!(subj.reset_times, vec![30.0 + RESET_TIE_GAP]);
+    assert_eq!(dose_times(subj), vec![0.0, 30.0 + RESET_TIE_GAP]);
 }
 
 #[test]
@@ -2040,20 +2041,26 @@ fn test_a_reset_prunes_each_cancelled_doses_covariates_and_occasion_with_it() {
     assert_eq!(s.dose_occasions.len(), s.doses.len());
 }
 
-#[test]
-fn test_a_reset_after_a_restart_prunes_the_period_clock_and_the_watermark() {
-    // #1609 with a restarting period: period 2 restarts TIME at 0 (EVID=4, moved by 7 as
-    // before #1609) and runs a q12h train. An in-order EVID=3 at written 18 (engine 25)
-    // stays and cancels the doses at written 24 / 36 (engine 31 / 43): their
-    // `reset_period_times` rows go with them. A later EVID=3 co-timed with the observation
-    // at written 22 is a tie and moves past the latest event, 29 (engine), to 30. Were the
-    // pruned train's end kept in the watermark, it would move past 43 instead.
-    let s = reset_window_subject(
+/// #1609 with a restarting period: period 2 restarts TIME at 0 (EVID=4, moved by 7) and
+/// runs a q12h train. An in-order EVID=3 at written 18 (engine 25) stays and cancels the
+/// doses at written 24 / 36 (engine 31 / 43). Then a dose at written 20 (engine 27), an
+/// observation at written 22 (engine 29), the `last_reset` row, and an observation at
+/// written 23.
+fn restart_then_reset(last_reset: &str) -> Subject {
+    reset_window_subject(&format!(
         "1,0,0,1,100,1,1,0,0,0\n1,2,1,0,0,2,0,0,0,0\n1,6,1,0,0,2,0,0,0,0\n\
          1,0,0,4,100,1,1,12,3,0\n1,2,1,0,0,2,0,0,0,0\n1,14,1,0,0,2,0,0,0,0\n\
          1,18,0,3,0,1,1,0,0,0\n1,20,0,1,100,1,1,0,0,0\n1,22,1,0,0,2,0,0,0,0\n\
-         1,22,0,3,0,1,1,0,0,0\n1,23,1,0,0,2,0,0,0,0\n",
-    );
+         {last_reset}\n1,23,1,0,0,2,0,0,0,0\n"
+    ))
+}
+
+#[test]
+fn test_a_reset_after_a_restart_prunes_the_period_clock_and_the_watermark() {
+    // A second restart, at written 21, moves past the latest event, engine 29, to 30. The
+    // cancelled doses' `reset_period_times` rows go with them, and were the pruned train's
+    // end (43) kept in the watermark, this restart would move past it to 44 instead.
+    let s = restart_then_reset("1,21,0,3,0,1,1,0,0,0");
     assert_eq!(s.reset_times, vec![7.0, 25.0, 30.0]);
     assert_eq!(dose_times(&s), vec![0.0, 7.0, 19.0, 27.0]);
     for pruned in [31.0, 43.0] {
@@ -2063,23 +2070,132 @@ fn test_a_reset_after_a_restart_prunes_the_period_clock_and_the_watermark() {
             s.reset_period_times
         );
     }
-    // The observation at written 23 sits at engine 31 (offset 8 after the tie), where the
-    // pruned dose at written 24 was: it reads its own written time.
-    assert_eq!(s.obs_times.last(), Some(&31.0));
-    assert_eq!(crate::types::period_written_time(&s.reset_period_times, 31.0), 23.0);
+    // The observation at written 23 sits at engine 32 (offset 9 after the restart): it
+    // reads its own written time.
+    assert_eq!(s.obs_times.last(), Some(&32.0));
+    assert_eq!(crate::types::period_written_time(&s.reset_period_times, 32.0), 23.0);
 }
 
 #[test]
-fn test_a_reset_co_timed_with_a_dose_row_still_moves() {
-    // #1609 narrows the move to a reset at or before the latest earlier record. A dose row
-    // then an EVID=3 row at the same TIME is such a tie, and still moves by
-    // `RESET_SEGMENT_GAP`, so the record rule cancels the dose listed before it.
+fn test_a_reset_tied_after_a_restart_runs_just_after_the_tied_record() {
+    // #3470: an EVID=3 at written 22, after the observation at written 22 (engine 29), is a
+    // tie, not a restart: it runs `RESET_TIE_GAP` after engine 29, still in period 2. Taken
+    // by the restart branch it would move past the latest event to 30. The observation at
+    // written 23 follows it on the same offset and reads its own written time.
+    let s = restart_then_reset("1,22,0,3,0,1,1,0,0,0");
+    let tie = s.reset_times[2];
+    assert_eq!(&s.reset_times[..2], &[7.0, 25.0]);
+    assert!(tie > 29.0 && (tie - 29.0 - RESET_TIE_GAP).abs() < 1e-12, "tie at {tie}");
+    assert!(s.obs_times.contains(&29.0), "the tied observation stays at engine 29");
+    let last = *s.obs_times.last().unwrap();
+    assert!((last - 30.0 - RESET_TIE_GAP).abs() < 1e-12, "last obs at {last}");
+    assert_eq!(crate::types::period_written_time(&s.reset_period_times, last), 23.0);
+}
+
+#[test]
+fn test_a_reset_co_timed_with_a_dose_row_runs_just_after_it() {
+    // #3470: a dose row then an EVID=3 row at the same TIME is a tie. The reset runs
+    // `RESET_TIE_GAP` after the dose and zeros it, as NONMEM does (`reset_tie` ID 5); the
+    // dose is a record before the reset, so the reader keeps it.
     let s = reset_window_subject(
         "1,0,0,1,100,1,1,0,0,0\n1,2,1,0,0,2,0,0,0,0\n1,30,0,1,100,1,1,0,0,0\n\
          1,30,0,3,0,1,1,0,0,0\n1,32,1,0,0,2,0,0,0,0\n",
     );
-    assert_eq!(s.reset_times, vec![31.0]);
+    assert_eq!(s.reset_times, vec![30.0 + RESET_TIE_GAP]);
     assert_eq!(dose_times(&s), vec![0.0, 30.0]);
+}
+
+#[test]
+fn test_tafd_keeps_records_tied_before_a_reset_in_their_occasion() {
+    // #3470: a tied reset runs `RESET_TIE_GAP` (1e-10) after the record it ties with, so
+    // `occasion_first_dose_time` must compare exactly; 1e-9 of slack put a trough tied
+    // with an EVID=4 in the next occasion (TAFD -1e-10, not 12), and kept a dose tied
+    // before an EVID=3 as the first dose of the occasion it starts (TAFD 6, not NaN).
+    let evid4 = reset_window_subject(
+        "1,0,0,1,100,1,1,0,0,0\n1,12,1,0,0,2,0,0,0,0\n1,12,0,4,50,1,1,0,0,0\n\
+         1,18,1,0,0,2,0,0,0,0\n",
+    );
+    assert_eq!(evid4.reset_times, vec![12.0 + RESET_TIE_GAP], "premise");
+    assert_eq!(evid4.occasion_first_dose_time(12.0), 0.0, "the trough reads occasion 1");
+    let after = evid4.obs_times[1];
+    assert_eq!(evid4.occasion_first_dose_time(after), 12.0 + RESET_TIE_GAP);
+
+    let evid3 = reset_window_subject(
+        "1,0,0,1,100,1,1,0,0,0\n1,12,0,1,100,1,1,0,0,0\n1,12,0,3,0,1,1,0,0,0\n\
+         1,18,1,0,0,2,0,0,0,0\n",
+    );
+    assert_eq!(dose_times(&evid3), vec![0.0, 12.0], "premise");
+    assert_eq!(evid3.reset_times, vec![12.0 + RESET_TIE_GAP], "premise");
+    let obs = evid3.obs_times[0];
+    assert_eq!(evid3.occasion_first_dose_time(obs), f64::INFINITY, "the reset wiped the dose");
+}
+
+#[test]
+fn test_a_reset_tied_inside_a_running_train_stays_at_its_time() {
+    // #3470, the issue's case: a q12h train from 0 (`ADDL=3`), an observation at 18, then
+    // EVID=3 at 18. The reset runs `RESET_TIE_GAP` after the observation and cancels the
+    // implied doses at 24 and 36; every later row moves by the same gap. The old reader
+    // moved it past the train's last dose, to 37. The control writes the observation at 17,
+    // so the reset follows every record and stays at 18 exactly (#1609).
+    let rows = |obs: &str| {
+        format!(
+            "1,0,0,1,100,1,1,12,3,0\n1,6,1,0,0,2,0,0,0,0\n1,{obs},1,0,0,2,0,0,0,0\n\
+             1,18,0,3,0,1,1,0,0,0\n1,19,1,0,0,2,0,0,0,0\n1,30,0,1,100,1,1,0,0,0\n"
+        )
+    };
+    let tied = reset_window_subject(&rows("18"));
+    assert_eq!(tied.reset_times, vec![18.0 + RESET_TIE_GAP]);
+    assert_eq!(tied.obs_times, vec![6.0, 18.0, 19.0 + RESET_TIE_GAP]);
+    assert_eq!(dose_times(&tied), vec![0.0, 12.0, 30.0 + RESET_TIE_GAP]);
+    assert_eq!(tied.obs_raw_times, vec![6.0, 18.0, 19.0], "the written TIMEs are kept");
+    let control = reset_window_subject(&rows("17"));
+    assert_eq!(control.reset_times, vec![18.0]);
+    assert_eq!(dose_times(&control), vec![0.0, 12.0, 30.0]);
+}
+
+#[test]
+fn test_tied_resets_at_zero_at_large_time_and_back_to_back() {
+    // #3470's edges. At TIME 0 the tie still runs `RESET_TIE_GAP` later, the EVID=4 dose
+    // with it.
+    let zero =
+        reset_window_subject("1,0,0,1,100,1,1,0,0,0\n1,0,0,4,50,1,1,0,0,0\n1,2,1,0,0,2,0,0,0,0\n");
+    assert_eq!(zero.reset_times, vec![RESET_TIE_GAP]);
+    assert_eq!(dose_times(&zero), vec![0.0, RESET_TIE_GAP]);
+    // At 4e6 one ULP (9.3e-10) is above twice the gap, so `t + RESET_TIE_GAP` rounds back to
+    // `t`: the reset takes the next float instead, still after the tied observation.
+    let t = 4e6_f64;
+    assert_eq!(t + RESET_TIE_GAP, t, "premise: the gap is below half an ULP here");
+    let large = reset_window_subject(&format!(
+        "1,0,0,1,100,1,1,0,0,0\n1,{t},1,0,0,2,0,0,0,0\n1,{t},0,3,0,1,1,0,0,0\n"
+    ));
+    assert_eq!(large.reset_times, vec![t.next_up()]);
+    // Two resets tied at one TIME run in file order, one gap apart.
+    let twice = reset_window_subject(
+        "1,0,0,1,100,1,1,0,0,0\n1,18,1,0,0,2,0,0,0,0\n1,18,0,3,0,1,1,0,0,0\n\
+         1,18,0,3,0,1,1,0,0,0\n1,19,1,0,0,2,0,0,0,0\n",
+    );
+    let (a, b) = (twice.reset_times[0], twice.reset_times[1]);
+    assert_eq!(a, 18.0 + RESET_TIE_GAP);
+    assert!(b > a && (b - a - RESET_TIE_GAP).abs() < 1e-12, "{a} then {b}");
+}
+
+#[test]
+fn test_a_tie_after_a_restart_at_large_time_lands_after_the_tied_record() {
+    // Audit A1 of #3470. After a restart the offset is rounded, so `time + offset` can miss
+    // its target. Here, at engine 4.5e6, the tie's target is the float after the tied
+    // observation, and `21.65… + (target − 21.65…)` rounds back onto the observation.
+    // The observation at the same written TIME after the reset must not sort before it.
+    let p = 4499983.997922942_f64;
+    let t = 21.65026708925143_f64;
+    let s = reset_window_subject(&format!(
+        "1,0,0,1,100,1,1,0,0,0\n1,{p},1,0,0,2,0,0,0,0\n1,0,0,4,100,1,1,0,0,0\n\
+         1,{t},1,0,0,2,0,0,0,0\n1,{t},0,3,0,1,1,0,0,0\n1,{t},1,0,0,2,0,0,0,0\n"
+    ));
+    let tied = s.obs_times[1];
+    let reset = s.reset_times[1];
+    assert_eq!(tied, t + (p + 1.0), "premise: the restart offset");
+    assert!(reset > tied, "reset {reset} must follow the tied record {tied}");
+    assert!(s.obs_times[2] >= reset, "row after the reset at {} < {reset}", s.obs_times[2]);
 }
 
 #[test]
@@ -2831,8 +2947,8 @@ fn test_column_map_renames_canonical_roles() {
 
 #[test]
 fn test_column_map_is_case_insensitive_on_header() {
-    // The actual header is matched case-insensitively: `time = tafd` finds a
-    // `TAFD` header.
+    // A lone header matches its all-lower spelling (`column_match`, #3530):
+    // `time = tafd` finds a `TAFD` header.
     let csv = "ID,TAFD,DV,EVID,AMT\n\
                    1,0,.,1,100\n\
                    1,7,2.0,0,.\n";
@@ -5704,4 +5820,378 @@ fn a_filter_resolves_a_record_column_it_reads_as_a_covariate() {
         pop.warnings
     );
     assert!(pop.subjects.is_empty(), "`fremtype` reads `FREMTYPE` (0) on every record");
+}
+
+// ── #3529: case twins of a record column; `iov_column` through `column_match` ──
+
+/// Reads `csv` through the model-blind reader, with `iov_column` and a `[data]` map.
+fn read_twins(csv: &str, iov: Option<&str>, map: &[(&str, &str)]) -> Result<Population, String> {
+    let f = write_csv(csv);
+    let map: Vec<(String, String)> =
+        map.iter().map(|(t, a)| (t.to_string(), a.to_string())).collect();
+    read_nonmem_csv_mapped(f.path(), None, iov, &map)
+}
+
+#[test]
+fn lower_case_time_before_time_is_refused_not_read() {
+    // Regression (#3529): `time,TIME` read `time`, the first case-insensitive
+    // match, so header order decided the time axis (OFV −76.49 vs −200.25 for
+    // `TIME,time`). Mutation: restore `col_idx_ci("time")` → reads `time` → `Ok`.
+    let err = read_twins("ID,time,TIME,DV,EVID,AMT\n1,0,0,.,1,100\n1,3,2,5.0,0,.\n", None, &[])
+        .unwrap_err();
+    assert!(err.starts_with("E_DATA_AMBIGUOUS_RECORD_COLUMN:"), "{err}");
+    assert!(err.contains("`time` and `TIME`") && err.contains("record column `TIME`"), "{err}");
+}
+
+#[test]
+fn exact_duplicate_record_headers_are_refused_without_claiming_a_case_difference() {
+    // #3548 review r1, finding 6: `ID,ID` was refused as "differing only in case".
+    // Mutation: drop the `alike` branch -> the old wording -> red.
+    let err = read_twins("ID,ID,TIME,DV\n1,1,0,5.0\n", None, &[]).unwrap_err();
+    assert!(err.starts_with("E_DATA_AMBIGUOUS_RECORD_COLUMN:"), "{err}");
+    assert!(err.contains("`ID` and `ID`") && err.contains("spelt identically"), "{err}");
+    assert!(!err.contains("differing only in case"), "{err}");
+    // Negative: case twins keep their wording.
+    let err = read_twins("ID,id,TIME,DV\n1,1,0,5.0\n", None, &[]).unwrap_err();
+    assert!(err.contains("differing only in case") && !err.contains("identically"), "{err}");
+}
+
+#[test]
+fn upper_case_time_before_time_is_refused_too() {
+    // An upper-case twin is not preferred: nobody wrote these names.
+    let err = read_twins("ID,TIME,time,DV,EVID,AMT\n1,0,0,.,1,100\n1,2,3,5.0,0,.\n", None, &[])
+        .unwrap_err();
+    assert!(err.starts_with("E_DATA_AMBIGUOUS_RECORD_COLUMN:"), "{err}");
+    assert!(err.contains("`TIME` and `time`"), "{err}");
+}
+
+#[test]
+fn dv_twins_are_refused_naming_dv_not_time() {
+    // One helper serves every role, so the message must name the role it refused.
+    let err = read_twins("ID,TIME,DV,dv,EVID,AMT\n1,0,.,.,1,100\n1,1,5.0,6.0,0,.\n", None, &[])
+        .unwrap_err();
+    assert!(err.contains("`DV`") && !err.contains("`TIME`"), "{err}");
+    assert!(err.contains("`dv`"), "{err}");
+}
+
+#[test]
+fn a_remap_that_creates_time_twins_is_refused() {
+    // The check runs after the `[data]` remap: `A` and `B` both become TIME,
+    // spelt differently, so neither the raw headers nor the remap alone shows twins.
+    let err = read_twins(
+        "ID,A,B,DV,EVID,AMT\n1,0,0,.,1,100\n1,2,3,5.0,0,.\n",
+        None,
+        &[("TIME", "A"), ("time", "B")],
+    )
+    .unwrap_err();
+    assert!(err.starts_with("E_DATA_AMBIGUOUS_RECORD_COLUMN:"), "{err}");
+    assert!(err.contains("`TIME` and `time`"), "{err}");
+}
+
+#[test]
+fn a_lone_record_column_of_any_casing_still_reads() {
+    // Negative (agrees with the old code): one header of any casing reads its role.
+    for h in ["time", "Time", "tIME"] {
+        let csv = format!("ID,{h},DV,EVID,AMT\n1,0,.,1,100\n1,4,5.0,0,.\n");
+        let pop = read_twins(&csv, None, &[]).unwrap_or_else(|e| panic!("{h}: {e}"));
+        assert_eq!(pop.subjects[0].obs_times, vec![4.0], "{h}");
+    }
+}
+
+#[test]
+fn iov_column_reads_the_header_spelt_as_written_over_its_twin() {
+    // `iov_column = OCC` over `OCC,occ` (#3529): `OCC` is spelt as written, so
+    // it reads; `occ` is then an ordinary covariate, not dropped as standard.
+    for csv in [
+        "ID,TIME,DV,EVID,AMT,OCC,occ\n1,0,.,1,100,1,7\n1,1,5.0,0,.,2,8\n",
+        "ID,TIME,DV,EVID,AMT,occ,OCC\n1,0,.,1,100,7,1\n1,1,5.0,0,.,8,2\n",
+    ] {
+        let pop = read_twins(csv, Some("OCC"), &[]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(pop.subjects[0].occasions, vec![2], "{csv}");
+        assert!(pop.covariate_names.contains(&"occ".to_string()), "{csv}");
+        assert!(!pop.covariate_names.contains(&"OCC".to_string()), "{csv}");
+    }
+}
+
+#[test]
+fn iov_column_in_mixed_case_no_longer_reads_an_upper_case_header() {
+    // `Occ` is neither `OCC` as written nor its all-upper or all-lower spelling
+    // (#3529); the old case-insensitive lookup read it.
+    let err =
+        read_twins("ID,TIME,DV,EVID,AMT,OCC\n1,0,.,1,100,1\n1,1,5.0,0,.,2\n", Some("Occ"), &[])
+            .unwrap_err();
+    assert!(err.contains("iov_column 'Occ'") && err.contains("not found"), "{err}");
+    assert!(err.contains("The header `OCC` matches `Occ` only by case"), "{err}");
+}
+
+#[test]
+fn iov_column_matching_two_headers_by_case_alone_is_refused() {
+    let err = read_twins(
+        "ID,TIME,DV,EVID,AMT,Occ,occ\n1,0,.,1,100,1,7\n1,1,5.0,0,.,2,8\n",
+        Some("OCC"),
+        &[],
+    )
+    .unwrap_err();
+    assert!(err.starts_with("E_DATA_AMBIGUOUS_COLUMN:"), "{err}");
+    assert!(err.contains("iov_column `OCC`") && err.contains("`Occ` and `occ`"), "{err}");
+}
+
+#[test]
+fn remapping_the_iov_column_is_refused_by_resolved_header() {
+    // The remap source and `iov_column` are compared by the header each resolves
+    // to (#3529): `occ` (resolving `OCC`) is the iov column, `OCC` over a lone
+    // `OCC` is too; renaming it is refused.
+    let csv = "ID,TIME,DV,EVID,AMT,OCC\n1,0,.,1,100,1\n1,1,5.0,0,.,2\n";
+    let err = read_twins(csv, Some("OCC"), &[("L2", "occ")]).unwrap_err();
+    assert!(err.contains("is also the iov_column `OCC`"), "{err}");
+    // A remap of another column leaves the iov column reading.
+    let csv = "ID,TIME,DV,EVID,AMT,OCC,GRP\n1,0,.,1,100,1,3\n1,1,5.0,0,.,2,3\n";
+    let pop = read_twins(csv, Some("OCC"), &[("L2", "GRP")]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pop.subjects[0].occasions, vec![2]);
+}
+
+#[test]
+fn renaming_the_twin_iov_column_does_not_read_is_allowed() {
+    // By index, not by name (#3529): `iov_column = occ` reads `occ` as written,
+    // so renaming its twin `OCC` to `L2` clobbers nothing. The old name check
+    // (`"OCC".eq_ignore_ascii_case("occ")`) refused it.
+    let csv = "ID,TIME,DV,EVID,AMT,OCC,occ\n1,0,.,1,100,5,1\n1,1,5.0,0,.,6,2\n";
+    let pop = read_twins(csv, Some("occ"), &[("L2", "OCC")]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pop.subjects[0].occasions, vec![2], "occasions read `occ`, not `OCC`");
+}
+
+#[test]
+fn renaming_one_of_two_iov_column_candidates_is_refused() {
+    // `iov_column = OCC` matches `Occ` and `oCC` by case alone before the remap;
+    // renaming one of them would leave the other to read as the occasion
+    // column, chosen by the rename, so it is refused as a clobber.
+    let csv = "ID,TIME,DV,EVID,AMT,Occ,oCC\n1,0,.,1,100,5,1\n1,1,5.0,0,.,6,2\n";
+    let err = read_twins(csv, Some("OCC"), &[("L2", "oCC")]).unwrap_err();
+    assert!(err.contains("is also the iov_column `OCC`"), "{err}");
+}
+
+// ── #3530: the `[data]` remap source through `column_match` ──
+
+#[test]
+fn remap_source_reads_the_header_spelt_as_written_over_an_earlier_twin() {
+    // Regression (#3530): `WT = Bw` over `bW,Bw` renamed `bW`, the first
+    // case-insensitive match, although `Bw` is spelt as written (OFV −194.52 vs
+    // −203.47 for `Bw,bW`). Mutation: restore
+    // `headers.iter().position(|h| h.eq_ignore_ascii_case(actual))` → renames `bW`
+    // → WT reads 71, not 42.
+    let csv = "ID,TIME,DV,EVID,AMT,bW,Bw\n1,0,.,1,100,71,42\n1,1,5.0,0,.,71,42\n";
+    let pop = read_twins(csv, None, &[("WT", "Bw")]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pop.subjects[0].covariates["WT"], 42.0, "WT reads `Bw`, not `bW`");
+    assert_eq!(pop.subjects[0].covariates["bW"], 71.0, "`bW` survives under its own name");
+    assert!(!pop.covariate_names.contains(&"Bw".to_string()));
+}
+
+#[test]
+fn remap_source_spelt_as_written_ahead_of_its_twin_reads_it() {
+    // Negative (agrees with the old code, which took the first match): `Bw,bW`.
+    let csv = "ID,TIME,DV,EVID,AMT,Bw,bW\n1,0,.,1,100,42,71\n1,1,5.0,0,.,42,71\n";
+    let pop = read_twins(csv, None, &[("WT", "Bw")]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pop.subjects[0].covariates["WT"], 42.0);
+    assert_eq!(pop.subjects[0].covariates["bW"], 71.0);
+}
+
+#[test]
+fn remap_source_matching_two_headers_by_case_alone_is_refused() {
+    // `BW` is spelt as neither `bW` nor `Bw`, and is the upper spelling of both,
+    // so which one it renames is ambiguous; the old code renamed the first.
+    for csv in [
+        "ID,TIME,DV,EVID,AMT,bW,Bw\n1,0,.,1,100,71,42\n1,1,5.0,0,.,71,42\n",
+        "ID,TIME,DV,EVID,AMT,Bw,bW\n1,0,.,1,100,42,71\n1,1,5.0,0,.,42,71\n",
+    ] {
+        let err = read_twins(csv, None, &[("WT", "BW")]).unwrap_err();
+        assert!(err.starts_with("E_DATA_AMBIGUOUS_COLUMN:"), "{err}");
+        assert!(err.contains("mapped column `BW` (renamed to `WT`)"), "{err}");
+        assert!(err.contains("`Bw` and `bW`"), "{err}");
+    }
+}
+
+#[test]
+fn mixed_case_remap_source_no_longer_reads_an_upper_case_header() {
+    // The narrowing (#3530): a name reads the header spelt as written, or one it is
+    // the all-upper or all-lower spelling of. Mixed-case `Bw` is neither spelling of
+    // `BW`, so it reads only a `Bw` header; the old case-insensitive lookup renamed
+    // the lone `BW`.
+    let csv = "ID,TIME,DV,EVID,AMT,BW\n1,0,.,1,100,70\n1,1,5.0,0,.,70\n";
+    let err = read_twins(csv, None, &[("WT", "Bw")]).unwrap_err();
+    assert!(err.contains("mapped column `Bw` (renamed to `WT`) not found"), "{err}");
+    assert!(!err.starts_with("E_DATA_AMBIGUOUS_COLUMN"), "{err}");
+    // The error names the case-only match and what to write (`case_only_hint`).
+    assert!(err.contains("The header `BW` matches `Bw` only by case"), "{err}");
+    assert!(err.contains("so write `BW`"), "{err}");
+}
+
+#[test]
+fn not_found_remap_source_names_every_case_only_match() {
+    // `Bw` resolves neither `BW` nor `bW`, so it is not found (not ambiguous), and
+    // the hint names both, sorted.
+    let csv = "ID,TIME,DV,EVID,AMT,bW,BW\n1,0,.,1,100,71,42\n1,1,5.0,0,.,71,42\n";
+    let err = read_twins(csv, None, &[("WT", "Bw")]).unwrap_err();
+    assert!(err.contains("not found"), "{err}");
+    assert!(err.contains("The headers `BW` and `bW` match `Bw` only by case"), "{err}");
+}
+
+#[test]
+fn not_found_without_a_case_match_carries_no_hint() {
+    // The other side of the hint's gate: no header matches by case, so no hint.
+    let csv = "ID,TIME,DV,EVID,AMT,BW\n1,0,.,1,100,70\n1,1,5.0,0,.,70\n";
+    let err = read_twins(csv, None, &[("WT", "weight")]).unwrap_err();
+    assert!(err.contains("mapped column `weight` (renamed to `WT`) not found"), "{err}");
+    assert!(err.ends_with("dataset headers: ID, TIME, DV, EVID, AMT, BW"), "{err}");
+    let err = read_twins(csv, Some("OCC"), &[]).unwrap_err();
+    assert_eq!(err, "iov_column 'OCC' not found in dataset headers");
+}
+
+#[test]
+fn all_lower_remap_source_still_reads_a_lone_upper_case_header() {
+    // Negative (agrees with the old code): `bw` is the all-lower spelling of `BW`.
+    let csv = "ID,TIME,DV,EVID,AMT,BW\n1,0,.,1,100,70\n1,1,5.0,0,.,70\n";
+    let pop = read_twins(csv, None, &[("WT", "bw")]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pop.subjects[0].covariates["WT"], 70.0);
+    assert!(!pop.covariate_names.contains(&"BW".to_string()));
+}
+
+#[test]
+fn remap_target_collision_is_found_whatever_the_header_order() {
+    // The collision check tests every surviving header (#3530). Over `WT,wt,Bw`
+    // with `XW = WT` and `WT = Bw`, the first case match of `WT` is the source
+    // `WT`, which stopped the old search and let the surviving `wt` through; over
+    // `wt,WT,Bw` it was refused. Mutation: restore `position` → the first order is
+    // `Ok`.
+    for csv in [
+        "ID,TIME,DV,EVID,AMT,WT,wt,Bw\n1,0,.,1,100,1,2,3\n1,1,5.0,0,.,1,2,3\n",
+        "ID,TIME,DV,EVID,AMT,wt,WT,Bw\n1,0,.,1,100,2,1,3\n1,1,5.0,0,.,2,1,3\n",
+    ] {
+        let err = read_twins(csv, None, &[("XW", "WT"), ("WT", "Bw")]).unwrap_err();
+        assert!(
+            err.contains("renaming to `WT` collides") && err.contains("a `wt` column"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn remap_onto_a_surviving_exact_target_is_refused() {
+    // `WT = wt` over `wt,WT` (r1 review): the first case match of `WT` was the
+    // source `wt` itself, so the old search stopped there and the read went on
+    // with two `WT` headers. Mutation: restore `position` → `Ok`.
+    let csv = "ID,TIME,DV,EVID,AMT,wt,WT\n1,0,.,1,100,1,2\n1,1,5.0,0,.,1,2\n";
+    let err = read_twins(csv, None, &[("WT", "wt")]).unwrap_err();
+    assert!(
+        err.contains("renaming to `WT` collides — the dataset already has a `WT` column"),
+        "{err}"
+    );
+}
+
+// ── #3531: a listed covariate name through `column_match` ──
+
+fn read_listed(csv: &str, cols: &[&str]) -> Result<Population, String> {
+    let f = write_csv(csv);
+    read_nonmem_csv(f.path(), Some(cols), None)
+}
+
+#[test]
+fn listed_covariate_matching_two_headers_by_case_alone_is_refused() {
+    // Regression (#3531): `Some(["WT"])` over `Wt,wT` bound `Wt`, and over `wT,Wt`
+    // bound `wT`: the first case-insensitive match, so header order chose the
+    // column. `WT` is the upper spelling of both, spelt as neither. Mutation:
+    // restore `col_idx_cs(name).or_else(col_idx_ci(name))` → `Ok`, WT read from
+    // the first header → red.
+    for csv in [
+        "ID,TIME,DV,EVID,AMT,Wt,wT\n1,0,.,1,100,70,80\n1,1,5.0,0,.,70,80\n",
+        "ID,TIME,DV,EVID,AMT,wT,Wt\n1,0,.,1,100,80,70\n1,1,5.0,0,.,80,70\n",
+    ] {
+        let err = read_listed(csv, &["WT"]).unwrap_err();
+        assert!(err.starts_with("E_DATA_AMBIGUOUS_COLUMN:"), "{err}");
+        assert!(err.contains("covariate column `WT`"), "{err}");
+        assert!(err.contains("`Wt` and `wT`"), "{err}");
+    }
+}
+
+#[test]
+fn listed_covariate_spelt_as_written_reads_its_header_over_a_twin() {
+    // Negatives (agree with the old code): `WT` is spelt as written in both header
+    // orders, so it reads `WT`'s values, never `wt`'s.
+    for csv in [
+        "ID,TIME,DV,EVID,AMT,WT,wt\n1,0,.,1,100,70,80\n1,1,5.0,0,.,70,80\n",
+        "ID,TIME,DV,EVID,AMT,wt,WT\n1,0,.,1,100,80,70\n1,1,5.0,0,.,80,70\n",
+    ] {
+        let pop = read_listed(csv, &["WT"]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(pop.subjects[0].covariates["WT"], 70.0, "{csv}");
+        assert!(!pop.subjects[0].covariates.contains_key("wt"), "{csv}");
+    }
+}
+
+#[test]
+fn mixed_case_listed_covariate_no_longer_reads_an_upper_case_header() {
+    // The narrowing (#3531, rule (a), decision D1): `Wt` is neither the all-upper
+    // nor the all-lower spelling of `WT` or `wt`, so over `WT,wt` it reads no
+    // header and is dropped. The old case-insensitive fallback bound `WT`.
+    let csv = "ID,TIME,DV,EVID,AMT,WT,wt\n1,0,.,1,100,70,80\n1,1,5.0,0,.,70,80\n";
+    let pop = read_listed(csv, &["Wt"]).unwrap_or_else(|e| panic!("{e}"));
+    let cov = &pop.subjects[0].covariates;
+    assert!(!cov.contains_key("WT") && !cov.contains_key("wt") && !cov.contains_key("Wt"));
+    assert!(pop.covariate_names.is_empty(), "{:?}", pop.covariate_names);
+
+    // An all-upper name still reads a lone mixed-case header.
+    let lone = "ID,TIME,DV,EVID,AMT,Wt\n1,0,.,1,100,70\n1,1,5.0,0,.,70\n";
+    let pop = read_listed(lone, &["WT"]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pop.subjects[0].covariates["Wt"], 70.0, "`WT` reads the lone `Wt`");
+}
+
+#[test]
+fn model_extra_the_caller_did_not_list_still_binds_only_its_exact_case() {
+    // #1946 kept under #3531: an `extra_columns` name the caller did not list is
+    // exact-only, so `WT` does not read a lone `wt`, although `column_match` would
+    // resolve it. Mutation: send extras through `header_match` → binds `wt` → red.
+    let csv = "ID,TIME,DV,EVID,AMT,AGE,wt\n1,0,.,1,100,40,70\n1,1,5.0,0,.,40,70\n";
+    let f = write_csv(csv);
+    let read = |listed: &[&str]| {
+        read_nonmem_csv_routed_from(
+            CsvInput::Path(f.path()),
+            Some(listed),
+            None,
+            &["WT".to_string()],
+            None,
+            None,
+            &ObsRouting::default(),
+            &[],
+        )
+        .map(|(pop, _)| pop)
+        .unwrap_or_else(|e| panic!("{e}"))
+    };
+    let pop = read(&["AGE"]);
+    let cov = &pop.subjects[0].covariates;
+    assert_eq!(cov["AGE"], 40.0);
+    assert!(!cov.contains_key("wt") && !cov.contains_key("WT"), "{cov:?}");
+
+    // Listed by the caller, the same name reads by the rule.
+    assert_eq!(read(&["AGE", "WT"]).subjects[0].covariates["wt"], 70.0);
+}
+
+#[test]
+fn declared_covariate_over_case_twins_keeps_the_strict_missing_column_error() {
+    // #3551 review r1 finding 1: a declared `[covariates]` name is exact-only, so
+    // `WT` over `Wt,wT` is refused by the strict table check
+    // (`ERR_COV_MISSING_COLUMNS`, coded `E_MISSING_COVARIATE`), the same as over a
+    // lone `wt` — not by `E_DATA_AMBIGUOUS_COLUMN`. Mutation: drop the declared
+    // clause from `exact_only` → `E_DATA_AMBIGUOUS_COLUMN` → red.
+    let decls = vec![CovariateDecl {
+        levels: None,
+        name: "WT".to_string(),
+        kind: CovariateKind::Continuous,
+    }];
+    for csv in [
+        "ID,TIME,DV,EVID,AMT,Wt,wT\n1,0,.,1,100,70,80\n1,1,5.0,0,.,70,80\n",
+        "ID,TIME,DV,EVID,AMT,wt\n1,0,.,1,100,70\n1,1,5.0,0,.,70\n",
+    ] {
+        let f = write_csv(csv);
+        let err = read_nonmem_csv_with_covariates(f.path(), &decls, &[], None).unwrap_err();
+        assert!(err.starts_with(ERR_COV_MISSING_COLUMNS), "{err}");
+        assert!(!err.contains("E_DATA_AMBIGUOUS_COLUMN"), "{err}");
+    }
 }

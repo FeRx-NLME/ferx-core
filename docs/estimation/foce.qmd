@@ -72,6 +72,10 @@ A prediction clipped at a threshold (`y = if (x - TH < 0) 0 else x - TH`) puts a
 
 On the fixture of #3159 (40 subjects, one subject objective each), 4 subjects ended 0.175, 0.165, 0.055 and 0.032 above the minimum; with both, none does. Fitted (6 subjects of it, `tests/fixtures/clipped_decay`, Linux), the default and `inner_kick = true` both reach OFV −4844.3147, the point a restart from a perturbation also reaches. Only `inner_kick = true` reports it converged: under the default a cold re-solve of subject 17 scores 8.5 higher (`W_EBE_START_DEPENDENT`), because the kicks that reach its mode from a cold start are off. The OFV of a fit that has an EBE on a kink also depends on which side of the kink it lands: the FOCE log-determinant jumps there, so the individual objective, not the OFV, is the quantity that is minimised.
 
+##### Stalls the escape does not check {#inner-loop-unchecked-stalls}
+
+The stall escape does not run on every stall: not without an analytic inner gradient (under `gradient = fd`, or on a model outside its scope), where its gradient samples would carry the solver noise the stall stop tolerates, not on a model with no detected kink unless `inner_kick = true`, not on the multi-start's screen and twin-seed descents, and not once 25 escapes are spent. A subject the stop certifies at a raw $\lVert\nabla\rVert \ge 1$ in one of those cases, or whose escape samples were not finite, or where the escape skipped the check because the step into the stall started at a small gradient, is named in `W_EBE_NOT_STATIONARY` (#3205). An escape that finds no lower point certifies as before. The EBEs may then sit above their minima: with `gradient = fd` on the fixture of #3159, subject 17 ends 4.6e-3 from its minimum, against 4.2e-6 under the analytic gradient. At an estimating fit's end the warning follows the reported EBEs: a subject is named for a stall in the cold re-solve while its reported EBE is at that solve's mode, and for one in the re-solve seeded at the optimizer's EBEs where that re-solve's EBE replaced the cold one; a stall in the optimizer's own EBEs is not tracked (#3560). Where the model supports an analytic inner gradient, refit without `gradient = fd` and with `inner_kick = true`; once the 25 escapes are spent, more cannot help. On a smooth model under `gradient = fd` the stall can be the gradient's noise rather than a kink: `mm_oral` under `gradient = fd` names 4 subjects.
+
 #### Where the residual variance is taken {#inner-loop-residual-variance}
 
 Under **FOCEI** (and Laplace/AGQ) $V_{ij} = V(f_{ij}(\eta_i))$, the variance at the
@@ -230,6 +234,8 @@ Measured on the bundled examples: under SLSQP, every fit on which the guard fire
 ### Analytic scope: models and readouts {#analytic-scope-models-and-readouts}
 
 The analytic route serves the analytical 1-/2-/3-cpt PK models and — since #410 — in-scope user-`[odes]` models (via the compiled per-subject plans over the ODE solver), including multi-endpoint **per-CMT** Form-C readouts (`y[CMT=N] = …`, since #439) and Form-C readouts that reference a θ/η **directly** (e.g. `y = central/V1 * (1 + ETA_CL) + TVBASE`, since #486 — each bare θ/η in the readout is desugared into a hidden individual parameter so its `∂y/∂θ`/`∂y/∂η` rides the same individual-parameter sensitivity chain; a readout referencing a neural-network output or a generated network weight is served too, the weights being θ leaves of the plan).
+
+An `[odes]` RHS with a `max`, `min` or `if` on a state (e.g. `CE = max(eff, 0)`) is analytic too, on both loops: the compiled plan records both arms and the condition as data, so its gradient is exact for the arm that holds at each evaluation (#3350; before, every such subject's plan failed and the fit ran on finite differences with `W_PLAN_FD_FALLBACK`).
 
 A structural parameter that reads the **event-time built-in** `TIME`/`time` (a NONMEM `$PK IF (TIME.GE.45) CL=…` time-dependent switch) is analytic since #486 too: the per-event time is threaded into the same event-driven walk (recorded into the compiled plan) used for time-varying covariates, so its `∂f/∂θ`/`∂f/∂η` are exact rather than finite-differenced — covering **closed-form** (non-IOV and IOV — each occasion's stacked `[η_bsv, κ]` seeding is evaluated at the event time) and **ODE** (non-IOV and IOV) models alike. `TIME` composes with the other event-driven-walk features too: a direct `pk(...=TIME)` mapping (desugared into a synthetic individual parameter, #486), a built-in absorption **input-rate forcing** (the walk carries `R_in` alongside the per-event time, #486), and a non-zero ODE **`init(...)` baseline** (the walk seeds the init state, #486) — none of these remains a `TIME`-specific fallback.
 
@@ -828,6 +834,15 @@ Later in the same fixture the other cap fires — a subject switches EBE mode, t
 pair goes degenerate, the next direction is ~$10^{17}$ long and ten reductions cannot find a
 decrease — and there the restart's fresh curvature memory is what helps.
 
+A gradient-based fit that still ends in a `Failure` says whether the objective **jumps** at the
+best point ([#2713](https://github.com/FeRx-NLME/ferx-core/issues/2713)). ferx moves the parameters
+by `1e-6` down the gradient, re-solves the EBEs at both ends from the same modes, and counts the
+subjects whose objective changes by more than 0.01. Jumps larger than the remaining
+descent can stop a line search: on a fit of 5,112 subjects that ended this way, 16 jumped, by up to
+2.2.
+Integration error in `[odes]` can cause them, so a tighter `ode_reltol` / `ode_abstol` may help.
+If none jump, the warning says so. Quadrature and `[mixture]` fits skip this check.
+
 A restarted fit says so: `FitResult.warnings` carries an `optimizer_health` entry naming
 the objective and evaluation count it was restarted from, and the run's own `converged`
 says how the restart ended. It is not gated on the optimizer — the test is "stopped with a
@@ -1238,7 +1253,7 @@ subjects are the ones the warning names; read their `IPRED` and `IWRES` with tha
 #### The comparison as a diagnostic {#final-ebes-diagnostic}
 
 A cold re-solve that lands materially worse — or returns no usable number at all — raises the
-`ebe_start_dependent` warning (see [Warnings](../warnings.qmd#codes-convergence-fit)), which
+`ebe_start_dependent` warning (see [Warnings](../warnings.qmd#codes-start-dependence)), which
 quotes both objectives and names the subjects the cold solve missed on, largest gap first (the
 first ten, then a count). The estimates are
 unaffected; what depends on the starting point is the EBEs at them, and so every diagnostic

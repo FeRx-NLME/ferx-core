@@ -299,6 +299,7 @@ fn simulate_surfaces_ss_nonconvergence_warning_when_no_steady_state() {
 /// estimates (#1522), so it is evaluated at the start, where `VMAX = 10` is below the mean input
 /// `100/8`; covariance is off to keep it quick.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn fit_surfaces_ss_nonconvergence_warning_for_over_capacity_dosing() {
     // Serialize against the other SS tests in this binary (#1113).
     let parsed = parse_full_model(SS_MM_NO_STEADY_STATE_MODEL).expect("model parses");
@@ -328,6 +329,7 @@ fn fit_surfaces_ss_nonconvergence_warning_for_over_capacity_dosing() {
 /// the estimates fails this one. The `VMAX` assertion keeps the straddle from turning into a
 /// tautology if two iterations stop travelling that far.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn fit_reports_no_ss_note_when_its_estimates_have_a_steady_state() {
     let parsed = parse_full_model(SS_MM_NO_STEADY_STATE_MODEL).expect("model parses");
     let population = read_nonmem_csv(std::path::Path::new("data/ss_first_order.csv"), None, None)
@@ -356,6 +358,7 @@ fn fit_reports_no_ss_note_when_its_estimates_have_a_steady_state() {
 /// by a constant (the old global set) -> the capped fit's concurrent set differs from its serial
 /// one in every repetition.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn concurrent_fits_each_report_only_their_own_ss_notes() {
     let capped = parse_full_model(SS_MM_NO_STEADY_STATE_MODEL).expect("model parses");
     let benign_src = SS_MM_NO_STEADY_STATE_MODEL

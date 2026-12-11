@@ -64,17 +64,21 @@ fn fit_src(
 
 /// How far each subject's EBE is from its [`ORACLE`] minimum, by id.
 fn distances(fit: &ferx_core::FitResult) -> Vec<(&'static str, f64)> {
-    ORACLE
-        .iter()
-        .map(|&(id, want)| {
-            let i = fit.subjects.iter().position(|s| s.id == id).unwrap_or_else(|| panic!("{id}"));
-            let (eta, kappas) = (&fit.subjects[i].eta, &fit.ebe_kappas[i]);
-            let got = [eta[0], eta[1], kappas[0][0], kappas[1][0]];
-            let worst = got.iter().zip(want).map(|(g, w)| (g - w).abs()).fold(0.0, f64::max); // nan-ok: asserted below
-            assert!(worst.is_finite(), "subject {id}: EBE {got:?}");
-            (id, worst)
-        })
-        .collect()
+    ORACLE.iter().map(|&(id, want)| (id, max_abs(ebe(fit, id), want))).collect()
+}
+
+/// Subject `id`'s `[ETA_BASE, ETA_TH, KAPPA_1, KAPPA_2]`, asserted finite.
+fn ebe(fit: &ferx_core::FitResult, id: &str) -> [f64; 4] {
+    let i = fit.subjects.iter().position(|s| s.id == id).unwrap_or_else(|| panic!("{id}"));
+    let (eta, kappas) = (&fit.subjects[i].eta, &fit.ebe_kappas[i]);
+    let got = [eta[0], eta[1], kappas[0][0], kappas[1][0]];
+    assert!(got.iter().all(|x| x.is_finite()), "subject {id}: EBE {got:?}");
+    got
+}
+
+/// The largest coordinate difference between two EBEs (finite: [`ebe`] asserts it).
+fn max_abs(a: [f64; 4], b: [f64; 4]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max) // nan-ok: asserted finite
 }
 
 fn check(driver: &str, bound: f64) {
@@ -146,6 +150,20 @@ fn the_stall_escape_is_on_by_default_under_the_limited_memory_driver() {
     assert!(d17 < 5e-3, "lbfgs, subject 17: the default left its stall ({d17:.1e} off)");
 }
 
+/// The fixture's model with `TH` on IIV alone: no κ, no `iov_column`.
+fn without_iov(m: String) -> String {
+    m.replace("  kappa KAPPA_TH ~ 0.04\n", "")
+        .replace(" + KAPPA_TH", "")
+        .replace("  iov_column = OCC\n", "")
+}
+
+/// Occasion 1 of `stall_iiv.csv`, in place of the fixture's data.
+fn stall_iiv_occ1(_: String) -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/clipped_decay");
+    let stall = std::fs::read_to_string(dir.join("stall_iiv.csv")).unwrap();
+    stall.lines().filter(|l| !l.ends_with(",2")).map(|l| l.to_owned() + "\n").collect()
+}
+
 /// The non-IOV solve (`find_ebe_solve`) runs the escape by default on a flagged model too. None
 /// of the fixture's six subjects stalls without IOV, nor did any of the 40 of seed 41 under
 /// either cut (occasion 1 alone, or both occasions with `TH` on IIV only): the only stall found
@@ -156,45 +174,145 @@ fn the_stall_escape_is_on_by_default_under_the_limited_memory_driver() {
 /// the flag forced off. Under the dense driver it reaches the minimum either way.
 #[test]
 fn the_non_iov_solve_runs_the_stall_escape_by_default_for_a_kinked_model() {
-    let model = |m: String| {
-        m.replace("  kappa KAPPA_TH ~ 0.04\n", "")
-            .replace(" + KAPPA_TH", "")
-            .replace("  iov_column = OCC\n", "")
-    };
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/clipped_decay");
-    let stall = std::fs::read_to_string(dir.join("stall_iiv.csv")).unwrap();
-    let occ1 = |_: String| -> String {
-        stall.lines().filter(|l| !l.ends_with(",2")).map(|l| l.to_owned() + "\n").collect()
-    };
-    let fit = fit_src(model, occ1, "lbfgs", "");
+    let fit = fit_src(without_iov, stall_iiv_occ1, "lbfgs", "");
     let s = fit.subjects.iter().find(|s| s.id == "40").expect("subject 40");
     assert!(s.eta.iter().all(|e| e.is_finite()), "{:?}", s.eta);
     let d = ((s.eta[0] + 0.274399).abs()).max((s.eta[1] - 0.617397).abs()); // nan-ok: asserted above
     assert!(d < 1e-4, "subject 40: the default left its stall ({d:.1e} off)");
 }
 
-/// In a fit that estimates, the kicked EBEs are the ones reported (#3159 review): one outer
-/// iteration kicked in every solve ends lower than the same iteration unkicked. Kicked in the
-/// final pass only (#3202's first design), the search's unkicked EBEs won #833's comparison and
-/// the fit ended above the unkicked one. A differential pair, so a shift of the outer path that
-/// moves both fits (as #3153's `f / c` first leg did) cancels.
+/// In a fit that estimates, the kicked EBEs are the ones reported (#3159 review): after one
+/// outer iteration with `inner_kick = true`, subject 20's EBE is the one a kicked solve finds at
+/// the fit's own final θ, ω, κ and σ, not the one an unkicked solve finds. Kicked in the final
+/// pass only (#3202's first design), the search's unkicked EBEs won #833's comparison.
 ///
-/// The second arm is the default, which on this model runs the stall escape but not the kicks
-/// (#3210: the clipped readout is a flagged kink). Measured (Linux, the same on macOS): kicked
-/// −4835.241380, default −4832.989357, final pass only −4832.390237, so the gaps to the default
-/// are −2.252, and +0.599 for the final-pass mutant (which kills this test alone). Both fits
-/// carry #833's warning: the kicked one on subject 17 (cold re-solve 8.51 worse), the default
-/// on 2 subjects whose warm EBEs stayed in a higher mode (cold re-solve 0.599 lower). Before
-/// #3210 the default (no escape) reached −4835.017384 and the gaps were 0.224 and −0.572.
+/// Assertion (a) is the premise: at the final estimates subject 20 has two modes, so the
+/// kicked and unkicked re-solves differ. Assertion (b): the estimating fit reports the kicked
+/// one. Measured (re-solves at `maxiter = 0` from the final estimates as inits):
+///
+/// | platform | final TVBASE | (a) kicked vs unkicked, bound > 5e-3 | (b) reported vs kicked, bound < 1e-6 |
+/// |---|---|---|---|
+/// | CI (ubuntu-26.04 x86_64, coverage build) | not printed | 8.32e-3 | 2.88e-9 |
+/// | Linux aarch64 (`tools/linux-test.sh`) | 9.089 | 8.32e-3 | 3.9e-16 |
+/// | macOS arm64 | 9.775 | 7.62e-3 | 2.2e-16 |
+///
+/// The re-solve is bit-identical to the reported EBE on two platforms but not on CI's, where
+/// both sides are in the same mode (equal premise) and agree to 2.88e-9 (cause not traced).
+/// (b)'s bound is set from that worst case with ~350× headroom, and sits ~7,600× below the
+/// 7.6e-3 a wrong mode gives. A first bound of 1e-9, set from the bit-identical platforms,
+/// failed on CI (#3509).
+///
+/// The reported mode is the minimum of the individual objective (`oracle.py`'s formula) there:
+/// 294.305121 vs 294.401241 at the other mode (Linux), 294.570020 vs 294.731899 (macOS).
+///
+/// Mutations (run, macOS): kicks in the final pass only (#3202's first design: `kick: false` in
+/// `InnerSolvePolicy::for_stage`, kicked in `inner_solve_polled`) kills this test alone. #833
+/// keeps the unkicked mode in the re-solves too, so (a) fails first (0.0); (b) is then 7.66e-3
+/// off. `kick: false` in `for_stage` alone fails (a) the same way, and three other tests here.
+/// So (a) is the assertion that catches the regression. (b) is a backstop: with kicks on, both
+/// of its sides are the cold kicked final solve at the same estimates, so (b) fails only if
+/// #833's per-subject pick in the estimating fit keeps a candidate other than the cold one.
+/// No recorded mutation reaches (b) alone.
+///
+/// The test once compared the kicked fit's OFV with an unkicked fit's (#3468). That premise is
+/// unsound: at identical θ (`maxiter = 0`) kicked scores +0.475 higher on both platforms,
+/// because subject 20's lower mode has a larger FOCE curvature term, and at `maxiter = 1` the
+/// two arms stop at different θ, so the sign of the gap followed the outer step (−3.96 on
+/// Linux, +0.271 on macOS). The kicked fit carries #833's warning on subject 17 (cold re-solve
+/// 8.51 worse on Linux, 10.01 on macOS); it is expected and not asserted.
 #[test]
 fn an_estimating_fit_reports_the_kicked_ebes() {
-    let kicked = fit_with("bfgs", "  inner_kick = true\n  maxiter = 1\n");
-    let unkicked = fit_with("bfgs", "  maxiter = 1\n");
+    let est = fit_with("bfgs", "  inner_kick = true\n  maxiter = 1\n");
+    let at_est = |m: String| at(m, &est);
+    let kicked = fit_src(at_est, |csv| csv, "bfgs", "  inner_kick = true\n");
+    let unkicked = fit_src(at_est, |csv| csv, "bfgs", "");
+    let (reported, k, u) = (ebe(&est, "20"), ebe(&kicked, "20"), ebe(&unkicked, "20"));
+    let (premise, gap) = (max_abs(k, u), max_abs(reported, k));
+    println!("subject 20: kicked vs unkicked re-solve {premise:.2e}, reported vs kicked {gap:.2e}");
     assert!(
-        kicked.ofv < unkicked.ofv - 0.1,
-        "kicked OFV {} vs unkicked {}: {:?}",
-        kicked.ofv,
-        unkicked.ofv,
-        kicked.warnings
+        premise > 5e-3,
+        "the kicked and unkicked re-solves agree at the final θ: the kicks no longer reach \
+         subject 20's second mode, or it is unimodal here: {k:?} vs {u:?}"
     );
+    assert!(gap < 1e-6, "reported {reported:?}, kicked re-solve {k:?}: {:?}", est.warnings);
+}
+
+/// The fixture's model with `fit`'s estimates as its initial values. `{}` prints an f64 as the
+/// shortest decimal that parses back to it, never in exponent notation. Ω is diagonal, κ has
+/// one variance and σ is an SD under `(sd)`, as the fit reports it.
+fn at(model: String, fit: &ferx_core::FitResult) -> String {
+    let (t, o) = (&fit.theta, fit.omega.diagonal());
+    let k = fit.omega_iov.as_ref().expect("κ")[(0, 0)];
+    [
+        ("theta TVBASE(10.0,", format!("theta TVBASE({},", t[0])),
+        ("theta K(0.15,", format!("theta K({},", t[1])),
+        ("theta TVTH(4.0,", format!("theta TVTH({},", t[2])),
+        ("omega ETA_BASE ~ 0.04", format!("omega ETA_BASE ~ {}", o[0])),
+        ("omega ETA_TH ~ 0.09", format!("omega ETA_TH ~ {}", o[1])),
+        ("kappa KAPPA_TH ~ 0.04", format!("kappa KAPPA_TH ~ {k}")),
+        ("sigma ADD_ERR ~ 0.15 (sd)", format!("sigma ADD_ERR ~ {} (sd)", fit.sigma[0])),
+    ]
+    .into_iter()
+    .fold(model, |m, (from, to)| {
+        assert!(m.contains(from), "{from}");
+        m.replace(from, &to)
+    })
+}
+
+/// `W_EBE_NOT_STATIONARY`, if `fit` warns it.
+fn not_stationary(fit: &ferx_core::FitResult) -> Option<String> {
+    fit.warnings.iter().find(|w| w.contains("W_EBE_NOT_STATIONARY")).cloned()
+}
+
+/// #3205: under `gradient = fd` the stall escape does not run, and subject 17 is certified 4.6e-3
+/// from its minimum at ‖g‖ ≥ 1 (14, 5.0e-5): both are named in `W_EBE_NOT_STATIONARY`. The
+/// analytic gradient clears the same stalls and warns of nothing. Each driver has its own copy of
+/// the stall exit (`dense_bfgs_run`, `lbfgs_run`), so both run; this fixture takes the IOV solve
+/// (`find_ebe_iov_seeded`). Measured: both drivers name exactly `(14, 17)` under FD.
+#[test]
+fn a_stall_the_escape_did_not_clear_is_named_in_a_warning() {
+    for driver in ["bfgs", "lbfgs"] {
+        let named = |extra: &str| {
+            not_stationary(&fit_with(driver, &format!("  inner_kick = true\n{extra}")))
+        };
+        let w = named("  gradient = fd\n").unwrap_or_else(|| panic!("{driver}: the FD fit warns"));
+        assert!(w.contains("of 2 subjects (14, 17) were accepted"), "{driver}: {w}");
+        assert_eq!(named(""), None, "{driver}");
+    }
+}
+
+/// #3205 on the non-IOV solve (`find_ebe_solve`): subject 40 of `stall_iiv.csv` (see
+/// `the_non_iov_solve_runs_the_stall_escape_by_default_for_a_kinked_model`) under L-BFGS. With
+/// `gradient = fd` the escape does not run and it ends 3.3e-2 from its minimum, named alone;
+/// under the default the escape takes it to 1.1e-6 and nothing is named (measured, macOS).
+#[test]
+fn a_non_iov_stall_the_escape_did_not_clear_is_named_in_a_warning() {
+    let named = |extra: &str| not_stationary(&fit_src(without_iov, stall_iiv_occ1, "lbfgs", extra));
+    let w = named("  gradient = fd\n").expect("the FD fit warns");
+    assert!(w.contains("of 1 subject (40) were accepted"), "{w}");
+    assert_eq!(named(""), None);
+}
+
+/// #3205 from a fit that estimates, at the NLopt leg's final re-solve: one MMA iteration under
+/// `gradient = fd` (L-BFGS inner), where 14's and 17's reported solves stalled unchecked.
+/// Measured: OFV −4816.343308100126 and `(14, 17)` on both Linux aarch64 and macOS, about 10 s.
+/// Of the 18 IOV cells probed (`bfgs`/`lbfgs` inner × SLSQP/L-BFGS/MMA × `maxiter` 1–3), this
+/// is the one where both platforms name the same subjects; SLSQP at `maxiter = 1` names `(17)`
+/// on macOS and no one on Linux.
+#[test]
+fn an_estimating_fit_names_the_stall_at_its_final_re_solve() {
+    let extra = "  inner_kick = true\n  gradient = fd\n  maxiter = 1\n  optimizer = mma\n";
+    let fit = fit_with("lbfgs", extra);
+    let w = not_stationary(&fit).expect("the FD fit warns");
+    assert!(w.contains("of 2 subjects (14, 17) were accepted"), "{w}");
+}
+
+/// #3205 at the trust region's final re-solve: subject 40 of `stall_iiv.csv` (non-IOV, L-BFGS
+/// inner) under `gradient = fd`, one iteration. Measured (macOS): 0.1 s, names `(40)`, and the
+/// same at 2, 3 and 5 iterations.
+#[test]
+fn a_trust_region_fit_names_the_stall_at_its_final_re_solve() {
+    let fd = "  gradient = fd\n  maxiter = 1\n  optimizer = trust_region\n";
+    let w = not_stationary(&fit_src(without_iov, stall_iiv_occ1, "lbfgs", fd)).expect("warns");
+    assert!(w.contains("of 1 subject (40) were accepted"), "{w}");
 }

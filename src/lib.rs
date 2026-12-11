@@ -15,10 +15,14 @@ pub mod categorical {
     };
 }
 pub(crate) use ferx_model::cold_sort;
-pub(crate) mod columns {
-    pub(crate) use ferx_model::internal::{
-        ambiguous_column_message, column_match, column_read_resolves, ColumnMatch,
+/// The name-to-column rule (#3474): a read names the key spelt as written,
+/// otherwise the one key it is the all-upper or all-lower spelling of.
+/// Public for `ferx-tools`, whose bootstrap reads the dataset's header row (#3532).
+pub mod columns {
+    pub use ferx_model::columns::{
+        ambiguous_column_message, column_match, record_column, ColumnMatch,
     };
+    pub(crate) use ferx_model::internal::{case_twin, column_read_resolves};
 }
 pub(crate) use ferx_model::covariate_stats;
 pub mod diagnostics {
@@ -444,23 +448,24 @@ pub mod types {
         CovariateTheta, CovariateThetaEstimate, DerivedContext, DerivedEvalFn, DerivedExprSpec,
         DerivedFilterFn, DerivedKind, DiscreteObsDiagnostic, DoseAttr, DoseAttrConsumption,
         DoseAttrMap, DoseEvent, EndpointError, EndpointPredictionResult, ErrorModel, ErrorSelectFn,
-        ErrorSelector, ErrorSpec, EstimationMethod, EtaParamInfo, EtaParamType, ExclusionSummary,
-        FitOptions, FitResult, FitStatus, FremConfig, GradientMethod, HeldAtBound, HeldReason,
-        HessianAnchor, ImpmapTrace, ImpmapTraceRow, ImportanceSamplingResult, IndivParamPartials,
-        InfusionDef, InnerOptimizer, IntegralStep, IntegralWindow, IovOccasionRule, KappaTreatment,
-        KappaWeight, KappaWeightFn, LevelGroupEbe, LevelKappaEbes, MixingExpr,
-        MixtureClassOverride, MixtureMuRef, MixtureOverrideParam, MixtureParams, MixtureSpec,
-        ModelParameters, MstepOptimizer, MuRef, MuTransform, ObsRecord, OmegaMatrix, Optimizer,
-        ParameterKind, ParameterPrior, ParameterScaling, ParsedModel, PkModel, PkParamFn, PkParams,
-        PlanId, Population, PopulationFingerprint, PosteriorSummary, Prediction, PriorSpread,
-        PriorSummary, RateMode, ResidualCorrelation, ResidualSerial, ResidualSerialKind, RuvMagFn,
-        RuvMagnitude, SaemKernel, SaemMstepSolver, SaemObjective, SaemOfv, ScaleAdaptation,
-        ScaleFn, ScalingSpec, SigmaType, SigmaVector, SimOutcome, SimulationSpec, SirScale,
-        StartRecord, StatusReason, Subject, SubjectResult, ThetaBlocks, ThetaTransform, TvFn,
-        ViEtaGrad, ViFamily, ViFinalOfv, ViKl, ViOmegaUpdate, ViResult, ViSigmaUpdate, WarningCode,
-        WarningEntry, WarningSeverity, BOBYQA_MAX_DIM, COV_HESSIAN_MAX_DIM, MAX_PK_PARAMS,
-        PK_IDX_CL, PK_IDX_CV2, PK_IDX_F, PK_IDX_KA, PK_IDX_LAGTIME, PK_IDX_MAT, PK_IDX_MTT,
-        PK_IDX_N, PK_IDX_Q, PK_IDX_Q3, PK_IDX_V, PK_IDX_V2, PK_IDX_V3,
+        ErrorSelector, ErrorSpec, EstimationMethod, EtaDistribution, EtaParamInfo, EtaParamType,
+        ExclusionSummary, FitOptions, FitResult, FitStatus, FremConfig, GradientMethod,
+        HeldAtBound, HeldReason, HessianAnchor, ImpmapTrace, ImpmapTraceRow,
+        ImportanceSamplingResult, IndivParamPartials, InfusionDef, InnerOptimizer, IntegralStep,
+        IntegralWindow, IovOccasionRule, KappaTreatment, KappaWeight, KappaWeightFn, LevelGroupEbe,
+        LevelKappaEbes, MixingExpr, MixtureClassOverride, MixtureMuRef, MixtureOverrideParam,
+        MixtureParams, MixtureSpec, ModelParameters, MstepOptimizer, MuRef, MuTransform, ObsRecord,
+        OmegaMatrix, OmegaPrior, Optimizer, ParameterKind, ParameterPrior, ParameterScaling,
+        ParsedModel, PkModel, PkParamFn, PkParams, PlanId, Population, PopulationFingerprint,
+        PosteriorSummary, Prediction, PriorSpread, PriorSummary, RateMode, ResidualCorrelation,
+        ResidualSerial, ResidualSerialKind, RuvMagFn, RuvMagnitude, SaemKernel, SaemMstepSolver,
+        SaemObjective, SaemOfv, ScaleAdaptation, ScaleFn, ScalingSpec, SigmaType, SigmaVector,
+        SimOutcome, SimulationSpec, SirScale, StartRecord, StatusReason, Subject, SubjectResult,
+        ThetaBlocks, ThetaTransform, TvFn, TypicalStatistic, TypicalValue, ViEtaGrad, ViFamily,
+        ViFinalOfv, ViKl, ViOmegaUpdate, ViResult, ViSigmaUpdate, WarningCode, WarningEntry,
+        WarningSeverity, BOBYQA_MAX_DIM, COV_HESSIAN_MAX_DIM, MAX_PK_PARAMS, PK_IDX_CL, PK_IDX_CV2,
+        PK_IDX_F, PK_IDX_KA, PK_IDX_LAGTIME, PK_IDX_MAT, PK_IDX_MTT, PK_IDX_N, PK_IDX_Q, PK_IDX_Q3,
+        PK_IDX_V, PK_IDX_V2, PK_IDX_V3,
     };
     #[cfg(feature = "survival")]
     pub use ferx_model::types::{
@@ -480,9 +485,9 @@ pub use api::bind_theta_levels_from_fit;
 pub use api::{
     bind_from_fit, bind_theta_levels, check_model_data, check_model_data_warnings,
     check_model_options, configure_global_thread_pool, decompose_adaptive, decompose_contrast, fit,
-    fit_from_files, install_on_engine_pool, layout_from_fit, predict, predict_diag, prepare_run,
-    prepare_run_with_inits, read_population_with, read_population_with_source, resolve_data_path,
-    run_model_simulate, run_model_simulate_with_overrides, run_model_with_data,
+    fit_from_files, install_on_engine_pool, layout_from_fit, pin_ode_abstol, predict, predict_diag,
+    prepare_run, prepare_run_with_inits, read_population_with, read_population_with_source,
+    resolve_data_path, run_model_simulate, run_model_simulate_with_overrides, run_model_with_data,
     run_model_with_data_inits, run_model_with_overrides, simulate, simulate_adaptive,
     simulate_adaptive_from_spec, simulate_adaptive_from_spec_with_inputs,
     simulate_adaptive_with_inputs, simulate_at_etas_diag, simulate_with_options,

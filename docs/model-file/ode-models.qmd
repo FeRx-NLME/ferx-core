@@ -64,17 +64,18 @@ Expressions can reference:
   Values change too, by about the solver tolerance: a step no longer straddles
   the switch. A model without a moving switch is integrated exactly as before.
 
+  A switch that is continuous there is located as well: `min`, `max`, `clamp`, or an
+  inline `if` whose arms meet, such as the Friberg feedback
+  `if (rb < CIRC0) (CIRC0 / rb)^0.16 else 1.0`. The right-hand side does not jump, but
+  its slope does, and the FOCEI gradient reads that (#2713). A kink written with `abs`
+  is not located, so its gradient is inexact: write it with `if`, `min` or `max`.
+  A step that comes near a switch and turns back is searched for a crossing inside it, since
+  its end points lie on one side (#3558).
+  Switch location honors the comparison’s equality rule, so a step restarted
+  at a crossing uses the outgoing arm even at floating-point equality.
+
   Nothing is located for a clock or a state that no parameter reaches against a
-  literal (`if (TIME > 24)`), a comparison by `==` or `!=`, `min`, `max`, `clamp`
-  with literal bounds, or an inline `if` whose arms meet at its switch, such as
-  the Friberg feedback `if (rb < CIRC0) (CIRC0 / rb)^0.16 else 1.0`, where both
-  arms are 1 at `rb = CIRC0`: a right-hand side continuous at the switch puts no
-  jump in the first-order sensitivities. Its gradient is still inexact to second
-  order, by about 1% on a measured feedback model. ferx checks the arms by
-  evaluating them at points on the switch, and locates the switch when it
-  cannot: for a compound condition, a nested `if`, `mod`, any function other than
-  `log` and `sqrt`, a condition that is not linear in what it reads, or an arm so
-  steep that rounding hides the gap at the switch.
+  literal (`if (TIME > 24)`), or a comparison by `==` or `!=`.
 
 ### `TAD` before the first dose arrives
 
@@ -859,7 +860,7 @@ Set `ode_method` in `[fit_options]` to pick a different stepper:
 | `rk45` | 5(4) | 7 | no | the general-purpose explicit choice; fastest at default tolerances, and what `auto` selects on a non-stiff system |
 | `vern7` (alias `verner7`) | 7(6) | 10 | no | **accuracy**-limited fits at tight tolerances (`ode_reltol` ≤ 1e-8) |
 | `rosenbrock23` (aliases `ros23`, `ode23s`) | 2(3) | 3 | yes | crude tolerances, rough right-hand sides |
-| `rodas4` | 4(3) | 6 | yes | the stiff workhorse at typical tolerances (1e-6 – 1e-9) |
+| `rodas4` | 4(3) | 6 | yes | the stiff workhorse at typical tolerances (1e-6 – 1e-8) |
 | `rodas5p` | 5(4) | 8 | yes | stiff systems at tight tolerances (`ode_reltol` ≤ 1e-9) |
 | `auto` (default) | — | — | decides | letting ferx pick between the two families per integration — see [below](#letting-ferx-pick-the-stepper-ode_method--auto) |
 
@@ -930,7 +931,7 @@ discriminator is the fastest mode,
 $$\lambda_{\max} = \max_i |\operatorname{Re} \lambda_i(J)|, \qquad \tau_{\text{fast}} = 1/\lambda_{\max},$$
 
 and a system whose fastest mode decays faster than `1/30` of a time unit
-(`λ_max ≥ 30`) starts on a stiff method — `rodas4`, or `rodas5p` when `ode_reltol ≤ 1e-8`.
+(`λ_max ≥ 30`) starts on a stiff method — `rodas4`, or `rodas5p` when `ode_reltol ≤ 1e-9`.
 Everything else stays on the explicit default. Naming any other `ode_method` still forces that
 method exactly; `auto` is the only value that decides anything.
 

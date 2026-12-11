@@ -545,7 +545,7 @@ fn an_individual_parameter_reads_the_covariate_in_force_at_the_first_decision() 
 
 /// CL reads `TIME`, and the first decision falls after a reset that restarts `TIME`
 /// (written 0 at engine 25, so engine 31 is written 6). The dose reads CL at the written
-/// `TIME` (6), the convention `decision_pk` and the monitors use (#1969, #2756), not the
+/// `TIME` (6), the convention the decision readout and the monitors use (#1969, #2756, #3482), not the
 /// engine clock (31). The premise — where the reader put the period — is asserted first.
 ///
 /// Mutation: the dose PK evaluated at engine `at[0]` instead of `param_time_at(at[0])`.

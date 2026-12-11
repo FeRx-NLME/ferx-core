@@ -1345,6 +1345,90 @@ fn test_f_lagtime_warning_matrix() {
     );
 }
 
+/// #1455: an individual parameter read only by a named `[event_model LABEL]`,
+/// `[binary_model LABEL]` or `[count_model LABEL]` predictor is used, not "computed but never used": the census read
+/// unnamed blocks only, and its advice (remove it) would break the predictor. `DEAD` is the
+/// control that keeps the census live. Mutations, each run: drop the named blocks from the census
+/// -> `LAM` is reported dead under both; keep only `event_model` -> under `binary_model`.
+#[cfg(feature = "survival")]
+#[test]
+fn a_parameter_only_a_named_endpoint_reads_is_not_dead() {
+    let model = |endpoint: &str| {
+        format!(
+            "
+[parameters]
+  theta TVCL(1.0, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 1000.0)
+  theta TVLAM(0.1, 0.001, 10.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP ~ 0.1 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV
+  LAM = TVLAM
+  DEAD = 2 * TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(PROP)
+
+{endpoint}"
+        )
+    };
+    for endpoint in [
+        "[event_model drop]\n  cmt    = 2\n  family = exponential\n  scale  = LAM\n",
+        "[binary_model resp]\n  cmt   = 2\n  logit = LAM\n",
+        "[count_model n]\n  cmt   = 2\n  type  = poisson\n  log_lambda = LAM\n",
+    ] {
+        let ws = parse_full_model(&model(endpoint)).expect("parses").model.parse_warnings;
+        let dead: Vec<_> = ws.iter().filter(|w| w.contains("computed but never used")).collect();
+        assert_eq!(dead.len(), 1, "{endpoint}: {ws:?}");
+        assert!(
+            dead[0].contains("`DEAD`") && !dead[0].contains("`LAM`"),
+            "{endpoint}: {}",
+            dead[0]
+        );
+    }
+}
+
+/// #1455: a named `[covariate_nn]` stays out of the census. Its `outputs` reuse individual
+/// parameter names (as in `examples/warfarin_dcm.ferx`), so counting it would hide the dead `KA`.
+#[cfg(feature = "nn")]
+#[test]
+fn a_covariate_nn_output_name_does_not_hide_a_dead_parameter() {
+    let src = "
+[parameters]
+  theta TVV(10.0, 0.1, 1000.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP ~ 0.1 (sd)
+
+[covariate_nn TYPICAL_PK]
+  inputs  = [WT]
+  outputs = [CL, V, KA]
+  layers  = [4]
+  activation = tanh
+
+[individual_parameters]
+  CL = TYPICAL_PK.CL * exp(ETA_CL)
+  V = TYPICAL_PK.V
+  KA = 2 * TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(PROP)
+";
+    let ws = parse_full_model(src).expect("parses").model.parse_warnings;
+    assert!(
+        ws.iter().any(|w| w.contains("computed but never used") && w.contains("`KA`")),
+        "{ws:?}"
+    );
+}
+
 #[test]
 fn test_param_used_only_in_derived_not_flagged_dead() {
     // An individual parameter referenced only in [derived] — not mapped into
@@ -3651,6 +3735,22 @@ fn test_apply_fit_option_known_applies() {
     assert!(apply_fit_option(&mut opts, "saem_px", "maybe").is_err());
 }
 
+/// `saem_step_exponent` accepts (0.5, 1] and rejects the rest by name (#3433).
+#[test]
+fn test_apply_fit_option_saem_step_exponent() {
+    let mut opts = FitOptions::default();
+    assert_eq!(opts.saem_step_exponent, 0.6);
+    assert_eq!(apply_fit_option(&mut opts, "saem_step_exponent", "1"), Ok(true));
+    assert_eq!(opts.saem_step_exponent, 1.0);
+    assert_eq!(apply_fit_option(&mut opts, "saem_step_exponent", "0.75"), Ok(true));
+    assert_eq!(opts.saem_step_exponent, 0.75);
+    for bad in ["0.5", "0.3", "1.2", "-1"] {
+        let err = apply_fit_option(&mut opts, "saem_step_exponent", bad).unwrap_err();
+        assert!(err.contains("saem_step_exponent") && err.contains("(0.5, 1]"), "{err}");
+    }
+    assert_eq!(opts.saem_step_exponent, 0.75);
+}
+
 /// `n_mh_steps` takes a count or the word `auto` (#1459), which is the default
 /// and is stored as the `SAEM_N_MH_STEPS_AUTO` sentinel for
 /// `estimation::saem::resolve_n_mh_steps` to expand against the dataset.
@@ -3936,6 +4036,17 @@ fn test_apply_fit_option_conddist_keys() {
 
     assert_eq!(apply_fit_option(&mut opts, "conddist_keep_samples", "true"), Ok(true));
     assert!(opts.saem_conddist_keep_samples);
+}
+
+/// #3540: `sir_keep_diagnostics` sets its own field, on by default, and refuses a
+/// non-boolean. Mutation: dispatch it to `sir_keep_samples` (the second assertion dies).
+#[test]
+fn test_apply_fit_option_sir_keep_diagnostics() {
+    let mut opts = FitOptions { sir_keep_samples: true, ..FitOptions::default() };
+    assert!(opts.sir_keep_diagnostics);
+    assert_eq!(apply_fit_option(&mut opts, "sir_keep_diagnostics", "false"), Ok(true));
+    assert!(!opts.sir_keep_diagnostics && opts.sir_keep_samples);
+    assert!(apply_fit_option(&mut opts, "sir_keep_diagnostics", "maybe").is_err());
 }
 
 #[test]
@@ -4572,6 +4683,7 @@ fn test_unsupported_warning_omits_framework_keys() {
         "sir_resamples",
         "sir_seed",
         "sir_keep_samples",
+        "sir_keep_diagnostics",
         "bloq_method",
         "bloq",
         "threads",
@@ -11595,6 +11707,141 @@ fn test_ode_rhs_macheps_resolves_to_epsilon() {
     let mut du = vec![0.0_f64];
     (spec.rhs)(&[0.0], &params, 0.0, &mut du);
     assert_eq!(du[0], f64::EPSILON, "d/dt(central) = MACHEPS must evaluate to machine epsilon");
+}
+
+#[test]
+fn a_binding_quadratics_root_in_odes_does_not_cancel() {
+    // #2846: as written, `B + sqrt(B*B + C)` at B ≈ −4e7 keeps only ~5 of its digits.
+    let ode_lines: Vec<String> = vec![
+        "d/dt(a) = (a - 4e7) + sqrt((a - 4e7) * (a - 4e7) + 1.2e5 * a)".into(),
+        "d/dt(b) = ((b - 4e7)^2 + 1.2e5 * b)^0.5 + (b - 4e7)".into(),
+        "d/dt(c) = c + sqrt(3 * c + c * c)".into(),
+        // The radicand's terms swapped (`C + B*B`), where `B < 0` cancels.
+        "d/dt(d) = (d - 4e7) + sqrt(1.2e5 * d + (d - 4e7) * (d - 4e7))".into(),
+    ];
+    let states = ["a", "b", "c", "d"].map(String::from).to_vec();
+    let spec = build_ode_spec(&ode_lines, &states, Some("a"), &[], &[], &[]).expect("parses");
+    let params = vec![0.0; crate::types::MAX_PK_PARAMS + 2];
+    let mut du = vec![0.0; 4];
+    let mut worst = 0.0f64;
+    for x in [0.4_f64, 1e8] {
+        let (b, c) = (x - 4e7, 1.2e5 * x);
+        let s = (b * b + c).sqrt();
+        let exact = if b < 0.0 { c / (s - b) } else { b + s };
+        (spec.rhs)(&[x, x, 0.0, x], &params, 0.0, &mut du);
+        for (i, d) in [du[0], du[1], du[3]].into_iter().enumerate() {
+            let rel = ((d - exact) / exact).abs();
+            assert!(rel.is_finite(), "x = {x}, line {i}: {d} vs {exact}");
+            worst = worst.max(rel);
+        }
+        // At 0 the root's denominator is 0 too; the division guard keeps the value 0.
+        assert_eq!(du[2], 0.0);
+    }
+    // Measured 1.2e-16 (the root as written: 4.5e-6 at x = 0.4).
+    eprintln!("worst relative error {worst:.2e}");
+    assert!(worst < 1e-14, "worst relative error {worst:.2e}");
+    (spec.rhs)(&[0.4, 0.4, 1.0, 0.4], &params, 0.0, &mut du);
+    assert_eq!(du[2], 3.0);
+}
+
+/// `R(x) = x + sqrt(x*x + c)` without cancellation, for the #2846 spelling tests.
+fn stable_root(x: f64, c: f64) -> f64 {
+    let s = (x * x + c).sqrt();
+    if x < 0.0 {
+        c / (s - x)
+    } else {
+        x + s
+    }
+}
+
+/// Every spelling `[odes]` rewrites (#2846), at both signs of `B = z − 4e7`, so each one's
+/// cancelling side is probed: the halved and divided forms, `S − B`, `−B + S`, `B − S`,
+/// `−B − S`, the complex-concentration form `B − sqrt(B² − D)`, and `S` held in an
+/// intermediate (with `B` written inline, and through an intermediate of its own).
+#[test]
+fn every_rewritten_root_spelling_does_not_cancel() {
+    let (b, s) = ("(z - 4e7)", "sqrt((z - 4e7) * (z - 4e7) + 1.2e5 * z)");
+    let cases: Vec<(String, fn(f64, f64, f64) -> f64)> = vec![
+        (format!("0.5 * {b} + 0.5 * {s}"), |b, c, _| 0.5 * stable_root(b, c)),
+        (format!("{b} / 2 + {s} / 2"), |b, c, _| stable_root(b, c) / 2.0),
+        (format!("{s} - {b}"), |b, c, _| stable_root(-b, c)),
+        (format!("-{b} + {s}"), |b, c, _| stable_root(-b, c)),
+        (format!("{b} - {s}"), |b, c, _| -stable_root(-b, c)),
+        (format!("-{b} - {s}"), |b, c, _| -stable_root(b, c)),
+        // `Bq = z + 4e7 > 0`, `D = 1.6e8·z`: `Bq − sqrt(Bq² − D)` cancels where `D ≪ Bq²`.
+        ("(z + 4e7) - sqrt((z + 4e7)^2 - 1.6e8 * z)".into(), |_, _, z| {
+            -stable_root(-(z + 4e7), -1.6e8 * z)
+        }),
+    ];
+    let mut lines: Vec<String> = Vec::new();
+    let mut states: Vec<String> = Vec::new();
+    for (i, (rhs, _)) in cases.iter().enumerate() {
+        let z = format!("z{i}");
+        lines.push(format!("d/dt({z}) = {}", rhs.replace('z', &z)));
+        states.push(z);
+    }
+    // A root held in an intermediate, `B` inline; then `B` through an intermediate too.
+    lines.push("S1 = sqrt((h - 4e7) * (h - 4e7) + 1.2e5 * h)".into());
+    lines.push("d/dt(h) = (h - 4e7) + S1".into());
+    lines.push("Bw = w - 4e7".into());
+    lines.push("Sw = sqrt(Bw * Bw + 1.2e5 * w)".into());
+    lines.push("d/dt(w) = Bw + Sw".into());
+    states.extend(["h".to_string(), "w".to_string()]);
+    let spec = build_ode_spec(&lines, &states, Some("h"), &[], &[], &[]).expect("parses");
+    let params = vec![0.0; crate::types::MAX_PK_PARAMS + 2];
+    let mut du = vec![0.0; states.len()];
+    let mut worst = 0.0f64;
+    for z in [0.4_f64, 1e8] {
+        let (bv, c) = (z - 4e7, 1.2e5 * z);
+        (spec.rhs)(&vec![z; states.len()], &params, 0.0, &mut du);
+        let want: Vec<f64> = cases
+            .iter()
+            .map(|(_, f)| f(bv, c, z))
+            .chain([stable_root(bv, c), stable_root(bv, c)])
+            .collect();
+        for (i, (got, want)) in du.iter().zip(&want).enumerate() {
+            let rel = ((got - want) / want).abs();
+            assert!(rel.is_finite(), "z = {z}, {}: {got} vs {want}", states[i]);
+            worst = worst.max(rel);
+        }
+    }
+    eprintln!("worst relative error {worst:.2e}");
+    assert!(worst < 1e-14, "worst relative error {worst:.2e}");
+}
+
+/// A root held in an intermediate is rewritten only where every read of it sees the `B` it
+/// was computed from (#2846): here `B2` is reassigned after `S2`, so `B2 + S2` is not a
+/// root and must keep its value as written.
+#[test]
+fn a_held_root_is_not_rewritten_once_its_b_is_reassigned() {
+    let lines: Vec<String> = vec![
+        "B2 = v - 4e7".into(),
+        "S2 = sqrt(B2 * B2 + 1.2e5 * v)".into(),
+        "B2 = v".into(),
+        "d/dt(v) = B2 + S2".into(),
+    ];
+    let spec =
+        build_ode_spec(&lines, &["v".to_string()], Some("v"), &[], &[], &[]).expect("parses");
+    let params = vec![0.0; crate::types::MAX_PK_PARAMS + 2];
+    let mut du = vec![0.0];
+    let v = 0.4_f64;
+    (spec.rhs)(&[v], &params, 0.0, &mut du);
+    let b = v - 4e7;
+    let as_written = v + (b * b + 1.2e5 * v).sqrt();
+    assert_eq!(du[0].to_bits(), as_written.to_bits(), "{} vs {as_written}", du[0]);
+}
+
+/// The intermediates the rewrite adds are not names a user wrote, so the undefined-name
+/// message, which lists the defined ones, leaves them out.
+#[test]
+fn the_rewrites_intermediates_stay_out_of_the_undefined_name_message() {
+    let lines: Vec<String> =
+        vec!["d/dt(z) = (z - 4e7) + sqrt((z - 4e7) * (z - 4e7) + 1.2e5 * z) + NOPE".into()];
+    let Err(msg) = build_ode_spec(&lines, &["z".to_string()], Some("z"), &[], &[], &[]) else {
+        panic!("an undefined name must fail")
+    };
+    assert!(msg.contains("NOPE") && msg.contains("defined: z"), "{msg}");
+    assert!(!msg.contains("@root"), "{msg}");
 }
 
 #[test]
