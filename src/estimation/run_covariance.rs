@@ -116,7 +116,8 @@ use nalgebra::{DMatrix, DVector};
 ///   (`inner_optimizer = Auto` on a fit recorded `lbfgs`) cannot be told from an unset one
 ///   and yields to the record; to override with a default value, clear or edit
 ///   `fit.scoring_settings` first. A fit without that record falls back to
-///   `fit.sir_settings.scoring`, then to `options` as given. The EBEs the step starts from
+///   `fit.sir_settings.scoring`, then to `options` as given, with an unset `ode_abstol`
+///   scaled to the fit's data as `fit()` scales it (#2960, #3579). The EBEs the step starts from
 ///   are not among these settings: they are the fit's own, whatever the inner settings say
 ///   (#2026, #1847). A non-default
 ///   `inner_maxiter` / `inner_tol` / `inner_restarts` changes the cold re-solve they are
@@ -174,8 +175,17 @@ fn run_covariance_scoped(
         fit,
         model,
         population,
+        options,
         "run_covariance",
     )?;
+    // #3579: a fit with no scoring record integrates at the `ode_abstol` `fit()` would pick.
+    inputs.with_fit_abstol(options, |options| run_covariance_resolved(fit, &inputs, options))
+}
+
+/// [`run_covariance_scoped`] once its inputs are resolved, under the options the step runs at.
+fn run_covariance_resolved(
+    fit: &FitResult, inputs: &crate::estimation::fit_inputs::FitInputs<'_>, options: &FitOptions,
+) -> Result<FitResult, crate::diagnostics::EngineError> {
     let model_ref = inputs.model();
     let pop_ref = inputs.population();
     // The plans' keys read these fingerprints; the plans leave with the call.

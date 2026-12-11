@@ -751,14 +751,16 @@ fn every_legitimate_cell_resolves_to_the_fitted_population() {
             (None, Some(pop), "None/Some"),
         ];
         for (m, p, what) in cells {
-            let inputs = resolve_fit_inputs(&c.fit, m, p, "t10")
+            let inputs = resolve_fit_inputs(&c.fit, m, p, &FitOptions::default(), "t10")
                 .unwrap_or_else(|e| panic!("{kind:?} {what}: {e}"));
             assert_eq!(fp.first_difference(inputs.population()), None, "{kind:?} {what}");
         }
         // And the unbound parse with the fit's population: refused on its bindings
         // where it has any, never on the fingerprint.
         let bare = unbound(&c);
-        if let Err(e) = resolve_fit_inputs(&c.fit, Some(&bare), Some(pop), "t10") {
+        if let Err(e) =
+            resolve_fit_inputs(&c.fit, Some(&bare), Some(pop), &FitOptions::default(), "t10")
+        {
             assert!(!e.to_string().contains("not the one the fit was given"), "{kind:?}: {e}");
         }
     }
@@ -793,9 +795,15 @@ fn the_population_a_file_fit_returns_with_derived_occasions_is_accepted() {
 
     let opts = prep.parsed.fit_options.clone();
     for (p, what) in [(Some(&returned), "returned"), (Some(&prep.population), "read")] {
-        crate::estimation::fit_inputs::resolve_fit_inputs(&fit, None, p, "probe")
-            .map(|_| ())
-            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        crate::estimation::fit_inputs::resolve_fit_inputs(
+            &fit,
+            None,
+            p,
+            &FitOptions::default(),
+            "probe",
+        )
+        .map(|_| ())
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
     }
     // #1783: and it is the population the fit scored — the step is the inline one.
     // At 2 outer iterations the inline step is `Computed` (measured; asserted).

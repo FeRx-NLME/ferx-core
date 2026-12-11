@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 /// The one function that arms a fit's ODE settings (`src/api/ode_abstol.rs`).
 const ARM: &str = "arm_fit_ode_settings(";
 
-/// The post-hoc steps' resolver of a fit's record (`src/estimation/fit_inputs.rs`).
+/// The post-hoc steps' resolver of a fit's record (`src/estimation/fit_inputs.rs`). A fit
+/// with no record gets its `ode_abstol` from the data beside it (`FitInputs::with_fit_abstol`).
 const RESCORE: &str = "with_scoring_record(";
 
 /// The types whose presence in a signature puts a `pub fn` in scope.
@@ -344,13 +345,15 @@ fn an_unclassified_entry_point_and_a_stale_entry_redden_the_guard() {
 #[test]
 fn only_an_arm_in_force_counts() {
     assert!(arms(
-        "    let _ode = super::ode_abstol::arm_fit_ode_settings(etas.fit_ode_settings());"
+        "    let _ode = super::ode_abstol::arm_fit_ode_settings(etas.fit_ode_settings(), m, p);"
     ));
-    assert!(!arms("    let _ = super::ode_abstol::arm_fit_ode_settings(etas.fit_ode_settings());"));
-    assert!(!arms("    let _ode = super::ode_abstol::arm_fit_ode_settings(None);"));
-    assert!(!arms("    super::ode_abstol::arm_fit_ode_settings(etas.fit_ode_settings());"));
+    assert!(!arms(
+        "    let _ = super::ode_abstol::arm_fit_ode_settings(etas.fit_ode_settings(), m, p);"
+    ));
+    assert!(!arms("    let _ode = super::ode_abstol::arm_fit_ode_settings(None, m, p);"));
+    assert!(!arms("    super::ode_abstol::arm_fit_ode_settings(etas.fit_ode_settings(), m, p);"));
     assert!(arms(
-        "    // a comment;\n    let _ode =\n        super::ode_abstol::arm_fit_ode_settings(r);"
+        "    // a comment;\n    let _ode =\n        super::ode_abstol::arm_fit_ode_settings(r, m, p);"
     ));
 }
 

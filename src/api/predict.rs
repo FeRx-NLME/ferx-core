@@ -573,7 +573,7 @@ pub fn predict_survival_at_etas_diag(
     etas: &super::SuppliedEtas, time_grid: &[f64],
 ) -> Result<SurvivalPredictionOutput, EngineError> {
     // η from a fit integrate at that fit's ODE settings (#3565); the rows are serial.
-    let _ode = super::ode_abstol::arm_fit_ode_settings(etas.fit_ode_settings());
+    let _ode = super::ode_abstol::arm_fit_ode_settings(etas.fit_ode_settings(), model, population);
     predict_survival_output(model, population, params, Some(etas), time_grid)
 }
 
