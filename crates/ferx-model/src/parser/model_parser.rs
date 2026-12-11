@@ -17338,6 +17338,282 @@ pub fn extract_input_rate_terms(
     Ok((cleaned, forcings))
 }
 
+/// Prefix of the intermediates [`stable_quadratic_roots`] adds. No `.ferx` identifier can start
+/// with `@`, so these never collide with a user's name.
+const ROOT_TEMP_PREFIX: &str = "@root";
+
+/// `true` for a name [`stable_quadratic_roots`] added, which no message should show a user.
+fn is_root_temp(name: &str) -> bool {
+    name.starts_with(ROOT_TEMP_PREFIX)
+}
+
+/// Rewrites each binding quadratic's root in `[odes]` into a form that does not cancel
+/// (#2846). With `S = sqrt(B*B + C)` (or `sqrt(B*B - D)`; `sqrt` or `^0.5`, `B*B` or `B^2`,
+/// the radicand's terms in either order), it matches `B + S`, `S - B`, `-B + S`, `B - S` and
+/// `-B - S`. Each is `±R(±B)` with `R(b) = b + S`, and `R(b)` is written
+/// `P + (P*P + C) / (S - N)` with `P = max(b, 0)` and `N = min(b, 0)`, through `abs` so the
+/// plan records no branch. As written, `R(b)` cancels where `b < 0`: a free concentration
+/// with `B ≈ −4e7` keeps ~eps·|B| of absolute noise, which an explicit stepper's analytic
+/// η-tangents amplify into a wrong OFV. Also matched: both terms carrying the same literal
+/// factor or divisor (`0.5*B + 0.5*S`), and `S` held in an intermediate assigned once at the
+/// top level from a `B` and `C` that read nothing assigned after it.
+///
+/// `B` and `C`, unless a bare name or literal, are bound once each to an added intermediate
+/// ([`ROOT_TEMP_PREFIX`]) evaluated just before the statement, so the rewrite does not copy
+/// them and a root nested in another's `B` grows the program linearly. Conditions are left as
+/// written, so `ode_switch` sees the same comparisons before and after. Not applied outside
+/// `[odes]`, where an `abs` on a state would mark the model kinked (`prediction_has_kink`).
+fn stable_quadratic_roots(stmts: &mut Vec<Statement>) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    count_assignments(stmts, &mut counts);
+    let mut rw = RootRewriter { counts, held: HashMap::new(), next: 0 };
+    rw.stmts(stmts, true);
+}
+
+/// How many times each name is assigned, over every scope.
+fn count_assignments(stmts: &[Statement], counts: &mut HashMap<String, usize>) {
+    for s in stmts {
+        match s {
+            Statement::Assign(n, _) => *counts.entry(n.clone()).or_default() += 1,
+            Statement::If { branches, else_body } => {
+                branches.iter().for_each(|(_, b)| count_assignments(b, counts));
+                else_body.iter().for_each(|b| count_assignments(b, counts));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `sqrt(B*B + C)` or `sqrt(B*B - D)`, taken apart.
+#[derive(Clone)]
+struct QuadRoot {
+    /// `B`, as written in the square.
+    b: Expression,
+    /// `C`, or `D` when `sub`.
+    c: Expression,
+    sub: bool,
+}
+
+impl QuadRoot {
+    fn of(s: &Expression) -> Option<QuadRoot> {
+        let rad = match s {
+            Expression::UnaryFn(f, a) if f == "sqrt" => a,
+            Expression::Power(a, p) if matches!(**p, Expression::Literal(v) if v == 0.5) => a,
+            _ => return None,
+        };
+        let square_of = |e: &Expression| -> Option<Expression> {
+            match e {
+                Expression::BinOp(a, BinOp::Mul, b) if format!("{a:?}") == format!("{b:?}") => {
+                    Some((**a).clone())
+                }
+                Expression::Power(a, p) if matches!(**p, Expression::Literal(v) if v == 2.0) => {
+                    Some((**a).clone())
+                }
+                _ => None,
+            }
+        };
+        match &**rad {
+            Expression::BinOp(x, BinOp::Add, y) => {
+                [(x, y), (y, x)].into_iter().find_map(|(q, c)| {
+                    Some(QuadRoot { b: square_of(q)?, c: (**c).clone(), sub: false })
+                })
+            }
+            Expression::BinOp(x, BinOp::Sub, y) => {
+                Some(QuadRoot { b: square_of(x)?, c: (**y).clone(), sub: true })
+            }
+            _ => None,
+        }
+    }
+}
+
+struct RootRewriter {
+    counts: HashMap<String, usize>,
+    /// Intermediates that hold a root, by name ([`Self::hold`]).
+    held: HashMap<String, QuadRoot>,
+    next: usize,
+}
+
+impl RootRewriter {
+    fn stmts(&mut self, stmts: &mut Vec<Statement>, top: bool) {
+        let mut assigned: HashSet<String> = HashSet::new();
+        for mut s in std::mem::take(stmts) {
+            let mut hoisted = Vec::new();
+            match &mut s {
+                Statement::Assign(_, e) | Statement::DiffEq(_, e) => self.expr(e, &mut hoisted),
+                Statement::If { branches, else_body } => {
+                    branches.iter_mut().for_each(|(_, b)| self.stmts(b, false));
+                    else_body.iter_mut().for_each(|b| self.stmts(b, false));
+                }
+                _ => {}
+            }
+            if let (true, Statement::Assign(name, e)) = (top, &s) {
+                self.hold(name, e, &assigned);
+                assigned.insert(name.clone());
+            }
+            stmts.extend(hoisted);
+            stmts.push(s);
+        }
+    }
+
+    /// Records `name = sqrt(B*B ± C)` when every later read of `name` sees this root of the
+    /// `B` and `C` written here: `name` is assigned only here, and each name `B` or `C`
+    /// reads is assigned nowhere, or once, before this statement.
+    fn hold(&mut self, name: &str, e: &Expression, assigned_before: &HashSet<String>) {
+        let Some(root) = QuadRoot::of(e) else { return };
+        let mut reads = HashSet::new();
+        for x in [&root.b, &root.c] {
+            visit_expr_nodes(x, &mut |n| {
+                if let Expression::Variable(v) = n {
+                    reads.insert(v.clone());
+                }
+            });
+        }
+        let settled = |v: &String| match self.counts.get(v) {
+            None => true,
+            Some(1) => assigned_before.contains(v),
+            Some(_) => false,
+        };
+        if self.counts.get(name) == Some(&1) && reads.iter().all(settled) {
+            self.held.insert(name.to_string(), root);
+        }
+    }
+
+    /// Rewrites the roots in `e`, top-down: a conditional's arms are visited, its condition
+    /// is not.
+    fn expr(&mut self, e: &mut Expression, hoisted: &mut Vec<Statement>) {
+        if let Some(new) = self.rewrite(e, hoisted) {
+            *e = new;
+            return;
+        }
+        match e {
+            Expression::BinOp(l, _, r) | Expression::Power(l, r) => {
+                self.expr(l, hoisted);
+                self.expr(r, hoisted);
+            }
+            Expression::UnaryFn(_, a) => self.expr(a, hoisted),
+            Expression::Conditional(_, t, f) => {
+                self.expr(t, hoisted);
+                self.expr(f, hoisted);
+            }
+            _ => {}
+        }
+    }
+
+    /// The root `s` stands for: written inline, or held by an intermediate.
+    fn root_at(&self, s: &Expression) -> Option<QuadRoot> {
+        match s {
+            Expression::Variable(v) => self.held.get(v).cloned(),
+            _ => QuadRoot::of(s),
+        }
+    }
+
+    /// `e` as `±R(±B)`, when it is one of the spellings [`stable_quadratic_roots`] lists.
+    fn rewrite(&mut self, e: &Expression, hoisted: &mut Vec<Statement>) -> Option<Expression> {
+        let Expression::BinOp(l, op @ (BinOp::Add | BinOp::Sub), r) = e else { return None };
+        // A literal factor or divisor common to both terms: `k*B + k*S`, `B/k + S/k`.
+        if let (Some((kl, x)), Some((kr, y))) = (scale_of(l), scale_of(r)) {
+            if kl == kr {
+                let inner = Expression::BinOp(Box::new(x.clone()), *op, Box::new(y.clone()));
+                let root = self.rewrite(&inner, hoisted)?;
+                let Expression::BinOp(a, k_op, b) = &**l else { return None };
+                return Some(match **a {
+                    Expression::Literal(_) => Expression::BinOp(a.clone(), *k_op, Box::new(root)),
+                    _ => Expression::BinOp(Box::new(root), *k_op, b.clone()),
+                });
+            }
+        }
+        // `(b_neg, outer_neg)` from how the non-root term `o` is signed (`neg`) and which
+        // side the root is on: `o + S`, `S − o`, `o − S`.
+        let candidates: [(&Expression, &Expression, fn(bool) -> (bool, bool)); 2] = match op {
+            BinOp::Add => [(l, r, |n| (n, false)), (r, l, |n| (n, false))],
+            _ => [(r, l, |n| (!n, false)), (l, r, |n| (!n, true))],
+        };
+        let (root, s, (b_neg, outer_neg)) = candidates.into_iter().find_map(|(o, s, sign)| {
+            let root = self.root_at(s)?;
+            let neg = signed_as(o, &format!("{:?}", root.b))?;
+            Some((root, s.clone(), sign(neg)))
+        })?;
+        Some(self.build(root, s, b_neg, outer_neg, hoisted))
+    }
+
+    /// `±R(±B)`, over `B` and `C` bound once each.
+    fn build(
+        &mut self, root: QuadRoot, s: Expression, b_neg: bool, outer_neg: bool,
+        hoisted: &mut Vec<Statement>,
+    ) -> Expression {
+        let bin = |l, op, r| Expression::BinOp(Box::new(l), op, Box::new(r));
+        let neg = |x| bin(Expression::Literal(0.0), BinOp::Sub, x);
+        let k = self.next;
+        self.next += 1;
+        let b = self.bind(root.b, format!("{ROOT_TEMP_PREFIX}{k}_b"), hoisted);
+        let c = self.bind(root.c, format!("{ROOT_TEMP_PREFIX}{k}_c"), hoisted);
+        let c_op = if root.sub { BinOp::Sub } else { BinOp::Add };
+        let s = match s {
+            Expression::Variable(_) => s,
+            _ => {
+                let rad = bin(bin(b.clone(), BinOp::Mul, b.clone()), c_op, c.clone());
+                Expression::UnaryFn("sqrt".into(), Box::new(rad))
+            }
+        };
+        let signed = if b_neg { neg(b.clone()) } else { b.clone() };
+        let abs = Expression::UnaryFn("abs".into(), Box::new(b));
+        let half = |x| bin(Expression::Literal(0.5), BinOp::Mul, x);
+        let p = half(bin(signed.clone(), BinOp::Add, abs.clone()));
+        let n = half(bin(signed, BinOp::Sub, abs));
+        let num = bin(bin(p.clone(), BinOp::Mul, p.clone()), c_op, c);
+        let r = bin(p, BinOp::Add, bin(num, BinOp::Div, bin(s, BinOp::Sub, n)));
+        if outer_neg {
+            neg(r)
+        } else {
+            r
+        }
+    }
+
+    /// `x` itself when a bare name or literal, else a new intermediate `name = x` (its own
+    /// roots rewritten first) evaluated before the statement.
+    fn bind(
+        &mut self, mut x: Expression, name: String, hoisted: &mut Vec<Statement>,
+    ) -> Expression {
+        if matches!(x, Expression::Variable(_) | Expression::Literal(_)) {
+            return x;
+        }
+        self.expr(&mut x, hoisted);
+        hoisted.push(Statement::Assign(name.clone(), x));
+        Expression::Variable(name)
+    }
+}
+
+/// `x` as `(key of its literal factor or divisor, the rest)`: `k*y`, `y*k` and `y/k`.
+fn scale_of(x: &Expression) -> Option<(String, &Expression)> {
+    match x {
+        Expression::BinOp(a, BinOp::Mul, b) if matches!(**a, Expression::Literal(_)) => {
+            Some((format!("{a:?}"), &**b))
+        }
+        Expression::BinOp(a, op @ (BinOp::Mul | BinOp::Div), b)
+            if matches!(**b, Expression::Literal(_)) =>
+        {
+            Some((format!("{op:?}{b:?}"), &**a))
+        }
+        _ => None,
+    }
+}
+
+/// `Some(false)` when `o` is the expression whose `Debug` is `key`, `Some(true)` when it is
+/// that expression negated (`0 - x`, how unary minus parses), else `None`.
+fn signed_as(o: &Expression, key: &str) -> Option<bool> {
+    if format!("{o:?}") == key {
+        return Some(false);
+    }
+    match o {
+        Expression::BinOp(z, BinOp::Sub, x)
+            if matches!(**z, Expression::Literal(v) if v == 0.0) && format!("{x:?}") == key =>
+        {
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
 /// Compile the `[odes]` block into an [`crate::ode::OdeSpec`].
 ///
 /// `chz_state_slots` carries the state slots of the **injected** joint-PK-TTE
@@ -17624,6 +17900,7 @@ pub fn build_ode_spec_with(
     }
     let ode_ctx = ParseCtx::ode(&ode_defined);
     let mut stmts = parse_block_statements(&block_text, ode_ctx, StatementMode::Ode)?;
+    stable_quadratic_roots(&mut stmts);
     if let Some(leaves) = switches {
         ode_switch::instrument(&mut stmts, leaves);
     }
@@ -17893,7 +18170,7 @@ pub fn build_ode_spec_with(
         let mut defined: Vec<String> = state_names_owned
             .iter()
             .chain(indiv_names_owned.iter())
-            .chain(intermediates.iter())
+            .chain(intermediates.iter().filter(|n| !is_root_temp(n)))
             .cloned()
             .collect();
         defined.sort();

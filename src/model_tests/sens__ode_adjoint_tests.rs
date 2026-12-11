@@ -239,6 +239,23 @@ fn adjoint_matches_reconverged_fd_one_cpt_oral_proportional() {
     assert!(worst < 1e-6, "worst relative difference {worst:.2e}");
 }
 
+/// #2846: `[odes]` compiles a binding quadratic's root `B + sqrt(B*B + C)` in its stable form,
+/// through `abs`. Here the free concentration's `B = C − 2` changes sign over the profile, and
+/// the analytic gradient over the rewritten form matches reconverged FD.
+#[test]
+fn a_rewritten_quadratic_root_matches_reconverged_fd() {
+    let src = ONE_CPT_ORAL_ODE.replace(
+        "- (CL/V) * central",
+        "- CL * 0.5 * ((central/V - 2) + sqrt((central/V - 2) * (central/V - 2) + 8 * central/V))",
+    );
+    let model = tight(parse_model_string(&src).unwrap());
+    let dose = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let worst = parity(&model, &subject(&model, dose, &TIMES, &[0.1, -0.05]));
+    // Measured 8.5e-9.
+    eprintln!("worst relative difference {worst:.2e}");
+    assert!(worst < 1e-7, "worst relative difference {worst:.2e}");
+}
+
 #[test]
 fn adjoint_matches_reconverged_fd_two_cpt_infusion_combined_block_omega_multidose() {
     // At reltol 1e-12, so the integrator's error sits well below the oracle's.
