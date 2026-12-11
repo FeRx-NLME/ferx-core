@@ -233,7 +233,9 @@ fn simulating_at_the_fits_etas_reproduces_its_ipred() {
             assert_eq!(got.len(), s.ipred.len(), "subject {}: row count", s.id);
             for (g, w) in got.iter().zip(&s.ipred) {
                 assert!(g.is_finite() && w.is_finite(), "subject {}: {g} vs {w}", s.id);
-                worst = worst.max((g / w - 1.0).abs());
+                let rel = (g / w - 1.0).abs();
+                assert!(rel.is_finite(), "subject {}: {g} vs {w}", s.id);
+                worst = worst.max(rel);
             }
         }
         worst
