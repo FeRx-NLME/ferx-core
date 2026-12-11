@@ -11763,6 +11763,9 @@ fn every_rewritten_root_spelling_does_not_cancel() {
     let (b, s) = ("(z - 4e7)", "sqrt((z - 4e7) * (z - 4e7) + 1.2e5 * z)");
     let cases: Vec<(String, fn(f64, f64, f64) -> f64)> = vec![
         (format!("0.5 * {b} + 0.5 * {s}"), |b, c, _| 0.5 * stable_root(b, c)),
+        // The factor on opposite sides of the two terms.
+        (format!("0.5 * {b} + {s} * 0.5"), |b, c, _| 0.5 * stable_root(b, c)),
+        (format!("{b} * 0.5 + 0.5 * {s}"), |b, c, _| 0.5 * stable_root(b, c)),
         (format!("{b} / 2 + {s} / 2"), |b, c, _| stable_root(b, c) / 2.0),
         (format!("{s} - {b}"), |b, c, _| stable_root(-b, c)),
         (format!("-{b} + {s}"), |b, c, _| stable_root(-b, c)),
