@@ -885,22 +885,25 @@ A quasi-steady-state or binding model usually takes its free concentration as th
 of a quadratic, `0.5 * (B + sqrt(B * B + 4 * KSS * CT))`, with `B = CT - RT - KSS`. When the
 target far exceeds the drug (`B` large and negative), this form subtracts two nearly equal
 numbers. On the model of [#2846](https://github.com/FeRx-NLME/ferx-core/issues/2846)
-(`B ≈ −4e7`, a root near `0.02`) the root was off by up to about `3e-8` relative. The prediction
+(`B ≈ −4e7`, a root near `0.02`) the root was off by up to about `3e-8` relative near its
+operating point, and by up to `2e-5` as `CT` approached zero. The prediction
 hardly notices. The analytic gradient does: an explicit stepper (`rk45`, and `auto` while it stays
 explicit) amplifies that noise in the fast binding mode into the η-derivatives, and at that model's
 true parameter values the OFV was 1119 where `vern7` and `rodas5p` give 429.89.
 
 So `[odes]` compiles `B + S`, with `S = sqrt(B*B + C)`, as `P + (P*P + C) / (S - N)`, with
 `P = max(B, 0)` and `N = min(B, 0)`: the same function, accurate for either sign of `B`, with no
-branch. The model file needs no change. `S` may also be `sqrt(B*B - D)`, written with `sqrt` or
+branch. The model file needs no change: on #2846's model `rk45` now gives 429.8927 at the true
+values, as `vern7` does. `S` may also be `sqrt(B*B - D)`, written with `sqrt` or
 `^ 0.5`, `B*B` or `B^2`, and the radicand's terms in either order. The sums and differences
 `S - B`, `-B + S`, `B - S` and `-B - S` are matched too, so the complex-concentration form
 `B - sqrt(B*B - 4*Ctot*Rtot)` is included. So are both terms with the same literal factor or
-divisor (`0.5*B + 0.5*S`, `B/2 + S/2`), and an `S` held in an intermediate assigned once, as long
-as `B` and `C` read nothing assigned after it. A root inside a condition, a mixed factor and
-divisor (`0.5*B + S/2`), and any root outside `[odes]` are left as written. In
-`[individual_parameters]` or `[scaling]`, write `B + S` for `B < 0` as `C / (S - B)`, for example
-`CF = 2 * KSS * CT / (S - B)`; it is `0/0` where `B ≥ 0` and `C = 0`.
+divisor (`0.5*B + 0.5*S`, `B/2 + S/2`), and an `S` held in an intermediate assigned once, outside
+any `if`, when every name `B` and `C` read is assigned at most once, before it. `B` must be
+written the same way in the sum as in the square: `CT - (RT + KSS) + sqrt((CT - RT - KSS)^2 + C)`
+is not matched. A root inside a condition, a mixed factor and divisor (`0.5*B + S/2`), and any
+root outside `[odes]` are left as written. Outside `[odes]`, write `B + S` for `B < 0` as
+`C / (S - B)`, for example `CF = 2 * KSS * CT / (S - B)`; it is `0/0` where `B ≥ 0` and `C = 0`.
 
 ### Letting ferx pick the stepper (`ode_method = auto`) {#letting-ferx-pick-the-stepper-ode_method--auto}
 
