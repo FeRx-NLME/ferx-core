@@ -11583,16 +11583,24 @@ pub enum InnerKick {
     Never,
 }
 
+/// The bool a `[fit_options]` token spells: `true t yes 1 on` / `false f no 0 off`, in any case.
+/// The one list every bool option and [`InnerKick`] read.
+pub(crate) fn bool_token(token: &str) -> Option<bool> {
+    match token.to_lowercase().as_str() {
+        "true" | "t" | "yes" | "1" | "on" => Some(true),
+        "false" | "f" | "no" | "0" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 impl InnerKick {
-    /// The value an `inner_kick` token names: `auto`, or any spelling of a bool the
-    /// `[fit_options]` parser reads (`true t yes 1 on` / `false f no 0 off`), in any case.
+    /// The value an `inner_kick` token names: `auto`, or any spelling of a bool
+    /// ([`bool_token`]), in any case.
     pub(crate) fn from_token(token: &str) -> Option<Self> {
-        match token.to_lowercase().as_str() {
-            "auto" => Some(Self::Auto),
-            "true" | "t" | "yes" | "1" | "on" => Some(Self::Always),
-            "false" | "f" | "no" | "0" | "off" => Some(Self::Never),
-            _ => None,
+        if token.eq_ignore_ascii_case("auto") {
+            return Some(Self::Auto);
         }
+        bool_token(token).map(|b| if b { Self::Always } else { Self::Never })
     }
 }
 

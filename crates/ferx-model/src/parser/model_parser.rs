@@ -13556,11 +13556,8 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         })
     };
     let parse_bool = |name: &str| -> Result<bool, String> {
-        match value.to_lowercase().as_str() {
-            "true" | "t" | "yes" | "1" | "on" => Ok(true),
-            "false" | "f" | "no" | "0" | "off" => Ok(false),
-            _ => Err(format!("fit option `{name}`: expected true/false, got `{value}`")),
-        }
+        bool_token(value)
+            .ok_or_else(|| format!("fit option `{name}`: expected true/false, got `{value}`"))
     };
     let parse_u64_opt = |name: &str| -> Result<Option<u64>, String> {
         if value.is_empty()
