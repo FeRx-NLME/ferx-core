@@ -145,7 +145,8 @@ pub struct SubjectNpde {
 /// `E_MISSING_COVARIATE`'s (#1763).
 /// An Ω or σ whose dimension is not the model's, or an Ω_IOV of the wrong
 /// dimension or on a model with no κ, is `E_PARAM_SHAPE`'s (#1764); an absent
-/// Ω_IOV is the κ = 0 fallback above.
+/// Ω_IOV is the κ = 0 fallback above. `nsim = 0` is `E_NPDE_INPUT` (#3573): with no
+/// replicate there is no reference distribution, and every score would be `NaN`.
 ///
 /// # Occasions
 ///
@@ -201,6 +202,11 @@ pub fn compute_npde_npd_diag(
     model: &CompiledModel, population: &Population, params: &ModelParameters, nsim: usize,
     seed: Option<u64>, iov_occasion: Option<&IovOccasionRule>, match_method: Option<MatchMethod>,
 ) -> Result<(Vec<SubjectNpde>, Vec<String>), crate::diagnostics::EngineError> {
+    if nsim == 0 {
+        return Err(crate::entry_refusals::npde_input(
+            "compute_npde_npd: `nsim` must be at least 1.",
+        ));
+    }
     // A model-side occasion rule's labels first (#1980), so the checks and the κ draw
     // below see them: `fit()` derives them on its own copy (`fitted_population`), and a
     // post-hoc caller re-reading the data has none.
@@ -485,9 +491,10 @@ enum Voided {
 /// The [`Voided`] reason of a subject with `n_obs` observations, read with the same two
 /// predicates [`npde_scores`] blanks it by. A censored subject is `Censored` whatever its
 /// replicate count, since more replicates would not give it an NPDE. `None` when it
-/// keeps its NPDE, has no observations, or `nsim = 0` (no reference was drawn).
+/// keeps its NPDE or has no observations. `nsim = 0` never reaches it:
+/// [`compute_npde_npd_diag`] refuses it first.
 fn voided_reason(n_obs: usize, cens: &[i8], nsim: usize, bloq: BloqMethod) -> Option<Voided> {
-    if n_obs == 0 || nsim == 0 {
+    if n_obs == 0 {
         None
     } else if bloq.has_censored_row(cens) {
         Some(Voided::Censored)
@@ -1397,7 +1404,7 @@ mod tests {
     /// #3573 T1: two of three subjects carry a censored row; three distinct numbers (2
     /// subjects, 7 observations, 3 censored rows), so counting rows for subjects or
     /// censored rows for observations changes the string. Then each gate from its other
-    /// side: `drop` (no row is censored for the fit) and `nsim = 0` (no reference drawn).
+    /// side: `drop` (no row is censored for the fit) and m3 with no censored row.
     #[test]
     fn censored_subjects_are_counted_with_the_observations_they_hold() {
         let subjects: [(usize, &[i8]); 3] = [(3, &[0, 1, 0]), (2, &[0, 0]), (4, &[1, 1, 0, 0])];
@@ -1409,7 +1416,6 @@ mod tests {
             )]
         );
         assert!(census(&subjects, BloqMethod::Drop, 200).is_empty(), "drop censors no row");
-        assert!(census(&subjects, BloqMethod::M3, 0).is_empty(), "nsim = 0 drew no reference");
         // m3 with nothing flagged: the gate is a censored row, not the method.
         let clean: [(usize, &[i8]); 2] = [(3, &[0, 0, 0]), (2, &[])];
         assert!(census(&clean, BloqMethod::M3, 200).is_empty());
