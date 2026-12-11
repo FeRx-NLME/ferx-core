@@ -147,7 +147,7 @@ diagnostics always describe the likelihood that was actually fitted (#1499).
 - **Gauss-Newton caveat.** With `method = gn` or `gn_hybrid`, the BHHH
   information-matrix approximation degrades as the BLOQ fraction grows (each
   censored row carries less Fisher information than its Gaussian counterpart).
-  A warning is emitted; for >20% censoring prefer `laplace` (or `focei` under
-  additive error).
+  A warning is emitted; for >20% censoring prefer AGQ (`laplace` with `n_agq > 1`),
+  or `focei` under additive error.
 - **SAEM** optimizes θ/σ with M3 in the M-step directly, so no special handling
   is required beyond setting `bloq_method = m3`.
