@@ -243,7 +243,8 @@ pub fn run_foce_gn(
     {
         warnings.push(
             "Gauss-Newton (BHHH) approximation may be inaccurate with M3 censoring; \
-             consider method=foce_i for heavy censoring fractions (>20%)."
+             consider method=laplace (or focei under additive error) for heavy \
+             censoring fractions (>20%)."
                 .to_string(),
         );
     }

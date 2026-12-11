@@ -382,3 +382,93 @@ fn the_contributions_sum_to_an_iov_laplace_objective() {
     let sum: f64 = r.subjects.iter().map(|s| s.ofv_contribution).sum();
     assert!((sum - r.ofv).abs() < 1e-9, "Σ {sum} vs OFV {}", r.ofv);
 }
+
+// --- W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE (#2647) --------------------------------------
+
+const FOCEI_M3: &str = "W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE";
+
+/// The warning's one positive configuration: FOCEI at one node, `m3`, proportional error.
+/// Each negative below changes exactly one of these.
+fn focei_m3_case() -> (CompiledModel, FitOptions) {
+    let mut model = crate::types::test_helpers::analytical_model(GradientMethod::Fd);
+    model.error_spec = crate::types::ErrorSpec::Single(crate::types::ErrorModel::Proportional);
+    let options = FitOptions {
+        methods: vec![EstimationMethod::FoceI],
+        interaction: true,
+        bloq_method: Some(BloqMethod::M3),
+        ..Default::default()
+    };
+    (model, options)
+}
+
+fn warns_focei_m3(model: &CompiledModel, options: &FitOptions) -> bool {
+    check_model_options(model, options).iter().any(|d| d.code == FOCEI_M3)
+}
+
+#[test]
+fn focei_m3_warns_under_proportional_and_combined_error() {
+    let (mut model, options) = focei_m3_case();
+    let diags = check_model_options(&model, &options);
+    let hit = diags.iter().find(|d| d.code == FOCEI_M3).expect("focei + m3 + proportional");
+    // A warning: `ferx check` stays valid and `fit()` still runs.
+    assert_eq!(hit.severity, crate::diagnostics::Severity::Warning);
+    assert!(hit.message.contains("method = laplace"), "{}", hit.message);
+
+    model.error_spec = crate::types::ErrorSpec::Single(crate::types::ErrorModel::Combined);
+    assert!(warns_focei_m3(&model, &options), "combined error depends on the prediction");
+}
+
+#[test]
+fn focei_m3_warning_is_silent_when_one_condition_fails() {
+    // Additive error: FOCEI's censored curvature is the exact one (FOCEI equals Laplace).
+    let (mut model, options) = focei_m3_case();
+    model.error_spec = crate::types::ErrorSpec::Single(crate::types::ErrorModel::Additive);
+    assert!(!warns_focei_m3(&model, &options), "additive error must not warn");
+
+    // No M3: no censored term.
+    let (model, mut options) = focei_m3_case();
+    options.bloq_method = Some(BloqMethod::Drop);
+    assert!(!warns_focei_m3(&model, &options), "bloq_method = drop must not warn");
+
+    // The recommended methods: Laplace, AGQ, and FOCEI-anchored quadrature.
+    let (model, mut options) = focei_m3_case();
+    options.methods = vec![EstimationMethod::Laplace];
+    assert!(!warns_focei_m3(&model, &options), "laplace must not warn");
+    options.n_agq = 5;
+    assert!(!warns_focei_m3(&model, &options), "AGQ must not warn");
+    options.methods = vec![EstimationMethod::FoceI];
+    assert!(!warns_focei_m3(&model, &options), "focei with n_agq > 1 must not warn");
+
+    // A later Laplace stage produces the estimates.
+    let (model, mut options) = focei_m3_case();
+    options.methods = vec![EstimationMethod::FoceI, EstimationMethod::Laplace];
+    assert!(!warns_focei_m3(&model, &options), "[focei, laplace] must not warn");
+
+    // Non-interaction FOCE has its own censored term (the FOCE-M3 note covers it).
+    let (model, mut options) = focei_m3_case();
+    options.methods = vec![EstimationMethod::Foce];
+    assert!(!warns_focei_m3(&model, &options), "foce must not warn");
+}
+
+#[test]
+fn focei_m3_warning_follows_the_gn_interaction_flag() {
+    // `gn` / `gn_hybrid` score the FOCEI marginal under `interaction`, the SB one without.
+    for gn in [EstimationMethod::FoceGn, EstimationMethod::FoceGnHybrid] {
+        let (model, mut options) = focei_m3_case();
+        options.methods = vec![gn];
+        assert!(warns_focei_m3(&model, &options), "{gn:?} with interaction must warn");
+        options.interaction = false;
+        assert!(!warns_focei_m3(&model, &options), "{gn:?} without interaction must not warn");
+    }
+}
+
+/// The warning reaches `FitResult::warnings` on the shipped BLOQ example, which runs this
+/// combination (`focei`, `m3`, proportional error).
+#[test]
+fn focei_m3_warning_reaches_the_fit_result() {
+    let m3 = run(BloqMethod::M3, None);
+    let hits: Vec<_> = m3.warnings.iter().filter(|w| w.contains("(#2647)")).collect();
+    assert_eq!(hits.len(), 1, "{:?}", m3.warnings);
+    let drop = run(BloqMethod::Drop, None);
+    assert!(!drop.warnings.iter().any(|w| w.contains("(#2647)")), "{:?}", drop.warnings);
+}

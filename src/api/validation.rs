@@ -4163,6 +4163,36 @@ pub(crate) fn check_profiled_levels(
     out
 }
 
+/// `W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE` (#2647): the estimates come from the FOCEI
+/// marginal (`focei` at one node, or `gn`/`gn_hybrid` with interaction) under
+/// `bloq_method = m3` and a residual variance that depends on the prediction. That
+/// marginal weights a censored row by its observed curvature, which turns negative once
+/// the prediction is above the LLOQ, so ω² is biased up and the OFV down. Additive error
+/// is exact there (FOCEI equals Laplace), and Laplace/AGQ use the exact curvature.
+fn check_focei_m3_prediction_dependent_variance(
+    model: &CompiledModel, options: &FitOptions,
+) -> Option<Diagnostic> {
+    let focei_marginal = |m: EstimationMethod| match m {
+        EstimationMethod::FoceI => FitOptions::agq_nodes_for(m, options.n_agq).is_none(),
+        EstimationMethod::FoceGn | EstimationMethod::FoceGnHybrid => options.interaction,
+        _ => false,
+    };
+    let applies = model.bloq_in_force() == crate::types::BloqMethod::M3
+        && model.has_f_dependent_variance()
+        && options.covariance_stage().is_some_and(focei_marginal);
+    applies.then(|| {
+        Diagnostic::warning(
+            "W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE",
+            "bloq_method = m3 under the FOCEI objective with a residual variance that \
+             depends on the prediction (proportional or combined error) biases omega \
+             upward and the OFV downward: a censored row whose prediction is above the \
+             LLOQ subtracts curvature from the inner Hessian (#2647). Use method = laplace, \
+             or laplace with n_agq > 1, for M3 with this error model.",
+        )
+        .with_block("fit_options")
+    })
+}
+
 /// Model + estimation-option *compatibility* checks that don't depend on data:
 /// estimation method vs an SDE (`[diffusion]`) model, IMP chain placement, and
 /// optimizer vs IOV. These mirror the guards at the top of `fit_inner`, so a
@@ -4284,6 +4314,10 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
             )
             .with_block("fit_options"),
         );
+    }
+
+    if let Some(d) = check_focei_m3_prediction_dependent_variance(model, options) {
+        diags.push(d);
     }
 
     // VI's scope limits are about the *objective*, not the gradient: its data term

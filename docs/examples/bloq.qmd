@@ -81,7 +81,8 @@ simulated design with 22 % of rows censored at a proportional CV of 0.3, ω² ca
 censored, and the estimates below still match NONMEM's LAPLACE M3 to ~4 significant
 figures. For M3 with proportional or combined error, prefer `method = laplace` (what
 NONMEM uses for M3) or AGQ (`n_agq > 1`). Additive error under `focei` is unaffected.
-See [FOCEI with M3](../estimation/foce.qmd#focei-m3-prediction-dependent-variance).
+The fit reports this as `W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE`. See
+[FOCEI with M3](../estimation/foce.qmd#focei-m3-prediction-dependent-variance).
 :::
 
 ## Running
@@ -145,6 +146,7 @@ diagnostics always describe the likelihood that was actually fitted (#1499).
 - **Gauss-Newton caveat.** With `method = gn` or `gn_hybrid`, the BHHH
   information-matrix approximation degrades as the BLOQ fraction grows (each
   censored row carries less Fisher information than its Gaussian counterpart).
-  A warning is emitted; for >20% censoring prefer `focei`.
+  A warning is emitted; for >20% censoring prefer `laplace` (or `focei` under
+  additive error).
 - **SAEM** optimizes θ/σ with M3 in the M-step directly, so no special handling
   is required beyond setting `bloq_method = m3`.

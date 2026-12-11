@@ -197,7 +197,7 @@ fn gn_zero_eta_filter_passes_every_other_warning_through() {
         "Gauss-Newton: trust radius collapsed without convergence",
         "Covariance step failed — SEs not available",
         "Gauss-Newton (BHHH) approximation may be inaccurate with M3 censoring; consider \
-         method=foce_i for heavy censoring fractions (>20%).",
+         method=laplace (or focei under additive error) for heavy censoring fractions (>20%).",
         // Shares the rank warning's whole head, colon included: only its fixed middle tells
         // the two apart (#2438 review row 5).
         "Gauss-Newton (BHHH): some later diagnostic.",
