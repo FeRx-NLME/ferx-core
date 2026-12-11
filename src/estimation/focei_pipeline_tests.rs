@@ -515,6 +515,18 @@ fn a_cold_solve_worse_only_in_its_linearisation_gives_the_held_modes_back() {
         assert!(verified_stop_owes_a_restart(best, worse), "premise: {best} vs {worse}");
         let mut held_etas = held.etas.clone();
         held_etas[1][0] += 0.05;
+        // Subject 1's premise: its cold term loses, and its cold EBE is lower than the held one
+        // in the individual objective by more than the threshold.
+        let s1 = &pop.subjects[1];
+        let k1 = held.kappas.get(1).map_or(&[][..], Vec::as_slice);
+        let term = |e: &DVector<f64>, h: &DMatrix<f64>| {
+            2.0 * subject_nll(&model, s1, params, e, h, k1, options.interaction)
+        };
+        let lost = term(&cold.etas[1], &cold.h_mats[1]) - term(&held_etas[1], &held.h_mats[1]);
+        assert!(lost > PLATEAU_OFV_THRESHOLD, "iov {iov} premise: {lost}");
+        let io = |e: &DVector<f64>| 2.0 * individual_objective(&model, s1, params, e, k1);
+        let lower = io(&held_etas[1]) - io(&cold.etas[1]);
+        assert!(lower > PLATEAU_OFV_THRESHOLD, "iov {iov} premise: {lower}");
         let before = score(&cold);
         let (kept, delta) = keep_held_modes_cold_found(
             &model,
