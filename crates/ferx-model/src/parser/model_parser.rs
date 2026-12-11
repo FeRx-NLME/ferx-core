@@ -17587,8 +17587,9 @@ impl RootRewriter {
 /// `x` as `(key of its literal factor or divisor, the rest)`: `k*y`, `y*k` and `y/k`.
 fn scale_of(x: &Expression) -> Option<(String, &Expression)> {
     match x {
+        // Keyed as `y*k` is, so a factor on either side matches (`0.5*B + S*0.5`).
         Expression::BinOp(a, BinOp::Mul, b) if matches!(**a, Expression::Literal(_)) => {
-            Some((format!("{a:?}"), &**b))
+            Some((format!("{:?}{a:?}", BinOp::Mul), &**b))
         }
         Expression::BinOp(a, op @ (BinOp::Mul | BinOp::Div), b)
             if matches!(**b, Expression::Literal(_)) =>
