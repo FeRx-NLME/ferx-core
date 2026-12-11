@@ -22,9 +22,9 @@
 //!
 //! Mutations (run): the stall escape off in the dense driver → subject 17 fails (14 is then
 //! reached by the kicks), and in the L-BFGS driver → the same under `lbfgs`; the kick restarts off
-//! (`inner_kick = false`) → subject 20 fails (27 too). On `main` all four fail. The kink flag forced off
-//! (#3210) → the default-escape tests fail (subjects 14 and 17 under `bfgs`, 17 under `lbfgs`,
-//! subject 40 of the non-IOV cut); the flag turning the kicks on → subject 20's negative fails.
+//! (`inner_kick = false`) → subject 20 fails (27 too). On `main` all four fail. The kink flag
+//! forced off (#3210) → the default-escape tests fail (subjects 14 and 17 under `bfgs`, 17 under
+//! `lbfgs`, subject 40 of the non-IOV cut), and so do the default-kick rows (#3219).
 
 use std::path::Path;
 
@@ -159,7 +159,7 @@ fn the_stall_escape_is_on_by_default_under_the_limited_memory_driver() {
         .into_iter()
         .find(|&(id, _)| id == "17")
         .unwrap();
-    assert!(d17 < 5e-3, "lbfgs, subject 17: the default left its stall ({d17:.1e} off)");
+    assert!(d17 < 5e-3, "lbfgs, subject 17: the escape left its stall ({d17:.1e} off)");
 }
 
 /// The fixture's model with `TH` on IIV alone: no κ, no `iov_column`.
@@ -191,7 +191,7 @@ fn the_non_iov_solve_runs_the_stall_escape_by_default_for_a_kinked_model() {
     let s = fit.subjects.iter().find(|s| s.id == "40").expect("subject 40");
     assert!(s.eta.iter().all(|e| e.is_finite()), "{:?}", s.eta);
     let d = ((s.eta[0] + 0.274399).abs()).max((s.eta[1] - 0.617397).abs()); // nan-ok: asserted above
-    assert!(d < 1e-4, "subject 40: the default left its stall ({d:.1e} off)");
+    assert!(d < 1e-4, "subject 40: the escape left its stall ({d:.1e} off)");
 }
 
 /// In a fit that estimates, the kicked EBEs are the ones reported (#3159 review): after one
@@ -200,8 +200,9 @@ fn the_non_iov_solve_runs_the_stall_escape_by_default_for_a_kinked_model() {
 /// pass only (#3202's first design), the search's unkicked EBEs won #833's comparison.
 ///
 /// Assertion (a) is the premise: at the final estimates subject 20 has two modes, so the
-/// kicked and unkicked (`inner_kick = false`) re-solves differ. Assertion (b): the estimating fit reports the kicked
-/// one. Measured (re-solves at `maxiter = 0` from the final estimates as inits):
+/// kicked and unkicked (`inner_kick = false`) re-solves differ. Assertion (b): the estimating
+/// fit reports the kicked one. Measured (re-solves at `maxiter = 0` from the final estimates as
+/// inits):
 ///
 /// | platform | final TVBASE | (a) kicked vs unkicked, bound > 5e-3 | (b) reported vs kicked, bound < 1e-6 |
 /// |---|---|---|---|
@@ -336,7 +337,7 @@ fn a_trust_region_fit_names_the_stall_at_its_final_re_solve() {
 /// iterations) and lbfgs unconverged 2.66 above it (213 iterations), the search's unkicked
 /// EBEs not settling. Measured (Linux aarch64, `tools/linux-test.sh`): bfgs 115 iterations,
 /// OFV −4844.314733058585; lbfgs 92, −4844.314733075267; worst gap to −4844.314733 7.5e-8,
-/// bound 1e-5. macOS: 342 and 327 iterations, the same OFV to 6 decimals.
+/// bound 1e-6. (macOS: 342 and 327 iterations.)
 /// Mutation: the `auto` arm of `kicks_allowed` false. lbfgs is the arm that catches it on both
 /// platforms; on macOS the unkicked bfgs fit already converges (74 iterations).
 #[test]
@@ -356,6 +357,6 @@ fn the_default_full_fit_of_a_clipped_model_converges() {
         assert!(fit.converged, "{driver}: unconverged, {:?}", fit.warnings);
         let start_dependent = fit.warnings.iter().find(|w| w.contains("W_EBE_START_DEPENDENT"));
         assert_eq!(start_dependent, None, "{driver}");
-        assert!((fit.ofv - -4844.314733).abs() < 1e-5, "{driver}: OFV {:.6}", fit.ofv);
+        assert!((fit.ofv - -4844.314733).abs() < 1e-6, "{driver}: OFV {:.6}", fit.ofv);
     }
 }
