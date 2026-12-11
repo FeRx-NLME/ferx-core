@@ -37306,7 +37306,7 @@ fn a_placeholder_that_anything_else_reads_keeps_its_declaration() {
         omega ETA_Z1 ~ 0.0 FIX\n  omega ETA_Z2 ~ 0.0 FIX\n  sigma PROP ~ 0.1 (sd)\n\
         [individual_parameters]\n  CL = TVCL * exp(ETA_Z1)\n  V = TVV * exp(ETA_Z2)\n\
         [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ proportional(PROP)\n";
-    for method in ["saem", "imp", "impmap", "bayes", "gn", "vi", "[focei, saem]"] {
+    for method in ["saem", "imp", "impmap", "bayes", "gn", "gn_hybrid", "vi", "[focei, saem]"] {
         let src = format!("{all_zero}[fit_options]\n  method = {method}\n");
         kept(&format!("no η would remain under {method}"), src, &["ETA_Z1", "ETA_Z2"]);
     }
