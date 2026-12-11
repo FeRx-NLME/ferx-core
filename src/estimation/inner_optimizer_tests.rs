@@ -1237,6 +1237,7 @@ fn test_ebe_result_converged_flag() {
         hard_reject: false,
         screen_moved: false,
         twin_moved: false,
+        kink_stall: false,
         iov_scan_moved: false,
     };
     assert!(r.converged);
@@ -1718,6 +1719,7 @@ fn test_inner_loop_stats_min_obs_filter() {
             hard_reject: false,
             screen_moved: false,
             twin_moved: false,
+            kink_stall: false,
             iov_scan_moved: false,
         },
         EbeResult {
@@ -1734,6 +1736,7 @@ fn test_inner_loop_stats_min_obs_filter() {
             hard_reject: false,
             screen_moved: false,
             twin_moved: false,
+            kink_stall: false,
             iov_scan_moved: false,
         },
     ];
@@ -1771,6 +1774,7 @@ fn test_inner_loop_stats_counts_hard_reject_regardless_of_obs() {
         hard_reject,
         screen_moved: false,
         twin_moved: false,
+        kink_stall: false,
         iov_scan_moved: false,
     };
     // One hard-rejected subject with a single observation, one normal subject.
@@ -6527,6 +6531,7 @@ fn an_unusable_predicted_start_or_end_takes_the_mode() {
             hard_reject: false,
             screen_moved: false,
             twin_moved: false,
+            kink_stall: false,
             iov_scan_moved: false,
         };
         // Unconverged and rescued by Nelder–Mead is not an outright failure (on an ODE model
@@ -7293,6 +7298,7 @@ mod guard_stop {
             hard_reject,
             screen_moved: false,
             twin_moved: false,
+            kink_stall: false,
             iov_scan_moved: false,
             ipreds: None,
         }

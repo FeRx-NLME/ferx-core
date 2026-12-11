@@ -150,6 +150,20 @@ fn the_stall_escape_is_on_by_default_under_the_limited_memory_driver() {
     assert!(d17 < 5e-3, "lbfgs, subject 17: the default left its stall ({d17:.1e} off)");
 }
 
+/// The fixture's model with `TH` on IIV alone: no κ, no `iov_column`.
+fn without_iov(m: String) -> String {
+    m.replace("  kappa KAPPA_TH ~ 0.04\n", "")
+        .replace(" + KAPPA_TH", "")
+        .replace("  iov_column = OCC\n", "")
+}
+
+/// Occasion 1 of `stall_iiv.csv`, in place of the fixture's data.
+fn stall_iiv_occ1(_: String) -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/clipped_decay");
+    let stall = std::fs::read_to_string(dir.join("stall_iiv.csv")).unwrap();
+    stall.lines().filter(|l| !l.ends_with(",2")).map(|l| l.to_owned() + "\n").collect()
+}
+
 /// The non-IOV solve (`find_ebe_solve`) runs the escape by default on a flagged model too. None
 /// of the fixture's six subjects stalls without IOV, nor did any of the 40 of seed 41 under
 /// either cut (occasion 1 alone, or both occasions with `TH` on IIV only): the only stall found
@@ -160,17 +174,7 @@ fn the_stall_escape_is_on_by_default_under_the_limited_memory_driver() {
 /// the flag forced off. Under the dense driver it reaches the minimum either way.
 #[test]
 fn the_non_iov_solve_runs_the_stall_escape_by_default_for_a_kinked_model() {
-    let model = |m: String| {
-        m.replace("  kappa KAPPA_TH ~ 0.04\n", "")
-            .replace(" + KAPPA_TH", "")
-            .replace("  iov_column = OCC\n", "")
-    };
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/clipped_decay");
-    let stall = std::fs::read_to_string(dir.join("stall_iiv.csv")).unwrap();
-    let occ1 = |_: String| -> String {
-        stall.lines().filter(|l| !l.ends_with(",2")).map(|l| l.to_owned() + "\n").collect()
-    };
-    let fit = fit_src(model, occ1, "lbfgs", "");
+    let fit = fit_src(without_iov, stall_iiv_occ1, "lbfgs", "");
     let s = fit.subjects.iter().find(|s| s.id == "40").expect("subject 40");
     assert!(s.eta.iter().all(|e| e.is_finite()), "{:?}", s.eta);
     let d = ((s.eta[0] + 0.274399).abs()).max((s.eta[1] - 0.617397).abs()); // nan-ok: asserted above
@@ -253,4 +257,62 @@ fn at(model: String, fit: &ferx_core::FitResult) -> String {
         assert!(m.contains(from), "{from}");
         m.replace(from, &to)
     })
+}
+
+/// `W_EBE_NOT_STATIONARY`, if `fit` warns it.
+fn not_stationary(fit: &ferx_core::FitResult) -> Option<String> {
+    fit.warnings.iter().find(|w| w.contains("W_EBE_NOT_STATIONARY")).cloned()
+}
+
+/// #3205: under `gradient = fd` the stall escape does not run, and subject 17 is certified 4.6e-3
+/// from its minimum at ‖g‖ ≥ 1 (14, 5.0e-5): both are named in `W_EBE_NOT_STATIONARY`. The
+/// analytic gradient clears the same stalls and warns of nothing. Each driver has its own copy of
+/// the stall exit (`dense_bfgs_run`, `lbfgs_run`), so both run; this fixture takes the IOV solve
+/// (`find_ebe_iov_seeded`). Measured: both drivers name exactly `(14, 17)` under FD.
+#[test]
+fn a_stall_the_escape_did_not_clear_is_named_in_a_warning() {
+    for driver in ["bfgs", "lbfgs"] {
+        let named = |extra: &str| {
+            not_stationary(&fit_with(driver, &format!("  inner_kick = true\n{extra}")))
+        };
+        let w = named("  gradient = fd\n").unwrap_or_else(|| panic!("{driver}: the FD fit warns"));
+        assert!(w.contains("of 2 subjects (14, 17) were accepted"), "{driver}: {w}");
+        assert_eq!(named(""), None, "{driver}");
+    }
+}
+
+/// #3205 on the non-IOV solve (`find_ebe_solve`): subject 40 of `stall_iiv.csv` (see
+/// `the_non_iov_solve_runs_the_stall_escape_by_default_for_a_kinked_model`) under L-BFGS. With
+/// `gradient = fd` the escape does not run and it ends 3.3e-2 from its minimum, named alone;
+/// under the default the escape takes it to 1.1e-6 and nothing is named (measured, macOS).
+#[test]
+fn a_non_iov_stall_the_escape_did_not_clear_is_named_in_a_warning() {
+    let named = |extra: &str| not_stationary(&fit_src(without_iov, stall_iiv_occ1, "lbfgs", extra));
+    let w = named("  gradient = fd\n").expect("the FD fit warns");
+    assert!(w.contains("of 1 subject (40) were accepted"), "{w}");
+    assert_eq!(named(""), None);
+}
+
+/// #3205 from a fit that estimates, at the NLopt leg's final re-solve: one MMA iteration under
+/// `gradient = fd` (L-BFGS inner), where 14's and 17's reported solves stalled unchecked.
+/// Measured: OFV −4816.343308100126 and `(14, 17)` on both Linux aarch64 and macOS, about 10 s.
+/// Of the 18 IOV cells probed (`bfgs`/`lbfgs` inner × SLSQP/L-BFGS/MMA × `maxiter` 1–3), this
+/// is the one where both platforms name the same subjects; SLSQP at `maxiter = 1` names `(17)`
+/// on macOS and no one on Linux.
+#[test]
+fn an_estimating_fit_names_the_stall_at_its_final_re_solve() {
+    let extra = "  inner_kick = true\n  gradient = fd\n  maxiter = 1\n  optimizer = mma\n";
+    let fit = fit_with("lbfgs", extra);
+    let w = not_stationary(&fit).expect("the FD fit warns");
+    assert!(w.contains("of 2 subjects (14, 17) were accepted"), "{w}");
+}
+
+/// #3205 at the trust region's final re-solve: subject 40 of `stall_iiv.csv` (non-IOV, L-BFGS
+/// inner) under `gradient = fd`, one iteration. Measured (macOS): 0.1 s, names `(40)`, and the
+/// same at 2, 3 and 5 iterations.
+#[test]
+fn a_trust_region_fit_names_the_stall_at_its_final_re_solve() {
+    let fd = "  gradient = fd\n  maxiter = 1\n  optimizer = trust_region\n";
+    let w = not_stationary(&fit_src(without_iov, stall_iiv_occ1, "lbfgs", fd)).expect("warns");
+    assert!(w.contains("of 1 subject (40) were accepted"), "{w}");
 }

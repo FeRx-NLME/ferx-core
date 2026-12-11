@@ -8017,6 +8017,11 @@ pub enum WarningCode {
     /// reported fit uses whichever EBE set scores the lowest objective, so the number is
     /// the best of the candidates, not a coin flip.
     EbeStartDependent,
+    /// Subjects' EBEs at the final parameters were certified where the inner search stalled at
+    /// a large gradient that no stall escape checked: a kink the search could not
+    /// cross on a non-smooth individual objective (#3205). Distinct from
+    /// [`WarningCode::EbeStartDependent`]: no second start was compared.
+    EbeNotStationary,
     /// One or more THETA estimates have a large relative standard error — poorly
     /// estimated / imprecise parameters.
     InflatedRse,
@@ -8134,6 +8139,7 @@ impl WarningCode {
             WarningCode::InitNotRepresentable => "init_not_representable",
             WarningCode::StalledAtInit => "stalled_at_init",
             WarningCode::EbeStartDependent => "ebe_start_dependent",
+            WarningCode::EbeNotStationary => "ebe_not_stationary",
             WarningCode::InflatedRse => "inflated_rse",
             WarningCode::HighCorrelation => "high_correlation",
             WarningCode::DataQuality => "data_quality",
@@ -8365,6 +8371,9 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // claim on substrings like "shrinkage" (`eta_shrinkage`, whose category drives
         // a different user action entirely) and "converge".
         (WarningSeverity::Warning, WarningCode::EbeStartDependent)
+    } else if lower.contains("w_ebe_not_stationary") {
+        // #3205: matched on its token, like the arm above, ahead of the prose arms.
+        (WarningSeverity::Warning, WarningCode::EbeNotStationary)
     } else if lower.contains("w_cov_analytic_salvage") {
         // #1514: the covariance step assembled the exact analytic R-matrix for most of the
         // population and finite-differenced the terms of the subjects outside its scope.

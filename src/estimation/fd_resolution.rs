@@ -402,6 +402,7 @@ mod tests {
             hard_reject: false,
             screen_moved: false,
             twin_moved: false,
+            kink_stall: false,
             iov_scan_moved: false,
             ipreds: None,
         };
