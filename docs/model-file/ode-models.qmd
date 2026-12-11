@@ -69,6 +69,8 @@ Expressions can reference:
   `if (rb < CIRC0) (CIRC0 / rb)^0.16 else 1.0`. The right-hand side does not jump, but
   its slope does, and the FOCEI gradient reads that (#2713). A kink written with `abs`
   is not located, so its gradient is inexact: write it with `if`, `min` or `max`.
+  A step that comes near a switch and turns back is searched for a crossing inside it, since
+  its end points lie on one side (#3558).
   Switch location honors the comparison’s equality rule, so a step restarted
   at a crossing uses the outgoing arm even at floating-point equality.
 
