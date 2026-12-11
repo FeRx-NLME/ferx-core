@@ -105,7 +105,8 @@ fn replace_sir_warnings(warnings: &mut Vec<String>, sir_warnings: &[String]) {
 ///   same way (#1806): its draws are re-scored under the inner-loop and ODE settings
 ///   `sir = true` would have used. The SIR-only settings, seed included, have no record
 ///   on such a fit and come from `options`. A fit with neither record uses `options` as
-///   given. Without a SIR record, an unset `sir_seed` falls back to `fit.sir_seed`
+///   given, with an unset `ode_abstol` scaled to the fit's data as `fit()` scales it
+///   (#2960, #3579). Without a SIR record, an unset `sir_seed` falls back to `fit.sir_seed`
 ///   (the seed such a fit was given). `inner_optimizer` and
 ///   `ebe_warm_start` hold for this call's draws only; nothing outlives the call (#426).
 ///   `method` and `interaction` are **not** read from `options`: they come from the
@@ -198,8 +199,18 @@ fn run_sir_scoped(
     //
     // Shared with `run_covariance`: re-parsed and re-read the way the fit read
     // them, `[data_selection]` included, and bound from `fit.data_bindings`.
-    let inputs =
-        crate::estimation::fit_inputs::resolve_fit_inputs(fit, model, population, "run_sir")?;
+    let inputs = crate::estimation::fit_inputs::resolve_fit_inputs(
+        fit, model, population, options, "run_sir",
+    )?;
+    // #3579: a fit with no scoring record integrates at the `ode_abstol` `fit()` would pick.
+    // The options go on to `run_sir_core`, whose own scope is the one the draws run under.
+    inputs.with_fit_abstol(options, |options| run_sir_resolved(fit, &inputs, options))
+}
+
+/// [`run_sir_scoped`] once its inputs are resolved, under the options the step runs at.
+fn run_sir_resolved(
+    fit: &FitResult, inputs: &crate::estimation::fit_inputs::FitInputs<'_>, options: &FitOptions,
+) -> Result<FitResult, crate::diagnostics::EngineError> {
     let model_ref = inputs.model();
     let pop_ref = inputs.population();
     // The plans' keys read these fingerprints; the plans leave with the call.

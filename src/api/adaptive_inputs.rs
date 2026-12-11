@@ -45,7 +45,7 @@ pub struct SuppliedEtas {
     /// The ODE settings of the fit the η came from ([`from_fit`](Self::from_fit)), which a
     /// run at them integrates at (#3565); `None` for a table. Part of the derived equality:
     /// η from a fit and the same rows from a table run differently, so they are not equal.
-    fit_ode: Option<crate::ScoringSettings>,
+    pub(super) fit_ode: Option<Option<crate::ScoringSettings>>,
 }
 
 /// The κ a [`SuppliedEtas`] carries (#3424).
@@ -626,7 +626,7 @@ impl SuppliedEtas {
             fit.eta_names.clone(),
             crate::io::output::eta_effects(fit),
         )?;
-        etas.fit_ode = super::ode_abstol::fit_ode_record(fit).cloned();
+        etas.fit_ode = Some(super::ode_abstol::fit_ode_record(fit).cloned());
         if !fit.kappa_names.is_empty() {
             etas.kappas = Some(if fit.ebe_kappa_occasions.is_empty() {
                 SuppliedKappas::Unlabelled
@@ -656,9 +656,10 @@ impl SuppliedEtas {
     }
 
     /// The recorded scoring settings of the fit these η came from, whose ODE fields a run at
-    /// them integrates at (#3565).
-    pub(crate) fn fit_ode_settings(&self) -> Option<&crate::ScoringSettings> {
-        self.fit_ode.as_ref()
+    /// them integrates at (#3565): `None` for η not from a fit, `Some(None)` for a fit that
+    /// records none (#3579). See `arm_fit_ode_settings`.
+    pub(crate) fn fit_ode_settings(&self) -> Option<Option<&crate::ScoringSettings>> {
+        self.fit_ode.as_ref().map(Option::as_ref)
     }
 
     /// The subject IDs, in the order given.

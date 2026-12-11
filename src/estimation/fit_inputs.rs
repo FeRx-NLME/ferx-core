@@ -52,6 +52,10 @@ pub(crate) struct FitInputs<'a> {
     /// Notes for the step's result: [`STALE_FINGERPRINT_WARNING`], and the
     /// model-file occasion rule note (`file_rule_warning`, #1783).
     warnings: Vec<String>,
+    /// The `ode_abstol` `fit()` would pick for this model and the population it was given
+    /// (`scaled_ode_abstol`, #2960), when the step's options leave it unset: a fit with no
+    /// scoring record (#3579). `None` when they set it, a record's included.
+    ode_abstol: Option<f64>,
 }
 
 impl ModelRef<'_> {
@@ -78,6 +82,21 @@ impl FitInputs<'_> {
                 warnings.push(w.clone());
             }
         }
+    }
+    /// Run the rest of a post-hoc step under `options` with `ode_abstol`
+    /// applied, in a fit scope that carries it to every thread that integrates (#3579).
+    /// `options` unchanged, and no second scope, when there is none to apply.
+    ///
+    /// The step's own scope is entered before its inputs are resolved, so that it covers
+    /// the re-parse and re-read; the scaled value depends on the population they return.
+    pub(crate) fn with_fit_abstol<R: Send>(
+        &self, options: &FitOptions, f: impl FnOnce(&FitOptions) -> Result<R, EngineError> + Send,
+    ) -> Result<R, EngineError> {
+        let Some(ode_abstol) = self.ode_abstol else {
+            return f(options);
+        };
+        let options = FitOptions { ode_abstol, ..options.clone() };
+        crate::pool::with_fit_scope(&options, || f(&options))?
     }
 }
 
@@ -336,14 +355,16 @@ fn check_lent_stats(
 /// `E_THETA_LENGTH` for its θ count), from `crate::entry_refusals`.
 pub(crate) fn resolve_fit_inputs<'a>(
     fit: &FitResult, model: Option<&'a CompiledModel>, population: Option<&'a Population>,
-    entry: &str,
+    options: &FitOptions, entry: &str,
 ) -> Result<FitInputs<'a>, EngineError> {
-    resolve_fit_inputs_unattributed(fit, model, population).map_err(|e| e.in_context(entry))
+    resolve_fit_inputs_unattributed(fit, model, population, options)
+        .map_err(|e| e.in_context(entry))
 }
 
 /// [`resolve_fit_inputs`] before its refusal is attributed to the entry point.
 fn resolve_fit_inputs_unattributed<'a>(
     fit: &FitResult, model: Option<&'a CompiledModel>, population: Option<&'a Population>,
+    options: &FitOptions,
 ) -> Result<FitInputs<'a>, EngineError> {
     // A fingerprint of another scheme cannot be compared: the population is not
     // verified, and the result says so. Recorded settings are still replayed without
@@ -507,7 +528,7 @@ fn resolve_fit_inputs_unattributed<'a>(
         }
     };
 
-    let inputs = FitInputs { model, population, warnings };
+    let inputs = FitInputs { model, population, warnings, ode_abstol: None };
     if inputs.model().n_theta != fit.theta.len() {
         return Err(crate::entry_refusals::theta_length(format!(
             "the model has n_theta = {} but the fit has {} θ. Verify you supplied \
@@ -530,8 +551,13 @@ fn resolve_fit_inputs_unattributed<'a>(
     // one it was given, under the fit's rule. After the check, which is of the given
     // population: on a natural-DV re-read, before any log transform. The notes are
     // dropped; the fit carries them.
-    let FitInputs { model, population, mut warnings } = inputs;
+    let FitInputs { model, population, mut warnings, .. } = inputs;
     let m = model.get();
+    // #3579: the `ode_abstol` `fit()` scales to the population it was given, before the
+    // preparation below (a log transform of DV, a trailing dose dropped). `None` whenever the
+    // options set the key; a scoring record marks its own as set (`with_scoring_record`), so
+    // this applies to a fit with no record only.
+    let ode_abstol = crate::api::ode_abstol::scaled_ode_abstol(m, &population, options);
     let rule = fit.iov_occasion.clone().or(file_rule);
     // A rule taken from the model file is a guess (review r1 #1): a fit made through
     // `fit_from_files` ran under its caller's rule, which need not be the file's, and
@@ -558,7 +584,7 @@ fn resolve_fit_inputs_unattributed<'a>(
     {
         return Err(unrecorded_rule_refusal(fit, rule.as_ref()));
     }
-    Ok(FitInputs { model, population, warnings })
+    Ok(FitInputs { model, population, warnings, ode_abstol })
 }
 
 /// The refusal for a fit that records no occasion rule (a bundle saved before
@@ -671,7 +697,12 @@ pub(crate) fn fitted_marginal_options(fit: &FitResult, options: &FitOptions) -> 
 /// value taken from `rec` (#426). Value-based, as `run_sir` resolves its own settings
 /// (#1758): a field equal to its default reads as "no opinion", so the caller's
 /// non-default value wins and an explicit default cannot override a record. `None`
-/// returns `options` unchanged.
+/// returns `options` unchanged: the inner-loop settings stay the caller's, today's defaults,
+/// not the values the record format fills for a key it lacks (#3579). Every `fit()` records
+/// one; the only record-less fit ferx-r hands core is a newer engine's bundle whose record it
+/// could not read, which ran under today's defaults or later, so the older fills would
+/// re-score it less faithfully.
+/// Its `ode_abstol` is resolved apart, from the data (`FitInputs::with_fit_abstol`).
 ///
 /// The record is destructured without `..`. A field added to [`ScoringSettings`] and
 /// left out of the pattern does not compile (E0027); one added to the pattern without a

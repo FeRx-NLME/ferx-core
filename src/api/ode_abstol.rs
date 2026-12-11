@@ -57,7 +57,7 @@ fn data_scale(model: &CompiledModel, population: &Population) -> Option<f64> {
 
 /// The default `ode_abstol` on the scale of this model's data. `None` when the user set one,
 /// or the model never integrates.
-pub(super) fn scaled_ode_abstol(
+pub(crate) fn scaled_ode_abstol(
     model: &CompiledModel, population: &Population, options: &FitOptions,
 ) -> Option<f64> {
     if model.integrator_spec().is_none() || abstol_is_set(model, options) {
@@ -81,16 +81,29 @@ pub fn pin_ode_abstol(model: &CompiledModel, population: &Population, options: &
 }
 
 /// Arm the ODE solver settings a fit integrated at on this thread, for a run that starts from
-/// that fit (#2960, #3565): its record's six ODE fields through
-/// [`ScoringSettings::ode_options`], armed as `fit()` arms its own options. `None` (a fit that
-/// records none, e.g. an older bundle) arms nothing.
+/// that fit (#2960, #3565), armed as `fit()` arms its own options. `fit` is `None` for a run
+/// that does not start from a fit, which arms nothing, else the fit's record:
+///
+/// - `Some(Some(record))`: its six ODE fields, through [`ScoringSettings::ode_options`].
+/// - `Some(None)`, a fit that records none (#3579): the default options with the `ode_abstol`
+///   `fit()` would pick for `population` (`scaled_ode_abstol`). A model whose file sets
+///   `ode_abstol` keeps its own. This approximates the fit's tolerance: `population` is the one
+///   being run, not the fit's data, so the two agree only when their doses and DV share units.
+///   ferx-r keeps a newer bundle's record (ferx-r#857), so only a `FitResult` built or edited
+///   by hand reaches this case.
 ///
 /// The one place a from-fit path applies the fit's settings;
 /// `tests/from_fit_paths_arm_the_fit_ode_settings.rs` checks that every such path calls it.
 pub(super) fn arm_fit_ode_settings(
-    record: Option<&ScoringSettings>,
+    fit: Option<Option<&ScoringSettings>>, model: &CompiledModel, population: &Population,
 ) -> Option<OdeSolverOverrideGuard> {
-    let options = record?.ode_options(&FitOptions::default());
+    let defaults = FitOptions::default();
+    let options = match fit? {
+        Some(record) => record.ode_options(&defaults),
+        None => {
+            FitOptions { ode_abstol: scaled_ode_abstol(model, population, &defaults)?, ..defaults }
+        }
+    };
     Some(arm_ode_solver_override(options.ode_solver_override()))
 }
 

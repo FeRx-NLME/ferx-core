@@ -56,7 +56,7 @@ mod adaptive_inputs;
 mod adaptive_summary;
 mod fit;
 mod lower_optimum_probe;
-mod ode_abstol;
+pub(crate) mod ode_abstol;
 mod output_columns;
 pub(crate) mod postfit;
 mod predict;

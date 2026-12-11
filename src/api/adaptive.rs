@@ -1008,11 +1008,11 @@ where
     // (#2960, #3565); the two inputs exclude each other. The subject loop is serial; a fan-out
     // takes the armed settings to its workers (`pool::install_on_pool_sized`).
     let fit_ode = match (inputs.uncertainty, inputs.etas) {
-        (Some((fit, _)), _) => super::ode_abstol::fit_ode_record(fit),
+        (Some((fit, _)), _) => Some(super::ode_abstol::fit_ode_record(fit)),
         (None, Some(etas)) => etas.fit_ode_settings(),
         (None, None) => None,
     };
-    let _ode = super::ode_abstol::arm_fit_ode_settings(fit_ode);
+    let _ode = super::ode_abstol::arm_fit_ode_settings(fit_ode, model, population);
 
     // Reject model/data the reactive driver cannot faithfully simulate (SDE) with a
     // typed error — never a silent wrong answer (#391). IOV, time-varying covariates,
