@@ -504,12 +504,20 @@ fn a_post_hoc_step_without_a_record_runs_at_the_fits_scaled_tolerance() {
 }
 
 /// `p`'s fit with no record re-scores as with its record, in `run_covariance` and `run_sir`.
-fn assert_no_record_rescored_as_recorded(p: &PreparedRun, label: &str) {
+///
+/// `prepared` is the `ode_abstol` the prepared population would scale to. The straddle: a run at
+/// that value is not the run with the record, so a scale taken from the prepared population
+/// would not pass.
+fn assert_no_record_rescored_as_recorded(p: &PreparedRun, label: &str, prepared: f64) {
     let fit = run(p);
+    assert_ne!(recorded_abstol(&fit), prepared, "{label}: the two scales agree");
     let d = FitOptions { verbose: false, ..FitOptions::default() };
     let with_record = covariance(p, &fit, &d);
     assert_eq!(covariance(p, &no_record(&fit), &d), with_record, "{label}: run_covariance");
     assert_eq!(sir(p, &no_record(&fit)), sir(p, &fit), "{label}: run_sir");
+    let mut at_prepared = fit.clone();
+    at_prepared.scoring_settings.as_mut().expect("record").ode_abstol = prepared;
+    assert_ne!(covariance(p, &at_prepared, &d), with_record, "{label}: no straddle");
 }
 
 /// The scale is taken from the population as `fit()` was given it, before the step prepares it
@@ -517,7 +525,8 @@ fn assert_no_record_rescored_as_recorded(p: &PreparedRun, label: &str) {
 #[test]
 fn the_scale_is_the_unprepared_populations_under_ltbs() {
     let p = prepared_with(UNIT, "", "log(DV) ~ additive(PROP_ERR)", None);
-    assert_no_record_rescored_as_recorded(&p, "LTBS");
+    // Logged, every |DV| is above the 20·1e-4 mg dose, which then sets the scale.
+    assert_no_record_rescored_as_recorded(&p, "LTBS", 1e-6 * 20.0 * UNIT);
 }
 
 /// As [`the_scale_is_the_unprepared_populations_under_ltbs`], for a dose after the last
@@ -525,17 +534,51 @@ fn the_scale_is_the_unprepared_populations_under_ltbs() {
 #[test]
 fn the_scale_is_the_unprepared_populations_with_a_trailing_dose() {
     let p = prepared_with(UNIT, "", "DV ~ proportional(PROP_ERR)", Some(1e-4));
-    assert_no_record_rescored_as_recorded(&p, "trailing dose");
+    // Without the trailing dose the data are `prepared(UNIT, "")`'s.
+    let without = recorded_abstol(&run(&prepared(UNIT, "")));
+    assert_no_record_rescored_as_recorded(&p, "trailing dose", without);
 }
 
-/// A model file that sets `ode_abstol` keeps it on a fit with no record: nothing is scaled.
+/// A model file that sets `ode_abstol` keeps it on a fit with no record: nothing is scaled. The
+/// straddle: the run at the scaled default is not the run at the file's `1e-11`.
 #[test]
 fn a_model_files_own_tolerance_holds_without_a_record() {
     let p = prepared(UNIT, "  ode_abstol = 1e-11\n");
     let fit = run(&p);
     assert_eq!(recorded_abstol(&fit), 1e-11);
     let d = FitOptions { verbose: false, ..FitOptions::default() };
-    assert_eq!(covariance(&p, &no_record(&fit), &d), covariance(&p, &fit, &d));
+    let with_record = covariance(&p, &fit, &d);
+    assert_eq!(covariance(&p, &no_record(&fit), &d), with_record);
+    let mut at_scaled = fit.clone();
+    at_scaled.scoring_settings.as_mut().expect("record").ode_abstol =
+        recorded_abstol(&run(&prepared(UNIT, "")));
+    assert_ne!(covariance(&p, &at_scaled, &d), with_record, "no straddle");
+}
+
+/// The same for a run from the fit (#3579 plan, T6): at the fit's η, a fit with no record on a
+/// model whose file sets `ode_abstol` integrates at the file's value, so its IPRED is the fit's.
+#[test]
+fn a_model_files_own_tolerance_holds_at_the_fits_etas_without_a_record() {
+    let p = prepared(UNIT, "  ode_abstol = 1e-11\n");
+    let result = run(&p);
+    assert_eq!(recorded_abstol(&result), 1e-11);
+    let model = &p.parsed.model;
+    let params = fitted_params_from_result(&result, model).expect("params");
+    let ipred = |r: &FitResult| -> Vec<u64> {
+        let etas = SuppliedEtas::from_fit(r, model).expect("etas");
+        let opts = SimulateOptions { seed: Some(1), ..Default::default() };
+        let out = simulate_at_etas_diag(model, &p.population, &params, &etas, 1, &opts)
+            .expect("simulates");
+        out.results.iter().map(|row| row.ipred.to_bits()).collect()
+    };
+    let with_record = ipred(&result);
+    let mut legacy = result.clone();
+    legacy.scoring_settings = None;
+    assert_eq!(ipred(&legacy), with_record, "no record: not the file's tolerance");
+    let mut at_scaled = result.clone();
+    at_scaled.scoring_settings.as_mut().expect("record").ode_abstol =
+        recorded_abstol(&run(&prepared(UNIT, "")));
+    assert_ne!(ipred(&at_scaled), with_record, "no straddle");
 }
 
 /// A caller's `ode_abstol` holds on a fit with no record, at an off-default value and at the
