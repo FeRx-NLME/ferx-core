@@ -4182,16 +4182,18 @@ fn check_focei_m3_prediction_dependent_variance(
         return None;
     }
     let stage = options.covariance_stage()?;
+    // The flag that stage runs with, as the stage loop resolves it (#1710).
+    let interaction = crate::types::interaction_for(stage, options.interaction);
     let message = match stage {
         EstimationMethod::FoceI => FOCEI_M3_ESTIMATES,
-        EstimationMethod::FoceGn | EstimationMethod::FoceGnHybrid if options.interaction => {
+        EstimationMethod::FoceGn | EstimationMethod::FoceGnHybrid if interaction => {
             FOCEI_M3_ESTIMATES
         }
         // `saem_ofv` is read only when SAEM is the chain's last stage (no evaluator after it).
         EstimationMethod::Saem
             if options.method_chain().last() == Some(&EstimationMethod::Saem)
                 && options.saem_ofv == crate::types::SaemOfv::Focei
-                && options.interaction =>
+                && interaction =>
         {
             FOCEI_M3_SAEM_OFV
         }
