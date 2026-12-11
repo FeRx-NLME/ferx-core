@@ -521,7 +521,7 @@ Measured in ferx (#2647): $y = \theta + \eta + \varepsilon$, θ = 5, ω² = 1, 1
 
 The uncensored control isolates the censoring: it removes the ω² bias and the OFV deficit. Flooring the censored curvature at zero removes little of the bias, because most of it comes from mixing observed curvature on censored rows with expected curvature on quantified ones. On this small design `laplace` itself underestimates ω²; AGQ with `n_agq = 11` agreed with `n_agq = 21` to within 0.005 OFV and 0.02 % in ω².
 
-Not yet measured: `iiv_on_ruv` with additive error (its censored cross terms mix observed and expected curvature the same way), and `focei` with `n_agq > 1`. SAEM's estimates are not affected, but the OFV it reports is the FOCEI-M3 marginal and carries the same deficit; the warning does not cover SAEM. Under multiple endpoints the warning fires when any endpoint's variance depends on the prediction.
+Not yet measured: `iiv_on_ruv` with additive error (its censored cross terms mix observed and expected curvature the same way), and `focei` with `n_agq > 1`. SAEM's estimates are not affected. Under `saem_ofv = focei` its reported OFV is the FOCEI-M3 marginal and carries the same deficit, and the warning fires with an OFV-only message; the default `saem_ofv` (NONMEM's SAEM objective), `agq` and `imp` are not affected. Under multiple endpoints the warning fires when any endpoint's variance depends on the prediction.
 
 ## Optimizer Options
 

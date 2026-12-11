@@ -413,6 +413,9 @@ fn focei_m3_warns_under_proportional_and_combined_error() {
     // A warning: `ferx check` stays valid and `fit()` still runs.
     assert_eq!(hit.severity, crate::diagnostics::Severity::Warning);
     assert!(hit.message.contains("n_agq > 1"), "{}", hit.message);
+    // The estimates message, not SAEM's OFV-only one.
+    assert!(hit.message.contains("biases omega"), "{}", hit.message);
+    assert!(!hit.message.contains("SAEM"), "{}", hit.message);
 
     model.error_spec = crate::types::ErrorSpec::Single(crate::types::ErrorModel::Combined);
     assert!(warns_focei_m3(&model, &options), "combined error depends on the prediction");
@@ -510,4 +513,45 @@ fn focei_m3_warning_reaches_the_fit_result() {
         "{:?}",
         drop.warnings
     );
+}
+
+fn focei_m3_message(model: &CompiledModel, options: &FitOptions) -> Option<String> {
+    check_model_options(model, options).into_iter().find(|d| d.code == FOCEI_M3).map(|d| d.message)
+}
+
+/// SAEM's estimates do not use the FOCEI `H̃`, but `saem_ofv = focei` reports its marginal
+/// as the OFV, so the warning fires with the OFV-only message, and only then.
+#[test]
+fn focei_m3_warning_covers_saem_ofv_focei_only() {
+    let saem = || {
+        let (model, mut options) = focei_m3_case();
+        options.methods = vec![EstimationMethod::Saem];
+        options.saem_ofv = crate::types::SaemOfv::Focei;
+        (model, options)
+    };
+    let (model, options) = saem();
+    let msg = focei_m3_message(&model, &options).expect("saem_ofv = focei must warn");
+    assert!(msg.contains("SAEM estimates are not affected"), "{msg}");
+    assert!(!msg.contains("biases omega"), "{msg}");
+
+    // The default SAEMOBJ, and the quadrature / IS readouts, do not use H̃.
+    for ofv in [crate::types::SaemOfv::Saem, crate::types::SaemOfv::Agq, crate::types::SaemOfv::Imp]
+    {
+        let (model, mut options) = saem();
+        options.saem_ofv = ofv;
+        assert!(focei_m3_message(&model, &options).is_none(), "saem_ofv = {ofv:?} must not warn");
+    }
+    // Without interaction the FOCE (Sheiner–Beal) objective is reported.
+    let (model, mut options) = saem();
+    options.interaction = false;
+    assert!(focei_m3_message(&model, &options).is_none(), "non-interaction SAEM must not warn");
+    // An evaluator stage after SAEM owns the OFV; `saem_ofv` is not read.
+    let (model, mut options) = saem();
+    options.methods = vec![EstimationMethod::Saem, EstimationMethod::Imp];
+    options.imp_eval_only = true;
+    assert!(focei_m3_message(&model, &options).is_none(), "[saem, imp] eval-only must not warn");
+    // Additive error: no bias to report.
+    let (mut model, options) = saem();
+    model.error_spec = crate::types::ErrorSpec::Single(crate::types::ErrorModel::Additive);
+    assert!(focei_m3_message(&model, &options).is_none(), "additive SAEM must not warn");
 }
