@@ -594,9 +594,10 @@ pub(crate) fn obs_nll_subject_score_iov(
     // either way, so this changes no value.
     let any_theta_free = (0..n_theta).any(|i| lower[i] != upper[i]);
     // The information needs a per-observation `∂f_j/∂θ` (the adjoint's, below) and no second
-    // `∂V/∂θ` channel (a residual magnitude that reads θ) nor an `NnGradPlan` θ. A θ-free
-    // magnitude (`weight = SE`, the MBMA form; #3064) is a per-observation constant that rides
-    // `V`, `dV/df` and `dV/dlog σ` above, so the information stays exact under it.
+    // `∂V/∂θ` channel (a residual magnitude that reads θ) nor an `NnGradPlan` θ. Under a
+    // θ-free magnitude (`weight = SE`, the MBMA form, or one reading `IPRED`; #3064) θ reaches
+    // `V` only through `f`, and the magnitude rides `V`, `dV/df` and `dV/dlog σ` (above and in
+    // the information's σ rows below), so the information stays exact.
     let magnitude_reads_theta = model.has_theta_dependent_ruv_magnitude();
     let fisher_ok = want_fisher && nn_plan.is_none() && !magnitude_reads_theta;
     let mut df_packed: Vec<Vec<f64>> = vec![Vec::new(); if fisher_ok { n } else { 0 }];
@@ -667,7 +668,8 @@ pub(crate) fn obs_nll_subject_score_iov(
     if !(fisher_ok && exact) {
         return (nll_base, grad, None);
     }
-    // `∂V_j/∂(log σ_k)` per free σ coordinate: the same factor the σ score above sums.
+    // `∂V_j/∂(log σ_k)` per free σ coordinate: the same factor the σ score above sums, the
+    // magnitude included (#3064 review r1).
     let mut dv_dlogsigma: Vec<Vec<f64>> = vec![Vec::new(); n];
     for k in 0..n_sigma {
         let i = n_theta + k;
@@ -683,7 +685,7 @@ pub(crate) fn obs_nll_subject_score_iov(
                     k,
                     all_preds_base[j],
                     sigma_values,
-                    None,
+                    ruv_mult.as_ref().map(|m| m[j].as_slice()),
                     frem_vj,
                 ) * obs_var_scale[j]
             })
@@ -1124,10 +1126,10 @@ fn obs_nll_subject_grad_impl(
     // form needs a per-observation `∂f_j/∂x_a`, and the two cases below either
     // never form one (`NnGradPlan` differences in output space) or would need a
     // second `∂V/∂θ` channel this formula does not carry (a residual magnitude
-    // that reads θ). A θ-free magnitude (`weight = SE`, the MBMA form; #3064) is a
-    // per-observation constant riding `V`, `dV/df` and `dV/dlog σ` above, so it
-    // stays in scope. The *gradient* is exact in both — only the information is withheld, and
-    // the caller's gate turns that into a documented fallback rather than a
+    // that reads θ). Under a θ-free magnitude (`weight = SE`, the MBMA form; #3064) θ
+    // reaches `V` only through `f`, and the magnitude rides `V`, `dV/df` and `dV/dlog σ`
+    // above, so it stays in scope. The *gradient* is exact in both — only the information is
+    // withheld, and the caller's gate turns that into a documented fallback rather than a
     // wrong Newton step.
     //
     // FREM covariate rows are in scope (#1421): their prediction is

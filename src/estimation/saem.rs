@@ -1025,7 +1025,7 @@ fn sigma_log_se(
 /// * **`[covariate_nn]`** — its θ derivatives are assembled in output space.
 /// * a **residual magnitude that reads a θ** (#484/#1029) — θ reaches the residual
 ///   variance through a channel the closed form does not carry. A θ-free magnitude
-///   (`weight = SE`, the MBMA form) is a per-observation constant and is in scope (#3064).
+///   (`weight = SE`, the MBMA form) lets θ reach `V` only through `f` and is in scope (#3064).
 ///
 /// **FREM is in scope** (#1421). Its covariate pseudo-observations predict
 /// `θ_cov + η_cov` with variance `σ_cov²`, so their `∂f/∂θ` is an ordinary
@@ -1066,7 +1066,7 @@ fn information_scope_gap(model: &CompiledModel) -> Option<&'static str> {
     if !model.covariate_nns.is_empty() {
         return Some("the model has a `[covariate_nn]` block");
     }
-    // A θ-free magnitude (`weight = SE`, the MBMA form) is a per-observation constant, and the
+    // A θ-free magnitude (`weight = SE`, the MBMA form) lets θ reach `V` only through `f`, and the
     // information stays exact (#3064).
     if model.has_theta_dependent_ruv_magnitude() {
         return Some("the residual error carries a magnitude term that reads a θ");
