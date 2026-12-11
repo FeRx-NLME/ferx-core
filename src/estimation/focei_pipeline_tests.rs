@@ -466,6 +466,71 @@ fn a_cancelled_cold_round_solve_starts_nothing_and_seeds_no_leg() {
     assert_eq!(solve(), (false, 0));
 }
 
+/// #3578: [`one_basin`] reads a barrier between the two ends, not the gap between them. Ends far
+/// apart with nothing above the higher one are one mode (the `lbfgs` case: the cold EBE was the
+/// lower one), and a bump in the middle is a second mode once it clears
+/// [`PLATEAU_OFV_THRESHOLD`] above the higher end: the straddle at 0.9 and 1.1 of it. A
+/// non-finite sample, at an end or inside, is not read as one mode.
+#[test]
+fn one_basin_reads_a_barrier_not_the_gap_between_the_ends() {
+    let tol = PLATEAU_OFV_THRESHOLD;
+    assert!(one_basin(|t| 8.0 * t), "a monotone segment, ends 8 apart");
+    assert!(one_basin(|t| -8.0 * t));
+    let bump = |c: f64| move |t: f64| c * (std::f64::consts::PI * t).sin();
+    assert!(one_basin(bump(0.9 * tol)));
+    assert!(!one_basin(bump(1.1 * tol)));
+    // Above the higher end, not the lower one: the same bump on a slope of 2·tol.
+    assert!(one_basin(move |t| 2.0 * tol * t + bump(0.9 * tol)(t)));
+    assert!(!one_basin(|t| if t == 0.5 { f64::NAN } else { 0.0 }));
+    assert!(!one_basin(|t| if t == 1.0 { f64::NAN } else { 0.0 }));
+}
+
+/// #3578: a cold solve that scores a subject worse only through the FOCE linearisation, at the
+/// held EBE itself, gives the held triple back, so the verified stop is not read as
+/// start-dependent. A kink's one-sided Jacobian is not reachable on a smooth objective, so the
+/// cold `H` stands for it: the held EBE with `H` scaled ×4, worse in the term and equal in the
+/// individual objective. The negatives, one per gate: a cold EBE nudged 0.3 (1.5 prior SDs) off
+/// the mode, which is a descent stopped short, higher in the individual objective too, stays
+/// cold (the #833 readout re-solves it); and a subject whose held EBE is the one off its mode
+/// keeps its better cold EBE.
+#[test]
+fn a_cold_solve_worse_only_in_its_linearisation_gives_the_held_modes_back() {
+    for iov in [false, true] {
+        let (model, pop) = cancel_fixture(iov);
+        let params = &model.default_params;
+        let options = FitOptions::default();
+        let mu_k = compute_mu_k(&model, &params.theta, true);
+        let held = final_inner_solve(&model, &pop, params, &mu_k, None, &options);
+        let score = |s: &FinalInnerSolve| {
+            2.0 * pop_nll_opts(&model, &pop, params, &s.etas, &s.h_mats, &s.kappas, &options)
+        };
+        let best = score(&held);
+        let mut cold = held.clone();
+        cold.h_mats[0] *= 4.0;
+        cold.etas[2][0] += 0.3;
+        let worse = score(&cold);
+        assert!(verified_stop_owes_a_restart(best, worse), "premise: {best} vs {worse}");
+        let mut held_etas = held.etas.clone();
+        held_etas[1][0] += 0.3;
+        let kept = keep_held_modes_cold_found(
+            &model,
+            &pop,
+            params,
+            &mut cold,
+            (&held_etas, &held.h_mats, &held.kappas),
+            &options,
+        );
+        assert_eq!(kept, 1, "iov {iov}");
+        assert_eq!(cold.h_mats[0], held.h_mats[0]);
+        assert_eq!(cold.etas[1], held.etas[1], "iov {iov}: the better cold EBE stays");
+        assert_eq!(cold.etas[2][0], held.etas[2][0] + 0.3, "iov {iov}: a short descent stays");
+        // Without the stalled subject, the stop no longer owes a restart.
+        cold.etas[2] = held.etas[2].clone();
+        let after = score(&cold);
+        assert!(!verified_stop_owes_a_restart(best, after), "iov {iov}: {best} vs {after}");
+    }
+}
+
 /// A cancel flipped by the first subject's finish skips every later subject: their solve
 /// never starts (counted at `find_ebe_cached`, not at the finish). One worker thread makes
 /// "later" deterministic. The same run with the flag present but never flipped is the

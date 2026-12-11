@@ -3519,6 +3519,117 @@ fn cold_modes_solve(
     (!crate::cancel::is_cancelled(&options.cancel)).then_some(cold)
 }
 
+/// Puts back the held modes of each subject the cold solve `cold` found **on** them but scored
+/// worse (#3578), and returns how many. A subject's cold term is compared with its held one, as
+/// [`subjects_cold_lost`] does. Where it is worse by more than [`PLATEAU_OFV_THRESHOLD`] while
+/// the cold EBE is no worse in the individual objective the inner search minimises (by the same
+/// threshold) and the two EBEs are one mode of it ([`one_basin`]), the gap is all in the FOCE
+/// linearisation and the held triple is kept. An EBE on a kink of a clipped prediction takes its
+/// Jacobian, and so its FOCE term, from whichever side of the kink its last digits fall: the
+/// term jumps while the mode does not move. Two cases still read worse, as the consistency check
+/// (#1277) and the readout's re-solve (#833) need: a second mode, a barrier away, and a cold
+/// descent that stopped short of the held mode, higher in the individual objective too (one BFGS
+/// step from η = 0 under `inner_maxiter = 1`).
+///
+/// Measured on the `clipped_decay` fixture under `inner_kick = true` (macOS arm64): at a verified
+/// stop the cold solve scored −4836.111153 against the held −4844.314733, all on one of six
+/// subjects (8.2036). Its cold EBE was 1.2e-3 from the held one in (η, κ), and its individual
+/// objective (−2LL) rose monotonically by 1.6e-4 from the held EBE to it; scored with the held
+/// `H` it was still 6.87 worse, so the jump is the Jacobian's, not only `H`'s. Under `lbfgs` the
+/// cold EBE was the *lower* one in the individual objective, by 1.09e-3, and 8.56 worse in its
+/// term. The same cold solve came back with `inner_kick = false` and at four times
+/// `inner_maxiter`, so the kicks did not cause it. Read as start dependence, it cost two
+/// restarts and a start probe (342 outer iterations, 74 unkicked). Not under AGQ, whose
+/// per-subject term is not [`subject_nll`]'s.
+fn keep_held_modes_cold_found(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    cold: &mut FinalInnerSolve, (etas, h_mats, kappas): EbeTriple<'_>, options: &FitOptions,
+) -> usize {
+    if options.agq_nodes().is_some() || etas.len() != population.subjects.len() {
+        return 0;
+    }
+    let mut kept = 0;
+    for (i, subject) in population.subjects.iter().enumerate() {
+        let (cold_kappa, held_kappa) = (
+            cold.kappas.get(i).map_or(&[][..], Vec::as_slice),
+            kappas.get(i).map_or(&[][..], Vec::as_slice),
+        );
+        let term = |eta: &DVector<f64>, h: &DMatrix<f64>, kappa: &[DVector<f64>]| {
+            2.0 * subject_nll(model, subject, params, eta, h, kappa, options.interaction)
+        };
+        // `>` on a difference: a `NaN` side keeps the cold solve.
+        let cold_lost = term(&cold.etas[i], &cold.h_mats[i], cold_kappa)
+            - term(&etas[i], &h_mats[i], held_kappa)
+            > PLATEAU_OFV_THRESHOLD;
+        let on_segment = |t: f64| {
+            let eta = &etas[i] + (&cold.etas[i] - &etas[i]) * t;
+            let kappa: Vec<DVector<f64>> =
+                held_kappa.iter().zip(cold_kappa).map(|(h, c)| h + (c - h) * t).collect();
+            2.0 * individual_objective(model, subject, params, &eta, &kappa)
+        };
+        // `<=` on a difference: a `NaN` side keeps the cold solve.
+        let no_higher = on_segment(1.0) - on_segment(0.0) <= PLATEAU_OFV_THRESHOLD;
+        if cold_lost && no_higher && one_basin(on_segment) {
+            cold.etas[i] = etas[i].clone();
+            cold.h_mats[i] = h_mats[i].clone();
+            if let Some(k) = cold.kappas.get_mut(i) {
+                *k = held_kappa.to_vec();
+            }
+            kept += 1;
+        }
+    }
+    kept
+}
+
+/// The interior points [`one_basin`] samples.
+const ONE_BASIN_SAMPLES: usize = 7;
+
+/// Whether `f` on `[0, 1]` (an objective along the segment between two EBEs) has no barrier:
+/// no interior sample rises above the higher end by more than [`PLATEAU_OFV_THRESHOLD`], and
+/// every value is finite. Two modes of an objective are separated by a barrier, so a segment
+/// with none joins one mode reached twice.
+fn one_basin(f: impl Fn(f64) -> f64) -> bool {
+    let top = f(0.0).max(f(1.0)); // nan-ok: a NaN end is caught below
+    let n = ONE_BASIN_SAMPLES + 1;
+    [f(0.0), f(1.0)].iter().all(|v| v.is_finite())
+        && (1..n).all(|k| {
+            let v = f(k as f64 / n as f64);
+            v.is_finite() && v - top <= PLATEAU_OFV_THRESHOLD
+        })
+}
+
+/// The individual objective the inner search minimises at `(η, κ)`: the data and prior terms,
+/// with no FOCE linearisation ([`crate::stats::likelihood::individual_nll`], or its IOV form).
+fn individual_objective(
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta: &DVector<f64>,
+    kappas: &[DVector<f64>],
+) -> f64 {
+    use crate::stats::likelihood::{individual_nll, individual_nll_iov};
+    match params.omega_iov.as_ref().filter(|_| model.n_kappa > 0) {
+        Some(iov) => {
+            let ks: Vec<Vec<f64>> = kappas.iter().map(|k| k.as_slice().to_vec()).collect();
+            individual_nll_iov(
+                model,
+                subject,
+                &params.theta,
+                eta.as_slice(),
+                &ks,
+                &params.omega,
+                Some(iov),
+                &params.sigma.values,
+            )
+        }
+        None => individual_nll(
+            model,
+            subject,
+            &params.theta,
+            eta.as_slice(),
+            &params.omega,
+            &params.sigma.values,
+        ),
+    }
+}
+
 /// [`final_inner_solve`], polling `cancel` if given.
 fn inner_solve_polled(
     model: &CompiledModel, population: &Population, params: &ModelParameters, mu_k: &[f64],
@@ -7832,6 +7943,9 @@ fn optimize_nlopt_attempt_probed(
             &budget_left,
             &mut run_leg,
         );
+        // The warm legs certified the stop by their own tolerance test, the condition under
+        // which a cold solve's jump on a kink is read as one ([`keep_held_modes_cold_found`]).
+        let leg_certified = warm.0.is_ok();
         drive_leg_passes(
             warm,
             |v| v.1,
@@ -7851,9 +7965,30 @@ fn optimize_nlopt_attempt_probed(
                 let x_inc: Vec<f64> = best_x.iter().zip(&scale).map(|(v, s)| v * s).collect();
                 let p = unpack_params(&x_inc, init_params);
                 let mu_k = compute_mu_k(model, &p.theta, options.mu_referencing);
-                let Some(cold) = cold_modes_solve(model, population, &p, &mu_k, options) else {
+                let Some(mut cold) = cold_modes_solve(model, population, &p, &mu_k, options) else {
                     return false;
                 };
+                if let Some(inc) = best_solve_cl
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|inc| leg_certified && inc.xs == best_x)
+                {
+                    let kept = keep_held_modes_cold_found(
+                        model,
+                        population,
+                        &p,
+                        &mut cold,
+                        (&inc.etas, &inc.h_mats, &inc.kappas),
+                        options,
+                    );
+                    if verbose && kept > 0 {
+                        eprintln!(
+                            "Cold solve at the verified stop: {kept} subject(s) on the held \
+                             modes, scored worse only through its linearisation; the held modes kept."
+                        );
+                    }
+                }
                 let cold_ofv = 2.0
                     * pop_nll_opts(
                         model,
@@ -8290,7 +8425,9 @@ fn optimize_nlopt_attempt_probed(
             //
             // The cold solve is kept for its own sake: `failure_is_converged_plateau`
             // reads it as the warm-start-artifact probe (#751), and that check is only
-            // worth anything while the number it reads is genuinely cold.
+            // worth anything while the number it reads is genuinely cold. A verified stop's
+            // kept solve holds the held modes only where its cold search found them
+            // (`keep_held_modes_cold_found`, #3578).
             let cold_solve = match cold_kept
                 .take()
                 .filter(|(x, _)| x.iter().map(|v| v.to_bits()).eq(x0.iter().map(|v| v.to_bits())))
