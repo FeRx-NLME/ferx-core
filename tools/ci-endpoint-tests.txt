@@ -55,6 +55,7 @@ record_clock_nonmem_anchor
 reset_clock_nonmem_anchor
 rtte_survfit_reference
 sampler_covariance_non_gaussian
+source_row
 ss_chz_nonmem_anchor
 survival_time_dependent_pk
 tte_convergence
