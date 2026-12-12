@@ -155,9 +155,10 @@ grid, so a `[simulation]` block needs `times`.
 yet (FeRx-NLME/ferx-r#274, planned for 0.6.0). `ferx_simulate()` returns each count
 record's draw in `DV_SIM` and its mean `λ` in `IPRED`. Over replicates, the mean of either
 (or `mean(DV_SIM == k)` for `P(Y = k)`) is averaged over the random effects, so it is
-neither the `PRED` nor the `IPRED` of the sdtab below. For a VPC, `ferx_vpc(fit)` draws
-percentiles of the count through `vpc::vpc()` (FeRx-NLME/ferx-r#868); on a model with more
-than one endpoint, pick it with `cmt =`.
+neither the `PRED` nor the `IPRED` of the sdtab below. For a VPC, since
+FeRx-NLME/ferx-r#868 (after ferx-r 0.4.0) `ferx_vpc()` draws percentiles of the count
+through `vpc::vpc()`. On a fit with more than one continuous, binary or count endpoint,
+pick it with `cmt =`; `?ferx_vpc` lists the other options.
 
 ## Diagnostics (sdtab)
 
