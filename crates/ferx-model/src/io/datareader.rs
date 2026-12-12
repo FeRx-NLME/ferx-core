@@ -279,8 +279,9 @@ const RESET_SEGMENT_GAP: f64 = 1.0;
 /// the reset to the tied record's break. One ULP is too small: measured on
 /// `nonmem_anchor/reset_tie`, the dual walk and the adaptive driver then fired the reset
 /// before a co-timed observation (err up to 4.8). The `$DES` `T` cost against 1 ULP is
-/// ≤ 7e-13 there. A dose listed after a co-timed record that must not see it moves up by
-/// the same gap, for the same reason (#2568, `order_dose_after_record_ties`).
+/// ≤ 7e-13 there. The part of a tie before a dose listed after a co-timed record that
+/// must not see it moves down by the same gap, for the same reason (#2568,
+/// `order_dose_after_record_ties`).
 const RESET_TIE_GAP: f64 = 1e-10;
 
 /// Keep the elements of `v` whose entry in the parallel `keep` is true.
@@ -1800,25 +1801,34 @@ fn order_cmt_toggle_ties(
 
 /// Order a tie in which a dose is listed after a record that reads the state (an
 /// observation or a non-Gaussian record) but would sort before it on the engines'
-/// timeline, which order a tie by kind (`Dose < Obs`), by moving the dose up
-/// [`RESET_TIE_GAP`] (#2568). An `ADDL`-implied dose lands before every co-timed record
-/// (#1909), as its parent row precedes them. Each record listed after a moved dose moves
-/// with it, so it still sees it.
+/// timeline, which order a tie by kind (`Dose < Obs`) (#2568). The tie splits into
+/// groups at each such dose; the last group stays at the tie and each earlier one runs
+/// [`RESET_TIE_GAP`] below the next. The groups move **down**, not up, so no dose
+/// arrives later than its written `TIME` plus its lagtime: a record written at exactly
+/// that arrival still sees it, as in NONMEM (`nonmem_anchor/lagged_tie.ctl`). An
+/// `ADDL`-implied dose lands before every co-timed record (#1909), as its parent row
+/// precedes them.
 ///
-/// A record listed before **every** co-timed dose goes one ULP below the tie instead: an
-/// observation already has (#614), and a non-Gaussian record does here. So a dose moves
-/// only for a record between two doses. Ties carrying a compartment on/off row are
-/// skipped (`order_cmt_toggle_ties` owns them).
+/// A record listed before **every** co-timed dose goes one ULP below the tie's lowest
+/// group: an observation already sits one ULP below the tie (#614), and so does a
+/// pk-only row (#1810) and a reset moved with a trough (#2728); a non-Gaussian record
+/// is placed there here. A reset or pk-only row left at the tie moves to the lowest
+/// group, where the engines' kind order already placed it. So a dose moves only for a
+/// record between two doses. Ties carrying a compartment on/off row are skipped
+/// (`order_cmt_toggle_ties` owns them).
 ///
-/// Returns `(written engine time, new engine time)` per moved level, for the `$PK`
-/// rows of `Subject::reset_period_times`. `doses` stays ascending: within one time it
-/// is in file order (an implied dose at its parent's row), and only the tail moves.
+/// Returns `(tie time, new engine time)` per moved engine time, for the `$PK` rows of
+/// `Subject::reset_period_times`; the tie time itself is among them, so later events
+/// keep their offset. `doses` stays ascending: within one time it is in file order (an
+/// implied dose at its parent's row).
 ///
-/// `Err` holds the time of a tie whose moved dose would reach the next event of the
-/// subject (any record in `others`, observation, non-Gaussian record, dose or known
-/// infusion end): the move would reorder two events written at different times.
+/// `Err` holds the time of a tie whose groups would reach another event of the
+/// subject (observation, non-Gaussian record, pk-only row, reset, dose or known
+/// infusion end) within the groups' span on either side: the move would reorder two
+/// events written at different times.
 fn order_dose_after_record_ties(
-    doses: &mut [DoseEvent], dose_rec: &[usize], skip: &[f64], others: &[f64],
+    doses: &mut [DoseEvent], dose_rec: &[usize], skip: &[f64],
+    (pk_only_times, reset_times): (&mut [f64], &mut [f64]),
     (obs_times, obs_rec): (&mut [f64], &[usize]),
     (records, record_rec): (&mut [crate::types::ObsRecord], &[usize]),
 ) -> Result<Vec<(f64, f64)>, f64> {
@@ -1830,8 +1840,8 @@ fn order_dose_after_record_ties(
     }
     let mut ties: Vec<f64> = doses.iter().map(|d| d.time).collect();
     ties.dedup();
-    // Every event time before any move, for the bound on how far a dose may go.
-    let mut events: Vec<f64> = others.to_vec();
+    // Every event time before any move, for the bounds on how far a group may go.
+    let mut events: Vec<f64> = pk_only_times.iter().chain(reset_times.iter()).copied().collect();
     events.extend(doses.iter().map(|d| d.time));
     events.extend(doses.iter().filter(|d| d.duration > 0.0).map(|d| d.time + d.duration));
     events.extend(obs_times.iter());
@@ -1842,7 +1852,6 @@ fn order_dose_after_record_ties(
         if skip.contains(&t) {
             continue;
         }
-        let next = events.iter().copied().find(|&u| u > t).unwrap_or(f64::INFINITY);
         // (row, item) in file order. An implied dose carries its parent's row, which
         // precedes every record at its time.
         let mut tie: Vec<(usize, Item)> = (0..doses.len())
@@ -1866,28 +1875,60 @@ fn order_dose_after_record_ties(
             }
         }
         tie.sort_by_key(|e| e.0);
-        let (mut level, mut read_here) = (t, false);
-        for (_, item) in tie {
+        // Group of each item: a dose listed after a record that reads the state opens one.
+        let mut group = Vec::with_capacity(tie.len());
+        let (mut g, mut read_here) = (0usize, false);
+        for &(_, item) in &tie {
             if matches!(item, Item::Dose(_)) && read_here {
-                level = (level + RESET_TIE_GAP).max(level.next_up());
-                if level >= next {
-                    return Err(t);
-                }
+                g += 1;
                 read_here = false;
-                moved.push((t, level));
             }
-            match item {
-                Item::Dose(k) => doses[k].time = level,
-                Item::Obs(j) => {
-                    obs_times[j] = level;
-                    read_here = true;
-                }
-                Item::Record(i) => {
-                    set_record_time(&mut records[i], level);
-                    read_here = true;
-                }
+            read_here |= !matches!(item, Item::Dose(_));
+            group.push(g);
+        }
+        if g == 0 {
+            continue;
+        }
+        // levels[g] = t, each earlier group the gap (at least one ULP) below the next.
+        let mut levels = vec![t; g + 1];
+        for i in (0..g).rev() {
+            levels[i] = (levels[i + 1] - RESET_TIE_GAP).min(levels[i + 1].next_down());
+        }
+        let below = levels[0].next_down();
+        // The groups span `t - below`; refuse when another event lies that close on
+        // either side. Events one ULP below `t` are this tie's own (see the doc).
+        let span = t - below;
+        let prev = events.iter().copied().rfind(|&u| u < t.next_down());
+        let next = events.iter().copied().find(|&u| u > t);
+        if prev.is_some_and(|u| u >= below) || next.is_some_and(|u| u <= t + span) {
+            return Err(t);
+        }
+        // What sits one ULP below the tie goes below its lowest group, and a reset or
+        // pk-only row at the tie to that group. First, as a group may land one ULP
+        // below `t` (from `TIME` ≈ 5e5, where the gap is under one ULP).
+        for u in obs_times.iter_mut().chain(pk_only_times.iter_mut()).chain(reset_times.iter_mut())
+        {
+            if *u == t.next_down() {
+                *u = below;
             }
         }
+        for u in pk_only_times.iter_mut().chain(reset_times.iter_mut()) {
+            if *u == t {
+                *u = levels[0];
+            }
+        }
+        for r in records.iter_mut().filter(|r| record_time(r) == t.next_down()) {
+            set_record_time(r, below);
+        }
+        for (&(_, item), &gi) in tie.iter().zip(&group) {
+            match item {
+                Item::Dose(k) => doses[k].time = levels[gi],
+                Item::Obs(j) => obs_times[j] = levels[gi],
+                Item::Record(i) => set_record_time(&mut records[i], levels[gi]),
+            }
+        }
+        moved.push((t, below));
+        moved.extend(levels.iter().map(|&l| (t, l)));
     }
     debug_assert!(doses.windows(2).all(|w| w[0].time <= w[1].time), "doses out of order");
     Ok(moved)
@@ -3729,31 +3770,30 @@ fn parse_subject(
 
     // ── A dose listed after a co-timed record that must not see it (#2568) ──
     // The passes above move a record below a tie; they cannot place one after the first
-    // dose and before the second, and leave non-Gaussian records alone. Here such a dose
-    // moves up instead, and keeps its written `TIME` for `$PK`.
+    // dose and before the second, and leave non-Gaussian records alone. Here the part of
+    // the tie before such a dose moves down instead, and keeps its written `TIME` for
+    // `$PK`.
     let written_before = reset_period_times.clone();
-    let others: Vec<f64> = pk_only_times.iter().chain(&reset_times).copied().collect();
-    let bumped = order_dose_after_record_ties(
+    let written = |e: f64| crate::types::period_written_time(&written_before, e);
+    let moved = order_dose_after_record_ties(
         &mut sorted_doses,
         &sorted_dose_rec,
         &toggle_tie_times,
-        &others,
+        (&mut pk_only_times, &mut reset_times),
         (&mut obs_times, &obs_rec),
         (&mut obs_records, &record_seq),
     )
     .map_err(|t| {
+        let t = written(t);
         format!(
-            "E_TIE_TOO_CLOSE: subject {id}: a dose listed after a co-timed record at engine \
-             time {t} has to run just after that record (by {RESET_TIE_GAP}), and another \
-             event of the subject is closer to {t} than that. Round the two `TIME`s apart \
-             or onto one value."
+            "E_TIE_TOO_CLOSE: subject {id}: at `TIME` {t} a dose is listed after a co-timed \
+             record that must not see it, so ferx runs the records before that dose \
+             {RESET_TIE_GAP} earlier, and another event of the subject was written within \
+             that distance of {t}. Round the two `TIME`s apart or onto one value."
         )
     })?;
-    for (t, level) in bumped {
-        let written = |e: f64| crate::types::period_written_time(&written_before, e);
+    for (t, level) in moved {
         reset_period_times.push((level, written(t)));
-        // Everything after the moved dose keeps the offset it had.
-        reset_period_times.push((level.next_up(), written(level.next_up())));
     }
     reset_period_times.cold_sort_by(&|a, b| a.0.total_cmp(&b.0));
     reset_period_times.dedup();

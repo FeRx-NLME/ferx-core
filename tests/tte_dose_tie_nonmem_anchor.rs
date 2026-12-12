@@ -3,8 +3,8 @@
 //!
 //! The reader's record-order passes covered Gaussian observations only; a non-Gaussian
 //! record at a dose's `TIME` sorted after the dose whatever the file said. A record before
-//! every co-timed dose now moves one ULP below the tie, and a dose between two records
-//! moves up past the first (`order_dose_after_record_ties`).
+//! every co-timed dose now moves one ULP below the tie, and the part of a tie before a
+//! dose listed between two records moves down (`order_dose_after_record_ties`).
 //!
 //! `nonmem_anchor/tte_dose_tie.ctl` (`ADVAN13 TOL=9`, every parameter `FIX`,
 //! `METHOD=1 LAPLACE INTER MAXEVAL=0 POSTHOC`): one-compartment IV bolus, an exact event at
@@ -17,7 +17,7 @@
 //! A likelihood (`F_FLAG=1`) carries other additive constants in NONMEM than in ferx, so
 //! the compared object is the difference of the subjects' objective terms within each
 //! pair, which cancels them. NONMEM: 2.0000000000 and 1.0000000000; ferx 8.9e-16 and
-//! 5.1e-11 off (the second is the 1e-10 move's own cost; macOS arm64). On the merge-base
+//! 1.3e-10 off (the second is the 1e-10 move's own cost; macOS arm64). On the merge-base
 //! `e99c6322` ferx gave 0 for both (every event read post-dose).
 //!
 //! Tier 2: one `fit()` at `maxiter = 0`.

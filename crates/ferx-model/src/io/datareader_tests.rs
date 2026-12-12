@@ -1174,22 +1174,41 @@ fn test_a_tie_with_an_ss_dose_follows_record_order() {
 }
 
 #[test]
-fn test_a_dose_after_a_cotimed_observation_moves_up_and_keeps_its_written_time() {
+fn test_a_dose_after_a_cotimed_observation_runs_the_tie_before_it_earlier() {
     // #2568: dose, obs, dose, obs at 12, then a dose at 24. The first observation sees the
-    // first dose only, so the second dose moves up past it, and the second observation,
-    // listed after it, moves with it.
+    // first dose only, so the first dose and it run the tie gap below 12; the second dose
+    // and the observation after it stay at 12. Down, not up: no dose then arrives later
+    // than its written TIME plus a lagtime (`nonmem_anchor/lagged_tie`).
     let s = tie_subject(
         "1,0,.,1,1,100,1\n1,12,.,1,1,100,1\n1,12,5,0,0,.,1\n1,12,.,1,1,50,1\n1,12,7,0,0,.,1\n\
          1,24,.,1,1,100,1\n",
     );
-    let up = 12.0 + RESET_TIE_GAP;
-    assert_eq!(dose_times(&s), vec![0.0, 12.0, up, 24.0]);
-    assert_eq!(s.obs_times, vec![12.0, up]);
+    let down = 12.0 - RESET_TIE_GAP;
+    assert_eq!(dose_times(&s), vec![0.0, down, 12.0, 24.0]);
+    assert_eq!(s.obs_times, vec![down, 12.0]);
     assert_eq!(s.obs_raw_times, vec![12.0, 12.0], "the written TIME is kept");
-    // `$PK` reads the moved dose at its written TIME, and the dose after it at its own:
-    // the offset the move introduced ends one ULP above it.
-    assert_eq!(s.param_time_at(up), 12.0);
+    // `$PK` reads the moved dose at its written TIME, and the doses at and after the tie
+    // at theirs: the offset the move introduced ends at the tie.
+    assert_eq!(s.param_time_at(down), 12.0);
+    assert_eq!(s.param_time_at(12.0), 12.0);
     assert_eq!(s.param_time_at(24.0), 24.0);
+    // A trough listed before every dose goes one ULP below the moved part, and an EVID=2
+    // row at the tie moves with that part, where the kind order had it.
+    let s = tie_subject(
+        "1,0,.,1,1,100,1\n1,12,3,0,0,.,1\n1,12,.,1,1,100,1\n1,12,.,2,1,.,2\n1,12,5,0,0,.,1\n\
+         1,12,.,1,1,50,1\n",
+    );
+    assert_eq!(dose_times(&s), vec![0.0, down, 12.0]);
+    assert_eq!(s.obs_times, vec![down.next_down(), down]);
+    assert_eq!(s.pk_only_times, vec![down]);
+    assert_eq!(s.param_time_at(down.next_down()), 12.0);
+    // A reset listed first at the tie moves with the part before the second dose, so the
+    // first dose does not run before it.
+    let s = tie_subject(
+        "1,0,.,1,1,100,1\n1,12,.,3,1,.,1\n1,12,.,1,1,100,1\n1,12,5,0,0,.,1\n1,12,.,1,1,50,1\n",
+    );
+    assert_eq!(s.reset_times, vec![down]);
+    assert_eq!(dose_times(&s), vec![0.0, down, 12.0]);
     // An observation between a dose and an EVID=2 row moves nothing: the EVID=2 row does
     // not read the state.
     let s = tie_subject("1,0,.,1,1,100,1\n1,12,.,1,1,100,1\n1,12,5,0,0,.,1\n1,12,.,2,1,.,2\n");
@@ -5645,27 +5664,46 @@ fn a_count_record_before_a_dose_at_a_toggle_tie_stays_before_it() {
 }
 
 /// #2568 outside a toggle tie: a count row before every co-timed dose goes one ULP below
-/// the tie, and a dose listed after one moves up past it.
+/// the tie, and one between two doses runs with the first the tie gap below the second.
 #[test]
 fn a_count_record_follows_file_order_at_a_dose_tie() {
     let s = toggled_count("1,0,.,1,100,1,1\n1,4,1,0,.,3,0\n1,4,.,1,20,1,1\n");
     assert_eq!(count_times(&s), [4.0_f64.next_down()]);
     assert_eq!(s.doses[1].time, 4.0, "no dose moves for a record before every dose");
     let s = toggled_count("1,0,.,1,100,1,1\n1,4,.,1,20,1,1\n1,4,1,0,.,3,0\n1,4,.,1,20,1,1\n");
-    assert_eq!(count_times(&s), [4.0]);
-    assert_eq!(dose_times(&s), [0.0, 4.0, 4.0 + RESET_TIE_GAP]);
+    assert_eq!(count_times(&s), [4.0 - RESET_TIE_GAP]);
+    assert_eq!(dose_times(&s), [0.0, 4.0 - RESET_TIE_GAP, 4.0]);
+    // One before every dose goes one ULP below the part that moves.
+    let s = toggled_count(
+        "1,0,.,1,100,1,1\n1,4,1,0,.,3,0\n1,4,.,1,20,1,1\n1,4,1,0,.,3,0\n1,4,.,1,20,1,1\n",
+    );
+    let down = 4.0 - RESET_TIE_GAP;
+    assert_eq!(count_times(&s), [down.next_down(), down]);
 }
 
-/// The dose a #2568 tie moves up may not reach another event of the subject: an
-/// observation 5e-11 after the tie would then run before the moved dose.
+/// The part of a #2568 tie that moves down may not reach another event of the subject:
+/// an observation 5e-11 before the tie would then run after the moved dose. One 5e-11
+/// after it is refused too, as when the dose moved up.
 #[test]
-fn a_tie_whose_moved_dose_would_pass_the_next_event_is_refused() {
-    let rows = "1,0,.,1,100,1,1\n1,4,.,1,20,1,1\n1,4,5,0,.,1,0\n1,4,.,1,20,1,1\n\
-                1,4.00000000005,6,0,.,1,0\n";
+fn a_tie_whose_moved_part_would_pass_another_event_is_refused() {
+    let tie = "1,4,.,1,20,1,1\n1,4,5,0,.,1,0\n1,4,.,1,20,1,1\n";
+    for (before, after) in
+        [("1,3.99999999995,6,0,.,1,0\n", ""), ("", "1,4.00000000005,6,0,.,1,0\n")]
+    {
+        let rows = format!("1,0,.,1,100,1,1\n{before}{tie}{after}");
+        let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
+        let err = read_nonmem_csv(f.path(), None, None).unwrap_err();
+        assert!(err.starts_with("E_TIE_TOO_CLOSE"), "{err}");
+        assert!(err.contains("at `TIME` 4 a dose is listed"), "{err}");
+        assert!(err.contains("Round the two `TIME`s apart"), "{err}");
+    }
+    // In a period that restarts `TIME`, the message names the `TIME` as written, not the
+    // engine time the restart shifted it to.
+    let rows =
+        format!("1,0,.,1,100,1,1\n1,5,1,0,.,1,0\n1,0,.,3,.,1,1\n{tie}1,4.00000000005,6,0,.,1,0\n");
     let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
     let err = read_nonmem_csv(f.path(), None, None).unwrap_err();
-    assert!(err.starts_with("E_TIE_TOO_CLOSE"), "{err}");
-    assert!(err.contains("Round the two `TIME`s apart"), "{err}");
+    assert!(err.contains("at `TIME` 4 a dose is listed"), "{err}");
     // An event farther away than the move is fine.
     let rows = "1,0,.,1,100,1,1\n1,4,.,1,20,1,1\n1,4,5,0,.,1,0\n1,4,.,1,20,1,1\n\
                 1,4.000001,6,0,.,1,0\n";
@@ -5673,8 +5711,8 @@ fn a_tie_whose_moved_dose_would_pass_the_next_event_is_refused() {
     assert!(read_nonmem_csv(f.path(), None, None).is_ok());
 }
 
-/// A tie the on/off pass orders is left to it by the #2568 pass: moving the second dose
-/// up would put it past the off row listed after it, and the row would no longer stop it.
+/// A tie the on/off pass orders is left to it by the #2568 pass, which would otherwise
+/// move a dose away from the time the on/off pass placed the off row against.
 #[test]
 fn an_interleaved_tie_with_an_off_row_is_left_to_the_toggle_pass() {
     let s = toggled(

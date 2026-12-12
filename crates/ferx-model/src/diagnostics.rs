@@ -187,7 +187,7 @@
 //! | `E_DOSE_CMT_OUT_OF_RANGE` | a dose record (any `AMT`, bolus or infusion) whose `CMT` exceeds the model's compartment count — the `[odes]` states, or the analytical model's compartments (#899) |
 //! | `E_NEGATIVE_CMT` | a negative `CMT` on anything but an `EVID=2` row: NONMEM stops on one on a dose or observation, and ferx refuses one on a reset (#2732) |
 //! | `E_CMT_TOGGLE_TIE` | a compartment on/off row between two doses, or a reset and a dose, at one `TIME`: no engine order can place it (#2732) |
-//! | `E_TIE_TOO_CLOSE` | a dose listed after a co-timed record must run just after it, and another event of the subject lies closer than that (#2568) |
+//! | `E_TIE_TOO_CLOSE` | a dose listed after a co-timed record that must not see it makes the records before it run just ahead of the tie, and another event of the subject lies within that distance (#2568) |
 //! | `E_CMT_TOGGLE_UNSUPPORTED` | a compartment off row (`EVID=2`, `CMT=-N`) on a model that cannot honour it: not an `[odes]` model, an SDE, a declared endpoint, or a compartment fed by a built-in absorption input (#2732) |
 //! | `E_CMT_TOGGLE_OUT_OF_RANGE` | a `CMT=-N` off row past the `[odes]` block's declared states (#2732) |
 //! | `E_CMT_TOGGLE_SS` | an `SS=1` dose while a compartment is off (#2732) |
