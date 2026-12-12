@@ -238,4 +238,30 @@ ID,TIME,DV,EVID,AMT,CMT,SS,II,MDV
         let want = [2.5, 10.5, 26f64.next_down() - 15.5, 2.5, 3.5, 3.5, 3.5];
         assert_eq!(got, want.map(f64::to_bits), "{:?}", &tad[1..]);
     }
+
+    /// A reloaded `.fitrx` bundle of the lag model writes the same `TAD` and `TAFD` on
+    /// every row, Gaussian and discrete, as the live fit: the lag-aware values are stored,
+    /// not recomputed lag-free (2.5 would read 4.0 at 6).
+    #[test]
+    fn a_reloaded_lag_fit_keeps_its_tad() {
+        let f = fit_of(", lagtime=LAGT");
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("lag.fitrx");
+        ferx_core::io::fitrx::save_fit(
+            &f.res,
+            &f.pop,
+            &model(", lagtime=LAGT"),
+            &bundle,
+            Default::default(),
+        )
+        .unwrap();
+        let back = ferx_core::io::fitrx::load_fit(&bundle).unwrap().fit;
+        let reloaded = sdtab(&back, &f.pop);
+        for name in ["TAD", "TAFD"] {
+            let (live, again) = (col(&f.cols, name), col(&reloaded, name));
+            let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(again), bits(live), "{name}: live {live:?}, reloaded {again:?}");
+        }
+        assert_eq!(cell(&reloaded, 1.0, 3.0, 6.0).0, 2.5, "the lag survives on a binary row");
+    }
 }
