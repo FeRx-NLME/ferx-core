@@ -354,6 +354,7 @@ pub fn count_diagnostics(
             rows.push(DiscreteObsDiagnostic {
                 cmt,
                 time: r.raw_time,
+                model_time: r.model_time,
                 dv: k,
                 pred: pop.map_or(f64::NAN, |(l, _)| l),
                 ipred,

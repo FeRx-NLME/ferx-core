@@ -2079,16 +2079,7 @@ fn sdtab_rows(
             .subjects
             .iter()
             .zip(population.subjects.iter())
-            .flat_map(|(_sr, subj)| {
-                subj.obs_times.iter().map(move |&t| {
-                    let first_dose = subj.occasion_first_dose_time(t);
-                    if first_dose.is_finite() {
-                        t - first_dose
-                    } else {
-                        f64::NAN
-                    }
-                })
-            })
+            .flat_map(|(_sr, subj)| subj.obs_times.iter().map(move |&t| subj.sdtab_tafd_at(t)))
             .collect();
         cols.push(("TAFD".to_string(), vals));
     }
@@ -2176,7 +2167,8 @@ fn append_discrete_rows(
     let mixnum_requested = mixnum_requested(result);
     for (name, values) in cols.iter_mut() {
         for (si, sr) in result.subjects.iter().enumerate() {
-            for row in &sr.discrete_rows {
+            let subj = &population.subjects[si];
+            for (k, row) in sr.discrete_rows.iter().enumerate() {
                 values.push(match name.as_str() {
                     // The ID column exists exactly once (`ID` is in `OUTPUT_MANDATORY`,
                     // so `[output]` cannot echo it, and `DERIVED_BUILTIN_NAMES` refuses
@@ -2198,8 +2190,16 @@ fn append_discrete_rows(
                     "MIXNUM" => subject_mixnum(result, population, si, mixnum_requested),
                     // Blank: `SubjectResult::n_obs` counts Gaussian observations only.
                     "N_OBS" => f64::NAN,
-                    // CWRES, CENS, OCC, NPDE, NPD, TAFD, TAD and any [derived] /
-                    // [output] column: undefined for a discrete record → blank cell.
+                    // The Gaussian row's engines at the row's engine time, which carries
+                    // the record-order tie (#2568): a Gaussian sample at the same record
+                    // position reads the same cell (#3586).
+                    "TAFD" => subj.sdtab_tafd_at(row.model_time),
+                    "TAD" => match sr.per_discrete_tad.get(k) {
+                        Some(&tad) => tad,
+                        None => subj.sdtab_tad_at(row.model_time),
+                    },
+                    // CWRES, CENS, OCC, NPDE, NPD and any [derived] / [output] column:
+                    // undefined for a discrete record → blank cell.
                     _ => f64::NAN,
                 });
             }
@@ -4947,6 +4947,7 @@ pub mod tests {
             mixest: None,
             extra_columns: vec![],
             per_obs_tad: vec![],
+            per_discrete_tad: vec![],
             compartment_states: vec![],
             discrete_rows: Vec::new(),
             #[cfg(feature = "survival")]
@@ -5466,6 +5467,7 @@ pub mod tests {
         s0.discrete_rows.push(crate::types::DiscreteObsDiagnostic {
             cmt: 2,
             time: 4.0,
+            model_time: 4.0,
             dv: 1.0,
             pred: 0.5,
             ipred: 0.6,
@@ -5485,6 +5487,123 @@ pub mod tests {
         let cols = sdtab(&result, &population);
         let mixnum = &cols.iter().find(|(n, _)| n == "MIXNUM").expect("MIXNUM").1;
         assert_eq!(mixnum, &vec![2.0, 2.0], "the Gaussian row, then the discrete row");
+    }
+
+    /// #3586 fixture: each subject's Gaussian samples, and one binary record (CMT 3) at
+    /// each sample's engine time. Subject 1: doses at 2, 14 and 26, a record before the
+    /// first dose, the dose at 14 listed first, and a trough listed before the dose at 26
+    /// (one ULP below it, as the reader puts it, #2568). Subject 2: an `SS = 1, II = 12`
+    /// dose at 0. Subject 3: `dose / record / dose` at 10, the second dose moved up
+    /// `RESET_TIE_GAP` by the reader. Subject 4: a reset occasion whose engine clock runs
+    /// 100 ahead of the written one (engine 110 is written 10).
+    fn discrete_tad_fixture() -> (FitResult, Population) {
+        use crate::types::{DiscreteObsDiagnostic, DoseEvent};
+        let dose = |t: f64| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0);
+        let subjects = vec![
+            (
+                vec![dose(2.0), dose(14.0), dose(26.0)],
+                vec![1.0, 6.0, 14.0, 26f64.next_down(), 30.0],
+                vec![],
+                0.0,
+            ),
+            (
+                vec![DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0)],
+                vec![5.0, 17.0, 29.0],
+                vec![],
+                0.0,
+            ),
+            (vec![dose(10.0), dose(10.0 + 1e-10)], vec![10.0], vec![], 0.0),
+            (vec![dose(0.0), dose(104.0)], vec![4.0, 110.0], vec![100.0], 100.0),
+        ];
+        let mut results = Vec::new();
+        let mut pop = Vec::new();
+        for (i, (doses, times, resets, shift)) in subjects.into_iter().enumerate() {
+            let id = (i + 1).to_string();
+            let mut s = sdtab_subject(&id, times.len(), vec![1; times.len()]);
+            let mut sr = sdtab_subject_result(&id, times.len());
+            for &t in &times {
+                // The written TIME: the engine clock less the occasion shift past a reset.
+                let raw = if resets.iter().any(|&r| r <= t) { t - shift } else { t };
+                sr.discrete_rows.push(DiscreteObsDiagnostic {
+                    cmt: 3,
+                    time: raw,
+                    model_time: t,
+                    dv: 1.0,
+                    pred: 0.5,
+                    ipred: 0.5,
+                    iwres: 0.0,
+                });
+            }
+            s.obs_times = times;
+            s.doses = doses;
+            s.reset_times = resets;
+            pop.push(s);
+            results.push(sr);
+        }
+        let population = Population {
+            subjects: pop,
+            covariate_names: vec![],
+            dv_column: "DV".into(),
+            input_columns: vec![],
+            exclusions: None,
+            warnings: vec![],
+        };
+        (minimal_sdtab_result(results), population)
+    }
+
+    /// `(TAD, TAFD)` of the Gaussian rows, then of the discrete rows, in sdtab order.
+    fn tad_tafd_split(result: &FitResult, population: &Population) -> [(Vec<f64>, Vec<f64>); 2] {
+        let cols = sdtab(result, population);
+        let get = |n: &str| cols.iter().find(|(c, _)| c == n).expect(n).1.clone();
+        let (tad, tafd) = (get("TAD"), get("TAFD"));
+        let g: usize = result.subjects.iter().map(|s| s.n_obs).sum();
+        assert_eq!(tad.len(), 2 * g, "one discrete row per Gaussian row");
+        [(tad[..g].to_vec(), tafd[..g].to_vec()), (tad[g..].to_vec(), tafd[g..].to_vec())]
+    }
+
+    /// #3586: a binary / count sdtab row carries the `TAD` and `TAFD` of a Gaussian
+    /// sample at its engine time, bit for bit, from the same fallback engine.
+    ///
+    /// Dies on: the `TAD` or `TAFD` arm of `append_discrete_rows` back to `NaN`;
+    /// `row.time` read for `row.model_time` (subject 4, whose clocks differ by 100);
+    /// `DataTadTie::RecordOrder` swapped for `DoseGroup` (the record at 14 reads 12, not
+    /// 0); the steady-state branch of `data_tad_at` dropped (subject 2 reads 17 and 29).
+    #[test]
+    fn sdtab_discrete_rows_carry_the_gaussian_tad_and_tafd() {
+        let (result, population) = discrete_tad_fixture();
+        let [(g_tad, g_tafd), (d_tad, d_tafd)] = tad_tafd_split(&result, &population);
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&d_tad), bits(&g_tad), "TAD: discrete {d_tad:?}, Gaussian {g_tad:?}");
+        assert_eq!(bits(&d_tafd), bits(&g_tafd), "TAFD: discrete {d_tafd:?}, Gaussian {g_tafd:?}");
+        // The values themselves, so a change to the shared engine cannot pass as agreement.
+        let want_tad =
+            [f64::NAN, 4.0, 0.0, 26f64.next_down() - 14.0, 4.0, 5.0, 5.0, 5.0, 0.0, 4.0, 6.0];
+        assert_eq!(bits(&d_tad), bits(&want_tad), "{d_tad:?}");
+        let want_tafd =
+            [-1.0, 4.0, 12.0, 26f64.next_down() - 2.0, 28.0, 5.0, 17.0, 29.0, 0.0, 4.0, 6.0];
+        assert_eq!(bits(&d_tafd), bits(&want_tafd), "{d_tafd:?}");
+    }
+
+    /// #3586: when `compute_extra_output_columns` ran (a lag, `[derived]` or `[output]`),
+    /// a discrete row's `TAD` is its `per_discrete_tad` entry, as a Gaussian row's is its
+    /// `per_obs_tad` entry. The fixture's values are unlike the fallback's.
+    ///
+    /// Dies on: `per_discrete_tad` ignored (the row reads the fallback); indexed by
+    /// anything but the row's position in `discrete_rows`.
+    #[test]
+    fn sdtab_discrete_tad_reads_per_discrete_tad() {
+        let (mut result, population) = discrete_tad_fixture();
+        let mut want = Vec::new();
+        for (si, sr) in result.subjects.iter_mut().enumerate() {
+            let lagged: Vec<f64> =
+                (0..sr.n_obs).map(|k| 100.0 * (si + 1) as f64 + k as f64).collect();
+            sr.per_obs_tad = lagged.clone();
+            sr.per_discrete_tad = lagged.clone();
+            want.extend(lagged);
+        }
+        let [(g_tad, _), (d_tad, _)] = tad_tafd_split(&result, &population);
+        assert_eq!(d_tad, want);
+        assert_eq!(g_tad, want, "the Gaussian rows read per_obs_tad alike");
     }
 
     /// `[output] MIXNUM` on a mixture fit (#2784) arrives as an extra column holding the
@@ -5537,6 +5656,7 @@ pub mod tests {
         s0.discrete_rows.push(crate::types::DiscreteObsDiagnostic {
             cmt: 2,
             time: 4.0,
+            model_time: 4.0,
             dv: 1.0,
             pred: 0.5,
             ipred: 0.6,
@@ -5731,6 +5851,7 @@ pub mod tests {
         s0.discrete_rows.push(crate::types::DiscreteObsDiagnostic {
             cmt: 3,
             time: 2.0,
+            model_time: 2.0,
             dv: 1.0,
             pred: 0.5,
             ipred: 0.6,
@@ -6092,6 +6213,7 @@ pub mod tests {
         let discrete = |time: f64| crate::types::DiscreteObsDiagnostic {
             cmt: 2,
             time,
+            model_time: time,
             dv: 1.0,
             pred: 0.5,
             ipred: 0.6,
@@ -6125,6 +6247,7 @@ pub mod tests {
         s0.discrete_rows.push(crate::types::DiscreteObsDiagnostic {
             cmt: 2,
             time: 3.0,
+            model_time: 3.0,
             dv: 1.0,
             pred: 0.5,
             ipred: 0.6,
@@ -6183,6 +6306,7 @@ pub mod tests {
             mixest: None,
             extra_columns: Vec::new(),
             per_obs_tad: Vec::new(),
+            per_discrete_tad: Vec::new(),
             compartment_states: Vec::new(),
             discrete_rows: Vec::new(),
             #[cfg(feature = "survival")]

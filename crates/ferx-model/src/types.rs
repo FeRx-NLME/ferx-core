@@ -1946,8 +1946,30 @@ impl Subject {
     /// row's `PRED` comes from (#3422). Never negative.
     pub(crate) fn time_after_dose_at_or_before(&self, j: usize) -> f64 {
         match self.obs_times.get(j) {
-            Some(&obs_t) => self.data_tad_at(obs_t, DataTadTie::RecordOrder),
+            Some(&obs_t) => self.sdtab_tad_at(obs_t),
             None => f64::NAN,
+        }
+    }
+
+    /// The sdtab `TAD` fallback at engine time `t`, the kernel of
+    /// [`Self::time_after_dose_at_or_before`]. A binary or count record reads it at its
+    /// own engine time, which the reader moves at a co-timed dose as it moves a
+    /// Gaussian sample (#2568), so both rows at one record position carry the same
+    /// value (#3586).
+    pub(crate) fn sdtab_tad_at(&self, t: f64) -> f64 {
+        self.data_tad_at(t, DataTadTie::RecordOrder)
+    }
+
+    /// The sdtab `TAFD` at engine time `t`: time after the first dose of the occasion
+    /// holding `t` ([`Self::occasion_first_dose_time`]), `NaN` when that occasion has no
+    /// dose. Negative before the occasion's first dose. The one source of the column for
+    /// Gaussian and discrete rows (#3586).
+    pub(crate) fn sdtab_tafd_at(&self, t: f64) -> f64 {
+        let first_dose = self.occasion_first_dose_time(t);
+        if first_dose.is_finite() {
+            t - first_dose
+        } else {
+            f64::NAN
         }
     }
 
@@ -7133,6 +7155,12 @@ pub struct DiscreteObsDiagnostic {
     pub cmt: usize,
     /// Raw data TIME (joins back to the input CSV).
     pub time: f64,
+    /// The record's engine time: the internal (occasion-shifted) clock, after the
+    /// reader's record-order move at a co-timed dose (#2568). The sdtab `TAD` and
+    /// `TAFD` of the row are read at it (#3586). `NaN` when unknown (a `.fitrx` bundle
+    /// written before #3586), and then both cells are blank.
+    #[serde(default = "nan_time")]
+    pub model_time: f64,
     /// Observed outcome (the 0/1 DV for a binary endpoint).
     pub dv: f64,
     /// Population prediction `P(Y = 1)` at η = 0.
@@ -7142,6 +7170,12 @@ pub struct DiscreteObsDiagnostic {
     /// Standardized (Pearson) residual `(y − p)/√(p(1−p))` at the EBE. NaN at a
     /// degenerate `p ∈ {0,1}`, where it is undefined.
     pub iwres: f64,
+}
+
+/// Serde default of [`DiscreteObsDiagnostic::model_time`]: `NaN`, "unknown". A derived
+/// `0.0` would be a valid-looking time and give a wrong `TAD`.
+fn nan_time() -> f64 {
+    f64::NAN
 }
 
 /// One time-to-event record's post-fit residuals at the subject's EBE (#901), in the
@@ -7265,6 +7299,12 @@ pub struct SubjectResult {
     /// blocks exist. Empty if those conditions are not met; output.rs falls back to
     /// a lagtime=0 approximation in that case (correct for the common case).
     pub per_obs_tad: Vec<f64>,
+    /// The lag-aware `TAD` of each [`Self::discrete_rows`] entry, parallel to it, from the
+    /// same engine as [`Self::per_obs_tad`] at the row's `model_time` (#3586). Empty
+    /// whenever `per_obs_tad` is; output.rs then reads the same fallback as for a
+    /// Gaussian row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_discrete_tad: Vec<f64>,
     /// Full compartment state vector at each observation time. For ODE models this
     /// is the raw solver state `u[i]` in whatever units the ODE defines (typically
     /// amounts for standard PK ODEs). For SDE models (`[diffusion]` block), these are

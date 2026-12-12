@@ -1,0 +1,241 @@
+//! Binary and count sdtab rows carry `TAD` and `TAFD` (#3586).
+//!
+//! A discrete row reads the Gaussian row's engines at its own engine time, which the
+//! reader moves at a co-timed dose as it moves a Gaussian sample (#2568). So each
+//! binary / count row carries, bit for bit, the cell of the Gaussian (CMT 1) row at the
+//! same `(ID, TIME)` and record position.
+//!
+//! Fixture: warfarin one-compartment oral, plus a `[binary_model]` on CMT 3 and a Poisson
+//! `[count_model]` on CMT 4. Subject 1 has doses at 2, 14 and 26 and records at 1 (before
+//! the first dose), 6, 14 (listed after its dose), 26 (listed **before** its dose: the
+//! trough) and 30. Subject 2 has an `SS = 1, II = 12` dose at 0 and records at 5, 17 and
+//! 29. Each time has one record on each of CMT 1, 3 and 4.
+//!
+//! Tier 2: one evaluation-only fit (`maxiter = 0`) per model; not gated.
+
+#[cfg(feature = "survival")]
+mod discrete_tad {
+    use ferx_core::api::read_population_for;
+    use ferx_core::fit;
+    use ferx_core::io::output::sdtab;
+    use ferx_core::parser::model_parser::parse_full_model;
+    use ferx_core::types::FitOptions;
+
+    const DATA: &str = "\
+ID,TIME,DV,EVID,AMT,CMT,SS,II,MDV
+1,1,0.5,0,.,1,0,0,0
+1,1,0,0,.,3,0,0,0
+1,1,2,0,.,4,0,0,0
+1,2,.,1,100,1,0,0,1
+1,6,6.1,0,.,1,0,0,0
+1,6,1,0,.,3,0,0,0
+1,6,3,0,.,4,0,0,0
+1,14,.,1,100,1,0,0,1
+1,14,4.0,0,.,1,0,0,0
+1,14,0,0,.,3,0,0,0
+1,14,1,0,.,4,0,0,0
+1,26,3.0,0,.,1,0,0,0
+1,26,1,0,.,3,0,0,0
+1,26,2,0,.,4,0,0,0
+1,26,.,1,100,1,0,0,1
+1,30,7.5,0,.,1,0,0,0
+1,30,0,0,.,3,0,0,0
+1,30,4,0,.,4,0,0,0
+2,0,.,1,100,1,1,12,1
+2,5,7.0,0,.,1,0,0,0
+2,5,1,0,.,3,0,0,0
+2,5,3,0,.,4,0,0,0
+2,17,6.5,0,.,1,0,0,0
+2,17,0,0,.,3,0,0,0
+2,17,2,0,.,4,0,0,0
+2,29,6.0,0,.,1,0,0,0
+2,29,1,0,.,3,0,0,0
+2,29,5,0,.,4,0,0,0
+";
+
+    /// The model; `lag` is `", lagtime=LAGT"` for the lag variant, else empty.
+    fn model(lag: &str) -> String {
+        format!(
+            "[parameters]
+  theta TVCL(0.2, 0.001, 10.0)
+  theta TVV(10.0, 0.1, 500.0)
+  theta TVKA(1.5, 0.01, 50.0)
+  theta TH0(0.0, -10.0, 10.0)
+  theta LBASE(1.0, -10.0, 10.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V  ~ 0.04
+  omega ETA_KA ~ 0.30
+  sigma PROP_ERR ~ 0.02 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV  * exp(ETA_V)
+  KA = TVKA * exp(ETA_KA)
+  LAGT = 1.5
+
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA{lag})
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+
+[fit_options]
+  method = focei
+
+[binary_model]
+  cmt   = 3
+  logit = TH0
+
+[count_model]
+  cmt        = 4
+  type       = poisson
+  log_lambda = LBASE
+"
+        )
+    }
+
+    struct Fit {
+        cols: Vec<(String, Vec<f64>)>,
+        res: ferx_core::types::FitResult,
+        pop: ferx_core::types::Population,
+    }
+
+    /// The sdtab of an evaluation-only fit of `model(lag)` on [`DATA`], and the fit.
+    fn fit_of(lag: &str) -> Fit {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let data = dir.path().join("data.csv");
+        std::fs::write(&data, DATA).unwrap();
+        let parsed = parse_full_model(&model(lag)).expect("model must parse");
+        let (pop, _) = read_population_for(
+            &parsed.model,
+            &None,
+            data.to_str().unwrap(),
+            None,
+            None,
+            None,
+            &[],
+        )
+        .expect("data must read");
+        let opts =
+            FitOptions { outer_maxiter: 0, run_covariance_step: false, ..parsed.fit_options };
+        let res = fit(&parsed.model, &pop, &parsed.model.default_params, &opts).expect("fit");
+        Fit { cols: sdtab(&res, &pop), res, pop }
+    }
+
+    fn col<'a>(cols: &'a [(String, Vec<f64>)], name: &str) -> &'a [f64] {
+        &cols.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no {name} column")).1
+    }
+
+    /// `(TAD, TAFD)` of the sdtab row with this `(ID, CMT, TIME)`; exactly one exists.
+    fn cell(cols: &[(String, Vec<f64>)], id: f64, cmt: f64, time: f64) -> (f64, f64) {
+        let (ids, cmts, times) = (col(cols, "ID"), col(cols, "CMT"), col(cols, "TIME"));
+        let rows: Vec<usize> = (0..ids.len())
+            .filter(|&i| ids[i] == id && cmts[i] == cmt && times[i] == time)
+            .collect();
+        assert_eq!(rows.len(), 1, "one row at ID {id} CMT {cmt} TIME {time}");
+        (col(cols, "TAD")[rows[0]], col(cols, "TAFD")[rows[0]])
+    }
+
+    const TIMES: [(f64, f64); 8] =
+        [(1., 1.), (1., 6.), (1., 14.), (1., 26.), (1., 30.), (2., 5.), (2., 17.), (2., 29.)];
+
+    /// The engine times of the CMT 1 sample and of the binary record at `(ID, TIME)`.
+    fn engine_times(f: &Fit, id: f64, t: f64) -> (f64, f64) {
+        let si = id as usize - 1;
+        let s = &f.pop.subjects[si];
+        let j = s.obs_raw_times.iter().position(|&u| u == t).expect("a CMT 1 sample");
+        let r = f.res.subjects[si].discrete_rows.iter().find(|r| r.cmt == 3 && r.time == t);
+        (s.obs_times[j], r.expect("a binary record").model_time)
+    }
+
+    /// Each discrete row's `TAD` / `TAFD` against the CMT 1 row at the same `(ID, TIME)`.
+    /// The binary and the count row agree bit for bit. Where the sample shares the record's
+    /// engine time the cells are bit-equal. Elsewhere the sample is the first record at its
+    /// time and #1810 put it one ULP below the co-timed `$PK` rows, the discrete records
+    /// among them, so the cells differ by that ULP and no more. Returns the binary rows'
+    /// `TAD`s in [`TIMES`] order and the `(ID, TIME)`s that compared bit for bit.
+    fn compare_to_gaussian(f: &Fit) -> (Vec<f64>, Vec<(f64, f64)>) {
+        let n_discrete = col(&f.cols, "CMT").iter().filter(|&&c| c == 3.0 || c == 4.0).count();
+        assert_eq!(n_discrete, 16, "premise: 8 binary and 8 count rows");
+        let mut same_clock = Vec::new();
+        let tad = TIMES
+            .iter()
+            .map(|&(id, t)| {
+                let (b_tad, b_tafd) = cell(&f.cols, id, 3.0, t);
+                let (c_tad, c_tafd) = cell(&f.cols, id, 4.0, t);
+                assert_eq!(
+                    (b_tad.to_bits(), b_tafd.to_bits()),
+                    (c_tad.to_bits(), c_tafd.to_bits())
+                );
+                let (g_tad, g_tafd) = cell(&f.cols, id, 1.0, t);
+                let (g_t, d_t) = engine_times(f, id, t);
+                let msg = format!(
+                    "ID {id} TIME {t}: discrete ({b_tad}, {b_tafd}) at {d_t}, \
+                     CMT 1 ({g_tad}, {g_tafd}) at {g_t}"
+                );
+                if g_t == d_t {
+                    same_clock.push((id, t));
+                    assert_eq!(
+                        (b_tad.to_bits(), b_tafd.to_bits()),
+                        (g_tad.to_bits(), g_tafd.to_bits()),
+                        "{msg}"
+                    );
+                } else {
+                    assert_eq!(g_t, d_t.next_down(), "only #1810's move: {msg}");
+                    for (d, g) in [(b_tad, g_tad), (b_tafd, g_tafd)] {
+                        assert_eq!(d.is_nan(), g.is_nan(), "{msg}");
+                        if d.is_finite() {
+                            assert!(g.is_finite() && (d - g).abs() <= 2.0 * (d_t - g_t), "{msg}");
+                        }
+                    }
+                }
+                b_tad
+            })
+            .collect();
+        (tad, same_clock)
+    }
+
+    /// No lag, no `[derived]`/`[output]`: the sdtab fallback engine. The trough at 26
+    /// reads 12 less an ULP (the dose listed after it does not count, #2568), the SS
+    /// subject reads 5 everywhere, and the record before the first dose has `TAD` NaN,
+    /// `TAFD` −1.
+    #[test]
+    fn discrete_rows_carry_the_gaussian_tad_and_tafd() {
+        let f = fit_of("");
+        assert!(f.res.subjects.iter().all(|s| s.per_discrete_tad.is_empty()), "fallback path");
+        // #2568's reader move, which carries the record order: the binary and count
+        // records listed before the dose at 26 run one ULP earlier.
+        let trough: Vec<f64> = f.res.subjects[0]
+            .discrete_rows
+            .iter()
+            .filter(|r| r.time == 26.0)
+            .map(|r| r.model_time)
+            .collect();
+        assert_eq!(trough, vec![26f64.next_down(); 2], "the tie moves both trough records");
+
+        let (tad, same_clock) = compare_to_gaussian(&f);
+        // The dose at 14 is listed first, and the trough at 26 moves sample and records
+        // alike, so those two compare bit for bit.
+        assert_eq!(same_clock, vec![(1.0, 14.0), (1.0, 26.0)]);
+        assert!(tad[0].is_nan(), "before the first dose: TAD NaN, got {}", tad[0]);
+        let got: Vec<u64> = tad[1..].iter().map(|t| t.to_bits()).collect();
+        let want = [4.0, 0.0, 26f64.next_down() - 14.0, 4.0, 5.0, 5.0, 5.0];
+        assert_eq!(got, want.map(f64::to_bits), "{:?}", &tad[1..]);
+        assert_eq!(cell(&f.cols, 1.0, 3.0, 1.0).1, -1.0, "TAFD before the first dose");
+        assert_eq!(cell(&f.cols, 1.0, 4.0, 30.0).1, 28.0, "TAFD after the first dose");
+    }
+
+    /// `lagtime = 1.5`: `compute_extra_output_columns` runs, so the discrete rows read the
+    /// lag-aware `per_discrete_tad`, not the lag-free fallback (which would give 4, not 2.5,
+    /// at 6).
+    #[test]
+    fn discrete_rows_carry_the_lagged_tad() {
+        let f = fit_of(", lagtime=LAGT");
+        assert!(f.res.subjects.iter().all(|s| s.per_discrete_tad.len() == s.discrete_rows.len()));
+        let (tad, same_clock) = compare_to_gaussian(&f);
+        assert_eq!(same_clock, vec![(1.0, 14.0), (1.0, 26.0)]);
+        let got: Vec<u64> = tad[1..].iter().map(|t| t.to_bits()).collect();
+        let want = [2.5, 10.5, 26f64.next_down() - 15.5, 2.5, 3.5, 3.5, 3.5];
+        assert_eq!(got, want.map(f64::to_bits), "{:?}", &tad[1..]);
+    }
+}

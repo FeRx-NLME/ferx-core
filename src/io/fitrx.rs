@@ -990,7 +990,10 @@ struct LevelWire {
 
 /// The discrete-rows entry and the `ebes.csv` column that sizes each subject's block.
 const DISCRETE_ENTRY: &str = "predictions_discrete.csv";
-const DISCRETE_HEADER: [&str; 7] = ["ID", "CMT", "TIME", "DV", "PRED", "IPRED", "IWRES"];
+/// `MODEL_TIME` is the row's engine time (#3586), last so a bundle written before it, whose
+/// header is every column before it, still reads: its rows get a `NaN` engine time.
+const DISCRETE_HEADER: [&str; 8] =
+    ["ID", "CMT", "TIME", "DV", "PRED", "IPRED", "IWRES", "MODEL_TIME"];
 const N_OBS_DISCRETE: &str = "n_obs_discrete";
 
 /// The time-to-event-rows entry and the `ebes.csv` column that sizes each subject's block
@@ -2282,14 +2285,15 @@ fn write_predictions_discrete_csv<W: Write>(w: &mut W, r: &FitResult) -> Result<
         for d in &s.discrete_rows {
             writeln!(
                 w,
-                "{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{}",
                 csv_escape(&s.id),
                 d.cmt,
                 fmt_f64(d.time),
                 fmt_f64(d.dv),
                 fmt_f64(d.pred),
                 fmt_f64(d.ipred),
-                fmt_f64(d.iwres)
+                fmt_f64(d.iwres),
+                fmt_f64(d.model_time)
             )?;
         }
     }
@@ -2866,6 +2870,7 @@ fn parse_subjects(
             mixest,
             extra_columns: vec![],
             per_obs_tad: vec![],
+            per_discrete_tad: vec![],
             compartment_states: vec![],
             // Filled by `attach_discrete_rows` from `predictions_discrete.csv`.
             discrete_rows: Vec::new(),
@@ -3046,12 +3051,18 @@ fn attach_discrete_rows(
 
     let mut lines = csv.lines();
     let header = lines.next().ok_or_else(|| corrupt("empty".into()))?;
-    if header.split(',').ne(DISCRETE_HEADER) {
+    // The full header, or a pre-#3586 one without `MODEL_TIME`.
+    let width = DISCRETE_HEADER.len();
+    let width = if header.split(',').eq(DISCRETE_HEADER) {
+        width
+    } else if header.split(',').eq(DISCRETE_HEADER[..width - 1].iter().copied()) {
+        width - 1
+    } else {
         return Err(corrupt(format!(
             "header {header:?}, expected {:?}",
             DISCRETE_HEADER.join(",")
         )));
-    }
+    };
     let mut rows = lines.filter(|line| !line.trim().is_empty()).enumerate();
     for (s, n) in subjects.iter_mut().zip(counts) {
         for _ in 0..n {
@@ -3062,12 +3073,11 @@ fn attach_discrete_rows(
                 ))
             })?;
             let fields = parse_csv_row(line);
-            if fields.len() != DISCRETE_HEADER.len() {
+            if fields.len() != width {
                 return Err(corrupt(format!(
-                    "row {} has {} fields, expected {}",
+                    "row {} has {} fields, expected {width}",
                     i + 1,
-                    fields.len(),
-                    DISCRETE_HEADER.len()
+                    fields.len()
                 )));
             }
             if fields[0] != s.id {
@@ -3091,6 +3101,7 @@ fn attach_discrete_rows(
                 pred: num(&fields[4])?,
                 ipred: num(&fields[5])?,
                 iwres: num(&fields[6])?,
+                model_time: fields.get(7).map_or(Ok(f64::NAN), |f| num(f))?,
             });
         }
     }
@@ -8062,6 +8073,7 @@ mod tests {
         crate::types::DiscreteObsDiagnostic {
             cmt,
             time,
+            model_time: time,
             dv: 1.0,
             pred: 0.1 + 0.2,
             ipred: 1e-7,
@@ -8105,6 +8117,79 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// #3586: a discrete row's engine time survives the bundle, bit for bit, and the
+    /// reloaded sdtab reads its `TAD` / `TAFD` from it: the trough listed before the dose
+    /// at 26 (engine time one ULP below) reads 12 less that ULP, not 0, and a row past a
+    /// reset (written 10, engine 110) reads 6. A bundle written before the column existed
+    /// still loads, with `NaN` engine times and so blank cells.
+    ///
+    /// Dies on: `MODEL_TIME` not written (the row is a field short); `d.time` written in
+    /// its place (the trough reads 0, the reset row 10); the reader accepting only the
+    /// 8-column header (the old bundle stops loading); the old-header row given any engine
+    /// time but `NaN`.
+    #[test]
+    fn discrete_model_time_round_trips_into_the_sdtab_tad() {
+        use crate::types::{DiscreteObsDiagnostic, DoseEvent};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("discrete.fitrx");
+        let dose = |t: f64| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0);
+        let row = |time: f64, model_time: f64| DiscreteObsDiagnostic {
+            model_time,
+            ..discrete_row(3, time, 0.25)
+        };
+        let mut r = minimal_fit_result();
+        r.subjects[0].discrete_rows = vec![row(10.0, 110.0)];
+        r.subjects[1].discrete_rows = vec![row(26.0, 26f64.next_down())];
+        // `minimal_fit_result` holds three Gaussian rows for S1 and two for S2.
+        let mut p = dummy_population(&["S1", "S2"], 3);
+        let s2 = &mut p.subjects[1];
+        (s2.obs_times.pop(), s2.observations.pop(), s2.obs_cmts.pop(), s2.cens.pop());
+        p.subjects[0].doses = vec![dose(0.0), dose(104.0)];
+        p.subjects[0].reset_times = vec![100.0];
+        p.subjects[1].doses = vec![dose(2.0), dose(14.0), dose(26.0)];
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+
+        // `(TAD, TAFD)` bits of the discrete rows, which follow the five Gaussian rows.
+        let cells = |fit: &FitResult| -> Vec<(u64, u64)> {
+            let cols = crate::io::output::sdtab(fit, &p);
+            let get = |n: &str| cols.iter().find(|(c, _)| c == n).expect(n).1[5..].to_vec();
+            get("TAD").iter().zip(get("TAFD")).map(|(a, b)| (a.to_bits(), b.to_bits())).collect()
+        };
+        let back = load_fit(&path).unwrap().fit;
+        for (l, b) in r.subjects.iter().zip(&back.subjects) {
+            assert_eq!(
+                b.discrete_rows[0].model_time.to_bits(),
+                l.discrete_rows[0].model_time.to_bits()
+            );
+            assert_eq!(b.discrete_rows, l.discrete_rows);
+        }
+        let trough = 26f64.next_down();
+        let want = [(6.0, 6.0), (trough - 14.0, trough - 2.0)];
+        assert_eq!(cells(&back), want.map(|(a, b): (f64, f64)| (a.to_bits(), b.to_bits())));
+
+        // The same bundle as written before #3586: no `MODEL_TIME` column.
+        let old = dir.path().join("old.fitrx");
+        rewrite_bundle(&path, &old, |name, body| {
+            if name != "predictions_discrete.csv" {
+                return Some(body);
+            }
+            let text = String::from_utf8(body).unwrap();
+            let cut: Vec<&str> = text.lines().map(|l| l.rsplit_once(',').unwrap().0).collect();
+            assert!(cut[0].ends_with(",IWRES"), "premise: {}", cut[0]);
+            Some(format!("{}\n", cut.join("\n")).into_bytes())
+        });
+        let old_fit = load_fit(&old).expect("a pre-#3586 bundle loads").fit;
+        for (l, b) in r.subjects.iter().zip(&old_fit.subjects) {
+            assert!(b.discrete_rows[0].model_time.is_nan());
+            let blank =
+                DiscreteObsDiagnostic { model_time: f64::NAN, ..b.discrete_rows[0].clone() };
+            assert_eq!(blank.time, l.discrete_rows[0].time);
+            assert_eq!(blank.iwres, l.discrete_rows[0].iwres);
+        }
+        let nan = f64::NAN.to_bits();
+        assert_eq!(cells(&old_fit), vec![(nan, nan); 2]);
     }
 
     /// #2695 review: the rows outlive a second save, in every build: storing them does not

@@ -680,6 +680,7 @@ pub fn binary_diagnostics(
                 rows.push(DiscreteObsDiagnostic {
                     cmt,
                     time: r.raw_time,
+                    model_time: r.model_time,
                     dv: y,
                     pred,
                     ipred: p,
