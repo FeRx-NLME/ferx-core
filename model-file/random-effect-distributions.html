@@ -1,0 +1,2052 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en"><head>
+
+<meta charset="utf-8">
+<meta name="generator" content="quarto-1.11.9">
+
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+
+
+<title>Random-effect distributions – ferx-core</title>
+<style>
+/* Default styles provided by pandoc.
+** See https://pandoc.org/MANUAL.html#variables-for-html for config info.
+*/
+span.smallcaps{font-variant: small-caps;}
+div.columns{display: flex; gap: 1.5em;}
+div.column{flex: auto;}
+@media screen {
+div.columns{gap: min(4vw, 1.5em);}
+div.column{overflow-x: auto;}
+}
+div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
+ul.task-list{list-style: none;}
+ul.task-list li input[type="checkbox"] {
+  width: 0.8em;
+  margin: 0 0.8em 0.2em -1em; /* quarto-specific, see https://github.com/quarto-dev/quarto-cli/issues/4556 */ 
+  vertical-align: middle;
+}
+</style>
+
+
+<script src="../site_libs/quarto-nav/quarto-nav.js"></script>
+<script src="../site_libs/quarto-nav/headroom.min.js"></script>
+<script src="../site_libs/clipboard/clipboard.min.js"></script>
+<script src="../site_libs/quarto-search/autocomplete.umd.js"></script>
+<script src="../site_libs/quarto-search/fuse.min.js"></script>
+<script src="../site_libs/quarto-search/quarto-search.js"></script>
+<meta name="quarto:offset" content="../">
+<link href="../assets/ferx-favicon.svg" rel="icon" type="image/svg+xml">
+<script src="../site_libs/quarto-html/quarto.js" type="module"></script>
+<script src="../site_libs/quarto-html/tabsets/tabsets.js" type="module"></script>
+<script src="../site_libs/quarto-html/scrollable-regions/scrollable-regions.js" type="module"></script>
+<script src="../site_libs/quarto-html/popper.min.js"></script>
+<script src="../site_libs/quarto-html/tippy.umd.min.js"></script>
+<script src="../site_libs/quarto-html/anchor.min.js"></script>
+<link href="../site_libs/quarto-html/tippy.css" rel="stylesheet">
+<link href="../site_libs/quarto-html/quarto-syntax-highlighting-62b633921dd11b6f4f90199e75d354ed.css" rel="stylesheet" class="quarto-color-scheme" id="quarto-text-highlighting-styles">
+<link href="../site_libs/quarto-html/quarto-syntax-highlighting-dark-8e54f3b44ae85a4e33659ff2791ab8dc.css" rel="stylesheet" class="quarto-color-scheme quarto-color-alternate" id="quarto-text-highlighting-styles">
+<link href="../site_libs/quarto-html/quarto-syntax-highlighting-62b633921dd11b6f4f90199e75d354ed.css" rel="stylesheet" class="quarto-color-scheme-extra" id="quarto-text-highlighting-styles">
+<script src="../site_libs/bootstrap/bootstrap.min.js"></script>
+<link href="../site_libs/bootstrap/bootstrap-icons.css" rel="stylesheet">
+<link href="../site_libs/bootstrap/bootstrap-8dd06c0df6adede8566fa5952baa2329.min.css" rel="stylesheet" append-hash="true" class="quarto-color-scheme" id="quarto-bootstrap" data-mode="light">
+<link href="../site_libs/bootstrap/bootstrap-dark-404192f7871fdd8d2a0761bdc33cf05e.min.css" rel="stylesheet" append-hash="true" class="quarto-color-scheme quarto-color-alternate" id="quarto-bootstrap" data-mode="dark">
+<link href="../site_libs/bootstrap/bootstrap-8dd06c0df6adede8566fa5952baa2329.min.css" rel="stylesheet" append-hash="true" class="quarto-color-scheme-extra" id="quarto-bootstrap" data-mode="light">
+<script id="quarto-search-options" type="application/json">{
+  "location": "navbar",
+  "copy-button": false,
+  "collapse-after": 3,
+  "panel-placement": "end",
+  "type": "overlay",
+  "limit": 50,
+  "keyboard-shortcut": [
+    "f",
+    "/",
+    "s"
+  ],
+  "show-item-context": false,
+  "language": {
+    "search-no-results-text": "No results",
+    "search-matching-documents-text": "matching documents",
+    "search-copy-link-title": "Copy link to search",
+    "search-hide-matches-text": "Hide additional matches",
+    "search-more-match-text": "more match in this document",
+    "search-more-matches-text": "more matches in this document",
+    "search-clear-button-title": "Clear",
+    "search-text-placeholder": "",
+    "search-detached-cancel-button-title": "Cancel",
+    "search-submit-button-title": "Submit",
+    "search-label": "Search"
+  }
+}</script>
+
+
+<link rel="stylesheet" href="../styles.css">
+<meta property="og:title" content="Random-effect distributions – ferx-core">
+<meta property="og:description" content="Open-source nonlinear mixed-effects modeling for population PK/PD and pharmacometrics">
+<meta property="og:site_name" content="ferx-core">
+<meta property="og:locale" content="en_US">
+<meta name="twitter:title" content="Random-effect distributions – ferx-core">
+<meta name="twitter:description" content="Open-source nonlinear mixed-effects modeling for population PK/PD and pharmacometrics">
+<meta name="twitter:card" content="summary">
+<link rel="canonical" href="https://ferx-nlme.org/ferx-core/model-file/random-effect-distributions.html">
+</head>
+
+<body class="nav-sidebar floating nav-fixed quarto-light"><a id="quarto-skip-link" class="visually-hidden-focusable" href="#quarto-document-content">Skip to main content</a><script id="quarto-html-before-body" type="application/javascript">
+    const toggleBodyColorMode = (bsSheetEl) => {
+      const mode = bsSheetEl.getAttribute("data-mode");
+      const bodyEl = window.document.querySelector("body");
+      if (mode === "dark") {
+        bodyEl.classList.add("quarto-dark");
+        bodyEl.classList.remove("quarto-light");
+      } else {
+        bodyEl.classList.add("quarto-light");
+        bodyEl.classList.remove("quarto-dark");
+      }
+    }
+    const toggleBodyColorPrimary = () => {
+      const bsSheetEl = window.document.querySelector("link#quarto-bootstrap:not([rel=disabled-stylesheet])");
+      if (bsSheetEl) {
+        toggleBodyColorMode(bsSheetEl);
+      }
+    }
+    const setColorSchemeToggle = (alternate) => {
+      const toggles = window.document.querySelectorAll('.quarto-color-scheme-toggle');
+      for (let i=0; i < toggles.length; i++) {
+        const toggle = toggles[i];
+        if (toggle) {
+          toggle.setAttribute("aria-checked", alternate ? "true" : "false");
+          if (alternate) {
+            toggle.classList.add("alternate");
+          } else {
+            toggle.classList.remove("alternate");
+          }
+        }
+      }
+    };
+    const toggleColorMode = (alternate) => {
+      // Switch the stylesheets
+      const primaryStylesheets = window.document.querySelectorAll('link.quarto-color-scheme:not(.quarto-color-alternate)');
+      const alternateStylesheets = window.document.querySelectorAll('link.quarto-color-scheme.quarto-color-alternate');
+      manageTransitions('#quarto-margin-sidebar .nav-link', false);
+      if (alternate) {
+        // note: dark is layered on light, we don't disable primary!
+        enableStylesheet(alternateStylesheets);
+        for (const sheetNode of alternateStylesheets) {
+          if (sheetNode.id === "quarto-bootstrap") {
+            toggleBodyColorMode(sheetNode);
+          }
+        }
+      } else {
+        disableStylesheet(alternateStylesheets);
+        enableStylesheet(primaryStylesheets)
+        toggleBodyColorPrimary();
+      }
+      manageTransitions('#quarto-margin-sidebar .nav-link', true);
+      // Switch the toggles
+      setColorSchemeToggle(alternate)
+    }
+    // Hack to workaround the fact that safari doesn't
+    // properly recolor the scrollbar when toggling (#1455).
+    // Not run on load: stylesheets are set before first paint there, and
+    // scrolling would undo the scroll to a URL fragment (#14973).
+    // The one pixel nudge keeps the reader where they were.
+    const refreshSafariScrollbar = () => {
+      if (navigator.userAgent.indexOf('Safari') > 0 && navigator.userAgent.indexOf('Chrome') == -1) {
+        manageTransitions("body", false);
+        const scrollY = window.scrollY;
+        window.scrollTo(0, scrollY > 0 ? scrollY - 1 : 1);
+        setTimeout(() => {
+          window.scrollTo(0, scrollY);
+          manageTransitions("body", true);
+        }, 40);
+      }
+    }
+    const disableStylesheet = (stylesheets) => {
+      for (let i=0; i < stylesheets.length; i++) {
+        const stylesheet = stylesheets[i];
+        stylesheet.rel = 'disabled-stylesheet';
+      }
+    }
+    const enableStylesheet = (stylesheets) => {
+      for (let i=0; i < stylesheets.length; i++) {
+        const stylesheet = stylesheets[i];
+        if(stylesheet.rel !== 'stylesheet') { // for Chrome, which will still FOUC without this check
+          stylesheet.rel = 'stylesheet';
+        }
+      }
+    }
+    const manageTransitions = (selector, allowTransitions) => {
+      const els = window.document.querySelectorAll(selector);
+      for (let i=0; i < els.length; i++) {
+        const el = els[i];
+        if (allowTransitions) {
+          el.classList.remove('notransition');
+        } else {
+          el.classList.add('notransition');
+        }
+      }
+    }
+    const isFileUrl = () => {
+      return window.location.protocol === 'file:';
+    }
+    const hasAlternateSentinel = () => {
+      let styleSentinel = getColorSchemeSentinel();
+      if (styleSentinel !== null) {
+        return styleSentinel === "alternate";
+      } else {
+        return false;
+      }
+    }
+    const setStyleSentinel = (alternate) => {
+      const value = alternate ? "alternate" : "default";
+      if (!isFileUrl()) {
+        window.localStorage.setItem("quarto-color-scheme", value);
+      } else {
+        localAlternateSentinel = value;
+      }
+    }
+    const getColorSchemeSentinel = () => {
+      if (!isFileUrl()) {
+        const storageValue = window.localStorage.getItem("quarto-color-scheme");
+        return storageValue != null ? storageValue : localAlternateSentinel;
+      } else {
+        return localAlternateSentinel;
+      }
+    }
+    const toggleGiscusIfUsed = (isAlternate, darkModeDefault) => {
+      const baseTheme = document.querySelector('#giscus-base-theme')?.value ?? 'light';
+      const alternateTheme = document.querySelector('#giscus-alt-theme')?.value ?? 'dark';
+      let newTheme = '';
+      if(authorPrefersDark) {
+        newTheme = isAlternate ? baseTheme : alternateTheme;
+      } else {
+        newTheme = isAlternate ? alternateTheme : baseTheme;
+      }
+      const changeGiscusTheme = () => {
+        // From: https://github.com/giscus/giscus/issues/336
+        const sendMessage = (message) => {
+          const iframe = document.querySelector('iframe.giscus-frame');
+          if (!iframe) return;
+          iframe.contentWindow.postMessage({ giscus: message }, 'https://giscus.app');
+        }
+        sendMessage({
+          setConfig: {
+            theme: newTheme
+          }
+        });
+      }
+      const isGiscussLoaded = window.document.querySelector('iframe.giscus-frame') !== null;
+      if (isGiscussLoaded) {
+        changeGiscusTheme();
+      }
+    };
+    const authorPrefersDark = false;
+    const darkModeDefault = authorPrefersDark;
+      document.querySelector('link#quarto-text-highlighting-styles.quarto-color-scheme-extra').rel = 'disabled-stylesheet';
+      document.querySelector('link#quarto-bootstrap.quarto-color-scheme-extra').rel = 'disabled-stylesheet';
+    let localAlternateSentinel = darkModeDefault ? 'alternate' : 'default';
+    // Dark / light mode switch
+    window.quartoToggleColorScheme = () => {
+      // Read the current dark / light value
+      let toAlternate = !hasAlternateSentinel();
+      toggleColorMode(toAlternate);
+      refreshSafariScrollbar();
+      setStyleSentinel(toAlternate);
+      toggleGiscusIfUsed(toAlternate, darkModeDefault);
+      window.dispatchEvent(new Event('resize'));
+    };
+    // Switch to dark mode if need be
+    if (hasAlternateSentinel()) {
+      toggleColorMode(true);
+    } else {
+      toggleColorMode(false);
+    }
+  </script>
+
+<div id="quarto-search-results"></div>
+  <header id="quarto-header" class="headroom fixed-top">
+    <nav class="navbar navbar-expand-lg " data-bs-theme="dark" aria-label="Site">
+      <div class="navbar-container container-fluid">
+      <div class="navbar-brand-container mx-auto">
+    <a href="https://ferx-nlme.org/" class="navbar-brand navbar-brand-logo">
+    <img src="../assets/ferx-dsl-brackets.svg" alt="ferx" class="navbar-logo light-content">
+    <img src="../assets/ferx-dsl-brackets.svg" alt="ferx" class="navbar-logo dark-content">
+    </a>
+    <a class="navbar-brand" href="https://ferx-nlme.org/">
+    <span class="navbar-title">ferx-core</span>
+    </a>
+  </div>
+          <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarCollapse" aria-controls="navbarCollapse" aria-expanded="false" aria-label="Toggle navigation" onclick="if (window.quartoToggleHeadroom) { window.quartoToggleHeadroom(); }">
+  <span class="navbar-toggler-icon"></span>
+</button>
+          <div class="collapse navbar-collapse" id="navbarCollapse">
+            <ul class="navbar-nav navbar-nav-scroll me-auto">
+  <li class="nav-item">
+    <a class="nav-link" href="https://ferx-nlme.org/get-started.html"> 
+<span class="menu-text">Get started</span></a>
+  </li>  
+  <li class="nav-item">
+    <a class="nav-link" href="https://ferx-nlme.org/design.html"> 
+<span class="menu-text">Design</span></a>
+  </li>  
+  <li class="nav-item">
+    <a class="nav-link" href="https://ferx-nlme.org/features.html"> 
+<span class="menu-text">Features</span></a>
+  </li>  
+  <li class="nav-item">
+    <a class="nav-link" href="https://ferx-nlme.org/changelog.html"> 
+<span class="menu-text">Changelog</span></a>
+  </li>  
+  <li class="nav-item">
+    <a class="nav-link" href="https://ferx-nlme.org/roadmap.html"> 
+<span class="menu-text">Roadmap</span></a>
+  </li>  
+  <li class="nav-item">
+    <a class="nav-link" href="https://ferx-nlme.org/blog/"> 
+<span class="menu-text">Blog</span></a>
+  </li>  
+</ul>
+            <ul class="navbar-nav navbar-nav-scroll ms-auto">
+  <li class="nav-item">
+    <a class="nav-link" href="https://ferx-nlme.org/ferx-core/"> 
+<span class="menu-text">ferx-core</span></a>
+  </li>  
+  <li class="nav-item">
+    <a class="nav-link" href="https://ferx-nlme.org/ferx-book/"> 
+<span class="menu-text">ferx-r</span></a>
+  </li>  
+  <li class="nav-item">
+    <a class="nav-link" href="https://ferx-nlme.org/reference/"> 
+<span class="menu-text">Reference</span></a>
+  </li>  
+  <li class="nav-item compact">
+    <a class="nav-link" href="https://github.com/FeRx-NLME"> <i class="bi bi-github" role="img" aria-label="GitHub">
+</i> 
+<span class="menu-text"></span></a>
+  </li>  
+</ul>
+          </div> <!-- /navcollapse -->
+            <div class="quarto-navbar-tools">
+  <button type="button" role="switch" aria-checked="false" class="quarto-color-scheme-toggle quarto-navigation-tool  px-1" onclick="window.quartoToggleColorScheme(); return false;" title="Toggle dark mode" aria-label="Toggle dark mode"><i class="bi"></i></button>
+</div>
+            <div id="quarto-search" class="" title="Search"></div>
+      </div> <!-- /container-fluid -->
+    </nav>
+  <nav class="quarto-secondary-nav" aria-label="Toolbar">
+    <div class="container-fluid d-flex">
+      <button type="button" class="quarto-btn-toggle btn" data-bs-toggle="collapse" role="button" data-bs-target=".quarto-sidebar-collapse-item" aria-controls="quarto-sidebar" aria-expanded="false" aria-label="Toggle sidebar navigation" onclick="if (window.quartoToggleHeadroom) { window.quartoToggleHeadroom(); }">
+        <i class="bi bi-layout-text-sidebar-reverse"></i>
+      </button>
+        <nav class="quarto-page-breadcrumbs" aria-label="Breadcrumbs"><ol class="breadcrumb"><li class="breadcrumb-item"><a href="../model-file/index.html">Model File Reference</a></li><li class="breadcrumb-item"><a href="../model-file/random-effect-distributions.html">Random-effect distributions</a></li></ol></nav>
+        <a class="flex-grow-1" data-bs-toggle="collapse" data-bs-target=".quarto-sidebar-collapse-item" onclick="if (window.quartoToggleHeadroom) { window.quartoToggleHeadroom(); }">      
+        </a>
+      <button type="button" class="btn quarto-search-button" aria-label="Search" onclick="window.quartoOpenSearch();">
+        <i class="bi bi-search"></i>
+      </button>
+    </div>
+  </nav>
+</header>
+<!-- content -->
+<div id="quarto-content" class="quarto-container page-columns page-rows-contents page-layout-article page-navbar">
+<!-- sidebar -->
+  <nav id="quarto-sidebar" class="sidebar collapse collapse-horizontal quarto-sidebar-collapse-item sidebar-navigation floating overflow-auto" aria-label="Section">
+    <div class="pt-lg-2 mt-2 text-left sidebar-header">
+      <a href="../index.html" class="sidebar-logo-link">
+      <img src="../assets/ferx-favicon.svg" alt="" class="sidebar-logo light-content py-0 d-lg-inline d-none">
+      <img src="../assets/ferx-favicon.svg" alt="" class="sidebar-logo dark-content py-0 d-lg-inline d-none">
+      </a>
+      </div>
+        <div class="mt-2 flex-shrink-0 align-items-center">
+        <div class="sidebar-search">
+        <div id="quarto-search" class="" title="Search"></div>
+        </div>
+        </div>
+    <div class="sidebar-menu-container"> 
+    <ul class="list-unstyled mt-1">
+        <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../index.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Introduction</span></a>
+  </div>
+</li>
+        <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../maturity.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Feature Maturity</span></a>
+  </div>
+</li>
+        <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../agents.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Using ferx from an Agent</span></a>
+  </div>
+</li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a href="../getting-started.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Getting Started</span></a>
+            <button type="button" class="sidebar-item-toggle text-start collapsed" data-bs-toggle="collapse" data-bs-target="#" aria-expanded="false" aria-label="Toggle section: Getting Started">
+              <i class="bi bi-chevron-right ms-2" aria-hidden="true"></i>
+            </button> 
+      </div>
+      <ul id="" class="collapse list-unstyled sidebar-section depth1 ">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../installation.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Installation</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../quick-start.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Quick Start</span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a href="../model-file/index.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Model File Reference</span></a>
+            <button type="button" class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#" aria-expanded="true" aria-label="Toggle section: Model File Reference">
+              <i class="bi bi-chevron-right ms-2" aria-hidden="true"></i>
+            </button> 
+      </div>
+      <ul id="" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/parameters.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Parameters</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/iov.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Inter-Occasion Variability (IOV)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/individual-parameters.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Individual Parameters</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/covariates.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Covariates</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/covariate-model.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Covariate model</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/eta-shape.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Random-effect shapes</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/random-effect-distributions.html" class="sidebar-item-text sidebar-link active">
+ <span class="menu-text">Random-effect distributions</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/structural-model.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Structural Model</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/lagtime.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Lagtime</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/steady-state.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Steady-State Doses (SS=1)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/error-model.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Error Model</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/residual-correlation.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Within-group residual correlation</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/mbma.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Model-based meta-analysis: start here</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/kpd.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">K-PD Models (No Concentrations)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/bloq.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">LOQ-Censored Observations</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/ode-models.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">ODE Models</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/absorption.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Built-in Absorption Models</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/scaling.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Scaling</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/initial-conditions.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Initial Conditions</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/diffusion.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Stochastic Differential Equations (SDE / Diffusion)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/neural-networks.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Neural Networks</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/covariate-nn.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text"><code>[covariate_nn]</code> — Deep Compartment Models (DCM)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/data.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Data</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/data-selection.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Data Selection</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/derived.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Derived Columns (<code>[derived]</code>)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/output.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Output Columns (<code>[output]</code>)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/fit-options.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Fit Options</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/simulation.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Simulation</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/adaptive-dosing.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Adaptive (Feedback) Dosing</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/event-model.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Time-to-Event Endpoints (<code>[event_model]</code>)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/categorical.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Categorical endpoints — <code>[binary_model]</code></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/count.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Count endpoints — <code>[count_model]</code></span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../model-file/markov-model.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Markov models ([markov_model])</span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a href="../estimation/index.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Estimation Methods</span></a>
+            <button type="button" class="sidebar-item-toggle text-start collapsed" data-bs-toggle="collapse" data-bs-target="#" aria-expanded="false" aria-label="Toggle section: Estimation Methods">
+              <i class="bi bi-chevron-right ms-2" aria-hidden="true"></i>
+            </button> 
+      </div>
+      <ul id="" class="collapse list-unstyled sidebar-section depth1 ">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../estimation/foce.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">FOCE / FOCEI</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../estimation/agq.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">AGQ — Adaptive Gaussian Quadrature</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../estimation/gauss-newton.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Gauss-Newton (BHHH)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../estimation/saem.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">SAEM</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../estimation/sir.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Sampling Importance Resampling (SIR)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../estimation/importance-sampling.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Importance Sampling (IMP)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../estimation/frem.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">FREM (Full Random Effects Model)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../estimation/impmap.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">IMPMAP — Importance Sampling assisted by Mode A Posteriori</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../estimation/bayes.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Bayesian estimation (MCMC)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../estimation/vi.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Variational Inference</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../estimation/parameterization.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Packed Parameter Space</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../estimation/optimizers.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Outer Optimizers</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../estimation/tte.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Time-to-Event (TTE) Models</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../estimation/categorical.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Categorical endpoints (binary / logistic)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../estimation/ctmm.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Continuous-time Markov models (CTMM)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../estimation/dtmm.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Discrete-time Markov models (DTMM)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../estimation/mixture.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Mixture Models</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../estimation/priors.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Parameter Priors (penalized ML / MAP)</span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a href="../tools/index.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Tools</span></a>
+            <button type="button" class="sidebar-item-toggle text-start collapsed" data-bs-toggle="collapse" data-bs-target="#" aria-expanded="false" aria-label="Toggle section: Tools">
+              <i class="bi bi-chevron-right ms-2" aria-hidden="true"></i>
+            </button> 
+      </div>
+      <ul id="" class="collapse list-unstyled sidebar-section depth1 ">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../tools/bootstrap.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Bootstrap</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../tools/gam-screening.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">GAM covariate screening</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../tools/search.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Search configuration</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../tools/covsearch.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Covariate search</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../tools/modelsearch.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Structural model search</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../tools/ruvsearch.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Residual-error search</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../tools/iivsearch.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Variability-structure search</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../tools/iovsearch.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Inter-occasion variability search</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../tools/amd.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Automatic model development</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../tools/global-search.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Global model search</span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../data-format.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Data Format</span></a>
+  </div>
+</li>
+        <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../cli.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">CLI Reference</span></a>
+  </div>
+</li>
+        <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../output.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Output Files</span></a>
+  </div>
+</li>
+        <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../warnings.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Warnings</span></a>
+  </div>
+</li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a href="../file-formats/index.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">File Formats</span></a>
+            <button type="button" class="sidebar-item-toggle text-start collapsed" data-bs-toggle="collapse" data-bs-target="#" aria-expanded="false" aria-label="Toggle section: File Formats">
+              <i class="bi bi-chevron-right ms-2" aria-hidden="true"></i>
+            </button> 
+      </div>
+      <ul id="" class="collapse list-unstyled sidebar-section depth1 ">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../file-formats/fitrx.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">The <code>.fitrx</code> Fit Bundle</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../file-formats/check-report.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Check Report (<code>ferx check --json</code>)</span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a href="../examples/index.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Examples</span></a>
+            <button type="button" class="sidebar-item-toggle text-start collapsed" data-bs-toggle="collapse" data-bs-target="#" aria-expanded="false" aria-label="Toggle section: Examples">
+              <i class="bi bi-chevron-right ms-2" aria-hidden="true"></i>
+            </button> 
+      </div>
+      <ul id="" class="collapse list-unstyled sidebar-section depth1 ">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../examples/one-cpt-oral.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">One-Compartment Oral (Warfarin)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../examples/two-cpt-iv.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Two-Compartment IV Bolus</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../examples/covariates.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Covariate Model</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../examples/ode-model.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">ODE Model (Michaelis-Menten)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../examples/bloq.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">BLOQ (M3 method)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../examples/iov.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Inter-Occasion Variability (IOV)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../examples/iov-saem.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">IOV with SAEM</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../examples/multiple-dosing.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Multiple Dosing (ADDL Column)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../examples/steady-state.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Steady-State Dosing (SS Column)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../examples/scaling.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Unit Scaling (<code>[scaling]</code>)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../examples/derived-output.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Derived Columns and Output</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../examples/data-selection.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Data Selection (IGNORE / ACCEPT)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../examples/ode-lagtime.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">ODE Model with Absorption Lag Time</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../examples/transit-absorption.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Transit Absorption (Two-Compartment)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../examples/sde.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Stochastic Differential Equations (SDE)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../examples/frem.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">FREM (Covariate Analysis)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../examples/multistart.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Multi-Start: Michaelis-Menten Elimination</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../examples/concentration-qtc.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Concentration-QTc: a Compartment-Free Model</span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a href="../api/index.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Rust API</span></a>
+            <button type="button" class="sidebar-item-toggle text-start collapsed" data-bs-toggle="collapse" data-bs-target="#" aria-expanded="false" aria-label="Toggle section: Rust API">
+              <i class="bi bi-chevron-right ms-2" aria-hidden="true"></i>
+            </button> 
+      </div>
+      <ul id="" class="collapse list-unstyled sidebar-section depth1 ">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../api/types.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Core Types</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../api/fitting.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Fitting Functions</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../api/simulation.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Simulation</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../api/parsing.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Parsing</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../api/model-editing.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Model editing</span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../faq.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">FAQ</span></a>
+  </div>
+</li>
+        <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../license.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">License</span></a>
+  </div>
+</li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a href="../development/index.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Development</span></a>
+            <button type="button" class="sidebar-item-toggle text-start collapsed" data-bs-toggle="collapse" data-bs-target="#" aria-expanded="false" aria-label="Toggle section: Development">
+              <i class="bi bi-chevron-right ms-2" aria-hidden="true"></i>
+            </button> 
+      </div>
+      <ul id="" class="collapse list-unstyled sidebar-section depth1 ">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../development/contributing.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Contributing to FeRx development</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../development/sdlc.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Development Lifecycle (SDLC)</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../development/docs-lint.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Docs linter</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../development/golden-fits.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Golden fit set</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../development/peak-memory.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Peak-memory probe</span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+    </ul>
+    </div>
+</nav>
+<div id="quarto-sidebar-glass" class="quarto-sidebar-collapse-item" data-bs-toggle="collapse" data-bs-target=".quarto-sidebar-collapse-item"></div>
+<!-- margin-sidebar -->
+    <div id="quarto-margin-sidebar" class="sidebar margin-sidebar">
+        <nav id="TOC" role="doc-toc" aria-labelledby="toc-title" class="toc-active">
+    <h2 id="toc-title">On this page</h2>
+   
+  <ul>
+  <li><a href="#what-to-write-in-individual_parameters" id="toc-what-to-write-in-individual_parameters" class="nav-link active" data-scroll-target="#what-to-write-in-individual_parameters">What to write in <code>[individual_parameters]</code></a></li>
+  <li><a href="#distributions" id="toc-distributions" class="nav-link" data-scroll-target="#distributions">Distributions</a>
+  <ul>
+  <li><a href="#on-ℝ" id="toc-on-ℝ" class="nav-link" data-scroll-target="#on-ℝ">On ℝ</a></li>
+  <li><a href="#on-0" id="toc-on-0" class="nav-link" data-scroll-target="#on-0">On (0, ∞)</a></li>
+  <li><a href="#on-0-1" id="toc-on-0-1" class="nav-link" data-scroll-target="#on-0-1">On (0, 1)</a></li>
+  <li><a href="#truncation-and-the-rest-of-pumass-list" id="toc-truncation-and-the-rest-of-pumass-list" class="nav-link" data-scroll-target="#truncation-and-the-rest-of-pumass-list">Truncation and the rest of Pumas’s list</a></li>
+  <li><a href="#blocks-and-copulas" id="toc-blocks-and-copulas" class="nav-link" data-scroll-target="#blocks-and-copulas">Blocks and copulas</a></li>
+  <li><a href="#iov-kappas" id="toc-iov-kappas" class="nav-link" data-scroll-target="#iov-kappas">IOV kappas</a></li>
+  <li><a href="#frem-and-mixtures" id="toc-frem-and-mixtures" class="nav-link" data-scroll-target="#frem-and-mixtures">FREM and mixtures</a></li>
+  <li><a href="#multimodal-effects" id="toc-multimodal-effects" class="nav-link" data-scroll-target="#multimodal-effects">Multimodal effects</a></li>
+  </ul></li>
+  <li><a href="#transforms" id="toc-transforms" class="nav-link" data-scroll-target="#transforms">Transforms</a></li>
+  <li><a href="#how-it-is-estimated" id="toc-how-it-is-estimated" class="nav-link" data-scroll-target="#how-it-is-estimated">How it is estimated</a></li>
+  <li><a href="#reporting" id="toc-reporting" class="nav-link" data-scroll-target="#reporting">Reporting</a></li>
+  <li><a href="#limits" id="toc-limits" class="nav-link" data-scroll-target="#limits">Limits</a></li>
+  <li><a href="#validation" id="toc-validation" class="nav-link" data-scroll-target="#validation">Validation</a></li>
+  </ul>
+<div class="toc-actions"><ul><li><a href="https://github.com/FeRx-NLME/ferx-core/edit/main/model-file/random-effect-distributions.qmd" class="toc-action"><i class="bi bi-github"></i>Edit this page</a></li><li><a href="https://github.com/FeRx-NLME/ferx-core/issues/new" class="toc-action"><i class="bi empty"></i>Report an issue</a></li></ul></div></nav>
+    </div>
+<!-- main -->
+<main class="content" id="quarto-document-content" tabindex="-1">
+
+
+<header id="title-block-header" class="quarto-title-block default"><nav class="quarto-page-breadcrumbs quarto-title-breadcrumbs d-none d-lg-block" aria-label="Breadcrumbs"><ol class="breadcrumb"><li class="breadcrumb-item"><a href="../model-file/index.html">Model File Reference</a></li><li class="breadcrumb-item"><a href="../model-file/random-effect-distributions.html">Random-effect distributions</a></li></ol></nav>
+<div class="quarto-title">
+<h1 class="title">Random-effect distributions</h1>
+</div>
+
+
+
+<div class="quarto-title-meta">
+
+    
+  
+    
+  </div>
+  
+
+
+</header>
+
+
+<blockquote class="blockquote">
+<p><strong>Maturity: experimental</strong> — see <a href="../maturity.html">Feature Maturity</a> for what this means.</p>
+</blockquote>
+<p>By default every ETA is Gaussian, <code>η ~ N(0, Ω)</code>. A <code>density</code> clause on its <code>omega</code> line gives it another distribution instead (<a href="https://github.com/FeRx-NLME/ferx-core/issues/1716">#1716</a>):</p>
+<pre><code>[parameters]
+  theta TVCL(4.0, 0.1, 100.0)
+  theta TVV(30.0, 1.0, 500.0)
+  theta TVF(0.6, 0.01, 0.99)
+  theta NU(10.0, 2.5, 100.0)
+  omega ETA_CL ~ 0.09 density gamma
+  omega ETA_F  ~ 0.02 density beta(TVF)
+  omega ETA_V  ~ 0.06 density t(NU)
+
+[individual_parameters]
+  CL = TVCL * ETA_CL      # Gamma-distributed clearance, mean TVCL
+  F  = ETA_F              # Beta-distributed bioavailability, mean TVF
+  V  = TVV * exp(ETA_V)   # heavy-tailed log volume</code></pre>
+<p>As in Pumas’s <code>@random</code> block, the ETA <em>is</em> the distributed quantity: under <code>density gamma</code>, <code>ETA_CL</code> is a positive random variable with mean 1, so <code>CL = TVCL * ETA_CL</code> has mean <code>TVCL</code> exactly. There is none of the mean bias of <code>TVCL * exp(η)</code> or of a logit-normal fraction.</p>
+<section id="what-to-write-in-individual_parameters" class="level3">
+<h3 class="anchored" data-anchor-id="what-to-write-in-individual_parameters">What to write in <code>[individual_parameters]</code></h3>
+<p>The read depends on where the kind lives, because the ETA already is the effect on its support:</p>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 33%">
+<col style="width: 33%">
+<col style="width: 33%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Kind’s support</th>
+<th>Proportional (log scale)</th>
+<th>Additive</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>ℝ (no <code>density</code>, or <code>t</code>, <code>logistic</code>, …)</td>
+<td><code>CL = TVCL * exp(ETA_CL)</code></td>
+<td><code>CL = TVCL + ETA_CL</code></td>
+</tr>
+<tr class="even">
+<td>(0, ∞) (<code>gamma</code>, <code>lognormal</code>, …)</td>
+<td><code>CL = TVCL * ETA_CL</code></td>
+<td>not meaningful: it shifts TVCL by the kind’s mean or median of 1</td>
+</tr>
+<tr class="odd">
+<td>(0, 1) (<code>beta</code>, <code>logitnormal</code>)</td>
+<td><code>F = ETA_F</code></td>
+<td>—</td>
+</tr>
+</tbody>
+</table>
+<p>An additive Gaussian ETA needs no clause. A positive or (0, 1) ETA read inside <code>exp</code>, <code>log</code>, <code>inv_logit</code> or <code>logit</code> is refused, with the line to write: under <code>density gamma</code>, <code>TVCL * exp(ETA_CL)</code> would fit <code>TVCL·exp(Gamma)</code>, which is rarely what was meant when a <code>density</code> was added to an existing line. A positive ETA added to a term (<code>TVCL + ETA_CL</code>) is valid but almost never meant, so it is the warning <code>W_DENSITY_ADDITIVE</code>.</p>
+</section>
+<section id="distributions" class="level2">
+<h2 class="anchored" data-anchor-id="distributions">Distributions</h2>
+<p>Every distribution Pumas’s <code>@random</code> block takes for a scalar or vector random effect is available. The name after <code>density</code> is Pumas’s, lower-cased; the aliases in parentheses also work. The value on the <code>omega</code> line is ω.</p>
+<p><code>(sd)</code> squares the number written into ω, and reads the same on either side of the clause: <code>omega ETA_CL ~ 0.3 (sd) density gamma</code> and <code>omega ETA_CL ~ 0.3 density gamma (sd)</code> both declare ω = 0.09. For a kind whose ω is a variance, <code>(sd)</code> is the effect’s SD; for <code>t</code> and <code>cauchy</code>, whose ω is the scale², it is the scale. <code>levy</code> takes its scale as ω itself, so <code>(sd)</code> is refused there.</p>
+<section id="on-ℝ" class="level3">
+<h3 class="anchored" data-anchor-id="on-ℝ">On ℝ</h3>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 33%">
+<col style="width: 33%">
+<col style="width: 33%">
+</colgroup>
+<thead>
+<tr class="header">
+<th><code>density</code></th>
+<th>parameterisation</th>
+<th>shape θ</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>t(ν)</code> (<code>studentt</code>)</td>
+<td>scale² ω; a <code>block_omega</code> is multivariate t</td>
+<td>ν &gt; 0</td>
+</tr>
+<tr class="even">
+<td><code>logistic</code></td>
+<td>mean 0, variance ω</td>
+<td>—</td>
+</tr>
+<tr class="odd">
+<td><code>laplace</code></td>
+<td>mean 0, variance ω</td>
+<td>—</td>
+</tr>
+<tr class="even">
+<td><code>cauchy</code></td>
+<td>scale² ω</td>
+<td>—</td>
+</tr>
+<tr class="odd">
+<td><code>gumbel</code></td>
+<td>mean 0, variance ω</td>
+<td>—</td>
+</tr>
+<tr class="even">
+<td><code>nig(ζ, ρ)</code> (<code>normalinversegaussian</code>)</td>
+<td>mean 0, variance ω; ζ tail, ρ skew</td>
+<td>ζ &gt; 0, −1 &lt; ρ &lt; 1</td>
+</tr>
+<tr class="odd">
+<td><code>pgeneralizedgaussian(p)</code> (<code>pgg</code>)</td>
+<td>mean 0, variance ω</td>
+<td>p &gt; 0</td>
+</tr>
+<tr class="even">
+<td><code>gev(ξ)</code> (<code>generalizedextremevalue</code>)</td>
+<td>mean 0, variance ω</td>
+<td>ξ &lt; ½</td>
+</tr>
+<tr class="odd">
+<td><code>arcsine</code>, <code>uniform</code></td>
+<td>mean 0, variance ω, on a symmetric interval</td>
+<td>—</td>
+</tr>
+<tr class="even">
+<td><code>biweight</code>, <code>triweight</code>, <code>epanechnikov</code>, <code>cosine</code>, <code>semicircle</code>, <code>symtriangular</code></td>
+<td>mean 0, variance ω, on a symmetric interval</td>
+<td>—</td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="on-0" class="level3">
+<h3 class="anchored" data-anchor-id="on-0">On (0, ∞)</h3>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 33%">
+<col style="width: 33%">
+<col style="width: 33%">
+</colgroup>
+<thead>
+<tr class="header">
+<th><code>density</code></th>
+<th>parameterisation</th>
+<th>shape θ</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>gamma</code>, <code>chisq</code></td>
+<td>mean 1, variance ω (a scaled χ² is a gamma)</td>
+<td>—</td>
+</tr>
+<tr class="even">
+<td><code>invgamma</code> (<code>inversegamma</code>)</td>
+<td>mean 1, variance ω</td>
+<td>—</td>
+</tr>
+<tr class="odd">
+<td><code>lognormal</code></td>
+<td>median 1, <code>ln η ~ N(0, ω)</code>: exactly the classic <code>TV·exp(η)</code></td>
+<td>—</td>
+</tr>
+<tr class="even">
+<td><code>lognormal_mean</code></td>
+<td>mean 1, variance ω (<code>ln η ~ N(−s²/2, s²)</code>, <code>s² = ln(1 + ω)</code>)</td>
+<td>—</td>
+</tr>
+<tr class="odd">
+<td><code>chi</code></td>
+<td>mean 1, variance ω (a scaled χ, i.e.&nbsp;Nakagami)</td>
+<td>—</td>
+</tr>
+<tr class="even">
+<td><code>weibull</code>, <code>frechet</code></td>
+<td>mean 1, variance ω (shape solved from ω)</td>
+<td>—</td>
+</tr>
+<tr class="odd">
+<td><code>inversegaussian</code></td>
+<td>mean 1, variance ω</td>
+<td>—</td>
+</tr>
+<tr class="even">
+<td><code>betaprime</code></td>
+<td>mean 1, variance ω</td>
+<td>—</td>
+</tr>
+<tr class="odd">
+<td><code>noncentralchisq(k)</code></td>
+<td>mean 1, variance ω</td>
+<td>k &gt; 0</td>
+</tr>
+<tr class="even">
+<td><code>pareto</code>, <code>gpd</code> (<code>generalizedpareto</code>)</td>
+<td>mean 1, variance ω</td>
+<td>—</td>
+</tr>
+<tr class="odd">
+<td><code>levy</code></td>
+<td>scale ω (no mean)</td>
+<td>—</td>
+</tr>
+<tr class="even">
+<td><code>exponential</code>, <code>rayleigh</code>, <code>kolmogorov</code></td>
+<td>fixed shape (mean 1; Kolmogorov unscaled)</td>
+<td>—</td>
+</tr>
+<tr class="odd">
+<td><code>erlang(k)</code></td>
+<td>mean 1, variance 1/k</td>
+<td>k &gt; 0</td>
+</tr>
+<tr class="even">
+<td><code>loguniform(a, b)</code></td>
+<td>on (a, b)</td>
+<td>0 &lt; a &lt; b</td>
+</tr>
+</tbody>
+</table>
+<p><code>exponential</code>, <code>rayleigh</code>, <code>erlang</code>, <code>kolmogorov</code> and <code>loguniform</code> have no free spread, so their omega is unused and must be declared <code>FIX</code>.</p>
+</section>
+<section id="on-0-1" class="level3">
+<h3 class="anchored" data-anchor-id="on-0-1">On (0, 1)</h3>
+<table class="caption-top table">
+<thead>
+<tr class="header">
+<th><code>density</code></th>
+<th>parameterisation</th>
+<th>shape θ</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>beta(μ)</code></td>
+<td>mean μ, variance ω (needs ω &lt; μ(1 − μ))</td>
+<td>μ in [0, 1]</td>
+</tr>
+<tr class="even">
+<td><code>logitnormal(μ)</code></td>
+<td><code>logit η ~ N(logit μ, ω)</code></td>
+<td>μ in [0, 1]</td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="truncation-and-the-rest-of-pumass-list" class="level3">
+<h3 class="anchored" data-anchor-id="truncation-and-the-rest-of-pumass-list">Truncation and the rest of Pumas’s list</h3>
+<p><code>density truncated(KIND, LO, HI)</code> restricts any univariate kind to <code>(LO, HI)</code>, renormalised: <code>truncated(gamma, 0.2, 5)</code>, <code>truncated(t(NU), -1, inf)</code>. A bound is a number, <code>inf</code> / <code>-inf</code>, or a <code>FIX</code>ed θ. The random effect is read through a bounded map, so the latent stays unconstrained. Pumas’s <code>Constrained</code> is the same thing, and its <code>product_distribution</code> is one <code>omega</code> line per ETA. <code>normalcanon</code> and <code>normal</code> are the default Gaussian.</p>
+<p>Wishart, InverseWishart, LKJ and LKJCholesky are distributions of a matrix. A ferx ETA is a scalar, or a vector under <code>block_omega</code>, so they are not random- effect distributions here; they are priors on Ω.</p>
+<p>A shape θ is named inside the parentheses, or declared automatically by empty ones: <code>density t()</code> declares <code>NU_ETA_V</code>, <code>density beta()</code> declares <code>MU_ETA_F</code>. An estimated θ used as a density shape or truncation bound belongs to a single density argument. Use a separate θ for another density argument or for a model expression. A fixed θ can be shared.</p>
+</section>
+<section id="blocks-and-copulas" class="level3">
+<h3 class="anchored" data-anchor-id="blocks-and-copulas">Blocks and copulas</h3>
+<p>Three distributions take a <code>block_omega</code>:</p>
+<ul>
+<li><code>density t(ν)</code> is a multivariate t with one ν and scale matrix Ω.</li>
+<li><code>density lognormal</code> is Pumas’s <code>MvLogNormal</code> with <code>ln η ~ N(0, Ω)</code>, the classic correlated <code>TV·exp(η)</code> block; <code>density lognormal_mean</code> gives each effect mean 1, with Ω their covariance.</li>
+<li><code>density copula(ETA = KIND, …)</code> gives each ETA its own univariate margin, joined by a Gaussian copula. Ω’s diagonal holds each margin’s ω, and its off-diagonal holds the correlations of the margins’ normal scores:</li>
+</ul>
+<pre><code>  block_omega (ETA_CL, ETA_F) = [0.09, 0.01, 0.02] density copula(ETA_CL = gamma, ETA_F = beta(TVF))</code></pre>
+<p>A copula of <code>normal</code> margins is the multivariate normal. Every other kind is univariate, and a block of it is refused.</p>
+</section>
+<section id="iov-kappas" class="level3">
+<h3 class="anchored" data-anchor-id="iov-kappas">IOV kappas</h3>
+<p>A <code>kappa</code> line takes the same clause: <code>kappa K_CL ~ 0.04 density t(NU)</code>. One distribution is shared by every occasion’s κ, and the occasions stay independent. A <code>block_kappa</code> takes the block forms above. A density on a κ that spans two nested levels is refused with <code>E_DENSITY_UNSUPPORTED</code>. Within a nested level, simulation draws each group’s κ once and shares it across that group’s cells.</p>
+</section>
+<section id="frem-and-mixtures" class="level3">
+<h3 class="anchored" data-anchor-id="frem-and-mixtures">FREM and mixtures</h3>
+<p>FREM joins each covariate ETA to the parameter ETAs. When a parameter ETA carries a univariate density, the joined block becomes a copula. The covariate ETAs keep <code>normal</code> margins, so the covariate model is unchanged.</p>
+<p>A <code>[mixture]</code> class that overrides a density ETA’s omega gives that class its own ω. The class’s density M-step moves it, as it does the shared ω. Under SAEM, a class’s subjects leave the shared step of that ETA’s group only; every other density group still steps on them.</p>
+</section>
+<section id="multimodal-effects" class="level3">
+<h3 class="anchored" data-anchor-id="multimodal-effects">Multimodal effects</h3>
+<p>Every kind here is unimodal: the transforms are monotone maps of a Gaussian η, and the kinds are single-peaked (<code>arcsine</code> is U-shaped, but it is a bounded effect, not two subpopulations). For a bimodal clearance, use a <a href="../estimation/mixture.html"><code>[mixture]</code></a>: it gives each class its own typical value and ω, an estimated mixing probability, and each subject’s class probability, as NONMEM’s <code>$MIXTURE</code> does. It composes with a density, so each class can have a Gamma-shaped spread around its own typical value:</p>
+<pre><code>[parameters]
+  theta TVCL1(2.0, 0.1, 100.0)
+  theta TVCL2(8.0, 0.1, 100.0)
+  theta MIXL(0.4, -5.0, 5.0)
+  omega ETA_CL ~ 0.09 density gamma
+
+[individual_parameters]
+  CL = if (MIXNUM == 1) TVCL1 * ETA_CL else TVCL2 * ETA_CL
+
+[mixture]
+  nsub = 2
+  logit(1) = MIXL
+  omega(2) ETA_CL ~ 0.04</code></pre>
+</section>
+</section>
+<section id="transforms" class="level2">
+<h2 class="anchored" data-anchor-id="transforms">Transforms</h2>
+<p>The other way to get a non-Gaussian random effect keeps η ~ N(0, ω) and has the model read a transform <code>h(η)</code>. That is declared in the <a href="../model-file/eta-shape.html"><code>[eta_shape]</code> block</a>, not on the <code>omega</code> line:</p>
+<pre><code>[eta_shape]
+  ETA_CL ~ boxcox(LAMBDA)</code></pre>
+<p><code>[eta_shape]</code> is the one declarative home for a transform. An omega-line <code>transform KIND(…)</code> and <code>density boxcox(λ)</code> are refused with the <code>[eta_shape]</code> line to write instead. On its latent scale a Box-Cox density <em>is</em> the Box-Cox transform, so <code>density boxcox</code> would only have been a second spelling of the same model.</p>
+</section>
+<section id="how-it-is-estimated" class="level2">
+<h2 class="anchored" data-anchor-id="how-it-is-estimated">How it is estimated</h2>
+<p>The estimators work on an unconstrained <strong>latent</strong> <code>z</code> for each density ETA, and the model reads the random effect <code>m(z)</code>. The map is the identity on ℝ, <code>exp</code> on (0, ∞) and <code>inv_logit</code> on (0, 1). The parser applies it to every read of the ETA in <code>[individual_parameters]</code>. The prior is the exact latent density <code>p_z(z) = p_η(m(z))·|m′(z)|</code>. So a constrained effect never leaves its support, and the Laplace and FOCE machinery runs where the posterior is smooth.</p>
+<p>Pumas maps a constrained random effect the same way. See <a href="#reporting">Reporting</a> for which scale each output reports.</p>
+<p>The prior’s value, gradient and Hessian are exact, from dual numbers over one implementation, and the likelihood kernel’s compiled plans record that same implementation, so the FOCEI and Laplace adjoint gradients are exact too, including <code>∂/∂ω</code> and <code>∂/∂ν</code> / <code>∂/∂μ</code>. No density kind falls back to finite differences: a special function (the Bessel <code>K₁</code> of the NIG, the normal quantile of a copula, the incomplete gamma and beta of a truncation’s mass) is one recorded primitive, and a shape solved from ω (Weibull, Fréchet, chi) is the root refined by Newton steps, whose derivatives are those of the exact root. The per-kind check against reconverged finite differences of the objective is in <code>every_smooth_density_kind_matches_reconverged_fd_through_the_plans</code>.</p>
+<ul>
+<li><strong>FOCEI / Laplace / AGQ</strong>: the conditional objective, with the density’s curvature in <code>H̃</code>. Methods that read the curvature at the mode require a fixed <code>pgg</code> shape of at least 2, or a lower bound of at least 2 if it is estimated.</li>
+<li><strong>FOCE</strong> (no interaction): the Sheiner–Beal marginal integrates η as a Gaussian, so a density model takes the conditional form FOCE uses beside a non-Gaussian endpoint (variance at the EBE, no interaction term; on a correlated residual, the dense form without it). On a Gaussian model it is unchanged.</li>
+<li><strong>IMP / IMPMAP</strong>: importance weights use the exact prior; the Gaussian defensive proposal stays a proposal.</li>
+<li><strong>SAEM / MCEM</strong>: a density group’s ω and shape θ have no sufficient statistic, so they move by Fisher scoring on their exact score, one step per SAEM iteration (NONMEM’s rule for such parameters) and to convergence per MCEM iteration. Gaussian ETAs keep their closed form.</li>
+<li><strong>Bayes</strong>: the η and θ moves score the exact prior (so the shape θs are sampled against it). A density group’s Ω block has no conjugate update, so it moves by a Metropolis step on its log-Cholesky factor, under the marginal the Ω prior puts on that block (an inverse gamma for one ETA under the default). <code>bayes_omega_prior</code> in <code>[fit_options]</code> picks the Ω prior: <code>inversewishart</code> (the default, conjugate for Gaussian blocks), <code>wishart</code>, or <code>lkj(η)</code> (an LKJ(η) prior on the correlations, with an inverse-gamma prior on each variance). Under the last two, every block moves by the Metropolis step.</li>
+<li><strong>VI</strong>: the KL term is sampled with the exact prior, and after each iteration a density group’s ω and shape θ maximise the prior half of the ELBO over the variational draws (the MCEM objective).</li>
+<li><strong>Simulation and NPDE/NPD</strong> draw each kind from its own distribution.</li>
+</ul>
+<p>A density ETA is not mu-referenced, with one exception: <code>density lognormal</code> (median 1, untruncated) <em>is</em> the Gaussian <code>TV·exp(η)</code>, so it is compiled as that Gaussian ETA, mu-referencing and every closed form included, and reports <code>lognormal</code> as its distribution.</p>
+</section>
+<section id="reporting" class="level2">
+<h2 class="anchored" data-anchor-id="reporting">Reporting</h2>
+<p><strong>Typical values.</strong> Every θ row that is an individual parameter’s typical value says which summary of the parameter it is:</p>
+<pre><code>  TVCL             4.310000     0.210000     4.87  (mean of CL)
+  TVV             32.100000     1.400000     4.36  (median of V)</code></pre>
+<p><code>TV·exp(η)</code> with a symmetric η (Gaussian, a shape transform, <code>t</code>, <code>logistic</code>, <code>lognormal</code>) makes TV the <strong>median</strong>, and <code>TV + η</code> the <strong>mean</strong>. A positive density whose effect has mean 1 (<code>gamma</code>, <code>lognormal_mean</code>, …) read as <code>TV·η</code> makes TV the <strong>mean</strong>. An asymmetric kind on ℝ under <code>exp</code> (<code>gumbel</code>, <code>gev</code>, <code>nig</code>) makes it the <strong>geometric mean</strong>, <code>exp(E[ln P])</code>. The μ of <code>beta(μ)</code> is the mean of the parameter, and that of <code>logitnormal(μ)</code> the median. A θ shared by two parameters gets no label. The fit YAML carries the same as <code>typical_value_of</code> and <code>typical_value_statistic</code> on the θ entry (<code>FitResult::typical_values</code>).</p>
+<p><strong>Omega rows.</strong> A CV% or SD on ω does not describe a non-Gaussian effect the way it describes a Gaussian one, and some kinds (Cauchy, Lévy, t with ν ≤ 2) have no SD at all. So a density ETA’s omega row is followed by a line with its distribution, what ω is where it is not the effect’s variance, its exact mean with the CV% (or the SD when the mean is 0) where both moments exist in closed form, the 5th, 50th and 95th percentiles of the effect the model reads at the estimates, and, when the covariance step ran, a 95% interval for each percentile:</p>
+<pre><code>  ETA_CL               = 0.030083  SE = 0.008120
+                         density gamma (mean 1, CV% = 17.3): 5/50/95% = 0.7328 / 0.9900 / 1.3013; 95% CI [0.6703, 0.8011] / [0.9871, 0.9926] / [1.2196, 1.3804]
+  ETA_V                = 0.010632  SE = 0.003310
+                         density t(NU), ω = scale² (mean 0, SD = 0.1145): 5/50/95% = -0.1858 / 0.0000 / 0.1858; …</code></pre>
+<p>The percentiles come from inverting the exact CDF, not from sampling. Their intervals are the 2.5% and 97.5% points of the same percentiles over 500 draws of the parameters from the covariance step’s matrix (the asymptotic draws <code>simulate_with_uncertainty</code> uses), with a fixed seed. A κ with a density gets the same line under its KAPPA row. The fit YAML carries it per omega entry: <code>distribution</code>, <code>distribution_form</code>, <code>distribution_shapes</code>, <code>truncation</code>, <code>effect_quantiles_5_50_95</code>, <code>effect_quantiles_ci_95</code>, <code>effect_mean</code>, <code>effect_sd</code> and <code>effect_cv_pct</code>. A truncation bound that is a θ is read at its estimate.</p>
+<div class="callout callout-style-default callout-important callout-titled">
+<div class="callout-header d-flex align-content-center">
+<div class="callout-icon-container">
+<i class="callout-icon"></i>
+</div>
+<div class="callout-title-container flex-fill">
+<span class="screen-reader-only">Important</span>Mean or median
+</div>
+</div>
+<div class="callout-body-container callout-body">
+<p><code>density lognormal</code> is the classic <code>TVCL * exp(η)</code>: <code>TVCL</code> is the <strong>median</strong>, ω the variance of <code>log CL</code>, and the CV is <code>√(exp(ω) − 1)</code>. <code>density lognormal_mean</code> pins the effect’s <strong>mean</strong> at 1 instead, so <code>CL = TVCL * ETA_CL</code> has mean <code>TVCL</code>, ω is the variance of the effect itself, and the CV is exactly <code>√ω</code>. The two ωs are not interchangeable.</p>
+</div>
+</div>
+<p><strong>Which scale each output reports.</strong> Every output reports a density ETA’s EBE on the scale of the effect the model reads, <code>m(ẑ)</code> (<code>exp(ẑ)</code> for a gamma), so <code>TVCL * ETA_CL</code> evaluated at the reported EBE is the subject’s CL: <code>ferx_core::io::output::eta_effects</code> (<code>fit$ebe_etas</code> in R), the conditional distribution file’s <code>COND_MEAN</code>, <code>COND_SD</code> and <code>COND_MODE</code>, and the values <code>SuppliedEtas</code> takes for <code>predict</code> / <code>simulate</code> (a value outside the kind’s support is refused). <code>SubjectResult::eta</code> keeps the latent <code>ẑ</code>, the coordinates the estimators work in, so a <code>.fitrx</code> reload continues exactly; in R it is <code>fit$ebe_latent</code>. A Gaussian ETA reads the same on both.</p>
+<p>A density ETA’s <strong>shrinkage</strong> is computed on the effect: <code>1 − RMS(m(ẑ) − μ)/σ</code>, with the kind’s exact prior mean μ and SD σ. The Gaussian formula <code>1 − RMS(ẑ)/√ω</code> would compare the latent with the effect’s variance and assume a centred latent. Where those moments have no closed form (a truncation, a t with ν ≤ 2, Cauchy, Lévy) it is the quantile analogue <code>1 − IQR(m(ẑ))/IQR(prior)</code>, which equals the first for a Gaussian spread of EBEs.</p>
+<p>In code, <code>FitResult::eta_param_info[..].distribution</code>, <code>FitResult::kappa_distributions</code>, <code>FitResult::typical_values</code> and <code>FitResult::eta_effect_quantile_ci</code> hold the metadata, and <code>ferx_core::io::output::{eta_distribution_note, kappa_distribution_note, eta_effect_quantiles, eta_effects}</code> give the rest.</p>
+</section>
+<section id="limits" class="level2">
+<h2 class="anchored" data-anchor-id="limits">Limits</h2>
+<p>Seven kinds have a kink or a hard edge where their density is still positive: <code>laplace</code> and <code>symtriangular</code> (the peak), <code>uniform</code>, <code>arcsine</code>, <code>loguniform</code> and <code>pareto</code> (the edges), and <code>gpd</code> (its upper edge for ω &lt; 1). A method whose reported objective reads the prior’s curvature at the EBE gets a curvature that does not exist at a kink and cannot see an edge. So these kinds are <strong>refused</strong> with <code>E_DENSITY_UNSUPPORTED</code>, naming the ETA, under FOCE, FOCEI, the Gauss–Newton pair, Laplace, VI’s <code>vi_final_ofv = laplace</code> and SAEM’s <code>saem_ofv = focei</code>. They run under:</p>
+<ul>
+<li><strong>IMP / IMPMAP</strong>: <code>ofv</code>, AIC and BIC are the importance-sampling <code>−2 log L</code> (<code>ofv_type: importance_sampling</code> in the YAML), not the final Laplace pass an IMP fit otherwise reports. If the marginal cannot be evaluated, <code>ofv</code> is NaN with <code>W_DENSITY_NO_OBJECTIVE</code>, rather than a Laplace value.</li>
+<li><strong>SAEM</strong> under <code>saem_ofv = saem</code>, <code>imp</code> or <code>agq</code>: these score the prior itself. The FOCE/Laplace value SAEM otherwise shows as a diagnostic is omitted.</li>
+<li><strong>Bayes</strong>, whose posterior intervals need no curvature.</li>
+</ul>
+<p>The covariance step (and SIR, whose proposal is that step’s matrix) differentiates the FOCE/Laplace objective, so it is skipped for these kinds with <code>W_DENSITY_NO_COVARIANCE</code>; fit with <code>method = bayes</code> for intervals.</p>
+</section>
+<section id="validation" class="level2">
+<h2 class="anchored" data-anchor-id="validation">Validation</h2>
+<p>NONMEM has no non-Gaussian random-effect prior, so its anchors are reductions to a model it can run, and Stan anchors the rest. The checks are:</p>
+<ul>
+<li><p><strong>NONMEM reductions.</strong> <code>density lognormal_mean</code> is an affine map of a Gaussian η, so its FOCEI objective is that of NONMEM’s Gaussian stream: OFV within 6.4e-8, EBEs within 2.4e-8 (<code>the_lognormal_density_matches_nonmem</code>). <code>density logistic</code> as <code>F⁻¹(Φ(η))</code> under IMP is compared net of a Gaussian IMP null, within 1.9e-5.</p></li>
+<li><p><strong>Stan.</strong> The <code>method = bayes</code> posterior of a Gamma clearance on warfarin matches Stan’s (<code>tests/eta_density_stan_anchor.rs</code>).</p></li>
+<li><p><strong>Closed forms and quadrature.</strong> Each latent density integrates to 1, the random effect has the documented mean and variance (quadrature to 3e-14), the bivariate t matches the textbook log-density, and the gradients and Hessians match their hand-derived closed forms.</p></li>
+<li><p><strong>Reduction to an anchored model.</strong> A <code>logitnormal(μ)</code> density is a Gaussian translated by <code>logit μ</code>, so its FOCEI objective and adjoint gradient equal the Gaussian model <code>inv_logit(logit(MU) + ETA)</code>, to 1e-15.</p></li>
+<li><p><strong>One objective.</strong> The adjoint kernel’s objective is the production objective exactly, and its inner gradient vanishes at production’s EBE.</p></li>
+</ul>
+
+
+</section>
+
+</main> <!-- /main -->
+<script>
+(function () {
+  var HEAD = '<div class="panel-head"><span class="dots"><i></i><i></i><i></i></span><span class="file"><span class="br">[</span>warfarin_pk.ferx<span class="br">]</span></span></div>';
+
+  function apply() {
+    var dark = document.documentElement.getAttribute('data-bs-theme') === 'dark';
+    document.querySelectorAll('div.sourceCode').forEach(function (el) {
+      if (el.parentElement && el.parentElement.closest('.code-panel')) return;
+      if (dark) {
+        if (!el.classList.contains('code-panel')) {
+          el.classList.add('code-panel');
+          el.insertAdjacentHTML('afterbegin', HEAD);
+        }
+      } else {
+        el.classList.remove('code-panel');
+        var h = el.querySelector(':scope > .panel-head');
+        if (h) h.remove();
+      }
+    });
+  }
+
+  if (document.body) apply();
+  document.addEventListener('DOMContentLoaded', apply);
+  new MutationObserver(function (ms) {
+    ms.forEach(function (m) { if (m.attributeName === 'data-bs-theme') apply(); });
+  }).observe(document.documentElement, { attributes: true });
+}());
+</script>
+<script id="quarto-html-after-body" type="application/javascript">
+  window.document.addEventListener("DOMContentLoaded", function (event) {
+    // Ensure there is a toggle, if there isn't float one in the top right
+    if (window.document.querySelector('.quarto-color-scheme-toggle') === null) {
+      const toggle = window.document.createElement('button');
+      toggle.type = "button";
+      toggle.setAttribute("role", "switch");
+      toggle.setAttribute("aria-checked", "false");
+      toggle.classList.add('top-right');
+      toggle.classList.add('quarto-color-scheme-toggle');
+      toggle.setAttribute("aria-label", "Toggle dark mode");
+      toggle.onclick = function() { try { window.quartoToggleColorScheme(); } catch {} return false; };
+      const i = window.document.createElement("i");
+      i.classList.add('bi');
+      toggle.appendChild(i);
+      // Put the toggle in a landmark of its own, so that landmark navigation
+      // can reach it.
+      //
+      // The container is always a fresh direct child of body, and the toggle is
+      // never moved into page furniture that the theme or the author controls.
+      // The toggle is positioned against the page, so any ancestor that
+      // establishes a containing block captures it: a positioned element or a
+      // grid for position: absolute, and transform, filter, will-change or
+      // contain for position: fixed. A direct child of body has none of these
+      // to inherit, and the shift when one appears is silent and visual.
+      //
+      // ARIA says a document should have at most one banner, and axe reports a
+      // duplicate whether or not the banners carry distinct labels. So use a
+      // header when the page has no banner yet, and a named region otherwise.
+      //
+      // A header is a banner wherever it sits, unless it is inside sectioning
+      // content, so this cannot just look at the children of body: a custom
+      // page layout wraps the title block header in a plain div. An explicit
+      // role="banner" always counts.
+      const sectioning = 'article, aside, main, nav, section, [role="article"], [role="complementary"], [role="main"], [role="navigation"], [role="region"]';
+      const hasBanner = Array.from(
+        window.document.querySelectorAll('header:not([role]), [role="banner"]')
+      ).some(function(el) {
+        return el.hasAttribute("role") || el.closest(sectioning) === null;
+      });
+      const container = window.document.createElement(hasBanner ? "div" : "header");
+      if (hasBanner) {
+        container.setAttribute("role", "region");
+        container.setAttribute("aria-label", "Toggle dark mode");
+      }
+      container.classList.add('quarto-color-scheme-toggle-container');
+      container.appendChild(toggle);
+      window.document.body.appendChild(container);
+    }
+    setColorSchemeToggle(hasAlternateSentinel())
+    const icon = "";
+    const anchorJS = new window.AnchorJS();
+    anchorJS.options = {
+      placement: 'right',
+      icon: icon
+    };
+    anchorJS.add('.anchored');
+    const isCodeAnnotation = (el) => {
+      for (const clz of el.classList) {
+        if (clz.startsWith('code-annotation-')) {                     
+          return true;
+        }
+      }
+      return false;
+    }
+    const onCopySuccess = function(e) {
+      // button target
+      const button = e.trigger;
+      // don't keep focus
+      button.blur();
+      // flash "checked"
+      button.classList.add('code-copy-button-checked');
+      var currentTitle = button.getAttribute("title");
+      button.setAttribute("title", "Copied!");
+      let tooltip;
+      if (window.bootstrap) {
+        button.setAttribute("data-bs-toggle", "tooltip");
+        button.setAttribute("data-bs-placement", "left");
+        button.setAttribute("data-bs-title", "Copied!");
+        tooltip = new bootstrap.Tooltip(button, 
+          { trigger: "manual", 
+            customClass: "code-copy-button-tooltip",
+            offset: [0, -8]});
+        tooltip.show();    
+      }
+      setTimeout(function() {
+        if (tooltip) {
+          tooltip.hide();
+          button.removeAttribute("data-bs-title");
+          button.removeAttribute("data-bs-toggle");
+          button.removeAttribute("data-bs-placement");
+        }
+        button.setAttribute("title", currentTitle);
+        button.classList.remove('code-copy-button-checked');
+      }, 1000);
+      // clear code selection
+      e.clearSelection();
+    }
+    const getTextToCopy = function(trigger) {
+      const outerScaffold = trigger.parentElement.cloneNode(true);
+      const codeEl = outerScaffold.querySelector('code');
+      for (const childEl of codeEl.children) {
+        if (isCodeAnnotation(childEl)) {
+          childEl.remove();
+        }
+      }
+      return codeEl.innerText;
+    }
+    const clipboard = new window.ClipboardJS('.code-copy-button:not([data-in-quarto-modal])', {
+      text: getTextToCopy
+    });
+    clipboard.on('success', onCopySuccess);
+    if (window.document.getElementById('quarto-embedded-source-code-modal')) {
+      const clipboardModal = new window.ClipboardJS('.code-copy-button[data-in-quarto-modal]', {
+        text: getTextToCopy,
+        container: window.document.getElementById('quarto-embedded-source-code-modal')
+      });
+      clipboardModal.on('success', onCopySuccess);
+    }
+      var localhostRegex = new RegExp(/^(?:http|https):\/\/localhost\:?[0-9]*\//);
+      var mailtoRegex = new RegExp(/^mailto:/);
+        var filterRegex = new RegExp("https:\/\/ferx-nlme\.org\/ferx-core\/");
+      var isInternal = (href) => {
+          return filterRegex.test(href) || localhostRegex.test(href) || mailtoRegex.test(href);
+      }
+      // Inspect non-navigation links and adorn them if external
+      window.quartoDecorateExternalLinks = function (root) {
+     var links = (root || window.document).querySelectorAll('a[href]:not(.nav-link):not(.navbar-brand):not(.toc-action):not(.sidebar-link):not(.sidebar-item-toggle):not(.pagination-link):not(.no-external):not([aria-hidden]):not(.dropdown-item):not(.quarto-navigation-tool):not(.about-link)');
+      for (var i=0; i<links.length; i++) {
+        const link = links[i];
+        if (!isInternal(link.href)) {
+          // undo the damage that might have been done by quarto-nav.js in the case of
+          // links that we want to consider external
+          if (link.dataset.originalHref !== undefined) {
+            link.href = link.dataset.originalHref;
+          }
+          if (!link.classList.contains('no-external-icon')) {
+          }
+        }
+      }
+      };
+      window.quartoDecorateExternalLinks(window.document);
+    // Esc closes the popup (WCAG 1.4.13) and focus leaving both trigger and
+    // popup closes it (WCAG 2.4.11); tippy handles neither for interactive popups.
+    const hideOnEscAndFocusOut = {
+      name: 'hideOnEscAndFocusOut',
+      defaultValue: true,
+      fn(instance) {
+        const dismiss = () => {
+          // A show scheduled by the trigger delay would otherwise reopen it
+          instance.clearDelayTimeouts();
+          instance.hide();
+        };
+        const onKeyDown = (event) => {
+          if (event.key !== 'Escape') {
+            return;
+          }
+          // Keep Esc from also reaching page handlers (e.g. reveal.js overview),
+          // except an open reveal.js slide menu, which Esc should close too.
+          // The menu handles keys only when its keyboard option is on.
+          const menuHandlesEsc = window.Reveal?.getPlugin?.('menu')?.isOpen() &&
+            window.Reveal.getConfig().menu?.keyboard !== false;
+          if (!menuHandlesEsc) {
+            event.stopPropagation();
+          }
+          if (instance.popper.contains(window.document.activeElement)) {
+            // Disabled while refocusing so the focus trigger does not reopen it
+            instance.disable();
+            instance.reference.focus();
+            instance.enable();
+          }
+          dismiss();
+        };
+        const onFocusOut = (event) => {
+          const target = event.relatedTarget;
+          if (target && !instance.reference.contains(target) &&
+              !instance.popper.contains(target)) {
+            dismiss();
+          }
+        };
+        // On the trigger too: a click trigger (code-annotations: select) has no
+        // blur handling. Attached for the instance's lifetime so leaving the
+        // trigger also cancels a show still pending on the trigger delay.
+        instance.reference.addEventListener('focusout', onFocusOut);
+        return {
+          onShow() {
+            window.document.addEventListener('keydown', onKeyDown, true);
+            instance.popper.addEventListener('focusout', onFocusOut);
+          },
+          onHide() {
+            window.document.removeEventListener('keydown', onKeyDown, true);
+            instance.popper.removeEventListener('focusout', onFocusOut);
+          },
+          onDestroy() {
+            instance.reference.removeEventListener('focusout', onFocusOut);
+          },
+        };
+      },
+    };
+    function tippyHover(el, contentFn, onTriggerFn, onUntriggerFn) {
+      const config = {
+        allowHTML: true,
+        maxWidth: 500,
+        delay: 100,
+        arrow: false,
+        appendTo: function(el) {
+            return el.parentElement;
+        },
+        interactive: true,
+        interactiveBorder: 10,
+        theme: 'quarto',
+        placement: 'bottom-start',
+        plugins: [hideOnEscAndFocusOut],
+      };
+      if (contentFn) {
+        config.content = contentFn;
+      }
+      if (onTriggerFn) {
+        config.onTrigger = onTriggerFn;
+      }
+      if (onUntriggerFn) {
+        config.onUntrigger = onUntriggerFn;
+      }
+      window.tippy(el, config); 
+    }
+    const noterefs = window.document.querySelectorAll('a[role="doc-noteref"]');
+    for (var i=0; i<noterefs.length; i++) {
+      const ref = noterefs[i];
+      tippyHover(ref, function() {
+        // use id or data attribute instead here
+        let href = ref.getAttribute('data-footnote-href') || ref.getAttribute('href');
+        try { href = new URL(href).hash; } catch {}
+        const id = href.replace(/^#\/?/, "");
+        const note = window.document.getElementById(id);
+        if (note) {
+          return note.innerHTML;
+        } else {
+          return "";
+        }
+      });
+    }
+    const xrefs = window.document.querySelectorAll('a.quarto-xref');
+    const processXRef = (id, note) => {
+      // Strip column container classes
+      const stripColumnClz = (el) => {
+        el.classList.remove("page-full", "page-columns");
+        if (el.children) {
+          for (const child of el.children) {
+            stripColumnClz(child);
+          }
+        }
+      }
+      stripColumnClz(note)
+      if (id === null || id.startsWith('sec-')) {
+        // Special case sections, only their first couple elements
+        const container = document.createElement("div");
+        if (note.children && note.children.length > 2) {
+          container.appendChild(note.children[0].cloneNode(true));
+          for (let i = 1; i < note.children.length; i++) {
+            const child = note.children[i];
+            if (child.tagName === "P" && child.innerText === "") {
+              continue;
+            } else {
+              container.appendChild(child.cloneNode(true));
+              break;
+            }
+          }
+          if (window.Quarto?.typesetMath) {
+            window.Quarto.typesetMath(container);
+          }
+          return container.innerHTML
+        } else {
+          if (window.Quarto?.typesetMath) {
+            window.Quarto.typesetMath(note);
+          }
+          return note.innerHTML;
+        }
+      } else {
+        // Remove any anchor links if they are present
+        const anchorLink = note.querySelector('a.anchorjs-link');
+        if (anchorLink) {
+          anchorLink.remove();
+        }
+        if (window.Quarto?.typesetMath) {
+          window.Quarto.typesetMath(note);
+        }
+        if (note.classList.contains("callout")) {
+          return note.outerHTML;
+        } else {
+          return note.innerHTML;
+        }
+      }
+    }
+    for (var i=0; i<xrefs.length; i++) {
+      const xref = xrefs[i];
+      tippyHover(xref, undefined, function(instance) {
+        instance.disable();
+        let url = xref.getAttribute('href');
+        let hash = undefined; 
+        if (url.startsWith('#')) {
+          hash = url;
+        } else {
+          try { hash = new URL(url).hash; } catch {}
+        }
+        if (hash) {
+          const id = hash.replace(/^#\/?/, "");
+          const note = window.document.getElementById(id);
+          if (note !== null) {
+            try {
+              const html = processXRef(id, note.cloneNode(true));
+              instance.setContent(html);
+            } finally {
+              instance.enable();
+              instance.show();
+            }
+          } else {
+            // See if we can fetch this
+            fetch(url.split('#')[0])
+            .then(res => res.text())
+            .then(html => {
+              const parser = new DOMParser();
+              const htmlDoc = parser.parseFromString(html, "text/html");
+              const note = htmlDoc.getElementById(id);
+              if (note !== null) {
+                const html = processXRef(id, note);
+                instance.setContent(html);
+              } 
+            }).finally(() => {
+              instance.enable();
+              instance.show();
+            });
+          }
+        } else {
+          // See if we can fetch a full url (with no hash to target)
+          // This is a special case and we should probably do some content thinning / targeting
+          fetch(url)
+          .then(res => res.text())
+          .then(html => {
+            const parser = new DOMParser();
+            const htmlDoc = parser.parseFromString(html, "text/html");
+            const note = htmlDoc.querySelector('main.content');
+            if (note !== null) {
+              // This should only happen for chapter cross references
+              // (since there is no id in the URL)
+              // remove the first header
+              if (note.children.length > 0 && note.children[0].tagName === "HEADER") {
+                note.children[0].remove();
+              }
+              const html = processXRef(null, note);
+              instance.setContent(html);
+            } 
+          }).finally(() => {
+            instance.enable();
+            instance.show();
+          });
+        }
+      }, function(instance) {
+      });
+    }
+        let selectedAnnoteEl;
+        const selectorForAnnotation = ( cell, annotation) => {
+          let cellAttr = 'data-code-cell="' + cell + '"';
+          let lineAttr = 'data-code-annotation="' +  annotation + '"';
+          const selector = 'span[' + cellAttr + '][' + lineAttr + ']';
+          return selector;
+        }
+        const selectCodeLines = (annoteEl) => {
+          const doc = window.document;
+          const targetCell = annoteEl.getAttribute("data-target-cell");
+          const targetAnnotation = annoteEl.getAttribute("data-target-annotation");
+          const annoteSpan = window.document.querySelector(selectorForAnnotation(targetCell, targetAnnotation));
+          const lines = annoteSpan.getAttribute("data-code-lines").split(",");
+          const lineIds = lines.map((line) => {
+            return targetCell + "-" + line;
+          })
+          // Each band is positioned against its own containing block, which is
+          // not the offsetParent of the lines, so place it from client rects.
+          const placeBand = (band, firstEl, lastEl, codeBlock) => {
+            const container = band.offsetParent;
+            if (container === null) {
+              return;
+            }
+            const containerRect = container.getBoundingClientRect();
+            // Reveal.js scales slides with a transform, so convert client
+            // pixels back to the CSS pixels of the container.
+            const scale = containerRect.height / container.offsetHeight || 1;
+            const firstRect = firstEl.getBoundingClientRect();
+            const lastRect = lastEl.getBoundingClientRect();
+            const top = (firstRect.top - containerRect.top) / scale - container.clientTop + container.scrollTop;
+            const height = (lastRect.bottom - firstRect.top) / scale;
+            band.style.top = top - 2 + "px";
+            band.style.height = height + 4 + "px";
+            if (codeBlock) {
+              // Without the copy button wrapper, the containing block is wider
+              // than the code block, so span the code block explicitly.
+              const blockRect = codeBlock.getBoundingClientRect();
+              band.style.left = (blockRect.left - containerRect.left) / scale - container.clientLeft + container.scrollLeft + "px";
+              band.style.width = blockRect.width / scale + "px";
+            }
+          };
+          if (lineIds.length > 0) {
+            const el = window.document.getElementById(lineIds[0]);
+            const lastEl = window.document.getElementById(lineIds[lineIds.length - 1]);
+            const parent = el.parentElement.parentElement;
+            // cook up a div (if necessary) and position it
+            let div = window.document.getElementById("code-annotation-line-highlight");
+            if (div === null) {
+              div = window.document.createElement("div");
+              div.setAttribute("id", "code-annotation-line-highlight");
+              div.style.position = 'absolute';
+              parent.appendChild(div);
+            }
+            placeBand(div, el, lastEl, parent.closest("div.sourceCode") || parent);
+            let gutterDiv = window.document.getElementById("code-annotation-line-highlight-gutter");
+            if (gutterDiv === null) {
+              gutterDiv = window.document.createElement("div");
+              gutterDiv.setAttribute("id", "code-annotation-line-highlight-gutter");
+              gutterDiv.style.position = 'absolute';
+              const codeCell = window.document.getElementById(targetCell);
+              const gutter = codeCell.querySelector('.code-annotation-gutter');
+              gutter.appendChild(gutterDiv);
+            }
+            placeBand(gutterDiv, el, lastEl);
+            selectedAnnoteEl = annoteEl;
+          }
+        };
+        const unselectCodeLines = () => {
+          const elementsIds = ["code-annotation-line-highlight", "code-annotation-line-highlight-gutter"];
+          elementsIds.forEach((elId) => {
+            const div = window.document.getElementById(elId);
+            if (div) {
+              div.remove();
+            }
+          });
+          selectedAnnoteEl = undefined;
+        };
+          // Handle positioning of the toggle
+      window.addEventListener(
+        "resize",
+        throttle(() => {
+          elRect = undefined;
+          if (selectedAnnoteEl) {
+            selectCodeLines(selectedAnnoteEl);
+          }
+        }, 10)
+      );
+      function throttle(fn, ms) {
+      let throttle = false;
+      let timer;
+        return (...args) => {
+          if(!throttle) { // first call gets through
+              fn.apply(this, args);
+              throttle = true;
+          } else { // all the others get throttled
+              if(timer) clearTimeout(timer); // cancel #2
+              timer = setTimeout(() => {
+                fn.apply(this, args);
+                timer = throttle = false;
+              }, ms);
+          }
+        };
+      }
+        // Attach click handler to the DT
+        const annoteDls = window.document.querySelectorAll('dt[data-target-cell]');
+        for (const annoteDlNode of annoteDls) {
+          annoteDlNode.addEventListener('click', (event) => {
+            const clickedEl = event.target;
+            if (clickedEl !== selectedAnnoteEl) {
+              unselectCodeLines();
+              const activeEl = window.document.querySelector('dt[data-target-cell].code-annotation-active');
+              if (activeEl) {
+                activeEl.classList.remove('code-annotation-active');
+              }
+              selectCodeLines(clickedEl);
+              clickedEl.classList.add('code-annotation-active');
+            } else {
+              // Unselect the line
+              unselectCodeLines();
+              clickedEl.classList.remove('code-annotation-active');
+            }
+          });
+        }
+    const findCites = (el) => {
+      const parentEl = el.parentElement;
+      if (parentEl) {
+        const cites = parentEl.dataset.cites;
+        if (cites) {
+          return {
+            el,
+            cites: cites.split(' ')
+          };
+        } else {
+          return findCites(el.parentElement)
+        }
+      } else {
+        return undefined;
+      }
+    };
+    var bibliorefs = window.document.querySelectorAll('a[role="doc-biblioref"]');
+    for (var i=0; i<bibliorefs.length; i++) {
+      const ref = bibliorefs[i];
+      const citeInfo = findCites(ref);
+      if (citeInfo) {
+        tippyHover(citeInfo.el, function() {
+          var popup = window.document.createElement('div');
+          citeInfo.cites.forEach(function(cite) {
+            var citeDiv = window.document.createElement('div');
+            citeDiv.classList.add('hanging-indent');
+            citeDiv.classList.add('csl-entry');
+            var biblioDiv = window.document.getElementById('ref-' + cite);
+            if (biblioDiv) {
+              citeDiv.innerHTML = biblioDiv.innerHTML;
+            }
+            popup.appendChild(citeDiv);
+          });
+          return popup.innerHTML;
+        });
+      }
+    }
+  });
+  </script>
+  <script type="application/javascript">
+  window.quartoScrollableRegionsLabels = {"code":"Scrollable code","output":"Scrollable output"};
+  </script>
+</div> <!-- /content -->
+<footer class="footer">
+  <div class="nav-footer">
+    <div class="nav-footer-left">
+<p>© 2026 the FeRx core developer team · MIT and LGPL-3.0 licensed</p>
+</div>   
+    <div class="nav-footer-center">
+      &nbsp;
+    <div class="toc-actions d-sm-block d-md-none"><ul><li><a href="https://github.com/FeRx-NLME/ferx-core/edit/main/model-file/random-effect-distributions.qmd" class="toc-action"><i class="bi bi-github"></i>Edit this page</a></li><li><a href="https://github.com/FeRx-NLME/ferx-core/issues/new" class="toc-action"><i class="bi empty"></i>Report an issue</a></li></ul></div></div>
+    <div class="nav-footer-right">
+<p>Fe · 26 · Rx · 2026</p>
+</div>
+  </div>
+</footer>
+
+
+
+
+</body></html>
