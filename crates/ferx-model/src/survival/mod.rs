@@ -667,6 +667,7 @@ pub fn tte_record_diagnostics(
         rows.push(crate::types::TteObsDiagnostic {
             cmt: *cmt,
             time: written_time(*time),
+            model_time: *time,
             dv,
             coxsnell,
             martingale,

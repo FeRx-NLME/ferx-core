@@ -7199,6 +7199,12 @@ pub struct TteObsDiagnostic {
     pub cmt: usize,
     /// Data TIME as written (joins back to the input CSV).
     pub time: f64,
+    /// The record's engine time, as [`DiscreteObsDiagnostic::model_time`]: the sdtab
+    /// `TAD` and `TAFD` of the row are read at it (#3586). For an interval-censored record
+    /// it is the right bound, the time `time` writes. `NaN` when unknown (a `.fitrx`
+    /// bundle written before #3586).
+    #[serde(default = "nan_f64")]
+    pub model_time: f64,
     /// Event indicator `δ`: 1 for an event, 0 for a right censor, NaN for an
     /// interval-censored record.
     pub dv: f64,
@@ -7305,6 +7311,10 @@ pub struct SubjectResult {
     /// Gaussian row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub per_discrete_tad: Vec<f64>,
+    /// [`Self::per_discrete_tad`] for [`Self::tte_rows`] (#3586).
+    #[cfg(feature = "survival")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_tte_tad: Vec<f64>,
     /// Full compartment state vector at each observation time. For ODE models this
     /// is the raw solver state `u[i]` in whatever units the ODE defines (typically
     /// amounts for standard PK ODEs). For SDE models (`[diffusion]` block), these are

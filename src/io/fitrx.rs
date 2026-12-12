@@ -1008,9 +1008,12 @@ const TTE_ENTRY: &str = "predictions_tte.csv";
 const N_OBS_TTE: &str = "n_obs_tte";
 #[cfg(feature = "survival")]
 const TTE_KEY_COLUMNS: [&str; 4] = ["ID", "CMT", "TIME", "DV"];
-/// The optional ninth column of `predictions_tte.csv` (#1889): the record's npde.
+/// The trailing columns of `predictions_tte.csv`, each optional, in this order: the record's
+/// npde (#1889, written only when a record has a score), its engine time and its lag-aware
+/// `TAD` (#3586, the latter written only when computed). A bundle written before #3586
+/// has no `MODEL_TIME`.
 #[cfg(feature = "survival")]
-const TTE_NPDE_COLUMN: &str = "NPDE";
+const TTE_EXTRA_COLUMNS: [&str; 3] = ["NPDE", "MODEL_TIME", "TAD"];
 #[cfg(feature = "survival")]
 const TTE_HEADER_LEN: usize = TTE_KEY_COLUMNS.len() + crate::io::output::TTE_RESIDUAL_COLUMNS.len();
 #[cfg(feature = "survival")]
@@ -2328,23 +2331,26 @@ fn write_predictions_tte_csv<W: Write>(w: &mut W, r: &FitResult) -> Result<(), F
     // The npde column is written only when some record has a score (#1889), so a fit
     // without one writes the entry it always did, byte for byte.
     let with_npde = crate::types::any_tte_npde(&r.subjects);
+    let with_tad = r.subjects.iter().any(|s| !s.per_tte_tad.is_empty());
+    let extras = [with_npde, true, with_tad];
     let mut header = TTE_HEADER.join(",");
-    if with_npde {
+    for (name, _) in TTE_EXTRA_COLUMNS.iter().zip(extras).filter(|e| e.1) {
         header.push(',');
-        header.push_str(TTE_NPDE_COLUMN);
+        header.push_str(name);
     }
     writeln!(w, "{header}")?;
     for s in &r.subjects {
-        for t in &s.tte_rows {
+        for (k, t) in s.tte_rows.iter().enumerate() {
             let mut line =
                 format!("{},{},{},{}", csv_escape(&s.id), t.cmt, fmt_f64(t.time), fmt_f64(t.dv));
             for name in crate::io::output::TTE_RESIDUAL_COLUMNS {
                 line.push(',');
                 line.push_str(&fmt_f64(tte_residual(t, name)));
             }
-            if with_npde {
+            let tad = s.per_tte_tad.get(k).copied().unwrap_or(f64::NAN);
+            for (v, _) in [t.npde, t.model_time, tad].into_iter().zip(extras).filter(|e| e.1) {
                 line.push(',');
-                line.push_str(&fmt_f64(t.npde));
+                line.push_str(&fmt_f64(v));
             }
             writeln!(w, "{line}")?;
         }
@@ -2890,6 +2896,8 @@ fn parse_subjects(
             extra_columns: vec![],
             per_obs_tad: vec![],
             per_discrete_tad: vec![],
+            #[cfg(feature = "survival")]
+            per_tte_tad: vec![],
             compartment_states: vec![],
             // Filled by `attach_discrete_rows` from `predictions_discrete.csv`.
             discrete_rows: Vec::new(),
@@ -3172,19 +3180,29 @@ fn attach_tte_rows(
 
     let mut lines = csv.lines();
     let header = lines.next().ok_or_else(|| corrupt("empty".into()))?;
-    // Two headers are accepted (#1889): the eight columns every bundle since #911
-    // carries, and those plus a trailing `NPDE`, written only when a record has a score.
-    let base = TTE_HEADER.join(",");
-    let has_npde = match header.strip_prefix(base.as_str()) {
-        Some("") => false,
-        Some(rest) if rest.strip_prefix(',') == Some(TTE_NPDE_COLUMN) => true,
-        _ => {
-            return Err(corrupt(format!(
-                "header {header:?}, expected {base:?} or \"{base},{TTE_NPDE_COLUMN}\""
-            )))
-        }
-    };
-    let n_fields = TTE_HEADER.len() + usize::from(has_npde);
+    // The eight columns every bundle since #911 carries, then a subsequence of
+    // `TTE_EXTRA_COLUMNS` in its order: `extra[i]` is the field index of extra column `i`.
+    let names: Vec<&str> = header.split(',').collect();
+    let mut extra = [None; TTE_EXTRA_COLUMNS.len()];
+    let mut next = 0;
+    let ok = names.len() >= TTE_HEADER.len()
+        && names[..TTE_HEADER.len()] == TTE_HEADER
+        && names[TTE_HEADER.len()..].iter().enumerate().all(|(i, name)| {
+            let found = TTE_EXTRA_COLUMNS[next..].iter().position(|c| c == name);
+            found.inspect(|p| {
+                extra[next + p] = Some(TTE_HEADER.len() + i);
+                next += p + 1;
+            });
+            found.is_some()
+        });
+    if !ok {
+        return Err(corrupt(format!(
+            "header {header:?}, expected {:?} then some of {TTE_EXTRA_COLUMNS:?}, in order",
+            TTE_HEADER.join(",")
+        )));
+    }
+    let [npde_at, model_time_at, tad_at] = extra;
+    let n_fields = names.len();
     let mut rows = lines.filter(|line| !line.trim().is_empty()).enumerate();
     for (s, n) in subjects.iter_mut().zip(counts) {
         for _ in 0..n {
@@ -3217,9 +3235,11 @@ fn attach_tte_rows(
             let num = |f: &str| {
                 parse_cell(f).map_err(|_| corrupt(format!("row {}: bad number {f:?}", i + 1)))
             };
+            let cell = |at: Option<usize>| at.map_or(Ok(f64::NAN), |j| num(&fields[j]));
             let mut row = crate::types::TteObsDiagnostic {
                 cmt,
                 time: num(&fields[2])?,
+                model_time: cell(model_time_at)?,
                 dv: num(&fields[3])?,
                 coxsnell: f64::NAN,
                 martingale: f64::NAN,
@@ -3230,8 +3250,9 @@ fn attach_tte_rows(
             for (name, cell) in TTE_HEADER.iter().zip(&fields).skip(TTE_KEY_COLUMNS.len()) {
                 *tte_residual_mut(&mut row, name) = num(cell)?;
             }
-            if has_npde {
-                row.npde = num(&fields[TTE_HEADER.len()])?;
+            row.npde = cell(npde_at)?;
+            if tad_at.is_some() {
+                s.per_tte_tad.push(cell(tad_at)?);
             }
             s.tte_rows.push(row);
         }
@@ -8347,6 +8368,7 @@ mod tests {
         crate::types::TteObsDiagnostic {
             cmt: 2,
             time,
+            model_time: time,
             dv,
             coxsnell,
             martingale: 0.1 + 0.2,
@@ -8359,13 +8381,11 @@ mod tests {
     /// Every field of a TTE row as bits, so `NaN` compares equal to itself and `-0.0`
     /// differs from `0.0`.
     #[cfg(feature = "survival")]
-    fn tte_bits(rows: &[crate::types::TteObsDiagnostic]) -> Vec<(usize, [u64; 6])> {
+    fn tte_bits(rows: &[crate::types::TteObsDiagnostic]) -> Vec<(usize, [u64; 7])> {
         rows.iter()
             .map(|t| {
-                (
-                    t.cmt,
-                    [t.time, t.dv, t.coxsnell, t.martingale, t.deviance, t.pit].map(f64::to_bits),
-                )
+                let v = [t.time, t.model_time, t.dv, t.coxsnell, t.martingale, t.deviance, t.pit];
+                (t.cmt, v.map(f64::to_bits))
             })
             .collect()
     }
@@ -8430,10 +8450,10 @@ mod tests {
         // ΔH = 0, whose +∞ deviance the bundle writes `inf` where the sdtab leaves it empty.
         let entry = entry_text(&path, "predictions_tte.csv").unwrap();
         let lines: Vec<&str> = entry.lines().collect();
-        assert_eq!(lines[0], "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT");
-        assert_eq!(lines[1], "S1,2,5.0,1.0,-1e-17,0.30000000000000004,-0.0,1e-300");
-        assert_eq!(lines[2], "S1,2,7.5,,0.75,0.30000000000000004,-0.5,1e-300");
-        assert_eq!(lines[5], "S1,2,6.0,1.0,0.0,0.30000000000000004,inf,1e-300");
+        assert_eq!(lines[0], "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,MODEL_TIME");
+        assert_eq!(lines[1], "S1,2,5.0,1.0,-1e-17,0.30000000000000004,-0.0,1e-300,5.0");
+        assert_eq!(lines[2], "S1,2,7.5,,0.75,0.30000000000000004,-0.5,1e-300,7.5");
+        assert_eq!(lines[5], "S1,2,6.0,1.0,0.0,0.30000000000000004,inf,1e-300,6.0");
         assert_eq!(lines.len(), 6);
     }
 
@@ -8503,13 +8523,14 @@ mod tests {
         let path = save_911(&dir, "npde.fitrx", &r, &p);
         let entry = entry_text(&path, "predictions_tte.csv").unwrap();
         let lines: Vec<&str> = entry.lines().collect();
-        assert_eq!(lines[0], "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,NPDE");
-        assert_eq!(lines[1], "S1,2,5.0,1.0,-1e-17,0.30000000000000004,-0.0,1e-300,-1.25");
+        assert_eq!(lines[0], "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,NPDE,MODEL_TIME");
+        assert_eq!(lines[1], "S1,2,5.0,1.0,-1e-17,0.30000000000000004,-0.0,1e-300,-1.25,5.0");
         // The unscored record: an empty ninth cell.
-        assert_eq!(lines[2], "S1,2,7.5,,0.75,0.30000000000000004,-0.5,1e-300,");
+        assert_eq!(lines[2], "S1,2,7.5,,0.75,0.30000000000000004,-0.5,1e-300,,7.5");
         assert_eq!(
             lines[3],
-            "S1,2,2.0,0.0,0.30000000000000004,0.30000000000000004,-0.75,1e-300,0.30000000000000004"
+            "S1,2,2.0,0.0,0.30000000000000004,0.30000000000000004,-0.75,1e-300,\
+             0.30000000000000004,2.0"
         );
         assert_eq!(lines.len(), 6);
 
@@ -8528,12 +8549,13 @@ mod tests {
         }
     }
 
-    /// T12 (#1889): a fit with no TTE npde writes the entry it wrote before the score
-    /// existed, byte for byte, and an eight-column entry loads with every score NaN,
-    /// both the one this build writes and one cut down from a scored bundle.
+    /// T12 (#1889): a fit with no TTE npde writes no `NPDE` column (only the engine time
+    /// follows the eight columns, #3586), and an entry without one loads with every score
+    /// NaN, both the one this build writes and the pre-#1889 eight columns cut down from a
+    /// scored bundle.
     ///
-    /// Dies on: the ninth column always written; only the nine-column header accepted
-    /// (the bundle is `Corrupt`); a missing score read as 0.
+    /// Dies on: the `NPDE` column always written; only the full header accepted (the
+    /// bundle is `Corrupt`); a missing score read as 0.
     #[cfg(feature = "survival")]
     #[test]
     fn a_bundle_without_tte_npde_is_unchanged() {
@@ -8542,45 +8564,87 @@ mod tests {
         let path = save_911(&dir, "plain.fitrx", &plain, &p);
         assert_eq!(
             entry_text(&path, "predictions_tte.csv").unwrap(),
-            "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT\n\
-             S1,2,5.0,1.0,-1e-17,0.30000000000000004,-0.0,1e-300\n\
-             S1,2,7.5,,0.75,0.30000000000000004,-0.5,1e-300\n\
-             S1,2,2.0,0.0,0.30000000000000004,0.30000000000000004,-0.75,1e-300\n\
-             S1,2,4.0,1.0,1e-300,0.30000000000000004,0.5,1e-300\n\
-             S1,2,6.0,1.0,0.0,0.30000000000000004,inf,1e-300\n"
+            "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,MODEL_TIME\n\
+             S1,2,5.0,1.0,-1e-17,0.30000000000000004,-0.0,1e-300,5.0\n\
+             S1,2,7.5,,0.75,0.30000000000000004,-0.5,1e-300,7.5\n\
+             S1,2,2.0,0.0,0.30000000000000004,0.30000000000000004,-0.75,1e-300,2.0\n\
+             S1,2,4.0,1.0,1e-300,0.30000000000000004,0.5,1e-300,4.0\n\
+             S1,2,6.0,1.0,0.0,0.30000000000000004,inf,1e-300,6.0\n"
         );
         let loaded = load_fit(&path).unwrap().fit;
         assert!(loaded.subjects.iter().all(|s| s.tte_rows.iter().all(|t| t.npde.is_nan())));
         assert_eq!(loaded.subjects.iter().map(|s| s.tte_rows.len()).sum::<usize>(), 5);
 
-        // A scored bundle with its ninth column cut off by hand: the pre-#1889 shape.
+        // A scored bundle with its last two columns (NPDE, MODEL_TIME) cut off by hand: the
+        // pre-#1889 shape, whose engine times read back NaN.
         let (scored, p) = tte_fit_1889();
-        let nine = save_911(&dir, "scored.fitrx", &scored, &p);
+        let ten = save_911(&dir, "scored.fitrx", &scored, &p);
         let eight = dir.path().join("eight.fitrx");
-        rewrite_bundle(&nine, &eight, |name, body| {
+        rewrite_bundle(&ten, &eight, |name, body| {
             if name != "predictions_tte.csv" {
                 return Some(body);
             }
             let text = String::from_utf8(body).unwrap();
             let mut out = String::new();
             for line in text.lines() {
-                out.push_str(&line[..line.rfind(',').unwrap()]);
+                let cut = line.rsplitn(3, ',').last().unwrap();
+                out.push_str(cut);
                 out.push('\n');
             }
             Some(out.into_bytes())
         });
         let loaded = load_fit(&eight).unwrap().fit;
         for (si, (got, want)) in loaded.subjects.iter().zip(&scored.subjects).enumerate() {
-            assert_eq!(tte_bits(&got.tte_rows), tte_bits(&want.tte_rows), "subject {si}");
+            let unknown: Vec<_> = want
+                .tte_rows
+                .iter()
+                .map(|t| crate::types::TteObsDiagnostic { model_time: f64::NAN, ..t.clone() })
+                .collect();
+            assert_eq!(tte_bits(&got.tte_rows), tte_bits(&unknown), "subject {si}");
             assert!(got.tte_rows.iter().all(|t| t.npde.is_nan()), "subject {si}");
         }
     }
 
-    /// T13 (#1889): any header but the two accepted ones is `Corrupt`, and the message
-    /// names both.
+    /// #3586: a time-to-event row's engine time and lag-aware `TAD` survive the bundle bit
+    /// for bit; the `TAD` column is written only when it was computed.
     ///
-    /// Dies on: any header starting with the eight columns accepted (the ten-column
-    /// and the misnamed ninth); the message naming one header only.
+    /// Dies on: `MODEL_TIME` or `TAD` not written or not read; `TAD` always written (the
+    /// vector reloads as `NaN`s); either read from another column.
+    #[cfg(feature = "survival")]
+    #[test]
+    fn tte_model_time_and_tad_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut r, p) = tte_fit_911();
+        for (i, row) in r.subjects.iter_mut().flat_map(|s| &mut s.tte_rows).enumerate() {
+            row.model_time = 100.0 + (0.1 + 0.2) * i as f64;
+        }
+        let plain = load_fit(&save_911(&dir, "plain.fitrx", &r, &p)).unwrap().fit;
+        for (got, want) in plain.subjects.iter().zip(&r.subjects) {
+            assert_eq!(tte_bits(&got.tte_rows), tte_bits(&want.tte_rows));
+            assert!(got.per_tte_tad.is_empty(), "no TAD column without a computed TAD");
+        }
+        for (si, s) in r.subjects.iter_mut().enumerate() {
+            s.per_tte_tad =
+                (0..s.tte_rows.len()).map(|k| 7.0 * si as f64 - 0.5 * k as f64).collect();
+        }
+        r.subjects[2].per_tte_tad[0] = f64::NAN;
+        let path = save_911(&dir, "tad.fitrx", &r, &p);
+        let header = entry_text(&path, "predictions_tte.csv").unwrap();
+        assert!(header.lines().next().unwrap().ends_with(",PIT,MODEL_TIME,TAD"), "{header}");
+        let back = load_fit(&path).unwrap().fit;
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (got, want) in back.subjects.iter().zip(&r.subjects) {
+            assert_eq!(tte_bits(&got.tte_rows), tte_bits(&want.tte_rows));
+            assert_eq!(bits(&got.per_tte_tad), bits(&want.per_tte_tad));
+        }
+    }
+
+    /// T13 (#1889, #3586): a header that is not the eight columns followed by some of
+    /// `NPDE`, `MODEL_TIME`, `TAD`, in that order, is `Corrupt`, and the message names the
+    /// rule.
+    ///
+    /// Dies on: any header starting with the eight columns accepted (an unknown, a
+    /// repeated or an out-of-order trailing name); the message naming the base only.
     #[cfg(feature = "survival")]
     #[test]
     fn other_tte_headers_are_corrupt() {
@@ -8595,6 +8659,8 @@ mod tests {
             format!("{eight},NPD"),
             format!("{eight}X"),
             format!("{eight},"),
+            format!("{eight},MODEL_TIME,NPDE"),
+            format!("{eight},TAD,TAD"),
         ] {
             rewrite_bundle(&good, &edited, |name, body| {
                 if name != "predictions_tte.csv" {
@@ -8608,8 +8674,8 @@ mod tests {
             assert_eq!(
                 msg,
                 format!(
-                    "predictions_tte.csv: header {header:?}, expected {eight:?} or \
-                     \"{eight},NPDE\""
+                    "predictions_tte.csv: header {header:?}, expected {eight:?} then some of \
+                     [\"NPDE\", \"MODEL_TIME\", \"TAD\"], in order"
                 ),
                 "header {header:?}"
             );
@@ -8718,7 +8784,7 @@ mod tests {
             lines[1].truncate(cut);
             Some(lines.join("\n") + "\n")
         });
-        assert!(short.contains("fields, expected 8"), "{short}");
+        assert!(short.contains("fields, expected 9"), "{short}");
         let bad_header = load_with(&|csv| Some(csv.replacen("PIT", "PITT", 1)));
         assert!(bad_header.contains("header"), "{bad_header}");
 

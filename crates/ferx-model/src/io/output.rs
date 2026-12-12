@@ -2236,7 +2236,8 @@ fn append_tte_rows(
     }
     for (name, values) in cols.iter_mut() {
         for (si, sr) in result.subjects.iter().enumerate() {
-            for row in &sr.tte_rows {
+            let subj = &population.subjects[si];
+            for (k, row) in sr.tte_rows.iter().enumerate() {
                 values.push(match name.as_str() {
                     // The ID column exists exactly once (`ID` is in `OUTPUT_MANDATORY`,
                     // so `[output]` cannot echo it, and `DERIVED_BUILTIN_NAMES` refuses
@@ -2257,6 +2258,12 @@ fn append_tte_rows(
                     // One score, both columns: NPDE = NPD for a single event (#1889).
                     // `EPRED` / `EWRES` / `PWRES` stay blank.
                     "NPDE" | "NPD" => row.npde,
+                    // As on a discrete row (#3586).
+                    "TAFD" => subj.sdtab_tafd_at(row.model_time),
+                    "TAD" => match sr.per_tte_tad.get(k) {
+                        Some(&tad) => tad,
+                        None => subj.sdtab_tad_at(row.model_time),
+                    },
                     // N_OBS counts Gaussian observations only (see append_discrete_rows).
                     _ => f64::NAN,
                 });
@@ -4948,6 +4955,8 @@ pub mod tests {
             extra_columns: vec![],
             per_obs_tad: vec![],
             per_discrete_tad: vec![],
+            #[cfg(feature = "survival")]
+            per_tte_tad: vec![],
             compartment_states: vec![],
             discrete_rows: Vec::new(),
             #[cfg(feature = "survival")]
@@ -5606,6 +5615,59 @@ pub mod tests {
         assert_eq!(g_tad, want, "the Gaussian rows read per_obs_tad alike");
     }
 
+    /// [`discrete_tad_fixture`] with each discrete row made a time-to-event row at the same
+    /// engine and written time.
+    #[cfg(feature = "survival")]
+    fn tte_tad_fixture() -> (FitResult, Population) {
+        let (mut result, population) = discrete_tad_fixture();
+        for sr in &mut result.subjects {
+            sr.tte_rows = std::mem::take(&mut sr.discrete_rows)
+                .into_iter()
+                .map(|d| crate::types::TteObsDiagnostic {
+                    model_time: d.model_time,
+                    ..tte_row(d.time, 0.0, 0.5)
+                })
+                .collect();
+        }
+        (result, population)
+    }
+
+    /// #3586: a time-to-event sdtab row carries `TAD` and `TAFD` as a discrete row does:
+    /// the Gaussian sample's cells at its engine time, bit for bit.
+    ///
+    /// Dies on: the `TAD` or `TAFD` arm of `append_tte_rows` back to `NaN`; `row.time`
+    /// read for `row.model_time` (subject 4).
+    #[cfg(feature = "survival")]
+    #[test]
+    fn sdtab_tte_rows_carry_the_gaussian_tad_and_tafd() {
+        let (result, population) = tte_tad_fixture();
+        let [(g_tad, g_tafd), (t_tad, t_tafd)] = tad_tafd_split(&result, &population);
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert!(t_tad[1..].iter().all(|t| t.is_finite()), "premise: dosed rows {t_tad:?}");
+        assert_eq!(bits(&t_tad), bits(&g_tad), "TAD: TTE {t_tad:?}, Gaussian {g_tad:?}");
+        assert_eq!(bits(&t_tafd), bits(&g_tafd), "TAFD: TTE {t_tafd:?}, Gaussian {g_tafd:?}");
+    }
+
+    /// #3586: a time-to-event row's `TAD` is its `per_tte_tad` entry when one was computed.
+    ///
+    /// Dies on: `per_tte_tad` ignored.
+    #[cfg(feature = "survival")]
+    #[test]
+    fn sdtab_tte_tad_reads_per_tte_tad() {
+        let (mut result, population) = tte_tad_fixture();
+        let mut want = Vec::new();
+        for (si, sr) in result.subjects.iter_mut().enumerate() {
+            let lagged: Vec<f64> =
+                (0..sr.n_obs).map(|k| 100.0 * (si + 1) as f64 + k as f64).collect();
+            sr.per_obs_tad = lagged.clone();
+            sr.per_tte_tad = lagged.clone();
+            want.extend(lagged);
+        }
+        let [(g_tad, _), (t_tad, _)] = tad_tafd_split(&result, &population);
+        assert_eq!(t_tad, want);
+        assert_eq!(g_tad, want);
+    }
+
     /// `[output] MIXNUM` on a mixture fit (#2784) arrives as an extra column holding the
     /// class. On a simulated population the sdtab must then carry **one** `MIXNUM`
     /// column — the requested one — not the engine's simulated-class column beside it
@@ -5797,6 +5859,7 @@ pub mod tests {
         crate::types::TteObsDiagnostic {
             cmt: 4,
             time,
+            model_time: time,
             dv,
             coxsnell: dh,
             martingale: dv - dh,
@@ -6307,6 +6370,8 @@ pub mod tests {
             extra_columns: Vec::new(),
             per_obs_tad: Vec::new(),
             per_discrete_tad: Vec::new(),
+            #[cfg(feature = "survival")]
+            per_tte_tad: Vec::new(),
             compartment_states: Vec::new(),
             discrete_rows: Vec::new(),
             #[cfg(feature = "survival")]
