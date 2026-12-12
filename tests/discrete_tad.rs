@@ -9,7 +9,8 @@
 //! `[count_model]` on CMT 4. Subject 1 has doses at 2, 14 and 26 and records at 1 (before
 //! the first dose), 6, 14 (listed after its dose), 26 (listed **before** its dose: the
 //! trough) and 30. Subject 2 has an `SS = 1, II = 12` dose at 0 and records at 5, 17 and
-//! 29. Each time has one record on each of CMT 1, 3 and 4.
+//! 29. Each time has one record on each of CMT 1, 3 and 4, and each subject's last time
+//! one time-to-event record on CMT 5 (a censor at 30, an event at 29).
 //!
 //! Tier 2: one evaluation-only fit (`maxiter = 0`) per model; not gated.
 
@@ -41,6 +42,7 @@ ID,TIME,DV,EVID,AMT,CMT,SS,II,MDV
 1,30,7.5,0,.,1,0,0,0
 1,30,0,0,.,3,0,0,0
 1,30,4,0,.,4,0,0,0
+1,30,0,0,.,5,0,0,0
 2,0,.,1,100,1,1,12,1
 2,5,7.0,0,.,1,0,0,0
 2,5,1,0,.,3,0,0,0
@@ -51,6 +53,7 @@ ID,TIME,DV,EVID,AMT,CMT,SS,II,MDV
 2,29,6.0,0,.,1,0,0,0
 2,29,1,0,.,3,0,0,0
 2,29,5,0,.,4,0,0,0
+2,29,1,0,.,5,0,0,0
 ";
 
     /// The model; `lag` is `", lagtime=LAGT"` for the lag variant, else empty.
@@ -62,6 +65,7 @@ ID,TIME,DV,EVID,AMT,CMT,SS,II,MDV
   theta TVKA(1.5, 0.01, 50.0)
   theta TH0(0.0, -10.0, 10.0)
   theta LBASE(1.0, -10.0, 10.0)
+  theta LAM(0.05, 0.0001, 10.0)
   omega ETA_CL ~ 0.09
   omega ETA_V  ~ 0.04
   omega ETA_KA ~ 0.30
@@ -90,6 +94,11 @@ ID,TIME,DV,EVID,AMT,CMT,SS,II,MDV
   cmt        = 4
   type       = poisson
   log_lambda = LBASE
+
+[event_model]
+  cmt    = 5
+  family = exponential
+  scale  = LAM
 "
         )
     }
@@ -195,6 +204,30 @@ ID,TIME,DV,EVID,AMT,CMT,SS,II,MDV
         (tad, same_clock)
     }
 
+    /// Each time-to-event row (CMT 5, at subject 1's 30 and subject 2's 29) against the
+    /// CMT 1 row at its `(ID, TIME)`, under [`compare_to_gaussian`]'s rule: it is listed
+    /// after the sample, which #1810 put one ULP below it. Returns the TTE rows' `TAD`s.
+    fn compare_tte_to_gaussian(f: &Fit) -> Vec<f64> {
+        [(1.0, 30.0), (2.0, 29.0)]
+            .iter()
+            .map(|&(id, t)| {
+                let (d_tad, d_tafd) = cell(&f.cols, id, 5.0, t);
+                let (g_tad, g_tafd) = cell(&f.cols, id, 1.0, t);
+                let si = id as usize - 1;
+                let s = &f.pop.subjects[si];
+                let g_t = s.obs_times[s.obs_raw_times.iter().position(|&u| u == t).unwrap()];
+                let d_t = f.res.subjects[si].tte_rows[0].model_time;
+                let msg = format!("ID {id} TIME {t}: TTE ({d_tad}, {d_tafd}) at {d_t}, CMT 1 ({g_tad}, {g_tafd}) at {g_t}");
+                assert_eq!(g_t, d_t.next_down(), "only #1810's move: {msg}");
+                for (d, g) in [(d_tad, g_tad), (d_tafd, g_tafd)] {
+                    assert!(d.is_finite() && g.is_finite(), "{msg}");
+                    assert!((d - g).abs() <= 2.0 * (d_t - g_t), "{msg}");
+                }
+                d_tad
+            })
+            .collect()
+    }
+
     /// No lag, no `[derived]`/`[output]`: the sdtab fallback engine. The trough at 26
     /// reads 12 less an ULP (the dose listed after it does not count, #2568), the SS
     /// subject reads 5 everywhere, and the record before the first dose has `TAD` NaN,
@@ -223,6 +256,8 @@ ID,TIME,DV,EVID,AMT,CMT,SS,II,MDV
         assert_eq!(got, want.map(f64::to_bits), "{:?}", &tad[1..]);
         assert_eq!(cell(&f.cols, 1.0, 3.0, 1.0).1, -1.0, "TAFD before the first dose");
         assert_eq!(cell(&f.cols, 1.0, 4.0, 30.0).1, 28.0, "TAFD after the first dose");
+        assert!(f.res.subjects.iter().all(|s| s.per_tte_tad.is_empty()), "fallback path");
+        assert_eq!(compare_tte_to_gaussian(&f), vec![4.0, 5.0]);
     }
 
     /// `lagtime = 1.5`: `compute_extra_output_columns` runs, so the discrete rows read the
@@ -237,6 +272,8 @@ ID,TIME,DV,EVID,AMT,CMT,SS,II,MDV
         let got: Vec<u64> = tad[1..].iter().map(|t| t.to_bits()).collect();
         let want = [2.5, 10.5, 26f64.next_down() - 15.5, 2.5, 3.5, 3.5, 3.5];
         assert_eq!(got, want.map(f64::to_bits), "{:?}", &tad[1..]);
+        assert!(f.res.subjects.iter().all(|s| s.per_tte_tad.len() == s.tte_rows.len()));
+        assert_eq!(compare_tte_to_gaussian(&f), vec![2.5, 3.5]);
     }
 
     /// A reloaded `.fitrx` bundle of the lag model writes the same `TAD` and `TAFD` on
@@ -263,5 +300,6 @@ ID,TIME,DV,EVID,AMT,CMT,SS,II,MDV
             assert_eq!(bits(again), bits(live), "{name}: live {live:?}, reloaded {again:?}");
         }
         assert_eq!(cell(&reloaded, 1.0, 3.0, 6.0).0, 2.5, "the lag survives on a binary row");
+        assert_eq!(cell(&reloaded, 1.0, 5.0, 30.0).0, 2.5, "and on a time-to-event row");
     }
 }

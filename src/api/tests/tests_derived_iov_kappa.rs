@@ -95,6 +95,8 @@ fn sr_iov(n_obs: usize) -> SubjectResult {
         extra_columns: Vec::new(),
         per_obs_tad: Vec::new(),
         per_discrete_tad: Vec::new(),
+        #[cfg(feature = "survival")]
+        per_tte_tad: Vec::new(),
         compartment_states: Vec::new(),
         discrete_rows: Vec::new(),
         #[cfg(feature = "survival")]
