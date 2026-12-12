@@ -1343,7 +1343,8 @@ pub(crate) fn agq_inner_solve_policy(
 ) -> InnerSolvePolicy {
     InnerSolvePolicy {
         capture_terminal_hessian: (!skip_duplicate_laplace_terminal_capture() || !fused_gradient)
-            && matches!(options.hessian_anchor(), HessianAnchor::Exact),
+            && options.hessian_anchor().is_exact()
+            && !options.hessian_anchor().frozen_for(model),
         ..InnerSolvePolicy::for_stage(options, model)
     }
 }
@@ -4286,7 +4287,7 @@ fn per_subject_outer_gradients_checked(
             checked,
         );
     }
-    let objective = crate::estimation::covariance::cov_objective(options);
+    let objective = crate::estimation::covariance::cov_objective(options, model);
     // One unpack for the population: every subject is at the same packed point.
     let pt = crate::sens::ode_provider::adjoint::PackedPoint::new(init_params, x);
     crate::par::map(population.subjects.len(), |i| {

@@ -84,9 +84,7 @@ use std::sync::OnceLock;
 use crate::estimation::importance_sampling::build_proposal;
 use crate::estimation::inner_optimizer::cacheable_schedule;
 use crate::pk;
-use crate::stats::likelihood::{
-    individual_nll_into_prepared_with_schedule, is_usable_subject_nll, SUBJECT_SENTINEL_NLL,
-};
+use crate::stats::likelihood::{is_usable_subject_nll, SUBJECT_SENTINEL_NLL};
 use crate::stats::util::log_sum_exp as logsumexp;
 use crate::types::{CompiledModel, HessianAnchor, ModelParameters, Population, Subject};
 
@@ -167,6 +165,9 @@ pub(crate) struct Stack {
     omega_joint_inv: DMatrix<f64>,
     /// `√diag(Ω_joint)` — each coordinate's natural scale, for finite-difference steps.
     prior_sd: Vec<f64>,
+    /// The population predictions the integrand holds each row's residual variance at, under
+    /// [`HessianAnchor::ExactFrozen`] (#3156, [`Stack::for_anchor`]); `None`: conditional.
+    frozen: Option<Vec<f64>>,
 }
 
 // Test-only A/B switch for measuring the former per-node allocation without
@@ -264,7 +265,26 @@ impl Stack {
                 (params.omega.inv.clone(), sd)
             }
         };
-        Self { n_eta, n_kappa, n_occ, omega_joint_inv, prior_sd }
+        Self { n_eta, n_kappa, n_occ, omega_joint_inv, prior_sd, frozen: None }
+    }
+
+    /// This stack with the integrand `anchor` scores: `R⁰` held at `subject`'s population
+    /// prediction where [`HessianAnchor::frozen_for`] holds (NONMEM `LAPLACE` without
+    /// `INTERACTION`, #3156), the conditional one otherwise. An IOV subject is refused before
+    /// a fit reaches here (`api::validation`).
+    fn for_anchor(
+        mut self, anchor: HessianAnchor, model: &CompiledModel, subject: &Subject,
+        params: &ModelParameters,
+    ) -> Self {
+        if anchor.frozen_for(model) && !self.is_iov() {
+            self.frozen = crate::stats::likelihood::population_variance_preds(
+                model,
+                subject,
+                &params.theta,
+                self.n_eta,
+            );
+        }
+        self
     }
 
     /// Dimension of the integration variable.
@@ -324,7 +344,7 @@ impl Stack {
         eta_work: &mut DVector<f64>, prior_work: &mut DVector<f64>,
     ) -> f64 {
         if !self.is_iov() {
-            return individual_nll_into_prepared_with_schedule(
+            return crate::stats::likelihood::individual_nll_into_prepared_with_schedule_frozen(
                 model,
                 subject,
                 &params.theta,
@@ -341,6 +361,7 @@ impl Stack {
                 pred_recycle,
                 eta_work,
                 prior_work,
+                self.frozen.as_deref(),
             );
         }
         let eta = &b[..self.n_eta];
@@ -453,7 +474,7 @@ fn fd_posterior_hessian(
 ///   refinement of FOCEI.
 ///
 /// **The two anchors stay different matrices — that is the estimator distinction.** Sharing
-/// one recorder (the adjoint's `run_agq`, `Objective::Agq { exact }`) unifies the
+/// one recorder (the adjoint's `run_agq`, `Objective::Agq { exact, frozen }`) unifies the
 /// *computation*, not the result: `laplace, n_agq = 1` is NONMEM
 /// `LAPLACIAN INTER` and `focei, n_agq = 1` is plain FOCEI, and it is exactly the anchor that
 /// separates them. Reading `htilde` here for `Exact` would silently turn Laplace into FOCEI
@@ -470,9 +491,14 @@ fn anchor_hessian(
     schedule: Option<&pk::event_driven::EventSchedule>,
 ) -> Option<DMatrix<f64>> {
     match anchor {
-        HessianAnchor::Exact => {
-            if let Some(h) = crate::sens::ode_provider::adjoint::exact_inner_hessian(
-                model, subject, params, b_hat,
+        HessianAnchor::Exact | HessianAnchor::ExactFrozen => {
+            // A frozen integrand's (#3156) is that objective's own.
+            if let Ok(h) = crate::sens::ode_provider::adjoint::exact_inner_hessian_in(
+                model,
+                subject,
+                params,
+                b_hat,
+                stack.frozen.as_deref(),
             ) {
                 return Some(h);
             }
@@ -555,12 +581,12 @@ fn agq_subject_evaluate(
         return stack.nll_at(model, subject, params, b_hat, &mut scratch, schedule);
     }
 
-    let h = matches!(anchor, HessianAnchor::Exact)
-        .then(|| terminal_hessian.cloned())
-        .flatten()
-        .or_else(|| {
-            anchor_hessian(anchor, model, subject, params, stack, b_hat, &mut scratch, schedule)
-        });
+    // The inner solve's or the score pass's exact Hessian. The inner solve's is the conditional
+    // one, so a frozen stack (#3156) takes the score pass's or `anchor_hessian`'s
+    // (`agq_inner_solve_policy` does not capture it).
+    let h = anchor.is_exact().then(|| terminal_hessian.cloned()).flatten().or_else(|| {
+        anchor_hessian(anchor, model, subject, params, stack, b_hat, &mut scratch, schedule)
+    });
     let Some(h) = h else {
         // Gauss-Newton anchor out of the recorder's scope (guarded up front by
         // `check_model_options`, so this is only reachable if that guard is bypassed).
@@ -684,7 +710,7 @@ pub(crate) fn agq_subject_objective_anchored(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta_hat: &[f64],
     n_agq: usize, anchor: HessianAnchor,
 ) -> f64 {
-    let stack = Stack::new(model, params, 0);
+    let stack = Stack::new(model, params, 0).for_anchor(anchor, model, subject, params);
     let (nodes, weights) = gauss_hermite(n_agq);
     let log_weights: Vec<f64> = weights.iter().map(|w| w.ln()).collect();
     agq_subject_nll(model, subject, params, &stack, eta_hat, &nodes, &log_weights, anchor, None)
@@ -720,7 +746,7 @@ pub(crate) fn agq_subject_term_with_work(
         uncached_log_weights = weights.iter().map(|w| w.ln()).collect::<Vec<_>>();
         &uncached_log_weights
     };
-    let stack = Stack::new(model, params, kappas.len());
+    let stack = Stack::new(model, params, kappas.len()).for_anchor(anchor, model, subject, params);
     let b_hat = stack_mode(eta_hat, kappas);
     agq_subject_evaluate(
         model,
@@ -803,7 +829,8 @@ fn agq_population_nll_impl(
     let per_subject: Vec<f64> = crate::par::map(population.subjects.len(), |i| {
         let subject = &population.subjects[i];
         let subj_kappas = kappas.get(i).map(Vec::as_slice).unwrap_or(&[]);
-        let stack = Stack::new(model, params, subj_kappas.len());
+        let stack =
+            Stack::new(model, params, subj_kappas.len()).for_anchor(anchor, model, subject, params);
         let b_hat = stack_mode(eta_hats[i].as_slice(), subj_kappas);
         let schedule = schedules.and_then(|s| s[i].as_ref());
         agq_subject_evaluate(
@@ -911,12 +938,13 @@ fn agq_population_evaluate_impl(
     let context = SubjectScoreContext::new(model, template, x, options, bounds, false)
         .with_declines(declines);
 
-    let exact_anchor = matches!(anchor, HessianAnchor::Exact);
+    let exact_anchor = anchor.is_exact();
     let per_subject: Vec<(f64, Option<(Vec<f64>, ScoreRoute)>, ModeOut)> =
         crate::par::map(population.subjects.len(), |i| {
             let subject = &population.subjects[i];
             let subj_kappas = kappas.get(i).map(Vec::as_slice).unwrap_or(&[]);
-            let stack = Stack::new(model, params, subj_kappas.len());
+            let stack = Stack::new(model, params, subj_kappas.len())
+                .for_anchor(anchor, model, subject, params);
             let b_hat = stack_mode(eta_hats[i].as_slice(), subj_kappas);
             let cached_schedule = schedules.and_then(|s| s[i].as_ref());
             let local_schedule =
@@ -1032,7 +1060,7 @@ fn agq_subject_packed_gradient(
 ) -> Option<()> {
     // AGQ (either anchor, any node count) by the adjoint (`sens::ode_provider::adjoint`).
     use crate::sens::ode_provider::adjoint::{subject_adjoint_gradient_at, Objective};
-    let objective = Objective::Agq { n_agq, exact: matches!(anchor, HessianAnchor::Exact) };
+    let objective = Objective::agq(n_agq, anchor, model);
     let g = subject_adjoint_gradient_at(model, subject, pt, b_hat, objective)?;
     if g.len() != out.len() || !g.iter().all(|v| v.is_finite()) {
         return None;
@@ -1153,10 +1181,8 @@ impl<'a> SubjectScoreContext<'a> {
             use crate::sens::ode_provider::adjoint::{
                 subject_adjoint_gradient_and_mode_at, Objective,
             };
-            let objective = Objective::Agq {
-                n_agq: self.nodes.len(),
-                exact: matches!(self.options.hessian_anchor(), HessianAnchor::Exact),
-            };
+            let objective =
+                Objective::agq(self.nodes.len(), self.options.hessian_anchor(), self.model);
             let accept = |g: Option<Vec<f64>>| {
                 let mut g = g?;
                 if g.len() != self.x.len() || !g.iter().all(|v| v.is_finite()) {
@@ -1243,10 +1269,11 @@ impl<'a> SubjectScoreContext<'a> {
             return None;
         }
         let b = stack_mode(ebe.eta.as_slice(), &ebe.kappas);
-        let objective = crate::sens::ode_provider::adjoint::Objective::Agq {
-            n_agq: self.nodes.len(),
-            exact: matches!(self.options.hessian_anchor(), HessianAnchor::Exact),
-        };
+        let objective = crate::sens::ode_provider::adjoint::Objective::agq(
+            self.nodes.len(),
+            self.options.hessian_anchor(),
+            self.model,
+        );
         let g = crate::sens::ode_provider::adjoint::subject_adjoint_gradient_and_mode_at(
             self.model, subject, pt, &b, objective, mode,
         )?;
@@ -1263,16 +1290,33 @@ impl<'a> SubjectScoreContext<'a> {
         use crate::estimation::parameterization::{compute_mu_k, unpack_params};
         let p = unpack_params(xv, self.template);
         let mu = compute_mu_k(self.model, &p.theta, self.options.mu_referencing);
-        let ebe = crate::estimation::inner_optimizer::find_ebe(
-            self.model,
-            subject,
-            &p,
-            self.options.inner_maxiter,
-            if tight { tight_tol(self.fd_inner_tol) } else { self.fd_inner_tol },
-            Some(joint_warm),
-            Some(&mu),
-            self.options.inner_restarts,
-        );
+        let anchor = self.options.hessian_anchor();
+        let tol = if tight { tight_tol(self.fd_inner_tol) } else { self.fd_inner_tol };
+        let ebe = if anchor.frozen_for(self.model) {
+            // The frozen objective's mode (#3156): the stage's `EbeVariance::Population`.
+            crate::estimation::inner_optimizer::find_ebe_for_stage(
+                self.model,
+                subject,
+                &p,
+                self.options.inner_maxiter,
+                tol,
+                Some(joint_warm),
+                Some(&mu),
+                self.options.inner_restarts,
+                self.options,
+            )
+        } else {
+            crate::estimation::inner_optimizer::find_ebe(
+                self.model,
+                subject,
+                &p,
+                self.options.inner_maxiter,
+                tol,
+                Some(joint_warm),
+                Some(&mu),
+                self.options.inner_restarts,
+            )
+        };
         if ebe.hard_reject
             || !ebe.converged
             || (tight && !ebe_resolved(&ebe))
@@ -1281,7 +1325,8 @@ impl<'a> SubjectScoreContext<'a> {
         {
             return None;
         }
-        let stack = Stack::new(self.model, &p, ebe.kappas.len());
+        let stack = Stack::new(self.model, &p, ebe.kappas.len())
+            .for_anchor(anchor, self.model, subject, &p);
         let b = stack_mode(ebe.eta.as_slice(), &ebe.kappas);
         let nll = agq_subject_nll(
             self.model,
@@ -1291,7 +1336,7 @@ impl<'a> SubjectScoreContext<'a> {
             &b,
             &self.nodes,
             &self.log_weights,
-            self.options.hessian_anchor(),
+            anchor,
             None,
         );
         is_usable_subject_nll(nll).then_some(nll)
@@ -1392,7 +1437,8 @@ pub(crate) fn population_gradient_mixed(
         return evaluation.gradient;
     }
     let want_eta_dx = eta_dx.as_ref().is_some_and(|s| s.want_dx);
-    let want_hessian = want_eta_dx && matches!(options.hessian_anchor(), HessianAnchor::Exact);
+    let anchor = options.hessian_anchor();
+    let want_hessian = want_eta_dx && anchor.is_exact();
     let context = SubjectScoreContext::new(model, template, x, options, bounds, force_fd)
         .with_declines(declines);
     let scores: Vec<_> = crate::par::map(population.subjects.len(), |i| {
@@ -1455,6 +1501,8 @@ fn assemble_eta_dx(
 /// Packed gradient of the AGQ **OFV** (`2 · Σᵢ Fᵢ`), or `None` if a complete finite gradient
 /// cannot be formed for any subject. Unavailable analytic ingredients use the numerical
 /// routes above; a failure there declines the whole gradient rather than omitting terms.
+/// `eta_hats` are the modes of `anchor`'s own inner objective: under
+/// [`HessianAnchor::ExactFrozen`] the frozen-variance ones (`find_ebe_for_stage`, #3156).
 ///
 /// Parallel over subjects; the per-subject gradients are reduced **serially in subject
 /// order** so the result cannot depend on the thread count (#703), exactly as

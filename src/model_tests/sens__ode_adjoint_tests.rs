@@ -1571,7 +1571,7 @@ fn ode_jumping_moving_switch_hessian_matches_fd_of_the_gradient() {
     // more of the jump than FOCEI's, and the bound pins the fourth chord step, which FOCEI's
     // above does not see: three steps read 6.62e-7 Linux x86_64, 6.60e-7 Linux aarch64 and
     // 6.61e-7 macOS arm64, 6.6x the bound.
-    let vs_fd = gap(Objective::Agq { n_agq: 1, exact: true });
+    let vs_fd = gap(Objective::Agq { n_agq: 1, exact: true, frozen: false });
     eprintln!("jumping switch, Laplace Hessian {vs_fd:.3e}");
     assert!(vs_fd < 1e-7, "Laplace Hessian vs FD of the gradient {vs_fd:.2e}");
 }
@@ -4481,7 +4481,8 @@ fn laplace_kernel(
     let ctx = crate::sens::focei_kernel::LikCtx::new(model, s, params);
     let p = crate::sens::focei_kernel::ParT::of(model, s, params);
     let l = crate::sens::focei_kernel::inner_l(&ctx, &f, eta, &p, None).unwrap();
-    let h = crate::sens::focei_kernel::inner_hessian_generic(&ctx, &f, &g, &q, eta, &p).unwrap();
+    let h =
+        crate::sens::focei_kernel::inner_hessian_generic(&ctx, &f, &g, &q, eta, &p, None).unwrap();
     // The Laplace approximation's own `½log|H|`, no jitter (#2538): this fixture's
     // Hessian is positive-definite, where production factors it as is.
     let h = nalgebra::DMatrix::from_fn(eta.len(), eta.len(), |a, b| h[a][b]);
@@ -4540,7 +4541,7 @@ fn runtime_declined_subject_is_served_exactly(n_agq: usize) {
         .expect("a point where the exact anchor is indefinite");
     let prod = agq_prod(&one, &s, params, &eta, n_agq, true);
     assert!(prod.is_finite() && prod < 1e19, "production falls back: {prod}");
-    let laplace = Objective::Agq { n_agq, exact: true };
+    let laplace = Objective::Agq { n_agq, exact: true, frozen: false };
     assert!(
         subject_adjoint_gradient(&one, &s, params, &x, &eta, laplace).is_none(),
         "off the mode, an indefinite H must decline rather than drop wᵀ∇_η l"
@@ -4801,22 +4802,39 @@ fn laplace_kernel_is_the_production_objective() {
 /// [`fd_oracle`] for an AGQ objective: Richardson FD of production's AGQ objective with
 /// the (conditional) EBE re-found at every point.
 pub(super) fn fd_oracle_agq(model: &CompiledModel, s: &Subject, n_agq: usize, exact: bool) -> f64 {
+    use crate::types::HessianAnchor::{Exact, GaussNewton};
+    fd_oracle_anchored(model, s, n_agq, if exact { Exact } else { GaussNewton })
+}
+
+/// [`fd_oracle_agq`] at any anchor: [`HessianAnchor::ExactFrozen`] solves and scores the
+/// frozen-`R⁰` objective (#3156).
+fn fd_oracle_anchored(
+    model: &CompiledModel, s: &Subject, n_agq: usize, anchor: crate::types::HessianAnchor,
+) -> f64 {
     let params = moved_params(model);
     let x = pack_params(&params);
-    let eta = ebe_for(model, s, &params, 1e-12, true);
+    let cond = !anchor.frozen_for(model);
+    let eta = ebe_for(model, s, &params, 1e-12, cond);
     let adj = subject_adjoint_gradient(
         model,
         s,
         &params,
         &x,
         eta.as_slice(),
-        Objective::Agq { n_agq, exact },
+        Objective::agq(n_agq, anchor, model),
     )
     .expect("subject must be in adjoint scope");
     let f_at = |xv: &[f64]| {
         let p = crate::estimation::parameterization::unpack_params(xv, &params);
-        let e = ebe_for(model, s, &p, 1e-12, true);
-        agq_prod(model, s, &p, e.as_slice(), n_agq, exact)
+        let e = ebe_for(model, s, &p, 1e-12, cond);
+        crate::estimation::agq::agq_subject_objective_anchored(
+            model,
+            s,
+            &p,
+            e.as_slice(),
+            n_agq,
+            anchor,
+        )
     };
     let mut worst = 0.0f64;
     for k in 0..x.len() {
@@ -4827,8 +4845,8 @@ pub(super) fn fd_oracle_agq(model: &CompiledModel, s: &Subject, n_agq: usize, ex
             (f_at(&xp) - f_at(&xm)) / (2.0 * h)
         };
         let rich = (4.0 * fd(1e-3) - fd(2e-3)) / 3.0;
-        assert!(rich.is_finite() && adj[k].is_finite(), "x[{k}] adj={} fd={rich}", adj[k]);
         let rel = (adj[k] - rich).abs() / (1.0 + rich.abs());
+        assert!(rel.is_finite(), "x[{k}] adj={} fd={rich}", adj[k]);
         eprintln!("x[{k}] adjoint={:.10e} reconverged-FD={rich:.10e} rel={rel:.2e}", adj[k]);
         worst = worst.max(rel);
     }
@@ -4856,6 +4874,57 @@ fn agq_adjoint_matches_reconverged_fd_both_anchors() {
         eprintln!("n_agq = {n_agq}, exact = {exact}: worst {worst:.2e}");
         // Measured worst 6.0e-8 on Linux (#2093 review round 2); ~10× headroom.
         assert!(worst < 6e-7, "n_agq = {n_agq}, exact = {exact}: {worst:.2e}");
+    }
+}
+
+/// `interaction = false` on Laplace and AGQ (#3156): the gradient of the frozen-`R⁰`
+/// objective, against the reconverged FD of the value path's, on a closed-form proportional,
+/// an ODE combined-error and a `block_sigma` model (the generic dense route); and its mode
+/// response, FOCE's (the same inner problem).
+#[test]
+fn frozen_laplace_adjoint_matches_reconverged_fd() {
+    let frozen = crate::types::HessianAnchor::ExactFrozen;
+    // `None`: the `block_sigma` fixture.
+    let make = |src: Option<&str>| match src {
+        Some(src) => {
+            let m = parse_model_string(src).unwrap();
+            let doses = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+            let s = subject(&m, doses, &TIMES, &vec![0.1; m.n_eta]);
+            (m, s)
+        }
+        None => {
+            let m = parse_model_string(&dense_src("", true)).unwrap();
+            let s = dense_subject(&m);
+            (m, s)
+        }
+    };
+    let cases = vec![
+        (Some(ONE_CPT_ORAL), 1),
+        (Some(ONE_CPT_ORAL), 3),
+        (Some(TWO_CPT_INF_COMBINED_BLOCK), 1),
+        (Some(TWO_CPT_INF_COMBINED_BLOCK), 3),
+        (None, 1),
+    ];
+    for (src, n_agq) in oracle_cells(cases, &[1, 2, 4]) {
+        let (m, s) = make(src);
+        let worst = fd_oracle_anchored(&m, &s, n_agq, frozen);
+        eprintln!("n_agq = {n_agq}: worst {worst:.2e}");
+        // Measured worst 3.1e-12 (Linux x86_64); the oracle's floor sets the bound.
+        assert!(worst < 1e-9, "n_agq = {n_agq}: {worst:.2e}");
+        let params = moved_params(&m);
+        let x = pack_params(&params);
+        let (eta, pt) =
+            (ebe_for(&m, &s, &params, 1e-12, false), PackedPoint::new(&params, &x).unwrap());
+        let want =
+            subject_adjoint_gradient_with_eta_dx_at(&m, &s, &pt, eta.as_slice(), false).1.unwrap();
+        let objective = Objective::agq(n_agq, frozen, &m);
+        let got = subject_adjoint_gradient_and_eta_dx_at(&m, &s, &pt, eta.as_slice(), objective)
+            .1
+            .unwrap();
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().flatten().zip(want.iter().flatten()) {
+            assert!((g - w).abs() <= 1e-10 * (1.0 + w.abs()), "n_agq = {n_agq}: {g} vs {w}");
+        }
     }
 }
 
@@ -4924,7 +4993,8 @@ fn a_packed_vector_of_the_wrong_length_declines() {
     );
     let longer: Vec<f64> = x.iter().copied().chain([0.0]).collect();
     for (label, bad) in [("short", &x[..x.len() - 1]), ("long", &longer[..])] {
-        for objective in [Objective::Focei, Objective::Agq { n_agq: 1, exact: true }] {
+        for objective in [Objective::Focei, Objective::Agq { n_agq: 1, exact: true, frozen: false }]
+        {
             assert!(
                 subject_adjoint_gradient(&one, &s, &params, bad, eta.as_slice(), objective)
                     .is_none(),
@@ -6190,7 +6260,7 @@ fn one_cpt_oral_n_eta(n: usize) -> String {
 /// once served at most 8) and under FOCEI (24) are both served, as three are.
 #[test]
 fn the_covariance_hessian_serves_every_width() {
-    let laplace = Objective::Agq { n_agq: 1, exact: true };
+    let laplace = Objective::Agq { n_agq: 1, exact: true, frozen: false };
     let doses = || {
         vec![
             DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
@@ -6261,7 +6331,7 @@ fn a_subject_with_fifty_random_effects_has_an_exact_gradient() {
     let params = moved_params(&m);
     let x = pack_params(&params);
     let eta = ebe_for(&m, &s, &params, 1e-10, true);
-    let laplace = Objective::Agq { n_agq: 1, exact: true };
+    let laplace = Objective::Agq { n_agq: 1, exact: true, frozen: false };
     for objective in [Objective::Focei, laplace] {
         let h = with_fit_stack(|| {
             subject_adjoint_cov_hessian(&m, &s, &params, &x, eta.as_slice(), objective)
@@ -6308,7 +6378,9 @@ fn cov_diag_on_axes_is_the_full_hessians_diagonal() {
     let pt = PackedPoint::new(&params, &x).expect("packed point");
     let axes = [x.len() - 1, 0, 4, 2];
     let mut worst = 0.0f64;
-    for objective in [Objective::Focei, Objective::Foce, Objective::Agq { n_agq: 1, exact: true }] {
+    for objective in
+        [Objective::Focei, Objective::Foce, Objective::Agq { n_agq: 1, exact: true, frozen: false }]
+    {
         let interaction = !matches!(objective, Objective::Foce);
         let eta = ebe_for(&five, &s, &params, 1e-10, interaction);
         let (full, diag) = with_fit_stack(|| {
@@ -6364,7 +6436,9 @@ fn cov_block_on_axes_is_the_full_hessians_block() {
     let pt = PackedPoint::new(&params, &x).expect("packed point");
     let axes = [x.len() - 1, 0, 4, 2, 1];
     let mut worst = 0.0f64;
-    for objective in [Objective::Focei, Objective::Foce, Objective::Agq { n_agq: 1, exact: true }] {
+    for objective in
+        [Objective::Focei, Objective::Foce, Objective::Agq { n_agq: 1, exact: true, frozen: false }]
+    {
         let interaction = !matches!(objective, Objective::Foce);
         let eta = ebe_for(&five, &s, &params, 1e-10, interaction);
         let (full, block) = with_fit_stack(|| {
@@ -6472,7 +6546,7 @@ fn cov_diag_on_a_covariate_nn_subject_runs_in_the_reduced_basis() {
     for (objective, interaction) in [
         (Objective::Focei, true),
         (Objective::Foce, false),
-        (Objective::Agq { n_agq: 1, exact: true }, true),
+        (Objective::Agq { n_agq: 1, exact: true, frozen: false }, true),
     ] {
         let eta = ebe_for(&model, &s, &params, 1e-12, interaction);
         let (full, diag, hits) = with_fit_stack(|| {
@@ -6522,7 +6596,7 @@ fn cov_hessian_matches_profile_fd_on_the_wider_buckets() {
     for (objective, name) in [
         (Objective::Focei, "FOCEI (bucket 6)"),
         (Objective::Foce, "FOCE (bucket 6)"),
-        (Objective::Agq { n_agq: 1, exact: true }, "Laplace (bucket 8)"),
+        (Objective::Agq { n_agq: 1, exact: true, frozen: false }, "Laplace (bucket 8)"),
     ] {
         let (fd, _) = hessian_gaps_for(&five, &s, objective);
         // Measured 2.0e-8 / 9.6e-8 / 6.6e-8 (FOCEI / FOCE / Laplace); 10× headroom.
@@ -6598,7 +6672,12 @@ fn cov_hessian_narrow_passes_equal_the_production_ones() {
         "the fixture must leave a ragged last pass at width 2"
     );
     narrow_equals_production("FOCEI", &one, &s, Objective::Focei);
-    narrow_equals_production("AGQ-3", &one, &s, Objective::Agq { n_agq: 3, exact: false });
+    narrow_equals_production(
+        "AGQ-3",
+        &one,
+        &s,
+        Objective::Agq { n_agq: 3, exact: false, frozen: false },
+    );
     let iov = parse_model_string(ODE_IOV).unwrap();
     let s_iov = iov_subject(&iov);
     narrow_equals_production("IOV", &iov, &s_iov, Objective::Focei);
@@ -6682,10 +6761,10 @@ fn cov_hessian_matches_profile_fd_laplace_and_agq() {
         &[0.1, -0.05, 0.2],
     );
     for (objective, name) in [
-        (Objective::Agq { n_agq: 1, exact: true }, "Laplace"),
-        (Objective::Agq { n_agq: 1, exact: false }, "Laplace H̃"),
-        (Objective::Agq { n_agq: 3, exact: false }, "AGQ-3 H̃"),
-        (Objective::Agq { n_agq: 3, exact: true }, "AGQ-3 exact"),
+        (Objective::Agq { n_agq: 1, exact: true, frozen: false }, "Laplace"),
+        (Objective::Agq { n_agq: 1, exact: false, frozen: false }, "Laplace H̃"),
+        (Objective::Agq { n_agq: 3, exact: false, frozen: false }, "AGQ-3 H̃"),
+        (Objective::Agq { n_agq: 3, exact: true, frozen: false }, "AGQ-3 exact"),
     ] {
         let (fd, _) = hessian_gaps_for(&one, &s, objective);
         assert!(fd < 1e-5, "{name} vs FD {fd:.2e}");
@@ -6775,9 +6854,10 @@ fn circadian_sin_cos_matches_reconverged_fd() {
     let g = fd_oracle_agq(&model, &s, 1, true);
     eprintln!("circadian Laplace gradient vs reconverged FD {g:.2e}");
     assert!(g < 1e-5, "Laplace gradient vs FD {g:.2e}");
-    for (objective, name) in
-        [(Objective::Focei, "FOCEI"), (Objective::Agq { n_agq: 1, exact: true }, "Laplace")]
-    {
+    for (objective, name) in [
+        (Objective::Focei, "FOCEI"),
+        (Objective::Agq { n_agq: 1, exact: true, frozen: false }, "Laplace"),
+    ] {
         let (fd, _) = hessian_gaps_for(&model, &s, objective);
         eprintln!("circadian {name} Hessian vs reconverged FD {fd:.2e}");
         assert!(fd < 1e-5, "{name} Hessian vs FD {fd:.2e}");
@@ -6820,9 +6900,10 @@ fn pnorm_link_matches_reconverged_fd() {
     let g = fd_oracle_agq(&model, &s, 1, true);
     eprintln!("pnorm Laplace gradient vs reconverged FD {g:.2e}");
     assert!(g < 1e-5, "Laplace gradient vs FD {g:.2e}");
-    for (objective, name) in
-        [(Objective::Focei, "FOCEI"), (Objective::Agq { n_agq: 1, exact: true }, "Laplace")]
-    {
+    for (objective, name) in [
+        (Objective::Focei, "FOCEI"),
+        (Objective::Agq { n_agq: 1, exact: true, frozen: false }, "Laplace"),
+    ] {
         let (fd, _) = hessian_gaps_for(&model, &s, objective);
         eprintln!("pnorm {name} Hessian vs reconverged FD {fd:.2e}");
         assert!(fd < 1e-5, "{name} Hessian vs FD {fd:.2e}");
@@ -6872,8 +6953,8 @@ fn the_probit_binary_term_is_exact_on_every_adjoint_route() {
     for objective in [
         Objective::Focei,
         Objective::Foce,
-        Objective::Agq { n_agq: 1, exact: true },
-        Objective::Agq { n_agq: 3, exact: true },
+        Objective::Agq { n_agq: 1, exact: true, frozen: false },
+        Objective::Agq { n_agq: 3, exact: true, frozen: false },
     ] {
         assert!(
             ferx_model::sens::ode_provider::adjoint::cov_non_gaussian_served(&model, objective),
@@ -7170,8 +7251,8 @@ fn reduced_hessian_equals_the_full_one(model: &CompiledModel, s: &Subject) {
     for (objective, interaction, name) in [
         (Objective::Focei, true, "FOCEI"),
         (Objective::Foce, false, "FOCE"),
-        (Objective::Agq { n_agq: 1, exact: true }, true, "Laplace"),
-        (Objective::Agq { n_agq: 3, exact: false }, true, "AGQ-3"),
+        (Objective::Agq { n_agq: 1, exact: true, frozen: false }, true, "Laplace"),
+        (Objective::Agq { n_agq: 3, exact: false, frozen: false }, true, "AGQ-3"),
     ] {
         let eta = ebe_for(&model, &s, &params, 1e-12, interaction);
         let run = |off: bool| {
@@ -7230,7 +7311,8 @@ fn covariate_nn_exact_anchor_gradient_and_hessian_match_fd() {
         eprintln!("covariate NN {name} gradient vs reconverged FD {worst:.2e}");
         assert!(worst < 1e-5, "covariate NN {name} gradient vs FD {worst:.2e}");
     }
-    let (fd, _) = hessian_gaps_for(&model, &s, Objective::Agq { n_agq: 1, exact: true });
+    let (fd, _) =
+        hessian_gaps_for(&model, &s, Objective::Agq { n_agq: 1, exact: true, frozen: false });
     eprintln!("covariate NN Laplace Hessian vs reconverged FD {fd:.2e}");
     assert!(fd < 1e-5, "covariate NN Laplace Hessian vs FD {fd:.2e}");
 }
@@ -8359,7 +8441,7 @@ fn a_subject_without_observations_is_served_under_the_exact_anchor() {
     s.occasions.clear();
     let params = moved_params(&model);
     let x = pack_params(&params);
-    let laplace = Objective::Agq { n_agq: 1, exact: true };
+    let laplace = Objective::Agq { n_agq: 1, exact: true, frozen: false };
     let g = subject_adjoint_gradient(&model, &s, &params, &x, &[0.0; 3], laplace)
         .expect("a dose-only subject must be served under the exact anchor");
     let focei = subject_adjoint_gradient(&model, &s, &params, &x, &[0.0; 3], Objective::Focei)
@@ -8381,7 +8463,7 @@ fn a_subject_without_observations_is_served_under_the_exact_anchor() {
 /// production gradient.
 #[test]
 fn exact_anchor_r_matrix_serves_m3_rows_and_a_serial_correlation() {
-    let laplace = Objective::Agq { n_agq: 1, exact: true };
+    let laplace = Objective::Agq { n_agq: 1, exact: true, frozen: false };
     let mut m3 = parse_model_string(ONE_CPT_ORAL).unwrap();
     m3.bloq_method = crate::types::BloqMethod::M3;
     let s3 = censor(
@@ -8425,7 +8507,8 @@ fn live_jets(n_obs: usize, n: usize) -> (Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>)
 }
 
 /// The worst relative entry difference between the closed form and the generic definition
-/// (`inner_l` over mixed second-order duals) on the same jets.
+/// (`inner_l` over mixed second-order duals) on the same jets, conditional and with the
+/// variance held at other predictions (a non-interaction Laplace's `R⁰`, #3156).
 fn closed_vs_generic(
     model: &CompiledModel, s: &Subject, eta: &[f64], f: &[f64], g: &[Vec<f64>], q: &[Vec<f64>],
 ) -> f64 {
@@ -8433,14 +8516,17 @@ fn closed_vs_generic(
     let params = &model.default_params;
     let ctx = crate::sens::focei_kernel::LikCtx::new(model, s, params);
     let p = crate::sens::focei_kernel::ParT::of(model, s, params);
-    let closed = inner_hessian_through_predictions(&ctx, f, g, q, &p).expect("closed form");
-    let generic = inner_hessian_generic(&ctx, f, g, q, eta, &p).expect("generic");
+    let fz: Vec<f64> = f.iter().map(|x| 1.3 * x + 0.1).collect();
     let mut worst = 0.0f64;
-    for a in 0..eta.len() {
-        for b in 0..eta.len() {
-            let (c, d) = (closed[a][b], generic[a][b]);
-            assert!(c.is_finite() && d.is_finite(), "({a}, {b}): {c} vs {d}");
-            worst = worst.max((c - d).abs() / (1.0 + d.abs()));
+    for frozen in [None, Some(&fz[..])] {
+        let closed = inner_hessian_through_predictions(&ctx, f, g, q, &p, frozen).expect("closed");
+        let generic = inner_hessian_generic(&ctx, f, g, q, eta, &p, frozen).expect("generic");
+        for a in 0..eta.len() {
+            for b in 0..eta.len() {
+                let (c, d) = (closed[a][b], generic[a][b]);
+                assert!(c.is_finite() && d.is_finite(), "({a}, {b}): {c} vs {d}");
+                worst = worst.max((c - d).abs() / (1.0 + d.abs()));
+            }
         }
     }
     worst
@@ -8464,11 +8550,11 @@ fn the_inner_hessian_through_predictions_declines_a_width_it_cannot_assemble() {
     let ctx = LikCtx::new(&model, &s, params);
     let (f, g, q) = live_jets(TIMES.len(), 3);
     let full = ParT::of(&model, &s, params);
-    let h = inner_hessian_through_predictions(&ctx, &f, &g, &q, &full).expect("with Ω");
+    let h = inner_hessian_through_predictions(&ctx, &f, &g, &q, &full, None).expect("with Ω");
     assert_eq!((h.len(), h[0].len()), (3, 3));
     let rows = full.map_rows(|x| x);
     assert!(
-        inner_hessian_through_predictions(&ctx, &f, &g, &q, &rows).is_none(),
+        inner_hessian_through_predictions(&ctx, &f, &g, &q, &rows, None).is_none(),
         "a ParT without Ω declines"
     );
 }
@@ -8578,7 +8664,7 @@ fn production_sites_take_the_closed_form_inner_hessian() {
     let params = moved_params(&one);
     let x = pack_params(&params);
     let eta = ebe_for(&one, &s, &params, 1e-10, true);
-    let laplace = Objective::Agq { n_agq: 1, exact: true };
+    let laplace = Objective::Agq { n_agq: 1, exact: true, frozen: false };
     let r = hessian_route(&s, &|| {
         exact_inner_hessian(&one, &s, &params, eta.as_slice()).expect("served");
     });
@@ -8630,11 +8716,11 @@ fn rows_that_read_eta_directly_decline_the_closed_form_hessian() {
         let (f, g, q) = live_jets(s.observations.len(), eta.len());
         let got = std::cell::RefCell::new(None);
         let r = hessian_route(s, &|| {
-            *got.borrow_mut() = exact_inner_hessian_kernel(&ctx, &f, &g, &q, eta, &p)
+            *got.borrow_mut() = exact_inner_hessian_kernel(&ctx, &f, &g, &q, eta, &p, None)
         });
         let got = got.into_inner();
         assert_eq!(r, (0, 1), "{label}: route {r:?}");
-        assert_eq!(got, inner_hessian_generic(&ctx, &f, &g, &q, eta, &p), "{label}");
+        assert_eq!(got, inner_hessian_generic(&ctx, &f, &g, &q, eta, &p, None), "{label}");
     }
     let frem = parse_model_string(FREM_MODEL).unwrap();
     let mut fs = subject_shell(dose(), &[1.0, 6.0, 24.0, 0.0]);
@@ -8674,7 +8760,8 @@ fn an_undefined_row_returns_none_without_the_generic_rerun() {
     f[4] = f64::INFINITY;
     let got = std::cell::RefCell::new(Some(Vec::new()));
     let r = hessian_route(&s, &|| {
-        *got.borrow_mut() = exact_inner_hessian_kernel(&ctx, &f, &g, &q, &[0.1, -0.05, 0.2], &p)
+        *got.borrow_mut() =
+            exact_inner_hessian_kernel(&ctx, &f, &g, &q, &[0.1, -0.05, 0.2], &p, None)
     });
     let got = got.into_inner();
     assert!(got.is_none(), "an undefined row is None");
@@ -9322,9 +9409,9 @@ fn the_cov_hessian_is_exact_with_a_non_gaussian_term() {
         for objective in [
             Objective::Focei,
             Objective::Foce,
-            Objective::Agq { n_agq: 1, exact: true },
-            Objective::Agq { n_agq: 3, exact: true },
-            Objective::Agq { n_agq: 3, exact: false },
+            Objective::Agq { n_agq: 1, exact: true, frozen: false },
+            Objective::Agq { n_agq: 3, exact: true, frozen: false },
+            Objective::Agq { n_agq: 3, exact: false, frozen: false },
         ] {
             assert!(
                 ferx_model::sens::ode_provider::adjoint::cov_non_gaussian_served(model, objective),
@@ -9705,7 +9792,7 @@ fn the_quadrature_mode_response_is_the_focei_one() {
         let x = pack_params(&params);
         let eta = ebe_for(model, s, &params, 1e-12, true);
         for (n_agq, exact) in [(1, true), (3, true), (1, false), (3, false)] {
-            let objective = Objective::Agq { n_agq, exact };
+            let objective = Objective::Agq { n_agq, exact, frozen: false };
             let (focei, (plain, (fused, dx))) = std::thread::scope(|sc| {
                 std::thread::Builder::new()
                     .stack_size(crate::FIT_RAYON_STACK_SIZE)
@@ -9828,7 +9915,7 @@ fn the_quadrature_mode_hessian_is_the_exact_inner_hessian() {
             .unwrap_or_else(|| panic!("{name}: exact_inner_hessian"));
         for (n_agq, exact) in [(1, true), (3, true), (1, false), (3, false)] {
             for want_dx in [false, true] {
-                let objective = Objective::Agq { n_agq, exact };
+                let objective = Objective::Agq { n_agq, exact, frozen: false };
                 let got = std::thread::scope(|sc| {
                     std::thread::Builder::new()
                         .stack_size(crate::FIT_RAYON_STACK_SIZE)
@@ -10332,7 +10419,7 @@ fn sde_covariance_hessian_matches_fd_of_the_gradient() {
     for (objective, bound) in [
         (Objective::Foce, 3e-7),
         (Objective::Focei, 1e-9),
-        (Objective::Agq { n_agq: 3, exact: true }, 1e-9),
+        (Objective::Agq { n_agq: 3, exact: true, frozen: false }, 1e-9),
     ] {
         let (a, _) = hessian_gaps_for(&model, &s, objective);
         eprintln!("sde hessian {objective:?}: gap {a:.3e}");
@@ -12181,7 +12268,7 @@ fn an_off_mode_indefinite_point_is_polished_and_served() {
     }
     let eta = eta.expect("a point where the exact H is indefinite");
     let ebe = find_ebe(&one, &s, params, 500, 1e-11, None, None, 0).eta;
-    let laplace = Objective::Agq { n_agq: 1, exact: true };
+    let laplace = Objective::Agq { n_agq: 1, exact: true, frozen: false };
     for objective in [Objective::Focei, laplace] {
         let polished = subject_adjoint_gradient(&one, &s, params, &x, &eta, objective)
             .expect("the off-mode indefinite point is served, not declined");
@@ -14303,7 +14390,8 @@ fn density_cov_hessian_matches_reconverged_fd() {
             &[0.5, 1.0, 2.0, 4.0, 8.0, 11.0, 13.0, 16.0, 24.0],
             &[0.15, *z],
         );
-        for objective in [Objective::Focei, Objective::Agq { n_agq: 1, exact: true }] {
+        for objective in [Objective::Focei, Objective::Agq { n_agq: 1, exact: true, frozen: false }]
+        {
             let (fd, _) = hessian_gaps_for(&model, &s, objective);
             eprintln!("{label} {objective:?}: vs FD {fd:.2e}");
             assert!(fd.is_finite(), "{label}: {fd}");

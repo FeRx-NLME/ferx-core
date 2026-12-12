@@ -103,6 +103,9 @@ pub(crate) enum CovScopeDecline {
     GradientFd,
     /// A non-Gaussian data term (`[event_model]` TTE, `[binary_model]`, CTMM).
     NonGaussianEndpoint,
+    /// `interaction = false` on `method = laplace` with a prediction-dependent variance: the
+    /// adjoint's covariance Hessian does not record the frozen-`R⁰` objective (#3156).
+    FrozenLaplace,
     /// Every model-level clause passed but the per-subject assembly still bailed (a per-point
     /// provider decline, a non-finite block, an occasion/κ length mismatch, …).
     PerSubjectBail,
@@ -115,11 +118,12 @@ impl CovScopeDecline {
     /// in production enumerates the enum — without it the lib target reports it dead and
     /// `preflight.sh`'s `-Dunused` turns that into a hard error.
     #[cfg(test)]
-    pub(crate) const ALL: [CovScopeDecline; 5] = [
+    pub(crate) const ALL: [CovScopeDecline; 6] = [
         CovScopeDecline::Disabled,
         CovScopeDecline::ModelOutOfScope,
         CovScopeDecline::GradientFd,
         CovScopeDecline::NonGaussianEndpoint,
+        CovScopeDecline::FrozenLaplace,
         CovScopeDecline::PerSubjectBail,
     ];
 
@@ -134,6 +138,9 @@ impl CovScopeDecline {
             CovScopeDecline::NonGaussianEndpoint => {
                 "the model has a non-Gaussian endpoint ([event_model] / [binary_model]) \
                  outside the exact term (an endpoint without an exact channel, or an SDE)"
+            }
+            CovScopeDecline::FrozenLaplace => {
+                "Laplace without interaction (interaction = false) has no analytic Hessian yet"
             }
             CovScopeDecline::PerSubjectBail => {
                 "at least one subject fell outside the analytic assembly"
