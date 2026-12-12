@@ -244,6 +244,31 @@ ID,TIME,AMT,DV,CMT,EVID,MDV,DROP
         }
     }
 
+    /// A fit saved with its data file bundled restores the same `ROW` in every block: the
+    /// Gaussian rows from the re-read `data.csv` (same bytes, same `[data_selection]`), the
+    /// binary and count rows from the bundle's own cells. Mutation: the bundle's discrete
+    /// `ROW` cells not read back (the binary and count half goes blank).
+    #[test]
+    fn a_restored_bundle_writes_the_live_rows_in_every_block() {
+        use ferx_core::io::fitrx::{load_fit, save_fit, SaveFitOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let p = prepare(dir.path(), &joint_model(), CSV);
+        let fit = short_fit(&p);
+        let path = dir.path().join("fit.fitrx");
+        let opts = SaveFitOptions { include_data: Some(dir.path().join("d.csv")) };
+        save_fit(&fit, &p.population, &joint_model(), &path, opts).unwrap();
+        let loaded = load_fit(&path).unwrap();
+        let population = loaded.population.expect("the bundled data re-read");
+        let rows = |fit: &ferx_core::FitResult, pop: &ferx_core::Population| -> Vec<(f64, f64)> {
+            let cols = ferx_core::io::output::sdtab(fit, pop);
+            let col = |name: &str| cols.iter().find(|(n, _)| n == name).unwrap().1.clone();
+            col("CMT").into_iter().zip(col("ROW")).collect()
+        };
+        let live = rows(&fit, &p.population);
+        assert_eq!(live.len(), KEPT.len(), "premise: every kept record in the sdtab");
+        assert_eq!(rows(&loaded.fit, &population), live);
+    }
+
     const TTE_MODEL: &str = r"
 [parameters]
   theta TVLAMBDA(0.05, 0.001, 10.0)

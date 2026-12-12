@@ -1451,7 +1451,7 @@ pub fn save_fit_from_bundle(
     let ebes_csv = read_text(&mut archive, "ebes.csv")?;
     let preds_csv = read_text(&mut archive, "predictions.csv")?;
     let subjects = parse_subjects(&ebes_csv, &preds_csv, None, wire.omega.matrix.rows)?;
-    let rows = parse_recorded_rows(&preds_csv, &subjects);
+    let rows = parse_recorded_rows(&preds_csv, &subjects)?;
     check_bundle_rows(result, &subjects, &rows)?;
 
     let model_source = read_text(&mut archive, "model.ferx")?;
@@ -2675,8 +2675,13 @@ fn load_bundle<R: Read + std::io::Seek>(
 
 /// `predictions.csv`'s data columns, per subject. `parse_subjects` has checked the rows
 /// against `subjects`. A column the file lacks leaves its vectors empty, which only
-/// [`save_fit_from_bundle`] minds: a bundle that loads without it still loads.
-fn parse_recorded_rows(preds_csv: &str, subjects: &[SubjectResult]) -> Vec<RecordedRows> {
+/// [`save_fit_from_bundle`] minds: a bundle that loads without it still loads. A `ROW` cell
+/// that is not a row number is `Corrupt`, as in the discrete and time-to-event entries
+/// (#3591): read leniently it would be dropped from the bundle written back.
+fn parse_recorded_rows(
+    preds_csv: &str, subjects: &[SubjectResult],
+) -> Result<Vec<RecordedRows>, FitrxError> {
+    let corrupt = |msg: String| FitrxError::Corrupt(format!("predictions.csv: {msg}"));
     let mut lines = preds_csv.lines();
     let header = parse_csv_row(lines.next().unwrap_or_default());
     let column = |name: &str| header.iter().position(|c| c == name);
@@ -2686,12 +2691,12 @@ fn parse_recorded_rows(preds_csv: &str, subjects: &[SubjectResult]) -> Vec<Recor
         let cell = fields.get(i).map_or("", String::as_str);
         parse_cell(cell).unwrap_or(f64::NAN)
     };
-    let mut rows = lines.filter(|l| !l.trim().is_empty()).map(parse_csv_row);
+    let mut rows = lines.filter(|l| !l.trim().is_empty()).map(parse_csv_row).enumerate();
     subjects
         .iter()
         .map(|s| {
             let mut recorded = RecordedRows::default();
-            for fields in rows.by_ref().take(s.n_obs) {
+            for (k, fields) in rows.by_ref().take(s.n_obs) {
                 if let Some(i) = time_i {
                     recorded.time.push(number(&fields, i));
                 }
@@ -2702,10 +2707,11 @@ fn parse_recorded_rows(preds_csv: &str, subjects: &[SubjectResult]) -> Vec<Recor
                     recorded.occ.push(fields.get(i).and_then(|c| c.parse().ok()));
                 }
                 if let Some(i) = row_i {
-                    recorded.row.push(fields.get(i).and_then(|c| c.parse().ok()));
+                    let cell = fields.get(i).map_or("", String::as_str);
+                    recorded.row.push(bundle_row(cell, k, &corrupt)?);
                 }
             }
-            recorded
+            Ok(recorded)
         })
         .collect()
 }
@@ -8765,6 +8771,44 @@ mod tests {
         });
         let msg = load_corrupt(load_fit(&bad));
         assert!(msg.contains("predictions_discrete.csv: row 1: bad ROW \"x\""), "{msg}");
+    }
+
+    /// #3591: `save_fit_from_bundle` refuses a `predictions.csv` `ROW` cell that is not a row
+    /// number, as the discrete and time-to-event entries do, instead of dropping it from the
+    /// bundle it writes back. `load_fit` does not read that column (the restored Gaussian
+    /// rows come from the population), so the bundle still loads. Dies on: the cell read
+    /// leniently (the save succeeds with the cell empty).
+    #[test]
+    fn a_bad_predictions_row_cell_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.fitrx");
+        let r = minimal_fit_result();
+        let mut p = dummy_population(&[r.subjects[0].id.as_str(), r.subjects[1].id.as_str()], 3);
+        for s in &mut p.subjects {
+            s.obs_rows = (1..=s.obs_times.len()).collect();
+        }
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+        let preds = entry_text(&path, "predictions.csv").unwrap();
+        assert!(preds.lines().next().unwrap().ends_with(",ROW"), "premise: {preds}");
+        let bad = dir.path().join("bad.fitrx");
+        rewrite_bundle(&path, &bad, |name, body| match name {
+            "predictions.csv" => {
+                let text = std::str::from_utf8(&body).unwrap();
+                let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+                let cut = lines[2].rfind(',').unwrap();
+                lines[2] = format!("{},x", &lines[2][..cut]);
+                Some(format!("{}\n", lines.join("\n")).into_bytes())
+            }
+            _ => Some(body),
+        });
+        let loaded = load_fit(&bad).unwrap().fit;
+        let bytes = std::fs::read(&bad).unwrap();
+        let again = dir.path().join("again.fitrx");
+        let msg = match save_fit_from_bundle(&loaded, &bytes, &again, SaveFitOptions::default()) {
+            Err(FitrxError::Corrupt(m)) => m,
+            other => panic!("expected Corrupt, got {other:?}"),
+        };
+        assert_eq!(msg, "predictions.csv: row 2: bad ROW \"x\"");
     }
 
     /// T12 (#1889): a fit with no TTE npde writes the entry it wrote before the score

@@ -674,7 +674,12 @@ header short of the fixed columns, or with an empty or a repeated name, is corru
 A ferx from before #3591 reads those two entries by position, so it cannot load a bundle
 whose discrete or time-to-event records carry a row. A bundle without the column loads
 with every row empty.
-`save_fit_from_bundle` keeps the column.
+`save_fit_from_bundle` keeps the column. A `ROW` cell that is not a row number (an
+unsigned integer, or empty) is corrupt in every entry. A restored sdtab takes its Gaussian
+rows from the population re-read from the bundled `data.csv` (the same bytes, read with the
+fit's `[data_selection]`), and its binary, count and time-to-event rows from the bundle's
+cells. The two agree. Pass a different population to `sdtab` and every column is off, not
+only `ROW`.
 
 ## `predictions_discrete.csv`
 
