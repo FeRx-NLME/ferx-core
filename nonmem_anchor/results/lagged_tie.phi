@@ -1,0 +1,6 @@
+TABLE NO.     1: First Order Conditional Estimation with Interaction (Evaluation): Problem=1 Subproblem=0 Superproblem1=0 Iteration1=0 Superproblem2=0 Iteration2=0
+ SUBJECT_NO   ID           ETA(1)       ETC(1,1)     OBJ
+            1            1 -4.39513E-02  9.93729E-03    16.641331060150357
+            2            2  2.03133E-01  7.01782E-03    14.175990535370309
+            3            3  3.69172E-02  5.77370E-04    3.7582114415270973
+            4            4  6.33588E-02  5.79693E-04    20.107167193919192
