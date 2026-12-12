@@ -13373,6 +13373,11 @@ pub fn apply_method_option(opts: &mut FitOptions, value: &str) -> Result<(), Str
     Ok(())
 }
 
+/// Read the lines of a `[fit_options]` block into [`FitOptions`], starting from the defaults.
+/// The lines are those [`extract_blocks`] holds for the block: trimmed, with blank lines and
+/// `#` / `//` comment tails already removed. Every line must be a `key = value` pair with a
+/// known key and a valid value, or the whole block is an `Err` naming the first line that is
+/// not (#1390). Exported for ferx-r's model reader (#3583).
 pub fn parse_fit_options(lines: &[String]) -> Result<FitOptions, String> {
     let mut opts = FitOptions::default();
     for line in lines {

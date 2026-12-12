@@ -583,7 +583,8 @@ them 2.5 times slower and moved the OFV by a few units in the sixth decimal. A `
 entries are all `0` and `FIX` goes the same way. The model carries one
 `W_ZERO_FIX_ETA_DROPPED` note naming what was removed. From Rust,
 `ferx_core::parser::model_parser::zero_fix_drops` returns the removed η and κ names, and answers
-even for a file whose later blocks fail to parse (#3583).
+even for a file that fails to parse after its blocks are read; an unknown block is still an error
+(#3583).
 
 What follows from the removal:
 

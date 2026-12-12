@@ -37718,8 +37718,9 @@ fn a_multi_line_zero_fix_block_kappa_goes_whole() {
 /// ferx-r calls: an all-placeholder model under `focei` loses every η and under `gn_hybrid` none,
 /// a model's only κ stays while a second κ lets a placeholder go, a `[mixture]` keeps its only η
 /// but not a second, unread placeholder, and the answer agrees with the parse's note in each
-/// case. Mutation: route `zero_fix_drops` past `may_drop_every_eta` (select on η count alone) and
-/// the `gn_hybrid` and `[mixture]` rows redden; past the κ guard, the lone-κ row.
+/// case: the parse removes these names and no others. Mutation: route `zero_fix_drops` past
+/// `may_drop_every_eta` (select on η count alone) and the `gn_hybrid` and `[mixture], only η`
+/// rows redden; past the κ guard, the lone-κ row.
 #[test]
 fn zero_fix_drops_names_what_the_parse_takes_out() {
     use crate::parser::model_parser::{zero_fix_drops, ZeroFixDrops};
@@ -37735,21 +37736,29 @@ fn zero_fix_drops_names_what_the_parse_takes_out() {
         .replace("  omega ETA_CL ~ 0.1\n", "  omega ETA_CL ~ 0.0 FIX\n")
         .replace("  omega(2) ETA_CL ~ 0.4\n", "");
     let kappa_src = |decl: &str, cl: &str| zero_eta_src(decl, cl, "TVV * exp(ETA_V)", "");
-    let cases: Vec<(&str, String, ZeroFixDrops)> = vec![
+    // Each row: the source, what `zero_fix_drops` names, and the η and κ count the parse keeps
+    // (so the parse removed nothing beyond the names).
+    let cases: Vec<(&str, String, ZeroFixDrops, usize, usize)> = vec![
         (
             "all placeholders, focei",
             format!("{all_zero}[fit_options]\n  method = focei\n"),
             ZeroFixDrops { etas: names(&["ETA_Z1", "ETA_Z2"]), kappas: vec![] },
+            0,
+            0,
         ),
         (
             "all placeholders, gn_hybrid",
             format!("{all_zero}[fit_options]\n  method = gn_hybrid\n"),
             ZeroFixDrops::default(),
+            2,
+            0,
         ),
         (
             "lone kappa",
             kappa_src("  kappa KAPPA_Z ~ 0.0 FIX\n", "TVCL * exp(ETA_CL + KAPPA_Z)"),
             ZeroFixDrops::default(),
+            2,
+            1,
         ),
         (
             "kappa beside a kept kappa",
@@ -37758,19 +37767,25 @@ fn zero_fix_drops_names_what_the_parse_takes_out() {
                 "TVCL * exp(ETA_CL + KAPPA_CL + KAPPA_Z)",
             ),
             ZeroFixDrops { etas: vec![], kappas: names(&["KAPPA_Z"]) },
+            2,
+            1,
         ),
-        ("[mixture], only η", mixture_all_zero, ZeroFixDrops::default()),
+        ("[mixture], only η", mixture_all_zero, ZeroFixDrops::default(), 1, 0),
         (
             "[mixture], second η",
             mixture_sum,
             ZeroFixDrops { etas: names(&["ETA_Z1"]), kappas: vec![] },
+            1,
+            0,
         ),
     ];
-    for (name, src, want) in &cases {
+    for (name, src, want, n_eta, n_kappa) in &cases {
         let got = zero_fix_drops(src).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(&got, want, "{name}");
         // The parse takes out exactly these: its note names them, and they are not in the model.
         let m = parse_model_string(src).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let kept = (m.eta_names.len(), m.kappa_names.len());
+        assert_eq!(kept, (*n_eta, *n_kappa), "{name}: {:?} {:?}", m.eta_names, m.kappa_names);
         for n in want.etas.iter().chain(&want.kappas) {
             assert!(!m.eta_names.contains(n) && !m.kappa_names.contains(n), "{name}: {n}");
             assert!(dropped_note(&m).is_some_and(|t| t.contains(n.as_str())), "{name}: {n}");
@@ -37784,7 +37799,8 @@ fn zero_fix_drops_names_what_the_parse_takes_out() {
     let broken = all_zero.replace("pk one_cpt_iv(cl=CL, v=V)", "pk no_such_model(cl=CL, v=V)");
     assert!(parse_model_string(&broken).is_err(), "the fixture must fail to parse");
     assert_eq!(zero_fix_drops(&broken).unwrap().etas, names(&["ETA_Z1", "ETA_Z2"]));
-    assert!(zero_fix_drops(&format!("{all_zero}[no_such_block]\n  x = 1\n")).is_err());
+    let unknown = zero_fix_drops(&format!("{all_zero}[no_such_block]\n  x = 1\n"));
+    assert!(unknown.is_err_and(|e| e.contains("Unknown block `[no_such_block]`")));
     // `parse_fit_options` is exported beside it, for the method chain the same rule reads.
     let fit =
         crate::parser::model_parser::parse_fit_options(&["method = [focei, saem]".to_string()])
