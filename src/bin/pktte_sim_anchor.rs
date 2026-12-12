@@ -70,6 +70,8 @@ fn main() {
             doses: vec![DoseEvent::new(0.0, DOSE, 1, 0.0, false, 0.0)],
             obs_times: vec![],
             obs_raw_times: vec![],
+            obs_rows: Vec::new(),
+            record_rows: Vec::new(),
             observations: vec![],
             obs_cmts: vec![],
             covariates: HashMap::new(),

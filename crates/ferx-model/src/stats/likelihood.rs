@@ -444,15 +444,16 @@ pub fn tte_diagnostics(
         let EndpointLikelihood::Tte { hazard, recurrence, .. } = &model.endpoints[cmt] else {
             continue;
         };
-        let records: Vec<ObsRecord> = subject
-            .obs_records
-            .iter()
-            .filter(|r| matches!(r, ObsRecord::Event { cmt: c, .. } if c == cmt))
-            .cloned()
+        let on_cmt: Vec<usize> = (0..subject.obs_records.len())
+            .filter(
+                |&r| matches!(subject.obs_records[r], ObsRecord::Event { cmt: c, .. } if c == *cmt),
+            )
             .collect();
-        if records.is_empty() {
+        if on_cmt.is_empty() {
             continue;
         }
+        let records: Vec<ObsRecord> =
+            on_cmt.iter().map(|&r| subject.obs_records[r].clone()).collect();
         let terms = tte_endpoint_record_terms(
             model,
             subject,
@@ -463,9 +464,16 @@ pub fn tte_diagnostics(
             eta,
             joint_share.as_ref(),
         );
-        rows.extend(crate::survival::tte_record_diagnostics(&records, terms.as_deref(), |t| {
+        let diags = crate::survival::tte_record_diagnostics(&records, terms.as_deref(), |t| {
             subject.param_time_at(t)
-        }));
+        });
+        // One row per record, in record order: each takes its record's file row (#3591).
+        rows.extend(
+            diags
+                .into_iter()
+                .zip(&on_cmt)
+                .map(|(d, &r)| crate::types::TteObsDiagnostic { row: subject.record_row(r), ..d }),
+        );
     }
     rows
 }

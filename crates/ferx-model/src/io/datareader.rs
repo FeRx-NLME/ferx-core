@@ -1226,6 +1226,7 @@ fn read_nonmem_csv_impl(
             filter,
             routing,
             tentry_col,
+            first_row,
         )?;
         total_occ_failures += occ_failures;
         total_missing_dv += missing_dv;
@@ -2308,7 +2309,9 @@ fn note_filled_cells(
 /// order their rows appeared. `Vec::remove` (not `swap_remove`) is what preserves
 /// that order, which the end-of-subject flush relies on.
 #[cfg(feature = "survival")]
-fn take_tte_pending(pending: &mut Vec<(usize, (f64, f64))>, cmt: usize) -> Option<(f64, f64)> {
+fn take_tte_pending(
+    pending: &mut Vec<(usize, (f64, f64, usize))>, cmt: usize,
+) -> Option<(f64, f64, usize)> {
     let i = pending.iter().position(|&(c, _)| c == cmt)?;
     Some(pending.remove(i).1)
 }
@@ -2361,6 +2364,9 @@ fn parse_subject(
     routing: &ObsRouting,
     // Column index of the TENTRY (left-truncation time) column, if present.
     _tentry_col: Option<usize>,
+    // How many data records precede this subject's first in the file: `rows[k]` is
+    // file row `first_row + k + 1` (#3591).
+    first_row: usize,
 ) -> Result<(Subject, usize, usize, SubjectExclusion, Vec<String>, usize, CmtDefaults), String> {
     let mut doses = Vec::new();
     // File-order record index (position in `rows`) of each dose / observation,
@@ -2377,6 +2383,9 @@ fn parse_subject(
     let mut pk_only_raw_times: Vec<f64> = Vec::new();
     let mut obs_times = Vec::new();
     let mut obs_raw_times = Vec::new();
+    // 1-based file row of each Gaussian observation and endpoint record (#3591).
+    let mut obs_rows: Vec<usize> = Vec::new();
+    let mut record_rows: Vec<usize> = Vec::new();
     let mut observations = Vec::new();
     let mut obs_cmts = Vec::new();
     let mut cens = Vec::new();
@@ -2415,10 +2424,10 @@ fn parse_subject(
     let mut endpoint_covariates: Vec<HashMap<String, f64>> = Vec::new();
     // tte_pending: per-CMT pending DV=0 row (an interval left-bound or a
     //   right-censored event, depending on whether a DV=2 row follows), as
-    //   (cmt, (time, entry_time)) in row order, so the end-of-subject flush is
+    //   (cmt, (time, entry_time, file row)) in row order, so the end-of-subject flush is
     //   deterministic (a `HashMap` broke seeded competing-risks simulation, #2569).
     #[cfg(feature = "survival")]
-    let mut tte_pending: Vec<(usize, (f64, f64))> = Vec::new();
+    let mut tte_pending: Vec<(usize, (f64, f64, usize))> = Vec::new();
 
     // Time-constant covariates: first non-missing value across all rows.
     // Used as the subject-static fallback (and for the AD fast path, which
@@ -2550,6 +2559,7 @@ fn parse_subject(
     let needs_str_cov = filter.is_some_and(|f| f.needs_str_covariates());
 
     for (row_seq, row) in rows.iter().enumerate() {
+        let file_row = first_row + row_seq + 1;
         // Update LOCF state from this row's TV-covariate values *before*
         // classifying the event, matching NONMEM's "$PK runs at the record
         // with this record's covariate values" semantics.
@@ -3082,7 +3092,8 @@ fn parse_subject(
                             // DV=0: tentatively a right-censored event, or left-bound of
                             // interval-censored pair. Save as pending; flush on next row.
                             // Flush any existing pending for this CMT first.
-                            if let Some((t_left, e_left)) = take_tte_pending(&mut tte_pending, cmt)
+                            if let Some((t_left, e_left, r_left)) =
+                                take_tte_pending(&mut tte_pending, cmt)
                             {
                                 obs_records.push(ObsRecord::Event {
                                     time: t_left,
@@ -3090,12 +3101,14 @@ fn parse_subject(
                                     entry_time: e_left,
                                     cmt,
                                 });
+                                record_rows.push(r_left);
                             }
-                            tte_pending.push((cmt, (time, entry_time)));
+                            tte_pending.push((cmt, (time, entry_time, file_row)));
                         }
                         1 => {
                             // DV=1: exact event. Flush any pending left for this CMT.
-                            if let Some((t_left, e_left)) = take_tte_pending(&mut tte_pending, cmt)
+                            if let Some((t_left, e_left, r_left)) =
+                                take_tte_pending(&mut tte_pending, cmt)
                             {
                                 obs_records.push(ObsRecord::Event {
                                     time: t_left,
@@ -3103,6 +3116,7 @@ fn parse_subject(
                                     entry_time: e_left,
                                     cmt,
                                 });
+                                record_rows.push(r_left);
                             }
                             obs_records.push(ObsRecord::Event {
                                 time,
@@ -3110,6 +3124,7 @@ fn parse_subject(
                                 entry_time,
                                 cmt,
                             });
+                            record_rows.push(file_row);
                         }
                         2 => {
                             // DV=2: interval-censored right-bound. Must follow a DV=0.
@@ -3121,7 +3136,7 @@ fn parse_subject(
                                      DV=2 marks the right bound of an interval-censored event"
                                 )
                             })?;
-                            let (t_left, e_left) = left;
+                            let (t_left, e_left, _) = left;
                             obs_records.push(ObsRecord::Event {
                                 time,
                                 event_type: EventType::IntervalCensored {
@@ -3131,6 +3146,7 @@ fn parse_subject(
                                 entry_time: e_left,
                                 cmt,
                             });
+                            record_rows.push(file_row);
                         }
                         other => {
                             return Err(format!(
@@ -3178,6 +3194,7 @@ fn parse_subject(
                         cmt,
                     },
                 });
+                record_rows.push(file_row);
             } else {
                 // Gaussian path. A missing DV (`.`/`NA`/blank) is skipped as MDV=1
                 // (see the `dv_missing` note above; #258) so a forgotten MDV never
@@ -3204,6 +3221,7 @@ fn parse_subject(
                 obs_times.push(time);
                 note_filled_cells(&mut filled_cells, &filled_watch, row, raw_time);
                 obs_rec.push(row_seq);
+                obs_rows.push(file_row);
                 obs_raw_times.push(raw_time);
                 observations.push(dv);
                 obs_cmts.push(cmt);
@@ -3581,13 +3599,14 @@ fn parse_subject(
     // Flush pending TTE left-bounds as right-censored events (censored at the last
     // observation), in data-row order.
     #[cfg(feature = "survival")]
-    for (cmt, (t_left, e_left)) in tte_pending {
+    for (cmt, (t_left, e_left, r_left)) in tte_pending {
         obs_records.push(crate::types::ObsRecord::Event {
             time: t_left,
             event_type: crate::types::EventType::RightCensored,
             entry_time: e_left,
             cmt,
         });
+        record_rows.push(r_left);
     }
 
     Ok((
@@ -3617,6 +3636,8 @@ fn parse_subject(
             dose_occasions: sorted_dose_occ,
             fremtype,
             obs_records,
+            obs_rows,
+            record_rows,
             endpoint_covariates,
             filled_cells,
             simulated_mixnum: None,

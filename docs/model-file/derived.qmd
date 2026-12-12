@@ -222,7 +222,7 @@ A row filter on `CMT` is no substitute: without `cmt = N`, a grid point's `CMT` 
 
 A `[derived]` name must **not** clash with:
 
-- Built-in sdtab columns: `ID`, `TIME`, `DV`, `PRED`, `IPRED`, `CWRES`, `IWRES`, `EBE_OFV`, `N_OBS`, `TAFD`, `TAD`, `CENS`, `OCC`, `CMT`, and the mixture columns `MIXNUM`, `MIXEST` (#2784)
+- Built-in sdtab columns: `ID`, `TIME`, `DV`, `PRED`, `IPRED`, `CWRES`, `IWRES`, `EBE_OFV`, `N_OBS`, `TAFD`, `TAD`, `CENS`, `OCC`, `CMT`, `ROW` (#3591), and the mixture columns `MIXNUM`, `MIXEST` (#2784)
 - Any theta, eta, or individual-parameter name in the model
 - The `__cmt_` prefix, in any case (`__cmt_1`, `__CMT_x`): it is reserved for compartment reads, since `compartments[i]` is read as `__cmt_<i>`, so a column of that name could never be read back (#3465)
 

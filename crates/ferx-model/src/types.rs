@@ -1434,6 +1434,19 @@ pub struct Subject {
     /// (Track D) endpoints, so it must be present on the default build. Only the
     /// TTE `Event` variant it can hold stays behind the `survival` feature.
     pub obs_records: Vec<ObsRecord>,
+    /// 1-based data-file row of each Gaussian observation, parallel to `obs_times`
+    /// (#3591): the record's position among the file's data records, header excluded,
+    /// counted before any `[data_selection]` (the row in the file, not in the kept set).
+    /// Reported as the `ROW` column of sdtab and `simulate()` rows, so output joins back
+    /// to its record exactly. Empty for an in-memory subject; read through
+    /// [`Self::obs_row`].
+    pub obs_rows: Vec<usize>,
+    /// 1-based data-file row of each of [`Self::obs_records`], parallel to it (#3591),
+    /// numbered as [`Self::obs_rows`]. A time-to-event record carries the row that
+    /// placed it: an exact event its own row, a right censor its `DV=0` row, an
+    /// interval its `DV=2` right bound. Empty for an in-memory subject, and cleared by
+    /// any edit that cannot keep it parallel; read through [`Self::record_row`].
+    pub record_rows: Vec<usize>,
     /// LOCF covariate snapshot of each data row routed to a non-Gaussian endpoint (the
     /// rows behind [`Self::obs_records`]), in reading order. Empty when no covariate is
     /// time-varying, like the other per-event snapshots.
@@ -1747,7 +1760,8 @@ impl Subject {
 
     /// `Vec::retain_mut` on [`Self::obs_records`] that keeps the per-record covariate
     /// snapshots aligned (#2562): when [`Self::record_covariate_snapshots`] lines up with
-    /// the records, a dropped record drops its snapshot too.
+    /// the records, a dropped record drops its snapshot too. [`Self::record_rows`] stays
+    /// parallel the same way (#3591).
     #[cfg(feature = "survival")]
     pub(crate) fn retain_records(&mut self, mut keep: impl FnMut(&mut ObsRecord) -> bool) {
         let aligned = self.record_covariate_snapshots().is_some();
@@ -1758,8 +1772,14 @@ impl Subject {
             k
         });
         if aligned {
-            let mut k = kept.into_iter();
-            self.endpoint_covariates.retain(|_| k.next().unwrap_or(true));
+            let mut k = kept.iter();
+            self.endpoint_covariates.retain(|_| k.next().copied().unwrap_or(true));
+        }
+        if self.record_rows.len() == kept.len() {
+            let mut k = kept.iter();
+            self.record_rows.retain(|_| *k.next().expect("`kept` is parallel to `record_rows`"));
+        } else {
+            self.record_rows.clear();
         }
     }
 
@@ -1797,6 +1817,18 @@ impl Subject {
     /// A level key or a message that names a record's time reads this (#1959).
     pub fn readout_time(&self, j: usize) -> f64 {
         written_time(&self.obs_times, &self.obs_raw_times, j)
+    }
+
+    /// The data-file row of observation `j` ([`Self::obs_rows`]); `None` for an
+    /// in-memory subject.
+    pub fn obs_row(&self, j: usize) -> Option<usize> {
+        self.obs_rows.get(j).copied()
+    }
+
+    /// The data-file row of record `r` of [`Self::obs_records`] ([`Self::record_rows`]);
+    /// `None` for an in-memory subject.
+    pub fn record_row(&self, r: usize) -> Option<usize> {
+        self.record_rows.get(r).copied()
     }
 
     /// The `TIME` `[individual_parameters]` (and a kappa `weight`) reads at observation
@@ -7229,6 +7261,10 @@ pub struct DiscreteObsDiagnostic {
     /// Standardized (Pearson) residual `(y − p)/√(p(1−p))` at the EBE. NaN at a
     /// degenerate `p ∈ {0,1}`, where it is undefined.
     pub iwres: f64,
+    /// 1-based data-file row of the record (#3591), the sdtab `ROW`; `None` for an
+    /// in-memory subject or a bundle written without the column.
+    #[serde(default)]
+    pub row: Option<usize>,
 }
 
 /// One time-to-event record's post-fit residuals at the subject's EBE (#901), in the
@@ -7277,6 +7313,10 @@ pub struct TteObsDiagnostic {
     /// serialised before #1889, which reads back as NaN.
     #[serde(default = "nan_f64")]
     pub npde: f64,
+    /// 1-based data-file row of the record (#3591), the sdtab `ROW`; `None` for an
+    /// in-memory subject, or a bundle or value written without it.
+    #[serde(default)]
+    pub row: Option<usize>,
 }
 
 /// Serde default of an optional score: NaN, "not computed". The derive default of an

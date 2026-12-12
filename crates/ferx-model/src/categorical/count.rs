@@ -112,6 +112,9 @@ pub fn count_endpoints(
 
 /// One count record as seen by [`for_each_count_param`].
 pub struct CountRecordEval<'a> {
+    /// Index into `Subject::obs_records`: the record's data-file row is
+    /// `Subject::record_row(idx)` (#3591).
+    idx: usize,
     /// Internal (occasion-shifted) clock, for any further evaluation on this record.
     model_time: f64,
     /// The covariate map the parameters were evaluated with.
@@ -143,6 +146,7 @@ pub fn for_each_count_param<F>(
         let covariates = subject.record_cov(snaps, idx);
         let raw = with_model_time(*time, || param_fn(theta, eta, covariates));
         f(CountRecordEval {
+            idx,
             model_time: *time,
             covariates,
             raw_time: *raw_time,
@@ -278,6 +282,7 @@ pub fn simulate_count<R: rand::Rng>(
                 ipred: lambda,
                 outcome: crate::types::SimOutcome::Count { count },
                 mixnum: None,
+                row: subject.record_row(r.idx),
             });
         });
         if n_skipped > 0 {
@@ -358,6 +363,7 @@ pub fn count_diagnostics(
                 pred: pop.map_or(f64::NAN, |(l, _)| l),
                 ipred,
                 iwres,
+                row: subject.record_row(r.idx),
             });
         });
     }

@@ -2211,3 +2211,21 @@ fn simulate_refuses_an_unknown_output_name() {
     assert_eq!(err.code(), Some("E_OUTPUT_UNKNOWN_COLUMN"), "{err}");
     assert!(err.to_string().contains("`NOPE`"), "{err}");
 }
+
+/// `ROW` is the sdtab's data-file row (#3591): a `[derived] ROW` is refused as a built-in
+/// name, and an `[output] ROW` is ignored with the duplicate warning instead of writing a
+/// second `ROW` header. Mutation: drop `ROW` from either table; its assertion dies.
+#[test]
+fn row_is_a_reserved_sdtab_column() {
+    let msg = match parse_full_model(&base_with_extra("[derived]\n  ROW = V / V")) {
+        Err(e) => e,
+        Ok(_) => panic!("a [derived] ROW must be refused"),
+    };
+    assert!(msg.contains("`ROW` conflicts with a built-in sdtab column"), "{msg}");
+
+    let model = parse_full_model(&base_with_extra("[output]\n  ROW")).expect("parse ok").model;
+    let diags = check_model_data(&model, &one_dose_population());
+    let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"W_OUTPUT_DUPLICATE"), "{codes:?}");
+    assert!(!codes.contains(&"E_OUTPUT_UNKNOWN_COLUMN"), "{codes:?}");
+}

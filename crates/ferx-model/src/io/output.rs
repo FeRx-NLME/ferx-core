@@ -2176,9 +2176,21 @@ fn sdtab_rows(
     let any_discrete = result.subjects.iter().any(has_endpoint_rows);
     let any_multicmt =
         any_discrete || population.subjects.iter().any(|s| s.obs_cmts.iter().any(|&c| c != 1));
+    // `ROW` (#3591): written when some row knows its data-file row, so a population built
+    // in memory keeps the table it had.
+    #[cfg(feature = "survival")]
+    let tte_has_row = |s: &SubjectResult| s.tte_rows.iter().any(|r| r.row.is_some());
+    #[cfg(not(feature = "survival"))]
+    let tte_has_row = |_: &SubjectResult| false;
+    let any_row = population.subjects.iter().any(|s| !s.obs_rows.is_empty())
+        || result
+            .subjects
+            .iter()
+            .any(|s| s.discrete_rows.iter().any(|r| r.row.is_some()) || tte_has_row(s));
 
     let mut ids = Vec::with_capacity(n_total);
     let mut row_subject = Vec::with_capacity(n_total);
+    let mut row_col = Vec::with_capacity(n_total);
     let mut times = Vec::with_capacity(n_total);
     let mut dvs = Vec::with_capacity(n_total);
     let mut cens_col = Vec::with_capacity(n_total);
@@ -2220,6 +2232,7 @@ fn sdtab_rows(
         for j in 0..sr.ipred.len() {
             ids.push(sr.id.parse::<f64>().unwrap_or(si as f64 + 1.0));
             row_subject.push(si);
+            row_col.push(row_cell(subj.obs_row(j)));
             // Raw data TIME (joins back to the input CSV and covtab); falls back to
             // `obs_times` for in-memory subjects.
             times.push(subj.readout_time(j));
@@ -2254,8 +2267,11 @@ fn sdtab_rows(
         }
     }
 
-    let mut cols =
-        vec![("ID".to_string(), ids), ("TIME".to_string(), times), ("DV".to_string(), dvs)];
+    let mut cols = vec![("ID".to_string(), ids)];
+    if any_row {
+        cols.push((ROW_COLUMN.to_string(), row_col));
+    }
+    cols.extend([("TIME".to_string(), times), ("DV".to_string(), dvs)]);
     if any_cens {
         cols.push(("CENS".to_string(), cens_col));
     }
@@ -2401,6 +2417,15 @@ fn sdtab_rows(
     (cols, row_subject)
 }
 
+/// The sdtab column holding each row's 1-based data-file row (#3591), the key a row joins
+/// back to its data record on.
+pub const ROW_COLUMN: &str = "ROW";
+
+/// A `ROW` cell: the row number, or NaN (an empty cell) when the row has none.
+fn row_cell(row: Option<usize>) -> f64 {
+    row.map_or(f64::NAN, |r| r as f64)
+}
+
 /// Whether `[output]` asked for `MIXNUM` on a `[mixture]` model (#2784), written by
 /// `compute_extra_output_columns` as an extra column of that name.
 fn mixnum_requested(result: &FitResult) -> bool {
@@ -2440,6 +2465,7 @@ fn append_discrete_rows(
                         row_subject.push(si);
                         sr.id.parse::<f64>().unwrap_or(si as f64 + 1.0)
                     }
+                    ROW_COLUMN => row_cell(row.row),
                     "TIME" => row.time,
                     "DV" => row.dv,
                     "CMT" => row.cmt as f64,
@@ -2500,6 +2526,7 @@ fn append_tte_rows(
                         row_subject.push(si);
                         sr.id.parse::<f64>().unwrap_or(si as f64 + 1.0)
                     }
+                    ROW_COLUMN => row_cell(row.row),
                     "TIME" => row.time,
                     "DV" => row.dv,
                     "CMT" => row.cmt as f64,
@@ -5757,6 +5784,7 @@ pub mod tests {
             pred: 0.5,
             ipred: 0.6,
             iwres: 0.8,
+            row: None,
         });
         let result = minimal_sdtab_result(vec![s0]);
         let mut p0 = sdtab_subject("1", 1, vec![1]);
@@ -5828,6 +5856,7 @@ pub mod tests {
             pred: 0.5,
             ipred: 0.6,
             iwres: 0.8,
+            row: None,
         });
         let result = minimal_sdtab_result(vec![s0]);
         let population = Population {
@@ -5970,6 +5999,7 @@ pub mod tests {
             deviance: -0.5,
             pit: (-dh).exp(),
             npde: f64::NAN,
+            row: None,
         }
     }
 
@@ -6022,6 +6052,7 @@ pub mod tests {
             pred: 0.5,
             ipred: 0.6,
             iwres: 0.8,
+            row: None,
         });
         s0.tte_rows.push(tte_row(7.0, 1.0, 0.25));
         let mut s1 = sdtab_subject_result("2", 1);
@@ -6383,6 +6414,7 @@ pub mod tests {
             pred: 0.5,
             ipred: 0.6,
             iwres: 0.8,
+            row: None,
         };
         let s0 = sdtab_subject_result("A", 1);
         let mut s1 = sdtab_subject_result("B7", 2);
@@ -6416,6 +6448,7 @@ pub mod tests {
             pred: 0.5,
             ipred: 0.6,
             iwres: 0.8,
+            row: None,
         });
         let mut s1 = sdtab_subject_result("B7", 1);
         s1.tte_rows.push(tte_row(5.0, 1.0, 0.5));

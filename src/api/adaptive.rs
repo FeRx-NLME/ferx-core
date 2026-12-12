@@ -1661,6 +1661,7 @@ where
                             ipred: pred,
                             outcome: SimOutcome::Continuous { value: pred },
                             mixnum: class.mixnum(),
+                            row: subject.obs_row(j),
                         });
                     }
 

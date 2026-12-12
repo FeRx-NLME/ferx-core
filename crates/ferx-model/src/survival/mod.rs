@@ -673,6 +673,8 @@ pub fn tte_record_diagnostics(
             deviance,
             pit,
             npde: f64::NAN,
+            // Set by the caller, which holds the subject's record rows (#3591).
+            row: None,
         });
     }
     rows
@@ -1207,6 +1209,8 @@ pub fn simulate_rtte_stream<R: rand::Rng>(
                 ipred: f64::NAN,
                 outcome: SimOutcome::Event { time, observed },
                 mixnum: None, // stamped by the caller that holds the class (#2372)
+                // A sampled event time is no record's (#3591).
+                row: None,
             });
         };
 
@@ -1399,6 +1403,8 @@ pub fn simulate_tte_reporting<R: rand::Rng>(
             ipred: f64::NAN,
             outcome: SimOutcome::Event { time, observed },
             mixnum: None, // stamped by the caller that holds the class (#2372)
+            // A sampled event time is no record's (#3591).
+            row: None,
         });
     };
 

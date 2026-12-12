@@ -626,6 +626,9 @@ pub fn run_model_simulate_with_overrides(
             doses: vec![DoseEvent::new(0.0, sim_spec.dose_amt, sim_spec.dose_cmt, 0.0, false, 0.0)],
             obs_times: if model_has_continuous { sim_spec.obs_times.clone() } else { Vec::new() },
             obs_raw_times: Vec::new(),
+            // A `[simulation]` design has no data file, so no row to report (#3591).
+            obs_rows: Vec::new(),
+            record_rows: Vec::new(),
             observations: vec![0.0; n_gauss],
             obs_cmts: vec![1; n_gauss],
             covariates: subject_covariates(i),

@@ -1712,6 +1712,7 @@ pub ferx_model::sim_result::SimulationResult::id: alloc::string::String
 pub ferx_model::sim_result::SimulationResult::ipred: f64
 pub ferx_model::sim_result::SimulationResult::mixnum: core::option::Option<usize>
 pub ferx_model::sim_result::SimulationResult::outcome: ferx_model::types::SimOutcome
+pub ferx_model::sim_result::SimulationResult::row: core::option::Option<usize>
 pub ferx_model::sim_result::SimulationResult::sim: usize
 pub ferx_model::sim_result::SimulationResult::time: f64
 pub fn ferx_model::stats::convergence::effective_sample_size(chains: &[alloc::vec::Vec<f64>]) -> f64
@@ -2698,6 +2699,7 @@ pub ferx_model::types::DiscreteObsDiagnostic::dv: f64
 pub ferx_model::types::DiscreteObsDiagnostic::ipred: f64
 pub ferx_model::types::DiscreteObsDiagnostic::iwres: f64
 pub ferx_model::types::DiscreteObsDiagnostic::pred: f64
+pub ferx_model::types::DiscreteObsDiagnostic::row: core::option::Option<usize>
 pub ferx_model::types::DiscreteObsDiagnostic::time: f64
 pub struct ferx_model::types::DoseAttrMap
 impl ferx_model::types::DoseAttrMap
@@ -3387,6 +3389,7 @@ pub ferx_model::types::Subject::obs_l2: alloc::vec::Vec<i64>
 pub ferx_model::types::Subject::obs_raw_times: alloc::vec::Vec<f64>
 pub ferx_model::types::Subject::obs_records: alloc::vec::Vec<ferx_model::types::ObsRecord>
 pub ferx_model::types::Subject::obs_rgroup: alloc::vec::Vec<u32>
+pub ferx_model::types::Subject::obs_rows: alloc::vec::Vec<usize>
 pub ferx_model::types::Subject::obs_times: alloc::vec::Vec<f64>
 pub ferx_model::types::Subject::observations: alloc::vec::Vec<f64>
 pub ferx_model::types::Subject::occasions: alloc::vec::Vec<u32>
@@ -3394,6 +3397,7 @@ pub ferx_model::types::Subject::pk_only_covariates: alloc::vec::Vec<std::collect
 pub ferx_model::types::Subject::pk_only_occasions: alloc::vec::Vec<u32>
 pub ferx_model::types::Subject::pk_only_raw_times: alloc::vec::Vec<f64>
 pub ferx_model::types::Subject::pk_only_times: alloc::vec::Vec<f64>
+pub ferx_model::types::Subject::record_rows: alloc::vec::Vec<usize>
 pub ferx_model::types::Subject::reset_covariates: alloc::vec::Vec<std::collections::hash::map::HashMap<alloc::string::String, f64>>
 pub ferx_model::types::Subject::reset_occasions: alloc::vec::Vec<u32>
 pub ferx_model::types::Subject::reset_period_times: alloc::vec::Vec<(f64, f64)>
@@ -3411,9 +3415,11 @@ pub fn ferx_model::types::Subject::has_ss_doses(&self) -> bool
 pub fn ferx_model::types::Subject::has_state_events(&self) -> bool
 pub fn ferx_model::types::Subject::has_tv_covariates(&self) -> bool
 pub fn ferx_model::types::Subject::obs_cov(&self, j: usize) -> &std::collections::hash::map::HashMap<alloc::string::String, f64>
+pub fn ferx_model::types::Subject::obs_row(&self, j: usize) -> core::option::Option<usize>
 pub fn ferx_model::types::Subject::occasion_first_dose_time(&self, obs_time: f64) -> f64
 pub fn ferx_model::types::Subject::pk_only_cov(&self, m: usize) -> &std::collections::hash::map::HashMap<alloc::string::String, f64>
 pub fn ferx_model::types::Subject::readout_time(&self, j: usize) -> f64
+pub fn ferx_model::types::Subject::record_row(&self, r: usize) -> core::option::Option<usize>
 pub fn ferx_model::types::Subject::reset_cov(&self, r: usize) -> &std::collections::hash::map::HashMap<alloc::string::String, f64>
 pub fn ferx_model::types::Subject::time_after_dose(&self, j: usize) -> f64
 pub fn ferx_model::types::Subject::time_varying_covariate_names(&self) -> alloc::vec::Vec<alloc::string::String>
@@ -3454,6 +3460,7 @@ pub ferx_model::types::TteObsDiagnostic::dv: f64
 pub ferx_model::types::TteObsDiagnostic::martingale: f64
 pub ferx_model::types::TteObsDiagnostic::npde: f64
 pub ferx_model::types::TteObsDiagnostic::pit: f64
+pub ferx_model::types::TteObsDiagnostic::row: core::option::Option<usize>
 pub ferx_model::types::TteObsDiagnostic::time: f64
 pub struct ferx_model::types::TypicalValue
 pub ferx_model::types::TypicalValue::parameter: alloc::string::String

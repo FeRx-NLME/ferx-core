@@ -192,6 +192,7 @@ pub fn for_each_binary_lp<F>(
             let covariates = snaps.and_then(|s| s.get(idx)).unwrap_or(baseline);
             let lp = with_model_time(*time, || lp_fn(theta, eta, covariates));
             f(BinaryRecordLp {
+                idx,
                 model_time: *time,
                 covariates,
                 raw_time: *raw_time,
@@ -211,6 +212,9 @@ pub fn for_each_binary_lp<F>(
 /// The predictor itself is always evaluated on the internal clock; only reporting uses
 /// this field.
 pub struct BinaryRecordLp<'a> {
+    /// Index into the walked `records` (a subject's `obs_records`): its data-file row is
+    /// `Subject::record_row(idx)` (#3591).
+    idx: usize,
     /// Internal (occasion-shifted) clock — what `with_model_time` must be given for any
     /// *further* predictor evaluation on this record, so it agrees with `lp` above.
     model_time: f64,
@@ -554,6 +558,7 @@ pub fn simulate_binary<R: rand::Rng>(
                     ipred: p,
                     outcome: crate::types::SimOutcome::Category { state },
                     mixnum: None, // stamped by the caller that holds the class (#2372)
+                    row: subject.record_row(r.idx),
                 });
             },
         );
@@ -684,6 +689,7 @@ pub fn binary_diagnostics(
                     pred,
                     ipred: p,
                     iwres: binary_pearson_residual(y, p, q),
+                    row: subject.record_row(r.idx),
                 });
             },
         );
