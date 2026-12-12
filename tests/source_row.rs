@@ -26,15 +26,20 @@ fn prepare(dir: &Path, model: &str, csv: &str) -> ferx_core::PreparedRun {
     ferx_core::prepare_run(m.to_str().unwrap(), Some(d.to_str().unwrap())).unwrap()
 }
 
-/// The fit's sdtab as rows of `(column → value)`.
-fn sdtab_rows(p: &ferx_core::PreparedRun) -> Vec<BTreeMap<String, f64>> {
+/// A fit of a few outer iterations: enough for an sdtab.
+fn short_fit(p: &ferx_core::PreparedRun) -> ferx_core::FitResult {
     let options = ferx_core::FitOptions {
         outer_maxiter: 2,
         run_covariance_step: false,
         verbose: false,
         ..p.parsed.fit_options.clone()
     };
-    let fit = ferx_core::fit(&p.parsed.model, &p.population, &p.init_params, &options).unwrap();
+    ferx_core::fit(&p.parsed.model, &p.population, &p.init_params, &options).unwrap()
+}
+
+/// The fit's sdtab as rows of `(column → value)`.
+fn sdtab_rows(p: &ferx_core::PreparedRun) -> Vec<BTreeMap<String, f64>> {
+    let fit = short_fit(p);
     let cols = ferx_core::io::output::sdtab(&fit, &p.population);
     (0..cols[0].1.len())
         .map(|i| cols.iter().map(|(name, v)| (name.clone(), v[i])).collect())
@@ -99,6 +104,15 @@ ID,TIME,AMT,DV,CMT,EVID,MDV,DROP
     let sdtab = sdtab_rows(&p);
     let sd: Vec<f64> = sdtab.iter().map(|r| r["ROW"]).collect();
     assert_eq!(sd, [2.0, 4.0, 5.0, 7.0]);
+
+    // The CSV writes a row number as an integer, so it joins without float formatting.
+    let fit = short_fit(&p);
+    let out = dir.path().join("sdtab.csv");
+    ferx_core::io::output::write_sdtab_csv(&fit, &p.population, out.to_str().unwrap()).unwrap();
+    let written = std::fs::read_to_string(&out).unwrap();
+    let rows = records(&written);
+    let cells: Vec<&str> = rows.values().map(|r| r["ROW"].as_str()).collect();
+    assert_eq!(cells, ["2", "4", "5", "7"]);
 }
 
 /// A population built in memory has no file rows: `simulate()` rows carry `None`, and the

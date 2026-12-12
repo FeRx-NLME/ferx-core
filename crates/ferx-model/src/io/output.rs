@@ -2605,6 +2605,9 @@ pub fn write_sdtab_csv(
                     csv_escape(&result.subjects[row_subject[row]].id)
                 } else if !v.is_finite() {
                     String::new()
+                } else if name == ROW_COLUMN {
+                    // A row number, written exactly so it joins as an integer (#3591).
+                    format!("{v:.0}")
                 } else {
                     format!("{:.6}", v)
                 }
