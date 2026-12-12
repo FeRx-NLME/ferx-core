@@ -957,8 +957,10 @@ fn final_check_on_a_kink(scale: f64, adopt: bool) -> (f64, f64, f64, Vec<String>
 /// incumbent reported, under both Gauss–Newton (`adopt = false`) and the trust region.
 ///
 /// Mutations: the `keep_held_in_solve` call in `final_ebe_check` deleted reddens it on the
-/// `units worse` warning; the screen and stall IDs left on a kept subject redden it on the
-/// screen assertion.
+/// `units worse` warning; the screen ID left on a kept subject reddens it on the screen
+/// assertion. S1 has no stall here, so the stall half of the ID removal is pinned by
+/// `the_verified_stop_keeps_the_held_modes_only_where_certified_and_its_flags_follow`, through
+/// the shared `keep_held_in_solve`.
 #[test]
 fn final_ebe_check_keeps_the_incumbents_mode_the_cold_solve_found() {
     for adopt in [false, true] {
