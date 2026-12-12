@@ -151,10 +151,11 @@ grid, so a `[simulation]` block needs `times`.
 `predict_categorical()` returns `Prediction::Rate { lambda, size }` for a count record
 (`size` is `None` for a Poisson endpoint); `Prediction::prob(k)` turns it into `P(Y = k)`.
 
-**From R (ferx-r).** As for a binary endpoint, R has no binding over
-`predict_categorical()` yet (FeRx-NLME/ferx-r#274, planned for 0.6.0) and no VPC for a
-count endpoint: summarise `ferx_simulate()`'s `DV_SIM` on the count CMT (its mean, or
-`mean(DV_SIM == k)` for `P(Y = k)`) instead.
+**From R (ferx-r).** As for a binary endpoint, R has no binding over `predict_categorical()`
+yet (FeRx-NLME/ferx-r#274, planned for 0.6.0) and `ferx_vpc()` takes no count endpoint.
+`ferx_simulate()` returns each count record's draw in `DV_SIM` and its mean `λ` in `IPRED`.
+Over replicates, the mean of either (or `mean(DV_SIM == k)` for `P(Y = k)`) is averaged over
+the random effects, so it is neither the `PRED` nor the `IPRED` of the sdtab below.
 
 ## Diagnostics (sdtab)
 
