@@ -115,6 +115,24 @@ ID,TIME,AMT,DV,CMT,EVID,MDV,DROP
     assert_eq!(cells, ["2", "4", "5", "7"]);
 }
 
+/// A data column named `ROW` is kept the way `W_OUTPUT_DUPLICATE` advises: renamed in
+/// `[data]` and listed under the new name, it is echoed beside ferx's own `ROW`.
+/// Mutation: drop the rename (the model no longer finds `SRCROW`).
+#[test]
+fn a_data_column_named_row_is_echoed_after_a_rename() {
+    let csv = "\
+ID,TIME,AMT,DV,CMT,EVID,MDV,DROP,ROW
+1,0,100,.,1,1,1,0,101
+1,1,.,5.0,2,0,0,0,102
+1,2,.,4.0,2,0,0,0,103
+";
+    let model = format!("{PK_MODEL}\n[data]\n  SRCROW = ROW\n\n[output]\n  SRCROW\n");
+    let dir = tempfile::tempdir().unwrap();
+    let p = prepare(dir.path(), &model, csv);
+    let rows: Vec<(f64, f64)> = sdtab_rows(&p).iter().map(|r| (r["ROW"], r["SRCROW"])).collect();
+    assert_eq!(rows, [(2.0, 102.0), (3.0, 103.0)]);
+}
+
 /// A population built in memory has no file rows: `simulate()` rows carry `None`, and the
 /// sdtab has no `ROW` column (the table it always had).
 #[test]
@@ -256,8 +274,10 @@ ID,TIME,AMT,DV,CMT,EVID,MDV,DROP
     /// A sampled event time is no record's, so a simulated TTE row has no `ROW`. The sdtab's
     /// TTE rows do: an exact event its own row (1), an interval its `DV = 2` right bound (3,
     /// not the `DV = 0` left bound 2), a right censor its `DV = 0` row whether the end of the
-    /// subject (4) or a later row (5, closed by the event on row 6) flushes it. Mutations: a
-    /// flushed censor taking the flushing row (5 reads 6), an interval its left bound.
+    /// subject (4), a later event (5, closed by the event on row 6) or a later censor (7,
+    /// closed by the censor on row 8) flushes it. Mutations: a censor flushed by an event or
+    /// by a censor taking the flushing row (5 reads 6, 7 reads 8), an interval its left
+    /// bound.
     #[test]
     fn tte_rows_have_no_row_in_simulate_and_their_record_row_in_sdtab() {
         let csv = "\
@@ -268,12 +288,15 @@ ID,TIME,DV,EVID,AMT,CMT,MDV
 3,30,0,0,0,2,0
 4,3,0,0,0,2,0
 4,8,1,0,0,2,0
+5,2,0,0,0,2,0
+5,4,0,0,0,2,0
+5,6,1,0,0,2,0
 ";
         let dir = tempfile::tempdir().unwrap();
         let p = prepare(dir.path(), TTE_MODEL, csv);
         let records: Vec<&[usize]> =
             p.population.subjects.iter().map(|s| s.record_rows.as_slice()).collect();
-        assert_eq!(records, [&[1][..], &[3], &[4], &[5, 6]]);
+        assert_eq!(records, [&[1][..], &[3], &[4], &[5, 6], &[7, 8, 9]]);
 
         let sims =
             ferx_core::simulate_with_seed(&p.parsed.model, &p.population, &p.init_params, 1, 3)
@@ -282,7 +305,70 @@ ID,TIME,DV,EVID,AMT,CMT,MDV
         assert!(sims.iter().all(|s| s.row.is_none()), "a sampled TTE row has no ROW");
 
         let sd: Vec<f64> = sdtab_rows(&p).iter().map(|r| r["ROW"]).collect();
-        assert_eq!(sd, [1.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(sd, [1.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+    }
+
+    /// A TTE record behind a binary record of the same subject takes its own row: the sdtab
+    /// looks the row up by the record's index among all of the subject's records, not by its
+    /// position among the TTE ones. Mutation: index by TTE position (the event on row 3
+    /// reads row 2, the binary record before it).
+    #[test]
+    fn a_tte_record_behind_a_binary_record_takes_its_own_row() {
+        let model = format!(
+            "{TTE_MODEL}
+[binary_model]
+  cmt   = 3
+  logit = log(TVLAMBDA) + ETA_LAMBDA
+"
+        );
+        let csv = "\
+ID,TIME,DV,EVID,AMT,CMT,MDV
+1,1,1,0,0,3,0
+1,2,0,0,0,3,0
+1,7.25,1,0,0,2,0
+2,1,0,0,0,3,0
+2,9,0,0,0,2,0
+";
+        let dir = tempfile::tempdir().unwrap();
+        let p = prepare(dir.path(), &model, csv);
+        let fit = short_fit(&p);
+        let tte: Vec<(String, Option<usize>)> = fit
+            .subjects
+            .iter()
+            .flat_map(|s| s.tte_rows.iter().map(|t| (s.id.clone(), t.row)))
+            .collect();
+        assert_eq!(tte, [("1".into(), Some(3)), ("2".into(), Some(5))]);
+    }
+
+    /// A fit whose only rows from the file are binary records writes the sdtab `ROW` column:
+    /// the column is kept when a discrete row has one, not only a Gaussian or TTE row.
+    /// Mutation: decide the column on Gaussian and TTE rows alone (the column is omitted).
+    #[test]
+    fn a_binary_only_fit_writes_the_row_column() {
+        let model = r"
+[parameters]
+  theta TVP(0.0, -10.0, 10.0)
+  omega ETA_P ~ 0.09
+
+[binary_model]
+  cmt   = 3
+  logit = TVP + ETA_P
+
+[fit_options]
+  method = laplace
+";
+        let csv = "\
+ID,TIME,DV,MDV,CMT
+1,1,1,0,3
+1,2,0,0,3
+2,1,0,0,3
+2,2,1,0,3
+";
+        let dir = tempfile::tempdir().unwrap();
+        let p = prepare(dir.path(), model, csv);
+        assert!(p.population.subjects.iter().all(|s| s.obs_rows.is_empty()), "premise");
+        let sd: Vec<f64> = sdtab_rows(&p).iter().map(|r| r["ROW"]).collect();
+        assert_eq!(sd, [1.0, 2.0, 3.0, 4.0]);
     }
 
     /// A DTMM chain's simulated rows name their records, across a dropped record in the
