@@ -174,10 +174,11 @@ pub mod parser {
         #[allow(unused_imports)]
         pub(crate) use ferx_model::parser::model_parser::*;
         pub use ferx_model::parser::model_parser::{
-            apply_fit_option, apply_method_option, known_block_names, parse_method_token,
-            DataBindings, IndivParamPartials, IndivParamProgram, LevelBinding, LevelBindings,
-            LevelBlockDecl, LevelContrast, OdeOutputProgram, OdeRhsProgram, ParseBindings,
-            RuvMagDerivProgram, ScaleDerivProgram, ThetaBlocks, NN_WEIGHT_DIRECT_REFERENCE_MARKER,
+            apply_fit_option, apply_method_option, known_block_names, parse_fit_options,
+            parse_method_token, zero_fix_drops, DataBindings, IndivParamPartials,
+            IndivParamProgram, LevelBinding, LevelBindings, LevelBlockDecl, LevelContrast,
+            OdeOutputProgram, OdeRhsProgram, ParseBindings, RuvMagDerivProgram, ScaleDerivProgram,
+            ThetaBlocks, ZeroFixDrops, NN_WEIGHT_DIRECT_REFERENCE_MARKER,
             ODE_INIT_REJECTED_BUILTINS, ODE_INIT_SCOPE_BUILTINS,
         };
         // The entry points that can reach `[priors] from_fit`: each installs the `.fitrx`

@@ -37714,6 +37714,100 @@ fn a_multi_line_zero_fix_block_kappa_goes_whole() {
     assert_eq!(with_omega.kappa_names, ["KAPPA_CL"]);
 }
 
+/// `zero_fix_drops` (#3583) names what the parse takes out, through the `ferx_core` re-export
+/// ferx-r calls: an all-placeholder model under `focei` loses every η and under `gn_hybrid` none,
+/// a model's only κ stays while a second κ lets a placeholder go, a `[mixture]` keeps its only η
+/// but not a second, unread placeholder, and the answer agrees with the parse's note in each
+/// case: the parse removes these names and no others. Mutation: route `zero_fix_drops` past
+/// `may_drop_every_eta` (select on η count alone) and the `gn_hybrid` and `[mixture], only η`
+/// rows redden; past the κ guard, the lone-κ row.
+#[test]
+fn zero_fix_drops_names_what_the_parse_takes_out() {
+    use crate::parser::model_parser::{zero_fix_drops, ZeroFixDrops};
+    let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let all_zero = "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(12.0, 1.0, 500.0)\n  \
+        omega ETA_Z1 ~ 0.0 FIX\n  omega ETA_Z2 ~ 0.0 FIX\n  sigma PROP ~ 0.1 (sd)\n\
+        [individual_parameters]\n  CL = TVCL * exp(ETA_Z1)\n  V = TVV * exp(ETA_Z2)\n\
+        [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ proportional(PROP)\n";
+    let mixture_sum = MIXTURE_2CLASS
+        .replace("  omega ETA_CL ~ 0.1\n", "  omega ETA_CL ~ 0.1\n  omega ETA_Z1 ~ 0.0 FIX\n")
+        .replace("TVCL1 * exp(ETA_CL)", "TVCL1 * exp(ETA_CL + ETA_Z1)");
+    let mixture_all_zero = MIXTURE_2CLASS
+        .replace("  omega ETA_CL ~ 0.1\n", "  omega ETA_CL ~ 0.0 FIX\n")
+        .replace("  omega(2) ETA_CL ~ 0.4\n", "");
+    let kappa_src = |decl: &str, cl: &str| zero_eta_src(decl, cl, "TVV * exp(ETA_V)", "");
+    // Each row: the source, what `zero_fix_drops` names, and the η and κ count the parse keeps
+    // (so the parse removed nothing beyond the names).
+    let cases: Vec<(&str, String, ZeroFixDrops, usize, usize)> = vec![
+        (
+            "all placeholders, focei",
+            format!("{all_zero}[fit_options]\n  method = focei\n"),
+            ZeroFixDrops { etas: names(&["ETA_Z1", "ETA_Z2"]), kappas: vec![] },
+            0,
+            0,
+        ),
+        (
+            "all placeholders, gn_hybrid",
+            format!("{all_zero}[fit_options]\n  method = gn_hybrid\n"),
+            ZeroFixDrops::default(),
+            2,
+            0,
+        ),
+        (
+            "lone kappa",
+            kappa_src("  kappa KAPPA_Z ~ 0.0 FIX\n", "TVCL * exp(ETA_CL + KAPPA_Z)"),
+            ZeroFixDrops::default(),
+            2,
+            1,
+        ),
+        (
+            "kappa beside a kept kappa",
+            kappa_src(
+                "  kappa KAPPA_CL ~ 0.01\n  kappa KAPPA_Z ~ 0.0 FIX\n",
+                "TVCL * exp(ETA_CL + KAPPA_CL + KAPPA_Z)",
+            ),
+            ZeroFixDrops { etas: vec![], kappas: names(&["KAPPA_Z"]) },
+            2,
+            1,
+        ),
+        ("[mixture], only η", mixture_all_zero, ZeroFixDrops::default(), 1, 0),
+        (
+            "[mixture], second η",
+            mixture_sum,
+            ZeroFixDrops { etas: names(&["ETA_Z1"]), kappas: vec![] },
+            1,
+            0,
+        ),
+    ];
+    for (name, src, want, n_eta, n_kappa) in &cases {
+        let got = zero_fix_drops(src).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(&got, want, "{name}");
+        // The parse takes out exactly these: its note names them, and they are not in the model.
+        let m = parse_model_string(src).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let kept = (m.eta_names.len(), m.kappa_names.len());
+        assert_eq!(kept, (*n_eta, *n_kappa), "{name}: {:?} {:?}", m.eta_names, m.kappa_names);
+        for n in want.etas.iter().chain(&want.kappas) {
+            assert!(!m.eta_names.contains(n) && !m.kappa_names.contains(n), "{name}: {n}");
+            assert!(dropped_note(&m).is_some_and(|t| t.contains(n.as_str())), "{name}: {n}");
+        }
+        if want == &ZeroFixDrops::default() {
+            assert!(dropped_note(&m).is_none(), "{name}: {:?}", dropped_note(&m));
+        }
+    }
+    // A file that fails after the zero-FIX pass still gets its answer: that is the file ferx-r's
+    // fallback reader sees. Only an `extract_blocks` failure is an error.
+    let broken = all_zero.replace("pk one_cpt_iv(cl=CL, v=V)", "pk no_such_model(cl=CL, v=V)");
+    assert!(parse_model_string(&broken).is_err(), "the fixture must fail to parse");
+    assert_eq!(zero_fix_drops(&broken).unwrap().etas, names(&["ETA_Z1", "ETA_Z2"]));
+    let unknown = zero_fix_drops(&format!("{all_zero}[no_such_block]\n  x = 1\n"));
+    assert!(unknown.is_err_and(|e| e.contains("Unknown block `[no_such_block]`")));
+    // `parse_fit_options` is exported beside it, for the method chain the same rule reads.
+    let fit =
+        crate::parser::model_parser::parse_fit_options(&["method = [focei, saem]".to_string()])
+            .unwrap();
+    assert_eq!(fit.method_chain(), [EstimationMethod::FoceI, EstimationMethod::Saem]);
+}
+
 /// An endpoint block's metadata is not an η whatever it spells: a placeholder named
 /// `exponential` goes, its hazard term with it, and `family = exponential` is left as written
 /// (#3201 review). Mutation: rewrite the whole line and the family reads `0`, so the parse fails.

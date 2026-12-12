@@ -13373,6 +13373,11 @@ pub fn apply_method_option(opts: &mut FitOptions, value: &str) -> Result<(), Str
     Ok(())
 }
 
+/// Read the lines of a `[fit_options]` block into [`FitOptions`], starting from the defaults.
+/// The lines are those [`extract_blocks`] holds for the block: trimmed, with blank lines and
+/// `#` / `//` comment tails already removed. Every line must be a `key = value` pair with a
+/// known key and a valid value, or the whole block is an `Err` naming the first line that is
+/// not (#1390). Exported for ferx-r's model reader (#3583).
 pub fn parse_fit_options(lines: &[String]) -> Result<FitOptions, String> {
     let mut opts = FitOptions::default();
     for line in lines {
@@ -20610,7 +20615,8 @@ fn expression_start(ty: &str, line: &str) -> usize {
 /// a model, `gn` is start-sensitive on one (`W_GN_NO_RANDOM_EFFECTS`), and the other methods
 /// (`gn_hybrid`, VI) are left as they were, so under those the placeholders stay. A method set
 /// at call time meets the no-random-effects refusal, which then names the placeholders. Returns
-/// the one `W_ZERO_FIX_ETA_DROPPED` note, or nothing.
+/// the one `W_ZERO_FIX_ETA_DROPPED` note, or nothing. Which placeholders go is
+/// [`select_zero_fix_etas`], also behind [`zero_fix_drops`].
 fn apply_zero_fix_etas(
     extracted: &mut ExtractedBlocks, level_bindings: &LevelBindings,
 ) -> Vec<String> {
@@ -20618,7 +20624,104 @@ fn apply_zero_fix_etas(
     if KeepZeroFixEtas::is_on() {
         return Vec::new();
     }
-    let Some(lines) = extracted.unnamed.get("parameters") else { return Vec::new() };
+    let Some(ZeroFixSelection { lines, drops, every }) =
+        select_zero_fix_etas(extracted, level_bindings)
+    else {
+        return Vec::new();
+    };
+    let ZeroFixDrops { etas, kappas: kappa_names } = drops;
+    let dropped: Vec<&String> = etas.iter().chain(&kappa_names).collect();
+    let decl = zero_fix_declaration();
+    let alt = dropped.iter().map(|n| regex::escape(n)).collect::<Vec<_>>().join("|");
+    let any_name = Regex::new(&format!(r"\b({alt})\b")).unwrap();
+    let kept = lines.into_iter().filter(|l| !(decl.is_match(l) && any_name.is_match(l))).collect();
+    extracted.unnamed.insert("parameters".to_string(), kept);
+    // A whole additive term goes: `x + NAME` and `x - NAME` before a closing `)`, `,`, `+`, `-`
+    // or the line's end (never `x + NAME * y`), and `NAME +` as the first term of a sum. What
+    // is left of the name (`NAME * y`, `exp(-NAME)`) reads as 0.
+    let trailing = Regex::new(&format!(r"([\w)])\s*[+-]\s*\b({alt})\b(\s*[)+,-]|\s*$)")).unwrap();
+    let leading = Regex::new(&format!(r"(^|[(,=])\s*-?\s*\b({alt})\b\s*\+\s*")).unwrap();
+    // Only the expression of a line is rewritten: an endpoint block's metadata (`family =
+    // exponential`, `states = [...]`, a transition's `A -> B`) is not an η, whatever its name.
+    let rewrite = |ty: &str, l: &mut String| {
+        let start = expression_start(ty, l);
+        let mut text = l[start..].to_string();
+        loop {
+            let next = trailing.replace_all(&text, "$1$3").into_owned();
+            let next = leading.replace_all(&next, "$1").into_owned();
+            if next == text {
+                break;
+            }
+            text = next;
+        }
+        *l = format!("{}{}", &l[..start], any_name.replace_all(&text, "0"));
+    };
+    for ty in ZERO_ETA_EXPRESSION_BLOCKS {
+        extracted.unnamed.get_mut(ty).into_iter().flatten().for_each(|l| rewrite(ty, l));
+        let named = extracted.named.get_mut(ty).into_iter().flat_map(|m| m.values_mut());
+        named.flatten().for_each(|l| rewrite(ty, l));
+    }
+    let none_left = if every {
+        " The model has no random effect left: it is fitted as a fixed-effects model, and a \
+         method that needs one is refused (#3381)."
+    } else {
+        ""
+    };
+    let kind = |word: &str, names: &[String]| {
+        (!names.is_empty()).then(|| format!("{word} {} ~ 0 FIX", names.join(", ")))
+    };
+    let what: Vec<String> =
+        [kind("omega", &etas), kind("kappa", &kappa_names)].into_iter().flatten().collect();
+    vec![format!(
+        "{ZERO_FIX_ETA_TOKEN}: {} {} held at 0 and removed from the model, as NONMEM holds \
+         `$OMEGA 0 FIX`: no row in Ω, Ω_IOV, the EBEs or the shrinkage tables, and a supplied \
+         Ω, omega_iov or per-subject η sized for the declared shape is refused (#3150).{none_left}",
+        what.join(" and "),
+        if dropped.len() == 1 { "is" } else { "are" },
+    )]
+}
+
+/// The `~ 0 FIX` placeholders `apply_zero_fix_etas` takes out of a model, by name, in the
+/// order its `W_ZERO_FIX_ETA_DROPPED` note names them (#3583): the η names (`omega`, then
+/// `block_omega`) and the κ names (`kappa`, then `block_kappa`). Both are empty when nothing goes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ZeroFixDrops {
+    pub etas: Vec<String>,
+    pub kappas: Vec<String>,
+}
+
+/// The placeholders the parse of `content` takes out of the model (see [`ZeroFixDrops`]), read
+/// by the same selection the parse runs, right after [`extract_blocks`] (#3583). It answers for
+/// a file whose later stages fail to parse, which is what a caller with its own fallback reader
+/// for such files (ferx-r's `ferx_model_inspect`) needs. Errors only where [`extract_blocks`]
+/// does. As in the parse itself, a `[parameters]` block that does not parse drops nothing, and
+/// a `[fit_options]` block that does not parse keeps every η of an all-placeholder model.
+pub fn zero_fix_drops(content: &str) -> Result<ZeroFixDrops, String> {
+    let extracted = extract_blocks(content)?;
+    Ok(select_zero_fix_etas(&extracted, &LevelBindings::default())
+        .map(|s| s.drops)
+        .unwrap_or_default())
+}
+
+/// What [`select_zero_fix_etas`] decided: the `[parameters]` logical lines, the names that go
+/// (never both empty), and whether they are every η of the model.
+struct ZeroFixSelection {
+    lines: Vec<String>,
+    drops: ZeroFixDrops,
+    every: bool,
+}
+
+/// The declaration line of an ω or κ, as [`apply_zero_fix_etas`] removes it.
+fn zero_fix_declaration() -> Regex {
+    Regex::new(r"(?i)^\s*(omega|block_omega|kappa|block_kappa)\b").unwrap()
+}
+
+/// Which placeholders [`apply_zero_fix_etas`] takes out, by the rules it documents; `None` when
+/// none goes.
+fn select_zero_fix_etas(
+    extracted: &ExtractedBlocks, level_bindings: &LevelBindings,
+) -> Option<ZeroFixSelection> {
+    let lines = extracted.unnamed.get("parameters")?;
     // One logical line per declaration, as `parse_parameters` reads them: a multi-line
     // `block_kappa (...) = [` ... `] FIX` is matched and removed whole.
     let lines = join_bracketed_lines(lines);
@@ -20628,17 +20731,17 @@ fn apply_zero_fix_etas(
         (l.contains("omega") || l.contains("kappa")) && l.contains("fix")
     };
     if !lines.iter().any(fixed_variance) {
-        return Vec::new();
+        return None;
     }
     let Ok((_, omegas, blocks, _, _, _, kappas, _, _, _, priors)) =
         parse_parameters(&lines, level_bindings)
     else {
-        return Vec::new();
+        return None;
     };
     // A mention in any case keeps the placeholder. η names bind case-sensitively, so a differently
     // cased mention reads as a covariate; matching it anyway only ever keeps more, never drops.
     let word = |n: &str| Regex::new(&format!(r"(?i)\b{}\b", regex::escape(n))).unwrap();
-    let decl = Regex::new(r"(?i)^\s*(omega|block_omega|kappa|block_kappa)\b").unwrap();
+    let decl = zero_fix_declaration();
     let expression_block = |ty: &String| ZERO_ETA_EXPRESSION_BLOCKS.contains(&ty.as_str());
     let goes = |name: &String| {
         let w = word(name);
@@ -20697,57 +20800,10 @@ fn apply_zero_fix_etas(
     if kappa_names.len() >= kappas.names_ordered.len() {
         kappa_names.clear();
     }
-    let dropped: Vec<&String> = etas.iter().chain(&kappa_names).collect();
-    if dropped.is_empty() {
-        return Vec::new();
+    if etas.is_empty() && kappa_names.is_empty() {
+        return None;
     }
-    let alt = dropped.iter().map(|n| regex::escape(n)).collect::<Vec<_>>().join("|");
-    let any_name = Regex::new(&format!(r"\b({alt})\b")).unwrap();
-    let kept = lines.into_iter().filter(|l| !(decl.is_match(l) && any_name.is_match(l))).collect();
-    extracted.unnamed.insert("parameters".to_string(), kept);
-    // A whole additive term goes: `x + NAME` and `x - NAME` before a closing `)`, `,`, `+`, `-`
-    // or the line's end (never `x + NAME * y`), and `NAME +` as the first term of a sum. What
-    // is left of the name (`NAME * y`, `exp(-NAME)`) reads as 0.
-    let trailing = Regex::new(&format!(r"([\w)])\s*[+-]\s*\b({alt})\b(\s*[)+,-]|\s*$)")).unwrap();
-    let leading = Regex::new(&format!(r"(^|[(,=])\s*-?\s*\b({alt})\b\s*\+\s*")).unwrap();
-    // Only the expression of a line is rewritten: an endpoint block's metadata (`family =
-    // exponential`, `states = [...]`, a transition's `A -> B`) is not an η, whatever its name.
-    let rewrite = |ty: &str, l: &mut String| {
-        let start = expression_start(ty, l);
-        let mut text = l[start..].to_string();
-        loop {
-            let next = trailing.replace_all(&text, "$1$3").into_owned();
-            let next = leading.replace_all(&next, "$1").into_owned();
-            if next == text {
-                break;
-            }
-            text = next;
-        }
-        *l = format!("{}{}", &l[..start], any_name.replace_all(&text, "0"));
-    };
-    for ty in ZERO_ETA_EXPRESSION_BLOCKS {
-        extracted.unnamed.get_mut(ty).into_iter().flatten().for_each(|l| rewrite(ty, l));
-        let named = extracted.named.get_mut(ty).into_iter().flat_map(|m| m.values_mut());
-        named.flatten().for_each(|l| rewrite(ty, l));
-    }
-    let none_left = if every {
-        " The model has no random effect left: it is fitted as a fixed-effects model, and a \
-         method that needs one is refused (#3381)."
-    } else {
-        ""
-    };
-    let kind = |word: &str, names: &[String]| {
-        (!names.is_empty()).then(|| format!("{word} {} ~ 0 FIX", names.join(", ")))
-    };
-    let what: Vec<String> =
-        [kind("omega", &etas), kind("kappa", &kappa_names)].into_iter().flatten().collect();
-    vec![format!(
-        "{ZERO_FIX_ETA_TOKEN}: {} {} held at 0 and removed from the model, as NONMEM holds \
-         `$OMEGA 0 FIX`: no row in Ω, Ω_IOV, the EBEs or the shrinkage tables, and a supplied \
-         Ω, omega_iov or per-subject η sized for the declared shape is refused (#3150).{none_left}",
-        what.join(" and "),
-        if dropped.len() == 1 { "is" } else { "are" },
-    )]
+    Some(ZeroFixSelection { lines, drops: ZeroFixDrops { etas, kappas: kappa_names }, every })
 }
 
 /// Whether [`apply_zero_fix_etas`] may take out every η of the model: every stage of its own
