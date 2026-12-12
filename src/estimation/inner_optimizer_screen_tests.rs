@@ -792,7 +792,10 @@ fn final_ebe_check_reports_both_directions_and_the_screen() {
 /// fixture bisects to Δ: the population totals tie. The scaled `H` is what stands in for
 /// #2646's measured case, an EBE that loses on the inner objective and wins on `log|H|`,
 /// and it is also what keeps the seeded re-solve from holding S2's best, so no whole
-/// candidate holds both subjects'.
+/// candidate holds both subjects'. S2's incumbent η̂ is also moved off the mode by
+/// `S2_OFF_MODE` (+0.291 in the individual objective, measured): at the cold η̂ itself the
+/// final check would give the cold solve back the held EBE (#3588), S2 would no longer
+/// mask S1, and the fixture would test a 15.6 basin shift instead.
 ///
 /// Mutations: the per-subject trigger dropped (the totals tie, so the cold solve is kept),
 /// the merged candidate dropped (a whole candidate is reported, Δ too high), and
@@ -801,6 +804,7 @@ fn final_ebe_check_reports_both_directions_and_the_screen() {
 /// nobody, and the cold solve stands.
 #[test]
 fn final_ebe_check_takes_each_subjects_lowest_when_the_totals_tie() {
+    const S2_OFF_MODE: f64 = 0.01;
     use crate::estimation::outer_optimizer::{
         final_ebe_check, final_inner_solve, score_final_ebes, EbeCandidate,
     };
@@ -833,8 +837,20 @@ fn final_ebe_check_takes_each_subjects_lowest_when_the_totals_tie() {
         etas[0] = trapped.0[0].clone();
         h_mats[0] = trapped.1[0].clone();
         h_mats[1] *= scale;
+        etas[1][0] += S2_OFF_MODE;
         score_final_ebes(&m, &population, params, (etas, h_mats, kappas), &opts)
     };
+    let s2_objective = |eta: &DVector<f64>| {
+        let s2 = &population.subjects[1];
+        let (theta, omega, sigma) = (&params.theta, &params.omega, &params.sigma.values);
+        2.0 * crate::stats::likelihood::individual_nll(&m, s2, theta, eta.as_slice(), omega, sigma)
+    };
+    let s2_off = s2_objective(&incumbent_at(1.0).0[1]) - s2_objective(&cold.0[1]);
+    assert!(
+        s2_off > 0.1,
+        "premise: S2's incumbent η̂ is off its mode in the individual objective, past the \
+         1e-3 bound under which #3588 gives the cold solve back the held EBE ({s2_off:.3e})"
+    );
     let gap = |scale: f64| incumbent_at(scale).3 - cold.3;
     assert!(gap(1.0) > 5.0, "premise: S1's modes differ ({})", gap(1.0));
     let (mut lo, mut hi) = (1e-3, 1.0);
@@ -901,6 +917,73 @@ fn final_ebe_check_takes_each_subjects_lowest_when_the_totals_tie() {
         w.iter().any(|w| w.contains("of 2 subjects (S1, S2)")),
         "both reported EBEs are the ones the screen moved: {w:?}"
     );
+}
+
+/// #3588: a final EBE check on the flip-flop pair whose incumbent is its own cold solve with
+/// S1's `H` scaled by `scale`: the same η̂, a lower term, the stand-in for a kink of a clipped
+/// prediction (as in `focei_pipeline_tests.rs`). Returns the reported and incumbent OFVs, the
+/// cold solve's, the warnings and `converged`.
+fn final_check_on_a_kink(scale: f64, adopt: bool) -> (f64, f64, f64, Vec<String>, bool) {
+    use crate::estimation::outer_optimizer::{
+        final_ebe_check, final_inner_solve, score_final_ebes,
+    };
+    use crate::estimation::parameterization::compute_mu_k;
+
+    let (m, opts) = model(CONFIGS[0].omega);
+    let population = flip_flop_population();
+    let params = &m.default_params;
+    let at = FitOptions { inner_screen: 100, inner_twin_seed: false, threads: Some(1), ..opts };
+    let mu_k = compute_mu_k(&m, &params.theta, at.mu_referencing);
+    let s = final_inner_solve(&m, &population, params, &mu_k, None, &at);
+    assert_eq!(s.screen_moved_ids, ["S1"], "premise: the screen moves S1");
+    let cold = score_final_ebes(
+        &m,
+        &population,
+        params,
+        (s.etas.clone(), s.h_mats.clone(), s.kappas.clone()),
+        &at,
+    );
+    let mut h_mats = s.h_mats;
+    h_mats[0] *= scale;
+    let incumbent = score_final_ebes(&m, &population, params, (s.etas, h_mats, s.kappas), &at);
+    let mut converged = true;
+    let (reported, w) =
+        final_ebe_check(&m, &population, params, incumbent.clone(), adopt, &at, &mut converged);
+    (reported.3, incumbent.3, cold.3, w, converged)
+}
+
+/// #3588: a cold solve on the incumbent's own mode, 7.67 worse only through the FOCE
+/// linearisation, is read as the incumbent: no `units worse`, no screen flag for S1, the
+/// incumbent reported, under both Gauss–Newton (`adopt = false`) and the trust region.
+///
+/// Mutations: the `keep_held_in_solve` call in `final_ebe_check` deleted reddens it on the
+/// `units worse` warning; the screen and stall IDs left on a kept subject redden it on the
+/// screen assertion.
+#[test]
+fn final_ebe_check_keeps_the_incumbents_mode_the_cold_solve_found() {
+    for adopt in [false, true] {
+        let (reported, incumbent, cold, w, converged) = final_check_on_a_kink(0.25, adopt);
+        assert!(cold - incumbent > 5.0, "premise: a material gap ({cold} vs {incumbent})");
+        assert!(!w.iter().any(|w| w.contains("units worse")), "adopt {adopt}: {w:?}");
+        assert!(!w.iter().any(|w| w.contains("Sobol screen")), "adopt {adopt}: {w:?}");
+        assert!(converged, "adopt {adopt}: {w:?}");
+        assert_eq!(reported, incumbent, "adopt {adopt}");
+    }
+}
+
+/// #3588 in the value reported: a same-mode cold solve 0.0295 worse, above
+/// `PLATEAU_OFV_THRESHOLD` and below `BASIN_SHIFT_ABS_TOL`, fires neither of the trust
+/// region's recovery triggers, so before #3588 it reported the cold term and S1's screen flag.
+///
+/// Mutation: the `keep_held_in_solve` call in `final_ebe_check` deleted reddens it on the
+/// reported value (the first assertion).
+#[test]
+fn the_trust_region_reports_the_incumbents_term_on_a_small_kink_gap() {
+    let (reported, incumbent, cold, w, converged) = final_check_on_a_kink(0.995, true);
+    assert_eq!(reported, incumbent, "the trust region reports the incumbent's term (cold {cold})");
+    let gap = cold - incumbent;
+    assert!(gap > 1e-3 && gap < 0.05, "premise: a gap no trigger sees ({gap})");
+    assert!(w.is_empty() && converged, "{w:?}");
 }
 
 /// #2646 under AGQ: the objective has no per-subject term to compare, so the whole

@@ -3614,23 +3614,37 @@ fn keep_held_at_verified_stop(
     let Some(inc) = held.filter(|inc| leg_certifies_a_stop(leg) && inc.xs == best_x) else {
         return 0;
     };
+    let held = (&inc.etas[..], &inc.h_mats[..], &inc.kappas[..]);
+    let kept = keep_held_in_solve(model, population, params, cold, held, options);
+    for &i in &kept {
+        if let Some(m) = cold.iov_scan_moved.get_mut(i) {
+            *m = inc.kappa_seeded.get(i).copied().unwrap_or(false);
+        }
+    }
+    kept.len()
+}
+
+/// [`keep_held_modes_cold_found`] applied to a cold solve `cold` against `held`, and the subjects
+/// it kept. A kept subject's flags follow its EBE (#3578 follow-up): the cold screen's and stall's
+/// IDs described the cold EBE, so they come off.
+fn keep_held_in_solve(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    cold: &mut FinalInnerSolve, held: EbeTriple<'_>, options: &FitOptions,
+) -> Vec<usize> {
     let (kept, _) = keep_held_modes_cold_found(
         model,
         population,
         params,
         (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
-        (&inc.etas, &inc.h_mats, &inc.kappas),
+        held,
         options,
     );
     for &i in &kept {
         let id = &population.subjects[i].id;
         cold.screen_moved_ids.retain(|x| x != id);
         cold.kink_stall_ids.retain(|x| x != id);
-        if let Some(m) = cold.iov_scan_moved.get_mut(i) {
-            *m = inc.kappa_seeded.get(i).copied().unwrap_or(false);
-        }
     }
-    kept.len()
+    kept
 }
 
 /// Whether a warm leg's return certifies the stop by NLopt's own tolerance test, the condition
@@ -3791,7 +3805,9 @@ fn inner_solve_polled(
 
 /// The final EBE check for an outer path that holds its optimizer's EBEs but no best-seen
 /// objective — Gauss–Newton and the trust region (#2097). A cold re-solve
-/// ([`final_inner_solve`]) is compared against `incumbent` on the NLopt leg's rules:
+/// ([`final_inner_solve`]) first gives back the incumbent's modes it found
+/// ([`keep_held_modes_cold_found`], #3588), then is compared against `incumbent` on the NLopt
+/// leg's rules:
 ///
 /// - cold **materially better** — `converged` demoted, [`ebe_basin_shift_warning`] (#1565);
 /// - cold **materially worse** or non-finite — [`ebe_start_dependence_warning`] (#833/#2646);
@@ -3810,7 +3826,10 @@ pub(crate) fn final_ebe_check(
         return (incumbent, Vec::new());
     }
     let mu_k = compute_mu_k(model, &params.theta, options.mu_referencing);
-    let cold_solve = final_inner_solve(model, population, params, &mu_k, None, options);
+    let mut cold_solve = final_inner_solve(model, population, params, &mu_k, None, options);
+    let held = (&incumbent.0[..], &incumbent.1[..], &incumbent.2[..]);
+    let n_kept =
+        keep_held_in_solve(model, population, params, &mut cold_solve, held, options).len();
     let (mut screen_moved_ids, mut kink_stall_ids) =
         (cold_solve.screen_moved_ids, cold_solve.kink_stall_ids);
     let cold = score_final_ebes(
@@ -3822,7 +3841,13 @@ pub(crate) fn final_ebe_check(
     );
     let (cold_ofv, incumbent_ofv) = (cold.3, incumbent.3);
     if options.verbose {
-        eprintln!("Cold EBE re-solve: OFV = {cold_ofv:.6} (optimizer's EBEs {incumbent_ofv:.6})");
+        let kept = match n_kept {
+            0 => String::new(),
+            n => format!(", {n} subject(s) on the optimizer's modes kept"),
+        };
+        eprintln!(
+            "Cold EBE re-solve: OFV = {cold_ofv:.6} (optimizer's EBEs {incumbent_ofv:.6}){kept}"
+        );
     }
     let mut warnings = Vec::new();
     if let Some(gap) = cold_solve_beats_best_seen(Some(cold_ofv), Some(incumbent_ofv)) {
