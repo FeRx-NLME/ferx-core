@@ -666,11 +666,14 @@ cell. A fit whose population was built in memory writes no column, byte for byte
 entries it wrote before. A time-to-event record's row is the row that placed it: an exact
 event's own row, a right censor's `DV = 0` row, and an interval's `DV = 2` right bound.
 
-The column is read by name in `predictions.csv`, so a reader that predates it ignores it.
-A reader of the other two entries accepts each of its headers with and without the
-trailing `ROW`, and reports any other header as corrupt. A ferx from before #3591 accepts
-only the headers without it, so it cannot load a bundle whose discrete or time-to-event
-records carry a row. A bundle without the column loads with every row empty.
+Every entry reads the column by name. In `predictions_discrete.csv` and
+`predictions_tte.csv` the fixed columns come first, in order, and the optional columns
+after them (`NPDE`, `ROW`) are read by name in any order. An optional column the reader
+does not know is skipped, so a column a later ferx adds leaves the bundle loadable. A
+header short of the fixed columns, or with an empty or a repeated name, is corrupt.
+A ferx from before #3591 reads those two entries by position, so it cannot load a bundle
+whose discrete or time-to-event records carry a row. A bundle without the column loads
+with every row empty.
 `save_fit_from_bundle` keeps the column.
 
 ## `predictions_discrete.csv`
@@ -720,9 +723,9 @@ ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,NPDE
 ```
 
 A fit with no such score writes the eight columns above, byte for byte what it wrote
-before the column existed. A reader accepts these two headers, each also with a trailing
-[`ROW`](#row-column), and reports any other as corrupt. A build from before #1889 accepts the eight-column header only, so it
-cannot load a bundle that carries a score.
+before the column existed. A reader reads the column by name, as it reads
+[`ROW`](#row-column). A build from before #1889 accepts the eight-column header only, so
+it cannot load a bundle that carries a score.
 
 The entry needs the `survival` feature. A build without it loads the bundle and ignores
 the entry and the column, and so does a ferx older than #911 (a ferx-r whose lock is
@@ -819,7 +822,9 @@ keys has to move to the top-level ones.
 
 Version `3` later gained the [`ROW` column](#row-column)
 ([#3591](https://github.com/FeRx-NLME/ferx-core/issues/3591)) without a version change,
-as `NPDE` came to `predictions_tte.csv`. A bundle without it still loads.
+as `NPDE` came to `predictions_tte.csv`. A bundle without it still loads. From #3591 on,
+the optional columns of the discrete and time-to-event entries are read by name, and an
+unknown one is skipped, so a later optional column needs no version change either.
 
 Version `2` later gained `predictions_tte.csv` and the `ebes.csv` column `n_obs_tte`
 ([#911](https://github.com/FeRx-NLME/ferx-core/issues/911)) without a version change: a
