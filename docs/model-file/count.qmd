@@ -155,5 +155,7 @@ grid, so a `[simulation]` block needs `times`.
 
 A count endpoint contributes one sdtab row per record: `DV` the count, `PRED` the mean at
 `η = 0`, `IPRED` the mean at the subject's EBE, and `IWRES` the Pearson residual
-`(k − λ)/√Var` (`Var = λ`, or `λ + λ²/r`). `CWRES` is blank, as for a binary record. The
-rows round-trip through `.fitrx` with the binary ones.
+`(k − λ)/√Var` (`Var = λ`, or `λ + λ²/r`). `CWRES` is blank, as for a binary record.
+`TAFD`, `TAD` and `OCC` are filled as on a binary record
+([sdtab](../estimation/categorical.qmd#diagnostics-sdtab)). The rows round-trip through
+`.fitrx` with the binary ones.

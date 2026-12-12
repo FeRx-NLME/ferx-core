@@ -39,7 +39,7 @@ A CSV file with per-observation diagnostics, one row per observation per subject
 | `TIME` | Observation time |
 | `DV` | Observed value |
 | `CENS` | Censoring flag (`0`, `1`, or `-1`); omitted when no censored observations |
-| `OCC` | Occasion label; omitted when model has no IOV block |
+| `OCC` | Occasion label; omitted when model has no IOV block. On a binary, count or time-to-event row, the label of the record's own data row |
 | `CMT` | Observation compartment; omitted for single-compartment models |
 | `PRED` | Population prediction (eta = 0) |
 | `IPRED` | Individual prediction (eta = EBE) |
@@ -50,8 +50,8 @@ A CSV file with per-observation diagnostics, one row per observation per subject
 | `EWRES`, `PWRES` | Monte-Carlo population-weighted residual `Σ_sim^(-1/2)(y − EPRED)`, one value under its NONMEM and its Monolix name; only with `npde_nsim > 0` |
 | `EBE_OFV` | Each subject's contribution to the total OFV; they sum to it for `foce`, `focei`, `laplace` and AGQ, and for other objectives it is the post-hoc FOCE/FOCEI score ([warnings](warnings.qmd#contributions-from-another-objective)). A SAEM fit's contributions sum to `saem_objective.foce_ofv`, which is its `ofv` only under `saem_ofv = focei` |
 | `N_OBS` | Number of Gaussian observations for the subject (blank on a discrete-record row). Binary, count, Markov and time-to-event records are not counted, so for such a fit these do not sum to the fit's `n_obs`, which counts every scored record |
-| `TAFD` | Time after first dose |
-| `TAD` | Time after most recent dose (SS-aware; with a lag time, after its arrival). A dose counts only once it is applied before the row, the same history the row's `PRED` comes from: a dose at the row's `TIME` counts when its record comes first, as in NONMEM. A trough listed before its dose reads the time since the previous dose, not `0`, and an `ADDL` dose whose computed time lands a rounding error after the row counts as after it. `NaN` before the first dose; never negative |
+| `TAFD` | Time after first dose (of the occasion, after a reset); negative before it. Filled on binary, count and time-to-event rows too |
+| `TAD` | Time after most recent dose (SS-aware; with a lag time, after its arrival). A dose counts only once it is applied before the row, the same history the row's `PRED` comes from: a dose at the row's `TIME` counts when its record comes first, as in NONMEM. A trough listed before its dose reads the time since the previous dose, not `0`, and an `ADDL` dose whose computed time lands a rounding error after the row counts as after it. `NaN` before the first dose; never negative. Binary, count and time-to-event rows follow the same rules |
 | *`[derived]` names* | One column per expression in the `[derived]` block |
 | *`[output]` names* | Covariates and individual parameters declared in `[output]` |
 | `COXSNELL` | Time-to-event rows only: Cox–Snell residual `ΔH`; omitted without a TTE endpoint |

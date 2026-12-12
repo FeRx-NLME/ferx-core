@@ -2476,6 +2476,8 @@ fn parse_subject(
     // The row each `obs_records` entry was read from, parallel to it: its place in a
     // co-timed tie (#2568).
     let mut obs_record_rec: Vec<usize> = Vec::new();
+    // Each data row's OCC, read back through `obs_record_rec` for `endpoint_occasions`.
+    let mut row_occ: Vec<u32> = Vec::new();
     // LOCF snapshot of each kept endpoint row, when any covariate is time-varying: the
     // only trace those rows leave of their covariates (#1854; see the field's doc).
     let mut endpoint_covariates: Vec<HashMap<String, f64>> = Vec::new();
@@ -2675,6 +2677,10 @@ fn parse_subject(
         } else {
             0
         };
+        if occ_col.is_some() {
+            row_occ.resize(row_seq, 0);
+            row_occ.push(occ);
+        }
 
         // ── Data selection filter ─────────────────────────────────────────────
         // Evaluated after LOCF update so the filter sees current covariate
@@ -3697,6 +3703,11 @@ fn parse_subject(
             i.gov_time = reset_times[r];
         }
     }
+    let endpoint_occasions: Vec<u32> = if occ_col.is_some() {
+        obs_record_rec.iter().map(|&r| row_occ[r]).collect()
+    } else {
+        Vec::new()
+    };
 
     Ok((
         Subject {
@@ -3726,6 +3737,7 @@ fn parse_subject(
             fremtype,
             obs_records,
             endpoint_covariates,
+            endpoint_occasions,
             filled_cells,
             simulated_mixnum: None,
         },

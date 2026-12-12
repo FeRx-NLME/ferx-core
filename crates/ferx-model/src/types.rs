@@ -1447,6 +1447,12 @@ pub struct Subject {
     /// endpoint row (a CTMM state, a TTE event): without it such a change reached no
     /// snapshot at all, and an endpoint that reads the baseline was not refused (#1854).
     pub endpoint_covariates: Vec<HashMap<String, f64>>,
+    /// Occasion label of each of [`Self::obs_records`], parallel to it: the `OCC` of the
+    /// data row behind the record (an interval-censored event's right bound), or the
+    /// model-side rule's label for its engine time. Empty without an occasion column or
+    /// rule, as [`Self::occasions`] is. The sdtab `OCC` of a binary, count or
+    /// time-to-event row reads it (#3586).
+    pub endpoint_occasions: Vec<u32>,
     /// `(column, TIME as written)` of the first dose, observation, pk-only or reset
     /// record with no numeric value in a covariate column whose value the reader took
     /// from another record instead, one entry per such column, in reading order
@@ -1761,9 +1767,31 @@ impl Subject {
             k
         });
         if aligned {
-            let mut k = kept.into_iter();
-            self.endpoint_covariates.retain(|_| k.next().unwrap_or(true));
+            let mut k = kept.iter();
+            self.endpoint_covariates.retain(|_| *k.next().unwrap_or(&true));
         }
+        if self.endpoint_occasions.len() == kept.len() {
+            let mut k = kept.iter();
+            self.endpoint_occasions.retain(|_| *k.next().unwrap_or(&true));
+        }
+    }
+
+    /// The occasion label of the endpoint record on `cmt` at engine time `t`, from
+    /// [`Self::endpoint_occasions`] (#3586). `None`, like an unlabelled Gaussian sample's,
+    /// when the labels do not line up with the records, when no record matches, or when
+    /// two matching records carry different labels.
+    pub(crate) fn endpoint_occasion_at(&self, cmt: usize, t: f64) -> Option<u32> {
+        if self.endpoint_occasions.len() != self.obs_records.len() {
+            return None;
+        }
+        let mut labels = self
+            .obs_records
+            .iter()
+            .zip(&self.endpoint_occasions)
+            .filter(|(r, _)| r.cmt_and_time() == (cmt, t))
+            .map(|(_, &occ)| occ);
+        let first = labels.next()?;
+        labels.all(|occ| occ == first).then_some(first)
     }
 
     /// The covariate map record `r` of [`Self::obs_records`] is evaluated with: its own
@@ -1946,8 +1974,30 @@ impl Subject {
     /// row's `PRED` comes from (#3422). Never negative.
     pub(crate) fn time_after_dose_at_or_before(&self, j: usize) -> f64 {
         match self.obs_times.get(j) {
-            Some(&obs_t) => self.data_tad_at(obs_t, DataTadTie::RecordOrder),
+            Some(&obs_t) => self.sdtab_tad_at(obs_t),
             None => f64::NAN,
+        }
+    }
+
+    /// The sdtab `TAD` fallback at engine time `t`, the kernel of
+    /// [`Self::time_after_dose_at_or_before`]. A binary or count record reads it at its
+    /// own engine time, which the reader moves at a co-timed dose as it moves a
+    /// Gaussian sample (#2568), so both rows at one record position carry the same
+    /// value (#3586).
+    pub(crate) fn sdtab_tad_at(&self, t: f64) -> f64 {
+        self.data_tad_at(t, DataTadTie::RecordOrder)
+    }
+
+    /// The sdtab `TAFD` at engine time `t`: time after the first dose of the occasion
+    /// holding `t` ([`Self::occasion_first_dose_time`]), `NaN` when that occasion has no
+    /// dose. Negative before the occasion's first dose. The one source of the column for
+    /// Gaussian and discrete rows (#3586).
+    pub(crate) fn sdtab_tafd_at(&self, t: f64) -> f64 {
+        let first_dose = self.occasion_first_dose_time(t);
+        if first_dose.is_finite() {
+            t - first_dose
+        } else {
+            f64::NAN
         }
     }
 
@@ -4686,6 +4736,17 @@ pub enum ObsRecord {
 }
 
 impl ObsRecord {
+    /// The record's CMT and engine time (an interval-censored event's right bound).
+    pub(crate) fn cmt_and_time(&self) -> (usize, f64) {
+        match self {
+            #[cfg(feature = "survival")]
+            ObsRecord::Event { cmt, time, .. } => (*cmt, *time),
+            ObsRecord::DiscreteState { cmt, time, .. } | ObsRecord::Count { cmt, time, .. } => {
+                (*cmt, *time)
+            }
+        }
+    }
+
     /// The CMT the row was routed to — the same value for every variant.
     #[cfg(feature = "survival")]
     pub(crate) fn cmt(&self) -> usize {
@@ -7133,6 +7194,12 @@ pub struct DiscreteObsDiagnostic {
     pub cmt: usize,
     /// Raw data TIME (joins back to the input CSV).
     pub time: f64,
+    /// The record's engine time: the internal (occasion-shifted) clock, after the
+    /// reader's record-order move at a co-timed dose (#2568). The sdtab `TAD` and
+    /// `TAFD` of the row are read at it (#3586). `NaN` when unknown (a `.fitrx` bundle
+    /// written before #3586), and then both cells are blank.
+    #[serde(default = "nan_f64")]
+    pub model_time: f64,
     /// Observed outcome (the 0/1 DV for a binary endpoint).
     pub dv: f64,
     /// Population prediction `P(Y = 1)` at η = 0.
@@ -7165,6 +7232,12 @@ pub struct TteObsDiagnostic {
     pub cmt: usize,
     /// Data TIME as written (joins back to the input CSV).
     pub time: f64,
+    /// The record's engine time, as [`DiscreteObsDiagnostic::model_time`]: the sdtab
+    /// `TAD` and `TAFD` of the row are read at it (#3586). For an interval-censored record
+    /// it is the right bound, the time `time` writes. `NaN` when unknown (a `.fitrx`
+    /// bundle written before #3586).
+    #[serde(default = "nan_f64")]
+    pub model_time: f64,
     /// Event indicator `δ`: 1 for an event, 0 for a right censor, NaN for an
     /// interval-censored record.
     pub dv: f64,
@@ -7192,9 +7265,8 @@ pub struct TteObsDiagnostic {
     pub npde: f64,
 }
 
-/// Serde default of an optional score: NaN, "not computed". The derive default of an
-/// `f64` is `0.0`, a valid-looking score.
-#[cfg(feature = "survival")]
+/// Serde default of an optional score or time: NaN, "not computed". The derive default
+/// of an `f64` is `0.0`, a valid-looking score, and a time that would give a wrong `TAD`.
 pub fn nan_f64() -> f64 {
     f64::NAN
 }
@@ -7265,6 +7337,17 @@ pub struct SubjectResult {
     /// blocks exist. Empty if those conditions are not met; output.rs falls back to
     /// a lagtime=0 approximation in that case (correct for the common case).
     pub per_obs_tad: Vec<f64>,
+    /// The lag-aware `TAD` of each [`Self::discrete_rows`] entry, parallel to it, from the
+    /// same engine as [`Self::per_obs_tad`] at the row's `model_time` (#3586). Empty when
+    /// that pass did not run (no lag time, `[derived]` or `[output]`), and output.rs then
+    /// reads the same fallback as for a Gaussian row. Each row kind is gated on its own
+    /// vector: a fit with no Gaussian rows has `per_obs_tad` empty and this one filled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_discrete_tad: Vec<f64>,
+    /// [`Self::per_discrete_tad`] for [`Self::tte_rows`] (#3586).
+    #[cfg(feature = "survival")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_tte_tad: Vec<f64>,
     /// Full compartment state vector at each observation time. For ODE models this
     /// is the raw solver state `u[i]` in whatever units the ODE defines (typically
     /// amounts for standard PK ODEs). For SDE models (`[diffusion]` block), these are

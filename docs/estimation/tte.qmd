@@ -884,7 +884,9 @@ family, not interleaved by subject. Join them back to the data on `ID`, `CMT` an
 `CMT` column is always written when there are TTE rows. `DV` is `δ`. `PRED`, `IPRED`,
 `IWRES`, `CWRES`, `N_OBS` and any `[derived]` or `[output]` column are blank on a TTE row. The
 four residual columns exist only when the fit has a TTE record, and are blank on every other
-row.
+row. `TAFD`, `TAD` and `OCC` are filled as on a binary row
+([sdtab](categorical.qmd#diagnostics-sdtab)), at the record's time: the right bound of an
+interval-censored record. They were blank before #3586.
 
 With `npde_nsim > 0` a single-event TTE row also carries its
 [simulation-based npde](#tte-npde) in `NPDE` and `NPD` (the same number in both).

@@ -118,12 +118,22 @@ the Gaussian rows:
 | `IPRED` | `P(Y = 1)` at the subject's EBE `η` |
 | `IWRES` | standardized (Pearson) residual `(y − p) / √(p·q)` |
 | `CWRES` | *blank* |
+| `TAFD`, `TAD` | as on a Gaussian row at the same record position |
+| `OCC` | the occasion label of the record's own data row |
 
 `CWRES` is empty by design: the conditional weighted residual is defined through the
 Gaussian residual-variance model, and a Bernoulli outcome has none. Columns that cannot
-be defined for a discrete record — `CENS`, `OCC`, `NPDE`/`NPD`, `TAFD`, `TAD`, and any
-`[derived]` / `[output]` column — are likewise written as empty cells rather than
-sentinel values.
+be defined for a discrete record — `CENS`, `NPDE`/`NPD`, and any `[derived]` /
+`[output]` column — are likewise written as empty cells rather than sentinel values.
+
+`TAFD` and `TAD` follow the Gaussian rows' rules ([sdtab columns](../output.qmd)): the
+same steady-state and lag handling, `TAD` blank before the first dose, and NONMEM's
+record order at a dose with the same `TIME`. A record listed before that dose reads the
+time since the previous dose; one listed after it reads `0`. `OCC` is the `iov_column`
+value of the record's own row, or the label a model-side `iov_occasion` rule gives its
+time, as for a Gaussian sample; the column is written whenever some record carries a
+label. Before #3586 all three cells were blank on every binary and count row. A `.fitrx`
+bundle keeps them, lag included; one written before #3586 still loads, with them blank.
 
 `q = P(Y = 0)` is computed independently rather than as `1 − p`. That matters at the
 tails: `p` saturates to exactly `1.0` in double precision once the log-odds exceed

@@ -96,6 +96,7 @@ fn main() {
                 cmt: 3,
             }],
             endpoint_covariates: Vec::new(),
+            endpoint_occasions: Vec::new(),
             filled_cells: Vec::new(),
             simulated_mixnum: None,
         })

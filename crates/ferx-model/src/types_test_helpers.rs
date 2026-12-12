@@ -543,6 +543,9 @@ pub fn dummy_subject(id: &str, n_eta: usize, n_obs: usize) -> SubjectResult {
         mixest: None,
         extra_columns: vec![],
         per_obs_tad: vec![],
+        per_discrete_tad: vec![],
+        #[cfg(feature = "survival")]
+        per_tte_tad: vec![],
         compartment_states: vec![],
         discrete_rows: Vec::new(),
         #[cfg(feature = "survival")]

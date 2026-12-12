@@ -395,7 +395,7 @@ fn deviance_residual_is_finite_signed_and_zero_where_m_is() {
 /// `TIME` goes through the written-time map.
 ///
 /// Dies on: an interval row carrying a residual, the rail dropping rows or keeping
-/// values, the time map skipped.
+/// values, the time map skipped, the time map applied to `model_time` (#3586).
 #[test]
 fn tte_rows_blank_intervals_and_the_sentinel_rail() {
     let records = vec![
@@ -410,6 +410,8 @@ fn tte_rows_blank_intervals_and_the_sentinel_rail() {
     let rows = tte_record_diagnostics(&records, Some(&terms), |t| t + 100.0);
     assert_eq!(rows.len(), 3);
     assert_eq!(rows.iter().map(|r| r.time).collect::<Vec<_>>(), [104.0, 108.0, 109.0]);
+    // The engine time stays (#3586): the sdtab reads TAD, TAFD and OCC at it.
+    assert_eq!(rows.iter().map(|r| r.model_time).collect::<Vec<_>>(), [4.0, 8.0, 9.0]);
     assert_eq!((rows[0].dv, rows[2].dv), (1.0, 0.0));
     assert!((rows[0].coxsnell - 0.4).abs() < 1e-15);
     assert!((rows[2].coxsnell - 0.9).abs() < 1e-15);

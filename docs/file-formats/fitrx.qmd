@@ -131,9 +131,9 @@ reached when the fit was saved.
 | `ebes.csv` | CSV | yes | One row per subject: `ID, <eta names...>, ofv_contribution, n_obs` |
 | `ebes_kappa.csv` | CSV | only when `n_kappa > 0` | One row per (subject, occasion): `ID, OCC, <kappa names...>` |
 | `conddist.csv` | CSV | only when `[fit_options] conddist = true` (SAEM-only) | One row per (subject, eta): `ID, ETA, COND_MEAN, COND_SD, COND_MODE` |
-| `predictions.csv` | CSV | yes | One row per observation: `ID, TIME, DV, PRED, IPRED, CWRES, IWRES, EBE_OFV, N_OBS` plus optional `NPDE, NPD, EPRED, PWRES` (after `IWRES`), `CENS`, `OCC` |
-| `predictions_discrete.csv` | CSV | only when the fit has binary-endpoint records | One row per record: `ID, CMT, TIME, DV, PRED, IPRED, IWRES` |
-| `predictions_tte.csv` | CSV | only when the fit has time-to-event records | One row per record: `ID, CMT, TIME, DV, COXSNELL, MARTINGALE, DEVIANCE, PIT`, plus a trailing `NPDE` when some record has a simulation-based npde |
+| `predictions.csv` | CSV | yes | One row per observation: `ID, TIME, DV, PRED, IPRED, CWRES, IWRES, EBE_OFV, N_OBS` plus optional `NPDE, NPD, EPRED, PWRES` (after `IWRES`), `CENS`, `OCC`, `TAD` |
+| `predictions_discrete.csv` | CSV | only when the fit has binary or count records | One row per record: `ID, CMT, TIME, DV, PRED, IPRED, IWRES, MODEL_TIME` plus optional `TAD` |
+| `predictions_tte.csv` | CSV | only when the fit has time-to-event records | One row per record: `ID, CMT, TIME, DV, COXSNELL, MARTINGALE, DEVIANCE, PIT`, then optional `NPDE`, then `MODEL_TIME`, then optional `TAD` |
 | `covtab.csv` | CSV | only with a `[covariates]` block | One row per input record: `ID, TIME, EVID, USED, <covariates...>`; `USED` is 1/0 for whether the record reached the fit |
 | `trace.csv` | CSV | only with `optimizer_trace = true` | The per-iteration optimizer trace |
 | `model.ferx` | UTF-8 text | yes | Verbatim model source |
@@ -638,7 +638,7 @@ pass itself uses) rather than stored redundantly.
 ## `predictions.csv`
 
 ```
-ID,TIME,DV,PRED,IPRED,CWRES,IWRES[,NPDE,NPD,EPRED,PWRES],EBE_OFV,N_OBS[,CENS[,OCC]]
+ID,TIME,DV,PRED,IPRED,CWRES,IWRES[,NPDE,NPD,EPRED,PWRES],EBE_OFV,N_OBS[,CENS][,OCC][,TAD]
 1,0.5,5.3653,3.9165677732979756,5.354088670487155,0.8369821497673978,0.19482332597649954,-27.117019931625446,11
 ```
 
@@ -652,25 +652,35 @@ ID,TIME,DV,PRED,IPRED,CWRES,IWRES[,NPDE,NPD,EPRED,PWRES],EBE_OFV,N_OBS[,CENS[,OC
 - `NPDE`, `NPD`, `EPRED` and `PWRES` are present only when the fit ran with
   `npde_nsim > 0`. A file written before `EPRED`/`PWRES` existed loads with them
   empty. (`EWRES` is written to the sdtab only, as a second name for `PWRES`.)
+- `TAD` is the sdtab `TAD` computed with each dose's lag time, present only when the fit
+  computed it (a lag time, `[derived]` or `[output]`). A reload uses it, so the lag
+  survives; without the column the sdtab recomputes `TAD` without lag (#3586).
 - NaN values (e.g. CWRES/IWRES for censored observations) are written as
   empty fields, not as `"NaN"`.
 
 ## `predictions_discrete.csv`
 
-Present only when the fit has binary-endpoint records. These are the rows
+Present only when the fit has binary or count records. These are the rows
 `SubjectResult::discrete_rows` holds, which a sdtab appends after its Gaussian rows.
 
 ```
-ID,CMT,TIME,DV,PRED,IPRED,IWRES
-1,3,24.0,1.0,0.41,0.52,0.96
+ID,CMT,TIME,DV,PRED,IPRED,IWRES,MODEL_TIME[,TAD]
+1,3,24.0,1.0,0.41,0.52,0.96,23.999999999999996
 ```
 
 - One block per subject, in `ebes.csv` order, sized by that subject's `n_obs_discrete`.
   The row `ID` is a check: two subjects may share an ID, so it cannot place a row.
 - `PRED` and `IPRED` are `P(Y = 1)` at η = 0 and at the EBE. `IWRES` is the Pearson
   residual, empty at a degenerate `p`.
+- `MODEL_TIME` is the record's engine time: the occasion-shifted clock, one ULP below
+  `TIME` for a record listed before every dose at the same `TIME` (between two such
+  doses, the later dose moves instead and `MODEL_TIME` stays at `TIME`). The sdtab `TAD` and `TAFD`
+  and `OCC` are read at it (#3586). A file written before #3586 has neither `MODEL_TIME`
+  nor `TAD` and loads with those cells blank.
+- `TAD` is as in `predictions.csv`: present only when the fit computed a lag-aware `TAD`.
 
-Every build reads and re-saves this entry, including one without the `survival` feature,
+A build from before #3586 accepts the seven-column header only, so it cannot load a
+bundle written since. Every build reads and re-saves this entry, including one without the `survival` feature,
 which cannot compute these rows.
 
 ## `predictions_tte.csv`
@@ -681,8 +691,8 @@ Present only when the fit has time-to-event records
 sdtab of a reloaded fit equals the live one.
 
 ```
-ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT
-1,2,96.0,1.0,0.43,0.57,0.74,0.65
+ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT[,NPDE],MODEL_TIME[,TAD]
+1,2,96.0,1.0,0.43,0.57,0.74,0.65,96.0
 ```
 
 - One block per subject, in `ebes.csv` order, sized by that subject's `n_obs_tte`. The
@@ -692,19 +702,16 @@ ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT
   empty cell and `±∞` is `inf` / `-inf`, so an event scored with `ΔH = 0` has
   `DEVIANCE` `inf` here where the sdtab leaves the cell empty.
 
-When some record carries a simulation-based npde
-([#1889](https://github.com/FeRx-NLME/ferx-core/issues/1889), a fit with `npde_nsim > 0`),
-the entry has a ninth column, `NPDE`, empty for a record with no score:
+- `NPDE` is present only when some record carries a simulation-based npde
+  ([#1889](https://github.com/FeRx-NLME/ferx-core/issues/1889), a fit with
+  `npde_nsim > 0`), empty for a record with no score.
+- `MODEL_TIME` and `TAD` are as in `predictions_discrete.csv` (#3586).
 
-```
-ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,NPDE
-1,2,96.0,1.0,0.43,0.57,0.74,0.65,-0.31
-```
-
-A fit with no such score writes the eight columns above, byte for byte what it wrote
-before the column existed. A reader accepts exactly these two headers and reports any
-other as corrupt. A build from before #1889 accepts the eight-column header only, so it
-cannot load a bundle that carries a score.
+A reader accepts the eight columns followed by any of `NPDE`, `MODEL_TIME` and `TAD`, in
+that order, and reports any other header as corrupt. A file written before #3586 has no
+`MODEL_TIME` and loads with the record's `TAD`, `TAFD` and `OCC` blank. A build from
+before #1889 accepts the eight-column header only, and one from before #3586 also the
+nine ending in `NPDE`, so neither can load a bundle written since.
 
 The entry needs the `survival` feature. A build without it loads the bundle and ignores
 the entry and the column, and so does a ferx older than #911 (a ferx-r whose lock is

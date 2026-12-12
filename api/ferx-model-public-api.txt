@@ -2604,6 +2604,7 @@ pub ferx_model::types::DiscreteObsDiagnostic::cmt: usize
 pub ferx_model::types::DiscreteObsDiagnostic::dv: f64
 pub ferx_model::types::DiscreteObsDiagnostic::ipred: f64
 pub ferx_model::types::DiscreteObsDiagnostic::iwres: f64
+pub ferx_model::types::DiscreteObsDiagnostic::model_time: f64
 pub ferx_model::types::DiscreteObsDiagnostic::pred: f64
 pub ferx_model::types::DiscreteObsDiagnostic::time: f64
 pub struct ferx_model::types::DoseAttrMap
@@ -3273,6 +3274,7 @@ pub ferx_model::types::Subject::dose_covariates: alloc::vec::Vec<std::collection
 pub ferx_model::types::Subject::dose_occasions: alloc::vec::Vec<u32>
 pub ferx_model::types::Subject::doses: alloc::vec::Vec<ferx_model::types::DoseEvent>
 pub ferx_model::types::Subject::endpoint_covariates: alloc::vec::Vec<std::collections::hash::map::HashMap<alloc::string::String, f64>>
+pub ferx_model::types::Subject::endpoint_occasions: alloc::vec::Vec<u32>
 pub ferx_model::types::Subject::filled_cells: alloc::vec::Vec<(alloc::string::String, f64)>
 pub ferx_model::types::Subject::fremtype: alloc::vec::Vec<u16>
 pub ferx_model::types::Subject::id: alloc::string::String
@@ -3328,7 +3330,9 @@ pub ferx_model::types::SubjectResult::n_obs: usize
 pub ferx_model::types::SubjectResult::npd: alloc::vec::Vec<f64>
 pub ferx_model::types::SubjectResult::npde: alloc::vec::Vec<f64>
 pub ferx_model::types::SubjectResult::ofv_contribution: f64
+pub ferx_model::types::SubjectResult::per_discrete_tad: alloc::vec::Vec<f64>
 pub ferx_model::types::SubjectResult::per_obs_tad: alloc::vec::Vec<f64>
+pub ferx_model::types::SubjectResult::per_tte_tad: alloc::vec::Vec<f64>
 pub ferx_model::types::SubjectResult::pmix: core::option::Option<alloc::vec::Vec<f64>>
 pub ferx_model::types::SubjectResult::pred: alloc::vec::Vec<f64>
 pub ferx_model::types::SubjectResult::pwres: alloc::vec::Vec<f64>
@@ -3347,6 +3351,7 @@ pub ferx_model::types::TteObsDiagnostic::coxsnell: f64
 pub ferx_model::types::TteObsDiagnostic::deviance: f64
 pub ferx_model::types::TteObsDiagnostic::dv: f64
 pub ferx_model::types::TteObsDiagnostic::martingale: f64
+pub ferx_model::types::TteObsDiagnostic::model_time: f64
 pub ferx_model::types::TteObsDiagnostic::npde: f64
 pub ferx_model::types::TteObsDiagnostic::pit: f64
 pub ferx_model::types::TteObsDiagnostic::time: f64

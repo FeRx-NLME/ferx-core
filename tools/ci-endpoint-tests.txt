@@ -26,6 +26,7 @@ count_simulate_roundtrip
 ctmm_repelled_plan_routing
 ctmm_time_dependent_pk
 dcm_export_predict
+discrete_tad
 dose_compartment_routing
 dtmm_nonmem_anchor
 endpoint_lead_clock_nonmem_anchor
