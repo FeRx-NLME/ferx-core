@@ -161,6 +161,10 @@ mod optimizer_label_tests;
 #[path = "tests/joint_warm_start_tests.rs"]
 mod joint_warm_start_tests;
 
+#[cfg(test)]
+#[path = "tests/floor_escaped_settle_tests.rs"]
+mod floor_escaped_settle_tests;
+
 #[cfg(all(test, feature = "nn"))]
 #[path = "tests/nn_info_tests.rs"]
 mod nn_info_tests;
@@ -1491,10 +1495,21 @@ fn floor_escaped(
     let nn_reg = crate::estimation::nn_reg::NnRegularizer::build(model, population, options);
     let priors = crate::estimation::outer_optimizer::build_prior_set(model, params);
     let n_subj = population.subjects.len();
-    crate::estimation::floor_escape::escape_floor(params, options, n_subj, run, |p| {
-        nn_reg.penalty_value(&p.theta)
-            + priors.penalty(&crate::estimation::parameterization::pack_params(p))
-    })
+    crate::estimation::floor_escape::escape_floor(
+        params,
+        options,
+        n_subj,
+        run,
+        |p| {
+            nn_reg.penalty_value(&p.theta)
+                + priors.penalty(&crate::estimation::parameterization::pack_params(p))
+        },
+        |stop, rescore| {
+            crate::estimation::outer_optimizer::settled_stop_rescore(
+                model, population, options, stop, rescore,
+            )
+        },
+    )
 }
 
 /// The optimizer a stage hands to the outer loop. A Laplace stage turns `auto` into NLopt

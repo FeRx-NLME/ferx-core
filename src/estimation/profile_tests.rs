@@ -6144,7 +6144,7 @@ fn escape_floor_holds_a_profiled_fit_against_its_start() {
     let p = prep(F2, F2_DATA, Some(2), |t| t);
     let o = FitOptions { run_covariance_step: false, ..options(&p) };
     let run = |shift: Option<f64>| {
-        crate::estimation::floor_escape::escape_floor(
+        crate::estimation::floor_escape::escape_floor_unsettled(
             &p.init_params,
             &o,
             p.population.subjects.len(),

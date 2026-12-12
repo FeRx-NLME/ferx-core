@@ -383,7 +383,7 @@ fn escape_floor_probes_evaluation_only_then_restarts_from_the_reset_stop() {
             _ => landed(),
         }
     };
-    let r = escape_floor(&start, &options, 4, run, |_| 0.0);
+    let r = escape_floor_unsettled(&start, &options, 4, run, |_| 0.0);
     assert_eq!(r.ofv, 101.911514);
     assert!(r.converged);
     let calls = calls.into_inner();
@@ -403,7 +403,7 @@ fn escape_floor_probes_evaluation_only_then_restarts_from_the_reset_stop() {
 
     // Off the floor: one run, returned as is.
     let n = RefCell::new(0);
-    let once = escape_floor(
+    let once = escape_floor_unsettled(
         &start,
         &options,
         4,
@@ -421,7 +421,7 @@ fn escape_floor_probes_evaluation_only_then_restarts_from_the_reset_stop() {
         (options.clone(), f64::NAN),
     ] {
         let n = RefCell::new(0);
-        escape_floor(
+        escape_floor_unsettled(
             &start,
             &opts,
             4,
@@ -469,7 +469,7 @@ fn evaluation_only_passes_leave_the_fits_checkpoint_alone() {
             checkpoint::maybe_write(0, out.ofv, &out.params.theta);
             out
         };
-        escape_floor(&start, &options, 4, run, |_| 0.0);
+        escape_floor_unsettled(&start, &options, 4, run, |_| 0.0);
         assert_eq!(n.get(), writes + 1, "probe {probe_ofv}: fit, probe, and any restart");
         assert_eq!(checkpoint::writes() - before, writes, "probe {probe_ofv}");
         assert!(checkpoint::is_active(), "the sink is restored");
@@ -534,7 +534,7 @@ fn the_report_is_held_against_the_first_runs_start() {
     let fit_start = at(-228.712965);
     let escape = |restart_ofv: f64| {
         let calls = Cell::new(0usize);
-        escape_floor(
+        escape_floor_unsettled(
             &start,
             &options,
             4,
@@ -577,7 +577,7 @@ fn the_report_is_held_against_the_first_runs_start() {
     assert_eq!(tagged(&below), 0, "{:?}", below.warnings);
 
     // Off the floor: one run, judged against its own start, which is the fit's.
-    let once = escape_floor(
+    let once = escape_floor_unsettled(
         &start,
         &options,
         4,
@@ -589,7 +589,7 @@ fn the_report_is_held_against_the_first_runs_start() {
     // A run already not converged carries the generic notice from its optimizer; above its
     // start it gains the tagged reason, but not the notice a second time (#2517 review,
     // row 2).
-    let already = escape_floor(
+    let already = escape_floor_unsettled(
         &start,
         &options,
         4,
@@ -639,7 +639,7 @@ fn a_start_that_scored_infinite_is_rescored_once_and_judged_against_that() {
                 rescore: Option<StartEval>,
                 penalty: f64| {
         let calls = RefCell::new(Vec::<(Vec<f64>, FitOptions)>::new());
-        let r = escape_floor(
+        let r = escape_floor_unsettled(
             &start,
             options,
             2,
@@ -1005,7 +1005,7 @@ fn escape_floor_probes_only_the_near_floor_theta_of_the_restart() {
             _ => Stub { params: p.clone(), ofv: 42.766729, ..landed() },
         }
     };
-    let r = escape_floor(&start, &options, 2, run, |_| 0.0);
+    let r = escape_floor_unsettled(&start, &options, 2, run, |_| 0.0);
     let calls = calls.into_inner();
     assert_eq!(calls.len(), 5, "fit, probe, restart, the restart's re-score, near probe");
     assert_eq!(calls[3].0.theta, restarted.theta, "the restart's point");
@@ -1040,7 +1040,7 @@ fn escape_floor_probes_only_the_near_floor_theta_of_the_restart() {
     let cancel = crate::cancel::CancelFlag::new();
     let cancelling = FitOptions { cancel: Some(cancel.clone()), ..options.clone() };
     let n = RefCell::new(0);
-    escape_floor(
+    escape_floor_unsettled(
         &start,
         &cancelling,
         2,
@@ -1061,7 +1061,7 @@ fn escape_floor_probes_only_the_near_floor_theta_of_the_restart() {
 
     // A restart off the floor entirely: three calls, as before #2629.
     let n = RefCell::new(0);
-    let r = escape_floor(
+    let r = escape_floor_unsettled(
         &start,
         &options,
         2,
@@ -1718,7 +1718,7 @@ fn escape_floor_probes_each_near_rail_variance_alone_then_resumes_the_downhill_o
     let stop = two_near_rail();
     let calls: RefCell<Vec<(ModelParameters, usize)>> = RefCell::new(Vec::new());
     let budgets: RefCell<Vec<usize>> = RefCell::new(Vec::new());
-    let r = escape_floor(
+    let r = escape_floor_unsettled(
         &start,
         &options,
         4,
@@ -1789,7 +1789,7 @@ fn escape_floor_probes_each_near_rail_variance_alone_then_resumes_the_downhill_o
 
     // (iv): nothing near a rail (ETA_EM at 0.25) → one call.
     let n = RefCell::new(0);
-    escape_floor(
+    escape_floor_unsettled(
         &start,
         &options,
         4,
@@ -1804,7 +1804,7 @@ fn escape_floor_probes_each_near_rail_variance_alone_then_resumes_the_downhill_o
     // Off: the stop as the optimizer returned it.
     rail_switch::OFF.store(true, std::sync::atomic::Ordering::SeqCst);
     let n = RefCell::new(0);
-    let off = escape_floor(
+    let off = escape_floor_unsettled(
         &start,
         &options,
         4,
@@ -1840,7 +1840,7 @@ fn rail_completion_skips_evaluation_only_cancelled_and_non_finite_fits() {
         ("non-finite", FitOptions::default(), f64::NAN),
     ] {
         let n = RefCell::new(0);
-        let r = escape_floor(
+        let r = escape_floor_unsettled(
             &start,
             &options,
             4,
@@ -1876,7 +1876,7 @@ fn rail_completion_reads_the_floor_escapes_restart_not_the_first_stop() {
     restarted.theta = vec![50.0, 7.77, 1.5];
     restarted.omega = OmegaMatrix::from_diagonal(&[(2.0 * (g + 1.0)).exp()], vec!["ETA_EM".into()]);
     let calls: RefCell<Vec<ModelParameters>> = RefCell::new(Vec::new());
-    let r = escape_floor(
+    let r = escape_floor_unsettled(
         &start,
         &options,
         4,
@@ -2566,7 +2566,7 @@ fn escape_floor_re_inflates_a_collapsed_variance_then_hands_the_result_to_rail_c
         };
         Stub { params, ofv, ..landed() }
     };
-    let r = escape_floor(&start, &options, 44, run, |_| 0.0);
+    let r = escape_floor_unsettled(&start, &options, 44, run, |_| 0.0);
     let calls = calls.into_inner();
     assert_eq!(calls.len(), 6, "fit; re-score, probe, resume; rail re-score, rail probe");
     let probe = &calls[2].0;
@@ -2589,7 +2589,7 @@ fn escape_floor_re_inflates_a_collapsed_variance_then_hands_the_result_to_rail_c
     // Off: one call, the stop as returned.
     rail_switch::COLLAPSE_OFF.store(true, std::sync::atomic::Ordering::SeqCst);
     let n = RefCell::new(0);
-    let off = escape_floor(
+    let off = escape_floor_unsettled(
         &start,
         &options,
         44,
@@ -2715,7 +2715,7 @@ fn rail_then_collapse_world(int_bounces: bool) -> (Stub, Vec<(usize, f64, f64)>)
     let log: RefCell<Vec<(usize, f64, f64)>> = RefCell::new(Vec::new());
     let ofv = RefCell::new(100.0);
     let at = RefCell::new((f64::NAN, f64::NAN));
-    let r = escape_floor(
+    let r = escape_floor_unsettled(
         &start,
         &options,
         44,
@@ -2822,7 +2822,7 @@ fn collapse_then_floor_world(theta_restart_ofv: f64) -> (Stub, Vec<(usize, f64)>
     let stop = with_packed_at(&start, "ETA_SLOPE", 0.5 * 0.00622f64.ln());
     let options = FitOptions::default();
     let log: RefCell<Vec<(usize, f64)>> = RefCell::new(Vec::new());
-    let r = escape_floor(
+    let r = escape_floor_unsettled(
         &start,
         &options,
         44,
@@ -2891,4 +2891,63 @@ fn a_completion_restart_that_floors_a_theta_goes_through_the_floor_escape_again(
         "{:?}",
         r.warnings
     );
+}
+
+/// The world of #3578's collapse probe: the stop (100) has `ETA_SLOPE` collapsed; its re-score
+/// at the probe budget lands cold on the high side of a kink, 8.2 worse; the probe with
+/// `ETA_SLOPE` raised scores 7e-4 above the stop, downhill only from that re-score; a
+/// resumed run ends where the stop is. `settle` is handed to [`escape_floor`].
+/// Returns the report and the call log (`outer_maxiter`).
+fn kinked_rescore_world(settle: impl Fn(&Stub, Stub) -> Stub) -> (Stub, Vec<usize>) {
+    use std::cell::RefCell;
+    let start = collapse_start();
+    let s = packed_of(&start, "ETA_SLOPE");
+    let stop = with_packed_at(&start, "ETA_SLOPE", 0.5 * 0.00622f64.ln());
+    let log: RefCell<Vec<usize>> = RefCell::new(Vec::new());
+    let r = escape_floor(
+        &start,
+        &FitOptions::default(),
+        6,
+        |p, o| {
+            let slope = packed_of(p, "ETA_SLOPE");
+            log.borrow_mut().push(o.outer_maxiter);
+            let ofv = match (log.borrow().len(), o.outer_maxiter) {
+                (1, _) => 100.0,
+                (2, 0) => 108.2,
+                (3, 0) if (slope - (s - collapse_depth())).abs() < 1e-12 => 100.0007,
+                (4, m) if m > 0 => 100.0,
+                other => panic!("unexpected call {other:?} (slope {slope})"),
+            };
+            let params = if log.borrow().len() == 3 { p.clone() } else { stop.clone() };
+            Stub { params, ofv, ..landed() }
+        },
+        |_| 0.0,
+        settle,
+    );
+    (r, log.into_inner())
+}
+
+/// #3578: each completion's re-score of the stop goes through `settle` before the probes are
+/// held against it. Settled back to the stop's own objective, the probe is uphill: no
+/// restart, converged. Unsettled (the identity), the cold re-score makes the
+/// same probe downhill and a resumed run ends no lower: the 80 iterations, and a stop at its
+/// minimum reported not converged.
+#[test]
+fn a_completion_probes_against_the_settled_rescore_of_the_stop() {
+    let _g = rail_lock();
+    let seen = std::cell::Cell::new((f64::NAN, f64::NAN));
+    let (r, log) = kinked_rescore_world(|stop, rescore| {
+        seen.set((stop.ofv, rescore.ofv));
+        Stub { ofv: stop.ofv, ..rescore }
+    });
+    assert_eq!(seen.get(), (100.0, 108.2), "settle gets the stop and its re-score");
+    assert_eq!(log.len(), 3, "fit, re-score, probe: {log:?}");
+    assert_eq!(log[1..], [0, 0], "{log:?}");
+    assert!(r.converged && r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(r.ofv, 100.0);
+
+    let (r, log) = kinked_rescore_world(|_, rescore| rescore);
+    assert_eq!(log.len(), 4, "fit, re-score, probe, restart: {log:?}");
+    assert!(log[3] > 0);
+    assert!(!r.converged, "{:?}", r.warnings);
 }

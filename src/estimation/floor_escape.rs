@@ -870,13 +870,15 @@ fn completion_enabled(kind: ShortStop) -> bool {
 /// [`near_rail_variances`] probed on the guard and resumed from [`RAIL_RESTART_ABOVE`] over
 /// it (#2832), or [`collapsed_variances`] probed at [`collapse_depth`] below their start and
 /// resumed from the start itself (#3005). With `restart_allowed` false the stage only
-/// verifies: a downhill probe demotes `converged` and nothing is resumed. Returns what
-/// [`resolve_short_stop`] does.
+/// verifies: a downhill probe demotes `converged` and nothing is resumed. `settle(stop,
+/// rescore)` finishes the stop's re-score (`settled_stop_rescore` for an [`OuterResult`],
+/// #3578). Returns what [`resolve_short_stop`] does.
 #[allow(clippy::too_many_arguments)]
 fn complete_short_stop<T: StoppedFit>(
     kind: ShortStop, restart_allowed: bool, reported: T, carried: Vec<String>,
     start: &ModelParameters, options: &FitOptions,
     run: impl Fn(&ModelParameters, &FitOptions) -> T, penalty: impl Fn(&ModelParameters) -> f64,
+    settle: impl Fn(&T, T) -> T,
 ) -> (T, Vec<String>) {
     if !completion_enabled(kind)
         || !runs_outer_optimizer(options)
@@ -904,7 +906,7 @@ fn complete_short_stop<T: StoppedFit>(
         reported,
         carried,
         |r: &T| candidates_of(r.params()),
-        |r: &T| run(r.params(), &scored),
+        |r: &T| settle(r, run(r.params(), &scored)),
         |r: &T, i| {
             #[cfg(test)]
             if let Some(c) = candidates_of(r.params()).into_iter().find(|c| c.index == i) {
@@ -997,9 +999,13 @@ fn refloor<T: StoppedFit>(
 /// restarted, and was reported `converged` at −191.93. `n_subj` only sizes the message.
 ///
 /// A start that scored `∞` is first re-scored by [`rescored_start`] (#2619).
+///
+/// `settle(stop, rescore)` finishes each completion's re-score of the stop it probes
+/// ([`complete_short_stop`]).
 pub(crate) fn escape_floor<T: StoppedFit>(
     start: &ModelParameters, options: &FitOptions, n_subj: usize,
     run: impl Fn(&ModelParameters, &FitOptions) -> T, penalty: impl Fn(&ModelParameters) -> f64,
+    settle: impl Fn(&T, T) -> T,
 ) -> T {
     let first = run(start, options);
     // Every later evaluation-only call (`outer_maxiter = 0`: the probes, the re-scores, the
@@ -1042,8 +1048,9 @@ pub(crate) fn escape_floor<T: StoppedFit>(
                 continue;
             }
             let before = carried.len();
-            let (r, c) =
-                complete_short_stop(kind, true, reported, carried, start, options, &run, &penalty);
+            let (r, c) = complete_short_stop(
+                kind, true, reported, carried, start, options, &run, &penalty, &settle,
+            );
             reported = r;
             carried = c;
             if carried.len() == before {
@@ -1065,8 +1072,9 @@ pub(crate) fn escape_floor<T: StoppedFit>(
     }
     for (kind, unread) in [(ShortStop::Collapse, unread_collapse), (ShortStop::Rail, unread_rail)] {
         if unread {
-            let (r, c) =
-                complete_short_stop(kind, false, reported, carried, start, options, &run, &penalty);
+            let (r, c) = complete_short_stop(
+                kind, false, reported, carried, start, options, &run, &penalty, &settle,
+            );
             reported = r;
             carried = c;
         }
@@ -1091,6 +1099,15 @@ pub(crate) fn escape_floor<T: StoppedFit>(
         }
     }
     reported
+}
+
+/// [`escape_floor`] with each re-score taken as it is: the stand-in fits of the tests.
+#[cfg(test)]
+pub(crate) fn escape_floor_unsettled<T: StoppedFit>(
+    start: &ModelParameters, options: &FitOptions, n_subj: usize,
+    run: impl Fn(&ModelParameters, &FitOptions) -> T, penalty: impl Fn(&ModelParameters) -> f64,
+) -> T {
+    escape_floor(start, options, n_subj, run, penalty, |_, rescore| rescore)
 }
 
 /// The start [`escape_floor`] holds the report against: `fit_start`, unless it scored `∞`,

@@ -14723,7 +14723,7 @@ mod above_start {
         let (model, pop, opts) = one_cpt_iv();
         let has = |r: &OuterResult| r.warnings.iter().any(|w| w.starts_with(ABOVE_START_TOKEN));
         let fit_shifted = |shift: f64| {
-            crate::estimation::floor_escape::escape_floor(
+            crate::estimation::floor_escape::escape_floor_unsettled(
                 &model.default_params,
                 &opts,
                 pop.subjects.len(),
