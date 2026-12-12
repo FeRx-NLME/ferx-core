@@ -77,7 +77,8 @@ pub fn individual_nll_into(
 /// events) and feeds `crate::survival::tte_nll_from_curves`. Re-solves every call.
 ///
 /// **Test-only** since #901: the reference the dedicated arm of
-/// [`tte_endpoint_nll_visit`] must equal bit for bit.
+/// [`tte_endpoint_nll_visit`] must equal bit for bit, for a single-event endpoint (it scores
+/// each record on its own).
 #[cfg(all(any(test, feature = "test-support"), feature = "survival"))]
 pub fn tte_ode_nll(
     model: &CompiledModel, subject: &Subject, chz_state: usize, records: &[ObsRecord],
@@ -149,13 +150,22 @@ pub fn tte_ode_curves(
 pub fn tte_ode_nll_from_curves(
     records: &[ObsRecord], times: &[f64], cum: &[f64], haz: &[f64], tol: crate::survival::MonoTol,
 ) -> f64 {
-    tte_ode_nll_from_curves_visit(records, times, cum, haz, tol, &mut |_| {})
+    tte_ode_nll_from_curves_visit(
+        records,
+        crate::types::TteRecurrence::Single,
+        times,
+        cum,
+        haz,
+        tol,
+        &mut |_| {},
+    )
 }
 
 /// `tte_ode_nll_from_curves` handing each scored record's term to `visit` (#901).
 #[cfg(feature = "survival")]
 pub fn tte_ode_nll_from_curves_visit(
-    records: &[ObsRecord], times: &[f64], cum: &[f64], haz: &[f64], tol: crate::survival::MonoTol,
+    records: &[ObsRecord], recurrence: crate::types::TteRecurrence, times: &[f64], cum: &[f64],
+    haz: &[f64], tol: crate::survival::MonoTol,
     visit: &mut impl FnMut(crate::survival::RecordTerm<f64>),
 ) -> f64 {
     let cumhaz_at = |t: f64| -> f64 {
@@ -164,7 +174,7 @@ pub fn tte_ode_nll_from_curves_visit(
     let hazard_at = |t: f64| -> f64 {
         times.binary_search_by(|x| x.partial_cmp(&t).unwrap()).map_or(f64::NAN, |i| haz[i])
     };
-    crate::survival::tte_nll_from_curves_g(records, cumhaz_at, hazard_at, tol, visit)
+    crate::survival::ode_curves_nll_visit_g(records, recurrence, cumhaz_at, hazard_at, tol, visit)
 }
 
 /// #570: a single augmented PK+CHZ integration reused for both endpoints of a joint
@@ -295,7 +305,8 @@ pub fn try_joint_pktte_shared_solve(
 /// solver tolerance. Pre-start times score `H = 0` (#1223); a NaN state maps to the
 /// `1e20` sentinel, matching `ode_cumhaz_hazard`.
 ///
-/// **Test-only** since #901: [`tte_endpoint_nll_visit`]'s shared arm must equal it.
+/// **Test-only** since #901: [`tte_endpoint_nll_visit`]'s shared arm must equal it, for a
+/// single-event endpoint (it scores each record on its own).
 #[cfg(all(any(test, feature = "test-support"), feature = "survival"))]
 pub fn tte_ode_nll_from_shared(
     ode: &crate::ode::OdeSpec, share: &JointPkTteSolve, chz_state: usize, records: &[ObsRecord],
@@ -360,7 +371,8 @@ pub fn tte_endpoint_nll(
 /// Each scored record's term goes to `visit`; the return is their fold. Every caller
 /// (objective, FD perturbations, [`non_gaussian_terms`], residuals via
 /// [`tte_endpoint_record_terms`]) goes through here, so residuals and objective share
-/// one engine. The ODE path is Single-only (RTTE + drug hazard rejected at parse).
+/// one engine. Every arm scores `recurrence` through `survival::curves_nll_visit_g`; the ODE
+/// arms take single events and clock-forward RTTE (#3152; clock-reset is refused at parse).
 #[cfg(feature = "survival")]
 #[allow(clippy::too_many_arguments)]
 pub fn tte_endpoint_nll_visit(
@@ -381,7 +393,7 @@ pub fn tte_endpoint_nll_visit(
             // integrate to the same divergence: repelled.
             if crate::sens::ode_provider::adjoint::ode_hazard_walk_in_scope(model, subject) {
                 return crate::survival::ode_tte_nll_visit_g::<f64>(
-                    model, subject, *chz_state, records, theta, eta, visit,
+                    model, subject, *chz_state, records, theta, eta, recurrence, visit,
                 )
                 .unwrap_or(SUBJECT_SENTINEL_NLL);
             }
@@ -389,11 +401,14 @@ pub fn tte_endpoint_nll_visit(
                 Some(s) => {
                     let ode = model.ode_spec.as_ref().expect("joint share ⟹ ode_spec");
                     let (cum, haz, tol) = shared_tte_curves(ode, s, *chz_state);
-                    tte_ode_nll_from_curves_visit(records, &s.times, &cum, &haz, tol, visit)
+                    tte_ode_nll_from_curves_visit(
+                        records, recurrence, &s.times, &cum, &haz, tol, visit,
+                    )
                 }
                 None => {
                     let c = tte_ode_curves(model, subject, *chz_state, records, theta, eta);
-                    tte_ode_nll_from_curves_visit(records, &c.times, &c.cum, &c.haz, c.tol, visit)
+                    let (t, h) = (&c.times, &c.haz);
+                    tte_ode_nll_from_curves_visit(records, recurrence, t, &c.cum, h, c.tol, visit)
                 }
             }
         }

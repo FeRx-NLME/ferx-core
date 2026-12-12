@@ -98,25 +98,39 @@ pub fn analytic_tte_nll_visit_g<T: PkNum>(
     let hazard_at = |t| hazard_and_cum_hazard_g(family, t, params).0;
     // Analytic families carry only f64 round-off (no ODE solver error), so every
     // recurrence path uses the tight analytic monotone floor (#633).
+    curves_nll_visit_g(records, recurrence, cumhaz_at, hazard_at, MonoTol::analytic(), visit)
+}
+
+/// `records` scored off their `H` / `h` curves under `recurrence`, each record's term handed to
+/// `visit`: per-record terms (`Single`), one cumulative hazard across the risk window, so the
+/// records couple (clock-forward RTTE, Andersen–Gill), or each gap on its own duration
+/// (clock-reset, §3.3). The one dispatch every hazard and every engine takes (#3152).
+pub(crate) fn curves_nll_visit_g<T: PkNum>(
+    records: &[ObsRecord], recurrence: TteRecurrence, cumhaz_at: impl Fn(f64) -> T,
+    hazard_at: impl Fn(f64) -> T, tol: MonoTol, visit: &mut impl FnMut(RecordTerm<T>),
+) -> T {
     match recurrence {
-        // Standard TTE / competing risks: per-record independent terms.
-        TteRecurrence::Single => {
-            tte_nll_from_curves_g(records, cumhaz_at, hazard_at, MonoTol::analytic(), visit)
+        TteRecurrence::Single => tte_nll_from_curves_g(records, cumhaz_at, hazard_at, tol, visit),
+        TteRecurrence::Repeated { clock: RtteClock::Forward } => {
+            rtte_forward_nll_from_curves_g(records, cumhaz_at, hazard_at, tol, visit)
         }
-        // Clock-forward RTTE (Andersen–Gill): the cumulative hazard is integrated
-        // once across the subject's whole risk window (§3.3), so the records couple.
-        TteRecurrence::Repeated { clock: RtteClock::Forward } => rtte_forward_nll_from_curves_g(
-            records,
-            cumhaz_at,
-            hazard_at,
-            MonoTol::analytic(),
-            visit,
-        ),
-        // Clock-reset RTTE: each inter-event gap is scored on its own duration `Δ_k` (§3.3).
         TteRecurrence::Repeated { clock: RtteClock::Reset } => {
-            rtte_reset_nll_from_curves_g(records, cumhaz_at, hazard_at, MonoTol::analytic(), visit)
+            rtte_reset_nll_from_curves_g(records, cumhaz_at, hazard_at, tol, visit)
         }
     }
+}
+
+/// [`curves_nll_visit_g`] over an ODE-accumulated hazard's curves, which run on absolute time.
+/// Clock-reset needs each gap's own solve from its renewal state, so the parser and
+/// `check_rtte_records` refuse it with an ODE hazard and it is the repel sentinel here (#3152).
+pub(crate) fn ode_curves_nll_visit_g<T: PkNum>(
+    records: &[ObsRecord], recurrence: TteRecurrence, cumhaz_at: impl Fn(f64) -> T,
+    hazard_at: impl Fn(f64) -> T, tol: MonoTol, visit: &mut impl FnMut(RecordTerm<T>),
+) -> T {
+    if matches!(recurrence, TteRecurrence::Repeated { clock: RtteClock::Reset }) {
+        return T::from_f64(SUBJECT_SENTINEL_NLL);
+    }
+    curves_nll_visit_g(records, recurrence, cumhaz_at, hazard_at, tol, visit)
 }
 
 /// A subject's whole non-Gaussian term (TTE, binary and CTMM summed, θ fixed) with its
@@ -183,9 +197,9 @@ pub fn ode_hazard_times(records: &[ObsRecord]) -> Vec<f64> {
 #[cfg(any(test, feature = "test-support"))]
 pub fn ode_tte_nll_g<T: crate::sens::num::vm::VmNum>(
     model: &CompiledModel, subject: &Subject, chz_state: usize, records: &[ObsRecord], theta: &[T],
-    eta: &[T],
+    eta: &[T], recurrence: TteRecurrence,
 ) -> Option<T> {
-    ode_tte_nll_visit_g(model, subject, chz_state, records, theta, eta, &mut |_| {})
+    ode_tte_nll_visit_g(model, subject, chz_state, records, theta, eta, recurrence, &mut |_| {})
 }
 
 /// `ode_tte_nll_g` handing each scored record's [`RecordTerm`] to `visit` (#901). It
@@ -193,12 +207,12 @@ pub fn ode_tte_nll_g<T: crate::sens::num::vm::VmNum>(
 /// never leaves terms in the visitor.
 pub fn ode_tte_nll_visit_g<T: crate::sens::num::vm::VmNum>(
     model: &CompiledModel, subject: &Subject, chz_state: usize, records: &[ObsRecord], theta: &[T],
-    eta: &[T], visit: &mut impl FnMut(RecordTerm<T>),
+    eta: &[T], recurrence: TteRecurrence, visit: &mut impl FnMut(RecordTerm<T>),
 ) -> Option<T> {
     let times = ode_hazard_times(records);
     let solved =
         crate::sens::ode_provider::adjoint::ode_states_at_g(model, subject, theta, eta, &times)?;
-    ode_tte_nll_from_states(model, subject, chz_state, records, &times, &solved, visit)
+    ode_tte_nll_from_states(model, subject, chz_state, records, &times, &solved, recurrence, visit)
 }
 
 /// `ode_tte_nll_g` over a solve already saved at `times` (sorted, deduplicated, holding
@@ -207,7 +221,7 @@ pub fn ode_tte_nll_visit_g<T: crate::sens::num::vm::VmNum>(
 pub fn ode_tte_nll_from_states<T: crate::sens::num::vm::VmNum>(
     model: &CompiledModel, subject: &Subject, chz_state: usize, records: &[ObsRecord],
     times: &[f64], solved: &crate::sens::ode_provider::adjoint::DualStates<T>,
-    visit: &mut impl FnMut(RecordTerm<T>),
+    recurrence: TteRecurrence, visit: &mut impl FnMut(RecordTerm<T>),
 ) -> Option<T> {
     let (cum, haz) = crate::sens::ode_provider::adjoint::cumhaz_hazard_from_states(
         model, subject, chz_state, times, solved,
@@ -216,7 +230,7 @@ pub fn ode_tte_nll_from_states<T: crate::sens::num::vm::VmNum>(
     let at = |curve: &[T], t: f64| -> T {
         times.binary_search_by(|x| x.total_cmp(&t)).map_or(T::from_f64(f64::NAN), |i| curve[i])
     };
-    Some(tte_nll_from_curves_g(records, |t| at(&cum, t), |t| at(&haz, t), tol, visit))
+    Some(ode_curves_nll_visit_g(records, recurrence, |t| at(&cum, t), |t| at(&haz, t), tol, visit))
 }
 
 /// A subject's non-Gaussian data term as a function of `(θ, η)` on any VM number type —
@@ -331,6 +345,7 @@ impl<'a> TteTerm<'a> {
                             &ep.records,
                             times,
                             solved,
+                            ep.recurrence,
                             &mut |_| {},
                         )?
                     }
@@ -1144,12 +1159,12 @@ pub fn rtte_cause(
         else {
             continue;
         };
-        // The parser rejects `type = rtte` with an ODE-accumulated hazard, so only
-        // the analytic closed form reaches simulation.
+        // `validate_tte_simulatable` refuses `type = rtte` with an ODE-accumulated hazard
+        // (#3152), so only the analytic closed form reaches simulation.
         let HazardSpec::Analytic { family, param_fn, .. } = hazard else {
             panic!(
-                "RTTE endpoint on CMT={cmt} carries a non-analytic hazard; the parser rejects \
-                 `type = rtte` with an ODE-accumulated `hazard = ...`, so this is unreachable"
+                "RTTE endpoint on CMT={cmt} carries a non-analytic hazard; \
+                 `validate_tte_simulatable` refuses it, so this is unreachable"
             );
         };
         match &found {
