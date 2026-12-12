@@ -3535,21 +3535,24 @@ fn cold_modes_solve(
 }
 
 /// Puts back the held modes of each subject the cold solve `cold` found **on** them but scored
-/// differently (#3578 worse, #3588 either way), and returns which, with what the population
-/// objective changes by. A subject's cold term is compared with its held one, as
-/// [`subjects_cold_lost`] does. Where it differs by more than [`PLATEAU_OFV_THRESHOLD`], either
-/// way, while the two EBEs score within the same threshold of each other
+/// worse (#3578) or, under [`KinkSides::Both`], differently (#3588), and returns which, with what
+/// the population objective changes by. A subject's cold term is compared with its held one, as
+/// [`subjects_cold_lost`] does. Where it differs by more than [`PLATEAU_OFV_THRESHOLD`] on the
+/// sides `sides` admits, while the two EBEs score within the same threshold of each other
 /// in the individual objective the inner search minimises, on either side, and are one mode of it
 /// ([`one_basin`]), the gap is all in the FOCE linearisation and the held triple is kept. Both
 /// sides are bounded: a held EBE the cold one beats in the individual objective is not at its mode,
 /// and its lower term is not the FOCE term at a mode (review r1 of #3582, finding 2). An EBE on a
 /// kink of a clipped prediction takes its Jacobian, and so its FOCE term, from whichever side of
 /// the kink its last digits fall: the term jumps while the mode does not move. Neither side's term
-/// is the FOCE term at the mode, which the linearisation does not define there, so the held one is
-/// kept in both directions (#3588): it is the term the optimizer's parameters minimise, so the
-/// reported objective is the one the estimates minimise, and a cold search's last digits move
-/// neither the OFV nor the verdict. A lower cold term on the same mode is no lower mode: it does
-/// not demote the fit as a basin shift (#1565). Two cases still read worse, as the consistency check (#1277) and the readout's re-solve (#833) need: a second mode, a
+/// is the FOCE term at the mode, which the linearisation does not define there. Where the cold
+/// solve judges the held EBEs (a final check, a verified stop), the held one is kept in both
+/// directions (#3588): it is the term the optimizer's parameters minimise, so the reported
+/// objective is the one the estimates minimise, and a lower cold term on the same mode is no
+/// lower mode, so no basin shift (#1565). Where the result is a baseline that later cold runs are
+/// read against ([`settled_stop_rescore`]), only the worse side is given back: the lower reading
+/// of a kink is the one a cold probe can also land on, so a higher baseline would read a slope
+/// that is not there (review r2 of #3590). Two cases still read worse, as the consistency check (#1277) and the readout's re-solve (#833) need: a second mode, a
 /// barrier away, and a cold descent that stopped short of the held mode, higher in the individual
 /// objective too (one BFGS step from η = 0 under `inner_maxiter = 1`).
 ///
@@ -3572,7 +3575,7 @@ fn cold_modes_solve(
 fn keep_held_modes_cold_found(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
     (cold_etas, cold_h_mats, cold_kappas): ColdTriple<'_>, (etas, h_mats, kappas): EbeTriple<'_>,
-    options: &FitOptions,
+    sides: KinkSides, options: &FitOptions,
 ) -> (Vec<usize>, f64) {
     let n = population.subjects.len();
     if options.agq_nodes().is_some()
@@ -3600,7 +3603,11 @@ fn keep_held_modes_cold_found(
             2.0 * individual_objective(model, subject, params, &eta, &kappa)
         };
         // `>` and `<=` on differences: a `NaN` side keeps the cold solve.
-        if !(gap.abs() > PLATEAU_OFV_THRESHOLD) {
+        let differs = match sides {
+            KinkSides::Both => gap.abs(),
+            KinkSides::WorseOnly => gap,
+        };
+        if !(differs > PLATEAU_OFV_THRESHOLD) {
             continue;
         }
         let (held_end, cold_end) = (on_segment(0.0), on_segment(1.0));
@@ -3617,6 +3624,16 @@ fn keep_held_modes_cold_found(
         }
     }
     (kept, delta)
+}
+
+/// Which way a cold term may differ from the held one on the same mode for
+/// [`keep_held_modes_cold_found`] to give the held EBE back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KinkSides {
+    /// Either way: the cold solve judges the held EBEs (#3588).
+    Both,
+    /// Only a worse cold term: the result is a baseline for later cold runs (#3578).
+    WorseOnly,
 }
 
 /// The verified stop's cold solve `cold` with [`keep_held_modes_cold_found`] applied against
@@ -3658,6 +3675,7 @@ fn keep_held_in_solve(
         params,
         (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
         held,
+        KinkSides::Both,
         options,
     );
     for &i in &kept {
@@ -3689,8 +3707,10 @@ type ColdTriple<'a> = (&'a mut [DVector<f64>], &'a mut [DMatrix<f64>], &'a mut [
 
 /// The collapse and rail probes' re-score of a stop (`floor_escape::complete_short_stop`), an
 /// evaluation-only run at the stop's own parameters, with each subject it found on the stop's
-/// reported mode but scored differently given that mode back ([`keep_held_modes_cold_found`],
-/// #3578, either way since #3588), and its objective moved by exactly those subjects' term gaps. The re-score is cold,
+/// reported mode but scored worse given that mode back ([`keep_held_modes_cold_found`], #3578),
+/// and its objective lowered by exactly what those subjects' terms drop. Only the worse side
+/// ([`KinkSides::WorseOnly`]): the probes read against this re-score are cold too, and one that
+/// lands on a kink's lower side must not read as downhill of a re-score lifted to the higher. The re-score is cold,
 /// so on a kink it can land on the high side of a subject's FOCE term that the stop's own
 /// EBE sits on the low side of, and a probe that lands low reads a slope that is not there.
 /// A cold descent the probe budget stopped short stays cold: it is higher in the individual
@@ -3715,12 +3735,13 @@ pub(crate) fn settled_stop_rescore(
         &at.params,
         (&mut at.eta_hats, &mut at.h_matrices, &mut at.kappas),
         (&stop.eta_hats, &stop.h_matrices, &stop.kappas),
+        KinkSides::WorseOnly,
         options,
     );
     if !kept.is_empty() {
         if options.verbose {
             eprintln!(
-                "Re-score of the stop: {} subject(s) on the stop's modes, scored differently \
+                "Re-score of the stop: {} subject(s) on the stop's modes, scored worse \
                  only through the linearisation; OFV {:.6} -> {:.6}.",
                 kept.len(),
                 at.ofv,
