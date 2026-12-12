@@ -325,12 +325,13 @@ pub fn record_fixed(
 
 /// Record `f` over fresh variables (values `u0`) cut out of the open recording as a recording
 /// of its own: its inputs the variables, then the outer registers it reads (added to `caps`).
-fn record_sub(
+pub(super) fn record_sub(
     n: usize, u0: &[f64], caps: &mut Vec<u32>, f: &dyn Fn(&[Tr]) -> Option<Vec<Tr>>,
 ) -> Option<Recording> {
-    let (start_code, start_reg, outer_guard, outer_guarded, outer_marks) = rec(|r| {
+    let (start_code, start_reg, outer_guard, outer_guarded, outer_marks, start_log) = rec(|r| {
         r.sub_depth += 1;
-        (r.code.len(), r.n_regs, r.guard.take(), std::mem::take(&mut r.guarded), r.marks.len())
+        let (guard, guarded) = (r.guard.take(), std::mem::take(&mut r.guarded));
+        (r.code.len(), r.n_regs, guard, guarded, r.marks.len(), r.cse_log.len())
     });
     let vars: Vec<Tr> =
         u0.iter().map(|&v| Tr::mk(v, node(None, |d| Flat::LoadK { d, c: v }), true)).collect();
@@ -343,7 +344,7 @@ fn record_sub(
         r.guarded = outer_guarded;
         let marks: Vec<usize> =
             r.marks.split_off(outer_marks).into_iter().map(|m| m - start_code).collect();
-        r.cse.retain(|_, v| *v < start_reg);
+        r.drop_cse_since(start_log, start_reg);
         (region, g, marks)
     });
     let y = y?;
@@ -367,7 +368,7 @@ fn record_sub(
             seen.insert(d as u32);
         }
     }
-    let mut outs: Vec<u32> = y.iter().map(|o| o.r).collect();
+    let outs: Vec<u32> = y.iter().map(|o| o.r).collect();
     // An output (or a guard condition, shared by hash-consing) recorded before the map is an
     // input too.
     for o in outs.iter().chain(guard.iter()) {
@@ -381,20 +382,55 @@ fn record_sub(
             caps.push(c);
         }
     }
-    // The loads are laid down by `with_caps`, once every map's captures are known.
-    let (n_regs, pool, vals, loops) =
-        rec(|r| (r.n_regs, r.pool.clone(), r.vals.clone(), r.loops.clone()));
-    let _ = &mut outs;
+    // Renumbered onto registers of its own (the variables, what it defines, then the captures,
+    // whose loads `with_caps` lays down once every map's are known), with only its own literals
+    // and loop calls: a copy of the open recording's would make every segment's sub-recording
+    // as large as the whole recording, and its plan walk it.
+    let mut id: HashMap<u32, u32, FxBuild> =
+        var_regs.iter().enumerate().map(|(i, &r)| (r, i as u32)).collect();
+    for d in body.iter().filter_map(def) {
+        let k = id.len() as u32;
+        id.entry(d).or_insert(k);
+    }
+    let m = id.len() as u32;
+    let at: HashMap<u32, u32, FxBuild> =
+        caps.iter().enumerate().map(|(c, &r)| (r, m + c as u32)).collect();
+    let to = |r: u32| id.get(&r).or_else(|| at.get(&r)).copied().expect("own or captured");
+    let (body, pool, vals, loops) = rec(|r| {
+        let (mut pool, mut loops, mut vals) = (Vec::new(), Vec::new(), vec![f64::NAN; m as usize]);
+        for (&old, &new) in &id {
+            vals[new as usize] = r.vals.get(old as usize).copied().unwrap_or(f64::NAN);
+        }
+        let body: Vec<Flat> = body
+            .iter()
+            .map(|f| {
+                let mut g = rename(f, &mut |r| to(r));
+                match &mut g {
+                    Flat::LoadSeed { k, .. } => {
+                        pool.push(r.pool[*k as usize]);
+                        *k = pool.len() as u32 - 1;
+                    }
+                    Flat::Loop { id } => {
+                        loops.push(r.loops[*id as usize].clone());
+                        *id = loops.len() as u32 - 1;
+                    }
+                    _ => {}
+                }
+                g
+            })
+            .collect();
+        (body, pool, vals, loops)
+    });
     Some(Recording {
         code: body,
-        n_regs,
-        outs,
-        guard,
+        n_regs: m,
+        outs: y.iter().map(|o| to(o.r)).collect(),
+        guard: guard.map(to),
         pool,
         vals,
         marks,
         eta_regs: Vec::new(),
-        theta_regs: var_regs.iter().enumerate().map(|(i, &r)| (r, i)).collect(),
+        theta_regs: (0..n).map(|i| (i as u32, i)).collect(),
         loops,
         ode: true,
         dense: true,
@@ -411,10 +447,13 @@ impl Recording {
         for &(r, i) in &self.theta_regs {
             code.push(Flat::LoadParam { d: r as u32, slot: i as u32 });
         }
-        for (c, &r) in caps.iter().enumerate() {
-            code.push(Flat::LoadParam { d: r as u32, slot: (n + c) as u32 });
-            self.theta_regs.push((r, n + c));
+        let m = self.n_regs;
+        for c in 0..caps.len() {
+            code.push(Flat::LoadParam { d: m + c as u32, slot: (n + c) as u32 });
+            self.theta_regs.push((m + c as u32, n + c));
         }
+        self.n_regs = m + caps.len() as u32;
+        rec(|r| self.vals.extend(caps.iter().map(|&c| r.vals[c as usize])));
         let shift = code.len();
         code.extend(self.code);
         self.code = code;
