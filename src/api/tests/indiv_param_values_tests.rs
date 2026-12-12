@@ -115,6 +115,7 @@ fn sr_for(n_eta: usize) -> SubjectResult {
         mixest: None,
         extra_columns: Vec::new(),
         per_obs_tad: Vec::new(),
+        per_discrete_tad: Vec::new(),
         compartment_states: Vec::new(),
         discrete_rows: Vec::new(),
         #[cfg(feature = "survival")]

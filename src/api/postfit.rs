@@ -1181,6 +1181,7 @@ pub(crate) fn compute_subject_results(
                 mixest: None,
                 extra_columns: vec![],
                 per_obs_tad: vec![],
+                per_discrete_tad: vec![],
                 compartment_states,
                 // Discrete-endpoint (binary) per-record diagnostics at this subject's
                 // EBE η (§8.8.5). Empty for every model without a binary endpoint, so

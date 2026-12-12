@@ -476,6 +476,7 @@ fn make_subject(eta: Vec<f64>, iwres: Vec<f64>) -> SubjectResult {
         mixest: None,
         extra_columns: vec![],
         per_obs_tad: vec![],
+        per_discrete_tad: vec![],
         compartment_states: vec![],
         discrete_rows: Vec::new(),
         #[cfg(feature = "survival")]
