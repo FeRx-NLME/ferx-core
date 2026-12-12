@@ -56,7 +56,8 @@ fn floor_escaped_probes_against_the_settled_rescore_of_the_stop() {
     let probed = || rail_switch::COLLAPSE_PROBED.lock().unwrap_or_else(|e| e.into_inner());
     probed().clear();
     let r = super::floor_escaped(&model, &pop, &start, &opts, run);
-    assert_eq!(*probed(), ["ETA_CL"], "the collapse probe raised ETA_CL");
+    // `contains`: any fit in the process may push to this record (`rail_switch`).
+    assert!(probed().iter().any(|n| n == "ETA_CL"), "the collapse probe raised ETA_CL");
     let log = log.into_inner();
     assert_eq!(log.len(), 3, "fit, re-score, probe; no restart: {log:?}");
     assert!(r.converged, "{:?}", r.warnings);

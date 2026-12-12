@@ -3520,35 +3520,35 @@ fn cold_modes_solve(
 }
 
 /// Puts back the held modes of each subject the cold solve `cold` found **on** them but scored
-/// worse (#3578), and returns which, with what the population objective drops by. A subject's
-/// cold term is compared with its held one, as [`subjects_cold_lost`] does. Where it is worse by more than [`PLATEAU_OFV_THRESHOLD`] while
-/// the two EBEs score within the same threshold of each other in the individual objective the
-/// inner search minimises, on either side, and are one mode of it ([`one_basin`]), the gap is all
-/// in the FOCE linearisation and the held triple is kept. Both sides are bounded: a held EBE the
-/// cold one beats in the individual objective is not at its mode, and its lower term is not the
-/// FOCE term at a mode (review r1 of #3582, finding 2). An EBE on a kink of a clipped prediction takes its
-/// Jacobian, and so its FOCE term, from whichever side of the kink its last digits fall: the
-/// term jumps while the mode does not move. Two cases still read worse, as the consistency check
-/// (#1277) and the readout's re-solve (#833) need: a second mode, a barrier away, and a cold
-/// descent that stopped short of the held mode, higher in the individual objective too (one BFGS
-/// step from η = 0 under `inner_maxiter = 1`).
+/// worse (#3578), and returns which, with what the population objective drops by. A subject's cold
+/// term is compared with its held one, as [`subjects_cold_lost`] does. Where it is worse by more
+/// than [`PLATEAU_OFV_THRESHOLD`] while the two EBEs score within the same threshold of each other
+/// in the individual objective the inner search minimises, on either side, and are one mode of it
+/// ([`one_basin`]), the gap is all in the FOCE linearisation and the held triple is kept. Both
+/// sides are bounded: a held EBE the cold one beats in the individual objective is not at its mode,
+/// and its lower term is not the FOCE term at a mode (review r1 of #3582, finding 2). An EBE on a
+/// kink of a clipped prediction takes its Jacobian, and so its FOCE term, from whichever side of
+/// the kink its last digits fall: the term jumps while the mode does not move. Two cases still read
+/// worse, as the consistency check (#1277) and the readout's re-solve (#833) need: a second mode, a
+/// barrier away, and a cold descent that stopped short of the held mode, higher in the individual
+/// objective too (one BFGS step from η = 0 under `inner_maxiter = 1`).
 ///
 /// Measured on the `clipped_decay` fixture under `inner_kick = true` (macOS arm64): at a verified
 /// stop the cold solve scored −4836.111153 against the held −4844.314733, all on one of six
 /// subjects (8.2036). Its cold EBE was 1.2e-3 from the held one in (η, κ), and its individual
-/// objective (−2LL) rose monotonically by 1.6e-4 from the held EBE to it; scored with the held
-/// `H` it was still 6.87 worse, so the jump is the Jacobian's, not only `H`'s. Under `lbfgs` the
-/// cold EBE was the *lower* one in the individual objective, by 1.09e-3, and 8.56 worse in its
-/// term: past the bound, so that stop stays cold (that fit did not reach this rule anyway, its
-/// warm leg ending `Failure`). The same cold solve came back with `inner_kick = false` and at four times
-/// `inner_maxiter`, so the kicks did not cause it. Read as start dependence, it cost two
-/// restarts and a start probe (342 outer iterations, 74 unkicked).
+/// objective (−2LL) rose monotonically by 1.6e-4 from the held EBE to it; scored with the held `H`
+/// it was still 6.87 worse, so the jump is the Jacobian's, not only `H`'s. Under `lbfgs` the cold
+/// EBE was the *lower* one in the individual objective, by 1.09e-3, and 8.56 worse in its term:
+/// past the bound, so that stop stays cold (that fit did not reach this rule anyway, its warm leg
+/// ending `Failure`). The same cold solve came back with `inner_kick = false` and at four times
+/// `inner_maxiter`, so the kicks did not cause it. Read as start dependence, it cost two restarts
+/// and a start probe (342 outer iterations, 74 unkicked).
 ///
 /// Not under AGQ, whose per-subject term is not [`subject_nll`]'s. Not where the individual
 /// objective the search minimises is not [`individual_objective`]: non-interaction FOCE with a
 /// prediction-dependent error model, whose search holds the variance at `R⁰`
-/// (`EbeVariance::Population`), and live `block_sigma` correlations that differ from the
-/// declared ones, which [`individual_objective`] reads (review r1, finding 3).
+/// (`EbeVariance::Population`), and live `block_sigma` correlations that differ from the declared
+/// ones, which [`individual_objective`] reads (review r1, finding 3).
 fn keep_held_modes_cold_found(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
     (cold_etas, cold_h_mats, cold_kappas): ColdTriple<'_>, (etas, h_mats, kappas): EbeTriple<'_>,
@@ -3600,11 +3600,11 @@ fn keep_held_modes_cold_found(
 }
 
 /// The verified stop's cold solve `cold` with [`keep_held_modes_cold_found`] applied against
-/// `held`, the incumbent's modes, and how many subjects it kept. Only where the warm legs
-/// certified the stop (their return `leg`, read by [`leg_certifies_a_stop`]) and `held` was
-/// solved at the stop's own point `best_x`: other modes are not the stop's. A kept subject's flags follow its
-/// EBE (#3578 follow-up): the cold screen's and stall's IDs described the cold EBE, so they come
-/// off, and its κ seed is the held modes' (`kappa_seeded`), not the cold scan's.
+/// `held`, the incumbent's modes, and how many subjects it kept. Only where the warm legs certified
+/// the stop (their return `leg`, read by [`leg_certifies_a_stop`]) and `held` was solved at the
+/// stop's own point `best_x`: other modes are not the stop's. A kept subject's flags follow its EBE
+/// (#3578 follow-up): the cold screen's and stall's IDs described the cold EBE, so they come off,
+/// and its κ seed is the held modes' (`kappa_seeded`), not the cold scan's.
 #[allow(clippy::too_many_arguments)]
 fn keep_held_at_verified_stop(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
