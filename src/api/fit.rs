@@ -161,6 +161,10 @@ mod optimizer_label_tests;
 #[path = "tests/joint_warm_start_tests.rs"]
 mod joint_warm_start_tests;
 
+#[cfg(test)]
+#[path = "tests/floor_escaped_settle_tests.rs"]
+mod floor_escaped_settle_tests;
+
 #[cfg(all(test, feature = "nn"))]
 #[path = "tests/nn_info_tests.rs"]
 mod nn_info_tests;

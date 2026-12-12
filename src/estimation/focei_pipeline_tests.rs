@@ -536,7 +536,7 @@ fn a_cold_solve_worse_only_in_its_linearisation_gives_the_held_modes_back() {
             (&held_etas, &held.h_mats, &held.kappas),
             &options,
         );
-        assert_eq!(kept, 1, "iov {iov}");
+        assert_eq!(kept, [0], "iov {iov}");
         // The delta is what the population objective drops, to round-off.
         let realised = score(&cold) - before;
         assert!(delta < 0.0 && (delta - realised).abs() < 1e-9, "{delta} vs {realised}");
@@ -592,8 +592,83 @@ fn a_cold_solve_on_a_second_mode_stays_cold() {
         (&held.etas, &held.h_mats, &held.kappas),
         &options,
     );
-    assert_eq!((kept, delta), (0, 0.0));
+    assert_eq!((kept.len(), delta), (0, 0.0));
     assert_eq!(cold.etas[0][0], -a, "the second mode stays cold");
+}
+
+/// #3578 follow-up: the verified stop's gates and flags. Its cold solve gets the held modes back
+/// only when the warm legs certified the stop and the held modes were solved at the stop's own
+/// point; one negative per gate, each leaving the cold solve as it was. Where a subject is kept,
+/// its flags follow its EBE: the cold screen's and stall's IDs come off it (and only it), and its
+/// κ seed is the held modes' (`false` here, against the cold scan's `true`).
+#[test]
+fn the_verified_stop_keeps_the_held_modes_only_where_certified_and_its_flags_follow() {
+    for iov in [false, true] {
+        let (model, pop) = cancel_fixture(iov);
+        let params = &model.default_params;
+        let options = FitOptions::default();
+        let mu_k = compute_mu_k(&model, &params.theta, true);
+        let held = final_inner_solve(&model, &pop, params, &mu_k, None, &options);
+        let n = pop.subjects.len();
+        let ids: Vec<String> = pop.subjects.iter().map(|s| s.id.clone()).collect();
+        let x = vec![0.1, 0.2];
+        let inc = IncumbentSolve {
+            xs: x.clone(),
+            etas: held.etas.clone(),
+            h_mats: held.h_mats.clone(),
+            kappas: held.kappas.clone(),
+            class_etas: Vec::new(),
+            scores: None,
+            kappa_seeded: vec![false; n],
+        };
+        let cold = || {
+            let mut c = held.clone();
+            c.h_mats[0] *= 4.0;
+            c.screen_moved_ids = ids.clone();
+            c.kink_stall_ids = ids.clone();
+            c.iov_scan_moved = vec![true; n];
+            c
+        };
+        let run = |held: Option<&IncumbentSolve>, best_x: &[f64], certified: bool| {
+            let mut c = cold();
+            let kept = keep_held_at_verified_stop(
+                &model, &pop, params, &mut c, held, best_x, certified, &options,
+            );
+            (kept, c)
+        };
+        for (case, (kept, c)) in [
+            ("uncertified leg", run(Some(&inc), &x, false)),
+            ("held modes at another point", run(Some(&inc), &[0.1, 0.3], true)),
+            ("no held modes", run(None, &x, true)),
+        ] {
+            assert_eq!(kept, 0, "iov {iov}: {case}");
+            assert_eq!(c.h_mats[0], &held.h_mats[0] * 4.0, "iov {iov}: {case}");
+            assert_eq!((c.screen_moved_ids, c.kink_stall_ids), (ids.clone(), ids.clone()));
+            assert_eq!(c.iov_scan_moved, vec![true; n], "iov {iov}: {case}");
+        }
+        let (kept, c) = run(Some(&inc), &x, true);
+        assert_eq!(kept, 1, "iov {iov}");
+        assert_eq!(c.h_mats[0], held.h_mats[0], "iov {iov}");
+        assert_eq!(c.screen_moved_ids, ids[1..], "iov {iov}");
+        assert_eq!(c.kink_stall_ids, ids[1..], "iov {iov}");
+        let mut seeds = vec![true; n];
+        seeds[0] = false;
+        assert_eq!(c.iov_scan_moved, seeds, "iov {iov}");
+    }
+}
+
+/// #3578 follow-up: a warm leg certifies its stop only by NLopt's tolerance tests. A budget or a
+/// stop value is an NLopt success too, but no test of the stop, and a failure is none.
+#[test]
+fn a_leg_certifies_its_stop_only_by_a_tolerance_test() {
+    use nlopt::{FailState as F, SuccessState as S};
+    for s in [S::Success, S::FtolReached, S::XtolReached] {
+        assert!(leg_certifies_a_stop(&Ok((s, 1.0))), "{s:?}");
+    }
+    for s in [S::MaxEvalReached, S::MaxTimeReached, S::StopValReached] {
+        assert!(!leg_certifies_a_stop(&Ok((s, 1.0))), "{s:?}");
+    }
+    assert!(!leg_certifies_a_stop(&Err((F::Failure, 1.0))));
 }
 
 /// #3578 review r1 (finding 6): the configurations whose per-subject term or individual
@@ -619,6 +694,7 @@ fn the_rule_declines_where_its_objectives_are_not_the_fits() {
             options,
         )
         .0
+        .len()
     };
     assert_eq!(kept(params, &FitOptions::default()), 1, "control");
     let agq = FitOptions { method: EstimationMethod::Laplace, n_agq: 3, ..FitOptions::default() };

@@ -3520,7 +3520,7 @@ fn cold_modes_solve(
 }
 
 /// Puts back the held modes of each subject the cold solve `cold` found **on** them but scored
-/// worse (#3578), and returns how many. A subject's cold term is compared with its held one, as
+/// worse (#3578), and returns which, with what the population objective drops by. A subject's cold term is compared with its held one, as
 /// [`subjects_cold_lost`] does. Where it is worse by more than [`PLATEAU_OFV_THRESHOLD`] while
 /// the two EBEs score within the same threshold of each other in the individual objective the
 /// inner search minimises, on either side, and are one mode of it ([`one_basin`]), the gap is all
@@ -3553,7 +3553,7 @@ fn keep_held_modes_cold_found(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
     (cold_etas, cold_h_mats, cold_kappas): ColdTriple<'_>, (etas, h_mats, kappas): EbeTriple<'_>,
     options: &FitOptions,
-) -> (usize, f64) {
+) -> (Vec<usize>, f64) {
     let n = population.subjects.len();
     if options.agq_nodes().is_some()
         || crate::estimation::inner_optimizer::EbeVariance::for_options(options, model)
@@ -3562,9 +3562,9 @@ fn keep_held_modes_cold_found(
         || etas.len() != n
         || cold_etas.len() != n
     {
-        return (0, 0.0);
+        return (Vec::new(), 0.0);
     }
-    let (mut kept, mut delta) = (0, 0.0);
+    let (mut kept, mut delta) = (Vec::new(), 0.0);
     for (i, subject) in population.subjects.iter().enumerate() {
         let held_kappa = kappas.get(i).map_or(&[][..], Vec::as_slice);
         let cold_kappa = cold_kappas.get(i).map_or(&[][..], Vec::as_slice);
@@ -3592,11 +3592,61 @@ fn keep_held_modes_cold_found(
             if let Some(k) = cold_kappas.get_mut(i) {
                 *k = held_kappa.to_vec();
             }
-            kept += 1;
+            kept.push(i);
             delta -= gap;
         }
     }
     (kept, delta)
+}
+
+/// The verified stop's cold solve `cold` with [`keep_held_modes_cold_found`] applied against
+/// `held`, the incumbent's modes, and how many subjects it kept. Only where the warm legs
+/// certified the stop (`leg_certified`, [`leg_certifies_a_stop`]) and `held` was solved at the
+/// stop's own point `best_x`: other modes are not the stop's. A kept subject's flags follow its
+/// EBE (#3578 follow-up): the cold screen's and stall's IDs described the cold EBE, so they come
+/// off, and its κ seed is the held modes' (`kappa_seeded`), not the cold scan's.
+#[allow(clippy::too_many_arguments)]
+fn keep_held_at_verified_stop(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    cold: &mut FinalInnerSolve, held: Option<&IncumbentSolve>, best_x: &[f64], leg_certified: bool,
+    options: &FitOptions,
+) -> usize {
+    let Some(inc) = held.filter(|inc| leg_certified && inc.xs == best_x) else {
+        return 0;
+    };
+    let (kept, _) = keep_held_modes_cold_found(
+        model,
+        population,
+        params,
+        (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
+        (&inc.etas, &inc.h_mats, &inc.kappas),
+        options,
+    );
+    for &i in &kept {
+        let id = &population.subjects[i].id;
+        cold.screen_moved_ids.retain(|x| x != id);
+        cold.kink_stall_ids.retain(|x| x != id);
+        if let Some(m) = cold.iov_scan_moved.get_mut(i) {
+            *m = inc.kappa_seeded.get(i).copied().unwrap_or(false);
+        }
+    }
+    kept.len()
+}
+
+/// Whether a warm leg's return certifies the stop by NLopt's own tolerance test, the condition
+/// under which a cold solve's jump on a kink is read as one ([`keep_held_modes_cold_found`]).
+/// A budget (`MaxEvalReached`, `MaxTimeReached`) or `StopValReached` is an NLopt success too,
+/// but no tolerance test (review r1 of #3582, finding 4).
+fn leg_certifies_a_stop(leg: &NloptReturn) -> bool {
+    matches!(
+        leg,
+        Ok((
+            nlopt::SuccessState::Success
+                | nlopt::SuccessState::FtolReached
+                | nlopt::SuccessState::XtolReached,
+            _
+        ))
+    )
 }
 
 /// The cold side [`keep_held_modes_cold_found`] edits in place.
@@ -3632,11 +3682,12 @@ pub(crate) fn settled_stop_rescore(
         (&stop.eta_hats, &stop.h_matrices, &stop.kappas),
         options,
     );
-    if kept > 0 {
+    if !kept.is_empty() {
         if options.verbose {
             eprintln!(
-                "Re-score of the stop: {kept} subject(s) on the stop's modes, scored worse \
+                "Re-score of the stop: {} subject(s) on the stop's modes, scored worse \
                  only through the linearisation; OFV {:.6} -> {:.6}.",
+                kept.len(),
                 at.ofv,
                 at.ofv + delta
             );
@@ -8010,19 +8061,7 @@ fn optimize_nlopt_attempt_probed(
             &budget_left,
             &mut run_leg,
         );
-        // The warm legs certified the stop by their own tolerance test, the condition under
-        // which a cold solve's jump on a kink is read as one ([`keep_held_modes_cold_found`]).
-        // A budget (`MaxEvalReached`, `MaxTimeReached`) or `StopValReached` is an NLopt
-        // success too, but no tolerance test (review r1 of #3582, finding 4).
-        let leg_certified = matches!(
-            warm.0,
-            Ok((
-                nlopt::SuccessState::Success
-                    | nlopt::SuccessState::FtolReached
-                    | nlopt::SuccessState::XtolReached,
-                _
-            ))
-        );
+        let leg_certified = leg_certifies_a_stop(&warm.0);
         drive_leg_passes(
             warm,
             |v| v.1,
@@ -8045,26 +8084,21 @@ fn optimize_nlopt_attempt_probed(
                 let Some(mut cold) = cold_modes_solve(model, population, &p, &mu_k, options) else {
                     return false;
                 };
-                if let Some(inc) = best_solve_cl
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .filter(|inc| leg_certified && inc.xs == best_x)
-                {
-                    let (kept, _) = keep_held_modes_cold_found(
-                        model,
-                        population,
-                        &p,
-                        (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
-                        (&inc.etas, &inc.h_mats, &inc.kappas),
-                        options,
+                let kept = keep_held_at_verified_stop(
+                    model,
+                    population,
+                    &p,
+                    &mut cold,
+                    best_solve_cl.lock().unwrap().as_ref(),
+                    &best_x,
+                    leg_certified,
+                    options,
+                );
+                if verbose && kept > 0 {
+                    eprintln!(
+                        "Cold solve at the verified stop: {kept} subject(s) on the held \
+                         modes, scored worse only through its linearisation; the held modes kept."
                     );
-                    if verbose && kept > 0 {
-                        eprintln!(
-                            "Cold solve at the verified stop: {kept} subject(s) on the held \
-                             modes, scored worse only through its linearisation; the held modes kept."
-                        );
-                    }
                 }
                 let cold_ofv = 2.0
                     * pop_nll_opts(
