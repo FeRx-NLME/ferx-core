@@ -639,6 +639,9 @@ fn data_fingerprint(data: &Population) -> String {
             fremtype,
             obs_records,
             endpoint_covariates,
+            // Each record's data row is also a pk-only row, whose label
+            // `pk_only_occasions` writes, so this adds nothing (#3586).
+            endpoint_occasions: _,
             filled_cells,
             // Set only on a `--simulate` population (#2372), which a search never reads:
             // how the data were generated, not data a fit reads.

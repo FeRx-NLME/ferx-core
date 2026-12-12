@@ -884,6 +884,35 @@ fn test_apply_iov_occasion_labels_pk_only_rows() {
     }
 }
 
+// An endpoint record by the rule its pk-only twin follows (#3586): the same times as
+// `test_apply_iov_occasion_labels_pk_only_rows`, the same labels, stale ones replaced.
+#[test]
+fn test_apply_iov_occasion_labels_endpoint_records() {
+    use crate::types::ObsRecord;
+    let edge = 3.5f64;
+    for (rule, times, want) in [
+        (
+            IovOccasionRule::TimeWindows(vec![edge]),
+            vec![2.0, edge.next_down(), edge, 5.0],
+            vec![0u32, 0, 1, 1],
+        ),
+        (IovOccasionRule::PerDose, vec![5.0, edge.next_down(), -1.0, edge], vec![1, 0, 0, 1]),
+    ] {
+        let mut pop = make_iov_population();
+        for s in &mut pop.subjects {
+            s.endpoint_occasions = vec![9; times.len()];
+            s.obs_records = times
+                .iter()
+                .map(|&t| ObsRecord::DiscreteState { time: t, raw_time: t, state: 0, cmt: 3 })
+                .collect();
+        }
+        super::apply_iov_occasion_rule(&mut pop, &rule, true, &mut Vec::new());
+        for s in &pop.subjects {
+            assert_eq!(s.endpoint_occasions, want, "{rule:?}");
+        }
+    }
+}
+
 // When both iov_column and a DSL rule are set, the DSL rule wins and a single
 // override warning is emitted.
 #[test]

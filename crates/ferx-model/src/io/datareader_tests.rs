@@ -5920,3 +5920,46 @@ fn a_filter_resolves_a_record_column_it_reads_as_a_covariate() {
     );
     assert!(pop.subjects.is_empty(), "`fremtype` reads `FREMTYPE` (0) on every record");
 }
+
+/// #3586: each endpoint record carries the `OCC` of its own data row, parallel to
+/// `obs_records`: an interval-censored event the right bound's (not the left's), a
+/// right-censor flushed at the end its own row's, and no labels without the column.
+///
+/// Dies on: the labels read from a neighbouring row; the interval read at its left
+/// bound; the column ignored.
+#[cfg(feature = "survival")]
+#[test]
+fn endpoint_records_carry_their_own_rows_occasion() {
+    use crate::types::ObsRecord;
+    let tte: HashSet<usize> = [5].into_iter().collect();
+    let binary: HashSet<usize> = [3].into_iter().collect();
+    let csv = "ID,TIME,DV,EVID,MDV,AMT,CMT,OCC\n\
+               1,0,.,1,1,100,1,1\n\
+               1,1,5.0,0,0,.,1,1\n\
+               1,2,1,0,0,.,3,1\n\
+               1,4,0,0,0,.,5,2\n\
+               1,6,2,0,0,.,5,3\n\
+               1,7,0,0,0,.,3,4\n\
+               1,8,0,0,0,.,5,5\n";
+    let f = write_csv(csv);
+    let read = |iov: Option<&str>| {
+        read_nonmem_csv_routed(
+            f.path(),
+            None,
+            None,
+            &[],
+            iov,
+            None,
+            &ObsRouting::tte_and_discrete(&tte, &binary),
+            &[],
+        )
+        .unwrap()
+        .0
+    };
+    let pop = read(Some("OCC"));
+    let s = &pop.subjects[0];
+    let kinds: Vec<(usize, f64)> = s.obs_records.iter().map(ObsRecord::cmt_and_time).collect();
+    assert_eq!(kinds, [(3, 2.0), (5, 6.0), (3, 7.0), (5, 8.0)], "premise: record order");
+    assert_eq!(s.endpoint_occasions, [1, 3, 4, 5]);
+    assert!(read(None).subjects[0].endpoint_occasions.is_empty());
+}

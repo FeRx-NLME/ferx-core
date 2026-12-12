@@ -57,6 +57,7 @@ fn population(n: usize) -> Population {
                     fremtype: vec![],
                     obs_records: vec![],
                     endpoint_covariates: Vec::new(),
+                    endpoint_occasions: Vec::new(),
                     filled_cells: Vec::new(),
                     simulated_mixnum: None,
                 }

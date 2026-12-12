@@ -1447,6 +1447,12 @@ pub struct Subject {
     /// endpoint row (a CTMM state, a TTE event): without it such a change reached no
     /// snapshot at all, and an endpoint that reads the baseline was not refused (#1854).
     pub endpoint_covariates: Vec<HashMap<String, f64>>,
+    /// Occasion label of each of [`Self::obs_records`], parallel to it: the `OCC` of the
+    /// data row behind the record (an interval-censored event's right bound), or the
+    /// model-side rule's label for its engine time. Empty without an occasion column or
+    /// rule, as [`Self::occasions`] is. The sdtab `OCC` of a binary, count or
+    /// time-to-event row reads it (#3586).
+    pub endpoint_occasions: Vec<u32>,
     /// `(column, TIME as written)` of the first dose, observation, pk-only or reset
     /// record with no numeric value in a covariate column whose value the reader took
     /// from another record instead, one entry per such column, in reading order
@@ -1761,9 +1767,31 @@ impl Subject {
             k
         });
         if aligned {
-            let mut k = kept.into_iter();
-            self.endpoint_covariates.retain(|_| k.next().unwrap_or(true));
+            let mut k = kept.iter();
+            self.endpoint_covariates.retain(|_| *k.next().unwrap_or(&true));
         }
+        if self.endpoint_occasions.len() == kept.len() {
+            let mut k = kept.iter();
+            self.endpoint_occasions.retain(|_| *k.next().unwrap_or(&true));
+        }
+    }
+
+    /// The occasion label of the endpoint record on `cmt` at engine time `t`, from
+    /// [`Self::endpoint_occasions`] (#3586). `None`, like an unlabelled Gaussian sample's,
+    /// when the labels do not line up with the records, when no record matches, or when
+    /// two matching records carry different labels.
+    pub(crate) fn endpoint_occasion_at(&self, cmt: usize, t: f64) -> Option<u32> {
+        if self.endpoint_occasions.len() != self.obs_records.len() {
+            return None;
+        }
+        let mut labels = self
+            .obs_records
+            .iter()
+            .zip(&self.endpoint_occasions)
+            .filter(|(r, _)| r.cmt_and_time() == (cmt, t))
+            .map(|(_, &occ)| occ);
+        let first = labels.next()?;
+        labels.all(|occ| occ == first).then_some(first)
     }
 
     /// The covariate map record `r` of [`Self::obs_records`] is evaluated with: its own
@@ -4708,6 +4736,17 @@ pub enum ObsRecord {
 }
 
 impl ObsRecord {
+    /// The record's CMT and engine time (an interval-censored event's right bound).
+    pub(crate) fn cmt_and_time(&self) -> (usize, f64) {
+        match self {
+            #[cfg(feature = "survival")]
+            ObsRecord::Event { cmt, time, .. } => (*cmt, *time),
+            ObsRecord::DiscreteState { cmt, time, .. } | ObsRecord::Count { cmt, time, .. } => {
+                (*cmt, *time)
+            }
+        }
+    }
+
     /// The CMT the row was routed to — the same value for every variant.
     #[cfg(feature = "survival")]
     pub(crate) fn cmt(&self) -> usize {

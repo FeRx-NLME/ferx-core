@@ -1910,7 +1910,10 @@ fn sdtab_rows(
     let n_total: usize = result.subjects.iter().map(|s| s.ipred.len()).sum();
 
     let any_cens = result.subjects.iter().any(|s| s.cens.iter().any(|&c| c != 0));
-    let any_occ = population.subjects.iter().any(|s| !s.occasions.is_empty());
+    let any_occ = population
+        .subjects
+        .iter()
+        .any(|s| !s.occasions.is_empty() || !s.endpoint_occasions.is_empty());
     // Discrete and TTE rows always carry their endpoint CMT, the only thing telling
     // them from Gaussian rows, so their presence forces the column on.
     #[cfg(feature = "survival")]
@@ -2198,7 +2201,11 @@ fn append_discrete_rows(
                         Some(&tad) => tad,
                         None => subj.sdtab_tad_at(row.model_time),
                     },
-                    // CWRES, CENS, OCC, NPDE, NPD and any [derived] / [output] column:
+                    // The record's own label, as a Gaussian sample's (#3586).
+                    "OCC" => subj
+                        .endpoint_occasion_at(row.cmt, row.model_time)
+                        .map_or(f64::NAN, f64::from),
+                    // CWRES, CENS, NPDE, NPD and any [derived] / [output] column:
                     // undefined for a discrete record → blank cell.
                     _ => f64::NAN,
                 });
@@ -2264,6 +2271,9 @@ fn append_tte_rows(
                         Some(&tad) => tad,
                         None => subj.sdtab_tad_at(row.model_time),
                     },
+                    "OCC" => subj
+                        .endpoint_occasion_at(row.cmt, row.model_time)
+                        .map_or(f64::NAN, f64::from),
                     // N_OBS counts Gaussian observations only (see append_discrete_rows).
                     _ => f64::NAN,
                 });
@@ -5666,6 +5676,104 @@ pub mod tests {
         let [(g_tad, _), (t_tad, _)] = tad_tafd_split(&result, &population);
         assert_eq!(t_tad, want);
         assert_eq!(g_tad, want);
+    }
+
+    /// `fixture` with every subject's endpoint rows mirrored as records on CMT `cmt`
+    /// (`record` builds one at an engine time), each labelled `10·subject + k`, its
+    /// Gaussian sample at the same index labelled alike. Returns the labels in sdtab order.
+    fn label_occasions(
+        result: &FitResult, population: &mut Population,
+        record: impl Fn(f64) -> crate::types::ObsRecord,
+    ) -> Vec<f64> {
+        let mut want = Vec::new();
+        for (si, (sr, s)) in result.subjects.iter().zip(&mut population.subjects).enumerate() {
+            let labels: Vec<u32> = (0..sr.n_obs).map(|k| (10 * si + k) as u32).collect();
+            s.obs_records = s.obs_times.iter().map(|&t| record(t)).collect();
+            s.occasions = labels.clone();
+            s.endpoint_occasions = labels.clone();
+            want.extend(labels.iter().map(|&o| f64::from(o)));
+        }
+        want
+    }
+
+    /// The `OCC` column, split into its Gaussian and its endpoint rows.
+    fn occ_split(result: &FitResult, population: &Population) -> (Vec<f64>, Vec<f64>) {
+        let cols = sdtab(result, population);
+        let occ = cols.iter().find(|(c, _)| c == "OCC").expect("OCC column").1.clone();
+        let g: usize = result.subjects.iter().map(|s| s.n_obs).sum();
+        (occ[..g].to_vec(), occ[g..].to_vec())
+    }
+
+    /// #3586: a binary / count sdtab row's `OCC` is its own record's label, as a Gaussian
+    /// sample's is; a record on another CMT at the same time does not share it, and two
+    /// records on the row's CMT and time with different labels leave it blank.
+    ///
+    /// Dies on: the `OCC` arm back to `NaN`; the CMT dropped from the match (the count
+    /// record at subject 1's first time makes that row ambiguous); the disagreement check
+    /// dropped (the first label wins); the length check dropped (a short label vector
+    /// still labels the leading records).
+    #[test]
+    fn sdtab_discrete_rows_carry_their_records_occasion() {
+        use crate::types::ObsRecord;
+        let (result, mut population) = discrete_tad_fixture();
+        let record = |t: f64| ObsRecord::DiscreteState { time: t, raw_time: t, state: 1, cmt: 3 };
+        let want = label_occasions(&result, &mut population, record);
+        let (g_occ, d_occ) = occ_split(&result, &population);
+        assert_eq!(g_occ, want);
+        assert_eq!(d_occ, want);
+
+        // Another CMT at subject 1's first time, under another label: no effect.
+        let s0 = &mut population.subjects[0];
+        let t0 = s0.obs_times[0];
+        s0.obs_records.push(ObsRecord::Count { time: t0, raw_time: t0, count: 0, cmt: 4 });
+        s0.endpoint_occasions.push(99);
+        assert_eq!(occ_split(&result, &population).1, want);
+
+        // A second record on CMT 3 at that time, labelled differently: blank; alike: kept.
+        let s0 = &mut population.subjects[0];
+        s0.obs_records.push(record(t0));
+        s0.endpoint_occasions.push(98);
+        let d_occ = occ_split(&result, &population).1;
+        assert!(d_occ[0].is_nan(), "{d_occ:?}");
+        assert_eq!(d_occ[1..], want[1..]);
+        *population.subjects[0].endpoint_occasions.last_mut().unwrap() = 0;
+        assert_eq!(occ_split(&result, &population).1, want);
+
+        // Labels that do not line up with the records label nothing on that subject.
+        let s1 = &mut population.subjects[1];
+        s1.endpoint_occasions.pop();
+        let n0 = result.subjects[0].n_obs;
+        let d_occ = occ_split(&result, &population).1;
+        let n1 = result.subjects[1].n_obs;
+        assert!(d_occ[n0..n0 + n1].iter().all(|o| o.is_nan()), "{d_occ:?}");
+        assert_eq!(d_occ[..n0], want[..n0]);
+        assert_eq!(d_occ[n0 + n1..], want[n0 + n1..]);
+    }
+
+    /// #3586: a time-to-event sdtab row's `OCC` is its record's label, and the column is
+    /// written when only endpoint records carry labels.
+    ///
+    /// Dies on: the TTE `OCC` arm back to `NaN`; `any_occ` blind to `endpoint_occasions`
+    /// (no `OCC` column once the Gaussian labels are gone).
+    #[cfg(feature = "survival")]
+    #[test]
+    fn sdtab_tte_rows_carry_their_records_occasion() {
+        use crate::types::{EventType, ObsRecord};
+        let (result, mut population) = tte_tad_fixture();
+        let record = |t: f64| ObsRecord::Event {
+            time: t,
+            event_type: EventType::RightCensored,
+            entry_time: 0.0,
+            cmt: 4,
+        };
+        let want = label_occasions(&result, &mut population, record);
+        assert_eq!(occ_split(&result, &population), (want.clone(), want.clone()));
+        for s in &mut population.subjects {
+            s.occasions.clear();
+        }
+        let (g_occ, t_occ) = occ_split(&result, &population);
+        assert!(g_occ.iter().all(|o| o.is_nan()), "{g_occ:?}");
+        assert_eq!(t_occ, want);
     }
 
     /// `[output] MIXNUM` on a mixture fit (#2784) arrives as an extra column holding the
