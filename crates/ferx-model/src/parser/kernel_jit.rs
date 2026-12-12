@@ -34,7 +34,7 @@ pub mod matrix;
 #[path = "kernel_jit_loop.rs"]
 pub mod ode_loop;
 #[cfg(any(test, feature = "test-support"))]
-pub use ode_loop::{REPLAYED, REPLAY_FROM_FULL};
+pub use ode_loop::{REPLAYED, REPLAY_FROM_FULL, SWITCH_SEGMENTS};
 #[cfg(test)]
 #[path = "kernel_jit_lanes.rs"]
 mod lanes;

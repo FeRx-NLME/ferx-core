@@ -1645,29 +1645,22 @@ fn ode_lagtime_on_the_event_walk_matches_reconverged_fd() {
     assert!(worst < 3e-6, "worst relative difference {worst:.2e}");
 }
 
-#[test]
-fn ode_time_varying_covariate_on_the_event_walk_matches_reconverged_fd() {
-    // At reltol 1e-8 (the adjoint converges smoothly in the tolerance: 1e-8 → 1e-12 moves
-    // it 1.4e-10).
-    let model = with_tol(parse_model_string(ODE_TVCOV).unwrap(), 1e-8, 1e-10);
+/// Two doses and eight records, `WT` drifting in time: [`ODE_TVCOV`]'s subject.
+fn tvcov_subject(model: &CompiledModel) -> Subject {
     let doses = vec![
         DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
         DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
     ];
     let times = [1.0, 2.0, 4.0, 8.0, 13.0, 14.0, 18.0, 24.0];
     let wt_at = |t: f64| 60.0 + 1.5 * t;
-    let base = {
-        let mut b = subject_shell(doses.clone(), &times);
-        b.covariates.insert("WT".into(), 70.0);
-        b
-    };
-    let mut s = base.clone();
+    let mut s = subject_shell(doses.clone(), &times);
+    s.covariates.insert("WT".into(), 70.0);
     s.obs_covariates =
         times.iter().map(|&t| HashMap::from([("WT".to_string(), wt_at(t))])).collect();
     s.dose_covariates =
         doses.iter().map(|d| HashMap::from([("WT".to_string(), wt_at(d.time))])).collect();
     let preds = crate::pk::compute_predictions_with_tv(
-        &model,
+        model,
         &s,
         &model.default_params.theta,
         &[0.1, -0.05],
@@ -1675,10 +1668,45 @@ fn ode_time_varying_covariate_on_the_event_walk_matches_reconverged_fd() {
     s.observations =
         preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.15 * (1.3 * j as f64).sin())).collect();
     assert!(s.has_tv_covariates());
+    s
+}
+
+#[test]
+fn ode_time_varying_covariate_on_the_event_walk_matches_reconverged_fd() {
+    // At reltol 1e-8 (the adjoint converges smoothly in the tolerance: 1e-8 → 1e-12 moves
+    // it 1.4e-10).
+    let model = with_tol(parse_model_string(ODE_TVCOV).unwrap(), 1e-8, 1e-10);
+    let s = tvcov_subject(&model);
     assert!(in_scope(&model, &s), "time-varying covariates must be served by the event walk");
     let worst = parity(&model, &s);
     // Measured 7.4e-7 vs reconverged FD (Richardson, EBE re-solved per point); 5× headroom.
     assert!(worst < 4e-6, "worst relative difference {worst:.2e}");
+}
+
+/// [`ODE_TVCOV`] with elimination doubling once a clock that the covariate shifts passes 3 h
+/// (`TIME − WT/10`): a moving switch no θ or η moves. It is located where it crosses, and no
+/// other segment records its jumps or forced steps (#3480); the gradient across the crossing
+/// matches reconverged FD. Dies when every segment records them (none skipped), and when the
+/// segment the switch crosses in skips them too (its plan does not serve at its own point).
+#[test]
+fn ode_clock_switch_placed_by_a_covariate_records_its_jumps_only_where_it_crosses() {
+    use crate::parser::model_parser::rhs_regcode::kernel_jit::{plan_failures, SWITCH_SEGMENTS};
+    let src = ODE_TVCOV.replace("  KA = TVKA\n", "  KA = TVKA\n  TOFF = WT / 10.0\n").replace(
+        "- (CL/V) * central",
+        "- (CL/V) * central * (if (TIME - TOFF >= 3.0) 2.0 else 1.0)",
+    );
+    let model = with_tol(parse_model_string(&src).unwrap(), 1e-8, 1e-10);
+    assert_eq!(model.ode_spec.as_ref().unwrap().rhs_program.as_ref().unwrap().switch_count(), 1);
+    let s = tvcov_subject(&model);
+    SWITCH_SEGMENTS.with(|c| c.set((0, 0)));
+    let worst = parity(&model, &s);
+    let (skipped, kept) = SWITCH_SEGMENTS.with(std::cell::Cell::get);
+    eprintln!(
+        "covariate-placed clock switch: {skipped} segments skipped, {kept} kept, worst {worst:.3e}"
+    );
+    assert!(skipped > 0 && kept > 0, "skipped {skipped}, kept {kept}");
+    assert!(worst < 4e-6, "worst relative difference {worst:.2e}");
+    assert!(plan_failures(&model, std::slice::from_ref(&s)).is_none(), "a plan failed");
 }
 
 /// `ODE_TVCOV` with clearance drifting in `TIME`, which keeps the segments off the exact
