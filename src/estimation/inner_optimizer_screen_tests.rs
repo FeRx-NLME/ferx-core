@@ -953,12 +953,13 @@ fn final_check_on_a_kink(scale: f64, adopt: bool) -> (f64, f64, f64, Vec<String>
 }
 
 /// #3588: a cold solve on the incumbent's own mode, 7.67 worse only through the FOCE
-/// linearisation, is read as the incumbent: no `units worse`, no screen flag for S1, the
-/// incumbent reported, under both Gauss–Newton (`adopt = false`) and the trust region.
+/// linearisation, is read as the incumbent: no `units worse`, the incumbent reported, under
+/// both Gauss–Newton (`adopt = false`) and the trust region. S1 keeps its screen flag: the
+/// held EBE is at the mode the screen found, which the descent from η = 0 does not reach.
 ///
 /// Mutations: the `keep_held_in_solve` call in `final_ebe_check` deleted reddens it on the
-/// `units worse` warning; the screen ID left on a kept subject reddens it on the screen
-/// assertion. S1 has no stall here, so the stall half of the ID removal is pinned by
+/// `units worse` warning; the screen ID taken off a kept subject reddens it on the screen
+/// assertion. S1 has no stall here, so the stall ID's removal is pinned by
 /// `the_verified_stop_keeps_the_held_modes_only_where_certified_and_its_flags_follow`, through
 /// the shared `keep_held_in_solve`.
 #[test]
@@ -967,7 +968,12 @@ fn final_ebe_check_keeps_the_incumbents_mode_the_cold_solve_found() {
         let (reported, incumbent, cold, w, converged) = final_check_on_a_kink(0.25, adopt);
         assert!(cold - incumbent > 5.0, "premise: a material gap ({cold} vs {incumbent})");
         assert!(!w.iter().any(|w| w.contains("units worse")), "adopt {adopt}: {w:?}");
-        assert!(!w.iter().any(|w| w.contains("Sobol screen")), "adopt {adopt}: {w:?}");
+        assert_eq!(w.len(), 1, "adopt {adopt}: {w:?}");
+        assert!(
+            w[0].contains("Sobol screen") && w[0].contains("of 1 subject (S1)"),
+            "adopt {adopt}: S1 keeps its screen flag: {}",
+            w[0]
+        );
         assert!(converged, "adopt {adopt}: {w:?}");
         assert_eq!(reported, incumbent, "adopt {adopt}");
     }
@@ -975,7 +981,7 @@ fn final_ebe_check_keeps_the_incumbents_mode_the_cold_solve_found() {
 
 /// #3588 in the value reported: a same-mode cold solve 0.0295 worse, above
 /// `PLATEAU_OFV_THRESHOLD` and below `BASIN_SHIFT_ABS_TOL`, fires neither of the trust
-/// region's recovery triggers, so before #3588 it reported the cold term and S1's screen flag.
+/// region's recovery triggers, so before #3588 it reported the cold term.
 ///
 /// Mutation: the `keep_held_in_solve` call in `final_ebe_check` deleted reddens it on the
 /// reported value (the first assertion).
@@ -985,7 +991,84 @@ fn the_trust_region_reports_the_incumbents_term_on_a_small_kink_gap() {
     assert_eq!(reported, incumbent, "the trust region reports the incumbent's term (cold {cold})");
     let gap = cold - incumbent;
     assert!(gap > 1e-3 && gap < 0.05, "premise: a gap no trigger sees ({gap})");
-    assert!(w.is_empty() && converged, "{w:?}");
+    assert!(converged, "{w:?}");
+    assert!(w.len() == 1 && w[0].contains("Sobol screen"), "only S1's screen flag: {w:?}");
+}
+
+/// #3588: a subject given back its held EBE and one the cold solve still loses, in one check.
+/// S1 is T1's kink stand-in (`H` ×0.25 at the cold η̂); S2's incumbent is off its mode
+/// (η̂ +0.01, past the 1e-3 bound) with `H` ×0.25, so it wins S2 on `log|H|` and is not given
+/// back. The start-dependence warning names S2 alone, and says that its cold objective holds
+/// S1's held EBE. Then the other direction, the unmasking of plan §4: S1's incumbent in the
+/// trapped mode and S2 the kink stand-in. S2 is given back, so it no longer offsets S1's lower
+/// cold mode, and the basin shift is reported, saying the same of S2.
+///
+/// Mutations: `final_ebe_check` passing 0 for the count to either warning reddens its arm.
+#[test]
+fn final_ebe_check_says_which_cold_objective_it_prints() {
+    use crate::estimation::outer_optimizer::{
+        final_ebe_check, final_inner_solve, score_final_ebes,
+    };
+    use crate::estimation::parameterization::compute_mu_k;
+
+    let (m, opts) = model(CONFIGS[0].omega);
+    let mut population = flip_flop_population();
+    population.subjects.insert(1, flip_flop_subject("S2", &CONFIGS[0]));
+    let params = &m.default_params;
+    let at = FitOptions { inner_screen: 100, inner_twin_seed: false, threads: Some(1), ..opts };
+    let mu_k = compute_mu_k(&m, &params.theta, at.mu_referencing);
+    let s = final_inner_solve(&m, &population, params, &mu_k, None, &at);
+    assert_eq!(s.screen_moved_ids, ["S1", "S2"], "premise: the screen moves both");
+    let trapped = final_inner_solve(
+        &m,
+        &population,
+        params,
+        &mu_k,
+        None,
+        &FitOptions { inner_screen: 0, ..at.clone() },
+    );
+    let mut unmasking = (s.etas.clone(), s.h_mats.clone(), s.kappas.clone());
+    unmasking.0[0] = trapped.etas[0].clone();
+    unmasking.1[0] = trapped.h_mats[0].clone();
+    unmasking.1[1] *= 0.25;
+    let unmasking = score_final_ebes(&m, &population, params, unmasking, &at);
+    let (mut etas, mut h_mats) = (s.etas, s.h_mats);
+    h_mats[0] *= 0.25;
+    h_mats[1] *= 0.25;
+    etas[1][0] += 0.01;
+    let incumbent = score_final_ebes(&m, &population, params, (etas, h_mats, s.kappas), &at);
+    for adopt in [false, true] {
+        let mut converged = true;
+        let (_, w) =
+            final_ebe_check(&m, &population, params, incumbent.clone(), adopt, &at, &mut converged);
+        let worse = w.iter().find(|w| w.contains("units worse"));
+        let worse = worse.unwrap_or_else(|| panic!("adopt {adopt}: S2 is lost: {w:?}"));
+        assert!(
+            worse.contains("on 1 subject (S2)") && !worse.contains("(S1)"),
+            "adopt {adopt}: {worse}"
+        );
+        assert!(
+            worse.contains(
+                "re-solving them cold (after giving 1 subject back the optimizer's EBE on the \
+                 same mode) scores"
+            ),
+            "adopt {adopt}: {worse}"
+        );
+
+        let mut converged = true;
+        let (_, w) =
+            final_ebe_check(&m, &population, params, unmasking.clone(), adopt, &at, &mut converged);
+        assert!(!converged, "adopt {adopt}: S1's lower cold mode is a basin shift: {w:?}");
+        let shift = w.iter().find(|w| w.contains("*lower*"));
+        let shift = shift.unwrap_or_else(|| panic!("adopt {adopt}: no basin shift: {w:?}"));
+        assert!(
+            shift.contains(
+                "cold at the final parameters (after giving 1 subject back the optimizer's EBE \
+                 on the same mode) scores"
+            ) && shift.contains("1 subject's EBEs stayed"),
+            "adopt {adopt}: {shift}"
+        );
+    }
 }
 
 /// #2646 under AGQ: the objective has no per-subject term to compare, so the whole

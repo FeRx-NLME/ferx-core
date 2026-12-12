@@ -2929,13 +2929,13 @@ fn cold_solve_verdict(cold_ofv: f64, reference_ofv: f64) -> ColdSolveVerdict {
 /// named. `ids` ([`subjects_cold_lost`]) are largest gap first; empty when the gap is
 /// diffuse or not split by subject (AGQ).
 fn ebe_start_dependence_warning(
-    cold_ofv: f64, reported_ofv: f64, ids: &[String],
+    cold_ofv: f64, reported_ofv: f64, ids: &[String], held_kept: usize,
 ) -> Option<String> {
     match cold_solve_verdict(cold_ofv, reported_ofv) {
         ColdSolveVerdict::Reproduces => None,
         ColdSolveVerdict::Worse(gap) => Some(format!(
             "W_EBE_START_DEPENDENT: empirical Bayes estimates at the final parameters \
-             depend on the inner loop's starting point — re-solving them cold scores \
+             depend on the inner loop's starting point — re-solving them cold{kept} scores \
              {gap:.4} OFV units worse than the EBEs the optimizer minimised against \
              ({cold_ofv:.4} vs the reported {reported_ofv:.4}){named}. The reported fit \
              keeps the lowest-scoring candidate, subject by subject. Either the individual objective has more than one \
@@ -2949,6 +2949,7 @@ fn ebe_start_dependence_warning(
             } else {
                 format!(", on {}", counted_subjects(ids))
             },
+            kept = held_kept_clause(held_kept),
         )),
         ColdSolveVerdict::NonFinite => Some(format!(
             "W_EBE_START_DEPENDENT: re-solving the empirical Bayes estimates cold at the \
@@ -2960,6 +2961,16 @@ fn ebe_start_dependence_warning(
              Check the subjects with the largest individual objectives, and refit with a \
              larger `inner_maxiter` or with `inner_restarts` before reading them."
         )),
+    }
+}
+
+/// What a cold solve's objective holds besides cold EBEs, for the warnings that print it as the
+/// cold re-solve's: nothing, or the held EBEs [`keep_held_in_solve`] gave back (#3588).
+fn held_kept_clause(held_kept: usize) -> String {
+    match held_kept {
+        0 => String::new(),
+        1 => " (after giving 1 subject back the optimizer's EBE on the same mode)".to_string(),
+        n => format!(" (after giving {n} subjects back the optimizer's EBEs on the same modes)"),
     }
 }
 
@@ -3210,7 +3221,7 @@ fn subjects_in_a_lower_cold_mode(
 /// says which objective is published and whether a restart was possible (#2097).
 fn ebe_basin_shift_warning(
     cold_ofv: f64, best_seen_ofv: f64, gap: f64, n_subjects: Option<usize>,
-    report: BasinShiftReport,
+    report: BasinShiftReport, held_kept: usize,
 ) -> String {
     let who = match n_subjects {
         Some(1) => "1 subject's EBEs".to_string(),
@@ -3230,9 +3241,10 @@ fn ebe_basin_shift_warning(
             ".",
         ),
     };
+    let kept = held_kept_clause(held_kept);
     format!(
         "W_EBE_START_DEPENDENT: re-solving the empirical Bayes estimates cold at the final \
-         parameters scores {gap:.4} OFV units *lower* than the objective the optimizer \
+         parameters{kept} scores {gap:.4} OFV units *lower* than the objective the optimizer \
          minimised there ({cold_ofv:.4} vs {best_seen_ofv:.4}): {who} stayed in a higher \
          individual mode throughout the warm-started trajectory, so the parameters \
          minimise that higher surrogate, {reported}, and {NOT_REPORTED_CONVERGED}. Refit \
@@ -3494,6 +3506,9 @@ pub(crate) struct FinalInnerSolve {
     pub(crate) kink_stall_ids: Vec<String>,
     /// Per subject, `EbeResult::iov_scan_moved` (#3386).
     pub(crate) iov_scan_moved: Vec<bool>,
+    /// How many subjects [`keep_held_in_solve`] gave back their held EBEs, which the warnings
+    /// that print this solve's objective as a cold one say (#3588).
+    pub(crate) held_kept: usize,
 }
 
 /// The final EBE re-solve at an outer path's estimates, cold when `seed` is `None` — shared
@@ -3602,9 +3617,9 @@ fn keep_held_modes_cold_found(
 /// The verified stop's cold solve `cold` with [`keep_held_modes_cold_found`] applied against
 /// `held`, the incumbent's modes, and how many subjects it kept. Only where the warm legs certified
 /// the stop (their return `leg`, read by [`leg_certifies_a_stop`]) and `held` was solved at the
-/// stop's own point `best_x`: other modes are not the stop's. A kept subject's flags follow its EBE
-/// (#3578 follow-up): the cold screen's and stall's IDs described the cold EBE, so they come off,
-/// and its κ seed is the held modes' (`kappa_seeded`), not the cold scan's.
+/// stop's own point `best_x`: other modes are not the stop's. A kept subject's stall ID comes off
+/// ([`keep_held_in_solve`]), and its κ seed is the held modes' (`kappa_seeded`), not the cold
+/// scan's.
 #[allow(clippy::too_many_arguments)]
 fn keep_held_at_verified_stop(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
@@ -3625,8 +3640,9 @@ fn keep_held_at_verified_stop(
 }
 
 /// [`keep_held_modes_cold_found`] applied to a cold solve `cold` against `held`, and the subjects
-/// it kept. A kept subject's flags follow its EBE (#3578 follow-up): the cold screen's and stall's
-/// IDs described the cold EBE, so they come off.
+/// it kept, counted in `cold.held_kept`. A kept subject's stall ID comes off: it described the
+/// cold search (#3578 follow-up). Its screen ID stays (#3588): the held EBE is at the mode the
+/// screen found, so the descent from η = 0 still stops short of the reported EBE.
 fn keep_held_in_solve(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
     cold: &mut FinalInnerSolve, held: EbeTriple<'_>, options: &FitOptions,
@@ -3641,9 +3657,9 @@ fn keep_held_in_solve(
     );
     for &i in &kept {
         let id = &population.subjects[i].id;
-        cold.screen_moved_ids.retain(|x| x != id);
         cold.kink_stall_ids.retain(|x| x != id);
     }
+    cold.held_kept = kept.len();
     kept
 }
 
@@ -3800,6 +3816,7 @@ fn inner_solve_polled(
         screen_moved_ids,
         kink_stall_ids,
         iov_scan_moved: stats.iov_scan_moved,
+        held_kept: 0,
     }
 }
 
@@ -3828,8 +3845,8 @@ pub(crate) fn final_ebe_check(
     let mu_k = compute_mu_k(model, &params.theta, options.mu_referencing);
     let mut cold_solve = final_inner_solve(model, population, params, &mu_k, None, options);
     let held = (&incumbent.0[..], &incumbent.1[..], &incumbent.2[..]);
-    let n_kept =
-        keep_held_in_solve(model, population, params, &mut cold_solve, held, options).len();
+    keep_held_in_solve(model, population, params, &mut cold_solve, held, options);
+    let n_kept = cold_solve.held_kept;
     let (mut screen_moved_ids, mut kink_stall_ids) =
         (cold_solve.screen_moved_ids, cold_solve.kink_stall_ids);
     let cold = score_final_ebes(
@@ -3866,7 +3883,14 @@ pub(crate) fn final_ebe_check(
             )
         });
         let report = if adopt { BasinShiftReport::Cold } else { BasinShiftReport::Warm };
-        warnings.push(ebe_basin_shift_warning(cold_ofv, incumbent_ofv, gap, n_subjects, report));
+        warnings.push(ebe_basin_shift_warning(
+            cold_ofv,
+            incumbent_ofv,
+            gap,
+            n_subjects,
+            report,
+            n_kept,
+        ));
     }
     let (reported, cold_lost_ids) = if adopt {
         let seed = joint_warm_starts(&incumbent.0, &incumbent.2);
@@ -3902,7 +3926,7 @@ pub(crate) fn final_ebe_check(
         kink_stall_ids.retain(|id| !ids.contains(id));
         (incumbent, ids)
     };
-    warnings.extend(ebe_start_dependence_warning(cold_ofv, reported.3, &cold_lost_ids));
+    warnings.extend(ebe_start_dependence_warning(cold_ofv, reported.3, &cold_lost_ids, n_kept));
     warnings.extend(ebe_screen_moved_warning(&screen_moved_ids));
     warnings.extend(ebe_not_stationary_warning(&kink_stall_ids));
     (reported, warnings)
@@ -8523,6 +8547,9 @@ fn optimize_nlopt_attempt_probed(
     let mut screen_moved_ids: Vec<String> = Vec::new();
     // #3205: the subjects whose cold EBE a stall certified unverified. Feeds the warning only.
     let mut kink_stall_ids: Vec<String> = Vec::new();
+    // #3588: how many subjects the verified stop gave back their held EBEs in the cold solve
+    // `cold_ofv` scores. Feeds the warnings only.
+    let mut held_kept = 0;
     // #2646: the subjects whose reported EBEs score materially below their cold ones.
     // Feeds the warning only.
     let mut cold_lost_ids: Vec<String> = Vec::new();
@@ -8577,6 +8604,7 @@ fn optimize_nlopt_attempt_probed(
             // Only the cold solve can screen: the seeded re-solve below is warm.
             screen_moved_ids = cold_solve.screen_moved_ids;
             kink_stall_ids = cold_solve.kink_stall_ids;
+            held_kept = cold_solve.held_kept;
             let (cold_ehs, cold_hms, cold_kappas, cold) = score_final_ebes(
                 model,
                 population,
@@ -8887,6 +8915,7 @@ fn optimize_nlopt_attempt_probed(
             gap,
             basin_subjects,
             BasinShiftReport::ColdRestartable,
+            held_kept,
         ));
         if options.verbose {
             eprintln!(
@@ -8902,8 +8931,8 @@ fn optimize_nlopt_attempt_probed(
     // estimates depend on where the inner loop starts, and so does every diagnostic
     // built on them. Surface it rather than silently reporting the best candidate
     // (#833). [`ebe_start_dependence_warning`] owns both arms and the wording.
-    if let Some(w) =
-        cold_ofv.and_then(|cold| ebe_start_dependence_warning(cold, final_ofv, &cold_lost_ids))
+    if let Some(w) = cold_ofv
+        .and_then(|cold| ebe_start_dependence_warning(cold, final_ofv, &cold_lost_ids, held_kept))
     {
         warnings.push(w);
     }

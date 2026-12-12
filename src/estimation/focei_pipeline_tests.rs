@@ -599,8 +599,9 @@ fn a_cold_solve_on_a_second_mode_stays_cold() {
 /// #3578 follow-up: the verified stop's gates and flags. Its cold solve gets the held modes back
 /// only when the warm legs certified the stop and the held modes were solved at the stop's own
 /// point; one negative per gate, each leaving the cold solve as it was. Where a subject is kept,
-/// its flags follow its EBE: the cold screen's and stall's IDs come off it (and only it), and its
-/// κ seed is the held modes' (`false` here, against the cold scan's `true`).
+/// its stall ID comes off it (and only it), its screen ID stays (#3588: the held EBE is at the
+/// screen's mode), its κ seed is the held modes' (`false` here, against the cold scan's `true`),
+/// and the solve counts it in `held_kept`.
 #[test]
 fn the_verified_stop_keeps_the_held_modes_only_where_certified_and_its_flags_follow() {
     for iov in [false, true] {
@@ -648,12 +649,14 @@ fn the_verified_stop_keeps_the_held_modes_only_where_certified_and_its_flags_fol
             let flags = (c.screen_moved_ids, c.kink_stall_ids);
             assert_eq!(flags, (ids.clone(), ids.clone()), "iov {iov}: {case}");
             assert_eq!(c.iov_scan_moved, vec![true; n], "iov {iov}: {case}");
+            assert_eq!(c.held_kept, 0, "iov {iov}: {case}");
         }
         let (kept, c) = run(Some(&inc), &x, ftol);
         assert_eq!(kept, 1, "iov {iov}");
         assert_eq!(c.h_mats[0], held.h_mats[0], "iov {iov}");
-        assert_eq!(c.screen_moved_ids, ids[1..], "iov {iov}");
+        assert_eq!(c.screen_moved_ids, ids, "iov {iov}: the screen ID stays");
         assert_eq!(c.kink_stall_ids, ids[1..], "iov {iov}");
+        assert_eq!(c.held_kept, 1, "iov {iov}");
         let mut seeds = vec![true; n];
         seeds[0] = false;
         assert_eq!(c.iov_scan_moved, seeds, "iov {iov}");
