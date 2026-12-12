@@ -770,6 +770,7 @@ pub struct ferx_model::ode::solver::OdeSolverOptions
 pub ferx_model::ode::solver::OdeSolverOptions::abstol: f64
 pub ferx_model::ode::solver::OdeSolverOptions::abstol_pinned: bool
 pub ferx_model::ode::solver::OdeSolverOptions::auto_switch: bool
+pub ferx_model::ode::solver::OdeSolverOptions::clock_stops: [f64; 8]
 pub ferx_model::ode::solver::OdeSolverOptions::initial_dt: f64
 pub ferx_model::ode::solver::OdeSolverOptions::max_steps: usize
 pub ferx_model::ode::solver::OdeSolverOptions::method: ferx_model::ode::OdeMethod
@@ -842,6 +843,7 @@ pub struct ferx_model::ode::OdeSolverOptions
 pub ferx_model::ode::OdeSolverOptions::abstol: f64
 pub ferx_model::ode::OdeSolverOptions::abstol_pinned: bool
 pub ferx_model::ode::OdeSolverOptions::auto_switch: bool
+pub ferx_model::ode::OdeSolverOptions::clock_stops: [f64; 8]
 pub ferx_model::ode::OdeSolverOptions::initial_dt: f64
 pub ferx_model::ode::OdeSolverOptions::max_steps: usize
 pub ferx_model::ode::OdeSolverOptions::method: ferx_model::ode::OdeMethod

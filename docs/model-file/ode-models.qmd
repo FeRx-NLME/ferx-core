@@ -64,6 +64,13 @@ Expressions can reference:
   Values change too, by about the solver tolerance: a step no longer straddles
   the switch. A model without a moving switch is integrated exactly as before.
 
+  The clock against a literal, `if (TIME > 24)`, needs no locating: its time is
+  known, so every step ends there instead (#3523), and the step after it starts on
+  the new arm. A step straddling it was off by far more than the tolerance. The
+  stop works on `TIME` or `T` compared directly with a number, up to 8 distinct
+  times per model; through an intermediate (`TT = TIME - 2`) it is stepped across,
+  as it is by the time-to-event threshold search.
+
   A switch that is continuous there is located as well: `min`, `max`, `clamp`, or an
   inline `if` whose arms meet, such as the Friberg feedback
   `if (rb < CIRC0) (CIRC0 / rb)^0.16 else 1.0`. The right-hand side does not jump, but
@@ -74,8 +81,8 @@ Expressions can reference:
   Switch location honors the comparison’s equality rule, so a step restarted
   at a crossing uses the outgoing arm even at floating-point equality.
 
-  Nothing is located for a clock or a state that no parameter reaches against a
-  literal (`if (TIME > 24)`), or a comparison by `==` or `!=`.
+  Nothing is located for a state that no parameter reaches against a literal, or a
+  comparison by `==` or `!=`.
 
 ### `TAD` before the first dose arrives
 

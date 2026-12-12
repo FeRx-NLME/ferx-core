@@ -18216,6 +18216,7 @@ pub fn build_ode_spec_with(
             .map(|(i, _)| indiv_names_owned[i].clone())
             .collect()
     };
+    let clock_stops = ode_switch::clock_stops(&stmts_owned);
     let condition_reads = ode_switch::conditions_reading_params(
         &stmts_owned,
         &ode_switch::SwitchInputs {
@@ -18856,7 +18857,7 @@ pub fn build_ode_spec_with(
         init_fn,
         // Default tolerances; overwritten from [fit_options] / settings by
         // CompiledModel::sync_ode_solver_opts once fit options are merged.
-        solver_opts: crate::ode::OdeSolverOptions::default(),
+        solver_opts: crate::ode::OdeSolverOptions { clock_stops, ..Default::default() },
         // Built-in absorption forcing terms split out of the [odes] RHS above
         // (design A); empty for models with no transit()/etc. input-rate call.
         input_rate,
