@@ -151,6 +151,11 @@ grid, so a `[simulation]` block needs `times`.
 `predict_categorical()` returns `Prediction::Rate { lambda, size }` for a count record
 (`size` is `None` for a Poisson endpoint); `Prediction::prob(k)` turns it into `P(Y = k)`.
 
+**From R (ferx-r).** As for a binary endpoint, R has no binding over
+`predict_categorical()` yet (FeRx-NLME/ferx-r#274, planned for 0.6.0) and no VPC for a
+count endpoint: summarise `ferx_simulate()`'s `DV_SIM` on the count CMT (its mean, or
+`mean(DV_SIM == k)` for `P(Y = k)`) instead.
+
 ## Diagnostics (sdtab)
 
 A count endpoint contributes one sdtab row per record: `DV` the count, `PRED` the mean at
