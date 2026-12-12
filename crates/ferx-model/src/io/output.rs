@@ -5711,7 +5711,8 @@ pub mod tests {
     /// Dies on: the `OCC` arm back to `NaN`; the CMT dropped from the match (the count
     /// record at subject 1's first time makes that row ambiguous); the disagreement check
     /// dropped (the first label wins); the length check dropped (a short label vector
-    /// still labels the leading records).
+    /// still labels the leading records); `any_occ` blind to `endpoint_occasions` (no
+    /// `OCC` column once only the records carry labels).
     #[test]
     fn sdtab_discrete_rows_carry_their_records_occasion() {
         use crate::types::ObsRecord;
@@ -5748,6 +5749,14 @@ pub mod tests {
         assert!(d_occ[n0..n0 + n1].iter().all(|o| o.is_nan()), "{d_occ:?}");
         assert_eq!(d_occ[..n0], want[..n0]);
         assert_eq!(d_occ[n0 + n1..], want[n0 + n1..]);
+
+        // Labels on the records only: the column is still written.
+        for s in &mut population.subjects {
+            s.occasions.clear();
+        }
+        let (g_occ, d_occ) = occ_split(&result, &population);
+        assert!(g_occ.iter().all(|o| o.is_nan()), "{g_occ:?}");
+        assert_eq!(d_occ[..n0], want[..n0]);
     }
 
     /// #3586: a time-to-event sdtab row's `OCC` is its record's label, and the column is

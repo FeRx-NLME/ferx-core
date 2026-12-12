@@ -640,7 +640,9 @@ fn data_fingerprint(data: &Population) -> String {
             obs_records,
             endpoint_covariates,
             // Each record's data row is also a pk-only row, whose label
-            // `pk_only_occasions` writes, so this adds nothing (#3586).
+            // `pk_only_occasions` writes, except in a subject of endpoint rows only
+            // (#3095). No fit reads the labels, only the sdtab, so a resume cannot reuse
+            // a wrong fit for want of them; skipped so no digest moves (#3586).
             endpoint_occasions: _,
             filled_cells,
             // Set only on a `--simulate` population (#2372), which a search never reads:

@@ -2328,8 +2328,8 @@ fn write_predictions_discrete_csv<W: Write>(w: &mut W, r: &FitResult) -> Result<
 /// value under the wrong header.
 #[cfg(feature = "survival")]
 fn write_predictions_tte_csv<W: Write>(w: &mut W, r: &FitResult) -> Result<(), FitrxError> {
-    // The npde column is written only when some record has a score (#1889), so a fit
-    // without one writes the entry it always did, byte for byte.
+    // `NPDE` is written only when some record has a score (#1889) and `TAD` only when it
+    // was computed (#3586); `MODEL_TIME` always.
     let with_npde = crate::types::any_tte_npde(&r.subjects);
     let with_tad = r.subjects.iter().any(|s| !s.per_tte_tad.is_empty());
     let extras = [with_npde, true, with_tad];

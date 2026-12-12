@@ -379,7 +379,9 @@ fn subject_print(s: &Subject, occasions_derived: bool) -> SubjectPrint {
         obs_records,
         endpoint_covariates,
         // The data row behind each record is also a pk-only row, whose label
-        // `pk_only_occasions` hashes, so this adds nothing (#3586).
+        // `pk_only_occasions` hashes, except in a subject of endpoint rows only, where
+        // #3095 drops the pk-only rows. Not hashed either way, so no digest moves: only
+        // the sdtab reads the labels, from the population it is given, never a fit (#3586).
         endpoint_occasions: _,
         filled_cells,
         // How a `--simulate` population was generated, not data the fit reads: the fit

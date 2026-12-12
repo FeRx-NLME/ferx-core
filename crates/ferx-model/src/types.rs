@@ -7198,7 +7198,7 @@ pub struct DiscreteObsDiagnostic {
     /// reader's record-order move at a co-timed dose (#2568). The sdtab `TAD` and
     /// `TAFD` of the row are read at it (#3586). `NaN` when unknown (a `.fitrx` bundle
     /// written before #3586), and then both cells are blank.
-    #[serde(default = "nan_time")]
+    #[serde(default = "nan_f64")]
     pub model_time: f64,
     /// Observed outcome (the 0/1 DV for a binary endpoint).
     pub dv: f64,
@@ -7209,12 +7209,6 @@ pub struct DiscreteObsDiagnostic {
     /// Standardized (Pearson) residual `(y − p)/√(p(1−p))` at the EBE. NaN at a
     /// degenerate `p ∈ {0,1}`, where it is undefined.
     pub iwres: f64,
-}
-
-/// Serde default of [`DiscreteObsDiagnostic::model_time`]: `NaN`, "unknown". A derived
-/// `0.0` would be a valid-looking time and give a wrong `TAD`.
-fn nan_time() -> f64 {
-    f64::NAN
 }
 
 /// One time-to-event record's post-fit residuals at the subject's EBE (#901), in the
@@ -7271,9 +7265,8 @@ pub struct TteObsDiagnostic {
     pub npde: f64,
 }
 
-/// Serde default of an optional score: NaN, "not computed". The derive default of an
-/// `f64` is `0.0`, a valid-looking score.
-#[cfg(feature = "survival")]
+/// Serde default of an optional score or time: NaN, "not computed". The derive default
+/// of an `f64` is `0.0`, a valid-looking score, and a time that would give a wrong `TAD`.
 pub fn nan_f64() -> f64 {
     f64::NAN
 }
@@ -7345,9 +7338,10 @@ pub struct SubjectResult {
     /// a lagtime=0 approximation in that case (correct for the common case).
     pub per_obs_tad: Vec<f64>,
     /// The lag-aware `TAD` of each [`Self::discrete_rows`] entry, parallel to it, from the
-    /// same engine as [`Self::per_obs_tad`] at the row's `model_time` (#3586). Empty
-    /// whenever `per_obs_tad` is; output.rs then reads the same fallback as for a
-    /// Gaussian row.
+    /// same engine as [`Self::per_obs_tad`] at the row's `model_time` (#3586). Empty when
+    /// that pass did not run (no lag time, `[derived]` or `[output]`), and output.rs then
+    /// reads the same fallback as for a Gaussian row. Each row kind is gated on its own
+    /// vector: a fit with no Gaussian rows has `per_obs_tad` empty and this one filled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub per_discrete_tad: Vec<f64>,
     /// [`Self::per_discrete_tad`] for [`Self::tte_rows`] (#3586).

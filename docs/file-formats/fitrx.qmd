@@ -673,7 +673,8 @@ ID,CMT,TIME,DV,PRED,IPRED,IWRES,MODEL_TIME[,TAD]
 - `PRED` and `IPRED` are `P(Y = 1)` at η = 0 and at the EBE. `IWRES` is the Pearson
   residual, empty at a degenerate `p`.
 - `MODEL_TIME` is the record's engine time: the occasion-shifted clock, one ULP below
-  `TIME` for a record listed before a dose at the same `TIME`. The sdtab `TAD` and `TAFD`
+  `TIME` for a record listed before every dose at the same `TIME` (between two such
+  doses, the later dose moves instead and `MODEL_TIME` stays at `TIME`). The sdtab `TAD` and `TAFD`
   and `OCC` are read at it (#3586). A file written before #3586 has neither `MODEL_TIME`
   nor `TAD` and loads with those cells blank.
 - `TAD` is as in `predictions.csv`: present only when the fit computed a lag-aware `TAD`.
