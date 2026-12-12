@@ -8010,7 +8010,8 @@ pub const DERIVED_BUILTIN_NAMES: &[&str] = &[
     "EWRES", "EBE_OFV", "N_OBS", "TAFD", "TAD", "CENS", "OCC", "CMT",
     // The mixture sdtab columns (#2784): a `[derived] MIXNUM` beside `[output] MIXNUM`
     // would write two `MIXNUM` headers, the derived values hidden behind the class.
-    "MIXNUM", "MIXEST",
+    "MIXNUM", "MIXEST", // The data-file row (#3591).
+    "ROW",
 ];
 
 /// The built-in variables a `[derived]` expression reads, each bound in

@@ -36,6 +36,8 @@ use zip::{ZipArchive, ZipWriter};
 
 pub const FORMAT_VERSION: &str = "3";
 
+use crate::io::output::ROW_COLUMN;
+
 // Serde helpers for non-finite floats (non-finite -> JSON `null`, `null` ->
 // `NaN`) live in the shared `crate::io::serde_nan` module; fields reference them
 // via `#[serde(with = "crate::io::serde_nan::{scalar,vec,vec_vec,opt}")]`.
@@ -91,6 +93,8 @@ struct RecordedRows {
     dv: Vec<f64>,
     /// `None` is an unlabelled observation, which reads κ = 0 (#3271).
     occ: Vec<Option<u32>>,
+    /// The data-file row (#3591); `None` is an empty cell.
+    row: Vec<Option<usize>>,
 }
 
 /// Where `predictions.csv` gets the columns [`FitResult`] does not hold.
@@ -104,6 +108,21 @@ impl ObservedRows<'_> {
         match self {
             Self::Population(p) => p.subjects.iter().any(|s| !s.occasions.is_empty()),
             Self::Recorded(rows) => rows.iter().any(|r| !r.occ.is_empty()),
+        }
+    }
+
+    fn any_row(&self) -> bool {
+        match self {
+            Self::Population(p) => p.subjects.iter().any(|s| !s.obs_rows.is_empty()),
+            Self::Recorded(rows) => rows.iter().any(|r| !r.row.is_empty()),
+        }
+    }
+
+    /// The observation's data-file row (#3591); `None` (an empty cell) when it has none.
+    fn row(&self, subject: usize, j: usize) -> Option<usize> {
+        match self {
+            Self::Population(p) => p.subjects[subject].obs_row(j),
+            Self::Recorded(rows) => rows[subject].row.get(j).copied().flatten(),
         }
     }
 
@@ -1432,7 +1451,7 @@ pub fn save_fit_from_bundle(
     let ebes_csv = read_text(&mut archive, "ebes.csv")?;
     let preds_csv = read_text(&mut archive, "predictions.csv")?;
     let subjects = parse_subjects(&ebes_csv, &preds_csv, None, wire.omega.matrix.rows)?;
-    let rows = parse_recorded_rows(&preds_csv, &subjects);
+    let rows = parse_recorded_rows(&preds_csv, &subjects)?;
     check_bundle_rows(result, &subjects, &rows)?;
 
     let model_source = read_text(&mut archive, "model.ferx")?;
@@ -2265,6 +2284,11 @@ fn write_predictions_csv<W: Write>(
     if any_occ {
         header.push_str(",OCC");
     }
+    let any_row = rows.any_row();
+    if any_row {
+        header.push(',');
+        header.push_str(ROW_COLUMN);
+    }
     writeln!(w, "{}", header)?;
 
     for (si, sr) in r.subjects.iter().enumerate() {
@@ -2306,6 +2330,10 @@ fn write_predictions_csv<W: Write>(
                     row.push_str(&occ.to_string());
                 }
             }
+            if any_row {
+                row.push(',');
+                row.push_str(&row_text(rows.row(si, j)));
+            }
             writeln!(w, "{}", row)?;
         }
     }
@@ -2315,11 +2343,17 @@ fn write_predictions_csv<W: Write>(
 /// `predictions_discrete.csv`: one block of rows per subject with discrete records, in
 /// `ebes.csv` order, sized by that subject's `n_obs_discrete`.
 fn write_predictions_discrete_csv<W: Write>(w: &mut W, r: &FitResult) -> Result<(), FitrxError> {
-    writeln!(w, "{}", DISCRETE_HEADER.join(","))?;
+    // `ROW` (#3591) only when some row has one, so a fit without writes what it always did.
+    let with_row = r.subjects.iter().any(|s| s.discrete_rows.iter().any(|d| d.row.is_some()));
+    let mut header = DISCRETE_HEADER.join(",");
+    if with_row {
+        header.push(',');
+        header.push_str(ROW_COLUMN);
+    }
+    writeln!(w, "{header}")?;
     for s in &r.subjects {
         for d in &s.discrete_rows {
-            writeln!(
-                w,
+            let mut line = format!(
                 "{},{},{},{},{},{},{}",
                 csv_escape(&s.id),
                 d.cmt,
@@ -2328,10 +2362,29 @@ fn write_predictions_discrete_csv<W: Write>(w: &mut W, r: &FitResult) -> Result<
                 fmt_f64(d.pred),
                 fmt_f64(d.ipred),
                 fmt_f64(d.iwres)
-            )?;
+            );
+            if with_row {
+                line.push(',');
+                line.push_str(&row_text(d.row));
+            }
+            writeln!(w, "{line}")?;
         }
     }
     Ok(())
+}
+
+/// A `ROW` cell (#3591): the row number, or empty when the row has none.
+fn row_text(row: Option<usize>) -> String {
+    row.map_or_else(String::new, |r| r.to_string())
+}
+
+/// A `ROW` cell back into a row: empty is `None`.
+fn parse_row_cell(cell: &str) -> Result<Option<usize>, std::num::ParseIntError> {
+    if cell.is_empty() {
+        Ok(None)
+    } else {
+        cell.parse().map(Some)
+    }
 }
 
 /// `predictions_tte.csv` (#911): one block of rows per subject with time-to-event records,
@@ -2343,10 +2396,15 @@ fn write_predictions_tte_csv<W: Write>(w: &mut W, r: &FitResult) -> Result<(), F
     // The npde column is written only when some record has a score (#1889), so a fit
     // without one writes the entry it always did, byte for byte.
     let with_npde = crate::types::any_tte_npde(&r.subjects);
+    let with_row = r.subjects.iter().any(|s| s.tte_rows.iter().any(|t| t.row.is_some()));
     let mut header = TTE_HEADER.join(",");
     if with_npde {
         header.push(',');
         header.push_str(TTE_NPDE_COLUMN);
+    }
+    if with_row {
+        header.push(',');
+        header.push_str(ROW_COLUMN);
     }
     writeln!(w, "{header}")?;
     for s in &r.subjects {
@@ -2360,6 +2418,10 @@ fn write_predictions_tte_csv<W: Write>(w: &mut W, r: &FitResult) -> Result<(), F
             if with_npde {
                 line.push(',');
                 line.push_str(&fmt_f64(t.npde));
+            }
+            if with_row {
+                line.push(',');
+                line.push_str(&row_text(t.row));
             }
             writeln!(w, "{line}")?;
         }
@@ -2613,22 +2675,28 @@ fn load_bundle<R: Read + std::io::Seek>(
 
 /// `predictions.csv`'s data columns, per subject. `parse_subjects` has checked the rows
 /// against `subjects`. A column the file lacks leaves its vectors empty, which only
-/// [`save_fit_from_bundle`] minds: a bundle that loads without it still loads.
-fn parse_recorded_rows(preds_csv: &str, subjects: &[SubjectResult]) -> Vec<RecordedRows> {
+/// [`save_fit_from_bundle`] minds: a bundle that loads without it still loads. A `ROW` cell
+/// that is not a row number is `Corrupt`, as in the discrete and time-to-event entries
+/// (#3591): read leniently it would be dropped from the bundle written back.
+fn parse_recorded_rows(
+    preds_csv: &str, subjects: &[SubjectResult],
+) -> Result<Vec<RecordedRows>, FitrxError> {
+    let corrupt = |msg: String| FitrxError::Corrupt(format!("predictions.csv: {msg}"));
     let mut lines = preds_csv.lines();
     let header = parse_csv_row(lines.next().unwrap_or_default());
     let column = |name: &str| header.iter().position(|c| c == name);
     let (time_i, dv_i, occ_i) = (column("TIME"), column("DV"), column("OCC"));
+    let row_i = column(ROW_COLUMN);
     let number = |fields: &[String], i: usize| {
         let cell = fields.get(i).map_or("", String::as_str);
         parse_cell(cell).unwrap_or(f64::NAN)
     };
-    let mut rows = lines.filter(|l| !l.trim().is_empty()).map(parse_csv_row);
+    let mut rows = lines.filter(|l| !l.trim().is_empty()).map(parse_csv_row).enumerate();
     subjects
         .iter()
         .map(|s| {
             let mut recorded = RecordedRows::default();
-            for fields in rows.by_ref().take(s.n_obs) {
+            for (k, fields) in rows.by_ref().take(s.n_obs) {
                 if let Some(i) = time_i {
                     recorded.time.push(number(&fields, i));
                 }
@@ -2638,8 +2706,12 @@ fn parse_recorded_rows(preds_csv: &str, subjects: &[SubjectResult]) -> Vec<Recor
                 if let Some(i) = occ_i {
                     recorded.occ.push(fields.get(i).and_then(|c| c.parse().ok()));
                 }
+                if let Some(i) = row_i {
+                    let cell = fields.get(i).map_or("", String::as_str);
+                    recorded.row.push(bundle_row(cell, k, &corrupt)?);
+                }
             }
-            recorded
+            Ok(recorded)
         })
         .collect()
 }
@@ -3084,12 +3156,9 @@ fn attach_discrete_rows(
 
     let mut lines = csv.lines();
     let header = lines.next().ok_or_else(|| corrupt("empty".into()))?;
-    if header.split(',').ne(DISCRETE_HEADER) {
-        return Err(corrupt(format!(
-            "header {header:?}, expected {:?}",
-            DISCRETE_HEADER.join(",")
-        )));
-    }
+    let columns = EntryColumns::read(header, &DISCRETE_HEADER).map_err(corrupt)?;
+    let row_i = columns.position(ROW_COLUMN);
+    let n_fields = columns.names.len();
     let mut rows = lines.filter(|line| !line.trim().is_empty()).enumerate();
     for (s, n) in subjects.iter_mut().zip(counts) {
         for _ in 0..n {
@@ -3100,12 +3169,11 @@ fn attach_discrete_rows(
                 ))
             })?;
             let fields = parse_csv_row(line);
-            if fields.len() != DISCRETE_HEADER.len() {
+            if fields.len() != n_fields {
                 return Err(corrupt(format!(
-                    "row {} has {} fields, expected {}",
+                    "row {} has {} fields, expected {n_fields}",
                     i + 1,
                     fields.len(),
-                    DISCRETE_HEADER.len()
                 )));
             }
             if fields[0] != s.id {
@@ -3129,6 +3197,7 @@ fn attach_discrete_rows(
                 pred: num(&fields[4])?,
                 ipred: num(&fields[5])?,
                 iwres: num(&fields[6])?,
+                row: row_i.map(|j| bundle_row(&fields[j], i, &corrupt)).transpose()?.flatten(),
             });
         }
     }
@@ -3174,19 +3243,11 @@ fn attach_tte_rows(
 
     let mut lines = csv.lines();
     let header = lines.next().ok_or_else(|| corrupt("empty".into()))?;
-    // Two headers are accepted (#1889): the eight columns every bundle since #911
-    // carries, and those plus a trailing `NPDE`, written only when a record has a score.
-    let base = TTE_HEADER.join(",");
-    let has_npde = match header.strip_prefix(base.as_str()) {
-        Some("") => false,
-        Some(rest) if rest.strip_prefix(',') == Some(TTE_NPDE_COLUMN) => true,
-        _ => {
-            return Err(corrupt(format!(
-                "header {header:?}, expected {base:?} or \"{base},{TTE_NPDE_COLUMN}\""
-            )))
-        }
-    };
-    let n_fields = TTE_HEADER.len() + usize::from(has_npde);
+    // The eight columns every bundle since #911 carries, then optional columns read by
+    // name: `NPDE` (#1889) and `ROW` (#3591), each written only when a record has one.
+    let columns = EntryColumns::read(header, &TTE_HEADER).map_err(corrupt)?;
+    let (npde_i, row_i) = (columns.position(TTE_NPDE_COLUMN), columns.position(ROW_COLUMN));
+    let n_fields = columns.names.len();
     let mut rows = lines.filter(|line| !line.trim().is_empty()).enumerate();
     for (s, n) in subjects.iter_mut().zip(counts) {
         for _ in 0..n {
@@ -3228,12 +3289,16 @@ fn attach_tte_rows(
                 deviance: f64::NAN,
                 pit: f64::NAN,
                 npde: f64::NAN,
+                row: None,
             };
             for (name, cell) in TTE_HEADER.iter().zip(&fields).skip(TTE_KEY_COLUMNS.len()) {
                 *tte_residual_mut(&mut row, name) = num(cell)?;
             }
-            if has_npde {
-                row.npde = num(&fields[TTE_HEADER.len()])?;
+            if let Some(j) = npde_i {
+                row.npde = num(&fields[j])?;
+            }
+            if let Some(j) = row_i {
+                row.row = bundle_row(&fields[j], i, &corrupt)?;
             }
             s.tte_rows.push(row);
         }
@@ -3243,6 +3308,50 @@ fn attach_tte_rows(
             Err(corrupt(format!("row {} is past the rows {N_OBS_TTE} accounts for", i + 1)))
         }
         None => Ok(()),
+    }
+}
+
+/// The `ROW` cell of entry row `i` (0-based), or `Corrupt` through `corrupt`.
+fn bundle_row(
+    cell: &str, i: usize, corrupt: &dyn Fn(String) -> FitrxError,
+) -> Result<Option<usize>, FitrxError> {
+    parse_row_cell(cell).map_err(|_| corrupt(format!("row {}: bad {ROW_COLUMN} {cell:?}", i + 1)))
+}
+
+/// The header of `predictions_discrete.csv` or `predictions_tte.csv`: the entry's fixed
+/// columns, in order, then optional columns read by name (#3591). A column this build does
+/// not know is ignored, so a column a later ferx adds does not make the bundle unloadable,
+/// as `predictions.csv` and `fit.json` already behave. A missing or renamed fixed column,
+/// an empty name and a repeated name are refused.
+struct EntryColumns {
+    /// Every column, fixed ones first: each row has one field per name.
+    names: Vec<String>,
+    n_fixed: usize,
+}
+
+impl EntryColumns {
+    fn read(header: &str, fixed: &[&str]) -> Result<Self, String> {
+        let names: Vec<String> = header.split(',').map(str::to_string).collect();
+        if names.len() < fixed.len() || names.iter().zip(fixed).any(|(n, f)| n != f) {
+            return Err(format!(
+                "header {header:?}, expected {:?} followed by optional named columns",
+                fixed.join(",")
+            ));
+        }
+        for (k, name) in names.iter().enumerate() {
+            if name.is_empty() {
+                return Err(format!("header {header:?} has an empty column name"));
+            }
+            if names[..k].contains(name) {
+                return Err(format!("header {header:?} names {name:?} twice"));
+            }
+        }
+        Ok(Self { n_fixed: fixed.len(), names })
+    }
+
+    /// The field index of optional column `name`, when the header has it.
+    fn position(&self, name: &str) -> Option<usize> {
+        self.names.iter().skip(self.n_fixed).position(|n| n == name).map(|k| k + self.n_fixed)
     }
 }
 
@@ -8191,6 +8300,7 @@ mod tests {
             pred: 0.1 + 0.2,
             ipred: 1e-7,
             iwres,
+            row: None,
         }
     }
 
@@ -8335,6 +8445,7 @@ mod tests {
             deviance,
             pit: 1e-300,
             npde: f64::NAN,
+            row: None,
         }
     }
 
@@ -8510,6 +8621,196 @@ mod tests {
         }
     }
 
+    /// The fit of the `ROW` tests (#3591): T1's fit with each Gaussian observation and each
+    /// binary and TTE record given a data-file row, one TTE record left without (an empty
+    /// cell).
+    #[cfg(feature = "survival")]
+    fn row_fit_3591() -> (FitResult, Population) {
+        let (mut r, mut p) = tte_fit_911();
+        for (k, s) in p.subjects.iter_mut().enumerate() {
+            s.obs_rows = (0..3).map(|j| 10 * k + j + 1).collect();
+        }
+        r.subjects[0].discrete_rows[0].row = Some(40);
+        r.subjects[0].tte_rows[0].row = Some(41);
+        r.subjects[2].tte_rows[0].row = Some(42);
+        r.subjects[2].tte_rows[2].row = Some(43);
+        (r, p)
+    }
+
+    fn rows_of(fit: &FitResult) -> Vec<Vec<Option<usize>>> {
+        #[cfg(feature = "survival")]
+        let tte = |s: &SubjectResult| s.tte_rows.iter().map(|t| t.row).collect::<Vec<_>>();
+        #[cfg(not(feature = "survival"))]
+        let tte = |_: &SubjectResult| Vec::new();
+        fit.subjects
+            .iter()
+            .map(|s| s.discrete_rows.iter().map(|d| d.row).chain(tte(s)).collect())
+            .collect()
+    }
+
+    /// #3591: `ROW` is a trailing column of `predictions.csv`, `predictions_discrete.csv` and
+    /// `predictions_tte.csv`, an empty cell where a record has none; it loads back onto the
+    /// discrete and TTE rows, survives `save_fit_from_bundle` (no population), and the
+    /// restored fit's sdtab carries the same `ROW` column as the live one.
+    ///
+    /// Dies on: a column not written, written but not read (rows back as `None`), the
+    /// recorded rows dropped by a save from the bundle, an empty cell read as 0.
+    #[cfg(feature = "survival")]
+    #[test]
+    fn roundtrip_row_column() {
+        use crate::io::output::sdtab;
+        let dir = tempfile::tempdir().unwrap();
+        let (r, p) = row_fit_3591();
+        let path = save_911(&dir, "row.fitrx", &r, &p);
+        let preds = entry_text(&path, "predictions.csv").unwrap();
+        let mut lines = preds.lines();
+        assert!(lines.next().unwrap().ends_with(",N_OBS,ROW"));
+        let cells: Vec<String> = lines.map(|l| l.rsplit(',').next().unwrap().to_string()).collect();
+        // The second subject's fit holds two predictions, so its third row is not written.
+        assert_eq!(cells, ["1", "2", "3", "11", "12", "21", "22", "23"]);
+        let discrete = entry_text(&path, "predictions_discrete.csv").unwrap();
+        assert_eq!(discrete.lines().next().unwrap(), "ID,CMT,TIME,DV,PRED,IPRED,IWRES,ROW");
+        assert!(discrete.lines().nth(1).unwrap().ends_with(",40"));
+        let tte = entry_text(&path, "predictions_tte.csv").unwrap();
+        let tte: Vec<&str> = tte.lines().collect();
+        assert_eq!(tte[0], "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,ROW");
+        assert!(tte[2].ends_with("1e-300,"), "a record without a row: {}", tte[2]);
+
+        let loaded = load_fit(&path).unwrap().fit;
+        assert_eq!(rows_of(&loaded), rows_of(&r));
+        let (live, back) = (sdtab(&r, &p), sdtab(&loaded, &p));
+        let row_col = |cols: &[(String, Vec<f64>)]| {
+            let v = &cols.iter().find(|(n, _)| n == "ROW").expect("ROW column").1;
+            v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        };
+        assert_eq!(row_col(&back), row_col(&live));
+
+        let again = dir.path().join("again.fitrx");
+        let bytes = std::fs::read(&path).unwrap();
+        save_fit_from_bundle(&loaded, &bytes, &again, SaveFitOptions::default()).unwrap();
+        for entry in ["predictions.csv", "predictions_discrete.csv", "predictions_tte.csv"] {
+            assert_eq!(entry_text(&again, entry), entry_text(&path, entry), "{entry}");
+        }
+    }
+
+    /// #3591: a bundle written without `ROW` (every bundle before it) loads, with every row
+    /// `None` and no `ROW` in the restored sdtab; and a fit with no rows writes the entries it
+    /// always did. Dies on: only the `ROW` header accepted (`Corrupt`), the column always
+    /// written.
+    #[cfg(feature = "survival")]
+    #[test]
+    fn a_bundle_without_row_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (r, p) = row_fit_3591();
+        let path = save_911(&dir, "row.fitrx", &r, &p);
+        let stripped = dir.path().join("stripped.fitrx");
+        let strip = |text: &str| -> String {
+            text.lines().map(|l| &l[..l.rfind(',').unwrap()]).map(|l| format!("{l}\n")).collect()
+        };
+        rewrite_bundle(&path, &stripped, |name, body| match name {
+            "predictions.csv" | "predictions_discrete.csv" | "predictions_tte.csv" => {
+                Some(strip(std::str::from_utf8(&body).unwrap()).into_bytes())
+            }
+            _ => Some(body),
+        });
+        let loaded = load_fit(&stripped).unwrap().fit;
+        assert!(rows_of(&loaded).iter().flatten().all(Option::is_none));
+        let (plain, p0) = tte_fit_911();
+        assert!(crate::io::output::sdtab(&loaded, &p0).iter().all(|(n, _)| n != "ROW"));
+
+        let unrowed = save_911(&dir, "plain.fitrx", &plain, &p0);
+        for entry in ["predictions.csv", "predictions_discrete.csv", "predictions_tte.csv"] {
+            assert_eq!(entry_text(&unrowed, entry), entry_text(&stripped, entry), "{entry}");
+        }
+    }
+
+    /// #3591: `predictions_discrete.csv` reads `ROW` by name, past a column this build does
+    /// not know, in every build (the entry is not `survival`-gated). Dies on: `ROW` read
+    /// by position (the unknown cell is read as the row and refused), an unknown column
+    /// refused.
+    #[test]
+    fn optional_discrete_columns_are_read_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.fitrx");
+        let mut r = minimal_fit_result();
+        r.subjects[0].discrete_rows = vec![discrete_row(3, 1.5, 0.25)];
+        r.subjects[0].discrete_rows[0].row = Some(7);
+        let p = dummy_population(&[r.subjects[0].id.as_str(), r.subjects[1].id.as_str()], 3);
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+        let later = dir.path().join("later.fitrx");
+        rewrite_bundle(&path, &later, |name, body| match name {
+            "predictions_discrete.csv" => {
+                let text = std::str::from_utf8(&body).unwrap();
+                let text =
+                    text.replace(",IWRES,ROW\n", ",IWRES,LATER,ROW\n").replace(",7\n", ",x,7\n");
+                Some(text.into_bytes())
+            }
+            _ => Some(body),
+        });
+        let loaded = load_fit(&later).unwrap().fit;
+        assert_eq!(loaded.subjects[0].discrete_rows, r.subjects[0].discrete_rows);
+    }
+
+    /// A `ROW` cell that is not a row number is `Corrupt`, naming the entry and the row.
+    #[test]
+    fn a_bad_discrete_row_cell_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.fitrx");
+        let mut r = minimal_fit_result();
+        r.subjects[0].discrete_rows = vec![discrete_row(3, 1.5, 0.25)];
+        r.subjects[0].discrete_rows[0].row = Some(7);
+        let p = dummy_population(&[r.subjects[0].id.as_str(), r.subjects[1].id.as_str()], 3);
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+        let bad = dir.path().join("bad.fitrx");
+        rewrite_bundle(&path, &bad, |name, body| match name {
+            "predictions_discrete.csv" => {
+                let text = std::str::from_utf8(&body).unwrap().replace(",7\n", ",x\n");
+                Some(text.into_bytes())
+            }
+            _ => Some(body),
+        });
+        let msg = load_corrupt(load_fit(&bad));
+        assert!(msg.contains("predictions_discrete.csv: row 1: bad ROW \"x\""), "{msg}");
+    }
+
+    /// #3591: `save_fit_from_bundle` refuses a `predictions.csv` `ROW` cell that is not a row
+    /// number, as the discrete and time-to-event entries do, instead of dropping it from the
+    /// bundle it writes back. `load_fit` does not read that column (the restored Gaussian
+    /// rows come from the population), so the bundle still loads. Dies on: the cell read
+    /// leniently (the save succeeds with the cell empty).
+    #[test]
+    fn a_bad_predictions_row_cell_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.fitrx");
+        let r = minimal_fit_result();
+        let mut p = dummy_population(&[r.subjects[0].id.as_str(), r.subjects[1].id.as_str()], 3);
+        for s in &mut p.subjects {
+            s.obs_rows = (1..=s.obs_times.len()).collect();
+        }
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+        let preds = entry_text(&path, "predictions.csv").unwrap();
+        assert!(preds.lines().next().unwrap().ends_with(",ROW"), "premise: {preds}");
+        let bad = dir.path().join("bad.fitrx");
+        rewrite_bundle(&path, &bad, |name, body| match name {
+            "predictions.csv" => {
+                let text = std::str::from_utf8(&body).unwrap();
+                let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+                let cut = lines[2].rfind(',').unwrap();
+                lines[2] = format!("{},x", &lines[2][..cut]);
+                Some(format!("{}\n", lines.join("\n")).into_bytes())
+            }
+            _ => Some(body),
+        });
+        let loaded = load_fit(&bad).unwrap().fit;
+        let bytes = std::fs::read(&bad).unwrap();
+        let again = dir.path().join("again.fitrx");
+        let msg = match save_fit_from_bundle(&loaded, &bytes, &again, SaveFitOptions::default()) {
+            Err(FitrxError::Corrupt(m)) => m,
+            other => panic!("expected Corrupt, got {other:?}"),
+        };
+        assert_eq!(msg, "predictions.csv: row 2: bad ROW \"x\"");
+    }
+
     /// T12 (#1889): a fit with no TTE npde writes the entry it wrote before the score
     /// existed, byte for byte, and an eight-column entry loads with every score NaN,
     /// both the one this build writes and one cut down from a scored bundle.
@@ -8558,11 +8859,13 @@ mod tests {
         }
     }
 
-    /// T13 (#1889): any header but the two accepted ones is `Corrupt`, and the message
-    /// names both.
+    /// T13 (#1889): a header whose fixed columns are short or renamed, or that has an empty
+    /// or a repeated name, is `Corrupt`, and the message says which. Optional columns are
+    /// read by name since #3591, so an unknown one is not refused (see
+    /// `optional_tte_columns_are_read_by_name`).
     ///
-    /// Dies on: any header starting with the eight columns accepted (the ten-column
-    /// and the misnamed ninth); the message naming one header only.
+    /// Dies on: a header short of the eight columns, or with a renamed eighth, accepted; an
+    /// empty or a repeated name accepted.
     #[cfg(feature = "survival")]
     #[test]
     fn other_tte_headers_are_corrupt() {
@@ -8571,12 +8874,14 @@ mod tests {
         let good = save_911(&dir, "good.fitrx", &r, &p);
         let edited = dir.path().join("edited.fitrx");
         let eight = "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT";
-        for header in [
-            "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE".to_string(),
-            format!("{eight},NPDE,NPD"),
-            format!("{eight},NPD"),
-            format!("{eight}X"),
-            format!("{eight},"),
+        let prefix = |h: &str| {
+            format!("header {h:?}, expected {eight:?} followed by optional named columns")
+        };
+        for (header, why) in [
+            ("ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE".to_string(), None),
+            (format!("{eight}X"), None),
+            (format!("{eight},"), Some("has an empty column name".to_string())),
+            (format!("{eight},NPDE,NPDE"), Some("names \"NPDE\" twice".to_string())),
         ] {
             rewrite_bundle(&good, &edited, |name, body| {
                 if name != "predictions_tte.csv" {
@@ -8587,15 +8892,49 @@ mod tests {
                 Some(format!("{header}{rest}").into_bytes())
             });
             let msg = load_corrupt(load_fit(&edited));
-            assert_eq!(
-                msg,
-                format!(
-                    "predictions_tte.csv: header {header:?}, expected {eight:?} or \
-                     \"{eight},NPDE\""
-                ),
-                "header {header:?}"
-            );
+            let want = match why {
+                None => prefix(&header),
+                Some(why) => format!("header {header:?} {why}"),
+            };
+            assert_eq!(msg, format!("predictions_tte.csv: {want}"), "header {header:?}");
         }
+    }
+
+    /// #3591: `predictions_tte.csv`'s optional columns are read by name, in any order, and
+    /// one this build does not know is skipped, so a column a later ferx adds leaves the
+    /// bundle loadable. Here `ROW` comes before `NPDE` with an unknown `LATER` between them.
+    ///
+    /// Dies on: optional columns read by position (the scores read the rows), an unknown
+    /// column refused.
+    #[cfg(feature = "survival")]
+    #[test]
+    fn optional_tte_columns_are_read_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut r, p) = row_fit_3591();
+        let (scored, _) = tte_fit_1889();
+        for (s, t) in r.subjects.iter_mut().zip(&scored.subjects) {
+            for (row, src) in s.tte_rows.iter_mut().zip(&t.tte_rows) {
+                row.npde = src.npde;
+            }
+        }
+        let path = save_911(&dir, "both.fitrx", &r, &p);
+        let reordered = dir.path().join("reordered.fitrx");
+        rewrite_bundle(&path, &reordered, |name, body| {
+            if name != "predictions_tte.csv" {
+                return Some(body);
+            }
+            let text = String::from_utf8(body).unwrap();
+            let lines = text.lines().map(|line| {
+                let f: Vec<&str> = line.split(',').collect();
+                assert_eq!(f.len(), 10, "premise: NPDE then ROW in {line:?}");
+                let later = if f[0] == "ID" { "LATER" } else { "x" };
+                format!("{},{},{later},{}\n", f[..8].join(","), f[9], f[8])
+            });
+            Some(lines.collect::<String>().into_bytes())
+        });
+        let loaded = load_fit(&reordered).unwrap().fit;
+        assert_eq!(tte_npde_bits(&loaded), tte_npde_bits(&r));
+        assert_eq!(rows_of(&loaded), rows_of(&r));
     }
 
     /// The bundle at `src` as a writer before #911 left it: no `predictions_tte.csv`, and

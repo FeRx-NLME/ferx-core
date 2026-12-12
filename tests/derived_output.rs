@@ -2211,3 +2211,45 @@ fn simulate_refuses_an_unknown_output_name() {
     assert_eq!(err.code(), Some("E_OUTPUT_UNKNOWN_COLUMN"), "{err}");
     assert!(err.to_string().contains("`NOPE`"), "{err}");
 }
+
+/// `ROW` is the sdtab's data-file row (#3591): a `[derived] ROW` is refused as a built-in
+/// name, and an `[output] ROW` is ignored with the duplicate warning instead of writing a
+/// second `ROW` header. Mutation: drop `ROW` from either table; its assertion dies.
+#[test]
+fn row_is_a_reserved_sdtab_column() {
+    let msg = match parse_full_model(&base_with_extra("[derived]\n  ROW = V / V")) {
+        Err(e) => e,
+        Ok(_) => panic!("a [derived] ROW must be refused"),
+    };
+    assert!(msg.contains("`ROW` conflicts with a built-in sdtab column"), "{msg}");
+
+    // `[output] ROW` used to echo a data column of that name: the warning says what replaced
+    // it and how to keep the data column, and only for `ROW` (`TAD` keeps the plain text).
+    let duplicate = |extra: &str| {
+        let model = parse_full_model(&base_with_extra(extra)).expect("parse ok").model;
+        let diags = check_model_data(&model, &one_dose_population());
+        let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+        assert!(!codes.contains(&"E_OUTPUT_UNKNOWN_COLUMN"), "{codes:?}");
+        let dup: Vec<String> = diags
+            .iter()
+            .filter(|d| d.code == "W_OUTPUT_DUPLICATE")
+            .map(|d| d.message.clone())
+            .collect();
+        assert_eq!(dup.len(), 1, "{codes:?}");
+        dup.into_iter().next().unwrap()
+    };
+    let row = duplicate("[output]\n  row");
+    for part in [
+        "column `row` is reserved for the record's data-file row",
+        "which sdtab writes when the data come from a file",
+        "a data column named `row` is not echoed",
+        "rename it in `[data]` (e.g. `SRCROW = row`)",
+        "the declaration is ignored",
+    ] {
+        assert!(row.contains(part), "missing {part:?} in {row}");
+    }
+    assert!(!row.contains("already written to sdtab automatically"), "{row}");
+    let tad = duplicate("[output]\n  TAD");
+    assert!(tad.contains("already written to sdtab automatically"), "{tad}");
+    assert!(!tad.contains("data-file row"), "{tad}");
+}

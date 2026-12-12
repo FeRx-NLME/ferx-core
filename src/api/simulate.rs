@@ -1290,6 +1290,7 @@ fn emit_subject_rows<R: rand::Rng>(
                 ipred,
                 outcome: SimOutcome::Continuous { value },
                 mixnum: None, // stamped by the caller that holds the class (#2372)
+                row: subject.obs_row(j),
             });
         }
     }
@@ -1508,6 +1509,7 @@ pub(crate) fn emit_correlated_residual_rows<R: rand::Rng>(
             ipred,
             outcome: SimOutcome::Continuous { value },
             mixnum: None, // stamped by the caller that holds the class (#2372)
+            row: subject.obs_row(j),
         });
     }
 }

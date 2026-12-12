@@ -35,6 +35,8 @@ fn population(n: usize) -> Population {
                     id: (i + 1).to_string(),
                     doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
                     obs_times,
+                    obs_rows: Vec::new(),
+                    record_rows: Vec::new(),
                     observations,
                     obs_cmts: vec![1; 4],
                     cens: vec![0; 4],

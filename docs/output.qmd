@@ -36,6 +36,7 @@ A CSV file with per-observation diagnostics, one row per observation per subject
 | Column | Description |
 |--------|-------------|
 | `ID` | Subject identifier, as written in the data (text, verbatim: `001` stays `001`, `S1` stays `S1`) |
+| `ROW` | The record's 1-based row in the data file, header excluded, counted before `[data_selection]`. It is the row in the file, not in the kept set. Join an sdtab row back to its data record on it. It is blank for a record with no data file (an in-memory population), and the column is omitted when no row has one |
 | `TIME` | Observation time |
 | `DV` | Observed value |
 | `CENS` | Censoring flag (`0`, `1`, or `-1`); omitted when no censored observations |

@@ -9246,7 +9246,16 @@ pub fn validate_output_columns(model: &CompiledModel, population: &Population) -
         // Already in mandatory minimum, or an ETA (reported via ebe_etas, not sdtab)?
         let is_eta = model.eta_names.iter().any(|e| e.eq_ignore_ascii_case(col));
         if OUTPUT_MANDATORY.iter().any(|m| m.eq_ignore_ascii_case(col)) || is_eta {
-            let msg = if is_eta {
+            let msg = if col.eq_ignore_ascii_case(crate::io::output::ROW_COLUMN) {
+                // Before #3591 `[output] ROW` echoed a data column of that name, which a
+                // dataset often carries from its master file. Say what replaced it.
+                format!(
+                    "[output] column `{col}` is reserved for the record's data-file row \
+                     (#3591), which sdtab writes when the data come from a file; a data \
+                     column named `{col}` is not echoed. To keep it, rename it in `[data]` \
+                     (e.g. `SRCROW = {col}`) and list the new name; the declaration is ignored"
+                )
+            } else if is_eta {
                 // sdtab is per-observation only; per-subject EBEs live in
                 // `ebe_etas` on the R side, so an ETA can't be an sdtab column.
                 format!(

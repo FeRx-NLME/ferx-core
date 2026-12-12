@@ -231,3 +231,22 @@ fn observe_reads_the_written_time_at_decisions_including_one_on_the_reset() {
     assert!(want[1..].iter().zip(&engine_clock[1..]).all(|(w, e)| w != e));
     assert_eq!(got, want, "observe = 1000·TIME at decisions 0 / 25 (the reset) / 31");
 }
+
+/// Each trajectory row carries its record's data-file row (#3591), the same `ROW` as a
+/// `simulate()` row: the observations are file rows 2, 3 and 6 (rows 4 and 5 are the reset
+/// and the dose). Mutation: drop `row` from the trajectory row.
+#[test]
+fn trajectory_rows_carry_their_record_row() {
+    let m = parse_model_string(MODEL_TIME_READOUT).expect("parse");
+    let pop = read(RESTART_CSV);
+    let opts = AdaptiveSimulateOptions {
+        seed: Some(11),
+        decision_times: vec![6.0],
+        monitors: vec![MonitorSpec::new("A", 1, ObserveMode::Ipred)],
+        ..Default::default()
+    };
+    let make = || |_c: &ControllerCtx| vec![DoseAction::Hold];
+    let res = simulate_adaptive(&m, &pop, &m.default_params, 1, make, &opts).expect("runs");
+    let rows: Vec<Option<usize>> = res.trajectories.iter().map(|r| r.row).collect();
+    assert_eq!(rows, [Some(2), Some(3), Some(6)]);
+}

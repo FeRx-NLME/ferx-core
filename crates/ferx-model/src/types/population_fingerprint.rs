@@ -377,6 +377,10 @@ fn subject_print(s: &Subject, occasions_derived: bool) -> SubjectPrint {
         pk_only_occasions,
         fremtype,
         obs_records,
+        // Where each record sits in the file (#3591), for reporting only: no fit reads
+        // it, and hashing it would make every bundle saved before it unverifiable.
+        obs_rows: _,
+        record_rows: _,
         endpoint_covariates,
         filled_cells,
         // How a `--simulate` population was generated, not data the fit reads: the fit

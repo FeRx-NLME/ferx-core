@@ -638,6 +638,10 @@ fn data_fingerprint(data: &Population) -> String {
             pk_only_occasions,
             fremtype,
             obs_records,
+            // Each record's file row (#3591): reporting only, no fit reads it, and
+            // hashing it would move the digest of every journal already written.
+            obs_rows: _,
+            record_rows: _,
             endpoint_covariates,
             filled_cells,
             // Set only on a `--simulate` population (#2372), which a search never reads:

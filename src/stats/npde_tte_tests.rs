@@ -759,6 +759,7 @@ fn tte_row_without_npde_deserialises_to_nan() {
         deviance: 0.25,
         pit: 0.6,
         npde: -1.25,
+        row: None,
     };
     let mut json = serde_json::to_value(&row).unwrap();
     let back: TteObsDiagnostic = serde_json::from_value(json.clone()).unwrap();

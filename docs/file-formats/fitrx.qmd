@@ -131,9 +131,9 @@ reached when the fit was saved.
 | `ebes.csv` | CSV | yes | One row per subject: `ID, <eta names...>, ofv_contribution, n_obs` |
 | `ebes_kappa.csv` | CSV | only when `n_kappa > 0` | One row per (subject, occasion): `ID, OCC, <kappa names...>` |
 | `conddist.csv` | CSV | only when `[fit_options] conddist = true` (SAEM-only) | One row per (subject, eta): `ID, ETA, COND_MEAN, COND_SD, COND_MODE` |
-| `predictions.csv` | CSV | yes | One row per observation: `ID, TIME, DV, PRED, IPRED, CWRES, IWRES, EBE_OFV, N_OBS` plus optional `NPDE, NPD, EPRED, PWRES` (after `IWRES`), `CENS`, `OCC` |
-| `predictions_discrete.csv` | CSV | only when the fit has binary-endpoint records | One row per record: `ID, CMT, TIME, DV, PRED, IPRED, IWRES` |
-| `predictions_tte.csv` | CSV | only when the fit has time-to-event records | One row per record: `ID, CMT, TIME, DV, COXSNELL, MARTINGALE, DEVIANCE, PIT`, plus a trailing `NPDE` when some record has a simulation-based npde |
+| `predictions.csv` | CSV | yes | One row per observation: `ID, TIME, DV, PRED, IPRED, CWRES, IWRES, EBE_OFV, N_OBS` plus optional `NPDE, NPD, EPRED, PWRES` (after `IWRES`), `CENS`, `OCC`, `ROW` |
+| `predictions_discrete.csv` | CSV | only when the fit has binary-endpoint records | One row per record: `ID, CMT, TIME, DV, PRED, IPRED, IWRES`, plus a trailing `ROW` when some record has a data-file row |
+| `predictions_tte.csv` | CSV | only when the fit has time-to-event records | One row per record: `ID, CMT, TIME, DV, COXSNELL, MARTINGALE, DEVIANCE, PIT`, plus a trailing `NPDE` when some record has a simulation-based npde, then a trailing `ROW` when some record has a data-file row |
 | `covtab.csv` | CSV | only with a `[covariates]` block | One row per input record: `ID, TIME, EVID, USED, <covariates...>`; `USED` is 1/0 for whether the record reached the fit |
 | `trace.csv` | CSV | only with `optimizer_trace = true` | The per-iteration optimizer trace |
 | `model.ferx` | UTF-8 text | yes | Verbatim model source |
@@ -639,7 +639,7 @@ pass itself uses) rather than stored redundantly.
 ## `predictions.csv`
 
 ```
-ID,TIME,DV,PRED,IPRED,CWRES,IWRES[,NPDE,NPD,EPRED,PWRES],EBE_OFV,N_OBS[,CENS[,OCC]]
+ID,TIME,DV,PRED,IPRED,CWRES,IWRES[,NPDE,NPD,EPRED,PWRES],EBE_OFV,N_OBS[,CENS][,OCC][,ROW]
 1,0.5,5.3653,3.9165677732979756,5.354088670487155,0.8369821497673978,0.19482332597649954,-27.117019931625446,11
 ```
 
@@ -655,6 +655,33 @@ ID,TIME,DV,PRED,IPRED,CWRES,IWRES[,NPDE,NPD,EPRED,PWRES],EBE_OFV,N_OBS[,CENS[,OC
   empty. (`EWRES` is written to the sdtab only, as a second name for `PWRES`.)
 - NaN values (e.g. CWRES/IWRES for censored observations) are written as
   empty fields, not as `"NaN"`.
+
+## The `ROW` column {#row-column}
+
+`predictions.csv`, `predictions_discrete.csv` and `predictions_tte.csv` end in a `ROW`
+column ([#3591](https://github.com/FeRx-NLME/ferx-core/issues/3591)) when some record has
+a data-file row. That row is the sdtab's [`ROW`](../output.qmd#columns-sdtab): 1-based,
+header excluded, and counted before `[data_selection]`. A record without one has an empty
+cell. A fit whose population was built in memory writes no column, byte for byte the
+entries it wrote before. A time-to-event record's row is the row that placed it: an exact
+event's own row, a right censor's `DV = 0` row, and an interval's `DV = 2` right bound.
+
+Every entry reads the column by name. In `predictions_discrete.csv` and
+`predictions_tte.csv` the fixed columns come first, in order, and the optional columns
+after them (`NPDE`, `ROW`) are read by name in any order. An optional column the reader
+does not know is skipped, so a column a later ferx adds leaves the bundle loadable. A
+header short of the fixed columns, or with an empty or a repeated name, is corrupt.
+A ferx from before #3591 reads those two entries by position, so it cannot load a bundle
+whose discrete or time-to-event records carry a row. A bundle without the column loads
+with every row empty.
+`save_fit_from_bundle` keeps the column. A `ROW` cell that is not a row number (an
+unsigned integer, or empty) is corrupt: loading refuses it in the discrete and time-to-event
+entries, and `save_fit_from_bundle` refuses it in `predictions.csv`, a column `load_fit`
+does not read. A restored sdtab takes its Gaussian
+rows from the population re-read from the bundled `data.csv` (the same bytes, read with the
+fit's `[data_selection]`), and its binary, count and time-to-event rows from the bundle's
+cells. The two agree. Pass a different population to `sdtab` and every column is off, not
+only `ROW`.
 
 ## `predictions_discrete.csv`
 
@@ -703,9 +730,9 @@ ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,NPDE
 ```
 
 A fit with no such score writes the eight columns above, byte for byte what it wrote
-before the column existed. A reader accepts exactly these two headers and reports any
-other as corrupt. A build from before #1889 accepts the eight-column header only, so it
-cannot load a bundle that carries a score.
+before the column existed. A reader reads the column by name, as it reads
+[`ROW`](#row-column). A build from before #1889 accepts the eight-column header only, so
+it cannot load a bundle that carries a score.
 
 The entry needs the `survival` feature. A build without it loads the bundle and ignores
 the entry and the column, and so does a ferx older than #911 (a ferx-r whose lock is
@@ -799,6 +826,12 @@ the `fit.json` keys `stalled_at_init`, `estimate_near_boundary`, `max_abs_correl
 that used to default for an older file are required. Version `1` kept the first three
 verdicts and `cov_fixed` under `r_extras` in bundles ferx-r wrote; a reader of those
 keys has to move to the top-level ones.
+
+Version `3` later gained the [`ROW` column](#row-column)
+([#3591](https://github.com/FeRx-NLME/ferx-core/issues/3591)) without a version change,
+as `NPDE` came to `predictions_tte.csv`. A bundle without it still loads. From #3591 on,
+the optional columns of the discrete and time-to-event entries are read by name, and an
+unknown one is skipped, so a later optional column needs no version change either.
 
 Version `2` later gained `predictions_tte.csv` and the `ebes.csv` column `n_obs_tte`
 ([#911](https://github.com/FeRx-NLME/ferx-core/issues/911)) without a version change: a

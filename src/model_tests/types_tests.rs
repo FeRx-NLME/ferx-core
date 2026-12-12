@@ -4504,3 +4504,29 @@ fn saem_ofv_imp_readout_keys_do_not_warn() {
     assert_eq!(w.len(), 1, "{w:?}");
     assert!(w[0].contains("`imp_seed` is not used"), "{}", w[0]);
 }
+
+/// `retain_records` keeps `record_rows` parallel to the records it keeps (#3591), and clears
+/// a `record_rows` that was not parallel to begin with rather than leave rows on the wrong
+/// records. Mutation: retain the records alone and the second record reports the dropped
+/// one's row.
+#[cfg(feature = "survival")]
+#[test]
+fn retain_records_keeps_the_record_rows_aligned() {
+    let rec = |t: f64| ObsRecord::DiscreteState { time: t, raw_time: t, state: 0, cmt: 1 };
+    let mut s = Subject {
+        obs_records: vec![rec(0.0), rec(1.0), rec(2.0)],
+        record_rows: vec![4, 7, 9],
+        ..Default::default()
+    };
+    s.retain_records(|r| !matches!(r, ObsRecord::DiscreteState { time, .. } if *time == 1.0));
+    assert_eq!(s.record_rows, [4, 9]);
+    assert_eq!((s.record_row(1), s.record_row(2)), (Some(9), None));
+
+    let mut short = Subject {
+        obs_records: vec![rec(0.0), rec(1.0)],
+        record_rows: vec![3],
+        ..Default::default()
+    };
+    short.retain_records(|_| true);
+    assert!(short.record_rows.is_empty(), "a row list that was not parallel is dropped");
+}
