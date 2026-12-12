@@ -252,6 +252,14 @@ fn focei_n_agq_gt_1_is_the_gauss_newton_anchored_quadrature() {
     );
 }
 
+/// NONMEM `METHOD=1 LAPLACIAN` without `INTER` on this model returns 17.2049 (#3156).
+#[test]
+fn laplace_without_interaction_matches_nonmem() {
+    let ofv =
+        fit_from_src(&with_fit_options("  method = laplace\n  interaction = false")).unwrap().ofv;
+    assert!((ofv - 17.2049).abs() < 1e-4, "{ofv}");
+}
+
 #[test]
 fn one_node_agq_is_the_laplace_approximation() {
     let pop = warfarin();

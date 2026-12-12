@@ -898,6 +898,13 @@ n_agq  = 3
 
 The **method name selects the Hessian anchor**: `method = laplace` places the grid with the exact Hessian, `method = focei` with the Gauss-Newton `H̃`. So `method = focei` with `n_agq > 1` is the Gauss-Newton-anchored quadrature — FOCEI refined toward the exact marginal. See the [AGQ page](../estimation/agq.qmd).
 
+#### `interaction` — Laplace with or without η–ε interaction
+```
+method      = laplace
+interaction = false
+```
+`method = laplace` only. **Default `true`**: NONMEM `LAPLACE INTERACTION`. `false` is NONMEM `LAPLACE` without `INTERACTION`: the EBE search and the Laplace marginal hold each quantified row's residual variance at the population prediction (`R⁰ = V(f(η = 0))`), with that objective's exact Hessian ([#3156](https://github.com/FeRx-NLME/ferx-core/issues/3156)). An additive error is the same objective either way. Its outer gradient and covariance R-matrix are reconverged finite differences for now, and it is refused (`E_LAPLACE_INTERACTION_SCOPE`) with M3 censoring, a `[mixture]` model or between-occasion variability. Under `foce` and `focei` the method fixes the interaction, so the key does not apply there. See the [AGQ page](../estimation/agq.qmd#laplace-without-interaction).
+
 #### `agq_eval_only` — AGQ as a likelihood evaluator
 
 ```

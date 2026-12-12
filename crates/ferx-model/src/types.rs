@@ -10357,8 +10357,10 @@ pub struct FitOptions {
     /// with a warning about the cost.
     pub covariance_method_set: bool,
     /// The η–ε interaction flag a stage whose method does not fix it inherits
-    /// (Gauss-Newton, Laplace, …); FOCE and FOCEI override it per stage through
-    /// `interaction_for`, so read it through that rather than directly (#1710).
+    /// (Gauss-Newton, …); FOCE and FOCEI override it per stage through
+    /// `interaction_for`, so read it through that rather than directly (#1710). A
+    /// `laplace` stage reads [`laplace_interaction`](Self::laplace_interaction) instead
+    /// (#3156): set that one for NONMEM `LAPLACE` without `INTERACTION`.
     /// `tests/interaction_for_is_the_one_resolver.rs` fails on a new production read
     /// of the field outside its allow-list (#1727).
     pub interaction: bool,
@@ -10723,6 +10725,12 @@ pub struct FitOptions {
     /// Capped by [`crate::estimation::gauss_hermite::MAX_AGQ_NODES`], with the *grid* additionally
     /// capped by `crate::estimation::agq::MAX_AGQ_GRID`.
     pub n_agq: usize,
+    /// `[fit_options] interaction` for `method = laplace` (#3156). **Default `true`**:
+    /// `LAPLACE INTERACTION`. `false` is NONMEM `LAPLACE` without `INTERACTION`: the EBE
+    /// search and the marginal hold each quantified row's residual variance at the
+    /// population prediction (`R⁰`), and the Hessian is that objective's exact one
+    /// ([`HessianAnchor::ExactFrozen`]). Read through `interaction_for`.
+    pub laplace_interaction: bool,
 
     // ---- Variational inference (`method = vi`) ----
     /// Maximum Adam iterations ("epochs"). Default 25000.
@@ -11149,6 +11157,7 @@ impl Default for FitOptions {
             covariance_method_set: false,
             analytic_cov_hessian: true,
             interaction: true,
+            laplace_interaction: true,
             verbose: true,
             // `Auto` resolves per model (`Optimizer::resolve_auto`); see
             // `docs/estimation/optimizers.qmd` (#490).
@@ -11774,6 +11783,27 @@ pub enum HessianAnchor {
     /// Gauss-Newton (Almquist) `H̃ = Ω⁻¹ + Σ pⱼaⱼaⱼᵀ`: always PD, first `f`-derivatives
     /// only, so its `½log|H̃|` gradient is analytic.
     GaussNewton,
+    /// [`Exact`](Self::Exact) on the objective with each quantified row's residual variance
+    /// held at the population prediction, `R⁰ = V(f(η = 0))`: NONMEM `LAPLACE` without
+    /// `INTERACTION` (#3156, `interaction = false` on `method = laplace`). The integrand reads
+    /// `R⁰` too, and the mode's Hessian is a finite difference of that frozen objective. A
+    /// model whose variance does not read the prediction is [`Exact`](Self::Exact) here
+    /// (`frozen_for`).
+    ExactFrozen,
+}
+
+impl HessianAnchor {
+    /// Whether this is the exact Hessian of the integrand (frozen or not), not Gauss-Newton.
+    pub fn is_exact(self) -> bool {
+        !matches!(self, Self::GaussNewton)
+    }
+
+    /// Whether `model`'s integrand holds `R⁰` under this anchor: [`Self::ExactFrozen`] on a
+    /// prediction-dependent variance. Every analytic route of the conditional objective
+    /// declines where this holds (#3156).
+    pub fn frozen_for(self, model: &CompiledModel) -> bool {
+        self == Self::ExactFrozen && model.has_f_dependent_variance()
+    }
 }
 
 impl EstimationMethod {
@@ -11956,13 +11986,16 @@ pub enum ViKl {
     Mc,
 }
 
-/// The η–ε interaction flag for a stage running `method`: FOCEI on, FOCE off, else
-/// `inherited`. The single copy of the rule (#1710), used by the stage loop, the parser,
-/// the post-fit block and the standalone SIR / covariance entries.
-pub fn interaction_for(method: EstimationMethod, inherited: bool) -> bool {
+/// The η–ε interaction flag for a stage running `method`: FOCEI on, FOCE off, Laplace
+/// `laplace` (its own `interaction` key, [`FitOptions::laplace_interaction`], so a `foce`
+/// elsewhere in a chain cannot turn it off, #3156), else `inherited`. The single copy of the
+/// rule (#1710), used by the stage loop, the parser, the post-fit block and the standalone
+/// SIR / covariance entries.
+pub fn interaction_for(method: EstimationMethod, inherited: bool, laplace: bool) -> bool {
     match method {
         EstimationMethod::FoceI => true,
         EstimationMethod::Foce => false,
+        EstimationMethod::Laplace => laplace,
         _ => inherited,
     }
 }
@@ -12068,13 +12101,15 @@ impl FitOptions {
             .map(|i| chain[i])
     }
 
-    /// The first stage with no η–ε interaction (FOCE, or GN without `interaction`), or
+    /// The first stage with no η–ε interaction (FOCE, GN without `interaction`, or Laplace with
+    /// `interaction = false`, #3156), or
     /// `None`. `iiv_on_ruv` needs interaction, so `crate::fit` refuses such a stage and
     /// `ruvsearch` reads this (#1182). Walks the whole chain: `method` is only the last stage.
     pub fn non_interaction_stage(&self) -> Option<EstimationMethod> {
         self.method_chain().into_iter().find(|m| match m {
             EstimationMethod::Foce => true,
             EstimationMethod::FoceGn | EstimationMethod::FoceGnHybrid => !self.interaction,
+            EstimationMethod::Laplace => !self.laplace_interaction,
             _ => false,
         })
     }
@@ -12106,6 +12141,7 @@ impl FitOptions {
     pub fn hessian_anchor(&self) -> HessianAnchor {
         match self.method {
             EstimationMethod::FoceI => HessianAnchor::GaussNewton,
+            EstimationMethod::Laplace if !self.laplace_interaction => HessianAnchor::ExactFrozen,
             _ => HessianAnchor::Exact,
         }
     }
@@ -12479,6 +12515,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
         EstimationMethod::Laplace => &[
             "n_agq",
             "agq_eval_only",
+            "interaction",
             "maxiter",
             "inner_maxiter",
             "inner_tol",
