@@ -3520,8 +3520,8 @@ fn cold_modes_solve(
 }
 
 /// Puts back the held modes of each subject the cold solve `cold` found **on** them but scored
-/// worse (#3578), and returns which, with what the population objective drops by. A subject's cold term is compared with its held one, as
-/// [`subjects_cold_lost`] does. Where it is worse by more than [`PLATEAU_OFV_THRESHOLD`] while
+/// worse (#3578), and returns which, with what the population objective drops by. A subject's
+/// cold term is compared with its held one, as [`subjects_cold_lost`] does. Where it is worse by more than [`PLATEAU_OFV_THRESHOLD`] while
 /// the two EBEs score within the same threshold of each other in the individual objective the
 /// inner search minimises, on either side, and are one mode of it ([`one_basin`]), the gap is all
 /// in the FOCE linearisation and the held triple is kept. Both sides are bounded: a held EBE the
@@ -3601,17 +3601,17 @@ fn keep_held_modes_cold_found(
 
 /// The verified stop's cold solve `cold` with [`keep_held_modes_cold_found`] applied against
 /// `held`, the incumbent's modes, and how many subjects it kept. Only where the warm legs
-/// certified the stop (`leg_certified`, [`leg_certifies_a_stop`]) and `held` was solved at the
-/// stop's own point `best_x`: other modes are not the stop's. A kept subject's flags follow its
+/// certified the stop (their return `leg`, read by [`leg_certifies_a_stop`]) and `held` was
+/// solved at the stop's own point `best_x`: other modes are not the stop's. A kept subject's flags follow its
 /// EBE (#3578 follow-up): the cold screen's and stall's IDs described the cold EBE, so they come
 /// off, and its κ seed is the held modes' (`kappa_seeded`), not the cold scan's.
 #[allow(clippy::too_many_arguments)]
 fn keep_held_at_verified_stop(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
-    cold: &mut FinalInnerSolve, held: Option<&IncumbentSolve>, best_x: &[f64], leg_certified: bool,
+    cold: &mut FinalInnerSolve, held: Option<&IncumbentSolve>, best_x: &[f64], leg: &NloptReturn,
     options: &FitOptions,
 ) -> usize {
-    let Some(inc) = held.filter(|inc| leg_certified && inc.xs == best_x) else {
+    let Some(inc) = held.filter(|inc| leg_certifies_a_stop(leg) && inc.xs == best_x) else {
         return 0;
     };
     let (kept, _) = keep_held_modes_cold_found(
@@ -8061,7 +8061,7 @@ fn optimize_nlopt_attempt_probed(
             &budget_left,
             &mut run_leg,
         );
-        let leg_certified = leg_certifies_a_stop(&warm.0);
+        let warm_leg = warm.0;
         drive_leg_passes(
             warm,
             |v| v.1,
@@ -8091,7 +8091,7 @@ fn optimize_nlopt_attempt_probed(
                     &mut cold,
                     best_solve_cl.lock().unwrap().as_ref(),
                     &best_x,
-                    leg_certified,
+                    &warm_leg,
                     options,
                 );
                 if verbose && kept > 0 {

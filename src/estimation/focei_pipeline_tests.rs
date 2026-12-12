@@ -629,24 +629,27 @@ fn the_verified_stop_keeps_the_held_modes_only_where_certified_and_its_flags_fol
             c.iov_scan_moved = vec![true; n];
             c
         };
-        let run = |held: Option<&IncumbentSolve>, best_x: &[f64], certified: bool| {
+        let ftol: NloptReturn = Ok((nlopt::SuccessState::FtolReached, 1.0));
+        let budget: NloptReturn = Ok((nlopt::SuccessState::MaxEvalReached, 1.0));
+        let run = |held: Option<&IncumbentSolve>, best_x: &[f64], leg: NloptReturn| {
             let mut c = cold();
             let kept = keep_held_at_verified_stop(
-                &model, &pop, params, &mut c, held, best_x, certified, &options,
+                &model, &pop, params, &mut c, held, best_x, &leg, &options,
             );
             (kept, c)
         };
         for (case, (kept, c)) in [
-            ("uncertified leg", run(Some(&inc), &x, false)),
-            ("held modes at another point", run(Some(&inc), &[0.1, 0.3], true)),
-            ("no held modes", run(None, &x, true)),
+            ("a leg stopped by its budget", run(Some(&inc), &x, budget)),
+            ("held modes at another point", run(Some(&inc), &[0.1, 0.3], ftol)),
+            ("no held modes", run(None, &x, ftol)),
         ] {
             assert_eq!(kept, 0, "iov {iov}: {case}");
             assert_eq!(c.h_mats[0], &held.h_mats[0] * 4.0, "iov {iov}: {case}");
-            assert_eq!((c.screen_moved_ids, c.kink_stall_ids), (ids.clone(), ids.clone()));
+            let flags = (c.screen_moved_ids, c.kink_stall_ids);
+            assert_eq!(flags, (ids.clone(), ids.clone()), "iov {iov}: {case}");
             assert_eq!(c.iov_scan_moved, vec![true; n], "iov {iov}: {case}");
         }
-        let (kept, c) = run(Some(&inc), &x, true);
+        let (kept, c) = run(Some(&inc), &x, ftol);
         assert_eq!(kept, 1, "iov {iov}");
         assert_eq!(c.h_mats[0], held.h_mats[0], "iov {iov}");
         assert_eq!(c.screen_moved_ids, ids[1..], "iov {iov}");
