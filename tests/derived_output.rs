@@ -2223,9 +2223,32 @@ fn row_is_a_reserved_sdtab_column() {
     };
     assert!(msg.contains("`ROW` conflicts with a built-in sdtab column"), "{msg}");
 
-    let model = parse_full_model(&base_with_extra("[output]\n  ROW")).expect("parse ok").model;
-    let diags = check_model_data(&model, &one_dose_population());
-    let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
-    assert!(codes.contains(&"W_OUTPUT_DUPLICATE"), "{codes:?}");
-    assert!(!codes.contains(&"E_OUTPUT_UNKNOWN_COLUMN"), "{codes:?}");
+    // `[output] ROW` used to echo a data column of that name: the warning says what replaced
+    // it and how to keep the data column, and only for `ROW` (`TAD` keeps the plain text).
+    let duplicate = |extra: &str| {
+        let model = parse_full_model(&base_with_extra(extra)).expect("parse ok").model;
+        let diags = check_model_data(&model, &one_dose_population());
+        let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+        assert!(!codes.contains(&"E_OUTPUT_UNKNOWN_COLUMN"), "{codes:?}");
+        let dup: Vec<String> = diags
+            .iter()
+            .filter(|d| d.code == "W_OUTPUT_DUPLICATE")
+            .map(|d| d.message.clone())
+            .collect();
+        assert_eq!(dup.len(), 1, "{codes:?}");
+        dup.into_iter().next().unwrap()
+    };
+    let row = duplicate("[output]\n  row");
+    for part in [
+        "column `row` is reserved for the record's data-file row",
+        "a data column named `row` is not echoed",
+        "rename it in `[data]` (e.g. `SRCROW = row`)",
+        "the declaration is ignored",
+    ] {
+        assert!(row.contains(part), "missing {part:?} in {row}");
+    }
+    assert!(!row.contains("already written to sdtab automatically"), "{row}");
+    let tad = duplicate("[output]\n  TAD");
+    assert!(tad.contains("already written to sdtab automatically"), "{tad}");
+    assert!(!tad.contains("data-file row"), "{tad}");
 }

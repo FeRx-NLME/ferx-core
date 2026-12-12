@@ -30,7 +30,7 @@ The following columns are always written to sdtab regardless of `[output]`:
 
 `ID`, `ROW`, `TIME`, `DV`, `CENS`, `OCC`, `CMT`, `PRED`, `IPRED`, `CWRES`, `IWRES`, `EBE_OFV`, `N_OBS`, `TAFD`, `TAD`
 
-`ROW` is the record's data-file row ([sdtab columns](../output.qmd#columns-sdtab)). A data column named `ROW` cannot be echoed under that name. Rename it in `[data]` to list it.
+`ROW` is the record's data-file row ([sdtab columns](../output.qmd#columns-sdtab)). A data column named `ROW` cannot be echoed under that name; before #3591 `[output] ROW` echoed it. Rename it in `[data]` (`SRCROW = ROW`) and list `SRCROW`. An `[output] ROW` is ignored with a `W_OUTPUT_DUPLICATE` that says so.
 
 Listing any of these in `[output]` is harmless but will emit `W_OUTPUT_DUPLICATE`.
 
