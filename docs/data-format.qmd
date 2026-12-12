@@ -321,15 +321,19 @@ tie, keeping their written `TIME` for `[individual_parameters]`; ahead, not
 after, so a lagged dose still arrives exactly at its written `TIME` plus its
 lagtime, and a record written at that instant sees it. Measured against NONMEM
 7.6.0 (`nonmem_anchor/interleaved_tie.ctl`, `nonmem_anchor/lagged_tie.ctl`,
-`nonmem_anchor/tte_dose_tie.ctl`). Before
+`nonmem_anchor/tte_dose_tie.ctl`). The observations listed before the second
+dose and those after it see different doses, so a `block_sigma` model without an
+`L2` column does not pair them as one `(time, occasion)` group; give them one
+`L2` id to correlate them. Before
 [#2568](https://github.com/FeRx-NLME/ferx-core/issues/2568) such a record saw
 both doses, and a non-Gaussian record listed before a co-timed dose saw it.
 A tie whose records would have to move past another event of the subject (one
 written within 1e-10 of the tie, on either side) is refused with
 `E_TIE_TOO_CLOSE`; round the two
 `TIME`s apart or onto one value. At a tie that also holds a compartment on/off
-row, a non-Gaussian record is placed like an observation, but an observation
-between two doses there still sees both.
+row, a non-Gaussian record is placed like an observation, and a record listed
+between two doses there is refused with `E_CMT_TOGGLE_TIE`; give the on/off row
+its own `TIME`.
 
 ### NONMEM comparison
 

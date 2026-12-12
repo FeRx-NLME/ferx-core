@@ -1202,6 +1202,16 @@ fn test_a_dose_after_a_cotimed_observation_runs_the_tie_before_it_earlier() {
     assert_eq!(s.obs_times, vec![down.next_down(), down]);
     assert_eq!(s.pk_only_times, vec![down]);
     assert_eq!(s.param_time_at(down.next_down()), 12.0);
+    // The two groups are not one instant, so the implicit `(time, occasion)` residual
+    // pairing keeps them apart; the trough below pairs with the first group, one ULP
+    // above it (#3545 review, finding 3; `data-format.qmd`).
+    assert!(s.same_instant(0, 1));
+    let s3 = tie_subject(
+        "1,0,.,1,1,100,1\n1,12,3,0,0,.,1\n1,12,.,1,1,100,1\n1,12,5,0,0,.,1\n\
+         1,12,.,1,1,50,1\n1,12,7,0,0,.,1\n",
+    );
+    assert_eq!(s3.obs_times, vec![down.next_down(), down, 12.0]);
+    assert!(s3.same_instant(0, 1) && !s3.same_instant(1, 2) && !s3.same_instant(0, 2));
     // A reset listed first at the tie moves with the part before the second dose, so the
     // first dose does not run before it.
     let s = tie_subject(
@@ -5711,16 +5721,26 @@ fn a_tie_whose_moved_part_would_pass_another_event_is_refused() {
     assert!(read_nonmem_csv(f.path(), None, None).is_ok());
 }
 
-/// A tie the on/off pass orders is left to it by the #2568 pass, which would otherwise
-/// move a dose away from the time the on/off pass placed the off row against.
+/// An observation between two doses at a tie that also holds an on/off row is refused:
+/// the on/off pass cannot place it between the doses, and the #2568 pass would move a
+/// dose away from the off row's place, so it would read both doses (#3545 review,
+/// finding 2). Listed after both doses, nothing needs a group and the tie is read.
 #[test]
-fn an_interleaved_tie_with_an_off_row_is_left_to_the_toggle_pass() {
-    let s = toggled(
-        "1,0,.,1,100,1,1\n1,4,.,1,20,2,1\n1,4,5,0,.,1,0\n1,4,.,1,20,2,1\n1,4,.,2,.,-2,1\n\
-         1,6,10,0,.,1,0\n",
-    );
-    assert_eq!(s.doses[2].time, 4.0);
-    assert_eq!(s.with_cmt_cutoffs().doses[2].off_at, s.pk_only_times[0]);
+fn an_interleaved_tie_with_an_off_row_is_refused() {
+    let tie = |mid: &str, last: &str| {
+        format!(
+            "{TOGGLE_HEAD}1,0,.,1,100,1,1\n1,4,.,1,20,2,1\n{mid}1,4,.,1,20,2,1\n{last}\
+             1,4,.,2,.,-2,1\n1,6,10,0,.,1,0\n"
+        )
+    };
+    let f = write_csv(&tie("1,4,5,0,.,1,0\n", ""));
+    let err = read_nonmem_csv(f.path(), None, None).unwrap_err();
+    assert!(err.starts_with("E_CMT_TOGGLE_TIE"), "{err}");
+    assert!(err.contains("at `TIME` 4 a dose is listed after"), "{err}");
+    assert!(err.contains("Give the on/off row its own `TIME`"), "{err}");
+    let f = write_csv(&tie("", "1,4,5,0,.,1,0\n"));
+    let s = read_nonmem_csv(f.path(), None, None).unwrap().subjects.remove(0);
+    assert_eq!(dose_times(&s), [0.0, 4.0, 4.0]);
 }
 
 #[test]

@@ -1814,24 +1814,24 @@ fn order_cmt_toggle_ties(
 /// pk-only row (#1810) and a reset moved with a trough (#2728); a non-Gaussian record
 /// is placed there here. A reset or pk-only row left at the tie moves to the lowest
 /// group, where the engines' kind order already placed it. So a dose moves only for a
-/// record between two doses. Ties carrying a compartment on/off row are skipped
-/// (`order_cmt_toggle_ties` owns them).
+/// record between two doses. Ties carrying a compartment on/off row are left to
+/// `order_cmt_toggle_ties`, and refused when they need a move.
 ///
 /// Returns `(tie time, new engine time)` per moved engine time, for the `$PK` rows of
 /// `Subject::reset_period_times`; the tie time itself is among them, so later events
 /// keep their offset. `doses` stays ascending: within one time it is in file order (an
 /// implied dose at its parent's row).
 ///
-/// `Err` holds the time of a tie whose groups would reach another event of the
-/// subject (observation, non-Gaussian record, pk-only row, reset, dose or known
-/// infusion end) within the groups' span on either side: the move would reorder two
-/// events written at different times.
+/// `Err` holds a tie whose groups would reach another event of the subject
+/// (observation, non-Gaussian record, pk-only row, reset, dose or known infusion end)
+/// within the groups' span on either side, so the move would reorder two events
+/// written at different times; or a toggle tie that would need a group.
 fn order_dose_after_record_ties(
     doses: &mut [DoseEvent], dose_rec: &[usize], skip: &[f64],
     (pk_only_times, reset_times): (&mut [f64], &mut [f64]),
     (obs_times, obs_rec): (&mut [f64], &[usize]),
     (records, record_rec): (&mut [crate::types::ObsRecord], &[usize]),
-) -> Result<Vec<(f64, f64)>, f64> {
+) -> Result<Vec<(f64, f64)>, TieRefusal> {
     #[derive(Clone, Copy)]
     enum Item {
         Dose(usize),
@@ -1849,9 +1849,7 @@ fn order_dose_after_record_ties(
     events.sort_by(f64::total_cmp);
     let mut moved = Vec::new();
     for t in ties {
-        if skip.contains(&t) {
-            continue;
-        }
+        let toggle = skip.contains(&t);
         // (row, item) in file order. An implied dose carries its parent's row, which
         // precedes every record at its time.
         let mut tie: Vec<(usize, Item)> = (0..doses.len())
@@ -1886,7 +1884,12 @@ fn order_dose_after_record_ties(
             read_here |= !matches!(item, Item::Dose(_));
             group.push(g);
         }
-        if g == 0 {
+        // The on/off pass orders a toggle tie, but cannot place a record between two
+        // doses there, and this pass would move a dose away from the off row's place.
+        if toggle && g > 0 {
+            return Err(TieRefusal::Toggle(t));
+        }
+        if toggle || g == 0 {
             continue;
         }
         // levels[g] = t, each earlier group the gap (at least one ULP) below the next.
@@ -1901,7 +1904,7 @@ fn order_dose_after_record_ties(
         let prev = events.iter().copied().rfind(|&u| u < t.next_down());
         let next = events.iter().copied().find(|&u| u > t);
         if prev.is_some_and(|u| u >= below) || next.is_some_and(|u| u <= t + span) {
-            return Err(t);
+            return Err(TieRefusal::TooClose(t));
         }
         // What sits one ULP below the tie goes below its lowest group, and a reset or
         // pk-only row at the tie to that group. First, as a group may land one ULP
@@ -1932,6 +1935,14 @@ fn order_dose_after_record_ties(
     }
     debug_assert!(doses.windows(2).all(|w| w[0].time <= w[1].time), "doses out of order");
     Ok(moved)
+}
+
+/// Why `order_dose_after_record_ties` refuses a tie, with the tie's engine time.
+enum TieRefusal {
+    /// Another event lies within the span the tie's groups move.
+    TooClose(f64),
+    /// The tie needs a group and holds a compartment on/off row.
+    Toggle(f64),
 }
 
 /// The engine time of a non-Gaussian record.
@@ -3783,14 +3794,24 @@ fn parse_subject(
         (&mut obs_times, &obs_rec),
         (&mut obs_records, &record_seq),
     )
-    .map_err(|t| {
-        let t = written(t);
-        format!(
-            "E_TIE_TOO_CLOSE: subject {id}: at `TIME` {t} a dose is listed after a co-timed \
-             record that must not see it, so ferx runs the records before that dose \
-             {RESET_TIE_GAP} earlier, and another event of the subject was written within \
-             that distance of {t}. Round the two `TIME`s apart or onto one value."
-        )
+    .map_err(|r| match r {
+        TieRefusal::TooClose(t) => {
+            let t = written(t);
+            format!(
+                "E_TIE_TOO_CLOSE: subject {id}: at `TIME` {t} a dose is listed after a \
+                 co-timed record that must not see it, so ferx runs the records before that \
+                 dose {RESET_TIE_GAP} earlier, and another event of the subject was written \
+                 within that distance of {t}. Round the two `TIME`s apart or onto one value."
+            )
+        }
+        TieRefusal::Toggle(t) => {
+            let t = written(t);
+            format!(
+                "E_CMT_TOGGLE_TIE: subject {id}: at `TIME` {t} a dose is listed after a \
+                 co-timed record that must not see it, and a compartment on/off row shares \
+                 that `TIME`; ferx cannot order both. Give the on/off row its own `TIME`."
+            )
+        }
     })?;
     for (t, level) in moved {
         reset_period_times.push((level, written(t)));
