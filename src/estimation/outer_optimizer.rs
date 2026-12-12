@@ -3896,7 +3896,8 @@ pub(crate) fn final_ebe_check(
         );
         // The incumbent is reported. A subject whose cold EBE it beat materially is in another
         // mode, which the cold solve's stall says nothing about; one at the cold EBE's mode
-        // (within `BASIN_SHIFT_ABS_TOL`) keeps its name, as in `retain_cold_reported`. The
+        // (within `BASIN_SHIFT_ABS_TOL`) keeps its name, as in `retain_cold_reported`, unless
+        // `keep_held_in_solve` already gave it back the incumbent's EBE (#3588). The
         // incumbent's own stalls are not tracked (#3560).
         kink_stall_ids.retain(|id| !ids.contains(id));
         (incumbent, ids)
