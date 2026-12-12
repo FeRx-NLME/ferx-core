@@ -105,6 +105,19 @@ record (`P(Y = 0)`, `P(Y = 1)`) rather than a scalar. The plain `predict()` is t
 Gaussian predictor and returns no rows for a binary endpoint — the same split as
 `predict_survival()` for time-to-event.
 
+**From R (ferx-r).** `predict_categorical()` has no R binding yet (FeRx-NLME/ferx-r#274,
+planned for 0.6.0), so R has no call that returns a record's probabilities without
+simulating, and `ferx_vpc()` takes no binary or count endpoint. Simulate instead.
+`ferx_simulate()` returns each binary record's 0/1 draw in `DV_SIM` and the probability it
+was drawn around in `IPRED`. With `etas = fit` every fitted subject is simulated at its
+EBEs, so `IPRED` is `P(Y = 1)` at the EBEs, on any records or times in `data`; an `etas`
+frame of zeros (on an IOV model, with a `kappas` frame of zeros too) gives it at `η = 0`.
+With drawn η, the mean over replicates of either column is `P(Y = 1)` averaged over the
+random effects: once the model has an η this is neither the `PRED` (`η = 0`) nor the
+`IPRED` (EBE) of `fit$sdtab` (below). For a VPC band, take the proportion of 1s at each
+time (or bin) in each replicate, then its quantiles across replicates; `vpc::vpc_cat()`
+builds this from `ferx_simulate()`'s output.
+
 ## Diagnostics (sdtab)
 
 A binary endpoint contributes one `{model}-sdtab.csv` row per observation record, after
