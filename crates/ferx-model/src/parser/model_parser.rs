@@ -32844,7 +32844,7 @@ pub fn build_rhs_hoist(
 #[derive(Debug, Clone, Copy)]
 pub struct RhsBindingPlan {
     /// Re-zero `vars[..n_vars]` and `du` before binding (P1c). `false` only under
-    /// [`rhs_defines_before_reads`].
+    /// [`rhs_defines_before_reads`]; a recording type re-zeroes `vars` anyway (#3524).
     pub zero: bool,
     /// Seed the `T`/`TIME`, `TAFD`, `TAD` and `MACHEPS` slots (B3). Each is a
     /// dedicated slot, so leaving one unwritten is observable only through a read
@@ -33761,12 +33761,15 @@ impl OdeRhsProgram {
         let hoist = self.hoist.as_ref().filter(|_| !T::SECOND_ORDER);
         let b = self.binding;
         let zero = T::from_f64(0.0);
+        // Not lean for a recording type: an `if` snapshots every slot, and a slot its arms
+        // assign would still hold a node of the previous body, which fails the plan (#3524).
+        let zero_own = b.zero || T::RECORDS_BRANCHES;
         let warm = match hoist {
-            Some(h) => h.reset(vars, self.n_vars_total, b.zero),
+            Some(h) => h.reset(vars, self.n_vars_total, zero_own),
             None => {
                 // Same shape rule as the f64 closure: a lean binding skips only
                 // the fill of an already right-shaped buffer.
-                if b.zero || vars.len() != self.n_vars_total {
+                if zero_own || vars.len() != self.n_vars_total {
                     vars.clear();
                     vars.resize(self.n_vars_total, zero);
                 }

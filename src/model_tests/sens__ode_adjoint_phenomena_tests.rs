@@ -957,6 +957,24 @@ fn time_in_individual_parameters_matches_reconverged_fd() {
     assert!(grad < 3e-6, "TIME gradient: {grad:.2e}");
 }
 
+/// #3524: an `if … else` on the clock whose arms alone assign `R`. The recording's snapshot
+/// of `R` held the previous body's node, so every subject's plan failed and went to FD.
+#[test]
+fn an_if_else_on_the_clock_assigning_only_in_its_arms_is_served() {
+    let src = "[parameters]\n  theta TVK(0.2, 0.001, 5)\n  theta TVV(10, 0.1, 100)\n  \
+        omega ETA_K ~ 0.09\n  omega ETA_V ~ 0.09\n  sigma PROP ~ 0.1\n[individual_parameters]\n  \
+        K = TVK * exp(ETA_K)\n  V = TVV * exp(ETA_V)\n  TON = 3\n[structural_model]\n  \
+        ode(states=[central])\n[odes]\n  if (T > TON) { R = -K * central } else { R = 0 }\n  \
+        d/dt(central) = R\n[scaling]\n  y[CMT=1] = central / V\n[error_model]\n  \
+        DV ~ proportional(PROP)\n";
+    let m = tight(parse_model_string(src).unwrap());
+    let dose = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let s = subject(&m, dose, &[1.0, 2.0, 4.0, 6.0, 12.0, 24.0], &[0.1, -0.05]);
+    let (jac, grad) = measure(&m, &s, &[0, 1], "if/else");
+    // Measured 8.2e-9 and 4.1e-8 (Linux), the same as with `R = 0` assigned before the `if`.
+    assert!(jac < 1e-6 && grad < 1e-6, "∂f/∂η {jac:.2e}, gradient {grad:.2e}");
+}
+
 // ---- CMT=0 doses ---------------------------------------------------------------------
 
 const ONE_CPT_ORAL_ODE: &str = crate::test_models::ODE_6;
