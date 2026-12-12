@@ -675,7 +675,9 @@ A ferx from before #3591 reads those two entries by position, so it cannot load 
 whose discrete or time-to-event records carry a row. A bundle without the column loads
 with every row empty.
 `save_fit_from_bundle` keeps the column. A `ROW` cell that is not a row number (an
-unsigned integer, or empty) is corrupt in every entry. A restored sdtab takes its Gaussian
+unsigned integer, or empty) is corrupt: loading refuses it in the discrete and time-to-event
+entries, and `save_fit_from_bundle` refuses it in `predictions.csv`, a column `load_fit`
+does not read. A restored sdtab takes its Gaussian
 rows from the population re-read from the bundled `data.csv` (the same bytes, read with the
 fit's `[data_selection]`), and its binary, count and time-to-event rows from the bundle's
 cells. The two agree. Pass a different population to `sdtab` and every column is off, not

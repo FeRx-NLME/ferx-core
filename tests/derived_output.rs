@@ -2241,6 +2241,7 @@ fn row_is_a_reserved_sdtab_column() {
     let row = duplicate("[output]\n  row");
     for part in [
         "column `row` is reserved for the record's data-file row",
+        "which sdtab writes when the data come from a file",
         "a data column named `row` is not echoed",
         "rename it in `[data]` (e.g. `SRCROW = row`)",
         "the declaration is ignored",

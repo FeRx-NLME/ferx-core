@@ -336,7 +336,7 @@ ID,TIME,DV,EVID,AMT,CMT,MDV
     /// A TTE record behind a binary record of the same subject takes its own row: the sdtab
     /// looks the row up by the record's index among all of the subject's records, not by its
     /// position among the TTE ones. Mutation: index by TTE position (the event on row 3
-    /// reads row 2, the binary record before it).
+    /// reads row 1 and the one on row 5 reads row 4, each subject's first binary record).
     #[test]
     fn a_tte_record_behind_a_binary_record_takes_its_own_row() {
         let model = format!(
