@@ -1038,6 +1038,9 @@ const DISCRETE_HEADER: [&str; 7] = ["ID", "CMT", "TIME", "DV", "PRED", "IPRED", 
 /// The optional column of a discrete row's engine time (#3586). A bundle written before it
 /// reads with a `NaN` engine time.
 const MODEL_TIME_COLUMN: &str = "MODEL_TIME";
+/// The optional column of a row's lag-aware TAD (#3586), in `predictions.csv` and
+/// `predictions_discrete.csv`: written only when `compute_extra_output_columns` computed it.
+const TAD_COLUMN: &str = "TAD";
 const N_OBS_DISCRETE: &str = "n_obs_discrete";
 
 /// The time-to-event-rows entry and the `ebes.csv` column that sizes each subject's block
@@ -2275,6 +2278,9 @@ fn write_predictions_csv<W: Write>(
     let any_occ = rows.any_occ();
     // NPDE/NPD are only present when the fit ran with npde_nsim > 0.
     let any_npde = r.subjects.iter().any(|s| !s.npde.is_empty() || !s.npd.is_empty());
+    // The lag-aware TAD, only when `compute_extra_output_columns` computed it (#3586):
+    // without it a reload reads the lag-free fallback.
+    let any_tad = r.subjects.iter().any(|s| !s.per_obs_tad.is_empty());
 
     let mut header = String::from("ID,TIME,DV,PRED,IPRED,CWRES,IWRES");
     if any_npde {
@@ -2286,6 +2292,10 @@ fn write_predictions_csv<W: Write>(
     }
     if any_occ {
         header.push_str(",OCC");
+    }
+    if any_tad {
+        header.push(',');
+        header.push_str(TAD_COLUMN);
     }
     let any_row = rows.any_row();
     if any_row {
@@ -2333,6 +2343,10 @@ fn write_predictions_csv<W: Write>(
                     row.push_str(&occ.to_string());
                 }
             }
+            if any_tad {
+                row.push(',');
+                row.push_str(&fmt_f64(sr.per_obs_tad.get(j).copied().unwrap_or(f64::NAN)));
+            }
             if any_row {
                 row.push(',');
                 row.push_str(&row_text(rows.row(si, j)));
@@ -2348,14 +2362,19 @@ fn write_predictions_csv<W: Write>(
 fn write_predictions_discrete_csv<W: Write>(w: &mut W, r: &FitResult) -> Result<(), FitrxError> {
     // `ROW` (#3591) only when some row has one, so a fit without writes what it always did.
     let with_row = r.subjects.iter().any(|s| s.discrete_rows.iter().any(|d| d.row.is_some()));
+    let any_tad = r.subjects.iter().any(|s| !s.per_discrete_tad.is_empty());
     let mut header = format!("{},{MODEL_TIME_COLUMN}", DISCRETE_HEADER.join(","));
+    if any_tad {
+        header.push(',');
+        header.push_str(TAD_COLUMN);
+    }
     if with_row {
         header.push(',');
         header.push_str(ROW_COLUMN);
     }
     writeln!(w, "{header}")?;
     for s in &r.subjects {
-        for d in &s.discrete_rows {
+        for (k, d) in s.discrete_rows.iter().enumerate() {
             let mut line = format!(
                 "{},{},{},{},{},{},{},{}",
                 csv_escape(&s.id),
@@ -2367,6 +2386,10 @@ fn write_predictions_discrete_csv<W: Write>(w: &mut W, r: &FitResult) -> Result<
                 fmt_f64(d.iwres),
                 fmt_f64(d.model_time)
             );
+            if any_tad {
+                line.push(',');
+                line.push_str(&fmt_f64(s.per_discrete_tad.get(k).copied().unwrap_or(f64::NAN)));
+            }
             if with_row {
                 line.push(',');
                 line.push_str(&row_text(d.row));
@@ -3013,6 +3036,8 @@ fn parse_subjects(
     let epred_i = col.get("EPRED").copied();
     let pwres_i = col.get("PWRES").copied();
     let cens_i = col.get("CENS").copied();
+    // The lag-aware TAD (#3586); absent when it was not computed, or before #3586.
+    let tad_i = col.get(TAD_COLUMN).copied();
     // Validated per row against the subject we're filling: the ID order check alone
     // can't catch two same-ID blocks written in the wrong order.
     let n_obs_i = require("N_OBS")?;
@@ -3104,6 +3129,9 @@ fn parse_subjects(
         if let Some(j) = pwres_i {
             subjects[idx].pwres.push(fields.get(j).map(|s| parse_opt(s)).unwrap_or(f64::NAN));
         }
+        if let Some(j) = tad_i {
+            subjects[idx].per_obs_tad.push(parse_opt(&fields[j]));
+        }
         let c = match cens_i {
             Some(j) => fields.get(j).and_then(|v| v.parse::<i8>().ok()).unwrap_or(0),
             None => 0,
@@ -3164,6 +3192,7 @@ fn attach_discrete_rows(
     let columns = EntryColumns::read(header, &DISCRETE_HEADER).map_err(corrupt)?;
     let row_i = columns.position(ROW_COLUMN);
     let model_time_i = columns.position(MODEL_TIME_COLUMN);
+    let tad_i = columns.position(TAD_COLUMN);
     let n_fields = columns.names.len();
     let mut rows = lines.filter(|line| !line.trim().is_empty()).enumerate();
     for (s, n) in subjects.iter_mut().zip(counts) {
@@ -3206,6 +3235,9 @@ fn attach_discrete_rows(
                 row: row_i.map(|j| bundle_row(&fields[j], i, &corrupt)).transpose()?.flatten(),
                 model_time: model_time_i.map_or(Ok(f64::NAN), |j| num(&fields[j]))?,
             });
+            if let Some(j) = tad_i {
+                s.per_discrete_tad.push(num(&fields[j])?);
+            }
         }
     }
     match rows.next() {
@@ -8420,6 +8452,39 @@ mod tests {
         }
         let nan = f64::NAN.to_bits();
         assert_eq!(cells(&old_fit), vec![(nan, nan); 2]);
+    }
+
+    /// #3586: the lag-aware `TAD` of both row kinds survives the bundle, bit for bit,
+    /// so a reloaded lag model's sdtab keeps the lag instead of reading the lag-free
+    /// fallback. A fit that never computed it writes no `TAD` column and reloads with both
+    /// vectors empty, so its sdtab still takes the fallback.
+    ///
+    /// Dies on: either `TAD` column not written or not read (a reloaded vector is empty);
+    /// a column written although nothing was computed (the vectors reload as `NaN`s and
+    /// blank the fallback); `per_discrete_tad` read from another field.
+    #[test]
+    fn lagged_tad_round_trips_only_when_computed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = minimal_fit_result();
+        r.subjects[0].discrete_rows = vec![discrete_row(3, 1.5, 0.25)];
+        r.subjects[1].discrete_rows = vec![discrete_row(3, 2.5, 0.25), discrete_row(4, 3.5, 0.25)];
+        let plain = load_fit(&saved(&dir, &r)).unwrap().fit;
+        for s in &plain.subjects {
+            assert!(s.per_obs_tad.is_empty() && s.per_discrete_tad.is_empty());
+        }
+        assert!(!entry_text(&saved(&dir, &r), "predictions.csv").unwrap().contains("TAD"));
+
+        // Values unlike any lag-free TAD, NaN before the first dose included.
+        r.subjects[0].per_obs_tad = vec![f64::NAN, 0.1 + 0.2, 2.5];
+        r.subjects[0].per_discrete_tad = vec![7.25];
+        r.subjects[1].per_obs_tad = vec![1e-7, 26f64.next_down() - 15.5];
+        r.subjects[1].per_discrete_tad = vec![f64::NAN, 3.5];
+        let back = load_fit(&saved(&dir, &r)).unwrap().fit;
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (l, b) in r.subjects.iter().zip(&back.subjects) {
+            assert_eq!(bits(&b.per_obs_tad), bits(&l.per_obs_tad));
+            assert_eq!(bits(&b.per_discrete_tad), bits(&l.per_discrete_tad));
+        }
     }
 
     /// #2695 review: the rows outlive a second save, in every build: storing them does not
