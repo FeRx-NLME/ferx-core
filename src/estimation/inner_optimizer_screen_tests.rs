@@ -995,6 +995,26 @@ fn the_trust_region_reports_the_incumbents_term_on_a_small_kink_gap() {
     assert!(w.len() == 1 && w[0].contains("Sobol screen"), "only S1's screen flag: {w:?}");
 }
 
+/// #3588, the mirror of the two tests above: the incumbent's S1 `H` scaled *up*, so the cold
+/// solve scores 0.0586 / 1.0772 / 8.2658 lower on the same mode, the other side of the kink.
+/// Before the rule was two-sided, each demoted `converged` with the #1565 basin-shift warning
+/// ("1 subject's EBEs stayed in a higher individual mode") under both `adopt` arms, and the
+/// trust region reported the lower term. Now: converged, no basin shift, the incumbent reported.
+///
+/// Mutation: the one-sided gate back reddens every scale on `converged`.
+#[test]
+fn final_ebe_check_reads_a_lower_cold_term_on_the_incumbents_mode_as_the_incumbent() {
+    for scale in [1.01, 1.2, 4.0] {
+        for adopt in [false, true] {
+            let (reported, incumbent, cold, w, converged) = final_check_on_a_kink(scale, adopt);
+            assert!(incumbent - cold > 0.05, "premise ×{scale}: {incumbent} vs {cold}");
+            assert!(converged, "×{scale} adopt {adopt}: {w:?}");
+            assert!(!w.iter().any(|w| w.contains("*lower*")), "×{scale} adopt {adopt}: {w:?}");
+            assert_eq!(reported, incumbent, "×{scale} adopt {adopt}");
+        }
+    }
+}
+
 /// #3588: a subject given back its held EBE and one the cold solve still loses, in one check.
 /// S1 is T1's kink stand-in (`H` ×0.25 at the cold η̂); S2's incumbent is off its mode
 /// (η̂ +0.01, past the 1e-3 bound) with `H` ×0.25, so it wins S2 on `log|H|` and is not given

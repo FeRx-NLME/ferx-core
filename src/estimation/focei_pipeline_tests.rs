@@ -552,11 +552,49 @@ fn a_cold_solve_worse_only_in_its_linearisation_gives_the_held_modes_back() {
     }
 }
 
+/// #3588: the mirror of the test above. A cold solve that scores a subject *better* only through
+/// the FOCE linearisation, at the held EBE itself (its `H` ×0.25), gives the held triple back
+/// too, and the population objective rises by exactly that subject's gap: a lower term on the
+/// same mode is the other side of a kink, not a lower mode. The other subjects stay cold.
+///
+/// Mutation: the one-sided gate (`gap > PLATEAU_OFV_THRESHOLD`) back reddens it on `kept`.
+#[test]
+fn a_cold_solve_better_only_in_its_linearisation_gives_the_held_modes_back_too() {
+    for iov in [false, true] {
+        let (model, pop) = cancel_fixture(iov);
+        let params = &model.default_params;
+        let options = FitOptions::default();
+        let mu_k = compute_mu_k(&model, &params.theta, true);
+        let held = final_inner_solve(&model, &pop, params, &mu_k, None, &options);
+        let score = |s: &FinalInnerSolve| {
+            2.0 * pop_nll_opts(&model, &pop, params, &s.etas, &s.h_mats, &s.kappas, &options)
+        };
+        let mut cold = held.clone();
+        cold.h_mats[0] *= 0.25;
+        let before = score(&cold);
+        assert!(score(&held) - before > 1.0, "iov {iov} premise: the cold solve scores lower");
+        let (kept, delta) = keep_held_modes_cold_found(
+            &model,
+            &pop,
+            params,
+            (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
+            (&held.etas, &held.h_mats, &held.kappas),
+            &options,
+        );
+        assert_eq!(kept, [0], "iov {iov}");
+        let realised = score(&cold) - before;
+        assert!(delta > 0.0 && (delta - realised).abs() < 1e-9, "{delta} vs {realised}");
+        assert_eq!(cold.h_mats[0], held.h_mats[0], "iov {iov}");
+        assert_eq!(score(&cold), score(&held), "iov {iov}: the held objective, exactly");
+    }
+}
+
 /// #3578 review r1 (finding 5): a cold EBE that is a *second* mode stays cold, however its term
 /// compares. `CL = TVCL·exp(ETA_CL²)` is even in `ETA_CL`, and with `TVCL` at half the data's
 /// clearance the individual objective has two modes, ±a, with a barrier at 0. The held EBE is
 /// +a, the cold one its mirror −a: the same individual objective at both ends, so only the
-/// barrier tells them apart. The cold `H` ×4 makes the cold term lose, as in the test above.
+/// barrier tells them apart. The cold `H` ×4 makes the cold term lose, as in the test above, and
+/// ×0.25 makes it win (#3588): either way it stays cold.
 #[test]
 fn a_cold_solve_on_a_second_mode_stays_cold() {
     let model = parse_model_string(
@@ -581,19 +619,21 @@ fn a_cold_solve_on_a_second_mode_stays_cold() {
     let barrier = obj(0.0) - obj(a);
     assert!(barrier > 100.0 * PLATEAU_OFV_THRESHOLD, "barrier {barrier}");
 
-    let mut cold = held.clone();
-    cold.etas[0][0] = -a;
-    cold.h_mats[0] *= 4.0;
-    let (kept, delta) = keep_held_modes_cold_found(
-        &model,
-        &pop,
-        params,
-        (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
-        (&held.etas, &held.h_mats, &held.kappas),
-        &options,
-    );
-    assert_eq!((kept.len(), delta), (0, 0.0));
-    assert_eq!(cold.etas[0][0], -a, "the second mode stays cold");
+    for scale in [4.0, 0.25] {
+        let mut cold = held.clone();
+        cold.etas[0][0] = -a;
+        cold.h_mats[0] *= scale;
+        let (kept, delta) = keep_held_modes_cold_found(
+            &model,
+            &pop,
+            params,
+            (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
+            (&held.etas, &held.h_mats, &held.kappas),
+            &options,
+        );
+        assert_eq!((kept.len(), delta), (0, 0.0), "H x{scale}");
+        assert_eq!(cold.etas[0][0], -a, "H x{scale}: the second mode stays cold");
+    }
 }
 
 /// #3578 follow-up: the verified stop's gates and flags. Its cold solve gets the held modes back

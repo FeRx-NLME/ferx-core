@@ -3535,16 +3535,21 @@ fn cold_modes_solve(
 }
 
 /// Puts back the held modes of each subject the cold solve `cold` found **on** them but scored
-/// worse (#3578), and returns which, with what the population objective drops by. A subject's cold
-/// term is compared with its held one, as [`subjects_cold_lost`] does. Where it is worse by more
-/// than [`PLATEAU_OFV_THRESHOLD`] while the two EBEs score within the same threshold of each other
+/// differently (#3578 worse, #3588 either way), and returns which, with what the population
+/// objective changes by. A subject's cold term is compared with its held one, as
+/// [`subjects_cold_lost`] does. Where it differs by more than [`PLATEAU_OFV_THRESHOLD`], either
+/// way, while the two EBEs score within the same threshold of each other
 /// in the individual objective the inner search minimises, on either side, and are one mode of it
 /// ([`one_basin`]), the gap is all in the FOCE linearisation and the held triple is kept. Both
 /// sides are bounded: a held EBE the cold one beats in the individual objective is not at its mode,
 /// and its lower term is not the FOCE term at a mode (review r1 of #3582, finding 2). An EBE on a
 /// kink of a clipped prediction takes its Jacobian, and so its FOCE term, from whichever side of
-/// the kink its last digits fall: the term jumps while the mode does not move. Two cases still read
-/// worse, as the consistency check (#1277) and the readout's re-solve (#833) need: a second mode, a
+/// the kink its last digits fall: the term jumps while the mode does not move. Neither side's term
+/// is the FOCE term at the mode, which the linearisation does not define there, so the held one is
+/// kept in both directions (#3588): it is the term the optimizer's parameters minimise, so the
+/// reported objective is the one the estimates minimise, and a cold search's last digits move
+/// neither the OFV nor the verdict. A lower cold term on the same mode is no lower mode: it does
+/// not demote the fit as a basin shift (#1565). Two cases still read worse, as the consistency check (#1277) and the readout's re-solve (#833) need: a second mode, a
 /// barrier away, and a cold descent that stopped short of the held mode, higher in the individual
 /// objective too (one BFGS step from η = 0 under `inner_maxiter = 1`).
 ///
@@ -3595,7 +3600,7 @@ fn keep_held_modes_cold_found(
             2.0 * individual_objective(model, subject, params, &eta, &kappa)
         };
         // `>` and `<=` on differences: a `NaN` side keeps the cold solve.
-        if !(gap > PLATEAU_OFV_THRESHOLD) {
+        if !(gap.abs() > PLATEAU_OFV_THRESHOLD) {
             continue;
         }
         let (held_end, cold_end) = (on_segment(0.0), on_segment(1.0));
@@ -3684,8 +3689,8 @@ type ColdTriple<'a> = (&'a mut [DVector<f64>], &'a mut [DMatrix<f64>], &'a mut [
 
 /// The collapse and rail probes' re-score of a stop (`floor_escape::complete_short_stop`), an
 /// evaluation-only run at the stop's own parameters, with each subject it found on the stop's
-/// reported mode but scored worse given that mode back ([`keep_held_modes_cold_found`], #3578),
-/// and its objective lowered by exactly what those subjects' terms drop. The re-score is cold,
+/// reported mode but scored differently given that mode back ([`keep_held_modes_cold_found`],
+/// #3578, either way since #3588), and its objective moved by exactly those subjects' term gaps. The re-score is cold,
 /// so on a kink it can land on the high side of a subject's FOCE term that the stop's own
 /// EBE sits on the low side of, and a probe that lands low reads a slope that is not there.
 /// A cold descent the probe budget stopped short stays cold: it is higher in the individual
@@ -3715,7 +3720,7 @@ pub(crate) fn settled_stop_rescore(
     if !kept.is_empty() {
         if options.verbose {
             eprintln!(
-                "Re-score of the stop: {} subject(s) on the stop's modes, scored worse \
+                "Re-score of the stop: {} subject(s) on the stop's modes, scored differently \
                  only through the linearisation; OFV {:.6} -> {:.6}.",
                 kept.len(),
                 at.ofv,
@@ -8147,7 +8152,8 @@ fn optimize_nlopt_attempt_probed(
                 if verbose && kept > 0 {
                     eprintln!(
                         "Cold solve at the verified stop: {kept} subject(s) on the held \
-                         modes, scored worse only through its linearisation; the held modes kept."
+                         modes, scored differently only through its linearisation; the held \
+                         modes kept."
                     );
                 }
                 let cold_ofv = 2.0
