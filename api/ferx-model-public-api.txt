@@ -2604,6 +2604,7 @@ pub ferx_model::types::DiscreteObsDiagnostic::cmt: usize
 pub ferx_model::types::DiscreteObsDiagnostic::dv: f64
 pub ferx_model::types::DiscreteObsDiagnostic::ipred: f64
 pub ferx_model::types::DiscreteObsDiagnostic::iwres: f64
+pub ferx_model::types::DiscreteObsDiagnostic::model_time: f64
 pub ferx_model::types::DiscreteObsDiagnostic::pred: f64
 pub ferx_model::types::DiscreteObsDiagnostic::time: f64
 pub struct ferx_model::types::DoseAttrMap
@@ -3328,6 +3329,7 @@ pub ferx_model::types::SubjectResult::n_obs: usize
 pub ferx_model::types::SubjectResult::npd: alloc::vec::Vec<f64>
 pub ferx_model::types::SubjectResult::npde: alloc::vec::Vec<f64>
 pub ferx_model::types::SubjectResult::ofv_contribution: f64
+pub ferx_model::types::SubjectResult::per_discrete_tad: alloc::vec::Vec<f64>
 pub ferx_model::types::SubjectResult::per_obs_tad: alloc::vec::Vec<f64>
 pub ferx_model::types::SubjectResult::pmix: core::option::Option<alloc::vec::Vec<f64>>
 pub ferx_model::types::SubjectResult::pred: alloc::vec::Vec<f64>
