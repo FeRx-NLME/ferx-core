@@ -382,6 +382,9 @@ fn subject_print(s: &Subject, occasions_derived: bool) -> SubjectPrint {
         obs_rows: _,
         record_rows: _,
         endpoint_covariates,
+        // The data row behind each record is also a pk-only row, whose label
+        // `pk_only_occasions` hashes, so this adds nothing (#3586).
+        endpoint_occasions: _,
         filled_cells,
         // How a `--simulate` population was generated, not data the fit reads: the fit
         // never sees the class, so two populations differing only in it fit identically.

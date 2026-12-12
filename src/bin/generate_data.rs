@@ -96,6 +96,7 @@ fn simulate_subjects(
                 fremtype: Vec::new(),
                 obs_records: vec![],
                 endpoint_covariates: Vec::new(),
+                endpoint_occasions: Vec::new(),
                 filled_cells: Vec::new(),
                 simulated_mixnum: None,
             }
@@ -471,6 +472,7 @@ fn generate_two_cpt_oral_cov() {
             fremtype: Vec::new(),
             obs_records: vec![],
             endpoint_covariates: Vec::new(),
+            endpoint_occasions: Vec::new(),
             filled_cells: Vec::new(),
             simulated_mixnum: None,
         })
