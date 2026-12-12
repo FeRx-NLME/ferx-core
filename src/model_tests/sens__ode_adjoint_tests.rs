@@ -4008,7 +4008,7 @@ fn iov_linearization_uses_the_exact_kappa_jacobian() {
     // The IOV objective's κ columns come from the analytic stacked η-Jacobian, not finite
     // differences: pinned against an independent Richardson difference of `predict_iov`,
     // on a subject whose later occasions carry the earlier ones' drug (κ_g reaches them).
-    let model = tight(parse_model_string(ODE_IOV).unwrap());
+    let mut model = tight(parse_model_string(ODE_IOV).unwrap());
     let s = iov_subject(&model);
     let p = moved_params(&model);
     let eta = [0.07, -0.04];
@@ -4017,17 +4017,20 @@ fn iov_linearization_uses_the_exact_kappa_jacobian() {
     let exact = exact_obs_grads(&model, &s, &p.theta, &[], &stacked)
         .expect("the exact branch must serve this subject");
     let n_obs = s.obs_times.len();
-    let lin = crate::stats::likelihood::iov_linearization(
-        &model,
-        &s,
-        &p.theta,
-        &nalgebra::DVector::from_column_slice(&eta),
-        &nalgebra::DMatrix::zeros(n_obs, 2),
-        &p.omega,
-        &kappas.iter().map(|k| nalgebra::DVector::from_column_slice(k)).collect::<Vec<_>>(),
-        p.omega_iov.as_ref().unwrap(),
-    )
-    .unwrap();
+    let lin_of = |m: &CompiledModel| {
+        crate::stats::likelihood::iov_linearization(
+            m,
+            &s,
+            &p.theta,
+            &nalgebra::DVector::from_column_slice(&eta),
+            &nalgebra::DMatrix::zeros(n_obs, 2),
+            &p.omega,
+            &kappas.iter().map(|k| nalgebra::DVector::from_column_slice(k)).collect::<Vec<_>>(),
+            p.omega_iov.as_ref().unwrap(),
+        )
+        .unwrap()
+    };
+    let lin = lin_of(&model);
     let mut worst = 0.0f64;
     for g in 0..3 {
         for ki in 0..2 {
@@ -4070,6 +4073,20 @@ fn iov_linearization_uses_the_exact_kappa_jacobian() {
     }
     // …and they are right: measured worst 6.8e-12 against the Richardson difference.
     assert!(worst < 1e-9, "worst κ-column gap {worst:.2e}");
+    // Under `gradient = fd` they are the central difference, as the η columns are (#3515):
+    // not the plan's bits, and the same columns to the difference's accuracy.
+    model.gradient_method = crate::types::GradientMethod::Fd;
+    let fd = lin_of(&model);
+    let (mut gap, mut own) = (0.0f64, 0);
+    for j in 0..n_obs {
+        for c in 2..8 {
+            own += usize::from(fd.h_full[(j, c)].to_bits() != exact[j].df_deta[c].to_bits());
+            assert!(fd.h_full[(j, c)].is_finite() && lin.h_full[(j, c)].is_finite());
+            gap = gap.max((fd.h_full[(j, c)] - lin.h_full[(j, c)]).abs());
+        }
+    }
+    // Measured: 36 entries off the plan's bits, gap 6.1e-10 (Linux).
+    assert!(own > 0 && gap < 1e-6, "{own} entries off the plan's bits, gap {gap:.2e}");
 }
 
 // ---- IOV past the retired 24-axis program cap (#2031) ---------------------------------
