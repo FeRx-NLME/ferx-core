@@ -60,7 +60,11 @@ use super::{DoseEvent, InfusionDef, ObsRecord, Population, RateMode, Subject};
 ///   record that governs it, and its lag from its parent row (`DoseEvent::implied`).
 /// - `8`: #2368. An endpoint row after another record, and a row skipped for its
 ///   missing `DV`, are pk-only records (`pk_only_times`).
-pub const SCHEME: u32 = 8;
+/// - `9`: #3095. An endpoint row ahead of every other record of a subject that has a record
+///   of another kind is a pk-only record (`pk_only_times`, `pk_only_raw_times`), and an
+///   endpoint-only subject keeps none of its rows as one (with their occasions, covariates
+///   and filled cells), where under `8` its later rows were.
+pub const SCHEME: u32 = 9;
 
 /// A fingerprint of the population a fit was given: per subject, its ID, its
 /// record and dose counts, and a digest of each of its records, its doses and its

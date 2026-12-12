@@ -464,7 +464,7 @@ How the fit read its data, and a fingerprint of the population it was given
   "accept_exprs": [],
   "ignore_subjects": ["3"]
 },
-"population_fingerprint": { "scheme": 1, "covariate_names": ["WT"], "subjects": [ ... ] }
+"population_fingerprint": { "scheme": 9, "covariate_names": ["WT"], "subjects": [ ... ] }
 ```
 
 `reader_settings` holds the `[data]` renames, the `[covariates]` declarations (or
