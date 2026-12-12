@@ -2929,13 +2929,13 @@ fn cold_solve_verdict(cold_ofv: f64, reference_ofv: f64) -> ColdSolveVerdict {
 /// named. `ids` ([`subjects_cold_lost`]) are largest gap first; empty when the gap is
 /// diffuse or not split by subject (AGQ).
 fn ebe_start_dependence_warning(
-    cold_ofv: f64, reported_ofv: f64, ids: &[String],
+    cold_ofv: f64, reported_ofv: f64, ids: &[String], held_kept: usize,
 ) -> Option<String> {
     match cold_solve_verdict(cold_ofv, reported_ofv) {
         ColdSolveVerdict::Reproduces => None,
         ColdSolveVerdict::Worse(gap) => Some(format!(
             "W_EBE_START_DEPENDENT: empirical Bayes estimates at the final parameters \
-             depend on the inner loop's starting point — re-solving them cold scores \
+             depend on the inner loop's starting point — re-solving them cold{kept} scores \
              {gap:.4} OFV units worse than the EBEs the optimizer minimised against \
              ({cold_ofv:.4} vs the reported {reported_ofv:.4}){named}. The reported fit \
              keeps the lowest-scoring candidate, subject by subject. Either the individual objective has more than one \
@@ -2949,6 +2949,7 @@ fn ebe_start_dependence_warning(
             } else {
                 format!(", on {}", counted_subjects(ids))
             },
+            kept = held_kept_clause(held_kept),
         )),
         ColdSolveVerdict::NonFinite => Some(format!(
             "W_EBE_START_DEPENDENT: re-solving the empirical Bayes estimates cold at the \
@@ -2960,6 +2961,16 @@ fn ebe_start_dependence_warning(
              Check the subjects with the largest individual objectives, and refit with a \
              larger `inner_maxiter` or with `inner_restarts` before reading them."
         )),
+    }
+}
+
+/// What a cold solve's objective holds besides cold EBEs, for the warnings that print it as the
+/// cold re-solve's: nothing, or the held EBEs [`keep_held_in_solve`] gave back (#3588).
+fn held_kept_clause(held_kept: usize) -> String {
+    match held_kept {
+        0 => String::new(),
+        1 => " (after giving 1 subject back the optimizer's EBE on the same mode)".to_string(),
+        n => format!(" (after giving {n} subjects back the optimizer's EBEs on the same modes)"),
     }
 }
 
@@ -3210,7 +3221,7 @@ fn subjects_in_a_lower_cold_mode(
 /// says which objective is published and whether a restart was possible (#2097).
 fn ebe_basin_shift_warning(
     cold_ofv: f64, best_seen_ofv: f64, gap: f64, n_subjects: Option<usize>,
-    report: BasinShiftReport,
+    report: BasinShiftReport, held_kept: usize,
 ) -> String {
     let who = match n_subjects {
         Some(1) => "1 subject's EBEs".to_string(),
@@ -3230,9 +3241,10 @@ fn ebe_basin_shift_warning(
             ".",
         ),
     };
+    let kept = held_kept_clause(held_kept);
     format!(
         "W_EBE_START_DEPENDENT: re-solving the empirical Bayes estimates cold at the final \
-         parameters scores {gap:.4} OFV units *lower* than the objective the optimizer \
+         parameters{kept} scores {gap:.4} OFV units *lower* than the objective the optimizer \
          minimised there ({cold_ofv:.4} vs {best_seen_ofv:.4}): {who} stayed in a higher \
          individual mode throughout the warm-started trajectory, so the parameters \
          minimise that higher surrogate, {reported}, and {NOT_REPORTED_CONVERGED}. Refit \
@@ -3494,6 +3506,9 @@ pub(crate) struct FinalInnerSolve {
     pub(crate) kink_stall_ids: Vec<String>,
     /// Per subject, `EbeResult::iov_scan_moved` (#3386).
     pub(crate) iov_scan_moved: Vec<bool>,
+    /// How many subjects [`keep_held_in_solve`] gave back their held EBEs, which the warnings
+    /// that print this solve's objective as a cold one say (#3588).
+    pub(crate) held_kept: usize,
 }
 
 /// The final EBE re-solve at an outer path's estimates, cold when `seed` is `None` — shared
@@ -3520,16 +3535,24 @@ fn cold_modes_solve(
 }
 
 /// Puts back the held modes of each subject the cold solve `cold` found **on** them but scored
-/// worse (#3578), and returns which, with what the population objective drops by. A subject's cold
-/// term is compared with its held one, as [`subjects_cold_lost`] does. Where it is worse by more
-/// than [`PLATEAU_OFV_THRESHOLD`] while the two EBEs score within the same threshold of each other
+/// worse (#3578) or, under [`KinkSides::Both`], differently (#3588), and returns which, with what
+/// the population objective changes by. A subject's cold term is compared with its held one, as
+/// [`subjects_cold_lost`] does. Where it differs by more than [`PLATEAU_OFV_THRESHOLD`] on the
+/// sides `sides` admits, while the two EBEs score within the same threshold of each other
 /// in the individual objective the inner search minimises, on either side, and are one mode of it
 /// ([`one_basin`]), the gap is all in the FOCE linearisation and the held triple is kept. Both
 /// sides are bounded: a held EBE the cold one beats in the individual objective is not at its mode,
 /// and its lower term is not the FOCE term at a mode (review r1 of #3582, finding 2). An EBE on a
 /// kink of a clipped prediction takes its Jacobian, and so its FOCE term, from whichever side of
-/// the kink its last digits fall: the term jumps while the mode does not move. Two cases still read
-/// worse, as the consistency check (#1277) and the readout's re-solve (#833) need: a second mode, a
+/// the kink its last digits fall: the term jumps while the mode does not move. Neither side's term
+/// is the FOCE term at the mode, which the linearisation does not define there. Where the cold
+/// solve judges the held EBEs (a final check, a verified stop), the held one is kept in both
+/// directions (#3588): it is the term the optimizer's parameters minimise, so the reported
+/// objective is the one the estimates minimise, and a lower cold term on the same mode is no
+/// lower mode, so no basin shift (#1565). Where the result is a baseline that later cold runs are
+/// read against ([`settled_stop_rescore`]), only the worse side is given back: the lower reading
+/// of a kink is the one a cold probe can also land on, so a higher baseline would read a slope
+/// that is not there (review r2 of #3590). Two cases still read worse, as the consistency check (#1277) and the readout's re-solve (#833) need: a second mode, a
 /// barrier away, and a cold descent that stopped short of the held mode, higher in the individual
 /// objective too (one BFGS step from η = 0 under `inner_maxiter = 1`).
 ///
@@ -3552,7 +3575,7 @@ fn cold_modes_solve(
 fn keep_held_modes_cold_found(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
     (cold_etas, cold_h_mats, cold_kappas): ColdTriple<'_>, (etas, h_mats, kappas): EbeTriple<'_>,
-    options: &FitOptions,
+    sides: KinkSides, options: &FitOptions,
 ) -> (Vec<usize>, f64) {
     let n = population.subjects.len();
     if options.agq_nodes().is_some()
@@ -3580,7 +3603,11 @@ fn keep_held_modes_cold_found(
             2.0 * individual_objective(model, subject, params, &eta, &kappa)
         };
         // `>` and `<=` on differences: a `NaN` side keeps the cold solve.
-        if !(gap > PLATEAU_OFV_THRESHOLD) {
+        let differs = match sides {
+            KinkSides::Both => gap.abs(),
+            KinkSides::WorseOnly => gap,
+        };
+        if !(differs > PLATEAU_OFV_THRESHOLD) {
             continue;
         }
         let (held_end, cold_end) = (on_segment(0.0), on_segment(1.0));
@@ -3599,12 +3626,22 @@ fn keep_held_modes_cold_found(
     (kept, delta)
 }
 
+/// Which way a cold term may differ from the held one on the same mode for
+/// [`keep_held_modes_cold_found`] to give the held EBE back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KinkSides {
+    /// Either way: the cold solve judges the held EBEs (#3588).
+    Both,
+    /// Only a worse cold term: the result is a baseline for later cold runs (#3578).
+    WorseOnly,
+}
+
 /// The verified stop's cold solve `cold` with [`keep_held_modes_cold_found`] applied against
 /// `held`, the incumbent's modes, and how many subjects it kept. Only where the warm legs certified
 /// the stop (their return `leg`, read by [`leg_certifies_a_stop`]) and `held` was solved at the
-/// stop's own point `best_x`: other modes are not the stop's. A kept subject's flags follow its EBE
-/// (#3578 follow-up): the cold screen's and stall's IDs described the cold EBE, so they come off,
-/// and its κ seed is the held modes' (`kappa_seeded`), not the cold scan's.
+/// stop's own point `best_x`: other modes are not the stop's. A kept subject's stall ID comes off
+/// ([`keep_held_in_solve`]), and its κ seed is the held modes' (`kappa_seeded`), not the cold
+/// scan's.
 #[allow(clippy::too_many_arguments)]
 fn keep_held_at_verified_stop(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
@@ -3614,23 +3651,39 @@ fn keep_held_at_verified_stop(
     let Some(inc) = held.filter(|inc| leg_certifies_a_stop(leg) && inc.xs == best_x) else {
         return 0;
     };
-    let (kept, _) = keep_held_modes_cold_found(
-        model,
-        population,
-        params,
-        (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
-        (&inc.etas, &inc.h_mats, &inc.kappas),
-        options,
-    );
+    let held = (&inc.etas[..], &inc.h_mats[..], &inc.kappas[..]);
+    let kept = keep_held_in_solve(model, population, params, cold, held, options);
     for &i in &kept {
-        let id = &population.subjects[i].id;
-        cold.screen_moved_ids.retain(|x| x != id);
-        cold.kink_stall_ids.retain(|x| x != id);
         if let Some(m) = cold.iov_scan_moved.get_mut(i) {
             *m = inc.kappa_seeded.get(i).copied().unwrap_or(false);
         }
     }
     kept.len()
+}
+
+/// [`keep_held_modes_cold_found`] applied to a cold solve `cold` against `held`, and the subjects
+/// it kept, counted in `cold.held_kept`. A kept subject's stall ID comes off: it described the
+/// cold search (#3578 follow-up). Its screen ID stays (#3588): the held EBE is at the mode the
+/// screen found, so the descent from η = 0 still stops short of the reported EBE.
+fn keep_held_in_solve(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    cold: &mut FinalInnerSolve, held: EbeTriple<'_>, options: &FitOptions,
+) -> Vec<usize> {
+    let (kept, _) = keep_held_modes_cold_found(
+        model,
+        population,
+        params,
+        (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
+        held,
+        KinkSides::Both,
+        options,
+    );
+    for &i in &kept {
+        let id = &population.subjects[i].id;
+        cold.kink_stall_ids.retain(|x| x != id);
+    }
+    cold.held_kept = kept.len();
+    kept
 }
 
 /// Whether a warm leg's return certifies the stop by NLopt's own tolerance test, the condition
@@ -3655,7 +3708,9 @@ type ColdTriple<'a> = (&'a mut [DVector<f64>], &'a mut [DMatrix<f64>], &'a mut [
 /// The collapse and rail probes' re-score of a stop (`floor_escape::complete_short_stop`), an
 /// evaluation-only run at the stop's own parameters, with each subject it found on the stop's
 /// reported mode but scored worse given that mode back ([`keep_held_modes_cold_found`], #3578),
-/// and its objective lowered by exactly what those subjects' terms drop. The re-score is cold,
+/// and its objective lowered by exactly what those subjects' terms drop. Only the worse side
+/// ([`KinkSides::WorseOnly`]): the probes read against this re-score are cold too, and one that
+/// lands on a kink's lower side must not read as downhill of a re-score lifted to the higher. The re-score is cold,
 /// so on a kink it can land on the high side of a subject's FOCE term that the stop's own
 /// EBE sits on the low side of, and a probe that lands low reads a slope that is not there.
 /// A cold descent the probe budget stopped short stays cold: it is higher in the individual
@@ -3680,6 +3735,7 @@ pub(crate) fn settled_stop_rescore(
         &at.params,
         (&mut at.eta_hats, &mut at.h_matrices, &mut at.kappas),
         (&stop.eta_hats, &stop.h_matrices, &stop.kappas),
+        KinkSides::WorseOnly,
         options,
     );
     if !kept.is_empty() {
@@ -3786,12 +3842,15 @@ fn inner_solve_polled(
         screen_moved_ids,
         kink_stall_ids,
         iov_scan_moved: stats.iov_scan_moved,
+        held_kept: 0,
     }
 }
 
 /// The final EBE check for an outer path that holds its optimizer's EBEs but no best-seen
 /// objective — Gauss–Newton and the trust region (#2097). A cold re-solve
-/// ([`final_inner_solve`]) is compared against `incumbent` on the NLopt leg's rules:
+/// ([`final_inner_solve`]) first gives back the incumbent's modes it found
+/// ([`keep_held_modes_cold_found`], #3588), then is compared against `incumbent` on the NLopt
+/// leg's rules:
 ///
 /// - cold **materially better** — `converged` demoted, [`ebe_basin_shift_warning`] (#1565);
 /// - cold **materially worse** or non-finite — [`ebe_start_dependence_warning`] (#833/#2646);
@@ -3810,7 +3869,10 @@ pub(crate) fn final_ebe_check(
         return (incumbent, Vec::new());
     }
     let mu_k = compute_mu_k(model, &params.theta, options.mu_referencing);
-    let cold_solve = final_inner_solve(model, population, params, &mu_k, None, options);
+    let mut cold_solve = final_inner_solve(model, population, params, &mu_k, None, options);
+    let held = (&incumbent.0[..], &incumbent.1[..], &incumbent.2[..]);
+    keep_held_in_solve(model, population, params, &mut cold_solve, held, options);
+    let n_kept = cold_solve.held_kept;
     let (mut screen_moved_ids, mut kink_stall_ids) =
         (cold_solve.screen_moved_ids, cold_solve.kink_stall_ids);
     let cold = score_final_ebes(
@@ -3822,7 +3884,13 @@ pub(crate) fn final_ebe_check(
     );
     let (cold_ofv, incumbent_ofv) = (cold.3, incumbent.3);
     if options.verbose {
-        eprintln!("Cold EBE re-solve: OFV = {cold_ofv:.6} (optimizer's EBEs {incumbent_ofv:.6})");
+        let kept = match n_kept {
+            0 => String::new(),
+            n => format!(", {n} subject(s) on the optimizer's modes kept"),
+        };
+        eprintln!(
+            "Cold EBE re-solve: OFV = {cold_ofv:.6} (optimizer's EBEs {incumbent_ofv:.6}){kept}"
+        );
     }
     let mut warnings = Vec::new();
     if let Some(gap) = cold_solve_beats_best_seen(Some(cold_ofv), Some(incumbent_ofv)) {
@@ -3841,7 +3909,14 @@ pub(crate) fn final_ebe_check(
             )
         });
         let report = if adopt { BasinShiftReport::Cold } else { BasinShiftReport::Warm };
-        warnings.push(ebe_basin_shift_warning(cold_ofv, incumbent_ofv, gap, n_subjects, report));
+        warnings.push(ebe_basin_shift_warning(
+            cold_ofv,
+            incumbent_ofv,
+            gap,
+            n_subjects,
+            report,
+            n_kept,
+        ));
     }
     let (reported, cold_lost_ids) = if adopt {
         let seed = joint_warm_starts(&incumbent.0, &incumbent.2);
@@ -3871,12 +3946,13 @@ pub(crate) fn final_ebe_check(
         );
         // The incumbent is reported. A subject whose cold EBE it beat materially is in another
         // mode, which the cold solve's stall says nothing about; one at the cold EBE's mode
-        // (within `BASIN_SHIFT_ABS_TOL`) keeps its name, as in `retain_cold_reported`. The
+        // (within `BASIN_SHIFT_ABS_TOL`) keeps its name, as in `retain_cold_reported`, unless
+        // `keep_held_in_solve` already gave it back the incumbent's EBE (#3588). The
         // incumbent's own stalls are not tracked (#3560).
         kink_stall_ids.retain(|id| !ids.contains(id));
         (incumbent, ids)
     };
-    warnings.extend(ebe_start_dependence_warning(cold_ofv, reported.3, &cold_lost_ids));
+    warnings.extend(ebe_start_dependence_warning(cold_ofv, reported.3, &cold_lost_ids, n_kept));
     warnings.extend(ebe_screen_moved_warning(&screen_moved_ids));
     warnings.extend(ebe_not_stationary_warning(&kink_stall_ids));
     (reported, warnings)
@@ -8097,7 +8173,8 @@ fn optimize_nlopt_attempt_probed(
                 if verbose && kept > 0 {
                     eprintln!(
                         "Cold solve at the verified stop: {kept} subject(s) on the held \
-                         modes, scored worse only through its linearisation; the held modes kept."
+                         modes, scored differently only through its linearisation; the held \
+                         modes kept."
                     );
                 }
                 let cold_ofv = 2.0
@@ -8497,6 +8574,9 @@ fn optimize_nlopt_attempt_probed(
     let mut screen_moved_ids: Vec<String> = Vec::new();
     // #3205: the subjects whose cold EBE a stall certified unverified. Feeds the warning only.
     let mut kink_stall_ids: Vec<String> = Vec::new();
+    // #3588: how many subjects the verified stop gave back their held EBEs in the cold solve
+    // `cold_ofv` scores. Feeds the warnings only.
+    let mut held_kept = 0;
     // #2646: the subjects whose reported EBEs score materially below their cold ones.
     // Feeds the warning only.
     let mut cold_lost_ids: Vec<String> = Vec::new();
@@ -8551,6 +8631,7 @@ fn optimize_nlopt_attempt_probed(
             // Only the cold solve can screen: the seeded re-solve below is warm.
             screen_moved_ids = cold_solve.screen_moved_ids;
             kink_stall_ids = cold_solve.kink_stall_ids;
+            held_kept = cold_solve.held_kept;
             let (cold_ehs, cold_hms, cold_kappas, cold) = score_final_ebes(
                 model,
                 population,
@@ -8861,6 +8942,7 @@ fn optimize_nlopt_attempt_probed(
             gap,
             basin_subjects,
             BasinShiftReport::ColdRestartable,
+            held_kept,
         ));
         if options.verbose {
             eprintln!(
@@ -8876,8 +8958,8 @@ fn optimize_nlopt_attempt_probed(
     // estimates depend on where the inner loop starts, and so does every diagnostic
     // built on them. Surface it rather than silently reporting the best candidate
     // (#833). [`ebe_start_dependence_warning`] owns both arms and the wording.
-    if let Some(w) =
-        cold_ofv.and_then(|cold| ebe_start_dependence_warning(cold, final_ofv, &cold_lost_ids))
+    if let Some(w) = cold_ofv
+        .and_then(|cold| ebe_start_dependence_warning(cold, final_ofv, &cold_lost_ids, held_kept))
     {
         warnings.push(w);
     }

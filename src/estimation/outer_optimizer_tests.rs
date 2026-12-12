@@ -4347,25 +4347,44 @@ fn the_subjects_a_cold_solve_lost_are_the_material_ones_largest_first() {
 #[test]
 fn the_start_dependence_warning_names_the_subjects() {
     let ids: Vec<String> = ["53", "250"].map(String::from).to_vec();
-    let w = ebe_start_dependence_warning(4312.0927, 4309.7737, &ids).expect("2.3 is material");
+    let w = ebe_start_dependence_warning(4312.0927, 4309.7737, &ids, 0).expect("2.3 is material");
     assert!(w.contains("2.3190 OFV units worse"), "{w}");
     assert!(w.contains("(4312.0927 vs the reported 4309.7737), on 2 subjects (53, 250)."), "{w}");
     assert!(w.contains("lowest-scoring candidate, subject by subject"), "{w}");
 
-    let one = ebe_start_dependence_warning(4312.0927, 4309.7737, &ids[..1]).unwrap();
+    let one = ebe_start_dependence_warning(4312.0927, 4309.7737, &ids[..1], 0).unwrap();
     assert!(one.contains("on 1 subject (53)."), "{one}");
 
-    let nobody = ebe_start_dependence_warning(4312.0927, 4309.7737, &[]).unwrap();
+    let nobody = ebe_start_dependence_warning(4312.0927, 4309.7737, &[], 0).unwrap();
     assert!(nobody.contains("4309.7737). The reported fit"), "{nobody}");
     assert!(!nobody.contains(", on "), "{nobody}");
 
     // The list is capped, and the count still covers everyone.
     let many: Vec<String> = (0..12).map(|i| i.to_string()).collect();
-    let w = ebe_start_dependence_warning(4312.0927, 4309.7737, &many).unwrap();
+    let w = ebe_start_dependence_warning(4312.0927, 4309.7737, &many, 0).unwrap();
     assert!(w.contains("on 12 subjects (0, 1, 2, 3, 4, 5, 6, 7, 8, 9 and 2 more)."), "{w}");
 
     // A reproduction stays silent even with names in hand.
-    assert!(ebe_start_dependence_warning(4309.7737, 4309.7737, &ids).is_none());
+    assert!(ebe_start_dependence_warning(4309.7737, 4309.7737, &ids, 0).is_none());
+
+    // #3588: subjects given back their held EBEs are said, and only when there are some.
+    assert!(w.contains("re-solving them cold scores 2.3190"), "{w}");
+    assert!(!w.contains("giving"), "{w}");
+    let one = ebe_start_dependence_warning(4312.0927, 4309.7737, &ids, 1).unwrap();
+    assert!(
+        one.contains(
+            "re-solving them cold (after giving 1 subject back the optimizer's EBE on the same \
+             mode) scores 2.3190"
+        ),
+        "{one}"
+    );
+    let three = ebe_start_dependence_warning(4312.0927, 4309.7737, &ids, 3).unwrap();
+    assert!(
+        three.contains("(after giving 3 subjects back the optimizer's EBEs on the same modes)"),
+        "{three}"
+    );
+    let nf = ebe_start_dependence_warning(f64::NAN, 4309.7737, &ids, 3).unwrap();
+    assert!(!nf.contains("giving"), "a non-finite cold solve kept nobody it can speak of: {nf}");
 }
 
 /// The #2013 warning names EBEs the cold solve moved. A subject another candidate
@@ -4464,10 +4483,10 @@ fn a_non_finite_cold_solve_is_its_own_verdict() {
 fn the_start_dependence_warning_reports_what_was_measured() {
     // Silent when the cold solve reproduces the reported objective — this is what keeps
     // the warning off ordinary fits.
-    assert!(ebe_start_dependence_warning(-174.91, -174.91, &[]).is_none());
-    assert!(ebe_start_dependence_warning(-200.0, -174.91, &[]).is_none());
+    assert!(ebe_start_dependence_warning(-174.91, -174.91, &[], 0).is_none());
+    assert!(ebe_start_dependence_warning(-200.0, -174.91, &[], 0).is_none());
 
-    let w = ebe_start_dependence_warning(-167.95, -174.91, &[]).expect("6.96 is material");
+    let w = ebe_start_dependence_warning(-167.95, -174.91, &[], 0).expect("6.96 is material");
     assert!(w.contains("6.9600"), "the gap belongs in the message: {w}");
     assert!(w.contains("-167.9500") && w.contains("-174.9100"), "{w}");
     // It must not diagnose multimodality on its own: the regression fixture for this
@@ -4480,7 +4499,7 @@ fn the_start_dependence_warning_reports_what_was_measured() {
     );
 
     // The non-finite arm gets its own message, and it is not silent.
-    let nf = ebe_start_dependence_warning(f64::NAN, -174.91, &[]).expect("NaN must be reported");
+    let nf = ebe_start_dependence_warning(f64::NAN, -174.91, &[], 0).expect("NaN must be reported");
     assert!(nf.contains("non-finite objective"), "{nf}");
 
     // Both arms carry the token that classifies them, so a consumer branching on
@@ -4631,7 +4650,8 @@ fn a_basin_shift_restart_is_adopted_on_a_tie_but_never_on_a_worse_objective() {
 #[test]
 fn the_basin_shift_messages_report_what_was_measured() {
     use BasinShiftReport::{Cold, ColdRestartable, Warm};
-    let w = ebe_basin_shift_warning(-143.472619, -141.731784, 1.740835, Some(1), ColdRestartable);
+    let w =
+        ebe_basin_shift_warning(-143.472619, -141.731784, 1.740835, Some(1), ColdRestartable, 0);
     assert!(w.contains("1.7408 OFV units *lower*"), "{w}");
     assert!(w.contains("(-143.4726 vs -141.7318)"), "{w}");
     assert!(w.contains("1 subject's EBEs stayed in a higher"), "{w}");
@@ -4639,21 +4659,21 @@ fn the_basin_shift_messages_report_what_was_measured() {
     assert!(w.contains("Refit starting from these estimates"), "{w}");
     assert!(w.contains("raise `maxiter`"), "{w}");
     assert!(
-        ebe_basin_shift_warning(784.33, 872.70, 88.37, Some(4), ColdRestartable)
+        ebe_basin_shift_warning(784.33, 872.70, 88.37, Some(4), ColdRestartable, 0)
             .contains("4 subjects' EBEs"),
         "plural count"
     );
     // The count is unavailable (AGQ, or a held state from another point): the sentence
     // still parses, and does not invent a number.
-    let unknown = ebe_basin_shift_warning(784.33, 872.70, 88.37, None, ColdRestartable);
+    let unknown = ebe_basin_shift_warning(784.33, 872.70, 88.37, None, ColdRestartable, 0);
     assert!(unknown.contains("some subjects' EBEs stayed"), "{unknown}");
     // #2097: the two paths with no restart. Neither offers `maxiter` as a remedy, and each
     // names the objective it actually reports: the trust region the cold one, Gauss–Newton
     // its own warm one.
-    let cold = ebe_basin_shift_warning(784.33, 872.70, 88.37, Some(4), Cold);
+    let cold = ebe_basin_shift_warning(784.33, 872.70, 88.37, Some(4), Cold, 0);
     assert!(cold.contains("not the objective now reported"), "{cold}");
     assert!(cold.ends_with("starts in the lower modes."), "{cold}");
-    let warm = ebe_basin_shift_warning(784.33, 872.70, 88.37, Some(4), Warm);
+    let warm = ebe_basin_shift_warning(784.33, 872.70, 88.37, Some(4), Warm, 0);
     assert!(!warm.contains("not the objective now reported"), "{warm}");
     assert!(warm.contains("the reported OFV and EBEs are still that surrogate's"), "{warm}");
     assert!(warm.ends_with("starts in the lower modes."), "{warm}");
@@ -4661,6 +4681,19 @@ fn the_basin_shift_messages_report_what_was_measured() {
     let entry = crate::types::classify_warning(&w);
     assert_eq!(entry.category, crate::types::WarningCode::EbeStartDependent);
     assert_eq!(entry.severity, crate::types::WarningSeverity::Warning);
+
+    // #3588: subjects given back their held EBEs are said, and only when there are some.
+    assert!(w.contains("cold at the final parameters scores 1.7408"), "{w}");
+    let kept = |n| ebe_basin_shift_warning(784.33, 872.70, 88.37, Some(4), Warm, n);
+    assert!(
+        kept(1).contains(
+            "cold at the final parameters (after giving 1 subject back the optimizer's EBE on \
+             the same mode) scores 88.3700"
+        ),
+        "{}",
+        kept(1)
+    );
+    assert!(kept(2).contains("giving 2 subjects back the optimizer's EBEs"), "{}", kept(2));
 
     let r = basin_shift_restart_warning(-143.472619, 47, false);
     assert!(r.contains("cold OFV = -143.472619 after 47 evaluations"), "{r}");
@@ -15357,9 +15390,9 @@ fn a_verified_start_keeps_the_reported_points_own_ebe_start_dependence_warning()
     };
     let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     // The real texts: #833's cold re-solve worse, #2013's screen moved, #1565's basin shift.
-    let worse = |who: &[&str]| ebe_start_dependence_warning(-90.0, -100.0, &ids(who)).unwrap();
+    let worse = |who: &[&str]| ebe_start_dependence_warning(-90.0, -100.0, &ids(who), 0).unwrap();
     let moved = |who: &[&str]| ebe_screen_moved_warning(&ids(who)).unwrap();
-    let shift = ebe_basin_shift_warning(-110.0, -100.0, 10.0, Some(1), BasinShiftReport::Cold);
+    let shift = ebe_basin_shift_warning(-110.0, -100.0, 10.0, Some(1), BasinShiftReport::Cold, 0);
     let verdict = "Outer optimization did not converge".to_string();
     let sorted = |mut v: Vec<String>| {
         v.sort();

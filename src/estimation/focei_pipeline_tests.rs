@@ -534,6 +534,7 @@ fn a_cold_solve_worse_only_in_its_linearisation_gives_the_held_modes_back() {
             params,
             (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
             (&held_etas, &held.h_mats, &held.kappas),
+            KinkSides::Both,
             &options,
         );
         assert_eq!(kept, [0], "iov {iov}");
@@ -552,11 +553,65 @@ fn a_cold_solve_worse_only_in_its_linearisation_gives_the_held_modes_back() {
     }
 }
 
+/// #3588: the mirror of the test above. A cold solve that scores a subject *better* only through
+/// the FOCE linearisation, at the held EBE itself (its `H` ×0.25), gives the held triple back
+/// too, and the population objective rises by exactly that subject's gap: a lower term on the
+/// same mode is the other side of a kink, not a lower mode. The other subjects stay cold. Under
+/// `KinkSides::WorseOnly` (a baseline for later cold runs) the lower reading stays.
+///
+/// Mutations: the `Both` arm one-sided reddens it on `kept`; the `WorseOnly` arm two-sided
+/// reddens it on the negative.
+#[test]
+fn a_cold_solve_better_only_in_its_linearisation_gives_the_held_modes_back_too() {
+    for iov in [false, true] {
+        let (model, pop) = cancel_fixture(iov);
+        let params = &model.default_params;
+        let options = FitOptions::default();
+        let mu_k = compute_mu_k(&model, &params.theta, true);
+        let held = final_inner_solve(&model, &pop, params, &mu_k, None, &options);
+        let score = |s: &FinalInnerSolve| {
+            2.0 * pop_nll_opts(&model, &pop, params, &s.etas, &s.h_mats, &s.kappas, &options)
+        };
+        let mut cold = held.clone();
+        cold.h_mats[0] *= 0.25;
+        let before = score(&cold);
+        assert!(score(&held) - before > 1.0, "iov {iov} premise: the cold solve scores lower");
+        let (kept, delta) = keep_held_modes_cold_found(
+            &model,
+            &pop,
+            params,
+            (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
+            (&held.etas, &held.h_mats, &held.kappas),
+            KinkSides::Both,
+            &options,
+        );
+        assert_eq!(kept, [0], "iov {iov}");
+        // A baseline for later cold runs keeps the lower reading (review r2 of #3590).
+        let mut baseline = held.clone();
+        baseline.h_mats[0] *= 0.25;
+        let (none, zero) = keep_held_modes_cold_found(
+            &model,
+            &pop,
+            params,
+            (&mut baseline.etas, &mut baseline.h_mats, &mut baseline.kappas),
+            (&held.etas, &held.h_mats, &held.kappas),
+            KinkSides::WorseOnly,
+            &options,
+        );
+        assert_eq!((none.len(), zero), (0, 0.0), "iov {iov}: worse side only");
+        let realised = score(&cold) - before;
+        assert!(delta > 0.0 && (delta - realised).abs() < 1e-9, "{delta} vs {realised}");
+        assert_eq!(cold.h_mats[0], held.h_mats[0], "iov {iov}");
+        assert_eq!(score(&cold), score(&held), "iov {iov}: the held objective, exactly");
+    }
+}
+
 /// #3578 review r1 (finding 5): a cold EBE that is a *second* mode stays cold, however its term
 /// compares. `CL = TVCL·exp(ETA_CL²)` is even in `ETA_CL`, and with `TVCL` at half the data's
 /// clearance the individual objective has two modes, ±a, with a barrier at 0. The held EBE is
 /// +a, the cold one its mirror −a: the same individual objective at both ends, so only the
-/// barrier tells them apart. The cold `H` ×4 makes the cold term lose, as in the test above.
+/// barrier tells them apart. The cold `H` ×4 makes the cold term lose, as in the test above, and
+/// ×0.25 makes it win (#3588): either way it stays cold.
 #[test]
 fn a_cold_solve_on_a_second_mode_stays_cold() {
     let model = parse_model_string(
@@ -581,26 +636,30 @@ fn a_cold_solve_on_a_second_mode_stays_cold() {
     let barrier = obj(0.0) - obj(a);
     assert!(barrier > 100.0 * PLATEAU_OFV_THRESHOLD, "barrier {barrier}");
 
-    let mut cold = held.clone();
-    cold.etas[0][0] = -a;
-    cold.h_mats[0] *= 4.0;
-    let (kept, delta) = keep_held_modes_cold_found(
-        &model,
-        &pop,
-        params,
-        (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
-        (&held.etas, &held.h_mats, &held.kappas),
-        &options,
-    );
-    assert_eq!((kept.len(), delta), (0, 0.0));
-    assert_eq!(cold.etas[0][0], -a, "the second mode stays cold");
+    for scale in [4.0, 0.25] {
+        let mut cold = held.clone();
+        cold.etas[0][0] = -a;
+        cold.h_mats[0] *= scale;
+        let (kept, delta) = keep_held_modes_cold_found(
+            &model,
+            &pop,
+            params,
+            (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
+            (&held.etas, &held.h_mats, &held.kappas),
+            KinkSides::Both,
+            &options,
+        );
+        assert_eq!((kept.len(), delta), (0, 0.0), "H x{scale}");
+        assert_eq!(cold.etas[0][0], -a, "H x{scale}: the second mode stays cold");
+    }
 }
 
 /// #3578 follow-up: the verified stop's gates and flags. Its cold solve gets the held modes back
 /// only when the warm legs certified the stop and the held modes were solved at the stop's own
 /// point; one negative per gate, each leaving the cold solve as it was. Where a subject is kept,
-/// its flags follow its EBE: the cold screen's and stall's IDs come off it (and only it), and its
-/// κ seed is the held modes' (`false` here, against the cold scan's `true`).
+/// its stall ID comes off it (and only it), its screen ID stays (#3588: the held EBE is at the
+/// screen's mode), its κ seed is the held modes' (`false` here, against the cold scan's `true`),
+/// and the solve counts it in `held_kept`.
 #[test]
 fn the_verified_stop_keeps_the_held_modes_only_where_certified_and_its_flags_follow() {
     for iov in [false, true] {
@@ -648,12 +707,14 @@ fn the_verified_stop_keeps_the_held_modes_only_where_certified_and_its_flags_fol
             let flags = (c.screen_moved_ids, c.kink_stall_ids);
             assert_eq!(flags, (ids.clone(), ids.clone()), "iov {iov}: {case}");
             assert_eq!(c.iov_scan_moved, vec![true; n], "iov {iov}: {case}");
+            assert_eq!(c.held_kept, 0, "iov {iov}: {case}");
         }
         let (kept, c) = run(Some(&inc), &x, ftol);
         assert_eq!(kept, 1, "iov {iov}");
         assert_eq!(c.h_mats[0], held.h_mats[0], "iov {iov}");
-        assert_eq!(c.screen_moved_ids, ids[1..], "iov {iov}");
+        assert_eq!(c.screen_moved_ids, ids, "iov {iov}: the screen ID stays");
         assert_eq!(c.kink_stall_ids, ids[1..], "iov {iov}");
+        assert_eq!(c.held_kept, 1, "iov {iov}");
         let mut seeds = vec![true; n];
         seeds[0] = false;
         assert_eq!(c.iov_scan_moved, seeds, "iov {iov}");
@@ -694,6 +755,7 @@ fn the_rule_declines_where_its_objectives_are_not_the_fits() {
             p,
             (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
             (&held.etas, &held.h_mats, &held.kappas),
+            KinkSides::Both,
             options,
         )
         .0
@@ -721,7 +783,8 @@ fn the_rule_declines_where_its_objectives_are_not_the_fits() {
 
 /// The collapse and rail probes' re-score of a stop (#3578): a subject the re-score found on
 /// the stop's mode, scored worse only through its `H`, gets the stop's EBE back and the
-/// re-score's objective drops by exactly that subject's term, back to the stop's. A re-score
+/// re-score's objective drops by exactly that subject's term, back to the stop's; one scored
+/// *lower* that way keeps its reading (review r2 of #3590). A re-score
 /// at other θ is not the stop's, and a mixture's term is not `subject_nll`'s: both are
 /// returned untouched.
 #[test]
@@ -752,6 +815,20 @@ fn a_rescore_of_the_stop_is_settled_onto_its_modes() {
             stop.ofv
         );
         assert_eq!(settled.h_matrices[0], stop.h_matrices[0]);
+
+        // Review r2 of #3590: a re-score on the stop's mode that reads *lower* only through its
+        // `H` keeps that reading. The probes compared against it are cold too, and one landing
+        // on a kink's lower side must not read as downhill of a re-score lifted to the stop's.
+        let mut low = at();
+        low.h_matrices[0] *= 0.25;
+        let p = &low.params;
+        low.ofv = 2.0
+            * pop_nll_opts(&model, &pop, p, &low.eta_hats, &low.h_matrices, &low.kappas, &options);
+        assert!(stop.ofv - low.ofv > 1.0, "iov {iov} premise: {} vs {}", low.ofv, stop.ofv);
+        let (ofv, h) = (low.ofv, low.h_matrices[0].clone());
+        let kept_low = settled_stop_rescore(&model, &pop, &options, &stop, low);
+        assert_eq!(kept_low.ofv.to_bits(), ofv.to_bits(), "iov {iov}: the lower reading stays");
+        assert_eq!(kept_low.h_matrices[0], h, "iov {iov}");
 
         // A mixture's re-score is returned as it is: its term is not `subject_nll`'s.
         let mut mixed = cold();
