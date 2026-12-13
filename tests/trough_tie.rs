@@ -466,8 +466,9 @@ fn assert_legs(legs: &[(&str, Vec<f64>)], want: &[f64], bound: f64) {
     assert!(bad.is_empty(), "want {want:?}\n{}", bad.join("\n"));
 }
 
-/// The two walks that still match a dose by the band alone (`integrate_g`, the EKF; see
-/// `event_on_break`) on the infusion-end tie, IDs 1 / 2 of the anchor. A no-lag twin goes to
+/// The two walks that apply no lag (`integrate_g`, the EKF), which once matched a dose by the
+/// band alone and now bound it by the next break (`event_on_break`, #3595, #3602), on the
+/// infusion-end tie, IDs 1 / 2 of the anchor. A no-lag twin goes to
 /// the static dual walk. An SDE twin reaches the EKF only through `fit()`, which keeps its
 /// variance and drops its mean (`predict()` and the dual walk run the ODE there), so the leg
 /// calls the filter directly, at zero diffusion, where its mean is the ODE's. Both read the
