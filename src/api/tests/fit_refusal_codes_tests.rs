@@ -652,6 +652,9 @@ fn an_ode_rtte_reset_inside_the_risk_window_is_coded() {
         let d = coded(&model, &pop_entering_at(entry, vec![t])).expect("a window end is inside");
         assert!(d.message.contains(&format!("reset at TIME={t},")), "{}", d.message);
     }
+    // The window starts at the first record's entry: a reset at 2 on a subject entering at 4
+    // precedes both reads of `H`, so it is not refused (#3600 review round 1, row 1).
+    assert!(coded(&model, &pop_entering_at(4.0, vec![2.0])).is_none(), "a reset before entry");
     for ep in model.endpoints.values_mut() {
         if let EndpointLikelihood::Tte { recurrence, .. } = ep {
             *recurrence = TteRecurrence::Repeated { clock: RtteClock::Reset };
@@ -661,9 +664,8 @@ fn an_ode_rtte_reset_inside_the_risk_window_is_coded() {
     assert!(d.message.contains("`clock = reset`"), "{}", d.message);
 }
 
-/// The risk-window reset refusal is scoped to ODE-accumulated hazards: an analytic-family
-/// RTTE endpoint has no cumulative-hazard state for a reset to zero, so the same reset at
-/// TIME=14 is not refused (#3204 review round 2, mutant B).
+/// The risk-window reset refusal is scoped to ODE-accumulated hazards: on an analytic-family
+/// RTTE endpoint the same reset at TIME=14 is not refused (#3204 review round 2, mutant B).
 #[cfg(feature = "survival")]
 #[test]
 fn an_analytic_rtte_reset_inside_the_risk_window_is_not_refused() {
