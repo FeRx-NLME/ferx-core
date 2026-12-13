@@ -676,8 +676,8 @@ optional column the reader does not know is skipped, so a column a later ferx ad
 the bundle loadable. A header short of the fixed columns, or with an empty or a repeated
 name, is corrupt. A ferx from before #3591 reads those two entries by position, so it
 cannot load a bundle whose discrete or time-to-event records carry a row, nor one written
-since #3586 that has such records at all (every such entry has `MODEL_TIME`). A bundle without the column loads
-with every row empty.
+since #3586 that has such records at all (every such entry has `MODEL_TIME`). A bundle
+without `ROW` loads with every row empty.
 `save_fit_from_bundle` keeps the column. A `ROW` cell that is not a row number (an
 unsigned integer, or empty) is corrupt: loading refuses it in the discrete and time-to-event
 entries, and `save_fit_from_bundle` refuses it in `predictions.csv`, a column `load_fit`
@@ -701,9 +701,10 @@ ID,CMT,TIME,DV,PRED,IPRED,IWRES,MODEL_TIME[,TAD][,ROW]
   The row `ID` is a check: two subjects may share an ID, so it cannot place a row.
 - `PRED` and `IPRED` are `P(Y = 1)` at η = 0 and at the EBE. `IWRES` is the Pearson
   residual, empty at a degenerate `p`.
-- `MODEL_TIME` is the record's engine time: the occasion-shifted clock, one ULP below
-  `TIME` for a record listed before every dose at the same `TIME`, and a small gap below
-  it for one listed between two such doses, which moves down with the earlier dose. The
+- `MODEL_TIME` is the record's engine time: the occasion-shifted clock. A record listed
+  between two doses at the same `TIME` moves a small gap below it, with the earlier dose.
+  One listed before every dose sits one ULP below the lowest such time: `TIME` itself
+  when there is one dose, the moved group's time when there are more. The
   sdtab `TAD`, `TAFD` and `OCC` are read at it (#3586). It and `TAD` are optional
   columns, read by name: a file written before #3586 has neither and loads with those
   cells blank.
