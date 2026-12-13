@@ -2215,13 +2215,14 @@ fn test_tied_resets_at_zero_at_large_time_and_back_to_back() {
     assert_eq!(zero.reset_times, vec![RESET_TIE_GAP]);
     assert_eq!(dose_times(&zero), vec![0.0, RESET_TIE_GAP]);
     // At 4e6 one ULP (9.3e-10) is above twice the gap, so `t + RESET_TIE_GAP` rounds back to
-    // `t`: the reset takes the next float instead, still after the tied observation.
+    // `t`: the reset takes the float two ULPs up instead, still after the tied observation
+    // and far enough that `same_instant` does not pair it with a record after the reset.
     let t = 4e6_f64;
     assert_eq!(t + RESET_TIE_GAP, t, "premise: the gap is below half an ULP here");
     let large = reset_window_subject(&format!(
         "1,0,0,1,100,1,1,0,0,0\n1,{t},1,0,0,2,0,0,0,0\n1,{t},0,3,0,1,1,0,0,0\n"
     ));
-    assert_eq!(large.reset_times, vec![t.next_up()]);
+    assert_eq!(large.reset_times, vec![t.next_up().next_up()]);
     // Two resets tied at one TIME run in file order, one gap apart.
     let twice = reset_window_subject(
         "1,0,0,1,100,1,1,0,0,0\n1,18,1,0,0,2,0,0,0,0\n1,18,0,3,0,1,1,0,0,0\n\
@@ -2249,6 +2250,7 @@ fn test_a_tie_after_a_restart_at_large_time_lands_after_the_tied_record() {
     assert_eq!(tied, t + (p + 1.0), "premise: the restart offset");
     assert!(reset > tied, "reset {reset} must follow the tied record {tied}");
     assert!(s.obs_times[2] >= reset, "row after the reset at {} < {reset}", s.obs_times[2]);
+    assert!(!s.same_instant(1, 2), "{tied} and {} straddle the reset", s.obs_times[2]);
 }
 
 #[test]
@@ -6487,4 +6489,21 @@ fn declared_covariate_over_case_twins_keeps_the_strict_missing_column_error() {
         assert!(err.starts_with(ERR_COV_MISSING_COLUMNS), "{err}");
         assert!(!err.contains("E_DATA_AMBIGUOUS_COLUMN"), "{err}");
     }
+}
+
+/// A reset tied with an earlier record runs `RESET_TIE_GAP` after it (#3470). From `TIME`
+/// 2^19 that gap rounds to one ULP, where `same_instant` would pair the record before the
+/// reset with one after it, across the reset; the shift is at least two ULPs (#3593).
+#[test]
+fn a_reset_shifted_past_its_tie_is_not_the_same_instant_at_large_times() {
+    for t in [4.0_f64, 524_288.0, 1e6] {
+        let rows = format!("1,0,.,1,100,1,1\n1,{t},5,0,.,1,0\n1,{t},.,3,.,1,1\n1,{t},6,0,.,1,0\n");
+        let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
+        let s = read_nonmem_csv(f.path(), None, None).unwrap().subjects.remove(0);
+        let after = (t + RESET_TIE_GAP).max(t.next_up().next_up());
+        assert_eq!(s.obs_times, [t, after], "{t}");
+        assert_eq!(s.reset_times, [after], "{t}");
+        assert!(!s.same_instant(0, 1), "{t}");
+    }
+    assert_eq!(524_288.0_f64 + RESET_TIE_GAP, 524_288.0_f64.next_up(), "premise: one ULP");
 }

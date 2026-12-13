@@ -2972,9 +2972,13 @@ fn parse_subject(
         if evid == 3 || evid == 4 {
             let written = time + time_offset;
             if written == max_rec_time {
-                time_offset = (max_rec_time + RESET_TIE_GAP).max(max_rec_time.next_up()) - time;
+                // At least two ULPs (from `TIME` 2^19 the gap rounds to one), so
+                // `same_instant` never pairs a record before the reset with one after it
+                // (#3593).
+                let floor = max_rec_time.next_up();
+                time_offset = (max_rec_time + RESET_TIE_GAP).max(floor.next_up()) - time;
                 // After a restart the offset is rounded, so `time + offset` can fall back
-                // onto the tied record (at engine 4.5e6, say). Every later row adds the same
+                // onto the floor (at engine 4.5e6, say). Every later row adds the same
                 // offset to a TIME at least as large, so it stays at or after the reset.
                 // The subtraction above is exact (Sterbenz) unless TIME < half the target,
                 // so the loop runs only when the offset exceeds TIME; then one ULP of the
@@ -2982,7 +2986,7 @@ fn parse_subject(
                 // The bound is asserted so a floor lost from the line above fails fast
                 // instead of stepping through subnormals for hours (#3510 review r1, row 7).
                 let mut steps = 0;
-                while time + time_offset <= max_rec_time {
+                while time + time_offset <= floor {
                     time_offset = time_offset.next_up();
                     steps += 1;
                     debug_assert!(steps <= 2, "tie offset guard took {steps} steps at {time}");
