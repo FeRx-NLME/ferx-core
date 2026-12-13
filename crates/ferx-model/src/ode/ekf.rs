@@ -748,10 +748,13 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
         let (t_start, t_end) = (t_start_g.probe_value(), t_end_g.probe_value());
         // `event_on_break` on `T` (#3602): within the band, and no later break at or before the
         // dose, which then fires there. Matched by the band alone, a dose with a break of its
-        // own 1e-12 after a record fired at the record's break, and the record read it.
+        // own 1e-12 after a record fired at the record's break, and the record read it. Not on
+        // the last segment: its end, the final break, is never a `t_start`, so a dose there
+        // fires here by the band, and the pre/post split orders the records (nothing follows).
+        let last = k + 2 == break_times.len();
         let near_start = |x: f64| {
             t_start_g.br_absdiff_lt(tf(x), crate::ode::predictions::EVENT_MATCH_TOL)
-                && tf(x).br_cmp(BranchCmp::Lt, t_end_g)
+                && (last || tf(x).br_cmp(BranchCmp::Lt, t_end_g))
         };
 
         // Records read *at* t_start — the whole `EVENT_MATCH_TOL` band, through the same
@@ -780,7 +783,7 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
         // now applies (#3602). The filter breaks at its first record, so a record one ULP
         // below a dose owns a break whose band also takes the record at the dose. The last
         // segment's records have no later break to go to.
-        if k + 2 < break_times.len() {
+        if !last {
             boundary_obs.retain(|&j| tf(obs_times[j]).br_cmp(BranchCmp::Lt, t_end_g));
         }
         let first_event = doses
@@ -1936,12 +1939,19 @@ pub mod tests {
     ///   The filter breaks at its first record, so `t⁻` owns a break whose band also takes the
     ///   record at `t`. With the dose bounded by the next break alone, that record read pre-dose
     ///   (measured: 0.0 against dense 100.0 at both t).
+    /// * **Last segment** — doses at `0`, `t − 5e-13` and `t`, records at `2` and `t`, t ∈ {6,
+    ///   1000}. The final break is never a `t_start`, so bounded by it the dose at `t` was lost
+    ///   (measured: 154.881 / 100.000 against dense 254.881 / 200.000; #3606 round-1 review).
     ///
     /// Mutations: dropping `near_start`'s `Lt t_end_g` clause reddens E1 (+100) only; dropping
     /// the record bound (`boundary_obs.retain`) reddens the ULP pair only (and
-    /// `ekf_split_tie_across_an_ss_dose_conditions_on_the_steady_state`).
+    /// `ekf_split_tie_across_an_ss_dose_conditions_on_the_steady_state`); dropping the `last`
+    /// exemption from `near_start` reddens the last-segment cells only.
     #[test]
     fn ekf_dose_with_its_own_break_in_a_record_band_fires_at_its_own_break() {
+        // Measured worst EKF-vs-dense relative gap 3.1e-14 (macOS), against 0.39–1.0 for each
+        // defect below: ~30× headroom.
+        const EKF_VS_DENSE: f64 = 1e-12;
         use crate::ode::predictions::{ode_predictions, OdeSpec};
         use crate::types::Subject;
 
@@ -1961,6 +1971,7 @@ pub mod tests {
                 .sum()
         };
         let mut bad: Vec<String> = Vec::new();
+        let mut gaps: Vec<f64> = Vec::new();
         let mut check = |case: &str, doses: Vec<DoseEvent>, obs: Vec<f64>, asserted: &[usize]| {
             let got = solve_ekf(
                 &one_cpt_rhs,
@@ -1990,7 +2001,9 @@ pub mod tests {
                 let cf = closed(&doses, obs[i]);
                 assert!(got[i].ipred.is_finite() && dense[i].is_finite(), "{case}, row {i}");
                 assert_relative_eq!(dense[i], cf, max_relative = 1e-8);
-                if !((got[i].ipred - dense[i]).abs() <= 1e-8 * dense[i]) {
+                let gap = (got[i].ipred - dense[i]).abs() / dense[i];
+                gaps.push(gap);
+                if !(gap <= EKF_VS_DENSE) {
                     bad.push(format!(
                         "{case}, row {i} (t = {}): EKF {} vs dense {} (closed form {cf})",
                         obs[i], got[i].ipred, dense[i]
@@ -2019,6 +2032,16 @@ pub mod tests {
             assert!(t - t.next_down() > 1e-15, "t⁻ must own a break at t = {t}");
             check(&format!("ULP pair at t = {t}"), doses, vec![t.next_down(), t, t + 4.0], &[1, 2]);
         }
+        for t in [6.0f64, 1000.0] {
+            // The last segment: a dose 5e-13 before the last record's dose, whose break is the
+            // final one (never a `t_start`). The dose at `t` fires at the earlier break, by the
+            // band (round-1 review #1: bounded by the final break, it was lost, 154.881 vs dense
+            // 254.881 at t = 6).
+            let doses = [0.0, t - 5e-13, t].map(|d| DoseEvent::new(d, 100.0, 1, 0.0, false, 0.0));
+            check(&format!("last segment at t = {t}"), doses.to_vec(), vec![2.0, t], &[0, 1]);
+        }
+        let worst = gaps.iter().copied().fold(0.0, f64::max); // nan-ok: a NaN gap fails `gap <= EKF_VS_DENSE` above
+        eprintln!("EKF vs dense, worst relative gap {worst:e}");
         assert!(bad.is_empty(), "EKF off the dense walk:\n{}", bad.join("\n"));
     }
 
