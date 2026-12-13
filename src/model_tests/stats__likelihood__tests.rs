@@ -1992,6 +1992,50 @@ fn walk_scope_straddle(s: &Subject) -> (bool, bool) {
     (in_scope(&joint_pktte_ode_model(), s), in_scope(&walk_declined_joint_pktte_model(), s))
 }
 
+/// #3152: a clock-forward RTTE endpoint on [`joint_pktte_ode_model`]'s drug-driven hazard
+/// scores the same on the walk, the dedicated solve and the #570 share. The non-walk arms
+/// once scored each record on its own (`H(t) − H(entry)`), so a subject outside the walk's
+/// scope got another objective with nothing said: `single` is that objective.
+#[cfg(feature = "survival")]
+#[test]
+fn rtte_forward_ode_hazard_scores_the_same_on_every_arm() {
+    use crate::types::{EventType, ObsRecord};
+    let src = crate::test_models::ODE_9.replace("  cmt    = 2\n", "  cmt    = 2\n  type = rtte\n");
+    let walk = crate::parser::model_parser::parse_model_string(&src).unwrap();
+    let mut declined = crate::parser::model_parser::parse_model_string(&src).unwrap();
+    declined.ode_spec.as_mut().unwrap().rhs_program = None;
+    let mut s = ebe_pktte_subject("A", 0.0, false);
+    let rec = |time, event_type| ObsRecord::Event { time, event_type, entry_time: 0.0, cmt: 2 };
+    s.obs_records = vec![
+        rec(8.0, EventType::Exact),
+        rec(20.0, EventType::Exact),
+        rec(30.0, EventType::RightCensored),
+    ];
+    let in_scope = crate::sens::ode_provider::adjoint::ode_hazard_walk_in_scope;
+    assert!(in_scope(&walk, &s) && !in_scope(&declined, &s), "the straddle");
+    let Some(EndpointLikelihood::Tte { hazard, recurrence, .. }) = walk.endpoints.get(&2) else {
+        panic!("a TTE endpoint on CMT 2");
+    };
+    let (theta, eta) = (&walk.default_params.theta, [0.3]);
+    let score = |m: &CompiledModel, r, share: Option<&JointPkTteSolve>| {
+        tte_endpoint_nll_visit(m, &s, hazard, r, &s.obs_records, theta, &eta, share, &mut |_| {})
+    };
+    let share = try_joint_pktte_shared_solve(&declined, &s, theta, &eta).expect("shared");
+    let on_walk = score(&walk, *recurrence, None);
+    let dedicated = score(&declined, *recurrence, None);
+    let shared = score(&declined, *recurrence, Some(&share));
+    let single = score(&walk, crate::types::TteRecurrence::Single, None);
+    eprintln!(
+        "walk {on_walk:.12} dedicated {dedicated:.12} shared {shared:.12} single {single:.12}"
+    );
+    assert!([on_walk, dedicated, shared, single].iter().all(|v| v.is_finite() && *v < 1e19));
+    // Measured (Linux x86_64): dedicated 0 to 12 digits; the share 1.6e-4, its own solve's
+    // gap (2.5e-4 on the same subject scored as single events).
+    assert!((dedicated - on_walk).abs() < 1e-8, "dedicated {dedicated} vs walk {on_walk}");
+    assert!((shared - on_walk).abs() < 5e-4, "shared {shared} vs walk {on_walk}");
+    assert!((single - on_walk).abs() > 0.1, "premise: the records couple");
+}
+
 /// #1885's ODE fixture (the plan's M4): [`joint_pktte_ode_model`]'s subject on oral
 /// 100 at 0/12/24, so the later doses land on residual drug, with PK observations at
 /// 2/6/14/26 and one exact event at `t_event` on CMT 2. With `reset`, one EVID=3
@@ -3428,6 +3472,7 @@ fn tte_record_terms_fold_to_the_walk_nll() {
         &s.obs_records,
         &p.theta,
         &eta,
+        crate::types::TteRecurrence::Single,
     )
     .expect("walk value");
     let terms = router_terms(&model, &s, Some(&share), &eta);
