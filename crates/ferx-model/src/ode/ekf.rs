@@ -74,8 +74,9 @@ impl EkfRhs for ProgramRhs<'_> {
             t,
             U::from_f64(0.0),
             anchors.0,
-            // No clock offset: the EKF does not honour resets at all (`W_SDE_RESET`), so it
-            // has no restarted period to read `TIME` in (#1978).
+            // No clock offset: the EKF ignores resets (`W_SDE_RESET`) but steps on the
+            // reader's shifted `obs_times`, so on data that restarts `TIME`, `TIME` here
+            // still reads the engine clock, unlike every other `[odes]` engine (#1978, #3610).
             0.0,
             anchors.1,
             du,

@@ -3252,8 +3252,9 @@ pub fn static_hazard_walk(model: &CompiledModel, subject: &Subject) -> bool {
 
 /// `H(t) = u[chz_state]` and `h(t) = u̇[chz_state]` at `times` from a solve saved there
 /// ([`ode_states_at_g`]): `h` is the RHS at the saved state, read at the value path's clock
-/// anchors (`TAFD` from the first dose record, `TAD` from the last arrival by `t`, each
-/// arrival carrying its dose's lag — [`tad_anchor_g`]).
+/// anchors (`TAFD` from the first dose record of `t`'s reset occasion, `TAD` from the last
+/// arrival by `t`, each arrival carrying its dose's lag — [`tad_anchor_g`]) and its written
+/// `TIME` (#1978).
 #[cfg(feature = "survival")]
 pub fn cumhaz_hazard_from_states<T: VmNum>(
     model: &CompiledModel, subject: &Subject, chz_state: usize, times: &[f64],

@@ -2846,7 +2846,7 @@ pub fn jet_jacobian(
         p,
         t,
         anchor(crate::types::MAX_PK_PARAMS),
-        p.get(crate::types::TIME_OFFSET_SLOT).copied().unwrap_or(0.0),
+        crate::parser::model_parser::time_offset(p),
         anchor(crate::types::MAX_PK_PARAMS + 1),
         clock,
         jac,
@@ -7334,7 +7334,11 @@ pub fn ode_predictions_adaptive_impl(
                 let u_start = u.clone();
                 // #1572: ask the probe's pre-filter once, BEFORE the solve — with the `TAD`
                 // anchor `integrate_segment` is about to write (the same expression), and the
-                // `TAFD` slot it does not touch — so that only a segment the probe will judge
+                // `TAFD` slot as it stands. On a subject with resets `integrate_segment`
+                // re-anchors that slot per occasion (#1978), but the anchor it writes is `NaN`
+                // exactly when this one is: only while `shadow` holds no dose at all, since an
+                // occasion without its own dose keeps the subject's first (#3609 review,
+                // finding 2). So only a segment the probe will judge
                 // requests the trajectory's soft samples on the probe grid. Every other segment
                 // passes `&[]`, which is the solve it always was, bit for bit. A zero-length
                 // segment integrates nothing, so it has nothing to hold.
