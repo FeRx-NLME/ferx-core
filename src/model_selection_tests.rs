@@ -711,22 +711,18 @@ fn parameter_correlation_drops_a_held_block_diagonal() {
     for k in 0..7 {
         assert!(corr[(5, k)].is_nan() && corr[(k, 5)].is_nan(), "row 5: {corr}");
     }
-    let unheld = raw_corr(&natural_scale_covariance(&r).unwrap());
-    let want = (0..7)
-        .filter(|&a| a != 5)
-        .flat_map(|a| (0..7).filter(move |&b| b != 5 && b > a).map(move |b| (a, b)))
-        .map(|(a, b)| unheld[(a, b)].abs())
-        .fold(0.0f64, |m, x| {
-            assert!(x.is_finite());
-            m.max(x)
-        });
+    let mut unheld = raw_corr(&natural_scale_covariance(&r).unwrap());
+    assert!(unheld.iter().all(|x| x.is_finite()), "natural oracle: {unheld}");
+    unheld.row_mut(5).fill(f64::NAN);
+    unheld.column_mut(5).fill(f64::NAN);
+    let want = max_finite_offdiag(&unheld);
     let got = max_abs_correlation(&r).unwrap();
     assert!(got < 0.9, "max |r| = {got}");
     assert!((got - want).abs() < 1e-12, "{got} vs {want}");
 }
 
 /// T3 (#3605): without a matching `cov_fixed` (an older bundle, a hand-built result) the
-/// held coordinate is read off its exactly-zero packed row. Mutation: drop that fallback →
+/// held coordinate is read off its zero packed variance (`step_held`). Mutation: drop that fallback →
 /// row 5 finite again.
 #[test]
 fn parameter_correlation_reads_a_zero_packed_row_as_held_without_cov_fixed() {

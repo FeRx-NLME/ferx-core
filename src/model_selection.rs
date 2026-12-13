@@ -691,7 +691,7 @@ pub fn max_abs_correlation(result: &FitResult) -> Option<f64> {
 ///
 /// A row and column are `NaN` where the coordinate is not estimated: the
 /// covariance step held it (`FitResult::cov_fixed` when it matches the matrix,
-/// otherwise an exactly-zero row of the stored matrix), or its natural
+/// otherwise a zero variance in the stored matrix), or its natural
 /// variance is not positive and finite. A held coordinate is `NaN` even where
 /// the transform gives it a positive variance. Packed and natural block
 /// coordinates share one column-major lower-triangle order, so a held packed
@@ -705,9 +705,10 @@ pub fn parameter_correlation(result: &FitResult) -> Option<DMatrix<f64>> {
     let cov = natural_scale_covariance(result)?;
     let packed = result.covariance_matrix.as_ref()?;
     let n = cov.nrows();
+    // The same zero-diagonal test `apply_held_at_bound` and `cov_fixed_mask` use.
     let held = |i: usize| match result.cov_fixed.get(i) {
         Some(&h) if result.cov_fixed.len() == n => h,
-        _ => (0..n).all(|k| packed[(i, k)] == 0.0),
+        _ => crate::estimation::parameterization::step_held(Some(packed), i),
     };
     let sd: Vec<Option<f64>> = (0..n)
         .map(|i| {
@@ -812,23 +813,13 @@ fn block_jacobian(matrix: &DMatrix<f64>, diagonal: Option<bool>) -> Option<Optio
 fn max_abs_correlation_indexed(result: &FitResult) -> Option<(f64, usize, usize)> {
     let corr = parameter_correlation(result)?;
     let n = corr.nrows();
-    let usable: Vec<usize> = (0..n).filter(|&i| corr[(i, i)] == 1.0).collect();
-    if usable.len() < 2 {
-        return None;
-    }
-    let mut best: Option<(f64, usize, usize)> = None;
-    for (ai, &a) in usable.iter().enumerate() {
-        for &b in &usable[ai + 1..] {
-            let r = corr[(a, b)].abs();
-            if !r.is_finite() {
-                continue;
-            }
-            if best.is_none_or(|(br, _, _)| r > br) {
-                best = Some((r, a, b));
-            }
-        }
-    }
-    best
+    // An unusable row is NaN, so the finite off-diagonals are the usable pairs; fewer
+    // than two usable rows leaves none, and the first pair wins a tie.
+    (0..n)
+        .flat_map(|a| (a + 1..n).map(move |b| (a, b)))
+        .map(|(a, b)| (corr[(a, b)].abs(), a, b))
+        .filter(|(r, _, _)| r.is_finite())
+        .reduce(|best, x| if x.0 > best.0 { x } else { best })
 }
 
 #[cfg(test)]

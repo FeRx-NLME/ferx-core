@@ -320,7 +320,7 @@ functions. `stalled_at_init` is `null` when there is nothing to judge by.
 `max_abs_correlation` is `null` when there is no covariance matrix or fewer than two
 usable coordinates. It is also `null` when a block Ω/κ cannot be put on the natural scale:
 a bundle written before the block layout was recorded, with a non-zero block
-off-diagonal. A coordinate the step held (`cov_fixed`, or an exactly-zero row where
+off-diagonal. A coordinate the step held (`cov_fixed`, or a zero stored variance where
 there is no mask) is not usable.
 
 `cov_fixed` says which rows of `covariance_matrix` the step held, so a held row is
