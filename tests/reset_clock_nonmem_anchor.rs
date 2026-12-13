@@ -118,8 +118,9 @@ fn ferx_ofv(model: &str, data: &str) -> f64 {
 /// 150× below the finite difference's, so a binary endpoint falling back to a stencil fails
 /// here.
 const OFV_TOL_ODE: f64 = 5e-7;
-/// `reset_clock_tad` (#3612): measured on macOS arm64 |ΔOFV| 6.6e-9 and worst relative IPRED
-/// gap 4.5e-9; each bound sits ≥ 15× above. Before #3612 (per-subject clocks): ΔOFV 9.68,
+/// `reset_clock_tad` (#3612): measured |ΔOFV| 6.646e-9 and worst relative IPRED gap 4.516e-9,
+/// the same on macOS arm64 and Linux aarch64 (`tools/linux-test.sh`); each bound sits ≥ 15×
+/// above. Before #3612 (per-subject clocks): ΔOFV 9.68,
 /// IPRED 0.124.
 const OFV_TOL_TAD: f64 = 1e-7;
 const IPRED_TOL_TAD: f64 = 1e-7;
