@@ -5248,7 +5248,12 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
     // the "NaN-safe" spelling was neither safe nor reliably loud (#1189). The guard
     // below is what makes the outcome deterministic.
     sort_times(&mut break_times);
-    break_times.dedup_by(|a, b| a.br_absdiff_lt(*b, 1e-15));
+    // An observation keeps a break of its own beside a sub-1e-15 event (#3595), as on the
+    // dense walk (`build_segment_break_times`).
+    crate::ode::predictions::dedup_breaks_keeping_record_neighbours(&mut break_times, |t: T| {
+        let i = sorted_obs.partition_point(|&(o, _)| tf(o).br_cmp(Lt, t));
+        sorted_obs.get(i).is_some_and(|&(o, _)| tf(o).br_cmp(Le, t))
+    });
     // A non-finite break time makes the subject non-finite (#1189) — see
     // `ode::predictions::times_have_non_finite`. Without this the NaN-lagged dose is simply
     // never applied and the gradient comes back finite and wrong.
@@ -5361,6 +5366,13 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
     let mut auto_state = OdeAutoSwitchState::default();
     for w in 0..break_times.len() {
         let t_start = break_times[w];
+        // `event_on_break` on `T` (#3595): within the band, and no later break at or before
+        // the event, which then fires there. The last break has no successor.
+        let t_next = break_times.get(w + 1).copied();
+        let on_this_break = |t_event: f64| {
+            (tf(t_event) - t_start).br_abs_lt(crate::ode::predictions::EVENT_MATCH_TOL)
+                && t_next.is_none_or(|n| tf(t_event).br_cmp(Lt, n))
+        };
 
         // #2124: the state before this break's events, kept only when an observation is
         // close enough to be read here — the f64 walk's `u_before`. `first_event` is the
@@ -5377,12 +5389,14 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
         // EVID 3/4 reset: re-seed the state to the initial conditions at this time, *before*
         // the same-time dose (EVID=4 = reset + dose), and record the reset time so an
         // infusion whose window straddles it is turned off below.
-        // `event_on_break` with no successor: within `EVENT_MATCH_TOL` of the break.
+        // `reset_on_break`: on this break, and not before the reset — a reset has no
+        // apply-once mask, so matched by the band alone it re-fired at a later dose's break
+        // and wiped that dose (#3595).
         let reset_here = subject
             .reset_times
             .iter()
             .copied()
-            .filter(|&rt| (tf(rt) - t_start).br_abs_lt(crate::ode::predictions::EVENT_MATCH_TOL))
+            .filter(|&rt| on_this_break(rt) && tf(rt).br_cmp(Ge, t_start))
             .fold(f64::INFINITY, f64::min);
         if reset_here.is_finite() {
             u.copy_from_slice(init_state);
@@ -5408,11 +5422,12 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
             if dose_applied[k] {
                 continue;
             }
-            if !(tf(dose.time) - t_start).br_abs_lt(crate::ode::predictions::EVENT_MATCH_TOL) {
+            if !on_this_break(dose.time) {
                 continue;
             }
             // Marked for every dose matched at this break, infusion included — the
-            // arrival is one event and fires at the first break inside the match (#1186).
+            // arrival is one event and fires at one break inside the match (#1186): the last
+            // at or before it (#3595).
             dose_applied[k] = true;
             first_event = first_event.min(dose.time);
             if !dose.is_infusion() && !input_rate_consumes_cmt(ode, dose.cmt_raw()) {

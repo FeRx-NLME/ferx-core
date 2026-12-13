@@ -72,8 +72,10 @@ pub const INFUSION_EPS: f64 = 1e-12;
 /// **Invariant: `dedup (1e-15) ≤ EVENT_MATCH_TOL`, and a dose fires at one break
 /// within `EVENT_MATCH_TOL` and at no other** — enforced by the `seed_applied` /
 /// `applied` masks the rescanning loops carry, not by the tolerance. Which break:
-/// the last one at or before the event on every walk that applies a lag (#2532, #2534); the
-/// first one in the band on the adjoint's `integrate_g` and the EKF (see [`event_on_break`]).
+/// the last one at or before the event on every walk that applies a lag (#2532, #2534) and on
+/// the adjoint's `integrate_g` (#3595); the first one in the band on the EKF (see
+/// [`event_on_break`]). A reset has no mask, so it is matched one-sidedly instead
+/// ([`reset_on_break`]).
 ///
 /// #1186: a *derived* break (a route onset `dose.time + lag_cmt +
 /// lag_route`, an infusion end `dose.time + amt/rate`) is a multi-term float sum,
@@ -206,6 +208,29 @@ pub fn dedup_breaks_keeping_records(
     });
 }
 
+/// Merge a sorted break list's sub-`1e-15` neighbours, except a bit-distinct pair in which
+/// **either** time is a record (`is_record`), which both stay (#3595). For the walks that match
+/// events with [`event_on_break`] and read records with [`band_read_state`]: the dense hazard
+/// and threshold walks (`build_segment_break_times`) and the adjoint's `integrate_g`.
+///
+/// The reader puts a record listed before a co-timed dose at `t.next_down()` (#614, #1810),
+/// and a reset there with it. Below `t = 8` that ULP is under `1e-15`, so the plain dedup
+/// merged the record's break into the dose's, the dose fired at the record's break, and the
+/// record read post-dose. Kept apart, every event in a band fires at the last break at or
+/// before it, so a record's break never carries a later event.
+///
+/// "Either", not "both" as in [`dedup_breaks_keeping_records`]: here the other time is an
+/// event, not a record. That helper keeps "both" because the adaptive driver refuses a record
+/// merged into a derived break, and that refusal depends on the merge.
+pub(crate) fn dedup_breaks_keeping_record_neighbours<T: crate::sens::num::PkNum>(
+    break_times: &mut Vec<T>, is_record: impl Fn(T) -> bool,
+) {
+    use crate::sens::num::BranchCmp::Eq;
+    break_times.dedup_by(|a, b| {
+        a.br_absdiff_lt(*b, 1e-15) && (a.br_cmp(Eq, *b) || !(is_record(*a) || is_record(*b)))
+    });
+}
+
 /// True when an event at `t_event` (dose arrival, SS seed, EVID=3/4 reset) is applied at the break
 /// `t_break`, whose successor is `t_next` (`f64::INFINITY` at the last break).
 ///
@@ -228,17 +253,32 @@ pub fn dedup_breaks_keeping_records(
 /// a lag: the static engine, `ode_predictions_with_states`, `apply_segment_boundary`, the
 /// adaptive driver and both frozen replays. Matched by the band alone, a dose listed after a
 /// trough that a lag arrival lands one ULP below fired at the arrival's break, and the trough
-/// read post-dose (#2534). The adjoint's `integrate_g` and the EKF still match by the band:
-/// they apply no lag (`plain_walk_subject_supported` routes a lag to the event-driven walk;
-/// the EKF ignores one under `W_SDE_LAGTIME`), and an infusion end or route onset there
-/// leaves the state unchanged, so [`band_read_state`] already reads the trough pre-dose.
-/// Resets go through it with the real `t_next` in `apply_segment_boundary` (#2141).
+/// read post-dose (#2534). The adjoint's `integrate_g` matches resets and dose arrivals the
+/// same way (#3595): it applies no lag, but a reset and a dose 1e-13 later have breaks of their
+/// own inside one band, and matched by the band alone the dose fired at the reset's break, so a
+/// read on the reset saw it. Its infusion and zero-order windows still match by the band. The
+/// EKF still matches by the band: it applies no lag (`W_SDE_LAGTIME`) and carries no resets.
+/// Resets go through it with the real `t_next`, one-sidedly ([`reset_on_break`]), in
+/// `apply_segment_boundary` (#2141) and `integrate_g`.
 #[inline]
 pub fn event_on_break(t_event: f64, t_break: f64, t_next: f64) -> bool {
     (t_event - t_break).abs() < EVENT_MATCH_TOL && t_event < t_next
 }
 
-/// The earliest EVID=3/4 reset time applied at the break `t_start` ([`event_on_break`] with
+/// True when an EVID=3/4 reset at `rt` is applied at the break `t_break`: [`event_on_break`],
+/// and **not before the reset** (`rt >= t_break`).
+///
+/// One-sided because a reset has no apply-once mask, unlike a dose (#1186). Matched by the
+/// symmetric band, a reset re-fired at every later break within [`EVENT_MATCH_TOL`] of it, so a
+/// dose that has a break of its own just after the reset was applied there and then wiped: the
+/// dose was lost for every later read (#3595). Never leaves a reset unapplied: the timeline's
+/// dedup keeps the earliest of a cluster, so some break lies in `[rt − 1e-15, rt]`.
+#[inline]
+pub fn reset_on_break(rt: f64, t_break: f64, t_next: f64) -> bool {
+    event_on_break(rt, t_break, t_next) && rt >= t_break
+}
+
+/// The earliest EVID=3/4 reset time applied at the break `t_start` ([`reset_on_break`] with
 /// successor `t_next`), or `+∞` when none is: a reset's share of [`band_read_state`]'s
 /// `first_event`. One spelling for every walk and its replay/dual twins; band-only walks pass
 /// `f64::INFINITY`.
@@ -247,7 +287,7 @@ pub fn earliest_reset_at_break(reset_times: &[f64], t_start: f64, t_next: f64) -
     reset_times
         .iter()
         .copied()
-        .filter(|&rt| event_on_break(rt, t_start, t_next))
+        .filter(|&rt| reset_on_break(rt, t_start, t_next))
         .fold(f64::INFINITY, f64::min)
 }
 
@@ -6578,7 +6618,7 @@ pub fn ode_predictions_adaptive_impl(
             // per reset and applies them in order, so the LAST one's seed is the state that
             // survives. Matching that here keeps the adaptive driver, its replay and
             // `predict()` on one answer rather than splitting the degenerate oracle (#1133).
-            .rposition(|&rt| (rt - t_start).abs() < EVENT_MATCH_TOL)
+            .rposition(|&rt| reset_on_break(rt, t_start, f64::INFINITY))
         {
             // `tv` is `event_pk.is_some()`, so this is the constant path (`pk_readout` is
             // the frozen `pk_params_flat`, where every candidate snapshot agrees) or the
@@ -7811,7 +7851,7 @@ pub fn adaptive_frozen_replay_tv(
             // per reset and applies them in order, so the LAST one's seed is the state that
             // survives. Matching that here keeps the adaptive driver, its replay and
             // `predict()` on one answer rather than splitting the degenerate oracle (#1133).
-            .rposition(|&rt| (rt - t_start).abs() < EVENT_MATCH_TOL)
+            .rposition(|&rt| reset_on_break(rt, t_start, f64::INFINITY))
         {
             // Indexed, not defaulted — see the driver's matching assert. The two used to
             // fall back to *different* quantities (`pk_readout` there, `last_pk` here), so
@@ -9537,6 +9577,7 @@ pub(crate) fn event_driven_with_states(
 pub fn build_segment_break_times(
     ode: &OdeSpec, dose_reads: DoseReads<'_>, subject: &Subject, dose_lagtimes: &[f64],
     dose_f_bio: &[f64], zo_windows: &[ZeroOrderWindow], terminal: f64, record_breaks: &[f64],
+    records: &[f64],
 ) -> Vec<f64> {
     // Integration starts at the subject's first event, not a phantom t=0 (#573) —
     // shared by the dense fit path and the TTE event-time search so both segment
@@ -9591,7 +9632,11 @@ pub fn build_segment_break_times(
     push_zero_order_break_times(&mut break_times, zo_windows);
     break_times.push(terminal);
     break_times.sort_by(|a, b| a.total_cmp(b));
-    break_times.dedup_by(|a, b| (*a - *b).abs() < 1e-15);
+    // A record keeps a break of its own beside a sub-1e-15 event (#3595).
+    let record_bits: std::collections::HashSet<u64> = records.iter().map(|t| t.to_bits()).collect();
+    dedup_breaks_keeping_record_neighbours(&mut break_times, |t: f64| {
+        record_bits.contains(&t.to_bits())
+    });
     break_times
 }
 
@@ -9785,7 +9830,7 @@ pub fn apply_segment_boundary(
     // precedes it, as an observation between the two rows does in the event-driven walk.
     // On the final break (`t_end == t_start`) nothing later exists.
     let t_next = if t_end <= t_start { f64::INFINITY } else { t_end };
-    let on_this_break = |rt: f64| event_on_break(rt, t_start, t_next);
+    let on_this_break = |rt: f64| reset_on_break(rt, t_start, t_next);
     let mut first_event = earliest_reset_at_break(&subject.reset_times, t_start, t_next);
     if let Some(r) = subject.reset_times.iter().rposition(|&rt| on_this_break(rt)) {
         let rt = subject.reset_times[r];
@@ -10007,6 +10052,7 @@ pub fn ode_dense_solve_states_seeded(
         &zo_windows,
         t_last,
         disposition.record_breaks(),
+        saveat,
     );
 
     // A non-finite break time makes the subject non-finite (#1189); `result` is
@@ -10284,6 +10330,7 @@ pub fn ode_solve_until_chz_threshold(
         &zo_windows,
         horizon,
         disposition.record_breaks(),
+        &[],
     );
     // A non-finite break time makes the subject unsolvable (#1189). This engine has a
     // typed failure, so it uses it rather than reporting a NaN crossing time.

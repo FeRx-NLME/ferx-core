@@ -1740,6 +1740,10 @@ mod degenerate_tally_tests;
 mod per_record_tests;
 
 #[cfg(test)]
+#[path = "reset_band_tests.rs"]
+mod reset_band_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use approx::assert_abs_diff_eq;

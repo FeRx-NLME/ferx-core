@@ -3554,6 +3554,46 @@ fn adaptive_base_regimen_with_reset_matches_static_ode_driver() {
     }
 }
 
+/// #3595 C on the adaptive driver and the static walk it is checked against: two base doses
+/// 1e-13 and 5e-13 after an EVID=3 reset, each with a break of its own inside the reset's
+/// `EVENT_MATCH_TOL` band. Matched by the band alone, the reset re-fired at each dose's break and
+/// wiped it, so both walks read no drug after the reset. Pinned to the closed form: both doses
+/// survive, `central(18) = 200·e^{−0.6}`.
+#[test]
+fn adaptive_driver_keeps_doses_just_after_a_reset() {
+    let ode = one_cpt_ode_spec();
+    let pk = pk_one(1.0, 10.0);
+    let reset_at = 12.0;
+    let doses = vec![
+        DoseEvent::new(0.0, 500.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(reset_at + 1e-13, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(reset_at + 5e-13, 100.0, 1, 0.0, false, 0.0),
+    ];
+    let mut base = make_subject(doses, vec![18.0]);
+    base.reset_times = vec![reset_at];
+    let mut controller = |_ctx: &ControllerCtx| Vec::new();
+    let run = ode_predictions_adaptive(
+        &ode,
+        &pk.values,
+        &[],
+        &[],
+        &base,
+        &[24.0],
+        &[],
+        &mut controller,
+        100,
+        None,
+    )
+    .expect("driver runs");
+    let static_preds = ode_predictions(&ode, &pk.values, &[], &[], &base);
+    let want = 200.0 * (-0.6f64).exp();
+    for (walk, got) in [("driver", run.predictions[0]), ("static", static_preds[0])] {
+        // Measured 3.7e-7 (the spec's default solver tolerance over 18 h).
+        let rel = (got - want).abs() / want;
+        assert!(rel < 1e-6, "{walk}: central(18) = {got}, closed form {want}");
+    }
+}
+
 // The `max_decisions` runaway guard is refused at the API entry since #1983, before any
 // subject runs: `entry_refusal_codes_tests::adaptive_entry_refusals_simulate_no_subject`.
 
@@ -9516,6 +9556,7 @@ fn route_lagged_zero_order_break_builders_agree() {
         &windows,
         24.0,
         &[],
+        &[],
     );
 
     assert_eq!(
@@ -9654,6 +9695,7 @@ fn route_lagged_first_order_onset_reaches_both_dense_builders() {
         &f_bio,
         &windows,
         24.0,
+        &[],
         &[],
     );
     for want in [LAG_CMT + LAG_ROUTE, 12.0 + LAG_CMT + LAG_ROUTE] {
