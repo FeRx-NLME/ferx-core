@@ -731,7 +731,8 @@ fn correlation_skip_reason(result: &FitResult) -> &'static str {
         "parameter correlation: no covariance matrix (covariance step not run or failed)"
     } else if natural_scale_covariance(result).is_none() {
         "parameter correlation: a block Ω/κ cannot be put on the natural scale (the result \
-         does not record the block layout, or the block is not positive definite)"
+         does not record the block layout, the block is not positive definite, or it does not \
+         fit the covariance matrix)"
     } else {
         "parameter correlation: fewer than two estimated parameters with a positive variance"
     }

@@ -863,6 +863,14 @@ fn max_correlation_skip_names_its_cause() {
     let m = skip(&r);
     assert_eq!(m, layout);
     assert!(m.contains("the block is not positive definite"), "{m}");
+
+    // A block that straddles the end of the matrix (r2 follow-up).
+    let mut r = block_omega_fit();
+    let full = r.covariance_matrix.clone().unwrap();
+    r.covariance_matrix = Some(full.view((0, 0), (5, 5)).into_owned());
+    let m = skip(&r);
+    assert_eq!(m, layout);
+    assert!(m.contains("or it does not fit the covariance matrix"), "{m}");
 }
 
 #[test]

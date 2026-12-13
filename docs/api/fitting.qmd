@@ -307,9 +307,10 @@ like `covariance_matrix` (#3605). It is taken on the natural scale, as in a NONM
 variance. For a `block_omega` or block κ it differs from the correlation of
 `covariance_matrix`, whose block coordinates are Cholesky factors. `max_abs_correlation`
 is its largest finite off-diagonal entry. Both are `None` when a block cannot be put on
-the natural scale. That happens in three cases: the result does not record the block
+the natural scale. That happens in four cases: the result does not record the block
 layout (an older `.fitrx`) and the block has a non-zero off-diagonal; a block is not
-positive definite; or a block κ follows an Ω whose layout is not recorded.
+positive definite; a block κ follows an Ω whose layout is not recorded; or a block does
+not fit the covariance matrix (a hand-built result).
 
 ## Assembling the inputs yourself
 
