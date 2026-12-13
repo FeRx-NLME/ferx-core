@@ -2,8 +2,9 @@
 //!
 //! A discrete row reads the Gaussian row's engines at its own engine time, which the
 //! reader moves at a co-timed dose as it moves a Gaussian sample (#2568). So each
-//! binary / count row carries, bit for bit, the cell of the Gaussian (CMT 1) row at the
-//! same `(ID, TIME)` and record position.
+//! binary / count row carries the cell of the Gaussian (CMT 1) row at the same
+//! `(ID, TIME)` and record position: bit for bit where the engine times agree, within the
+//! one ULP #1810 puts between them elsewhere.
 //!
 //! Fixture: warfarin one-compartment oral, plus a `[binary_model]` on CMT 3 and a Poisson
 //! `[count_model]` on CMT 4. Subject 1 has doses at 2, 14 and 26 and records at 1 (before
@@ -274,6 +275,118 @@ ID,TIME,DV,EVID,AMT,CMT,SS,II,MDV
         assert_eq!(got, want.map(f64::to_bits), "{:?}", &tad[1..]);
         assert!(f.res.subjects.iter().all(|s| s.per_tte_tad.len() == s.tte_rows.len()));
         assert_eq!(compare_tte_to_gaussian(&f), vec![2.5, 3.5]);
+    }
+
+    /// #3545's interleaved ties at 24, through the real reader. Subject 1 lists
+    /// `dose, records, dose`: the first group moves `RESET_TIE_GAP` below 24, the last dose
+    /// stays. Subject 2 lists `records, dose, records, dose`: the group before every dose
+    /// moves one ULP below the lowest moved group. Each subject has a dose at 0, records at
+    /// 5 (`OCC` 1) and 30 (`OCC` 2, with a censor on CMT 5), and every row at 24 is `OCC` 2.
+    const TIE_DATA: &str = "\
+ID,TIME,DV,EVID,AMT,CMT,SS,II,MDV,OCC
+1,0,.,1,100,1,0,0,1,1
+1,5,7.0,0,.,1,0,0,0,1
+1,5,1,0,.,3,0,0,0,1
+1,5,3,0,.,4,0,0,0,1
+1,24,.,1,100,1,0,0,1,2
+1,24,0,0,.,3,0,0,0,2
+1,24,1,0,.,4,0,0,0,2
+1,24,4.0,0,.,1,0,0,0,2
+1,24,.,1,100,1,0,0,1,2
+1,30,7.5,0,.,1,0,0,0,2
+1,30,0,0,.,3,0,0,0,2
+1,30,4,0,.,4,0,0,0,2
+1,30,0,0,.,5,0,0,0,2
+2,0,.,1,100,1,0,0,1,1
+2,5,7.0,0,.,1,0,0,0,1
+2,5,1,0,.,3,0,0,0,1
+2,5,3,0,.,4,0,0,0,1
+2,24,1,0,.,3,0,0,0,2
+2,24,2,0,.,4,0,0,0,2
+2,24,.,1,100,1,0,0,1,2
+2,24,0,0,.,3,0,0,0,2
+2,24,1,0,.,4,0,0,0,2
+2,24,4.0,0,.,1,0,0,0,2
+2,24,.,1,100,1,0,0,1,2
+2,30,7.5,0,.,1,0,0,0,2
+2,30,0,0,.,3,0,0,0,2
+2,30,4,0,.,4,0,0,0,2
+2,30,0,0,.,5,0,0,0,2
+";
+
+    /// The binary and count rows at [`TIE_DATA`]'s interleaved ties read `TAD` from the
+    /// dose the reader put at or before them, bit-equal to the CMT 1 row where the engine
+    /// times agree, and carry their own row's `OCC`.
+    ///
+    /// Dies on: the fallback `TAD` read at the written `TIME`, not the engine clock
+    /// (subject 2's first record reads 0, not ≈24); the endpoint `OCC` lookup returning
+    /// blank. The reader's row-to-`OCC` mapping is pinned by its own unit test
+    /// (`endpoint_records_carry_their_own_rows_occasion`).
+    #[test]
+    fn interleaved_ties_carry_tad_tafd_and_occ() {
+        let src = model("")
+            .replace("  sigma PROP_ERR", "  kappa KAPPA_CL ~ 0.01\n  sigma PROP_ERR")
+            .replace("exp(ETA_CL)", "exp(ETA_CL + KAPPA_CL)")
+            .replace("  method = focei", "  method = focei\n  iov_column = OCC");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let data = dir.path().join("tie.csv");
+        std::fs::write(&data, TIE_DATA).unwrap();
+        let parsed = parse_full_model(&src).expect("model must parse");
+        let iov = parsed.fit_options.iov_column.clone();
+        let (pop, _) = read_population_for(
+            &parsed.model,
+            &None,
+            data.to_str().unwrap(),
+            None,
+            iov.as_deref(),
+            None,
+            &[],
+        )
+        .expect("data must read");
+        let opts =
+            FitOptions { outer_maxiter: 0, run_covariance_step: false, ..parsed.fit_options };
+        let res = fit(&parsed.model, &pop, &parsed.model.default_params, &opts).expect("fit");
+        let cols = sdtab(&res, &pop);
+
+        let gap: f64 = 24.0 - 1e-10;
+        let want_clock = [vec![5.0, gap, 30.0], vec![5.0, gap.next_down(), gap, 30.0]];
+        let want_tad = [vec![5.0, 0.0, 6.0], vec![5.0, gap.next_down(), 0.0, 6.0]];
+        let want_occ = [vec![1.0, 2.0, 2.0], vec![1.0, 2.0, 2.0, 2.0]];
+        let (ids, cmts) = (col(&cols, "ID"), col(&cols, "CMT"));
+        let (tad, tafd, occ) = (col(&cols, "TAD"), col(&cols, "TAFD"), col(&cols, "OCC"));
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (si, s) in pop.subjects.iter().enumerate() {
+            let id = (si + 1) as f64;
+            for cmt in [3.0, 4.0] {
+                let rows: Vec<usize> =
+                    (0..ids.len()).filter(|&i| ids[i] == id && cmts[i] == cmt).collect();
+                let clock: Vec<f64> = res.subjects[si]
+                    .discrete_rows
+                    .iter()
+                    .filter(|r| r.cmt as f64 == cmt)
+                    .map(|r| r.model_time)
+                    .collect();
+                assert_eq!(bits(&clock), bits(&want_clock[si]), "ID {id} CMT {cmt}: {clock:?}");
+                let got: Vec<f64> = rows.iter().map(|&i| tad[i]).collect();
+                assert_eq!(bits(&got), bits(&want_tad[si]), "ID {id} CMT {cmt} TAD {got:?}");
+                let got: Vec<f64> = rows.iter().map(|&i| tafd[i]).collect();
+                assert_eq!(bits(&got), bits(&clock), "ID {id} CMT {cmt} TAFD {got:?}");
+                let got: Vec<f64> = rows.iter().map(|&i| occ[i]).collect();
+                assert_eq!(got, want_occ[si], "ID {id} CMT {cmt} OCC");
+                // The CMT 1 row at the tie runs on the second group's clock: same cells.
+                let j = s.obs_times.iter().position(|&t| t == gap).expect("a sample at the tie");
+                let g = (0..ids.len())
+                    .filter(|&i| ids[i] == id && cmts[i] == 1.0)
+                    .nth(j)
+                    .expect("the tie's CMT 1 row");
+                let k = clock.iter().position(|&t| t == gap).unwrap();
+                assert_eq!(
+                    (tad[rows[k]].to_bits(), tafd[rows[k]].to_bits()),
+                    (tad[g].to_bits(), tafd[g].to_bits()),
+                    "ID {id} CMT {cmt}: the tie row against CMT 1"
+                );
+            }
+        }
     }
 
     /// A reloaded `.fitrx` bundle of the lag model writes the same `TAD` and `TAFD` on
