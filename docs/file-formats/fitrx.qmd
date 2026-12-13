@@ -316,9 +316,12 @@ when the model uses kappa (block IOV).
 verdicts of the functions of the same name in `ferx_core::model_selection`, derived
 from the fit when it is saved, so a reader with no engine has them. On load they are
 on `LoadedFit::verdicts`. The loaded `FitResult` gives the same answers through those
-functions. `stalled_at_init` is `null` when there is nothing to judge by, and
-`max_abs_correlation` when there is no covariance matrix or fewer than two usable
-coordinates.
+functions. `stalled_at_init` is `null` when there is nothing to judge by.
+`max_abs_correlation` is `null` when there is no covariance matrix or fewer than two
+usable coordinates. It is also `null` when a block Ω/κ cannot be put on the natural scale:
+a bundle written before the block layout was recorded, with a non-zero block
+off-diagonal. A coordinate the step held (`cov_fixed`, or an exactly-zero row where
+there is no mask) is not usable.
 
 `cov_fixed` says which rows of `covariance_matrix` the step held, so a held row is
 told from a degenerate one without reading it off a zero diagonal. It is absent when

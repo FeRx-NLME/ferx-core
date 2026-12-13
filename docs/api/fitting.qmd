@@ -301,6 +301,15 @@ The predicates are also available on their own — `estimate_near_boundary`,
 `stalled_at_init`, `max_abs_correlation` — for a report that prints the numbers
 rather than the verdict.
 
+`parameter_correlation(&result)` is the correlation matrix those gates read, indexed
+like `covariance_matrix` (#3605). It is taken on the natural scale, as in a NONMEM
+`.cor`. A coordinate the covariance step held is a `NaN` row, as is one with no positive
+variance. For a `block_omega` or block κ it differs from the correlation of
+`covariance_matrix`, whose block coordinates are Cholesky factors. `max_abs_correlation`
+is its largest finite off-diagonal entry. Both are `None` when a block cannot be put on
+the natural scale, which happens when the result does not record the block layout (an
+older `.fitrx`) and the block has a non-zero off-diagonal.
+
 ## Assembling the inputs yourself
 
 A caller that parses the model and reads the data itself (the R package, a
