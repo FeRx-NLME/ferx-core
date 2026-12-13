@@ -5830,9 +5830,9 @@ pub mod tests {
     /// each sample's engine time. Subject 1: doses at 2, 14 and 26, a record before the
     /// first dose, the dose at 14 listed first, and a trough listed before the dose at 26
     /// (one ULP below it, as the reader puts it, #2568). Subject 2: an `SS = 1, II = 12`
-    /// dose at 0. Subject 3: `dose / record / dose` at 10, the second dose moved up
-    /// `RESET_TIE_GAP` by the reader. Subject 4: a reset occasion whose engine clock runs
-    /// 100 ahead of the written one (engine 110 is written 10).
+    /// dose at 0. Subject 3: `dose / record / dose` at 10, the first dose and the record
+    /// moved down `RESET_TIE_GAP` by the reader (#3545). Subject 4: a reset occasion whose
+    /// engine clock runs 100 ahead of the written one (engine 110 is written 10).
     fn discrete_tad_fixture() -> (FitResult, Population) {
         use crate::types::{DiscreteObsDiagnostic, DoseEvent};
         let dose = |t: f64| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0);
@@ -5849,7 +5849,7 @@ pub mod tests {
                 vec![],
                 0.0,
             ),
-            (vec![dose(10.0), dose(10.0 + 1e-10)], vec![10.0], vec![], 0.0),
+            (vec![dose(10.0 - 1e-10), dose(10.0)], vec![10.0 - 1e-10], vec![], 0.0),
             (vec![dose(0.0), dose(104.0)], vec![4.0, 110.0], vec![100.0], 100.0),
         ];
         let mut results = Vec::new();
