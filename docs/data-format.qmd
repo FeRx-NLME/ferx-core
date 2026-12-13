@@ -546,13 +546,13 @@ exactly matching NONMEM's `EVID=4` semantics. The two occasions are *not* merged
 or double-dosed.
 
 Diagnostics are reported on the **raw** data clock: the `TIME` column of
-`{model}-sdtab.csv` (and `{model}-covtab.csv`) echoes the value you wrote, and
-`TAFD` / `TAD` reset per occasion (time after that occasion's first / most
-recent dose). The monotonic shift is internal to the prediction engine: `TIME`/`T` in
-`[odes]` and every predictor read the `TIME` as written
-([#1978](https://github.com/FeRx-NLME/ferx-core/issues/1978)). `TAFD` inside `[odes]`
-still counts from the subject's first dose on the internal clock, so across a restart it
-does not match the sdtab column ([#3612](https://github.com/FeRx-NLME/ferx-core/issues/3612)).
+`{model}-sdtab.csv` (and `{model}-covtab.csv`) echoes the value you wrote. `TAFD` counts
+from the first dose of the row's occasion (`NaN` when the occasion and the rest of its
+restart period have no dose). `TAD` counts from the most recent dose of the row's restart
+period, `NaN` before its first. The monotonic shift is internal to the prediction engine:
+`TIME`/`T` in `[odes]` and every predictor read the `TIME` as written
+([#1978](https://github.com/FeRx-NLME/ferx-core/issues/1978)), and `TAFD` / `TAD` in
+`[odes]` restart with it ([ODE models](model-file/ode-models.qmd#time-after-reset)).
 
 > **`[derived]` integrals and stacked resets.** Integral columns with an absolute
 > window (`[from, to]` or a periodic `anchor`) are evaluated per occasion in raw

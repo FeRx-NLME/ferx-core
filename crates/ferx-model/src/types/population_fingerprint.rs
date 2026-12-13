@@ -363,6 +363,7 @@ fn subject_print(s: &Subject, occasions_derived: bool) -> SubjectPrint {
         reset_period_times,
         pk_only_covariates,
         reset_times,
+        restart_times,
         reset_covariates,
         cmt_toggles,
         cens,
@@ -413,6 +414,11 @@ fn subject_print(s: &Subject, occasions_derived: bool) -> SubjectPrint {
     r.f64s(pk_only_times);
     r.f64s(pk_only_raw_times);
     r.f64s(reset_times);
+    // The resets that restart `TIME` (#3612): they move where `TAFD` and `TAD` restart.
+    // Only when present, so every population without one keeps the digest it had.
+    if !restart_times.is_empty() {
+        r.f64s(restart_times);
+    }
     // Only when present, so every population without one keeps the digest it had.
     if !cmt_toggles.is_empty() {
         r.len(cmt_toggles.len());

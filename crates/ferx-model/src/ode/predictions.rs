@@ -3442,9 +3442,14 @@ pub fn clamp_negative_predictions(readout: &OdeReadout, predictions: &mut [f64])
 /// steady-state** dose's pre-arrival window is different: the periodic fiction has a prior pulse and
 /// the referent is determined ([`crate::dosing::tad_referent`], #1126). Returns NaN only for a
 /// **dose-free** subject (the sdtab convention).
+///
+/// A reset that restarts `TIME` is a subject start for `TAD` (#3611): only the doses of
+/// `t_start`'s restart period count (`Subject::period_doses`), the fallback included, and a
+/// dose-free period reads `NaN`.
 #[inline]
 pub fn tad_anchor(subject: &Subject, dose_lagtimes: &[f64], t_start: f64) -> f64 {
-    tad_anchor_for(&subject.doses, dose_lagtimes, t_start)
+    let (doses, lags) = subject.period_doses(t_start, dose_lagtimes, 0.0);
+    tad_anchor_for(&doses, &lags, t_start)
 }
 
 /// The dose-list body of [`tad_anchor`], split out so an engine that holds only a `&[DoseEvent]`
@@ -3575,10 +3580,25 @@ pub fn dose_lagtimes_reading(
 pub fn rhs_ext_params_at(
     subject: &Subject, dose_lagtimes: &[f64], pk_params_flat: &[f64], t: f64,
 ) -> [f64; crate::types::EXT_PARAMS_LEN] {
-    let mut ext_params = seed_ext_params(pk_params_flat, subject.tafd_anchor());
-    ext_params[crate::types::MAX_PK_PARAMS + 1] = tad_anchor_for(&subject.doses, dose_lagtimes, t);
-    ext_params[crate::types::TIME_OFFSET_SLOT] = subject.segment_time_offset(t);
+    let mut ext_params = seed_ext_params(pk_params_flat, subject.segment_tafd_anchor(t));
+    write_segment_clocks(&mut ext_params, subject, dose_lagtimes, t);
     ext_params
+}
+
+/// Writes the dose and reset clocks a segment starting at `t_start` reads into `ext_params`:
+/// the `TAD` anchor ([`tad_anchor`]), the reset period's `TIME` offset (#1978) and, for a
+/// subject with a reset that restarts `TIME`, the restart period's `TAFD` anchor (#3612).
+/// Without a restart the `TAFD` slot keeps what the walk seeded (the adaptive driver moves it
+/// to the first realized dose). Every walk writes its clocks here, so none can drift.
+#[inline]
+pub(crate) fn write_segment_clocks(
+    ext_params: &mut [f64], subject: &Subject, dose_lagtimes: &[f64], t_start: f64,
+) {
+    ext_params[TAD_ANCHOR_SLOT] = tad_anchor(subject, dose_lagtimes, t_start);
+    if !subject.restart_times.is_empty() {
+        ext_params[TAFD_ANCHOR_SLOT] = subject.segment_tafd_anchor(t_start);
+    }
+    ext_params[crate::types::TIME_OFFSET_SLOT] = subject.segment_time_offset(t_start);
 }
 
 /// Earliest dose record time, or `+∞` when there are no doses.
@@ -3699,6 +3719,8 @@ pub fn unanchored_dose_clock_error(
     )?;
     let slot = dependence.slot_names();
     let reads = clock_window_reads(subject, t_start, t_end);
+    let h = DoseHistory::at(subject, t_start);
+    let (since, owner) = (h.since.as_deref().unwrap_or("in this run"), h.owner);
     // The state went non-finite (the precondition), so the opener turns on the cause alone:
     // without it, it would blame the clock for a divergence it did not cause (see the doc
     // comment).
@@ -3706,12 +3728,12 @@ pub fn unanchored_dose_clock_error(
         format!(
             "ode_predictions_adaptive: the segment ({t_start}, {t_end}] integrated to a \
              non-finite state, and the [odes] RHS reads {slot}, which has no referent there: no \
-             dose has been given in this run."
+             dose has been given {since}."
         )
     } else {
         format!(
             "ode_predictions_adaptive: over the segment ({t_start}, {t_end}] the [odes] RHS \
-             reads {slot}, which has no referent there: no dose has been given in this run. \
+             reads {slot}, which has no referent there: no dose has been given {since}. \
              The derivative it computes there changes when that clock is anchored, so the \
              trajectory depends on a dose time this run does not have. {CLOCK_COMPARISON_NOTE}"
         )
@@ -3720,11 +3742,50 @@ pub fn unanchored_dose_clock_error(
         "{opener} {reads} Where the record contains a dose, the \
          static engines anchor such a window at the first one — a dose a reactive run has \
          not decided yet, and may never decide — so this driver refuses the window rather \
-         than read one out of the future. Give the subject a pre-scheduled base regimen, or \
-         have the controller dose at a decision at or before the subject's first record; a \
-         controller that never doses leaves a model reading {slot} unanchored for the whole \
-         run."
+         than read one out of the future. Give the {owner} a pre-scheduled base regimen, or \
+         have the controller dose at a decision at or before the {owner}'s first record; a \
+         controller that never doses leaves a model reading {slot} unanchored {until}.",
+        until = h.until,
     ))
+}
+
+/// Where the dose history a refused clock window lacks a dose in starts (#3612): the run's
+/// start, or the latest reset at or before the window that restarts `TIME`, after which `TAFD`
+/// and `TAD` read only that restart period's doses. The phrases the #1572 messages use.
+struct DoseHistory {
+    /// Whether the window sits behind a reset that restarts `TIME`.
+    restarted: bool,
+    /// Completes "no dose has been given …" after a restart; `None` before any.
+    since: Option<String>,
+    /// Whose first record a pre-scheduled dose or a decision must reach: the subject's, or the
+    /// restart period's.
+    owner: &'static str,
+    /// How long a controller that never doses leaves the clock unanchored.
+    until: &'static str,
+}
+
+impl DoseHistory {
+    fn at(subject: &Subject, t_start: f64) -> Self {
+        let restart = subject.period_bounds(t_start).0;
+        if !restart.is_finite() {
+            return DoseHistory {
+                restarted: false,
+                since: None,
+                owner: "subject",
+                until: "for the whole run",
+            };
+        }
+        let written = restart - subject.segment_time_offset(restart);
+        DoseHistory {
+            restarted: true,
+            since: Some(format!(
+                "since TIME restarted at the reset written at TIME={written} (t={restart}), \
+                 where TAFD and TAD restart with it"
+            )),
+            owner: "restart period",
+            until: "until the next reset that restarts TIME",
+        }
+    }
 }
 
 /// The sentence both openers that blame a comparison share: how a finite run can depend on an
@@ -3800,15 +3861,20 @@ pub fn unanchored_dose_clock_error_at_dose(
     let slot = dependence.slot_names();
     let (t_start, t_end) = (window.t_start, window.t_end);
     let reads = clock_window_reads(subject, t_start, t_end);
+    let h = DoseHistory::at(subject, t_start);
+    let (since, owner) = (h.since.as_deref().unwrap_or("yet"), h.owner);
+    // Before any restart the run's first dose; after one, that period's first (the driver
+    // drops a window still pending at the next restart).
+    let first = if h.restarted { "this run gave in that period" } else { "this run gave" };
     Some(format!(
         "ode_predictions_adaptive: over the segment ({t_start}, {t_end}] the [odes] RHS reads \
-         {slot}, which had no referent there: no dose had been given yet. The derivative it \
-         computes there changes when that clock is anchored at the first dose this run gave, \
+         {slot}, which had no referent there: no dose had been given {since}. The derivative \
+         it computes there changes when that clock is anchored at the first dose {first}, \
          at t={dose_time}, which is where the static engines anchor that window on the \
          realized schedule. {CLOCK_COMPARISON_NOTE} {reads} The window was integrated before \
          the controller decided that dose, so this driver refuses the run rather than return a \
-         trajectory the dose's own clock contradicts. Give the subject a pre-scheduled base \
-         regimen, or have the controller dose at a decision at or before the subject's first \
+         trajectory the dose's own clock contradicts. Give the {owner} a pre-scheduled base \
+         regimen, or have the controller dose at a decision at or before the {owner}'s first \
          record."
     ))
 }
@@ -4411,11 +4477,9 @@ pub fn integrate_segment(
         return Vec::new();
     }
 
-    // Update TAD anchor (slot MAX_PK_PARAMS+1): last effective dose time
-    // before this segment, SS-aware (gives TAD = t - last_dose_eff).
-    ext_params[TAD_ANCHOR_SLOT] = tad_anchor(subject, dose_lagtimes, t_start);
-    // The reset period's clock offset, so `TIME` in `[odes]` reads as written (#1978).
-    ext_params[crate::types::TIME_OFFSET_SLOT] = subject.segment_time_offset(t_start);
+    // TAD anchor (last effective dose before this segment, SS-aware), the reset period's
+    // `TIME` offset (#1978) and the restart period's `TAFD` anchor (#3612).
+    write_segment_clocks(ext_params, subject, dose_lagtimes, t_start);
 
     // Integrate. If any infusions are active in this segment, wrap
     // the user RHS so it adds `+rate` to each infusion's compartment.
@@ -6565,6 +6629,12 @@ pub fn ode_predictions_adaptive_impl(
         .map(|mon| AdaptiveWindowAucs::new(decision_times, mon));
     while k < break_times.len() {
         let t_start = break_times[k];
+        // A restart starts a new dose history (#3612). Windows still pending from the period
+        // it ends saw no dose there and read `NaN`, as in `predict()`; drop them before this
+        // break's decision hook, or a dose given at the restart is judged against them.
+        if shadow.restart_times.contains(&t_start) {
+            pending_clock_windows.clear();
+        }
         if t_start >= t_base0 - EVENT_MATCH_TOL {
             started = true;
         }
@@ -7332,6 +7402,12 @@ pub fn ode_predictions_adaptive_impl(
                 // requests the trajectory's soft samples on the probe grid. Every other segment
                 // passes `&[]`, which is the solve it always was, bit for bit. A zero-length
                 // segment integrates nothing, so it has nothing to hold.
+                // The restart period's `TAFD` anchor (#3612), before the probe reads it: a
+                // window before the period's first realized dose is then held here, not left
+                // to the frozen-schedule verifier.
+                if !shadow.restart_times.is_empty() {
+                    ext_params[TAFD_ANCHOR_SLOT] = shadow.segment_tafd_anchor(t_start);
+                }
                 let clock_candidates = if (t_end - t_start).abs() >= 1e-15 {
                     unanchored_clock_candidates(
                         ode,
@@ -8596,10 +8672,8 @@ pub fn event_driven_walk(
                          auto_state: &mut OdeAutoSwitchState|
      -> Vec<crate::ode::solver::SolPoint> {
         let (cur_t, t_event) = seg;
-        let last_dose_eff_ed = tad_anchor_for(&subject.doses, &dose_lagtimes, cur_t);
-        let mut ext_params_ed = seed_ext_params(&pk_now.values, subject.tafd_anchor());
-        ext_params_ed[crate::types::MAX_PK_PARAMS + 1] = last_dose_eff_ed;
-        ext_params_ed[crate::types::TIME_OFFSET_SLOT] = subject.segment_time_offset(cur_t);
+        let mut ext_params_ed = seed_ext_params(&pk_now.values, subject.segment_tafd_anchor(cur_t));
+        write_segment_clocks(&mut ext_params_ed, subject, &dose_lagtimes, cur_t);
 
         // Wrap the user RHS so any infusion fully spanning
         // [cur_t, t_event] contributes `+rate` to its compartment.
@@ -9343,8 +9417,7 @@ pub fn ode_predictions_with_states(
         // TAD anchor: last effective dose time before this segment, SS-aware.
         // For SS doses, rem_euclid maps the elapsed time back into [0, II) so
         // TAD stays within one dosing interval — matching ode_predictions.
-        ext_params[crate::types::MAX_PK_PARAMS + 1] = tad_anchor(subject, &dose_lagtimes, t_start);
-        ext_params[crate::types::TIME_OFFSET_SLOT] = subject.segment_time_offset(t_start);
+        write_segment_clocks(&mut ext_params, subject, &dose_lagtimes, t_start);
 
         active_infusions.retain(|(_, _, e, _)| *e > t_start + 1e-12);
         // Resolve each active infusion to (cmt_idx, F·rate, t_start, t_end) for
@@ -9926,8 +9999,7 @@ pub fn apply_segment_boundary(
     ext_params[..copy_n].copy_from_slice(&pk[..copy_n]);
     // TAD anchor: SS-aware, matching ode_predictions (rem_euclid wraps the elapsed
     // time back into [0, II)).
-    ext_params[crate::types::MAX_PK_PARAMS + 1] = tad_anchor(subject, dose_lagtimes, t_start);
-    ext_params[crate::types::TIME_OFFSET_SLOT] = subject.segment_time_offset(t_start);
+    write_segment_clocks(ext_params, subject, dose_lagtimes, t_start);
 
     active_infusions.retain(|(_, _, e, _)| *e > t_start + 1e-12);
     // Resolve to (cmt_idx, F·rate, t_start, t_end) for the seam's time-gated

@@ -174,6 +174,10 @@ pub trait SubjectInternal: sealed::Sealed + Sized {
     fn time_after_dose_at(&self, obs_t: f64) -> f64;
     fn time_after_dose_at_or_before(&self, j: usize) -> f64;
     fn sdtab_tafd_at(&self, t: f64) -> f64;
+    fn period_doses<'a>(
+        &'a self, t: f64, lags: &'a [f64],
+    ) -> (std::borrow::Cow<'a, [DoseEvent]>, std::borrow::Cow<'a, [f64]>);
+    fn observes_a_dose_free_period(&self) -> bool;
 }
 impl SubjectInternal for Subject {
     fn has_effective_resets(&self) -> bool {
@@ -232,6 +236,14 @@ impl SubjectInternal for Subject {
     }
     fn sdtab_tafd_at(&self, t: f64) -> f64 {
         Subject::sdtab_tafd_at(self, t)
+    }
+    fn period_doses<'a>(
+        &'a self, t: f64, lags: &'a [f64],
+    ) -> (std::borrow::Cow<'a, [DoseEvent]>, std::borrow::Cow<'a, [f64]>) {
+        Subject::period_doses(self, t, lags, 0.0)
+    }
+    fn observes_a_dose_free_period(&self) -> bool {
+        Subject::observes_a_dose_free_period(self)
     }
 }
 impl sealed::Sealed for Subject {}
@@ -645,6 +657,7 @@ pub trait OdeRhsProgramInternal: sealed::Sealed + Sized {
     fn has_indiv_param(&self, i: usize) -> bool;
     fn pk_reads_model_time(&self) -> bool;
     fn pk_reads_tafd(&self) -> bool;
+    fn pk_reads_tad(&self) -> bool;
     fn pk_reads_solver_time(&self) -> bool;
     fn pk_reads_absolute_time(&self) -> bool;
     fn eval_rhs_g<T: crate::sens::num::vm::VmNum>(
@@ -691,6 +704,9 @@ impl OdeRhsProgramInternal for OdeRhsProgram {
     }
     fn pk_reads_tafd(&self) -> bool {
         OdeRhsProgram::pk_reads_tafd(self)
+    }
+    fn pk_reads_tad(&self) -> bool {
+        OdeRhsProgram::pk_reads_tad(self)
     }
     fn pk_reads_solver_time(&self) -> bool {
         OdeRhsProgram::pk_reads_solver_time(self)

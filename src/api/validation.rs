@@ -7586,6 +7586,7 @@ pub(crate) fn check_model_data_warnings_rule(
     // moves within an occasion. The error half rides the fatal list.
     diags.extend(check_kappa_weight_variation(model, population));
     diags.extend(output_mixnum_is_class(model, population));
+    diags.extend(dose_clock_without_a_dose(model, population));
     diags.extend(residual_correlation_inert(model, population));
     diags.extend(residual_correlation_partly_confounded(model, population, iov_rule));
     diags.extend(residual_correlation_partly_confounded_eta(
@@ -9238,6 +9239,57 @@ pub(crate) fn bind_for_check(
 ) -> Result<(), Diagnostic> {
     crate::levels::bind_theta_levels_diag(parsed, model_text, population)?;
     crate::covariate_stats::bind_covariate_stats_diag(parsed, model_text, population)
+}
+
+/// `W_DOSE_CLOCK_NO_DOSE` (#3612): the `[odes]` RHS reads `TAFD` or `TAD` and some subject has
+/// an observation in a dose history with no dose: a subject with no dose at all, or a restart
+/// period (from a reset that restarts `TIME` to the next) with none, a washout. Both clocks have
+/// no value there, so every engine reads them as `NaN` and the predictions there are `NaN`. A
+/// warning, not a refusal: a model that reads the clock only in a branch the data never take
+/// is fine (#1534), and a comparison on `NaN` answers one way rather than failing, so the
+/// message claims nothing about the objective.
+fn dose_clock_without_a_dose(model: &CompiledModel, population: &Population) -> Option<Diagnostic> {
+    let prog = model.ode_spec.as_ref()?.rhs_program.as_ref()?;
+    let clocks = match (prog.pk_reads_tafd(), prog.pk_reads_tad()) {
+        (true, true) => "TAFD and TAD",
+        (true, false) => "TAFD",
+        (false, true) => "TAD",
+        (false, false) => return None,
+    };
+    let (mut no_dose, mut washout) = (Vec::new(), Vec::new());
+    for s in population.subjects.iter().filter(|s| s.observes_a_dose_free_period()) {
+        if s.doses.is_empty() { &mut no_dose } else { &mut washout }.push(s.id.as_str());
+    }
+    let ids = |v: &[&str]| {
+        let shown: Vec<&str> = v.iter().take(5).copied().collect();
+        let more = if v.len() > 5 { format!(" and {} more", v.len() - 5) } else { String::new() };
+        format!("{} ({}{more})", v.len(), shown.join(", "))
+    };
+    let mut cases = Vec::new();
+    if !no_dose.is_empty() {
+        cases.push(format!("subject(s) with no dose: {}", ids(&no_dose)));
+    }
+    if !washout.is_empty() {
+        cases.push(format!(
+            "subject(s) with an observation in a period that has no dose, before their first \
+             dose or after a reset that restarts TIME (an EVID=3/4 row written before the \
+             record above it) and before the next: {}",
+            ids(&washout)
+        ));
+    }
+    if cases.is_empty() {
+        return None;
+    }
+    Some(Diagnostic::warning(
+        "W_DOSE_CLOCK_NO_DOSE",
+        format!(
+            "W_DOSE_CLOCK_NO_DOSE: the [odes] right-hand side reads {clocks}, which counts from \
+             the doses of the current dose history; a reset that restarts TIME starts a new one. \
+             Where that history has no dose the clock has no value and reads NaN, so the \
+             predictions that depend on it there are NaN: {}.",
+            cases.join("; ")
+        ),
+    ))
 }
 
 /// `W_OUTPUT_MIXNUM_IS_CLASS` (#2784): `[output] MIXNUM` on a `[mixture]` model whose

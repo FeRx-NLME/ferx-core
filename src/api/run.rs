@@ -639,6 +639,7 @@ pub fn run_model_simulate_with_overrides(
             reset_period_times: Vec::new(),
             pk_only_covariates: Vec::new(),
             reset_times: Vec::new(),
+            restart_times: Vec::new(),
             reset_covariates: Vec::new(),
             cmt_toggles: Vec::new(),
             cens: vec![0; n_gauss],

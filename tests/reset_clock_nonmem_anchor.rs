@@ -118,6 +118,11 @@ fn ferx_ofv(model: &str, data: &str) -> f64 {
 /// 150× below the finite difference's, so a binary endpoint falling back to a stencil fails
 /// here.
 const OFV_TOL_ODE: f64 = 5e-7;
+/// `reset_clock_tad` (#3612): measured on macOS arm64 |ΔOFV| 6.6e-9 and worst relative IPRED
+/// gap 4.5e-9; each bound sits ≥ 15× above. Before #3612 (per-subject clocks): ΔOFV 9.68,
+/// IPRED 0.124.
+const OFV_TOL_TAD: f64 = 1e-7;
+const IPRED_TOL_TAD: f64 = 1e-7;
 #[cfg(feature = "survival")]
 const OFV_TOL_CAT: f64 = 1e-8;
 #[cfg(feature = "survival")]
@@ -249,6 +254,38 @@ fn ode_matches_nonmem_written() {
 }
 
 // ---------------------------------------------------------------------------------------
+// [odes] reading TAFD and TAD across a restart (#3612, #3611)
+// ---------------------------------------------------------------------------------------
+
+/// `TAFD` and `TAD` restart with a reset that restarts `TIME`: inside a restart period both
+/// read only that period's doses (`reset_clock_tad.ctl` spells them from per-record anchor
+/// columns, `$DES`'s `T` restarting at the reset row). Two doses per period; IDs 1–10 restart
+/// with an `EVID=4` dose, IDs 11–20 with an `EVID=3` row and the period's first dose 3 h later,
+/// so both clocks are read negative in a restarted pre-dose window. Asserts the objective
+/// and every observation's IPRED against NONMEM's table.
+#[test]
+fn tad_matches_nonmem_across_a_restart() {
+    let run = prepare_run(&anchor("reset_clock_tad.ferx"), Some(&anchor("reset_clock_tad.csv")))
+        .expect("the anchor model and dataset load");
+    let r = fit(&run.parsed.model, &run.population, &run.init_params, &run.parsed.fit_options)
+        .expect("the evaluation runs");
+    let d = report("tad/written", r.ofv, nm_ofv("reset_clock_tad"));
+    let (h, rows) = table("reset_clock_tad.tab");
+    let (evid, ipred) = (col(&h, "EVID"), col(&h, "IPRED"));
+    let nm_ipred: Vec<f64> = rows.iter().filter(|r| r[evid] == 0.0).map(|r| r[ipred]).collect();
+    let ferx_ipred: Vec<f64> = r.subjects.iter().flat_map(|s| s.ipred.iter().copied()).collect();
+    assert_eq!(ferx_ipred.len(), nm_ipred.len(), "observation count");
+    let mut worst = 0.0_f64;
+    for (k, (f, n)) in ferx_ipred.iter().zip(&nm_ipred).enumerate() {
+        assert!(f.is_finite() && n.is_finite(), "row {k}: ferx {f} NONMEM {n}");
+        worst = worst.max((f - n).abs() / n.abs().max(1e-3));
+    }
+    eprintln!("tad/written: worst IPRED relative gap {worst:.3e}");
+    assert!(d <= OFV_TOL_TAD, "tad |dOFV| {d:.3e}");
+    assert!(worst <= IPRED_TOL_TAD, "tad: worst IPRED relative gap {worst:.3e}");
+}
+
+// ---------------------------------------------------------------------------------------
 // [binary_model] and [event_model] reading TIME
 // ---------------------------------------------------------------------------------------
 
@@ -341,4 +378,55 @@ fn predict_survival_reads_the_written_time_after_a_restart() {
     eprintln!("predict_survival period 2 vs 1: worst relative gap {worst:.3e}");
     // Measured 9.5e-16 (macOS arm64); the mutations below move it to O(1).
     assert!(worst <= 1e-13, "period 2 vs period 1: {worst:.3e}");
+}
+
+/// #3612, #3611: a hazard reading `TAFD` or `TAD` restarts with the clock too. The same
+/// two-period data and model as above, with `GAM * TIME` read as `GAM * TAFD` or
+/// `GAM * TAD`: period 2 predicts what period 1 does. Mutation: drop the restart period's
+/// `TAFD` write in `write_segment_clocks` and seed the hazard readout's `TAFD` with the
+/// subject's first dose (`rhs_ext_params_at`).
+#[cfg(feature = "survival")]
+#[test]
+fn predict_survival_reads_the_dose_clocks_after_a_restart() {
+    let mut csv = String::from("ID,TIME,DV,AMT,EVID,CMT,MDV\n");
+    for evid in [1, 4] {
+        csv.push_str(&format!("1,0,.,100,{evid},1,1\n"));
+        for t in [1, 6, 12] {
+            csv.push_str(&format!("1,{t},5.0,.,0,1,0\n"));
+        }
+        csv.push_str("1,20,0,.,0,2,0\n");
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("d.csv");
+    std::fs::write(&data, csv).unwrap();
+    let base = std::fs::read_to_string(anchor("reset_clock_tte_eval.ferx")).unwrap();
+    for clock in ["TAFD", "TAD"] {
+        let src = base.replace("exp(GAM * TIME)", &format!("exp(GAM * {clock})"));
+        assert_ne!(src, base, "premise: the hazard reads the clock");
+        let m = dir.path().join(format!("{clock}.ferx"));
+        std::fs::write(&m, src).unwrap();
+        let run = prepare_run(m.to_str().unwrap(), Some(data.to_str().unwrap())).expect("loads");
+        let r = run.population.subjects[0].reset_times[0];
+        let p1 = [0.5, 3.0, 9.0, 15.0];
+        let grid: Vec<f64> = p1.iter().copied().chain(p1.iter().map(|t| r + t)).collect();
+        let rows = ferx_core::predict_survival(
+            &run.parsed.model,
+            &run.population,
+            &run.init_params,
+            &grid,
+        )
+        .expect("predict_survival");
+        let at = |t: f64| rows.iter().find(|x| x.time == t).unwrap_or_else(|| panic!("row {t}"));
+        let mut worst = 0.0f64;
+        for t in p1 {
+            let (a, b) = (at(t), at(r + t));
+            for (x, y) in [(a.cum_hazard, b.cum_hazard), (a.hazard, b.hazard)] {
+                let err = ((y - x) / x).abs();
+                assert!(err.is_finite() && x > 0.0, "{clock} at {t}: {x} vs {y}");
+                worst = worst.max(err);
+            }
+        }
+        eprintln!("predict_survival `{clock}` period 2 vs 1: worst relative gap {worst:.3e}");
+        assert!(worst <= 1e-13, "{clock}: period 2 vs period 1: {worst:.3e}");
+    }
 }

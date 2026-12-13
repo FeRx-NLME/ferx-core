@@ -756,13 +756,26 @@ model reads still follow the data as written
 - `TIME` in a `[binary_model]` or `[count_model]` predictor and in an
   `[event_model] hazard =` is the record's written `TIME`, as in NONMEM's `$ERROR`.
 
-`TAFD` and `TAD` inside `[odes]` are unchanged. `TAFD` counts from the subject's first dose
-on the internal clock, so after a restart it includes the shift and does not restart with
-`TIME` or match the sdtab `TAFD` column. `TAD` counts from the most recent dose, across
-resets.
+A reset that restarts `TIME` also starts a new dose history for `TAFD` and `TAD`
+([#3612](https://github.com/FeRx-NLME/ferx-core/issues/3612),
+[#3611](https://github.com/FeRx-NLME/ferx-core/issues/3611)). Inside a restart period, from
+one such reset to the next, both read only that period's doses, and every reader keeps the
+convention it has at a subject's start:
 
-The NONMEM 7.5.1 anchors are `nonmem_anchor/reset_clock_*` and
-`tests/reset_clock_nonmem_anchor.rs`.
+| Window in a restarted period | `[odes]` | sdtab and `[derived]` |
+|---|---|---|
+| after the period's first dose | `TAFD` from the period's first dose, `TAD` from its latest | the same |
+| before it | both negative, counted to the period's first dose | `TAFD` negative, `TAD` `NaN` |
+| a period with no dose (a washout) | both `NaN`, with `W_DOSE_CLOCK_NO_DOSE` | both `NaN` |
+
+No value depends on the gap the reader leaves between periods. A reset that does not
+restart `TIME` (a later `EVID=3`, or one tied with the record before it) changes neither
+clock in `[odes]`; the sdtab `TAFD` still counts per occasion from every reset. In
+`simulate_adaptive()` a controller dose can be a period's first, and a window before it is
+judged as one before a subject's first dose.
+
+The anchors are `nonmem_anchor/reset_clock_*` and `tests/reset_clock_nonmem_anchor.rs`
+(NONMEM 7.5.1 for `TIME`, 7.6.0 for `TAFD` / `TAD`).
 
 ::: {.callout-warning}
 ## Affects results from ferx 0.3.0 and earlier
