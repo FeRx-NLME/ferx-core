@@ -1897,7 +1897,7 @@ fn order_dose_after_record_ties(
         // tie's own (see the doc).
         let prev = events.iter().copied().rfind(|&u| u < t.next_down());
         if let Some(u) = prev.filter(|&u| u >= below) {
-            return Err(TieRefusal::TooClose(t, u));
+            return Err(TieRefusal::TooClose(t, u, below));
         }
         // What sits one ULP below the tie goes below its lowest group, and a reset or
         // pk-only row at the tie to that group.
@@ -1932,8 +1932,8 @@ fn order_dose_after_record_ties(
 /// Why `order_dose_after_record_ties` refuses a tie, with the tie's engine time.
 enum TieRefusal {
     /// Another event, at the second engine time, lies within the span the tie's groups
-    /// move below it.
-    TooClose(f64, f64),
+    /// move below it, down to the third.
+    TooClose(f64, f64, f64),
     /// The tie needs a group and holds a compartment on/off row.
     Toggle(f64),
 }
@@ -3815,25 +3815,26 @@ fn parse_subject(
     .map_err(|r| match r {
         // The colliding event written at the tie's own `TIME` is a record the #3470 shift
         // left `RESET_TIE_GAP` before a reset there; rounding cannot separate the two.
-        TieRefusal::TooClose(t, u) if written(u) == written(t) => {
+        TieRefusal::TooClose(t, u, below) if written(u) == written(t) => {
+            let (shift, reach) = (t - u, t - below);
             let t = written(t);
             format!(
                 "E_TIE_TOO_CLOSE: subject {id}: at `TIME` {t} a reset is listed after another \
-                 record, so ferx runs the reset and the rows after it {RESET_TIE_GAP} later. \
+                 record, so ferx runs the reset and the rows after it {shift:.1e} later. \
                  A dose there is listed after a record that must not see it, and the records \
-                 before that dose would have to run {RESET_TIE_GAP} earlier, back onto the \
+                 before that dose would have to run {reach:.1e} earlier, back onto the \
                  record before the reset, so ferx cannot order the rows between the reset and \
                  the dose. Give the reset its own `TIME`."
             )
         }
-        TieRefusal::TooClose(t, _) => {
+        TieRefusal::TooClose(t, _, below) => {
+            let reach = t - below;
             let t = written(t);
             format!(
                 "E_TIE_TOO_CLOSE: subject {id}: at `TIME` {t} a dose is listed after a \
                  co-timed record that must not see it, so ferx runs the records before that \
-                 dose {RESET_TIE_GAP} earlier, and another event of the subject was written \
-                 within {RESET_TIE_GAP} before {t}. Round the two `TIME`s apart or onto one \
-                 value."
+                 dose up to {reach:.1e} earlier, and another event of the subject was written \
+                 within {reach:.1e} before {t}. Round the two `TIME`s apart or onto one value."
             )
         }
         TieRefusal::Toggle(t) => {

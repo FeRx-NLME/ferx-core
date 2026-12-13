@@ -5813,8 +5813,8 @@ fn interleaved_groups_stay_two_ulps_apart_at_large_times() {
 fn assert_too_close_before(err: &str) {
     assert!(err.starts_with("E_TIE_TOO_CLOSE"), "{err}");
     assert!(err.contains("at `TIME` 4 a dose is listed after a co-timed record"), "{err}");
-    assert!(err.contains("runs the records before that dose 0.0000000001 earlier"), "{err}");
-    assert!(err.contains("was written within 0.0000000001 before 4."), "{err}");
+    assert!(err.contains("runs the records before that dose up to 1.0e-10 earlier"), "{err}");
+    assert!(err.contains("was written within 1.0e-10 before 4."), "{err}");
     assert!(err.contains("Round the two `TIME`s apart or onto one value."), "{err}");
     assert!(!err.contains("either side") && !err.contains("reset"), "{err}");
 }
@@ -5857,11 +5857,34 @@ fn a_tie_that_would_reach_back_past_a_shifted_reset_is_refused_as_such() {
         let case = format!("CMT {cmt} AMT {amt}: {err}");
         assert!(err.starts_with("E_TIE_TOO_CLOSE"), "{case}");
         assert!(err.contains("at `TIME` 4 a reset is listed after another record"), "{case}");
-        assert!(err.contains("runs the reset and the rows after it 0.0000000001 later."), "{case}");
+        assert!(err.contains("runs the reset and the rows after it 1.0e-10 later."), "{case}");
+        assert!(err.contains("would have to run 1.0e-10 earlier, back onto the"), "{case}");
         assert!(err.contains("cannot order the rows between the reset and the dose."), "{case}");
         assert!(err.contains("Give the reset its own `TIME`."), "{case}");
         assert!(!err.contains("Round the two"), "{case}");
     }
+    // From `TIME` 2^19 the shift is two ULPs, not the gap, and the message says so
+    // (#3597 review r1, row 4).
+    let t = 1e6_f64;
+    let rows = format!(
+        "1,0,.,1,100,1,1\n1,{t},5,0,.,3,0\n1,{t},.,4,.,1,1\n1,{t},6,0,.,3,0\n1,{t},.,1,20,1,1\n"
+    );
+    let err = routed(&rows, &count).unwrap_err();
+    assert!(err.contains("runs the reset and the rows after it 2.3e-10 later."), "{err}");
+    assert!(err.contains("would have to run 3.5e-10 earlier, back onto the"), "{err}");
+}
+
+/// The span `E_TIE_TOO_CLOSE` names is the one the groups move: one gap per group, at
+/// least two ULPs each, so with two groups below the tie an event 1.5e-10 before it is
+/// refused, and the message says 2.0e-10, not the single gap (#3597 review r1, row 2).
+#[test]
+fn a_tie_too_close_names_the_span_its_groups_move() {
+    let tie = "1,4,.,1,20,1,1\n1,4,5,0,.,1,0\n1,4,.,1,20,1,1\n1,4,6,0,.,1,0\n1,4,.,1,20,1,1\n";
+    let rows = format!("1,0,.,1,100,1,1\n1,3.99999999985,7,0,.,1,0\n{tie}");
+    let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
+    let err = read_nonmem_csv(f.path(), None, None).unwrap_err();
+    assert!(err.contains("runs the records before that dose up to 2.0e-10 earlier"), "{err}");
+    assert!(err.contains("was written within 2.0e-10 before 4."), "{err}");
 }
 
 /// An observation between two doses at a tie that also holds an on/off row is refused:
