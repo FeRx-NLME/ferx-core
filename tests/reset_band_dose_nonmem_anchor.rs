@@ -13,18 +13,24 @@
 //!
 //! * ID 1: reset, event at 6, dose at 6 + 1e-13 (the case). ID 2: no dose (the control).
 //!   The history is the same and the event reads the reset, `h = H0`, so the pair differs
-//!   by 0. Before #3599 ferx read the dose, `h = H0·e`: −2 in −2LL.
+//!   by 0. With #3599's successor bound reverted (B), ferx read the dose, `h = H0·e`: −2.
 //! * ID 3: reset, dose at 6 + 1e-13, event at 7. ID 4: no dose (the control). The dose
 //!   raises `h` on `(6, 7]`, so this pair straddles the dose on NONMEM's own numbers.
+//!
+//! On the merge-base `a7e73f863^1` ferx gave −2 and −9.8e-15: the dose fired at the reset's
+//! break (B) and the reset fired again at the dose's own break and wiped it (C), so ID 3 lost
+//! the dose. B alone reddens the first pair only; C alone reddens neither (one dose: the reset
+//! re-fires before it on its break; C needs two doses, G5 in `reset_band_tests.rs`).
 //!
 //! A likelihood (`F_FLAG=1`) carries other additive constants in NONMEM than in ferx, so
 //! the compared object is the difference of the subjects' objective terms within each
 //! pair, which cancels them. NONMEM: 0 and −1.6380778651. A third computation outside both
-//! engines (mpmath, 40 digits: η̂ by root-finding, the exact Laplace Hessian, the hazard
-//! integral by quadrature) gives −1.6380787176836889 for ID 3 − ID 4. ferx matches it to
-//! 2.9e-13; NONMEM is 8.5e-7 off, the cost of its numerical Laplace Hessian (NM-TRAN supplies
-//! `NUMERICAL SLOW` with `LAPLACE INTER`). ID 1 − ID 2 has the same history on both sides, so
-//! it cancels and NONMEM's 0 is exact.
+//! engines (`nonmem_anchor/reset_band_dose_exact.py`, mpmath at 40 digits: η̂ by
+//! root-finding, the Laplace second derivative by `mpmath.diff`, the hazard integral by
+//! quadrature) gives −1.6380787176836889 for ID 3 − ID 4. ferx matches it to 2.9e-13; NONMEM
+//! is 8.5e-7 off, which we attribute to its numerical Laplace Hessian (NM-TRAN supplies
+//! `NUMERICAL SLOW` with `LAPLACE INTER`, WARNING 66). ID 1 − ID 2 has the same records on
+//! both sides, so the error cancels and NONMEM's 0 is exact.
 //!
 //! Tier 2: one `fit()` at `maxiter = 0`.
 
@@ -33,6 +39,7 @@
 use ferx_core::api::read_population_for;
 use ferx_core::fit;
 use ferx_core::parser::model_parser::parse_full_model;
+use ferx_core::types::ObsRecord;
 
 const NAME: &str = "reset_band_dose";
 
@@ -61,22 +68,30 @@ fn a_read_on_a_reset_ignores_a_dose_later_in_its_band() {
     assert_eq!(s1.reset_times, vec![6.0], "ID 1 reset");
     let gap = s1.doses.last().unwrap().time - 6.0;
     assert!(gap > 0.0 && gap < 1e-12, "ID 1 dose gap {gap}");
+    // And the event stays on the reset: moved to `6⁻` it would be G1, a different defect (A).
+    let event: Vec<f64> = s1
+        .obs_records
+        .iter()
+        .filter_map(|r| if let ObsRecord::Event { time, .. } = r { Some(*time) } else { None })
+        .collect();
+    assert_eq!(event, vec![6.0], "ID 1 event");
     let r =
         fit(&parsed.model, &pop, &parsed.model.default_params, &parsed.fit_options).expect("fit");
     let ferx: Vec<f64> = r.subjects.iter().map(|s| s.ofv_contribution).collect();
     let nm = nonmem_obj();
     assert_eq!(ferx.len(), 4, "subjects");
     assert_eq!(nm.len(), 4, "NONMEM subjects");
-    // The dose pair straddles the dose on NONMEM's own numbers.
-    assert!((nm[2] - nm[3]).abs() > 0.5, "NONMEM ID 3 − ID 4: {}", nm[2] - nm[3]);
+    // The dose pair straddles the dose on NONMEM's own numbers, and NONMEM agrees with the
+    // exact value: measured 8.53e-7 (its numerical Hessian, see above), bound 2e-6.
+    let nm_34 = nm[2] - nm[3];
+    assert!(nm_34.abs() > 0.5, "NONMEM ID 3 − ID 4: {nm_34}");
+    assert!((nm_34 - ID3_MINUS_ID4_EXACT).abs() < 2e-6, "NONMEM ID 3 − ID 4 {nm_34} vs exact");
     let d = |v: &[f64], a: usize, b: usize| v[a] - v[b];
     let rows = [
         // (pair, ferx Δ, reference Δ, bound). ID 1 − ID 2: NONMEM, exact by cancellation;
-        // measured 0.0. ID 3 − ID 4 against the exact value: measured 2.9e-13 (bound 1e-9);
-        // against NONMEM: measured 8.53e-7, its numerical Hessian (bound 2e-6).
+        // measured 0.0. ID 3 − ID 4 against the exact value: measured 2.9e-13 (bound 1e-9).
         ("ID 1 − ID 2 vs NONMEM", d(&ferx, 0, 1), d(&nm, 0, 1), 1e-9),
         ("ID 3 − ID 4 vs exact", d(&ferx, 2, 3), ID3_MINUS_ID4_EXACT, 1e-9),
-        ("ID 3 − ID 4 vs NONMEM", d(&ferx, 2, 3), d(&nm, 2, 3), 2e-6),
     ];
     let mut bad = Vec::new();
     for (name, got, want, tol) in rows {
