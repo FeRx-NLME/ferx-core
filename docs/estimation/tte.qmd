@@ -1047,8 +1047,10 @@ of them: where most replicate curves have ended at 0, the band can still sit abo
 result's `warnings` carry `W_VPC_EMPTY_STRATUM` with the reason: fewer subjects than
 `min_at_risk` (`vpc_kmmc()`), every grid time past the last time of every replicate curve
 (a `VpcGrid::Times` grid placed too late), or too few replicate curves defined at any grid
-time. The `Auto` and `AllSteps` grids start at 0, where every replicate is defined, so
-`vpc_tte()` and `vpc_rtte()` raise it only for a `VpcGrid::Times` grid. An empty
+time. `vpc_cif()` reads its all-cause band, which every cause band of the stratum shares,
+and raises one per stratum. The `Auto` and `AllSteps` grids start at 0, where every
+replicate is defined, so `vpc_tte()`, `vpc_rtte()` and `vpc_cif()` raise it only for a
+`VpcGrid::Times` grid. An empty
 `VpcGrid::Times` grid is refused.
 
 ### Censoring in the replicates
