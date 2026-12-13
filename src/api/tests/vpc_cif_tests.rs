@@ -442,7 +442,7 @@ use super::super::vpc_tte::empty_stratum_warnings;
 /// `vpc_tte`'s zero sentence and the one `vpc_cif` puts in its place.
 const KM_ZERO: &str = " A Kaplan–Meier curve ends at its last time, also where it has reached 0.";
 const CIF_ZERO: &str = " A cumulative incidence curve ends where its all-cause curve does: at its \
-                        last time, also where every subject has had an event.";
+                        last time, also where every subject still at risk has had an event.";
 
 /// Fixture P1 of #2947 through both drivers: 30 subjects with events at `0.1·i`,
 /// λ = 0.5, no IIV, `H = 30`, 20 replicates, seed 7. With one cause the two drivers

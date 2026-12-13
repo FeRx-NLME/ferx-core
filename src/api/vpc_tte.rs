@@ -30,9 +30,8 @@
 //! data cut at `H` first. At every time up to `H` the curve and its band are the same
 //! either way. What changes: the raw `observed` curve now ends at `H` instead of running
 //! past the band; `obs_on_grid` at a [`VpcGrid::Times`] point past `H` is now `None`;
-//! and [`VpcGrid::Auto`] or [`VpcGrid::AllSteps`] can gain the point `H` itself, since
-//! the observed curve now steps there (the last even point is not always `H` to the
-//! bit). With `sim.horizon` unset `H` is the latest record and nothing is cut.
+//! and [`VpcGrid::AllSteps`] can gain the point `H` itself, since the observed curve now
+//! steps there. [`VpcGrid::Auto`] always ends at `H` exactly (#2957). With `sim.horizon` unset `H` is the latest record and nothing is cut.
 
 use super::simulate::simulate_with_options_impl;
 use super::{SimulateOptions, SimulationResult};
@@ -626,7 +625,7 @@ pub(super) fn empty_stratum_warning<'a>(
         Entry::Tte => " A Kaplan–Meier curve ends at its last time, also where it has reached 0.",
         Entry::Cif => {
             " A cumulative incidence curve ends where its all-cause curve does: at its last \
-             time, also where every subject has had an event."
+             time, also where every subject still at risk has had an event."
         }
         _ => "",
     };
