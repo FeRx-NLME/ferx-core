@@ -331,10 +331,11 @@ fn predict_survival_reads_the_written_time_after_a_restart() {
     let mut worst = 0.0f64;
     for t in p1 {
         let (a, b) = (at(t), at(r + t));
-        assert!(a.cum_hazard > 0.0 && a.hazard > 0.0 && a.cum_hazard.is_finite(), "at {t}");
+        assert!(a.cum_hazard > 0.0 && a.hazard > 0.0, "at {t}");
         for (x, y) in [(a.cum_hazard, b.cum_hazard), (a.hazard, b.hazard)] {
-            assert!(y.is_finite(), "period 2 at {t}");
-            worst = worst.max(((y - x) / x).abs());
+            let err = ((y - x) / x).abs();
+            assert!(err.is_finite(), "both periods at {t}: {x} vs {y}");
+            worst = worst.max(err);
         }
     }
     eprintln!("predict_survival period 2 vs 1: worst relative gap {worst:.3e}");
