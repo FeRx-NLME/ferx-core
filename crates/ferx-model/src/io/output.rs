@@ -6097,11 +6097,13 @@ pub mod tests {
     /// from that row, exactly: two records on one CMT at one engine time keep their own
     /// labels, where the `(CMT, time)` fallback leaves both blank. A row whose data row
     /// has no record reads blank, not the fallback; a data row behind two records with
-    /// different labels reads blank.
+    /// different labels reads blank. A row whose data row holds a record at another engine
+    /// time (a `ROW` from another file layout) reads by `(CMT, time)` instead.
     ///
     /// Dies on: the row key dropped (every row takes the fallback: the tied pair reads
     /// blank); the fallback taken for a missing key (the stray row reads a label); the
-    /// conflict check dropped (the doubled row reads a label).
+    /// conflict check dropped (the doubled row reads a label); the `(CMT, time)` check on
+    /// a hit dropped (subject 2's first row reads its second record's label).
     #[test]
     fn sdtab_endpoint_occ_reads_the_rows_own_record() {
         use crate::types::ObsRecord;
@@ -6138,6 +6140,49 @@ pub mod tests {
         let d_occ = occ_split(&result, &population).1;
         assert!(d_occ[3].is_nan() && d_occ[4].is_nan(), "{d_occ:?}");
         assert_eq!(d_occ[5..], want[5..]);
+
+        // Subject 2's first row naming the data row of its second record: read by time.
+        let n0 = result.subjects[0].n_obs;
+        let second = population.subjects[1].record_rows[1];
+        result.subjects[1].discrete_rows[0].row = Some(second);
+        let d_occ = occ_split(&result, &population).1;
+        assert_ne!(want[n0], want[n0 + 1], "premise: the two records differ");
+        assert_eq!(d_occ[n0..], want[n0..], "{d_occ:?}");
+    }
+
+    /// The time-to-event twin of [`sdtab_endpoint_occ_reads_the_rows_own_record`]: an
+    /// event and a censor on one CMT at one engine time keep their own labels.
+    ///
+    /// Dies on: `append_tte_rows` passing no row (`r.row` → `None`: the tied pair reads
+    /// blank through the `(CMT, time)` fallback).
+    #[cfg(feature = "survival")]
+    #[test]
+    fn sdtab_tte_occ_reads_the_rows_own_record() {
+        use crate::types::{EventType, ObsRecord};
+        let (mut result, mut population) = tte_tad_fixture();
+        let record = |t: f64, e: EventType| ObsRecord::Event {
+            time: t,
+            event_type: e,
+            entry_time: 0.0,
+            cmt: 4,
+        };
+        let want =
+            label_occasions(&result, &mut population, |t| record(t, EventType::RightCensored));
+        let mut next = 100;
+        for (sr, s) in result.subjects.iter_mut().zip(&mut population.subjects) {
+            s.record_rows = (next..next + s.obs_records.len()).collect();
+            for (row, &r) in sr.tte_rows.iter_mut().zip(&s.record_rows) {
+                row.cmt = 4;
+                row.row = Some(r);
+            }
+            next += s.obs_records.len();
+        }
+        let t0 = population.subjects[0].obs_times[0];
+        population.subjects[0].obs_records[1] = record(t0, EventType::Exact);
+        result.subjects[0].tte_rows[1].model_time = t0;
+        assert_ne!(want[0], want[1], "premise: the tied records differ");
+        let d_occ = occ_split(&result, &population).1;
+        assert_eq!(d_occ, want, "{d_occ:?}");
     }
 
     /// #3586: a time-to-event sdtab row's `OCC` is its record's label, and the column is
