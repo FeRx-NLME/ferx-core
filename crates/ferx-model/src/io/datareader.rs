@@ -2984,7 +2984,7 @@ fn parse_subject(
                 let floor = max_rec_time.next_up();
                 time_offset = (max_rec_time + RESET_TIE_GAP).max(floor.next_up()) - time;
                 // After a restart the offset is rounded, so `time + offset` can fall back
-                // onto the floor (at engine 4.5e6, say). Every later row adds the same
+                // onto the floor (a restart offset just below 2^22, say). Every later row adds the same
                 // offset to a TIME at least as large, so it stays at or after the reset.
                 // The subtraction above is exact (Sterbenz) unless TIME < half the target,
                 // so the loop runs only when the offset exceeds TIME; then one ULP of the

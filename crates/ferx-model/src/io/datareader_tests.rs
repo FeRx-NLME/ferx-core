@@ -2236,21 +2236,26 @@ fn test_tied_resets_at_zero_at_large_time_and_back_to_back() {
 #[test]
 fn test_a_tie_after_a_restart_at_large_time_lands_after_the_tied_record() {
     // Audit A1 of #3470. After a restart the offset is rounded, so `time + offset` can miss
-    // its target. Here, at engine 4.5e6, the tie's target is the float after the tied
-    // observation, and `21.65… + (target − 21.65…)` rounds back onto the observation.
-    // The observation at the same written TIME after the reset must not sort before it.
-    let p = 4499983.997922942_f64;
-    let t = 21.65026708925143_f64;
-    let s = reset_window_subject(&format!(
-        "1,0,0,1,100,1,1,0,0,0\n1,{p},1,0,0,2,0,0,0,0\n1,0,0,4,100,1,1,0,0,0\n\
-         1,{t},1,0,0,2,0,0,0,0\n1,{t},0,3,0,1,1,0,0,0\n1,{t},1,0,0,2,0,0,0,0\n"
-    ));
-    let tied = s.obs_times[1];
-    let reset = s.reset_times[1];
-    assert_eq!(tied, t + (p + 1.0), "premise: the restart offset");
-    assert!(reset > tied, "reset {reset} must follow the tied record {tied}");
-    assert!(s.obs_times[2] >= reset, "row after the reset at {} < {reset}", s.obs_times[2]);
-    assert!(!s.same_instant(1, 2), "{tied} and {} straddle the reset", s.obs_times[2]);
+    // its target. In the first case, at engine 4.5e6, the old one-ULP target rounded back
+    // onto the tied observation. In the second (#3597 review r1, row 1) the restart offset
+    // sits just below the binade 2^22, and `t + (target − t)` ties down one ULP from the
+    // two-ULP target, onto the floor: only the loop moves the reset off it. Either way the
+    // observation at the same written TIME after the reset must not sort before it or be
+    // the same instant as the tied one.
+    for (p, t) in
+        [(4499983.997922942_f64, 21.65026708925143_f64), (4194302.9999999986, 21.00000000046566)]
+    {
+        let s = reset_window_subject(&format!(
+            "1,0,0,1,100,1,1,0,0,0\n1,{p},1,0,0,2,0,0,0,0\n1,0,0,4,100,1,1,0,0,0\n\
+             1,{t},1,0,0,2,0,0,0,0\n1,{t},0,3,0,1,1,0,0,0\n1,{t},1,0,0,2,0,0,0,0\n"
+        ));
+        let tied = s.obs_times[1];
+        let reset = s.reset_times[1];
+        assert_eq!(tied, t + (p + 1.0), "premise: the restart offset");
+        assert!(reset > tied, "reset {reset} must follow the tied record {tied}");
+        assert!(s.obs_times[2] >= reset, "row after the reset at {} < {reset}", s.obs_times[2]);
+        assert!(!s.same_instant(1, 2), "{tied} and {} straddle the reset", s.obs_times[2]);
+    }
 }
 
 #[test]
