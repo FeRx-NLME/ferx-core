@@ -61,6 +61,7 @@ const CLASSIFIED: &[(&str, Route)] = &[
     ("stalled_at_init", Inert("reads the estimates and the initial values")),
     ("max_abs_correlation", Inert("reads the covariance matrix")),
     ("natural_scale_covariance", Inert("reads the covariance matrix")),
+    ("parameter_correlation", Inert("reads the covariance matrix")),
     ("gam_screen", Inert("regresses the EBEs on covariates")),
     ("flatten_estimates", Inert("reads the estimates")),
 ];
