@@ -4,7 +4,7 @@
 //! its own engine against a closed form computed outside the engines:
 //!
 //! - **A** — the 1e-15 dedup merged a record at `t⁻` (the reader's placement, #614) into the
-//!   dose's break at `t` when `ulp(t) < 1e-15` (`t < 8`); the dose then fired at the record's
+//!   dose's break at `t` when `t − t⁻ < 1e-15` (`t ≤ 8`); the dose then fired at the record's
 //!   break. Local to `build_segment_break_times` (dense and threshold walks) and `integrate_g`.
 //! - **B** — `integrate_g` (the static dual walk, the objective) matched resets and doses by the
 //!   band alone, with no successor bound, so a dose later in the band fired at the reset's break.
@@ -391,7 +391,9 @@ fn the_dual_walk_is_exact_across_a_reset_band() {
     assert!(worst_g < 1e-10, "gradient {worst_g:.2e}");
 }
 
-/// T4: the threshold walk behind `simulate()`'s event times, on G5 at `t = 6`: the reset zeroes
+/// T4: the threshold walk behind `simulate()`'s event times, on G5 at `t = 6`. `simulate()`
+/// refuses an ODE-TTE subject with resets today (`validate_tte_simulatable`), so this guards the
+/// walk for when that refusal lifts; no user reaches it yet. The reset zeroes
 /// the cumulative hazard, then two doses, so with the threshold at the closed-form
 /// `∫_t^{t+3} h` (above the pre-reset `H(t)`, so the walk cannot cross earlier) it crosses at
 /// `t + 3`. Reverting C in `apply_segment_boundary` re-fires the reset at the doses' breaks and

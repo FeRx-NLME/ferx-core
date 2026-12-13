@@ -214,7 +214,7 @@ pub fn dedup_breaks_keeping_records(
 /// and threshold walks (`build_segment_break_times`) and the adjoint's `integrate_g`.
 ///
 /// The reader puts a record listed before a co-timed dose at `t.next_down()` (#614, #1810),
-/// and a reset there with it. Below `t = 8` that ULP is under `1e-15`, so the plain dedup
+/// and a reset there with it. At or below `t = 8` that ULP is under `1e-15`, so the plain dedup
 /// merged the record's break into the dose's, the dose fired at the record's break, and the
 /// record read post-dose. Kept apart, every event in a band fires at the last break at or
 /// before it, so a record's break never carries a later event.
@@ -280,8 +280,8 @@ pub fn reset_on_break(rt: f64, t_break: f64, t_next: f64) -> bool {
 
 /// The earliest EVID=3/4 reset time applied at the break `t_start` ([`reset_on_break`] with
 /// successor `t_next`), or `+∞` when none is: a reset's share of [`band_read_state`]'s
-/// `first_event`. One spelling for every walk and its replay/dual twins; band-only walks pass
-/// `f64::INFINITY`.
+/// `first_event`. One spelling for every walk and its replay/dual twins; walks that do not bound
+/// an event by its successor pass `f64::INFINITY`, and a reset is still one-sided there.
 #[inline]
 pub fn earliest_reset_at_break(reset_times: &[f64], t_start: f64, t_next: f64) -> f64 {
     reset_times
@@ -9581,7 +9581,9 @@ pub fn build_segment_break_times(
 ) -> Vec<f64> {
     // Integration starts at the subject's first event, not a phantom t=0 (#573) —
     // shared by the dense fit path and the TTE event-time search so both segment
-    // the timeline identically.
+    // the timeline identically, except for `records`: the dense pass keeps a break per
+    // `saveat` time beside a sub-1e-15 event (#3595), and the threshold walk reads no
+    // records, so it passes none.
     let start = subject_integration_start(subject);
     let mut break_times: Vec<f64> = vec![start];
     // A per-record disposition changes at each record (#1920; empty for one snapshot).
