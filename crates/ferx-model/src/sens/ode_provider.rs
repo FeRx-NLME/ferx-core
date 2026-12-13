@@ -3658,7 +3658,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             // the state flows back by `−δ` at the end (below), where the field is smooth.
             let sj = onset_shift.take();
             let seg_since = sj.map_or(cur_t, |j| cur_t + j);
-            // The reset occasion's clocks (#1978): a segment never spans a reset row.
+            // The reset period's clock offset (#1978; a segment never spans a reset row) and the subject's `TAFD` anchor.
             let time_offset = subject.segment_time_offset(cur_t);
             let first_dose_time = subject.tafd_anchor();
             let cum = crate::ode::predictions::CumulativeInputs::for_segment(
@@ -5696,7 +5696,7 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
             gate,
             t_start,
         );
-        // The reset occasion's clocks (#1978): a segment never spans a reset row.
+        // The reset period's clock offset (#1978; a segment never spans a reset row) and the subject's `TAFD` anchor.
         let time_offset = subject.segment_time_offset(t_start);
         let first_dose_time = subject.tafd_anchor();
         let rhs = |us: &[T], ps: &[T], t: T, du: &mut [T]| {

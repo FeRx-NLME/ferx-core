@@ -295,3 +295,49 @@ fn tte_matches_nonmem_written() {
     let gap = report("tte/written-vs-shifted", ferx, nm_ofv("reset_clock_tte_shifted"));
     assert!(gap >= CLOCK_GAP_MIN, "tte: clock gap {gap:.3e}");
 }
+
+/// `predict_survival`'s f64 hazard readout reads the written `TIME` (#3609 re-check, note 1):
+/// the `tte_eval` model (hazard `∝ exp(GAM·TIME)`) on two identical periods, the second
+/// restarting `TIME` at an `EVID=4` row, gives period 2 the `H` and `h` of period 1. The
+/// fit's objective takes the dual path, so the anchors above cannot see this readout.
+/// Mutations: an offset of `0.0` in `apply_segment_boundary` moves `H`; one in
+/// `rhs_ext_params_at` moves `h`.
+#[cfg(feature = "survival")]
+#[test]
+fn predict_survival_reads_the_written_time_after_a_restart() {
+    let mut csv = String::from("ID,TIME,DV,AMT,EVID,CMT,MDV\n");
+    for evid in [1, 4] {
+        csv.push_str(&format!("1,0,.,100,{evid},1,1\n"));
+        for t in [1, 6, 12] {
+            csv.push_str(&format!("1,{t},5.0,.,0,1,0\n"));
+        }
+        csv.push_str("1,20,0,.,0,2,0\n");
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("d.csv");
+    std::fs::write(&data, csv).unwrap();
+    let run = prepare_run(&anchor("reset_clock_tte_eval.ferx"), Some(data.to_str().unwrap()))
+        .expect("the model and the two-period data load");
+    let s = &run.population.subjects[0];
+    assert_eq!(s.reset_times.len(), 1, "premise: one restarting reset");
+    let r = s.reset_times[0];
+    assert!(r > 20.0, "premise: period 2 runs on a shifted engine clock ({r})");
+    let p1 = [0.5, 3.0, 9.0, 15.0];
+    let grid: Vec<f64> = p1.iter().copied().chain(p1.iter().map(|t| r + t)).collect();
+    let rows =
+        ferx_core::predict_survival(&run.parsed.model, &run.population, &run.init_params, &grid)
+            .expect("predict_survival");
+    let at = |t: f64| rows.iter().find(|x| x.time == t).unwrap_or_else(|| panic!("row at {t}"));
+    let mut worst = 0.0f64;
+    for t in p1 {
+        let (a, b) = (at(t), at(r + t));
+        assert!(a.cum_hazard > 0.0 && a.hazard > 0.0 && a.cum_hazard.is_finite(), "at {t}");
+        for (x, y) in [(a.cum_hazard, b.cum_hazard), (a.hazard, b.hazard)] {
+            assert!(y.is_finite(), "period 2 at {t}");
+            worst = worst.max(((y - x) / x).abs());
+        }
+    }
+    eprintln!("predict_survival period 2 vs 1: worst relative gap {worst:.3e}");
+    // Measured 9.5e-16 (macOS arm64); the mutations below move it to O(1).
+    assert!(worst <= 1e-13, "period 2 vs period 1: {worst:.3e}");
+}
