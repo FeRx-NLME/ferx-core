@@ -5785,34 +5785,60 @@ fn a_zero_amount_dose_is_not_a_dose_before_the_record() {
     assert_eq!(dose_times(&s), [0.0, 4.0 - RESET_TIE_GAP, 4.0]);
 }
 
+/// Asserts the `E_TIE_TOO_CLOSE` text for an event written within the gap before the tie
+/// at `TIME` 4, and not the reset text.
+fn assert_too_close_before(err: &str) {
+    assert!(err.starts_with("E_TIE_TOO_CLOSE"), "{err}");
+    assert!(err.contains("at `TIME` 4 a dose is listed after a co-timed record"), "{err}");
+    assert!(err.contains("runs the records before that dose 0.0000000001 earlier"), "{err}");
+    assert!(err.contains("was written within 0.0000000001 before 4."), "{err}");
+    assert!(err.contains("Round the two `TIME`s apart or onto one value."), "{err}");
+    assert!(!err.contains("either side") && !err.contains("reset"), "{err}");
+}
+
 /// The part of a #2568 tie that moves down may not reach another event of the subject:
-/// an observation 5e-11 before the tie would then run after the moved dose. One 5e-11
-/// after it is refused too, as when the dose moved up.
+/// an observation 5e-11 before the tie would then run after the moved dose. Nothing
+/// moves above the tie, so one 5e-11 after it is read where it is written (#3593).
 #[test]
 fn a_tie_whose_moved_part_would_pass_another_event_is_refused() {
     let tie = "1,4,.,1,20,1,1\n1,4,5,0,.,1,0\n1,4,.,1,20,1,1\n";
-    for (before, after) in
-        [("1,3.99999999995,6,0,.,1,0\n", ""), ("", "1,4.00000000005,6,0,.,1,0\n")]
-    {
-        let rows = format!("1,0,.,1,100,1,1\n{before}{tie}{after}");
-        let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
-        let err = read_nonmem_csv(f.path(), None, None).unwrap_err();
-        assert!(err.starts_with("E_TIE_TOO_CLOSE"), "{err}");
-        assert!(err.contains("at `TIME` 4 a dose is listed"), "{err}");
-        assert!(err.contains("Round the two `TIME`s apart"), "{err}");
-    }
+    let rows = format!("1,0,.,1,100,1,1\n1,3.99999999995,6,0,.,1,0\n{tie}");
+    let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
+    assert_too_close_before(&read_nonmem_csv(f.path(), None, None).unwrap_err());
+    let rows = format!("1,0,.,1,100,1,1\n{tie}1,4.00000000005,6,0,.,1,0\n");
+    let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
+    let s = read_nonmem_csv(f.path(), None, None).unwrap().subjects.remove(0);
+    assert_eq!(s.obs_times, [4.0 - RESET_TIE_GAP, 4.00000000005]);
+    assert_eq!(dose_times(&s), [0.0, 4.0 - RESET_TIE_GAP, 4.0]);
     // In a period that restarts `TIME`, the message names the `TIME` as written, not the
     // engine time the restart shifted it to.
     let rows =
-        format!("1,0,.,1,100,1,1\n1,5,1,0,.,1,0\n1,0,.,3,.,1,1\n{tie}1,4.00000000005,6,0,.,1,0\n");
+        format!("1,0,.,1,100,1,1\n1,5,1,0,.,1,0\n1,0,.,3,.,1,1\n1,3.99999999995,6,0,.,1,0\n{tie}");
     let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
-    let err = read_nonmem_csv(f.path(), None, None).unwrap_err();
-    assert!(err.contains("at `TIME` 4 a dose is listed"), "{err}");
-    // An event farther away than the move is fine.
-    let rows = "1,0,.,1,100,1,1\n1,4,.,1,20,1,1\n1,4,5,0,.,1,0\n1,4,.,1,20,1,1\n\
-                1,4.000001,6,0,.,1,0\n";
-    let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
-    assert!(read_nonmem_csv(f.path(), None, None).is_ok());
+    assert_too_close_before(&read_nonmem_csv(f.path(), None, None).unwrap_err());
+}
+
+/// #3593: a trough, then a reset at the same `TIME`, puts the reset and the rows after it
+/// `RESET_TIE_GAP` later (#3470). Records between the reset and a later dose there would
+/// have to run that gap earlier again, back onto the trough. That is refused with its own
+/// text: the two rows are written at one `TIME`, so rounding them apart is no advice.
+#[test]
+fn a_tie_that_would_reach_back_past_a_shifted_reset_is_refused_as_such() {
+    let count = ObsRouting { count: [3].into_iter().collect(), ..Default::default() };
+    for (cmt, amt) in [(1, "20"), (3, "20"), (3, ".")] {
+        let rows = format!(
+            "1,0,.,1,100,1,1\n1,4,5,0,.,{cmt},0\n1,4,.,4,{amt},1,1\n1,4,6,0,.,{cmt},0\n\
+             1,4,.,1,20,1,1\n"
+        );
+        let err = routed(&rows, &count).unwrap_err();
+        let case = format!("CMT {cmt} AMT {amt}: {err}");
+        assert!(err.starts_with("E_TIE_TOO_CLOSE"), "{case}");
+        assert!(err.contains("at `TIME` 4 a reset is listed after another record"), "{case}");
+        assert!(err.contains("runs the reset and the rows after it 0.0000000001 later."), "{case}");
+        assert!(err.contains("cannot order the rows between the reset and the dose."), "{case}");
+        assert!(err.contains("Give the reset its own `TIME`."), "{case}");
+        assert!(!err.contains("Round the two"), "{case}");
+    }
 }
 
 /// An observation between two doses at a tie that also holds an on/off row is refused:
