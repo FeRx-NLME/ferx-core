@@ -1811,10 +1811,11 @@ fn order_cmt_toggle_ties(
 ///
 /// A record listed before **every** co-timed dose goes one ULP below the tie's lowest
 /// group: an observation already sits one ULP below the tie (#614), and so does a
-/// pk-only row (#1810) and a reset moved with a trough (#2728); a non-Gaussian record
-/// is placed there here. A reset or pk-only row left at the tie moves to the lowest
-/// group, where the engines' kind order already placed it. So a dose moves only for a
-/// record between two doses. Ties carrying a compartment on/off row are left to
+/// non-Gaussian record at a tie without a reset (#3593), a pk-only row (#1810) and a
+/// reset moved with an observation (#2728). A reset or pk-only row left at the tie moves
+/// to the lowest group, where the engines' kind order already placed it. So a dose moves
+/// only for a record after the first dose, or for a non-Gaussian record at a reset tie,
+/// which opens a group here with the reset. Ties carrying a compartment on/off row are left to
 /// `order_cmt_toggle_ties`, and refused when they need a move.
 ///
 /// Returns `(tie time, new engine time)` per moved engine time, for the `$PK` rows of
@@ -1824,8 +1825,8 @@ fn order_cmt_toggle_ties(
 ///
 /// `Err` holds a tie whose groups would reach another event of the subject
 /// (observation, non-Gaussian record, pk-only row, reset, dose or known infusion end)
-/// within the groups' span on either side, so the move would reorder two events
-/// written at different times; or a toggle tie that would need a group.
+/// below the tie, so the move would reorder two events; or a toggle tie that would need
+/// a group.
 fn order_dose_after_record_ties(
     doses: &mut [DoseEvent], dose_rec: &[usize], skip: &[f64],
     (pk_only_times, reset_times): (&mut [f64], &mut [f64]),
@@ -1859,19 +1860,11 @@ fn order_dose_after_record_ties(
         tie.extend(
             (0..obs_times.len()).filter(|&j| obs_times[j] == t).map(|j| (obs_rec[j], Item::Obs(j))),
         );
-        // A non-Gaussian record before every co-timed dose goes one ULP below the tie,
-        // as #614 moves an observation, so no dose moves for it.
-        let first_dose = tie.iter().map(|e| e.0).min().unwrap_or(usize::MAX);
-        for i in 0..records.len() {
-            if record_time(&records[i]) != t {
-                continue;
-            }
-            if record_rec[i] < first_dose {
-                set_record_time(&mut records[i], t.next_down());
-            } else {
-                tie.push((record_rec[i], Item::Record(i)));
-            }
-        }
+        tie.extend(
+            (0..records.len())
+                .filter(|&i| record_time(&records[i]) == t)
+                .map(|i| (record_rec[i], Item::Record(i))),
+        );
         tie.sort_by_key(|e| e.0);
         // Group of each item: a dose listed after a record that reads the state opens one.
         let mut group = Vec::with_capacity(tie.len());
@@ -1892,23 +1885,22 @@ fn order_dose_after_record_ties(
         if toggle || g == 0 {
             continue;
         }
-        // levels[g] = t, each earlier group the gap (at least one ULP) below the next.
+        // levels[g] = t, each earlier group the gap below the next, and at least two ULPs
+        // (from `TIME` 2^19 the gap rounds to one), so `same_instant` never pairs two groups.
         let mut levels = vec![t; g + 1];
         for i in (0..g).rev() {
-            levels[i] = (levels[i + 1] - RESET_TIE_GAP).min(levels[i + 1].next_down());
+            levels[i] = (levels[i + 1] - RESET_TIE_GAP).min(levels[i + 1].next_down().next_down());
         }
         let below = levels[0].next_down();
-        // The groups span `t - below`; refuse when another event lies that close on
-        // either side. Events one ULP below `t` are this tie's own (see the doc).
-        let span = t - below;
+        // The groups reach down to `below`; refuse when another event lies that close
+        // below the tie. Nothing moves above it, and events one ULP below `t` are this
+        // tie's own (see the doc).
         let prev = events.iter().copied().rfind(|&u| u < t.next_down());
-        let next = events.iter().copied().find(|&u| u > t);
-        if prev.is_some_and(|u| u >= below) || next.is_some_and(|u| u <= t + span) {
-            return Err(TieRefusal::TooClose(t));
+        if let Some(u) = prev.filter(|&u| u >= below) {
+            return Err(TieRefusal::TooClose(t, u, below));
         }
         // What sits one ULP below the tie goes below its lowest group, and a reset or
-        // pk-only row at the tie to that group. First, as a group may land one ULP
-        // below `t` (from `TIME` ≈ 5e5, where the gap is under one ULP).
+        // pk-only row at the tie to that group.
         for u in obs_times.iter_mut().chain(pk_only_times.iter_mut()).chain(reset_times.iter_mut())
         {
             if *u == t.next_down() {
@@ -1939,10 +1931,24 @@ fn order_dose_after_record_ties(
 
 /// Why `order_dose_after_record_ties` refuses a tie, with the tie's engine time.
 enum TieRefusal {
-    /// Another event lies within the span the tie's groups move.
-    TooClose(f64),
+    /// Another event, at the second engine time, lies within the span the tie's groups
+    /// move below it, down to the third.
+    TooClose(f64, f64, f64),
     /// The tie needs a group and holds a compartment on/off row.
     Toggle(f64),
+}
+
+/// Whether a record (an observation or a non-Gaussian record) at engine time `t`, on
+/// file row `rec`, must read the state just before the doses co-timed with it (#614):
+/// some dose at `t` is listed after it, and none that delivers mass before it. A dose
+/// of amount 0 without `SS` delivers none, such as the dose an `EVID=4` row with an
+/// empty `AMT` adds (#3593); an `SS=1` row resets the system, so it counts at any amount.
+fn reads_before_tie_doses(t: f64, rec: usize, doses: &[DoseEvent], dose_rec: &[usize]) -> bool {
+    let at_t = |d: usize| doses[d].time == t;
+    let later = (0..doses.len()).any(|d| at_t(d) && dose_rec[d] > rec);
+    let earlier = (0..doses.len())
+        .any(|d| at_t(d) && dose_rec[d] < rec && (doses[d].amt != 0.0 || doses[d].ss));
+    later && !earlier
 }
 
 /// The engine time of a non-Gaussian record.
@@ -2972,9 +2978,13 @@ fn parse_subject(
         if evid == 3 || evid == 4 {
             let written = time + time_offset;
             if written == max_rec_time {
-                time_offset = (max_rec_time + RESET_TIE_GAP).max(max_rec_time.next_up()) - time;
+                // At least two ULPs (from `TIME` 2^19 the gap rounds to one), so
+                // `same_instant` never pairs a record before the reset with one after it
+                // (#3593).
+                let floor = max_rec_time.next_up();
+                time_offset = (max_rec_time + RESET_TIE_GAP).max(floor.next_up()) - time;
                 // After a restart the offset is rounded, so `time + offset` can fall back
-                // onto the tied record (at engine 4.5e6, say). Every later row adds the same
+                // onto the floor (a restart offset just below 2^22, say). Every later row adds the same
                 // offset to a TIME at least as large, so it stays at or after the reset.
                 // The subtraction above is exact (Sterbenz) unless TIME < half the target,
                 // so the loop runs only when the offset exceeds TIME; then one ULP of the
@@ -2982,7 +2992,7 @@ fn parse_subject(
                 // The bound is asserted so a floor lost from the line above fails fast
                 // instead of stepping through subnormals for hours (#3510 review r1, row 7).
                 let mut steps = 0;
-                while time + time_offset <= max_rec_time {
+                while time + time_offset <= floor {
                     time_offset = time_offset.next_up();
                     steps += 1;
                     debug_assert!(steps <= 2, "tie offset guard took {steps} steps at {time}");
@@ -3751,25 +3761,27 @@ fn parse_subject(
     // first record, and moved alone the observation would read the pre-reset state
     // (#2728 fixture: OFV 1007 vs NONMEM 38.8). The reset keeps its written `TIME`
     // for `$PK` (`reset_period_times`).
+    //
+    // A non-Gaussian record moves the same way, except at a reset tie (#3593). There the
+    // #2568 pass below runs the record and the reset `RESET_TIE_GAP` before the tie: the
+    // engines read a hazard on the reset's time from the state after a dose one ULP later,
+    // and a reset needs the gap from a later event, as for #3470.
     let mut moved_reset_ties: Vec<f64> = Vec::new();
     for j in 0..obs_times.len() {
         let t = obs_times[j];
-        let mut later = false;
-        let mut earlier = false;
-        for d in 0..sorted_doses.len() {
-            if sorted_doses[d].time == t {
-                if sorted_dose_rec[d] > obs_rec[j] {
-                    later = true;
-                } else if sorted_dose_rec[d] < obs_rec[j] {
-                    earlier = true;
-                }
-            }
-        }
-        if later && !earlier {
+        if reads_before_tie_doses(t, obs_rec[j], &sorted_doses, &sorted_dose_rec) {
             obs_times[j] = t.next_down();
             if reset_times.contains(&t) && !moved_reset_ties.contains(&t) {
                 moved_reset_ties.push(t);
             }
+        }
+    }
+    for i in 0..obs_records.len() {
+        let t = record_time(&obs_records[i]);
+        if !reset_times.contains(&t)
+            && reads_before_tie_doses(t, record_seq[i], &sorted_doses, &sorted_dose_rec)
+        {
+            set_record_time(&mut obs_records[i], t.next_down());
         }
     }
     // Both the reset's new engine time and the tie's need a `reset_period_times` row,
@@ -3787,9 +3799,9 @@ fn parse_subject(
 
     // ── A dose listed after a co-timed record that must not see it (#2568) ──
     // The passes above move a record below a tie; they cannot place one after the first
-    // dose and before the second, and leave non-Gaussian records alone. Here the part of
-    // the tie before such a dose moves down instead, and keeps its written `TIME` for
-    // `$PK`.
+    // dose and before the second, and leave a non-Gaussian record at a reset tie alone.
+    // Here the part of the tie before such a dose moves down instead, and keeps its
+    // written `TIME` for `$PK`.
     let written_before = reset_period_times.clone();
     let written = |e: f64| crate::types::period_written_time(&written_before, e);
     let moved = order_dose_after_record_ties(
@@ -3801,13 +3813,28 @@ fn parse_subject(
         (&mut obs_records, &record_seq),
     )
     .map_err(|r| match r {
-        TieRefusal::TooClose(t) => {
+        // The colliding event written at the tie's own `TIME` is a record the #3470 shift
+        // left `RESET_TIE_GAP` before a reset there; rounding cannot separate the two.
+        TieRefusal::TooClose(t, u, below) if written(u) == written(t) => {
+            let (shift, reach) = (t - u, t - below);
+            let t = written(t);
+            format!(
+                "E_TIE_TOO_CLOSE: subject {id}: at `TIME` {t} a reset is listed after another \
+                 record, so ferx runs the reset and the rows after it {shift:.1e} later. \
+                 A dose there is listed after a record that must not see it, and the records \
+                 before that dose would have to run {reach:.1e} earlier, back onto the \
+                 record before the reset, so ferx cannot order the rows between the reset and \
+                 the dose. Give the reset its own `TIME`."
+            )
+        }
+        TieRefusal::TooClose(t, _, below) => {
+            let reach = t - below;
             let t = written(t);
             format!(
                 "E_TIE_TOO_CLOSE: subject {id}: at `TIME` {t} a dose is listed after a \
                  co-timed record that must not see it, so ferx runs the records before that \
-                 dose {RESET_TIE_GAP} earlier, and another event of the subject was written \
-                 within that distance of {t}. Round the two `TIME`s apart or onto one value."
+                 dose up to {reach:.1e} earlier, and another event of the subject was written \
+                 within {reach:.1e} before {t}. Round the two `TIME`s apart or onto one value."
             )
         }
         TieRefusal::Toggle(t) => {
