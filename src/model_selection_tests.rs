@@ -644,7 +644,7 @@ fn max_finite_offdiag(corr: &DMatrix<f64>) -> f64 {
         for b in (a + 1)..corr.ncols() {
             let r = corr[(a, b)].abs();
             if r.is_finite() {
-                worst = worst.max(r);
+                worst = worst.max(r); // nan-ok: NaN marks a held row; skipping it is the definition
             }
         }
     }
