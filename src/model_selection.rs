@@ -401,10 +401,7 @@ pub fn check_strictness(result: &FitResult, s: &Strictness) -> StrictnessVerdict
                 ));
             }
             Some(_) => {}
-            None => v.skipped.push(
-                "parameter correlation: no covariance matrix with two or more free parameters"
-                    .to_string(),
-            ),
+            None => v.skipped.push(correlation_skip_reason(result).to_string()),
         }
     }
 
@@ -670,23 +667,73 @@ pub fn stalled_at_init(result: &FitResult) -> Option<bool> {
     Some(!any_moved)
 }
 
-/// Largest absolute off-diagonal correlation implied by the fit's covariance
-/// matrix, over every coordinate with a positive variance (θ, Ω, σ alike —
-/// pyDarwin's and Pharmpy's `check_high_correlations` read the whole matrix,
-/// unlike the θ-only `HighCorrelation` warning).
+/// Largest absolute off-diagonal entry of [`parameter_correlation`], over every
+/// coordinate with a usable variance (θ, Ω, σ alike — pyDarwin's and Pharmpy's
+/// `check_high_correlations` read the whole matrix, unlike the θ-only
+/// `HighCorrelation` warning).
 ///
 /// Read on the **natural** scale, which is what those tools see in a NONMEM
-/// `.cor`: the stored matrix is on the packed scale, and while a log-packed θ
-/// or σ, or the diagonal of a diagonal Ω, is a monotone function of one packed
-/// coordinate (correlations unchanged), a `block_omega` element mixes several
-/// Cholesky entries, so its packed-scale correlations are not the ω
-/// correlations. [`natural_scale_covariance`] applies that delta-method
-/// transform before the correlations are read.
+/// `.cor`, and with every coordinate the covariance step held left out (a
+/// block's `L_ii` held on the guard keeps a positive natural variance through
+/// its free `L_ij`, and would otherwise report a correlation near ±1 that is an
+/// artifact of the hold, #3605).
 ///
-/// `None` without a covariance matrix or with fewer than two usable
-/// coordinates.
+/// `None` without a covariance matrix, when a block Ω/κ cannot be put on the
+/// natural scale (see [`natural_scale_covariance`]), or with fewer than two
+/// usable coordinates.
 pub fn max_abs_correlation(result: &FitResult) -> Option<f64> {
     max_abs_correlation_indexed(result).map(|(r, _, _)| r)
+}
+
+/// The fit's parameter correlation matrix on the natural scale (#3605): entry
+/// `(i, j)` is `c_ij / (√c_ii √c_jj)` of [`natural_scale_covariance`], indexed
+/// like `FitResult::covariance_matrix`.
+///
+/// A row and column are `NaN` where the coordinate is not estimated: the
+/// covariance step held it (`FitResult::cov_fixed` when it matches the matrix,
+/// otherwise an exactly-zero row of the stored matrix), or its natural
+/// variance is not positive and finite. A held coordinate is `NaN` even where
+/// the transform gives it a positive variance. Packed and natural block
+/// coordinates share one column-major lower-triangle order, so a held packed
+/// `L_ii` marks its own `ω_ii`, the slot whose `se_omega` is `0.0`. Usable
+/// diagonals are exactly `1.0`; off-diagonals are clipped to `[-1, 1]`.
+///
+/// For a fit with a `block_omega` or block κ this differs from the correlation
+/// of the stored (packed, Cholesky-scale) matrix. `None` where
+/// [`natural_scale_covariance`] is `None`.
+pub fn parameter_correlation(result: &FitResult) -> Option<DMatrix<f64>> {
+    let cov = natural_scale_covariance(result)?;
+    let packed = result.covariance_matrix.as_ref()?;
+    let n = cov.nrows();
+    let held = |i: usize| match result.cov_fixed.get(i) {
+        Some(&h) if result.cov_fixed.len() == n => h,
+        _ => (0..n).all(|k| packed[(i, k)] == 0.0),
+    };
+    let sd: Vec<Option<f64>> = (0..n)
+        .map(|i| {
+            let v = cov[(i, i)];
+            (!held(i) && v > 0.0 && v.is_finite()).then(|| v.sqrt())
+        })
+        .collect();
+    Some(DMatrix::from_fn(n, n, |a, b| match (sd[a], sd[b]) {
+        (Some(_), Some(_)) if a == b => 1.0,
+        // sqrt·sqrt rather than sqrt(product): no overflow on extreme variances.
+        (Some(sa), Some(sb)) => (cov[(a, b)] / (sa * sb)).clamp(-1.0, 1.0),
+        _ => f64::NAN,
+    }))
+}
+
+/// Why [`max_abs_correlation`] is `None`, for the `max_correlation` gate's skip
+/// line: one sentence per cause, so each names only what is true of the fit.
+fn correlation_skip_reason(result: &FitResult) -> &'static str {
+    if result.covariance_matrix.is_none() {
+        "parameter correlation: no covariance matrix (covariance step not run or failed)"
+    } else if natural_scale_covariance(result).is_none() {
+        "parameter correlation: a block Ω/κ cannot be put on the natural scale (the result \
+         does not record the block layout, or the block is not positive definite)"
+    } else {
+        "parameter correlation: fewer than two estimated parameters with a positive variance"
+    }
 }
 
 /// The fit's covariance matrix with every `block_omega` / block-κ segment
@@ -698,62 +745,81 @@ pub fn max_abs_correlation(result: &FitResult) -> Option<f64> {
 /// packed coordinate (`θ = exp(x)` or identity, `σ = exp(x)`, `ω_ii = L_ii²`,
 /// a `block_sigma` Fisher-z `ρ`), whose Jacobian is diagonal and cancels out
 /// of a correlation — so for a fit with no block Ω this is the stored matrix
-/// and the correlations are already natural-scale.
+/// and the correlations are already natural-scale. The variances of those
+/// coordinates stay on the packed scale (the variance of `ln σ`, not of `σ`).
 ///
 /// Which segments are blocks is read from `FitResult::omega_is_diagonal` /
 /// `kappa_is_diagonal`, never inferred from the matrix size (the packed
 /// vector also carries mixture-override and `block_sigma` coordinates, and a
-/// guessed layout would embed the Jacobian over the wrong coordinates). A
-/// hand-built result, which does not record the layout, is returned as stored, packed
-/// scale and all.
+/// guessed layout would embed the Jacobian over the wrong coordinates). Where
+/// a layout is not recorded (a hand-built result, a `.fitrx` written before
+/// the field existed) an Ω/κ whose off-diagonals are all exactly zero is
+/// returned as stored, which is exact there (its Jacobian is diagonal); one
+/// with a non-zero off-diagonal gives `None` (#3605). So does a block whose
+/// Cholesky factor fails, or a block κ behind an Ω of unrecorded layout (its
+/// offset is unknown).
 /// `None` without a covariance matrix.
 pub fn natural_scale_covariance(result: &FitResult) -> Option<DMatrix<f64>> {
     let cov = result.covariance_matrix.as_ref()?;
     let n = cov.nrows().min(cov.ncols());
     let cov = cov.view((0, 0), (n, n));
-    let Some(omega_diagonal) = result.omega_is_diagonal else {
-        return Some(cov.into_owned());
-    };
     let n_theta = result.theta_names.len();
-    let n_eta = result.omega.nrows();
     let n_sigma = result.sigma_names.len();
-    let n_omega = omega_packed_len(n_eta, omega_diagonal);
 
     let mut j = DMatrix::<f64>::identity(n, n);
-    let mut embed = |start: usize, matrix: &DMatrix<f64>, diagonal: bool| {
-        let len = omega_packed_len(matrix.nrows(), diagonal);
-        if diagonal || len == 0 || start + len > n {
-            return;
+    let mut transformed = false;
+    let mut embed = |start: usize, block: DMatrix<f64>| {
+        let len = block.nrows();
+        if start + len <= n {
+            j.view_mut((start, start), (len, len)).copy_from(&block);
+            transformed = true;
         }
-        let Some(l) = matrix.clone().cholesky() else {
-            return;
-        };
-        let block = crate::estimation::parameterization::omega_cholesky_jacobian(&l.l());
-        j.view_mut((start, start), (len, len)).copy_from(&block);
     };
-    embed(n_theta, &result.omega, omega_diagonal);
-    if let (Some(iov), Some(kappa_diagonal)) = (result.omega_iov.as_ref(), result.kappa_is_diagonal)
-    {
-        embed(n_theta + n_omega + n_sigma, iov, kappa_diagonal);
+    if let Some(block) = block_jacobian(&result.omega, result.omega_is_diagonal)? {
+        embed(n_theta, block);
+    }
+    if let Some(iov) = result.omega_iov.as_ref() {
+        if let Some(block) = block_jacobian(iov, result.kappa_is_diagonal)? {
+            let n_omega = omega_packed_len(result.omega.nrows(), result.omega_is_diagonal?);
+            embed(n_theta + n_omega + n_sigma, block);
+        }
+    }
+    if !transformed {
+        return Some(cov.into_owned());
     }
     Some(&j * cov * j.transpose())
 }
 
+/// The Jacobian from one Ω/κ segment's packed Cholesky coordinates onto its
+/// natural elements: `Some(None)` when the segment needs no transform
+/// (diagonal, or every off-diagonal exactly zero under an unrecorded layout),
+/// `None` when it needs one that cannot be built (unrecorded layout with a
+/// non-zero off-diagonal, or a failed Cholesky factor).
+fn block_jacobian(matrix: &DMatrix<f64>, diagonal: Option<bool>) -> Option<Option<DMatrix<f64>>> {
+    let n = matrix.nrows();
+    match diagonal {
+        Some(true) => Some(None),
+        None => (0..n).all(|i| (0..i).all(|k| matrix[(i, k)] == 0.0)).then_some(None),
+        Some(false) if n == 0 => Some(None),
+        Some(false) => {
+            let l = matrix.clone().cholesky()?;
+            Some(Some(crate::estimation::parameterization::omega_cholesky_jacobian(&l.l())))
+        }
+    }
+}
+
 /// [`max_abs_correlation`] with the packed coordinate pair that attains it.
 fn max_abs_correlation_indexed(result: &FitResult) -> Option<(f64, usize, usize)> {
-    let cov = natural_scale_covariance(result)?;
-    let n = cov.nrows().min(cov.ncols());
-    let usable: Vec<usize> =
-        (0..n).filter(|&i| cov[(i, i)] > 0.0 && cov[(i, i)].is_finite()).collect();
+    let corr = parameter_correlation(result)?;
+    let n = corr.nrows();
+    let usable: Vec<usize> = (0..n).filter(|&i| corr[(i, i)] == 1.0).collect();
     if usable.len() < 2 {
         return None;
     }
     let mut best: Option<(f64, usize, usize)> = None;
     for (ai, &a) in usable.iter().enumerate() {
         for &b in &usable[ai + 1..] {
-            // sqrt·sqrt rather than sqrt(product): no overflow on extreme variances.
-            let denom = cov[(a, a)].sqrt() * cov[(b, b)].sqrt();
-            let r = (cov[(a, b)] / denom).abs();
+            let r = corr[(a, b)].abs();
             if !r.is_finite() {
                 continue;
             }

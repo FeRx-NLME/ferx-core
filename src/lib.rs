@@ -518,7 +518,7 @@ pub use io::datareader::{read_nonmem_csv, read_nonmem_csv_with_covariates};
 pub use io::model_source::ModelSource;
 pub use model_selection::{
     bic, check_strictness, estimate_near_boundary, max_abs_correlation, natural_scale_covariance,
-    stalled_at_init, BicType, Strictness, StrictnessVerdict,
+    parameter_correlation, stalled_at_init, BicType, Strictness, StrictnessVerdict,
 };
 pub use parser::model_parser::{
     apply_method_option, known_block_names, parse_full_model_file, parse_method_token,
