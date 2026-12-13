@@ -317,7 +317,8 @@ second, and the same holds when the first is an `ADDL`-implied dose landing at
 the tie (its mass arrives before every record at that `TIME`). A time-to-event,
 count, discrete-state or CTMM record follows the same rule as an observation.
 Internally the records before the later dose run 1e-10 time units ahead of the
-tie, keeping their written `TIME` for `[individual_parameters]`. Nothing moves
+tie, 1e-10 further for each later dose they precede (at least two units in the last
+place of `TIME` each), keeping their written `TIME` for `[individual_parameters]`. Nothing moves
 after the tie: the last dose arrives exactly at its written `TIME` plus its
 lagtime, and the earlier ones up to 1e-10 before that, so a record written at an
 arrival still sees the doses listed before it. Measured against NONMEM
@@ -339,11 +340,14 @@ before the reset and read the state from before it. A dose of amount 0 that is n
 so it does not count as a dose listed before a record.
 
 A tie whose records would have to move past another event of the subject (one
-written within 1e-10 before the tie) is refused with `E_TIE_TOO_CLOSE`; round the
-two `TIME`s apart or onto one value. A reset listed after another record at its
-`TIME` already runs 1e-10 after it, so a dose there listed after a record that must
-not see it leaves no room to order the rows between the reset and the dose; that tie
-is refused with `E_TIE_TOO_CLOSE` too, and the reset needs its own `TIME`. At a tie that also holds a compartment on/off
+written within the span they move, which the message names) is refused with
+`E_TIE_TOO_CLOSE`; round the two `TIME`s apart or onto one value. A reset listed
+after another record at its `TIME` already runs just after it. A dose there listed
+after a non-Gaussian record, or after any record when the reset row itself adds a
+dose with an amount, then leaves no room to order the rows between the reset and
+the dose; that tie is refused with `E_TIE_TOO_CLOSE` too, and the reset needs its own
+`TIME`. An observation there after an `EVID=4` reset with an empty `AMT` is read
+(it moves one unit in the last place with the reset). At a tie that also holds a compartment on/off
 row, a non-Gaussian record is placed like an observation, and a record listed
 between two doses there is refused with `E_CMT_TOGGLE_TIE`; give the on/off row
 its own `TIME`.
@@ -512,8 +516,8 @@ another reset) also stays at that `TIME`, after the tied records, as in NONMEM
 (`nonmem_anchor/reset_tie`). A tied observation reads the state before the reset, a tied
 dose is cancelled, and a running infusion or `ADDL` train is cut as above. ferx orders
 the reset 1e-10 h after the tied record, and every later row with it, so `t` in `[odes]`
-reads the written clock to within 1e-10 h per tied reset before it (one unit in the last
-place of `TIME` from about 5 × 10⁵ h, where 1e-10 h rounds away). Before #3470 ferx moved such a reset past the
+reads the written clock to within 1e-10 h per tied reset before it (two units in the last
+place of `TIME` from about 5 × 10⁵ h, where 1e-10 h is less than that). Before #3470 ferx moved such a reset past the
 latest event, a running infusion's end or the train's last dose included: a model reading
 `t` in `[odes]` was off NONMEM by up to 0.12 × (1 + |prediction|) after it.
 
