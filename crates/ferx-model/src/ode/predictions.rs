@@ -718,7 +718,7 @@ where
 #[inline]
 pub fn ss_run_in_params(
     pk_params_flat: &[f64], pulse_at: f64,
-) -> [f64; crate::types::MAX_PK_PARAMS + 2] {
+) -> [f64; crate::types::EXT_PARAMS_LEN] {
     // `seed_ext_params` copies `min(len, MAX_PK_PARAMS)` and leaves the rest `NaN`, so a
     // short slice would turn what used to be an index panic inside the RHS into a silent
     // `NaN` `CL` — the loud-to-silent conversion this whole change exists to reverse.
@@ -3573,7 +3573,7 @@ pub fn dose_lagtimes_reading(
 pub fn rhs_ext_params_at(
     doses: &[DoseEvent], dose_lagtimes: &[f64], first_dose_time: f64, pk_params_flat: &[f64],
     t: f64,
-) -> [f64; crate::types::MAX_PK_PARAMS + 2] {
+) -> [f64; crate::types::EXT_PARAMS_LEN] {
     let mut ext_params = seed_ext_params(pk_params_flat, first_dose_time);
     ext_params[crate::types::MAX_PK_PARAMS + 1] = tad_anchor_for(doses, dose_lagtimes, t);
     ext_params
@@ -4038,16 +4038,20 @@ pub fn update_tafd_anchor(ext_params: &mut [f64], t: f64) {
 /// Seed the extended-parameter array for the ODE RHS: slots `0..MAX_PK_PARAMS`
 /// hold the PK snapshot; slot `MAX_PK_PARAMS` carries the TAFD anchor (the first
 /// dose time, NaN when there are no doses so the RHS injects NaN rather than `-∞`);
-/// slot `MAX_PK_PARAMS + 1` (TAD) is left NaN for the per-segment update.
+/// slot `MAX_PK_PARAMS + 1` (TAD) is left NaN for the per-segment update. The clock offset
+/// ([`crate::types::TIME_OFFSET_SLOT`]) starts at `0.0`, never `NaN`, whatever the fill: an
+/// unset offset reads the engine clock, which is the written clock for every subject without
+/// a reset that restarts `TIME` and inside every steady-state run-in (#1978).
 #[inline]
 pub fn seed_ext_params(
     pk_params_flat: &[f64], first_dose_time: f64,
-) -> [f64; crate::types::MAX_PK_PARAMS + 2] {
-    let mut ext_params = [f64::NAN; crate::types::MAX_PK_PARAMS + 2];
+) -> [f64; crate::types::EXT_PARAMS_LEN] {
+    let mut ext_params = [f64::NAN; crate::types::EXT_PARAMS_LEN];
     let copy_n = pk_params_flat.len().min(crate::types::MAX_PK_PARAMS);
     ext_params[..copy_n].copy_from_slice(&pk_params_flat[..copy_n]);
     ext_params[crate::types::MAX_PK_PARAMS] =
         if first_dose_time.is_finite() { first_dose_time } else { f64::NAN };
+    ext_params[crate::types::TIME_OFFSET_SLOT] = 0.0;
     ext_params
 }
 
@@ -6285,11 +6289,10 @@ pub fn ode_predictions_adaptive_impl(
     // dose)` — the true global earliest, matching the verifier when a controller dose
     // precedes the earliest base dose (#934; the ascending walk means only the first
     // controller dose can lower a finite base seed).
-    let mut ext_params = [f64::NAN; crate::types::MAX_PK_PARAMS + 2];
-    let copy_n = pk_params_flat.len().min(crate::types::MAX_PK_PARAMS);
-    ext_params[..copy_n].copy_from_slice(&pk_params_flat[..copy_n]);
-    ext_params[crate::types::MAX_PK_PARAMS] =
-        if n_base > 0 { earliest_dose_time(&shadow.doses) } else { f64::NAN };
+    let mut ext_params = seed_ext_params(
+        pk_params_flat,
+        if n_base > 0 { earliest_dose_time(&shadow.doses) } else { f64::NAN },
+    );
 
     let obs_map = build_obs_index_map(&shadow.obs_times);
 
@@ -7280,7 +7283,7 @@ pub fn ode_predictions_adaptive_impl(
             // row at `t_end` as the *next* period's restarted `TIME`. With no restarted period
             // the offset is 0 and every node reads its engine time exactly.
             let w_start = subject.param_time_at(t_start);
-            let seg_offset = t_start - w_start;
+            let seg_offset = subject.segment_time_offset(t_start);
             let written = |t: f64| {
                 if t == t_start {
                     w_start
@@ -7706,12 +7709,9 @@ pub fn adaptive_frozen_replay_tv(
     // too. Declared before the break-time build because that build reads it (below).
     let dose_lagtimes = vec![0.0; subject.doses.len()];
 
-    // NB: PK slots are left NaN here (unlike `seed_ext_params`) — the replay
-    // overwrites them per-segment from each event's own snapshot before integrating.
-    let mut ext_params = [f64::NAN; crate::types::MAX_PK_PARAMS + 2];
-    let first_dose_time = earliest_dose_time(&subject.doses);
-    ext_params[crate::types::MAX_PK_PARAMS] =
-        if first_dose_time.is_finite() { first_dose_time } else { f64::NAN };
+    // NB: PK slots are left NaN here (an empty snapshot) — the replay overwrites them
+    // per-segment from each event's own snapshot before integrating.
+    let mut ext_params = seed_ext_params(&[], earliest_dose_time(&subject.doses));
 
     // The same break set the reactive driver visited: 0, the last time, every dose
     // time, F-scaled infusion ends, obs / pk-only records, and the decision breaks.
@@ -8605,10 +8605,7 @@ pub fn event_driven_walk(
      -> Vec<crate::ode::solver::SolPoint> {
         let (cur_t, t_event) = seg;
         let last_dose_eff_ed = tad_anchor_for(&subject.doses, &dose_lagtimes, cur_t);
-        let mut ext_params_ed = [f64::NAN; crate::types::MAX_PK_PARAMS + 2];
-        ext_params_ed[..crate::types::MAX_PK_PARAMS]
-            .copy_from_slice(&pk_now.values[..crate::types::MAX_PK_PARAMS]);
-        ext_params_ed[crate::types::MAX_PK_PARAMS] = first_dose_time_ed;
+        let mut ext_params_ed = seed_ext_params(&pk_now.values, first_dose_time_ed);
         ext_params_ed[crate::types::MAX_PK_PARAMS + 1] = last_dose_eff_ed;
 
         // Wrap the user RHS so any infusion fully spanning

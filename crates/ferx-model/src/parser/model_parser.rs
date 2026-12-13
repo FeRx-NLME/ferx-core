@@ -18559,8 +18559,8 @@ pub fn build_ode_spec_with(
 
     // The compiled RHS (see `OdeRhsProgram::reg`).
     let rhs_reg_f64 = rhs_program.reg.clone();
-    let rhs: Box<dyn Fn(&[f64], &[f64], f64, &mut [f64]) + Send + Sync> =
-        Box::new(move |u: &[f64], params: &[f64], t: f64, du: &mut [f64]| {
+    let rhs: Box<dyn Fn(&[f64], &[f64], f64, &mut [f64]) + Send + Sync> = Box::new(
+        move |u: &[f64], params: &[f64], t: f64, du: &mut [f64]| {
             // The RHS always reserves two trailing slots for dose-time anchors:
             // TAFD at MAX_PK_PARAMS and TAD at MAX_PK_PARAMS + 1. Passing a bare
             // PkParams::values array (which ends at MAX_PK_PARAMS) turns either
@@ -18569,10 +18569,10 @@ pub fn build_ode_spec_with(
             // make every missing extended-parameter injection fail immediately in
             // debug/test builds (#1266).
             debug_assert!(
-                params.len() >= crate::types::MAX_PK_PARAMS + 2,
-                "ODE RHS: params.len() = {} < extended parameter length {} (TAFD/TAD slots)",
+                params.len() >= crate::types::EXT_PARAMS_LEN,
+                "ODE RHS: params.len() = {} < extended parameter length {} (TAFD/TAD anchors and the clock offset)",
                 params.len(),
-                crate::types::MAX_PK_PARAMS + 2,
+                crate::types::EXT_PARAMS_LEN,
             );
             // The integrator always passes a `u` whose length matches the
             // declared state count. The old closure index-panicked on
@@ -18729,7 +18729,8 @@ pub fn build_ode_spec_with(
                     &mut scratch.bc_stack,
                 );
             })
-        });
+        },
+    );
     // A model with moving switches: a `u` past the states asks for its switch program, and
     // every other call says how many switches the integration has to watch
     // (`ode::solver::note_switches`).

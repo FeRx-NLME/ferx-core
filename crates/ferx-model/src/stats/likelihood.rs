@@ -199,7 +199,7 @@ pub struct JointPkTteSolve {
     pub pk_values: Vec<f64>,
     /// Extended parameter snapshots aligned to `times`, including the dose-time anchors
     /// the RHS reads when evaluating `h = dCHZ/dt` (#1261).
-    pub rhs_params: Vec<[f64; crate::types::MAX_PK_PARAMS + 2]>,
+    pub rhs_params: Vec<[f64; crate::types::EXT_PARAMS_LEN]>,
 }
 
 /// Build the shared joint PK-TTE solve only when provably equivalent to the separate

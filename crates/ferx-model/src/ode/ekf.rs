@@ -988,7 +988,7 @@ pub mod tests {
 
     impl EkfRhs for FdRhs<'_> {
         fn eval<U: VmNum>(&self, u: &[U], p: &[U], t: U, anchors: Anchors<U>, du: &mut [U]) {
-            let mut ext = vec![f64::NAN; crate::types::MAX_PK_PARAMS + 2];
+            let mut ext = vec![f64::NAN; crate::types::EXT_PARAMS_LEN];
             for (e, x) in ext.iter_mut().zip(p).take(crate::types::MAX_PK_PARAMS) {
                 *e = x.plain();
             }

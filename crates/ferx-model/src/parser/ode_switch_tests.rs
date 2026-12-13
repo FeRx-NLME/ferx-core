@@ -326,7 +326,7 @@ fn a_switch_free_model_takes_no_new_path() {
     let eval_notes = |m: &CompiledModel| {
         let ode = m.ode_spec.as_ref().expect("an ODE model");
         let prog = ode.rhs_program.as_ref().expect("compiled");
-        let p = vec![0.3; crate::types::MAX_PK_PARAMS + 2];
+        let p = vec![0.3; crate::types::EXT_PARAMS_LEN];
         let mut du = vec![0.0; ode.n_states];
         crate::ode::solver::take_switches();
         (ode.rhs)(&[1.0, 0.5], &p, 0.0, &mut du);
@@ -357,7 +357,7 @@ fn zero_guard_uses_the_nonpositive_arm_for_every_comparison() {
         let m = model(TLAG, "LAGT = TLAG", &rhs);
         assert_eq!(switches(&m), 1, "{op}");
         let ode = m.ode_spec.as_ref().unwrap();
-        let params = vec![0.3; crate::types::MAX_PK_PARAMS + 2];
+        let params = vec![0.3; crate::types::EXT_PARAMS_LEN];
         let eval = |tau, bias| {
             let mut du = [0.0; 3];
             (ode.rhs)(&[1.0, tau, bias], &params, 0.0, &mut du);
