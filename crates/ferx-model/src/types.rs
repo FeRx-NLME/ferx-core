@@ -1701,6 +1701,13 @@ impl Subject {
             .copied()
             .filter(|&r| r <= obs_time)
             .fold(f64::NEG_INFINITY, f64::max);
+        self.first_dose_time_from(seg_start)
+    }
+
+    /// The earliest dose at or after `seg_start` (`INFINITY` when none): the occasion's
+    /// first dose, shared by [`Self::occasion_first_dose_time`] and
+    /// [`Self::segment_tafd_anchor`].
+    fn first_dose_time_from(&self, seg_start: f64) -> f64 {
         self.doses.iter().map(|d| d.time).filter(|&t| t >= seg_start).fold(f64::INFINITY, f64::min)
     }
 
@@ -1937,21 +1944,38 @@ impl Subject {
 
     /// Engine minus written time over the segment that starts at engine time `t_start`
     /// (#1978): the offset the `[odes]` RHS subtracts from its clock to read `TIME` as
-    /// written ([`TIME_OFFSET_SLOT`]). Taken at the segment's start, never its end: a
-    /// segment never spans a reset row, and a reset row at its end belongs to the next
-    /// period. Exactly `0.0` before the first shifted row and for a subject with none.
-    pub(crate) fn segment_time_offset(&self, t_start: f64) -> f64 {
-        t_start - self.param_time_at(t_start)
+    /// written ([`TIME_OFFSET_SLOT`]), that of the latest [`Self::reset_period_times`] row at
+    /// or before `t_start` ([`Self::param_time_at`]'s offset, taken exactly). Taken at the
+    /// segment's start, never its end: a segment never spans a reset row, and a reset row at
+    /// its end belongs to the next period. Exactly `0.0` before the first shifted row and for
+    /// a subject with none.
+    ///
+    /// Generic so a walk can ask it at a time that moves with a lag: the comparison with
+    /// each row goes through the branch API, so a recording type guards the row order
+    /// instead of reading the time's value (which fails the recording, #2786).
+    pub(crate) fn segment_time_offset<T: crate::sens::num::PkNum>(&self, t_start: T) -> f64 {
+        use crate::sens::num::BranchCmp::Le;
+        let table = &self.reset_period_times;
+        let after = table.partition_point(|&(e, _)| T::from_f64(e).br_cmp(Le, t_start));
+        after.checked_sub(1).map_or(0.0, |i| table[i].0 - table[i].1)
     }
 
     /// The `TAFD` anchor the `[odes]` RHS reads over the segment that starts at engine time
-    /// `t_start`: the first dose of the reset occasion holding it
-    /// ([`Self::occasion_first_dose_time`], the sdtab `TAFD` column's origin), so `TAFD`
+    /// `t_start`: the first dose of the reset occasion holding it, the
+    /// [`Self::occasion_first_dose_time`] the sdtab `TAFD` column counts from, so `TAFD`
     /// restarts at every reset as that column does (#1978). Constant over an occasion, so a
     /// segment or an event inside it reads the same anchor on either side. `NaN` when the
-    /// occasion has no dose. With no reset, the subject's earliest dose.
-    pub(crate) fn segment_tafd_anchor(&self, t_start: f64) -> f64 {
-        let first = self.occasion_first_dose_time(t_start);
+    /// occasion has no dose. With no reset, the subject's earliest dose. Generic for the
+    /// reason [`Self::segment_time_offset`] is.
+    pub(crate) fn segment_tafd_anchor<T: crate::sens::num::PkNum>(&self, t_start: T) -> f64 {
+        use crate::sens::num::BranchCmp::Le;
+        let seg_start = self
+            .reset_times
+            .iter()
+            .copied()
+            .filter(|&r| T::from_f64(r).br_cmp(Le, t_start))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let first = self.first_dose_time_from(seg_start);
         if first.is_finite() {
             first
         } else {
