@@ -746,8 +746,13 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
         // running across it), so a plan holds across the values that leave those verdicts alone.
         // value-read-ok: each decision is a recorded verdict on the break, as above
         let (t_start, t_end) = (t_start_g.probe_value(), t_end_g.probe_value());
-        let near_start =
-            |x: f64| t_start_g.br_absdiff_lt(tf(x), crate::ode::predictions::EVENT_MATCH_TOL);
+        // `event_on_break` on `T` (#3602): within the band, and no later break at or before the
+        // dose, which then fires there. Matched by the band alone, a dose with a break of its
+        // own 1e-12 after a record fired at the record's break, and the record read it.
+        let near_start = |x: f64| {
+            t_start_g.br_absdiff_lt(tf(x), crate::ode::predictions::EVENT_MATCH_TOL)
+                && tf(x).br_cmp(BranchCmp::Lt, t_end_g)
+        };
 
         // Records read *at* t_start — the whole `EVENT_MATCH_TOL` band, through the same
         // helper as the ODE engines (#1226). A dose matches a break symmetrically within
@@ -770,6 +775,13 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
             }));
         } else {
             obs_index.records_at_break(t_start, &mut boundary_obs);
+        }
+        // A record whose own break is the next one is read there, after the doses that break
+        // now applies (#3602). The filter breaks at its first record, so a record one ULP
+        // below a dose owns a break whose band also takes the record at the dose. The last
+        // segment's records have no later break to go to.
+        if k + 2 < break_times.len() {
+            boundary_obs.retain(|&j| tf(obs_times[j]).br_cmp(BranchCmp::Lt, t_end_g));
         }
         let first_event = doses
             .iter()
@@ -1907,6 +1919,107 @@ pub mod tests {
             assert_relative_eq!(got[i].ipred, want[i], max_relative = 1e-8);
             let _ = t;
         }
+    }
+
+    // ── #3602: a dose or record with a break of its own inside another break's band ─────
+
+    /// A dose 1e-12 after a record, with a break of its own, fires at its own break, and the
+    /// record reads the state before it (#3602). Cells, against the closed form and the dense
+    /// `ode_predictions` walk at zero diffusion:
+    ///
+    /// * **E1** — doses at `0`, `t` and `t + 9e-13`, a record at `t + 5e-13`, t ∈ {6, 20, 1000}.
+    ///   Matched by the band alone, the third dose fired at break `t`, before the record read
+    ///   (measured before the fix: 254.881 / 213.534 / 200.000 against 154.881 / 113.534 /
+    ///   100.000, one whole dose).
+    /// * **E2** — the same at spacings `5e-7` / `9e-7`, outside the band (control: green before).
+    /// * **ULP pair** — a bolus at `t`, records at `t⁻ = t.next_down()` and `t`, t ∈ {8.2, 1000}.
+    ///   The filter breaks at its first record, so `t⁻` owns a break whose band also takes the
+    ///   record at `t`. With the dose bounded by the next break alone, that record read pre-dose
+    ///   (measured: 0.0 against dense 100.0 at both t).
+    ///
+    /// Mutations: dropping `near_start`'s `Lt t_end_g` clause reddens E1 (+100) only; dropping
+    /// the record bound (`boundary_obs.retain`) reddens the ULP pair only (and
+    /// `ekf_split_tie_across_an_ss_dose_conditions_on_the_steady_state`).
+    #[test]
+    fn ekf_dose_with_its_own_break_in_a_record_band_fires_at_its_own_break() {
+        use crate::ode::predictions::{ode_predictions, OdeSpec};
+        use crate::types::Subject;
+
+        let pk = make_pk(1.0, 10.0);
+        let opts = OdeSolverOptions { abstol: 1e-12, reltol: 1e-10, ..OdeSolverOptions::default() };
+        let ode = OdeSpec {
+            solver_opts: opts,
+            dose_attr_map: crate::types::DoseAttrMap::default(),
+            ..crate::types::test_helpers::bare_ode(Box::new(one_cpt_rhs))
+        };
+        // Amount at `to` from boluses `(time, amt)` given at or before it (k = 0.1).
+        let closed = |doses: &[DoseEvent], to: f64| -> f64 {
+            doses
+                .iter()
+                .filter(|d| d.time <= to)
+                .map(|d| d.amt * (-0.1 * (to - d.time)).exp())
+                .sum()
+        };
+        let mut bad: Vec<String> = Vec::new();
+        let mut check = |case: &str, doses: Vec<DoseEvent>, obs: Vec<f64>, asserted: &[usize]| {
+            let got = solve_ekf(
+                &one_cpt_rhs,
+                1,
+                0,
+                &[0.0],
+                &pk,
+                &crate::types::DoseAttrMap::default(),
+                &[0.0],
+                &doses,
+                &obs,
+                &vec![1.0; obs.len()],
+                opts,
+            );
+            let subject = Subject {
+                id: "1".into(),
+                doses: doses.clone(),
+                obs_times: obs.clone(),
+                observations: vec![1.0; obs.len()],
+                obs_cmts: vec![1; obs.len()],
+                cens: vec![0; obs.len()],
+                occasions: vec![1; obs.len()],
+                ..Default::default()
+            };
+            let dense = ode_predictions(&ode, &pk, &[], &[], &subject);
+            for &i in asserted {
+                let cf = closed(&doses, obs[i]);
+                assert!(got[i].ipred.is_finite() && dense[i].is_finite(), "{case}, row {i}");
+                assert_relative_eq!(dense[i], cf, max_relative = 1e-8);
+                if !((got[i].ipred - dense[i]).abs() <= 1e-8 * dense[i]) {
+                    bad.push(format!(
+                        "{case}, row {i} (t = {}): EKF {} vs dense {} (closed form {cf})",
+                        obs[i], got[i].ipred, dense[i]
+                    ));
+                }
+            }
+        };
+        for t in [6.0f64, 20.0, 1000.0] {
+            for (cell, rec, dose) in [("E1", 5e-13, 9e-13), ("E2", 5e-7, 9e-7)] {
+                // E1's late dose is inside break `t`'s band, E2's is not.
+                assert_eq!(
+                    dose < crate::ode::predictions::EVENT_MATCH_TOL,
+                    cell == "E1",
+                    "{cell}: the late dose's place against break t's band"
+                );
+                let doses = vec![bolus_dose(100.0), DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0)];
+                let mut late = doses.clone();
+                late.push(DoseEvent::new(t + dose, 100.0, 1, 0.0, false, 0.0));
+                // The dose has a break of its own: not deduped onto the record's (1e-15).
+                assert!((t + dose) - (t + rec) > 1e-15, "{cell} at t = {t}");
+                check(&format!("{cell} at t = {t}"), late, vec![t + rec, t + 2.0], &[0, 1]);
+            }
+        }
+        for t in [8.2f64, 1000.0] {
+            let doses = vec![DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0)];
+            assert!(t - t.next_down() > 1e-15, "t⁻ must own a break at t = {t}");
+            check(&format!("ULP pair at t = {t}"), doses, vec![t.next_down(), t, t + 4.0], &[1, 2]);
+        }
+        assert!(bad.is_empty(), "EKF off the dense walk:\n{}", bad.join("\n"));
     }
 
     /// A non-finite time on this walk's timeline used to panic its `partial_cmp(..).unwrap()` sort; it

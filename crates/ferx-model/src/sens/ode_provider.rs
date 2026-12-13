@@ -5481,13 +5481,19 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
         // *after* recording an obs at `w_end` (so an obs at the boundary reads the rate still
         // on, matching the closed `(0, dur]` window) and only for a window not turned off by an
         // intervening reset (`gate`). The state value is continuous — only its `∂/∂dur` jet
-        // changes.
+        // changes. One-sided and bounded by the next break, as `reset_on_break` (#3602): a
+        // crossing has no apply-once mask, so matched by its 1e-9 window alone it fired again
+        // at a second break inside that window (an event within 1e-9 of `w_end`, on either
+        // side), and doubled the `∂/∂dur` jump.
         if has_zero_order {
             let ending: Vec<(usize, T, T)> = zero_windows
                 .iter()
                 .filter(|&&(_, _, w_start, dur, k)| {
+                    let w_end = (tf(w_start) + dur).value_only();
                     gate.live(&subject.doses, k)
-                        && ((tf(w_start) + dur).value_only() - t_start).br_abs_lt(1e-9)
+                        && (w_end - t_start).br_abs_lt(1e-9)
+                        && t_next.is_none_or(|n| w_end.br_cmp(Lt, n))
+                        && w_end.br_cmp(Ge, t_start)
                 })
                 .map(|&(cmt, rate, _, dur, _)| (cmt, rate, dur - dur.value_only()))
                 .collect();

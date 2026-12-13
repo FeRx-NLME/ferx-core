@@ -10248,6 +10248,84 @@ fn sde_inner_gradient_and_hessian_match_fd_of_the_inner_objective() {
     assert!(wg < 1e-6 && wh < 1e-4, "gradient {wg:.2e}, hessian {wh:.2e}");
 }
 
+/// #3602 on the recorded filter: a dose 1e-12 after a record, with a break of its own (doses at
+/// `0`, `t`, `t + 9e-13`; records at `t + 5e-13`, `t + 2`), through `record_sde_rows` against
+/// central differences of production's `ekf_rows` (mean and variance rows), each θ seeded in
+/// turn, t ∈ {6, 1000}.
+///
+/// **Parity only: this test has no killing mutation for #3602.** The value path and the plan
+/// share `solve_ekf_g`, so the pre-fix read (the late dose applied before the record) was
+/// differentiated consistently (measured before the fix at t = 6: dual −31.032195056 vs FD
+/// −31.032195054). It pins the recorded filter to the value path on the geometry the fix
+/// changed; `ode::ekf::tests::ekf_dose_with_its_own_break_in_a_record_band_fires_at_its_own_break`
+/// carries the kill.
+#[test]
+fn sde_rows_match_fd_with_a_dose_inside_a_record_band() {
+    let model = with_tol(parse_model_string(SDE_ONE_CPT).unwrap(), 1e-11, 1e-13);
+    assert!(model.is_sde());
+    let p = &model.default_params;
+    let eta = [0.08, -0.06, 0.1];
+    let mut worst = 0.0f64;
+    for t in [6.0f64, 1000.0] {
+        let doses = [0.0, t, t + 9e-13].map(|d| DoseEvent::new(d, 100.0, 1, 0.0, false, 0.0));
+        let s = subject(&model, doses.to_vec(), &[t + 5e-13, t + 2.0], &eta);
+        let rows = |th: &[f64]| {
+            let (m, v) = crate::stats::likelihood::ekf_rows(
+                &model,
+                &s,
+                th,
+                &eta,
+                &p.sigma.values,
+                &p.residual_correlations,
+                None,
+            );
+            m.into_iter().chain(v).collect::<Vec<f64>>()
+        };
+        let value = rows(&p.theta);
+        let et: Vec<Dual2<1>> = eta.iter().map(|&e| Dual2::constant(e)).collect();
+        let sg: Vec<Dual2<1>> = p.sigma.values.iter().map(|&v| Dual2::constant(v)).collect();
+        for i in 0..p.theta.len() {
+            let th: Vec<Dual2<1>> = p
+                .theta
+                .iter()
+                .enumerate()
+                .map(|(k, &v)| if k == i { Dual2::var(v, 0) } else { Dual2::constant(v) })
+                .collect();
+            let rec =
+                record_sde_rows(&model, &s, &p.theta, &eta, &ThetaLeaves::theta(&th), &et, &sg)
+                    .expect("the recorder must serve this subject");
+            assert_eq!(rec.len(), value.len(), "t = {t}: mean and variance rows");
+            let h = 1e-6 * (1.0 + p.theta[i].abs());
+            let fd = |st: f64| {
+                let (mut up, mut dn) = (p.theta.clone(), p.theta.clone());
+                up[i] += st;
+                dn[i] -= st;
+                rows(&up)
+                    .iter()
+                    .zip(rows(&dn))
+                    .map(|(a, b)| (a - b) / (2.0 * st))
+                    .collect::<Vec<_>>()
+            };
+            let (f1, f2) = (fd(h), fd(2.0 * h));
+            for (r, q) in rec.iter().enumerate() {
+                let rich = (4.0 * f1[r] - f2[r]) / 3.0;
+                assert!(rich.is_finite() && q.grad[0].is_finite(), "t = {t}, θ{i}, row {r}");
+                assert!(
+                    (q.value - value[r]).abs() <= 1e-10 * (1.0 + value[r].abs()),
+                    "t = {t}, row {r}: recorded value {} vs ekf_rows {}",
+                    q.value,
+                    value[r]
+                );
+                let rel = (q.grad[0] - rich).abs() / (1.0 + rich.abs());
+                worst = worst.max(rel); // nan-ok: both asserted finite above
+            }
+        }
+    }
+    eprintln!("sde rows, dose inside a record band: worst dual vs FD {worst:.3e}");
+    // Measured 1.6e-7 (macOS); ~6× headroom.
+    assert!(worst < 1e-6, "worst {worst:.2e}");
+}
+
 /// An SDE model over amounts, `variant` shaping what each route must mirror: `""` plain,
 /// `"iov"` a κ on CL, `"tv"` a time-varying weight on CL.
 fn sde_variant_src(variant: &str) -> String {

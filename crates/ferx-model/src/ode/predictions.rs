@@ -256,8 +256,12 @@ pub(crate) fn dedup_breaks_keeping_record_neighbours<T: crate::sens::num::PkNum>
 /// read post-dose (#2534). The adjoint's `integrate_g` matches resets and dose arrivals the
 /// same way (#3595): it applies no lag, but a reset and a dose 1e-13 later have breaks of their
 /// own inside one band, and matched by the band alone the dose fired at the reset's break, so a
-/// read on the reset saw it. Its infusion and zero-order windows still match by the band. The
-/// EKF still matches by the band: it applies no lag (`W_SDE_LAGTIME`) and carries no resets.
+/// read on the reset saw it. Its zero-order rate-off crossing goes through `reset_on_break`'s
+/// shape (#3602): a crossing has no apply-once mask, so it is one-sided as well. Its infusion
+/// windows are membership by containment within `INFUSION_EPS`, not an event match. The EKF
+/// matches its doses this way too (#3602), and bounds a break's records by the next break: it
+/// breaks at its first record, so a record one ULP below a dose owns a break whose band also
+/// takes the record at the dose.
 /// Resets go through it with the real `t_next`, one-sidedly ([`reset_on_break`]), in
 /// `apply_segment_boundary` (#2141) and `integrate_g`.
 #[inline]
