@@ -5691,6 +5691,80 @@ fn a_count_record_follows_file_order_at_a_dose_tie() {
     assert_eq!(count_times(&s), [down.next_down(), down]);
 }
 
+/// Reads `rows` (under [`TOGGLE_HEAD`]) with CMT 3 routed by `routing`.
+fn routed(rows: &str, routing: &ObsRouting) -> Result<crate::types::Subject, String> {
+    let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
+    read_nonmem_csv_routed(f.path(), None, None, &[], None, None, routing, &[])
+        .map(|(mut pop, _)| pop.subjects.remove(0))
+}
+
+fn record_times(s: &crate::types::Subject) -> Vec<f64> {
+    s.obs_records.iter().map(record_time).collect()
+}
+
+/// #3593: a non-Gaussian record listed after a co-timed reset and before a dose reads
+/// the reset, as an observation does (#2728). Both go exactly one ULP below the tie and
+/// the dose stays at it; left at the tie, the reset ran after the record.
+#[test]
+fn a_record_between_a_reset_and_a_dose_reads_the_reset() {
+    let below = 4.0_f64.next_down();
+    for routing in [
+        ObsRouting { count: [3].into_iter().collect(), ..Default::default() },
+        ObsRouting { discrete: [3].into_iter().collect(), ..Default::default() },
+        #[cfg(feature = "survival")]
+        ObsRouting { tte: [3].into_iter().collect(), ..Default::default() },
+    ] {
+        let rows = "1,0,.,1,100,1,1\n1,4,.,3,.,1,1\n1,4,1,0,.,3,0\n1,4,.,1,20,1,1\n\
+                    1,6,10,0,.,1,0\n";
+        let s = routed(rows, &routing).unwrap();
+        assert_eq!(record_times(&s), [below], "{routing:?}");
+        assert_eq!(s.reset_times, [below], "{routing:?}");
+        assert_eq!(dose_times(&s), [0.0, 4.0], "{routing:?}");
+        // The moved reset keeps its written `TIME` for `$PK`, and so does the tie.
+        for row in [(below, 4.0), (4.0, 4.0)] {
+            assert!(s.reset_period_times.contains(&row), "{routing:?} {:?}", s.reset_period_times);
+        }
+    }
+}
+
+/// #3593: an `EVID=4` row with an empty `AMT` adds a dose of 0, which delivers no mass,
+/// so it does not hold an observation or a count listed after it at the tie. The trough
+/// before the reset shifts the reset and the rows after it to `T` (#3470); the record and
+/// the reset then go one ULP below `T`, and the dose stays at `T`. With mass on the reset
+/// row, no order fits within the gap the shift left, and the tie is refused.
+#[test]
+fn a_zero_amount_reset_dose_is_not_a_dose_before_the_record() {
+    let count = ObsRouting { count: [3].into_iter().collect(), ..Default::default() };
+    for cmt in [1, 3] {
+        let rows = |amt: &str| {
+            format!(
+                "1,0,.,1,100,1,1\n1,4,5,0,.,{cmt},0\n1,4,.,4,{amt},1,1\n1,4,6,0,.,{cmt},0\n\
+                 1,4,.,1,20,1,1\n"
+            )
+        };
+        let s = routed(&rows("."), &count).unwrap_or_else(|e| panic!("CMT {cmt}: {e}"));
+        let t = *dose_times(&s).last().unwrap();
+        assert_eq!(t, 4.0 + ((4.0 + RESET_TIE_GAP) - 4.0), "the #3470 shift");
+        let (first, second) = match cmt {
+            1 => (s.obs_times[0], s.obs_times[1]),
+            _ => (record_times(&s)[0], record_times(&s)[1]),
+        };
+        assert_eq!((first, second), (4.0, t.next_down()), "CMT {cmt}");
+        assert_eq!(s.reset_times, [t.next_down()], "CMT {cmt}");
+        let err = routed(&rows("20"), &count).unwrap_err();
+        assert!(err.starts_with("E_TIE_TOO_CLOSE"), "CMT {cmt}: {err}");
+    }
+    // A steady-state dose of 0 resets the system, so it still counts before the
+    // observation: the observation runs with it, the tie gap below the later dose.
+    let f = write_csv(
+        "ID,TIME,DV,EVID,AMT,CMT,MDV,SS,II\n1,0,.,1,100,1,1,0,0\n1,4,.,1,0,1,1,1,12\n\
+         1,4,5,0,.,1,0,0,0\n1,4,.,1,20,1,1,0,0\n",
+    );
+    let s = read_nonmem_csv(f.path(), None, None).unwrap().subjects.remove(0);
+    assert_eq!(s.obs_times, [4.0 - RESET_TIE_GAP]);
+    assert_eq!(dose_times(&s), [0.0, 4.0 - RESET_TIE_GAP, 4.0]);
+}
+
 /// The part of a #2568 tie that moves down may not reach another event of the subject:
 /// an observation 5e-11 before the tie would then run after the moved dose. One 5e-11
 /// after it is refused too, as when the dose moved up.

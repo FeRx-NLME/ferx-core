@@ -1810,9 +1810,9 @@ fn order_cmt_toggle_ties(
 /// precedes them.
 ///
 /// A record listed before **every** co-timed dose goes one ULP below the tie's lowest
-/// group: an observation already sits one ULP below the tie (#614), and so does a
-/// pk-only row (#1810) and a reset moved with a trough (#2728); a non-Gaussian record
-/// is placed there here. A reset or pk-only row left at the tie moves to the lowest
+/// group: an observation or a non-Gaussian record already sits one ULP below the tie
+/// (#614, #3593), and so does a pk-only row (#1810) and a reset moved with such a record
+/// (#2728). A reset or pk-only row left at the tie moves to the lowest
 /// group, where the engines' kind order already placed it. So a dose moves only for a
 /// record between two doses. Ties carrying a compartment on/off row are left to
 /// `order_cmt_toggle_ties`, and refused when they need a move.
@@ -1859,19 +1859,11 @@ fn order_dose_after_record_ties(
         tie.extend(
             (0..obs_times.len()).filter(|&j| obs_times[j] == t).map(|j| (obs_rec[j], Item::Obs(j))),
         );
-        // A non-Gaussian record before every co-timed dose goes one ULP below the tie,
-        // as #614 moves an observation, so no dose moves for it.
-        let first_dose = tie.iter().map(|e| e.0).min().unwrap_or(usize::MAX);
-        for i in 0..records.len() {
-            if record_time(&records[i]) != t {
-                continue;
-            }
-            if record_rec[i] < first_dose {
-                set_record_time(&mut records[i], t.next_down());
-            } else {
-                tie.push((record_rec[i], Item::Record(i)));
-            }
-        }
+        tie.extend(
+            (0..records.len())
+                .filter(|&i| record_time(&records[i]) == t)
+                .map(|i| (record_rec[i], Item::Record(i))),
+        );
         tie.sort_by_key(|e| e.0);
         // Group of each item: a dose listed after a record that reads the state opens one.
         let mut group = Vec::with_capacity(tie.len());
@@ -1943,6 +1935,19 @@ enum TieRefusal {
     TooClose(f64),
     /// The tie needs a group and holds a compartment on/off row.
     Toggle(f64),
+}
+
+/// Whether a record (an observation or a non-Gaussian record) at engine time `t`, on
+/// file row `rec`, must read the state just before the doses co-timed with it (#614):
+/// some dose at `t` is listed after it, and none that delivers mass before it. A dose
+/// of amount 0 without `SS` delivers none, such as the dose an `EVID=4` row with an
+/// empty `AMT` adds (#3593); an `SS=1` row resets the system, so it counts at any amount.
+fn reads_before_tie_doses(t: f64, rec: usize, doses: &[DoseEvent], dose_rec: &[usize]) -> bool {
+    let at_t = |d: usize| doses[d].time == t;
+    let later = (0..doses.len()).any(|d| at_t(d) && dose_rec[d] > rec);
+    let earlier = (0..doses.len())
+        .any(|d| at_t(d) && dose_rec[d] < rec && (doses[d].amt != 0.0 || doses[d].ss));
+    later && !earlier
 }
 
 /// The engine time of a non-Gaussian record.
@@ -3745,25 +3750,28 @@ fn parse_subject(
     // first record, and moved alone the observation would read the pre-reset state
     // (#2728 fixture: OFV 1007 vs NONMEM 38.8). The reset keeps its written `TIME`
     // for `$PK` (`reset_period_times`).
-    let mut moved_reset_ties: Vec<f64> = Vec::new();
+    //
+    // A non-Gaussian record moves the same way and carries the reset too (#3593): left
+    // at the tie, the reset would run after a count listed after it.
+    let mut moved_ties: Vec<f64> = Vec::new();
     for j in 0..obs_times.len() {
         let t = obs_times[j];
-        let mut later = false;
-        let mut earlier = false;
-        for d in 0..sorted_doses.len() {
-            if sorted_doses[d].time == t {
-                if sorted_dose_rec[d] > obs_rec[j] {
-                    later = true;
-                } else if sorted_dose_rec[d] < obs_rec[j] {
-                    earlier = true;
-                }
-            }
-        }
-        if later && !earlier {
+        if reads_before_tie_doses(t, obs_rec[j], &sorted_doses, &sorted_dose_rec) {
             obs_times[j] = t.next_down();
-            if reset_times.contains(&t) && !moved_reset_ties.contains(&t) {
-                moved_reset_ties.push(t);
-            }
+            moved_ties.push(t);
+        }
+    }
+    for i in 0..obs_records.len() {
+        let t = record_time(&obs_records[i]);
+        if reads_before_tie_doses(t, record_seq[i], &sorted_doses, &sorted_dose_rec) {
+            set_record_time(&mut obs_records[i], t.next_down());
+            moved_ties.push(t);
+        }
+    }
+    let mut moved_reset_ties: Vec<f64> = Vec::new();
+    for t in moved_ties {
+        if reset_times.contains(&t) && !moved_reset_ties.contains(&t) {
+            moved_reset_ties.push(t);
         }
     }
     // Both the reset's new engine time and the tie's need a `reset_period_times` row,
