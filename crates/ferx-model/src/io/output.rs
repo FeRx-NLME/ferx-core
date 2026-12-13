@@ -2448,6 +2448,17 @@ fn append_discrete_rows(
         return;
     }
     let mixnum_requested = mixnum_requested(result);
+    // Each row's own record's label, as a Gaussian sample's (#3586).
+    let occ: Vec<Vec<f64>> = result
+        .subjects
+        .iter()
+        .zip(&population.subjects)
+        .map(|(sr, subj)| {
+            subj.endpoint_occasion_cells(
+                sr.discrete_rows.iter().map(|r| (r.cmt, r.model_time, r.row)),
+            )
+        })
+        .collect();
     for (name, values) in cols.iter_mut() {
         for (si, sr) in result.subjects.iter().enumerate() {
             let subj = &population.subjects[si];
@@ -2482,10 +2493,7 @@ fn append_discrete_rows(
                         Some(&tad) => tad,
                         None => subj.sdtab_tad_at(row.model_time),
                     },
-                    // The record's own label, as a Gaussian sample's (#3586).
-                    "OCC" => subj
-                        .endpoint_occasion_at(row.cmt, row.model_time)
-                        .map_or(f64::NAN, f64::from),
+                    "OCC" => occ[si][k],
                     // CWRES, CENS, NPDE, NPD and any [derived] / [output] column:
                     // undefined for a discrete record → blank cell.
                     _ => f64::NAN,
@@ -2522,6 +2530,15 @@ fn append_tte_rows(
     for name in TTE_RESIDUAL_COLUMNS {
         cols.push((name.to_string(), vec![f64::NAN; n_before]));
     }
+    // Each row's own record's label, as a Gaussian sample's (#3586).
+    let occ: Vec<Vec<f64>> = result
+        .subjects
+        .iter()
+        .zip(&population.subjects)
+        .map(|(sr, subj)| {
+            subj.endpoint_occasion_cells(sr.tte_rows.iter().map(|r| (r.cmt, r.model_time, r.row)))
+        })
+        .collect();
     for (name, values) in cols.iter_mut() {
         for (si, sr) in result.subjects.iter().enumerate() {
             let subj = &population.subjects[si];
@@ -2553,9 +2570,7 @@ fn append_tte_rows(
                         Some(&tad) => tad,
                         None => subj.sdtab_tad_at(row.model_time),
                     },
-                    "OCC" => subj
-                        .endpoint_occasion_at(row.cmt, row.model_time)
-                        .map_or(f64::NAN, f64::from),
+                    "OCC" => occ[si][k],
                     // N_OBS counts Gaussian observations only (see append_discrete_rows).
                     _ => f64::NAN,
                 });
@@ -6076,6 +6091,53 @@ pub mod tests {
         let (g_occ, d_occ) = occ_split(&result, &population);
         assert!(g_occ.iter().all(|o| o.is_nan()), "{g_occ:?}");
         assert_eq!(d_occ[..n0], want[..n0]);
+    }
+
+    /// #3586: a row that carries its data-file row (#3591) reads the label of the record
+    /// from that row, exactly: two records on one CMT at one engine time keep their own
+    /// labels, where the `(CMT, time)` fallback leaves both blank. A row whose data row
+    /// has no record reads blank, not the fallback; a data row behind two records with
+    /// different labels reads blank.
+    ///
+    /// Dies on: the row key dropped (every row takes the fallback: the tied pair reads
+    /// blank); the fallback taken for a missing key (the stray row reads a label); the
+    /// conflict check dropped (the doubled row reads a label).
+    #[test]
+    fn sdtab_endpoint_occ_reads_the_rows_own_record() {
+        use crate::types::ObsRecord;
+        let (mut result, mut population) = discrete_tad_fixture();
+        let record = |t: f64| ObsRecord::DiscreteState { time: t, raw_time: t, state: 1, cmt: 3 };
+        let want = label_occasions(&result, &mut population, record);
+        // Data rows 100, 101, … in record order, on the records and on the rows.
+        let mut next = 100;
+        for (sr, s) in result.subjects.iter_mut().zip(&mut population.subjects) {
+            s.record_rows = (next..next + s.obs_records.len()).collect();
+            for (row, &r) in sr.discrete_rows.iter_mut().zip(&s.record_rows) {
+                row.row = Some(r);
+            }
+            next += s.obs_records.len();
+        }
+        assert_eq!(occ_split(&result, &population).1, want, "keyed by row, as by time");
+
+        // Subject 1's second record moved onto the first's engine time, labels kept.
+        let t0 = population.subjects[0].obs_times[0];
+        population.subjects[0].obs_records[1] = record(t0);
+        result.subjects[0].discrete_rows[1].model_time = t0;
+        let d_occ = occ_split(&result, &population).1;
+        assert_eq!(d_occ[..2], want[..2], "each tied row keeps its own label: {d_occ:?}");
+
+        // A row naming a data row with no record: blank.
+        result.subjects[0].discrete_rows[2].row = Some(9999);
+        let d_occ = occ_split(&result, &population).1;
+        assert!(d_occ[2].is_nan(), "{d_occ:?}");
+
+        // One data row behind two records with different labels: blank.
+        let s = &mut population.subjects[0];
+        s.record_rows[4] = s.record_rows[3];
+        result.subjects[0].discrete_rows[4].row = Some(s.record_rows[3]);
+        let d_occ = occ_split(&result, &population).1;
+        assert!(d_occ[3].is_nan() && d_occ[4].is_nan(), "{d_occ:?}");
+        assert_eq!(d_occ[5..], want[5..]);
     }
 
     /// #3586: a time-to-event sdtab row's `OCC` is its record's label, and the column is

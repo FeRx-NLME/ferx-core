@@ -1800,6 +1800,34 @@ impl Subject {
         }
     }
 
+    /// The sdtab `OCC` of this subject's endpoint rows, given in order as `(CMT, engine
+    /// time, source row)` (#3586). A row that carries its data-file row (#3591) reads the
+    /// label of the record from that row, through [`Self::record_rows`]: exact, and one
+    /// map per subject. A row without one (an in-memory subject, a bundle written without
+    /// `ROW`) falls back to [`Self::endpoint_occasion_at`]. `NaN` where no single label is
+    /// found, like an unlabelled Gaussian sample's.
+    pub(crate) fn endpoint_occasion_cells(
+        &self, rows: impl Iterator<Item = (usize, f64, Option<usize>)>,
+    ) -> Vec<f64> {
+        let n = self.obs_records.len();
+        // `None` marks a data row behind two records with different labels.
+        let mut by_row: HashMap<usize, Option<u32>> = HashMap::new();
+        if self.endpoint_occasions.len() == n && self.record_rows.len() == n {
+            for (&r, &occ) in self.record_rows.iter().zip(&self.endpoint_occasions) {
+                let cell = by_row.entry(r).or_insert(Some(occ));
+                if *cell != Some(occ) {
+                    *cell = None;
+                }
+            }
+        }
+        rows.map(|(cmt, t, row)| match row {
+            Some(r) if !by_row.is_empty() => by_row.get(&r).copied().flatten(),
+            _ => self.endpoint_occasion_at(cmt, t),
+        })
+        .map(|occ| occ.map_or(f64::NAN, f64::from))
+        .collect()
+    }
+
     /// The occasion label of the endpoint record on `cmt` at engine time `t`, from
     /// [`Self::endpoint_occasions`] (#3586). `None`, like an unlabelled Gaussian sample's,
     /// when the labels do not line up with the records, when no record matches, or when
