@@ -36,6 +36,8 @@
 
 #![cfg(feature = "survival")]
 
+mod common;
+
 use ferx_core::api::read_population_for;
 use ferx_core::fit;
 use ferx_core::parser::model_parser::parse_full_model;
@@ -45,16 +47,6 @@ const NAME: &str = "reset_band_dose";
 
 /// ID 3 − ID 4 in −2LL, computed outside both engines (see the module docs).
 const ID3_MINUS_ID4_EXACT: f64 = -1.638_078_717_683_688_9;
-
-/// `OBJ` per subject from NONMEM's `.phi`, in subject order.
-fn nonmem_obj() -> Vec<f64> {
-    let path = format!("nonmem_anchor/results/{NAME}.phi");
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    text.lines()
-        .skip(2)
-        .map(|l| l.split_whitespace().last().unwrap().parse::<f64>().unwrap())
-        .collect()
-}
 
 #[test]
 fn a_read_on_a_reset_ignores_a_dose_later_in_its_band() {
@@ -78,7 +70,8 @@ fn a_read_on_a_reset_ignores_a_dose_later_in_its_band() {
     let r =
         fit(&parsed.model, &pop, &parsed.model.default_params, &parsed.fit_options).expect("fit");
     let ferx: Vec<f64> = r.subjects.iter().map(|s| s.ofv_contribution).collect();
-    let nm = nonmem_obj();
+    let nm: Vec<f64> =
+        common::nonmem_rows(&format!("{NAME}.phi")).iter().map(|r| r["OBJ"]).collect();
     assert_eq!(ferx.len(), 4, "subjects");
     assert_eq!(nm.len(), 4, "NONMEM subjects");
     // The dose pair straddles the dose on NONMEM's own numbers, and NONMEM agrees with the
