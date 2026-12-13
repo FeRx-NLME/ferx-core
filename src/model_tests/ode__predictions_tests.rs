@@ -15278,6 +15278,7 @@ fn the_recorded_rhs_jacobian_matches_the_f64_one() {
                 t,
                 kj::Tr::from_f64(0.0),
                 p[crate::types::MAX_PK_PARAMS].val(),
+                p[ferx_model::types::TIME_OFFSET_SLOT].val(),
                 p[crate::types::MAX_PK_PARAMS + 1],
                 du,
                 &mut vars,

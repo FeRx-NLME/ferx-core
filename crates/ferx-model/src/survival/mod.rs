@@ -1092,7 +1092,7 @@ pub fn ode_cumhaz_hazard(
     for (i, &t) in times.iter().enumerate() {
         cum[i] = states[i][chz_state];
         let rhs_params = crate::ode::predictions::rhs_ext_params_at(
-            &subject.doses,
+            subject,
             &dose_lagtimes,
             first_dose_time,
             pk.disposition().at(t),

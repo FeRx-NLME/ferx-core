@@ -18561,8 +18561,9 @@ pub fn build_ode_spec_with(
     let rhs_reg_f64 = rhs_program.reg.clone();
     let rhs: Box<dyn Fn(&[f64], &[f64], f64, &mut [f64]) + Send + Sync> = Box::new(
         move |u: &[f64], params: &[f64], t: f64, du: &mut [f64]| {
-            // The RHS always reserves two trailing slots for dose-time anchors:
-            // TAFD at MAX_PK_PARAMS and TAD at MAX_PK_PARAMS + 1. Passing a bare
+            // The RHS always reserves three trailing slots: the dose-time anchors
+            // TAFD at MAX_PK_PARAMS and TAD at MAX_PK_PARAMS + 1, then the reset
+            // period's clock offset at TIME_OFFSET_SLOT (#1978). Passing a bare
             // PkParams::values array (which ends at MAX_PK_PARAMS) turns either
             // read into NaN and lets that non-finite value surface much later as a
             // misleading likelihood sentinel. Keep the interface slice-based, but
@@ -18654,10 +18655,12 @@ pub fn build_ode_spec_with(
                     }
                 }
 
-                // TIME / T — solver time axis (same as dataset TIME column).
+                // TIME / T — the written clock: the solver time minus the reset period's
+                // offset (`time_offset`, #1978), the dataset TIME column as written.
+                let time = t - time_offset(params);
                 if binding.seed_time {
                     if let Some(dst) = scratch.rhs_vars.get_mut(time_slot) {
-                        *dst = t;
+                        *dst = time;
                     }
                 }
                 // TAFD / TAD — t minus the first / last effective dose time, injected via
@@ -18693,9 +18696,10 @@ pub fn build_ode_spec_with(
                 // A bare `TIME` in the RHS parses to `Expression::Time`
                 // (`Op::PushTime`), which resolves from the model-time
                 // thread-local — not the `time_slot` the `T`/`t` aliases use.
-                // Set it to the integrator clock so `TIME` matches `T` (#610). Only a program
-                // that reads it needs the thread-local: the hoist never lifts a `TIME` read.
-                let _time_guard = ModelTimeGuard::enter_if(rhs_reads_time_builtin, t);
+                // Set it to the written clock so `TIME` matches `T` (#610, #1978). Only a
+                // program that reads it needs the thread-local: the hoist never lifts a `TIME`
+                // read.
+                let _time_guard = ModelTimeGuard::enter_if(rhs_reads_time_builtin, time);
                 // Lifted parameter-only values, recomputed only when an input moved.
                 let run_stmts = match &rhs_hoist_f64 {
                     Some(h) => {
@@ -32901,6 +32905,15 @@ pub fn build_rhs_hoist(
     })
 }
 
+/// The clock offset the integrator injects at `params[TIME_OFFSET_SLOT]`: engine minus
+/// written `TIME` over the current reset period (#1978). The `[odes]` RHS reads `TIME`/`T`
+/// as `t − offset`. A slice too short to carry it reads `0.0`, the engine clock (the RHS
+/// closure asserts the length in debug builds).
+#[inline]
+fn time_offset(params: &[f64]) -> f64 {
+    params.get(crate::types::TIME_OFFSET_SLOT).copied().unwrap_or(0.0)
+}
+
 /// Which per-call binding work an ODE RHS actually needs (#1523). Decided once per
 /// program at build time; every `false` field is work whose result no statement
 /// can observe.
@@ -32920,17 +32933,19 @@ pub struct RhsBindingPlan {
 }
 
 impl RhsBindingPlan {
-    /// The `f64` values of the `[T, TAFD, TAD, MACHEPS]` slots at solver time `t`: `TAFD` /
-    /// `TAD` are `t` minus the first / last effective dose time the integrator injects at
-    /// `params[MAX_PK_PARAMS]` / `params[MAX_PK_PARAMS + 1]` (`NaN` when that anchor is
-    /// missing or non-finite), and `0` where the plan does not seed the slot. The one
-    /// computation both the interpreter's binding and the compiled RHS read.
+    /// The `f64` values of the `[T, TAFD, TAD, MACHEPS]` slots at solver time `t`: `T` is
+    /// the written clock, `t` minus the reset period's offset at
+    /// `params[TIME_OFFSET_SLOT]` ([`time_offset`], #1978); `TAFD` / `TAD` are `t` minus the
+    /// first / last effective dose time the integrator injects at `params[MAX_PK_PARAMS]` /
+    /// `params[MAX_PK_PARAMS + 1]` (`NaN` when that anchor is missing or non-finite), and
+    /// `0` where the plan does not seed the slot. The one computation both the
+    /// interpreter's binding and the compiled RHS read.
     #[inline]
     fn f64_seeds(&self, params: &[f64], t: f64) -> [f64; 4] {
         let anchor =
             |i: usize| params.get(i).copied().filter(|v| v.is_finite()).map_or(f64::NAN, |a| t - a);
         [
-            t,
+            t - time_offset(params),
             if self.seed_tafd { anchor(crate::types::MAX_PK_PARAMS) } else { 0.0 },
             if self.seed_tad { anchor(crate::types::MAX_PK_PARAMS + 1) } else { 0.0 },
             f64::EPSILON,
@@ -33272,6 +33287,7 @@ impl DirectRhsF64<'_> {
             zero: self.binding.zero || n != self.state_count,
             tafd: self.binding.seed_tafd.then(|| anchor(crate::types::MAX_PK_PARAMS)),
             tad: self.binding.seed_tad.then(|| anchor(crate::types::MAX_PK_PARAMS + 1)),
+            time_offset: time_offset(params),
         })
     }
 }
@@ -33288,6 +33304,8 @@ pub struct BoundMain {
     /// The `TAFD` / `TAD` anchors the plan seeds (`NaN` when missing or non-finite).
     tafd: Option<f64>,
     tad: Option<f64>,
+    /// The reset period's clock offset (`time_offset`): `T` is `t` minus it (#1978).
+    time_offset: f64,
 }
 
 impl BoundMain {
@@ -33297,8 +33315,12 @@ impl BoundMain {
     #[inline(always)]
     pub fn call(&self, u: &[f64], params: &[f64], t: f64, du: &mut [f64]) {
         assert!(u.len() == self.n && du.len() == self.n);
-        let seeds =
-            [t, self.tafd.map_or(0.0, |a| t - a), self.tad.map_or(0.0, |a| t - a), f64::EPSILON];
+        let seeds = [
+            t - self.time_offset,
+            self.tafd.map_or(0.0, |a| t - a),
+            self.tad.map_or(0.0, |a| t - a),
+            f64::EPSILON,
+        ];
         if self.zero {
             // Stores rather than `fill`, which compiles to a `memset` call: for the handful of
             // states of a model, the call costs more than the zeroing.

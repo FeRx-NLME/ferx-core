@@ -2846,6 +2846,7 @@ pub fn jet_jacobian(
         p,
         t,
         anchor(crate::types::MAX_PK_PARAMS),
+        p.get(crate::types::TIME_OFFSET_SLOT).copied().unwrap_or(0.0),
         anchor(crate::types::MAX_PK_PARAMS + 1),
         clock,
         jac,
@@ -3567,15 +3568,16 @@ pub fn dose_lagtimes_reading(
 /// each segment boundary. Readout-only callers (the TTE hazard derivative) do not
 /// own that walk, so they must derive both anchors from the same dose-time helpers
 /// instead of passing a bare [`PkParams::values`](crate::types::PkParams::values)
-/// array to the RHS (#1261).
+/// array to the RHS (#1261). The clock offset is the reset period's at `t`, as the
+/// integrating paths set it (#1978).
 #[cfg(feature = "survival")]
 #[inline]
 pub fn rhs_ext_params_at(
-    doses: &[DoseEvent], dose_lagtimes: &[f64], first_dose_time: f64, pk_params_flat: &[f64],
-    t: f64,
+    subject: &Subject, dose_lagtimes: &[f64], first_dose_time: f64, pk_params_flat: &[f64], t: f64,
 ) -> [f64; crate::types::EXT_PARAMS_LEN] {
     let mut ext_params = seed_ext_params(pk_params_flat, first_dose_time);
-    ext_params[crate::types::MAX_PK_PARAMS + 1] = tad_anchor_for(doses, dose_lagtimes, t);
+    ext_params[crate::types::MAX_PK_PARAMS + 1] = tad_anchor_for(&subject.doses, dose_lagtimes, t);
+    ext_params[crate::types::TIME_OFFSET_SLOT] = subject.segment_time_offset(t);
     ext_params
 }
 
@@ -4412,6 +4414,8 @@ pub fn integrate_segment(
     // Update TAD anchor (slot MAX_PK_PARAMS+1): last effective dose time
     // before this segment, SS-aware (gives TAD = t - last_dose_eff).
     ext_params[TAD_ANCHOR_SLOT] = tad_anchor(subject, dose_lagtimes, t_start);
+    // The reset period's clock offset, so `TIME` in `[odes]` reads as written (#1978).
+    ext_params[crate::types::TIME_OFFSET_SLOT] = subject.segment_time_offset(t_start);
 
     // Integrate. If any infusions are active in this segment, wrap
     // the user RHS so it adds `+rate` to each infusion's compartment.
@@ -8607,6 +8611,7 @@ pub fn event_driven_walk(
         let last_dose_eff_ed = tad_anchor_for(&subject.doses, &dose_lagtimes, cur_t);
         let mut ext_params_ed = seed_ext_params(&pk_now.values, first_dose_time_ed);
         ext_params_ed[crate::types::MAX_PK_PARAMS + 1] = last_dose_eff_ed;
+        ext_params_ed[crate::types::TIME_OFFSET_SLOT] = subject.segment_time_offset(cur_t);
 
         // Wrap the user RHS so any infusion fully spanning
         // [cur_t, t_event] contributes `+rate` to its compartment.
@@ -9351,6 +9356,7 @@ pub fn ode_predictions_with_states(
         // For SS doses, rem_euclid maps the elapsed time back into [0, II) so
         // TAD stays within one dosing interval — matching ode_predictions.
         ext_params[crate::types::MAX_PK_PARAMS + 1] = tad_anchor(subject, &dose_lagtimes, t_start);
+        ext_params[crate::types::TIME_OFFSET_SLOT] = subject.segment_time_offset(t_start);
 
         active_infusions.retain(|(_, _, e, _)| *e > t_start + 1e-12);
         // Resolve each active infusion to (cmt_idx, F·rate, t_start, t_end) for
@@ -9933,6 +9939,7 @@ pub fn apply_segment_boundary(
     // TAD anchor: SS-aware, matching ode_predictions (rem_euclid wraps the elapsed
     // time back into [0, II)).
     ext_params[crate::types::MAX_PK_PARAMS + 1] = tad_anchor(subject, dose_lagtimes, t_start);
+    ext_params[crate::types::TIME_OFFSET_SLOT] = subject.segment_time_offset(t_start);
 
     active_infusions.retain(|(_, _, e, _)| *e > t_start + 1e-12);
     // Resolve to (cmt_idx, F·rate, t_start, t_end) for the seam's time-gated

@@ -3276,6 +3276,7 @@ pub fn cumhaz_hazard_from_states<T: VmNum>(
             solved.params_at(t),
             T::from_f64(t),
             solved.first_dose_time,
+            subject.segment_time_offset(t),
             tad_anchor_g(&subject.doses, &solved.dose_lags, t),
             &mut du,
             &mut vars,

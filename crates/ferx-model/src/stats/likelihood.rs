@@ -275,7 +275,7 @@ pub fn try_joint_pktte_shared_solve(
         .iter()
         .map(|&t| {
             crate::ode::predictions::rhs_ext_params_at(
-                &subject.doses,
+                subject,
                 &dose_lagtimes,
                 first_dose_time,
                 &pk.values,

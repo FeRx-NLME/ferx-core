@@ -74,6 +74,9 @@ impl EkfRhs for ProgramRhs<'_> {
             t,
             U::from_f64(0.0),
             anchors.0,
+            // No clock offset: the EKF does not honour resets at all (`W_SDE_RESET`), so it
+            // has no restarted period to read `TIME` in (#1978).
+            0.0,
             anchors.1,
             du,
             &mut vars,
@@ -994,6 +997,7 @@ pub mod tests {
             }
             ext[crate::types::MAX_PK_PARAMS] = anchors.0;
             ext[crate::types::MAX_PK_PARAMS + 1] = anchors.1.plain();
+            ext[crate::types::TIME_OFFSET_SLOT] = 0.0;
             let (n, t0) = (u.len(), t.plain());
             let u0: Vec<f64> = u.iter().map(|x| x.plain()).collect();
             let mut f0 = vec![0.0; n];
