@@ -170,6 +170,9 @@ fn cells(base: &Subject, t: f64) -> Vec<Cell> {
     let no_reset_next = 0.05 * ((-0.1 * (t + 1.0)).exp() + 2.0 * (-0.1f64).exp()).exp();
     vec![
         Cell { name: "G0 reader as-is", subject: base.clone(), want: [0.05, one] },
+        // G1 is G0 hand-built: today the reader already places the reset, the observation and
+        // the event at `t⁻` and the dose at `t`, so the two are the same subject. G1 keeps that
+        // geometry under test if the reader's placement changes (#3593).
         Cell {
             name: "G1 r=e=t⁻ d=t",
             subject: geometry(base, Some(tm), tm, &[t]),
@@ -262,9 +265,12 @@ fn a_read_on_a_reset_sees_the_reset_and_every_later_read_sees_the_dose() {
 
 /// The single-instant subject (dose and event both at 5, nothing else): the walk duplicates its
 /// one break, so the successor of the first is the break itself, and the dose fires at the last
-/// one (no successor). Every engine reads post-dose, `0.05·e`.
+/// one (no successor). Every engine reads post-dose, `0.05·e`. A guard, not a regression test:
+/// it also passes on `main` (#3595 audit 1, row 10); it pins B's `None` successor, which a
+/// guard on `t_next == t_start` would break.
 #[test]
 fn a_dose_at_the_only_instant_still_fires() {
+    let mut worst = 0.0f64;
     for src in [MODEL.to_string(), twin_model()] {
         let model = crate::parser::model_parser::parse_model_string(&src).unwrap();
         let s =
@@ -273,9 +279,14 @@ fn a_dose_at_the_only_instant_still_fires() {
         let (dense, dual) = reads(&model, &s, &[te]);
         let want = 0.05 * 1f64.exp();
         for got in [dense[0], dual[0]] {
-            assert!((got - want).abs() / want < 1e-12, "h(5) = {got}, want {want}");
+            let rel = (got - want).abs() / want;
+            assert!(rel.is_finite(), "h(5) = {got}");
+            worst = worst.max(rel);
+            // Measured 0.0: the read is at the dose instant, nothing is integrated.
+            assert!(rel < 1e-15, "h(5) = {got}, want {want}");
         }
     }
+    eprintln!("single instant: worst relative error {worst:.2e}");
 }
 
 /// `∫_a^b f` by composite Simpson, `n` (even) panels.
@@ -289,19 +300,24 @@ fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64, n: usize) -> f64 {
 }
 
 /// T3: the static dual walk's exact η-gradient and θ-score match Richardson differences of the
-/// production objective on G2 and G5 at `t = 20`, `η = 0.1`, with the event moved to `t + 1` so
-/// the objective reads the post-dose state (at the reset `h = H0` for every η). The objective's
-/// value is pinned against the closed form too, `−ln h(t+1) + ∫_t^{t+1} h` (the reset zeroes the
-/// cumulative hazard), so a walk that loses a dose dies on the value, not only on parity.
+/// production objective, `η = 0.1`, and its value matches the closed form (the reset zeroes the
+/// cumulative hazard), so a walk that loses or misplaces a dose dies on the value, not only on
+/// parity:
+///
+/// - G2 and G5 at `t = 20`, the event moved to `t + 1` so the objective reads the post-dose
+///   state: `−ln h(t+1) + ∫_t^{t+1} h`.
+/// - G1 at `t = 6` (record and reset at `t⁻`, dose at `t`): A's record lookup in `integrate_g`'s
+///   dedup, on the dual type. The event reads the reset, `h = H0` for every η, so the objective
+///   is `−ln H0` and its η-gradient is 0 (asserted, not live); the θ-score is live in `H0`
+///   (`−1/H0`), and its `BETA` component is 0 only if the dose is not seen.
 #[test]
 fn the_dual_walk_is_exact_across_a_reset_band() {
     let model = crate::parser::model_parser::parse_model_string(MODEL).unwrap();
-    let t = 20.0;
-    let base = load(&model, &tie_csv(t));
     let theta = model.default_params.theta.clone();
     let eta = [0.1];
-    let mut worst_v = 0.0f64;
-    let mut worst_g = 0.0f64;
+    let mut rows = Vec::new();
+    let t = 20.0;
+    let base = load(&model, &tie_csv(t));
     for (name, doses, n) in [("G2", vec![t + 1e-13], 1.0), ("G5", vec![t + 1e-13, t + 5e-13], 2.0)]
     {
         let mut s = geometry(&base, Some(t), t, &doses);
@@ -310,6 +326,16 @@ fn the_dual_walk_is_exact_across_a_reset_band() {
                 *time = t + 1.0;
             }
         }
+        let h = |x: f64| h_closed(n, x, eta[0]);
+        rows.push((name, s, -h(1.0).ln() + simpson(h, 0.0, 1.0, 2000), true));
+    }
+    let t6 = 6.0f64;
+    let tm = t6.next_down();
+    let g1 = geometry(&load(&model, &tie_csv(t6)), Some(tm), tm, &[t6]);
+    rows.push(("G1 t=6", g1, -(0.05f64.ln()), false));
+    let mut worst_v = 0.0f64;
+    let mut worst_g = 0.0f64;
+    for (name, s, want, eta_live) in rows {
         assert!(crate::sens::ode_provider::adjoint::static_hazard_walk(&model, &s));
         let nll = |th: &[f64], e: &[f64]| {
             let mut acc = 0.0;
@@ -318,8 +344,6 @@ fn the_dual_walk_is_exact_across_a_reset_band() {
             );
             acc
         };
-        let h = |x: f64| h_closed(n, x, eta[0]);
-        let want = -h(1.0).ln() + simpson(h, 0.0, 1.0, 2000);
         let v_ref = nll(&theta, &eta);
         let off = (v_ref - want).abs() / want.abs();
         assert!(off.is_finite(), "{name}: objective {v_ref}, closed form {want}");
@@ -334,7 +358,15 @@ fn the_dual_walk_is_exact_across_a_reset_band() {
         worst_v = worst_v.max((v - v_ref).abs() / (1.0 + v_ref.abs()));
         let fd = rich(&|x| nll(&theta, &[x]), eta[0]);
         assert!(fd.is_finite());
-        assert!(fd.abs() > 1e-3, "{name}: η is live ({fd:.2e})");
+        if eta_live {
+            assert!(fd.abs() > 1e-3, "{name}: η is live ({fd:.2e})");
+        } else {
+            assert!(
+                fd.abs() < 1e-9 && g[0].abs() < 1e-12,
+                "{name}: η is dead ({fd:.2e}, {})",
+                g[0]
+            );
+        }
         worst_g = worst_g.max((g[0] - fd).abs() / (1.0 + fd.abs()));
         let (_, gt) =
             crate::sens::ode_provider::adjoint::non_gaussian_theta_score(&model, &s, &theta, &eta)
