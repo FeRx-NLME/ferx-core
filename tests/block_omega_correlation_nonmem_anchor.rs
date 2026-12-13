@@ -14,7 +14,7 @@
 //! `nonmem_anchor/results/wf_block_cov_r12.cor`. ferx evaluates the same point with
 //! `outer_maxiter = 0` and its analytic R, so it is not gated: it evaluates once.
 //!
-//! The per-pair bands and the gaps they come from are at `band`. Every pair with an Ω
+//! The per-pair bands and the gaps they come from are at `CLASSES`. Every pair with an Ω
 //! coordinate is within 1.15e-5. The θ/σ pairs carry NONMEM's finite-difference noise,
 //! worst on TVKA, the same gap `warfarin_covariance_nonmem.rs` records for SE(TVKA).
 
@@ -77,24 +77,29 @@ fn read_cor(path: &str) -> (Vec<String>, DMatrix<f64>) {
     (labels, m)
 }
 
-/// The bound for one pair, by class: any pair with an Ω coordinate (packed 3..=8, what the
-/// block transform moves), then the θ/σ pairs with TVKA, then the other θ/σ pairs. The
-/// last two carry NONMEM's finite-difference noise in its `SIGL=12` R on the fixed
-/// effects (TVKA worst). Measured worst gap → band (~2× headroom), macOS arm64:
+/// The bound for one pair (`CLASSES`, chosen by `class`): any pair with an Ω coordinate
+/// (packed 3..=8, what the block transform moves), then the θ/σ pairs with TVKA, then the
+/// other θ/σ pairs. The last two carry NONMEM's finite-difference noise in its `SIGL=12` R
+/// on the fixed effects (TVKA worst). Measured worst gap → band (~2× headroom), macOS arm64
+/// and Linux aarch64 alike:
 ///
 /// | class          | worst gap | pair              | band   |
 /// |----------------|-----------|-------------------|--------|
 /// | with an Ω      | 1.15e-5   | ω21 ~ ω22         | 2.5e-5 |
 /// | θ/σ with TVKA  | 2.42e-3   | TVKA ~ PROP_ERR   | 5e-3   |
 /// | other θ/σ      | 2.61e-4   | TVCL ~ PROP_ERR   | 5e-4   |
-fn band(a: usize, b: usize) -> f64 {
+const CLASSES: [(&str, f64); 3] =
+    [("with an Ω", 2.5e-5), ("θ/σ with TVKA", 5e-3), ("other θ/σ", 5e-4)];
+
+/// The index into `CLASSES` of the pair `(a, b)`.
+fn class(a: usize, b: usize) -> usize {
     let omega = |k: usize| (3..=8).contains(&k);
     if omega(a) || omega(b) {
-        2.5e-5
+        0
     } else if a == 2 || b == 2 {
-        5e-3
+        1
     } else {
-        5e-4
+        2
     }
 }
 
@@ -138,7 +143,7 @@ fn block_omega_parameter_correlation_matches_nonmem_cor() {
         }
     }
 
-    let mut worst = (0.0f64, 0.0f64);
+    let mut worst = [0.0f64; 3];
     for a in 0..10 {
         for b in (a + 1)..10 {
             let (Some(na), Some(nb)) = (COORDS[a], COORDS[b]) else { continue };
@@ -147,12 +152,15 @@ fn block_omega_parameter_correlation_matches_nonmem_cor() {
             let gap = (got - want).abs();
             assert!(gap.is_finite(), "{na}~{nb}: ferx {got} NONMEM {want}");
             eprintln!("{na:>10} ~ {nb:<10} ferx {got:+.6} NONMEM {want:+.6} gap {gap:.2e}");
-            let w = if a == 2 || b == 2 { &mut worst.0 } else { &mut worst.1 };
-            *w = w.max(gap);
-            assert!(gap < band(a, b), "{na}~{nb}: gap {gap:.3e} ≥ {:.1e}", band(a, b));
+            let k = class(a, b);
+            let band = CLASSES[k].1;
+            worst[k] = worst[k].max(gap);
+            assert!(gap < band, "{na}~{nb}: gap {gap:.3e} ≥ {band:.1e}");
         }
     }
-    eprintln!("worst gap: θKA pairs {:.3e}, others {:.3e}", worst.0, worst.1);
+    for ((name, band), w) in CLASSES.iter().zip(worst) {
+        eprintln!("worst gap, {name}: {w:.3e} (band {band:.1e})");
+    }
 
     // The packed reading (what `cov2cor(covariance_matrix)` gives) misses r(ω11, ω21) by
     // far more than the band: a `parameter_correlation` that read the stored matrix dies.
