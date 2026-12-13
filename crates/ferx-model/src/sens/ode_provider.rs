@@ -3260,7 +3260,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             side_params,
             t_ev,
             s,
-            subject.segment_tafd_anchor(t_ev),
+            subject.tafd_anchor(),
             subject.segment_time_offset(t_ev),
             last_dose,
             &mut v,
@@ -3660,7 +3660,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             let seg_since = sj.map_or(cur_t, |j| cur_t + j);
             // The reset occasion's clocks (#1978): a segment never spans a reset row.
             let time_offset = subject.segment_time_offset(cur_t);
-            let first_dose_time = subject.segment_tafd_anchor(cur_t);
+            let first_dose_time = subject.tafd_anchor();
             let cum = crate::ode::predictions::CumulativeInputs::for_segment(
                 ode,
                 &dose_forcings,
@@ -4251,7 +4251,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                                         ps,
                                         t,
                                         s,
-                                        subject.segment_tafd_anchor(t_event),
+                                        subject.tafd_anchor(),
                                         subject.segment_time_offset(t_event),
                                         t_event,
                                         du,
@@ -5531,7 +5531,7 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
                         params_dual,
                         t_start,
                         s,
-                        subject.segment_tafd_anchor(t_start),
+                        subject.tafd_anchor(),
                         subject.segment_time_offset(t_start),
                         T::from_f64(last_dose_eff),
                         out,
@@ -5698,7 +5698,7 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
         );
         // The reset occasion's clocks (#1978): a segment never spans a reset row.
         let time_offset = subject.segment_time_offset(t_start);
-        let first_dose_time = subject.segment_tafd_anchor(t_start);
+        let first_dose_time = subject.tafd_anchor();
         let rhs = |us: &[T], ps: &[T], t: T, du: &mut [T]| {
             let shifted: Vec<T>;
             let us: &[T] = if cum.is_empty() {

@@ -549,9 +549,10 @@ Diagnostics are reported on the **raw** data clock: the `TIME` column of
 `{model}-sdtab.csv` (and `{model}-covtab.csv`) echoes the value you wrote, and
 `TAFD` / `TAD` reset per occasion (time after that occasion's first / most
 recent dose). The monotonic shift is internal to the prediction engine: `TIME`/`T` in
-`[odes]` and every predictor read the `TIME` as written, and `TAFD` in `[odes]` restarts per
-occasion like the sdtab column
-([#1978](https://github.com/FeRx-NLME/ferx-core/issues/1978)).
+`[odes]` and every predictor read the `TIME` as written
+([#1978](https://github.com/FeRx-NLME/ferx-core/issues/1978)). `TAFD` inside `[odes]`
+still counts from the subject's first dose on the internal clock, so across a restart it
+does not match the sdtab column ([#3612](https://github.com/FeRx-NLME/ferx-core/issues/3612)).
 
 > **`[derived]` integrals and stacked resets.** Integral columns with an absolute
 > window (`[from, to]` or a periodic `anchor`) are evaluated per occasion in raw

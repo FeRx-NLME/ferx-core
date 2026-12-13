@@ -3,9 +3,10 @@
 //! One subject, two identical periods: a bolus at `TIME = 0` with observations at 1, 2, 4,
 //! 6, 9 and 12, then an `EVID=4` reset and bolus that restart `TIME` at 0 with the same
 //! observations. The reader runs period 2 on a shifted engine clock
-//! (`RESET_SEGMENT_GAP`); the model reads `TIME`, `T` or `TAFD` inside `[odes]`. NONMEM's
-//! `$DES` restarts `T` at the reset row (`tests/reset_clock_nonmem_anchor.rs`), and the
-//! sdtab's `TAFD` restarts per occasion, so period 2 must predict what period 1 does. A
+//! (`RESET_SEGMENT_GAP`); the model reads `TIME` or `T` inside `[odes]`. NONMEM's `$DES`
+//! restarts `T` at the reset row (`tests/reset_clock_nonmem_anchor.rs`), so period 2 must
+//! predict what period 1 does. `TAFD` across a restart is not covered here: it has no
+//! defined value in every window of such data and is left as before #1978 (#3612). A
 //! time-free control twin measures how far the two periods differ for reasons other than
 //! the clock: the integrator steps on the engine clock, and its rounding is not
 //! offset-invariant.
@@ -139,10 +140,9 @@ const CELLS: [f64; 2] = [0.0, 0.1];
 /// gap and 1e12× below main's.
 const PERIOD_TOL: f64 = 1e-13;
 
-/// `TIME`, `T` and `TAFD` read inside `[odes]` restart with the written clock: period 2
-/// predicts what period 1 does. Mutations, each reddens its own factor's row: seed `T` with
-/// the bare engine `t` in `RhsBindingPlan::f64_seeds` (`TIME`, `T`); leave the occasion's
-/// `TAFD` anchor out of the event-driven walk (`TAFD`); write no offset there (all three).
+/// `TIME` and `T` read inside `[odes]` restart with the written clock: period 2 predicts
+/// what period 1 does. Mutations: seed `T` with the bare engine `t` in
+/// `RhsBindingPlan::f64_seeds`, or write no offset in the event-driven walk.
 #[test]
 fn odes_clocks_restart_with_the_written_time() {
     for engine in [Engine::Predict, Engine::Adaptive] {
@@ -150,7 +150,7 @@ fn odes_clocks_restart_with_the_written_time() {
             let control = preds_on(engine, "1.0", start, start);
             let c = period_gap(&control);
             assert!(c <= PERIOD_TOL, "{engine:?} control cell {start}: {c:.3e}");
-            for f in ["1.0 + 0.05 * TIME", "1.0 + 0.05 * T", "1.0 + 0.05 * TAFD"] {
+            for f in ["1.0 + 0.05 * TIME", "1.0 + 0.05 * T"] {
                 let pr = preds_on(engine, f, start, start);
                 let gap = period_gap(&pr);
                 eprintln!("{engine:?} cell {start} `{f}`: control {c:.3e} period gap {gap:.3e}");
@@ -162,87 +162,5 @@ fn odes_clocks_restart_with_the_written_time() {
                 );
             }
         }
-    }
-}
-
-/// A turnover model whose input reads `factor`, so the state is not zero over an occasion
-/// without a dose.
-fn turnover(factor: &str) -> String {
-    format!(
-        "
-[parameters]
-  theta TVKIN(2.0, 0.01, 100.0)
-  theta TVKOUT(0.3, 0.01, 10.0)
-  omega ETA_KIN ~ 0.05
-  sigma PROP_ERR ~ 0.01 (variance)
-
-[individual_parameters]
-  KIN = TVKIN * exp(ETA_KIN)
-  KOUT = TVKOUT
-
-[structural_model]
-  ode(states=[e])
-
-[odes]
-  d/dt(e) = KIN * ({factor}) - KOUT * e
-
-[scaling]
-  y = e
-
-[error_model]
-  DV ~ proportional(PROP_ERR)
-
-[fit_options]
-  ode_reltol = 1e-10
-  ode_abstol = 1e-12
-"
-    )
-}
-
-/// A dosed period from `TIME = 0`, then an `EVID=3` washout row at written `TIME = p2_start`
-/// with no dose in its occasion, sampled at the same offsets; with `p3_start`, a third
-/// occasion after it, opened by an `EVID=4` dose row.
-fn washout_data(p2_start: f64, p3_start: Option<f64>) -> String {
-    let mut s = String::from("ID,TIME,DV,AMT,EVID,CMT,MDV\n1,0,.,100,1,1,1\n");
-    for t in OBS {
-        s.push_str(&format!("1,{t},1.0,.,0,1,0\n"));
-    }
-    s.push_str(&format!("1,{p2_start},.,.,3,1,1\n"));
-    for t in OBS {
-        s.push_str(&format!("1,{},1.0,.,0,1,0\n", p2_start + t));
-    }
-    if let Some(p3) = p3_start {
-        s.push_str(&format!("1,{p3},.,100,4,1,1\n"));
-        for t in OBS {
-            s.push_str(&format!("1,{},1.0,.,0,1,0\n", p3 + t));
-        }
-    }
-    s
-}
-
-/// #3609 review, finding 1 and round 2: an occasion with no dose of its own has no first
-/// dose, and `TAFD` inside `[odes]` keeps counting from the subject's first dose there. On a
-/// clock that does not restart, with the first dose at `TIME = 0`, that is `TAFD = TIME`, so
-/// the two spellings predict alike to the last bit through the washout. Two cells: the
-/// washout last, and the washout between two dosed occasions (compared up to the third,
-/// where `TAFD` restarts at its dose and the spellings part on purpose). Mutations: drop the
-/// fallback in `Subject::segment_tafd_anchor` and the trailing washout predicts `NaN`; drop
-/// the `end` bound of `first_dose_time_in` and the middle washout counts toward the third
-/// occasion's dose (`TAFD` from −23). The restarting cell (washout written from `TIME = 0`
-/// again) only asserts finite predictions: there `TAFD` and the written `TIME` part ways.
-#[test]
-fn tafd_in_an_occasion_without_a_dose_counts_from_the_first_dose() {
-    let n = 2 * OBS.len();
-    for engine in [Engine::Predict, Engine::Adaptive] {
-        for (label, data) in
-            [("trailing", washout_data(24.0, None)), ("middle", washout_data(24.0, Some(48.0)))]
-        {
-            let tafd = run(engine, &turnover("1.0 + 0.05 * TAFD"), &data, 0.0, "TAFD");
-            let time = run(engine, &turnover("1.0 + 0.05 * TIME"), &data, 0.0, "TIME");
-            assert_eq!(tafd.len(), time.len(), "{engine:?} {label}: one PRED per observation");
-            assert_eq!(tafd[..n], time[..n], "{engine:?} {label}: TAFD in the washout occasion");
-        }
-        let restarted = washout_data(0.0, None);
-        run(engine, &turnover("1.0 + 0.05 * TAFD"), &restarted, 0.0, "TAFD restarted");
     }
 }

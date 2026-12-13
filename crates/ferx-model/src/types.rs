@@ -1684,46 +1684,24 @@ impl Subject {
     /// used as the TAFD (time-after-first-dose) reference. For a subject with
     /// no resets this is just the earliest dose (the conventional TAFD origin);
     /// for stacked reset occasions it is the first dose at or after the most
-    /// recent reset and before the next one, so TAFD resets per occasion instead of
-    /// measuring from the very first occasion across the shifted timeline (issue #195
-    /// review), and never counts toward a later occasion's dose (#3609 review round 2).
+    /// recent reset, so TAFD resets per occasion instead of measuring from the
+    /// very first occasion across the shifted timeline (issue #195 review).
     /// `obs_time` is on the same (internal, possibly shifted) clock as
     /// `doses[*].time` and `reset_times`, so the result is correct regardless
     /// of any occasion shift. Returns `f64::INFINITY` when the occasion
-    /// containing `obs_time` has no dose of its own — which includes the
-    /// no-doses-at-all case and a pure-reset (EVID=3) occasion with no dose
-    /// before the next reset; callers treat a non-finite result as an undefined TAFD
+    /// containing `obs_time` has no dose at or after its reset — which includes
+    /// the no-doses-at-all case and a pure-reset (EVID=3) occasion with no
+    /// subsequent dose; callers treat a non-finite result as an undefined TAFD
     /// (NaN). Both comparisons are exact: a reset tied with the record before it runs
     /// 1e-10 h after that record (#3470), so any slack moves the record across it.
     pub fn occasion_first_dose_time(&self, obs_time: f64) -> f64 {
-        let (start, end) = self.occasion_bounds(obs_time);
-        self.first_dose_time_in(start, end)
-    }
-
-    /// The occasion holding `t`, `[start, end)`: the latest reset at or before `t`
-    /// (`NEG_INFINITY` before the first) and the earliest after it (`INFINITY` after the
-    /// last). The one search behind [`Self::occasion_first_dose_time`] and
-    /// [`Self::segment_tafd_anchor`]; generic for the reason [`Self::segment_time_offset`]
-    /// is.
-    fn occasion_bounds<T: crate::sens::num::PkNum>(&self, t: T) -> (f64, f64) {
-        use crate::sens::num::BranchCmp::Le;
-        self.reset_times.iter().fold((f64::NEG_INFINITY, f64::INFINITY), |(start, end), &r| {
-            if T::from_f64(r).br_cmp(Le, t) {
-                (start.max(r), end)
-            } else {
-                (start, end.min(r))
-            }
-        })
-    }
-
-    /// The earliest dose in `[start, end)` (`INFINITY` when none): an occasion's first
-    /// dose, or over `(NEG_INFINITY, INFINITY)` the subject's.
-    fn first_dose_time_in(&self, start: f64, end: f64) -> f64 {
-        self.doses
+        let seg_start = self
+            .reset_times
             .iter()
-            .map(|d| d.time)
-            .filter(|&t| t >= start && t < end)
-            .fold(f64::INFINITY, f64::min)
+            .copied()
+            .filter(|&r| r <= obs_time)
+            .fold(f64::NEG_INFINITY, f64::max);
+        self.doses.iter().map(|d| d.time).filter(|&t| t >= seg_start).fold(f64::INFINITY, f64::min)
     }
 
     /// Every per-record covariate snapshot of the subject — observation, dose, PK-only,
@@ -1975,24 +1953,12 @@ impl Subject {
         after.checked_sub(1).map_or(0.0, |i| table[i].0 - table[i].1)
     }
 
-    /// The `TAFD` anchor the `[odes]` RHS reads over the segment that starts at engine time
-    /// `t_start`: the first dose of the reset occasion holding it, the
-    /// [`Self::occasion_first_dose_time`] the sdtab `TAFD` column counts from, so `TAFD`
-    /// restarts at every reset as that column does (#1978). Constant over an occasion, so a
-    /// segment or an event inside it reads the same anchor on either side. With no reset,
-    /// the subject's earliest dose. An occasion with no dose before the next reset (an
-    /// `EVID=3` washout, trailing or between dosed occasions) has no first dose; it keeps
-    /// the subject's earliest dose,
-    /// the anchor before #1978, rather than a `NaN` that a model's arithmetic would carry
-    /// into every prediction and an `if` would silently branch on (#3609 review, finding 1).
-    /// `NaN` only for a subject with no dose. Generic for the reason
-    /// [`Self::segment_time_offset`] is.
-    pub(crate) fn segment_tafd_anchor<T: crate::sens::num::PkNum>(&self, t_start: T) -> f64 {
-        let (start, end) = self.occasion_bounds(t_start);
-        let first = match self.first_dose_time_in(start, end) {
-            f if f.is_finite() => f,
-            _ => self.first_dose_time_in(f64::NEG_INFINITY, f64::INFINITY),
-        };
+    /// The `TAFD` anchor the `[odes]` RHS reads: the subject's first dose, `NaN` for a subject
+    /// with none. One anchor for the whole subject, reset or not: `TAFD` across a reset that
+    /// restarts `TIME` has no defined value before an occasion's dose or in a washout, and
+    /// is left as before #1978 until that is designed (#3612).
+    pub(crate) fn tafd_anchor(&self) -> f64 {
+        let first = self.doses.iter().map(|d| d.time).fold(f64::INFINITY, f64::min);
         if first.is_finite() {
             first
         } else {

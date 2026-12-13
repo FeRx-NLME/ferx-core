@@ -5693,11 +5693,11 @@ fn closed_form_init_reseeded_at_a_reset_matches_reconverged_fd() {
 }
 
 /// #1978: on data whose `EVID=4` row restarts `TIME`, `[odes]` reads the written clock
-/// (`t − offset`) and the occasion's `TAFD`, in the value path and in the adjoint alike. Two
+/// (`t − offset`), in the value path and in the adjoint alike. Two
 /// identical periods, the second written from `TIME = 0` again and run on the engine clock at
 /// `40`. Premise: period 2 predicts what period 1 does, which it cannot unless the value path
 /// reads the written clock. The parity then catches an adjoint that reads the engine clock:
-/// pass `0.0` for the offset (or the subject's first dose for `TAFD`) in either dual walk
+/// pass `0.0` for the offset in either dual walk
 /// (`integrate_g`, `integrate_tvcov_g`) and that walk's cells redden. The lagged cells move
 /// every segment start after a dose with `θ`: the recorder must still serve them, so the
 /// per-segment clocks cannot read such a time's value (which fails the recording, #2786).
@@ -5737,10 +5737,8 @@ fn odes_clocks_after_a_restarting_reset_match_reconverged_fd() {
     // parameter, the event-driven walk (`integrate_tvcov_g`). Both read the written `TIME`, so
     // both keep the two periods identical.
     let walks = [("integrate_g", "TVSLP"), ("integrate_tvcov_g", "TVSLP * (1.0 + 0.01 * TIME)")];
-    for ((walk, slp), clock, lag) in walks
-        .into_iter()
-        .flat_map(|w| ["TIME", "TAFD"].map(|c| (w, c)))
-        .flat_map(|(w, c)| [false, true].map(|l| (w, c, l)))
+    for ((walk, slp), clock, lag) in
+        walks.into_iter().flat_map(|w| [false, true].map(|l| (w, "TIME", l)))
     {
         let model = with_tol(parse_model_string(&src(clock, slp, lag)).unwrap(), 1e-12, 1e-14);
         let doses = vec![
@@ -5768,7 +5766,7 @@ fn odes_clocks_after_a_restarting_reset_match_reconverged_fd() {
         let worst = fd_oracle(&model, &s, true);
         eprintln!("{clock} on {walk}, lag {lag}: restarting-reset parity worst {worst:.2e}");
         // Measured on macOS arm64: 6.4e-8 (`integrate_g`), 7.0e-8 (`integrate_tvcov_g`),
-        // both clocks; the engine clock in either walk gives 4.3e2 to 5.4e2. The bound is
+        // lagged or not; the engine clock in either walk gives 4.3e2 to 5.4e2. The bound is
         // 7× over the realised gap.
         assert!(worst < 5e-7, "{clock} on {walk}, lag {lag}: {worst:.2e}");
     }
