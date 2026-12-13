@@ -1329,6 +1329,7 @@ pub fn ferx_core::model_selection::check_strictness(result: &ferx_model::types::
 pub fn ferx_core::model_selection::estimate_near_boundary(result: &ferx_model::types::FitResult) -> bool
 pub fn ferx_core::model_selection::max_abs_correlation(result: &ferx_model::types::FitResult) -> core::option::Option<f64>
 pub fn ferx_core::model_selection::natural_scale_covariance(result: &ferx_model::types::FitResult) -> core::option::Option<nalgebra::base::alias::DMatrix<f64>>
+pub fn ferx_core::model_selection::parameter_correlation(result: &ferx_model::types::FitResult) -> core::option::Option<nalgebra::base::alias::DMatrix<f64>>
 pub fn ferx_core::model_selection::stalled_at_init(result: &ferx_model::types::FitResult) -> core::option::Option<bool>
 pub mod ferx_core::nn
 pub use ferx_core::nn::Activation
@@ -2429,6 +2430,7 @@ pub fn ferx_core::inits_from_nca(model: &ferx_model::types::CompiledModel, popul
 pub fn ferx_core::install_on_engine_pool<R: core::marker::Send>(f: impl core::ops::function::FnOnce() -> R + core::marker::Send) -> R
 pub fn ferx_core::max_abs_correlation(result: &ferx_model::types::FitResult) -> core::option::Option<f64>
 pub fn ferx_core::natural_scale_covariance(result: &ferx_model::types::FitResult) -> core::option::Option<nalgebra::base::alias::DMatrix<f64>>
+pub fn ferx_core::parameter_correlation(result: &ferx_model::types::FitResult) -> core::option::Option<nalgebra::base::alias::DMatrix<f64>>
 pub fn ferx_core::parse_full_model_file(path: &std::path::Path) -> core::result::Result<ferx_model::types::ParsedModel, alloc::string::String>
 pub fn ferx_core::parse_model_file(path: &std::path::Path) -> core::result::Result<ferx_model::types::CompiledModel, alloc::string::String>
 pub fn ferx_core::parse_model_string(content: &str) -> core::result::Result<ferx_model::types::CompiledModel, alloc::string::String>

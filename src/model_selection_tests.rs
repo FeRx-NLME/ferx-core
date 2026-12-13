@@ -614,11 +614,263 @@ fn natural_scale_covariance_transforms_a_block_kappa_beside_a_diagonal_omega() {
     assert!(packed > 0.95 && natural_r < 0.95, "{packed} vs {natural_r}");
     let want = (2.0 * 0.09_f64).powi(2) * 0.01;
     assert!((natural[(6, 6)] - want).abs() < 1e-12);
-    // The gate names the pair by its κ packed name.
+    let s = Strictness { max_correlation: Some(0.95), ..Strictness::none() };
+    // Unrecorded κ layout with a non-zero κ off-diagonal: the block cannot be put on the
+    // natural scale, so the gate is skipped, not failed on the packed 0.99 (#3605).
     r.covariance_matrix = Some(cov);
-    r.kappa_is_diagonal = None; // unrecorded κ layout: κ left as stored → fails
-    let v = check_strictness(&r, &Strictness { max_correlation: Some(0.95), ..Strictness::none() });
+    r.kappa_is_diagonal = None;
+    assert!(natural_scale_covariance(&r).is_none());
+    let v = check_strictness(&r, &s);
+    assert!(v.passed && v.failures.is_empty(), "{v:?}");
+    assert!(v.skipped[0].contains("does not record the block layout"), "{v:?}");
+    // Unrecorded layout but every κ off-diagonal exactly zero: the stored matrix is the
+    // natural one, so its 0.99 fails the gate, named by the κ packed name.
+    r.omega_iov = Some(DMatrix::from_row_slice(2, 2, &[0.09, 0.0, 0.0, 0.0416]));
+    let v = check_strictness(&r, &s);
     assert!(!v.passed && v.failures[0].contains("KAPPA_V"), "{v:?}");
+}
+
+/// `cov2cor` of a matrix, without the held / clip rules of `parameter_correlation`.
+fn raw_corr(cov: &DMatrix<f64>) -> DMatrix<f64> {
+    DMatrix::from_fn(cov.nrows(), cov.ncols(), |a, b| {
+        cov[(a, b)] / (cov[(a, a)].sqrt() * cov[(b, b)].sqrt())
+    })
+}
+
+/// Largest |r| over the finite off-diagonals of a correlation matrix.
+fn max_finite_offdiag(corr: &DMatrix<f64>) -> f64 {
+    let mut worst = 0.0f64;
+    for a in 0..corr.nrows() {
+        for b in (a + 1)..corr.ncols() {
+            let r = corr[(a, b)].abs();
+            if r.is_finite() {
+                worst = worst.max(r); // nan-ok: NaN marks a held row; skipping it is the definition
+            }
+        }
+    }
+    worst
+}
+
+/// T1 (#3605): `parameter_correlation` is the correlation of the natural-scale matrix,
+/// not of the stored packed one. Mutation: read `covariance_matrix` → the (4, 5) entry
+/// becomes the packed 0.99.
+#[test]
+fn parameter_correlation_reads_block_omega_on_the_natural_scale() {
+    let r = block_omega_fit();
+    let packed = raw_corr(r.covariance_matrix.as_ref().unwrap());
+    let natural = raw_corr(&natural_scale_covariance(&r).unwrap());
+    let corr = parameter_correlation(&r).unwrap();
+    // The straddle the fixture exists for, on the pair it moves.
+    assert!(packed[(4, 5)] > 0.95 && natural[(4, 5)].abs() < 0.95, "{packed} vs {natural}");
+    for a in 0..7 {
+        for b in 0..7 {
+            let want = if a == b { 1.0 } else { natural[(a, b)] };
+            assert!((corr[(a, b)] - want).abs() < 1e-12, "({a},{b}): {} vs {want}", corr[(a, b)]);
+        }
+    }
+}
+
+/// M6 of the #3605 plan: a 2×2 block with `L₁₁ = 0.3`, `L₂₁ = −0.04` and `ln L₂₂` held on
+/// the guard (`L₂₂ = e⁻⁶`, its packed row zero), packed variance 0.01 for `ln L₁₁` and
+/// `L₂₁` with correlation 0.3 between them. The transform gives the held `ω₂₂` a positive
+/// variance through `L₂₁`, so its natural correlation with `ω₂₁` is −0.999255 (closed
+/// form, `~/ferx-probes/3605/held_l22.py`) — an artifact of the hold.
+fn held_l22_fit() -> FitResult {
+    let mut r = clean_fit();
+    let l = DMatrix::from_row_slice(2, 2, &[0.3, 0.0, -0.04, (-6.0_f64).exp()]);
+    r.omega = &l * l.transpose();
+    r.omega_is_diagonal = Some(false);
+    r.omega_init = r.omega.clone() * 0.5;
+    // 3 θ + (ln L₁₁, L₂₁, ln L₂₂) + 1 σ = 7.
+    let mut cov = DMatrix::<f64>::identity(7, 7) * 0.01;
+    cov[(3, 4)] = 0.3 * 0.01;
+    cov[(4, 3)] = 0.3 * 0.01;
+    cov[(5, 5)] = 0.0;
+    r.covariance_matrix = Some(cov);
+    r.cov_fixed = vec![false, false, false, false, false, true, false];
+    r
+}
+
+/// The plan's straddle for `held_l22_fit`, asserted so the fixture cannot drift into a
+/// tautology: the held `ω₂₂` has a positive natural variance and a near-±1 correlation.
+fn assert_held_l22_straddle(r: &FitResult) {
+    let natural = natural_scale_covariance(r).unwrap();
+    assert!(natural[(5, 5)] > 0.0 && natural[(5, 5)].is_finite(), "{}", natural[(5, 5)]);
+    let r45 = raw_corr(&natural)[(4, 5)];
+    assert!((r45 - -0.999255).abs() < 1e-6, "r(ω21, ω22) = {r45}");
+}
+
+/// T2 (#3605): a coordinate the step held is NaN, even where the transform gives it a
+/// positive variance, and `max_abs_correlation` drops from ≈0.999 to the largest unheld
+/// value. Mutation: replace the held rule by `diag > 0` → row 5 finite, max ≈ 0.999.
+#[test]
+fn parameter_correlation_drops_a_held_block_diagonal() {
+    let r = held_l22_fit();
+    assert_held_l22_straddle(&r);
+    let corr = parameter_correlation(&r).unwrap();
+    for k in 0..7 {
+        assert!(corr[(5, k)].is_nan() && corr[(k, 5)].is_nan(), "row 5: {corr}");
+    }
+    let mut unheld = raw_corr(&natural_scale_covariance(&r).unwrap());
+    assert!(unheld.iter().all(|x| x.is_finite()), "natural oracle: {unheld}");
+    unheld.row_mut(5).fill(f64::NAN);
+    unheld.column_mut(5).fill(f64::NAN);
+    let want = max_finite_offdiag(&unheld);
+    let got = max_abs_correlation(&r).unwrap();
+    assert!(got < 0.9, "max |r| = {got}");
+    assert!((got - want).abs() < 1e-12, "{got} vs {want}");
+}
+
+/// T3 (#3605): without a matching `cov_fixed` (an older bundle, a hand-built result) the
+/// held coordinate is read off its zero packed variance (`step_held`). Mutation: drop that fallback →
+/// row 5 finite again.
+#[test]
+fn parameter_correlation_reads_a_zero_packed_row_as_held_without_cov_fixed() {
+    let mut r = held_l22_fit();
+    // Empty, too short to reach row 5, and too long (r1 #2: `get(5)` succeeds there, so only
+    // the length guard sends it to the fallback). Mutation: drop the guard → the long mask
+    // reads row 5 as free.
+    for mask in [vec![], vec![false; 3], vec![false; 8]] {
+        r.cov_fixed = mask;
+        assert_held_l22_straddle(&r);
+        let corr = parameter_correlation(&r).unwrap();
+        assert!(corr[(5, 5)].is_nan() && corr[(4, 5)].is_nan(), "{corr}");
+        assert!(max_abs_correlation(&r).unwrap() < 0.9);
+    }
+}
+
+/// T4 (#3605): an unrecorded layout is read as stored only where that is exact (every
+/// off-diagonal zero); with a non-zero off-diagonal, or a block whose Cholesky fails,
+/// there is no natural scale and the answer is `None`, never the packed reading.
+/// Mutations: return the stored matrix on `None` → first block reds; always `None` on
+/// an unrecorded layout → second block reds; skip a failed Cholesky → third reds.
+#[test]
+fn natural_scale_covariance_is_none_where_a_block_cannot_be_transformed() {
+    let mut r = block_omega_fit();
+    r.omega_is_diagonal = None;
+    assert!(natural_scale_covariance(&r).is_none());
+    assert!(parameter_correlation(&r).is_none());
+    assert!(max_abs_correlation(&r).is_none());
+
+    r.omega = DMatrix::from_row_slice(2, 2, &[0.09, 0.0, 0.0, 0.0416]);
+    let stored = r.covariance_matrix.clone().unwrap();
+    assert_eq!(natural_scale_covariance(&r).unwrap(), stored);
+    assert_eq!(parameter_correlation(&r).unwrap()[(4, 5)], raw_corr(&stored)[(4, 5)]);
+
+    let mut r = block_omega_fit();
+    r.omega = DMatrix::from_row_slice(2, 2, &[0.09, 0.3, 0.3, 0.0416]); // not PD
+    assert!(r.omega.clone().cholesky().is_none());
+    assert!(natural_scale_covariance(&r).is_none());
+    assert!(max_abs_correlation(&r).is_none());
+
+    // A block κ behind an Ω of unrecorded layout: Ω needs no transform (diagonal values),
+    // but κ's offset depends on Ω's packed length, which is unknown (r1 #1). Mutation:
+    // `omega_is_diagonal.unwrap_or(true)` → transformed on a guess.
+    let mut r = clean_fit();
+    r.omega = DMatrix::from_row_slice(2, 2, &[0.09, 0.0, 0.0, 0.0416]);
+    r.kappa_names = vec!["KAPPA_CL".into(), "KAPPA_V".into()];
+    r.kappa_fixed = vec![false, false];
+    r.omega_iov = Some(DMatrix::from_row_slice(2, 2, &[0.09, -0.012, -0.012, 0.0416]));
+    r.kappa_is_diagonal = Some(false);
+    r.covariance_matrix = Some(DMatrix::<f64>::identity(9, 9) * 0.01);
+    r.omega_is_diagonal = Some(true);
+    assert!(natural_scale_covariance(&r).is_some(), "the twin with Ω's layout recorded");
+    r.omega_is_diagonal = None;
+    assert!(natural_scale_covariance(&r).is_none());
+
+    // A block that straddles the end of the matrix cannot be transformed; one entirely
+    // past it is not in the matrix, which is then exact as stored (r1 #5). Mutations:
+    // always skip the block → the first reds; always `None` → the second reds.
+    let mut r = block_omega_fit();
+    let full = r.covariance_matrix.clone().unwrap();
+    r.covariance_matrix = Some(full.view((0, 0), (5, 5)).into_owned()); // 3 θ + 2 of 3 L
+    assert!(natural_scale_covariance(&r).is_none());
+    let theta_only = full.view((0, 0), (3, 3)).into_owned();
+    r.covariance_matrix = Some(theta_only.clone());
+    assert_eq!(natural_scale_covariance(&r).unwrap(), theta_only);
+}
+
+/// T5 (#3605): a non-positive natural variance is a NaN row, an off-diagonal past ±1 by
+/// rounding is clipped, and a usable diagonal is exactly 1.0. Mutations: drop the `> 0`
+/// test → the (2, 2) entry is 1.0; drop the clip → (0, 1) exceeds 1; compute the diagonal
+/// → (1, 1) for variance 2 is 0.9999999999999998.
+#[test]
+fn parameter_correlation_clips_and_marks_unusable_rows() {
+    let mut r = clean_fit();
+    let mut cov = DMatrix::from_row_slice(3, 3, &[4.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, -0.01]);
+    let over = 2.0 * 2.0_f64.sqrt() * (1.0 + 4e-15);
+    cov[(0, 1)] = over;
+    cov[(1, 0)] = over;
+    assert!(raw_corr(&cov)[(0, 1)] > 1.0, "the clip straddle");
+    assert!(2.0 / (2.0_f64.sqrt() * 2.0_f64.sqrt()) != 1.0, "the diagonal straddle");
+    r.covariance_matrix = Some(cov);
+    let corr = parameter_correlation(&r).unwrap();
+    assert_eq!(corr[(0, 1)], 1.0);
+    assert_eq!(corr[(1, 0)], 1.0);
+    assert_eq!(corr[(0, 0)], 1.0);
+    assert_eq!(corr[(1, 1)], 1.0);
+    for k in 0..3 {
+        assert!(corr[(2, k)].is_nan() && corr[(k, 2)].is_nan(), "{corr}");
+    }
+}
+
+/// T6 (#3605): `max_abs_correlation` is the largest finite off-diagonal of
+/// `parameter_correlation`, one reading for the gate and the matrix. Mutation: any second
+/// loop that disagrees (e.g. ignores the held rule) reds on the held fixture.
+#[test]
+fn max_abs_correlation_is_the_largest_entry_of_parameter_correlation() {
+    let mut plain = clean_fit();
+    plain.covariance_matrix = Some(cov_with_corr(-0.97));
+    for r in [block_omega_fit(), held_l22_fit(), plain] {
+        let want = max_finite_offdiag(&parameter_correlation(&r).unwrap());
+        assert_eq!(max_abs_correlation(&r), Some(want));
+    }
+}
+
+/// T8 (#3605): each skip cause gets a sentence that is true of it and only of it.
+/// Mutations: delete either clause of the layout sentence, or route a cause to another
+/// cause's sentence → the matching block reds.
+#[test]
+fn max_correlation_skip_names_its_cause() {
+    let s = Strictness { max_correlation: Some(0.95), ..Strictness::none() };
+    let skip = |r: &FitResult| {
+        let v = check_strictness(r, &s);
+        assert!(v.passed && v.failures.is_empty(), "{v:?}");
+        v.skipped[0].clone()
+    };
+
+    let mut r = clean_fit();
+    r.covariance_matrix = None;
+    let m = skip(&r);
+    assert!(m.starts_with("parameter correlation"), "{m}");
+    assert!(m.contains("no covariance matrix (covariance step not run or failed)"), "{m}");
+    assert!(!m.contains("layout") && !m.contains("positive variance"), "{m}");
+
+    r.covariance_matrix = Some(DMatrix::from_element(1, 1, 2.0));
+    let m = skip(&r);
+    assert!(m.contains("fewer than two estimated parameters with a positive variance"), "{m}");
+    assert!(!m.contains("no covariance matrix") && !m.contains("layout"), "{m}");
+
+    let mut r = block_omega_fit();
+    r.omega_is_diagonal = None;
+    let layout = skip(&r);
+    assert!(layout.contains("cannot be put on the natural scale"), "{layout}");
+    assert!(layout.contains("does not record the block layout"), "{layout}");
+    assert!(!layout.contains("no covariance matrix"), "{layout}");
+
+    let mut r = block_omega_fit();
+    r.omega = DMatrix::from_row_slice(2, 2, &[0.09, 0.3, 0.3, 0.0416]);
+    let m = skip(&r);
+    assert_eq!(m, layout);
+    assert!(m.contains("the block is not positive definite"), "{m}");
+
+    // A block that straddles the end of the matrix (r2 follow-up).
+    let mut r = block_omega_fit();
+    let full = r.covariance_matrix.clone().unwrap();
+    r.covariance_matrix = Some(full.view((0, 0), (5, 5)).into_owned());
+    let m = skip(&r);
+    assert_eq!(m, layout);
+    assert!(m.contains("or it does not fit the covariance matrix"), "{m}");
 }
 
 #[test]

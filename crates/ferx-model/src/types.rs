@@ -10000,8 +10000,9 @@ pub struct FitResult {
     /// packed coordinate per η) or a full Cholesky block (`block_omega`, a
     /// lower triangle) — the packed layout of `covariance_matrix`, which the
     /// result otherwise does not record. `None` on hand-built results; consumers that need
-    /// the layout (`crate::natural_scale_covariance`) then leave the matrix as
-    /// stored rather than guess it from the matrix size.
+    /// the layout (`crate::natural_scale_covariance`) then never guess it from the matrix
+    /// size: they read the matrix as stored only where every block off-diagonal is zero
+    /// (exact there), and give up otherwise (#3605).
     #[serde(default)]
     pub omega_is_diagonal: Option<bool>,
     /// The same for the IOV κ block (`omega_iov`): `Some` when the fit has
