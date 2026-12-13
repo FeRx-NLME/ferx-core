@@ -753,6 +753,7 @@ fn tte_row_without_npde_deserialises_to_nan() {
     let row = TteObsDiagnostic {
         cmt: 2,
         time: 5.0,
+        model_time: 5.0,
         dv: 1.0,
         coxsnell: 0.5,
         martingale: 0.5,

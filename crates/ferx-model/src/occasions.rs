@@ -7,8 +7,9 @@ use crate::types::*;
 /// ([`IovOccasionRule::PerDose`] or [`IovOccasionRule::TimeWindows`]), writing
 /// `Subject::occasions` (parallel to `obs_times`), `Subject::dose_occasions`
 /// (parallel to `doses`), `Subject::pk_only_occasions` (parallel to
-/// `pk_only_times`, #1876) and `Subject::reset_occasions` (parallel to
-/// `reset_times`, #1944). This is the DSL alternative to a dataset occasion
+/// `pk_only_times`, #1876), `Subject::reset_occasions` (parallel to
+/// `reset_times`, #1944) and `Subject::endpoint_occasions` (parallel to `obs_records`,
+/// #3586). This is the DSL alternative to a dataset occasion
 /// column; downstream grouping (`split_obs_by_occasion`) is identical either way.
 ///
 /// When `had_column` is true the model *also* set `iov_column`; the DSL rule wins
@@ -58,6 +59,9 @@ pub fn apply_iov_occasion_rule(
                 // Left alone, it kept the dataset's labels under `iov_column`, or stayed
                 // empty and ran under κ = 0.
                 s.reset_occasions = s.reset_times.iter().map(|&t| window_occ(edges, t)).collect();
+                // And an endpoint record, as its pk-only twin (#3586).
+                s.endpoint_occasions =
+                    s.obs_records.iter().map(|r| window_occ(edges, r.cmt_and_time().1)).collect();
             }
             IovOccasionRule::PerDose => {
                 // Each distinct administration *time* opens a new occasion. Doses
@@ -112,11 +116,12 @@ pub fn apply_iov_occasion_rule(
                     .collect();
                 // A reset row by the same rule. At-or-before puts an EVID=4 row, or an
                 // EVID=3 row co-timed with a dose, in the occasion that dose opens.
-                s.reset_occasions = s
-                    .reset_times
-                    .iter()
-                    .map(|&t| dose_times.partition_point(|&d| d <= t).saturating_sub(1) as u32)
-                    .collect();
+                let occ_at =
+                    |t: f64| dose_times.partition_point(|&d| d <= t).saturating_sub(1) as u32;
+                s.reset_occasions = s.reset_times.iter().map(|&t| occ_at(t)).collect();
+                // And an endpoint record, as its pk-only twin (#3586).
+                s.endpoint_occasions =
+                    s.obs_records.iter().map(|r| occ_at(r.cmt_and_time().1)).collect();
             }
         }
     }

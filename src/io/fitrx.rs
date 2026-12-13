@@ -1035,6 +1035,12 @@ struct LevelWire {
 /// The discrete-rows entry and the `ebes.csv` column that sizes each subject's block.
 const DISCRETE_ENTRY: &str = "predictions_discrete.csv";
 const DISCRETE_HEADER: [&str; 7] = ["ID", "CMT", "TIME", "DV", "PRED", "IPRED", "IWRES"];
+/// The optional column of a discrete row's engine time (#3586). A bundle written before it
+/// reads with a `NaN` engine time.
+const MODEL_TIME_COLUMN: &str = "MODEL_TIME";
+/// The optional column of a row's lag-aware TAD (#3586), in `predictions.csv` and
+/// `predictions_discrete.csv`: written only when `compute_extra_output_columns` computed it.
+const TAD_COLUMN: &str = "TAD";
 const N_OBS_DISCRETE: &str = "n_obs_discrete";
 
 /// The time-to-event-rows entry and the `ebes.csv` column that sizes each subject's block
@@ -2272,6 +2278,9 @@ fn write_predictions_csv<W: Write>(
     let any_occ = rows.any_occ();
     // NPDE/NPD are only present when the fit ran with npde_nsim > 0.
     let any_npde = r.subjects.iter().any(|s| !s.npde.is_empty() || !s.npd.is_empty());
+    // The lag-aware TAD, only when `compute_extra_output_columns` computed it (#3586):
+    // without it a reload reads the lag-free fallback.
+    let any_tad = r.subjects.iter().any(|s| !s.per_obs_tad.is_empty());
 
     let mut header = String::from("ID,TIME,DV,PRED,IPRED,CWRES,IWRES");
     if any_npde {
@@ -2283,6 +2292,10 @@ fn write_predictions_csv<W: Write>(
     }
     if any_occ {
         header.push_str(",OCC");
+    }
+    if any_tad {
+        header.push(',');
+        header.push_str(TAD_COLUMN);
     }
     let any_row = rows.any_row();
     if any_row {
@@ -2330,6 +2343,10 @@ fn write_predictions_csv<W: Write>(
                     row.push_str(&occ.to_string());
                 }
             }
+            if any_tad {
+                row.push(',');
+                row.push_str(&fmt_f64(sr.per_obs_tad.get(j).copied().unwrap_or(f64::NAN)));
+            }
             if any_row {
                 row.push(',');
                 row.push_str(&row_text(rows.row(si, j)));
@@ -2345,24 +2362,34 @@ fn write_predictions_csv<W: Write>(
 fn write_predictions_discrete_csv<W: Write>(w: &mut W, r: &FitResult) -> Result<(), FitrxError> {
     // `ROW` (#3591) only when some row has one, so a fit without writes what it always did.
     let with_row = r.subjects.iter().any(|s| s.discrete_rows.iter().any(|d| d.row.is_some()));
-    let mut header = DISCRETE_HEADER.join(",");
+    let any_tad = r.subjects.iter().any(|s| !s.per_discrete_tad.is_empty());
+    let mut header = format!("{},{MODEL_TIME_COLUMN}", DISCRETE_HEADER.join(","));
+    if any_tad {
+        header.push(',');
+        header.push_str(TAD_COLUMN);
+    }
     if with_row {
         header.push(',');
         header.push_str(ROW_COLUMN);
     }
     writeln!(w, "{header}")?;
     for s in &r.subjects {
-        for d in &s.discrete_rows {
+        for (k, d) in s.discrete_rows.iter().enumerate() {
             let mut line = format!(
-                "{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{}",
                 csv_escape(&s.id),
                 d.cmt,
                 fmt_f64(d.time),
                 fmt_f64(d.dv),
                 fmt_f64(d.pred),
                 fmt_f64(d.ipred),
-                fmt_f64(d.iwres)
+                fmt_f64(d.iwres),
+                fmt_f64(d.model_time)
             );
+            if any_tad {
+                line.push(',');
+                line.push_str(&fmt_f64(s.per_discrete_tad.get(k).copied().unwrap_or(f64::NAN)));
+            }
             if with_row {
                 line.push(',');
                 line.push_str(&row_text(d.row));
@@ -2393,8 +2420,8 @@ fn parse_row_cell(cell: &str) -> Result<Option<usize>, std::num::ParseIntError> 
 /// value under the wrong header.
 #[cfg(feature = "survival")]
 fn write_predictions_tte_csv<W: Write>(w: &mut W, r: &FitResult) -> Result<(), FitrxError> {
-    // The npde column is written only when some record has a score (#1889), so a fit
-    // without one writes the entry it always did, byte for byte.
+    // `NPDE` is written only when some record has a score (#1889) and `TAD` only when it
+    // was computed (#3586); `MODEL_TIME` always.
     let with_npde = crate::types::any_tte_npde(&r.subjects);
     let with_row = r.subjects.iter().any(|s| s.tte_rows.iter().any(|t| t.row.is_some()));
     let mut header = TTE_HEADER.join(",");
@@ -2402,13 +2429,21 @@ fn write_predictions_tte_csv<W: Write>(w: &mut W, r: &FitResult) -> Result<(), F
         header.push(',');
         header.push_str(TTE_NPDE_COLUMN);
     }
+    // The engine time always, the lag-aware TAD only when computed (#3586).
+    let with_tad = r.subjects.iter().any(|s| !s.per_tte_tad.is_empty());
+    header.push(',');
+    header.push_str(MODEL_TIME_COLUMN);
+    if with_tad {
+        header.push(',');
+        header.push_str(TAD_COLUMN);
+    }
     if with_row {
         header.push(',');
         header.push_str(ROW_COLUMN);
     }
     writeln!(w, "{header}")?;
     for s in &r.subjects {
-        for t in &s.tte_rows {
+        for (k, t) in s.tte_rows.iter().enumerate() {
             let mut line =
                 format!("{},{},{},{}", csv_escape(&s.id), t.cmt, fmt_f64(t.time), fmt_f64(t.dv));
             for name in crate::io::output::TTE_RESIDUAL_COLUMNS {
@@ -2418,6 +2453,12 @@ fn write_predictions_tte_csv<W: Write>(w: &mut W, r: &FitResult) -> Result<(), F
             if with_npde {
                 line.push(',');
                 line.push_str(&fmt_f64(t.npde));
+            }
+            line.push(',');
+            line.push_str(&fmt_f64(t.model_time));
+            if with_tad {
+                line.push(',');
+                line.push_str(&fmt_f64(s.per_tte_tad.get(k).copied().unwrap_or(f64::NAN)));
             }
             if with_row {
                 line.push(',');
@@ -2976,6 +3017,9 @@ fn parse_subjects(
             mixest,
             extra_columns: vec![],
             per_obs_tad: vec![],
+            per_discrete_tad: vec![],
+            #[cfg(feature = "survival")]
+            per_tte_tad: vec![],
             compartment_states: vec![],
             // Filled by `attach_discrete_rows` from `predictions_discrete.csv`.
             discrete_rows: Vec::new(),
@@ -3008,6 +3052,8 @@ fn parse_subjects(
     let epred_i = col.get("EPRED").copied();
     let pwres_i = col.get("PWRES").copied();
     let cens_i = col.get("CENS").copied();
+    // The lag-aware TAD (#3586); absent when it was not computed, or before #3586.
+    let tad_i = col.get(TAD_COLUMN).copied();
     // Validated per row against the subject we're filling: the ID order check alone
     // can't catch two same-ID blocks written in the wrong order.
     let n_obs_i = require("N_OBS")?;
@@ -3099,6 +3145,9 @@ fn parse_subjects(
         if let Some(j) = pwres_i {
             subjects[idx].pwres.push(fields.get(j).map(|s| parse_opt(s)).unwrap_or(f64::NAN));
         }
+        if let Some(j) = tad_i {
+            subjects[idx].per_obs_tad.push(parse_opt(&fields[j]));
+        }
         let c = match cens_i {
             Some(j) => fields.get(j).and_then(|v| v.parse::<i8>().ok()).unwrap_or(0),
             None => 0,
@@ -3158,6 +3207,8 @@ fn attach_discrete_rows(
     let header = lines.next().ok_or_else(|| corrupt("empty".into()))?;
     let columns = EntryColumns::read(header, &DISCRETE_HEADER).map_err(corrupt)?;
     let row_i = columns.position(ROW_COLUMN);
+    let model_time_i = columns.position(MODEL_TIME_COLUMN);
+    let tad_i = columns.position(TAD_COLUMN);
     let n_fields = columns.names.len();
     let mut rows = lines.filter(|line| !line.trim().is_empty()).enumerate();
     for (s, n) in subjects.iter_mut().zip(counts) {
@@ -3198,7 +3249,11 @@ fn attach_discrete_rows(
                 ipred: num(&fields[5])?,
                 iwres: num(&fields[6])?,
                 row: row_i.map(|j| bundle_row(&fields[j], i, &corrupt)).transpose()?.flatten(),
+                model_time: model_time_i.map_or(Ok(f64::NAN), |j| num(&fields[j]))?,
             });
+            if let Some(j) = tad_i {
+                s.per_discrete_tad.push(num(&fields[j])?);
+            }
         }
     }
     match rows.next() {
@@ -3244,9 +3299,12 @@ fn attach_tte_rows(
     let mut lines = csv.lines();
     let header = lines.next().ok_or_else(|| corrupt("empty".into()))?;
     // The eight columns every bundle since #911 carries, then optional columns read by
-    // name: `NPDE` (#1889) and `ROW` (#3591), each written only when a record has one.
+    // name: `NPDE` (#1889) and `ROW` (#3591), each written only when a record has one, and
+    // the engine time and lag-aware `TAD` (#3586).
     let columns = EntryColumns::read(header, &TTE_HEADER).map_err(corrupt)?;
     let (npde_i, row_i) = (columns.position(TTE_NPDE_COLUMN), columns.position(ROW_COLUMN));
+    let (model_time_at, tad_at) =
+        (columns.position(MODEL_TIME_COLUMN), columns.position(TAD_COLUMN));
     let n_fields = columns.names.len();
     let mut rows = lines.filter(|line| !line.trim().is_empty()).enumerate();
     for (s, n) in subjects.iter_mut().zip(counts) {
@@ -3280,9 +3338,11 @@ fn attach_tte_rows(
             let num = |f: &str| {
                 parse_cell(f).map_err(|_| corrupt(format!("row {}: bad number {f:?}", i + 1)))
             };
+            let cell = |at: Option<usize>| at.map_or(Ok(f64::NAN), |j| num(&fields[j]));
             let mut row = crate::types::TteObsDiagnostic {
                 cmt,
                 time: num(&fields[2])?,
+                model_time: cell(model_time_at)?,
                 dv: num(&fields[3])?,
                 coxsnell: f64::NAN,
                 martingale: f64::NAN,
@@ -3299,6 +3359,9 @@ fn attach_tte_rows(
             }
             if let Some(j) = row_i {
                 row.row = bundle_row(&fields[j], i, &corrupt)?;
+            }
+            if tad_at.is_some() {
+                s.per_tte_tad.push(cell(tad_at)?);
             }
             s.tte_rows.push(row);
         }
@@ -8296,6 +8359,7 @@ mod tests {
         crate::types::DiscreteObsDiagnostic {
             cmt,
             time,
+            model_time: time,
             dv: 1.0,
             pred: 0.1 + 0.2,
             ipred: 1e-7,
@@ -8340,6 +8404,145 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// #3586: a discrete row's engine time survives the bundle, bit for bit, and the
+    /// reloaded sdtab reads its `TAD` / `TAFD` from it: the trough listed before the dose
+    /// at 26 (engine time one ULP below) reads 12 less that ULP, not 0, and a row past a
+    /// reset (written 10, engine 110) reads 6. A bundle written before the column existed
+    /// still loads, with `NaN` engine times and so blank cells.
+    ///
+    /// Dies on: `MODEL_TIME` not written (the row is a field short); `d.time` written in
+    /// its place (the trough reads 0, the reset row 10); the reader requiring `MODEL_TIME`
+    /// (the old bundle stops loading); the old-header row given any engine time but `NaN`.
+    #[test]
+    fn discrete_model_time_round_trips_into_the_sdtab_tad() {
+        use crate::types::{DiscreteObsDiagnostic, DoseEvent};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("discrete.fitrx");
+        let dose = |t: f64| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0);
+        let row = |time: f64, model_time: f64| DiscreteObsDiagnostic {
+            model_time,
+            ..discrete_row(3, time, 0.25)
+        };
+        let mut r = minimal_fit_result();
+        r.subjects[0].discrete_rows = vec![row(10.0, 110.0)];
+        r.subjects[1].discrete_rows = vec![row(26.0, 26f64.next_down())];
+        // `minimal_fit_result` holds three Gaussian rows for S1 and two for S2.
+        let mut p = dummy_population(&["S1", "S2"], 3);
+        let s2 = &mut p.subjects[1];
+        (s2.obs_times.pop(), s2.observations.pop(), s2.obs_cmts.pop(), s2.cens.pop());
+        p.subjects[0].doses = vec![dose(0.0), dose(104.0)];
+        p.subjects[0].reset_times = vec![100.0];
+        p.subjects[1].doses = vec![dose(2.0), dose(14.0), dose(26.0)];
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+
+        // `(TAD, TAFD)` bits of the discrete rows, which follow the five Gaussian rows.
+        let cells = |fit: &FitResult| -> Vec<(u64, u64)> {
+            let cols = crate::io::output::sdtab(fit, &p);
+            let get = |n: &str| cols.iter().find(|(c, _)| c == n).expect(n).1[5..].to_vec();
+            get("TAD").iter().zip(get("TAFD")).map(|(a, b)| (a.to_bits(), b.to_bits())).collect()
+        };
+        let back = load_fit(&path).unwrap().fit;
+        for (l, b) in r.subjects.iter().zip(&back.subjects) {
+            assert_eq!(
+                b.discrete_rows[0].model_time.to_bits(),
+                l.discrete_rows[0].model_time.to_bits()
+            );
+            assert_eq!(b.discrete_rows, l.discrete_rows);
+        }
+        let trough = 26f64.next_down();
+        let want = [(6.0, 6.0), (trough - 14.0, trough - 2.0)];
+        assert_eq!(cells(&back), want.map(|(a, b): (f64, f64)| (a.to_bits(), b.to_bits())));
+
+        // The same bundle as written before #3586: no `MODEL_TIME` column.
+        let old = dir.path().join("old.fitrx");
+        rewrite_bundle(&path, &old, |name, body| {
+            if name != "predictions_discrete.csv" {
+                return Some(body);
+            }
+            let text = String::from_utf8(body).unwrap();
+            let cut: Vec<&str> = text.lines().map(|l| l.rsplit_once(',').unwrap().0).collect();
+            assert!(cut[0].ends_with(",IWRES"), "premise: {}", cut[0]);
+            Some(format!("{}\n", cut.join("\n")).into_bytes())
+        });
+        let old_fit = load_fit(&old).expect("a pre-#3586 bundle loads").fit;
+        for (l, b) in r.subjects.iter().zip(&old_fit.subjects) {
+            assert!(b.discrete_rows[0].model_time.is_nan());
+            let blank =
+                DiscreteObsDiagnostic { model_time: f64::NAN, ..b.discrete_rows[0].clone() };
+            assert_eq!(blank.time, l.discrete_rows[0].time);
+            assert_eq!(blank.iwres, l.discrete_rows[0].iwres);
+        }
+        let nan = f64::NAN.to_bits();
+        assert_eq!(cells(&old_fit), vec![(nan, nan); 2]);
+    }
+
+    /// #3586: the lag-aware `TAD` of both row kinds survives the bundle, bit for bit,
+    /// so a reloaded lag model's sdtab keeps the lag instead of reading the lag-free
+    /// fallback. A fit that never computed it writes no `TAD` column and reloads with both
+    /// vectors empty, so its sdtab still takes the fallback.
+    ///
+    /// Dies on: either `TAD` column not written or not read (a reloaded vector is empty);
+    /// a column written although nothing was computed (the vectors reload as `NaN`s and
+    /// blank the fallback); `per_discrete_tad` read from another field.
+    #[test]
+    fn lagged_tad_round_trips_only_when_computed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = minimal_fit_result();
+        r.subjects[0].discrete_rows = vec![discrete_row(3, 1.5, 0.25)];
+        r.subjects[1].discrete_rows = vec![discrete_row(3, 2.5, 0.25), discrete_row(4, 3.5, 0.25)];
+        let plain = load_fit(&saved(&dir, &r)).unwrap().fit;
+        for s in &plain.subjects {
+            assert!(s.per_obs_tad.is_empty() && s.per_discrete_tad.is_empty());
+        }
+        assert!(!entry_text(&saved(&dir, &r), "predictions.csv").unwrap().contains("TAD"));
+
+        // Values unlike any lag-free TAD, NaN before the first dose included.
+        r.subjects[0].per_obs_tad = vec![f64::NAN, 0.1 + 0.2, 2.5];
+        r.subjects[0].per_discrete_tad = vec![7.25];
+        r.subjects[1].per_obs_tad = vec![1e-7, 26f64.next_down() - 15.5];
+        r.subjects[1].per_discrete_tad = vec![f64::NAN, 3.5];
+        let back = load_fit(&saved(&dir, &r)).unwrap().fit;
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (l, b) in r.subjects.iter().zip(&back.subjects) {
+            assert_eq!(bits(&b.per_obs_tad), bits(&l.per_obs_tad));
+            assert_eq!(bits(&b.per_discrete_tad), bits(&l.per_discrete_tad));
+        }
+    }
+
+    /// #3586: a time-to-event row's engine time and lag-aware `TAD` survive the bundle bit
+    /// for bit; the `TAD` column is written only when it was computed.
+    ///
+    /// Dies on: `MODEL_TIME` or `TAD` not written or not read; `TAD` always written (the
+    /// vector reloads as `NaN`s); either read from another column.
+    #[cfg(feature = "survival")]
+    #[test]
+    fn tte_model_time_and_tad_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut r, p) = tte_fit_911();
+        for (i, row) in r.subjects.iter_mut().flat_map(|s| &mut s.tte_rows).enumerate() {
+            row.model_time = 100.0 + (0.1 + 0.2) * i as f64;
+        }
+        let plain = load_fit(&save_911(&dir, "plain.fitrx", &r, &p)).unwrap().fit;
+        for (got, want) in plain.subjects.iter().zip(&r.subjects) {
+            assert_eq!(tte_bits(&got.tte_rows), tte_bits(&want.tte_rows));
+            assert!(got.per_tte_tad.is_empty(), "no TAD column without a computed TAD");
+        }
+        for (si, s) in r.subjects.iter_mut().enumerate() {
+            s.per_tte_tad =
+                (0..s.tte_rows.len()).map(|k| 7.0 * si as f64 - 0.5 * k as f64).collect();
+        }
+        r.subjects[2].per_tte_tad[0] = f64::NAN;
+        let path = save_911(&dir, "tad.fitrx", &r, &p);
+        let header = entry_text(&path, "predictions_tte.csv").unwrap();
+        assert!(header.lines().next().unwrap().ends_with(",PIT,MODEL_TIME,TAD"), "{header}");
+        let back = load_fit(&path).unwrap().fit;
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (got, want) in back.subjects.iter().zip(&r.subjects) {
+            assert_eq!(tte_bits(&got.tte_rows), tte_bits(&want.tte_rows));
+            assert_eq!(bits(&got.per_tte_tad), bits(&want.per_tte_tad));
+        }
     }
 
     /// #2695 review: the rows outlive a second save, in every build: storing them does not
@@ -8439,6 +8642,7 @@ mod tests {
         crate::types::TteObsDiagnostic {
             cmt: 2,
             time,
+            model_time: time,
             dv,
             coxsnell,
             martingale: 0.1 + 0.2,
@@ -8452,13 +8656,11 @@ mod tests {
     /// Every field of a TTE row as bits, so `NaN` compares equal to itself and `-0.0`
     /// differs from `0.0`.
     #[cfg(feature = "survival")]
-    fn tte_bits(rows: &[crate::types::TteObsDiagnostic]) -> Vec<(usize, [u64; 6])> {
+    fn tte_bits(rows: &[crate::types::TteObsDiagnostic]) -> Vec<(usize, [u64; 7])> {
         rows.iter()
             .map(|t| {
-                (
-                    t.cmt,
-                    [t.time, t.dv, t.coxsnell, t.martingale, t.deviance, t.pit].map(f64::to_bits),
-                )
+                let v = [t.time, t.model_time, t.dv, t.coxsnell, t.martingale, t.deviance, t.pit];
+                (t.cmt, v.map(f64::to_bits))
             })
             .collect()
     }
@@ -8523,10 +8725,10 @@ mod tests {
         // ΔH = 0, whose +∞ deviance the bundle writes `inf` where the sdtab leaves it empty.
         let entry = entry_text(&path, "predictions_tte.csv").unwrap();
         let lines: Vec<&str> = entry.lines().collect();
-        assert_eq!(lines[0], "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT");
-        assert_eq!(lines[1], "S1,2,5.0,1.0,-1e-17,0.30000000000000004,-0.0,1e-300");
-        assert_eq!(lines[2], "S1,2,7.5,,0.75,0.30000000000000004,-0.5,1e-300");
-        assert_eq!(lines[5], "S1,2,6.0,1.0,0.0,0.30000000000000004,inf,1e-300");
+        assert_eq!(lines[0], "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,MODEL_TIME");
+        assert_eq!(lines[1], "S1,2,5.0,1.0,-1e-17,0.30000000000000004,-0.0,1e-300,5.0");
+        assert_eq!(lines[2], "S1,2,7.5,,0.75,0.30000000000000004,-0.5,1e-300,7.5");
+        assert_eq!(lines[5], "S1,2,6.0,1.0,0.0,0.30000000000000004,inf,1e-300,6.0");
         assert_eq!(lines.len(), 6);
     }
 
@@ -8596,13 +8798,14 @@ mod tests {
         let path = save_911(&dir, "npde.fitrx", &r, &p);
         let entry = entry_text(&path, "predictions_tte.csv").unwrap();
         let lines: Vec<&str> = entry.lines().collect();
-        assert_eq!(lines[0], "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,NPDE");
-        assert_eq!(lines[1], "S1,2,5.0,1.0,-1e-17,0.30000000000000004,-0.0,1e-300,-1.25");
+        assert_eq!(lines[0], "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,NPDE,MODEL_TIME");
+        assert_eq!(lines[1], "S1,2,5.0,1.0,-1e-17,0.30000000000000004,-0.0,1e-300,-1.25,5.0");
         // The unscored record: an empty ninth cell.
-        assert_eq!(lines[2], "S1,2,7.5,,0.75,0.30000000000000004,-0.5,1e-300,");
+        assert_eq!(lines[2], "S1,2,7.5,,0.75,0.30000000000000004,-0.5,1e-300,,7.5");
         assert_eq!(
             lines[3],
-            "S1,2,2.0,0.0,0.30000000000000004,0.30000000000000004,-0.75,1e-300,0.30000000000000004"
+            "S1,2,2.0,0.0,0.30000000000000004,0.30000000000000004,-0.75,1e-300,\
+             0.30000000000000004,2.0"
         );
         assert_eq!(lines.len(), 6);
 
@@ -8669,12 +8872,15 @@ mod tests {
         // The second subject's fit holds two predictions, so its third row is not written.
         assert_eq!(cells, ["1", "2", "3", "11", "12", "21", "22", "23"]);
         let discrete = entry_text(&path, "predictions_discrete.csv").unwrap();
-        assert_eq!(discrete.lines().next().unwrap(), "ID,CMT,TIME,DV,PRED,IPRED,IWRES,ROW");
+        assert_eq!(
+            discrete.lines().next().unwrap(),
+            "ID,CMT,TIME,DV,PRED,IPRED,IWRES,MODEL_TIME,ROW"
+        );
         assert!(discrete.lines().nth(1).unwrap().ends_with(",40"));
         let tte = entry_text(&path, "predictions_tte.csv").unwrap();
         let tte: Vec<&str> = tte.lines().collect();
-        assert_eq!(tte[0], "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,ROW");
-        assert!(tte[2].ends_with("1e-300,"), "a record without a row: {}", tte[2]);
+        assert_eq!(tte[0], "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,MODEL_TIME,ROW");
+        assert!(tte[2].ends_with(','), "a record without a row: {}", tte[2]);
 
         let loaded = load_fit(&path).unwrap().fit;
         assert_eq!(rows_of(&loaded), rows_of(&r));
@@ -8741,8 +8947,9 @@ mod tests {
         rewrite_bundle(&path, &later, |name, body| match name {
             "predictions_discrete.csv" => {
                 let text = std::str::from_utf8(&body).unwrap();
-                let text =
-                    text.replace(",IWRES,ROW\n", ",IWRES,LATER,ROW\n").replace(",7\n", ",x,7\n");
+                let text = text
+                    .replace(",MODEL_TIME,ROW\n", ",MODEL_TIME,LATER,ROW\n")
+                    .replace(",7\n", ",x,7\n");
                 Some(text.into_bytes())
             }
             _ => Some(body),
@@ -8815,8 +9022,8 @@ mod tests {
     /// existed, byte for byte, and an eight-column entry loads with every score NaN,
     /// both the one this build writes and one cut down from a scored bundle.
     ///
-    /// Dies on: the ninth column always written; only the nine-column header accepted
-    /// (the bundle is `Corrupt`); a missing score read as 0.
+    /// Dies on: the `NPDE` column always written; only the full header accepted (the
+    /// bundle is `Corrupt`); a missing score read as 0.
     #[cfg(feature = "survival")]
     #[test]
     fn a_bundle_without_tte_npde_is_unchanged() {
@@ -8825,36 +9032,43 @@ mod tests {
         let path = save_911(&dir, "plain.fitrx", &plain, &p);
         assert_eq!(
             entry_text(&path, "predictions_tte.csv").unwrap(),
-            "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT\n\
-             S1,2,5.0,1.0,-1e-17,0.30000000000000004,-0.0,1e-300\n\
-             S1,2,7.5,,0.75,0.30000000000000004,-0.5,1e-300\n\
-             S1,2,2.0,0.0,0.30000000000000004,0.30000000000000004,-0.75,1e-300\n\
-             S1,2,4.0,1.0,1e-300,0.30000000000000004,0.5,1e-300\n\
-             S1,2,6.0,1.0,0.0,0.30000000000000004,inf,1e-300\n"
+            "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,MODEL_TIME\n\
+             S1,2,5.0,1.0,-1e-17,0.30000000000000004,-0.0,1e-300,5.0\n\
+             S1,2,7.5,,0.75,0.30000000000000004,-0.5,1e-300,7.5\n\
+             S1,2,2.0,0.0,0.30000000000000004,0.30000000000000004,-0.75,1e-300,2.0\n\
+             S1,2,4.0,1.0,1e-300,0.30000000000000004,0.5,1e-300,4.0\n\
+             S1,2,6.0,1.0,0.0,0.30000000000000004,inf,1e-300,6.0\n"
         );
         let loaded = load_fit(&path).unwrap().fit;
         assert!(loaded.subjects.iter().all(|s| s.tte_rows.iter().all(|t| t.npde.is_nan())));
         assert_eq!(loaded.subjects.iter().map(|s| s.tte_rows.len()).sum::<usize>(), 5);
 
-        // A scored bundle with its ninth column cut off by hand: the pre-#1889 shape.
+        // A scored bundle with its last two columns (NPDE, MODEL_TIME) cut off by hand: the
+        // pre-#1889 shape, whose engine times read back NaN.
         let (scored, p) = tte_fit_1889();
-        let nine = save_911(&dir, "scored.fitrx", &scored, &p);
+        let ten = save_911(&dir, "scored.fitrx", &scored, &p);
         let eight = dir.path().join("eight.fitrx");
-        rewrite_bundle(&nine, &eight, |name, body| {
+        rewrite_bundle(&ten, &eight, |name, body| {
             if name != "predictions_tte.csv" {
                 return Some(body);
             }
             let text = String::from_utf8(body).unwrap();
             let mut out = String::new();
             for line in text.lines() {
-                out.push_str(&line[..line.rfind(',').unwrap()]);
+                let cut = line.rsplitn(3, ',').last().unwrap();
+                out.push_str(cut);
                 out.push('\n');
             }
             Some(out.into_bytes())
         });
         let loaded = load_fit(&eight).unwrap().fit;
         for (si, (got, want)) in loaded.subjects.iter().zip(&scored.subjects).enumerate() {
-            assert_eq!(tte_bits(&got.tte_rows), tte_bits(&want.tte_rows), "subject {si}");
+            let unknown: Vec<_> = want
+                .tte_rows
+                .iter()
+                .map(|t| crate::types::TteObsDiagnostic { model_time: f64::NAN, ..t.clone() })
+                .collect();
+            assert_eq!(tte_bits(&got.tte_rows), tte_bits(&unknown), "subject {si}");
             assert!(got.tte_rows.iter().all(|t| t.npde.is_nan()), "subject {si}");
         }
     }
@@ -8902,7 +9116,7 @@ mod tests {
 
     /// #3591: `predictions_tte.csv`'s optional columns are read by name, in any order, and
     /// one this build does not know is skipped, so a column a later ferx adds leaves the
-    /// bundle loadable. Here `ROW` comes before `NPDE` with an unknown `LATER` between them.
+    /// bundle loadable. Here the order is `ROW`, an unknown `LATER`, `MODEL_TIME`, `NPDE`.
     ///
     /// Dies on: optional columns read by position (the scores read the rows), an unknown
     /// column refused.
@@ -8926,15 +9140,19 @@ mod tests {
             let text = String::from_utf8(body).unwrap();
             let lines = text.lines().map(|line| {
                 let f: Vec<&str> = line.split(',').collect();
-                assert_eq!(f.len(), 10, "premise: NPDE then ROW in {line:?}");
+                assert_eq!(f.len(), 11, "premise: NPDE, MODEL_TIME, ROW in {line:?}");
                 let later = if f[0] == "ID" { "LATER" } else { "x" };
-                format!("{},{},{later},{}\n", f[..8].join(","), f[9], f[8])
+                format!("{},{},{later},{},{}\n", f[..8].join(","), f[10], f[9], f[8])
             });
             Some(lines.collect::<String>().into_bytes())
         });
         let loaded = load_fit(&reordered).unwrap().fit;
         assert_eq!(tte_npde_bits(&loaded), tte_npde_bits(&r));
         assert_eq!(rows_of(&loaded), rows_of(&r));
+        // The engine time too (#3586).
+        for (got, want) in loaded.subjects.iter().zip(&r.subjects) {
+            assert_eq!(tte_bits(&got.tte_rows), tte_bits(&want.tte_rows));
+        }
     }
 
     /// The bundle at `src` as a writer before #911 left it: no `predictions_tte.csv`, and
@@ -9039,7 +9257,7 @@ mod tests {
             lines[1].truncate(cut);
             Some(lines.join("\n") + "\n")
         });
-        assert!(short.contains("fields, expected 8"), "{short}");
+        assert!(short.contains("fields, expected 9"), "{short}");
         let bad_header = load_with(&|csv| Some(csv.replacen("PIT", "PITT", 1)));
         assert!(bad_header.contains("header"), "{bad_header}");
 

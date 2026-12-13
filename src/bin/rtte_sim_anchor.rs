@@ -87,6 +87,7 @@ fn main() {
                     cmt: 2,
                 }],
                 endpoint_covariates: Vec::new(),
+                endpoint_occasions: Vec::new(),
                 filled_cells: Vec::new(),
                 simulated_mixnum: None,
             })
@@ -182,6 +183,7 @@ fn main() {
                     cmt: 2,
                 }],
                 endpoint_covariates: Vec::new(),
+                endpoint_occasions: Vec::new(),
                 filled_cells: Vec::new(),
                 simulated_mixnum: None,
             })
