@@ -3554,6 +3554,70 @@ fn adaptive_base_regimen_with_reset_matches_static_ode_driver() {
     }
 }
 
+/// #3595 C on the time-varying driver and its frozen replay (`adaptive_frozen_replay_tv`): an
+/// EVID=3 reset at 12, with controller boluses (a base regimen with resets is refused on this
+/// path): 500 decided at 0, so the reset has drug to wipe, and 100 each decided 1e-13 and 5e-13
+/// after it, each decision a break of its own inside the reset's `EVENT_MATCH_TOL` band. A reset
+/// matched by the band alone re-fires at those breaks and wipes the doses. The replay is pinned
+/// through the verifier, the driver against the closed form `central(18) = 200·e^{−0.6}`.
+#[test]
+fn adaptive_tv_replay_keeps_doses_just_after_a_reset() {
+    let ode = one_cpt_ode_spec();
+    let pk = pk_one(1.0, 10.0);
+    let reset_at = 12.0;
+    let mut base = make_subject(vec![], vec![18.0]);
+    base.reset_times = vec![reset_at];
+    base.obs_covariates = vec![HashMap::new()];
+    let event_pk = crate::pk::EventPkParams {
+        dose: Vec::new(),
+        obs: vec![pk.clone()],
+        pk_only: Vec::new(),
+        reset: vec![pk.clone()],
+    };
+    let decisions = [0.0, reset_at + 1e-13, reset_at + 5e-13];
+    let mut decide = |ctx: &ControllerCtx| ControllerDecision {
+        actions: vec![DoseAction::Bolus { amt: if ctx.t < 1.0 { 500.0 } else { 100.0 }, cmt: 1 }],
+        rule: None,
+    };
+    let recs = locf_decision_records(&decisions, &base, &event_pk, &pk.values);
+    let run = ode_predictions_adaptive_impl(
+        &ode,
+        &pk.values,
+        Some(&event_pk),
+        Some(&recs),
+        None,
+        &[],
+        &[],
+        &base,
+        &decisions,
+        &[],
+        &mut decide,
+        100,
+        None,
+        None,
+        None,
+    )
+    .expect("driver runs");
+    assert_eq!(run.ledger.len(), 3, "one bolus per decision");
+    let want = 200.0 * (-0.6f64).exp();
+    let rel = (run.predictions[0] - want).abs() / want;
+    // Measured 3.7e-7, as on the constant path.
+    assert!(rel < 1e-6, "driver: central(18) = {}, closed form {want}", run.predictions[0]);
+    verify_adaptive_frozen_replay(
+        &ode,
+        &pk.values,
+        Some(&event_pk),
+        Some(&recs),
+        None,
+        &[],
+        &[],
+        &base,
+        &decisions,
+        &run,
+    )
+    .expect("the tv replay keeps both doses");
+}
+
 /// #3595 C on the adaptive driver and the static walk it is checked against: two base doses
 /// 1e-13 and 5e-13 after an EVID=3 reset, each with a break of its own inside the reset's
 /// `EVENT_MATCH_TOL` band. Matched by the band alone, the reset re-fired at each dose's break and
