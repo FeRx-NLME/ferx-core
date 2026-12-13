@@ -247,3 +247,24 @@ pub fn warfarin_nonmem_ses(stem: &str, iov: bool) -> Vec<f64> {
         .map(|c| row[header.iter().position(|h| h == c).unwrap_or_else(|| panic!("{c}"))])
         .collect()
 }
+
+/// Rows of a committed NONMEM output under `nonmem_anchor/results/` (`.phi`, `.tab`, `.ext`), as
+/// `header → value` maps. The first line (`TABLE NO. …`) is skipped and the next is the header;
+/// a later `TABLE NO.` line (a second table in the same file) is dropped.
+pub fn nonmem_rows(file: &str) -> Vec<std::collections::HashMap<String, f64>> {
+    let text = std::fs::read_to_string(std::path::Path::new("nonmem_anchor/results").join(file))
+        .unwrap_or_else(|e| panic!("{file} must be readable: {e}"));
+    let mut lines = text.lines().skip(1);
+    let header: Vec<String> =
+        lines.next().expect("a header line").split_whitespace().map(str::to_string).collect();
+    lines
+        .filter(|l| !l.trim_start().starts_with("TABLE"))
+        .map(|l| {
+            header
+                .iter()
+                .cloned()
+                .zip(l.split_whitespace().map(|v| v.parse().expect("a number")))
+                .collect()
+        })
+        .collect()
+}
