@@ -1810,11 +1810,12 @@ fn order_cmt_toggle_ties(
 /// precedes them.
 ///
 /// A record listed before **every** co-timed dose goes one ULP below the tie's lowest
-/// group: an observation or a non-Gaussian record already sits one ULP below the tie
-/// (#614, #3593), and so does a pk-only row (#1810) and a reset moved with such a record
-/// (#2728). A reset or pk-only row left at the tie moves to the lowest
-/// group, where the engines' kind order already placed it. So a dose moves only for a
-/// record between two doses. Ties carrying a compartment on/off row are left to
+/// group: an observation already sits one ULP below the tie (#614), and so does a
+/// non-Gaussian record at a tie without a reset (#3593), a pk-only row (#1810) and a
+/// reset moved with an observation (#2728). A reset or pk-only row left at the tie moves
+/// to the lowest group, where the engines' kind order already placed it. So a dose moves
+/// only for a record after the first dose, or for a non-Gaussian record at a reset tie,
+/// which opens a group here with the reset. Ties carrying a compartment on/off row are left to
 /// `order_cmt_toggle_ties`, and refused when they need a move.
 ///
 /// Returns `(tie time, new engine time)` per moved engine time, for the `$PK` rows of
@@ -3751,27 +3752,26 @@ fn parse_subject(
     // (#2728 fixture: OFV 1007 vs NONMEM 38.8). The reset keeps its written `TIME`
     // for `$PK` (`reset_period_times`).
     //
-    // A non-Gaussian record moves the same way and carries the reset too (#3593): left
-    // at the tie, the reset would run after a count listed after it.
-    let mut moved_ties: Vec<f64> = Vec::new();
+    // A non-Gaussian record moves the same way, except at a reset tie (#3593). There the
+    // #2568 pass below runs the record and the reset `RESET_TIE_GAP` before the tie: the
+    // engines read a hazard on the reset's time from the state after a dose one ULP later,
+    // and a reset needs the gap from a later event, as for #3470.
+    let mut moved_reset_ties: Vec<f64> = Vec::new();
     for j in 0..obs_times.len() {
         let t = obs_times[j];
         if reads_before_tie_doses(t, obs_rec[j], &sorted_doses, &sorted_dose_rec) {
             obs_times[j] = t.next_down();
-            moved_ties.push(t);
+            if reset_times.contains(&t) && !moved_reset_ties.contains(&t) {
+                moved_reset_ties.push(t);
+            }
         }
     }
     for i in 0..obs_records.len() {
         let t = record_time(&obs_records[i]);
-        if reads_before_tie_doses(t, record_seq[i], &sorted_doses, &sorted_dose_rec) {
+        if !reset_times.contains(&t)
+            && reads_before_tie_doses(t, record_seq[i], &sorted_doses, &sorted_dose_rec)
+        {
             set_record_time(&mut obs_records[i], t.next_down());
-            moved_ties.push(t);
-        }
-    }
-    let mut moved_reset_ties: Vec<f64> = Vec::new();
-    for t in moved_ties {
-        if reset_times.contains(&t) && !moved_reset_ties.contains(&t) {
-            moved_reset_ties.push(t);
         }
     }
     // Both the reset's new engine time and the tie's need a `reset_period_times` row,

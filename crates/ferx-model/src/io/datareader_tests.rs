@@ -5703,11 +5703,14 @@ fn record_times(s: &crate::types::Subject) -> Vec<f64> {
 }
 
 /// #3593: a non-Gaussian record listed after a co-timed reset and before a dose reads
-/// the reset, as an observation does (#2728). Both go exactly one ULP below the tie and
-/// the dose stays at it; left at the tie, the reset ran after the record.
+/// the reset. The record and the reset run `RESET_TIE_GAP` below the tie and the dose
+/// stays at it. On `main` the reset stayed at the tie, after the record. One ULP below
+/// would not do: the engines read a hazard there from the state after the dose.
+/// With a Gaussian observation listed first, the observation and the reset go one ULP
+/// below the record; on `main` all three shared the record's time.
 #[test]
 fn a_record_between_a_reset_and_a_dose_reads_the_reset() {
-    let below = 4.0_f64.next_down();
+    let down = 4.0 - RESET_TIE_GAP;
     for routing in [
         ObsRouting { count: [3].into_iter().collect(), ..Default::default() },
         ObsRouting { discrete: [3].into_iter().collect(), ..Default::default() },
@@ -5717,40 +5720,57 @@ fn a_record_between_a_reset_and_a_dose_reads_the_reset() {
         let rows = "1,0,.,1,100,1,1\n1,4,.,3,.,1,1\n1,4,1,0,.,3,0\n1,4,.,1,20,1,1\n\
                     1,6,10,0,.,1,0\n";
         let s = routed(rows, &routing).unwrap();
-        assert_eq!(record_times(&s), [below], "{routing:?}");
-        assert_eq!(s.reset_times, [below], "{routing:?}");
+        assert_eq!(record_times(&s), [down], "{routing:?}");
+        assert_eq!(s.reset_times, [down], "{routing:?}");
         assert_eq!(dose_times(&s), [0.0, 4.0], "{routing:?}");
         // The moved reset keeps its written `TIME` for `$PK`, and so does the tie.
-        for row in [(below, 4.0), (4.0, 4.0)] {
+        for row in [(down, 4.0), (4.0, 4.0)] {
             assert!(s.reset_period_times.contains(&row), "{routing:?} {:?}", s.reset_period_times);
         }
+        let rows = "1,0,.,1,100,1,1\n1,4,.,3,.,1,1\n1,4,0.5,0,.,1,0\n1,4,1,0,.,3,0\n\
+                    1,4,.,1,20,1,1\n";
+        let s = routed(rows, &routing).unwrap();
+        assert_eq!(record_times(&s), [down], "{routing:?}");
+        assert_eq!(s.obs_times, [down.next_down()], "{routing:?}");
+        assert_eq!(s.reset_times, [down.next_down()], "{routing:?}");
     }
 }
 
-/// #3593: an `EVID=4` row with an empty `AMT` adds a dose of 0, which delivers no mass,
-/// so it does not hold an observation or a count listed after it at the tie. The trough
-/// before the reset shifts the reset and the rows after it to `T` (#3470); the record and
-/// the reset then go one ULP below `T`, and the dose stays at `T`. With mass on the reset
-/// row, no order fits within the gap the shift left, and the tie is refused.
+/// #3593: a dose of amount 0 without `SS` delivers no mass, so it does not hold a record
+/// listed after it at the tie: the record goes one ULP below the tie, as before a dose,
+/// and no dose moves. An `EVID=4` row with an empty `AMT` adds such a dose: after a
+/// trough, the #3470 shift puts the reset and the rows after it at `T`, and an observation
+/// between the reset and a dose then goes one ULP below `T` with the reset. A count there
+/// would go `RESET_TIE_GAP` below `T` with the reset, onto the trough, so it is refused, as
+/// is the observation once the reset row carries mass.
 #[test]
-fn a_zero_amount_reset_dose_is_not_a_dose_before_the_record() {
+fn a_zero_amount_dose_is_not_a_dose_before_the_record() {
     let count = ObsRouting { count: [3].into_iter().collect(), ..Default::default() };
     for cmt in [1, 3] {
+        let times = |s: &crate::types::Subject| match cmt {
+            1 => s.obs_times.clone(),
+            _ => record_times(s),
+        };
+        let rows = format!("1,0,.,1,100,1,1\n1,4,.,1,0,1,1\n1,4,6,0,.,{cmt},0\n1,4,.,1,20,1,1\n");
+        let s = routed(&rows, &count).unwrap_or_else(|e| panic!("CMT {cmt}: {e}"));
+        assert_eq!(times(&s), [4.0_f64.next_down()], "CMT {cmt}");
+        assert_eq!(dose_times(&s), [0.0, 4.0, 4.0], "CMT {cmt}");
         let rows = |amt: &str| {
             format!(
                 "1,0,.,1,100,1,1\n1,4,5,0,.,{cmt},0\n1,4,.,4,{amt},1,1\n1,4,6,0,.,{cmt},0\n\
                  1,4,.,1,20,1,1\n"
             )
         };
-        let s = routed(&rows("."), &count).unwrap_or_else(|e| panic!("CMT {cmt}: {e}"));
-        let t = *dose_times(&s).last().unwrap();
-        assert_eq!(t, 4.0 + ((4.0 + RESET_TIE_GAP) - 4.0), "the #3470 shift");
-        let (first, second) = match cmt {
-            1 => (s.obs_times[0], s.obs_times[1]),
-            _ => (record_times(&s)[0], record_times(&s)[1]),
-        };
-        assert_eq!((first, second), (4.0, t.next_down()), "CMT {cmt}");
-        assert_eq!(s.reset_times, [t.next_down()], "CMT {cmt}");
+        if cmt == 1 {
+            let s = routed(&rows("."), &count).unwrap();
+            let t = *dose_times(&s).last().unwrap();
+            assert_eq!(t, 4.0 + ((4.0 + RESET_TIE_GAP) - 4.0), "the #3470 shift");
+            assert_eq!(times(&s), [4.0, t.next_down()]);
+            assert_eq!(s.reset_times, [t.next_down()]);
+        } else {
+            let err = routed(&rows("."), &count).unwrap_err();
+            assert!(err.starts_with("E_TIE_TOO_CLOSE"), "{err}");
+        }
         let err = routed(&rows("20"), &count).unwrap_err();
         assert!(err.starts_with("E_TIE_TOO_CLOSE"), "CMT {cmt}: {err}");
     }
