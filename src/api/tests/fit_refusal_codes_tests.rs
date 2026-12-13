@@ -616,8 +616,8 @@ fn an_ode_rtte_reset_inside_the_risk_window_is_coded() {
     use crate::types::{EndpointLikelihood, EventType, ObsRecord, RtteClock, TteRecurrence};
     let src = crate::test_models::ODE_9.replace("  cmt    = 2\n", "  cmt    = 2\n  type = rtte\n");
     let mut model = parse_model_string(&src).expect("parse");
-    let rec = |time, event_type| ObsRecord::Event { time, event_type, entry_time: 0.0, cmt: 2 };
-    let pop = |reset_times: Vec<f64>| {
+    let pop_entering_at = |entry_time: f64, reset_times: Vec<f64>| {
+        let rec = |time, event_type| ObsRecord::Event { time, event_type, entry_time, cmt: 2 };
         population_of(vec![Subject {
             id: "1".to_string(),
             doses: [0.0, 12.0, 24.0]
@@ -632,6 +632,7 @@ fn an_ode_rtte_reset_inside_the_risk_window_is_coded() {
             ..Default::default()
         }])
     };
+    let pop = |reset_times: Vec<f64>| pop_entering_at(0.0, reset_times);
     let coded = |model: &CompiledModel, pop: &Population| {
         crate::api::check_model_data(model, pop).into_iter().find(|d| d.code == "E_RTTE_RECORDS")
     };
@@ -645,6 +646,12 @@ fn an_ode_rtte_reset_inside_the_risk_window_is_coded() {
     for t in [0.0, 31.0] {
         assert!(coded(&model, &pop(vec![t])).is_none(), "a reset at {t} is outside the window");
     }
+    // A reset at a window end counts (#3204 review round 2, mutant A): at an interior
+    // record (8), at the last record (30), and at a first record's entry (4).
+    for (entry, t) in [(0.0, 8.0), (0.0, 30.0), (4.0, 4.0)] {
+        let d = coded(&model, &pop_entering_at(entry, vec![t])).expect("a window end is inside");
+        assert!(d.message.contains(&format!("reset at TIME={t},")), "{}", d.message);
+    }
     for ep in model.endpoints.values_mut() {
         if let EndpointLikelihood::Tte { recurrence, .. } = ep {
             *recurrence = TteRecurrence::Repeated { clock: RtteClock::Reset };
@@ -652,6 +659,30 @@ fn an_ode_rtte_reset_inside_the_risk_window_is_coded() {
     }
     let d = coded(&model, &pop(Vec::new())).expect("a hand-built clock = reset is refused");
     assert!(d.message.contains("`clock = reset`"), "{}", d.message);
+}
+
+/// The risk-window reset refusal is scoped to ODE-accumulated hazards: an analytic-family
+/// RTTE endpoint has no cumulative-hazard state for a reset to zero, so the same reset at
+/// TIME=14 is not refused (#3204 review round 2, mutant B).
+#[cfg(feature = "survival")]
+#[test]
+fn an_analytic_rtte_reset_inside_the_risk_window_is_not_refused() {
+    use crate::types::{EventType, ObsRecord};
+    let src = std::fs::read_to_string("examples/rtte_exponential.ferx").expect("example");
+    let model = parse_model_string(&src).expect("parse");
+    let rec = |time, event_type| ObsRecord::Event { time, event_type, entry_time: 0.0, cmt: 2 };
+    let pop = population_of(vec![Subject {
+        id: "1".to_string(),
+        obs_records: vec![
+            rec(8.0, EventType::Exact),
+            rec(20.0, EventType::Exact),
+            rec(30.0, EventType::RightCensored),
+        ],
+        reset_times: vec![14.0],
+        ..Default::default()
+    }]);
+    let check = crate::api::check_model_data(&model, &pop);
+    assert!(check.iter().all(|d| d.code != "E_RTTE_RECORDS"), "{check:?}");
 }
 
 /// With two repeated-event endpoints both out of time order, `E_RTTE_RECORDS` names the
