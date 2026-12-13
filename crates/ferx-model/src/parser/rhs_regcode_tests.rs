@@ -213,7 +213,7 @@ fn check_on<T: VmNum>(
 fn compiled_rhs_is_the_interpreter_bit_for_bit_on_random_programs() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut compiled = 0;
-    let n_params = crate::types::MAX_PK_PARAMS + 2;
+    let n_params = crate::types::EXT_PARAMS_LEN;
     for case in 0..250 {
         let odes = random_odes(&mut rng);
         let prog = program(&odes);
@@ -322,7 +322,7 @@ fn check_native<T: VmNum>(reg: &RhsRegProgram, x: (&[T], &[T], &[T; 4]), label: 
 #[test]
 fn native_rhs_is_the_register_code_bit_for_bit_on_random_programs() {
     let mut rng = Rng(0xD1B5_4A32_D192_ED03);
-    let n_params = crate::types::MAX_PK_PARAMS + 2;
+    let n_params = crate::types::EXT_PARAMS_LEN;
     for case in 0..250 {
         let odes = random_odes(&mut rng);
         let prog = program(&odes);
@@ -349,7 +349,7 @@ fn check_reverse(
     let w = layout.lanes();
     let fwd = ir::forward(&reg.code, reg.n_regs, layout);
     let rev = ir::reverse(&fwd);
-    let n_params = crate::types::MAX_PK_PARAMS + 2;
+    let n_params = crate::types::EXT_PARAMS_LEN;
     let lanes_of = |rng: &mut Rng, n: usize, first: &mut dyn FnMut(&mut Rng) -> f64| -> Vec<f64> {
         (0..n * w).map(|j| if j % w == 0 { first(rng) } else { rng.unit() * 2.0 - 1.0 }).collect()
     };
@@ -438,7 +438,7 @@ fn the_reverse_pass_is_the_forward_tangents_transposed_on_random_programs() {
 fn tangent_rows_split_the_primal_from_each_seeds_tangent_on_random_programs() {
     use super::ir::{self, Inst, Layout};
     let mut rng = Rng(0xA076_1D64_78BD_642F);
-    let n_params = crate::types::MAX_PK_PARAMS + 2;
+    let n_params = crate::types::EXT_PARAMS_LEN;
     let layouts = [Layout::F64, Layout { n: 2, m: 0, th: false, wide: false, tan: 0 }];
     let (mut worst, mut checked) = (0.0f64, 0usize);
     for case in 0..60 {
@@ -532,7 +532,7 @@ fn forward_over_reverse_is_the_hessian_on_random_programs() {
             .unwrap_or_else(|e| panic!("case {case} did not compile ({e:?}):\n{odes}"));
         let l = Layout::F64;
         let fwd = ir::forward(&reg.code, reg.n_regs, l);
-        let n_params = crate::types::MAX_PK_PARAMS + 2;
+        let n_params = crate::types::EXT_PARAMS_LEN;
         let u: Vec<f64> = (0..3).map(|_| rng.unit() * 4.0 + 0.1).collect();
         let p: Vec<f64> = (0..n_params).map(|_| rng.unit() * 3.0 + 0.2).collect();
         let mut sd: Vec<f64> = (0..4).map(|_| rng.unit() * 2.0).collect();
@@ -633,7 +633,7 @@ fn rhs_at<T: VmNum>(
     prog: &OdeRhsProgram, reg: &RhsRegProgram, x: &[f64; 6], lift: &dyn Fn(f64, usize) -> T,
 ) -> Vec<T> {
     let u: Vec<T> = (0..3).map(|i| lift(x[i], i)).collect();
-    let mut p = vec![T::from_f64(0.9); crate::types::MAX_PK_PARAMS + 2];
+    let mut p = vec![T::from_f64(0.9); crate::types::EXT_PARAMS_LEN];
     for (k, &slot) in prog.indiv_to_params_slot.iter().take(3).enumerate() {
         p[slot] = lift(x[3 + k], 3 + k);
     }
@@ -660,7 +660,7 @@ fn a_dead_arm_leaks_no_nan_into_the_reverse_pass() {
   d/dt(x3) = 0";
     let prog = program(odes);
     let reg = prog.reg.as_ref().expect("an `if` compiles");
-    let n_params = crate::types::MAX_PK_PARAMS + 2;
+    let n_params = crate::types::EXT_PARAMS_LEN;
     let b_slot = prog.indiv_to_params_slot[1];
     // The fixture's dead arm is `NaN` at this point.
     let dead = program("  d/dt(x1) = (x1 - 2) ^ B\n  d/dt(x2) = -x2\n  d/dt(x3) = 0");
@@ -808,7 +808,7 @@ fn the_hoisted_pair_runs_an_if_bit_for_bit() {
     let s = [1.75, 0.0, 0.0, f64::EPSILON];
     let (a, b) = (prog.indiv_to_params_slot[0], prog.indiv_to_params_slot[1]);
     for (pa, pb) in [(0.5, 2.0), (3.0, 0.25)] {
-        let mut p = vec![0.9; crate::types::MAX_PK_PARAMS + 2];
+        let mut p = vec![0.9; crate::types::EXT_PARAMS_LEN];
         p[a] = pa;
         p[b] = pb;
         for x1 in [0.3, 4.0] {
@@ -1036,7 +1036,7 @@ fn a_compiled_rhs_without_native_code_reports_the_register_code() {
 #[test]
 fn the_native_tangent_jacobian_matches_the_jet_fallback() {
     let mut rng = Rng(0x2F0A_6C1D_83B7_55E1);
-    let n_params = crate::types::MAX_PK_PARAMS + 2;
+    let n_params = crate::types::EXT_PARAMS_LEN;
     let (mut checked, mut worst) = (0, 0.0_f64);
     for case in 0..120 {
         let odes = random_odes(&mut rng);
@@ -1078,7 +1078,7 @@ fn the_native_tangent_jacobian_matches_the_jet_fallback() {
 #[test]
 fn a_reused_native_jacobian_equals_a_fresh_one_bit_for_bit() {
     let mut rng = Rng(0x51D0_77A3_19E4_C2B6);
-    let n_params = crate::types::MAX_PK_PARAMS + 2;
+    let n_params = crate::types::EXT_PARAMS_LEN;
     let mut compared = 0;
     for case in 0..60 {
         let odes = random_odes(&mut rng);
@@ -1132,7 +1132,7 @@ fn sqrt_at_its_guard_is_the_interpreter_bit_for_bit_on_every_route() {
     let prog = program(SQRT_ODES);
     let reg = prog.reg.as_ref().expect("`sqrt` compiles (#2844)");
     assert!(prog.route_note().is_none(), "{:?}", prog.route_note());
-    let n_params = crate::types::MAX_PK_PARAMS + 2;
+    let n_params = crate::types::EXT_PARAMS_LEN;
     let p: Vec<f64> = (0..n_params).map(|i| 0.4 + i as f64 / 5.0).collect();
     let s = [1.75, 0.0, 0.0, f64::EPSILON];
     for x in [-1.0, 0.0, -0.0, f64::NAN, 1e-100, 2.25] {
@@ -1216,7 +1216,7 @@ fn the_rewritten_quadratic_root_is_the_interpreter_bit_for_bit_on_every_route() 
     let prog = program(ROOT_ODES);
     let reg = prog.reg.as_ref().expect("the rewritten root compiles");
     assert!(prog.route_note().is_none(), "{:?}", prog.route_note());
-    let p = vec![0.75; crate::types::MAX_PK_PARAMS + 2];
+    let p = vec![0.75; crate::types::EXT_PARAMS_LEN];
     let s = [1.75, 0.0, 0.0, f64::EPSILON];
     for (x1, x2) in [(0.4, 4e7), (1.0, 3.0), (3.0, 1.0), (0.0, 0.0)] {
         let u = [x1, x2, 0.0];
@@ -1277,7 +1277,7 @@ fn the_rewritten_quadratic_roots_derivative_does_not_cancel() {
     let var = |v, i| <Dual2<2> as PkNum>::var(v, i);
     let c = |v| <Dual2<2> as PkNum>::from_f64(v);
     let u2 = [var(x1, 0), var(x2, 1), c(0.0)];
-    let p2 = vec![c(pv); crate::types::MAX_PK_PARAMS + 2];
+    let p2 = vec![c(pv); crate::types::EXT_PARAMS_LEN];
     let s2 = [c(1.75), c(0.0), c(0.0), c(f64::EPSILON)];
     let mut du2 = vec![c(9.0); 3];
     let mut regs2 = vec![c(0.0); reg.n_regs()];
@@ -1330,7 +1330,7 @@ fn nested_roots_compile_to_a_program_linear_in_depth() {
             })
             .sum();
         let reg = prog.reg.as_ref().expect("compiles");
-        let p = vec![0.5; crate::types::MAX_PK_PARAMS + 2];
+        let p = vec![0.5; crate::types::EXT_PARAMS_LEN];
         let mut du = vec![9.0; 3];
         reg.run(
             &[7.0, 1.5, 0.0],
@@ -1365,7 +1365,7 @@ fn assert_recorded_ode_unary_holds(f: &str, record_at: f64, cases: &[(f64, [f64;
     let mut vars = bind(
         &prog,
         &[Tr::eta(0, record_at), c(0.0), c(0.0)],
-        &vec![c(0.0); crate::types::MAX_PK_PARAMS + 2],
+        &vec![c(0.0); crate::types::EXT_PARAMS_LEN],
         &[c(1.75); 4],
     );
     let mut du = vec![c(0.0); 3];
@@ -1515,7 +1515,7 @@ const ZERO_BASE_POW_ODES: &str = "  d/dt(x1) = x1^0.56
 #[test]
 fn the_native_jacobian_of_a_power_at_a_zero_base_is_the_jets() {
     let prog = program(ZERO_BASE_POW_ODES);
-    let n_params = crate::types::MAX_PK_PARAMS + 2;
+    let n_params = crate::types::EXT_PARAMS_LEN;
     let p: Vec<f64> = (0..n_params).map(|i| 0.4 + i as f64 / 5.0).collect();
     let native = prog.program_jacobian(false).expect("powers compile natively");
     for x in [0.0, 0.7] {
@@ -1546,7 +1546,7 @@ fn the_reverse_pass_of_a_power_at_a_zero_base_is_finite() {
     let reg = prog.reg.as_ref().expect("powers compile");
     let fwd = ir::forward(&reg.code, reg.n_regs, ir::Layout::F64);
     let rev = ir::reverse(&fwd);
-    let n_params = crate::types::MAX_PK_PARAMS + 2;
+    let n_params = crate::types::EXT_PARAMS_LEN;
     let mut u = vec![0.0; 3];
     let mut p: Vec<f64> = (0..n_params).map(|i| 0.4 + i as f64 / 5.0).collect();
     let (mut s, mut du) = (vec![1.0, 0.0, 0.0, f64::EPSILON], vec![0.0; 3]);
@@ -1574,5 +1574,92 @@ fn every_dual_takes_the_zero_base_power_slope() {
         let ty = PkNum::pow(<S as PkNum>::var(0.0, 0), <S as PkNum>::from_f64(n));
         assert_eq!((ty.c[0], ty.c[1]), (0.0, slope), "Taylor, n = {n}");
         assert!(ty.c[2..].iter().all(|&c| c == 0.0), "Taylor, n = {n}: {:?}", ty.c);
+    }
+}
+
+// ---- The written clock on reset data (#1978) ---------------------------------------------
+
+/// Every `f64` and dual entry point of the `[odes]` RHS reads `TIME`/`T` as `t − offset`, the
+/// offset at `params[TIME_OFFSET_SLOT]` (the dual's as an argument), and `TAFD`/`TAD` from
+/// their anchors: at `t = 10` with offset and anchors `7.5` they write exactly what they
+/// write at `t = 2.5` with `0`, bit for bit (`10 − 7.5 = 2.5` is exact). The compiled program
+/// (closure, `DirectRhsF64::eval`, `BoundMain`, the dual `eval_rhs_at_offset`) and the
+/// interpreted one (`tanh` keeps it off the compiler; it reads `TIME` through the
+/// thread-local guard and `T` through its slot). Mutations, each reddens its entry point:
+/// the bare `t` in `RhsBindingPlan::f64_seeds`, in `BoundMain::call`, in the interpreter's
+/// `time`, in its `ModelTimeGuard`, or in `eval_rhs_at_offset`.
+#[test]
+fn every_rhs_entry_point_reads_the_written_clock() {
+    use crate::types::{EXT_PARAMS_LEN, MAX_PK_PARAMS, TIME_OFFSET_SLOT};
+    let compiled = "  d/dt(x1) = -A * (1 + 0.05 * T) * x1
+  d/dt(x2) = A * x1 - B * (1 + 0.01 * TIME) * x2
+  d/dt(x3) = C * (TAFD + 0.5 * TAD)";
+    // A block `if` condition is the one place a bare `TIME` stays `Op::PushTime`'s
+    // expression, read through the guard: written `2.5` is below `5`, engine `10` above.
+    let interpreted = "  d/dt(x1) = -A * (1 + 0.05 * T) * x1
+  d/dt(x2) = A * x1 - B * (1 + tanh(0.1 * TIME)) * x2
+  if (TIME > 5.0) {
+    d/dt(x3) = 0.0
+  } else {
+    d/dt(x3) = C * (TAFD + 0.5 * TAD)
+  }";
+    let ext = |clock: f64| {
+        let mut p = vec![0.9; EXT_PARAMS_LEN];
+        p[MAX_PK_PARAMS] = clock;
+        p[MAX_PK_PARAMS + 1] = clock;
+        p[TIME_OFFSET_SLOT] = clock;
+        p
+    };
+    let (shifted, plain) = (ext(7.5), ext(0.0));
+    let u = [1.3, 0.7, 0.2];
+    for (odes, native) in [(compiled, true), (interpreted, false)] {
+        let text = format!(
+            "[parameters]
+  theta TVA(1.0, 0.01, 10.0)
+  theta TVB(2.0, 0.01, 10.0)
+  theta TVC(0.5, 0.01, 10.0)
+  omega ETA_A ~ 0.1
+  sigma S ~ 0.1 (sd)
+[individual_parameters]
+  A = TVA * exp(ETA_A)
+  B = TVB
+  C = TVC
+[structural_model]
+  ode(obs_cmt=x2, states=[x1, x2, x3])
+[odes]
+{odes}
+[error_model]
+  DV ~ proportional(S)
+"
+        );
+        let model = parse_model_string(&text).unwrap();
+        let spec = model.ode_spec.as_ref().unwrap();
+        let prog = spec.rhs_program.as_ref().unwrap();
+        assert_eq!(prog.reg.is_some(), native, "{odes}");
+        let closure = |p: &[f64], t: f64| {
+            let mut du = vec![9.0; 3];
+            (spec.rhs)(&u, p, t, &mut du);
+            du
+        };
+        let want = closure(&plain, 2.5);
+        assert!(want.iter().all(|v| v.is_finite()), "{want:?}");
+        assert!(bits_eq(&closure(&shifted, 10.0), &want), "closure, {odes}");
+        // Non-degenerate: the engine clock writes something else.
+        assert!(!bits_eq(&closure(&plain, 10.0), &want), "the clock must matter, {odes}");
+        if native {
+            let direct = prog.direct_f64(spec.rhs.as_ref()).expect("native");
+            let mut du = vec![9.0; 3];
+            assert!(direct.eval(&u, &shifted, 10.0, &mut du));
+            assert!(bits_eq(&du, &want), "DirectRhsF64::eval");
+            let bound = direct.bind(&shifted, 3).expect("binds");
+            let mut du = vec![9.0; 3];
+            bound.call(&u, &shifted, 10.0, &mut du);
+            assert!(bits_eq(&du, &want), "BoundMain::call");
+        }
+        let (mut vars, mut stack, mut du) = (Vec::new(), Vec::new(), vec![9.0; 3]);
+        crate::sens::ode_provider::eval_rhs_at_offset::<f64>(
+            prog, &u, &shifted, 10.0, 0.0, 7.5, 7.5, 7.5, &mut du, &mut vars, &mut stack,
+        );
+        assert!(bits_eq(&du, &want), "eval_rhs_at_offset, {odes}");
     }
 }

@@ -724,6 +724,16 @@ impl DoseEvent {
 /// `tests/large_ode_slot_headroom.rs` for the stack-safety smoke tests.
 pub const MAX_PK_PARAMS: usize = 128;
 
+/// The `ext_params` slot the `[odes]` right-hand side reads the clock offset of the current
+/// reset period from: engine time minus the written `TIME` (#1978). The RHS seeds `TIME`/`T`
+/// as `t − offset`. `0.0` for a subject without a reset that restarts `TIME`, where the
+/// engine clock is the written clock.
+pub const TIME_OFFSET_SLOT: usize = MAX_PK_PARAMS + 2;
+
+/// The length of the extended parameter buffer the `[odes]` right-hand side reads: the PK
+/// slots, then the `TAFD` and `TAD` anchors, then [`TIME_OFFSET_SLOT`].
+pub const EXT_PARAMS_LEN: usize = MAX_PK_PARAMS + 3;
+
 pub const PK_IDX_CL: usize = 0;
 pub const PK_IDX_V: usize = 1;
 pub const PK_IDX_Q: usize = 2;
@@ -1923,6 +1933,37 @@ impl Subject {
     /// with none, the engine clock is the written clock.
     pub(crate) fn param_time_at(&self, engine_t: f64) -> f64 {
         period_written_time(&self.reset_period_times, engine_t)
+    }
+
+    /// Engine minus written time over the segment that starts at engine time `t_start`
+    /// (#1978): the offset the `[odes]` RHS subtracts from its clock to read `TIME` as
+    /// written ([`TIME_OFFSET_SLOT`]), that of the latest [`Self::reset_period_times`] row at
+    /// or before `t_start` ([`Self::param_time_at`]'s offset, taken exactly). Taken at the
+    /// segment's start, never its end: a segment never spans a reset row, and a reset row at
+    /// its end belongs to the next period. Exactly `0.0` before the first shifted row and for
+    /// a subject with none.
+    ///
+    /// Generic so a walk can ask it at a time that moves with a lag: the comparison with
+    /// each row goes through the branch API, so a recording type guards the row order
+    /// instead of reading the time's value (which fails the recording, #2786).
+    pub(crate) fn segment_time_offset<T: crate::sens::num::PkNum>(&self, t_start: T) -> f64 {
+        use crate::sens::num::BranchCmp::Le;
+        let table = &self.reset_period_times;
+        let after = table.partition_point(|&(e, _)| T::from_f64(e).br_cmp(Le, t_start));
+        after.checked_sub(1).map_or(0.0, |i| table[i].0 - table[i].1)
+    }
+
+    /// The `TAFD` anchor the `[odes]` RHS reads: the subject's first dose, `NaN` for a subject
+    /// with none. One anchor for the whole subject, reset or not: `TAFD` across a reset that
+    /// restarts `TIME` has no defined value before an occasion's dose or in a washout, and
+    /// is left as before #1978 until that is designed (#3612).
+    pub(crate) fn tafd_anchor(&self) -> f64 {
+        let first = self.doses.iter().map(|d| d.time).fold(f64::INFINITY, f64::min);
+        if first.is_finite() {
+            first
+        } else {
+            f64::NAN
+        }
     }
 
     /// The `TIME` `[individual_parameters]` reads at dose `k`: its own row's

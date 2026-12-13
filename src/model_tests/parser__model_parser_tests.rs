@@ -11390,7 +11390,7 @@ fn test_ode_block_supports_if_statements() {
     let ode = parsed.model.ode_spec.as_ref().expect("ode_spec present");
     // States are [depot, central]; params are [CL, V] (declaration order in
     // [individual_parameters]). du must match n_states.
-    let mut params = vec![f64::NAN; crate::types::MAX_PK_PARAMS + 2];
+    let mut params = vec![f64::NAN; ferx_model::types::EXT_PARAMS_LEN];
     params[..2].copy_from_slice(&[2.0, 10.0]);
 
     // central > 0 → if-branch fires, du[central] = -CL/V * central
@@ -11734,7 +11734,7 @@ fn test_ode_rhs_macheps_resolves_to_epsilon() {
         Ok(s) => s,
         Err(e) => panic!("MACHEPS in an ODE RHS must parse, got: {e}"),
     };
-    let params = vec![0.0; crate::types::MAX_PK_PARAMS + 2];
+    let params = vec![0.0; ferx_model::types::EXT_PARAMS_LEN];
     let mut du = vec![0.0_f64];
     (spec.rhs)(&[0.0], &params, 0.0, &mut du);
     assert_eq!(du[0], f64::EPSILON, "d/dt(central) = MACHEPS must evaluate to machine epsilon");
@@ -11752,7 +11752,7 @@ fn a_binding_quadratics_root_in_odes_does_not_cancel() {
     ];
     let states = ["a", "b", "c", "d"].map(String::from).to_vec();
     let spec = build_ode_spec(&ode_lines, &states, Some("a"), &[], &[], &[]).expect("parses");
-    let params = vec![0.0; crate::types::MAX_PK_PARAMS + 2];
+    let params = vec![0.0; ferx_model::types::EXT_PARAMS_LEN];
     let mut du = vec![0.0; 4];
     let mut worst = 0.0f64;
     for x in [0.4_f64, 1e8] {
@@ -11822,7 +11822,7 @@ fn every_rewritten_root_spelling_does_not_cancel() {
     lines.push("d/dt(w) = Bw + Sw".into());
     states.extend(["h".to_string(), "w".to_string()]);
     let spec = build_ode_spec(&lines, &states, Some("h"), &[], &[], &[]).expect("parses");
-    let params = vec![0.0; crate::types::MAX_PK_PARAMS + 2];
+    let params = vec![0.0; ferx_model::types::EXT_PARAMS_LEN];
     let mut du = vec![0.0; states.len()];
     let mut worst = 0.0f64;
     for z in [0.4_f64, 1e8] {
@@ -11856,7 +11856,7 @@ fn a_held_root_is_not_rewritten_once_its_b_is_reassigned() {
     ];
     let spec =
         build_ode_spec(&lines, &["v".to_string()], Some("v"), &[], &[], &[]).expect("parses");
-    let params = vec![0.0; crate::types::MAX_PK_PARAMS + 2];
+    let params = vec![0.0; ferx_model::types::EXT_PARAMS_LEN];
     let mut du = vec![0.0];
     let v = 0.4_f64;
     (spec.rhs)(&[v], &params, 0.0, &mut du);
@@ -32042,7 +32042,7 @@ fn hoist_stmt_reads(stmts: &[Statement], out: &mut Vec<usize>) {
 /// A flat PK-parameter vector (with the two trailing TAFD/TAD anchor slots) holding
 /// `vals[i]` at individual parameter `i`'s slot.
 fn hoist_params<T: crate::sens::num::PkNum>(prog: &OdeRhsProgram, vals: &[T]) -> Vec<T> {
-    let mut p = vec![T::from_f64(0.0); crate::types::MAX_PK_PARAMS + 2];
+    let mut p = vec![T::from_f64(0.0); ferx_model::types::EXT_PARAMS_LEN];
     for (i, &slot) in prog.indiv_to_params_slot().iter().enumerate() {
         p[slot] = vals[i];
     }
@@ -33462,7 +33462,7 @@ fn lean_rhs_dual2_vs_fd(compiled: bool) {
     let x0 = [4.0, 0.7, 0.0];
     let v = 40.0;
     let ext = |x: &[f64; 3]| -> Vec<f64> {
-        let mut p = vec![0.0; crate::types::MAX_PK_PARAMS + 2];
+        let mut p = vec![0.0; ferx_model::types::EXT_PARAMS_LEN];
         p[0] = x[0];
         p[1] = v;
         p[2] = x[1];
@@ -33610,7 +33610,7 @@ fn lean_rhs_binding_resizes_a_buffer_another_model_left_short() {
         sp.n_vars_total()
     );
 
-    let mut params = vec![0.0; crate::types::MAX_PK_PARAMS + 2];
+    let mut params = vec![0.0; ferx_model::types::EXT_PARAMS_LEN];
     params[..3].copy_from_slice(&[4.0, 40.0, 0.7]);
     let u = [100.0, 3.0];
 
@@ -33834,7 +33834,7 @@ fn lean_rhs_binding_is_bit_identical_to_the_full_binding_on_polluted_scratch() {
     // First dose at 0.25 and last at 0.4: TAFD and TAD are live and distinct.
     let (first, last) = (0.25, 0.4);
     let ext = |p: &[f64; 3]| -> Vec<f64> {
-        let mut v = vec![0.0; crate::types::MAX_PK_PARAMS + 2];
+        let mut v = vec![0.0; ferx_model::types::EXT_PARAMS_LEN];
         v[..3].copy_from_slice(p);
         v[crate::types::MAX_PK_PARAMS] = first;
         v[crate::types::MAX_PK_PARAMS + 1] = last;

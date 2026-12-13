@@ -74,6 +74,10 @@ impl EkfRhs for ProgramRhs<'_> {
             t,
             U::from_f64(0.0),
             anchors.0,
+            // No clock offset: the EKF ignores resets (`W_SDE_RESET`) but steps on the
+            // reader's shifted `obs_times`, so on data that restarts `TIME`, `TIME` here
+            // still reads the engine clock, unlike every other `[odes]` engine (#1978, #3610).
+            0.0,
             anchors.1,
             du,
             &mut vars,
@@ -988,12 +992,13 @@ pub mod tests {
 
     impl EkfRhs for FdRhs<'_> {
         fn eval<U: VmNum>(&self, u: &[U], p: &[U], t: U, anchors: Anchors<U>, du: &mut [U]) {
-            let mut ext = vec![f64::NAN; crate::types::MAX_PK_PARAMS + 2];
+            let mut ext = vec![f64::NAN; crate::types::EXT_PARAMS_LEN];
             for (e, x) in ext.iter_mut().zip(p).take(crate::types::MAX_PK_PARAMS) {
                 *e = x.plain();
             }
             ext[crate::types::MAX_PK_PARAMS] = anchors.0;
             ext[crate::types::MAX_PK_PARAMS + 1] = anchors.1.plain();
+            ext[crate::types::TIME_OFFSET_SLOT] = 0.0;
             let (n, t0) = (u.len(), t.plain());
             let u0: Vec<f64> = u.iter().map(|x| x.plain()).collect();
             let mut f0 = vec![0.0; n];

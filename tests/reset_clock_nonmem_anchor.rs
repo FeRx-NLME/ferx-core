@@ -34,10 +34,10 @@
 //! `$DES`'s `T` restarts at the reset row (a compartment integrating `T` holds `TIME²/2` in
 //! both periods); the binary log-odds and the TTE hazard in `$ERROR` read the written
 //! `TIME`; and the TTE cumulative hazard is the hazard integrated on the restarted clock.
-//! ferx on main scores each written dataset at NONMEM's *`shifted`* objective, so the engine
-//! clock is a defect, not a documented difference:
+//! ferx before #1978 scored each written dataset at NONMEM's *`shifted`* objective, so the engine
+//! clock was a defect, not a documented difference:
 //!
-//! | fixture | NONMEM written | ferx main | NONMEM shifted | ΔOFV (ferx − NONMEM) |
+//! | fixture | NONMEM written | ferx before #1978 | NONMEM shifted | ΔOFV (ferx − NONMEM) |
 //! |---|---|---|---|---|
 //! | `ode` (`[odes]` reads `TIME`) | −1442.1814208 | 6205.4986098 | 6205.4986098 | 7647.68 |
 //! | `cat` (`[binary_model]` reads `TIME`) | 779.5259695 | 914.1576717 | 914.1576675 | 134.63 |
@@ -48,9 +48,10 @@
 //! agree to 4.7e-8 (ode), 6.6e-5 (cat) and 4.5e-7 (tte). Since #2437's exact η-Hessian
 //! the cat control agrees to 7.4e-10 on Linux and macOS alike.
 //!
-//! The `*_reads_the_engine_clock` tests pin that measurement on main: they fail once the
-//! clock is fixed, and are then replaced by the `*_matches_nonmem_written` tests, `#[ignore]`d
-//! here, which are the fix's acceptance criterion.
+//! #1978 fixed the clock: ferx now reads the written `TIME` on all three surfaces, and the
+//! `*_matches_nonmem_written` tests assert NONMEM's written objective (measured |ΔOFV| on
+//! macOS arm64: ode 7.6e-11, cat 5.8e-10, tte 4.6e-7), each still ≥ `CLOCK_GAP_MIN` from the
+//! shifted arm. The `*_reads_the_engine_clock` tests that pinned the old clock are gone.
 //!
 //! Tier 2: `maxiter = 0`, one objective evaluation per cell, no convergence loop.
 
@@ -237,27 +238,14 @@ fn ode_control_matches_nonmem() {
     assert!(d <= OFV_TOL_ODE, "ode/control |dOFV| {d:.3e}");
 }
 
-/// #1978 as measured: on main, `[odes]` reads the engine clock, so ferx scores the written
-/// data at NONMEM's running-clock objective. Fails once the clock is fixed; replace it with
-/// [`ode_matches_nonmem_written`].
 #[test]
-fn ode_reads_the_engine_clock() {
-    let ferx = ferx_ofv("reset_clock_ode", "reset_clock_ode");
-    let d = report("ode/written-vs-shifted", ferx, nm_ofv("reset_clock_ode_shifted"));
-    assert!(d <= OFV_TOL_ODE, "ode: ferx is off NONMEM's shifted arm by {d:.3e}");
-    let gap = report("ode/written", ferx, nm_ofv("reset_clock_ode"));
-    assert!(gap >= CLOCK_GAP_MIN, "ode: clock gap {gap:.3e}");
-}
-
-#[test]
-#[ignore = "#1978: [odes] TIME reads the engine clock on reset data; the fix's acceptance test"]
 fn ode_matches_nonmem_written() {
-    let d = report(
-        "ode/written",
-        ferx_ofv("reset_clock_ode", "reset_clock_ode"),
-        nm_ofv("reset_clock_ode"),
-    );
+    let ferx = ferx_ofv("reset_clock_ode", "reset_clock_ode");
+    let d = report("ode/written", ferx, nm_ofv("reset_clock_ode"));
     assert!(d <= OFV_TOL_ODE, "ode |dOFV| {d:.3e}");
+    // Non-degenerate: the engine clock's objective (NONMEM's shifted arm) is far away.
+    let gap = report("ode/written-vs-shifted", ferx, nm_ofv("reset_clock_ode_shifted"));
+    assert!(gap >= CLOCK_GAP_MIN, "ode: clock gap {gap:.3e}");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -275,27 +263,15 @@ fn cat_control_matches_nonmem() {
     assert!(d <= OFV_TOL_CAT, "cat/control |dOFV| {d:.3e}");
 }
 
-/// #1978 as measured for a `[binary_model]` linear predictor. See [`ode_reads_the_engine_clock`].
 #[cfg(feature = "survival")]
 #[test]
-fn cat_reads_the_engine_clock() {
-    let ferx = ferx_ofv("reset_clock_cat", "reset_clock_cat");
-    let d = report("cat/written-vs-shifted", ferx, nm_ofv("reset_clock_cat_shifted"));
-    assert!(d <= OFV_TOL_CAT, "cat: ferx is off NONMEM's shifted arm by {d:.3e}");
-    let gap = report("cat/written", ferx, nm_ofv("reset_clock_cat"));
-    assert!(gap >= CLOCK_GAP_MIN, "cat: clock gap {gap:.3e}");
-}
-
-#[cfg(feature = "survival")]
-#[test]
-#[ignore = "#1978: a [binary_model] TIME reads the engine clock on reset data; the fix's acceptance test"]
 fn cat_matches_nonmem_written() {
-    let d = report(
-        "cat/written",
-        ferx_ofv("reset_clock_cat", "reset_clock_cat"),
-        nm_ofv("reset_clock_cat"),
-    );
+    let ferx = ferx_ofv("reset_clock_cat", "reset_clock_cat");
+    let d = report("cat/written", ferx, nm_ofv("reset_clock_cat"));
     assert!(d <= OFV_TOL_CAT, "cat |dOFV| {d:.3e}");
+    // Non-degenerate: the engine clock's objective (NONMEM's shifted arm) is far away.
+    let gap = report("cat/written-vs-shifted", ferx, nm_ofv("reset_clock_cat_shifted"));
+    assert!(gap >= CLOCK_GAP_MIN, "cat: clock gap {gap:.3e}");
 }
 
 #[cfg(feature = "survival")]
@@ -309,25 +285,60 @@ fn tte_control_matches_nonmem() {
     assert!(d <= OFV_TOL_TTE, "tte/control |dOFV| {d:.3e}");
 }
 
-/// #1978 as measured for an `[event_model] hazard`. See [`ode_reads_the_engine_clock`].
 #[cfg(feature = "survival")]
 #[test]
-fn tte_reads_the_engine_clock() {
+fn tte_matches_nonmem_written() {
     let ferx = ferx_ofv("reset_clock_tte_eval", "reset_clock_tte");
-    let d = report("tte/written-vs-shifted", ferx, nm_ofv("reset_clock_tte_shifted"));
-    assert!(d <= OFV_TOL_TTE, "tte: ferx is off NONMEM's shifted arm by {d:.3e}");
-    let gap = report("tte/written", ferx, nm_ofv("reset_clock_tte_eval"));
+    let d = report("tte/written", ferx, nm_ofv("reset_clock_tte_eval"));
+    assert!(d <= OFV_TOL_TTE, "tte |dOFV| {d:.3e}");
+    // Non-degenerate: the engine clock's objective (NONMEM's shifted arm) is far away.
+    let gap = report("tte/written-vs-shifted", ferx, nm_ofv("reset_clock_tte_shifted"));
     assert!(gap >= CLOCK_GAP_MIN, "tte: clock gap {gap:.3e}");
 }
 
+/// `predict_survival`'s f64 hazard readout reads the written `TIME` (#3609 re-check, note 1):
+/// the `tte_eval` model (hazard `∝ exp(GAM·TIME)`) on two identical periods, the second
+/// restarting `TIME` at an `EVID=4` row, gives period 2 the `H` and `h` of period 1. The
+/// fit's objective takes the dual path, so the anchors above cannot see this readout.
+/// Mutations: an offset of `0.0` in `apply_segment_boundary` moves `H`; one in
+/// `rhs_ext_params_at` moves `h`.
 #[cfg(feature = "survival")]
 #[test]
-#[ignore = "#1978: an [event_model] hazard's TIME reads the engine clock on reset data; the fix's acceptance test"]
-fn tte_matches_nonmem_written() {
-    let d = report(
-        "tte/written",
-        ferx_ofv("reset_clock_tte_eval", "reset_clock_tte"),
-        nm_ofv("reset_clock_tte_eval"),
-    );
-    assert!(d <= OFV_TOL_TTE, "tte |dOFV| {d:.3e}");
+fn predict_survival_reads_the_written_time_after_a_restart() {
+    let mut csv = String::from("ID,TIME,DV,AMT,EVID,CMT,MDV\n");
+    for evid in [1, 4] {
+        csv.push_str(&format!("1,0,.,100,{evid},1,1\n"));
+        for t in [1, 6, 12] {
+            csv.push_str(&format!("1,{t},5.0,.,0,1,0\n"));
+        }
+        csv.push_str("1,20,0,.,0,2,0\n");
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("d.csv");
+    std::fs::write(&data, csv).unwrap();
+    let run = prepare_run(&anchor("reset_clock_tte_eval.ferx"), Some(data.to_str().unwrap()))
+        .expect("the model and the two-period data load");
+    let s = &run.population.subjects[0];
+    assert_eq!(s.reset_times.len(), 1, "premise: one restarting reset");
+    let r = s.reset_times[0];
+    assert!(r > 20.0, "premise: period 2 runs on a shifted engine clock ({r})");
+    let p1 = [0.5, 3.0, 9.0, 15.0];
+    let grid: Vec<f64> = p1.iter().copied().chain(p1.iter().map(|t| r + t)).collect();
+    let rows =
+        ferx_core::predict_survival(&run.parsed.model, &run.population, &run.init_params, &grid)
+            .expect("predict_survival");
+    let at = |t: f64| rows.iter().find(|x| x.time == t).unwrap_or_else(|| panic!("row at {t}"));
+    let mut worst = 0.0f64;
+    for t in p1 {
+        let (a, b) = (at(t), at(r + t));
+        assert!(a.cum_hazard > 0.0 && a.hazard > 0.0, "at {t}");
+        for (x, y) in [(a.cum_hazard, b.cum_hazard), (a.hazard, b.hazard)] {
+            let err = ((y - x) / x).abs();
+            assert!(err.is_finite(), "both periods at {t}: {x} vs {y}");
+            worst = worst.max(err);
+        }
+    }
+    eprintln!("predict_survival period 2 vs 1: worst relative gap {worst:.3e}");
+    // Measured 9.5e-16 (macOS arm64); the mutations below move it to O(1).
+    assert!(worst <= 1e-13, "period 2 vs period 1: {worst:.3e}");
 }

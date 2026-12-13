@@ -5692,6 +5692,86 @@ fn closed_form_init_reseeded_at_a_reset_matches_reconverged_fd() {
     assert!(worst < 5e-9, "{worst:.2e}");
 }
 
+/// #1978: on data whose `EVID=4` row restarts `TIME`, `[odes]` reads the written clock
+/// (`t − offset`), in the value path and in the adjoint alike. Two
+/// identical periods, the second written from `TIME = 0` again and run on the engine clock at
+/// `40`. Premise: period 2 predicts what period 1 does, which it cannot unless the value path
+/// reads the written clock. The parity then catches an adjoint that reads the engine clock:
+/// pass `0.0` for the offset in either dual walk
+/// (`integrate_g`, `integrate_tvcov_g`) and that walk's cells redden. The lagged cells move
+/// every segment start after a dose with `θ`: the recorder must still serve them, so the
+/// per-segment clocks cannot read such a time's value (which fails the recording, #2786).
+#[test]
+fn odes_clocks_after_a_restarting_reset_match_reconverged_fd() {
+    let src = |clock: &str, slp: &str, lag: bool| {
+        let (lag_theta, lag_param) =
+            if lag { ("\n  theta TVLAG(0.5, 0.01, 5.0)", "\n  LAGTIME = TVLAG") } else { ("", "") };
+        format!(
+            "
+[parameters]
+  theta TVCL(2.0, 0.1, 100.0)
+  theta TVV(20.0, 1.0, 500.0)
+  theta TVSLP(0.05, -0.1, 1.0){lag_theta}
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.06
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV * exp(ETA_V)
+  SLP = {slp}{lag_param}
+[structural_model]
+  ode(states=[central])
+[odes]
+  d/dt(central) = -(CL/V) * (1.0 + SLP * {clock}) * central
+[scaling]
+  y = central / V
+[error_model]
+  DV ~ proportional(PROP_ERR)
+"
+        )
+    };
+    const P1: [f64; 5] = [1.0, 2.0, 4.0, 8.0, 12.0];
+    let times: Vec<f64> = P1.iter().copied().chain(P1.iter().map(|t| t + 40.0)).collect();
+    let eta = [0.1, -0.05];
+    // `SLP` constant: the static walk (`integrate_g`). `SLP` reading `TIME`: a per-event
+    // parameter, the event-driven walk (`integrate_tvcov_g`). Both read the written `TIME`, so
+    // both keep the two periods identical.
+    let walks = [("integrate_g", "TVSLP"), ("integrate_tvcov_g", "TVSLP * (1.0 + 0.01 * TIME)")];
+    for ((walk, slp), clock, lag) in
+        walks.into_iter().flat_map(|w| [false, true].map(|l| (w, "TIME", l)))
+    {
+        let model = with_tol(parse_model_string(&src(clock, slp, lag)).unwrap(), 1e-12, 1e-14);
+        let doses = vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(40.0, 100.0, 1, 0.0, false, 0.0),
+        ];
+        let mut s = subject(&model, doses, &times, &eta);
+        // The reset row and its dose were written at `TIME = 0`, and so was period 2's
+        // every observation at its period-1 time.
+        s.reset_times = vec![40.0];
+        s.reset_period_times = vec![(40.0, 0.0)];
+        s.obs_raw_times = P1.iter().chain(&P1).copied().collect();
+        let theta = &model.default_params.theta;
+        let p = crate::pk::compute_predictions_with_tv(&model, &s, theta, &eta);
+        for j in 0..P1.len() {
+            let (a, b) = (p[j], p[j + P1.len()]);
+            assert!(
+                a.is_finite() && (a - b).abs() <= 1e-12 * a.abs(),
+                "{clock} on {walk}, lag {lag}: period 2 {b} vs {a}"
+            );
+        }
+        // Observations drawn from the reset subject's own predictions.
+        s.observations =
+            p.iter().enumerate().map(|(j, v)| v * (1.0 + 0.15 * (1.3 * j as f64).sin())).collect();
+        let worst = fd_oracle(&model, &s, true);
+        eprintln!("{clock} on {walk}, lag {lag}: restarting-reset parity worst {worst:.2e}");
+        // Measured on macOS arm64: 6.4e-8 (`integrate_g`), 7.0e-8 (`integrate_tvcov_g`),
+        // lagged or not; the engine clock in either walk gives 4.3e2 to 5.4e2. The bound is
+        // 7× over the realised gap.
+        assert!(worst < 5e-7, "{clock} on {walk}, lag {lag}: {worst:.2e}");
+    }
+}
+
 /// #3203 review r1 #1, #3304: a covariate steps at the reset, 70 → 140, and the re-seed reads
 /// the reset row's snapshot in the value (`pk`) and the adjoint (`provider`) alike. Three cells:
 /// the #3203 fixture (`CL ~ WT`, the step on the reset row only, its one dose before the reset),
