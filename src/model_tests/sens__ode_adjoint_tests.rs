@@ -15173,7 +15173,11 @@ fn adjoint_matches_reconverged_fd_on_a_hill_power_at_a_zero_base() {
 /// Mutations: drop the `TAD` re-seed at a restart in `integrate_tvcov_g` (the lagged `TAD`
 /// cells); drop `integrate_g`'s period filter (`TAD` / `integrate_g` / unlagged / layout 1);
 /// read the subject's `TAFD` anchor in `boundary_velocity_since` (the lagged `TAFD` cells).
-/// Not reached by this bolus fixture: the SS lagged arrival and the zero-order window end.
+/// The last cell makes each period's first dose `SS=1` (`II=5`), so the segment-start SS
+/// fold in `integrate_tvcov_g` runs on both sides of the restart. Its mutations: fold an
+/// earlier period's SS pulse train past the restart (measured 3.3e-1 before the fix), or
+/// drop `anchor_is_seed = true` at the restart re-seed. Not reached: the zero-order window
+/// end.
 #[test]
 fn dose_clocks_after_a_restart_match_reconverged_fd() {
     let src = |clock: &str, slp: &str, lag: bool| {
@@ -15210,26 +15214,28 @@ fn dose_clocks_after_a_restart_match_reconverged_fd() {
         for clock in ["TAFD", "TAD"] {
             for lag in [false, true] {
                 for layout in [0, 1] {
-                    cases.push((slp, clock, lag, layout));
+                    cases.push((slp, clock, lag, layout, false));
                 }
             }
         }
     }
+    cases.push(("TVSLP", "TAD", true, 1, true));
     // Per PR: `TAFD` lagged layout 1 (3), `TAD` on `integrate_g` unlagged layout 1 (5), `TAD`
-    // lagged layout 1 (7): one cell per mutation above.
-    for (slp, clock, lag, layout) in oracle_cells(cases, &[3, 5, 7]) {
+    // lagged layout 1 (7), and the SS cell (16): one cell per mutation above.
+    for (slp, clock, lag, layout, ss) in oracle_cells(cases, &[3, 5, 7, 16]) {
         let walk = if lag || slp.contains("TIME") { "integrate_tvcov_g" } else { "integrate_g" };
-        let label = format!("{clock} on {walk}, lag {lag}, layout {layout}");
+        let label = format!("{clock} on {walk}, lag {lag}, layout {layout}, ss {ss}");
         let model = with_tol(parse_model_string(&src(clock, slp, lag)).unwrap(), 1e-12, 1e-14);
         assert!(
             recorder_in_scope(&model) && outer_model_in_scope(&model),
             "{label}: in the adjoint's scope"
         );
         let d2 = if layout == 0 { 40.0 } else { 43.0 };
+        let ii = if ss { 5.0 } else { 0.0 };
         let doses = vec![
-            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(0.0, 100.0, 1, 0.0, ss, ii),
             DoseEvent::new(6.0, 50.0, 1, 0.0, false, 0.0),
-            DoseEvent::new(d2, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(d2, 100.0, 1, 0.0, ss, ii),
             DoseEvent::new(d2 + 6.0, 50.0, 1, 0.0, false, 0.0),
         ];
         let times: Vec<f64> = P1.iter().copied().chain(P1.iter().map(|t| t + 40.0)).collect();

@@ -9285,8 +9285,8 @@ fn dose_clock_without_a_dose(model: &CompiledModel, population: &Population) -> 
         format!(
             "W_DOSE_CLOCK_NO_DOSE: the [odes] right-hand side reads {clocks}, which counts from \
              the doses of the current dose history; a reset that restarts TIME starts a new one. \
-             Where that history has no dose the clock has no value and reads NaN, so the \
-             predictions that depend on it there are NaN: {}.",
+             Where that history has no dose the clock has no value and reads NaN: arithmetic \
+             on it there is NaN, and a comparison with it picks one side: {}.",
             cases.join("; ")
         ),
     ))

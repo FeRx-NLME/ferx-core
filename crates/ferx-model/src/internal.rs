@@ -178,6 +178,7 @@ pub trait SubjectInternal: sealed::Sealed + Sized {
         &'a self, t: f64, lags: &'a [f64],
     ) -> (std::borrow::Cow<'a, [DoseEvent]>, std::borrow::Cow<'a, [f64]>);
     fn observes_a_dose_free_period(&self) -> bool;
+    fn period_first_dose(&self, t: f64) -> Option<usize>;
 }
 impl SubjectInternal for Subject {
     fn has_effective_resets(&self) -> bool {
@@ -241,6 +242,10 @@ impl SubjectInternal for Subject {
         &'a self, t: f64, lags: &'a [f64],
     ) -> (std::borrow::Cow<'a, [DoseEvent]>, std::borrow::Cow<'a, [f64]>) {
         Subject::period_doses(self, t, lags, 0.0)
+    }
+    fn period_first_dose(&self, t: f64) -> Option<usize> {
+        let period = self.period_bounds(t);
+        self.doses.iter().position(|d| Subject::in_period(period, d))
     }
     fn observes_a_dose_free_period(&self) -> bool {
         Subject::observes_a_dose_free_period(self)

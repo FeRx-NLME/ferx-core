@@ -3779,8 +3779,8 @@ impl DoseHistory {
         DoseHistory {
             restarted: true,
             since: Some(format!(
-                "since TIME restarted at the reset written at TIME={written} (t={restart}), \
-                 where TAFD and TAD restart with it"
+                "since TIME restarted at the reset written at TIME={written}, where TAFD and \
+                 TAD restart with it"
             )),
             owner: "restart period",
             until: "until the next reset that restarts TIME",

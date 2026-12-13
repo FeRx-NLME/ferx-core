@@ -304,6 +304,11 @@ fn washout_after_a_restart_reads_nan_and_warns() {
         assert!(p[1].is_nan() && p[2].is_nan(), "`{f}`: the washout reads NaN: {p:?}");
         assert!(p[0].is_finite() && (p[0] - p[3]).abs() <= 1e-12 * p[0], "`{f}`: {p:?}");
     }
+    // A comparison with the NaN clock picks a side, so the prediction stays finite: the
+    // warning says so instead of calling every dependent prediction NaN.
+    let compared = "if (TAD < 1000) 1.0 else 2.0";
+    let p = predict_raw(&infusion_model(compared), &washout).expect("a washout predicts");
+    assert!(p.iter().all(|v| v.is_finite()), "a compared clock picks a side: {p:?}");
     let clocks = sdtab_clocks(&load(&infusion_model("1.0"), &washout));
     assert!(clocks[1..3].iter().all(|c| c.0.is_nan() && c.1.is_nan()), "sdtab: {clocks:?}");
     assert_eq!(clocks[3], (2.0, 2.0), "the next period counts from its own dose");
@@ -331,6 +336,12 @@ fn washout_after_a_restart_reads_nan_and_warns() {
         assert!(w.contains(reads) && w.contains("after a reset that restarts TIME"), "{w}");
         assert!(w.contains(": 1 (1)") && !w.contains("no dose: "), "{w}");
         assert!(!w.to_lowercase().contains("objective"), "claims nothing about the OFV: {w}");
+        assert!(
+            w.contains("arithmetic on it there is NaN")
+                && w.contains("a comparison with it picks one side")
+                && !w.contains("predictions that depend on it"),
+            "{w}"
+        );
         let w = warning(f, &dose_free).unwrap_or_else(|| panic!("`{f}`: a dose-free subject"));
         assert!(w.contains(reads) && w.contains("subject(s) with no dose: 1 (1)"), "{w}");
         assert!(!w.contains("restarts TIME (an EVID"), "{w}");
@@ -446,4 +457,52 @@ fn predict_raw(model_src: &str, data_src: &str) -> Result<Vec<f64>, String> {
     predict(&run.parsed.model, &run.population, &run.init_params)
         .map(|v| v.iter().map(|r| r.pred).collect())
         .map_err(|e| e.to_string())
+}
+
+/// #3612 review: the scoring horizon (`scored_population`) keeps the first dose of the
+/// restart period that holds the last scored record, which the clocks read before it
+/// arrives, and drops a restart past the horizon with its reset row. Subject 1 restarts
+/// `TIME` with samples at 2 and 4 and its dose at 6; subject 2 restarts after its last
+/// sample. Mutations: drop the period's first dose from the kept prefix (`fit` diverges);
+/// keep the cut restart (a debug build panics in `period_bounds`).
+#[test]
+fn the_scoring_horizon_keeps_a_restart_periods_first_dose() {
+    let mut data = String::from(HDR);
+    for id in 1..=4 {
+        data.push_str(&format!(
+            "{id},0,.,100,1,1,1\n{id},1,4.1,.,0,1,0\n{id},4,3.0,.,0,1,0\n{id},8,2.2,.,0,1,0\n"
+        ));
+        match id {
+            1 => {
+                data.push_str("1,0,.,.,3,1,1\n1,2,3.0,.,0,1,0\n1,4,3.5,.,0,1,0\n1,6,.,100,1,1,1\n")
+            }
+            2 => data.push_str("2,0,.,100,4,1,1\n"),
+            _ => {}
+        }
+    }
+    for clock in ["TAFD", "TAD"] {
+        let src = infusion_model(&format!("1.0 + 0.02 * {clock}"))
+            .replace("[fit_options]", "[fit_options]\n  maxiter = 0");
+        let dir = tempfile::tempdir().unwrap();
+        let (m, d) = (dir.path().join("m.ferx"), dir.path().join("d.csv"));
+        write!(std::fs::File::create(&m).unwrap(), "{src}").unwrap();
+        write!(std::fs::File::create(&d).unwrap(), "{data}").unwrap();
+        let run = prepare_run(m.to_str().unwrap(), Some(d.to_str().unwrap())).unwrap();
+        let s2 = &run.population.subjects[1];
+        assert_eq!(s2.restart_times.len(), 1, "premise: subject 2 restarts past its samples");
+        let r = ferx_core::fit(
+            &run.parsed.model,
+            &run.population,
+            &run.init_params,
+            &run.parsed.fit_options,
+        )
+        .unwrap_or_else(|e| panic!("{clock}: {e}"));
+        let ipred = &r.subjects[0].ipred;
+        assert!(
+            r.ofv.is_finite() && r.ofv.abs() < 1e6 && ipred.iter().all(|v| v.is_finite()),
+            "{clock}: ofv {} ipred {ipred:?}",
+            r.ofv
+        );
+        assert!(!r.warnings.iter().any(|w| w.to_string().contains("W_NONFINITE")), "{clock}");
+    }
 }

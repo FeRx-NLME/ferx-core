@@ -3569,8 +3569,11 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             // an RHS reading `TAD` consumes the anchor; other doses keep their arrival, taken at
             // the dose events.
             if ss_tad_doses {
+                // Only the restart period's doses, as `period_doses` gives the value walks:
+                // an earlier period's pulse train does not run on past a restart (#3612).
+                let period = subject.period_bounds(cur_t);
                 for (k, d) in subject.doses.iter().enumerate() {
-                    if !(d.ss && d.ii > 0.0) {
+                    if !(d.ss && d.ii > 0.0 && Subject::in_period(period, d)) {
                         continue;
                     }
                     if let Some(r) = crate::dosing::tad_referent_g(d, lag_dual(k), cur_t) {
