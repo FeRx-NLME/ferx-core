@@ -2055,7 +2055,7 @@ impl Subject {
     /// The sdtab `TAFD` at engine time `t`: time after the first dose of the occasion
     /// holding `t` ([`Self::occasion_first_dose_time`]), `NaN` when that occasion has no
     /// dose. Negative before the occasion's first dose. The one source of the column for
-    /// Gaussian and discrete rows (#3586).
+    /// Gaussian and discrete rows, and of ferx-core's `tafd_tad_for_subject` (#3586).
     pub(crate) fn sdtab_tafd_at(&self, t: f64) -> f64 {
         let first_dose = self.occasion_first_dose_time(t);
         if first_dose.is_finite() {

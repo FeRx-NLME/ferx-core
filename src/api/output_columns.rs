@@ -61,8 +61,8 @@ pub fn tafd_tad_for_subject(
     subject: &Subject, obs_idx: usize, dose_lagtimes: &[f64],
 ) -> (f64, f64) {
     let obs_time = subject.obs_times[obs_idx];
-    let first_dose_time = subject.occasion_first_dose_time(obs_time);
-    let tafd = if first_dose_time.is_finite() { obs_time - first_dose_time } else { f64::NAN };
+    // The sdtab's own TAFD, shared with the endpoint rows (#3586).
+    let tafd = subject.sdtab_tafd_at(obs_time);
     let tad = tad_at_time(subject, obs_time, dose_lagtimes);
     (tafd, tad)
 }
