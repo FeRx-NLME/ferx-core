@@ -32910,7 +32910,7 @@ pub fn build_rhs_hoist(
 /// as `t − offset`. A slice too short to carry it reads `0.0`, the engine clock (the RHS
 /// closure asserts the length in debug builds).
 #[inline]
-fn time_offset(params: &[f64]) -> f64 {
+pub(crate) fn time_offset(params: &[f64]) -> f64 {
     params.get(crate::types::TIME_OFFSET_SLOT).copied().unwrap_or(0.0)
 }
 

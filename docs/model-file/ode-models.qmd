@@ -754,9 +754,13 @@ model reads still follow the data as written
 
 - `TIME` / `T` inside `[odes]` restart at the reset row, as NONMEM's `$DES` `T` does;
 - `TIME` in a `[binary_model]` or `[count_model]` predictor and in an
-  `[event_model] hazard =` is the record's written `TIME`, as in NONMEM's `$ERROR`;
-- `TAFD` inside `[odes]` counts from the first dose of the reset occasion, the same origin
-  as the sdtab `TAFD` column. `TAD` is unchanged.
+  `[event_model] hazard =` is the record's written `TIME`, as in NONMEM's `$ERROR`.
+
+At **every** `EVID=3`/`4` row, whether or not it restarts `TIME`, `TAFD` inside `[odes]`
+counts from the first dose of the new occasion, the same origin as the sdtab `TAFD` column.
+An occasion with no dose at or after its reset (a trailing washout) keeps counting from the
+subject's first dose, as `TAFD` did before. `TAD` is unchanged: it counts from the most
+recent dose, across resets.
 
 The NONMEM 7.5.1 anchors are `nonmem_anchor/reset_clock_*` and
 `tests/reset_clock_nonmem_anchor.rs`.

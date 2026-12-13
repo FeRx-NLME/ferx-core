@@ -1695,18 +1695,24 @@ impl Subject {
     /// (NaN). Both comparisons are exact: a reset tied with the record before it runs
     /// 1e-10 h after that record (#3470), so any slack moves the record across it.
     pub fn occasion_first_dose_time(&self, obs_time: f64) -> f64 {
-        let seg_start = self
-            .reset_times
+        self.first_dose_time_from(self.occasion_start(obs_time))
+    }
+
+    /// The latest reset at or before `t` (`NEG_INFINITY` before the first): where the
+    /// occasion holding `t` starts. The one search behind [`Self::occasion_first_dose_time`]
+    /// and [`Self::segment_tafd_anchor`]; generic for the reason
+    /// [`Self::segment_time_offset`] is.
+    fn occasion_start<T: crate::sens::num::PkNum>(&self, t: T) -> f64 {
+        use crate::sens::num::BranchCmp::Le;
+        self.reset_times
             .iter()
             .copied()
-            .filter(|&r| r <= obs_time)
-            .fold(f64::NEG_INFINITY, f64::max);
-        self.first_dose_time_from(seg_start)
+            .filter(|&r| T::from_f64(r).br_cmp(Le, t))
+            .fold(f64::NEG_INFINITY, f64::max)
     }
 
     /// The earliest dose at or after `seg_start` (`INFINITY` when none): the occasion's
-    /// first dose, shared by [`Self::occasion_first_dose_time`] and
-    /// [`Self::segment_tafd_anchor`].
+    /// first dose, or with `NEG_INFINITY` the subject's.
     fn first_dose_time_from(&self, seg_start: f64) -> f64 {
         self.doses.iter().map(|d| d.time).filter(|&t| t >= seg_start).fold(f64::INFINITY, f64::min)
     }
@@ -1964,18 +1970,18 @@ impl Subject {
     /// `t_start`: the first dose of the reset occasion holding it, the
     /// [`Self::occasion_first_dose_time`] the sdtab `TAFD` column counts from, so `TAFD`
     /// restarts at every reset as that column does (#1978). Constant over an occasion, so a
-    /// segment or an event inside it reads the same anchor on either side. `NaN` when the
-    /// occasion has no dose. With no reset, the subject's earliest dose. Generic for the
-    /// reason [`Self::segment_time_offset`] is.
+    /// segment or an event inside it reads the same anchor on either side. With no reset,
+    /// the subject's earliest dose. An occasion with no dose at or after its reset (a
+    /// trailing `EVID=3` washout) has no first dose; it keeps the subject's earliest dose,
+    /// the anchor before #1978, rather than a `NaN` that a model's arithmetic would carry
+    /// into every prediction and an `if` would silently branch on (#3609 review, finding 1).
+    /// `NaN` only for a subject with no dose. Generic for the reason
+    /// [`Self::segment_time_offset`] is.
     pub(crate) fn segment_tafd_anchor<T: crate::sens::num::PkNum>(&self, t_start: T) -> f64 {
-        use crate::sens::num::BranchCmp::Le;
-        let seg_start = self
-            .reset_times
-            .iter()
-            .copied()
-            .filter(|&r| T::from_f64(r).br_cmp(Le, t_start))
-            .fold(f64::NEG_INFINITY, f64::max);
-        let first = self.first_dose_time_from(seg_start);
+        let first = match self.first_dose_time_from(self.occasion_start(t_start)) {
+            f if f.is_finite() => f,
+            _ => self.first_dose_time_from(f64::NEG_INFINITY),
+        };
         if first.is_finite() {
             first
         } else {
