@@ -1944,6 +1944,21 @@ impl Subject {
         t_start - self.param_time_at(t_start)
     }
 
+    /// The `TAFD` anchor the `[odes]` RHS reads over the segment that starts at engine time
+    /// `t_start`: the first dose of the reset occasion holding it
+    /// ([`Self::occasion_first_dose_time`], the sdtab `TAFD` column's origin), so `TAFD`
+    /// restarts at every reset as that column does (#1978). Constant over an occasion, so a
+    /// segment or an event inside it reads the same anchor on either side. `NaN` when the
+    /// occasion has no dose. With no reset, the subject's earliest dose.
+    pub(crate) fn segment_tafd_anchor(&self, t_start: f64) -> f64 {
+        let first = self.occasion_first_dose_time(t_start);
+        if first.is_finite() {
+            first
+        } else {
+            f64::NAN
+        }
+    }
+
     /// The `TIME` `[individual_parameters]` reads at dose `k`: its own row's
     /// ([`Self::param_time_at`]), or for an `ADDL`-implied dose the governing record's
     /// (#1909, [`ImpliedDose`]). The parent's, for an implied dose's lag, is this at

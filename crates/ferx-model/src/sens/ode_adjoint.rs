@@ -3275,7 +3275,7 @@ pub fn cumhaz_hazard_from_states<T: VmNum>(
             st,
             solved.params_at(t),
             T::from_f64(t),
-            solved.first_dose_time,
+            subject.segment_tafd_anchor(t),
             subject.segment_time_offset(t),
             tad_anchor_g(&subject.doses, &solved.dose_lags, t),
             &mut du,
@@ -3341,7 +3341,6 @@ pub struct DualStates<T> {
     params: Vec<T>,
     /// The per-record dispositions (#1920), when the subject's records differ.
     records: Option<crate::dosing::GoverningRecords<Vec<T>>>,
-    pub(crate) first_dose_time: f64,
     pub(crate) dose_lags: Vec<T>,
 }
 
@@ -3395,7 +3394,6 @@ pub fn ode_states_at_g<T: VmNum>(
     };
     let init =
         super::init_seed::<T>(ode, &params).unwrap_or_else(|| vec![T::from_f64(0.0); ode.n_states]);
-    let first_dose_time = subject.doses.iter().map(|d| d.time).fold(f64::INFINITY, f64::min);
     let per_record = crate::pk::subject_needs_per_event_pk(model, subject);
     let mut records = None;
     let (states, dose_lags) = if static_hazard_walk(model, subject) {
@@ -3420,7 +3418,6 @@ pub fn ode_states_at_g<T: VmNum>(
             &params,
             &dose_f_bio,
             &init,
-            first_dose_time,
             &ode.effective_solver_opts(),
         )?;
         (states, Vec::new())
@@ -3470,7 +3467,6 @@ pub fn ode_states_at_g<T: VmNum>(
                 pk_at_reset,
                 &f_bio,
                 init,
-                first_dose_time,
                 &lag_slot,
                 &modeled_slot,
                 &ode.effective_solver_opts(),
@@ -3515,7 +3511,7 @@ pub fn ode_states_at_g<T: VmNum>(
     // at or before each segment, so a hazard reading it before the first dose integrates a
     // `NaN` the value path (anchored at the first arrival) does not.
     (states.len() == times.len() && states.iter().flatten().all(|v| v.br_abs_lt(f64::INFINITY)))
-        .then_some(DualStates { states, params, records, first_dose_time, dose_lags })
+        .then_some(DualStates { states, params, records, dose_lags })
 }
 
 /// The fixed-η data objective `½·data_l` — `−log p(y | f(θ, η))` up to its constant, the

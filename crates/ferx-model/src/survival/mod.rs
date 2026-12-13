@@ -1088,13 +1088,11 @@ pub fn ode_cumhaz_hazard(
     let mut du = vec![0.0; ode.n_states];
     let dose_lagtimes =
         crate::ode::predictions::dose_lagtimes_reading(subject, ode, pk.dose_reads());
-    let first_dose_time = crate::ode::predictions::earliest_dose_time(&subject.doses);
     for (i, &t) in times.iter().enumerate() {
         cum[i] = states[i][chz_state];
         let rhs_params = crate::ode::predictions::rhs_ext_params_at(
             subject,
             &dose_lagtimes,
-            first_dose_time,
             pk.disposition().at(t),
             t,
         );

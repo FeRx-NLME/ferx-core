@@ -1576,3 +1576,90 @@ fn every_dual_takes_the_zero_base_power_slope() {
         assert!(ty.c[2..].iter().all(|&c| c == 0.0), "Taylor, n = {n}: {:?}", ty.c);
     }
 }
+
+// ---- The written clock on reset data (#1978) ---------------------------------------------
+
+/// Every `f64` and dual entry point of the `[odes]` RHS reads `TIME`/`T` as `t − offset`, the
+/// offset at `params[TIME_OFFSET_SLOT]` (the dual's as an argument), and `TAFD`/`TAD` from
+/// their anchors: at `t = 10` with offset and anchors `7.5` they write exactly what they
+/// write at `t = 2.5` with `0`, bit for bit (`10 − 7.5 = 2.5` is exact). The compiled program
+/// (closure, `DirectRhsF64::eval`, `BoundMain`, the dual `eval_rhs_at_offset`) and the
+/// interpreted one (`tanh` keeps it off the compiler; it reads `TIME` through the
+/// thread-local guard and `T` through its slot). Mutations, each reddens its entry point:
+/// the bare `t` in `RhsBindingPlan::f64_seeds`, in `BoundMain::call`, in the interpreter's
+/// `time`, in its `ModelTimeGuard`, or in `eval_rhs_at_offset`.
+#[test]
+fn every_rhs_entry_point_reads_the_written_clock() {
+    use crate::types::{EXT_PARAMS_LEN, MAX_PK_PARAMS, TIME_OFFSET_SLOT};
+    let compiled = "  d/dt(x1) = -A * (1 + 0.05 * T) * x1
+  d/dt(x2) = A * x1 - B * (1 + 0.01 * TIME) * x2
+  d/dt(x3) = C * (TAFD + 0.5 * TAD)";
+    // A block `if` condition is the one place a bare `TIME` stays `Op::PushTime`'s
+    // expression, read through the guard: written `2.5` is below `5`, engine `10` above.
+    let interpreted = "  d/dt(x1) = -A * (1 + 0.05 * T) * x1
+  d/dt(x2) = A * x1 - B * (1 + tanh(0.1 * TIME)) * x2
+  if (TIME > 5.0) {
+    d/dt(x3) = 0.0
+  } else {
+    d/dt(x3) = C * (TAFD + 0.5 * TAD)
+  }";
+    let ext = |clock: f64| {
+        let mut p = vec![0.9; EXT_PARAMS_LEN];
+        p[MAX_PK_PARAMS] = clock;
+        p[MAX_PK_PARAMS + 1] = clock;
+        p[TIME_OFFSET_SLOT] = clock;
+        p
+    };
+    let (shifted, plain) = (ext(7.5), ext(0.0));
+    let u = [1.3, 0.7, 0.2];
+    for (odes, native) in [(compiled, true), (interpreted, false)] {
+        let text = format!(
+            "[parameters]
+  theta TVA(1.0, 0.01, 10.0)
+  theta TVB(2.0, 0.01, 10.0)
+  theta TVC(0.5, 0.01, 10.0)
+  omega ETA_A ~ 0.1
+  sigma S ~ 0.1 (sd)
+[individual_parameters]
+  A = TVA * exp(ETA_A)
+  B = TVB
+  C = TVC
+[structural_model]
+  ode(obs_cmt=x2, states=[x1, x2, x3])
+[odes]
+{odes}
+[error_model]
+  DV ~ proportional(S)
+"
+        );
+        let model = parse_model_string(&text).unwrap();
+        let spec = model.ode_spec.as_ref().unwrap();
+        let prog = spec.rhs_program.as_ref().unwrap();
+        assert_eq!(prog.reg.is_some(), native, "{odes}");
+        let closure = |p: &[f64], t: f64| {
+            let mut du = vec![9.0; 3];
+            (spec.rhs)(&u, p, t, &mut du);
+            du
+        };
+        let want = closure(&plain, 2.5);
+        assert!(want.iter().all(|v| v.is_finite()), "{want:?}");
+        assert!(bits_eq(&closure(&shifted, 10.0), &want), "closure, {odes}");
+        // Non-degenerate: the engine clock writes something else.
+        assert!(!bits_eq(&closure(&plain, 10.0), &want), "the clock must matter, {odes}");
+        if native {
+            let direct = prog.direct_f64(spec.rhs.as_ref()).expect("native");
+            let mut du = vec![9.0; 3];
+            assert!(direct.eval(&u, &shifted, 10.0, &mut du));
+            assert!(bits_eq(&du, &want), "DirectRhsF64::eval");
+            let bound = direct.bind(&shifted, 3).expect("binds");
+            let mut du = vec![9.0; 3];
+            bound.call(&u, &shifted, 10.0, &mut du);
+            assert!(bits_eq(&du, &want), "BoundMain::call");
+        }
+        let (mut vars, mut stack, mut du) = (Vec::new(), Vec::new(), vec![9.0; 3]);
+        crate::sens::ode_provider::eval_rhs_at_offset::<f64>(
+            prog, &u, &shifted, 10.0, 0.0, 7.5, 7.5, 7.5, &mut du, &mut vars, &mut stack,
+        );
+        assert!(bits_eq(&du, &want), "eval_rhs_at_offset, {odes}");
+    }
+}

@@ -1055,15 +1055,16 @@ fn the_share_site_names_the_binary_predictor() {
     assert!(!err.contains("the `y` readout"), "{err}");
 }
 
-/// Two records at one written time in two reset periods are not replicates: the reset
-/// shifts the engine clock the predictor's `TIME` reads, so an η on `TIME` moves them
-/// differently and the block keyed on the written time cannot carry it. Auto resolves as
-/// for a block with no η (PR #2590 review, finding 4).
+/// Two records at one written time in two reset periods are replicates: the predictor's
+/// `TIME` reads the written clock (#1978), so an η on `TIME` moves them alike and the
+/// block keyed on the written time carries it. Auto resolves as for an absorbed η, as
+/// `auto_sees_the_eta_the_binary_predictor_reads_with_the_block` does (PR #2590 review,
+/// finding 4, reversed by #1978).
 ///
-/// Mutation: compare only the written time in `records_replicate` and the η reads as
-/// absorbed.
+/// Mutation: put the engine `time` back in `records_replicate`'s key and auto resolves to
+/// the global sum-to-zero.
 #[test]
-fn records_in_two_reset_periods_are_not_replicates() {
+fn records_in_two_reset_periods_are_replicates() {
     let mut data = String::from(HEADER);
     for s in 1..=3u32 {
         for period in 0..2u32 {
@@ -1083,7 +1084,7 @@ fn records_in_two_reset_periods_are_not_replicates() {
         .replace("TVL + PLACEBO + ETA_S", "TVL + PLACEBO + ETA_S * TIME");
     let (parsed, _) = bound(&text, &data).unwrap_or_else(|e| panic!("{e}"));
     let decl = &parsed.model.theta_blocks().level_blocks()[0];
-    assert_eq!(decl.contrast(), LevelContrast::SumToZero);
+    assert_eq!(decl.contrast(), LevelContrast::SumToZeroWithin);
 }
 
 /// The pre-fit index range check reads each binary record's own snapshot, where the

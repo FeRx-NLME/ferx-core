@@ -826,9 +826,6 @@ pub fn integrate_seeded_readout<T: crate::sens::num::vm::VmNum>(
     let dose_f_bio: Vec<T> =
         subject.doses.iter().map(|d| params_dual[f_bio_slot(ode, d.cmt_raw())]).collect();
 
-    // Dose-time anchors for TAFD/TAD (constants w.r.t. the parameters).
-    let first_dose_time = subject.doses.iter().map(|d| d.time).fold(f64::INFINITY, f64::min);
-
     // Built-in absorption input-rate forcings (#430), parallel to `ode.input_rate`,
     // built over the dual type `T` (so they thread through `Dual2` and the recording types
     // alike). The model scope (`ode_walk_model_scope`) admits only kinds lifted to
@@ -851,7 +848,6 @@ pub fn integrate_seeded_readout<T: crate::sens::num::vm::VmNum>(
         params_dual,
         &dose_f_bio,
         init_state,
-        first_dose_time,
         &opts,
     )?;
 
@@ -927,7 +923,6 @@ pub fn integrate_tvcov_readout<T: crate::sens::num::vm::VmNum>(
         .zip(pk_at_dose.iter())
         .map(|(d, p)| p[f_bio_slot(ode, d.cmt_raw())])
         .collect();
-    let first_dose_time = subject.doses.iter().map(|d| d.time).fold(f64::INFINITY, f64::min);
     // Initial compartment state from `init(...)`, seeded on the walk's own dual basis at
     // the subject's first-record covariate snapshot (matching production `init_pk`); all
     // zeros when no `init(...)` is declared (#486). An EVID 3/4 reset re-seeds from its
@@ -977,7 +972,6 @@ pub fn integrate_tvcov_readout<T: crate::sens::num::vm::VmNum>(
         pk_at_reset,
         &f_bio_at_dose,
         &init_state,
-        first_dose_time,
         &dose_lag_slot,
         &dose_modeled_slot,
         &opts,
@@ -2623,7 +2617,6 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
     pk_at_reset: &[Vec<T>],
     f_bio_at_dose: &[T],
     init_state: &[T],
-    first_dose_time: f64,
     dose_lag_slot: &[usize],
     dose_modeled_slot: &[Option<(crate::types::RateMode, usize)>],
     opts: &crate::ode::solver::OdeSolverOptions,
@@ -3267,7 +3260,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             side_params,
             t_ev,
             s,
-            first_dose_time,
+            subject.segment_tafd_anchor(t_ev.span_value()),
             subject.segment_time_offset(t_ev.span_value()),
             last_dose,
             &mut v,
@@ -3665,8 +3658,9 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             // the state flows back by `−δ` at the end (below), where the field is smooth.
             let sj = onset_shift.take();
             let seg_since = sj.map_or(cur_t, |j| cur_t + j);
-            // The reset period's clock offset (#1978): a segment never spans a reset row.
+            // The reset occasion's clocks (#1978): a segment never spans a reset row.
             let time_offset = subject.segment_time_offset(cur_t.span_value());
+            let first_dose_time = subject.segment_tafd_anchor(cur_t.span_value());
             let cum = crate::ode::predictions::CumulativeInputs::for_segment(
                 ode,
                 &dose_forcings,
@@ -4257,7 +4251,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                                         ps,
                                         t,
                                         s,
-                                        first_dose_time,
+                                        subject.segment_tafd_anchor(t_event.span_value()),
                                         subject.segment_time_offset(t_event.span_value()),
                                         t_event,
                                         du,
@@ -5105,7 +5099,6 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
     params_dual: &[T],
     dose_f_bio: &[T],
     init_state: &[T],
-    first_dose_time: f64,
     opts: &crate::ode::solver::OdeSolverOptions,
 ) -> Option<Vec<Vec<T>>> {
     let n_obs = obs_times.len();
@@ -5538,7 +5531,7 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
                         params_dual,
                         t_start,
                         s,
-                        first_dose_time,
+                        subject.segment_tafd_anchor(t_start.span_value()),
                         subject.segment_time_offset(t_start.span_value()),
                         T::from_f64(last_dose_eff),
                         out,
@@ -5703,8 +5696,9 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
             gate,
             t_start,
         );
-        // The reset period's clock offset (#1978): a segment never spans a reset row.
+        // The reset occasion's clocks (#1978): a segment never spans a reset row.
         let time_offset = subject.segment_time_offset(t_start.span_value());
+        let first_dose_time = subject.segment_tafd_anchor(t_start.span_value());
         let rhs = |us: &[T], ps: &[T], t: T, du: &mut [T]| {
             let shifted: Vec<T>;
             let us: &[T] = if cum.is_empty() {

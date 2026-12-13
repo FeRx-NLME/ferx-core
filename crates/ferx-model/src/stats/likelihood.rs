@@ -270,17 +270,10 @@ pub fn try_joint_pktte_shared_solve(
     let (mut preds, chz_states) =
         crate::ode::ode_predictions_and_chz(ode, &pk.values, theta, eta, subject, &times);
     let dose_lagtimes = crate::ode::predictions::dose_lagtimes_for(subject, ode, &pk.values);
-    let first_dose_time = crate::ode::predictions::earliest_dose_time(&subject.doses);
     let rhs_params = times
         .iter()
         .map(|&t| {
-            crate::ode::predictions::rhs_ext_params_at(
-                subject,
-                &dose_lagtimes,
-                first_dose_time,
-                &pk.values,
-                t,
-            )
+            crate::ode::predictions::rhs_ext_params_at(subject, &dose_lagtimes, &pk.values, t)
         })
         .collect();
     // Apply exactly the post-processing the standalone no-TV ODE prediction path does

@@ -785,3 +785,42 @@ fn counts_past_u32_max_are_out_of_domain_not_narrowed() {
         assert_eq!(rate.prob(big), None, "a count past u32::MAX is out of range");
     }
 }
+
+/// #1978: a count predictor's `TIME` is the written time (`raw_time`), as NONMEM's `$ERROR`
+/// reads it on reset data that restarts `TIME`, on all three count paths: the value path
+/// (`for_each_count_param`), the compiled plan's (`count_data_term_g`) and the diagnostics'
+/// `PRED`. One record written at `TIME = 1` and run at engine `4`; `λ = 2·exp(0.5·TIME)` is
+/// `2e^0.5` there and `2e^2` on the engine clock. Mutation: read `time` in any one path and
+/// its assertion fails (the λ apart, `2e^2 − 2e^0.5`, is 11.5).
+#[test]
+fn count_predictor_reads_the_written_time() {
+    let model = crate::parser::model_parser::parse_model_string(
+        r"
+[parameters]
+  theta BASE(2.0, 0.01, 100.0)
+  theta K(0.5, -10.0, 10.0)
+  omega ETA_C ~ 0.2
+[count_model]
+  cmt    = 1
+  type   = poisson
+  lambda = BASE * exp(K * TIME + ETA_C)
+",
+    )
+    .unwrap();
+    let mut s = Subject { id: "1".into(), ..Default::default() };
+    s.obs_records = vec![ObsRecord::Count { time: 4.0, raw_time: 1.0, count: 3, cmt: 1 }];
+    let theta = &model.default_params.theta;
+    let lambda = 2.0 * 0.5f64.exp();
+    // Poisson −log pmf at k = 3: λ − 3·ln λ + ln 3!.
+    let want = lambda - 3.0 * lambda.ln() + 6.0f64.ln();
+    let value = ferx_model::categorical::discrete_subject_nll(&model, &s, theta, &[0.0]);
+    assert!((value - want).abs() < 1e-12, "value path {value} vs {want}");
+    let (planned, _) =
+        ferx_model::categorical::discrete_subject_eta_grad(&model, &s, theta, &[0.0])
+            .expect("the count term records");
+    assert!((planned - want).abs() < 1e-12, "plan {planned} vs {want}");
+    let rows = count_diagnostics(&model, &s, theta, &[0.0]);
+    assert_eq!(rows.len(), 1);
+    assert!((rows[0].pred - lambda).abs() < 1e-12, "PRED {} vs {lambda}", rows[0].pred);
+    assert!((rows[0].ipred - lambda).abs() < 1e-12, "IPRED {} vs {lambda}", rows[0].ipred);
+}
