@@ -113,14 +113,10 @@ fn preds_on(engine: Engine, factor: &str, p1_start: f64, p2_start: f64) -> Vec<f
     pred
 }
 
-fn preds(factor: &str, p1_start: f64, p2_start: f64) -> Vec<f64> {
-    preds_on(Engine::Predict, factor, p1_start, p2_start)
-}
-
 /// The worst relative gap between period 2 and period 1.
 fn period_gap(pred: &[f64]) -> f64 {
     let (p1, p2) = pred.split_at(OBS.len());
-    p1.iter().zip(p2).map(|(a, b)| ((a - b) / a).abs()).fold(0.0, f64::max) // nan-ok: finite, asserted in `preds`
+    p1.iter().zip(p2).map(|(a, b)| ((a - b) / a).abs()).fold(0.0, f64::max) // nan-ok: finite, asserted in `preds_on`
 }
 
 /// The two cells: periods written from `0`, and from `0.1`, which makes the engine offset of
