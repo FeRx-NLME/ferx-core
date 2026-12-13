@@ -173,6 +173,7 @@ pub trait SubjectInternal: sealed::Sealed + Sized {
     fn same_instant(&self, j: usize, k: usize) -> bool;
     fn time_after_dose_at(&self, obs_t: f64) -> f64;
     fn time_after_dose_at_or_before(&self, j: usize) -> f64;
+    fn sdtab_tafd_at(&self, t: f64) -> f64;
 }
 impl SubjectInternal for Subject {
     fn has_effective_resets(&self) -> bool {
@@ -228,6 +229,9 @@ impl SubjectInternal for Subject {
     }
     fn time_after_dose_at_or_before(&self, j: usize) -> f64 {
         Subject::time_after_dose_at_or_before(self, j)
+    }
+    fn sdtab_tafd_at(&self, t: f64) -> f64 {
+        Subject::sdtab_tafd_at(self, t)
     }
 }
 impl sealed::Sealed for Subject {}
