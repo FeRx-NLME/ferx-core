@@ -65,8 +65,8 @@ fn tte_record_between_a_co_timed_reset_and_a_dose_reads_the_reset() {
     let mut worst = 0.0_f64;
     for (case, control) in [(0, 1), (2, 0), (3, 4)] {
         let (got, want) = (ferx[case] - ferx[control], nm[case] - nm[control]);
-        assert!(got.is_finite(), "ID {}: ferx Δ {got}", case + 1);
         let err = (got - want).abs();
+        assert!(err.is_finite(), "ID {}: ferx Δ {got}, NONMEM Δ {want}", case + 1);
         worst = worst.max(err);
         println!(
             "ID {} − ID {}: ferx {got:.10}, NONMEM {want:.10}, |error| {err:.3e}",
