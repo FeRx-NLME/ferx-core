@@ -917,7 +917,8 @@ fn refuses_an_empty_grid_in_every_entry_point() {
 
 /// #2957. The last `Auto` point is `H` itself. `H * 100 / 100` rounds 1 ULP below this
 /// `H`, so computing the last point as `H * n / n` put it beside an observed step at
-/// `H` as a second point (102 points, gap 8.9e-16). Dropping the `k == n` arm reddens it.
+/// `H` as a second point (102 points, gap 8.9e-16); for another `H` it rounds above, past
+/// the horizon. Dropping the `k == n` arm, or the endpoint itself, reddens it.
 #[test]
 fn auto_grid_ends_at_the_horizon_exactly() {
     const H: f64 = 5.472989655495446;
@@ -927,4 +928,14 @@ fn auto_grid_ends_at_the_horizon_exactly() {
     assert_eq!(g.last(), Some(&H));
     let gap = g.windows(2).map(|w| w[1] - w[0]).fold(f64::INFINITY, f64::min); // nan-ok: grid times are finite
     assert!(gap > 1e-12 * H, "min gap {gap}");
+    // With no observed time the endpoint is the `Auto` arm's own. `H * n / n` rounds below
+    // the first `H` and above the second (past the horizon); dropping the endpoint, or
+    // computing it as `H * n / n`, reddens this.
+    const ABOVE: f64 = 763.7769812304242;
+    assert!((ABOVE * 100.0) / 100.0 > ABOVE, "the straddle: H * n / n is above H");
+    for h in [H, ABOVE] {
+        let g = stratum_grid(&VpcGrid::Auto, h, &[], std::iter::empty());
+        assert_eq!(g.len(), 101);
+        assert_eq!(g.last(), Some(&h));
+    }
 }
