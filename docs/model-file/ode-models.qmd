@@ -758,8 +758,9 @@ model reads still follow the data as written
 
 At **every** `EVID=3`/`4` row, whether or not it restarts `TIME`, `TAFD` inside `[odes]`
 counts from the first dose of the new occasion, the same origin as the sdtab `TAFD` column.
-An occasion with no dose at or after its reset (a trailing washout) keeps counting from the
-subject's first dose, as `TAFD` did before. `TAD` is unchanged: it counts from the most
+An occasion with no dose of its own (a washout, last or between dosed occasions) keeps
+counting from the subject's first dose, as `TAFD` did before; the sdtab `TAFD` column is empty
+there. `TAD` is unchanged: it counts from the most
 recent dose, across resets.
 
 The NONMEM 7.5.1 anchors are `nonmem_anchor/reset_clock_*` and

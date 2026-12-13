@@ -2184,6 +2184,22 @@ fn test_tafd_keeps_records_tied_before_a_reset_in_their_occasion() {
 }
 
 #[test]
+fn test_tafd_of_a_washout_between_dosed_occasions_has_no_first_dose() {
+    // #3609 review round 2: an occasion's first dose is searched up to the next reset, so a
+    // washout followed by a dosed occasion has none (the sdtab's `NaN`), rather than the next
+    // occasion's dose (`TAFD` −18 at 30).
+    let s = reset_window_subject(
+        "1,0,0,1,100,1,1,0,0,0\n1,6,1,0,0,2,0,0,0,0\n1,24,0,3,0,1,1,0,0,0\n\
+         1,30,1,0,0,2,0,0,0,0\n1,48,0,4,100,1,1,0,0,0\n1,54,1,0,0,2,0,0,0,0\n",
+    );
+    assert_eq!(s.reset_times, vec![24.0, 48.0], "premise");
+    assert_eq!(dose_times(&s), vec![0.0, 48.0], "premise");
+    assert_eq!(s.occasion_first_dose_time(6.0), 0.0);
+    assert_eq!(s.occasion_first_dose_time(30.0), f64::INFINITY, "the washout has no dose");
+    assert_eq!(s.occasion_first_dose_time(54.0), 48.0);
+}
+
+#[test]
 fn test_a_reset_tied_inside_a_running_train_stays_at_its_time() {
     // #3470, the issue's case: a q12h train from 0 (`ADDL=3`), an observation at 18, then
     // EVID=3 at 18. The reset runs `RESET_TIE_GAP` after the observation and cancels the

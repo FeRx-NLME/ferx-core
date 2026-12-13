@@ -76,7 +76,9 @@ enum Engine {
 /// The prediction per observation, in file order: period 1's six, then period 2's. PRED from
 /// `predict()`, IPRED from the adaptive walk (one η draw, the same in both periods).
 fn preds_on(engine: Engine, factor: &str, p1_start: f64, p2_start: f64) -> Vec<f64> {
-    run(engine, &model(factor), &data(p1_start, p2_start), p1_start, factor)
+    let pred = run(engine, &model(factor), &data(p1_start, p2_start), p1_start, factor);
+    assert_eq!(pred.len(), 2 * OBS.len(), "{factor}: one PRED per observation");
+    pred
 }
 
 /// [`preds_on`] for any model and data: the first decision of the adaptive walk at `p1_start`.
@@ -113,8 +115,10 @@ fn run(engine: Engine, model_src: &str, data_src: &str, p1_start: f64, factor: &
             .collect()
         }
     };
-    assert_eq!(pred.len(), 2 * OBS.len(), "{factor}: one PRED per observation");
-    assert!(pred.iter().all(|v| v.is_finite() && *v > 0.0), "{factor}: {pred:?}");
+    assert!(
+        !pred.is_empty() && pred.iter().all(|v| v.is_finite() && *v > 0.0),
+        "{factor}: {pred:?}"
+    );
     pred
 }
 
@@ -196,8 +200,9 @@ fn turnover(factor: &str) -> String {
 }
 
 /// A dosed period from `TIME = 0`, then an `EVID=3` washout row at written `TIME = p2_start`
-/// with no dose after it, sampled at the same offsets.
-fn washout_data(p2_start: f64) -> String {
+/// with no dose in its occasion, sampled at the same offsets; with `p3_start`, a third
+/// occasion after it, opened by an `EVID=4` dose row.
+fn washout_data(p2_start: f64, p3_start: Option<f64>) -> String {
     let mut s = String::from("ID,TIME,DV,AMT,EVID,CMT,MDV\n1,0,.,100,1,1,1\n");
     for t in OBS {
         s.push_str(&format!("1,{t},1.0,.,0,1,0\n"));
@@ -206,25 +211,38 @@ fn washout_data(p2_start: f64) -> String {
     for t in OBS {
         s.push_str(&format!("1,{},1.0,.,0,1,0\n", p2_start + t));
     }
+    if let Some(p3) = p3_start {
+        s.push_str(&format!("1,{p3},.,100,4,1,1\n"));
+        for t in OBS {
+            s.push_str(&format!("1,{},1.0,.,0,1,0\n", p3 + t));
+        }
+    }
     s
 }
 
-/// #3609 review, finding 1: an occasion with no dose at or after its reset has no first dose
-/// of its own, and `TAFD` inside `[odes]` keeps counting from the subject's first dose there
-/// rather than reading `NaN` (which every prediction of the occasion carried). On a clock
-/// that does not restart, with the first dose at `TIME = 0`, that is `TAFD = TIME`, so the
-/// two spellings predict alike to the last bit. Mutation: drop the fallback in
-/// `Subject::segment_tafd_anchor` and period 2 predicts `NaN` on both engines. The restarting
-/// cell (washout written from `TIME = 0` again) only asserts finite predictions: there `TAFD`
-/// and the written `TIME` part ways.
+/// #3609 review, finding 1 and round 2: an occasion with no dose of its own has no first
+/// dose, and `TAFD` inside `[odes]` keeps counting from the subject's first dose there. On a
+/// clock that does not restart, with the first dose at `TIME = 0`, that is `TAFD = TIME`, so
+/// the two spellings predict alike to the last bit through the washout. Two cells: the
+/// washout last, and the washout between two dosed occasions (compared up to the third,
+/// where `TAFD` restarts at its dose and the spellings part on purpose). Mutations: drop the
+/// fallback in `Subject::segment_tafd_anchor` and the trailing washout predicts `NaN`; drop
+/// the `end` bound of `first_dose_time_in` and the middle washout counts toward the third
+/// occasion's dose (`TAFD` from −23). The restarting cell (washout written from `TIME = 0`
+/// again) only asserts finite predictions: there `TAFD` and the written `TIME` part ways.
 #[test]
 fn tafd_in_an_occasion_without_a_dose_counts_from_the_first_dose() {
+    let n = 2 * OBS.len();
     for engine in [Engine::Predict, Engine::Adaptive] {
-        let data = washout_data(24.0);
-        let tafd = run(engine, &turnover("1.0 + 0.05 * TAFD"), &data, 0.0, "TAFD");
-        let time = run(engine, &turnover("1.0 + 0.05 * TIME"), &data, 0.0, "TIME");
-        assert_eq!(tafd, time, "{engine:?}: TAFD in the washout occasion");
-        let restarted = washout_data(0.0);
+        for (label, data) in
+            [("trailing", washout_data(24.0, None)), ("middle", washout_data(24.0, Some(48.0)))]
+        {
+            let tafd = run(engine, &turnover("1.0 + 0.05 * TAFD"), &data, 0.0, "TAFD");
+            let time = run(engine, &turnover("1.0 + 0.05 * TIME"), &data, 0.0, "TIME");
+            assert_eq!(tafd.len(), time.len(), "{engine:?} {label}: one PRED per observation");
+            assert_eq!(tafd[..n], time[..n], "{engine:?} {label}: TAFD in the washout occasion");
+        }
+        let restarted = washout_data(0.0, None);
         run(engine, &turnover("1.0 + 0.05 * TAFD"), &restarted, 0.0, "TAFD restarted");
     }
 }
