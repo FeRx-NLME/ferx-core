@@ -5785,6 +5785,22 @@ fn a_zero_amount_dose_is_not_a_dose_before_the_record() {
     assert_eq!(dose_times(&s), [0.0, 4.0 - RESET_TIE_GAP, 4.0]);
 }
 
+/// #3593: from `TIME` 2^19 one ULP exceeds `RESET_TIE_GAP`, so the gap below a group
+/// rounds to one ULP, and `same_instant` paired the observations of two groups. The
+/// groups are now at least two ULPs apart.
+#[test]
+fn interleaved_groups_stay_two_ulps_apart_at_large_times() {
+    for t in [524_288.0_f64, 1e6] {
+        let rows =
+            format!("1,0,.,1,100,1,1\n1,{t},.,1,20,1,1\n1,{t},5,0,.,1,0\n1,{t},.,1,20,1,1\n1,{t},6,0,.,1,0\n");
+        let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
+        let s = read_nonmem_csv(f.path(), None, None).unwrap().subjects.remove(0);
+        assert!(t.next_up() - t > RESET_TIE_GAP, "premise at {t}: one ULP exceeds the gap");
+        assert_eq!(s.obs_times, [t.next_down().next_down(), t], "{t}");
+        assert!(!s.same_instant(0, 1), "{t}");
+    }
+}
+
 /// Asserts the `E_TIE_TOO_CLOSE` text for an event written within the gap before the tie
 /// at `TIME` 4, and not the reset text.
 fn assert_too_close_before(err: &str) {

@@ -1885,10 +1885,11 @@ fn order_dose_after_record_ties(
         if toggle || g == 0 {
             continue;
         }
-        // levels[g] = t, each earlier group the gap (at least one ULP) below the next.
+        // levels[g] = t, each earlier group the gap below the next, and at least two ULPs
+        // (from `TIME` 2^19 the gap rounds to one), so `same_instant` never pairs two groups.
         let mut levels = vec![t; g + 1];
         for i in (0..g).rev() {
-            levels[i] = (levels[i + 1] - RESET_TIE_GAP).min(levels[i + 1].next_down());
+            levels[i] = (levels[i + 1] - RESET_TIE_GAP).min(levels[i + 1].next_down().next_down());
         }
         let below = levels[0].next_down();
         // The groups reach down to `below`; refuse when another event lies that close
@@ -1899,8 +1900,7 @@ fn order_dose_after_record_ties(
             return Err(TieRefusal::TooClose(t, u));
         }
         // What sits one ULP below the tie goes below its lowest group, and a reset or
-        // pk-only row at the tie to that group. First, as a group may land one ULP
-        // below `t` (from `TIME` ≈ 5e5, where the gap is under one ULP).
+        // pk-only row at the tie to that group.
         for u in obs_times.iter_mut().chain(pk_only_times.iter_mut()).chain(reset_times.iter_mut())
         {
             if *u == t.next_down() {
