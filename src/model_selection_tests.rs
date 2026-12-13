@@ -727,7 +727,10 @@ fn parameter_correlation_drops_a_held_block_diagonal() {
 #[test]
 fn parameter_correlation_reads_a_zero_packed_row_as_held_without_cov_fixed() {
     let mut r = held_l22_fit();
-    for mask in [vec![], vec![false; 3]] {
+    // Empty, too short to reach row 5, and too long (r1 #2: `get(5)` succeeds there, so only
+    // the length guard sends it to the fallback). Mutation: drop the guard → the long mask
+    // reads row 5 as free.
+    for mask in [vec![], vec![false; 3], vec![false; 8]] {
         r.cov_fixed = mask;
         assert_held_l22_straddle(&r);
         let corr = parameter_correlation(&r).unwrap();
@@ -759,6 +762,32 @@ fn natural_scale_covariance_is_none_where_a_block_cannot_be_transformed() {
     assert!(r.omega.clone().cholesky().is_none());
     assert!(natural_scale_covariance(&r).is_none());
     assert!(max_abs_correlation(&r).is_none());
+
+    // A block κ behind an Ω of unrecorded layout: Ω needs no transform (diagonal values),
+    // but κ's offset depends on Ω's packed length, which is unknown (r1 #1). Mutation:
+    // `omega_is_diagonal.unwrap_or(true)` → transformed on a guess.
+    let mut r = clean_fit();
+    r.omega = DMatrix::from_row_slice(2, 2, &[0.09, 0.0, 0.0, 0.0416]);
+    r.kappa_names = vec!["KAPPA_CL".into(), "KAPPA_V".into()];
+    r.kappa_fixed = vec![false, false];
+    r.omega_iov = Some(DMatrix::from_row_slice(2, 2, &[0.09, -0.012, -0.012, 0.0416]));
+    r.kappa_is_diagonal = Some(false);
+    r.covariance_matrix = Some(DMatrix::<f64>::identity(9, 9) * 0.01);
+    r.omega_is_diagonal = Some(true);
+    assert!(natural_scale_covariance(&r).is_some(), "the twin with Ω's layout recorded");
+    r.omega_is_diagonal = None;
+    assert!(natural_scale_covariance(&r).is_none());
+
+    // A block that straddles the end of the matrix cannot be transformed; one entirely
+    // past it is not in the matrix, which is then exact as stored (r1 #5). Mutations:
+    // always skip the block → the first reds; always `None` → the second reds.
+    let mut r = block_omega_fit();
+    let full = r.covariance_matrix.clone().unwrap();
+    r.covariance_matrix = Some(full.view((0, 0), (5, 5)).into_owned()); // 3 θ + 2 of 3 L
+    assert!(natural_scale_covariance(&r).is_none());
+    let theta_only = full.view((0, 0), (3, 3)).into_owned();
+    r.covariance_matrix = Some(theta_only.clone());
+    assert_eq!(natural_scale_covariance(&r).unwrap(), theta_only);
 }
 
 /// T5 (#3605): a non-positive natural variance is a NaN row, an off-diagonal past ±1 by

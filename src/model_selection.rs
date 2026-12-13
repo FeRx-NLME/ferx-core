@@ -757,8 +757,8 @@ fn correlation_skip_reason(result: &FitResult) -> &'static str {
 /// the field existed) an Ω/κ whose off-diagonals are all exactly zero is
 /// returned as stored, which is exact there (its Jacobian is diagonal); one
 /// with a non-zero off-diagonal gives `None` (#3605). So does a block whose
-/// Cholesky factor fails, or a block κ behind an Ω of unrecorded layout (its
-/// offset is unknown).
+/// Cholesky factor fails, a block κ behind an Ω of unrecorded layout (its
+/// offset is unknown), and a block that straddles the end of the matrix.
 /// `None` without a covariance matrix.
 pub fn natural_scale_covariance(result: &FitResult) -> Option<DMatrix<f64>> {
     let cov = result.covariance_matrix.as_ref()?;
@@ -769,20 +769,24 @@ pub fn natural_scale_covariance(result: &FitResult) -> Option<DMatrix<f64>> {
 
     let mut j = DMatrix::<f64>::identity(n, n);
     let mut transformed = false;
-    let mut embed = |start: usize, block: DMatrix<f64>| {
+    // A block past the matrix's end is not in it (nothing to transform); one that
+    // straddles the end cannot be transformed.
+    let mut embed = |start: usize, block: DMatrix<f64>| -> Option<()> {
         let len = block.nrows();
-        if start + len <= n {
-            j.view_mut((start, start), (len, len)).copy_from(&block);
-            transformed = true;
+        if start + len > n {
+            return (start >= n).then_some(());
         }
+        j.view_mut((start, start), (len, len)).copy_from(&block);
+        transformed = true;
+        Some(())
     };
     if let Some(block) = block_jacobian(&result.omega, result.omega_is_diagonal)? {
-        embed(n_theta, block);
+        embed(n_theta, block)?;
     }
     if let Some(iov) = result.omega_iov.as_ref() {
         if let Some(block) = block_jacobian(iov, result.kappa_is_diagonal)? {
             let n_omega = omega_packed_len(result.omega.nrows(), result.omega_is_diagonal?);
-            embed(n_theta + n_omega + n_sigma, block);
+            embed(n_theta + n_omega + n_sigma, block)?;
         }
     }
     if !transformed {
