@@ -1769,8 +1769,9 @@ impl Subject {
 
     /// `Vec::retain_mut` on [`Self::obs_records`] that keeps the per-record covariate
     /// snapshots aligned (#2562): when [`Self::record_covariate_snapshots`] lines up with
-    /// the records, a dropped record drops its snapshot too. [`Self::record_rows`] stays
-    /// parallel the same way (#3591).
+    /// the records, a dropped record drops its snapshot too. [`Self::record_rows`] (#3591)
+    /// and [`Self::endpoint_occasions`] (#3586) stay parallel, or are cleared when they
+    /// were not.
     #[cfg(feature = "survival")]
     pub(crate) fn retain_records(&mut self, mut keep: impl FnMut(&mut ObsRecord) -> bool) {
         let aligned = self.record_covariate_snapshots().is_some();
@@ -1792,7 +1793,10 @@ impl Subject {
         }
         if self.endpoint_occasions.len() == kept.len() {
             let mut k = kept.iter();
-            self.endpoint_occasions.retain(|_| *k.next().unwrap_or(&true));
+            self.endpoint_occasions
+                .retain(|_| *k.next().expect("`kept` is parallel to `endpoint_occasions`"));
+        } else {
+            self.endpoint_occasions.clear();
         }
     }
 

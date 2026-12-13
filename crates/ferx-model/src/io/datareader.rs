@@ -2806,7 +2806,6 @@ fn parse_subject(
             0
         };
         if occ_col.is_some() {
-            row_occ.resize(row_seq, 0);
             row_occ.push(occ);
         }
 

@@ -4081,7 +4081,8 @@ fn requires_random_effects_is_exactly_saem_imp_impmap_bayes() {
 /// without.
 ///
 /// Mutation: retain the records alone and the second record reads the third's `X`, or
-/// the labels no longer line up (the record's sdtab `OCC` goes blank).
+/// the labels no longer line up (the record's sdtab `OCC` goes blank); drop the `else`
+/// arm and misaligned labels survive with the kept records' length.
 #[cfg(feature = "survival")]
 #[test]
 fn retain_records_keeps_the_record_snapshots_aligned() {
@@ -4102,6 +4103,17 @@ fn retain_records_keeps_the_record_snapshots_aligned() {
     bare.retain_records(|_| false);
     assert!(bare.obs_records.is_empty() && bare.endpoint_covariates.is_empty());
     assert!(bare.endpoint_occasions.is_empty());
+
+    // Labels that did not line up are cleared, not trimmed into a false alignment: two
+    // labels for three records would otherwise match the two records kept.
+    let mut skewed = Subject {
+        obs_records: vec![rec(0.0), rec(1.0), rec(2.0)],
+        endpoint_occasions: vec![7, 8],
+        ..Default::default()
+    };
+    skewed.retain_records(|r| !matches!(r, ObsRecord::DiscreteState { time, .. } if *time == 1.0));
+    assert_eq!(skewed.obs_records.len(), 2);
+    assert!(skewed.endpoint_occasions.is_empty(), "{:?}", skewed.endpoint_occasions);
 }
 
 /// #2741 T12: `time_after_dose(j)` is a thin wrapper over the time-keyed
