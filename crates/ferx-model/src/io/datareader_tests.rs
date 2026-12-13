@@ -5863,6 +5863,12 @@ fn a_tie_that_would_reach_back_past_a_shifted_reset_is_refused_as_such() {
         assert!(err.contains("Give the reset its own `TIME`."), "{case}");
         assert!(!err.contains("Round the two"), "{case}");
     }
+    // A dose with an amount between the reset and the observation refuses it as well: the
+    // reset row adds no dose and the record is Gaussian (#3597 review r2, row 3).
+    let rows = "1,0,.,1,100,1,1\n1,4,5,0,.,1,0\n1,4,.,3,.,1,1\n1,4,.,1,20,1,1\n1,4,6,0,.,1,0\n\
+                1,4,.,1,20,1,1\n";
+    let err = routed(rows, &count).unwrap_err();
+    assert!(err.contains("at `TIME` 4 a reset is listed after another record"), "{err}");
     // From `TIME` 2^19 the shift is two ULPs, not the gap, and the message says so
     // (#3597 review r1, row 4).
     let t = 1e6_f64;

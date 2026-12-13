@@ -343,8 +343,8 @@ A tie whose records would have to move past another event of the subject (one
 written within the span they move, which the message names) is refused with
 `E_TIE_TOO_CLOSE`; round the two `TIME`s apart or onto one value. A reset listed
 after another record at its `TIME` already runs just after it. A dose there listed
-after a non-Gaussian record, or after any record when the reset row itself adds a
-dose with an amount, then leaves no room to order the rows between the reset and
+after a non-Gaussian record, or after any record when the reset row or a row between
+it and the record adds a dose with an amount, then leaves no room to order the rows between the reset and
 the dose; that tie is refused with `E_TIE_TOO_CLOSE` too, and the reset needs its own
 `TIME`. An observation there after an `EVID=4` reset with an empty `AMT` is read
 (it moves one unit in the last place with the reset). At a tie that also holds a compartment on/off
