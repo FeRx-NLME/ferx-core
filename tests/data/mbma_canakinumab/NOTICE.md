@@ -19,7 +19,8 @@ Upstream file: `supplemental/case_study_2/data_9studies.csv` inside the suppleme
 
 ## Licence and permission
 
-The article is published under CC BY-NC-ND 4.0, and its supplement carries no
+The article is published under CC BY-NC-ND 4.0
+(<https://creativecommons.org/licenses/by-nc-nd/4.0/>), and its supplement carries no
 licence of its own. A ferx-layout CSV is an adaptation, which that licence alone
 does not allow to be redistributed. In December 2026 Géraldine Cellière, for the
 authors, gave the ferx project written permission to include this converted
