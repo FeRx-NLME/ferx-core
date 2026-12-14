@@ -100,8 +100,15 @@ including `∂/∂λ` — with no finite-difference fallback. A shaped ETA is no
 updates its typical value and the shape θ in the numerical M-step.
 
 A shaped ETA's omega row is labelled **custom** and prints no `CV%`: `exp(h(η))`
-is not log-normal, and `100·√ω` is not its CV. A shape-aware spread (the CV and
-quantiles of the transformed parameter) is planned.
+is not log-normal, and `100·√ω` is not its CV. This release reports no spread
+of the transformed parameter (no CV%, no quantiles): read it from simulations
+of the fitted model. Tracked in [#1716](https://github.com/FeRx-NLME/ferx-core/issues/1716).
+
+The typical-value θ of a shaped ETA is also reported on the scale it is
+written on. In `CL = exp(LTVCL + ETA_CL)` with `ETA_CL` shaped, the `LTVCL` row
+is `identity` with no back-transformed value, although `exp(LTVCL)` is still
+the typical `CL` (each shape is 0 at `η = 0`). Tracked in
+[#3242](https://github.com/FeRx-NLME/ferx-core/issues/3242).
 
 ## Validation against NONMEM
 
