@@ -785,16 +785,19 @@ fn check_obs_cmt_unread(model: &CompiledModel, population: &Population) -> Vec<D
             *counts.entry(c).or_default() += 1;
         }
     }
+    // A column that separates two or more compartments silences both findings
+    // (maintainer decision a). Not on a single compartment, where any constant column
+    // would trivially "separate" it.
+    let cmts: Vec<usize> = counts.keys().copied().collect();
+    if cmts.len() >= 2 && output_selected_by_column(model, population, &cmts) {
+        return Vec::new();
+    }
     // The more specific cause first: on `{1, 2}` of an oral `pk` model both findings are
     // true, and the depot is the one to fix.
     if let Some(d) = obs_cmt_not_predicted(model, population, &counts) {
         return vec![d];
     }
     if counts.len() < 2 || CmtConsumer::iter().any(|c| c.declared_cmts(model).is_some()) {
-        return Vec::new();
-    }
-    let cmts: Vec<usize> = counts.keys().copied().collect();
-    if output_selected_by_column(model, population, &cmts) {
         return Vec::new();
     }
     let listed = counts.iter().map(|(c, n)| format!("{c} ({n} rows)")).collect::<Vec<_>>();
@@ -840,11 +843,16 @@ fn check_obs_cmt_unread(model: &CompiledModel, population: &Population) -> Vec<D
 ///   compartment its own;
 /// - the compartment is central, `0`, or not a compartment of the model at all (a PD
 ///   compartment past the end of the state vector is [`check_obs_cmt_unread`]'s case);
-/// - a per-CMT `[scaling]` or `[error_model]` entry names it, which declares the intent;
-/// - it is CMT 1 and the reader defaulted some `CMT` cell (`W_CMT_DEFAULTED`). NONMEM
-///   reads a blank `CMT`, or a dataset without the column, from the default observation
-///   compartment, which is central: what ferx predicts. The reader stores those rows as
-///   1 with no per-row flag, so a dataset mixing blank cells with written 1s is silent.
+/// - a data column the model reads separates two or more observed compartments (the
+///   gate in [`check_obs_cmt_unread`]).
+///
+/// A per-CMT `obs_scale[CMT=N]` does not silence it: scaling divides the central
+/// prediction and does not make the model predict the depot.
+///
+/// CMT-1 rows the reader defaulted (a blank cell, or no `CMT` column) are not counted:
+/// NONMEM reads those from the default observation compartment, which is central, as
+/// ferx does. The reader stores them as 1 without a per-row flag, so their number is
+/// taken from its `W_CMT_DEFAULTED` count ([`defaulted_obs_rows`]) and subtracted.
 fn obs_cmt_not_predicted(
     model: &CompiledModel, population: &Population,
     counts: &std::collections::BTreeMap<usize, usize>,
@@ -856,19 +864,14 @@ fn obs_cmt_not_predicted(
     {
         return None;
     }
-    let declared: std::collections::BTreeSet<usize> = CmtConsumer::iter()
-        .filter_map(|c| c.declared_cmts(model))
-        .flat_map(|(_, _, set)| set)
-        .collect();
     let topo = model.pk_model.topology();
     let central = topo.central_slot + 1;
-    let defaulted = cmt_defaulted(population);
+    let defaulted = defaulted_obs_rows(population);
     let off: Vec<String> = counts
         .iter()
-        .filter(|&(&c, _)| {
-            c != central && c <= topo.n_states && !declared.contains(&c) && !(defaulted && c == 1)
-        })
-        .map(|(&c, n)| format!("{c} ({}, {n} rows)", topo.compartment_names[c - 1]))
+        .map(|(&c, &n)| (c, if c == 1 { n.saturating_sub(defaulted) } else { n }))
+        .filter(|&(c, n)| n > 0 && c != central && c <= topo.n_states)
+        .map(|(c, n)| format!("{c} ({}, {n} rows)", topo.compartment_names[c - 1]))
         .collect();
     if off.is_empty() {
         return None;
@@ -887,6 +890,22 @@ fn obs_cmt_not_predicted(
             model.pk_model.canonical_name(),
         ),
     ))
+}
+
+/// How many observation rows the reader assigned to compartment 1 because their `CMT`
+/// cell was blank, unreadable or absent: the observation count of its
+/// `W_CMT_DEFAULTED` warning (`… and N observation row(s) were assigned compartment 1`).
+/// Read off the message because `Population::warnings` is `Vec<String>`;
+/// `the_reader_count_of_defaulted_observations_is_read_back` pins the format. 0 when the
+/// reader defaulted nothing, or only dose rows.
+pub(crate) fn defaulted_obs_rows(population: &Population) -> usize {
+    const TAIL: &str = " observation row(s) were assigned compartment 1";
+    population
+        .warnings
+        .iter()
+        .filter(|w| w.starts_with("W_CMT_DEFAULTED"))
+        .filter_map(|w| w[..w.find(TAIL)?].rsplit(' ').next()?.parse::<usize>().ok())
+        .sum()
 }
 
 /// Whether some data column the model reads separates the observed compartments: on

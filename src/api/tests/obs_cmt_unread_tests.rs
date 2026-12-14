@@ -600,6 +600,17 @@ ID,TIME,DV,EVID,AMT,MDV
 2,1,1.1,0,.,0
 ";
 
+/// Observations on 1 and 2 with `FLAG` = 0 on every CMT-1 row and 1 on every CMT-2 row.
+const OBS_1_AND_2_FLAG: &str = "\
+ID,TIME,DV,EVID,AMT,CMT,MDV,FLAG
+1,0,.,1,100,1,1,0
+1,1,1.2,0,.,1,0,0
+1,4,0.9,0,.,2,0,1
+2,0,.,1,100,1,1,0
+2,1,1.1,0,.,1,0,0
+2,4,0.8,0,.,2,0,1
+";
+
 /// Doses into the depot and into central, observations on central: the ferx-r
 /// `bioavailability` / `warfarin_logit_f` shape (ferx-r #878), which must stay silent.
 const ORAL_AND_IV_DOSES_OBS_2: &str = "\
@@ -672,21 +683,95 @@ fn defaulted_cmt_cells_are_not_reported_as_the_depot() {
 }
 
 #[test]
+fn a_defaulted_dose_cell_does_not_hide_written_depot_observations() {
+    // Review round 1: only the dose row's cell is blank; the observations say CMT 1.
+    // Mutation: suppress on the population-wide `W_CMT_DEFAULTED` bit.
+    let m = plain_pk_oral();
+    let body = "ID,TIME,DV,EVID,AMT,CMT,MDV\n1,0,.,1,100,,1\n1,1,1.2,0,.,1,0\n1,4,0.9,0,.,1,0\n";
+    assert!(population(&m, body).warnings.iter().any(|w| w.starts_with("W_CMT_DEFAULTED")));
+    assert!(not_predicted(&m, body).contains("1 (depot, 2 rows)"));
+}
+
+#[test]
+fn blank_and_written_depot_observations_count_only_the_written_ones() {
+    // One blank observation cell (central in NONMEM) beside two written 1s.
+    let m = plain_pk_oral();
+    let body =
+        "ID,TIME,DV,EVID,AMT,CMT,MDV\n1,0,.,1,100,1,1\n1,1,1.2,0,.,,0\n1,4,0.9,0,.,1,0\n1,8,0.5,0,.,1,0\n";
+    assert!(not_predicted(&m, body).contains("1 (depot, 2 rows)"));
+}
+
+#[test]
+fn the_reader_count_of_defaulted_observations_is_read_back() {
+    // `defaulted_obs_rows` parses the reader's `W_CMT_DEFAULTED` text; a rewording of
+    // that message must redden here rather than silently count 0.
+    let m = plain_pk_oral();
+    let pop = population(&m, OBS_NO_CMT_COLUMN);
+    assert_eq!(crate::api::validation::defaulted_obs_rows(&pop), 3, "{:?}", pop.warnings);
+    assert_eq!(crate::api::validation::defaulted_obs_rows(&population(&m, OBS_1_ONLY)), 0);
+}
+
+#[test]
 fn doses_into_depot_and_central_with_central_observations_are_silent() {
     // ferx-r #878's `bioavailability` / `warfarin_logit_f` shape: the negative control.
     assert_no_finding(&plain_pk_oral(), ORAL_AND_IV_DOSES_OBS_2, "observations on central");
 }
 
 #[test]
-fn a_compartment_a_per_cmt_entry_names_is_not_reported() {
-    // `obs_scale[CMT=1]` declares the depot rows. Mutation: ignore the declared set.
+fn a_per_cmt_scaling_does_not_make_the_depot_predicted() {
+    // `obs_scale[CMT=1]` divides the central prediction; the CMT-1 rows are still not
+    // the depot. Mutation: let a declared per-CMT set silence this arm (review round 1).
     let m = pk_oral(
         "",
         "\n[scaling]\n  obs_scale[CMT=1] = V\n",
         "TVCL * exp(ETA_CL)",
         "  DV ~ combined(PROP, ADD)",
     );
-    assert_no_finding(&m, OBS_1_ONLY, "the per-CMT entry names CMT 1");
+    assert!(not_predicted(&m, OBS_1_ONLY).contains("1 (depot, 4 rows)"));
+}
+
+#[test]
+fn a_per_cmt_readout_of_the_depot_is_silent() {
+    // `y[CMT=1]` states what CMT 1 is: the readout is the user's, not the closed form's.
+    let m = pk_oral(
+        "",
+        "\n[scaling]\n  y[CMT=1] = DEPOT / V\n  y[CMT=2] = CENTRAL / V\n",
+        "TVCL * exp(ETA_CL)",
+        "  DV ~ combined(PROP, ADD)",
+    );
+    assert!(m.analytic_readout.is_some(), "fixture must carry the per-CMT readout");
+    assert_no_finding(&m, OBS_WRITTEN_1_AND_2, "y[CMT=1] predicts CMT 1");
+}
+
+#[test]
+fn a_column_separating_depot_and_central_rows_silences_the_depot_finding_too() {
+    // Maintainer decision a applies to both arms: `FLAG` is 0 on CMT 1 and 1 on CMT 2
+    // and selects the error model. Mutation: run the gate after the depot arm (review
+    // round 1).
+    let m = pk_oral(
+        "",
+        "",
+        "TVCL * exp(ETA_CL)",
+        "  if (FLAG == 0) {\n    DV ~ proportional(PROP)\n  } else {\n    DV ~ additive(ADD)\n  }",
+    );
+    assert_no_finding(&m, OBS_1_AND_2_FLAG, "FLAG separates the compartments");
+    // Its negative: one CMT-2 row with FLAG 0, so FLAG no longer separates them.
+    let misaligned = OBS_1_AND_2_FLAG.replace("2,4,0.8,0,.,2,0,1", "2,4,0.8,0,.,2,0,0");
+    assert!(not_predicted(&m, &misaligned).contains("1 (depot"));
+}
+
+#[test]
+fn a_column_constant_on_a_single_compartment_does_not_silence_it() {
+    // On one observed compartment every constant column trivially "separates" it, so
+    // the gate needs two. Mutation: drop `cmts.len() >= 2` from the gate.
+    let m = pk_oral(
+        "",
+        "\n[covariates]\n  SEX categorical\n",
+        "TVCL * (1 + 0.1 * SEX)",
+        "  DV ~ combined(PROP, ADD)",
+    );
+    let body = "ID,TIME,DV,EVID,AMT,CMT,MDV,SEX\n1,0,.,1,100,1,1,1\n1,1,1.2,0,.,1,0,1\n2,0,.,1,100,1,1,1\n2,1,1.1,0,.,1,0,1\n";
+    assert!(not_predicted(&m, body).contains("1 (depot, 2 rows)"));
 }
 
 #[test]
