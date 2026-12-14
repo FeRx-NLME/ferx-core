@@ -10699,7 +10699,7 @@ pub struct FitOptions {
     /// Read by nothing. It was never a `[fit_options]` key, and no optimizer takes its
     /// L-BFGS history length from it. The field goes at the next minor release, with
     /// `gn_lambda` (#1841).
-    #[deprecated(since = "0.4.1", note = "never read; removed at the next minor release (#1841)")]
+    #[deprecated(since = "0.5.0", note = "never read; removed at the next minor release (#1841)")]
     pub lbfgs_memory: usize,
     /// Run a gradient-free global pre-search (NLopt GN_CRS2_LM) before local optimization.
     pub global_search: bool,
@@ -10965,7 +10965,7 @@ pub struct FitOptions {
     /// `[fit_options]` key is still parsed and draws a warning (#1841); the key and this
     /// field go at the next minor release.
     #[deprecated(
-        since = "0.4.1",
+        since = "0.5.0",
         note = "has no effect: Gauss-Newton has used a trust region since 0.1.0; \
                 the field is removed at the next minor release (#1841)"
     )]

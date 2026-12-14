@@ -23,8 +23,11 @@ frozen-replay verifier (epic #391):
   controller closure — the lower-level path, documented under
   [The controller](#the-controller).
 
-Multi-model composition (PK + PD + safety) and an imperative `[dose_control]`
-block remain on the roadmap.
+**Scope of this release.** One model drives the controller: there is no
+composition of several models (PK + PD + safety) into one decision, and no
+imperative `[dose_control]` block (a model file containing one is rejected with
+`E_UNKNOWN_BLOCK`). Inputs a controller cannot handle are refused with a coded
+error, listed under the sections below.
 
 ## The declarative `[adaptive_dosing]` block
 
@@ -728,7 +731,7 @@ decision that stops schedules nothing and is never refused for its interval.
 
 **Known limit.** Not-due points do not consult the controller, so a safety rule
 is not evaluated between doses; a toxicity check that must act between doses is
-tracked as a follow-up under #391 (#1592).
+not in this release (#1592).
 
 ## Monitors
 
@@ -903,7 +906,7 @@ The run simulates `n_draws × n_sim` replicates of every subject. Every trajecto
 decision and metrics row carries its real `draw` (1 to `n_draws`), and
 `AdaptiveSimulationResult::parameters` holds each draw's parameter set, in draw order.
 A run without uncertainty tags every row `draw = 1` and returns no `parameters`. The R
-wrapper does not expose this yet.
+wrapper does not expose this in this release.
 
 ### What each draw changes
 
@@ -1715,7 +1718,7 @@ cannot see a failure in the solver itself.
   controller discontinues its *own* augmentation of but does not cancel. (Base doses into
   lagged / input-rate compartments are supported because they run the exact pre-resolved
   static machinery; *controller-issued* doses into those compartments are still rejected at
-  injection, where the TAD-anchor bookkeeping for a dose discovered mid-run is a follow-up.)
+  injection: no TAD-anchor bookkeeping for a dose found mid-run.)
   *Scope:* supported on constant-covariate models, on **time-varying-covariate models** (since
   #930), and on **IOV models** (since #931), for a plain bolus / infusion base dose, whose
   bioavailability `F` is resolved from its own snapshot — the covariate active at, and (under IOV)
@@ -1728,9 +1731,8 @@ cannot see a failure in the solver itself.
   IOV alike (#932): the reset zeros the state and turns off a base infusion opened before it, and an
   EVID=4 reset+dose row's dose lands after its own reset — see *System resets* below. Still a typed
   error, never a silent mis-integration of a delivered dose: under a time-varying covariate or IOV, a
-  steady-state, lagged, built-in input-rate, or modeled-`RATE` base dose (a #930 / #931 follow-up
-  whose per-dose SS / lag / input-rate / rate-resolution bookkeeping the frozen-replay engine does
-  not yet reproduce).
+  steady-state, lagged, built-in input-rate, or modeled-`RATE` base dose (#930 / #931: the
+  frozen-replay engine does not reproduce their per-dose SS / lag / input-rate / rate bookkeeping).
 - **Time-varying covariates are supported** — the driver recomputes PK per
   segment under the record that ends it (the end-of-interval convention of
   `predict()` / `simulate()`; every decision is a record, see
@@ -1768,11 +1770,12 @@ cannot see a failure in the solver itself.
 - **Deterministic ODE only** — a stochastic (`[diffusion]` / SDE) model is rejected
   (the reactive integrator carries no process noise).
 - **Diagonal assay noise** — each `Dv` monitor draws independently; correlated
-  cross-endpoint (`block_sigma`) assay noise is a follow-up.
+  cross-endpoint (`block_sigma`) assay noise is not in this release.
 - **One monitored signal per block** — the declarative block titrates on a single
   `observe`; multiple named per-analyte monitors (already supported by the
-  programmatic engine) are a declarative-surface follow-up.
-- **Roadmap** — the imperative `[dose_control]` block, and PK + PD + safety model composition.
+  programmatic engine) are not in the declarative block.
+- **Not in this release** — the imperative `[dose_control]` block (rejected with
+  `E_UNKNOWN_BLOCK`), and PK + PD + safety model composition.
 
 [`ControllerCtx`]: https://docs.rs/ferx-core
 [`DoseAction`]: https://docs.rs/ferx-core

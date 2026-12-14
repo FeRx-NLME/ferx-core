@@ -4507,7 +4507,7 @@ pub fn parse_full_model_with(
     #[cfg(not(feature = "nn"))]
     if extracted.named.contains_key("covariate_nn") {
         return Err("[covariate_nn] blocks require building ferx-core with `--features nn`. \
-             See plans/dcm-and-low-dim-node.md for the design and roadmap."
+             See plans/dcm-and-low-dim-node.md for the design."
             .to_string());
     }
 
@@ -6456,7 +6456,7 @@ pub fn parse_full_model_with(
         .map(|lines| parse_simulation_block(lines, &declared_covariate_names))
         .transpose()?;
     // Declarative reactive-dosing controller (#391 S2). Parsed and validated here;
-    // compiled to a controller and run by the adaptive simulate path in a later slice.
+    // compiled to a controller and run by the adaptive simulate path (`simulate_adaptive_from_spec`).
     let adaptive_dosing = blocks
         .get("adaptive_dosing")
         .map(|lines| parse_adaptive_dosing_block(lines, &declared_covariate_names))
@@ -10340,7 +10340,7 @@ pub fn parse_event_model_block(
     if hazard_present {
         // Clock-reset RTTE with a drug-driven ODE hazard needs a fresh ODE solve from
         // each renewal state over gap time, integrating `h(τ, state_reset(τ))` per gap —
-        // a later slice (#3224). Clock-forward is fully supported: the cumulative hazard
+        // not supported (#3224). Clock-forward is fully supported: the cumulative hazard
         // is integrated once over the absolute risk window and gap contributions are
         // `H(tₖ) − H(tₖ₋₁)` (#3152).
         if matches!(
@@ -10373,7 +10373,7 @@ pub fn parse_event_model_block(
                 "[event_model]: CMT={cmt} declares an ODE-accumulated `hazard = ...` (joint \
                  PK-TTE) in a model with inter-occasion variability (IOV / kappa). The \
                  PK-driven hazard needs per-occasion random effects threaded into the ODE \
-                 solve, which is not yet supported (Slice 2.1) — remove IOV, or use an \
+                 solve, which is not supported — remove IOV, or use an \
                  analytic `family` hazard instead."
             ));
         }
@@ -11244,8 +11244,7 @@ pub fn parse_markov_model_block(
             "init" => {
                 return Err(
                     "[markov_model]: `init` (starting occupancy) is not yet supported — the CTMM \
-                     fit conditions on each subject's first observed state; `init` will drive \
-                     prediction/simulation in a later slice."
+                     fit conditions on each subject's first observed state."
                         .to_string(),
                 )
             }

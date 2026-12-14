@@ -86,13 +86,12 @@ default = []
 # `Dual2` analytic sensitivities (`sens/`) for FOCE/FOCEI; `ci` remains as a no-op
 # so existing `--features ci` invocations keep working.
 ci = ["ferx-model/ci"]
-# Opt-in support for neural-network-based covariate models (DCM) and
-# dynamics (low-dim NODE). See `plans/dcm-and-low-dim-node.md`. No new
+# Opt-in support for neural-network-based covariate models (DCM,
+# `[covariate_nn]`). See `plans/dcm-and-low-dim-node.md`. No new
 # runtime deps — the MLP runs on top of `nalgebra`.
 nn = ["ferx-model/nn"]
-# TTE/survival/categorical non-Gaussian endpoint support.
-# Default-off while Phase 1 is in development; promoted to default-on after
-# nlmixr2/NONMEM validation (see plans/tte-survival-markov.md Phase 1).
+# TTE/survival/categorical non-Gaussian endpoint support. Off by default in
+# this crate; ferx-r turns it on (see plans/tte-survival-markov.md).
 survival = ["ferx-model/survival"]
 # Continuous-time Markov models (CTMM). Matrix-exponential transition
 # probabilities + exact Van Loan gradients on top of nalgebra's `expm`; no new

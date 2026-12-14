@@ -203,10 +203,10 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
 ///   conditioning (clock-forward seeds its clock at entry; clock-reset conditions its first
 ///   sojourn, convention B). `entry_time == 0` is byte-identical to the non-truncated draw;
 /// - exactly **one recurrent stream per subject** — multiple RTTE CMTs, or an RTTE
-///   cause mixed with a competing single-event TTE cause, are a later slice (they need
+///   cause mixed with a competing single-event TTE cause, are rejected (they would need
 ///   a shared-horizon multi-stream draw);
 /// - **EVID-3/4 resets** are rejected — a reset would disturb the hazard clock
-///   mid-stream (selective per-state reset is a later slice).
+///   mid-stream.
 ///
 /// For **ODE-accumulated (joint PK-TTE)** endpoints, a model with no such endpoint is
 /// otherwise unaffected (returns `Ok`).
@@ -219,7 +219,7 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
 ///   and never fire, so there is no implicit observation window to censor at;
 /// - **EVID-3/4 resets** and **left truncation** (`entry_time > 0`) on an ODE-TTE
 ///   subject are unsupported (a full reset would zero the hazard accumulator
-///   mid-flight; conditional sampling past entry is a deferred follow-up).
+///   mid-flight; there is no conditional sampling past entry for a drug-driven hazard).
 ///
 /// A genuinely divergent model (a diverged `[odes]` state, a negative / non-finite
 /// hazard) is *not* preventable here — it depends on the parameter draw. It surfaces
@@ -325,8 +325,8 @@ pub(crate) fn validate_tte_simulatable(
             if rtte_cmts.len() > 1 {
                 return Err(tte_not_simulatable(format!(
                     "RTTE simulation supports one recurrent stream per subject, but subject '{}' \
-                     has RTTE endpoints on multiple CMTs ({:?}); multi-cause RTTE simulation is a \
-                     later slice",
+                     has RTTE endpoints on multiple CMTs ({:?}); multi-cause RTTE simulation is not \
+                     supported",
                     subject.id, rtte_cmts
                 )));
             }
@@ -340,7 +340,7 @@ pub(crate) fn validate_tte_simulatable(
             if !subject.reset_times.is_empty() {
                 return Err(tte_not_simulatable(format!(
                     "RTTE simulation does not support EVID=3/4 resets (a reset would disturb the \
-                     hazard clock mid-stream; selective per-state reset is a later slice); subject \
+                     hazard clock mid-stream); subject \
                      '{}' has resets",
                     subject.id
                 )));
@@ -378,8 +378,7 @@ pub(crate) fn validate_tte_simulatable(
         if !subject.reset_times.is_empty() {
             return Err(tte_not_simulatable(format!(
                 "ODE-accumulated TTE simulation does not support EVID=3/4 resets (a full reset \
-                 zeros the cumulative hazard mid-flight; selective per-state reset is a later \
-                 slice); subject '{}' has resets",
+                 zeros the cumulative hazard mid-flight); subject '{}' has resets",
                 subject.id
             )));
         }
@@ -391,7 +390,7 @@ pub(crate) fn validate_tte_simulatable(
             return Err(tte_not_simulatable(format!(
                 "ODE-accumulated TTE simulation does not support left truncation \
                  (entry_time={entry_time} for subject '{}'); conditional sampling past entry is \
-                 a deferred follow-up",
+                 not supported for a drug-driven hazard",
                 subject.id
             )));
         }
@@ -1809,9 +1808,9 @@ fn simulate_inner_with_draw<R: rand::Rng>(
     #[cfg(feature = "markov")]
     if model.has_ctmm() {
         return Err(crate::entry_refusals::ctmm_unsupported(
-            "simulate()/predict() does not support a [markov_model] (CTMM) endpoint yet — its \
+            "simulate() does not support a [markov_model] (CTMM) endpoint — its \
              discrete-state trajectory has no simulation path, so the Gaussian emitter would \
-             produce meaningless all-zero observations. CTMM simulation is a later slice.",
+             produce meaningless all-zero observations. CTMM simulation is not supported (#820).",
         ));
     }
 
