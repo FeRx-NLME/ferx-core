@@ -793,12 +793,17 @@ fn check_obs_cmt_unread(model: &CompiledModel, population: &Population) -> Vec<D
         return Vec::new();
     }
     // The more specific cause first: on `{1, 2}` of an oral `pk` model both findings are
-    // true, and the depot is the one to fix.
-    if let Some(d) = obs_cmt_not_predicted(model, population, &counts) {
-        return vec![d];
+    // true, and the depot is the one to fix, so it replaces the shared-output finding. Only
+    // when every observed compartment is one of the model's, though: on `{1, 3}` of
+    // `one_cpt_oral` the CMT-3 rows (a PD endpoint past the model's two compartments) still
+    // share the output, and that is reported too (#3621 review round 2).
+    let mut diags: Vec<Diagnostic> =
+        obs_cmt_not_predicted(model, population, &counts).into_iter().collect();
+    if !diags.is_empty() && cmts.iter().all(|&c| c <= model.pk_model.topology().n_states) {
+        return diags;
     }
     if counts.len() < 2 || CmtConsumer::iter().any(|c| c.declared_cmts(model).is_some()) {
-        return Vec::new();
+        return diags;
     }
     let listed = counts.iter().map(|(c, n)| format!("{c} ({n} rows)")).collect::<Vec<_>>();
     // `CMT=N:` error models parse on `[odes]` models only ("Per-CMT error models …
@@ -816,7 +821,7 @@ fn check_obs_cmt_unread(model: &CompiledModel, population: &Population) -> Vec<D
     } else {
         ""
     };
-    vec![Diagnostic::warning(
+    diags.push(Diagnostic::warning(
         "W_OBS_CMT_UNREAD",
         format!(
             "W_OBS_CMT_UNREAD: observations are recorded on compartments {}, but the model \
@@ -826,7 +831,8 @@ fn check_obs_cmt_unread(model: &CompiledModel, population: &Population) -> Vec<D
              `[data_selection]`.",
             listed.join(", "),
         ),
-    )]
+    ));
+    diags
 }
 
 /// `W_OBS_CMT_NOT_PREDICTED` (#3621, folded in from #3622): Gaussian observations on a

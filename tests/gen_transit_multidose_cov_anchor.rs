@@ -8,9 +8,9 @@
 //! estimates compared:
 //!   * `nonmem_anchor/transit_multidose_cov.csv` — dose CMT 1, **obs CMT 5** (the explicit
 //!     integer-N transit chain's central compartment; see below).
-//!   * `data/transit_multidose_cov.csv`          — dose CMT 1, **obs CMT 1** (ferx's single
-//!     disposition compartment). Same DV values, only the obs-CMT label differs (the igd-anchor
-//!     re-key pattern).
+//!   * `data/transit_multidose_cov.csv`          — dose CMT 1, **obs CMT 2** (central of ferx's
+//!     `one_cpt_transit`, whose CMT 1 is the depot; #3621). Same DV values, only the obs-CMT
+//!     label differs (the igd-anchor re-key pattern).
 //!
 //! ## What this anchors
 //!
@@ -130,8 +130,8 @@ fn generate_transit_multidose_cov_anchor() {
     }
 
     // Two NONMEM-format CSVs, records time-sorted per subject (each dose then its interval's obs).
-    // NONMEM sees obs on CMT 5 (explicit chain's central); ferx sees obs on CMT 1 (its single
-    // disposition compartment). Identical DV; only the obs-CMT label differs.
+    // NONMEM sees obs on CMT 5 (explicit chain's central); ferx sees obs on CMT 2 (central of
+    // `one_cpt_transit`). Identical DV; only the obs-CMT label differs.
     let mut csv_nm = String::from("ID,TIME,DV,EVID,AMT,CMT,MDV,WT\n");
     let mut csv_ferx = String::from("ID,TIME,DV,EVID,AMT,CMT,MDV,WT\n");
     for subj in &pop.subjects {
@@ -145,7 +145,7 @@ fn generate_transit_multidose_cov_anchor() {
                 oi += 1;
                 let t = start + tad;
                 let _ = writeln!(csv_nm, "{},{},{:.6},0,.,5,0,{}", subj.id, t, dv, wt);
-                let _ = writeln!(csv_ferx, "{},{},{:.6},0,.,1,0,{}", subj.id, t, dv, wt);
+                let _ = writeln!(csv_ferx, "{},{},{:.6},0,.,2,0,{}", subj.id, t, dv, wt);
             }
         }
     }

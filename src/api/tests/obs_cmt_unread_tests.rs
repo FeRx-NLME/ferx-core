@@ -670,6 +670,22 @@ fn the_depot_finding_replaces_the_shared_output_one() {
 }
 
 #[test]
+fn a_compartment_past_the_model_is_still_reported_beside_the_depot() {
+    // `{1, 3}` on `one_cpt_oral` (review round 2): CMT 1 is the depot, and CMT 3, past the
+    // model's two compartments, still shares the one output. Both findings, the shared-
+    // output one naming both compartments. Mutation: let the depot finding always replace
+    // the other.
+    let m = plain_pk_oral();
+    let body = "ID,TIME,DV,EVID,AMT,CMT,MDV\n1,0,.,1,100,1,1\n1,1,1.2,0,.,1,0\n1,4,0.3,0,.,3,0\n1,8,0.2,0,.,3,0\n";
+    let found = codes(&m, body);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found[0].0, NOT_PREDICTED, "{found:?}");
+    assert!(found[0].1.contains("1 (depot, 1 rows)") && !found[0].1.contains("3 ("), "{found:?}");
+    assert_eq!(found[1].0, CODE, "{found:?}");
+    assert!(found[1].1.contains("1 (1 rows), 3 (2 rows)"), "{found:?}");
+}
+
+#[test]
 fn defaulted_cmt_cells_are_not_reported_as_the_depot() {
     // NONMEM reads a blank `CMT`, or a dataset without the column, from its default
     // observation compartment, which is central. Mutation: drop the

@@ -95,10 +95,8 @@ fn generate_iiv_on_ruv_anchor() {
             );
         }
         for (&t, &dv) in subj.obs_times.iter().zip(subj.observations.iter()) {
-            // NONMEM ADVAN2 convention: depot = CMT 1, central = CMT 2. ferx's
-            // `one_cpt_oral` observes its own CMT 1 (central), but the in-memory
-            // `pop` the ferx fit uses keeps that; only the on-disk CSV (for the
-            // NONMEM run) labels observations CMT 2.
+            // NONMEM ADVAN2 convention: depot = CMT 1, central = CMT 2, as in
+            // `data/warfarin.csv` itself (#3621).
             let _ = writeln!(csv, "{},{},{:.6},0,.,2,0,0", subj.id, t, dv);
         }
     }

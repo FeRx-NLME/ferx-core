@@ -18,7 +18,7 @@ $PROBLEM one_cpt_transit (N=3) + lagtime + F + MULTIPLE doses -- NONMEM anchor f
 ;   * CL = TVCL*(WT/70)**0.75  -- a fixed allometric covariate that composes on the twin path.
 ;
 ; Dose CMT 1 (matches ferx). Obs CMT 5 here; the ferx copy (data/transit_multidose_lag_f.csv)
-; re-keys obs to CMT 1 (ferx's single disposition compartment). Data simulated FROM ferx
+; re-keys obs to CMT 2 (central of ferx's one_cpt_transit; #3621). Data simulated FROM ferx
 ; (tests/gen_transit_multidose_lag_f_anchor.rs), so NONMEM also recovers the truths.
 
 $INPUT ID TIME DV EVID AMT CMT MDV WT
