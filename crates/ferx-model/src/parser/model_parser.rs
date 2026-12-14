@@ -2472,29 +2472,18 @@ pub struct ExprClass {
     eta_idx: usize,
     theta_idx: Option<usize>,
     pub param_type: crate::types::EtaParamType,
-    /// Whether `theta_transform` should be updated for `theta_idx`.
-    theta_transform: Option<crate::types::ThetaTransform>,
 }
 
 /// Classify a single expression into an `ExprClass`, or return `None` if no ETA
 /// is present / no pattern recognised (caller handles `Custom` fallback).
 pub fn classify_expr(expr: &Expression, n_theta: usize, n_bsv: usize) -> Option<ExprClass> {
-    use crate::types::{EtaParamType, ThetaTransform};
+    use crate::types::EtaParamType;
 
     // inv_logit(THETA + ETA) or inv_logit(logit(THETA) + ETA)
     if let Some((ei, ti, prob_scale)) = detect_logit_pattern(expr) {
         if ti < n_theta {
-            let (tt, pt) = if prob_scale {
-                (ThetaTransform::LogitProbability, EtaParamType::LogitProbability)
-            } else {
-                (ThetaTransform::Logit, EtaParamType::Logit)
-            };
-            return Some(ExprClass {
-                eta_idx: ei,
-                theta_idx: Some(ti),
-                param_type: pt,
-                theta_transform: Some(tt),
-            });
+            let pt = if prob_scale { EtaParamType::LogitProbability } else { EtaParamType::Logit };
+            return Some(ExprClass { eta_idx: ei, theta_idx: Some(ti), param_type: pt });
         }
     }
 
@@ -2510,7 +2499,6 @@ pub fn classify_expr(expr: &Expression, n_theta: usize, n_bsv: usize) -> Option<
                             eta_idx: ei,
                             theta_idx: Some(ti),
                             param_type: EtaParamType::LogNormal,
-                            theta_transform: Some(ThetaTransform::Log),
                         });
                     }
                 }
@@ -2529,19 +2517,12 @@ pub fn classify_expr(expr: &Expression, n_theta: usize, n_bsv: usize) -> Option<
         if valid {
             let pt = if log_transformed { EtaParamType::LogNormal } else { EtaParamType::Additive };
             // Populate theta_idx so apply_class can set linked_theta in
-            // EtaParamInfo. theta_transform stays None — the product/additive
-            // pattern does not change how the theta is packed by the optimizer
-            // (that is driven by theta_lower bounds, not by classification).
+            // EtaParamInfo.
             let theta_idx = match anchor {
                 MuRefAnchor::Theta(ti) if ti < n_theta => Some(ti),
                 _ => None,
             };
-            return Some(ExprClass {
-                eta_idx: ei,
-                theta_idx,
-                param_type: pt,
-                theta_transform: None,
-            });
+            return Some(ExprClass { eta_idx: ei, theta_idx, param_type: pt });
         }
     }
 
@@ -2559,7 +2540,6 @@ pub fn classify_expr(expr: &Expression, n_theta: usize, n_bsv: usize) -> Option<
                 eta_idx: ei,
                 theta_idx: None,
                 param_type: EtaParamType::LogNormal,
-                theta_transform: None,
             });
         }
     }
@@ -2885,23 +2865,23 @@ pub fn indiv_var_deps(
 /// separate from the root, the use of the assigned variable (`ScaleWalk::root_scale`,
 /// with `consumers` as the stop set). So `TVE0 + PLACEBO + ETA_E0 + KAPPA_ARM`
 /// is `Additive` like `THETA + ETA`. The whole-expression patterns
-/// ([`classify_expr`]) still run first: they name the linked θ and its
-/// transform, and their non-additive answers stand (a hand-written
-/// `1/(1 + exp(-(TH + ETA)))` is logit, though the walk would see `exp`).
+/// ([`classify_expr`]) still run first: they name the linked θ, and their
+/// non-additive answers stand (a hand-written `1/(1 + exp(-(TH + ETA)))` is
+/// logit, though the walk would see `exp`). Each θ's transform is read from
+/// every place it appears, apart from the ETAs (`scale_thetas`).
 ///
 /// Note: new metadata types (`EtaParamInfo`, `ThetaTransform`, `SigmaType`) are not yet
 /// written to the fit YAML — `io/output.rs` will be updated alongside ferx#53.
 pub fn classify_indiv_params(
     stmts: &[Statement], theta_names: &[String], eta_names: &[String], consumers: &HashSet<String>,
 ) -> (Vec<crate::types::EtaParamInfo>, Vec<crate::types::ThetaTransform>) {
-    use crate::types::{EtaParamInfo, ThetaTransform};
+    use crate::types::EtaParamInfo;
 
     // `eta_names` is the BSV ηs, so its length is `classify_expr`'s `n_bsv`. Here that
     // bound cannot change the result: the κ class it can let through has
     // `eta_idx >= eta_names.len()`, which `apply_class` drops, leaving the same entries as
     // no class (#1721 review r4, row B: `usize::MAX` survives every parser test).
     let n_theta = theta_names.len();
-    let mut theta_transform = vec![ThetaTransform::Identity; n_theta];
     let mut eta_infos: Vec<EtaParamInfo> = Vec::new();
     let walk = ScaleWalk::new(stmts, consumers);
     let cx = EtaScaleCx { theta_names, eta_names, walk: &walk };
@@ -2928,7 +2908,6 @@ pub fn classify_indiv_params(
                     &[expr],
                     classify_expr(expr, n_theta, eta_names.len()),
                     &cx,
-                    &mut theta_transform,
                     &mut eta_infos,
                 );
             }
@@ -2953,14 +2932,7 @@ pub fn classify_indiv_params(
                             _ => false,
                         };
                         let class = if unanimous { classes[0].clone() } else { None };
-                        emit_eta_infos(
-                            param_name,
-                            &exprs,
-                            class,
-                            &cx,
-                            &mut theta_transform,
-                            &mut eta_infos,
-                        );
+                        emit_eta_infos(param_name, &exprs, class, &cx, &mut eta_infos);
                     }
                     // if_branch_exprs returns None when a branch omits the param
                     // (no else arm, or incomplete coverage) — skip classification.
@@ -2970,54 +2942,61 @@ pub fn classify_indiv_params(
         }
     }
 
-    // The all-appearances rule decides `LogitProbability` both ways: it also revokes
-    // the two-term pattern's answer for a θ that is read off the probability scale
-    // elsewhere (`F1 = inv_logit(logit(TH) + ETA)`, `FR = F1 * TH`).
-    let prob = probability_scale_thetas(stmts, n_theta, consumers);
-    for (tt, p) in theta_transform.iter_mut().zip(prob) {
-        if p {
-            *tt = ThetaTransform::LogitProbability;
-        } else if *tt == ThetaTransform::LogitProbability {
-            *tt = ThetaTransform::Identity;
-        }
-    }
-    (eta_infos, theta_transform)
+    (eta_infos, scale_thetas(stmts, n_theta, consumers))
 }
 
-/// Per θ: is every one of its appearances in `stmts` `logit(θ)` as a `+`/`-` term of an
-/// `inv_logit` / `expit` argument (or of `x` in the hand-written `1 / (1 + exp(x))`): `inv_logit(logit(TH) + 0.1*WT + ETA)`,
-/// `inv_logit(logit(TH))`, or through an intermediate (`LP = logit(TH) + 0.1*WT`,
-/// `FR = inv_logit(LP + ETA)`). Such a θ lives on the probability scale whatever else
-/// the argument holds, so it is reported `LogitProbability`, which SIR, the
-/// asymptotic draws and Bayes read to keep it inside (0, 1) (#3625).
-/// [`classify_expr`] names only the exact two-term `inv_logit(logit(TH) + ETA)`.
+/// Per θ, the scale every one of its appearances in `stmts` puts it on (#3624, #3625):
+///
+/// - `LogitProbability`: `logit(θ)` as a `+`/`-` term of a logistic argument (that of
+///   `inv_logit` / `expit`, or `-x` in the hand-written `1 / (1 + exp(x))`), whatever
+///   else the argument holds: `inv_logit(logit(TH) + 0.1*WT + ETA)`, `inv_logit(logit(TH))`.
+/// - `Logit`: θ itself as a positive term of a logistic argument: `inv_logit(TH + 0.1*WT + ETA)`.
+/// - `Log`: θ itself as a positive term of an `exp` argument: `exp(TVCL) * exp(ETA_CL)`,
+///   `exp(TVCL + 0.75*log(WT/70) + ETA_CL)`, ETA-free `exp(TVCL)`.
+///
+/// Anything else is `Identity`: a θ also read raw, scaled (`exp(2*TVCL)`) or negated
+/// (`exp(-TVCL)`, whose natural value is `exp(-θ)`). What sits above the argument and the
+/// ETA's label do not matter. SIR, the asymptotic draws and Bayes read `LogitProbability`
+/// to keep such a θ inside (0, 1); `Log` and `Logit` are reported only (`estimate_natural`).
 ///
 /// An intermediate counts as part of the argument when it is assigned once, outside
 /// any `if`, no other block reads it (`consumers`), and every use of it is itself a
-/// `+`/`-` term of an argument or of another such intermediate.
-fn probability_scale_thetas(
+/// term of an argument or of another such intermediate (a positive one on the signed
+/// scales): `ECL = TVCL + ETA_CL`, `CL = exp(ECL)`.
+fn scale_thetas(
     stmts: &[Statement], n_theta: usize, consumers: &HashSet<String>,
-) -> Vec<bool> {
+) -> Vec<crate::types::ThetaTransform> {
+    use crate::types::ThetaTransform;
     let mut assigned: HashMap<String, usize> = HashMap::new();
     count_assignments(stmts, &mut assigned);
     let mut uses: HashMap<String, usize> = HashMap::new();
     let mut total = vec![0usize; n_theta];
-    let mut args: Vec<Expression> = Vec::new();
+    // Each argument with the sign its terms enter the scale with.
+    let mut exp_args: Vec<(Expression, bool)> = Vec::new();
+    let mut logistic_args: Vec<(Expression, bool)> = Vec::new();
+    // The `exp` of a hand-written logistic is not a log scale. The walk is pre-order and
+    // its other nodes are literal `1`s, so it is the next `exp` the walk meets.
+    let mut skip_exp = false;
     visit_stmt_nodes(stmts, &mut |e| match e {
         Expression::Theta(ti) if *ti < n_theta => total[*ti] += 1,
         Expression::Variable(v) => *uses.entry(v.clone()).or_default() += 1,
         Expression::UnaryFn(name, arg) if name == "inv_logit" || name == "expit" => {
-            args.push(arg.as_ref().clone())
+            logistic_args.push((arg.as_ref().clone(), true))
+        }
+        Expression::UnaryFn(name, arg) if name == "exp" => {
+            if !std::mem::take(&mut skip_exp) {
+                exp_args.push((arg.as_ref().clone(), true));
+            }
         }
         _ => {
             if let Some(x) = hand_written_logistic_arg(e) {
-                args.push(x.clone());
+                logistic_args.push((x.clone(), false));
+                skip_exp = true;
             }
         }
     });
-    // Candidate intermediates, shrunk to a fixed point: drop any with a use that is not
-    // a term of an argument or of a surviving intermediate.
-    let mut sums: HashMap<&str, &Expression> = stmts
+    // Candidate intermediates.
+    let sums: HashMap<&str, &Expression> = stmts
         .iter()
         .filter_map(|s| match s {
             Statement::Assign(n, e)
@@ -3028,37 +3007,70 @@ fn probability_scale_thetas(
             _ => None,
         })
         .collect();
-    fn terms_of<'e>(
-        args: &'e [Expression], sums: &HashMap<&str, &'e Expression>,
-    ) -> Vec<&'e Expression> {
+    let bare = |t: &Expression| match t {
+        Expression::Theta(ti) if *ti < n_theta => Some(*ti),
+        _ => None,
+    };
+    let in_logit = |t: &Expression| match t {
+        Expression::UnaryFn(f, inner) if f == "logit" => bare(inner),
+        _ => None,
+    };
+    let count = |args: &[(Expression, bool)],
+                 signed: bool,
+                 hit: &dyn Fn(&Expression) -> Option<usize>| {
+        let terms = scale_terms(args, &sums, signed, &uses);
+        let mut n = vec![0usize; n_theta];
+        for ti in terms.into_iter().filter(|(pos, _)| *pos || !signed).filter_map(|(_, t)| hit(t)) {
+            n[ti] += 1;
+        }
+        n
+    };
+    let prob = count(&logistic_args, false, &in_logit);
+    let logit = count(&logistic_args, true, &bare);
+    let log = count(&exp_args, true, &bare);
+    (0..n_theta)
+        .map(|i| match total[i] {
+            0 => ThetaTransform::Identity,
+            k if prob[i] == k => ThetaTransform::LogitProbability,
+            k if logit[i] == k => ThetaTransform::Logit,
+            k if log[i] == k => ThetaTransform::Log,
+            _ => ThetaTransform::Identity,
+        })
+        .collect()
+}
+
+/// The signed `+`/`-` terms of `args` and of the intermediates in `sums` that survive as
+/// part of them: shrunk to a fixed point, dropping any with a use that is not a term
+/// (a positive one when `signed`) of an argument or of a surviving intermediate. A
+/// survivor's own terms keep their local sign, which is the sign they enter the scale
+/// with when every use of it is positive.
+fn scale_terms<'e>(
+    args: &'e [(Expression, bool)], sums: &HashMap<&str, &'e Expression>, signed: bool,
+    uses: &HashMap<String, usize>,
+) -> Vec<(bool, &'e Expression)> {
+    let mut sums = sums.clone();
+    let terms_of = |sums: &HashMap<&str, &'e Expression>| {
         let mut terms = Vec::new();
-        for e in args.iter().chain(sums.values().copied()) {
-            additive_terms(e, &mut terms);
+        for (e, pos) in args.iter().map(|(e, p)| (e, *p)).chain(sums.values().map(|e| (*e, true))) {
+            additive_terms(e, pos, &mut terms);
         }
         terms
-    }
+    };
     loop {
         let mut term_uses: HashMap<&str, usize> = HashMap::new();
-        for t in terms_of(&args, &sums) {
+        for (pos, t) in terms_of(&sums) {
             if let Expression::Variable(v) = t {
-                *term_uses.entry(v.as_str()).or_default() += 1;
+                if pos || !signed {
+                    *term_uses.entry(v.as_str()).or_default() += 1;
+                }
             }
         }
         let before = sums.len();
         sums.retain(|n, _| term_uses.get(n).is_some_and(|k| uses.get(*n) == Some(k)));
         if sums.len() == before {
-            break;
+            return terms_of(&sums);
         }
     }
-    let mut in_logit = vec![0usize; n_theta];
-    for t in terms_of(&args, &sums) {
-        let Expression::UnaryFn(f, inner) = t else { continue };
-        match inner.as_ref() {
-            Expression::Theta(ti) if f == "logit" && *ti < n_theta => in_logit[*ti] += 1,
-            _ => {}
-        }
-    }
-    (0..n_theta).map(|i| total[i] > 0 && in_logit[i] == total[i]).collect()
 }
 
 /// `x` of `1 / (1 + exp(x))` (either `+` order): the logistic of `-x`, which
@@ -3075,14 +3087,15 @@ fn hand_written_logistic_arg(e: &Expression) -> Option<&Expression> {
     })
 }
 
-/// The operands of a `+`/`-` chain, any association and sign (unary minus is `0 - x`).
-fn additive_terms<'e>(e: &'e Expression, out: &mut Vec<&'e Expression>) {
+/// The operands of a `+`/`-` chain, any association, each with its sign (`positive`
+/// for the chain as a whole; unary minus is `0 - x`).
+fn additive_terms<'e>(e: &'e Expression, positive: bool, out: &mut Vec<(bool, &'e Expression)>) {
     match e {
-        Expression::BinOp(l, BinOp::Add | BinOp::Sub, r) => {
-            additive_terms(l, out);
-            additive_terms(r, out);
+        Expression::BinOp(l, op @ (BinOp::Add | BinOp::Sub), r) => {
+            additive_terms(l, positive, out);
+            additive_terms(r, positive == (*op == BinOp::Add), out);
         }
-        _ => out.push(e),
+        _ => out.push((positive, e)),
     }
 }
 
@@ -3248,7 +3261,7 @@ pub struct EtaScaleCx<'a> {
 /// to `param_name` — one, or one per `if` branch) read.
 ///
 /// `class` is the pattern classifier's answer, when it has one (unanimous across
-/// branches). It names the linked θ and transform for its own ETA, and its type
+/// branches). It names the linked θ for its own ETA, and its type
 /// stands unless it is `Additive`: that answer means the leaf reached the root,
 /// and which variable is the parameter is decided by use, as for a kappa
 /// (`ECL = TVCL + ETA_CL`, `CL = exp(ECL)` is log-normal). Every other ETA —
@@ -3256,7 +3269,6 @@ pub struct EtaScaleCx<'a> {
 /// positional scale and no linked θ (#1656).
 pub fn emit_eta_infos(
     param_name: &str, exprs: &[&Expression], class: Option<ExprClass>, cx: &EtaScaleCx<'_>,
-    theta_transform: &mut Vec<crate::types::ThetaTransform>,
     eta_infos: &mut Vec<crate::types::EtaParamInfo>,
 ) {
     use crate::types::EtaParamType;
@@ -3279,30 +3291,22 @@ pub fn emit_eta_infos(
         if c.param_type == EtaParamType::Additive && c.eta_idx < cx.eta_names.len() {
             c.param_type = scale(c.eta_idx);
             // Resolved by use to another scale: the pattern's θ is the anchor of
-            // the intermediate, not of the parameter, and its (Identity)
-            // transform would contradict the same model written inline
-            // (`exp(TVCL + ETA_CL)` → `Log`). Drop both, as the positional
+            // the intermediate, not of the parameter. Drop it, as the positional
             // entries below do (#1669 review finding 2).
             if c.param_type != EtaParamType::Additive {
                 c.theta_idx = None;
-                c.theta_transform = None;
             }
         } else if c.param_type == EtaParamType::LogNormal && c.eta_idx < cx.eta_names.len() {
             // A log-normal pattern is resolved by use too: `VI = TVV *
             // exp(ETA_V)` matches it, and `V = VI^0.5` makes it custom (#1714).
-            // On a change the θ is the intermediate's anchor and is dropped, but
-            // the transform stays: a `Log` from `exp(TH + ETA)` is θ's own scale,
-            // and how θ is reported does not depend on the ETA's label.
+            // On a change the θ is the intermediate's anchor and is dropped; θ's
+            // transform is `scale_thetas`'s, which does not read the ETA's label.
             c.param_type = scale(c.eta_idx);
             if c.param_type != EtaParamType::LogNormal {
-                // `apply_class` sets a transform only beside a linked θ.
-                if let (Some(ti), Some(tt)) = (c.theta_idx, c.theta_transform) {
-                    theta_transform[ti] = tt;
-                }
                 c.theta_idx = None;
             }
         }
-        apply_class(c, param_name, cx.eta_names, cx.theta_names, theta_transform, eta_infos);
+        apply_class(c, param_name, cx.eta_names, cx.theta_names, eta_infos);
     }
     let mut etas: Vec<usize> = Vec::new();
     for ei in exprs.iter().flat_map(|e| extract_eta_indices(e)) {
@@ -4195,14 +4199,10 @@ pub fn direct_lognormal_eta(expr: &Expression, n_eta_bsv: usize) -> Option<usize
 /// Apply a recognised `ExprClass` to the output vectors.
 pub fn apply_class(
     c: ExprClass, param_name: &str, eta_names: &[String], theta_names: &[String],
-    theta_transform: &mut Vec<crate::types::ThetaTransform>,
     eta_infos: &mut Vec<crate::types::EtaParamInfo>,
 ) {
     if c.eta_idx >= eta_names.len() {
         return;
-    }
-    if let (Some(ti), Some(tt)) = (c.theta_idx, c.theta_transform) {
-        theta_transform[ti] = tt;
     }
     let linked = c.theta_idx.map(|ti| theta_names[ti].clone());
     eta_infos.push(crate::types::EtaParamInfo {
