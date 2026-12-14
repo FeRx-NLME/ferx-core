@@ -1682,7 +1682,7 @@ mod tests {
                 d.message,
                 format!(
                     "Cannot draw parameter uncertainty for F: it is used as \
-                     inv_logit(logit(F) + ETA), so it must lie strictly inside \
+                     logit(F) inside inv_logit, so it must lie strictly inside \
                      (0, 1), but its estimate is {f_hat}."
                 )
             );
@@ -1709,7 +1709,7 @@ mod tests {
         assert_eq!(
             err,
             "Cannot draw parameter uncertainty for F: it is used as \
-             inv_logit(logit(F) + ETA), so it must lie strictly inside \
+             logit(F) inside inv_logit, so it must lie strictly inside \
              (0, 1), but its estimate is 1.2. Declare its upper bound below 1 \
              (e.g. 0.999) and refit."
         );
@@ -1783,7 +1783,7 @@ mod tests {
                 "E_LOGIT_THETA_OUT_OF_RANGE",
                 Some("parameters"),
                 "Cannot draw parameter uncertainty for F: it is used as \
-                 inv_logit(logit(F) + ETA), so it must lie strictly inside \
+                 logit(F) inside inv_logit, so it must lie strictly inside \
                  (0, 1), but its estimate is 1.2. Declare its upper bound below 1 \
                  (e.g. 0.999) and refit."
                     .to_string(),

@@ -2970,7 +2970,48 @@ pub fn classify_indiv_params(
         }
     }
 
+    for ti in probability_scale_thetas(stmts, n_theta) {
+        theta_transform[ti] = ThetaTransform::LogitProbability;
+    }
     (eta_infos, theta_transform)
+}
+
+/// θs every one of whose appearances in `stmts` is `logit(θ)` as a `+`/`-` term of an
+/// `inv_logit` / `expit` argument: `inv_logit(logit(TH) + 0.1*WT + ETA)`,
+/// `inv_logit(logit(TH))`. Such a θ lives on the probability scale whatever else
+/// the argument holds, so it is reported `LogitProbability`, which SIR, the
+/// asymptotic draws and Bayes read to keep it inside (0, 1) (#3625).
+/// [`classify_expr`] names only the exact two-term `inv_logit(logit(TH) + ETA)`.
+fn probability_scale_thetas(stmts: &[Statement], n_theta: usize) -> Vec<usize> {
+    let mut total = vec![0usize; n_theta];
+    let mut in_logit = vec![0usize; n_theta];
+    visit_stmt_nodes(stmts, &mut |e| match e {
+        Expression::Theta(ti) if *ti < n_theta => total[*ti] += 1,
+        Expression::UnaryFn(name, arg) if name == "inv_logit" || name == "expit" => {
+            let mut terms = Vec::new();
+            additive_terms(arg, &mut terms);
+            for t in terms {
+                let Expression::UnaryFn(f, inner) = t else { continue };
+                match inner.as_ref() {
+                    Expression::Theta(ti) if f == "logit" && *ti < n_theta => in_logit[*ti] += 1,
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    });
+    (0..n_theta).filter(|&i| total[i] > 0 && in_logit[i] == total[i]).collect()
+}
+
+/// The operands of a `+`/`-` chain, any association and sign (unary minus is `0 - x`).
+fn additive_terms<'e>(e: &'e Expression, out: &mut Vec<&'e Expression>) {
+    match e {
+        Expression::BinOp(l, BinOp::Add | BinOp::Sub, r) => {
+            additive_terms(l, out);
+            additive_terms(r, out);
+        }
+        _ => out.push(e),
+    }
 }
 
 /// Withdraw a scale label whose random effect enters its scale with a constant coefficient
@@ -37485,3 +37526,7 @@ mod param_consumer_tests;
 #[cfg(test)]
 #[path = "model_parser_case_twins_tests.rs"]
 mod case_twins_tests;
+
+#[cfg(test)]
+#[path = "model_parser_theta_transform_tests.rs"]
+mod theta_transform_tests;
