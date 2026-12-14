@@ -960,6 +960,9 @@ fn time_in_individual_parameters_matches_reconverged_fd() {
 /// #3514: a block `if` on the clock, off at t = 0, on after t = 3 (`TON`, so the switch is
 /// located). Spelled `TIME` or `time`, the recording read the condition at a clock of 0, so the
 /// plan kept the off arm and `∂f/∂η_K` was 0 after the switch; `T` read the time slot.
+/// Every case is measured before any is asserted, so a mutation run reports each one.
+/// Not covered here: a literal switch time (`TIME > 6`, #3523) and an `else` arm, which the
+/// adjoint declines (#3524).
 #[test]
 fn a_block_if_on_the_clock_matches_fd() {
     let src = "[parameters]\n  theta TVK(0.2, 0.001, 5)\n  theta TVV(10, 0.1, 100)\n  \
@@ -969,19 +972,28 @@ fn a_block_if_on_the_clock_matches_fd() {
         d/dt(central) = R\n[scaling]\n  y[CMT=1] = central / V\n[error_model]\n  \
         DV ~ proportional(PROP)\n";
     let dose = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
-    for c in [
+    let gaps: Vec<(&str, f64, f64)> = [
         "TIME > TON",
         "time > TON",
         "T > TON",
         "K > 0 && TIME - 1 > TON - 1",
         "!(TIME <= TON) || K < 0",
-    ] {
+    ]
+    .into_iter()
+    .map(|c| {
         let m = tight(parse_model_string(&src.replace("{C}", c)).unwrap());
         let s = subject(&m, dose.clone(), &[1.0, 2.0, 4.0, 6.0, 12.0, 24.0], &[0.1, -0.05]);
         let (jac, grad) = measure(&m, &s, &[0, 1], c);
-        // Measured at most 8.2e-9 and 4.1e-8 (Linux).
-        assert!(jac < 1e-6 && grad < 1e-6, "{c}: ∂f/∂η {jac:.2e}, gradient {grad:.2e}");
-    }
+        (c, jac, grad)
+    })
+    .collect();
+    // Measured at most 8.2e-9 and 4.1e-8 on Linux and macOS arm64; ~12× headroom.
+    let bad: Vec<String> = gaps
+        .iter()
+        .filter(|&&(_, jac, grad)| !(jac < 1e-7 && grad < 5e-7))
+        .map(|(c, jac, grad)| format!("{c}: ∂f/∂η {jac:.2e}, gradient {grad:.2e}"))
+        .collect();
+    assert!(bad.is_empty(), "{}", bad.join("; "));
 }
 
 // ---- CMT=0 doses ---------------------------------------------------------------------
