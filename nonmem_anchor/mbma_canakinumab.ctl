@@ -1,8 +1,7 @@
 $PROBLEM canakinumab RA MBMA, Bracis et al. 2026 Case Study 2 final model (r03), FOCE-I (#1913)
 ; The NONMEM twin of tests/data/mbma_canakinumab/mbma_canakinumab.ferx.
-; The data are NOT in the repository (CC BY-NC-ND 4.0) and must never be. Copy this
-; file to a run folder OUTSIDE the repository and provision the data there:
-;   python3 tools/mbma_canakinumab_fetch.py --out <run dir>/mbma_canakinumab.csv
+; The data are tests/data/mbma_canakinumab/mbma_canakinumab.csv (licence in the
+; NOTICE.md beside it). Copy that file next to this one to run it:
 ; Written for the anchor image: nm3 mbma_canakinumab.ctl
 ;
 ; NONMEM has no weight on an $OMEGA, so the between-arm kappa is written out by
