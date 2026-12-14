@@ -13,8 +13,8 @@ low-dimensional neural ODEs (`[dynamics_nn]`), is **not in this release**: a
 model file containing a `[dynamics_nn]` block is rejected with
 `E_UNKNOWN_BLOCK`.
 
-This page is the landing point: it explains which extension fits which
-modeling problem. Detailed reference pages for each block sit beneath it.
+This page explains when the neural-network block fits a modeling problem.
+The [`[covariate_nn]`](covariate-nn.qmd) page is its full reference.
 
 ## TL;DR — which one do I need?
 
@@ -27,13 +27,9 @@ modeling problem. Detailed reference pages for each block sit beneath it.
 If you also need *structural uncertainty* — system noise that accumulates
 between observations regardless of covariates or dynamics — see
 [`[diffusion]`](diffusion.qmd) (SDE / Extended Kalman Filter). It is
-orthogonal to either neural-network mechanism.
+orthogonal to the neural-network block.
 
-## Two extension points, two papers
-
-ferx-core integrates neural networks at two different layers of the model
-pipeline, motivated by two distinct papers in the pharmacometrics
-literature:
+## The extension point
 
 ### `[covariate_nn]` — Deep Compartment Models (DCM)
 

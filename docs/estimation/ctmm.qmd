@@ -118,7 +118,7 @@ The **minimal CTMM** (`type = mctmm`) is available as parse-time sugar for the C
 (see [the model-file page](../model-file/markov-model.qmd#minimal-ctmm-type-mctmm)), so it
 gets the same estimators, the analytic η-gradient and the drug-driven route. The
 discrete-time Markov model (`type = dtmm`) has its own page,
-[Discrete-time Markov models](dtmm.qmd). This release fits CTMM only: `simulate()` and `predict()` refuse a CTMM endpoint with `E_CTMM_UNSUPPORTED` (#820).
+[Discrete-time Markov models](dtmm.qmd). This release fits CTMM only (#820): `simulate()` refuses a CTMM endpoint with `E_CTMM_UNSUPPORTED`, and `predict()` refuses a model whose only endpoint is CTMM; on a model with continuous and CTMM endpoints `predict()` returns the continuous rows only.
 
 ## Minimal CTMM validation
 

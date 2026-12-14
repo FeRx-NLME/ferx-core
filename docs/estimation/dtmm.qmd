@@ -106,7 +106,7 @@ refuses a population with none with `E_DTMM_UNSUPPORTED`.
 
 - A transition probability may not read an ODE model state (a drug-driven DTMM is refused at
   parse): a drug amount read at a record needs NONMEM's same-`TIME` record order against
-  doses, which ferx does not yet carry
+  doses, which ferx does not carry in this release
   ([#2510](https://github.com/FeRx-NLME/ferx-core/issues/2510)). A drug-driven transition
   model can be fitted as a `type = ctmm`.
 - A time-varying covariate is refused on a subject that also carries `[event_model]` rows,

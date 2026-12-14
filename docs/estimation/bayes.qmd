@@ -278,7 +278,7 @@ On the log scale a draw above 1 could be accepted when the upper bound is above
 θ must start strictly inside (0, 1). The θ the conjugate mu-reference move draws have a flat
 prior on their linear scale (log θ for a typical value, θ for a covariate
 coefficient). All θ priors are truncated to the declared bounds.
-This release has no way to set these priors in the `.ferx` file; the `[priors]` block applies to MAP / penalized ML, not to `method = bayes`.
+In this release the θ and σ priors above cannot be changed; `bayes_omega_prior` (in `[fit_options]`, above) picks the Ω prior. A `[priors]` block with `method = bayes` is refused (`E_PRIOR_METHOD_UNSUPPORTED`): it is read by MAP / penalized ML only.
 
 ## Validation
 

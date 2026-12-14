@@ -26,7 +26,7 @@ or only in an example carry their label here rather than in a per-page banner.
 | **stable** | Well-tested functionality with proven stability across diverse datasets and estimation options. Performance is comparable to (or better than) gold standard NLME engines (NONMEM, Monolix). Safe for production use. |
 | **beta** | Stable in limited testing and across a range of fit settings, but some caution is warranted before relying on it in production on unseen datasets. Validate against a reference where you can. |
 | **experimental** | New functionality tested only on a single example or a small handful of (often toy) examples. Behaviour and syntax may change. Results should be treated as provisional and validated carefully. |
-| **alpha** | Used for the model-search tools (`ferx-tools` / `ferx-search`) only. Each fit inside a search uses the engine features at their own label, but the search procedure itself (candidate generation, ranking, stopping rules) has been checked on few examples, and its options and output may change between releases. Treat a search result as a proposal to review, not a final model. No runtime warning. |
+| **alpha** | For the model-search tools (`ferx-tools` / `ferx-search`) only. It rates the search procedure (candidate generation, ranking, stopping rules), not the fits inside it, which carry the labels of the engine features they use. It is not a rank below **experimental**: it says the procedure's options and output may change between releases, so treat a search result as a proposal to review, not a final model. No runtime warning. |
 
 These labels describe ferx-core's *current* state and will move upward as
 features accumulate testing and cross-validation. Most of ferx-core is currently
