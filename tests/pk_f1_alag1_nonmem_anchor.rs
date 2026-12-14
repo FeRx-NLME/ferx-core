@@ -64,12 +64,13 @@ fn population(advan: &str, walk: bool) -> Population {
     for (i, l) in lines.enumerate() {
         out.push_str(&format!("{l},{}\n", 60 + i % 7));
     }
-    let path =
-        std::env::temp_dir().join(format!("ferx_3620_{advan}_walk_{}.csv", std::process::id()));
+    // A directory per call: the tests run in parallel and read the same `advan`, so a
+    // path shared across calls is rewritten and removed under a concurrent reader
+    // (`Missing ID column`, PR #3628 CI).
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("{advan}_walk.csv"));
     std::fs::write(&path, out).unwrap();
-    let pop = read_nonmem_csv(&path, None, None).expect("dataset loads");
-    let _ = std::fs::remove_file(&path);
-    pop
+    read_nonmem_csv(&path, None, None).expect("dataset loads")
 }
 
 fn preds(model: &CompiledModel, pop: &Population) -> Vec<f64> {
