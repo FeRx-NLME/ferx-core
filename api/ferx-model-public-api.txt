@@ -1068,8 +1068,8 @@ pub ferx_model::pk::event_driven::EventSchedule::dose_lagtimes: alloc::vec::Vec<
 pub ferx_model::pk::event_driven::EventSchedule::events: alloc::vec::Vec<ferx_model::pk::event_driven::Event>
 impl ferx_model::pk::event_driven::EventSchedule
 pub fn ferx_model::pk::event_driven::EventSchedule::for_subject(subject: &ferx_model::types::Subject, pk_model: ferx_model::types::PkModel, doses: &[ferx_model::types::DoseEvent], dose_lagtimes: &[f64]) -> Self
-pub fn ferx_model::pk::event_driven::event_driven_predictions(pk_model: ferx_model::types::PkModel, map: &ferx_model::types::DoseAttrMap, subject: &ferx_model::types::Subject, pk_at_dose: &[ferx_model::types::PkParams], pk_at_obs: &[ferx_model::types::PkParams], pk_at_pk_only: &[ferx_model::types::PkParams]) -> alloc::vec::Vec<f64>
-pub fn ferx_model::pk::event_driven::event_driven_predictions_with_schedule(pk_model: ferx_model::types::PkModel, map: &ferx_model::types::DoseAttrMap, subject: &ferx_model::types::Subject, schedule: &ferx_model::pk::event_driven::EventSchedule, pk_at_dose: &[ferx_model::types::PkParams], pk_at_obs: &[ferx_model::types::PkParams], pk_at_pk_only: &[ferx_model::types::PkParams]) -> alloc::vec::Vec<f64>
+pub fn ferx_model::pk::event_driven::event_driven_predictions(pk_model: ferx_model::types::PkModel, subject: &ferx_model::types::Subject, pk_at_dose: &[ferx_model::types::PkParams], pk_at_obs: &[ferx_model::types::PkParams], pk_at_pk_only: &[ferx_model::types::PkParams]) -> alloc::vec::Vec<f64>
+pub fn ferx_model::pk::event_driven::event_driven_predictions_with_schedule(pk_model: ferx_model::types::PkModel, subject: &ferx_model::types::Subject, schedule: &ferx_model::pk::event_driven::EventSchedule, pk_at_dose: &[ferx_model::types::PkParams], pk_at_obs: &[ferx_model::types::PkParams], pk_at_pk_only: &[ferx_model::types::PkParams]) -> alloc::vec::Vec<f64>
 pub fn ferx_model::pk::event_driven::profile_report()
 pub fn ferx_model::pk::event_driven::supports_event_driven(pk_model: ferx_model::types::PkModel) -> bool
 pub enum ferx_model::pk::ode_template::EliminationForm
@@ -1135,12 +1135,12 @@ pub ferx_model::pk::EventPkParams::reset: alloc::vec::Vec<ferx_model::types::PkP
 impl ferx_model::pk::EventPkParams
 pub fn ferx_model::pk::EventPkParams::with_capacity_for(subject: &ferx_model::types::Subject) -> Self
 pub fn ferx_model::pk::add_analytical_init(model: &ferx_model::types::CompiledModel, subject: &ferx_model::types::Subject, theta: &[f64], eta: &[f64], preds: &mut [f64])
-pub fn ferx_model::pk::analytical_state_at_times(pk_model: ferx_model::types::PkModel, map: &ferx_model::types::DoseAttrMap, subject: &ferx_model::types::Subject, pk_params: &ferx_model::types::PkParams, times: &[f64]) -> alloc::vec::Vec<alloc::vec::Vec<f64>>
+pub fn ferx_model::pk::analytical_state_at_times(pk_model: ferx_model::types::PkModel, subject: &ferx_model::types::Subject, pk_params: &ferx_model::types::PkParams, times: &[f64]) -> alloc::vec::Vec<alloc::vec::Vec<f64>>
 pub fn ferx_model::pk::apply_analytic_readout(model: &ferx_model::types::CompiledModel, subject: &ferx_model::types::Subject, theta: &[f64], eta: &[f64], preds: &mut [f64])
 pub fn ferx_model::pk::apply_scaling(model: &ferx_model::types::CompiledModel, subject: &ferx_model::types::Subject, theta: &[f64], eta: &[f64], preds: &mut [f64])
 pub fn ferx_model::pk::compute_event_pk_params(model: &ferx_model::types::CompiledModel, subject: &ferx_model::types::Subject, theta: &[f64], eta: &[f64]) -> ferx_model::pk::EventPkParams
 pub fn ferx_model::pk::compute_event_pk_params_into(model: &ferx_model::types::CompiledModel, subject: &ferx_model::types::Subject, theta: &[f64], eta: &[f64], out: &mut ferx_model::pk::EventPkParams)
-pub fn ferx_model::pk::compute_predictions(pk_model: ferx_model::types::PkModel, map: &ferx_model::types::DoseAttrMap, subject: &ferx_model::types::Subject, pk_params: &ferx_model::types::PkParams) -> alloc::vec::Vec<f64>
+pub fn ferx_model::pk::compute_predictions(pk_model: ferx_model::types::PkModel, subject: &ferx_model::types::Subject, pk_params: &ferx_model::types::PkParams) -> alloc::vec::Vec<f64>
 pub fn ferx_model::pk::compute_predictions_ode(ode_spec: &ferx_model::ode::OdeSpec, subject: &ferx_model::types::Subject, pk_params_flat: &[f64], theta: &[f64], eta: &[f64]) -> alloc::vec::Vec<f64>
 pub fn ferx_model::pk::compute_predictions_with_states(model: &ferx_model::types::CompiledModel, subject: &ferx_model::types::Subject, theta: &[f64], eta: &[f64]) -> (alloc::vec::Vec<f64>, alloc::vec::Vec<alloc::vec::Vec<f64>>)
 pub fn ferx_model::pk::compute_predictions_with_tv(model: &ferx_model::types::CompiledModel, subject: &ferx_model::types::Subject, theta: &[f64], eta: &[f64]) -> alloc::vec::Vec<f64>
@@ -1157,8 +1157,8 @@ pub fn ferx_model::pk::one_cpt_oral_f_ss(dose: &ferx_model::types::DoseEvent, t:
 pub fn ferx_model::pk::one_cpt_oral_ss(dose: &ferx_model::types::DoseEvent, t: f64, cl: f64, v: f64, ka: f64) -> f64
 pub fn ferx_model::pk::one_cpt_predict(dose: &ferx_model::types::DoseEvent, t: f64, cl: f64, v: f64, ka: core::option::Option<f64>, f_bio: core::option::Option<f64>) -> f64
 pub fn ferx_model::pk::one_cpt_transit_f(dose: &ferx_model::types::DoseEvent, t: f64, cl: f64, v: f64, n: f64, mtt: f64, f_bio: f64) -> f64
-pub fn ferx_model::pk::predict_all_states(pk_model: ferx_model::types::PkModel, map: &ferx_model::types::DoseAttrMap, subject: &ferx_model::types::Subject, pk_params: &ferx_model::types::PkParams) -> alloc::vec::Vec<alloc::vec::Vec<f64>>
-pub fn ferx_model::pk::predict_concentration(pk_model: ferx_model::types::PkModel, map: &ferx_model::types::DoseAttrMap, doses: &[ferx_model::types::DoseEvent], t: f64, pk_params: &ferx_model::types::PkParams) -> f64
+pub fn ferx_model::pk::predict_all_states(pk_model: ferx_model::types::PkModel, subject: &ferx_model::types::Subject, pk_params: &ferx_model::types::PkParams) -> alloc::vec::Vec<alloc::vec::Vec<f64>>
+pub fn ferx_model::pk::predict_concentration(pk_model: ferx_model::types::PkModel, doses: &[ferx_model::types::DoseEvent], t: f64, pk_params: &ferx_model::types::PkParams) -> f64
 pub fn ferx_model::pk::predict_iov(model: &ferx_model::types::CompiledModel, subject: &ferx_model::types::Subject, theta: &[f64], eta_bsv: &[f64], kappas: &[alloc::vec::Vec<f64>]) -> alloc::vec::Vec<f64>
 pub fn ferx_model::pk::three_cpt_infusion(dose: &ferx_model::types::DoseEvent, t: f64, cl: f64, v1: f64, q2: f64, v2: f64, q3: f64, v3: f64) -> f64
 pub fn ferx_model::pk::three_cpt_infusion_ss(dose: &ferx_model::types::DoseEvent, t: f64, cl: f64, v1: f64, q2: f64, v2: f64, q3: f64, v3: f64) -> f64
@@ -2710,7 +2710,7 @@ pub fn ferx_model::types::DoseAttrMap::has_indexed_attr(&self, attr: ferx_model:
 pub fn ferx_model::types::DoseAttrMap::indexed_slot(&self, attr: ferx_model::types::DoseAttr, cmt: usize) -> core::option::Option<usize>
 pub fn ferx_model::types::DoseAttrMap::insert(&mut self, attr: ferx_model::types::DoseAttr, cmt: usize, slot: usize)
 pub fn ferx_model::types::DoseAttrMap::is_empty(&self) -> bool
-pub fn ferx_model::types::DoseAttrMap::lag_slot(&self, cmt: usize) -> core::option::Option<usize>
+pub fn ferx_model::types::DoseAttrMap::lag_slot(&self, cmt: usize) -> usize
 pub fn ferx_model::types::DoseAttrMap::lagtime(&self, cmt: usize, params: &[f64]) -> f64
 pub fn ferx_model::types::DoseAttrMap::mark_prediction_path_read(&mut self, attr: ferx_model::types::DoseAttr, cmt: usize, name: &str)
 pub fn ferx_model::types::DoseAttrMap::prediction_path_read(&self, attr: ferx_model::types::DoseAttr, cmt: usize) -> core::option::Option<&str>

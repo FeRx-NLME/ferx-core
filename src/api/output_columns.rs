@@ -1061,9 +1061,8 @@ pub(crate) fn compute_extra_output_columns(
                                 // Time-independent params: one snapshot (t=0) is exact
                                 // across the grid (uses_time handled above).
                                 let pk_j = (model.pk_param_fn)(theta, grid_eta_full, grid_cov, 0.0);
-                                crate::pk::analytical_state_at_times(
+                                model.active_dose_attr_map().analytical_state_at_times(
                                     model.pk_model,
-                                    model.active_dose_attr_map(),
                                     subject,
                                     &pk_j,
                                     &grid_times,

@@ -346,7 +346,7 @@ fn an_implied_doses_parent_lag_is_part_of_the_canonical_dose_snapshot() {
     let decisions = vec![0.0, 12.0, 24.0];
     let (eta_occ, decision_pk, mut event_pk) =
         canonical_iov(&model, &params, &subject, &eta_slice, &decisions);
-    let lag = model.active_dose_attr_map().lag_slot(1).expect("lag slot");
+    let lag = model.active_dose_attr_map().lag_slot(1);
     assert_eq!(
         (event_pk.dose[0].values[lag], event_pk.dose[1].values[lag]),
         (2.0, 2.0),

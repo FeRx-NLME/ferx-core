@@ -1918,7 +1918,7 @@ fn an_addl_implied_dose_lag_from_its_parent_matches_reconverged_fd() {
         let s = addl_implied_lag_subject(&model, tv);
         if !iov {
             // The copy is live: the parent's lag is half the governing record's.
-            let lag = model.active_dose_attr_map().lag_slot(1).expect("lag slot");
+            let lag = model.active_dose_attr_map().lag_slot(1);
             let theta = &model.default_params.theta;
             assert_implied_lag_is_the_parents(&model, &s, theta, lag, &label);
             let params = moved_params(&model);
@@ -8419,15 +8419,9 @@ fn ss_bolus_with_a_lag_past_ii_matches_reconverged_fd() {
         );
         let pk_p =
             (model.pk_param_fn)(&model.default_params.theta, &[0.0; 2], &HashMap::new(), 0.0);
-        let states = crate::pk::predict_all_states(model.pk_model, &Default::default(), &s, &pk_p);
+        let states = crate::pk::predict_all_states(model.pk_model, &s, &pk_p);
         for (&t, st) in s.obs_times.iter().zip(&states) {
-            let c = crate::pk::predict_concentration(
-                model.pk_model,
-                &Default::default(),
-                &s.doses,
-                t,
-                &pk_p,
-            );
+            let c = crate::pk::predict_concentration(model.pk_model, &s.doses, t, &pk_p);
             let central = if pk == two { st[0] } else { *st.last().unwrap() };
             assert!(
                 (central - c).abs() <= 1e-10 * c.abs(),

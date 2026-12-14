@@ -697,7 +697,7 @@ pub(crate) fn analytic_readout_at(
     // a depot-referencing readout are rejected up front (`reject_depot_readout_with_resets`).
     let depot_amts: Option<Vec<f64>> = if need_depot {
         let times: Vec<f64> = points.iter().map(|p| p.depot_time).collect();
-        let states = analytical_state_at_times(
+        let states = analytical_state_at_times_with_map(
             model.pk_model,
             model.active_dose_attr_map(),
             subject,
@@ -1339,7 +1339,7 @@ pub fn parent_dose_attr_copies<'a>(
         let dose = &subject.doses[k];
         let cmt = dose.cmt_1based();
         let attrs = PARENT_DOSE_ATTRS.iter().filter_map(move |&attr| match attr {
-            crate::types::DoseAttr::Lag => map.lag_slot(cmt),
+            crate::types::DoseAttr::Lag => map.lag_slot_of(cmt),
             other => map.indexed_slot(other, cmt),
         });
         let route_lags =
@@ -1857,7 +1857,7 @@ pub fn predict_iov_in<K: AsRef<[f64]>>(
                 }
                 // A resolved modeled dose rebuilds the schedule from per-record slices:
                 // the snapshots each record reads, written out.
-                _ => event_driven::event_driven_predictions(
+                _ => event_driven::event_driven_predictions_with_map(
                     model.pk_model,
                     model.active_dose_attr_map(),
                     &resolved,
@@ -1867,7 +1867,7 @@ pub fn predict_iov_in<K: AsRef<[f64]>>(
                 ),
             }
         } else if let (std::borrow::Cow::Borrowed(_), Some(sched)) = (&resolved, schedule) {
-            event_driven::event_driven_predictions_with_schedule(
+            event_driven::event_driven_predictions_with_schedule_with_map(
                 model.pk_model,
                 model.active_dose_attr_map(),
                 &resolved,
@@ -1877,7 +1877,7 @@ pub fn predict_iov_in<K: AsRef<[f64]>>(
                 pk_only_params.as_slice(),
             )
         } else {
-            event_driven::event_driven_predictions(
+            event_driven::event_driven_predictions_with_map(
                 model.pk_model,
                 model.active_dose_attr_map(),
                 &resolved,
@@ -2006,6 +2006,15 @@ pub fn superposition_arrival_non_finite(
     doses.iter().any(|d| !(d.time + map.lagtime_for_dose(d, &pk_params.values)).is_finite())
 }
 
+/// `predict_concentration_with_map` for a model with no compartment-indexed dose attributes: the
+/// bare `F` / lag in the parameters apply to doses into compartment 1 (and `CMT=0`) only,
+/// every other dose taking F = 1 and no lag (#3620).
+pub fn predict_concentration(
+    pk_model: PkModel, doses: &[DoseEvent], t: f64, pk_params: &PkParams,
+) -> f64 {
+    predict_concentration_with_map(pk_model, &DoseAttrMap::default(), doses, t, pk_params)
+}
+
 /// Predict concentration at a given time for a subject by superposition over all prior
 /// doses. Each dose takes its own compartment's bioavailability and lag through `map`
 /// (the bare `f=`/`lagtime=` are compartment 1's, #3620); the lag shifts the dose's start
@@ -2017,7 +2026,7 @@ pub fn superposition_arrival_non_finite(
 /// previous interval's tail (last pulse at `dose.time − crate::dosing::ss_seed_phase`).
 /// Matches NONMEM `ALAG1` + `SS=1` (7.5 to 5 significant figures; 7.6.0 for the
 /// `lagtime ≥ II` clamp, `nonmem_anchor/results/ss_lag_ge_ii`).
-pub fn predict_concentration(
+pub(crate) fn predict_concentration_with_map(
     pk_model: PkModel, map: &DoseAttrMap, doses: &[DoseEvent], t: f64, pk_params: &PkParams,
 ) -> f64 {
     // A non-finite arrival makes the whole subject non-finite — see
@@ -2281,10 +2290,19 @@ pub fn single_dose_states(
     state
 }
 
+/// `analytical_state_at_times_with_map` for a model with no compartment-indexed dose attributes: the
+/// bare `F` / lag in the parameters apply to doses into compartment 1 (and `CMT=0`) only,
+/// every other dose taking F = 1 and no lag (#3620).
+pub fn analytical_state_at_times(
+    pk_model: PkModel, subject: &Subject, pk_params: &PkParams, times: &[f64],
+) -> Vec<Vec<f64>> {
+    analytical_state_at_times_with_map(pk_model, &DoseAttrMap::default(), subject, pk_params, times)
+}
+
 /// Compute the full compartment state vector at arbitrary `times` for an analytical model
 /// (`[k]` is the state at `times[k]`), with `predict_concentration`'s lagtime/SS logic.
 /// Used by `compute_extra_output_columns` and [`predict_all_states`].
-pub fn analytical_state_at_times(
+pub(crate) fn analytical_state_at_times_with_map(
     pk_model: PkModel, map: &DoseAttrMap, subject: &Subject, pk_params: &PkParams, times: &[f64],
 ) -> Vec<Vec<f64>> {
     debug_assert!(
@@ -2500,12 +2518,21 @@ pub fn twin_states_on_grid(
     walk.map(ode, subject, readouts, volumes, states)
 }
 
+/// `predict_all_states_with_map` for a model with no compartment-indexed dose attributes: the
+/// bare `F` / lag in the parameters apply to doses into compartment 1 (and `CMT=0`) only,
+/// every other dose taking F = 1 and no lag (#3620).
+pub fn predict_all_states(
+    pk_model: PkModel, subject: &Subject, pk_params: &PkParams,
+) -> Vec<Vec<f64>> {
+    predict_all_states_with_map(pk_model, &DoseAttrMap::default(), subject, pk_params)
+}
+
 /// Superposition of compartment states at each `subject.obs_times`
 /// ([`analytical_state_at_times`]).
-pub fn predict_all_states(
+pub(crate) fn predict_all_states_with_map(
     pk_model: PkModel, map: &DoseAttrMap, subject: &Subject, pk_params: &PkParams,
 ) -> Vec<Vec<f64>> {
-    analytical_state_at_times(pk_model, map, subject, pk_params, &subject.obs_times)
+    analytical_state_at_times_with_map(pk_model, map, subject, pk_params, &subject.obs_times)
 }
 
 /// Compute predictions AND full compartment states for all observations:
@@ -2605,18 +2632,30 @@ pub fn compute_predictions_with_states(
                 // wrong (#375).
                 vec![]
             } else {
-                predict_all_states(model.pk_model, model.active_dose_attr_map(), &resolved, &pk)
+                predict_all_states_with_map(
+                    model.pk_model,
+                    model.active_dose_attr_map(),
+                    &resolved,
+                    &pk,
+                )
             }
         };
         (ipred, states)
     }
 }
 
+/// `compute_predictions_with_map` for a model with no compartment-indexed dose attributes: the
+/// bare `F` / lag in the parameters apply to doses into compartment 1 (and `CMT=0`) only,
+/// every other dose taking F = 1 and no lag (#3620).
+pub fn compute_predictions(pk_model: PkModel, subject: &Subject, pk_params: &PkParams) -> Vec<f64> {
+    compute_predictions_with_map(pk_model, &DoseAttrMap::default(), subject, pk_params)
+}
+
 /// Compute predictions for all observation times of a subject.
 /// Uses analytical equations for standard PK models, or delegates to ODE solver
 /// when an OdeSpec is provided.
 /// `map` resolves each dose's bioavailability and lag by compartment (#3620).
-pub fn compute_predictions(
+pub(crate) fn compute_predictions_with_map(
     pk_model: PkModel, map: &DoseAttrMap, subject: &Subject, pk_params: &PkParams,
 ) -> Vec<f64> {
     compute_predictions_recycle(pk_model, map, subject, pk_params, Vec::new())
@@ -2645,7 +2684,7 @@ pub fn compute_predictions_recycle(
         let pk_dose = vec![*pk_params; subject.doses.len()];
         let pk_obs = vec![*pk_params; subject.obs_times.len()];
         let pk_pk_only = vec![*pk_params; subject.pk_only_times.len()];
-        return event_driven::event_driven_predictions(
+        return event_driven::event_driven_predictions_with_map(
             pk_model,
             map,
             subject,
@@ -2659,7 +2698,7 @@ pub fn compute_predictions_recycle(
         subject
             .obs_times
             .iter()
-            .map(|&t| predict_concentration(pk_model, map, &subject.doses, t, pk_params)),
+            .map(|&t| predict_concentration_with_map(pk_model, map, &subject.doses, t, pk_params)),
     );
     out
 }
@@ -2923,7 +2962,7 @@ pub fn compute_predictions_with_tv_recycle_with_schedule(
         if let (std::borrow::Cow::Borrowed(_), Some(sched)) = (&resolved, schedule) {
             // Nothing was resolved (all doses already `Fixed`) → the cached schedule
             // is valid, reuse it.
-            event_driven::event_driven_predictions_with_schedule(
+            event_driven::event_driven_predictions_with_schedule_with_map(
                 model.pk_model,
                 model.active_dose_attr_map(),
                 &resolved,
@@ -2936,7 +2975,7 @@ pub fn compute_predictions_with_tv_recycle_with_schedule(
             // A modeled dose was resolved (or no cache) → rebuild the schedule from
             // the resolved subject (a cache built from the unresolved subject reads
             // `duration == 0`, and modeled duration is η-dependent anyway).
-            event_driven::event_driven_predictions(
+            event_driven::event_driven_predictions_with_map(
                 model.pk_model,
                 model.active_dose_attr_map(),
                 &resolved,

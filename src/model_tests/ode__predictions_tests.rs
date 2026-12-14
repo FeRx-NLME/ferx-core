@@ -11570,13 +11570,7 @@ mod lag_arrival_read_1226 {
         let an: Vec<f64> = t_obs
             .iter()
             .map(|&t| {
-                crate::pk::predict_concentration(
-                    PkModel::OneCptIv,
-                    &Default::default(),
-                    &subject.doses,
-                    t,
-                    &mk(pkv),
-                ) * V
+                crate::pk::predict_concentration(PkModel::OneCptIv, &subject.doses, t, &mk(pkv)) * V
             })
             .collect();
         [

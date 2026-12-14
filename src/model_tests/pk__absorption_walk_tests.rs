@@ -503,10 +503,8 @@ fn walk_reduces_to_the_static_superposition_including_states() {
             Some(&mut states),
         )
         .unwrap_or_else(|| panic!("{name}: inside the domain"));
-        let want =
-            crate::pk::compute_predictions(model.pk_model, &Default::default(), subject, &pk);
-        let want_states =
-            crate::pk::predict_all_states(model.pk_model, &Default::default(), subject, &pk);
+        let want = crate::pk::compute_predictions(model.pk_model, subject, &pk);
+        let want_states = crate::pk::predict_all_states(model.pk_model, subject, &pk);
         let ipred_err = worst_rel(&walk, &want);
         let mut state_err = 0.0_f64;
         for (j, (got, exp)) in states.iter().zip(&want_states).enumerate() {
@@ -1451,8 +1449,7 @@ fn walk_and_static_closed_form_agree_on_a_constant_nan_clearance() {
         let mut pk =
             (model.pk_param_fn)(&theta, &[ETA_V, 0.0, 0.0, 0.0, 0.0], &subject.covariates, 0.0);
         pk.values[crate::types::PK_IDX_CL] = f64::NAN;
-        let superposition =
-            crate::pk::compute_predictions(model.pk_model, &Default::default(), &subject, &pk);
+        let superposition = crate::pk::compute_predictions(model.pk_model, &subject, &pk);
         assert!(
             superposition.iter().all(|p| p.is_nan()),
             "{name}: the static closed form must serve NaN: {superposition:?}"

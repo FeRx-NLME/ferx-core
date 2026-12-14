@@ -1104,12 +1104,12 @@ impl DoseAttrMap {
         }
     }
 
-    /// [`Self::lag_slot`] for the dose `d`: a dose lowered from a route-lagged zero-order
+    /// `lag_slot_of` for the dose `d`: a dose lowered from a route-lagged zero-order
     /// compartment lags by the route's `lag=` slot (its lag now lives on the dose); every other
     /// dose by its compartment's lag. `None` when the dose carries no lag (lag 0, no tangent).
     /// The one reader every dose-lag consumer goes through.
     pub(crate) fn lag_slot_for_dose(&self, d: &DoseEvent) -> Option<usize> {
-        self.lowered_dose_lag_slot(d).or_else(|| self.lag_slot(d.cmt_raw()))
+        self.lowered_dose_lag_slot(d).or_else(|| self.lag_slot_of(d.cmt_raw()))
     }
 
     /// [`Self::lagtime`] for the dose `d` ([`Self::lag_slot_for_dose`]).
@@ -1142,10 +1142,18 @@ impl DoseAttrMap {
         self.slot_or_bare(DoseAttr::F, cmt, PK_IDX_F)
     }
 
-    /// The PkParams slot holding the lag time for a dose into 1-based `cmt`: `ALAG{cmt}` if
+    /// The PkParams slot a lag time for 1-based `cmt` is stored in: `ALAG{cmt}` if
+    /// compartment-indexed, else the bare `PK_IDX_LAGTIME`. The bare slot is compartment 1's
+    /// only (#3620), so for any other compartment without `ALAG{cmt}` it holds no lag that
+    /// compartment's doses take; read the applied lag with [`Self::lagtime`].
+    pub fn lag_slot(&self, cmt: usize) -> usize {
+        self.indexed_slot(DoseAttr::Lag, cmt).unwrap_or(PK_IDX_LAGTIME)
+    }
+
+    /// The PkParams slot holding the lag time a dose into 1-based `cmt` takes: `ALAG{cmt}` if
     /// declared, else the bare `PK_IDX_LAGTIME` for compartment 1 only, else `None` (no lag).
     /// Single-sources the slot resolution every value and derivative path reads (#3620).
-    pub fn lag_slot(&self, cmt: usize) -> Option<usize> {
+    pub(crate) fn lag_slot_of(&self, cmt: usize) -> Option<usize> {
         self.slot_or_bare(DoseAttr::Lag, cmt, PK_IDX_LAGTIME)
     }
 
@@ -1155,9 +1163,9 @@ impl DoseAttrMap {
         read_slot_or(self.f_slot(cmt), params, 1.0)
     }
 
-    /// Lag time for a dose into 1-based `cmt` ([`Self::lag_slot`]); 0.0 when no slot applies.
+    /// Lag time for a dose into 1-based `cmt` (`lag_slot_of`: `ALAG{cmt}`, else the bare lag for compartment 1 only); 0.0 when no slot applies.
     pub fn lagtime(&self, cmt: usize, params: &[f64]) -> f64 {
-        read_slot_or(self.lag_slot(cmt), params, 0.0)
+        read_slot_or(self.lag_slot_of(cmt), params, 0.0)
     }
 
     /// `attr`'s slot for `cmt`: the indexed entry, else `bare_slot` when `cmt` takes the bare

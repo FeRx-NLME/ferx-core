@@ -702,7 +702,7 @@ fn iv_bolus_and_infusion_apply_f_matching_nonmem_closed_form() {
     let amt = 100.0;
     let doses = vec![bolus_dose(0.0, amt)];
     for &t in &[0.25_f64, 1.0, 4.0, 12.0] {
-        let got = predict_concentration(PkModel::OneCptIv, &Default::default(), &doses, t, &pk);
+        let got = predict_concentration(PkModel::OneCptIv, &doses, t, &pk);
         let want = f * amt / v * (-k * t).exp();
         assert_relative_eq!(got, want, max_relative = 1e-12);
     }
@@ -713,7 +713,7 @@ fn iv_bolus_and_infusion_apply_f_matching_nonmem_closed_form() {
     let t_inf = f * amt / rate;
     let doses = vec![DoseEvent::new(0.0, amt, 1, rate, false, 0.0)];
     for &t in &[1.0_f64, 4.0, 8.0] {
-        let got = predict_concentration(PkModel::OneCptIv, &Default::default(), &doses, t, &pk);
+        let got = predict_concentration(PkModel::OneCptIv, &doses, t, &pk);
         let want = if t <= t_inf {
             rate / cl * (1.0 - (-k * t).exp())
         } else {
@@ -770,12 +770,12 @@ fn consumes_pk_slot_matches_solver() {
         PkModel::ThreeCptIv,
         PkModel::ThreeCptOral,
     ] {
-        let c0 = predict_concentration(model, &Default::default(), &doses, t, &baseline());
+        let c0 = predict_concentration(model, &doses, t, &baseline());
         assert!(c0 > 0.0, "{model:?}: baseline concentration should be positive");
         for &slot in &named_slots {
             let mut perturbed = baseline();
             perturbed.values[slot] *= 5.0;
-            let c1 = predict_concentration(model, &Default::default(), &doses, t, &perturbed);
+            let c1 = predict_concentration(model, &doses, t, &perturbed);
             if model.consumes_pk_slot(slot) {
                 assert!(
                     (c1 - c0).abs() > 1e-9,
@@ -797,7 +797,7 @@ fn consumes_pk_slot_matches_solver() {
 fn test_superposition_single_dose() {
     let doses = vec![bolus_dose(0.0, 1000.0)];
     let pk = make_pk_params(10.0, 100.0);
-    let c = predict_concentration(PkModel::OneCptIv, &Default::default(), &doses, 0.0, &pk);
+    let c = predict_concentration(PkModel::OneCptIv, &doses, 0.0, &pk);
     assert_relative_eq!(c, 10.0, epsilon = 1e-10);
 }
 
@@ -808,7 +808,7 @@ fn test_superposition_two_doses() {
     let k: f64 = 10.0 / 100.0;
 
     // At t=10, first dose has decayed, second dose just given
-    let c = predict_concentration(PkModel::OneCptIv, &Default::default(), &doses, 10.0, &pk);
+    let c = predict_concentration(PkModel::OneCptIv, &doses, 10.0, &pk);
     let expected = (1000.0_f64 / 100.0) * (-k * 10.0).exp() + 1000.0 / 100.0;
     assert_relative_eq!(c, expected, epsilon = 1e-10);
 }
@@ -819,14 +819,8 @@ fn test_superposition_ignores_future_doses() {
     let pk = make_pk_params(10.0, 100.0);
 
     // At t=5, second dose hasn't happened yet
-    let c_single = predict_concentration(
-        PkModel::OneCptIv,
-        &Default::default(),
-        &[bolus_dose(0.0, 1000.0)],
-        5.0,
-        &pk,
-    );
-    let c_two = predict_concentration(PkModel::OneCptIv, &Default::default(), &doses, 5.0, &pk);
+    let c_single = predict_concentration(PkModel::OneCptIv, &[bolus_dose(0.0, 1000.0)], 5.0, &pk);
+    let c_two = predict_concentration(PkModel::OneCptIv, &doses, 5.0, &pk);
     assert_relative_eq!(c_single, c_two, epsilon = 1e-12);
 }
 
@@ -1154,7 +1148,7 @@ fn compute_predictions_routes_reset_subject_to_event_driven() {
         ..Default::default()
     };
     let pk = make_pk_params(10.0, 100.0);
-    let preds = compute_predictions(PkModel::OneCptIv, &Default::default(), &subj, &pk);
+    let preds = compute_predictions(PkModel::OneCptIv, &subj, &pk);
     assert!(preds[0] > 0.0);
     assert_relative_eq!(preds[1], 0.0, epsilon = 1e-12);
 }
@@ -1171,7 +1165,7 @@ fn compute_predictions_panics_on_modeled_dose() {
     let mut subj = make_subject_with_tv(HashMap::new(), Vec::new(), Vec::new(), 0, 1);
     subj.doses = vec![DoseEvent::modeled(0.0, 100.0, 1, false, 0.0, RateMode::ModeledDuration)];
     let pk = make_pk_params(10.0, 100.0);
-    let _ = compute_predictions(PkModel::OneCptIv, &Default::default(), &subj, &pk);
+    let _ = compute_predictions(PkModel::OneCptIv, &subj, &pk);
 }
 
 fn make_subject_with_tv(
@@ -1361,7 +1355,7 @@ fn test_compute_predictions_length() {
         ..Default::default()
     };
     let pk = make_pk_params(10.0, 100.0);
-    let preds = compute_predictions(PkModel::OneCptIv, &Default::default(), &subject, &pk);
+    let preds = compute_predictions(PkModel::OneCptIv, &subject, &pk);
     assert_eq!(preds.len(), 4);
     // Predictions should be monotonically decreasing for IV bolus
     for i in 1..preds.len() {
@@ -1383,7 +1377,7 @@ fn test_predict_concentration_lagtime_zero_matches_baseline() {
     // pre-feature behavior at any observation time.
     let doses = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
     let pk = oral_pk_params(2.0, 20.0, 1.5); // CL/V = 0.1, KA = 1.5
-    let c0 = predict_concentration(PkModel::OneCptOral, &Default::default(), &doses, 2.0, &pk);
+    let c0 = predict_concentration(PkModel::OneCptOral, &doses, 2.0, &pk);
     // Bateman: C(t) = (F*Dose*KA) / (V*(KA-k)) * [exp(-k*t) - exp(-KA*t)]
     let k = 2.0_f64 / 20.0;
     let expected =
@@ -1401,10 +1395,8 @@ fn test_predict_concentration_lagtime_shifts_curve() {
     let pk_nolag = oral_pk_params(2.0, 20.0, 1.5);
 
     // At t = 3.5 with lag=1.5, effective elapsed time is 2.0.
-    let c_lag =
-        predict_concentration(PkModel::OneCptOral, &Default::default(), &doses, 3.5, &pk_lag);
-    let c_no =
-        predict_concentration(PkModel::OneCptOral, &Default::default(), &doses, 2.0, &pk_nolag);
+    let c_lag = predict_concentration(PkModel::OneCptOral, &doses, 3.5, &pk_lag);
+    let c_no = predict_concentration(PkModel::OneCptOral, &doses, 2.0, &pk_nolag);
     assert_relative_eq!(c_lag, c_no, epsilon = 1e-12);
 }
 
@@ -1415,7 +1407,7 @@ fn test_predict_concentration_lagtime_before_first_obs_returns_zero() {
     let doses = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
     let mut pk = oral_pk_params(2.0, 20.0, 1.5);
     pk.values[crate::types::PK_IDX_LAGTIME] = 5.0;
-    let c = predict_concentration(PkModel::OneCptOral, &Default::default(), &doses, 1.0, &pk);
+    let c = predict_concentration(PkModel::OneCptOral, &doses, 1.0, &pk);
     assert_eq!(c, 0.0);
 }
 
@@ -1442,40 +1434,23 @@ fn non_finite_arrival_gives_nan_not_a_drug_free_zero() {
     assert_eq!(f64::NAN.max(0.0), 0.0, "f64::max discards NaN");
 
     let pk = make_pk_params(1.0, 10.0);
-    let finite = predict_concentration(
-        PkModel::OneCptIv,
-        &Default::default(),
-        &[bolus_dose(0.0, 100.0)],
-        4.0,
-        &pk,
-    );
+    let finite = predict_concentration(PkModel::OneCptIv, &[bolus_dose(0.0, 100.0)], 4.0, &pk);
     assert!(finite.is_finite() && finite > 0.0, "control: a finite dose still predicts ({finite})");
 
     let mut nan_lag = pk;
     nan_lag.values[crate::types::PK_IDX_LAGTIME] = f64::NAN;
-    let via_lag = predict_concentration(
-        PkModel::OneCptIv,
-        &Default::default(),
-        &[bolus_dose(0.0, 100.0)],
-        4.0,
-        &nan_lag,
-    );
+    let via_lag =
+        predict_concentration(PkModel::OneCptIv, &[bolus_dose(0.0, 100.0)], 4.0, &nan_lag);
     assert!(via_lag.is_nan(), "NaN lagtime: got {via_lag}, want NaN");
 
-    let via_dose_time = predict_concentration(
-        PkModel::OneCptIv,
-        &Default::default(),
-        &[bolus_dose(f64::NAN, 100.0)],
-        4.0,
-        &pk,
-    );
+    let via_dose_time =
+        predict_concentration(PkModel::OneCptIv, &[bolus_dose(f64::NAN, 100.0)], 4.0, &pk);
     assert!(via_dose_time.is_nan(), "NaN dose time: got {via_dose_time}, want NaN");
 
     // The *other* finite dose in the same subject must not rescue it: the
     // subject is non-finite, not "finite where it happens to have data".
     let mixed = predict_concentration(
         PkModel::OneCptIv,
-        &Default::default(),
         &[bolus_dose(0.0, 100.0), bolus_dose(f64::NAN, 100.0)],
         4.0,
         &pk,
@@ -1493,13 +1468,7 @@ fn non_finite_arrival_gives_nan_not_a_drug_free_zero() {
         obs_times: vec![4.0, 8.0],
         ..Default::default()
     };
-    let states = analytical_state_at_times(
-        PkModel::OneCptIv,
-        &Default::default(),
-        &subj,
-        &pk,
-        &subj.obs_times,
-    );
+    let states = analytical_state_at_times(PkModel::OneCptIv, &subj, &pk, &subj.obs_times);
     assert_eq!(states.len(), 2, "one state vector per time");
     for (k, s) in states.iter().enumerate() {
         assert!(s.iter().all(|v| v.is_nan()), "state twin at time {k}: got {s:?}, want all NaN");
@@ -1511,13 +1480,7 @@ fn non_finite_arrival_gives_nan_not_a_drug_free_zero() {
         obs_times: vec![4.0],
         ..Default::default()
     };
-    let ok_states = analytical_state_at_times(
-        PkModel::OneCptIv,
-        &Default::default(),
-        &ok_subj,
-        &pk,
-        &ok_subj.obs_times,
-    );
+    let ok_states = analytical_state_at_times(PkModel::OneCptIv, &ok_subj, &pk, &ok_subj.obs_times);
     assert!(
         ok_states[0].iter().all(|v| v.is_finite()) && ok_states[0][0] > 0.0,
         "control state: {:?}",
@@ -1547,14 +1510,14 @@ fn a_nan_from_the_closed_form_survives_the_zero_floor() {
          passing on the strength of a different gate"
     );
 
-    let got = predict_concentration(PkModel::OneCptIv, &Default::default(), &doses, 4.0, &pk);
+    let got = predict_concentration(PkModel::OneCptIv, &doses, 4.0, &pk);
     assert!(got.is_nan(), "NaN F: got {got}, want NaN");
 
     // A negative concentration is still floored — the fix preserves `NaN`, it does
     // not remove the floor.
     let mut neg = make_pk_params(1.0, 10.0);
     neg.values[crate::types::PK_IDX_F] = -1.0;
-    let floored = predict_concentration(PkModel::OneCptIv, &Default::default(), &doses, 4.0, &neg);
+    let floored = predict_concentration(PkModel::OneCptIv, &doses, 4.0, &neg);
     assert_eq!(floored, 0.0, "a negative concentration still floors to 0");
 }
 
@@ -1575,16 +1538,15 @@ fn test_infusion_with_lagtime_shifts_window() {
     pk.values[crate::types::PK_IDX_LAGTIME] = 0.5;
 
     // (a) Before lagged start: still zero.
-    let c_pre = predict_concentration(PkModel::OneCptIv, &Default::default(), &doses, 0.6, &pk);
+    let c_pre = predict_concentration(PkModel::OneCptIv, &doses, 0.6, &pk);
     assert_eq!(c_pre, 0.0);
 
     // (b) Mid-infusion (lagged): pre-lag conc at tau = t - (dose.time + lag) = t - 2.5.
     // Compare against unlagged infusion at tau via the same formula.
     let pk_nolag = make_pk_params(10.0, 100.0);
-    let c_lag = predict_concentration(PkModel::OneCptIv, &Default::default(), &doses, 2.6, &pk);
+    let c_lag = predict_concentration(PkModel::OneCptIv, &doses, 2.6, &pk);
     let c_no = predict_concentration(
         PkModel::OneCptIv,
-        &Default::default(),
         &[DoseEvent::new(0.1, 100.0, 1, 100.0, false, 0.0)],
         0.2,
         &pk_nolag,
@@ -1593,10 +1555,9 @@ fn test_infusion_with_lagtime_shifts_window() {
     assert_relative_eq!(c_lag, c_no, epsilon = 1e-10);
 
     // (c) Post-infusion (lagged window ends at 3.5).
-    let c_post = predict_concentration(PkModel::OneCptIv, &Default::default(), &doses, 3.6, &pk);
+    let c_post = predict_concentration(PkModel::OneCptIv, &doses, 3.6, &pk);
     let c_post_nolag = predict_concentration(
         PkModel::OneCptIv,
-        &Default::default(),
         &[DoseEvent::new(0.0, 100.0, 1, 100.0, false, 0.0)],
         1.1,
         &pk_nolag,
@@ -1615,7 +1576,7 @@ fn test_ss_iv_bolus_via_predict_matches_closed_form() {
     let pk = make_pk_params(10.0, 100.0);
     let k = 10.0_f64 / 100.0;
     for &t in &[0.0, 3.0, 11.9, 24.0] {
-        let c = predict_concentration(PkModel::OneCptIv, &Default::default(), &doses, t, &pk);
+        let c = predict_concentration(PkModel::OneCptIv, &doses, t, &pk);
         let expected = (1000.0 / 100.0) * (-k * t).exp() / (1.0 - (-k * ii).exp());
         assert_relative_eq!(c, expected, epsilon = 1e-10);
     }
@@ -1636,15 +1597,8 @@ fn test_ss_with_lagtime_identity_c_t_l_equals_c_t_minus_l() {
 
     // Sample several t > lagtime so both curves are defined.
     for &t in &[2.0, 5.0, 11.0, 13.5] {
-        let c_lag =
-            predict_concentration(PkModel::OneCptIv, &Default::default(), &doses, t, &pk_lag);
-        let c_no = predict_concentration(
-            PkModel::OneCptIv,
-            &Default::default(),
-            &doses,
-            t - lagtime,
-            &pk_nolag,
-        );
+        let c_lag = predict_concentration(PkModel::OneCptIv, &doses, t, &pk_lag);
+        let c_no = predict_concentration(PkModel::OneCptIv, &doses, t - lagtime, &pk_nolag);
         assert_relative_eq!(c_lag, c_no, epsilon = 1e-12);
     }
 }
@@ -1682,7 +1636,7 @@ fn test_ss_oral_with_lagtime_matches_nonmem() {
         (30.0, 0.34080),
     ];
     for &(t, pred) in nonmem {
-        let c = predict_concentration(PkModel::OneCptOral, &Default::default(), &doses, t, &pk);
+        let c = predict_concentration(PkModel::OneCptOral, &doses, t, &pk);
         assert_relative_eq!(c, pred, max_relative = 1e-4);
     }
 }
@@ -1702,11 +1656,11 @@ fn test_ss_dose_does_not_contribute_before_its_record_time() {
 
     // Strictly before the record time → no contribution.
     for &t in &[0.0, 5.0, 9.9] {
-        let c = predict_concentration(PkModel::OneCptOral, &Default::default(), &doses, t, &pk);
+        let c = predict_concentration(PkModel::OneCptOral, &doses, t, &pk);
         assert_eq!(c, 0.0, "future SS dose leaked into t={t}");
     }
     // In the record-to-arrival window [10, 11.5) → previous-interval tail.
-    let c_pre = predict_concentration(PkModel::OneCptOral, &Default::default(), &doses, 10.5, &pk);
+    let c_pre = predict_concentration(PkModel::OneCptOral, &doses, 10.5, &pk);
     let dose0 = DoseEvent::new(0.0, amt, 1, 0.0, true, ii);
     // phase = (10.5 - 11.5) + II = 23.0
     let expected = one_cpt_oral_ss(&dose0, 23.0, cl, v, ka);
@@ -1728,9 +1682,8 @@ fn test_ss_oral_via_predict_dispatches_to_ss_formula() {
     let pk = oral_pk_params(cl, v, ka);
 
     let t = 4.0;
-    let c_ss = predict_concentration(PkModel::OneCptOral, &Default::default(), &doses_ss, t, &pk);
-    let c_single =
-        predict_concentration(PkModel::OneCptOral, &Default::default(), &doses_single, t, &pk);
+    let c_ss = predict_concentration(PkModel::OneCptOral, &doses_ss, t, &pk);
+    let c_single = predict_concentration(PkModel::OneCptOral, &doses_single, t, &pk);
     assert!(
         c_ss > c_single,
         "SS conc {} should be greater than single-dose conc {}",
@@ -1775,7 +1728,7 @@ fn ss_reset_pk() -> PkParams {
 fn ss_reset_check(label: &str, doses: &[DoseEvent], cases: &[(f64, f64)]) {
     let pk = ss_reset_pk();
     for &(t, want) in cases {
-        let got = predict_concentration(PkModel::OneCptOral, &Default::default(), doses, t, &pk);
+        let got = predict_concentration(PkModel::OneCptOral, doses, t, &pk);
         assert!(got.is_finite(), "{label}: non-finite at t={t}");
         let rel = ((got - want) / want).abs();
         assert!(rel < 1e-11, "{label}: t={t} got {got} want {want} (rel {rel:e})");
@@ -1861,13 +1814,12 @@ fn a_pending_lagged_dose_is_cancelled_by_an_ss_record_in_superposition() {
         (13.0, ss_reset_c_ss(1.0)),  // one hour after the SS arrival at 12
     ];
     for (t, want) in cases {
-        let got = predict_concentration(PkModel::OneCptOral, &Default::default(), &doses, t, &pk);
+        let got = predict_concentration(PkModel::OneCptOral, &doses, t, &pk);
         let rel = ((got - want) / want).abs();
         assert!(got.is_finite() && rel < 1e-11, "t={t}: got {got} want {want} (rel {rel:e})");
     }
     // Differential: without the `SS=1` row the pending dose is live at 13.
-    let alone =
-        predict_concentration(PkModel::OneCptOral, &Default::default(), &doses[..1], 13.0, &pk);
+    let alone = predict_concentration(PkModel::OneCptOral, &doses[..1], 13.0, &pk);
     assert!(alone > 0.1 * ss_reset_c_ss(1.0), "fixture degenerate: {alone}");
 }
 
@@ -1904,13 +1856,7 @@ fn analytical_states_reset_at_every_ss_record_too() {
         ..make_subject_with_tv(HashMap::new(), vec![], vec![], 0, 0)
     };
     let times = [6.0, 12.5, 30.0, 40.0];
-    let states = analytical_state_at_times(
-        PkModel::OneCptOral,
-        &Default::default(),
-        &subj,
-        &ss_reset_pk(),
-        &times,
-    );
+    let states = analytical_state_at_times(PkModel::OneCptOral, &subj, &ss_reset_pk(), &times);
     for (&t, st) in times.iter().zip(&states) {
         // Elapsed time since the latest reached record (records at 0, 12, 24, 36).
         let tau = t - (12.0 * (t / 12.0).floor()).min(36.0);
@@ -2182,13 +2128,7 @@ fn preds_conc(subj: &Subject, theta: &[f64], i: usize) -> f64 {
     let mut pk = PkParams::default();
     pk.values[crate::types::PK_IDX_CL] = theta[0];
     pk.values[crate::types::PK_IDX_V] = theta[1];
-    predict_concentration(
-        PkModel::OneCptIv,
-        &Default::default(),
-        &subj.doses,
-        subj.obs_times[i],
-        &pk,
-    )
+    predict_concentration(PkModel::OneCptIv, &subj.doses, subj.obs_times[i], &pk)
 }
 
 /// **NONMEM-validation cross-check (#650).** An analytic Form C readout
@@ -2826,17 +2766,9 @@ fn test_mixed_bolus_and_infusion_in_single_subject_superposition() {
     //   t = 8.0  → both active, infusion still running
     //   t = 20.0 → infusion has ended, post-infusion decay
     for &t in &[2.0, 8.0, 20.0] {
-        let combined =
-            predict_concentration(PkModel::OneCptIv, &Default::default(), &doses, t, &pk);
-        let from_bolus =
-            predict_concentration(PkModel::OneCptIv, &Default::default(), &[bolus.clone()], t, &pk);
-        let from_infusion = predict_concentration(
-            PkModel::OneCptIv,
-            &Default::default(),
-            &[infusion.clone()],
-            t,
-            &pk,
-        );
+        let combined = predict_concentration(PkModel::OneCptIv, &doses, t, &pk);
+        let from_bolus = predict_concentration(PkModel::OneCptIv, &[bolus.clone()], t, &pk);
+        let from_infusion = predict_concentration(PkModel::OneCptIv, &[infusion.clone()], t, &pk);
         assert_relative_eq!(combined, from_bolus + from_infusion, epsilon = 1e-12);
     }
 }
@@ -2861,7 +2793,7 @@ fn test_mixed_dose_superposition_matches_event_driven_path() {
 
     let analytical: Vec<f64> = obs_times
         .iter()
-        .map(|&t| predict_concentration(PkModel::OneCptIv, &Default::default(), &doses, t, &pk))
+        .map(|&t| predict_concentration(PkModel::OneCptIv, &doses, t, &pk))
         .collect();
 
     let n_obs = obs_times.len();
@@ -2876,14 +2808,8 @@ fn test_mixed_dose_superposition_matches_event_driven_path() {
     };
     let pk_dose: Vec<PkParams> = vec![pk.clone(); doses.len()];
     let pk_obs: Vec<PkParams> = vec![pk.clone(); obs_times.len()];
-    let event_driven = event_driven_predictions(
-        PkModel::OneCptIv,
-        &Default::default(),
-        &subject,
-        &pk_dose,
-        &pk_obs,
-        &[],
-    );
+    let event_driven =
+        event_driven_predictions(PkModel::OneCptIv, &subject, &pk_dose, &pk_obs, &[]);
 
     for (i, (&a, &e)) in analytical.iter().zip(event_driven.iter()).enumerate() {
         let diff = (a - e).abs();
