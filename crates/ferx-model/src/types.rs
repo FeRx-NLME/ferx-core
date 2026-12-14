@@ -802,7 +802,7 @@ impl DoseAttrConsumption {
     /// The dose-attribute meaning an `[individual_parameters]` name carries on an
     /// ODE model, or `None` for an ordinary parameter. Returns the attribute, when
     /// the engine consumes it, and the compartment it applies to (`None` for the
-    /// bare all-compartment forms).
+    /// bare forms, which are compartment 1's, #3620).
     ///
     /// The engine applies these at the **dose event**, never through the `[odes]`
     /// RHS, so they are the one class of parameter that is load-bearing while
@@ -879,7 +879,7 @@ pub enum DoseAttr {
 ///   1. the indexed entry `(attr, cmt)` if the model declared one (`Fn`/`ALAGn`/…);
 ///   2. for `F`/`Lag` and compartment 1 only, the bare slot (`PK_IDX_F` = 1.0,
 ///      `PK_IDX_LAGTIME` = 0.0): the bare spelling is NONMEM's `F1`/`ALAG1`
-///      ([`takes_bare_dose_attrs`], #3620);
+///      (`takes_bare_dose_attrs`, #3620);
 ///   3. otherwise no slot: F = 1 and lag = 0, NONMEM's defaults. `Duration`/`Rate`
 ///      have no bare slot (a coded `RATE` with no matching `Dn`/`Rn` parameter is
 ///      rejected upstream), so [`Self::indexed_slot`] returns `None` and the caller
@@ -1137,8 +1137,8 @@ impl DoseAttrMap {
 
     /// The PkParams slot holding bioavailability for a dose into 1-based `cmt`: `F{cmt}` if
     /// declared, else the bare `PK_IDX_F` for compartment 1 only, else `None` (F = 1, no
-    /// tangent). See [`takes_bare_dose_attrs`] (#3620).
-    pub fn f_slot(&self, cmt: usize) -> Option<usize> {
+    /// tangent). See `takes_bare_dose_attrs` (#3620).
+    pub(crate) fn f_slot(&self, cmt: usize) -> Option<usize> {
         self.slot_or_bare(DoseAttr::F, cmt, PK_IDX_F)
     }
 
@@ -1149,7 +1149,7 @@ impl DoseAttrMap {
         self.slot_or_bare(DoseAttr::Lag, cmt, PK_IDX_LAGTIME)
     }
 
-    /// Bioavailability for a dose into 1-based `cmt` ([`Self::f_slot`]); 1.0 when no slot
+    /// Bioavailability for a dose into 1-based `cmt` (`f_slot`); 1.0 when no slot
     /// applies.
     pub fn f_bio(&self, cmt: usize, params: &[f64]) -> f64 {
         read_slot_or(self.f_slot(cmt), params, 1.0)
@@ -7032,7 +7032,7 @@ impl CompiledModel {
     /// Compartment-scoped variant of [`Self::has_lagtime`]: true only when a
     /// lag actually resolves for a dose into 1-based `cmt` — a bare
     /// `LAGTIME`/`ALAG` for compartment 1 (the bare lag is `ALAG1`, never another
-    /// compartment's, [`takes_bare_dose_attrs`], #3620) or an `ALAG{cmt}`/`LAGTIME{cmt}`
+    /// compartment's, `takes_bare_dose_attrs`, #3620) or an `ALAG{cmt}`/`LAGTIME{cmt}`
     /// indexed specifically for this compartment. Unlike `has_lagtime`, a lag declared
     /// on a *different* compartment does not count — used to scope the SS+lag
     /// rejection (#719 gap 1) to the actual SS-dosed compartment.

@@ -2608,8 +2608,7 @@ fn ode_iiv_on_ruv_with_m3_and_closed_form_ss_with_lag_are_analytic() {
     // Measured 6.2e-7 on Linux; ~10× headroom.
     assert!(g < 6e-6, "{g:.2e}");
     // (2) closed-form SS bolus + estimated lag.
-    let cf = crate::test_models::ONE_CPT_ORAL_3;
-    let m = parse_model_string(cf).unwrap();
+    let m = parse_model_string(CF_SS_LAG).unwrap();
     // The SS dose as a bolus into the depot, and (#2786) as an infusion into the central
     // compartment, whose seed at the record carries the previous cycle's window: one that
     // closes before the record (2 h), and one still running across it (11.8 h against a phase
@@ -3565,7 +3564,28 @@ fn churn_points() -> Vec<(f64, Vec<f64>)> {
         .collect()
 }
 
-const CF_SS_LAG: &str = crate::test_models::ONE_CPT_ORAL_3;
+/// `test_models::ONE_CPT_ORAL_3` with the lag also declared as `ALAG2`: the cells below dose
+/// central (compartment 2), which takes `ALAG2`, never the bare `lagtime=` (#3620).
+const CF_SS_LAG: &str = r"
+[parameters]
+  theta TVCL(4.0, 0.1, 100.0)
+  theta TVV(30.0, 1.0, 500.0)
+  theta TVKA(1.2, 0.05, 20.0)
+  theta TVLAG(0.5, 0.01, 5.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_LAG ~ 0.1
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV
+  KA = TVKA
+  ALAG = TVLAG * exp(ETA_LAG)
+  ALAG2 = TVLAG * exp(ETA_LAG)
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA, lagtime=ALAG)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+";
 
 /// A closed-form SS dose under an estimated lag, a later dose on residual drug: `cmt` 1 a bolus,
 /// 2 an infusion at `rate`. The variants a plan holds after `churn_points`.
@@ -6334,5 +6354,53 @@ fn per_compartment_f_and_lag_match_fd_on_the_plan() {
         eprintln!("{label}: FOCEI gradient vs reconverged FD {grad:.2e}");
         // Measured: closed form 4.54e-9, ODE 3.65e-9 (the oracle's own noise).
         assert!(grad < 5e-8, "{label}: gradient {grad:.2e}");
+    }
+}
+
+/// #3620: the modified-release closed form applies the bare `F` / lag to every dose, but they
+/// are compartment 1's. A forcing on central declared as compartment 2 therefore leaves the
+/// closed form when the model sets a bare `F`, and the ODE path it falls back to leaves that
+/// dose unscaled: the prediction equals the model without `F`. The control (no `F`) stays in
+/// scope. Mutation: deleting the decline in `mr_scope` serves the `F` model (first assertion).
+#[test]
+fn modified_release_declines_a_bare_f_on_a_forced_compartment_2() {
+    let src = |f: bool| {
+        format!(
+            "[parameters]\n  theta TVCL(1.0, 0.001, 10.0)\n  theta TVV(10.0, 0.1, 500.0)\n  \
+             theta TVDUR(3.7, 0.05, 24.0)\n  theta TVF(0.6, 0.01, 1.0)\n  omega ETA_CL ~ 0.04\n  \
+             sigma ADD ~ 0.04\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n  \
+             DUR = TVDUR\n{}[structural_model]\n  ode(states=[periph, central])\n[odes]\n  \
+             d/dt(periph) = 0.3*central - 0.2*periph\n  \
+             d/dt(central) = zero_order(dur=DUR) - CL/V*central - 0.3*central + 0.2*periph\n[scaling]\n  y = central\n\
+             [error_model]\n  DV ~ additive(ADD)\n",
+            if f { "  F = TVF\n" } else { "" }
+        )
+    };
+    // `with_f` integrates (it leaves the closed form), so its tolerance is tightened to put
+    // the comparison with the exact closed form well below the 40 % an applied F would move.
+    let (with_f, without) =
+        (tight(parse_model_string(&src(true)).unwrap()), parse_model_string(&src(false)).unwrap());
+    let doses = vec![DoseEvent::new(0.0, 100.0, 2, 0.0, false, 0.0)];
+    let s = subject(&without, doses, &[1.0, 3.0, 6.0, 10.0], &[0.0]);
+    let th = &with_f.default_params.theta;
+    assert!(
+        crate::pk::modified_release::mr_scope(&with_f, &s, th, &[0.0]).is_none(),
+        "a bare F with a forcing on compartment 2 must leave the closed form"
+    );
+    assert!(
+        crate::pk::modified_release::mr_scope(&without, &s, &without.default_params.theta, &[0.0])
+            .is_some(),
+        "control: the same forcing without F is the closed form"
+    );
+    let p = |m: &CompiledModel| {
+        crate::pk::compute_predictions_with_tv(m, &s, &m.default_params.theta, &[0.0])
+    };
+    let (a, b) = (p(&with_f), p(&without));
+    for (x, y) in a.iter().zip(&b) {
+        assert!(x.is_finite() && *x > 0.0, "prediction {x}");
+        let rel = (x - y).abs() / y.abs();
+        eprintln!("ODE fallback vs closed form: rel {rel:.2e}");
+        // Measured worst 2.62e-11 (macOS arm64); an applied F moves it by 0.4.
+        assert!(rel <= 1e-10, "the bare F reached compartment 2: {x} vs {y} (rel {rel:.2e})");
     }
 }

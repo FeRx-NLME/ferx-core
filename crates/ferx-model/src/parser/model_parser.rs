@@ -18827,8 +18827,8 @@ pub fn build_ode_spec_with(
     // Compartment-indexed dose attributes (NONMEM `Fn`/`ALAGn`; issue #369). An
     // individual parameter named `F{c}` / `ALAG{c}` / `LAGTIME{c}` binds the
     // bioavailability / lag for doses into compartment `c` (1-based); the bare
-    // `F`/`lagtime` (at PK_IDX_F/PK_IDX_LAGTIME) remain the all-compartment
-    // default, overridden per compartment by an indexed entry. The slot is the
+    // `F`/`lagtime` (at PK_IDX_F/PK_IDX_LAGTIME) are compartment 1's only, never a
+    // fallback for another compartment (#3620). The slot is the
     // one `ode_param_slots` already assigned the name (parallel to
     // `indiv_param_names`), so the RHS can still read the same value.
     let mut dose_attr_map = crate::types::DoseAttrMap::default();

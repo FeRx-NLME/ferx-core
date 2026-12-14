@@ -1355,3 +1355,33 @@ fn a_second_layer_off_an_ode_parent_keeps_bioavailability_and_the_lag_time() {
     );
     assert_eq!(second.path.len(), 2);
 }
+
+/// A `pk` base whose lag time is an unmapped `ALAG1`, read by name since #3620, is refused:
+/// the template line shows no lag, so the search could neither keep nor drop it. The same
+/// model with `lagtime=ALAG1` on the line is a searchable base (the negative).
+#[test]
+fn a_base_with_an_unmapped_alag1_is_refused() {
+    let model = |call: &str| {
+        format!(
+            "[parameters]\n  theta TVCL(0.13, 0.01, 10)\n  theta TVV(8, 0.5, 100)\n  \
+             theta TVKA(1, 0.05, 20)\n  theta TVLAG(0.5, 0.01, 5)\n  omega ETA_CL ~ 0.1\n  \
+             sigma PROP ~ 0.1 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  \
+             V = TVV\n  KA = TVKA\n  ALAG1 = TVLAG\n[structural_model]\n  pk {call}\n\
+             [error_model]\n  DV ~ proportional(PROP)\n"
+        )
+    };
+    let dir = std::env::temp_dir().join(format!("ferx_3620_search_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let data = std::path::Path::new("../../data/warfarin.csv").canonicalize().unwrap();
+    let space = |call: &str| {
+        let path = dir.join("b.ferx");
+        std::fs::write(&path, model(call)).unwrap();
+        let prepared = ferx_core::prepare_run(path.to_str().unwrap(), data.to_str()).unwrap();
+        let base = BaseModel { prepared, text: ModelText::parse(&model(call)).unwrap() };
+        Space::from_config(&config(""), &base).map(|_| ())
+    };
+    let err = space("one_cpt_oral(cl=CL, v=V, ka=KA)").unwrap_err();
+    assert!(err.contains("ALAG1") && err.contains("lagtime=ALAG1"), "{err}");
+    space("one_cpt_oral(cl=CL, v=V, ka=KA, lagtime=ALAG1)").expect("a bound ALAG1 is searchable");
+    let _ = std::fs::remove_dir_all(&dir);
+}
