@@ -122,6 +122,19 @@ pub fn npde_tte_input(message: impl Into<String>) -> EngineError {
     coded("E_NPDE_TTE_INPUT", None, message.into())
 }
 
+/// `E_NPDE_INPUT`: an input `compute_npde_npd` would score wrongly (#3573): `nsim = 0`,
+/// which draws no reference distribution, so every score would be `NaN`. A fit never
+/// raises it, since `npde_nsim = 0` skips the NPDE step.
+pub fn npde_input(message: impl Into<String>) -> EngineError {
+    coded("E_NPDE_INPUT", None, message.into())
+}
+
+/// `E_DENSITY_UNSUPPORTED`: a non-Gaussian random-effect distribution (`density`, #1716)
+/// beside a feature or under an estimator whose objective does not carry it yet.
+pub fn density_unsupported(message: impl Into<String>) -> EngineError {
+    coded("E_DENSITY_UNSUPPORTED", Some("parameters"), message.into())
+}
+
 /// `E_TTE_NOT_SIMULATABLE`: a TTE endpoint and population the event-time simulator
 /// cannot draw from — more than one recurrent stream on a subject, a recurrent cause
 /// beside a competing single-event one, an EVID=3/4 reset under a recurrent or an

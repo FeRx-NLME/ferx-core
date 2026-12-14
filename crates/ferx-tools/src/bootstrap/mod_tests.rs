@@ -412,8 +412,22 @@ fn id_case_twins_are_refused() {
     for body in ["ID,id,GRP\n1,1,A\n2,2,B\n", "id,ID,GRP\n1,1,A\n2,2,B\n"] {
         let err = strata_labels(body, &[], "GRP").unwrap_err();
         assert!(err.starts_with("E_DATA_AMBIGUOUS_RECORD_COLUMN: "), "{err}");
+        assert!(err.contains("the dataset headers") && err.contains("record column `ID`"), "{err}");
         assert!(err.contains("`ID`") && err.contains("`id`"), "{err}");
     }
+}
+
+#[test]
+fn id_case_twins_get_the_data_readers_message() {
+    // One twin rule for the reader and the bootstrap (#3529, #3532): the same
+    // header row gives the same refusal, byte for byte, through both. Mutation:
+    // a bootstrap-local copy with its own wording reddens this.
+    let body = "ID,id,TIME,DV,GRP\n1,1,0,1.0,A\n2,2,0,2.0,B\n";
+    let boot = strata_labels(body, &[], "GRP").unwrap_err();
+    let csv = write_csv(body);
+    let reader = ferx_core::read_nonmem_csv(csv.path(), None, None).unwrap_err();
+    assert!(reader.starts_with("E_DATA_AMBIGUOUS_RECORD_COLUMN: "), "{reader}");
+    assert_eq!(boot, reader);
 }
 
 #[test]

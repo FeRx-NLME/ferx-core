@@ -36,10 +36,11 @@ A CSV file with per-observation diagnostics, one row per observation per subject
 | Column | Description |
 |--------|-------------|
 | `ID` | Subject identifier, as written in the data (text, verbatim: `001` stays `001`, `S1` stays `S1`) |
+| `ROW` | The record's 1-based row in the data file, header excluded, counted before `[data_selection]`. It is the row in the file, not in the kept set. Join an sdtab row back to its data record on it. It is blank for a record with no data file (an in-memory population), and the column is omitted when no row has one |
 | `TIME` | Observation time |
 | `DV` | Observed value |
 | `CENS` | Censoring flag (`0`, `1`, or `-1`); omitted when no censored observations |
-| `OCC` | Occasion label; omitted when model has no IOV block |
+| `OCC` | Occasion label; omitted when model has no IOV block. On a binary, count or time-to-event row, the label of the record's own data row |
 | `CMT` | Observation compartment; omitted for single-compartment models |
 | `PRED` | Population prediction (eta = 0) |
 | `IPRED` | Individual prediction (eta = EBE) |
@@ -50,8 +51,8 @@ A CSV file with per-observation diagnostics, one row per observation per subject
 | `EWRES`, `PWRES` | Monte-Carlo population-weighted residual `Σ_sim^(-1/2)(y − EPRED)`, one value under its NONMEM and its Monolix name; only with `npde_nsim > 0` |
 | `EBE_OFV` | Each subject's contribution to the total OFV; they sum to it for `foce`, `focei`, `laplace` and AGQ, and for other objectives it is the post-hoc FOCE/FOCEI score ([warnings](warnings.qmd#contributions-from-another-objective)). A SAEM fit's contributions sum to `saem_objective.foce_ofv`, which is its `ofv` only under `saem_ofv = focei` |
 | `N_OBS` | Number of Gaussian observations for the subject (blank on a discrete-record row). Binary, count, Markov and time-to-event records are not counted, so for such a fit these do not sum to the fit's `n_obs`, which counts every scored record |
-| `TAFD` | Time after first dose |
-| `TAD` | Time after most recent dose (SS-aware; with a lag time, after its arrival). A dose counts only once it is applied before the row, the same history the row's `PRED` comes from: a dose at the row's `TIME` counts when its record comes first, as in NONMEM. A trough listed before its dose reads the time since the previous dose, not `0`, and an `ADDL` dose whose computed time lands a rounding error after the row counts as after it. `NaN` before the first dose; never negative |
+| `TAFD` | Time after first dose (of the occasion, after a reset); negative before it, `NaN` when neither the occasion nor the rest of its [restart period](model-file/ode-models.qmd#time-after-reset) has a dose. Filled on binary, count and time-to-event rows too |
+| `TAD` | Time after most recent dose (SS-aware; with a lag time, after its arrival). A dose counts only once it is applied before the row, the same history the row's `PRED` comes from: a dose at the row's `TIME` counts when its record comes first, as in NONMEM. A trough listed before its dose reads the time since the previous dose, not `0`, and an `ADDL` dose whose computed time lands a rounding error after the row counts as after it. `NaN` before the first dose, and after a reset that restarts `TIME` before that period's first dose; never negative. Binary, count and time-to-event rows follow the same rules |
 | *`[derived]` names* | One column per expression in the `[derived]` block |
 | *`[output]` names* | Covariates and individual parameters declared in `[output]` |
 | `COXSNELL` | Time-to-event rows only: Cox–Snell residual `ΔH`; omitted without a TTE endpoint |
@@ -267,6 +268,13 @@ is the supported path for code that has to read both formats. In the JSON:
   the YAML's top-level sections, its `estimates:` block and the JSON's
   `estimates` — come from one table, so they cannot list different parameters
   or fields.
+- An `omega` / `omega_iov` off-diagonal (`ETA_V__ETA_CL`) is listed when it is
+  an estimated parameter, the rows `parameter_table` lists: under any layout but
+  a recorded diagonal one, an entry whose estimate or initial value is non-zero
+  or whose SE is positive (a κ entry has neither initial value nor SE, so its
+  estimate decides). A block covariance estimated at 0 is listed when that
+  evidence says so. An `omega` covariance whose two η are both fixed has
+  `fixed: true` and `se: ~`; an `omega_iov` covariance has no SE fields.
 - The JSON values are full `f64` precision, where the YAML rounds to six
   decimals (two for `rse_pct` / `cv_pct`). An estimate below ~1e-4 keeps its
   significant figures only in the JSON.
@@ -313,10 +321,14 @@ theta:
     estimate: 0.132735
     se: 0.014549
     rse_pct: 11.0
+    typical_value_of: CL
+    typical_value_statistic: median
   TVV:
     estimate: 7.694842
     se: 0.293028
     rse_pct: 3.8
+    typical_value_of: V
+    typical_value_statistic: median
 omega:
   omega_11:
     variance: 0.028584
@@ -391,7 +403,10 @@ which is not a likelihood; `objective_function` then carries `ofv_type: saem_obj
 `ofv_mc_standard_error`, `ofv_n_samples` (or `ofv_n_nodes`) and `ofv_foce_laplace`; AIC and BIC
 are built from `ofv`. See [The reported OFV](estimation/saem.qmd#saem-reported-ofv).
 
-On an IMP or IMPMAP fit, `objective_function` also carries `ofv_type: laplace`,
+On an IMP or IMPMAP fit, `objective_function` also carries `ofv_type: laplace`
+(`ofv_type: importance_sampling` when a `density` with a kink or an edge makes the
+importance-sampling `−2 log L` the reported `ofv`; see
+[Random-effect distributions](model-file/random-effect-distributions.qmd#limits)),
 and any fit with an importance-sampling marginal carries
 `marginal_minus2_log_likelihood` and `marginal_mc_standard_error`. See
 [which number matches NONMEM](estimation/importance-sampling.qmd#how-the-estimator-works).
@@ -491,6 +506,15 @@ which the fit JSON and the `.fitrx` bundle carry as `starts`.
   [Which covariance estimator produced these numbers](#covariance-estimator)
   before comparing one against another tool
 - **rse_pct**: Relative standard error as percentage (SE/estimate * 100)
+- `se` and `rse_pct` are `~` (JSON `null`) when there is none to report: a
+  fixed or held parameter, or an SE the covariance step did not produce or
+  produced non-finite. `rse_pct` is also `~` for an estimate at zero, where it is
+  undefined. The console and the comparison table read the same rule.
+- **typical_value_of** / **typical_value_statistic**: on a θ that is one
+  parameter's typical value, that parameter and which summary of it the θ is:
+  `median` (`TVCL * exp(ETA)`), `mean` (`TVV + ETA`, a mean-1 positive
+  `density`) or `geometric_mean` (an asymmetric `density` on ℝ under `exp`).
+  The console prints it after the row, e.g. `(median of CL)`.
 - **cv_pct** / **sd**: how an `omega` / `omega_iov` variance reads on the scale
   its random effect enters (#1643). A log-normal effect (`TVCL * exp(ETA)`) gets
   `cv_pct` = sqrt(exp(variance) - 1) * 100, the exact CV (#1858; formerly the
@@ -531,6 +555,8 @@ which the fit JSON and the `.fitrx` bundle carry as `starts`.
   unweighted kappa's entry carries none of these.
 - **covariance_method**: which estimator produced the standard errors — `r`, `s`
   or `rsr`. Present only when a covariance matrix was produced; see below.
+
+#### Estimation timing and environment
 
 The `estimation:` block replaces the standalone `{model}-timing.txt` file
 (removed in #704): `wall_time_secs` measures only the estimation step itself

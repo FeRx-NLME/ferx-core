@@ -3203,6 +3203,7 @@ pub fn emit_eta_infos(
             param_type: scale(ei),
             linked_theta: None,
             individual_param_name: param_name.to_owned(),
+            distribution: None,
         });
     }
 }
@@ -4096,6 +4097,7 @@ pub fn apply_class(
         param_type: c.param_type,
         linked_theta: linked,
         individual_param_name: param_name.to_owned(),
+        distribution: None,
     });
 }
 
@@ -4406,6 +4408,10 @@ pub fn parse_full_model_with(
     // reads the blocks. Also the single point where every [structural_model] line
     // is classified, so an unrecognized one errors instead of being dropped.
     apply_algebraic_structural(&mut extracted)?;
+    // Omega-line distributions (#1716): a `transform` clause becomes an `[eta_shape]`
+    // line, a `density KIND()` gets its shape θ named. Before every other reader of
+    // `[parameters]` (the `[covariate_model]` desugaring parses it next).
+    apply_omega_dist_block(&mut extracted)?;
     // Prepare the absorption ODE-equivalent (#486; IG #790): the transit / IG closed forms
     // assume constant parameters over each absorption window, so they cannot serve a subject
     // whose parameters switch mid-profile (a `TIME`-dependent parameter or time-varying
@@ -4450,6 +4456,27 @@ pub fn parse_full_model_with(
         unbound_level_blocks,
         declared_priors,
     ) = parse_parameters(param_lines, level_bindings)?;
+    let eta_densities = resolve_eta_densities(
+        param_lines,
+        &eta_names_bsv,
+        &thetas,
+        |e| {
+            omegas.iter().any(|o| o.name == e && o.fixed)
+                || block_omegas.iter().any(|b| b.fixed && b.names.iter().any(|n| n == e))
+        },
+        false,
+    )?;
+    // #1716: the IOV κ densities, over κ positions `0..n_kappa` against Ω_IOV.
+    let kappa_densities = resolve_eta_densities(
+        param_lines,
+        &kappa_info.names_ordered,
+        &thetas,
+        |e| {
+            kappa_info.diagonal.iter().any(|k| k.name == e && k.fixed)
+                || kappa_info.block.iter().any(|b| b.fixed && b.names.iter().any(|n| n == e))
+        },
+        true,
+    )?;
     // Install the θ level table for the remainder of this parse so a
     // gather (`PLACEBO[IDX]`) resolves identically in every block that parses
     // expressions. Dropped at the end of `parse_full_model`, restoring whatever
@@ -4882,6 +4909,97 @@ pub fn parse_full_model_with(
             offending.sort();
             return Err(weighted_kappa_outside_indiv_message(&offending));
         }
+    }
+    // #1716: a constrained density's domain map. The estimators hold the latent `z`; the
+    // model reads the random effect `m(z)` (`exp`, `inv_logit`), so every read in
+    // `[individual_parameters]` is wrapped, on the AST, before mu-reference detection.
+    // A read in any other block would see the latent instead, a plausible wrong answer,
+    // so it is refused, as a weighted kappa's is.
+    // A κ is the leaf `Eta(n_eta + k)` here, so a κ group's slots are offset.
+    let n_bsv = eta_names_bsv.len();
+    let density_maps: HashMap<usize, Expression> = eta_densities
+        .iter()
+        .map(|d| (d, 0))
+        .chain(kappa_densities.iter().map(|d| (d, n_bsv)))
+        .flat_map(|(d, off)| {
+            d.etas.iter().enumerate().filter_map(move |(i, &k)| {
+                d.read_expr(i, Expression::Eta(off + k)).map(|e| (off + k, e))
+            })
+        })
+        .collect();
+    for d in &kappa_densities {
+        for &k in &d.etas {
+            if weighted_kappa_slots.contains_key(&(n_bsv + k)) {
+                return Err(format!(
+                    "[parameters] kappa `{}` carries both a `weight = …` and a `density`: a \
+                     weight scales a Gaussian κ's variance, which a density does not have",
+                    kappa_names[k]
+                ));
+            }
+        }
+    }
+    // `density lognormal` (median 1, untruncated) is `ln η ~ N(0, Ω)`: once its reads are
+    // wrapped in `exp` above, the ETA *is* a Gaussian one read as `TV·exp(η)`. It leaves the
+    // density groups here, so every Gaussian path (mu-referencing, the closed-form M-steps,
+    // the conjugate Bayes moves, the structured kernels) serves it, bit for bit as the
+    // classic spelling. Its groups are kept only to report the declared distribution.
+    let gaussian_lognormal = |d: &crate::stats::eta_density::EtaDensity| {
+        d.kind == crate::stats::eta_density::DensityKind::LogNormal && d.trunc.is_none()
+    };
+    let (eta_lognormal_groups, eta_densities): (Vec<_>, Vec<_>) =
+        eta_densities.into_iter().partition(gaussian_lognormal);
+    let (kappa_lognormal_groups, kappa_densities): (Vec<_>, Vec<_>) =
+        kappa_densities.into_iter().partition(gaussian_lognormal);
+    // How the model reads each density ETA, on the statements as written (before the map).
+    let mut density_read_warnings: Vec<String> = Vec::new();
+    check_density_reads(
+        &indiv_stmts,
+        eta_densities
+            .iter()
+            .chain(&eta_lognormal_groups)
+            .map(|d| (d, 0))
+            .chain(kappa_densities.iter().chain(&kappa_lognormal_groups).map(|d| (d, n_bsv))),
+        |slot| if slot < n_bsv { &eta_names_bsv[slot] } else { &kappa_names[slot - n_bsv] },
+        &mut density_read_warnings,
+    )?;
+    if !density_maps.is_empty() {
+        let named_blocks = extracted
+            .named
+            .iter()
+            .flat_map(|(ty, m)| m.keys().map(move |inst| (format!("{ty} {inst}"), &m[inst])));
+        for (block, lines) in blocks
+            .iter()
+            .filter(|(b, _)| b.as_str() != "parameters" && b.as_str() != "individual_parameters")
+            .map(|(b, l)| (b.clone(), l))
+            .chain(named_blocks)
+        {
+            // A `[mixture]` class's `omega(k) ETA ~ v` names the ETA's variance, not
+            // its value, so it is no read.
+            let read_lines: Vec<String> = lines
+                .iter()
+                .filter(|l| {
+                    let t = l.trim_start().to_ascii_lowercase();
+                    block != "mixture"
+                        || !(t.starts_with("omega") && t[5..].trim_start().starts_with('('))
+                })
+                .cloned()
+                .collect();
+            let mut refs: HashSet<String> = HashSet::new();
+            collect_referenced_identifiers(&read_lines, &mut refs);
+            for &slot in density_maps.keys() {
+                let name =
+                    if slot < n_bsv { &eta_names_bsv[slot] } else { &kappa_names[slot - n_bsv] };
+                if refs.contains(&name.to_ascii_uppercase()) {
+                    return Err(format!(
+                        "[{block}] reads `{name}`, whose `density` puts the random effect on a \
+                         bounded scale: only `[individual_parameters]` reads it as the random \
+                         effect itself, so a read here would see the unconstrained latent \
+                         instead. Assign it to an individual parameter and read that name."
+                    ));
+                }
+            }
+        }
+        rewrite_eta_leaves(&mut indiv_stmts, &|i| density_maps.get(&i).cloned());
     }
     if !weighted_kappa_slots.is_empty() {
         // Mu-reference detection (further down) runs on the *rewritten*
@@ -5879,6 +5997,30 @@ pub fn parse_full_model_with(
     // its text made a block-declared covariate θ look shared where the same relation
     // written by hand is exclusive, and the two spellings took different engines.
     let outside_idents = identifiers_of_blocks(&extracted, OUTSIDE_READER_BLOCKS);
+    let mut density_shape_thetas = HashSet::new();
+    if !eta_densities.is_empty() || !kappa_densities.is_empty() {
+        let mut data_thetas = HashSet::new();
+        collect_theta_eta_in_stmts(&indiv_stmts, &mut data_thetas, &mut HashSet::new());
+        for &idx in eta_densities.iter().chain(&kappa_densities).flat_map(|d| &d.shape_thetas) {
+            let first_use = density_shape_thetas.insert(idx);
+            if thetas[idx].fixed {
+                continue;
+            }
+            let name = &theta_names[idx];
+            if !first_use {
+                return Err(format!(
+                    "[parameters] estimated density shape or bound θ `{name}` is used more than \
+                     once. Give each density argument its own θ, or FIX the shared value"
+                ));
+            }
+            if data_thetas.contains(&idx) || outside_idents.contains(&name.to_ascii_uppercase()) {
+                return Err(format!(
+                    "[parameters] estimated density shape or bound θ `{name}` is also read by \
+                     the model. Use a separate θ for the model expression, or FIX the shared value"
+                ));
+            }
+        }
+    }
     let mu_ref_scan = MuRefScan {
         theta_names: &theta_names,
         eta_names: &all_eta_names,
@@ -5886,7 +6028,32 @@ pub fn parse_full_model_with(
         outside_idents: &outside_idents,
         nn_specs: &nn_specs_for_ctx,
     };
-    let all_mu_refs_owned = detect_mu_refs_with_owners(&indiv_stmts, &mu_ref_scan);
+    let mut all_mu_refs_owned = detect_mu_refs_with_owners(&indiv_stmts, &mu_ref_scan);
+    // #1716: a density ETA is not mu-referenced. Mu-referencing is a Gaussian location
+    // shift (SAEM's closed-form typical value, Bayes's conjugate block), and the domain
+    // map's `TVCL * exp(ETA)` would otherwise read as one.
+    let density_eta_names: Vec<&String> = eta_densities
+        .iter()
+        .flat_map(|d| d.etas.iter().map(|&k| &eta_names_bsv[k]))
+        .chain(kappa_densities.iter().flat_map(|d| d.etas.iter().map(|&k| &kappa_names[k])))
+        .collect();
+    // ... but a density ETA read as `THETA * exp(z)` keeps that pair as its log anchor,
+    // for Bayes's θ–z shift move (`EtaDensity::log_anchors`).
+    let mut eta_densities = eta_densities;
+    for d in eta_densities.iter_mut() {
+        d.log_anchors = d
+            .etas
+            .iter()
+            .map(|&k| {
+                let (mr, _) = all_mu_refs_owned.get(&eta_names_bsv[k])?;
+                if !mr.log_transformed() {
+                    return None;
+                }
+                theta_names.iter().position(|t| t == &mr.theta_name)
+            })
+            .collect();
+    }
+    all_mu_refs_owned.retain(|eta, _| !density_eta_names.contains(&eta));
     let kappa_set: std::collections::HashSet<&String> = kappa_names.iter().collect();
     // Owners of the BSV mu-refs, kept crate-private behind `indiv_param_partials`
     // (#1930): see `IndivParamPartials::mu_ref_owners`.
@@ -5906,13 +6073,14 @@ pub fn parse_full_model_with(
         all_mu_refs.into_iter().filter(|(k, _)| kappa_set.contains(k)).collect();
     // Multi-theta typical values (#619): a separate list, never a substitute
     // for `mu_refs` — see `detect_covariate_mu_refs`.
-    let covariate_mu_refs = detect_covariate_mu_refs(
+    let mut covariate_mu_refs = detect_covariate_mu_refs(
         &indiv_stmts,
         &theta_names,
         &all_eta_names,
         eta_names_bsv.len(),
         &outside_idents,
     );
+    covariate_mu_refs.retain(|c| !density_eta_names.contains(&&c.eta_name));
     let mu_fold = mu_fold_spec(
         &indiv_stmts,
         &theta_names,
@@ -6016,6 +6184,110 @@ pub fn parse_full_model_with(
         &mut eta_param_info,
         &mut kappa_param_types,
     );
+    // #1716: a density ETA's spread is not `ω` on any of the Gaussian scales the labels
+    // describe, so it prints no CV%.
+    for info in eta_param_info.iter_mut() {
+        if density_eta_names.contains(&&info.eta_name) {
+            info.param_type = crate::types::EtaParamType::Custom;
+        }
+    }
+    // #1716: what each non-Gaussian ETA and κ follows, for reporting.
+    let group_distributions = |groups: &[crate::stats::eta_density::EtaDensity]| {
+        use crate::stats::eta_density::{Bound, DensityKind};
+        let mut dist: HashMap<usize, crate::types::EtaDistribution> = HashMap::new();
+        for d in groups {
+            let copula = d.kind == DensityKind::Copula;
+            let bound = |b: Bound| match b {
+                Bound::Open => None,
+                Bound::Value(v) => Some(v),
+                Bound::Shape(p) => Some(default_params.theta[d.shape_thetas[p]]),
+            };
+            let bound_theta = |b: Bound| match b {
+                Bound::Shape(p) => Some(theta_names[d.shape_thetas[p]].clone()),
+                _ => None,
+            };
+            // A copula's margins own consecutive runs of `shape_thetas`; every other
+            // group's ETAs share its leading `kind.shapes()` (a truncation's bound θs
+            // follow them).
+            let mut at = 0;
+            for (i, &k) in d.etas.iter().enumerate() {
+                let kind = if copula { d.margins[i] } else { d.kind };
+                let m = kind.shapes().len();
+                let start = if copula { at } else { 0 };
+                let shapes = d.shape_thetas[start..start + m]
+                    .iter()
+                    .map(|&t| theta_names[t].clone())
+                    .collect();
+                if copula {
+                    at += m;
+                }
+                dist.insert(
+                    k,
+                    crate::types::EtaDistribution {
+                        form: "density".into(),
+                        kind: kind.name().to_string(),
+                        shape_thetas: shapes,
+                        truncation: d.trunc.map(|t| (bound(t.lo), bound(t.hi))),
+                        truncation_thetas: d
+                            .trunc
+                            .map_or((None, None), |t| (bound_theta(t.lo), bound_theta(t.hi))),
+                    },
+                );
+            }
+        }
+        dist
+    };
+    let kappa_distributions: Vec<Option<crate::types::EtaDistribution>> =
+        if kappa_densities.is_empty() && kappa_lognormal_groups.is_empty() {
+            Vec::new()
+        } else {
+            let mut kd = group_distributions(&kappa_densities);
+            kd.extend(group_distributions(&kappa_lognormal_groups));
+            (0..kappa_names.len()).map(|k| kd.remove(&k)).collect()
+        };
+    {
+        let mut dist = group_distributions(&eta_densities);
+        dist.extend(group_distributions(&eta_lognormal_groups));
+        // Shape transforms: every `BinOp::Shape(kind, Value)` whose η side is one ETA.
+        for st in &indiv_stmts {
+            visit_stmt_nodes(std::slice::from_ref(st), &mut |e: &Expression| {
+                if let Expression::BinOp(
+                    l,
+                    BinOp::Shape(kind, crate::parser::eta_shape::ShapeOut::Value),
+                    r,
+                ) = e
+                {
+                    if let Expression::Eta(k) = **l {
+                        if k < eta_names_bsv.len() {
+                            let shapes = match **r {
+                                Expression::Theta(t) => vec![theta_names[t].clone()],
+                                _ => vec![],
+                            };
+                            dist.entry(k).or_insert(crate::types::EtaDistribution {
+                                form: "transform".into(),
+                                kind: kind.name().to_string(),
+                                shape_thetas: shapes,
+                                truncation: None,
+                                truncation_thetas: (None, None),
+                            });
+                        }
+                    }
+                }
+            });
+        }
+        for info in eta_param_info.iter_mut() {
+            if let Some(k) = eta_names_bsv.iter().position(|n| n == &info.eta_name) {
+                info.distribution = dist.remove(&k);
+            }
+        }
+    }
+    for d in &kappa_densities {
+        for &k in &d.etas {
+            if let Some(t) = kappa_param_types.get_mut(k) {
+                *t = crate::types::EtaParamType::Custom;
+            }
+        }
+    }
     // What the closed-form log-normal sensitivity fallback needs, measured on
     // the statements rather than read off the labels above (#1669 review).
     indiv_param_partials.mu_ref_owners = mu_ref_owners;
@@ -6148,6 +6420,8 @@ pub fn parse_full_model_with(
 
     let model = CompiledModel {
         plan_id: Default::default(),
+        eta_densities,
+        kappa_densities,
         residual_serial: residual_serial.clone(),
         priors: declared_priors,
         // `[priors] from_fit` is read further down, once `extract_blocks` output
@@ -6197,11 +6471,15 @@ pub fn parse_full_model_with(
         covariate_mu_refs,
         referenced_covariates,
         gradient_method: GradientMethod::default(),
-        parse_warnings: deprecated_block_warnings, // more pushed below
+        parse_warnings: deprecated_block_warnings
+            .into_iter()
+            .chain(density_read_warnings)
+            .collect(), // more pushed below
         has_conditional_eta_params: false,
         prediction_has_kink,
         eta_param_info,
         kappa_param_types,
+        kappa_distributions,
         random_effect_signs,
         theta_transform,
         theta_eta_linked,
@@ -7457,6 +7735,7 @@ pub fn parse_full_model_with(
         }
     }
 
+    event_model_used_thetas.extend(density_shape_thetas);
     model.parse_warnings.extend(check_unused_parameters(
         &thetas,
         &eta_names_bsv,
@@ -7514,20 +7793,21 @@ pub fn parse_full_model_with(
     // moved into the unnamed `scaling` block by `apply_algebraic_structural`, and with no doses
     // there is no dose-attribute carve-out. Endpoint-only models (no `pk(...)`, no `[odes]`, no
     // compartment-free block) are skipped: no `[individual_parameters]` block, and their params
-    // live in named `[event_model LABEL]` blocks, which the census does not tokenize.
+    // live in named `[event_model LABEL]` blocks.
     //
     // A raw-text census (not resolution against parsed ASTs) covers *every* block uniformly,
     // including ones whose references are not retained as walkable ASTs (`[output]`, `[scaling]`),
-    // so it cannot false-positive by overlooking a usage site. It iterates `blocks.values()` = the
-    // *unnamed* blocks only. `[covariate_nn NAME]` blocks reference thetas/etas/covariates, never
-    // indiv params. A named `[event_model LABEL]` / `[binary_model LABEL]` predictor CAN read an
-    // individual parameter (`restrict_and_validate_indiv_stmts` keeps the statements it reads) and
-    // is not tokenised here, so a parameter read *only* by a named endpoint block is reported dead:
-    // a known false positive (also for compartment-free models since #1443), tracked in #1455.
+    // so it cannot false-positive by overlooking a usage site. It reads the unnamed blocks and the
+    // named endpoint ones: a named `[event_model LABEL]` / `[binary_model LABEL]` predictor can read
+    // an individual parameter (`restrict_and_validate_indiv_stmts` keeps the statements it reads),
+    // and a parameter read only there was reported dead with advice to remove it (#1455). A named
+    // `[covariate_nn NAME]` reads thetas, etas and covariates, never an individual parameter, so it
+    // is skipped: its output names, often the individual parameters', would hide a dead one.
     if !pk_param_map.is_empty() || is_ode || is_algebraic {
         let mut token_counts: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
-        for lines in blocks.values() {
+        let census_blocks = every_block_body(&extracted).filter(|(ty, _, _)| *ty != "covariate_nn");
+        for (_, _, lines) in census_blocks {
             for line in lines {
                 for tok in line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
                     if tok.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
@@ -7730,7 +8010,8 @@ pub const DERIVED_BUILTIN_NAMES: &[&str] = &[
     "EWRES", "EBE_OFV", "N_OBS", "TAFD", "TAD", "CENS", "OCC", "CMT",
     // The mixture sdtab columns (#2784): a `[derived] MIXNUM` beside `[output] MIXNUM`
     // would write two `MIXNUM` headers, the derived values hidden behind the class.
-    "MIXNUM", "MIXEST",
+    "MIXNUM", "MIXEST", // The data-file row (#3591).
+    "ROW",
 ];
 
 /// The built-in variables a `[derived]` expression reads, each bound in
@@ -8938,6 +9219,359 @@ pub fn push_covariate_decl(
     Ok(())
 }
 
+/// The omega-line distribution pre-pass (#1716,
+/// `crate::parser::eta_shape::apply_omega_dist_clauses`): rewrites `[parameters]` and
+/// appends the `transform` clauses to `[eta_shape]`, which is desugared below.
+fn apply_omega_dist_block(extracted: &mut ExtractedBlocks) -> Result<(), String> {
+    let Some(params) = extracted.unnamed.get_mut("parameters") else {
+        return Ok(());
+    };
+    let shape_lines = crate::parser::eta_shape::apply_omega_dist_clauses(params)?;
+    if !shape_lines.is_empty() {
+        extracted.unnamed.entry("eta_shape".to_string()).or_default().extend(shape_lines);
+    }
+    Ok(())
+}
+
+/// How `[individual_parameters]` reads a `density` ETA, checked before its domain map is
+/// applied (#2669 review, findings 2 and 3). `groups` pairs each group with its slot offset
+/// (`n_bsv` for κ groups); `name` names a slot.
+///
+/// - A positive or (0, 1) effect (`gamma`, `lognormal`, `beta`, …) inside `exp`, `log`,
+///   `inv_logit` or `logit` is refused: the ETA already *is* the effect on its support, so
+///   `TVCL * exp(ETA_CL)` under `density gamma` would fit `TVCL·exp(Gamma)`. The message
+///   names the line to write.
+/// - A `density` ETA that is also shaped (`[eta_shape]` or an inline `boxcox(ETA, λ)`) is
+///   refused: the two would compose into a model neither declaration describes.
+/// - A positive effect added to a typical value (`TVCL + ETA_CL`) is valid but almost
+///   never meant (it shifts TVCL by the effect's mean), so it is a warning.
+fn check_density_reads<'a>(
+    stmts: &[Statement],
+    groups: impl Iterator<Item = (&'a crate::stats::eta_density::EtaDensity, usize)>,
+    name: impl Fn(usize) -> &'a String, warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    use crate::stats::eta_density::{DensityKind, DomainMap};
+    let mut kinds: HashMap<usize, DensityKind> = HashMap::new();
+    for (d, off) in groups {
+        for (i, &k) in d.etas.iter().enumerate() {
+            let kind = if d.kind == DensityKind::Copula { d.margins[i] } else { d.kind };
+            kinds.insert(off + k, kind);
+        }
+    }
+    let bounded = |slot: usize| kinds.get(&slot).filter(|k| k.map() != DomainMap::Identity);
+    let mut err: Option<String> = None;
+    let mut warned: HashSet<usize> = HashSet::new();
+    for st in stmts {
+        let target = match st {
+            Statement::Assign(n, _) => n.as_str(),
+            _ => "P",
+        };
+        visit_stmt_nodes(std::slice::from_ref(st), &mut |e: &Expression| {
+            if err.is_some() {
+                return;
+            }
+            match e {
+                Expression::UnaryFn(f, arg)
+                    if matches!(
+                        f.as_str(),
+                        "exp" | "log" | "ln" | "inv_logit" | "expit" | "logit"
+                    ) =>
+                {
+                    let mut hit = None;
+                    visit_expr_nodes(arg, &mut |x: &Expression| {
+                        if let Expression::Eta(k) = x {
+                            if hit.is_none() {
+                                hit = bounded(*k).map(|kind| (*k, *kind));
+                            }
+                        }
+                    });
+                    if let Some((k, kind)) = hit {
+                        let eta = name(k);
+                        let (support, write) = match kind.map() {
+                            DomainMap::InvLogit => ("(0, 1)", format!("{target} = {eta}")),
+                            _ => ("(0, ∞)", format!("{target} = TV{target} * {eta}")),
+                        };
+                        err = Some(format!(
+                            "[individual_parameters] `{eta}` follows `density {}`, so it already \
+                             is the random effect on {support}: `{f}({eta})` would put a \
+                             second transform on it. Read it directly, e.g. `{write}`",
+                            kind.name()
+                        ));
+                    }
+                }
+                Expression::BinOp(l, BinOp::Shape(shape, _), _) => {
+                    // Any density ETA in the shaped operand, not only a bare one
+                    // (`boxcox(ETA_CL + KAPPA_CL, λ)`, #2669 review r2, row 3).
+                    let mut shaped = None;
+                    visit_expr_nodes(l, &mut |x: &Expression| {
+                        if let Expression::Eta(k) = x {
+                            if shaped.is_none() && kinds.contains_key(k) {
+                                shaped = Some(*k);
+                            }
+                        }
+                    });
+                    if let Some(k) = shaped {
+                        if let Some(kind) = kinds.get(&k) {
+                            err = Some(format!(
+                                "`{}` follows `density {}` on its [parameters] line and is also \
+                                 shaped by `{}` ([eta_shape] or inline): a random effect takes \
+                                 one of the two. Keep the `density` line, or remove it and keep \
+                                 the `[eta_shape]` transform of a Gaussian ETA",
+                                name(k),
+                                kind.name(),
+                                shape.name()
+                            ));
+                        }
+                    }
+                }
+                Expression::BinOp(a, BinOp::Add | BinOp::Sub, b) => {
+                    for side in [a, b] {
+                        if let Expression::Eta(k) = **side {
+                            if let Some(kind) = kinds.get(&k).filter(|k| k.map() == DomainMap::Exp)
+                            {
+                                if warned.insert(k) {
+                                    warnings.push(format!(
+                                        "W_DENSITY_ADDITIVE: `{}` follows `density {}` (a \
+                                         positive effect with mean or median 1) and is added to \
+                                         a term in `{target}`, which shifts it by that mean. \
+                                         A proportional read (`{target} = TV{target} * {}`) is \
+                                         the usual model; an additive ETA needs no `density`.",
+                                        name(k),
+                                        kind.name(),
+                                        name(k)
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+    err.map_or(Ok(()), Err)
+}
+
+/// The omega-line `density` declarations (#1716) as [`crate::stats::eta_density::EtaDensity`]
+/// groups: ETA positions and shape-θ indices, checked against the declared parameters.
+fn resolve_eta_densities(
+    param_lines: &[String], eta_names: &[String], thetas: &[ThetaSpec],
+    omega_fixed: impl Fn(&str) -> bool, kappas: bool,
+) -> Result<Vec<crate::stats::eta_density::EtaDensity>, String> {
+    use crate::stats::eta_density::{Bound, DensityKind, EtaDensity, Truncation};
+    let mut out = Vec::new();
+    for mut d in crate::parser::eta_shape::omega_density_decls(param_lines)?
+        .into_iter()
+        .filter(|d| d.kappa == kappas)
+    {
+        // `truncated(KIND[(SHAPES)], LO, HI)`: the inner kind and its shapes take the place
+        // of the clause's, and the bounds are read last.
+        let mut trunc_args: Option<(String, String)> = None;
+        if d.kind == "truncated" {
+            let (name, shapes, lo, hi) =
+                crate::parser::eta_shape::parse_truncated(&d.args, &d.line)?;
+            d.kind = name;
+            d.args = shapes.unwrap_or_default();
+            trunc_args = Some((lo, hi));
+        }
+        let kind = DensityKind::from_name(&d.kind)
+            .ok_or_else(|| crate::parser::eta_shape::unknown_density(&d.kind, &d.line))?;
+        if trunc_args.is_some() && d.etas.len() > 1 {
+            return Err(format!(
+                "[parameters] `truncated` is univariate: put it on a standalone `omega` line: `{}`",
+                d.line
+            ));
+        }
+        // `normal` is the default Gaussian: no density group.
+        if kind == DensityKind::Normal {
+            continue;
+        }
+        // A copula's margins, named per ETA and put in declaration order, and their shape
+        // arguments.
+        let mut margins: Vec<DensityKind> = Vec::new();
+        let mut margin_args: Vec<(String, DensityKind, Vec<String>)> = Vec::new();
+        if kind == DensityKind::Copula {
+            let specs = crate::parser::eta_shape::named_copula_margins(&d.args, &d.etas, &d.line)?;
+            for (spec, e) in specs.iter().zip(&d.etas) {
+                let (name, sh) =
+                    crate::parser::eta_shape::parse_kind_spec(spec).ok_or_else(|| {
+                        format!("[parameters] cannot read the copula margin `{spec}`: `{}`", d.line)
+                    })?;
+                let mk = DensityKind::from_name(&name)
+                    .ok_or_else(|| crate::parser::eta_shape::unknown_density(&name, &d.line))?;
+                if mk == DensityKind::Copula || mk.omega_unused() && !omega_fixed(e) {
+                    return Err(format!(
+                        "[parameters] the copula margin `{name}` of `{e}` is {}: `{}`",
+                        if mk == DensityKind::Copula {
+                            "a copula"
+                        } else {
+                            "fixed-spread, so its omega must be FIX"
+                        },
+                        d.line
+                    ));
+                }
+                margins.push(mk);
+                margin_args.push((name, mk, sh.unwrap_or_default()));
+            }
+        }
+        if d.etas.len() > 1 && !kind.allows_block() {
+            return Err(format!(
+                "[parameters] `density {}` is univariate. A block of correlated ETAs takes \
+                 `density t(ν)` (a multivariate t), `lognormal` or `lognormal_mean` (a \
+                 multivariate log-normal), or `copula(ETA_A = {}, ETA_B = …)` to correlate \
+                 univariate margins; or declare each ETA on its own `omega` line: `{}`",
+                d.kind, d.kind, d.line
+            ));
+        }
+        let mut etas = Vec::with_capacity(d.etas.len());
+        for e in &d.etas {
+            etas.push(eta_names.iter().position(|n| n == e).ok_or_else(|| {
+                format!("[parameters] `{e}` in `{}` is not a declared random effect", d.line)
+            })?);
+        }
+        etas.sort_unstable();
+        let specs: Vec<crate::stats::eta_density::ShapeSpec> = if kind == DensityKind::Copula {
+            let mut v = Vec::new();
+            for (name, mk, sh) in &margin_args {
+                if sh.len() != mk.shapes().len() {
+                    return Err(format!(
+                        "[parameters] the copula margin `{name}` takes {} shape θ (got {}): `{}`",
+                        mk.shapes().len(),
+                        sh.len(),
+                        d.line
+                    ));
+                }
+                v.extend_from_slice(mk.shapes());
+            }
+            d.args = margin_args.iter().flat_map(|(_, _, sh)| sh.clone()).collect();
+            v
+        } else {
+            kind.shapes().to_vec()
+        };
+        let want = specs.len();
+        if d.args.len() != want {
+            return Err(format!(
+                "[parameters] `density {}` takes {} (got {}): `{}`",
+                d.kind,
+                match want {
+                    0 => "no shape θ".to_string(),
+                    1 => format!("one shape θ ({}), or `()` to declare it", specs[0].prefix),
+                    n => format!(
+                        "{n} shape θs ({}), or `()` to declare them",
+                        specs.iter().map(|sp| sp.prefix).collect::<Vec<_>>().join(", ")
+                    ),
+                },
+                d.args.len(),
+                d.line
+            ));
+        }
+        // `(sd)` squares the number written into ω. For a variance kind that is the effect's
+        // SD, for `t` / `cauchy` (ω = scale²) the scale; for `levy` ω is the scale itself,
+        // so `(sd)` would declare its square root (#2669 review, finding 13).
+        let sd_flagged = {
+            let compact: String =
+                d.line.to_ascii_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+            compact.contains("(sd)")
+        };
+        if sd_flagged && kind == DensityKind::Levy {
+            return Err(format!(
+                "[parameters] `density levy` takes its scale as ω, not a variance, so `(sd)` \
+                 does not apply: write the scale itself: `{}`",
+                d.line
+            ));
+        }
+        if kind != DensityKind::Copula
+            && kind.omega_unused()
+            && !d.etas.iter().all(|e| omega_fixed(e))
+        {
+            return Err(format!(
+                "[parameters] `density {}` has no free spread, so its omega value is unused: \
+                 declare it `FIX` (e.g. `omega {} ~ 1 FIX density {}`): `{}`",
+                d.kind, d.etas[0], d.kind, d.line
+            ));
+        }
+        let mut shape_thetas = Vec::with_capacity(want);
+        for (a, sp) in d.args.iter().zip(specs.iter()) {
+            let k = thetas.iter().position(|t| &t.name == a).ok_or_else(|| {
+                format!(
+                    "[parameters] `{a}` in `{}` is not a declared θ — declare it, or write \
+                     `density {}()` to declare it automatically",
+                    d.line, d.kind
+                )
+            })?;
+            let t = &thetas[k];
+            let (lo, hi) = sp.domain;
+            let inside = if sp.strict {
+                t.lower > lo && t.upper < hi
+            } else {
+                t.lower >= lo && t.upper <= hi
+            };
+            if !(inside && t.lower < t.upper) {
+                return Err(format!(
+                    "[parameters] the shape θ `{a}` of `density {}` must be bounded inside \
+                     {}{lo}, {hi}{} (its bounds are {}, {}): `{}`",
+                    d.kind,
+                    if sp.strict { "(" } else { "[" },
+                    if sp.strict { ")" } else { "]" },
+                    t.lower,
+                    t.upper,
+                    d.line
+                ));
+            }
+            shape_thetas.push(k);
+        }
+        let mut trunc = None;
+        if let Some((lo, hi)) = trunc_args {
+            let mut bound = |text: &str, open_side: f64| -> Result<Bound, String> {
+                let t = text.trim().to_ascii_lowercase();
+                if t == "inf" || t == "+inf" || t == "-inf" {
+                    let side = if t.starts_with('-') { -1.0 } else { 1.0 };
+                    if side != open_side {
+                        return Err(format!(
+                            "[parameters] a `truncated` bound `{text}` is on the wrong side: `{}`",
+                            d.line
+                        ));
+                    }
+                    return Ok(Bound::Open);
+                }
+                if let Ok(v) = t.parse::<f64>() {
+                    return Ok(Bound::Value(v));
+                }
+                let k = thetas.iter().position(|th| th.name == text.trim()).ok_or_else(|| {
+                    format!(
+                        "[parameters] the `truncated` bound `{text}` is neither a number, `inf` \
+                         nor a declared θ: `{}`",
+                        d.line
+                    )
+                })?;
+                if !thetas[k].fixed {
+                    return Err(format!(
+                        "[parameters] the `truncated` bound `{text}` must be a FIXed θ (or a \
+                         number): the model reads the random effect through its bounds, and a \
+                         truncation point has no regular estimate: `{}`",
+                        d.line
+                    ));
+                }
+                shape_thetas.push(k);
+                Ok(Bound::Shape(shape_thetas.len() - 1))
+            };
+            let (l, h) = (bound(&lo, -1.0)?, bound(&hi, 1.0)?);
+            if let (Bound::Value(a), Bound::Value(b)) = (l, h) {
+                if !(a < b) {
+                    return Err(format!(
+                        "[parameters] a `truncated` interval needs its lower bound below its \
+                         upper one: `{}`",
+                        d.line
+                    ));
+                }
+            }
+            trunc = Some(Truncation { lo: l, hi: h });
+        }
+        out.push(EtaDensity { kind, etas, shape_thetas, trunc, margins, log_anchors: Vec::new() });
+    }
+    Ok(out)
+}
+
 /// Desugar the optional `[eta_shape]` block (#1716) into inline shape calls,
 /// rewriting `[parameters]` and `[individual_parameters]` in place
 /// (`crate::parser::eta_shape::apply_eta_shape`). A no-op when the block is
@@ -9772,15 +10406,20 @@ pub fn parse_event_model_block(
     // endpoint only records that accumulator's state index. Mutually exclusive with
     // the analytic closed-form `family` keys.
     if hazard_present {
-        // RTTE with a drug-driven ODE hazard (joint PK-RTTE) needs the repeated-event
-        // root-finder loop AND, for clock-reset, the selective CHZ reset — a later
-        // slice. Reject rather than silently fitting a single-event likelihood.
-        if matches!(recurrence, crate::types::TteRecurrence::Repeated { .. }) {
+        // Clock-reset RTTE with a drug-driven ODE hazard needs a fresh ODE solve from
+        // each renewal state over gap time, integrating `h(τ, state_reset(τ))` per gap —
+        // a later slice (#3224). Clock-forward is fully supported: the cumulative hazard
+        // is integrated once over the absolute risk window and gap contributions are
+        // `H(tₖ) − H(tₖ₋₁)` (#3152).
+        if matches!(
+            recurrence,
+            crate::types::TteRecurrence::Repeated { clock: crate::types::RtteClock::Reset }
+        ) {
             return Err(format!(
-                "[event_model]: CMT={cmt} combines `type = rtte` with an ODE-accumulated \
-                 `hazard = ...` (drug-driven joint PK-RTTE), which is not yet supported. Use an \
-                 analytic `family` hazard for repeated events, or `type = tte` for a single-event \
-                 drug-driven hazard."
+                "[event_model]: CMT={cmt} combines `type = rtte, clock = reset` with an \
+                 ODE-accumulated `hazard = ...` (drug-driven joint PK-RTTE, clock-reset). Use \
+                 `clock = forward` (Andersen–Gill) for an ODE-driven hazard, or an analytic \
+                 `family` hazard for clock-reset RTTE (#3224)."
             ));
         }
         if family_opt.is_some()
@@ -12740,6 +13379,11 @@ pub fn apply_method_option(opts: &mut FitOptions, value: &str) -> Result<(), Str
     Ok(())
 }
 
+/// Read the lines of a `[fit_options]` block into [`FitOptions`], starting from the defaults.
+/// The lines are those [`extract_blocks`] holds for the block: trimmed, with blank lines and
+/// `#` / `//` comment tails already removed. Every line must be a `key = value` pair with a
+/// known key and a valid value, or the whole block is an `Err` naming the first line that is
+/// not (#1390). Exported for ferx-r's model reader (#3583).
 pub fn parse_fit_options(lines: &[String]) -> Result<FitOptions, String> {
     let mut opts = FitOptions::default();
     for line in lines {
@@ -12923,11 +13567,8 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         })
     };
     let parse_bool = |name: &str| -> Result<bool, String> {
-        match value.to_lowercase().as_str() {
-            "true" | "t" | "yes" | "1" | "on" => Ok(true),
-            "false" | "f" | "no" | "0" | "off" => Ok(false),
-            _ => Err(format!("fit option `{name}`: expected true/false, got `{value}`")),
-        }
+        bool_token(value)
+            .ok_or_else(|| format!("fit option `{name}`: expected true/false, got `{value}`"))
     };
     let parse_u64_opt = |name: &str| -> Result<Option<u64>, String> {
         if value.is_empty()
@@ -12995,7 +13636,11 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         "inner_maxiter" => opts.inner_maxiter = parse_usize("inner_maxiter")?,
         "inner_tol" => opts.inner_tol = parse_f64("inner_tol")?,
         "inner_restarts" => opts.inner_restarts = parse_usize("inner_restarts")?,
-        "inner_kick" => opts.inner_kick = parse_bool("inner_kick")?,
+        "inner_kick" => {
+            opts.inner_kick = InnerKick::from_token(value).ok_or_else(|| {
+                format!("fit option `inner_kick`: expected auto, true or false, got `{value}`")
+            })?
+        }
         "inner_screen" => opts.inner_screen = parse_usize("inner_screen")?,
         "inner_twin_seed" => opts.inner_twin_seed = parse_bool("inner_twin_seed")?,
         // Validated like its covariance-step sibling `fd_hessian_step`, not like
@@ -13267,6 +13912,29 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         }
         "seed" | "saem_seed" => opts.saem_seed = parse_u64_opt("seed")?,
         "bayes_warmup" => opts.bayes_warmup = parse_usize("bayes_warmup")?,
+        "bayes_omega_prior" => {
+            let v = value.trim().to_ascii_lowercase();
+            opts.bayes_omega_prior = match v.as_str() {
+                "inversewishart" | "iw" => crate::types::OmegaPrior::InverseWishart,
+                "wishart" => crate::types::OmegaPrior::Wishart,
+                "lkj" | "lkjcholesky" => crate::types::OmegaPrior::Lkj { eta: 1.0 },
+                _ => {
+                    let inner = v
+                        .strip_prefix("lkjcholesky(")
+                        .or_else(|| v.strip_prefix("lkj("))
+                        .and_then(|r| r.strip_suffix(')'))
+                        .and_then(|r| r.trim().parse::<f64>().ok())
+                        .filter(|e| *e > 0.0)
+                        .ok_or_else(|| {
+                            format!(
+                                "bayes_omega_prior: expected `inversewishart`, `wishart` or \
+                                 `lkj(η)` with η > 0, got `{value}`"
+                            )
+                        })?;
+                    crate::types::OmegaPrior::Lkj { eta: inner }
+                }
+            };
+        }
         "bayes_iters" => opts.bayes_iters = parse_usize("bayes_iters")?,
         "bayes_chains" => opts.bayes_chains = parse_usize("bayes_chains")?,
         "bayes_thin" => opts.bayes_thin = parse_usize("bayes_thin")?,
@@ -16683,6 +17351,283 @@ pub fn extract_input_rate_terms(
     Ok((cleaned, forcings))
 }
 
+/// Prefix of the intermediates [`stable_quadratic_roots`] adds. No `.ferx` identifier can start
+/// with `@`, so these never collide with a user's name.
+const ROOT_TEMP_PREFIX: &str = "@root";
+
+/// `true` for a name [`stable_quadratic_roots`] added, which no message should show a user.
+fn is_root_temp(name: &str) -> bool {
+    name.starts_with(ROOT_TEMP_PREFIX)
+}
+
+/// Rewrites each binding quadratic's root in `[odes]` into a form that does not cancel
+/// (#2846). With `S = sqrt(B*B + C)` (or `sqrt(B*B - D)`; `sqrt` or `^0.5`, `B*B` or `B^2`,
+/// the radicand's terms in either order), it matches `B + S`, `S - B`, `-B + S`, `B - S` and
+/// `-B - S`. Each is `±R(±B)` with `R(b) = b + S`, and `R(b)` is written
+/// `P + (P*P + C) / (S - N)` with `P = max(b, 0)` and `N = min(b, 0)`, through `abs` so the
+/// plan records no branch. As written, `R(b)` cancels where `b < 0`: a free concentration
+/// with `B ≈ −4e7` keeps ~eps·|B| of absolute noise, which an explicit stepper's analytic
+/// η-tangents amplify into a wrong OFV. Also matched: both terms carrying the same literal
+/// factor or divisor (`0.5*B + 0.5*S`), and `S` held in an intermediate assigned once at the
+/// top level from a `B` and `C` that read nothing assigned after it.
+///
+/// `B` and `C`, unless a bare name or literal, are bound once each to an added intermediate
+/// ([`ROOT_TEMP_PREFIX`]) evaluated just before the statement, so the rewrite does not copy
+/// them and a root nested in another's `B` grows the program linearly. Conditions are left as
+/// written, so `ode_switch` sees the same comparisons before and after. Not applied outside
+/// `[odes]`, where an `abs` on a state would mark the model kinked (`prediction_has_kink`).
+fn stable_quadratic_roots(stmts: &mut Vec<Statement>) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    count_assignments(stmts, &mut counts);
+    let mut rw = RootRewriter { counts, held: HashMap::new(), next: 0 };
+    rw.stmts(stmts, true);
+}
+
+/// How many times each name is assigned, over every scope.
+fn count_assignments(stmts: &[Statement], counts: &mut HashMap<String, usize>) {
+    for s in stmts {
+        match s {
+            Statement::Assign(n, _) => *counts.entry(n.clone()).or_default() += 1,
+            Statement::If { branches, else_body } => {
+                branches.iter().for_each(|(_, b)| count_assignments(b, counts));
+                else_body.iter().for_each(|b| count_assignments(b, counts));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `sqrt(B*B + C)` or `sqrt(B*B - D)`, taken apart.
+#[derive(Clone)]
+struct QuadRoot {
+    /// `B`, as written in the square.
+    b: Expression,
+    /// `C`, or `D` when `sub`.
+    c: Expression,
+    sub: bool,
+}
+
+impl QuadRoot {
+    fn of(s: &Expression) -> Option<QuadRoot> {
+        let rad = match s {
+            Expression::UnaryFn(f, a) if f == "sqrt" => a,
+            Expression::Power(a, p) if matches!(**p, Expression::Literal(v) if v == 0.5) => a,
+            _ => return None,
+        };
+        let square_of = |e: &Expression| -> Option<Expression> {
+            match e {
+                Expression::BinOp(a, BinOp::Mul, b) if format!("{a:?}") == format!("{b:?}") => {
+                    Some((**a).clone())
+                }
+                Expression::Power(a, p) if matches!(**p, Expression::Literal(v) if v == 2.0) => {
+                    Some((**a).clone())
+                }
+                _ => None,
+            }
+        };
+        match &**rad {
+            Expression::BinOp(x, BinOp::Add, y) => {
+                [(x, y), (y, x)].into_iter().find_map(|(q, c)| {
+                    Some(QuadRoot { b: square_of(q)?, c: (**c).clone(), sub: false })
+                })
+            }
+            Expression::BinOp(x, BinOp::Sub, y) => {
+                Some(QuadRoot { b: square_of(x)?, c: (**y).clone(), sub: true })
+            }
+            _ => None,
+        }
+    }
+}
+
+struct RootRewriter {
+    counts: HashMap<String, usize>,
+    /// Intermediates that hold a root, by name ([`Self::hold`]).
+    held: HashMap<String, QuadRoot>,
+    next: usize,
+}
+
+impl RootRewriter {
+    fn stmts(&mut self, stmts: &mut Vec<Statement>, top: bool) {
+        let mut assigned: HashSet<String> = HashSet::new();
+        for mut s in std::mem::take(stmts) {
+            let mut hoisted = Vec::new();
+            match &mut s {
+                Statement::Assign(_, e) | Statement::DiffEq(_, e) => self.expr(e, &mut hoisted),
+                Statement::If { branches, else_body } => {
+                    branches.iter_mut().for_each(|(_, b)| self.stmts(b, false));
+                    else_body.iter_mut().for_each(|b| self.stmts(b, false));
+                }
+                _ => {}
+            }
+            if let (true, Statement::Assign(name, e)) = (top, &s) {
+                self.hold(name, e, &assigned);
+                assigned.insert(name.clone());
+            }
+            stmts.extend(hoisted);
+            stmts.push(s);
+        }
+    }
+
+    /// Records `name = sqrt(B*B ± C)` when every later read of `name` sees this root of the
+    /// `B` and `C` written here: `name` is assigned only here, and each name `B` or `C`
+    /// reads is assigned nowhere, or once, before this statement.
+    fn hold(&mut self, name: &str, e: &Expression, assigned_before: &HashSet<String>) {
+        let Some(root) = QuadRoot::of(e) else { return };
+        let mut reads = HashSet::new();
+        for x in [&root.b, &root.c] {
+            visit_expr_nodes(x, &mut |n| {
+                if let Expression::Variable(v) = n {
+                    reads.insert(v.clone());
+                }
+            });
+        }
+        let settled = |v: &String| match self.counts.get(v) {
+            None => true,
+            Some(1) => assigned_before.contains(v),
+            Some(_) => false,
+        };
+        if self.counts.get(name) == Some(&1) && reads.iter().all(settled) {
+            self.held.insert(name.to_string(), root);
+        }
+    }
+
+    /// Rewrites the roots in `e`, top-down: a conditional's arms are visited, its condition
+    /// is not.
+    fn expr(&mut self, e: &mut Expression, hoisted: &mut Vec<Statement>) {
+        if let Some(new) = self.rewrite(e, hoisted) {
+            *e = new;
+            return;
+        }
+        match e {
+            Expression::BinOp(l, _, r) | Expression::Power(l, r) => {
+                self.expr(l, hoisted);
+                self.expr(r, hoisted);
+            }
+            Expression::UnaryFn(_, a) => self.expr(a, hoisted),
+            Expression::Conditional(_, t, f) => {
+                self.expr(t, hoisted);
+                self.expr(f, hoisted);
+            }
+            _ => {}
+        }
+    }
+
+    /// The root `s` stands for: written inline, or held by an intermediate.
+    fn root_at(&self, s: &Expression) -> Option<QuadRoot> {
+        match s {
+            Expression::Variable(v) => self.held.get(v).cloned(),
+            _ => QuadRoot::of(s),
+        }
+    }
+
+    /// `e` as `±R(±B)`, when it is one of the spellings [`stable_quadratic_roots`] lists.
+    fn rewrite(&mut self, e: &Expression, hoisted: &mut Vec<Statement>) -> Option<Expression> {
+        let Expression::BinOp(l, op @ (BinOp::Add | BinOp::Sub), r) = e else { return None };
+        // A literal factor or divisor common to both terms: `k*B + k*S`, `B/k + S/k`.
+        if let (Some((kl, x)), Some((kr, y))) = (scale_of(l), scale_of(r)) {
+            if kl == kr {
+                let inner = Expression::BinOp(Box::new(x.clone()), *op, Box::new(y.clone()));
+                let root = self.rewrite(&inner, hoisted)?;
+                let Expression::BinOp(a, k_op, b) = &**l else { return None };
+                return Some(match **a {
+                    Expression::Literal(_) => Expression::BinOp(a.clone(), *k_op, Box::new(root)),
+                    _ => Expression::BinOp(Box::new(root), *k_op, b.clone()),
+                });
+            }
+        }
+        // `(b_neg, outer_neg)` from how the non-root term `o` is signed (`neg`) and which
+        // side the root is on: `o + S`, `S − o`, `o − S`.
+        let candidates: [(&Expression, &Expression, fn(bool) -> (bool, bool)); 2] = match op {
+            BinOp::Add => [(l, r, |n| (n, false)), (r, l, |n| (n, false))],
+            _ => [(r, l, |n| (!n, false)), (l, r, |n| (!n, true))],
+        };
+        let (root, s, (b_neg, outer_neg)) = candidates.into_iter().find_map(|(o, s, sign)| {
+            let root = self.root_at(s)?;
+            let neg = signed_as(o, &format!("{:?}", root.b))?;
+            Some((root, s.clone(), sign(neg)))
+        })?;
+        Some(self.build(root, s, b_neg, outer_neg, hoisted))
+    }
+
+    /// `±R(±B)`, over `B` and `C` bound once each.
+    fn build(
+        &mut self, root: QuadRoot, s: Expression, b_neg: bool, outer_neg: bool,
+        hoisted: &mut Vec<Statement>,
+    ) -> Expression {
+        let bin = |l, op, r| Expression::BinOp(Box::new(l), op, Box::new(r));
+        let neg = |x| bin(Expression::Literal(0.0), BinOp::Sub, x);
+        let k = self.next;
+        self.next += 1;
+        let b = self.bind(root.b, format!("{ROOT_TEMP_PREFIX}{k}_b"), hoisted);
+        let c = self.bind(root.c, format!("{ROOT_TEMP_PREFIX}{k}_c"), hoisted);
+        let c_op = if root.sub { BinOp::Sub } else { BinOp::Add };
+        let s = match s {
+            Expression::Variable(_) => s,
+            _ => {
+                let rad = bin(bin(b.clone(), BinOp::Mul, b.clone()), c_op, c.clone());
+                Expression::UnaryFn("sqrt".into(), Box::new(rad))
+            }
+        };
+        let signed = if b_neg { neg(b.clone()) } else { b.clone() };
+        let abs = Expression::UnaryFn("abs".into(), Box::new(b));
+        let half = |x| bin(Expression::Literal(0.5), BinOp::Mul, x);
+        let p = half(bin(signed.clone(), BinOp::Add, abs.clone()));
+        let n = half(bin(signed, BinOp::Sub, abs));
+        let num = bin(bin(p.clone(), BinOp::Mul, p.clone()), c_op, c);
+        let r = bin(p, BinOp::Add, bin(num, BinOp::Div, bin(s, BinOp::Sub, n)));
+        if outer_neg {
+            neg(r)
+        } else {
+            r
+        }
+    }
+
+    /// `x` itself when a bare name or literal, else a new intermediate `name = x` (its own
+    /// roots rewritten first) evaluated before the statement.
+    fn bind(
+        &mut self, mut x: Expression, name: String, hoisted: &mut Vec<Statement>,
+    ) -> Expression {
+        if matches!(x, Expression::Variable(_) | Expression::Literal(_)) {
+            return x;
+        }
+        self.expr(&mut x, hoisted);
+        hoisted.push(Statement::Assign(name.clone(), x));
+        Expression::Variable(name)
+    }
+}
+
+/// `x` as `(key of its literal factor or divisor, the rest)`: `k*y`, `y*k` and `y/k`.
+fn scale_of(x: &Expression) -> Option<(String, &Expression)> {
+    match x {
+        // Keyed as `y*k` is, so a factor on either side matches (`0.5*B + S*0.5`).
+        Expression::BinOp(a, BinOp::Mul, b) if matches!(**a, Expression::Literal(_)) => {
+            Some((format!("{:?}{a:?}", BinOp::Mul), &**b))
+        }
+        Expression::BinOp(a, op @ (BinOp::Mul | BinOp::Div), b)
+            if matches!(**b, Expression::Literal(_)) =>
+        {
+            Some((format!("{op:?}{b:?}"), &**a))
+        }
+        _ => None,
+    }
+}
+
+/// `Some(false)` when `o` is the expression whose `Debug` is `key`, `Some(true)` when it is
+/// that expression negated (`0 - x`, how unary minus parses), else `None`.
+fn signed_as(o: &Expression, key: &str) -> Option<bool> {
+    if format!("{o:?}") == key {
+        return Some(false);
+    }
+    match o {
+        Expression::BinOp(z, BinOp::Sub, x)
+            if matches!(**z, Expression::Literal(v) if v == 0.0) && format!("{x:?}") == key =>
+        {
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
 /// Compile the `[odes]` block into an [`crate::ode::OdeSpec`].
 ///
 /// `chz_state_slots` carries the state slots of the **injected** joint-PK-TTE
@@ -16969,6 +17914,7 @@ pub fn build_ode_spec_with(
     }
     let ode_ctx = ParseCtx::ode(&ode_defined);
     let mut stmts = parse_block_statements(&block_text, ode_ctx, StatementMode::Ode)?;
+    stable_quadratic_roots(&mut stmts);
     if let Some(leaves) = switches {
         ode_switch::instrument(&mut stmts, leaves);
     }
@@ -17238,7 +18184,7 @@ pub fn build_ode_spec_with(
         let mut defined: Vec<String> = state_names_owned
             .iter()
             .chain(indiv_names_owned.iter())
-            .chain(intermediates.iter())
+            .chain(intermediates.iter().filter(|n| !is_root_temp(n)))
             .cloned()
             .collect();
         defined.sort();
@@ -17613,20 +18559,21 @@ pub fn build_ode_spec_with(
 
     // The compiled RHS (see `OdeRhsProgram::reg`).
     let rhs_reg_f64 = rhs_program.reg.clone();
-    let rhs: Box<dyn Fn(&[f64], &[f64], f64, &mut [f64]) + Send + Sync> =
-        Box::new(move |u: &[f64], params: &[f64], t: f64, du: &mut [f64]| {
-            // The RHS always reserves two trailing slots for dose-time anchors:
-            // TAFD at MAX_PK_PARAMS and TAD at MAX_PK_PARAMS + 1. Passing a bare
+    let rhs: Box<dyn Fn(&[f64], &[f64], f64, &mut [f64]) + Send + Sync> = Box::new(
+        move |u: &[f64], params: &[f64], t: f64, du: &mut [f64]| {
+            // The RHS always reserves three trailing slots: the dose-time anchors
+            // TAFD at MAX_PK_PARAMS and TAD at MAX_PK_PARAMS + 1, then the reset
+            // period's clock offset at TIME_OFFSET_SLOT (#1978). Passing a bare
             // PkParams::values array (which ends at MAX_PK_PARAMS) turns either
             // read into NaN and lets that non-finite value surface much later as a
             // misleading likelihood sentinel. Keep the interface slice-based, but
             // make every missing extended-parameter injection fail immediately in
             // debug/test builds (#1266).
             debug_assert!(
-                params.len() >= crate::types::MAX_PK_PARAMS + 2,
-                "ODE RHS: params.len() = {} < extended parameter length {} (TAFD/TAD slots)",
+                params.len() >= crate::types::EXT_PARAMS_LEN,
+                "ODE RHS: params.len() = {} < extended parameter length {} (TAFD/TAD anchors and the clock offset)",
                 params.len(),
-                crate::types::MAX_PK_PARAMS + 2,
+                crate::types::EXT_PARAMS_LEN,
             );
             // The integrator always passes a `u` whose length matches the
             // declared state count. The old closure index-panicked on
@@ -17708,10 +18655,12 @@ pub fn build_ode_spec_with(
                     }
                 }
 
-                // TIME / T — solver time axis (same as dataset TIME column).
+                // TIME / T — the written clock: the solver time minus the reset period's
+                // offset (`time_offset`, #1978), the dataset TIME column as written.
+                let time = t - time_offset(params);
                 if binding.seed_time {
                     if let Some(dst) = scratch.rhs_vars.get_mut(time_slot) {
-                        *dst = t;
+                        *dst = time;
                     }
                 }
                 // TAFD / TAD — t minus the first / last effective dose time, injected via
@@ -17747,9 +18696,10 @@ pub fn build_ode_spec_with(
                 // A bare `TIME` in the RHS parses to `Expression::Time`
                 // (`Op::PushTime`), which resolves from the model-time
                 // thread-local — not the `time_slot` the `T`/`t` aliases use.
-                // Set it to the integrator clock so `TIME` matches `T` (#610). Only a program
-                // that reads it needs the thread-local: the hoist never lifts a `TIME` read.
-                let _time_guard = ModelTimeGuard::enter_if(rhs_reads_time_builtin, t);
+                // Set it to the written clock so `TIME` matches `T` (#610, #1978). Only a
+                // program that reads it needs the thread-local: the hoist never lifts a `TIME`
+                // read.
+                let _time_guard = ModelTimeGuard::enter_if(rhs_reads_time_builtin, time);
                 // Lifted parameter-only values, recomputed only when an input moved.
                 let run_stmts = match &rhs_hoist_f64 {
                     Some(h) => {
@@ -17783,7 +18733,8 @@ pub fn build_ode_spec_with(
                     &mut scratch.bc_stack,
                 );
             })
-        });
+        },
+    );
     // A model with moving switches: a `u` past the states asks for its switch program, and
     // every other call says how many switches the integration has to watch
     // (`ode::solver::note_switches`).
@@ -19669,10 +20620,14 @@ fn expression_start(ty: &str, line: &str) -> usize {
 ///
 /// A placeholder goes only if its declaration is its single mention in `[parameters]` and its
 /// other mentions all sit in [`ZERO_ETA_EXPRESSION_BLOCKS`], and it carries no `prior(...)`; a
-/// block goes whole or not at all.
-/// No η goes when it would leave no η (SAEM, IMP, IMPMAP and Bayes refuse a model with none),
-/// and no κ when it would leave no κ.
-/// Returns the one `W_ZERO_FIX_ETA_DROPPED` note, or nothing.
+/// block goes whole or not at all. No κ goes when it would leave no κ. Every η goes, leaving
+/// none, only when [`may_drop_every_eta`] holds: the file's method chain is FOCE, FOCEI or
+/// Laplace, which fit a model with no η as it is (#3381). SAEM, IMP, IMPMAP and Bayes refuse such
+/// a model, `gn` is start-sensitive on one (`W_GN_NO_RANDOM_EFFECTS`), and the other methods
+/// (`gn_hybrid`, VI) are left as they were, so under those the placeholders stay. A method set
+/// at call time meets the no-random-effects refusal, which then names the placeholders. Returns
+/// the one `W_ZERO_FIX_ETA_DROPPED` note, or nothing. Which placeholders go is
+/// [`select_zero_fix_etas`], also behind [`zero_fix_drops`].
 fn apply_zero_fix_etas(
     extracted: &mut ExtractedBlocks, level_bindings: &LevelBindings,
 ) -> Vec<String> {
@@ -19680,7 +20635,104 @@ fn apply_zero_fix_etas(
     if KeepZeroFixEtas::is_on() {
         return Vec::new();
     }
-    let Some(lines) = extracted.unnamed.get("parameters") else { return Vec::new() };
+    let Some(ZeroFixSelection { lines, drops, every }) =
+        select_zero_fix_etas(extracted, level_bindings)
+    else {
+        return Vec::new();
+    };
+    let ZeroFixDrops { etas, kappas: kappa_names } = drops;
+    let dropped: Vec<&String> = etas.iter().chain(&kappa_names).collect();
+    let decl = zero_fix_declaration();
+    let alt = dropped.iter().map(|n| regex::escape(n)).collect::<Vec<_>>().join("|");
+    let any_name = Regex::new(&format!(r"\b({alt})\b")).unwrap();
+    let kept = lines.into_iter().filter(|l| !(decl.is_match(l) && any_name.is_match(l))).collect();
+    extracted.unnamed.insert("parameters".to_string(), kept);
+    // A whole additive term goes: `x + NAME` and `x - NAME` before a closing `)`, `,`, `+`, `-`
+    // or the line's end (never `x + NAME * y`), and `NAME +` as the first term of a sum. What
+    // is left of the name (`NAME * y`, `exp(-NAME)`) reads as 0.
+    let trailing = Regex::new(&format!(r"([\w)])\s*[+-]\s*\b({alt})\b(\s*[)+,-]|\s*$)")).unwrap();
+    let leading = Regex::new(&format!(r"(^|[(,=])\s*-?\s*\b({alt})\b\s*\+\s*")).unwrap();
+    // Only the expression of a line is rewritten: an endpoint block's metadata (`family =
+    // exponential`, `states = [...]`, a transition's `A -> B`) is not an η, whatever its name.
+    let rewrite = |ty: &str, l: &mut String| {
+        let start = expression_start(ty, l);
+        let mut text = l[start..].to_string();
+        loop {
+            let next = trailing.replace_all(&text, "$1$3").into_owned();
+            let next = leading.replace_all(&next, "$1").into_owned();
+            if next == text {
+                break;
+            }
+            text = next;
+        }
+        *l = format!("{}{}", &l[..start], any_name.replace_all(&text, "0"));
+    };
+    for ty in ZERO_ETA_EXPRESSION_BLOCKS {
+        extracted.unnamed.get_mut(ty).into_iter().flatten().for_each(|l| rewrite(ty, l));
+        let named = extracted.named.get_mut(ty).into_iter().flat_map(|m| m.values_mut());
+        named.flatten().for_each(|l| rewrite(ty, l));
+    }
+    let none_left = if every {
+        " The model has no random effect left: it is fitted as a fixed-effects model, and a \
+         method that needs one is refused (#3381)."
+    } else {
+        ""
+    };
+    let kind = |word: &str, names: &[String]| {
+        (!names.is_empty()).then(|| format!("{word} {} ~ 0 FIX", names.join(", ")))
+    };
+    let what: Vec<String> =
+        [kind("omega", &etas), kind("kappa", &kappa_names)].into_iter().flatten().collect();
+    vec![format!(
+        "{ZERO_FIX_ETA_TOKEN}: {} {} held at 0 and removed from the model, as NONMEM holds \
+         `$OMEGA 0 FIX`: no row in Ω, Ω_IOV, the EBEs or the shrinkage tables, and a supplied \
+         Ω, omega_iov or per-subject η sized for the declared shape is refused (#3150).{none_left}",
+        what.join(" and "),
+        if dropped.len() == 1 { "is" } else { "are" },
+    )]
+}
+
+/// The `~ 0 FIX` placeholders `apply_zero_fix_etas` takes out of a model, by name, in the
+/// order its `W_ZERO_FIX_ETA_DROPPED` note names them (#3583): the η names (`omega`, then
+/// `block_omega`) and the κ names (`kappa`, then `block_kappa`). Both are empty when nothing goes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ZeroFixDrops {
+    pub etas: Vec<String>,
+    pub kappas: Vec<String>,
+}
+
+/// The placeholders the parse of `content` takes out of the model (see [`ZeroFixDrops`]), read
+/// by the same selection the parse runs, right after [`extract_blocks`] (#3583). It answers for
+/// a file whose later stages fail to parse, which is what a caller with its own fallback reader
+/// for such files (ferx-r's `ferx_model_inspect`) needs. Errors only where [`extract_blocks`]
+/// does. As in the parse itself, a `[parameters]` block that does not parse drops nothing, and
+/// a `[fit_options]` block that does not parse keeps every η of an all-placeholder model.
+pub fn zero_fix_drops(content: &str) -> Result<ZeroFixDrops, String> {
+    let extracted = extract_blocks(content)?;
+    Ok(select_zero_fix_etas(&extracted, &LevelBindings::default())
+        .map(|s| s.drops)
+        .unwrap_or_default())
+}
+
+/// What [`select_zero_fix_etas`] decided: the `[parameters]` logical lines, the names that go
+/// (never both empty), and whether they are every η of the model.
+struct ZeroFixSelection {
+    lines: Vec<String>,
+    drops: ZeroFixDrops,
+    every: bool,
+}
+
+/// The declaration line of an ω or κ, as [`apply_zero_fix_etas`] removes it.
+fn zero_fix_declaration() -> Regex {
+    Regex::new(r"(?i)^\s*(omega|block_omega|kappa|block_kappa)\b").unwrap()
+}
+
+/// Which placeholders [`apply_zero_fix_etas`] takes out, by the rules it documents; `None` when
+/// none goes.
+fn select_zero_fix_etas(
+    extracted: &ExtractedBlocks, level_bindings: &LevelBindings,
+) -> Option<ZeroFixSelection> {
+    let lines = extracted.unnamed.get("parameters")?;
     // One logical line per declaration, as `parse_parameters` reads them: a multi-line
     // `block_kappa (...) = [` ... `] FIX` is matched and removed whole.
     let lines = join_bracketed_lines(lines);
@@ -19690,17 +20742,17 @@ fn apply_zero_fix_etas(
         (l.contains("omega") || l.contains("kappa")) && l.contains("fix")
     };
     if !lines.iter().any(fixed_variance) {
-        return Vec::new();
+        return None;
     }
     let Ok((_, omegas, blocks, _, _, _, kappas, _, _, _, priors)) =
         parse_parameters(&lines, level_bindings)
     else {
-        return Vec::new();
+        return None;
     };
     // A mention in any case keeps the placeholder. η names bind case-sensitively, so a differently
     // cased mention reads as a covariate; matching it anyway only ever keeps more, never drops.
     let word = |n: &str| Regex::new(&format!(r"(?i)\b{}\b", regex::escape(n))).unwrap();
-    let decl = Regex::new(r"(?i)^\s*(omega|block_omega|kappa|block_kappa)\b").unwrap();
+    let decl = zero_fix_declaration();
     let expression_block = |ty: &String| ZERO_ETA_EXPRESSION_BLOCKS.contains(&ty.as_str());
     let goes = |name: &String| {
         let w = word(name);
@@ -19736,7 +20788,9 @@ fn apply_zero_fix_etas(
         .filter(|g| g.iter().all(goes))
         .flatten()
         .collect();
-    if etas.len() >= omegas.len() + blocks.iter().map(|b| b.names.len()).sum::<usize>() {
+    let all = etas.len() >= omegas.len() + blocks.iter().map(|b| b.names.len()).sum::<usize>();
+    let every = all && may_drop_every_eta(extracted);
+    if all && !every {
         etas.clear();
     }
     let mut kappa_names: Vec<String> = kappas
@@ -19757,51 +20811,26 @@ fn apply_zero_fix_etas(
     if kappa_names.len() >= kappas.names_ordered.len() {
         kappa_names.clear();
     }
-    let dropped: Vec<&String> = etas.iter().chain(&kappa_names).collect();
-    if dropped.is_empty() {
-        return Vec::new();
+    if etas.is_empty() && kappa_names.is_empty() {
+        return None;
     }
-    let alt = dropped.iter().map(|n| regex::escape(n)).collect::<Vec<_>>().join("|");
-    let any_name = Regex::new(&format!(r"\b({alt})\b")).unwrap();
-    let kept = lines.into_iter().filter(|l| !(decl.is_match(l) && any_name.is_match(l))).collect();
-    extracted.unnamed.insert("parameters".to_string(), kept);
-    // A whole additive term goes: `x + NAME` and `x - NAME` before a closing `)`, `,`, `+`, `-`
-    // or the line's end (never `x + NAME * y`), and `NAME +` as the first term of a sum. What
-    // is left of the name (`NAME * y`, `exp(-NAME)`) reads as 0.
-    let trailing = Regex::new(&format!(r"([\w)])\s*[+-]\s*\b({alt})\b(\s*[)+,-]|\s*$)")).unwrap();
-    let leading = Regex::new(&format!(r"(^|[(,=])\s*-?\s*\b({alt})\b\s*\+\s*")).unwrap();
-    // Only the expression of a line is rewritten: an endpoint block's metadata (`family =
-    // exponential`, `states = [...]`, a transition's `A -> B`) is not an η, whatever its name.
-    let rewrite = |ty: &str, l: &mut String| {
-        let start = expression_start(ty, l);
-        let mut text = l[start..].to_string();
-        loop {
-            let next = trailing.replace_all(&text, "$1$3").into_owned();
-            let next = leading.replace_all(&next, "$1").into_owned();
-            if next == text {
-                break;
-            }
-            text = next;
-        }
-        *l = format!("{}{}", &l[..start], any_name.replace_all(&text, "0"));
+    Some(ZeroFixSelection { lines, drops: ZeroFixDrops { etas, kappas: kappa_names }, every })
+}
+
+/// Whether [`apply_zero_fix_etas`] may take out every η of the model: every stage of its own
+/// `[fit_options]` method chain is FOCE, FOCEI or Laplace (the default is `focei`), and it
+/// declares no `kappa` and no `[mixture]`, whose shape without an η this pass does not decide. A
+/// block that does not parse keeps the placeholders; its error is reported later.
+fn may_drop_every_eta(extracted: &ExtractedBlocks) -> bool {
+    let fit = match extracted.unnamed.get("fit_options") {
+        Some(lines) => parse_fit_options(lines).ok(),
+        None => Some(FitOptions::default()),
     };
-    for ty in ZERO_ETA_EXPRESSION_BLOCKS {
-        extracted.unnamed.get_mut(ty).into_iter().flatten().for_each(|l| rewrite(ty, l));
-        let named = extracted.named.get_mut(ty).into_iter().flat_map(|m| m.values_mut());
-        named.flatten().for_each(|l| rewrite(ty, l));
-    }
-    let kind = |word: &str, names: &[String]| {
-        (!names.is_empty()).then(|| format!("{word} {} ~ 0 FIX", names.join(", ")))
-    };
-    let what: Vec<String> =
-        [kind("omega", &etas), kind("kappa", &kappa_names)].into_iter().flatten().collect();
-    vec![format!(
-        "{ZERO_FIX_ETA_TOKEN}: {} {} held at 0 and removed from the model, as NONMEM holds \
-         `$OMEGA 0 FIX`: no row in Ω, Ω_IOV, the EBEs or the shrinkage tables, and a supplied \
-         Ω, omega_iov or per-subject η sized for the declared shape is refused (#3150).",
-        what.join(" and "),
-        if dropped.len() == 1 { "is" } else { "are" },
-    )]
+    let kappa = Regex::new(r"(?i)^\s*(kappa|block_kappa)\b").unwrap();
+    use EstimationMethod::{Foce, FoceI, Laplace};
+    fit.is_some_and(|o| o.method_chain().iter().all(|m| matches!(m, Foce | FoceI | Laplace)))
+        && !extracted.unnamed.get("parameters").into_iter().flatten().any(|l| kappa.is_match(l))
+        && !extracted.unnamed.contains_key("mixture")
 }
 
 pub fn parse_parameters(
@@ -19983,6 +21012,25 @@ pub fn parse_parameters(
         // so on `kappa K ~ 0.1 weight = NARM prior(0.1, rse = 30%)` the weight
         // would otherwise swallow the prior and the model would fit unpenalized.
         let (line, prior_decl) = split_prior_modifier(source_line, "parameters")?;
+        // #1716: a `density` tail (a `transform` one was desugared by
+        // `apply_omega_dist_block`); `crate::parser::eta_shape::omega_density_decls`
+        // reads it, here it is only peeled, and refused on any other declaration.
+        let (line, dist_clause) = crate::parser::eta_shape::split_dist_clause(&line)?;
+        // `apply_omega_dist_clauses` has already refused a `transform` clause and a clause on
+        // any other declaration, naming the four that take one; this keeps the same words.
+        if dist_clause.as_ref().is_some_and(|c| {
+            c.transform
+                || !matches!(
+                    crate::parser::eta_shape::decl_keyword(&line).as_str(),
+                    "omega" | "block_omega" | "kappa" | "block_kappa"
+                )
+        }) {
+            return Err(format!(
+                "[parameters] a `density` clause belongs on an `omega`, `block_omega`, `kappa` \
+                 or `block_kappa` declaration: `{}`",
+                source_line.trim()
+            ));
+        }
         let (line, weight_expr) =
             split_weight_modifier(&line, "parameters", "a `kappa NAME ~ VALUE` declaration")?;
         // #1082: `kappa NAME ~ VALUE at LEVEL` — peeled after the weight, which takes
@@ -27059,53 +28107,67 @@ pub fn visit_stmt_nodes(stmts: &[Statement], f: &mut dyn FnMut(&Expression)) {
 pub fn rewrite_weighted_kappas(
     stmts: &mut [Statement], weights: &HashMap<usize, Expression>,
 ) -> HashSet<usize> {
+    rewrite_eta_leaves(stmts, &|i| {
+        weights.get(&i).map(|w| {
+            Expression::BinOp(
+                Box::new(Expression::Eta(i)),
+                BinOp::Div,
+                Box::new(Expression::UnaryFn("sqrt".to_string(), Box::new(w.clone()))),
+            )
+        })
+    })
+}
+
+/// Replace every `Expression::Eta(i)` leaf for which `with(i)` is `Some` by that
+/// expression, in statements, conditions and nested `if` bodies alike. Returns the slots
+/// rewritten. The one walker behind the weighted-kappa scaling and the density domain
+/// maps (#1716).
+fn rewrite_eta_leaves(
+    stmts: &mut [Statement], with: &dyn Fn(usize) -> Option<Expression>,
+) -> HashSet<usize> {
     fn walk_expr(
-        expr: &mut Expression, weights: &HashMap<usize, Expression>, hit: &mut HashSet<usize>,
+        expr: &mut Expression, with: &dyn Fn(usize) -> Option<Expression>, hit: &mut HashSet<usize>,
     ) {
         if let Expression::Eta(i) = expr {
-            if let Some(w) = weights.get(i) {
+            if let Some(e) = with(*i) {
                 hit.insert(*i);
-                *expr = Expression::BinOp(
-                    Box::new(Expression::Eta(*i)),
-                    BinOp::Div,
-                    Box::new(Expression::UnaryFn("sqrt".to_string(), Box::new(w.clone()))),
-                );
+                *expr = e;
             }
             return;
         }
         match expr {
             Expression::BinOp(l, _, r) => {
-                walk_expr(l, weights, hit);
-                walk_expr(r, weights, hit);
+                walk_expr(l, with, hit);
+                walk_expr(r, with, hit);
             }
-            Expression::UnaryFn(_, a) => walk_expr(a, weights, hit),
-            Expression::ThetaGather { idx, .. } => walk_expr(idx, weights, hit),
+            Expression::UnaryFn(_, a) => walk_expr(a, with, hit),
+            Expression::ThetaGather { idx, .. } => walk_expr(idx, with, hit),
             Expression::Power(b, e) => {
-                walk_expr(b, weights, hit);
-                walk_expr(e, weights, hit);
+                walk_expr(b, with, hit);
+                walk_expr(e, with, hit);
             }
             Expression::Conditional(c, t, e) => {
-                walk_cond(c, weights, hit);
-                walk_expr(t, weights, hit);
-                walk_expr(e, weights, hit);
+                walk_cond(c, with, hit);
+                walk_expr(t, with, hit);
+                walk_expr(e, with, hit);
             }
             _ => {}
         }
     }
     fn walk_cond(
-        cond: &mut Condition, weights: &HashMap<usize, Expression>, hit: &mut HashSet<usize>,
+        cond: &mut Condition, with: &dyn Fn(usize) -> Option<Expression>, hit: &mut HashSet<usize>,
     ) {
         match cond {
             Condition::Compare(l, _, r) => {
-                walk_expr(l, weights, hit);
-                walk_expr(r, weights, hit);
+                walk_expr(l, with, hit);
+                walk_expr(r, with, hit);
             }
             Condition::And(l, r) | Condition::Or(l, r) => {
-                walk_cond(l, weights, hit);
-                walk_cond(r, weights, hit);
+                walk_cond(l, with, hit);
+                walk_cond(r, with, hit);
             }
-            Condition::Not(c) => walk_cond(c, weights, hit),
-            Condition::Present(e) => walk_expr(e, weights, hit),
+            Condition::Not(c) => walk_cond(c, with, hit),
+            Condition::Present(e) => walk_expr(e, with, hit),
         }
     }
     let mut hit: HashSet<usize> = HashSet::new();
@@ -27114,17 +28176,17 @@ pub fn rewrite_weighted_kappas(
             Statement::Assign(_, e)
             | Statement::AssignIdx(_, e)
             | Statement::DiffEq(_, e)
-            | Statement::DiffEqIdx(_, e) => walk_expr(e, weights, &mut hit),
+            | Statement::DiffEqIdx(_, e) => walk_expr(e, with, &mut hit),
             // Bytecode forms only exist after `resolve_variable_indices`, which
             // runs long after this rewrite.
             Statement::AssignBc(_, _) | Statement::DiffEqBc(_, _) => {}
             Statement::If { branches, else_body } => {
                 for (cond, body) in branches {
-                    walk_cond(cond, weights, &mut hit);
-                    hit.extend(rewrite_weighted_kappas(body, weights));
+                    walk_cond(cond, with, &mut hit);
+                    hit.extend(rewrite_eta_leaves(body, with));
                 }
                 if let Some(eb) = else_body {
-                    hit.extend(rewrite_weighted_kappas(eb, weights));
+                    hit.extend(rewrite_eta_leaves(eb, with));
                 }
             }
         }
@@ -31854,6 +32916,15 @@ pub fn build_rhs_hoist(
     })
 }
 
+/// The clock offset the integrator injects at `params[TIME_OFFSET_SLOT]`: engine minus
+/// written `TIME` over the current reset period (#1978). The `[odes]` RHS reads `TIME`/`T`
+/// as `t − offset`. A slice too short to carry it reads `0.0`, the engine clock (the RHS
+/// closure asserts the length in debug builds).
+#[inline]
+pub(crate) fn time_offset(params: &[f64]) -> f64 {
+    params.get(crate::types::TIME_OFFSET_SLOT).copied().unwrap_or(0.0)
+}
+
 /// Which per-call binding work an ODE RHS actually needs (#1523). Decided once per
 /// program at build time; every `false` field is work whose result no statement
 /// can observe.
@@ -31873,17 +32944,19 @@ pub struct RhsBindingPlan {
 }
 
 impl RhsBindingPlan {
-    /// The `f64` values of the `[T, TAFD, TAD, MACHEPS]` slots at solver time `t`: `TAFD` /
-    /// `TAD` are `t` minus the first / last effective dose time the integrator injects at
-    /// `params[MAX_PK_PARAMS]` / `params[MAX_PK_PARAMS + 1]` (`NaN` when that anchor is
-    /// missing or non-finite), and `0` where the plan does not seed the slot. The one
-    /// computation both the interpreter's binding and the compiled RHS read.
+    /// The `f64` values of the `[T, TAFD, TAD, MACHEPS]` slots at solver time `t`: `T` is
+    /// the written clock, `t` minus the reset period's offset at
+    /// `params[TIME_OFFSET_SLOT]` ([`time_offset`], #1978); `TAFD` / `TAD` are `t` minus the
+    /// first / last effective dose time the integrator injects at `params[MAX_PK_PARAMS]` /
+    /// `params[MAX_PK_PARAMS + 1]` (`NaN` when that anchor is missing or non-finite), and
+    /// `0` where the plan does not seed the slot. The one computation both the
+    /// interpreter's binding and the compiled RHS read.
     #[inline]
     fn f64_seeds(&self, params: &[f64], t: f64) -> [f64; 4] {
         let anchor =
             |i: usize| params.get(i).copied().filter(|v| v.is_finite()).map_or(f64::NAN, |a| t - a);
         [
-            t,
+            t - time_offset(params),
             if self.seed_tafd { anchor(crate::types::MAX_PK_PARAMS) } else { 0.0 },
             if self.seed_tad { anchor(crate::types::MAX_PK_PARAMS + 1) } else { 0.0 },
             f64::EPSILON,
@@ -32225,6 +33298,7 @@ impl DirectRhsF64<'_> {
             zero: self.binding.zero || n != self.state_count,
             tafd: self.binding.seed_tafd.then(|| anchor(crate::types::MAX_PK_PARAMS)),
             tad: self.binding.seed_tad.then(|| anchor(crate::types::MAX_PK_PARAMS + 1)),
+            time_offset: time_offset(params),
         })
     }
 }
@@ -32241,6 +33315,8 @@ pub struct BoundMain {
     /// The `TAFD` / `TAD` anchors the plan seeds (`NaN` when missing or non-finite).
     tafd: Option<f64>,
     tad: Option<f64>,
+    /// The reset period's clock offset (`time_offset`): `T` is `t` minus it (#1978).
+    time_offset: f64,
 }
 
 impl BoundMain {
@@ -32250,8 +33326,12 @@ impl BoundMain {
     #[inline(always)]
     pub fn call(&self, u: &[f64], params: &[f64], t: f64, du: &mut [f64]) {
         assert!(u.len() == self.n && du.len() == self.n);
-        let seeds =
-            [t, self.tafd.map_or(0.0, |a| t - a), self.tad.map_or(0.0, |a| t - a), f64::EPSILON];
+        let seeds = [
+            t - self.time_offset,
+            self.tafd.map_or(0.0, |a| t - a),
+            self.tad.map_or(0.0, |a| t - a),
+            f64::EPSILON,
+        ];
         if self.zero {
             // Stores rather than `fill`, which compiles to a `memset` call: for the handful of
             // states of a model, the call costs more than the zeroing.
@@ -32756,6 +33836,13 @@ impl OdeRhsProgram {
                 if b.seed_macheps { T::from_f64(f64::EPSILON) } else { zero },
             ];
             // No `ModelTimeGuard`: `TIME` is the time seed in a compiled program.
+            // A recording type's registers are nodes of one recording: the last call's, kept in
+            // the scratch, would be read by the next recording as nodes the code no longer has.
+            // The reader is `RhsRegProgram::both_arms`: it selects a register only one arm writes
+            // against its value before the `if`, which this body need not have written.
+            if T::RECORDS_BRANCHES {
+                stack.clear();
+            }
             if stack.len() < reg.n_regs() {
                 stack.resize(reg.n_regs(), zero);
             }

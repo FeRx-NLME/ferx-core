@@ -769,6 +769,7 @@ fn run_covariance_scores_the_records_the_fit_scored() {
         &inline,
         Some(&run.parsed.model),
         Some(&run.population),
+        &FitOptions::default(),
         "test",
     )
     .unwrap_or_else(|e| panic!("resolve_fit_inputs: {e}"));

@@ -30,9 +30,8 @@
 //! data cut at `H` first. At every time up to `H` the curve and its band are the same
 //! either way. What changes: the raw `observed` curve now ends at `H` instead of running
 //! past the band; `obs_on_grid` at a [`VpcGrid::Times`] point past `H` is now `None`;
-//! and [`VpcGrid::Auto`] or [`VpcGrid::AllSteps`] can gain the point `H` itself, since
-//! the observed curve now steps there (the last even point is not always `H` to the
-//! bit). With `sim.horizon` unset `H` is the latest record and nothing is cut.
+//! and [`VpcGrid::AllSteps`] can gain the point `H` itself, since the observed curve now
+//! steps there. [`VpcGrid::Auto`] always ends at `H` exactly (#2957). With `sim.horizon` unset `H` is the latest record and nothing is cut.
 
 use super::simulate::simulate_with_options_impl;
 use super::{SimulateOptions, SimulationResult};
@@ -580,7 +579,11 @@ pub(super) fn stratum_grid<'a>(
             g.extend(observed_times.iter().copied().filter(|&t| t <= horizon));
             if *grid == VpcGrid::Auto {
                 let n = AUTO_GRID_POINTS - 1;
-                g.extend((0..=n).map(|k| horizon * k as f64 / n as f64));
+                // The last point is H itself: `H * n / n` can round 1 ULP off H, and an
+                // observed step at H would then sit beside it as a second point (#2957).
+                g.extend(
+                    (0..=n).map(|k| if k == n { horizon } else { horizon * k as f64 / n as f64 }),
+                );
             } else {
                 for times in rep_times {
                     g.extend(times.iter().copied().filter(|&t| t <= horizon));
@@ -615,11 +618,16 @@ pub(super) fn empty_stratum_warning<'a>(
     }
     let (n_sim, latest) = rep_times
         .fold((0, f64::NEG_INFINITY), |(n, l), t| (n + 1, t.last().map_or(l, |&x| l.max(x))));
-    // #3107: only a Kaplan–Meier curve ends on reaching 0.
-    let zero = if who == Entry::Tte {
-        " A Kaplan–Meier curve ends at its last time, also where it has reached 0."
-    } else {
-        ""
+    // #3107: a Kaplan–Meier curve ends on reaching 0; a cumulative incidence curve
+    // follows its all-cause curve (`CifCurve::at`, #3115). The MCF and `vpc_kmmc`'s
+    // risk-set curves do not end that way.
+    let zero = match who {
+        Entry::Tte => " A Kaplan–Meier curve ends at its last time, also where it has reached 0.",
+        Entry::Cif => {
+            " A cumulative incidence curve ends where its all-cause curve does: at its last \
+             time, also where every subject still at risk has had an event."
+        }
+        _ => "",
     };
     let why = match at_risk {
         Some((n, m)) if n < m => format!(
@@ -648,7 +656,7 @@ pub(super) fn empty_stratum_warning<'a>(
     Some(format!("W_VPC_EMPTY_STRATUM: stratum `{label}` has no band at any grid time.{why}"))
 }
 
-/// The `W_VPC_EMPTY_STRATUM` entries of a result's warnings, for the three drivers'
+/// The `W_VPC_EMPTY_STRATUM` entries of a result's warnings, for the four drivers'
 /// tests. The simulator drains a process-wide sink, so a test asserts on its own code,
 /// never on `is_empty()`.
 #[cfg(test)]

@@ -41,11 +41,18 @@ use std::path::{Path, PathBuf};
 const ALLOWED: &[(&str, usize, &str)] = &[
     (
         "src/api/fit.rs",
-        9,
-        "the stage loop resolves `stage_opts.interaction` through `interaction_for`; the \
+        10,
+        "the stage loop resolves `stage_opts.interaction` through `interaction_for` (the \
+         density FOCE-conditional warning reads that resolved flag, #2669); the \
          `post_opts` shadow resolves it for the post-fit block, so every later \
          `options.interaction` there is the resolved flag; the `saem_ofv = agq` readout \
          passes its flag to `interaction_for(Laplace, ..)` (#2973)",
+    ),
+    (
+        "src/api/validation.rs",
+        1,
+        "`W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE` resolves the estimating stage's flag \
+         through `interaction_for(stage, options.interaction)`, as the stage loop does (#2647)",
     ),
     (
         "src/api/postfit.rs",
@@ -95,7 +102,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "src/estimation/outer_optimizer.rs",
-        15,
+        17,
         "the outer optimizer and objective, run on a stage's options; \
          #3004's `exact_at_resolved_ebe` (the adjoint at a declined subject's re-solved EBE) \
          reads the same stage options as the salvage around it; \
@@ -103,7 +110,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
          (#2549: the built-in BFGS loop's two standalone `population_eta_dx` reads went \
          with its separate mode-response pass); the #2093 basin probe's switched-subject \
          count (#2600) scores the cold solve on the same stage options; #2786 removed two reads \
-         with the dual-number gradient paths",
+         with the dual-number gradient paths; the #2713 jump probe scores a failed line \
+         search's stop on the same stage options; #3578's `keep_held_modes_cold_found` scores \
+         the held and cold terms at a verified stop, and at a short-stop completion's re-score \
+         of the stop (`settled_stop_rescore`, called by `floor_escaped` on the stage loop's \
+         `stage_opts`), on the same stage options",
     ),
     (
         "src/estimation/profile.rs",

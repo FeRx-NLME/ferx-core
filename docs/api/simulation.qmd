@@ -564,6 +564,7 @@ pub struct SimulationResult {
     pub ipred: f64,     // Individual prediction (no residual error)
     pub outcome: SimOutcome,    // Simulated observation (with residual error)
     pub mixnum: Option<usize>,  // Mixture class (1-based MIXNUM); None without [mixture]
+    pub row: Option<usize>,     // Data-file row of the simulated record (see below)
 }
 
 pub struct PredictionResult {
@@ -572,6 +573,16 @@ pub struct PredictionResult {
     pub pred: f64,      // Population prediction (eta = 0)
 }
 ```
+
+`row` is the 1-based data-file row of the record a row simulates (#3591), the sdtab's
+[`ROW`](../output.qmd#columns-sdtab). It is counted with the header excluded and before
+`[data_selection]`, so it is the row in the file, not in the kept set. Join simulated rows
+back to the data on `row`, not on `(CMT, ID, TIME)`. That key pairs the wrong records when a
+`[data_selection]` drops one of two records at the same time, and a `TIME` read by another
+program can differ from the engine's in its last bit. Gaussian, binary, count and DTMM rows
+carry it, and so do the trajectory rows of adaptive simulation. It is `None` for a sampled
+time-to-event row, which has no record time, and for a subject with no data file (built in
+memory, or a `[simulation]` design).
 
 ## Drawn parameters per subject {#drawn-parameters}
 

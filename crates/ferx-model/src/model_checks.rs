@@ -13,6 +13,8 @@ use std::collections::HashMap;
 pub const OUTPUT_MANDATORY: &[&str] = &[
     "ID", "TIME", "DV", "CENS", "OCC", "CMT", "PRED", "IPRED", "CWRES", "IWRES", "NPDE", "NPD",
     "EPRED", "PWRES", "EWRES", "EBE_OFV", "N_OBS", "TAFD", "TAD",
+    // The data-file row (#3591): an `[output] ROW` would write a second `ROW` header.
+    "ROW",
 ];
 
 /// `(block, synthesized index column)` of every **bound** level block whose column the

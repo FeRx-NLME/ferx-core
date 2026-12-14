@@ -724,6 +724,16 @@ impl DoseEvent {
 /// `tests/large_ode_slot_headroom.rs` for the stack-safety smoke tests.
 pub const MAX_PK_PARAMS: usize = 128;
 
+/// The `ext_params` slot the `[odes]` right-hand side reads the clock offset of the current
+/// reset period from: engine time minus the written `TIME` (#1978). The RHS seeds `TIME`/`T`
+/// as `t − offset`. `0.0` for a subject without a reset that restarts `TIME`, where the
+/// engine clock is the written clock.
+pub const TIME_OFFSET_SLOT: usize = MAX_PK_PARAMS + 2;
+
+/// The length of the extended parameter buffer the `[odes]` right-hand side reads: the PK
+/// slots, then the `TAFD` and `TAD` anchors, then [`TIME_OFFSET_SLOT`].
+pub const EXT_PARAMS_LEN: usize = MAX_PK_PARAMS + 3;
+
 pub const PK_IDX_CL: usize = 0;
 pub const PK_IDX_V: usize = 1;
 pub const PK_IDX_Q: usize = 2;
@@ -1345,7 +1355,10 @@ pub struct Subject {
     /// `Subject::param_time_at`: a dose row is never moved one ULP, so its engine time
     /// finds its row here exactly. A reset is moved one ULP only with a trough listed
     /// after it at a dose tie (#2728); the reader then adds a row for both its moved time
-    /// and the tie, so it and the doses there each find their own. The written time is stored rather than
+    /// and the tie, so it and the doses there each find their own. A dose listed after a
+    /// co-timed record that must not see it makes the part of the tie before it move down
+    /// `RESET_TIE_GAP` (#2568); each moved engine time gets a row, and so does the tie,
+    /// which restores the offset before the move. The written time is stored rather than
     /// recomputed as `engine − offset`, which is inexact for most decimal times
     /// (`(0.1 + 73.1) − 73.1` is `0.09999999999999432`).
     pub reset_period_times: Vec<(f64, f64)>,
@@ -1363,6 +1376,12 @@ pub struct Subject {
     /// state-propagating path. Resets break dose superposition, so a subject
     /// with any reset is forced onto the event-driven analytical / ODE path.
     pub reset_times: Vec<f64>,
+    /// Engine times of the resets that restart `TIME` (written `TIME` before the latest
+    /// earlier record), ascending, each also in `reset_times` (#3612). Each starts a new dose
+    /// history: `TAFD` and `TAD` read only the doses of their restart period. A reset that
+    /// does not restart `TIME` (a continuous `EVID=3`, or one tied with the record before it)
+    /// is not listed and changes neither clock. Empty for a subject with no such reset.
+    pub restart_times: Vec<f64>,
     /// Per-EVID-3/4 covariate snapshot (LOCF), parallel to `reset_times`.
     /// Empty when no TV covariates.
     ///
@@ -1434,6 +1453,19 @@ pub struct Subject {
     /// (Track D) endpoints, so it must be present on the default build. Only the
     /// TTE `Event` variant it can hold stays behind the `survival` feature.
     pub obs_records: Vec<ObsRecord>,
+    /// 1-based data-file row of each Gaussian observation, parallel to `obs_times`
+    /// (#3591): the record's position among the file's data records, header excluded,
+    /// counted before any `[data_selection]` (the row in the file, not in the kept set).
+    /// Reported as the `ROW` column of sdtab and `simulate()` rows, so output joins back
+    /// to its record exactly. Empty for an in-memory subject; read through
+    /// [`Self::obs_row`].
+    pub obs_rows: Vec<usize>,
+    /// 1-based data-file row of each of [`Self::obs_records`], parallel to it (#3591),
+    /// numbered as [`Self::obs_rows`]. A time-to-event record carries the row that
+    /// placed it: an exact event its own row, a right censor its `DV=0` row, an
+    /// interval its `DV=2` right bound. Empty for an in-memory subject, and cleared by
+    /// any edit that cannot keep it parallel; read through [`Self::record_row`].
+    pub record_rows: Vec<usize>,
     /// LOCF covariate snapshot of each data row routed to a non-Gaussian endpoint (the
     /// rows behind [`Self::obs_records`]), in reading order. Empty when no covariate is
     /// time-varying, like the other per-event snapshots.
@@ -1444,6 +1476,12 @@ pub struct Subject {
     /// endpoint row (a CTMM state, a TTE event): without it such a change reached no
     /// snapshot at all, and an endpoint that reads the baseline was not refused (#1854).
     pub endpoint_covariates: Vec<HashMap<String, f64>>,
+    /// Occasion label of each of [`Self::obs_records`], parallel to it: the `OCC` of the
+    /// data row behind the record (an interval-censored event's right bound), or the
+    /// model-side rule's label for its engine time. Empty without an occasion column or
+    /// rule, as [`Self::occasions`] is. The sdtab `OCC` of a binary, count or
+    /// time-to-event row reads it (#3586).
+    pub endpoint_occasions: Vec<u32>,
     /// `(column, TIME as written)` of the first dose, observation, pk-only or reset
     /// record with no numeric value in a covariate column whose value the reader took
     /// from another record instead, one entry per such column, in reading order
@@ -1660,7 +1698,9 @@ impl Subject {
     /// containing `obs_time` has no dose at or after its reset — which includes
     /// the no-doses-at-all case and a pure-reset (EVID=3) occasion with no
     /// subsequent dose; callers treat a non-finite result as an undefined TAFD
-    /// (NaN). Both comparisons are exact: a reset tied with the record before it runs
+    /// (NaN). The search stops at the next reset that restarts `TIME` (#3612): an
+    /// occasion with no dose before it (a washout) has no first dose, rather than the next
+    /// period's. Both comparisons are exact: a reset tied with the record before it runs
     /// 1e-10 h after that record (#3470), so any slack moves the record across it.
     pub fn occasion_first_dose_time(&self, obs_time: f64) -> f64 {
         let seg_start = self
@@ -1669,7 +1709,12 @@ impl Subject {
             .copied()
             .filter(|&r| r <= obs_time)
             .fold(f64::NEG_INFINITY, f64::max);
-        self.doses.iter().map(|d| d.time).filter(|&t| t >= seg_start).fold(f64::INFINITY, f64::min)
+        let end = self.period_bounds(obs_time).1;
+        self.doses
+            .iter()
+            .map(|d| d.time)
+            .filter(|&t| t >= seg_start && t < end)
+            .fold(f64::INFINITY, f64::min)
     }
 
     /// Every per-record covariate snapshot of the subject — observation, dose, PK-only,
@@ -1747,7 +1792,9 @@ impl Subject {
 
     /// `Vec::retain_mut` on [`Self::obs_records`] that keeps the per-record covariate
     /// snapshots aligned (#2562): when [`Self::record_covariate_snapshots`] lines up with
-    /// the records, a dropped record drops its snapshot too.
+    /// the records, a dropped record drops its snapshot too. [`Self::record_rows`] (#3591)
+    /// and [`Self::endpoint_occasions`] (#3586) stay parallel, or are cleared when they
+    /// were not.
     #[cfg(feature = "survival")]
     pub(crate) fn retain_records(&mut self, mut keep: impl FnMut(&mut ObsRecord) -> bool) {
         let aligned = self.record_covariate_snapshots().is_some();
@@ -1758,9 +1805,74 @@ impl Subject {
             k
         });
         if aligned {
-            let mut k = kept.into_iter();
-            self.endpoint_covariates.retain(|_| k.next().unwrap_or(true));
+            let mut k = kept.iter();
+            self.endpoint_covariates.retain(|_| k.next().copied().unwrap_or(true));
         }
+        if self.record_rows.len() == kept.len() {
+            let mut k = kept.iter();
+            self.record_rows.retain(|_| *k.next().expect("`kept` is parallel to `record_rows`"));
+        } else {
+            self.record_rows.clear();
+        }
+        if self.endpoint_occasions.len() == kept.len() {
+            let mut k = kept.iter();
+            self.endpoint_occasions
+                .retain(|_| *k.next().expect("`kept` is parallel to `endpoint_occasions`"));
+        } else {
+            self.endpoint_occasions.clear();
+        }
+    }
+
+    /// The sdtab `OCC` of this subject's endpoint rows, given in order as `(CMT, engine
+    /// time, source row)` (#3586). A row that carries its data-file row (#3591) reads the
+    /// label of the record from that row, through [`Self::record_rows`]: exact, and one
+    /// map per subject. A row without one (an in-memory subject, a bundle written without
+    /// `ROW`), or whose data row holds a record on another CMT or engine time (rows from
+    /// another file layout than this population's), falls back to
+    /// [`Self::endpoint_occasion_at`]. `NaN` where no single label is found, like an
+    /// unlabelled Gaussian sample's.
+    pub(crate) fn endpoint_occasion_cells(
+        &self, rows: impl Iterator<Item = (usize, f64, Option<usize>)>,
+    ) -> Vec<f64> {
+        let n = self.obs_records.len();
+        // Each data row's record `(CMT, engine time, label)`; `None` marks a data row
+        // behind two records that differ in any of them.
+        let mut by_row: HashMap<usize, Option<(usize, f64, u32)>> = HashMap::new();
+        if self.endpoint_occasions.len() == n && self.record_rows.len() == n {
+            let records = self.obs_records.iter().zip(&self.endpoint_occasions);
+            for (&r, (rec, &occ)) in self.record_rows.iter().zip(records) {
+                let (cmt, t) = rec.cmt_and_time();
+                let cell = by_row.entry(r).or_insert(Some((cmt, t, occ)));
+                if *cell != Some((cmt, t, occ)) {
+                    *cell = None;
+                }
+            }
+        }
+        rows.map(|(cmt, t, row)| match row.filter(|_| !by_row.is_empty()).map(|r| by_row.get(&r)) {
+            Some(Some(Some((c, u, occ)))) if (*c, *u) == (cmt, t) => Some(*occ),
+            Some(Some(Some(_))) | None => self.endpoint_occasion_at(cmt, t),
+            Some(_) => None,
+        })
+        .map(|occ| occ.map_or(f64::NAN, f64::from))
+        .collect()
+    }
+
+    /// The occasion label of the endpoint record on `cmt` at engine time `t`, from
+    /// [`Self::endpoint_occasions`] (#3586). `None`, like an unlabelled Gaussian sample's,
+    /// when the labels do not line up with the records, when no record matches, or when
+    /// two matching records carry different labels.
+    pub(crate) fn endpoint_occasion_at(&self, cmt: usize, t: f64) -> Option<u32> {
+        if self.endpoint_occasions.len() != self.obs_records.len() {
+            return None;
+        }
+        let mut labels = self
+            .obs_records
+            .iter()
+            .zip(&self.endpoint_occasions)
+            .filter(|(r, _)| r.cmt_and_time() == (cmt, t))
+            .map(|(_, &occ)| occ);
+        let first = labels.next()?;
+        labels.all(|occ| occ == first).then_some(first)
     }
 
     /// The covariate map record `r` of [`Self::obs_records`] is evaluated with: its own
@@ -1799,6 +1911,18 @@ impl Subject {
         written_time(&self.obs_times, &self.obs_raw_times, j)
     }
 
+    /// The data-file row of observation `j` ([`Self::obs_rows`]); `None` for an
+    /// in-memory subject.
+    pub fn obs_row(&self, j: usize) -> Option<usize> {
+        self.obs_rows.get(j).copied()
+    }
+
+    /// The data-file row of record `r` of [`Self::obs_records`] ([`Self::record_rows`]);
+    /// `None` for an in-memory subject.
+    pub fn record_row(&self, r: usize) -> Option<usize> {
+        self.record_rows.get(r).copied()
+    }
+
     /// The `TIME` `[individual_parameters]` (and a kappa `weight`) reads at observation
     /// `j`: the TIME as written, as NONMEM's `$PK` sees it (#1969). The same value as
     /// [`Subject::readout_time`]; the engines keep ordering and integrating on
@@ -1822,6 +1946,100 @@ impl Subject {
     /// with none, the engine clock is the written clock.
     pub(crate) fn param_time_at(&self, engine_t: f64) -> f64 {
         period_written_time(&self.reset_period_times, engine_t)
+    }
+
+    /// Engine minus written time over the segment that starts at engine time `t_start`
+    /// (#1978): the offset the `[odes]` RHS subtracts from its clock to read `TIME` as
+    /// written ([`TIME_OFFSET_SLOT`]), that of the latest [`Self::reset_period_times`] row at
+    /// or before `t_start` ([`Self::param_time_at`]'s offset, taken exactly). Taken at the
+    /// segment's start, never its end: a segment never spans a reset row, and a reset row at
+    /// its end belongs to the next period. Exactly `0.0` before the first shifted row and for
+    /// a subject with none.
+    ///
+    /// Generic so a walk can ask it at a time that moves with a lag: the comparison with
+    /// each row goes through the branch API, so a recording type guards the row order
+    /// instead of reading the time's value (which fails the recording, #2786).
+    pub(crate) fn segment_time_offset<T: crate::sens::num::PkNum>(&self, t_start: T) -> f64 {
+        use crate::sens::num::BranchCmp::Le;
+        let table = &self.reset_period_times;
+        let after = table.partition_point(|&(e, _)| T::from_f64(e).br_cmp(Le, t_start));
+        after.checked_sub(1).map_or(0.0, |i| table[i].0 - table[i].1)
+    }
+
+    /// The restart period holding `t`: `[latest restart ≤ t, next restart)`, `(−∞, +∞)` for a
+    /// subject with none (#3612). A reset that restarts `TIME` starts a new dose history for
+    /// `TAFD` and `TAD`, so both read only the doses of this period. A restart row belongs to
+    /// the period it opens, as in [`Self::segment_time_offset`]; dose membership is by record
+    /// time ([`Self::in_period`]). Generic: compares through the branch API, as that does.
+    pub(crate) fn period_bounds<T: crate::sens::num::PkNum>(&self, t: T) -> (f64, f64) {
+        use crate::sens::num::BranchCmp::Le;
+        let r = &self.restart_times;
+        debug_assert!(
+            r.iter().all(|x| self.reset_times.contains(x)),
+            "every restart is a reset row: {r:?} vs {:?}",
+            self.reset_times
+        );
+        let after = r.partition_point(|&e| T::from_f64(e).br_cmp(Le, t));
+        (
+            after.checked_sub(1).map_or(f64::NEG_INFINITY, |i| r[i]),
+            r.get(after).copied().unwrap_or(f64::INFINITY),
+        )
+    }
+
+    /// Whether dose `d` belongs to the restart period `bounds` ([`Self::period_bounds`]).
+    pub(crate) fn in_period(bounds: (f64, f64), d: &DoseEvent) -> bool {
+        bounds.0 <= d.time && d.time < bounds.1
+    }
+
+    /// The doses of `t`'s restart period with their lags (a lag `lags` does not hold reads
+    /// `zero`), the dose history `TAD` reads there (#3611). Borrowed unchanged for a subject
+    /// with no restart, so every reader is bit for bit as before.
+    pub(crate) fn period_doses<'a, L: Clone>(
+        &'a self, t: f64, lags: &'a [L], zero: L,
+    ) -> (std::borrow::Cow<'a, [DoseEvent]>, std::borrow::Cow<'a, [L]>) {
+        use std::borrow::Cow;
+        if self.restart_times.is_empty() {
+            return (Cow::Borrowed(&self.doses), Cow::Borrowed(lags));
+        }
+        let b = self.period_bounds(t);
+        let (doses, lags) = self
+            .doses
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| Self::in_period(b, d))
+            .map(|(i, d)| (d.clone(), lags.get(i).cloned().unwrap_or_else(|| zero.clone())))
+            .unzip();
+        (Cow::Owned(doses), Cow::Owned(lags))
+    }
+
+    /// Whether an observation falls in a dose history with no dose (#3612): the subject's
+    /// first period, or a restart period, with an observation and no dose. `TAFD` and `TAD`
+    /// have no value there.
+    pub(crate) fn observes_a_dose_free_period(&self) -> bool {
+        std::iter::once(f64::NEG_INFINITY).chain(self.restart_times.iter().copied()).any(|start| {
+            let b = self.period_bounds(start);
+            self.obs_times.iter().any(|&t| b.0 <= t && t < b.1)
+                && !self.doses.iter().any(|d| Self::in_period(b, d))
+        })
+    }
+
+    /// The `TAFD` anchor the `[odes]` RHS reads at `t`: the first dose of `t`'s restart period
+    /// (#3612), `NaN` when it has none (a dose-free subject, or a washout period). The
+    /// subject's first dose for a subject with no restart. Constant within a period, so it
+    /// changes only at a restart row, which is already a segment break.
+    pub(crate) fn segment_tafd_anchor<T: crate::sens::num::PkNum>(&self, t: T) -> f64 {
+        let b = self.period_bounds(t);
+        let first = self
+            .doses
+            .iter()
+            .filter(|d| Self::in_period(b, d))
+            .map(|d| d.time)
+            .fold(f64::INFINITY, f64::min);
+        if first.is_finite() {
+            first
+        } else {
+            f64::NAN
+        }
     }
 
     /// The `TIME` `[individual_parameters]` reads at dose `k`: its own row's
@@ -1943,17 +2161,43 @@ impl Subject {
     /// row's `PRED` comes from (#3422). Never negative.
     pub(crate) fn time_after_dose_at_or_before(&self, j: usize) -> f64 {
         match self.obs_times.get(j) {
-            Some(&obs_t) => self.data_tad_at(obs_t, DataTadTie::RecordOrder),
+            Some(&obs_t) => self.sdtab_tad_at(obs_t),
             None => f64::NAN,
         }
     }
 
+    /// The sdtab `TAD` fallback at engine time `t`, the kernel of
+    /// [`Self::time_after_dose_at_or_before`]. A binary or count record reads it at its
+    /// own engine time, which the reader moves at a co-timed dose as it moves a
+    /// Gaussian sample (#2568), so both rows at one record position carry the same
+    /// value (#3586).
+    pub(crate) fn sdtab_tad_at(&self, t: f64) -> f64 {
+        self.data_tad_at(t, DataTadTie::RecordOrder)
+    }
+
+    /// The sdtab `TAFD` at engine time `t`: time after the first dose of the occasion
+    /// holding `t` ([`Self::occasion_first_dose_time`]), `NaN` when that occasion has no
+    /// dose. Negative before the occasion's first dose. The one source of the column for
+    /// Gaussian and discrete rows, and of ferx-core's `tafd_tad_for_subject` (#3586).
+    pub(crate) fn sdtab_tafd_at(&self, t: f64) -> f64 {
+        let first_dose = self.occasion_first_dose_time(t);
+        if first_dose.is_finite() {
+            t - first_dose
+        } else {
+            f64::NAN
+        }
+    }
+
     /// The one data-TAD kernel behind both conventions. `tie` decides which
-    /// doses at or near the observation's time count; see [`DataTadTie`].
+    /// doses at or near the observation's time count; see [`DataTadTie`]. Only the doses
+    /// of `obs_t`'s restart period count (#3611): `NaN` before that period's first dose,
+    /// as before a subject's.
     fn data_tad_at(&self, obs_t: f64, tie: DataTadTie) -> f64 {
+        let start = self.period_bounds(obs_t).0;
         let last_eff = self
             .doses
             .iter()
+            .filter(|d| d.time >= start)
             .filter(|d| match tie {
                 DataTadTie::RecordOrder => d.time <= obs_t,
                 DataTadTie::DoseGroup if d.ss => d.time <= obs_t,
@@ -4196,6 +4440,70 @@ pub struct EtaParamInfo {
     pub linked_theta: Option<String>,
     /// Name of the individual parameter this ETA appears in (e.g. `"CL"`).
     pub individual_param_name: String,
+    /// A non-Gaussian distribution of the ETA (#1716): a `density` on its omega line or a
+    /// shape `transform` / `[eta_shape]` on it. `None` for a Gaussian ETA, and for a fit
+    /// saved before #1716.
+    #[serde(default)]
+    pub distribution: Option<EtaDistribution>,
+}
+
+/// Which summary of an individual parameter's distribution a θ is (#2669): what its row
+/// in the parameter table says, e.g. `TVCL` is the **median** of CL under
+/// `CL = TVCL * exp(ETA_CL)` and the **mean** under `density gamma`'s `CL = TVCL * ETA_CL`.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+pub struct TypicalValue {
+    /// The θ's name.
+    pub theta: String,
+    /// The individual parameter it is the typical value of (`CL`).
+    pub parameter: String,
+    /// Which summary of that parameter's between-subject distribution it is.
+    pub statistic: TypicalStatistic,
+}
+
+/// See [`TypicalValue`].
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TypicalStatistic {
+    /// The population mean (an additive Gaussian ETA; a mean-1 positive density).
+    Mean,
+    /// The population median (`TV·exp(η)` with a symmetric η; a logit-normal fraction).
+    Median,
+    /// `exp(E[ln P])`: `TV·exp(η)` with an asymmetric, mean-0 η (`gumbel`, `gev`, `nig`).
+    GeometricMean,
+}
+
+impl TypicalStatistic {
+    /// The word printed on a θ row.
+    pub fn label(self) -> &'static str {
+        match self {
+            TypicalStatistic::Mean => "mean",
+            TypicalStatistic::Median => "median",
+            TypicalStatistic::GeometricMean => "geometric mean",
+        }
+    }
+}
+
+/// How a non-Gaussian ETA is distributed (#1716), for reporting.
+#[non_exhaustive]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+pub struct EtaDistribution {
+    /// `"density"`: the ETA follows the kind (the estimators hold its latent);
+    /// `"transform"`: η ~ N(0, ω) and the model reads `h(η)`.
+    pub form: String,
+    /// The kind's model-file name (`gamma`, `t`, `boxcox`, …); a copula ETA's own margin.
+    pub kind: String,
+    /// The θ names of its shapes (ν, μ, λ, …), in the kind's argument order.
+    pub shape_thetas: Vec<String>,
+    /// `Some((lo, hi))` for `truncated(…)`, `None` (infinite) on an open side. A bound that
+    /// is a θ holds its value at the model's initial estimates here; its name is in
+    /// [`Self::truncation_thetas`], and every reported effect reads the fitted value
+    /// (`stats::eta_density::resolve_distribution`, #2669).
+    #[serde(default)]
+    pub truncation: Option<(Option<f64>, Option<f64>)>,
+    /// The θ names of a truncation's θ-valued bounds, `(lo, hi)`; `None` on a side that is
+    /// a number or open, and for no truncation.
+    #[serde(default)]
+    pub truncation_thetas: (Option<String>, Option<String>),
 }
 
 /// PK parameter function: maps `(theta, eta, covariates, time)` -> PkParams.
@@ -4683,6 +4991,17 @@ pub enum ObsRecord {
 }
 
 impl ObsRecord {
+    /// The record's CMT and engine time (an interval-censored event's right bound).
+    pub(crate) fn cmt_and_time(&self) -> (usize, f64) {
+        match self {
+            #[cfg(feature = "survival")]
+            ObsRecord::Event { cmt, time, .. } => (*cmt, *time),
+            ObsRecord::DiscreteState { cmt, time, .. } | ObsRecord::Count { cmt, time, .. } => {
+                (*cmt, *time)
+            }
+        }
+    }
+
     /// The CMT the row was routed to — the same value for every variant.
     #[cfg(feature = "survival")]
     pub(crate) fn cmt(&self) -> usize {
@@ -5258,6 +5577,15 @@ pub struct CompiledModel {
     /// θ is `FIX`ed at 0 (the parser drops the line, as it drops a `FIX` zero
     /// `block_sigma` off-diagonal).
     pub residual_serial: Option<ResidualSerial>,
+    /// Non-Gaussian random-effect densities (#1716): each group is one Ω block whose ETAs
+    /// follow a `density KIND(…)` (`gamma`, `t(ν)`, `copula(…)`, …) instead of `N(0, Ω)`. Empty for a
+    /// Gaussian model. Every prior consumer adds
+    /// `crate::stats::eta_density::correction_g` to its Gaussian term.
+    pub eta_densities: Vec<crate::stats::eta_density::EtaDensity>,
+    /// Non-Gaussian IOV densities (#1716): each group is one Ω_IOV block whose κs follow a
+    /// `density` (κ positions `0..n_kappa`); every occasion's κ follows it. Empty for
+    /// Gaussian IOV.
+    pub kappa_densities: Vec<crate::stats::eta_density::EtaDensity>,
     pub pk_param_fn: PkParamFn,
     pub n_theta: usize,
     /// Number of between-subject variability (BSV) ETAs.
@@ -5550,6 +5878,10 @@ pub struct CompiledModel {
     /// assignment, `Custom` otherwise (or when its uses disagree). Never
     /// `LogitProbability`. Forwarded into `FitResult`.
     pub kappa_param_types: Vec<EtaParamType>,
+    /// What each IOV kappa follows when it carries a `density` (#1716), parallel to
+    /// `kappa_names`; `None` for a Gaussian κ, empty for a model with none. Forwarded into
+    /// `FitResult` for the KAPPA rows' notes.
+    pub kappa_distributions: Vec<Option<EtaDistribution>>,
     /// The sign each random effect enters its scale with (#3262), by slot: the
     /// BSV ETAs (`eta_names`), then the kappas (`kappa_names`). `Some(1)` for
     /// `exp(η)` or `TV + η`, `Some(-1)` for `exp(-η)`, `TV / exp(η)` or `TV - η`,
@@ -6134,7 +6466,13 @@ impl CompiledModel {
     /// predictions integrated at the model file's value, with nothing to say the two differ.
     /// Sync an owned model when both paths have to agree.
     ///
-    /// One asymmetry to know when reading the two together: this stamps all six fields
+    /// That includes a fit that set no `ode_abstol`, which runs at a value scaled to its data
+    /// (#2960). Its ODE settings are `FitResult::scoring_settings`: pass
+    /// `scoring.ode_options(&parsed.fit_options)`
+    /// ([`ScoringSettings::ode_options`](crate::estimation::population_check::ScoringSettings::ode_options))
+    /// here before predicting or simulating from the fit (#3565).
+    ///
+    /// One asymmetry to know when reading the two together: this stamps all its fields
     /// unconditionally, so an `opts` field left at the `FitOptions` default overwrites a model
     /// file that pinned one — the opposite of the override's "a default reads as no opinion"
     /// rule. That is why the R wrapper builds `opts` from the parsed `[fit_options]` and merges
@@ -6143,6 +6481,7 @@ impl CompiledModel {
         if let Some(ode) = self.ode_spec.as_mut() {
             ode.solver_opts.reltol = opts.ode_reltol;
             ode.solver_opts.abstol = opts.ode_abstol;
+            ode.solver_opts.abstol_pinned = opts.sets_ode_abstol();
             ode.solver_opts.max_steps = opts.ode_max_steps;
             ode.solver_opts.method = opts.ode_method;
             ode.solver_opts.stiff_abort_after = opts.ode_stiff_abort_after;
@@ -6872,6 +7211,12 @@ impl CompiledModel {
         self.kappa_weights.iter().any(|w| w.is_some())
     }
 
+    /// Whether any random effect follows a non-Gaussian `density` (#1716): a BSV ETA or
+    /// an IOV κ.
+    pub(crate) fn has_densities(&self) -> bool {
+        !self.eta_densities.is_empty() || !self.kappa_densities.is_empty()
+    }
+
     /// Whether the model declares more than one variability level below `ID` (#1082).
     #[inline]
     pub(crate) fn has_nested_levels(&self) -> bool {
@@ -7130,6 +7475,12 @@ pub struct DiscreteObsDiagnostic {
     pub cmt: usize,
     /// Raw data TIME (joins back to the input CSV).
     pub time: f64,
+    /// The record's engine time: the internal (occasion-shifted) clock, after the
+    /// reader's record-order move at a co-timed dose (#2568). The sdtab `TAD` and
+    /// `TAFD` of the row are read at it (#3586). `NaN` when unknown (a `.fitrx` bundle
+    /// written before #3586), and then both cells are blank.
+    #[serde(default = "nan_f64")]
+    pub model_time: f64,
     /// Observed outcome (the 0/1 DV for a binary endpoint).
     pub dv: f64,
     /// Population prediction `P(Y = 1)` at η = 0.
@@ -7139,6 +7490,10 @@ pub struct DiscreteObsDiagnostic {
     /// Standardized (Pearson) residual `(y − p)/√(p(1−p))` at the EBE. NaN at a
     /// degenerate `p ∈ {0,1}`, where it is undefined.
     pub iwres: f64,
+    /// 1-based data-file row of the record (#3591), the sdtab `ROW`; `None` for an
+    /// in-memory subject or a bundle written without the column.
+    #[serde(default)]
+    pub row: Option<usize>,
 }
 
 /// One time-to-event record's post-fit residuals at the subject's EBE (#901), in the
@@ -7162,6 +7517,12 @@ pub struct TteObsDiagnostic {
     pub cmt: usize,
     /// Data TIME as written (joins back to the input CSV).
     pub time: f64,
+    /// The record's engine time, as [`DiscreteObsDiagnostic::model_time`]: the sdtab
+    /// `TAD` and `TAFD` of the row are read at it (#3586). For an interval-censored record
+    /// it is the right bound, the time `time` writes. `NaN` when unknown (a `.fitrx`
+    /// bundle written before #3586).
+    #[serde(default = "nan_f64")]
+    pub model_time: f64,
     /// Event indicator `δ`: 1 for an event, 0 for a right censor, NaN for an
     /// interval-censored record.
     pub dv: f64,
@@ -7187,11 +7548,14 @@ pub struct TteObsDiagnostic {
     /// serialised before #1889, which reads back as NaN.
     #[serde(default = "nan_f64")]
     pub npde: f64,
+    /// 1-based data-file row of the record (#3591), the sdtab `ROW`; `None` for an
+    /// in-memory subject, or a bundle or value written without it.
+    #[serde(default)]
+    pub row: Option<usize>,
 }
 
-/// Serde default of an optional score: NaN, "not computed". The derive default of an
-/// `f64` is `0.0`, a valid-looking score.
-#[cfg(feature = "survival")]
+/// Serde default of an optional score or time: NaN, "not computed". The derive default
+/// of an `f64` is `0.0`, a valid-looking score, and a time that would give a wrong `TAD`.
 pub fn nan_f64() -> f64 {
     f64::NAN
 }
@@ -7262,6 +7626,17 @@ pub struct SubjectResult {
     /// blocks exist. Empty if those conditions are not met; output.rs falls back to
     /// a lagtime=0 approximation in that case (correct for the common case).
     pub per_obs_tad: Vec<f64>,
+    /// The lag-aware `TAD` of each [`Self::discrete_rows`] entry, parallel to it, from the
+    /// same engine as [`Self::per_obs_tad`] at the row's `model_time` (#3586). Empty when
+    /// that pass did not run (no lag time, `[derived]` or `[output]`), and output.rs then
+    /// reads the same fallback as for a Gaussian row. Each row kind is gated on its own
+    /// vector: a fit with no Gaussian rows has `per_obs_tad` empty and this one filled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_discrete_tad: Vec<f64>,
+    /// [`Self::per_discrete_tad`] for [`Self::tte_rows`] (#3586).
+    #[cfg(feature = "survival")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_tte_tad: Vec<f64>,
     /// Full compartment state vector at each observation time. For ODE models this
     /// is the raw solver state `u[i]` in whatever units the ODE defines (typically
     /// amounts for standard PK ODEs). For SDE models (`[diffusion]` block), these are
@@ -7929,6 +8304,11 @@ pub enum WarningCode {
     /// reported fit uses whichever EBE set scores the lowest objective, so the number is
     /// the best of the candidates, not a coin flip.
     EbeStartDependent,
+    /// Subjects' EBEs at the final parameters were certified where the inner search stalled at
+    /// a large gradient that no stall escape checked: a kink the search could not
+    /// cross on a non-smooth individual objective (#3205). Distinct from
+    /// [`WarningCode::EbeStartDependent`]: no second start was compared.
+    EbeNotStationary,
     /// One or more THETA estimates have a large relative standard error — poorly
     /// estimated / imprecise parameters.
     InflatedRse,
@@ -8046,6 +8426,7 @@ impl WarningCode {
             WarningCode::InitNotRepresentable => "init_not_representable",
             WarningCode::StalledAtInit => "stalled_at_init",
             WarningCode::EbeStartDependent => "ebe_start_dependent",
+            WarningCode::EbeNotStationary => "ebe_not_stationary",
             WarningCode::InflatedRse => "inflated_rse",
             WarningCode::HighCorrelation => "high_correlation",
             WarningCode::DataQuality => "data_quality",
@@ -8172,6 +8553,16 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // a prose match, so it is tested before any of them rather than just before the one
         // that happened to collide.
         (WarningSeverity::Warning, WarningCode::AbsorptionTwinDeclined)
+    } else if lower.starts_with("w_density_no_covariance") {
+        // #2669: the covariance step was skipped by design under a kink or edge density.
+        // A token arm ahead of the prose ones, whose "covariance step" arms read failure.
+        (WarningSeverity::Warning, WarningCode::CovarianceStep)
+    } else if lower.starts_with("w_density_foce_conditional")
+        || lower.starts_with("w_density_no_objective")
+    {
+        // #2669: what a density fit's objective is. Token arm ahead of the prose ones, whose
+        // "FOCE" and "objective" wording would claim them.
+        (WarningSeverity::Warning, WarningCode::OptimizerConfig)
     } else if lower.starts_with("w_tte_solve_failed") {
         // #2087: a simulated subject's ODE-accumulated event-time solve failed and the
         // subject was censored. Ahead of every prose arm for the reason the arm above gives:
@@ -8267,6 +8658,9 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // claim on substrings like "shrinkage" (`eta_shrinkage`, whose category drives
         // a different user action entirely) and "converge".
         (WarningSeverity::Warning, WarningCode::EbeStartDependent)
+    } else if lower.contains("w_ebe_not_stationary") {
+        // #3205: matched on its token, like the arm above, ahead of the prose arms.
+        (WarningSeverity::Warning, WarningCode::EbeNotStationary)
     } else if lower.contains("w_cov_analytic_salvage") {
         // #1514: the covariance step assembled the exact analytic R-matrix for most of the
         // population and finite-differenced the terms of the subjects outside its scope.
@@ -9010,6 +9404,22 @@ pub struct FitResult {
     /// `saem_ofv = focei`.
     #[serde(default)]
     pub saem_objective: Option<SaemObjective>,
+    /// `ofv` (and so AIC/BIC) is the importance-sampling marginal `−2 log L`
+    /// ([`Self::importance_sampling`]) rather than the final Laplace pass of an IMP / IMPMAP
+    /// fit (#2669): a `density` kind with a kink or an edge has no valid Laplace objective.
+    #[serde(default)]
+    pub ofv_is_importance_sampling: bool,
+    /// Per θ that is an individual parameter's typical value, which summary of it the θ is
+    /// (#2669): printed on its row and written to the YAML as `typical_value_of`. Empty for
+    /// a θ that is no single parameter's typical value, and for a fit saved before it.
+    #[serde(default)]
+    pub typical_values: Vec<TypicalValue>,
+    /// Per BSV ETA with a reported distribution, the 95% interval of each of its effect's
+    /// 5th, 50th and 95th percentiles (`[[lo, hi]; 3]`), by simulation from the covariance
+    /// step's matrix (#2669): 500 asymptotic draws of the parameters, the exact
+    /// percentiles at each. Empty without a covariance matrix; `None` for a Gaussian ETA.
+    #[serde(default)]
+    pub eta_effect_quantile_ci: Vec<Option<[[f64; 2]; 3]>>,
     /// Per-iteration IMPMAP parameter trace, analogous to NONMEM `.ext` file
     /// output. `Some` when the final estimating stage was IMPMAP.
     pub impmap_trace: Option<ImpmapTrace>,
@@ -9266,6 +9676,11 @@ pub struct FitResult {
     /// SD (additive, logit) for the KAPPA rows. Empty on a hand-built result;
     /// consumers then fall back to the log-normal CV%.
     pub kappa_param_types: Vec<EtaParamType>,
+    /// What each IOV kappa follows when it carries a `density` (#1716), parallel to
+    /// `kappa_names` (`CompiledModel::kappa_distributions`): the KAPPA rows' distribution
+    /// notes. Empty on a result from before it.
+    #[serde(default)]
+    pub kappa_distributions: Vec<Option<EtaDistribution>>,
     /// The data-derived bindings the fitted model was compiled from (#1621):
     /// each θ level block's observed levels and contrast, and the covariate
     /// statistics behind symbolic `[covariate_model]` centres. Rebuilding the
@@ -9706,8 +10121,9 @@ pub struct FitResult {
     /// packed coordinate per η) or a full Cholesky block (`block_omega`, a
     /// lower triangle) — the packed layout of `covariance_matrix`, which the
     /// result otherwise does not record. `None` on hand-built results; consumers that need
-    /// the layout (`crate::natural_scale_covariance`) then leave the matrix as
-    /// stored rather than guess it from the matrix size.
+    /// the layout (`crate::natural_scale_covariance`) then never guess it from the matrix
+    /// size: they read the matrix as stored only where every block off-diagonal is zero
+    /// (exact there), and give up otherwise (#3605).
     #[serde(default)]
     pub omega_is_diagonal: Option<bool>,
     /// The same for the IOV κ block (`omega_iov`): `Some` when the fit has
@@ -10041,21 +10457,30 @@ pub struct FitOptions {
     /// unaffected — an alternate seed that reconverges to the same mode is not
     /// accepted — so `0` and the untriggered subjects stay bit-identical.
     pub inner_restarts: usize,
-    /// Restart every inner EBE solve from a small kick of each informative coordinate and keep a
-    /// lower mode (`[fit_options] inner_kick`, #3159). **Default `false`.** A clipped prediction
-    /// (`if (x - TH < 0) 0 else x - TH`) makes a second local minimum of a subject's individual
-    /// objective a barrier away from the first, which no descent from the first reaches; the
-    /// kicks do (at most 16 coordinates, two descents of at most 12 iterations each, per
-    /// subject and solve). A subject with one mode ends where it started. The search's solves
-    /// kick too: kicked in the final pass only, the #833 recovery reported the search's unkicked
-    /// EBEs, which score lower on OFV. The kicks run whether or not the model has a kink
-    /// (measured 2-20× on four fast ODE examples without one), so turn it on only for a model
-    /// with a clipped or thresholded prediction. It also turns on the stall escape for every
-    /// model: a stall at ‖∇‖ ≥ 1 is checked by gradient sampling, and left along the valley when
-    /// the sampled gradients' hull excludes zero. Without it the escape runs only on a model whose
-    /// prediction has a kink ([`CompiledModel::prediction_has_kink`], #3210), since a smooth ODE
-    /// objective stalls there too.
-    pub inner_kick: bool,
+    /// When an inner EBE solve restarts from a small kick of each informative coordinate and
+    /// keeps a lower mode (`[fit_options] inner_kick = auto | true | false`, #3159, #3219).
+    /// **Default [`InnerKick::Auto`].** A clipped prediction (`if (x - TH < 0) 0 else x - TH`)
+    /// makes a second local minimum of a subject's individual objective a barrier away from
+    /// the first, which no descent from the first reaches; the kicks do (at most 16
+    /// coordinates, two descents of at most 12 iterations each, per subject and solve). A
+    /// subject with one mode ends where it started.
+    ///
+    /// - `auto` kicks on a model whose prediction has a kink
+    ///   ([`CompiledModel::prediction_has_kink`], #3210) when the inner gradient is analytic,
+    ///   except in the OFV settlement check's re-score passes (#2994). On every other model
+    ///   it is `false`, bit for bit. On a flagged model the reported EBE can be the lower mode,
+    ///   so the OFV can move against `false`.
+    /// - `true` kicks in every solve that reads `inner_kick`, on every model (measured 2-20×
+    ///   on four fast ODE examples without a kink), and turns the stall escape on for every
+    ///   model. Solves that do not read it yet: #3395.
+    /// - `false` never kicks. The stall escape still runs on a flagged model.
+    ///
+    /// The search's solves kick too: kicked in the final pass only, the #833 recovery reported
+    /// the search's unkicked EBEs, which score lower on OFV. The stall escape checks a stall
+    /// at ‖∇‖ ≥ 1 by gradient sampling and leaves along the valley when the sampled
+    /// gradients' hull excludes zero; it runs on a flagged model under every value, since a
+    /// smooth ODE objective stalls there too.
+    pub inner_kick: InnerKick,
     /// Size of the inner multi-start's quasi-random screen (`[fit_options] inner_screen`,
     /// default `100`; set `0` to disable, #2013). Runs inside the cold multi-start
     /// [`inner_restarts`](Self::inner_restarts) gates, before its per-coordinate scan, so it
@@ -10116,7 +10541,8 @@ pub struct FitOptions {
     /// opinion" and yields to a model file that pinned one (#1212).
     pub ode_reltol: f64,
     /// RK45 ODE solver absolute tolerance (`[fit_options] ode_abstol`).
-    /// Default `1e-6`. See [`FitOptions::ode_reltol`].
+    /// Default `1e-6`, which `fit()` scales down when the observations or doses are smaller
+    /// than 1 and the user did not set the key (#2960). See [`FitOptions::ode_reltol`].
     pub ode_abstol: f64,
     /// RK45 ODE solver maximum step count per integration segment
     /// (`[fit_options] ode_max_steps`). Default `10000`. Raise if a tight
@@ -10494,6 +10920,10 @@ pub struct FitOptions {
     /// the reported posterior. HMC step size / leapfrog count adapt during this
     /// phase. Default 1000.
     pub bayes_warmup: usize,
+    /// The prior on each Ω block under `method = bayes` (#1716). The inverse Wishart is the
+    /// conjugate default; Wishart and LKJ (on the correlation, with the same
+    /// inverse-gamma margins on the variances) move every block by Metropolis instead.
+    pub bayes_omega_prior: OmegaPrior,
     /// Number of post-warmup sampling sweeps retained per chain (before
     /// thinning). Default 1000.
     pub bayes_iters: usize,
@@ -10983,7 +11413,7 @@ impl Default for FitOptions {
             // One Ω-scaled restart pass; only accepts a strictly-lower mode. See
             // `FitOptions::inner_restarts`.
             inner_restarts: 1,
-            inner_kick: false,
+            inner_kick: InnerKick::Auto,
             // #2013; see `FitOptions::inner_screen`.
             inner_screen: 100,
             // #2095; see `FitOptions::inner_twin_seed`.
@@ -11041,6 +11471,7 @@ impl Default for FitOptions {
             saem_imh_defensive: 0.05,
             saem_imh_min_obs_per_eta: 2.0,
             bayes_warmup: 1000,
+            bayes_omega_prior: OmegaPrior::InverseWishart,
             bayes_iters: 1000,
             bayes_chains: 4,
             bayes_thin: 1,
@@ -11418,6 +11849,67 @@ impl MstepOptimizer {
     }
 }
 
+/// When an inner EBE solve runs the second-mode kicks, set via `[fit_options] inner_kick`
+/// (#3159, #3219); see [`FitOptions::inner_kick`]. Serialised as its token (`auto` / `true` /
+/// `false`). A record written before #3219 holds a bool, read as `true` → `Always`,
+/// `false` → `Never`. `Default` is `Never`, what a record without the key reads (its fit never
+/// kicked) and the historical solve; [`FitOptions::default`] sets `Auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+pub enum InnerKick {
+    /// Kick on a model whose prediction has a flagged kink, on the analytic inner gradient,
+    /// except in the passes that re-score a fit at fixed parameters. The option's default.
+    #[serde(rename = "auto")]
+    Auto,
+    /// Kick in every solve that reads `inner_kick`, on every model.
+    #[serde(rename = "true")]
+    Always,
+    /// Never kick.
+    #[default]
+    #[serde(rename = "false")]
+    Never,
+}
+
+/// The bool a `[fit_options]` token spells: `true t yes 1 on` / `false f no 0 off`, in any case.
+/// The one list every bool option and [`InnerKick`] read.
+pub(crate) fn bool_token(token: &str) -> Option<bool> {
+    match token.to_lowercase().as_str() {
+        "true" | "t" | "yes" | "1" | "on" => Some(true),
+        "false" | "f" | "no" | "0" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+impl InnerKick {
+    /// The value an `inner_kick` token names: `auto`, or any spelling of a bool
+    /// ([`bool_token`]), in any case.
+    pub(crate) fn from_token(token: &str) -> Option<Self> {
+        if token.eq_ignore_ascii_case("auto") {
+            return Some(Self::Auto);
+        }
+        bool_token(token).map(|b| if b { Self::Always } else { Self::Never })
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for InnerKick {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Recorded {
+            Bool(bool),
+            Token(String),
+        }
+        match Recorded::deserialize(d)? {
+            Recorded::Bool(true) => Ok(Self::Always),
+            Recorded::Bool(false) => Ok(Self::Never),
+            Recorded::Token(t) => Self::from_token(&t).ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "inner_kick: expected auto, true or false, got {t:?}"
+                ))
+            }),
+        }
+    }
+}
+
 /// Inner-loop (EBE) optimizer, set via `[fit_options] inner_optimizer`. Lets the
 /// user pin the per-subject solver explicitly instead of the size-based default.
 /// Serialised as its `[fit_options]` token (`auto` / `bfgs` / `lbfgs` /
@@ -11641,8 +12133,7 @@ pub enum ViOmegaUpdate {
     Adam,
 }
 
-/// How the residual error `σ` is updated each iteration.
-/// How `σ` is updated. Adam-stepping σ is unreliable: on warfarin at `vi_lr = 0.02` it
+/// How `σ` is updated each iteration. Adam-stepping σ is unreliable: on warfarin at `vi_lr = 0.02` it
 /// lands 34% above the ML value even from the FOCEI point, 11.4 ELBO units short, while
 /// the gradient matches central differences to 1e-6. Hence the closed form, as for `Ω`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -11698,8 +12189,21 @@ pub struct SaemObjective {
     pub foce_ofv: f64,
 }
 
-/// Which marginal likelihood, if any, to evaluate at the converged VI estimate.
-/// Which marginal likelihood to evaluate at the converged VI estimate (the ELBO is a
+/// The prior on an Ω block under `method = bayes` (#1716; Pumas's `InverseWishart`,
+/// `Wishart`, `LKJ` / `LKJCholesky`). Each is centred on the declared Ω: the inverse
+/// Wishart and the Wishart have ν = n + 2 and the declared Ω as scale (Wishart: as mean).
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub enum OmegaPrior {
+    /// Conjugate inverse Wishart (the default).
+    #[default]
+    InverseWishart,
+    /// Wishart, mean the declared Ω.
+    Wishart,
+    /// LKJ(η) on the correlation, inverse-gamma on each variance.
+    Lkj { eta: f64 },
+}
+
+/// Which marginal likelihood, if any, to evaluate at the converged VI estimate (the ELBO is a
 /// bound, never written to `FitResult::ofv`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ViFinalOfv {
@@ -11763,16 +12267,24 @@ impl FitOptions {
         self.gradient_method == GradientMethod::Fd
     }
 
+    /// Whether the `ode_abstol` key was set explicitly, at any value (#2960).
+    pub(crate) fn sets_ode_abstol(&self) -> bool {
+        self.user_set_keys.iter().any(|k| k == "ode_abstol")
+    }
+
     /// The ODE solver fields this caller moved away from their defaults (#1212), armed by
     /// [`fit`](crate::fit) for the run and merged over the spec's parse-time
     /// `OdeSpec::solver_opts`. A field is carried only when it differs from
     /// [`FitOptions::default`] (equal to [`OdeSolverOptions::default`](crate::ode::OdeSolverOptions),
     /// pinned by a test), so a model file's pinned tolerance wins over an untouched field.
+    /// `ode_abstol` is also carried when its key was set, at whatever value (#2960): a caller
+    /// who names `1e-6` gets it over a model file that pinned something else.
     pub(crate) fn ode_solver_override(&self) -> crate::ode::solver::OdeSolverOverride {
         let d = Self::default();
         crate::ode::solver::OdeSolverOverride {
             reltol: (self.ode_reltol != d.ode_reltol).then_some(self.ode_reltol),
-            abstol: (self.ode_abstol != d.ode_abstol).then_some(self.ode_abstol),
+            abstol: (self.ode_abstol != d.ode_abstol || self.sets_ode_abstol())
+                .then_some(self.ode_abstol),
             max_steps: (self.ode_max_steps != d.ode_max_steps).then_some(self.ode_max_steps),
             method: (self.ode_method != d.ode_method).then_some(self.ode_method),
             stiff_abort_after: (self.ode_stiff_abort_after != d.ode_stiff_abort_after)
@@ -12400,6 +12912,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "bayes_chains",
             "bayes_thin",
             "bayes_seed",
+            "bayes_omega_prior",
         ],
         EstimationMethod::Vi => &[
             // Only for `vi_final_ofv = laplace` EBE reconvergence.

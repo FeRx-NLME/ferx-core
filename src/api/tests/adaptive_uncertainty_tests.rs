@@ -849,8 +849,10 @@ fn a_theta_only_dose_expression_stays_at_the_point_estimate_in_every_draw() {
 // ── round 1 (#2965 review) ─────────────────────────────────────────────────────────────
 
 /// An `[adaptive_dosing]` model whose dose plan reads `CL` (a random effect reaches it, Ω
-/// FIX 0 keeps it at TVCL), with `extra` block lines.
+/// FIX 0 keeps it at TVCL), with `extra` block lines. Its only η is that placeholder, which the
+/// parser would remove (#3381), so it is kept for the dose plan to read.
 fn oracle_spec(extra: &str) -> crate::ParsedModel {
+    let _keep = crate::parser::model_parser::KeepZeroFixEtas::on();
     crate::parser::model_parser::parse_full_model(&format!(
         r#"
 [parameters]

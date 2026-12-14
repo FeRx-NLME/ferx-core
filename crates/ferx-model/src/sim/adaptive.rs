@@ -651,6 +651,28 @@ pub fn subject_kappa_base_seed(root: u64, subject_id: &str, replicate: usize) ->
     combine_seed(s, replicate as u64)
 }
 
+/// #1716: occasion `g`'s κ under the model's κ density groups, redrawn from the Gaussian
+/// `kappa_g` on its own deterministic substream (keyed past every component's), so the
+/// adaptive driver's two builds of a window's κ stay bit-identical.
+pub fn kappa_density_redraw(
+    model: &crate::types::CompiledModel, omega_iov: &nalgebra::DMatrix<f64>, theta: &[f64],
+    base_seed: u64, occasion: usize, kappa_g: &mut [f64],
+) {
+    use rand::SeedableRng;
+    if model.kappa_densities.is_empty() {
+        return;
+    }
+    let key = combine_seed(combine_seed(base_seed, occasion as u64), u64::MAX);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(key);
+    crate::stats::eta_density::redraw_latents(
+        &model.kappa_densities,
+        omega_iov,
+        theta,
+        kappa_g,
+        &mut rng,
+    );
+}
+
 /// A subject's `n_eta` standard normals for η (#947), from a fresh RNG seeded by
 /// `(root, subject id, replicate)`, so a subject's η depends on its id and replicate
 /// alone: not on the subjects before it, nor on which subjects are in the run. The
@@ -659,12 +681,21 @@ pub fn subject_kappa_base_seed(root: u64, subject_id: &str, replicate: usize) ->
 pub fn subject_eta_standard_normals(
     root: u64, subject_id: &str, replicate: usize, n_eta: usize,
 ) -> Vec<f64> {
+    subject_eta_normals_with_rng(root, subject_id, replicate, n_eta).0
+}
+
+/// The same subject-keyed η draw with its RNG advanced past the Gaussian draws.
+/// Non-Gaussian density groups continue sampling from this subject's stream.
+pub fn subject_eta_normals_with_rng(
+    root: u64, subject_id: &str, replicate: usize, n_eta: usize,
+) -> (Vec<f64>, rand::rngs::StdRng) {
     use rand::SeedableRng;
     use rand_distr::{Distribution, Normal};
     let s = combine_seed(root ^ ETA_PURPOSE_SALT, stable_hash_str(subject_id));
     let mut rng = rand::rngs::StdRng::seed_from_u64(combine_seed(s, replicate as u64));
     let normal = Normal::new(0.0, 1.0).unwrap();
-    (0..n_eta).map(|_| normal.sample(&mut rng)).collect()
+    let draws = (0..n_eta).map(|_| normal.sample(&mut rng)).collect();
+    (draws, rng)
 }
 
 /// One standard-normal draw for κ `component` on `occasion`, from a fresh RNG seeded by

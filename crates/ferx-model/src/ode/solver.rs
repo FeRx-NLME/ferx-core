@@ -295,6 +295,9 @@ impl OdeMethod {
 #[derive(Debug, Clone, Copy)]
 pub struct OdeSolverOptions {
     pub abstol: f64,
+    /// Whether the user wrote `ode_abstol`, so that `fit()` does not scale it to the data
+    /// (#2960). Read by no integrator.
+    pub abstol_pinned: bool,
     pub reltol: f64,
     pub max_steps: usize,
     pub initial_dt: f64,
@@ -366,6 +369,7 @@ impl Default for OdeSolverOptions {
     fn default() -> Self {
         Self {
             abstol: 1e-6,
+            abstol_pinned: false,
             reltol: DEFAULT_RELTOL,
             max_steps: 10000,
             initial_dt: 0.1,
@@ -1138,9 +1142,8 @@ pub fn take_switches() -> usize {
     SWITCHES.with(|c| c.replace(0))
 }
 
-/// Whether switch function value `g` is on the side where it is positive. The driver's
-/// verdict, shared by the jump: `l ? r` and `l − r > 0` agree on every finite pair but where
-/// `l = r` exactly, a measure-zero set the forced arms in the jump do not depend on.
+/// Whether the signed switch guard is on its positive side. The parser orients
+/// each comparison so its equality arm belongs to the nonpositive side.
 #[inline]
 pub fn switch_side(g: f64) -> bool {
     g > 0.0
@@ -1247,6 +1250,74 @@ pub fn locate_switch<T: PkNum>(
         err = Some(sw.forced_attempt(stepper, u, t, hi * h, (k, switch_side(g_old[k])), opts));
     }
     (hi, k, g_hi, err)
+}
+
+/// Most points inside a step [`graze_switch`] looks for its turning point at.
+const SWITCH_GRAZE_MAX: usize = 4;
+
+/// Whether a step over `dt` whose end points lie on one side of switch `k` may still have
+/// touched it (#3558): its function came nearer to zero, at either end, than it moved over the
+/// step, plus what it would move at the last step's rate (`slope`, per unit time; empty after
+/// no step).
+fn near_switch(k: usize, g_old: &[f64], g_new: &[f64], slope: &[f64], dt: f64) -> bool {
+    let moved = (g_new[k] - g_old[k]).abs() + slope.get(k).map_or(0.0, |s| s.abs() * dt);
+    g_old[k].abs().min(g_new[k].abs()) < moved
+}
+
+/// Look for a crossing of switch `k` inside the step from `(u, t)` over `h`, which ended on
+/// the side it started on: a trajectory that crosses a threshold and returns within one step
+/// (#3558). Missed, whichever stages lie past the threshold take the other arm, so the
+/// derivative lanes jump as a parameter moves, where the state barely does. On the
+/// neutropenia model of #3558 one subject's `df/dη` moved by 2% and its objective by 0.024
+/// over a 1e-12 move of its η, and the L-BFGS line search stopped there.
+///
+/// The turning point is sought by successive parabolic interpolation of `g_k` at `θ·h`, each
+/// value a real attempt of `stepper`. Returns `(θ, g, err)`, with `θ·h` the step the stepper
+/// then holds: to the first point found past the threshold, or the whole step (`θ = 1`).
+fn graze_switch<T: PkNum>(
+    stepper: &mut dyn Stepper<T>, sw: &mut Switches<'_, '_, T>, (u, t, h): (&[T], f64, f64),
+    (g_old, g_end): (&[f64], &[f64]), k: usize, opts: &OdeSolverOptions,
+) -> (f64, Vec<f64>, f64) {
+    let pos = switch_side(g_old[k]);
+    let mut at = |th: f64| {
+        // The attempt this one replaces leaves no trace (#3065).
+        stepper.on_reject();
+        let e = stepper.attempt(sw.rhs, u, sw.params, t, th * h, opts);
+        (th, sw.g(stepper.u_new(), t + th * h), e)
+    };
+    let past = |g: &[f64]| g[k].is_finite() && switch_side(g[k]) != pos;
+    let (mut lo, mut hi) = ((0.0, g_old[k]), (1.0, g_end[k]));
+    let mut mid: Option<(f64, f64)> = None;
+    let mut th = 0.5;
+    for _ in 0..SWITCH_GRAZE_MAX {
+        let p = at(th);
+        if past(&p.1) {
+            return p;
+        }
+        let p = (p.0, p.1[k]);
+        // `mid` is the point nearest the threshold, between `lo` and `hi`.
+        let m = match mid {
+            Some(m) if p.1.abs() < m.1.abs() => {
+                *(if p.0 < m.0 { &mut hi } else { &mut lo }) = m;
+                p
+            }
+            Some(m) => {
+                *(if p.0 < m.0 { &mut lo } else { &mut hi }) = p;
+                m
+            }
+            None => p,
+        };
+        mid = Some(m);
+        // The vertex of the parabola through the three, if it turns back from the threshold.
+        let (l, r) = (m.0 - lo.0, hi.0 - m.0);
+        let (dl, dr) = ((m.1 - lo.1) / l, (hi.1 - m.1) / r);
+        th = m.0 + 0.5 * (dl * r + dr * l) / (dl - dr);
+        let turns_back = if pos { dr > dl } else { dr < dl };
+        if !turns_back || !(th > lo.0 && th < hi.0) || th == m.0 {
+            break;
+        }
+    }
+    at(1.0)
 }
 
 /// The bias that forces a switch's arm in the switch program (`ode_switch::instrument`): past
@@ -2332,6 +2403,8 @@ pub fn integrate_dense_g<T: PkNum>(
     };
     // The switch functions at `(u, t)`, once a step has needed them.
     let mut g_old: Vec<f64> = Vec::new();
+    // Their rates over the last accepted step.
+    let mut g_slope: Vec<f64> = Vec::new();
 
     let mut steps_left = opts.max_steps;
     while steps_left > 0 {
@@ -2429,8 +2502,25 @@ pub fn integrate_dense_g<T: PkNum>(
                 if g_old.is_empty() {
                     g_old = sw.g(&u, t);
                 }
-                let g_new = sw.g(stepper.u_new(), t + dt_eff);
-                if let Some(k) = crossed(&g_old, &g_new, None) {
+                let mut g_new = sw.g(stepper.u_new(), t + dt_eff);
+                let mut k = crossed(&g_old, &g_new, None);
+                for j in 0..sw.k {
+                    if k.is_some() || !near_switch(j, &g_old, &g_new, &g_slope, dt_eff) {
+                        continue;
+                    }
+                    let (theta, g, e) = graze_switch(
+                        &mut *stepper,
+                        &mut sw,
+                        (&u, t, dt_eff),
+                        (&g_old, &g_new),
+                        j,
+                        opts,
+                    );
+                    dt_eff *= theta;
+                    (g_new, err_norm) = (g, e);
+                    k = crossed(&g_old, &g_new, None);
+                }
+                if let Some(k) = k {
                     let (theta, k, g, e) = locate_switch(
                         &mut *stepper,
                         &mut sw,
@@ -2495,6 +2585,8 @@ pub fn integrate_dense_g<T: PkNum>(
             u.copy_from_slice(stepper.u_new());
             stepper.on_accept();
             if let Some(g) = g_end {
+                g_slope.clear();
+                g_slope.extend(g.iter().zip(&g_old).map(|(b, a)| (b - a) / dt_eff));
                 g_old = g;
             }
             if let Some((k, pos)) = event {

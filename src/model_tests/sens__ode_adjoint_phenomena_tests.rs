@@ -59,6 +59,7 @@ use crate::model_tests::sens::ode_provider::adjoint::tests::{
     objective_gaps, oracle_cells, oracle_jacobian, parity, subject, subject_shell, tight, with_tol,
 };
 use crate::parser::model_parser::parse_model_string;
+use crate::sens::dual2::Dual2;
 use crate::types::{DoseEvent, RateMode, Subject};
 use ferx_model::sens::ode_provider::adjoint::*;
 use std::collections::HashMap;
@@ -405,6 +406,142 @@ fn zero_order_end_a_few_ulps_below_a_covariate_record_reads_one_snapshot() {
     // Measured 1.3e-10 and |fwd − bwd| 2.6e-10 on macOS, 1.41e-2 before #1160.
     assert!(fwd_bwd < 3e-9, "K_ZO_END: the one-sided limits must agree ({fwd_bwd:.2e})");
     assert!(gap < 1e-9, "K_ZO_END: exact ∂f/∂η_DUR vs backward limit {gap:.2e}");
+}
+
+// ---- a zero-order rate-off with another event inside its 1e-9 window (#3602) ----------
+
+/// A zero-order window over Michaelis–Menten elimination, which `mr_scope` declines, so the
+/// adjoint records it on the static walk (`integrate_g`). Linear elimination would be served
+/// as the modified-release closed form, which never had the defect.
+fn zo_window_src(elimination: &str, dur: &str) -> String {
+    format!(
+        "[parameters]\n  theta TVCL(1.0, 0.001, 10.0)\n  theta TVV(10.0, 0.1, 500.0)\n  \
+         theta TVDUR(3.7, 0.05, 24.0)\n  omega ETA_CL ~ 0.04\n  sigma ADD ~ 0.04\n\
+         [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n  DUR = {dur}\n\
+         [structural_model]\n  ode(states=[central])\n[odes]\n  \
+         d/dt(central) = zero_order(dur=DUR) - {elimination}\n[scaling]\n  y = central\n\
+         [error_model]\n  DV ~ additive(ADD)\n"
+    )
+}
+const ZO_MM: &str = "CL/V*central/(1.0 + central/1000.0)";
+const ZO_LINEAR: &str = "CL/V*central";
+
+/// Zero-order doses of 100 at `0` and `t` (window `dur`, the model's `DUR`), a third at
+/// `w_end + δ`; records at `w_end + 1` and `w_end + 6`. The in-band record is left out: it sits
+/// on the kink, where a central difference straddles the two one-sided derivatives.
+fn zo_window_subject(m: &CompiledModel, dur: f64, t: f64, delta: f64) -> Subject {
+    let w_end = t + dur;
+    let doses = [0.0, t, w_end + delta].map(|d| DoseEvent::new(d, 100.0, 1, 0.0, false, 0.0));
+    subject(m, doses.to_vec(), &[w_end + 1.0, w_end + 6.0], &[0.0])
+}
+
+/// Worst `|dual − FD|` of `∂pred/∂TVDUR` over the records: `record_ode` with TVDUR seeded,
+/// against a central difference of the production predictor (the dense `ode_predictions`).
+fn zo_window_dur_gap(m: &CompiledModel, s: &Subject) -> f64 {
+    let theta = m.default_params.theta.clone();
+    let eta = [0.0];
+    let th: Vec<Dual2<1>> = theta
+        .iter()
+        .enumerate()
+        .map(|(k, &v)| if k == 2 { Dual2::var(v, 0) } else { Dual2::constant(v) })
+        .collect();
+    let et = [Dual2::constant(0.0)];
+    let rec = record_ode(m, s, &theta, &eta, &ThetaLeaves::theta(&th), &et)
+        .expect("the recorder must serve this subject");
+    let h = 1e-6;
+    let pred = |d: f64| {
+        let mut th = theta.clone();
+        th[2] += d;
+        crate::pk::compute_predictions_with_tv(m, s, &th, &eta)
+    };
+    let (up, dn) = (pred(h), pred(-h));
+    let mut worst = 0.0f64;
+    for (j, q) in rec.iter().enumerate() {
+        let fd = (up[j] - dn[j]) / (2.0 * h);
+        assert!(fd.is_finite() && q.grad[0].is_finite(), "row {j}: {} vs {fd}", q.grad[0]);
+        // The defect is a ~15–25 jump in this derivative; the read must move far more than
+        // the bound below.
+        assert!(fd.abs() > 0.1, "row {j}: the window length must move the read ({fd})");
+        worst = worst.max((q.grad[0] - fd).abs()); // nan-ok: both asserted finite above
+    }
+    worst
+}
+
+/// #3602: the zero-order rate-off crossing fires once, at the last break at or before `w_end`,
+/// when a later dose lies within its 1e-9 window. The crossing has no apply-once mask, so
+/// matched by the window alone it fired at both breaks and doubled the `∂/∂DUR` jump: measured
+/// before the fix, gap 25.03 / 17.33 at the +1 h / +6 h records (t = 6) and 24.86 / 16.78
+/// (t = 1000), at δ ∈ {±5e-13, ±5e-10}. δ = 1e-6 is outside the window (control).
+///
+/// Cells: the static walk (MM elimination; premises `mr_scope` declines and
+/// `static_walk_subject_supported`), t ∈ {6, 1000}, δ ∈ {±5e-13, ±5e-10, 1e-6}; one
+/// event-walk control (`DUR` reading `TIME`, so the `K_ZO_END` walk, green before the fix:
+/// gap ≤ 3.9e-6); and one linear window recorded as its ODE twin under `MR_PLAN_OFF`
+/// (24.46 before).
+///
+/// Mutations: dropping the `t_next` clause reddens the δ < 0 static cells; dropping the
+/// `Ge t_start` clause reddens the δ > 0 static cells and the `MR_PLAN_OFF` cell (δ = +5e-13).
+#[test]
+fn zero_order_end_with_an_event_inside_its_window_crosses_once() {
+    let mut cells: Vec<(String, f64)> = Vec::new();
+    let mm = tight(parse_model_string(&zo_window_src(ZO_MM, "TVDUR")).unwrap());
+    let th = &mm.default_params.theta;
+    for t in [6.0f64, 1000.0] {
+        for delta in [5e-13, -5e-13, 5e-10, -5e-10, 1e-6] {
+            let s = zo_window_subject(&mm, th[2], t, delta);
+            assert!(
+                crate::pk::modified_release::mr_scope(&mm, &s, th, &[0.0]).is_none(),
+                "MM elimination must not be the modified-release closed form"
+            );
+            assert!(crate::sens::ode_provider::static_walk_subject_supported(&mm, &s));
+            cells
+                .push((format!("static walk, t = {t}, δ = {delta:e}"), zo_window_dur_gap(&mm, &s)));
+        }
+    }
+
+    let event =
+        tight(parse_model_string(&zo_window_src(ZO_MM, "TVDUR * (1.0 + 0.0 * TIME)")).unwrap());
+    let s = zo_window_subject(&event, th[2], 1000.0, 5e-13);
+    assert!(!crate::sens::ode_provider::static_walk_subject_supported(&event, &s));
+    cells.push(("event walk control, t = 1000, δ = 5e-13".into(), zo_window_dur_gap(&event, &s)));
+
+    let gap = with_mr_plan_off(|| {
+        let lin = tight(parse_model_string(&zo_window_src(ZO_LINEAR, "TVDUR")).unwrap());
+        let th = &lin.default_params.theta;
+        let s = zo_window_subject(&lin, th[2], 6.0, 5e-13);
+        assert!(
+            crate::pk::modified_release::mr_scope(&lin, &s, th, &[0.0]).is_some(),
+            "without MR_PLAN_OFF the linear window is the closed form"
+        );
+        zo_window_dur_gap(&lin, &s)
+    });
+    cells.push(("linear window under MR_PLAN_OFF, t = 6, δ = 5e-13".into(), gap));
+
+    for (cell, gap) in &cells {
+        eprintln!("{cell}: ∂/∂DUR gap {gap:.3e}");
+    }
+    // Measured worst 4.3e-6 (static walk, t = 1000, FD noise; the δ = 1e-6 control 2.0e-6) on
+    // macOS, against 14.8–25.0 before the fix: ~5× headroom.
+    let bad: Vec<&(String, f64)> = cells.iter().filter(|(_, g)| !(*g < 2e-5)).collect();
+    assert!(bad.is_empty(), "∂/∂DUR gap over 2e-5: {bad:?}");
+}
+
+/// #3602 on the compiled plan: the reconverged-FD objective gradient ([`fd_oracle`]) on the
+/// MM-elimination window with a dose `5e-13` after and before its end (t = 6). `fd_oracle`
+/// evaluates at [`moved_params`], so the window is built on the moved `DUR`. Each cell costs
+/// well under a second. Mutations: dropping the `Ge t_start` clause reddens δ > 0, dropping the
+/// `t_next` clause δ < 0.
+#[test]
+fn zero_order_end_with_an_event_inside_its_window_matches_reconverged_fd() {
+    let mm = tight(parse_model_string(&zo_window_src(ZO_MM, "TVDUR")).unwrap());
+    let dur = moved_params(&mm).theta[2];
+    let worst: Vec<(f64, f64)> = [5e-13, -5e-13]
+        .map(|delta| (delta, fd_oracle(&mm, &zo_window_subject(&mm, dur, 6.0, delta), true)))
+        .to_vec();
+    eprintln!("zo window fd_oracle (δ, worst): {worst:?}");
+    // Measured 3.2e-10 (δ > 0) and 8.3e-10 (δ < 0) on macOS; ~10× headroom.
+    let bad: Vec<&(f64, f64)> = worst.iter().filter(|(_, w)| !(*w < 1e-8)).collect();
+    assert!(bad.is_empty(), "(δ, worst) over 1e-8: {bad:?}");
 }
 
 // ---- steady state into a built-in absorption kernel; SS on the non-linear walk -------
@@ -1919,6 +2056,7 @@ fn an_infusion_into_an_absorption_kernel_matches_reconverged_fd() {
 /// (The `transit` and `weibull` kernels were measured exact on the same fixture: their CDF is
 /// one recorded primitive.)
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn an_infusion_into_an_igd_kernel_matches_reconverged_fd() {
     let times = [0.5, 1.0, 1.8, 2.5, 4.0, 6.5, 7.0, 9.0, 12.0, 18.0];
     let doses = vec![
@@ -4400,6 +4538,7 @@ fn clock_subject(m: &CompiledModel, inf: bool) -> Subject {
 /// not replay production's clocks (the quiet window's local `TIME`, the lagged seed's
 /// pre-arrival `TAD` anchored at the previous cycle's pulse).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn ss_into_a_clock_reading_rhs_is_served_and_matches_fd() {
     // All nine cells took ~130 s locally. Per PR: the lagged bolus and the lagged infusion on
     // the combined `TIME + TAD` clock (the lagged seed's pre-arrival `TAD`, and the infusion
@@ -5291,6 +5430,7 @@ const LAGGED_INFUSION_CASES: &[(&str, f64, f64, f64)] = &[
 /// (`onset_shift`), so the kernel is read at an age with no jet. Both boundaries move with the
 /// lag.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_lagged_infusion_into_a_weibull_or_transit_kernel_matches_reconverged_fd() {
     // ~57 s for all twelve cells locally. Per PR: β = 0.5 (no continuation at the onset), and
     // β = 1.5 and n = 0.5, whose unanchored mutations are measured below; the rest under
@@ -5316,6 +5456,7 @@ fn a_lagged_infusion_into_a_weibull_or_transit_kernel_matches_reconverged_fd() {
 /// stages a hair from the singular CDF, and the gradient is off by 3.4e-3 (Weibull `β = 1.5`)
 /// and 1.5e-3 (transit `n = 0.5`), measured.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn an_unanchored_infusion_boundary_loses_the_second_derivative() {
     for (kernel, shape) in [("weibull", 1.5), ("transit", 0.5)] {
         let m = tight(parse_model_string(&lagged_kernel_model(kernel, shape, "route")).unwrap());
@@ -5381,6 +5522,7 @@ fn iov_infusion_subject(m: &CompiledModel) -> Subject {
 /// Linux: 1.6e-9 / 1.9e-7; the bounds are ~10x with a floor). The anchoring mutations of the
 /// non-IOV test redden this one too.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn an_iov_lagged_infusion_into_a_weibull_or_transit_kernel_matches_reconverged_fd() {
     for (kernel, shape) in [("weibull", 0.5), ("weibull", 1.5), ("transit", 0.5)] {
         let label = format!("IOV infusion, {kernel} {shape}");
@@ -5415,6 +5557,7 @@ fn ss_only_subject(m: &CompiledModel, inf: bool) -> Subject {
 /// walk's `TAD` anchor follows every later cycle start (a virtual pulse before the record, and
 /// each cycle after the lagged arrival), as `dosing::tad_referent` does for the value.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_lagged_ss_dose_re_anchors_tad_at_every_later_cycle() {
     // ~77 s for the three cells locally; the plain-`TAD` bolus is contained in the combined
     // clock's bolus, so it runs under `slow-tests` only.
@@ -6103,6 +6246,7 @@ fn modified_release_plan_agrees_with_its_ode_twin() {
 /// LTBS log before the `obs_scale` quotient in `apply_expression_scale` and the `V` cells move
 /// by O(1).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn first_order_kernel_with_obs_scale_under_ltbs_matches_reconverged_fd() {
     for scale in ["V", "10.0"] {
         for eta_v in [true, false] {

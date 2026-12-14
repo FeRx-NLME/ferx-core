@@ -844,7 +844,8 @@ fn the_escalation_note_does_not_offer_rk45_as_a_safe_pin() {
             assert!(!note.contains("ode_method = rk45"), "{note}");
             assert_eq!(note.contains("OFV"), phase == SolverStatsPhase::PostfitPredictions);
             for clause in [
-                "To skip the probe, name a stiff method (ode_method = rodas5p or rodas4)",
+                "To skip the probe, name the stiff method (ode_method = rodas4, the one auto \
+                 escalated to)",
                 ", which then runs every segment",
                 "can be wrong on a model that is not stiff",
                 "Pin rk45 only if those segments are not stiff",
@@ -856,6 +857,26 @@ fn the_escalation_note_does_not_offer_rk45_as_a_safe_pin() {
             }
             assert_eq!(entry.message, note, "the typed entry carries the same text");
         }
+    }
+}
+
+/// #3206: the note names the stiff method `auto` escalated to, read from `stiff_method_for` at
+/// the fit's `ode_reltol` (rodas4 at 1e-6, rodas5p at 1e-10), not a fixed pair.
+#[test]
+fn the_escalation_note_names_the_stiff_method_auto_used() {
+    let stats = crate::ode::OdeSolverStats {
+        attempted_steps: 400,
+        accepted_steps: 400,
+        auto_stiff_segments: 3,
+        ..Default::default()
+    };
+    for reltol in [1e-6, 1e-10] {
+        let o = FitOptions { ode_reltol: reltol, ..FitOptions::default() };
+        let (note, _) = ode_solver_diagnostics_warning(&stats, &o, SolverStatsPhase::Predict)
+            .expect("an info note");
+        let solver = crate::ode::OdeSolverOptions { reltol, ..Default::default() };
+        let stiff = crate::ode::stiffness::stiff_method_for(&solver).as_str();
+        assert!(note.contains(&format!("(ode_method = {stiff}, the one")), "{reltol}: {note}");
     }
 }
 
@@ -871,6 +892,7 @@ fn the_escalation_note_does_not_offer_rk45_as_a_safe_pin() {
 /// Measured end-to-end as well as on the helper: the `ode_model` fixture pins `rk45`, and the
 /// message it produces says `rk45`.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_reported_ode_method_is_the_models_own_not_the_fitoptions_default() {
     let m = ode_model(1e5, 20);
     assert_ne!(
@@ -885,17 +907,67 @@ fn the_reported_ode_method_is_the_models_own_not_the_fitoptions_default() {
         w.contains("ode_method = rk45"),
         "the message must name the method the model runs at: {w}"
     );
+    // #3206: and the tolerance it runs at, which picks the stiff method `auto` escalates to.
+    let mut m = m;
+    m.ode_spec.as_mut().unwrap().solver_opts.reltol = 1e-10;
+    assert_eq!(solver_reporting_options(&m).ode_reltol, 1e-10);
+}
+
+/// #3273: `fit()`'s view takes each field the warning reads from the caller where the caller
+/// set it, and otherwise from the model file's pin — the rule `ode_solver_override` gives the
+/// integrator. Regressions this catches: passing the caller's options straight through (names
+/// `ode_method = auto` for a model pinned at `rk45`), and preferring the pin over a caller's
+/// own value, each per field.
+#[test]
+fn the_fit_view_names_the_models_pins_unless_the_caller_set_its_own() {
+    let mut m = ode_model(1e5, 20);
+    {
+        let s = &mut m.ode_spec.as_mut().unwrap().solver_opts;
+        s.reltol = 1e-10;
+        s.stiff_abort_after = Some(9);
+    }
+    let d = FitOptions::default();
+    assert_ne!(d.ode_method, crate::ode::OdeMethod::Rk45, "vacuous: the pin equals the default");
+    assert_ne!(d.ode_reltol, 1e-10, "vacuous: the pin equals the default");
+    assert_ne!(d.ode_stiff_abort_after, Some(9), "vacuous: the pin equals the default");
+
+    let v = fit_reporting_options(&m, &d);
+    assert_eq!(
+        (v.ode_method, v.ode_reltol, v.ode_stiff_abort_after),
+        (crate::ode::OdeMethod::Rk45, 1e-10, Some(9))
+    );
+    let stats = crate::ode::OdeSolverStats {
+        attempted_steps: 400,
+        accepted_steps: 380,
+        min_step_clamped_steps: 7,
+        ..Default::default()
+    };
+    let (w, _) = ode_solver_diagnostics_warning(&stats, &v, SolverStatsPhase::PostfitPredictions)
+        .expect("a solver warning");
+    assert!(w.contains("(ode_method = rk45)") && !w.contains("(ode_method = auto)"), "{w}");
+
+    let caller = FitOptions {
+        ode_method: crate::ode::OdeMethod::Rodas4,
+        ode_reltol: 1e-6,
+        ode_stiff_abort_after: Some(3),
+        ..FitOptions::default()
+    };
+    let v = fit_reporting_options(&m, &caller);
+    assert_eq!(
+        (v.ode_method, v.ode_reltol, v.ode_stiff_abort_after),
+        (crate::ode::OdeMethod::Rodas4, 1e-6, Some(3))
+    );
 }
 
 /// `solver_reporting_options` carries exactly the `FitOptions` fields
 /// `ode_solver_diagnostics_warning` reads — asserted against the source, not assumed.
 ///
-/// Regression this catches: a third `options.<field>` read added to the warning builder. That
+/// Regression this catches: a fourth `options.<field>` read added to the warning builder. That
 /// field would then be served from `FitOptions::default()` on every non-fit entry point —
 /// silently, since the message would still be well-formed. This fails instead, naming the
 /// field.
 #[test]
-fn the_solver_warning_reads_only_the_two_options_this_view_carries() {
+fn the_solver_warning_reads_only_the_options_this_view_carries() {
     let src = include_str!("../postfit.rs");
     let start =
         src.find("pub(crate) fn ode_solver_diagnostics_warning(").expect("the function must exist");
@@ -921,7 +993,7 @@ fn the_solver_warning_reads_only_the_two_options_this_view_carries() {
     read.dedup();
     assert_eq!(
         read,
-        vec!["ode_method", "ode_stiff_abort_after"],
+        vec!["ode_method", "ode_reltol", "ode_stiff_abort_after"],
         "`solver_reporting_options` synthesizes a FitOptions carrying exactly these fields; \
          a field read here and not carried there is served from FitOptions::default() on \
          every non-fit entry point"
@@ -1069,6 +1141,7 @@ fn the_production_scope_sites_are_the_phases_this_enum_lists() {
 /// Each arm carries a **control**: the same call on a model or population without that defect
 /// must not report it, so no arm can pass on an implementation that pushes a constant.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_bundle_carries_every_model_and_data_source_fit_carries() {
     // (2) `Population::warnings` — the data reader's own findings.
     let m = analytic_model();
@@ -1174,6 +1247,7 @@ fn experimental_feature_fixture() -> (CompiledModel, Population) {
 /// `check_model_options` and not through `predict_diag`. Without the first arm this would pass
 /// on a model that simply never raises it.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_bundle_excludes_the_findings_that_are_about_a_fit() {
     let m = parse_model_string(
         "[parameters]\n  theta TVCL(1.0, 0.001, 100.0)\n  theta TVV(20.0, 0.001, 500.0)\n  \

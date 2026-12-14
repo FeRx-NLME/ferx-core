@@ -149,16 +149,19 @@ fn assert_reproduces(method: EstimationMethod, interaction: bool) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn probit_binary_reproduces_nonmem_laplace() {
     assert_reproduces(EstimationMethod::Laplace, true);
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn probit_binary_reproduces_nonmem_under_focei() {
     assert_reproduces(EstimationMethod::FoceI, true);
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn probit_binary_reproduces_nonmem_under_foce() {
     assert_reproduces(EstimationMethod::Foce, false);
 }

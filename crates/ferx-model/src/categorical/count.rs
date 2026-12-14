@@ -112,6 +112,9 @@ pub fn count_endpoints(
 
 /// One count record as seen by [`for_each_count_param`].
 pub struct CountRecordEval<'a> {
+    /// Index into `Subject::obs_records`: the record's data-file row is
+    /// `Subject::record_row(idx)` (#3591).
+    idx: usize,
     /// Internal (occasion-shifted) clock, for any further evaluation on this record.
     model_time: f64,
     /// The covariate map the parameters were evaluated with.
@@ -141,8 +144,10 @@ pub fn for_each_count_param<F>(
             continue;
         }
         let covariates = subject.record_cov(snaps, idx);
-        let raw = with_model_time(*time, || param_fn(theta, eta, covariates));
+        // The written `TIME`, as NONMEM reads it on reset data that restarts `TIME` (#1978).
+        let raw = with_model_time(*raw_time, || param_fn(theta, eta, covariates));
         f(CountRecordEval {
+            idx,
             model_time: *time,
             covariates,
             raw_time: *raw_time,
@@ -195,14 +200,14 @@ pub fn count_term_eval<T: crate::sens::num::vm::VmNum>(
         };
         let prog = param_program.as_ref()?;
         for (idx, r) in subject.obs_records.iter().enumerate() {
-            let ObsRecord::Count { time, count, cmt: c, .. } = r else {
+            let ObsRecord::Count { raw_time, count, cmt: c, .. } = r else {
                 continue;
             };
             if c != cmt {
                 continue;
             }
             let cov = subject.record_cov(snaps, idx);
-            let outs = with_model_time(*time, || prog.eval_g(th, et, cov))?;
+            let outs = with_model_time(*raw_time, || prog.eval_g(th, et, cov))?;
             let mut outs = outs.into_iter();
             let mean = outs.next()?;
             let size = outs.next().unwrap_or_else(|| T::from_f64(0.0));
@@ -278,6 +283,7 @@ pub fn simulate_count<R: rand::Rng>(
                 ipred: lambda,
                 outcome: crate::types::SimOutcome::Count { count },
                 mixnum: None,
+                row: subject.record_row(r.idx),
             });
         });
         if n_skipped > 0 {
@@ -345,7 +351,7 @@ pub fn count_diagnostics(
     for (cmt, family, scale, param_fn) in count_endpoints(model) {
         for_each_count_param(param_fn, cmt, subject, theta, eta, |r| {
             let ind = natural_params(family, scale, r.raw);
-            let pop = with_model_time(r.model_time, || {
+            let pop = with_model_time(r.raw_time, || {
                 natural_params(family, scale, param_fn(theta, &zero_eta, r.covariates))
             });
             let k = f64::from(r.count);
@@ -354,10 +360,12 @@ pub fn count_diagnostics(
             rows.push(DiscreteObsDiagnostic {
                 cmt,
                 time: r.raw_time,
+                model_time: r.model_time,
                 dv: k,
                 pred: pop.map_or(f64::NAN, |(l, _)| l),
                 ipred,
                 iwres,
+                row: subject.record_row(r.idx),
             });
         });
     }

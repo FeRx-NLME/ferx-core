@@ -22,7 +22,8 @@ use std::collections::HashMap;
 /// your own values with [`SuppliedEtas::from_table`]. Hand it to an adaptive run
 /// with [`AdaptiveInputs::with_etas`].
 ///
-/// A row gives every η of the model, in the model's order. There is no partial row:
+/// A row gives every η of the model, in the model's order, a `density` ETA on its effect
+/// scale (what the fit reports and the model reads). There is no partial row:
 /// under a block Ω the missing η would need a draw conditional on the given ones,
 /// and a marginal draw would be silently wrong.
 ///
@@ -30,6 +31,10 @@ use std::collections::HashMap;
 /// ([`SuppliedEtas::with_kappas`], or [`SuppliedEtas::from_fit`] on an IOV fit). Only
 /// [`simulate_at_etas_diag`](crate::simulate_at_etas_diag) reads them; an adaptive run
 /// draws κ.
+///
+/// From [`SuppliedEtas::from_fit`] it also carries the fit's ODE solver settings, which every
+/// run at these η integrates at (#3565). So it is not equal to the same rows from
+/// [`SuppliedEtas::from_table`], which run at the model's own settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SuppliedEtas {
     ids: Vec<String>,
@@ -37,6 +42,10 @@ pub struct SuppliedEtas {
     rows: Vec<Vec<f64>>,
     index: HashMap<String, usize>,
     kappas: Option<SuppliedKappas>,
+    /// The ODE settings of the fit the η came from ([`from_fit`](Self::from_fit)), which a
+    /// run at them integrates at (#3565); `None` for a table. Part of the derived equality:
+    /// η from a fit and the same rows from a table run differently, so they are not equal.
+    pub(super) fit_ode: Option<Option<crate::ScoringSettings>>,
 }
 
 /// The κ a [`SuppliedEtas`] carries (#3424).
@@ -266,7 +275,13 @@ impl<'a> AdaptiveInputs<'a> {
                     .to_string(),
             ));
         }
-        resolve_supplied_etas(model, population, etas, SuppliedEtasEntry::Adaptive(self.unmatched))
+        resolve_supplied_etas(
+            model,
+            population,
+            etas,
+            &self.params.theta,
+            SuppliedEtasEntry::Adaptive(self.unmatched),
+        )
     }
 }
 
@@ -291,7 +306,8 @@ pub(crate) enum SuppliedEtasEntry {
 /// names two subjects (#3469), and (unless the entry may draw) a population subject with
 /// no row. A supplied ID the population lacks is ignored.
 pub(crate) fn resolve_supplied_etas(
-    model: &CompiledModel, population: &Population, etas: &SuppliedEtas, entry: SuppliedEtasEntry,
+    model: &CompiledModel, population: &Population, etas: &SuppliedEtas, theta: &[f64],
+    entry: SuppliedEtasEntry,
 ) -> Result<Vec<Option<Vec<f64>>>, EngineError> {
     // A mixture fit estimates each subject's η under its own class, but the adaptive
     // run draws each subject's class from the mixing probabilities (#2163), so a
@@ -337,8 +353,26 @@ pub(crate) fn resolve_supplied_etas(
         population,
         "Supplied η are matched to subjects by id, so both subjects would take the same row.",
     )?;
-    let resolved: Vec<Option<Vec<f64>>> =
+    // A supplied row is on the effect scale, the scale the fit reports its EBEs on
+    // (#2669): a `density` ETA's effect is mapped back to the latent the model reads.
+    let maps = crate::stats::eta_density::model_effect_maps(model, theta);
+    let mut resolved: Vec<Option<Vec<f64>>> =
         population.subjects.iter().map(|s| etas.get(&s.id).map(<[f64]>::to_vec)).collect();
+    for (s, row) in population.subjects.iter().zip(resolved.iter_mut()) {
+        let Some(row) = row.as_mut() else { continue };
+        for (k, d) in maps.iter().enumerate() {
+            let Some(d) = d else { continue };
+            let z = crate::stats::eta_density::latent_of_effect(d, row[k]);
+            if !z.is_finite() {
+                return Err(refusal(format!(
+                    "subject '{}' has {} = {}, outside the support of its `density {}` \
+                     random effect; a supplied η is the effect itself, as the fit reports it",
+                    s.id, model.eta_names[k], row[k], d.kind
+                )));
+            }
+            row[k] = z;
+        }
+    }
     if matches!(entry, SuppliedEtasEntry::Adaptive(UnmatchedSubjects::Draw)) {
         return Ok(resolved);
     }
@@ -389,9 +423,10 @@ pub(crate) fn resolve_supplied_etas(
 /// the labels matched are the ones the κ draw groups by.
 pub(crate) fn resolve_for_simulate(
     model: &CompiledModel, population: &Population, etas: &SuppliedEtas,
-    rule: Option<&IovOccasionRule>,
+    rule: Option<&IovOccasionRule>, theta: &[f64],
 ) -> Result<Vec<SuppliedSubject>, EngineError> {
-    let resolved = resolve_supplied_etas(model, population, etas, SuppliedEtasEntry::Simulate)?;
+    let resolved =
+        resolve_supplied_etas(model, population, etas, theta, SuppliedEtasEntry::Simulate)?;
     let by_id = match &etas.kappas {
         None => None,
         Some(_) if model.has_nested_levels() => {
@@ -470,7 +505,9 @@ pub(crate) fn resolve_for_simulate(
 impl SuppliedEtas {
     /// One row of η per subject: `rows[i]` is subject `ids[i]`'s η, in the order of
     /// `names`, which must be the model's η names in the model's order (checked when
-    /// the run starts).
+    /// the run starts). A `density` ETA's value is the random effect itself, on the scale
+    /// the fit reports (`CL = TVCL * ETA_CL` under `density gamma` reads it as given), and
+    /// is refused when it lies outside the kind's support (#2669).
     ///
     /// # Errors
     ///
@@ -505,7 +542,7 @@ impl SuppliedEtas {
                 return Err(refusal(format!("subject ID '{id}' appears more than once")));
             }
         }
-        Ok(Self { ids, names, rows, index, kappas: None })
+        Ok(Self { ids, names, rows, index, kappas: None, fit_ode: None })
     }
 
     /// Each subject's κ per occasion, one row per `(id, occasion label)` (#3424): `rows[r]`
@@ -560,8 +597,9 @@ impl SuppliedEtas {
         Ok(self)
     }
 
-    /// A fit's empirical Bayes estimates (`fit.subjects[i].eta`), one row per fitted
-    /// subject, named by `fit.eta_names`.
+    /// A fit's empirical Bayes estimates, one row per fitted subject, named by
+    /// `fit.eta_names`, on the effect scale every supplied row is on: a `density` ETA's
+    /// row holds `m(ẑ)`, as `io::output::eta_effects` reports it (#2669).
     ///
     /// The η are the fit's point estimates: a supplied η̂ is treated as exact, which
     /// is optimistic for a subject with few observations (high shrinkage).
@@ -586,8 +624,9 @@ impl SuppliedEtas {
         let mut etas = Self::from_table(
             fit.subjects.iter().map(|s| s.id.clone()).collect(),
             fit.eta_names.clone(),
-            fit.subjects.iter().map(|s| s.eta.iter().copied().collect()).collect(),
+            crate::io::output::eta_effects(fit),
         )?;
+        etas.fit_ode = Some(super::ode_abstol::fit_ode_record(fit).cloned());
         if !fit.kappa_names.is_empty() {
             etas.kappas = Some(if fit.ebe_kappa_occasions.is_empty() {
                 SuppliedKappas::Unlabelled
@@ -614,6 +653,13 @@ impl SuppliedEtas {
             });
         }
         Ok(etas)
+    }
+
+    /// The recorded scoring settings of the fit these η came from, whose ODE fields a run at
+    /// them integrates at (#3565): `None` for η not from a fit, `Some(None)` for a fit that
+    /// records none (#3579). See `arm_fit_ode_settings`.
+    pub(crate) fn fit_ode_settings(&self) -> Option<Option<&crate::ScoringSettings>> {
+        self.fit_ode.as_ref().map(Option::as_ref)
     }
 
     /// The subject IDs, in the order given.

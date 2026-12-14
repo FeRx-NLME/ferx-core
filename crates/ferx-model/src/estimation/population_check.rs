@@ -3,7 +3,7 @@
 //! `types` can call it (#3041).
 use crate::diagnostics::EngineError;
 use crate::types::{CompiledModel, Population, PopulationDifference, PopulationFingerprint};
-use crate::types::{FitOptions, GradientMethod, InnerOptimizer};
+use crate::types::{FitOptions, GradientMethod, InnerKick, InnerOptimizer};
 
 /// The note for a fit whose population fingerprint was made with another encoding
 /// scheme (#1685): it cannot be compared, so the step runs as for a fit without one.
@@ -274,9 +274,13 @@ pub struct ScoringSettings {
     /// twin seed, so a post-hoc step re-scores it without one.
     #[serde(default)]
     pub inner_twin_seed: bool,
-    /// Whether the inner solve uses kick restarts (#3159).
+    /// `inner_kick`: when the inner solve uses kick restarts (#3159, #3219).
+    ///
+    /// A record written before #3219 holds a bool (`true` → `Always`, `false` → `Never`); one
+    /// written before #3159 has no key and reads `Never`: neither fit kicked by default, so a
+    /// post-hoc step re-scores it without kicks.
     #[serde(default)]
-    pub inner_kick: bool,
+    pub inner_kick: InnerKick,
     /// `mu_referencing`: the EBE warm start from μ-referenced typical values.
     pub mu_referencing: bool,
     /// `n_agq`: quadrature nodes of the scored marginal.
@@ -287,7 +291,8 @@ pub struct ScoringSettings {
     pub ebe_warm_start: bool,
     /// `ode_reltol` of every ODE solve.
     pub ode_reltol: f64,
-    /// `ode_abstol` of every ODE solve.
+    /// `ode_abstol` of every ODE solve, as the run integrated: the value `fit()` scaled to the
+    /// data when the user set none (#2960), or the one the model file set.
     pub ode_abstol: f64,
     /// `ode_max_steps` per ODE segment.
     pub ode_max_steps: usize,
@@ -350,7 +355,8 @@ impl ScoringSettings {
     /// The record of a run of `model` under `options`: [`from_options`](Self::from_options)
     /// with `gradient_method` the route the run actually took — `Fd` when the model's own
     /// flag, the options' or an SDE model put it on finite differences (#1835).
-    /// `from_options` stays a pure copy of the options; this is what a fit records.
+    /// Likewise the six ODE fields are the ones in force (#3565). `from_options` stays a pure
+    /// copy of the options; this is what a fit records.
     ///
     /// The retired `Ad` records as `Auto`: only `fit()` refuses it (`E_AD_RETIRED`), and a
     /// post-hoc `run_sir` handed it runs the analytic route, which is what `Auto` names. So a
@@ -360,7 +366,23 @@ impl ScoringSettings {
             GradientMethod::Ad => GradientMethod::Auto,
             g => g,
         };
-        Self { gradient_method, ..Self::from_options(options) }
+        let run = Self { gradient_method, ..Self::from_options(options) };
+        // A model file's own ODE settings win over options left at the default, so the
+        // options alone do not name the settings that ran (#2960, #3565). Read on the run's
+        // own thread, where its override is armed, before the linear fast path is chosen: a
+        // linear model's `auto` is recorded as asked.
+        let Some(o) = model.integrator_spec().map(|s| s.requested_solver_opts()) else {
+            return run;
+        };
+        Self {
+            ode_reltol: o.reltol,
+            ode_abstol: o.abstol,
+            ode_max_steps: o.max_steps,
+            ode_method: o.method,
+            ode_stiff_abort_after: o.stiff_abort_after,
+            ode_auto_switch: o.auto_switch,
+            ..run
+        }
     }
 
     /// `options` with every scoring setting replaced by this record's, unconditionally:
@@ -417,6 +439,39 @@ impl ScoringSettings {
             gradient_method,
             ..options.clone()
         }
+    }
+
+    /// `options` with its six ODE solver fields replaced by this record's: the settings a run
+    /// from the fit integrates at (#3565). The from-fit simulation paths arm it, and the R
+    /// wrapper passes it to `CompiledModel::sync_ode_solver_opts`, so they cannot disagree on
+    /// which fields a fit carries. For arming or syncing only: as fit options for a model that
+    /// integrates nothing, its ODE keys are unused.
+    ///
+    /// `ode_abstol` is marked as set: the record holds the tolerance that ran, which on small
+    /// data is the default scaled down (#2960), so it must win over a model file's value
+    /// even where it equals the default. The other five follow the rule of
+    /// `FitOptions::ode_solver_override`, the one `fit()` arms by: a default value leaves
+    /// the model's own, as it did in the fit.
+    /// ```
+    /// use ferx_model::estimation::population_check::ScoringSettings;
+    /// use ferx_model::types::FitOptions;
+    /// let record = ScoringSettings { ode_reltol: 1e-10, ..Default::default() };
+    /// assert_eq!(record.ode_options(&FitOptions::default()).ode_reltol, 1e-10);
+    /// ```
+    pub fn ode_options(&self, options: &FitOptions) -> FitOptions {
+        let mut out = FitOptions {
+            ode_reltol: self.ode_reltol,
+            ode_abstol: self.ode_abstol,
+            ode_max_steps: self.ode_max_steps,
+            ode_method: self.ode_method,
+            ode_stiff_abort_after: self.ode_stiff_abort_after,
+            ode_auto_switch: self.ode_auto_switch,
+            ..options.clone()
+        };
+        if !out.sets_ode_abstol() {
+            out.user_set_keys.push("ode_abstol".to_string());
+        }
+        out
     }
 }
 

@@ -68,6 +68,7 @@ pub use ferx_core::ErrorSelectFn
 pub use ferx_core::ErrorSelector
 pub use ferx_core::ErrorSpec
 pub use ferx_core::EstimationMethod
+pub use ferx_core::EtaDistribution
 pub use ferx_core::EtaParamInfo
 pub use ferx_core::EtaParamType
 pub use ferx_core::EventType
@@ -89,6 +90,7 @@ pub use ferx_core::ImpmapTraceRow
 pub use ferx_core::ImportanceSamplingResult
 pub use ferx_core::IndivParamPartials
 pub use ferx_core::InfusionDef
+pub use ferx_core::InnerKick
 pub use ferx_core::InnerOptimizer
 pub use ferx_core::IntegralStep
 pub use ferx_core::IntegralWindow
@@ -122,6 +124,7 @@ pub use ferx_core::ObsRecord
 pub use ferx_core::ObserveMode
 pub use ferx_core::ObservedSignal
 pub use ferx_core::OmegaMatrix
+pub use ferx_core::OmegaPrior
 pub use ferx_core::Optimizer
 pub use ferx_core::PK_IDX_CL
 pub use ferx_core::PK_IDX_CV2
@@ -183,6 +186,8 @@ pub use ferx_core::TransitionProbFn
 pub use ferx_core::TteObsDiagnostic
 pub use ferx_core::TteRecurrence
 pub use ferx_core::TvFn
+pub use ferx_core::TypicalStatistic
+pub use ferx_core::TypicalValue
 pub use ferx_core::ViEtaGrad
 pub use ferx_core::ViFamily
 pub use ferx_core::ViFinalOfv
@@ -617,6 +622,7 @@ pub fn ferx_core::api::decompose_contrast(adaptive: &ferx_core::AdaptiveSimulati
 pub fn ferx_core::api::fit(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, init_params: &ferx_model::types::ModelParameters, options: &ferx_model::types::FitOptions) -> core::result::Result<ferx_model::types::FitResult, ferx_model::diagnostics::EngineError>
 pub fn ferx_core::api::fit_from_files(model_path: &str, data_path: core::option::Option<&str>, covariate_columns: core::option::Option<&[&str]>, options: core::option::Option<ferx_model::types::FitOptions>) -> core::result::Result<ferx_model::types::FitResult, ferx_model::diagnostics::EngineError>
 pub fn ferx_core::api::install_on_engine_pool<R: core::marker::Send>(f: impl core::ops::function::FnOnce() -> R + core::marker::Send) -> R
+pub fn ferx_core::api::pin_ode_abstol(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, options: &mut ferx_model::types::FitOptions)
 pub fn ferx_core::api::predict(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, params: &ferx_model::types::ModelParameters) -> core::result::Result<alloc::vec::Vec<ferx_core::PredictionResult>, ferx_model::diagnostics::EngineError>
 pub fn ferx_core::api::predict_categorical(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, params: &ferx_model::types::ModelParameters) -> core::result::Result<alloc::vec::Vec<ferx_model::types::EndpointPredictionResult>, ferx_model::diagnostics::EngineError>
 pub fn ferx_core::api::predict_diag(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, params: &ferx_model::types::ModelParameters) -> core::result::Result<ferx_core::PredictionOutput, ferx_model::diagnostics::EngineError>
@@ -688,6 +694,7 @@ pub mod ferx_core::columns
 pub use ferx_core::columns::ColumnMatch
 pub use ferx_core::columns::ambiguous_column_message
 pub use ferx_core::columns::column_match
+pub use ferx_core::columns::record_column
 pub mod ferx_core::diagnostics
 pub use ferx_core::diagnostics::CheckReport
 pub use ferx_core::diagnostics::Diagnostic
@@ -1256,11 +1263,18 @@ pub use ferx_core::io::output::THETA_BLOCK_COMPACT_MIN
 pub use ferx_core::io::output::TTE_RESIDUAL_COLUMNS
 pub use ferx_core::io::output::block_summary
 pub use ferx_core::io::output::compact_theta_blocks
+pub use ferx_core::io::output::eta_distribution
+pub use ferx_core::io::output::eta_distribution_note
+pub use ferx_core::io::output::eta_effect_quantiles
+pub use ferx_core::io::output::eta_effects
 pub use ferx_core::io::output::format_comparison
 pub use ferx_core::io::output::format_kappa_rows_from
 pub use ferx_core::io::output::format_omega_rows_from
 pub use ferx_core::io::output::format_sigma_row
 pub use ferx_core::io::output::format_summary
+pub use ferx_core::io::output::kappa_distribution
+pub use ferx_core::io::output::kappa_distribution_note
+pub use ferx_core::io::output::natural_coordinate_names
 pub use ferx_core::io::output::offdiag_corrs
 pub use ferx_core::io::output::parameter_table
 pub use ferx_core::io::output::print_results
@@ -1316,6 +1330,7 @@ pub fn ferx_core::model_selection::check_strictness(result: &ferx_model::types::
 pub fn ferx_core::model_selection::estimate_near_boundary(result: &ferx_model::types::FitResult) -> bool
 pub fn ferx_core::model_selection::max_abs_correlation(result: &ferx_model::types::FitResult) -> core::option::Option<f64>
 pub fn ferx_core::model_selection::natural_scale_covariance(result: &ferx_model::types::FitResult) -> core::option::Option<nalgebra::base::alias::DMatrix<f64>>
+pub fn ferx_core::model_selection::parameter_correlation(result: &ferx_model::types::FitResult) -> core::option::Option<nalgebra::base::alias::DMatrix<f64>>
 pub fn ferx_core::model_selection::stalled_at_init(result: &ferx_model::types::FitResult) -> core::option::Option<bool>
 pub mod ferx_core::nn
 pub use ferx_core::nn::Activation
@@ -1407,10 +1422,13 @@ pub use ferx_core::parser::model_parser::ParseBindings
 pub use ferx_core::parser::model_parser::RuvMagDerivProgram
 pub use ferx_core::parser::model_parser::ScaleDerivProgram
 pub use ferx_core::parser::model_parser::ThetaBlocks
+pub use ferx_core::parser::model_parser::ZeroFixDrops
 pub use ferx_core::parser::model_parser::apply_fit_option
 pub use ferx_core::parser::model_parser::apply_method_option
 pub use ferx_core::parser::model_parser::known_block_names
+pub use ferx_core::parser::model_parser::parse_fit_options
 pub use ferx_core::parser::model_parser::parse_method_token
+pub use ferx_core::parser::model_parser::zero_fix_drops
 pub fn ferx_core::parser::model_parser::expand_prior_from_fit(model: &mut ferx_model::types::CompiledModel) -> core::result::Result<(), alloc::string::String>
 pub fn ferx_core::parser::model_parser::parse_full_model(content: &str) -> core::result::Result<ferx_model::types::ParsedModel, alloc::string::String>
 pub fn ferx_core::parser::model_parser::parse_full_model_bound(content: &str, level_bindings: &ferx_model::parser::model_parser::LevelBindings) -> core::result::Result<ferx_model::types::ParsedModel, alloc::string::String>
@@ -1666,6 +1684,9 @@ pub use ferx_core::stats::convergence::ess_bulk
 pub use ferx_core::stats::convergence::ess_tail
 pub use ferx_core::stats::convergence::quantile_sorted
 pub use ferx_core::stats::convergence::split_rhat
+pub mod ferx_core::stats::eta_density
+pub use ferx_core::stats::eta_density::DensityKind
+pub use ferx_core::stats::eta_density::EtaDensity
 pub mod ferx_core::stats::km
 pub use ferx_core::stats::km::KmCurve
 pub use ferx_core::stats::km::KmInputError
@@ -1827,6 +1848,7 @@ pub use ferx_core::types::ErrorSelectFn
 pub use ferx_core::types::ErrorSelector
 pub use ferx_core::types::ErrorSpec
 pub use ferx_core::types::EstimationMethod
+pub use ferx_core::types::EtaDistribution
 pub use ferx_core::types::EtaParamInfo
 pub use ferx_core::types::EtaParamType
 pub use ferx_core::types::EventType
@@ -1848,6 +1870,7 @@ pub use ferx_core::types::ImpmapTraceRow
 pub use ferx_core::types::ImportanceSamplingResult
 pub use ferx_core::types::IndivParamPartials
 pub use ferx_core::types::InfusionDef
+pub use ferx_core::types::InnerKick
 pub use ferx_core::types::InnerOptimizer
 pub use ferx_core::types::IntegralStep
 pub use ferx_core::types::IntegralWindow
@@ -1873,6 +1896,7 @@ pub use ferx_core::types::MuTransform
 pub use ferx_core::types::NeuralNetworkInfo
 pub use ferx_core::types::ObsRecord
 pub use ferx_core::types::OmegaMatrix
+pub use ferx_core::types::OmegaPrior
 pub use ferx_core::types::Optimizer
 pub use ferx_core::types::PK_IDX_CL
 pub use ferx_core::types::PK_IDX_CV2
@@ -1930,6 +1954,8 @@ pub use ferx_core::types::TransitionProbFn
 pub use ferx_core::types::TteObsDiagnostic
 pub use ferx_core::types::TteRecurrence
 pub use ferx_core::types::TvFn
+pub use ferx_core::types::TypicalStatistic
+pub use ferx_core::types::TypicalValue
 pub use ferx_core::types::ViEtaGrad
 pub use ferx_core::types::ViFamily
 pub use ferx_core::types::ViFinalOfv
@@ -2405,9 +2431,11 @@ pub fn ferx_core::inits_from_nca(model: &ferx_model::types::CompiledModel, popul
 pub fn ferx_core::install_on_engine_pool<R: core::marker::Send>(f: impl core::ops::function::FnOnce() -> R + core::marker::Send) -> R
 pub fn ferx_core::max_abs_correlation(result: &ferx_model::types::FitResult) -> core::option::Option<f64>
 pub fn ferx_core::natural_scale_covariance(result: &ferx_model::types::FitResult) -> core::option::Option<nalgebra::base::alias::DMatrix<f64>>
+pub fn ferx_core::parameter_correlation(result: &ferx_model::types::FitResult) -> core::option::Option<nalgebra::base::alias::DMatrix<f64>>
 pub fn ferx_core::parse_full_model_file(path: &std::path::Path) -> core::result::Result<ferx_model::types::ParsedModel, alloc::string::String>
 pub fn ferx_core::parse_model_file(path: &std::path::Path) -> core::result::Result<ferx_model::types::CompiledModel, alloc::string::String>
 pub fn ferx_core::parse_model_string(content: &str) -> core::result::Result<ferx_model::types::CompiledModel, alloc::string::String>
+pub fn ferx_core::pin_ode_abstol(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, options: &mut ferx_model::types::FitOptions)
 pub fn ferx_core::predict(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, params: &ferx_model::types::ModelParameters) -> core::result::Result<alloc::vec::Vec<ferx_core::PredictionResult>, ferx_model::diagnostics::EngineError>
 pub fn ferx_core::predict_categorical(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, params: &ferx_model::types::ModelParameters) -> core::result::Result<alloc::vec::Vec<ferx_model::types::EndpointPredictionResult>, ferx_model::diagnostics::EngineError>
 pub fn ferx_core::predict_diag(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, params: &ferx_model::types::ModelParameters) -> core::result::Result<ferx_core::PredictionOutput, ferx_model::diagnostics::EngineError>

@@ -678,6 +678,13 @@ time) restarts the hazard clock at each event (`Σ_k log h(Δ_k) − Σ_k H(Δ_k
 inter-event gaps). For a time-homogeneous hazard the two coincide. See
 [Repeated events](../model-file/event-model.qmd#rtte) for the DSL details.
 
+A drug-driven [ODE-accumulated hazard](#joint-pk-tte) (`hazard = H0 * exp(BETA * (central / V))`,
+joint PK-RTTE) fits under `clock = forward`: each gap scores `H(tₖ) − H(tₖ₋₁)` off the one
+integrated cumulative hazard ([#3152](https://github.com/FeRx-NLME/ferx-core/issues/3152)).
+Under `clock = reset` it is rejected. So is an EVID=3/4 reset inside a subject's risk window
+(after TIME 0, from its entry to its last record): the reset zeroes the cumulative hazard, so
+the gaps across it cannot be scored (`E_RTTE_RECORDS`).
+
 Both clocks accept **left truncation** (a `TENTRY` column; see [above](#left-truncation-delayed-entry)).
 Under `clock = forward` the cumulative hazard integrates from `H(TENTRY)`. Under
 `clock = reset` the *first* sojourn is measured from the time origin and conditioned on
@@ -746,9 +753,10 @@ in `tests/reference/rtte_exponential/expected.md`.
 ### Simulating repeated events
 
 `simulate()` draws a **recurrent event stream** per subject up to the administrative
-`[simulation] horizon` (analytic hazard families; RTTE with a drug-driven ODE hazard is
-a later slice). Under `clock = forward` each next event is drawn *conditional on
-survival past the previous one* — the closed-form inverse of `H(t) − H(t_{k−1}) = −log u`
+`[simulation] horizon` (analytic hazard families; a drug-driven ODE hazard, which fits under
+`clock = forward`, is refused with `E_TTE_NOT_SIMULATABLE`). Under `clock = forward` each
+next event is drawn *conditional on survival past the previous one* — the closed-form
+inverse of `H(t) − H(t_{k−1}) = −log u`
 — so a time-varying hazard keeps accumulating across the window; under `clock = reset`
 each inter-event gap is a fresh draw from zero. Every subject emits its events (`DV = 1`)
 followed by one administrative censor (`DV = 0`) at the horizon, so simulated data
@@ -884,7 +892,9 @@ family, not interleaved by subject. Join them back to the data on `ID`, `CMT` an
 `CMT` column is always written when there are TTE rows. `DV` is `δ`. `PRED`, `IPRED`,
 `IWRES`, `CWRES`, `N_OBS` and any `[derived]` or `[output]` column are blank on a TTE row. The
 four residual columns exist only when the fit has a TTE record, and are blank on every other
-row.
+row. `TAFD`, `TAD` and `OCC` are filled as on a binary row
+([sdtab](categorical.qmd#diagnostics-sdtab)), at the record's time: the right bound of an
+interval-censored record. They were blank before #3586.
 
 With `npde_nsim > 0` a single-event TTE row also carries its
 [simulation-based npde](#tte-npde) in `NPDE` and `NPD` (the same number in both).
@@ -1047,9 +1057,10 @@ of them: where most replicate curves have ended at 0, the band can still sit abo
 result's `warnings` carry `W_VPC_EMPTY_STRATUM` with the reason: fewer subjects than
 `min_at_risk` (`vpc_kmmc()`), every grid time past the last time of every replicate curve
 (a `VpcGrid::Times` grid placed too late), or too few replicate curves defined at any grid
-time. The `Auto` and `AllSteps` grids start at 0, where every replicate is defined, so
-`vpc_tte()` and `vpc_rtte()` raise it only for a `VpcGrid::Times` grid. An empty
-`VpcGrid::Times` grid is refused.
+time. `vpc_cif()` reads its all-cause band, whose replicate counts every cause band of the
+stratum shares, and raises one per stratum. The `Auto` and `AllSteps` grids start at 0,
+where every replicate is defined, so `vpc_tte()`, `vpc_rtte()` and `vpc_cif()` raise it
+only for a `VpcGrid::Times` grid. An empty `VpcGrid::Times` grid is refused.
 
 ### Censoring in the replicates
 
@@ -1075,9 +1086,10 @@ after `H` becomes a censoring at `H`, and an event exactly at `H` is kept. So a 
 below the data's follow-up gives exactly the result of calling `vpc_tte()` on the data cut at
 `H` first. At every time up to `H` the curve and its band are the same either way. What
 changes: the raw `observed` curve now ends at `H` instead of running past the band; the
-observed value at a `VpcGrid::Times` point past `H` is now empty; and the automatic grids can
+observed value at a `VpcGrid::Times` point past `H` is now empty; and the `AllSteps` grid can
 gain the point `H` itself, because the observed curve now steps there
-([#2950](https://github.com/FeRx-NLME/ferx-core/issues/2950)). With `sim.horizon` unset nothing
+([#2950](https://github.com/FeRx-NLME/ferx-core/issues/2950)). The `Auto` grid always ends at
+`H` exactly ([#2957](https://github.com/FeRx-NLME/ferx-core/issues/2957)). With `sim.horizon` unset nothing
 is cut.
 
 `VpcStratify::Covariate(name)` groups subjects by the exact covariate value at their first

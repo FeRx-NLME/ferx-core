@@ -91,3 +91,36 @@ fn the_binary_eta_hessian_is_exact() {
     // same Hessian against a Richardson stencil of the value path).
     assert!(worst_closed < 1e-12, "{worst_closed:.2e}");
 }
+
+/// #1978: a binary predictor's `TIME` is the written time (`raw_time`), as NONMEM's `$ERROR`
+/// reads it on reset data that restarts `TIME`, on all three binary paths: the value path
+/// (`for_each_binary_lp`), the compiled plan's twin and the diagnostics' `PRED`. One record
+/// written at `TIME = 1` and run at engine `4`; `logit = 0.5·TIME` is `0.5` there and `2` on
+/// the engine clock. Mutation: read `time` in any one path and its assertion fails.
+#[test]
+fn binary_predictor_reads_the_written_time() {
+    let model = crate::parser::model_parser::parse_model_string(
+        r"
+[parameters]
+  theta K(0.5, -10.0, 10.0)
+  omega ETA_B ~ 0.2
+[binary_model]
+  cmt   = 1
+  logit = K * TIME + ETA_B
+",
+    )
+    .unwrap();
+    let mut s = Subject { id: "1".into(), ..Default::default() };
+    s.obs_records = vec![ObsRecord::DiscreteState { time: 4.0, raw_time: 1.0, state: 1, cmt: 1 }];
+    let theta = &model.default_params.theta;
+    let p = 1.0 / (1.0 + (-0.5f64).exp());
+    let want = -p.ln();
+    let value = discrete_subject_nll(&model, &s, theta, &[0.0]);
+    assert!((value - want).abs() < 1e-12, "value path {value} vs {want}");
+    let (planned, _) =
+        discrete_subject_eta_grad(&model, &s, theta, &[0.0]).expect("the binary term records");
+    assert!((planned - want).abs() < 1e-12, "plan {planned} vs {want}");
+    let rows = binary_diagnostics(&model, &s, theta, &[0.0]);
+    assert_eq!(rows.len(), 1);
+    assert!((rows[0].pred - p).abs() < 1e-12, "PRED {} vs {p}", rows[0].pred);
+}

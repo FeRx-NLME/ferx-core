@@ -47,12 +47,14 @@ pub(super) fn rich_result() -> FitResult {
             param_type: EtaParamType::LogNormal,
             linked_theta: Some("CL".into()),
             individual_param_name: "CL".into(),
+            distribution: None,
         },
         EtaParamInfo {
             eta_name: "eta_V".into(),
             param_type: EtaParamType::Additive,
             linked_theta: Some("V".into()),
             individual_param_name: "V".into(),
+            distribution: None,
         },
     ];
     r.sigma = vec![0.12, 0.5];
@@ -209,6 +211,46 @@ fn assert_yaml_and_json_agree(r: &FitResult) -> usize {
         assert!(ok, "{key:?}: YAML `{text}` vs JSON {v}");
     }
     yaml.len()
+}
+
+/// Every parameter renderer's text for `r`, one titled block each: the fit YAML, the
+/// JSON `estimates`, `parameter_table`, `format_summary` and a two-run `format_comparison`.
+fn render_all(r: &FitResult) -> String {
+    // The release is pinned so the text survives a version bump; the fixture's
+    // environment is already fixed (`minimal_fit_result`).
+    let mut r = r.clone();
+    r.ferx_version = "0.0.0-golden".into();
+    let r = &r;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m-fit.yaml");
+    write_estimates_yaml(r, path.to_str().unwrap()).unwrap();
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    let json = serde_json::to_string_pretty(&r.to_json_value()["estimates"]).unwrap();
+    let comparison = format_comparison(&[("a".to_string(), r), ("b".to_string(), r)]);
+    [
+        ("write_estimates_yaml", yaml),
+        ("estimates json", json),
+        ("parameter_table", parameter_table(r)),
+        ("format_summary", format_summary(r)),
+        ("format_comparison", comparison),
+    ]
+    .iter()
+    .map(|(k, v)| format!("===== {k} =====\n{v}\n"))
+    .collect()
+}
+
+/// #3241 T1: the text every renderer gives `rich_result()`, pinned byte for byte. Captured
+/// on the code before the parameter-row model, so the golden's diff in each later commit
+/// is exactly the cells that commit changed. `FERX_BLESS=1` rewrites the golden.
+#[test]
+fn every_renderer_of_rich_result_matches_the_golden() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/io/output_estimates_golden.txt");
+    let got = render_all(&rich_result());
+    if std::env::var_os("FERX_BLESS").is_some() {
+        std::fs::write(path, &got).unwrap();
+    }
+    let want = std::fs::read_to_string(path).unwrap();
+    assert!(got == want, "renderer output moved; diff against {path}:\n{got}");
 }
 
 #[test]
@@ -381,4 +423,390 @@ fn yaml_flow_name_quotes_flow_indicators_that_block_context_allows() {
     }
     assert_eq!(yaml_flow_names(&["INT", "TEFF[TIME=0.5]"]), "[INT, \"TEFF[TIME=0.5]\"]");
     assert_eq!(yaml_flow_names::<&str>(&[]), "[]");
+}
+
+// ---- #3241: one parameter-row model ------------------------------------------------
+
+use crate::types::estimates_json::{param_rows, SeState};
+
+/// The fit YAML of `r` as text.
+fn yaml_text(r: &FitResult) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m-fit.yaml");
+    write_estimates_yaml(r, path.to_str().unwrap()).unwrap();
+    std::fs::read_to_string(&path).unwrap()
+}
+
+/// The top-level YAML fields of entry `entry` in `section`, `field → text`.
+fn yaml_entry(
+    r: &FitResult, section: &str, entry: &str,
+) -> std::collections::BTreeMap<String, String> {
+    yaml_estimate_fields(&yaml_text(r), false)
+        .into_iter()
+        .filter(|((s, e, _), _)| s == section && e == entry)
+        .map(|((_, _, k), v)| (k, v))
+        .collect()
+}
+
+/// The cells after the label of the `label` row of a `parameter_table`.
+fn table_row(table: &str, label: &str) -> Vec<String> {
+    let line = table
+        .lines()
+        .find(|l| {
+            l.strip_prefix(label).is_some_and(|rest| {
+                rest.starts_with(' ')
+                    && rest.split_whitespace().next().is_some_and(|c| c.parse::<f64>().is_ok())
+            })
+        })
+        .unwrap_or_else(|| panic!("no `{label}` row in:\n{table}"));
+    line[label.len()..].split_whitespace().map(String::from).collect()
+}
+
+/// The `format_summary` θ row of `name`, as its whitespace-separated cells.
+fn summary_theta_row(r: &FitResult, name: &str) -> Vec<String> {
+    let s = format_summary(r);
+    let line = s
+        .lines()
+        .find(|l| l.trim_start().starts_with(&format!("{name} ")))
+        .unwrap_or_else(|| panic!("no `{name}` row in:\n{s}"));
+    line.split_whitespace().map(String::from).collect()
+}
+
+/// The comparison table's cell for θ `name` in its first run.
+fn comparison_theta_cell(r: &FitResult, name: &str) -> String {
+    let t = format_comparison(&[("a".to_string(), r)]);
+    let line = t
+        .lines()
+        .find(|l| l.starts_with(&format!("| {name} |")))
+        .unwrap_or_else(|| panic!("no `{name}` row in:\n{t}"));
+    line.split('|').nth(2).unwrap().trim().to_string()
+}
+
+/// T2: every parameter row, in `parameter_table` order; `block_sigma`'s ρ is not one.
+#[test]
+fn param_rows_lists_every_parameter_once_in_table_order() {
+    let r = rich_result();
+    let got: Vec<(ParameterKind, usize, Option<usize>, Option<usize>)> = param_rows(&r)
+        .iter()
+        .map(|row| (row.kind, row.i, row.j, row.over.map(|p| p.class)))
+        .collect();
+    use ParameterKind::*;
+    let want = vec![
+        (Theta, 0, None, None),
+        (Theta, 1, None, None),
+        (Theta, 2, None, None),
+        (Theta, 3, None, None),
+        (Omega, 0, None, None),
+        (Omega, 1, None, None),
+        (Omega, 1, Some(0), None),
+        (Sigma, 0, None, None),
+        (Sigma, 1, None, None),
+        (Omega, 0, None, Some(2)),
+        (Sigma, 1, None, Some(2)),
+        (Kappa, 0, None, None),
+        (Kappa, 1, None, None),
+        (Kappa, 1, Some(0), None),
+    ];
+    assert_eq!(got, want);
+    // One SE state per row, in its precedence: FIX `V`, held `KA`, free `CL`.
+    let rows = param_rows(&r);
+    assert_eq!(rows[1].se, SeState::Fixed);
+    assert_eq!(rows[2].se, SeState::Held(HeldReason::ProfiledBound));
+    assert_eq!(rows[0].se, SeState::Free(0.15));
+}
+
+/// The 20-coefficient `PLAC[k]` level block `theta_blocks:` compacts, after `rich_result`'s θ.
+fn with_compacted_block(mut r: FitResult) -> FitResult {
+    for k in 1..=20 {
+        r.theta.push(0.1 * k as f64);
+        r.theta_names.push(format!("PLAC[{k}]"));
+        r.theta_fixed.push(false);
+        r.se_theta.as_mut().unwrap().push(0.01);
+    }
+    r
+}
+
+/// T3 (M3): a NaN or infinite SE is no SE. Every renderer prints its "none" spelling —
+/// never `NaN`/`inf` — and no %RSE.
+#[test]
+fn a_non_finite_se_renders_as_no_se_everywhere() {
+    let mut r = with_compacted_block(rich_result());
+    r.se_theta.as_mut().unwrap()[0] = f64::NAN; // CL
+    r.se_omega.as_mut().unwrap()[0] = f64::NAN; // eta_CL
+    r.se_sigma.as_mut().unwrap()[0] = f64::INFINITY; // prop
+    r.se_theta.as_mut().unwrap()[4] = f64::NAN; // PLAC[1]
+
+    let t = parameter_table(&r);
+    assert_eq!(table_row(&t, "CL"), ["1.500000", "---", "---", "THETA"]);
+    assert_eq!(table_row(&t, "eta_CL"), ["0.090000", "---", "---", "OMEGA", "var"]);
+    assert_eq!(table_row(&t, "prop"), ["0.120000", "---", "---", "SIGMA", "SD"]);
+
+    for (section, entry) in [("theta", "CL"), ("omega", "eta_CL"), ("sigma", "prop")] {
+        let e = yaml_entry(&r, section, entry);
+        assert_eq!(e["se"], "~", "{section}.{entry}: {e:?}");
+    }
+    assert_eq!(yaml_entry(&r, "theta", "CL")["rse_pct"], "~");
+    let yaml = yaml_text(&r);
+    assert!(yaml.contains("- { label: \"1\", estimate: 0.100000, se: ~, rse_pct: ~ }"), "{yaml}");
+    assert!(!yaml.contains("NaN") && !yaml.contains(" inf"), "{yaml}");
+
+    let est = r.to_json_value()["estimates"].clone();
+    assert_eq!(est["theta"]["CL"]["se"], serde_json::Value::Null);
+    assert_eq!(est["omega"]["eta_CL"]["se"], serde_json::Value::Null);
+    assert_eq!(est["sigma"]["prop"]["se"], serde_json::Value::Null);
+    assert_yaml_and_json_agree(&r);
+
+    assert_eq!(comparison_theta_cell(&r, "CL"), "1.5000");
+    assert_eq!(summary_theta_row(&r, "CL")[1..], ["1.500000", "N/A", "N/A"]);
+}
+
+/// T4 (M5): a free θ at zero with a finite SE has its SE but no %RSE: `~` in the YAML,
+/// `---` in the console and the table, no `(…%)` in the comparison.
+#[test]
+fn an_estimate_at_zero_has_its_se_and_no_rse() {
+    let mut r = rich_result();
+    r.theta[3] = 0.0; // TINY, SE 0.25
+    let e = yaml_entry(&r, "theta", "TINY");
+    assert_eq!((e["se"].as_str(), e["rse_pct"].as_str()), ("0.250000", "~"));
+    assert_eq!(summary_theta_row(&r, "TINY")[1..], ["0.000000", "0.250000", "---"]);
+    assert_eq!(table_row(&parameter_table(&r), "TINY"), ["0.000000", "0.250000", "---", "THETA"]);
+    assert_eq!(comparison_theta_cell(&r, "TINY"), "0.0000");
+    assert!(!format_summary(&r).contains("NaN"), "{}", format_summary(&r));
+
+    // A compacted level-block coefficient at zero, in the YAML's `theta_blocks:` list.
+    let mut r = with_compacted_block(rich_result());
+    r.theta[4] = 0.0; // PLAC[1], SE 0.01
+    let yaml = yaml_text(&r);
+    assert!(
+        yaml.contains("- { label: \"1\", estimate: 0.000000, se: 0.010000, rse_pct: ~ }"),
+        "{yaml}"
+    );
+}
+
+/// The off-diagonal pairs `r`'s YAML, JSON and `parameter_table` list, each as `A__B`.
+fn listed_offdiagonals(r: &FitResult) -> [Vec<String>; 3] {
+    let yaml: Vec<String> = yaml_estimate_fields(&yaml_text(r), false)
+        .into_keys()
+        .filter(|(s, e, _)| (s == "omega" || s == "omega_iov") && e.contains("__"))
+        .map(|(_, e, _)| e)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let est = r.to_json_value()["estimates"].clone();
+    let mut json: Vec<String> = ["omega", "omega_iov"]
+        .iter()
+        .filter_map(|s| est[s].as_object())
+        .flat_map(|o| o.keys().filter(|k| k.contains("__")).cloned().collect::<Vec<_>>())
+        .collect();
+    json.sort();
+    let mut table: Vec<String> = parameter_table(r)
+        .lines()
+        .filter(|l| l.contains(" × "))
+        .map(|l| {
+            let (a, rest) = l.split_once(" × ").unwrap();
+            format!("{a}__{}", rest.split_whitespace().next().unwrap())
+        })
+        .collect();
+    table.sort();
+    [yaml, json, table]
+}
+
+/// T5 (M1, M2): the fit YAML, the JSON and `parameter_table` list the same off-diagonals —
+/// the estimated ones — including a block covariance at 0 or below `1e-15`; a mixed
+/// layout's cross-block structural zero is in none of them.
+#[test]
+fn every_renderer_lists_the_same_estimated_offdiagonals() {
+    // T1's fixture has no off-diagonal the old `|cov| > 1e-15` rule would drop, so a
+    // mutation restoring it reddens this test and not the golden.
+    let rich = rich_result();
+    assert!(
+        rich.omega[(1, 0)].abs() > 1e-15 && rich.omega_iov.as_ref().unwrap()[(1, 0)].abs() > 1e-15
+    );
+
+    let pair = |o: &str, k: &str| vec![o.to_string(), k.to_string()];
+    let both = pair("KAPPA_V__KAPPA_CL", "eta_V__eta_CL");
+    // A block covariance estimated at 0 with a positive SE.
+    let mut zero_se = rich_result();
+    zero_se.omega[(1, 0)] = 0.0;
+    zero_se.omega[(0, 1)] = 0.0;
+    zero_se.omega_init = zero_se.omega.clone();
+    // …estimated at 0 from a non-zero initial value, SE 0.
+    let mut zero_init = rich_result();
+    zero_init.omega[(1, 0)] = 0.0;
+    zero_init.omega[(0, 1)] = 0.0;
+    zero_init.se_omega.as_mut().unwrap()[1] = 0.0;
+    // …Ω and κ covariances at 1e-16.
+    let mut tiny = rich_result();
+    tiny.omega[(1, 0)] = 1e-16;
+    tiny.omega[(0, 1)] = 1e-16;
+    let iov = tiny.omega_iov.as_mut().unwrap();
+    iov[(1, 0)] = 1e-16;
+    iov[(0, 1)] = 1e-16;
+    for (case, r) in [("zero, SE", zero_se), ("zero, init", zero_init), ("1e-16", tiny)] {
+        let [yaml, json, table] = listed_offdiagonals(&r);
+        assert_eq!(yaml, both, "{case}: YAML");
+        assert_eq!(json, both, "{case}: JSON");
+        assert_eq!(table, both, "{case}: table");
+    }
+
+    // Negative: `block_omega (eta_CL, eta_V)` + `omega eta_KA`; the cross-block (2,0) and
+    // (2,1) are 0 in estimate, initial value and SE.
+    let mut mixed = rich_result();
+    mixed.eta_names.push("eta_KA".into());
+    mixed.omega_fixed.push(false);
+    mixed.omega_init_as_sd.push(false);
+    mixed.omega = DMatrix::from_row_slice(3, 3, &[0.09, 0.03, 0.0, 0.03, 0.16, 0.0, 0.0, 0.0, 0.3]);
+    mixed.omega_init = mixed.omega.clone();
+    mixed.se_omega = Some(vec![0.01, 0.005, 0.0, 0.02, 0.0, 0.05]);
+    let [yaml, json, table] = listed_offdiagonals(&mixed);
+    assert_eq!(yaml, both, "mixed: YAML");
+    assert_eq!(json, both, "mixed: JSON");
+    assert_eq!(table, both, "mixed: table");
+}
+
+/// T6 (M4): a covariance inside a fixed block is fixed — `fixed: true`, `se: ~` — not an
+/// estimate with SE `0.000000`; with one end free it keeps its SE and no `fixed` key.
+#[test]
+fn a_fixed_blocks_covariance_is_fixed_in_the_yaml() {
+    let mut r = rich_result();
+    r.omega_fixed = vec![true, true];
+    r.se_omega = Some(vec![0.0, 0.0, 0.0]);
+    let e = yaml_entry(&r, "omega", "eta_V__eta_CL");
+    assert_eq!(e.get("fixed").map(String::as_str), Some("true"), "{e:?}");
+    assert_eq!(e["se"], "~", "{e:?}");
+    let est = r.to_json_value()["estimates"].clone();
+    assert_eq!(est["omega"]["eta_V__eta_CL"]["se"], serde_json::Value::Null);
+    assert_eq!(est["omega"]["eta_V__eta_CL"]["fixed"], true);
+    assert_yaml_and_json_agree(&r);
+
+    let mut one_end = rich_result();
+    one_end.omega_fixed = vec![true, false];
+    let e = yaml_entry(&one_end, "omega", "eta_V__eta_CL");
+    assert_eq!(e["se"], "0.005000", "{e:?}");
+    assert!(!e.contains_key("fixed"), "{e:?}");
+}
+
+/// T7 (M6): an override both FIX and held reads FIX, as a base parameter does: `---` and
+/// `[FIX]`, `fixed: true` and no `held:`.
+#[test]
+fn a_fixed_override_reads_fixed_even_when_held() {
+    let mut r = rich_result();
+    r.mixture_override_params[1].fixed = true; // add_MIX2, also in `held_at_bound`
+    assert_eq!(
+        table_row(&parameter_table(&r), "add_MIX2 [FIX]"),
+        ["0.700000", "---", "---", "SIGMA", "SD", "(class", "2)"]
+    );
+    let e = yaml_entry(&r, "mixture_overrides", "add_MIX2");
+    assert_eq!(e.get("fixed").map(String::as_str), Some("true"), "{e:?}");
+    assert!(!e.contains_key("held"), "{e:?}");
+    assert_eq!(e["se"], "~");
+}
+
+/// T7b: an override's hold is its class's only — its free base σ keeps its SE.
+#[test]
+fn a_held_override_leaves_its_base_parameter_free() {
+    let mut r = rich_result();
+    r.sigma_fixed = vec![false, false];
+    r.se_sigma = Some(vec![0.012, 0.03]);
+    assert_eq!(
+        table_row(&parameter_table(&r), "add"),
+        ["0.500000", "0.030000", "6.0", "SIGMA", "SD"]
+    );
+    let e = yaml_entry(&r, "sigma", "add");
+    assert_eq!(e["se"], "0.030000", "{e:?}");
+    assert!(!e.contains_key("held"), "{e:?}");
+    // …while the override itself is held.
+    assert_eq!(yaml_entry(&r, "mixture_overrides", "add_MIX2")["held"], "collapsed_at_guard");
+}
+
+/// T8 (M7): the comparison table shows a %RSE only where the θ has one: not for a FIX or
+/// held θ, whose SE slot is a placeholder `0`.
+#[test]
+fn the_comparison_shows_rse_only_for_an_estimated_theta() {
+    let r = rich_result();
+    assert_eq!(comparison_theta_cell(&r, "V"), "20.0000");
+    assert_eq!(comparison_theta_cell(&r, "KA"), "0.7500");
+    assert_eq!(comparison_theta_cell(&r, "CL"), "1.5000 (10.0%)");
+}
+
+/// #3241 T10: the natural-scale name of every packed coordinate of `rich_result()` —
+/// θ, the block Ω's lower triangle, σ, the block κ's, the two overrides, the ρ — in
+/// packed order, spelled as ferx-r's `cov_matrix` dimnames.
+#[test]
+fn natural_coordinate_names_spell_every_packed_coordinate() {
+    let r = rich_result();
+    let names = natural_coordinate_names(&r).expect("the layout is recorded");
+    let want = [
+        "CL",
+        "V",
+        "KA",
+        "TINY", // θ
+        "eta_CL",
+        "eta_V ~ eta_CL",
+        "eta_V", // block Ω, column-major lower triangle
+        "prop",
+        "add", // σ
+        "KAPPA_CL",
+        "KAPPA_V ~ KAPPA_CL",
+        "KAPPA_V", // block κ
+        "eta_CL (class 2)",
+        "add (class 2)", // overrides
+        "add ~ prop",    // block_sigma ρ
+    ];
+    assert_eq!(names, want);
+    // One name per row of the covariance matrix such a fit carries: 4 θ + 3 Ω + 2 σ +
+    // 3 κ + 2 overrides + 1 ρ, the count `packed_layout` reads a recorded layout to.
+    assert_eq!(names.len(), 15);
+    // The packed (Cholesky-scale) namer agrees on the count: no `param_N` padding at 15.
+    assert!(!packed_param_names(&r, 15).iter().any(|n| n.starts_with("param_")));
+
+    // Every fallback: no declared name anywhere.
+    let mut anon = rich_result();
+    for v in
+        [&mut anon.theta_names, &mut anon.eta_names, &mut anon.sigma_names, &mut anon.kappa_names]
+    {
+        v.iter_mut().for_each(|n| n.clear());
+    }
+    let names = natural_coordinate_names(&anon).unwrap();
+    let want = [
+        "THETA1",
+        "THETA2",
+        "THETA3",
+        "THETA4",
+        "OMEGA(1,1)",
+        "OMEGA(2,1)",
+        "OMEGA(2,2)",
+        "SIGMA(1)",
+        "SIGMA(2)",
+        "KAPPA1",
+        "KAPPA(2,1)",
+        "KAPPA2",
+        "OMEGA(1,1) (class 2)",
+        "SIGMA(2) (class 2)",
+        "SIGMA(2) ~ SIGMA(1)",
+    ];
+    assert_eq!(names, want);
+}
+
+/// T10b: a layout the result does not record is not guessed from a size: `None`, as
+/// `natural_scale_covariance` refuses to transform on a guess. A 1-dimensional Ω or κ has
+/// one layout, so it needs no record.
+#[test]
+fn natural_coordinate_names_refuse_an_unrecorded_layout() {
+    let mut r = rich_result();
+    r.omega_is_diagonal = None;
+    assert_eq!(natural_coordinate_names(&r), None);
+    let mut r = rich_result();
+    r.kappa_is_diagonal = None;
+    assert_eq!(natural_coordinate_names(&r), None);
+    // Override values without one descriptor each cannot be named.
+    let mut r = rich_result();
+    r.mixture_override_params.pop();
+    assert_eq!(natural_coordinate_names(&r), None);
+
+    let mut one = crate::types::test_helpers::minimal_fit_result();
+    one.omega = nalgebra::DMatrix::from_element(1, 1, 0.1);
+    one.eta_names.truncate(1);
+    one.omega_is_diagonal = None;
+    assert_eq!(natural_coordinate_names(&one).unwrap(), ["CL", "V", "KA", "eta_CL", "prop"]);
 }

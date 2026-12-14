@@ -194,6 +194,8 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
 /// stream by `simulate_rtte_stream` (analytic hazards only). Several preconditions are
 /// *user-fixable* and would otherwise corrupt the stream silently, so they are rejected
 /// here (a clean `Err` from every `simulate*` entry point):
+/// - an **ODE-accumulated hazard** is refused: it fits under `clock = forward` (#3152), but the
+///   stream draws analytic hazards only;
 /// - a **finite, positive horizon** is required — the recurrent stream is generated up
 ///   to that administrative window; there is no implicit one;
 /// - **left truncation** (`entry_time > 0`) *is* supported (#740): the stream is drawn on
@@ -267,6 +269,25 @@ pub(crate) fn validate_tte_simulatable(
         matches!(e, EndpointLikelihood::Tte { recurrence: TteRecurrence::Repeated { .. }, .. })
     });
     if has_rtte {
+        // #3152 fits a clock-forward RTTE cause with an ODE-accumulated hazard; the stream
+        // generator draws analytic hazards only.
+        if let Some(cmt) = model.endpoints.iter().find_map(|(c, e)| {
+            matches!(
+                e,
+                EndpointLikelihood::Tte {
+                    recurrence: TteRecurrence::Repeated { .. },
+                    hazard: crate::types::HazardSpec::OdeAccumulated { .. },
+                    ..
+                }
+            )
+            .then_some(*c)
+        }) {
+            return Err(tte_not_simulatable(format!(
+                "CMT={cmt}: simulating repeated events (`type = rtte`) with an ODE-accumulated \
+                 `hazard = ...` is not supported yet (#3224); fitting it is (#3152). Use an analytic \
+                 `family` hazard to simulate repeated events."
+            )));
+        }
         // A finite, positive administrative horizon bounds the recurrent stream.
         match horizon {
             Some(h) if h.is_finite() && h > 0.0 => {}
@@ -795,6 +816,10 @@ pub fn simulate_at_etas_diag(
              `match_method` unset, or call `simulate_with_options_diag` to match drawn η",
         ));
     }
+    // η from a fit integrate at that fit's ODE settings (#3565), as its IPRED did. The
+    // simulation loop is serial; its `[derived]` fan-out takes the armed settings to its
+    // workers (`pool::install_on_pool_sized`).
+    let _ode = super::ode_abstol::arm_fit_ode_settings(etas.fit_ode_settings(), model, population);
     simulate_with_options_tallied(model, population, params, n_sim, opts, true, None, Some(etas))
 }
 
@@ -833,7 +858,13 @@ pub(crate) fn simulate_with_options_tallied(
     let supplied = supplied
         .map(|etas| {
             let rule = opts.iov_occasion.as_ref();
-            super::adaptive_inputs::resolve_for_simulate(model, population, etas, rule)
+            super::adaptive_inputs::resolve_for_simulate(
+                model,
+                population,
+                etas,
+                rule,
+                &params.theta,
+            )
         })
         .transpose()?;
     let iov_warning = no_occasion_warning(
@@ -1208,10 +1239,7 @@ fn emit_subject_rows<R: rand::Rng>(
         let kappa_factor = crate::stats::nested_levels::KappaDraw::factor(model, omega_iov);
         let kappa_draw = kappa_draw
             .expect("simulate_inner_with_draw builds a KappaDraw per subject of a kappa model");
-        kappas = match given_kappas {
-            None => kappa_draw.draw(&kappa_factor, normal, rng),
-            Some(given) => kappa_draw.draw_given(given, &kappa_factor, normal, rng),
-        };
+        kappas = kappa_draw.draw_effects(model, params, &kappa_factor, normal, rng, given_kappas);
         pk::predict_iov(model, subject, &params.theta, &eta_slice[..model.n_eta], &kappas)
     } else {
         pk::compute_predictions_with_tv(model, subject, &params.theta, eta_slice)
@@ -1283,6 +1311,7 @@ fn emit_subject_rows<R: rand::Rng>(
                 ipred,
                 outcome: SimOutcome::Continuous { value },
                 mixnum: None, // stamped by the caller that holds the class (#2372)
+                row: subject.obs_row(j),
             });
         }
     }
@@ -1501,6 +1530,7 @@ pub(crate) fn emit_correlated_residual_rows<R: rand::Rng>(
             ipred,
             outcome: SimOutcome::Continuous { value },
             mixnum: None, // stamped by the caller that holds the class (#2372)
+            row: subject.obs_row(j),
         });
     }
 }
@@ -1855,6 +1885,16 @@ fn simulate_inner_with_draw<R: rand::Rng>(
                     fitted,
                     omega_inv,
                     method,
+                    |eta, rng| {
+                        // #1716: a density group draws its own latent.
+                        crate::stats::eta_density::redraw_latents(
+                            &model.eta_densities,
+                            &params.omega.matrix,
+                            &params.theta,
+                            eta,
+                            rng,
+                        )
+                    },
                 );
                 for (i, subject) in population.subjects.iter().enumerate() {
                     let mut eta_slice: Vec<f64> = etas[i].iter().copied().collect();
@@ -1900,15 +1940,17 @@ fn simulate_inner_with_draw<R: rand::Rng>(
                     let class = classes.enter(subject, draw, sim);
                     let first_row = results.len();
                     // The subject's supplied η (#3424), drawing no η normals; otherwise
-                    // sample eta from N(0, Omega). Append zero kappas for IOV models.
+                    // draw η from the model's prior. Append zero kappas for IOV models.
                     let given = supplied.map(|s| &s[i]);
                     let mut eta_slice: Vec<f64> = match given {
                         Some(g) => g.eta.clone(),
-                        None => {
-                            let z: Vec<f64> = (0..n_eta).map(|_| rng.sample(normal)).collect();
-                            let z_vec = DVector::from_column_slice(&z);
-                            (class.eta_factor * z_vec).iter().copied().collect()
-                        }
+                        None => crate::stats::eta_density::draw_eta_latents(
+                            model,
+                            class.params,
+                            class.eta_factor,
+                            normal,
+                            rng,
+                        ),
                     };
                     eta_slice.resize(n_eta + model.n_kappa, 0.0);
                     flip_flop.observe(model, subject, &params.theta, &eta_slice);
@@ -2145,6 +2187,9 @@ fn drawn_derived_columns(
                 mixest: None,
                 extra_columns: Vec::new(),
                 per_obs_tad: Vec::new(),
+                per_discrete_tad: Vec::new(),
+                #[cfg(feature = "survival")]
+                per_tte_tad: Vec::new(),
                 compartment_states,
                 discrete_rows: Vec::new(),
                 #[cfg(feature = "survival")]
@@ -2274,6 +2319,15 @@ fn simulate_with_uncertainty_impl(
     opts: &SimulateUncertaintyOptions, with_parameters: bool,
 ) -> Result<SimulationOutput, EngineError> {
     use rand::SeedableRng;
+
+    // The draws integrate at the fit's ODE settings (#2960, #3565). The draw loop is serial;
+    // its `[derived]` fan-out takes the armed settings to its workers
+    // (`pool::install_on_pool_sized`).
+    let _ode = super::ode_abstol::arm_fit_ode_settings(
+        Some(super::ode_abstol::fit_ode_record(fit_result)),
+        model,
+        population,
+    );
 
     // Start the SS-equilibration non-convergence sink clean, as `simulate_with_options_diag`
     // does, so this run's `warnings` carry only its own capped equilibrations (#867).

@@ -30,6 +30,7 @@ fn subject() -> Subject {
         pk_only_times: vec![5.0],
         pk_only_covariates: vec![cov(&[("WT", 73.0)])],
         reset_times: vec![30.0],
+        restart_times: vec![30.0],
         reset_covariates: vec![cov(&[("WT", 74.0)])],
         cens: vec![0, 1],
         occasions: vec![1, 2],
@@ -128,6 +129,7 @@ fn perturbations() -> Vec<(&'static str, Perturb, Row)> {
             Row::Covariates,
         ),
         ("reset_times", |s| s.reset_times[0] = 31.0, Row::Records),
+        ("restart_times", |s| s.restart_times[0] = 31.0, Row::Records),
         (
             "reset_covariates",
             |s| {
@@ -266,9 +268,9 @@ fn every_field_is_hashed_into_its_own_digest() {
     let fp = PopulationFingerprint::of(&base);
     assert_eq!(fp.first_difference(&base), None, "a population is its own");
     let rows = perturbations();
-    // 23 `Subject` fields + 12 `DoseEvent` rows (`implied` by presence and by field) + the
+    // 24 `Subject` fields + 12 `DoseEvent` rows (`implied` by presence and by field) + the
     // `ObsRecord` fields (+ `Event`'s).
-    assert_eq!(rows.len(), if cfg!(feature = "survival") { 50 } else { 44 });
+    assert_eq!(rows.len(), if cfg!(feature = "survival") { 51 } else { 45 });
     for (field, perturb, want) in rows {
         let mut s = subject();
         perturb(&mut s);

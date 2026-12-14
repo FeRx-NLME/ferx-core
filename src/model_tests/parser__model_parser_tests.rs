@@ -1345,6 +1345,90 @@ fn test_f_lagtime_warning_matrix() {
     );
 }
 
+/// #1455: an individual parameter read only by a named `[event_model LABEL]`,
+/// `[binary_model LABEL]` or `[count_model LABEL]` predictor is used, not "computed but never used": the census read
+/// unnamed blocks only, and its advice (remove it) would break the predictor. `DEAD` is the
+/// control that keeps the census live. Mutations, each run: drop the named blocks from the census
+/// -> `LAM` is reported dead under both; keep only `event_model` -> under `binary_model`.
+#[cfg(feature = "survival")]
+#[test]
+fn a_parameter_only_a_named_endpoint_reads_is_not_dead() {
+    let model = |endpoint: &str| {
+        format!(
+            "
+[parameters]
+  theta TVCL(1.0, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 1000.0)
+  theta TVLAM(0.1, 0.001, 10.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP ~ 0.1 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV
+  LAM = TVLAM
+  DEAD = 2 * TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(PROP)
+
+{endpoint}"
+        )
+    };
+    for endpoint in [
+        "[event_model drop]\n  cmt    = 2\n  family = exponential\n  scale  = LAM\n",
+        "[binary_model resp]\n  cmt   = 2\n  logit = LAM\n",
+        "[count_model n]\n  cmt   = 2\n  type  = poisson\n  log_lambda = LAM\n",
+    ] {
+        let ws = parse_full_model(&model(endpoint)).expect("parses").model.parse_warnings;
+        let dead: Vec<_> = ws.iter().filter(|w| w.contains("computed but never used")).collect();
+        assert_eq!(dead.len(), 1, "{endpoint}: {ws:?}");
+        assert!(
+            dead[0].contains("`DEAD`") && !dead[0].contains("`LAM`"),
+            "{endpoint}: {}",
+            dead[0]
+        );
+    }
+}
+
+/// #1455: a named `[covariate_nn]` stays out of the census. Its `outputs` reuse individual
+/// parameter names (as in `examples/warfarin_dcm.ferx`), so counting it would hide the dead `KA`.
+#[cfg(feature = "nn")]
+#[test]
+fn a_covariate_nn_output_name_does_not_hide_a_dead_parameter() {
+    let src = "
+[parameters]
+  theta TVV(10.0, 0.1, 1000.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP ~ 0.1 (sd)
+
+[covariate_nn TYPICAL_PK]
+  inputs  = [WT]
+  outputs = [CL, V, KA]
+  layers  = [4]
+  activation = tanh
+
+[individual_parameters]
+  CL = TYPICAL_PK.CL * exp(ETA_CL)
+  V = TYPICAL_PK.V
+  KA = 2 * TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(PROP)
+";
+    let ws = parse_full_model(src).expect("parses").model.parse_warnings;
+    assert!(
+        ws.iter().any(|w| w.contains("computed but never used") && w.contains("`KA`")),
+        "{ws:?}"
+    );
+}
+
 #[test]
 fn test_param_used_only_in_derived_not_flagged_dead() {
     // An individual parameter referenced only in [derived] — not mapped into
@@ -3649,6 +3733,37 @@ fn test_apply_fit_option_known_applies() {
     assert_eq!(apply_fit_option(&mut opts, "saem_px", "true"), Ok(true));
     assert!(opts.saem_px);
     assert!(apply_fit_option(&mut opts, "saem_px", "maybe").is_err());
+}
+
+/// #3219 T1b: `inner_kick` is `auto` by default and reads `auto` and every spelling of a bool
+/// `parse_bool` reads, in any case, so a file that wrote `inner_kick = on` before #3219 keeps
+/// its meaning. A bad token's error names the option, the value and all three values, not
+/// today's "expected true/false". Mutations: drop any alias or the `auto` arm (its row fails);
+/// map `false` to `Auto` (the `false` rows fail); the old message (the `auto` check fails).
+#[test]
+fn inner_kick_reads_auto_and_every_bool_spelling() {
+    use ferx_model::types::InnerKick::{Always, Auto, Never};
+    assert_eq!(FitOptions::default().inner_kick, Auto);
+    for (tokens, want) in [
+        (&["auto", "AUTO", "Auto"][..], Auto),
+        (&["true", "t", "yes", "1", "on", "TRUE", "On"][..], Always),
+        (&["false", "f", "no", "0", "off", "FALSE", "Off"][..], Never),
+    ] {
+        for &tok in tokens {
+            let mut opts = FitOptions {
+                inner_kick: if want == Auto { Never } else { Auto },
+                ..FitOptions::default()
+            };
+            assert_eq!(apply_fit_option(&mut opts, "inner_kick", tok), Ok(true), "{tok}");
+            assert_eq!(opts.inner_kick, want, "{tok}");
+        }
+    }
+    for bad in ["maybe", "2", ""] {
+        let err = apply_fit_option(&mut FitOptions::default(), "inner_kick", bad).unwrap_err();
+        for part in ["`inner_kick`", &format!("`{bad}`"), "auto", "true", "false"] {
+            assert!(err.contains(part), "{bad:?}: {err} lacks {part}");
+        }
+    }
 }
 
 /// `saem_step_exponent` accepts (0.5, 1] and rejects the rest by name (#3433).
@@ -11275,7 +11390,7 @@ fn test_ode_block_supports_if_statements() {
     let ode = parsed.model.ode_spec.as_ref().expect("ode_spec present");
     // States are [depot, central]; params are [CL, V] (declaration order in
     // [individual_parameters]). du must match n_states.
-    let mut params = vec![f64::NAN; crate::types::MAX_PK_PARAMS + 2];
+    let mut params = vec![f64::NAN; ferx_model::types::EXT_PARAMS_LEN];
     params[..2].copy_from_slice(&[2.0, 10.0]);
 
     // central > 0 → if-branch fires, du[central] = -CL/V * central
@@ -11619,10 +11734,148 @@ fn test_ode_rhs_macheps_resolves_to_epsilon() {
         Ok(s) => s,
         Err(e) => panic!("MACHEPS in an ODE RHS must parse, got: {e}"),
     };
-    let params = vec![0.0; crate::types::MAX_PK_PARAMS + 2];
+    let params = vec![0.0; ferx_model::types::EXT_PARAMS_LEN];
     let mut du = vec![0.0_f64];
     (spec.rhs)(&[0.0], &params, 0.0, &mut du);
     assert_eq!(du[0], f64::EPSILON, "d/dt(central) = MACHEPS must evaluate to machine epsilon");
+}
+
+#[test]
+fn a_binding_quadratics_root_in_odes_does_not_cancel() {
+    // #2846: as written, `B + sqrt(B*B + C)` at B ≈ −4e7 keeps only ~5 of its digits.
+    let ode_lines: Vec<String> = vec![
+        "d/dt(a) = (a - 4e7) + sqrt((a - 4e7) * (a - 4e7) + 1.2e5 * a)".into(),
+        "d/dt(b) = ((b - 4e7)^2 + 1.2e5 * b)^0.5 + (b - 4e7)".into(),
+        "d/dt(c) = c + sqrt(3 * c + c * c)".into(),
+        // The radicand's terms swapped (`C + B*B`), where `B < 0` cancels.
+        "d/dt(d) = (d - 4e7) + sqrt(1.2e5 * d + (d - 4e7) * (d - 4e7))".into(),
+    ];
+    let states = ["a", "b", "c", "d"].map(String::from).to_vec();
+    let spec = build_ode_spec(&ode_lines, &states, Some("a"), &[], &[], &[]).expect("parses");
+    let params = vec![0.0; ferx_model::types::EXT_PARAMS_LEN];
+    let mut du = vec![0.0; 4];
+    let mut worst = 0.0f64;
+    for x in [0.4_f64, 1e8] {
+        let (b, c) = (x - 4e7, 1.2e5 * x);
+        let s = (b * b + c).sqrt();
+        let exact = if b < 0.0 { c / (s - b) } else { b + s };
+        (spec.rhs)(&[x, x, 0.0, x], &params, 0.0, &mut du);
+        for (i, d) in [du[0], du[1], du[3]].into_iter().enumerate() {
+            let rel = ((d - exact) / exact).abs();
+            assert!(rel.is_finite(), "x = {x}, line {i}: {d} vs {exact}");
+            worst = worst.max(rel);
+        }
+        // At 0 the root's denominator is 0 too; the division guard keeps the value 0.
+        assert_eq!(du[2], 0.0);
+    }
+    // Measured 1.2e-16 (the root as written: 4.5e-6 at x = 0.4).
+    eprintln!("worst relative error {worst:.2e}");
+    assert!(worst < 1e-14, "worst relative error {worst:.2e}");
+    (spec.rhs)(&[0.4, 0.4, 1.0, 0.4], &params, 0.0, &mut du);
+    assert_eq!(du[2], 3.0);
+}
+
+/// `R(x) = x + sqrt(x*x + c)` without cancellation, for the #2846 spelling tests.
+fn stable_root(x: f64, c: f64) -> f64 {
+    let s = (x * x + c).sqrt();
+    if x < 0.0 {
+        c / (s - x)
+    } else {
+        x + s
+    }
+}
+
+/// Every spelling `[odes]` rewrites (#2846), at both signs of `B = z − 4e7`, so each one's
+/// cancelling side is probed: the halved and divided forms, `S − B`, `−B + S`, `B − S`,
+/// `−B − S`, the complex-concentration form `B − sqrt(B² − D)`, and `S` held in an
+/// intermediate (with `B` written inline, and through an intermediate of its own).
+#[test]
+fn every_rewritten_root_spelling_does_not_cancel() {
+    let (b, s) = ("(z - 4e7)", "sqrt((z - 4e7) * (z - 4e7) + 1.2e5 * z)");
+    let cases: Vec<(String, fn(f64, f64, f64) -> f64)> = vec![
+        (format!("0.5 * {b} + 0.5 * {s}"), |b, c, _| 0.5 * stable_root(b, c)),
+        // The factor on opposite sides of the two terms.
+        (format!("0.5 * {b} + {s} * 0.5"), |b, c, _| 0.5 * stable_root(b, c)),
+        (format!("{b} * 0.5 + 0.5 * {s}"), |b, c, _| 0.5 * stable_root(b, c)),
+        (format!("{b} / 2 + {s} / 2"), |b, c, _| stable_root(b, c) / 2.0),
+        (format!("{s} - {b}"), |b, c, _| stable_root(-b, c)),
+        (format!("-{b} + {s}"), |b, c, _| stable_root(-b, c)),
+        (format!("{b} - {s}"), |b, c, _| -stable_root(-b, c)),
+        (format!("-{b} - {s}"), |b, c, _| -stable_root(b, c)),
+        // `Bq = z + 4e7 > 0`, `D = 1.6e8·z`: `Bq − sqrt(Bq² − D)` cancels where `D ≪ Bq²`.
+        ("(z + 4e7) - sqrt((z + 4e7)^2 - 1.6e8 * z)".into(), |_, _, z| {
+            -stable_root(-(z + 4e7), -1.6e8 * z)
+        }),
+    ];
+    let mut lines: Vec<String> = Vec::new();
+    let mut states: Vec<String> = Vec::new();
+    for (i, (rhs, _)) in cases.iter().enumerate() {
+        let z = format!("z{i}");
+        lines.push(format!("d/dt({z}) = {}", rhs.replace('z', &z)));
+        states.push(z);
+    }
+    // A root held in an intermediate, `B` inline; then `B` through an intermediate too.
+    lines.push("S1 = sqrt((h - 4e7) * (h - 4e7) + 1.2e5 * h)".into());
+    lines.push("d/dt(h) = (h - 4e7) + S1".into());
+    lines.push("Bw = w - 4e7".into());
+    lines.push("Sw = sqrt(Bw * Bw + 1.2e5 * w)".into());
+    lines.push("d/dt(w) = Bw + Sw".into());
+    states.extend(["h".to_string(), "w".to_string()]);
+    let spec = build_ode_spec(&lines, &states, Some("h"), &[], &[], &[]).expect("parses");
+    let params = vec![0.0; ferx_model::types::EXT_PARAMS_LEN];
+    let mut du = vec![0.0; states.len()];
+    let mut worst = 0.0f64;
+    for z in [0.4_f64, 1e8] {
+        let (bv, c) = (z - 4e7, 1.2e5 * z);
+        (spec.rhs)(&vec![z; states.len()], &params, 0.0, &mut du);
+        let want: Vec<f64> = cases
+            .iter()
+            .map(|(_, f)| f(bv, c, z))
+            .chain([stable_root(bv, c), stable_root(bv, c)])
+            .collect();
+        for (i, (got, want)) in du.iter().zip(&want).enumerate() {
+            let rel = ((got - want) / want).abs();
+            assert!(rel.is_finite(), "z = {z}, {}: {got} vs {want}", states[i]);
+            worst = worst.max(rel);
+        }
+    }
+    eprintln!("worst relative error {worst:.2e}");
+    assert!(worst < 1e-14, "worst relative error {worst:.2e}");
+}
+
+/// A root held in an intermediate is rewritten only where every read of it sees the `B` it
+/// was computed from (#2846): here `B2` is reassigned after `S2`, so `B2 + S2` is not a
+/// root and must keep its value as written.
+#[test]
+fn a_held_root_is_not_rewritten_once_its_b_is_reassigned() {
+    let lines: Vec<String> = vec![
+        "B2 = v - 4e7".into(),
+        "S2 = sqrt(B2 * B2 + 1.2e5 * v)".into(),
+        "B2 = v".into(),
+        "d/dt(v) = B2 + S2".into(),
+    ];
+    let spec =
+        build_ode_spec(&lines, &["v".to_string()], Some("v"), &[], &[], &[]).expect("parses");
+    let params = vec![0.0; ferx_model::types::EXT_PARAMS_LEN];
+    let mut du = vec![0.0];
+    let v = 0.4_f64;
+    (spec.rhs)(&[v], &params, 0.0, &mut du);
+    let b = v - 4e7;
+    let as_written = v + (b * b + 1.2e5 * v).sqrt();
+    assert_eq!(du[0].to_bits(), as_written.to_bits(), "{} vs {as_written}", du[0]);
+}
+
+/// The intermediates the rewrite adds are not names a user wrote, so the undefined-name
+/// message, which lists the defined ones, leaves them out.
+#[test]
+fn the_rewrites_intermediates_stay_out_of_the_undefined_name_message() {
+    let lines: Vec<String> =
+        vec!["d/dt(z) = (z - 4e7) + sqrt((z - 4e7) * (z - 4e7) + 1.2e5 * z) + NOPE".into()];
+    let Err(msg) = build_ode_spec(&lines, &["z".to_string()], Some("z"), &[], &[], &[]) else {
+        panic!("an undefined name must fail")
+    };
+    assert!(msg.contains("NOPE") && msg.contains("defined: z"), "{msg}");
+    assert!(!msg.contains("@root"), "{msg}");
 }
 
 #[test]
@@ -31789,7 +32042,7 @@ fn hoist_stmt_reads(stmts: &[Statement], out: &mut Vec<usize>) {
 /// A flat PK-parameter vector (with the two trailing TAFD/TAD anchor slots) holding
 /// `vals[i]` at individual parameter `i`'s slot.
 fn hoist_params<T: crate::sens::num::PkNum>(prog: &OdeRhsProgram, vals: &[T]) -> Vec<T> {
-    let mut p = vec![T::from_f64(0.0); crate::types::MAX_PK_PARAMS + 2];
+    let mut p = vec![T::from_f64(0.0); ferx_model::types::EXT_PARAMS_LEN];
     for (i, &slot) in prog.indiv_to_params_slot().iter().enumerate() {
         p[slot] = vals[i];
     }
@@ -33209,7 +33462,7 @@ fn lean_rhs_dual2_vs_fd(compiled: bool) {
     let x0 = [4.0, 0.7, 0.0];
     let v = 40.0;
     let ext = |x: &[f64; 3]| -> Vec<f64> {
-        let mut p = vec![0.0; crate::types::MAX_PK_PARAMS + 2];
+        let mut p = vec![0.0; ferx_model::types::EXT_PARAMS_LEN];
         p[0] = x[0];
         p[1] = v;
         p[2] = x[1];
@@ -33357,7 +33610,7 @@ fn lean_rhs_binding_resizes_a_buffer_another_model_left_short() {
         sp.n_vars_total()
     );
 
-    let mut params = vec![0.0; crate::types::MAX_PK_PARAMS + 2];
+    let mut params = vec![0.0; ferx_model::types::EXT_PARAMS_LEN];
     params[..3].copy_from_slice(&[4.0, 40.0, 0.7]);
     let u = [100.0, 3.0];
 
@@ -33581,7 +33834,7 @@ fn lean_rhs_binding_is_bit_identical_to_the_full_binding_on_polluted_scratch() {
     // First dose at 0.25 and last at 0.4: TAFD and TAD are live and distinct.
     let (first, last) = (0.25, 0.4);
     let ext = |p: &[f64; 3]| -> Vec<f64> {
-        let mut v = vec![0.0; crate::types::MAX_PK_PARAMS + 2];
+        let mut v = vec![0.0; ferx_model::types::EXT_PARAMS_LEN];
         v[..3].copy_from_slice(p);
         v[crate::types::MAX_PK_PARAMS] = first;
         v[crate::types::MAX_PK_PARAMS + 1] = last;
@@ -37269,11 +37522,14 @@ fn zero_fix_placeholders_are_dropped_and_leave_the_model_written_without_them() 
 
 /// Everything that keeps a placeholder, one item at a time: an `iiv_on_ruv` that names it, a
 /// `[mixture]` per-class override, a zero block with one name read elsewhere (a block goes
-/// whole or not at all), and a model whose every η is a placeholder (SAEM / IMP / IMPMAP /
-/// Bayes refuse an η-free model, so none goes). Each is asserted both ways: the placeholder is
-/// still declared and the note is absent. Mutation: drop the `declared_once` condition and the
-/// mixture case drops its η; drop the `etas.len() >= …` guard and the all-zero model
-/// loses every η.
+/// whole or not at all), and a model whose every η is a placeholder under a method chain that is
+/// not all FOCE, FOCEI or Laplace (SAEM / IMP / IMPMAP / Bayes refuse an η-free model, `gn` is
+/// start-sensitive on one, and `gn_hybrid` / VI keep them as before, so none goes), or that
+/// declares a `kappa` or a `[mixture]`. Each is asserted both ways: the placeholder is still
+/// declared and the note is absent. Mutation: drop the `declared_once` condition and the mixture
+/// override case drops its η; drop the `may_drop_every_eta` condition and the all-zero model loses
+/// every η under SAEM too; drop its `[mixture]` condition and the all-zero `[mixture]` case loses
+/// its η.
 #[test]
 fn a_placeholder_that_anything_else_reads_keeps_its_declaration() {
     let z1 = "  omega ETA_Z1 ~ 0.0 FIX\n";
@@ -37325,12 +37581,35 @@ fn a_placeholder_that_anything_else_reads_keeps_its_declaration() {
             .replace("TVCL1 * exp(ETA_CL)", "TVCL1 * exp(ETA_CL + ETA_Z1)"),
         &["ETA_Z1"],
     );
-    // No η would remain.
+    // No η would remain, and the file's method chain is not all FOCE, FOCEI or Laplace (#3381), or
+    // the model declares a `kappa`.
     let all_zero = "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(12.0, 1.0, 500.0)\n  \
         omega ETA_Z1 ~ 0.0 FIX\n  omega ETA_Z2 ~ 0.0 FIX\n  sigma PROP ~ 0.1 (sd)\n\
         [individual_parameters]\n  CL = TVCL * exp(ETA_Z1)\n  V = TVV * exp(ETA_Z2)\n\
         [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ proportional(PROP)\n";
-    kept("no η would remain", all_zero.to_string(), &["ETA_Z1", "ETA_Z2"]);
+    for method in ["saem", "imp", "impmap", "bayes", "gn", "gn_hybrid", "vi", "[focei, saem]"] {
+        let src = format!("{all_zero}[fit_options]\n  method = {method}\n");
+        kept(&format!("no η would remain under {method}"), src, &["ETA_Z1", "ETA_Z2"]);
+    }
+    let with_kappa = all_zero
+        .replace("  sigma PROP", "  kappa KAPPA_CL ~ 0.05\n  sigma PROP")
+        .replace("CL = TVCL * exp(ETA_Z1)", "CL = TVCL * exp(ETA_Z1 + KAPPA_CL)");
+    kept("no η would remain beside a kappa", with_kappa, &["ETA_Z1", "ETA_Z2"]);
+    // A `[mixture]` whose only η is a placeholder no class override reads.
+    let mixture_all_zero = MIXTURE_2CLASS
+        .replace("  omega ETA_CL ~ 0.1\n", "  omega ETA_CL ~ 0.0 FIX\n")
+        .replace("  omega(2) ETA_CL ~ 0.4\n", "");
+    kept("no η would remain in a [mixture]", mixture_all_zero, &["ETA_CL"]);
+    // Every η goes under the default method and under any chain that needs none (#3381).
+    for fit in ["", "[fit_options]\n  method = foce\n", "[fit_options]\n  method = laplace\n"] {
+        let m = parse_model_string(&format!("{all_zero}{fit}")).expect("parse");
+        assert_eq!(m.n_eta, 0, "{fit:?}: {:?}", m.eta_names);
+        let note = dropped_note(&m).expect("the note names them");
+        assert!(
+            note.contains("ETA_Z1, ETA_Z2") && note.contains("no random effect left"),
+            "{note}"
+        );
+    }
 }
 
 /// A zero `FIX` block goes whole.
@@ -37433,6 +37712,100 @@ fn a_multi_line_zero_fix_block_kappa_goes_whole() {
         .expect("no stray `0, 0` line is left behind");
     assert_eq!(with_omega.eta_names, ["ETA_CL", "ETA_V"]);
     assert_eq!(with_omega.kappa_names, ["KAPPA_CL"]);
+}
+
+/// `zero_fix_drops` (#3583) names what the parse takes out, through the `ferx_core` re-export
+/// ferx-r calls: an all-placeholder model under `focei` loses every η and under `gn_hybrid` none,
+/// a model's only κ stays while a second κ lets a placeholder go, a `[mixture]` keeps its only η
+/// but not a second, unread placeholder, and the answer agrees with the parse's note in each
+/// case: the parse removes these names and no others. Mutation: route `zero_fix_drops` past
+/// `may_drop_every_eta` (select on η count alone) and the `gn_hybrid` and `[mixture], only η`
+/// rows redden; past the κ guard, the lone-κ row.
+#[test]
+fn zero_fix_drops_names_what_the_parse_takes_out() {
+    use crate::parser::model_parser::{zero_fix_drops, ZeroFixDrops};
+    let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let all_zero = "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(12.0, 1.0, 500.0)\n  \
+        omega ETA_Z1 ~ 0.0 FIX\n  omega ETA_Z2 ~ 0.0 FIX\n  sigma PROP ~ 0.1 (sd)\n\
+        [individual_parameters]\n  CL = TVCL * exp(ETA_Z1)\n  V = TVV * exp(ETA_Z2)\n\
+        [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ proportional(PROP)\n";
+    let mixture_sum = MIXTURE_2CLASS
+        .replace("  omega ETA_CL ~ 0.1\n", "  omega ETA_CL ~ 0.1\n  omega ETA_Z1 ~ 0.0 FIX\n")
+        .replace("TVCL1 * exp(ETA_CL)", "TVCL1 * exp(ETA_CL + ETA_Z1)");
+    let mixture_all_zero = MIXTURE_2CLASS
+        .replace("  omega ETA_CL ~ 0.1\n", "  omega ETA_CL ~ 0.0 FIX\n")
+        .replace("  omega(2) ETA_CL ~ 0.4\n", "");
+    let kappa_src = |decl: &str, cl: &str| zero_eta_src(decl, cl, "TVV * exp(ETA_V)", "");
+    // Each row: the source, what `zero_fix_drops` names, and the η and κ count the parse keeps
+    // (so the parse removed nothing beyond the names).
+    let cases: Vec<(&str, String, ZeroFixDrops, usize, usize)> = vec![
+        (
+            "all placeholders, focei",
+            format!("{all_zero}[fit_options]\n  method = focei\n"),
+            ZeroFixDrops { etas: names(&["ETA_Z1", "ETA_Z2"]), kappas: vec![] },
+            0,
+            0,
+        ),
+        (
+            "all placeholders, gn_hybrid",
+            format!("{all_zero}[fit_options]\n  method = gn_hybrid\n"),
+            ZeroFixDrops::default(),
+            2,
+            0,
+        ),
+        (
+            "lone kappa",
+            kappa_src("  kappa KAPPA_Z ~ 0.0 FIX\n", "TVCL * exp(ETA_CL + KAPPA_Z)"),
+            ZeroFixDrops::default(),
+            2,
+            1,
+        ),
+        (
+            "kappa beside a kept kappa",
+            kappa_src(
+                "  kappa KAPPA_CL ~ 0.01\n  kappa KAPPA_Z ~ 0.0 FIX\n",
+                "TVCL * exp(ETA_CL + KAPPA_CL + KAPPA_Z)",
+            ),
+            ZeroFixDrops { etas: vec![], kappas: names(&["KAPPA_Z"]) },
+            2,
+            1,
+        ),
+        ("[mixture], only η", mixture_all_zero, ZeroFixDrops::default(), 1, 0),
+        (
+            "[mixture], second η",
+            mixture_sum,
+            ZeroFixDrops { etas: names(&["ETA_Z1"]), kappas: vec![] },
+            1,
+            0,
+        ),
+    ];
+    for (name, src, want, n_eta, n_kappa) in &cases {
+        let got = zero_fix_drops(src).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(&got, want, "{name}");
+        // The parse takes out exactly these: its note names them, and they are not in the model.
+        let m = parse_model_string(src).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let kept = (m.eta_names.len(), m.kappa_names.len());
+        assert_eq!(kept, (*n_eta, *n_kappa), "{name}: {:?} {:?}", m.eta_names, m.kappa_names);
+        for n in want.etas.iter().chain(&want.kappas) {
+            assert!(!m.eta_names.contains(n) && !m.kappa_names.contains(n), "{name}: {n}");
+            assert!(dropped_note(&m).is_some_and(|t| t.contains(n.as_str())), "{name}: {n}");
+        }
+        if want == &ZeroFixDrops::default() {
+            assert!(dropped_note(&m).is_none(), "{name}: {:?}", dropped_note(&m));
+        }
+    }
+    // A file that fails after the zero-FIX pass still gets its answer: that is the file ferx-r's
+    // fallback reader sees. Only an `extract_blocks` failure is an error.
+    let broken = all_zero.replace("pk one_cpt_iv(cl=CL, v=V)", "pk no_such_model(cl=CL, v=V)");
+    assert!(parse_model_string(&broken).is_err(), "the fixture must fail to parse");
+    assert_eq!(zero_fix_drops(&broken).unwrap().etas, names(&["ETA_Z1", "ETA_Z2"]));
+    let unknown = zero_fix_drops(&format!("{all_zero}[no_such_block]\n  x = 1\n"));
+    assert!(unknown.is_err_and(|e| e.contains("Unknown block `[no_such_block]`")));
+    // `parse_fit_options` is exported beside it, for the method chain the same rule reads.
+    let fit =
+        crate::parser::model_parser::parse_fit_options(&["method = [focei, saem]".to_string()])
+            .unwrap();
+    assert_eq!(fit.method_chain(), [EstimationMethod::FoceI, EstimationMethod::Saem]);
 }
 
 /// An endpoint block's metadata is not an η whatever it spells: a placeholder named

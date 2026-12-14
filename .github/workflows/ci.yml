@@ -587,7 +587,7 @@ jobs:
         # The planner IS the step's command, so its exit status is the step's. Inlined
         # as `cargo … $(planner)` a planner error was swallowed and cargo ran with no
         # target arguments, i.e. its default targets — green, wrong suite (#2168).
-        run: python3 tools/ci-test-shard.py run core ${{ matrix.shard }} ${{ strategy.job-total }} --lib-parts 2 --output lcov.info -- --workspace --no-default-features --features ferx-core/ci,ferx-cli/search --profile ci-cov
+        run: python3 tools/ci-test-shard.py run core ${{ matrix.shard }} ${{ strategy.job-total }} --lib-parts 3 --output lcov.info -- --workspace --no-default-features --features ferx-core/ci,ferx-cli/search --profile ci-cov
 
       - uses: actions/upload-artifact@v7
         with:

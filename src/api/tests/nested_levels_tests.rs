@@ -674,6 +674,7 @@ fn fit_refuses_a_nested_model_under_saem_with_its_code() {
 /// warning: the engine a fixture runs on is read off the fit, not assumed from the model
 /// class. A subject that dropped to FD would name itself in `iov_fd_fallback_warning`.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn every_nested_parity_fixture_fits_on_the_analytic_walks() {
     use crate::build_info::GradientMethodKind;
     use crate::stats::nested_levels::test_helpers as fx;

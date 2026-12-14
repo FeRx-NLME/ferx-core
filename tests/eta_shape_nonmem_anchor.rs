@@ -35,8 +35,9 @@
 //! `nonmem:7.6.0-arm64` reproduces each objective to 3e-8. Fast (an
 //! evaluation, no fit), so it runs on every PR.
 
-use std::collections::HashMap;
 use std::path::Path;
+
+mod common;
 
 use ferx_core::parser::model_parser::parse_full_model;
 use ferx_core::types::{FitOptions, FitResult, Population};
@@ -106,30 +107,12 @@ fn evaluate(src: &str) -> (FitResult, Population) {
     (result, pop)
 }
 
-/// Rows of a committed NONMEM output, as `header → column` maps.
-fn nonmem_rows(file: &str, skip: usize) -> Vec<HashMap<String, f64>> {
-    let text = std::fs::read_to_string(Path::new("nonmem_anchor/results").join(file))
-        .unwrap_or_else(|e| panic!("{file} must be readable: {e}"));
-    let mut lines = text.lines().skip(skip);
-    let header: Vec<String> =
-        lines.next().expect("a header line").split_whitespace().map(str::to_string).collect();
-    lines
-        .map(|l| {
-            header
-                .iter()
-                .cloned()
-                .zip(l.split_whitespace().map(|v| v.parse().expect("a number")))
-                .collect()
-        })
-        .collect()
-}
-
 /// Worst `|ferx − NONMEM|` over every subject's posthoc η (against `.phi`) and
 /// every observation's `IPRED` (relative, against the `$TABLE`). Every value is
 /// asserted finite before it is folded: `f64::max` drops a `NaN`.
 fn worst_errors(result: &FitResult, pop: &Population, stem: &str) -> (f64, f64) {
-    let phi = nonmem_rows(&format!("{stem}.phi"), 1);
-    let tab = nonmem_rows(&format!("{stem}.tab"), 1);
+    let phi = common::nonmem_rows(&format!("{stem}.phi"));
+    let tab = common::nonmem_rows(&format!("{stem}.tab"));
     let (mut worst_eta, mut worst_ipred) = (0.0f64, 0.0f64);
     let mut n_obs = 0;
     for (s, subj) in result.subjects.iter().zip(&pop.subjects) {

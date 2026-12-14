@@ -184,6 +184,21 @@ fn check_plan(suite: &str, unit: &[&str], expected: &[String], n: usize, p: usiz
             x.shard
         );
         assert!(x.skips.is_empty(), "{tag}: a filtered lib part also skips");
+        // libtest filters are SUBSTRINGS. A filter that is the bare `tests::` (from a
+        // crate-root `tests::x` in the weights) is a substring of every inline test
+        // module path, `a::tests::x` and `a_tests::x`, so it pulled nearly the whole
+        // unit bundle into one part: core 1/6 ran 6821 tests in 40+ min while the
+        // other part ran 199.
+        for f in &x.filters {
+            for probe in ["estimation::profile::tests::x", "api::nested_levels_tests::x"] {
+                assert!(
+                    !(probe.contains(f.as_str()) && !probe.starts_with(f.as_str())),
+                    "{tag}: the filter `{f}` on shard {} matches `{probe}` in the middle of \
+                     its path, so it selects modules it does not name",
+                    x.shard
+                );
+            }
+        }
     }
     let union: BTreeSet<_> = named.iter().flat_map(|x| x.filters.iter().cloned()).collect();
     let skipped: BTreeSet<_> = rest.skips.iter().cloned().collect();

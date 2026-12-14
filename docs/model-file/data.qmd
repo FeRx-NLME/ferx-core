@@ -77,8 +77,10 @@ column into the `DV` role:
   WT  = weight     # rename an arbitrary covariate
 ```
 
-- The **actual header** is matched case-insensitively (`TIME = tafd` finds a
-  `TAFD` column).
+- The **actual header** reads the header spelt exactly as written; otherwise
+  the single header it is the all-upper- or all-lower-case spelling of
+  (`TIME = tafd` finds a `TAFD` column). A mixed-case name matches only its own
+  spelling: `WT = Bw` reads a `Bw` header and no other (not a lone `BW`).
 - A target naming a canonical role is upper-cased to the standard spelling
   (`time = TAFD` → `TIME`); any other target keeps its exact case, since
   covariate lookups are case-sensitive.
@@ -90,6 +92,9 @@ Validation is strict, so a typo fails loudly rather than silently reading the
 wrong column:
 
 - a mapped header that is **absent** from the dataset is an error;
+- a mapped header that matches **two or more headers** by case alone, none
+  spelt as written (`WT = BW` over `Bw` and `bW`), is an error
+  (`E_DATA_AMBIGUOUS_COLUMN`): write the source as one of them is spelt;
 - renaming to the **same target twice**, or mapping **two targets to the same
   header**, is an error;
 - a rename whose target collides with a **surviving** (non-renamed) column is an

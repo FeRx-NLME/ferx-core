@@ -56,6 +56,7 @@ mod adaptive_inputs;
 mod adaptive_summary;
 mod fit;
 mod lower_optimum_probe;
+pub(crate) mod ode_abstol;
 mod output_columns;
 pub(crate) mod postfit;
 mod predict;
@@ -92,6 +93,7 @@ pub use adaptive_summary::{
     AdaptiveSummaryRow, AdaptiveSummaryStatistic,
 };
 pub use fit::{fit, fit_from_files};
+pub use ode_abstol::pin_ode_abstol;
 // The fit-scoped pools live at the crate root (#3041); `api` keeps their public paths.
 pub(crate) use crate::pool::install_on_fit_pool;
 pub use crate::pool::{
@@ -208,8 +210,8 @@ pub(crate) use fit::{
 pub(crate) use fit::{fitted_population, stage_optimizer_request};
 #[cfg(test)]
 pub(crate) use postfit::{
-    diagnostic_details, high_correlation_pairs, packed_guard_side, should_run_sir_fallback,
-    solver_reporting_options, theta_boundary_side, DiagStats,
+    diagnostic_details, fit_reporting_options, high_correlation_pairs, packed_guard_side,
+    should_run_sir_fallback, solver_reporting_options, theta_boundary_side, DiagStats,
 };
 #[cfg(all(test, feature = "survival"))]
 pub(crate) use predict::grid_median_from_cumhaz;

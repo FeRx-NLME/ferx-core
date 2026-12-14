@@ -492,6 +492,7 @@ fn replicate_events_reads_only_the_endpoints_event_rows() {
         ipred: f64::NAN,
         outcome: SimOutcome::Event { time, observed },
         mixnum: None,
+        row: None,
     };
     let streams = [
         Stream { id: "a".into(), events: vec![], end: 9.0, ends_on_event: false, stratum: 0 },

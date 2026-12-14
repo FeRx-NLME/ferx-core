@@ -189,6 +189,15 @@ fn each_match_method_reaches_the_assignment() {
                 &fitted,
                 &m.default_params.omega.inv,
                 mm,
+                |eta, rng| {
+                    crate::stats::eta_density::redraw_latents(
+                        &m.eta_densities,
+                        &m.default_params.omega.matrix,
+                        &m.default_params.theta,
+                        eta,
+                        rng,
+                    )
+                },
             );
             assert_eq!(got, &want, "{mm:?} replicate {k}");
         }

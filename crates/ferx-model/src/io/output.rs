@@ -3,9 +3,9 @@ use crate::types::*;
 
 pub use crate::types::estimates_json::{compact_theta_blocks, THETA_BLOCK_COMPACT_MIN};
 pub use crate::types::estimates_json::{
-    cv_pct, kappa_weight_facts, override_rows, param_corr_fallback, rse_pct, sd_from_var, se_held,
-    yaml_quote, OverrideSe,
+    cv_pct, kappa_weight_facts, param_corr_fallback, rse_pct, sd_from_var, se_held, yaml_quote,
 };
+use crate::types::estimates_json::{override_rows, param_rows, theta_row, ParamRow, SeState};
 
 pub use crate::types::estimates_json::se_cell;
 
@@ -13,30 +13,31 @@ fn fixed_label(name: &str) -> String {
     format!("{} [FIX]", name)
 }
 
-/// Whether θ `i` is held ([`se_held`]).
-fn theta_held_at_bound(result: &FitResult, i: usize) -> bool {
-    se_held(result, ParameterKind::Theta, i).is_some()
+/// `"  (median of CL)"` for a θ that is a parameter's typical value (#2669), else `""`.
+fn theta_role_suffix(result: &FitResult, name: &str) -> String {
+    result
+        .typical_values
+        .iter()
+        .find(|v| v.theta == name)
+        .map_or(String::new(), |v| format!("  ({} of {})", v.statistic.label(), v.parameter))
 }
 
 /// θ `i`'s label, SE and %RSE cells in the console θ tables (`print_results` and
-/// `format_summary` both): `---` for a FIX θ, `N/A` for a profiled level held on its bound
-/// (#2112) and for a missing SE. One function, so the two tables cannot drift.
+/// `format_summary` both), from its row (#3241): `---` for a FIX θ, `N/A` for a held θ
+/// (#2112) and for a missing or non-finite SE (#2225), `---` for the %RSE of an estimate
+/// at zero, where it is undefined. One function, so the two tables cannot drift.
 fn theta_row_cells(result: &FitResult, i: usize, name: &str) -> (String, String, String) {
-    if result.theta_fixed.get(i).copied().unwrap_or(false) {
-        return (fixed_label(name), "---".to_string(), "---".to_string());
-    }
-    let se = result.se_theta.as_ref().map(|se| se[i]);
-    let (se_str, rse_str) =
-        theta_se_cells(result.theta[i], se.filter(|_| !theta_held_at_bound(result, i)));
-    (name.to_string(), se_str, rse_str)
-}
-
-/// The `(SE, %RSE)` cells of a THETA table row: both `N/A` when the SE is
-/// missing or not finite (#2225).
-fn theta_se_cells(est: f64, se: Option<f64>) -> (String, String) {
-    match se.filter(|s| s.is_finite()) {
-        Some(s) => (format!("{:.6}", s), format!("{:.1}", rse_pct(est, s))),
-        None => ("N/A".to_string(), "N/A".to_string()),
+    let row = theta_row(result, i);
+    match row.se {
+        SeState::Fixed => (fixed_label(name), "---".to_string(), "---".to_string()),
+        SeState::Free(s) => (
+            name.to_string(),
+            format!("{:.6}", s),
+            row.rse().map_or("---".to_string(), |r| format!("{:.1}", r)),
+        ),
+        SeState::Held(_) | SeState::Absent => {
+            (name.to_string(), "N/A".to_string(), "N/A".to_string())
+        }
     }
 }
 
@@ -163,6 +164,190 @@ fn typical_cv_yaml_line(t: Option<EtaParamType>, var_at: f64) -> Option<String> 
         .map(|(k, v)| format!("    {k}: {}", v.yaml(false)))
 }
 
+/// What a non-Gaussian ETA follows (#1716), from `FitResult::eta_param_info`: the
+/// `distribution` of the first entry for the ETA called `name` that has one, `None` for a
+/// Gaussian ETA.
+pub fn eta_distribution<'a>(
+    result: &'a FitResult, name: &str,
+) -> Option<&'a crate::types::EtaDistribution> {
+    result
+        .eta_param_info
+        .iter()
+        .filter(|i| i.eta_name == name)
+        .find_map(|i| i.distribution.as_ref())
+}
+
+/// [`eta_distribution`] with a θ-valued truncation bound at the fit's estimate (#2669),
+/// owned: what every reported effect, percentile and note reads.
+pub(crate) fn resolved_eta_distribution(
+    result: &FitResult, name: &str,
+) -> Option<crate::types::EtaDistribution> {
+    eta_distribution(result, name).map(|d| resolve_at_fit(result, d))
+}
+
+/// `d` resolved at the fit's θ ([`crate::stats::eta_density::resolve_distribution`]).
+fn resolve_at_fit(
+    result: &FitResult, d: &crate::types::EtaDistribution,
+) -> crate::types::EtaDistribution {
+    crate::stats::eta_density::resolve_distribution(d, |n| {
+        let k = result.theta_names.iter().position(|t| t == n)?;
+        result.theta.get(k).copied()
+    })
+}
+
+/// What IOV kappa `k` follows (#1716): `FitResult::kappa_distributions`, `None` for a
+/// Gaussian κ (or a result from before the field).
+pub fn kappa_distribution(result: &FitResult, k: usize) -> Option<&crate::types::EtaDistribution> {
+    result.kappa_distributions.get(k).and_then(Option::as_ref)
+}
+
+/// The fitted values of a distribution's shape θs, read from `theta` by name; `None`
+/// when a name is not in the fit.
+pub(crate) fn distribution_shapes(
+    result: &FitResult, d: &crate::types::EtaDistribution,
+) -> Option<Vec<f64>> {
+    d.shape_thetas
+        .iter()
+        .map(|n| {
+            let k = result.theta_names.iter().position(|t| t == n)?;
+            result.theta.get(k).copied()
+        })
+        .collect()
+}
+
+/// The 5th, 50th and 95th percentiles of BSV ETA `i`'s random effect at the fit's
+/// estimates (#1716), or `None` for a Gaussian ETA (whose CV%/SD the labels give) or a
+/// distribution whose parameters admit none. A density's percentiles are of the effect
+/// the model reads (`m(z)`: a Gamma clearance's multiplier, not its latent); a
+/// transform's are of `h(η)`. The shapes are read from `theta` by name.
+pub fn eta_effect_quantiles(result: &FitResult, i: usize) -> Option<[f64; 3]> {
+    eta_effect_quantiles_at(result, i, &result.theta, result.omega[(i, i)])
+}
+
+/// [`eta_effect_quantiles`] at `theta` and ETA `i`'s variance `omega_ii` instead of the
+/// fit's estimates (a parameter draw), with the fit's names and distributions.
+pub fn eta_effect_quantiles_at(
+    result: &FitResult, i: usize, theta: &[f64], omega_ii: f64,
+) -> Option<[f64; 3]> {
+    let by_name = |n: &str| {
+        let k = result.theta_names.iter().position(|t| t == n)?;
+        theta.get(k).copied()
+    };
+    let d = crate::stats::eta_density::resolve_distribution(
+        eta_distribution(result, eta_name(result, i))?,
+        by_name,
+    );
+    let shapes: Option<Vec<f64>> = d.shape_thetas.iter().map(|n| by_name(n)).collect();
+    crate::stats::eta_density::effect_quantiles(&d, omega_ii, &shapes?)
+}
+
+/// The EBEs as reported (#1721 review, #2669): `m(ẑ)`, the effect the model reads, for a
+/// `density` ETA, and the EBE itself for a Gaussian or transform one. `SubjectResult::eta`
+/// holds the latent `ẑ`, the coordinates the estimators work in (the `.fitrx` file keeps
+/// it, so a reload continues exactly); every output, and `ferx_core::api::SuppliedEtas`,
+/// is on this scale. A θ-valued truncation bound is read at the fit's estimate. One row
+/// per subject, one column per BSV ETA.
+pub fn eta_effects(result: &FitResult) -> Vec<Vec<f64>> {
+    let dists: Vec<Option<crate::types::EtaDistribution>> = (0..result.omega.nrows())
+        .map(|i| resolved_eta_distribution(result, eta_name(result, i)))
+        .collect();
+    result
+        .subjects
+        .iter()
+        .map(|s| {
+            s.eta
+                .iter()
+                .enumerate()
+                .map(|(i, &z)| match dists.get(i).and_then(Option::as_ref) {
+                    Some(d) => crate::stats::eta_density::effect_of_latent(d, z),
+                    None => z,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The note for one non-Gaussian random effect of variance or scale `omega`: its
+/// distribution, its exact mean with the CV% (a nonzero mean) or SD (a zero mean) where
+/// both moments exist in closed form, and the 5/50/95% percentiles of its effect.
+fn distribution_note_for(
+    result: &FitResult, d: &crate::types::EtaDistribution, omega: f64,
+) -> String {
+    let mut note = format!("{} {}", d.form, d.kind);
+    if !d.shape_thetas.is_empty() {
+        note.push_str(&format!("({})", d.shape_thetas.join(", ")));
+    }
+    // Where ω is not the effect's variance, say what it is (#2669 review): a user switching
+    // `logistic` → `t` keeps the number, and it changes meaning.
+    match d.kind.as_str() {
+        "t" | "cauchy" if d.form == "density" => note.push_str(", ω = scale²"),
+        "levy" if d.form == "density" => note.push_str(", ω = scale"),
+        _ => {}
+    }
+    if let Some((lo, hi)) = d.truncation {
+        let side = |b: Option<f64>, inf: &str| b.map_or(inf.to_string(), |v| format!("{v}"));
+        note.push_str(&format!(" truncated to [{}, {}]", side(lo, "-inf"), side(hi, "inf")));
+    }
+    let shapes = distribution_shapes(result, d);
+    // The mean pins the scale: `density lognormal_mean` has mean 1, where `TV·exp(η)` (and
+    // `density lognormal`) has median 1 (#1721 review, finding 5).
+    if let Some((m, v)) =
+        shapes.as_deref().and_then(|s| crate::stats::eta_density::effect_moments_of(d, omega, s))
+    {
+        if m.abs() > 1e-12 {
+            note.push_str(&format!(
+                " (mean {}, CV% = {})",
+                fmt_mean(m),
+                console_cv_pct(100.0 * v.sqrt() / m.abs())
+            ));
+        } else {
+            note.push_str(&format!(" (mean 0, SD = {:.4})", v.sqrt()));
+        }
+    }
+    if let Some([a, b, c]) =
+        shapes.as_deref().and_then(|s| crate::stats::eta_density::effect_quantiles(d, omega, s))
+    {
+        // A bisected median of a symmetric kind lands a hair below 0: print `0.0000`.
+        let z = |v: f64| if v.abs() < 5e-5 { 0.0 } else { v };
+        let (a, b, c) = (z(a), z(b), z(c));
+        note.push_str(&format!(": 5/50/95% = {a:.4} / {b:.4} / {c:.4}"));
+    }
+    note
+}
+
+/// A mean of exactly 1 prints as `1`; another (a beta's μ) to four decimals.
+fn fmt_mean(m: f64) -> String {
+    if m == 1.0 {
+        "1".to_string()
+    } else {
+        format!("{m:.4}")
+    }
+}
+
+/// The console note for BSV ETA `i` when it is non-Gaussian (#1716): its distribution,
+/// its exact mean with CV% or SD where those exist, and the percentiles of its effect,
+/// e.g. `density gamma (mean 1, CV% = 17.3): 5/50/95% = 0.7328 / 0.9900 / 1.3013`.
+/// `None` for a Gaussian ETA. [`OmegaRowsInput::from_result`] prints it in place of the
+/// CV%/SD; ferx-r passes it back through [`OmegaRowsInput`].
+pub fn eta_distribution_note(result: &FitResult, i: usize) -> Option<String> {
+    let d = resolved_eta_distribution(result, eta_name(result, i))?;
+    let mut note = distribution_note_for(result, &d, result.omega[(i, i)]);
+    if let Some(Some(ci)) = result.eta_effect_quantile_ci.get(i) {
+        let z = |v: f64| if v.abs() < 5e-5 { 0.0 } else { v };
+        let iv: Vec<String> =
+            ci.iter().map(|[a, b]| format!("[{:.4}, {:.4}]", z(*a), z(*b))).collect();
+        note.push_str(&format!("; 95% CI {}", iv.join(" / ")));
+    }
+    Some(note)
+}
+
+/// [`eta_distribution_note`] for IOV kappa `k`, at its `omega_iov` variance.
+pub fn kappa_distribution_note(result: &FitResult, k: usize) -> Option<String> {
+    let d = resolve_at_fit(result, kappa_distribution(result, k)?);
+    let w = result.omega_iov.as_ref()?.get((k, k)).copied()?;
+    Some(distribution_note_for(result, &d, w))
+}
+
 /// The type of the ETA called `name`, looked up **by name** in `eta_param_info`
 /// (statement order, one entry per use): all agree → that type; disagreement →
 /// `Custom`; none → `None`.
@@ -231,6 +416,9 @@ pub struct OmegaRowsInput<'a> {
     /// The covariance step's status: a failed or SIR-fallback step suppresses
     /// every CV%/SD (#1698).
     pub covariance_status: CovarianceStatus,
+    /// Per-ETA note for a non-Gaussian ETA (#1716): its distribution and the percentiles
+    /// of its effect, printed in place of the CV%/SD a Gaussian label gives.
+    pub eta_distribution_notes: Vec<Option<String>>,
 }
 
 impl<'a> OmegaRowsInput<'a> {
@@ -250,6 +438,7 @@ impl<'a> OmegaRowsInput<'a> {
             omega_init_as_sd: &r.omega_init_as_sd,
             eta_linked_thetas: (0..n_eta).map(|i| eta_linked_theta(r, eta_name(r, i))).collect(),
             covariance_status: r.covariance_status.clone(),
+            eta_distribution_notes: (0..n_eta).map(|i| eta_distribution_note(r, i)).collect(),
         }
     }
 }
@@ -389,7 +578,11 @@ fn format_omega_rows_held(
             )
         };
         let eta_type = input.eta_param_types.get(i).copied().flatten();
-        let mut note = variance_note(eta_type, var, false);
+        // A non-Gaussian ETA's note (its distribution, mean, CV% and percentiles) is long,
+        // so it goes on its own line under the row (#2669 review); the row keeps no CV%,
+        // since ω is on none of the Gaussian scales.
+        let dist_note = input.eta_distribution_notes.get(i).cloned().flatten();
+        let mut note = if dist_note.is_some() { None } else { variance_note(eta_type, var, false) };
         if typical_value_spread {
             let clause = input
                 .eta_linked_thetas
@@ -412,6 +605,9 @@ fn format_omega_rows_held(
             "  {:<20}{} = {:.6}{}  SE = {}{}",
             label, tag, var, note, se_str, sd_init
         );
+        if let Some(d) = dist_note.filter(|_| show_cv) {
+            let _ = writeln!(out, "  {:<20}   {d}", "");
+        }
     }
     out
 }
@@ -583,7 +779,7 @@ fn format_mixture_override_rows(result: &FitResult) -> String {
     let mut out = String::from("\n--- Mixture per-class overrides ---\n");
     for row in &rows {
         let name = row.param.name.as_str();
-        let label = if row.se == OverrideSe::Fixed { fixed_label(name) } else { name.to_string() };
+        let label = if row.se == SeState::Fixed { fixed_label(name) } else { name.to_string() };
         let se = row.se_text();
         let _ = match row.param.kind {
             ParameterKind::Omega => {
@@ -592,14 +788,9 @@ fn format_mixture_override_rows(result: &FitResult) -> String {
                 writeln!(out, "  {:<20} = {:.6}{}  SE = {}", label, row.value, note, se)
             }
             _ => {
-                let (fixed, se) = match row.se {
-                    OverrideSe::Held(_) => (false, None),
-                    OverrideSe::Fixed => (true, None),
-                    OverrideSe::Free(se) => (false, se),
-                };
                 let sigma = SigmaRow {
-                    fixed,
-                    se,
+                    fixed: row.se == SeState::Fixed,
+                    se: row.se.se(),
                     ..sigma_row_at(result, row.param.index, name, row.value)
                 };
                 out.push_str(&format_sigma_row(&sigma, SigmaRowsOptions::default()));
@@ -628,6 +819,10 @@ pub struct KappaRowsInput<'a> {
     /// Per-kappa scale (#1643). Empty means unknown (a fit saved before #1643)
     /// and prints the log-normal CV%.
     pub kappa_param_types: &'a [EtaParamType],
+    /// Per-κ note for a κ with a `density` (#1716), parallel to `kappa_names`: its
+    /// distribution and effect percentiles, printed in place of the CV%/SD. Empty (or a
+    /// `None` entry) prints the type's spread.
+    pub kappa_distribution_notes: Vec<Option<String>>,
     /// Per-kappa weight column of a sample-size-weighted kappa (#1031); `None`
     /// for an unweighted one.
     pub kappa_weights: &'a [Option<String>],
@@ -651,6 +846,9 @@ impl<'a> KappaRowsInput<'a> {
             kappa_fixed: &r.kappa_fixed,
             se_kappa: r.se_kappa.as_deref(),
             kappa_param_types: &r.kappa_param_types,
+            kappa_distribution_notes: (0..r.kappa_names.len())
+                .map(|k| kappa_distribution_note(r, k))
+                .collect(),
             kappa_weights: &r.kappa_weights,
             kappa_weight_typical: &r.kappa_weight_typical,
             kappa_levels: &r.kappa_levels,
@@ -712,8 +910,20 @@ fn format_kappa_rows_held(
         };
         let weight = kappa_weight_facts(input.kappa_weights, input.kappa_weight_typical, i, var);
         let kappa_type = input.kappa_param_types.get(i).copied();
-        let note = note_suffix(variance_note(kappa_type, var, weight.is_some()), show_cv);
+        let dist_note = input.kappa_distribution_notes.get(i).cloned().flatten();
+        let note = note_suffix(
+            if dist_note.is_some() {
+                None
+            } else {
+                variance_note(kappa_type, var, weight.is_some())
+            },
+            show_cv,
+        );
         let _ = writeln!(out, "  {:<20} = {:.6}{}  SE = {}", label, var, note, se_str);
+        // On its own line, as a BSV ETA's (#2669 review).
+        if let Some(d) = dist_note.filter(|_| show_cv) {
+            let _ = writeln!(out, "  {:<20}   {d}", "");
+        }
         // Weighted IOV (#1031): the estimate is the unweighted γ², so also print
         // the spread at the typical arm via the same `spread_note` (#1683, #1697),
         // wherever the note is shown (#1698). The YAML writes it regardless.
@@ -791,7 +1001,7 @@ fn kappa_name_in(names: &[String], k: usize) -> &str {
 }
 
 /// The name of ETA `k`, or `"ETA"` when the result carries none.
-fn eta_name(result: &FitResult, k: usize) -> &str {
+pub fn eta_name(result: &FitResult, k: usize) -> &str {
     result.eta_names.get(k).map(|s| s.as_str()).unwrap_or("ETA")
 }
 
@@ -1072,7 +1282,7 @@ fn write_prior_summary(out: &mut impl std::fmt::Write, result: &FitResult) {
 /// leaves it; a standalone `imp_eval_only` run counts too.
 fn ofv_is_imp_laplace(result: &FitResult) -> bool {
     use crate::types::EstimationMethod::{Imp, Impmap};
-    if !matches!(result.method, Imp | Impmap) {
+    if !matches!(result.method, Imp | Impmap) || result.ofv_is_importance_sampling {
         return false;
     }
     let chain = &result.method_chain;
@@ -1084,7 +1294,9 @@ fn ofv_is_imp_laplace(result: &FitResult) -> bool {
 /// mistaken for one another. `None` when the fit has no marginal, or when the marginal
 /// *is* `ofv` (a SAEM fit under `saem_ofv = imp`, whose OFV row carries its SE).
 fn is_marginal_line(result: &FitResult) -> Option<String> {
-    if result.saem_objective.as_ref().is_some_and(|o| o.kind == SaemOfv::Imp) {
+    if result.ofv_is_importance_sampling
+        || result.saem_objective.as_ref().is_some_and(|o| o.kind == SaemOfv::Imp)
+    {
         return None;
     }
     result.importance_sampling.as_ref().map(|is| {
@@ -1098,6 +1310,13 @@ fn is_marginal_line(result: &FitResult) -> Option<String> {
 /// How the OFV row of a SAEM fit names what it is (#2973), `None` when it is the
 /// FOCE/Laplace objective.
 fn saem_ofv_label(result: &FitResult) -> Option<String> {
+    if result.ofv_is_importance_sampling {
+        let is = result.importance_sampling.as_ref()?;
+        return Some(format!(
+            "OFV (IS -2LL; MC SE = {:.4}, K = {})",
+            is.mc_standard_error, is.n_samples
+        ));
+    }
     let o = result.saem_objective.as_ref()?;
     Some(match o.kind {
         SaemOfv::Saem => {
@@ -1130,6 +1349,13 @@ fn ic_unavailable_line(result: &FitResult) -> &'static str {
 fn objective_notes(result: &FitResult) -> Vec<&'static str> {
     let laplace = ofv_is_imp_laplace(result);
     let mut notes = Vec::new();
+    if result.ofv_is_importance_sampling {
+        notes.push(
+            "OFV, AIC and BIC come from the importance-sampling marginal: a `density` with a \
+             kink or an edge has no valid Laplace objective.",
+        );
+        return notes;
+    }
     if let Some(o) = &result.saem_objective {
         notes.push(match o.kind {
             SaemOfv::Saem => {
@@ -1181,7 +1407,8 @@ fn write_objective_lines(out: &mut String, result: &FitResult, indent: &str) {
         let _ = writeln!(out, "{indent}  data:  {:.4}", result.ofv_data);
         let _ = writeln!(out, "{indent}  prior: {:.4}", result.ofv_prior);
     }
-    if let Some(o) = &result.saem_objective {
+    // NaN under a kink or edge density, which has no FOCE/Laplace objective (#2669).
+    if let Some(o) = result.saem_objective.as_ref().filter(|o| o.foce_ofv.is_finite()) {
         let _ = writeln!(out, "{indent}FOCE/Laplace OFV (diagnostic):  {:.4}", o.foce_ofv);
     }
     if let Some(line) = is_marginal_line(result) {
@@ -1306,7 +1533,14 @@ pub fn print_results(result: &FitResult) {
         }
         let est = result.theta[i];
         let (label, se_str, rse_str) = theta_row_cells(result, i, name);
-        eprintln!("{:<16} {:>12.6} {:>12} {:>10}", label, est, se_str, rse_str);
+        eprintln!(
+            "{:<16} {:>12.6} {:>12} {:>10}{}",
+            label,
+            est,
+            se_str,
+            rse_str,
+            theta_role_suffix(result, name)
+        );
     }
 
     // Compact θ level block summary (#1064). Only independently estimated
@@ -1583,7 +1817,15 @@ pub fn format_summary(result: &FitResult) -> String {
         }
         let est = result.theta[i];
         let (label, se_str, rse_str) = theta_row_cells(result, i, name);
-        let _ = writeln!(out, "  {:<16} {:>12.6} {:>12} {:>8}", label, est, se_str, rse_str);
+        let _ = writeln!(
+            out,
+            "  {:<16} {:>12.6} {:>12} {:>8}{}",
+            label,
+            est,
+            se_str,
+            rse_str,
+            theta_role_suffix(result, name)
+        );
     }
     out.push_str(&format_theta_blocks_section(result, &theta_blocks, "  "));
 
@@ -1826,17 +2068,16 @@ pub fn format_comparison(runs: &[(String, &FitResult)]) -> String {
     };
 
     // Estimate cell for parameter `name` in run `r`, `—` if the run lacks it.
-    // `%RSE` is appended in parens when a standard error is available.
+    // `%RSE` is appended in parens when the θ row has one (#3241): not for a FIX or held
+    // θ, a missing or non-finite SE, or an estimate at zero.
     let theta_cell = |r: &FitResult, name: &str| -> String {
         match r.theta_names.iter().position(|n| n == name) {
             None => "—".to_string(),
             Some(i) => {
-                let est = r.theta[i];
-                match r.se_theta.as_ref().and_then(|se| se.get(i)) {
-                    Some(&se) if est.abs() > 1e-12 => {
-                        format!("{:.4} ({:.1}%)", est, (se / est.abs()) * 100.0)
-                    }
-                    _ => format!("{:.4}", est),
+                let row = theta_row(r, i);
+                match row.rse() {
+                    Some(rse) => format!("{:.4} ({:.1}%)", row.estimate, rse),
+                    None => format!("{:.4}", row.estimate),
                 }
             }
         }
@@ -1910,7 +2151,10 @@ fn sdtab_rows(
     let n_total: usize = result.subjects.iter().map(|s| s.ipred.len()).sum();
 
     let any_cens = result.subjects.iter().any(|s| s.cens.iter().any(|&c| c != 0));
-    let any_occ = population.subjects.iter().any(|s| !s.occasions.is_empty());
+    let any_occ = population
+        .subjects
+        .iter()
+        .any(|s| !s.occasions.is_empty() || !s.endpoint_occasions.is_empty());
     // Discrete and TTE rows always carry their endpoint CMT, the only thing telling
     // them from Gaussian rows, so their presence forces the column on.
     #[cfg(feature = "survival")]
@@ -1921,9 +2165,21 @@ fn sdtab_rows(
     let any_discrete = result.subjects.iter().any(has_endpoint_rows);
     let any_multicmt =
         any_discrete || population.subjects.iter().any(|s| s.obs_cmts.iter().any(|&c| c != 1));
+    // `ROW` (#3591): written when some row knows its data-file row, so a population built
+    // in memory keeps the table it had.
+    #[cfg(feature = "survival")]
+    let tte_has_row = |s: &SubjectResult| s.tte_rows.iter().any(|r| r.row.is_some());
+    #[cfg(not(feature = "survival"))]
+    let tte_has_row = |_: &SubjectResult| false;
+    let any_row = population.subjects.iter().any(|s| !s.obs_rows.is_empty())
+        || result
+            .subjects
+            .iter()
+            .any(|s| s.discrete_rows.iter().any(|r| r.row.is_some()) || tte_has_row(s));
 
     let mut ids = Vec::with_capacity(n_total);
     let mut row_subject = Vec::with_capacity(n_total);
+    let mut row_col = Vec::with_capacity(n_total);
     let mut times = Vec::with_capacity(n_total);
     let mut dvs = Vec::with_capacity(n_total);
     let mut cens_col = Vec::with_capacity(n_total);
@@ -1965,6 +2221,7 @@ fn sdtab_rows(
         for j in 0..sr.ipred.len() {
             ids.push(sr.id.parse::<f64>().unwrap_or(si as f64 + 1.0));
             row_subject.push(si);
+            row_col.push(row_cell(subj.obs_row(j)));
             // Raw data TIME (joins back to the input CSV and covtab); falls back to
             // `obs_times` for in-memory subjects.
             times.push(subj.readout_time(j));
@@ -1999,8 +2256,11 @@ fn sdtab_rows(
         }
     }
 
-    let mut cols =
-        vec![("ID".to_string(), ids), ("TIME".to_string(), times), ("DV".to_string(), dvs)];
+    let mut cols = vec![("ID".to_string(), ids)];
+    if any_row {
+        cols.push((ROW_COLUMN.to_string(), row_col));
+    }
+    cols.extend([("TIME".to_string(), times), ("DV".to_string(), dvs)]);
     if any_cens {
         cols.push(("CENS".to_string(), cens_col));
     }
@@ -2079,16 +2339,7 @@ fn sdtab_rows(
             .subjects
             .iter()
             .zip(population.subjects.iter())
-            .flat_map(|(_sr, subj)| {
-                subj.obs_times.iter().map(move |&t| {
-                    let first_dose = subj.occasion_first_dose_time(t);
-                    if first_dose.is_finite() {
-                        t - first_dose
-                    } else {
-                        f64::NAN
-                    }
-                })
-            })
+            .flat_map(|(_sr, subj)| subj.obs_times.iter().map(move |&t| subj.sdtab_tafd_at(t)))
             .collect();
         cols.push(("TAFD".to_string(), vals));
     }
@@ -2146,6 +2397,15 @@ fn sdtab_rows(
     (cols, row_subject)
 }
 
+/// The sdtab column holding each row's 1-based data-file row (#3591), the key a row joins
+/// back to its data record on.
+pub const ROW_COLUMN: &str = "ROW";
+
+/// A `ROW` cell: the row number, or NaN (an empty cell) when the row has none.
+fn row_cell(row: Option<usize>) -> f64 {
+    row.map_or(f64::NAN, |r| r as f64)
+}
+
 /// Whether `[output]` asked for `MIXNUM` on a `[mixture]` model (#2784), written by
 /// `compute_extra_output_columns` as an extra column of that name.
 fn mixnum_requested(result: &FitResult) -> bool {
@@ -2174,9 +2434,21 @@ fn append_discrete_rows(
         return;
     }
     let mixnum_requested = mixnum_requested(result);
+    // Each row's own record's label, as a Gaussian sample's (#3586).
+    let occ: Vec<Vec<f64>> = result
+        .subjects
+        .iter()
+        .zip(&population.subjects)
+        .map(|(sr, subj)| {
+            subj.endpoint_occasion_cells(
+                sr.discrete_rows.iter().map(|r| (r.cmt, r.model_time, r.row)),
+            )
+        })
+        .collect();
     for (name, values) in cols.iter_mut() {
         for (si, sr) in result.subjects.iter().enumerate() {
-            for row in &sr.discrete_rows {
+            let subj = &population.subjects[si];
+            for (k, row) in sr.discrete_rows.iter().enumerate() {
                 values.push(match name.as_str() {
                     // The ID column exists exactly once (`ID` is in `OUTPUT_MANDATORY`,
                     // so `[output]` cannot echo it, and `DERIVED_BUILTIN_NAMES` refuses
@@ -2185,6 +2457,7 @@ fn append_discrete_rows(
                         row_subject.push(si);
                         sr.id.parse::<f64>().unwrap_or(si as f64 + 1.0)
                     }
+                    ROW_COLUMN => row_cell(row.row),
                     "TIME" => row.time,
                     "DV" => row.dv,
                     "CMT" => row.cmt as f64,
@@ -2198,8 +2471,17 @@ fn append_discrete_rows(
                     "MIXNUM" => subject_mixnum(result, population, si, mixnum_requested),
                     // Blank: `SubjectResult::n_obs` counts Gaussian observations only.
                     "N_OBS" => f64::NAN,
-                    // CWRES, CENS, OCC, NPDE, NPD, TAFD, TAD and any [derived] /
-                    // [output] column: undefined for a discrete record → blank cell.
+                    // The Gaussian row's engines at the row's engine time, which carries
+                    // the record-order tie (#2568): a Gaussian sample at the same record
+                    // position reads the same cell (#3586).
+                    "TAFD" => subj.sdtab_tafd_at(row.model_time),
+                    "TAD" => match sr.per_discrete_tad.get(k) {
+                        Some(&tad) => tad,
+                        None => subj.sdtab_tad_at(row.model_time),
+                    },
+                    "OCC" => occ[si][k],
+                    // CWRES, CENS, NPDE, NPD and any [derived] / [output] column:
+                    // undefined for a discrete record → blank cell.
                     _ => f64::NAN,
                 });
             }
@@ -2234,9 +2516,19 @@ fn append_tte_rows(
     for name in TTE_RESIDUAL_COLUMNS {
         cols.push((name.to_string(), vec![f64::NAN; n_before]));
     }
+    // Each row's own record's label, as a Gaussian sample's (#3586).
+    let occ: Vec<Vec<f64>> = result
+        .subjects
+        .iter()
+        .zip(&population.subjects)
+        .map(|(sr, subj)| {
+            subj.endpoint_occasion_cells(sr.tte_rows.iter().map(|r| (r.cmt, r.model_time, r.row)))
+        })
+        .collect();
     for (name, values) in cols.iter_mut() {
         for (si, sr) in result.subjects.iter().enumerate() {
-            for row in &sr.tte_rows {
+            let subj = &population.subjects[si];
+            for (k, row) in sr.tte_rows.iter().enumerate() {
                 values.push(match name.as_str() {
                     // The ID column exists exactly once (`ID` is in `OUTPUT_MANDATORY`,
                     // so `[output]` cannot echo it, and `DERIVED_BUILTIN_NAMES` refuses
@@ -2245,6 +2537,7 @@ fn append_tte_rows(
                         row_subject.push(si);
                         sr.id.parse::<f64>().unwrap_or(si as f64 + 1.0)
                     }
+                    ROW_COLUMN => row_cell(row.row),
                     "TIME" => row.time,
                     "DV" => row.dv,
                     "CMT" => row.cmt as f64,
@@ -2257,6 +2550,13 @@ fn append_tte_rows(
                     // One score, both columns: NPDE = NPD for a single event (#1889).
                     // `EPRED` / `EWRES` / `PWRES` stay blank.
                     "NPDE" | "NPD" => row.npde,
+                    // As on a discrete row (#3586).
+                    "TAFD" => subj.sdtab_tafd_at(row.model_time),
+                    "TAD" => match sr.per_tte_tad.get(k) {
+                        Some(&tad) => tad,
+                        None => subj.sdtab_tad_at(row.model_time),
+                    },
+                    "OCC" => occ[si][k],
                     // N_OBS counts Gaussian observations only (see append_discrete_rows).
                     _ => f64::NAN,
                 });
@@ -2323,6 +2623,9 @@ pub fn write_sdtab_csv(
                     csv_escape(&result.subjects[row_subject[row]].id)
                 } else if !v.is_finite() {
                     String::new()
+                } else if name == ROW_COLUMN {
+                    // A row number, written exactly so it joins as an integer (#3591).
+                    format!("{v:.0}")
                 } else {
                     format!("{:.6}", v)
                 }
@@ -2394,14 +2697,17 @@ pub fn write_conddist_csv(result: &FitResult, path: &str) -> Result<(), String> 
     wtr.write_record(["ID", "ETA", "COND_MEAN", "COND_SD", "COND_MODE"])
         .map_err(|e| e.to_string())?;
 
+    // On the effect scale, as the conditional mean and SD are (#2669).
+    let effects = eta_effects(result);
     for (i, subj) in result.subjects.iter().enumerate() {
         let mean_i = cd.cond_mean.get(i);
         let sd_i = cd.cond_sd.get(i);
         for (j, eta_name) in result.eta_names.iter().enumerate() {
             let mean = mean_i.and_then(|m| m.get(j)).copied().unwrap_or(f64::NAN);
             let sd = sd_i.and_then(|s| s.get(j)).copied().unwrap_or(f64::NAN);
-            // The conditional mode is the EBE already on the subject result.
-            let mode = subj.eta.get(j).copied().unwrap_or(f64::NAN);
+            // The conditional mode is the EBE already on the subject result: the effect at
+            // the latent mode for a `density` ETA.
+            let mode = effects.get(i).and_then(|e| e.get(j)).copied().unwrap_or(f64::NAN);
             wtr.write_record([
                 subj.id.clone(),
                 eta_name.clone(),
@@ -2596,64 +2902,53 @@ fn trailing_packed_count(result: &FitResult) -> usize {
 /// `log_chol_{eta_i}` on the diagonal (`log(L_ii)`) and `chol_{eta_i}_{eta_j}`
 /// (i > j) off-diagonal (`L_ij`, not log-transformed).
 pub fn packed_param_names(result: &FitResult, n: usize) -> Vec<String> {
-    let n_eta = result.omega.nrows();
-    let n_kappa = result.kappa_names.len();
+    use crate::estimation::parameterization::{packed_coords, pair_or, PackedCoord};
     let (omega_diagonal, kappa_diagonal) = packed_layout(result, n);
-
-    let mut names: Vec<String> = Vec::with_capacity(n);
-
-    names.extend(result.theta_names.iter().cloned());
-
-    if omega_diagonal {
-        for name in &result.eta_names {
-            names.push(format!("log_chol_{name}"));
-        }
-    } else {
-        // Block lower-triangle order — single source: `lower_tri_iter`.
-        for (i, j) in crate::estimation::parameterization::lower_tri_iter(n_eta, false) {
-            if i == j {
-                names.push(format!("log_chol_{}", result.eta_names[i]));
-            } else {
-                names.push(format!("chol_{}_{}", result.eta_names[i], result.eta_names[j]));
-            }
-        }
-    }
-
-    names.extend(result.sigma_names.iter().cloned());
-
-    if n_kappa > 0 {
-        if kappa_diagonal {
-            for name in &result.kappa_names {
-                names.push(format!("log_chol_{name}"));
-            }
-        } else {
-            for (i, j) in crate::estimation::parameterization::lower_tri_iter(n_kappa, false) {
-                if i == j {
-                    names.push(format!("log_chol_{}", result.kappa_names[i]));
-                } else {
-                    names.push(format!("chol_{}_{}", result.kappa_names[i], result.kappa_names[j]));
-                }
-            }
-        }
-    }
-
+    let n_kappa = result.kappa_names.len();
+    // Overrides and ρ only with one descriptor per override value; else the padding.
     let n_override_values = result.mixture_overrides.as_ref().map_or(0, Vec::len);
-    if result.mixture_override_params.len() == n_override_values {
-        for p in &result.mixture_override_params {
-            match p.kind {
-                ParameterKind::Omega => names.push(format!("log_chol_{}", p.name)),
-                _ => names.push(p.name.clone()),
+    let (overrides, rho) = if result.mixture_override_params.len() == n_override_values {
+        (&result.mixture_override_params[..], &result.residual_correlations[..])
+    } else {
+        (&[][..], &[][..])
+    };
+    let coords = packed_coords(
+        result.theta_names.len(),
+        (result.omega.nrows(), omega_diagonal),
+        result.sigma_names.len(),
+        (n_kappa > 0).then_some((n_kappa, kappa_diagonal)),
+        overrides.iter().map(|p| (p.kind, p.index, p.class)),
+        rho,
+    );
+    let name = |v: &[String], k: usize| v.get(k).map_or(String::new(), Clone::clone);
+    // Diagonal `log(L_ii)`, off-diagonal `L_ij`.
+    let chol = |v: &[String], i: usize, j: usize| {
+        if i == j {
+            format!("log_chol_{}", name(v, i))
+        } else {
+            format!("chol_{}_{}", name(v, i), name(v, j))
+        }
+    };
+    let mut override_params = overrides.iter();
+    let mut names: Vec<String> = coords
+        .into_iter()
+        .map(|c| match c {
+            PackedCoord::Theta(i) => name(&result.theta_names, i),
+            PackedCoord::Omega(i, j) => chol(&result.eta_names, i, j),
+            PackedCoord::Sigma(i) => name(&result.sigma_names, i),
+            PackedCoord::Kappa(i, j) => chol(&result.kappa_names, i, j),
+            // One coordinate per descriptor, in order (`overrides` built both).
+            PackedCoord::Override { .. } => {
+                override_params.next().map_or_else(String::new, |p| match p.kind {
+                    ParameterKind::Omega => format!("log_chol_{}", p.name),
+                    _ => p.name.clone(),
+                })
             }
-        }
-        for c in &result.residual_correlations {
-            let ni = result.sigma_names.get(c.sigma_i).filter(|s| !s.is_empty());
-            let nj = result.sigma_names.get(c.sigma_j).filter(|s| !s.is_empty());
-            names.push(match (ni, nj) {
-                (Some(a), Some(b)) => format!("{a}~{b}"),
-                _ => format!("SIGMA({},{})", c.sigma_i + 1, c.sigma_j + 1),
-            });
-        }
-    }
+            PackedCoord::Rho(i, j) => {
+                pair_or(&result.sigma_names, i, j, "~", || format!("SIGMA({},{})", i + 1, j + 1))
+            }
+        })
+        .collect();
 
     // Pad with generic names if the covariance matrix is larger than expected
     // (shouldn't happen in practice, but prevents index-out-of-bounds).
@@ -2662,6 +2957,67 @@ pub fn packed_param_names(result: &FitResult, n: usize) -> Vec<String> {
     }
     names.truncate(n);
     names
+}
+
+/// The **natural-scale** name of every packed coordinate of `result`, in packed order
+/// (#3241): the labels of the rows and columns of the fit's covariance matrix once its
+/// block Ω/κ segments are on the natural `ω_ij` scale — `parameter_correlation` and
+/// `natural_scale_covariance` in ferx-core — where [`packed_param_names`] names the
+/// stored, Cholesky-scale coordinates (`log_chol_ETA_CL`, `chol_ETA_V_ETA_CL`).
+///
+/// Spelled as ferx-r's `cov_matrix` dimnames: a θ, η, σ or κ by its declared name; a
+/// block covariance `ROW ~ COL` (`ETA_V ~ ETA_CL`); a `[mixture]` override
+/// `<base> (class k)`; a `block_sigma` ρ `EPS_A ~ EPS_B`. Fallbacks: `THETA<i>`,
+/// `OMEGA(i,j)`, `SIGMA(i)`, `KAPPA<i>` / `KAPPA(i,j)`.
+///
+/// The Ω and κ layouts are read from `FitResult::omega_is_diagonal` /
+/// `kappa_is_diagonal` and never inferred from a size: `None` when a block of more than
+/// one η or κ has no recorded layout, or when the result records override values
+/// without one descriptor each.
+pub fn natural_coordinate_names(result: &FitResult) -> Option<Vec<String>> {
+    use crate::estimation::parameterization::{named_or, packed_coords, pair_or, PackedCoord};
+    // A one-dimensional segment has one layout, recorded or not.
+    let layout = |n: usize, recorded: Option<bool>| if n <= 1 { Some(true) } else { recorded };
+    let omega = (result.omega.nrows(), layout(result.omega.nrows(), result.omega_is_diagonal)?);
+    let kappa = match result.omega_iov.as_ref() {
+        Some(iov) => Some((iov.nrows(), layout(iov.nrows(), result.kappa_is_diagonal)?)),
+        None => None,
+    };
+    let n_overrides = result.mixture_overrides.as_ref().map_or(0, Vec::len);
+    if result.mixture_override_params.len() != n_overrides {
+        return None;
+    }
+    let coords = packed_coords(
+        result.theta_names.len(),
+        omega,
+        result.sigma_names.len(),
+        kappa,
+        result.mixture_override_params.iter().map(|p| (p.kind, p.index, p.class)),
+        &result.residual_correlations,
+    );
+
+    let eta = |k: usize| named_or(&result.eta_names, k, || format!("OMEGA({},{})", k + 1, k + 1));
+    let sigma = |k: usize| named_or(&result.sigma_names, k, || format!("SIGMA({})", k + 1));
+    let names = coords.into_iter().map(|c| match c {
+        PackedCoord::Theta(i) => named_or(&result.theta_names, i, || format!("THETA{}", i + 1)),
+        PackedCoord::Omega(i, j) if i == j => eta(i),
+        PackedCoord::Omega(i, j) => {
+            pair_or(&result.eta_names, i, j, " ~ ", || format!("OMEGA({},{})", i + 1, j + 1))
+        }
+        PackedCoord::Sigma(i) => sigma(i),
+        PackedCoord::Kappa(i, j) if i == j => {
+            named_or(&result.kappa_names, i, || format!("KAPPA{}", i + 1))
+        }
+        PackedCoord::Kappa(i, j) => {
+            pair_or(&result.kappa_names, i, j, " ~ ", || format!("KAPPA({},{})", i + 1, j + 1))
+        }
+        PackedCoord::Override { kind: ParameterKind::Omega, index, class } => {
+            format!("{} (class {class})", eta(index))
+        }
+        PackedCoord::Override { index, class, .. } => format!("{} (class {class})", sigma(index)),
+        PackedCoord::Rho(i, j) => format!("{} ~ {}", sigma(i), sigma(j)),
+    });
+    Some(names.collect())
 }
 
 /// Write the complete fit result as machine-readable JSON to `path` (#777).
@@ -2833,6 +3189,10 @@ pub fn write_estimates_yaml(result: &FitResult, path: &str) -> Result<(), String
     if result.uses_ode_solver {
         writeln!(f, "  ode_linear_exact: {}", result.ode_linear_exact)
             .map_err(|e| e.to_string())?;
+        // The tolerance the fit ran at, which its data may have scaled (#2960).
+        if let Some(s) = &result.scoring_settings {
+            writeln!(f, "  ode_abstol: {:e}", s.ode_abstol).map_err(|e| e.to_string())?;
+        }
     }
     writeln!(f, "  uses_sde: {}", result.uses_sde).map_err(|e| e.to_string())?;
     if let Some(n_hmc) = result.saem_n_subjects_hmc {
@@ -2860,6 +3220,10 @@ pub fn write_estimates_yaml(result: &FitResult, path: &str) -> Result<(), String
     // is byte-identical to what it was before.
     if ofv_is_imp_laplace(result) {
         writeln!(f, "  ofv_type: laplace").map_err(|e| e.to_string())?;
+    }
+    // An IMP fit of a kink or edge density (#2669): `ofv` is the IS marginal itself.
+    if result.ofv_is_importance_sampling {
+        writeln!(f, "  ofv_type: importance_sampling").map_err(|e| e.to_string())?;
     }
     // A SAEM fit's objective (#2973): what `ofv` is, its Monte-Carlo SE, and the
     // FOCE/Laplace value it replaced. Absent under `saem_ofv = focei` and for every other
@@ -2972,20 +3336,17 @@ pub fn write_estimates_yaml(result: &FitResult, path: &str) -> Result<(), String
                 // Quoted always, as before, but escaped: a label is data (#3006).
                 let label = yaml_quote(label);
                 // A FIX coefficient reads as a fixed scalar θ does above (#1891):
-                // flagged, with no SE — it was not estimated.
-                let is_fixed = result.theta_fixed.get(i).copied().unwrap_or(false);
-                let se = result.se_theta.as_ref().map(|v| v[i]);
-                match se {
-                    _ if is_fixed => writeln!(
+                // flagged, with no SE — it was not estimated. The θ row's state (#3241).
+                let row = theta_row(result, i);
+                match row.se {
+                    SeState::Fixed => writeln!(
                         f,
                         "      - {{ label: {}, estimate: {:.6}, fixed: true, se: ~, rse_pct: ~ }}",
                         label, result.theta[i]
                     ),
                     // A profiled level held on its bound (#2112): estimated, but held by
                     // the covariance step, so no SE.
-                    _ if theta_held_at_bound(result, i) => {
-                        let reason = se_held(result, ParameterKind::Theta, i)
-                            .unwrap_or(HeldReason::ProfiledBound);
+                    SeState::Held(reason) => {
                         let at_bound = if reason == HeldReason::ProfiledBound {
                             "at_bound: true, "
                         } else {
@@ -3000,15 +3361,15 @@ pub fn write_estimates_yaml(result: &FitResult, path: &str) -> Result<(), String
                             reason.as_str()
                         )
                     }
-                    Some(se) => writeln!(
+                    SeState::Free(se) => writeln!(
                         f,
-                        "      - {{ label: {}, estimate: {:.6}, se: {:.6}, rse_pct: {:.2} }}",
+                        "      - {{ label: {}, estimate: {:.6}, se: {:.6}, rse_pct: {} }}",
                         label,
                         result.theta[i],
                         se,
-                        rse_pct(result.theta[i], se)
+                        row.rse().map_or("~".to_string(), |r| format!("{r:.2}"))
                     ),
-                    None => writeln!(
+                    SeState::Absent => writeln!(
                         f,
                         "      - {{ label: {}, estimate: {:.6}, se: ~, rse_pct: ~ }}",
                         label, result.theta[i]
@@ -3466,77 +3827,27 @@ pub fn write_estimates_yaml(result: &FitResult, path: &str) -> Result<(), String
     Ok(())
 }
 
-/// One row of [`parameter_table`]: `label  estimate  SE  %RSE  type`. A fixed
-/// parameter is labelled `[FIX]` and has no SE; so does a free one whose SE
-/// the covariance step did not produce (`se = None`). Both print `---`. The
-/// %RSE of an estimate at zero (`|est| <= 1e-12`, where [`rse_pct`] is `NaN`)
-/// is undefined and also prints `---`, beside its SE. A free parameter whose SE is not
-/// available because it sits on a bound (`held`, [`se_held`], #2797) prints `N/A` in both.
-fn parameter_table_row(
-    name: &str, est: f64, se: Option<f64>, fixed: bool, held: bool, kind: &str,
-) -> String {
-    let label = if fixed { fixed_label(name) } else { name.to_string() };
-    let (se_str, rse_str) = match se.filter(|_| !fixed) {
-        _ if held && !fixed => ("N/A".to_string(), "N/A".to_string()),
-        Some(s) => {
-            let rse = rse_pct(est, s);
-            let rse_str = if rse.is_finite() { format!("{:.1}", rse) } else { "---".to_string() };
-            (format!("{:.6}", s), rse_str)
+/// One row of [`parameter_table`]: `label  estimate  SE  %RSE  type`, from its
+/// [`ParamRow`] (#3241). A fixed parameter is labelled `[FIX]` and prints `---` for both;
+/// so does a free one whose SE the covariance step did not produce or produced non-finite.
+/// The %RSE of an estimate at zero (`|est| <= 1e-12`, where [`rse_pct`] is `NaN`) is
+/// undefined and also prints `---`, beside its SE. A free parameter whose SE is not
+/// available because it sits on a bound (held, [`se_held`], #2797) prints `N/A` in both.
+fn parameter_table_row(name: &str, row: &ParamRow, kind: &str) -> String {
+    let label = if row.se == SeState::Fixed { fixed_label(name) } else { name.to_string() };
+    let (se_str, rse_str) = match row.se {
+        SeState::Held(_) => ("N/A".to_string(), "N/A".to_string()),
+        SeState::Free(s) => {
+            (format!("{:.6}", s), row.rse().map_or("---".to_string(), |r| format!("{:.1}", r)))
         }
-        None => ("---".to_string(), "---".to_string()),
+        SeState::Fixed | SeState::Absent => ("---".to_string(), "---".to_string()),
     };
-    format!("{:<20} {:>12.6} {:>12} {:>10} {:>10}", label, est, se_str, rse_str, kind)
-}
-
-/// The off-diagonals `(i, j)`, `j < i`, of a random-effect covariance matrix
-/// `m` that are model parameters rather than structural zeros, in row-major
-/// lower-triangle order.
-///
-/// `FitResult` records the layout (`diagonal`) but not which entries a
-/// `block_omega` declared, so this reads the evidence it does carry:
-///
-/// * a diagonal layout (`Some(true)`) has no off-diagonal parameters;
-/// * otherwise an entry is listed when its estimate is non-zero, its initial
-///   value `init` was, or its SE (`se_at`) is positive. A structural zero —
-///   the cross-block entry of a mixed block + diagonal Ω — is exactly 0 in all
-///   three: its Cholesky coordinate is packed and held at exactly 0 (#1018),
-///   and the covariance step leaves a held coordinate's covariance at 0, so
-///   its delta-method SE is exactly 0 (measured on `warfarin_block_omega` with
-///   the block covariance initialised at 0: SEs 541.05 for the declared entry,
-///   0.0 for both cross-block ones). A positive SE is sufficient evidence of
-///   an estimate; a zero SE is not evidence of a structural zero, since a
-///   fixed coordinate is held the same way. The SE is what keeps a free block
-///   entry initialised *and* estimated at 0.
-///
-/// What stays unresolvable is an entry that is 0 in all three for want of
-/// evidence: a block Ω entry initialised and estimated at 0 with no positive
-/// SE — no covariance results, or a fixed block (`block_omega (…) = […] FIX`,
-/// whose held coordinates get SE exactly 0 even when the step ran) — and any
-/// block-κ covariance estimated at exactly 0 (`FitResult` has no initial κ
-/// matrix, and no block-κ covariance SE). Those are omitted. The same rule serves an unrecorded layout (`None`: a `.fitrx`
-/// saved before #1177, a hand-built result).
-fn estimated_offdiag_pairs(
-    m: &nalgebra::DMatrix<f64>, diagonal: Option<bool>, init: Option<&nalgebra::DMatrix<f64>>,
-    se_at: impl Fn(usize, usize) -> Option<f64>,
-) -> Vec<(usize, usize)> {
-    if diagonal == Some(true) {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for i in 0..m.nrows() {
-        for j in 0..i {
-            let initial = init.and_then(|m0| m0.get((i, j))).is_some_and(|&v| v != 0.0);
-            let free = se_at(i, j).is_some_and(|s| s > 0.0);
-            if m[(i, j)] != 0.0 || initial || free {
-                out.push((i, j));
-            }
-        }
-    }
-    out
+    format!("{:<20} {:>12.6} {:>12} {:>10} {:>10}", label, row.estimate, se_str, rse_str, kind)
 }
 
 /// Parameter table as text: one row per θ, Ω variance, estimated Ω covariance,
-/// Σ, κ variance and estimated κ covariance, each with its SE and %RSE.
+/// Σ, `[mixture]` override, κ variance and estimated κ covariance, each with its SE
+/// and %RSE — the rows of `param_rows` (#3241), which the fit YAML/JSON list too.
 ///
 /// Rows are named as in the fit YAML and the console: θ, ETA, sigma and kappa
 /// names, an off-diagonal as `ETA_V × ETA_CL`. An off-diagonal is listed when
@@ -3550,8 +3861,8 @@ fn estimated_offdiag_pairs(
 /// YAML's `estimate` is), `KAPPA var`, `KAPPA cov`. The SEs are the ones
 /// `run_covariance` writes (`se_theta`, `se_omega` through
 /// [`crate::types::omega_se_at`], `se_sigma`, `se_kappa`); an SE that is absent
-/// — no covariance step, or a block-κ covariance, which has none — prints
-/// `---`, as does a fixed parameter's.
+/// — no covariance step, or a block-κ covariance, which has none — or non-finite
+/// prints `---`, as does a fixed parameter's.
 pub fn parameter_table(result: &FitResult) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
@@ -3560,99 +3871,36 @@ pub fn parameter_table(result: &FitResult) -> String {
     ));
     lines.push("-".repeat(68));
 
-    for (i, name) in result.theta_names.iter().enumerate() {
-        lines.push(parameter_table_row(
-            name,
-            result.theta[i],
-            result.se_theta.as_ref().and_then(|se| se.get(i).copied()),
-            result.theta_fixed.get(i).copied().unwrap_or(false),
-            theta_held_at_bound(result, i),
-            "THETA",
-        ));
-    }
-
-    let n_eta = result.omega.nrows();
-    let eta_fixed = |i: usize| result.omega_fixed.get(i).copied().unwrap_or(false);
-    for i in 0..n_eta {
-        lines.push(parameter_table_row(
-            eta_name(result, i),
-            result.omega[(i, i)],
-            crate::types::omega_se_at(&result.se_omega, n_eta, i, i),
-            eta_fixed(i),
-            se_held(result, ParameterKind::Omega, i).is_some(),
-            "OMEGA var",
-        ));
-    }
-    for (i, j) in estimated_offdiag_pairs(
-        &result.omega,
-        result.omega_is_diagonal,
-        Some(&result.omega_init),
-        |i, j| crate::types::omega_se_at(&result.se_omega, n_eta, i, j),
-    ) {
-        lines.push(parameter_table_row(
-            &format!("{} × {}", eta_name(result, i), eta_name(result, j)),
-            result.omega[(i, j)],
-            crate::types::omega_se_at(&result.se_omega, n_eta, i, j),
-            eta_fixed(i) && eta_fixed(j),
-            false,
-            "OMEGA cov",
-        ));
-    }
-
-    for (i, &s) in result.sigma.iter().enumerate() {
-        lines.push(parameter_table_row(
-            result.sigma_names.get(i).map_or("EPS", |n| n.as_str()),
-            s,
-            result.se_sigma.as_ref().and_then(|se| se.get(i).copied()),
-            result.sigma_fixed.get(i).copied().unwrap_or(false),
-            se_held(result, ParameterKind::Sigma, i).is_some(),
-            "SIGMA SD",
-        ));
-    }
-
-    for row in override_rows(result) {
-        let family = match row.param.kind {
-            ParameterKind::Omega => "OMEGA var",
-            _ => "SIGMA SD",
+    for row in param_rows(result) {
+        let (i, j) = (row.i, row.j);
+        let (name, kind) = match (row.kind, j, row.over) {
+            (_, _, Some(p)) => {
+                let family = match p.kind {
+                    ParameterKind::Omega => "OMEGA var",
+                    _ => "SIGMA SD",
+                };
+                (p.name.clone(), format!("{family} (class {})", p.class))
+            }
+            (ParameterKind::Theta, _, _) => (result.theta_names[i].clone(), "THETA".into()),
+            (ParameterKind::Omega, None, _) => {
+                (eta_name(result, i).to_string(), "OMEGA var".into())
+            }
+            (ParameterKind::Omega, Some(j), _) => {
+                (format!("{} × {}", eta_name(result, i), eta_name(result, j)), "OMEGA cov".into())
+            }
+            (ParameterKind::Sigma, _, _) => (
+                result.sigma_names.get(i).map_or("EPS", |n| n.as_str()).to_string(),
+                "SIGMA SD".into(),
+            ),
+            (ParameterKind::Kappa, None, _) => {
+                (kappa_name(result, i).to_string(), "KAPPA var".into())
+            }
+            (ParameterKind::Kappa, Some(j), _) => (
+                format!("{} × {}", kappa_name(result, i), kappa_name(result, j)),
+                "KAPPA cov".into(),
+            ),
         };
-        let (se, held) = match row.se {
-            OverrideSe::Free(se) => (se, false),
-            OverrideSe::Held(_) => (None, true),
-            OverrideSe::Fixed => (None, false),
-        };
-        lines.push(parameter_table_row(
-            &row.param.name,
-            row.value,
-            se,
-            row.se == OverrideSe::Fixed,
-            held,
-            &format!("{family} (class {})", row.param.class),
-        ));
-    }
-
-    if let Some(iov) = result.omega_iov.as_ref() {
-        let kappa_fixed = |i: usize| result.kappa_fixed.get(i).copied().unwrap_or(false);
-        for i in 0..iov.nrows() {
-            lines.push(parameter_table_row(
-                kappa_name(result, i),
-                iov[(i, i)],
-                result.se_kappa.as_ref().and_then(|se| se.get(i).copied()),
-                kappa_fixed(i),
-                se_held(result, ParameterKind::Kappa, i).is_some(),
-                "KAPPA var",
-            ));
-        }
-        // `run_covariance` reports no SE for a block-κ covariance.
-        for (i, j) in estimated_offdiag_pairs(iov, result.kappa_is_diagonal, None, |_, _| None) {
-            lines.push(parameter_table_row(
-                &format!("{} × {}", kappa_name(result, i), kappa_name(result, j)),
-                iov[(i, j)],
-                None,
-                kappa_fixed(i) && kappa_fixed(j),
-                false,
-                "KAPPA cov",
-            ));
-        }
+        lines.push(parameter_table_row(&name, &row, &kind));
     }
 
     lines.join("\n")
@@ -3722,6 +3970,9 @@ pub mod tests {
             sir_diagnostics: None,
             importance_sampling: None,
             saem_objective: None,
+            ofv_is_importance_sampling: false,
+            typical_values: Vec::new(),
+            eta_effect_quantile_ci: Vec::new(),
             impmap_trace: None,
             bayes: None,
             vi: None,
@@ -3771,6 +4022,7 @@ pub mod tests {
             environment: crate::environment::EnvironmentInfo::default(),
             eta_param_info: Vec::new(),
             kappa_param_types: Vec::new(),
+            kappa_distributions: Vec::new(),
             data_bindings: Default::default(),
             theta_transform: Vec::new(),
             theta_lower: Vec::new(),
@@ -3957,6 +4209,19 @@ pub mod tests {
         assert!(integrated.contains("  ode_linear_exact: false\n"), "{integrated}");
         let analytical = yaml_for(false, false, "analytical.yaml");
         assert!(!analytical.contains("ode_linear_exact"), "{analytical}");
+        // The tolerance the fit ran at (#2960), under the same gate.
+        let mut r = comprehensive_result();
+        r.scoring_settings = Some(crate::estimation::population_check::ScoringSettings {
+            ode_abstol: 4e-10,
+            ..Default::default()
+        });
+        for uses_ode in [true, false] {
+            r.uses_ode_solver = uses_ode;
+            let path = dir.path().join("abstol.yaml");
+            write_estimates_yaml(&r, path.to_str().unwrap()).expect("yaml write");
+            let yaml = std::fs::read_to_string(&path).expect("yaml read");
+            assert_eq!(yaml.contains("  ode_abstol: 4e-10\n"), uses_ode, "{yaml}");
+        }
     }
 
     /// #1382: the fit YAML records the estimator, spelled as the `[fit_options]`
@@ -4947,6 +5212,9 @@ pub mod tests {
             mixest: None,
             extra_columns: vec![],
             per_obs_tad: vec![],
+            per_discrete_tad: vec![],
+            #[cfg(feature = "survival")]
+            per_tte_tad: vec![],
             compartment_states: vec![],
             discrete_rows: Vec::new(),
             #[cfg(feature = "survival")]
@@ -5111,6 +5379,9 @@ pub mod tests {
             sir_diagnostics: None,
             importance_sampling: None,
             saem_objective: None,
+            ofv_is_importance_sampling: false,
+            typical_values: Vec::new(),
+            eta_effect_quantile_ci: Vec::new(),
             impmap_trace: None,
             bayes: None,
             vi: None,
@@ -5160,6 +5431,7 @@ pub mod tests {
             environment: crate::environment::EnvironmentInfo::default(),
             eta_param_info: Vec::new(),
             kappa_param_types: Vec::new(),
+            kappa_distributions: Vec::new(),
             data_bindings: Default::default(),
             theta_transform: Vec::new(),
             theta_lower: Vec::new(),
@@ -5466,10 +5738,12 @@ pub mod tests {
         s0.discrete_rows.push(crate::types::DiscreteObsDiagnostic {
             cmt: 2,
             time: 4.0,
+            model_time: 4.0,
             dv: 1.0,
             pred: 0.5,
             ipred: 0.6,
             iwres: 0.8,
+            row: None,
         });
         let result = minimal_sdtab_result(vec![s0]);
         let mut p0 = sdtab_subject("1", 1, vec![1]);
@@ -5485,6 +5759,376 @@ pub mod tests {
         let cols = sdtab(&result, &population);
         let mixnum = &cols.iter().find(|(n, _)| n == "MIXNUM").expect("MIXNUM").1;
         assert_eq!(mixnum, &vec![2.0, 2.0], "the Gaussian row, then the discrete row");
+    }
+
+    /// #3586 fixture: each subject's Gaussian samples, and one binary record (CMT 3) at
+    /// each sample's engine time. Subject 1: doses at 2, 14 and 26, a record before the
+    /// first dose, the dose at 14 listed first, and a trough listed before the dose at 26
+    /// (one ULP below it, as the reader puts it, #2568). Subject 2: an `SS = 1, II = 12`
+    /// dose at 0. Subject 3: `dose / record / dose` at 10, the first dose and the record
+    /// moved down `RESET_TIE_GAP` by the reader (#3545). Subject 4: a reset occasion whose
+    /// engine clock runs 100 ahead of the written one (engine 110 is written 10).
+    fn discrete_tad_fixture() -> (FitResult, Population) {
+        use crate::types::{DiscreteObsDiagnostic, DoseEvent};
+        let dose = |t: f64| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0);
+        let subjects = vec![
+            (
+                vec![dose(2.0), dose(14.0), dose(26.0)],
+                vec![1.0, 6.0, 14.0, 26f64.next_down(), 30.0],
+                vec![],
+                0.0,
+            ),
+            (
+                vec![DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0)],
+                vec![5.0, 17.0, 29.0],
+                vec![],
+                0.0,
+            ),
+            (vec![dose(10.0 - 1e-10), dose(10.0)], vec![10.0 - 1e-10], vec![], 0.0),
+            (vec![dose(0.0), dose(104.0)], vec![4.0, 110.0], vec![100.0], 100.0),
+        ];
+        let mut results = Vec::new();
+        let mut pop = Vec::new();
+        for (i, (doses, times, resets, shift)) in subjects.into_iter().enumerate() {
+            let id = (i + 1).to_string();
+            let mut s = sdtab_subject(&id, times.len(), vec![1; times.len()]);
+            let mut sr = sdtab_subject_result(&id, times.len());
+            for &t in &times {
+                // The written TIME: the engine clock less the occasion shift past a reset.
+                let raw = if resets.iter().any(|&r| r <= t) { t - shift } else { t };
+                sr.discrete_rows.push(DiscreteObsDiagnostic {
+                    cmt: 3,
+                    time: raw,
+                    model_time: t,
+                    dv: 1.0,
+                    pred: 0.5,
+                    ipred: 0.5,
+                    iwres: 0.0,
+                    row: None,
+                });
+            }
+            s.obs_times = times;
+            s.doses = doses;
+            s.reset_times = resets;
+            pop.push(s);
+            results.push(sr);
+        }
+        let population = Population {
+            subjects: pop,
+            covariate_names: vec![],
+            dv_column: "DV".into(),
+            input_columns: vec![],
+            exclusions: None,
+            warnings: vec![],
+        };
+        (minimal_sdtab_result(results), population)
+    }
+
+    /// `(TAD, TAFD)` of the Gaussian rows, then of the discrete rows, in sdtab order.
+    fn tad_tafd_split(result: &FitResult, population: &Population) -> [(Vec<f64>, Vec<f64>); 2] {
+        let cols = sdtab(result, population);
+        let get = |n: &str| cols.iter().find(|(c, _)| c == n).expect(n).1.clone();
+        let (tad, tafd) = (get("TAD"), get("TAFD"));
+        let g: usize = result.subjects.iter().map(|s| s.n_obs).sum();
+        assert_eq!(tad.len(), 2 * g, "one discrete row per Gaussian row");
+        [(tad[..g].to_vec(), tafd[..g].to_vec()), (tad[g..].to_vec(), tafd[g..].to_vec())]
+    }
+
+    /// #3586: a binary / count sdtab row carries the `TAD` and `TAFD` of a Gaussian
+    /// sample at its engine time, bit for bit, from the same fallback engine.
+    ///
+    /// Dies on: the `TAD` or `TAFD` arm of `append_discrete_rows` back to `NaN`;
+    /// `row.time` read for `row.model_time` (subject 4, whose clocks differ by 100);
+    /// `DataTadTie::RecordOrder` swapped for `DoseGroup` (the record at 14 reads 12, not
+    /// 0); the steady-state branch of `data_tad_at` dropped (subject 2 reads 17 and 29).
+    #[test]
+    fn sdtab_discrete_rows_carry_the_gaussian_tad_and_tafd() {
+        let (result, population) = discrete_tad_fixture();
+        let [(g_tad, g_tafd), (d_tad, d_tafd)] = tad_tafd_split(&result, &population);
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&d_tad), bits(&g_tad), "TAD: discrete {d_tad:?}, Gaussian {g_tad:?}");
+        assert_eq!(bits(&d_tafd), bits(&g_tafd), "TAFD: discrete {d_tafd:?}, Gaussian {g_tafd:?}");
+        // The values themselves, so a change to the shared engine cannot pass as agreement.
+        let want_tad =
+            [f64::NAN, 4.0, 0.0, 26f64.next_down() - 14.0, 4.0, 5.0, 5.0, 5.0, 0.0, 4.0, 6.0];
+        assert_eq!(bits(&d_tad), bits(&want_tad), "{d_tad:?}");
+        let want_tafd =
+            [-1.0, 4.0, 12.0, 26f64.next_down() - 2.0, 28.0, 5.0, 17.0, 29.0, 0.0, 4.0, 6.0];
+        assert_eq!(bits(&d_tafd), bits(&want_tafd), "{d_tafd:?}");
+    }
+
+    /// #3586: when `compute_extra_output_columns` ran (a lag, `[derived]` or `[output]`),
+    /// a discrete row's `TAD` is its `per_discrete_tad` entry, as a Gaussian row's is its
+    /// `per_obs_tad` entry. The fixture's values are unlike the fallback's.
+    ///
+    /// Dies on: `per_discrete_tad` ignored (the row reads the fallback); indexed by
+    /// anything but the row's position in `discrete_rows`.
+    #[test]
+    fn sdtab_discrete_tad_reads_per_discrete_tad() {
+        let (mut result, population) = discrete_tad_fixture();
+        let mut want = Vec::new();
+        for (si, sr) in result.subjects.iter_mut().enumerate() {
+            let lagged: Vec<f64> =
+                (0..sr.n_obs).map(|k| 100.0 * (si + 1) as f64 + k as f64).collect();
+            sr.per_obs_tad = lagged.clone();
+            sr.per_discrete_tad = lagged.clone();
+            want.extend(lagged);
+        }
+        let [(g_tad, _), (d_tad, _)] = tad_tafd_split(&result, &population);
+        assert_eq!(d_tad, want);
+        assert_eq!(g_tad, want, "the Gaussian rows read per_obs_tad alike");
+    }
+
+    /// [`discrete_tad_fixture`] with each discrete row made a time-to-event row at the same
+    /// engine and written time.
+    #[cfg(feature = "survival")]
+    fn tte_tad_fixture() -> (FitResult, Population) {
+        let (mut result, population) = discrete_tad_fixture();
+        for sr in &mut result.subjects {
+            sr.tte_rows = std::mem::take(&mut sr.discrete_rows)
+                .into_iter()
+                .map(|d| crate::types::TteObsDiagnostic {
+                    model_time: d.model_time,
+                    ..tte_row(d.time, 0.0, 0.5)
+                })
+                .collect();
+        }
+        (result, population)
+    }
+
+    /// #3586: a time-to-event sdtab row carries `TAD` and `TAFD` as a discrete row does:
+    /// the Gaussian sample's cells at its engine time, bit for bit.
+    ///
+    /// Dies on: the `TAD` or `TAFD` arm of `append_tte_rows` back to `NaN`; `row.time`
+    /// read for `row.model_time` (subject 4).
+    #[cfg(feature = "survival")]
+    #[test]
+    fn sdtab_tte_rows_carry_the_gaussian_tad_and_tafd() {
+        let (result, population) = tte_tad_fixture();
+        let [(g_tad, g_tafd), (t_tad, t_tafd)] = tad_tafd_split(&result, &population);
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert!(t_tad[1..].iter().all(|t| t.is_finite()), "premise: dosed rows {t_tad:?}");
+        assert_eq!(bits(&t_tad), bits(&g_tad), "TAD: TTE {t_tad:?}, Gaussian {g_tad:?}");
+        assert_eq!(bits(&t_tafd), bits(&g_tafd), "TAFD: TTE {t_tafd:?}, Gaussian {g_tafd:?}");
+    }
+
+    /// #3586: a time-to-event row's `TAD` is its `per_tte_tad` entry when one was computed.
+    ///
+    /// Dies on: `per_tte_tad` ignored.
+    #[cfg(feature = "survival")]
+    #[test]
+    fn sdtab_tte_tad_reads_per_tte_tad() {
+        let (mut result, population) = tte_tad_fixture();
+        let mut want = Vec::new();
+        for (si, sr) in result.subjects.iter_mut().enumerate() {
+            let lagged: Vec<f64> =
+                (0..sr.n_obs).map(|k| 100.0 * (si + 1) as f64 + k as f64).collect();
+            sr.per_obs_tad = lagged.clone();
+            sr.per_tte_tad = lagged.clone();
+            want.extend(lagged);
+        }
+        let [(g_tad, _), (t_tad, _)] = tad_tafd_split(&result, &population);
+        assert_eq!(t_tad, want);
+        assert_eq!(g_tad, want);
+    }
+
+    /// `fixture` with every subject's endpoint rows mirrored as records on CMT `cmt`
+    /// (`record` builds one at an engine time), each labelled `10·subject + k`, its
+    /// Gaussian sample at the same index labelled alike. Returns the labels in sdtab order.
+    fn label_occasions(
+        result: &FitResult, population: &mut Population,
+        record: impl Fn(f64) -> crate::types::ObsRecord,
+    ) -> Vec<f64> {
+        let mut want = Vec::new();
+        for (si, (sr, s)) in result.subjects.iter().zip(&mut population.subjects).enumerate() {
+            let labels: Vec<u32> = (0..sr.n_obs).map(|k| (10 * si + k) as u32).collect();
+            s.obs_records = s.obs_times.iter().map(|&t| record(t)).collect();
+            s.occasions = labels.clone();
+            s.endpoint_occasions = labels.clone();
+            want.extend(labels.iter().map(|&o| f64::from(o)));
+        }
+        want
+    }
+
+    /// The `OCC` column, split into its Gaussian and its endpoint rows.
+    fn occ_split(result: &FitResult, population: &Population) -> (Vec<f64>, Vec<f64>) {
+        let cols = sdtab(result, population);
+        let occ = cols.iter().find(|(c, _)| c == "OCC").expect("OCC column").1.clone();
+        let g: usize = result.subjects.iter().map(|s| s.n_obs).sum();
+        (occ[..g].to_vec(), occ[g..].to_vec())
+    }
+
+    /// #3586: a binary / count sdtab row's `OCC` is its own record's label, as a Gaussian
+    /// sample's is; a record on another CMT at the same time does not share it, and two
+    /// records on the row's CMT and time with different labels leave it blank.
+    ///
+    /// Dies on: the `OCC` arm back to `NaN`; the CMT dropped from the match (the count
+    /// record at subject 1's first time makes that row ambiguous); the disagreement check
+    /// dropped (the first label wins); the length check dropped (a short label vector
+    /// still labels the leading records); `any_occ` blind to `endpoint_occasions` (no
+    /// `OCC` column once only the records carry labels).
+    #[test]
+    fn sdtab_discrete_rows_carry_their_records_occasion() {
+        use crate::types::ObsRecord;
+        let (result, mut population) = discrete_tad_fixture();
+        let record = |t: f64| ObsRecord::DiscreteState { time: t, raw_time: t, state: 1, cmt: 3 };
+        let want = label_occasions(&result, &mut population, record);
+        let (g_occ, d_occ) = occ_split(&result, &population);
+        assert_eq!(g_occ, want);
+        assert_eq!(d_occ, want);
+
+        // Another CMT at subject 1's first time, under another label: no effect.
+        let s0 = &mut population.subjects[0];
+        let t0 = s0.obs_times[0];
+        s0.obs_records.push(ObsRecord::Count { time: t0, raw_time: t0, count: 0, cmt: 4 });
+        s0.endpoint_occasions.push(99);
+        assert_eq!(occ_split(&result, &population).1, want);
+
+        // A second record on CMT 3 at that time, labelled differently: blank; alike: kept.
+        let s0 = &mut population.subjects[0];
+        s0.obs_records.push(record(t0));
+        s0.endpoint_occasions.push(98);
+        let d_occ = occ_split(&result, &population).1;
+        assert!(d_occ[0].is_nan(), "{d_occ:?}");
+        assert_eq!(d_occ[1..], want[1..]);
+        *population.subjects[0].endpoint_occasions.last_mut().unwrap() = 0;
+        assert_eq!(occ_split(&result, &population).1, want);
+
+        // Labels that do not line up with the records label nothing on that subject.
+        let s1 = &mut population.subjects[1];
+        s1.endpoint_occasions.pop();
+        let n0 = result.subjects[0].n_obs;
+        let d_occ = occ_split(&result, &population).1;
+        let n1 = result.subjects[1].n_obs;
+        assert!(d_occ[n0..n0 + n1].iter().all(|o| o.is_nan()), "{d_occ:?}");
+        assert_eq!(d_occ[..n0], want[..n0]);
+        assert_eq!(d_occ[n0 + n1..], want[n0 + n1..]);
+
+        // Labels on the records only: the column is still written.
+        for s in &mut population.subjects {
+            s.occasions.clear();
+        }
+        let (g_occ, d_occ) = occ_split(&result, &population);
+        assert!(g_occ.iter().all(|o| o.is_nan()), "{g_occ:?}");
+        assert_eq!(d_occ[..n0], want[..n0]);
+    }
+
+    /// #3586: a row that carries its data-file row (#3591) reads the label of the record
+    /// from that row, exactly: two records on one CMT at one engine time keep their own
+    /// labels, where the `(CMT, time)` fallback leaves both blank. A row whose data row
+    /// has no record reads blank, not the fallback; a data row behind two records with
+    /// different labels reads blank. A row whose data row holds a record at another engine
+    /// time (a `ROW` from another file layout) reads by `(CMT, time)` instead.
+    ///
+    /// Dies on: the row key dropped (every row takes the fallback: the tied pair reads
+    /// blank); the fallback taken for a missing key (the stray row reads a label); the
+    /// conflict check dropped (the doubled row reads a label); the `(CMT, time)` check on
+    /// a hit dropped (subject 2's first row reads its second record's label).
+    #[test]
+    fn sdtab_endpoint_occ_reads_the_rows_own_record() {
+        use crate::types::ObsRecord;
+        let (mut result, mut population) = discrete_tad_fixture();
+        let record = |t: f64| ObsRecord::DiscreteState { time: t, raw_time: t, state: 1, cmt: 3 };
+        let want = label_occasions(&result, &mut population, record);
+        // Data rows 100, 101, … in record order, on the records and on the rows.
+        let mut next = 100;
+        for (sr, s) in result.subjects.iter_mut().zip(&mut population.subjects) {
+            s.record_rows = (next..next + s.obs_records.len()).collect();
+            for (row, &r) in sr.discrete_rows.iter_mut().zip(&s.record_rows) {
+                row.row = Some(r);
+            }
+            next += s.obs_records.len();
+        }
+        assert_eq!(occ_split(&result, &population).1, want, "keyed by row, as by time");
+
+        // Subject 1's second record moved onto the first's engine time, labels kept.
+        let t0 = population.subjects[0].obs_times[0];
+        population.subjects[0].obs_records[1] = record(t0);
+        result.subjects[0].discrete_rows[1].model_time = t0;
+        let d_occ = occ_split(&result, &population).1;
+        assert_eq!(d_occ[..2], want[..2], "each tied row keeps its own label: {d_occ:?}");
+
+        // A row naming a data row with no record: blank.
+        result.subjects[0].discrete_rows[2].row = Some(9999);
+        let d_occ = occ_split(&result, &population).1;
+        assert!(d_occ[2].is_nan(), "{d_occ:?}");
+
+        // One data row behind two records with different labels: blank.
+        let s = &mut population.subjects[0];
+        s.record_rows[4] = s.record_rows[3];
+        result.subjects[0].discrete_rows[4].row = Some(s.record_rows[3]);
+        let d_occ = occ_split(&result, &population).1;
+        assert!(d_occ[3].is_nan() && d_occ[4].is_nan(), "{d_occ:?}");
+        assert_eq!(d_occ[5..], want[5..]);
+
+        // Subject 2's first row naming the data row of its second record: read by time.
+        let n0 = result.subjects[0].n_obs;
+        let second = population.subjects[1].record_rows[1];
+        result.subjects[1].discrete_rows[0].row = Some(second);
+        let d_occ = occ_split(&result, &population).1;
+        assert_ne!(want[n0], want[n0 + 1], "premise: the two records differ");
+        assert_eq!(d_occ[n0..], want[n0..], "{d_occ:?}");
+    }
+
+    /// The time-to-event twin of [`sdtab_endpoint_occ_reads_the_rows_own_record`]: an
+    /// event and a censor on one CMT at one engine time keep their own labels.
+    ///
+    /// Dies on: `append_tte_rows` passing no row (`r.row` → `None`: the tied pair reads
+    /// blank through the `(CMT, time)` fallback).
+    #[cfg(feature = "survival")]
+    #[test]
+    fn sdtab_tte_occ_reads_the_rows_own_record() {
+        use crate::types::{EventType, ObsRecord};
+        let (mut result, mut population) = tte_tad_fixture();
+        let record = |t: f64, e: EventType| ObsRecord::Event {
+            time: t,
+            event_type: e,
+            entry_time: 0.0,
+            cmt: 4,
+        };
+        let want =
+            label_occasions(&result, &mut population, |t| record(t, EventType::RightCensored));
+        let mut next = 100;
+        for (sr, s) in result.subjects.iter_mut().zip(&mut population.subjects) {
+            s.record_rows = (next..next + s.obs_records.len()).collect();
+            for (row, &r) in sr.tte_rows.iter_mut().zip(&s.record_rows) {
+                row.cmt = 4;
+                row.row = Some(r);
+            }
+            next += s.obs_records.len();
+        }
+        let t0 = population.subjects[0].obs_times[0];
+        population.subjects[0].obs_records[1] = record(t0, EventType::Exact);
+        result.subjects[0].tte_rows[1].model_time = t0;
+        assert_ne!(want[0], want[1], "premise: the tied records differ");
+        let d_occ = occ_split(&result, &population).1;
+        assert_eq!(d_occ, want, "{d_occ:?}");
+    }
+
+    /// #3586: a time-to-event sdtab row's `OCC` is its record's label, and the column is
+    /// written when only endpoint records carry labels.
+    ///
+    /// Dies on: the TTE `OCC` arm back to `NaN`; `any_occ` blind to `endpoint_occasions`
+    /// (no `OCC` column once the Gaussian labels are gone).
+    #[cfg(feature = "survival")]
+    #[test]
+    fn sdtab_tte_rows_carry_their_records_occasion() {
+        use crate::types::{EventType, ObsRecord};
+        let (result, mut population) = tte_tad_fixture();
+        let record = |t: f64| ObsRecord::Event {
+            time: t,
+            event_type: EventType::RightCensored,
+            entry_time: 0.0,
+            cmt: 4,
+        };
+        let want = label_occasions(&result, &mut population, record);
+        assert_eq!(occ_split(&result, &population), (want.clone(), want.clone()));
+        for s in &mut population.subjects {
+            s.occasions.clear();
+        }
+        let (g_occ, t_occ) = occ_split(&result, &population);
+        assert!(g_occ.iter().all(|o| o.is_nan()), "{g_occ:?}");
+        assert_eq!(t_occ, want);
     }
 
     /// `[output] MIXNUM` on a mixture fit (#2784) arrives as an extra column holding the
@@ -5537,10 +6181,12 @@ pub mod tests {
         s0.discrete_rows.push(crate::types::DiscreteObsDiagnostic {
             cmt: 2,
             time: 4.0,
+            model_time: 4.0,
             dv: 1.0,
             pred: 0.5,
             ipred: 0.6,
             iwres: 0.8,
+            row: None,
         });
         let result = minimal_sdtab_result(vec![s0]);
         let population = Population {
@@ -5677,12 +6323,14 @@ pub mod tests {
         crate::types::TteObsDiagnostic {
             cmt: 4,
             time,
+            model_time: time,
             dv,
             coxsnell: dh,
             martingale: dv - dh,
             deviance: -0.5,
             pit: (-dh).exp(),
             npde: f64::NAN,
+            row: None,
         }
     }
 
@@ -5731,10 +6379,12 @@ pub mod tests {
         s0.discrete_rows.push(crate::types::DiscreteObsDiagnostic {
             cmt: 3,
             time: 2.0,
+            model_time: 2.0,
             dv: 1.0,
             pred: 0.5,
             ipred: 0.6,
             iwres: 0.8,
+            row: None,
         });
         s0.tte_rows.push(tte_row(7.0, 1.0, 0.25));
         let mut s1 = sdtab_subject_result("2", 1);
@@ -6092,10 +6742,12 @@ pub mod tests {
         let discrete = |time: f64| crate::types::DiscreteObsDiagnostic {
             cmt: 2,
             time,
+            model_time: time,
             dv: 1.0,
             pred: 0.5,
             ipred: 0.6,
             iwres: 0.8,
+            row: None,
         };
         let s0 = sdtab_subject_result("A", 1);
         let mut s1 = sdtab_subject_result("B7", 2);
@@ -6125,10 +6777,12 @@ pub mod tests {
         s0.discrete_rows.push(crate::types::DiscreteObsDiagnostic {
             cmt: 2,
             time: 3.0,
+            model_time: 3.0,
             dv: 1.0,
             pred: 0.5,
             ipred: 0.6,
             iwres: 0.8,
+            row: None,
         });
         let mut s1 = sdtab_subject_result("B7", 1);
         s1.tte_rows.push(tte_row(5.0, 1.0, 0.5));
@@ -6183,6 +6837,9 @@ pub mod tests {
             mixest: None,
             extra_columns: Vec::new(),
             per_obs_tad: Vec::new(),
+            per_discrete_tad: Vec::new(),
+            #[cfg(feature = "survival")]
+            per_tte_tad: Vec::new(),
             compartment_states: Vec::new(),
             discrete_rows: Vec::new(),
             #[cfg(feature = "survival")]
@@ -8281,6 +8938,7 @@ pub mod tests {
                             kappa_fixed: &r.kappa_fixed,
                             se_kappa: r.se_kappa.as_deref(),
                             kappa_param_types: &r.kappa_param_types,
+                            kappa_distribution_notes: Vec::new(),
                             kappa_weights: &r.kappa_weights,
                             kappa_weight_typical: &r.kappa_weight_typical,
                             kappa_levels: &r.kappa_levels,
@@ -8389,6 +9047,7 @@ pub mod tests {
             param_type: t,
             linked_theta: None,
             individual_param_name: n.to_uppercase(),
+            distribution: None,
         };
         r.eta_param_info =
             vec![info("eta_V", EtaParamType::Additive), info("eta_CL", EtaParamType::LogNormal)];
@@ -8466,6 +9125,7 @@ pub mod tests {
             param_type: EtaParamType::LogNormal,
             linked_theta: None,
             individual_param_name: "Q".into(),
+            distribution: None,
         });
         assert_eq!(eta_type(&both.eta_param_info, "eta_V"), Some(EtaParamType::Custom));
         assert_eq!(eta_type(&both.eta_param_info, "eta_CL"), Some(EtaParamType::LogNormal));
@@ -8834,6 +9494,7 @@ pub mod tests {
             param_type: t,
             linked_theta: th.map(String::from),
             individual_param_name: n.to_uppercase(),
+            distribution: None,
         };
         // Statement order, not `eta_names` order: the type is found by name.
         // Linked θs (#1884 extras) for the additive and both logit ETAs; the
@@ -9012,6 +9673,7 @@ pub mod tests {
                                 .map(|i| names.get(i).and_then(|n| linked(n)))
                                 .collect(),
                             covariance_status: status,
+                            eta_distribution_notes: Vec::new(),
                         };
                         let via_result = OmegaRowsInput::from_result(&r);
                         assert_eq!(via_result.eta_param_types, input.eta_param_types, "{cell}");
@@ -9191,6 +9853,7 @@ pub mod tests {
             param_type: Additive,
             linked_theta: Some(th.into()),
             individual_param_name: "Q".into(),
+            distribution: None,
         };
         r.eta_param_info.push(info("eta_ADD", "TVV"));
         assert_eq!(eta_linked_theta(&r, "eta_ADD").map(|t| t.value), Some(62.5));
@@ -9219,6 +9882,7 @@ pub mod tests {
             omega_init_as_sd: &[],
             eta_linked_thetas: Vec::new(),
             covariance_status: CovarianceStatus::Computed,
+            eta_distribution_notes: Vec::new(),
         };
         let want = "  ETA                  = 0.200000  (SD = 0.4472)  SE = 0.010000\n  \
                     ETA                  = 0.500000  (CV% = 80.5)  SE = N/A\n";
@@ -9393,6 +10057,7 @@ pub mod tests {
             kappa_fixed: &[],
             se_kappa: Some(&se),
             kappa_param_types: &[],
+            kappa_distribution_notes: Vec::new(),
             kappa_weights: &[],
             kappa_weight_typical: &[],
             kappa_levels: &[],

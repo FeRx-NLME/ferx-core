@@ -3774,6 +3774,7 @@ fn the_bounded_profile_is_the_box_constrained_minimum_on_the_adjoint() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_bounded_profile_is_the_box_constrained_minimum_on_fd() {
     bounded_profile_is_the_box_constrained_minimum(false);
 }
@@ -4397,6 +4398,7 @@ fn level_block_gaps(p: &crate::api::PreparedRun) -> (f64, f64, f64, f64) {
 /// response (the held-EBE Hessian), when the ×2 to the OFV is dropped, and when the
 /// slack's `−1` is dropped from `M` (the global fixture only, so it is required).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_exact_level_blocks_are_the_reconverged_fd_ones() {
     on_fit_pool(|| {
         for (name, p) in g2_fixtures() {
@@ -6142,7 +6144,7 @@ fn escape_floor_holds_a_profiled_fit_against_its_start() {
     let p = prep(F2, F2_DATA, Some(2), |t| t);
     let o = FitOptions { run_covariance_step: false, ..options(&p) };
     let run = |shift: Option<f64>| {
-        crate::estimation::floor_escape::escape_floor(
+        crate::estimation::floor_escape::escape_floor_unsettled(
             &p.init_params,
             &o,
             p.population.subjects.len(),

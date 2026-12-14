@@ -55,6 +55,38 @@ fn prepared() -> (CompiledModel, Population) {
 }
 
 #[test]
+fn density_kappas_are_redrawn_once_per_level_group() {
+    use rand::SeedableRng;
+
+    let (mut model, population) = prepared();
+    model.kappa_densities.push(crate::stats::eta_density::EtaDensity {
+        kind: crate::stats::eta_density::DensityKind::Logistic,
+        etas: vec![1],
+        shape_thetas: Vec::new(),
+        trunc: None,
+        margins: Vec::new(),
+        log_anchors: Vec::new(),
+    });
+    let draw = KappaDraw::of(&model, &population.subjects[0]).unwrap();
+    let params = &model.default_params;
+    let factor = KappaDraw::factor(&model, params.omega_iov.as_ref().unwrap());
+    let mut gaussian_rng = rand::rngs::StdRng::seed_from_u64(2669);
+    let mut density_rng = rand::rngs::StdRng::seed_from_u64(2669);
+    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
+    let gaussian = draw.draw(&factor, normal, &mut gaussian_rng);
+    let density = draw.draw_effects(&model, params, &factor, normal, &mut density_rng, None);
+    assert_ne!(density[0][1].to_bits(), gaussian[0][1].to_bits());
+    assert_eq!(density[0][1].to_bits(), density[1][1].to_bits());
+    assert_eq!(density[0][1].to_bits(), density[4][1].to_bits());
+    assert_eq!(density[2][1].to_bits(), density[3][1].to_bits());
+    assert_ne!(density[0][1].to_bits(), density[2][1].to_bits());
+    for (got, was) in density.iter().zip(&gaussian) {
+        assert_eq!(got[0].to_bits(), was[0].to_bits());
+        assert_eq!(got[2].to_bits(), was[2].to_bits());
+    }
+}
+
+#[test]
 fn every_record_gets_the_id_of_its_full_label_path() {
     let (_, p) = prepared();
     let s = &p.subjects[0];

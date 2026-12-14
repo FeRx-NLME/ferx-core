@@ -464,6 +464,7 @@ const ODE_TWIN_TAIL: &str = "\
 ";
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn michaelis_menten_elimination_is_the_hand_written_ode_model() {
     let generated = edited(vec![ModelEdit::SetStructural(
         StructuralSpec::new(

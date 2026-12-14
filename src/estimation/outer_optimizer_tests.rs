@@ -4347,25 +4347,44 @@ fn the_subjects_a_cold_solve_lost_are_the_material_ones_largest_first() {
 #[test]
 fn the_start_dependence_warning_names_the_subjects() {
     let ids: Vec<String> = ["53", "250"].map(String::from).to_vec();
-    let w = ebe_start_dependence_warning(4312.0927, 4309.7737, &ids).expect("2.3 is material");
+    let w = ebe_start_dependence_warning(4312.0927, 4309.7737, &ids, 0).expect("2.3 is material");
     assert!(w.contains("2.3190 OFV units worse"), "{w}");
     assert!(w.contains("(4312.0927 vs the reported 4309.7737), on 2 subjects (53, 250)."), "{w}");
     assert!(w.contains("lowest-scoring candidate, subject by subject"), "{w}");
 
-    let one = ebe_start_dependence_warning(4312.0927, 4309.7737, &ids[..1]).unwrap();
+    let one = ebe_start_dependence_warning(4312.0927, 4309.7737, &ids[..1], 0).unwrap();
     assert!(one.contains("on 1 subject (53)."), "{one}");
 
-    let nobody = ebe_start_dependence_warning(4312.0927, 4309.7737, &[]).unwrap();
+    let nobody = ebe_start_dependence_warning(4312.0927, 4309.7737, &[], 0).unwrap();
     assert!(nobody.contains("4309.7737). The reported fit"), "{nobody}");
     assert!(!nobody.contains(", on "), "{nobody}");
 
     // The list is capped, and the count still covers everyone.
     let many: Vec<String> = (0..12).map(|i| i.to_string()).collect();
-    let w = ebe_start_dependence_warning(4312.0927, 4309.7737, &many).unwrap();
+    let w = ebe_start_dependence_warning(4312.0927, 4309.7737, &many, 0).unwrap();
     assert!(w.contains("on 12 subjects (0, 1, 2, 3, 4, 5, 6, 7, 8, 9 and 2 more)."), "{w}");
 
     // A reproduction stays silent even with names in hand.
-    assert!(ebe_start_dependence_warning(4309.7737, 4309.7737, &ids).is_none());
+    assert!(ebe_start_dependence_warning(4309.7737, 4309.7737, &ids, 0).is_none());
+
+    // #3588: subjects given back their held EBEs are said, and only when there are some.
+    assert!(w.contains("re-solving them cold scores 2.3190"), "{w}");
+    assert!(!w.contains("giving"), "{w}");
+    let one = ebe_start_dependence_warning(4312.0927, 4309.7737, &ids, 1).unwrap();
+    assert!(
+        one.contains(
+            "re-solving them cold (after giving 1 subject back the optimizer's EBE on the same \
+             mode) scores 2.3190"
+        ),
+        "{one}"
+    );
+    let three = ebe_start_dependence_warning(4312.0927, 4309.7737, &ids, 3).unwrap();
+    assert!(
+        three.contains("(after giving 3 subjects back the optimizer's EBEs on the same modes)"),
+        "{three}"
+    );
+    let nf = ebe_start_dependence_warning(f64::NAN, 4309.7737, &ids, 3).unwrap();
+    assert!(!nf.contains("giving"), "a non-finite cold solve kept nobody it can speak of: {nf}");
 }
 
 /// The #2013 warning names EBEs the cold solve moved. A subject another candidate
@@ -4378,6 +4397,7 @@ fn the_screen_warning_keeps_every_subject_still_on_its_cold_ebes() {
         reported: (Vec::new(), Vec::new(), Vec::new(), 0.0),
         cold_lost_ids: lost.iter().map(|s| s.to_string()).collect(),
         cold_replaced,
+        warm_kink_stall_ids: Vec::new(),
     };
     let moved = || vec!["53".to_string(), "504".to_string()];
     let mut ids = moved();
@@ -4389,6 +4409,59 @@ fn the_screen_warning_keeps_every_subject_still_on_its_cold_ebes() {
     let mut ids = moved();
     pick(&[], true).retain_cold_reported(&mut ids);
     assert!(ids.is_empty());
+}
+
+/// #3205: `W_EBE_NOT_STATIONARY` names a cold stall where the cold EBE is still reported, and a
+/// warm one where the warm re-solve's replaced it, in population order; a subject the cold
+/// solve lost is not named for its cold stall.
+#[test]
+fn the_unchecked_stall_names_follow_the_reported_ebes() {
+    let mut population = make_population(4);
+    for (s, id) in population.subjects.iter_mut().zip(["1", "2", "3", "4"]) {
+        s.id = id.to_string();
+    }
+    let strings = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+    let pick = |lost: &[&str], cold_replaced: bool, warm: &[&str]| FinalPick {
+        reported: (Vec::new(), Vec::new(), Vec::new(), 0.0),
+        cold_lost_ids: strings(lost),
+        cold_replaced,
+        warm_kink_stall_ids: strings(warm),
+    };
+    let cold = strings(&["3", "1"]);
+    // 1 lost its cold EBE to a warm one that stalled too; 3 is still on its cold EBE; 4's warm
+    // replacement stalled.
+    assert_eq!(
+        pick(&["1", "4"], false, &["4", "1"]).reported_kink_stall_ids(&population, &cold),
+        ["1", "3", "4"]
+    );
+    // 1's cold EBE lost to one that did not stall: not named.
+    assert_eq!(pick(&["1"], false, &[]).reported_kink_stall_ids(&population, &cold), ["3"]);
+    // AGQ, a whole other candidate won: only its stalls.
+    assert_eq!(pick(&[], true, &["2"]).reported_kink_stall_ids(&population, &cold), ["2"]);
+}
+
+/// #3205: which of the warm re-solve's stalls the reported EBEs carry. Candidates are cold (0),
+/// warm (1), held (2) and the per-subject one (3). Subjects 1-3 stalled in the warm solve.
+#[test]
+fn the_warm_stalls_named_are_those_of_subjects_it_reports_for_a_lost_cold_ebe() {
+    let mut population = make_population(4);
+    for (s, id) in population.subjects.iter_mut().zip(["1", "2", "3", "4"]) {
+        s.id = id.to_string();
+    }
+    let warm: Vec<String> = ["1", "2", "3"].iter().map(|s| s.to_string()).collect();
+    let lost: Vec<String> = ["1", "3", "4"].iter().map(|s| s.to_string()).collect();
+    let named = |pick, per_subject: Option<&[usize]>, cold_lost: Option<&[String]>| {
+        warm_reported_stalls(&population, pick, per_subject, cold_lost, &warm)
+    };
+    // The warm candidate won whole: its stalls on subjects whose cold EBE lost (2 did not).
+    assert_eq!(named(1, None, Some(&lost)), ["1", "3"]);
+    // Cold or held won whole: none of the warm solve's.
+    assert!(named(0, None, Some(&lost)).is_empty());
+    assert!(named(2, None, Some(&lost)).is_empty());
+    // Per subject: 1 from warm, 2 from warm (cold not lost), 3 from held, 4 from warm (no stall).
+    assert_eq!(named(3, Some(&[1, 1, 2, 1]), Some(&lost)), ["1"]);
+    // AGQ (no per-subject terms): the warm candidate's win replaces every subject.
+    assert_eq!(named(1, None, None), ["1", "2", "3"]);
 }
 
 #[test]
@@ -4410,10 +4483,10 @@ fn a_non_finite_cold_solve_is_its_own_verdict() {
 fn the_start_dependence_warning_reports_what_was_measured() {
     // Silent when the cold solve reproduces the reported objective — this is what keeps
     // the warning off ordinary fits.
-    assert!(ebe_start_dependence_warning(-174.91, -174.91, &[]).is_none());
-    assert!(ebe_start_dependence_warning(-200.0, -174.91, &[]).is_none());
+    assert!(ebe_start_dependence_warning(-174.91, -174.91, &[], 0).is_none());
+    assert!(ebe_start_dependence_warning(-200.0, -174.91, &[], 0).is_none());
 
-    let w = ebe_start_dependence_warning(-167.95, -174.91, &[]).expect("6.96 is material");
+    let w = ebe_start_dependence_warning(-167.95, -174.91, &[], 0).expect("6.96 is material");
     assert!(w.contains("6.9600"), "the gap belongs in the message: {w}");
     assert!(w.contains("-167.9500") && w.contains("-174.9100"), "{w}");
     // It must not diagnose multimodality on its own: the regression fixture for this
@@ -4426,7 +4499,7 @@ fn the_start_dependence_warning_reports_what_was_measured() {
     );
 
     // The non-finite arm gets its own message, and it is not silent.
-    let nf = ebe_start_dependence_warning(f64::NAN, -174.91, &[]).expect("NaN must be reported");
+    let nf = ebe_start_dependence_warning(f64::NAN, -174.91, &[], 0).expect("NaN must be reported");
     assert!(nf.contains("non-finite objective"), "{nf}");
 
     // Both arms carry the token that classifies them, so a consumer branching on
@@ -4577,7 +4650,8 @@ fn a_basin_shift_restart_is_adopted_on_a_tie_but_never_on_a_worse_objective() {
 #[test]
 fn the_basin_shift_messages_report_what_was_measured() {
     use BasinShiftReport::{Cold, ColdRestartable, Warm};
-    let w = ebe_basin_shift_warning(-143.472619, -141.731784, 1.740835, Some(1), ColdRestartable);
+    let w =
+        ebe_basin_shift_warning(-143.472619, -141.731784, 1.740835, Some(1), ColdRestartable, 0);
     assert!(w.contains("1.7408 OFV units *lower*"), "{w}");
     assert!(w.contains("(-143.4726 vs -141.7318)"), "{w}");
     assert!(w.contains("1 subject's EBEs stayed in a higher"), "{w}");
@@ -4585,21 +4659,21 @@ fn the_basin_shift_messages_report_what_was_measured() {
     assert!(w.contains("Refit starting from these estimates"), "{w}");
     assert!(w.contains("raise `maxiter`"), "{w}");
     assert!(
-        ebe_basin_shift_warning(784.33, 872.70, 88.37, Some(4), ColdRestartable)
+        ebe_basin_shift_warning(784.33, 872.70, 88.37, Some(4), ColdRestartable, 0)
             .contains("4 subjects' EBEs"),
         "plural count"
     );
     // The count is unavailable (AGQ, or a held state from another point): the sentence
     // still parses, and does not invent a number.
-    let unknown = ebe_basin_shift_warning(784.33, 872.70, 88.37, None, ColdRestartable);
+    let unknown = ebe_basin_shift_warning(784.33, 872.70, 88.37, None, ColdRestartable, 0);
     assert!(unknown.contains("some subjects' EBEs stayed"), "{unknown}");
     // #2097: the two paths with no restart. Neither offers `maxiter` as a remedy, and each
     // names the objective it actually reports: the trust region the cold one, Gauss–Newton
     // its own warm one.
-    let cold = ebe_basin_shift_warning(784.33, 872.70, 88.37, Some(4), Cold);
+    let cold = ebe_basin_shift_warning(784.33, 872.70, 88.37, Some(4), Cold, 0);
     assert!(cold.contains("not the objective now reported"), "{cold}");
     assert!(cold.ends_with("starts in the lower modes."), "{cold}");
-    let warm = ebe_basin_shift_warning(784.33, 872.70, 88.37, Some(4), Warm);
+    let warm = ebe_basin_shift_warning(784.33, 872.70, 88.37, Some(4), Warm, 0);
     assert!(!warm.contains("not the objective now reported"), "{warm}");
     assert!(warm.contains("the reported OFV and EBEs are still that surrogate's"), "{warm}");
     assert!(warm.ends_with("starts in the lower modes."), "{warm}");
@@ -4607,6 +4681,19 @@ fn the_basin_shift_messages_report_what_was_measured() {
     let entry = crate::types::classify_warning(&w);
     assert_eq!(entry.category, crate::types::WarningCode::EbeStartDependent);
     assert_eq!(entry.severity, crate::types::WarningSeverity::Warning);
+
+    // #3588: subjects given back their held EBEs are said, and only when there are some.
+    assert!(w.contains("cold at the final parameters scores 1.7408"), "{w}");
+    let kept = |n| ebe_basin_shift_warning(784.33, 872.70, 88.37, Some(4), Warm, n);
+    assert!(
+        kept(1).contains(
+            "cold at the final parameters (after giving 1 subject back the optimizer's EBE on \
+             the same mode) scores 88.3700"
+        ),
+        "{}",
+        kept(1)
+    );
+    assert!(kept(2).contains("giving 2 subjects back the optimizer's EBEs"), "{}", kept(2));
 
     let r = basin_shift_restart_warning(-143.472619, 47, false);
     assert!(r.contains("cold OFV = -143.472619 after 47 evaluations"), "{r}");
@@ -4700,6 +4787,55 @@ fn the_screen_moved_warning_names_the_subjects_and_the_switch() {
     );
 }
 
+/// #3205: the unchecked-stall warning, one assertion per sentence a reader acts on (what was
+/// accepted and why it is suspect, what depends on it, the two causes, and when the escape that
+/// would have checked it runs), plus its count, its cap, its silence and its category.
+#[test]
+fn the_unchecked_stall_warning_names_the_subjects_and_when_the_escape_runs() {
+    let ids = |n: usize| -> Vec<String> { (1..=n).map(|i| format!("S{i}")).collect() };
+    assert!(ebe_not_stationary_warning(&[]).is_none());
+
+    let one = ebe_not_stationary_warning(&ids(1)).unwrap();
+    assert!(one.starts_with("W_EBE_NOT_STATIONARY: "), "{one}");
+    assert!(
+        one.contains("estimates of 1 subject (S1) were accepted where the inner search stalled"),
+        "{one}"
+    );
+    assert!(
+        one.contains(
+            "at a gradient norm of 1 or more, and the point was not checked for a minimum"
+        ),
+        "{one}"
+    );
+    assert!(one.contains("objective contributions and the diagnostics built on them"), "{one}");
+    assert!(one.contains("(a clipped prediction) the stall is a kink"), "{one}");
+    assert!(
+        one.contains("under `gradient = fd` on a smooth one it can be the gradient's"),
+        "{one}"
+    );
+    assert!(one.contains("only on an analytic inner gradient, where the model supports"), "{one}");
+    assert!(one.contains("no detected kink only with `inner_kick = true`"), "{one}");
+    assert!(one.ends_with("and at most 25 times per solve."), "{one}");
+    let entry = crate::types::classify_warning(&one);
+    assert_eq!(entry.category, crate::types::WarningCode::EbeNotStationary);
+    assert_eq!(entry.severity, crate::types::WarningSeverity::Warning);
+
+    let two = ebe_not_stationary_warning(&ids(2)).unwrap();
+    assert!(two.contains("of 2 subjects (S1, S2) were"), "{two}");
+
+    // At the cap every ID is listed; one past it, the last is counted instead.
+    let cap = WARNING_ID_LIST_CAP;
+    let at = ebe_not_stationary_warning(&ids(cap)).unwrap();
+    assert!(at.contains(&format!("S{cap})")) && !at.contains(" more)"), "{at}");
+    let past = ebe_not_stationary_warning(&ids(cap + 2)).unwrap();
+    assert!(
+        past.contains(&format!("{} subjects (S1, ", cap + 2))
+            && past.contains(&format!("S{cap} and 2 more)"))
+            && !past.contains(&format!("S{}", cap + 1)),
+        "{past}"
+    );
+}
+
 #[test]
 fn plateau_but_inconsistent_cold_restart_is_not_converged() {
     // SS-oral warm-start artifact: the OFV trace could look flat, yet the cold
@@ -4734,6 +4870,99 @@ fn a_plateau_rejected_on_consistency_says_why() {
     assert_eq!(cold_consistency_rejection_warning(Some(best), best + 0.2), None);
     assert_eq!(cold_consistency_rejection_warning(Some(best), best - 1.0), None);
     assert_eq!(cold_consistency_rejection_warning(None, best), None);
+}
+
+/// #2713: the probe sees a discontinuity within its step, and only there. CL doubles as TVCL
+/// falls through 4.0, so a move down from just above it crosses the jump and a move up does not.
+/// Dies if the two ends are scored at one point, or if the step ignores the gradient's sign.
+#[test]
+fn objective_jumps_sees_a_discontinuity_the_step_crosses() {
+    let (_, pop) = two_cpt_iv_fixture();
+    let model = crate::parse_model_string(
+        "[parameters]
+  theta TVCL(4.0000001, 0.1, 100.0)
+  theta TVV(20.0, 1.0, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP ~ 0.1 (sd)
+[individual_parameters]
+  CL = (if (TVCL < 4.0) 2.0 * TVCL else TVCL) * exp(ETA_CL)
+  V = TVV
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[error_model]
+  DV ~ proportional(PROP)
+",
+    )
+    .unwrap();
+    let init = &model.default_params;
+    let x = pack_params(init);
+    let modes = vec![DVector::zeros(1); pop.subjects.len()];
+    let changes = |slope: f64| {
+        let mut g = vec![0.0; x.len()];
+        g[0] = slope;
+        objective_jumps(
+            &model,
+            &pop,
+            init,
+            &x,
+            &g,
+            &modes,
+            &compute_bounds(init),
+            &FitOptions::default(),
+        )
+    };
+    let (down, up) = (changes(5.0).unwrap(), changes(-5.0).unwrap());
+    assert_eq!((down.len(), up.len()), (pop.subjects.len(), pop.subjects.len()));
+    assert!(down.iter().any(|c| c.abs() > JUMP_MIN), "{down:?}");
+    assert!(up.iter().all(|c| c.abs() < 1e-3), "{up:?}");
+    assert!(changes(0.0).is_none());
+    assert!(changes(f64::NAN).is_none());
+}
+
+/// Both sides of the warning's gate; a non-finite change counts as a jump.
+#[test]
+fn the_objective_jump_warning_names_jumps_only_where_there_are_some() {
+    let jumped = objective_jump_warning(&[0.001, -1.7, f64::NAN, 0.0]);
+    let smooth = objective_jump_warning(&[0.001, -0.009]);
+    assert!(jumped.contains("2 of 4 subjects") && jumped.contains("1e-6"), "{jumped}");
+    assert!(jumped.contains("`ode_reltol`") && !jumped.contains("do not explain"), "{jumped}");
+    assert!(smooth.contains("do not explain it") && !smooth.contains("`ode_reltol`"), "{smooth}");
+    assert!(objective_jump_warning(&[0.5, 1.7]).contains("largest 1.7000"));
+    for w in [&jumped, &smooth] {
+        let entry = crate::types::classify_warning(w);
+        assert_eq!(entry.category, crate::types::WarningCode::Convergence, "{w}");
+    }
+}
+
+/// #2713, the wiring: an unconverged NLopt `Failure` reports on jumps, a stop by another
+/// status does not.
+#[test]
+fn an_unconverged_line_search_failure_reports_on_objective_jumps() {
+    let (mut model, pop) = two_cpt_iv_fixture();
+    let opts = options_2506(crate::types::Optimizer::NloptLbfgs);
+    let init = model.default_params.clone();
+    for failure in [true, false] {
+        model.name = format!("objective_jump_report_2713_{failure}");
+        forced_stop_at_start::set(&model.name, None, false);
+        FORCED_STOP_PLATEAU.with(|c| c.set(failure.then_some(0.0)));
+        let (result, _) = optimize_nlopt_attempt_probed(
+            &model,
+            &pop,
+            &init,
+            &opts,
+            false,
+            &OuterFdDeclineLog::new(pop.subjects.len()),
+            None,
+            None,
+            &[],
+            false,
+            None,
+        );
+        FORCED_STOP_PLATEAU.with(|c| c.set(None));
+        assert!(!result.converged, "fixture precondition");
+        let n = result.warnings.iter().filter(|w| w.contains("line search failed")).count();
+        assert_eq!(n, usize::from(failure), "{:?}", result.warnings);
+    }
 }
 
 #[test]
@@ -13170,7 +13399,7 @@ fn reporting_fd_gradient_probes_start_at_iov_mode_kappa_correlation() {
 /// evaluation is adopted, so the warm trajectory improves across evaluations while the
 /// cold re-solve, one BFGS step from 0, cannot follow (measured on macOS arm64: the cold
 /// re-solve 0.13 OFV above the incumbent on `warfarin_iov`, 3752 on `nested_levels_3`).
-/// The test asserts the arm ran — the readout's last two passes are cold, then seeded —
+/// The test asserts the arm ran — the readout's two passes are cold, then seeded —
 /// before it checks the seed, so a fixture that stops reaching it fails as such.
 fn assert_seeded_readout_starts_at_incumbent(
     label: &str, (model, pop, opts): (CompiledModel, Population, FitOptions),
@@ -13189,12 +13418,14 @@ fn assert_seeded_readout_starts_at_incumbent(
     });
     assert!(fit.ofv.is_finite(), "{label}: OFV {}", fit.ofv);
     let pass = |k: usize| -> Vec<_> { rec.passes.iter().filter(|p| p.pass == k).collect() };
-    let seeded = rec.passes.iter().map(|p| p.pass).max().expect("passes ran");
+    // The objective-jump report on a failed line search (#2713) runs two passes after the readout.
+    let after = 2 * usize::from(fit.warnings.iter().any(|w| w.contains("line search failed")));
+    let seeded = rec.passes.iter().map(|p| p.pass).max().expect("passes ran") - after;
     let (cold, warm) = (pass(seeded - 1), pass(seeded));
     assert!(
         cold.iter().all(|p| p.init.is_none()) && warm.iter().all(|p| p.init.is_some()),
-        "{label}: fixture: the readout must run cold and then seeded (the #833 arm); the \
-         last two passes were handed {:?} / {:?}",
+        "{label}: fixture: the readout must run cold and then seeded (the #833 arm); its \
+         two passes were handed {:?} / {:?}",
         cold.iter().map(|p| p.init.is_some()).collect::<Vec<_>>(),
         warm.iter().map(|p| p.init.is_some()).collect::<Vec<_>>(),
     );
@@ -14525,7 +14756,7 @@ mod above_start {
         let (model, pop, opts) = one_cpt_iv();
         let has = |r: &OuterResult| r.warnings.iter().any(|w| w.starts_with(ABOVE_START_TOKEN));
         let fit_shifted = |shift: f64| {
-            crate::estimation::floor_escape::escape_floor(
+            crate::estimation::floor_escape::escape_floor_unsettled(
                 &model.default_params,
                 &opts,
                 pop.subjects.len(),
@@ -15141,6 +15372,65 @@ fn a_verified_start_takes_every_point_field_from_the_lower_run() {
         assert_eq!(result.n_iterations, 2, "both runs' evaluations count");
         assert_eq!(result.stationary_start, start_wins);
         assert_eq!(result.left_init, Some(!start_wins));
+    }
+}
+
+/// #2904: a start-dependence warning names the EBEs of the point it was raised at, so under
+/// `verified_start_result` it follows the reported point; every other warning (the verdict,
+/// the budget, the covariance step's) stays the probe's. Measured on the ODE twin of
+/// `tests/fixtures/flip_flop_pop`, whose restart leg's probe loses to its restart: the restart's
+/// own warning names 8 subjects at the point reported, the probe's names 7.
+#[test]
+fn a_verified_start_keeps_the_reported_points_own_ebe_start_dependence_warning() {
+    let (model, pop) = two_cpt_iv_fixture();
+    let opts = options_2506(crate::types::Optimizer::NloptLbfgs);
+    let run = |warnings: Vec<String>| OuterResult {
+        warnings,
+        ..evaluate_at_initial_params(&model, &pop, &model.default_params, &opts)
+    };
+    let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    // The real texts: #833's cold re-solve worse, #2013's screen moved, #1565's basin shift.
+    let worse = |who: &[&str]| ebe_start_dependence_warning(-90.0, -100.0, &ids(who), 0).unwrap();
+    let moved = |who: &[&str]| ebe_screen_moved_warning(&ids(who)).unwrap();
+    let shift = ebe_basin_shift_warning(-110.0, -100.0, 10.0, Some(1), BasinShiftReport::Cold, 0);
+    let verdict = "Outer optimization did not converge".to_string();
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    for start_wins in [true, false] {
+        let (unmoved_point, probe_point) = (worse(&["A", "B"]), worse(&["A"]));
+        let result = verified_start_result(
+            run(vec![probe_point.clone(), verdict.clone()]),
+            !start_wins,
+            run(vec![unmoved_point.clone()]),
+            start_wins,
+        );
+        let want = if start_wins { &unmoved_point } else { &probe_point };
+        assert_eq!(
+            sorted(result.warnings),
+            sorted(vec![want.clone(), verdict.clone()]),
+            "start wins = {start_wins}: the reported point's own warning, the probe's verdict"
+        );
+    }
+    // The unmoved point wins and raised none (its cold re-solve reproduces): the probe's, about
+    // its own point, is dropped; the screen-moved form follows the point like the other.
+    let result = verified_start_result(
+        run(vec![worse(&["A"]), moved(&["A"]), verdict.clone()]),
+        false,
+        run(vec![moved(&["A", "B"])]),
+        true,
+    );
+    assert_eq!(sorted(result.warnings), sorted(vec![moved(&["A", "B"]), verdict.clone()]));
+    let result = verified_start_result(run(vec![worse(&["A"])]), false, run(vec![]), true);
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    // The basin-shift warning states the verdict ("not reported as converged"), which is the
+    // probe's, so the unmoved run's is not carried in whichever point wins. (A verified probe
+    // never carries one of its own: `start_probe_verdict` needs `probe.converged`, and the
+    // basin shift demotes it.)
+    for start_wins in [true, false] {
+        let result = verified_start_result(run(vec![]), true, run(vec![shift.clone()]), start_wins);
+        assert!(result.warnings.is_empty(), "start wins = {start_wins}: {:?}", result.warnings);
     }
 }
 
@@ -16924,6 +17214,7 @@ mod guard_stop {
             hard_reject: true,
             screen_moved: false,
             twin_moved: false,
+            kink_stall: false,
             iov_scan_moved: false,
             ipreds: None,
         };
@@ -17015,6 +17306,7 @@ mod guard_stop {
             hard_reject: false,
             screen_moved: false,
             twin_moved: false,
+            kink_stall: false,
             iov_scan_moved: false,
             ipreds: None,
         };

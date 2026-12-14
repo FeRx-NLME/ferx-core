@@ -26,6 +26,7 @@ count_simulate_roundtrip
 ctmm_repelled_plan_routing
 ctmm_time_dependent_pk
 dcm_export_predict
+discrete_tad
 dose_compartment_routing
 dtmm_nonmem_anchor
 endpoint_lead_clock_nonmem_anchor
@@ -42,7 +43,10 @@ nn_regularization
 non_gaussian_eta_convergence
 non_gaussian_score
 npde_tte_fit
+ode_abstol_data_scale
 one_snapshot_dose_reads_survival
+pkrtte_fwd_nonmem_anchor
+pkrtte_ode_smoke
 pktte_ebe_nonmem_anchor
 pktte_prestart_entry
 pktte_tdep_nonmem_anchor
@@ -51,12 +55,16 @@ predict_survival_at_etas
 profiled_levels_correlation_fits
 profiled_levels_fits
 record_clock_nonmem_anchor
+reset_band_dose_nonmem_anchor
 reset_clock_nonmem_anchor
+reset_record_tie_nonmem_anchor
 rtte_survfit_reference
 sampler_covariance_non_gaussian
+source_row
 ss_chz_nonmem_anchor
 survival_time_dependent_pk
 tte_convergence
+tte_dose_tie_nonmem_anchor
 tte_exponential_ebe_nonmem_anchor
 tte_inner_fd_warning
 tte_ode_solve_failed
