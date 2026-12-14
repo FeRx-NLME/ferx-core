@@ -31496,11 +31496,7 @@ pub fn rewrite_push_time_to_slot(stmts: &mut [Statement], time_slot: usize) {
                 // A condition is AST, not bytecode: a recording compiles it with `TIME` read
                 // from the thread-local, which holds 0.0 there, so its arm froze (#3514).
                 for (cond, body) in branches.iter_mut() {
-                    visit_condition_nodes_mut(cond, &mut |e| {
-                        if matches!(e, Expression::Time) {
-                            *e = Expression::VariableIdx(time_slot);
-                        }
-                    });
+                    visit_condition_nodes_mut(cond, &mut |e| time_to_slot(e, time_slot));
                     rewrite_push_time_to_slot(body, time_slot);
                 }
                 if let Some(eb) = else_body.as_deref_mut() {
@@ -31509,6 +31505,13 @@ pub fn rewrite_push_time_to_slot(stmts: &mut [Statement], time_slot: usize) {
             }
             _ => {}
         }
+    }
+}
+
+/// A `TIME` node becomes a read of the time slot (#3514).
+fn time_to_slot(e: &mut Expression, time_slot: usize) {
+    if matches!(e, Expression::Time) {
+        *e = Expression::VariableIdx(time_slot);
     }
 }
 
