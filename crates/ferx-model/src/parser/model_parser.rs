@@ -4274,6 +4274,23 @@ pub fn register_referenced_covariates(
     referenced.sort();
 }
 
+/// Register the covariates an endpoint block (`[event_model]`, `[binary_model]`,
+/// `[count_model]`, `[markov_model]`) reads, and record each one nothing earlier
+/// registered in `endpoint_only_covariates`: the Gaussian prediction does not read it
+/// (#3621 review round 3). The endpoint blocks register after every Gaussian consumer.
+#[cfg(feature = "survival")]
+fn register_endpoint_covariates(
+    referenced: &mut Vec<String>, endpoint_only: &mut Vec<String>,
+    covs: impl IntoIterator<Item = String>,
+) {
+    for cov in covs {
+        if !referenced.contains(&cov) {
+            endpoint_only.push(cov.clone());
+            referenced.push(cov);
+        }
+    }
+}
+
 /// Parse a full model string including all optional blocks.
 pub fn parse_full_model(content: &str) -> Result<ParsedModel, String> {
     parse_full_model_with(content, &ParseBindings::default())
@@ -7488,11 +7505,11 @@ pub fn parse_full_model_with(
             model.endpoints.insert(cmt, endpoint);
             // Union covariate names from [event_model] expressions into the model's
             // covariate set so they appear in the covariate table and validation warnings.
-            for cov in event_covs {
-                if !model.referenced_covariates.contains(&cov) {
-                    model.referenced_covariates.push(cov);
-                }
-            }
+            register_endpoint_covariates(
+                &mut model.referenced_covariates,
+                &mut model.indiv_param_partials.endpoint_only_covariates,
+                event_covs,
+            );
             event_model_used_thetas.extend(blk_thetas);
             event_model_used_etas.extend(blk_etas);
         }
@@ -7525,11 +7542,11 @@ pub fn parse_full_model_with(
                 ));
             }
             model.endpoints.insert(cmt, endpoint);
-            for cov in bin_covs {
-                if !model.referenced_covariates.contains(&cov) {
-                    model.referenced_covariates.push(cov);
-                }
-            }
+            register_endpoint_covariates(
+                &mut model.referenced_covariates,
+                &mut model.indiv_param_partials.endpoint_only_covariates,
+                bin_covs,
+            );
             event_model_used_thetas.extend(blk_thetas);
             event_model_used_etas.extend(blk_etas);
         }
@@ -7562,11 +7579,11 @@ pub fn parse_full_model_with(
                 ));
             }
             model.endpoints.insert(cmt, endpoint);
-            for cov in cnt_covs {
-                if !model.referenced_covariates.contains(&cov) {
-                    model.referenced_covariates.push(cov);
-                }
-            }
+            register_endpoint_covariates(
+                &mut model.referenced_covariates,
+                &mut model.indiv_param_partials.endpoint_only_covariates,
+                cnt_covs,
+            );
             event_model_used_thetas.extend(blk_thetas);
             event_model_used_etas.extend(blk_etas);
         }
@@ -7613,11 +7630,11 @@ pub fn parse_full_model_with(
                     ));
                 }
                 model.endpoints.insert(cmt, endpoint);
-                for cov in ctmm_covs {
-                    if !model.referenced_covariates.contains(&cov) {
-                        model.referenced_covariates.push(cov);
-                    }
-                }
+                register_endpoint_covariates(
+                    &mut model.referenced_covariates,
+                    &mut model.indiv_param_partials.endpoint_only_covariates,
+                    ctmm_covs,
+                );
                 event_model_used_thetas.extend(blk_thetas);
                 event_model_used_etas.extend(blk_etas);
             }
@@ -35918,6 +35935,11 @@ pub struct IndivParamPartials {
     /// column (#3445). `check_derived_names` refuses each one no subject carries,
     /// which would otherwise read 0. Empty without a `[derived]` block.
     pub(crate) derived_data_names: Vec<(String, String)>,
+    /// The covariates only endpoint blocks read, not the Gaussian prediction or error
+    /// model (#3621 review round 3), read through
+    /// [`crate::types::CompiledModel::endpoint_only_covariates`]. Empty without an
+    /// endpoint block, and for hand-built fixtures.
+    pub(crate) endpoint_only_covariates: Vec<String>,
     /// The `[data]` block's renames, `(new name, header)` (#3452). The reader keeps a
     /// renamed column under its new name only, so `check_derived_names` tells a
     /// `[derived]` read of the old header to write the new one. Empty without a
@@ -35956,6 +35978,7 @@ impl IndivParamPartials {
             slot_parameters: Vec::new(),
             derived_reads: Vec::new(),
             derived_data_names: Vec::new(),
+            endpoint_only_covariates: Vec::new(),
             data_renames: Vec::new(),
             random_indiv_params: None,
         }
@@ -36031,6 +36054,7 @@ pub fn build_indiv_param_partials(
         slot_parameters: Vec::new(),
         derived_reads: Vec::new(),
         derived_data_names: Vec::new(),
+        endpoint_only_covariates: Vec::new(),
         data_renames: Vec::new(),
         random_indiv_params: None,
     }

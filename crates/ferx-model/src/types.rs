@@ -7251,6 +7251,13 @@ impl CompiledModel {
         &self.indiv_param_partials.derived_reads
     }
 
+    /// The covariates only endpoint blocks read (`[event_model]`, `[binary_model]`,
+    /// `[count_model]`, `[markov_model]`), not the Gaussian prediction or error model
+    /// (#3621 review round 3). Empty without an endpoint block.
+    pub(crate) fn endpoint_only_covariates(&self) -> &[String] {
+        &self.indiv_param_partials.endpoint_only_covariates
+    }
+
     /// `(derived column, name)` for each `[derived]` read only the data can resolve
     /// (#3445): the names `check_derived_names` looks up in the population.
     pub(crate) fn derived_data_names(&self) -> &[(String, String)] {

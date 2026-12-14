@@ -417,6 +417,7 @@ pub trait CompiledModelInternal: sealed::Sealed + Sized {
     fn has_nested_levels(&self) -> bool;
     fn nested_levels(&self) -> Option<&NestedLevels>;
     fn derived_reads(&self) -> &[String];
+    fn endpoint_only_covariates(&self) -> &[String];
     fn residual_variance_for_key(
         &self, key: usize, f_pred: f64, sigma: &[f64], correlations: &[ResidualCorrelation],
         ruv_scale: f64, mult: Option<&[f64]>,
@@ -495,6 +496,9 @@ impl CompiledModelInternal for CompiledModel {
     }
     fn derived_reads(&self) -> &[String] {
         CompiledModel::derived_reads(self)
+    }
+    fn endpoint_only_covariates(&self) -> &[String] {
+        CompiledModel::endpoint_only_covariates(self)
     }
     fn residual_variance_for_key(
         &self, key: usize, f_pred: f64, sigma: &[f64], correlations: &[ResidualCorrelation],

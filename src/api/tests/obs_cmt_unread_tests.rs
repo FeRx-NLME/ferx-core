@@ -175,7 +175,11 @@ fn plain_pk_oral() -> CompiledModel {
 
 /// A two-state `[odes]` model with one readout, `extra` added after `[odes]`.
 fn ode_model(scaling: &str, error: &str) -> CompiledModel {
-    model_of(&format!(
+    model_of(&ode_src(scaling, error))
+}
+
+fn ode_src(scaling: &str, error: &str) -> String {
+    format!(
         "[parameters]
   theta TVCL(1.0, 0.01, 100.0)
   theta TVV(10.0, 0.1, 1000.0)
@@ -202,7 +206,7 @@ fn ode_model(scaling: &str, error: &str) -> CompiledModel {
 [error_model]
 {error}
 "
-    ))
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -523,6 +527,29 @@ fn endpoint_rows_are_not_counted() {
     let msg = the_message(&m, &(lines.join("\n") + "\n"));
     assert!(msg.contains("2 (") && msg.contains("4 ("), "{msg}");
     assert!(!msg.contains("3 ("), "the TTE compartment is not Gaussian: {msg}");
+}
+
+#[cfg(feature = "survival")]
+#[test]
+fn a_column_read_only_by_an_endpoint_does_not_silence_the_finding() {
+    // Review round 3: `FLAG` separates the Gaussian rows on CMT 2 and 3 (0 and 1), but
+    // only a `[binary_model]` on CMT 4 reads it, so the Gaussian rows still share one
+    // output. Read by `[individual_parameters]` instead, the same column does silence
+    // it. Mutation: let an endpoint-only covariate count.
+    let binary_rows = "1,6,1,0,.,4,0,0,72,1\n2,6,0,0,.,4,0,0,81,1\n";
+    let data = format!("{OBS_2_AND_3}{binary_rows}");
+    let error = "DV ~ proportional(PROP)";
+    let binary = "\n[binary_model]\n  cmt = 4\n  logit = log(TVKA) + 0.01 * FLAG\n";
+    let endpoint_reads = model_of(&(ode_src("", error) + binary));
+    assert!(endpoint_reads.referenced_covariates.iter().any(|c| c == "FLAG"));
+    let msg = the_message(&endpoint_reads, &data);
+    assert!(msg.contains("2 (5 rows), 3 (4 rows)") && !msg.contains("4 ("), "{msg}");
+
+    let v = "  V  = TVV\n";
+    assert!(ode_src("", error).contains(v));
+    let gaussian_reads =
+        model_of(&(ode_src("", error).replace(v, "  V  = TVV * (1 + 0.01 * FLAG)\n") + binary));
+    assert_silent(&gaussian_reads, &data, "FLAG separates the outputs");
 }
 
 // ---------------------------------------------------------------------------

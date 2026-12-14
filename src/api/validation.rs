@@ -921,13 +921,20 @@ pub(crate) fn defaulted_obs_rows(population: &Population) -> usize {
 /// each compartment its own prediction without a per-CMT map. A time-varying `WT` is
 /// not constant within a compartment and does not count.
 ///
+/// A column only an endpoint block reads does not count: the Gaussian rows' prediction
+/// does not read it.
+///
 /// A name `[data]` renames to `CMT` (`CMT = COMP`) is the compartment itself: the reader
 /// keeps that column under its role only, so no row snapshot carries it.
 fn output_selected_by_column(
     model: &CompiledModel, population: &Population, cmts: &[usize],
 ) -> bool {
     let renames = model.indiv_param_partials.data_renames();
-    model.referenced_covariates.iter().any(|name| {
+    // Only a column the Gaussian prediction or error model reads can give its rows
+    // separate outputs; one only a `[binary_model]` / `[count_model]` / … reads cannot
+    // (#3621 review round 3).
+    let endpoint_only = model.endpoint_only_covariates();
+    model.referenced_covariates.iter().filter(|c| !endpoint_only.contains(c)).any(|name| {
         let name = renames
             .iter()
             .find(|(_, header)| header.eq_ignore_ascii_case(name))
