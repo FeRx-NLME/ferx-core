@@ -100,14 +100,19 @@ including `∂/∂λ` — with no finite-difference fallback. A shaped ETA is no
 updates its typical value and the shape θ in the numerical M-step.
 
 A shaped ETA's omega row is labelled **custom** and prints no `CV%`: `exp(h(η))`
-is not log-normal, and `100·√ω` is not its CV. This release reports no spread
-of the transformed parameter (no CV%, no quantiles): read it from simulations
-of the fitted model. Tracked in [#1716](https://github.com/FeRx-NLME/ferx-core/issues/1716).
+is not log-normal, and `100·√ω` is not its CV. The row does give the 5/50/95 %
+quantiles of the shaped effect `h(η)`, as
+`transform boxcox(LAM): 5/50/95% = -0.4587 / 0.0000 / 0.5319` on the console
+and `effect_quantiles_5_50_95` in the YAML/JSON. Every shape is increasing (`tdist` for `ν > 0.25`), so
+putting a quantile through the parameter's own formula gives that quantile of
+the parameter: `exp(LTVCL + q)` for `CL = exp(LTVCL + ETA_CL)`. This release
+reports no CV%, SD or mean of the parameter itself: read those from
+simulations of the fitted model. Tracked in [#1716](https://github.com/FeRx-NLME/ferx-core/issues/1716).
 
-The typical-value θ of a shaped ETA is also reported on the scale it is
-written on. In `CL = exp(LTVCL + ETA_CL)` with `ETA_CL` shaped, the `LTVCL` row
-is `identity` with no back-transformed value, although `exp(LTVCL)` is still
-the typical `CL` (each shape is 0 at `η = 0`). Tracked in
+In R, the typical-value θ of a shaped ETA loses its `log` label. In
+`CL = exp(LTVCL + ETA_CL)` with `ETA_CL` shaped, the `LTVCL` row of ferx-r's
+`fit$estimates` has transform `identity` and `estimate_natural = NA`, although
+`exp(LTVCL)` is still the typical `CL` (each shape is 0 at `η = 0`). Tracked in
 [#3242](https://github.com/FeRx-NLME/ferx-core/issues/3242).
 
 ## Validation against NONMEM
