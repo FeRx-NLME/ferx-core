@@ -8820,6 +8820,11 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // on `data_quality`. That arm serves several unrelated inputs, so a test
         // asserting only the category asserts almost nothing — assert the token.
         (WarningSeverity::Warning, WarningCode::DataQuality)
+    } else if lower.contains("w_obs_cmt_unread") {
+        // #3621: the mirror of `w_per_cmt_unmatched` — observations on several
+        // compartments predicted by one output. A token arm for the same reason, and
+        // `DataQuality` for the same reason: the advice is about what the dataset holds.
+        (WarningSeverity::Warning, WarningCode::DataQuality)
     } else if lower.starts_with("w_covariate_missing") {
         // #2041: a covariate column with no value for some subjects. A token arm
         // ahead of every prose arm, because the message interpolates the

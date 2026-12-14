@@ -372,6 +372,10 @@ mod referenced_role_column_read_tests;
 mod per_cmt_unmatched_tests;
 
 #[cfg(test)]
+#[path = "tests/obs_cmt_unread_tests.rs"]
+mod obs_cmt_unread_tests;
+
+#[cfg(test)]
 #[path = "tests/record_clock_tests.rs"]
 mod record_clock_tests;
 
