@@ -471,6 +471,7 @@ pub fn ferx_model::io::output::format_sigma_row(row: &ferx_model::io::output::Si
 pub fn ferx_model::io::output::format_summary(result: &ferx_model::types::FitResult) -> alloc::string::String
 pub fn ferx_model::io::output::kappa_distribution(result: &ferx_model::types::FitResult, k: usize) -> core::option::Option<&ferx_model::types::EtaDistribution>
 pub fn ferx_model::io::output::kappa_distribution_note(result: &ferx_model::types::FitResult, k: usize) -> core::option::Option<alloc::string::String>
+pub fn ferx_model::io::output::natural_coordinate_names(result: &ferx_model::types::FitResult) -> core::option::Option<alloc::vec::Vec<alloc::string::String>>
 pub fn ferx_model::io::output::offdiag_corrs<'a>(m: &nalgebra::base::alias::DMatrix<f64>, param_corr: core::option::Option<&nalgebra::base::alias::DMatrix<f64>>, names: &'a [alloc::string::String], default_name: &'a str) -> alloc::vec::Vec<ferx_model::io::output::OffDiagCorr<'a>>
 pub fn ferx_model::io::output::parameter_table(result: &ferx_model::types::FitResult) -> alloc::string::String
 pub fn ferx_model::io::output::print_results(result: &ferx_model::types::FitResult)

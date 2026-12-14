@@ -485,7 +485,7 @@ fn max_correlation_fails_above_threshold_naming_the_pair() {
     r.covariance_matrix = Some(cov_with_corr(-0.96));
     let v = check_strictness(&r, &s);
     assert!(!v.passed);
-    assert!(v.failures[0].contains("0.9600") && v.failures[0].contains("CL ~ V"), "{v:?}");
+    assert!(v.failures[0].contains("0.9600") && v.failures[0].contains("(CL and V)"), "{v:?}");
 
     r.covariance_matrix = None;
     let v = check_strictness(&r, &s);
@@ -493,13 +493,16 @@ fn max_correlation_fails_above_threshold_naming_the_pair() {
     assert!(v.skipped[0].starts_with("parameter correlation"), "{v:?}");
 }
 
-/// The covariance matrix is the full packed n×n — θ, then Ω (Cholesky), then
-/// σ — so a pair past the θ block is named by its packed coordinate, not by
-/// `theta_names[k]` (which does not exist) or a bare index.
+/// The covariance matrix is the full packed n×n — θ, then Ω, then σ — so a pair
+/// past the θ block is named by its coordinate, not by `theta_names[k]` (which
+/// does not exist) or a bare index. The correlation is read on the natural scale,
+/// so the name is the natural one (#3241); a result that does not record its layout
+/// keeps the packed name, the only one it can give without guessing.
 #[test]
-fn max_correlation_names_an_omega_coordinate_by_its_packed_name() {
+fn max_correlation_names_an_omega_coordinate_by_its_natural_name() {
     let s = Strictness { max_correlation: Some(0.95), ..Strictness::none() };
     let mut r = clean_fit();
+    assert_eq!(r.omega_is_diagonal, Some(true));
     // 3 θ + 2 diagonal Ω + 1 σ = 6 packed coordinates; (0, 3) is CL ~ Ω_CL.
     let mut cov = DMatrix::<f64>::identity(6, 6);
     cov[(0, 3)] = 0.97;
@@ -507,7 +510,11 @@ fn max_correlation_names_an_omega_coordinate_by_its_packed_name() {
     r.covariance_matrix = Some(cov);
     let v = check_strictness(&r, &s);
     assert!(!v.passed);
-    assert!(v.failures[0].contains("CL ~ log_chol_eta_CL"), "{v:?}");
+    assert!(v.failures[0].ends_with("(CL and eta_CL)"), "{v:?}");
+
+    r.omega_is_diagonal = None;
+    let v = check_strictness(&r, &s);
+    assert!(v.failures[0].ends_with("(CL and log_chol_eta_CL)"), "{v:?}");
     assert!(!v.failures[0].contains("packed coordinate"), "{v:?}");
 }
 
@@ -1321,4 +1328,41 @@ fn bic_variants_are_nan_without_a_likelihood() {
     }
     r.bic = Some(100.0);
     assert!(bic(&r, BicType::Fixed).is_finite());
+}
+
+/// #3241 T9: the %RSE the `InflatedRse` warning and `max_rse_pct` gate on is the one the
+/// fit tables print (`rse_pct`), to the bit. `100·se/|θ|` and `(se/|θ|)·100` differ by
+/// 1 ULP on about a third of pairs (measured: 35 437 of 100 000); (0.7, 0.1) is one.
+#[test]
+fn theta_rses_above_reports_the_tables_rse_to_the_bit() {
+    let (est, se) = (0.7_f64, 0.1_f64);
+    // The straddle: the two spellings differ on this pair.
+    assert_ne!((100.0 * se / est).to_bits(), ((se / est) * 100.0).to_bits());
+    let hits = theta_rses_above(&[est], &[false], &["A".into()], &[se], 10.0);
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].3.to_bits(), crate::io::output::rse_pct(est, se).to_bits(), "{hits:?}");
+}
+
+/// #3241 T11: a `block_omega` fit failing `max_correlation` on the natural scale names
+/// the pair by its natural coordinates (`eta_V ~ eta_CL` is ω₂₁), never by the packed
+/// Cholesky coordinate (`chol_eta_V_eta_CL`) the correlation was mapped off.
+#[test]
+fn max_correlation_names_a_block_omega_pair_by_its_natural_coordinates() {
+    let mut r = block_omega_fit();
+    // θ CL against L₂₁ at 0.99, with ln L₁₁'s variance small: ω₂₁ = L₂₁·L₁₁ carries the
+    // correlation onto the natural scale.
+    let mut cov = DMatrix::<f64>::identity(7, 7) * 0.01;
+    cov[(3, 3)] = 1e-6;
+    cov[(0, 4)] = 0.99 * 0.01;
+    cov[(4, 0)] = 0.99 * 0.01;
+    r.covariance_matrix = Some(cov);
+    let natural = max_abs_correlation(&r).unwrap();
+    assert!(natural > 0.95, "natural |r| = {natural}");
+
+    let s = Strictness { max_correlation: Some(0.95), ..Strictness::none() };
+    let v = check_strictness(&r, &s);
+    assert!(!v.passed, "{v:?}");
+    let msg = &v.failures[0];
+    assert!(msg.ends_with("(CL and eta_V ~ eta_CL)"), "{msg}");
+    assert!(!msg.contains("chol_"), "{msg}");
 }
