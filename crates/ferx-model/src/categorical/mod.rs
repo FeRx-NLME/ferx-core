@@ -14,7 +14,7 @@
 //! evaluated **per record** under the model-time guard so a `TIME` term in the
 //! predictor is honoured (baseline covariates are read from `subject.covariates`).
 //! The Poisson / negative-binomial count endpoint (`[count_model]`, #2877) lives in the
-//! `count` submodule and joins the same discrete seam; ordinal is a later slice.
+//! `count` submodule and joins the same discrete seam; there is no ordinal endpoint.
 //!
 //! The whole module is gated behind `survival` (the non-Gaussian endpoint feature —
 //! see `Cargo.toml`); [`LinkFn`]/[`LinearPredictorFn`] live under the same gate.

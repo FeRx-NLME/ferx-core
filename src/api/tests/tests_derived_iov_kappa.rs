@@ -387,6 +387,66 @@ fn tad_uses_per_compartment_alag_on_ode_models() {
     assert!((tad[0] - 1.0).abs() < 1e-9, "tad: {}", tad[0]);
 }
 
+/// #3620: on a `pk` model the bare `lagtime=` is compartment 1's and `ALAG2` (read by name)
+/// compartment 2's, so TAD anchors each dose on its own compartment's lag. A CMT 1 dose at 0
+/// (lag 1.5) and a CMT 2 dose at 10, observed at 3 and 13: TAD 1.5 and then 3.0 with no
+/// `ALAG2` (the CMT 2 dose is undelayed; before #3620 it took the bare 1.5 and gave 1.5), or
+/// 1.0 with `ALAG2 = 2`.
+#[test]
+fn tad_takes_each_dose_compartments_lag_on_pk_models() {
+    for (alag2, want) in [(false, [1.5, 3.0]), (true, [1.5, 1.0])] {
+        let src = format!(
+            "[parameters]\n  theta TVCL(5.0, 0.1, 100.0)\n  theta TVV(50.0, 1.0, 500.0)\n  \
+             theta TVKA(1.0, 0.1, 10.0)\n  theta TVLAG(1.5, 0.01, 10.0)\n  theta TVLAG2(2.0, 0.01, 10.0)\n  \
+             omega ETA_CL ~ 0.09\n  sigma PROP ~ 0.04 (sd)\n[individual_parameters]\n  \
+             CL = TVCL * exp(ETA_CL)\n  V = TVV\n  KA = TVKA\n  LAG = TVLAG\n{}\
+             [structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA, lagtime=LAG)\n\
+             [error_model]\n  DV ~ proportional(PROP)\n",
+            if alag2 { "  ALAG2 = TVLAG2\n" } else { "" }
+        );
+        let model = crate::parser::model_parser::parse_full_model(&src).expect("parse ok").model;
+        let subject = Subject {
+            id: "S1".into(),
+            doses: vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(10.0, 100.0, 2, 0.0, false, 0.0),
+            ],
+            obs_times: vec![3.0, 13.0],
+            obs_raw_times: vec![3.0, 13.0],
+            observations: vec![1.0, 1.0],
+            obs_cmts: vec![2, 2],
+            cens: vec![0, 0],
+            occasions: vec![1, 1],
+            dose_occasions: vec![1, 1],
+            ..Default::default()
+        };
+        let population = Population {
+            subjects: vec![subject],
+            covariate_names: Vec::new(),
+            dv_column: "DV".into(),
+            input_columns: Vec::new(),
+            exclusions: None,
+            warnings: Vec::new(),
+        };
+        let theta = model.default_params.theta.clone();
+        let kappas: Vec<Vec<DVector<f64>>> = Vec::new();
+        let mut subjects_results = vec![sr_iov(2)];
+        compute_extra_output_columns(
+            &model,
+            &population,
+            &population,
+            &theta,
+            &kappas,
+            &mut subjects_results,
+            None,
+        );
+        let tad = &subjects_results[0].per_obs_tad;
+        for (j, w) in want.iter().enumerate() {
+            assert!((tad[j] - w).abs() < 1e-9, "ALAG2={alag2} obs {j}: tad {} want {w}", tad[j]);
+        }
+    }
+}
+
 // ── #1189: a negative lag is a fit-init error, as in NONMEM ──────────────────
 
 /// One subject `S1` dosing 100 into 1-based `cmt` at each of `dose_times`, observed once

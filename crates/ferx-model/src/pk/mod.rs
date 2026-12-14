@@ -11,7 +11,9 @@ pub mod three_compartment;
 pub mod topology;
 pub mod two_compartment;
 
-use crate::types::{CompiledModel, DoseEvent, PkModel, PkParams, ScalingSpec, Subject};
+use crate::types::{
+    CompiledModel, DoseAttrMap, DoseEvent, PkModel, PkParams, ScalingSpec, Subject,
+};
 
 pub use one_compartment::*;
 pub use three_compartment::*;
@@ -695,7 +697,13 @@ pub(crate) fn analytic_readout_at(
     // a depot-referencing readout are rejected up front (`reject_depot_readout_with_resets`).
     let depot_amts: Option<Vec<f64>> = if need_depot {
         let times: Vec<f64> = points.iter().map(|p| p.depot_time).collect();
-        let states = analytical_state_at_times(model.pk_model, subject, &static_pk, &times);
+        let states = analytical_state_at_times_with_map(
+            model.pk_model,
+            model.active_dose_attr_map(),
+            subject,
+            &static_pk,
+            &times,
+        );
         Some(states.iter().map(|s| s.first().copied().unwrap_or(0.0)).collect())
     } else {
         None
@@ -1331,7 +1339,7 @@ pub fn parent_dose_attr_copies<'a>(
         let dose = &subject.doses[k];
         let cmt = dose.cmt_1based();
         let attrs = PARENT_DOSE_ATTRS.iter().filter_map(move |&attr| match attr {
-            crate::types::DoseAttr::Lag => Some(map.lag_slot(cmt)),
+            crate::types::DoseAttr::Lag => map.lag_slot_of(cmt),
             other => map.indexed_slot(other, cmt),
         });
         let route_lags =
@@ -1839,6 +1847,7 @@ pub fn predict_iov_in<K: AsRef<[f64]>>(
                     let view = |idx| event_driven::Indexed { table: dose_params.as_slice(), idx };
                     event_driven::event_driven_predictions_with_schedule_at(
                         model.pk_model,
+                        model.active_dose_attr_map(),
                         &resolved,
                         sched,
                         &view(dose_ix.as_slice()),
@@ -1848,8 +1857,9 @@ pub fn predict_iov_in<K: AsRef<[f64]>>(
                 }
                 // A resolved modeled dose rebuilds the schedule from per-record slices:
                 // the snapshots each record reads, written out.
-                _ => event_driven::event_driven_predictions(
+                _ => event_driven::event_driven_predictions_with_map(
                     model.pk_model,
+                    model.active_dose_attr_map(),
                     &resolved,
                     &at(&dose_ix),
                     &at(&obs_ix),
@@ -1857,8 +1867,9 @@ pub fn predict_iov_in<K: AsRef<[f64]>>(
                 ),
             }
         } else if let (std::borrow::Cow::Borrowed(_), Some(sched)) = (&resolved, schedule) {
-            event_driven::event_driven_predictions_with_schedule(
+            event_driven::event_driven_predictions_with_schedule_with_map(
                 model.pk_model,
+                model.active_dose_attr_map(),
                 &resolved,
                 sched,
                 dose_params.as_slice(),
@@ -1866,8 +1877,9 @@ pub fn predict_iov_in<K: AsRef<[f64]>>(
                 pk_only_params.as_slice(),
             )
         } else {
-            event_driven::event_driven_predictions(
+            event_driven::event_driven_predictions_with_map(
                 model.pk_model,
+                model.active_dose_attr_map(),
                 &resolved,
                 dose_params.as_slice(),
                 obs_params.as_slice(),
@@ -1981,19 +1993,32 @@ pub fn predict_iov_in<K: AsRef<[f64]>>(
 }
 
 /// The superposition engine's [`times_have_non_finite`](crate::ode::predictions::times_have_non_finite)
-/// (#1189, #1284): true when any dose's effective arrival `dose.time + lagtime` is
-/// non-finite (a `NaN` lag, or out-of-domain `D{n}`/`R{n}`,
+/// (#1189, #1284): true when any dose's effective arrival `dose.time + lag` (its own
+/// compartment's lag, `DoseAttrMap::lagtime_for_dose`) is non-finite (a `NaN` lag, or out-of-domain `D{n}`/`R{n}`,
 /// [`DoseEvent::non_finite`](crate::types::DoseEvent)), so the whole subject must come
 /// back non-finite rather than silently dropping the dose. The single predicate for
 /// [`predict_concentration`] and [`analytical_state_at_times`] (#1399 review); a third
 /// superposition walk must use it too.
 #[inline]
-pub fn superposition_arrival_non_finite(doses: &[DoseEvent], lagtime: f64) -> bool {
-    doses.iter().any(|d| !(d.time + lagtime).is_finite())
+pub fn superposition_arrival_non_finite(
+    map: &DoseAttrMap, doses: &[DoseEvent], pk_params: &PkParams,
+) -> bool {
+    doses.iter().any(|d| !(d.time + map.lagtime_for_dose(d, &pk_params.values)).is_finite())
+}
+
+/// `predict_concentration_with_map` for a model with no compartment-indexed dose attributes: the
+/// bare `F` / lag in the parameters apply to doses into compartment 1 (and `CMT=0`) only,
+/// every other dose taking F = 1 and no lag (#3620).
+pub fn predict_concentration(
+    pk_model: PkModel, doses: &[DoseEvent], t: f64, pk_params: &PkParams,
+) -> f64 {
+    predict_concentration_with_map(pk_model, &DoseAttrMap::default(), doses, t, pk_params)
 }
 
 /// Predict concentration at a given time for a subject by superposition over all prior
-/// doses. `pk_params.lagtime()` shifts every dose's start (infusion duration preserved).
+/// doses. Each dose takes its own compartment's bioavailability and lag through `map`
+/// (the bare `f=`/`lagtime=` are compartment 1's, #3620); the lag shifts the dose's start
+/// (infusion duration preserved).
 ///
 /// # Steady state under lagtime
 ///
@@ -2001,14 +2026,13 @@ pub fn superposition_arrival_non_finite(doses: &[DoseEvent], lagtime: f64) -> bo
 /// previous interval's tail (last pulse at `dose.time − crate::dosing::ss_seed_phase`).
 /// Matches NONMEM `ALAG1` + `SS=1` (7.5 to 5 significant figures; 7.6.0 for the
 /// `lagtime ≥ II` clamp, `nonmem_anchor/results/ss_lag_ge_ii`).
-pub fn predict_concentration(
-    pk_model: PkModel, doses: &[DoseEvent], t: f64, pk_params: &PkParams,
+pub(crate) fn predict_concentration_with_map(
+    pk_model: PkModel, map: &DoseAttrMap, doses: &[DoseEvent], t: f64, pk_params: &PkParams,
 ) -> f64 {
-    let lagtime = pk_params.lagtime();
     // A non-finite arrival makes the whole subject non-finite — see
     // `superposition_arrival_non_finite`, which the state twin
     // (`analytical_state_at_times`) reads too.
-    if superposition_arrival_non_finite(doses, lagtime) {
+    if superposition_arrival_non_finite(map, doses, pk_params) {
         return f64::NAN;
     }
     // An `SS=1` record resets the system (#1576): a dose that precedes the latest
@@ -2019,6 +2043,8 @@ pub fn predict_concentration(
         if !crate::dosing::ss_reset_live(doses, cutoff, k) {
             continue;
         }
+        let lagtime = map.lagtime_for_dose(dose, &pk_params.values);
+        let f = map.f_bio_for_dose(dose, &pk_params.values);
         let t_eff = dose.time + lagtime;
         if t_eff <= t {
             let tau = t - t_eff;
@@ -2032,19 +2058,20 @@ pub fn predict_concentration(
                     dose,
                     t - dose.time + crate::dosing::ss_seed_phase(dose, lagtime),
                     pk_params,
+                    f,
                 );
                 let mut arrival = dose.clone();
                 arrival.ss = false;
-                conc += single_dose_concentration(pk_model, &arrival, tau, pk_params);
+                conc += single_dose_concentration(pk_model, &arrival, tau, pk_params, f);
             } else {
-                conc += single_dose_concentration(pk_model, dose, tau, pk_params);
+                conc += single_dose_concentration(pk_model, dose, tau, pk_params, f);
             }
         } else if dose.ss && dose.ii > 0.0 && t >= dose.time {
             // Pre-arrival steady-state tail, only at/after the record time. Elapsed time
             // from the preceding pulse is `t − dose.time + p`, `p = max(II − lagtime, 0)`:
             // it CLAMPS for `lagtime ≥ II` (NONMEM 7.6.0, `crate::dosing::ss_seed_phase`).
             let tau = t - dose.time + crate::dosing::ss_seed_phase(dose, lagtime);
-            conc += single_dose_concentration(pk_model, dose, tau, pk_params);
+            conc += single_dose_concentration(pk_model, dose, tau, pk_params, f);
         }
     }
     // Floor at zero, but preserve `NaN` (`f64::max` would discard it, #1284, #1399
@@ -2058,22 +2085,23 @@ pub fn predict_concentration(
 
 /// External bioavailability post-multiplier for the superposition closed forms. Only an
 /// **IV bolus** uses it; oral-depot forms (`*_oral_f`) bake `F` in, and infusions carry it
-/// in `(rate, duration)` via `DoseEvent::with_bioavailable_infusion` (#419). Matches
-/// NONMEM's `F1` (#327).
-pub fn route_f_scale(pk_model: PkModel, infusion: bool, p: &PkParams) -> f64 {
+/// in `(rate, duration)` via `DoseEvent::with_bioavailable_infusion` (#419). `f` is the
+/// dose's own compartment's bioavailability (NONMEM's `F{n}`, #327, #3620).
+pub fn route_f_scale(pk_model: PkModel, infusion: bool, f: f64) -> f64 {
     if infusion || pk_model.is_oral() {
         1.0
     } else {
-        p.f_bio()
+        f
     }
 }
 
 /// Concentration contribution from a single dose at elapsed time tau. IV variants pick
 /// bolus vs infusion per dose (`dose.is_infusion()`, #176); oral routes always use the
 /// oral form. `dose.ss && dose.ii > 0` dispatches the SS form; malformed SS (`ii <= 0`,
-/// `T_inf > ii`) falls through to single-dose and is warned about in `api.rs`.
+/// `T_inf > ii`) falls through to single-dose and is warned about in `api.rs`. `f` is the
+/// dose's bioavailability (`DoseAttrMap::f_bio_for_dose`).
 pub fn single_dose_concentration(
-    pk_model: PkModel, dose: &DoseEvent, tau: f64, p: &PkParams,
+    pk_model: PkModel, dose: &DoseEvent, tau: f64, p: &PkParams, f: f64,
 ) -> f64 {
     let cl = p.cl();
     let v = p.v();
@@ -2086,13 +2114,13 @@ pub fn single_dose_concentration(
         }
     }
     let infusion = dose.is_infusion();
-    let f_scale = route_f_scale(pk_model, infusion, p);
+    let f_scale = route_f_scale(pk_model, infusion, f);
 
     // Bake `F` into the infusion `(rate, duration)` (#419); shadowing routes every call
     // below through the reshaped copy.
-    let dose = &dose.with_bioavailable_infusion(p.f_bio());
+    let dose = &dose.with_bioavailable_infusion(f);
 
-    f_scale * central_raw(pk_model, dose, tau, p, infusion)
+    f_scale * central_raw(pk_model, dose, tau, p, infusion, f)
 }
 
 /// The raw (pre-`f_scale`) central closed form of one dose at elapsed time `tau`: the
@@ -2100,8 +2128,9 @@ pub fn single_dose_concentration(
 /// [`single_dose_states`]. `dose` is the bioavailability-reshaped copy and `infusion`
 /// its route. At steady state the central forms have separate `_ss` variants taking the
 /// same arguments. Infusions bypass an oral model's depot and use the IV infusion form.
+/// `f` is the dose's bioavailability, which the oral-depot forms bake in.
 pub fn central_raw(
-    pk_model: PkModel, dose: &DoseEvent, tau: f64, p: &PkParams, infusion: bool,
+    pk_model: PkModel, dose: &DoseEvent, tau: f64, p: &PkParams, infusion: bool, f: f64,
 ) -> f64 {
     let (cl, v) = (p.cl(), p.v());
     let ss = dose.ss && dose.ii > 0.0;
@@ -2125,28 +2154,24 @@ pub fn central_raw(
             )
         }
         // Transit / IG reject infusions at parse, so only the absorbed bolus exists.
-        PkModel::OneCptTransit => {
-            one_cpt_transit_f(dose, tau, cl, v, p.n_transit(), p.mtt(), p.f_bio())
-        }
+        PkModel::OneCptTransit => one_cpt_transit_f(dose, tau, cl, v, p.n_transit(), p.mtt(), f),
         PkModel::TwoCptTransit => {
-            let (q, v2, n, mtt, f) = (p.q(), p.v2(), p.n_transit(), p.mtt(), p.f_bio());
+            let (q, v2, n, mtt) = (p.q(), p.v2(), p.n_transit(), p.mtt());
             two_cpt_transit_f(dose, tau, cl, v, q, v2, n, mtt, f)
         }
-        PkModel::OneCptIg => one_cpt_ig_f(dose, tau, cl, v, p.mat(), p.cv2(), p.f_bio()),
-        PkModel::TwoCptIg => {
-            two_cpt_ig_f(dose, tau, cl, v, p.q(), p.v2(), p.mat(), p.cv2(), p.f_bio())
-        }
+        PkModel::OneCptIg => one_cpt_ig_f(dose, tau, cl, v, p.mat(), p.cv2(), f),
+        PkModel::TwoCptIg => two_cpt_ig_f(dose, tau, cl, v, p.q(), p.v2(), p.mat(), p.cv2(), f),
         PkModel::OneCptIv | PkModel::OneCptOral if infusion => {
             pick!(one_cpt_infusion, one_cpt_infusion_ss())
         }
         PkModel::OneCptIv => pick!(one_cpt_iv_bolus, one_cpt_iv_bolus_ss()),
-        PkModel::OneCptOral => pick!(one_cpt_oral_f, one_cpt_oral_f_ss(p.ka(), p.f_bio())),
+        PkModel::OneCptOral => pick!(one_cpt_oral_f, one_cpt_oral_f_ss(p.ka(), f)),
         PkModel::TwoCptIv | PkModel::TwoCptOral if infusion => {
             pick!(two_cpt_infusion, two_cpt_infusion_ss(p.q(), p.v2()))
         }
         PkModel::TwoCptIv => pick!(two_cpt_iv_bolus, two_cpt_iv_bolus_ss(p.q(), p.v2())),
         PkModel::TwoCptOral => {
-            let (q, v2, ka, f) = (p.q(), p.v2(), p.ka(), p.f_bio());
+            let (q, v2, ka) = (p.q(), p.v2(), p.ka());
             pick!(two_cpt_oral_f, two_cpt_oral_f_ss(q, v2, ka, f))
         }
         PkModel::ThreeCptIv | PkModel::ThreeCptOral if infusion => {
@@ -2158,7 +2183,7 @@ pub fn central_raw(
             pick!(three_cpt_iv_bolus, three_cpt_iv_bolus_ss(q, v2, q3, v3))
         }
         PkModel::ThreeCptOral => {
-            let (q, v2, q3, v3, ka, f) = (p.q(), p.v2(), p.q3(), p.v3(), p.ka(), p.f_bio());
+            let (q, v2, q3, v3, ka) = (p.q(), p.v2(), p.q3(), p.v3(), p.ka());
             pick!(three_cpt_oral_f, three_cpt_oral_f_ss(q, v2, q3, v3, ka, f))
         }
     }
@@ -2177,7 +2202,10 @@ pub fn central_raw(
 ///   ThreeCptOral: [A_depot, C_central, C_periph1, C_periph2]
 ///
 /// Scaling is NOT applied — these are the raw analytical PK states.
-pub fn single_dose_states(pk_model: PkModel, dose: &DoseEvent, tau: f64, p: &PkParams) -> Vec<f64> {
+/// `f` is the dose's bioavailability (`DoseAttrMap::f_bio_for_dose`).
+pub fn single_dose_states(
+    pk_model: PkModel, dose: &DoseEvent, tau: f64, p: &PkParams, f: f64,
+) -> Vec<f64> {
     let cl = p.cl();
     let v = p.v();
     // The state twin of `single_dose_concentration`'s degenerate-parameter rule (#2104).
@@ -2190,22 +2218,22 @@ pub fn single_dose_states(pk_model: PkModel, dose: &DoseEvent, tau: f64, p: &PkP
 
     // Bioavailability as in `single_dose_concentration` (#419): IV bolus post-multiplies
     // via `f_scale`; oral-depot and infusion bake `F` in (`f_scale == 1.0`).
-    let f_scale = route_f_scale(pk_model, infusion, p);
-    let dose = &dose.with_bioavailable_infusion(p.f_bio());
+    let f_scale = route_f_scale(pk_model, infusion, f);
+    let dose = &dose.with_bioavailable_infusion(f);
 
     // The central entry is `central_raw`'s (SS dispatch); peripheral/depot helpers handle
     // SS internally. Infusions bypass an oral model's depot.
-    let central = central_raw(pk_model, dose, tau, p, infusion);
+    let central = central_raw(pk_model, dose, tau, p, infusion, f);
     let mut state = match pk_model {
         PkModel::OneCptIv => vec![central],
         PkModel::OneCptOral if infusion => vec![0.0, central],
-        PkModel::OneCptOral => vec![one_cpt_oral_depot(dose, tau, p.ka(), p.f_bio()), central],
+        PkModel::OneCptOral => vec![one_cpt_oral_depot(dose, tau, p.ka(), f), central],
         // [depot = lumped in-transit mass, central(, peripheral)].
         PkModel::OneCptTransit => {
-            vec![one_cpt_transit_depot(dose, tau, p.n_transit(), p.mtt(), p.f_bio()), central]
+            vec![one_cpt_transit_depot(dose, tau, p.n_transit(), p.mtt(), f), central]
         }
         PkModel::TwoCptTransit => {
-            let (q, v2, n, mtt, f) = (p.q(), p.v2(), p.n_transit(), p.mtt(), p.f_bio());
+            let (q, v2, n, mtt) = (p.q(), p.v2(), p.n_transit(), p.mtt());
             vec![
                 two_cpt_transit_depot(dose, tau, cl, v, q, v2, n, mtt, f),
                 central,
@@ -2214,10 +2242,10 @@ pub fn single_dose_states(pk_model: PkModel, dose: &DoseEvent, tau: f64, p: &PkP
         }
         // [depot = unabsorbed IG mass, central(, peripheral)].
         PkModel::OneCptIg => {
-            vec![one_cpt_ig_depot(dose, tau, p.mat(), p.cv2(), p.f_bio()), central]
+            vec![one_cpt_ig_depot(dose, tau, p.mat(), p.cv2(), f), central]
         }
         PkModel::TwoCptIg => {
-            let (q, v2, mat, cv2, f) = (p.q(), p.v2(), p.mat(), p.cv2(), p.f_bio());
+            let (q, v2, mat, cv2) = (p.q(), p.v2(), p.mat(), p.cv2());
             vec![
                 two_cpt_ig_depot(dose, tau, cl, v, q, v2, mat, cv2, f),
                 central,
@@ -2229,7 +2257,7 @@ pub fn single_dose_states(pk_model: PkModel, dose: &DoseEvent, tau: f64, p: &PkP
             vec![0.0, central, two_cpt_iv_peripheral(dose, tau, cl, v, p.q(), p.v2())]
         }
         PkModel::TwoCptOral => {
-            let (q, v2, ka, f) = (p.q(), p.v2(), p.ka(), p.f_bio());
+            let (q, v2, ka) = (p.q(), p.v2(), p.ka());
             vec![
                 one_cpt_oral_depot(dose, tau, ka, f),
                 central,
@@ -2247,7 +2275,7 @@ pub fn single_dose_states(pk_model: PkModel, dose: &DoseEvent, tau: f64, p: &PkP
             vec![0.0, central, p1, p2]
         }
         PkModel::ThreeCptOral => {
-            let (q, v2, q3, v3, ka, f) = (p.q(), p.v2(), p.q3(), p.v3(), p.ka(), p.f_bio());
+            let (q, v2, q3, v3, ka) = (p.q(), p.v2(), p.q3(), p.v3(), p.ka());
             let [p1, p2] = three_cpt_oral_peripherals(dose, tau, cl, v, q, v2, q3, v3, ka, f);
             vec![one_cpt_oral_depot(dose, tau, ka, f), central, p1, p2]
         }
@@ -2262,11 +2290,20 @@ pub fn single_dose_states(pk_model: PkModel, dose: &DoseEvent, tau: f64, p: &PkP
     state
 }
 
+/// `analytical_state_at_times_with_map` for a model with no compartment-indexed dose attributes: the
+/// bare `F` / lag in the parameters apply to doses into compartment 1 (and `CMT=0`) only,
+/// every other dose taking F = 1 and no lag (#3620).
+pub fn analytical_state_at_times(
+    pk_model: PkModel, subject: &Subject, pk_params: &PkParams, times: &[f64],
+) -> Vec<Vec<f64>> {
+    analytical_state_at_times_with_map(pk_model, &DoseAttrMap::default(), subject, pk_params, times)
+}
+
 /// Compute the full compartment state vector at arbitrary `times` for an analytical model
 /// (`[k]` is the state at `times[k]`), with `predict_concentration`'s lagtime/SS logic.
 /// Used by `compute_extra_output_columns` and [`predict_all_states`].
-pub fn analytical_state_at_times(
-    pk_model: PkModel, subject: &Subject, pk_params: &PkParams, times: &[f64],
+pub(crate) fn analytical_state_at_times_with_map(
+    pk_model: PkModel, map: &DoseAttrMap, subject: &Subject, pk_params: &PkParams, times: &[f64],
 ) -> Vec<Vec<f64>> {
     debug_assert!(
         !subject.has_effective_resets(),
@@ -2274,11 +2311,10 @@ pub fn analytical_state_at_times(
          superposition is invalid across reset boundaries; the caller should \
          return empty states for analytical+reset subjects instead"
     );
-    let lagtime = pk_params.lagtime();
     let n_states = pk_model.topology().n_states;
     // The value twin's guard (#1284, #1399 review finding 1): without it a `NaN` arrival
     // yields a drug-free zero state next to `NaN` predictions.
-    if superposition_arrival_non_finite(&subject.doses, lagtime) {
+    if superposition_arrival_non_finite(map, &subject.doses, pk_params) {
         return vec![vec![f64::NAN; n_states]; times.len()];
     }
     times
@@ -2292,6 +2328,8 @@ pub fn analytical_state_at_times(
                     continue;
                 }
                 // `predict_concentration`'s two cases, term for term (#1121, #3028).
+                let lagtime = map.lagtime_for_dose(dose, &pk_params.values);
+                let f = map.f_bio_for_dose(dose, &pk_params.values);
                 let t_eff = dose.time + lagtime;
                 let tau = if t_eff <= t {
                     if dose.ss
@@ -2304,9 +2342,9 @@ pub fn analytical_state_at_times(
                         arrival.ss = false;
                         let tail = t - dose.time + crate::dosing::ss_seed_phase(dose, lagtime);
                         for (s, (a, b)) in state.iter_mut().zip(
-                            single_dose_states(pk_model, dose, tail, pk_params)
-                                .into_iter()
-                                .zip(single_dose_states(pk_model, &arrival, t - t_eff, pk_params)),
+                            single_dose_states(pk_model, dose, tail, pk_params, f).into_iter().zip(
+                                single_dose_states(pk_model, &arrival, t - t_eff, pk_params, f),
+                            ),
                         ) {
                             *s += a;
                             *s += b;
@@ -2320,7 +2358,7 @@ pub fn analytical_state_at_times(
                 } else {
                     continue;
                 };
-                let contrib = single_dose_states(pk_model, dose, tau, pk_params);
+                let contrib = single_dose_states(pk_model, dose, tau, pk_params, f);
                 debug_assert_eq!(
                     contrib.len(),
                     n_states,
@@ -2480,12 +2518,21 @@ pub fn twin_states_on_grid(
     walk.map(ode, subject, readouts, volumes, states)
 }
 
-/// Superposition of compartment states at each `subject.obs_times`
-/// ([`analytical_state_at_times`]).
+/// `predict_all_states_with_map` for a model with no compartment-indexed dose attributes: the
+/// bare `F` / lag in the parameters apply to doses into compartment 1 (and `CMT=0`) only,
+/// every other dose taking F = 1 and no lag (#3620).
 pub fn predict_all_states(
     pk_model: PkModel, subject: &Subject, pk_params: &PkParams,
 ) -> Vec<Vec<f64>> {
-    analytical_state_at_times(pk_model, subject, pk_params, &subject.obs_times)
+    predict_all_states_with_map(pk_model, &DoseAttrMap::default(), subject, pk_params)
+}
+
+/// Superposition of compartment states at each `subject.obs_times`
+/// ([`analytical_state_at_times`]).
+pub(crate) fn predict_all_states_with_map(
+    pk_model: PkModel, map: &DoseAttrMap, subject: &Subject, pk_params: &PkParams,
+) -> Vec<Vec<f64>> {
+    analytical_state_at_times_with_map(pk_model, map, subject, pk_params, &subject.obs_times)
 }
 
 /// Compute predictions AND full compartment states for all observations:
@@ -2585,24 +2632,40 @@ pub fn compute_predictions_with_states(
                 // wrong (#375).
                 vec![]
             } else {
-                predict_all_states(model.pk_model, &resolved, &pk)
+                predict_all_states_with_map(
+                    model.pk_model,
+                    model.active_dose_attr_map(),
+                    &resolved,
+                    &pk,
+                )
             }
         };
         (ipred, states)
     }
 }
 
+/// `compute_predictions_with_map` for a model with no compartment-indexed dose attributes: the
+/// bare `F` / lag in the parameters apply to doses into compartment 1 (and `CMT=0`) only,
+/// every other dose taking F = 1 and no lag (#3620).
+pub fn compute_predictions(pk_model: PkModel, subject: &Subject, pk_params: &PkParams) -> Vec<f64> {
+    compute_predictions_with_map(pk_model, &DoseAttrMap::default(), subject, pk_params)
+}
+
 /// Compute predictions for all observation times of a subject.
 /// Uses analytical equations for standard PK models, or delegates to ODE solver
 /// when an OdeSpec is provided.
-pub fn compute_predictions(pk_model: PkModel, subject: &Subject, pk_params: &PkParams) -> Vec<f64> {
-    compute_predictions_recycle(pk_model, subject, pk_params, Vec::new())
+/// `map` resolves each dose's bioavailability and lag by compartment (#3620).
+pub(crate) fn compute_predictions_with_map(
+    pk_model: PkModel, map: &DoseAttrMap, subject: &Subject, pk_params: &PkParams,
+) -> Vec<f64> {
+    compute_predictions_recycle(pk_model, map, subject, pk_params, Vec::new())
 }
 
 /// Allocation-reusing counterpart of [`compute_predictions`]: the static superposition
 /// path overwrites `out` in place.
 pub fn compute_predictions_recycle(
-    pk_model: PkModel, subject: &Subject, pk_params: &PkParams, mut out: Vec<f64>,
+    pk_model: PkModel, map: &DoseAttrMap, subject: &Subject, pk_params: &PkParams,
+    mut out: Vec<f64>,
 ) -> Vec<f64> {
     // Modeled-RATE doses (RATE=-2) must be resolved to `Fixed` before this closed form
     // (#324/#394, #898); unresolved they would silently be 0-rate "infusions". A real
@@ -2621,8 +2684,9 @@ pub fn compute_predictions_recycle(
         let pk_dose = vec![*pk_params; subject.doses.len()];
         let pk_obs = vec![*pk_params; subject.obs_times.len()];
         let pk_pk_only = vec![*pk_params; subject.pk_only_times.len()];
-        return event_driven::event_driven_predictions(
+        return event_driven::event_driven_predictions_with_map(
             pk_model,
+            map,
             subject,
             &pk_dose,
             &pk_obs,
@@ -2634,7 +2698,7 @@ pub fn compute_predictions_recycle(
         subject
             .obs_times
             .iter()
-            .map(|&t| predict_concentration(pk_model, &subject.doses, t, pk_params)),
+            .map(|&t| predict_concentration_with_map(pk_model, map, &subject.doses, t, pk_params)),
     );
     out
 }
@@ -2898,8 +2962,9 @@ pub fn compute_predictions_with_tv_recycle_with_schedule(
         if let (std::borrow::Cow::Borrowed(_), Some(sched)) = (&resolved, schedule) {
             // Nothing was resolved (all doses already `Fixed`) → the cached schedule
             // is valid, reuse it.
-            event_driven::event_driven_predictions_with_schedule(
+            event_driven::event_driven_predictions_with_schedule_with_map(
                 model.pk_model,
+                model.active_dose_attr_map(),
                 &resolved,
                 sched,
                 &scratch.dose,
@@ -2910,8 +2975,9 @@ pub fn compute_predictions_with_tv_recycle_with_schedule(
             // A modeled dose was resolved (or no cache) → rebuild the schedule from
             // the resolved subject (a cache built from the unresolved subject reads
             // `duration == 0`, and modeled duration is η-dependent anyway).
-            event_driven::event_driven_predictions(
+            event_driven::event_driven_predictions_with_map(
                 model.pk_model,
+                model.active_dose_attr_map(),
                 &resolved,
                 &scratch.dose,
                 &scratch.obs,
@@ -2926,7 +2992,13 @@ pub fn compute_predictions_with_tv_recycle_with_schedule(
         // Resolve any modeled-`RATE` doses (#394) before the closed-form math.
         let resolved =
             crate::dosing::resolve_subject_doses(subject, model.active_dose_attr_map(), &pk.values);
-        compute_predictions_recycle(model.pk_model, &resolved, &pk, recycled)
+        compute_predictions_recycle(
+            model.pk_model,
+            model.active_dose_attr_map(),
+            &resolved,
+            &pk,
+            recycled,
+        )
     };
 
     // Analytical initial amounts (#521), before scaling so the divisor applies to the total.

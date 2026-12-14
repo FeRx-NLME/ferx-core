@@ -2472,29 +2472,18 @@ pub struct ExprClass {
     eta_idx: usize,
     theta_idx: Option<usize>,
     pub param_type: crate::types::EtaParamType,
-    /// Whether `theta_transform` should be updated for `theta_idx`.
-    theta_transform: Option<crate::types::ThetaTransform>,
 }
 
 /// Classify a single expression into an `ExprClass`, or return `None` if no ETA
 /// is present / no pattern recognised (caller handles `Custom` fallback).
 pub fn classify_expr(expr: &Expression, n_theta: usize, n_bsv: usize) -> Option<ExprClass> {
-    use crate::types::{EtaParamType, ThetaTransform};
+    use crate::types::EtaParamType;
 
     // inv_logit(THETA + ETA) or inv_logit(logit(THETA) + ETA)
     if let Some((ei, ti, prob_scale)) = detect_logit_pattern(expr) {
         if ti < n_theta {
-            let (tt, pt) = if prob_scale {
-                (ThetaTransform::LogitProbability, EtaParamType::LogitProbability)
-            } else {
-                (ThetaTransform::Logit, EtaParamType::Logit)
-            };
-            return Some(ExprClass {
-                eta_idx: ei,
-                theta_idx: Some(ti),
-                param_type: pt,
-                theta_transform: Some(tt),
-            });
+            let pt = if prob_scale { EtaParamType::LogitProbability } else { EtaParamType::Logit };
+            return Some(ExprClass { eta_idx: ei, theta_idx: Some(ti), param_type: pt });
         }
     }
 
@@ -2510,7 +2499,6 @@ pub fn classify_expr(expr: &Expression, n_theta: usize, n_bsv: usize) -> Option<
                             eta_idx: ei,
                             theta_idx: Some(ti),
                             param_type: EtaParamType::LogNormal,
-                            theta_transform: Some(ThetaTransform::Log),
                         });
                     }
                 }
@@ -2529,19 +2517,12 @@ pub fn classify_expr(expr: &Expression, n_theta: usize, n_bsv: usize) -> Option<
         if valid {
             let pt = if log_transformed { EtaParamType::LogNormal } else { EtaParamType::Additive };
             // Populate theta_idx so apply_class can set linked_theta in
-            // EtaParamInfo. theta_transform stays None — the product/additive
-            // pattern does not change how the theta is packed by the optimizer
-            // (that is driven by theta_lower bounds, not by classification).
+            // EtaParamInfo.
             let theta_idx = match anchor {
                 MuRefAnchor::Theta(ti) if ti < n_theta => Some(ti),
                 _ => None,
             };
-            return Some(ExprClass {
-                eta_idx: ei,
-                theta_idx,
-                param_type: pt,
-                theta_transform: None,
-            });
+            return Some(ExprClass { eta_idx: ei, theta_idx, param_type: pt });
         }
     }
 
@@ -2559,7 +2540,6 @@ pub fn classify_expr(expr: &Expression, n_theta: usize, n_bsv: usize) -> Option<
                 eta_idx: ei,
                 theta_idx: None,
                 param_type: EtaParamType::LogNormal,
-                theta_transform: None,
             });
         }
     }
@@ -2885,23 +2865,23 @@ pub fn indiv_var_deps(
 /// separate from the root, the use of the assigned variable (`ScaleWalk::root_scale`,
 /// with `consumers` as the stop set). So `TVE0 + PLACEBO + ETA_E0 + KAPPA_ARM`
 /// is `Additive` like `THETA + ETA`. The whole-expression patterns
-/// ([`classify_expr`]) still run first: they name the linked θ and its
-/// transform, and their non-additive answers stand (a hand-written
-/// `1/(1 + exp(-(TH + ETA)))` is logit, though the walk would see `exp`).
+/// ([`classify_expr`]) still run first: they name the linked θ, and their
+/// non-additive answers stand (a hand-written `1/(1 + exp(-(TH + ETA)))` is
+/// logit, though the walk would see `exp`). Each θ's transform is read from
+/// every place it appears, apart from the ETAs (`scale_thetas`).
 ///
 /// Note: new metadata types (`EtaParamInfo`, `ThetaTransform`, `SigmaType`) are not yet
 /// written to the fit YAML — `io/output.rs` will be updated alongside ferx#53.
 pub fn classify_indiv_params(
     stmts: &[Statement], theta_names: &[String], eta_names: &[String], consumers: &HashSet<String>,
 ) -> (Vec<crate::types::EtaParamInfo>, Vec<crate::types::ThetaTransform>) {
-    use crate::types::{EtaParamInfo, ThetaTransform};
+    use crate::types::EtaParamInfo;
 
     // `eta_names` is the BSV ηs, so its length is `classify_expr`'s `n_bsv`. Here that
     // bound cannot change the result: the κ class it can let through has
     // `eta_idx >= eta_names.len()`, which `apply_class` drops, leaving the same entries as
     // no class (#1721 review r4, row B: `usize::MAX` survives every parser test).
     let n_theta = theta_names.len();
-    let mut theta_transform = vec![ThetaTransform::Identity; n_theta];
     let mut eta_infos: Vec<EtaParamInfo> = Vec::new();
     let walk = ScaleWalk::new(stmts, consumers);
     let cx = EtaScaleCx { theta_names, eta_names, walk: &walk };
@@ -2928,7 +2908,6 @@ pub fn classify_indiv_params(
                     &[expr],
                     classify_expr(expr, n_theta, eta_names.len()),
                     &cx,
-                    &mut theta_transform,
                     &mut eta_infos,
                 );
             }
@@ -2953,14 +2932,7 @@ pub fn classify_indiv_params(
                             _ => false,
                         };
                         let class = if unanimous { classes[0].clone() } else { None };
-                        emit_eta_infos(
-                            param_name,
-                            &exprs,
-                            class,
-                            &cx,
-                            &mut theta_transform,
-                            &mut eta_infos,
-                        );
+                        emit_eta_infos(param_name, &exprs, class, &cx, &mut eta_infos);
                     }
                     // if_branch_exprs returns None when a branch omits the param
                     // (no else arm, or incomplete coverage) — skip classification.
@@ -2970,7 +2942,161 @@ pub fn classify_indiv_params(
         }
     }
 
-    (eta_infos, theta_transform)
+    (eta_infos, scale_thetas(stmts, n_theta, consumers))
+}
+
+/// Per θ, the scale every one of its appearances in `stmts` puts it on (#3624, #3625):
+///
+/// - `LogitProbability`: `logit(θ)` as a `+`/`-` term of a logistic argument (that of
+///   `inv_logit` / `expit`, or `-x` in the hand-written `1 / (1 + exp(x))`), whatever
+///   else the argument holds: `inv_logit(logit(TH) + 0.1*WT + ETA)`, `inv_logit(logit(TH))`.
+/// - `Logit`: θ itself as a positive term of a logistic argument: `inv_logit(TH + 0.1*WT + ETA)`.
+/// - `Log`: θ itself as a positive term of an `exp` argument: `exp(TVCL) * exp(ETA_CL)`,
+///   `exp(TVCL + 0.75*log(WT/70) + ETA_CL)`, ETA-free `exp(TVCL)`.
+///
+/// Anything else is `Identity`: a θ also read raw, scaled (`exp(2*TVCL)`) or negated
+/// (`exp(-TVCL)`, whose natural value is `exp(-θ)`). What sits above the argument and the
+/// ETA's label do not matter. SIR, the asymptotic draws and Bayes read `LogitProbability`
+/// to keep such a θ inside (0, 1); `Log` and `Logit` are reported only (`estimate_natural`).
+///
+/// An intermediate counts as part of the argument when it is assigned once, outside
+/// any `if`, no other block reads it (`consumers`), and every use of it is itself a
+/// term of an argument or of another such intermediate (a positive one on the signed
+/// scales): `ECL = TVCL + ETA_CL`, `CL = exp(ECL)`.
+fn scale_thetas(
+    stmts: &[Statement], n_theta: usize, consumers: &HashSet<String>,
+) -> Vec<crate::types::ThetaTransform> {
+    use crate::types::ThetaTransform;
+    let mut assigned: HashMap<String, usize> = HashMap::new();
+    count_assignments(stmts, &mut assigned);
+    let mut uses: HashMap<String, usize> = HashMap::new();
+    let mut total = vec![0usize; n_theta];
+    // Each argument with the sign its terms enter the scale with.
+    let mut exp_args: Vec<(Expression, bool)> = Vec::new();
+    let mut logistic_args: Vec<(Expression, bool)> = Vec::new();
+    // The `exp` of a hand-written logistic is not a log scale. The walk is pre-order and
+    // its other nodes are literal `1`s, so it is the next `exp` the walk meets.
+    let mut skip_exp = false;
+    visit_stmt_nodes(stmts, &mut |e| match e {
+        Expression::Theta(ti) if *ti < n_theta => total[*ti] += 1,
+        Expression::Variable(v) => *uses.entry(v.clone()).or_default() += 1,
+        Expression::UnaryFn(name, arg) if name == "inv_logit" || name == "expit" => {
+            logistic_args.push((arg.as_ref().clone(), true))
+        }
+        Expression::UnaryFn(name, arg) if name == "exp" => {
+            if !std::mem::take(&mut skip_exp) {
+                exp_args.push((arg.as_ref().clone(), true));
+            }
+        }
+        _ => {
+            if let Some(x) = hand_written_logistic_arg(e) {
+                logistic_args.push((x.clone(), false));
+                skip_exp = true;
+            }
+        }
+    });
+    // Candidate intermediates.
+    let sums: HashMap<&str, &Expression> = stmts
+        .iter()
+        .filter_map(|s| match s {
+            Statement::Assign(n, e)
+                if assigned.get(n) == Some(&1) && !consumers.contains(&n.to_ascii_uppercase()) =>
+            {
+                Some((n.as_str(), e))
+            }
+            _ => None,
+        })
+        .collect();
+    let bare = |t: &Expression| match t {
+        Expression::Theta(ti) if *ti < n_theta => Some(*ti),
+        _ => None,
+    };
+    let in_logit = |t: &Expression| match t {
+        Expression::UnaryFn(f, inner) if f == "logit" => bare(inner),
+        _ => None,
+    };
+    let count = |args: &[(Expression, bool)],
+                 signed: bool,
+                 hit: &dyn Fn(&Expression) -> Option<usize>| {
+        let terms = scale_terms(args, &sums, signed, &uses);
+        let mut n = vec![0usize; n_theta];
+        for ti in terms.into_iter().filter(|(pos, _)| *pos || !signed).filter_map(|(_, t)| hit(t)) {
+            n[ti] += 1;
+        }
+        n
+    };
+    let prob = count(&logistic_args, false, &in_logit);
+    let logit = count(&logistic_args, true, &bare);
+    let log = count(&exp_args, true, &bare);
+    (0..n_theta)
+        .map(|i| match total[i] {
+            0 => ThetaTransform::Identity,
+            k if prob[i] == k => ThetaTransform::LogitProbability,
+            k if logit[i] == k => ThetaTransform::Logit,
+            k if log[i] == k => ThetaTransform::Log,
+            _ => ThetaTransform::Identity,
+        })
+        .collect()
+}
+
+/// The signed `+`/`-` terms of `args` and of the intermediates in `sums` that survive as
+/// part of them: shrunk to a fixed point, dropping any with a use that is not a term
+/// (a positive one when `signed`) of an argument or of a surviving intermediate. A
+/// survivor's own terms keep their local sign, which is the sign they enter the scale
+/// with when every use of it is positive.
+fn scale_terms<'e>(
+    args: &'e [(Expression, bool)], sums: &HashMap<&str, &'e Expression>, signed: bool,
+    uses: &HashMap<String, usize>,
+) -> Vec<(bool, &'e Expression)> {
+    let mut sums = sums.clone();
+    let terms_of = |sums: &HashMap<&str, &'e Expression>| {
+        let mut terms = Vec::new();
+        for (e, pos) in args.iter().map(|(e, p)| (e, *p)).chain(sums.values().map(|e| (*e, true))) {
+            additive_terms(e, pos, &mut terms);
+        }
+        terms
+    };
+    loop {
+        let mut term_uses: HashMap<&str, usize> = HashMap::new();
+        for (pos, t) in terms_of(&sums) {
+            if let Expression::Variable(v) = t {
+                if pos || !signed {
+                    *term_uses.entry(v.as_str()).or_default() += 1;
+                }
+            }
+        }
+        let before = sums.len();
+        sums.retain(|n, _| term_uses.get(n).is_some_and(|k| uses.get(*n) == Some(k)));
+        if sums.len() == before {
+            return terms_of(&sums);
+        }
+    }
+}
+
+/// `x` of `1 / (1 + exp(x))` (either `+` order): the logistic of `-x`, which
+/// [`detect_logit_pattern`] reads as `inv_logit` written out.
+fn hand_written_logistic_arg(e: &Expression) -> Option<&Expression> {
+    let Expression::BinOp(num, BinOp::Div, den) = e else { return None };
+    let Expression::BinOp(l, BinOp::Add, r) = den.as_ref() else { return None };
+    if !is_literal_one(num) {
+        return None;
+    }
+    [(l, r), (r, l)].into_iter().find_map(|(one, other)| match other.as_ref() {
+        Expression::UnaryFn(f, x) if f == "exp" && is_literal_one(one) => Some(x.as_ref()),
+        _ => None,
+    })
+}
+
+/// The operands of a `+`/`-` chain, any association, each with its sign (`positive`
+/// for the chain as a whole; unary minus is `0 - x`).
+fn additive_terms<'e>(e: &'e Expression, positive: bool, out: &mut Vec<(bool, &'e Expression)>) {
+    match e {
+        Expression::BinOp(l, op @ (BinOp::Add | BinOp::Sub), r) => {
+            additive_terms(l, positive, out);
+            additive_terms(r, positive == (*op == BinOp::Add), out);
+        }
+        _ => out.push((positive, e)),
+    }
 }
 
 /// Withdraw a scale label whose random effect enters its scale with a constant coefficient
@@ -3135,7 +3261,7 @@ pub struct EtaScaleCx<'a> {
 /// to `param_name` — one, or one per `if` branch) read.
 ///
 /// `class` is the pattern classifier's answer, when it has one (unanimous across
-/// branches). It names the linked θ and transform for its own ETA, and its type
+/// branches). It names the linked θ for its own ETA, and its type
 /// stands unless it is `Additive`: that answer means the leaf reached the root,
 /// and which variable is the parameter is decided by use, as for a kappa
 /// (`ECL = TVCL + ETA_CL`, `CL = exp(ECL)` is log-normal). Every other ETA —
@@ -3143,7 +3269,6 @@ pub struct EtaScaleCx<'a> {
 /// positional scale and no linked θ (#1656).
 pub fn emit_eta_infos(
     param_name: &str, exprs: &[&Expression], class: Option<ExprClass>, cx: &EtaScaleCx<'_>,
-    theta_transform: &mut Vec<crate::types::ThetaTransform>,
     eta_infos: &mut Vec<crate::types::EtaParamInfo>,
 ) {
     use crate::types::EtaParamType;
@@ -3166,30 +3291,22 @@ pub fn emit_eta_infos(
         if c.param_type == EtaParamType::Additive && c.eta_idx < cx.eta_names.len() {
             c.param_type = scale(c.eta_idx);
             // Resolved by use to another scale: the pattern's θ is the anchor of
-            // the intermediate, not of the parameter, and its (Identity)
-            // transform would contradict the same model written inline
-            // (`exp(TVCL + ETA_CL)` → `Log`). Drop both, as the positional
+            // the intermediate, not of the parameter. Drop it, as the positional
             // entries below do (#1669 review finding 2).
             if c.param_type != EtaParamType::Additive {
                 c.theta_idx = None;
-                c.theta_transform = None;
             }
         } else if c.param_type == EtaParamType::LogNormal && c.eta_idx < cx.eta_names.len() {
             // A log-normal pattern is resolved by use too: `VI = TVV *
             // exp(ETA_V)` matches it, and `V = VI^0.5` makes it custom (#1714).
-            // On a change the θ is the intermediate's anchor and is dropped, but
-            // the transform stays: a `Log` from `exp(TH + ETA)` is θ's own scale,
-            // and how θ is reported does not depend on the ETA's label.
+            // On a change the θ is the intermediate's anchor and is dropped; θ's
+            // transform is `scale_thetas`'s, which does not read the ETA's label.
             c.param_type = scale(c.eta_idx);
             if c.param_type != EtaParamType::LogNormal {
-                // `apply_class` sets a transform only beside a linked θ.
-                if let (Some(ti), Some(tt)) = (c.theta_idx, c.theta_transform) {
-                    theta_transform[ti] = tt;
-                }
                 c.theta_idx = None;
             }
         }
-        apply_class(c, param_name, cx.eta_names, cx.theta_names, theta_transform, eta_infos);
+        apply_class(c, param_name, cx.eta_names, cx.theta_names, eta_infos);
     }
     let mut etas: Vec<usize> = Vec::new();
     for ei in exprs.iter().flat_map(|e| extract_eta_indices(e)) {
@@ -4082,14 +4199,10 @@ pub fn direct_lognormal_eta(expr: &Expression, n_eta_bsv: usize) -> Option<usize
 /// Apply a recognised `ExprClass` to the output vectors.
 pub fn apply_class(
     c: ExprClass, param_name: &str, eta_names: &[String], theta_names: &[String],
-    theta_transform: &mut Vec<crate::types::ThetaTransform>,
     eta_infos: &mut Vec<crate::types::EtaParamInfo>,
 ) {
     if c.eta_idx >= eta_names.len() {
         return;
-    }
-    if let (Some(ti), Some(tt)) = (c.theta_idx, c.theta_transform) {
-        theta_transform[ti] = tt;
     }
     let linked = c.theta_idx.map(|ti| theta_names[ti].clone());
     eta_infos.push(crate::types::EtaParamInfo {
@@ -4524,7 +4637,7 @@ pub fn parse_full_model_with(
     #[cfg(not(feature = "nn"))]
     if extracted.named.contains_key("covariate_nn") {
         return Err("[covariate_nn] blocks require building ferx-core with `--features nn`. \
-             See plans/dcm-and-low-dim-node.md for the design and roadmap."
+             See plans/dcm-and-low-dim-node.md for the design."
             .to_string());
     }
 
@@ -5393,102 +5506,37 @@ pub fn parse_full_model_with(
     if !uses_ode_param_layout {
         let mut next_slot = crate::types::PK_IDX_LAGTIME + 1;
         for name in &indiv_var_names {
-            // Only the modeled-`RATE` attributes (`D{cmt}` duration, `R{cmt}`
-            // rate) are routed here. `F{cmt}`/`ALAG{cmt}` collapse to the single
-            // analytical dose route (the bare `PK_IDX_F` / `PK_IDX_LAGTIME`
-            // slots), so although `from_indexed_name` recognises them they are not
-            // routed for analytical models.
             let Some((attr, cmt)) = crate::types::DoseAttr::from_indexed_name(name) else {
                 continue;
             };
-            // NONMEM-faithful display of the attribute for diagnostics: the DSL
-            // parameter prefix, the RATE code that drives it, and the noun.
-            // Per-compartment `F{cmt}`/`ALAG{cmt}` are ODE-only (they route through
-            // the ODE `dose_attr_map`); the analytical engine has a single dose
-            // route reached via the bare `f=`/`lagtime=` mapping.
-            let (param_prefix, rate_code, kind) = match attr {
-                crate::types::DoseAttr::Duration => ("D", "-2", "duration"),
-                crate::types::DoseAttr::Rate => ("R", "-1", "rate"),
+            match attr {
+                // F and lag belong to the compartment a dose enters, as in NONMEM (#3620):
+                // the bare `f=`/`lagtime=` slot is compartment 1's, and a `pk` model
+                // declares another compartment's by name, `F{n}`/`ALAG{n}`.
                 crate::types::DoseAttr::F | crate::types::DoseAttr::Lag => {
-                    // A user may legitimately NAME their bioavailability / lag
-                    // parameter `F1`/`ALAG1` (a natural NONMEM-porting choice) and
-                    // bind it to the single analytical dose route via the bare
-                    // `f=`/`lagtime=` mapping — `pk(..., f=F1)` routes `F1` into
-                    // `PK_IDX_F` and applies it correctly. Accept that case (it is
-                    // bit-identical to the canonical `f=F` idiom). Reject only an
-                    // *unmapped* `F{cmt}`/`ALAG{cmt}`: with nothing binding it to the
-                    // dose route, its value lands in an unused spare slot and is
-                    // silently discarded — effective bioavailability stays 1 / lag
-                    // stays 0 with no effect — the porting footgun this guard exists
-                    // to catch. `alag`/`lagtime` both resolve to `PK_IDX_LAGTIME`
-                    // via `name_to_index`, so either spelling of the mapping counts.
-                    let target_slot = if matches!(attr, crate::types::DoseAttr::F) {
-                        crate::types::PK_IDX_F
-                    } else {
-                        crate::types::PK_IDX_LAGTIME
-                    };
-                    let bound_to_dose_route = pk_param_map.iter().any(|(key, value)| {
-                        value == name
-                            && crate::types::PkParams::name_to_index(key) == Some(target_slot)
-                    });
-                    if bound_to_dose_route {
-                        continue;
+                    match route_analytical_dose_attr(name, attr, cmt, pk_model, &pk_param_map)? {
+                        // An unmapped `F1`/`ALAG1` *is* the bare slot.
+                        Some(bare_key) => {
+                            pk_param_map.insert(bare_key.to_string(), name.clone());
+                            continue;
+                        }
+                        None if cmt == 1 => continue,
+                        None => {}
                     }
-                    let (indexed, noun, bare) = if matches!(attr, crate::types::DoseAttr::F) {
-                        ("F", "bioavailability", "f")
-                    } else {
-                        ("ALAG", "lag time", "lagtime")
-                    };
-                    return Err(format!(
-                        "[individual_parameters]: `{name}` reads as a per-compartment {noun} \
-                         (`{indexed}{cmt}`), an ODE-only dose attribute, but nothing binds it to \
-                         the analytical `{}` model's single dose route — so its value would be \
-                         silently discarded (effective {noun} unchanged). Bind it via the bare \
-                         `{bare}=` argument in the `pk(...)` call (e.g. `{bare}={name}`), or use an \
-                         `ode(...)` model for a genuinely compartment-specific value.",
-                        pk_model.canonical_name(),
-                    ));
                 }
-            };
-            // Reject a `D{cmt}`/`R{cmt}` whose compartment the analytical engine
-            // cannot infuse into (see `PkModel::infusable_compartments`): every
-            // compartment of the six walk-supported models is infusable — central
-            // for all, the oral depot since #400, the oral peripherals since #375
-            // — so what this actually catches is a `D{cmt}` past the end of the
-            // state vector, and any `D{cmt}` at all on a transit/IG model (whose
-            // `infusable` is empty). A looser bound (e.g. raw compartment count)
-            // would let such a coded `RATE` pass parse + the data gate, then
-            // either silently route into central (no-TV superposition) or panic in
-            // the event-driven walker — the silent/abrupt failure class this
-            // feature exists to prevent. Caught here at parse time with an
-            // actionable message.
-            let infusable = pk_model.infusable_compartments();
-            if !infusable.contains(&cmt) {
-                let supported = infusable
-                    .iter()
-                    .map(|c| format!("`{param_prefix}{c}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(format!(
-                    "[individual_parameters]: `{name}` is a modeled infusion {kind} \
-                     (RATE={rate_code}) for compartment {cmt}, but the analytical `{}` model \
-                     can only infuse into compartment(s) {:?} ({supported}). A zero-order \
-                     input into a compartment the closed form does not have — or into any \
-                     compartment of a transit / inverse-Gaussian absorption model — needs \
-                     an `ode(...)` model.",
-                    pk_model.canonical_name(),
-                    infusable,
-                ));
+                crate::types::DoseAttr::Duration | crate::types::DoseAttr::Rate => {
+                    check_analytical_modeled_rate_cmt(name, attr, cmt, pk_model)?;
+                }
             }
             // `infusable_compartments()` has ≤ 4 entries (`three_cpt_oral`, since
-            // #375) and at most one `D` and one `R` per compartment, so at most 8
-            // distinct modeled-dose parameters are routed — comfortably inside
+            // #375) and at most one `F`, `ALAG`, `D` and `R` per compartment, so at most
+            // 16 distinct dose-attribute parameters are routed — comfortably inside
             // `MAX_PK_PARAMS`. A debug assertion documents that invariant without
             // a permanently-dead user-facing error arm.
             debug_assert!(
                 next_slot < crate::types::MAX_PK_PARAMS,
-                "modeled-dose slot {next_slot} exceeds MAX_PK_PARAMS; \
-                 infusable_compartments() should have bounded the D{{cmt}}/R{{cmt}} count"
+                "dose-attribute slot {next_slot} exceeds MAX_PK_PARAMS; \
+                 infusable_compartments() should have bounded the count"
             );
             let slot = next_slot;
             next_slot += 1;
@@ -6538,7 +6586,7 @@ pub fn parse_full_model_with(
         .map(|lines| parse_simulation_block(lines, &declared_covariate_names))
         .transpose()?;
     // Declarative reactive-dosing controller (#391 S2). Parsed and validated here;
-    // compiled to a controller and run by the adaptive simulate path in a later slice.
+    // compiled to a controller and run by the adaptive simulate path (`simulate_adaptive_from_spec`).
     let adaptive_dosing = blocks
         .get("adaptive_dosing")
         .map(|lines| parse_adaptive_dosing_block(lines, &declared_covariate_names))
@@ -7853,20 +7901,17 @@ pub fn parse_full_model_with(
             //    (`ode_slot_map`) so the exemption can't drift; the indexed case
             //    matches the same `from_indexed_name` predicate that built
             //    `dose_attr_map`.
-            //  * analytical models: only `Dn`/`Rn` (modeled duration / rate,
-            //    RATE=-2/-1), which the parser routes to spare `PkParams` slots and
-            //    which are consulted solely via coded-`RATE` *data* — they have no
-            //    textual reference, so the census would otherwise tell the user to
-            //    delete a load-bearing modeled-infusion parameter. `Fn`/`ALAGn` are
-            //    NOT exempt here: the analytical engine binds F/lag only via an
-            //    explicit `pk(...)` mapping (which the census counts), so an
-            //    unmapped `F1` really is dead.
+            //  * analytical models: every indexed `Fn`/`ALAGn`/`Dn`/`Rn`, which the
+            //    parser routes by name (`F1`/`ALAG1` to the bare slots, the others to
+            //    spare `PkParams` slots, #3620) — they have no textual reference, so the
+            //    census would otherwise tell the user to delete a load-bearing dose
+            //    attribute.
             //  * compartment-free models: nothing — no dose is ever applied, so no
             //    name is load-bearing without a textual reference (#1443).
             .filter(|(i, name)| {
                 use crate::types::DoseAttr;
                 let exempt = !is_algebraic
-                    && (DoseAttr::is_read_by_name(name, is_ode)
+                    && (DoseAttr::is_read_by_name(name)
                         || is_ode
                             && ode_slot_map
                                 .get(*i)
@@ -10425,7 +10470,7 @@ pub fn parse_event_model_block(
     if hazard_present {
         // Clock-reset RTTE with a drug-driven ODE hazard needs a fresh ODE solve from
         // each renewal state over gap time, integrating `h(τ, state_reset(τ))` per gap —
-        // a later slice (#3224). Clock-forward is fully supported: the cumulative hazard
+        // not supported (#3224). Clock-forward is fully supported: the cumulative hazard
         // is integrated once over the absolute risk window and gap contributions are
         // `H(tₖ) − H(tₖ₋₁)` (#3152).
         if matches!(
@@ -10458,7 +10503,7 @@ pub fn parse_event_model_block(
                 "[event_model]: CMT={cmt} declares an ODE-accumulated `hazard = ...` (joint \
                  PK-TTE) in a model with inter-occasion variability (IOV / kappa). The \
                  PK-driven hazard needs per-occasion random effects threaded into the ODE \
-                 solve, which is not yet supported (Slice 2.1) — remove IOV, or use an \
+                 solve, which is not supported — remove IOV, or use an \
                  analytic `family` hazard instead."
             ));
         }
@@ -11329,8 +11374,7 @@ pub fn parse_markov_model_block(
             "init" => {
                 return Err(
                     "[markov_model]: `init` (starting occupancy) is not yet supported — the CTMM \
-                     fit conditions on each subject's first observed state; `init` will drive \
-                     prediction/simulation in a later slice."
+                     fit conditions on each subject's first observed state."
                         .to_string(),
                 )
             }
@@ -16780,6 +16824,102 @@ pub fn check_dose_attr_double_use(
     Ok(())
 }
 
+/// Route a `pk` model's compartment-indexed `F{cmt}`/`ALAG{cmt}` (#3620). F and lag belong to
+/// the compartment a dose enters, as in NONMEM: `f=`/`lagtime=` bind compartment 1's (the
+/// bare slot), and another compartment's is declared by name. Returns `Some(bare key)` for an
+/// unmapped `F1`/`ALAG1`, which the caller binds to the bare slot, and `None` otherwise
+/// (`cmt == 1` already bound, or `cmt ≥ 2` to route to a spare slot). Refuses:
+///
+/// * an indexed name mapped into the bare slot for another compartment (`f=F2`,
+///   `lagtime=ALAG3`): the slot is compartment 1's, whatever the parameter is called;
+/// * an unmapped `F1`/`ALAG1` beside a different `f=`/`lagtime=` binding: two definitions
+///   of compartment 1's value;
+/// * a compartment the closed form does not dose: past the state vector, or any but the
+///   depot on a transit / inverse-Gaussian model, which take depot doses only.
+fn route_analytical_dose_attr(
+    name: &str, attr: crate::types::DoseAttr, cmt: usize, pk_model: PkModel,
+    pk_param_map: &HashMap<String, String>,
+) -> Result<Option<&'static str>, String> {
+    let is_f = attr == crate::types::DoseAttr::F;
+    let (slot, bare, indexed, noun) = if is_f {
+        (crate::types::PK_IDX_F, "f", "F", "bioavailability")
+    } else {
+        (crate::types::PK_IDX_LAGTIME, "lagtime", "ALAG", "lag time")
+    };
+    let role = |key: &String| PkParams::name_to_index(key) == Some(slot);
+    let binds_name = |value: &String| value == name || value.to_lowercase() == name;
+    let bound = pk_param_map.iter().find(|(k, v)| role(k) && binds_name(v));
+    if cmt == 1 {
+        if bound.is_some() {
+            return Ok(None);
+        }
+        if let Some((key, other)) = pk_param_map.iter().find(|(k, _)| role(k)) {
+            return Err(format!(
+                "[individual_parameters]: `{name}` is compartment 1's {noun} (NONMEM's \
+                 `{indexed}1`), which `{key}={other}` in the `pk(...)` call also defines. \
+                 Declare it once: either the `{key}=` argument or `{name}`."
+            ));
+        }
+        return Ok(Some(bare));
+    }
+    if let Some((key, _)) = bound {
+        return Err(format!(
+            "[individual_parameters]: `{key}={name}` binds compartment {cmt}'s {noun} \
+             (`{indexed}{cmt}`) to the `pk(...)` argument, which is compartment 1's (NONMEM's \
+             `{indexed}1`): it would apply to doses into compartment 1 and to no dose into \
+             compartment {cmt}. Remove `{key}={name}`; a `pk` model applies `{name}` by name to \
+             doses into compartment {cmt}."
+        ));
+    }
+    let dosable = pk_model.infusable_compartments();
+    if !dosable.contains(&cmt) {
+        return Err(format!(
+            "[individual_parameters]: `{name}` is the {noun} of doses into compartment {cmt} \
+             (`{indexed}{cmt}`), but the analytical `{}` model takes doses only into \
+             compartment(s) {dosable:?}{}. Use `{bare}=` for compartment 1, or an `ode(...)` \
+             model.",
+            pk_model.canonical_name(),
+            if dosable.is_empty() { " beyond its depot (compartment 1)" } else { "" },
+        ));
+    }
+    Ok(None)
+}
+
+/// Refuse a `pk` model's `D{cmt}`/`R{cmt}` whose compartment the analytical engine cannot
+/// infuse into (see `PkModel::infusable_compartments`): every compartment of the six
+/// walk-supported models is infusable — central for all, the oral depot since #400, the oral
+/// peripherals since #375 — so what this actually catches is a `D{cmt}` past the end of the
+/// state vector, and any `D{cmt}` at all on a transit/IG model (whose `infusable` is empty).
+/// A looser bound (e.g. raw compartment count) would let such a coded `RATE` pass parse + the
+/// data gate, then either silently route into central (no-TV superposition) or panic in the
+/// event-driven walker — the silent/abrupt failure class this feature exists to prevent.
+fn check_analytical_modeled_rate_cmt(
+    name: &str, attr: crate::types::DoseAttr, cmt: usize, pk_model: PkModel,
+) -> Result<(), String> {
+    // NONMEM-faithful display of the attribute for diagnostics: the DSL parameter prefix,
+    // the RATE code that drives it, and the noun.
+    let (param_prefix, rate_code, kind) = match attr {
+        crate::types::DoseAttr::Duration => ("D", "-2", "duration"),
+        _ => ("R", "-1", "rate"),
+    };
+    let infusable = pk_model.infusable_compartments();
+    if infusable.contains(&cmt) {
+        return Ok(());
+    }
+    let supported =
+        infusable.iter().map(|c| format!("`{param_prefix}{c}`")).collect::<Vec<_>>().join(", ");
+    Err(format!(
+        "[individual_parameters]: `{name}` is a modeled infusion {kind} \
+         (RATE={rate_code}) for compartment {cmt}, but the analytical `{}` model \
+         can only infuse into compartment(s) {:?} ({supported}). A zero-order \
+         input into a compartment the closed form does not have — or into any \
+         compartment of a transit / inverse-Gaussian absorption model — needs \
+         an `ode(...)` model.",
+        pk_model.canonical_name(),
+        infusable,
+    ))
+}
+
 /// The `indiv_param_slots` argument of [`check_dose_attr_double_use`] for an
 /// **analytical** model (#1004): a vector parallel to `indiv_var_names` carrying
 /// [`crate::types::PK_IDX_F`] / [`crate::types::PK_IDX_LAGTIME`] for the
@@ -18816,8 +18956,8 @@ pub fn build_ode_spec_with(
     // Compartment-indexed dose attributes (NONMEM `Fn`/`ALAGn`; issue #369). An
     // individual parameter named `F{c}` / `ALAG{c}` / `LAGTIME{c}` binds the
     // bioavailability / lag for doses into compartment `c` (1-based); the bare
-    // `F`/`lagtime` (at PK_IDX_F/PK_IDX_LAGTIME) remain the all-compartment
-    // default, overridden per compartment by an indexed entry. The slot is the
+    // `F`/`lagtime` (at PK_IDX_F/PK_IDX_LAGTIME) are compartment 1's only, never a
+    // fallback for another compartment (#3620). The slot is the
     // one `ode_param_slots` already assigned the name (parallel to
     // `indiv_param_names`), so the RHS can still read the same value.
     let mut dose_attr_map = crate::types::DoseAttrMap::default();
@@ -37481,3 +37621,7 @@ mod param_consumer_tests;
 #[cfg(test)]
 #[path = "model_parser_case_twins_tests.rs"]
 mod case_twins_tests;
+
+#[cfg(test)]
+#[path = "model_parser_theta_transform_tests.rs"]
+mod theta_transform_tests;

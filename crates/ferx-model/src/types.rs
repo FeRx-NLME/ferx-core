@@ -637,8 +637,8 @@ impl DoseEvent {
     ///
     /// Every prediction path derives its infusion `F` handling from this: the
     /// injected/closed-form rate is the returned `rate`, and the infusion window /
-    /// break-time end is the returned `duration`. A bolus uses
-    /// [`PkParams::bioavailable_amount`] instead (`F·amt`); the oral depot bakes `F`
+    /// break-time end is the returned `duration`. A bolus scales its amount instead
+    /// (`F·amt`, [`Self::with_bioavailability`]); the oral depot bakes `F`
     /// in (so the analytical path passes the `1.0` branch of `route_f_scale`). The
     /// analytic-sensitivity engine (`sens/`) applies `F` as a `route_f_scale`
     /// post-multiply, so it declines a rate-defined infusion under `F ≠ 1` (which
@@ -658,6 +658,22 @@ impl DoseEvent {
     pub(crate) fn with_bioavailable_infusion(&self, f_bio: f64) -> DoseEvent {
         let (rate, duration) = self.bioavailable_infusion(f_bio);
         DoseEvent { rate, duration, ..self.clone() }
+    }
+
+    /// This dose with its bioavailability `f_bio` applied once, up front: an infusion
+    /// reshaped ([`Self::with_bioavailable_infusion`], #419), a bolus's amount scaled to
+    /// `F · amt`. `f_bio` is the dose's own compartment's (`DoseAttrMap::f_bio_for_dose`:
+    /// the bare `F` is compartment 1's, NONMEM's `F1`, #327, #3620). What the event walk
+    /// injects, so no site of the walk applies `F` again. The superposition closed forms
+    /// apply the same two rules (`route_f_scale`, the oral `*_oral_f` forms, and
+    /// [`Self::with_bioavailable_infusion`]); the sensitivity walk scales each dose by its
+    /// own `F` dual. A change to either rule must be mirrored in those sites.
+    pub(crate) fn with_bioavailability(&self, f_bio: f64) -> DoseEvent {
+        if self.is_infusion() {
+            self.with_bioavailable_infusion(f_bio)
+        } else {
+            DoseEvent { amt: f_bio * self.amt, ..self.clone() }
+        }
     }
 
     /// The infusions one steady-state cycle of this dose replays, at the cycle origin with
@@ -786,7 +802,7 @@ impl DoseAttrConsumption {
     /// The dose-attribute meaning an `[individual_parameters]` name carries on an
     /// ODE model, or `None` for an ordinary parameter. Returns the attribute, when
     /// the engine consumes it, and the compartment it applies to (`None` for the
-    /// bare all-compartment forms).
+    /// bare forms, which are compartment 1's, #3620).
     ///
     /// The engine applies these at the **dose event**, never through the `[odes]`
     /// RHS, so they are the one class of parameter that is load-bearing while
@@ -832,9 +848,9 @@ impl DoseAttrConsumption {
 /// A dose-modifying attribute that NONMEM keys by **compartment** — `Fn`
 /// (bioavailability), `ALAGn` (absorption lag), `Dn` (modeled infusion
 /// *duration*, `RATE=-2`), `Rn` (modeled infusion *rate*, `RATE=-1`). A dose
-/// into compartment `n` uses the attribute declared for `n`; ferx additionally
-/// honours a bare `F`/`lagtime` as the all-compartment default (see
-/// [`DoseAttrMap`]).
+/// into compartment `n` uses the attribute declared for `n`; a bare `F`/`lagtime`
+/// is compartment 1's (`F1`/`ALAG1`), never a default for another compartment
+/// (see [`DoseAttrMap`], #3620).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DoseAttr {
     /// Bioavailability fraction (`Fn`); default 1.0.
@@ -853,26 +869,26 @@ pub enum DoseAttr {
 ///
 /// NONMEM makes these dose attributes compartment-indexed (`F1`/`F2`,
 /// `ALAG1`/`ALAG2`, `D1`/`D2`, `R1`/`R2`); the single `PK_IDX_F`/`PK_IDX_LAGTIME`
-/// slots can only carry one value, which silently mis-applies when a subject is
-/// dosed into more than one compartment (the ODE-engine case; the analytical
-/// engine has a single fixed route, so this collapses to the bare slot there).
-/// This map is the **single source of truth** for "which slot holds attribute
-/// `a` for compartment `c`", so every dose-application path (ODE RHS, analytical
-/// infusion, FD gradient) resolves identically and a new path cannot drift.
+/// slots can only carry compartment 1's value. This map is the **single source of
+/// truth** for "which slot holds attribute `a` for compartment `c`" on both engines
+/// (`pk` models declare `F{n}`/`ALAG{n}` for n ≥ 2 by name too, #3620), so every
+/// dose-application path (ODE RHS, analytical walk, sensitivities, FD gradient)
+/// resolves identically and a new path cannot drift.
 ///
-/// Resolution order for a dose into 1-based compartment `cmt`:
+/// Resolution order for a dose into 1-based compartment `cmt` (`CMT=0` is 1):
 ///   1. the indexed entry `(attr, cmt)` if the model declared one (`Fn`/`ALAGn`/…);
-///   2. for `F`/`Lag` only, the bare slot (`PK_IDX_F` = 1.0, `PK_IDX_LAGTIME` = 0.0)
-///      as the all-compartment default — preserving pre-existing bare-`F`/`lagtime`
-///      models unchanged;
-///   3. `Duration`/`Rate` have no bare fallback (a coded `RATE` with no matching
-///      `Dn`/`Rn` parameter is rejected upstream), so [`Self::indexed_slot`]
-///      returns `None` and the caller errors.
+///   2. for `F`/`Lag` and compartment 1 only, the bare slot (`PK_IDX_F` = 1.0,
+///      `PK_IDX_LAGTIME` = 0.0): the bare spelling is NONMEM's `F1`/`ALAG1`
+///      (`takes_bare_dose_attrs`, #3620);
+///   3. otherwise no slot: F = 1 and lag = 0, NONMEM's defaults. `Duration`/`Rate`
+///      have no bare slot (a coded `RATE` with no matching `Dn`/`Rn` parameter is
+///      rejected upstream), so [`Self::indexed_slot`] returns `None` and the caller
+///      errors.
 #[derive(Debug, Clone, Default)]
 pub struct DoseAttrMap {
     /// `(attribute, 1-based compartment) -> PkParams slot`. Empty for the common
-    /// single-route / bare-`F`/`lagtime` model, where every lookup falls through
-    /// to the reserved slot.
+    /// single-route / bare-`F`/`lagtime` model, where a compartment-1 lookup falls
+    /// through to the reserved slot.
     indexed: HashMap<(DoseAttr, usize), usize>,
     /// The entries whose parameter is **also** read on the model's prediction path
     /// (`[odes]` RHS / `[scaling]` readout), carrying the parameter's name for the
@@ -916,27 +932,18 @@ impl DoseAttr {
     }
 
     /// Whether `name` is a compartment-indexed dose attribute the engine reads
-    /// **by name**, so that no textual reference is needed to keep it alive.
-    ///
-    /// `is_ode` picks the route; a compartment-free model has no doses, so it
-    /// takes neither and must not ask.
-    ///
-    /// * ODE: every indexed form — `F{n}`, `ALAG{n}`/`LAGTIME{n}`, `D{n}`, `R{n}`.
-    /// * Analytical: only `D{n}` and `R{n}`, which the parser routes to spare
-    ///   `PkParams` slots and which are consulted solely through coded-`RATE`
-    ///   data. An `F{n}`/`ALAG{n}` reaches the single analytical dose route only
-    ///   through a `pk(...)` mapping, which is a textual reference, and an unmapped
-    ///   one is a parse error.
+    /// **by name**, so that no textual reference is needed to keep it alive: every
+    /// indexed form — `F{n}`, `ALAG{n}`/`LAGTIME{n}`, `D{n}`, `R{n}` — on either
+    /// engine. A `pk` model routes `F{n}`/`ALAG{n}` by name as an ODE model does
+    /// (`F1`/`ALAG1` to the bare slots, n ≥ 2 to spare slots, #3620), and `D{n}`/`R{n}`
+    /// to spare slots consulted solely through coded-`RATE` data. A compartment-free
+    /// model has no doses, so it takes none and must not ask.
     ///
     /// Single source of truth for the "computed but never used" census and the
     /// `edit` layer's declaration pruner, which must agree: a name the census
     /// calls load-bearing and the pruner deletes is how #2789 lost `D1`.
-    pub(crate) fn is_read_by_name(name: &str, is_ode: bool) -> bool {
-        match Self::from_indexed_name(name) {
-            Some((DoseAttr::Duration | DoseAttr::Rate, _)) => true,
-            Some((DoseAttr::F | DoseAttr::Lag, _)) => is_ode,
-            None => false,
-        }
+    pub(crate) fn is_read_by_name(name: &str) -> bool {
+        Self::from_indexed_name(name).is_some()
     }
 
     /// Recognise a compartment-indexed dose-attribute parameter name, returning
@@ -1040,11 +1047,11 @@ impl DoseAttrMap {
     /// dose on a closed-form absorption model as non-depot — a loud error, not a
     /// silent mis-dose — corrected in the same spirit by the #913 review.)
     ///
-    /// Analytical models are unaffected: per-compartment `F{cmt}`/`ALAG{cmt}` are
-    /// ODE-only (`model_parser`, which rejects an unbound `F{cmt}` on a `pk(...)`
-    /// model outright), so their `indexed` map holds only `D{cmt}`/`R{cmt}` — and
-    /// a `CMT=0` modeled-`RATE` dose is an infusion by `DoseEvent::is_infusion`,
-    /// which `check_dose_compartments` rejects on both engines.
+    /// On an analytical model `F1`/`ALAG1` are the bare slots themselves (the parser
+    /// routes them there), so its map holds `F{n}`/`ALAG{n}` for n ≥ 2 and
+    /// `D{cmt}`/`R{cmt}` only (#3620) — and a `CMT=0` modeled-`RATE` dose is an infusion
+    /// by `DoseEvent::is_infusion`, which `check_dose_compartments` rejects on both
+    /// engines.
     pub fn indexed_slot(&self, attr: DoseAttr, cmt: usize) -> Option<usize> {
         self.indexed.get(&(attr, cmt.max(1))).copied().or_else(|| {
             // A dose lowered from a pure zero-order compartment reads its duration from the
@@ -1097,19 +1104,22 @@ impl DoseAttrMap {
         }
     }
 
-    /// [`Self::lag_slot`] for the dose `d`: a dose lowered from a route-lagged zero-order
+    /// `lag_slot_of` for the dose `d`: a dose lowered from a route-lagged zero-order
     /// compartment lags by the route's `lag=` slot (its lag now lives on the dose); every other
-    /// dose by its compartment's lag. The one reader every dose-lag consumer goes through.
-    pub(crate) fn lag_slot_for_dose(&self, d: &DoseEvent) -> usize {
-        self.lowered_dose_lag_slot(d).unwrap_or_else(|| self.lag_slot(d.cmt_raw()))
+    /// dose by its compartment's lag. `None` when the dose carries no lag (lag 0, no tangent).
+    /// The one reader every dose-lag consumer goes through.
+    pub(crate) fn lag_slot_for_dose(&self, d: &DoseEvent) -> Option<usize> {
+        self.lowered_dose_lag_slot(d).or_else(|| self.lag_slot_of(d.cmt_raw()))
     }
 
     /// [`Self::lagtime`] for the dose `d` ([`Self::lag_slot_for_dose`]).
     pub(crate) fn lagtime_for_dose(&self, d: &DoseEvent, params: &[f64]) -> f64 {
-        match self.lowered_dose_lag_slot(d) {
-            Some(slot) => params.get(slot).copied().unwrap_or(0.0),
-            None => self.lagtime(d.cmt_raw(), params),
-        }
+        read_slot_or(self.lag_slot_for_dose(d), params, 0.0)
+    }
+
+    /// [`Self::f_bio`] for the dose `d`: its compartment's bioavailability.
+    pub(crate) fn f_bio_for_dose(&self, d: &DoseEvent, params: &[f64]) -> f64 {
+        self.f_bio(d.cmt_raw(), params)
     }
 
     /// Whether any compartment is a pure zero-order one.
@@ -1125,35 +1135,61 @@ impl DoseAttrMap {
         self.indexed.keys().any(|&(a, _)| a == attr)
     }
 
-    /// Bioavailability for a dose into 1-based `cmt`: `F{cmt}` if declared, else
-    /// the bare `PK_IDX_F` slot (default 1.0 when the model has no `F` at all).
-    pub fn f_bio(&self, cmt: usize, params: &[f64]) -> f64 {
-        self.resolve_or(DoseAttr::F, cmt, PK_IDX_F, 1.0, params)
+    /// The PkParams slot holding bioavailability for a dose into 1-based `cmt`: `F{cmt}` if
+    /// declared, else the bare `PK_IDX_F` for compartment 1 only, else `None` (F = 1, no
+    /// tangent). See `takes_bare_dose_attrs` (#3620).
+    pub(crate) fn f_slot(&self, cmt: usize) -> Option<usize> {
+        self.slot_or_bare(DoseAttr::F, cmt, PK_IDX_F)
     }
 
-    /// Lag time for a dose into 1-based `cmt`: `ALAG{cmt}` if declared, else the
-    /// bare `PK_IDX_LAGTIME` slot (default 0.0 when the model has no lag at all).
-    pub fn lagtime(&self, cmt: usize, params: &[f64]) -> f64 {
-        self.resolve_or(DoseAttr::Lag, cmt, PK_IDX_LAGTIME, 0.0, params)
-    }
-
-    /// The PkParams slot holding the lag time for a dose into 1-based `cmt`:
-    /// `ALAG{cmt}` if compartment-indexed, else the bare `PK_IDX_LAGTIME`. Single-
-    /// sources the slot-resolution fallback that callers (e.g. the ODE sensitivity
-    /// walk's `dose_lag_slot`) would otherwise re-implement.
+    /// The PkParams slot a lag time for 1-based `cmt` is stored in: `ALAG{cmt}` if
+    /// compartment-indexed, else the bare `PK_IDX_LAGTIME`. The bare slot is compartment 1's
+    /// only (#3620), so for any other compartment without `ALAG{cmt}` it holds no lag that
+    /// compartment's doses take; read the applied lag with [`Self::lagtime`].
     pub fn lag_slot(&self, cmt: usize) -> usize {
         self.indexed_slot(DoseAttr::Lag, cmt).unwrap_or(PK_IDX_LAGTIME)
     }
 
-    /// Read `attr` for `cmt` from its indexed slot, else from `bare_slot`, else
-    /// `dflt` (both reads are bounds-checked so a short `params` slice — e.g. an
-    /// analytical model whose vector stops at slot 8 — cannot panic).
-    fn resolve_or(
-        &self, attr: DoseAttr, cmt: usize, bare_slot: usize, dflt: f64, params: &[f64],
-    ) -> f64 {
-        let slot = self.indexed_slot(attr, cmt).unwrap_or(bare_slot);
-        params.get(slot).copied().unwrap_or(dflt)
+    /// The PkParams slot holding the lag time a dose into 1-based `cmt` takes: `ALAG{cmt}` if
+    /// declared, else the bare `PK_IDX_LAGTIME` for compartment 1 only, else `None` (no lag).
+    /// Single-sources the slot resolution every value and derivative path reads (#3620).
+    pub(crate) fn lag_slot_of(&self, cmt: usize) -> Option<usize> {
+        self.slot_or_bare(DoseAttr::Lag, cmt, PK_IDX_LAGTIME)
     }
+
+    /// Bioavailability for a dose into 1-based `cmt` (`f_slot`); 1.0 when no slot
+    /// applies.
+    pub fn f_bio(&self, cmt: usize, params: &[f64]) -> f64 {
+        read_slot_or(self.f_slot(cmt), params, 1.0)
+    }
+
+    /// Lag time for a dose into 1-based `cmt` (`lag_slot_of`: `ALAG{cmt}`, else the bare lag for compartment 1 only); 0.0 when no slot applies.
+    pub fn lagtime(&self, cmt: usize, params: &[f64]) -> f64 {
+        read_slot_or(self.lag_slot_of(cmt), params, 0.0)
+    }
+
+    /// `attr`'s slot for `cmt`: the indexed entry, else `bare_slot` when `cmt` takes the bare
+    /// attributes, else `None`. The bare value is compartment 1's, never a fallback for another
+    /// compartment (NONMEM's `F1`/`ALAG1`, #3620).
+    fn slot_or_bare(&self, attr: DoseAttr, cmt: usize, bare_slot: usize) -> Option<usize> {
+        self.indexed_slot(attr, cmt).or_else(|| takes_bare_dose_attrs(cmt).then_some(bare_slot))
+    }
+}
+
+/// Whether a dose into 1-based `cmt` (`CMT=0` is compartment 1) takes the **bare** `F` /
+/// `lagtime`. The bare spelling is NONMEM's `F1` / `ALAG1`: it belongs to compartment 1 and
+/// reaches no other dose, which takes its own `F{n}`/`ALAG{n}` or F = 1, lag = 0 (#3620). The
+/// one predicate every engine reads, through [`DoseAttrMap`].
+#[inline]
+pub(crate) fn takes_bare_dose_attrs(cmt: usize) -> bool {
+    cmt.max(1) == 1
+}
+
+/// `params[slot]`, or `dflt` when there is no slot or the slice is short (an analytical
+/// model's vector may stop before a spare slot).
+#[inline]
+fn read_slot_or(slot: Option<usize>, params: &[f64], dflt: f64) -> f64 {
+    slot.and_then(|s| params.get(s).copied()).unwrap_or(dflt)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1208,27 +1244,6 @@ impl PkParams {
         self.values[PK_IDX_F]
     }
 
-    /// Bioavailable dose **amount**: `F · amount`. `F` scales the input on every
-    /// instantaneous route — IV bolus and oral-depot load alike — matching NONMEM's
-    /// `F1` (#327).
-    ///
-    /// Single source of truth for `F` on a *bolus/amount*. The infusion *shape*
-    /// rule (which of rate/duration `F` scales) lives in
-    /// [`DoseEvent::bioavailable_infusion`] (#419); together they cover every route.
-    /// The prediction paths derive their `F` handling from these:
-    /// * event-driven (`pk/event_driven.rs`) calls them directly;
-    /// * the analytical superposition path (`pk/mod.rs`) applies the amount rule as
-    ///   a post-multiply via `route_f_scale` (oral-depot closed forms bake `F` in,
-    ///   so they take the `1.0` branch) and feeds the infusion rule in via
-    ///   [`DoseEvent::with_bioavailable_infusion`];
-    /// * the analytic-sensitivity engine (`sens/`) post-multiplies by `F`
-    ///   (`route_f_scale`) and declines the #419 reshaping case (rate-defined
-    ///   infusion, `F ≠ 1`) to the FD gradient.
-    ///
-    /// A change to either rule must be mirrored in those sites.
-    pub(crate) fn bioavailable_amount(&self, amount: f64) -> f64 {
-        self.f_bio() * amount
-    }
     pub fn q3(&self) -> f64 {
         self.values[PK_IDX_Q3]
     }
@@ -6936,9 +6951,9 @@ impl CompiledModel {
     ///   2. On the ODE engine, a compartment-indexed `ALAGn`/`LAGTIMEn` (#369)
     ///      is not a canonical PK name, so `ode_param_slots` gives it an ordinary
     ///      structural slot that `pk_indices` cannot identify; it is found by
-    ///      scanning `indiv_param_names`. (On the analytical engine an unbound
-    ///      `ALAGn` is rejected at parse time, and one bound via `lagtime=` /
-    ///      `alag=` is covered by route 1.)
+    ///      scanning `indiv_param_names`. On the analytical engine `ALAG1` is the
+    ///      bare slot (route 1) and an `ALAGn`, n ≥ 2, takes a spare slot recorded
+    ///      in the dose-attribute map (#3620).
     ///
     ///   3. A numeric **literal** on the analytical line (`lagtime=0.5`) writes
     ///      the slot with no variable behind it, so `pk_indices` cannot record
@@ -6976,28 +6991,38 @@ impl CompiledModel {
     /// by a declared parameter (`pk_indices`) or by a literal on the `pk(...)`
     /// line (`const_pk_slots`).
     fn routes_lag_slot(&self) -> bool {
-        self.pk_indices.contains(&PK_IDX_LAGTIME)
-            || self.indiv_param_partials.const_pk_slots().contains(&PK_IDX_LAGTIME)
+        self.routes_slot(PK_IDX_LAGTIME)
     }
 
-    /// Route 2 of [`Self::has_lagtime`] / [`Self::has_bioavailability`]: an ODE
-    /// model declaring a compartment-indexed `ALAGn`/`LAGTIMEn`/`Fn` (#369). Only
-    /// the ODE engine routes those; `ode_param_slots` gives them ordinary
-    /// structural slots, so they are recognised by name. With `cmt = Some(c)` only
-    /// the entry indexed for 1-based `c` counts ([`Self::has_lagtime_on_cmt`]).
+    /// Whether PK slot `slot` is written, by a declared parameter (`pk_indices`) or by a
+    /// literal on the `pk(...)` line (`const_pk_slots`).
+    pub(crate) fn routes_slot(&self, slot: usize) -> bool {
+        self.pk_indices.contains(&slot)
+            || self.indiv_param_partials.const_pk_slots().contains(&slot)
+    }
+
+    /// Route 2 of [`Self::has_lagtime`] / [`Self::has_bioavailability`]: a
+    /// compartment-indexed `ALAGn`/`LAGTIMEn`/`Fn` (#369). An ODE model gives them
+    /// ordinary structural slots, so they are recognised by name; an analytical model
+    /// routes `F{n}`/`ALAG{n}` (n ≥ 2) to spare slots recorded in its map (#3620). With
+    /// `cmt = Some(c)` only the entry indexed for 1-based `c` counts
+    /// ([`Self::has_lagtime_on_cmt`]).
     fn has_indexed_dose_attr(&self, attr: DoseAttr, cmt: Option<usize>) -> bool {
-        self.ode_spec.is_some()
-            && (self.indiv_param_names.iter().any(|n| {
-                matches!(
-                    DoseAttr::from_indexed_name(n),
-                    Some((a, indexed_cmt)) if a == attr && cmt.is_none_or(|c| c == indexed_cmt)
-                )
-            }) || self.ode_spec.as_ref().is_some_and(|o| match cmt {
-                // An entry the parser registered without the name (a per-route `lag=` on a
-                // lone zero-order compartment is its `ALAG{c}`, #2786).
-                None => o.dose_attr_map.has_indexed_attr(attr),
-                Some(c) => o.dose_attr_map.indexed_slot(attr, c).is_some(),
-            }))
+        // An entry the parser registered without the name (a per-route `lag=` on a lone
+        // zero-order compartment is its `ALAG{c}`, #2786; an analytical `F{n}`).
+        let map = self.active_dose_attr_map();
+        let in_map = match cmt {
+            None => map.has_indexed_attr(attr),
+            Some(c) => map.indexed_slot(attr, c).is_some(),
+        };
+        in_map
+            || (self.ode_spec.is_some()
+                && self.indiv_param_names.iter().any(|n| {
+                    matches!(
+                        DoseAttr::from_indexed_name(n),
+                        Some((a, indexed_cmt)) if a == attr && cmt.is_none_or(|c| c == indexed_cmt)
+                    )
+                }))
     }
 
     /// True when any built-in absorption input-rate forcing carries a per-route
@@ -7014,14 +7039,14 @@ impl CompiledModel {
 
     /// Compartment-scoped variant of [`Self::has_lagtime`]: true only when a
     /// lag actually resolves for a dose into 1-based `cmt` — a bare
-    /// `LAGTIME`/`ALAG` (which, per [`DoseAttrMap::lagtime`]'s fallback, applies
-    /// to every compartment lacking its own indexed override) or an
-    /// `ALAG{cmt}`/`LAGTIME{cmt}` indexed specifically for this compartment.
-    /// Unlike `has_lagtime`, a lag declared on a *different* compartment
-    /// (`ALAG2` while `cmt` is 1) does not count — used to scope the SS+lag
+    /// `LAGTIME`/`ALAG` for compartment 1 (the bare lag is `ALAG1`, never another
+    /// compartment's, `takes_bare_dose_attrs`, #3620) or an `ALAG{cmt}`/`LAGTIME{cmt}`
+    /// indexed specifically for this compartment. Unlike `has_lagtime`, a lag declared
+    /// on a *different* compartment does not count — used to scope the SS+lag
     /// rejection (#719 gap 1) to the actual SS-dosed compartment.
     pub fn has_lagtime_on_cmt(&self, cmt: usize) -> bool {
-        self.routes_lag_slot() || self.has_indexed_dose_attr(DoseAttr::Lag, Some(cmt))
+        (takes_bare_dose_attrs(cmt) && self.routes_lag_slot())
+            || self.has_indexed_dose_attr(DoseAttr::Lag, Some(cmt))
     }
 
     /// True when the model wires in a bioavailability `F`/`Fn` parameter (on
@@ -7029,8 +7054,8 @@ impl CompiledModel {
     /// `pk_indices` when `f=` binds it on the analytical `[structural_model]`
     /// line, or when an ODE / compartment-free model declares a bare `F`
     /// (`ode_param_slots` routes the canonical name to that slot); a
-    /// compartment-indexed `Fn` routes on the ODE engine only and is found by
-    /// name. An analytical `F` declared without an `f=` binding is never applied
+    /// compartment-indexed `Fn` is found by name (ODE) or in the analytical
+    /// dose-attribute map (#3620). An analytical `F` declared without an `f=` binding is never applied
     /// and is not a bioavailability here (#1359). A literal `f=0.8` is not one
     /// either, deliberately: unlike the lag (route 3 of [`Self::has_lagtime`]) a
     /// constant `F` is read off the slot by both the production predictor and the
@@ -10687,7 +10712,7 @@ pub struct FitOptions {
     /// Read by nothing. It was never a `[fit_options]` key, and no optimizer takes its
     /// L-BFGS history length from it. The field goes at the next minor release, with
     /// `gn_lambda` (#1841).
-    #[deprecated(since = "0.4.1", note = "never read; removed at the next minor release (#1841)")]
+    #[deprecated(since = "0.5.0", note = "never read; removed at the next minor release (#1841)")]
     pub lbfgs_memory: usize,
     /// Run a gradient-free global pre-search (NLopt GN_CRS2_LM) before local optimization.
     pub global_search: bool,
@@ -10953,7 +10978,7 @@ pub struct FitOptions {
     /// `[fit_options]` key is still parsed and draws a warning (#1841); the key and this
     /// field go at the next minor release.
     #[deprecated(
-        since = "0.4.1",
+        since = "0.5.0",
         note = "has no effect: Gauss-Newton has used a trust region since 0.1.0; \
                 the field is removed at the next minor release (#1841)"
     )]

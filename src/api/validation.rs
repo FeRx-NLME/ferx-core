@@ -2626,7 +2626,7 @@ pub(crate) fn check_absorption_dosing(
                 "A steady-state infusion (SS=1 with RATE>0) into a built-in absorption \
                  compartment is not yet supported: steady-state dosing and infusion-into-kernel \
                  are each supported alone, but their combination (a periodic zero-order source \
-                 feeding the absorption kernel) is a follow-up. Use a non-SS infusion, or an SS \
+                 feeding the absorption kernel) is not. Use a non-SS infusion, or an SS \
                  bolus.",
             )
             .with_block("odes"),
@@ -2638,7 +2638,7 @@ pub(crate) fn check_absorption_dosing(
                 "An infusion (RATE>0) into a zero_order() absorption compartment is not yet \
                  supported: unlike the pointwise density kernels (transit/igd/weibull/\
                  first_order), a zero-order input is itself a spanning window, so infusing it is a \
-                 window-with-window convolution (a follow-up). Use a plain bolus into the \
+                 window-with-window convolution. Use a plain bolus into the \
                  zero_order compartment, or a density absorption kernel.",
             )
             .with_block("odes"),
@@ -3280,8 +3280,8 @@ pub(crate) fn check_absorption_closed_form_support(
                 return Some(format!(
                     "{name} does not support a steady-state infusion (SS=1 with RATE>0) into an \
                      absorption compartment (subject {}): steady-state dosing and infusion are \
-                     each supported alone (rerouted to the ODE twin), but their combination is a \
-                     follow-up. Use a non-SS infusion, or an SS bolus.",
+                     each supported alone (rerouted to the ODE twin), but their combination is \
+                     not. Use a non-SS infusion, or an SS bolus.",
                     subject.id
                 ));
             }
@@ -3305,7 +3305,7 @@ pub(crate) fn check_absorption_closed_form_support(
                         if model.has_lagtime_on_cmt(dose.cmt_raw()) {
                             // The lagtime case is a twin-*carrying* scope limit, so it names the
                             // combination rather than the twin-less cause.
-                            "for the SS + lagtime combination (a follow-up)"
+                            "for the SS + lagtime combination"
                         } else {
                             no_twin_cause
                         }
@@ -3481,7 +3481,7 @@ fn check_rtte_records(model: &CompiledModel, population: &Population) -> Option<
                     // censoring does NOT reset the renewal clock, so the following gap would
                     // be measured from the censor instead of the last event (also diverging
                     // from the NONMEM gap-time anchor, which advances the clock only on
-                    // events). Interrupted-observation renewal is a later slice; fail loud.
+                    // events). Interrupted-observation renewal is not supported; fail loud.
                     if seen_censor {
                         return Some(format!(
                             "Subject '{}': RTTE endpoint CMT={cmt} (clock=reset) has a \
@@ -7850,6 +7850,10 @@ pub(crate) fn check_model_data_warnings_rule(
     // Its mirror (#3621): observations on several compartments that the model predicts
     // with one output. Same bundle, for the same reason.
     diags.extend(check_obs_cmt_unread(model, population));
+
+    // A bare `F` / `lagtime` that no dose takes (#3620): it is compartment 1's, and every
+    // dose enters another compartment.
+    diags.extend(crate::model_checks::check_bare_dose_attrs_reach_a_dose(model, population));
 
     // SS=1 with II ≤ 0 — the SS branch is gated on `dose.ii > 0`, so the dose
     // is silently treated as a single (non-SS) dose.

@@ -1445,7 +1445,7 @@ seeding from an ordinary parameter of the same value
 :::
 
 The same rule covers `LAGTIME`/`ALAG` and the compartment-indexed `F{n}` /
-`ALAG{n}` / `LAGTIME{n}` below. These apply to **every** dose, so the collision
+`ALAG{n}` / `LAGTIME{n}` below. These apply to every dose into their compartment, so the collision
 is decidable from the model alone. `D{n}` / `R{n}` are different: the engine only
 consults them for a dose that codes `RATE=-2` / `RATE=-1`, so an `R1` that is
 really a rate constant is a perfectly good model on ordinary data. That pair is
@@ -1488,10 +1488,12 @@ absorption lag can differ by route. Mirroring NONMEM's `F1`/`F2` and
 ```
 
 - A dose into compartment `n` uses `F{n}` / `ALAG{n}` if declared.
-- A **bare** `F` / `lagtime` (no index) remains the all-compartment default, so
-  existing single-route models are unchanged. An indexed value overrides the
-  bare default for its compartment only; compartments without an indexed entry
-  fall back to the bare value (or to `F = 1`, `lag = 0`).
+- A **bare** `F` / `lagtime` (no index) is compartment 1's, NONMEM's `F1` /
+  `ALAG1` (a `CMT=0` dose goes to compartment 1). It is never a fallback for
+  another compartment: a dose into compartment n ≥ 2 with no `F{n}` / `ALAG{n}`
+  gets `F = 1` and no lag ([#3620](https://github.com/FeRx-NLME/ferx-core/issues/3620);
+  before, the bare value applied there too). A bare value with no dose into
+  compartment 1 warns (`W_BARE_DOSE_ATTR_NOT_CMT1`).
 - The index must refer to a compartment the model actually has — `F3` on a
   two-state model is a parse error, not a silently-ignored parameter.
 - Each declared `Fn`/`ALAGn` occupies one free slot in the fixed PK parameter
@@ -1507,13 +1509,11 @@ absorption lag can differ by route. Mirroring NONMEM's `F1`/`F2` and
 > RHS. So don't reuse `F2`, `ALAG2`, … for an unrelated fraction or rate term;
 > give such a quantity a different (un-indexed-looking) name.
 
-This is an **ODE-engine** feature: the analytical PK functions have a single
-fixed dose route, so they take only the bare `f=`/`lagtime=` mapping. You may
-still *name* an analytical parameter `F{n}`/`ALAG{n}` and bind it through that
-mapping (`pk(..., f=F1)` routes `F1` into the single `F` slot and applies it
-exactly like `f=F`), but an `F{n}`/`ALAG{n}`/`LAGTIME{n}` parameter left
-*unmapped* on an analytical model is a parse error rather than a silently-ignored
-no-op (#725). (The EKF/`[diffusion]` path applies per-compartment `F` but, as
+Analytical `pk` models read the same names (#3620): `F{n}` / `ALAG{n}` for a
+compartment the model can be dosed into applies to doses into it, and an unmapped
+`F1` / `ALAG1` is the bare `f=` / `lagtime=`. Mapping an indexed name into the bare
+slot (`f=F2`) is refused, since it would apply compartment 2's value to
+compartment 1's doses, and so is declaring both `f=F` and an unmapped `F1`. (The EKF/`[diffusion]` path applies per-compartment `F` but, as
 elsewhere, does not apply absorption lag.)
 
 > Per-compartment **observation scaling** (NONMEM's `Sn`, e.g. `S2 = V`) is a

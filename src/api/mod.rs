@@ -253,7 +253,7 @@ pub(crate) fn model_preds(
             model.active_dose_attr_map(),
             &pk_params.values,
         );
-        pk::compute_predictions(model.pk_model, &resolved, pk_params)
+        model.active_dose_attr_map().compute_predictions(model.pk_model, &resolved, pk_params)
     };
     // Analytic Form C readout (#650): replaces the built-in concentration. No-op
     // for ODE models (handled inside `compute_predictions_ode`) and when unset.
@@ -340,6 +340,9 @@ mod reader_warning_suppression_tests;
 #[path = "tests/data_source_read_tests.rs"]
 mod data_source_read_tests;
 
+#[cfg(test)]
+#[path = "tests/bare_dose_attr_tests.rs"]
+mod bare_dose_attr_tests;
 #[cfg(test)]
 #[path = "tests/compartment_free_doses_tests.rs"]
 mod compartment_free_doses_tests;

@@ -318,18 +318,11 @@ pub(crate) fn compute_extra_output_columns(
                 .iter()
                 .enumerate()
                 .map(|(d, pk_d)| {
-                    // On ODE models the lag is keyed by dose compartment (`ALAGn`;
-                    // issue #369), so resolve through `dose_attr_map` — the same
-                    // single source of truth the prediction paths use — rather than
-                    // the bare `PK_IDX_LAGTIME` slot, which a model declaring only
-                    // `ALAG2` leaves at 0 (TAD would then ignore that route's lag).
-                    // The analytical engine has one fixed route → the bare lag.
-                    match &model.ode_spec {
-                        Some(ode) => {
-                            ode.dose_attr_map.lagtime_for_dose(&subject.doses[d], &pk_d.values)
-                        }
-                        None => pk_d.lagtime(),
-                    }
+                    // The lag is keyed by dose compartment (`ALAGn`, #369; the bare lag is
+                    // compartment 1's, #3620), so resolve through the dose-attribute map —
+                    // the same single source of truth the prediction paths use — on
+                    // either engine.
+                    model.active_dose_attr_map().lagtime_for_dose(&subject.doses[d], &pk_d.values)
                 })
                 .collect()
         } else {
@@ -1068,7 +1061,7 @@ pub(crate) fn compute_extra_output_columns(
                                 // Time-independent params: one snapshot (t=0) is exact
                                 // across the grid (uses_time handled above).
                                 let pk_j = (model.pk_param_fn)(theta, grid_eta_full, grid_cov, 0.0);
-                                crate::pk::analytical_state_at_times(
+                                model.active_dose_attr_map().analytical_state_at_times(
                                     model.pk_model,
                                     subject,
                                     &pk_j,

@@ -138,6 +138,12 @@ pub trait DoseAttrMapInternal: sealed::Sealed + Sized {
     fn zero_order_slot(&self, cmt: usize) -> Option<usize>;
     fn lowered_route_lag_slot(&self, cmt: usize) -> Option<usize>;
     fn lagtime_for_dose(&self, d: &DoseEvent, params: &[f64]) -> f64;
+    fn compute_predictions(
+        &self, pk_model: PkModel, subject: &Subject, p: &crate::types::PkParams,
+    ) -> Vec<f64>;
+    fn analytical_state_at_times(
+        &self, pk_model: PkModel, subject: &Subject, p: &crate::types::PkParams, times: &[f64],
+    ) -> Vec<Vec<f64>>;
 }
 impl DoseAttrMapInternal for DoseAttrMap {
     fn zero_order_slot(&self, cmt: usize) -> Option<usize> {
@@ -148,6 +154,16 @@ impl DoseAttrMapInternal for DoseAttrMap {
     }
     fn lagtime_for_dose(&self, d: &DoseEvent, params: &[f64]) -> f64 {
         DoseAttrMap::lagtime_for_dose(self, d, params)
+    }
+    fn compute_predictions(
+        &self, pk_model: PkModel, subject: &Subject, p: &crate::types::PkParams,
+    ) -> Vec<f64> {
+        crate::pk::compute_predictions_with_map(pk_model, self, subject, p)
+    }
+    fn analytical_state_at_times(
+        &self, pk_model: PkModel, subject: &Subject, p: &crate::types::PkParams, times: &[f64],
+    ) -> Vec<Vec<f64>> {
+        crate::pk::analytical_state_at_times_with_map(pk_model, self, subject, p, times)
     }
 }
 impl sealed::Sealed for DoseAttrMap {}

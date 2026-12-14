@@ -633,27 +633,6 @@ pub const ONE_CPT_IV_21: &str = r"
   DV ~ additive(EPS)
 ";
 
-/// Used by src/sens/ode_adjoint_phenomena_tests.rs.
-pub const ONE_CPT_ORAL_3: &str = r"
-[parameters]
-  theta TVCL(4.0, 0.1, 100.0)
-  theta TVV(30.0, 1.0, 500.0)
-  theta TVKA(1.2, 0.05, 20.0)
-  theta TVLAG(0.5, 0.01, 5.0)
-  omega ETA_CL ~ 0.09
-  omega ETA_LAG ~ 0.1
-  sigma PROP_ERR ~ 0.1 (sd)
-[individual_parameters]
-  CL = TVCL * exp(ETA_CL)
-  V = TVV
-  KA = TVKA
-  ALAG = TVLAG * exp(ETA_LAG)
-[structural_model]
-  pk one_cpt_oral(cl=CL, v=V, ka=KA, lagtime=ALAG)
-[error_model]
-  DV ~ proportional(PROP_ERR)
-";
-
 /// Used by src/sens/ode_adjoint_phenomena_tests.rs, src/sens/ode_adjoint_tests.rs.
 pub const ODE_6: &str = r"
 [parameters]

@@ -1037,7 +1037,7 @@ mod survival_smoke {
     }
 
     /// EVID=3/4 resets on an RTTE subject would disturb the hazard clock mid-stream
-    /// (selective per-state reset is a later slice); simulation must reject them.
+    /// (no selective per-state reset); simulation must reject them.
     #[test]
     fn rtte_simulate_resets_are_rejected() {
         use ferx_core::{simulate_with_options, SimulateOptions};
@@ -1058,8 +1058,8 @@ mod survival_smoke {
         );
     }
 
-    /// A single recurrent stream per subject only: multiple RTTE CMTs are a later slice
-    /// (they need a shared-horizon multi-stream draw). Simulation must reject them
+    /// A single recurrent stream per subject only: multiple RTTE CMTs are not supported
+    /// (they would need a shared-horizon multi-stream draw). Simulation must reject them
     /// rather than regenerate only the first CMT's stream.
     #[test]
     fn rtte_simulate_multiple_rtte_cmts_are_rejected() {
@@ -1110,7 +1110,7 @@ mod survival_smoke {
         );
     }
 
-    /// An RTTE cause combined with a competing single-event TTE cause is a later slice;
+    /// An RTTE cause combined with a competing single-event TTE cause is not supported;
     /// simulation must reject it rather than mix a recurrent stream with a one-shot draw.
     #[test]
     fn rtte_simulate_competing_single_tte_sibling_is_rejected() {
@@ -2233,8 +2233,7 @@ mod survival_smoke {
     }
 
     /// ODE-accumulated TTE simulation rejects EVID-3/4 resets (a full reset would
-    /// zero the cumulative-hazard accumulator mid-flight; selective per-state reset
-    /// is a later slice) with a clean Err.
+    /// zero the cumulative-hazard accumulator mid-flight) with a clean Err.
     #[test]
     fn simulate_ode_tte_with_resets_errors() {
         use ferx_core::{simulate_with_options, SimulateOptions};

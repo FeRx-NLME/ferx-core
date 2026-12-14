@@ -3396,14 +3396,14 @@ fn asymptotic_refuses_a_logit_theta_outside_the_unit_interval_with_its_code() {
     assert_eq!(
         e.message(),
         "Cannot draw parameter uncertainty for TVV: it is used as \
-         inv_logit(logit(TVV) + ETA), so it must lie strictly inside \
+         logit(TVV) inside inv_logit, so it must lie strictly inside \
          (0, 1), but its estimate is 50."
     );
     assert_eq!(e.suggestion(), Some("declare its upper bound below 1 (e.g. 0.999) and refit"));
     assert_eq!(
         e.to_string(),
         "Cannot draw parameter uncertainty for TVV: it is used as \
-         inv_logit(logit(TVV) + ETA), so it must lie strictly inside \
+         logit(TVV) inside inv_logit, so it must lie strictly inside \
          (0, 1), but its estimate is 50. Declare its upper bound below 1 \
          (e.g. 0.999) and refit."
     );

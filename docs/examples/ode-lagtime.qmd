@@ -19,7 +19,7 @@ For analytical models the lag time is passed directly to the solver:
 pk one_cpt_oral(cl=CL, v=V, ka=KA, lagtime=TLAG)
 ```
 
-For ODE models the equivalent is to assign `LAGTIME` in `[individual_parameters]` — the event handler delays every dose event for that subject by the individual lag time, without any change to the ODE equations.
+For ODE models the equivalent is to assign `LAGTIME` in `[individual_parameters]` — the event handler delays every dose into compartment 1 (the depot here) by the individual lag time, without any change to the ODE equations.
 
 ## Model file
 
@@ -66,7 +66,7 @@ This is the contents of [`examples/warfarin_ode_lagtime.ferx`](https://github.co
 
 Two features work together here:
 
-1. **`LAGTIME`** in `[individual_parameters]`: assigning to the reserved name `LAGTIME` delays every dose event for that subject. No keyword in `[structural_model]` or `[odes]` is needed.
+1. **`LAGTIME`** in `[individual_parameters]`: assigning to the reserved name `LAGTIME` delays every dose into compartment 1 (NONMEM's `ALAG1`); a dose into another compartment takes its own `ALAG{n}`. No keyword in `[structural_model]` or `[odes]` is needed.
 
 2. **`obs_scale = V`**: the ODE state `central` is in amounts (mg), but `DV` is in concentrations (mg/L). Dividing by V converts amount to concentration before the residual is formed. This is equivalent to writing `d/dt(central) = KA * depot / V - (CL/V) * central` and using a concentration-scale ODE state.
 
