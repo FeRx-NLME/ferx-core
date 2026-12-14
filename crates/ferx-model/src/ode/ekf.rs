@@ -2149,8 +2149,12 @@ pub mod tests {
             dy[0] = -ka * y[0];
             dy[1] = ka * y[0] - k * y[1];
         };
+        // The dose enters CMT 2, so it takes `F2` (#3620): a bare `F` is compartment 1's.
+        let f2_slot = crate::types::PK_IDX_LAGTIME + 1;
         let mut pk = make_pk(cl, v);
-        pk[crate::types::PK_IDX_F] = f;
+        pk[f2_slot] = f;
+        let mut map = crate::types::DoseAttrMap::default();
+        map.insert(crate::types::DoseAttr::F, 2, f2_slot);
         let obs_times = vec![1.0, 3.0, 6.0, 10.0, 16.0];
         // AMT=100, RATE=25 -> duration 4 h; F=0.6 shortens the window to 2.4 h.
         let doses = vec![DoseEvent::new(0.0, 100.0, 2, 25.0, false, 0.0)];
@@ -2162,7 +2166,7 @@ pub mod tests {
             1, // observable is the central compartment
             &[0.0, 0.0],
             &pk,
-            &Default::default(),
+            &map,
             &[],
             &doses,
             &obs_times,

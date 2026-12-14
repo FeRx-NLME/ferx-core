@@ -4046,7 +4046,7 @@ fn coincident_model(ode: bool, lag: bool, d1: bool, wt: bool) -> CompiledModel {
     let mut theta = String::from("  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n");
     let mut omega = String::from("  omega ETA_CL ~ 0.09\n");
     let mut indiv = String::from("  CL = TVCL * exp(ETA_CL)\n  V = TVV\n");
-    let mut call = String::from("cl=CL, v=V, ka=KA");
+    let call = "cl=CL, v=V, ka=KA";
     if !ode {
         theta += "  theta TVKA(1.2, 0.05, 20.0)\n";
         indiv += "  KA = TVKA\n";
@@ -4054,8 +4054,9 @@ fn coincident_model(ode: bool, lag: bool, d1: bool, wt: bool) -> CompiledModel {
     if lag {
         theta += "  theta TVLAG(0.5, 0.01, 5.0)\n";
         omega += "  omega ETA_LAG ~ 0.1\n";
-        indiv += "  ALAG = TVLAG * exp(ETA_LAG)\n";
-        call += ", lagtime=ALAG";
+        // The closed form's doses enter central (compartment 2), which takes `ALAG2`: a bare
+        // `lagtime=` is compartment 1's (#3620). The one-state ODE doses compartment 1.
+        indiv += "  ALAG2 = TVLAG * exp(ETA_LAG)\n";
     }
     if d1 {
         theta += "  theta TVD1(2.0, 0.1, 24.0)\n";
@@ -4075,7 +4076,7 @@ fn coincident_model(ode: bool, lag: bool, d1: bool, wt: bool) -> CompiledModel {
          [structural_model]\n{structure}[error_model]\n  DV ~ proportional(PROP_ERR)\n"
     );
     if ode && lag {
-        src = src.replace("ALAG =", "LAGTIME =");
+        src = src.replace("ALAG2 =", "LAGTIME =");
     }
     if wt {
         // `WT` scales the clearance: a covariate-change record moves it.
@@ -6277,5 +6278,61 @@ fn first_order_kernel_with_obs_scale_under_ltbs_matches_reconverged_fd() {
                 }
             }
         }
+    }
+}
+
+/// #3620: F and lag belong to the compartment a dose enters. A bare `F` scales the compartment-1
+/// bolus only, and `F2` / `ALAG2` the compartment-2 bolus and infusion, on the closed form (read
+/// by name since #3620) and on the ODE twin. The plan must serve each subject, its `∂f/∂η`
+/// must match a Richardson difference of the production predictor in every column (so each
+/// attribute moves a prediction), and the FOCEI gradient the reconverged-FD oracle.
+/// Mutation: recording every closed-form dose with the bare `F` in `record_analytic_events`
+/// fails the Jacobian (5.6e-1).
+#[test]
+fn per_compartment_f_and_lag_match_fd_on_the_plan() {
+    for ode in [false, true] {
+        let (ka_theta, ka_indiv, structure) = if ode {
+            (
+                "  theta TVKA(1.2, 0.05, 20.0)\n",
+                "  KA = TVKA\n",
+                "  ode(states=[depot, central])\n[odes]\n  d/dt(depot) = -KA * depot\n  \
+                 d/dt(central) = KA * depot - CL/V * central\n[scaling]\n  y = central / V\n",
+            )
+        } else {
+            (
+                "  theta TVKA(1.2, 0.05, 20.0)\n",
+                "  KA = TVKA\n",
+                "  pk one_cpt_oral(cl=CL, v=V, ka=KA, f=F)\n",
+            )
+        };
+        let src = format!(
+            "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n{ka_theta}\
+             theta TVF(0.6, 0.01, 1.0)\n  theta TVF2(0.8, 0.01, 1.0)\n  theta TVLAG2(0.7, 0.01, 5.0)\n\
+             omega ETA_CL ~ 0.09\n  omega ETA_F ~ 0.1\n  omega ETA_F2 ~ 0.1\n  omega ETA_LAG2 ~ 0.1\n\
+             sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n\
+             {ka_indiv}  F = TVF * exp(ETA_F)\n  F2 = TVF2 * exp(ETA_F2)\n  ALAG2 = TVLAG2 * exp(ETA_LAG2)\n\
+             [structural_model]\n{structure}[error_model]\n  DV ~ proportional(PROP_ERR)\n"
+        );
+        let m = parse_model_string(&src).expect("model parses");
+        let label = if ode { "ODE" } else { "closed form" };
+        let doses = vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(6.0, 50.0, 2, 0.0, false, 0.0),
+            DoseEvent::new(12.0, 60.0, 2, 30.0, false, 0.0),
+        ];
+        let obs = [1.0, 3.0, 6.5, 7.5, 10.0, 12.5, 13.5, 15.0, 20.0];
+        let eta = vec![0.05, -0.08, 0.06, -0.05];
+        let s = subject(&m, doses, &obs, &eta);
+        let theta = m.default_params.theta.clone();
+        let layout = terms::layout1(m.n_eta);
+        assert!(plan_forward(&m, &s, None, &theta, &eta, layout).is_some(), "{label}: served");
+        let jac = jacobian_gap(&m, &s, &eta, label);
+        eprintln!("{label}: dF/dEta vs FD {jac:.2e}");
+        // Measured (macOS arm64, dev profile): closed form 2.59e-12, ODE 2.22e-12.
+        assert!(jac < 3e-11, "{label}: {jac:.2e}");
+        let grad = parity(&m, &s);
+        eprintln!("{label}: FOCEI gradient vs reconverged FD {grad:.2e}");
+        // Measured: closed form 4.54e-9, ODE 3.65e-9 (the oracle's own noise).
+        assert!(grad < 5e-8, "{label}: gradient {grad:.2e}");
     }
 }

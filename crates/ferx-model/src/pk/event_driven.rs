@@ -1541,6 +1541,16 @@ pub fn propagate_one_cpt_oral(
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    /// The spare slot the fixtures below hold `F2` in: a dose into compartment 2 takes `F2`,
+    /// never the bare `F` (#3620).
+    const F2_SLOT: usize = crate::types::PK_IDX_LAGTIME + 1;
+
+    fn f2_map() -> DoseAttrMap {
+        let mut map = DoseAttrMap::default();
+        map.insert(crate::types::DoseAttr::F, 2, F2_SLOT);
+        map
+    }
     use crate::types::DoseEvent;
     use approx::assert_relative_eq;
 
@@ -1864,17 +1874,11 @@ pub mod tests {
         let preds = |amt: f64, f: f64| -> Vec<f64> {
             let doses = vec![DoseEvent::new(0.0, amt, 2, 25.0, false, 0.0)];
             let mut pk = pk_one_oral(5.0, 50.0, 1.2);
-            pk.values[crate::types::PK_IDX_F] = f;
+            pk.values[F2_SLOT] = f;
             obs_times
                 .iter()
                 .map(|&t| {
-                    crate::pk::predict_concentration(
-                        PkModel::OneCptOral,
-                        &DoseAttrMap::default(),
-                        &doses,
-                        t,
-                        &pk,
-                    )
+                    crate::pk::predict_concentration(PkModel::OneCptOral, &f2_map(), &doses, t, &pk)
                 })
                 .collect()
         };
@@ -1889,6 +1893,25 @@ pub mod tests {
             half_f.iter().zip(full.iter()).any(|(&h, &f)| (h - 0.4 * f).abs() > 1e-6),
             "rate-defined oral infusion under F must reshape, not scale"
         );
+        // The bare `F` is compartment 1's (#3620): it leaves this compartment-2 infusion alone.
+        let doses = vec![DoseEvent::new(0.0, 100.0, 2, 25.0, false, 0.0)];
+        let mut pk = pk_one_oral(5.0, 50.0, 1.2);
+        pk.values[crate::types::PK_IDX_F] = 0.4;
+        let bare: Vec<f64> = obs_times
+            .iter()
+            .map(|&t| {
+                crate::pk::predict_concentration(
+                    PkModel::OneCptOral,
+                    &DoseAttrMap::default(),
+                    &doses,
+                    t,
+                    &pk,
+                )
+            })
+            .collect();
+        for (&b, &fu) in bare.iter().zip(full.iter()) {
+            assert_relative_eq!(b, fu, max_relative = 1e-12);
+        }
     }
 
     #[test]
@@ -3481,10 +3504,10 @@ pub mod tests {
         for (label, model, base) in cases {
             // (1) F=1: event-driven matches the superposition reference.
             let mut pk1 = base;
-            pk1.values[crate::types::PK_IDX_F] = 1.0;
+            pk1.values[F2_SLOT] = 1.0;
             let ed = event_driven_predictions(
                 model,
-                &DoseAttrMap::default(),
+                &f2_map(),
                 &subj,
                 &vec![pk1; 1],
                 &vec![pk1; obs_times.len()],
@@ -3492,15 +3515,7 @@ pub mod tests {
             );
             let sup: Vec<f64> = obs_times
                 .iter()
-                .map(|&t| {
-                    crate::pk::predict_concentration(
-                        model,
-                        &DoseAttrMap::default(),
-                        &subj.doses,
-                        t,
-                        &pk1,
-                    )
-                })
+                .map(|&t| crate::pk::predict_concentration(model, &f2_map(), &subj.doses, t, &pk1))
                 .collect();
             for (j, (&e, &s)) in ed.iter().zip(sup.iter()).enumerate() {
                 assert!(
@@ -3515,10 +3530,10 @@ pub mod tests {
             // rate and scales the duration, so the (F=0.4, AMT=100) curve equals
             // the (F=1, AMT=40) curve at the same rate - not 0.4x the F=1 curve.
             let mut pkf = base;
-            pkf.values[crate::types::PK_IDX_F] = 0.4;
+            pkf.values[F2_SLOT] = 0.4;
             let ed_f = event_driven_predictions(
                 model,
-                &DoseAttrMap::default(),
+                &f2_map(),
                 &subj,
                 &vec![pkf; 1],
                 &vec![pkf; obs_times.len()],
@@ -3530,7 +3545,7 @@ pub mod tests {
             );
             let ed_scaled = event_driven_predictions(
                 model,
-                &DoseAttrMap::default(),
+                &f2_map(),
                 &subj_scaled,
                 &vec![pk1; 1],
                 &vec![pk1; obs_times.len()],
@@ -3545,15 +3560,7 @@ pub mod tests {
             // one path applies F to the infusion rate and the other does not.
             let sup_f: Vec<f64> = obs_times
                 .iter()
-                .map(|&t| {
-                    crate::pk::predict_concentration(
-                        model,
-                        &DoseAttrMap::default(),
-                        &subj.doses,
-                        t,
-                        &pkf,
-                    )
-                })
+                .map(|&t| crate::pk::predict_concentration(model, &f2_map(), &subj.doses, t, &pkf))
                 .collect();
             for (a_f, s_f) in ed_f.iter().zip(sup_f.iter()) {
                 assert_relative_eq!(*a_f, *s_f, epsilon = 1e-9, max_relative = 1e-7);
@@ -3587,10 +3594,10 @@ pub mod tests {
 
         for (label, model, base) in cases {
             let mut pk1 = base;
-            pk1.values[crate::types::PK_IDX_F] = 1.0;
+            pk1.values[F2_SLOT] = 1.0;
             let ed = event_driven_predictions(
                 model,
-                &DoseAttrMap::default(),
+                &f2_map(),
                 &subj,
                 &vec![pk1; 1],
                 &vec![pk1; obs_times.len()],
@@ -3598,15 +3605,7 @@ pub mod tests {
             );
             let sup: Vec<f64> = obs_times
                 .iter()
-                .map(|&t| {
-                    crate::pk::predict_concentration(
-                        model,
-                        &DoseAttrMap::default(),
-                        &subj.doses,
-                        t,
-                        &pk1,
-                    )
-                })
+                .map(|&t| crate::pk::predict_concentration(model, &f2_map(), &subj.doses, t, &pk1))
                 .collect();
             for (j, (&e, &s)) in ed.iter().zip(sup.iter()).enumerate() {
                 assert!(
@@ -3620,10 +3619,10 @@ pub mod tests {
             // rate and scales the duration, so the (F=0.4, AMT=100) SS curve
             // equals the (F=1, AMT=40) SS curve at the same rate - not 0.4x.
             let mut pkf = base;
-            pkf.values[crate::types::PK_IDX_F] = 0.4;
+            pkf.values[F2_SLOT] = 0.4;
             let ed_f = event_driven_predictions(
                 model,
-                &DoseAttrMap::default(),
+                &f2_map(),
                 &subj,
                 &vec![pkf; 1],
                 &vec![pkf; obs_times.len()],
@@ -3635,7 +3634,7 @@ pub mod tests {
             );
             let ed_scaled = event_driven_predictions(
                 model,
-                &DoseAttrMap::default(),
+                &f2_map(),
                 &subj_scaled,
                 &vec![pk1; 1],
                 &vec![pk1; obs_times.len()],
@@ -3651,15 +3650,7 @@ pub mod tests {
             // against silently dropping F.
             let sup_f: Vec<f64> = obs_times
                 .iter()
-                .map(|&t| {
-                    crate::pk::predict_concentration(
-                        model,
-                        &DoseAttrMap::default(),
-                        &subj.doses,
-                        t,
-                        &pkf,
-                    )
-                })
+                .map(|&t| crate::pk::predict_concentration(model, &f2_map(), &subj.doses, t, &pkf))
                 .collect();
             for (a_f, s_f) in ed_f.iter().zip(sup_f.iter()) {
                 assert_relative_eq!(*a_f, *s_f, epsilon = 1e-12, max_relative = 1e-12);

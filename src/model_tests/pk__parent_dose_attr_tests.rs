@@ -237,11 +237,11 @@ fn assert_route_lags_follow_the_parent(model_src: &str) {
             .unwrap_or_else(|| panic!("a lagged route into compartment {cmt}"))
     };
     let (la, lc) = (route_lag(0), route_lag(1));
-    let lag_slot = |cmt: usize| model.active_dose_attr_map().lag_slot(cmt).expect("lag slot");
+    let lag_slot = |cmt: usize| model.active_dose_attr_map().lag_slot(cmt);
     assert!(
         la != lc
-            && ![lag_slot(1), lag_slot(2)].contains(&la)
-            && ![lag_slot(1), lag_slot(2)].contains(&lc),
+            && ![lag_slot(1), lag_slot(2)].contains(&Some(la))
+            && ![lag_slot(1), lag_slot(2)].contains(&Some(lc)),
         "fixture: route lag slots {la}, {lc} must not collide with compartment lag slots {:?}",
         [lag_slot(1), lag_slot(2)]
     );
