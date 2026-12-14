@@ -5,6 +5,8 @@ description-meta: "Use Gibbs-within-HMC Bayesian estimation in ferx for populati
 
 # Bayesian estimation (MCMC)
 
+> **Maturity: experimental** — see [Feature Maturity](../maturity.qmd) for what this means.
+
 `method = bayes` runs full MCMC Bayesian estimation — it draws from the joint
 posterior
 
@@ -276,7 +278,7 @@ On the log scale a draw above 1 could be accepted when the upper bound is above
 θ must start strictly inside (0, 1). The θ the conjugate mu-reference move draws have a flat
 prior on their linear scale (log θ for a typical value, θ for a covariate
 coefficient). All θ priors are truncated to the declared bounds.
-User-specifiable priors in the `.ferx` DSL are planned.
+This release has no way to set these priors in the `.ferx` file; the `[priors]` block applies to MAP / penalized ML, not to `method = bayes`.
 
 ## Validation
 

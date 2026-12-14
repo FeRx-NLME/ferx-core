@@ -26,6 +26,7 @@ or only in an example carry their label here rather than in a per-page banner.
 | **stable** | Well-tested functionality with proven stability across diverse datasets and estimation options. Performance is comparable to (or better than) gold standard NLME engines (NONMEM, Monolix). Safe for production use. |
 | **beta** | Stable in limited testing and across a range of fit settings, but some caution is warranted before relying on it in production on unseen datasets. Validate against a reference where you can. |
 | **experimental** | New functionality tested only on a single example or a small handful of (often toy) examples. Behaviour and syntax may change. Results should be treated as provisional and validated carefully. |
+| **alpha** | Used for the model-search tools (`ferx-tools` / `ferx-search`) only. Each fit inside a search uses the engine features at their own label, but the search procedure itself (candidate generation, ranking, stopping rules) has been checked on few examples, and its options and output may change between releases. Treat a search result as a proposal to review, not a final model. No runtime warning. |
 
 These labels describe ferx-core's *current* state and will move upward as
 features accumulate testing and cross-validation. Most of ferx-core is currently
@@ -74,6 +75,7 @@ on their reference page:
 | Derived columns | **beta** | [Derived Columns](model-file/derived.qmd) |
 | Output columns | **beta** | [Output Columns](model-file/output.qmd) |
 | Time-to-event endpoints (TTE) | **beta** | [Time-to-Event Endpoints](model-file/event-model.qmd) |
+| Count endpoints (Poisson / negative binomial, `[count_model]`) | **beta** | [Count](model-file/count.qmd) |
 | Stochastic differential equations (SDE) | **experimental** | [SDE](model-file/diffusion.qmd) |
 | Neural networks (DCM / NODE) | **experimental** | [Neural Networks](model-file/neural-networks.qmd) |
 | Adaptive (feedback) dosing — `[adaptive_dosing]` block / `simulate_adaptive()` | **beta** | [Adaptive Dosing](model-file/adaptive-dosing.qmd) |
@@ -89,6 +91,27 @@ on their reference page:
 | Importance sampling (IMP) | **beta** | [Importance Sampling](estimation/importance-sampling.qmd) |
 | Outer optimizers (BOBYQA, SLSQP, L-BFGS, MMA, trust-region) | **beta** | [Outer Optimizers](estimation/optimizers.qmd) |
 | Time-to-event estimation (TTE) | **beta** | [Time-to-Event](estimation/tte.qmd) |
+| Bayesian estimation (MCMC) | **experimental** | [Bayesian estimation](estimation/bayes.qmd) |
+| Variational inference (VI) | **experimental** | [Variational Inference](estimation/vi.qmd) |
+| FREM | **experimental** | [FREM](estimation/frem.qmd) |
+| Binary endpoints (`[binary_model]`) | **experimental** | [Categorical](estimation/categorical.qmd) |
+| Discrete-time Markov models (DTMM) | **beta** | [DTMM](estimation/dtmm.qmd) |
+| Continuous-time Markov models (CTMM), fit only | **experimental** | [CTMM](estimation/ctmm.qmd) |
+
+### Tools (many fits)
+
+| Tool | Maturity | Reference |
+|---------|----------|-----------|
+| Bootstrap | **beta** | [Bootstrap](tools/bootstrap.qmd) |
+| GAM covariate screening | **alpha** | [GAM screening](tools/gam-screening.qmd) |
+| Search configuration (`.ferxsearch`) | **alpha** | [Search configuration](tools/search.qmd) |
+| Structural model search | **alpha** | [Structural model search](tools/modelsearch.qmd) |
+| Covariate search | **alpha** | [Covariate search](tools/covsearch.qmd) |
+| Variability-structure search | **alpha** | [IIV search](tools/iivsearch.qmd) |
+| Inter-occasion variability search | **alpha** | [IOV search](tools/iovsearch.qmd) |
+| Residual-error search | **alpha** | [RUV search](tools/ruvsearch.qmd) |
+| Global model search | **alpha** | [Global search](tools/global-search.qmd) |
+| Automatic model development | **alpha** | [AMD](tools/amd.qmd) |
 
 ### Model-based meta-analysis (MBMA) features
 

@@ -2,14 +2,16 @@
 title: "Categorical endpoints — `[binary_model]`"
 ---
 
+> **Maturity: experimental** — see [Feature Maturity](../maturity.qmd) for what this means.
+
 Categorical (discrete-state) endpoints let a model score a **non-Gaussian**
 observation — a category index rather than a continuous concentration. The first
 member of the family is the **binary / Bernoulli** endpoint: mixed-effects
 **logistic regression**, declared with a `[binary_model]` block.
 
 > Poisson and negative-binomial counts have their own block, documented in
-> [Count endpoints](count.qmd). An ordinal (proportional-odds) endpoint is a planned
-> follow-up. This page documents the binary endpoint only.
+> [Count endpoints](count.qmd). An ordinal (proportional-odds) endpoint is not in
+> this release. This page documents the binary endpoint only.
 
 ## The `[binary_model]` block
 

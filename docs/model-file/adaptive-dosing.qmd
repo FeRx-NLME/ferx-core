@@ -23,8 +23,11 @@ frozen-replay verifier (epic #391):
   controller closure — the lower-level path, documented under
   [The controller](#the-controller).
 
-Multi-model composition (PK + PD + safety) and an imperative `[dose_control]`
-block remain on the roadmap.
+**Scope of this release.** One model drives the controller: there is no
+composition of several models (PK + PD + safety) into one decision, and no
+imperative `[dose_control]` block (a model file containing one is rejected with
+`E_UNKNOWN_BLOCK`). Inputs a controller cannot handle are refused with a coded
+error, listed under the sections below.
 
 ## The declarative `[adaptive_dosing]` block
 

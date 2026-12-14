@@ -4,6 +4,8 @@ pagetitle: "Full Random Effects Modeling (FREM)"
 
 # FREM (Full Random Effects Model)
 
+> **Maturity: experimental** — see [Feature Maturity](../maturity.qmd) for what this means.
+
 FREM (Karlsson 2012) is a covariate analysis method that treats covariates as
 additional dependent variables, estimating covariate-parameter relationships
 through an extended omega matrix rather than explicit covariate models.

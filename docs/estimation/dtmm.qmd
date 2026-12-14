@@ -2,6 +2,8 @@
 title: "Discrete-time Markov models (DTMM)"
 ---
 
+> **Maturity: beta** — see [Feature Maturity](../maturity.qmd) for what this means.
+
 A [`[markov_model]`](../model-file/markov-model.qmd#discrete-time-markov-models-type-dtmm)
 block with `type = dtmm` declares a **discrete-time Markov model**: the probability of the
 state observed at a record depends on the state observed at the subject's previous record.

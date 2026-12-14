@@ -6,24 +6,23 @@ pagetitle: "Neural networks in ferx models"
 
 > **Maturity: experimental** — see [Feature Maturity](../maturity.qmd) for what this means.
 
-ferx-core is gaining two complementary neural-network extensions. Both are
-gated behind the `nn` cargo feature (off by default) and are being built
-incrementally — see [`plans/dcm-and-low-dim-node.md`][plan] in the source
-tree for the milestone roadmap.
+ferx-core has one neural-network extension in this release: the
+[`[covariate_nn]`](covariate-nn.qmd) block (deep compartment model, DCM). It
+is behind the `nn` cargo feature, which is off by default. A second extension,
+low-dimensional neural ODEs (`[dynamics_nn]`), is **not in this release**: a
+model file containing a `[dynamics_nn]` block is rejected with
+`E_UNKNOWN_BLOCK`.
 
 This page is the landing point: it explains which extension fits which
 modeling problem. Detailed reference pages for each block sit beneath it.
-
-[plan]: https://github.com/FeRx-NLME/ferx-core/blob/main/plans/dcm-and-low-dim-node.md
 
 ## TL;DR — which one do I need?
 
 | Known PK / PD structure? | Known covariate model? | Use                                  |
 |--------------------------|------------------------|--------------------------------------|
 | Yes (e.g. 2-cpt oral)    | Yes                    | Classical analytical — no NN needed  |
-| Yes                      | No / partial           | [`[covariate_nn]`](covariate-nn.qmd) (DCM, Phase A) |
-| No / partial             | Yes                    | `[dynamics_nn]` (low-dim NODE, Phase B) |
-| No                       | No                     | Both — they coexist in the same model |
+| Yes                      | No / partial           | [`[covariate_nn]`](covariate-nn.qmd) (DCM) |
+| No / partial             | Yes                    | Not in this release (`[dynamics_nn]` is rejected) |
 
 If you also need *structural uncertainty* — system noise that accumulates
 between observations regardless of covariates or dynamics — see
@@ -71,74 +70,15 @@ learning approach for the reliable prediction of time-series data in
 pharmacokinetic modeling.* CPT Pharmacometrics Syst Pharmacol 11:934–945.
 DOI [10.1002/psp4.12808](https://doi.org/10.1002/psp4.12808).
 
-### `[dynamics_nn]` — Low-dimensional Neural ODEs
+## In this release
 
-::: {.callout-important}
-## Not accepted yet — design sketch only
-
-`[dynamics_nn]` is **Phase B** and the parser does not read it. Since block
-names became closed-world, a file containing one is rejected outright with
-`E_UNKNOWN_BLOCK` rather than parsed with the block ignored (see the
-[check report](../file-formats/check-report.qmd)). The syntax below shows the
-intended shape; it is not usable in this release.
-:::
-
-A small neural network appears on the **right-hand side of an ODE**,
-replacing mechanistic terms like Michaelis–Menten or linear elimination
-when the dynamics are unknown:
-
-```
-[dynamics_nn ka_nn]
-  inputs     = [depot]
-  hidden     = 5
-  activation = relu
-  iiv        = additive
-
-[odes]
-  d/dt(depot)   = -ka_nn(depot)
-  d/dt(central) =  ka_nn(depot) - cl_nn(central) * central
-```
-
-The compartmental *topology* (number of states, dose routing, observation
-mapping) is still specified by the modeler. Random effects can attach
-directly to the NN weights via `iiv = additive` — Bräm et al.'s key
-contribution.
-
-Reference: **Bräm et al. 2025** — *Low-dimensional neural ordinary
-differential equations accounting for inter-individual variability
-implemented in Monolix and NONMEM.* CPT Pharmacometrics Syst Pharmacol
-14:5–16. DOI [10.1002/psp4.13265](https://doi.org/10.1002/psp4.13265).
-
-## Guardrails
-
-Because both blocks declare neural networks, the parser and runtime
-enforce a few rules to keep the difference visible:
-
-- **Block-name cross-check**: a `[covariate_nn]` referenced inside `[odes]`
-  is a hard error pointing to `[dynamics_nn]` (and vice versa).
-- **Fit-output reporting**: both `{model}-fit.yaml` (CLI) and `.fitrx`
-  (programmatic round-trip) emit a `neural_networks:` section listing every
-  active block, its shape, and its weight count.
-- **Runtime warning on `[dynamics_nn]`**: a `FitResult.warnings` entry
-  notes the expected 10–100× slowdown vs classical PK and the lack of
-  reliable standard errors for NN weights.
-- **Scoped covariance auto-disable**: when `[dynamics_nn]` is present and
-  `covariance = true`, ferx-core overrides to `covariance = false` and
-  warns. `[covariate_nn]` weights are reasonably identifiable and
-  covariance estimation stays enabled there.
-
-## Status
-
-| Component | Status |
-|-----------|--------|
-| `nn` cargo feature, `MlpMapper`, `NamedMlpMapper` (forward + Jacobian) | Implemented in `src/nn/mod.rs`; behind `--features nn` |
-| `[covariate_nn]` parser block + auto-generated thetas | Pending (Phase A M1) |
-| `pk_param_fn` dispatch on `[covariate_nn]` | Pending (Phase A M1) |
-| `method = nn_mse` fixed-effects objective | Pending (Phase A M1) |
-| Mu-ref composition `TYPICAL_PK.X * exp(ETA_X)` | Pending (Phase A M2) |
-| `[dynamics_nn]` block + NN-in-ODE-expression syntax | Pending (Phase B) |
-| Activation-aware Bräm-style initializer | Pending (Phase B) |
-| Outer-loop gradients through NN weights (production speed) | Deferred (Phase A M3) |
+- **`[covariate_nn]`** (DCM) fits with the usual estimators, behind the `nn`
+  cargo feature. A fit emits `W_EXPERIMENTAL_NN`.
+- **Fit output**: the fit YAML (CLI) and `.fitrx` carry a `neural_networks:`
+  section listing each block, its shape and its weight count.
+- **Not in this release**: the `[dynamics_nn]` block (neural ODE terms,
+  Bräm et al. 2025), rejected with `E_UNKNOWN_BLOCK`; and the fixed-effects
+  `method = nn_mse` objective of Janssen et al. 2022.
 
 The Rust-level API (the `CovariateMapper` trait and `MlpMapper`) is
 already callable today — see `tests/nn_dcm_smoke.rs` for an end-to-end

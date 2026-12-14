@@ -7,11 +7,26 @@ description-meta: "Fit parametric, censored, competing-risk, repeated-event, and
 
 > **Maturity: beta** — see [Feature Maturity](../maturity.qmd) for what this means.
 
-> **Phase 1 (current):** Parametric TTE with exponential, Weibull, and Gompertz hazard
-> families; right-censored, exact, and interval-censored observations; left truncation
-> via `TENTRY`; FOCEI and SAEM estimation; fixed-effects (`n_eta = 0`) and random-effects
-> paths. `[structural_model]`, `[error_model]`, and `[individual_parameters]` are all
-> optional for TTE-only models.
+> **Build feature.** Time-to-event support needs the `survival` cargo feature. It is off in
+> ferx-core's default build and in the default build of the `ferx` CLI. Build the CLI with
+> `cargo build --release -p ferx-cli --features ferx-core/survival`. The R package (ferx-r)
+> always turns on `survival` and `markov` through its ferx-core dependency.
+
+What each kind of hazard supports in this release. "Refused" means the call returns the
+error code shown.
+
+| Hazard | `fit()` | `simulate()` | Kaplan–Meier VPC | npde |
+|---|---|---|---|---|
+| Single event, `family = exponential`, `weibull` or `gompertz` | yes | yes | `vpc_tte()`, `vpc_kmmc()` | yes |
+| Single event, drug-driven `hazard =` (joint PK-TTE) | yes | yes; needs a finite `horizon`; EVID=3/4 resets and left truncation refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_tte()` runs; no test covers this hazard | yes |
+| Competing risks (several single-event causes, analytic families) | yes | yes | `vpc_cif()`; `vpc_tte()` with `cmt` set | refused (`E_NPDE_TTE_INPUT`) |
+| Repeated events (`type = rtte`), analytic family, either `clock` | yes | yes; needs a finite `horizon`; EVID=3/4 resets and several recurrent causes refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_rtte()` | refused (`E_NPDE_TTE_INPUT`) |
+| Repeated events, drug-driven `hazard =` | `clock = forward` only; `clock = reset` refused at parse (#3224) | refused (`E_TTE_NOT_SIMULATABLE`, #3224) | refused (`E_TTE_NOT_SIMULATABLE`) | refused (`E_NPDE_TTE_INPUT`) |
+| Any of the above with left truncation (`TENTRY`) | yes | analytic families only | refused (`E_VPC_TTE_INPUT`) | refused (`E_NPDE_TTE_INPUT`) |
+| Any of the above with interval-censored records | single event: yes; repeated events: refused (`E_RTTE_RECORDS`) | draws exact or right-censored times only | refused (`E_VPC_TTE_INPUT`) | refused (`E_NPDE_TTE_INPUT`) |
+
+`[structural_model]`, `[error_model]` and `[individual_parameters]` are all optional for
+TTE-only models.
 
 ## Overview
 
@@ -85,8 +100,12 @@ Multiple TTE endpoints are supported by repeating the block with unique names:
 
 ### `[structural_model]` and `[error_model]` requirement
 
-The parser currently requires both blocks even for TTE-only models. Include a
-dummy 1-cpt block with fixed parameters:
+A TTE-only model may leave out `[structural_model]`, `[error_model]` and
+`[individual_parameters]` together (see [TTE-only models](../model-file/event-model.qmd#tte-only-models)).
+A model that keeps any of the three needs both `[structural_model]` and `[error_model]`;
+the parser refuses it otherwise (`Missing [structural_model] block` or
+`Missing [error_model] block`). Such a model can carry a dummy 1-cpt block with fixed
+parameters:
 
 ```
 [parameters]
@@ -113,9 +132,7 @@ dummy 1-cpt block with fixed parameters:
   scale  = TVLAMBDA * exp(ETA_LAMBDA)  # theta/eta directly, or an [individual_parameters] name
 ```
 
-This `[structural_model]` / `[error_model]` requirement will be lifted in a future
-release. (The separate `[individual_parameters]`-namespace restriction noted above
-has already been lifted — hazard expressions may reference individual parameters.)
+Hazard expressions may reference individual parameters.
 
 ## Data format
 
@@ -192,7 +209,7 @@ When `loghr` is omitted it defaults to 0 (no effect).
 ```
 
 > **Covariates on a hazard must be constant within each subject.** Time-varying
-> covariates on a hazard are not yet supported. A covariate referenced by a hazard
+> covariates on a hazard are not supported. A covariate referenced by a hazard
 > — in `scale` / `shape` / `alpha` / `gamma` / `loghr`, or in a drug-driven
 > `hazard =` expression — would otherwise be read at its baseline value (the analytic
 > hazard families take no time argument, and the joint PK-TTE ODE hazard integrates
@@ -414,8 +431,8 @@ concentration driving the hazard). Put the PK observation and the event on **dif
 compartments** so the data reader can route Gaussian rows and TTE rows unambiguously.
 
 `predict_survival()` returns `S(t)` / `H(t)` / `h(t)` for the endpoint by integrating
-the same augmented system at the typical values (its `mean_survival` is `NaN` — an
-`∫₀^∞ S` summary for ODE hazards is a follow-up; `median_survival` is interpolated from
+the same augmented system at the typical values (its `mean_survival` is `NaN` — ferx does
+not compute the `∫₀^∞ S` summary for ODE hazards; `median_survival` is interpolated from
 the cumulative-hazard grid). `predict_survival_diag()` returns the same rows together
 with the diagnostics `predict_diag()` carries — parse and data-reader warnings, the
 model/data checks, and the ODE-solver diagnostics of that integration
@@ -524,9 +541,9 @@ PK + cumulative-hazard system until `H(T) = −log U` — the ODE analogue of th
 inverse-CDF — localizing the crossing inside the solver step. Because a drug-driven
 hazard can vanish (the drug clears, the hazard falls toward baseline, and an event may
 never fire), an ODE-TTE simulation **requires a finite `[simulation] horizon`**; a
-subject that has not crossed by the horizon is right-censored there. EVID-3/4 resets and
-left-truncated entry (`entry_time > 0`) are not yet supported for ODE-TTE simulation and
-raise a clear error rather than mis-sampling. A negative or non-finite hazard fails loudly
+subject that has not crossed by the horizon is right-censored there. EVID-3/4 resets,
+left-truncated entry (`entry_time > 0`) and a repeated-events (`type = rtte`) endpoint are
+refused for ODE-TTE simulation with `E_TTE_NOT_SIMULATABLE` (repeated events: #3224). A negative or non-finite hazard fails loudly
 during sampling — it is never silently treated as a censor.
 
 ::: {.callout-note}
@@ -534,7 +551,8 @@ during sampling — it is never silently treated as a censor.
 The hazard expression lives in the `[odes]` RHS namespace (ODE states + individual
 parameters — route thetas/covariates through `[individual_parameters]`), and inter-occasion
 variability (IOV) is rejected. Joint PK-TTE is the standard NONMEM `$DES` +
-cumulative-hazard construct; recovery against NONMEM / nlmixr2 is tracked in issue #564.
+cumulative-hazard construct; the fit is compared with NONMEM and nlmixr2 in
+`tests/reference/pktte_joint/`.
 See `examples/pktte_joint.ferx`.
 :::
 
@@ -761,9 +779,9 @@ inverse of `H(t) − H(t_{k−1}) = −log u`
 each inter-event gap is a fresh draw from zero. Every subject emits its events (`DV = 1`)
 followed by one administrative censor (`DV = 0`) at the horizon, so simulated data
 round-trips straight back through the data reader. A finite horizon is required (the
-stream has no implicit end); left truncation, multiple RTTE causes, an RTTE cause mixed
-with a competing single-event cause, and EVID=3/4 resets are rejected with a clear error
-rather than silently mis-sampled.
+stream has no implicit end). Left truncation is supported: the stream is drawn conditional
+on survival to entry. Multiple RTTE causes, an RTTE cause mixed with a competing
+single-event cause, and EVID=3/4 resets are refused with `E_TTE_NOT_SIMULATABLE`.
 
 Unlike fitting, `simulate()` **regenerates** each subject's stream from `t = 0` out of the
 model and drawn frailty — it never reads the input event rows. The fit-boundary
@@ -1305,8 +1323,7 @@ the comparison.
 
 A covariate that changes within a subject is not refused. The curve uses each subject's first
 value, and the result's `warnings` carry `W_VPC_KMMC_TIME_VARYING_COVARIATE` with the number of
-subjects it changes in. The mean of a time-varying value at the risk time is a planned
-follow-up.
+subjects it changes in.
 
 #### Censoring of the replicates {#km-vpc-kmmc-censoring}
 
@@ -1482,12 +1499,12 @@ probabilities; and a stratification covariate a subject lacks or that has more t
 
 `vpc_rtte()` returns the same code for: several TTE endpoints and no `cmt`; a single-event
 endpoint, which `vpc_tte()` draws; left truncation (the simulator supports it for repeated
-events, but these risk sets have no delayed entry yet); interval-censored records; a
+events, but these risk sets have no delayed entry); interval-censored records; a
 subject's records out of time order; `max_order = 0`; and the same replicate, probability and
 stratification checks.
 
 `vpc_kmmc()` returns the same code for everything `vpc_tte()` refuses, and also for: no
-covariate named (`VpcKmmcOptions::default()` leaves it empty); a repeated-events endpoint (a mean covariate by event order is not supported yet); a subject on
+covariate named (`VpcKmmcOptions::default()` leaves it empty); a repeated-events endpoint (a mean covariate by event order is not supported); a subject on
 the endpoint that lacks the covariate, or whose baseline value is missing; a `level` no subject
 has; and stratifying on the covariate itself.
 
@@ -1497,7 +1514,8 @@ on a cause; a subject's cause records at different times; events on two causes i
 left truncation; interval-censored records; and the same replicate, probability and
 stratification checks.
 
-Binned strata and left truncation are planned follow-ups.
+None of the four supports left truncation or binned strata. For `vpc_cif()` both are
+tracked in #3119.
 
 ### Validation against survfit and by self-consistency
 
@@ -1714,4 +1732,4 @@ not individually, identified. (The objective value is not cross-tool comparable 
   `$SIM`: `make_template.py`, `sim.ctl`, `compare.R`, `expected.md`)
 - `tests/tte_smoke.rs` — Tier-2 parse and short-run smoke tests
 - `tests/tte_convergence.rs` — Tier-3 convergence + SSE tests (`--features survival,slow-tests`)
-- `plans/tte-survival-markov.md` — full multi-phase roadmap
+- `plans/tte-survival-markov.md` — design notes
