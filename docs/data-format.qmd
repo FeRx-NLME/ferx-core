@@ -546,13 +546,13 @@ exactly matching NONMEM's `EVID=4` semantics. The two occasions are *not* merged
 or double-dosed.
 
 Diagnostics are reported on the **raw** data clock: the `TIME` column of
-`{model}-sdtab.csv` (and `{model}-covtab.csv`) echoes the value you wrote, and
-`TAFD` / `TAD` reset per occasion (time after that occasion's first / most
-recent dose). The monotonic shift is internal to the prediction engine: `TIME`/`T` in
-`[odes]` and every predictor read the `TIME` as written
-([#1978](https://github.com/FeRx-NLME/ferx-core/issues/1978)). `TAFD` inside `[odes]`
-still counts from the subject's first dose on the internal clock, so across a restart it
-does not match the sdtab column ([#3612](https://github.com/FeRx-NLME/ferx-core/issues/3612)).
+`{model}-sdtab.csv` (and `{model}-covtab.csv`) echoes the value you wrote. `TAFD` counts
+from the first dose of the row's occasion (`NaN` when the occasion and the rest of its
+restart period have no dose). `TAD` counts from the most recent dose of the row's restart
+period, `NaN` before its first. The monotonic shift is internal to the prediction engine:
+`TIME`/`T` in `[odes]` and every predictor read the `TIME` as written
+([#1978](https://github.com/FeRx-NLME/ferx-core/issues/1978)), and `TAFD` / `TAD` in
+`[odes]` restart with it ([ODE models](model-file/ode-models.qmd#time-after-reset)).
 
 > **`[derived]` integrals and stacked resets.** Integral columns with an absolute
 > window (`[from, to]` or a periodic `anchor`) are evaluated per occasion in raw
@@ -718,7 +718,8 @@ record at the same `TIME` stays, since it acts on the observation. Later `EVID=2
 - A subject with a non-Gaussian record also keeps the first record after it,
   which closes the interval holding that record.
 - A subject's first dose always stays, because `TAD` and `TAFD` read it before
-  it arrives.
+  it arrives. After a reset that restarts `TIME`, so does the first dose of the
+  period holding the last kept record, which the clocks read there instead.
 - A model with a lag keeps every record: a compartment lag (`lagtime`,
   `ALAG{n}`) or a per-route `lag=`. The estimation search can take a lag
   negative, which brings a later dose ahead of the last observation.

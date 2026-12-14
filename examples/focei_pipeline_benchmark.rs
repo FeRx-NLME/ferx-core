@@ -49,6 +49,7 @@ fn population(n: usize) -> Population {
                     reset_period_times: vec![],
                     pk_only_covariates: vec![],
                     reset_times: vec![],
+                    restart_times: Vec::new(),
                     reset_covariates: vec![],
                     cmt_toggles: Vec::new(),
                     occasions: vec![],

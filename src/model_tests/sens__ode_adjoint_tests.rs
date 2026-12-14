@@ -15161,3 +15161,104 @@ fn adjoint_matches_reconverged_fd_on_a_hill_power_at_a_zero_base() {
         assert!(worst < 7e-8, "{method:?}: worst relative difference {worst:.2e}");
     }
 }
+
+/// #3612, #3611: `TAFD` and `TAD` restart with a reset that restarts `TIME`, in the adjoint as
+/// in the value path. Two doses per period (so `TAD` differs from `TAFD`), a constant input so
+/// the state is non-zero before a period's first dose. Layout 0: the restart row carries the
+/// period's first dose (`EVID=4`); layout 1: an `EVID=3` restart at 40 with the period's first
+/// dose at 43, so samples at 41 and 42 read both clocks negative (the pre-first-dose
+/// convention). Each cell is labelled by the dual walk it runs: an estimated lag or a `SLP`
+/// reading `TIME` routes to `integrate_tvcov_g`, the rest to `integrate_g`.
+///
+/// Mutations: drop the `TAD` re-seed at a restart in `integrate_tvcov_g` (the lagged `TAD`
+/// cells); drop `integrate_g`'s period filter (`TAD` / `integrate_g` / unlagged / layout 1);
+/// read the subject's `TAFD` anchor in `boundary_velocity_since` (the lagged `TAFD` cells).
+/// The last cell makes each period's first dose `SS=1` (`II=5`), so the segment-start SS
+/// fold in `integrate_tvcov_g` runs on both sides of the restart. Its mutations: fold an
+/// earlier period's SS pulse train past the restart (measured 3.3e-1 before the fix), or
+/// drop `anchor_is_seed = true` at the restart re-seed. Not reached: the zero-order window
+/// end.
+#[test]
+fn dose_clocks_after_a_restart_match_reconverged_fd() {
+    let src = |clock: &str, slp: &str, lag: bool| {
+        let (lag_theta, lag_param) =
+            if lag { ("\n  theta TVLAG(0.5, 0.01, 5.0)", "\n  LAGTIME = TVLAG") } else { ("", "") };
+        format!(
+            "
+[parameters]
+  theta TVCL(2.0, 0.1, 100.0)
+  theta TVV(20.0, 1.0, 500.0)
+  theta TVSLP(0.05, -0.1, 1.0){lag_theta}
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.06
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV * exp(ETA_V)
+  SLP = {slp}{lag_param}
+[structural_model]
+  ode(states=[central])
+[odes]
+  d/dt(central) = 5.0 - (CL/V) * (1.0 + SLP * {clock}) * central
+[scaling]
+  y = central / V
+[error_model]
+  DV ~ proportional(PROP_ERR)
+"
+        )
+    };
+    const P1: [f64; 5] = [1.0, 2.0, 4.0, 8.0, 12.0];
+    let eta = [0.1, -0.05];
+    let mut cases = Vec::new();
+    for slp in ["TVSLP", "TVSLP * (1.0 + 0.01 * TIME)"] {
+        for clock in ["TAFD", "TAD"] {
+            for lag in [false, true] {
+                for layout in [0, 1] {
+                    cases.push((slp, clock, lag, layout, false));
+                }
+            }
+        }
+    }
+    cases.push(("TVSLP", "TAD", true, 1, true));
+    // Per PR: `TAFD` lagged layout 1 (3), `TAD` on `integrate_g` unlagged layout 1 (5), `TAD`
+    // lagged layout 1 (7), and the SS cell (16): one cell per mutation above.
+    for (slp, clock, lag, layout, ss) in oracle_cells(cases, &[3, 5, 7, 16]) {
+        let walk = if lag || slp.contains("TIME") { "integrate_tvcov_g" } else { "integrate_g" };
+        let label = format!("{clock} on {walk}, lag {lag}, layout {layout}, ss {ss}");
+        let model = with_tol(parse_model_string(&src(clock, slp, lag)).unwrap(), 1e-12, 1e-14);
+        assert!(
+            recorder_in_scope(&model) && outer_model_in_scope(&model),
+            "{label}: in the adjoint's scope"
+        );
+        let d2 = if layout == 0 { 40.0 } else { 43.0 };
+        let ii = if ss { 5.0 } else { 0.0 };
+        let doses = vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, ss, ii),
+            DoseEvent::new(6.0, 50.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(d2, 100.0, 1, 0.0, ss, ii),
+            DoseEvent::new(d2 + 6.0, 50.0, 1, 0.0, false, 0.0),
+        ];
+        let times: Vec<f64> = P1.iter().copied().chain(P1.iter().map(|t| t + 40.0)).collect();
+        let mut s = subject(&model, doses, &times, &eta);
+        s.reset_times = vec![40.0];
+        s.restart_times = vec![40.0];
+        s.reset_period_times = vec![(40.0, 0.0), (d2, d2 - 40.0), (d2 + 6.0, d2 - 34.0)];
+        s.obs_raw_times = P1.iter().chain(&P1).copied().collect();
+        let theta = &model.default_params.theta;
+        let p = crate::pk::compute_predictions_with_tv(&model, &s, theta, &eta);
+        assert!(p.iter().all(|v| v.is_finite()), "{label}: {p:?}");
+        if layout == 0 {
+            // The same doses on the restarted clock: period 2 predicts period 1.
+            let gap =
+                (0..P1.len()).map(|j| ((p[j] - p[j + P1.len()]) / p[j]).abs()).fold(0.0, f64::max); // nan-ok: finite, asserted above
+            assert!(gap <= 1e-13, "{label}: period gap {gap:.2e}");
+        }
+        s.observations =
+            p.iter().enumerate().map(|(j, v)| v * (1.0 + 0.15 * (1.3 * j as f64).sin())).collect();
+        let worst = fd_oracle(&model, &s, true);
+        eprintln!("{label}: parity worst {worst:.2e}");
+        // Measured on macOS arm64: worst 1.1e-7 over the 16 cells. The bound is the sibling
+        // #1978 test's, 4.5× over.
+        assert!(worst < 5e-7, "{label}: {worst:.2e}");
+    }
+}

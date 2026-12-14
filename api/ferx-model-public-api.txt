@@ -3405,6 +3405,7 @@ pub ferx_model::types::Subject::reset_covariates: alloc::vec::Vec<std::collectio
 pub ferx_model::types::Subject::reset_occasions: alloc::vec::Vec<u32>
 pub ferx_model::types::Subject::reset_period_times: alloc::vec::Vec<(f64, f64)>
 pub ferx_model::types::Subject::reset_times: alloc::vec::Vec<f64>
+pub ferx_model::types::Subject::restart_times: alloc::vec::Vec<f64>
 pub ferx_model::types::Subject::simulated_mixnum: core::option::Option<usize>
 impl ferx_model::types::Subject
 pub fn ferx_model::types::Subject::all_doses_fixed(&self) -> bool

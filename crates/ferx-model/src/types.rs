@@ -1376,6 +1376,12 @@ pub struct Subject {
     /// state-propagating path. Resets break dose superposition, so a subject
     /// with any reset is forced onto the event-driven analytical / ODE path.
     pub reset_times: Vec<f64>,
+    /// Engine times of the resets that restart `TIME` (written `TIME` before the latest
+    /// earlier record), ascending, each also in `reset_times` (#3612). Each starts a new dose
+    /// history: `TAFD` and `TAD` read only the doses of their restart period. A reset that
+    /// does not restart `TIME` (a continuous `EVID=3`, or one tied with the record before it)
+    /// is not listed and changes neither clock. Empty for a subject with no such reset.
+    pub restart_times: Vec<f64>,
     /// Per-EVID-3/4 covariate snapshot (LOCF), parallel to `reset_times`.
     /// Empty when no TV covariates.
     ///
@@ -1692,7 +1698,9 @@ impl Subject {
     /// containing `obs_time` has no dose at or after its reset — which includes
     /// the no-doses-at-all case and a pure-reset (EVID=3) occasion with no
     /// subsequent dose; callers treat a non-finite result as an undefined TAFD
-    /// (NaN). Both comparisons are exact: a reset tied with the record before it runs
+    /// (NaN). The search stops at the next reset that restarts `TIME` (#3612): an
+    /// occasion with no dose before it (a washout) has no first dose, rather than the next
+    /// period's. Both comparisons are exact: a reset tied with the record before it runs
     /// 1e-10 h after that record (#3470), so any slack moves the record across it.
     pub fn occasion_first_dose_time(&self, obs_time: f64) -> f64 {
         let seg_start = self
@@ -1701,7 +1709,12 @@ impl Subject {
             .copied()
             .filter(|&r| r <= obs_time)
             .fold(f64::NEG_INFINITY, f64::max);
-        self.doses.iter().map(|d| d.time).filter(|&t| t >= seg_start).fold(f64::INFINITY, f64::min)
+        let end = self.period_bounds(obs_time).1;
+        self.doses
+            .iter()
+            .map(|d| d.time)
+            .filter(|&t| t >= seg_start && t < end)
+            .fold(f64::INFINITY, f64::min)
     }
 
     /// Every per-record covariate snapshot of the subject — observation, dose, PK-only,
@@ -1953,12 +1966,75 @@ impl Subject {
         after.checked_sub(1).map_or(0.0, |i| table[i].0 - table[i].1)
     }
 
-    /// The `TAFD` anchor the `[odes]` RHS reads: the subject's first dose, `NaN` for a subject
-    /// with none. One anchor for the whole subject, reset or not: `TAFD` across a reset that
-    /// restarts `TIME` has no defined value before an occasion's dose or in a washout, and
-    /// is left as before #1978 until that is designed (#3612).
-    pub(crate) fn tafd_anchor(&self) -> f64 {
-        let first = self.doses.iter().map(|d| d.time).fold(f64::INFINITY, f64::min);
+    /// The restart period holding `t`: `[latest restart ≤ t, next restart)`, `(−∞, +∞)` for a
+    /// subject with none (#3612). A reset that restarts `TIME` starts a new dose history for
+    /// `TAFD` and `TAD`, so both read only the doses of this period. A restart row belongs to
+    /// the period it opens, as in [`Self::segment_time_offset`]; dose membership is by record
+    /// time ([`Self::in_period`]). Generic: compares through the branch API, as that does.
+    pub(crate) fn period_bounds<T: crate::sens::num::PkNum>(&self, t: T) -> (f64, f64) {
+        use crate::sens::num::BranchCmp::Le;
+        let r = &self.restart_times;
+        debug_assert!(
+            r.iter().all(|x| self.reset_times.contains(x)),
+            "every restart is a reset row: {r:?} vs {:?}",
+            self.reset_times
+        );
+        let after = r.partition_point(|&e| T::from_f64(e).br_cmp(Le, t));
+        (
+            after.checked_sub(1).map_or(f64::NEG_INFINITY, |i| r[i]),
+            r.get(after).copied().unwrap_or(f64::INFINITY),
+        )
+    }
+
+    /// Whether dose `d` belongs to the restart period `bounds` ([`Self::period_bounds`]).
+    pub(crate) fn in_period(bounds: (f64, f64), d: &DoseEvent) -> bool {
+        bounds.0 <= d.time && d.time < bounds.1
+    }
+
+    /// The doses of `t`'s restart period with their lags (a lag `lags` does not hold reads
+    /// `zero`), the dose history `TAD` reads there (#3611). Borrowed unchanged for a subject
+    /// with no restart, so every reader is bit for bit as before.
+    pub(crate) fn period_doses<'a, L: Clone>(
+        &'a self, t: f64, lags: &'a [L], zero: L,
+    ) -> (std::borrow::Cow<'a, [DoseEvent]>, std::borrow::Cow<'a, [L]>) {
+        use std::borrow::Cow;
+        if self.restart_times.is_empty() {
+            return (Cow::Borrowed(&self.doses), Cow::Borrowed(lags));
+        }
+        let b = self.period_bounds(t);
+        let (doses, lags) = self
+            .doses
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| Self::in_period(b, d))
+            .map(|(i, d)| (d.clone(), lags.get(i).cloned().unwrap_or_else(|| zero.clone())))
+            .unzip();
+        (Cow::Owned(doses), Cow::Owned(lags))
+    }
+
+    /// Whether an observation falls in a dose history with no dose (#3612): the subject's
+    /// first period, or a restart period, with an observation and no dose. `TAFD` and `TAD`
+    /// have no value there.
+    pub(crate) fn observes_a_dose_free_period(&self) -> bool {
+        std::iter::once(f64::NEG_INFINITY).chain(self.restart_times.iter().copied()).any(|start| {
+            let b = self.period_bounds(start);
+            self.obs_times.iter().any(|&t| b.0 <= t && t < b.1)
+                && !self.doses.iter().any(|d| Self::in_period(b, d))
+        })
+    }
+
+    /// The `TAFD` anchor the `[odes]` RHS reads at `t`: the first dose of `t`'s restart period
+    /// (#3612), `NaN` when it has none (a dose-free subject, or a washout period). The
+    /// subject's first dose for a subject with no restart. Constant within a period, so it
+    /// changes only at a restart row, which is already a segment break.
+    pub(crate) fn segment_tafd_anchor<T: crate::sens::num::PkNum>(&self, t: T) -> f64 {
+        let b = self.period_bounds(t);
+        let first = self
+            .doses
+            .iter()
+            .filter(|d| Self::in_period(b, d))
+            .map(|d| d.time)
+            .fold(f64::INFINITY, f64::min);
         if first.is_finite() {
             first
         } else {
@@ -2113,11 +2189,15 @@ impl Subject {
     }
 
     /// The one data-TAD kernel behind both conventions. `tie` decides which
-    /// doses at or near the observation's time count; see [`DataTadTie`].
+    /// doses at or near the observation's time count; see [`DataTadTie`]. Only the doses
+    /// of `obs_t`'s restart period count (#3611): `NaN` before that period's first dose,
+    /// as before a subject's.
     fn data_tad_at(&self, obs_t: f64, tie: DataTadTie) -> f64 {
+        let start = self.period_bounds(obs_t).0;
         let last_eff = self
             .doses
             .iter()
+            .filter(|d| d.time >= start)
             .filter(|d| match tie {
                 DataTadTie::RecordOrder => d.time <= obs_t,
                 DataTadTie::DoseGroup if d.ss => d.time <= obs_t,

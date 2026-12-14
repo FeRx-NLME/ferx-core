@@ -6584,3 +6584,132 @@ fn endpoint_records_carry_their_own_rows_occasion() {
     assert_eq!(s.endpoint_occasions, [1, 3, 4, 5]);
     assert!(read(None).subjects[0].endpoint_occasions.is_empty());
 }
+
+/// #3612, #3611: the clocks across a restart at every tie order. An `EVID=3` or `EVID=4` restart
+/// at written 0 after a period ending at 24, followed by every ordered subset of the other tie
+/// rows (observation, dose, another reset) at written 0, then a sample, a dose and a sample.
+/// The oracle reads only file positions and written times: `[odes]` `TAFD` counts from the
+/// restart period's first dose (`NaN` when it has none); the sdtab `TAD` from the period's last
+/// dose listed before the sample (`NaN` when none); the sdtab `TAFD` per occasion. Mutations:
+/// `period_bounds` comparing `Lt` (a tied dose falls out of its period); the restart flag not
+/// permuted with the resets.
+#[test]
+fn restart_tie_orders_match_a_file_order_oracle() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum R {
+        Obs,
+        Dose,
+        Reset,
+        ResetDose,
+    }
+    fn row(r: R, t: f64) -> String {
+        match r {
+            R::Obs => format!("1,{t},1,0,0,2,0\n"),
+            R::Dose => format!("1,{t},0,1,100,1,1\n"),
+            R::Reset => format!("1,{t},0,3,0,1,1\n"),
+            R::ResetDose => format!("1,{t},0,4,100,1,1\n"),
+        }
+    }
+    fn perms(items: &[R], k: usize) -> Vec<Vec<R>> {
+        if k == 0 {
+            return vec![vec![]];
+        }
+        let mut out = vec![];
+        for (i, &x) in items.iter().enumerate() {
+            let rest: Vec<R> =
+                items.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, &y)| y).collect();
+            for mut p in perms(&rest, k - 1) {
+                p.insert(0, x);
+                out.push(p);
+            }
+        }
+        out
+    }
+    let is_reset = |r: R| matches!(r, R::Reset | R::ResetDose);
+    let is_dose = |r: R| matches!(r, R::Dose | R::ResetDose);
+    let (mut files, mut refused, mut checked) = (0, 0, 0);
+    for opener in [R::Reset, R::ResetDose] {
+        let others: Vec<R> = [R::Obs, R::Dose, R::Reset, R::ResetDose]
+            .into_iter()
+            .filter(|&r| r != opener)
+            .collect();
+        for k in 0..=3 {
+            for tail in perms(&others, k) {
+                let mut rows: Vec<(R, f64)> = vec![(R::Dose, 0.0), (R::Obs, 12.0), (R::Obs, 24.0)];
+                rows.push((opener, 0.0));
+                rows.extend(tail.iter().map(|&r| (r, 0.0)));
+                rows.extend([(R::Obs, 6.0), (R::Dose, 9.0), (R::Obs, 10.0)]);
+                let csv: String = rows.iter().map(|&(r, t)| row(r, t)).collect();
+                files += 1;
+                let mut f = tempfile::NamedTempFile::new().unwrap();
+                use std::io::Write;
+                write!(f, "ID,TIME,DV,EVID,AMT,CMT,MDV\n{csv}").unwrap();
+                let s = match read_nonmem_csv(f.path(), None, None) {
+                    Ok(mut p) => p.subjects.remove(0),
+                    Err(e) => {
+                        assert!(e.to_string().contains("E_TIE"), "{e}\n{csv}");
+                        refused += 1;
+                        continue;
+                    }
+                };
+                assert_eq!(s.restart_times.len(), 1, "one restart:\n{csv}");
+                let restart = 3; // file position of the opener
+                let obs_rows: Vec<usize> =
+                    (0..rows.len()).filter(|&i| rows[i].0 == R::Obs).collect();
+                assert_eq!(s.obs_times.len(), obs_rows.len());
+                for (j, &i) in obs_rows.iter().enumerate() {
+                    let w = rows[i].1;
+                    let (ps, pe) = if i >= restart { (restart, rows.len()) } else { (0, restart) };
+                    let pdoses: Vec<usize> = (ps..pe).filter(|&p| is_dose(rows[p].0)).collect();
+                    // [odes] TAFD: the period's first dose (any position), NaN if none.
+                    let o_tafd = pdoses.first().map_or(f64::NAN, |&p| w - rows[p].1);
+                    // sdtab TAFD: the occasion's first dose, searched from the latest reset at or
+                    // before the sample to the end of its restart period. Not bounded at a later
+                    // non-restart reset: before an occasion's first dose the sdtab reads the next
+                    // occasion's dose in the same period, as before #3612 (2 cells here, a sample
+                    // between the restarting `EVID=3` and a tied non-restart `EVID=4`).
+                    let os = (0..=i).rev().find(|&p| is_reset(rows[p].0)).unwrap_or(0);
+                    let s_tafd =
+                        (os..pe).find(|&p| is_dose(rows[p].0)).map_or(f64::NAN, |p| w - rows[p].1);
+                    // sdtab TAD: last period dose listed before the sample, NaN if none.
+                    let s_tad = pdoses
+                        .iter()
+                        .filter(|&&p| p < i)
+                        .last()
+                        .map_or(f64::NAN, |&p| w - rows[p].1);
+                    let t = s.obs_times[j];
+                    for (got, want, what) in [
+                        (t - s.segment_tafd_anchor(t), o_tafd, "[odes] TAFD"),
+                        (s.sdtab_tafd_at(t), s_tafd, "sdtab TAFD"),
+                        (s.sdtab_tad_at(t), s_tad, "sdtab TAD"),
+                    ] {
+                        let ok =
+                            if want.is_nan() { got.is_nan() } else { (got - want).abs() <= 1e-9 };
+                        checked += 1;
+                        assert!(ok, "{what} row {i}: got {got}, oracle {want}\n{csv}");
+                    }
+                }
+            }
+        }
+    }
+    // 32 files (two openers × every ordered subset of the other three tie rows); the one
+    // `E_TIE` refusal is the reader's own (#3470). 435 values checked, measured.
+    assert_eq!((files, refused, checked), (32, 1, 435));
+}
+
+/// #3612: `Subject::restart_times` is taken from the final `reset_times`. In
+/// `reset_trough_tie.csv` subject 6 restarts at a reset tied with a sample, which a later pass
+/// moves one ULP (#2728); a restart time captured when the row was read misses it. The sample
+/// listed between the restarting `EVID=3` and the period's first dose has no `TAD` (main read
+/// 32 h, counted back across the gap into period 1).
+#[test]
+fn restart_times_track_a_moved_reset() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../nonmem_anchor/reset_trough_tie.csv");
+    let pop = read_nonmem_csv(&path, None, None).expect("reads");
+    let s = pop.subjects.iter().find(|s| s.id == "6").expect("subject 6");
+    assert_eq!(s.restart_times.len(), 1, "one restart: {:?}", s.reset_times);
+    assert!(s.reset_times.iter().any(|r| r.to_bits() == s.restart_times[0].to_bits()));
+    assert!(s.sdtab_tad_at(s.obs_times[3]).is_nan(), "row 3: {}", s.sdtab_tad_at(s.obs_times[3]));
+    assert_eq!(s.sdtab_tad_at(s.obs_times[4]), 1.0, "after the period's dose");
+}

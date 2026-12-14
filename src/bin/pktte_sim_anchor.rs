@@ -82,6 +82,7 @@ fn main() {
             reset_period_times: Vec::new(),
             pk_only_covariates: vec![],
             reset_times: vec![],
+            restart_times: Vec::new(),
             reset_covariates: vec![],
             cmt_toggles: Vec::new(),
             cens: vec![],

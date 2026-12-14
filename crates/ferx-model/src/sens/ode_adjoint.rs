@@ -3275,9 +3275,13 @@ pub fn cumhaz_hazard_from_states<T: VmNum>(
             st,
             solved.params_at(t),
             T::from_f64(t),
-            subject.tafd_anchor(),
+            subject.segment_tafd_anchor(t),
             subject.segment_time_offset(t),
-            tad_anchor_g(&subject.doses, &solved.dose_lags, t),
+            {
+                // The restart period's doses only (#3611), as the value path's `tad_anchor`.
+                let (doses, lags) = subject.period_doses(t, &solved.dose_lags, T::from_f64(0.0));
+                tad_anchor_g(&doses, &lags, t)
+            },
             &mut du,
             &mut vars,
             &mut stack,

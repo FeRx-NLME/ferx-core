@@ -42,7 +42,9 @@ struct RowTads {
 }
 
 fn tad_at_time(subject: &Subject, t: f64, dose_lagtimes: &[f64]) -> f64 {
-    crate::dosing::tad_at(&subject.doses, dose_lagtimes, t)
+    // The doses of `t`'s restart period only (#3611).
+    let (doses, lags) = subject.period_doses(t, dose_lagtimes);
+    crate::dosing::tad_at(&doses, &lags, t)
 }
 
 /// Compute TAFD (time after first dose) and TAD (time after last dose, SS-aware)

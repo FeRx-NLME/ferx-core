@@ -3260,7 +3260,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             side_params,
             t_ev,
             s,
-            subject.tafd_anchor(),
+            subject.segment_tafd_anchor(t_ev),
             subject.segment_time_offset(t_ev),
             last_dose,
             &mut v,
@@ -3477,23 +3477,31 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
     // 66 % on the `η_LAG` axis, 68 % on `TVLAG`). The seed is the *first* arrival, so it
     // carries the jet of whichever dose arrives first — `d.time` is a data constant and
     // the whole jet comes from `lag_dual(k)`.
-    let mut last_dose_eff = T::from_f64(f64::NAN);
+    //
     // Whether `last_dose_eff` is still that seed: no dose has a `TAD` referent yet
     // (`dosing::tad_referent`), so the first one to acquire it replaces the seed outright rather
     // than competing with it for the latest (the seed is the earliest *arrival*, which a lagged
     // `SS=1` dose's pre-arrival referent -- the previous cycle's pulse -- precedes).
     let mut anchor_is_seed = true;
     let ss_tad_doses = program.pk_reads_tad() && subject.doses.iter().any(|d| d.ss && d.ii > 0.0);
-    {
+    // The TAD seed of a restart period (#3611): its earliest arrival, the value path's
+    // fallback in `tad_anchor_for`. Re-seeded at each restart below.
+    let period_seed = |b: (f64, f64)| -> T {
         let mut earliest = tf(f64::INFINITY);
+        let mut seed = T::from_f64(f64::NAN);
         for (k, d) in subject.doses.iter().enumerate() {
+            if !Subject::in_period(b, d) {
+                continue;
+            }
             let arrival = tf(d.time) + lag_val(k);
             if arrival.br_cmp(Lt, earliest) {
                 earliest = arrival;
-                last_dose_eff = T::from_f64(d.time) + lag_dual(k);
+                seed = T::from_f64(d.time) + lag_dual(k);
             }
         }
-    }
+        seed
+    };
+    let mut last_dose_eff = period_seed(subject.period_bounds(f64::NEG_INFINITY));
 
     // Most-recent EVID 3/4 reset time (`NEG_INFINITY` until the first reset). Infusions
     // whose window started before it are turned off — the reset zeroed the compartments,
@@ -3561,8 +3569,11 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             // an RHS reading `TAD` consumes the anchor; other doses keep their arrival, taken at
             // the dose events.
             if ss_tad_doses {
+                // Only the restart period's doses, as `period_doses` gives the value walks:
+                // an earlier period's pulse train does not run on past a restart (#3612).
+                let period = subject.period_bounds(cur_t);
                 for (k, d) in subject.doses.iter().enumerate() {
-                    if !(d.ss && d.ii > 0.0) {
+                    if !(d.ss && d.ii > 0.0 && Subject::in_period(period, d)) {
                         continue;
                     }
                     if let Some(r) = crate::dosing::tad_referent_g(d, lag_dual(k), cur_t) {
@@ -3660,7 +3671,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             let seg_since = sj.map_or(cur_t, |j| cur_t + j);
             // The reset period's clock offset (#1978; a segment never spans a reset row) and the subject's `TAFD` anchor.
             let time_offset = subject.segment_time_offset(cur_t);
-            let first_dose_time = subject.tafd_anchor();
+            let first_dose_time = subject.segment_tafd_anchor(cur_t);
             let cum = crate::ode::predictions::CumulativeInputs::for_segment(
                 ode,
                 &dose_forcings,
@@ -4251,7 +4262,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                                         ps,
                                         t,
                                         s,
-                                        subject.tafd_anchor(),
+                                        subject.segment_tafd_anchor(t_event),
                                         subject.segment_time_offset(t_event),
                                         t_event,
                                         du,
@@ -5042,6 +5053,12 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             // consult it (#472 review #1/#2).
             reset_floor = t_event;
             off_states.borrow_mut().clear();
+            // A restart starts a new dose history for TAD (#3611): re-seed at its first arrival.
+            let rt = subject.reset_times[idx];
+            if subject.restart_times.contains(&rt) {
+                last_dose_eff = period_seed(subject.period_bounds(rt));
+                anchor_is_seed = true;
+            }
         }
     }
     states
@@ -5474,9 +5491,11 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
         // zero-order saltation below and the RHS forcing — one fold over `subject.doses` per
         // segment, so the two consumers can never drift on a different filter epsilon (#530
         // review finding 4).
+        let period = subject.period_bounds(t_start);
         let last_dose_eff = subject
             .doses
             .iter()
+            .filter(|d| Subject::in_period(period, d))
             .map(|d| d.time)
             .filter(|&dt| tf(dt).br_cmp(Le, t_start + tf(1e-12)))
             .fold(f64::NEG_INFINITY, f64::max);
@@ -5486,12 +5505,7 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
         let last_dose_eff = if last_dose_eff.is_finite() {
             last_dose_eff
         } else {
-            let first = subject.doses.iter().map(|d| d.time).fold(f64::INFINITY, f64::min);
-            if first.is_finite() {
-                first
-            } else {
-                f64::NAN
-            }
+            subject.segment_tafd_anchor(t_start)
         };
 
         // #530: zero-order rate-off saltation. At a window end `w_end = dose.time + dur`, the
@@ -5531,7 +5545,7 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
                         params_dual,
                         t_start,
                         s,
-                        subject.tafd_anchor(),
+                        subject.segment_tafd_anchor(t_start),
                         subject.segment_time_offset(t_start),
                         T::from_f64(last_dose_eff),
                         out,
@@ -5698,7 +5712,7 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
         );
         // The reset period's clock offset (#1978; a segment never spans a reset row) and the subject's `TAFD` anchor.
         let time_offset = subject.segment_time_offset(t_start);
-        let first_dose_time = subject.tafd_anchor();
+        let first_dose_time = subject.segment_tafd_anchor(t_start);
         let rhs = |us: &[T], ps: &[T], t: T, du: &mut [T]| {
             let shifted: Vec<T>;
             let us: &[T] = if cum.is_empty() {

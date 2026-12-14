@@ -2745,6 +2745,8 @@ fn parse_subject(
     // `(engine time, TIME as written)` of every dose and reset row once `time_offset`
     // is non-zero: `Subject::reset_period_times` (#1969).
     let mut reset_period_times: Vec<(f64, f64)> = Vec::new();
+    // Whether each reset restarts `TIME` (#3612), parallel to `reset_times`.
+    let mut reset_restart: Vec<bool> = Vec::new();
 
     // Only string-valued covariate filters (IGNORE(C.EQ.C)) read the raw-cell
     // map; numeric-only filters never touch it, so skip the per-row allocation.
@@ -2975,6 +2977,7 @@ fn parse_subject(
         // Occasion segmentation (see `time_offset`): a reset tied with the latest earlier
         // record runs `RESET_TIE_GAP` after it, and a reset before it (a restart) starts a
         // new segment, shifted past the latest event.
+        let mut restarted = false;
         if evid == 3 || evid == 4 {
             let written = time + time_offset;
             if written == max_rec_time {
@@ -2999,6 +3002,7 @@ fn parse_subject(
                 }
             } else if written < max_rec_time {
                 time_offset = max_eff_time + RESET_SEGMENT_GAP - time;
+                restarted = true;
             }
         }
         let time = time + time_offset;
@@ -3033,6 +3037,7 @@ fn parse_subject(
         // EVID=4 captures both the reset and its dose.
         if evid == 3 || evid == 4 {
             reset_times.push(time);
+            reset_restart.push(restarted);
             reset_rec.push(row_seq);
             note_filled_cells(&mut filled_cells, &filled_watch, row, raw_time);
             // The written TIME of a shifted row, for the `TIME` `[individual_parameters]`
@@ -3648,6 +3653,7 @@ fn parse_subject(
             reset_times[a].partial_cmp(&reset_times[b]).unwrap_or(std::cmp::Ordering::Equal)
         });
         reset_times = rperm.iter().map(|&i| reset_times[i]).collect();
+        reset_restart = rperm.iter().map(|&i| reset_restart[i]).collect();
         if any_tv {
             reset_covariates = rperm.iter().map(|&i| reset_covariates[i].clone()).collect();
         }
@@ -3891,6 +3897,13 @@ fn parse_subject(
             pk_only_raw_times,
             reset_period_times,
             pk_only_covariates,
+            // From the final `reset_times`: a later pass can move a reset one ULP (#2728).
+            restart_times: reset_times
+                .iter()
+                .zip(&reset_restart)
+                .filter(|(_, &r)| r)
+                .map(|(&t, _)| t)
+                .collect(),
             reset_times,
             reset_covariates,
             cmt_toggles,
