@@ -1957,74 +1957,124 @@ fn unpinned_bounds(template: &ModelParameters) -> PackedBounds {
     PackedBounds { lower, upper }
 }
 
-/// Per-coordinate **display names** for the optimizer trace, in the same order
-/// as [`pack_params`]: `[theta…, Ω (lower-tri col-major)…, sigma…, Ω_IOV…]`.
-///
-/// Declared names are preferred (`TVCL`, `ETA_CL`, `EPS_PROP`); an Ω
-/// off-diagonal couples two etas as `ETA_i~ETA_j` (row eta ~ column eta). When a
-/// name is missing the NONMEM-style fallback is used: `THETA1`, `OMEGA(2,1)`,
-/// `SIGMA(1)`.
-pub fn coordinate_names(params: &ModelParameters) -> Vec<String> {
-    let mut names = Vec::with_capacity(packed_len(params));
-    for i in 0..params.theta.len() {
-        names.push(named_or(&params.theta_names, i, || format!("THETA{}", i + 1)));
-    }
-    push_omega_names(&mut names, &params.omega);
-    for i in 0..params.sigma.values.len() {
-        names.push(named_or(&params.sigma.names, i, || format!("SIGMA({})", i + 1)));
-    }
-    if let Some(ref iov) = params.omega_iov {
-        push_omega_names(&mut names, iov);
-    }
-    // Mixture overrides (#977): `<ETA|SIGMA>_MIX{class}`, same order as pack.
-    if let Some(ref mix) = params.mixture {
-        for &(c, e) in &mix.omega_override_addr {
-            let base =
-                named_or(&params.omega.eta_names, e, || format!("OMEGA({},{})", e + 1, e + 1));
-            names.push(format!("{base}_MIX{}", c + 1));
-        }
-        for &(c, s) in &mix.sigma_override_addr {
-            let base = named_or(&params.sigma.names, s, || format!("SIGMA({})", s + 1));
-            names.push(format!("{base}_MIX{}", c + 1));
-        }
-    }
-    // `block_sigma` off-diagonals (#847), packed last. Named like an Ω
-    // off-diagonal — `EPS_i~EPS_j` when both sigmas are declared, else the
-    // NONMEM-style `SIGMA(i,j)`.
-    for c in &params.residual_correlations {
-        let ni = params.sigma.names.get(c.sigma_i).filter(|s| !s.is_empty());
-        let nj = params.sigma.names.get(c.sigma_j).filter(|s| !s.is_empty());
-        match (ni, nj) {
-            (Some(a), Some(b)) => names.push(format!("{}~{}", a, b)),
-            _ => names.push(format!("SIGMA({},{})", c.sigma_i + 1, c.sigma_j + 1)),
-        }
-    }
-    names
+/// One coordinate of the packed parameter vector, by what it parameterises (#3241).
+/// [`packed_coords`] lists them in [`pack_params`] order: the one walk read by both the
+/// trace's [`coordinate_names`] (over a model's parameters) and the fit's
+/// natural-coordinate names (`natural_coordinate_names`, over a `FitResult`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum PackedCoord {
+    Theta(usize),
+    /// Ω element `(row, col)`, `row >= col`.
+    Omega(usize, usize),
+    Sigma(usize),
+    /// Ω_IOV (κ) element `(row, col)`, `row >= col`.
+    Kappa(usize, usize),
+    /// A `[mixture]` override of base `index` of family `kind`, for the 1-based `class`.
+    Override {
+        kind: crate::types::ParameterKind,
+        index: usize,
+        class: usize,
+    },
+    /// A `block_sigma` correlation between σ `i` and σ `j`.
+    Rho(usize, usize),
 }
 
-fn named_or(v: &[String], i: usize, fallback: impl FnOnce() -> String) -> String {
+/// The packed coordinates of a layout, in [`pack_params`] order: `n_theta` θ, the Ω
+/// lower triangle (`omega = (dim, diagonal)`), `n_sigma` σ, the κ lower triangle, the
+/// `[mixture]` overrides (`(kind, base index, 1-based class)`, in packed order), the
+/// `block_sigma` correlations.
+pub(crate) fn packed_coords(
+    n_theta: usize, omega: (usize, bool), n_sigma: usize, kappa: Option<(usize, bool)>,
+    overrides: impl IntoIterator<Item = (crate::types::ParameterKind, usize, usize)>,
+    rho: &[ResidualCorrelation],
+) -> Vec<PackedCoord> {
+    let mut out: Vec<PackedCoord> = (0..n_theta).map(PackedCoord::Theta).collect();
+    out.extend(lower_tri_iter(omega.0, omega.1).map(|(i, j)| PackedCoord::Omega(i, j)));
+    out.extend((0..n_sigma).map(PackedCoord::Sigma));
+    if let Some((n, diagonal)) = kappa {
+        out.extend(lower_tri_iter(n, diagonal).map(|(i, j)| PackedCoord::Kappa(i, j)));
+    }
+    out.extend(overrides.into_iter().map(|(kind, index, class)| PackedCoord::Override {
+        kind,
+        index,
+        class,
+    }));
+    out.extend(rho.iter().map(|c| PackedCoord::Rho(c.sigma_i, c.sigma_j)));
+    out
+}
+
+/// Per-coordinate **display names** for the optimizer trace, in the same order
+/// as [`pack_params`]: `[theta…, Ω (lower-tri col-major)…, sigma…, Ω_IOV…,
+/// mixture overrides…, block_sigma ρ…]` (`packed_coords`).
+///
+/// Declared names are preferred (`TVCL`, `ETA_CL`, `EPS_PROP`); an Ω
+/// off-diagonal couples two etas as `ETA_i~ETA_j` (row eta ~ column eta), a
+/// mixture override is `<ETA|SIGMA>_MIX{class}` (#977) and a `block_sigma` ρ
+/// `EPS_i~EPS_j` (#847). When a name is missing the NONMEM-style fallback is used:
+/// `THETA1`, `OMEGA(2,1)`, `SIGMA(1)`, `SIGMA(i,j)`.
+pub fn coordinate_names(params: &ModelParameters) -> Vec<String> {
+    use crate::types::ParameterKind;
+    let overrides = params.mixture.iter().flat_map(|mix| {
+        let omega = mix.omega_override_addr.iter().map(|&(c, e)| (ParameterKind::Omega, e, c + 1));
+        let sigma = mix.sigma_override_addr.iter().map(|&(c, s)| (ParameterKind::Sigma, s, c + 1));
+        omega.chain(sigma)
+    });
+    let coords = packed_coords(
+        params.theta.len(),
+        (params.omega.dim(), params.omega.diagonal),
+        params.sigma.values.len(),
+        params.omega_iov.as_ref().map(|m| (m.dim(), m.diagonal)),
+        overrides,
+        &params.residual_correlations,
+    );
+    let etas = &params.omega.eta_names;
+    let kappas: &[String] = params.omega_iov.as_ref().map_or(&[], |m| &m.eta_names);
+    let sigmas = &params.sigma.names;
+    let sigma = |i: usize| named_or(sigmas, i, || format!("SIGMA({})", i + 1));
+    coords
+        .into_iter()
+        .map(|c| match c {
+            PackedCoord::Theta(i) => named_or(&params.theta_names, i, || format!("THETA{}", i + 1)),
+            PackedCoord::Omega(i, j) => omega_element_name(etas, i, j),
+            PackedCoord::Sigma(i) => sigma(i),
+            PackedCoord::Kappa(i, j) => omega_element_name(kappas, i, j),
+            PackedCoord::Override { kind: ParameterKind::Omega, index, class } => {
+                format!("{}_MIX{class}", omega_element_name(etas, index, index))
+            }
+            PackedCoord::Override { index, class, .. } => format!("{}_MIX{class}", sigma(index)),
+            PackedCoord::Rho(i, j) => {
+                pair_or(sigmas, i, j, "~", || format!("SIGMA({},{})", i + 1, j + 1))
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn named_or(v: &[String], i: usize, fallback: impl FnOnce() -> String) -> String {
     match v.get(i) {
         Some(s) if !s.is_empty() => s.clone(),
         _ => fallback(),
     }
 }
 
-fn push_omega_names(names: &mut Vec<String>, om: &OmegaMatrix) {
-    let n = om.dim();
-    let diag_name = |i: usize| named_or(&om.eta_names, i, || format!("OMEGA({},{})", i + 1, i + 1));
-    // Column-major lower triangle — mirrors `pack_params`. `lower_tri_iter` yields
-    // only `(i,i)` when diagonal, so the `i == j` arm covers the diagonal case.
-    for (i, j) in lower_tri_iter(n, om.diagonal) {
-        if i == j {
-            names.push(diag_name(i));
-        } else {
-            let ni = om.eta_names.get(i).filter(|s| !s.is_empty());
-            let nj = om.eta_names.get(j).filter(|s| !s.is_empty());
-            match (ni, nj) {
-                (Some(a), Some(b)) => names.push(format!("{}~{}", a, b)),
-                _ => names.push(format!("OMEGA({},{})", i + 1, j + 1)),
-            }
-        }
+/// `A{sep}B` from the declared names `i` and `j`, else `fallback()`.
+pub(crate) fn pair_or(
+    v: &[String], i: usize, j: usize, sep: &str, fallback: impl FnOnce() -> String,
+) -> String {
+    let named = |k: usize| v.get(k).filter(|s| !s.is_empty());
+    match (named(i), named(j)) {
+        (Some(a), Some(b)) => format!("{a}{sep}{b}"),
+        _ => fallback(),
+    }
+}
+
+/// The trace name of Ω element `(i, j)`: the eta name on the diagonal, `ETA_i~ETA_j`
+/// off it, `OMEGA(i,j)` when a name it needs is missing.
+fn omega_element_name(eta_names: &[String], i: usize, j: usize) -> String {
+    let fallback = || format!("OMEGA({},{})", i + 1, j + 1);
+    if i == j {
+        named_or(eta_names, i, fallback)
+    } else {
+        pair_or(eta_names, i, j, "~", fallback)
     }
 }
 

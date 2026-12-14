@@ -389,13 +389,19 @@ pub fn check_strictness(result: &FitResult, s: &Strictness) -> StrictnessVerdict
     if let Some(max_r) = s.max_correlation {
         match max_abs_correlation_indexed(result) {
             Some((r, a, b)) if r > max_r => {
+                // The correlation is natural-scale, so is its pair's name (#3241). Where
+                // `natural_coordinate_names` cannot name every coordinate — a multi-η/κ
+                // layout the result does not record, or override values without
+                // descriptors; `fit()` records both — the packed name is kept. The pair is
+                // joined by `and`: a natural name may itself contain ` ~ `.
                 let n = result.covariance_matrix.as_ref().map_or(0, |c| c.nrows());
-                let names = crate::io::output::packed_param_names(result, n);
+                let names = crate::io::output::natural_coordinate_names(result)
+                    .unwrap_or_else(|| crate::io::output::packed_param_names(result, n));
                 let name = |k: usize| {
                     names.get(k).cloned().unwrap_or_else(|| format!("packed coordinate {k}"))
                 };
                 v.failures.push(format!(
-                    "parameter correlation |r| = {r:.4} exceeds {max_r:.4} ({} ~ {})",
+                    "parameter correlation |r| = {r:.4} exceeds {max_r:.4} ({} and {})",
                     name(a),
                     name(b)
                 ));
@@ -506,10 +512,11 @@ pub fn check_strictness(result: &FitResult, s: &Strictness) -> StrictnessVerdict
     v
 }
 
-/// Free (non-fixed) θ whose relative standard error `100·se/|θ|` exceeds
-/// `threshold_pct`, as `(name, estimate, se, rse_pct)`. A θ with `|θ| ≤ 1e-12`
-/// or a non-finite SE has no RSE and is never listed. The one definition behind
-/// both the `InflatedRse` warning and [`Strictness::max_rse_pct`].
+/// Free (non-fixed) θ whose relative standard error ([`crate::io::output::rse_pct`], the
+/// figure every fit table prints, #3241) exceeds `threshold_pct`, as
+/// `(name, estimate, se, rse_pct)`. A θ with `|θ| ≤ 1e-12` or a non-finite SE has no
+/// finite RSE and is never listed. The one definition behind both the `InflatedRse`
+/// warning and [`Strictness::max_rse_pct`].
 pub(crate) fn theta_rses_above(
     theta: &[f64], theta_fixed: &[bool], theta_names: &[String], se: &[f64], threshold_pct: f64,
 ) -> Vec<(String, f64, f64, f64)> {
@@ -519,10 +526,7 @@ pub(crate) fn theta_rses_above(
             continue;
         }
         let se_i = se.get(i).copied().unwrap_or(f64::NAN);
-        if est.abs() <= 1e-12 || !se_i.is_finite() {
-            continue;
-        }
-        let rse = 100.0 * se_i / est.abs();
+        let rse = crate::io::output::rse_pct(est, se_i);
         if rse.is_finite() && rse > threshold_pct {
             let name = theta_names.get(i).cloned().unwrap_or_else(|| format!("THETA{}", i + 1));
             hits.push((name, est, se_i, rse));

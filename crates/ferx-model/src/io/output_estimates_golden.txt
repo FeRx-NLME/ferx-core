@@ -1,0 +1,448 @@
+===== write_estimates_yaml =====
+model:
+  converged: true
+  status: converged_with_issues
+  status_reasons: ["collapsed_at_guard: add_MIX2"]
+  method: FOCEI
+  covariance_method: r
+  uses_ode_solver: false
+  uses_sde: false
+
+objective_function:
+  ofv: 100.000000
+  aic: 110.000000
+  bic: 115.000000
+
+data:
+  n_subjects: 2
+  n_observations: 5
+  n_parameters: 6
+
+theta:
+  CL:
+    estimate: 1.500000
+    se: 0.150000
+    rse_pct: 10.00
+  V:
+    estimate: 20.000000
+    fixed: true
+    se: ~
+    rse_pct: ~
+  KA:
+    estimate: 0.750000
+    at_bound: true
+    se: ~
+    rse_pct: ~
+    held: profiled_bound
+  TINY:
+    estimate: 0.000000
+    se: 0.250000
+    rse_pct: 25000000000.00
+
+omega:
+  eta_CL:
+    variance: 0.090000
+    cv_pct: 30.69
+    se: 0.010000
+  eta_V:
+    variance: 0.160000
+    sd: 0.400000
+    se: 0.020000
+  eta_V__eta_CL:
+    covariance: 0.030000
+    se: 0.005000
+    correlation: 0.250000
+
+sigma:  # error model: combined
+  prop:
+    estimate: 0.120000
+    variance: 0.014400
+    type: proportional
+    cv_pct: 12.00
+    se: 0.012000
+  add:
+    estimate: 0.500000
+    variance: 0.250000
+    type: additive
+    fixed: true
+    se: ~
+
+block_sigma:
+  add__prop:
+    covariance: 0.015000
+    covariance_fixed: false
+    correlation: 0.250000
+    correlation_fixed: false
+    correlation_se: 0.050000
+
+omega_iov:
+  KAPPA_CL:
+    level: "OCC"
+    variance: 0.040000
+    cv_pct: 20.20
+    weight: "NARM"
+    weight_typical: 4.000000
+    sd_at_typical_weight: 0.100000
+    cv_pct_at_typical_weight: 10.03
+    se: 0.004000
+  KAPPA_V:
+    level: "OCC"
+    variance: 0.062500
+    sd: 0.250000
+    se: 0.006000
+  KAPPA_V__KAPPA_CL:
+    covariance: 0.010000
+    correlation: 0.200000
+
+mixture_overrides:
+  eta_CL_MIX2:
+    class: 2
+    base: eta_CL
+    kind: omega
+    variance: 0.300000
+    cv_pct: 59.15
+    se: 0.060000
+  add_MIX2:
+    class: 2
+    base: add
+    kind: sigma
+    estimate: 0.700000
+    se: ~
+    held: collapsed_at_guard
+
+estimates:
+  theta:
+    "CL":
+      estimate: 1.500000
+      se: 0.150000
+      rse_pct: 10.00
+    "V":
+      estimate: 20.000000
+      fixed: true
+      se: ~
+      rse_pct: ~
+    "KA":
+      estimate: 0.750000
+      at_bound: true
+      se: ~
+      rse_pct: ~
+      held: profiled_bound
+    "TINY":
+      estimate: 0.000000
+      se: 0.250000
+      rse_pct: 25000000000.00
+  omega:
+    "eta_CL":
+      variance: 0.090000
+      cv_pct: 30.69
+      se: 0.010000
+    "eta_V":
+      variance: 0.160000
+      sd: 0.400000
+      se: 0.020000
+    "eta_V__eta_CL":
+      covariance: 0.030000
+      se: 0.005000
+      correlation: 0.250000
+  sigma:  # error model: combined
+    "prop":
+      estimate: 0.120000
+      variance: 0.014400
+      type: proportional
+      cv_pct: 12.00
+      se: 0.012000
+    "add":
+      estimate: 0.500000
+      variance: 0.250000
+      type: additive
+      fixed: true
+      se: ~
+  block_sigma:
+    "add__prop":
+      covariance: 0.015000
+      covariance_fixed: false
+      correlation: 0.250000
+      correlation_fixed: false
+      correlation_se: 0.050000
+  omega_iov:
+    "KAPPA_CL":
+      level: "OCC"
+      variance: 0.040000
+      cv_pct: 20.20
+      weight: "NARM"
+      weight_typical: 4.000000
+      sd_at_typical_weight: 0.100000
+      cv_pct_at_typical_weight: 10.03
+      se: 0.004000
+    "KAPPA_V":
+      level: "OCC"
+      variance: 0.062500
+      sd: 0.250000
+      se: 0.006000
+    "KAPPA_V__KAPPA_CL":
+      covariance: 0.010000
+      correlation: 0.200000
+  mixture_overrides:
+    "eta_CL_MIX2":
+      class: 2
+      base: "eta_CL"
+      kind: omega
+      variance: 0.300000
+      cv_pct: 59.15
+      se: 0.060000
+    "add_MIX2":
+      class: 2
+      base: "add"
+      kind: sigma
+      estimate: 0.700000
+      se: ~
+      held: collapsed_at_guard
+
+covariance_matrix:
+  # optimizer parameterization: theta log-transformed when lower bound >= 0 (identity otherwise), sigma log-transformed, omega/kappa Cholesky-factored
+  estimator: r # R⁻¹
+  parameters: [CL, V, KA]
+  rows:
+    CL: [1.000000e+0, 0.000000e+0, 0.000000e+0]
+    V: [0.000000e+0, 1.000000e+0, 0.000000e+0]
+    KA: [0.000000e+0, 0.000000e+0, 1.000000e+0]
+
+warnings:
+  - "watch out"
+
+estimation:
+  focei_wall_time_secs: 1.234000
+  covariance_wall_time_secs: 0.000000
+  ofv_settlement_wall_time_secs: 0.000000
+  subject_results_wall_time_secs: 0.000000
+  wall_time_secs: 1.234000
+  n_threads_used: 4
+
+environment:
+  os: test-os
+  arch: test-arch
+  in_docker: false
+  username: "test-user"
+  ferx_version: 0.0.0-golden
+
+===== estimates json =====
+{
+  "block_sigma": {
+    "add__prop": {
+      "correlation": 0.25,
+      "correlation_fixed": false,
+      "correlation_se": 0.05,
+      "covariance": 0.015,
+      "covariance_fixed": false
+    }
+  },
+  "mixture_overrides": {
+    "add_MIX2": {
+      "base": "add",
+      "class": 2,
+      "estimate": 0.7,
+      "held": "collapsed_at_guard",
+      "kind": "sigma",
+      "se": null
+    },
+    "eta_CL_MIX2": {
+      "base": "eta_CL",
+      "class": 2,
+      "cv_pct": 59.14886368950828,
+      "kind": "omega",
+      "se": 0.06,
+      "variance": 0.3
+    }
+  },
+  "omega": {
+    "eta_CL": {
+      "cv_pct": 30.68782880967801,
+      "se": 0.01,
+      "variance": 0.09
+    },
+    "eta_V": {
+      "sd": 0.4,
+      "se": 0.02,
+      "variance": 0.16
+    },
+    "eta_V__eta_CL": {
+      "correlation": 0.25,
+      "covariance": 0.03,
+      "se": 0.005
+    }
+  },
+  "omega_iov": {
+    "KAPPA_CL": {
+      "cv_pct": 20.201676710706025,
+      "cv_pct_at_typical_weight": 10.025052161544128,
+      "level": "OCC",
+      "sd_at_typical_weight": 0.1,
+      "se": 0.004,
+      "variance": 0.04,
+      "weight": "NARM",
+      "weight_typical": 4.0
+    },
+    "KAPPA_V": {
+      "level": "OCC",
+      "sd": 0.25,
+      "se": 0.006,
+      "variance": 0.0625
+    },
+    "KAPPA_V__KAPPA_CL": {
+      "correlation": 0.19999999999999998,
+      "covariance": 0.01
+    }
+  },
+  "sigma": {
+    "add": {
+      "estimate": 0.5,
+      "fixed": true,
+      "se": null,
+      "type": "additive",
+      "variance": 0.25
+    },
+    "prop": {
+      "cv_pct": 12.0,
+      "estimate": 0.12,
+      "se": 0.012,
+      "type": "proportional",
+      "variance": 0.0144
+    }
+  },
+  "theta": {
+    "CL": {
+      "estimate": 1.5,
+      "rse_pct": 10.0,
+      "se": 0.15
+    },
+    "KA": {
+      "at_bound": true,
+      "estimate": 0.75,
+      "held": "profiled_bound",
+      "rse_pct": null,
+      "se": null
+    },
+    "TINY": {
+      "estimate": 1e-9,
+      "rse_pct": 24999999999.999996,
+      "se": 0.25
+    },
+    "V": {
+      "estimate": 20.0,
+      "fixed": true,
+      "rse_pct": null,
+      "se": null
+    }
+  }
+}
+===== parameter_table =====
+Parameter                Estimate           SE       %RSE       Type
+--------------------------------------------------------------------
+CL                       1.500000     0.150000       10.0      THETA
+V [FIX]                 20.000000          ---        ---      THETA
+KA                       0.750000          N/A        N/A      THETA
+TINY                     0.000000     0.250000 25000000000.0      THETA
+eta_CL                   0.090000     0.010000       11.1  OMEGA var
+eta_V                    0.160000     0.020000       12.5  OMEGA var
+eta_V × eta_CL           0.030000     0.005000       16.7  OMEGA cov
+prop                     0.120000     0.012000       10.0   SIGMA SD
+add [FIX]                0.500000          ---        ---   SIGMA SD
+eta_CL_MIX2              0.300000     0.060000       20.0 OMEGA var (class 2)
+add_MIX2                 0.700000          N/A        N/A SIGMA SD (class 2)
+KAPPA_CL                 0.040000     0.004000       10.0  KAPPA var
+KAPPA_V                  0.062500     0.006000        9.6  KAPPA var
+KAPPA_V × KAPPA_CL       0.010000          ---        ---  KAPPA cov
+===== format_summary =====
+============================================================
+ferx run summary — test_model
+============================================================
+Method:     FOCEI
+Converged:  YES
+Status:     CONVERGED WITH ISSUES (collapsed_at_guard: add_MIX2)
+Iterations: 10
+Subjects: 2   Observations: 5   Parameters: 6
+
+--- Objective Function ---
+  OFV:  100.0000
+  AIC:  110.0000
+  BIC:  115.0000
+
+--- THETA ---
+  Standard errors from R⁻¹ (covariance_method = r)
+  Parameter            Estimate           SE     %RSE
+  CL                   1.500000     0.150000     10.0
+  V [FIX]             20.000000          ---      ---
+  KA                   0.750000          N/A      N/A
+  TINY                 0.000000     0.250000 25000000000.0
+
+--- OMEGA ---
+  eta_CL               = 0.090000  (CV% = 30.7)  SE = 0.010000
+  eta_V                = 0.160000  (SD = 0.4000)  SE = 0.020000
+  corr(eta_V, eta_CL) = 0.2500
+
+--- KAPPA (IOV) ---
+  KAPPA_CL at OCC      = 0.040000  (CV% = 20.2 at weight 1)  SE = 0.004000
+                         weight = NARM  →  CV% = 10.0 at NARM = 4.0000 (κ ~ N(0, KAPPA_CL/NARM))
+  KAPPA_V at OCC       = 0.062500  (SD = 0.2500)  SE = 0.006000
+  corr(KAPPA_V, KAPPA_CL) = 0.2000
+
+--- SIGMA (combined) ---
+  prop                 = 0.120000  (CV% = 12.0)  SE = 0.012000
+  add [FIX]            = 0.500000  SE = ---
+
+--- Mixture per-class overrides ---
+  eta_CL_MIX2          = 0.300000  (CV% = 59.1)  SE = 0.060000
+  add_MIX2             = 0.700000  SE = N/A
+
+--- Diagnostics ---
+  Covariance: computed (R⁻¹, covariance_method = r)
+  Condition number: 5.0  (covariance_method = r)
+  Eta shrinkage: eta_CL 10.0%, eta_V 15.0%
+  EPS shrinkage: 5.0%
+
+--- Run Info ---
+  Wall time: 1.2s
+  ferx v0.0.0-golden
+  Warnings: 1
+    * watch out
+============================================================
+
+===== format_comparison =====
+| Run | a | b |
+| --- | --- | --- |
+| Model | test_model | test_model |
+| Method | FOCEI | FOCEI |
+| Converged | yes | yes |
+| OFV | 100.0000 | 100.0000 |
+| ΔOFV | +0.0000 | +0.0000 |
+| AIC | 110.0000 | 110.0000 |
+| BIC | 115.0000 | 115.0000 |
+| Runtime (s) | 1.2 | 1.2 |
+| Iterations | 10 | 10 |
+| Subjects | 2 | 2 |
+| Observations | 5 | 5 |
+| Parameters | 6 | 6 |
+
+**THETA**
+
+| Parameter | a | b |
+| --- | --- | --- |
+| CL | 1.5000 (10.0%) | 1.5000 (10.0%) |
+| V | 20.0000 | 20.0000 |
+| KA | 0.7500 | 0.7500 |
+| TINY | 0.0000 (25000000000.0%) | 0.0000 (25000000000.0%) |
+
+**OMEGA** (variances)
+
+| Parameter | a | b |
+| --- | --- | --- |
+| eta_CL | 0.0900 | 0.0900 |
+| eta_V | 0.1600 | 0.1600 |
+
+**SIGMA**
+
+| Parameter | a | b |
+| --- | --- | --- |
+| prop | 0.1200 | 0.1200 |
+| add | 0.5000 | 0.5000 |
+

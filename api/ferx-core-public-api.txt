@@ -1274,6 +1274,7 @@ pub use ferx_core::io::output::format_sigma_row
 pub use ferx_core::io::output::format_summary
 pub use ferx_core::io::output::kappa_distribution
 pub use ferx_core::io::output::kappa_distribution_note
+pub use ferx_core::io::output::natural_coordinate_names
 pub use ferx_core::io::output::offdiag_corrs
 pub use ferx_core::io::output::parameter_table
 pub use ferx_core::io::output::print_results

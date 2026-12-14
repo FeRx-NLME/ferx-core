@@ -268,6 +268,13 @@ is the supported path for code that has to read both formats. In the JSON:
   the YAML's top-level sections, its `estimates:` block and the JSON's
   `estimates` — come from one table, so they cannot list different parameters
   or fields.
+- An `omega` / `omega_iov` off-diagonal (`ETA_V__ETA_CL`) is listed when it is
+  an estimated parameter, the rows `parameter_table` lists: under any layout but
+  a recorded diagonal one, an entry whose estimate or initial value is non-zero
+  or whose SE is positive (a κ entry has neither initial value nor SE, so its
+  estimate decides). A block covariance estimated at 0 is listed when that
+  evidence says so. An `omega` covariance whose two η are both fixed has
+  `fixed: true` and `se: ~`; an `omega_iov` covariance has no SE fields.
 - The JSON values are full `f64` precision, where the YAML rounds to six
   decimals (two for `rse_pct` / `cv_pct`). An estimate below ~1e-4 keeps its
   significant figures only in the JSON.
@@ -499,6 +506,10 @@ which the fit JSON and the `.fitrx` bundle carry as `starts`.
   [Which covariance estimator produced these numbers](#covariance-estimator)
   before comparing one against another tool
 - **rse_pct**: Relative standard error as percentage (SE/estimate * 100)
+- `se` and `rse_pct` are `~` (JSON `null`) when there is none to report: a
+  fixed or held parameter, or an SE the covariance step did not produce or
+  produced non-finite. `rse_pct` is also `~` for an estimate at zero, where it is
+  undefined. The console and the comparison table read the same rule.
 - **typical_value_of** / **typical_value_statistic**: on a θ that is one
   parameter's typical value, that parameter and which summary of it the θ is:
   `median` (`TVCL * exp(ETA)`), `mean` (`TVV + ETA`, a mean-1 positive

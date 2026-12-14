@@ -3,9 +3,9 @@ use crate::types::*;
 
 pub use crate::types::estimates_json::{compact_theta_blocks, THETA_BLOCK_COMPACT_MIN};
 pub use crate::types::estimates_json::{
-    cv_pct, kappa_weight_facts, override_rows, param_corr_fallback, rse_pct, sd_from_var, se_held,
-    yaml_quote, OverrideSe,
+    cv_pct, kappa_weight_facts, param_corr_fallback, rse_pct, sd_from_var, se_held, yaml_quote,
 };
+use crate::types::estimates_json::{override_rows, param_rows, theta_row, ParamRow, SeState};
 
 pub use crate::types::estimates_json::se_cell;
 
@@ -13,14 +13,6 @@ fn fixed_label(name: &str) -> String {
     format!("{} [FIX]", name)
 }
 
-/// Whether θ `i` is held ([`se_held`]).
-fn theta_held_at_bound(result: &FitResult, i: usize) -> bool {
-    se_held(result, ParameterKind::Theta, i).is_some()
-}
-
-/// θ `i`'s label, SE and %RSE cells in the console θ tables (`print_results` and
-/// `format_summary` both): `---` for a FIX θ, `N/A` for a profiled level held on its bound
-/// (#2112) and for a missing SE. One function, so the two tables cannot drift.
 /// `"  (median of CL)"` for a θ that is a parameter's typical value (#2669), else `""`.
 fn theta_role_suffix(result: &FitResult, name: &str) -> String {
     result
@@ -30,22 +22,22 @@ fn theta_role_suffix(result: &FitResult, name: &str) -> String {
         .map_or(String::new(), |v| format!("  ({} of {})", v.statistic.label(), v.parameter))
 }
 
+/// θ `i`'s label, SE and %RSE cells in the console θ tables (`print_results` and
+/// `format_summary` both), from its row (#3241): `---` for a FIX θ, `N/A` for a held θ
+/// (#2112) and for a missing or non-finite SE (#2225), `---` for the %RSE of an estimate
+/// at zero, where it is undefined. One function, so the two tables cannot drift.
 fn theta_row_cells(result: &FitResult, i: usize, name: &str) -> (String, String, String) {
-    if result.theta_fixed.get(i).copied().unwrap_or(false) {
-        return (fixed_label(name), "---".to_string(), "---".to_string());
-    }
-    let se = result.se_theta.as_ref().map(|se| se[i]);
-    let (se_str, rse_str) =
-        theta_se_cells(result.theta[i], se.filter(|_| !theta_held_at_bound(result, i)));
-    (name.to_string(), se_str, rse_str)
-}
-
-/// The `(SE, %RSE)` cells of a THETA table row: both `N/A` when the SE is
-/// missing or not finite (#2225).
-fn theta_se_cells(est: f64, se: Option<f64>) -> (String, String) {
-    match se.filter(|s| s.is_finite()) {
-        Some(s) => (format!("{:.6}", s), format!("{:.1}", rse_pct(est, s))),
-        None => ("N/A".to_string(), "N/A".to_string()),
+    let row = theta_row(result, i);
+    match row.se {
+        SeState::Fixed => (fixed_label(name), "---".to_string(), "---".to_string()),
+        SeState::Free(s) => (
+            name.to_string(),
+            format!("{:.6}", s),
+            row.rse().map_or("---".to_string(), |r| format!("{:.1}", r)),
+        ),
+        SeState::Held(_) | SeState::Absent => {
+            (name.to_string(), "N/A".to_string(), "N/A".to_string())
+        }
     }
 }
 
@@ -787,7 +779,7 @@ fn format_mixture_override_rows(result: &FitResult) -> String {
     let mut out = String::from("\n--- Mixture per-class overrides ---\n");
     for row in &rows {
         let name = row.param.name.as_str();
-        let label = if row.se == OverrideSe::Fixed { fixed_label(name) } else { name.to_string() };
+        let label = if row.se == SeState::Fixed { fixed_label(name) } else { name.to_string() };
         let se = row.se_text();
         let _ = match row.param.kind {
             ParameterKind::Omega => {
@@ -796,14 +788,9 @@ fn format_mixture_override_rows(result: &FitResult) -> String {
                 writeln!(out, "  {:<20} = {:.6}{}  SE = {}", label, row.value, note, se)
             }
             _ => {
-                let (fixed, se) = match row.se {
-                    OverrideSe::Held(_) => (false, None),
-                    OverrideSe::Fixed => (true, None),
-                    OverrideSe::Free(se) => (false, se),
-                };
                 let sigma = SigmaRow {
-                    fixed,
-                    se,
+                    fixed: row.se == SeState::Fixed,
+                    se: row.se.se(),
                     ..sigma_row_at(result, row.param.index, name, row.value)
                 };
                 out.push_str(&format_sigma_row(&sigma, SigmaRowsOptions::default()));
@@ -2081,17 +2068,16 @@ pub fn format_comparison(runs: &[(String, &FitResult)]) -> String {
     };
 
     // Estimate cell for parameter `name` in run `r`, `—` if the run lacks it.
-    // `%RSE` is appended in parens when a standard error is available.
+    // `%RSE` is appended in parens when the θ row has one (#3241): not for a FIX or held
+    // θ, a missing or non-finite SE, or an estimate at zero.
     let theta_cell = |r: &FitResult, name: &str| -> String {
         match r.theta_names.iter().position(|n| n == name) {
             None => "—".to_string(),
             Some(i) => {
-                let est = r.theta[i];
-                match r.se_theta.as_ref().and_then(|se| se.get(i)) {
-                    Some(&se) if est.abs() > 1e-12 => {
-                        format!("{:.4} ({:.1}%)", est, (se / est.abs()) * 100.0)
-                    }
-                    _ => format!("{:.4}", est),
+                let row = theta_row(r, i);
+                match row.rse() {
+                    Some(rse) => format!("{:.4} ({:.1}%)", row.estimate, rse),
+                    None => format!("{:.4}", row.estimate),
                 }
             }
         }
@@ -2916,64 +2902,53 @@ fn trailing_packed_count(result: &FitResult) -> usize {
 /// `log_chol_{eta_i}` on the diagonal (`log(L_ii)`) and `chol_{eta_i}_{eta_j}`
 /// (i > j) off-diagonal (`L_ij`, not log-transformed).
 pub fn packed_param_names(result: &FitResult, n: usize) -> Vec<String> {
-    let n_eta = result.omega.nrows();
-    let n_kappa = result.kappa_names.len();
+    use crate::estimation::parameterization::{packed_coords, pair_or, PackedCoord};
     let (omega_diagonal, kappa_diagonal) = packed_layout(result, n);
-
-    let mut names: Vec<String> = Vec::with_capacity(n);
-
-    names.extend(result.theta_names.iter().cloned());
-
-    if omega_diagonal {
-        for name in &result.eta_names {
-            names.push(format!("log_chol_{name}"));
-        }
-    } else {
-        // Block lower-triangle order — single source: `lower_tri_iter`.
-        for (i, j) in crate::estimation::parameterization::lower_tri_iter(n_eta, false) {
-            if i == j {
-                names.push(format!("log_chol_{}", result.eta_names[i]));
-            } else {
-                names.push(format!("chol_{}_{}", result.eta_names[i], result.eta_names[j]));
-            }
-        }
-    }
-
-    names.extend(result.sigma_names.iter().cloned());
-
-    if n_kappa > 0 {
-        if kappa_diagonal {
-            for name in &result.kappa_names {
-                names.push(format!("log_chol_{name}"));
-            }
-        } else {
-            for (i, j) in crate::estimation::parameterization::lower_tri_iter(n_kappa, false) {
-                if i == j {
-                    names.push(format!("log_chol_{}", result.kappa_names[i]));
-                } else {
-                    names.push(format!("chol_{}_{}", result.kappa_names[i], result.kappa_names[j]));
-                }
-            }
-        }
-    }
-
+    let n_kappa = result.kappa_names.len();
+    // Overrides and ρ only with one descriptor per override value; else the padding.
     let n_override_values = result.mixture_overrides.as_ref().map_or(0, Vec::len);
-    if result.mixture_override_params.len() == n_override_values {
-        for p in &result.mixture_override_params {
-            match p.kind {
-                ParameterKind::Omega => names.push(format!("log_chol_{}", p.name)),
-                _ => names.push(p.name.clone()),
+    let (overrides, rho) = if result.mixture_override_params.len() == n_override_values {
+        (&result.mixture_override_params[..], &result.residual_correlations[..])
+    } else {
+        (&[][..], &[][..])
+    };
+    let coords = packed_coords(
+        result.theta_names.len(),
+        (result.omega.nrows(), omega_diagonal),
+        result.sigma_names.len(),
+        (n_kappa > 0).then_some((n_kappa, kappa_diagonal)),
+        overrides.iter().map(|p| (p.kind, p.index, p.class)),
+        rho,
+    );
+    let name = |v: &[String], k: usize| v.get(k).map_or(String::new(), Clone::clone);
+    // Diagonal `log(L_ii)`, off-diagonal `L_ij`.
+    let chol = |v: &[String], i: usize, j: usize| {
+        if i == j {
+            format!("log_chol_{}", name(v, i))
+        } else {
+            format!("chol_{}_{}", name(v, i), name(v, j))
+        }
+    };
+    let mut override_params = overrides.iter();
+    let mut names: Vec<String> = coords
+        .into_iter()
+        .map(|c| match c {
+            PackedCoord::Theta(i) => name(&result.theta_names, i),
+            PackedCoord::Omega(i, j) => chol(&result.eta_names, i, j),
+            PackedCoord::Sigma(i) => name(&result.sigma_names, i),
+            PackedCoord::Kappa(i, j) => chol(&result.kappa_names, i, j),
+            // One coordinate per descriptor, in order (`overrides` built both).
+            PackedCoord::Override { .. } => {
+                override_params.next().map_or_else(String::new, |p| match p.kind {
+                    ParameterKind::Omega => format!("log_chol_{}", p.name),
+                    _ => p.name.clone(),
+                })
             }
-        }
-        for c in &result.residual_correlations {
-            let ni = result.sigma_names.get(c.sigma_i).filter(|s| !s.is_empty());
-            let nj = result.sigma_names.get(c.sigma_j).filter(|s| !s.is_empty());
-            names.push(match (ni, nj) {
-                (Some(a), Some(b)) => format!("{a}~{b}"),
-                _ => format!("SIGMA({},{})", c.sigma_i + 1, c.sigma_j + 1),
-            });
-        }
-    }
+            PackedCoord::Rho(i, j) => {
+                pair_or(&result.sigma_names, i, j, "~", || format!("SIGMA({},{})", i + 1, j + 1))
+            }
+        })
+        .collect();
 
     // Pad with generic names if the covariance matrix is larger than expected
     // (shouldn't happen in practice, but prevents index-out-of-bounds).
@@ -2982,6 +2957,67 @@ pub fn packed_param_names(result: &FitResult, n: usize) -> Vec<String> {
     }
     names.truncate(n);
     names
+}
+
+/// The **natural-scale** name of every packed coordinate of `result`, in packed order
+/// (#3241): the labels of the rows and columns of the fit's covariance matrix once its
+/// block Ω/κ segments are on the natural `ω_ij` scale — `parameter_correlation` and
+/// `natural_scale_covariance` in ferx-core — where [`packed_param_names`] names the
+/// stored, Cholesky-scale coordinates (`log_chol_ETA_CL`, `chol_ETA_V_ETA_CL`).
+///
+/// Spelled as ferx-r's `cov_matrix` dimnames: a θ, η, σ or κ by its declared name; a
+/// block covariance `ROW ~ COL` (`ETA_V ~ ETA_CL`); a `[mixture]` override
+/// `<base> (class k)`; a `block_sigma` ρ `EPS_A ~ EPS_B`. Fallbacks: `THETA<i>`,
+/// `OMEGA(i,j)`, `SIGMA(i)`, `KAPPA<i>` / `KAPPA(i,j)`.
+///
+/// The Ω and κ layouts are read from `FitResult::omega_is_diagonal` /
+/// `kappa_is_diagonal` and never inferred from a size: `None` when a block of more than
+/// one η or κ has no recorded layout, or when the result records override values
+/// without one descriptor each.
+pub fn natural_coordinate_names(result: &FitResult) -> Option<Vec<String>> {
+    use crate::estimation::parameterization::{named_or, packed_coords, pair_or, PackedCoord};
+    // A one-dimensional segment has one layout, recorded or not.
+    let layout = |n: usize, recorded: Option<bool>| if n <= 1 { Some(true) } else { recorded };
+    let omega = (result.omega.nrows(), layout(result.omega.nrows(), result.omega_is_diagonal)?);
+    let kappa = match result.omega_iov.as_ref() {
+        Some(iov) => Some((iov.nrows(), layout(iov.nrows(), result.kappa_is_diagonal)?)),
+        None => None,
+    };
+    let n_overrides = result.mixture_overrides.as_ref().map_or(0, Vec::len);
+    if result.mixture_override_params.len() != n_overrides {
+        return None;
+    }
+    let coords = packed_coords(
+        result.theta_names.len(),
+        omega,
+        result.sigma_names.len(),
+        kappa,
+        result.mixture_override_params.iter().map(|p| (p.kind, p.index, p.class)),
+        &result.residual_correlations,
+    );
+
+    let eta = |k: usize| named_or(&result.eta_names, k, || format!("OMEGA({},{})", k + 1, k + 1));
+    let sigma = |k: usize| named_or(&result.sigma_names, k, || format!("SIGMA({})", k + 1));
+    let names = coords.into_iter().map(|c| match c {
+        PackedCoord::Theta(i) => named_or(&result.theta_names, i, || format!("THETA{}", i + 1)),
+        PackedCoord::Omega(i, j) if i == j => eta(i),
+        PackedCoord::Omega(i, j) => {
+            pair_or(&result.eta_names, i, j, " ~ ", || format!("OMEGA({},{})", i + 1, j + 1))
+        }
+        PackedCoord::Sigma(i) => sigma(i),
+        PackedCoord::Kappa(i, j) if i == j => {
+            named_or(&result.kappa_names, i, || format!("KAPPA{}", i + 1))
+        }
+        PackedCoord::Kappa(i, j) => {
+            pair_or(&result.kappa_names, i, j, " ~ ", || format!("KAPPA({},{})", i + 1, j + 1))
+        }
+        PackedCoord::Override { kind: ParameterKind::Omega, index, class } => {
+            format!("{} (class {class})", eta(index))
+        }
+        PackedCoord::Override { index, class, .. } => format!("{} (class {class})", sigma(index)),
+        PackedCoord::Rho(i, j) => format!("{} ~ {}", sigma(i), sigma(j)),
+    });
+    Some(names.collect())
 }
 
 /// Write the complete fit result as machine-readable JSON to `path` (#777).
@@ -3300,20 +3336,17 @@ pub fn write_estimates_yaml(result: &FitResult, path: &str) -> Result<(), String
                 // Quoted always, as before, but escaped: a label is data (#3006).
                 let label = yaml_quote(label);
                 // A FIX coefficient reads as a fixed scalar θ does above (#1891):
-                // flagged, with no SE — it was not estimated.
-                let is_fixed = result.theta_fixed.get(i).copied().unwrap_or(false);
-                let se = result.se_theta.as_ref().map(|v| v[i]);
-                match se {
-                    _ if is_fixed => writeln!(
+                // flagged, with no SE — it was not estimated. The θ row's state (#3241).
+                let row = theta_row(result, i);
+                match row.se {
+                    SeState::Fixed => writeln!(
                         f,
                         "      - {{ label: {}, estimate: {:.6}, fixed: true, se: ~, rse_pct: ~ }}",
                         label, result.theta[i]
                     ),
                     // A profiled level held on its bound (#2112): estimated, but held by
                     // the covariance step, so no SE.
-                    _ if theta_held_at_bound(result, i) => {
-                        let reason = se_held(result, ParameterKind::Theta, i)
-                            .unwrap_or(HeldReason::ProfiledBound);
+                    SeState::Held(reason) => {
                         let at_bound = if reason == HeldReason::ProfiledBound {
                             "at_bound: true, "
                         } else {
@@ -3328,15 +3361,15 @@ pub fn write_estimates_yaml(result: &FitResult, path: &str) -> Result<(), String
                             reason.as_str()
                         )
                     }
-                    Some(se) => writeln!(
+                    SeState::Free(se) => writeln!(
                         f,
-                        "      - {{ label: {}, estimate: {:.6}, se: {:.6}, rse_pct: {:.2} }}",
+                        "      - {{ label: {}, estimate: {:.6}, se: {:.6}, rse_pct: {} }}",
                         label,
                         result.theta[i],
                         se,
-                        rse_pct(result.theta[i], se)
+                        row.rse().map_or("~".to_string(), |r| format!("{r:.2}"))
                     ),
-                    None => writeln!(
+                    SeState::Absent => writeln!(
                         f,
                         "      - {{ label: {}, estimate: {:.6}, se: ~, rse_pct: ~ }}",
                         label, result.theta[i]
@@ -3794,77 +3827,27 @@ pub fn write_estimates_yaml(result: &FitResult, path: &str) -> Result<(), String
     Ok(())
 }
 
-/// One row of [`parameter_table`]: `label  estimate  SE  %RSE  type`. A fixed
-/// parameter is labelled `[FIX]` and has no SE; so does a free one whose SE
-/// the covariance step did not produce (`se = None`). Both print `---`. The
-/// %RSE of an estimate at zero (`|est| <= 1e-12`, where [`rse_pct`] is `NaN`)
-/// is undefined and also prints `---`, beside its SE. A free parameter whose SE is not
-/// available because it sits on a bound (`held`, [`se_held`], #2797) prints `N/A` in both.
-fn parameter_table_row(
-    name: &str, est: f64, se: Option<f64>, fixed: bool, held: bool, kind: &str,
-) -> String {
-    let label = if fixed { fixed_label(name) } else { name.to_string() };
-    let (se_str, rse_str) = match se.filter(|_| !fixed) {
-        _ if held && !fixed => ("N/A".to_string(), "N/A".to_string()),
-        Some(s) => {
-            let rse = rse_pct(est, s);
-            let rse_str = if rse.is_finite() { format!("{:.1}", rse) } else { "---".to_string() };
-            (format!("{:.6}", s), rse_str)
+/// One row of [`parameter_table`]: `label  estimate  SE  %RSE  type`, from its
+/// [`ParamRow`] (#3241). A fixed parameter is labelled `[FIX]` and prints `---` for both;
+/// so does a free one whose SE the covariance step did not produce or produced non-finite.
+/// The %RSE of an estimate at zero (`|est| <= 1e-12`, where [`rse_pct`] is `NaN`) is
+/// undefined and also prints `---`, beside its SE. A free parameter whose SE is not
+/// available because it sits on a bound (held, [`se_held`], #2797) prints `N/A` in both.
+fn parameter_table_row(name: &str, row: &ParamRow, kind: &str) -> String {
+    let label = if row.se == SeState::Fixed { fixed_label(name) } else { name.to_string() };
+    let (se_str, rse_str) = match row.se {
+        SeState::Held(_) => ("N/A".to_string(), "N/A".to_string()),
+        SeState::Free(s) => {
+            (format!("{:.6}", s), row.rse().map_or("---".to_string(), |r| format!("{:.1}", r)))
         }
-        None => ("---".to_string(), "---".to_string()),
+        SeState::Fixed | SeState::Absent => ("---".to_string(), "---".to_string()),
     };
-    format!("{:<20} {:>12.6} {:>12} {:>10} {:>10}", label, est, se_str, rse_str, kind)
-}
-
-/// The off-diagonals `(i, j)`, `j < i`, of a random-effect covariance matrix
-/// `m` that are model parameters rather than structural zeros, in row-major
-/// lower-triangle order.
-///
-/// `FitResult` records the layout (`diagonal`) but not which entries a
-/// `block_omega` declared, so this reads the evidence it does carry:
-///
-/// * a diagonal layout (`Some(true)`) has no off-diagonal parameters;
-/// * otherwise an entry is listed when its estimate is non-zero, its initial
-///   value `init` was, or its SE (`se_at`) is positive. A structural zero —
-///   the cross-block entry of a mixed block + diagonal Ω — is exactly 0 in all
-///   three: its Cholesky coordinate is packed and held at exactly 0 (#1018),
-///   and the covariance step leaves a held coordinate's covariance at 0, so
-///   its delta-method SE is exactly 0 (measured on `warfarin_block_omega` with
-///   the block covariance initialised at 0: SEs 541.05 for the declared entry,
-///   0.0 for both cross-block ones). A positive SE is sufficient evidence of
-///   an estimate; a zero SE is not evidence of a structural zero, since a
-///   fixed coordinate is held the same way. The SE is what keeps a free block
-///   entry initialised *and* estimated at 0.
-///
-/// What stays unresolvable is an entry that is 0 in all three for want of
-/// evidence: a block Ω entry initialised and estimated at 0 with no positive
-/// SE — no covariance results, or a fixed block (`block_omega (…) = […] FIX`,
-/// whose held coordinates get SE exactly 0 even when the step ran) — and any
-/// block-κ covariance estimated at exactly 0 (`FitResult` has no initial κ
-/// matrix, and no block-κ covariance SE). Those are omitted. The same rule serves an unrecorded layout (`None`: a `.fitrx`
-/// saved before #1177, a hand-built result).
-fn estimated_offdiag_pairs(
-    m: &nalgebra::DMatrix<f64>, diagonal: Option<bool>, init: Option<&nalgebra::DMatrix<f64>>,
-    se_at: impl Fn(usize, usize) -> Option<f64>,
-) -> Vec<(usize, usize)> {
-    if diagonal == Some(true) {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for i in 0..m.nrows() {
-        for j in 0..i {
-            let initial = init.and_then(|m0| m0.get((i, j))).is_some_and(|&v| v != 0.0);
-            let free = se_at(i, j).is_some_and(|s| s > 0.0);
-            if m[(i, j)] != 0.0 || initial || free {
-                out.push((i, j));
-            }
-        }
-    }
-    out
+    format!("{:<20} {:>12.6} {:>12} {:>10} {:>10}", label, row.estimate, se_str, rse_str, kind)
 }
 
 /// Parameter table as text: one row per θ, Ω variance, estimated Ω covariance,
-/// Σ, κ variance and estimated κ covariance, each with its SE and %RSE.
+/// Σ, `[mixture]` override, κ variance and estimated κ covariance, each with its SE
+/// and %RSE — the rows of `param_rows` (#3241), which the fit YAML/JSON list too.
 ///
 /// Rows are named as in the fit YAML and the console: θ, ETA, sigma and kappa
 /// names, an off-diagonal as `ETA_V × ETA_CL`. An off-diagonal is listed when
@@ -3878,8 +3861,8 @@ fn estimated_offdiag_pairs(
 /// YAML's `estimate` is), `KAPPA var`, `KAPPA cov`. The SEs are the ones
 /// `run_covariance` writes (`se_theta`, `se_omega` through
 /// [`crate::types::omega_se_at`], `se_sigma`, `se_kappa`); an SE that is absent
-/// — no covariance step, or a block-κ covariance, which has none — prints
-/// `---`, as does a fixed parameter's.
+/// — no covariance step, or a block-κ covariance, which has none — or non-finite
+/// prints `---`, as does a fixed parameter's.
 pub fn parameter_table(result: &FitResult) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
@@ -3888,99 +3871,36 @@ pub fn parameter_table(result: &FitResult) -> String {
     ));
     lines.push("-".repeat(68));
 
-    for (i, name) in result.theta_names.iter().enumerate() {
-        lines.push(parameter_table_row(
-            name,
-            result.theta[i],
-            result.se_theta.as_ref().and_then(|se| se.get(i).copied()),
-            result.theta_fixed.get(i).copied().unwrap_or(false),
-            theta_held_at_bound(result, i),
-            "THETA",
-        ));
-    }
-
-    let n_eta = result.omega.nrows();
-    let eta_fixed = |i: usize| result.omega_fixed.get(i).copied().unwrap_or(false);
-    for i in 0..n_eta {
-        lines.push(parameter_table_row(
-            eta_name(result, i),
-            result.omega[(i, i)],
-            crate::types::omega_se_at(&result.se_omega, n_eta, i, i),
-            eta_fixed(i),
-            se_held(result, ParameterKind::Omega, i).is_some(),
-            "OMEGA var",
-        ));
-    }
-    for (i, j) in estimated_offdiag_pairs(
-        &result.omega,
-        result.omega_is_diagonal,
-        Some(&result.omega_init),
-        |i, j| crate::types::omega_se_at(&result.se_omega, n_eta, i, j),
-    ) {
-        lines.push(parameter_table_row(
-            &format!("{} × {}", eta_name(result, i), eta_name(result, j)),
-            result.omega[(i, j)],
-            crate::types::omega_se_at(&result.se_omega, n_eta, i, j),
-            eta_fixed(i) && eta_fixed(j),
-            false,
-            "OMEGA cov",
-        ));
-    }
-
-    for (i, &s) in result.sigma.iter().enumerate() {
-        lines.push(parameter_table_row(
-            result.sigma_names.get(i).map_or("EPS", |n| n.as_str()),
-            s,
-            result.se_sigma.as_ref().and_then(|se| se.get(i).copied()),
-            result.sigma_fixed.get(i).copied().unwrap_or(false),
-            se_held(result, ParameterKind::Sigma, i).is_some(),
-            "SIGMA SD",
-        ));
-    }
-
-    for row in override_rows(result) {
-        let family = match row.param.kind {
-            ParameterKind::Omega => "OMEGA var",
-            _ => "SIGMA SD",
+    for row in param_rows(result) {
+        let (i, j) = (row.i, row.j);
+        let (name, kind) = match (row.kind, j, row.over) {
+            (_, _, Some(p)) => {
+                let family = match p.kind {
+                    ParameterKind::Omega => "OMEGA var",
+                    _ => "SIGMA SD",
+                };
+                (p.name.clone(), format!("{family} (class {})", p.class))
+            }
+            (ParameterKind::Theta, _, _) => (result.theta_names[i].clone(), "THETA".into()),
+            (ParameterKind::Omega, None, _) => {
+                (eta_name(result, i).to_string(), "OMEGA var".into())
+            }
+            (ParameterKind::Omega, Some(j), _) => {
+                (format!("{} × {}", eta_name(result, i), eta_name(result, j)), "OMEGA cov".into())
+            }
+            (ParameterKind::Sigma, _, _) => (
+                result.sigma_names.get(i).map_or("EPS", |n| n.as_str()).to_string(),
+                "SIGMA SD".into(),
+            ),
+            (ParameterKind::Kappa, None, _) => {
+                (kappa_name(result, i).to_string(), "KAPPA var".into())
+            }
+            (ParameterKind::Kappa, Some(j), _) => (
+                format!("{} × {}", kappa_name(result, i), kappa_name(result, j)),
+                "KAPPA cov".into(),
+            ),
         };
-        let (se, held) = match row.se {
-            OverrideSe::Free(se) => (se, false),
-            OverrideSe::Held(_) => (None, true),
-            OverrideSe::Fixed => (None, false),
-        };
-        lines.push(parameter_table_row(
-            &row.param.name,
-            row.value,
-            se,
-            row.se == OverrideSe::Fixed,
-            held,
-            &format!("{family} (class {})", row.param.class),
-        ));
-    }
-
-    if let Some(iov) = result.omega_iov.as_ref() {
-        let kappa_fixed = |i: usize| result.kappa_fixed.get(i).copied().unwrap_or(false);
-        for i in 0..iov.nrows() {
-            lines.push(parameter_table_row(
-                kappa_name(result, i),
-                iov[(i, i)],
-                result.se_kappa.as_ref().and_then(|se| se.get(i).copied()),
-                kappa_fixed(i),
-                se_held(result, ParameterKind::Kappa, i).is_some(),
-                "KAPPA var",
-            ));
-        }
-        // `run_covariance` reports no SE for a block-κ covariance.
-        for (i, j) in estimated_offdiag_pairs(iov, result.kappa_is_diagonal, None, |_, _| None) {
-            lines.push(parameter_table_row(
-                &format!("{} × {}", kappa_name(result, i), kappa_name(result, j)),
-                iov[(i, j)],
-                None,
-                kappa_fixed(i) && kappa_fixed(j),
-                false,
-                "KAPPA cov",
-            ));
-        }
+        lines.push(parameter_table_row(&name, &row, &kind));
     }
 
     lines.join("\n")
