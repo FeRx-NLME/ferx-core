@@ -43,8 +43,11 @@ fn th_transform_with(indiv: &str, pk: &str) -> ThetaTransform {
 #[test]
 fn probability_scale_theta_with_covariate_eta_or_alone_is_logit_probability() {
     for indiv in [
-        // The exact two-term form, already named by `classify_expr`.
+        // The exact two-term form, already named by `classify_expr`, and
+        // written out by hand (`-x` desugars to `0 - x`).
         "  FR = inv_logit(logit(TH) + ETA_V)",
+        "  FR = 1 / (1 + exp(-(logit(TH) + ETA_V)))",
+        "  FR = 1 / (exp(0 - logit(TH) - ETA_V) + 1)",
         // The rows #3625 measured as `Identity`.
         "  FR = inv_logit(logit(TH) + 0.1*WT + ETA_V)",
         "  FR = inv_logit(logit(TH))",
@@ -66,9 +69,11 @@ fn probability_scale_theta_with_covariate_eta_or_alone_is_logit_probability() {
 #[test]
 fn theta_with_any_appearance_off_the_probability_scale_stays_identity() {
     for indiv in [
-        // A second, bare appearance: θ is not only a probability. (Not the
-        // two-term form: `classify_expr` names that one on its own.)
+        // A second, bare appearance: θ is not only a probability, with and
+        // without the two-term form `classify_expr` names on its own.
         "  F1 = inv_logit(logit(TH) + 0.1*WT + ETA_V)\n  FR = F1 * TH",
+        "  F1 = inv_logit(logit(TH) + ETA_V)\n  FR = F1 * TH",
+        "  F1 = 1 / (1 + exp(-(logit(TH) + ETA_V)))\n  FR = F1 * TH",
         // `logit(θ)` scaled, or outside an `inv_logit` argument.
         "  FR = inv_logit(2*logit(TH) + ETA_V)",
         "  FR = exp(logit(TH) + ETA_V)",

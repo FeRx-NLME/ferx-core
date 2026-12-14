@@ -2970,14 +2970,22 @@ pub fn classify_indiv_params(
         }
     }
 
-    for ti in probability_scale_thetas(stmts, n_theta, consumers) {
-        theta_transform[ti] = ThetaTransform::LogitProbability;
+    // The all-appearances rule decides `LogitProbability` both ways: it also revokes
+    // the two-term pattern's answer for a θ that is read off the probability scale
+    // elsewhere (`F1 = inv_logit(logit(TH) + ETA)`, `FR = F1 * TH`).
+    let prob = probability_scale_thetas(stmts, n_theta, consumers);
+    for (tt, p) in theta_transform.iter_mut().zip(prob) {
+        if p {
+            *tt = ThetaTransform::LogitProbability;
+        } else if *tt == ThetaTransform::LogitProbability {
+            *tt = ThetaTransform::Identity;
+        }
     }
     (eta_infos, theta_transform)
 }
 
-/// θs every one of whose appearances in `stmts` is `logit(θ)` as a `+`/`-` term of an
-/// `inv_logit` / `expit` argument: `inv_logit(logit(TH) + 0.1*WT + ETA)`,
+/// Per θ: is every one of its appearances in `stmts` `logit(θ)` as a `+`/`-` term of an
+/// `inv_logit` / `expit` argument (or of `x` in the hand-written `1 / (1 + exp(x))`): `inv_logit(logit(TH) + 0.1*WT + ETA)`,
 /// `inv_logit(logit(TH))`, or through an intermediate (`LP = logit(TH) + 0.1*WT`,
 /// `FR = inv_logit(LP + ETA)`). Such a θ lives on the probability scale whatever else
 /// the argument holds, so it is reported `LogitProbability`, which SIR, the
@@ -2989,7 +2997,7 @@ pub fn classify_indiv_params(
 /// `+`/`-` term of an argument or of another such intermediate.
 fn probability_scale_thetas(
     stmts: &[Statement], n_theta: usize, consumers: &HashSet<String>,
-) -> Vec<usize> {
+) -> Vec<bool> {
     let mut assigned: HashMap<String, usize> = HashMap::new();
     count_assignments(stmts, &mut assigned);
     let mut uses: HashMap<String, usize> = HashMap::new();
@@ -3001,7 +3009,11 @@ fn probability_scale_thetas(
         Expression::UnaryFn(name, arg) if name == "inv_logit" || name == "expit" => {
             args.push(arg.as_ref().clone())
         }
-        _ => {}
+        _ => {
+            if let Some(x) = hand_written_logistic_arg(e) {
+                args.push(x.clone());
+            }
+        }
     });
     // Candidate intermediates, shrunk to a fixed point: drop any with a use that is not
     // a term of an argument or of a surviving intermediate.
@@ -3046,7 +3058,21 @@ fn probability_scale_thetas(
             _ => {}
         }
     }
-    (0..n_theta).filter(|&i| total[i] > 0 && in_logit[i] == total[i]).collect()
+    (0..n_theta).map(|i| total[i] > 0 && in_logit[i] == total[i]).collect()
+}
+
+/// `x` of `1 / (1 + exp(x))` (either `+` order): the logistic of `-x`, which
+/// [`detect_logit_pattern`] reads as `inv_logit` written out.
+fn hand_written_logistic_arg(e: &Expression) -> Option<&Expression> {
+    let Expression::BinOp(num, BinOp::Div, den) = e else { return None };
+    let Expression::BinOp(l, BinOp::Add, r) = den.as_ref() else { return None };
+    if !is_literal_one(num) {
+        return None;
+    }
+    [(l, r), (r, l)].into_iter().find_map(|(one, other)| match other.as_ref() {
+        Expression::UnaryFn(f, x) if f == "exp" && is_literal_one(one) => Some(x.as_ref()),
+        _ => None,
+    })
 }
 
 /// The operands of a `+`/`-` chain, any association and sign (unary minus is `0 - x`).
