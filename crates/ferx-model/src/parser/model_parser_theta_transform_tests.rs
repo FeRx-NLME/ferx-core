@@ -9,6 +9,11 @@ use crate::types::ThetaTransform;
 /// `theta_transform` of `TH` (index 2) for an `[individual_parameters]` body that
 /// assigns `FR`; `FR` scales the volume so the model compiles.
 fn th_transform(indiv: &str) -> ThetaTransform {
+    th_transform_with(indiv, "pk one_cpt_iv(cl=CL, v=V)")
+}
+
+/// [`th_transform`] with the structural model's `pk` line.
+fn th_transform_with(indiv: &str, pk: &str) -> ThetaTransform {
     let text = format!(
         r#"
 [parameters]
@@ -25,7 +30,7 @@ fn th_transform(indiv: &str) -> ThetaTransform {
   V = TVV * FR
 
 [structural_model]
-  pk one_cpt_iv(cl=CL, v=V)
+  {pk}
 
 [error_model]
   DV ~ proportional(PROP_ERR)
@@ -46,8 +51,12 @@ fn probability_scale_theta_with_covariate_eta_or_alone_is_logit_probability() {
         // Other `+`/`-` positions and the `expit` spelling.
         "  FR = inv_logit(0.1*WT + ETA_V + logit(TH))",
         "  FR = expit(logit(TH) - 0.1*WT + ETA_V)",
-        // Through an intermediate, and on two appearances.
+        // Through intermediates: the sum, a chain of sums, and an
+        // `inv_logit` that is itself an intermediate.
+        "  LP = logit(TH) + 0.1*WT\n  FR = inv_logit(LP + ETA_V)",
+        "  LT = logit(TH)\n  LP = LT - 0.1*WT\n  FR = inv_logit(ETA_V + LP)",
         "  TVF = inv_logit(logit(TH) + 0.1*WT)\n  FR = inv_logit(logit(TVF) + ETA_V)",
+        // Two appearances.
         "  F1 = inv_logit(logit(TH) + ETA_V)\n  FR = F1 * inv_logit(logit(TH) + 0.2*WT)",
     ] {
         assert_eq!(th_transform(indiv), ThetaTransform::LogitProbability, "{indiv}");
@@ -65,9 +74,25 @@ fn theta_with_any_appearance_off_the_probability_scale_stays_identity() {
         "  FR = exp(logit(TH) + ETA_V)",
         // θ itself inside a logit argument term, not `logit(θ)`.
         "  FR = inv_logit(logit(TH*0.5) + ETA_V)",
+        // An intermediate with a use off the probability scale.
+        "  LP = logit(TH) + 0.1*WT\n  FR = inv_logit(LP + ETA_V) * exp(LP)",
+        // ... one step further down a chain.
+        "  LT = logit(TH)\n  LP = LT + 0.1*WT\n  FR = inv_logit(LP + ETA_V) * exp(LP)",
+        // Assigned twice (here in an `if`): not one definition.
+        "  LP = logit(TH)\n  if (WT > 70) { LP = 0.2 }\n  FR = inv_logit(LP + 0.1*WT + ETA_V)",
     ] {
         assert_eq!(th_transform(indiv), ThetaTransform::Identity, "{indiv}");
     }
+}
+
+#[test]
+fn intermediate_another_block_reads_is_not_only_an_argument_term() {
+    let indiv = "  LP = logit(TH) + 0.1*WT\n  FR = inv_logit(LP + ETA_V)";
+    assert_eq!(th_transform(indiv), ThetaTransform::LogitProbability);
+    // The structural model reading `LP` (as the depot rate) is a use the
+    // `[individual_parameters]` count cannot see.
+    let ka = "pk one_cpt_oral(cl=CL, v=V, ka=LP)";
+    assert_eq!(th_transform_with(indiv, ka), ThetaTransform::Identity);
 }
 
 #[test]
