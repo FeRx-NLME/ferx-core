@@ -3859,19 +3859,27 @@ fn iov_linearization_uses_the_exact_kappa_jacobian() {
     // …and they are right: measured worst 6.8e-12 against the Richardson difference.
     assert!(worst < 1e-9, "worst κ-column gap {worst:.2e}");
     // Under `gradient = fd` they are the central difference, as the η columns are (#3515):
-    // not the plan's bits, and the same columns to the difference's accuracy.
-    model.gradient_method = crate::types::GradientMethod::Fd;
-    let fd = lin_of(&model);
-    let (mut gap, mut own) = (0.0f64, 0);
-    for j in 0..n_obs {
-        for c in 2..8 {
-            own += usize::from(fd.h_full[(j, c)].to_bits() != exact[j].df_deta[c].to_bits());
-            assert!(fd.h_full[(j, c)].is_finite() && lin.h_full[(j, c)].is_finite());
-            gap = gap.max((fd.h_full[(j, c)] - lin.h_full[(j, c)]).abs());
+    // not the plan's bits, and the same columns to the difference's accuracy. Both routes to
+    // `fd`: the fit-scoped `FitOptions::gradient_method` (armed by `fit`) on the unmodified
+    // model, then the model's own `gradient = fd`.
+    let assert_fd_columns = |route: &str, fd: &crate::stats::likelihood::IovLinearization| {
+        let (mut gap, mut own) = (0.0f64, 0);
+        for j in 0..n_obs {
+            for c in 2..8 {
+                own += usize::from(fd.h_full[(j, c)].to_bits() != exact[j].df_deta[c].to_bits());
+                assert!(fd.h_full[(j, c)].is_finite() && lin.h_full[(j, c)].is_finite());
+                gap = gap.max((fd.h_full[(j, c)] - lin.h_full[(j, c)]).abs());
+            }
         }
+        // Measured: 36 entries off the plan's bits, gap 6.1e-10 (Linux), 6.064e-10 (macOS).
+        assert!(own > 0 && gap < 1e-8, "{route}: {own} entries off the plan's bits, gap {gap:.2e}");
+    };
+    {
+        let _fd = crate::types::arm_forced_fd(true);
+        assert_fd_columns("FitOptions", &lin_of(&model));
     }
-    // Measured: 36 entries off the plan's bits, gap 6.1e-10 (Linux).
-    assert!(own > 0 && gap < 1e-6, "{own} entries off the plan's bits, gap {gap:.2e}");
+    model.gradient_method = crate::types::GradientMethod::Fd;
+    assert_fd_columns("model", &lin_of(&model));
 }
 
 // ---- IOV past the retired 24-axis program cap (#2031) ---------------------------------
