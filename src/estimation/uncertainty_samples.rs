@@ -1654,6 +1654,12 @@ mod tests {
             vec![LogitThetaCoord { index: 2, log_packed: true }]
         );
         assert!(logit_theta_coords(&template, &[], &free).unwrap().is_empty());
+        // #3624: `Log` and `Logit` are reported only: the selection `Identity` makes.
+        let id = [ThetaTransform::Identity, ThetaTransform::Identity, tt[2]];
+        assert_eq!(
+            logit_theta_coords(&template, &tt, &free).unwrap(),
+            logit_theta_coords(&template, &id, &free).unwrap()
+        );
         let mut fixed = free;
         fixed[2] = true;
         assert!(logit_theta_coords(&template, &tt, &fixed).unwrap().is_empty());

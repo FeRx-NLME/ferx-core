@@ -13173,12 +13173,15 @@ fn test_classify_if_else_unanimous_lognormal() {
     // The unanimous pattern still names its θ (#1669 review finding 4).
     assert_eq!(cl_info.linked_theta.as_deref(), Some("TVCL"));
 
-    // ... and its transform: unanimous `exp(THETA + ETA)` packs TVCL on the log
-    // scale, exactly as the same line outside an `if` does.
-    let model = minimal_model_with_indiv(
-        "  if (TVCL > 1) {\n    CL = exp(TVCL + ETA_CL)\n  } else {\n    CL = exp(TVCL + ETA_CL)\n  }\n  V = TVV * exp(ETA_V)",
-    );
-    assert_eq!(model.theta_transform[0], crate::types::ThetaTransform::Log);
+    // ... and its transform: `exp(THETA + ETA)` in every branch reports TVCL on
+    // the log scale, exactly as the same line outside an `if` does.
+    use crate::types::ThetaTransform;
+    let branches = "{\n    CL = exp(TVCL + ETA_CL)\n  } else {\n    CL = exp(TVCL + ETA_CL)\n  }\n  V = TVV * exp(ETA_V)";
+    let model = minimal_model_with_indiv(&format!("  if (WT > 70) {branches}"));
+    assert_eq!(model.theta_transform[0], ThetaTransform::Log);
+    // A θ the condition reads raw is not only on the log scale (#3624).
+    let model = minimal_model_with_indiv(&format!("  if (TVCL > 1) {branches}"));
+    assert_eq!(model.theta_transform[0], ThetaTransform::Identity);
 }
 
 #[test]
@@ -28758,11 +28761,11 @@ fn eta_scale_cells_the_patterns_missed() {
         assert_eq!(eta_entries(&m, eta), want, "{label}");
     }
     // The same model written inline and through an intermediate (#1669 review
-    // finding 2). Inline, the `exp(THETA + ETA)` pattern names TVCL and packs it
-    // on the log scale. Through the intermediate the Pattern-3 answer is
-    // resolved by use to log-normal, and the pattern's θ and Identity transform
-    // describe the intermediate, so both are dropped rather than reported as a
-    // contradiction. Dies under: dropping the reset in `emit_eta_infos`.
+    // finding 2). Inline, the `exp(THETA + ETA)` pattern names TVCL. Through the
+    // intermediate the Pattern-3 answer is resolved by use to log-normal, and the
+    // pattern's θ describes the intermediate, so it is dropped. TVCL is on the log
+    // scale either way (#3624: `ECL` is a term of the `exp` argument). Dies under:
+    // dropping the reset in `emit_eta_infos`.
     use crate::types::ThetaTransform;
     let inline = eta_scale_model("  CL = exp(TVCL + ETA_CL)\n  V = TVV * exp(ETA_V)", "");
     let alias =
@@ -28772,7 +28775,7 @@ fn eta_scale_cells_the_patterns_missed() {
         (i.param_type, i.linked_theta.clone(), m.theta_transform[0])
     };
     assert_eq!(cl(&inline), (LogNormal, Some("TVCL".into()), ThetaTransform::Log), "inline");
-    assert_eq!(cl(&alias), (LogNormal, None, ThetaTransform::Identity), "alias");
+    assert_eq!(cl(&alias), (LogNormal, None, ThetaTransform::Log), "alias");
 
     // The same rule from the other side, and the one cell where an answer went
     // from `Additive` to `Custom`: `V = TVV + ETA_V` that no block reads, only
@@ -35632,9 +35635,10 @@ fn a_product_path_is_followed_through_variables() {
 /// T3: a `LogNormal` pattern answer is resolved by use, like the `Additive`
 /// one (#1669). On a change the pattern's θ is not the parameter's anchor and
 /// is dropped, but its `theta_transform` stays: a `Log` from `exp(TH + ETA)` is
-/// how θ itself is reported, and that must not move.
+/// how θ itself is reported, and the ETA's label does not move it (#3624: the
+/// transform is read from θ's appearances alone).
 /// Dies under: (g) no `LogNormal` re-resolution in `emit_eta_infos`; (h) the
-/// linked θ kept on a change; (h′) `theta_transform` dropped with it.
+/// linked θ kept on a change.
 #[test]
 fn a_log_normal_pattern_is_resolved_by_use() {
     use crate::types::EtaParamType::{Custom, LogNormal};
