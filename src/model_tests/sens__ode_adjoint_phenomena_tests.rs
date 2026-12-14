@@ -988,12 +988,11 @@ fn a_block_if_on_the_clock_matches_fd() {
     })
     .collect();
     // Measured at most 8.2e-9 and 4.1e-8 on Linux and macOS arm64; ~12× headroom.
-    let bad: Vec<String> = gaps
+    let report: Vec<String> = gaps
         .iter()
-        .filter(|&&(_, jac, grad)| !(jac < 1e-7 && grad < 5e-7))
         .map(|(c, jac, grad)| format!("{c}: ∂f/∂η {jac:.2e}, gradient {grad:.2e}"))
         .collect();
-    assert!(bad.is_empty(), "{}", bad.join("; "));
+    assert!(gaps.iter().all(|&(_, jac, grad)| jac < 1e-7 && grad < 5e-7), "{}", report.join("; "));
 }
 
 // ---- CMT=0 doses ---------------------------------------------------------------------
