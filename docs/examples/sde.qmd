@@ -21,7 +21,7 @@ Same as the standard warfarin ODE example — `data/warfarin_sde.csv` uses the s
 ```csv
 ID,TIME,DV,EVID,AMT,CMT,RATE,MDV
 1,0,.,1,100,1,0,1
-1,0.5,5.37,0,.,1,0,0
+1,0.5,5.37,0,.,2,0,0
 ...
 ```
 
