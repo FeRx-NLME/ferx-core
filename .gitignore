@@ -20,6 +20,10 @@ rustc-ice-*.txt
 docs/_site/
 bench_*.csv
 
+# The canakinumab anchor's working copy of tests/data/mbma_canakinumab/mbma_canakinumab.csv
+# (nonmem_anchor/README.md, "Canakinumab MBMA"): the committed file is the one in tests/data/.
+nonmem_anchor/mbma_canakinumab.csv
+
 # Third-party tool listings and logs: extract the numbers instead (#3182)
 *.lst
 

@@ -30,7 +30,10 @@ dataset (see "Derivation" below) and clearly reference the publication (see
 "Source" above).
 
 The file is not relicensed under MIT: apart from that permission, it remains
-under the article's CC BY-NC-ND 4.0 terms. Cite the article whenever you use it.
+under the article's CC BY-NC-ND 4.0 terms. The permission covers ferx-core and
+the ferx R package only; redistributing this file anywhere else (a fork or
+mirror of this repository included) is not covered by it. Cite the article
+whenever you use it.
 
 ## Derivation
 
@@ -40,19 +43,22 @@ transformation of the upstream file:
 
 | ferx column | from upstream |
 |---|---|
-| `ID` | `STUDY` (the study is the unit of between-study variability) |
-| `ARM` | `ARM` (the occasion for the between-arm kappa) |
+| `ID` | `STUDY`, copied unchanged (the study is the unit of between-study variability) |
+| `ARM` | `ARM`, copied unchanged: 0 is the placebo arm (the occasion for the between-arm kappa) |
 | `TIME` | `TIME` (weeks) |
 | `DV` | `transY / sqrt(Narm)` |
 | `NARM` | `Narm` (kappa weight and residual weight) |
-| `ABATA`, `ADALI`, `CANAKI` | `DRUG` as 0/1 indicators (placebo is the reference) |
+| `ABATA`, `ADALI`, `CANAKI` | 1 where `DRUG` is `abata`, `adali`, `canaki`; 0 otherwise (placebo is the reference) |
 | `MDV` | `0` |
 
 `DV` is `transY / sqrt(Narm)`, not `logit(Y / 100)`: `transY` is what the published
 Monolix run fitted, and `Y` is rounded, so recomputing the logit from it moves the
 weighted value by up to 5.5e-3. Every other upstream column (`Y`, `Publication`,
 `TRT`, `DRUGinteger`, the three baseline covariates) is dropped; the published final
-model (run r03) uses none of them.
+model (run r03) uses none of them. Rows keep the upstream order (140 rows, no row
+added or removed), and `DV` is written at full double precision (Python `repr`
+of the float).
 
-The file was produced by `tools/mbma_canakinumab_fetch.py`, removed when the data
-were committed; it is in the repository history.
+The file was produced by `tools/mbma_canakinumab_fetch.py` (its `derive`
+function), removed when the data were committed; see that script at commit
+`17a50d4b0` of <https://github.com/FeRx-NLME/ferx-core>.
