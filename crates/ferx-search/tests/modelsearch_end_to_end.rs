@@ -652,6 +652,7 @@ fn a_fixed_transit_base_compiles_every_transit_move() {
 /// would be pruned as dead and leave the equation reading an undeclared
 /// symbol.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn every_ode_candidate_compiles_and_evaluates() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_config(

@@ -150,7 +150,7 @@ fn an_accept_on_an_absent_column_is_refused_naming_the_column() {
     assert_eq!(absent.len(), 1, "one absent-column warning: {:?}", err.warnings());
     assert!(
         absent[0]
-            .contains("`accept` conditions on study never match, so they exclude every record"),
+            .contains("`accept` conditions on STUDY never match, so they exclude every record"),
         "it names the column and says what an `accept` on it costs: {}",
         absent[0]
     );

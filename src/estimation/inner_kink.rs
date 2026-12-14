@@ -2,10 +2,10 @@
 //!
 //! A prediction clipped at a threshold (`y = if (x − TH < 0) 0 else x − TH`) puts a kink in the
 //! individual objective wherever a record crosses it. Two things go wrong there, and each has
-//! its own remedy here. The kicks are behind `[fit_options] inner_kick`; the escape also runs
-//! by default where the parser found a kink on the prediction path ([`kink_escape_allowed`]: a
-//! smooth ODE objective can stall at a large gradient too, where the escape's moves made a
-//! BOBYQA fit non-smooth):
+//! its own remedy here. The kicks are behind `[fit_options] inner_kick` ([`kicks_allowed`]: by
+//! default on a flagged model, #3219); the escape also runs by default where the parser found a
+//! kink on the prediction path ([`kink_escape_allowed`]: a smooth ODE objective can stall at a
+//! large gradient too, where the escape's moves made a BOBYQA fit non-smooth):
 //!
 //! * **A stall at a kink** ([`stall_escape`]). BFGS arrives on the kink's valley floor, where the
 //!   gradient is large and points *across* the valley, every step along it raises the objective
@@ -20,7 +20,7 @@
 //!   in distance (0.01) and not reachable by any descent from the incumbent. A descent from a
 //!   small kick of each coordinate reaches it.
 
-use crate::types::CompiledModel;
+use crate::types::{CompiledModel, InnerKick};
 
 /// The gradient norm above which a stall is examined. The objective-stall stop's noise floor on
 /// a smooth ODE objective is at most about 6e-3 (measured on a 40-subject fit); a kink's is
@@ -48,6 +48,29 @@ const MAX_KICK_COORDS: usize = 16;
 /// handful (12 found every second mode on the fixture; 6 missed one by 2e-4, 3 missed two),
 /// and one that has not got there by then is not worth finishing.
 pub(super) const KICK_MAX_ITER: usize = 12;
+
+/// Whether `inner_kick` asks for the kicks, the stall escape and the kink-aware steps on every
+/// model, flagged or not: `true` only. The one reading of it the escape and #3282's verified
+/// step make, so `auto` cannot widen them on any site (#3219).
+pub(super) fn everywhere(kick: InnerKick) -> bool {
+    kick == InnerKick::Always
+}
+
+/// Whether an inner solve runs [`kick_restarts`] (#3219): `true` always, `false` never, `auto`
+/// where the stall escape runs by default ([`kink_escape_allowed`] without `inner_kick`: an
+/// analytic inner gradient on a model with a flagged kink), except in a settlement re-score
+/// (`settling`). That check re-scores fixed EBEs at a tighter tolerance; it measures
+/// tolerance sensitivity, not multimodality, and its passes start from the kicked modes. The
+/// one gate both primary solves (`find_ebe_solve`, `find_ebe_iov_seeded`) read.
+pub(super) fn kicks_allowed(
+    model: &CompiledModel, analytic: bool, kick: InnerKick, settling: bool,
+) -> bool {
+    match kick {
+        InnerKick::Always => true,
+        InnerKick::Never => false,
+        InnerKick::Auto => !settling && kink_escape_allowed(model, analytic, false),
+    }
+}
 
 /// Whether an inner solve may run [`stall_escape`] (#3210): on an analytic inner gradient
 /// (`analytic`), where the model has a kink on its prediction path
@@ -109,26 +132,41 @@ pub(super) struct StallEscape {
     pub(super) g: Vec<f64>,
 }
 
+/// What [`stall_escape`] made of a stall.
+pub(super) enum Stall {
+    /// A small gradient at `x`, a Clarke-stationary point, or one with no lower point along the
+    /// hull's descent direction: certified as before.
+    Clean,
+    /// A lower point along the hull's descent direction.
+    Escape(StallEscape),
+    /// The check did not decide: it declined on a small `g_prev` without reading ∇f(x), or
+    /// non-finite gradient samples or objective values stopped it. Certified; the caller reads
+    /// ∇f(x) itself and flags a large one in `W_EBE_NOT_STATIONARY` (#3205).
+    Unchecked,
+}
+
 /// The search stalled at `x` (objective `f0`), stepping from a point whose raw gradient was
-/// `g_prev`. `None` when the gradient at `x` is below [`STALL_GNORM`], when `x` is stationary in
-/// Clarke's sense (it is certified as before) or no lower point was found (likewise); otherwise
-/// a lower point reached along the descent direction of the gradients sampled `±SAMPLE_RADIUS`
-/// along each axis. The caller restarts its metric from it.
+/// `g_prev`. [`Stall::Clean`] when the gradient at `x` is below [`STALL_GNORM`], `x` is
+/// stationary in Clarke's sense, or no lower point was found; [`Stall::Unchecked`] when it
+/// declined on `g_prev` or a non-finite sample or objective stopped the check; otherwise a lower
+/// point reached along the descent direction of the gradients sampled `±SAMPLE_RADIUS` along each
+/// axis, from which the caller restarts its metric.
 ///
 /// `‖g_prev‖ < STALL_GNORM` declines without a gradient evaluation, so a stall on a smooth
-/// objective stays free; the gate itself is the stalled point's own raw ‖∇f(x)‖, the quantity
+/// objective costs no gradient here; the caller's own check reuses the line search's gradient at
+/// `x` where it has one. The gate itself is the stalled point's own raw ‖∇f(x)‖, the quantity
 /// `STALL_GNORM` was calibrated on (#3159 review).
 pub(super) fn stall_escape(
     obj: &dyn Fn(&[f64]) -> f64, grad: &dyn Fn(&[f64]) -> Vec<f64>, x: &[f64], f0: f64,
     g_prev: &[f64],
-) -> Option<StallEscape> {
+) -> Stall {
     let l2 = |v: &[f64]| v.iter().map(|c| c * c).sum::<f64>().sqrt();
     if !(l2(g_prev) >= STALL_GNORM) {
-        return None;
+        return Stall::Unchecked;
     }
     let g0 = grad(x);
     if !(l2(&g0) >= STALL_GNORM) {
-        return None;
+        return Stall::Clean;
     }
     let n = x.len();
     let mut gs = vec![g0];
@@ -140,20 +178,21 @@ pub(super) fn stall_escape(
         }
     }
     if gs.iter().flatten().any(|v| !v.is_finite()) {
-        return None;
+        return Stall::Unchecked;
     }
     let hull = min_norm_hull(&gs);
     let norm = l2(&hull);
     if norm < HULL_STATIONARY {
-        return None;
+        return Stall::Clean;
     }
     let lower = |f: f64| f < f0 - 1e-9 * (1.0 + f0.abs());
     let at = |t: f64| -> Vec<f64> { (0..n).map(|k| x[k] - t * hull[k]).collect() };
-    let (mut best_t, mut best_f) = (0.0, f0);
+    let (mut best_t, mut best_f, mut blocked) = (0.0, f0, false);
     let mut t = SAMPLE_RADIUS / norm;
     for _ in 0..MAX_DOUBLINGS {
         let f = obj(&at(t));
         if !f.is_finite() {
+            blocked = true;
             break;
         }
         if lower(f) && f < best_f {
@@ -163,11 +202,14 @@ pub(super) fn stall_escape(
         }
         t *= 2.0;
     }
-    (best_t > 0.0).then(|| {
-        let p = at(best_t);
-        let g = grad(&p);
-        StallEscape { x: p, f: best_f, g }
-    })
+    if best_t == 0.0 {
+        // No lower point along the descent direction: at the objective's resolution, a minimum,
+        // unless a non-finite value stopped the walk.
+        return if blocked { Stall::Unchecked } else { Stall::Clean };
+    }
+    let p = at(best_t);
+    let g = grad(&p);
+    Stall::Escape(StallEscape { x: p, f: best_f, g })
 }
 
 /// Restarts from a kick of each informative coordinate of the incumbent `x` (objective `nll`)

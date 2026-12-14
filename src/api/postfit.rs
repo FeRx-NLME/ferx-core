@@ -12,7 +12,13 @@ use crate::stats::likelihood::{
     foce_subject_nll_iov_linearized, iov_linearization, population_variance_preds_iov,
 };
 use crate::stats::residual_error::compute_iwres_with_correlations;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 use nalgebra::{DMatrix, DVector};
+
+pub(crate) use crate::types::is_last_estimating_stage;
+
+pub(crate) use crate::estimation::parameterization::step_held;
 
 /// Rebuild `warnings_structured` from the current `warnings` vec.
 ///
@@ -342,7 +348,7 @@ pub(crate) fn factor_signs(
     // Each slot's parameters, as indices into `indiv_param_names`.
     let slot_params: Vec<Vec<usize>> = (0..n_slots)
         .map(|k| {
-            let names = model.indiv_param_partials.slot_parameters.get(k);
+            let names = model.indiv_param_partials.slot_parameters().get(k);
             (0..model.indiv_param_names.len())
                 .filter(|&i| names.is_some_and(|n| n.contains(&model.indiv_param_names[i])))
                 .collect()
@@ -356,7 +362,7 @@ pub(crate) fn factor_signs(
         .map(|k| {
             model
                 .indiv_param_partials
-                .slot_parameters
+                .slot_parameters()
                 .get(k)
                 .is_some_and(|names| names.iter().any(|n| !model.indiv_param_names.contains(n)))
         })
@@ -607,28 +613,6 @@ pub(crate) fn compute_param_corr(
     Some(corr)
 }
 
-/// Whether `stage_idx` is the last *estimating* stage of `chain` — the single
-/// stage that owns the covariance / SIR step. Running it on every stage is
-/// wasteful and not expected (#615); only the final estimate needs SEs.
-///
-/// An evaluation-only IMP (`imp_eval_only`, NONMEM `IMP EONLY=1`) is a likelihood
-/// evaluation, not an estimator, so trailing eval-only IMP stages cede the
-/// covariance step to the preceding estimator. A default (estimating) IMP is a
-/// real estimator that owns the step itself, so it must not be skipped. Split out
-/// of `fit()` so the per-stage gating is unit-testable.
-pub(crate) fn is_last_estimating_stage(
-    chain: &[EstimationMethod], stage_idx: usize, eval_only: &[EstimationMethod],
-) -> bool {
-    let is_last = stage_idx + 1 == chain.len();
-    // Every remaining stage is a pure evaluator, so *this* one is the last that estimates.
-    // `eval_only` is the set of methods running in evaluation-only mode for this fit —
-    // `imp` under `imp_eval_only`, `laplace` under `agq_eval_only`. An empty slice means
-    // nothing is an evaluator, so only the literal last stage qualifies.
-    let trailing_all_eval_only = !chain[stage_idx + 1..].is_empty()
-        && chain[stage_idx + 1..].iter().all(|m| eval_only.contains(m));
-    is_last || trailing_all_eval_only
-}
-
 /// Whether a Gauss-Newton stage's warning survives into `FitResult.warnings`.
 ///
 /// The #1006 post-fit warning says a fixed-effects-only GN result "may be badly
@@ -837,6 +821,7 @@ pub(crate) fn apply_sir_result(
     out.sir_ess = sir.map(|s| s.effective_sample_size);
     out.sir_resamples_packed = sir.and_then(|s| s.resamples_packed.clone());
     out.sir_resamples_columns = sir.and_then(|s| s.resamples_columns.clone());
+    out.sir_diagnostics = sir.and_then(|s| s.diagnostics.clone());
     out.sir_seed = sir.map(|s| s.settings.seed);
     out.sir_settings = sir.map(|s| s.settings.clone());
 }
@@ -966,7 +951,7 @@ pub(crate) fn compute_subject_results(
                     omega_iov,
                 )
             });
-            let (ipred, compartment_states) = if let Some(lin) = &iov_lin {
+            let (mut ipred, compartment_states) = if let Some(lin) = &iov_lin {
                 (lin.ipreds.clone(), vec![])
             } else if !kappas.is_empty() {
                 // κ shape mismatch (never produced by the EBE pipeline): the OFV below
@@ -1004,6 +989,24 @@ pub(crate) fn compute_subject_results(
             // and CWRES diagnostics so they match the magnitude-aware OFV.
             let ruv_mult = model.ruv_obs_mult(subject, &params.theta);
 
+            // An SDE model's IPRED is its filter's one-step-ahead prediction, the one its
+            // objective scores (#1285); the state readouts stay the ODE's.
+            let sde_p_obs = if model.is_sde() {
+                let (f, p) = crate::stats::likelihood::ekf_rows(
+                    model,
+                    subject,
+                    &params.theta,
+                    eta.as_slice(),
+                    &params.sigma.values,
+                    &params.residual_correlations,
+                    ruv_mult.as_deref(),
+                );
+                ipred = f;
+                p
+            } else {
+                Vec::new()
+            };
+
             // IWRES (NaN on rows censored *for this fit* — see compute_cwres for
             // CWRES handling).
             let mut iwres = compute_iwres_with_correlations(
@@ -1025,6 +1028,14 @@ pub(crate) fn compute_subject_results(
                     if subject.fremtype.get(j).copied().unwrap_or(0) == 0 {
                         *w /= ruv_sd;
                     }
+                }
+            }
+            // An SDE row's innovation is scored against `R + P` (#1285), so its IWRES is too:
+            // `(y − f)/√R` rescaled by `√(R/(R + P))`.
+            for (j, &p) in sde_p_obs.iter().enumerate() {
+                let r = ((subject.observations[j] - ipred[j]) / iwres[j]).powi(2);
+                if r.is_finite() && r > 0.0 {
+                    iwres[j] *= (r / (r + p)).sqrt();
                 }
             }
             // Only a row the *fit* scored as censored is blanked: under the
@@ -1170,6 +1181,9 @@ pub(crate) fn compute_subject_results(
                 mixest: None,
                 extra_columns: vec![],
                 per_obs_tad: vec![],
+                per_discrete_tad: vec![],
+                #[cfg(feature = "survival")]
+                per_tte_tad: vec![],
                 compartment_states,
                 // Discrete-endpoint (binary) per-record diagnostics at this subject's
                 // EBE η (§8.8.5). Empty for every model without a binary endpoint, so
@@ -2439,7 +2453,7 @@ pub(crate) fn nonfinite_objective_warning(
     let details = serde_json::json!({
         "ofv": json_value(ofv),
         "reason": crate::estimation::outer_optimizer::nonfinite_objective_reason(ofv),
-        "divergence_cutoff": crate::estimation::outer_optimizer::DIVERGENCE_OFV,
+        "divergence_cutoff": crate::estimation::outer_policy::DIVERGENCE_OFV,
         "method": method.label(),
     });
     let entry = warning_entry_with_severity(
@@ -2934,7 +2948,7 @@ pub(crate) fn name_nonfinite_subjects(
     model: &CompiledModel, params: &ModelParameters, mixest: Option<&[usize]>,
     source: &ContributionSource, terms: &TermScorer<'_>,
 ) -> String {
-    use crate::estimation::outer_optimizer::ofv_is_valid;
+    use crate::estimation::outer_policy::ofv_is_valid;
     // A term's `nll` is raw; the contribution it sits in is `2·nll`-scaled.
     let term_failed = |t: &ContributionTerm| !ofv_is_valid(2.0 * t.nll);
     let prior_failed = !ofv_is_valid(source.prior);
@@ -3270,14 +3284,6 @@ pub(crate) fn name_nonfinite_subjects(
 /// rail is a runaway too.
 /// The opening of the guard warning's text, by which a refresh finds the copy it replaces.
 const RUNAWAY_GUARD_PREFIX: &str = "Internal optimizer parameter guard reached by estimate(s):";
-
-/// Whether the covariance step held packed coordinate `p` (#2797): it produced a matrix
-/// and `p`'s row is the zero row [`crate::estimation::covariance::condition_on_held`]
-/// embeds. Read only for a coordinate [`held_guard_coordinates`] lists: a free coordinate
-/// the step did not hold has the positive diagonal of a positive-definite inverse.
-pub(crate) fn step_held(cov: Option<&DMatrix<f64>>, p: usize) -> bool {
-    cov.is_some_and(|m| p < m.nrows() && m[(p, p)] == 0.0)
-}
 
 /// The guard warning, given the covariance matrix the step produced (`None`: no
 /// matrix). A collapse is a [`HeldReason::CollapsedAtGuard`] coordinate, whose SE is not
@@ -3960,9 +3966,10 @@ pub(crate) fn integrates_odes(model: &CompiledModel) -> bool {
 /// `FitOptions::default()`'s. Naming the defaults would tell a user running
 /// `ode_method = rodas5p` from their model file that `ode_method = auto` had misbehaved.
 ///
-/// Only two fields are read back out — `ode_method` and `ode_stiff_abort_after` — and that is
-/// asserted, not assumed: `the_solver_warning_reads_only_the_two_options_this_view_carries`
-/// scans the function's source, so a third `options.` read fails the test rather than silently
+/// Only three fields are read back out — `ode_method`, `ode_stiff_abort_after` and `ode_reltol`
+/// (which stiff method `auto` escalates to, #3206) — and that is asserted, not assumed:
+/// `the_solver_warning_reads_only_the_options_this_view_carries` scans the function's source,
+/// so a fourth `options.` read fails the test rather than silently
 /// reporting a default through this view.
 ///
 /// A closed-form model with an [`AbsorptionOdeEquivalent`](crate::types::AbsorptionOdeEquivalent)
@@ -3977,7 +3984,25 @@ pub(crate) fn solver_reporting_options(model: &CompiledModel) -> FitOptions {
     FitOptions {
         ode_method: solver.method,
         ode_stiff_abort_after: solver.stiff_abort_after,
+        ode_reltol: solver.reltol,
         ..Default::default()
+    }
+}
+
+/// The `FitOptions` view [`ode_solver_diagnostics_warning`] reads in `fit()`: each of the
+/// fields it reads is the caller's value where the caller set one, and otherwise the model
+/// file's pin ([`solver_reporting_options`]), the same rule the integrator applies through
+/// `FitOptions::ode_solver_override` (#1212). Reading the caller's options straight through
+/// would name `ode_method = auto` for a model that pins `rk45` and is fitted with default
+/// options (#3273).
+pub(crate) fn fit_reporting_options(model: &CompiledModel, options: &FitOptions) -> FitOptions {
+    let set = options.ode_solver_override();
+    let pinned = solver_reporting_options(model);
+    FitOptions {
+        ode_method: set.method.unwrap_or(pinned.ode_method),
+        ode_stiff_abort_after: set.stiff_abort_after.unwrap_or(pinned.ode_stiff_abort_after),
+        ode_reltol: set.reltol.unwrap_or(pinned.ode_reltol),
+        ..options.clone()
     }
 }
 
@@ -4393,12 +4418,19 @@ pub(crate) fn ode_solver_diagnostics_warning(
              {explicit}, no escalation was rejected, and no step clamped at the minimum step \
              size.{switched_info_clause} {provenance} Informational. The escalated \
              segments are the ones the stiffness probe judged stiff, a verdict that can be wrong \
-             on a model that is not stiff. To skip the probe, name a stiff method (ode_method = \
-             rodas5p or rodas4), which then runs every segment. Pin {explicit} only if those \
-             segments are not stiff: on a stiff system it can exhaust its step budget, \
-             freeze-pad them and return {wrong}, which W_ODE_SOLVER_DIAGNOSTICS reports. \
+             on a model that is not stiff. To skip the probe, name the stiff method \
+             (ode_method = {stiff}, the one auto escalated to), which then runs every segment. \
+             Pin {explicit} only if those segments are not stiff: on a stiff system it can \
+             exhaust its step budget, freeze-pad them and return {wrong}, which \
+             W_ODE_SOLVER_DIAGNOSTICS reports. \
              Compare the results against a stiff method before keeping it.",
             explicit = crate::ode::OdeMethod::EXPLICIT_FALLBACK.as_str(),
+            // #3206: the method `auto` escalates to, not a fixed pair.
+            stiff = crate::ode::stiffness::stiff_method_for(&crate::ode::OdeSolverOptions {
+                reltol: options.ode_reltol,
+                ..Default::default()
+            })
+            .as_str(),
             wrong = phase.wrong_result(),
             at = phase.at_label(),
             provenance = phase.provenance(),

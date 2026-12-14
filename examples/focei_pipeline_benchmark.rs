@@ -32,6 +32,8 @@ fn population(n: usize) -> Population {
                     .collect();
                 Subject {
                     obs_rgroup: Vec::new(),
+                    obs_rows: Vec::new(),
+                    record_rows: Vec::new(),
                     id: (i + 1).to_string(),
                     doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
                     obs_times,
@@ -47,6 +49,7 @@ fn population(n: usize) -> Population {
                     reset_period_times: vec![],
                     pk_only_covariates: vec![],
                     reset_times: vec![],
+                    restart_times: Vec::new(),
                     reset_covariates: vec![],
                     cmt_toggles: Vec::new(),
                     occasions: vec![],
@@ -57,6 +60,7 @@ fn population(n: usize) -> Population {
                     fremtype: vec![],
                     obs_records: vec![],
                     endpoint_covariates: Vec::new(),
+                    endpoint_occasions: Vec::new(),
                     filled_cells: Vec::new(),
                     simulated_mixnum: None,
                 }

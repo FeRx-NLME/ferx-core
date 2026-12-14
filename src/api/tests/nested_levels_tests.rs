@@ -4,6 +4,8 @@
 //! The numerical oracles live in `tests/`: the NONMEM anchor and nesting-by-key (O1,
 //! O3, `nested_levels_nonmem_anchor.rs`) and the one-level degenerate oracle (O2,
 //! `nested_levels_degenerate_oracle.rs`).
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use crate::api::validation::{check_model_data, check_model_options, validate_model_file};
 use crate::parser::model_parser::{parse_full_model, parse_model_string};
@@ -672,6 +674,7 @@ fn fit_refuses_a_nested_model_under_saem_with_its_code() {
 /// warning: the engine a fixture runs on is read off the fit, not assumed from the model
 /// class. A subject that dropped to FD would name itself in `iov_fd_fallback_warning`.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn every_nested_parity_fixture_fits_on_the_analytic_walks() {
     use crate::build_info::GradientMethodKind;
     use crate::stats::nested_levels::test_helpers as fx;
@@ -742,7 +745,7 @@ fn a_nested_model_reports_the_analytic_walks_on_every_class() {
     for (label, m) in [("algebraic", model()), ("transit", transit)] {
         assert!(m.has_nested_levels(), "{label}");
         assert!(crate::sens::ode_provider::adjoint::recorder_in_scope(&m), "{label}");
-        assert!(crate::estimation::inner_optimizer::inner_reports_analytic_model(&m), "{label}");
+        assert!(crate::estimation::inner_settings::inner_reports_analytic_model(&m), "{label}");
         assert!(crate::sens::provider::analytic_outer_gradient_in_scope(&m), "{label}");
     }
 }

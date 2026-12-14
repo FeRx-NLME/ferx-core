@@ -185,8 +185,8 @@ pub(super) fn tv_refusal(model: &CompiledModel, pop: &Population, block: &str) -
 #[cfg(feature = "survival")]
 #[test]
 fn binary_tv_covariate_refusal_names_the_lowest_cmt_on_every_compile() {
+    use crate::model_tests::survival::endpoint_order_test_helpers::COMPILES;
     use crate::parser::model_parser::parse_model_string;
-    use crate::survival::endpoint_order_test_helpers::COMPILES;
     let block = |name: &str, cmt: usize| {
         format!("[binary_model {name}]\n  cmt   = {cmt}\n  logit = TH0 + THX * X\n")
     };
@@ -702,8 +702,12 @@ pub(super) fn synthetic_fit(template: &ModelParameters) -> FitResult {
         sir_ess: None,
         sir_resamples_packed: None,
         sir_resamples_columns: None,
+        sir_diagnostics: None,
         importance_sampling: None,
         saem_objective: None,
+        ofv_is_importance_sampling: false,
+        typical_values: Vec::new(),
+        eta_effect_quantile_ci: Vec::new(),
         impmap_trace: None,
         bayes: None,
         vi: None,
@@ -753,6 +757,7 @@ pub(super) fn synthetic_fit(template: &ModelParameters) -> FitResult {
         environment: crate::environment::EnvironmentInfo::default(),
         eta_param_info: vec![],
         kappa_param_types: Vec::new(),
+        kappa_distributions: Vec::new(),
         data_bindings: Default::default(),
         theta_transform: vec![],
         theta_lower: Vec::new(),

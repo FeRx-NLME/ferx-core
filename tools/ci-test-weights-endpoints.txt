@@ -5,56 +5,80 @@
 # balances the shards — a stale or missing entry never drops a test.
 #
 # How this file was made (refresh the same way; one run swings up to ~2x):
-#   1. for each of 5 green main CI runs (41583634111, 41589079095, 41608503308, 41623118205, 41656676789),
-#      concatenate the logs of every `endpoints` shard into one file and run
+#   1. for each of 2 green main CI runs (48427416184, 48493924494), concatenate the
+#      logs of every `endpoints` shard into one file and run
 #      `tools/ci-test-shard.py weights endpoints <that file> --output <run>.txt`;
-#   2. merge the 5 outputs by per-entry median, an entry absent from a run
-#      counting as 0, keeping binaries >= 3 s and `lib:` lines >= 1 s.
-893 <unit>
-80 agq
-44 tte_smoke
-24 binary_logit_levels
-13 reset_clock_nonmem_anchor
-4 markov_smoke
+#   2. average the 2 outputs per entry (an entry absent from a run counting as 0),
+#      keeping binaries >= 3 s and `lib:` lines >= 1 s;
+#   3. subtract the seconds of the tests #3600 moved to the slow tier (the per-test
+#      seconds are the log's completion-time estimate, `unit_test_seconds`).
+1111 <unit>
+46 agq
+26 markov_nonmem
+20 binary_logit_levels
+18 tte_smoke
+14 ctmm_repelled_plan_routing
+14 vpc_rtte_self_consistency
+12 reset_clock_nonmem_anchor
+10 tte_inner_fd_warning
+10 vpc_kmmc_self_consistency
+8 vpc_cif_self_consistency
+6 markov_smoke
+6 tte_residuals_nonmem_anchor
+5 pktte_ebe_nonmem_anchor
 4 nn_regularization
-4 tte_inner_fd_warning
-3 markov_nonmem
-3 pktte_ebe_nonmem_anchor
-3 tte_residuals_nonmem_anchor
-789 lib:estimation::profile
-318 lib:sens::ode_provider::adjoint
-250 lib:estimation::fit_inputs
-184 lib:estimation::outer_optimizer
-108 lib:estimation::impmap
-99 lib:estimation::gauss_newton
-94 lib:estimation::mixture
-89 lib:api::iov_integration
-84 lib:estimation::trust_region
-77 lib:estimation::run_sir
-72 lib:estimation::covariance
-70 lib:estimation::inner_optimizer
-50 lib:api
-50 lib:estimation::bayes
-47 lib:ode::predictions
-36 lib:levels
-25 lib:estimation::run_covariance::from_fit_bindings
-24 lib:estimation::vi::elbo
-18 lib:api::fit
-17 lib:estimation::run_covariance
-17 lib:parser::model_parser::rhs_regcode
-13 lib:estimation::sir
-7 lib:estimation::saem
-6 lib:api::sde_integration
+721 lib:model_tests::sens::ode_provider::adjoint
+378 lib:estimation::outer_optimizer
+358 lib:estimation::profile
+336 lib:api
+154 lib:model_tests::parser::model_parser::rhs_regcode::kernel_jit
+154 lib:api::fit
+150 lib:api::iov_integration
+148 lib:estimation::impmap
+107 lib:estimation::vi::elbo
+100 lib:model_tests::ode::predictions
+92 lib:estimation::fit_inputs
+88 lib:estimation::inner_optimizer
+76 lib:estimation::bayes
+66 lib:api::sde_integration
+64 lib:estimation::trust_region
+57 lib:estimation::mixture
+50 lib:estimation::covariance
+46 lib:estimation::saem
+40 lib:model_tests::levels
+34 lib:estimation::run_sir
+24 lib:api::sde_integration::sde_steady_state_scores_like_the_explicit_train
+24 lib:estimation::ode_tolerance_check
+19 lib:estimation::gauss_newton
+19 lib:estimation::run_covariance::from_fit_bindings
+16 lib:api::scoring_horizon
+14 lib:estimation::run_covariance
+13 lib:estimation::vi::run
+12 lib:estimation::sir
+10 lib:pk::absorption
+10 lib:estimation::saem_imh
+8 lib:markov::endpoint
+8 lib:parser::model_parser::rhs_regcode::kernel_jit
+8 lib:sens
 6 lib:estimation::run_covariance::packed_estimate_guard_per_engine
-5 lib:estimation::vi::run
-4 lib:nn::mlp
-3 lib:api::tests_sir_fallback
-3 lib:io::fitrx
-2 lib:api::sde_integration::sde_steady_state_scores_like_the_explicit_train
-2 lib:parser::model_parser
+5 lib:parser::model_parser::rhs_regcode::kernel_jit::matrix
+4 lib:estimation::saem_objective
+4 lib:model_tests::covariate_stats
+4 lib:parser::model_parser::rhs_regcode::kernel_jit::lanes
+4 lib:ode::ekf
+4 lib:parser::model_parser::rhs_regcode
+3 lib:estimation::importance_sampling
+2 lib:model_tests::nn::mlp
+2 lib:stats::npde
+2 lib:estimation::fixed_eta_gradient
+2 lib:io::fitrx
 2 lib:pk::analytical_absorption
-1 lib:pool
+2 lib:pk::three_compartment
+2 lib:model_tests::categorical::count
+2 lib:model_tests::parser::model_parser
+2 lib:model_tests::survival
+2 lib:pool
 1 lib:api::validation
+1 lib:estimation::bayes_mu_design
 1 lib:estimation::run_sir::from_fit_bindings
-1 lib:markov::endpoint
-1 lib:stats::npde
+1 lib:stats::npde_tte

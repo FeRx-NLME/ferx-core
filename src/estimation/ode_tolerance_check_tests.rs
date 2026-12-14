@@ -1,6 +1,8 @@
 use super::*;
 use crate::estimation::outer_optimizer::pop_nll_opts;
 use crate::types::{WarningCode, WarningSeverity};
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 fn shift(fit_ofv: f64, tight_ofv: f64) -> OdeToleranceShift {
     OdeToleranceShift {
@@ -715,6 +717,7 @@ fn both_sides_resolve_the_ebes_alike_so_ebe_movement_is_not_a_shift() {
 /// value, so the pair sits ~6× above and far below the threshold. With the old `Linear` early return the loose half is silent.
 #[cfg(feature = "markov")]
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_linear_routed_model_with_an_integrated_likelihood_is_checked() {
     let prep =
         crate::api::prepare_run("examples/ctmm_pd_2state.ferx", Some("data/ctmm_pd_2state.csv"))
@@ -777,4 +780,44 @@ fn a_cancelled_fit_skips_the_check_without_solving() {
     assert_eq!(st.accepted_steps, 0, "a cancelled pass integrated");
     assert!(ofv_tolerance_shift(model, &prep.population, &prep.init_params, &etas, &kappas, &opts)
         .is_none());
+}
+
+/// #3219 T2: the OFV settlement check's re-score runs no kick under the default (`auto`), on
+/// a model where the fit's own solves kick (the clipped fixture, flagged, analytic route), on
+/// both kick sites: with IOV every subject solves in `find_ebe_iov_seeded`, without it in
+/// `find_ebe_solve`. `inner_kick = true` kicks there (the discriminator: the recording sees
+/// the re-score's solves). One thread, so every solve is recorded. Mutation: `settling: true`
+/// removed from `rescore_counted` (the A2 gate reverted to A) → `auto` kicks every subject.
+#[test]
+fn the_settlement_rescore_runs_no_kick_by_default_on_a_kinked_model() {
+    use crate::estimation::inner_optimizer::record_inner_solves;
+    use crate::estimation::inner_optimizer::test_helpers::{clipped_fixture, on_one_thread};
+    for iov in [true, false] {
+        let (model, pop, opts) = clipped_fixture(iov);
+        let n = pop.subjects.len();
+        let etas: Vec<DVector<f64>> = (0..n).map(|_| DVector::zeros(model.n_eta)).collect();
+        let kappas: Vec<Vec<DVector<f64>>> = if iov {
+            pop.subjects
+                .iter()
+                .map(|s| {
+                    let k = crate::stats::stacked_layout::group_count(s);
+                    vec![DVector::zeros(model.n_kappa); k]
+                })
+                .collect()
+        } else {
+            vec![Vec::new(); n]
+        };
+        let kicked = |kick: crate::types::InnerKick| {
+            let opts = FitOptions { inner_kick: kick, ..opts.clone() };
+            let rec = on_one_thread(|| {
+                record_inner_solves(|| {
+                    rescore_counted(&model, &pop, &model.default_params, &etas, &kappas, &opts)
+                })
+                .1
+            });
+            rec.kicked.len()
+        };
+        assert_eq!(kicked(crate::types::InnerKick::Auto), 0, "iov {iov}: the re-score kicked");
+        assert!(kicked(crate::types::InnerKick::Always) >= n, "iov {iov}: premise, `true` kicks");
+    }
 }

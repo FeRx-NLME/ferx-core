@@ -35,9 +35,9 @@
 //! | 20 / 21 | dose 8 arriving exactly at an EVID=3 / EVID=4 at 10 | **0** / only the EVID=4 dose |
 //! | 22 / 23 | lag 13 ≥ II 12, `SS=1` at 10, EVID=3 15 / no reset | **0** / live (re-equilibrates at its arrival) |
 //!
-//! The co-timed rows (7–10, 15) reach the engines through the reader's reset shift
-//! (`RESET_SEGMENT_GAP`): a dose row *before* a co-timed reset row ends up recorded before
-//! the shifted reset, so the record rule sees the row order.
+//! The co-timed rows (7–10, 15) reach the engines through the reader's tie gap
+//! (`RESET_TIE_GAP`, 1e-10 h, #3470): a dose row *before* a co-timed reset row ends up
+//! recorded before the reset, so the record rule sees the row order.
 //!
 //! The analytic engines skip ID 16 (its single `lagtime` slot would lag the central dose).
 //! Evaluation only — not gated.
@@ -218,7 +218,7 @@ fn via_predict(model: &CompiledModel) -> Vec<(String, f64, f64)> {
         .collect()
 }
 
-/// Engine-side values carry the reader's shifted clock (`RESET_SEGMENT_GAP`), so they are
+/// Engine-side values carry the reader's shifted clock (`RESET_TIE_GAP`, #3470), so they are
 /// paired with the raw times `predict` reports, row for row.
 fn raw_times() -> Vec<f64> {
     via_predict(&ode()).into_iter().map(|r| r.1).collect()

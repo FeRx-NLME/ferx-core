@@ -222,7 +222,7 @@ A row filter on `CMT` is no substitute: without `cmt = N`, a grid point's `CMT` 
 
 A `[derived]` name must **not** clash with:
 
-- Built-in sdtab columns: `ID`, `TIME`, `DV`, `PRED`, `IPRED`, `CWRES`, `IWRES`, `EBE_OFV`, `N_OBS`, `TAFD`, `TAD`, `CENS`, `OCC`, `CMT`, and the mixture columns `MIXNUM`, `MIXEST` (#2784)
+- Built-in sdtab columns: `ID`, `TIME`, `DV`, `PRED`, `IPRED`, `CWRES`, `IWRES`, `EBE_OFV`, `N_OBS`, `TAFD`, `TAD`, `CENS`, `OCC`, `CMT`, `ROW` (#3591), and the mixture columns `MIXNUM`, `MIXEST` (#2784)
 - Any theta, eta, or individual-parameter name in the model
 - The `__cmt_` prefix, in any case (`__cmt_1`, `__CMT_x`): it is reserved for compartment reads, since `compartments[i]` is read as `__cmt_<i>`, so a column of that name could never be read back (#3465)
 
@@ -356,12 +356,8 @@ and the compartment state is inaccessible by name — use `compartments[i]` inst
 - Named access is not available for integrals in **analytical models**. Use
   `compartments[i]` in `integral(...)` for analytical models.
 - **SDE models** (`[diffusion]` block): `compartments[i]` returns the
-  **deterministic ODE state** at each observation time. Today that is the only
-  state there is — the EKF propagates the state covariance and never corrects
-  the mean with the observed data, so there is no filtered trajectory for it to
-  differ from (see
-  [What the filter does not do](diffusion.qmd#what-the-filter-does-not-do)).
-  The distinction becomes real when the mean update lands.
+  **deterministic ODE state** at each observation time, not the filtered state
+  the fit's `IPRED` reads (see [Limitations](diffusion.qmd#limitations)).
 - **IOV subjects**: `compartments[i]` evaluates to `NaN` — compartment states are
   not yet available on the IOV prediction path
   (`W_DERIVED_CMT_IOV_UNSUPPORTED` warning is emitted). Scalar references —

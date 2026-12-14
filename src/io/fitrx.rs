@@ -19,6 +19,8 @@
 //! - `interface_extras.json` — an interface's own data, opaque to core (only when set)
 //!
 //! See `docs/file-formats/fitrx.qmd` for the field-by-field schema.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use crate::parser::model_parser::{DataBindings, LevelBinding};
 use crate::types::*;
@@ -33,6 +35,8 @@ use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
 pub const FORMAT_VERSION: &str = "3";
+
+use crate::io::output::ROW_COLUMN;
 
 // Serde helpers for non-finite floats (non-finite -> JSON `null`, `null` ->
 // `NaN`) live in the shared `crate::io::serde_nan` module; fields reference them
@@ -89,6 +93,8 @@ struct RecordedRows {
     dv: Vec<f64>,
     /// `None` is an unlabelled observation, which reads κ = 0 (#3271).
     occ: Vec<Option<u32>>,
+    /// The data-file row (#3591); `None` is an empty cell.
+    row: Vec<Option<usize>>,
 }
 
 /// Where `predictions.csv` gets the columns [`FitResult`] does not hold.
@@ -102,6 +108,21 @@ impl ObservedRows<'_> {
         match self {
             Self::Population(p) => p.subjects.iter().any(|s| !s.occasions.is_empty()),
             Self::Recorded(rows) => rows.iter().any(|r| !r.occ.is_empty()),
+        }
+    }
+
+    fn any_row(&self) -> bool {
+        match self {
+            Self::Population(p) => p.subjects.iter().any(|s| !s.obs_rows.is_empty()),
+            Self::Recorded(rows) => rows.iter().any(|r| !r.row.is_empty()),
+        }
+    }
+
+    /// The observation's data-file row (#3591); `None` (an empty cell) when it has none.
+    fn row(&self, subject: usize, j: usize) -> Option<usize> {
+        match self {
+            Self::Population(p) => p.subjects[subject].obs_row(j),
+            Self::Recorded(rows) => rows[subject].row.get(j).copied().flatten(),
         }
     }
 
@@ -272,6 +293,12 @@ struct FitWire {
     importance_sampling: Option<ImportanceSamplingResult>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "nan_tolerant")]
     saem_objective: Option<crate::types::SaemObjective>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ofv_is_importance_sampling: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    typical_values: Vec<crate::types::TypicalValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    eta_effect_quantile_ci: Vec<Option<[[f64; 2]; 3]>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "nan_tolerant")]
     impmap_trace: Option<ImpmapTrace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -378,7 +405,7 @@ struct FitWire {
     /// The settings the fit read its data with, and a fingerprint of the
     /// population it was given (#1685). Absent for a fit that has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    reader_settings: Option<crate::api::ReaderSettings>,
+    reader_settings: Option<crate::types::ReaderSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     population_fingerprint: Option<crate::types::PopulationFingerprint>,
     /// The IOV occasion rule the fit ran under (#1783).
@@ -548,7 +575,7 @@ impl ViWire {
         };
         let eta_covs = rows(|p| p.cov.as_ref());
         let kappa_means = rows(|p| p.kappa_means.as_ref());
-        Ok(ViResult {
+        Ok(ferx_model::construct::vi_result(ferx_model::construct::ViResultParts {
             neg_two_elbo: self.neg_two_elbo,
             data_term: self.data_term,
             kl_term: self.kl_term,
@@ -566,7 +593,7 @@ impl ViWire {
             n_fd_subjects: self.n_fd_subjects,
             elbo_tightness_ratio: self.elbo_tightness_ratio,
             superseded_by: self.superseded_by,
-        })
+        }))
     }
 }
 
@@ -682,9 +709,13 @@ struct SirWire {
     /// The settings the draws were scored under (#1758).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settings: Option<SirSettingsWire>,
+    /// The per-draw record (#3540), when `sir_keep_diagnostics = true` was set.
+    /// Absent in bundles written before #3540, and whenever it was not kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<crate::estimation::sir_settings::SirDiagnostics>,
 }
 
-/// [`SirSettings`](crate::estimation::sir::SirSettings) on the wire. The enums
+/// [`SirSettings`](crate::estimation::sir_settings::SirSettings) on the wire. The enums
 /// travel as their `[fit_options]` tokens and are decoded here, so an unknown
 /// token is `Corrupt` like every other enum on this wire (#1382) rather than a
 /// bare JSON error.
@@ -700,6 +731,9 @@ struct SirSettingsWire {
     df: serde_json::Value,
     scale: String,
     keep_samples: bool,
+    /// Absent (`false`) in bundles written before #3540.
+    #[serde(default)]
+    keep_diagnostics: bool,
     /// Flattened (#426): the record is nested in memory (`SirSettings::scoring`) but
     /// flat on the wire.
     #[serde(flatten)]
@@ -716,8 +750,13 @@ struct ScoringSettingsWire {
     inner_restarts: usize,
     inner_screen: usize,
     inner_twin_seed: bool,
+    /// The token (`auto` / `true` / `false`); a bundle written before #3219 holds a bool
+    /// (`true` → `Always`, `false` → `Never`), and one written before #3159 no key, read
+    /// `Never`: such a fit never kicked, so its re-score must not kick. Held raw so that an
+    /// unknown token is a `Corrupt` naming the key (`inner_kick_from_record`), not a
+    /// whole-file parse error.
     #[serde(default)]
-    inner_kick: bool,
+    inner_kick: Option<serde_json::Value>,
     mu_referencing: bool,
     n_agq: usize,
     inner_optimizer: String,
@@ -755,6 +794,53 @@ fn check_resample_columns(
     }
 }
 
+/// `sir.diagnostics` is one record per proposal draw (#3540): every per-draw vector
+/// as long as `draws_packed` (and as `sir.settings.samples` when recorded), every
+/// draw one value per described column, `sir.settings.resamples` resampled indices,
+/// each naming a draw. A record that does not line up would pair a draw with another
+/// draw's weight or outcome, so the bundle is `Corrupt`.
+fn check_sir_diagnostics(
+    d: &crate::estimation::sir_settings::SirDiagnostics,
+    settings: Option<&crate::estimation::sir_settings::SirSettings>,
+) -> Result<(), FitrxError> {
+    let corrupt = |msg: String| Err(FitrxError::Corrupt(format!("sir.diagnostics: {msg}")));
+    let n = d.draws_packed.len();
+    if let Some(st) = settings {
+        if n != st.samples {
+            return corrupt(format!("{n} draws but sir.settings.samples is {}", st.samples));
+        }
+        if d.resampled_indices.len() != st.resamples {
+            return corrupt(format!(
+                "{} resampled indices but sir.settings.resamples is {}",
+                d.resampled_indices.len(),
+                st.resamples
+            ));
+        }
+    }
+    for (name, len) in [
+        ("dofv", d.dofv.len()),
+        ("log_proposal_density", d.log_proposal_density.len()),
+        ("log_jacobian", d.log_jacobian.len()),
+        ("log_weight", d.log_weight.len()),
+        ("outcome", d.outcome.len()),
+    ] {
+        if len != n {
+            return corrupt(format!("{name} has {len} entries for {n} draws"));
+        }
+    }
+    if let Some(k) = d.draws_packed.iter().position(|x| x.len() != d.columns.len()) {
+        return corrupt(format!(
+            "draws_packed[{k}] has {} values but columns describes {}",
+            d.draws_packed[k].len(),
+            d.columns.len()
+        ));
+    }
+    if let Some(&i) = d.resampled_indices.iter().find(|&&i| i >= n) {
+        return corrupt(format!("resampled index {i} names no draw of {n}"));
+    }
+    Ok(())
+}
+
 /// An enum's serde token: its `[fit_options]` spelling.
 fn enum_token<T: Serialize>(value: &T) -> String {
     match serde_json::to_value(value) {
@@ -771,12 +857,22 @@ fn enum_from_token<T: serde::de::DeserializeOwned>(
         .map_err(|_| FitrxError::Corrupt(format!("unknown {block}.{field} {token:?}")))
 }
 
+/// The recorded `inner_kick`: no key is `Never` (see `ScoringSettingsWire::inner_kick`); an
+/// unknown token or a non-token value is `Corrupt`, as `enum_from_token` makes it.
+fn inner_kick_from_record(
+    block: &str, recorded: Option<serde_json::Value>,
+) -> Result<crate::types::InnerKick, FitrxError> {
+    let Some(v) = recorded else { return Ok(crate::types::InnerKick::Never) };
+    serde_json::from_value(v.clone())
+        .map_err(|_| FitrxError::Corrupt(format!("unknown {block}.inner_kick {v}")))
+}
+
 /// `sir.settings.df` for the multivariate-normal proposal: the `[fit_options] sir_df`
 /// token for `df = ∞` (#1819). `"mvn"` is also read, as the parser reads it.
 const SIR_DF_NORMAL: &str = "normal";
 
-impl From<&crate::estimation::sir::SirSettings> for SirSettingsWire {
-    fn from(s: &crate::estimation::sir::SirSettings) -> Self {
+impl From<&crate::estimation::sir_settings::SirSettings> for SirSettingsWire {
+    fn from(s: &crate::estimation::sir_settings::SirSettings) -> Self {
         Self {
             samples: s.samples,
             resamples: s.resamples,
@@ -789,6 +885,7 @@ impl From<&crate::estimation::sir::SirSettings> for SirSettingsWire {
             },
             scale: enum_token(&s.scale),
             keep_samples: s.keep_samples,
+            keep_diagnostics: s.keep_diagnostics,
             scoring: ScoringSettingsWire::from(&s.scoring),
         }
     }
@@ -802,7 +899,7 @@ impl From<&crate::ScoringSettings> for ScoringSettingsWire {
             inner_restarts: s.inner_restarts,
             inner_screen: s.inner_screen,
             inner_twin_seed: s.inner_twin_seed,
-            inner_kick: s.inner_kick,
+            inner_kick: Some(serde_json::Value::String(enum_token(&s.inner_kick))),
             mu_referencing: s.mu_referencing,
             n_agq: s.n_agq,
             inner_optimizer: enum_token(&s.inner_optimizer),
@@ -825,7 +922,7 @@ impl SirSettingsWire {
     /// (#1767): `run_sir` adopts a recorded value wherever its caller left the
     /// default, so a value the parser would reject must not enter through the bundle.
     /// The domain is `SirSettings::check_domain`, the one `save_fit` writes under (#1770).
-    fn into_settings(self) -> Result<crate::estimation::sir::SirSettings, FitrxError> {
+    fn into_settings(self) -> Result<crate::estimation::sir_settings::SirSettings, FitrxError> {
         let not_a_df = |got: &dyn std::fmt::Display| {
             FitrxError::Corrupt(format!("sir.settings.df must be >= 1 or \"normal\", got {got}"))
         };
@@ -838,13 +935,14 @@ impl SirSettingsWire {
             serde_json::Value::Number(n) => n.as_f64().ok_or_else(|| not_a_df(n))?,
             other => return Err(not_a_df(other)),
         };
-        let settings = crate::estimation::sir::SirSettings {
+        let settings = crate::estimation::sir_settings::SirSettings {
             samples: self.samples,
             resamples: self.resamples,
             seed: self.seed,
             df,
             scale: enum_from_token("sir.settings", "scale", self.scale)?,
             keep_samples: self.keep_samples,
+            keep_diagnostics: self.keep_diagnostics,
             scoring: self.scoring.into_settings("sir.settings")?,
         };
         settings.check_domain().map_err(|e| FitrxError::Corrupt(e.in_block("sir.settings")))?;
@@ -866,7 +964,7 @@ impl ScoringSettingsWire {
             inner_restarts: self.inner_restarts,
             inner_screen: self.inner_screen,
             inner_twin_seed: self.inner_twin_seed,
-            inner_kick: self.inner_kick,
+            inner_kick: inner_kick_from_record(block, self.inner_kick)?,
             mu_referencing: self.mu_referencing,
             n_agq: self.n_agq,
             inner_optimizer: enum_from_token(block, "inner_optimizer", self.inner_optimizer)?,
@@ -907,6 +1005,10 @@ struct IovWire {
     /// Scale of each kappa, parallel to `kappa_names`, spelled as
     /// `eta_param_info`'s `param_type` (#1643).
     kappa_param_types: Vec<String>,
+    /// What each kappa follows when it carries a `density` (#1716), parallel to
+    /// `kappa_names`. Not written when no κ has one; defaulted for older bundles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    kappa_distributions: Vec<Option<crate::types::EtaDistribution>>,
     /// Each kappa's level, parallel to `kappa_names`, for a model with nested levels
     /// (#1082 PR4). Empty otherwise, and then not written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -933,6 +1035,12 @@ struct LevelWire {
 /// The discrete-rows entry and the `ebes.csv` column that sizes each subject's block.
 const DISCRETE_ENTRY: &str = "predictions_discrete.csv";
 const DISCRETE_HEADER: [&str; 7] = ["ID", "CMT", "TIME", "DV", "PRED", "IPRED", "IWRES"];
+/// The optional column of a discrete row's engine time (#3586). A bundle written before it
+/// reads with a `NaN` engine time.
+const MODEL_TIME_COLUMN: &str = "MODEL_TIME";
+/// The optional column of a row's lag-aware TAD (#3586), in `predictions.csv` and
+/// `predictions_discrete.csv`: written only when `compute_extra_output_columns` computed it.
+const TAD_COLUMN: &str = "TAD";
 const N_OBS_DISCRETE: &str = "n_obs_discrete";
 
 /// The time-to-event-rows entry and the `ebes.csv` column that sizes each subject's block
@@ -985,6 +1093,9 @@ struct EtaParamInfoWire {
     param_type: String,
     linked_theta: Option<String>,
     individual_param_name: String,
+    /// #1716; absent from a fit saved before it.
+    #[serde(default)]
+    distribution: Option<crate::types::EtaDistribution>,
 }
 
 /// Row-major dense matrix serialization. `data.len() == rows * cols`.
@@ -1147,7 +1258,7 @@ str_enum_map!(
 /// against its prediction rows, and `interface_extras` (opaque to core but must be valid
 /// JSON). The wire's own invariants are checked by `save_fit` on the wire it builds.
 fn check_writable(r: &FitResult) -> Result<(), FitrxError> {
-    let refuse = |block: &str, e: crate::estimation::fit_inputs::OutOfDomain| {
+    let refuse = |block: &str, e: crate::estimation::population_check::OutOfDomain| {
         FitrxError::Unwritable(e.in_block(block))
     };
     if let Some(s) = &r.scoring_settings {
@@ -1346,7 +1457,7 @@ pub fn save_fit_from_bundle(
     let ebes_csv = read_text(&mut archive, "ebes.csv")?;
     let preds_csv = read_text(&mut archive, "predictions.csv")?;
     let subjects = parse_subjects(&ebes_csv, &preds_csv, None, wire.omega.matrix.rows)?;
-    let rows = parse_recorded_rows(&preds_csv, &subjects);
+    let rows = parse_recorded_rows(&preds_csv, &subjects)?;
     check_bundle_rows(result, &subjects, &rows)?;
 
     let model_source = read_text(&mut archive, "model.ferx")?;
@@ -1732,6 +1843,7 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
                 resamples_packed: r.sir_resamples_packed.clone(),
                 resamples_columns: r.sir_resamples_columns.clone(),
                 settings: r.sir_settings.as_ref().map(SirSettingsWire::from),
+                diagnostics: r.sir_diagnostics.clone(),
             })
         } else {
             None
@@ -1752,6 +1864,11 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
                 .iter()
                 .map(|&t| eta_param_type_to_str(t).into())
                 .collect(),
+            kappa_distributions: if r.kappa_distributions.iter().any(Option::is_some) {
+                r.kappa_distributions.clone()
+            } else {
+                Vec::new()
+            },
             kappa_levels: r.kappa_levels.clone(),
             levels: r
                 .ebe_kappas_by_level
@@ -1767,6 +1884,9 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
         bayes: r.bayes.clone(),
         importance_sampling: r.importance_sampling.clone(),
         saem_objective: r.saem_objective.clone(),
+        ofv_is_importance_sampling: r.ofv_is_importance_sampling,
+        typical_values: r.typical_values.clone(),
+        eta_effect_quantile_ci: r.eta_effect_quantile_ci.clone(),
         impmap_trace: r.impmap_trace.clone(),
         exclusions: r.exclusions.clone(),
         stalled_at_init: crate::model_selection::stalled_at_init(r),
@@ -1780,6 +1900,7 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
                 param_type: eta_param_type_to_str(i.param_type).into(),
                 linked_theta: i.linked_theta.clone(),
                 individual_param_name: i.individual_param_name.clone(),
+                distribution: i.distribution.clone(),
             })
             .collect(),
         model_name: r.model_name.clone(),
@@ -2126,14 +2247,15 @@ fn parse_level_kappa_csv(
 
 fn write_conddist_csv<W: Write>(w: &mut W, r: &FitResult, cd: &CondDist) -> Result<(), FitrxError> {
     writeln!(w, "ID,ETA,COND_MEAN,COND_SD,COND_MODE")?;
+    let effects = crate::io::output::eta_effects(r);
     for (i, s) in r.subjects.iter().enumerate() {
         let mean_i = cd.cond_mean.get(i);
         let sd_i = cd.cond_sd.get(i);
         for (j, eta_name) in r.eta_names.iter().enumerate() {
             let mean = mean_i.and_then(|m| m.get(j)).copied().unwrap_or(f64::NAN);
             let sd = sd_i.and_then(|v| v.get(j)).copied().unwrap_or(f64::NAN);
-            // The conditional mode is the EBE already on the subject result.
-            let mode = s.eta.get(j).copied().unwrap_or(f64::NAN);
+            // Write the effect at the latent mode, on the same scale as mean and SD.
+            let mode = effects[i].get(j).copied().unwrap_or(f64::NAN);
             let mut row = csv_escape(&s.id);
             row.push(',');
             row.push_str(&csv_escape(eta_name));
@@ -2156,6 +2278,9 @@ fn write_predictions_csv<W: Write>(
     let any_occ = rows.any_occ();
     // NPDE/NPD are only present when the fit ran with npde_nsim > 0.
     let any_npde = r.subjects.iter().any(|s| !s.npde.is_empty() || !s.npd.is_empty());
+    // The lag-aware TAD, only when `compute_extra_output_columns` computed it (#3586):
+    // without it a reload reads the lag-free fallback.
+    let any_tad = r.subjects.iter().any(|s| !s.per_obs_tad.is_empty());
 
     let mut header = String::from("ID,TIME,DV,PRED,IPRED,CWRES,IWRES");
     if any_npde {
@@ -2167,6 +2292,15 @@ fn write_predictions_csv<W: Write>(
     }
     if any_occ {
         header.push_str(",OCC");
+    }
+    if any_tad {
+        header.push(',');
+        header.push_str(TAD_COLUMN);
+    }
+    let any_row = rows.any_row();
+    if any_row {
+        header.push(',');
+        header.push_str(ROW_COLUMN);
     }
     writeln!(w, "{}", header)?;
 
@@ -2209,6 +2343,14 @@ fn write_predictions_csv<W: Write>(
                     row.push_str(&occ.to_string());
                 }
             }
+            if any_tad {
+                row.push(',');
+                row.push_str(&fmt_f64(sr.per_obs_tad.get(j).copied().unwrap_or(f64::NAN)));
+            }
+            if any_row {
+                row.push(',');
+                row.push_str(&row_text(rows.row(si, j)));
+            }
             writeln!(w, "{}", row)?;
         }
     }
@@ -2218,23 +2360,58 @@ fn write_predictions_csv<W: Write>(
 /// `predictions_discrete.csv`: one block of rows per subject with discrete records, in
 /// `ebes.csv` order, sized by that subject's `n_obs_discrete`.
 fn write_predictions_discrete_csv<W: Write>(w: &mut W, r: &FitResult) -> Result<(), FitrxError> {
-    writeln!(w, "{}", DISCRETE_HEADER.join(","))?;
+    // `ROW` (#3591) only when some row has one, so a fit without writes what it always did.
+    let with_row = r.subjects.iter().any(|s| s.discrete_rows.iter().any(|d| d.row.is_some()));
+    let any_tad = r.subjects.iter().any(|s| !s.per_discrete_tad.is_empty());
+    let mut header = format!("{},{MODEL_TIME_COLUMN}", DISCRETE_HEADER.join(","));
+    if any_tad {
+        header.push(',');
+        header.push_str(TAD_COLUMN);
+    }
+    if with_row {
+        header.push(',');
+        header.push_str(ROW_COLUMN);
+    }
+    writeln!(w, "{header}")?;
     for s in &r.subjects {
-        for d in &s.discrete_rows {
-            writeln!(
-                w,
-                "{},{},{},{},{},{},{}",
+        for (k, d) in s.discrete_rows.iter().enumerate() {
+            let mut line = format!(
+                "{},{},{},{},{},{},{},{}",
                 csv_escape(&s.id),
                 d.cmt,
                 fmt_f64(d.time),
                 fmt_f64(d.dv),
                 fmt_f64(d.pred),
                 fmt_f64(d.ipred),
-                fmt_f64(d.iwres)
-            )?;
+                fmt_f64(d.iwres),
+                fmt_f64(d.model_time)
+            );
+            if any_tad {
+                line.push(',');
+                line.push_str(&fmt_f64(s.per_discrete_tad.get(k).copied().unwrap_or(f64::NAN)));
+            }
+            if with_row {
+                line.push(',');
+                line.push_str(&row_text(d.row));
+            }
+            writeln!(w, "{line}")?;
         }
     }
     Ok(())
+}
+
+/// A `ROW` cell (#3591): the row number, or empty when the row has none.
+fn row_text(row: Option<usize>) -> String {
+    row.map_or_else(String::new, |r| r.to_string())
+}
+
+/// A `ROW` cell back into a row: empty is `None`.
+fn parse_row_cell(cell: &str) -> Result<Option<usize>, std::num::ParseIntError> {
+    if cell.is_empty() {
+        Ok(None)
+    } else {
+        cell.parse().map(Some)
+    }
 }
 
 /// `predictions_tte.csv` (#911): one block of rows per subject with time-to-event records,
@@ -2243,17 +2420,30 @@ fn write_predictions_discrete_csv<W: Write>(w: &mut W, r: &FitResult) -> Result<
 /// value under the wrong header.
 #[cfg(feature = "survival")]
 fn write_predictions_tte_csv<W: Write>(w: &mut W, r: &FitResult) -> Result<(), FitrxError> {
-    // The npde column is written only when some record has a score (#1889), so a fit
-    // without one writes the entry it always did, byte for byte.
+    // `NPDE` is written only when some record has a score (#1889) and `TAD` only when it
+    // was computed (#3586); `MODEL_TIME` always.
     let with_npde = crate::types::any_tte_npde(&r.subjects);
+    let with_row = r.subjects.iter().any(|s| s.tte_rows.iter().any(|t| t.row.is_some()));
     let mut header = TTE_HEADER.join(",");
     if with_npde {
         header.push(',');
         header.push_str(TTE_NPDE_COLUMN);
     }
+    // The engine time always, the lag-aware TAD only when computed (#3586).
+    let with_tad = r.subjects.iter().any(|s| !s.per_tte_tad.is_empty());
+    header.push(',');
+    header.push_str(MODEL_TIME_COLUMN);
+    if with_tad {
+        header.push(',');
+        header.push_str(TAD_COLUMN);
+    }
+    if with_row {
+        header.push(',');
+        header.push_str(ROW_COLUMN);
+    }
     writeln!(w, "{header}")?;
     for s in &r.subjects {
-        for t in &s.tte_rows {
+        for (k, t) in s.tte_rows.iter().enumerate() {
             let mut line =
                 format!("{},{},{},{}", csv_escape(&s.id), t.cmt, fmt_f64(t.time), fmt_f64(t.dv));
             for name in crate::io::output::TTE_RESIDUAL_COLUMNS {
@@ -2263,6 +2453,16 @@ fn write_predictions_tte_csv<W: Write>(w: &mut W, r: &FitResult) -> Result<(), F
             if with_npde {
                 line.push(',');
                 line.push_str(&fmt_f64(t.npde));
+            }
+            line.push(',');
+            line.push_str(&fmt_f64(t.model_time));
+            if with_tad {
+                line.push(',');
+                line.push_str(&fmt_f64(s.per_tte_tad.get(k).copied().unwrap_or(f64::NAN)));
+            }
+            if with_row {
+                line.push(',');
+                line.push_str(&row_text(t.row));
             }
             writeln!(w, "{line}")?;
         }
@@ -2334,14 +2534,7 @@ fn fmt_f64(v: f64) -> String {
     }
 }
 
-pub(crate) fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') {
-        let escaped = s.replace('"', "\"\"");
-        format!("\"{}\"", escaped)
-    } else {
-        s.to_string()
-    }
-}
+pub(crate) use ferx_model::io::output::csv_escape;
 
 fn iso8601_now() -> String {
     // Hand-formatted UTC timestamp from SystemTime to avoid a `time` dep.
@@ -2380,6 +2573,15 @@ fn epoch_to_utc(secs: i64) -> (i32, u32, u32, u32, u32, u32) {
 // ---------------------------------------------------------------------------
 
 /// Read a fit bundle from `path`.
+/// Install [`load_fit`] as `ferx-model`'s `.fitrx` reader for `[priors] from_fit`. The parser
+/// lives below this crate and cannot name it; every ferx-core entry point that can parse a
+/// model calls this first. Idempotent and cheap (a `OnceLock` set).
+pub(crate) fn install_fit_estimates_reader() {
+    ferx_model::io::fit_estimates::install_fitrx_reader(|path| {
+        load_fit(path).map(|loaded| loaded.fit).map_err(|e| e.to_string())
+    });
+}
+
 pub fn load_fit(path: &Path) -> Result<LoadedFit, FitrxError> {
     load_bundle(File::open(path)?, true)
 }
@@ -2420,6 +2622,8 @@ fn read_manifest<R: Read + std::io::Seek>(
 fn load_bundle<R: Read + std::io::Seek>(
     reader: R, read_population: bool,
 ) -> Result<LoadedFit, FitrxError> {
+    // A bundled model re-parsed below may itself carry `[priors] from_fit`.
+    install_fit_estimates_reader();
     let mut archive = ZipArchive::new(reader)?;
     let manifest = read_manifest(&mut archive)?;
 
@@ -2512,22 +2716,28 @@ fn load_bundle<R: Read + std::io::Seek>(
 
 /// `predictions.csv`'s data columns, per subject. `parse_subjects` has checked the rows
 /// against `subjects`. A column the file lacks leaves its vectors empty, which only
-/// [`save_fit_from_bundle`] minds: a bundle that loads without it still loads.
-fn parse_recorded_rows(preds_csv: &str, subjects: &[SubjectResult]) -> Vec<RecordedRows> {
+/// [`save_fit_from_bundle`] minds: a bundle that loads without it still loads. A `ROW` cell
+/// that is not a row number is `Corrupt`, as in the discrete and time-to-event entries
+/// (#3591): read leniently it would be dropped from the bundle written back.
+fn parse_recorded_rows(
+    preds_csv: &str, subjects: &[SubjectResult],
+) -> Result<Vec<RecordedRows>, FitrxError> {
+    let corrupt = |msg: String| FitrxError::Corrupt(format!("predictions.csv: {msg}"));
     let mut lines = preds_csv.lines();
     let header = parse_csv_row(lines.next().unwrap_or_default());
     let column = |name: &str| header.iter().position(|c| c == name);
     let (time_i, dv_i, occ_i) = (column("TIME"), column("DV"), column("OCC"));
+    let row_i = column(ROW_COLUMN);
     let number = |fields: &[String], i: usize| {
         let cell = fields.get(i).map_or("", String::as_str);
         parse_cell(cell).unwrap_or(f64::NAN)
     };
-    let mut rows = lines.filter(|l| !l.trim().is_empty()).map(parse_csv_row);
+    let mut rows = lines.filter(|l| !l.trim().is_empty()).map(parse_csv_row).enumerate();
     subjects
         .iter()
         .map(|s| {
             let mut recorded = RecordedRows::default();
-            for fields in rows.by_ref().take(s.n_obs) {
+            for (k, fields) in rows.by_ref().take(s.n_obs) {
                 if let Some(i) = time_i {
                     recorded.time.push(number(&fields, i));
                 }
@@ -2537,8 +2747,12 @@ fn parse_recorded_rows(preds_csv: &str, subjects: &[SubjectResult]) -> Vec<Recor
                 if let Some(i) = occ_i {
                     recorded.occ.push(fields.get(i).and_then(|c| c.parse().ok()));
                 }
+                if let Some(i) = row_i {
+                    let cell = fields.get(i).map_or("", String::as_str);
+                    recorded.row.push(bundle_row(cell, k, &corrupt)?);
+                }
             }
-            recorded
+            Ok(recorded)
         })
         .collect()
 }
@@ -2579,7 +2793,7 @@ fn read_bundled_population(
             // since the routing-only read gave an IOV fit no occasions.
             let settings = match recorded {
                 Some(settings) => settings.clone(),
-                None => crate::api::ReaderSettings::from_parsed(&parsed),
+                None => crate::types::ReaderSettings::from_parsed(&parsed),
             };
             let replayed = (|| -> Result<Population, String> {
                 // Both codes below are dropped on purpose: the text only feeds the
@@ -2803,6 +3017,9 @@ fn parse_subjects(
             mixest,
             extra_columns: vec![],
             per_obs_tad: vec![],
+            per_discrete_tad: vec![],
+            #[cfg(feature = "survival")]
+            per_tte_tad: vec![],
             compartment_states: vec![],
             // Filled by `attach_discrete_rows` from `predictions_discrete.csv`.
             discrete_rows: Vec::new(),
@@ -2835,6 +3052,8 @@ fn parse_subjects(
     let epred_i = col.get("EPRED").copied();
     let pwres_i = col.get("PWRES").copied();
     let cens_i = col.get("CENS").copied();
+    // The lag-aware TAD (#3586); absent when it was not computed, or before #3586.
+    let tad_i = col.get(TAD_COLUMN).copied();
     // Validated per row against the subject we're filling: the ID order check alone
     // can't catch two same-ID blocks written in the wrong order.
     let n_obs_i = require("N_OBS")?;
@@ -2926,6 +3145,9 @@ fn parse_subjects(
         if let Some(j) = pwres_i {
             subjects[idx].pwres.push(fields.get(j).map(|s| parse_opt(s)).unwrap_or(f64::NAN));
         }
+        if let Some(j) = tad_i {
+            subjects[idx].per_obs_tad.push(parse_opt(&fields[j]));
+        }
         let c = match cens_i {
             Some(j) => fields.get(j).and_then(|v| v.parse::<i8>().ok()).unwrap_or(0),
             None => 0,
@@ -2983,12 +3205,11 @@ fn attach_discrete_rows(
 
     let mut lines = csv.lines();
     let header = lines.next().ok_or_else(|| corrupt("empty".into()))?;
-    if header.split(',').ne(DISCRETE_HEADER) {
-        return Err(corrupt(format!(
-            "header {header:?}, expected {:?}",
-            DISCRETE_HEADER.join(",")
-        )));
-    }
+    let columns = EntryColumns::read(header, &DISCRETE_HEADER).map_err(corrupt)?;
+    let row_i = columns.position(ROW_COLUMN);
+    let model_time_i = columns.position(MODEL_TIME_COLUMN);
+    let tad_i = columns.position(TAD_COLUMN);
+    let n_fields = columns.names.len();
     let mut rows = lines.filter(|line| !line.trim().is_empty()).enumerate();
     for (s, n) in subjects.iter_mut().zip(counts) {
         for _ in 0..n {
@@ -2999,12 +3220,11 @@ fn attach_discrete_rows(
                 ))
             })?;
             let fields = parse_csv_row(line);
-            if fields.len() != DISCRETE_HEADER.len() {
+            if fields.len() != n_fields {
                 return Err(corrupt(format!(
-                    "row {} has {} fields, expected {}",
+                    "row {} has {} fields, expected {n_fields}",
                     i + 1,
                     fields.len(),
-                    DISCRETE_HEADER.len()
                 )));
             }
             if fields[0] != s.id {
@@ -3028,7 +3248,12 @@ fn attach_discrete_rows(
                 pred: num(&fields[4])?,
                 ipred: num(&fields[5])?,
                 iwres: num(&fields[6])?,
+                row: row_i.map(|j| bundle_row(&fields[j], i, &corrupt)).transpose()?.flatten(),
+                model_time: model_time_i.map_or(Ok(f64::NAN), |j| num(&fields[j]))?,
             });
+            if let Some(j) = tad_i {
+                s.per_discrete_tad.push(num(&fields[j])?);
+            }
         }
     }
     match rows.next() {
@@ -3073,19 +3298,14 @@ fn attach_tte_rows(
 
     let mut lines = csv.lines();
     let header = lines.next().ok_or_else(|| corrupt("empty".into()))?;
-    // Two headers are accepted (#1889): the eight columns every bundle since #911
-    // carries, and those plus a trailing `NPDE`, written only when a record has a score.
-    let base = TTE_HEADER.join(",");
-    let has_npde = match header.strip_prefix(base.as_str()) {
-        Some("") => false,
-        Some(rest) if rest.strip_prefix(',') == Some(TTE_NPDE_COLUMN) => true,
-        _ => {
-            return Err(corrupt(format!(
-                "header {header:?}, expected {base:?} or \"{base},{TTE_NPDE_COLUMN}\""
-            )))
-        }
-    };
-    let n_fields = TTE_HEADER.len() + usize::from(has_npde);
+    // The eight columns every bundle since #911 carries, then optional columns read by
+    // name: `NPDE` (#1889) and `ROW` (#3591), each written only when a record has one, and
+    // the engine time and lag-aware `TAD` (#3586).
+    let columns = EntryColumns::read(header, &TTE_HEADER).map_err(corrupt)?;
+    let (npde_i, row_i) = (columns.position(TTE_NPDE_COLUMN), columns.position(ROW_COLUMN));
+    let (model_time_at, tad_at) =
+        (columns.position(MODEL_TIME_COLUMN), columns.position(TAD_COLUMN));
+    let n_fields = columns.names.len();
     let mut rows = lines.filter(|line| !line.trim().is_empty()).enumerate();
     for (s, n) in subjects.iter_mut().zip(counts) {
         for _ in 0..n {
@@ -3118,21 +3338,30 @@ fn attach_tte_rows(
             let num = |f: &str| {
                 parse_cell(f).map_err(|_| corrupt(format!("row {}: bad number {f:?}", i + 1)))
             };
+            let cell = |at: Option<usize>| at.map_or(Ok(f64::NAN), |j| num(&fields[j]));
             let mut row = crate::types::TteObsDiagnostic {
                 cmt,
                 time: num(&fields[2])?,
+                model_time: cell(model_time_at)?,
                 dv: num(&fields[3])?,
                 coxsnell: f64::NAN,
                 martingale: f64::NAN,
                 deviance: f64::NAN,
                 pit: f64::NAN,
                 npde: f64::NAN,
+                row: None,
             };
             for (name, cell) in TTE_HEADER.iter().zip(&fields).skip(TTE_KEY_COLUMNS.len()) {
                 *tte_residual_mut(&mut row, name) = num(cell)?;
             }
-            if has_npde {
-                row.npde = num(&fields[TTE_HEADER.len()])?;
+            if let Some(j) = npde_i {
+                row.npde = num(&fields[j])?;
+            }
+            if let Some(j) = row_i {
+                row.row = bundle_row(&fields[j], i, &corrupt)?;
+            }
+            if tad_at.is_some() {
+                s.per_tte_tad.push(cell(tad_at)?);
             }
             s.tte_rows.push(row);
         }
@@ -3142,6 +3371,50 @@ fn attach_tte_rows(
             Err(corrupt(format!("row {} is past the rows {N_OBS_TTE} accounts for", i + 1)))
         }
         None => Ok(()),
+    }
+}
+
+/// The `ROW` cell of entry row `i` (0-based), or `Corrupt` through `corrupt`.
+fn bundle_row(
+    cell: &str, i: usize, corrupt: &dyn Fn(String) -> FitrxError,
+) -> Result<Option<usize>, FitrxError> {
+    parse_row_cell(cell).map_err(|_| corrupt(format!("row {}: bad {ROW_COLUMN} {cell:?}", i + 1)))
+}
+
+/// The header of `predictions_discrete.csv` or `predictions_tte.csv`: the entry's fixed
+/// columns, in order, then optional columns read by name (#3591). A column this build does
+/// not know is ignored, so a column a later ferx adds does not make the bundle unloadable,
+/// as `predictions.csv` and `fit.json` already behave. A missing or renamed fixed column,
+/// an empty name and a repeated name are refused.
+struct EntryColumns {
+    /// Every column, fixed ones first: each row has one field per name.
+    names: Vec<String>,
+    n_fixed: usize,
+}
+
+impl EntryColumns {
+    fn read(header: &str, fixed: &[&str]) -> Result<Self, String> {
+        let names: Vec<String> = header.split(',').map(str::to_string).collect();
+        if names.len() < fixed.len() || names.iter().zip(fixed).any(|(n, f)| n != f) {
+            return Err(format!(
+                "header {header:?}, expected {:?} followed by optional named columns",
+                fixed.join(",")
+            ));
+        }
+        for (k, name) in names.iter().enumerate() {
+            if name.is_empty() {
+                return Err(format!("header {header:?} has an empty column name"));
+            }
+            if names[..k].contains(name) {
+                return Err(format!("header {header:?} names {name:?} twice"));
+            }
+        }
+        Ok(Self { n_fixed: fixed.len(), names })
+    }
+
+    /// The field index of optional column `name`, when the header has it.
+    fn position(&self, name: &str) -> Option<usize> {
+        self.names.iter().skip(self.n_fixed).position(|n| n == name).map(|k| k + self.n_fixed)
     }
 }
 
@@ -3311,6 +3584,7 @@ fn parse_ebe_kappas(
 fn parse_conddist_csv(csv: &str, fit: &FitResult) -> Result<CondDist, FitrxError> {
     let n_subjects = fit.subjects.len();
     let n_eta = fit.eta_names.len();
+    let effects = crate::io::output::eta_effects(fit);
 
     let mut rows_of = RowSubjects::new(fit.subjects.iter().map(|s| s.id.as_str()));
     let mut by_eta: HashMap<&str, usize> = HashMap::new();
@@ -3371,15 +3645,15 @@ fn parse_conddist_csv(csv: &str, fit: &FitResult) -> Result<CondDist, FitrxError
         };
         cond_mean[si][ei] = parse_or_nan(&fields[2])?;
         cond_sd[si][ei] = parse_or_nan(&fields[3])?;
-        // COND_MODE is the EBE already carried on `fit.subjects[si].eta` (from ebes.csv);
-        // validated for agreement, compared as the value both cells read back as, not as text
-        // (writers differ: six decimals before #1847, shortest round-trip after, R's own
-        // spelling in ferx-r). `+0` and `-0` agree, as in `run_covariance`'s EBE comparison,
-        // and two `NaN`s do.
-        let ebe = fit.subjects[si].eta.get(ei).copied().unwrap_or(f64::NAN);
+        // Current bundles report the effect at the EBE. Older bundles stored the
+        // latent EBE here, so also accept that exact value. Compare numbers across
+        // CSV writers, accepting signed zeros and a pair of NaNs.
+        let effect = effects[si].get(ei).copied().unwrap_or(f64::NAN);
+        let latent = fit.subjects[si].eta.get(ei).copied().unwrap_or(f64::NAN);
         let mode = parse_or_nan(&fields[4])?;
-        if mode != ebe && !(mode.is_nan() && ebe.is_nan()) {
-            let expected_mode = fmt_f64(ebe);
+        let matches_mode = |expected: f64| mode == expected || (mode.is_nan() && expected.is_nan());
+        if !matches_mode(effect) && !matches_mode(latent) {
+            let expected_mode = fmt_f64(effect);
             return Err(FitrxError::Corrupt(format!(
                 "conddist.csv: COND_MODE {:?} for ID {:?} ETA {:?} disagrees with EBE {:?}",
                 fields[4], fields[0], fields[1], expected_mode
@@ -3729,6 +4003,7 @@ fn wire_to_fit_result(
                 param_type: eta_param_type_from_str(&i.param_type)?,
                 linked_theta: i.linked_theta,
                 individual_param_name: i.individual_param_name,
+                distribution: i.distribution,
             })
         })
         .collect::<Result<_, _>>()?;
@@ -3738,6 +4013,8 @@ fn wire_to_fit_result(
     let omega_init = w.omega_init.into_dmatrix()?;
     let covariance_matrix = w.covariance_matrix.map(|m| m.into_dmatrix()).transpose()?;
 
+    let kappa_distributions =
+        w.iov.as_ref().map(|i| i.kappa_distributions.clone()).unwrap_or_default();
     let (
         omega_iov,
         kappa_names,
@@ -3794,9 +4071,14 @@ fn wire_to_fit_result(
         sir_resamples_packed,
         sir_resamples_columns,
         sir_settings,
+        sir_diagnostics,
     ) = match w.sir {
         Some(s) => {
             check_resample_columns(s.resamples_packed.as_deref(), s.resamples_columns.as_deref())?;
+            let settings = s.settings.map(SirSettingsWire::into_settings).transpose()?;
+            if let Some(d) = s.diagnostics.as_ref() {
+                check_sir_diagnostics(d, settings.as_ref())?;
+            }
             (
                 s.ci_theta,
                 s.ci_omega,
@@ -3805,10 +4087,11 @@ fn wire_to_fit_result(
                 s.ess,
                 s.resamples_packed,
                 s.resamples_columns,
-                s.settings.map(SirSettingsWire::into_settings).transpose()?,
+                settings,
+                s.diagnostics,
             )
         }
-        None => (None, None, None, None, None, None, None, None),
+        None => (None, None, None, None, None, None, None, None, None),
     };
     let scoring_settings =
         w.scoring_settings.map(|s| s.into_settings("scoring_settings")).transpose()?;
@@ -3893,8 +4176,12 @@ fn wire_to_fit_result(
         sir_ess,
         sir_resamples_packed,
         sir_resamples_columns,
+        sir_diagnostics,
         importance_sampling,
         saem_objective: w.saem_objective,
+        ofv_is_importance_sampling: w.ofv_is_importance_sampling,
+        typical_values: w.typical_values,
+        eta_effect_quantile_ci: w.eta_effect_quantile_ci,
         impmap_trace: w.impmap_trace,
         bayes: w.bayes,
         vi,
@@ -3955,6 +4242,7 @@ fn wire_to_fit_result(
         environment: w.environment,
         eta_param_info,
         kappa_param_types,
+        kappa_distributions,
         theta_transform,
         theta_lower: w.theta.lower.into_iter().map(|lo| lo.unwrap_or(f64::NEG_INFINITY)).collect(),
         sigma_types,
@@ -5347,6 +5635,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn density_conddist_mode_is_written_on_the_effect_scale() {
+        let model = crate::parser::model_parser::parse_model_string(
+            "[parameters]\n  theta TV(1)\n  omega E ~ 0.2 density lognormal\n  sigma S ~ 0.1\n\n\
+             [individual_parameters]\n  P = TV * E\n\n[structural_model]\n  y = P\n\n\
+             [error_model]\n  DV ~ additive(S)\n",
+        )
+        .unwrap();
+        let mut fit = minimal_fit_result();
+        let mut info = model.eta_param_info[0].clone();
+        info.eta_name = fit.eta_names[0].clone();
+        fit.eta_param_info = vec![info];
+        let dist = CondDist {
+            cond_mean: vec![vec![1.2, 0.2], vec![1.1, 0.2]],
+            cond_sd: vec![vec![0.1, 0.1]; 2],
+            samples: Vec::new(),
+            shrinkage: Vec::new(),
+            nsamp: 0,
+            burnin: 0,
+        };
+        let mut csv = Vec::new();
+        write_conddist_csv(&mut csv, &fit, &dist).unwrap();
+        let csv = String::from_utf8(csv).unwrap();
+        let first = csv.lines().nth(1).unwrap();
+        let latent = fit.subjects[0].eta[0];
+        let mode = first.rsplit(',').next().unwrap().parse::<f64>().unwrap();
+        assert_eq!(mode.to_bits(), latent.exp().to_bits());
+        assert!(parse_conddist_csv(&csv, &fit).is_ok());
+        let legacy_row = format!("{},{}", first.rsplit_once(',').unwrap().0, latent);
+        assert!(parse_conddist_csv(&csv.replacen(first, &legacy_row, 1), &fit).is_ok());
+    }
+
     /// #2092: a `conddist.csv` written by ferx-r's `ferx_save_fit` loads. R spells each
     /// double as the shortest of `%.15g` / `%.16g` / `%.17g` that reads back (two-digit
     /// exponent), and the cells below are R's own output. The check once compared text with
@@ -5468,16 +5788,161 @@ mod tests {
         }
     }
 
+    /// A SIR fit with a per-draw record (#3540): three draws over two columns —
+    /// one accepted, one out of bounds (at `+∞`, as a logit θ drawn past its limit
+    /// is), one with a non-finite OFV — resampled
+    /// four times with replacement, recorded under matching settings.
+    fn sir_fit_with_diagnostics() -> FitResult {
+        use crate::estimation::parameterization::{PackedBlock, PackedColumn, PackingKind};
+        use crate::estimation::sir_settings::{SirDiagnostics, SirDrawOutcome, SirSettings};
+        let col = |name: &str| PackedColumn {
+            name: name.into(),
+            block: PackedBlock::Theta,
+            packing: PackingKind::Log,
+        };
+        let mut r = minimal_fit_result();
+        r.sir_ess = Some(1.0);
+        r.sir_seed = Some(7);
+        r.sir_settings = Some(SirSettings {
+            samples: 3,
+            resamples: 4,
+            seed: 7,
+            keep_diagnostics: true,
+            ..SirSettings::default()
+        });
+        let nan = f64::NAN;
+        r.sir_diagnostics = Some(SirDiagnostics {
+            ofv_hat: 123.25,
+            columns: vec![col("CL"), col("V")],
+            draws_packed: vec![vec![0.1, 0.2], vec![f64::INFINITY, 0.3], vec![0.15, -0.1]],
+            dofv: vec![1.5, nan, nan],
+            log_proposal_density: vec![-0.75, -3.5, -1.25],
+            log_jacobian: vec![0.0, nan, 0.5],
+            log_weight: vec![0.0, f64::NEG_INFINITY, f64::NEG_INFINITY],
+            outcome: vec![
+                SirDrawOutcome::Accepted,
+                SirDrawOutcome::OutOfBounds { index: 0 },
+                SirDrawOutcome::NonFiniteOfv,
+            ],
+            resampled_indices: vec![0, 0, 0, 0],
+        });
+        r
+    }
+
+    /// #3540: the per-draw record survives the bundle bit for bit: `NaN` terms as
+    /// `NaN`, a zero weight as `−∞` and a rejected draw's `+∞` coordinate as `+∞` (not
+    /// the `NaN` a bare `null` reads as), and the outcomes travel as snake-case
+    /// tokens. Mutations: drop the field from either side of the wire (the record is
+    /// lost); read any vector with `serde_nan::vec` / `vec_vec` (its infinity comes
+    /// back `NaN`).
+    #[test]
+    fn roundtrip_keeps_sir_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sir_diagnostics.fitrx");
+        let r = sir_fit_with_diagnostics();
+        let wire = serde_json::to_value(build_fit_wire(&r)).unwrap();
+        assert_eq!(
+            wire["sir"]["diagnostics"]["outcome"],
+            serde_json::json!(["accepted", {"out_of_bounds": {"index": 0}}, "non_finite_ofv"])
+        );
+        assert_eq!(wire["sir"]["settings"]["keep_diagnostics"], serde_json::json!(true));
+        assert_eq!(
+            wire["sir"]["diagnostics"]["log_weight"],
+            serde_json::json!([0.0, "-inf", "-inf"])
+        );
+        assert_eq!(wire["sir"]["diagnostics"]["draws_packed"][1], serde_json::json!(["inf", 0.3]));
+        assert_eq!(wire["sir"]["diagnostics"]["dofv"], serde_json::json!([1.5, null, null]));
+        let p = dummy_population(&["S1", "S2"], 3);
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+        let loaded = load_fit(&path).unwrap().fit;
+        let (got, want) = (loaded.sir_diagnostics.unwrap(), r.sir_diagnostics.unwrap());
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got.log_weight), bits(&want.log_weight), "−∞ stays −∞");
+        assert_eq!(bits(&got.dofv), bits(&want.dofv));
+        assert_eq!(bits(&got.log_proposal_density), bits(&want.log_proposal_density));
+        assert_eq!(bits(&got.log_jacobian), bits(&want.log_jacobian));
+        assert_eq!(got.ofv_hat, want.ofv_hat);
+        assert_eq!(got.columns, want.columns);
+        let rows = |d: &[Vec<f64>]| d.iter().map(|r| bits(r)).collect::<Vec<_>>();
+        assert_eq!(rows(&got.draws_packed), rows(&want.draws_packed), "+∞ stays +∞");
+        assert_eq!(got.outcome, want.outcome);
+        assert_eq!(got.resampled_indices, want.resampled_indices);
+        assert_eq!(loaded.sir_settings, r.sir_settings);
+    }
+
+    /// #3540: a bundle written before the record existed (no `diagnostics`, no
+    /// `keep_diagnostics`) loads as `None` / `false`; a record that does not line
+    /// up is `Corrupt`, naming what disagrees. One case per check, each a single
+    /// edit of an otherwise loadable bundle, read with plain `serde_json` (any
+    /// reader of the record, not only `load_fit`). Mutations: delete any one check in
+    /// `check_sir_diagnostics` (its case loads); drop `draws_packed`'s `serde_nan`
+    /// adapter (the `+∞` draw's `"inf"` no longer loads). An unknown token is refused
+    /// too, not read as `NaN`.
+    #[test]
+    fn sir_diagnostics_absent_loads_and_misaligned_is_corrupt() {
+        let r = sir_fit_with_diagnostics();
+        let load = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = serde_json::to_value(build_fit_wire(&r)).unwrap();
+            edit(&mut value);
+            let wire: FitWire = serde_json::from_value(value).unwrap();
+            wire_to_fit_result(wire, r.subjects.clone(), Vec::new())
+        };
+        let intact = load(&|_| {}).unwrap_or_else(|e| panic!("the bundle as written: {e:?}"));
+        assert!(intact.sir_diagnostics.is_some());
+        let old = load(&|v| {
+            v["sir"].as_object_mut().unwrap().remove("diagnostics");
+            v["sir"]["settings"].as_object_mut().unwrap().remove("keep_diagnostics");
+        })
+        .unwrap_or_else(|e| panic!("a pre-#3540 bundle must load: {e:?}"));
+        assert_eq!(old.sir_diagnostics, None);
+        assert_eq!(old.sir_settings.map(|s| s.keep_diagnostics), Some(false));
+
+        let cases: [(&str, &dyn Fn(&mut serde_json::Value)); 6] = [
+            ("3 draws but sir.settings.samples is 4", &|v| {
+                v["sir"]["settings"]["samples"] = serde_json::json!(4);
+            }),
+            ("4 resampled indices but sir.settings.resamples is 5", &|v| {
+                v["sir"]["settings"]["resamples"] = serde_json::json!(5);
+            }),
+            ("dofv has 2 entries for 3 draws", &|v| {
+                v["sir"]["diagnostics"]["dofv"].as_array_mut().unwrap().pop();
+            }),
+            ("outcome has 2 entries for 3 draws", &|v| {
+                v["sir"]["diagnostics"]["outcome"].as_array_mut().unwrap().pop();
+            }),
+            ("draws_packed[1] has 1 values but columns describes 2", &|v| {
+                v["sir"]["diagnostics"]["draws_packed"][1].as_array_mut().unwrap().pop();
+            }),
+            ("resampled index 3 names no draw of 3", &|v| {
+                v["sir"]["diagnostics"]["resampled_indices"][2] = serde_json::json!(3);
+            }),
+        ];
+        for (want, edit) in cases {
+            match load(edit) {
+                Err(FitrxError::Corrupt(msg)) => {
+                    assert!(msg.contains("sir.diagnostics: ") && msg.contains(want), "{msg}")
+                }
+                other => panic!("{want}: expected Corrupt, got {:?}", other.map(|_| ())),
+            }
+        }
+        let mut d = serde_json::to_value(r.sir_diagnostics.as_ref().unwrap()).unwrap();
+        d["log_weight"][1] = serde_json::json!("Inf");
+        let err = serde_json::from_value::<crate::estimation::sir_settings::SirDiagnostics>(d)
+            .expect_err("an unknown token must not load");
+        assert!(err.to_string().contains(r#"got "Inf""#), "{err}");
+    }
+
     /// A SIR record with every field, and every enum, off its default — so a
     /// wire that dropped a field, or decoded a token to the default, differs.
-    fn off_default_sir_settings() -> crate::estimation::sir::SirSettings {
-        crate::estimation::sir::SirSettings {
+    fn off_default_sir_settings() -> crate::estimation::sir_settings::SirSettings {
+        crate::estimation::sir_settings::SirSettings {
             samples: 321,
             resamples: 123,
             seed: 4242,
             df: 3.0,
             scale: crate::types::SirScale::Natural,
             keep_samples: true,
+            keep_diagnostics: false,
             scoring: off_default_scoring_settings(),
         }
     }
@@ -5490,7 +5955,7 @@ mod tests {
             inner_restarts: 4,
             inner_screen: 7,
             inner_twin_seed: false,
-            inner_kick: false,
+            inner_kick: crate::types::InnerKick::Never,
             mu_referencing: false,
             n_agq: 5,
             inner_optimizer: crate::types::InnerOptimizer::NelderMead,
@@ -5525,7 +5990,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sir_settings.fitrx");
         let r = sir_fit_with_settings();
-        assert_ne!(r.sir_settings, Some(crate::estimation::sir::SirSettings::default()));
+        assert_ne!(r.sir_settings, Some(crate::estimation::sir_settings::SirSettings::default()));
         let p = dummy_population(&["S1", "S2"], 3);
         save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
         let loaded = load_fit(&path).unwrap();
@@ -5604,7 +6069,7 @@ mod tests {
     /// half. Mutations: delete any one check; `> 1.0` for `df`; `1..MAX` for `n_agq`.
     #[test]
     fn sir_settings_out_of_domain_values_are_corrupt() {
-        let max_agq = crate::estimation::agq::MAX_AGQ_NODES;
+        let max_agq = crate::estimation::gauss_hermite::MAX_AGQ_NODES;
         let agq_shows = format!("got {}", max_agq + 1);
         let rows: [(&str, serde_json::Value, serde_json::Value, &str); 6] = [
             ("df", serde_json::json!(0.5), serde_json::json!(1.0), "0.5"),
@@ -5638,7 +6103,7 @@ mod tests {
     /// file exists).
     #[test]
     fn save_fit_refuses_settings_the_reader_would_reject() {
-        type Edit = fn(&mut crate::estimation::sir::SirSettings, bool);
+        type Edit = fn(&mut crate::estimation::sir_settings::SirSettings, bool);
         let rows: [(&str, Edit, &str); 7] = [
             ("df", |s, bad| s.df = if bad { 0.5 } else { 1.0 }, "got 0.5"),
             ("n_agq", |s, bad| s.scoring.n_agq = if bad { 0 } else { 1 }, "got 0"),
@@ -6055,7 +6520,7 @@ mod tests {
         let path = dir.path().join("provenance.fitrx");
         let p = dummy_population(&["S1", "S2"], 3);
         let mut r = minimal_fit_result();
-        let mut settings = crate::api::ReaderSettings::default();
+        let mut settings = crate::types::ReaderSettings::default();
         settings.column_map = vec![("DV".into(), "CONC".into())];
         settings.iov_column = Some("OCC".into());
         settings.ignore_exprs = vec!["TIME > 24".into()];
@@ -7286,6 +7751,8 @@ mod tests {
             ("n_agq", serde_json::json!(0), serde_json::json!(1)),
             ("ode_stiff_abort_after", serde_json::json!(0), serde_json::json!(1)),
             ("inner_optimizer", serde_json::json!("Lbfgs"), serde_json::json!("lbfgs")),
+            ("inner_kick", serde_json::json!("maybe"), serde_json::json!("auto")),
+            ("inner_kick", serde_json::json!(2), serde_json::json!(false)),
             ("gradient_method", serde_json::json!("bogus"), serde_json::json!("fd")),
             ("gradient_method", serde_json::json!("ad"), serde_json::json!("auto")),
             ("nn_l2_lambda", serde_json::json!(-1.0), serde_json::json!(0.0)),
@@ -7301,6 +7768,51 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{field} = {accept} must load: {e:?}"));
             assert!(loaded.scoring_settings.is_some(), "{field}");
         }
+    }
+
+    /// #3219 T1b: `inner_kick` travels as its `[fit_options]` token, and a bundle written
+    /// before #3219 still reads as the fit it records: the old bool `true` is `Always` and
+    /// `false` is `Never`, and a bundle without the key (before #3159) is `Never`, since none of
+    /// those fits kicked by default; only a new bundle carries `auto`. An unknown token does
+    /// not load. Mutations: the missing key read as `Auto` (the enum's `Default` moved), or the
+    /// bool `false` read as `Auto`, each fail their row.
+    #[test]
+    fn inner_kick_round_trips_as_its_token_and_an_old_bundle_reads_as_it_ran() {
+        use crate::types::InnerKick::{Always, Auto, Never};
+        let mut r = minimal_fit_result();
+        let edited = |kick: crate::types::InnerKick, edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut r = r.clone();
+            r.scoring_settings =
+                Some(crate::ScoringSettings { inner_kick: kick, ..off_default_scoring_settings() });
+            let mut value = serde_json::to_value(build_fit_wire(&r)).unwrap();
+            let token = value["scoring_settings"]["inner_kick"].clone();
+            edit(&mut value["scoring_settings"]);
+            let wire: Result<FitWire, _> = serde_json::from_value(value);
+            let read = wire
+                .ok()
+                .and_then(|w| wire_to_fit_result(w, r.subjects.clone(), Vec::new()).ok())
+                .map(|f| f.scoring_settings.expect("record").inner_kick);
+            (token, read)
+        };
+        for (kick, token) in [(Auto, "auto"), (Always, "true"), (Never, "false")] {
+            assert_eq!(edited(kick, &|_| ()), (serde_json::json!(token), Some(kick)), "{kick:?}");
+        }
+        for (old, want) in [(serde_json::json!(true), Always), (serde_json::json!(false), Never)] {
+            let (_, read) = edited(Auto, &|v| v["inner_kick"] = old.clone());
+            assert_eq!(read, Some(want), "old bool {old}");
+        }
+        let (_, read) = edited(Auto, &|v| {
+            v.as_object_mut().unwrap().remove("inner_kick").expect("premise: the key was written");
+        });
+        assert_eq!(read, Some(Never), "a bundle without the key");
+        let (_, read) = edited(Auto, &|v| v["inner_kick"] = "maybe".into());
+        assert_eq!(read, None, "an unknown token loaded");
+        // The same reading where `ScoringSettings` is serialised directly (`FitResult`'s JSON).
+        r.scoring_settings = Some(off_default_scoring_settings());
+        let mut v = serde_json::to_value(r.scoring_settings.as_ref().unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("inner_kick");
+        let back: crate::ScoringSettings = serde_json::from_value(v).unwrap();
+        assert_eq!(back.inner_kick, Never);
     }
 
     /// T8 (#1835): `gradient_method` on the wire, in both records. A bundle written before the
@@ -7847,10 +8359,12 @@ mod tests {
         crate::types::DiscreteObsDiagnostic {
             cmt,
             time,
+            model_time: time,
             dv: 1.0,
             pred: 0.1 + 0.2,
             ipred: 1e-7,
             iwres,
+            row: None,
         }
     }
 
@@ -7890,6 +8404,145 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// #3586: a discrete row's engine time survives the bundle, bit for bit, and the
+    /// reloaded sdtab reads its `TAD` / `TAFD` from it: the trough listed before the dose
+    /// at 26 (engine time one ULP below) reads 12 less that ULP, not 0, and a row past a
+    /// reset (written 10, engine 110) reads 6. A bundle written before the column existed
+    /// still loads, with `NaN` engine times and so blank cells.
+    ///
+    /// Dies on: `MODEL_TIME` not written (the row is a field short); `d.time` written in
+    /// its place (the trough reads 0, the reset row 10); the reader requiring `MODEL_TIME`
+    /// (the old bundle stops loading); the old-header row given any engine time but `NaN`.
+    #[test]
+    fn discrete_model_time_round_trips_into_the_sdtab_tad() {
+        use crate::types::{DiscreteObsDiagnostic, DoseEvent};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("discrete.fitrx");
+        let dose = |t: f64| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0);
+        let row = |time: f64, model_time: f64| DiscreteObsDiagnostic {
+            model_time,
+            ..discrete_row(3, time, 0.25)
+        };
+        let mut r = minimal_fit_result();
+        r.subjects[0].discrete_rows = vec![row(10.0, 110.0)];
+        r.subjects[1].discrete_rows = vec![row(26.0, 26f64.next_down())];
+        // `minimal_fit_result` holds three Gaussian rows for S1 and two for S2.
+        let mut p = dummy_population(&["S1", "S2"], 3);
+        let s2 = &mut p.subjects[1];
+        (s2.obs_times.pop(), s2.observations.pop(), s2.obs_cmts.pop(), s2.cens.pop());
+        p.subjects[0].doses = vec![dose(0.0), dose(104.0)];
+        p.subjects[0].reset_times = vec![100.0];
+        p.subjects[1].doses = vec![dose(2.0), dose(14.0), dose(26.0)];
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+
+        // `(TAD, TAFD)` bits of the discrete rows, which follow the five Gaussian rows.
+        let cells = |fit: &FitResult| -> Vec<(u64, u64)> {
+            let cols = crate::io::output::sdtab(fit, &p);
+            let get = |n: &str| cols.iter().find(|(c, _)| c == n).expect(n).1[5..].to_vec();
+            get("TAD").iter().zip(get("TAFD")).map(|(a, b)| (a.to_bits(), b.to_bits())).collect()
+        };
+        let back = load_fit(&path).unwrap().fit;
+        for (l, b) in r.subjects.iter().zip(&back.subjects) {
+            assert_eq!(
+                b.discrete_rows[0].model_time.to_bits(),
+                l.discrete_rows[0].model_time.to_bits()
+            );
+            assert_eq!(b.discrete_rows, l.discrete_rows);
+        }
+        let trough = 26f64.next_down();
+        let want = [(6.0, 6.0), (trough - 14.0, trough - 2.0)];
+        assert_eq!(cells(&back), want.map(|(a, b): (f64, f64)| (a.to_bits(), b.to_bits())));
+
+        // The same bundle as written before #3586: no `MODEL_TIME` column.
+        let old = dir.path().join("old.fitrx");
+        rewrite_bundle(&path, &old, |name, body| {
+            if name != "predictions_discrete.csv" {
+                return Some(body);
+            }
+            let text = String::from_utf8(body).unwrap();
+            let cut: Vec<&str> = text.lines().map(|l| l.rsplit_once(',').unwrap().0).collect();
+            assert!(cut[0].ends_with(",IWRES"), "premise: {}", cut[0]);
+            Some(format!("{}\n", cut.join("\n")).into_bytes())
+        });
+        let old_fit = load_fit(&old).expect("a pre-#3586 bundle loads").fit;
+        for (l, b) in r.subjects.iter().zip(&old_fit.subjects) {
+            assert!(b.discrete_rows[0].model_time.is_nan());
+            let blank =
+                DiscreteObsDiagnostic { model_time: f64::NAN, ..b.discrete_rows[0].clone() };
+            assert_eq!(blank.time, l.discrete_rows[0].time);
+            assert_eq!(blank.iwres, l.discrete_rows[0].iwres);
+        }
+        let nan = f64::NAN.to_bits();
+        assert_eq!(cells(&old_fit), vec![(nan, nan); 2]);
+    }
+
+    /// #3586: the lag-aware `TAD` of both row kinds survives the bundle, bit for bit,
+    /// so a reloaded lag model's sdtab keeps the lag instead of reading the lag-free
+    /// fallback. A fit that never computed it writes no `TAD` column and reloads with both
+    /// vectors empty, so its sdtab still takes the fallback.
+    ///
+    /// Dies on: either `TAD` column not written or not read (a reloaded vector is empty);
+    /// a column written although nothing was computed (the vectors reload as `NaN`s and
+    /// blank the fallback); `per_discrete_tad` read from another field.
+    #[test]
+    fn lagged_tad_round_trips_only_when_computed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = minimal_fit_result();
+        r.subjects[0].discrete_rows = vec![discrete_row(3, 1.5, 0.25)];
+        r.subjects[1].discrete_rows = vec![discrete_row(3, 2.5, 0.25), discrete_row(4, 3.5, 0.25)];
+        let plain = load_fit(&saved(&dir, &r)).unwrap().fit;
+        for s in &plain.subjects {
+            assert!(s.per_obs_tad.is_empty() && s.per_discrete_tad.is_empty());
+        }
+        assert!(!entry_text(&saved(&dir, &r), "predictions.csv").unwrap().contains("TAD"));
+
+        // Values unlike any lag-free TAD, NaN before the first dose included.
+        r.subjects[0].per_obs_tad = vec![f64::NAN, 0.1 + 0.2, 2.5];
+        r.subjects[0].per_discrete_tad = vec![7.25];
+        r.subjects[1].per_obs_tad = vec![1e-7, 26f64.next_down() - 15.5];
+        r.subjects[1].per_discrete_tad = vec![f64::NAN, 3.5];
+        let back = load_fit(&saved(&dir, &r)).unwrap().fit;
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (l, b) in r.subjects.iter().zip(&back.subjects) {
+            assert_eq!(bits(&b.per_obs_tad), bits(&l.per_obs_tad));
+            assert_eq!(bits(&b.per_discrete_tad), bits(&l.per_discrete_tad));
+        }
+    }
+
+    /// #3586: a time-to-event row's engine time and lag-aware `TAD` survive the bundle bit
+    /// for bit; the `TAD` column is written only when it was computed.
+    ///
+    /// Dies on: `MODEL_TIME` or `TAD` not written or not read; `TAD` always written (the
+    /// vector reloads as `NaN`s); either read from another column.
+    #[cfg(feature = "survival")]
+    #[test]
+    fn tte_model_time_and_tad_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut r, p) = tte_fit_911();
+        for (i, row) in r.subjects.iter_mut().flat_map(|s| &mut s.tte_rows).enumerate() {
+            row.model_time = 100.0 + (0.1 + 0.2) * i as f64;
+        }
+        let plain = load_fit(&save_911(&dir, "plain.fitrx", &r, &p)).unwrap().fit;
+        for (got, want) in plain.subjects.iter().zip(&r.subjects) {
+            assert_eq!(tte_bits(&got.tte_rows), tte_bits(&want.tte_rows));
+            assert!(got.per_tte_tad.is_empty(), "no TAD column without a computed TAD");
+        }
+        for (si, s) in r.subjects.iter_mut().enumerate() {
+            s.per_tte_tad =
+                (0..s.tte_rows.len()).map(|k| 7.0 * si as f64 - 0.5 * k as f64).collect();
+        }
+        r.subjects[2].per_tte_tad[0] = f64::NAN;
+        let path = save_911(&dir, "tad.fitrx", &r, &p);
+        let header = entry_text(&path, "predictions_tte.csv").unwrap();
+        assert!(header.lines().next().unwrap().ends_with(",PIT,MODEL_TIME,TAD"), "{header}");
+        let back = load_fit(&path).unwrap().fit;
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (got, want) in back.subjects.iter().zip(&r.subjects) {
+            assert_eq!(tte_bits(&got.tte_rows), tte_bits(&want.tte_rows));
+            assert_eq!(bits(&got.per_tte_tad), bits(&want.per_tte_tad));
+        }
     }
 
     /// #2695 review: the rows outlive a second save, in every build: storing them does not
@@ -7989,25 +8642,25 @@ mod tests {
         crate::types::TteObsDiagnostic {
             cmt: 2,
             time,
+            model_time: time,
             dv,
             coxsnell,
             martingale: 0.1 + 0.2,
             deviance,
             pit: 1e-300,
             npde: f64::NAN,
+            row: None,
         }
     }
 
     /// Every field of a TTE row as bits, so `NaN` compares equal to itself and `-0.0`
     /// differs from `0.0`.
     #[cfg(feature = "survival")]
-    fn tte_bits(rows: &[crate::types::TteObsDiagnostic]) -> Vec<(usize, [u64; 6])> {
+    fn tte_bits(rows: &[crate::types::TteObsDiagnostic]) -> Vec<(usize, [u64; 7])> {
         rows.iter()
             .map(|t| {
-                (
-                    t.cmt,
-                    [t.time, t.dv, t.coxsnell, t.martingale, t.deviance, t.pit].map(f64::to_bits),
-                )
+                let v = [t.time, t.model_time, t.dv, t.coxsnell, t.martingale, t.deviance, t.pit];
+                (t.cmt, v.map(f64::to_bits))
             })
             .collect()
     }
@@ -8072,10 +8725,10 @@ mod tests {
         // ΔH = 0, whose +∞ deviance the bundle writes `inf` where the sdtab leaves it empty.
         let entry = entry_text(&path, "predictions_tte.csv").unwrap();
         let lines: Vec<&str> = entry.lines().collect();
-        assert_eq!(lines[0], "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT");
-        assert_eq!(lines[1], "S1,2,5.0,1.0,-1e-17,0.30000000000000004,-0.0,1e-300");
-        assert_eq!(lines[2], "S1,2,7.5,,0.75,0.30000000000000004,-0.5,1e-300");
-        assert_eq!(lines[5], "S1,2,6.0,1.0,0.0,0.30000000000000004,inf,1e-300");
+        assert_eq!(lines[0], "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,MODEL_TIME");
+        assert_eq!(lines[1], "S1,2,5.0,1.0,-1e-17,0.30000000000000004,-0.0,1e-300,5.0");
+        assert_eq!(lines[2], "S1,2,7.5,,0.75,0.30000000000000004,-0.5,1e-300,7.5");
+        assert_eq!(lines[5], "S1,2,6.0,1.0,0.0,0.30000000000000004,inf,1e-300,6.0");
         assert_eq!(lines.len(), 6);
     }
 
@@ -8145,13 +8798,14 @@ mod tests {
         let path = save_911(&dir, "npde.fitrx", &r, &p);
         let entry = entry_text(&path, "predictions_tte.csv").unwrap();
         let lines: Vec<&str> = entry.lines().collect();
-        assert_eq!(lines[0], "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,NPDE");
-        assert_eq!(lines[1], "S1,2,5.0,1.0,-1e-17,0.30000000000000004,-0.0,1e-300,-1.25");
+        assert_eq!(lines[0], "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,NPDE,MODEL_TIME");
+        assert_eq!(lines[1], "S1,2,5.0,1.0,-1e-17,0.30000000000000004,-0.0,1e-300,-1.25,5.0");
         // The unscored record: an empty ninth cell.
-        assert_eq!(lines[2], "S1,2,7.5,,0.75,0.30000000000000004,-0.5,1e-300,");
+        assert_eq!(lines[2], "S1,2,7.5,,0.75,0.30000000000000004,-0.5,1e-300,,7.5");
         assert_eq!(
             lines[3],
-            "S1,2,2.0,0.0,0.30000000000000004,0.30000000000000004,-0.75,1e-300,0.30000000000000004"
+            "S1,2,2.0,0.0,0.30000000000000004,0.30000000000000004,-0.75,1e-300,\
+             0.30000000000000004,2.0"
         );
         assert_eq!(lines.len(), 6);
 
@@ -8170,12 +8824,206 @@ mod tests {
         }
     }
 
+    /// The fit of the `ROW` tests (#3591): T1's fit with each Gaussian observation and each
+    /// binary and TTE record given a data-file row, one TTE record left without (an empty
+    /// cell).
+    #[cfg(feature = "survival")]
+    fn row_fit_3591() -> (FitResult, Population) {
+        let (mut r, mut p) = tte_fit_911();
+        for (k, s) in p.subjects.iter_mut().enumerate() {
+            s.obs_rows = (0..3).map(|j| 10 * k + j + 1).collect();
+        }
+        r.subjects[0].discrete_rows[0].row = Some(40);
+        r.subjects[0].tte_rows[0].row = Some(41);
+        r.subjects[2].tte_rows[0].row = Some(42);
+        r.subjects[2].tte_rows[2].row = Some(43);
+        (r, p)
+    }
+
+    fn rows_of(fit: &FitResult) -> Vec<Vec<Option<usize>>> {
+        #[cfg(feature = "survival")]
+        let tte = |s: &SubjectResult| s.tte_rows.iter().map(|t| t.row).collect::<Vec<_>>();
+        #[cfg(not(feature = "survival"))]
+        let tte = |_: &SubjectResult| Vec::new();
+        fit.subjects
+            .iter()
+            .map(|s| s.discrete_rows.iter().map(|d| d.row).chain(tte(s)).collect())
+            .collect()
+    }
+
+    /// #3591: `ROW` is a trailing column of `predictions.csv`, `predictions_discrete.csv` and
+    /// `predictions_tte.csv`, an empty cell where a record has none; it loads back onto the
+    /// discrete and TTE rows, survives `save_fit_from_bundle` (no population), and the
+    /// restored fit's sdtab carries the same `ROW` column as the live one.
+    ///
+    /// Dies on: a column not written, written but not read (rows back as `None`), the
+    /// recorded rows dropped by a save from the bundle, an empty cell read as 0.
+    #[cfg(feature = "survival")]
+    #[test]
+    fn roundtrip_row_column() {
+        use crate::io::output::sdtab;
+        let dir = tempfile::tempdir().unwrap();
+        let (r, p) = row_fit_3591();
+        let path = save_911(&dir, "row.fitrx", &r, &p);
+        let preds = entry_text(&path, "predictions.csv").unwrap();
+        let mut lines = preds.lines();
+        assert!(lines.next().unwrap().ends_with(",N_OBS,ROW"));
+        let cells: Vec<String> = lines.map(|l| l.rsplit(',').next().unwrap().to_string()).collect();
+        // The second subject's fit holds two predictions, so its third row is not written.
+        assert_eq!(cells, ["1", "2", "3", "11", "12", "21", "22", "23"]);
+        let discrete = entry_text(&path, "predictions_discrete.csv").unwrap();
+        assert_eq!(
+            discrete.lines().next().unwrap(),
+            "ID,CMT,TIME,DV,PRED,IPRED,IWRES,MODEL_TIME,ROW"
+        );
+        assert!(discrete.lines().nth(1).unwrap().ends_with(",40"));
+        let tte = entry_text(&path, "predictions_tte.csv").unwrap();
+        let tte: Vec<&str> = tte.lines().collect();
+        assert_eq!(tte[0], "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,MODEL_TIME,ROW");
+        assert!(tte[2].ends_with(','), "a record without a row: {}", tte[2]);
+
+        let loaded = load_fit(&path).unwrap().fit;
+        assert_eq!(rows_of(&loaded), rows_of(&r));
+        let (live, back) = (sdtab(&r, &p), sdtab(&loaded, &p));
+        let row_col = |cols: &[(String, Vec<f64>)]| {
+            let v = &cols.iter().find(|(n, _)| n == "ROW").expect("ROW column").1;
+            v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        };
+        assert_eq!(row_col(&back), row_col(&live));
+
+        let again = dir.path().join("again.fitrx");
+        let bytes = std::fs::read(&path).unwrap();
+        save_fit_from_bundle(&loaded, &bytes, &again, SaveFitOptions::default()).unwrap();
+        for entry in ["predictions.csv", "predictions_discrete.csv", "predictions_tte.csv"] {
+            assert_eq!(entry_text(&again, entry), entry_text(&path, entry), "{entry}");
+        }
+    }
+
+    /// #3591: a bundle written without `ROW` (every bundle before it) loads, with every row
+    /// `None` and no `ROW` in the restored sdtab; and a fit with no rows writes the entries it
+    /// always did. Dies on: only the `ROW` header accepted (`Corrupt`), the column always
+    /// written.
+    #[cfg(feature = "survival")]
+    #[test]
+    fn a_bundle_without_row_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (r, p) = row_fit_3591();
+        let path = save_911(&dir, "row.fitrx", &r, &p);
+        let stripped = dir.path().join("stripped.fitrx");
+        let strip = |text: &str| -> String {
+            text.lines().map(|l| &l[..l.rfind(',').unwrap()]).map(|l| format!("{l}\n")).collect()
+        };
+        rewrite_bundle(&path, &stripped, |name, body| match name {
+            "predictions.csv" | "predictions_discrete.csv" | "predictions_tte.csv" => {
+                Some(strip(std::str::from_utf8(&body).unwrap()).into_bytes())
+            }
+            _ => Some(body),
+        });
+        let loaded = load_fit(&stripped).unwrap().fit;
+        assert!(rows_of(&loaded).iter().flatten().all(Option::is_none));
+        let (plain, p0) = tte_fit_911();
+        assert!(crate::io::output::sdtab(&loaded, &p0).iter().all(|(n, _)| n != "ROW"));
+
+        let unrowed = save_911(&dir, "plain.fitrx", &plain, &p0);
+        for entry in ["predictions.csv", "predictions_discrete.csv", "predictions_tte.csv"] {
+            assert_eq!(entry_text(&unrowed, entry), entry_text(&stripped, entry), "{entry}");
+        }
+    }
+
+    /// #3591: `predictions_discrete.csv` reads `ROW` by name, past a column this build does
+    /// not know, in every build (the entry is not `survival`-gated). Dies on: `ROW` read
+    /// by position (the unknown cell is read as the row and refused), an unknown column
+    /// refused.
+    #[test]
+    fn optional_discrete_columns_are_read_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.fitrx");
+        let mut r = minimal_fit_result();
+        r.subjects[0].discrete_rows = vec![discrete_row(3, 1.5, 0.25)];
+        r.subjects[0].discrete_rows[0].row = Some(7);
+        let p = dummy_population(&[r.subjects[0].id.as_str(), r.subjects[1].id.as_str()], 3);
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+        let later = dir.path().join("later.fitrx");
+        rewrite_bundle(&path, &later, |name, body| match name {
+            "predictions_discrete.csv" => {
+                let text = std::str::from_utf8(&body).unwrap();
+                let text = text
+                    .replace(",MODEL_TIME,ROW\n", ",MODEL_TIME,LATER,ROW\n")
+                    .replace(",7\n", ",x,7\n");
+                Some(text.into_bytes())
+            }
+            _ => Some(body),
+        });
+        let loaded = load_fit(&later).unwrap().fit;
+        assert_eq!(loaded.subjects[0].discrete_rows, r.subjects[0].discrete_rows);
+    }
+
+    /// A `ROW` cell that is not a row number is `Corrupt`, naming the entry and the row.
+    #[test]
+    fn a_bad_discrete_row_cell_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.fitrx");
+        let mut r = minimal_fit_result();
+        r.subjects[0].discrete_rows = vec![discrete_row(3, 1.5, 0.25)];
+        r.subjects[0].discrete_rows[0].row = Some(7);
+        let p = dummy_population(&[r.subjects[0].id.as_str(), r.subjects[1].id.as_str()], 3);
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+        let bad = dir.path().join("bad.fitrx");
+        rewrite_bundle(&path, &bad, |name, body| match name {
+            "predictions_discrete.csv" => {
+                let text = std::str::from_utf8(&body).unwrap().replace(",7\n", ",x\n");
+                Some(text.into_bytes())
+            }
+            _ => Some(body),
+        });
+        let msg = load_corrupt(load_fit(&bad));
+        assert!(msg.contains("predictions_discrete.csv: row 1: bad ROW \"x\""), "{msg}");
+    }
+
+    /// #3591: `save_fit_from_bundle` refuses a `predictions.csv` `ROW` cell that is not a row
+    /// number, as the discrete and time-to-event entries do, instead of dropping it from the
+    /// bundle it writes back. `load_fit` does not read that column (the restored Gaussian
+    /// rows come from the population), so the bundle still loads. Dies on: the cell read
+    /// leniently (the save succeeds with the cell empty).
+    #[test]
+    fn a_bad_predictions_row_cell_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.fitrx");
+        let r = minimal_fit_result();
+        let mut p = dummy_population(&[r.subjects[0].id.as_str(), r.subjects[1].id.as_str()], 3);
+        for s in &mut p.subjects {
+            s.obs_rows = (1..=s.obs_times.len()).collect();
+        }
+        save_fit(&r, &p, "src\n", &path, SaveFitOptions::default()).unwrap();
+        let preds = entry_text(&path, "predictions.csv").unwrap();
+        assert!(preds.lines().next().unwrap().ends_with(",ROW"), "premise: {preds}");
+        let bad = dir.path().join("bad.fitrx");
+        rewrite_bundle(&path, &bad, |name, body| match name {
+            "predictions.csv" => {
+                let text = std::str::from_utf8(&body).unwrap();
+                let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+                let cut = lines[2].rfind(',').unwrap();
+                lines[2] = format!("{},x", &lines[2][..cut]);
+                Some(format!("{}\n", lines.join("\n")).into_bytes())
+            }
+            _ => Some(body),
+        });
+        let loaded = load_fit(&bad).unwrap().fit;
+        let bytes = std::fs::read(&bad).unwrap();
+        let again = dir.path().join("again.fitrx");
+        let msg = match save_fit_from_bundle(&loaded, &bytes, &again, SaveFitOptions::default()) {
+            Err(FitrxError::Corrupt(m)) => m,
+            other => panic!("expected Corrupt, got {other:?}"),
+        };
+        assert_eq!(msg, "predictions.csv: row 2: bad ROW \"x\"");
+    }
+
     /// T12 (#1889): a fit with no TTE npde writes the entry it wrote before the score
     /// existed, byte for byte, and an eight-column entry loads with every score NaN,
     /// both the one this build writes and one cut down from a scored bundle.
     ///
-    /// Dies on: the ninth column always written; only the nine-column header accepted
-    /// (the bundle is `Corrupt`); a missing score read as 0.
+    /// Dies on: the `NPDE` column always written; only the full header accepted (the
+    /// bundle is `Corrupt`); a missing score read as 0.
     #[cfg(feature = "survival")]
     #[test]
     fn a_bundle_without_tte_npde_is_unchanged() {
@@ -8184,45 +9032,54 @@ mod tests {
         let path = save_911(&dir, "plain.fitrx", &plain, &p);
         assert_eq!(
             entry_text(&path, "predictions_tte.csv").unwrap(),
-            "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT\n\
-             S1,2,5.0,1.0,-1e-17,0.30000000000000004,-0.0,1e-300\n\
-             S1,2,7.5,,0.75,0.30000000000000004,-0.5,1e-300\n\
-             S1,2,2.0,0.0,0.30000000000000004,0.30000000000000004,-0.75,1e-300\n\
-             S1,2,4.0,1.0,1e-300,0.30000000000000004,0.5,1e-300\n\
-             S1,2,6.0,1.0,0.0,0.30000000000000004,inf,1e-300\n"
+            "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT,MODEL_TIME\n\
+             S1,2,5.0,1.0,-1e-17,0.30000000000000004,-0.0,1e-300,5.0\n\
+             S1,2,7.5,,0.75,0.30000000000000004,-0.5,1e-300,7.5\n\
+             S1,2,2.0,0.0,0.30000000000000004,0.30000000000000004,-0.75,1e-300,2.0\n\
+             S1,2,4.0,1.0,1e-300,0.30000000000000004,0.5,1e-300,4.0\n\
+             S1,2,6.0,1.0,0.0,0.30000000000000004,inf,1e-300,6.0\n"
         );
         let loaded = load_fit(&path).unwrap().fit;
         assert!(loaded.subjects.iter().all(|s| s.tte_rows.iter().all(|t| t.npde.is_nan())));
         assert_eq!(loaded.subjects.iter().map(|s| s.tte_rows.len()).sum::<usize>(), 5);
 
-        // A scored bundle with its ninth column cut off by hand: the pre-#1889 shape.
+        // A scored bundle with its last two columns (NPDE, MODEL_TIME) cut off by hand: the
+        // pre-#1889 shape, whose engine times read back NaN.
         let (scored, p) = tte_fit_1889();
-        let nine = save_911(&dir, "scored.fitrx", &scored, &p);
+        let ten = save_911(&dir, "scored.fitrx", &scored, &p);
         let eight = dir.path().join("eight.fitrx");
-        rewrite_bundle(&nine, &eight, |name, body| {
+        rewrite_bundle(&ten, &eight, |name, body| {
             if name != "predictions_tte.csv" {
                 return Some(body);
             }
             let text = String::from_utf8(body).unwrap();
             let mut out = String::new();
             for line in text.lines() {
-                out.push_str(&line[..line.rfind(',').unwrap()]);
+                let cut = line.rsplitn(3, ',').last().unwrap();
+                out.push_str(cut);
                 out.push('\n');
             }
             Some(out.into_bytes())
         });
         let loaded = load_fit(&eight).unwrap().fit;
         for (si, (got, want)) in loaded.subjects.iter().zip(&scored.subjects).enumerate() {
-            assert_eq!(tte_bits(&got.tte_rows), tte_bits(&want.tte_rows), "subject {si}");
+            let unknown: Vec<_> = want
+                .tte_rows
+                .iter()
+                .map(|t| crate::types::TteObsDiagnostic { model_time: f64::NAN, ..t.clone() })
+                .collect();
+            assert_eq!(tte_bits(&got.tte_rows), tte_bits(&unknown), "subject {si}");
             assert!(got.tte_rows.iter().all(|t| t.npde.is_nan()), "subject {si}");
         }
     }
 
-    /// T13 (#1889): any header but the two accepted ones is `Corrupt`, and the message
-    /// names both.
+    /// T13 (#1889): a header whose fixed columns are short or renamed, or that has an empty
+    /// or a repeated name, is `Corrupt`, and the message says which. Optional columns are
+    /// read by name since #3591, so an unknown one is not refused (see
+    /// `optional_tte_columns_are_read_by_name`).
     ///
-    /// Dies on: any header starting with the eight columns accepted (the ten-column
-    /// and the misnamed ninth); the message naming one header only.
+    /// Dies on: a header short of the eight columns, or with a renamed eighth, accepted; an
+    /// empty or a repeated name accepted.
     #[cfg(feature = "survival")]
     #[test]
     fn other_tte_headers_are_corrupt() {
@@ -8231,12 +9088,14 @@ mod tests {
         let good = save_911(&dir, "good.fitrx", &r, &p);
         let edited = dir.path().join("edited.fitrx");
         let eight = "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE,PIT";
-        for header in [
-            "ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE".to_string(),
-            format!("{eight},NPDE,NPD"),
-            format!("{eight},NPD"),
-            format!("{eight}X"),
-            format!("{eight},"),
+        let prefix = |h: &str| {
+            format!("header {h:?}, expected {eight:?} followed by optional named columns")
+        };
+        for (header, why) in [
+            ("ID,CMT,TIME,DV,COXSNELL,MARTINGALE,DEVIANCE".to_string(), None),
+            (format!("{eight}X"), None),
+            (format!("{eight},"), Some("has an empty column name".to_string())),
+            (format!("{eight},NPDE,NPDE"), Some("names \"NPDE\" twice".to_string())),
         ] {
             rewrite_bundle(&good, &edited, |name, body| {
                 if name != "predictions_tte.csv" {
@@ -8247,14 +9106,52 @@ mod tests {
                 Some(format!("{header}{rest}").into_bytes())
             });
             let msg = load_corrupt(load_fit(&edited));
-            assert_eq!(
-                msg,
-                format!(
-                    "predictions_tte.csv: header {header:?}, expected {eight:?} or \
-                     \"{eight},NPDE\""
-                ),
-                "header {header:?}"
-            );
+            let want = match why {
+                None => prefix(&header),
+                Some(why) => format!("header {header:?} {why}"),
+            };
+            assert_eq!(msg, format!("predictions_tte.csv: {want}"), "header {header:?}");
+        }
+    }
+
+    /// #3591: `predictions_tte.csv`'s optional columns are read by name, in any order, and
+    /// one this build does not know is skipped, so a column a later ferx adds leaves the
+    /// bundle loadable. Here the order is `ROW`, an unknown `LATER`, `MODEL_TIME`, `NPDE`.
+    ///
+    /// Dies on: optional columns read by position (the scores read the rows), an unknown
+    /// column refused.
+    #[cfg(feature = "survival")]
+    #[test]
+    fn optional_tte_columns_are_read_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut r, p) = row_fit_3591();
+        let (scored, _) = tte_fit_1889();
+        for (s, t) in r.subjects.iter_mut().zip(&scored.subjects) {
+            for (row, src) in s.tte_rows.iter_mut().zip(&t.tte_rows) {
+                row.npde = src.npde;
+            }
+        }
+        let path = save_911(&dir, "both.fitrx", &r, &p);
+        let reordered = dir.path().join("reordered.fitrx");
+        rewrite_bundle(&path, &reordered, |name, body| {
+            if name != "predictions_tte.csv" {
+                return Some(body);
+            }
+            let text = String::from_utf8(body).unwrap();
+            let lines = text.lines().map(|line| {
+                let f: Vec<&str> = line.split(',').collect();
+                assert_eq!(f.len(), 11, "premise: NPDE, MODEL_TIME, ROW in {line:?}");
+                let later = if f[0] == "ID" { "LATER" } else { "x" };
+                format!("{},{},{later},{},{}\n", f[..8].join(","), f[10], f[9], f[8])
+            });
+            Some(lines.collect::<String>().into_bytes())
+        });
+        let loaded = load_fit(&reordered).unwrap().fit;
+        assert_eq!(tte_npde_bits(&loaded), tte_npde_bits(&r));
+        assert_eq!(rows_of(&loaded), rows_of(&r));
+        // The engine time too (#3586).
+        for (got, want) in loaded.subjects.iter().zip(&r.subjects) {
+            assert_eq!(tte_bits(&got.tte_rows), tte_bits(&want.tte_rows));
         }
     }
 
@@ -8360,7 +9257,7 @@ mod tests {
             lines[1].truncate(cut);
             Some(lines.join("\n") + "\n")
         });
-        assert!(short.contains("fields, expected 8"), "{short}");
+        assert!(short.contains("fields, expected 9"), "{short}");
         let bad_header = load_with(&|csv| Some(csv.replacen("PIT", "PITT", 1)));
         assert!(bad_header.contains("header"), "{bad_header}");
 

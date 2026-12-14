@@ -29,6 +29,8 @@
 //! under SAEM — they are held at their initial values and a warning is emitted;
 //! everything else (class-switched θ, Ω overrides, constant/covariate mixing) is
 //! estimated.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use crate::estimation::mixture::combine_subject;
 use crate::estimation::saem::MixtureMuRefPair;
@@ -65,6 +67,9 @@ pub(crate) struct SaemMixture {
     /// Per-class per-eta SA sufficient statistic for the Ω-override diagonals,
     /// `s2_diag[class][eta]`.
     pub s2_diag: Vec<Vec<f64>>,
+    /// The ETAs a density group covers (#1716), whose class overrides take the density
+    /// M-step instead of the Gaussian statistic.
+    pub density_etas: Vec<usize>,
     /// Held (initial) values of the σ overrides, keyed `(class, sigma_index)`.
     pub sigma_override_init: HashMap<(usize, usize), f64>,
     /// Initial values of the Ω-override diagonals, keyed `(class, eta_index)`.
@@ -153,6 +158,11 @@ impl SaemMixture {
             classes: vec![0usize; n_subjects],
             rbar,
             s2_diag,
+            density_etas: model
+                .eta_densities
+                .iter()
+                .flat_map(|d| d.etas().iter().copied())
+                .collect(),
             sigma_override_init,
             omega_override_init,
             omega_stat_active: false,
@@ -202,7 +212,7 @@ impl SaemMixture {
                 base_omega.diagonal,
                 base_omega.free_mask.clone(),
             )
-            .with_block_declared(base_omega.block_declared.clone());
+            .with_block_declared(base_omega.block_declared().clone());
         }
         // Restore σ overrides to their held init values.
         for (&(c, s), &v) in &self.sigma_override_init {
@@ -223,7 +233,9 @@ impl SaemMixture {
         let addrs = self.mp.omega_override_addr.clone();
         let fixed = self.mp.omega_override_fixed.clone();
         for (idx, &(c, j)) in addrs.iter().enumerate() {
-            if fixed[idx] {
+            // A density ETA's class ω (#1716) has no Gaussian statistic: its own M-step
+            // (`saem` Step 3c) sets `s2_diag` for it.
+            if fixed[idx] || self.density_etas.contains(&j) {
                 continue;
             }
             let mut sum = 0.0;

@@ -10,6 +10,8 @@
 //! propensity-matched pool's η, κ), `simulate_adaptive` (η, κ, and the verifier's κ
 //! re-draw) and the NPDE reference (η, κ). Each was killed by pointing that one site
 //! back at `.chol`; the PR body lists which test died for which site.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use super::*;
 use crate::parser::model_parser::parse_model_string;
@@ -143,7 +145,7 @@ fn assert_rows_bit_equal(
 #[test]
 fn positive_definite_omega_draws_from_chol_unchanged() {
     let om = OmegaMatrix::from_diagonal(&[0.09, 0.04], vec!["A".into(), "B".into()]);
-    assert!(om.sim_chol.is_none());
+    assert!(om.sim_chol().is_none());
     let f = om.sim_draw_factor(Some(&om), &[true, true]);
     assert!(std::ptr::eq(&*f, &om.chol), "a PD Ω must borrow `chol`, not rebuild it");
 }
@@ -185,7 +187,7 @@ fn indefinite_omega_without_a_zero_row_keeps_drawing_from_chol() {
     // so the draw falls back to the regularised `chol` as before.
     let m = DMatrix::from_row_slice(2, 2, &[0.0, 0.01, 0.01, 0.09]);
     let om = OmegaMatrix::from_matrix(m, vec!["A".into(), "B".into()], false);
-    assert!(om.sim_chol.is_none());
+    assert!(om.sim_chol().is_none());
     assert!(std::ptr::eq(&*om.sim_draw_factor(None, &[]), &om.chol));
 }
 
@@ -231,7 +233,7 @@ fn a_fit_carried_fix_zero_is_recovered_from_the_declaration() {
 
     // (a) through the fit's own pack/unpack: `from_chol_factor`, no `sim_chol`.
     let fitted = unpack_params(&pack_params(declared), declared);
-    assert!(fitted.omega.sim_chol.is_none());
+    assert!(fitted.omega.sim_chol().is_none());
     assert!(fitted.omega.matrix[(0, 0)] > 0.0, "the fit carries the floor, not 0");
     // How far the unpack path lands from the floor: `exp(ln 1e-4)²` is 10 ULP above 1e-8
     // (measured, macOS arm64 and Linux aarch64). `SIM_ZERO_RECOVERY_CEILING` (2e-8) clears
@@ -339,7 +341,11 @@ fn simulate_with_uncertainty_draws_a_fit_carried_fix_zero_as_zero() {
         // An ordinary σ: the shared 1e-10 sits below the σ rail, where the asymptotic
         // sampler rejects every draw. σ never reaches IPRED.
         .replace("sigma PROP ~ 1e-10 (sd)", "sigma PROP ~ 0.04");
-    let m = parse_model_string(&src).expect("#1605 FIX-θ fixture parses");
+    // The placeholder is the model's only η, which the parser would remove (#3381).
+    let m = {
+        let _keep = crate::parser::model_parser::KeepZeroFixEtas::on();
+        parse_model_string(&src).expect("#1605 FIX-θ fixture parses")
+    };
     let fit = super::simulate_with_uncertainty_tests::synthetic_fit(&m.default_params);
     // The fit carries the floor, not 0 — so this run reaches the recovery branch, not
     // `sim_chol`.

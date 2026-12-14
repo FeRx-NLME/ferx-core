@@ -184,6 +184,21 @@ fn check_plan(suite: &str, unit: &[&str], expected: &[String], n: usize, p: usiz
             x.shard
         );
         assert!(x.skips.is_empty(), "{tag}: a filtered lib part also skips");
+        // libtest filters are SUBSTRINGS. A filter that is the bare `tests::` (from a
+        // crate-root `tests::x` in the weights) is a substring of every inline test
+        // module path, `a::tests::x` and `a_tests::x`, so it pulled nearly the whole
+        // unit bundle into one part: core 1/6 ran 6821 tests in 40+ min while the
+        // other part ran 199.
+        for f in &x.filters {
+            for probe in ["estimation::profile::tests::x", "api::nested_levels_tests::x"] {
+                assert!(
+                    !(probe.contains(f.as_str()) && !probe.starts_with(f.as_str())),
+                    "{tag}: the filter `{f}` on shard {} matches `{probe}` in the middle of \
+                     its path, so it selects modules it does not name",
+                    x.shard
+                );
+            }
+        }
     }
     let union: BTreeSet<_> = named.iter().flat_map(|x| x.filters.iter().cloned()).collect();
     let skipped: BTreeSet<_> = rest.skips.iter().cloned().collect();
@@ -1369,39 +1384,6 @@ fn the_nn_leg_runs_exactly_the_listed_binaries_and_the_lib() {
     assert!(body.contains("ferx-core/nn"), "the nn job does not turn `nn` on");
 }
 
-/// The canakinumab fetch keys on the planner: the anchor runs on exactly one shard
-/// at every N, and an unknown target is an error, not a silent `false`.
-#[test]
-fn has_target_finds_the_one_shard_running_a_target() {
-    for n in 1..=6 {
-        let hits: Vec<usize> = (1..=n)
-            .filter(|k| {
-                let out = shard_tool(
-                    &[
-                        "has-target",
-                        "slow",
-                        &k.to_string(),
-                        &n.to_string(),
-                        "--lib-parts",
-                        "1",
-                        "mbma_canakinumab_case_study",
-                    ]
-                    .map(|s| s.to_string()),
-                );
-                assert!(out.status.success());
-                match String::from_utf8_lossy(&out.stdout).trim() {
-                    "present=true" => true,
-                    "present=false" => false,
-                    other => panic!("has-target printed `{other}`"),
-                }
-            })
-            .collect();
-        assert_eq!(hits.len(), 1, "N={n}: the anchor is on shards {hits:?}");
-    }
-    let out = shard_tool(&["has-target", "slow", "1", "4", "no_such_target"].map(str::to_owned));
-    assert!(!out.status.success(), "an unknown target read as a plain `false`");
-}
-
 /// T13. `weights` reads a log fetched with `gh run view --log`, which writes colour
 /// codes in caret form (`^[[32m`) and prefixes every line with `job<TAB>step<TAB>`
 /// before the timestamp. The fixture is 38 lines of the `3b70b24b` core log. Each
@@ -1435,4 +1417,42 @@ fn weights_parse_a_gh_log() {
         body.iter().any(|l| l.ends_with(" lib:estimation::agq")),
         "no per-module unit-test weight — the timestamps were not read:\n{text}"
     );
+}
+
+/// Build args that select no package run both engine crates (#3041). The endpoints job's
+/// args name none, and a root-only `cargo llvm-cov` builds `ferx-model` as a dependency but
+/// never runs its unit tests. Every call, the report included, must carry the selection;
+/// args that do select (`--workspace`, the core job's) are pinned unchanged by the test above.
+#[test]
+fn unselected_build_args_run_both_engine_crates() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ci_test_shards_engine_crates");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("calls.txt");
+    let fake = dir.join("cargo");
+    std::fs::write(&fake, format!("#!/bin/sh\necho \"$*\" >> '{}'\nexit 0\n", log.display()))
+        .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = Command::new("python3")
+        .arg(repo_root().join("tools/ci-test-shard.py"))
+        .args(["run", "endpoints", "1", "2", "--lib-parts", "1", "--output", "out.info", "--"])
+        .args(["--no-default-features", "--features", "ci,markov,nn", "--profile", "ci-cov"])
+        .env("CI_TEST_SHARD_CARGO", &fake)
+        .current_dir(repo_root())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let calls: Vec<String> =
+        std::fs::read_to_string(&log).unwrap().lines().map(str::to_owned).collect();
+    assert!(calls.len() >= 2, "a unit invocation and the report: {calls:#?}");
+    for call in &calls {
+        assert!(
+            call.contains(" -p ferx-core -p ferx-model --no-default-features "),
+            "`{call}` does not select both engine crates"
+        );
+    }
 }

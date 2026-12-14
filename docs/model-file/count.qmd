@@ -45,7 +45,12 @@ The constant `ln Γ(k+1)` is kept, so the OFV is the full `−2 log L` — NONME
 
 Every expression reads the same namespace as a `[binary_model]` predictor: θ, η,
 covariates (each record's own value, as a `$PRED` reads the current record), values from
-`[individual_parameters]`, and `TIME`. A count-only model needs no `[structural_model]`,
+`[individual_parameters]`, and `TIME`. It does **not** read PK states: a mean or size
+that names an ODE state or a closed-form compartment (`log_lambda = … central / V`),
+directly or through an `[individual_parameters]` value it reads, is refused when the
+model is parsed, with `E_ENDPOINT_READS_STATE`. Compute an exposure summary from
+parameters and covariates in `[individual_parameters]` instead (`AUC = DOSE / CL`) and
+read that. A count-only model needs no `[structural_model]`,
 `[error_model]` or `[individual_parameters]` block. `r` is an ordinary θ — write
 `r = R` with `theta R(5, 0.01, 1000)`, or put a covariate or random effect on it.
 A θ level block (`theta PLACEBO[STUDY, TIME](0.0)`) read bare in the mean is scored at
@@ -146,9 +151,20 @@ grid, so a `[simulation]` block needs `times`.
 `predict_categorical()` returns `Prediction::Rate { lambda, size }` for a count record
 (`size` is `None` for a Poisson endpoint); `Prediction::prob(k)` turns it into `P(Y = k)`.
 
+**From R (ferx-r).** As for a binary endpoint, R has no binding over `predict_categorical()`
+yet (FeRx-NLME/ferx-r#274, planned for 0.6.0). `ferx_simulate()` returns each count
+record's draw in `DV_SIM` and its mean `λ` in `IPRED`. Over replicates, the mean of either
+(or `mean(DV_SIM == k)` for `P(Y = k)`) is averaged over the random effects, so it is
+neither the `PRED` nor the `IPRED` of the sdtab below. For a VPC, since
+FeRx-NLME/ferx-r#868 (after ferx-r 0.4.0) `ferx_vpc()` draws percentiles of the count
+through `vpc::vpc()`. On a fit with more than one continuous, binary or count endpoint,
+pick it with `cmt =`; `?ferx_vpc` lists the other options.
+
 ## Diagnostics (sdtab)
 
 A count endpoint contributes one sdtab row per record: `DV` the count, `PRED` the mean at
 `η = 0`, `IPRED` the mean at the subject's EBE, and `IWRES` the Pearson residual
-`(k − λ)/√Var` (`Var = λ`, or `λ + λ²/r`). `CWRES` is blank, as for a binary record. The
-rows round-trip through `.fitrx` with the binary ones.
+`(k − λ)/√Var` (`Var = λ`, or `λ + λ²/r`). `CWRES` is blank, as for a binary record.
+`TAFD`, `TAD` and `OCC` are filled as on a binary record
+([sdtab](../estimation/categorical.qmd#diagnostics-sdtab)). The rows round-trip through
+`.fitrx` with the binary ones.

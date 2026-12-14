@@ -27,6 +27,8 @@
 
 use crate::estimation::parameterization::compute_mu_k;
 use crate::types::{CompiledModel, EstimationMethod, FitOptions, ModelParameters, Population};
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 use nalgebra::{DMatrix, DVector};
 
 /// The factor `reltol` and `abstol` are multiplied by for the re-solve: one decade, as the
@@ -250,6 +252,10 @@ fn rescore_counted(
     let warm = crate::estimation::outer_optimizer::joint_warm_starts(eta_hats, kappas);
     let policy = InnerSolvePolicy {
         seed: InnerHessianSeed::for_options(options),
+        // The check re-scores the fit's own EBEs at a tighter tolerance: `auto` does not kick
+        // here (#3219), so its cost stays the unkicked solve's and it measures tolerance
+        // sensitivity, not a second mode.
+        settling: true,
         ..InnerSolvePolicy::for_stage(options, model)
     }
     .with_prev_etas(PrevEtas::Solved);

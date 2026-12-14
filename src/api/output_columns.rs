@@ -1,9 +1,12 @@
 //! Extracted verbatim from `api/mod.rs` (production peel). See the module-
 //! doc / Key Modules table for the split rationale.
 use super::*;
-use crate::cold_sort::ColdSort;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 use nalgebra::DVector;
 use std::collections::HashMap;
+
+pub(crate) use crate::ode::predictions::trapezoid;
 
 /// Time after the most recent **absorbed** dose at time `t` (SS-aware), shifting
 /// each dose by its own lag from `dose_lagtimes`. Missing entries — a slice
@@ -30,8 +33,18 @@ use std::collections::HashMap;
 /// This is the lag-aware column those values populate.
 pub(crate) use crate::model_checks::{is_mixture_class_column, output_echo_columns, MIXNUM_COLUMN};
 
+/// One subject's lag-aware `TAD` per row kind, each parallel to its rows (#3586).
+struct RowTads {
+    obs: Vec<f64>,
+    discrete: Vec<f64>,
+    #[cfg(feature = "survival")]
+    tte: Vec<f64>,
+}
+
 fn tad_at_time(subject: &Subject, t: f64, dose_lagtimes: &[f64]) -> f64 {
-    crate::dosing::tad_at(&subject.doses, dose_lagtimes, t)
+    // The doses of `t`'s restart period only (#3611).
+    let (doses, lags) = subject.period_doses(t, dose_lagtimes);
+    crate::dosing::tad_at(&doses, &lags, t)
 }
 
 /// Compute TAFD (time after first dose) and TAD (time after last dose, SS-aware)
@@ -50,32 +63,10 @@ pub fn tafd_tad_for_subject(
     subject: &Subject, obs_idx: usize, dose_lagtimes: &[f64],
 ) -> (f64, f64) {
     let obs_time = subject.obs_times[obs_idx];
-    let first_dose_time = subject.occasion_first_dose_time(obs_time);
-    let tafd = if first_dose_time.is_finite() { obs_time - first_dose_time } else { f64::NAN };
+    // The sdtab's own TAFD, shared with the endpoint rows (#3586).
+    let tafd = subject.sdtab_tafd_at(obs_time);
     let tad = tad_at_time(subject, obs_time, dose_lagtimes);
     (tafd, tad)
-}
-
-/// Trapezoid integration over (time, value) pairs.
-/// Observation times are not guaranteed to be sorted (preserved in input row
-/// order), so sort by time before integrating to prevent negative dt windows.
-///
-/// `pub(crate)` so the reactive driver's window AUC (`auc_target_attainment`, #391
-/// S2.5b, #943) shares this one implementation rather than carrying a second copy of
-/// the rule. The sort is stable, so two nodes at one time — the value a break found and
-/// the value it left — keep their order and form a zero-width panel.
-pub(crate) fn trapezoid(points: &[(f64, f64)]) -> f64 {
-    if points.len() < 2 {
-        return f64::NAN;
-    }
-    let mut sorted = points.to_vec();
-    sorted.cold_sort_by(&|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    let mut auc = 0.0;
-    for w in sorted.windows(2) {
-        let dt = w[1].0 - w[0].0;
-        auc += dt * (w[0].1 + w[1].1) * 0.5;
-    }
-    auc
 }
 
 /// One dense readout's `[derived]` context: its governing record's covariates, full
@@ -206,19 +197,19 @@ fn aggregate_readouts(
 }
 
 /// The value an `[output]` echo column `name` reads at one row: the row's covariates
-/// first, then its individual parameters, each matched by `derived_match` (#3476), the
+/// first, then its individual parameters, each matched by `column_match` (#3476), the
 /// rule `[derived]` reads use. The key spelt as written wins, else the single key
 /// `name` is the all-upper or all-lower spelling of; never a `HashMap`'s iteration
 /// order, which gave `WT` and `wt` a per-row random winner. An ambiguous source reads
 /// `NaN` and stops there (validation refuses that name before any run); no match in
 /// either source reads `NaN`.
 fn echo_value(cov: &HashMap<String, f64>, indiv: &HashMap<String, f64>, name: &str) -> f64 {
-    use crate::parser::model_parser::{derived_match, DerivedMatch};
+    use crate::columns::{column_match, ColumnMatch};
     for source in [cov, indiv] {
-        match derived_match(source.iter().map(|(k, &v)| (k.as_str(), v)), name) {
-            DerivedMatch::One(v) => return v,
-            DerivedMatch::Ambiguous(_) => return f64::NAN,
-            DerivedMatch::None => {}
+        match column_match(source.iter().map(|(k, &v)| (k.as_str(), v)), name) {
+            ColumnMatch::One(v) => return v,
+            ColumnMatch::Ambiguous(_) => return f64::NAN,
+            ColumnMatch::None => {}
         }
     }
     f64::NAN
@@ -248,7 +239,7 @@ pub(crate) fn compute_extra_output_columns(
         population.subjects.len(),
         "`values` must hold the same subjects as `population` (#3456)"
     );
-    let per_subject = |si: usize| -> (Vec<f64>, Vec<(String, Vec<f64>)>) {
+    let per_subject = |si: usize| -> (RowTads, Vec<(String, Vec<f64>)>) {
         let sr = &subjects[si];
         let mut cols: Vec<(String, Vec<f64>)> = Vec::new();
         // `MIXNUM` is 1-based; `mixest` is the 0-based fitted class.
@@ -392,15 +383,11 @@ pub(crate) fn compute_extra_output_columns(
         let (session_obs, session_shift): (Vec<Vec<usize>>, Vec<f64>) = {
             let mut groups: Vec<Vec<usize>> = vec![Vec::new(); n_sessions];
             for j in 0..n_obs {
-                // 1e-9: datareader inserts RESET_SEGMENT_GAP = 1.0 h between
-                // sessions, so no real observation lands within 1e-9 h of a
-                // reset boundary.  Larger than the ±1e-12 used for integral
-                // window filters, which must match exact user-supplied endpoints.
-                let s = subject
-                    .reset_times
-                    .iter()
-                    .filter(|&&r| r <= subject.obs_times[j] + 1e-9)
-                    .count();
+                // Exact: a reset tied with the observation before it runs 1e-10 h
+                // after it (`RESET_TIE_GAP`, #3470), so any tolerance at or above that
+                // would put the pre-reset trough in the next session. A row after the
+                // reset shares its engine time, so `<=` keeps it in the new session.
+                let s = subject.reset_times.iter().filter(|&&r| r <= subject.obs_times[j]).count();
                 groups[s].push(j);
             }
             let shifts: Vec<f64> = groups
@@ -1196,15 +1183,29 @@ pub(crate) fn compute_extra_output_columns(
         }
         // Per-obs TAD (with individual lagtime) goes back with the columns so output.rs
         // can use it for the mandatory TAD column without re-evaluating PK parameters.
-        (per_obs_tad, cols)
+        // Each binary / count / time-to-event row's TAD from the same engine, at the row's
+        // engine time, which carries the record-order tie (#3586). Parallel to the rows.
+        let tad_at = |t: f64| tad_at_time(subject, t, &dose_lagtimes);
+        let tads = RowTads {
+            obs: per_obs_tad,
+            discrete: sr.discrete_rows.iter().map(|row| tad_at(row.model_time)).collect(),
+            #[cfg(feature = "survival")]
+            tte: sr.tte_rows.iter().map(|row| tad_at(row.model_time)).collect(),
+        };
+        (tads, cols)
     };
     // One subject per task (#3458): each reads only its own `SubjectResult` and the
     // shared inputs, and the mixture class guard is entered inside the task, on the
     // thread that evaluates. Results are written back in subject order.
     let per_subject_cols =
         crate::pool::install_on_engine_pool(|| crate::par::map(subjects.len(), per_subject));
-    for (sr, (per_obs_tad, cols)) in subjects.iter_mut().zip(per_subject_cols) {
-        sr.per_obs_tad = per_obs_tad;
+    for (sr, (tads, cols)) in subjects.iter_mut().zip(per_subject_cols) {
+        sr.per_obs_tad = tads.obs;
+        sr.per_discrete_tad = tads.discrete;
+        #[cfg(feature = "survival")]
+        {
+            sr.per_tte_tad = tads.tte;
+        }
         sr.extra_columns.extend(cols);
     }
 }

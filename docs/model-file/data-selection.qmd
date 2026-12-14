@@ -103,9 +103,18 @@ of the CSV).  An entirely excluded subject does not appear in any output.
 | `CENS` | numeric | |
 | `II`   | numeric | |
 | `SS`   | numeric | |
-| any covariate column | numeric, or string via `==`/`!=` | case-insensitive (`BW`, `bw`, `Bw` all match); a non-numeric label column (e.g. NONMEM's comment flag `C`) is compared as a raw string — see [Comment-flag column](#comment-flag-column-ignorec) |
+| any covariate column | numeric, or string via `==`/`!=` | the header spelt as written, else its all-upper- or all-lower-case spelling — see below; a non-numeric label column (e.g. NONMEM's comment flag `C`) is compared as a raw string — see [Comment-flag column](#comment-flag-column-ignorec) |
 
-Column names in expressions are case-insensitive.
+The standard column names above are case-insensitive (`Time`, `time`, `TIME`).
+A covariate column name reads the header spelt exactly as written; otherwise
+the single header it is the all-upper- or all-lower-case spelling of, the same
+rule as `[derived]`. So `BW >= 30` reads a `BW` column, or a `bw` column when
+there is no `BW`, but `Bw >= 30` reads neither (a `W_FILTER_COLUMN_ABSENT`
+warning names it). When the dataset has both `BW` and `bw`, `BW` reads `BW` and
+`bw` reads `bw`. When two headers match a name only by case and neither is spelt
+as written (`Bw` and `bW` for `BW`), the read is refused before any row is read
+with `E_FILTER_AMBIGUOUS_COLUMN`: write one of them as it is spelt. The
+`[covariates]` block does not change which header a condition reads ([#3493](https://github.com/FeRx-NLME/ferx-core/issues/3493)).
 
 ### Missing and unreadable cells
 

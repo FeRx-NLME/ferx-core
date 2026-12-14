@@ -109,8 +109,9 @@ const ODE_IOV: &str = "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  \
     V  = TVV\n[structural_model]\n  ode(obs_cmt=central, states=[central])\n[odes]\n  \
     d/dt(central) = -CL/V * central\n[error_model]\n  DV ~ proportional(PROP)\n";
 
-/// `E_SIMULATE_HORIZON` (the `SimulateOptions` value), `E_PROPENSITY_INPUT` and
-/// `E_PARAM_SHAPE` on a missing Ω~IOV~ — the rows with no endpoint feature.
+/// `E_SIMULATE_HORIZON` (the `SimulateOptions` value), `E_PROPENSITY_INPUT`,
+/// `E_PARAM_SHAPE` on a missing Ω~IOV~ and `E_NPDE_INPUT` — the rows with no endpoint
+/// feature.
 #[test]
 fn simulate_option_and_input_refusals_carry_their_codes() {
     let iv = parse_model_string(ONE_CPT_IV).expect("parse");
@@ -241,6 +242,21 @@ fn simulate_option_and_input_refusals_carry_their_codes() {
              compute posthoc etas); subject '8' has non-finite DV values. A `DV = .` \
              design template carries NaN placeholders — match against the observed \
              dataset instead",
+        ),
+        row(
+            "npde, nsim = 0 (#3573)",
+            crate::stats::npde::compute_npde_npd(
+                &iv,
+                &population_of(vec![observed("1", &[1.0])], &[]),
+                p,
+                0,
+                Some(1),
+                None,
+                None,
+            ),
+            "E_NPDE_INPUT",
+            None,
+            "compute_npde_npd: `nsim` must be at least 1.",
         ),
         row(
             "Ω_IOV missing (#1019)",

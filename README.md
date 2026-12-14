@@ -202,4 +202,8 @@ CC BY-NC 4.0 publication and carries that licence instead, so **commercial use
 of that file is not granted**. It is test data only — never linked into the
 `ferx` binary, and excluded from the packaged crate along with its README and
 licence companions, so the published crate carries no CC BY-NC file. See
-[`data/mbma_naproxen.LICENSE`](data/mbma_naproxen.LICENSE).
+[`data/mbma_naproxen.LICENSE`](data/mbma_naproxen.LICENSE). Likewise the test
+fixture `tests/data/mbma_canakinumab/mbma_canakinumab.csv` comes from a
+CC BY-NC-ND 4.0 publication and is included by the authors' permission, not
+under MIT; see
+[`tests/data/mbma_canakinumab/NOTICE.md`](tests/data/mbma_canakinumab/NOTICE.md).

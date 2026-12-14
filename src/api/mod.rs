@@ -2,6 +2,8 @@ use crate::diagnostics::{CheckReport, Diagnostic};
 use crate::io::datareader::{ERR_COV_MISSING_COLUMNS, ERR_COV_NON_NUMERIC};
 use crate::pk;
 use crate::types::*;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 #[cfg(test)]
 use nalgebra::{DMatrix, DVector};
 use std::path::Path;
@@ -54,6 +56,7 @@ mod adaptive_inputs;
 mod adaptive_summary;
 mod fit;
 mod lower_optimum_probe;
+pub(crate) mod ode_abstol;
 mod output_columns;
 pub(crate) mod postfit;
 mod predict;
@@ -90,6 +93,7 @@ pub use adaptive_summary::{
     AdaptiveSummaryRow, AdaptiveSummaryStatistic,
 };
 pub use fit::{fit, fit_from_files};
+pub use ode_abstol::pin_ode_abstol;
 // The fit-scoped pools live at the crate root (#3041); `api` keeps their public paths.
 pub(crate) use crate::pool::install_on_fit_pool;
 pub use crate::pool::{
@@ -104,8 +108,8 @@ pub use crate::levels::{
     theta_level_values, ThetaLevelValue,
 };
 pub(crate) use crate::levels::{bind_from_fit_on, rsr_one_subject_levels_warning};
+pub(crate) use output_columns::compute_extra_output_columns;
 pub use output_columns::tafd_tad_for_subject;
-pub(crate) use output_columns::{compute_extra_output_columns, trapezoid};
 // The fit path reaches these through `kappa_shrinkages` (#1911); the shrinkage tests
 // call them directly.
 pub(crate) use postfit::{
@@ -121,7 +125,7 @@ pub(crate) use postfit::{
     profiled_bound_report, rebuild_warnings_structured, refresh_held_at_bound_report,
     refresh_profiled_bound_report, report_resolved_levels, resolve_covariance_status,
     resolve_sir_fallback, runaway_guard_warning_for, sir_unavailable_warning, solver_stats_scope,
-    stalled_at_init_warning, step_held, with_solver_stats, ContributionSource, SolverStatsPhase,
+    stalled_at_init_warning, with_solver_stats, ContributionSource, SolverStatsPhase,
 };
 #[cfg(test)]
 pub(crate) use postfit::{
@@ -206,8 +210,8 @@ pub(crate) use fit::{
 pub(crate) use fit::{fitted_population, stage_optimizer_request};
 #[cfg(test)]
 pub(crate) use postfit::{
-    diagnostic_details, high_correlation_pairs, packed_guard_side, should_run_sir_fallback,
-    solver_reporting_options, theta_boundary_side, DiagStats,
+    diagnostic_details, fit_reporting_options, high_correlation_pairs, packed_guard_side,
+    should_run_sir_fallback, solver_reporting_options, theta_boundary_side, DiagStats,
 };
 #[cfg(all(test, feature = "survival"))]
 pub(crate) use predict::grid_median_from_cumhaz;
@@ -355,6 +359,9 @@ mod simulation_design_covariates_tests;
 #[cfg(test)]
 #[path = "tests/endpoint_routing_tests.rs"]
 mod endpoint_routing_tests;
+#[cfg(test)]
+#[path = "tests/endpoint_state_read_tests.rs"]
+mod endpoint_state_read_tests;
 
 #[cfg(test)]
 #[path = "tests/referenced_role_column_read_tests.rs"]
@@ -609,10 +616,10 @@ mod adaptive_auc_tv_tests;
 #[path = "tests/adaptive_obs_scale_tests.rs"]
 mod adaptive_obs_scale_tests;
 
-// #2559: a decision the reader's move of a reset put before that reset.
+// #3470: a decision at a tied reset's written TIME runs after that reset.
 #[cfg(test)]
-#[path = "tests/adaptive_moved_reset_tests.rs"]
-mod adaptive_moved_reset_tests;
+#[path = "tests/adaptive_tied_reset_tests.rs"]
+mod adaptive_tied_reset_tests;
 
 // #2756: a monitor's readout reads the TIME as written after a reset that restarts it.
 #[cfg(test)]
@@ -664,10 +671,15 @@ mod adaptive_inputs_tests;
 #[path = "tests/adaptive_uncertainty_tests.rs"]
 mod adaptive_uncertainty_tests;
 
+// #947 C3: the baseline `pk` re-derived from the leaves.
+#[cfg(test)]
+#[path = "tests/adaptive_baseline_pk_tests.rs"]
+mod adaptive_baseline_pk_tests;
+
 // ── Tests: #748 independent adaptive-snapshot correctness check ──────────────
 //
 // The frozen-replay verifier reuses the precomputed snapshots (`eta_occ`,
-// `decision_pk`, `event_pk`) the driver was handed, so it validates their
+// the decision readout, `event_pk`) the driver was handed, so it validates their
 // *consumption*, not their *correctness* — a build-loop that feeds a leaf the
 // wrong covariate / occasion / κ passes it bit-exact. These tests pin the teeth of
 // `verify_adaptive_snapshots`, the independent re-derivation that closes that gap:
@@ -678,6 +690,19 @@ mod adaptive_uncertainty_tests;
 #[cfg(test)]
 #[path = "tests/adaptive_snapshot_verify_tests.rs"]
 mod adaptive_snapshot_verify_tests;
+
+// #947 (S6) C2': each controller dose's `F`, re-derived from primitives and bit-compared
+// with the ledger's `f_applied`, so an `F` the driver took from the wrong PK snapshot
+// fails the run itself rather than only hand-written assertions.
+#[cfg(test)]
+#[path = "tests/adaptive_dose_f_verify_tests.rs"]
+mod adaptive_dose_f_verify_tests;
+
+// #947 (S6) C1: a declarative controller's decisions, replayed from its rules on the logged
+// signals, so a state-machine defect fails the run itself.
+#[cfg(test)]
+#[path = "tests/adaptive_decision_audit_tests.rs"]
+mod adaptive_decision_audit_tests;
 
 // #1764: Ω / σ / Ω_IOV shape against the model, and θ length on `fit()`'s initial parameters.
 #[cfg(test)]

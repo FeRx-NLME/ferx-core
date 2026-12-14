@@ -212,7 +212,7 @@ fn resolve_sir_fallback_fires_and_yields_finite_cis() {
 /// A synthetic `SirResult` whose every reported field is distinguishable by
 /// `tag`, so a field copied from the wrong run (or not copied) shows up.
 fn tagged_sir(tag: f64) -> crate::estimation::sir::SirResult {
-    let settings = crate::estimation::sir::SirSettings {
+    let settings = crate::estimation::sir_settings::SirSettings {
         samples: 100 + tag as usize,
         seed: 1000 + tag as u64,
         df: 2.0 + tag,
@@ -233,6 +233,17 @@ fn tagged_sir(tag: f64) -> crate::estimation::sir::SirResult {
         }]),
         warnings: Vec::new(),
         settings,
+        diagnostics: Some(crate::estimation::sir::SirDiagnostics {
+            ofv_hat: tag,
+            columns: Vec::new(),
+            draws_packed: vec![vec![tag]],
+            dofv: vec![tag],
+            log_proposal_density: vec![tag],
+            log_jacobian: vec![tag],
+            log_weight: vec![tag],
+            outcome: vec![crate::estimation::sir::SirDrawOutcome::Accepted],
+            resampled_indices: vec![0],
+        }),
     }
 }
 
@@ -245,6 +256,7 @@ fn assert_sir_fields_from(out: &FitResult, sir: &crate::estimation::sir::SirResu
     assert_eq!(out.sir_ess, Some(sir.effective_sample_size), "{who}: ESS");
     assert_eq!(out.sir_resamples_packed, sir.resamples_packed, "{who}: resamples");
     assert_eq!(out.sir_resamples_columns, sir.resamples_columns, "{who}: columns");
+    assert_eq!(out.sir_diagnostics, sir.diagnostics, "{who}: diagnostics");
     assert_eq!(out.sir_seed, Some(sir.settings.seed), "{who}: seed");
     assert_eq!(out.sir_settings.as_ref(), Some(&sir.settings), "{who}: settings");
 }
@@ -291,6 +303,7 @@ fn apply_sir_result_clears_every_field_when_sir_did_not_run() {
     assert_eq!(out.sir_ess, None);
     assert_eq!(out.sir_resamples_packed, None);
     assert_eq!(out.sir_resamples_columns, None);
+    assert_eq!(out.sir_diagnostics, None);
     assert_eq!(out.sir_seed, None);
     assert_eq!(out.sir_settings, None);
 }
@@ -359,10 +372,10 @@ fn resolve_sir_fallback_records_its_settings_and_kappa() {
     assert_eq!(sir.ci_kappa.len(), 1, "one κ interval: {:?}", sir.ci_kappa);
     let (lo, hi) = sir.ci_kappa[0];
     assert!(lo.is_finite() && hi.is_finite() && lo <= hi, "κ [{lo}, {hi}]");
-    let want = crate::estimation::sir::SirSettings::from_options(&opts);
+    let want = crate::estimation::sir_settings::SirSettings::from_options(&opts);
     assert_ne!(
         want,
-        crate::estimation::sir::SirSettings::default(),
+        crate::estimation::sir_settings::SirSettings::default(),
         "the fixture must be off-default, or the stamp check is a tautology"
     );
     assert_eq!(sir.settings, want);
