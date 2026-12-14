@@ -439,8 +439,8 @@ As for the CTMM, IOV (κ) is not supported.
   [DTMM](../estimation/dtmm.qmd#simulation-and-prediction).
 - The matrix (`q12 = …`) spelling and an `init` occupancy vector — not in this release.
 - Simulation / prediction of a CTMM endpoint — not in this release (#820). `simulate()`
-  refuses it with `E_CTMM_UNSUPPORTED`; `predict()` refuses a CTMM-only model and, on a
-  model with continuous endpoints too, returns the continuous rows only.
+  refuses it with `E_CTMM_UNSUPPORTED`; `predict()` refuses data with no continuous
+  observations and otherwise returns the continuous rows only (no CTMM rows).
 - A drug/PD-driven intensity requires an ODE model and a state referenced **directly** in the
   transition; analytic (closed-form) PK as a driver is not in this release.
 - Estimators: `focei` (default), `saem`, and `imp`. Gauss–Newton (`gn`/`gn_hybrid`) is

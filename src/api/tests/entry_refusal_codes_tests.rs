@@ -469,7 +469,7 @@ fn ctmm_refusals_carry_their_code() {
             simulate(&model, &pop, p, 1),
             "E_CTMM_UNSUPPORTED",
             Some("markov_model"),
-            "simulate()/predict() does not support a [markov_model] (CTMM) endpoint — \
+            "simulate() does not support a [markov_model] (CTMM) endpoint — \
              its discrete-state trajectory has no simulation path, so the Gaussian \
              emitter would produce meaningless all-zero observations. CTMM simulation is \
              not supported (#820).",

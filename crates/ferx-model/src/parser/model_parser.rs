@@ -6521,7 +6521,7 @@ pub fn parse_full_model_with(
         .map(|lines| parse_simulation_block(lines, &declared_covariate_names))
         .transpose()?;
     // Declarative reactive-dosing controller (#391 S2). Parsed and validated here;
-    // compiled to a controller and run by the adaptive simulate path in a later slice.
+    // compiled to a controller and run by the adaptive simulate path (`simulate_adaptive_from_spec`).
     let adaptive_dosing = blocks
         .get("adaptive_dosing")
         .map(|lines| parse_adaptive_dosing_block(lines, &declared_covariate_names))
@@ -10408,7 +10408,7 @@ pub fn parse_event_model_block(
     if hazard_present {
         // Clock-reset RTTE with a drug-driven ODE hazard needs a fresh ODE solve from
         // each renewal state over gap time, integrating `h(τ, state_reset(τ))` per gap —
-        // a later slice (#3224). Clock-forward is fully supported: the cumulative hazard
+        // not supported (#3224). Clock-forward is fully supported: the cumulative hazard
         // is integrated once over the absolute risk window and gap contributions are
         // `H(tₖ) − H(tₖ₋₁)` (#3152).
         if matches!(

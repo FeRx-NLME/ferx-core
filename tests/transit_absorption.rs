@@ -268,7 +268,7 @@ fn infusion_into_transit_compartment_is_supported() {
 fn steady_state_infusion_into_transit_compartment_is_rejected() {
     // SS=1 *and* RATE>0 into a transit compartment: steady-state dosing and infusion-into-kernel
     // are each supported alone, but their combination (a periodic zero-order source feeding the
-    // kernel) is a follow-up — rejected with E_ABSORPTION_SS_INFUSION rather than mis-served.
+    // kernel) is not — rejected with E_ABSORPTION_SS_INFUSION rather than mis-served.
     let model = parse_full_model(TRANSIT_MODEL).expect("transit model parses").model;
     let mut ss_inf = DoseEvent::new(0.0, 100.0, 1, 25.0, true, 12.0); // SS=1, RATE=25, II=12
     ss_inf.ii = 12.0;

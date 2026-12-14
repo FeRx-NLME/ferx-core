@@ -534,8 +534,8 @@ pub fn run_model_simulate_with_overrides(
     // observations": it is the only thing that allocates sigma, and every model
     // otherwise carries a default `pk_model`, so the structural model alone can't
     // distinguish intent.
-    // CTMM (#759) cannot be simulated yet — sampling a discrete-state trajectory from
-    // the generator is a later slice. Return a clear Err here rather than fall through
+    // CTMM (#759) cannot be simulated — there is no sampling of a discrete-state trajectory
+    // from the generator (#820). Return a clear Err here rather than fall through
     // to the "nothing to simulate" message (CTMM-only) or the all-zero Gaussian emitter
     // (with `times`); the library `simulate()` chokepoint panics on the same case.
     // A DTMM (#3319) is simulated from data, never from a synthetic design: its chain

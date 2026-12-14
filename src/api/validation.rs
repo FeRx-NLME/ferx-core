@@ -3273,7 +3273,7 @@ fn check_rtte_records(model: &CompiledModel, population: &Population) -> Option<
                     // censoring does NOT reset the renewal clock, so the following gap would
                     // be measured from the censor instead of the last event (also diverging
                     // from the NONMEM gap-time anchor, which advances the clock only on
-                    // events). Interrupted-observation renewal is a later slice; fail loud.
+                    // events). Interrupted-observation renewal is not supported; fail loud.
                     if seen_censor {
                         return Some(format!(
                             "Subject '{}': RTTE endpoint CMT={cmt} (clock=reset) has a \

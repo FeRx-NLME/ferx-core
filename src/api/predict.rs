@@ -471,9 +471,9 @@ pub(crate) fn grid_median_from_cumhaz(time_grid: &[f64], cum_haz: &[f64]) -> f64
 /// event count `E[N(t)] = H(t)` — is the `cum_hazard` field (with `hazard` its rate
 /// `h(t)`). For `clock = reset` (gap-time / renewal), `cum_hazard` is the cumulative
 /// hazard of a single gap evaluated at *absolute* time and is **not** the renewal mean
-/// `E[N(t)]`, so it is not a meaningful recurrent quantity here. A recurrence-aware
-/// predictor is a later slice (3.3); until then read `cum_hazard`/`hazard` only for
-/// clock-forward RTTE, not the survival summaries and not for clock-reset.
+/// `E[N(t)]`, so it is not a meaningful recurrent quantity here. There is no
+/// recurrence-aware predictor: read `cum_hazard`/`hazard` only for clock-forward RTTE,
+/// not the survival summaries and not for clock-reset.
 ///
 /// Returns an empty Vec when the model has no TTE endpoints.
 ///
@@ -719,7 +719,7 @@ fn predict_survival_rows(
                         );
                         // Median where S(t) = 0.5 ⇔ H(t) = ln2, linearly interpolated on the
                         // grid (NaN if the grid never reaches it). Mean needs ∫₀^∞ S and is
-                        // left NaN for ODE hazards (a numerical-to-∞ summary is a follow-up).
+                        // left NaN for ODE hazards (no numerical-to-∞ summary is computed).
                         let t_median = grid_median_from_cumhaz(time_grid, &cum_row);
                         rows.push((cmt, h_row, cum_row, t_median, f64::NAN));
                     }
