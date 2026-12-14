@@ -437,8 +437,9 @@ fn the_advice_depends_on_the_engine() {
 #[test]
 fn defaulted_cells_are_named_only_when_the_reader_defaulted_some() {
     // Maintainer decision 3: name the defaulted rows, through the same
-    // `W_CMT_DEFAULTED` predicate `W_PER_CMT_UNMATCHED` reads.
-    let m = plain_pk_oral();
+    // `W_CMT_DEFAULTED` predicate `W_PER_CMT_UNMATCHED` reads. On an `[odes]` model:
+    // on an oral `pk` model `{1, 2}` is `W_OBS_CMT_NOT_PREDICTED`'s case.
+    let m = ode_model("  obs_scale = V", "  DV ~ combined(PROP, ADD)");
     let defaulted = the_message(&m, OBS_DEFAULTED_1_AND_2);
     assert!(defaulted.contains("W_CMT_DEFAULTED"), "{defaulted}");
     assert!(defaulted.contains("1 (2 rows), 2 (2 rows)"), "{defaulted}");
@@ -522,4 +523,188 @@ fn endpoint_rows_are_not_counted() {
     let msg = the_message(&m, &(lines.join("\n") + "\n"));
     assert!(msg.contains("2 (") && msg.contains("4 ("), "{msg}");
     assert!(!msg.contains("3 ("), "the TTE compartment is not Gaussian: {msg}");
+}
+
+// ---------------------------------------------------------------------------
+// `W_OBS_CMT_NOT_PREDICTED`: an observation on a `pk` compartment other than central
+// ---------------------------------------------------------------------------
+
+const NOT_PREDICTED: &str = "W_OBS_CMT_NOT_PREDICTED";
+
+fn codes(model: &CompiledModel, body: &str) -> Vec<(String, String)> {
+    check_model_data_warnings(model, &population(model, body), &model.default_params)
+        .into_iter()
+        .filter(|d| d.code == CODE || d.code == NOT_PREDICTED)
+        .map(|d| (d.code, d.message))
+        .collect()
+}
+
+/// The one `W_OBS_CMT_NOT_PREDICTED`, asserted to be the only finding of either code.
+fn not_predicted(model: &CompiledModel, body: &str) -> String {
+    let found = codes(model, body);
+    assert_eq!(found.len(), 1, "expected exactly one finding, got {found:?}");
+    assert_eq!(found[0].0, NOT_PREDICTED, "{found:?}");
+    found[0].1.clone()
+}
+
+fn assert_no_finding(model: &CompiledModel, body: &str, why: &str) {
+    let found = codes(model, body);
+    assert!(found.is_empty(), "{why}: got {found:?}");
+}
+
+/// A closed-form `pk` model with one error model.
+fn pk(structural: &str, params: &str) -> CompiledModel {
+    model_of(&format!(
+        "[parameters]
+  theta TVCL(1.0, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 1000.0)
+  theta TVKA(1.0, 0.01, 10.0)
+  theta TVQ(1.0, 0.01, 100.0)
+  theta TVV2(20.0, 0.1, 1000.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP ~ 0.1 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+  KA = TVKA
+  Q  = TVQ
+  V2 = TVV2
+
+[structural_model]
+  pk {structural}({params})
+
+[error_model]
+  DV ~ proportional(PROP)
+"
+    ))
+}
+
+/// Observations on compartment 3 only (the peripheral of a two-compartment oral model).
+const OBS_3_ONLY: &str = "\
+ID,TIME,DV,EVID,AMT,CMT,MDV
+1,0,.,1,100,1,1
+1,1,1.2,0,.,3,0
+1,4,0.9,0,.,3,0
+2,0,.,1,100,1,1
+2,1,1.1,0,.,3,0
+";
+
+/// No `CMT` column: every row is defaulted to compartment 1 (`W_CMT_DEFAULTED`).
+const OBS_NO_CMT_COLUMN: &str = "\
+ID,TIME,DV,EVID,AMT,MDV
+1,0,.,1,100,1
+1,1,1.2,0,.,0
+1,4,0.9,0,.,0
+2,0,.,1,100,1
+2,1,1.1,0,.,0
+";
+
+/// Doses into the depot and into central, observations on central: the ferx-r
+/// `bioavailability` / `warfarin_logit_f` shape (ferx-r #878), which must stay silent.
+const ORAL_AND_IV_DOSES_OBS_2: &str = "\
+ID,TIME,DV,EVID,AMT,CMT,MDV
+1,0,.,1,100,1,1
+1,1,1.2,0,.,2,0
+1,4,0.9,0,.,2,0
+2,0,.,1,100,2,1
+2,1,1.1,0,.,2,0
+2,4,0.8,0,.,2,0
+";
+
+#[test]
+fn an_observation_on_the_oral_depot_warns_even_alone() {
+    // T16. Mutation: put this arm behind the first arm's `counts.len() < 2`.
+    let m = plain_pk_oral();
+    let msg = not_predicted(&m, OBS_1_ONLY);
+    assert!(msg.starts_with(NOT_PREDICTED), "{msg}");
+    assert!(msg.contains("1 (depot, 4 rows)"), "names CMT 1 as the depot: {msg}");
+    assert!(msg.contains("`pk one_cpt_oral`"), "{msg}");
+    assert!(msg.contains("central concentration (compartment 2)"), "{msg}");
+    assert!(msg.contains("NONMEM"), "says what NONMEM reads: {msg}");
+    assert!(msg.contains("on CMT 2 (or 0)"), "gives the recode: {msg}");
+    assert!(!msg.contains("same output"), "not the first arm's text: {msg}");
+    assert_no_finding(&m, OBS_2_ONLY, "CMT 2 is central on an oral model");
+    assert_no_finding(&m, OBS_0_AND_2, "CMT 0 is the default compartment");
+}
+
+#[test]
+fn an_observation_on_central_of_an_iv_model_is_silent() {
+    // T17. Mutation: hard-code central as compartment 2.
+    let m = pk("one_cpt_iv", "cl=CL, v=V");
+    assert_no_finding(&m, OBS_1_ONLY, "CMT 1 is central on an IV model");
+}
+
+#[test]
+fn an_observation_on_a_peripheral_names_it_and_not_the_depot() {
+    // T18. Mutation: report CMT 1 only.
+    let m = pk("two_cpt_oral", "cl=CL, v1=V, q=Q, v2=V2, ka=KA");
+    let msg = not_predicted(&m, OBS_3_ONLY);
+    assert!(msg.contains("3 (peripheral, 3 rows)"), "{msg}");
+    assert!(!msg.contains("depot"), "{msg}");
+}
+
+#[test]
+fn the_depot_finding_replaces_the_shared_output_one() {
+    // T19. `{1, 2}` on an oral model: both findings hold, only the more specific one is
+    // emitted, naming CMT 1 alone. Mutation: drop the early return.
+    let m = plain_pk_oral();
+    let msg = not_predicted(&m, OBS_WRITTEN_1_AND_2);
+    assert!(msg.contains("1 (depot, 2 rows)") && !msg.contains("2 (2 rows"), "{msg}");
+    // Its negative: `{2, 3}` on `one_cpt_oral`, where 3 is past the model's two
+    // compartments, is the first arm's case and only the first arm's.
+    let found = codes(&m, OBS_2_AND_3);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, CODE, "{found:?}");
+}
+
+#[test]
+fn defaulted_cmt_cells_are_not_reported_as_the_depot() {
+    // NONMEM reads a blank `CMT`, or a dataset without the column, from its default
+    // observation compartment, which is central. Mutation: drop the
+    // `defaulted && c == 1` exclusion.
+    let m = plain_pk_oral();
+    assert!(population(&m, OBS_NO_CMT_COLUMN)
+        .warnings
+        .iter()
+        .any(|w| w.starts_with("W_CMT_DEFAULTED")));
+    assert_no_finding(&m, OBS_NO_CMT_COLUMN, "the defaulted rows are central in NONMEM too");
+}
+
+#[test]
+fn doses_into_depot_and_central_with_central_observations_are_silent() {
+    // ferx-r #878's `bioavailability` / `warfarin_logit_f` shape: the negative control.
+    assert_no_finding(&plain_pk_oral(), ORAL_AND_IV_DOSES_OBS_2, "observations on central");
+}
+
+#[test]
+fn a_compartment_a_per_cmt_entry_names_is_not_reported() {
+    // `obs_scale[CMT=1]` declares the depot rows. Mutation: ignore the declared set.
+    let m = pk_oral(
+        "",
+        "\n[scaling]\n  obs_scale[CMT=1] = V\n",
+        "TVCL * exp(ETA_CL)",
+        "  DV ~ combined(PROP, ADD)",
+    );
+    assert_no_finding(&m, OBS_1_ONLY, "the per-CMT entry names CMT 1");
+}
+
+#[test]
+fn an_odes_model_states_its_own_readout() {
+    // Mutation: drop the `is_ode_based` clause.
+    let m = ode_model("  obs_scale = V", "  DV ~ combined(PROP, ADD)");
+    assert_no_finding(&m, OBS_1_ONLY, "an [odes] model reads its obs_cmt");
+}
+
+#[test]
+fn the_depot_warning_classifies_by_its_own_token() {
+    // Mutation: drop `w_obs_cmt_not_predicted` from the token arm.
+    let msg = not_predicted(&plain_pk_oral(), OBS_1_ONLY);
+    assert_eq!(crate::types::classify_warning(&msg).category, WarningCode::DataQuality);
+    let detokenised = msg.replace(NOT_PREDICTED, "a compartment note");
+    assert_ne!(
+        crate::types::classify_warning(&detokenised).category,
+        WarningCode::DataQuality,
+        "{detokenised}"
+    );
 }

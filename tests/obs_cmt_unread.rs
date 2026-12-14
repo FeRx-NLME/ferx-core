@@ -41,3 +41,21 @@ fn the_shipped_per_cmt_models_are_silent() {
         assert!(!res.warnings.iter().any(|w| w.contains(CODE)), "{model}: {:?}", res.warnings);
     }
 }
+
+#[test]
+fn the_bundled_oral_datasets_observe_on_central() {
+    // The bundled oral datasets record observations on CMT 2 (central), as NONMEM's
+    // ADVAN2 reads them, so the quickstart is silent. Mutation: put the observations of
+    // `data/warfarin.csv` back on CMT 1, which `W_OBS_CMT_NOT_PREDICTED` reports.
+    for (model, data) in [
+        ("examples/warfarin.ferx", "data/warfarin.csv"),
+        ("examples/two_cpt_oral_cov.ferx", "data/two_cpt_oral_cov.csv"),
+    ] {
+        let res = eval(model, data);
+        assert!(
+            !res.warnings.iter().any(|w| w.contains("W_OBS_CMT")),
+            "{model} on {data}: {:?}",
+            res.warnings
+        );
+    }
+}

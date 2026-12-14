@@ -4040,12 +4040,12 @@ pub(crate) fn fit_reporting_options(model: &CompiledModel, options: &FitOptions)
 ///    dataset is the expected input on that entry point.
 /// 3. [`crate::api::check_model_data_warnings`] — the `W_STEADY_STATE_*` / `W_SDE_*` /
 ///    `W_MODELED_*` / `W_COMPARTMENT_FREE_DOSES` /
-///    `W_PER_CMT_UNMATCHED` / `W_OBS_CMT_UNREAD` bundle. `W_PER_CMT_UNMATCHED` is the
+///    `W_PER_CMT_UNMATCHED` / `W_OBS_CMT_UNREAD` / `W_OBS_CMT_NOT_PREDICTED` bundle. `W_PER_CMT_UNMATCHED` is the
 ///    one whose membership was argued rather than inherited (#1405 review): a declared
 ///    per-CMT entry that no observation matched is a statement about the model and the
 ///    data the caller handed in, and `predict()` dispatches through the same map, so the
-///    entry is exactly as inert there as in a fit. Its mirror `W_OBS_CMT_UNREAD` (#3621)
-///    is the same kind of statement, so it rides along. Each has a
+///    entry is exactly as inert there as in a fit. Its mirror `W_OBS_CMT_UNREAD` and
+///    `W_OBS_CMT_NOT_PREDICTED` (#3621) are the same kind of statement, so they ride along. Each has a
 ///    `predict_and_simulate_report_it_too` pinning it on both paths.
 ///    Followed by `W_NEGATIVE_LAGTIME`, the non-fit severity of `fit()`'s
 ///    `E_NEGATIVE_LAGTIME` (#1189): one predicate, an error where data errors run and a

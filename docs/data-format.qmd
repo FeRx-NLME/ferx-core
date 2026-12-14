@@ -279,6 +279,19 @@ when a data column the model reads takes one value per compartment, such as
 `if (CMT == 2)` or a `DVID` / `FLAG` column aligned with `CMT`. `CMT = 0` rows are
 not counted ([#3621](https://github.com/FeRx-NLME/ferx-core/issues/3621)).
 
+On a closed-form `pk` model, observations belong on the **central**
+compartment: `CMT=2` on oral, transit and inverse-Gaussian models (CMT 1 is
+the depot) and `CMT=1` on IV models. ferx predicts the central concentration
+for every observation whatever its `CMT`, but NONMEM reads an observation
+from the compartment its `CMT` names: on ADVAN2, an observation on CMT 1 is
+the depot *amount*. An observation recorded on another compartment of the
+model (the depot, a peripheral) is reported as `W_OBS_CMT_NOT_PREDICTED`,
+so a dataset that fits in ferx also means the same thing in NONMEM. Rows
+whose `CMT` cell is blank, or a dataset without the column, are not
+reported: NONMEM reads those from its default observation compartment,
+which is central. The bundled oral datasets (`warfarin.csv` and the others)
+record their observations on `CMT=2`.
+
 ## Event Types (EVID)
 
 | EVID | Meaning |

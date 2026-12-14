@@ -785,6 +785,11 @@ fn check_obs_cmt_unread(model: &CompiledModel, population: &Population) -> Vec<D
             *counts.entry(c).or_default() += 1;
         }
     }
+    // The more specific cause first: on `{1, 2}` of an oral `pk` model both findings are
+    // true, and the depot is the one to fix.
+    if let Some(d) = obs_cmt_not_predicted(model, population, &counts) {
+        return vec![d];
+    }
     if counts.len() < 2 || CmtConsumer::iter().any(|c| c.declared_cmts(model).is_some()) {
         return Vec::new();
     }
@@ -819,6 +824,69 @@ fn check_obs_cmt_unread(model: &CompiledModel, population: &Population) -> Vec<D
             listed.join(", "),
         ),
     )]
+}
+
+/// `W_OBS_CMT_NOT_PREDICTED` (#3621, folded in from #3622): Gaussian observations on a
+/// compartment of a closed-form `pk` model other than central, typically CMT 1 of an
+/// oral model, the depot. The closed form predicts the central concentration for every
+/// observation whatever its `CMT`, while NONMEM reads an observation from the compartment
+/// its `CMT` names: ADVAN2 at t = 1 after 100 into CMT 1 gives 36.787944 (the depot
+/// amount) on a CMT-1 observation and 1.1932399 (the central concentration) on CMT 0 or
+/// 2, so one dataset means two different fits. Fires on a single observed compartment.
+///
+/// Silent when:
+/// - the model is not a closed form with its default readout: an `[odes]`, algebraic or
+///   `y = …` model states what it predicts, and a `y[CMT=N]` readout gives each
+///   compartment its own;
+/// - the compartment is central, `0`, or not a compartment of the model at all (a PD
+///   compartment past the end of the state vector is [`check_obs_cmt_unread`]'s case);
+/// - a per-CMT `[scaling]` or `[error_model]` entry names it, which declares the intent;
+/// - it is CMT 1 and the reader defaulted some `CMT` cell (`W_CMT_DEFAULTED`). NONMEM
+///   reads a blank `CMT`, or a dataset without the column, from the default observation
+///   compartment, which is central: what ferx predicts. The reader stores those rows as
+///   1 with no per-row flag, so a dataset mixing blank cells with written 1s is silent.
+fn obs_cmt_not_predicted(
+    model: &CompiledModel, population: &Population,
+    counts: &std::collections::BTreeMap<usize, usize>,
+) -> Option<Diagnostic> {
+    if !model.has_structural_model()
+        || model.is_ode_based()
+        || model.is_algebraic()
+        || model.analytic_readout.is_some()
+    {
+        return None;
+    }
+    let declared: std::collections::BTreeSet<usize> = CmtConsumer::iter()
+        .filter_map(|c| c.declared_cmts(model))
+        .flat_map(|(_, _, set)| set)
+        .collect();
+    let topo = model.pk_model.topology();
+    let central = topo.central_slot + 1;
+    let defaulted = cmt_defaulted(population);
+    let off: Vec<String> = counts
+        .iter()
+        .filter(|&(&c, _)| {
+            c != central && c <= topo.n_states && !declared.contains(&c) && !(defaulted && c == 1)
+        })
+        .map(|(&c, n)| format!("{c} ({}, {n} rows)", topo.compartment_names[c - 1]))
+        .collect();
+    if off.is_empty() {
+        return None;
+    }
+    Some(Diagnostic::warning(
+        "W_OBS_CMT_NOT_PREDICTED",
+        format!(
+            "W_OBS_CMT_NOT_PREDICTED: observations are recorded on compartment(s) {} of \
+             `pk {}`, but the closed form predicts the central concentration (compartment \
+             {central}) for every observation, whatever its CMT. NONMEM reads an observation \
+             from the compartment its CMT names, so it would fit these rows to that \
+             compartment's amount instead. If they are central concentrations, record them \
+             on CMT {central} (or 0); if they measure that compartment, write a `y[CMT=N]` \
+             readout or an `[odes]` model.",
+            off.join(", "),
+            model.pk_model.canonical_name(),
+        ),
+    ))
 }
 
 /// Whether some data column the model reads separates the observed compartments: on
