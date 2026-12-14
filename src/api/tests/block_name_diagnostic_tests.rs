@@ -129,7 +129,7 @@ fn disabled_feature_block_maps_to_e_block_feature_disabled() {
 #[test]
 fn covariate_nn_feature_gate_keeps_its_dedicated_code() {
     let err = "[covariate_nn] blocks require building ferx-core with `--features nn`. \
-               See plans/dcm-and-low-dim-node.md for the design and roadmap.";
+               See plans/dcm-and-low-dim-node.md for the design.";
     let d = parse_error_to_diagnostic(err);
     assert_eq!(d.code, "E_NN_FEATURE_DISABLED");
 }

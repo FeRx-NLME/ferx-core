@@ -527,7 +527,7 @@ mod ctmm_smoke {
         assert_eq!(err.block(), Some("markov_model"));
         assert!(
             err.to_string().starts_with(
-                "[simulation]: a [markov_model] (CTMM) endpoint cannot be simulated yet"
+                "[simulation]: a [markov_model] (CTMM) endpoint cannot be simulated —"
             ),
             "{err}"
         );
@@ -604,7 +604,7 @@ mod ctmm_smoke {
             .expect_err("simulate_with_options must refuse CTMM");
         assert!(err.to_string().contains("does not support a [markov_model] (CTMM)"), "{err}");
         assert!(err.to_string().contains("no simulation path"), "{err}");
-        assert!(err.to_string().contains("CTMM simulation is a later slice."), "{err}");
+        assert!(err.to_string().contains("CTMM simulation is not supported (#820)."), "{err}");
     }
 
     /// Out-of-order CTMM observation times are rejected at fit setup (the datareader sorts

@@ -417,8 +417,7 @@ mod npde_tte_fit {
             *warnings[0],
             format!(
                 "{SKIPPED}ODE-accumulated TTE simulation does not support EVID=3/4 resets (a \
-                 full reset zeros the cumulative hazard mid-flight; selective per-state reset \
-                 is a later slice); subject '4' has resets"
+                 full reset zeros the cumulative hazard mid-flight); subject '4' has resets"
             )
         );
         assert!(!warnings[0].contains("not supported yet"));

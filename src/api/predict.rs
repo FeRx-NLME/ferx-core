@@ -217,9 +217,9 @@ pub(crate) fn predict_diag_undrained(
     #[cfg(feature = "markov")]
     if model.has_ctmm() && population.subjects.iter().all(|s| s.obs_times.is_empty()) {
         return Err(crate::entry_refusals::ctmm_unsupported(
-            "predict() does not support a [markov_model] (CTMM) endpoint yet, and this population \
+            "predict() does not support a [markov_model] (CTMM) endpoint, and this population \
              has no continuous observations either — so the call would return an empty vec rather \
-             than an occupancy π(t). State-occupancy prediction is a later slice (#820).",
+             than an occupancy π(t). State-occupancy prediction is not supported (#820).",
         ));
     }
 

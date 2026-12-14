@@ -552,8 +552,8 @@ pub fn run_model_simulate_with_overrides(
     if parsed.model.has_ctmm() {
         // `E_CTMM_UNSUPPORTED`, the code `simulate*` gives it (#2062 review N2).
         return Err(crate::entry_refusals::ctmm_unsupported(
-            "[simulation]: a [markov_model] (CTMM) endpoint cannot be simulated yet — \
-             sampling a discrete-state trajectory from the generator is a later slice. \
+            "[simulation]: a [markov_model] (CTMM) endpoint cannot be simulated — \
+             sampling a discrete-state trajectory from the generator is not supported (#820). \
              fit() supports CTMM; --simulate does not.",
         ));
     }

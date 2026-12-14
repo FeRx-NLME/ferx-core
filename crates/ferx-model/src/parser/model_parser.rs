@@ -4507,7 +4507,7 @@ pub fn parse_full_model_with(
     #[cfg(not(feature = "nn"))]
     if extracted.named.contains_key("covariate_nn") {
         return Err("[covariate_nn] blocks require building ferx-core with `--features nn`. \
-             See plans/dcm-and-low-dim-node.md for the design and roadmap."
+             See plans/dcm-and-low-dim-node.md for the design."
             .to_string());
     }
 
@@ -10441,7 +10441,7 @@ pub fn parse_event_model_block(
                 "[event_model]: CMT={cmt} declares an ODE-accumulated `hazard = ...` (joint \
                  PK-TTE) in a model with inter-occasion variability (IOV / kappa). The \
                  PK-driven hazard needs per-occasion random effects threaded into the ODE \
-                 solve, which is not yet supported (Slice 2.1) — remove IOV, or use an \
+                 solve, which is not supported — remove IOV, or use an \
                  analytic `family` hazard instead."
             ));
         }
@@ -11312,8 +11312,7 @@ pub fn parse_markov_model_block(
             "init" => {
                 return Err(
                     "[markov_model]: `init` (starting occupancy) is not yet supported — the CTMM \
-                     fit conditions on each subject's first observed state; `init` will drive \
-                     prediction/simulation in a later slice."
+                     fit conditions on each subject's first observed state."
                         .to_string(),
                 )
             }

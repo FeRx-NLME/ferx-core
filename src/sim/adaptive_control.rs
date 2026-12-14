@@ -478,7 +478,8 @@ pub(crate) fn compile_observe(
     model: &CompiledModel, observe: &str, declared_covariates: &[String],
 ) -> Result<(OdeOutputFn, Vec<String>), String> {
     let ode = model.ode_spec.as_ref().ok_or_else(|| {
-        "[adaptive_dosing] requires an ODE model (the analytical engine is a follow-up)".to_string()
+        "[adaptive_dosing] requires an ODE model (an analytical `pk` model is not supported)"
+            .to_string()
     })?;
     // `cov_names` are the covariates the `observe` expression references; the
     // caller validates them against the data so a misspelt name fails loudly
@@ -557,7 +558,7 @@ pub(crate) fn compile_adaptive(
     let ode = model.ode_spec.as_ref().ok_or_else(|| {
         crate::api::adaptive_unsupported_diag(
             None,
-            "[adaptive_dosing] requires an ODE model (the analytical engine is a follow-up)",
+            "[adaptive_dosing] requires an ODE model (an analytical `pk` model is not supported)",
         )
     })?;
     let (mode, observe, observe_covariates, cmt) = if spec.with_assay_error {

@@ -339,7 +339,7 @@ fn tte_simulation_refusals_carry_their_codes() {
             Some("event_model"),
             "RTTE simulation supports one recurrent stream per subject, but subject '4' \
              has RTTE endpoints on multiple CMTs ({2, 3}); multi-cause RTTE simulation is \
-             a later slice",
+             not supported",
         ),
         row(
             "RTTE beside a single-event cause",
@@ -355,7 +355,7 @@ fn tte_simulation_refusals_carry_their_codes() {
             "E_TTE_NOT_SIMULATABLE",
             Some("event_model"),
             "RTTE simulation does not support EVID=3/4 resets (a reset would disturb the \
-             hazard clock mid-stream; selective per-state reset is a later slice); \
+             hazard clock mid-stream); \
              subject '4' has resets",
         ),
         row(
@@ -374,8 +374,7 @@ fn tte_simulation_refusals_carry_their_codes() {
             "E_TTE_NOT_SIMULATABLE",
             Some("event_model"),
             "ODE-accumulated TTE simulation does not support EVID=3/4 resets (a full \
-             reset zeros the cumulative hazard mid-flight; selective per-state reset is a \
-             later slice); subject '4' has resets",
+             reset zeros the cumulative hazard mid-flight); subject '4' has resets",
         ),
         row(
             "ODE-accumulated TTE, left truncated",
@@ -383,8 +382,8 @@ fn tte_simulation_refusals_carry_their_codes() {
             "E_TTE_NOT_SIMULATABLE",
             Some("event_model"),
             "ODE-accumulated TTE simulation does not support left truncation \
-             (entry_time=2 for subject '4'); conditional sampling past entry is a \
-             deferred follow-up",
+             (entry_time=2 for subject '4'); conditional sampling past entry is \
+             not supported for a drug-driven hazard",
         ),
         row(
             "horizon below an entry time",
@@ -441,7 +440,7 @@ fn tte_simulation_refusals_carry_their_codes() {
             Some("event_model"),
             "RTTE simulation supports one recurrent stream per subject, but subject '4' \
              has RTTE endpoints on multiple CMTs ({2, 3}); multi-cause RTTE simulation is \
-             a later slice",
+             not supported",
         ),
     ]);
 }
@@ -460,20 +459,20 @@ fn ctmm_refusals_carry_their_code() {
             predict(&model, &pop, p),
             "E_CTMM_UNSUPPORTED",
             Some("markov_model"),
-            "predict() does not support a [markov_model] (CTMM) endpoint yet, and this \
+            "predict() does not support a [markov_model] (CTMM) endpoint, and this \
              population has no continuous observations either — so the call would return \
-             an empty vec rather than an occupancy π(t). State-occupancy prediction is a \
-             later slice (#820).",
+             an empty vec rather than an occupancy π(t). State-occupancy prediction is not \
+             supported (#820).",
         ),
         row(
             "simulate, CTMM",
             simulate(&model, &pop, p, 1),
             "E_CTMM_UNSUPPORTED",
             Some("markov_model"),
-            "simulate()/predict() does not support a [markov_model] (CTMM) endpoint yet — \
+            "simulate()/predict() does not support a [markov_model] (CTMM) endpoint — \
              its discrete-state trajectory has no simulation path, so the Gaussian \
              emitter would produce meaningless all-zero observations. CTMM simulation is \
-             a later slice.",
+             not supported (#820).",
         ),
     ]);
 }
@@ -687,8 +686,8 @@ fn adaptive_refusals_carry_their_codes() {
             from_spec(&iv, &pop, &none, seeded()),
             "E_ADAPTIVE_UNSUPPORTED",
             None,
-            "simulate_adaptive_from_spec: [adaptive_dosing] requires an ODE model (the \
-             analytical engine is a follow-up)",
+            "simulate_adaptive_from_spec: [adaptive_dosing] requires an ODE model (an \
+             analytical `pk` model is not supported)",
         ),
         row(
             "from_spec, spec invariant (no assay_cmt)",
