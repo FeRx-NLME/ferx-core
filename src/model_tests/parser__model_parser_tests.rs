@@ -20267,69 +20267,78 @@ fn indexed_attr_model(indiv_attr_line: &str, pk_line: &str) -> String {
 }
 
 #[test]
-fn analytical_indexed_f_and_alag_unmapped_are_rejected() {
-    // Per-compartment `F{cmt}` / `ALAG{cmt}` are ODE-only. On an analytical
-    // `pk ...` model, a name of that form that is NOT bound to the single dose
-    // route used to be silently dropped into an unused slot (effective F = 1 /
-    // lag = 0, no effect). That silent no-op must now be a loud, reason-specific
-    // parse error that names the param, says the value would be discarded, and
-    // points at the bare `f=` / `lagtime=` mapping. (The correctly-*mapped*
-    // case is accepted — see `analytical_indexed_f_and_alag_mapped_are_accepted`.)
+fn analytical_indexed_f_and_alag_are_read_by_name() {
+    // #3620 lifts the #725 refusal: a `pk` model reads `F{n}` / `ALAG{n}` (alias
+    // `LAGTIME{n}`) by name, as an ODE model does. `F1` / `ALAG1` are compartment 1's, the
+    // bare slot; `n >= 2` takes a spare slot in the dose-attribute map.
+    use crate::types::{DoseAttr, PK_IDX_F, PK_IDX_LAGTIME};
+    let oral = "pk one_cpt_oral(cl=CL, v=V, ka=KA)";
+    for (line, slot) in [
+        ("F1 = TVATTR", PK_IDX_F),
+        ("ALAG1 = TVATTR", PK_IDX_LAGTIME),
+        ("LAGTIME1 = TVATTR", PK_IDX_LAGTIME),
+    ] {
+        let m = parse_full_model(&indexed_attr_model(line, oral))
+            .unwrap_or_else(|e| panic!("unmapped `{line}` is the bare slot: {e}"))
+            .model;
+        assert!(m.pk_indices.contains(&slot), "`{line}` must route the bare slot {slot}");
+        assert!(m.dose_attr_map.indexed_slot(DoseAttr::F, 1).is_none());
+    }
+    for (line, attr) in [("F2 = TVATTR", DoseAttr::F), ("ALAG2 = TVATTR", DoseAttr::Lag)] {
+        let m = parse_full_model(&indexed_attr_model(line, oral))
+            .unwrap_or_else(|e| panic!("`{line}` on an oral model's central: {e}"))
+            .model;
+        let slot = m.dose_attr_map.indexed_slot(attr, 2).expect("compartment 2's slot");
+        assert!(slot > PK_IDX_LAGTIME, "`{line}` must take a spare slot, got {slot}");
+        assert!(!m.pk_indices.contains(&PK_IDX_F) && !m.pk_indices.contains(&PK_IDX_LAGTIME));
+    }
+}
 
-    // Unmapped `F1`.
-    let err =
-        parse_full_model(&indexed_attr_model("F1 = TVATTR", "pk one_cpt_oral(cl=CL, v=V, ka=KA)"))
+#[test]
+fn analytical_indexed_f_and_alag_refusals() {
+    // Each refusal names the parameter and the way out; each case is the only one of the
+    // three that would reach its message.
+    let cases = [
+        // compartment 3 does not exist on a one-compartment oral model
+        (
+            "F3 = TVATTR",
+            "pk one_cpt_oral(cl=CL, v=V, ka=KA)",
+            "F3",
+            "doses only into compartment(s)",
+        ),
+        // an indexed name bound to the compartment-1 argument
+        (
+            "F2 = TVATTR",
+            "pk one_cpt_oral(cl=CL, v=V, ka=KA, f=F2)",
+            "Remove `f=F2`",
+            "applies `F2` by name",
+        ),
+        (
+            "ALAG2 = TVATTR",
+            "pk one_cpt_oral(cl=CL, v=V, ka=KA, lagtime=ALAG2)",
+            "Remove `lagtime=ALAG2`",
+            "compartment 2",
+        ),
+        // compartment 1's value declared twice
+        (
+            "F1 = TVATTR\n  FB = TVATTR",
+            "pk one_cpt_oral(cl=CL, v=V, ka=KA, f=FB)",
+            "`f=FB`",
+            "Declare it once",
+        ),
+    ];
+    for (line, pk, want, also) in cases {
+        let err = parse_full_model(&indexed_attr_model(line, pk))
             .err()
-            .expect("unmapped F1 on an analytical oral model must error, not be silently ignored");
-    assert!(
-        err.contains("F1")
-            && err.contains("reads as a per-compartment")
-            && err.contains("bioavailability")
-            && err.contains("silently discarded")
-            && err.contains("f=")
-            && err.contains("ode("),
-        "F error must be reason-specific: name the param, the noun, that it is discarded, \
-             the bare `f=` mapping, and ode(...): {err}"
-    );
-
-    // Unmapped per-compartment lag `ALAG1`.
-    let err = parse_full_model(&indexed_attr_model(
-        "ALAG1 = TVATTR",
-        "pk one_cpt_oral(cl=CL, v=V, ka=KA)",
+            .unwrap_or_else(|| panic!("`{line}` with `{pk}` must be refused"));
+        assert!(err.contains(want) && err.contains(also), "`{line}` / `{pk}`: {err}");
+    }
+    // The negative of the third case: a bare `f=` with an `ALAG1` is two attributes, fine.
+    parse_full_model(&indexed_attr_model(
+        "ALAG1 = TVATTR\n  FB = TVATTR",
+        "pk one_cpt_oral(cl=CL, v=V, ka=KA, f=FB)",
     ))
-    .err()
-    .expect("unmapped ALAG1 on an analytical oral model must error");
-    assert!(
-        err.contains("ALAG1")
-            && err.contains("reads as a per-compartment")
-            && err.contains("lag time")
-            && err.contains("silently discarded")
-            && err.contains("lagtime="),
-        "lag error must be reason-specific and name the bare `lagtime=` mapping: {err}"
-    );
-
-    // The `LAGTIME{n}` alias hits the same guard as `ALAG{n}`.
-    let err = parse_full_model(&indexed_attr_model(
-        "LAGTIME1 = TVATTR",
-        "pk one_cpt_oral(cl=CL, v=V, ka=KA)",
-    ))
-    .err()
-    .expect("unmapped LAGTIME1 (ALAG alias) on an analytical oral model must error");
-    assert!(
-        err.contains("LAGTIME1") && err.contains("lag time") && err.contains("lagtime="),
-        "LAGTIME1 alias must be rejected like ALAG1, naming the actual param: {err}"
-    );
-
-    // A higher index (`F2` — a compartment the 1-cpt model doesn't even have)
-    // is rejected the same way: an unmapped per-compartment F with no effect.
-    let err =
-        parse_full_model(&indexed_attr_model("F2 = TVATTR", "pk one_cpt_oral(cl=CL, v=V, ka=KA)"))
-            .err()
-            .expect("unmapped F2 on an analytical oral model must error");
-    assert!(
-        err.contains("F2") && err.contains("bioavailability"),
-        "F2 must be rejected and named: {err}"
-    );
+    .expect("f= and ALAG1 are different attributes");
 }
 
 #[test]

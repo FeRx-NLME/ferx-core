@@ -691,7 +691,7 @@ pub fn dose_f64(pk_model: PkModel, subject: &Subject, k: usize, p: &PkParams) ->
         _ => (p.n_transit(), p.mtt()),
     };
     let d = &subject.doses[k];
-    AbsDose { arrival: d.time + p.lagtime(), mass: p.bioavailable_amount(d.amt), a, b }
+    AbsDose { arrival: d.time + p.lagtime(), mass: p.f_bio() * d.amt, a, b }
 }
 
 /// The event schedule the walk runs on: the subject's timeline with each dose's arrival at

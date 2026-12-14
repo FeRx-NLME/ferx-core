@@ -5376,102 +5376,37 @@ pub fn parse_full_model_with(
     if !uses_ode_param_layout {
         let mut next_slot = crate::types::PK_IDX_LAGTIME + 1;
         for name in &indiv_var_names {
-            // Only the modeled-`RATE` attributes (`D{cmt}` duration, `R{cmt}`
-            // rate) are routed here. `F{cmt}`/`ALAG{cmt}` collapse to the single
-            // analytical dose route (the bare `PK_IDX_F` / `PK_IDX_LAGTIME`
-            // slots), so although `from_indexed_name` recognises them they are not
-            // routed for analytical models.
             let Some((attr, cmt)) = crate::types::DoseAttr::from_indexed_name(name) else {
                 continue;
             };
-            // NONMEM-faithful display of the attribute for diagnostics: the DSL
-            // parameter prefix, the RATE code that drives it, and the noun.
-            // Per-compartment `F{cmt}`/`ALAG{cmt}` are ODE-only (they route through
-            // the ODE `dose_attr_map`); the analytical engine has a single dose
-            // route reached via the bare `f=`/`lagtime=` mapping.
-            let (param_prefix, rate_code, kind) = match attr {
-                crate::types::DoseAttr::Duration => ("D", "-2", "duration"),
-                crate::types::DoseAttr::Rate => ("R", "-1", "rate"),
+            match attr {
+                // F and lag belong to the compartment a dose enters, as in NONMEM (#3620):
+                // the bare `f=`/`lagtime=` slot is compartment 1's, and a `pk` model
+                // declares another compartment's by name, `F{n}`/`ALAG{n}`.
                 crate::types::DoseAttr::F | crate::types::DoseAttr::Lag => {
-                    // A user may legitimately NAME their bioavailability / lag
-                    // parameter `F1`/`ALAG1` (a natural NONMEM-porting choice) and
-                    // bind it to the single analytical dose route via the bare
-                    // `f=`/`lagtime=` mapping — `pk(..., f=F1)` routes `F1` into
-                    // `PK_IDX_F` and applies it correctly. Accept that case (it is
-                    // bit-identical to the canonical `f=F` idiom). Reject only an
-                    // *unmapped* `F{cmt}`/`ALAG{cmt}`: with nothing binding it to the
-                    // dose route, its value lands in an unused spare slot and is
-                    // silently discarded — effective bioavailability stays 1 / lag
-                    // stays 0 with no effect — the porting footgun this guard exists
-                    // to catch. `alag`/`lagtime` both resolve to `PK_IDX_LAGTIME`
-                    // via `name_to_index`, so either spelling of the mapping counts.
-                    let target_slot = if matches!(attr, crate::types::DoseAttr::F) {
-                        crate::types::PK_IDX_F
-                    } else {
-                        crate::types::PK_IDX_LAGTIME
-                    };
-                    let bound_to_dose_route = pk_param_map.iter().any(|(key, value)| {
-                        value == name
-                            && crate::types::PkParams::name_to_index(key) == Some(target_slot)
-                    });
-                    if bound_to_dose_route {
-                        continue;
+                    match route_analytical_dose_attr(name, attr, cmt, pk_model, &pk_param_map)? {
+                        // An unmapped `F1`/`ALAG1` *is* the bare slot.
+                        Some(bare_key) => {
+                            pk_param_map.insert(bare_key.to_string(), name.clone());
+                            continue;
+                        }
+                        None if cmt == 1 => continue,
+                        None => {}
                     }
-                    let (indexed, noun, bare) = if matches!(attr, crate::types::DoseAttr::F) {
-                        ("F", "bioavailability", "f")
-                    } else {
-                        ("ALAG", "lag time", "lagtime")
-                    };
-                    return Err(format!(
-                        "[individual_parameters]: `{name}` reads as a per-compartment {noun} \
-                         (`{indexed}{cmt}`), an ODE-only dose attribute, but nothing binds it to \
-                         the analytical `{}` model's single dose route — so its value would be \
-                         silently discarded (effective {noun} unchanged). Bind it via the bare \
-                         `{bare}=` argument in the `pk(...)` call (e.g. `{bare}={name}`), or use an \
-                         `ode(...)` model for a genuinely compartment-specific value.",
-                        pk_model.canonical_name(),
-                    ));
                 }
-            };
-            // Reject a `D{cmt}`/`R{cmt}` whose compartment the analytical engine
-            // cannot infuse into (see `PkModel::infusable_compartments`): every
-            // compartment of the six walk-supported models is infusable — central
-            // for all, the oral depot since #400, the oral peripherals since #375
-            // — so what this actually catches is a `D{cmt}` past the end of the
-            // state vector, and any `D{cmt}` at all on a transit/IG model (whose
-            // `infusable` is empty). A looser bound (e.g. raw compartment count)
-            // would let such a coded `RATE` pass parse + the data gate, then
-            // either silently route into central (no-TV superposition) or panic in
-            // the event-driven walker — the silent/abrupt failure class this
-            // feature exists to prevent. Caught here at parse time with an
-            // actionable message.
-            let infusable = pk_model.infusable_compartments();
-            if !infusable.contains(&cmt) {
-                let supported = infusable
-                    .iter()
-                    .map(|c| format!("`{param_prefix}{c}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(format!(
-                    "[individual_parameters]: `{name}` is a modeled infusion {kind} \
-                     (RATE={rate_code}) for compartment {cmt}, but the analytical `{}` model \
-                     can only infuse into compartment(s) {:?} ({supported}). A zero-order \
-                     input into a compartment the closed form does not have — or into any \
-                     compartment of a transit / inverse-Gaussian absorption model — needs \
-                     an `ode(...)` model.",
-                    pk_model.canonical_name(),
-                    infusable,
-                ));
+                crate::types::DoseAttr::Duration | crate::types::DoseAttr::Rate => {
+                    check_analytical_modeled_rate_cmt(name, attr, cmt, pk_model)?;
+                }
             }
             // `infusable_compartments()` has ≤ 4 entries (`three_cpt_oral`, since
-            // #375) and at most one `D` and one `R` per compartment, so at most 8
-            // distinct modeled-dose parameters are routed — comfortably inside
+            // #375) and at most one `F`, `ALAG`, `D` and `R` per compartment, so at most
+            // 16 distinct dose-attribute parameters are routed — comfortably inside
             // `MAX_PK_PARAMS`. A debug assertion documents that invariant without
             // a permanently-dead user-facing error arm.
             debug_assert!(
                 next_slot < crate::types::MAX_PK_PARAMS,
-                "modeled-dose slot {next_slot} exceeds MAX_PK_PARAMS; \
-                 infusable_compartments() should have bounded the D{{cmt}}/R{{cmt}} count"
+                "dose-attribute slot {next_slot} exceeds MAX_PK_PARAMS; \
+                 infusable_compartments() should have bounded the count"
             );
             let slot = next_slot;
             next_slot += 1;
@@ -7836,20 +7771,17 @@ pub fn parse_full_model_with(
             //    (`ode_slot_map`) so the exemption can't drift; the indexed case
             //    matches the same `from_indexed_name` predicate that built
             //    `dose_attr_map`.
-            //  * analytical models: only `Dn`/`Rn` (modeled duration / rate,
-            //    RATE=-2/-1), which the parser routes to spare `PkParams` slots and
-            //    which are consulted solely via coded-`RATE` *data* — they have no
-            //    textual reference, so the census would otherwise tell the user to
-            //    delete a load-bearing modeled-infusion parameter. `Fn`/`ALAGn` are
-            //    NOT exempt here: the analytical engine binds F/lag only via an
-            //    explicit `pk(...)` mapping (which the census counts), so an
-            //    unmapped `F1` really is dead.
+            //  * analytical models: every indexed `Fn`/`ALAGn`/`Dn`/`Rn`, which the
+            //    parser routes by name (`F1`/`ALAG1` to the bare slots, the others to
+            //    spare `PkParams` slots, #3620) — they have no textual reference, so the
+            //    census would otherwise tell the user to delete a load-bearing dose
+            //    attribute.
             //  * compartment-free models: nothing — no dose is ever applied, so no
             //    name is load-bearing without a textual reference (#1443).
             .filter(|(i, name)| {
                 use crate::types::DoseAttr;
                 let exempt = !is_algebraic
-                    && (DoseAttr::is_read_by_name(name, is_ode)
+                    && (DoseAttr::is_read_by_name(name)
                         || is_ode
                             && ode_slot_map
                                 .get(*i)
@@ -16763,6 +16695,102 @@ pub fn check_dose_attr_double_use(
     Ok(())
 }
 
+/// Route a `pk` model's compartment-indexed `F{cmt}`/`ALAG{cmt}` (#3620). F and lag belong to
+/// the compartment a dose enters, as in NONMEM: `f=`/`lagtime=` bind compartment 1's (the
+/// bare slot), and another compartment's is declared by name. Returns `Some(bare key)` for an
+/// unmapped `F1`/`ALAG1`, which the caller binds to the bare slot, and `None` otherwise
+/// (`cmt == 1` already bound, or `cmt ≥ 2` to route to a spare slot). Refuses:
+///
+/// * an indexed name mapped into the bare slot for another compartment (`f=F2`,
+///   `lagtime=ALAG3`): the slot is compartment 1's, whatever the parameter is called;
+/// * an unmapped `F1`/`ALAG1` beside a different `f=`/`lagtime=` binding: two definitions
+///   of compartment 1's value;
+/// * a compartment the closed form does not dose: past the state vector, or any but the
+///   depot on a transit / inverse-Gaussian model, which take depot doses only.
+fn route_analytical_dose_attr(
+    name: &str, attr: crate::types::DoseAttr, cmt: usize, pk_model: PkModel,
+    pk_param_map: &HashMap<String, String>,
+) -> Result<Option<&'static str>, String> {
+    let is_f = attr == crate::types::DoseAttr::F;
+    let (slot, bare, indexed, noun) = if is_f {
+        (crate::types::PK_IDX_F, "f", "F", "bioavailability")
+    } else {
+        (crate::types::PK_IDX_LAGTIME, "lagtime", "ALAG", "lag time")
+    };
+    let role = |key: &String| PkParams::name_to_index(key) == Some(slot);
+    let binds_name = |value: &String| value == name || value.to_lowercase() == name;
+    let bound = pk_param_map.iter().find(|(k, v)| role(k) && binds_name(v));
+    if cmt == 1 {
+        if bound.is_some() {
+            return Ok(None);
+        }
+        if let Some((key, other)) = pk_param_map.iter().find(|(k, _)| role(k)) {
+            return Err(format!(
+                "[individual_parameters]: `{name}` is compartment 1's {noun} (NONMEM's \
+                 `{indexed}1`), which `{key}={other}` in the `pk(...)` call also defines. \
+                 Declare it once: either the `{key}=` argument or `{name}`."
+            ));
+        }
+        return Ok(Some(bare));
+    }
+    if let Some((key, _)) = bound {
+        return Err(format!(
+            "[individual_parameters]: `{key}={name}` binds compartment {cmt}'s {noun} \
+             (`{indexed}{cmt}`) to the `pk(...)` argument, which is compartment 1's (NONMEM's \
+             `{indexed}1`): it would apply to doses into compartment 1 and to no dose into \
+             compartment {cmt}. Remove `{key}={name}`; a `pk` model applies `{name}` by name to \
+             doses into compartment {cmt}."
+        ));
+    }
+    let dosable = pk_model.infusable_compartments();
+    if !dosable.contains(&cmt) {
+        return Err(format!(
+            "[individual_parameters]: `{name}` is the {noun} of doses into compartment {cmt} \
+             (`{indexed}{cmt}`), but the analytical `{}` model takes doses only into \
+             compartment(s) {dosable:?}{}. Use `{bare}=` for compartment 1, or an `ode(...)` \
+             model.",
+            pk_model.canonical_name(),
+            if dosable.is_empty() { " beyond its depot (compartment 1)" } else { "" },
+        ));
+    }
+    Ok(None)
+}
+
+/// Refuse a `pk` model's `D{cmt}`/`R{cmt}` whose compartment the analytical engine cannot
+/// infuse into (see `PkModel::infusable_compartments`): every compartment of the six
+/// walk-supported models is infusable — central for all, the oral depot since #400, the oral
+/// peripherals since #375 — so what this actually catches is a `D{cmt}` past the end of the
+/// state vector, and any `D{cmt}` at all on a transit/IG model (whose `infusable` is empty).
+/// A looser bound (e.g. raw compartment count) would let such a coded `RATE` pass parse + the
+/// data gate, then either silently route into central (no-TV superposition) or panic in the
+/// event-driven walker — the silent/abrupt failure class this feature exists to prevent.
+fn check_analytical_modeled_rate_cmt(
+    name: &str, attr: crate::types::DoseAttr, cmt: usize, pk_model: PkModel,
+) -> Result<(), String> {
+    // NONMEM-faithful display of the attribute for diagnostics: the DSL parameter prefix,
+    // the RATE code that drives it, and the noun.
+    let (param_prefix, rate_code, kind) = match attr {
+        crate::types::DoseAttr::Duration => ("D", "-2", "duration"),
+        _ => ("R", "-1", "rate"),
+    };
+    let infusable = pk_model.infusable_compartments();
+    if infusable.contains(&cmt) {
+        return Ok(());
+    }
+    let supported =
+        infusable.iter().map(|c| format!("`{param_prefix}{c}`")).collect::<Vec<_>>().join(", ");
+    Err(format!(
+        "[individual_parameters]: `{name}` is a modeled infusion {kind} \
+         (RATE={rate_code}) for compartment {cmt}, but the analytical `{}` model \
+         can only infuse into compartment(s) {:?} ({supported}). A zero-order \
+         input into a compartment the closed form does not have — or into any \
+         compartment of a transit / inverse-Gaussian absorption model — needs \
+         an `ode(...)` model.",
+        pk_model.canonical_name(),
+        infusable,
+    ))
+}
+
 /// The `indiv_param_slots` argument of [`check_dose_attr_double_use`] for an
 /// **analytical** model (#1004): a vector parallel to `indiv_var_names` carrying
 /// [`crate::types::PK_IDX_F`] / [`crate::types::PK_IDX_LAGTIME`] for the
@@ -18799,8 +18827,8 @@ pub fn build_ode_spec_with(
     // Compartment-indexed dose attributes (NONMEM `Fn`/`ALAGn`; issue #369). An
     // individual parameter named `F{c}` / `ALAG{c}` / `LAGTIME{c}` binds the
     // bioavailability / lag for doses into compartment `c` (1-based); the bare
-    // `F`/`lagtime` (at PK_IDX_F/PK_IDX_LAGTIME) remain the all-compartment
-    // default, overridden per compartment by an indexed entry. The slot is the
+    // `F`/`lagtime` (at PK_IDX_F/PK_IDX_LAGTIME) are compartment 1's only, never a
+    // fallback for another compartment (#3620). The slot is the
     // one `ode_param_slots` already assigned the name (parallel to
     // `indiv_param_names`), so the RHS can still read the same value.
     let mut dose_attr_map = crate::types::DoseAttrMap::default();

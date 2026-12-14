@@ -544,6 +544,45 @@ pub fn check_modeled_dose_rates(model: &CompiledModel, population: &Population) 
     diags
 }
 
+/// `W_BARE_DOSE_ATTR_NOT_CMT1` (#3620): the model writes a bare `F` / `lagtime` (`f=` /
+/// `lagtime=` on a `pk(...)` line, or the bare name on an ODE model), but no dose in the data
+/// enters compartment 1. The bare value is compartment 1's (NONMEM's `F1` / `ALAG1`), so it
+/// reaches no dose here and the model is fitted as if it were absent. One finding per
+/// attribute; silent on a dose-free population and on a compartment-free model.
+pub fn check_bare_dose_attrs_reach_a_dose(
+    model: &CompiledModel, population: &Population,
+) -> Vec<Diagnostic> {
+    use crate::types::{takes_bare_dose_attrs, PK_IDX_F, PK_IDX_LAGTIME};
+    let mut doses = population.subjects.iter().flat_map(|s| &s.doses).peekable();
+    if model.is_algebraic()
+        || doses.peek().is_none()
+        || doses.any(|d| takes_bare_dose_attrs(d.cmt_1based()))
+    {
+        return Vec::new();
+    }
+    let mut cmts: Vec<usize> =
+        population.subjects.iter().flat_map(|s| &s.doses).map(|d| d.cmt_1based()).collect();
+    cmts.sort_unstable();
+    cmts.dedup();
+    let cmts = cmts.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ");
+    [(PK_IDX_F, "bioavailability (`F`)", "F"), (PK_IDX_LAGTIME, "lag time (`lagtime`)", "ALAG")]
+        .into_iter()
+        .filter(|&(slot, _, _)| model.routes_slot(slot))
+        .map(|(_, noun, indexed)| {
+            Diagnostic::warning(
+                "W_BARE_DOSE_ATTR_NOT_CMT1",
+                format!(
+                    "W_BARE_DOSE_ATTR_NOT_CMT1: the model's bare {noun} is compartment 1's \
+                     (NONMEM's `{indexed}1`), but every dose in the data enters compartment(s) \
+                     {cmts}, so it applies to no dose. Declare the dosed compartment's own \
+                     `{indexed}{{n}}` (e.g. `{indexed}2` for doses into compartment 2), or \
+                     check the `CMT` column."
+                ),
+            )
+        })
+        .collect()
+}
+
 /// Whether **anything in this dataset** asks the analytical PK predictor for a value:
 /// any Gaussian observation, or any `EVID=2` PK-only request.
 ///
