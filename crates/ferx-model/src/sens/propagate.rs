@@ -2561,7 +2561,14 @@ pub mod tests {
             pk_d1.values[PK_IDX_LAGTIME] = lag;
             let pk_dose = vec![pk_d0, pk_d1];
             let pk_obs = vec![pk_of(cl_a, v, 0.0), pk_of(cl_c, v, 0.0)];
-            event_driven_predictions(PkModel::OneCptIv, &subject, &pk_dose, &pk_obs, &[])
+            event_driven_predictions(
+                PkModel::OneCptIv,
+                &crate::types::DoseAttrMap::default(),
+                &subject,
+                &pk_dose,
+                &pk_obs,
+                &[],
+            )
         };
 
         let lagtimes = vec![0.0, lag];
@@ -2720,7 +2727,14 @@ pub mod tests {
                 let pk_obs: Vec<PkParams> = (0..6)
                     .map(|j| if j < bad_from { pk_of(5.0, 80.0, ka) } else { pk_of(cl, v, ka) })
                     .collect();
-                let production = event_driven_predictions(model, &subject, &pk_dose, &pk_obs, &[]);
+                let production = event_driven_predictions(
+                    model,
+                    &crate::types::DoseAttrMap::default(),
+                    &subject,
+                    &pk_dose,
+                    &pk_obs,
+                    &[],
+                );
                 let pk_at_obs: Vec<PkDual<Dual2<1>>> = pk_obs
                     .iter()
                     .map(|p| with_ka(pk_dual_cl_var(p.values[PK_IDX_CL], p.values[PK_IDX_V], true)))
@@ -2942,7 +2956,14 @@ pub mod tests {
         for (ci, c) in cases.iter().enumerate() {
             let subj = make_subject(vec![c.dose.clone()], obs.clone());
             let pk = pk_full(c.cl, c.v, c.ka);
-            let prod = event_driven_predictions(c.model, &subj, &[pk], &vec![pk; obs.len()], &[]);
+            let prod = event_driven_predictions(
+                c.model,
+                &crate::types::DoseAttrMap::default(),
+                &subj,
+                &[pk],
+                &vec![pk; obs.len()],
+                &[],
+            );
             let schedule = EventSchedule::for_subject(&subj, c.model, &subj.doses, &[pk.lagtime()]);
             let pk_g = one_cpt_pk_f64(&pk);
             let walk = event_driven_sens_one_cpt_g::<f64>(
@@ -3009,7 +3030,14 @@ pub mod tests {
         for (ci, c) in cases.iter().enumerate() {
             let subj = make_subject(vec![c.dose.clone()], obs.clone());
             let pk = pk_2cpt(cl, v1, q, v2, ka);
-            let prod = event_driven_predictions(c.model, &subj, &[pk], &vec![pk; obs.len()], &[]);
+            let prod = event_driven_predictions(
+                c.model,
+                &crate::types::DoseAttrMap::default(),
+                &subj,
+                &[pk],
+                &vec![pk; obs.len()],
+                &[],
+            );
             let schedule = EventSchedule::for_subject(&subj, c.model, &subj.doses, &[0.0]);
             let pkd = pk_dual_2cpt_f64(&pk);
             let walk = event_driven_sens_g::<f64>(
@@ -3165,7 +3193,14 @@ pub mod tests {
         for (ci, c) in cases.iter().enumerate() {
             let subj = make_subject(vec![c.dose.clone()], obs.clone());
             let pk = pk_3cpt(cl, v1, q2, v2, q3, v3, ka);
-            let prod = event_driven_predictions(c.model, &subj, &[pk], &vec![pk; obs.len()], &[]);
+            let prod = event_driven_predictions(
+                c.model,
+                &crate::types::DoseAttrMap::default(),
+                &subj,
+                &[pk],
+                &vec![pk; obs.len()],
+                &[],
+            );
             let schedule = EventSchedule::for_subject(&subj, c.model, &subj.doses, &[0.0]);
             let pkd = pk_dual_3cpt_f64(&pk);
             let walk = event_driven_sens_g::<f64>(
@@ -3251,7 +3286,14 @@ pub mod tests {
         let pk_at_obs: Vec<PkParams> =
             obs.iter().map(|&t| if t < 12.0 { pk_occ1 } else { pk_occ2 }).collect();
 
-        let prod = event_driven_predictions(PkModel::OneCptIv, &subj, &[pk_occ1], &pk_at_obs, &[]);
+        let prod = event_driven_predictions(
+            PkModel::OneCptIv,
+            &crate::types::DoseAttrMap::default(),
+            &subj,
+            &[pk_occ1],
+            &pk_at_obs,
+            &[],
+        );
         let schedule = EventSchedule::for_subject(&subj, PkModel::OneCptIv, &subj.doses, &[0.0]);
         let pk_at_obs_g: Vec<OneCptPk<f64>> = pk_at_obs.iter().map(one_cpt_pk_f64).collect();
         let walk = event_driven_sens_one_cpt_g::<f64>(

@@ -661,6 +661,14 @@ pub fn mr_scope<'a>(
     if subject.doses.iter().any(|d| d.cmt_idx() != disp.central) {
         return None;
     }
+    // The kernel applies the bare `F`/`lagtime` to every dose; they are compartment 1's
+    // (`F1`/`ALAG1`, #3620), so a forced compartment declared anywhere else must not take
+    // them. Decline it to the ODE path, which resolves them per dose.
+    if !crate::types::takes_bare_dose_attrs(disp.central + 1)
+        && (model.has_bioavailability() || model.has_lagtime())
+    {
+        return None;
+    }
     let dp = recover_disp_params_g::<f64>(spec, &disp, &pk.values, &subject.covariates)?;
     if spec.input_rate.iter().any(|f| route_flips(f, &dp, &pk.values)) {
         return None;

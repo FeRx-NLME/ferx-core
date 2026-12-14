@@ -126,7 +126,15 @@ fn static_recording_matches_the_prediction_on_a_degenerate_clearance_or_volume()
             let want: Vec<f64> = subj
                 .obs_times
                 .iter()
-                .map(|&t| crate::pk::predict_concentration(pk_model, &subj.doses, t, &pk))
+                .map(|&t| {
+                    crate::pk::predict_concentration(
+                        pk_model,
+                        &crate::types::DoseAttrMap::default(),
+                        &subj.doses,
+                        t,
+                        &pk,
+                    )
+                })
                 .collect();
             let got = analytic_static_predictions::<f64>(&model, &subj, &pk, |_| None, &[], &[])
                 .unwrap_or_else(|| panic!("{at}: the static recording must serve this subject"));
@@ -251,8 +259,13 @@ fn the_exported_kernels_drop_a_degenerate_dose_themselves() {
                     } else {
                         crate::types::PkModel::OneCptIv
                     };
-                    let want =
-                        crate::pk::predict_concentration(model, std::slice::from_ref(dose), t, &p);
+                    let want = crate::pk::predict_concentration(
+                        model,
+                        &crate::types::DoseAttrMap::default(),
+                        std::slice::from_ref(dose),
+                        t,
+                        &p,
+                    );
                     assert_eq!(want, 0.0, "{at}: predict_concentration");
                     let d = |x: f64, i: usize| Dual2::<2>::var(x, i);
                     let j2 = two_cpt_conc_g::<Dual2<2>>(
@@ -415,11 +428,23 @@ fn transit_and_ig_agree_with_the_rule_through_their_own_kernels() {
             pk.values[crate::types::PK_IDX_MTT] = 2.0;
             pk.values[crate::types::PK_IDX_MAT] = 2.0;
             pk.values[crate::types::PK_IDX_CV2] = 0.3;
-            let live = crate::pk::predict_concentration(model, &doses, 4.0, &pk);
+            let live = crate::pk::predict_concentration(
+                model,
+                &crate::types::DoseAttrMap::default(),
+                &doses,
+                4.0,
+                &pk,
+            );
             assert!(live > 0.0, "{model:?}: fixture is live ({live})");
             for x in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
                 pk.values[idx] = x;
-                let c = crate::pk::predict_concentration(model, &doses, 4.0, &pk);
+                let c = crate::pk::predict_concentration(
+                    model,
+                    &crate::types::DoseAttrMap::default(),
+                    &doses,
+                    4.0,
+                    &pk,
+                );
                 if x.is_nan() {
                     assert!(c.is_nan(), "{model:?} {label}={x}: {c}, not NaN");
                 } else {

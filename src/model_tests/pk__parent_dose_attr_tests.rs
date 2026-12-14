@@ -72,7 +72,7 @@ fn an_implied_dose_takes_only_its_own_compartments_lag_from_its_parent() {
         vec![None, None, Some(0), Some(1)]
     );
     let map = model.active_dose_attr_map();
-    let (lag1, lag2) = (map.lag_slot(1), map.lag_slot(2));
+    let (lag1, lag2) = (map.lag_slot(1).expect("ALAG1"), map.lag_slot(2).expect("ALAG2"));
     let f1 = map.indexed_slot(crate::types::DoseAttr::F, 1).expect("F1");
     assert!(lag1 != lag2 && lag1 != f1);
 
@@ -138,7 +138,7 @@ fn the_adaptive_event_builder_takes_an_implied_doses_lag_from_its_parent() {
     let mut want = Vec::new();
     compute_dose_pk_params_into(&model, &subject, theta, &eta, &mut want);
     let got = compute_event_pk_params_iov(&model, &subject, theta, &eta, &[], &[]);
-    let lag1 = model.active_dose_attr_map().lag_slot(1);
+    let lag1 = model.active_dose_attr_map().lag_slot(1).expect("lag slot");
     assert_eq!(got.dose[2].values[lag1], 0.25, "the parent row's ALAG1");
     for (k, (g, w)) in got.dose.iter().zip(&want).enumerate() {
         assert_eq!(g.values, w.values, "dose {k}");
@@ -237,7 +237,7 @@ fn assert_route_lags_follow_the_parent(model_src: &str) {
             .unwrap_or_else(|| panic!("a lagged route into compartment {cmt}"))
     };
     let (la, lc) = (route_lag(0), route_lag(1));
-    let lag_slot = |cmt: usize| model.active_dose_attr_map().lag_slot(cmt);
+    let lag_slot = |cmt: usize| model.active_dose_attr_map().lag_slot(cmt).expect("lag slot");
     assert!(
         la != lc
             && ![lag_slot(1), lag_slot(2)].contains(&la)
@@ -301,6 +301,6 @@ fn a_parent_that_is_not_an_earlier_dose_record_is_ignored() {
     assert_eq!(subject.implied_dose_parent(2), Some(0));
     assert_eq!(
         parent_dose_attr_copies(&model, &subject).collect::<Vec<_>>(),
-        vec![(2, 0, model.active_dose_attr_map().lag_slot(1))]
+        vec![(2, 0, model.active_dose_attr_map().lag_slot(1).expect("lag slot"))]
     );
 }

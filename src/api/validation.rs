@@ -7640,6 +7640,10 @@ pub(crate) fn check_model_data_warnings_rule(
     // and is silently lost by `fit()`.
     diags.extend(check_per_cmt_unmatched(model, population));
 
+    // A bare `F` / `lagtime` that no dose takes (#3620): it is compartment 1's, and every
+    // dose enters another compartment.
+    diags.extend(crate::model_checks::check_bare_dose_attrs_reach_a_dose(model, population));
+
     // SS=1 with II ≤ 0 — the SS branch is gated on `dose.ii > 0`, so the dose
     // is silently treated as a single (non-SS) dose.
     let n_ss_bad_ii =

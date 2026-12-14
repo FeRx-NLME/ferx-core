@@ -1698,11 +1698,10 @@ impl DoseRoute {
     /// Whether the engine reads the `[individual_parameters]` name `name`
     /// without any equation mentioning it. The bare `F`/`lagtime`/`alag` count
     /// on the ODE route only: on an analytic model the `pk` line's `f=` /
-    /// `lagtime=` role *is* the reference, and a parameter the line does not
-    /// bind really is unused.
+    /// `lagtime=` role *is* the reference, and a bare parameter the line does not
+    /// bind really is unused. The indexed forms count on both (#3620).
     fn reads_by_name(self, name: &str) -> bool {
-        let is_ode = self == DoseRoute::Ode;
-        (is_ode && is_ode_reserved_name(name)) || DoseAttr::is_read_by_name(name, is_ode)
+        (self == DoseRoute::Ode && is_ode_reserved_name(name)) || DoseAttr::is_read_by_name(name)
     }
 }
 
