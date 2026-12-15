@@ -183,6 +183,7 @@ pub use ferx_core::SubjectResult
 pub use ferx_core::ThetaBlocks
 pub use ferx_core::ThetaTransform
 pub use ferx_core::TransitionProbFn
+pub use ferx_core::TrustRegionHessian
 pub use ferx_core::TteObsDiagnostic
 pub use ferx_core::TteRecurrence
 pub use ferx_core::TvFn
