@@ -6603,14 +6603,19 @@ pub fn parse_full_model_with(
     // ── [data_selection] block ────────────────────────────────────────────────
     // Parsed after [fit_options] and merged into the same FitOptions so the
     // read-time filtering code has a single place to look.
+    // A bracketed `ignore_subjects` list may wrap over several lines (#3640): join
+    // it up to its `]` first. A line that is still not `key = value` is an error,
+    // never skipped: a skipped wrapped line once kept its subjects in the fit.
     if let Some(lines) = blocks.get("data_selection") {
-        for line in lines {
-            let parts: Vec<&str> = line.splitn(2, '=').map(|s| s.trim()).collect();
-            if parts.len() != 2 {
-                continue;
-            }
-            let key = parts[0];
-            let value = parts[1];
+        for line in join_bracketed_lines(lines) {
+            let Some((key, value)) = line.split_once('=') else {
+                return Err(format!(
+                    "[data_selection]: `{}` is not a `key = value` line — valid keys are \
+                     ignore, accept, ignore_subjects",
+                    line.trim()
+                ));
+            };
+            let (key, value) = (key.trim(), value.trim());
             if key != "ignore" && key != "accept" && key != "ignore_subjects" {
                 return Err(format!(
                     "[data_selection]: unknown key `{key}` — valid keys are \
@@ -13595,9 +13600,8 @@ pub fn parse_data_block(lines: &[String]) -> Result<DataBlock, String> {
 /// directory happens in [`parse_full_model_file`], the same split `[data] path`
 /// uses, because this function only ever sees the model's *text*.
 ///
-/// An unknown key is an error rather than a silent skip. `[data_selection]`
-/// above does skip unknown keys, and that is the behaviour #1040 went and fixed
-/// for block *names* for the same reason it is wrong here: a typo'd
+/// An unknown key is an error rather than a silent skip, the behaviour #1040
+/// fixed for block *names* for the same reason it is wrong here: a typo'd
 /// `from_fit_file =` would parse cleanly, import nothing, and produce an
 /// unpenalized fit that looks exactly like a penalized one.
 pub fn parse_priors_block(lines: &[String]) -> Result<String, String> {
@@ -14743,7 +14747,14 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         }
         "ignore_subjects" => {
             // Accept `[3, 17, 42]` or `3` (single value).
-            let raw = value.trim().trim_start_matches('[').trim_end_matches(']');
+            let value = value.trim();
+            if value.starts_with('[') != value.ends_with(']') {
+                return Err(format!(
+                    "[data_selection] ignore_subjects: unbalanced brackets in '{value}' — \
+                     write the list as `[id, id, …]`"
+                ));
+            }
+            let raw = value.trim_start_matches('[').trim_end_matches(']');
             for part in raw.split(',') {
                 let id = part.trim().to_string();
                 if id.is_empty() {

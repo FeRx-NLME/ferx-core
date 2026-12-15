@@ -20,7 +20,9 @@ NONMEM's `$DATA IGNORE=` / `$DATA ACCEPT=`.
 ```
 
 All three keys are optional and may be repeated.  Missing the block entirely
-means "use all records".
+means "use all records".  Every line must be `key = value`; any other line is
+a parse error that quotes it, so a mistyped `ignore DV < 0.001` fails instead of
+filtering nothing.
 
 ---
 
@@ -74,6 +76,15 @@ Exclude all records for one or more subjects, given by their ID values:
 ```
 [data_selection]
   ignore_subjects = [3, 17]
+```
+
+A long list may wrap over several lines; it is read up to its closing `]`.
+A `[` that is never closed is a parse error.
+
+```
+[data_selection]
+  ignore_subjects = [3, 17,
+                     42, 58]
 ```
 
 Single-subject shorthand (no brackets):
