@@ -1089,6 +1089,50 @@ fn copula_draws_follow_their_margins() {
     assert!(cov > 0.0, "positive Ω off-diagonal, positive dependence: {cov}");
 }
 
+/// Simulation of a non-Gaussian-family copula group (#1716): a Clayton group's draws keep
+/// the Normal margin's own N(0, ω) law and are strongly positively dependent at θ = 6, and
+/// a Student-t-copula group (the ν read from the family's θ slot, the correlation from Ω)
+/// keeps its margins and follows the sign of Ω's off-diagonal.
+/// Dies under: the family θ read from the wrong slot, the t branch not using `R`, or the
+/// family sampler not reaching the margin quantiles.
+#[test]
+fn family_copula_draws_keep_their_margins_and_dependence() {
+    use copula::{CopulaFamily, CopulaSpec};
+    use rand::SeedableRng;
+    let mk = |fam: CopulaFamily| EtaDensity {
+        kind: DensityKind::Copula,
+        etas: vec![0, 1],
+        shape_thetas: vec![0],
+        trunc: None,
+        margins: vec![DensityKind::Normal, DensityKind::Normal],
+        log_anchors: Vec::new(),
+        family: Some(CopulaSpec::Family(fam)),
+    };
+    let om = DMatrix::from_row_slice(2, 2, &[0.09, 0.04, 0.04, 0.09]);
+    let n = 4000;
+    for (fam, th) in [(CopulaFamily::Clayton, 6.0), (CopulaFamily::StudentT, 8.0)] {
+        let d = mk(fam);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1716);
+        let mut e0 = Vec::with_capacity(n);
+        let mut e1 = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut eta = vec![0.0, 0.0];
+            redraw_latents(std::slice::from_ref(&d), &om, &[th], &mut eta, &mut rng);
+            e0.push(eta[0]);
+            e1.push(eta[1]);
+        }
+        let m0 = e0.iter().sum::<f64>() / n as f64;
+        let m1 = e1.iter().sum::<f64>() / n as f64;
+        let cov = e0.iter().zip(&e1).map(|(a, b)| (a - m0) * (b - m1)).sum::<f64>() / n as f64;
+        let mut s0 = e0.clone();
+        let ks = ks_stat(&mut s0, |x| {
+            kinds::eta_cdf::<f64>(DensityKind::Normal, x, om[(0, 0)], &[]).unwrap()
+        });
+        assert!(ks < 1.95, "{fam:?}: √n·D = {ks}");
+        assert!(cov > 0.003, "{fam:?}: covariance {cov} not positive");
+    }
+}
+
 /// A Clayton copula group (#1716) with a gamma and a Gaussian margin: the correction is
 /// its definition, `−2[ln p_γ(z₁) + ln p_N(z₂) + ln c(u₁, u₂)] − (zᵀΩ⁻¹z + ln|Ω| + 2 ln 2π)`
 /// with `uₖ = Fₖ(m(zₖ))`, assembled here from the margins' own kernels and Copulas.jl-pinned

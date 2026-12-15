@@ -1680,3 +1680,85 @@ fn copula_constructions_parse() {
         assert!(e.contains(msg), "{line}: {e}");
     }
 }
+
+/// The copula line's malformed forms and the constructions' argument errors (#1716), each
+/// refused with its own message: an unreadable line (no parenthesis, no `~`, a bare word
+/// for the copula), a one-ETA copula, an unknown or undeclared ETA/θ, an auto-declared θ
+/// that is already taken, a bivariate family on three ETAs, a family applied outside
+/// `nested`, and every wrong-shaped `khoudraji` / `liebscher` / `nested` call.
+/// Dies under: any of these accepted (a copula other than the one written would be fit)
+/// or reported under another cause.
+#[test]
+fn copula_line_and_construction_refusals() {
+    let indiv = "  CL = TVCL * ETA_CL\n  V = TVV * exp(ETA_V)\n  KA = exp(ETA_KA)";
+    let model = |line: &str| {
+        densed(
+            &format!(
+                "  theta A1(0.3, 0.0, 1.0)\n  theta A2(0.6, 0.0, 1.0)\n  theta C1(1.0, 0.01, 20.0)\n  \
+                 theta C2(2.0, 1.0, 20.0)\n  theta C3(3.0, 0.01, 20.0)\n  \
+                 omega ETA_CL ~ 0.1\n  omega ETA_V ~ 0.1\n  omega ETA_KA ~ 0.1\n  {line}"
+            ),
+            indiv,
+            "",
+        )
+    };
+    for (line, msg) in [
+        ("copula ETA_CL, ETA_V ~ clayton()", "cannot read the copula line"),
+        ("copula (ETA_CL, ETA_V clayton()", "cannot read the copula line"),
+        ("copula (ETA_CL, ETA_V) clayton()", "cannot read the copula line"),
+        ("copula (ETA_CL) ~ clayton()", "joins at least two ETAs"),
+        ("copula (ETA_CL, ETA_ZZ) ~ clayton(C1)", "not a declared ETA"),
+        ("copula (ETA_CL, ETA_V) ~ clayton(NOPE)", "is not a declared θ"),
+        ("copula (ETA_CL, ETA_V) ~ C1", "cannot read the copula"),
+        ("copula (ETA_CL, ETA_V) ~ clayton(C1)(ETA_CL, ETA_V)", "cannot read the copula"),
+        ("copula (ETA_CL, ETA_V, ETA_KA) ~ plackett()", "is bivariate in Copulas.jl"),
+        ("copula (ETA_CL, ETA_V) ~ survival()", "takes the copula it reflects"),
+        ("copula (ETA_CL, ETA_V) ~ khoudraji(gumbel(C2), A1)", "takes one or two copulas"),
+        ("copula (ETA_CL, ETA_V) ~ khoudraji(gumbel(C2), A1, clayton(C1))", "expected a θ or ETA name"),
+        ("copula (ETA_CL, ETA_V) ~ liebscher(clayton(C1), gumbel(C2))", "ends with its weights"),
+        (
+            "copula (ETA_CL, ETA_V) ~ liebscher(clayton(C1), gumbel(C2), other(A1, A2))",
+            "ends with its weights",
+        ),
+        (
+            "copula (ETA_CL, ETA_V, ETA_KA) ~ nested(C1, ETA_KA, clayton(C3)(ETA_CL, ETA_V))",
+            "starts with its root generator",
+        ),
+        (
+            "copula (ETA_CL, ETA_V, ETA_KA) ~ nested(bb1(C1), ETA_KA, clayton(C3)(ETA_CL, ETA_V))",
+            "one-parameter Archimedean family",
+        ),
+        (
+            "copula (ETA_CL, ETA_V, ETA_KA) ~ nested(clayton(C1, C3), ETA_KA, ETA_CL, ETA_V)",
+            "root generator takes one θ",
+        ),
+        (
+            "copula (ETA_CL, ETA_V, ETA_KA) ~ nested(clayton(C1), ETA_KA, ETA_KA, clayton(C3)(ETA_CL, ETA_V))",
+            "appears twice in the tree",
+        ),
+        (
+            "copula (ETA_CL, ETA_V, ETA_KA) ~ nested(clayton(C1), ETA_KA, gumbel(C2)(ETA_CL, ETA_V))",
+            "every node of a nested copula is the root's family",
+        ),
+        (
+            "copula (ETA_CL, ETA_V, ETA_KA) ~ nested(clayton(C1), ETA_KA, clayton(C3))",
+            "a nested child is an ETA",
+        ),
+        (
+            "copula (ETA_CL, ETA_V, ETA_KA) ~ nested(clayton(C1), ETA_KA, clayton(gumbel(C2))(ETA_CL, ETA_V))",
+            "takes one θ name",
+        ),
+    ] {
+        let e = model(line).unwrap_err();
+        assert!(e.contains(msg), "{line}: {e}");
+    }
+    // An auto-declared θ whose name is already declared is refused, naming the line.
+    let e = densed(
+        "  theta THETA_COP_ETA_CL(1.0, 0.01, 20.0)\n  omega ETA_CL ~ 0.1\n  omega ETA_V ~ 0.1\n  \
+         copula (ETA_CL, ETA_V) ~ clayton()",
+        "  CL = TVCL * ETA_CL\n  V = TVV * exp(ETA_V)",
+        "",
+    )
+    .unwrap_err();
+    assert!(e.contains("would declare θ `THETA_COP_ETA_CL`"), "{e}");
+}

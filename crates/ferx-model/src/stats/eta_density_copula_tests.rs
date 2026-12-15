@@ -370,3 +370,95 @@ fn composite_samplers_have_their_kendall_tau() {
     eprintln!("composite sampler τ: worst {:.2} SE ({})", worst.0, worst.1);
     assert!(worst.0 < 4.0, "{:.2} SE ({})", worst.0, worst.1);
 }
+
+/// Every family's declared θ box is well formed in every dimension: the init and both
+/// bounds lie inside the open domain the parser checks a user's bounds against (closed at
+/// the ends the family allows), `lower < upper`, and the d = 2 versions of Frank / AMH
+/// widen to negative dependence while d ≥ 3 do not.
+/// Dies under: a typo'd bound or init that starts a fit outside the valid parameter set.
+#[test]
+fn every_family_declares_a_well_formed_theta_box() {
+    for d in [2usize, 3, 5] {
+        for fam in CopulaFamily::ALL {
+            for p in fam.params(d) {
+                assert!(p.lower < p.upper, "{fam:?} d={d} {}: empty box", p.prefix);
+                assert!(
+                    p.init >= p.lower && p.init <= p.upper,
+                    "{fam:?} d={d} {}: init {} outside [{}, {}]",
+                    p.prefix,
+                    p.init,
+                    p.lower,
+                    p.upper
+                );
+                assert!(
+                    p.lower >= p.domain.0 && p.upper <= p.domain.1,
+                    "{fam:?} d={d} {}: box leaves its domain",
+                    p.prefix
+                );
+            }
+        }
+    }
+    assert!(CopulaFamily::Independent.params(3).is_empty());
+    assert_eq!(CopulaFamily::Frank.params(2)[0].lower, -50.0);
+    assert_eq!(CopulaFamily::Frank.params(3)[0].lower, 0.01);
+    assert_eq!(CopulaFamily::Amh.params(2)[0].lower, -1.0);
+    assert_eq!(CopulaFamily::Amh.params(3)[0].lower, 0.0);
+    assert_eq!(CopulaFamily::Fgm.params(3).len(), 4);
+    assert_eq!(CopulaFamily::Fgm.params(4).len(), 11);
+    assert_eq!(CopulaFamily::AsymLog.params(2).len(), 3);
+}
+
+/// Gumbel–Barnett's critical θ shrinks with dimension, equals the tabulated values at the
+/// table's rows and continues smoothly (below the d = 10 value, above 0) through the
+/// closed-form branch beyond the table.
+/// Dies under: a transposed table row or a broken extrapolation branch.
+#[test]
+fn gumbel_barnett_critical_value_shrinks_with_dimension() {
+    assert_eq!(gumbel_barnett_max(2), 1.0);
+    assert_eq!(gumbel_barnett_max(3), 0.380);
+    assert_eq!(gumbel_barnett_max(10), 0.046);
+    let mut prev = gumbel_barnett_max(2);
+    for d in 3..=14 {
+        let v = gumbel_barnett_max(d);
+        assert!(v > 0.0 && v < prev + 1e-12, "d={d}: {v} not below {prev}");
+        prev = v;
+    }
+    assert!(gumbel_barnett_max(11) <= 0.046 + 1e-12);
+    // The initial value of the declared θ is the box midpoint.
+    let p = CopulaFamily::GumbelBarnett.params(4)[0];
+    assert!((p.init - 0.5 * p.upper).abs() < 1e-15 && p.upper == 0.216);
+}
+
+/// The Student-t copula sampler returns points in the open unit cube with uniform margins
+/// (mean 1/2, variance 1/12) and, for a strongly correlated Cholesky factor, the
+/// coordinates move together; an invalid ν gives NaN rather than a panic.
+/// Dies under: a dropped √(ν/W) factor, a wrong margin CDF, or a lost Cholesky mixing.
+#[test]
+fn the_t_copula_sampler_has_uniform_margins_and_the_requested_dependence() {
+    use rand::SeedableRng;
+    let rho = 0.9f64;
+    let r = nalgebra::DMatrix::from_row_slice(2, 2, &[1.0, rho, rho, 1.0]);
+    let l = r.cholesky().unwrap().l();
+    let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+    let n = 20_000usize;
+    let (mut s0, mut s1, mut q0, mut c01) = (0.0, 0.0, 0.0, 0.0);
+    for _ in 0..n {
+        let u = sample_t_copula(5.0, &l, &mut rng);
+        assert_eq!(u.len(), 2);
+        assert!(u.iter().all(|&x| x > 0.0 && x < 1.0));
+        s0 += u[0];
+        s1 += u[1];
+        q0 += u[0] * u[0];
+        c01 += u[0] * u[1];
+    }
+    let nf = n as f64;
+    let (m0, m1) = (s0 / nf, s1 / nf);
+    let var0 = q0 / nf - m0 * m0;
+    let cov = c01 / nf - m0 * m1;
+    assert!((m0 - 0.5).abs() < 0.01 && (m1 - 0.5).abs() < 0.01, "means {m0} {m1}");
+    assert!((var0 - 1.0 / 12.0).abs() < 0.004, "var {var0}");
+    // Pearson correlation of the uniforms is near (6/π)·asin(ρ/2) ≈ 0.88 for ρ = 0.9.
+    assert!(cov / var0 > 0.8, "corr {}", cov / var0);
+    let bad = sample_t_copula(-1.0, &l, &mut rng);
+    assert!(bad.iter().all(|x| x.is_nan() || (*x > 0.0 && *x < 1.0)));
+}
