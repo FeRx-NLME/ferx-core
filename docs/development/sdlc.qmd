@@ -765,12 +765,14 @@ follow it (#3616; `tests/ci_release_branches.rs` pins the triggers):
   ```bash
   gh api repos/FeRx-NLME/ferx-core/rulesets/16547557 \
     | jq '{name: "release-protection", target, enforcement, rules,
-           bypass_actors: [.bypass_actors[] | .actor_id //= 1],
+           bypass_actors: [(.bypass_actors // [])[] | .actor_id //= 1],
            conditions: {ref_name: {include: ["refs/heads/release-*"], exclude: []}}}' \
     | gh api -X POST repos/FeRx-NLME/ferx-core/rulesets --input -
   ```
 
-  A change to `main-protection`'s required checks must be made to both.
+  Run it as a repository admin: for anyone else the API returns
+  `bypass_actors: null`, and the copy would drop the admin bypass. A change to
+  `main-protection`'s required checks must be made to both.
 - ferx-r gets a matching `release-X.Y.Z` branch whose `src/rust/Cargo.toml`
   takes the three crates with `branch = "release-X.Y.Z"`, its lock bumped by
   `tools/update-ferx-core-lock.sh`.
