@@ -1951,6 +1951,7 @@ pub use ferx_core::types::SubjectResult
 pub use ferx_core::types::ThetaBlocks
 pub use ferx_core::types::ThetaTransform
 pub use ferx_core::types::TransitionProbFn
+pub use ferx_core::types::TrustRegionHessian
 pub use ferx_core::types::TteObsDiagnostic
 pub use ferx_core::types::TteRecurrence
 pub use ferx_core::types::TvFn

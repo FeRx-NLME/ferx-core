@@ -435,3 +435,43 @@ fn trust_region_reports_converged_when_it_settles() {
         reference.ofv
     );
 }
+
+/// #3638: with fewer subjects (5) than free parameters (7), the BHHH outer product has rank at
+/// most 5. The exact adjoint Hessian (`exact`, and `auto`, which switches to it because BHHH is
+/// rank-deficient) must reach the same optimum as BHHH, and must not need more outer iterations.
+#[test]
+fn trust_region_exact_hessian_matches_bhhh_with_fewer_subjects_than_parameters() {
+    use ferx_core::types::TrustRegionHessian;
+    let (model, mut population) = data_and_model();
+    population.subjects.truncate(5);
+    let run = |mode: TrustRegionHessian| {
+        let mut opts = base_options();
+        opts.optimizer = Optimizer::TrustRegion;
+        opts.outer_maxiter = 200;
+        opts.trust_region_hessian = mode;
+        fit(&model, &population, &model.default_params, &opts)
+            .unwrap_or_else(|e| panic!("{mode:?} fit must succeed: {e:?}"))
+    };
+    let bhhh = run(TrustRegionHessian::Bhhh);
+    let exact = run(TrustRegionHessian::Exact);
+    let auto = run(TrustRegionHessian::Auto);
+    for (name, r) in [("exact", &exact), ("auto", &auto)] {
+        assert!(r.ofv.is_finite(), "{name} OFV must be finite");
+        assert!(
+            r.ofv <= bhhh.ofv + 0.05,
+            "{name} OFV {} must not be worse than BHHH {}",
+            r.ofv,
+            bhhh.ofv
+        );
+        assert!(
+            r.n_iterations <= bhhh.n_iterations + 2,
+            "{name} used {} outer iterations, BHHH {}",
+            r.n_iterations,
+            bhhh.n_iterations
+        );
+    }
+    eprintln!(
+        "bhhh {} ({} it), exact {} ({} it), auto {} ({} it)",
+        bhhh.ofv, bhhh.n_iterations, exact.ofv, exact.n_iterations, auto.ofv, auto.n_iterations
+    );
+}

@@ -16,7 +16,7 @@ use crate::estimation::outer_optimizer::{
 use crate::estimation::parameterization::{
     clamp_to_bounds, compute_mu_k, pack_with_bounds, unpack_params, PackedBounds, PackedStart,
 };
-use crate::types::{CompiledModel, FitOptions, ModelParameters, Population};
+use crate::types::{CompiledModel, FitOptions, ModelParameters, Population, TrustRegionHessian};
 
 /// Per-call cache for per-subject NLL gradients.
 /// Avoids recomputing the inner loop and AD gradients when `gradient()` and
@@ -50,6 +50,20 @@ struct FoceiProblem<'a> {
     /// Parameter priors (#254). Same contract as `nn_reg`: in the optimizer
     /// objective, gradient and Hessian; out of the reported OFV.
     priors: crate::estimation::priors::PriorSet,
+    /// Telemetry for `trust_region_hessian` (#3638): how often the exact Hessian served a step,
+    /// how often it declined to BHHH, and the wall time of the gradient and Hessian calls
+    /// (inner solve included on whichever call paid it).
+    hess_stats: HessStats,
+}
+
+/// Counters behind the `trust_region_hessian` verbose summary. Atomics, because argmin hands
+/// the problem out by shared reference.
+#[derive(Default)]
+struct HessStats {
+    exact: std::sync::atomic::AtomicUsize,
+    declined: std::sync::atomic::AtomicUsize,
+    grad_ns: std::sync::atomic::AtomicU64,
+    hess_ns: std::sync::atomic::AtomicU64,
 }
 
 impl FoceiProblem<'_> {
@@ -188,7 +202,11 @@ impl Gradient for FoceiProblem<'_> {
     /// included; a fixed-η̂ score drops the FOCEI `log|H̃|` response, and a gradient optimizer
     /// descending on it stalls above the minimum — warfarin FOCEI −276.6 instead of −286.0).
     fn gradient(&self, p: &Vec<f64>) -> Result<Vec<f64>, Error> {
+        let t0 = std::time::Instant::now();
         let (_, _, per_subj) = self.compute_ad_grads(p);
+        self.hess_stats
+            .grad_ns
+            .fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let n = p.len();
         let mut g = vec![0.0_f64; n];
         for di in &per_subj {
@@ -213,7 +231,8 @@ impl Hessian for FoceiProblem<'_> {
     type Hessian = Vec<Vec<f64>>;
 
     fn hessian(&self, p: &Vec<f64>) -> Result<Vec<Vec<f64>>, Error> {
-        let (_, _, per_subj) = self.compute_ad_grads(p);
+        let (etas, _, per_subj) = self.compute_ad_grads(p);
+        let t0 = std::time::Instant::now();
         let n = p.len();
         // BHHH approximation: H ≈ 4 Σ dᵢdᵢᵀ (factor 4 because OFV = 2*NLL, so
         // grad(OFV) = 2*dᵢ and the outer product scales by 4), from the gradient's own
@@ -223,6 +242,25 @@ impl Hessian for FoceiProblem<'_> {
             for i in 0..n {
                 for j in 0..n {
                     h[i][j] += 4.0 * gi[i] * gi[j];
+                }
+            }
+        }
+        // #3638: the exact adjoint Hessian in place of the rank-limited outer product, where
+        // the option asks for it and the model is in scope. Its own penalty terms are added
+        // below with BHHH's, so this swaps only the likelihood part.
+        let mode = self.options.trust_region_hessian;
+        if mode != TrustRegionHessian::Bhhh {
+            let free = free_mask(&self.bounds);
+            let want = mode == TrustRegionHessian::Exact || bhhh_is_rank_deficient(&h, &free);
+            if want {
+                match self.exact_likelihood_hessian(p, &etas) {
+                    Some(exact) => {
+                        h = exact;
+                        self.hess_stats.exact.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    None => {
+                        self.hess_stats.declined.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -240,8 +278,100 @@ impl Hessian for FoceiProblem<'_> {
         // curvature would read every priored direction as flat and shrink the
         // radius on steps that were fine. PSD, so the BHHH model stays PSD.
         self.priors.add_hessian(&mut |i, j, v| h[i][j] += v);
+        self.hess_stats
+            .hess_ns
+            .fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(h)
     }
+}
+
+impl FoceiProblem<'_> {
+    /// The exact `∂²OFV/∂x²` at `x` (likelihood only), made safe for a trust-region model by
+    /// [`positive_definite_surrogate`]. `None` — the caller keeps BHHH — when the exact route is
+    /// switched off, the model is a mixture or carries a covariate-NN penalty (whose curvature
+    /// is the Gauss–Newton one), a subject is outside the adjoint's scope, or the matrix is not
+    /// finite.
+    fn exact_likelihood_hessian(&self, x: &[f64], etas: &[DVector<f64>]) -> Option<Vec<Vec<f64>>> {
+        use crate::estimation::covariance::{analytic_cov_assembly, AnalyticCovAssembly};
+        if !self.options.analytic_cov_hessian
+            || self.init_params.mixture.is_some()
+            || self.nn_reg.is_active()
+        {
+            return None;
+        }
+        let n_subj = self.population.subjects.len();
+        let assembly = analytic_cov_assembly(
+            self.model,
+            self.population,
+            self.init_params,
+            x,
+            etas,
+            &vec![Vec::new(); n_subj],
+            self.options,
+        );
+        let AnalyticCovAssembly::Full(m) = assembly else {
+            return None;
+        };
+        let n = x.len();
+        if m.nrows() != n || m.ncols() != n || m.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let m = positive_definite_surrogate(&m, &free_mask(&self.bounds));
+        Some((0..n).map(|i| (0..n).map(|j| m[(i, j)]).collect()).collect())
+    }
+}
+
+/// Coordinates the box leaves free (`lower < upper`); a held coordinate has no curvature.
+fn free_mask(bounds: &PackedBounds) -> Vec<bool> {
+    bounds.lower.iter().zip(&bounds.upper).map(|(l, u)| u > l).collect()
+}
+
+/// `true` when the BHHH matrix restricted to the free coordinates has numerical rank below
+/// their count: eigenvalues at most `1e-8` of the largest (a condition number past `1e8`) count
+/// as missing. Rank is at most the number of subjects, so a population smaller than the
+/// parameter vector always qualifies; an all-zero matrix (a stationary start) does not, since
+/// there the exact curvature would not move a zero step either.
+fn bhhh_is_rank_deficient(h: &[Vec<f64>], free: &[bool]) -> bool {
+    let idx: Vec<usize> = (0..free.len()).filter(|&i| free[i]).collect();
+    let k = idx.len();
+    if k == 0 {
+        return false;
+    }
+    let m = DMatrix::from_fn(k, k, |i, j| h[idx[i]][idx[j]]);
+    let eig = m.symmetric_eigenvalues();
+    let top = eig.iter().cloned().fold(0.0_f64, f64::max);
+    if top.is_nan() || top <= 0.0 {
+        return false;
+    }
+    eig.iter().filter(|&&l| l > 1e-8 * top).count() < k
+}
+
+/// The exact Hessian made usable as a trust-region model: symmetrised, then each eigenvalue
+/// replaced by `max(|λ|, 1e-8·λ_max)` on the free block (the absolute-value modification of
+/// Gill–Murray). Where the Hessian is already positive definite and well conditioned this is the
+/// identity map, so the Newton step is exact; where it is indefinite (away from a minimum) the
+/// model is convex and the step is a descent direction, and where it is near-singular the
+/// subproblem's radius bounds the step.
+pub(crate) fn positive_definite_surrogate(m: &DMatrix<f64>, free: &[bool]) -> DMatrix<f64> {
+    let n = m.nrows();
+    let idx: Vec<usize> = (0..n).filter(|&i| free.get(i).copied().unwrap_or(true)).collect();
+    let k = idx.len();
+    let mut out = DMatrix::zeros(n, n);
+    if k == 0 {
+        return out;
+    }
+    let sub = DMatrix::from_fn(k, k, |i, j| 0.5 * (m[(idx[i], idx[j])] + m[(idx[j], idx[i])]));
+    let eig = sub.symmetric_eigen();
+    let top = eig.eigenvalues.iter().fold(0.0_f64, |a, l| a.max(l.abs()));
+    let floor = (1e-8 * top).max(f64::MIN_POSITIVE);
+    let lam = eig.eigenvalues.map(|l| l.abs().max(floor));
+    let rebuilt = &eig.eigenvectors * DMatrix::from_diagonal(&lam) * eig.eigenvectors.transpose();
+    for i in 0..k {
+        for j in 0..k {
+            out[(idx[i], idx[j])] = rebuilt[(i, j)];
+        }
+    }
+    out
 }
 
 /// Steihaug truncated-CG trust-region subproblem solver.
@@ -738,6 +868,7 @@ pub(crate) fn optimize_trust_region_seeded(
         grad_cache: std::sync::Mutex::new(None),
         priors: crate::estimation::outer_optimizer::build_prior_set(model, init_params),
         nn_reg,
+        hess_stats: HessStats::default(),
     };
 
     if options.verbose {
@@ -774,6 +905,7 @@ pub(crate) fn optimize_trust_region_seeded(
             let (converged, warning) =
                 classify_termination(res.state().get_termination_status(), max_iters);
             let n_iterations = res.state().get_iter() as usize;
+            let res_iters = n_iterations as u64;
             if options.verbose {
                 eprintln!(
                     "Trust-region finished: {} iters, {}",
@@ -809,6 +941,28 @@ pub(crate) fn optimize_trust_region_seeded(
             // (#2097): held by the solver as each best point was accepted, not read
             // back from the cache, which the last (possibly rejected) trial owns.
             let incumbent_ebes = solver.held;
+            if options.verbose && options.trust_region_hessian != TrustRegionHessian::Bhhh {
+                use std::sync::atomic::Ordering::Relaxed;
+                let st = prob.problem.as_ref().map(|p| &p.hess_stats);
+                let (ex, de, gn, hn) = st.map_or((0, 0, 0, 0), |st| {
+                    (
+                        st.exact.load(Relaxed),
+                        st.declined.load(Relaxed),
+                        st.grad_ns.load(Relaxed),
+                        st.hess_ns.load(Relaxed),
+                    )
+                });
+                eprintln!(
+                    "Trust-region Hessian ({:?}): {} exact evaluations, {} declined to BHHH, {} \
+                     iterations; gradient calls {:.3}s, Hessian calls {:.3}s",
+                    options.trust_region_hessian,
+                    ex,
+                    de,
+                    res_iters,
+                    gn as f64 * 1e-9,
+                    hn as f64 * 1e-9,
+                );
+            }
             if let Some(mut w) = warning {
                 if let Some(g) = grad.as_deref() {
                     // Under covariate-NN regularization this gradient is of the
@@ -1016,6 +1170,56 @@ mod tests {
         assert_eq!(x, clamped);
     }
 
+    /// #3638: an indefinite exact Hessian becomes positive definite with the same
+    /// eigenvectors, a positive definite well-conditioned one passes through unchanged, and a
+    /// held coordinate stays zero.
+    #[test]
+    fn positive_definite_surrogate_flips_negative_curvature_and_keeps_a_pd_matrix() {
+        let pd = DMatrix::from_row_slice(2, 2, &[4.0, 1.0, 1.0, 3.0]);
+        let same = positive_definite_surrogate(&pd, &[true, true]);
+        assert!((&same - &pd).abs().max() < 1e-12);
+
+        let indef = DMatrix::from_row_slice(2, 2, &[2.0, 0.0, 0.0, -5.0]);
+        let s = positive_definite_surrogate(&indef, &[true, true]);
+        assert!((s[(0, 0)] - 2.0).abs() < 1e-12 && (s[(1, 1)] - 5.0).abs() < 1e-12);
+
+        // Held middle coordinate: its row and column stay zero, the rest is untouched.
+        let m = DMatrix::from_row_slice(3, 3, &[2.0, 9.0, 0.0, 9.0, 9.0, 0.0, 0.0, 0.0, 3.0]);
+        let h = positive_definite_surrogate(&m, &[true, false, true]);
+        assert_eq!((h[(1, 1)], h[(0, 1)], h[(1, 2)]), (0.0, 0.0, 0.0));
+        assert!((h[(0, 0)] - 2.0).abs() < 1e-12 && (h[(2, 2)] - 3.0).abs() < 1e-12);
+
+        // A singular matrix is floored, never left singular.
+        let sing = DMatrix::from_row_slice(2, 2, &[1.0, 1.0, 1.0, 1.0]);
+        let f = positive_definite_surrogate(&sing, &[true, true]);
+        assert!(f.symmetric_eigenvalues().min() > 0.0);
+        // Symmetric input asymmetry is averaged out.
+        let asym = DMatrix::from_row_slice(2, 2, &[2.0, 1.0, 3.0, 2.0]);
+        let a = positive_definite_surrogate(&asym, &[true, true]);
+        assert!((a[(0, 1)] - a[(1, 0)]).abs() < 1e-12);
+        // Nothing free: all zero.
+        assert_eq!(positive_definite_surrogate(&pd, &[false, false]).abs().max(), 0.0);
+    }
+
+    /// #3638: the `auto` gate. A single outer product has rank one, so two free coordinates are
+    /// rank-deficient; a full-rank sum is not; held coordinates do not count; and a zero matrix
+    /// (stationary start) is not "deficient".
+    #[test]
+    fn bhhh_rank_deficiency_gate() {
+        let d = [1.0, 2.0];
+        let one: Vec<Vec<f64>> =
+            (0..2).map(|i| (0..2).map(|j| 4.0 * d[i] * d[j]).collect()).collect();
+        assert!(bhhh_is_rank_deficient(&one, &[true, true]));
+        assert!(!bhhh_is_rank_deficient(&one, &[true, false]));
+        let full = vec![vec![5.0, 1.0], vec![1.0, 4.0]];
+        assert!(!bhhh_is_rank_deficient(&full, &[true, true]));
+        assert!(!bhhh_is_rank_deficient(&vec![vec![0.0; 2]; 2], &[true, true]));
+        assert!(!bhhh_is_rank_deficient(&full, &[false, false]));
+        // Ill-conditioned (condition number 1e10) counts as deficient.
+        let ill = vec![vec![1e10, 0.0], vec![0.0, 1.0]];
+        assert!(bhhh_is_rank_deficient(&ill, &[true, true]));
+    }
+
     #[test]
     fn test_adaptive_steihaug_budget() {
         // Typical NLME: 7 params → ceil(sqrt(7))=3, clamped to 5.
@@ -1138,6 +1342,7 @@ mod tests {
             cached_etas: std::sync::Mutex::new(vec![DVector::zeros(model.n_eta); n_subj]),
             cached_etas_kind: std::sync::Mutex::new(PrevEtas::Placeholder),
             grad_cache: std::sync::Mutex::new(None),
+            hess_stats: HessStats::default(),
             nn_reg: crate::estimation::nn_reg::NnRegularizer::build(&model, &population, &options),
             priors: crate::estimation::outer_optimizer::build_prior_set(
                 &model,
@@ -1198,6 +1403,7 @@ mod tests {
             cached_etas: std::sync::Mutex::new(vec![nalgebra::DVector::zeros(n_eta); n_subj]),
             cached_etas_kind: std::sync::Mutex::new(PrevEtas::Placeholder),
             grad_cache: std::sync::Mutex::new(None),
+            hess_stats: HessStats::default(),
             nn_reg: crate::estimation::nn_reg::NnRegularizer::build(&model, &population, &options),
             priors: crate::estimation::outer_optimizer::build_prior_set(
                 &model,
@@ -1291,6 +1497,7 @@ mod tests {
             cached_etas: std::sync::Mutex::new(vec![nalgebra::DVector::zeros(model.n_eta); n_subj]),
             cached_etas_kind: std::sync::Mutex::new(PrevEtas::Placeholder),
             grad_cache: std::sync::Mutex::new(None),
+            hess_stats: HessStats::default(),
             nn_reg: crate::estimation::nn_reg::NnRegularizer::build(&model, &population, &options),
             priors: crate::estimation::outer_optimizer::build_prior_set(
                 &model,
@@ -1599,6 +1806,7 @@ mod tests {
                 ]),
                 cached_etas_kind: std::sync::Mutex::new(PrevEtas::Placeholder),
                 grad_cache: std::sync::Mutex::new(None),
+                hess_stats: HessStats::default(),
                 priors: crate::estimation::outer_optimizer::build_prior_set(&model, init),
                 nn_reg: crate::estimation::nn_reg::NnRegularizer::build(
                     &model,
@@ -1689,6 +1897,7 @@ mod tests {
                 ]),
                 cached_etas_kind: std::sync::Mutex::new(PrevEtas::Placeholder),
                 grad_cache: std::sync::Mutex::new(None),
+                hess_stats: HessStats::default(),
                 nn_reg: crate::estimation::nn_reg::NnRegularizer::build(model, population, options),
                 priors: crate::estimation::outer_optimizer::build_prior_set(model, init),
             }
