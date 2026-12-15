@@ -7276,11 +7276,11 @@ impl CompiledModel {
         &self.indiv_param_partials.derived_reads
     }
 
-    /// The covariates only endpoint blocks read (`[event_model]`, `[binary_model]`,
-    /// `[count_model]`, `[markov_model]`), not the Gaussian prediction or error model
-    /// (#3621 review round 3). Empty without an endpoint block.
-    pub(crate) fn endpoint_only_covariates(&self) -> &[String] {
-        &self.indiv_param_partials.endpoint_only_covariates
+    /// The covariates the model reads that cannot reach a Gaussian prediction or error
+    /// model: read only by endpoint blocks or by `[individual_parameters]` statements no
+    /// live Gaussian read reaches (#3621 review rounds 3 to 6).
+    pub(crate) fn non_gaussian_covariates(&self) -> &[String] {
+        &self.indiv_param_partials.non_gaussian_covariates
     }
 
     /// The `ode_template` the model was written with (`one_cpt_oral`), `None` for a model

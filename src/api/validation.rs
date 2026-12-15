@@ -799,7 +799,7 @@ fn check_obs_cmt_unread(model: &CompiledModel, population: &Population) -> Vec<D
     // share the output, and that is reported too (#3621 review round 2).
     let mut diags: Vec<Diagnostic> =
         obs_cmt_not_predicted(model, population, &counts).into_iter().collect();
-    let n_cmts = default_readout_layout(model).map_or(0, |(_, names, _)| names.len());
+    let n_cmts = default_readout_layout(model).map_or(0, |l| l.names.len());
     if !diags.is_empty() && cmts.iter().all(|&c| c <= n_cmts) {
         return diags;
     }
@@ -845,9 +845,10 @@ fn check_obs_cmt_unread(model: &CompiledModel, population: &Population) -> Vec<D
 /// 2, so one dataset means two different fits. Fires on a single observed compartment.
 ///
 /// Silent when:
-/// - the model is not a closed form with its default readout: a hand-written `[odes]`,
-///   algebraic or `y = …` model states what it predicts, and a `y[CMT=N]` readout gives each
-///   compartment its own;
+/// - the model is not a closed form, or reads each compartment with its own `y[CMT=N]`: a
+///   hand-written `[odes]` or algebraic model numbers its own compartments. A uniform
+///   `y = …` readout still gives every row one prediction, so it warns, worded for it
+///   (#3621 review round 6);
 /// - the compartment is central, `0`, or not a compartment of the model at all (a PD
 ///   compartment past the end of the state vector is [`check_obs_cmt_unread`]'s case);
 /// - a data column the model reads separates two or more observed compartments (the
@@ -864,7 +865,7 @@ fn obs_cmt_not_predicted(
     model: &CompiledModel, population: &Population,
     counts: &std::collections::BTreeMap<usize, usize>,
 ) -> Option<Diagnostic> {
-    let (spelling, names, central) = default_readout_layout(model)?;
+    let ReadoutLayout { spelling, names, central, uniform } = default_readout_layout(model)?;
     let defaulted = defaulted_obs_rows(population);
     let off: Vec<String> = counts
         .iter()
@@ -875,43 +876,72 @@ fn obs_cmt_not_predicted(
     if off.is_empty() {
         return None;
     }
+    let (predicts, what) = if uniform {
+        ("whose `y = …` readout gives one prediction", "what that readout predicts")
+    } else {
+        (
+            &*format!("which predicts the central concentration (compartment {central})"),
+            "central concentrations",
+        )
+    };
     Some(Diagnostic::warning(
         "W_OBS_CMT_NOT_PREDICTED",
         format!(
             "W_OBS_CMT_NOT_PREDICTED: observations are recorded on compartment(s) {} of \
-             `{spelling}`, which predicts the central concentration (compartment \
-             {central}) for every observation, whatever its CMT. NONMEM reads an observation \
-             from the compartment its CMT names, so it would fit these rows to that \
-             compartment's amount instead. If they are central concentrations, record them \
-             on CMT {central} (or 0); if they measure that compartment, write a `y[CMT=N]` \
+             `{spelling}`, {predicts} for every observation, whatever its CMT. NONMEM reads \
+             an observation from the compartment its CMT names, so it would fit these rows \
+             to that compartment's amount instead. If they are {what}, record them on CMT \
+             {central} (or 0); if they measure that compartment, write a `y[CMT=N]` \
              readout or an `[odes]` model.",
             off.join(", "),
         ),
     ))
 }
 
-/// For a model whose prediction is the central compartment by default, not by a readout
-/// the user wrote: `(spelling, compartment names in CMT order, central CMT)`. A closed-form
-/// `pk` model with no `y = …`, and an `ode_template` model whose readout is still the
-/// template's `obs_cmt` (#3621 review: the same closed form spelled `ode_template`, same
-/// numbering, same prediction). `None` for an `[odes]`, algebraic or `y = …` model, which
-/// states what it predicts.
-fn default_readout_layout(model: &CompiledModel) -> Option<(String, Vec<&str>, usize)> {
+/// The compartments of a closed-form model, as [`obs_cmt_not_predicted`] reports them.
+struct ReadoutLayout<'a> {
+    /// How the model was written: `pk one_cpt_oral`, `ode_template one_cpt_oral`.
+    spelling: String,
+    /// Compartment names in CMT order.
+    names: Vec<&'a str>,
+    /// The central compartment's CMT.
+    central: usize,
+    /// Whether a uniform `y = …` readout, not the central concentration, is the prediction.
+    uniform: bool,
+}
+
+/// For a model that gives every observation one prediction whatever its `CMT`, on a
+/// compartment numbering it did not choose: a closed-form `pk` model, and an
+/// `ode_template` model (#3621 review: the same closed form, same numbering, same
+/// prediction). Either reads central by default or a uniform `y = …` readout. `None` for
+/// an `[odes]` or algebraic model, which numbers its own compartments, and for a per-CMT
+/// `y[CMT=N]` readout, which gives each compartment its own prediction.
+fn default_readout_layout(model: &CompiledModel) -> Option<ReadoutLayout<'_>> {
+    use crate::ode::OdeReadout;
+    let central_of = |names: &[&str]| names.iter().position(|n| *n == "central").map(|i| i + 1);
     if let Some(name) = model.ode_template_name() {
         let spec = model.ode_spec.as_ref()?;
-        let names = spec.state_names.iter().map(String::as_str).collect();
-        return Some((format!("ode_template {name}"), names, spec.obs_cmt_idx()? + 1));
+        let names: Vec<&str> = spec.state_names.iter().map(String::as_str).collect();
+        let (central, uniform) = match &spec.readout {
+            OdeReadout::ObsCmt(i) => (i + 1, false),
+            OdeReadout::Single(_) => (central_of(&names)?, true),
+            OdeReadout::PerCmt(_) => return None,
+        };
+        let spelling = format!("ode_template {name}");
+        return Some(ReadoutLayout { spelling, names, central, uniform });
     }
-    if !model.has_structural_model()
-        || model.is_ode_based()
-        || model.is_algebraic()
-        || model.analytic_readout.is_some()
-    {
+    if !model.has_structural_model() || model.is_ode_based() || model.is_algebraic() {
         return None;
     }
+    let uniform = match model.analytic_readout.as_ref().map(|r| &r.readout) {
+        None | Some(OdeReadout::ObsCmt(_)) => false,
+        Some(OdeReadout::Single(_)) => true,
+        Some(OdeReadout::PerCmt(_)) => return None,
+    };
     let topo = model.pk_model.topology();
     let spelling = format!("pk {}", model.pk_model.canonical_name());
-    Some((spelling, topo.compartment_names.to_vec(), topo.central_slot + 1))
+    let names = topo.compartment_names.to_vec();
+    Some(ReadoutLayout { spelling, names, central: topo.central_slot + 1, uniform })
 }
 
 /// How many observation rows the reader assigned to compartment 1 because their `CMT`
@@ -937,8 +967,9 @@ pub(crate) fn defaulted_obs_rows(population: &Population) -> usize {
 /// each compartment its own prediction without a per-CMT map. A time-varying `WT` is
 /// not constant within a compartment and does not count.
 ///
-/// A column only an endpoint block reads does not count: the Gaussian rows' prediction
-/// does not read it.
+/// A column whose every read cannot reach the Gaussian prediction does not count: one only
+/// an endpoint block reads, or one read by an assignment a later one overwrites
+/// (`V = CMT` before `V = TVV`).
 ///
 /// A name `[data]` renames to `CMT` (`CMT = COMP`) is the compartment itself: the reader
 /// keeps that column under its role only, so no row snapshot carries it.
@@ -947,10 +978,9 @@ fn output_selected_by_column(
 ) -> bool {
     let renames = model.indiv_param_partials.data_renames();
     // Only a column the Gaussian prediction or error model reads can give its rows
-    // separate outputs; one only a `[binary_model]` / `[count_model]` / … reads cannot
-    // (#3621 review round 3).
-    let endpoint_only = model.endpoint_only_covariates();
-    model.referenced_covariates.iter().filter(|c| !endpoint_only.contains(c)).any(|name| {
+    // separate outputs (#3621 review rounds 3 and 6).
+    let non_gaussian = model.non_gaussian_covariates();
+    model.referenced_covariates.iter().filter(|c| !non_gaussian.contains(c)).any(|name| {
         let name = renames
             .iter()
             .find(|(_, header)| header.eq_ignore_ascii_case(name))

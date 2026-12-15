@@ -4389,7 +4389,7 @@ pub fn register_referenced_covariates(
 
 /// Register the covariates an endpoint block (`[event_model]`, `[binary_model]`,
 /// `[count_model]`, `[markov_model]`) reads, directly or through `[individual_parameters]`,
-/// and remember them in `endpoint_covs` for [`endpoint_only_covariates`].
+/// and remember them in `endpoint_covs` for [`non_gaussian_covariates`].
 #[cfg(feature = "survival")]
 fn register_endpoint_covariates(
     referenced: &mut Vec<String>, endpoint_covs: &mut Vec<String>,
@@ -4405,16 +4405,17 @@ fn register_endpoint_covariates(
     }
 }
 
-/// The endpoint covariates (`endpoint_covs`) the Gaussian prediction and error model do not
-/// read (#3621 review rounds 3 to 5). The Gaussian side is every [`OUTSIDE_READER_BLOCKS`]
-/// block but the endpoint ones, plus the `[individual_parameters]` statements those blocks
-/// or the engine (a dose attribute bound by name) read, followed transitively. A PK slot
-/// counts only through those blocks: `pk(...)` names its variables and an ODE reads its own,
-/// so an unread canonical name (`Q` beside `one_cpt_oral`) seeds nothing. A covariate an
-/// endpoint reaches only through a parameter nothing Gaussian reads (`EP = FLAG`,
-/// `logit = EP`) is endpoint-only.
-#[cfg(feature = "survival")]
-fn endpoint_only_covariates(
+/// The covariates the model reads that cannot reach a Gaussian prediction or error model
+/// (#3621 review rounds 3 to 6): those an endpoint block (`endpoint_covs`) or an
+/// `[individual_parameters]` statement reads, minus those a live Gaussian read reaches.
+/// The Gaussian side is every [`OUTSIDE_READER_BLOCKS`] block but the endpoint ones, plus
+/// the engine's dose attributes bound by name (`F1`, `ALAG1`); the walk runs the
+/// statements backwards with last-assignment semantics, so an assignment a later one
+/// overwrites (`V = CMT` before `V = TVV`) is dead. A PK slot counts only through those
+/// blocks: `pk(...)` names its variables and an ODE reads its own, so an unread canonical
+/// name (`Q` beside `one_cpt_oral`) seeds nothing. A covariate read elsewhere (a level
+/// block's index column) is not listed.
+fn non_gaussian_covariates(
     extracted: &ExtractedBlocks, indiv_stmts: &[Statement], endpoint_covs: Vec<String>,
 ) -> Vec<String> {
     let blocks: Vec<&str> = OUTSIDE_READER_BLOCKS
@@ -4424,25 +4425,39 @@ fn endpoint_only_covariates(
         .collect();
     let ids = identifiers_of_blocks(extracted, &blocks);
     let mut needed: HashSet<String> = ids.clone();
+    needed.extend(
+        assigned_vars_in_order(indiv_stmts)
+            .into_iter()
+            .filter(|n| engine_dose_attr(n, false).is_some())
+            .map(|n| n.to_ascii_uppercase()),
+    );
     let mut gaussian: HashSet<String> = HashSet::new();
     for s in indiv_stmts.iter().rev() {
         let stmt = std::slice::from_ref(s);
-        let read = assigned_vars_in_order(stmt).iter().any(|n| {
-            needed.contains(&n.to_ascii_uppercase()) || engine_dose_attr(n, false).is_some()
-        });
-        if read {
-            visit_stmt_nodes(stmt, &mut |e: &Expression| {
-                if let Expression::Variable(name) = e {
-                    needed.insert(name.to_ascii_uppercase());
-                }
-            });
-            collect_covariates_in_stmts(stmt, &mut gaussian);
+        let live =
+            assigned_vars_in_order(stmt).iter().any(|n| needed.contains(&n.to_ascii_uppercase()));
+        if !live {
+            continue;
         }
+        // An unconditional assignment defines its name for every earlier read: the
+        // statements before it see a value nothing reads.
+        if let Statement::Assign(name, _) = s {
+            needed.remove(&name.to_ascii_uppercase());
+        }
+        visit_stmt_nodes(stmt, &mut |e: &Expression| {
+            if let Expression::Variable(name) = e {
+                needed.insert(name.to_ascii_uppercase());
+            }
+        });
+        collect_covariates_in_stmts(stmt, &mut gaussian);
     }
-    endpoint_covs
-        .into_iter()
-        .filter(|c| !gaussian.contains(c) && !ids.contains(&c.to_ascii_uppercase()))
-        .collect()
+    let mut read = HashSet::new();
+    collect_covariates_in_stmts(indiv_stmts, &mut read);
+    let mut out: Vec<String> = endpoint_covs;
+    out.extend(read.into_iter().filter(|c| !out.contains(c)).collect::<Vec<_>>());
+    out.retain(|c| !gaussian.contains(c) && !ids.contains(&c.to_ascii_uppercase()));
+    out.sort();
+    out
 }
 
 /// Parse a full model string including all optional blocks.
@@ -7571,8 +7586,9 @@ pub fn parse_full_model_with(
     #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
     let mut endpoint_stmts: Vec<Statement> = Vec::new();
     #[cfg(feature = "survival")]
+    let mut endpoint_covs: Vec<String> = Vec::new();
+    #[cfg(feature = "survival")]
     {
-        let mut endpoint_covs: Vec<String> = Vec::new();
         let theta_names = model.theta_names.clone();
         let eta_names = model.eta_names.clone();
 
@@ -7739,10 +7755,12 @@ pub fn parse_full_model_with(
             }
         }
 
-        model.indiv_param_partials.endpoint_only_covariates =
-            endpoint_only_covariates(&extracted, &indiv_stmts, endpoint_covs);
         model.referenced_covariates.sort();
     }
+    #[cfg(not(feature = "survival"))]
+    let endpoint_covs = Vec::new();
+    model.indiv_param_partials.non_gaussian_covariates =
+        non_gaussian_covariates(&extracted, &indiv_stmts, endpoint_covs);
     // #2562: the gathers an endpoint block reads count for the pre-fit index check too, and
     // they were parsed after `theta_blocks` took its first copy.
     model.indiv_param_partials.theta_blocks.uses = VectorThetaScope::uses();
@@ -36128,11 +36146,11 @@ pub struct IndivParamPartials {
     /// column (#3445). `check_derived_names` refuses each one no subject carries,
     /// which would otherwise read 0. Empty without a `[derived]` block.
     pub(crate) derived_data_names: Vec<(String, String)>,
-    /// The covariates only endpoint blocks read, not the Gaussian prediction or error
-    /// model (#3621 review round 3), read through
-    /// [`crate::types::CompiledModel::endpoint_only_covariates`]. Empty without an
-    /// endpoint block, and for hand-built fixtures.
-    pub(crate) endpoint_only_covariates: Vec<String>,
+    /// The covariates the model reads that cannot reach a Gaussian prediction or error
+    /// model (#3621 review rounds 3 to 6), read through
+    /// [`crate::types::CompiledModel::non_gaussian_covariates`]. Empty for hand-built
+    /// fixtures.
+    pub(crate) non_gaussian_covariates: Vec<String>,
     /// The `ode_template` the model was written with (`one_cpt_oral`), read through
     /// [`crate::types::CompiledModel::ode_template_name`] (#3621). `None` for a model
     /// written as `pk`, `[odes]` or an algebraic prediction.
@@ -36175,7 +36193,7 @@ impl IndivParamPartials {
             slot_parameters: Vec::new(),
             derived_reads: Vec::new(),
             derived_data_names: Vec::new(),
-            endpoint_only_covariates: Vec::new(),
+            non_gaussian_covariates: Vec::new(),
             ode_template_name: None,
             data_renames: Vec::new(),
             random_indiv_params: None,
@@ -36252,7 +36270,7 @@ pub fn build_indiv_param_partials(
         slot_parameters: Vec::new(),
         derived_reads: Vec::new(),
         derived_data_names: Vec::new(),
-        endpoint_only_covariates: Vec::new(),
+        non_gaussian_covariates: Vec::new(),
         ode_template_name: None,
         data_renames: Vec::new(),
         random_indiv_params: None,

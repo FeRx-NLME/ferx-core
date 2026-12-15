@@ -572,6 +572,26 @@ fn a_column_read_only_by_an_endpoint_does_not_silence_the_finding() {
     assert_silent(&gaussian_reads, &data, "FLAG separates the outputs");
 }
 
+#[test]
+fn a_column_read_by_an_overwritten_assignment_does_not_silence_the_finding() {
+    // Review round 6: `V = 1 + FLAG` is overwritten by `V = TVV` before anything reads
+    // `V`, so `FLAG` reaches no prediction and CMT 2 and 3 still share one output.
+    // Reading `V` back (`V = TVV * V`) keeps it live, and an `if` that may not run
+    // overwrites nothing. Mutation: skip the kill, or kill on a self-read.
+    let error = "  DV ~ proportional(PROP)";
+    let v = "  V  = TVV\n";
+    let with = |params: &str| model_of(&ode_src("  obs_scale = V", error).replace(v, params));
+    let dead = with("  V  = 1 + 0.01 * FLAG\n  V  = TVV\n");
+    assert!(dead.referenced_covariates.iter().any(|c| c == "FLAG"));
+    let msg = the_message(&dead, OBS_2_AND_3);
+    assert!(msg.contains("2 (5 rows), 3 (4 rows)"), "{msg}");
+
+    let self_read = with("  V  = 1 + 0.01 * FLAG\n  V  = TVV * V\n");
+    assert_silent(&self_read, OBS_2_AND_3, "V reads the FLAG-dependent value");
+    let conditional = with("  V  = 1 + 0.01 * FLAG\n  if (TVV > 100) {\n    V = TVV\n  }\n");
+    assert_silent(&conditional, OBS_2_AND_3, "the if may leave V = 1 + FLAG");
+}
+
 // ---------------------------------------------------------------------------
 // `W_OBS_CMT_NOT_PREDICTED`: an observation on a `pk` compartment other than central
 // ---------------------------------------------------------------------------
@@ -848,9 +868,10 @@ fn an_odes_model_states_its_own_readout() {
 fn pk_and_ode_template_spellings_report_the_same_compartments() {
     // TeunP's review: `ode_template one_cpt_oral` is the same closed form, numbering and
     // prediction as `pk one_cpt_oral`, so it reports the same depot rows, naming its own
-    // spelling. A `y = …` readout on the template states what it predicts and is silent,
-    // as on `pk` (and as the hand-written `[odes]` twin is, above). Mutation: drop the
-    // template branch, or read the template's layout from `pk_model`.
+    // spelling. A uniform `y = …` readout on the template still gives every row one
+    // prediction and warns, worded for the readout, as on `pk` (review round 6); the
+    // hand-written `[odes]` twin, above, numbers its own states and is silent. Mutation:
+    // drop the template branch, or read the template's layout from `pk_model`.
     let closed = pk("one_cpt_oral", "cl=CL, v=V, ka=KA");
     let src = |extra: &str| {
         let closed_src = format!(
@@ -874,7 +895,32 @@ fn pk_and_ode_template_spellings_report_the_same_compartments() {
     }
     assert_no_finding(&template, OBS_2_ONLY, "central on the template");
     let readout = src("\n[scaling]\n  y = central / V\n");
-    assert_no_finding(&readout, OBS_1_ONLY, "a `y` readout on the template");
+    let t = not_predicted(&readout, OBS_1_ONLY);
+    assert!(t.contains("`ode_template one_cpt_oral`, whose `y = …` readout"), "{t}");
+    assert!(t.contains("record them on CMT 2"), "{t}");
+}
+
+#[test]
+fn a_uniform_readout_still_reports_the_depot_rows() {
+    // Review round 6: `y = central / V` predicts the same for every row, so written CMT-1
+    // rows are as unpredicted as without it, and only a per-CMT `y[CMT=N]` (above) says
+    // what CMT 1 is. The message names the readout, not "the central concentration".
+    // Mutation: let any analytic readout silence the arm, or word both alike.
+    let uniform = pk_oral(
+        "",
+        "\n[scaling]\n  y = CENTRAL / V\n",
+        "TVCL * exp(ETA_CL)",
+        "  DV ~ combined(PROP, ADD)",
+    );
+    assert!(uniform.analytic_readout.is_some(), "fixture must carry the uniform readout");
+    let msg = not_predicted(&uniform, OBS_WRITTEN_1_AND_2);
+    assert!(msg.contains("1 (depot") && !msg.contains("2 (central"), "{msg}");
+    assert!(msg.contains("whose `y = …` readout gives one prediction"), "{msg}");
+    assert!(msg.contains("If they are what that readout predicts, record them on CMT 2"));
+    assert!(!msg.contains("central concentration"), "{msg}");
+    let default = not_predicted(&plain_pk_oral(), OBS_WRITTEN_1_AND_2);
+    assert!(default.contains("predicts the central concentration (compartment 2)"));
+    assert!(!default.contains("readout gives"), "{default}");
 }
 
 #[test]
