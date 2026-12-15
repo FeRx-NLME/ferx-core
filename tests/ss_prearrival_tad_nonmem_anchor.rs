@@ -699,7 +699,8 @@ fn simulate_and_predict_reach_the_pre_arrival_referent() {
 /// Before #1126 this cell was **blank** — `tad_at_time` had no candidate inside the window and
 /// folded to `NaN` — while the predictors were integrating under an anchor of their own. Both
 /// now come from `crate::dosing::tad_referent`, so the reported column and the injected value
-/// cannot disagree, and the `SS=1` record reports the same column as the explicit train.
+/// cannot disagree (except within `TAD_EPS` before an arrival, where the column follows
+/// record order, #3422), and the `SS=1` record reports the same column as the explicit train.
 #[test]
 fn the_sdtab_tad_column_reads_the_pre_arrival_referent() {
     let want = [

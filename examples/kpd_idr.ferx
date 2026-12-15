@@ -1,0 +1,63 @@
+# Linear K-PD model driving a turnover (indirect-response) model, issue #2970.
+#
+# Jacqmin et al. 2007; Gabrielsson, Jusko & Alari 2000. The dose goes into a
+# virtual compartment with first-order elimination KDE, and the elimination rate
+# KDE * A stimulates the loss of the response:
+#
+#   dA/dt = -KDE * A
+#   dR/dt = KIN - KOUT * (1 + EMAX * KDE * A / (EDK50 + KDE * A)) * R
+#   R(0)  = KIN / KOUT = BASE
+#
+# Under linear elimination `KDE * A / EDK50` equals `A / A50` with A50 = EDK50 / KDE,
+# so either parameterisation works; under Michaelis-Menten elimination use A50
+# (examples/kpd_nonlinear_a50.ferx). KDE and KOUT can swap or be poorly identified:
+# separating them needs several dose levels across the Emax range, and the onset
+# and offset of the effect (docs/model-file/kpd.qmd).
+#
+# Run:
+#   cargo run --release -p ferx-cli -- examples/kpd_idr.ferx --simulate
+
+[parameters]
+  theta TVKDE(0.2, 0.001, 10)       # elimination rate constant of the virtual compartment (1/h)
+  theta TVBASE(100, 1, 1000)        # baseline response, KIN / KOUT
+  theta TVKOUT(0.05, 0.001, 10)     # first-order loss of the response (1/h)
+  theta TVEMAX(2, 0.01, 50)         # maximal fractional stimulation of the loss
+  theta TVEDK50(5, 0.01, 1000)      # rate in (mg/h) giving half the maximal stimulation
+
+  omega ETA_KDE  ~ 0.09
+  omega ETA_BASE ~ 0.04
+
+  sigma PROP ~ 0.05 (sd)
+
+[individual_parameters]
+  KDE   = TVKDE * exp(ETA_KDE)
+  BASE  = TVBASE * exp(ETA_BASE)
+  KOUT  = TVKOUT
+  EMAX  = TVEMAX
+  EDK50 = TVEDK50
+  KIN   = BASE * KOUT
+
+[structural_model]
+  ode(states=[virt, resp])
+
+[odes]
+  init(resp) = BASE
+  d/dt(virt) = -KDE * virt
+  d/dt(resp) = KIN - KOUT * (1 + EMAX * KDE * virt / (EDK50 + KDE * virt)) * resp
+
+[scaling]
+  y = resp
+
+[error_model]
+  DV ~ proportional(PROP)
+
+[fit_options]
+  method     = focei
+  ode_reltol = 1e-8                 # the default 1e-4 moves this OFV by ~0.01 (#2970)
+
+[simulation]
+  n_subjects = 40
+  dose_amt   = 100
+  dose_cmt   = 1
+  seed       = 2970
+  times      = [1, 2, 4, 8, 12, 24, 36, 48, 72, 96]

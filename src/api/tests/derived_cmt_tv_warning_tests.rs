@@ -225,6 +225,30 @@ fn analytical_msg(cause: &str) -> String {
     )
 }
 
+fn transit_model(cl: &str) -> CompiledModel {
+    parse_model_string(&format!(
+        r#"
+[parameters]
+  theta TVCL(2.0, 0.01, 50.0)
+  theta TVV(20.0, 0.1, 500.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP ~ 0.01
+[individual_parameters]
+  {cl}
+  V  = TVV
+  NTR = 3.0
+  MTT = 1.0
+[structural_model]
+  pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)
+[error_model]
+  DV ~ proportional(PROP)
+[derived]
+  c0 = compartments[0]
+"#
+    ))
+    .expect("the transit test model must parse")
+}
+
 /// The ODE cells with exact states warn about nothing: a reset alone, and an `[odes]`
 /// RHS that reads time, route to the event-driven pass but under one snapshot.
 #[test]
@@ -283,6 +307,36 @@ fn analytical_cells() {
     let (_, states) =
         crate::pk::compute_predictions_with_states(&time, &s, &time.default_params.theta, &[0.0]);
     assert!(states.is_empty(), "TIME-reading analytical states must be empty");
+}
+
+/// A closed-form transit subject its ODE twin serves gets the twin's exact states in the
+/// closed form's layout (#3179), whatever reroutes it, so it warns about nothing: not the
+/// removed `_TWIN_ANALYTICAL`, and not `_TV_ODE`, which would call the same states
+/// approximate. A `TIME`-reading `CL` (the event-driven walk) and an infusion (one dense
+/// pass) each straddle a route; both give a state row per observation.
+#[test]
+fn twin_served_subjects_warn_about_nothing() {
+    let infused = |mut s: Subject| {
+        s.doses[0] = DoseEvent::new(0.0, 100.0, 1, 50.0, false, 0.0);
+        s
+    };
+    for (cl, s) in [(CL_TIME, subject(NONE)), (CL_PLAIN, infused(subject(NONE)))] {
+        let m = transit_model(cl);
+        assert!(m.ode_spec.is_none() && m.effective_for(&s).ode_spec.is_some());
+        let pop = Population { subjects: vec![s.clone()], ..population(&[]) };
+        let theta = &m.default_params.theta;
+        let out = derived_cmt_time_varying_warnings(
+            &m,
+            &pop,
+            theta,
+            &[DVector::zeros(m.n_eta)],
+            &[Vec::new()],
+        );
+        assert!(out.is_empty(), "{out:?}");
+        let (_, states) = crate::pk::compute_predictions_with_states(&m, &s, theta, &[0.0]);
+        assert_eq!(states.len(), s.obs_times.len());
+        assert!(states.iter().all(|r| r.len() == 2 && r.iter().all(|x| x.is_finite())));
+    }
 }
 
 /// An IOV subject is skipped — its states are empty under `W_DERIVED_CMT_IOV_UNSUPPORTED`.

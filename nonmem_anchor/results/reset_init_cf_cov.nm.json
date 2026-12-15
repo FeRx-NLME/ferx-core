@@ -1,0 +1,92 @@
+{
+ "nonmem_version": "7.6.0",
+ "data_file": "reset_init_cf_cov.csv",
+ "data_records": 510,
+ "observations": 390,
+ "individuals": 30,
+ "nmtran_warnings": [2],
+ "markers": [
+  "MINIMIZATION SUCCESSFUL"
+ ],
+ "steps": [
+  {
+   "method": "First Order Conditional Estimation with Interaction",
+   "objv": -549.542,
+   "objv_without_constant": -549.5417623872432,
+   "objv_with_constant": 167.23029351240143,
+   "function_evaluations": 132,
+   "significant_digits": 3.8,
+   "etabar": [
+    [-0.00048937, -0.0013865]
+   ],
+   "etabar_se": [
+    [0.054123, 0.033472]
+   ],
+   "p_val": [
+    [0.99279, 0.96696]
+   ],
+   "etashrinksd": [
+    [0.68556, 4.1487]
+   ],
+   "etashrinkvr": [
+    [1.3664, 8.1253]
+   ],
+   "ebvshrinksd": [
+    [0.68224, 4.0277]
+   ],
+   "ebvshrinkvr": [
+    [1.3598, 7.8931]
+   ],
+   "relativeinf": [
+    [98.563, 92.035]
+   ],
+   "epsshrinksd": [
+    [8.146, 8.146]
+   ],
+   "epsshrinkvr": [
+    [15.628, 15.628]
+   ],
+   "final": {
+    "theta": [2.23, 20.0, 3.05],
+    "omega": {
+     "ETA1": [0.0891],
+     "ETA2": [0.0, 0.0366]
+    },
+    "sigma": {
+     "EPS1": [0.00913],
+     "EPS2": [0.0, 0.0001]
+    }
+   },
+   "markers": [
+    "MINIMIZATION SUCCESSFUL"
+   ]
+  }
+ ],
+ "control_stream_as_run": [
+  "$PROBLEM #3304 closed-form A_0 re-seed reading a covariate that steps at an EVID=4 reset",
+  "; One subject-specific weight before the EVID=4 reset (with dose) at 48, 1.6x that weight on",
+  "; the reset row and after. A_0(1) reads WT through its amount; CL reads WT, so the decay of the",
+  "; re-seeded baseline does too. NONMEM runs $PK at the reset row and re-applies A_0 there.",
+  "$INPUT ID TIME DV AMT EVID CMT MDV WT",
+  "$DATA reset_init_cf_cov.csv IGNORE=@",
+  "$SUBROUTINE ADVAN1 TRANS2",
+  "$PK",
+  "  CL = THETA(1)*(WT/70)**0.75*EXP(ETA(1))",
+  "  V  = THETA(2)*EXP(ETA(2))",
+  "  A_0(1) = THETA(3)*(WT/70)*V",
+  "  S1 = V",
+  "$ERROR",
+  "  IPRED = F",
+  "  Y = IPRED*(1 + EPS(1)) + EPS(2)",
+  "$THETA",
+  "  (0.01, 2.0, 100)   ; TVCL",
+  "  (1.0, 20.0, 500)   ; TVV",
+  "  (0.01, 3.0, 100)   ; TVBASE",
+  "$OMEGA 0.09",
+  "$OMEGA 0.04",
+  "$SIGMA 0.01",
+  "$SIGMA 0.0001 FIX",
+  "$ESTIMATION METHOD=1 INTER MAXEVAL=9999 PRINT=5 NOABORT FORMAT=s1PE23.16",
+  "$TABLE ID TIME EVID WT CL V IPRED ETA1 ETA2 NOPRINT ONEHEADER NOAPPEND FORMAT=s1PE23.16 FILE=reset_init_cf_cov.tab"
+ ]
+}

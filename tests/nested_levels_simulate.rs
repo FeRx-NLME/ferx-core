@@ -234,6 +234,7 @@ fn npde_bits(m: &CompiledModel, mut p: Population) -> Vec<(u64, u64)> {
         200,
         Some(11),
         None,
+        None,
     )
     .expect("npde");
     scores

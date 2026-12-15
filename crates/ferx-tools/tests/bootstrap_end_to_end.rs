@@ -276,8 +276,7 @@ fn a_small_bootstrap_runs_end_to_end_and_writes_every_artefact() {
 #[test]
 fn the_drawn_datasets_do_not_depend_on_the_thread_count() {
     // The reproducibility claim, on the real model: the same seed must give the
-    // same replicates whether the run is serial or parallel. PsN's guide
-    // documents the opposite behaviour as a known wart.
+    // same replicates whether the run is serial or parallel.
     let mut p = prepared();
     p.parsed.fit_options.outer_maxiter = 1;
 
@@ -922,7 +921,7 @@ fn a_stratified_run_keeps_every_replicate_at_the_stratum_sizes() {
 fn a_stratification_column_that_varies_within_a_subject_is_refused_on_real_data() {
     use std::io::Write;
     // Same dataset, but the column now changes between records of one subject —
-    // PsN's "at least one individual has multiple values" error.
+    // a subject with more than one stratum value must be refused.
     let src = std::fs::read_to_string(DATA).expect("warfarin data");
     let mut lines = src.lines();
     let header = lines.next().expect("header row");
@@ -1406,4 +1405,70 @@ fn a_replicate_is_skipped_only_when_the_exclusion_filters_say_so() {
         })
         .collect();
     assert_eq!(done, [(ReplicateOutcome::NotConverged, None)]);
+}
+
+/// #2960: every replicate integrates at the `ode_abstol` the original data gives, not at one
+/// scaled to its own draw. Subject 1 alone has a DV at or above 1, so a draw without it would
+/// give the replicate 1e-10 in place of the parent's 1e-6.
+#[test]
+fn replicates_integrate_at_the_parent_fits_tolerance() {
+    let model = "\
+[parameters]
+  theta TVVM(1e-5, 1e-8, 1)
+  theta TVV(1e5, 1, 1e8)
+  omega ETA_V ~ 0.1
+  sigma PROP_ERR ~ 0.2 (sd)
+[individual_parameters]
+  VM = TVVM
+  V = TVV * exp(ETA_V)
+[structural_model]
+  ode(obs_cmt=central, states=[depot, central])
+[odes]
+  d/dt(depot) = -1.3 * depot
+  d/dt(central) = 1.3 * depot / V - VM * central / (1e-4 + central)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[fit_options]
+  method = focei
+  maxiter = 0
+  covariance = false
+  ode_ofv_check = false
+";
+    let mut csv = String::from("ID,TIME,DV,EVID,AMT,CMT\n");
+    for (id, scale) in [(1, 1e4), (2, 1.0), (3, 1.1), (4, 0.9)] {
+        csv += &format!("{id},0,.,1,20,1\n");
+        for (t, dv) in [(1, 1.3e-4), (4, 1.1e-4), (12, 4e-5)] {
+            csv += &format!("{id},{t},{:e},0,.,2\n", dv * scale);
+        }
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (m, d) = (dir.path().join("m.ferx"), dir.path().join("d.csv"));
+    std::fs::write(&m, model).expect("write model");
+    std::fs::write(&d, csv).expect("write data");
+    let p = prepare_run(m.to_str().unwrap(), Some(d.to_str().unwrap())).expect("prepares");
+
+    let options = BootstrapOptions {
+        samples: 6,
+        seed: 7,
+        run_base_model: false,
+        update_inits: false,
+        ..Default::default()
+    };
+    let result = run_bootstrap(&p, &options).expect("bootstrap runs");
+
+    let strata = resample::Strata::unstratified(p.population.subjects.len());
+    let allocation = strata.allocation(&SampleSize::Original).expect("allocation");
+    let base = eval_options(&p.parsed.fit_options);
+    let mut parent = base.clone();
+    ferx_core::pin_ode_abstol(&p.parsed.model, &p.population, &mut parent);
+    assert_eq!(parent.ode_abstol, 1e-6);
+    let mut straddled = 0;
+    for r in &result.replicates {
+        let drawn = resample::draw(&strata, &allocation, options.seed, r.index);
+        let pop = resample::build_population(&p.population, &drawn);
+        let at = |o: &FitOptions| fit(&p.parsed.model, &pop, &p.init_params, o).expect("eval").ofv;
+        assert_eq!(r.ofv.to_bits(), at(&parent).to_bits(), "replicate {}", r.index);
+        straddled += usize::from(at(&base).to_bits() != at(&parent).to_bits());
+    }
+    assert!(straddled > 0, "no draw left subject 1 out: the test cannot fail");
 }

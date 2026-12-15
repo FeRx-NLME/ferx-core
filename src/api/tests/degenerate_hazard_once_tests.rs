@@ -4,7 +4,7 @@
 //! real run and checked against the parameter table of that run.
 
 use super::simulate_with_uncertainty_tests::{
-    parse_fixture, synthetic_fit, tiny_population, INDOMAIN_TWINLESS_TRANSIT_SRC,
+    parse_fixture, synthetic_fit, tiny_population, INDOMAIN_TWINLESS_IG_SWITCH_SRC,
 };
 use super::*;
 use crate::types::{EventType, ObsRecord};
@@ -349,7 +349,7 @@ fn competing_causes_are_reported_per_cmt() {
 #[test]
 fn skipped_uncertainty_draws_are_not_counted() {
     let src = format!(
-        "{INDOMAIN_TWINLESS_TRANSIT_SRC}\n[event_model]\n  cmt    = 2\n  family = exponential\n  \
+        "{INDOMAIN_TWINLESS_IG_SWITCH_SRC}\n[event_model]\n  cmt    = 2\n  family = exponential\n  \
          scale  = TVCL - TVCL\n"
     );
     let m = parse_fixture(&src);

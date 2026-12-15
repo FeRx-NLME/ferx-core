@@ -529,15 +529,15 @@ fn assert_mstep_arm_recovers_th_wt(name: &str, opts: FitOptions) {
 /// (`ADD_ERR * (1 + TVCL/100·WT)`), which is the case closest to in-scope — θ
 /// reaches the residual variance through a second channel the expected-information
 /// closed form does not carry — and which runs on the same data as the in-scope
-/// control. A θ-free magnitude (`weight = WT` alone) is in scope since #3064: it is
-/// a per-observation constant.
+/// control. A θ-free magnitude (`weight = WT` alone) is in scope since #3064: it
+/// reads no θ, so θ reaches the variance only through the prediction.
 ///
 /// It takes **three** edits, not one: the parser refuses `weight =` on a purely
 /// proportional error ("a common scale factor cancels out of a proportional
 /// (constant-CV) error"), so the variant also needs an additive component for
 /// the weight to act on, and a magnitude expression must declare its covariate
 /// ("an undeclared name silently evaluates to 0 and would make the magnitude a
-/// constant"). `has_custom_ruv_magnitude` is asserted below because
+/// constant"). `has_theta_dependent_ruv_magnitude` is asserted below because
 /// that is the property the scope gate actually reads — without it a fixture
 /// that parsed but carried no magnitude would exercise the in-scope path and
 /// the test would be asserting nothing.
@@ -584,8 +584,8 @@ fn an_out_of_scope_model_falls_back_from_the_new_mstep_estimators() {
     );
     let mag = parse_full_model(&magnitude_src).expect("magnitude variant parses").model;
     assert!(
-        mag.has_custom_ruv_magnitude(),
-        "the variant must really carry a magnitude, or this tests nothing"
+        mag.has_theta_dependent_ruv_magnitude(),
+        "the variant must really carry a θ-reading magnitude, or this tests nothing"
     );
 
     let refused = fit(&mag, &pop, &mag.default_params, &short(score_sa()))

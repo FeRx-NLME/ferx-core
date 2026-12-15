@@ -64,7 +64,11 @@ fn temp(contents: &str, suffix: &str) -> NamedTempFile {
 }
 
 fn fit(data: &str) -> FitResult {
-    let m = temp(MODEL, ".ferx");
+    fit_model(MODEL, data)
+}
+
+fn fit_model(model: &str, data: &str) -> FitResult {
+    let m = temp(model, ".ferx");
     let d = temp(data, ".csv");
     let mp = m.path().to_str().expect("utf-8 temp path").to_string();
     let dp = d.path().to_str().expect("utf-8 temp path").to_string();
@@ -143,7 +147,7 @@ fn a_flagged_row_under_drop_matches_the_unflagged_twin() {
 /// `CENS` everywhere would satisfy the test above.
 #[test]
 fn the_same_row_under_m3_is_censored() {
-    let m3_model = MODEL.replace("  covariance = false", "  covariance = false\n  bloq = m3");
+    let m3_model = m3(MODEL);
     let m = temp(&m3_model, ".ferx");
     let d = temp(&csv("1"), ".csv");
     let mp = m.path().to_str().expect("utf-8 temp path").to_string();
@@ -172,5 +176,69 @@ fn the_same_row_under_m3_is_censored() {
         "m3 and drop must score the flagged row differently: {} vs {}",
         m3.ofv,
         drop.ofv
+    );
+    // #3573 T4 / T10: the fit says so, in full: one of two subjects, three of six
+    // observations. No rank warning beside it: `npde_nsim = 50` exceeds every count.
+    assert_eq!(
+        npde_warnings(&m3),
+        vec![
+            "W_NPDE_CENSORED_SUBJECTS: NPDE and PWRES are blank (NaN) on every row of 1 of 2 \
+             subjects, which hold 3 of 6 observations (50.0%). Each has a row censored under \
+             `bloq_method = m3` (`CENS != 0`), and the within-subject decorrelation cannot use \
+             a censored value. Their NPD stays on their uncensored rows and their EPRED on \
+             every row. Imputing the censored rows, so that these subjects get an NPDE, is \
+             planned for 0.6.0 (#3575)."
+        ]
+    );
+    // #3573 T5: `drop` reads the same file and warns of nothing (the predicate is the
+    // fit's censoring, not the column).
+    assert!(npde_warnings(&drop).is_empty(), "{:?}", drop.warnings);
+}
+
+/// The fit's warnings about subjects left without an NPDE (#3573).
+fn npde_warnings(fit: &FitResult) -> Vec<&str> {
+    fit.warnings
+        .iter()
+        .map(String::as_str)
+        .filter(|w| {
+            w.starts_with("W_NPDE_CENSORED_SUBJECTS") || w.starts_with("W_NPDE_RANK_DEFICIENT")
+        })
+        .collect()
+}
+
+fn m3(model: &str) -> String {
+    model.replace("  covariance = false", "  covariance = false\n  bloq = m3")
+}
+
+/// #3573 T6 / T7: the censored warning's other two gates, each against T4 (above) by one
+/// input. `m3` with no flagged row: nothing is censored, so nothing is said. `m3` with
+/// the flag but `npde_nsim = 0`: no NPDE was computed, so nothing is said (a guard on
+/// where the census runs: only inside the NPDE step).
+#[test]
+fn m3_without_a_censored_row_or_without_npde_is_silent() {
+    let unflagged = fit_model(&m3(MODEL), &csv("0"));
+    assert!(unflagged.subjects.iter().all(|s| s.npde.iter().all(|v| v.is_finite())));
+    assert!(npde_warnings(&unflagged).is_empty(), "{:?}", unflagged.warnings);
+
+    let no_npde = fit_model(&m3(MODEL).replace("npde_nsim  = 50", "npde_nsim  = 0"), &csv("1"));
+    assert!(no_npde.subjects[0].npde.is_empty(), "npde_nsim = 0 computes no NPDE");
+    assert!(npde_warnings(&no_npde).is_empty(), "{:?}", no_npde.warnings);
+}
+
+/// #3573 T9: three observations per subject and `npde_nsim = 3`: every subject's replicate
+/// covariance is singular, and the fit says which number would score them.
+#[test]
+fn too_few_npde_replicates_are_reported_with_the_count_that_scores_them() {
+    let few = fit_model(&MODEL.replace("npde_nsim  = 50", "npde_nsim  = 3"), &csv("0"));
+    assert!(few.subjects.iter().all(|s| !s.npde.is_empty() && s.npde.iter().all(|v| v.is_nan())));
+    assert_eq!(
+        npde_warnings(&few),
+        vec![
+            "W_NPDE_RANK_DEFICIENT: NPDE and PWRES are blank (NaN) on every row of 2 of 2 \
+             subjects, which hold 6 of 6 observations (100%). Each has at least as many \
+             observations as there are NPDE replicates (3), so the replicates' within-subject \
+             covariance is singular. Their NPD and EPRED are still reported. Raise the number \
+             of replicates (`npde_nsim` in [fit_options], `nsim` in a post-hoc call) above 3."
+        ]
     );
 }

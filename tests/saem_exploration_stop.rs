@@ -157,52 +157,6 @@ fn default_is_automatic_and_non_saem_reports_nothing() {
     assert_eq!(r.saem_n_exploration_used, None);
 }
 
-/// `smoothing_exponent = 1` is the classical schedule bit for bit; `0.7`
-/// changes the convergence-phase averaging and therefore the estimates.
-#[test]
-fn smoothing_exponent_one_is_the_default_and_seven_tenths_differs() {
-    let fixed = |o: &mut FitOptions| {
-        o.saem_n_exploration = Some(10);
-        o.saem_n_convergence = 15;
-    };
-    let base = run(fixed);
-    let one = run(|o| {
-        fixed(o);
-        o.saem_smoothing_exponent = 1.0;
-    });
-    let sev = run(|o| {
-        fixed(o);
-        o.saem_smoothing_exponent = 0.7;
-    });
-    assert_eq!(base.theta, one.theta);
-    assert_eq!(base.omega.diagonal(), one.omega.diagonal());
-    assert_ne!(base.theta, sev.theta);
-}
-
-/// A `FitOptions` built in code bypasses the model-file parser's range check;
-/// `run_saem` rejects the exponent itself rather than averaging with a
-/// non-decaying (0), growing (negative) or NaN step.
-#[test]
-fn smoothing_exponent_out_of_range_is_rejected_from_the_api() {
-    let model = parse_model_string(MODEL).expect("model must parse");
-    let pop = population(&model);
-    for bad in [0.0, 0.5, -1.0, 1.5, f64::NAN] {
-        let mut o = FitOptions::default();
-        o.method = EstimationMethod::Saem;
-        o.saem_n_exploration = Some(5);
-        o.saem_n_convergence = 5;
-        o.saem_seed = Some(11);
-        o.run_covariance_step = false;
-        o.verbose = false;
-        o.saem_smoothing_exponent = bad;
-        let err = fit(&model, &pop, &model.default_params, &o)
-            .err()
-            .unwrap_or_else(|| panic!("exponent {bad} must be rejected"));
-        let msg = err.to_string();
-        assert!(msg.contains("smoothing_exponent"), "{bad}: {msg}");
-    }
-}
-
 /// Two chains per subject are the default (NONMEM `ISAMPLE=2`). The chains are
 /// an internal replication of the subjects for the SAEM iterations only: the
 /// result has one row per *data* subject with the data's ids, and a different

@@ -217,3 +217,54 @@ pub fn simulate_from_spec_at_typical_value(
     ferx_core::simulate_adaptive_from_spec_with_inputs(model, pop, &inputs, 1, spec, &opts)
         .expect("adaptive run at η = 0 passes the default verifier")
 }
+
+/// The warfarin anchors' NONMEM SEs, from the `-1000000001` row of
+/// `nonmem_anchor/results/<stem>.ext`: θ1..θ4, the Ω diagonal, and with `iov` the first
+/// IOV block. Shared by the eval-only (`covariance_s_nonmem_eval_anchor.rs`) and converged
+/// (`warfarin_covariance_nonmem.rs`) covariance anchors, which read the same runs.
+pub fn warfarin_nonmem_ses(stem: &str, iov: bool) -> Vec<f64> {
+    let path = format!("nonmem_anchor/results/{stem}.ext");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let header: Vec<&str> = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("ITERATION"))
+        .expect("header")
+        .split_whitespace()
+        .collect();
+    let row: Vec<f64> = text
+        .lines()
+        .find(|l| l.split_whitespace().next() == Some("-1000000001"))
+        .unwrap_or_else(|| panic!("{path}: no SE row"))
+        .split_whitespace()
+        .map(|v| v.parse().unwrap())
+        .collect();
+    let mut cols =
+        vec!["THETA1", "THETA2", "THETA3", "THETA4", "OMEGA(1,1)", "OMEGA(2,2)", "OMEGA(3,3)"];
+    if iov {
+        cols.push("OMEGA(4,4)");
+    }
+    cols.iter()
+        .map(|c| row[header.iter().position(|h| h == c).unwrap_or_else(|| panic!("{c}"))])
+        .collect()
+}
+
+/// Rows of a committed NONMEM output under `nonmem_anchor/results/` (`.phi`, `.tab`, `.ext`), as
+/// `header → value` maps. The first line (`TABLE NO. …`) is skipped and the next is the header;
+/// a later `TABLE NO.` line (a second table in the same file) is dropped.
+pub fn nonmem_rows(file: &str) -> Vec<std::collections::HashMap<String, f64>> {
+    let text = std::fs::read_to_string(std::path::Path::new("nonmem_anchor/results").join(file))
+        .unwrap_or_else(|e| panic!("{file} must be readable: {e}"));
+    let mut lines = text.lines().skip(1);
+    let header: Vec<String> =
+        lines.next().expect("a header line").split_whitespace().map(str::to_string).collect();
+    lines
+        .filter(|l| !l.trim_start().starts_with("TABLE"))
+        .map(|l| {
+            header
+                .iter()
+                .cloned()
+                .zip(l.split_whitespace().map(|v| v.parse().expect("a number")))
+                .collect()
+        })
+        .collect()
+}

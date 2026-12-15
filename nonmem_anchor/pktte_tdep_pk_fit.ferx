@@ -1,0 +1,43 @@
+# Joint PK-TTE whose ODE-accumulated hazard integrates a TIME-dependent disposition.
+#
+# The ferx twin of `nonmem_anchor/pktte_tdep_pk.ctl` — same fixed THETA, same data, the same
+# augmented system. Consumed by `tests/pktte_tdep_pk_nonmem_anchor.rs` (#1920). `CL` reads
+# `TIME`, so the hazard pass runs `$PK` at every record, as NONMEM does.
+
+[parameters]
+  theta TVCL(1.0, FIX)
+  theta TVV(10.0, FIX)
+  theta TVKT(0.05, FIX)
+  theta TVH0(0.02, FIX)
+  theta TVBETA(0.1, FIX)
+
+  # No omega: the NONMEM twin runs `$OMEGA 0 FIX`, so both sides are evaluated at eta = 0.
+  sigma PROP_ERR ~ 0.01
+
+[individual_parameters]
+  CL   = TVCL * (1.0 + TVKT * TIME)
+  V    = TVV
+  H0   = TVH0
+  BETA = TVBETA
+
+[structural_model]
+  ode(obs_cmt=central, states=[central])
+
+[odes]
+  d/dt(central) = -(CL/V) * central
+
+[scaling]
+  obs_scale = V
+
+[event_model]
+  cmt    = 2
+  hazard = H0 * exp(BETA * (central / V))
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+
+[fit_options]
+  method     = focei
+  maxiter    = 0
+  ode_reltol = 1e-10
+  ode_abstol = 1e-12

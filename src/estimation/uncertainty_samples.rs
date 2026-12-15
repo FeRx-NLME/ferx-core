@@ -15,6 +15,8 @@
 //!
 //! Each draw is unpacked via [`unpack_params`] so theta, Omega, and Sigma are
 //! perturbed coherently (they share one packed vector).
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use crate::api::ParamBlock;
 use crate::diagnostics::EngineError;
@@ -92,6 +94,7 @@ pub fn fitted_params_from_result(
         ParamBlock::Omega(fit_result.omega.shape()),
         ParamBlock::Sigma(fit_result.sigma.len()),
         ParamBlock::OmegaIov(fit_result.omega_iov.as_ref().map(|m| m.shape())),
+        ParamBlock::Correlations(&fit_result.residual_correlations),
     ];
     crate::api::check_param_shape(model, &blocks)?;
     let template = &model.default_params;
@@ -366,7 +369,7 @@ pub(crate) fn regularised_cholesky(cov: &DMatrix<f64>) -> Result<DMatrix<f64>, S
 /// declared bound of `θ ≥ 1` (a `LogitProbability` θ declared with an upper
 /// bound above 1, or with none — the parser defaults it to `1e9`) to the logit
 /// scale would otherwise give `+inf`.
-const LOGIT_DRAW_LIMIT: f64 = 34.538776394910684;
+pub(crate) const LOGIT_DRAW_LIMIT: f64 = 34.538776394910684;
 
 /// A θ coordinate the uncertainty samplers draw on the **logit** scale (#1548).
 ///
@@ -749,7 +752,7 @@ fn draw_asymptotic(
         if matches!(
             h.reason,
             crate::types::HeldReason::CollapsedAtGuard | crate::types::HeldReason::Unknown
-        ) && crate::api::step_held(Some(cov), h.packed_index)
+        ) && crate::estimation::parameterization::step_held(Some(cov), h.packed_index)
         {
             if let Some(f) = fixed_mask.get_mut(h.packed_index) {
                 *f = true;
@@ -917,6 +920,8 @@ mod tests {
             method_chain: vec![],
             method_wall_times_secs: vec![],
             covariance_wall_time_secs: 0.0,
+            ofv_settlement_wall_time_secs: 0.0,
+            subject_results_wall_time_secs: 0.0,
             converged: true,
             ofv: 0.0,
             aic: Some(0.0),
@@ -952,8 +957,13 @@ mod tests {
             sir_ci_kappa: None,
             sir_ess: None,
             sir_resamples_packed: None,
+            sir_resamples_columns: None,
+            sir_diagnostics: None,
             importance_sampling: None,
             saem_objective: None,
+            ofv_is_importance_sampling: false,
+            typical_values: Vec::new(),
+            eta_effect_quantile_ci: Vec::new(),
             impmap_trace: None,
             bayes: None,
             vi: None,
@@ -967,6 +977,7 @@ mod tests {
             shrinkage_kappa: vec![],
             shrinkage_kappa_by_occ: vec![],
             ebe_kappas: vec![],
+            ebe_kappa_occasions: Vec::new(),
             kappa_levels: Vec::new(),
             ebe_kappas_by_level: Vec::new(),
             saem_mu_ref_m_step_evals_saved: None,
@@ -1005,8 +1016,12 @@ mod tests {
             environment: crate::environment::EnvironmentInfo::default(),
             eta_param_info: vec![],
             kappa_param_types: Vec::new(),
+            kappa_distributions: Vec::new(),
             data_bindings: Default::default(),
             theta_transform: vec![],
+            theta_lower: Vec::new(),
+            sigma_log_scale: Vec::new(),
+            sigma_magnitude: Vec::new(),
             sigma_types: vec![],
             cov_eigenvalues: None,
             cov_condition_number: None,
@@ -1041,6 +1056,7 @@ mod tests {
             scoring_settings: None,
             imp_seed: None,
             npde_seed: None,
+            npde_match: None,
             bloq_method: "drop".to_string(),
             outer_maxiter: 0,
             outer_gtol: 0.0,
@@ -1641,6 +1657,12 @@ mod tests {
             vec![LogitThetaCoord { index: 2, log_packed: true }]
         );
         assert!(logit_theta_coords(&template, &[], &free).unwrap().is_empty());
+        // #3624: `Log` and `Logit` are reported only: the selection `Identity` makes.
+        let id = [ThetaTransform::Identity, ThetaTransform::Identity, tt[2]];
+        assert_eq!(
+            logit_theta_coords(&template, &tt, &free).unwrap(),
+            logit_theta_coords(&template, &id, &free).unwrap()
+        );
         let mut fixed = free;
         fixed[2] = true;
         assert!(logit_theta_coords(&template, &tt, &fixed).unwrap().is_empty());
@@ -1669,7 +1691,7 @@ mod tests {
                 d.message,
                 format!(
                     "Cannot draw parameter uncertainty for F: it is used as \
-                     inv_logit(logit(F) + ETA), so it must lie strictly inside \
+                     logit(F) inside inv_logit, so it must lie strictly inside \
                      (0, 1), but its estimate is {f_hat}."
                 )
             );
@@ -1696,7 +1718,7 @@ mod tests {
         assert_eq!(
             err,
             "Cannot draw parameter uncertainty for F: it is used as \
-             inv_logit(logit(F) + ETA), so it must lie strictly inside \
+             logit(F) inside inv_logit, so it must lie strictly inside \
              (0, 1), but its estimate is 1.2. Declare its upper bound below 1 \
              (e.g. 0.999) and refit."
         );
@@ -1770,7 +1792,7 @@ mod tests {
                 "E_LOGIT_THETA_OUT_OF_RANGE",
                 Some("parameters"),
                 "Cannot draw parameter uncertainty for F: it is used as \
-                 inv_logit(logit(F) + ETA), so it must lie strictly inside \
+                 logit(F) inside inv_logit, so it must lie strictly inside \
                  (0, 1), but its estimate is 1.2. Declare its upper bound below 1 \
                  (e.g. 0.999) and refit."
                     .to_string(),
@@ -2180,4 +2202,56 @@ mod tests {
         }
         assert!(worst < 1e-6, "worst |Δ ln|det|| = {worst:e}");
     }
+}
+
+/// The 95% interval of each reported percentile of every distribution ETA's effect
+/// ([`FitResult::eta_effect_quantile_ci`], #2669): `n_draws` asymptotic draws of the
+/// parameters from the covariance step's matrix, and `eta_effect_quantiles` at each.
+/// Empty when the fit has no covariance matrix or no distribution ETA, or the draws fail.
+pub(crate) fn eta_effect_quantile_cis(
+    result: &FitResult, model: &crate::types::CompiledModel, n_draws: usize,
+) -> Vec<Option<[[f64; 2]; 3]>> {
+    use crate::io::output::{eta_distribution, eta_effect_quantiles_at, eta_name};
+    use rand::SeedableRng;
+    let n_eta = result.omega.nrows();
+    let has_dist = (0..n_eta).any(|i| eta_distribution(result, eta_name(result, i)).is_some());
+    if !has_dist || result.covariance_matrix.is_none() {
+        return Vec::new();
+    }
+    let Ok(template) = fitted_params_from_result(result, model) else {
+        return Vec::new();
+    };
+    // Fixed seed: the interval is a property of the fit, reproduced on every write.
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0x2669);
+    let Ok(draws) =
+        draw_parameter_samples(result, &template, n_draws, UncertaintyMethod::Asymptotic, &mut rng)
+    else {
+        return Vec::new();
+    };
+    (0..n_eta)
+        .map(|i| {
+            eta_distribution(result, eta_name(result, i))?;
+            let mut per_q: [Vec<f64>; 3] = Default::default();
+            for p in &draws {
+                if let Some(q) =
+                    eta_effect_quantiles_at(result, i, &p.theta, p.omega.matrix[(i, i)])
+                {
+                    for (k, v) in q.into_iter().enumerate() {
+                        per_q[k].push(v);
+                    }
+                }
+            }
+            // Fewer than nine in ten draws with percentiles: no interval.
+            if per_q[0].len() * 10 < draws.len() * 9 {
+                return None;
+            }
+            let mut ci = [[0.0; 2]; 3];
+            for (k, v) in per_q.iter_mut().enumerate() {
+                v.sort_by(f64::total_cmp);
+                let at = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+                ci[k] = [at(0.025), at(0.975)];
+            }
+            Some(ci)
+        })
+        .collect()
 }

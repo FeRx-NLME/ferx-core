@@ -111,9 +111,19 @@ ferx examples/warfarin_iov.ferx --data path/to/your_occ_data.csv
 Or via the Rust API:
 
 ```rust
-let result = fit_from_files("examples/warfarin_iov.ferx", "path/to/your_occ_data.csv")?;
+use ferx_core::{fit_from_files, FitOptions};
+
+// `fit_from_files` ignores the model file's `[fit_options]`, so name the
+// occasion column on the options (#832).
+let opts = FitOptions { iov_column: Some("OCC".to_string()), ..FitOptions::default() };
+let result = fit_from_files(
+    "examples/warfarin_iov.ferx", Some("path/to/your_occ_data.csv"), None, Some(opts),
+)?;
 println!("Omega IOV: {:?}", result.omega_iov);
 ```
+
+`run_model_with_data("examples/warfarin_iov.ferx", Some(...))` instead reads every
+setting, `iov_column` included, from the file's `[fit_options]`, as the CLI does.
 
 ## Interpreting Output
 

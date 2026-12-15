@@ -177,7 +177,7 @@ fn npde_on_a_nested_correlated_model() {
     let pop = population();
     let at = |line: &str, rho: f64| {
         let m = model(line, rho);
-        compute_npde_npd(&m, &pop, &m.default_params, 200, Some(11), None).expect("npde")
+        compute_npde_npd(&m, &pop, &m.default_params, 200, Some(11), None, None).expect("npde")
     };
     let line = "  correlation ar1(RHO) by ARM\n";
     let corr = at(line, RHO);

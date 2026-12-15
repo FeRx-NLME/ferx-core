@@ -757,6 +757,10 @@ fn preds(model: &ferx_core::types::CompiledModel, pop: &Population) -> Vec<f64> 
 /// for an absorption kernel: a parameter out of domain only there is not rejected, and
 /// the curve is bit-identical to the in-domain control. (Until #1569 it was applied, and
 /// rejected.)
+///
+/// The control's row reads an in-domain `MTT` (`WT = 0.5`) that differs from the next
+/// record's, so it stops the walk as the bad row does: a row matching the next record would
+/// be run through (#2764), and the two would differ in step sequence, not in `MTT`.
 #[test]
 fn an_absorption_parameter_out_of_domain_only_at_an_evid2_record_is_not_rejected_and_predicts_identically(
 ) {
@@ -764,7 +768,7 @@ fn an_absorption_parameter_out_of_domain_only_at_an_evid2_record_is_not_rejected
         .expect("the TV-covariate transit model parses")
         .model;
     let bad = population(transit_subject(0.0, [0.0, 0.0], None, Some(10.0)), &["WT"]);
-    let ctl = population(transit_subject(0.0, [0.0, 0.0], None, Some(0.0)), &["WT"]);
+    let ctl = population(transit_subject(0.0, [0.0, 0.0], None, Some(0.5)), &["WT"]);
     let diags = check_model_data(&model, &bad);
     assert!(
         !diags.iter().any(|d| d.code == "E_ABSORPTION_DOMAIN"),

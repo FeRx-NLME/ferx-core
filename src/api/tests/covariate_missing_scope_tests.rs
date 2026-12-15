@@ -28,6 +28,8 @@
 //! warns); matching `referenced_columns` ignoring case (`wt` warns); matching
 //! `[derived]` reads ignoring case (`mX` warns) or verbatim only (`ALB` goes silent); dropping the `[derived]`
 //! shadow from `output_echo_columns` (`LAB_RATIO` warns); re-adding the declared / `covariate_columns` widening (the last two tests).
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use crate::api::read_population_for;
 use crate::io::datareader::SelectionFilter;
@@ -185,7 +187,7 @@ fn a_derived_expression_records_the_names_it_reads() {
         !parsed.model.referenced_covariates.iter().any(|c| c == "LAB"),
         "a [derived]-only read is not a required column, so the reader needs `derived_reads`"
     );
-    assert!(crate::types::IndivParamPartials::empty().derived_reads.is_empty());
+    assert!(crate::types::IndivParamPartials::empty().derived_reads().is_empty());
 }
 
 /// Listing an unread column in `covariate_columns` does not make a relation read it,
@@ -231,4 +233,18 @@ fn a_column_read_only_by_a_string_comparison_does_not_warn() {
     let pop = read_filtered(MODEL, None, Some(&filter));
     assert_eq!(warned(&pop), ["ALB", "CRCL", "KEEP", "LAB", "OUT", "WT"], "{:?}", pop.warnings);
     assert_eq!(pop.subjects.len(), 2, "no row holds FLAG = DROP");
+}
+
+/// T7 (#3493): a filter reads the header its column resolves to, so a filter on
+/// `WT` does not make the unread case twin `wt` warn. **Straddle:** a filter on
+/// `wt` itself does. Mutation: `reads_column_numerically` matching ignoring case
+/// (`wt` warns under the `WT` filter).
+#[test]
+fn a_filter_on_one_case_twin_does_not_make_the_other_warn() {
+    let on = |clause: &str| {
+        let filter = SelectionFilter::from_opts(&[clause.to_string()], &[], &[]).unwrap();
+        warned(&read_filtered(MODEL, None, Some(&filter)))
+    };
+    assert_eq!(on("WT > 999"), ["ALB", "CRCL", "LAB", "OUT", "WT"]);
+    assert_eq!(on("wt > 999"), ["ALB", "CRCL", "LAB", "OUT", "WT", "wt"]);
 }

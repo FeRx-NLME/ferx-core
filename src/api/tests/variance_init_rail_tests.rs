@@ -14,6 +14,8 @@
 //! * The `FIX` case is not a "no diagnostic" formality: `compute_bounds` pins a
 //!   fixed coordinate at `lower == upper == packed`, so `packed <= lower` is
 //!   *true* for it and only the `packed_fixed_mask` consult keeps it green.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use super::*;
 
@@ -123,10 +125,19 @@ fn free_zero_omega_is_rejected_naming_the_eta_and_fix() {
 /// coordinate at `lower == upper == packed`, so the bare predicate
 /// `packed <= lower` is **true** here — dropping the mask check would reject the
 /// one spelling the diagnostic tells users to write.
+///
+/// The model's only η is the placeholder, which the parser removes since #3381, so it is kept
+/// here ([`KeepZeroFixEtas`](crate::parser::model_parser::KeepZeroFixEtas)) to give this test its
+/// coordinate.
+/// Beside a live η the placeholder is gone and never meets the rail: see
+/// `a_fixed_zero_beside_a_live_eta_is_removed_so_it_never_meets_the_rail`.
 #[test]
 fn fixed_zero_omega_is_accepted_even_though_it_sits_on_its_pinned_bound() {
     use crate::estimation::parameterization::{compute_bounds, pack_params};
-    let model = model_with_parameters(&params_with_omega("omega ETA_CL ~ 0.0 FIX"));
+    let model = {
+        let _keep = crate::parser::model_parser::KeepZeroFixEtas::on();
+        model_with_parameters(&params_with_omega("omega ETA_CL ~ 0.0 FIX"))
+    };
     let p = &model.default_params;
 
     // The trap this test exists for, asserted rather than described: the FIX-ed
@@ -146,6 +157,22 @@ fn fixed_zero_omega_is_accepted_even_though_it_sits_on_its_pinned_bound() {
     );
 
     assert!(rails_with_default_options(p).is_empty(), "{:#?}", rails_with_default_options(p));
+}
+
+/// #3150: a `0 FIX` placeholder beside a live η is removed from the model, so Ω has one diagonal,
+/// there is no pinned-at-its-bound coordinate to be accepted, and nothing is on the rail.
+#[test]
+fn a_fixed_zero_beside_a_live_eta_is_removed_so_it_never_meets_the_rail() {
+    use crate::estimation::parameterization::{coordinate_kinds, PackedCoordKind};
+    let model =
+        model_with_parameters(&params_with_omega("omega ETA_CL ~ 0.09\n  omega ETA_Z ~ 0.0 FIX"));
+    assert_eq!(model.eta_names, ["ETA_CL"]);
+    let diagonals = coordinate_kinds(&model.default_params)
+        .iter()
+        .filter(|k| **k == PackedCoordKind::OmegaDiagonal)
+        .count();
+    assert_eq!(diagonals, 1, "no coordinate for the placeholder");
+    assert!(rails_with_default_options(&model.default_params).is_empty());
 }
 
 // ── the rail straddle ───────────────────────────────────────────────────────
@@ -709,7 +736,7 @@ fn a_one_eta_block_omega_keeps_its_own_spelling_without_the_correlation_story() 
     // not diagonal (a block exists), ETA_CL is declared in it, and yet it has no
     // free off-diagonal.
     assert!(!p.omega.diagonal, "a block declaration makes Ω non-diagonal");
-    assert!(p.omega.block_declared[0], "ETA_CL must be recorded as block-declared");
+    assert!(p.omega.block_declared()[0], "ETA_CL must be recorded as block-declared");
     let n = p.omega.dim();
     assert!(
         !(0..n).any(|k| k != 0 && p.omega.free_mask[(0, k)]),
@@ -771,7 +798,7 @@ fn a_one_eta_block_kappa_keeps_its_own_spelling() {
         .unwrap_or_else(|e| panic!("one-eta block_kappa must parse: {e}"));
     let p = &model.default_params;
     let iov = p.omega_iov.as_ref().expect("model declares IOV");
-    assert!(iov.block_declared[0], "KAPPA_CL must be recorded as block-declared");
+    assert!(iov.block_declared()[0], "KAPPA_CL must be recorded as block-declared");
 
     let diags = rails_with_default_options(p);
     assert_eq!(diags.len(), 1, "{diags:#?}");

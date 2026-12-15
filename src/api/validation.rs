@@ -7,6 +7,8 @@
 //! `pub` / `pub(crate)` re-exports in the parent module.
 use super::*;
 use crate::cold_sort::ColdSort;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 #[cfg(all(test, feature = "markov"))]
 pub(crate) use crate::model_checks::check_ctmm_time_dependent_pk;
@@ -135,6 +137,218 @@ pub(crate) fn check_covariates(model: &CompiledModel, population: &Population) -
         diags.push(unread_column_diagnostic(&unread));
     }
     diags
+}
+
+/// Refuse every `[derived]` read no subject can resolve (#3445): a name that is not
+/// an individual parameter, compartment, built-in or earlier `[derived]` column
+/// (the parser's `derived_data_names`) and that no subject carries as a covariate,
+/// under any spelling `[derived]` resolves. Evaluation reads such a name as 0, so
+/// `if (FOO == 2) …` gave a plausible wrong value with no warning. A name some
+/// subject carries is not refused: one missing from other subjects is the
+/// `W_COVARIATE_MISSING` case. An empty population evaluates nothing.
+pub(crate) fn check_derived_names(
+    model: &CompiledModel, population: &Population,
+) -> Vec<Diagnostic> {
+    if population.subjects.is_empty() {
+        return Vec::new();
+    }
+    let keys: std::collections::BTreeSet<&str> = population
+        .subjects
+        .iter()
+        .flat_map(|s| std::iter::once(&s.covariates).chain(s.record_maps()))
+        .flat_map(|m| m.keys().map(String::as_str))
+        .collect();
+    let mut diags: Vec<Diagnostic> = model
+        .derived_data_names()
+        .iter()
+        .filter(|(_, name)| !keys.iter().any(|k| crate::columns::column_read_resolves(k, name)))
+        .map(|(column, name)| derived_unknown_name(model, population, &keys, column, name))
+        .collect();
+    diags.extend(derived_ambiguous_names(model, population));
+    diags
+}
+
+/// `E_DERIVED_AMBIGUOUS_NAME` for each `[derived]` read that two or more columns of
+/// one subject map resolve, none spelt as the read (#3474): evaluation would read
+/// `NaN` there. Every read that reaches the data (`derived_reads`, not
+/// `derived_data_names`: a covariate shadows an individual parameter), checked per
+/// map, as `derived_lookup` sees one map per row: `Wt` on one subject and `wT` on
+/// another are each unique. One diagnostic per distinct set of names, naming the
+/// first subject that carries it.
+fn derived_ambiguous_names(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
+    use crate::columns::{ambiguous_column_message, column_match, ColumnMatch};
+    let mut diags = Vec::new();
+    for name in model.derived_reads() {
+        let mut sets: Vec<(Vec<&str>, &str)> = Vec::new();
+        for (map, id) in population.subjects.iter().flat_map(|s| {
+            std::iter::once(&s.covariates).chain(s.record_maps()).map(move |m| (m, s.id.as_str()))
+        }) {
+            if let ColumnMatch::Ambiguous(names) =
+                column_match(map.keys().map(|k| (k.as_str(), ())), name)
+            {
+                if !sets.iter().any(|(n, _)| *n == names) {
+                    sets.push((names, id));
+                }
+            }
+        }
+        for (names, id) in sets {
+            let head = format!("[derived] reads `{name}` at subject `{id}`");
+            diags.push(
+                Diagnostic::error(
+                    "E_DERIVED_AMBIGUOUS_NAME",
+                    format!("{}.", ambiguous_column_message(&head, "data columns", &names)),
+                )
+                .with_block("derived")
+                .with_suggestion(format!(
+                    "write one of {} as it is spelt",
+                    crate::levels::and_list(&names)
+                )),
+            );
+        }
+    }
+    diags
+}
+
+/// The message and suggestion of a `[derived]` read spelt `__cmt_…` (prefix in any case)
+/// that `compartments[i]` would not emit (#3462), `None` for any other name; `head` is
+/// the message's opening. Three classes: digits naming an index `compartments[i]` accepts
+/// (`__cmt_03`, `__CMT_1`); digits past `MAX_CMT_INDEX` (`__cmt_300`), whose index text
+/// is the digits themselves, never a parsed number, so an overflow reaches the message
+/// intact; no digits (`__cmt_`, `__cmt_x`), which name no index.
+fn derived_cmt_refusal(head: &str, name: &str) -> Option<(String, String)> {
+    use crate::parser::model_parser::MAX_CMT_INDEX as MAX;
+    let suffix = crate::parser::model_parser::cmt_prefix_suffix(name)?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return Some((
+            format!(
+                "{head}, which is not a compartment read: the `__cmt_` prefix names one by its \
+                 index, and `{name}` carries none. Read a compartment as `compartments[i]`, \
+                 with `i` a literal integer from 0 to {MAX}."
+            ),
+            "write `compartments[i]`".to_string(),
+        ));
+    }
+    let index = match suffix.trim_start_matches('0') {
+        "" => "0",
+        i => i,
+    };
+    Some(if index.parse::<usize>().is_ok_and(|i| i <= MAX) {
+        (
+            format!("{head}, a compartment read written by hand: write `compartments[{index}]`."),
+            format!("write `compartments[{index}]`"),
+        )
+    } else {
+        (
+            format!(
+                "{head}, a compartment read written by hand whose index {index} exceeds the \
+                 maximum ({MAX}): use `compartments[0]` through `compartments[{MAX}]`."
+            ),
+            format!("use an index from 0 to {MAX}"),
+        )
+    })
+}
+
+/// The `E_DERIVED_UNKNOWN_NAME` of `check_derived_names` for `column` reading `name`.
+/// Six input classes, decided in this order: a hand-written `__cmt_` name that
+/// `compartments[i]` would not emit (`derived_cmt_refusal`, #3462; first, so an
+/// undeclared header in that spelling gets it too); a wrong-case spelling of a name that
+/// exists (it resolves only verbatim, all upper or all lower case); a header of the data
+/// the reader did not keep as a covariate, a record column (no remedy, #3454 review) or
+/// another one, the `iov_column` included (declare it, #3452); a header the `[data]`
+/// block renames away, read under its new name only (#3452); a near miss (edit
+/// distance ≤ 2); none of these.
+fn derived_unknown_name(
+    model: &CompiledModel, population: &Population, keys: &std::collections::BTreeSet<&str>,
+    column: &str, name: &str,
+) -> Diagnostic {
+    use crate::parser::model_parser::DERIVED_BUILTIN_VARS;
+    let candidates: Vec<&str> = keys
+        .iter()
+        .copied()
+        .chain(model.indiv_param_names.iter().map(String::as_str))
+        .chain(model.derived_state_names().iter().map(String::as_str))
+        .chain(DERIVED_BUILTIN_VARS.iter().copied())
+        // Only a column defined before this one resolves, so only those are advice.
+        .chain(model.derived_exprs.iter().map(|s| s.name.as_str()).take_while(|n| *n != column))
+        .collect();
+    let head = format!("[derived] `{column}` reads `{name}`");
+    let (message, suggestion) = if let Some(refusal) = derived_cmt_refusal(&head, name) {
+        refusal
+    } else if let Some(k) = candidates.iter().find(|k| k.eq_ignore_ascii_case(name)) {
+        (
+            format!(
+                "{head}, which resolves to nothing: a name matches only as written, in all \
+                 upper case or in all lower case. Did you mean `{k}`?"
+            ),
+            format!("write `{k}`"),
+        )
+    } else if let Some(h) = population.input_columns.iter().find(|h| h.eq_ignore_ascii_case(name)) {
+        if crate::io::datareader::RECORD_COLUMNS.iter().any(|r| r.eq_ignore_ascii_case(h)) {
+            // No remedy (#3454 review): declaring a record column does read it, but a
+            // dose-only one (`AMT`, blank on observation rows) then reads the subject's
+            // first dose on every row, a plausible wrong value. What such a read should
+            // mean is an open question, so the message states only the reader's rule.
+            (
+                format!(
+                    "{head}, a record column of the data: the reader keeps `{h}` in the dose \
+                     and observation records, not as a covariate."
+                ),
+                format!("remove `{name}` from `{column}`"),
+            )
+        } else {
+            // The `iov_column` too: declaring it reads it, row by row (#3452).
+            (
+                format!(
+                    "{head}, a column of the data that was not read as a covariate: declare \
+                     `{h}` in `[covariates]` (or, reading the data without the model, add it \
+                     to `covariate_columns`)."
+                ),
+                format!("declare `{h}` in `[covariates]`"),
+            )
+        }
+    } else if let Some((new, header)) = model
+        .indiv_param_partials
+        .data_renames()
+        .iter()
+        .find(|(_, header)| header.eq_ignore_ascii_case(name))
+    {
+        // After `input_columns`: those are the renamed headers, so a name still there is
+        // that column (`AMT = amt`), not this rename's old header (#3454 review). The
+        // reader resolves a rename's header by `column_match` (#3530) and keeps the
+        // column under its new name only, so declaring the old header finds nothing.
+        //
+        // The case fold has at most one hit, and only picks hint text (#3511 row 5): the
+        // `[data]` parser refuses two sources that differ only in case ("targets X and Y
+        // both map to column …" in `parse_data_block`), pinned by
+        // `test_parse_data_block_duplicate_target_is_error`.
+        (
+            format!(
+                "{head}, which `[data]` renames to `{new}`: the column is read as `{new}` \
+                 only, so write `{new}`."
+            ),
+            format!("write `{new}` (`[data]` renames `{header}` to it)"),
+        )
+    } else {
+        let lower = name.to_lowercase();
+        let near = candidates
+            .iter()
+            .map(|k| (crate::parser::covariate_model::levenshtein(&lower, &k.to_lowercase()), k))
+            .filter(|&(d, _)| d <= 2 && d < name.len())
+            .min_by_key(|&(d, _)| d);
+        let hint = near.map_or(String::new(), |(_, k)| format!(" Did you mean `{k}`?"));
+        (
+            format!(
+                "{head}, which is not an individual parameter, compartment, built-in, earlier \
+                 `[derived]` column or data column, so every row would read 0.{hint}"
+            ),
+            near.map_or(format!("define `{name}` or remove it from `{column}`"), |(_, k)| {
+                format!("write `{k}`")
+            }),
+        )
+    };
+    Diagnostic::error("E_DERIVED_UNKNOWN_NAME", message)
+        .with_block("derived")
+        .with_suggestion(suggestion)
 }
 
 /// `E_MISSING_COVARIATE` for columns the data has but the population's reader did
@@ -294,7 +508,7 @@ pub(crate) fn model_source_diagnostic(e: crate::io::model_source::ModelSourceErr
     match e {
         ModelSourceError::Read(m) => Diagnostic::error("E_MODEL_READ", m),
         ModelSourceError::Hash(m) => crate::entry_refusals::fit_input_changed_diag(m),
-        ModelSourceError::Parse(m) => parse_error_to_diagnostic(&m),
+        ModelSourceError::Parse { raw, .. } => parse_error_to_diagnostic(&raw),
     }
 }
 
@@ -355,14 +569,24 @@ fn reader_warning_code(w: &str) -> &str {
     }
 }
 
-/// Per-CMT scaling needs every observed CMT to have an entry in the
-/// `ScalingSpec::PerCmt` / `OdeReadout::PerCmt` map. Wraps the existing
-/// `pk::validate_per_cmt_scaling` (which the parser can't run — it doesn't see
-/// the data), preserving its message verbatim.
-fn check_per_cmt_scaling(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
+/// Per-CMT scaling needs every observed CMT to have an entry in the `ScalingSpec::PerCmt` map
+/// or the per-CMT `y[CMT=N]` readout, of an `[odes]`, analytical or compartment-free model
+/// (#1457). Wraps `pk::validate_per_cmt_scaling` (which the parser can't run — it doesn't see
+/// the data), preserving its message verbatim; the diagnostic's block is the one the message
+/// opens with, so the two cannot disagree. Run by `fit()` and `ferx check` (through
+/// [`check_model_data_rule`]) and inline by `predict` / `predict_diag` and every `simulate*`
+/// that runs the draw-independent checks, where a missing readout key would otherwise read
+/// back as NaN with no diagnostic (#3225).
+pub(crate) fn check_per_cmt_scaling(
+    model: &CompiledModel, population: &Population,
+) -> Vec<Diagnostic> {
     match pk::validate_per_cmt_scaling(model, &population.subjects) {
         Ok(()) => Vec::new(),
-        Err(msg) => vec![Diagnostic::error("E_PER_CMT_SCALING", msg).with_block("scaling")],
+        Err(msg) => {
+            let block = msg.strip_prefix('[').and_then(|m| m.split_once(']')).map(|(b, _)| b);
+            let block = block.expect("validate_per_cmt_scaling opens with its block").to_string();
+            vec![Diagnostic::error("E_PER_CMT_SCALING", msg).with_block(&block)]
+        }
     }
 }
 
@@ -613,18 +837,43 @@ fn residual_magnitude_at_class(
         let Some(mult) = model.ruv_obs_mult(subj, theta) else {
             continue;
         };
+        // A magnitude that reads `IPRED` (#3121) is checked at the population prediction
+        // (η = 0) of the initial estimates, on the scale the residual is scored on.
+        let preds = model.ruv_reads_prediction().then(|| {
+            crate::pk::compute_predictions_with_tv(model, subj, theta, &vec![0.0; model.n_eta])
+        });
         for (j, row) in mult.iter().enumerate() {
-            for (k, &m) in row.iter().enumerate() {
+            // The tail of a prediction-reading row is its program, not values.
+            for (k, &raw) in row[..row.len().min(2 * n_sigma)].iter().enumerate() {
+                let fmag = preds.as_ref().filter(|_| k < n_sigma).and_then(|p| {
+                    let prog = crate::stats::residual_error::slot_fmag(row, n_sigma, k)?;
+                    Some((p[j], crate::stats::residual_error::eval_fmag(prog, |a| a, p[j])))
+                });
+                let m = fmag.map_or(raw, |(_, h)| h);
                 if m.is_finite() && m > 0.0 {
                     continue;
                 }
                 // The written TIME, which the magnitude itself is evaluated at
                 // (`ruv_obs_mult`) and the user can find in the data (#1959).
                 let time = subj.readout_time(j);
+                // `IPRED` is natural-scale, so under LTBS name `exp(f)`, the value the
+                // magnitude read (#3125 review 5).
+                let ipred = |f: f64| if model.log_transform { f.exp() } else { f };
+                let at_pred = fmag
+                    .map(|(f, _)| format!(", at the η = 0 prediction IPRED = {}", ipred(f)))
+                    .unwrap_or_default();
+                let cause = if fmag.is_some() {
+                    "This magnitude reads `IPRED`: check that its form stays positive over \
+                     the range the prediction takes, and that no covariate it references has \
+                     a missing or non-numeric cell."
+                } else {
+                    "The usual cause is a missing or non-numeric cell in a covariate the \
+                     magnitude (or a `weight = ...` modifier) references."
+                };
                 // The upper half of a row is the `power(...)` exponent per slot
                 // (#1182, `RuvMagnitude::eval_obs`); a non-positive exponent is
                 // a different mistake from a vanishing multiplier.
-                if n_sigma > 0 && row.len() == 2 * n_sigma && k >= n_sigma {
+                if n_sigma > 0 && row.len() >= 2 * n_sigma && k >= n_sigma {
                     return vec![Diagnostic::error(
                         "E_RUV_MAGNITUDE_NONPOSITIVE",
                         format!(
@@ -645,11 +894,10 @@ fn residual_magnitude_at_class(
                     "E_RUV_MAGNITUDE_NONPOSITIVE",
                     format!(
                         "[error_model] residual-error magnitude for sigma slot {k} evaluates to \
-                         {m} at subject `{}`, TIME {time}{at_class} — it must be strictly \
+                         {m} at subject `{}`, TIME {time}{at_class}{at_pred} — it must be strictly \
                          positive and finite. The variance is proportional to its square, so a zero magnitude \
                          collapses that observation's variance onto the floor and lets one row \
-                         dominate the fit. The usual cause is a missing or non-numeric cell in a \
-                         covariate the magnitude (or a `weight = ...` modifier) references.",
+                         dominate the fit. {cause}",
                         subj.id
                     ),
                 )
@@ -1034,6 +1282,20 @@ pub(crate) fn reader_warning_suppressed(
     model.is_algebraic() && warning.starts_with("W_NO_DOSES")
 }
 
+/// The data reader's warnings on `population` that `fit()` reports: those
+/// [`reader_warning_suppressed`] does not withhold. A fit's `warnings` carry them, and
+/// so does a refused fit's error (#3209).
+pub(crate) fn reported_reader_warnings(
+    model: &CompiledModel, options: &FitOptions, population: &Population,
+) -> Vec<String> {
+    population
+        .warnings
+        .iter()
+        .filter(|w| !reader_warning_suppressed(model, options, w))
+        .cloned()
+        .collect()
+}
+
 /// Whether this model reads a row's `CMT` for anything, so that a `CMT` the reader
 /// had to invent could change a number (#1009).
 ///
@@ -1329,6 +1591,10 @@ pub(crate) fn check_simulation_data(
     diags.extend(check_covariate_levels(model, population));
     diags.extend(check_level_index_columns(model, population, LevelDataEntry::Run));
     diags.extend(check_covariates(model, population));
+    diags.extend(check_derived_names(model, population));
+    // An unknown or ambiguous `[output]` name, refused as `fit()` refuses it (#3476);
+    // the callers read errors only, so `W_OUTPUT_DUPLICATE` is dropped here.
+    diags.extend(validate_output_columns(model, population));
     // Unrouted half only: a design template has no event rows by construction. An
     // unrouted template would otherwise simulate *no* events (the TTE draw is keyed
     // on `obs_records`) and emit a concentration for every event-CMT design row.
@@ -1347,6 +1613,11 @@ pub(crate) fn check_simulation_data(
 /// `fit()` so the first error is unchanged: covariates, endpoint routing (#1199,
 /// ahead of the per-CMT checks so it names the cause), scaling, error model,
 /// iov occasions.
+///
+/// It is also the validation a caller of the public low-level entries
+/// (`stats::likelihood::individual_nll*`) must run itself, once per model and dataset:
+/// those entries check nothing, and its frozen-snapshot refusals (#741, #1918) are
+/// the ones whose silent alternative is a wrong likelihood (#1926).
 pub fn check_model_data(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
     // Default (no model-side occasion rule): occasions, if any, come from the data.
     check_model_data_rule(model, population, &IovOccasionRule::Column)
@@ -1370,11 +1641,30 @@ pub(crate) fn check_model_data_rule_at(
     model: &CompiledModel, population: &Population, iov_rule: &IovOccasionRule,
     params: &ModelParameters,
 ) -> Vec<Diagnostic> {
+    let mut diags = model_data_errors(model, population, iov_rule, params);
+    diags.extend(residual_correlation_confounded_eta(model, population, iov_rule, params));
+    diags
+}
+
+/// Every check of [`check_model_data_rule_at`] but the #2928 eta probe, which evaluates the
+/// predictor and so runs only on data these pass ([`subject_partition_match`]).
+fn model_data_errors(
+    model: &CompiledModel, population: &Population, iov_rule: &IovOccasionRule,
+    params: &ModelParameters,
+) -> Vec<Diagnostic> {
     let mut diags = check_finite_observations(population);
     diags.extend(check_covariate_model_bound(model));
+    // No subject (a `[data_selection]` that removed every row, or an empty in-memory
+    // population): every data check below reports a symptom of that, e.g. a covariate
+    // "not read" because no subject carries it (#3190), so refuse with the count alone.
+    if population.subjects.is_empty() {
+        diags.extend(check_scored_observations(population));
+        return diags;
+    }
     diags.extend(check_covariate_levels(model, population));
     diags.extend(check_level_index_columns(model, population, LevelDataEntry::Fit));
     diags.extend(check_covariates(model, population));
+    diags.extend(check_derived_names(model, population));
     // Before the per-CMT checks: an unrouted endpoint CMT would otherwise surface as
     // `E_PER_CMT_ERROR_MODEL` ("CMT 3 has no error model") and name the wrong cause.
     diags.extend(check_endpoint_routing(model, population, true));
@@ -1401,6 +1691,13 @@ pub(crate) fn check_model_data_rule_at(
     diags.extend(check_analytic_readout_support(model, population));
     #[cfg(feature = "survival")]
     diags.extend(check_survival_tv_covariates(model, population));
+    // A TIME-dependent disposition on a drug-driven CTMM generator (#1918). A function of
+    // the model alone, but listed here too so this public list is the one call that guards
+    // the public low-level entries (`stats::likelihood::individual_nll*`), which validate
+    // nothing (#1926). `ferx check` also reports it without `--data`, and drops this copy.
+    // An ODE-accumulated hazard reads `$PK` per record and is not refused (#1920).
+    #[cfg(feature = "markov")]
+    diags.extend(check_ctmm_time_dependent_pk_diags(model));
     // The same for the endpoint records `fit()` refuses inline: RTTE records out of order
     // or interval-censored, a binary state outside {0, 1}, CTMM states and times (#1788).
     #[cfg(feature = "survival")]
@@ -1481,9 +1778,7 @@ fn check_single_derived_occasion(
 /// #1405), so it says what the filter removed, not that it removed every *scored*
 /// observation.
 fn check_scored_observations(population: &Population) -> Vec<Diagnostic> {
-    let n_scored: usize =
-        population.subjects.iter().map(|s| s.observations.len() + s.obs_records.len()).sum();
-    if n_scored > 0 {
+    if population.n_scored_records() > 0 {
         return Vec::new();
     }
     let count = format!(
@@ -1908,6 +2203,12 @@ pub(crate) fn with_derived_occasions<'a>(
 /// κ for any subject). That one gate also covers a model with no κ: every caller refuses
 /// an Ω_IOV handed to one (`check_param_shape`).
 ///
+/// A subject with no record [`crate::stats::likelihood::iov_occasion_groups`] reads (only
+/// non-Gaussian `obs_records`: counts, discrete states, events) is not counted: those rows
+/// never carry an occasion label, and κ cannot reach them (the parser refuses κ in every
+/// endpoint predictor, through `[individual_parameters]` too), so the warning's "label the
+/// occasions" would be wrong for them (an undosed placebo arm with counts).
+///
 /// `effect` completes "so …" with what ran at κ = 0 and `remedy` is the closing
 /// sentence: only the caller knows where its rule comes from and whether its population
 /// has a data column to label.
@@ -1920,7 +2221,10 @@ pub(crate) fn no_occasion_warning(
     let n_unlabelled = population
         .subjects
         .iter()
-        .filter(|s| crate::stats::stacked_layout::group_count(s) == 0)
+        .filter(|s| {
+            crate::stats::stacked_layout::group_count(s) == 0
+                && crate::stats::likelihood::has_iov_group_record(s)
+        })
         .count();
     (n_unlabelled > 0).then(|| {
         format!(
@@ -2114,7 +2418,7 @@ pub(crate) fn check_absorption_dosing(
                 "A steady-state infusion (SS=1 with RATE>0) into a built-in absorption \
                  compartment is not yet supported: steady-state dosing and infusion-into-kernel \
                  are each supported alone, but their combination (a periodic zero-order source \
-                 feeding the absorption kernel) is a follow-up. Use a non-SS infusion, or an SS \
+                 feeding the absorption kernel) is not. Use a non-SS infusion, or an SS \
                  bolus.",
             )
             .with_block("odes"),
@@ -2126,7 +2430,7 @@ pub(crate) fn check_absorption_dosing(
                 "An infusion (RATE>0) into a zero_order() absorption compartment is not yet \
                  supported: unlike the pointwise density kernels (transit/igd/weibull/\
                  first_order), a zero-order input is itself a spanning window, so infusing it is a \
-                 window-with-window convolution (a follow-up). Use a plain bolus into the \
+                 window-with-window convolution. Use a plain bolus into the \
                  zero_order compartment, or a density absorption kernel.",
             )
             .with_block("odes"),
@@ -2641,14 +2945,14 @@ pub(crate) fn check_absorption_closed_form_support_diags(
 }
 
 /// [`check_absorption_flip_flop_no_twin`] as the diagnostic `ferx check` reports
-/// (`E_TRANSIT_FLIP_FLOP` / `E_IG_FLIP_FLOP`); see
+/// (`E_IG_FLIP_FLOP`); see
 /// [`check_absorption_closed_form_support_diags`].
 pub(crate) fn check_absorption_flip_flop_no_twin_diags(
     model: &CompiledModel, population: &Population, theta: &[f64],
 ) -> Vec<Diagnostic> {
     check_absorption_flip_flop_no_twin(model, population, theta)
         .map(|e| {
-            let code = absorption_family_code(model, "E_IG_FLIP_FLOP", "E_TRANSIT_FLIP_FLOP");
+            let code = "E_IG_FLIP_FLOP"; // the one family with a flip-flop regime (#3258)
             vec![Diagnostic::error(code, e)]
         })
         .unwrap_or_default()
@@ -2768,8 +3072,8 @@ pub(crate) fn check_absorption_closed_form_support(
                 return Some(format!(
                     "{name} does not support a steady-state infusion (SS=1 with RATE>0) into an \
                      absorption compartment (subject {}): steady-state dosing and infusion are \
-                     each supported alone (rerouted to the ODE twin), but their combination is a \
-                     follow-up. Use a non-SS infusion, or an SS bolus.",
+                     each supported alone (rerouted to the ODE twin), but their combination is \
+                     not. Use a non-SS infusion, or an SS bolus.",
                     subject.id
                 ));
             }
@@ -2793,7 +3097,7 @@ pub(crate) fn check_absorption_closed_form_support(
                         if model.has_lagtime_on_cmt(dose.cmt_raw()) {
                             // The lagtime case is a twin-*carrying* scope limit, so it names the
                             // combination rather than the twin-less cause.
-                            "for the SS + lagtime combination (a follow-up)"
+                            "for the SS + lagtime combination"
                         } else {
                             no_twin_cause
                         }
@@ -2836,6 +3140,8 @@ pub(crate) fn check_absorption_closed_form_support(
 ///     negative gap folded to `1e20` (reset).
 ///   * **`entry_time > TIME`**: a negative first gap (reset) or `H(entry) > H(TIME)` (forward).
 ///     The datareader skips such rows on load; a hand-built caller bypasses that.
+///   * **an ODE-accumulated hazard with an EVID=3/4 reset in the risk window**: the reset
+///     zeroes `H`, so a gap goes negative; with `clock = reset` the pairing itself (#3152).
 ///
 /// For **`clock = reset`** only:
 ///
@@ -2859,9 +3165,27 @@ fn check_rtte_records(model: &CompiledModel, population: &Population) -> Option<
     // final record, gaps must be strictly positive); track them so those checks stay
     // scoped to reset and don't reject clock-forward data that telescopes fine.
     let mut reset_cmts: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    // ODE-accumulated hazards: an EVID=3/4 reset zeroes the cumulative-hazard state (#3152).
+    let mut ode_cmts: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for (cmt, ep) in &model.endpoints {
-        if let EndpointLikelihood::Tte { recurrence: TteRecurrence::Repeated { clock }, .. } = ep {
+        if let EndpointLikelihood::Tte {
+            recurrence: TteRecurrence::Repeated { clock },
+            hazard,
+            ..
+        } = ep
+        {
             rtte_cmts.push(*cmt);
+            let ode = matches!(hazard, crate::types::HazardSpec::OdeAccumulated { .. });
+            // The parser refuses this pairing; a hand-built model reaches it here (#3152).
+            if ode && matches!(clock, RtteClock::Reset) {
+                return Some(format!(
+                    "RTTE endpoint CMT={cmt}: `clock = reset` with an ODE-accumulated \
+                     `hazard = ...` is not supported (#3224). Use `clock = forward`."
+                ));
+            }
+            if ode {
+                ode_cmts.insert(*cmt);
+            }
             if matches!(clock, RtteClock::Reset) {
                 reset_cmts.insert(*cmt);
             }
@@ -2913,6 +3237,23 @@ fn check_rtte_records(model: &CompiledModel, population: &Population) -> Option<
                         subject.id
                     ));
                 }
+                // An ODE hazard's gaps are `H(tₖ) − H(tₖ₋₁)` on one solve from the first record's
+                // entry; an EVID=3/4 reset in that window zeroes `H`, so a gap would fold to the
+                // silent 1e20 sentinel. A reset at a window end counts (which side of it `H` is
+                // read on is not defined); one at TIME 0 cannot move `H` (#3152).
+                let lo = if prev == f64::NEG_INFINITY { *entry_time } else { prev };
+                let in_window = |&&t: &&f64| t > 0.0 && t >= lo && t <= *time;
+                if let Some(t) =
+                    subject.reset_times.iter().find(in_window).filter(|_| ode_cmts.contains(&cmt))
+                {
+                    return Some(format!(
+                        "Subject '{}': RTTE endpoint CMT={cmt} has an ODE-accumulated `hazard = \
+                         ...` and an EVID=3/4 reset at TIME={t}, inside its risk window. The \
+                         reset zeroes the cumulative hazard, so the gaps across it cannot be \
+                         scored. Drop the reset, or end the subject's records before it.",
+                        subject.id
+                    ));
+                }
                 if *time < prev {
                     return Some(format!(
                         "Subject '{}': RTTE endpoint CMT={cmt} has records out of time order \
@@ -2932,7 +3273,7 @@ fn check_rtte_records(model: &CompiledModel, population: &Population) -> Option<
                     // censoring does NOT reset the renewal clock, so the following gap would
                     // be measured from the censor instead of the last event (also diverging
                     // from the NONMEM gap-time anchor, which advances the clock only on
-                    // events). Interrupted-observation renewal is a later slice; fail loud.
+                    // events). Interrupted-observation renewal is not supported; fail loud.
                     if seen_censor {
                         return Some(format!(
                             "Subject '{}': RTTE endpoint CMT={cmt} (clock=reset) has a \
@@ -3305,171 +3646,6 @@ pub(crate) fn iov_single_occasion(message: impl Into<String>) -> Diagnostic {
     Diagnostic::error("E_IOV_SINGLE_OCCASION", message).with_block("fit_options")
 }
 
-/// Reject a model whose **ODE-accumulated hazard integrates a `TIME`-dependent disposition**,
-/// currently silently frozen at `TIME = 0` (#1853): the `TIME` axis of the freeze
-/// [`check_survival_tv_covariates`] refuses on the covariate axis (#741).
-///
-/// `survival::ode_cumhaz_hazard` (TTE objective and `predict_survival`) and
-/// `survival::draw_ode_tte_latent` (`simulate()` event times) take one `$PK` snapshot,
-/// `(model.pk_param_fn)(…, 0.0)`. Since #1575 every *dose-record* quantity is read at its own
-/// record, so what stays frozen is the disposition the `[odes]` RHS integrates (CL, V, …), the
-/// parameters the hazard expression reads, and `init()`.
-///
-/// A subject of such a model declines the #570 one-solve share (`model_uses_time_anywhere`) and
-/// takes its *Gaussian* predictions from the per-record event-driven
-/// walk (`$PK` at every record), so the two halves of one objective read two concentration
-/// curves. Measured on a 1-cpt IV model with `CL = TVCL·(1 + 0.05·TIME)`, `V = 10`, a 100 mg
-/// bolus and `hazard = H0·exp(BETA·C)` (`tests/survival_time_dependent_pk.rs`): at `t = 8` the
-/// Gaussian pass predicts `central = 33.790` (matching a closed form to 10 significant figures)
-/// while the hazard pass reads `44.933`; at `t = 20`, `3.065` against `13.534`. `H(20)` is 10.1 %
-/// high and the exact-event `−log L` is off by 0.046 per subject; the frozen hazard is
-/// *bit-identical* across `KT = 0` and `KT = 0.05`.
-///
-/// Until a per-record disposition reaches the hazard pass (#1920), refuse. **The granularity is per
-/// parameter and per endpoint**, so the refusal fires only where freezing *that* parameter can reach
-/// *that* accumulator, sparing a quantity read at each dose record (`MTT`, `ALAG1`, `F`,
-/// `D{n}`/`R{n}`, #1575) and a parameter the accumulator does not depend on (`CL` when
-/// `hazard = H0`, an `init()` of a state the hazard never sees).
-/// [`crate::parser::model_parser::OdeRhsProgram::chz_dependency_slice`] is where that lives;
-/// `tests/one_snapshot_dose_reads_survival.rs` is the #1575 fixture that must stay fittable.
-///
-/// **Both halves are structural, not value-based**, so a parameter whose `TIME` term cancels
-/// (`CL = TVCL + 0.0 * TIME`) is still refused; deciding that would mean constant-folding, and the
-/// remedy (delete the term) is right anyway. Both analyses are also flow-insensitive with respect
-/// to *kills* (#1931): a `TIME`-dependent definition a later unconditional assignment discards is
-/// still followed. That errs loud; a kill-aware pass could false-*accept* by mistaking a
-/// conditional write for a kill. Pinned by `the_time_mask_and_the_slice_ignore_a_killed_definition`.
-///
-/// Returns `None` for a model with no `OdeAccumulated` hazard or none of whose `TIME`-dependent
-/// individual parameters can reach one. `fit()` and every predict / simulate entry point surface it
-/// as an `Err`.
-///
-/// **Not wired into `predict_categorical`**: #741's check is there because the logit predictor
-/// itself is evaluated at a frozen snapshot, while this freeze is read only by `ode_cumhaz_hazard` and
-/// `draw_ode_tte_latent`, which that entry point never calls; a call there would refuse a
-/// categorical prediction whose own answer is unaffected.
-///
-/// **Not a complete guard on the low-level public surface**, as for #741:
-/// `stats::likelihood::individual_nll*` is `pub` and reaches the frozen snapshot directly; a
-/// model-level walk inside `individual_nll` would run millions of times. Widening the guard
-/// there is one decision for both checks (#1926).
-///
-/// **One gate, not two.** A `compiled_model_uses_time_builtin` fast exit in front of the loop would
-/// read as the load-bearing narrow-vs-wide choice but is not: swapping the narrow flag for the wide
-/// one left all seven unit tests green because `params_reading_time` already answers all-`false` for
-/// a model whose `TIME`-reading is only in the `[odes]` RHS (honoured by the integrator clock,
-/// #610).
-/// The mask is the gate; `.min()?` on the endpoint list is the cheap discriminator in front of it.
-#[cfg(feature = "survival")]
-pub(crate) fn check_survival_time_dependent_pk(model: &CompiledModel) -> Option<String> {
-    use crate::types::{EndpointLikelihood, HazardSpec};
-    // Every `OdeAccumulated` endpoint with its own accumulator slot, in CMT order: the
-    // message must name the endpoint whose hazard actually depends on the parameter, not
-    // merely the lowest-numbered one (round-1 review of PR #1924). Deterministic in both
-    // loops — CMT order outside, declaration order inside. No such endpoint is the cheap
-    // exit for every other model.
-    let mut ode_hazards: Vec<(usize, usize)> = model
-        .endpoints
-        .iter()
-        .filter_map(|(cmt, e)| match e {
-            EndpointLikelihood::Tte {
-                hazard: HazardSpec::OdeAccumulated { chz_state }, ..
-            } => Some((*cmt, *chz_state)),
-            _ => None,
-        })
-        .collect();
-    ode_hazards.sort_unstable();
-    let first_cmt = ode_hazards.first().map(|&(cmt, _)| cmt)?;
-    // **Fail closed from here.** Both analyses below need metadata the parser always attaches, and
-    // "cannot be analysed" must not read as "nothing is frozen": `CompiledModel::indiv_param_partials`
-    // and `OdeSpec`'s fields are `pub` and `IndivParamPartials::empty()` is public API, so a
-    // hand-assembled model can present a working `pk_param_fn` and `[odes]` RHS with the metadata
-    // stripped (a `.ferx` file cannot reach either arm).
-    //
-    // Metadata that is *present but stale* (a closure replaced while the parser's snapshot is kept) is
-    // the crate's standing invariant, not this check's: `sens/` evaluates the snapshots over `Dual2` as
-    // the exact derivative of those closures (the `*_g_dual_matches_fd` parity tests), and no check can
-    // compare a closure against a program.
-    let unanalysable = |what: &str, how: &str| -> Option<String> {
-        Some(format!(
-            "[event_model] on CMT={first_cmt}: this model carries an ODE-accumulated \
-             (joint PK-TTE) hazard, whose pass integrates the individual parameters \
-             frozen at their TIME=0 values, but it has no {what}, so whether that freeze \
-             applies cannot be determined (#1853). Every model parsed from a `.ferx` file \
-             carries one; a `CompiledModel` assembled or edited by hand may not. Build it \
-             through `parse_model_string` / `parse_model_file`{how}."
-        ))
-    };
-    let Some(rhs) = model.ode_spec.as_ref().and_then(|o| o.rhs_program.as_ref()) else {
-        return unanalysable(
-            "compiled `[odes]` program (`OdeSpec::rhs_program`)",
-            ", or drop the ODE-accumulated hazard",
-        );
-    };
-    let Some(program) = model.indiv_param_partials.indiv_param_program.as_ref() else {
-        return unanalysable(
-            "compiled `[individual_parameters]` program (`CompiledModel::indiv_param_partials`)",
-            " rather than replacing that field with `IndivParamPartials::empty()`",
-        );
-    };
-    let reads_time = program.params_reading_time();
-    // No `TIME`-dependent parameter ⇒ nothing is frozen, and no slice has to be built.
-    if !reads_time.iter().any(|&t| t) {
-        return None;
-    }
-    for (cmt, chz_state) in ode_hazards {
-        // What this accumulator's value depends on. Built per endpoint, because two
-        // hazards on one model can read different states.
-        let slice = rhs.chz_dependency_slice(chz_state);
-        for (i, name) in model.indiv_param_names.iter().enumerate() {
-            if !reads_time.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            // `indiv_param_names` can be longer than the `[odes]` block's own parameter
-            // list (a `pk(... = TIME)` desugaring's synthetic, a `[scaling]` Form C
-            // readout synthetic — both appended after `build_ode_spec` has run). The
-            // compiled block cannot read such a name, so it is not frozen by this
-            // snapshot; skipping it is the answer, not a bail-out.
-            if !rhs.has_indiv_param(i) {
-                continue;
-            }
-            let in_rhs = rhs.indiv_param_reaches_chz(i, &slice);
-            let in_init = rhs.init_reads_indiv_param_reaching_chz(i, &slice);
-            let site = match (in_rhs, in_init) {
-                (true, true) => "the [odes] RHS and an init(...) seed read",
-                (true, false) => "the [odes] RHS reads",
-                (false, true) => "an [odes] init(...) seed reads",
-                // The parameter cannot affect this accumulator — a dose-record quantity
-                // (#1575), or a part of the system the hazard does not depend on.
-                (false, false) => continue,
-            };
-            return Some(format!(
-                "[event_model] on CMT={cmt}: the ODE-accumulated (joint PK-TTE) hazard is \
-                 integrated with the individual parameters frozen at their TIME=0 values, but \
-                 `{name}` reads the `TIME` built-in and {site} it. A TIME-dependent \
-                 disposition on a drug-driven hazard is not yet supported (#1853): the Gaussian \
-                 predictions evaluate `[individual_parameters]` at every record while the hazard \
-                 pass keeps the TIME=0 value. Hold `{name}` constant in TIME for now."
-            ));
-        }
-    }
-    None
-}
-
-/// [`check_survival_time_dependent_pk`] as the diagnostic every entry point and `ferx check`
-/// report: `E_ENDPOINT_TIME_DEPENDENT_PK`, block `event_model` (#1774). One code for every
-/// text, the two fail-closed arms included: each says the hazard pass would read a
-/// TIME-dependent disposition at its TIME=0 snapshot, or cannot rule that out. A function of
-/// the model alone, so `ferx check` reports it without `--data`.
-#[cfg(feature = "survival")]
-pub(crate) fn check_survival_time_dependent_pk_diags(model: &CompiledModel) -> Vec<Diagnostic> {
-    check_survival_time_dependent_pk(model)
-        .map(|m| {
-            vec![Diagnostic::error("E_ENDPOINT_TIME_DEPENDENT_PK", m).with_block("event_model")]
-        })
-        .unwrap_or_default()
-}
-
 /// Reject an analytic Form C readout (`[scaling] y = <expr>`, #650) that reads the oral **depot**
 /// amount on a subject whose dose history superposition cannot reconstruct: an EVID=3/4 reset, or a
 /// dose the superposition state helper cannot place (#375).
@@ -3538,7 +3714,9 @@ pub(crate) fn check_analytic_readout_support(
 /// Whether `model` is a transit / inverse-Gaussian **closed form carrying no ODE twin**: the one
 /// family whose flip-flop regime has nothing to reroute to, so the only one that can silently return
 /// an identically-zero **dose-driven contribution** (a baseline, readout or log transform layered on
-/// afterwards survives the clamp; see [`SimulatedFlipFlopTally`]).
+/// afterwards survives the clamp; see [`SimulatedFlipFlopTally`]). Since #3258 only IG has such a
+/// regime: the gates below find no transit subject in it, because
+/// [`crate::pk::absorption_flip_flop_at`] is `false` for transit.
 ///
 /// A twin-*carrying* model is rerouted per evaluation by [`crate::pk::effective_model_for_eval`] (only
 /// *warned* about, #776); a non-absorption model has no flip-flop regime. One predicate for the three
@@ -3555,33 +3733,32 @@ pub(crate) fn twinless_absorption_closed_form(model: &CompiledModel) -> bool {
 /// The tilting abscissa and the ODE rewrite's forcing function for `model`'s absorption
 /// family — the two strings every flip-flop message interpolates, in one place so a
 /// re-worded domain cannot reach one message and not another.
-fn absorption_flip_flop_wording(model: &CompiledModel) -> (&'static str, &'static str) {
-    match model.pk_model {
-        PkModel::OneCptIg | PkModel::TwoCptIg => ("1/(2·MAT·CV²)", "igd()"),
-        _ => ("transit rate KTR = (n+1)/mtt", "transit()"),
-    }
+fn absorption_flip_flop_wording() -> (&'static str, &'static str) {
+    ("1/(2·MAT·CV²)", "igd()")
 }
 
 /// The clause naming the 2-cpt confluent-eigenvalue edge (`α = β`), empty for a
 /// 1-cpt model, which has a single disposition exponential and so no such edge.
 fn absorption_confluent_clause(model: &CompiledModel) -> &'static str {
-    if matches!(model.pk_model, PkModel::TwoCptTransit | PkModel::TwoCptIg) {
+    if matches!(model.pk_model, PkModel::TwoCptIg) {
         ", or with coincident disposition eigenvalues"
     } else {
         ""
     }
 }
 
-/// Reject a transit closed form with **no ODE twin** whose η = 0 typical parameters fall **outside
-/// the closed form's convergence domain**: the flip-flop regime (`ke ≥ KTR` 1-cpt / `α ≥ KTR` 2-cpt)
-/// or the 2-cpt confluent-eigenvalue edge (`α = β`), where it returns an identically-zero profile
+/// Reject an inverse-Gaussian closed form with **no ODE twin** whose η = 0 typical parameters fall
+/// **outside the closed form's convergence domain**: the flip-flop regime (disposition rate
+/// `≥ 1/(2·MAT·CV²)`) or the 2-cpt confluent-eigenvalue edge (`α = β`), where it returns an
+/// identically-zero profile
 /// that degenerates the objective (a proportional error model collapses `(σ·pred)²` to 0). A
 /// twin-*carrying* model is auto-rerouted by [`crate::pk::effective_model_for_eval`]; a twin-less form
 /// (one carrying a `lagtime`, bioavailability `f`, or a user `[odes]` / `[scaling]` /
 /// `[initial_conditions]` block) has nothing to reroute to. The boundary is parameter-dependent, so it
 /// is evaluated at the typical (η = 0) parameters via [`crate::pk::absorption_flip_flop_at`] rather
 /// than by [`check_absorption_closed_form_support`]'s structural checks, matching the informational
-/// `W_TRANSIT_FLIP_FLOP` for the twin-carrying case. Returns the first offending subject's message,
+/// `W_IG_FLIP_FLOP` for the twin-carrying case. Transit has no such regime (#3258). Returns the
+/// first offending subject's message,
 /// or `None`. `fit()` / `ferx check` and every predict / simulate entry point surface it (#898).
 pub(crate) fn check_absorption_flip_flop_no_twin(
     model: &CompiledModel, population: &Population, theta: &[f64],
@@ -3590,14 +3767,8 @@ pub(crate) fn check_absorption_flip_flop_no_twin(
     if !twinless_absorption_closed_form(model) {
         return None;
     }
-    // Model-family-specific domain / ODE-forcing wording (the tilting abscissa and the
-    // `[odes]` forcing differ between transit and IG).
-    let (domain, ode_fn, params) = match model.pk_model {
-        PkModel::OneCptTransit | PkModel::TwoCptTransit => {
-            ("transit rate KTR = (n+1)/mtt", "transit()", "MTT / CL")
-        }
-        _ => ("1/(2·MAT·CV²)", "igd()", "MAT / CV² / CL"),
-    };
+    let (domain, ode_fn) = absorption_flip_flop_wording();
+    let params = "MAT / CV² / CL";
     // The twin-less cause, and (for a #1008 decline) the twin parser's own reason — the
     // desugar's by-name declines and a rejected twin build both land on `is_none()` here.
     let cause = if crate::types::absorption_twin_decline_reason(model).is_some() {
@@ -3640,7 +3811,7 @@ pub(crate) fn check_absorption_flip_flop_no_twin(
 pub(crate) fn uncertainty_draws_skipped_warning(
     model: &CompiledModel, skipped: &[usize], n: usize,
 ) -> String {
-    let (domain, ode_fn) = absorption_flip_flop_wording(model);
+    let (domain, ode_fn) = absorption_flip_flop_wording();
     let confluent = absorption_confluent_clause(model);
     let list = skipped.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(", ");
     format!(
@@ -3820,7 +3991,7 @@ impl SimulatedFlipFlopTally {
         if self.crossed == 0 {
             return None;
         }
-        let (domain, ode_fn) = absorption_flip_flop_wording(model);
+        let (domain, ode_fn) = absorption_flip_flop_wording();
         let confluent = absorption_confluent_clause(model);
         Some(format!(
             "W_SIMULATED_FLIP_FLOP: {k} of {n} {who} dosed before one of \
@@ -3846,11 +4017,9 @@ impl SimulatedFlipFlopTally {
 
 /// The refusal `simulate_with_uncertainty_diag` returns when **every** one of its `n > 0`
 /// draws was skipped (#1485): an empty `Ok` would read as a run that produced nothing to
-/// report. Carries the family's flip-flop code and the first draw's own reason.
-pub(crate) fn all_uncertainty_draws_skipped_diags(
-    model: &CompiledModel, n: usize, first_reason: &str,
-) -> Vec<Diagnostic> {
-    let code = absorption_family_code(model, "E_IG_FLIP_FLOP", "E_TRANSIT_FLIP_FLOP");
+/// report. Carries the IG flip-flop code (transit has none, #3258) and the first draw's own reason.
+pub(crate) fn all_uncertainty_draws_skipped_diags(n: usize, first_reason: &str) -> Vec<Diagnostic> {
+    let code = "E_IG_FLIP_FLOP";
     vec![Diagnostic::error(
         code,
         format!(
@@ -3904,8 +4073,8 @@ pub(crate) fn check_profiled_levels(
 ) -> Vec<Diagnostic> {
     let blocks: Vec<&str> = model
         .indiv_param_partials
-        .theta_blocks
-        .decls
+        .theta_blocks()
+        .decls()
         .iter()
         .filter(|d| d.profiled)
         .map(|d| d.name.as_str())
@@ -4031,6 +4200,61 @@ pub(crate) fn check_profiled_levels(
     out
 }
 
+/// `W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE` (#2647): a fit under `bloq_method = m3` and a
+/// residual variance that depends on the prediction reports a number from the FOCEI `H̃`.
+/// `H̃` weights a censored row by its observed curvature, which turns negative once the
+/// prediction is above the LLOQ, so the FOCEI marginal is too wide. Two cases:
+/// - the estimates come from it (`focei`, or `gn`/`gn_hybrid` with interaction): ω² is
+///   biased up and the OFV down. `focei` with `n_agq > 1` counts: its grid is anchored on the
+///   same `H̃` (`HessianAnchor::GaussNewton`), and its error there is unmeasured;
+/// - SAEM's estimates do not use it, but under `saem_ofv = focei` with interaction its
+///   reported OFV is that marginal (`api::fit`'s `saem_ofv` readout), so only the OFV is low.
+///
+/// Under additive error the censored curvature stays positive. Laplace and AGQ anchor on
+/// the exact Hessian.
+fn check_focei_m3_prediction_dependent_variance(
+    model: &CompiledModel, options: &FitOptions,
+) -> Option<Diagnostic> {
+    if model.bloq_in_force() != crate::types::BloqMethod::M3 || !model.has_f_dependent_variance() {
+        return None;
+    }
+    let stage = options.covariance_stage()?;
+    // The flag that stage runs with, as the stage loop resolves it (#1710).
+    let interaction = crate::types::interaction_for(stage, options.interaction);
+    let message = match stage {
+        EstimationMethod::FoceI => FOCEI_M3_ESTIMATES,
+        EstimationMethod::FoceGn | EstimationMethod::FoceGnHybrid if interaction => {
+            FOCEI_M3_ESTIMATES
+        }
+        // `saem_ofv` is read only when SAEM is the chain's last stage (no evaluator after it).
+        EstimationMethod::Saem
+            if options.method_chain().last() == Some(&EstimationMethod::Saem)
+                && options.saem_ofv == crate::types::SaemOfv::Focei
+                && interaction =>
+        {
+            FOCEI_M3_SAEM_OFV
+        }
+        _ => return None,
+    };
+    Some(
+        Diagnostic::warning("W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE", message)
+            .with_block("fit_options"),
+    )
+}
+
+const FOCEI_M3_ESTIMATES: &str = "bloq_method = m3 under the FOCEI objective with a residual \
+     variance that depends on the prediction (proportional or combined error) biases omega \
+     upward and the OFV downward: a censored row whose prediction is above the LLOQ \
+     subtracts curvature from the inner Hessian (#2647). For M3 with this error model use \
+     adaptive quadrature (method = laplace with n_agq > 1); plain method = laplace fixes \
+     the OFV but can underestimate omega on sparse designs.";
+
+const FOCEI_M3_SAEM_OFV: &str = "saem_ofv = focei under bloq_method = m3 with a residual \
+     variance that depends on the prediction (proportional or combined error) reports an OFV \
+     biased downward; the SAEM estimates are not affected: a censored row whose prediction \
+     is above the LLOQ subtracts curvature from the inner Hessian (#2647). Use \
+     saem_ofv = agq or saem_ofv = imp for an OFV to compare.";
+
 /// Model + estimation-option *compatibility* checks that don't depend on data:
 /// estimation method vs an SDE (`[diffusion]`) model, IMP chain placement, and
 /// optimizer vs IOV. These mirror the guards at the top of `fit_inner`, so a
@@ -4092,13 +4316,24 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                 ),
             };
             let name = method.label().to_ascii_lowercase();
+            // A model whose ηs were all `0 FIX` placeholders lost them at parse (#3381): say so.
+            let placeholders = crate::types::dropped_zero_eta_note(model)
+                .and_then(|note| note.split_once("omega ")?.1.split_once(" ~ 0 FIX"))
+                .map(|(names, _)| {
+                    format!(
+                        " Its random effects were all `omega ... ~ 0 FIX` placeholders ({names}), \
+                         removed from the model (W_ZERO_FIX_ETA_DROPPED): declare an estimated \
+                         omega to use method = {name}."
+                    )
+                })
+                .unwrap_or_default();
             diags.push(
                 Diagnostic::error(
                     code,
                     format!(
                         "method = {name} requires at least one random effect \
                          (n_eta = 0). {why} Use method = foce, focei, or laplace \
-                         for a fixed-effects-only (naive-pooled) model."
+                         for a fixed-effects-only (naive-pooled) model.{placeholders}"
                     ),
                 )
                 .with_block("fit_options"),
@@ -4127,7 +4362,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
         && chain
             .iter()
             .rposition(|&m| m == EstimationMethod::FoceGn)
-            .is_some_and(|idx| crate::api::is_last_estimating_stage(&chain, idx, &eval_only))
+            .is_some_and(|idx| crate::types::is_last_estimating_stage(&chain, idx, &eval_only))
     {
         diags.push(
             Diagnostic::warning(
@@ -4141,6 +4376,10 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
             )
             .with_block("fit_options"),
         );
+    }
+
+    if let Some(d) = check_focei_m3_prediction_dependent_variance(model, options) {
+        diags.push(d);
     }
 
     // VI's scope limits are about the *objective*, not the gradient: its data term
@@ -4250,6 +4489,45 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                 )
                 .with_block("fit_options"),
             );
+        }
+        // The filter reads one parameter set per subject (#1285): an occasion's κ would reach
+        // no prediction it scores.
+        if model.n_kappa > 0 {
+            diags.push(
+                Diagnostic::error(
+                    "E_SDE_INCOMPATIBLE",
+                    "inter-occasion variability (`kappa` parameters) is not supported with a \
+                     [diffusion] block: the extended Kalman filter reads one parameter set per \
+                     subject, so a kappa would move no prediction it scores. Remove the kappa \
+                     terms or the [diffusion] block.",
+                )
+                .with_block("parameters"),
+            );
+        }
+        // The filter assimilates Gaussian records only (#1285): an M3 row is a censoring
+        // event the state is not conditioned on, and a FREM pseudo-observation is scored
+        // against its own `θ + η` prediction, not the filter's state. Either would make the
+        // product of the rows something other than the state-space likelihood.
+        if matches!(model.bloq_in_force(), crate::types::BloqMethod::M3) {
+            diags.push(
+                Diagnostic::error(
+                    "E_SDE_INCOMPATIBLE",
+                    "bloq_method = m3 is not supported with a [diffusion] block: the extended \
+                     Kalman filter does not condition its state on a censored record, so the \
+                     objective would not be the state-space likelihood. Use bloq_method = drop \
+                     (or remove the [diffusion] block).",
+                )
+                .with_block("fit_options"),
+            );
+        }
+        if model.frem_config.is_some() {
+            diags.push(Diagnostic::error(
+                "E_SDE_INCOMPATIBLE",
+                "a FREM covariate model is not supported with a [diffusion] block: the \
+                 extended Kalman filter's predictions replace the model's, and the FREM \
+                 covariate rows are not states of the filter. Remove the FREM covariates or \
+                 the [diffusion] block.",
+            ));
         }
         // `gradient_method = ad` is rejected unconditionally below (E_AD_RETIRED),
         // so it needs no SDE-specific case here.
@@ -4443,7 +4721,9 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
     // run, with the code and text `run_sir` refuses it with: the in-fit SIR would
     // otherwise only report it as a `SIR failed:` warning after the whole fit.
     if options.sir || options.covariance_fallback == crate::types::CovarianceFallback::Sir {
-        if let Err(e) = crate::estimation::fit_inputs::sir_df_in_domain("sir_df", options.sir_df) {
+        if let Err(e) =
+            crate::estimation::population_check::sir_df_in_domain("sir_df", options.sir_df)
+        {
             diags.push(Diagnostic::error("E_SIR_OPTIONS", e.to_string()));
         }
     }
@@ -4455,7 +4735,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
     // or a pure-TTE endpoint), reject up front rather than fail deep in the objective.
     if chain.iter().any(|&m| matches!(m, EstimationMethod::FoceI))
         && options.n_agq > 1
-        && !crate::estimation::agq::analytic_score_supported(model)
+        && !crate::estimation::gauss_hermite::analytic_score_supported(model)
     {
         diags.push(
             Diagnostic::error(
@@ -4483,7 +4763,8 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
     // The per-dimension node cap below, for a chain no quadrature reads `n_agq` in: the
     // value goes unused but is recorded in `scoring_settings`, and a `.fitrx` holding one
     // past the cap does not load (#1770).
-    if !(laplace_stage || focei_quadrature) && options.n_agq > crate::estimation::agq::MAX_AGQ_NODES
+    if !(laplace_stage || focei_quadrature)
+        && options.n_agq > crate::estimation::gauss_hermite::MAX_AGQ_NODES
     {
         diags.push(
             Diagnostic::error(
@@ -4492,8 +4773,8 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                     "n_agq = {} exceeds the {}-node per-dimension limit. No stage of this fit \
                      reads it; remove n_agq or set it within 1..={}.",
                     options.n_agq,
-                    crate::estimation::agq::MAX_AGQ_NODES,
-                    crate::estimation::agq::MAX_AGQ_NODES,
+                    crate::estimation::gauss_hermite::MAX_AGQ_NODES,
+                    crate::estimation::gauss_hermite::MAX_AGQ_NODES,
                 ),
             )
             .with_block("fit_options"),
@@ -4519,7 +4800,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
         // bypasses that path — so re-check here, alongside the grid cap, or an
         // out-of-range `n_agq` (e.g. 100 with a single η, which slips under the grid
         // cap) would reach `gauss_hermite` past the point Golub–Welsch stays accurate.
-        if n_nodes > crate::estimation::agq::MAX_AGQ_NODES {
+        if n_nodes > crate::estimation::gauss_hermite::MAX_AGQ_NODES {
             diags.push(
                 Diagnostic::error(
                     "E_AGQ_NODES_TOO_LARGE",
@@ -4528,7 +4809,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                          limit: beyond ~20 nodes the Golub–Welsch rule loses its extreme nodes to \
                          round-off and the marginal gains nothing. Lower n_agq (n_agq = 1 is the \
                          Laplace approximation, i.e. FOCEI-equivalent cost).",
-                        crate::estimation::agq::MAX_AGQ_NODES,
+                        crate::estimation::gauss_hermite::MAX_AGQ_NODES,
                     ),
                 )
                 .with_block("fit_options"),
@@ -4644,7 +4925,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
         let has_mixture = model.default_params.mixture.is_some();
         let in_scope = crate::sens::provider::analytic_outer_gradient_in_scope(model);
         let resolve = |analytic: bool| {
-            crate::estimation::outer_optimizer::resolve_outer_optimizer(
+            crate::estimation::outer_policy::resolve_outer_optimizer(
                 Optimizer::Auto,
                 model,
                 has_mixture,
@@ -5345,12 +5626,14 @@ fn residual_correlation_partly_confounded(
         .collect()
 }
 
-/// One kappa-carrying grouping, and in how many subjects a `cs` line's blocks are exactly
-/// its groups.
+/// One grouping that carries a shared random effect, and in how many subjects a `cs`
+/// line's blocks are exactly its groups.
 struct PartitionMatch {
-    /// "the level `ARM`", or "the occasion grouping" on a one-level model.
+    /// "the level `ARM`", or "the occasion grouping" on a one-level model; "the subject"
+    /// for the subject-level twin (#2928).
     grouping: String,
-    kappas: Vec<String>,
+    /// The kappas at the grouping, or the additive etas of the subject.
+    effects: Vec<String>,
     /// Subjects whose blocks partition the rows as the groups do, with a class of two or
     /// more rows.
     matched: usize,
@@ -5367,9 +5650,435 @@ impl PartitionMatch {
 
     /// "kappa K is drawn" / "kappas K, K2 are drawn".
     fn kappas_drawn(&self) -> String {
-        let (word, verb) = if self.kappas.len() > 1 { ("kappas", "are") } else { ("kappa", "is") };
-        format!("{word} {} {verb} drawn", self.kappas.join(", "))
+        let (word, verb) = if self.effects.len() > 1 { ("kappas", "are") } else { ("kappa", "is") };
+        format!("{word} {} {verb} drawn", self.effects.join(", "))
     }
+
+    /// "random effect ETA_E0 shifts" / "random effects ETA_A, ETA_B shift".
+    fn etas_shift(&self) -> String {
+        let (word, verb) =
+            if self.effects.len() > 1 { ("effects", "shift") } else { ("effect", "shifts") };
+        format!("random {word} {} {verb}", self.effects.join(", "))
+    }
+
+    /// "drop the random effect" / "drop all of ETA_A, ETA_B (dropping one leaves the others
+    /// confounded)".
+    fn drop_advice(&self) -> String {
+        if self.effects.len() > 1 {
+            format!(
+                "drop all of {} (dropping one leaves the others confounded)",
+                self.effects.join(", ")
+            )
+        } else {
+            "drop the random effect".to_string()
+        }
+    }
+}
+
+/// `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA` (#2928): gate B one level up. A `cs` line whose
+/// blocks are whole subjects in every subject (`by ID`, or any column with one value per
+/// subject), next to a subject-level random effect that shifts every observation by the
+/// same amount `c·η` while the residual variance is one number on every observation
+/// ([`etas_shifting_every_row_alike`]). The random effect adds `c²ω²` to every pair of a
+/// subject's rows and `cs` adds `ρσ²`, so only their sum is identified: measured on
+/// `dw_sequential_algebraic/rich.csv`, the objective is −132.318001 with and without the
+/// line while σ and ω² both move. A random effect whose shift varies from row to row
+/// (log-normal, state-borne, scaled by a covariate whose size differs between subjects) is
+/// not flagged: its covariance is not
+/// compound symmetry.
+///
+/// Refused only in the plain case ([`plainly_additive`]); elsewhere the same finding is
+/// `W_RESIDUAL_CORRELATION_CONFOUNDED_ETA` ([`residual_correlation_likely_confounded_eta`]),
+/// since the probe is numeric and a fatal gate must not block an identified model.
+fn residual_correlation_confounded_eta(
+    model: &CompiledModel, population: &Population, iov_rule: &IovOccasionRule,
+    params: &ModelParameters,
+) -> Vec<Diagnostic> {
+    let (Some(line), Some(hit)) = (
+        residual_correlation_line(model),
+        subject_partition_match(model, population, iov_rule, params),
+    ) else {
+        return Vec::new();
+    };
+    if !hit.everywhere() || !plainly_additive(model, params) {
+        return Vec::new();
+    }
+    vec![Diagnostic::error(
+        "E_RESIDUAL_CORRELATION_CONFOUNDED_ETA",
+        format!(
+            "{} Use `ar1` or `car1`, whose correlation decays with the lag (when subjects have \
+             rows at more than one lag), group the line by a column that splits subjects, or \
+             {}.",
+            confounded_eta_finding(&line, &hit),
+            hit.drop_advice()
+        ),
+    )
+    .with_block("error_model")]
+}
+
+/// `W_RESIDUAL_CORRELATION_CONFOUNDED_ETA` (#2928): the finding of
+/// [`residual_correlation_confounded_eta`] on a model outside [`plainly_additive`] (a
+/// magnitude or `weight =`, a combined or log-transformed error, a held θ, a held-at-zero
+/// `iiv_on_ruv`, a kappa, a kink, a prior). The probe says the two covariances agree there too,
+/// but it samples the model rather than proving it, so the fit goes ahead with a warning.
+fn residual_correlation_likely_confounded_eta(
+    model: &CompiledModel, population: &Population, iov_rule: &IovOccasionRule,
+    params: &ModelParameters,
+) -> Vec<Diagnostic> {
+    let (Some(line), Some(hit)) = (
+        residual_correlation_line(model),
+        subject_partition_match(model, population, iov_rule, params),
+    ) else {
+        return Vec::new();
+    };
+    if !hit.everywhere() || plainly_additive(model, params) {
+        return Vec::new();
+    }
+    vec![Diagnostic::warning(
+        "W_RESIDUAL_CORRELATION_CONFOUNDED_ETA",
+        &format!(
+            "{} The model is not refused, because it is not the plain case where the check \
+             is certain (`additive(σ)` with no magnitude, `weight =`, log transform, \
+             `iiv_on_ruv`, kappa, kink or prior, every θ estimated, and no held ω in a \
+             correlated Ω); expect wide standard errors on ρ \
+             and that variance. Use `ar1` or `car1` (when subjects \
+             have rows at more than one lag), group the line by a column that splits \
+             subjects, or {}.",
+            confounded_eta_finding(&line, &hit),
+            hit.drop_advice()
+        ),
+    )]
+}
+
+/// The finding both whole-subject #2928 diagnostics open with.
+fn confounded_eta_finding(line: &str, hit: &PartitionMatch) -> String {
+    format!(
+        "`{line}` correlates every row of a subject with every other (in every subject the \
+         blocks are the whole subject), and {etas_shift} the prediction of all of a subject's \
+         rows by the same amount. Under an additive error both give each pair of a subject's \
+         rows the same covariance, so ρ and the variance of {etas} are not identified \
+         together: the objective cannot tell them apart.",
+        etas_shift = hit.etas_shift(),
+        etas = hit.effects.join(", "),
+    )
+}
+
+/// Whether Ω has no nonzero off-diagonal entry.
+fn omega_is_diagonal(omega: &nalgebra::DMatrix<f64>) -> bool {
+    (0..omega.nrows()).all(|i| (0..omega.ncols()).all(|j| i == j || omega[(i, j)] == 0.0))
+}
+
+/// The case `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA` refuses outright (#2928): `additive(σ)`
+/// with no magnitude or `weight =`, no log transform, no `iiv_on_ruv`, no kappa (the probe
+/// holds kappas at 0, and one that interacts with the eta can identify its variance), no
+/// kink in the prediction (`prediction_has_kink`: a floor the probe's η range does not reach
+/// can make the eta's shift differ between rows), no prior (a penalized objective picks a
+/// point on the ridge; `[priors] from_fit` is expanded into them at parse), no held ω
+/// inside an Ω with off-diagonals (the Cholesky coordinates then tie a covariance to the
+/// free variance, which can identify it), and every θ free (σ is free whenever the finding is made:
+/// [`residual_scale_is_estimated`]). The residual
+/// variance is then `σ²` on every row by construction, so the refusal rests only on the eta
+/// probe; every other model the probe flags warns instead.
+fn plainly_additive(model: &CompiledModel, params: &ModelParameters) -> bool {
+    matches!(model.error_spec, crate::types::ErrorSpec::Single(crate::types::ErrorModel::Additive))
+        && model.ruv_magnitude.as_ref().is_none_or(|m| !m.is_active())
+        && !model.log_transform
+        && model.residual_error_eta.is_none()
+        && model.n_kappa == 0
+        && !model.prediction_has_kink
+        && model.priors.is_empty()
+        && !params.theta_fixed.iter().any(|&f| f)
+        && (!params.omega_fixed.iter().any(|&f| f) || omega_is_diagonal(&params.omega.matrix))
+}
+
+/// `W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA` (#2928): the warning half of
+/// [`residual_correlation_confounded_eta`], as `W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_KAPPA`
+/// is of gate B. The blocks are whole subjects in some subjects but not all (`by OCC` where
+/// some subjects have one occasion): those carry the covariance twice, the rest separate ρ
+/// from the eta variance, so the model fits.
+fn residual_correlation_partly_confounded_eta(
+    model: &CompiledModel, population: &Population, iov_rule: &IovOccasionRule,
+    params: &ModelParameters,
+) -> Vec<Diagnostic> {
+    let (Some(line), Some(m)) = (
+        residual_correlation_line(model),
+        subject_partition_match(model, population, iov_rule, params),
+    ) else {
+        return Vec::new();
+    };
+    if m.everywhere() {
+        return Vec::new();
+    }
+    vec![Diagnostic::warning(
+        "W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA",
+        &format!(
+            "`{line}`: in {matched} of {observed} subjects the block is the whole subject, and \
+             {etas_shift} the prediction of all of a subject's rows by the same amount. In \
+             those subjects `cs` and the random effect are the same covariance under an \
+             additive error, so ρ and the variance of {etas} are separated only by the other \
+             {rest}; expect wide standard errors on both. If the blocks should split every \
+             subject, check the `by` column.",
+            matched = m.matched,
+            observed = m.observed,
+            etas_shift = m.etas_shift(),
+            etas = m.effects.join(", "),
+            rest = m.observed - m.matched,
+        ),
+    )]
+}
+
+/// The subject-level partition count both halves of the #2928 gate read: in how many
+/// subjects a `cs` line's blocks are the whole subject, and which etas shift every
+/// observation alike ([`etas_shifting_every_row_alike`]). `None` unless the line is `cs`
+/// with ρ and σ both estimated, the model has no non-Gaussian endpoint (a time-to-event,
+/// binary, count or Markov endpoint reads the etas without ρ or σ, so it can identify their
+/// variance on its own; such a model is refused by `E_RESIDUAL_CORRELATION_SCOPE` anyway),
+/// and no `iiv_on_ruv` eta can move (it scales `cs`'s `ρσ²` by `exp(2η_ruv)` subject by
+/// subject and leaves `ω²` alone; one held at a zero variance is `exp(0) = 1`). Only the
+/// etas whose variance `params` estimates count: with any one of ρ, σ and ω held, the
+/// diagonal `σ² + ω²` and the off-diagonal `ρσ² + ω²` identify the other two.
+fn subject_partition_match(
+    model: &CompiledModel, population: &Population, iov_rule: &IovOccasionRule,
+    params: &ModelParameters,
+) -> Option<PartitionMatch> {
+    let serial = model.residual_serial.as_ref()?;
+    let fixed = |flags: &[bool], i: usize| flags.get(i).copied().unwrap_or(false);
+    let inert_ruv_eta = |k: usize| {
+        fixed(&params.omega_fixed, k)
+            && params.omega.matrix.get((k, k)).is_some_and(|v| *v <= OMEGA_REGULARIZATION_FLOOR)
+    };
+    if serial.kind != crate::types::ResidualSerialKind::Cs
+        || model.has_non_gaussian()
+        || !model.residual_error_eta.is_none_or(inert_ruv_eta)
+        || fixed(&params.theta_fixed, serial.rho_theta)
+    {
+        return None;
+    }
+    let mut hit = partition_match(model, population, "the subject".to_string(), Vec::new(), &|s| {
+        vec![0; s.obs_times.len()]
+    });
+    // No whole-subject block: none of the three diagnostics fires.
+    if hit.matched == 0 {
+        return None;
+    }
+    // The σ test and the probe run the predictor, which assumes data the other checks have
+    // passed (a dose into a compartment the model lacks can panic it); their error is
+    // reported instead.
+    if model_data_errors(model, population, iov_rule, params).iter().any(Diagnostic::is_error)
+        || !residual_scale_is_estimated(model, population, params)
+    {
+        return None;
+    }
+    let free = (0..model.n_eta)
+        .filter(|&k| !fixed(&params.omega_fixed, k) && model.residual_error_eta != Some(k))
+        .collect();
+    hit.effects = etas_shifting_every_row_alike(model, population, params, free)
+        .into_iter()
+        .map(|k| model.eta_names[k].clone())
+        .collect();
+    (!hit.effects.is_empty()).then_some(hit)
+}
+
+/// Whether some σ the fit estimates moves the residual variance (#2928): with every σ that
+/// enters it held, `σ²` is known and the diagonal `σ² + ω²` and the off-diagonal `ρσ² + ω²`
+/// identify ρ and ω. Read off the variance of the first observed subject at the initial θ and
+/// η = 0, each free σ moved in turn, so a held σ that does not enter (`combined(PROP, ADD)`
+/// with `PROP` held at 0 still estimates `ADD`) and a σ in any slot are told apart alike.
+fn residual_scale_is_estimated(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+) -> bool {
+    let Some(s) = population.subjects.iter().find(|s| !s.obs_times.is_empty()) else {
+        return false;
+    };
+    let f =
+        crate::pk::compute_predictions_with_tv(model, s, &params.theta, &vec![0.0; model.n_eta]);
+    let (keys, mult) = (model.error_spec.obs_keys(s), model.ruv_obs_mult(s, &params.theta));
+    let variance = |sigma: &[f64]| {
+        crate::stats::residual_error::compute_r_diag_maybe_scaled(
+            &model.error_spec,
+            &f,
+            &keys,
+            sigma,
+            mult.as_deref(),
+        )
+    };
+    let held = variance(&params.sigma.values);
+    (0..params.sigma.values.len()).any(|k| {
+        if params.sigma_fixed.get(k).copied().unwrap_or(false) {
+            return false;
+        }
+        let mut sigma = params.sigma.values.clone();
+        sigma[k] += 0.1 * (1.0 + sigma[k].abs());
+        variance(&sigma) != held
+    })
+}
+
+/// How closely two slopes, or two residual variances, must agree to count as one (#2928),
+/// relative to their size alone. An algebraic or ODE prediction moved by an additive eta
+/// changes by the same amount to rounding, far below this unless the prediction is some
+/// 10⁶ times the slope; a loading that varies at all varies by more. There is no allowance
+/// scaled by the prediction: one hid a 0.2% loading under a large intercept and refused an
+/// identified model (review rounds 13 and 14); the cost is that an additive eta on an
+/// intercept beyond that ratio is not flagged.
+const SAME_SHIFT_RTOL: f64 = 1e-7;
+
+/// How many (baseline, step) pairs [`etas_shifting_every_row_alike`] probes at each θ point.
+const AFFINE_PROBES: usize = 12;
+
+/// The etas among `candidates` whose covariance is the compound symmetry a `cs` line over
+/// whole subjects adds (#2928): the prediction is `g + c_i·η` with `c_i` nonzero, one number
+/// on every observation of subject `i`, and `|c_i|` one number over every subject (on the log scale under a log-transformed error, as
+/// the predictions are), while the residual variance, magnitude and `weight =` included, is
+/// one number on every observation and for every η. Empty when the variance differs
+/// anywhere.
+///
+/// This is checked on the model's own predictions, not read off its syntax, so every way of
+/// writing a model (functions, `if`, states, covariates, per-`CMT` readouts) is covered
+/// alike. At the initial θ and at two more points with every free θ moved within its bounds
+/// ([`theta_points`]), with every free σ moved too ([`sigma_at_point`]), the etas are set to [`AFFINE_PROBES`] baselines between −1.5 and 1.5
+/// standard deviations (at least 0.1), a different one for each eta so that no two
+/// cancel, and from each one every eta is stepped by between 0.5 and 1.5 of them. The slope
+/// `Δf / Δη` must be the same on every observation, from every baseline and for every step,
+/// and the variance the same at every baseline, which moves every eta at once. The
+/// baselines and steps are irrational fractions that differ between θ points, so an
+/// expression nonlinear in η (`exp(η)`, `|η|`, a polynomial) would have to match an affine
+/// one at a dozen unrelated pairs per point to pass. For a polynomial that is exact: at each
+/// point the twelve secant slopes of `η², …, η¹²` and a constant are linearly independent
+/// (measured for each of the first 16 etas: full rank to 1e-10), so one of degree 12 or
+/// less whose slopes all agree is
+/// affine. An η-dependent variance
+/// (a proportional error on a flat mean) differs between baselines. A coefficient or a
+/// variance that is not one number for all θ almost surely differs at a moved θ, even where
+/// it agrees at the initial values (a slope θ starting at 0, say).
+fn etas_shifting_every_row_alike(
+    model: &CompiledModel, population: &Population, params: &ModelParameters, mut alive: Vec<usize>,
+) -> Vec<usize> {
+    use crate::pk::compute_predictions_with_tv as predict;
+    const GOLDEN: f64 = 0.618_033_988_749_895;
+    const ROOT2: f64 = 0.414_213_562_373_095;
+    const ROOT3: f64 = 0.732_050_807_568_877;
+    const ROOT5: f64 = 0.236_067_977_499_790;
+    let n_eta = model.n_eta;
+    let sd: Vec<f64> = (0..n_eta)
+        .map(|k| params.omega.matrix.get((k, k)).map_or(1.0, |v| v.max(0.0).sqrt()).max(0.1))
+        .collect();
+    // `v` agrees with the first value `slot` saw.
+    let admit = |slot: &mut Option<f64>, v: f64| {
+        let first = *slot.get_or_insert(v);
+        (v - first).abs() <= SAME_SHIFT_RTOL * first.abs()
+    };
+    let mut moves = vec![false; n_eta];
+    for (point, theta) in theta_points(params).into_iter().enumerate() {
+        let sigma = sigma_at_point(params, point);
+        // One slope size and one variance per θ point: either may depend on θ, never on η.
+        // The sign may differ between subjects (`c_i = ±c` adds the same `c²ω²`), never
+        // within one.
+        let mut slope = vec![None; n_eta];
+        let mut own = vec![vec![None; population.subjects.len()]; n_eta];
+        let mut variance = None;
+        for j in 0..AFFINE_PROBES {
+            let (j, p) = (j as f64, point as f64);
+            let step = 0.5 + (j * ROOT3 + p * GOLDEN).fract();
+            // Each eta its own baseline, so no two can cancel along a shared direction.
+            let eta0: Vec<f64> = sd
+                .iter()
+                .enumerate()
+                .map(|(k, s)| {
+                    let k = k as f64;
+                    s * (3.0 * (j * GOLDEN + p * ROOT2 + k * ROOT5 + 0.5).fract() - 1.5)
+                })
+                .collect();
+            for (i, s) in
+                population.subjects.iter().enumerate().filter(|(_, s)| !s.obs_times.is_empty())
+            {
+                let f0 = predict(model, s, &theta, &eta0);
+                let r = crate::stats::residual_error::compute_r_diag_maybe_scaled(
+                    &model.error_spec,
+                    &f0,
+                    &model.error_spec.obs_keys(s),
+                    &sigma,
+                    model.ruv_obs_mult(s, &theta).as_deref(),
+                );
+                if !r.iter().all(|&v| admit(&mut variance, v)) {
+                    return Vec::new();
+                }
+                alive.retain(|&k| {
+                    let mut eta = eta0.clone();
+                    eta[k] += step * sd[k];
+                    let f1 = predict(model, s, &theta, &eta);
+                    f1.iter().zip(&f0).all(|(&f1, &f0)| {
+                        let c = (f1 - f0) / step;
+                        admit(&mut own[k][i], c) && admit(&mut slope[k], c.abs())
+                    })
+                });
+                if alive.is_empty() {
+                    return alive;
+                }
+            }
+        }
+        for &k in &alive {
+            moves[k] |= slope[k].is_some_and(|d: f64| d != 0.0);
+        }
+    }
+    // Zero at one θ point is allowed (a free `SCALE * ETA_E0` starting at 0): the eta then
+    // drops out there, and is confounded wherever it does not.
+    alive.retain(|&k| moves[k]);
+    alive
+}
+
+/// The σ values [`etas_shifting_every_row_alike`] reads the variance with at θ point
+/// `point`: `params.sigma` at the initial point, and every free σ moved up by a fixed
+/// fraction between 10% and 30% of `1 + |σ|` at the others, as [`theta_points`] moves θ. A
+/// free σ that starts at 0 (`combined(PROP, ADD)` with `PROP ~ 0`) enters the variance
+/// there, so its row-to-row shape is seen; a held one keeps its value.
+fn sigma_at_point(params: &ModelParameters, point: usize) -> Vec<f64> {
+    let values = &params.sigma.values;
+    if point == 0 {
+        return values.clone();
+    }
+    values
+        .iter()
+        .enumerate()
+        .map(|(k, &v)| {
+            if params.sigma_fixed.get(k).copied().unwrap_or(false) {
+                return v;
+            }
+            let stride = (k + 1) as f64 * 0.618_033_988_75 + point as f64 * 0.414_213_562_37;
+            v + (0.1 + 0.2 * stride.fract()) * (1.0 + v.abs())
+        })
+        .collect()
+}
+
+/// The θ points [`etas_shifting_every_row_alike`] checks: `params.theta`, and twice every
+/// free θ moved by a fixed fraction between 10% and 30% of `1 + |θ|`, a different one per θ
+/// and per point, kept inside its bounds. A FIXed θ keeps its value.
+fn theta_points(params: &ModelParameters) -> [Vec<f64>; 3] {
+    let moved = |point: usize| -> Vec<f64> {
+        let bound = |b: &[f64], i: usize, none: f64| b.get(i).copied().unwrap_or(none);
+        params
+            .theta
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                if params.theta_fixed.get(i).copied().unwrap_or(false) {
+                    return t;
+                }
+                let stride = (i + 1) as f64 * 0.618_033_988_75 + point as f64 * 0.414_213_562_37;
+                let d = (0.1 + 0.2 * stride.fract()) * (1.0 + t.abs());
+                let (lo, hi) = (
+                    bound(&params.theta_lower, i, f64::NEG_INFINITY),
+                    bound(&params.theta_upper, i, f64::INFINITY),
+                );
+                let (first, second) =
+                    if (i + point) % 2 == 0 { (t + d, t - d) } else { (t - d, t + d) };
+                [first, second, 0.5 * (t + lo.max(t - d)), 0.5 * (t + hi.min(t + d))]
+                    .into_iter()
+                    .find(|v| *v > lo && *v < hi && *v != t)
+                    .unwrap_or(t)
+            })
+            .collect()
+    };
+    [params.theta.clone(), moved(1), moved(2)]
 }
 
 /// The one partition count both halves of gate B read (#1082 PR5, decision
@@ -5390,63 +6099,6 @@ fn kappa_partition_matches(
     if serial.kind != crate::types::ResidualSerialKind::Cs || model.n_kappa == 0 {
         return Vec::new();
     }
-    // Each row's class, renumbered from 0 in first-row order; `None` is a class of its own.
-    let canonical = |labels: Vec<Option<u64>>| -> Vec<usize> {
-        let mut seen: Vec<u64> = Vec::new();
-        let mut fresh = labels.len();
-        labels
-            .into_iter()
-            .map(|l| match l {
-                None => {
-                    fresh += 1;
-                    fresh
-                }
-                Some(v) => match seen.iter().position(|s| *s == v) {
-                    Some(i) => i,
-                    None => {
-                        seen.push(v);
-                        seen.len() - 1
-                    }
-                },
-            })
-            .collect()
-    };
-    let blocks = |s: &Subject| {
-        canonical(
-            crate::stats::residual_error::residual_groups(model, s)
-                .into_iter()
-                .map(|g| (g != 0).then_some(u64::from(g)))
-                .collect(),
-        )
-    };
-    let count = |pop: &Population,
-                 grouping: String,
-                 kappas: Vec<String>,
-                 groups: &dyn Fn(&Subject) -> Vec<usize>| {
-        // Per subject: `Some(true)` when the two partitions agree on a class of two or more
-        // rows (an off-diagonal both would add), `Some(false)` when they differ, and `None`
-        // when they agree only trivially — every row its own class (a one-observation
-        // subject, say). `cs` adds no covariance there, so such a subject identifies nothing
-        // either way and is in neither count.
-        let verdicts: Vec<bool> = pop
-            .subjects
-            .iter()
-            .filter_map(|s| {
-                let (g, b) = (groups(s), blocks(s));
-                if g != b {
-                    return Some(false);
-                }
-                let shared_pair = g.iter().enumerate().any(|(j, c)| g[j + 1..].contains(c));
-                shared_pair.then_some(true)
-            })
-            .collect();
-        PartitionMatch {
-            grouping,
-            kappas,
-            matched: verdicts.iter().filter(|&&m| m).count(),
-            observed: verdicts.len(),
-        }
-    };
     let mut out = Vec::new();
     if let Some(levels) = model.nested_levels() {
         for (l, level) in levels.levels.iter().enumerate() {
@@ -5469,9 +6121,15 @@ fn kappa_partition_matches(
                         class[j] = Some(g as u64);
                     }
                 }
-                canonical(class)
+                canonical_classes(class)
             };
-            out.push(count(population, format!("the level `{}`", level.name), kappas, &groups));
+            out.push(partition_match(
+                model,
+                population,
+                format!("the level `{}`", level.name),
+                kappas,
+                &groups,
+            ));
         }
     } else {
         // The occasions the fit will integrate over: a derived rule labels them only when
@@ -5486,11 +6144,12 @@ fn kappa_partition_matches(
             &derived
         };
         let groups = |s: &Subject| {
-            canonical(
+            canonical_classes(
                 (0..s.obs_times.len()).map(|j| s.occasions.get(j).map(|&o| u64::from(o))).collect(),
             )
         };
-        out.push(count(
+        out.push(partition_match(
+            model,
             pop,
             "the occasion grouping".to_string(),
             model.kappa_names.clone(),
@@ -5498,6 +6157,72 @@ fn kappa_partition_matches(
         ));
     }
     out
+}
+
+/// Each row's class, renumbered from 0 in first-row order; `None` is a class of its own.
+fn canonical_classes(labels: Vec<Option<u64>>) -> Vec<usize> {
+    let mut seen: Vec<u64> = Vec::new();
+    let mut fresh = labels.len();
+    labels
+        .into_iter()
+        .map(|l| match l {
+            None => {
+                fresh += 1;
+                fresh
+            }
+            Some(v) => match seen.iter().position(|s| *s == v) {
+                Some(i) => i,
+                None => {
+                    seen.push(v);
+                    seen.len() - 1
+                }
+            },
+        })
+        .collect()
+}
+
+/// In how many subjects of `pop` the `correlation` line's blocks group the observation rows
+/// exactly as `groups` does (a row in no block is a class of its own), for gate B and its
+/// subject-level twin (#2928).
+fn partition_match(
+    model: &CompiledModel, pop: &Population, grouping: String, effects: Vec<String>,
+    groups: &dyn Fn(&Subject) -> Vec<usize>,
+) -> PartitionMatch {
+    let blocks = |s: &Subject| {
+        canonical_classes(
+            crate::stats::residual_error::residual_groups(model, s)
+                .into_iter()
+                .map(|g| (g != 0).then_some(u64::from(g)))
+                .collect(),
+        )
+    };
+    // Per subject: `Some(true)` when the two partitions agree on a class of two or more
+    // rows (an off-diagonal both would add), `Some(false)` when they differ, and `None`
+    // when they agree only trivially — every row its own class (a one-observation
+    // subject, say). `cs` adds no covariance there, so such a subject identifies nothing
+    // either way and is in neither count.
+    let verdicts: Vec<bool> = pop
+        .subjects
+        .iter()
+        .filter_map(|s| {
+            // One row: nothing to correlate, whatever its labels say.
+            if s.obs_times.len() < 2 {
+                return None;
+            }
+            let (g, b) = (groups(s), blocks(s));
+            if g != b {
+                return Some(false);
+            }
+            let shared_pair = g.iter().enumerate().any(|(j, c)| g[j + 1..].contains(c));
+            shared_pair.then_some(true)
+        })
+        .collect();
+    PartitionMatch {
+        grouping,
+        effects,
+        matched: verdicts.iter().filter(|&&m| m).count(),
+        observed: verdicts.len(),
+    }
 }
 
 /// What `residual_correlation_range` checks ρ's range on.
@@ -5647,7 +6372,7 @@ fn residual_correlation_inert(model: &CompiledModel, population: &Population) ->
 ///
 /// `maxiter > 0` always searches. At `maxiter = 0` a stage searches unless its estimator reads that
 /// as `MAXEVAL=0` (`EstimationMethod::evaluates_at_maxiter_zero`, the engine's own list; a local
-/// list missed `vi` and `gn_hybrid`, which search at `maxiter = 0`, #2865). Not
+/// list missed `vi`, which searches at `maxiter = 0`, #2865). Not
 /// `!FitOptions::evaluation_only_run()`: that also counts a standalone `imp_eval_only` /
 /// `agq_eval_only` run as evaluation-only at any `maxiter`, which the start-side checks never exempted.
 fn outer_search_runs(options: &FitOptions) -> bool {
@@ -6683,6 +7408,16 @@ pub(crate) fn check_packed_start_in_box(
         if declared_hits.contains(&(hit.index, hit.side)) {
             continue;
         }
+        // A θ past a bound the packer can represent is the one-ULP round trip the declared walk
+        // accepts (#2896), and the clamp moves it by that ULP: no cap is involved.
+        if hit.kind == PackedCoordKind::Theta
+            && match hit.side {
+                BoxSide::Above => init_params.theta_upper[hit.index] <= THETA_PACK_CEIL,
+                BoxSide::Below => init_params.theta_lower[hit.index] > LOG_PACK_FLOOR,
+            }
+        {
+            continue;
+        }
         let names = names.get_or_insert_with(|| coordinate_names(init_params));
         let name = names.get(hit.index).cloned().unwrap_or_else(|| format!("#{}", hit.index));
         let side = hit.side.direction();
@@ -6705,7 +7440,8 @@ pub(crate) fn check_packed_start_in_box(
             // `lower = max(θ_lower, 1e-10).ln()` fires only when
             // `θ_lower > 1e-10` and `θ < θ_lower`, which is a *declared*
             // violation and so was claimed by `theta_outside_declared_range`
-            // above; on the identity branch `packed` and `lower` are the
+            // above (or, within a ULP of a bound, skipped above, #2896); on the
+            // identity branch `packed` and `lower` are the
             // declared numbers themselves, likewise claimed. `Above`: the same
             // argument leaves only `θ_upper > THETA_PACK_CEIL`, where the cap
             // ferx substitutes is what the start exceeds. A declared range
@@ -6850,8 +7586,21 @@ pub(crate) fn check_model_data_warnings_rule(
     // moves within an occasion. The error half rides the fatal list.
     diags.extend(check_kappa_weight_variation(model, population));
     diags.extend(output_mixnum_is_class(model, population));
+    diags.extend(dose_clock_without_a_dose(model, population));
     diags.extend(residual_correlation_inert(model, population));
     diags.extend(residual_correlation_partly_confounded(model, population, iov_rule));
+    diags.extend(residual_correlation_partly_confounded_eta(
+        model,
+        population,
+        iov_rule,
+        init_params,
+    ));
+    diags.extend(residual_correlation_likely_confounded_eta(
+        model,
+        population,
+        iov_rule,
+        init_params,
+    ));
 
     // A compartment-free model (#811) has nothing for a dose to land in, so every
     // dose record the reader parsed is silently dropped from the prediction —
@@ -6890,6 +7639,10 @@ pub(crate) fn check_model_data_warnings_rule(
     // keeps errors and drops warnings, so a finding added there reaches `ferx check`
     // and is silently lost by `fit()`.
     diags.extend(check_per_cmt_unmatched(model, population));
+
+    // A bare `F` / `lagtime` that no dose takes (#3620): it is compartment 1's, and every
+    // dose enters another compartment.
+    diags.extend(crate::model_checks::check_bare_dose_attrs_reach_a_dose(model, population));
 
     // SS=1 with II ≤ 0 — the SS branch is gated on `dose.ii > 0`, so the dose
     // is silently treated as a single (non-SS) dose.
@@ -7145,17 +7898,19 @@ pub(crate) fn check_model_data_warnings_rule(
         }
     }
 
-    // EVID=3/4 resets are not honoured on the EKF/SDE path.
+    // EVID=3/4 resets are not honoured on the EKF/SDE path. Ignoring a first-record reset
+    // changes nothing, so it does not warn (#3094).
     if model.is_sde() {
-        let n_reset_sde = population.subjects.iter().filter(|s| s.has_resets()).count();
+        let n_reset_sde = population.subjects.iter().filter(|s| s.has_effective_resets()).count();
         if n_reset_sde > 0 {
             diags.push(Diagnostic::warning(
                 "W_SDE_RESET",
                 format!(
                     "{} subject(s) have EVID=3/4 reset rows with a [diffusion] (SDE) \
                      model. System resets are not yet honoured on the EKF/SDE path — \
-                     the resets are ignored and compartment amounts carry through. \
-                     Use an ODE or analytical model if resets are required.",
+                     the resets are ignored and compartment amounts carry through, in the \
+                     filter's predictions the fit scores (IPRED). Use an ODE or analytical \
+                     model if resets are required.",
                     n_reset_sde
                 ),
             ));
@@ -7171,16 +7926,44 @@ pub(crate) fn check_model_data_warnings_rule(
             "W_SDE_LAGTIME",
             "This model declares an absorption lag time (`lagtime` / `ALAGn`) with a \
              [diffusion] (SDE) model. Lag times are not yet honoured on the EKF/SDE \
-             path — every dose is applied at its record time and the lag is ignored. \
-             Use an ODE or analytical model if the lag matters."
+             path — every dose is applied at its record time and the lag is ignored, in \
+             the filter's predictions the fit scores (IPRED). Use an ODE or analytical \
+             model if the lag matters."
                 .to_string(),
         ));
     }
 
+    // The filter evaluates the individual parameters once per subject, at its baseline
+    // covariates (#1285): a referenced covariate that varies within a subject is read at its
+    // first value in the predictions the fit scores.
+    if model.is_sde() {
+        let n_tv = population
+            .subjects
+            .iter()
+            .filter(|s| {
+                s.time_varying_covariate_names()
+                    .iter()
+                    .any(|c| model.referenced_covariates.contains(c))
+            })
+            .count();
+        if n_tv > 0 {
+            diags.push(Diagnostic::warning(
+                "W_SDE_TV_COVARIATE",
+                format!(
+                    "{n_tv} subject(s) have a time-varying covariate the model reads, with a \
+                     [diffusion] (SDE) model. The EKF evaluates the individual parameters once \
+                     per subject at the baseline covariates, so the filter's predictions the \
+                     fit scores (IPRED) read each covariate at its first value. Use an ODE or \
+                     analytical model if the change matters."
+                ),
+            ));
+        }
+    }
+
     // Analytic absorption flip-flop diagnostic (#634 review finding 3; IG #790). The
-    // transit / IG closed forms converge only when the disposition rate is below the
-    // tilting abscissa — `KTR = (n+1)/mtt` (transit) / `1/(2·MAT·CV²)` (IG), with the
-    // *fast* macro-rate `α` for 2-cpt and `ke = CL/V` for 1-cpt. Outside that domain the
+    // IG closed form converges only when the disposition rate is below the tilting
+    // abscissa `1/(2·MAT·CV²)`, with the *fast* macro-rate `α` for 2-cpt and `ke = CL/V`
+    // for 1-cpt (transit serves every rate, #3258). Outside that domain the
     // closed form returns an identically-zero profile — parameter-dependent, so
     // `check_absorption_closed_form_support` can't reject it up front, and with a
     // proportional error model an all-zero IPRED silently degenerates the likelihood with
@@ -7193,12 +7976,9 @@ pub(crate) fn check_model_data_warnings_rule(
     // error instead (`check_absorption_flip_flop_no_twin`), rejected at
     // fit / predict / simulate / `ferx check`.
     let zero_eta = vec![0.0_f64; model.n_eta + model.n_kappa];
-    if matches!(
-        model.pk_model,
-        PkModel::OneCptTransit | PkModel::TwoCptTransit | PkModel::OneCptIg | PkModel::TwoCptIg
-    ) && model.absorption_ode_equivalent.is_some()
+    if matches!(model.pk_model, PkModel::OneCptIg | PkModel::TwoCptIg)
+        && model.absorption_ode_equivalent.is_some()
     {
-        let is_transit = matches!(model.pk_model, PkModel::OneCptTransit | PkModel::TwoCptTransit);
         for subject in &population.subjects {
             // Reuse the exact runtime reroute decision (validity + domain + confluent), so
             // this heads-up fires precisely when a flip-flop reroute happens.
@@ -7210,28 +7990,18 @@ pub(crate) fn check_model_data_warnings_rule(
             // The fast disposition rate (2-cpt macro-rate `α`, else `ke`) and the tilting
             // abscissa, for the informational message.
             let disp_rate = match model.pk_model {
-                PkModel::TwoCptTransit | PkModel::TwoCptIg => {
+                PkModel::TwoCptIg => {
                     crate::sens::two_cpt::macro_rates_g::<f64>(cl, v1, pk.q(), pk.v2()).0
                 }
                 _ => cl / v1,
             };
-            let (abscissa, abscissa_label, code, ode_fn, params) = if is_transit {
-                (
-                    (pk.n_transit() + 1.0) / pk.mtt(),
-                    "transit rate KTR = (n+1)/mtt",
-                    "W_TRANSIT_FLIP_FLOP",
-                    "transit",
-                    "MTT / CL",
-                )
-            } else {
-                (
-                    1.0 / (2.0 * pk.mat() * pk.cv2()),
-                    "IG abscissa 1/(2·MAT·CV²)",
-                    "W_IG_FLIP_FLOP",
-                    "igd",
-                    "MAT / CV² / CL",
-                )
-            };
+            let (abscissa, abscissa_label, code, ode_fn, params) = (
+                1.0 / (2.0 * pk.mat() * pk.cv2()),
+                "IG abscissa 1/(2·MAT·CV²)",
+                "W_IG_FLIP_FLOP",
+                "igd",
+                "MAT / CV² / CL",
+            );
             // `absorption_flip_flop_at` also returns true on the 2-cpt confluent-eigenvalue
             // corner (`|α−β|<1e-12`), where `disp_rate = α < abscissa`. That corner is
             // physically unreachable for positive params, but skip the flip-flop-worded
@@ -7630,12 +8400,10 @@ pub fn check_experimental_features(model: &CompiledModel) -> Vec<Diagnostic> {
              of toy examples, with estimator support limited to FOCE/FOCEI. \
              Standard errors and convergence behaviour are not yet proven across \
              diverse datasets — validate results carefully before relying on \
-             them. The filter is covariance-only: the state mean is propagated \
-             by the ODE and is never corrected by the observed data, so a \
-             [diffusion] fit scores the deterministic ODE prediction with an \
-             inflated observation variance rather than a filtered state. There \
-             is no filtered state trajectory, and sdtab IWRES from such a fit \
-             is scaled by the residual error alone, so it reads over-dispersed. \
+             them. The filter corrects its state with each observation: a \
+             [diffusion] fit scores the filter's one-step-ahead predictions, which \
+             are the sdtab IPRED. It evaluates the individual parameters once per \
+             subject, at the baseline covariates. \
              See the Feature Maturity and SDE pages in the documentation.",
         ));
     }
@@ -7710,8 +8478,9 @@ pub(crate) fn check_nn_bare_output_start(model: &CompiledModel, theta: &[f64]) -
 /// `a = √(6 / (fan_in + fan_out))` a pre-activation past `3` puts `tanh` (and the sigmoid,
 /// twice as wide) where its derivative is below 1e-2, so an input past `3 / a` does it alone.
 /// There the layer is nearly blind to its input, and which optimum a fit reaches depends on
-/// the path to it: on `examples/warfarin_dcm.ferx` without normalisation, starts perturbed by
-/// 1e-6 ended at OFV −164 or −1173 depending only on the inner warm-start strategy. Saturating
+/// the path to it: on `examples/warfarin_dcm.ferx` before it declared `init` (a bare head and no
+/// normalisation), starts perturbed by 1e-6 ended at OFV −164 or −1173 depending only on the
+/// inner warm-start strategy. Saturating
 /// hidden activations only; one warning per block, naming every such input.
 #[cfg(feature = "nn")]
 pub(crate) fn check_nn_input_scale(
@@ -7808,8 +8577,14 @@ fn parse_warning_to_code(w: &str) -> &'static str {
         "W_DERIVED_COVARIATE_SHADOW"
     } else if w.contains("W_DERIVED_STEP_IGNORED") {
         "W_DERIVED_STEP_IGNORED"
+    } else if w.contains("W_DERIVED_GRID_CMT_NAN") {
+        "W_DERIVED_GRID_CMT_NAN"
     } else if w.contains("W_ABSORPTION_TWIN_DECLINED") {
         "W_ABSORPTION_TWIN_DECLINED"
+    } else if w.contains("W_DENSITY_ADDITIVE") {
+        "W_DENSITY_ADDITIVE"
+    } else if w.starts_with(crate::types::ZERO_FIX_ETA_TOKEN) {
+        crate::types::ZERO_FIX_ETA_TOKEN
     } else if w.contains(crate::parser::model_parser::DEPRECATED_BLOCK_CODE) {
         crate::parser::model_parser::DEPRECATED_BLOCK_CODE
     } else {
@@ -7833,9 +8608,11 @@ pub(crate) fn parse_error_to_diagnostic(err: &str) -> Diagnostic {
     // no `at` once levels are declared. The parser writes the code as the message's
     // prefix; the diagnostic carries it as its code and keeps the rest as the message.
     // #1065: the declaration and route halves of a `profile`d θ level block, same shape.
+    // #3533: two θ / η / σ names that differ only in case, same shape.
     const MIXED: &str = "E_LEVEL_MIXED_WITH_IOV_COLUMN: ";
     for prefix in [
         MIXED,
+        "E_PARAMETERS_CASE_TWINS: ",
         crate::parser::model_parser::PROFILE_SCOPE,
         crate::parser::model_parser::PROFILE_NOT_LINEAR,
     ] {
@@ -7846,6 +8623,16 @@ pub(crate) fn parse_error_to_diagnostic(err: &str) -> Diagnostic {
             )
             .with_block("parameters");
         }
+    }
+    // #3165: a count / binary predictor reading a PK state. The message opens with its
+    // block (`[count_model]: ` / `[binary_model]: `), so no `.with_block()`.
+    #[cfg(feature = "survival")]
+    if let Some(at) = err.find(crate::parser::model_parser::ENDPOINT_READS_STATE) {
+        let prefix = crate::parser::model_parser::ENDPOINT_READS_STATE;
+        return Diagnostic::error(
+            prefix.trim_end_matches(": "),
+            err[at + prefix.len()..].to_string(),
+        );
     }
     if let Some(rest) = err.strip_prefix("Missing [") {
         if let Some(end) = rest.find(']') {
@@ -8094,7 +8881,7 @@ pub fn validate_model_file_with(
     //    carrying just that diagnostic, under the file stem (the declared name is
     //    not recoverable without a parse). A file that cannot be read is
     //    `E_MODEL_READ` with no block; one that does not parse gets the parse's code.
-    let (mut parsed, model_text) = match ModelSource::load(Path::new(model_path), None, "", "") {
+    let (mut parsed, model_text) = match ModelSource::load(Path::new(model_path), None, "") {
         Ok(src) => (src.parsed, src.text),
         Err(e) => {
             let stem = Path::new(model_path)
@@ -8197,12 +8984,8 @@ pub fn validate_model_file_with(
     #[cfg(feature = "nn")]
     diags.extend(check_nn_bare_output_start(&parsed.model, &parsed.model.default_params.theta));
 
-    // 2c'. A TIME-dependent disposition under an ODE-accumulated hazard (#1853): a
-    //    function of the model alone, so it needs no `--data`. `fit()` and every
-    //    predict / simulate entry point refuse it; `ferx check` reports it (#1774).
-    #[cfg(feature = "survival")]
-    diags.extend(check_survival_time_dependent_pk_diags(&parsed.model));
-    // The same freeze on a drug-driven CTMM generator (#1918); `fit()` refuses it too.
+    // 2c'. A TIME-dependent disposition on a drug-driven CTMM generator (#1918): a
+    //    function of the model alone, so it needs no `--data`; `fit()` refuses it too.
     #[cfg(feature = "markov")]
     diags.extend(check_ctmm_time_dependent_pk_diags(&parsed.model));
 
@@ -8299,22 +9082,24 @@ pub fn validate_model_file_with(
                 // Through the shared filter, or the two would disagree on exactly the
                 // warnings `fit()` suppresses — which is the agreement this block exists
                 // to keep.
-                for w in population
-                    .warnings
-                    .iter()
-                    .filter(|w| !reader_warning_suppressed(&parsed.model, &parsed.fit_options, w))
-                {
-                    diags.push(Diagnostic::warning(reader_warning_code(w), w.clone()));
+                for w in reported_reader_warnings(&parsed.model, &parsed.fit_options, &population) {
+                    diags.push(Diagnostic::warning(reader_warning_code(&w), w.clone()));
                 }
                 let binding = bind_for_check(&mut parsed, &model_text, &mut population);
                 if let Err(d) = binding {
                     diags.push(d);
                 } else {
-                    diags.extend(check_model_data_rule(
-                        &parsed.model,
-                        &population,
-                        &parsed.fit_options.iov_occasion,
-                    ));
+                    // Minus the model-only `TIME`-freeze refusal (#1926): section 2c'
+                    // above already reported them, with or without a dataset.
+                    diags.extend(
+                        check_model_data_rule(
+                            &parsed.model,
+                            &population,
+                            &parsed.fit_options.iov_occasion,
+                        )
+                        .into_iter()
+                        .filter(|d| d.code != "E_ENDPOINT_TIME_DEPENDENT_PK"),
+                    );
                     // The AGQ grid under IOV, whose size depends on the occasion count
                     // (#1788).
                     diags.extend(check_agq_grid_iov(
@@ -8460,6 +9245,57 @@ pub(crate) fn bind_for_check(
     crate::covariate_stats::bind_covariate_stats_diag(parsed, model_text, population)
 }
 
+/// `W_DOSE_CLOCK_NO_DOSE` (#3612): the `[odes]` RHS reads `TAFD` or `TAD` and some subject has
+/// an observation in a dose history with no dose: a subject with no dose at all, or a restart
+/// period (from a reset that restarts `TIME` to the next) with none, a washout. Both clocks have
+/// no value there, so every engine reads them as `NaN` and the predictions there are `NaN`. A
+/// warning, not a refusal: a model that reads the clock only in a branch the data never take
+/// is fine (#1534), and a comparison on `NaN` answers one way rather than failing, so the
+/// message claims nothing about the objective.
+fn dose_clock_without_a_dose(model: &CompiledModel, population: &Population) -> Option<Diagnostic> {
+    let prog = model.ode_spec.as_ref()?.rhs_program.as_ref()?;
+    let clocks = match (prog.pk_reads_tafd(), prog.pk_reads_tad()) {
+        (true, true) => "TAFD and TAD",
+        (true, false) => "TAFD",
+        (false, true) => "TAD",
+        (false, false) => return None,
+    };
+    let (mut no_dose, mut washout) = (Vec::new(), Vec::new());
+    for s in population.subjects.iter().filter(|s| s.observes_a_dose_free_period()) {
+        if s.doses.is_empty() { &mut no_dose } else { &mut washout }.push(s.id.as_str());
+    }
+    let ids = |v: &[&str]| {
+        let shown: Vec<&str> = v.iter().take(5).copied().collect();
+        let more = if v.len() > 5 { format!(" and {} more", v.len() - 5) } else { String::new() };
+        format!("{} ({}{more})", v.len(), shown.join(", "))
+    };
+    let mut cases = Vec::new();
+    if !no_dose.is_empty() {
+        cases.push(format!("subject(s) with no dose: {}", ids(&no_dose)));
+    }
+    if !washout.is_empty() {
+        cases.push(format!(
+            "subject(s) with an observation in a period that has no dose, before their first \
+             dose or after a reset that restarts TIME (an EVID=3/4 row written before the \
+             record above it) and before the next: {}",
+            ids(&washout)
+        ));
+    }
+    if cases.is_empty() {
+        return None;
+    }
+    Some(Diagnostic::warning(
+        "W_DOSE_CLOCK_NO_DOSE",
+        format!(
+            "W_DOSE_CLOCK_NO_DOSE: the [odes] right-hand side reads {clocks}, which counts from \
+             the doses of the current dose history; a reset that restarts TIME starts a new one. \
+             Where that history has no dose the clock has no value and reads NaN: arithmetic \
+             on it there is NaN, and a comparison with it picks one side: {}.",
+            cases.join("; ")
+        ),
+    ))
+}
+
 /// `W_OUTPUT_MIXNUM_IS_CLASS` (#2784): `[output] MIXNUM` on a `[mixture]` model whose
 /// data also carry a `MIXNUM` column. The sdtab column is the class, so a user who listed
 /// it expecting their covariate is told. A data column of that name is unreachable from
@@ -8485,17 +9321,34 @@ pub(crate) fn output_mixnum_is_class(
 }
 
 /// Validate `model.output_columns` against known quantities, emitting
-/// `W_OUTPUT_DUPLICATE` and `E_OUTPUT_UNKNOWN_COLUMN` diagnostics.
+/// `W_OUTPUT_DUPLICATE`, `E_OUTPUT_UNKNOWN_COLUMN` and `E_OUTPUT_AMBIGUOUS_COLUMN`
+/// diagnostics. A covariate or individual-parameter name matches by
+/// `column_read_resolves` (#3476), the rule the echo reads it by; a `[derived]`
+/// name in any case.
 pub fn validate_output_columns(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     let derived_names: Vec<&str> = model.derived_exprs.iter().map(|s| s.name.as_str()).collect();
     let cov_names = &population.covariate_names;
+    let indiv_names: Vec<&String> = model
+        .indiv_param_names
+        .iter()
+        .filter(|p| !crate::parser::model_parser::is_synthetic_readout_param(p))
+        .collect();
 
     for col in &model.output_columns {
         // Already in mandatory minimum, or an ETA (reported via ebe_etas, not sdtab)?
         let is_eta = model.eta_names.iter().any(|e| e.eq_ignore_ascii_case(col));
         if OUTPUT_MANDATORY.iter().any(|m| m.eq_ignore_ascii_case(col)) || is_eta {
-            let msg = if is_eta {
+            let msg = if col.eq_ignore_ascii_case(crate::io::output::ROW_COLUMN) {
+                // Before #3591 `[output] ROW` echoed a data column of that name, which a
+                // dataset often carries from its master file. Say what replaced it.
+                format!(
+                    "[output] column `{col}` is reserved for the record's data-file row \
+                     (#3591), which sdtab writes when the data come from a file; a data \
+                     column named `{col}` is not echoed. To keep it, rename it in `[data]` \
+                     (e.g. `SRCROW = {col}`) and list the new name; the declaration is ignored"
+                )
+            } else if is_eta {
                 // sdtab is per-observation only; per-subject EBEs live in
                 // `ebe_etas` on the R side, so an ETA can't be an sdtab column.
                 format!(
@@ -8517,37 +9370,138 @@ pub fn validate_output_columns(model: &CompiledModel, population: &Population) -
         if super::output_columns::is_mixture_class_column(model, col) {
             continue;
         }
-        // Valid if it's a covariate, indiv param, or derived name. Synthetic
-        // readout parameters (`__ferx_ro_*`, #486) are internal — not user-requestable.
-        let known = cov_names.iter().any(|c| c.eq_ignore_ascii_case(col))
-            || model.indiv_param_names.iter().any(|p| {
-                !crate::parser::model_parser::is_synthetic_readout_param(p)
-                    && p.eq_ignore_ascii_case(col)
-            })
-            || derived_names.iter().any(|d| d.eq_ignore_ascii_case(col));
-        if !known {
-            let mut candidates: Vec<&str> = cov_names.iter().map(|s| s.as_str()).collect();
-            candidates.extend(
-                model
-                    .indiv_param_names
-                    .iter()
-                    .filter(|p| !crate::parser::model_parser::is_synthetic_readout_param(p))
-                    .map(|s| s.as_str()),
-            );
-            candidates.extend(derived_names.iter().copied());
-            candidates.extend(OUTPUT_MANDATORY.iter().copied());
-            if model.mixture.is_some() {
-                candidates.push(super::output_columns::MIXNUM_COLUMN);
-            }
-            diags.push(Diagnostic::error(
-                "E_OUTPUT_UNKNOWN_COLUMN",
-                format!(
-                    "[output] column `{col}` is not recognised as a covariate, individual \
-                     parameter, or derived expression. Known: {}",
-                    candidates.join(", ")
-                ),
-            ));
+        // A `[derived]` column of that name (any case) is written in place of the echo.
+        if derived_names.iter().any(|d| d.eq_ignore_ascii_case(col)) {
+            continue;
         }
+        // An echo of a covariate or individual parameter, matched as `[derived]` reads
+        // are (#3476). Synthetic readout parameters (`__ferx_ro_*`, #486) are internal —
+        // not user-requestable.
+        let resolves = |n: &&String| crate::columns::column_read_resolves(n, col);
+        let known = cov_names.iter().any(|c| resolves(&c)) || indiv_names.iter().any(resolves);
+        if known {
+            diags.extend(output_ambiguous_column(population, &indiv_names, col));
+            continue;
+        }
+        if let Some(d) = output_wrong_case_column(cov_names, &indiv_names, col) {
+            diags.push(d);
+            continue;
+        }
+        let mut candidates: Vec<&str> = cov_names.iter().map(|s| s.as_str()).collect();
+        candidates.extend(indiv_names.iter().map(|s| s.as_str()));
+        candidates.extend(derived_names.iter().copied());
+        candidates.extend(OUTPUT_MANDATORY.iter().copied());
+        if model.mixture.is_some() {
+            candidates.push(super::output_columns::MIXNUM_COLUMN);
+        }
+        diags.push(Diagnostic::error(
+            "E_OUTPUT_UNKNOWN_COLUMN",
+            format!(
+                "[output] column `{col}` is not recognised as a covariate, individual \
+                 parameter, or derived expression. Known: {}",
+                candidates.join(", ")
+            ),
+        ));
     }
     diags
+}
+
+/// `E_OUTPUT_AMBIGUOUS_COLUMN` (#3476) for the echo `col` where two or more names of
+/// one source resolve it and none is spelt as written: the echo would read `NaN`
+/// there. The data are checked per subject map, as the echo reads one map per row
+/// (`Wt` on one subject and `wT` on another are each unique), one diagnostic per
+/// distinct set of names; then the individual parameters, but only when no map was
+/// ambiguous and some map has no match: the echo falls through to them only there.
+fn output_ambiguous_column(
+    population: &Population, indiv_names: &[&String], col: &str,
+) -> Vec<Diagnostic> {
+    use crate::columns::{ambiguous_column_message, column_match, ColumnMatch};
+    let mut sets: Vec<(Vec<&str>, &str)> = Vec::new();
+    // The echo reads an individual parameter only on a map that has no match.
+    let mut indiv_reached = false;
+    for (map, id) in population.subjects.iter().flat_map(|s| {
+        std::iter::once(&s.covariates).chain(s.record_maps()).map(move |m| (m, s.id.as_str()))
+    }) {
+        match column_match(map.keys().map(|k| (k.as_str(), ())), col) {
+            ColumnMatch::Ambiguous(names) => {
+                if !sets.iter().any(|(n, _)| *n == names) {
+                    sets.push((names, id));
+                }
+            }
+            ColumnMatch::None => indiv_reached = true,
+            ColumnMatch::One(()) => {}
+        }
+    }
+    let ambiguous = |head: String, noun: &str, names: &[&str]| {
+        Diagnostic::error(
+            "E_OUTPUT_AMBIGUOUS_COLUMN",
+            format!("{}.", ambiguous_column_message(&head, noun, names)),
+        )
+        .with_block("output")
+        .with_suggestion(format!("write one of {} as it is spelt", crate::levels::and_list(names)))
+    };
+    if !sets.is_empty() {
+        return sets
+            .into_iter()
+            .map(|(names, id)| {
+                ambiguous(
+                    format!("[output] column `{col}` at subject `{id}`"),
+                    "data columns",
+                    &names,
+                )
+            })
+            .collect();
+    }
+    if !indiv_reached {
+        return Vec::new();
+    }
+    match column_match(indiv_names.iter().map(|n| (n.as_str(), ())), col) {
+        ColumnMatch::Ambiguous(names) => {
+            vec![ambiguous(format!("[output] column `{col}`"), "individual parameters", &names)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `E_OUTPUT_UNKNOWN_COLUMN` for an `[output]` name that matches covariates or
+/// individual parameters only in case (#3476), naming each; `None` when none does.
+fn output_wrong_case_column(
+    cov_names: &[String], indiv_names: &[&String], col: &str,
+) -> Option<Diagnostic> {
+    let same = |n: &&str| n.eq_ignore_ascii_case(col);
+    let covs: Vec<&str> = cov_names.iter().map(String::as_str).filter(same).collect();
+    let params: Vec<&str> = indiv_names.iter().map(|s| s.as_str()).filter(same).collect();
+    let phrase = |one: &str, many: &str, names: &[&str]| match names.len() {
+        0 => None,
+        1 => Some(format!("{one} {}", crate::levels::and_list(names))),
+        _ => Some(format!("{many} {}", crate::levels::and_list(names))),
+    };
+    let what: Vec<String> = [
+        phrase("data column", "data columns", &covs),
+        phrase("individual parameter", "individual parameters", &params),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if what.is_empty() {
+        return None;
+    }
+    let remedy = match (covs.len() + params.len(), covs.first().or(params.first())) {
+        (1, Some(name)) => format!("write `{name}`"),
+        _ => "write one of them as it is spelt".to_string(),
+    };
+    Some(
+        Diagnostic::error(
+            "E_OUTPUT_UNKNOWN_COLUMN",
+            format!(
+                "[output] column `{col}` matches the {} only in case: a name reads a column \
+                 as written, in all upper case or in all lower case. {}{}.",
+                what.join(" and the "),
+                remedy[..1].to_uppercase(),
+                &remedy[1..]
+            ),
+        )
+        .with_block("output")
+        .with_suggestion(remedy),
+    )
 }

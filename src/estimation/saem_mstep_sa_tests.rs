@@ -672,7 +672,7 @@ fn theta_magnitude_model() -> CompiledModel {
 }
 
 /// #3064: a residual magnitude that reads a θ is outside the information's scope (θ reaches
-/// `V` directly); a θ-free one — `weight = SE`, the MBMA form — is a per-observation constant
+/// `V` directly); a θ-free one — `weight = SE`, the MBMA form — lets θ reach `V` only through `f`
 /// and stays in it, so Newton (and `score_sa`) serve it.
 #[test]
 fn numerical_mstep_scope_gap_refuses_only_a_theta_reading_magnitude() {

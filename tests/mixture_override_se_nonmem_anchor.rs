@@ -295,8 +295,12 @@ fn user_fixed_override_renders_fixed() {
     let path = dir.path().join("fit.yaml");
     ferx_core::io::output::write_estimates_yaml(&f, path.to_str().unwrap()).unwrap();
     let yaml = std::fs::read_to_string(&path).unwrap();
+    // The override's YAML carries its console row's CV% (σ·100 for a proportional σ,
+    // #3246 review round 1, finding 1).
     assert!(
-        yaml.contains("    kind: sigma\n    estimate: 0.211171\n    fixed: true\n    se: ~\n"),
+        yaml.contains(
+            "    kind: sigma\n    estimate: 0.211171\n    cv_pct: 21.12\n    fixed: true\n    se: ~\n"
+        ),
         "{yaml}"
     );
     assert!(!yaml.contains("held:"), "{yaml}");

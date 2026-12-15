@@ -6,12 +6,15 @@
 //! Dual2 inner gradient, 30 subjects × 10 observations, 3 outer iterations. Every
 //! oracle is a bit-identity at the fitted point or a refusal text, so no fit number
 //! enters and the platform does not either.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use super::test_fixtures::{case, case_with_call_ignore, unbound, Case, Kind};
 use super::*;
 use crate::estimation::run_covariance::run_covariance;
 use crate::estimation::run_sir::run_sir;
 use crate::types::CovarianceStatus;
+use crate::types::{GradientMethod, InnerOptimizer};
 
 // #1813: the source sentences say how the population was obtained and nothing
 // else; the remedy is the suggestion, the same in every cell.
@@ -748,14 +751,16 @@ fn every_legitimate_cell_resolves_to_the_fitted_population() {
             (None, Some(pop), "None/Some"),
         ];
         for (m, p, what) in cells {
-            let inputs = resolve_fit_inputs(&c.fit, m, p, "t10")
+            let inputs = resolve_fit_inputs(&c.fit, m, p, &FitOptions::default(), "t10")
                 .unwrap_or_else(|e| panic!("{kind:?} {what}: {e}"));
             assert_eq!(fp.first_difference(inputs.population()), None, "{kind:?} {what}");
         }
         // And the unbound parse with the fit's population: refused on its bindings
         // where it has any, never on the fingerprint.
         let bare = unbound(&c);
-        if let Err(e) = resolve_fit_inputs(&c.fit, Some(&bare), Some(pop), "t10") {
+        if let Err(e) =
+            resolve_fit_inputs(&c.fit, Some(&bare), Some(pop), &FitOptions::default(), "t10")
+        {
             assert!(!e.to_string().contains("not the one the fit was given"), "{kind:?}: {e}");
         }
     }
@@ -790,9 +795,15 @@ fn the_population_a_file_fit_returns_with_derived_occasions_is_accepted() {
 
     let opts = prep.parsed.fit_options.clone();
     for (p, what) in [(Some(&returned), "returned"), (Some(&prep.population), "read")] {
-        crate::estimation::fit_inputs::resolve_fit_inputs(&fit, None, p, "probe")
-            .map(|_| ())
-            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        crate::estimation::fit_inputs::resolve_fit_inputs(
+            &fit,
+            None,
+            p,
+            &FitOptions::default(),
+            "probe",
+        )
+        .map(|_| ())
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
     }
     // #1783: and it is the population the fit scored — the step is the inline one.
     // At 2 outer iterations the inline step is `Computed` (measured; asserted).
@@ -1480,6 +1491,9 @@ fn off_default_scoring() -> ScoringSettings {
         inner_restarts: 4,
         inner_screen: 7,
         inner_twin_seed: false,
+        // Off-default (`auto`), and the value every pre-#3219 record without `inner_kick = true`
+        // reads: a default caller (`auto`) takes it, so an old fit is re-scored unkicked.
+        inner_kick: crate::types::InnerKick::Never,
         mu_referencing: false,
         n_agq: 5,
         inner_optimizer: InnerOptimizer::Lbfgs,
@@ -1519,6 +1533,7 @@ fn scoring_record_fills_each_field_the_caller_left_default() {
         inner_restarts: 5,
         inner_screen: 8,
         inner_twin_seed: false,
+        inner_kick: crate::types::InnerKick::Always, // off-default and off the record
         mu_referencing: false,
         n_agq: 6,
         inner_optimizer: InnerOptimizer::NelderMead,
@@ -1539,6 +1554,7 @@ fn scoring_record_fills_each_field_the_caller_left_default() {
         inner_restarts: _,
         inner_screen: _,
         inner_twin_seed: _,
+        inner_kick: _,
         mu_referencing: _,
         n_agq: _,
         inner_optimizer: _,
@@ -1566,6 +1582,7 @@ fn scoring_record_fills_each_field_the_caller_left_default() {
     field!(inner_restarts);
     field!(inner_screen);
     field!(inner_twin_seed);
+    field!(inner_kick);
     field!(mu_referencing);
     field!(n_agq);
     field!(inner_optimizer);
@@ -1604,7 +1621,7 @@ fn gradient_method_record_is_the_union_with_the_caller() {
 }
 
 /// #1860 review r1 #2: `ScoringSettings` is serialised inside `FitResult` itself (the fit JSON
-/// `read_fit_estimates` reads, the ferx-tools search journal), not only through the `.fitrx`
+/// `read_fit_estimates` reads, the ferx-search journal), not only through the `.fitrx`
 /// wire. A `FitResult` written before #1835 has no `gradient_method` in either record and must
 /// still deserialise, reading `Auto` in both. The fixture records `Fd`, so a key that was
 /// silently not written cannot pass as the default. Mutation: drop
@@ -1613,7 +1630,7 @@ fn gradient_method_record_is_the_union_with_the_caller() {
 fn a_fit_result_without_gradient_method_deserialises_as_auto() {
     let mut fit = crate::types::test_helpers::minimal_fit_result();
     fit.scoring_settings = Some(off_default_scoring());
-    fit.sir_settings = Some(crate::estimation::sir::SirSettings {
+    fit.sir_settings = Some(crate::estimation::sir_settings::SirSettings {
         scoring: off_default_scoring(),
         ..Default::default()
     });
@@ -1679,6 +1696,7 @@ fn overwrite_replaces_every_field_where_with_scoring_record_keeps_the_callers() 
         inner_restarts: _,
         inner_screen: _,
         inner_twin_seed: _,
+        inner_kick: _,
         mu_referencing: _,
         n_agq: _,
         inner_optimizer: _,
@@ -1745,7 +1763,7 @@ fn resolve_scoring_options_prefers_the_fits_record_then_the_sir_records() {
     let sir_rec = ScoringSettings { inner_maxiter: 99, ..off_default_scoring() };
     let mut fit = crate::types::test_helpers::minimal_fit_result();
     fit.scoring_settings = Some(fit_rec.clone());
-    fit.sir_settings = Some(crate::estimation::sir::SirSettings {
+    fit.sir_settings = Some(crate::estimation::sir_settings::SirSettings {
         scoring: sir_rec.clone(),
         ..Default::default()
     });
@@ -2192,7 +2210,7 @@ fn unrecorded_fd_route_note_clauses() {
     let auto = crate::types::test_helpers::parsed_analytical_model(GradientMethod::Auto);
     let stamped = crate::types::test_helpers::parsed_analytical_model(GradientMethod::Fd);
     assert!(
-        crate::estimation::inner_optimizer::inner_reports_analytic_model(&auto),
+        crate::estimation::inner_settings::inner_reports_analytic_model(&auto),
         "premise: the fixture is in analytic inner scope"
     );
 
@@ -2220,4 +2238,74 @@ fn unrecorded_fd_route_note_clauses() {
         assert!(!note(fd, fd, &auto, false), "a resolved gradient_method = fd");
         assert!(!note(fd, fd, &auto, true), "…takes a carried-over copy off");
     }
+}
+
+/// #3565: `ScoringSettings::ode_options` carries each of the record's six ODE fields over the
+/// caller's options, each checked by name after its premise (record ≠ caller), and keeps
+/// every other field the caller's. A swapped field reddens its own line.
+#[test]
+fn ode_options_carries_the_six_ode_fields_of_the_record() {
+    use crate::ode::OdeMethod;
+    let rec = off_default_scoring();
+    let caller = FitOptions {
+        ode_reltol: 1e-3,
+        ode_abstol: 1e-3,
+        ode_max_steps: 5,
+        ode_method: OdeMethod::Vern7,
+        ode_stiff_abort_after: Some(3),
+        ode_auto_switch: true,
+        inner_tol: 0.5,
+        ..FitOptions::default()
+    };
+    let out = rec.ode_options(&caller);
+    macro_rules! carried {
+        ($($f:ident),*) => {$(
+            assert_ne!(caller.$f, rec.$f, concat!("premise: ", stringify!($f)));
+            assert_eq!(out.$f, rec.$f, stringify!($f));
+        )*};
+    }
+    carried!(
+        ode_reltol,
+        ode_abstol,
+        ode_max_steps,
+        ode_method,
+        ode_stiff_abort_after,
+        ode_auto_switch
+    );
+    assert_eq!(out.inner_tol, caller.inner_tol, "a non-ODE field is the caller's");
+}
+
+/// #3565: the record's `ode_abstol` is the one that ran (`of_run`), so `ode_options` marks it
+/// set and the armed override carries it also at the default value, where a model file's own
+/// would otherwise win. The straddle: unmarked default options carry none.
+#[test]
+fn ode_options_marks_a_default_valued_abstol_as_set() {
+    let default = FitOptions::default();
+    assert_eq!(default.ode_solver_override().abstol, None, "premise: a default is no opinion");
+    let rec = ScoringSettings::default();
+    assert_eq!(rec.ode_abstol, default.ode_abstol, "premise: the record holds the default");
+    let out = rec.ode_options(&default);
+    assert_eq!(out.ode_solver_override().abstol, Some(default.ode_abstol));
+    let twice = rec.ode_options(&out);
+    assert_eq!(twice.user_set_keys, out.user_set_keys, "the key is pushed once");
+}
+
+/// #3565: `with_scoring_record` marks the recorded `ode_abstol` set, so a post-hoc step
+/// (`run_covariance`, `run_sir`) arms it also at the default value, over a model file's own.
+/// Straddle: the caller's default options alone carry none. A caller who set the key keeps
+/// theirs.
+#[test]
+fn with_scoring_record_marks_the_recorded_abstol_set() {
+    let caller = FitOptions::default();
+    assert_eq!(caller.ode_solver_override().abstol, None, "premise: a default is no opinion");
+    let rec = ScoringSettings::default();
+    let out = with_scoring_record(Some(&rec), &caller);
+    assert_eq!(out.ode_solver_override().abstol, Some(rec.ode_abstol));
+
+    let mut set = FitOptions::default();
+    crate::parser::model_parser::apply_fit_option(&mut set, "ode_abstol", "1e-6").unwrap();
+    let rec = ScoringSettings { ode_abstol: 1e-9, ..ScoringSettings::default() };
+    let out = with_scoring_record(Some(&rec), &set);
+    assert_eq!(out.ode_abstol, 1e-6, "the caller's explicit key wins");
+    assert_eq!(out.user_set_keys.iter().filter(|k| *k == "ode_abstol").count(), 1);
 }

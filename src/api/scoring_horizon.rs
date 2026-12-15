@@ -24,6 +24,8 @@
 //!
 //! That route change is the one way the view moves a result by more than rounding: two routes
 //! break an integrated walk at different records, so they agree only to solver tolerance.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use std::borrow::Cow;
 
@@ -71,9 +73,10 @@ fn last_scored_time(subject: &Subject) -> Option<f64> {
 /// observation it acts on it. One listed after it sits a ULP later, moved there by the
 /// reader, so it goes, and the observation never read it.
 ///
-/// A non-Gaussian record is not on the engines' record timeline. The parameters of the
-/// interval holding it come from the record that closes the interval, the first record
-/// after it, so a subject with such records keeps that one too.
+/// A non-Gaussian record ahead of every other record is not on the engines' record timeline
+/// (#2368: after one, it is). The parameters of the interval holding it come from the record
+/// that closes the interval, the first record after it, so a subject with such records keeps
+/// that one too: needed for a leading one, harmless for the rest.
 fn cutoff(subject: &Subject) -> Option<f64> {
     let horizon = last_scored_time(subject)?;
     if subject.obs_records.is_empty() {
@@ -117,6 +120,12 @@ fn cut_occasions(occasions: &mut Vec<u32>, keep: usize) {
     occasions.extend(tail.into_iter().filter(|&occ| seen.insert(occ)));
 }
 
+/// How many leading doses reach the first dose of the restart period holding `cutoff`
+/// (#3612): after a reset that restarts `TIME`, `TAD` and `TAFD` read that dose instead.
+fn through_period_first_dose(subject: &Subject, cutoff: f64) -> usize {
+    subject.period_first_dose(cutoff).map_or(0, |i| i + 1)
+}
+
 /// How many leading doses reach `subject`'s earliest one.
 fn through_earliest_dose(subject: &Subject) -> usize {
     subject
@@ -140,12 +149,15 @@ struct Kept {
 /// The earliest dose always stays: `TAD` and `TAFD` read it before it arrives
 /// (`tad_anchor_for`, `earliest_dose_time`), and a subject with only pre-dose observations
 /// would otherwise lose that anchor. It is the earliest record, not the first listed, for a
-/// subject built in memory. With no lag that is also the earliest arrival.
+/// subject built in memory. With no lag that is also the earliest arrival. After a reset
+/// that restarts `TIME` the clocks read the restart period's first dose instead, which
+/// stays for the same reason.
 fn kept_records(subject: &Subject) -> Option<Kept> {
     let cutoff = cutoff(subject)?;
     let kept = Kept {
         doses: kept_prefix(subject.doses.iter().map(|d| d.time), cutoff)
-            .max(through_earliest_dose(subject)),
+            .max(through_earliest_dose(subject))
+            .max(through_period_first_dose(subject, cutoff)),
         pk_only: kept_prefix(subject.pk_only_times.iter().copied(), cutoff),
         resets: kept_prefix(subject.reset_times.iter().copied(), cutoff),
     };
@@ -170,6 +182,9 @@ fn cut_subject(subject: &mut Subject, kept: Kept) {
     subject.cmt_toggles.retain(|c| c.pk_only < kept.pk_only);
 
     subject.reset_times.truncate(kept.resets);
+    // Every restart is a reset row (`Subject::period_bounds`).
+    let resets = &subject.reset_times;
+    subject.restart_times.retain(|r| resets.contains(r));
     subject.reset_covariates.truncate(kept.resets);
     cut_occasions(&mut subject.reset_occasions, kept.resets);
 }

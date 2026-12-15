@@ -1,0 +1,32 @@
+# Placebo-corrected crossover variant of the concentration-QTc model (#3163) — the ferx
+# twin of cqtc_dd.ctl, and the model of the ferx-r C-QTc scenario vignette.
+#
+#   ddQTcF = (TVINT + BLFX*BLC + ETA_INT) + (SLOPE + ETA_SLOPE)*CONC + eps
+#
+# ddQTcF is the drug dQTcF minus the same subject's time-matched placebo dQTcF, so the
+# treatment and time terms of Eq. 1 are already subtracted out (Garnett et al. 2018,
+# Table 4). Data: cqtc_dd_dofetilide.csv (built by cqtc_prep.R).
+
+[parameters]
+  theta TVINT(0.1, -50.0, 50.0)
+  theta SLOPE(20.0, -50.0, 100.0)
+  theta BLFX(0.01, -2.0, 2.0)
+
+  omega ETA_INT ~ 100.0 (variance)
+  omega ETA_SLOPE ~ 10.0 (variance)
+
+  sigma ADD ~ 100.0 (variance)
+
+[individual_parameters]
+  INT = TVINT + BLFX*BLC + ETA_INT
+  SL  = SLOPE + ETA_SLOPE
+
+[structural_model]
+  y = INT + SL*CONC
+
+[error_model]
+  DV ~ additive(ADD)
+
+[fit_options]
+  method     = foce
+  covariance = true

@@ -10,6 +10,8 @@
 //! propensity-matched pool's η, κ), `simulate_adaptive` (η, κ, and the verifier's κ
 //! re-draw) and the NPDE reference (η, κ). Each was killed by pointing that one site
 //! back at `.chol`; the PR body lists which test died for which site.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use super::*;
 use crate::parser::model_parser::parse_model_string;
@@ -53,6 +55,8 @@ fn model_src(omegas: &str, cl: &str, v: &str) -> String {
 }
 
 fn model(omegas: &str, cl: &str, v: &str) -> CompiledModel {
+    // These tests carry a `0 FIX` η through Ω (#1605, #2072); the parser would drop it (#3150).
+    let _keep = crate::parser::model_parser::KeepZeroFixEtas::on();
     parse_model_string(&model_src(omegas, cl, v)).expect("#1605 fixture parses")
 }
 
@@ -141,7 +145,7 @@ fn assert_rows_bit_equal(
 #[test]
 fn positive_definite_omega_draws_from_chol_unchanged() {
     let om = OmegaMatrix::from_diagonal(&[0.09, 0.04], vec!["A".into(), "B".into()]);
-    assert!(om.sim_chol.is_none());
+    assert!(om.sim_chol().is_none());
     let f = om.sim_draw_factor(Some(&om), &[true, true]);
     assert!(std::ptr::eq(&*f, &om.chol), "a PD Ω must borrow `chol`, not rebuild it");
 }
@@ -149,10 +153,11 @@ fn positive_definite_omega_draws_from_chol_unchanged() {
 #[test]
 fn structural_zero_leaves_the_fit_matrices_regularised_and_the_draw_exact() {
     let om = OmegaMatrix::from_diagonal(&[0.0, 0.09], vec!["ZERO".into(), "V".into()]);
-    // The fit path is untouched: `matrix`, `chol`, `inv`, `log_det` still describe the
-    // regularised Ω, exactly as at 3b88da7f.
+    // The fit path: `matrix`, `chol`, `inv`, `log_det` describe the regularised Ω. The floor is
+    // the zero's alone since #3150: the other η keeps its declared variance (it used to
+    // carry `+ 1e-8`, as at 3b88da7f).
     assert_eq!(om.matrix[(0, 0)], 1e-8);
-    assert_eq!(om.matrix[(1, 1)], 0.09 + 1e-8);
+    assert_eq!(om.matrix[(1, 1)], 0.09);
     assert_eq!(om.chol[(0, 0)], 1e-8f64.sqrt());
     // The draw is not: the zero row is exactly 0, the other η exactly its declared sd.
     let f = om.sim_draw_factor(None, &[]);
@@ -182,8 +187,27 @@ fn indefinite_omega_without_a_zero_row_keeps_drawing_from_chol() {
     // so the draw falls back to the regularised `chol` as before.
     let m = DMatrix::from_row_slice(2, 2, &[0.0, 0.01, 0.01, 0.09]);
     let om = OmegaMatrix::from_matrix(m, vec!["A".into(), "B".into()], false);
-    assert!(om.sim_chol.is_none());
+    assert!(om.sim_chol().is_none());
     assert!(std::ptr::eq(&*om.sim_draw_factor(None, &[]), &om.chol));
+}
+
+/// #3150 (B): when structural zeros alone make Ω singular, the `1e-8` floor goes on the zero
+/// diagonals only. A `0 FIX` placeholder that stays used to add `1e-8` to every other η's
+/// variance too. A failure that is not a structural zero keeps the eigenvalue floor on all.
+#[test]
+fn the_floor_of_a_structural_zero_lands_on_its_own_diagonal_only() {
+    let names = || vec!["A".into(), "B".into(), "C".into()];
+    let om = OmegaMatrix::from_diagonal(&[0.09, 0.0, 0.04], names());
+    assert_eq!(
+        [om.matrix[(0, 0)], om.matrix[(1, 1)], om.matrix[(2, 2)]],
+        [0.09, 1e-8, 0.04],
+        "only the zero is floored"
+    );
+    assert!(om.matrix[(0, 1)] == 0.0 && om.matrix[(1, 2)] == 0.0);
+    // Not a structural zero: a non-PD Ω with no all-zero row takes the eigenvalue floor, on all.
+    let not_pd = nalgebra::DMatrix::from_row_slice(2, 2, &[0.04, 0.09, 0.09, 0.04]);
+    let om = OmegaMatrix::from_matrix(not_pd, vec!["A".into(), "B".into()], false);
+    assert!(om.matrix[(0, 0)] > 0.04 && om.matrix[(1, 1)] > 0.04, "{:?}", om.matrix);
 }
 
 #[test]
@@ -209,7 +233,7 @@ fn a_fit_carried_fix_zero_is_recovered_from_the_declaration() {
 
     // (a) through the fit's own pack/unpack: `from_chol_factor`, no `sim_chol`.
     let fitted = unpack_params(&pack_params(declared), declared);
-    assert!(fitted.omega.sim_chol.is_none());
+    assert!(fitted.omega.sim_chol().is_none());
     assert!(fitted.omega.matrix[(0, 0)] > 0.0, "the fit carries the floor, not 0");
     // How far the unpack path lands from the floor: `exp(ln 1e-4)²` is 10 ULP above 1e-8
     // (measured, macOS arm64 and Linux aarch64). `SIM_ZERO_RECOVERY_CEILING` (2e-8) clears
@@ -317,7 +341,11 @@ fn simulate_with_uncertainty_draws_a_fit_carried_fix_zero_as_zero() {
         // An ordinary σ: the shared 1e-10 sits below the σ rail, where the asymptotic
         // sampler rejects every draw. σ never reaches IPRED.
         .replace("sigma PROP ~ 1e-10 (sd)", "sigma PROP ~ 0.04");
-    let m = parse_model_string(&src).expect("#1605 FIX-θ fixture parses");
+    // The placeholder is the model's only η, which the parser would remove (#3381).
+    let m = {
+        let _keep = crate::parser::model_parser::KeepZeroFixEtas::on();
+        parse_model_string(&src).expect("#1605 FIX-θ fixture parses")
+    };
     let fit = super::simulate_with_uncertainty_tests::synthetic_fit(&m.default_params);
     // The fit carries the floor, not 0 — so this run reaches the recovery branch, not
     // `sim_chol`.
@@ -506,7 +534,7 @@ fn assert_npde_at_top_clamp(consumer: &str, m: &CompiledModel) {
         pred[&("1".to_string(), t.to_bits())] * (1.0 + 2e-5)
     });
     let scores =
-        crate::stats::npde::compute_npde_npd(m, &pop, &m.default_params, 400, Some(3), None)
+        crate::stats::npde::compute_npde_npd(m, &pop, &m.default_params, 400, Some(3), None, None)
             .expect("compute_npde_npd runs");
     for (i, s) in scores.iter().enumerate() {
         for &npd in &s.npd {

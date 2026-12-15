@@ -36,15 +36,7 @@ fn hold_at_48() -> impl FnMut(&ControllerCtx) -> Vec<DoseAction> {
 /// The BSV η and per-decision κ a seeded run draws for subject "1", replicate 1 (the
 /// derivation of `adaptive_iov_matches_predict_iov_with_reconstructed_kappa`).
 fn drawn_eta_and_kappas(model: &CompiledModel, seed: u64) -> (Vec<f64>, Vec<Vec<f64>>) {
-    use rand::SeedableRng;
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
-    let z: Vec<f64> = (0..model.n_eta).map(|_| rng.sample(normal)).collect();
-    let eta: Vec<f64> = (&model.default_params.omega.chol
-        * nalgebra::DVector::from_column_slice(&z))
-    .iter()
-    .copied()
-    .collect();
+    let eta = super::adaptive_sim_tests::reconstruct_eta_bsv(model, seed, "1");
     let omega_iov = model.default_params.omega_iov.as_ref().expect("omega_iov");
     let base = crate::sim::adaptive::subject_kappa_base_seed(seed, "1", 1);
     let kappas = (0..DECISIONS.len())

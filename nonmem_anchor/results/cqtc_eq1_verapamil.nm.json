@@ -1,0 +1,118 @@
+{
+ "nonmem_version": "7.5.1",
+ "data_file": "cqtc_eq1_verapamil.csv",
+ "data_records": 660,
+ "observations": 660,
+ "individuals": 22,
+ "nmtran_warnings": [2],
+ "markers": [
+  "MINIMIZATION TERMINATED",
+  "ROUNDING ERRORS"
+ ],
+ "steps": [
+  {
+   "method": "First Order Conditional Estimation",
+   "objv": 3090.911,
+   "objv_without_constant": 3090.910886936334,
+   "objv_with_constant": 4303.909750766502,
+   "function_evaluations": 3330,
+   "etabar": [
+    [-0.012788, 0.0011044]
+   ],
+   "etabar_se": [
+    [2.2436, 1.2797]
+   ],
+   "p_val": [
+    [0.99545, 0.99931]
+   ],
+   "etashrinksd": [
+    [0.86435, 10.805]
+   ],
+   "etashrinkvr": [
+    [1.7212, 20.443]
+   ],
+   "ebvshrinksd": [
+    [0.64056, 10.593]
+   ],
+   "ebvshrinkvr": [
+    [1.277, 20.063]
+   ],
+   "relativeinf": [
+    [99.626, 78.33]
+   ],
+   "epsshrinksd": [
+    [3.0075]
+   ],
+   "epsshrinkvr": [
+    [5.9245]
+   ],
+   "final": {
+    "theta": [-8.9, 2.21, 1.9, -0.677, 3.94, 2.06, 6.48, 5.54, 3.11, -0.135, 1.59, -0.309, 1.32, 0.19, -0.571, -3.68, -2.57, 1.8],
+    "omega": {
+     "ETA1": [113.0],
+     "ETA2": [-24.4, 45.3]
+    },
+    "sigma": {
+     "EPS1": [32.2]
+    }
+   },
+   "standard_error": {
+    "theta": [2.44, 0.665, 1.87, 0.0486, 1.23, 1.22, 1.22, 1.22, 1.22, 1.23, 1.23, 1.25, 1.25, 1.26, 1.27, 1.28, 1.28, 1.28],
+    "omega": {
+     "ETA1": [37.8],
+     "ETA2": [17.8, 17.6]
+    },
+    "sigma": {
+     "EPS1": [1.84]
+    }
+   },
+   "markers": [
+    "MINIMIZATION TERMINATED",
+    "ROUNDING ERRORS"
+   ]
+  }
+ ],
+ "control_stream_as_run": [
+  "$PROBLEM Concentration-QTc white-paper model (Garnett 2018 Eq. 1), verapamil (#3163)",
+  "; dQTcF = (TH1+ETA1) + TH2*TRT + (TH3+ETA2)*CONC + TIME(categorical) + TH4*BLC + EPS1",
+  "; Drug and placebo periods of the PhysioNet ECGRDVQ crossover; T2..T15 are the",
+  "; 0/1 indicators of the nominal post-dose times after 0.5 h (the reference level).",
+  "; Data: cqtc_eq1_verapamil.csv, built by cqtc_prep.R. ferx twin: cqtc_eq1_fit.ferx",
+  "; (same equation, same initial estimates and bounds).",
+  "$INPUT ID TIME DV MDV TRT CONC BLC T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 T13 T14 T15",
+  "$DATA cqtc_eq1_verapamil.csv IGNORE=@",
+  "",
+  "$PRED",
+  "INT = THETA(1) + ETA(1)",
+  "SL  = THETA(3) + ETA(2)",
+  "TFX = THETA(5)*T2 + THETA(6)*T3 + THETA(7)*T4 + THETA(8)*T5 + THETA(9)*T6",
+  "TFX = TFX + THETA(10)*T7 + THETA(11)*T8 + THETA(12)*T9 + THETA(13)*T10",
+  "TFX = TFX + THETA(14)*T11 + THETA(15)*T12 + THETA(16)*T13 + THETA(17)*T14",
+  "TFX = TFX + THETA(18)*T15",
+  "Y = INT + THETA(2)*TRT + SL*CONC + TFX + THETA(4)*BLC + EPS(1)",
+  "",
+  "$THETA (-100, -10, 100)    ; TVINT",
+  "$THETA (-100, 1, 100)      ; TRTFX",
+  "$THETA (-1000, 20, 1000)   ; SLOPE",
+  "$THETA (-5, -0.3, 5)       ; BLFX",
+  "$THETA (-100, 5, 100)      ; TM2",
+  "$THETA (-100, 5, 100)      ; TM3",
+  "$THETA (-100, 5, 100)      ; TM4",
+  "$THETA (-100, 5, 100)      ; TM5",
+  "$THETA (-100, 5, 100)      ; TM6",
+  "$THETA (-100, 5, 100)      ; TM7",
+  "$THETA (-100, 5, 100)      ; TM8",
+  "$THETA (-100, 5, 100)      ; TM9",
+  "$THETA (-100, 5, 100)      ; TM10",
+  "$THETA (-100, 5, 100)      ; TM11",
+  "$THETA (-100, 5, 100)      ; TM12",
+  "$THETA (-100, 5, 100)      ; TM13",
+  "$THETA (-100, 5, 100)      ; TM14",
+  "$THETA (-100, 5, 100)      ; TM15",
+  "$OMEGA BLOCK(2) 40 -1 40  ; ETA_INT, ETA_SLOPE",
+  "$SIGMA 60           ; ADD (variance)",
+  "",
+  "$ESTIMATION METHOD=1 SLOW MAXEVAL=9999 PRINT=5 NOABORT SIGDIGITS=4",
+  "$COVARIANCE MATRIX=R UNCONDITIONAL"
+ ]
+}

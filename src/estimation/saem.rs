@@ -1,3 +1,7 @@
+pub(crate) use crate::estimation::saem_settings::{sanitize_scale_deadband, SAEM_N_MH_STEPS_AUTO};
+#[allow(unused_imports)]
+use ferx_model::internal::*;
+
 /// SAEM (Stochastic Approximation EM) for NLME population parameter estimation.
 ///
 /// Reference: Delyon, Lavielle, Moulines (1999) Annals of Statistics 94–128.
@@ -5,7 +9,9 @@
 ///
 /// Two-phase step-size schedule (Monolix convention):
 ///   Phase 1 (exploration, k ≤ K1):  γₖ = 1          — rapid basin convergence
-///   Phase 2 (convergence, k > K1):  γₖ = 1/(k−K1)   — almost-sure convergence to MLE
+///   Phase 2 (convergence, k > K1):  γₖ = (k−K1)^-α  — almost-sure convergence to MLE
+///                                   (α = `saem_step_exponent`, default 0.6; α = 1
+///                                   is the classical 1/(k−K1), #3433)
 use crate::estimation::covariate_mu_ref::GroupStepInput;
 use crate::estimation::fixed_eta_gradient::{
     obs_nll_subject_into_iov, obs_nll_subject_into_iov_memo, obs_nll_subject_score,
@@ -287,52 +293,6 @@ fn rm_scale_update(scale: f64, rate: f64, target: f64, k: usize, lo: f64, hi: f6
     (scale.ln() + step).exp().clamp(lo, hi)
 }
 
-/// Sanitise the `scale_deadband` fit option at its point of use.
-///
-/// The parser validates what a user *types*, but `FitOptions` is public — the
-/// ferx-r glue, `ferx-tools`, a test, any embedder can build one directly and
-/// never pass through that validator (#1479 review). The failure mode is the
-/// worst one this option has: `Some((0.0, 1.0))` puts every attainable
-/// acceptance rate inside the band, so [`inside_scale_deadband`] answers `true`
-/// on every iteration and **both scale controllers freeze for the whole fit**
-/// — silently, and with the Robbins-Monro rule now on by default.
-///
-/// Returns `Some(substituted)` when the band had to be changed, so the caller
-/// can warn, and `None` when it was already in contract — the same shape as
-/// [`sanitize_mstep_damping`]. The rules, applied in this order:
-///
-/// 1. a non-finite end drops the band (`NaN` already compares `false`
-///    everywhere, but `(-inf, inf)` would freeze the fit);
-/// 2. ends are clamped into `[0, 1]`, which is where an acceptance rate lives,
-///    so `(-0.1, 0.5)` means what it looks like rather than being refused;
-/// 3. an empty or reversed band (`lo >= hi` after clamping) drops to `None`,
-///    matching the parser's `lo == hi` normalisation — an interval containing
-///    nothing cannot skip anything;
-/// 4. a band covering all of `[0, 1]` drops to `None`, which is the *rule
-///    without the band* rather than the frozen fit it would otherwise be.
-///
-/// Rule 4 is the one place the two front ends differ, and deliberately: a model
-/// file saying `scale_deadband = 0,1` is **rejected** so the user fixes the
-/// typo, while a Rust caller gets the band dropped and a warning. Neither
-/// freezes, which is the property that matters; erroring out of `run_saem` on a
-/// field an embedder may have defaulted badly would turn a recoverable
-/// misconfiguration into a failed fit.
-pub(crate) fn sanitize_scale_deadband(band: Option<(f64, f64)>) -> Option<Option<(f64, f64)>> {
-    let (lo, hi) = band?;
-    if !lo.is_finite() || !hi.is_finite() {
-        return Some(None);
-    }
-    let (clo, chi) = (lo.clamp(0.0, 1.0), hi.clamp(0.0, 1.0));
-    if clo >= chi || (clo <= 0.0 && chi >= 1.0) {
-        return Some(None);
-    }
-    if clo == lo && chi == hi {
-        None
-    } else {
-        Some(Some((clo, chi)))
-    }
-}
-
 /// Whether `rate` sits inside the [`FitOptions::saem_scale_deadband`] band, in
 /// which case the Robbins-Monro step above is **skipped** and the scale is left
 /// bit-for-bit unchanged.
@@ -419,7 +379,8 @@ const SAEM_RUV_OMEGA_LN_GROWTH: f64 = 3.0;
 /// (1.0 in exploration), but Ω is averaged at no more than this rate so a single
 /// un-equilibrated MCMC draw cannot overwrite a correlated Ω and trigger the
 /// rank-1 collapse feedback. In the convergence phase the cap is lifted and Ω
-/// uses the full decaying γ = 1/(k−k1), the same Robbins-Monro schedule as θ.
+/// uses the full decaying γ = (k−k1)^-α (`saem_step_exponent`), the same
+/// Robbins-Monro schedule as θ.
 const OMEGA_SA_MAX_STEP: f64 = 0.1;
 
 /// Maximum per-iteration stochastic-approximation step for the **residual σ**
@@ -449,14 +410,15 @@ const OMEGA_SA_MAX_STEP: f64 = 0.1;
 /// * Exploration (`γ = 1`) would otherwise be pure assignment, and σ feeds
 ///   straight back into the next E-step's posterior — the same feedback the Ω
 ///   cap exists to break, here on the residual side.
-/// * The first convergence iteration (`γ = 1/(k−k1) = 1` at `k = k1+1`) would
+/// * The first convergence iteration (`γ = (k−k1)^-α = 1` at `k = k1+1`) would
 ///   otherwise overwrite the whole exploration average with a single draw. Ω
 ///   accepts that hand-off deliberately, because `(1/N)Σηηᵀ` over N subjects is
 ///   a well-determined statistic; the σ maximiser of a minority component is
-///   not, so σ does not get the same treatment. The cap only binds for the first
-///   five convergence iterations — beyond `k − k1 = 5`, `1/(k−k1) < 0.2` and the
-///   full decaying Robbins-Monro schedule takes over unchanged, which is what
-///   the SA estimate needs to settle.
+///   not, so σ does not get the same treatment. The cap only binds while
+///   `(k−k1)^-α > 0.2` — the first 14 convergence iterations at the default
+///   `α = 0.6`, the first 4 at `α = 1` — after which the full decaying
+///   Robbins-Monro schedule takes over unchanged, which is what the SA estimate
+///   needs to settle.
 ///
 /// **The value is measured, not inherited from [`OMEGA_SA_MAX_STEP`].** A cap is
 /// a trade: it is what makes the estimate an average, and it is also what makes
@@ -692,11 +654,11 @@ fn damps_numerical_mstep(
 /// * Exploration → capped at the `mstep_damping` value, the θ-side counterpart
 ///   of the [`OMEGA_SA_MAX_STEP`] cap on Ω. The default [`MSTEP_SA_MAX_STEP`]
 ///   is `1.0`, i.e. no cap (#1415).
-/// * Convergence → the full decaying `γ = 1/(k−k1)`, same schedule as Ω.
+/// * Convergence → the full decaying `γ = (k−k1)^-α`, same schedule as Ω.
 ///
 /// **`cap >= 1.0` is a sentinel, not a cap value.** It disables the damping in
 /// *both* phases, so the option is deliberately discontinuous at 1.0: `0.999`
-/// still buys the full convergence schedule `γ = 1/(k−k1)`, and `1.0` buys none
+/// still buys the full convergence schedule `γ = (k−k1)^-α`, and `1.0` buys none
 /// of it. There is no way to spell "cap exploration a little, leave convergence
 /// alone" — `cap` only ever governs exploration — and "off" has to restore the
 /// whole pre-#1011 trajectory to be worth having (lifting only the exploration
@@ -704,7 +666,7 @@ fn damps_numerical_mstep(
 /// unit test below pins that regression).
 ///
 /// **The first convergence iteration is undamped.** At `k = k1 + 1`,
-/// `γ = 1/(k−k1) = 1.0`, so the exploration-accumulated θ/σ is overwritten by
+/// `γ = (k−k1)^-α = 1.0`, so the exploration-accumulated θ/σ is overwritten by
 /// that iteration's maximiser — the same assignment the damping exists to avoid.
 /// That is intentional and mirrors `gamma_omega`'s schedule exactly: by the end
 /// of exploration the chain is equilibrated, which is the condition the
@@ -713,7 +675,7 @@ fn damps_numerical_mstep(
 fn mstep_sa_step(numerically_estimated_theta: bool, exploring: bool, gamma: f64, cap: f64) -> f64 {
     // `cap >= 1.0` is the documented "off" switch and must restore the pre-#1011
     // assignment in **both** phases. Returning `gamma` in convergence would still
-    // damp at `1/(k−k1)`, so "off" has to short-circuit here rather than rely on
+    // damp at `(k−k1)^-α`, so "off" has to short-circuit here rather than rely on
     // the `min` below.
     if !numerically_estimated_theta || cap >= 1.0 {
         return 1.0;
@@ -737,12 +699,14 @@ fn mstep_sa_step(numerically_estimated_theta: bool, exploring: bool, gamma: f64,
 ///   **exploration** has `γ_σ = γ_θ = cap`, unchanged from before #1445.
 /// * `mstep_damping > 0.2` (up to and including the "off" sentinel `1.0`):
 ///   exploration has `γ_θ = cap` but `γ_σ = 0.2`, so σ is the slower of the two.
-/// * **Convergence**, either way: `γ_θ = 1/(k−k1)` uncapped, `γ_σ` capped at
-///   0.2, so they differ for `k − k1 ∈ {1, 2, 3, 4}` (θ takes 1, ½, ⅓, ¼ while
-///   σ takes 0.2) and are equal from `k − k1 = 5` on, where `1/(k−k1) ≤ 0.2`.
+/// * **Convergence**, either way: `γ_θ = (k−k1)^-α` uncapped, `γ_σ` capped at
+///   0.2, so they differ while `(k−k1)^-α > 0.2` and are equal after. At the
+///   default `α = 0.6` that is `k − k1 ∈ {1, …, 14}` (θ takes 1, 0.66, 0.52, …,
+///   0.205 while σ takes 0.2), equal from `k − k1 = 15` on; at `α = 1` it is
+///   `k − k1 ∈ {1, 2, 3, 4}` (θ takes 1, ½, ⅓, ¼).
 ///
 /// So even the `iiv_on_ruv` shape is not bit-identical: it changes over exactly
-/// those four hand-off iterations.
+/// those hand-off iterations.
 ///
 /// **On [`mstep_sa_step`]'s "one γ for both components" argument.** That doc is
 /// right that `theta_sigma_mstep_light` returns a *joint* maximiser, and that
@@ -811,10 +775,10 @@ const SIGMA_CAP_RELEASE_MAX_LOG_SE: f64 = 0.1;
 /// `log_se` is [`sigma_log_se`]'s output; `None` (out of scope, not computed,
 /// or a singular block) keeps the cap on every component, which is the
 /// pre-#1464 schedule bit-for-bit. **Convergence is never released**: the
-/// hand-off cap — that `γ = 1/(k−k1) = 1` at `k = k1+1` must not overwrite
+/// hand-off cap — that `γ = (k−k1)^-α = 1` at `k = k1+1` must not overwrite
 /// the exploration average with one draw — is #1445's second half, and the
-/// #1464 measurement is of the first. It binds for four iterations either
-/// way.
+/// #1464 measurement is of the first. It binds while `(k−k1)^-α > 0.2` either
+/// way (14 iterations at the default `α = 0.6`, 4 at `α = 1`).
 fn sigma_mstep_sa_steps(
     gamma: f64, gamma_mstep: f64, exploring: bool, log_se: Option<&[f64]>, n_sigma: usize,
 ) -> Vec<f64> {
@@ -1059,8 +1023,9 @@ fn sigma_log_se(
 ///   information block is built from per-observation `∂f/∂θ` rows and variance
 ///   derivatives that are not derived for censored, hazard or dense-`R` rows.
 /// * **`[covariate_nn]`** — its θ derivatives are assembled in output space.
-/// * a **residual magnitude** (#484/#1029) — θ reaches the residual variance
-///   through a channel the closed form does not carry.
+/// * a **residual magnitude that reads a θ** (#484/#1029) — θ reaches the residual
+///   variance through a channel the closed form does not carry. A θ-free magnitude
+///   (`weight = SE`, the MBMA form) lets θ reach `V` only through `f` and is in scope (#3064).
 ///
 /// **FREM is in scope** (#1421). Its covariate pseudo-observations predict
 /// `θ_cov + η_cov` with variance `σ_cov²`, so their `∂f/∂θ` is an ordinary
@@ -1101,9 +1066,9 @@ fn information_scope_gap(model: &CompiledModel) -> Option<&'static str> {
     if !model.covariate_nns.is_empty() {
         return Some("the model has a `[covariate_nn]` block");
     }
-    // A θ-free magnitude (`weight = SE`, the MBMA form) is a per-observation constant, and the
+    // A θ-free magnitude (`weight = SE`, the MBMA form) lets θ reach `V` only through `f`, and the
     // information stays exact (#3064).
-    if model.ruv_magnitude_reads_theta() {
+    if model.has_theta_dependent_ruv_magnitude() {
         return Some("the residual error carries a magnitude term that reads a θ");
     }
     None
@@ -1697,6 +1662,117 @@ pub(crate) fn floor_omega_diagonal(omega_mat: &mut DMatrix<f64>, omega_fixed: &[
     }
 }
 
+/// Half-width, on `log a`, of the central differences behind the PX-SAEM Newton step
+/// (#3495). The step settles where `f(u − h) = f(u + h)`, which is off the data's
+/// minimum by `O(h²)`: measured 1.2e-3 in `log a` at `h = 0.05` on the
+/// `saem_px_tests` fixture. Small enough for that, large against ODE-tolerance noise
+/// in a population −log L (`h²` times a curvature of order N).
+const PX_LOG_SCALE_H: f64 = 0.01;
+
+/// Largest `|log a|` one PX-SAEM step may propose, before the SA step multiplies it
+/// (#3495). A guard against a near-flat curvature, not a tuning knob: at the Ω cap of
+/// exploration a step proposes at most `exp(0.1·0.5) ≈ 1.05` on the scale of η.
+const PX_MAX_LOG_SCALE: f64 = 0.5;
+
+/// Why `saem_px` cannot run on this model at all, or `None` (#3495). The expansion is
+/// derived for one η per subject entering through `φ = μ + a·η`; a κ, a class draw, or a
+/// FREM covariate η would each need its own derivation.
+fn px_scope_gap(model: &CompiledModel, is_mixture: bool) -> Option<&'static str> {
+    if is_mixture {
+        Some(MIXTURE_GAP)
+    } else if model.n_kappa > 0 {
+        Some("the model has inter-occasion variability")
+    } else if model.frem_config.is_some() {
+        Some("the model is a FREM model")
+    } else {
+        None
+    }
+}
+
+/// The ETAs PX-SAEM rescales, and the warning naming the ones it leaves alone (#3495).
+///
+/// Eligible: mu-referenced, by a single θ or a covariate group (`mu_ref_etas`, so its
+/// draws are centred on the typical value and scaling them scales the spread, not the
+/// location), not FIX, and with no free off-diagonal in Ω, so the rescaled Ω is `a²·ω²`
+/// on one entry and stays diagonal.
+fn px_eligible_etas(
+    eta_names: &[String], mu_ref_etas: &[usize], omega_free_mask: &DMatrix<bool>,
+    omega_fixed: &[bool], scope_gap: Option<&'static str>,
+) -> (Vec<usize>, Option<String>) {
+    if let Some(gap) = scope_gap {
+        return (Vec::new(), Some(format!("SAEM: `saem_px` is ignored because {gap}.")));
+    }
+    let n = eta_names.len();
+    let (eligible, left): (Vec<usize>, Vec<usize>) = (0..n).partition(|&j| {
+        mu_ref_etas.contains(&j)
+            && !omega_fixed.get(j).copied().unwrap_or(false)
+            && (0..n).all(|l| l == j || !omega_free_mask[(j, l)])
+    });
+    let warning = (!left.is_empty()).then(|| {
+        let names: Vec<&str> = left.iter().map(|&j| eta_names[j].as_str()).collect();
+        format!(
+            "SAEM: `saem_px` leaves {} unexpanded: it rescales only a mu-referenced, \
+             non-FIX η with no free covariance in Ω.",
+            names.join(", ")
+        )
+    });
+    (eligible, warning)
+}
+
+/// The PX-SAEM scale step for one η, as `log a`, from the data −log L at the current
+/// draws with that η scaled by `exp(−h)`, `1`, `exp(h)` (#3495).
+///
+/// A Newton step on `log a`: the slope at this iteration's draws over `curvature`, the
+/// curvature averaged across iterations at the Ω step `gamma`; clamped to
+/// [`PX_MAX_LOG_SCALE`]. The slope at `a = 1` is `−Σᵢ ηᵢ ∂φ log p(yᵢ|φᵢ)`, whose posterior
+/// expectation is `N − Σᵢ E[ηᵢ²]/ω²` (Stein), zero exactly where Ω's own score is, so the
+/// expansion adds a direction to the iteration and no new fixed point. That holds for
+/// the slope over a fixed curvature only: this iteration's own curvature grows with the
+/// spread of the same draws, and `E[slope/curvature]` is then not zero at the MLE.
+/// Measured on `rtte_exponential` (40 seeds, end of 400 exploration iterations, MLE
+/// ω² = 0.1646): ω² 0.179 with the per-draw curvature, 0.1646 with the averaged one.
+///
+/// `None` (no step; `curvature` untouched) when a value is not finite, or when the
+/// averaged curvature is not positive (the data are not convex in the scale there).
+fn px_log_scale_step(
+    f_minus: f64, f0: f64, f_plus: f64, h: f64, curvature: &mut Option<f64>, gamma: f64,
+) -> Option<f64> {
+    if !(f_minus.is_finite() && f0.is_finite() && f_plus.is_finite()) {
+        return None;
+    }
+    let now = (f_plus - 2.0 * f0 + f_minus) / (h * h);
+    let averaged = match *curvature {
+        None => now,
+        Some(c) => (1.0 - gamma) * c + gamma * now,
+    };
+    *curvature = Some(averaged);
+    if averaged.is_nan() || averaged <= 0.0 {
+        return None;
+    }
+    let slope = (f_plus - f_minus) / (2.0 * h);
+    Some((-slope / averaged).clamp(-PX_MAX_LOG_SCALE, PX_MAX_LOG_SCALE))
+}
+
+/// Map a PX-SAEM step back to the original parameters (#3495): `η_j ← a·η_j` on the
+/// current and the stored draws, and Ω's statistic `S₂ ← A S₂ A` with `A = diag(…, a, …)`,
+/// so the next Ω M-step reads `a²·ω²` on entry `j`.
+fn px_rescale_eta(
+    etas: &mut [Vec<f64>], extra_eta_draws: &mut [Vec<Vec<f64>>], s2: &mut DMatrix<f64>,
+    eta_idx: usize, log_a: f64,
+) {
+    let a = log_a.exp();
+    for e in etas.iter_mut() {
+        e[eta_idx] *= a;
+    }
+    for e in extra_eta_draws.iter_mut().flatten() {
+        e[eta_idx] *= a;
+    }
+    for l in 0..s2.nrows() {
+        s2[(eta_idx, l)] *= a;
+        s2[(l, eta_idx)] *= a;
+    }
+}
+
 struct SaemState {
     /// Per-subject current ETAs
     etas: Vec<Vec<f64>>,
@@ -1749,6 +1825,30 @@ struct SaemState {
     omega_iov_mat: DMatrix<f64>,
     /// Current sigma values
     sigma_vals: Vec<f64>,
+}
+
+/// SA step `γ_k` at 1-based outer iteration `k`: `1` through the `k1`
+/// exploration iterations, then `(k − k1)^-α` (#3433). `α = 1` is spelled
+/// `1/(k − k1)` so `saem_step_exponent = 1` reproduces the pre-#3433 default
+/// schedule bit for bit.
+fn sa_step(k: usize, k1: usize, alpha: f64) -> f64 {
+    if k <= k1 {
+        1.0
+    } else if alpha == 1.0 {
+        1.0 / (k - k1) as f64
+    } else {
+        ((k - k1) as f64).powf(-alpha)
+    }
+}
+
+/// `alpha` if it is a usable [`FitOptions::saem_step_exponent`] (in
+/// `(0.5, 1]`), else the default.
+fn sanitize_step_exponent(alpha: f64) -> f64 {
+    if alpha > 0.5 && alpha <= 1.0 {
+        alpha
+    } else {
+        FitOptions::default().saem_step_exponent
+    }
 }
 
 /// Simple Gaussian residual channel whose complete-data σ M-step has a scalar
@@ -3203,7 +3303,7 @@ fn class_sigma_subst(sigma_values: &[f64], over: &[(usize, f64)]) -> Option<Vec<
 /// Newton is an exact-curvature method: it serves exactly the models whose expected
 /// information has a closed form from the adjoint's per-observation sensitivities — the adjoint
 /// in scope, a plain Gaussian likelihood ([`information_scope_gap`]: no M3 censoring, TTE
-/// endpoint, correlated residual, `[covariate_nn]` θ or residual magnitude) and not a mixture
+/// endpoint, correlated residual, `[covariate_nn]` θ or θ-reading residual magnitude) and not a mixture
 /// (the information is not class-resolved). IOV is inside it: the adjoint records the stacked
 /// `[η | κ]`. Outside it Fisher scoring on forward-difference rows is not offered.
 pub(crate) fn newton_scope_gap(model: &CompiledModel, is_mixture: bool) -> Option<&'static str> {
@@ -4827,7 +4927,7 @@ pub(crate) fn mixture_mu_ref_means(
 /// can be used for this model.
 ///
 /// The refresh needs two exact η-derivatives: the individual-NLL η-gradient
-/// ([`crate::estimation::inner_optimizer::analytic_inner_grad_supported_model`],
+/// ([`crate::estimation::inner_settings::analytic_inner_grad_supported_model`],
 /// which the Gauss-Newton MAP steps follow) and the η-Jacobian of the
 /// predictions (`adjoint::exact_obs_grads`). Both come from the adjoint's unified
 /// recorder, so its scope (`recorder_in_scope`, read through the inner-gradient
@@ -4859,7 +4959,7 @@ pub(crate) fn imh_supported_model(model: &CompiledModel) -> bool {
         && !matches!(model.bloq_in_force(), crate::types::BloqMethod::M3)
         && !model.has_non_gaussian()
         && !model.log_transform
-        && crate::estimation::inner_optimizer::analytic_inner_grad_supported_model(model)
+        && crate::estimation::inner_settings::analytic_inner_grad_supported_model(model)
 }
 
 /// Mean observations per subject per random effect — the quantity the IMH
@@ -5124,11 +5224,6 @@ fn saem_state_to_params(
 // E-step sizing
 // ---------------------------------------------------------------------------
 
-/// Value of [`FitOptions::saem_n_mh_steps`] that selects
-/// [`auto_n_mh_steps`] — the shipped default, written `n_mh_steps = auto` in a
-/// model file.
-pub(crate) const SAEM_N_MH_STEPS_AUTO: usize = 0;
-
 /// Block proposals the automatic rule asks for per observation per random
 /// effect (issue #1459).
 const AUTO_MH_STEPS_PER_OBS_PER_ETA: f64 = 2.5;
@@ -5338,15 +5433,6 @@ pub fn run_saem(
     let mut k1 = k_max;
     let k2 = options.saem_n_convergence;
     let mut n_iter = k1 + k2;
-    let smoothing_exponent = options.saem_smoothing_exponent;
-    // The model-file parser rejects these; a `FitOptions` built in code reaches here
-    // unchecked, and 0 would skip the averaging, a negative value or NaN poisons γ.
-    if !(smoothing_exponent.is_finite() && smoothing_exponent > 0.5 && smoothing_exponent <= 1.0) {
-        return Err(format!(
-            "SAEM `saem_smoothing_exponent` must lie in (0.5, 1] (the Robbins-Monro \
-             conditions on the step 1/(k-K1)^a), got {smoothing_exponent}"
-        ));
-    }
     let mut exploration_monitor =
         crate::estimation::saem_exploration::ExplorationMonitor::default();
     let mut exploration_hit_max = false;
@@ -5509,6 +5595,16 @@ pub fn run_saem(
             crate::estimation::saem_exploration::MIN_TEST_WINDOW
         ));
     }
+    // `FitOptions` is public, so an exponent set from Rust has not been through
+    // the parser's range check (#3433).
+    let step_exponent = sanitize_step_exponent(options.saem_step_exponent);
+    if step_exponent != options.saem_step_exponent {
+        warnings.push(format!(
+            "SAEM: `saem_step_exponent` = {} is outside (0.5, 1] — using the default {} \
+             instead (#3433).",
+            options.saem_step_exponent, step_exponent
+        ));
+    }
     // Acceptance window in which the Robbins-Monro step is skipped entirely
     // (#1449). Read once here so the two call sites below cannot drift, and
     // sanitised here because `FitOptions` is public and a band built in Rust
@@ -5614,6 +5710,38 @@ pub fn run_saem(
 
     // Initialize state
     let theta_cur = init_params.theta.clone();
+    // #1716: the density groups' M-step (their Ω blocks and shape θs, by SA on the score).
+    let theta_bounds_nat: Vec<(f64, f64)> = init_params
+        .theta_lower
+        .iter()
+        .zip(&init_params.theta_upper)
+        .map(|(&lo, &hi)| (lo, hi))
+        .collect();
+    let mut density_mstep = crate::estimation::eta_density_mstep::DensityMstep::new(
+        model,
+        &init_params.omega_fixed,
+        &init_params.theta_fixed,
+        &theta_bounds_nat,
+    );
+    // A density ETA's per-class ω under a `[mixture]` override, one M-step per (class, η).
+    let mut class_density_msteps: std::collections::HashMap<
+        (usize, usize),
+        Option<crate::estimation::eta_density_mstep::DensityMstep>,
+    > = std::collections::HashMap::new();
+    // …and the κ groups', against Ω_IOV over every occasion's draw.
+    let mut kappa_density_mstep = crate::estimation::eta_density_mstep::DensityMstep::for_kappas(
+        model,
+        &init_params.kappa_fixed,
+        &init_params.theta_fixed,
+        &theta_bounds_nat,
+    );
+    let density_owned_thetas: Vec<usize> = density_mstep
+        .as_ref()
+        .map(|d| d.owned_thetas())
+        .unwrap_or_default()
+        .into_iter()
+        .chain(kappa_density_mstep.as_ref().map(|d| d.owned_thetas()).unwrap_or_default())
+        .collect();
     let omega_cur = init_params.omega.matrix.clone();
     let sigma_cur = init_params.sigma.values.clone();
     let s2 = omega_cur.clone();
@@ -5747,6 +5875,13 @@ pub fn run_saem(
             packed.exp()
         } else {
             packed
+        }
+    };
+    let pack_theta = |i: usize, t: f64| -> f64 {
+        if theta_packs_log_mask[i] {
+            t.max(1e-10).ln()
+        } else {
+            t
         }
     };
 
@@ -6108,6 +6243,25 @@ pub fn run_saem(
         ));
     }
 
+    // PX-SAEM (#3495): the ETAs whose scale the Ω step expands, decided once.
+    let px_etas: Vec<usize> = if options.saem_px {
+        let mu_ref_etas: Vec<usize> =
+            mu_ref_pairs.iter().map(|&(_, e)| e).chain(cov_group_etas.iter().copied()).collect();
+        let (etas, warning) = px_eligible_etas(
+            &init_params.omega.eta_names,
+            &mu_ref_etas,
+            &init_params.omega.free_mask,
+            &init_params.omega_fixed,
+            px_scope_gap(model, saem_mix.is_some()),
+        );
+        warnings.extend(warning);
+        etas
+    } else {
+        Vec::new()
+    };
+
+    // Each expanded η's SA-averaged data curvature in `log a` (`px_log_scale_step`).
+    let mut px_curvature: Vec<Option<f64>> = vec![None; px_etas.len()];
     let use_closed_form_mstep = options.mu_referencing
         && if saem_mix.is_some() {
             // Mixture: the class-aware shift replaces the per-θ numerical
@@ -6433,13 +6587,7 @@ pub fn run_saem(
         let isample_m1_k = if mceta_now { options.saem_mceta } else { isample_m1 };
         let n_mh_steps = if mceta_now { options.saem_mceta } else { n_mh_steps };
         let n_cw_sweeps = if mceta_now { options.saem_mceta } else { n_cw_sweeps };
-        let gamma = if k <= k1 {
-            1.0
-        } else if smoothing_exponent == 1.0 {
-            1.0 / (k - k1) as f64
-        } else {
-            1.0 / ((k - k1) as f64).powf(smoothing_exponent)
-        };
+        let gamma = sa_step(k, k1, step_exponent);
         // Damped SA step for the Ω sufficient statistic during exploration only.
         // With the full γ=1 used for θ, an undamped Ω would be overwritten each
         // exploration iteration by a single (warm-started, not-yet-equilibrated)
@@ -6449,7 +6597,7 @@ pub fn run_saem(
         // Ω learning rate during exploration averages those draws (Robbins-Monro)
         // and breaks the feedback, while θ keeps moving at full γ. In the
         // convergence phase the cap is lifted: Ω uses the full decaying
-        // γ = 1/(k−k1), the same schedule as θ, so the SA estimate settles
+        // γ = (k−k1)^-α, the same schedule as θ, so the SA estimate settles
         // correctly (the chain is equilibrated by then, so the single-draw
         // overwrite risk that motivated the cap no longer applies).
         // #1011: SA step for the numerical θ/σ M-step result, mirroring
@@ -7539,6 +7687,47 @@ pub fn run_saem(
         // snapshot), so the first Ω update after burn-in reflects the warmed-up
         // chain, not the cold-start spread.
         if k > omega_burnin {
+            // ---- PX-SAEM (#3495): expand each eligible η's scale ----
+            // The data, not the prior, decide the scale `a` of η at the current
+            // draws (`φ = μ + a·η`); mapping back rescales η and `s2`, so Ω moves
+            // by the data's step instead of EM's `1 − r` fraction of it. Damped by
+            // the Ω step, so it shares the exploration cap and decays with γ. Three
+            // population data passes per expanded η per iteration.
+            for (n, &j) in px_etas.iter().enumerate() {
+                let data_nll = |log_a: f64| -> f64 {
+                    let a = log_a.exp();
+                    let scaled: Vec<Vec<f64>> = state
+                        .etas
+                        .iter()
+                        .map(|e| {
+                            let mut e = e.clone();
+                            e[j] *= a;
+                            e
+                        })
+                        .collect();
+                    obs_nll_sum(
+                        model,
+                        population,
+                        &state.theta,
+                        &state.sigma_vals,
+                        &scaled,
+                        &schedules,
+                    )
+                };
+                let h = PX_LOG_SCALE_H;
+                let (f_minus, f0, f_plus) = (data_nll(-h), data_nll(0.0), data_nll(h));
+                if let Some(log_a) =
+                    px_log_scale_step(f_minus, f0, f_plus, h, &mut px_curvature[n], gamma_omega)
+                {
+                    px_rescale_eta(
+                        &mut state.etas,
+                        &mut extra_eta_draws,
+                        &mut state.s2,
+                        j,
+                        gamma_omega * log_a,
+                    );
+                }
+            }
             // ---- Step 3a: Omega_bsv (closed form) ----
             // Restore FIX-ed rows / columns from the template. An eta flagged FIX
             // keeps its initial variance AND its initial off-diagonal couplings
@@ -7546,7 +7735,8 @@ pub fn run_saem(
             // Letting the sufficient statistic bleed into row/col of a fixed eta
             // breaks positive-definiteness once the free-block diagonals shrink
             // during the exploration phase.
-            state.omega_mat = state.s2.clone();
+            let previous_omega = density_mstep.as_ref().map(|_| state.omega_mat.clone());
+            state.omega_mat.copy_from(&state.s2);
             // Zero structurally-absent off-diagonals. `s2 = (1/N) Σ ηη^T` always
             // produces a dense matrix; entries that aren't free parameters
             // (standalone etas, or etas from different `block_omega` declarations)
@@ -7590,13 +7780,18 @@ pub fn run_saem(
             if let (Some(k), Some(log_cap)) = (model.residual_error_eta, ruv_omega_cap) {
                 apply_ruv_omega_cap(&mut state.omega_mat, k, log_cap, &init_params.omega_fixed);
             }
+            if let Some((density, previous)) = density_mstep.as_ref().zip(previous_omega.as_ref()) {
+                density.restore_omega_blocks(&mut state.omega_mat, previous);
+            }
 
             // ---- Step 3b: Omega_iov (analytic, IOV only) ----
             // Apply the SA sufficient statistic, zeroing structural off-diagonals
             // and restoring FIX-ed kappa entries, mirroring the BSV omega treatment.
             if n_kappa > 0 {
                 if let Some(omega_iov_ref) = init_params.omega_iov.as_ref() {
-                    state.omega_iov_mat = state.s2_iov.clone();
+                    let previous_omega =
+                        kappa_density_mstep.as_ref().map(|_| state.omega_iov_mat.clone());
+                    state.omega_iov_mat.copy_from(&state.s2_iov);
                     // Zero structurally-absent off-diagonals.
                     for i in 0..n_kappa {
                         for j in 0..n_kappa {
@@ -7621,7 +7816,99 @@ pub fn run_saem(
                             state.omega_iov_mat[(i, i)] = 1e-8;
                         }
                     }
+                    if let Some((density, previous)) =
+                        kappa_density_mstep.as_ref().zip(previous_omega.as_ref())
+                    {
+                        density.restore_omega_blocks(&mut state.omega_iov_mat, previous);
+                    }
                 }
+            }
+        }
+
+        // ---- Step 3c: density groups (#1716) ----
+        // Their Ω and Ω_IOV blocks start at the previous iterate. The Gaussian
+        // sufficient-statistic update leaves those blocks alone. Their shape θs move
+        // here and nowhere else: they enter the prior only.
+        if k > omega_burnin {
+            let mut theta_nat: Vec<f64> =
+                (0..n_theta).map(|i| unpack_theta(i, log_theta[i])).collect();
+            if let Some(dm) = density_mstep.as_mut() {
+                // A `[mixture]` class override on a density ETA: the base step draws only on
+                // subjects whose class keeps the base Ω, and each override class steps its
+                // own ω on its members (the shape θ stays the base step's).
+                let over: Vec<(usize, usize)> = saem_mix
+                    .as_ref()
+                    .map(|m| {
+                        m.mp.omega_override_addr
+                            .iter()
+                            .copied()
+                            .filter(|&(_, j)| m.density_etas.contains(&j))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if over.is_empty() {
+                    dm.sa_step(
+                        model,
+                        &state.etas,
+                        &mut state.omega_mat,
+                        &mut theta_nat,
+                        gamma_omega,
+                    );
+                } else if let Some(mix) = saem_mix.as_mut() {
+                    // A group's base step leaves out only the classes that override one of
+                    // its own ETAs (#2669 review, finding 9).
+                    let classes = &mix.classes;
+                    let keep = |d: &crate::stats::eta_density::EtaDensity, i: usize| {
+                        !over.iter().any(|&(oc, j)| oc == classes[i] && d.etas().contains(&j))
+                    };
+                    dm.sa_step_where(
+                        model,
+                        &state.etas,
+                        &keep,
+                        &mut state.omega_mat,
+                        &mut theta_nat,
+                        gamma_omega,
+                    );
+                    if mix.omega_stat_active {
+                        for &(c, j) in &over {
+                            let Some(g) = model.eta_densities.iter().find(|d| d.etas() == [j])
+                            else {
+                                continue;
+                            };
+                            let st = class_density_msteps.entry((c, j)).or_insert_with(|| {
+                                crate::estimation::eta_density_mstep::DensityMstep::for_groups(
+                                    std::slice::from_ref(g),
+                                    &init_params.omega_fixed,
+                                    &vec![true; n_theta],
+                                    &theta_bounds_nat,
+                                )
+                            });
+                            let Some(st) = st.as_mut() else { continue };
+                            let members: Vec<Vec<f64>> = state
+                                .etas
+                                .iter()
+                                .zip(&mix.classes)
+                                .filter(|(_, cl)| **cl == c)
+                                .map(|(e, _)| e.clone())
+                                .collect();
+                            if members.is_empty() {
+                                continue;
+                            }
+                            let mut tmp = state.omega_mat.clone();
+                            tmp[(j, j)] = mix.s2_diag[c][j];
+                            let mut th = theta_nat.clone();
+                            st.sa_step(model, &members, &mut tmp, &mut th, gamma_omega);
+                            mix.s2_diag[c][j] = tmp[(j, j)];
+                        }
+                    }
+                }
+            }
+            if let Some(dm) = kappa_density_mstep.as_mut() {
+                let kdraws: Vec<Vec<f64>> = state.kappas.iter().flatten().cloned().collect();
+                dm.sa_step(model, &kdraws, &mut state.omega_iov_mat, &mut theta_nat, gamma_omega);
+            }
+            for &t in &density_owned_thetas {
+                log_theta[t] = pack_theta(t, theta_nat[t]);
             }
         }
 
@@ -7691,6 +7978,11 @@ pub fn run_saem(
                 // for the rest of this iteration's NLL cache refresh).
                 let mut temp_theta_lower = log_theta_lower.clone();
                 let mut temp_theta_upper = log_theta_upper.clone();
+                // #1716: a density's shape θ is the prior M-step's (Step 3c), not the data's.
+                for &t in &density_owned_thetas {
+                    temp_theta_lower[t] = log_theta[t];
+                    temp_theta_upper[t] = log_theta[t];
+                }
                 let mut n_pinned: u64 = 0;
                 for &(theta_idx, eta_idx) in &mu_ref_pairs {
                     if init_params.theta_fixed.get(theta_idx).copied().unwrap_or(false) {
@@ -7912,6 +8204,11 @@ pub fn run_saem(
                     .collect();
                 let mut temp_theta_lower = log_theta_lower.clone();
                 let mut temp_theta_upper = log_theta_upper.clone();
+                // #1716: a density's shape θ is the prior M-step's (Step 3c), not the data's.
+                for &t in &density_owned_thetas {
+                    temp_theta_lower[t] = log_theta[t];
+                    temp_theta_upper[t] = log_theta[t];
+                }
                 let mut n_pinned: u64 = 0;
                 for pair in &mix_mu_ref_pairs {
                     let eta_idx = pair.eta_idx;
@@ -9264,6 +9561,72 @@ mod tests {
             hit.contains("-0.5") && hit.contains(&format!("{MSTEP_SA_MAX_STEP}")),
             "warning must name the rejected value and the substitute: {hit}"
         );
+    }
+
+    /// `γ_k` is 1 through exploration; at `α = 1` it is exactly the pre-#3433
+    /// `1/(k − k1)`, bit for bit, and a smaller `α` (the default 0.6) decays slower.
+    #[test]
+    fn sa_step_schedule() {
+        let k1 = 5;
+        for k in 1..=k1 {
+            assert_eq!(sa_step(k, k1, 1.0), 1.0);
+            assert_eq!(sa_step(k, k1, 0.6), 1.0);
+        }
+        for m in 1..=300usize {
+            assert_eq!(sa_step(k1 + m, k1, 1.0).to_bits(), (1.0 / m as f64).to_bits());
+            assert_eq!(sa_step(k1 + m, k1, 0.6), (m as f64).powf(-0.6));
+        }
+        assert_eq!(sa_step(k1 + 1, k1, 0.6), 1.0);
+        // 100^-0.6 ≈ 0.063 against 1/100.
+        assert!(sa_step(k1 + 100, k1, 0.6) > 6.0 * sa_step(k1 + 100, k1, 1.0));
+    }
+
+    #[test]
+    fn sanitize_step_exponent_keeps_only_half_open_range() {
+        for ok in [0.5000001, 0.6, 0.75, 1.0] {
+            assert_eq!(sanitize_step_exponent(ok), ok);
+        }
+        let default = FitOptions::default().saem_step_exponent;
+        for bad in [0.5, 0.0, -1.0, 1.0000001, 2.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(sanitize_step_exponent(bad), default, "{bad}");
+        }
+    }
+
+    fn step_exponent_fit(alpha: f64) -> crate::types::FitResult {
+        let model = noeta_model("TVV");
+        let pop = mix996_pop(3);
+        let mut opts = FitOptions::default();
+        opts.method = crate::types::EstimationMethod::Saem;
+        opts.saem_n_exploration = 4;
+        opts.saem_n_convergence = 6;
+        opts.saem_seed = Some(3433);
+        opts.run_covariance_step = false;
+        opts.saem_step_exponent = alpha;
+        crate::api::fit(&model, &pop, &model.default_params, &opts).expect("SAEM Ok")
+    }
+
+    /// A `saem_step_exponent` that never passed the parser is replaced by the
+    /// default and reported; an in-range one is used silently and moves the fit.
+    #[test]
+    fn saem_step_exponent_reaches_the_fit() {
+        let default_alpha = FitOptions::default().saem_step_exponent;
+        let default = step_exponent_fit(default_alpha);
+        let bad = step_exponent_fit(0.25);
+        let classic = step_exponent_fit(1.0);
+        let has_warning = |r: &crate::types::FitResult| {
+            r.warnings.iter().any(|w| w.contains("`saem_step_exponent` = "))
+        };
+        let hit = bad
+            .warnings
+            .iter()
+            .find(|w| w.contains("`saem_step_exponent` = "))
+            .unwrap_or_else(|| panic!("expected the clamp warning, got {:?}", bad.warnings));
+        assert!(hit.contains("0.25") && hit.contains(&format!("default {default_alpha}")), "{hit}");
+        assert!(!has_warning(&default) && !has_warning(&classic));
+        // The clamped fit runs the default schedule: identical estimates.
+        assert_eq!(bad.theta, default.theta);
+        assert!(default.theta.iter().chain(&classic.theta).all(|t| t.is_finite()));
+        assert_ne!(classic.theta, default.theta, "α = 1 must change the convergence-phase step");
     }
 
     /// The undamped assignment must be reproduced byte-for-byte at `γ >= 1.0`,
@@ -12048,6 +12411,137 @@ DV ~ additive(EPS)
         );
     }
 
+    /// #3496: at fixed (θ, Ω, σ) both E-step kernels sample the exact conditional
+    /// `p(η | y) ∝ exp(−individual_nll(η))`. The oracle is 1-D quadrature of that same
+    /// density, so it checks the kernels (proposal symmetry, the acceptance ratio, the
+    /// cached baseline), not the likelihood. Candidate 1 of #3496 was an E-step bias at the
+    /// SAEM fixed point; this is the experiment that ruled it out, kept as the guard.
+    #[test]
+    fn mh_kernels_sample_the_exact_conditional_moments() {
+        use crate::stats::likelihood::individual_nll;
+        use crate::types::test_helpers::parsed_analytical_model;
+        use crate::types::DoseEvent;
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+
+        let model = parsed_analytical_model(GradientMethod::Auto);
+        let p = &model.default_params;
+        let (theta, omega) = (&p.theta, &p.omega);
+        // One late sample with a residual SD of 1 (the helper's 0.1 leaves a near-point
+        // conditional): CL moves the concentration at t = 12 by about its own size, so the
+        // conditional is narrower than the prior but far from a point.
+        let sigma = &vec![1.0];
+        let subj = Subject {
+            id: "1".into(),
+            doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+            obs_times: vec![12.0],
+            observations: vec![2.0],
+            obs_cmts: vec![1],
+            cens: vec![0],
+            ..Default::default()
+        };
+        let nll = |e: f64| individual_nll(&model, &subj, theta, &[e], omega, sigma);
+
+        // Quadrature: the conditional's first two moments on a fine grid over ±8 prior SD.
+        let sd = omega.matrix[(0, 0)].sqrt();
+        let grid: Vec<f64> = (0..=16_000).map(|j| -8.0 * sd + j as f64 * sd / 1000.0).collect();
+        let f: Vec<f64> = grid.iter().map(|&e| nll(e)).collect();
+        assert!(f.iter().all(|v| v.is_finite()), "nll is finite on the grid");
+        let f_min = f.iter().copied().fold(f64::INFINITY, f64::min); // nan-ok: asserted finite
+        let w: Vec<f64> = f.iter().map(|v| (f_min - v).exp()).collect();
+        let z: f64 = w.iter().sum();
+        let m1: f64 = grid.iter().zip(&w).map(|(e, w)| e * w).sum::<f64>() / z;
+        let m2: f64 = grid.iter().zip(&w).map(|(e, w)| e * e * w).sum::<f64>() / z;
+        let post_sd = (m2 - m1 * m1).sqrt();
+        assert!(
+            (0.2 * sd..0.8 * sd).contains(&post_sd),
+            "the data must inform η, but only partly: posterior sd {post_sd} vs prior {sd}"
+        );
+
+        // The two kernels SAEM runs, each from the prior mean, as long chains.
+        let n_draws = 200_000;
+        let mut moments = Vec::new();
+        for componentwise in [false, true] {
+            let mut rng =
+                StdRng::seed_from_u64(crate::rng::stream_seed(3496, &[componentwise as u64]));
+            let mut scratch = MhScratch::default();
+            scratch.begin_subject(&model, &subj, theta, 1);
+            let mut eta = vec![0.0];
+            let mut cur = nll(0.0);
+            let (mut s1, mut s2) = (0.0, 0.0);
+            for _ in 0..n_draws {
+                cur = if componentwise {
+                    let scales = [post_sd / sd * 2.4];
+                    mh_steps_componentwise(
+                        &mut eta,
+                        cur,
+                        &subj,
+                        &model,
+                        theta,
+                        omega,
+                        sigma,
+                        &scales,
+                        &[sd],
+                        &mut rng,
+                        1,
+                        &mut scratch,
+                        None,
+                        None,
+                    )
+                    .2
+                } else {
+                    mh_steps(
+                        &mut eta,
+                        cur,
+                        &subj,
+                        &model,
+                        theta,
+                        omega,
+                        sigma,
+                        post_sd / sd * 2.4,
+                        None,
+                        &mut rng,
+                        1,
+                        &mut scratch,
+                        None,
+                        None,
+                    )
+                    .1
+                };
+                s1 += eta[0];
+                s2 += eta[0] * eta[0];
+            }
+            moments.push((s1 / n_draws as f64, s2 / n_draws as f64));
+        }
+        // Monte Carlo bounds (macOS arm64, 200 000 draws). Worst realised error at these
+        // seeds: E[η] 1.1e-4 prior SD, E[η²] 0.3%, Var[η] 0.5%; at another seed pair it
+        // was 4.6e-3, 1.2% and 1.3%, so the bounds sit ~3× above the worse of the two.
+        // Tempering the block kernel's log-ratio by 0.9 (a 10% wider target) moved Var[η]
+        // by 14%, the same in the componentwise sweep by 12%.
+        const TOL_MEAN: f64 = 0.015;
+        const TOL_REL: f64 = 0.04;
+        for (kernel, (c1, c2)) in ["block", "componentwise"].iter().zip(&moments) {
+            eprintln!(
+                "[#3496 {kernel}] E[η] chain {c1:.5} quad {m1:.5} | E[η²] chain {c2:.5} quad \
+                 {m2:.5} | posterior sd {post_sd:.4}"
+            );
+            let var = c2 - c1 * c1;
+            eprintln!(
+                "[#3496 {kernel}] errors: E[η] {:.2e} prior SD | E[η²] {:.2e} rel | var {:.2e} rel",
+                (c1 - m1).abs() / sd,
+                (c2 / m2 - 1.0).abs(),
+                (var / (post_sd * post_sd) - 1.0).abs()
+            );
+            assert!((c1 - m1).abs() < TOL_MEAN * sd, "{kernel}: E[η] {c1} vs exact {m1}");
+            assert!((c2 / m2 - 1.0).abs() < TOL_REL, "{kernel}: E[η²] {c2} vs exact {m2}");
+            assert!(
+                (var / (post_sd * post_sd) - 1.0).abs() < TOL_REL,
+                "{kernel}: Var[η] {var} vs exact {}",
+                post_sd * post_sd
+            );
+        }
+    }
+
     /// Bug 3 / closed-form M-step: a synthetic SAEM run with mu_referencing=true
     /// and mean(eta) ≠ 0 must move log_theta in the right direction *without*
     /// pinning at the bound. We exercise the closed-form formula directly:
@@ -14147,3 +14641,7 @@ mod mstep_sa_tests;
 #[cfg(test)]
 #[path = "saem_sigma_release_tests.rs"]
 mod sigma_release_tests;
+
+#[cfg(test)]
+#[path = "saem_px_tests.rs"]
+mod px_tests;

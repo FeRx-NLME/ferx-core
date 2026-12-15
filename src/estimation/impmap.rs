@@ -35,6 +35,8 @@
 //!
 //! SDE / `[diffusion]` models are refused for the same reason `IMP` refuses
 //! them. Use FOCE / FOCEI for those.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use crate::cold_sort::ColdSort;
 use crate::estimation::covariate_mu_ref::{resolve_covariate_mu_groups, GroupStepInput};
@@ -1116,15 +1118,26 @@ fn find_ebe_multistart(
 }
 
 /// The Cholesky factor of Ω_iov an IOV subject's `mceta` random starts draw κ
-/// from, or `None` for a subject that samples η alone (no IOV, no occasions, no
-/// restarts, or an Ω_iov that is not positive definite).
+/// from, or `None` for a subject that samples η alone (no IOV, no occasion group, no
+/// restarts, or an Ω_iov that is not positive definite). A dose-only
+/// occasion is a group (#3233).
 fn kappa_start_chol(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, mceta: usize,
 ) -> Option<DMatrix<f64>> {
-    if mceta == 0 || model.n_kappa == 0 || subject.occasions.is_empty() {
+    if mceta == 0 || !crate::stats::stacked_layout::iov_route(model, subject) {
         return None;
     }
     params.omega_iov.as_ref().and_then(|o| o.matrix.clone().cholesky()).map(|c| c.l())
+}
+
+/// Each subject's number of κ blocks: the occasion groups its stacked `[η, κ₁..κ_K]` is
+/// sampled over, 0 for one that samples η alone. Dose-only occasions count (#3233).
+fn kappa_blocks_per_subject(model: &CompiledModel, population: &Population) -> Vec<usize> {
+    population
+        .subjects
+        .iter()
+        .map(|s| crate::stats::stacked_layout::kappa_group_count(model, s))
+        .collect()
 }
 
 /// One `mceta` random start: η = L_Ω·z and, for an IOV subject, each of its
@@ -1194,6 +1207,7 @@ fn run_map_multistart(
         n_fallback: results.iter().filter(|r| r.used_fallback).count(),
         n_nm_polished: results.iter().filter(|r| r.nm_polished).count(),
         n_start_rejected: results.iter().filter(|r| r.hard_reject).count(),
+        iov_scan_moved: Vec::new(),
     };
     let eta_hats: Vec<DVector<f64>> = results.iter().map(|r| r.eta.clone()).collect();
     let h_matrices: Vec<DMatrix<f64>> = results.iter().map(|r| r.h_matrix.clone()).collect();
@@ -1720,22 +1734,10 @@ fn run_mcem(
     let mut theta_cur = init_params.theta.clone();
     let mut sigma_cur = init_params.sigma.values.clone();
     let mut omega_mat = init_params.omega.matrix.clone();
-    // IOV (#2301): Ω_iov, and each subject's number of κ blocks — the occasion
-    // groups its stacked `[η, κ₁..κ_K]` is sampled over. A subject with none
-    // (or a model without IOV) samples η alone, exactly as before.
+    // IOV (#2301): Ω_iov, and each subject's number of κ blocks.
     let n_kappa = model.n_kappa;
     let mut omega_iov_mat: Option<DMatrix<f64>> = omega_iov_init.map(|o| o.matrix.clone());
-    let n_occ_of: Vec<usize> = population
-        .subjects
-        .iter()
-        .map(|s| {
-            if n_kappa > 0 && !s.occasions.is_empty() {
-                crate::stats::stacked_layout::group_count(s)
-            } else {
-                0
-            }
-        })
-        .collect();
+    let n_occ_of = kappa_blocks_per_subject(model, population);
     let schedules = mcem_schedule_cache(model, population, &n_occ_of);
     // MAP warm starts, stacked `[η̂, κ̂₁..κ̂_K]` for an IOV subject so κ is
     // warm-started too. A chained stage's η-only warm start leaves κ at 0.
@@ -1760,18 +1762,20 @@ fn run_mcem(
     // ESS) instead of all n_eta etas (~1–2% ESS). Partition is model-static;
     // per-subject covariate deviations are computed inside the E-step. `None` for
     // non-FREM models → the full-dimensional path is used unchanged.
-    let frem_rb: Option<(Vec<usize>, Vec<usize>)> = if !options.frem_rao_blackwell {
-        None
-    } else {
-        model
-            .frem_config
-            .as_ref()
-            // The Rao-Blackwell partition is over η alone; an IOV model samples
-            // the joint (η, κ) vector instead, as `run_importance_sampling` does.
-            .filter(|_| n_kappa == 0)
-            .map(|fc| crate::estimation::importance_sampling::frem_pk_cov_partition(fc, n_eta))
-            .filter(|(pk, cov)| !pk.is_empty() && !cov.is_empty())
-    };
+    // A density (#1716): full-dimensional IS, as in `importance_sampling`.
+    let frem_rb: Option<(Vec<usize>, Vec<usize>)> =
+        if !options.frem_rao_blackwell || model.has_densities() {
+            None
+        } else {
+            model
+                .frem_config
+                .as_ref()
+                // The Rao-Blackwell partition is over η alone; an IOV model samples
+                // the joint (η, κ) vector instead, as `run_importance_sampling` does.
+                .filter(|_| n_kappa == 0)
+                .map(|fc| crate::estimation::importance_sampling::frem_pk_cov_partition(fc, n_eta))
+                .filter(|(pk, cov)| !pk.is_empty() && !cov.is_empty())
+        };
 
     // ---- Trace: collect per-iteration parameters (analogous to NONMEM .ext) ----
     let mut trace_rows: Vec<ImpmapTraceRow> =
@@ -1955,8 +1959,15 @@ fn run_mcem(
                     };
                     let theta = &params_k.theta;
                     let sigma = &params_k.sigma.values;
+                    // #1716: a density's `½c` joins the per-draw data term.
                     let obs_nll = |b: &[f64], sc: &mut EventPkParams| {
                         draw_obs_nll(model, subject, theta, sigma, b, schedules[i].as_ref(), sc)
+                            + crate::stats::eta_density::half_correction_stacked(
+                                model,
+                                b,
+                                omega_joint_inv,
+                                theta,
+                            )
                     };
                     let iscale = find_optimal_iscale_with(
                         &obs_nll,
@@ -2236,6 +2247,50 @@ fn run_mcem(
         }
         floor_omega_diagonal(&mut new_omega, &init_params.omega_fixed, OMEGA_DIAG_FLOOR);
         omega_mat = new_omega;
+        // #1716: a density group's Ω block and shape θ maximise its weighted prior over
+        // this iteration's draws (the closed form above is the Gaussian statistic).
+        let bounds: Vec<(f64, f64)> = init_params
+            .theta_lower
+            .iter()
+            .zip(&init_params.theta_upper)
+            .map(|(&l, &h)| (l, h))
+            .collect();
+        let density_mstep = crate::estimation::eta_density_mstep::DensityMstep::new(
+            model,
+            &init_params.omega_fixed,
+            &init_params.theta_fixed,
+            &bounds,
+        );
+        let kappa_mstep = crate::estimation::eta_density_mstep::DensityMstep::for_kappas(
+            model,
+            &init_params.kappa_fixed,
+            &init_params.theta_fixed,
+            &bounds,
+        );
+        let density_owned: Vec<usize> = [&density_mstep, &kappa_mstep]
+            .into_iter()
+            .flatten()
+            .flat_map(|d| d.owned_thetas())
+            .collect();
+        if let Some(dm) = &density_mstep {
+            let weighted: Vec<(&[f64], f64)> = draws
+                .iter()
+                .flat_map(|d| {
+                    d.etas
+                        .iter()
+                        .zip(&d.weights)
+                        .map(|(e, &w)| (e.as_slice(), w / n_subjects as f64))
+                })
+                .collect();
+            let mut theta_nat: Vec<f64> = (0..n_theta)
+                .map(|i| if theta_packs_log_mask[i] { log_theta[i].exp() } else { log_theta[i] })
+                .collect();
+            dm.maximise(model, &weighted, &mut omega_mat, &mut theta_nat);
+            for &t in &density_owned {
+                log_theta[t] =
+                    if theta_packs_log_mask[t] { theta_nat[t].ln() } else { theta_nat[t] };
+            }
+        }
 
         // ---- M-step Ω_iov (#2301): weighted κ second moment over every occasion ----
         if let (Some(cur), Some(template)) = (omega_iov_mat.as_mut(), omega_iov_init) {
@@ -2245,12 +2300,42 @@ fn run_mcem(
                 *cur = m;
             }
         }
+        // #1716: a κ density group's Ω_IOV block and shape θ, from every occasion's κ
+        // segment of the importance-weighted joint draws.
+        if let (Some(cur), Some(dm)) = (omega_iov_mat.as_mut(), kappa_mstep.as_ref()) {
+            let nk = model.n_kappa;
+            let n_occ_total: usize = n_occ_of.iter().sum::<usize>().max(1);
+            let segs: Vec<(Vec<f64>, f64)> = draws
+                .iter()
+                .zip(&n_occ_of)
+                .flat_map(|(d, &k)| {
+                    d.etas.iter().zip(&d.weights).flat_map(move |(e, &w)| {
+                        (0..k).map(move |g| (e[n_eta + g * nk..n_eta + (g + 1) * nk].to_vec(), w))
+                    })
+                })
+                .collect();
+            let weighted: Vec<(&[f64], f64)> =
+                segs.iter().map(|(e, w)| (e.as_slice(), w / n_occ_total as f64)).collect();
+            let mut theta_nat: Vec<f64> = (0..n_theta)
+                .map(|i| if theta_packs_log_mask[i] { log_theta[i].exp() } else { log_theta[i] })
+                .collect();
+            dm.maximise(model, &weighted, cur, &mut theta_nat);
+            for t in dm.owned_thetas() {
+                log_theta[t] =
+                    if theta_packs_log_mask[t] { theta_nat[t].ln() } else { theta_nat[t] };
+            }
+        }
 
         // ---- M-step σ + non-mu-ref θ: maximize weighted observation likelihood ----
         // Pin the log-mu-ref θ (handled by the closed-form shift below) so NLopt
         // optimizes only σ and any non-mu-ref θ, using the θ_old-centered samples.
         let mut mstep_theta_lower = log_theta_lower.clone();
         let mut mstep_theta_upper = log_theta_upper.clone();
+        // #1716: a density's shape θ was set by its prior M-step above.
+        for &t in &density_owned {
+            mstep_theta_lower[t] = log_theta[t];
+            mstep_theta_upper[t] = log_theta[t];
+        }
         if use_closed_form {
             for &(t, _e) in &mu_ref_pairs {
                 // Weak-IIV mu-ref θ are estimated by this M-step, not the shift,
@@ -2929,6 +3014,20 @@ fn run_mcem_mixture(
         log_sigma_lower,
         log_sigma_upper,
     } = EmPacking::new(&init_params, &init_params.theta, &init_params.sigma.values);
+    // #1716: the density groups' M-step (class-shared Ω blocks and shape θs).
+    let density_mstep = crate::estimation::eta_density_mstep::DensityMstep::new(
+        model,
+        &init_params.omega_fixed,
+        &init_params.theta_fixed,
+        &init_params
+            .theta_lower
+            .iter()
+            .zip(&init_params.theta_upper)
+            .map(|(&lo, &hi)| (lo, hi))
+            .collect::<Vec<_>>(),
+    );
+    let density_owned: Vec<usize> =
+        density_mstep.as_ref().map(|d| d.owned_thetas()).unwrap_or_default();
     let unpack_theta = |i: usize, v: f64| -> f64 {
         if theta_packs_log_mask[i] {
             v.exp()
@@ -3418,6 +3517,11 @@ fn run_mcem_mixture(
             mstep_theta_lower[j] = log_theta[j];
             mstep_theta_upper[j] = log_theta[j];
         }
+        // #1716: a density's shape θ is its prior M-step's, after the Ω step below.
+        for &j in &density_owned {
+            mstep_theta_lower[j] = log_theta[j];
+            mstep_theta_upper[j] = log_theta[j];
+        }
         // Class-aware closed-form mu-ref θ shift (#996), computed *before* the
         // M-step because the pinning depends on which θ it can actually move this
         // iteration. `mixture_mu_ref_means` returns `None` for a θ whose classes
@@ -3536,6 +3640,27 @@ fn run_mcem_mixture(
         }
         floor_omega_diagonal(&mut new_omega, &init_params.omega_fixed, OMEGA_DIAG_FLOOR);
         omega_mat = new_omega;
+        // #1716: a density group's Ω block and shape θ, from the responsibility- and
+        // importance-weighted draws (the class-shared Ω a density reads).
+        if let Some(dm) = &density_mstep {
+            let weighted: Vec<(&[f64], f64)> = draws_by_class
+                .iter()
+                .enumerate()
+                .flat_map(|(c, class)| {
+                    class.iter().enumerate().flat_map(move |(i, d)| {
+                        d.etas.iter().zip(&d.weights).map(move |(e, &w)| (e.as_slice(), (i, c, w)))
+                    })
+                })
+                .map(|(e, (i, c, w))| (e, pmix[i][c] * w / n_subjects as f64))
+                .collect();
+            let mut theta_nat = theta_cur.clone();
+            dm.maximise(model, &weighted, &mut omega_mat, &mut theta_nat);
+            for &t in &density_owned {
+                theta_cur[t] = theta_nat[t];
+                log_theta[t] =
+                    if theta_packs_log_mask[t] { theta_nat[t].ln() } else { theta_nat[t] };
+            }
+        }
 
         // Accumulate the final `n_avg` iterations for the reported point estimate.
         if k > n_iter - n_avg {
@@ -7702,6 +7827,40 @@ mod tests {
         assert!(kappa_start_chol(&eta_only, subject, &eta_only.default_params, 3).is_none());
     }
 
+    /// #3233: a subject with doses at two occasions and no observations samples κ over
+    /// both occasion groups, as its IOV inner solve returns them. Sized by observation
+    /// occasions it got 0 blocks, and `check_kappa_blocks` refused the fit (2 κ̂ ≠ 0).
+    #[test]
+    fn a_dose_only_iov_subject_samples_one_kappa_block_per_occasion_group() {
+        let model = iov_model();
+        let mut pop = iov_pop();
+        let n_obs_occ = crate::stats::stacked_layout::group_count(&pop.subjects[0]);
+        pop.subjects.push(Subject {
+            id: "dose_only".into(),
+            doses: vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(120.0, 100.0, 1, 0.0, false, 0.0),
+            ],
+            dose_occasions: vec![1, 2],
+            ..Subject::default()
+        });
+        let dose_only = pop.subjects.last().unwrap();
+        assert!(dose_only.occasions.is_empty(), "fixture: no observation occasions");
+        let blocks = kappa_blocks_per_subject(&model, &pop);
+        assert_eq!(blocks[0], n_obs_occ, "an observed subject is unchanged");
+        assert_eq!(blocks.last(), Some(&2), "one block per occasion group");
+        let params = &model.default_params;
+        assert!(kappa_start_chol(&model, dose_only, params, 3).is_some(), "κ drawn too");
+        let eta_only = crate::parser::model_parser::parse_full_model(
+            &include_str!("../../examples/warfarin_iov.ferx")
+                .replace("  kappa KAPPA_CL ~ 0.01\n", "")
+                .replace(" + KAPPA_CL", ""),
+        )
+        .expect("parses")
+        .model;
+        assert!(kappa_blocks_per_subject(&eta_only, &pop).iter().all(|&k| k == 0), "no IOV");
+    }
+
     /// With κ in the restarts, an IOV subject's multistart still returns a full
     /// set of κ̂ blocks and never a worse mode than the baseline start.
     #[test]
@@ -8719,7 +8878,7 @@ mod tests {
             pool.install(|| {
                 // Each count from an empty plan cache: the second run would otherwise reuse
                 // the first's recordings (the same model and subjects) and build fewer.
-                crate::parser::model_parser::rhs_regcode::kernel_jit::reset();
+                crate::parser::model_parser::rhs_regcode::kernel_jit::reset_model(&model);
                 reset_schedule_build_count();
                 let opts = tv_imp_options(iterations);
                 run_imp(&model, &pop, &model.default_params, None, &opts).expect("IMP Ok");
