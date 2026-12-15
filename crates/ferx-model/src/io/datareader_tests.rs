@@ -755,6 +755,56 @@ fn test_filter_on_undeclared_covariate_via_declared_path() {
     assert!(excl.fired_ignore.iter().any(|s| s.contains("STUDY == 2")));
 }
 
+/// `ignore = ID > 1200` (NONMEM `IGNORE=(ID.GT.1200)`, #3641) drops the subjects
+/// above 1200, compared as numbers (`999` < `1200` though it sorts after it as
+/// text), and the summary lists them as excluded subjects. Mutation: comparing the
+/// ID as a string drops `999` and keeps `10000`.
+#[test]
+fn an_ordered_id_filter_compares_ids_as_numbers() {
+    let mut csv = String::from("ID,TIME,DV,EVID,AMT\n");
+    for id in ["5", "999", "1200", "1201", "10000"] {
+        csv += &format!("{id},0,.,1,100\n{id},1,5.0,0,.\n");
+    }
+    let f = write_csv(&csv);
+    let pop = read_nonmem_csv_filtered(f.path(), None, None, &ignoring("ID > 1200")).unwrap();
+    let ids: Vec<&str> = pop.subjects.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["5", "999", "1200"]);
+    let excl = pop.exclusions.as_ref().expect("exclusions present");
+    assert_eq!(excl.excluded_subject_ids, ["1201", "10000"]);
+    assert_eq!(excl.fired_ignore, ["ignore: ID > 1200"]);
+    let accept = SelectionFilter::from_opts(&[], &["ID <= 999".to_string()], &[]).unwrap();
+    let pop = read_nonmem_csv_filtered(f.path(), None, None, &accept).unwrap();
+    let ids: Vec<&str> = pop.subjects.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["5", "999"]);
+}
+
+/// An ordered ID comparison on data with a non-numeric ID is refused before any
+/// subject is built, under either key, naming the key, the clause and the first
+/// non-numeric ID; an equality on the same data reads it. Mutation: deleting the
+/// `check_numeric_ids` call reads the data and silently keeps `A7`.
+#[test]
+fn an_ordered_id_filter_refuses_a_non_numeric_id() {
+    let f = write_csv(
+        "ID,TIME,DV,EVID,AMT\n\
+         1,0,.,1,100\n1,1,5.0,0,.\n\
+         A7,0,.,1,100\nA7,1,5.0,0,.\n\
+         B8,0,.,1,100\nB8,1,5.0,0,.\n",
+    );
+    let err = read_nonmem_csv_filtered(f.path(), None, None, &ignoring("ID > 0")).unwrap_err();
+    assert_eq!(
+        err,
+        "E_FILTER_ID_NOT_NUMERIC: [data_selection] ignore condition \"ID > 0\" compares ID as \
+         a number, but ID 'A7' in the data is not a number. Ordered comparisons (<, <=, >, >=) \
+         on ID need every ID to be numeric; use == / != or ignore_subjects."
+    );
+    let accept = SelectionFilter::from_opts(&[], &["ID < 5".to_string()], &[]).unwrap();
+    let err = read_nonmem_csv_filtered(f.path(), None, None, &accept).unwrap_err();
+    assert!(err.contains("accept condition \"ID < 5\""), "{err}");
+    assert!(!err.contains("ignore condition"), "{err}");
+    let pop = read_nonmem_csv_filtered(f.path(), None, None, &ignoring("ID == A7")).unwrap();
+    assert_eq!(pop.subjects.len(), 2);
+}
+
 /// Reads `csv` under `[data_selection] ignore = FLAG == 1` with the given endpoint routing.
 fn read_ignoring_flag(csv: &str, routing: &ObsRouting) -> Population {
     let f = write_csv(csv);
