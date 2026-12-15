@@ -1196,7 +1196,7 @@ impl CovariateSource for HashMap<String, f64> {
 /// (the same `/`, `ln`, `sqrt`, `logit` and `mod` guards), so it is bit for bit the
 /// interpreter (`TypicalProgram::eval`, kept for tests). [`Self::eval_g`] runs the generic VM
 /// over any [`VmNum`], with θ seeded by the caller — the route FOCEI/Laplace take through
-/// [`IndivParamProgram::eval_params_g`]: a forward dual seeded on some θ gives the exact
+/// `IndivParamProgram::eval_params_g`: a forward dual seeded on some θ gives the exact
 /// ∂A/∂θ in one pass.
 ///
 /// [`VmNum`]: crate::sens::num::vm::VmNum
