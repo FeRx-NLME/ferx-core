@@ -2912,8 +2912,8 @@ pub ferx_model::types::FitOptions::sir_seed: core::option::Option<u64>
 pub ferx_model::types::FitOptions::stagnation_guard: bool
 pub ferx_model::types::FitOptions::start_sigma: f64
 pub ferx_model::types::FitOptions::steihaug_max_iters: core::option::Option<usize>
-pub ferx_model::types::FitOptions::trust_region_hessian: ferx_model::types::TrustRegionHessian
 pub ferx_model::types::FitOptions::threads: core::option::Option<usize>
+pub ferx_model::types::FitOptions::trust_region_hessian: ferx_model::types::TrustRegionHessian
 pub ferx_model::types::FitOptions::user_set_keys: alloc::vec::Vec<alloc::string::String>
 pub ferx_model::types::FitOptions::verbose: bool
 pub ferx_model::types::FitOptions::vi_avg_last: core::option::Option<usize>
