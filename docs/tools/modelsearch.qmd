@@ -226,9 +226,10 @@ somewhere other than central, whichever way the data are labelled. On
 peripheral. The warning is true of that candidate: NONMEM would read
 those rows from its peripheral. ferx fits them as central concentrations,
 like every other candidate, so the objective, the ranking and the
-penalties are unchanged; the finding appears in that step's notes.
+penalties are unchanged. The search result does not carry candidates' fit
+warnings: a fit or `ferx check --data` of the candidate's model reports it.
 `a_cross_family_search_reports_the_depot_finding_on_the_candidates_it_concerns`
-pins which candidates report it.
+pins which candidates' models report it.
 
 ## The `[odes]` candidates
 

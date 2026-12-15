@@ -593,6 +593,25 @@ fn a_column_read_by_an_overwritten_assignment_does_not_silence_the_finding() {
 }
 
 #[test]
+fn a_selector_missing_on_every_row_separates_nothing() {
+    // Review round 8: one Gaussian row on each of CMT 2 and 3, `FLAG` blank on both. A
+    // blank reads as NaN and NaN differs from itself, so the column looked like one
+    // distinct value per compartment. Mutation: drop the `is_finite` filter.
+    let v = "  V  = TVV\n";
+    let reads_flag = model_of(
+        &ode_src("  obs_scale = V", "  DV ~ proportional(PROP)")
+            .replace(v, "  V  = TVV * (1 + 0.01 * FLAG)\n"),
+    );
+    let sparse = "ID,TIME,DV,EVID,AMT,CMT,MDV,FLAG\n1,0,.,1,100,1,1,.\n1,1,1.2,0,.,2,0,.\n1,2,0.2,0,.,3,0,.\n";
+    let pop = population(&reads_flag, sparse);
+    // Constant per subject, so the subject-level value stands for both rows.
+    let flag = pop.subjects[0].covariates.get("FLAG").copied();
+    assert!(flag.is_some_and(f64::is_nan), "fixture: {flag:?}");
+    let msg = the_message(&reads_flag, sparse);
+    assert!(msg.contains("2 (1 rows), 3 (1 rows)"), "{msg}");
+}
+
+#[test]
 fn an_if_else_assigning_in_every_arm_overwrites_too() {
     // Review round 7: an `if` / `else` that assigns `V` in both arms kills the earlier
     // `V = 1 + FLAG` as a plain assignment does, and an assignment a later one in the same

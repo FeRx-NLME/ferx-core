@@ -984,7 +984,9 @@ fn output_selected_by_column(
 ) -> bool {
     gaussian_columns(model).any(|name| {
         let is_cmt = name.eq_ignore_ascii_case("CMT");
-        // One value per compartment, `None` once two rows disagree or a row lacks it.
+        // One value per compartment, `None` once two rows disagree or a row lacks it. A
+        // missing cell reads as NaN, which no comparison matches: dropped here, so a column
+        // missing on every row of two compartments does not pass as separating them.
         let mut per_cmt: std::collections::BTreeMap<usize, Option<f64>> = Default::default();
         for subj in &population.subjects {
             for (k, &c) in subj.obs_cmts.iter().enumerate() {
@@ -992,7 +994,8 @@ fn output_selected_by_column(
                     continue;
                 }
                 let snapshot = subj.obs_covariates.get(k).unwrap_or(&subj.covariates);
-                let v = if is_cmt { Some(c as f64) } else { snapshot.get(name).copied() };
+                let v = if is_cmt { Some(c as f64) } else { snapshot.get(name).copied() }
+                    .filter(|x| x.is_finite());
                 per_cmt.entry(c).and_modify(|e| *e = e.filter(|&x| Some(x) == v)).or_insert(v);
             }
         }

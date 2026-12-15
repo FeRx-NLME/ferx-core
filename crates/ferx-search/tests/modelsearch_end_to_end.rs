@@ -746,13 +746,14 @@ fn every_ode_candidate_compiles_and_evaluates() {
     );
 }
 
-/// A search across absorption families reports `W_OBS_CMT_NOT_PREDICTED` on the
-/// candidates whose compartment numbering puts the data's observation compartment
+/// A search across absorption families yields candidates whose own fit reports
+/// `W_OBS_CMT_NOT_PREDICTED` when their compartment numbering puts the data's observation compartment
 /// somewhere other than central (#3621, TeunP's review). On `warfarin.csv`
 /// (observations on CMT 2, central of the oral templates) the `INST` candidate with a
 /// peripheral (`two_cpt_iv`, central 1) reads CMT 2 as its peripheral, as NONMEM would;
-/// the oral candidates and `one_cpt_iv` (no compartment 2) are silent. The finding is a
-/// note on that candidate and does not enter the ranking: every candidate still ranks.
+/// the oral candidates and `one_cpt_iv` (no compartment 2) are silent. Each rendered
+/// candidate is fitted as a user would fit it: the search result does not carry candidate
+/// fit warnings. The finding does not enter the ranking: every candidate still ranks.
 #[test]
 fn a_cross_family_search_reports_the_depot_finding_on_the_candidates_it_concerns() {
     let dir = tempfile::tempdir().unwrap();
