@@ -4388,20 +4388,61 @@ pub fn register_referenced_covariates(
 }
 
 /// Register the covariates an endpoint block (`[event_model]`, `[binary_model]`,
-/// `[count_model]`, `[markov_model]`) reads, and record each one nothing earlier
-/// registered in `endpoint_only_covariates`: the Gaussian prediction does not read it
-/// (#3621 review round 3). The endpoint blocks register after every Gaussian consumer.
+/// `[count_model]`, `[markov_model]`) reads, directly or through `[individual_parameters]`,
+/// and remember them in `endpoint_covs` for [`endpoint_only_covariates`].
 #[cfg(feature = "survival")]
 fn register_endpoint_covariates(
-    referenced: &mut Vec<String>, endpoint_only: &mut Vec<String>,
+    referenced: &mut Vec<String>, endpoint_covs: &mut Vec<String>,
     covs: impl IntoIterator<Item = String>,
 ) {
     for cov in covs {
+        if !endpoint_covs.contains(&cov) {
+            endpoint_covs.push(cov.clone());
+        }
         if !referenced.contains(&cov) {
-            endpoint_only.push(cov.clone());
             referenced.push(cov);
         }
     }
+}
+
+/// The endpoint covariates (`endpoint_covs`) the Gaussian prediction and error model do not
+/// read (#3621 review rounds 3 and 4). The Gaussian side is every [`OUTSIDE_READER_BLOCKS`]
+/// block but the endpoint ones, plus the `[individual_parameters]` statements those blocks
+/// or the engine (a PK slot or dose attribute bound by name) read, followed transitively.
+/// A covariate an endpoint reaches only through a parameter nothing Gaussian reads
+/// (`EP = FLAG`, `logit = EP`) is endpoint-only.
+#[cfg(feature = "survival")]
+fn endpoint_only_covariates(
+    extracted: &ExtractedBlocks, indiv_stmts: &[Statement], endpoint_covs: Vec<String>,
+) -> Vec<String> {
+    let blocks: Vec<&str> = OUTSIDE_READER_BLOCKS
+        .iter()
+        .copied()
+        .filter(|b| !matches!(*b, "event_model" | "binary_model" | "count_model" | "markov_model"))
+        .collect();
+    let ids = identifiers_of_blocks(extracted, &blocks);
+    let mut needed: HashSet<String> = ids.clone();
+    let mut gaussian: HashSet<String> = HashSet::new();
+    for s in indiv_stmts.iter().rev() {
+        let stmt = std::slice::from_ref(s);
+        let read = assigned_vars_in_order(stmt).iter().any(|n| {
+            needed.contains(&n.to_ascii_uppercase())
+                || PkParams::name_to_index(&n.to_ascii_lowercase()).is_some()
+                || engine_dose_attr(n, false).is_some()
+        });
+        if read {
+            visit_stmt_nodes(stmt, &mut |e: &Expression| {
+                if let Expression::Variable(name) = e {
+                    needed.insert(name.to_ascii_uppercase());
+                }
+            });
+            collect_covariates_in_stmts(stmt, &mut gaussian);
+        }
+    }
+    endpoint_covs
+        .into_iter()
+        .filter(|c| !gaussian.contains(c) && !ids.contains(&c.to_ascii_uppercase()))
+        .collect()
 }
 
 /// Parse a full model string including all optional blocks.
@@ -4529,6 +4570,14 @@ pub fn parse_full_model_with(
     // hand-written `ode(...)` form *before* anything else looks at the blocks, so
     // the rest of this function — including ODE detection below — sees a normal
     // ODE model with no special-casing.
+    // The template's name, for `W_OBS_CMT_NOT_PREDICTED` (#3621): after the rewrite the
+    // model reads as a hand-written `ode(...)`.
+    let ode_template_name = extracted.unnamed.get("structural_model").and_then(|lines| {
+        lines.iter().find_map(|l| {
+            let rest = l.strip_prefix("ode_template")?.trim_start();
+            Some(rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next()?.to_string())
+        })
+    });
     apply_ode_template(&mut extracted)?;
     // Compartment-free (`$PRED`-equivalent) structural model (#811): if
     // [structural_model] declares its prediction directly instead of a `pk`/`ode`
@@ -6636,6 +6685,7 @@ pub fn parse_full_model_with(
     // and fits it with options that set no override scores it under the file's method. The
     // options keep `Some` too, so a file entry point passing them on states it explicitly.
     let mut model = model;
+    model.indiv_param_partials.ode_template_name = ode_template_name;
     if let Some(bloq) = fit_options.bloq_method {
         model.bloq_method = bloq;
     }
@@ -7522,6 +7572,7 @@ pub fn parse_full_model_with(
     let mut endpoint_stmts: Vec<Statement> = Vec::new();
     #[cfg(feature = "survival")]
     {
+        let mut endpoint_covs: Vec<String> = Vec::new();
         let theta_names = model.theta_names.clone();
         let eta_names = model.eta_names.clone();
 
@@ -7555,7 +7606,7 @@ pub fn parse_full_model_with(
             // covariate set so they appear in the covariate table and validation warnings.
             register_endpoint_covariates(
                 &mut model.referenced_covariates,
-                &mut model.indiv_param_partials.endpoint_only_covariates,
+                &mut endpoint_covs,
                 event_covs,
             );
             event_model_used_thetas.extend(blk_thetas);
@@ -7592,7 +7643,7 @@ pub fn parse_full_model_with(
             model.endpoints.insert(cmt, endpoint);
             register_endpoint_covariates(
                 &mut model.referenced_covariates,
-                &mut model.indiv_param_partials.endpoint_only_covariates,
+                &mut endpoint_covs,
                 bin_covs,
             );
             event_model_used_thetas.extend(blk_thetas);
@@ -7629,7 +7680,7 @@ pub fn parse_full_model_with(
             model.endpoints.insert(cmt, endpoint);
             register_endpoint_covariates(
                 &mut model.referenced_covariates,
-                &mut model.indiv_param_partials.endpoint_only_covariates,
+                &mut endpoint_covs,
                 cnt_covs,
             );
             event_model_used_thetas.extend(blk_thetas);
@@ -7680,7 +7731,7 @@ pub fn parse_full_model_with(
                 model.endpoints.insert(cmt, endpoint);
                 register_endpoint_covariates(
                     &mut model.referenced_covariates,
-                    &mut model.indiv_param_partials.endpoint_only_covariates,
+                    &mut endpoint_covs,
                     ctmm_covs,
                 );
                 event_model_used_thetas.extend(blk_thetas);
@@ -7688,6 +7739,8 @@ pub fn parse_full_model_with(
             }
         }
 
+        model.indiv_param_partials.endpoint_only_covariates =
+            endpoint_only_covariates(&extracted, &indiv_stmts, endpoint_covs);
         model.referenced_covariates.sort();
     }
     // #2562: the gathers an endpoint block reads count for the pre-fit index check too, and
@@ -36080,6 +36133,10 @@ pub struct IndivParamPartials {
     /// [`crate::types::CompiledModel::endpoint_only_covariates`]. Empty without an
     /// endpoint block, and for hand-built fixtures.
     pub(crate) endpoint_only_covariates: Vec<String>,
+    /// The `ode_template` the model was written with (`one_cpt_oral`), read through
+    /// [`crate::types::CompiledModel::ode_template_name`] (#3621). `None` for a model
+    /// written as `pk`, `[odes]` or an algebraic prediction.
+    pub(crate) ode_template_name: Option<String>,
     /// The `[data]` block's renames, `(new name, header)` (#3452). The reader keeps a
     /// renamed column under its new name only, so `check_derived_names` tells a
     /// `[derived]` read of the old header to write the new one. Empty without a
@@ -36119,6 +36176,7 @@ impl IndivParamPartials {
             derived_reads: Vec::new(),
             derived_data_names: Vec::new(),
             endpoint_only_covariates: Vec::new(),
+            ode_template_name: None,
             data_renames: Vec::new(),
             random_indiv_params: None,
         }
@@ -36195,6 +36253,7 @@ pub fn build_indiv_param_partials(
         derived_reads: Vec::new(),
         derived_data_names: Vec::new(),
         endpoint_only_covariates: Vec::new(),
+        ode_template_name: None,
         data_renames: Vec::new(),
         random_indiv_params: None,
     }

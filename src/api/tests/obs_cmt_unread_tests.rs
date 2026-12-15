@@ -534,8 +534,8 @@ fn endpoint_rows_are_not_counted() {
 fn a_column_read_only_by_an_endpoint_does_not_silence_the_finding() {
     // Review round 3: `FLAG` separates the Gaussian rows on CMT 2 and 3 (0 and 1), but
     // only a `[binary_model]` on CMT 4 reads it, so the Gaussian rows still share one
-    // output. Read by `[individual_parameters]` instead, the same column does silence
-    // it. Mutation: let an endpoint-only covariate count.
+    // output. Read by an individual parameter the ODE uses (`V`), the same column does
+    // silence it. Mutation: let an endpoint-only covariate count.
     let binary_rows = "1,6,1,0,.,4,0,0,72,1\n2,6,0,0,.,4,0,0,81,1\n";
     let data = format!("{OBS_2_AND_3}{binary_rows}");
     let error = "DV ~ proportional(PROP)";
@@ -545,8 +545,18 @@ fn a_column_read_only_by_an_endpoint_does_not_silence_the_finding() {
     let msg = the_message(&endpoint_reads, &data);
     assert!(msg.contains("2 (5 rows), 3 (4 rows)") && !msg.contains("4 ("), "{msg}");
 
+    // Review round 4: through an individual parameter only the endpoint reads, the
+    // column is still endpoint-only. Mutation: seed the walk with every parameter.
     let v = "  V  = TVV\n";
     assert!(ode_src("", error).contains(v));
+    let through_param = model_of(
+        &(ode_src("", error).replace(v, "  V  = TVV\n  EP = 0.01 * FLAG\n")
+            + &binary.replace("0.01 * FLAG", "EP")),
+    );
+    assert!(through_param.referenced_covariates.iter().any(|c| c == "FLAG"));
+    let msg = the_message(&through_param, &data);
+    assert!(msg.contains("2 (5 rows), 3 (4 rows)"), "{msg}");
+
     let gaussian_reads =
         model_of(&(ode_src("", error).replace(v, "  V  = TVV * (1 + 0.01 * FLAG)\n") + binary));
     assert_silent(&gaussian_reads, &data, "FLAG separates the outputs");
@@ -822,6 +832,39 @@ fn an_odes_model_states_its_own_readout() {
     // Mutation: drop the `is_ode_based` clause.
     let m = ode_model("  obs_scale = V", "  DV ~ combined(PROP, ADD)");
     assert_no_finding(&m, OBS_1_ONLY, "an [odes] model reads its obs_cmt");
+}
+
+#[test]
+fn pk_and_ode_template_spellings_report_the_same_compartments() {
+    // TeunP's review: `ode_template one_cpt_oral` is the same closed form, numbering and
+    // prediction as `pk one_cpt_oral`, so it reports the same depot rows, naming its own
+    // spelling. A `y = …` readout on the template states what it predicts and is silent,
+    // as on `pk` (and as the hand-written `[odes]` twin is, above). Mutation: drop the
+    // template branch, or read the template's layout from `pk_model`.
+    let closed = pk("one_cpt_oral", "cl=CL, v=V, ka=KA");
+    let src = |extra: &str| {
+        let closed_src = format!(
+            "{}{extra}",
+            "[parameters]\n  theta TVCL(1.0, 0.01, 100.0)\n  theta TVV(10.0, 0.1, 1000.0)\n  \
+             theta TVKA(1.0, 0.01, 10.0)\n  omega ETA_CL ~ 0.09\n  sigma PROP ~ 0.1 (sd)\n\n\
+             [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V  = TVV\n  KA = TVKA\n\n\
+             [structural_model]\n  ode_template one_cpt_oral(cl=CL, v=V, ka=KA)\n\n\
+             [error_model]\n  DV ~ proportional(PROP)\n"
+        );
+        model_of(&closed_src)
+    };
+    let template = src("");
+    for data in [OBS_1_ONLY, OBS_WRITTEN_1_AND_2] {
+        let (p, t) = (not_predicted(&closed, data), not_predicted(&template, data));
+        assert!(p.contains("`pk one_cpt_oral`"), "{p}");
+        assert!(t.contains("`ode_template one_cpt_oral`") && !t.contains("`pk "), "{t}");
+        let rows = |m: &str| m[..m.find(" of `").unwrap()].to_string();
+        assert_eq!(rows(&p), rows(&t));
+        assert!(t.contains("compartment 2)"), "{t}");
+    }
+    assert_no_finding(&template, OBS_2_ONLY, "central on the template");
+    let readout = src("\n[scaling]\n  y = central / V\n");
+    assert_no_finding(&readout, OBS_1_ONLY, "a `y` readout on the template");
 }
 
 #[test]

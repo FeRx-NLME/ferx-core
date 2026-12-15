@@ -7283,6 +7283,12 @@ impl CompiledModel {
         &self.indiv_param_partials.endpoint_only_covariates
     }
 
+    /// The `ode_template` the model was written with (`one_cpt_oral`), `None` for a model
+    /// written as `pk`, `[odes]` or an algebraic prediction (#3621).
+    pub(crate) fn ode_template_name(&self) -> Option<&str> {
+        self.indiv_param_partials.ode_template_name.as_deref()
+    }
+
     /// `(derived column, name)` for each `[derived]` read only the data can resolve
     /// (#3445): the names `check_derived_names` looks up in the population.
     pub(crate) fn derived_data_names(&self) -> &[(String, String)] {

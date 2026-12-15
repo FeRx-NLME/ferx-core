@@ -799,7 +799,8 @@ fn check_obs_cmt_unread(model: &CompiledModel, population: &Population) -> Vec<D
     // share the output, and that is reported too (#3621 review round 2).
     let mut diags: Vec<Diagnostic> =
         obs_cmt_not_predicted(model, population, &counts).into_iter().collect();
-    if !diags.is_empty() && cmts.iter().all(|&c| c <= model.pk_model.topology().n_states) {
+    let n_cmts = default_readout_layout(model).map_or(0, |(_, names, _)| names.len());
+    if !diags.is_empty() && cmts.iter().all(|&c| c <= n_cmts) {
         return diags;
     }
     if counts.len() < 2 || CmtConsumer::iter().any(|c| c.declared_cmts(model).is_some()) {
@@ -836,16 +837,16 @@ fn check_obs_cmt_unread(model: &CompiledModel, population: &Population) -> Vec<D
 }
 
 /// `W_OBS_CMT_NOT_PREDICTED` (#3621, folded in from #3622): Gaussian observations on a
-/// compartment of a closed-form `pk` model other than central, typically CMT 1 of an
-/// oral model, the depot. The closed form predicts the central concentration for every
+/// compartment of a closed-form model (`pk` or `ode_template`, [`default_readout_layout`])
+/// other than central, typically CMT 1 of an oral model, the depot. The closed form predicts the central concentration for every
 /// observation whatever its `CMT`, while NONMEM reads an observation from the compartment
 /// its `CMT` names: ADVAN2 at t = 1 after 100 into CMT 1 gives 36.787944 (the depot
 /// amount) on a CMT-1 observation and 1.1932399 (the central concentration) on CMT 0 or
 /// 2, so one dataset means two different fits. Fires on a single observed compartment.
 ///
 /// Silent when:
-/// - the model is not a closed form with its default readout: an `[odes]`, algebraic or
-///   `y = …` model states what it predicts, and a `y[CMT=N]` readout gives each
+/// - the model is not a closed form with its default readout: a hand-written `[odes]`,
+///   algebraic or `y = …` model states what it predicts, and a `y[CMT=N]` readout gives each
 ///   compartment its own;
 /// - the compartment is central, `0`, or not a compartment of the model at all (a PD
 ///   compartment past the end of the state vector is [`check_obs_cmt_unread`]'s case);
@@ -863,21 +864,13 @@ fn obs_cmt_not_predicted(
     model: &CompiledModel, population: &Population,
     counts: &std::collections::BTreeMap<usize, usize>,
 ) -> Option<Diagnostic> {
-    if !model.has_structural_model()
-        || model.is_ode_based()
-        || model.is_algebraic()
-        || model.analytic_readout.is_some()
-    {
-        return None;
-    }
-    let topo = model.pk_model.topology();
-    let central = topo.central_slot + 1;
+    let (spelling, names, central) = default_readout_layout(model)?;
     let defaulted = defaulted_obs_rows(population);
     let off: Vec<String> = counts
         .iter()
         .map(|(&c, &n)| (c, if c == 1 { n.saturating_sub(defaulted) } else { n }))
-        .filter(|&(c, n)| n > 0 && c != central && c <= topo.n_states)
-        .map(|(c, n)| format!("{c} ({}, {n} rows)", topo.compartment_names[c - 1]))
+        .filter(|&(c, n)| n > 0 && c != central && c <= names.len())
+        .map(|(c, n)| format!("{c} ({}, {n} rows)", names[c - 1]))
         .collect();
     if off.is_empty() {
         return None;
@@ -886,16 +879,39 @@ fn obs_cmt_not_predicted(
         "W_OBS_CMT_NOT_PREDICTED",
         format!(
             "W_OBS_CMT_NOT_PREDICTED: observations are recorded on compartment(s) {} of \
-             `pk {}`, but the closed form predicts the central concentration (compartment \
+             `{spelling}`, which predicts the central concentration (compartment \
              {central}) for every observation, whatever its CMT. NONMEM reads an observation \
              from the compartment its CMT names, so it would fit these rows to that \
              compartment's amount instead. If they are central concentrations, record them \
              on CMT {central} (or 0); if they measure that compartment, write a `y[CMT=N]` \
              readout or an `[odes]` model.",
             off.join(", "),
-            model.pk_model.canonical_name(),
         ),
     ))
+}
+
+/// For a model whose prediction is the central compartment by default, not by a readout
+/// the user wrote: `(spelling, compartment names in CMT order, central CMT)`. A closed-form
+/// `pk` model with no `y = …`, and an `ode_template` model whose readout is still the
+/// template's `obs_cmt` (#3621 review: the same closed form spelled `ode_template`, same
+/// numbering, same prediction). `None` for an `[odes]`, algebraic or `y = …` model, which
+/// states what it predicts.
+fn default_readout_layout(model: &CompiledModel) -> Option<(String, Vec<&str>, usize)> {
+    if let Some(name) = model.ode_template_name() {
+        let spec = model.ode_spec.as_ref()?;
+        let names = spec.state_names.iter().map(String::as_str).collect();
+        return Some((format!("ode_template {name}"), names, spec.obs_cmt_idx()? + 1));
+    }
+    if !model.has_structural_model()
+        || model.is_ode_based()
+        || model.is_algebraic()
+        || model.analytic_readout.is_some()
+    {
+        return None;
+    }
+    let topo = model.pk_model.topology();
+    let spelling = format!("pk {}", model.pk_model.canonical_name());
+    Some((spelling, topo.compartment_names.to_vec(), topo.central_slot + 1))
 }
 
 /// How many observation rows the reader assigned to compartment 1 because their `CMT`
