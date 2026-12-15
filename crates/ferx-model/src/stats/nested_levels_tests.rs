@@ -66,6 +66,7 @@ fn density_kappas_are_redrawn_once_per_level_group() {
         trunc: None,
         margins: Vec::new(),
         log_anchors: Vec::new(),
+        family: None,
     });
     let draw = KappaDraw::of(&model, &population.subjects[0]).unwrap();
     let params = &model.default_params;

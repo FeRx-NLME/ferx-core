@@ -402,6 +402,11 @@ pub struct EtaDensity {
     /// AST and does not keep as a Gaussian mu-reference. Bayes's θ–z shift move
     /// (`log θ_t + δ`, `z − δ`) reads it; empty for a group with none.
     pub(crate) log_anchors: Vec<Option<usize>>,
+    /// A copula group's family (#1716): `None` is the Gaussian copula (Ω carries its
+    /// correlation, `correction_g`'s closed form). `Some` adds its own dependence θs after
+    /// the margins' shapes in `shape_thetas`; a non-elliptical family's Ω block is
+    /// diagonal (each margin's ω), an elliptical one's (the t) carries the correlation.
+    pub(crate) family: Option<copula::CopulaSpec>,
 }
 
 /// One end of a truncation.
@@ -425,6 +430,13 @@ pub(crate) struct Truncation {
 }
 
 impl EtaDensity {
+    /// Whether the group's Ω block is diagonal by construction: a non-elliptical copula
+    /// (#1716) joins ETAs declared on their own `omega` lines, its dependence lives in its
+    /// own θs, and every update of the block must keep the off-diagonals at 0.
+    pub(crate) fn diagonal_omega(&self) -> bool {
+        self.family.as_ref().is_some_and(|f| !f.elliptical())
+    }
+
     /// The model expression that reads the latent `eta` of the group's `pos`-th ETA as the
     /// random effect, or `None` where the model reads the latent itself.
     pub(crate) fn read_expr(
@@ -539,6 +551,9 @@ pub fn latent_of_effect(d: &crate::types::EtaDistribution, x: f64) -> f64 {
         },
     }
 }
+
+#[path = "eta_density_copula.rs"]
+pub(crate) mod copula;
 
 /// The random effect `m(z)` a reported distribution's model reads at latent `z`: the
 /// kind's domain map, or a truncation's bounded map (`lo + (hi − lo)·inv_logit(z)`,
@@ -927,7 +942,7 @@ fn group_correction_g<T: PkNum>(
             total = total + neg2;
             // A normal margin's score is its standardised latent: `Φ⁻¹(Φ(z/√ω))` exactly,
             // without the round trip through a CDF that saturates in the tails.
-            if kind == DensityKind::Normal {
+            if kind == DensityKind::Normal && d.family.is_none() {
                 qv.push(z[i] / w.sqrt());
                 continue;
             }
@@ -937,7 +952,24 @@ fn group_correction_g<T: PkNum>(
             if !(u.br_cmp_c(B::Gt, 0.0) && u.br_cmp_c(B::Lt, 1.0)) {
                 return c(f64::INFINITY);
             }
-            qv.push(normal_quantile(u));
+            qv.push(if d.family.is_none() { normal_quantile(u) } else { u });
+        }
+        // #1716: a copula family other than the Gaussian; its own θs follow the margins'.
+        if let Some(fam) = &d.family {
+            let fp = &shapes[at..];
+            let lc = if fam.is_student_t() {
+                // R⁻¹ = D^{½}Ω⁻¹D^{½}, ln|R| = ln|Ω| − Σ ln Ωₖₖ, as for the Gaussian.
+                let r_inv: Vec<Vec<T>> = (0..n)
+                    .map(|i| (0..n).map(|j| oi_g[i][j] * (om[i][i] * om[j][j]).sqrt()).collect())
+                    .collect();
+                copula::t_copula_log_density(&qv, fp[0], &r_inv, ld_r)
+            } else {
+                fam.log_density(&qv, fp)
+            };
+            if !kinds::finite(lc) {
+                return c(f64::INFINITY);
+            }
+            return total - c(2.0) * lc - gauss;
         }
         let mut quad = c(0.0);
         for i in 0..n {
@@ -1274,7 +1306,7 @@ fn copula_jets<T: PkNum>(
     }
     let oi_g: Vec<Vec<T>> =
         (0..n).map(|i| (0..n).map(|j| oi(d.etas[i], d.etas[j])).collect()).collect();
-    let (om, _) = spd_inverse(&oi_g)?;
+    let (om, ld_inv) = spd_inverse(&oi_g)?;
     let shapes: Vec<T> = d.shape_thetas.iter().map(|&k| theta(k)).collect();
     // Per margin: (n₂, n₂′, n₂″) and (q, q′, q″) in its own latent.
     let mut n2 = Vec::with_capacity(n);
@@ -1297,7 +1329,7 @@ fn copula_jets<T: PkNum>(
         if !kinds::finite(neg2.v.v) {
             return None;
         }
-        let qk = if kind == DensityKind::Normal {
+        let qk = if kind == DensityKind::Normal && d.family.is_none() {
             z * (H::<T>::from_f64(1.0) / wl.sqrt())
         } else {
             let x = match kind.map() {
@@ -1309,10 +1341,63 @@ fn copula_jets<T: PkNum>(
             if !(u.v.v.br_cmp_c(B::Gt, 0.0) && u.v.v.br_cmp_c(B::Lt, 1.0)) {
                 return None;
             }
-            normal_quantile(u)
+            if d.family.is_none() {
+                normal_quantile(u)
+            } else {
+                u
+            }
         };
         n2.push((neg2.v.g[0], neg2.g[0].g[0]));
         q.push((qk.v.v, qk.v.g[0], qk.g[0].g[0]));
+    }
+    if let Some(family) = &d.family {
+        // The margin jets above are probabilities for an explicit family. Seed a pair
+        // through just the copula density, keeping the per-margin CDF work separate.
+        let fp: Vec<_> = shapes[at..].iter().map(|&v| lift(v)).collect();
+        let r_inv: Vec<Vec<_>> = if family.is_student_t() {
+            (0..n)
+                .map(|i| (0..n).map(|j| lift(oi_g[i][j] * (om[i][i] * om[j][j]).sqrt())).collect())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let ld_r = lift((0..n).fold(-ld_inv, |s, i| s - om[i][i].ln()));
+        let pair = |i, j| {
+            let probs: Vec<_> = q
+                .iter()
+                .enumerate()
+                .map(|(k, &(u, du, ddu))| H::<T> {
+                    v: DualT { v: u, g: [if k == i { du } else { zero }] },
+                    g: [DualT {
+                        v: if k == j { du } else { zero },
+                        g: [if k == i && k == j { ddu } else { zero }],
+                    }],
+                })
+                .collect();
+            if family.is_student_t() {
+                copula::t_copula_log_density(&probs, fp[0], &r_inv, ld_r)
+            } else {
+                family.log_density(&probs, &fp)
+            }
+        };
+        let two = T::from_f64(2.0);
+        let mut grad = vec![zero; n];
+        let mut hess = want_hessian.then(|| vec![vec![zero; n]; n]);
+        for i in 0..n {
+            let same = pair(i, i);
+            let prior = (0..n).fold(zero, |s, j| s + oi_g[i][j] * eta[d.etas[j]]);
+            grad[i] = n2[i].0 - two * (same.v.g[0] + prior);
+            if let Some(h) = hess.as_mut() {
+                h[i][i] = n2[i].1 - two * (same.g[0].g[0] + oi_g[i][i]);
+                for j in 0..i {
+                    let mixed = pair(i, j);
+                    let entry = -two * (mixed.g[0].g[0] + oi_g[i][j]);
+                    h[i][j] = entry;
+                    h[j][i] = entry;
+                }
+            }
+        }
+        return Some((value, grad, hess));
     }
     // A = R⁻¹ − I, R⁻¹ᵢⱼ = Ω⁻¹ᵢⱼ √(ωᵢ ωⱼ).
     let a = |i: usize, j: usize| {
@@ -1483,8 +1568,26 @@ pub fn redraw_latents(
             continue;
         }
         if d.kind == DensityKind::Copula {
-            // q ~ N(0, R) from the Gaussian draw (η = L·z already correlated by Ω, so
-            // q = D^{-½}η), u = Φ(q), each margin by its inverse CDF.
+            // The copula's uniforms: for the Gaussian, q ~ N(0, R) from the Gaussian draw
+            // (η = L·z already correlated by Ω, so q = D^{-½}η) and u = Φ(q); for another
+            // family, its own draw (#1716). Then each margin by its inverse CDF.
+            let n = d.etas.len();
+            let n_margin_shapes: usize = d.margins.iter().map(|k| k.shapes().len()).sum();
+            let fam_u: Option<Vec<f64>> = d.family.as_ref().map(|fam| {
+                let fp = &shapes[n_margin_shapes..];
+                if fam.is_student_t() {
+                    let r = DMatrix::from_fn(n, n, |i, j| {
+                        let (a, b) = (d.etas[i], d.etas[j]);
+                        omega[(a, b)] / (omega[(a, a)] * omega[(b, b)]).sqrt()
+                    });
+                    match r.cholesky() {
+                        Some(ch) => copula::sample_t_copula(fp[0], &ch.l(), rng),
+                        None => vec![f64::NAN; n],
+                    }
+                } else {
+                    fam.sample(n, fp, rng)
+                }
+            });
             let mut at = 0;
             for (i, &kind) in d.margins.iter().enumerate() {
                 let m = kind.shapes().len();
@@ -1492,8 +1595,11 @@ pub fn redraw_latents(
                 at += m;
                 let a = d.etas[i];
                 let w = omega[(a, a)];
-                let u =
-                    crate::stats::special::normal_cdf(eta[a] / w.sqrt()).clamp(1e-300, 1.0 - 1e-16);
+                let u = match &fam_u {
+                    Some(us) => us[i],
+                    None => crate::stats::special::normal_cdf(eta[a] / w.sqrt())
+                        .clamp(1e-300, 1.0 - 1e-16),
+                };
                 let x = margin_quantile(kind, u, w, sk);
                 eta[a] = kind.map().invert(x);
             }
