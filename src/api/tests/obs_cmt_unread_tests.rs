@@ -557,6 +557,16 @@ fn a_column_read_only_by_an_endpoint_does_not_silence_the_finding() {
     let msg = the_message(&through_param, &data);
     assert!(msg.contains("2 (5 rows), 3 (4 rows)"), "{msg}");
 
+    // Review round 5: a canonical PK name (`Q`) the ODE never reads is no more
+    // Gaussian than `EP`. Mutation: seed the walk with every `PkParams` name.
+    assert!(!ode_src("", error).contains(" Q "));
+    let unused_pk_name = model_of(
+        &(ode_src("", error).replace(v, "  V  = TVV\n  Q  = 0.01 * FLAG\n")
+            + &binary.replace("0.01 * FLAG", "Q")),
+    );
+    let msg = the_message(&unused_pk_name, &data);
+    assert!(msg.contains("2 (5 rows), 3 (4 rows)"), "{msg}");
+
     let gaussian_reads =
         model_of(&(ode_src("", error).replace(v, "  V  = TVV * (1 + 0.01 * FLAG)\n") + binary));
     assert_silent(&gaussian_reads, &data, "FLAG separates the outputs");

@@ -4406,11 +4406,13 @@ fn register_endpoint_covariates(
 }
 
 /// The endpoint covariates (`endpoint_covs`) the Gaussian prediction and error model do not
-/// read (#3621 review rounds 3 and 4). The Gaussian side is every [`OUTSIDE_READER_BLOCKS`]
+/// read (#3621 review rounds 3 to 5). The Gaussian side is every [`OUTSIDE_READER_BLOCKS`]
 /// block but the endpoint ones, plus the `[individual_parameters]` statements those blocks
-/// or the engine (a PK slot or dose attribute bound by name) read, followed transitively.
-/// A covariate an endpoint reaches only through a parameter nothing Gaussian reads
-/// (`EP = FLAG`, `logit = EP`) is endpoint-only.
+/// or the engine (a dose attribute bound by name) read, followed transitively. A PK slot
+/// counts only through those blocks: `pk(...)` names its variables and an ODE reads its own,
+/// so an unread canonical name (`Q` beside `one_cpt_oral`) seeds nothing. A covariate an
+/// endpoint reaches only through a parameter nothing Gaussian reads (`EP = FLAG`,
+/// `logit = EP`) is endpoint-only.
 #[cfg(feature = "survival")]
 fn endpoint_only_covariates(
     extracted: &ExtractedBlocks, indiv_stmts: &[Statement], endpoint_covs: Vec<String>,
@@ -4426,9 +4428,7 @@ fn endpoint_only_covariates(
     for s in indiv_stmts.iter().rev() {
         let stmt = std::slice::from_ref(s);
         let read = assigned_vars_in_order(stmt).iter().any(|n| {
-            needed.contains(&n.to_ascii_uppercase())
-                || PkParams::name_to_index(&n.to_ascii_lowercase()).is_some()
-                || engine_dose_attr(n, false).is_some()
+            needed.contains(&n.to_ascii_uppercase()) || engine_dose_attr(n, false).is_some()
         });
         if read {
             visit_stmt_nodes(stmt, &mut |e: &Expression| {
