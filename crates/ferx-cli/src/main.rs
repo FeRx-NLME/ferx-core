@@ -1471,3 +1471,5 @@ mod tests {
         assert_eq!(check_summary_line(&plain), "ok: m — no errors (1 warning(s))");
     }
 }
+
+// release-test probe (#3616), throwaway
