@@ -13,7 +13,7 @@ use std::path::PathBuf;
 const RELEASE: &str = "release-*";
 
 fn workflow(name: &str) -> Value {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows").join(name);
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(".github/workflows/{name}"));
     let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()));
     serde_saphyr::from_str(&text).unwrap_or_else(|e| panic!("{name} parses as YAML: {e}"))
 }
