@@ -161,6 +161,7 @@ pub use ferx_core::ResidualSerialKind
 pub use ferx_core::RtteClock
 pub use ferx_core::RuvMagFn
 pub use ferx_core::RuvMagnitude
+pub use ferx_core::SaemGradientKernelStats
 pub use ferx_core::SaemKernel
 pub use ferx_core::SaemMstepSolver
 pub use ferx_core::SaemObjective
@@ -814,8 +815,11 @@ pub ferx_core::estimation::outer_optimizer::OuterResult::ofv: f64
 pub ferx_core::estimation::outer_optimizer::OuterResult::optimizer_stop: core::option::Option<alloc::string::String>
 pub ferx_core::estimation::outer_optimizer::OuterResult::packed_estimate: core::option::Option<alloc::vec::Vec<f64>>
 pub ferx_core::estimation::outer_optimizer::OuterResult::params: ferx_model::types::ModelParameters
+pub ferx_core::estimation::outer_optimizer::OuterResult::saem_gradient_kernel: core::option::Option<ferx_model::types::SaemGradientKernelStats>
+pub ferx_core::estimation::outer_optimizer::OuterResult::saem_kernels: core::option::Option<alloc::string::String>
 pub ferx_core::estimation::outer_optimizer::OuterResult::saem_mh_accept_tail: core::option::Option<f64>
 pub ferx_core::estimation::outer_optimizer::OuterResult::saem_mu_ref_m_step_evals_saved: core::option::Option<u64>
+pub ferx_core::estimation::outer_optimizer::OuterResult::saem_n_exploration_used: core::option::Option<usize>
 pub ferx_core::estimation::outer_optimizer::OuterResult::saem_n_subjects_hmc: core::option::Option<usize>
 pub ferx_core::estimation::outer_optimizer::OuterResult::saem_objective_value: core::option::Option<f64>
 pub ferx_core::estimation::outer_optimizer::OuterResult::sir_fallback_proposal: core::option::Option<nalgebra::base::alias::DMatrix<f64>>
@@ -1932,6 +1936,7 @@ pub use ferx_core::types::ResidualSerialKind
 pub use ferx_core::types::RtteClock
 pub use ferx_core::types::RuvMagFn
 pub use ferx_core::types::RuvMagnitude
+pub use ferx_core::types::SaemGradientKernelStats
 pub use ferx_core::types::SaemKernel
 pub use ferx_core::types::SaemMstepSolver
 pub use ferx_core::types::SaemObjective
