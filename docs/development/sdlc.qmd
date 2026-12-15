@@ -778,7 +778,8 @@ follow it (#3616; `tests/ci_release_branches.rs` pins the triggers):
   `main-protection`'s required checks must be made to both.
 - ferx-r gets a matching `release-X.Y.Z` branch whose `src/rust/Cargo.toml`
   takes the three crates with `branch = "release-X.Y.Z"`, its lock bumped by
-  `tools/update-ferx-core-lock.sh`.
+  `tools/update-ferx-core-lock.sh`. For 0.5.0 this waits for ferx-core's
+  branch to be cut (#3636).
 
 With a release branch, the `vX.Y.Z` tag goes on that branch (`release.yml`
 triggers on the tag from any branch), and the branch is then merged back into
