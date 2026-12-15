@@ -2,6 +2,8 @@
 title: "Variational Inference"
 ---
 
+> **Maturity: experimental** — see [Feature Maturity](../maturity.qmd) for what this means.
+
 ## What it is
 
 Variational inference (VI) is a third way to **marginalize the random effects**, alongside

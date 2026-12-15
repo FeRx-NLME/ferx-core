@@ -58,7 +58,6 @@
 4 nested_levels_nonmem_anchor
 3 iov_ode_algebraic_past_axis_cap
 3 iovsearch_end_to_end
-3 mbma_canakinumab_fetch_script
 3 npde_iov_nonmem_anchor
 514 lib:model_tests::sens::ode_provider::adjoint
 362 lib:estimation::outer_optimizer

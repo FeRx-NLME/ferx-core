@@ -33,8 +33,18 @@ pub(crate) use crate::ode::predictions::trapezoid;
 /// This is the lag-aware column those values populate.
 pub(crate) use crate::model_checks::{is_mixture_class_column, output_echo_columns, MIXNUM_COLUMN};
 
+/// One subject's lag-aware `TAD` per row kind, each parallel to its rows (#3586).
+struct RowTads {
+    obs: Vec<f64>,
+    discrete: Vec<f64>,
+    #[cfg(feature = "survival")]
+    tte: Vec<f64>,
+}
+
 fn tad_at_time(subject: &Subject, t: f64, dose_lagtimes: &[f64]) -> f64 {
-    crate::dosing::tad_at(&subject.doses, dose_lagtimes, t)
+    // The doses of `t`'s restart period only (#3611).
+    let (doses, lags) = subject.period_doses(t, dose_lagtimes);
+    crate::dosing::tad_at(&doses, &lags, t)
 }
 
 /// Compute TAFD (time after first dose) and TAD (time after last dose, SS-aware)
@@ -53,8 +63,8 @@ pub fn tafd_tad_for_subject(
     subject: &Subject, obs_idx: usize, dose_lagtimes: &[f64],
 ) -> (f64, f64) {
     let obs_time = subject.obs_times[obs_idx];
-    let first_dose_time = subject.occasion_first_dose_time(obs_time);
-    let tafd = if first_dose_time.is_finite() { obs_time - first_dose_time } else { f64::NAN };
+    // The sdtab's own TAFD, shared with the endpoint rows (#3586).
+    let tafd = subject.sdtab_tafd_at(obs_time);
     let tad = tad_at_time(subject, obs_time, dose_lagtimes);
     (tafd, tad)
 }
@@ -229,7 +239,7 @@ pub(crate) fn compute_extra_output_columns(
         population.subjects.len(),
         "`values` must hold the same subjects as `population` (#3456)"
     );
-    let per_subject = |si: usize| -> (Vec<f64>, Vec<(String, Vec<f64>)>) {
+    let per_subject = |si: usize| -> (RowTads, Vec<(String, Vec<f64>)>) {
         let sr = &subjects[si];
         let mut cols: Vec<(String, Vec<f64>)> = Vec::new();
         // `MIXNUM` is 1-based; `mixest` is the 0-based fitted class.
@@ -308,18 +318,11 @@ pub(crate) fn compute_extra_output_columns(
                 .iter()
                 .enumerate()
                 .map(|(d, pk_d)| {
-                    // On ODE models the lag is keyed by dose compartment (`ALAGn`;
-                    // issue #369), so resolve through `dose_attr_map` — the same
-                    // single source of truth the prediction paths use — rather than
-                    // the bare `PK_IDX_LAGTIME` slot, which a model declaring only
-                    // `ALAG2` leaves at 0 (TAD would then ignore that route's lag).
-                    // The analytical engine has one fixed route → the bare lag.
-                    match &model.ode_spec {
-                        Some(ode) => {
-                            ode.dose_attr_map.lagtime_for_dose(&subject.doses[d], &pk_d.values)
-                        }
-                        None => pk_d.lagtime(),
-                    }
+                    // The lag is keyed by dose compartment (`ALAGn`, #369; the bare lag is
+                    // compartment 1's, #3620), so resolve through the dose-attribute map —
+                    // the same single source of truth the prediction paths use — on
+                    // either engine.
+                    model.active_dose_attr_map().lagtime_for_dose(&subject.doses[d], &pk_d.values)
                 })
                 .collect()
         } else {
@@ -1058,7 +1061,7 @@ pub(crate) fn compute_extra_output_columns(
                                 // Time-independent params: one snapshot (t=0) is exact
                                 // across the grid (uses_time handled above).
                                 let pk_j = (model.pk_param_fn)(theta, grid_eta_full, grid_cov, 0.0);
-                                crate::pk::analytical_state_at_times(
+                                model.active_dose_attr_map().analytical_state_at_times(
                                     model.pk_model,
                                     subject,
                                     &pk_j,
@@ -1173,15 +1176,29 @@ pub(crate) fn compute_extra_output_columns(
         }
         // Per-obs TAD (with individual lagtime) goes back with the columns so output.rs
         // can use it for the mandatory TAD column without re-evaluating PK parameters.
-        (per_obs_tad, cols)
+        // Each binary / count / time-to-event row's TAD from the same engine, at the row's
+        // engine time, which carries the record-order tie (#3586). Parallel to the rows.
+        let tad_at = |t: f64| tad_at_time(subject, t, &dose_lagtimes);
+        let tads = RowTads {
+            obs: per_obs_tad,
+            discrete: sr.discrete_rows.iter().map(|row| tad_at(row.model_time)).collect(),
+            #[cfg(feature = "survival")]
+            tte: sr.tte_rows.iter().map(|row| tad_at(row.model_time)).collect(),
+        };
+        (tads, cols)
     };
     // One subject per task (#3458): each reads only its own `SubjectResult` and the
     // shared inputs, and the mixture class guard is entered inside the task, on the
     // thread that evaluates. Results are written back in subject order.
     let per_subject_cols =
         crate::pool::install_on_engine_pool(|| crate::par::map(subjects.len(), per_subject));
-    for (sr, (per_obs_tad, cols)) in subjects.iter_mut().zip(per_subject_cols) {
-        sr.per_obs_tad = per_obs_tad;
+    for (sr, (tads, cols)) in subjects.iter_mut().zip(per_subject_cols) {
+        sr.per_obs_tad = tads.obs;
+        sr.per_discrete_tad = tads.discrete;
+        #[cfg(feature = "survival")]
+        {
+            sr.per_tte_tad = tads.tte;
+        }
         sr.extra_columns.extend(cols);
     }
 }

@@ -1060,8 +1060,11 @@ pub fn run_bootstrap_with_progress(
     };
 
     // ── the base fit ────────────────────────────────────────────────────────
-    let base_options =
+    let mut base_options =
         replicate_options(&prepared.parsed.fit_options, options.keep_covariance, &cancel);
+    // Every replicate integrates at the base fit's `ode_abstol`, not at one scaled to its own
+    // resampled data (#2960).
+    ferx_core::pin_ode_abstol(&prepared.parsed.model, &prepared.population, &mut base_options);
     let original = match reused_original {
         // A resumed run must **not** refit the base model. `--update-inits`
         // starts every replicate from its estimates, and a second fit can land

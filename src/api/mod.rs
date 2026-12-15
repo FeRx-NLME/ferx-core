@@ -56,6 +56,7 @@ mod adaptive_inputs;
 mod adaptive_summary;
 mod fit;
 mod lower_optimum_probe;
+pub(crate) mod ode_abstol;
 mod output_columns;
 pub(crate) mod postfit;
 mod predict;
@@ -92,6 +93,7 @@ pub use adaptive_summary::{
     AdaptiveSummaryRow, AdaptiveSummaryStatistic,
 };
 pub use fit::{fit, fit_from_files};
+pub use ode_abstol::pin_ode_abstol;
 // The fit-scoped pools live at the crate root (#3041); `api` keeps their public paths.
 pub(crate) use crate::pool::install_on_fit_pool;
 pub use crate::pool::{
@@ -208,8 +210,8 @@ pub(crate) use fit::{
 pub(crate) use fit::{fitted_population, stage_optimizer_request};
 #[cfg(test)]
 pub(crate) use postfit::{
-    diagnostic_details, high_correlation_pairs, packed_guard_side, should_run_sir_fallback,
-    solver_reporting_options, theta_boundary_side, DiagStats,
+    diagnostic_details, fit_reporting_options, high_correlation_pairs, packed_guard_side,
+    should_run_sir_fallback, solver_reporting_options, theta_boundary_side, DiagStats,
 };
 #[cfg(all(test, feature = "survival"))]
 pub(crate) use predict::grid_median_from_cumhaz;
@@ -251,7 +253,7 @@ pub(crate) fn model_preds(
             model.active_dose_attr_map(),
             &pk_params.values,
         );
-        pk::compute_predictions(model.pk_model, &resolved, pk_params)
+        model.active_dose_attr_map().compute_predictions(model.pk_model, &resolved, pk_params)
     };
     // Analytic Form C readout (#650): replaces the built-in concentration. No-op
     // for ODE models (handled inside `compute_predictions_ode`) and when unset.
@@ -338,6 +340,9 @@ mod reader_warning_suppression_tests;
 #[path = "tests/data_source_read_tests.rs"]
 mod data_source_read_tests;
 
+#[cfg(test)]
+#[path = "tests/bare_dose_attr_tests.rs"]
+mod bare_dose_attr_tests;
 #[cfg(test)]
 #[path = "tests/compartment_free_doses_tests.rs"]
 mod compartment_free_doses_tests;

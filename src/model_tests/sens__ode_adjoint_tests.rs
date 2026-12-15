@@ -239,6 +239,23 @@ fn adjoint_matches_reconverged_fd_one_cpt_oral_proportional() {
     assert!(worst < 1e-6, "worst relative difference {worst:.2e}");
 }
 
+/// #2846: `[odes]` compiles a binding quadratic's root `B + sqrt(B*B + C)` in its stable form,
+/// through `abs`. Here the free concentration's `B = C − 2` changes sign over the profile, and
+/// the analytic gradient over the rewritten form matches reconverged FD.
+#[test]
+fn a_rewritten_quadratic_root_matches_reconverged_fd() {
+    let src = ONE_CPT_ORAL_ODE.replace(
+        "- (CL/V) * central",
+        "- CL * 0.5 * ((central/V - 2) + sqrt((central/V - 2) * (central/V - 2) + 8 * central/V))",
+    );
+    let model = tight(parse_model_string(&src).unwrap());
+    let dose = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let worst = parity(&model, &subject(&model, dose, &TIMES, &[0.1, -0.05]));
+    // Measured 8.5e-9.
+    eprintln!("worst relative difference {worst:.2e}");
+    assert!(worst < 1e-7, "worst relative difference {worst:.2e}");
+}
+
 #[test]
 fn adjoint_matches_reconverged_fd_two_cpt_infusion_combined_block_omega_multidose() {
     // At reltol 1e-12, so the integrator's error sits well below the oracle's.
@@ -582,6 +599,63 @@ fn adjoint_matches_reconverged_finite_differences_of_the_objective() {
     let worst = fd_oracle(&model, &s, true);
     // Measured worst 5.3e-7 (the Richardson FD noise floor at tol 1e-12); 10× headroom.
     assert!(worst < 5e-6, "worst relative difference {worst:.2e}");
+}
+
+/// #3151, #3173: `(central/V)^GAMMA` with an estimated `GAMMA` reads `0^(GAMMA−1) = ∞` (below 1)
+/// and `ln 0` from the state that is 0 at the dose time; the reverse pass multiplied them by an
+/// exactly-zero sensitivity (`0·∞ = NaN`) and the subject left the adjoint's scope, at the
+/// gradient (`GAMMA < 1`) and at the covariance Hessian (any `GAMMA`). `fd_oracle` and
+/// `hessian_gaps` panic on a declined subject, so reaching the comparison is the scope check.
+#[test]
+fn a_live_exponent_at_a_zero_base_stays_in_adjoint_scope() {
+    let hill = r"
+[parameters]
+  theta TVCL(4.0, 0.1, 100.0)
+  theta TVV(30.0, 1.0, 500.0)
+  theta TVKA(1.2, 0.05, 20.0)
+  theta TVGAMMA(START, 0.1, 5.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.06
+  sigma ADD_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV * exp(ETA_V)
+  KA = TVKA
+  GAMMA = TVGAMMA
+[structural_model]
+  ode(states=[depot, central, effect])
+[odes]
+  d/dt(depot) = -KA * depot
+  d/dt(central) = KA * depot - (CL/V) * central
+  d/dt(effect) = 0.3 * ((central/V)^GAMMA / (2^GAMMA + (central/V)^GAMMA) - effect)
+[scaling]
+  y = 1 + 5 * effect
+[error_model]
+  DV ~ additive(ADD_ERR)
+";
+    // `TVGAMMA` starts at 0.8 (the oracle's point, `moved_params`, is 0.73: the slope is infinite
+    // at a zero base, #3151) and at 1.6 (1.46: the path that was never broken). Measured on
+    // Linux x86_64: gradient vs `fd_oracle` 1.2e-8 and 8.0e-9, covariance Hessian vs
+    // `hessian_gaps` 3.3e-10 and 1.1e-10; the bounds are 40x and 30x over those. The Hessian is
+    // the second-order pass through the `tangent` arm and the exponent's `ln 0` (#3173), the
+    // cell that runs per PR (at 0.8); the gradient (#3151, `slow-tests` only) is
+    // `powf_base_slope`'s (#3320).
+    let model_at = |start: &str| {
+        with_tol(parse_model_string(&hill.replace("START", start)).unwrap(), 1e-12, 1e-14)
+    };
+    let subject_of = |model: &CompiledModel| {
+        subject(model, vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)], &TIMES, &[0.1, -0.05])
+    };
+    for start in oracle_cells(vec!["0.8", "1.6"], &[]) {
+        let model = model_at(start);
+        let worst = fd_oracle(&model, &subject_of(&model), true);
+        assert!(worst < 5e-7, "GAMMA {start}: worst relative difference {worst:.2e}");
+    }
+    for start in oracle_cells(vec!["0.8", "1.6"], &[0]) {
+        let model = model_at(start);
+        let (gap, _) = hessian_gaps(&model, &subject_of(&model), true);
+        assert!(gap < 1e-8, "GAMMA {start}: covariance Hessian vs FD {gap:.2e}");
+    }
 }
 
 /// The cells of a reconverged-FD case table that run: all of them under `slow-tests`, and per
@@ -1224,6 +1298,110 @@ fn ode_continuous_moving_switch_matches_reconverged_fd() {
         // Measured 1.2e-6 on macOS arm64.
         assert!((a - b).abs() <= 1e-5 * (1.0 + b.abs()), "{got:?} {twin:?}");
     }
+}
+
+/// A continuous clock switch with an explicit integral: after `tau = C`,
+/// `dY/deta = C * (tau - C)` for `Y = integral min(tau, C) dtau`.
+/// Exercise both equality conventions through the prediction Jacobian and FOCEI
+/// gradient. The parser's zero-guard test pins the exact endpoint independently
+/// of the step sequence (#2713).
+#[test]
+fn ode_clock_switch_matches_closed_form_and_reconverged_fd() {
+    let src = r#"
+[parameters]
+  theta TC(1.0, 0.1, 5.0)
+  omega ETA_C ~ 0.1
+  sigma ADD ~ 0.2 (sd)
+[individual_parameters]
+  C = TC * exp(ETA_C)
+[structural_model]
+  ode(obs_cmt=a, states=[a, tau])
+[odes]
+  d/dt(tau) = 1.0
+  d/dt(a) = if (C < tau) C else tau
+[error_model]
+  DV ~ additive(ADD)
+[fit_options]
+  ode_method = rk45
+"#;
+    let times = [0.0, 0.5, 2.0, 3.0];
+    for comparison in ["C < tau", "tau >= C"] {
+        let src = src.replace("C < tau", comparison);
+        let model = with_tol(parse_model_string(&src).unwrap(), 1e-8, 1e-10);
+        let s = subject(&model, Vec::new(), &times, &[0.0]);
+        let params = &model.default_params;
+        let jac = exact_eta_jacobian(&model, &s, &params.theta, &params.sigma.values, &[0.0])
+            .expect("analytic Jacobian");
+        for (row, time) in times.into_iter().enumerate() {
+            let expected = (time - 1.0).max(0.0);
+            let got = jac[(row, 0)];
+            assert!(
+                (got - expected).abs() < 1e-10,
+                "{comparison}, t = {time}, H = {got}, want {expected}"
+            );
+        }
+        let oracle = with_tol(parse_model_string(&src).unwrap(), 1e-12, 1e-14);
+        let (gap, _) = fd_oracle_at(&model, &oracle, &s, params, true);
+        eprintln!("{comparison}: worst relative FOCEI gradient gap {gap:.3e}");
+        assert!(gap < 1e-5, "{comparison}: worst relative gap {gap:.3e}");
+    }
+}
+
+/// A trajectory that crosses a moving switch and turns back within one step (#3558):
+/// `x = sin t` against a `C` just below its peak, or just above it. With
+/// `Y = ∫ max(sin t − C, 0) dt`, `dY/deta = −2·C·acos C` once past the window.
+///
+/// Both end points of such a step lie on one side. Without the search inside it, or with a
+/// search of one point, or of only the steps whose own ends come near `C`, `dY/deta` is off by
+/// 4e-2 for some of the windows and not others: an H that jumps with `C`.
+#[test]
+fn ode_grazed_switch_matches_closed_form_and_reconverged_fd() {
+    let src = r#"
+[parameters]
+  theta TC(0.97, 0.1, 5.0)
+  omega ETA_C ~ 0.1
+  sigma ADD ~ 0.2 (sd)
+[individual_parameters]
+  C = TC * exp(ETA_C)
+[structural_model]
+  ode(obs_cmt=a, states=[a, x, v])
+[odes]
+  init(v) = 1.0
+  d/dt(x) = v
+  d/dt(v) = -x
+  d/dt(a) = if (x > C) x - C else 0.0
+[error_model]
+  DV ~ additive(ADD)
+[fit_options]
+  ode_method = rk45
+"#;
+    let model = with_tol(parse_model_string(src).unwrap(), 1e-6, 1e-8);
+    let s = subject(&model, Vec::new(), &[0.0, 3.0], &[0.0]);
+    let params = &model.default_params;
+    let mut worst = (0.0_f64, 0.0);
+    for i in 0..=50 {
+        // From 3e-2 down to 1e-4 either side of the peak.
+        let d = 0.03 * (1.0_f64 / 300.0).powf(f64::from(i) / 50.0);
+        for c in [1.0 - d, 1.0 + d] {
+            let want = if c < 1.0 { -2.0 * c * c.acos() } else { 0.0 };
+            let jac = exact_eta_jacobian(&model, &s, &[c], &params.sigma.values, &[0.0])
+                .expect("analytic Jacobian");
+            let gap = (jac[(1, 0)] - want).abs();
+            assert!(gap.is_finite(), "C = {c}");
+            if gap > worst.0 {
+                worst = (gap, c);
+            }
+        }
+    }
+    eprintln!("grazed switch: worst dY/deta gap {:.3e} at C = {}", worst.0, worst.1);
+    // Worst realised 3.4e-5 (macOS arm64), where the solver's own error moves the window.
+    assert!(worst.0 < 3e-4, "dY/deta off by {:.3e} at C = {}", worst.0, worst.1);
+
+    let oracle = with_tol(parse_model_string(src).unwrap(), 1e-12, 1e-14);
+    let (gap, _) = fd_oracle_at(&model, &oracle, &s, params, true);
+    eprintln!("grazed switch: worst relative FOCEI gradient gap {gap:.3e}");
+    // Realised 2.7e-6 (macOS arm64).
+    assert!(gap < 3e-5, "worst relative gap {gap:.3e}");
 }
 
 /// As above with arms that also meet in slope and curvature: the `if` is `C²` across a switch
@@ -3830,7 +4008,7 @@ fn iov_linearization_uses_the_exact_kappa_jacobian() {
     // The IOV objective's κ columns come from the analytic stacked η-Jacobian, not finite
     // differences: pinned against an independent Richardson difference of `predict_iov`,
     // on a subject whose later occasions carry the earlier ones' drug (κ_g reaches them).
-    let model = tight(parse_model_string(ODE_IOV).unwrap());
+    let mut model = tight(parse_model_string(ODE_IOV).unwrap());
     let s = iov_subject(&model);
     let p = moved_params(&model);
     let eta = [0.07, -0.04];
@@ -3839,17 +4017,20 @@ fn iov_linearization_uses_the_exact_kappa_jacobian() {
     let exact = exact_obs_grads(&model, &s, &p.theta, &[], &stacked)
         .expect("the exact branch must serve this subject");
     let n_obs = s.obs_times.len();
-    let lin = crate::stats::likelihood::iov_linearization(
-        &model,
-        &s,
-        &p.theta,
-        &nalgebra::DVector::from_column_slice(&eta),
-        &nalgebra::DMatrix::zeros(n_obs, 2),
-        &p.omega,
-        &kappas.iter().map(|k| nalgebra::DVector::from_column_slice(k)).collect::<Vec<_>>(),
-        p.omega_iov.as_ref().unwrap(),
-    )
-    .unwrap();
+    let lin_of = |m: &CompiledModel| {
+        crate::stats::likelihood::iov_linearization(
+            m,
+            &s,
+            &p.theta,
+            &nalgebra::DVector::from_column_slice(&eta),
+            &nalgebra::DMatrix::zeros(n_obs, 2),
+            &p.omega,
+            &kappas.iter().map(|k| nalgebra::DVector::from_column_slice(k)).collect::<Vec<_>>(),
+            p.omega_iov.as_ref().unwrap(),
+        )
+        .unwrap()
+    };
+    let lin = lin_of(&model);
     let mut worst = 0.0f64;
     for g in 0..3 {
         for ki in 0..2 {
@@ -3892,6 +4073,28 @@ fn iov_linearization_uses_the_exact_kappa_jacobian() {
     }
     // …and they are right: measured worst 6.8e-12 against the Richardson difference.
     assert!(worst < 1e-9, "worst κ-column gap {worst:.2e}");
+    // Under `gradient = fd` they are the central difference, as the η columns are (#3515):
+    // not the plan's bits, and the same columns to the difference's accuracy. Both routes to
+    // `fd`: the fit-scoped `FitOptions::gradient_method` (armed by `fit`) on the unmodified
+    // model, then the model's own `gradient = fd`.
+    let assert_fd_columns = |route: &str, fd: &crate::stats::likelihood::IovLinearization| {
+        let (mut gap, mut own) = (0.0f64, 0);
+        for j in 0..n_obs {
+            for c in 2..8 {
+                own += usize::from(fd.h_full[(j, c)].to_bits() != exact[j].df_deta[c].to_bits());
+                assert!(fd.h_full[(j, c)].is_finite() && lin.h_full[(j, c)].is_finite());
+                gap = gap.max((fd.h_full[(j, c)] - lin.h_full[(j, c)]).abs());
+            }
+        }
+        // Measured: 36 entries off the plan's bits, gap 6.1e-10 (Linux), 6.064e-10 (macOS).
+        assert!(own > 0 && gap < 1e-8, "{route}: {own} entries off the plan's bits, gap {gap:.2e}");
+    };
+    {
+        let _fd = crate::types::arm_forced_fd(true);
+        assert_fd_columns("FitOptions", &lin_of(&model));
+    }
+    model.gradient_method = crate::types::GradientMethod::Fd;
+    assert_fd_columns("model", &lin_of(&model));
 }
 
 // ---- IOV past the retired 24-axis program cap (#2031) ---------------------------------
@@ -5512,6 +5715,86 @@ fn closed_form_init_reseeded_at_a_reset_matches_reconverged_fd() {
     let worst = fd_oracle(&model, &s, true);
     // Measured 4.3e-10 on Linux x86_64; ~10× headroom.
     assert!(worst < 5e-9, "{worst:.2e}");
+}
+
+/// #1978: on data whose `EVID=4` row restarts `TIME`, `[odes]` reads the written clock
+/// (`t − offset`), in the value path and in the adjoint alike. Two
+/// identical periods, the second written from `TIME = 0` again and run on the engine clock at
+/// `40`. Premise: period 2 predicts what period 1 does, which it cannot unless the value path
+/// reads the written clock. The parity then catches an adjoint that reads the engine clock:
+/// pass `0.0` for the offset in either dual walk
+/// (`integrate_g`, `integrate_tvcov_g`) and that walk's cells redden. The lagged cells move
+/// every segment start after a dose with `θ`: the recorder must still serve them, so the
+/// per-segment clocks cannot read such a time's value (which fails the recording, #2786).
+#[test]
+fn odes_clocks_after_a_restarting_reset_match_reconverged_fd() {
+    let src = |clock: &str, slp: &str, lag: bool| {
+        let (lag_theta, lag_param) =
+            if lag { ("\n  theta TVLAG(0.5, 0.01, 5.0)", "\n  LAGTIME = TVLAG") } else { ("", "") };
+        format!(
+            "
+[parameters]
+  theta TVCL(2.0, 0.1, 100.0)
+  theta TVV(20.0, 1.0, 500.0)
+  theta TVSLP(0.05, -0.1, 1.0){lag_theta}
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.06
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV * exp(ETA_V)
+  SLP = {slp}{lag_param}
+[structural_model]
+  ode(states=[central])
+[odes]
+  d/dt(central) = -(CL/V) * (1.0 + SLP * {clock}) * central
+[scaling]
+  y = central / V
+[error_model]
+  DV ~ proportional(PROP_ERR)
+"
+        )
+    };
+    const P1: [f64; 5] = [1.0, 2.0, 4.0, 8.0, 12.0];
+    let times: Vec<f64> = P1.iter().copied().chain(P1.iter().map(|t| t + 40.0)).collect();
+    let eta = [0.1, -0.05];
+    // `SLP` constant: the static walk (`integrate_g`). `SLP` reading `TIME`: a per-event
+    // parameter, the event-driven walk (`integrate_tvcov_g`). Both read the written `TIME`, so
+    // both keep the two periods identical.
+    let walks = [("integrate_g", "TVSLP"), ("integrate_tvcov_g", "TVSLP * (1.0 + 0.01 * TIME)")];
+    for ((walk, slp), clock, lag) in
+        walks.into_iter().flat_map(|w| [false, true].map(|l| (w, "TIME", l)))
+    {
+        let model = with_tol(parse_model_string(&src(clock, slp, lag)).unwrap(), 1e-12, 1e-14);
+        let doses = vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(40.0, 100.0, 1, 0.0, false, 0.0),
+        ];
+        let mut s = subject(&model, doses, &times, &eta);
+        // The reset row and its dose were written at `TIME = 0`, and so was period 2's
+        // every observation at its period-1 time.
+        s.reset_times = vec![40.0];
+        s.reset_period_times = vec![(40.0, 0.0)];
+        s.obs_raw_times = P1.iter().chain(&P1).copied().collect();
+        let theta = &model.default_params.theta;
+        let p = crate::pk::compute_predictions_with_tv(&model, &s, theta, &eta);
+        for j in 0..P1.len() {
+            let (a, b) = (p[j], p[j + P1.len()]);
+            assert!(
+                a.is_finite() && (a - b).abs() <= 1e-12 * a.abs(),
+                "{clock} on {walk}, lag {lag}: period 2 {b} vs {a}"
+            );
+        }
+        // Observations drawn from the reset subject's own predictions.
+        s.observations =
+            p.iter().enumerate().map(|(j, v)| v * (1.0 + 0.15 * (1.3 * j as f64).sin())).collect();
+        let worst = fd_oracle(&model, &s, true);
+        eprintln!("{clock} on {walk}, lag {lag}: restarting-reset parity worst {worst:.2e}");
+        // Measured on macOS arm64: 6.4e-8 (`integrate_g`), 7.0e-8 (`integrate_tvcov_g`),
+        // lagged or not; the engine clock in either walk gives 4.3e2 to 5.4e2. The bound is
+        // 7× over the realised gap.
+        assert!(worst < 5e-7, "{clock} on {walk}, lag {lag}: {worst:.2e}");
+    }
 }
 
 /// #3203 review r1 #1, #3304: a covariate steps at the reset, 70 → 140, and the re-seed reads
@@ -10068,6 +10351,84 @@ fn sde_inner_gradient_and_hessian_match_fd_of_the_inner_objective() {
     }
     eprintln!("sde inner gradient worst {wg:.3e}, hessian worst {wh:.3e}");
     assert!(wg < 1e-6 && wh < 1e-4, "gradient {wg:.2e}, hessian {wh:.2e}");
+}
+
+/// #3602 on the recorded filter: a dose 1e-12 after a record, with a break of its own (doses at
+/// `0`, `t`, `t + 9e-13`; records at `t + 5e-13`, `t + 2`), through `record_sde_rows` against
+/// central differences of production's `ekf_rows` (mean and variance rows), each θ seeded in
+/// turn, t ∈ {6, 1000}.
+///
+/// **Parity only: this test has no killing mutation for #3602.** The value path and the plan
+/// share `solve_ekf_g`, so the pre-fix read (the late dose applied before the record) was
+/// differentiated consistently (measured before the fix at t = 6: dual −31.032195056 vs FD
+/// −31.032195054). It pins the recorded filter to the value path on the geometry the fix
+/// changed; `ode::ekf::tests::ekf_dose_with_its_own_break_in_a_record_band_fires_at_its_own_break`
+/// carries the kill.
+#[test]
+fn sde_rows_match_fd_with_a_dose_inside_a_record_band() {
+    let model = with_tol(parse_model_string(SDE_ONE_CPT).unwrap(), 1e-11, 1e-13);
+    assert!(model.is_sde());
+    let p = &model.default_params;
+    let eta = [0.08, -0.06, 0.1];
+    let mut worst = 0.0f64;
+    for t in [6.0f64, 1000.0] {
+        let doses = [0.0, t, t + 9e-13].map(|d| DoseEvent::new(d, 100.0, 1, 0.0, false, 0.0));
+        let s = subject(&model, doses.to_vec(), &[t + 5e-13, t + 2.0], &eta);
+        let rows = |th: &[f64]| {
+            let (m, v) = crate::stats::likelihood::ekf_rows(
+                &model,
+                &s,
+                th,
+                &eta,
+                &p.sigma.values,
+                &p.residual_correlations,
+                None,
+            );
+            m.into_iter().chain(v).collect::<Vec<f64>>()
+        };
+        let value = rows(&p.theta);
+        let et: Vec<Dual2<1>> = eta.iter().map(|&e| Dual2::constant(e)).collect();
+        let sg: Vec<Dual2<1>> = p.sigma.values.iter().map(|&v| Dual2::constant(v)).collect();
+        for i in 0..p.theta.len() {
+            let th: Vec<Dual2<1>> = p
+                .theta
+                .iter()
+                .enumerate()
+                .map(|(k, &v)| if k == i { Dual2::var(v, 0) } else { Dual2::constant(v) })
+                .collect();
+            let rec =
+                record_sde_rows(&model, &s, &p.theta, &eta, &ThetaLeaves::theta(&th), &et, &sg)
+                    .expect("the recorder must serve this subject");
+            assert_eq!(rec.len(), value.len(), "t = {t}: mean and variance rows");
+            let h = 1e-6 * (1.0 + p.theta[i].abs());
+            let fd = |st: f64| {
+                let (mut up, mut dn) = (p.theta.clone(), p.theta.clone());
+                up[i] += st;
+                dn[i] -= st;
+                rows(&up)
+                    .iter()
+                    .zip(rows(&dn))
+                    .map(|(a, b)| (a - b) / (2.0 * st))
+                    .collect::<Vec<_>>()
+            };
+            let (f1, f2) = (fd(h), fd(2.0 * h));
+            for (r, q) in rec.iter().enumerate() {
+                let rich = (4.0 * f1[r] - f2[r]) / 3.0;
+                assert!(rich.is_finite() && q.grad[0].is_finite(), "t = {t}, θ{i}, row {r}");
+                assert!(
+                    (q.value - value[r]).abs() <= 1e-10 * (1.0 + value[r].abs()),
+                    "t = {t}, row {r}: recorded value {} vs ekf_rows {}",
+                    q.value,
+                    value[r]
+                );
+                let rel = (q.grad[0] - rich).abs() / (1.0 + rich.abs());
+                worst = worst.max(rel); // nan-ok: both asserted finite above
+            }
+        }
+    }
+    eprintln!("sde rows, dose inside a record band: worst dual vs FD {worst:.3e}");
+    // Measured 1.6e-7 (macOS); ~6× headroom.
+    assert!(worst < 1e-6, "worst {worst:.2e}");
 }
 
 /// An SDE model over amounts, `variant` shaping what each route must mirror: `""` plain,
@@ -14823,5 +15184,106 @@ fn adjoint_matches_reconverged_fd_on_a_hill_power_at_a_zero_base() {
         let worst = parity(&model, &s);
         eprintln!("{method:?}: worst relative difference {worst:.2e}");
         assert!(worst < 7e-8, "{method:?}: worst relative difference {worst:.2e}");
+    }
+}
+
+/// #3612, #3611: `TAFD` and `TAD` restart with a reset that restarts `TIME`, in the adjoint as
+/// in the value path. Two doses per period (so `TAD` differs from `TAFD`), a constant input so
+/// the state is non-zero before a period's first dose. Layout 0: the restart row carries the
+/// period's first dose (`EVID=4`); layout 1: an `EVID=3` restart at 40 with the period's first
+/// dose at 43, so samples at 41 and 42 read both clocks negative (the pre-first-dose
+/// convention). Each cell is labelled by the dual walk it runs: an estimated lag or a `SLP`
+/// reading `TIME` routes to `integrate_tvcov_g`, the rest to `integrate_g`.
+///
+/// Mutations: drop the `TAD` re-seed at a restart in `integrate_tvcov_g` (the lagged `TAD`
+/// cells); drop `integrate_g`'s period filter (`TAD` / `integrate_g` / unlagged / layout 1);
+/// read the subject's `TAFD` anchor in `boundary_velocity_since` (the lagged `TAFD` cells).
+/// The last cell makes each period's first dose `SS=1` (`II=5`), so the segment-start SS
+/// fold in `integrate_tvcov_g` runs on both sides of the restart. Its mutations: fold an
+/// earlier period's SS pulse train past the restart (measured 3.3e-1 before the fix), or
+/// drop `anchor_is_seed = true` at the restart re-seed. Not reached: the zero-order window
+/// end.
+#[test]
+fn dose_clocks_after_a_restart_match_reconverged_fd() {
+    let src = |clock: &str, slp: &str, lag: bool| {
+        let (lag_theta, lag_param) =
+            if lag { ("\n  theta TVLAG(0.5, 0.01, 5.0)", "\n  LAGTIME = TVLAG") } else { ("", "") };
+        format!(
+            "
+[parameters]
+  theta TVCL(2.0, 0.1, 100.0)
+  theta TVV(20.0, 1.0, 500.0)
+  theta TVSLP(0.05, -0.1, 1.0){lag_theta}
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.06
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV * exp(ETA_V)
+  SLP = {slp}{lag_param}
+[structural_model]
+  ode(states=[central])
+[odes]
+  d/dt(central) = 5.0 - (CL/V) * (1.0 + SLP * {clock}) * central
+[scaling]
+  y = central / V
+[error_model]
+  DV ~ proportional(PROP_ERR)
+"
+        )
+    };
+    const P1: [f64; 5] = [1.0, 2.0, 4.0, 8.0, 12.0];
+    let eta = [0.1, -0.05];
+    let mut cases = Vec::new();
+    for slp in ["TVSLP", "TVSLP * (1.0 + 0.01 * TIME)"] {
+        for clock in ["TAFD", "TAD"] {
+            for lag in [false, true] {
+                for layout in [0, 1] {
+                    cases.push((slp, clock, lag, layout, false));
+                }
+            }
+        }
+    }
+    cases.push(("TVSLP", "TAD", true, 1, true));
+    // Per PR: `TAFD` lagged layout 1 (3), `TAD` on `integrate_g` unlagged layout 1 (5), `TAD`
+    // lagged layout 1 (7), and the SS cell (16): one cell per mutation above.
+    for (slp, clock, lag, layout, ss) in oracle_cells(cases, &[3, 5, 7, 16]) {
+        let walk = if lag || slp.contains("TIME") { "integrate_tvcov_g" } else { "integrate_g" };
+        let label = format!("{clock} on {walk}, lag {lag}, layout {layout}, ss {ss}");
+        let model = with_tol(parse_model_string(&src(clock, slp, lag)).unwrap(), 1e-12, 1e-14);
+        assert!(
+            recorder_in_scope(&model) && outer_model_in_scope(&model),
+            "{label}: in the adjoint's scope"
+        );
+        let d2 = if layout == 0 { 40.0 } else { 43.0 };
+        let ii = if ss { 5.0 } else { 0.0 };
+        let doses = vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, ss, ii),
+            DoseEvent::new(6.0, 50.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(d2, 100.0, 1, 0.0, ss, ii),
+            DoseEvent::new(d2 + 6.0, 50.0, 1, 0.0, false, 0.0),
+        ];
+        let times: Vec<f64> = P1.iter().copied().chain(P1.iter().map(|t| t + 40.0)).collect();
+        let mut s = subject(&model, doses, &times, &eta);
+        s.reset_times = vec![40.0];
+        s.restart_times = vec![40.0];
+        s.reset_period_times = vec![(40.0, 0.0), (d2, d2 - 40.0), (d2 + 6.0, d2 - 34.0)];
+        s.obs_raw_times = P1.iter().chain(&P1).copied().collect();
+        let theta = &model.default_params.theta;
+        let p = crate::pk::compute_predictions_with_tv(&model, &s, theta, &eta);
+        assert!(p.iter().all(|v| v.is_finite()), "{label}: {p:?}");
+        if layout == 0 {
+            // The same doses on the restarted clock: period 2 predicts period 1.
+            let gap =
+                (0..P1.len()).map(|j| ((p[j] - p[j + P1.len()]) / p[j]).abs()).fold(0.0, f64::max); // nan-ok: finite, asserted above
+            assert!(gap <= 1e-13, "{label}: period gap {gap:.2e}");
+        }
+        s.observations =
+            p.iter().enumerate().map(|(j, v)| v * (1.0 + 0.15 * (1.3 * j as f64).sin())).collect();
+        let worst = fd_oracle(&model, &s, true);
+        eprintln!("{label}: parity worst {worst:.2e}");
+        // Measured on macOS arm64: worst 1.1e-7 over the 16 cells. The bound is the sibling
+        // #1978 test's, 4.5× over.
+        assert!(worst < 5e-7, "{label}: {worst:.2e}");
     }
 }

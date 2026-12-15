@@ -272,20 +272,21 @@ pub fn simulate_dtmm<R: rand::Rng>(
         let Some(first) = chain.first() else {
             continue;
         };
-        let mut push = |time: f64, state: usize| {
+        let mut push = |rec: &ChainRecord, state: usize| {
             results.push(crate::sim_result::SimulationResult {
                 draw,
                 sim,
                 id: subject.id.clone(),
-                time,
+                time: rec.raw_time,
                 cmt,
                 ipred: f64::NAN,
                 outcome: crate::types::SimOutcome::Category { state: state_codes[state] },
                 mixnum: None, // stamped by the caller that holds the class (#2372)
+                row: subject.record_row(rec.idx),
             });
         };
         let mut state = first.state;
-        push(first.raw_time, state);
+        push(first, state);
         let mut n_invalid = 0usize;
         for &rec in &chain[1..] {
             let Some(row) = transition_row(
@@ -304,7 +305,7 @@ pub fn simulate_dtmm<R: rand::Rng>(
             };
             let u: f64 = rand::RngExt::sample(rng, rand::distr::Open01);
             state = draw_state(&row, u);
-            push(rec.raw_time, state);
+            push(&rec, state);
         }
         if n_invalid > 0 {
             warnings.push(format!(

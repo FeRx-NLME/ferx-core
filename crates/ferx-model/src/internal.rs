@@ -138,6 +138,12 @@ pub trait DoseAttrMapInternal: sealed::Sealed + Sized {
     fn zero_order_slot(&self, cmt: usize) -> Option<usize>;
     fn lowered_route_lag_slot(&self, cmt: usize) -> Option<usize>;
     fn lagtime_for_dose(&self, d: &DoseEvent, params: &[f64]) -> f64;
+    fn compute_predictions(
+        &self, pk_model: PkModel, subject: &Subject, p: &crate::types::PkParams,
+    ) -> Vec<f64>;
+    fn analytical_state_at_times(
+        &self, pk_model: PkModel, subject: &Subject, p: &crate::types::PkParams, times: &[f64],
+    ) -> Vec<Vec<f64>>;
 }
 impl DoseAttrMapInternal for DoseAttrMap {
     fn zero_order_slot(&self, cmt: usize) -> Option<usize> {
@@ -148,6 +154,16 @@ impl DoseAttrMapInternal for DoseAttrMap {
     }
     fn lagtime_for_dose(&self, d: &DoseEvent, params: &[f64]) -> f64 {
         DoseAttrMap::lagtime_for_dose(self, d, params)
+    }
+    fn compute_predictions(
+        &self, pk_model: PkModel, subject: &Subject, p: &crate::types::PkParams,
+    ) -> Vec<f64> {
+        crate::pk::compute_predictions_with_map(pk_model, self, subject, p)
+    }
+    fn analytical_state_at_times(
+        &self, pk_model: PkModel, subject: &Subject, p: &crate::types::PkParams, times: &[f64],
+    ) -> Vec<Vec<f64>> {
+        crate::pk::analytical_state_at_times_with_map(pk_model, self, subject, p, times)
     }
 }
 impl sealed::Sealed for DoseAttrMap {}
@@ -173,6 +189,12 @@ pub trait SubjectInternal: sealed::Sealed + Sized {
     fn same_instant(&self, j: usize, k: usize) -> bool;
     fn time_after_dose_at(&self, obs_t: f64) -> f64;
     fn time_after_dose_at_or_before(&self, j: usize) -> f64;
+    fn sdtab_tafd_at(&self, t: f64) -> f64;
+    fn period_doses<'a>(
+        &'a self, t: f64, lags: &'a [f64],
+    ) -> (std::borrow::Cow<'a, [DoseEvent]>, std::borrow::Cow<'a, [f64]>);
+    fn observes_a_dose_free_period(&self) -> bool;
+    fn period_first_dose(&self, t: f64) -> Option<usize>;
 }
 impl SubjectInternal for Subject {
     fn has_effective_resets(&self) -> bool {
@@ -228,6 +250,21 @@ impl SubjectInternal for Subject {
     }
     fn time_after_dose_at_or_before(&self, j: usize) -> f64 {
         Subject::time_after_dose_at_or_before(self, j)
+    }
+    fn sdtab_tafd_at(&self, t: f64) -> f64 {
+        Subject::sdtab_tafd_at(self, t)
+    }
+    fn period_doses<'a>(
+        &'a self, t: f64, lags: &'a [f64],
+    ) -> (std::borrow::Cow<'a, [DoseEvent]>, std::borrow::Cow<'a, [f64]>) {
+        Subject::period_doses(self, t, lags, 0.0)
+    }
+    fn period_first_dose(&self, t: f64) -> Option<usize> {
+        let period = self.period_bounds(t);
+        self.doses.iter().position(|d| Subject::in_period(period, d))
+    }
+    fn observes_a_dose_free_period(&self) -> bool {
+        Subject::observes_a_dose_free_period(self)
     }
 }
 impl sealed::Sealed for Subject {}
@@ -537,6 +574,7 @@ pub trait FitOptionsInternal: sealed::Sealed + Sized {
     fn inner_settings(&self) -> crate::estimation::inner_settings::InnerSettings;
     fn forces_fd(&self) -> bool;
     fn ode_solver_override(&self) -> crate::ode::solver::OdeSolverOverride;
+    fn sets_ode_abstol(&self) -> bool;
     fn eval_only_methods(&self) -> Vec<EstimationMethod>;
     fn evaluation_only_chain(&self) -> bool;
     fn evaluation_only_run(&self) -> bool;
@@ -553,6 +591,9 @@ impl FitOptionsInternal for FitOptions {
     }
     fn ode_solver_override(&self) -> crate::ode::solver::OdeSolverOverride {
         FitOptions::ode_solver_override(self)
+    }
+    fn sets_ode_abstol(&self) -> bool {
+        FitOptions::sets_ode_abstol(self)
     }
     fn eval_only_methods(&self) -> Vec<EstimationMethod> {
         FitOptions::eval_only_methods(self)
@@ -637,6 +678,7 @@ pub trait OdeRhsProgramInternal: sealed::Sealed + Sized {
     fn has_indiv_param(&self, i: usize) -> bool;
     fn pk_reads_model_time(&self) -> bool;
     fn pk_reads_tafd(&self) -> bool;
+    fn pk_reads_tad(&self) -> bool;
     fn pk_reads_solver_time(&self) -> bool;
     fn pk_reads_absolute_time(&self) -> bool;
     fn eval_rhs_g<T: crate::sens::num::vm::VmNum>(
@@ -683,6 +725,9 @@ impl OdeRhsProgramInternal for OdeRhsProgram {
     }
     fn pk_reads_tafd(&self) -> bool {
         OdeRhsProgram::pk_reads_tafd(self)
+    }
+    fn pk_reads_tad(&self) -> bool {
+        OdeRhsProgram::pk_reads_tad(self)
     }
     fn pk_reads_solver_time(&self) -> bool {
         OdeRhsProgram::pk_reads_solver_time(self)

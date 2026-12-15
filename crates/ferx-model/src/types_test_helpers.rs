@@ -366,7 +366,14 @@ pub fn empty_fit_result() -> FitResult {
         wall_time_secs: 0.0,
         model_name: String::new(),
         ferx_version: String::new(),
-        environment: crate::environment::detect(),
+        // Fixed, never `detect()`: text rendered from a fixture can reach a committed
+        // golden, and must not carry the host or its user's name.
+        environment: crate::environment::EnvironmentInfo {
+            os: "test-os".into(),
+            arch: "test-arch".into(),
+            in_docker: false,
+            username: "test-user".into(),
+        },
         eta_param_info: Vec::new(),
         kappa_param_types: Vec::new(),
         kappa_distributions: Vec::new(),
@@ -552,6 +559,9 @@ pub fn dummy_subject(id: &str, n_eta: usize, n_obs: usize) -> SubjectResult {
         mixest: None,
         extra_columns: vec![],
         per_obs_tad: vec![],
+        per_discrete_tad: vec![],
+        #[cfg(feature = "survival")]
+        per_tte_tad: vec![],
         compartment_states: vec![],
         discrete_rows: Vec::new(),
         #[cfg(feature = "survival")]

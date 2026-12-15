@@ -1519,7 +1519,7 @@ pub fn record_sde_rows<T: VmNum>(
         }
     }
     let dose_f: Vec<T> =
-        resolved.doses.iter().map(|d| params[f_bio_slot(ode, d.cmt_raw())]).collect();
+        resolved.doses.iter().map(|d| dose_f_bio(ode, &params, d.cmt_raw())).collect();
     // The Kalman `R` of record `j` is that row's scored variance (#3126), production's
     // `row_residual_variance`: the magnitude row (`weight =`, a `power` exponent) over the θ
     // leaves, and `exp(2η_r)` on the η leaves. The row is θ/covariate/TIME-only, so it is
@@ -1889,7 +1889,17 @@ pub fn record_analytic_events<T: VmNum>(
         f: p[PK_IDX_F],
     };
     let dose_pk: Vec<crate::types::PkParams> = doses.iter().map(|&s| snaps[s].0).collect();
-    let at_dose: Vec<_> = doses.iter().map(|&s| dual(&snaps[s].1)).collect();
+    // A dose's `F` is its own compartment's (`F{n}`, else for compartment 1 the bare slot,
+    // else 1, #3620): the walk scales a bolus by `at_dose[k].f`.
+    let map = model.active_dose_attr_map();
+    let at_dose: Vec<_> = doses
+        .iter()
+        .zip(&subject.doses)
+        .map(|(&s, d)| {
+            let p = &snaps[s].1;
+            PkDual { f: map.f_slot(d.cmt_raw()).map_or(T::from_f64(1.0), |sl| p[sl]), ..dual(p) }
+        })
+        .collect();
     let at_obs: Vec<_> = obs.iter().map(|&s| dual(&snaps[s].1)).collect();
     let at_pk_only: Vec<_> = pk_only.iter().map(|&s| dual(&snaps[s].1)).collect();
     let slot_dual =
@@ -2855,12 +2865,17 @@ pub fn exact_eta_jacobian(
 /// [`exact_eta_jacobian`]'s κ columns alone (`n_obs × width`, the BSV η columns left zero),
 /// for callers that already hold the η columns (the IOV linearisation, the
 /// importance-sampling proposal): the subject's first-order plan's (#2786), which carries
-/// every column. `None` without IOV, or where [`exact_eta_jacobian`] declines.
+/// every column. `None` without IOV, under `gradient = fd` or `FERX_NO_ANALYTIC_INNER=1` (so
+/// every caller takes its central difference, as the η columns do, #3515), or where
+/// [`exact_eta_jacobian`] declines.
 pub fn exact_kappa_jacobian(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
 ) -> Option<DMatrix<f64>> {
     // An SDE model has no IOV (`E_SDE_UNSUPPORTED_SHAPE`): its filter reads one parameter set.
-    if model.n_kappa == 0 || model.is_sde() {
+    if model.n_kappa == 0
+        || model.is_sde()
+        || crate::estimation::inner_settings::analytic_inner_common_bail(model)
+    {
         return None;
     }
     let mut jac = exact_eta_jacobian(model, subject, theta, &[], eta)?;
@@ -3253,7 +3268,7 @@ pub fn static_hazard_walk(model: &CompiledModel, subject: &Subject) -> bool {
 /// `H(t) = u[chz_state]` and `h(t) = u̇[chz_state]` at `times` from a solve saved there
 /// ([`ode_states_at_g`]): `h` is the RHS at the saved state, read at the value path's clock
 /// anchors (`TAFD` from the first dose record, `TAD` from the last arrival by `t`, each
-/// arrival carrying its dose's lag — [`tad_anchor_g`]).
+/// arrival carrying its dose's lag — [`tad_anchor_g`]) and its written `TIME` (#1978).
 #[cfg(feature = "survival")]
 pub fn cumhaz_hazard_from_states<T: VmNum>(
     model: &CompiledModel, subject: &Subject, chz_state: usize, times: &[f64],
@@ -3275,8 +3290,13 @@ pub fn cumhaz_hazard_from_states<T: VmNum>(
             st,
             solved.params_at(t),
             T::from_f64(t),
-            solved.first_dose_time,
-            tad_anchor_g(&subject.doses, &solved.dose_lags, t),
+            subject.segment_tafd_anchor(t),
+            subject.segment_time_offset(t),
+            {
+                // The restart period's doses only (#3611), as the value path's `tad_anchor`.
+                let (doses, lags) = subject.period_doses(t, &solved.dose_lags, T::from_f64(0.0));
+                tad_anchor_g(&doses, &lags, t)
+            },
             &mut du,
             &mut vars,
             &mut stack,
@@ -3340,7 +3360,6 @@ pub struct DualStates<T> {
     params: Vec<T>,
     /// The per-record dispositions (#1920), when the subject's records differ.
     records: Option<crate::dosing::GoverningRecords<Vec<T>>>,
-    pub(crate) first_dose_time: f64,
     pub(crate) dose_lags: Vec<T>,
 }
 
@@ -3394,7 +3413,6 @@ pub fn ode_states_at_g<T: VmNum>(
     };
     let init =
         super::init_seed::<T>(ode, &params).unwrap_or_else(|| vec![T::from_f64(0.0); ode.n_states]);
-    let first_dose_time = subject.doses.iter().map(|d| d.time).fold(f64::INFINITY, f64::min);
     let per_record = crate::pk::subject_needs_per_event_pk(model, subject);
     let mut records = None;
     let (states, dose_lags) = if static_hazard_walk(model, subject) {
@@ -3405,7 +3423,7 @@ pub fn ode_states_at_g<T: VmNum>(
             return None;
         }
         let dose_f_bio: Vec<T> =
-            subject.doses.iter().map(|d| params[super::f_bio_slot(ode, d.cmt_raw())]).collect();
+            subject.doses.iter().map(|d| super::dose_f_bio(ode, &params, d.cmt_raw())).collect();
         let forcings =
             super::PreparedForcings::shared(ode, &params, super::prepare_dual_forcing::<T>);
         // The walks save at the requested times rather than the subject's observations.
@@ -3419,7 +3437,6 @@ pub fn ode_states_at_g<T: VmNum>(
             &params,
             &dose_f_bio,
             &init,
-            first_dose_time,
             &ode.effective_solver_opts(),
         )?;
         (states, Vec::new())
@@ -3435,7 +3452,7 @@ pub fn ode_states_at_g<T: VmNum>(
         // An `SS=1` zero-order dose is walked as the infusion it is lowered to (#2786).
         let lowered = crate::dosing::lower_zero_order_ss(subject, attr_map);
         let subject: &Subject = &lowered;
-        let lag_slot: Vec<usize> = if model.has_dose_lag() {
+        let lag_slot: Vec<Option<usize>> = if model.has_dose_lag() {
             subject.doses.iter().map(|d| attr_map.lag_slot_for_dose(d)).collect()
         } else {
             Vec::new()
@@ -3449,7 +3466,7 @@ pub fn ode_states_at_g<T: VmNum>(
             .doses
             .iter()
             .zip(&pk_at_dose)
-            .map(|(d, p)| p[super::f_bio_slot(ode, d.cmt_raw())])
+            .map(|(d, p)| super::dose_f_bio(ode, p, d.cmt_raw()))
             .collect();
         let walk = |obs_times: &[f64],
                     pk_at_obs: &[Vec<T>],
@@ -3469,7 +3486,6 @@ pub fn ode_states_at_g<T: VmNum>(
                 pk_at_reset,
                 &f_bio,
                 init,
-                first_dose_time,
                 &lag_slot,
                 &modeled_slot,
                 &ode.effective_solver_opts(),
@@ -3507,14 +3523,18 @@ pub fn ode_states_at_g<T: VmNum>(
                 Some(&params),
             )
         };
-        let lags = lag_slot.iter().zip(&pk_at_dose).map(|(&s, p)| p[s]).collect();
+        let lags = lag_slot
+            .iter()
+            .zip(&pk_at_dose)
+            .map(|(&s, p)| s.map_or(T::from_f64(0.0), |s| p[s]))
+            .collect();
         (states, lags)
     };
     // A non-finite state declines: the static walk anchors `TAD` by a fold over the doses
     // at or before each segment, so a hazard reading it before the first dose integrates a
     // `NaN` the value path (anchored at the first arrival) does not.
     (states.len() == times.len() && states.iter().flatten().all(|v| v.br_abs_lt(f64::INFINITY)))
-        .then_some(DualStates { states, params, records, first_dose_time, dose_lags })
+        .then_some(DualStates { states, params, records, dose_lags })
 }
 
 /// The fixed-η data objective `½·data_l` — `−log p(y | f(θ, η))` up to its constant, the

@@ -305,7 +305,7 @@ fn bloated_slot_ode_model_parses_simulates_and_fits() {
         .expect("bloated-slot ODE model must parse under the current MAX_PK_PARAMS ceiling");
 
     // Simulate — exercises the ODE prediction path over the extended
-    // `[f64; MAX_PK_PARAMS]` and `[f64; MAX_PK_PARAMS + 2]` buffers on
+    // `[f64; MAX_PK_PARAMS]` and `[f64; EXT_PARAMS_LEN]` buffers on
     // the main thread.
     let template = template_population(2);
     let pop = simulate_into(&model, &template);

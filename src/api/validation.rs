@@ -2418,7 +2418,7 @@ pub(crate) fn check_absorption_dosing(
                 "A steady-state infusion (SS=1 with RATE>0) into a built-in absorption \
                  compartment is not yet supported: steady-state dosing and infusion-into-kernel \
                  are each supported alone, but their combination (a periodic zero-order source \
-                 feeding the absorption kernel) is a follow-up. Use a non-SS infusion, or an SS \
+                 feeding the absorption kernel) is not. Use a non-SS infusion, or an SS \
                  bolus.",
             )
             .with_block("odes"),
@@ -2430,7 +2430,7 @@ pub(crate) fn check_absorption_dosing(
                 "An infusion (RATE>0) into a zero_order() absorption compartment is not yet \
                  supported: unlike the pointwise density kernels (transit/igd/weibull/\
                  first_order), a zero-order input is itself a spanning window, so infusing it is a \
-                 window-with-window convolution (a follow-up). Use a plain bolus into the \
+                 window-with-window convolution. Use a plain bolus into the \
                  zero_order compartment, or a density absorption kernel.",
             )
             .with_block("odes"),
@@ -3072,8 +3072,8 @@ pub(crate) fn check_absorption_closed_form_support(
                 return Some(format!(
                     "{name} does not support a steady-state infusion (SS=1 with RATE>0) into an \
                      absorption compartment (subject {}): steady-state dosing and infusion are \
-                     each supported alone (rerouted to the ODE twin), but their combination is a \
-                     follow-up. Use a non-SS infusion, or an SS bolus.",
+                     each supported alone (rerouted to the ODE twin), but their combination is \
+                     not. Use a non-SS infusion, or an SS bolus.",
                     subject.id
                 ));
             }
@@ -3097,7 +3097,7 @@ pub(crate) fn check_absorption_closed_form_support(
                         if model.has_lagtime_on_cmt(dose.cmt_raw()) {
                             // The lagtime case is a twin-*carrying* scope limit, so it names the
                             // combination rather than the twin-less cause.
-                            "for the SS + lagtime combination (a follow-up)"
+                            "for the SS + lagtime combination"
                         } else {
                             no_twin_cause
                         }
@@ -3140,6 +3140,8 @@ pub(crate) fn check_absorption_closed_form_support(
 ///     negative gap folded to `1e20` (reset).
 ///   * **`entry_time > TIME`**: a negative first gap (reset) or `H(entry) > H(TIME)` (forward).
 ///     The datareader skips such rows on load; a hand-built caller bypasses that.
+///   * **an ODE-accumulated hazard with an EVID=3/4 reset in the risk window**: the reset
+///     zeroes `H`, so a gap goes negative; with `clock = reset` the pairing itself (#3152).
 ///
 /// For **`clock = reset`** only:
 ///
@@ -3163,9 +3165,27 @@ fn check_rtte_records(model: &CompiledModel, population: &Population) -> Option<
     // final record, gaps must be strictly positive); track them so those checks stay
     // scoped to reset and don't reject clock-forward data that telescopes fine.
     let mut reset_cmts: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    // ODE-accumulated hazards: an EVID=3/4 reset zeroes the cumulative-hazard state (#3152).
+    let mut ode_cmts: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for (cmt, ep) in &model.endpoints {
-        if let EndpointLikelihood::Tte { recurrence: TteRecurrence::Repeated { clock }, .. } = ep {
+        if let EndpointLikelihood::Tte {
+            recurrence: TteRecurrence::Repeated { clock },
+            hazard,
+            ..
+        } = ep
+        {
             rtte_cmts.push(*cmt);
+            let ode = matches!(hazard, crate::types::HazardSpec::OdeAccumulated { .. });
+            // The parser refuses this pairing; a hand-built model reaches it here (#3152).
+            if ode && matches!(clock, RtteClock::Reset) {
+                return Some(format!(
+                    "RTTE endpoint CMT={cmt}: `clock = reset` with an ODE-accumulated \
+                     `hazard = ...` is not supported (#3224). Use `clock = forward`."
+                ));
+            }
+            if ode {
+                ode_cmts.insert(*cmt);
+            }
             if matches!(clock, RtteClock::Reset) {
                 reset_cmts.insert(*cmt);
             }
@@ -3217,6 +3237,23 @@ fn check_rtte_records(model: &CompiledModel, population: &Population) -> Option<
                         subject.id
                     ));
                 }
+                // An ODE hazard's gaps are `H(tₖ) − H(tₖ₋₁)` on one solve from the first record's
+                // entry; an EVID=3/4 reset in that window zeroes `H`, so a gap would fold to the
+                // silent 1e20 sentinel. A reset at a window end counts (which side of it `H` is
+                // read on is not defined); one at TIME 0 cannot move `H` (#3152).
+                let lo = if prev == f64::NEG_INFINITY { *entry_time } else { prev };
+                let in_window = |&&t: &&f64| t > 0.0 && t >= lo && t <= *time;
+                if let Some(t) =
+                    subject.reset_times.iter().find(in_window).filter(|_| ode_cmts.contains(&cmt))
+                {
+                    return Some(format!(
+                        "Subject '{}': RTTE endpoint CMT={cmt} has an ODE-accumulated `hazard = \
+                         ...` and an EVID=3/4 reset at TIME={t}, inside its risk window. The \
+                         reset zeroes the cumulative hazard, so the gaps across it cannot be \
+                         scored. Drop the reset, or end the subject's records before it.",
+                        subject.id
+                    ));
+                }
                 if *time < prev {
                     return Some(format!(
                         "Subject '{}': RTTE endpoint CMT={cmt} has records out of time order \
@@ -3236,7 +3273,7 @@ fn check_rtte_records(model: &CompiledModel, population: &Population) -> Option<
                     // censoring does NOT reset the renewal clock, so the following gap would
                     // be measured from the censor instead of the last event (also diverging
                     // from the NONMEM gap-time anchor, which advances the clock only on
-                    // events). Interrupted-observation renewal is a later slice; fail loud.
+                    // events). Interrupted-observation renewal is not supported; fail loud.
                     if seen_censor {
                         return Some(format!(
                             "Subject '{}': RTTE endpoint CMT={cmt} (clock=reset) has a \
@@ -4163,6 +4200,61 @@ pub(crate) fn check_profiled_levels(
     out
 }
 
+/// `W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE` (#2647): a fit under `bloq_method = m3` and a
+/// residual variance that depends on the prediction reports a number from the FOCEI `H̃`.
+/// `H̃` weights a censored row by its observed curvature, which turns negative once the
+/// prediction is above the LLOQ, so the FOCEI marginal is too wide. Two cases:
+/// - the estimates come from it (`focei`, or `gn`/`gn_hybrid` with interaction): ω² is
+///   biased up and the OFV down. `focei` with `n_agq > 1` counts: its grid is anchored on the
+///   same `H̃` (`HessianAnchor::GaussNewton`), and its error there is unmeasured;
+/// - SAEM's estimates do not use it, but under `saem_ofv = focei` with interaction its
+///   reported OFV is that marginal (`api::fit`'s `saem_ofv` readout), so only the OFV is low.
+///
+/// Under additive error the censored curvature stays positive. Laplace and AGQ anchor on
+/// the exact Hessian.
+fn check_focei_m3_prediction_dependent_variance(
+    model: &CompiledModel, options: &FitOptions,
+) -> Option<Diagnostic> {
+    if model.bloq_in_force() != crate::types::BloqMethod::M3 || !model.has_f_dependent_variance() {
+        return None;
+    }
+    let stage = options.covariance_stage()?;
+    // The flag that stage runs with, as the stage loop resolves it (#1710).
+    let interaction = crate::types::interaction_for(stage, options.interaction);
+    let message = match stage {
+        EstimationMethod::FoceI => FOCEI_M3_ESTIMATES,
+        EstimationMethod::FoceGn | EstimationMethod::FoceGnHybrid if interaction => {
+            FOCEI_M3_ESTIMATES
+        }
+        // `saem_ofv` is read only when SAEM is the chain's last stage (no evaluator after it).
+        EstimationMethod::Saem
+            if options.method_chain().last() == Some(&EstimationMethod::Saem)
+                && options.saem_ofv == crate::types::SaemOfv::Focei
+                && interaction =>
+        {
+            FOCEI_M3_SAEM_OFV
+        }
+        _ => return None,
+    };
+    Some(
+        Diagnostic::warning("W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE", message)
+            .with_block("fit_options"),
+    )
+}
+
+const FOCEI_M3_ESTIMATES: &str = "bloq_method = m3 under the FOCEI objective with a residual \
+     variance that depends on the prediction (proportional or combined error) biases omega \
+     upward and the OFV downward: a censored row whose prediction is above the LLOQ \
+     subtracts curvature from the inner Hessian (#2647). For M3 with this error model use \
+     adaptive quadrature (method = laplace with n_agq > 1); plain method = laplace fixes \
+     the OFV but can underestimate omega on sparse designs.";
+
+const FOCEI_M3_SAEM_OFV: &str = "saem_ofv = focei under bloq_method = m3 with a residual \
+     variance that depends on the prediction (proportional or combined error) reports an OFV \
+     biased downward; the SAEM estimates are not affected: a censored row whose prediction \
+     is above the LLOQ subtracts curvature from the inner Hessian (#2647). Use \
+     saem_ofv = agq or saem_ofv = imp for an OFV to compare.";
+
 /// Model + estimation-option *compatibility* checks that don't depend on data:
 /// estimation method vs an SDE (`[diffusion]`) model, IMP chain placement, and
 /// optimizer vs IOV. These mirror the guards at the top of `fit_inner`, so a
@@ -4224,13 +4316,24 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                 ),
             };
             let name = method.label().to_ascii_lowercase();
+            // A model whose ηs were all `0 FIX` placeholders lost them at parse (#3381): say so.
+            let placeholders = crate::types::dropped_zero_eta_note(model)
+                .and_then(|note| note.split_once("omega ")?.1.split_once(" ~ 0 FIX"))
+                .map(|(names, _)| {
+                    format!(
+                        " Its random effects were all `omega ... ~ 0 FIX` placeholders ({names}), \
+                         removed from the model (W_ZERO_FIX_ETA_DROPPED): declare an estimated \
+                         omega to use method = {name}."
+                    )
+                })
+                .unwrap_or_default();
             diags.push(
                 Diagnostic::error(
                     code,
                     format!(
                         "method = {name} requires at least one random effect \
                          (n_eta = 0). {why} Use method = foce, focei, or laplace \
-                         for a fixed-effects-only (naive-pooled) model."
+                         for a fixed-effects-only (naive-pooled) model.{placeholders}"
                     ),
                 )
                 .with_block("fit_options"),
@@ -4273,6 +4376,10 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
             )
             .with_block("fit_options"),
         );
+    }
+
+    if let Some(d) = check_focei_m3_prediction_dependent_variance(model, options) {
+        diags.push(d);
     }
 
     // VI's scope limits are about the *objective*, not the gradient: its data term
@@ -7479,6 +7586,7 @@ pub(crate) fn check_model_data_warnings_rule(
     // moves within an occasion. The error half rides the fatal list.
     diags.extend(check_kappa_weight_variation(model, population));
     diags.extend(output_mixnum_is_class(model, population));
+    diags.extend(dose_clock_without_a_dose(model, population));
     diags.extend(residual_correlation_inert(model, population));
     diags.extend(residual_correlation_partly_confounded(model, population, iov_rule));
     diags.extend(residual_correlation_partly_confounded_eta(
@@ -7531,6 +7639,10 @@ pub(crate) fn check_model_data_warnings_rule(
     // keeps errors and drops warnings, so a finding added there reaches `ferx check`
     // and is silently lost by `fit()`.
     diags.extend(check_per_cmt_unmatched(model, population));
+
+    // A bare `F` / `lagtime` that no dose takes (#3620): it is compartment 1's, and every
+    // dose enters another compartment.
+    diags.extend(crate::model_checks::check_bare_dose_attrs_reach_a_dose(model, population));
 
     // SS=1 with II ≤ 0 — the SS branch is gated on `dose.ii > 0`, so the dose
     // is silently treated as a single (non-SS) dose.
@@ -9133,6 +9245,57 @@ pub(crate) fn bind_for_check(
     crate::covariate_stats::bind_covariate_stats_diag(parsed, model_text, population)
 }
 
+/// `W_DOSE_CLOCK_NO_DOSE` (#3612): the `[odes]` RHS reads `TAFD` or `TAD` and some subject has
+/// an observation in a dose history with no dose: a subject with no dose at all, or a restart
+/// period (from a reset that restarts `TIME` to the next) with none, a washout. Both clocks have
+/// no value there, so every engine reads them as `NaN` and the predictions there are `NaN`. A
+/// warning, not a refusal: a model that reads the clock only in a branch the data never take
+/// is fine (#1534), and a comparison on `NaN` answers one way rather than failing, so the
+/// message claims nothing about the objective.
+fn dose_clock_without_a_dose(model: &CompiledModel, population: &Population) -> Option<Diagnostic> {
+    let prog = model.ode_spec.as_ref()?.rhs_program.as_ref()?;
+    let clocks = match (prog.pk_reads_tafd(), prog.pk_reads_tad()) {
+        (true, true) => "TAFD and TAD",
+        (true, false) => "TAFD",
+        (false, true) => "TAD",
+        (false, false) => return None,
+    };
+    let (mut no_dose, mut washout) = (Vec::new(), Vec::new());
+    for s in population.subjects.iter().filter(|s| s.observes_a_dose_free_period()) {
+        if s.doses.is_empty() { &mut no_dose } else { &mut washout }.push(s.id.as_str());
+    }
+    let ids = |v: &[&str]| {
+        let shown: Vec<&str> = v.iter().take(5).copied().collect();
+        let more = if v.len() > 5 { format!(" and {} more", v.len() - 5) } else { String::new() };
+        format!("{} ({}{more})", v.len(), shown.join(", "))
+    };
+    let mut cases = Vec::new();
+    if !no_dose.is_empty() {
+        cases.push(format!("subject(s) with no dose: {}", ids(&no_dose)));
+    }
+    if !washout.is_empty() {
+        cases.push(format!(
+            "subject(s) with an observation in a period that has no dose, before their first \
+             dose or after a reset that restarts TIME (an EVID=3/4 row written before the \
+             record above it) and before the next: {}",
+            ids(&washout)
+        ));
+    }
+    if cases.is_empty() {
+        return None;
+    }
+    Some(Diagnostic::warning(
+        "W_DOSE_CLOCK_NO_DOSE",
+        format!(
+            "W_DOSE_CLOCK_NO_DOSE: the [odes] right-hand side reads {clocks}, which counts from \
+             the doses of the current dose history; a reset that restarts TIME starts a new one. \
+             Where that history has no dose the clock has no value and reads NaN: arithmetic \
+             on it there is NaN, and a comparison with it picks one side: {}.",
+            cases.join("; ")
+        ),
+    ))
+}
+
 /// `W_OUTPUT_MIXNUM_IS_CLASS` (#2784): `[output] MIXNUM` on a `[mixture]` model whose
 /// data also carry a `MIXNUM` column. The sdtab column is the class, so a user who listed
 /// it expecting their covariate is told. A data column of that name is unreachable from
@@ -9176,7 +9339,16 @@ pub fn validate_output_columns(model: &CompiledModel, population: &Population) -
         // Already in mandatory minimum, or an ETA (reported via ebe_etas, not sdtab)?
         let is_eta = model.eta_names.iter().any(|e| e.eq_ignore_ascii_case(col));
         if OUTPUT_MANDATORY.iter().any(|m| m.eq_ignore_ascii_case(col)) || is_eta {
-            let msg = if is_eta {
+            let msg = if col.eq_ignore_ascii_case(crate::io::output::ROW_COLUMN) {
+                // Before #3591 `[output] ROW` echoed a data column of that name, which a
+                // dataset often carries from its master file. Say what replaced it.
+                format!(
+                    "[output] column `{col}` is reserved for the record's data-file row \
+                     (#3591), which sdtab writes when the data come from a file; a data \
+                     column named `{col}` is not echoed. To keep it, rename it in `[data]` \
+                     (e.g. `SRCROW = {col}`) and list the new name; the declaration is ignored"
+                )
+            } else if is_eta {
                 // sdtab is per-observation only; per-subject EBEs live in
                 // `ebe_etas` on the R side, so an ETA can't be an sdtab column.
                 format!(

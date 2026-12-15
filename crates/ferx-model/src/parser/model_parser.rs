@@ -2472,29 +2472,18 @@ pub struct ExprClass {
     eta_idx: usize,
     theta_idx: Option<usize>,
     pub param_type: crate::types::EtaParamType,
-    /// Whether `theta_transform` should be updated for `theta_idx`.
-    theta_transform: Option<crate::types::ThetaTransform>,
 }
 
 /// Classify a single expression into an `ExprClass`, or return `None` if no ETA
 /// is present / no pattern recognised (caller handles `Custom` fallback).
 pub fn classify_expr(expr: &Expression, n_theta: usize, n_bsv: usize) -> Option<ExprClass> {
-    use crate::types::{EtaParamType, ThetaTransform};
+    use crate::types::EtaParamType;
 
     // inv_logit(THETA + ETA) or inv_logit(logit(THETA) + ETA)
     if let Some((ei, ti, prob_scale)) = detect_logit_pattern(expr) {
         if ti < n_theta {
-            let (tt, pt) = if prob_scale {
-                (ThetaTransform::LogitProbability, EtaParamType::LogitProbability)
-            } else {
-                (ThetaTransform::Logit, EtaParamType::Logit)
-            };
-            return Some(ExprClass {
-                eta_idx: ei,
-                theta_idx: Some(ti),
-                param_type: pt,
-                theta_transform: Some(tt),
-            });
+            let pt = if prob_scale { EtaParamType::LogitProbability } else { EtaParamType::Logit };
+            return Some(ExprClass { eta_idx: ei, theta_idx: Some(ti), param_type: pt });
         }
     }
 
@@ -2510,7 +2499,6 @@ pub fn classify_expr(expr: &Expression, n_theta: usize, n_bsv: usize) -> Option<
                             eta_idx: ei,
                             theta_idx: Some(ti),
                             param_type: EtaParamType::LogNormal,
-                            theta_transform: Some(ThetaTransform::Log),
                         });
                     }
                 }
@@ -2529,19 +2517,12 @@ pub fn classify_expr(expr: &Expression, n_theta: usize, n_bsv: usize) -> Option<
         if valid {
             let pt = if log_transformed { EtaParamType::LogNormal } else { EtaParamType::Additive };
             // Populate theta_idx so apply_class can set linked_theta in
-            // EtaParamInfo. theta_transform stays None — the product/additive
-            // pattern does not change how the theta is packed by the optimizer
-            // (that is driven by theta_lower bounds, not by classification).
+            // EtaParamInfo.
             let theta_idx = match anchor {
                 MuRefAnchor::Theta(ti) if ti < n_theta => Some(ti),
                 _ => None,
             };
-            return Some(ExprClass {
-                eta_idx: ei,
-                theta_idx,
-                param_type: pt,
-                theta_transform: None,
-            });
+            return Some(ExprClass { eta_idx: ei, theta_idx, param_type: pt });
         }
     }
 
@@ -2559,7 +2540,6 @@ pub fn classify_expr(expr: &Expression, n_theta: usize, n_bsv: usize) -> Option<
                 eta_idx: ei,
                 theta_idx: None,
                 param_type: EtaParamType::LogNormal,
-                theta_transform: None,
             });
         }
     }
@@ -2885,23 +2865,23 @@ pub fn indiv_var_deps(
 /// separate from the root, the use of the assigned variable (`ScaleWalk::root_scale`,
 /// with `consumers` as the stop set). So `TVE0 + PLACEBO + ETA_E0 + KAPPA_ARM`
 /// is `Additive` like `THETA + ETA`. The whole-expression patterns
-/// ([`classify_expr`]) still run first: they name the linked θ and its
-/// transform, and their non-additive answers stand (a hand-written
-/// `1/(1 + exp(-(TH + ETA)))` is logit, though the walk would see `exp`).
+/// ([`classify_expr`]) still run first: they name the linked θ, and their
+/// non-additive answers stand (a hand-written `1/(1 + exp(-(TH + ETA)))` is
+/// logit, though the walk would see `exp`). Each θ's transform is read from
+/// every place it appears, apart from the ETAs (`scale_thetas`).
 ///
 /// Note: new metadata types (`EtaParamInfo`, `ThetaTransform`, `SigmaType`) are not yet
 /// written to the fit YAML — `io/output.rs` will be updated alongside ferx#53.
 pub fn classify_indiv_params(
     stmts: &[Statement], theta_names: &[String], eta_names: &[String], consumers: &HashSet<String>,
 ) -> (Vec<crate::types::EtaParamInfo>, Vec<crate::types::ThetaTransform>) {
-    use crate::types::{EtaParamInfo, ThetaTransform};
+    use crate::types::EtaParamInfo;
 
     // `eta_names` is the BSV ηs, so its length is `classify_expr`'s `n_bsv`. Here that
     // bound cannot change the result: the κ class it can let through has
     // `eta_idx >= eta_names.len()`, which `apply_class` drops, leaving the same entries as
     // no class (#1721 review r4, row B: `usize::MAX` survives every parser test).
     let n_theta = theta_names.len();
-    let mut theta_transform = vec![ThetaTransform::Identity; n_theta];
     let mut eta_infos: Vec<EtaParamInfo> = Vec::new();
     let walk = ScaleWalk::new(stmts, consumers);
     let cx = EtaScaleCx { theta_names, eta_names, walk: &walk };
@@ -2928,7 +2908,6 @@ pub fn classify_indiv_params(
                     &[expr],
                     classify_expr(expr, n_theta, eta_names.len()),
                     &cx,
-                    &mut theta_transform,
                     &mut eta_infos,
                 );
             }
@@ -2953,14 +2932,7 @@ pub fn classify_indiv_params(
                             _ => false,
                         };
                         let class = if unanimous { classes[0].clone() } else { None };
-                        emit_eta_infos(
-                            param_name,
-                            &exprs,
-                            class,
-                            &cx,
-                            &mut theta_transform,
-                            &mut eta_infos,
-                        );
+                        emit_eta_infos(param_name, &exprs, class, &cx, &mut eta_infos);
                     }
                     // if_branch_exprs returns None when a branch omits the param
                     // (no else arm, or incomplete coverage) — skip classification.
@@ -2970,7 +2942,161 @@ pub fn classify_indiv_params(
         }
     }
 
-    (eta_infos, theta_transform)
+    (eta_infos, scale_thetas(stmts, n_theta, consumers))
+}
+
+/// Per θ, the scale every one of its appearances in `stmts` puts it on (#3624, #3625):
+///
+/// - `LogitProbability`: `logit(θ)` as a `+`/`-` term of a logistic argument (that of
+///   `inv_logit` / `expit`, or `-x` in the hand-written `1 / (1 + exp(x))`), whatever
+///   else the argument holds: `inv_logit(logit(TH) + 0.1*WT + ETA)`, `inv_logit(logit(TH))`.
+/// - `Logit`: θ itself as a positive term of a logistic argument: `inv_logit(TH + 0.1*WT + ETA)`.
+/// - `Log`: θ itself as a positive term of an `exp` argument: `exp(TVCL) * exp(ETA_CL)`,
+///   `exp(TVCL + 0.75*log(WT/70) + ETA_CL)`, ETA-free `exp(TVCL)`.
+///
+/// Anything else is `Identity`: a θ also read raw, scaled (`exp(2*TVCL)`) or negated
+/// (`exp(-TVCL)`, whose natural value is `exp(-θ)`). What sits above the argument and the
+/// ETA's label do not matter. SIR, the asymptotic draws and Bayes read `LogitProbability`
+/// to keep such a θ inside (0, 1); `Log` and `Logit` are reported only (`estimate_natural`).
+///
+/// An intermediate counts as part of the argument when it is assigned once, outside
+/// any `if`, no other block reads it (`consumers`), and every use of it is itself a
+/// term of an argument or of another such intermediate (a positive one on the signed
+/// scales): `ECL = TVCL + ETA_CL`, `CL = exp(ECL)`.
+fn scale_thetas(
+    stmts: &[Statement], n_theta: usize, consumers: &HashSet<String>,
+) -> Vec<crate::types::ThetaTransform> {
+    use crate::types::ThetaTransform;
+    let mut assigned: HashMap<String, usize> = HashMap::new();
+    count_assignments(stmts, &mut assigned);
+    let mut uses: HashMap<String, usize> = HashMap::new();
+    let mut total = vec![0usize; n_theta];
+    // Each argument with the sign its terms enter the scale with.
+    let mut exp_args: Vec<(Expression, bool)> = Vec::new();
+    let mut logistic_args: Vec<(Expression, bool)> = Vec::new();
+    // The `exp` of a hand-written logistic is not a log scale. The walk is pre-order and
+    // its other nodes are literal `1`s, so it is the next `exp` the walk meets.
+    let mut skip_exp = false;
+    visit_stmt_nodes(stmts, &mut |e| match e {
+        Expression::Theta(ti) if *ti < n_theta => total[*ti] += 1,
+        Expression::Variable(v) => *uses.entry(v.clone()).or_default() += 1,
+        Expression::UnaryFn(name, arg) if name == "inv_logit" || name == "expit" => {
+            logistic_args.push((arg.as_ref().clone(), true))
+        }
+        Expression::UnaryFn(name, arg) if name == "exp" => {
+            if !std::mem::take(&mut skip_exp) {
+                exp_args.push((arg.as_ref().clone(), true));
+            }
+        }
+        _ => {
+            if let Some(x) = hand_written_logistic_arg(e) {
+                logistic_args.push((x.clone(), false));
+                skip_exp = true;
+            }
+        }
+    });
+    // Candidate intermediates.
+    let sums: HashMap<&str, &Expression> = stmts
+        .iter()
+        .filter_map(|s| match s {
+            Statement::Assign(n, e)
+                if assigned.get(n) == Some(&1) && !consumers.contains(&n.to_ascii_uppercase()) =>
+            {
+                Some((n.as_str(), e))
+            }
+            _ => None,
+        })
+        .collect();
+    let bare = |t: &Expression| match t {
+        Expression::Theta(ti) if *ti < n_theta => Some(*ti),
+        _ => None,
+    };
+    let in_logit = |t: &Expression| match t {
+        Expression::UnaryFn(f, inner) if f == "logit" => bare(inner),
+        _ => None,
+    };
+    let count = |args: &[(Expression, bool)],
+                 signed: bool,
+                 hit: &dyn Fn(&Expression) -> Option<usize>| {
+        let terms = scale_terms(args, &sums, signed, &uses);
+        let mut n = vec![0usize; n_theta];
+        for ti in terms.into_iter().filter(|(pos, _)| *pos || !signed).filter_map(|(_, t)| hit(t)) {
+            n[ti] += 1;
+        }
+        n
+    };
+    let prob = count(&logistic_args, false, &in_logit);
+    let logit = count(&logistic_args, true, &bare);
+    let log = count(&exp_args, true, &bare);
+    (0..n_theta)
+        .map(|i| match total[i] {
+            0 => ThetaTransform::Identity,
+            k if prob[i] == k => ThetaTransform::LogitProbability,
+            k if logit[i] == k => ThetaTransform::Logit,
+            k if log[i] == k => ThetaTransform::Log,
+            _ => ThetaTransform::Identity,
+        })
+        .collect()
+}
+
+/// The signed `+`/`-` terms of `args` and of the intermediates in `sums` that survive as
+/// part of them: shrunk to a fixed point, dropping any with a use that is not a term
+/// (a positive one when `signed`) of an argument or of a surviving intermediate. A
+/// survivor's own terms keep their local sign, which is the sign they enter the scale
+/// with when every use of it is positive.
+fn scale_terms<'e>(
+    args: &'e [(Expression, bool)], sums: &HashMap<&str, &'e Expression>, signed: bool,
+    uses: &HashMap<String, usize>,
+) -> Vec<(bool, &'e Expression)> {
+    let mut sums = sums.clone();
+    let terms_of = |sums: &HashMap<&str, &'e Expression>| {
+        let mut terms = Vec::new();
+        for (e, pos) in args.iter().map(|(e, p)| (e, *p)).chain(sums.values().map(|e| (*e, true))) {
+            additive_terms(e, pos, &mut terms);
+        }
+        terms
+    };
+    loop {
+        let mut term_uses: HashMap<&str, usize> = HashMap::new();
+        for (pos, t) in terms_of(&sums) {
+            if let Expression::Variable(v) = t {
+                if pos || !signed {
+                    *term_uses.entry(v.as_str()).or_default() += 1;
+                }
+            }
+        }
+        let before = sums.len();
+        sums.retain(|n, _| term_uses.get(n).is_some_and(|k| uses.get(*n) == Some(k)));
+        if sums.len() == before {
+            return terms_of(&sums);
+        }
+    }
+}
+
+/// `x` of `1 / (1 + exp(x))` (either `+` order): the logistic of `-x`, which
+/// [`detect_logit_pattern`] reads as `inv_logit` written out.
+fn hand_written_logistic_arg(e: &Expression) -> Option<&Expression> {
+    let Expression::BinOp(num, BinOp::Div, den) = e else { return None };
+    let Expression::BinOp(l, BinOp::Add, r) = den.as_ref() else { return None };
+    if !is_literal_one(num) {
+        return None;
+    }
+    [(l, r), (r, l)].into_iter().find_map(|(one, other)| match other.as_ref() {
+        Expression::UnaryFn(f, x) if f == "exp" && is_literal_one(one) => Some(x.as_ref()),
+        _ => None,
+    })
+}
+
+/// The operands of a `+`/`-` chain, any association, each with its sign (`positive`
+/// for the chain as a whole; unary minus is `0 - x`).
+fn additive_terms<'e>(e: &'e Expression, positive: bool, out: &mut Vec<(bool, &'e Expression)>) {
+    match e {
+        Expression::BinOp(l, op @ (BinOp::Add | BinOp::Sub), r) => {
+            additive_terms(l, positive, out);
+            additive_terms(r, positive == (*op == BinOp::Add), out);
+        }
+        _ => out.push((positive, e)),
+    }
 }
 
 /// Withdraw a scale label whose random effect enters its scale with a constant coefficient
@@ -3135,7 +3261,7 @@ pub struct EtaScaleCx<'a> {
 /// to `param_name` — one, or one per `if` branch) read.
 ///
 /// `class` is the pattern classifier's answer, when it has one (unanimous across
-/// branches). It names the linked θ and transform for its own ETA, and its type
+/// branches). It names the linked θ for its own ETA, and its type
 /// stands unless it is `Additive`: that answer means the leaf reached the root,
 /// and which variable is the parameter is decided by use, as for a kappa
 /// (`ECL = TVCL + ETA_CL`, `CL = exp(ECL)` is log-normal). Every other ETA —
@@ -3143,7 +3269,6 @@ pub struct EtaScaleCx<'a> {
 /// positional scale and no linked θ (#1656).
 pub fn emit_eta_infos(
     param_name: &str, exprs: &[&Expression], class: Option<ExprClass>, cx: &EtaScaleCx<'_>,
-    theta_transform: &mut Vec<crate::types::ThetaTransform>,
     eta_infos: &mut Vec<crate::types::EtaParamInfo>,
 ) {
     use crate::types::EtaParamType;
@@ -3166,30 +3291,22 @@ pub fn emit_eta_infos(
         if c.param_type == EtaParamType::Additive && c.eta_idx < cx.eta_names.len() {
             c.param_type = scale(c.eta_idx);
             // Resolved by use to another scale: the pattern's θ is the anchor of
-            // the intermediate, not of the parameter, and its (Identity)
-            // transform would contradict the same model written inline
-            // (`exp(TVCL + ETA_CL)` → `Log`). Drop both, as the positional
+            // the intermediate, not of the parameter. Drop it, as the positional
             // entries below do (#1669 review finding 2).
             if c.param_type != EtaParamType::Additive {
                 c.theta_idx = None;
-                c.theta_transform = None;
             }
         } else if c.param_type == EtaParamType::LogNormal && c.eta_idx < cx.eta_names.len() {
             // A log-normal pattern is resolved by use too: `VI = TVV *
             // exp(ETA_V)` matches it, and `V = VI^0.5` makes it custom (#1714).
-            // On a change the θ is the intermediate's anchor and is dropped, but
-            // the transform stays: a `Log` from `exp(TH + ETA)` is θ's own scale,
-            // and how θ is reported does not depend on the ETA's label.
+            // On a change the θ is the intermediate's anchor and is dropped; θ's
+            // transform is `scale_thetas`'s, which does not read the ETA's label.
             c.param_type = scale(c.eta_idx);
             if c.param_type != EtaParamType::LogNormal {
-                // `apply_class` sets a transform only beside a linked θ.
-                if let (Some(ti), Some(tt)) = (c.theta_idx, c.theta_transform) {
-                    theta_transform[ti] = tt;
-                }
                 c.theta_idx = None;
             }
         }
-        apply_class(c, param_name, cx.eta_names, cx.theta_names, theta_transform, eta_infos);
+        apply_class(c, param_name, cx.eta_names, cx.theta_names, eta_infos);
     }
     let mut etas: Vec<usize> = Vec::new();
     for ei in exprs.iter().flat_map(|e| extract_eta_indices(e)) {
@@ -4082,14 +4199,10 @@ pub fn direct_lognormal_eta(expr: &Expression, n_eta_bsv: usize) -> Option<usize
 /// Apply a recognised `ExprClass` to the output vectors.
 pub fn apply_class(
     c: ExprClass, param_name: &str, eta_names: &[String], theta_names: &[String],
-    theta_transform: &mut Vec<crate::types::ThetaTransform>,
     eta_infos: &mut Vec<crate::types::EtaParamInfo>,
 ) {
     if c.eta_idx >= eta_names.len() {
         return;
-    }
-    if let (Some(ti), Some(tt)) = (c.theta_idx, c.theta_transform) {
-        theta_transform[ti] = tt;
     }
     let linked = c.theta_idx.map(|ti| theta_names[ti].clone());
     eta_infos.push(crate::types::EtaParamInfo {
@@ -4516,7 +4629,7 @@ pub fn parse_full_model_with(
     #[cfg(not(feature = "nn"))]
     if extracted.named.contains_key("covariate_nn") {
         return Err("[covariate_nn] blocks require building ferx-core with `--features nn`. \
-             See plans/dcm-and-low-dim-node.md for the design and roadmap."
+             See plans/dcm-and-low-dim-node.md for the design."
             .to_string());
     }
 
@@ -5385,102 +5498,37 @@ pub fn parse_full_model_with(
     if !uses_ode_param_layout {
         let mut next_slot = crate::types::PK_IDX_LAGTIME + 1;
         for name in &indiv_var_names {
-            // Only the modeled-`RATE` attributes (`D{cmt}` duration, `R{cmt}`
-            // rate) are routed here. `F{cmt}`/`ALAG{cmt}` collapse to the single
-            // analytical dose route (the bare `PK_IDX_F` / `PK_IDX_LAGTIME`
-            // slots), so although `from_indexed_name` recognises them they are not
-            // routed for analytical models.
             let Some((attr, cmt)) = crate::types::DoseAttr::from_indexed_name(name) else {
                 continue;
             };
-            // NONMEM-faithful display of the attribute for diagnostics: the DSL
-            // parameter prefix, the RATE code that drives it, and the noun.
-            // Per-compartment `F{cmt}`/`ALAG{cmt}` are ODE-only (they route through
-            // the ODE `dose_attr_map`); the analytical engine has a single dose
-            // route reached via the bare `f=`/`lagtime=` mapping.
-            let (param_prefix, rate_code, kind) = match attr {
-                crate::types::DoseAttr::Duration => ("D", "-2", "duration"),
-                crate::types::DoseAttr::Rate => ("R", "-1", "rate"),
+            match attr {
+                // F and lag belong to the compartment a dose enters, as in NONMEM (#3620):
+                // the bare `f=`/`lagtime=` slot is compartment 1's, and a `pk` model
+                // declares another compartment's by name, `F{n}`/`ALAG{n}`.
                 crate::types::DoseAttr::F | crate::types::DoseAttr::Lag => {
-                    // A user may legitimately NAME their bioavailability / lag
-                    // parameter `F1`/`ALAG1` (a natural NONMEM-porting choice) and
-                    // bind it to the single analytical dose route via the bare
-                    // `f=`/`lagtime=` mapping — `pk(..., f=F1)` routes `F1` into
-                    // `PK_IDX_F` and applies it correctly. Accept that case (it is
-                    // bit-identical to the canonical `f=F` idiom). Reject only an
-                    // *unmapped* `F{cmt}`/`ALAG{cmt}`: with nothing binding it to the
-                    // dose route, its value lands in an unused spare slot and is
-                    // silently discarded — effective bioavailability stays 1 / lag
-                    // stays 0 with no effect — the porting footgun this guard exists
-                    // to catch. `alag`/`lagtime` both resolve to `PK_IDX_LAGTIME`
-                    // via `name_to_index`, so either spelling of the mapping counts.
-                    let target_slot = if matches!(attr, crate::types::DoseAttr::F) {
-                        crate::types::PK_IDX_F
-                    } else {
-                        crate::types::PK_IDX_LAGTIME
-                    };
-                    let bound_to_dose_route = pk_param_map.iter().any(|(key, value)| {
-                        value == name
-                            && crate::types::PkParams::name_to_index(key) == Some(target_slot)
-                    });
-                    if bound_to_dose_route {
-                        continue;
+                    match route_analytical_dose_attr(name, attr, cmt, pk_model, &pk_param_map)? {
+                        // An unmapped `F1`/`ALAG1` *is* the bare slot.
+                        Some(bare_key) => {
+                            pk_param_map.insert(bare_key.to_string(), name.clone());
+                            continue;
+                        }
+                        None if cmt == 1 => continue,
+                        None => {}
                     }
-                    let (indexed, noun, bare) = if matches!(attr, crate::types::DoseAttr::F) {
-                        ("F", "bioavailability", "f")
-                    } else {
-                        ("ALAG", "lag time", "lagtime")
-                    };
-                    return Err(format!(
-                        "[individual_parameters]: `{name}` reads as a per-compartment {noun} \
-                         (`{indexed}{cmt}`), an ODE-only dose attribute, but nothing binds it to \
-                         the analytical `{}` model's single dose route — so its value would be \
-                         silently discarded (effective {noun} unchanged). Bind it via the bare \
-                         `{bare}=` argument in the `pk(...)` call (e.g. `{bare}={name}`), or use an \
-                         `ode(...)` model for a genuinely compartment-specific value.",
-                        pk_model.canonical_name(),
-                    ));
                 }
-            };
-            // Reject a `D{cmt}`/`R{cmt}` whose compartment the analytical engine
-            // cannot infuse into (see `PkModel::infusable_compartments`): every
-            // compartment of the six walk-supported models is infusable — central
-            // for all, the oral depot since #400, the oral peripherals since #375
-            // — so what this actually catches is a `D{cmt}` past the end of the
-            // state vector, and any `D{cmt}` at all on a transit/IG model (whose
-            // `infusable` is empty). A looser bound (e.g. raw compartment count)
-            // would let such a coded `RATE` pass parse + the data gate, then
-            // either silently route into central (no-TV superposition) or panic in
-            // the event-driven walker — the silent/abrupt failure class this
-            // feature exists to prevent. Caught here at parse time with an
-            // actionable message.
-            let infusable = pk_model.infusable_compartments();
-            if !infusable.contains(&cmt) {
-                let supported = infusable
-                    .iter()
-                    .map(|c| format!("`{param_prefix}{c}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(format!(
-                    "[individual_parameters]: `{name}` is a modeled infusion {kind} \
-                     (RATE={rate_code}) for compartment {cmt}, but the analytical `{}` model \
-                     can only infuse into compartment(s) {:?} ({supported}). A zero-order \
-                     input into a compartment the closed form does not have — or into any \
-                     compartment of a transit / inverse-Gaussian absorption model — needs \
-                     an `ode(...)` model.",
-                    pk_model.canonical_name(),
-                    infusable,
-                ));
+                crate::types::DoseAttr::Duration | crate::types::DoseAttr::Rate => {
+                    check_analytical_modeled_rate_cmt(name, attr, cmt, pk_model)?;
+                }
             }
             // `infusable_compartments()` has ≤ 4 entries (`three_cpt_oral`, since
-            // #375) and at most one `D` and one `R` per compartment, so at most 8
-            // distinct modeled-dose parameters are routed — comfortably inside
+            // #375) and at most one `F`, `ALAG`, `D` and `R` per compartment, so at most
+            // 16 distinct dose-attribute parameters are routed — comfortably inside
             // `MAX_PK_PARAMS`. A debug assertion documents that invariant without
             // a permanently-dead user-facing error arm.
             debug_assert!(
                 next_slot < crate::types::MAX_PK_PARAMS,
-                "modeled-dose slot {next_slot} exceeds MAX_PK_PARAMS; \
-                 infusable_compartments() should have bounded the D{{cmt}}/R{{cmt}} count"
+                "dose-attribute slot {next_slot} exceeds MAX_PK_PARAMS; \
+                 infusable_compartments() should have bounded the count"
             );
             let slot = next_slot;
             next_slot += 1;
@@ -6530,7 +6578,7 @@ pub fn parse_full_model_with(
         .map(|lines| parse_simulation_block(lines, &declared_covariate_names))
         .transpose()?;
     // Declarative reactive-dosing controller (#391 S2). Parsed and validated here;
-    // compiled to a controller and run by the adaptive simulate path in a later slice.
+    // compiled to a controller and run by the adaptive simulate path (`simulate_adaptive_from_spec`).
     let adaptive_dosing = blocks
         .get("adaptive_dosing")
         .map(|lines| parse_adaptive_dosing_block(lines, &declared_covariate_names))
@@ -7802,20 +7850,21 @@ pub fn parse_full_model_with(
     // moved into the unnamed `scaling` block by `apply_algebraic_structural`, and with no doses
     // there is no dose-attribute carve-out. Endpoint-only models (no `pk(...)`, no `[odes]`, no
     // compartment-free block) are skipped: no `[individual_parameters]` block, and their params
-    // live in named `[event_model LABEL]` blocks, which the census does not tokenize.
+    // live in named `[event_model LABEL]` blocks.
     //
     // A raw-text census (not resolution against parsed ASTs) covers *every* block uniformly,
     // including ones whose references are not retained as walkable ASTs (`[output]`, `[scaling]`),
-    // so it cannot false-positive by overlooking a usage site. It iterates `blocks.values()` = the
-    // *unnamed* blocks only. `[covariate_nn NAME]` blocks reference thetas/etas/covariates, never
-    // indiv params. A named `[event_model LABEL]` / `[binary_model LABEL]` predictor CAN read an
-    // individual parameter (`restrict_and_validate_indiv_stmts` keeps the statements it reads) and
-    // is not tokenised here, so a parameter read *only* by a named endpoint block is reported dead:
-    // a known false positive (also for compartment-free models since #1443), tracked in #1455.
+    // so it cannot false-positive by overlooking a usage site. It reads the unnamed blocks and the
+    // named endpoint ones: a named `[event_model LABEL]` / `[binary_model LABEL]` predictor can read
+    // an individual parameter (`restrict_and_validate_indiv_stmts` keeps the statements it reads),
+    // and a parameter read only there was reported dead with advice to remove it (#1455). A named
+    // `[covariate_nn NAME]` reads thetas, etas and covariates, never an individual parameter, so it
+    // is skipped: its output names, often the individual parameters', would hide a dead one.
     if !pk_param_map.is_empty() || is_ode || is_algebraic {
         let mut token_counts: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
-        for lines in blocks.values() {
+        let census_blocks = every_block_body(&extracted).filter(|(ty, _, _)| *ty != "covariate_nn");
+        for (_, _, lines) in census_blocks {
             for line in lines {
                 for tok in line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
                     if tok.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
@@ -7844,20 +7893,17 @@ pub fn parse_full_model_with(
             //    (`ode_slot_map`) so the exemption can't drift; the indexed case
             //    matches the same `from_indexed_name` predicate that built
             //    `dose_attr_map`.
-            //  * analytical models: only `Dn`/`Rn` (modeled duration / rate,
-            //    RATE=-2/-1), which the parser routes to spare `PkParams` slots and
-            //    which are consulted solely via coded-`RATE` *data* — they have no
-            //    textual reference, so the census would otherwise tell the user to
-            //    delete a load-bearing modeled-infusion parameter. `Fn`/`ALAGn` are
-            //    NOT exempt here: the analytical engine binds F/lag only via an
-            //    explicit `pk(...)` mapping (which the census counts), so an
-            //    unmapped `F1` really is dead.
+            //  * analytical models: every indexed `Fn`/`ALAGn`/`Dn`/`Rn`, which the
+            //    parser routes by name (`F1`/`ALAG1` to the bare slots, the others to
+            //    spare `PkParams` slots, #3620) — they have no textual reference, so the
+            //    census would otherwise tell the user to delete a load-bearing dose
+            //    attribute.
             //  * compartment-free models: nothing — no dose is ever applied, so no
             //    name is load-bearing without a textual reference (#1443).
             .filter(|(i, name)| {
                 use crate::types::DoseAttr;
                 let exempt = !is_algebraic
-                    && (DoseAttr::is_read_by_name(name, is_ode)
+                    && (DoseAttr::is_read_by_name(name)
                         || is_ode
                             && ode_slot_map
                                 .get(*i)
@@ -8018,7 +8064,8 @@ pub const DERIVED_BUILTIN_NAMES: &[&str] = &[
     "EWRES", "EBE_OFV", "N_OBS", "TAFD", "TAD", "CENS", "OCC", "CMT",
     // The mixture sdtab columns (#2784): a `[derived] MIXNUM` beside `[output] MIXNUM`
     // would write two `MIXNUM` headers, the derived values hidden behind the class.
-    "MIXNUM", "MIXEST",
+    "MIXNUM", "MIXEST", // The data-file row (#3591).
+    "ROW",
 ];
 
 /// The built-in variables a `[derived]` expression reads, each bound in
@@ -10750,15 +10797,20 @@ pub fn parse_event_model_block(
     // endpoint only records that accumulator's state index. Mutually exclusive with
     // the analytic closed-form `family` keys.
     if hazard_present {
-        // RTTE with a drug-driven ODE hazard (joint PK-RTTE) needs the repeated-event
-        // root-finder loop AND, for clock-reset, the selective CHZ reset — a later
-        // slice. Reject rather than silently fitting a single-event likelihood.
-        if matches!(recurrence, crate::types::TteRecurrence::Repeated { .. }) {
+        // Clock-reset RTTE with a drug-driven ODE hazard needs a fresh ODE solve from
+        // each renewal state over gap time, integrating `h(τ, state_reset(τ))` per gap —
+        // not supported (#3224). Clock-forward is fully supported: the cumulative hazard
+        // is integrated once over the absolute risk window and gap contributions are
+        // `H(tₖ) − H(tₖ₋₁)` (#3152).
+        if matches!(
+            recurrence,
+            crate::types::TteRecurrence::Repeated { clock: crate::types::RtteClock::Reset }
+        ) {
             return Err(format!(
-                "[event_model]: CMT={cmt} combines `type = rtte` with an ODE-accumulated \
-                 `hazard = ...` (drug-driven joint PK-RTTE), which is not yet supported. Use an \
-                 analytic `family` hazard for repeated events, or `type = tte` for a single-event \
-                 drug-driven hazard."
+                "[event_model]: CMT={cmt} combines `type = rtte, clock = reset` with an \
+                 ODE-accumulated `hazard = ...` (drug-driven joint PK-RTTE, clock-reset). Use \
+                 `clock = forward` (Andersen–Gill) for an ODE-driven hazard, or an analytic \
+                 `family` hazard for clock-reset RTTE (#3224)."
             ));
         }
         if family_opt.is_some()
@@ -10780,7 +10832,7 @@ pub fn parse_event_model_block(
                 "[event_model]: CMT={cmt} declares an ODE-accumulated `hazard = ...` (joint \
                  PK-TTE) in a model with inter-occasion variability (IOV / kappa). The \
                  PK-driven hazard needs per-occasion random effects threaded into the ODE \
-                 solve, which is not yet supported (Slice 2.1) — remove IOV, or use an \
+                 solve, which is not supported — remove IOV, or use an \
                  analytic `family` hazard instead."
             ));
         }
@@ -11651,8 +11703,7 @@ pub fn parse_markov_model_block(
             "init" => {
                 return Err(
                     "[markov_model]: `init` (starting occupancy) is not yet supported — the CTMM \
-                     fit conditions on each subject's first observed state; `init` will drive \
-                     prediction/simulation in a later slice."
+                     fit conditions on each subject's first observed state."
                         .to_string(),
                 )
             }
@@ -13718,6 +13769,11 @@ pub fn apply_method_option(opts: &mut FitOptions, value: &str) -> Result<(), Str
     Ok(())
 }
 
+/// Read the lines of a `[fit_options]` block into [`FitOptions`], starting from the defaults.
+/// The lines are those [`extract_blocks`] holds for the block: trimmed, with blank lines and
+/// `#` / `//` comment tails already removed. Every line must be a `key = value` pair with a
+/// known key and a valid value, or the whole block is an `Err` naming the first line that is
+/// not (#1390). Exported for ferx-r's model reader (#3583).
 pub fn parse_fit_options(lines: &[String]) -> Result<FitOptions, String> {
     let mut opts = FitOptions::default();
     for line in lines {
@@ -13901,11 +13957,8 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         })
     };
     let parse_bool = |name: &str| -> Result<bool, String> {
-        match value.to_lowercase().as_str() {
-            "true" | "t" | "yes" | "1" | "on" => Ok(true),
-            "false" | "f" | "no" | "0" | "off" => Ok(false),
-            _ => Err(format!("fit option `{name}`: expected true/false, got `{value}`")),
-        }
+        bool_token(value)
+            .ok_or_else(|| format!("fit option `{name}`: expected true/false, got `{value}`"))
     };
     let parse_u64_opt = |name: &str| -> Result<Option<u64>, String> {
         if value.is_empty()
@@ -13973,7 +14026,11 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         "inner_maxiter" => opts.inner_maxiter = parse_usize("inner_maxiter")?,
         "inner_tol" => opts.inner_tol = parse_f64("inner_tol")?,
         "inner_restarts" => opts.inner_restarts = parse_usize("inner_restarts")?,
-        "inner_kick" => opts.inner_kick = parse_bool("inner_kick")?,
+        "inner_kick" => {
+            opts.inner_kick = InnerKick::from_token(value).ok_or_else(|| {
+                format!("fit option `inner_kick`: expected auto, true or false, got `{value}`")
+            })?
+        }
         "inner_screen" => opts.inner_screen = parse_usize("inner_screen")?,
         "inner_twin_seed" => opts.inner_twin_seed = parse_bool("inner_twin_seed")?,
         // Validated like its covariance-step sibling `fd_hessian_step`, not like
@@ -17096,6 +17153,102 @@ pub fn check_dose_attr_double_use(
     Ok(())
 }
 
+/// Route a `pk` model's compartment-indexed `F{cmt}`/`ALAG{cmt}` (#3620). F and lag belong to
+/// the compartment a dose enters, as in NONMEM: `f=`/`lagtime=` bind compartment 1's (the
+/// bare slot), and another compartment's is declared by name. Returns `Some(bare key)` for an
+/// unmapped `F1`/`ALAG1`, which the caller binds to the bare slot, and `None` otherwise
+/// (`cmt == 1` already bound, or `cmt ≥ 2` to route to a spare slot). Refuses:
+///
+/// * an indexed name mapped into the bare slot for another compartment (`f=F2`,
+///   `lagtime=ALAG3`): the slot is compartment 1's, whatever the parameter is called;
+/// * an unmapped `F1`/`ALAG1` beside a different `f=`/`lagtime=` binding: two definitions
+///   of compartment 1's value;
+/// * a compartment the closed form does not dose: past the state vector, or any but the
+///   depot on a transit / inverse-Gaussian model, which take depot doses only.
+fn route_analytical_dose_attr(
+    name: &str, attr: crate::types::DoseAttr, cmt: usize, pk_model: PkModel,
+    pk_param_map: &HashMap<String, String>,
+) -> Result<Option<&'static str>, String> {
+    let is_f = attr == crate::types::DoseAttr::F;
+    let (slot, bare, indexed, noun) = if is_f {
+        (crate::types::PK_IDX_F, "f", "F", "bioavailability")
+    } else {
+        (crate::types::PK_IDX_LAGTIME, "lagtime", "ALAG", "lag time")
+    };
+    let role = |key: &String| PkParams::name_to_index(key) == Some(slot);
+    let binds_name = |value: &String| value == name || value.to_lowercase() == name;
+    let bound = pk_param_map.iter().find(|(k, v)| role(k) && binds_name(v));
+    if cmt == 1 {
+        if bound.is_some() {
+            return Ok(None);
+        }
+        if let Some((key, other)) = pk_param_map.iter().find(|(k, _)| role(k)) {
+            return Err(format!(
+                "[individual_parameters]: `{name}` is compartment 1's {noun} (NONMEM's \
+                 `{indexed}1`), which `{key}={other}` in the `pk(...)` call also defines. \
+                 Declare it once: either the `{key}=` argument or `{name}`."
+            ));
+        }
+        return Ok(Some(bare));
+    }
+    if let Some((key, _)) = bound {
+        return Err(format!(
+            "[individual_parameters]: `{key}={name}` binds compartment {cmt}'s {noun} \
+             (`{indexed}{cmt}`) to the `pk(...)` argument, which is compartment 1's (NONMEM's \
+             `{indexed}1`): it would apply to doses into compartment 1 and to no dose into \
+             compartment {cmt}. Remove `{key}={name}`; a `pk` model applies `{name}` by name to \
+             doses into compartment {cmt}."
+        ));
+    }
+    let dosable = pk_model.infusable_compartments();
+    if !dosable.contains(&cmt) {
+        return Err(format!(
+            "[individual_parameters]: `{name}` is the {noun} of doses into compartment {cmt} \
+             (`{indexed}{cmt}`), but the analytical `{}` model takes doses only into \
+             compartment(s) {dosable:?}{}. Use `{bare}=` for compartment 1, or an `ode(...)` \
+             model.",
+            pk_model.canonical_name(),
+            if dosable.is_empty() { " beyond its depot (compartment 1)" } else { "" },
+        ));
+    }
+    Ok(None)
+}
+
+/// Refuse a `pk` model's `D{cmt}`/`R{cmt}` whose compartment the analytical engine cannot
+/// infuse into (see `PkModel::infusable_compartments`): every compartment of the six
+/// walk-supported models is infusable — central for all, the oral depot since #400, the oral
+/// peripherals since #375 — so what this actually catches is a `D{cmt}` past the end of the
+/// state vector, and any `D{cmt}` at all on a transit/IG model (whose `infusable` is empty).
+/// A looser bound (e.g. raw compartment count) would let such a coded `RATE` pass parse + the
+/// data gate, then either silently route into central (no-TV superposition) or panic in the
+/// event-driven walker — the silent/abrupt failure class this feature exists to prevent.
+fn check_analytical_modeled_rate_cmt(
+    name: &str, attr: crate::types::DoseAttr, cmt: usize, pk_model: PkModel,
+) -> Result<(), String> {
+    // NONMEM-faithful display of the attribute for diagnostics: the DSL parameter prefix,
+    // the RATE code that drives it, and the noun.
+    let (param_prefix, rate_code, kind) = match attr {
+        crate::types::DoseAttr::Duration => ("D", "-2", "duration"),
+        _ => ("R", "-1", "rate"),
+    };
+    let infusable = pk_model.infusable_compartments();
+    if infusable.contains(&cmt) {
+        return Ok(());
+    }
+    let supported =
+        infusable.iter().map(|c| format!("`{param_prefix}{c}`")).collect::<Vec<_>>().join(", ");
+    Err(format!(
+        "[individual_parameters]: `{name}` is a modeled infusion {kind} \
+         (RATE={rate_code}) for compartment {cmt}, but the analytical `{}` model \
+         can only infuse into compartment(s) {:?} ({supported}). A zero-order \
+         input into a compartment the closed form does not have — or into any \
+         compartment of a transit / inverse-Gaussian absorption model — needs \
+         an `ode(...)` model.",
+        pk_model.canonical_name(),
+        infusable,
+    ))
+}
+
 /// The `indiv_param_slots` argument of [`check_dose_attr_double_use`] for an
 /// **analytical** model (#1004): a vector parallel to `indiv_var_names` carrying
 /// [`crate::types::PK_IDX_F`] / [`crate::types::PK_IDX_LAGTIME`] for the
@@ -17684,6 +17837,283 @@ pub fn extract_input_rate_terms(
     Ok((cleaned, forcings))
 }
 
+/// Prefix of the intermediates [`stable_quadratic_roots`] adds. No `.ferx` identifier can start
+/// with `@`, so these never collide with a user's name.
+const ROOT_TEMP_PREFIX: &str = "@root";
+
+/// `true` for a name [`stable_quadratic_roots`] added, which no message should show a user.
+fn is_root_temp(name: &str) -> bool {
+    name.starts_with(ROOT_TEMP_PREFIX)
+}
+
+/// Rewrites each binding quadratic's root in `[odes]` into a form that does not cancel
+/// (#2846). With `S = sqrt(B*B + C)` (or `sqrt(B*B - D)`; `sqrt` or `^0.5`, `B*B` or `B^2`,
+/// the radicand's terms in either order), it matches `B + S`, `S - B`, `-B + S`, `B - S` and
+/// `-B - S`. Each is `±R(±B)` with `R(b) = b + S`, and `R(b)` is written
+/// `P + (P*P + C) / (S - N)` with `P = max(b, 0)` and `N = min(b, 0)`, through `abs` so the
+/// plan records no branch. As written, `R(b)` cancels where `b < 0`: a free concentration
+/// with `B ≈ −4e7` keeps ~eps·|B| of absolute noise, which an explicit stepper's analytic
+/// η-tangents amplify into a wrong OFV. Also matched: both terms carrying the same literal
+/// factor or divisor (`0.5*B + 0.5*S`), and `S` held in an intermediate assigned once at the
+/// top level from a `B` and `C` that read nothing assigned after it.
+///
+/// `B` and `C`, unless a bare name or literal, are bound once each to an added intermediate
+/// ([`ROOT_TEMP_PREFIX`]) evaluated just before the statement, so the rewrite does not copy
+/// them and a root nested in another's `B` grows the program linearly. Conditions are left as
+/// written, so `ode_switch` sees the same comparisons before and after. Not applied outside
+/// `[odes]`, where an `abs` on a state would mark the model kinked (`prediction_has_kink`).
+fn stable_quadratic_roots(stmts: &mut Vec<Statement>) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    count_assignments(stmts, &mut counts);
+    let mut rw = RootRewriter { counts, held: HashMap::new(), next: 0 };
+    rw.stmts(stmts, true);
+}
+
+/// How many times each name is assigned, over every scope.
+fn count_assignments(stmts: &[Statement], counts: &mut HashMap<String, usize>) {
+    for s in stmts {
+        match s {
+            Statement::Assign(n, _) => *counts.entry(n.clone()).or_default() += 1,
+            Statement::If { branches, else_body } => {
+                branches.iter().for_each(|(_, b)| count_assignments(b, counts));
+                else_body.iter().for_each(|b| count_assignments(b, counts));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `sqrt(B*B + C)` or `sqrt(B*B - D)`, taken apart.
+#[derive(Clone)]
+struct QuadRoot {
+    /// `B`, as written in the square.
+    b: Expression,
+    /// `C`, or `D` when `sub`.
+    c: Expression,
+    sub: bool,
+}
+
+impl QuadRoot {
+    fn of(s: &Expression) -> Option<QuadRoot> {
+        let rad = match s {
+            Expression::UnaryFn(f, a) if f == "sqrt" => a,
+            Expression::Power(a, p) if matches!(**p, Expression::Literal(v) if v == 0.5) => a,
+            _ => return None,
+        };
+        let square_of = |e: &Expression| -> Option<Expression> {
+            match e {
+                Expression::BinOp(a, BinOp::Mul, b) if format!("{a:?}") == format!("{b:?}") => {
+                    Some((**a).clone())
+                }
+                Expression::Power(a, p) if matches!(**p, Expression::Literal(v) if v == 2.0) => {
+                    Some((**a).clone())
+                }
+                _ => None,
+            }
+        };
+        match &**rad {
+            Expression::BinOp(x, BinOp::Add, y) => {
+                [(x, y), (y, x)].into_iter().find_map(|(q, c)| {
+                    Some(QuadRoot { b: square_of(q)?, c: (**c).clone(), sub: false })
+                })
+            }
+            Expression::BinOp(x, BinOp::Sub, y) => {
+                Some(QuadRoot { b: square_of(x)?, c: (**y).clone(), sub: true })
+            }
+            _ => None,
+        }
+    }
+}
+
+struct RootRewriter {
+    counts: HashMap<String, usize>,
+    /// Intermediates that hold a root, by name ([`Self::hold`]).
+    held: HashMap<String, QuadRoot>,
+    next: usize,
+}
+
+impl RootRewriter {
+    fn stmts(&mut self, stmts: &mut Vec<Statement>, top: bool) {
+        let mut assigned: HashSet<String> = HashSet::new();
+        for mut s in std::mem::take(stmts) {
+            let mut hoisted = Vec::new();
+            match &mut s {
+                Statement::Assign(_, e) | Statement::DiffEq(_, e) => self.expr(e, &mut hoisted),
+                Statement::If { branches, else_body } => {
+                    branches.iter_mut().for_each(|(_, b)| self.stmts(b, false));
+                    else_body.iter_mut().for_each(|b| self.stmts(b, false));
+                }
+                _ => {}
+            }
+            if let (true, Statement::Assign(name, e)) = (top, &s) {
+                self.hold(name, e, &assigned);
+                assigned.insert(name.clone());
+            }
+            stmts.extend(hoisted);
+            stmts.push(s);
+        }
+    }
+
+    /// Records `name = sqrt(B*B ± C)` when every later read of `name` sees this root of the
+    /// `B` and `C` written here: `name` is assigned only here, and each name `B` or `C`
+    /// reads is assigned nowhere, or once, before this statement.
+    fn hold(&mut self, name: &str, e: &Expression, assigned_before: &HashSet<String>) {
+        let Some(root) = QuadRoot::of(e) else { return };
+        let mut reads = HashSet::new();
+        for x in [&root.b, &root.c] {
+            visit_expr_nodes(x, &mut |n| {
+                if let Expression::Variable(v) = n {
+                    reads.insert(v.clone());
+                }
+            });
+        }
+        let settled = |v: &String| match self.counts.get(v) {
+            None => true,
+            Some(1) => assigned_before.contains(v),
+            Some(_) => false,
+        };
+        if self.counts.get(name) == Some(&1) && reads.iter().all(settled) {
+            self.held.insert(name.to_string(), root);
+        }
+    }
+
+    /// Rewrites the roots in `e`, top-down: a conditional's arms are visited, its condition
+    /// is not.
+    fn expr(&mut self, e: &mut Expression, hoisted: &mut Vec<Statement>) {
+        if let Some(new) = self.rewrite(e, hoisted) {
+            *e = new;
+            return;
+        }
+        match e {
+            Expression::BinOp(l, _, r) | Expression::Power(l, r) => {
+                self.expr(l, hoisted);
+                self.expr(r, hoisted);
+            }
+            Expression::UnaryFn(_, a) => self.expr(a, hoisted),
+            Expression::Conditional(_, t, f) => {
+                self.expr(t, hoisted);
+                self.expr(f, hoisted);
+            }
+            _ => {}
+        }
+    }
+
+    /// The root `s` stands for: written inline, or held by an intermediate.
+    fn root_at(&self, s: &Expression) -> Option<QuadRoot> {
+        match s {
+            Expression::Variable(v) => self.held.get(v).cloned(),
+            _ => QuadRoot::of(s),
+        }
+    }
+
+    /// `e` as `±R(±B)`, when it is one of the spellings [`stable_quadratic_roots`] lists.
+    fn rewrite(&mut self, e: &Expression, hoisted: &mut Vec<Statement>) -> Option<Expression> {
+        let Expression::BinOp(l, op @ (BinOp::Add | BinOp::Sub), r) = e else { return None };
+        // A literal factor or divisor common to both terms: `k*B + k*S`, `B/k + S/k`.
+        if let (Some((kl, x)), Some((kr, y))) = (scale_of(l), scale_of(r)) {
+            if kl == kr {
+                let inner = Expression::BinOp(Box::new(x.clone()), *op, Box::new(y.clone()));
+                let root = self.rewrite(&inner, hoisted)?;
+                let Expression::BinOp(a, k_op, b) = &**l else { return None };
+                return Some(match **a {
+                    Expression::Literal(_) => Expression::BinOp(a.clone(), *k_op, Box::new(root)),
+                    _ => Expression::BinOp(Box::new(root), *k_op, b.clone()),
+                });
+            }
+        }
+        // `(b_neg, outer_neg)` from how the non-root term `o` is signed (`neg`) and which
+        // side the root is on: `o + S`, `S − o`, `o − S`.
+        let candidates: [(&Expression, &Expression, fn(bool) -> (bool, bool)); 2] = match op {
+            BinOp::Add => [(l, r, |n| (n, false)), (r, l, |n| (n, false))],
+            _ => [(r, l, |n| (!n, false)), (l, r, |n| (!n, true))],
+        };
+        let (root, s, (b_neg, outer_neg)) = candidates.into_iter().find_map(|(o, s, sign)| {
+            let root = self.root_at(s)?;
+            let neg = signed_as(o, &format!("{:?}", root.b))?;
+            Some((root, s.clone(), sign(neg)))
+        })?;
+        Some(self.build(root, s, b_neg, outer_neg, hoisted))
+    }
+
+    /// `±R(±B)`, over `B` and `C` bound once each.
+    fn build(
+        &mut self, root: QuadRoot, s: Expression, b_neg: bool, outer_neg: bool,
+        hoisted: &mut Vec<Statement>,
+    ) -> Expression {
+        let bin = |l, op, r| Expression::BinOp(Box::new(l), op, Box::new(r));
+        let neg = |x| bin(Expression::Literal(0.0), BinOp::Sub, x);
+        let k = self.next;
+        self.next += 1;
+        let b = self.bind(root.b, format!("{ROOT_TEMP_PREFIX}{k}_b"), hoisted);
+        let c = self.bind(root.c, format!("{ROOT_TEMP_PREFIX}{k}_c"), hoisted);
+        let c_op = if root.sub { BinOp::Sub } else { BinOp::Add };
+        let s = match s {
+            Expression::Variable(_) => s,
+            _ => {
+                let rad = bin(bin(b.clone(), BinOp::Mul, b.clone()), c_op, c.clone());
+                Expression::UnaryFn("sqrt".into(), Box::new(rad))
+            }
+        };
+        let signed = if b_neg { neg(b.clone()) } else { b.clone() };
+        let abs = Expression::UnaryFn("abs".into(), Box::new(b));
+        let half = |x| bin(Expression::Literal(0.5), BinOp::Mul, x);
+        let p = half(bin(signed.clone(), BinOp::Add, abs.clone()));
+        let n = half(bin(signed, BinOp::Sub, abs));
+        let num = bin(bin(p.clone(), BinOp::Mul, p.clone()), c_op, c);
+        let r = bin(p, BinOp::Add, bin(num, BinOp::Div, bin(s, BinOp::Sub, n)));
+        if outer_neg {
+            neg(r)
+        } else {
+            r
+        }
+    }
+
+    /// `x` itself when a bare name or literal, else a new intermediate `name = x` (its own
+    /// roots rewritten first) evaluated before the statement.
+    fn bind(
+        &mut self, mut x: Expression, name: String, hoisted: &mut Vec<Statement>,
+    ) -> Expression {
+        if matches!(x, Expression::Variable(_) | Expression::Literal(_)) {
+            return x;
+        }
+        self.expr(&mut x, hoisted);
+        hoisted.push(Statement::Assign(name.clone(), x));
+        Expression::Variable(name)
+    }
+}
+
+/// `x` as `(key of its literal factor or divisor, the rest)`: `k*y`, `y*k` and `y/k`.
+fn scale_of(x: &Expression) -> Option<(String, &Expression)> {
+    match x {
+        // Keyed as `y*k` is, so a factor on either side matches (`0.5*B + S*0.5`).
+        Expression::BinOp(a, BinOp::Mul, b) if matches!(**a, Expression::Literal(_)) => {
+            Some((format!("{:?}{a:?}", BinOp::Mul), &**b))
+        }
+        Expression::BinOp(a, op @ (BinOp::Mul | BinOp::Div), b)
+            if matches!(**b, Expression::Literal(_)) =>
+        {
+            Some((format!("{op:?}{b:?}"), &**a))
+        }
+        _ => None,
+    }
+}
+
+/// `Some(false)` when `o` is the expression whose `Debug` is `key`, `Some(true)` when it is
+/// that expression negated (`0 - x`, how unary minus parses), else `None`.
+fn signed_as(o: &Expression, key: &str) -> Option<bool> {
+    if format!("{o:?}") == key {
+        return Some(false);
+    }
+    match o {
+        Expression::BinOp(z, BinOp::Sub, x)
+            if matches!(**z, Expression::Literal(v) if v == 0.0) && format!("{x:?}") == key =>
+        {
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
 /// Compile the `[odes]` block into an [`crate::ode::OdeSpec`].
 ///
 /// `chz_state_slots` carries the state slots of the **injected** joint-PK-TTE
@@ -17970,6 +18400,7 @@ pub fn build_ode_spec_with(
     }
     let ode_ctx = ParseCtx::ode(&ode_defined);
     let mut stmts = parse_block_statements(&block_text, ode_ctx, StatementMode::Ode)?;
+    stable_quadratic_roots(&mut stmts);
     if let Some(leaves) = switches {
         ode_switch::instrument(&mut stmts, leaves);
     }
@@ -18239,7 +18670,7 @@ pub fn build_ode_spec_with(
         let mut defined: Vec<String> = state_names_owned
             .iter()
             .chain(indiv_names_owned.iter())
-            .chain(intermediates.iter())
+            .chain(intermediates.iter().filter(|n| !is_root_temp(n)))
             .cloned()
             .collect();
         defined.sort();
@@ -18614,20 +19045,21 @@ pub fn build_ode_spec_with(
 
     // The compiled RHS (see `OdeRhsProgram::reg`).
     let rhs_reg_f64 = rhs_program.reg.clone();
-    let rhs: Box<dyn Fn(&[f64], &[f64], f64, &mut [f64]) + Send + Sync> =
-        Box::new(move |u: &[f64], params: &[f64], t: f64, du: &mut [f64]| {
-            // The RHS always reserves two trailing slots for dose-time anchors:
-            // TAFD at MAX_PK_PARAMS and TAD at MAX_PK_PARAMS + 1. Passing a bare
+    let rhs: Box<dyn Fn(&[f64], &[f64], f64, &mut [f64]) + Send + Sync> = Box::new(
+        move |u: &[f64], params: &[f64], t: f64, du: &mut [f64]| {
+            // The RHS always reserves three trailing slots: the dose-time anchors
+            // TAFD at MAX_PK_PARAMS and TAD at MAX_PK_PARAMS + 1, then the reset
+            // period's clock offset at TIME_OFFSET_SLOT (#1978). Passing a bare
             // PkParams::values array (which ends at MAX_PK_PARAMS) turns either
             // read into NaN and lets that non-finite value surface much later as a
             // misleading likelihood sentinel. Keep the interface slice-based, but
             // make every missing extended-parameter injection fail immediately in
             // debug/test builds (#1266).
             debug_assert!(
-                params.len() >= crate::types::MAX_PK_PARAMS + 2,
-                "ODE RHS: params.len() = {} < extended parameter length {} (TAFD/TAD slots)",
+                params.len() >= crate::types::EXT_PARAMS_LEN,
+                "ODE RHS: params.len() = {} < extended parameter length {} (TAFD/TAD anchors and the clock offset)",
                 params.len(),
-                crate::types::MAX_PK_PARAMS + 2,
+                crate::types::EXT_PARAMS_LEN,
             );
             // The integrator always passes a `u` whose length matches the
             // declared state count. The old closure index-panicked on
@@ -18709,10 +19141,12 @@ pub fn build_ode_spec_with(
                     }
                 }
 
-                // TIME / T — solver time axis (same as dataset TIME column).
+                // TIME / T — the written clock: the solver time minus the reset period's
+                // offset (`time_offset`, #1978), the dataset TIME column as written.
+                let time = t - time_offset(params);
                 if binding.seed_time {
                     if let Some(dst) = scratch.rhs_vars.get_mut(time_slot) {
-                        *dst = t;
+                        *dst = time;
                     }
                 }
                 // TAFD / TAD — t minus the first / last effective dose time, injected via
@@ -18748,9 +19182,10 @@ pub fn build_ode_spec_with(
                 // A bare `TIME` in the RHS parses to `Expression::Time`
                 // (`Op::PushTime`), which resolves from the model-time
                 // thread-local — not the `time_slot` the `T`/`t` aliases use.
-                // Set it to the integrator clock so `TIME` matches `T` (#610). Only a program
-                // that reads it needs the thread-local: the hoist never lifts a `TIME` read.
-                let _time_guard = ModelTimeGuard::enter_if(rhs_reads_time_builtin, t);
+                // Set it to the written clock so `TIME` matches `T` (#610, #1978). Only a
+                // program that reads it needs the thread-local: the hoist never lifts a `TIME`
+                // read.
+                let _time_guard = ModelTimeGuard::enter_if(rhs_reads_time_builtin, time);
                 // Lifted parameter-only values, recomputed only when an input moved.
                 let run_stmts = match &rhs_hoist_f64 {
                     Some(h) => {
@@ -18784,7 +19219,8 @@ pub fn build_ode_spec_with(
                     &mut scratch.bc_stack,
                 );
             })
-        });
+        },
+    );
     // A model with moving switches: a `u` past the states asks for its switch program, and
     // every other call says how many switches the integration has to watch
     // (`ode::solver::note_switches`).
@@ -18849,8 +19285,8 @@ pub fn build_ode_spec_with(
     // Compartment-indexed dose attributes (NONMEM `Fn`/`ALAGn`; issue #369). An
     // individual parameter named `F{c}` / `ALAG{c}` / `LAGTIME{c}` binds the
     // bioavailability / lag for doses into compartment `c` (1-based); the bare
-    // `F`/`lagtime` (at PK_IDX_F/PK_IDX_LAGTIME) remain the all-compartment
-    // default, overridden per compartment by an indexed entry. The slot is the
+    // `F`/`lagtime` (at PK_IDX_F/PK_IDX_LAGTIME) are compartment 1's only, never a
+    // fallback for another compartment (#3620). The slot is the
     // one `ode_param_slots` already assigned the name (parallel to
     // `indiv_param_names`), so the RHS can still read the same value.
     let mut dose_attr_map = crate::types::DoseAttrMap::default();
@@ -20670,10 +21106,14 @@ fn expression_start(ty: &str, line: &str) -> usize {
 ///
 /// A placeholder goes only if its declaration is its single mention in `[parameters]` and its
 /// other mentions all sit in [`ZERO_ETA_EXPRESSION_BLOCKS`], and it carries no `prior(...)`; a
-/// block goes whole or not at all.
-/// No η goes when it would leave no η (SAEM, IMP, IMPMAP and Bayes refuse a model with none),
-/// and no κ when it would leave no κ.
-/// Returns the one `W_ZERO_FIX_ETA_DROPPED` note, or nothing.
+/// block goes whole or not at all. No κ goes when it would leave no κ. Every η goes, leaving
+/// none, only when [`may_drop_every_eta`] holds: the file's method chain is FOCE, FOCEI or
+/// Laplace, which fit a model with no η as it is (#3381). SAEM, IMP, IMPMAP and Bayes refuse such
+/// a model, `gn` is start-sensitive on one (`W_GN_NO_RANDOM_EFFECTS`), and the other methods
+/// (`gn_hybrid`, VI) are left as they were, so under those the placeholders stay. A method set
+/// at call time meets the no-random-effects refusal, which then names the placeholders. Returns
+/// the one `W_ZERO_FIX_ETA_DROPPED` note, or nothing. Which placeholders go is
+/// [`select_zero_fix_etas`], also behind [`zero_fix_drops`].
 fn apply_zero_fix_etas(
     extracted: &mut ExtractedBlocks, level_bindings: &LevelBindings,
 ) -> Vec<String> {
@@ -20681,7 +21121,104 @@ fn apply_zero_fix_etas(
     if KeepZeroFixEtas::is_on() {
         return Vec::new();
     }
-    let Some(lines) = extracted.unnamed.get("parameters") else { return Vec::new() };
+    let Some(ZeroFixSelection { lines, drops, every }) =
+        select_zero_fix_etas(extracted, level_bindings)
+    else {
+        return Vec::new();
+    };
+    let ZeroFixDrops { etas, kappas: kappa_names } = drops;
+    let dropped: Vec<&String> = etas.iter().chain(&kappa_names).collect();
+    let decl = zero_fix_declaration();
+    let alt = dropped.iter().map(|n| regex::escape(n)).collect::<Vec<_>>().join("|");
+    let any_name = Regex::new(&format!(r"\b({alt})\b")).unwrap();
+    let kept = lines.into_iter().filter(|l| !(decl.is_match(l) && any_name.is_match(l))).collect();
+    extracted.unnamed.insert("parameters".to_string(), kept);
+    // A whole additive term goes: `x + NAME` and `x - NAME` before a closing `)`, `,`, `+`, `-`
+    // or the line's end (never `x + NAME * y`), and `NAME +` as the first term of a sum. What
+    // is left of the name (`NAME * y`, `exp(-NAME)`) reads as 0.
+    let trailing = Regex::new(&format!(r"([\w)])\s*[+-]\s*\b({alt})\b(\s*[)+,-]|\s*$)")).unwrap();
+    let leading = Regex::new(&format!(r"(^|[(,=])\s*-?\s*\b({alt})\b\s*\+\s*")).unwrap();
+    // Only the expression of a line is rewritten: an endpoint block's metadata (`family =
+    // exponential`, `states = [...]`, a transition's `A -> B`) is not an η, whatever its name.
+    let rewrite = |ty: &str, l: &mut String| {
+        let start = expression_start(ty, l);
+        let mut text = l[start..].to_string();
+        loop {
+            let next = trailing.replace_all(&text, "$1$3").into_owned();
+            let next = leading.replace_all(&next, "$1").into_owned();
+            if next == text {
+                break;
+            }
+            text = next;
+        }
+        *l = format!("{}{}", &l[..start], any_name.replace_all(&text, "0"));
+    };
+    for ty in ZERO_ETA_EXPRESSION_BLOCKS {
+        extracted.unnamed.get_mut(ty).into_iter().flatten().for_each(|l| rewrite(ty, l));
+        let named = extracted.named.get_mut(ty).into_iter().flat_map(|m| m.values_mut());
+        named.flatten().for_each(|l| rewrite(ty, l));
+    }
+    let none_left = if every {
+        " The model has no random effect left: it is fitted as a fixed-effects model, and a \
+         method that needs one is refused (#3381)."
+    } else {
+        ""
+    };
+    let kind = |word: &str, names: &[String]| {
+        (!names.is_empty()).then(|| format!("{word} {} ~ 0 FIX", names.join(", ")))
+    };
+    let what: Vec<String> =
+        [kind("omega", &etas), kind("kappa", &kappa_names)].into_iter().flatten().collect();
+    vec![format!(
+        "{ZERO_FIX_ETA_TOKEN}: {} {} held at 0 and removed from the model, as NONMEM holds \
+         `$OMEGA 0 FIX`: no row in Ω, Ω_IOV, the EBEs or the shrinkage tables, and a supplied \
+         Ω, omega_iov or per-subject η sized for the declared shape is refused (#3150).{none_left}",
+        what.join(" and "),
+        if dropped.len() == 1 { "is" } else { "are" },
+    )]
+}
+
+/// The `~ 0 FIX` placeholders `apply_zero_fix_etas` takes out of a model, by name, in the
+/// order its `W_ZERO_FIX_ETA_DROPPED` note names them (#3583): the η names (`omega`, then
+/// `block_omega`) and the κ names (`kappa`, then `block_kappa`). Both are empty when nothing goes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ZeroFixDrops {
+    pub etas: Vec<String>,
+    pub kappas: Vec<String>,
+}
+
+/// The placeholders the parse of `content` takes out of the model (see [`ZeroFixDrops`]), read
+/// by the same selection the parse runs, right after [`extract_blocks`] (#3583). It answers for
+/// a file whose later stages fail to parse, which is what a caller with its own fallback reader
+/// for such files (ferx-r's `ferx_model_inspect`) needs. Errors only where [`extract_blocks`]
+/// does. As in the parse itself, a `[parameters]` block that does not parse drops nothing, and
+/// a `[fit_options]` block that does not parse keeps every η of an all-placeholder model.
+pub fn zero_fix_drops(content: &str) -> Result<ZeroFixDrops, String> {
+    let extracted = extract_blocks(content)?;
+    Ok(select_zero_fix_etas(&extracted, &LevelBindings::default())
+        .map(|s| s.drops)
+        .unwrap_or_default())
+}
+
+/// What [`select_zero_fix_etas`] decided: the `[parameters]` logical lines, the names that go
+/// (never both empty), and whether they are every η of the model.
+struct ZeroFixSelection {
+    lines: Vec<String>,
+    drops: ZeroFixDrops,
+    every: bool,
+}
+
+/// The declaration line of an ω or κ, as [`apply_zero_fix_etas`] removes it.
+fn zero_fix_declaration() -> Regex {
+    Regex::new(r"(?i)^\s*(omega|block_omega|kappa|block_kappa)\b").unwrap()
+}
+
+/// Which placeholders [`apply_zero_fix_etas`] takes out, by the rules it documents; `None` when
+/// none goes.
+fn select_zero_fix_etas(
+    extracted: &ExtractedBlocks, level_bindings: &LevelBindings,
+) -> Option<ZeroFixSelection> {
+    let lines = extracted.unnamed.get("parameters")?;
     // One logical line per declaration, as `parse_parameters` reads them: a multi-line
     // `block_kappa (...) = [` ... `] FIX` is matched and removed whole.
     let lines = join_bracketed_lines(lines);
@@ -20691,17 +21228,17 @@ fn apply_zero_fix_etas(
         (l.contains("omega") || l.contains("kappa")) && l.contains("fix")
     };
     if !lines.iter().any(fixed_variance) {
-        return Vec::new();
+        return None;
     }
     let Ok((_, omegas, blocks, _, _, _, kappas, _, _, _, priors)) =
         parse_parameters(&lines, level_bindings)
     else {
-        return Vec::new();
+        return None;
     };
     // A mention in any case keeps the placeholder. η names bind case-sensitively, so a differently
     // cased mention reads as a covariate; matching it anyway only ever keeps more, never drops.
     let word = |n: &str| Regex::new(&format!(r"(?i)\b{}\b", regex::escape(n))).unwrap();
-    let decl = Regex::new(r"(?i)^\s*(omega|block_omega|kappa|block_kappa)\b").unwrap();
+    let decl = zero_fix_declaration();
     let expression_block = |ty: &String| ZERO_ETA_EXPRESSION_BLOCKS.contains(&ty.as_str());
     let goes = |name: &String| {
         let w = word(name);
@@ -20737,7 +21274,9 @@ fn apply_zero_fix_etas(
         .filter(|g| g.iter().all(goes))
         .flatten()
         .collect();
-    if etas.len() >= omegas.len() + blocks.iter().map(|b| b.names.len()).sum::<usize>() {
+    let all = etas.len() >= omegas.len() + blocks.iter().map(|b| b.names.len()).sum::<usize>();
+    let every = all && may_drop_every_eta(extracted);
+    if all && !every {
         etas.clear();
     }
     let mut kappa_names: Vec<String> = kappas
@@ -20758,51 +21297,26 @@ fn apply_zero_fix_etas(
     if kappa_names.len() >= kappas.names_ordered.len() {
         kappa_names.clear();
     }
-    let dropped: Vec<&String> = etas.iter().chain(&kappa_names).collect();
-    if dropped.is_empty() {
-        return Vec::new();
+    if etas.is_empty() && kappa_names.is_empty() {
+        return None;
     }
-    let alt = dropped.iter().map(|n| regex::escape(n)).collect::<Vec<_>>().join("|");
-    let any_name = Regex::new(&format!(r"\b({alt})\b")).unwrap();
-    let kept = lines.into_iter().filter(|l| !(decl.is_match(l) && any_name.is_match(l))).collect();
-    extracted.unnamed.insert("parameters".to_string(), kept);
-    // A whole additive term goes: `x + NAME` and `x - NAME` before a closing `)`, `,`, `+`, `-`
-    // or the line's end (never `x + NAME * y`), and `NAME +` as the first term of a sum. What
-    // is left of the name (`NAME * y`, `exp(-NAME)`) reads as 0.
-    let trailing = Regex::new(&format!(r"([\w)])\s*[+-]\s*\b({alt})\b(\s*[)+,-]|\s*$)")).unwrap();
-    let leading = Regex::new(&format!(r"(^|[(,=])\s*-?\s*\b({alt})\b\s*\+\s*")).unwrap();
-    // Only the expression of a line is rewritten: an endpoint block's metadata (`family =
-    // exponential`, `states = [...]`, a transition's `A -> B`) is not an η, whatever its name.
-    let rewrite = |ty: &str, l: &mut String| {
-        let start = expression_start(ty, l);
-        let mut text = l[start..].to_string();
-        loop {
-            let next = trailing.replace_all(&text, "$1$3").into_owned();
-            let next = leading.replace_all(&next, "$1").into_owned();
-            if next == text {
-                break;
-            }
-            text = next;
-        }
-        *l = format!("{}{}", &l[..start], any_name.replace_all(&text, "0"));
+    Some(ZeroFixSelection { lines, drops: ZeroFixDrops { etas, kappas: kappa_names }, every })
+}
+
+/// Whether [`apply_zero_fix_etas`] may take out every η of the model: every stage of its own
+/// `[fit_options]` method chain is FOCE, FOCEI or Laplace (the default is `focei`), and it
+/// declares no `kappa` and no `[mixture]`, whose shape without an η this pass does not decide. A
+/// block that does not parse keeps the placeholders; its error is reported later.
+fn may_drop_every_eta(extracted: &ExtractedBlocks) -> bool {
+    let fit = match extracted.unnamed.get("fit_options") {
+        Some(lines) => parse_fit_options(lines).ok(),
+        None => Some(FitOptions::default()),
     };
-    for ty in ZERO_ETA_EXPRESSION_BLOCKS {
-        extracted.unnamed.get_mut(ty).into_iter().flatten().for_each(|l| rewrite(ty, l));
-        let named = extracted.named.get_mut(ty).into_iter().flat_map(|m| m.values_mut());
-        named.flatten().for_each(|l| rewrite(ty, l));
-    }
-    let kind = |word: &str, names: &[String]| {
-        (!names.is_empty()).then(|| format!("{word} {} ~ 0 FIX", names.join(", ")))
-    };
-    let what: Vec<String> =
-        [kind("omega", &etas), kind("kappa", &kappa_names)].into_iter().flatten().collect();
-    vec![format!(
-        "{ZERO_FIX_ETA_TOKEN}: {} {} held at 0 and removed from the model, as NONMEM holds \
-         `$OMEGA 0 FIX`: no row in Ω, Ω_IOV, the EBEs or the shrinkage tables, and a supplied \
-         Ω, omega_iov or per-subject η sized for the declared shape is refused (#3150).",
-        what.join(" and "),
-        if dropped.len() == 1 { "is" } else { "are" },
-    )]
+    let kappa = Regex::new(r"(?i)^\s*(kappa|block_kappa)\b").unwrap();
+    use EstimationMethod::{Foce, FoceI, Laplace};
+    fit.is_some_and(|o| o.method_chain().iter().all(|m| matches!(m, Foce | FoceI | Laplace)))
+        && !extracted.unnamed.get("parameters").into_iter().flatten().any(|l| kappa.is_match(l))
+        && !extracted.unnamed.contains_key("mixture")
 }
 
 pub fn parse_parameters(
@@ -32518,12 +33032,9 @@ pub fn cond_reads_time_builtin(c: &Condition) -> bool {
     }
 }
 
-/// [`expr_reads_time_builtin`] over a whole RHS body — bytecode ops, plain
-/// expressions, and `if` conditions / branch bodies alike. A condition is as
-/// load-bearing as an assignment here: `if (TIME > 6) { … }` makes the system
-/// non-autonomous even though no statement outside the branch mentions `TIME`.
-/// Replace every `Op::PushTime` in compiled RHS statements with a read of the time slot,
-/// which the RHS binding seeds with the same integrator clock (see the call site).
+/// Replace every `Op::PushTime` in compiled RHS statements, and every `TIME` in an `if`
+/// condition, with a read of the time slot, which the RHS binding seeds with the same
+/// integrator clock (see the call site).
 pub fn rewrite_push_time_to_slot(stmts: &mut [Statement], time_slot: usize) {
     for st in stmts.iter_mut() {
         match st {
@@ -32535,7 +33046,10 @@ pub fn rewrite_push_time_to_slot(stmts: &mut [Statement], time_slot: usize) {
                 }
             }
             Statement::If { branches, else_body } => {
-                for (_, body) in branches.iter_mut() {
+                // A condition is AST, not bytecode: a recording compiles it with `TIME` read
+                // from the thread-local, which holds 0.0 there, so its arm froze (#3514).
+                for (cond, body) in branches.iter_mut() {
+                    visit_condition_nodes_mut(cond, &mut |e| time_to_slot(e, time_slot));
                     rewrite_push_time_to_slot(body, time_slot);
                 }
                 if let Some(eb) = else_body.as_deref_mut() {
@@ -32547,6 +33061,17 @@ pub fn rewrite_push_time_to_slot(stmts: &mut [Statement], time_slot: usize) {
     }
 }
 
+/// A `TIME` node becomes a read of the time slot (#3514).
+fn time_to_slot(e: &mut Expression, time_slot: usize) {
+    if matches!(e, Expression::Time) {
+        *e = Expression::VariableIdx(time_slot);
+    }
+}
+
+/// [`expr_reads_time_builtin`] over a whole RHS body — bytecode ops, plain
+/// expressions, and `if` conditions / branch bodies alike. A condition is as
+/// load-bearing as an assignment here: `if (TIME > 6) { … }` makes the system
+/// non-autonomous even though no statement outside the branch mentions `TIME`.
 pub fn stmts_read_time_builtin(stmts: &[Statement]) -> bool {
     stmts.iter().any(|s| match s {
         Statement::AssignBc(_, bc) | Statement::DiffEqBc(_, bc) => {
@@ -32882,6 +33407,15 @@ pub fn build_rhs_hoist(
     })
 }
 
+/// The clock offset the integrator injects at `params[TIME_OFFSET_SLOT]`: engine minus
+/// written `TIME` over the current reset period (#1978). The `[odes]` RHS reads `TIME`/`T`
+/// as `t − offset`. A slice too short to carry it reads `0.0`, the engine clock (the RHS
+/// closure asserts the length in debug builds).
+#[inline]
+pub(crate) fn time_offset(params: &[f64]) -> f64 {
+    params.get(crate::types::TIME_OFFSET_SLOT).copied().unwrap_or(0.0)
+}
+
 /// Which per-call binding work an ODE RHS actually needs (#1523). Decided once per
 /// program at build time; every `false` field is work whose result no statement
 /// can observe.
@@ -32901,17 +33435,19 @@ pub struct RhsBindingPlan {
 }
 
 impl RhsBindingPlan {
-    /// The `f64` values of the `[T, TAFD, TAD, MACHEPS]` slots at solver time `t`: `TAFD` /
-    /// `TAD` are `t` minus the first / last effective dose time the integrator injects at
-    /// `params[MAX_PK_PARAMS]` / `params[MAX_PK_PARAMS + 1]` (`NaN` when that anchor is
-    /// missing or non-finite), and `0` where the plan does not seed the slot. The one
-    /// computation both the interpreter's binding and the compiled RHS read.
+    /// The `f64` values of the `[T, TAFD, TAD, MACHEPS]` slots at solver time `t`: `T` is
+    /// the written clock, `t` minus the reset period's offset at
+    /// `params[TIME_OFFSET_SLOT]` ([`time_offset`], #1978); `TAFD` / `TAD` are `t` minus the
+    /// first / last effective dose time the integrator injects at `params[MAX_PK_PARAMS]` /
+    /// `params[MAX_PK_PARAMS + 1]` (`NaN` when that anchor is missing or non-finite), and
+    /// `0` where the plan does not seed the slot. The one computation both the
+    /// interpreter's binding and the compiled RHS read.
     #[inline]
     fn f64_seeds(&self, params: &[f64], t: f64) -> [f64; 4] {
         let anchor =
             |i: usize| params.get(i).copied().filter(|v| v.is_finite()).map_or(f64::NAN, |a| t - a);
         [
-            t,
+            t - time_offset(params),
             if self.seed_tafd { anchor(crate::types::MAX_PK_PARAMS) } else { 0.0 },
             if self.seed_tad { anchor(crate::types::MAX_PK_PARAMS + 1) } else { 0.0 },
             f64::EPSILON,
@@ -33253,6 +33789,7 @@ impl DirectRhsF64<'_> {
             zero: self.binding.zero || n != self.state_count,
             tafd: self.binding.seed_tafd.then(|| anchor(crate::types::MAX_PK_PARAMS)),
             tad: self.binding.seed_tad.then(|| anchor(crate::types::MAX_PK_PARAMS + 1)),
+            time_offset: time_offset(params),
         })
     }
 }
@@ -33269,6 +33806,8 @@ pub struct BoundMain {
     /// The `TAFD` / `TAD` anchors the plan seeds (`NaN` when missing or non-finite).
     tafd: Option<f64>,
     tad: Option<f64>,
+    /// The reset period's clock offset (`time_offset`): `T` is `t` minus it (#1978).
+    time_offset: f64,
 }
 
 impl BoundMain {
@@ -33278,8 +33817,12 @@ impl BoundMain {
     #[inline(always)]
     pub fn call(&self, u: &[f64], params: &[f64], t: f64, du: &mut [f64]) {
         assert!(u.len() == self.n && du.len() == self.n);
-        let seeds =
-            [t, self.tafd.map_or(0.0, |a| t - a), self.tad.map_or(0.0, |a| t - a), f64::EPSILON];
+        let seeds = [
+            t - self.time_offset,
+            self.tafd.map_or(0.0, |a| t - a),
+            self.tad.map_or(0.0, |a| t - a),
+            f64::EPSILON,
+        ];
         if self.zero {
             // Stores rather than `fill`, which compiles to a `memset` call: for the handful of
             // states of a model, the call costs more than the zeroing.
@@ -37405,3 +37948,7 @@ mod param_consumer_tests;
 #[cfg(test)]
 #[path = "model_parser_case_twins_tests.rs"]
 mod case_twins_tests;
+
+#[cfg(test)]
+#[path = "model_parser_theta_transform_tests.rs"]
+mod theta_transform_tests;

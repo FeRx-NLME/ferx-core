@@ -2960,6 +2960,14 @@ mod tests {
         assert_eq!(ThetaScale::of(Some(&ThetaTransform::Log), 0.0), ThetaScale::Log);
         assert_eq!(ThetaScale::of(None, 0.0), ThetaScale::Log);
         assert_eq!(ThetaScale::of(None, -1.0), ThetaScale::Identity);
+        // #3624: `Log` and `Logit` are reported only; the scale is the bound's, as for
+        // `Identity`. Dies under: `of` branching on either.
+        for l in [0.0, -1.0] {
+            for tt in [ThetaTransform::Log, ThetaTransform::Logit] {
+                let id = ThetaScale::of(Some(&ThetaTransform::Identity), l);
+                assert_eq!(ThetaScale::of(Some(&tt), l), id, "{tt:?}, lower {l}");
+            }
+        }
 
         let s = ThetaScale::Logit;
         for u in [-40.0, -5.0, 0.0, 3.0, 20.0, LOGIT_DRAW_LIMIT] {

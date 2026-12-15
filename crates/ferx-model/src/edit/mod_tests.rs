@@ -2569,10 +2569,14 @@ fn a_parameter_nothing_reads_is_still_pruned() {
             assert_pruned(route, name);
         }
     }
-    // Analytic F / lag reach the dose only through the `pk` line's roles, so
-    // one the line does not bind is dead, bare or indexed.
-    for name in ["F", "ALAG", "LAGTIME", "F1", "ALAG1", "LAGTIME1"] {
+    // A bare analytic F / lag reaches the dose only through the `pk` line's
+    // roles, so one the line does not bind is dead. An indexed name is read by
+    // name since #3620, so it survives.
+    for name in ["F", "ALAG", "LAGTIME"] {
         assert_pruned(ANALYTIC_ROUTE, name);
+    }
+    for name in ["F1", "ALAG1", "LAGTIME1", "F2", "ALAG2"] {
+        assert_survives(ANALYTIC_ROUTE, name);
     }
     // Nothing is dosed on a compartment-free model, so no name is load-bearing.
     for name in ["D1", "R1", "F1", "ALAG1", "F", "ALAG"] {

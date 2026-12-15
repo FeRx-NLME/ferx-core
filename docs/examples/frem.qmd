@@ -4,6 +4,8 @@ pagetitle: "FREM covariate analysis example"
 
 # FREM (Covariate Analysis)
 
+> **Maturity: experimental** — see [Feature Maturity](../maturity.qmd) for what this means.
+
 This example demonstrates FREM covariate analysis using the warfarin
 one-compartment oral model with body weight (WT) and age (AGE) as covariates.
 

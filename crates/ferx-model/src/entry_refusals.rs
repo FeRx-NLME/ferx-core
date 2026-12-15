@@ -122,6 +122,13 @@ pub fn npde_tte_input(message: impl Into<String>) -> EngineError {
     coded("E_NPDE_TTE_INPUT", None, message.into())
 }
 
+/// `E_NPDE_INPUT`: an input `compute_npde_npd` would score wrongly (#3573): `nsim = 0`,
+/// which draws no reference distribution, so every score would be `NaN`. A fit never
+/// raises it, since `npde_nsim = 0` skips the NPDE step.
+pub fn npde_input(message: impl Into<String>) -> EngineError {
+    coded("E_NPDE_INPUT", None, message.into())
+}
+
 /// `E_DENSITY_UNSUPPORTED`: a non-Gaussian random-effect distribution (`density`, #1716)
 /// beside a feature or under an estimator whose objective does not carry it yet.
 pub fn density_unsupported(message: impl Into<String>) -> EngineError {
@@ -368,7 +375,7 @@ pub fn ode_solver_options(message: impl Into<String>) -> EngineError {
 }
 
 /// `E_LOGIT_THETA_OUT_OF_RANGE` on block `parameters`: a free θ used as
-/// `inv_logit(logit(θ) + ETA)` whose estimate is not strictly inside (0, 1), so it has
+/// `logit(θ)` inside an `inv_logit` (`inv_logit(logit(θ) + …)`, #3625) whose estimate is not strictly inside (0, 1), so it has
 /// no logit-scale draw (#1548, #2044). Reachable only with a declared upper bound
 /// above 1; the suggestion is that fix, and `Display` folds it in after the message,
 /// so `to_string()` is the text the refusal had before it carried a code.
@@ -378,7 +385,7 @@ pub fn logit_theta_out_of_range(name: &str, estimate: f64) -> Diagnostic {
         Some("parameters"),
         format!(
             "Cannot draw parameter uncertainty for {name}: it is used as \
-             inv_logit(logit({name}) + ETA), so it must lie strictly inside \
+             logit({name}) inside inv_logit, so it must lie strictly inside \
              (0, 1), but its estimate is {estimate}."
         ),
     )

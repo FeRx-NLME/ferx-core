@@ -31,8 +31,8 @@
 //! | 15 | `ADDL=2` 2 h infusion train q12h, EVID=3 at 13, inside the 2nd window; bolus 20 | 25 |
 //! | 16 | restarting clock: EVID=4 at written 0 after records at 0–12 | moved (restart) |
 //!
-//! ID 16 restarts `TIME`; the reader must move it, and `t` in `[odes]` then reads the
-//! moved clock (#1978, open), so the `$DES` arm skips it. The FOCEI dataset leaves it out.
+//! ID 16 restarts `TIME`; the reader must move it, and `t` in `[odes]` still reads the
+//! written clock (#1978), so every `$DES` arm asserts it too. The FOCEI dataset leaves it out.
 //! Evaluation only — not gated.
 
 use ferx_core::parser::model_parser::parse_full_model;
@@ -50,9 +50,6 @@ const TABLE_TIME: &str = "nonmem_anchor/results/reset_window.tab";
 const TABLE_DES: &str = "nonmem_anchor/results/reset_window_des.tab";
 /// `reset_window_focei.ext`, the `-1000000000` row's `OBJ`.
 const NM_OFV_FOCEI: f64 = -378.07557422700853;
-
-/// The restart cell, judged by #1978, not here.
-const RESTART: &[&str] = &["16"];
 
 const PARAMS: &str = r#"
 [parameters]
@@ -127,23 +124,18 @@ fn nonmem_obs(path: &str) -> Vec<(String, f64, f64)> {
 }
 
 /// Assert the engine's `(ID, TIME, value)` rows reproduce NONMEM to `bound` in
-/// `|Δ| / (1 + |NONMEM|)`, outside `skip`. Every value is asserted finite before it is
-/// folded; every miss is listed; a skipped ID absent from the data fails.
-fn assert_matches(label: &str, table: &str, got: &[(String, f64, f64)], bound: f64, skip: &[&str]) {
+/// `|Δ| / (1 + |NONMEM|)`. Every value is asserted finite before it is folded; every miss
+/// is listed.
+fn assert_matches(label: &str, table: &str, got: &[(String, f64, f64)], bound: f64) {
     let want = nonmem_obs(table);
     assert_eq!(got.len(), want.len(), "{label}: observation count");
     let mut worst = 0.0_f64;
     let mut bad = Vec::new();
-    let mut skipped = std::collections::BTreeSet::new();
     for ((gid, gt, g), (id, t, w)) in got.iter().zip(&want) {
         assert!(
             gid == id && (gt - t).abs() < 1e-12,
             "{label}: row order ({gid}, {gt}) vs NONMEM ({id}, {t})"
         );
-        if skip.contains(&id.as_str()) {
-            skipped.insert(id.clone());
-            continue;
-        }
         let err = (g - w).abs() / (1.0 + w.abs());
         assert!(err.is_finite(), "{label}: ID {id} t={t} non-finite ({g}, {w})");
         if !(err < bound) {
@@ -151,10 +143,7 @@ fn assert_matches(label: &str, table: &str, got: &[(String, f64, f64)], bound: f
         }
         worst = worst.max(err);
     }
-    assert_eq!(skipped.len(), skip.len(), "{label}: a skipped ID is not in the data");
-    println!(
-        "#1609 {label}: worst err vs NONMEM {worst:.3e} (bound {bound:.0e}, skipped {skip:?})"
-    );
+    println!("#1609 {label}: worst err vs NONMEM {worst:.3e} (bound {bound:.0e})");
     assert!(
         bad.is_empty(),
         "{label}: {} rows off (a reset inside a running dose must stay at its written time):\n{}",
@@ -240,34 +229,28 @@ fn the_nonmem_table_reads_the_running_dose_as_cut() {
 // this term matched NONMEM before #1609 too.
 #[test]
 fn analytic_time_term_matches_nonmem() {
-    assert_matches(
-        "analytic TIME",
-        TABLE_TIME,
-        &via_predict(&time_analytic()),
-        ANALYTIC_BOUND,
-        &[],
-    );
+    assert_matches("analytic TIME", TABLE_TIME, &via_predict(&time_analytic()), ANALYTIC_BOUND);
 }
 
 #[test]
 fn analytic_dual_matches_nonmem() {
-    assert_matches("analytic dual", TABLE_TIME, &via_dual(&time_analytic()), ANALYTIC_BOUND, &[]);
+    assert_matches("analytic dual", TABLE_TIME, &via_dual(&time_analytic()), ANALYTIC_BOUND);
 }
 
 // The old reader: ID 1 1.1e-1, 4 1.4e-1, 5 7.4e-2, 12 / 14 3.1e-2, 15 9.5e-2.
 #[test]
 fn ode_t_in_odes_matches_nonmem() {
-    assert_matches("ODE t", TABLE_DES, &via_predict(&des()), ODE_BOUND, RESTART);
+    assert_matches("ODE t", TABLE_DES, &via_predict(&des()), ODE_BOUND);
 }
 
 #[test]
 fn ode_dual_t_in_odes_matches_nonmem() {
-    assert_matches("ODE dual t", TABLE_DES, &via_dual(&des()), ODE_BOUND, RESTART);
+    assert_matches("ODE dual t", TABLE_DES, &via_dual(&des()), ODE_BOUND);
 }
 
 #[test]
 fn adaptive_driver_t_in_odes_matches_nonmem() {
-    assert_matches("adaptive t", TABLE_DES, &via_adaptive(&des()), ODE_BOUND, RESTART);
+    assert_matches("adaptive t", TABLE_DES, &via_adaptive(&des()), ODE_BOUND);
 }
 
 /// FOCEI at `MAXEVAL=0`: the inner optimizer finds each η̂ and the objective is scored on

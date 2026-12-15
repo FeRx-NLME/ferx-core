@@ -1174,6 +1174,59 @@ fn test_a_tie_with_an_ss_dose_follows_record_order() {
 }
 
 #[test]
+fn test_a_dose_after_a_cotimed_observation_runs_the_tie_before_it_earlier() {
+    // #2568: dose, obs, dose, obs at 12, then a dose at 24. The first observation sees the
+    // first dose only, so the first dose and it run the tie gap below 12; the second dose
+    // and the observation after it stay at 12. Down, not up: no dose then arrives later
+    // than its written TIME plus a lagtime (`nonmem_anchor/lagged_tie`).
+    let s = tie_subject(
+        "1,0,.,1,1,100,1\n1,12,.,1,1,100,1\n1,12,5,0,0,.,1\n1,12,.,1,1,50,1\n1,12,7,0,0,.,1\n\
+         1,24,.,1,1,100,1\n",
+    );
+    let down = 12.0 - RESET_TIE_GAP;
+    assert_eq!(dose_times(&s), vec![0.0, down, 12.0, 24.0]);
+    assert_eq!(s.obs_times, vec![down, 12.0]);
+    assert_eq!(s.obs_raw_times, vec![12.0, 12.0], "the written TIME is kept");
+    // `$PK` reads the moved dose at its written TIME, and the doses at and after the tie
+    // at theirs: the offset the move introduced ends at the tie.
+    assert_eq!(s.param_time_at(down), 12.0);
+    assert_eq!(s.param_time_at(12.0), 12.0);
+    assert_eq!(s.param_time_at(24.0), 24.0);
+    // A trough listed before every dose goes one ULP below the moved part, and an EVID=2
+    // row at the tie moves with that part, where the kind order had it.
+    let s = tie_subject(
+        "1,0,.,1,1,100,1\n1,12,3,0,0,.,1\n1,12,.,1,1,100,1\n1,12,.,2,1,.,2\n1,12,5,0,0,.,1\n\
+         1,12,.,1,1,50,1\n",
+    );
+    assert_eq!(dose_times(&s), vec![0.0, down, 12.0]);
+    assert_eq!(s.obs_times, vec![down.next_down(), down]);
+    assert_eq!(s.pk_only_times, vec![down]);
+    assert_eq!(s.param_time_at(down.next_down()), 12.0);
+    // The two groups are not one instant, so the implicit `(time, occasion)` residual
+    // pairing keeps them apart; the trough below pairs with the first group, one ULP
+    // above it (#3545 review, finding 3; `data-format.qmd`).
+    assert!(s.same_instant(0, 1));
+    let s3 = tie_subject(
+        "1,0,.,1,1,100,1\n1,12,3,0,0,.,1\n1,12,.,1,1,100,1\n1,12,5,0,0,.,1\n\
+         1,12,.,1,1,50,1\n1,12,7,0,0,.,1\n",
+    );
+    assert_eq!(s3.obs_times, vec![down.next_down(), down, 12.0]);
+    assert!(s3.same_instant(0, 1) && !s3.same_instant(1, 2) && !s3.same_instant(0, 2));
+    // A reset listed first at the tie moves with the part before the second dose, so the
+    // first dose does not run before it.
+    let s = tie_subject(
+        "1,0,.,1,1,100,1\n1,12,.,3,1,.,1\n1,12,.,1,1,100,1\n1,12,5,0,0,.,1\n1,12,.,1,1,50,1\n",
+    );
+    assert_eq!(s.reset_times, vec![down]);
+    assert_eq!(dose_times(&s), vec![0.0, down, 12.0]);
+    // An observation between a dose and an EVID=2 row moves nothing: the EVID=2 row does
+    // not read the state.
+    let s = tie_subject("1,0,.,1,1,100,1\n1,12,.,1,1,100,1\n1,12,5,0,0,.,1\n1,12,.,2,1,.,2\n");
+    assert_eq!(dose_times(&s), vec![0.0, 12.0]);
+    assert_eq!(s.obs_times, vec![12.0]);
+}
+
+#[test]
 fn test_a_tie_with_a_reset_is_left_alone() {
     // A reset zeroes the state at the tie, so the advance into it does not matter. A
     // reset is always the first record at its effective time (a reset co-timed with an
@@ -2162,13 +2215,14 @@ fn test_tied_resets_at_zero_at_large_time_and_back_to_back() {
     assert_eq!(zero.reset_times, vec![RESET_TIE_GAP]);
     assert_eq!(dose_times(&zero), vec![0.0, RESET_TIE_GAP]);
     // At 4e6 one ULP (9.3e-10) is above twice the gap, so `t + RESET_TIE_GAP` rounds back to
-    // `t`: the reset takes the next float instead, still after the tied observation.
+    // `t`: the reset takes the float two ULPs up instead, still after the tied observation
+    // and far enough that `same_instant` does not pair it with a record after the reset.
     let t = 4e6_f64;
     assert_eq!(t + RESET_TIE_GAP, t, "premise: the gap is below half an ULP here");
     let large = reset_window_subject(&format!(
         "1,0,0,1,100,1,1,0,0,0\n1,{t},1,0,0,2,0,0,0,0\n1,{t},0,3,0,1,1,0,0,0\n"
     ));
-    assert_eq!(large.reset_times, vec![t.next_up()]);
+    assert_eq!(large.reset_times, vec![t.next_up().next_up()]);
     // Two resets tied at one TIME run in file order, one gap apart.
     let twice = reset_window_subject(
         "1,0,0,1,100,1,1,0,0,0\n1,18,1,0,0,2,0,0,0,0\n1,18,0,3,0,1,1,0,0,0\n\
@@ -2182,20 +2236,26 @@ fn test_tied_resets_at_zero_at_large_time_and_back_to_back() {
 #[test]
 fn test_a_tie_after_a_restart_at_large_time_lands_after_the_tied_record() {
     // Audit A1 of #3470. After a restart the offset is rounded, so `time + offset` can miss
-    // its target. Here, at engine 4.5e6, the tie's target is the float after the tied
-    // observation, and `21.65… + (target − 21.65…)` rounds back onto the observation.
-    // The observation at the same written TIME after the reset must not sort before it.
-    let p = 4499983.997922942_f64;
-    let t = 21.65026708925143_f64;
-    let s = reset_window_subject(&format!(
-        "1,0,0,1,100,1,1,0,0,0\n1,{p},1,0,0,2,0,0,0,0\n1,0,0,4,100,1,1,0,0,0\n\
-         1,{t},1,0,0,2,0,0,0,0\n1,{t},0,3,0,1,1,0,0,0\n1,{t},1,0,0,2,0,0,0,0\n"
-    ));
-    let tied = s.obs_times[1];
-    let reset = s.reset_times[1];
-    assert_eq!(tied, t + (p + 1.0), "premise: the restart offset");
-    assert!(reset > tied, "reset {reset} must follow the tied record {tied}");
-    assert!(s.obs_times[2] >= reset, "row after the reset at {} < {reset}", s.obs_times[2]);
+    // its target. In the first case, at engine 4.5e6, the old one-ULP target rounded back
+    // onto the tied observation. In the second (#3597 review r1, row 1) the restart offset
+    // sits just below the binade 2^22, and `t + (target − t)` ties down one ULP from the
+    // two-ULP target, onto the floor: only the loop moves the reset off it. Either way the
+    // observation at the same written TIME after the reset must not sort before it or be
+    // the same instant as the tied one.
+    for (p, t) in
+        [(4499983.997922942_f64, 21.65026708925143_f64), (4194302.9999999986, 21.00000000046566)]
+    {
+        let s = reset_window_subject(&format!(
+            "1,0,0,1,100,1,1,0,0,0\n1,{p},1,0,0,2,0,0,0,0\n1,0,0,4,100,1,1,0,0,0\n\
+             1,{t},1,0,0,2,0,0,0,0\n1,{t},0,3,0,1,1,0,0,0\n1,{t},1,0,0,2,0,0,0,0\n"
+        ));
+        let tied = s.obs_times[1];
+        let reset = s.reset_times[1];
+        assert_eq!(tied, t + (p + 1.0), "premise: the restart offset");
+        assert!(reset > tied, "reset {reset} must follow the tied record {tied}");
+        assert!(s.obs_times[2] >= reset, "row after the reset at {} < {reset}", s.obs_times[2]);
+        assert!(!s.same_instant(1, 2), "{tied} and {} straddle the reset", s.obs_times[2]);
+    }
 }
 
 #[test]
@@ -5586,6 +5646,275 @@ fn an_off_row_stops_the_rest_of_an_addl_train() {
     assert_eq!(got, [(0.0, 3.0), (2.0, 3.0), (4.0, 3.0), (6.0, 3.0)]);
 }
 
+/// Reads `rows` (under [`TOGGLE_HEAD`]) with CMT 3 routed to a count endpoint.
+fn toggled_count(rows: &str) -> crate::types::Subject {
+    let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
+    let routing = ObsRouting { count: [3].into_iter().collect(), ..Default::default() };
+    read_nonmem_csv_routed(f.path(), None, None, &[], None, None, &routing, &[])
+        .unwrap()
+        .0
+        .subjects
+        .remove(0)
+}
+
+fn count_times(s: &crate::types::Subject) -> Vec<f64> {
+    s.obs_records
+        .iter()
+        .map(|r| match r {
+            crate::types::ObsRecord::Count { time, .. } => *time,
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+/// #2568: a non-Gaussian record reads the state as an observation does, so a count row
+/// listed before a co-timed dose goes below it when an on/off row shares the tie too.
+#[test]
+fn a_count_record_before_a_dose_at_a_toggle_tie_stays_before_it() {
+    let s = toggled_count("1,0,.,1,100,1,1\n1,4,1,0,.,3,0\n1,4,.,1,20,2,1\n1,4,.,2,.,-2,1\n");
+    assert_eq!(s.doses[1].time, 4.0);
+    assert!(count_times(&s)[0] < 4.0, "{:?}", count_times(&s));
+    // Listed after the dose, it reads the dose, and stays before the off row after it.
+    let s = toggled_count("1,0,.,1,100,1,1\n1,4,.,1,20,2,1\n1,4,1,0,.,3,0\n1,4,.,2,.,-2,1\n");
+    assert_eq!(count_times(&s), [4.0]);
+    assert!(s.pk_only_times.iter().any(|&t| t > 4.0), "the off row goes above the tie");
+}
+
+/// #2568 outside a toggle tie: a count row before every co-timed dose goes one ULP below
+/// the tie, and one between two doses runs with the first the tie gap below the second.
+#[test]
+fn a_count_record_follows_file_order_at_a_dose_tie() {
+    let s = toggled_count("1,0,.,1,100,1,1\n1,4,1,0,.,3,0\n1,4,.,1,20,1,1\n");
+    assert_eq!(count_times(&s), [4.0_f64.next_down()]);
+    assert_eq!(s.doses[1].time, 4.0, "no dose moves for a record before every dose");
+    let s = toggled_count("1,0,.,1,100,1,1\n1,4,.,1,20,1,1\n1,4,1,0,.,3,0\n1,4,.,1,20,1,1\n");
+    assert_eq!(count_times(&s), [4.0 - RESET_TIE_GAP]);
+    assert_eq!(dose_times(&s), [0.0, 4.0 - RESET_TIE_GAP, 4.0]);
+    // One before every dose goes one ULP below the part that moves.
+    let s = toggled_count(
+        "1,0,.,1,100,1,1\n1,4,1,0,.,3,0\n1,4,.,1,20,1,1\n1,4,1,0,.,3,0\n1,4,.,1,20,1,1\n",
+    );
+    let down = 4.0 - RESET_TIE_GAP;
+    assert_eq!(count_times(&s), [down.next_down(), down]);
+}
+
+/// Reads `rows` (under [`TOGGLE_HEAD`]) with CMT 3 routed by `routing`.
+fn routed(rows: &str, routing: &ObsRouting) -> Result<crate::types::Subject, String> {
+    let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
+    read_nonmem_csv_routed(f.path(), None, None, &[], None, None, routing, &[])
+        .map(|(mut pop, _)| pop.subjects.remove(0))
+}
+
+fn record_times(s: &crate::types::Subject) -> Vec<f64> {
+    s.obs_records.iter().map(record_time).collect()
+}
+
+/// #3593: a non-Gaussian record listed after a co-timed reset and before a dose reads
+/// the reset. The record and the reset run `RESET_TIE_GAP` below the tie and the dose
+/// stays at it. On `main` the reset stayed at the tie, after the record. One ULP below
+/// would not do: the engines read a hazard there from the state after the dose.
+/// With a Gaussian observation listed first, the observation and the reset go one ULP
+/// below the record; on `main` all three shared the record's time.
+#[test]
+fn a_record_between_a_reset_and_a_dose_reads_the_reset() {
+    let down = 4.0 - RESET_TIE_GAP;
+    for routing in [
+        ObsRouting { count: [3].into_iter().collect(), ..Default::default() },
+        ObsRouting { discrete: [3].into_iter().collect(), ..Default::default() },
+        #[cfg(feature = "survival")]
+        ObsRouting { tte: [3].into_iter().collect(), ..Default::default() },
+    ] {
+        let rows = "1,0,.,1,100,1,1\n1,4,.,3,.,1,1\n1,4,1,0,.,3,0\n1,4,.,1,20,1,1\n\
+                    1,6,10,0,.,1,0\n";
+        let s = routed(rows, &routing).unwrap();
+        assert_eq!(record_times(&s), [down], "{routing:?}");
+        assert_eq!(s.reset_times, [down], "{routing:?}");
+        assert_eq!(dose_times(&s), [0.0, 4.0], "{routing:?}");
+        // The moved reset keeps its written `TIME` for `$PK`, and so does the tie.
+        for row in [(down, 4.0), (4.0, 4.0)] {
+            assert!(s.reset_period_times.contains(&row), "{routing:?} {:?}", s.reset_period_times);
+        }
+        let rows = "1,0,.,1,100,1,1\n1,4,.,3,.,1,1\n1,4,0.5,0,.,1,0\n1,4,1,0,.,3,0\n\
+                    1,4,.,1,20,1,1\n";
+        let s = routed(rows, &routing).unwrap();
+        assert_eq!(record_times(&s), [down], "{routing:?}");
+        assert_eq!(s.obs_times, [down.next_down()], "{routing:?}");
+        assert_eq!(s.reset_times, [down.next_down()], "{routing:?}");
+    }
+}
+
+/// #3593: a dose of amount 0 without `SS` delivers no mass, so it does not hold a record
+/// listed after it at the tie: the record goes one ULP below the tie, as before a dose,
+/// and no dose moves. An `EVID=4` row with an empty `AMT` adds such a dose: after a
+/// trough, the #3470 shift puts the reset and the rows after it at `T`, and an observation
+/// between the reset and a dose then goes one ULP below `T` with the reset. A count there
+/// would go `RESET_TIE_GAP` below `T` with the reset, onto the trough, so it is refused, as
+/// is the observation once the reset row carries mass.
+#[test]
+fn a_zero_amount_dose_is_not_a_dose_before_the_record() {
+    let count = ObsRouting { count: [3].into_iter().collect(), ..Default::default() };
+    for cmt in [1, 3] {
+        let times = |s: &crate::types::Subject| match cmt {
+            1 => s.obs_times.clone(),
+            _ => record_times(s),
+        };
+        let rows = format!("1,0,.,1,100,1,1\n1,4,.,1,0,1,1\n1,4,6,0,.,{cmt},0\n1,4,.,1,20,1,1\n");
+        let s = routed(&rows, &count).unwrap_or_else(|e| panic!("CMT {cmt}: {e}"));
+        assert_eq!(times(&s), [4.0_f64.next_down()], "CMT {cmt}");
+        assert_eq!(dose_times(&s), [0.0, 4.0, 4.0], "CMT {cmt}");
+        let rows = |amt: &str| {
+            format!(
+                "1,0,.,1,100,1,1\n1,4,5,0,.,{cmt},0\n1,4,.,4,{amt},1,1\n1,4,6,0,.,{cmt},0\n\
+                 1,4,.,1,20,1,1\n"
+            )
+        };
+        if cmt == 1 {
+            let s = routed(&rows("."), &count).unwrap();
+            let t = *dose_times(&s).last().unwrap();
+            assert_eq!(t, 4.0 + ((4.0 + RESET_TIE_GAP) - 4.0), "the #3470 shift");
+            assert_eq!(times(&s), [4.0, t.next_down()]);
+            assert_eq!(s.reset_times, [t.next_down()]);
+        } else {
+            let err = routed(&rows("."), &count).unwrap_err();
+            assert!(err.starts_with("E_TIE_TOO_CLOSE"), "{err}");
+        }
+        let err = routed(&rows("20"), &count).unwrap_err();
+        assert!(err.starts_with("E_TIE_TOO_CLOSE"), "CMT {cmt}: {err}");
+    }
+    // A steady-state dose of 0 resets the system, so it still counts before the
+    // observation: the observation runs with it, the tie gap below the later dose.
+    let f = write_csv(
+        "ID,TIME,DV,EVID,AMT,CMT,MDV,SS,II\n1,0,.,1,100,1,1,0,0\n1,4,.,1,0,1,1,1,12\n\
+         1,4,5,0,.,1,0,0,0\n1,4,.,1,20,1,1,0,0\n",
+    );
+    let s = read_nonmem_csv(f.path(), None, None).unwrap().subjects.remove(0);
+    assert_eq!(s.obs_times, [4.0 - RESET_TIE_GAP]);
+    assert_eq!(dose_times(&s), [0.0, 4.0 - RESET_TIE_GAP, 4.0]);
+}
+
+/// #3593: from `TIME` 2^19 one ULP exceeds `RESET_TIE_GAP`, so the gap below a group
+/// rounds to one ULP, and `same_instant` paired the observations of two groups. The
+/// groups are now at least two ULPs apart.
+#[test]
+fn interleaved_groups_stay_two_ulps_apart_at_large_times() {
+    for t in [524_288.0_f64, 1e6] {
+        let rows =
+            format!("1,0,.,1,100,1,1\n1,{t},.,1,20,1,1\n1,{t},5,0,.,1,0\n1,{t},.,1,20,1,1\n1,{t},6,0,.,1,0\n");
+        let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
+        let s = read_nonmem_csv(f.path(), None, None).unwrap().subjects.remove(0);
+        assert!(t.next_up() - t > RESET_TIE_GAP, "premise at {t}: one ULP exceeds the gap");
+        assert_eq!(s.obs_times, [t.next_down().next_down(), t], "{t}");
+        assert!(!s.same_instant(0, 1), "{t}");
+    }
+}
+
+/// Asserts the `E_TIE_TOO_CLOSE` text for an event written within the gap before the tie
+/// at `TIME` 4, and not the reset text.
+fn assert_too_close_before(err: &str) {
+    assert!(err.starts_with("E_TIE_TOO_CLOSE"), "{err}");
+    assert!(err.contains("at `TIME` 4 a dose is listed after a co-timed record"), "{err}");
+    assert!(err.contains("runs the records before that dose up to 1.0e-10 earlier"), "{err}");
+    assert!(err.contains("was written within 1.0e-10 before 4."), "{err}");
+    assert!(err.contains("Round the two `TIME`s apart or onto one value."), "{err}");
+    assert!(!err.contains("either side") && !err.contains("reset"), "{err}");
+}
+
+/// The part of a #2568 tie that moves down may not reach another event of the subject:
+/// an observation 5e-11 before the tie would then run after the moved dose. Nothing
+/// moves above the tie, so one 5e-11 after it is read where it is written (#3593).
+#[test]
+fn a_tie_whose_moved_part_would_pass_another_event_is_refused() {
+    let tie = "1,4,.,1,20,1,1\n1,4,5,0,.,1,0\n1,4,.,1,20,1,1\n";
+    let rows = format!("1,0,.,1,100,1,1\n1,3.99999999995,6,0,.,1,0\n{tie}");
+    let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
+    assert_too_close_before(&read_nonmem_csv(f.path(), None, None).unwrap_err());
+    let rows = format!("1,0,.,1,100,1,1\n{tie}1,4.00000000005,6,0,.,1,0\n");
+    let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
+    let s = read_nonmem_csv(f.path(), None, None).unwrap().subjects.remove(0);
+    assert_eq!(s.obs_times, [4.0 - RESET_TIE_GAP, 4.00000000005]);
+    assert_eq!(dose_times(&s), [0.0, 4.0 - RESET_TIE_GAP, 4.0]);
+    // In a period that restarts `TIME`, the message names the `TIME` as written, not the
+    // engine time the restart shifted it to.
+    let rows =
+        format!("1,0,.,1,100,1,1\n1,5,1,0,.,1,0\n1,0,.,3,.,1,1\n1,3.99999999995,6,0,.,1,0\n{tie}");
+    let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
+    assert_too_close_before(&read_nonmem_csv(f.path(), None, None).unwrap_err());
+}
+
+/// #3593: a trough, then a reset at the same `TIME`, puts the reset and the rows after it
+/// `RESET_TIE_GAP` later (#3470). Records between the reset and a later dose there would
+/// have to run that gap earlier again, back onto the trough. That is refused with its own
+/// text: the two rows are written at one `TIME`, so rounding them apart is no advice.
+#[test]
+fn a_tie_that_would_reach_back_past_a_shifted_reset_is_refused_as_such() {
+    let count = ObsRouting { count: [3].into_iter().collect(), ..Default::default() };
+    for (cmt, amt) in [(1, "20"), (3, "20"), (3, ".")] {
+        let rows = format!(
+            "1,0,.,1,100,1,1\n1,4,5,0,.,{cmt},0\n1,4,.,4,{amt},1,1\n1,4,6,0,.,{cmt},0\n\
+             1,4,.,1,20,1,1\n"
+        );
+        let err = routed(&rows, &count).unwrap_err();
+        let case = format!("CMT {cmt} AMT {amt}: {err}");
+        assert!(err.starts_with("E_TIE_TOO_CLOSE"), "{case}");
+        assert!(err.contains("at `TIME` 4 a reset is listed after another record"), "{case}");
+        assert!(err.contains("runs the reset and the rows after it 1.0e-10 later."), "{case}");
+        assert!(err.contains("would have to run 1.0e-10 earlier, back onto the"), "{case}");
+        assert!(err.contains("cannot order the rows between the reset and the dose."), "{case}");
+        assert!(err.contains("Give the reset its own `TIME`."), "{case}");
+        assert!(!err.contains("Round the two"), "{case}");
+    }
+    // A dose with an amount between the reset and the observation refuses it as well: the
+    // reset row adds no dose and the record is Gaussian (#3597 review r2, row 3).
+    let rows = "1,0,.,1,100,1,1\n1,4,5,0,.,1,0\n1,4,.,3,.,1,1\n1,4,.,1,20,1,1\n1,4,6,0,.,1,0\n\
+                1,4,.,1,20,1,1\n";
+    let err = routed(rows, &count).unwrap_err();
+    assert!(err.contains("at `TIME` 4 a reset is listed after another record"), "{err}");
+    // From `TIME` 2^19 the shift is two ULPs, not the gap, and the message says so
+    // (#3597 review r1, row 4).
+    let t = 1e6_f64;
+    let rows = format!(
+        "1,0,.,1,100,1,1\n1,{t},5,0,.,3,0\n1,{t},.,4,.,1,1\n1,{t},6,0,.,3,0\n1,{t},.,1,20,1,1\n"
+    );
+    let err = routed(&rows, &count).unwrap_err();
+    assert!(err.contains("runs the reset and the rows after it 2.3e-10 later."), "{err}");
+    assert!(err.contains("would have to run 3.5e-10 earlier, back onto the"), "{err}");
+}
+
+/// The span `E_TIE_TOO_CLOSE` names is the one the groups move: one gap per group, at
+/// least two ULPs each, so with two groups below the tie an event 1.5e-10 before it is
+/// refused, and the message says 2.0e-10, not the single gap (#3597 review r1, row 2).
+#[test]
+fn a_tie_too_close_names_the_span_its_groups_move() {
+    let tie = "1,4,.,1,20,1,1\n1,4,5,0,.,1,0\n1,4,.,1,20,1,1\n1,4,6,0,.,1,0\n1,4,.,1,20,1,1\n";
+    let rows = format!("1,0,.,1,100,1,1\n1,3.99999999985,7,0,.,1,0\n{tie}");
+    let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
+    let err = read_nonmem_csv(f.path(), None, None).unwrap_err();
+    assert!(err.contains("runs the records before that dose up to 2.0e-10 earlier"), "{err}");
+    assert!(err.contains("was written within 2.0e-10 before 4."), "{err}");
+}
+
+/// An observation between two doses at a tie that also holds an on/off row is refused:
+/// the on/off pass cannot place it between the doses, and the #2568 pass would move a
+/// dose away from the off row's place, so it would read both doses (#3545 review,
+/// finding 2). Listed after both doses, nothing needs a group and the tie is read.
+#[test]
+fn an_interleaved_tie_with_an_off_row_is_refused() {
+    let tie = |mid: &str, last: &str| {
+        format!(
+            "{TOGGLE_HEAD}1,0,.,1,100,1,1\n1,4,.,1,20,2,1\n{mid}1,4,.,1,20,2,1\n{last}\
+             1,4,.,2,.,-2,1\n1,6,10,0,.,1,0\n"
+        )
+    };
+    let f = write_csv(&tie("1,4,5,0,.,1,0\n", ""));
+    let err = read_nonmem_csv(f.path(), None, None).unwrap_err();
+    assert!(err.starts_with("E_CMT_TOGGLE_TIE"), "{err}");
+    assert!(err.contains("at `TIME` 4 a dose is listed after"), "{err}");
+    assert!(err.contains("Give the on/off row its own `TIME`"), "{err}");
+    let f = write_csv(&tie("", "1,4,5,0,.,1,0\n"));
+    let s = read_nonmem_csv(f.path(), None, None).unwrap().subjects.remove(0);
+    assert_eq!(dose_times(&s), [0.0, 4.0, 4.0]);
+}
+
 #[test]
 fn a_toggle_no_timeline_can_place_is_refused() {
     let between_doses = "1,4,.,1,20,1,1\n1,4,.,2,.,-2,1\n1,4,.,1,20,2,1\n1,8,10,0,.,1,0\n";
@@ -6085,4 +6414,302 @@ fn remap_onto_a_surviving_exact_target_is_refused() {
         err.contains("renaming to `WT` collides — the dataset already has a `WT` column"),
         "{err}"
     );
+}
+
+// ── #3531: a listed covariate name through `column_match` ──
+
+fn read_listed(csv: &str, cols: &[&str]) -> Result<Population, String> {
+    let f = write_csv(csv);
+    read_nonmem_csv(f.path(), Some(cols), None)
+}
+
+#[test]
+fn listed_covariate_matching_two_headers_by_case_alone_is_refused() {
+    // Regression (#3531): `Some(["WT"])` over `Wt,wT` bound `Wt`, and over `wT,Wt`
+    // bound `wT`: the first case-insensitive match, so header order chose the
+    // column. `WT` is the upper spelling of both, spelt as neither. Mutation:
+    // restore `col_idx_cs(name).or_else(col_idx_ci(name))` → `Ok`, WT read from
+    // the first header → red.
+    for csv in [
+        "ID,TIME,DV,EVID,AMT,Wt,wT\n1,0,.,1,100,70,80\n1,1,5.0,0,.,70,80\n",
+        "ID,TIME,DV,EVID,AMT,wT,Wt\n1,0,.,1,100,80,70\n1,1,5.0,0,.,80,70\n",
+    ] {
+        let err = read_listed(csv, &["WT"]).unwrap_err();
+        assert!(err.starts_with("E_DATA_AMBIGUOUS_COLUMN:"), "{err}");
+        assert!(err.contains("covariate column `WT`"), "{err}");
+        assert!(err.contains("`Wt` and `wT`"), "{err}");
+    }
+}
+
+#[test]
+fn listed_covariate_spelt_as_written_reads_its_header_over_a_twin() {
+    // Negatives (agree with the old code): `WT` is spelt as written in both header
+    // orders, so it reads `WT`'s values, never `wt`'s.
+    for csv in [
+        "ID,TIME,DV,EVID,AMT,WT,wt\n1,0,.,1,100,70,80\n1,1,5.0,0,.,70,80\n",
+        "ID,TIME,DV,EVID,AMT,wt,WT\n1,0,.,1,100,80,70\n1,1,5.0,0,.,80,70\n",
+    ] {
+        let pop = read_listed(csv, &["WT"]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(pop.subjects[0].covariates["WT"], 70.0, "{csv}");
+        assert!(!pop.subjects[0].covariates.contains_key("wt"), "{csv}");
+    }
+}
+
+#[test]
+fn mixed_case_listed_covariate_no_longer_reads_an_upper_case_header() {
+    // The narrowing (#3531, rule (a), decision D1): `Wt` is neither the all-upper
+    // nor the all-lower spelling of `WT` or `wt`, so over `WT,wt` it reads no
+    // header and is dropped. The old case-insensitive fallback bound `WT`.
+    let csv = "ID,TIME,DV,EVID,AMT,WT,wt\n1,0,.,1,100,70,80\n1,1,5.0,0,.,70,80\n";
+    let pop = read_listed(csv, &["Wt"]).unwrap_or_else(|e| panic!("{e}"));
+    let cov = &pop.subjects[0].covariates;
+    assert!(!cov.contains_key("WT") && !cov.contains_key("wt") && !cov.contains_key("Wt"));
+    assert!(pop.covariate_names.is_empty(), "{:?}", pop.covariate_names);
+
+    // An all-upper name still reads a lone mixed-case header.
+    let lone = "ID,TIME,DV,EVID,AMT,Wt\n1,0,.,1,100,70\n1,1,5.0,0,.,70\n";
+    let pop = read_listed(lone, &["WT"]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pop.subjects[0].covariates["Wt"], 70.0, "`WT` reads the lone `Wt`");
+}
+
+#[test]
+fn model_extra_the_caller_did_not_list_still_binds_only_its_exact_case() {
+    // #1946 kept under #3531: an `extra_columns` name the caller did not list is
+    // exact-only, so `WT` does not read a lone `wt`, although `column_match` would
+    // resolve it. Mutation: send extras through `header_match` → binds `wt` → red.
+    let csv = "ID,TIME,DV,EVID,AMT,AGE,wt\n1,0,.,1,100,40,70\n1,1,5.0,0,.,40,70\n";
+    let f = write_csv(csv);
+    let read = |listed: &[&str]| {
+        read_nonmem_csv_routed_from(
+            CsvInput::Path(f.path()),
+            Some(listed),
+            None,
+            &["WT".to_string()],
+            None,
+            None,
+            &ObsRouting::default(),
+            &[],
+        )
+        .map(|(pop, _)| pop)
+        .unwrap_or_else(|e| panic!("{e}"))
+    };
+    let pop = read(&["AGE"]);
+    let cov = &pop.subjects[0].covariates;
+    assert_eq!(cov["AGE"], 40.0);
+    assert!(!cov.contains_key("wt") && !cov.contains_key("WT"), "{cov:?}");
+
+    // Listed by the caller, the same name reads by the rule.
+    assert_eq!(read(&["AGE", "WT"]).subjects[0].covariates["wt"], 70.0);
+}
+
+#[test]
+fn declared_covariate_over_case_twins_keeps_the_strict_missing_column_error() {
+    // #3551 review r1 finding 1: a declared `[covariates]` name is exact-only, so
+    // `WT` over `Wt,wT` is refused by the strict table check
+    // (`ERR_COV_MISSING_COLUMNS`, coded `E_MISSING_COVARIATE`), the same as over a
+    // lone `wt` — not by `E_DATA_AMBIGUOUS_COLUMN`. Mutation: drop the declared
+    // clause from `exact_only` → `E_DATA_AMBIGUOUS_COLUMN` → red.
+    let decls = vec![CovariateDecl {
+        levels: None,
+        name: "WT".to_string(),
+        kind: CovariateKind::Continuous,
+    }];
+    for csv in [
+        "ID,TIME,DV,EVID,AMT,Wt,wT\n1,0,.,1,100,70,80\n1,1,5.0,0,.,70,80\n",
+        "ID,TIME,DV,EVID,AMT,wt\n1,0,.,1,100,70\n1,1,5.0,0,.,70\n",
+    ] {
+        let f = write_csv(csv);
+        let err = read_nonmem_csv_with_covariates(f.path(), &decls, &[], None).unwrap_err();
+        assert!(err.starts_with(ERR_COV_MISSING_COLUMNS), "{err}");
+        assert!(!err.contains("E_DATA_AMBIGUOUS_COLUMN"), "{err}");
+    }
+}
+
+/// A reset tied with an earlier record runs `RESET_TIE_GAP` after it (#3470). From `TIME`
+/// 2^19 that gap rounds to one ULP, where `same_instant` would pair the record before the
+/// reset with one after it, across the reset; the shift is at least two ULPs (#3593).
+#[test]
+fn a_reset_shifted_past_its_tie_is_not_the_same_instant_at_large_times() {
+    for t in [4.0_f64, 524_288.0, 1e6] {
+        let rows = format!("1,0,.,1,100,1,1\n1,{t},5,0,.,1,0\n1,{t},.,3,.,1,1\n1,{t},6,0,.,1,0\n");
+        let f = write_csv(&format!("{TOGGLE_HEAD}{rows}"));
+        let s = read_nonmem_csv(f.path(), None, None).unwrap().subjects.remove(0);
+        let after = (t + RESET_TIE_GAP).max(t.next_up().next_up());
+        assert_eq!(s.obs_times, [t, after], "{t}");
+        assert_eq!(s.reset_times, [after], "{t}");
+        assert!(!s.same_instant(0, 1), "{t}");
+    }
+    assert_eq!(524_288.0_f64 + RESET_TIE_GAP, 524_288.0_f64.next_up(), "premise: one ULP");
+}
+
+/// #3586: each endpoint record carries the `OCC` of its own data row, parallel to
+/// `obs_records`: an interval-censored event the right bound's (not the left's), a
+/// right-censor flushed at the end its own row's, and no labels without the column.
+///
+/// Dies on: the labels read from a neighbouring row; the interval read at its left
+/// bound; the column ignored.
+#[cfg(feature = "survival")]
+#[test]
+fn endpoint_records_carry_their_own_rows_occasion() {
+    use crate::types::ObsRecord;
+    let tte: HashSet<usize> = [5].into_iter().collect();
+    let binary: HashSet<usize> = [3].into_iter().collect();
+    let csv = "ID,TIME,DV,EVID,MDV,AMT,CMT,OCC\n\
+               1,0,.,1,1,100,1,1\n\
+               1,1,5.0,0,0,.,1,1\n\
+               1,2,1,0,0,.,3,1\n\
+               1,4,0,0,0,.,5,2\n\
+               1,6,2,0,0,.,5,3\n\
+               1,7,0,0,0,.,3,4\n\
+               1,8,0,0,0,.,5,5\n";
+    let f = write_csv(csv);
+    let read = |iov: Option<&str>| {
+        read_nonmem_csv_routed(
+            f.path(),
+            None,
+            None,
+            &[],
+            iov,
+            None,
+            &ObsRouting::tte_and_discrete(&tte, &binary),
+            &[],
+        )
+        .unwrap()
+        .0
+    };
+    let pop = read(Some("OCC"));
+    let s = &pop.subjects[0];
+    let kinds: Vec<(usize, f64)> = s.obs_records.iter().map(ObsRecord::cmt_and_time).collect();
+    assert_eq!(kinds, [(3, 2.0), (5, 6.0), (3, 7.0), (5, 8.0)], "premise: record order");
+    assert_eq!(s.endpoint_occasions, [1, 3, 4, 5]);
+    assert!(read(None).subjects[0].endpoint_occasions.is_empty());
+}
+
+/// #3612, #3611: the clocks across a restart at every tie order. An `EVID=3` or `EVID=4` restart
+/// at written 0 after a period ending at 24, followed by every ordered subset of the other tie
+/// rows (observation, dose, another reset) at written 0, then a sample, a dose and a sample.
+/// The oracle reads only file positions and written times: `[odes]` `TAFD` counts from the
+/// restart period's first dose (`NaN` when it has none); the sdtab `TAD` from the period's last
+/// dose listed before the sample (`NaN` when none); the sdtab `TAFD` per occasion. Mutations:
+/// `period_bounds` comparing `Lt` (a tied dose falls out of its period); the restart flag not
+/// permuted with the resets.
+#[test]
+fn restart_tie_orders_match_a_file_order_oracle() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum R {
+        Obs,
+        Dose,
+        Reset,
+        ResetDose,
+    }
+    fn row(r: R, t: f64) -> String {
+        match r {
+            R::Obs => format!("1,{t},1,0,0,2,0\n"),
+            R::Dose => format!("1,{t},0,1,100,1,1\n"),
+            R::Reset => format!("1,{t},0,3,0,1,1\n"),
+            R::ResetDose => format!("1,{t},0,4,100,1,1\n"),
+        }
+    }
+    fn perms(items: &[R], k: usize) -> Vec<Vec<R>> {
+        if k == 0 {
+            return vec![vec![]];
+        }
+        let mut out = vec![];
+        for (i, &x) in items.iter().enumerate() {
+            let rest: Vec<R> =
+                items.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, &y)| y).collect();
+            for mut p in perms(&rest, k - 1) {
+                p.insert(0, x);
+                out.push(p);
+            }
+        }
+        out
+    }
+    let is_reset = |r: R| matches!(r, R::Reset | R::ResetDose);
+    let is_dose = |r: R| matches!(r, R::Dose | R::ResetDose);
+    let (mut files, mut refused, mut checked) = (0, 0, 0);
+    for opener in [R::Reset, R::ResetDose] {
+        let others: Vec<R> = [R::Obs, R::Dose, R::Reset, R::ResetDose]
+            .into_iter()
+            .filter(|&r| r != opener)
+            .collect();
+        for k in 0..=3 {
+            for tail in perms(&others, k) {
+                let mut rows: Vec<(R, f64)> = vec![(R::Dose, 0.0), (R::Obs, 12.0), (R::Obs, 24.0)];
+                rows.push((opener, 0.0));
+                rows.extend(tail.iter().map(|&r| (r, 0.0)));
+                rows.extend([(R::Obs, 6.0), (R::Dose, 9.0), (R::Obs, 10.0)]);
+                let csv: String = rows.iter().map(|&(r, t)| row(r, t)).collect();
+                files += 1;
+                let mut f = tempfile::NamedTempFile::new().unwrap();
+                use std::io::Write;
+                write!(f, "ID,TIME,DV,EVID,AMT,CMT,MDV\n{csv}").unwrap();
+                let s = match read_nonmem_csv(f.path(), None, None) {
+                    Ok(mut p) => p.subjects.remove(0),
+                    Err(e) => {
+                        assert!(e.to_string().contains("E_TIE"), "{e}\n{csv}");
+                        refused += 1;
+                        continue;
+                    }
+                };
+                assert_eq!(s.restart_times.len(), 1, "one restart:\n{csv}");
+                let restart = 3; // file position of the opener
+                let obs_rows: Vec<usize> =
+                    (0..rows.len()).filter(|&i| rows[i].0 == R::Obs).collect();
+                assert_eq!(s.obs_times.len(), obs_rows.len());
+                for (j, &i) in obs_rows.iter().enumerate() {
+                    let w = rows[i].1;
+                    let (ps, pe) = if i >= restart { (restart, rows.len()) } else { (0, restart) };
+                    let pdoses: Vec<usize> = (ps..pe).filter(|&p| is_dose(rows[p].0)).collect();
+                    // [odes] TAFD: the period's first dose (any position), NaN if none.
+                    let o_tafd = pdoses.first().map_or(f64::NAN, |&p| w - rows[p].1);
+                    // sdtab TAFD: the occasion's first dose, searched from the latest reset at or
+                    // before the sample to the end of its restart period. Not bounded at a later
+                    // non-restart reset: before an occasion's first dose the sdtab reads the next
+                    // occasion's dose in the same period, as before #3612 (2 cells here, a sample
+                    // between the restarting `EVID=3` and a tied non-restart `EVID=4`).
+                    let os = (0..=i).rev().find(|&p| is_reset(rows[p].0)).unwrap_or(0);
+                    let s_tafd =
+                        (os..pe).find(|&p| is_dose(rows[p].0)).map_or(f64::NAN, |p| w - rows[p].1);
+                    // sdtab TAD: last period dose listed before the sample, NaN if none.
+                    let s_tad = pdoses
+                        .iter()
+                        .filter(|&&p| p < i)
+                        .last()
+                        .map_or(f64::NAN, |&p| w - rows[p].1);
+                    let t = s.obs_times[j];
+                    for (got, want, what) in [
+                        (t - s.segment_tafd_anchor(t), o_tafd, "[odes] TAFD"),
+                        (s.sdtab_tafd_at(t), s_tafd, "sdtab TAFD"),
+                        (s.sdtab_tad_at(t), s_tad, "sdtab TAD"),
+                    ] {
+                        let ok =
+                            if want.is_nan() { got.is_nan() } else { (got - want).abs() <= 1e-9 };
+                        checked += 1;
+                        assert!(ok, "{what} row {i}: got {got}, oracle {want}\n{csv}");
+                    }
+                }
+            }
+        }
+    }
+    // 32 files (two openers × every ordered subset of the other three tie rows); the one
+    // `E_TIE` refusal is the reader's own (#3470). 435 values checked, measured.
+    assert_eq!((files, refused, checked), (32, 1, 435));
+}
+
+/// #3612: `Subject::restart_times` is taken from the final `reset_times`. In
+/// `reset_trough_tie.csv` subject 6 restarts at a reset tied with a sample, which a later pass
+/// moves one ULP (#2728); a restart time captured when the row was read misses it. The sample
+/// listed between the restarting `EVID=3` and the period's first dose has no `TAD` (main read
+/// 32 h, counted back across the gap into period 1).
+#[test]
+fn restart_times_track_a_moved_reset() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../nonmem_anchor/reset_trough_tie.csv");
+    let pop = read_nonmem_csv(&path, None, None).expect("reads");
+    let s = pop.subjects.iter().find(|s| s.id == "6").expect("subject 6");
+    assert_eq!(s.restart_times.len(), 1, "one restart: {:?}", s.reset_times);
+    assert!(s.reset_times.iter().any(|r| r.to_bits() == s.restart_times[0].to_bits()));
+    assert!(s.sdtab_tad_at(s.obs_times[3]).is_nan(), "row 3: {}", s.sdtab_tad_at(s.obs_times[3]));
+    assert_eq!(s.sdtab_tad_at(s.obs_times[4]), 1.0, "after the period's dose");
 }

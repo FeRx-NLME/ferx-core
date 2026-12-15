@@ -6,7 +6,7 @@
 //! | method | order (embedded) | stages | use for |
 //! |---|---|---|---|
 //! | [`OdeMethod::Rosenbrock23`] | 2(3) | 3 | crude tolerances, very rough / discontinuous problems |
-//! | [`OdeMethod::Rodas4`] | 4(3) | 6 | the stiff workhorse at PK tolerances (1e-6 … 1e-9) |
+//! | [`OdeMethod::Rodas4`] | 4(3) | 6 | the stiff workhorse at PK tolerances (1e-6 … 1e-8) |
 //! | [`OdeMethod::Rodas5P`] | 5(4) | 8 | tight tolerances (≤ 1e-9), the FOCEI-OFV-matching regime |
 //!
 //! # Why Rosenbrock and not BDF / ESDIRK / Radau

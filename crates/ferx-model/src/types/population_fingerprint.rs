@@ -363,6 +363,7 @@ fn subject_print(s: &Subject, occasions_derived: bool) -> SubjectPrint {
         reset_period_times,
         pk_only_covariates,
         reset_times,
+        restart_times,
         reset_covariates,
         cmt_toggles,
         cens,
@@ -377,7 +378,16 @@ fn subject_print(s: &Subject, occasions_derived: bool) -> SubjectPrint {
         pk_only_occasions,
         fremtype,
         obs_records,
+        // Where each record sits in the file (#3591), for reporting only: no fit reads
+        // it, and hashing it would make every bundle saved before it unverifiable.
+        obs_rows: _,
+        record_rows: _,
         endpoint_covariates,
+        // The data row behind each record is also a pk-only row, whose label
+        // `pk_only_occasions` hashes, except in a subject of endpoint rows only, where
+        // #3095 drops the pk-only rows. Not hashed either way, so no digest moves: only
+        // the sdtab reads the labels, from the population it is given, never a fit (#3586).
+        endpoint_occasions: _,
         filled_cells,
         // How a `--simulate` population was generated, not data the fit reads: the fit
         // never sees the class, so two populations differing only in it fit identically.
@@ -404,6 +414,11 @@ fn subject_print(s: &Subject, occasions_derived: bool) -> SubjectPrint {
     r.f64s(pk_only_times);
     r.f64s(pk_only_raw_times);
     r.f64s(reset_times);
+    // The resets that restart `TIME` (#3612): they move where `TAFD` and `TAD` restart.
+    // Only when present, so every population without one keeps the digest it had.
+    if !restart_times.is_empty() {
+        r.f64s(restart_times);
+    }
     // Only when present, so every population without one keeps the digest it had.
     if !cmt_toggles.is_empty() {
         r.len(cmt_toggles.len());

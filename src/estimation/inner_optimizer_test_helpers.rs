@@ -80,6 +80,33 @@ pub(crate) fn warfarin_iov_ode_fixture() -> (CompiledModel, Population, FitOptio
     (model, pop, opts)
 }
 
+/// `tests/fixtures/clipped_decay` (#3159), a model whose prediction has a kink (a clip at a
+/// threshold): with IOV as written (every subject an IOV solve, `find_ebe_iov_seeded`), or
+/// without (`iov = false`: occasion 1 only, `TH` on IIV alone, every subject a
+/// `find_ebe_solve`), as `tests/inner_kink_nonsmooth.rs` cuts it. All six subjects.
+pub(crate) fn clipped_fixture(iov: bool) -> (CompiledModel, Population, FitOptions) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/clipped_decay");
+    let src = std::fs::read_to_string(dir.join("clipped.ferx")).unwrap();
+    let csv = std::fs::read_to_string(dir.join("clipped.csv")).unwrap();
+    let (src, csv) = if iov {
+        (src, csv)
+    } else {
+        let src = src
+            .replace("  kappa KAPPA_TH ~ 0.04\n", "")
+            .replace(" + KAPPA_TH", "")
+            .replace("  iov_column = OCC\n", "");
+        let csv = csv.lines().filter(|l| !l.ends_with(",2")).map(|l| l.to_owned() + "\n").collect();
+        (src, csv)
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("clipped.csv");
+    std::fs::write(&path, csv).unwrap();
+    let (model, pop, opts) = load_iov_fixture(&src, path.to_str().unwrap(), usize::MAX);
+    assert!(model.prediction_has_kink, "fixture: the clip must be flagged");
+    assert_eq!(model.n_kappa > 0, iov, "fixture: IOV as asked");
+    (model, pop, opts)
+}
+
 /// `nested_levels_3` (exact3): study → arm nested below the subject.
 pub(crate) fn nested_levels_fixture() -> (CompiledModel, Population, FitOptions) {
     load_iov_fixture(

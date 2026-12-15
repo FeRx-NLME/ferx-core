@@ -70,13 +70,6 @@ const ALLOWED: &[(&str, usize, &str)] = &[
 /// stale entry fails.
 const ALLOWED_HEADER_FOLDS: &[(&str, usize, &str)] = &[
     (
-        "crates/ferx-model/src/io/datareader.rs",
-        1,
-        "`col_idx_ci`: a read, leaves with #3531 (its last caller). The `[data]` remap \
-         source left with #3530 (`column_match`); the remap-target collision check, an \
-         existence test, now scans every header by index, outside this shape",
-    ),
-    (
         "crates/ferx-model/src/parser/model_parser.rs",
         1,
         "`W_DERIVED_COVARIATE_SHADOW`: an existence test (`any`) that only raises a \

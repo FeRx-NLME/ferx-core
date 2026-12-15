@@ -296,7 +296,7 @@ pub fn ferx_model::estimation::parameterization::unpack_params(v: &[f64], templa
 pub struct ferx_model::estimation::population_check::ScoringSettings
 pub ferx_model::estimation::population_check::ScoringSettings::ebe_warm_start: bool
 pub ferx_model::estimation::population_check::ScoringSettings::gradient_method: ferx_model::types::GradientMethod
-pub ferx_model::estimation::population_check::ScoringSettings::inner_kick: bool
+pub ferx_model::estimation::population_check::ScoringSettings::inner_kick: ferx_model::types::InnerKick
 pub ferx_model::estimation::population_check::ScoringSettings::inner_maxiter: usize
 pub ferx_model::estimation::population_check::ScoringSettings::inner_optimizer: ferx_model::types::InnerOptimizer
 pub ferx_model::estimation::population_check::ScoringSettings::inner_restarts: usize
@@ -315,6 +315,7 @@ pub ferx_model::estimation::population_check::ScoringSettings::ode_reltol: f64
 pub ferx_model::estimation::population_check::ScoringSettings::ode_stiff_abort_after: core::option::Option<u32>
 impl ferx_model::estimation::population_check::ScoringSettings
 pub fn ferx_model::estimation::population_check::ScoringSettings::from_options(options: &ferx_model::types::FitOptions) -> Self
+pub fn ferx_model::estimation::population_check::ScoringSettings::ode_options(&self, options: &ferx_model::types::FitOptions) -> ferx_model::types::FitOptions
 impl core::default::Default for ferx_model::estimation::population_check::ScoringSettings
 pub fn ferx_model::estimation::population_check::ScoringSettings::default() -> Self
 pub fn ferx_model::estimation::sens_outer_gradient::per_subject_packed_gradients(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, template: &ferx_model::types::ModelParameters, x: &[f64], eta_hats: &[nalgebra::base::alias::DVector<f64>], interaction: bool, mixture_class: core::option::Option<usize>) -> alloc::vec::Vec<core::option::Option<alloc::vec::Vec<f64>>>
@@ -470,6 +471,7 @@ pub fn ferx_model::io::output::format_sigma_row(row: &ferx_model::io::output::Si
 pub fn ferx_model::io::output::format_summary(result: &ferx_model::types::FitResult) -> alloc::string::String
 pub fn ferx_model::io::output::kappa_distribution(result: &ferx_model::types::FitResult, k: usize) -> core::option::Option<&ferx_model::types::EtaDistribution>
 pub fn ferx_model::io::output::kappa_distribution_note(result: &ferx_model::types::FitResult, k: usize) -> core::option::Option<alloc::string::String>
+pub fn ferx_model::io::output::natural_coordinate_names(result: &ferx_model::types::FitResult) -> core::option::Option<alloc::vec::Vec<alloc::string::String>>
 pub fn ferx_model::io::output::offdiag_corrs<'a>(m: &nalgebra::base::alias::DMatrix<f64>, param_corr: core::option::Option<&nalgebra::base::alias::DMatrix<f64>>, names: &'a [alloc::string::String], default_name: &'a str) -> alloc::vec::Vec<ferx_model::io::output::OffDiagCorr<'a>>
 pub fn ferx_model::io::output::parameter_table(result: &ferx_model::types::FitResult) -> alloc::string::String
 pub fn ferx_model::io::output::print_results(result: &ferx_model::types::FitResult)
@@ -767,6 +769,7 @@ pub ferx_model::ode::solver::ThresholdCrossing::Failed(alloc::string::String)
 pub ferx_model::ode::solver::ThresholdCrossing::ReachedEnd
 pub struct ferx_model::ode::solver::OdeSolverOptions
 pub ferx_model::ode::solver::OdeSolverOptions::abstol: f64
+pub ferx_model::ode::solver::OdeSolverOptions::abstol_pinned: bool
 pub ferx_model::ode::solver::OdeSolverOptions::auto_switch: bool
 pub ferx_model::ode::solver::OdeSolverOptions::initial_dt: f64
 pub ferx_model::ode::solver::OdeSolverOptions::max_steps: usize
@@ -838,6 +841,7 @@ pub ferx_model::ode::ThresholdOutcome::Crossed(f64)
 pub ferx_model::ode::ThresholdOutcome::SolveFailed(alloc::string::String)
 pub struct ferx_model::ode::OdeSolverOptions
 pub ferx_model::ode::OdeSolverOptions::abstol: f64
+pub ferx_model::ode::OdeSolverOptions::abstol_pinned: bool
 pub ferx_model::ode::OdeSolverOptions::auto_switch: bool
 pub ferx_model::ode::OdeSolverOptions::initial_dt: f64
 pub ferx_model::ode::OdeSolverOptions::max_steps: usize
@@ -953,13 +957,18 @@ pub fn ferx_model::parser::model_parser::ThetaBlocks::is_empty(&self) -> bool
 pub fn ferx_model::parser::model_parser::ThetaBlocks::level_blocks(&self) -> &[ferx_model::parser::model_parser::LevelBlockDecl]
 pub fn ferx_model::parser::model_parser::ThetaBlocks::level_count(&self, name: &str) -> core::option::Option<usize>
 pub fn ferx_model::parser::model_parser::ThetaBlocks::unbound_level_blocks(&self) -> &[alloc::string::String]
+pub struct ferx_model::parser::model_parser::ZeroFixDrops
+pub ferx_model::parser::model_parser::ZeroFixDrops::etas: alloc::vec::Vec<alloc::string::String>
+pub ferx_model::parser::model_parser::ZeroFixDrops::kappas: alloc::vec::Vec<alloc::string::String>
 pub const ferx_model::parser::model_parser::NN_WEIGHT_DIRECT_REFERENCE_MARKER: &str
 pub const ferx_model::parser::model_parser::ODE_INIT_REJECTED_BUILTINS: &[&str]
 pub const ferx_model::parser::model_parser::ODE_INIT_SCOPE_BUILTINS: &[&str]
 pub fn ferx_model::parser::model_parser::apply_fit_option(opts: &mut ferx_model::types::FitOptions, key: &str, value: &str) -> core::result::Result<bool, alloc::string::String>
 pub fn ferx_model::parser::model_parser::apply_method_option(opts: &mut ferx_model::types::FitOptions, value: &str) -> core::result::Result<(), alloc::string::String>
 pub fn ferx_model::parser::model_parser::known_block_names() -> alloc::vec::Vec<&'static str>
+pub fn ferx_model::parser::model_parser::parse_fit_options(lines: &[alloc::string::String]) -> core::result::Result<ferx_model::types::FitOptions, alloc::string::String>
 pub fn ferx_model::parser::model_parser::parse_method_token(token: &str) -> core::result::Result<ferx_model::types::EstimationMethod, alloc::string::String>
+pub fn ferx_model::parser::model_parser::zero_fix_drops(content: &str) -> core::result::Result<ferx_model::parser::model_parser::ZeroFixDrops, alloc::string::String>
 pub type ferx_model::parser::model_parser::LevelBindings = std::collections::hash::map::HashMap<alloc::string::String, ferx_model::parser::model_parser::LevelBinding>
 pub enum ferx_model::pk::absorption::InputRateKind
 pub ferx_model::pk::absorption::InputRateKind::FirstOrder
@@ -1704,6 +1713,7 @@ pub ferx_model::sim_result::SimulationResult::id: alloc::string::String
 pub ferx_model::sim_result::SimulationResult::ipred: f64
 pub ferx_model::sim_result::SimulationResult::mixnum: core::option::Option<usize>
 pub ferx_model::sim_result::SimulationResult::outcome: ferx_model::types::SimOutcome
+pub ferx_model::sim_result::SimulationResult::row: core::option::Option<usize>
 pub ferx_model::sim_result::SimulationResult::sim: usize
 pub ferx_model::sim_result::SimulationResult::time: f64
 pub fn ferx_model::stats::convergence::effective_sample_size(chains: &[alloc::vec::Vec<f64>]) -> f64
@@ -2172,6 +2182,12 @@ pub ferx_model::types::HessianAnchor::GaussNewton
 pub enum ferx_model::types::InfusionDef
 pub ferx_model::types::InfusionDef::DurationDefined
 pub ferx_model::types::InfusionDef::RateDefined
+pub enum ferx_model::types::InnerKick
+pub ferx_model::types::InnerKick::Always
+pub ferx_model::types::InnerKick::Auto
+pub ferx_model::types::InnerKick::Never
+impl<'de> serde_core::de::Deserialize<'de> for ferx_model::types::InnerKick
+pub fn ferx_model::types::InnerKick::deserialize<D: serde_core::de::Deserializer<'de>>(d: D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
 pub enum ferx_model::types::InnerOptimizer
 pub ferx_model::types::InnerOptimizer::Auto
 pub ferx_model::types::InnerOptimizer::Bfgs
@@ -2400,6 +2416,7 @@ pub ferx_model::types::WarningCode::CovarianceStep
 pub ferx_model::types::WarningCode::DataQuality
 pub ferx_model::types::WarningCode::DegenerateClearanceOrVolume
 pub ferx_model::types::WarningCode::DwAutocorrelation
+pub ferx_model::types::WarningCode::EbeNotStationary
 pub ferx_model::types::WarningCode::EbeStartDependent
 pub ferx_model::types::WarningCode::EpsShrinkage
 pub ferx_model::types::WarningCode::EtaNormality
@@ -2682,7 +2699,9 @@ pub ferx_model::types::DiscreteObsDiagnostic::cmt: usize
 pub ferx_model::types::DiscreteObsDiagnostic::dv: f64
 pub ferx_model::types::DiscreteObsDiagnostic::ipred: f64
 pub ferx_model::types::DiscreteObsDiagnostic::iwres: f64
+pub ferx_model::types::DiscreteObsDiagnostic::model_time: f64
 pub ferx_model::types::DiscreteObsDiagnostic::pred: f64
+pub ferx_model::types::DiscreteObsDiagnostic::row: core::option::Option<usize>
 pub ferx_model::types::DiscreteObsDiagnostic::time: f64
 pub struct ferx_model::types::DoseAttrMap
 impl ferx_model::types::DoseAttrMap
@@ -2806,7 +2825,7 @@ pub ferx_model::types::FitOptions::impmap_seed: core::option::Option<u64>
 pub ferx_model::types::FitOptions::impmap_sobol: bool
 pub ferx_model::types::FitOptions::impmap_trace: bool
 pub ferx_model::types::FitOptions::inits_from_nca: core::option::Option<ferx_model::types::NcaInit>
-pub ferx_model::types::FitOptions::inner_kick: bool
+pub ferx_model::types::FitOptions::inner_kick: ferx_model::types::InnerKick
 pub ferx_model::types::FitOptions::inner_maxiter: usize
 pub ferx_model::types::FitOptions::inner_optimizer: ferx_model::types::InnerOptimizer
 pub ferx_model::types::FitOptions::inner_restarts: usize
@@ -3363,6 +3382,7 @@ pub ferx_model::types::Subject::dose_covariates: alloc::vec::Vec<std::collection
 pub ferx_model::types::Subject::dose_occasions: alloc::vec::Vec<u32>
 pub ferx_model::types::Subject::doses: alloc::vec::Vec<ferx_model::types::DoseEvent>
 pub ferx_model::types::Subject::endpoint_covariates: alloc::vec::Vec<std::collections::hash::map::HashMap<alloc::string::String, f64>>
+pub ferx_model::types::Subject::endpoint_occasions: alloc::vec::Vec<u32>
 pub ferx_model::types::Subject::filled_cells: alloc::vec::Vec<(alloc::string::String, f64)>
 pub ferx_model::types::Subject::fremtype: alloc::vec::Vec<u16>
 pub ferx_model::types::Subject::id: alloc::string::String
@@ -3372,6 +3392,7 @@ pub ferx_model::types::Subject::obs_l2: alloc::vec::Vec<i64>
 pub ferx_model::types::Subject::obs_raw_times: alloc::vec::Vec<f64>
 pub ferx_model::types::Subject::obs_records: alloc::vec::Vec<ferx_model::types::ObsRecord>
 pub ferx_model::types::Subject::obs_rgroup: alloc::vec::Vec<u32>
+pub ferx_model::types::Subject::obs_rows: alloc::vec::Vec<usize>
 pub ferx_model::types::Subject::obs_times: alloc::vec::Vec<f64>
 pub ferx_model::types::Subject::observations: alloc::vec::Vec<f64>
 pub ferx_model::types::Subject::occasions: alloc::vec::Vec<u32>
@@ -3379,10 +3400,12 @@ pub ferx_model::types::Subject::pk_only_covariates: alloc::vec::Vec<std::collect
 pub ferx_model::types::Subject::pk_only_occasions: alloc::vec::Vec<u32>
 pub ferx_model::types::Subject::pk_only_raw_times: alloc::vec::Vec<f64>
 pub ferx_model::types::Subject::pk_only_times: alloc::vec::Vec<f64>
+pub ferx_model::types::Subject::record_rows: alloc::vec::Vec<usize>
 pub ferx_model::types::Subject::reset_covariates: alloc::vec::Vec<std::collections::hash::map::HashMap<alloc::string::String, f64>>
 pub ferx_model::types::Subject::reset_occasions: alloc::vec::Vec<u32>
 pub ferx_model::types::Subject::reset_period_times: alloc::vec::Vec<(f64, f64)>
 pub ferx_model::types::Subject::reset_times: alloc::vec::Vec<f64>
+pub ferx_model::types::Subject::restart_times: alloc::vec::Vec<f64>
 pub ferx_model::types::Subject::simulated_mixnum: core::option::Option<usize>
 impl ferx_model::types::Subject
 pub fn ferx_model::types::Subject::all_doses_fixed(&self) -> bool
@@ -3396,9 +3419,11 @@ pub fn ferx_model::types::Subject::has_ss_doses(&self) -> bool
 pub fn ferx_model::types::Subject::has_state_events(&self) -> bool
 pub fn ferx_model::types::Subject::has_tv_covariates(&self) -> bool
 pub fn ferx_model::types::Subject::obs_cov(&self, j: usize) -> &std::collections::hash::map::HashMap<alloc::string::String, f64>
+pub fn ferx_model::types::Subject::obs_row(&self, j: usize) -> core::option::Option<usize>
 pub fn ferx_model::types::Subject::occasion_first_dose_time(&self, obs_time: f64) -> f64
 pub fn ferx_model::types::Subject::pk_only_cov(&self, m: usize) -> &std::collections::hash::map::HashMap<alloc::string::String, f64>
 pub fn ferx_model::types::Subject::readout_time(&self, j: usize) -> f64
+pub fn ferx_model::types::Subject::record_row(&self, r: usize) -> core::option::Option<usize>
 pub fn ferx_model::types::Subject::reset_cov(&self, r: usize) -> &std::collections::hash::map::HashMap<alloc::string::String, f64>
 pub fn ferx_model::types::Subject::time_after_dose(&self, j: usize) -> f64
 pub fn ferx_model::types::Subject::time_varying_covariate_names(&self) -> alloc::vec::Vec<alloc::string::String>
@@ -3418,7 +3443,9 @@ pub ferx_model::types::SubjectResult::n_obs: usize
 pub ferx_model::types::SubjectResult::npd: alloc::vec::Vec<f64>
 pub ferx_model::types::SubjectResult::npde: alloc::vec::Vec<f64>
 pub ferx_model::types::SubjectResult::ofv_contribution: f64
+pub ferx_model::types::SubjectResult::per_discrete_tad: alloc::vec::Vec<f64>
 pub ferx_model::types::SubjectResult::per_obs_tad: alloc::vec::Vec<f64>
+pub ferx_model::types::SubjectResult::per_tte_tad: alloc::vec::Vec<f64>
 pub ferx_model::types::SubjectResult::pmix: core::option::Option<alloc::vec::Vec<f64>>
 pub ferx_model::types::SubjectResult::pred: alloc::vec::Vec<f64>
 pub ferx_model::types::SubjectResult::pwres: alloc::vec::Vec<f64>
@@ -3437,8 +3464,10 @@ pub ferx_model::types::TteObsDiagnostic::coxsnell: f64
 pub ferx_model::types::TteObsDiagnostic::deviance: f64
 pub ferx_model::types::TteObsDiagnostic::dv: f64
 pub ferx_model::types::TteObsDiagnostic::martingale: f64
+pub ferx_model::types::TteObsDiagnostic::model_time: f64
 pub ferx_model::types::TteObsDiagnostic::npde: f64
 pub ferx_model::types::TteObsDiagnostic::pit: f64
+pub ferx_model::types::TteObsDiagnostic::row: core::option::Option<usize>
 pub ferx_model::types::TteObsDiagnostic::time: f64
 pub struct ferx_model::types::TypicalValue
 pub ferx_model::types::TypicalValue::parameter: alloc::string::String

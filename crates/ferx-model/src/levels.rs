@@ -1522,18 +1522,17 @@ pub fn resolves_observations(decl: &LevelBlockDecl, population: &Population, lag
 }
 
 /// [`replicates`] for two discrete-state records `r0` and `r` (#2562): one written
-/// time and one engine time (no reset between them, since a reset shifts the engine clock
-/// the predictor's `TIME` reads), one compartment and one covariate snapshot, so the data
-/// gives a random effect no way to move one and not the other. A record carries no
-/// occasion and no lag acts on it.
+/// time (the `TIME` the predictor reads, #1978, so two reset periods that restart `TIME`
+/// give replicates), one compartment and one covariate snapshot, so the data gives a
+/// random effect no way to move one and not the other. A record carries no occasion and
+/// no lag acts on it.
 pub fn records_replicate(
     subject: &Subject, snaps: Option<&[HashMap<String, f64>]>, r0: usize, r: usize,
 ) -> bool {
     let key = |r: usize| match subject.obs_records.get(r) {
         Some(
-            ObsRecord::DiscreteState { time, raw_time, cmt, .. }
-            | ObsRecord::Count { time, raw_time, cmt, .. },
-        ) => Some((raw_time.to_bits(), time.to_bits(), *cmt)),
+            ObsRecord::DiscreteState { raw_time, cmt, .. } | ObsRecord::Count { raw_time, cmt, .. },
+        ) => Some((raw_time.to_bits(), *cmt)),
         _ => None,
     };
     key(r0).is_some()

@@ -260,8 +260,8 @@ pub const CMT_FILTER_DELETED_MARKER: &str =
 pub const ERR_COV_MISSING_COLUMNS: &str =
     "[covariates]: declared covariate column(s) not found in data";
 /// Prefix of the refusal of a user-written column name (`iov_column`, #3529; a
-/// `[data]` remap source, #3530) that two or more headers match only by case, none
-/// as written.
+/// `[data]` remap source, #3530; a name in a reader's `covariate_columns` list,
+/// #3531) that two or more headers match only by case, none as written.
 const ERR_DATA_AMBIGUOUS_COLUMN: &str = "E_DATA_AMBIGUOUS_COLUMN";
 /// Leading text of the "declared covariate value is not numeric" error.
 pub const ERR_COV_NON_NUMERIC: &str = "[covariates]: non-numeric value";
@@ -279,7 +279,9 @@ const RESET_SEGMENT_GAP: f64 = 1.0;
 /// the reset to the tied record's break. One ULP is too small: measured on
 /// `nonmem_anchor/reset_tie`, the dual walk and the adaptive driver then fired the reset
 /// before a co-timed observation (err up to 4.8). The `$DES` `T` cost against 1 ULP is
-/// ≤ 7e-13 there.
+/// ≤ 7e-13 there. The part of a tie before a dose listed after a co-timed record that
+/// must not see it moves down by the same gap, for the same reason (#2568,
+/// `order_dose_after_record_ties`).
 const RESET_TIE_GAP: f64 = 1e-10;
 
 /// Keep the elements of `v` whose entry in the parallel `keep` is true.
@@ -953,8 +955,6 @@ fn read_nonmem_csv_impl(
     let resolved_filter = filter.map(|f| f.resolve(&headers)).transpose()?;
     let filter = resolved_filter.as_ref();
 
-    let col_idx_ci =
-        |name: &str| -> Option<usize> { headers.iter().position(|h| h.eq_ignore_ascii_case(name)) };
     let col_idx_cs = |name: &str| -> Option<usize> { headers.iter().position(|h| h == name) };
 
     let id_col = record_column(&headers, "ID")?.ok_or("Missing ID column")?;
@@ -1016,17 +1016,37 @@ fn read_nonmem_csv_impl(
             .cloned()
             .collect(),
     };
-    let mut cov_indices: Vec<(String, usize)> = cov_names
-        .iter()
-        .filter_map(|name| {
-            // Exact header match, else case-insensitive — except model extras the
-            // caller did not name (#1946). Store the actual header name.
-            let exact_only = exact_extras.iter().any(|e| e == name);
+    let mut cov_indices: Vec<(String, usize)> = Vec::with_capacity(cov_names.len());
+    for name in &cov_names {
+        // A listed name reads by `column_match` (#3531): the header spelt as
+        // written, else the single header it is the all-upper- or all-lower-case
+        // spelling of, never the first case match in header order. Model extras
+        // the caller did not name stay exact (#1946), and so do declared
+        // `[covariates]` names: the strict table check below refuses one not spelt
+        // as a header (`ERR_COV_MISSING_COLUMNS`), whatever its case twins. A
+        // listed name no header resolves is dropped.
+        let exact_only = exact_extras.iter().any(|e| e == name)
+            || table_decls.is_some_and(|d| d.iter().any(|d| d.name == *name));
+        let idx = if exact_only {
             col_idx_cs(name)
-                .or_else(|| (!exact_only).then(|| col_idx_ci(name)).flatten())
-                .map(|idx| (headers[idx].clone(), idx))
-        })
-        .collect();
+        } else {
+            match header_match(&headers, name) {
+                ColumnMatch::One(idx) => Some(idx),
+                ColumnMatch::None => None,
+                ColumnMatch::Ambiguous(names) => {
+                    let head = format!("covariate column `{name}`");
+                    return Err(format!(
+                        "{ERR_DATA_AMBIGUOUS_COLUMN}: {}.",
+                        ambiguous_column_message(&head, "data columns", &names)
+                    ));
+                }
+            }
+        };
+        // Store the actual header name.
+        if let Some(idx) = idx {
+            cov_indices.push((headers[idx].clone(), idx));
+        }
+    }
     // A listed read set also reads every header a filter column resolved to, so a
     // filter on an undeclared column still fires. Deduplicated by header index: a
     // declared `WT` bound to header `wt` is not read twice. (Auto-detect already
@@ -1208,6 +1228,7 @@ fn read_nonmem_csv_impl(
             filter,
             routing,
             tentry_col,
+            first_row,
         )?;
         total_occ_failures += occ_failures;
         total_missing_dv += missing_dv;
@@ -1685,9 +1706,10 @@ fn negative_cmt(row: &[String], cmt_col: Option<usize>) -> Option<usize> {
 
 /// Put records sharing a `TIME` with a compartment on/off row into file order on
 /// the engines' timeline (#2732), by moving them one ULP as #614 and #1810 do (the
-/// engines order a tie by kind, `Dose < PkOnly < Obs`). Doses never move; an
+/// engines order a tie by kind, `Dose < PkOnly < Obs`). Doses never move here; an
 /// on/off row always leaves a dose's `TIME` so `cmt_off_times` can order them by
-/// time alone.
+/// time alone. A non-Gaussian record reads the state as an observation does, and is
+/// placed like one (#2568).
 ///
 /// `Err` holds the time of a tie no such move can order: an on/off row between two
 /// doses, or between a reset and a dose.
@@ -1695,17 +1717,19 @@ fn order_cmt_toggle_ties(
     toggles: &[crate::types::CmtToggle], doses: &[(f64, usize)], resets: &[f64],
     (obs_times, obs_rec): (&mut [f64], &[usize]),
     (pk_only_times, pk_only_rec): (&mut [f64], &[usize]),
+    (records, record_rec): (&mut [crate::types::ObsRecord], &[usize]),
 ) -> Result<(), f64> {
     #[derive(Clone, Copy)]
     enum Item {
         Dose,
         PkOnly(usize),
         Obs(usize),
+        Record(usize),
     }
     let rank = |item: Item| match item {
         Item::Dose => 0,
         Item::PkOnly(_) => 1,
-        Item::Obs(_) => 2,
+        Item::Obs(_) | Item::Record(_) => 2,
     };
     let is_toggle =
         |item: Item| matches!(item, Item::PkOnly(m) if toggles.iter().any(|c| c.pk_only == m));
@@ -1723,6 +1747,11 @@ fn order_cmt_toggle_ties(
         tie.extend(
             (0..obs_times.len()).filter(|&j| obs_times[j] == t).map(|j| (obs_rec[j], Item::Obs(j))),
         );
+        tie.extend(
+            (0..records.len())
+                .filter(|&i| record_time(&records[i]) == t)
+                .map(|i| (record_rec[i], Item::Record(i))),
+        );
         tie.sort_by_key(|e| e.0);
         let items: Vec<Item> = tie.into_iter().map(|e| e.1).collect();
         let is_dose = |i: &Item| matches!(i, Item::Dose);
@@ -1739,6 +1768,7 @@ fn order_cmt_toggle_ties(
         let mut place = |item: Item, at: f64| match item {
             Item::PkOnly(m) => pk_only_times[m] = at,
             Item::Obs(j) => obs_times[j] = at,
+            Item::Record(i) => set_record_time(&mut records[i], at),
             Item::Dose => {}
         };
         // Upward from the last dose, or from the tie's own time without one.
@@ -1767,6 +1797,184 @@ fn order_cmt_toggle_ties(
         }
     }
     Ok(())
+}
+
+/// Order a tie in which a dose is listed after a record that reads the state (an
+/// observation or a non-Gaussian record) but would sort before it on the engines'
+/// timeline, which order a tie by kind (`Dose < Obs`) (#2568). The tie splits into
+/// groups at each such dose; the last group stays at the tie and each earlier one runs
+/// [`RESET_TIE_GAP`] below the next. The groups move **down**, not up, so no dose
+/// arrives later than its written `TIME` plus its lagtime: a record written at exactly
+/// that arrival still sees it, as in NONMEM (`nonmem_anchor/lagged_tie.ctl`). An
+/// `ADDL`-implied dose lands before every co-timed record (#1909), as its parent row
+/// precedes them.
+///
+/// A record listed before **every** co-timed dose goes one ULP below the tie's lowest
+/// group: an observation already sits one ULP below the tie (#614), and so does a
+/// non-Gaussian record at a tie without a reset (#3593), a pk-only row (#1810) and a
+/// reset moved with an observation (#2728). A reset or pk-only row left at the tie moves
+/// to the lowest group, where the engines' kind order already placed it. So a dose moves
+/// only for a record after the first dose, or for a non-Gaussian record at a reset tie,
+/// which opens a group here with the reset. Ties carrying a compartment on/off row are left to
+/// `order_cmt_toggle_ties`, and refused when they need a move.
+///
+/// Returns `(tie time, new engine time)` per moved engine time, for the `$PK` rows of
+/// `Subject::reset_period_times`; the tie time itself is among them, so later events
+/// keep their offset. `doses` stays ascending: within one time it is in file order (an
+/// implied dose at its parent's row).
+///
+/// `Err` holds a tie whose groups would reach another event of the subject
+/// (observation, non-Gaussian record, pk-only row, reset, dose or known infusion end)
+/// below the tie, so the move would reorder two events; or a toggle tie that would need
+/// a group.
+fn order_dose_after_record_ties(
+    doses: &mut [DoseEvent], dose_rec: &[usize], skip: &[f64],
+    (pk_only_times, reset_times): (&mut [f64], &mut [f64]),
+    (obs_times, obs_rec): (&mut [f64], &[usize]),
+    (records, record_rec): (&mut [crate::types::ObsRecord], &[usize]),
+) -> Result<Vec<(f64, f64)>, TieRefusal> {
+    #[derive(Clone, Copy)]
+    enum Item {
+        Dose(usize),
+        Obs(usize),
+        Record(usize),
+    }
+    let mut ties: Vec<f64> = doses.iter().map(|d| d.time).collect();
+    ties.dedup();
+    // Every event time before any move, for the bounds on how far a group may go.
+    let mut events: Vec<f64> = pk_only_times.iter().chain(reset_times.iter()).copied().collect();
+    events.extend(doses.iter().map(|d| d.time));
+    events.extend(doses.iter().filter(|d| d.duration > 0.0).map(|d| d.time + d.duration));
+    events.extend(obs_times.iter());
+    events.extend(records.iter().map(record_time));
+    events.sort_by(f64::total_cmp);
+    let mut moved = Vec::new();
+    for t in ties {
+        let toggle = skip.contains(&t);
+        // (row, item) in file order. An implied dose carries its parent's row, which
+        // precedes every record at its time.
+        let mut tie: Vec<(usize, Item)> = (0..doses.len())
+            .filter(|&k| doses[k].time == t)
+            .map(|k| (dose_rec[k], Item::Dose(k)))
+            .collect();
+        tie.extend(
+            (0..obs_times.len()).filter(|&j| obs_times[j] == t).map(|j| (obs_rec[j], Item::Obs(j))),
+        );
+        tie.extend(
+            (0..records.len())
+                .filter(|&i| record_time(&records[i]) == t)
+                .map(|i| (record_rec[i], Item::Record(i))),
+        );
+        tie.sort_by_key(|e| e.0);
+        // Group of each item: a dose listed after a record that reads the state opens one.
+        let mut group = Vec::with_capacity(tie.len());
+        let (mut g, mut read_here) = (0usize, false);
+        for &(_, item) in &tie {
+            if matches!(item, Item::Dose(_)) && read_here {
+                g += 1;
+                read_here = false;
+            }
+            read_here |= !matches!(item, Item::Dose(_));
+            group.push(g);
+        }
+        // The on/off pass orders a toggle tie, but cannot place a record between two
+        // doses there, and this pass would move a dose away from the off row's place.
+        if toggle && g > 0 {
+            return Err(TieRefusal::Toggle(t));
+        }
+        if toggle || g == 0 {
+            continue;
+        }
+        // levels[g] = t, each earlier group the gap below the next, and at least two ULPs
+        // (from `TIME` 2^19 the gap rounds to one), so `same_instant` never pairs two groups.
+        let mut levels = vec![t; g + 1];
+        for i in (0..g).rev() {
+            levels[i] = (levels[i + 1] - RESET_TIE_GAP).min(levels[i + 1].next_down().next_down());
+        }
+        let below = levels[0].next_down();
+        // The groups reach down to `below`; refuse when another event lies that close
+        // below the tie. Nothing moves above it, and events one ULP below `t` are this
+        // tie's own (see the doc).
+        let prev = events.iter().copied().rfind(|&u| u < t.next_down());
+        if let Some(u) = prev.filter(|&u| u >= below) {
+            return Err(TieRefusal::TooClose(t, u, below));
+        }
+        // What sits one ULP below the tie goes below its lowest group, and a reset or
+        // pk-only row at the tie to that group.
+        for u in obs_times.iter_mut().chain(pk_only_times.iter_mut()).chain(reset_times.iter_mut())
+        {
+            if *u == t.next_down() {
+                *u = below;
+            }
+        }
+        for u in pk_only_times.iter_mut().chain(reset_times.iter_mut()) {
+            if *u == t {
+                *u = levels[0];
+            }
+        }
+        for r in records.iter_mut().filter(|r| record_time(r) == t.next_down()) {
+            set_record_time(r, below);
+        }
+        for (&(_, item), &gi) in tie.iter().zip(&group) {
+            match item {
+                Item::Dose(k) => doses[k].time = levels[gi],
+                Item::Obs(j) => obs_times[j] = levels[gi],
+                Item::Record(i) => set_record_time(&mut records[i], levels[gi]),
+            }
+        }
+        moved.push((t, below));
+        moved.extend(levels.iter().map(|&l| (t, l)));
+    }
+    debug_assert!(doses.windows(2).all(|w| w[0].time <= w[1].time), "doses out of order");
+    Ok(moved)
+}
+
+/// Why `order_dose_after_record_ties` refuses a tie, with the tie's engine time.
+enum TieRefusal {
+    /// Another event, at the second engine time, lies within the span the tie's groups
+    /// move below it, down to the third.
+    TooClose(f64, f64, f64),
+    /// The tie needs a group and holds a compartment on/off row.
+    Toggle(f64),
+}
+
+/// Whether a record (an observation or a non-Gaussian record) at engine time `t`, on
+/// file row `rec`, must read the state just before the doses co-timed with it (#614):
+/// some dose at `t` is listed after it, and none that delivers mass before it. A dose
+/// of amount 0 without `SS` delivers none, such as the dose an `EVID=4` row with an
+/// empty `AMT` adds (#3593); an `SS=1` row resets the system, so it counts at any amount.
+fn reads_before_tie_doses(t: f64, rec: usize, doses: &[DoseEvent], dose_rec: &[usize]) -> bool {
+    let at_t = |d: usize| doses[d].time == t;
+    let later = (0..doses.len()).any(|d| at_t(d) && dose_rec[d] > rec);
+    let earlier = (0..doses.len())
+        .any(|d| at_t(d) && dose_rec[d] < rec && (doses[d].amt != 0.0 || doses[d].ss));
+    later && !earlier
+}
+
+/// The engine time of a non-Gaussian record.
+fn record_time(r: &crate::types::ObsRecord) -> f64 {
+    use crate::types::ObsRecord;
+    match r {
+        #[cfg(feature = "survival")]
+        ObsRecord::Event { time, .. } => *time,
+        ObsRecord::DiscreteState { time, .. } | ObsRecord::Count { time, .. } => *time,
+    }
+}
+
+/// Move a non-Gaussian record to engine time `t`; an interval-censored event's right
+/// bound is its time and moves with it.
+fn set_record_time(r: &mut crate::types::ObsRecord, t: f64) {
+    use crate::types::ObsRecord;
+    match r {
+        #[cfg(feature = "survival")]
+        ObsRecord::Event { time, event_type, .. } => {
+            if let crate::types::EventType::IntervalCensored { right, .. } = event_type {
+                *right = t;
+            }
+            *time = t;
+        }
+        ObsRecord::DiscreteState { time, .. } | ObsRecord::Count { time, .. } => *time = t,
+    }
 }
 
 /// How the reader arrived at a compartment the dataset did not give it.
@@ -2290,7 +2498,9 @@ fn note_filled_cells(
 /// order their rows appeared. `Vec::remove` (not `swap_remove`) is what preserves
 /// that order, which the end-of-subject flush relies on.
 #[cfg(feature = "survival")]
-fn take_tte_pending(pending: &mut Vec<(usize, (f64, f64))>, cmt: usize) -> Option<(f64, f64)> {
+fn take_tte_pending(
+    pending: &mut Vec<(usize, (f64, f64, usize))>, cmt: usize,
+) -> Option<(f64, f64, usize)> {
     let i = pending.iter().position(|&(c, _)| c == cmt)?;
     Some(pending.remove(i).1)
 }
@@ -2343,6 +2553,9 @@ fn parse_subject(
     routing: &ObsRouting,
     // Column index of the TENTRY (left-truncation time) column, if present.
     _tentry_col: Option<usize>,
+    // How many data records precede this subject's first in the file: `rows[k]` is
+    // file row `first_row + k + 1` (#3591).
+    first_row: usize,
 ) -> Result<(Subject, usize, usize, SubjectExclusion, Vec<String>, usize, CmtDefaults), String> {
     let mut doses = Vec::new();
     // File-order record index (position in `rows`) of each dose / observation,
@@ -2359,6 +2572,9 @@ fn parse_subject(
     let mut pk_only_raw_times: Vec<f64> = Vec::new();
     let mut obs_times = Vec::new();
     let mut obs_raw_times = Vec::new();
+    // 1-based file row of each Gaussian observation and endpoint record (#3591).
+    let mut obs_rows: Vec<usize> = Vec::new();
+    let mut record_rows: Vec<usize> = Vec::new();
     let mut observations = Vec::new();
     let mut obs_cmts = Vec::new();
     let mut cens = Vec::new();
@@ -2392,15 +2608,18 @@ fn parse_subject(
     // Non-Gaussian observation records: TTE `Event`s (under `survival`) and
     // discrete-state / count rows (unconditional since Phase 4.0).
     let mut obs_records: Vec<crate::types::ObsRecord> = Vec::new();
+    // Each data row's OCC, on the `row_seq` scale, read back through `record_seq` for
+    // `endpoint_occasions`.
+    let mut row_occ: Vec<u32> = Vec::new();
     // LOCF snapshot of each kept endpoint row, when any covariate is time-varying: the
     // only trace those rows leave of their covariates (#1854; see the field's doc).
     let mut endpoint_covariates: Vec<HashMap<String, f64>> = Vec::new();
     // tte_pending: per-CMT pending DV=0 row (an interval left-bound or a
     //   right-censored event, depending on whether a DV=2 row follows), as
-    //   (cmt, (time, entry_time)) in row order, so the end-of-subject flush is
+    //   (cmt, (time, entry_time, file row)) in row order, so the end-of-subject flush is
     //   deterministic (a `HashMap` broke seeded competing-risks simulation, #2569).
     #[cfg(feature = "survival")]
-    let mut tte_pending: Vec<(usize, (f64, f64))> = Vec::new();
+    let mut tte_pending: Vec<(usize, (f64, f64, usize))> = Vec::new();
 
     // Time-constant covariates: first non-missing value across all rows.
     // Used as the subject-static fallback (and for the AD fast path, which
@@ -2526,12 +2745,15 @@ fn parse_subject(
     // `(engine time, TIME as written)` of every dose and reset row once `time_offset`
     // is non-zero: `Subject::reset_period_times` (#1969).
     let mut reset_period_times: Vec<(f64, f64)> = Vec::new();
+    // Whether each reset restarts `TIME` (#3612), parallel to `reset_times`.
+    let mut reset_restart: Vec<bool> = Vec::new();
 
     // Only string-valued covariate filters (IGNORE(C.EQ.C)) read the raw-cell
     // map; numeric-only filters never touch it, so skip the per-row allocation.
     let needs_str_cov = filter.is_some_and(|f| f.needs_str_covariates());
 
     for (row_seq, row) in rows.iter().enumerate() {
+        let file_row = first_row + row_seq + 1;
         // Update LOCF state from this row's TV-covariate values *before*
         // classifying the event, matching NONMEM's "$PK runs at the record
         // with this record's covariate values" semantics.
@@ -2591,6 +2813,9 @@ fn parse_subject(
         } else {
             0
         };
+        if occ_col.is_some() {
+            row_occ.push(occ);
+        }
 
         // ── Data selection filter ─────────────────────────────────────────────
         // Evaluated after LOCF update so the filter sees current covariate
@@ -2752,12 +2977,17 @@ fn parse_subject(
         // Occasion segmentation (see `time_offset`): a reset tied with the latest earlier
         // record runs `RESET_TIE_GAP` after it, and a reset before it (a restart) starts a
         // new segment, shifted past the latest event.
+        let mut restarted = false;
         if evid == 3 || evid == 4 {
             let written = time + time_offset;
             if written == max_rec_time {
-                time_offset = (max_rec_time + RESET_TIE_GAP).max(max_rec_time.next_up()) - time;
+                // At least two ULPs (from `TIME` 2^19 the gap rounds to one), so
+                // `same_instant` never pairs a record before the reset with one after it
+                // (#3593).
+                let floor = max_rec_time.next_up();
+                time_offset = (max_rec_time + RESET_TIE_GAP).max(floor.next_up()) - time;
                 // After a restart the offset is rounded, so `time + offset` can fall back
-                // onto the tied record (at engine 4.5e6, say). Every later row adds the same
+                // onto the floor (a restart offset just below 2^22, say). Every later row adds the same
                 // offset to a TIME at least as large, so it stays at or after the reset.
                 // The subtraction above is exact (Sterbenz) unless TIME < half the target,
                 // so the loop runs only when the offset exceeds TIME; then one ULP of the
@@ -2765,13 +2995,14 @@ fn parse_subject(
                 // The bound is asserted so a floor lost from the line above fails fast
                 // instead of stepping through subnormals for hours (#3510 review r1, row 7).
                 let mut steps = 0;
-                while time + time_offset <= max_rec_time {
+                while time + time_offset <= floor {
                     time_offset = time_offset.next_up();
                     steps += 1;
                     debug_assert!(steps <= 2, "tie offset guard took {steps} steps at {time}");
                 }
             } else if written < max_rec_time {
                 time_offset = max_eff_time + RESET_SEGMENT_GAP - time;
+                restarted = true;
             }
         }
         let time = time + time_offset;
@@ -2806,6 +3037,7 @@ fn parse_subject(
         // EVID=4 captures both the reset and its dose.
         if evid == 3 || evid == 4 {
             reset_times.push(time);
+            reset_restart.push(restarted);
             reset_rec.push(row_seq);
             note_filled_cells(&mut filled_cells, &filled_watch, row, raw_time);
             // The written TIME of a shifted row, for the `TIME` `[individual_parameters]`
@@ -3064,7 +3296,8 @@ fn parse_subject(
                             // DV=0: tentatively a right-censored event, or left-bound of
                             // interval-censored pair. Save as pending; flush on next row.
                             // Flush any existing pending for this CMT first.
-                            if let Some((t_left, e_left)) = take_tte_pending(&mut tte_pending, cmt)
+                            if let Some((t_left, e_left, r_left)) =
+                                take_tte_pending(&mut tte_pending, cmt)
                             {
                                 obs_records.push(ObsRecord::Event {
                                     time: t_left,
@@ -3072,12 +3305,14 @@ fn parse_subject(
                                     entry_time: e_left,
                                     cmt,
                                 });
+                                record_rows.push(r_left);
                             }
-                            tte_pending.push((cmt, (time, entry_time)));
+                            tte_pending.push((cmt, (time, entry_time, file_row)));
                         }
                         1 => {
                             // DV=1: exact event. Flush any pending left for this CMT.
-                            if let Some((t_left, e_left)) = take_tte_pending(&mut tte_pending, cmt)
+                            if let Some((t_left, e_left, r_left)) =
+                                take_tte_pending(&mut tte_pending, cmt)
                             {
                                 obs_records.push(ObsRecord::Event {
                                     time: t_left,
@@ -3085,6 +3320,7 @@ fn parse_subject(
                                     entry_time: e_left,
                                     cmt,
                                 });
+                                record_rows.push(r_left);
                             }
                             obs_records.push(ObsRecord::Event {
                                 time,
@@ -3092,6 +3328,7 @@ fn parse_subject(
                                 entry_time,
                                 cmt,
                             });
+                            record_rows.push(file_row);
                         }
                         2 => {
                             // DV=2: interval-censored right-bound. Must follow a DV=0.
@@ -3103,7 +3340,7 @@ fn parse_subject(
                                      DV=2 marks the right bound of an interval-censored event"
                                 )
                             })?;
-                            let (t_left, e_left) = left;
+                            let (t_left, e_left, _) = left;
                             obs_records.push(ObsRecord::Event {
                                 time,
                                 event_type: EventType::IntervalCensored {
@@ -3113,6 +3350,7 @@ fn parse_subject(
                                 entry_time: e_left,
                                 cmt,
                             });
+                            record_rows.push(file_row);
                         }
                         other => {
                             return Err(format!(
@@ -3160,6 +3398,7 @@ fn parse_subject(
                         cmt,
                     },
                 });
+                record_rows.push(file_row);
             } else {
                 // Gaussian path. A missing DV (`.`/`NA`/blank) is skipped as MDV=1
                 // (see the `dv_missing` note above; #258) so a forgotten MDV never
@@ -3186,6 +3425,7 @@ fn parse_subject(
                 obs_times.push(time);
                 note_filled_cells(&mut filled_cells, &filled_watch, row, raw_time);
                 obs_rec.push(row_seq);
+                obs_rows.push(file_row);
                 obs_raw_times.push(raw_time);
                 observations.push(dv);
                 obs_cmts.push(cmt);
@@ -3413,6 +3653,7 @@ fn parse_subject(
             reset_times[a].partial_cmp(&reset_times[b]).unwrap_or(std::cmp::Ordering::Equal)
         });
         reset_times = rperm.iter().map(|&i| reset_times[i]).collect();
+        reset_restart = rperm.iter().map(|&i| reset_restart[i]).collect();
         if any_tv {
             reset_covariates = rperm.iter().map(|&i| reset_covariates[i].clone()).collect();
         }
@@ -3429,12 +3670,30 @@ fn parse_subject(
     }
     let dose_ties: Vec<(f64, usize)> =
         sorted_doses.iter().zip(&sorted_dose_rec).map(|(d, &r)| (d.time, r)).collect();
+    // Flush pending TTE left-bounds as right-censored events (censored at the last
+    // observation), in data-row order.
+    #[cfg(feature = "survival")]
+    for (cmt, (t_left, e_left, r_left)) in tte_pending {
+        obs_records.push(crate::types::ObsRecord::Event {
+            time: t_left,
+            event_type: crate::types::EventType::RightCensored,
+            entry_time: e_left,
+            cmt,
+        });
+        record_rows.push(r_left);
+    }
+    // Each record's place in a tie, on the `row_seq` scale of `obs_rec` and `dose_rec`.
+    let record_seq: Vec<usize> = record_rows.iter().map(|r| r - first_row - 1).collect();
+
+    // Ties the on/off pass orders; the #2568 pass leaves them to it.
+    let toggle_tie_times: Vec<f64> = cmt_toggles.iter().map(|c| pk_only_times[c.pk_only]).collect();
     order_cmt_toggle_ties(
         &cmt_toggles,
         &dose_ties,
         &reset_times,
         (&mut obs_times, &obs_rec),
         (&mut pk_only_times, &pk_only_rec),
+        (&mut obs_records, &record_seq),
     )
     .map_err(|t| {
         format!(
@@ -3454,8 +3713,8 @@ fn parse_subject(
     // (`ode::predictions::segment_saveat`).
     //
     // Ties carrying a reset are left alone. SS doses are not exempt (#2510,
-    // `nonmem_anchor/dtmm_ss_record_order.ctl`). Doses never move; `obs_raw_times`
-    // keep the written TIME. Runs before #614.
+    // `nonmem_anchor/dtmm_ss_record_order.ctl`). Doses do not move here (only in the
+    // #2568 pass below); `obs_raw_times` keep the written TIME. Runs before #614.
     if !pk_only_times.is_empty() {
         let mut tie_times = pk_only_times.clone();
         tie_times.sort_by(f64::total_cmp);
@@ -3508,25 +3767,27 @@ fn parse_subject(
     // first record, and moved alone the observation would read the pre-reset state
     // (#2728 fixture: OFV 1007 vs NONMEM 38.8). The reset keeps its written `TIME`
     // for `$PK` (`reset_period_times`).
+    //
+    // A non-Gaussian record moves the same way, except at a reset tie (#3593). There the
+    // #2568 pass below runs the record and the reset `RESET_TIE_GAP` before the tie: the
+    // engines read a hazard on the reset's time from the state after a dose one ULP later,
+    // and a reset needs the gap from a later event, as for #3470.
     let mut moved_reset_ties: Vec<f64> = Vec::new();
     for j in 0..obs_times.len() {
         let t = obs_times[j];
-        let mut later = false;
-        let mut earlier = false;
-        for d in 0..sorted_doses.len() {
-            if sorted_doses[d].time == t {
-                if sorted_dose_rec[d] > obs_rec[j] {
-                    later = true;
-                } else if sorted_dose_rec[d] < obs_rec[j] {
-                    earlier = true;
-                }
-            }
-        }
-        if later && !earlier {
+        if reads_before_tie_doses(t, obs_rec[j], &sorted_doses, &sorted_dose_rec) {
             obs_times[j] = t.next_down();
             if reset_times.contains(&t) && !moved_reset_ties.contains(&t) {
                 moved_reset_ties.push(t);
             }
+        }
+    }
+    for i in 0..obs_records.len() {
+        let t = record_time(&obs_records[i]);
+        if !reset_times.contains(&t)
+            && reads_before_tie_doses(t, record_seq[i], &sorted_doses, &sorted_dose_rec)
+        {
+            set_record_time(&mut obs_records[i], t.next_down());
         }
     }
     // Both the reset's new engine time and the tie's need a `reset_period_times` row,
@@ -3541,6 +3802,61 @@ fn parse_subject(
         reset_period_times.cold_sort_by(&|a, b| a.0.total_cmp(&b.0));
         reset_period_times.dedup();
     }
+
+    // ── A dose listed after a co-timed record that must not see it (#2568) ──
+    // The passes above move a record below a tie; they cannot place one after the first
+    // dose and before the second, and leave a non-Gaussian record at a reset tie alone.
+    // Here the part of the tie before such a dose moves down instead, and keeps its
+    // written `TIME` for `$PK`.
+    let written_before = reset_period_times.clone();
+    let written = |e: f64| crate::types::period_written_time(&written_before, e);
+    let moved = order_dose_after_record_ties(
+        &mut sorted_doses,
+        &sorted_dose_rec,
+        &toggle_tie_times,
+        (&mut pk_only_times, &mut reset_times),
+        (&mut obs_times, &obs_rec),
+        (&mut obs_records, &record_seq),
+    )
+    .map_err(|r| match r {
+        // The colliding event written at the tie's own `TIME` is a record the #3470 shift
+        // left `RESET_TIE_GAP` before a reset there; rounding cannot separate the two.
+        TieRefusal::TooClose(t, u, below) if written(u) == written(t) => {
+            let (shift, reach) = (t - u, t - below);
+            let t = written(t);
+            format!(
+                "E_TIE_TOO_CLOSE: subject {id}: at `TIME` {t} a reset is listed after another \
+                 record, so ferx runs the reset and the rows after it {shift:.1e} later. \
+                 A dose there is listed after a record that must not see it, and the records \
+                 before that dose would have to run {reach:.1e} earlier, back onto the \
+                 record before the reset, so ferx cannot order the rows between the reset and \
+                 the dose. Give the reset its own `TIME`."
+            )
+        }
+        TieRefusal::TooClose(t, _, below) => {
+            let reach = t - below;
+            let t = written(t);
+            format!(
+                "E_TIE_TOO_CLOSE: subject {id}: at `TIME` {t} a dose is listed after a \
+                 co-timed record that must not see it, so ferx runs the records before that \
+                 dose up to {reach:.1e} earlier, and another event of the subject was written \
+                 within {reach:.1e} before {t}. Round the two `TIME`s apart or onto one value."
+            )
+        }
+        TieRefusal::Toggle(t) => {
+            let t = written(t);
+            format!(
+                "E_CMT_TOGGLE_TIE: subject {id}: at `TIME` {t} a dose is listed after a \
+                 co-timed record that must not see it, and a compartment on/off row shares \
+                 that `TIME`; ferx cannot order both. Give the on/off row its own `TIME`."
+            )
+        }
+    })?;
+    for (t, level) in moved {
+        reset_period_times.push((level, written(t)));
+    }
+    reset_period_times.cold_sort_by(&|a, b| a.0.total_cmp(&b.0));
+    reset_period_times.dedup();
 
     // An implied dose's occasion is read at its governing record's engine time
     // after the passes above (#2371), which only move times in place.
@@ -3559,18 +3875,11 @@ fn parse_subject(
             i.gov_time = reset_times[r];
         }
     }
-
-    // Flush pending TTE left-bounds as right-censored events (censored at the last
-    // observation), in data-row order.
-    #[cfg(feature = "survival")]
-    for (cmt, (t_left, e_left)) in tte_pending {
-        obs_records.push(crate::types::ObsRecord::Event {
-            time: t_left,
-            event_type: crate::types::EventType::RightCensored,
-            entry_time: e_left,
-            cmt,
-        });
-    }
+    let endpoint_occasions: Vec<u32> = if occ_col.is_some() {
+        record_seq.iter().map(|&r| row_occ[r]).collect()
+    } else {
+        Vec::new()
+    };
 
     Ok((
         Subject {
@@ -3588,6 +3897,13 @@ fn parse_subject(
             pk_only_raw_times,
             reset_period_times,
             pk_only_covariates,
+            // From the final `reset_times`: a later pass can move a reset one ULP (#2728).
+            restart_times: reset_times
+                .iter()
+                .zip(&reset_restart)
+                .filter(|(_, &r)| r)
+                .map(|(&t, _)| t)
+                .collect(),
             reset_times,
             reset_covariates,
             cmt_toggles,
@@ -3599,7 +3915,10 @@ fn parse_subject(
             dose_occasions: sorted_dose_occ,
             fremtype,
             obs_records,
+            obs_rows,
+            record_rows,
             endpoint_covariates,
+            endpoint_occasions,
             filled_cells,
             simulated_mixnum: None,
         },

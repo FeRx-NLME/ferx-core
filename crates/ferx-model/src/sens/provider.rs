@@ -538,7 +538,9 @@ pub fn closed_form_depot_amounts_g<T: PkNum>(
         .obs_times
         .iter()
         .map(|&t_obs| {
-            if crate::pk::superposition_arrival_non_finite(&subject.doses, d.lag_val) {
+            // Every dose here is into compartment 1 (see above), which takes the bare lag.
+            let map = crate::types::DoseAttrMap::default();
+            if crate::pk::superposition_arrival_non_finite(&map, &subject.doses, pk) {
                 return T::from_f64(f64::NAN);
             }
             let ss_cutoff = crate::dosing::ss_reset_cutoff(&subject.doses, t_obs);
@@ -1022,7 +1024,7 @@ fn modeled_doses_resolvable(model: &CompiledModel, subject: &Subject) -> bool {
 fn resolve_eff_doses<'a>(
     model: &CompiledModel, subject: &'a Subject, dose_pk: impl Fn(usize) -> crate::types::PkParams,
 ) -> std::borrow::Cow<'a, [crate::types::DoseEvent]> {
-    let bio = model.has_bioavailability() && subject.doses.iter().any(|d| d.is_infusion());
+    let bio = f_shapes_infusions(model, subject);
     if subject.all_doses_fixed() && !bio {
         return std::borrow::Cow::Borrowed(&subject.doses);
     }
@@ -1035,15 +1037,26 @@ fn resolve_eff_doses<'a>(
                 // `F` applied once, up front, at the dose's own time, exactly as production's
                 // `bioavailable_doses` does (#419): a rate-defined infusion keeps its rate and
                 // its window stretches to `F·dur`; a duration-defined one keeps its window and
-                // its rate scales. The walk then injects the rate as-is.
+                // its rate scales. The walk then injects the rate as-is. `F` is the dose's own
+                // compartment's (#3620).
                 if bio && d.is_infusion() {
-                    d.with_bioavailable_infusion(pk.f_bio())
+                    d.with_bioavailable_infusion(attr_map.f_bio_for_dose(&d, &pk.values))
                 } else {
                     d
                 }
             })
             .collect(),
     )
+}
+
+/// Whether a dose-time `F` can reach an infusion of `subject`: a bioavailability (declared,
+/// or a literal on the `pk(...)` line) and an infusion. Then every infusion carries its own
+/// compartment's `F` in its window (`resolve_eff_doses`, `modeled_dose_inf_duals`), so the
+/// walk's fixed-window fallback only ever sees `F = 1`.
+fn f_shapes_infusions(model: &CompiledModel, subject: &Subject) -> bool {
+    (model.has_bioavailability()
+        || model.indiv_param_partials.const_pk_slots().contains(&crate::types::PK_IDX_F))
+        && subject.doses.iter().any(|d| d.is_infusion())
 }
 
 /// Shared FD-fallback gate for modeled `RATE=-1/-2` doses on the analytic closed-form
@@ -1062,15 +1075,18 @@ pub fn modeled_dose_analytic_gate(model: &CompiledModel, subject: &Subject) -> b
 }
 
 /// Per-dose lagtime **values** for the event schedule (`τ_k = t_k + ALAG`), read from each
-/// dose's own PK snapshot so a TV-covariate or `TIME`-dependent lag is honoured per dose —
-/// production parity (`pk::compute_predictions_event_driven` builds `dose_lagtimes` the same
-/// way, `p.lagtime()`, unclamped). All-zero when the model carries no lagtime, which is the
-/// schedule's no-lag fast path (#486).
-fn dose_lagtime_values(model: &CompiledModel, dose_pk: &[crate::types::PkParams]) -> Vec<f64> {
+/// dose's own PK snapshot so a TV-covariate or `TIME`-dependent lag is honoured per dose,
+/// and from its own compartment's slot (#3620) — production parity (the event walk builds
+/// `dose_lagtimes` the same way, `DoseAttrMap::lagtime_for_dose`, unclamped). All-zero when
+/// the model carries no lagtime, which is the schedule's no-lag fast path (#486).
+fn dose_lagtime_values(
+    model: &CompiledModel, subject: &Subject, dose_pk: &[crate::types::PkParams],
+) -> Vec<f64> {
     if !model.has_lagtime() {
         return vec![0.0; dose_pk.len()];
     }
-    dose_pk.iter().map(|p| p.lagtime()).collect()
+    let map = model.active_dose_attr_map();
+    subject.doses.iter().zip(dose_pk).map(|(d, p)| map.lagtime_for_dose(d, &p.values)).collect()
 }
 
 /// Per-dose lagtime **duals** for the event walk (#486): `ALAG`'s `(θ, η)` jet at each dose's
@@ -1086,7 +1102,13 @@ fn dose_lag_duals<T: crate::sens::num::PkNum>(
     if !model.has_lagtime() {
         return Vec::new();
     }
-    (0..subject.doses.len()).map(|k| slot_dual(k, PK_IDX_LAGTIME)).collect()
+    let map = model.active_dose_attr_map();
+    subject
+        .doses
+        .iter()
+        .enumerate()
+        .map(|(k, d)| map.lag_slot_for_dose(d).map_or(T::from_f64(0.0), |s| slot_dual(k, s)))
+        .collect()
 }
 
 /// Per-dose infusion duals `(rate, window)` for the event walk
@@ -1103,7 +1125,7 @@ fn dose_lag_duals<T: crate::sens::num::PkNum>(
 fn modeled_dose_inf_duals<T: crate::sens::num::PkNum>(
     model: &CompiledModel, subject: &Subject, slot_dual: impl Fn(usize, usize) -> T,
 ) -> Vec<Option<(T, T)>> {
-    let bio = model.has_bioavailability() && subject.doses.iter().any(|d| d.is_infusion());
+    let bio = f_shapes_infusions(model, subject);
     if subject.all_doses_fixed() && !bio {
         return Vec::new();
     }
@@ -1138,7 +1160,7 @@ fn modeled_dose_inf_duals<T: crate::sens::num::PkNum>(
             // `F` at the dose's time, applied as `resolve_eff_doses` applies it (#419): it
             // stretches a rate-defined window — a boundary moving with `F` — or scales a
             // duration-defined rate.
-            let f = slot_dual(k, crate::types::PK_IDX_F);
+            let f = attr_map.f_slot(d.cmt_raw()).map_or(T::from_f64(1.0), |s| slot_dual(k, s));
             Some(match d.infusion_def {
                 crate::types::InfusionDef::RateDefined => (rate, f * dur),
                 crate::types::InfusionDef::DurationDefined => (f * rate, dur),
@@ -1237,7 +1259,7 @@ pub fn closed_form_event_predictions<T: crate::sens::num::vm::VmNum>(
     // Lagtime on the event walk (#486): the schedule shifts each arrival to `t + ALAG`
     // (production parity) and the walk threads `∂ALAG` through the dual sub-interval
     // lengths, so the arrival is a moving boundary like a modeled infusion end.
-    let dose_lagtimes = dose_lagtime_values(model, dose_pk);
+    let dose_lagtimes = dose_lagtime_values(model, subject, dose_pk);
     // Breaks that land on one instant — with one another, or on a record — are crossed by the
     // walk itself (`propagate_bounds_g`), each at its own jet: no coincidence declines a point.
     let schedule = cached_event_schedule(subject, model.pk_model, &eff_doses, &dose_lagtimes);

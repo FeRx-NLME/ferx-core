@@ -10,7 +10,7 @@
 //! This module reports, for each condition, the individual parameters that reach it and whether
 //! it also reads something that varies during the integration (a state or a clock). Each
 //! comparison that does both is a **moving switch**: the parser builds a second program from
-//! the equations, [`instrument`]ed so that it also returns the switch function `g = lhs − rhs`
+//! the equations, [`instrument`]ed so that it also returns a signed switch function `g`
 //! of every such comparison and can force either of its arms, and the integrator locates where
 //! `g` changes sign and applies the sensitivity jump there (`ode::solver`'s event location, the
 //! recorded jump in `kernel_jit_loop`).
@@ -278,21 +278,30 @@ pub(super) fn switch_state(k: usize) -> String {
     format!("__sw_{k}")
 }
 
-/// Rewrite the **unresolved** `[odes]` program `stmts` for the switch program: every
-/// comparison `l ? r` named in `leaves` (switch `k`) becomes `(l − r) + s_k ? 0` over the
-/// hidden state `s_k` ([`switch_state`]), and `d/dt(s_k) = l − r` is evaluated before the
-/// statement that holds it. With `s_k = 0` the program takes the arms the model takes, since
-/// `l ? r` and `l − r ? 0` agree for every finite pair; `s_k = ±B` with `B` beyond any `g`
-/// forces the arm of `g > 0` or of `g < 0`, which is how the jump at a switch reads both
-/// one-sided limits of the field at one state.
+/// Rewrite the **unresolved** `[odes]` program to expose each moving guard `g`.
+/// Orient comparisons as `g > 0` or `g <= 0` so an endpoint with `g = 0` selects
+/// the same arm as the integrator's nonpositive side. Otherwise it can accept a
+/// crossing at zero and start the following step with slopes from the old arm.
+/// Add the hidden state ([`switch_state`]) to the guard so its sign can be forced;
+/// its derivative slot reports the unbiased guard before the statement reads it.
 pub(super) fn instrument(stmts: &mut Vec<Statement>, leaves: &[String]) {
     fn cond(c: &mut Condition, leaves: &[String], g: &mut Vec<(usize, Expression)>) {
         match c {
             Condition::Compare(l, op, r) => {
                 let key = leaf_key(l, *op, r);
                 if let Some(k) = leaves.iter().position(|x| *x == key) {
-                    let diff =
-                        Expression::BinOp(Box::new(l.clone()), BinOp::Sub, Box::new(r.clone()));
+                    let (lhs, rhs) = match op {
+                        CmpOp::Lt => {
+                            *op = CmpOp::Gt;
+                            (r.clone(), l.clone())
+                        }
+                        CmpOp::Ge => {
+                            *op = CmpOp::Le;
+                            (r.clone(), l.clone())
+                        }
+                        _ => (l.clone(), r.clone()),
+                    };
+                    let diff = Expression::BinOp(Box::new(lhs), BinOp::Sub, Box::new(rhs));
                     if !g.iter().any(|(j, _)| *j == k) {
                         g.push((k, diff.clone()));
                     }

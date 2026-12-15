@@ -673,7 +673,7 @@ fn from_fit_carries_each_kappa_hat_under_its_label() {
         vec![vec![0.5], vec![0.3], vec![0.8], vec![-0.4]],
     )
     .unwrap();
-    assert_eq!(SuppliedEtas::from_fit(&fit, &model).unwrap(), want);
+    assert_eq!(from_fit_as_table(&fit, &model), want);
     // A model without κ: the η alone, as before #3424.
     fit.kappa_names.clear();
     fit.ebe_kappas = vec![Vec::new(), Vec::new()];
@@ -683,5 +683,14 @@ fn from_fit_carries_each_kappa_hat_under_its_label() {
         vec!["ETA_V".into()],
         vec![vec![0.1], vec![-0.2]],
     );
-    assert_eq!(SuppliedEtas::from_fit(&fit, &model).unwrap(), eta_only.unwrap());
+    assert_eq!(from_fit_as_table(&fit, &model), eta_only.unwrap());
+}
+
+/// `SuppliedEtas::from_fit` on a fit with no scoring record, which it carries as the record of
+/// a fit (`Some(None)`, #3579), cleared so the result compares with a `from_table` one.
+fn from_fit_as_table(fit: &FitResult, model: &CompiledModel) -> SuppliedEtas {
+    let mut etas = SuppliedEtas::from_fit(fit, model).unwrap();
+    assert_eq!(etas.fit_ode_settings(), Some(None), "a fit without a record");
+    etas.fit_ode = None;
+    etas
 }

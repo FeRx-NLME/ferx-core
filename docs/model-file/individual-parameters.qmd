@@ -581,7 +581,10 @@ value, but mu-referencing is read from the text and can differ.) Before, the pla
 dimension of every subject's inner problem at a variance of `1e-8`, which made a fit with six of
 them 2.5 times slower and moved the OFV by a few units in the sixth decimal. A `block_omega` whose
 entries are all `0` and `FIX` goes the same way. The model carries one
-`W_ZERO_FIX_ETA_DROPPED` note naming what was removed.
+`W_ZERO_FIX_ETA_DROPPED` note naming what was removed. From Rust,
+`ferx_core::parser::model_parser::zero_fix_drops` returns the removed η and κ names, and answers
+even for a file that fails to parse after its blocks are read; an unknown block is still an error
+(#3583).
 
 What follows from the removal:
 
@@ -603,10 +606,19 @@ left as written, whatever word it spells.
 A placeholder **stays** when anything else reads it: `iiv_on_ruv = NAME`, a `[mixture]` per-class
 override, `frem_predictions`, `[eta_shape]`, a second line of `[parameters]` that mentions it, or
 a `prior(...)` on its own line (refused, as a prior on any fixed parameter is).
-No η is removed when that would leave the model with no η, since `saem`, `imp`, `impmap` and
-`bayes` refuse a model without one, and no κ when that would leave the model with no κ. (A nested
-`level` whose only κ goes is left with none, which is allowed.) A placeholder that stays behaves as
-below.
+No κ is removed when that would leave the model with no κ. (A nested `level` whose only κ goes is
+left with none, which is allowed.)
+
+When **every** η is a placeholder, all of them go when the file's own `method` chain is `foce`,
+`focei` or `laplace` (the default is `focei`): the model is then a fixed-effects model, as if
+written without them (#3381), and the note says no random effect is left. Under any other method
+none goes: `saem`, `imp`, `impmap` and `bayes` refuse a model with no random effect, `gn` is
+start-sensitive on one (`W_GN_NO_RANDOM_EFFECTS`), and `gn_hybrid` and `vi` keep the placeholders
+as they did before. A model that also declares a `kappa`, or a `[mixture]`, keeps its η
+placeholders. A method set at call time (`settings = list(method = "saem")` in R) on a model that
+lost them is refused (`E_SAEM_NO_RANDOM_EFFECTS` / `E_METHOD_NO_RANDOM_EFFECTS`), naming the
+placeholders, where before it ran with them at `1e-8`: declare an estimated omega for it. A
+placeholder that stays behaves as below.
 
 In a **simulation** (`simulate`, VPC, `simulate_adaptive`, the NPDE reference distribution) a zero
 `omega` or `kappa` that stays draws exactly `ETA_CL = 0` for every subject, as NONMEM's
@@ -897,8 +909,8 @@ against a true 30.1 / 36.2 / 44.8 at `λ = −1 / +0.5 / +1`). Do not start or f
 Start it slightly away from zero, e.g. 0.01 — the initial λ Pharmpy's
 `transform_etas_boxcox` declares (bounds −3 to 3) — or use the built-in
 `boxcox(ETA_V, LAMBDA)`, which is exact through `λ = 0` (see
-[Random-effect shapes](eta-shape.qmd), #1716). It is labelled custom too, until
-a shape-aware spread is reported.
+[Random-effect shapes](eta-shape.qmd), #1716). It is labelled custom too: its
+row gives quantiles of the shaped effect, but no `CV%`.
 
 ### An ETA that enters its scale twice
 
@@ -965,6 +977,37 @@ The spread goes wherever the note goes, so a failed covariance step drops it
 too. The view's `eta_linked_thetas` carries each ETA's θ name, estimate and
 transform, resolved by name like the types. An ETA whose uses link different θs
 has none.
+
+### How a θ's transform is reported
+
+Each θ also carries a **transform** — `identity`, `log`, `logit` or
+`logit_probability` — in the fit result, the `.fitrx` file and the fit YAML. A
+wrapper back-transforms the estimate with it (ferx-r's `estimate_natural`). It
+is read from every place the θ appears in `[individual_parameters]`, apart from
+the ETAs (#3624, #3625):
+
+| Every appearance of θ is | Transform | Examples |
+|---|---|---|
+| a `+` term of an `exp(...)` argument | `log` | `exp(TVCL + ETA_CL)`, `exp(TVCL) * exp(ETA_CL)`, ETA-free `exp(TVCL)`, `exp(TVCL + 0.75*log(WT/70) + ETA_CL)`, `exp(TVCL) * (WT/70)^0.75 * exp(ETA_CL)`, `exp(TVCL + boxcox(ETA_CL, L))` |
+| a `+` term of an `inv_logit` / `expit` argument, or a `-` term of `X` in `1 / (1 + exp(X))` | `logit` | `inv_logit(TH + ETA)`, `inv_logit(TH + 0.1*WT + ETA)`, ETA-free `inv_logit(TH)`, `1 / (1 + exp(-(TH + ETA)))` |
+| `logit(θ)` as a `+` or `-` term of such a logistic argument | `logit_probability` | `inv_logit(logit(TH) + ETA)`, `inv_logit(logit(TH) + 0.1*WT + ETA)` |
+| anything else | `identity` | `TVCL * exp(ETA_CL)`, `exp(log(TVCL) + ETA_CL)`, `exp(2*TVCL)`, `exp(-TVCL)` |
+
+A term is a top-level `+` operand, or the left side of a `-`. The right side of
+a `-` and a unary minus negate θ, so `exp(0.1*WT - TVCL)` is `identity` (its
+natural value would be `exp(-θ)`). What sits above the `exp` or `inv_logit`
+does not matter: `exp(TVCL) + ETA_CL`, `TVV / exp(TVCL)` and `exp(TVCL)^0.5`
+are all `log`. A θ that is also read anywhere else — raw (`V = TVV * TVCL`),
+in an `if` condition, or on another scale — is `identity`, since it has no
+single natural value. An intermediate counts as part of the argument when it
+is assigned once, outside any `if`, no other block reads it, and every use of it
+is itself a term of the argument: with `ECL = TVCL + ETA_CL` and
+`CL = exp(ECL)`, `TVCL` is `log`. A θ read only outside `[individual_parameters]`
+(a `[markov]` rate written `exp(LQ01)`) is not scanned and stays `identity`.
+
+Only `logit_probability` changes an estimate: SIR, the uncertainty draws and
+Bayes keep such a θ inside (0, 1) ([SIR](../estimation/sir.qmd)). `log` and
+`logit` are reported only; the estimates and the OFV do not depend on them.
 
 ## Covariate Detection
 

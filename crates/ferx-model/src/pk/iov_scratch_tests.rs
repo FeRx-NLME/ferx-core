@@ -37,6 +37,7 @@ fn subject() -> Subject {
         reset_period_times: Vec::new(),
         pk_only_covariates: vec![cov(95.)],
         reset_times: vec![23.],
+        restart_times: Vec::new(),
         reset_covariates: vec![cov(120.)],
         cmt_toggles: Vec::new(),
         reset_occasions: vec![22],

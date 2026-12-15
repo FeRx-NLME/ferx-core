@@ -89,13 +89,23 @@ For more complex time-dependent relationships, define the expression in
 
 ### Bioavailability
 
-Bioavailability (F) defaults to 1.0. To estimate it, define an `F` parameter in `[individual_parameters]` and map it on the `pk(...)` line with `f=F`. It scales the bioavailable amount on **every** route — oral depot absorption, IV bolus (`F · AMT`), and infusion (`F · RATE`, with the duration preserved) — matching NONMEM's `F1`. Before #327 the analytical path applied `F` only to oral depot doses, silently dropping it on IV bolus and infusion; it now applies on all routes.
+Bioavailability (F) defaults to 1.0. To estimate it, define an `F` parameter in `[individual_parameters]` and map it on the `pk(...)` line with `f=F`. Like NONMEM, ferx applies F to the compartment a dose enters: the bare `f=` is **compartment 1's** (NONMEM's `F1`; a `CMT=0` dose goes to compartment 1), and it scales every dose into compartment 1 — a bolus (`F · AMT`) or an infusion (the data `RATE` held, the duration scaled to `F · AMT / RATE`). A dose into another compartment, such as an IV dose into the central compartment of an oral model, takes that compartment's own `F{n}` if the model declares one, and F = 1 otherwise ([#3620](https://github.com/FeRx-NLME/ferx-core/issues/3620)):
+
+```text
+[individual_parameters]
+  F  = inv_logit(THETA_F)     # doses into compartment 1 (the depot)
+  F2 = THETA_F2               # doses into compartment 2 (central), read by name
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA, f=F)
+```
+
+`F1` is another spelling of the bare slot: an unmapped `F1` means `f=F1`. `F{n}` is read by its name, so `f=F2` (an indexed name in the compartment-1 slot) is refused with a pointer to that form, as is declaring both `f=F` and an unmapped `F1`. Before #3620 the bare `f=` also scaled doses into every other compartment; a model with `f=` and doses only into other compartments now warns (`W_BARE_DOSE_ATTR_NOT_CMT1`).
 
 This applies to [ODE models](ode-models.qmd) too: an `F` parameter is applied when the dose enters the compartment (`F · AMT`), matching NONMEM and the analytical PK functions. Do not also multiply by `F` in the ODE right-hand side.
 
 ### Lagtime
 
-All `pk` models accept an optional `lagtime=` parameter (or its NONMEM-style alias `alag=`) that delays the effective start of every dose record by the parameter's value. Defaults to `0.0` when omitted, so existing models behave identically. See [Lagtime](lagtime.qmd) for semantics, examples, and limitations.
+All `pk` models accept an optional `lagtime=` parameter (or its NONMEM-style alias `alag=`) that delays the effective start of every dose into compartment 1 by the parameter's value; a dose into compartment n takes its own `ALAG{n}` (default 0), as for F above. Defaults to `0.0` when omitted, so existing models behave identically. See [Lagtime](lagtime.qmd) for semantics, examples, and limitations.
 
 ### Dose Handling
 

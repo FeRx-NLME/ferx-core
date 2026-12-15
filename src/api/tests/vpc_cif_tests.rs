@@ -434,3 +434,148 @@ fn accepts_a_single_cause_and_skips_subjects_without_cause_records() {
     assert_eq!(v.strata[0].n_subjects, 40);
     assert_eq!(v.strata[0].causes.len(), 1);
 }
+
+// ── #3115: a stratum with no band ────────────────────────────────────────────
+
+use super::super::vpc_tte::empty_stratum_warnings;
+
+/// `vpc_tte`'s zero sentence and the one `vpc_cif` puts in its place.
+const KM_ZERO: &str = " A Kaplan–Meier curve ends at its last time, also where it has reached 0.";
+const CIF_ZERO: &str = " A cumulative incidence curve ends where its all-cause curve does: at its \
+                        last time, also where every subject still at risk has had an event.";
+
+/// Fixture P1 of #2947 through both drivers: 30 subjects with events at `0.1·i`,
+/// λ = 0.5, no IIV, `H = 30`, 20 replicates, seed 7. With one cause the two drivers
+/// share their replicates (T7), so `vpc_tte`'s already-tested warning is the oracle.
+fn p1_twin(grid: Vec<f64>) -> (CifVpc, TteVpc) {
+    const EXP_NO_IIV: &str = "\n[parameters]\n  theta TVLAMBDA(0.5, 0.001, 10.0)\n\n[event_model]\n  cmt    = 2\n  family = exponential\n  scale  = TVLAMBDA\n";
+    let p = pop((1..=30)
+        .map(|i| subj(&i.to_string(), vec![rec(0.1 * i as f64, EventType::Exact, 2)]))
+        .collect());
+    let mut c = opts(20);
+    c.sim.horizon = Some(30.0);
+    c.grid = VpcGrid::Times(grid.clone());
+    let t =
+        VpcTteOptions { n_sim: 20, grid: c.grid.clone(), sim: c.sim.clone(), ..Default::default() };
+    let m = model(EXP_NO_IIV);
+    (
+        vpc_cif(&m, &p, &m.default_params, &c).unwrap(),
+        vpc_tte(&m, &p, &m.default_params, &t).unwrap(),
+    )
+}
+
+/// The P1 twin's warnings: `vpc_cif`'s must be `vpc_tte`'s word for word, with the CIF
+/// zero sentence in place of the Kaplan–Meier one. This pins the reason, the counts and
+/// the latest replicate last time against `vpc_tte`. Deleting the call, passing
+/// `Entry::Tte`, an empty `Cif` arm, or the observed times as `rep_times` (the latest
+/// becomes 3.0) each redden it.
+fn assert_twin_warning(grid: Vec<f64>, n_used: &[usize], latest_named: bool) {
+    let (c, t) = p1_twin(grid);
+    assert_eq!(c.strata[0].survival.n_used, n_used);
+    assert_eq!(t.strata[0].n_used, n_used);
+    let (wc, wt) = (empty_stratum_warnings(&c.warnings), empty_stratum_warnings(&t.warnings));
+    assert_eq!(wt.len(), 1, "{:?}", t.warnings);
+    assert!(wt[0].contains(KM_ZERO), "{}", wt[0]);
+    assert_eq!(wt[0].contains("17.85922886206879"), latest_named, "{}", wt[0]);
+    assert_eq!(wc, [wt[0].replace(KM_ZERO, CIF_ZERO)], "{:?}", c.warnings);
+}
+
+/// Every grid time past every replicate's last time (`n_used = [0]`): the past text,
+/// naming the latest replicate last time 17.85922886206879 (measured at d66a146d8).
+#[test]
+fn vpc_cif_warns_past_every_replicate_last_time_as_vpc_tte_does() {
+    assert_twin_warning(vec![20.0], &[0], true);
+}
+
+/// Three of the 20 replicates defined at t = 10: the too-few text.
+#[test]
+fn vpc_cif_warns_too_few_curves_as_vpc_tte_does() {
+    assert_twin_warning(vec![10.0], &[3], false);
+}
+
+/// 19 curves at t = 5, exactly the floor, so no warning from either driver.
+#[test]
+fn vpc_cif_one_defined_point_is_not_empty() {
+    let (c, t) = p1_twin(vec![5.0, 20.0]);
+    assert_eq!(c.strata[0].survival.n_used, [19, 0]);
+    assert_eq!(t.strata[0].n_used, [19, 0]);
+    assert_eq!(empty_stratum_warnings(&c.warnings), Vec::<&str>::new());
+    assert_eq!(empty_stratum_warnings(&t.warnings), Vec::<&str>::new());
+}
+
+/// Two causes, λ = 0.3 on cmt 2 and 0.2 on cmt 3, no IIV.
+const TWO_NO_IIV: &str = r"
+[parameters]
+  theta TVLAMBDA_A(0.3, 0.001, 10.0)
+  theta TVLAMBDA_B(0.2, 0.001, 10.0)
+
+[event_model cause_a]
+  cmt    = 2
+  family = exponential
+  scale  = TVLAMBDA_A
+
+[event_model cause_b]
+  cmt    = 3
+  family = exponential
+  scale  = TVLAMBDA_B
+";
+
+/// With two causes every band of an empty stratum shares the survival band's `n_used`,
+/// and the stratum gets one warning, not one per cause. Pushing the warning per cause
+/// reddens the count.
+#[test]
+fn vpc_cif_warns_once_per_stratum_with_two_causes() {
+    let p = pop((1..=30).map(|i| two_cause(&i.to_string(), 0.1 * i as f64, 2 + i % 2)).collect());
+    let mut o = opts(20);
+    o.sim.horizon = Some(30.0);
+    o.grid = VpcGrid::Times(vec![20.0]);
+    let v = run(TWO_NO_IIV, &p, &o).unwrap();
+    let s = &v.strata[0];
+    assert_eq!(s.survival.n_used, [0]);
+    assert_eq!(s.causes.len(), 2);
+    assert!(s.causes.iter().all(|c| c.band.n_used == s.survival.n_used));
+    let w = empty_stratum_warnings(&v.warnings);
+    assert_eq!(w.len(), 1, "{:?}", v.warnings);
+    assert!(w[0].contains(" Every grid time is past ") && w[0].contains(CIF_ZERO), "{}", w[0]);
+}
+
+/// Two strata under `Observed`, `FAST_SLOW`: ARM=0 is censored at 2, so no replicate reaches the
+/// grid time 5; ARM=1 has its 20 curves there. Only ARM=0 is named.
+#[test]
+fn vpc_cif_names_only_the_empty_stratum() {
+    let p = pop((1..=40)
+        .map(|i| {
+            let mut s = if i % 2 == 0 {
+                two_cause(&i.to_string(), 2.0, 0)
+            } else {
+                two_cause(&i.to_string(), 0.25 * i as f64, 3)
+            };
+            s.covariates.insert("ARM".into(), (i % 2) as f64);
+            s
+        })
+        .collect());
+    let mut o = opts(20);
+    o.sim.horizon = Some(10.0);
+    o.grid = VpcGrid::Times(vec![5.0]);
+    o.stratify = VpcStratify::Covariate("ARM".into());
+    assert_eq!(o.censoring, VpcCensoring::Observed);
+    let v = run(FAST_SLOW, &p, &o).unwrap();
+    let n_used: Vec<_> =
+        v.strata.iter().map(|s| (s.label.as_str(), s.survival.n_used.clone())).collect();
+    assert_eq!(n_used, [("ARM=0", vec![0]), ("ARM=1", vec![20])]);
+    let w = empty_stratum_warnings(&v.warnings);
+    assert_eq!(w.len(), 1, "{:?}", v.warnings);
+    assert!(w[0].contains("`ARM=0`") && !w[0].contains("ARM=1"), "{}", w[0]);
+}
+
+/// An `Auto` grid starts at 0, where every replicate curve is defined, so it never warns.
+#[test]
+fn vpc_cif_auto_grid_does_not_warn() {
+    let p = pop((1..=30).map(|i| two_cause(&i.to_string(), 0.1 * i as f64, 2 + i % 2)).collect());
+    let mut o = opts(20);
+    o.sim.horizon = Some(30.0);
+    assert_eq!(o.grid, VpcGrid::Auto);
+    let v = run(TWO_NO_IIV, &p, &o).unwrap();
+    assert_eq!(v.strata[0].survival.n_used[0], 20);
+    assert_eq!(empty_stratum_warnings(&v.warnings), Vec::<&str>::new());
+}
