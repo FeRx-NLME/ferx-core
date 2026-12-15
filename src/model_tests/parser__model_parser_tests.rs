@@ -26326,20 +26326,46 @@ fn a_data_selection_line_without_equals_is_an_error() {
     assert!(err.contains("`ignore DV < 0.001` is not a `key = value` line"), "{err}");
 }
 
-/// An `ignore_subjects` list whose `[` is never closed is an error (#3640),
-/// whether it ends the block or not, and so is a stray `]` with no `[`.
+/// An `ignore_subjects` list whose `[` is never closed is an error quoting its
+/// opening line (#3640): at the end of the block, and before a later `key = value`
+/// line, even another bracketed `ignore_subjects` whose `]` would otherwise close
+/// the joined value (subject 4 once parsed as the ID `ignore_subjects = [4`).
 #[test]
-fn an_unbalanced_ignore_subjects_list_is_an_error() {
+fn an_unclosed_ignore_subjects_list_is_an_error() {
     for block in [
         "  ignore_subjects = [2, 3,",
         "  ignore_subjects = [2, 3,\n  4, 5",
-        "  ignore_subjects = 2, 3]",
+        "  ignore_subjects = [2, 3,\n  ignore_subjects = [4, 5]",
+        "  ignore_subjects = [2, 3,\n  ignore = DV < 0",
     ] {
+        let err = parse_full_model(&data_selection_model(block))
+            .map(|_| ())
+            .expect_err(&format!("`{block}` must be rejected"));
+        assert!(err.contains("`ignore_subjects = [2, 3,` is never closed"), "{block}: {err}");
+    }
+}
+
+/// A stray or nested bracket in a one-line `ignore_subjects` value is an error,
+/// not part of an ID.
+#[test]
+fn an_unbalanced_one_line_ignore_subjects_value_is_an_error() {
+    for block in ["  ignore_subjects = 2, 3]", "  ignore_subjects = [2, [3]"] {
         let err = parse_full_model(&data_selection_model(block))
             .map(|_| ())
             .expect_err(&format!("`{block}` must be rejected"));
         assert!(err.contains("unbalanced brackets"), "{block}: {err}");
     }
+}
+
+/// A `[` inside an `ignore`/`accept` filter is not a list opener (#3640 review):
+/// counting it joined the next rule into the filter's quoted string, so the
+/// `accept` below was silently dropped.
+#[test]
+fn a_bracket_in_a_filter_does_not_swallow_the_next_rule() {
+    let src = data_selection_model("  ignore = FLAG == \"[\"\n  accept = DV >= 0");
+    let parsed = parse_full_model(&src).unwrap_or_else(|e| panic!("should parse: {e}"));
+    assert_eq!(parsed.fit_options.ignore_exprs, ["FLAG == \"[\""]);
+    assert_eq!(parsed.fit_options.accept_exprs, ["DV >= 0"]);
 }
 
 /// A `[priors]` block that declares nothing is an error.
