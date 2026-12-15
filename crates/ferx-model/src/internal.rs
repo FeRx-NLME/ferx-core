@@ -8,6 +8,28 @@
 #![allow(clippy::too_many_arguments, clippy::wrong_self_convention, missing_docs)]
 #![allow(unused_imports)]
 pub use crate::column_rule::{case_twin, column_read_resolves};
+
+/// `ode::predictions::ode_walk_chz_thresholds`, the threshold walk behind the drug-driven RTTE
+/// stream (#3224), for ferx-core's tests of it.
+#[cfg(feature = "survival")]
+pub fn ode_walk_chz_thresholds(
+    ode: &OdeSpec, disposition: crate::ode::predictions::DispositionReads<'_>,
+    init_reads: crate::ode::predictions::InitReads<'_>,
+    dose_reads: crate::ode::predictions::DoseReads<'_>, subject: &crate::types::Subject,
+    chz_state: usize, threshold: f64, horizon: f64, on_cross: &mut dyn FnMut(f64) -> Option<f64>,
+) -> Result<(), String> {
+    crate::ode::predictions::ode_walk_chz_thresholds(
+        ode,
+        disposition,
+        init_reads,
+        dose_reads,
+        subject,
+        chz_state,
+        threshold,
+        horizon,
+        on_cross,
+    )
+}
 use crate::diagnostics::Diagnostic;
 use crate::diagnostics::EngineError;
 use crate::estimation::population_check::OutOfDomain;

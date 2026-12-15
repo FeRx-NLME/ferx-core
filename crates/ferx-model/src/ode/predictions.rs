@@ -10401,7 +10401,7 @@ pub fn ode_solve_until_chz_threshold(
 /// reason when a segment failed, after any crossings already reported.
 #[cfg(feature = "survival")]
 #[allow(clippy::too_many_arguments)]
-pub fn ode_walk_chz_thresholds(
+pub(crate) fn ode_walk_chz_thresholds(
     ode: &OdeSpec, disposition: DispositionReads<'_>, init_reads: InitReads<'_>,
     dose_reads: DoseReads<'_>, subject: &Subject, chz_state: usize, mut threshold: f64,
     horizon: f64, on_cross: &mut dyn FnMut(f64) -> Option<f64>,
