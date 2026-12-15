@@ -978,8 +978,16 @@ impl<'a> CovPlan<'a> {
             sc.width,
             &so.placed.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
         ));
-        let fold =
-            if basis::mu_fold_off() { None } else { MuFold::at(sc.model, subject, &th, &sc.eta) };
+        let fold = if basis::mu_fold_off() {
+            None
+        } else {
+            let kappas: Vec<Vec<f64>> = sc
+                .layout
+                .as_ref()
+                .map(|l| l.kappa_chunks(&sc.eta).iter().map(|k| k.to_vec()).collect())
+                .unwrap_or_default();
+            MuFold::at(sc.model, subject, &th, &sc.eta, &kappas)
+        };
         CovPlan {
             ctx,
             sc,
