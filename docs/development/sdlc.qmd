@@ -759,12 +759,15 @@ follow it (#3616; `tests/ci_release_branches.rs` pins the triggers):
 
 - The `release-protection` ruleset gives `release-*` the rules of
   `main-protection` (no deletion or force push, PR required, the same required
-  checks). Create it once, from the live `main-protection`, so the two cannot
-  start out different:
+  checks), except the merge queue, which GitHub refuses on a wildcard branch
+  pattern. A release branch takes few PRs, so it does without the queue. The
+  ruleset was created once (id 29612736) from the live `main-protection`, so
+  the two did not start out different; to recreate it:
 
   ```bash
   gh api repos/FeRx-NLME/ferx-core/rulesets/16547557 \
-    | jq '{name: "release-protection", target, enforcement, rules,
+    | jq '{name: "release-protection", target, enforcement,
+           rules: [.rules[] | select(.type != "merge_queue")],
            bypass_actors: [(.bypass_actors // [])[] | .actor_id //= 1],
            conditions: {ref_name: {include: ["refs/heads/release-*"], exclude: []}}}' \
     | gh api -X POST repos/FeRx-NLME/ferx-core/rulesets --input -
