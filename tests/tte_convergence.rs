@@ -1610,7 +1610,7 @@ fn rtte_saem_seed_mean_omega(
         .map(|seed| {
             let mut opts = FitOptions {
                 method: EstimationMethod::Saem,
-                saem_n_exploration: 400,
+                saem_n_exploration: Some(400),
                 saem_n_convergence: 200,
                 saem_seed: Some(seed),
                 run_covariance_step: false,

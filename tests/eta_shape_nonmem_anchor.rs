@@ -253,7 +253,7 @@ fn saem_estimates_a_free_shape_theta() {
     let pop = read_nonmem_csv(Path::new(DATA), None, None).expect("the dataset must load");
     let options = FitOptions {
         method: EstimationMethod::Saem,
-        saem_n_exploration: 30,
+        saem_n_exploration: Some(30),
         saem_n_convergence: 20,
         run_covariance_step: false,
         saem_seed: Some(1716),
