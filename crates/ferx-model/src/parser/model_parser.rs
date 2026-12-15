@@ -4409,9 +4409,10 @@ fn register_endpoint_covariates(
 /// (#3621 review rounds 3 to 6): those an endpoint block (`endpoint_covs`) or an
 /// `[individual_parameters]` statement reads, minus those a live Gaussian read reaches.
 /// The Gaussian side is every [`OUTSIDE_READER_BLOCKS`] block but the endpoint ones, plus
-/// the engine's dose attributes bound by name (`F1`, `ALAG1`); the walk runs the
-/// statements backwards with last-assignment semantics, so an assignment a later one
-/// overwrites (`V = CMT` before `V = TVV`) is dead. A PK slot counts only through those
+/// the engine's dose attributes bound by name (`F1`, `ALAG1`); [`live_reads_backwards`]
+/// runs the statements backwards with last-assignment semantics, so an assignment a later
+/// one overwrites (`V = CMT` before `V = TVV`, or before an `if` / `else` assigning `V` in
+/// every arm) is dead. A PK slot counts only through those
 /// blocks: `pk(...)` names its variables and an ODE reads its own, so an unread canonical
 /// name (`Q` beside `one_cpt_oral`) seeds nothing. A covariate read elsewhere (a level
 /// block's index column) is not listed.
@@ -4432,25 +4433,7 @@ fn non_gaussian_covariates(
             .map(|n| n.to_ascii_uppercase()),
     );
     let mut gaussian: HashSet<String> = HashSet::new();
-    for s in indiv_stmts.iter().rev() {
-        let stmt = std::slice::from_ref(s);
-        let live =
-            assigned_vars_in_order(stmt).iter().any(|n| needed.contains(&n.to_ascii_uppercase()));
-        if !live {
-            continue;
-        }
-        // An unconditional assignment defines its name for every earlier read: the
-        // statements before it see a value nothing reads.
-        if let Statement::Assign(name, _) = s {
-            needed.remove(&name.to_ascii_uppercase());
-        }
-        visit_stmt_nodes(stmt, &mut |e: &Expression| {
-            if let Expression::Variable(name) = e {
-                needed.insert(name.to_ascii_uppercase());
-            }
-        });
-        collect_covariates_in_stmts(stmt, &mut gaussian);
-    }
+    live_reads_backwards(indiv_stmts, &mut needed, &mut gaussian);
     let mut read = HashSet::new();
     collect_covariates_in_stmts(indiv_stmts, &mut read);
     let mut out: Vec<String> = endpoint_covs;
@@ -4458,6 +4441,69 @@ fn non_gaussian_covariates(
     out.retain(|c| !gaussian.contains(c) && !ids.contains(&c.to_ascii_uppercase()));
     out.sort();
     out
+}
+
+/// Backward liveness over `stmts` (#3621 review rounds 6 and 7). On entry `needed` holds
+/// the upper-cased names read after `stmts`; on exit, those read before them. Every
+/// covariate a live statement reads goes into `gaussian`.
+///
+/// An assignment to a needed name is live and kills it (its own right-hand side may read it
+/// back). An `if` runs each arm on a copy of what is needed after it; what is needed before
+/// it is the union of the arms, plus the after-set itself when there is no `else` (no arm
+/// may run), so only an `if` / `else` assigning a name in every arm kills it. Its
+/// conditions are live when any arm assigns a needed name.
+fn live_reads_backwards(
+    stmts: &[Statement], needed: &mut HashSet<String>, gaussian: &mut HashSet<String>,
+) {
+    fn note(needed: &mut HashSet<String>, gaussian: &mut HashSet<String>, e: &Expression) {
+        match e {
+            Expression::Variable(n) => {
+                needed.insert(n.to_ascii_uppercase());
+            }
+            Expression::Covariate(n) => {
+                gaussian.insert(n.clone());
+            }
+            _ => {}
+        }
+    }
+    for s in stmts.iter().rev() {
+        match s {
+            Statement::Assign(name, e) => {
+                if needed.remove(&name.to_ascii_uppercase()) {
+                    visit_expr_nodes(e, &mut |x| note(needed, gaussian, x));
+                }
+            }
+            Statement::If { branches, else_body } => {
+                let after = needed.clone();
+                let mut before = if else_body.is_none() { after.clone() } else { HashSet::new() };
+                for body in branches.iter().map(|(_, b)| b).chain(else_body) {
+                    let mut arm = after.clone();
+                    live_reads_backwards(body, &mut arm, gaussian);
+                    before.extend(arm);
+                }
+                *needed = before;
+                let stmt = std::slice::from_ref(s);
+                if assigned_vars_in_order(stmt)
+                    .iter()
+                    .any(|n| after.contains(&n.to_ascii_uppercase()))
+                {
+                    for (cond, _) in branches {
+                        visit_condition_nodes(cond, &mut |x| note(needed, gaussian, x));
+                    }
+                }
+            }
+            // Not built before resolution; read conservatively: all or nothing.
+            _ => {
+                let stmt = std::slice::from_ref(s);
+                if assigned_vars_in_order(stmt)
+                    .iter()
+                    .any(|n| needed.contains(&n.to_ascii_uppercase()))
+                {
+                    visit_stmt_nodes(stmt, &mut |x| note(needed, gaussian, x));
+                }
+            }
+        }
+    }
 }
 
 /// Parse a full model string including all optional blocks.

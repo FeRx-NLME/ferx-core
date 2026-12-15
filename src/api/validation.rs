@@ -785,7 +785,13 @@ fn check_obs_cmt_unread(model: &CompiledModel, population: &Population) -> Vec<D
             *counts.entry(c).or_default() += 1;
         }
     }
-    // A column that separates two or more compartments silences both findings
+    // A model whose Gaussian side reads `CMT` itself chooses its prediction by compartment
+    // (`y = if (CMT == 1) depot else central / V`), on one compartment as on several
+    // (#3621 review round 7).
+    if gaussian_columns(model).any(|c| c.eq_ignore_ascii_case("CMT")) {
+        return Vec::new();
+    }
+    // Another column that separates two or more compartments silences both findings
     // (maintainer decision a). Not on a single compartment, where any constant column
     // would trivially "separate" it.
     let cmts: Vec<usize> = counts.keys().copied().collect();
@@ -976,15 +982,7 @@ pub(crate) fn defaulted_obs_rows(population: &Population) -> usize {
 fn output_selected_by_column(
     model: &CompiledModel, population: &Population, cmts: &[usize],
 ) -> bool {
-    let renames = model.indiv_param_partials.data_renames();
-    // Only a column the Gaussian prediction or error model reads can give its rows
-    // separate outputs (#3621 review rounds 3 and 6).
-    let non_gaussian = model.non_gaussian_covariates();
-    model.referenced_covariates.iter().filter(|c| !non_gaussian.contains(c)).any(|name| {
-        let name = renames
-            .iter()
-            .find(|(_, header)| header.eq_ignore_ascii_case(name))
-            .map_or(name.as_str(), |(new, _)| new.as_str());
+    gaussian_columns(model).any(|name| {
         let is_cmt = name.eq_ignore_ascii_case("CMT");
         // One value per compartment, `None` once two rows disagree or a row lacks it.
         let mut per_cmt: std::collections::BTreeMap<usize, Option<f64>> = Default::default();
@@ -1002,6 +1000,19 @@ fn output_selected_by_column(
             cmts.iter().filter_map(|c| per_cmt.get(c).copied().flatten()).collect();
         values.len() == cmts.len()
             && values.iter().enumerate().all(|(i, a)| values[..i].iter().all(|b| a != b))
+    })
+}
+
+/// The data columns a live Gaussian read reaches, under their `[data]` names: only such a
+/// column can give the Gaussian rows separate outputs (#3621 review rounds 3, 6 and 7).
+fn gaussian_columns(model: &CompiledModel) -> impl Iterator<Item = &str> {
+    let renames = model.indiv_param_partials.data_renames();
+    let non_gaussian = model.non_gaussian_covariates();
+    model.referenced_covariates.iter().filter(|c| !non_gaussian.contains(c)).map(|name| {
+        renames
+            .iter()
+            .find(|(_, header)| header.eq_ignore_ascii_case(name))
+            .map_or(name.as_str(), |(new, _)| new.as_str())
     })
 }
 

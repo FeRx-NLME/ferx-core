@@ -592,6 +592,37 @@ fn a_column_read_by_an_overwritten_assignment_does_not_silence_the_finding() {
     assert_silent(&conditional, OBS_2_AND_3, "the if may leave V = 1 + FLAG");
 }
 
+#[test]
+fn an_if_else_assigning_in_every_arm_overwrites_too() {
+    // Review round 7: an `if` / `else` that assigns `V` in both arms kills the earlier
+    // `V = 1 + FLAG` as a plain assignment does, and an assignment a later one in the same
+    // arm overwrites is dead there. Mutation: union the after-set into an `if` with an
+    // `else`, or run the arm without killing (the `if` without `else` above stays silent).
+    let error = "  DV ~ proportional(PROP)";
+    let v = "  V  = TVV\n";
+    let with = |params: &str| model_of(&ode_src("  obs_scale = V", error).replace(v, params));
+    let every_arm = with(
+        "  V  = 1 + 0.01 * FLAG\n  if (TVV > 100) {\n    V = TVV\n  } else {\n    V = 2 * TVV\n  }\n",
+    );
+    assert!(every_arm.referenced_covariates.iter().any(|c| c == "FLAG"));
+    let msg = the_message(&every_arm, OBS_2_AND_3);
+    assert!(msg.contains("2 (5 rows), 3 (4 rows)"), "{msg}");
+
+    let dead_in_arm = with(
+        "  if (TVV > 100) {\n    V = 1 + 0.01 * FLAG\n    V = TVV\n  } else {\n    V = 2 * TVV\n  }\n",
+    );
+    let msg = the_message(&dead_in_arm, OBS_2_AND_3);
+    assert!(msg.contains("2 (5 rows), 3 (4 rows)"), "{msg}");
+
+    let one_arm_reads = with(
+        "  V  = 1 + 0.01 * FLAG\n  if (TVV > 100) {\n    V = TVV\n  } else {\n    V = 2 * V\n  }\n",
+    );
+    assert_silent(&one_arm_reads, OBS_2_AND_3, "the else arm reads V = 1 + FLAG");
+    let condition_reads =
+        with("  if (FLAG > 0) {\n    V = TVV\n  } else {\n    V = 2 * TVV\n  }\n");
+    assert_silent(&condition_reads, OBS_2_AND_3, "FLAG chooses V");
+}
+
 // ---------------------------------------------------------------------------
 // `W_OBS_CMT_NOT_PREDICTED`: an observation on a `pk` compartment other than central
 // ---------------------------------------------------------------------------
@@ -898,6 +929,25 @@ fn pk_and_ode_template_spellings_report_the_same_compartments() {
     let t = not_predicted(&readout, OBS_1_ONLY);
     assert!(t.contains("`ode_template one_cpt_oral`, whose `y = …` readout"), "{t}");
     assert!(t.contains("record them on CMT 2"), "{t}");
+}
+
+#[test]
+fn a_readout_that_reads_cmt_chooses_its_own_prediction() {
+    // Review round 7: `y = if (CMT == 1) …` predicts the depot for the CMT-1 rows, so they
+    // are predicted, even with no second compartment for the column gate to separate.
+    // Mutation: drop the CMT-read return, or run it only on two or more compartments.
+    let readout = |y: &str| {
+        pk_oral(
+            "",
+            &format!("\n[scaling]\n  y = {y}\n"),
+            "TVCL * exp(ETA_CL)",
+            "  DV ~ combined(PROP, ADD)",
+        )
+    };
+    let by_cmt = readout("if (CMT == 1) DEPOT / V else CENTRAL / V");
+    assert!(by_cmt.referenced_covariates.iter().any(|c| c.eq_ignore_ascii_case("CMT")));
+    assert_no_finding(&by_cmt, OBS_1_ONLY, "the readout predicts the depot on CMT 1");
+    assert!(not_predicted(&readout("CENTRAL / V"), OBS_1_ONLY).contains("1 (depot, 4 rows)"));
 }
 
 #[test]
