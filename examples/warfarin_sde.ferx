@@ -6,11 +6,9 @@
 # large relative to sigma is evidence that the ODE structure is missing a
 # mechanism.
 #
-# It is not a remedy for IWRES autocorrelation.  ferx implements the covariance
-# half of the EKF: the state mean stays the deterministic ODE solution and is
-# never corrected by the observed values, so nothing is filtered — the filter
-# only inflates the residual variance at each observation by the integrated
-# covariance: V_total = P[central] + sigma^2(PRED).
+# The fit runs an extended Kalman filter: at each observation it scores the
+# innovation DV - IPRED against P[central] + sigma^2 and corrects the state
+# mean with it, so IPRED is the one-step-ahead prediction.
 # DIFF_CENTRAL is estimated on the variance scale (not SD).
 #
 # The FOCE/FOCEI gradient is exact (the filter's process-noise variance is

@@ -176,7 +176,11 @@ fn unknown_block_also_fails_the_parser_directly() {
         Err(e) => e,
         Ok(_) => panic!("unknown block must fail the parse"),
     };
-    assert!(err.starts_with("Unknown block `[scalings]`"), "{err}");
+    // The direct parse names the file it cannot parse, as `ModelSource` does
+    // (#3227), with the parser's own message after it.
+    let want =
+        format!("error parsing the model file {}: Unknown block `[scalings]`", model.display());
+    assert!(err.starts_with(&want), "{err}");
     assert!(err.contains("did you mean `[scaling]`"), "{err}");
     let _ = std::fs::remove_file(&model);
 }
@@ -718,15 +722,15 @@ fn report_serializes_to_json() {
     assert!(json.contains("\"diagnostics\":[]"));
 }
 
-/// A twin-less flip-flop transit model (an inert `[scaling] obs_scale = 1` block declines the
-/// ODE-twin desugar; ke = CL/V = 0.5 ≥ KTR = (3+1)/20 = 0.2) is rejected by `ferx check` with a
-/// hard `E_TRANSIT_FLIP_FLOP` error, mirroring `fit()` (#776). (A `lagtime=`/`f=` form now gets a
-/// twin and auto-routes instead — see #735.)
+/// A twin-less flip-flop model (an inert `[scaling] obs_scale = 1` block declines the ODE-twin
+/// desugar; ke = CL/V = 0.5) is rejected by `ferx check` with a hard `E_IG_FLIP_FLOP` error as
+/// inverse-Gaussian (abscissa `1/(2·20·0.125) = 0.2`), mirroring `fit()` (#776), and passes as
+/// transit (`KTR = (3+1)/20 = 0.2`), whose closed form serves the flip-flop regime (#3258).
 #[test]
-fn twin_less_flip_flop_transit_is_rejected_by_check() {
-    let model = temp_model(
-        "flipflop_notwin",
-        "\
+fn twin_less_flip_flop_is_rejected_by_check_as_ig_and_passes_as_transit() {
+    let src = |indiv: &str, pk: &str| {
+        format!(
+            "\
 [parameters]
   theta TVCL(2.0, 0.001, 50.0)
   theta TVV(4.0, 0.1, 500.0)
@@ -738,35 +742,51 @@ fn twin_less_flip_flop_transit_is_rejected_by_check() {
 [individual_parameters]
   CL = TVCL * exp(ETA_CL)
   V = TVV
-  NTR = TVNTR
+  {indiv}
   MTT = TVMTT
 
 [structural_model]
-  pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)
+  pk {pk}
 
 [scaling]
   obs_scale = 1
 
 [error_model]
   DV ~ proportional(PROP)
-",
-    );
+"
+        )
+    };
     let data =
-        temp_data("flipflop_notwin", "ID,TIME,AMT,EVID,DV,MDV\n1,0,100,1,.,1\n1,2,0,1.0,0\n");
-    let report = validate_model_file(model.to_str().unwrap(), Some(data.to_str().unwrap()));
-    assert!(!report.valid, "twin-less flip-flop must fail ferx check");
+        temp_data("flipflop_notwin", "ID,TIME,AMT,EVID,DV,MDV\n1,0,100,1,.,1\n1,2,0,0,1.0,0\n");
+    let ig = temp_model(
+        "flipflop_notwin_ig",
+        &src("CV2 = 1 / (2 * (TVNTR + 1))", "one_cpt_ig(cl=CL, v=V, mat=MTT, cv2=CV2)"),
+    );
+    let report = validate_model_file(ig.to_str().unwrap(), Some(data.to_str().unwrap()));
+    assert!(!report.valid, "twin-less IG flip-flop must fail ferx check");
     let d = report
         .diagnostics
         .iter()
-        .find(|d| d.code == "E_TRANSIT_FLIP_FLOP")
-        .expect("expected E_TRANSIT_FLIP_FLOP diagnostic");
+        .find(|d| d.code == "E_IG_FLIP_FLOP")
+        .expect("expected E_IG_FLIP_FLOP diagnostic");
     assert!(
         d.message.contains("flip-flop") && d.message.contains("no ODE twin"),
         "unexpected message: {}",
         d.message
     );
-    let _ = std::fs::remove_file(&model);
-    let _ = std::fs::remove_file(&data);
+    let transit = temp_model(
+        "flipflop_notwin_transit",
+        &src("NTR = TVNTR", "one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)"),
+    );
+    let report = validate_model_file(transit.to_str().unwrap(), Some(data.to_str().unwrap()));
+    assert!(
+        report.valid && !report.diagnostics.iter().any(|d| d.message.contains("flip-flop")),
+        "transit flip-flop passes ferx check: {:?}",
+        report.diagnostics
+    );
+    for f in [&ig, &transit, &data] {
+        let _ = std::fs::remove_file(f);
+    }
 }
 
 /// `ferx check` surfaces the structural transit rejects (here a non-depot `CMT≠1` dose) as
@@ -1073,6 +1093,9 @@ fn overridden_zero_variance_fails_fit_even_though_the_file_is_fine() {
 /// below). The Ω half pinned here is still silent: #2865 left the internal
 /// rails at `maxiter = 0` as they were.
 ///
+/// `FIX` has no rail either way: the `0.0 FIX` η is a placeholder, which the parser removes
+/// (#3150 beside a live η, #3381 as the model's only one), so there is no variance left to clamp.
+///
 /// This goes through `fit()` rather than composing `pack_params` /
 /// `clamp_to_bounds` by hand: composing them would assert that
 /// `clamp_to_bounds` clamps, which is a tautology, and would stay green if
@@ -1102,20 +1125,13 @@ fn an_eval_only_fit_reports_the_rail_not_the_declared_zero() {
     );
 
     // `FIX` is the remedy the diagnostic recommends, so it must not have this
-    // problem: pinning makes `lower == packed`, so the clamp is a no-op.
+    // problem: the placeholder is removed, so there is no variance to clamp.
     let fixed_path = temp_model("rail_eval_only_fix", &rail_model_src("omega ETA_CL ~ 0.0 FIX"));
     let fixed = parse_full_model_file(&fixed_path).unwrap().model;
+    assert_eq!(fixed.n_eta, 0, "the `0.0 FIX` placeholder is removed (#3381)");
     let fixed_eval = fit(&fixed, &pop, &fixed.default_params, &eval_only).expect("`0.0 FIX` eval");
-    let fixed_at = fixed_eval.omega[(0, 0)];
-    // Not bit-exact: the pin is on the *packed* coordinate, so the value still
-    // round-trips variance → chol → ln → exp → chol², costing ~2 ULP. The point
-    // is that it stays at `1e-8` rather than moving 614× to the rail, so the
-    // bound is relative and tight enough to exclude `exp(-12)` by ~9 orders.
-    assert!(
-        (fixed_at - declared).abs() < declared * 1e-12,
-        "a FIX-ed zero is pinned at its packed start, so it is evaluated as \
-         declared: {fixed_at} vs {declared}"
-    );
+    assert_eq!(fixed_eval.omega.nrows(), 0, "no Ω row, so nothing to move to the rail");
+    assert!(fixed_eval.ofv.is_finite(), "{}", fixed_eval.ofv);
 
     let _ = std::fs::remove_file(&model_path);
     let _ = std::fs::remove_file(&fixed_path);

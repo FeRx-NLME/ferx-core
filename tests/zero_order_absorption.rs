@@ -615,7 +615,7 @@ fn infusion_into_zero_order_compartment_is_rejected() {
     // An infusion (RATE>0) into a zero_order compartment is rejected with
     // E_ABSORPTION_RATE_ZERO_ORDER (#719 gap 2): the density kernels now serve an infusion via
     // the convolution `R_in_inf`, but a zero_order input is itself a spanning window, so infusing
-    // it is a window-with-window convolution (a follow-up).
+    // it is a window-with-window convolution, which is not supported.
     use ferx_core::check_model_data;
     let model = parse_full_model(ZERO_ORDER_MODEL).expect("zero_order model parses").model;
     // RATE=25 → an infusion window of AMT/RATE = 4 h into the zero_order compartment (CMT 1).

@@ -189,7 +189,7 @@ fn run_bootstrap_command(args: &[String], model_path: &str) -> Result<i32, Strin
     eprintln!(
         "Data:  {} subjects, {} observations from {}",
         prepared.population.subjects.len(),
-        prepared.population.n_obs(),
+        prepared.population.n_scored_records(),
         prepared.data_path
     );
     eprintln!(
@@ -309,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_psn() {
+    fn defaults_are_200_samples_with_retry() {
         let o = parse_options(&args(&["m.ferx"]), Some("m.ferx")).unwrap();
         assert_eq!(o.samples, 200);
         assert!(o.update_inits);
@@ -363,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn negated_flags_turn_the_psn_defaults_off() {
+    fn negated_flags_turn_the_defaults_off() {
         let o = parse_options(
             &args(&[
                 "m.ferx",

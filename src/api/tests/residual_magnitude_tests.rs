@@ -3,6 +3,8 @@
 //! that evaluates to zero, a negative number, or a non-finite value at the
 //! initial estimates is a hard error, not a fit that silently lets one row own
 //! the objective.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use super::check_model_data;
 use crate::parser::model_parser::parse_model_string;
@@ -95,7 +97,7 @@ fn a_model_with_no_magnitude_is_not_checked() {
 /// A `TAD`-reading magnitude on a dataset with a **pre-dose** sample (review
 /// of #1273): `Subject::time_after_dose` once returned `NaN` there, this check
 /// saw a non-finite multiplier and `fit()` refused a valid model with the
-/// covariate-cell message. The pre-dose row is Pharmpy's dose group `0` and
+/// covariate-cell message. The pre-dose row is dose group `0` and
 /// reads a finite offset now.
 #[test]
 fn a_tad_magnitude_passes_with_a_pre_dose_sample() {
@@ -108,7 +110,7 @@ fn a_tad_magnitude_passes_with_a_pre_dose_sample() {
          1.0))\n",
     )
     .expect("parse");
-    assert!(model.ruv_magnitude.as_ref().unwrap().uses_tad);
+    assert!(model.ruv_magnitude.as_ref().unwrap().uses_tad());
     let subject = Subject {
         id: "1".to_string(),
         doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
@@ -128,8 +130,8 @@ fn a_tad_magnitude_passes_with_a_pre_dose_sample() {
     };
     let diags = check_model_data(&model, &pop);
     assert!(diags.iter().all(|d| d.code != "E_RUV_MAGNITUDE_NONPOSITIVE"), "{diags:?}");
-    // The pre-dose row is in the early group (TAD = 0 < 2), like Pharmpy's
-    // group 0 — not, as a NaN would have it, in the late one.
+    // The pre-dose row is in the early group (TAD = 0 < 2), as dose group 0
+    // has it — not, as a NaN would have it, in the late one.
     let mult = model
         .ruv_obs_mult(&pop.subjects[0], &model.default_params.theta)
         .expect("active magnitude");
@@ -151,7 +153,7 @@ use crate::types::SimOutcome;
 use crate::SimulateOptions;
 
 /// The Gaussian value on a simulated row, or a panic for a non-Gaussian one.
-fn continuous(r: &crate::api::SimulationResult) -> f64 {
+fn continuous(r: &crate::sim_result::SimulationResult) -> f64 {
     match r.outcome {
         SimOutcome::Continuous { value } => value,
         _ => panic!("expected a Gaussian row"),

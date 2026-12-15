@@ -329,13 +329,49 @@ fn an_oracle_subject_is_named_with_its_replicates() {
     );
 }
 
+/// With assay replicates the line counts over `n_sim × n_reps` runs and names the first
+/// by its sim and rep (#946 PR3 review r1 row 2): two sims × two reps, an oracle plan
+/// evaluated in each, all four absorbed.
+///
+/// Mutation: the run-level count without `× n_reps` ("4 of 2").
+#[test]
+fn an_oracle_subject_is_counted_over_every_assay_replicate() {
+    let p = model(&block(
+        "500 + 0 * CL",
+        "[250, 4000]",
+        "  dose_knowledge = oracle\n",
+        "signal < 0 : increase 10%",
+    ));
+    let spec = p.adaptive_dosing.as_ref().expect("block present");
+    let opts = AdaptiveSimulateOptions { seed: Some(17), n_reps: 2, ..Default::default() };
+    let r = simulate_adaptive_from_spec(
+        &p.model,
+        &pop(&[("1", 70.0)]),
+        &p.model.default_params,
+        2,
+        spec,
+        &opts,
+    )
+    .expect("runs");
+    let w = absorbed_warnings(&r)[0];
+    assert!(
+        w.contains(
+            "From the start dose on: '1' in 4 of 4 replicate(s), first in sim 1, rep 1 at 500."
+        ),
+        "{w}"
+    );
+}
+
 /// The replicate count is the number of replicates the step is absorbed in, not the
 /// number of replicates (#2890 review r1 row 4). `start_dose = 62.5 * CL` is 375 at the
 /// typical clearance, so a draw below it is placed at 250, where `increase 25%` is
 /// absorbed, and a draw above it at 500 or more, where it is not. The rule never fires
 /// (`signal < 0`), so each replicate's first ledger dose is its placed start dose: the
 /// expected count and first replicate are read from the ledger. Both kinds of
-/// replicate must occur, which is asserted.
+/// replicate must occur, which is asserted, and sim 1 must not be absorbed, so the first
+/// absorbed replicate is not the run's first. Seed 23: since η is keyed by subject id
+/// (#947), seeds 17 to 22 and 24 all absorb sim 1 (measured); 23 absorbs 10 of 12 from
+/// sim 2 on.
 ///
 /// Mutations: `{n_sim} of {n_sim}` or `{n} of {n}` in the text; the first replicate of
 /// the run named in place of the first absorbed one.
@@ -348,7 +384,17 @@ fn an_oracle_subject_counts_only_the_replicates_the_step_is_absorbed_in() {
         "  dose_knowledge = oracle\n",
         "signal < 0 : increase 25%",
     ));
-    let r = run_n(&p, &pop(&[("1", 70.0)]), N).expect("runs");
+    let spec = p.adaptive_dosing.as_ref().expect("block present");
+    let opts = AdaptiveSimulateOptions { seed: Some(23), ..Default::default() };
+    let r = simulate_adaptive_from_spec(
+        &p.model,
+        &pop(&[("1", 70.0)]),
+        &p.model.default_params,
+        N,
+        spec,
+        &opts,
+    )
+    .expect("runs");
     let starts: Vec<(usize, f64)> =
         r.ledger.iter().filter(|e| e.dose_idx == 0).map(|e| (e.sim, e.amt)).collect();
     assert_eq!(starts.len(), N, "{starts:?}");
@@ -386,7 +432,11 @@ fn an_oracle_subject_whose_replicates_differ_is_named_in_both_groups() {
     let population = pop(&[("s1", 70.0), ("s2", 70.0)]);
     let plan = |replicate, found| AbsorbedPlan {
         subject: 0,
-        replicate: Some(crate::sim::adaptive::ReplicateTag { draw: None, sim: replicate }),
+        replicate: Some(crate::sim::adaptive::ReplicateTag {
+            draw: None,
+            sim: replicate,
+            rep: None,
+        }),
         found,
     };
     let plans =

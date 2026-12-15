@@ -16,6 +16,8 @@
 //!
 //! Every number below was measured on macOS arm64 and again on Linux aarch64
 //! (`tools/linux-test.sh`), which agreed in every printed digit.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use super::*;
 
@@ -233,6 +235,7 @@ fn a_counted_block_read_by_the_binary_predictor_takes_its_levels_from_the_record
 /// matrix (the iterations) or is not counted, and when either matrix is the wrong function
 /// (the levels).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_binary_read_block_takes_the_exact_newton_matrix_under_every_method() {
     for (name, method) in ARMS {
         let p = b1(None, method);
@@ -291,6 +294,7 @@ fn a_binary_read_block_takes_the_exact_newton_matrix_under_every_method() {
 /// quadrature arm is ignored (the node-count part), and when the solve stops off the
 /// minimum (D0).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_profiled_binary_objective_is_the_unprofiled_one_under_every_method() {
     let (theta, omega, _) = nonmem_optimum();
     let mut ofv = Vec::new();

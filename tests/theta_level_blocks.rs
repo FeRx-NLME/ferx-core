@@ -1026,11 +1026,20 @@ fn the_level_reporting_surface_is_reachable_from_outside_the_crate() {
         .expect("level uncertainty");
     let levels = &map["PLACEBO"];
     assert_eq!(levels[0].se, Some(0.04f64.sqrt()));
-    assert_eq!(levels[0].sir_ci, Some((theta[1], theta[1] + 0.5)));
+    // Two draws: the type-7 percentiles (#1864) sit 2.5% in from each end of
+    // the draws' range, `x0 + 0.025·(x1 − x0)` and `x0 + 0.975·(x1 − x0)`.
+    let (lo, hi) = levels[0].sir_ci.expect("the free level's interval");
+    assert!(
+        (lo - (theta[1] + 0.0125)).abs() < 1e-12 && (hi - (theta[1] + 0.4875)).abs() < 1e-12,
+        "({lo}, {hi})"
+    );
     let derived = levels[5].se.expect("the dependent level's SE");
     assert!((derived - 0.2f64.sqrt()).abs() < 1e-15, "sqrt(5 × 0.04): {derived}");
     let (lo, hi) = levels[5].sir_ci.expect("the dependent level's interval");
-    assert!((lo - (-free - 2.5)).abs() < 1e-12 && hi == -free, "({lo}, {hi})");
+    assert!(
+        (lo - (-free - 2.4375)).abs() < 1e-12 && (hi - (-free - 0.0625)).abs() < 1e-12,
+        "({lo}, {hi})"
+    );
 
     assert_eq!(THETA_BLOCK_COMPACT_MIN, 20);
     assert!(

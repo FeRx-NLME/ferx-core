@@ -159,3 +159,63 @@ fn dtmm_2state_fit_converges_to_nonmem() {
         assert!((f - n).abs() < 0.05, "θ{i}: ferx {f} NONMEM {n}");
     }
 }
+
+/// DTMM simulation and prediction on the anchored dataset (#3319). `simulate()` emits one
+/// row per state record — the first of each subject at its data state, every later one a
+/// declared code — and `predict_categorical()` one probability row per record after a
+/// subject's first, which `predict()` (continuous only) points to with `E_DTMM_UNSUPPORTED`.
+#[test]
+fn dtmm_2state_simulates_and_predicts() {
+    use ferx_core::types::{ObsRecord, Prediction, SimOutcome};
+    let run = prepare_run(&anchor("dtmm_2state_fit.ferx"), Some(&anchor("dtmm_2state.csv")))
+        .expect("load");
+    let (model, pop, params) = (&run.parsed.model, &run.population, &run.init_params);
+    let states = |s: &ferx_core::types::Subject| -> Vec<usize> {
+        s.obs_records
+            .iter()
+            .filter_map(|r| match r {
+                ObsRecord::DiscreteState { state, .. } => Some(*state),
+                _ => None,
+            })
+            .collect()
+    };
+    let n_records: usize = pop.subjects.iter().map(|s| states(s).len()).sum();
+    let n_sim = 3;
+    let sims = ferx_core::simulate_with_seed(model, pop, params, n_sim, 3319).expect("simulate");
+    assert_eq!(sims.len(), n_sim * n_records);
+    let mut changed = 0;
+    for subject in &pop.subjects {
+        let data = states(subject);
+        for sim in 1..=n_sim {
+            let drawn: Vec<usize> = sims
+                .iter()
+                .filter(|r| r.id == subject.id && r.sim == sim)
+                .map(|r| match r.outcome {
+                    SimOutcome::Category { state } => state,
+                    ref o => panic!("not a state row: {o:?}"),
+                })
+                .collect();
+            assert_eq!(drawn.len(), data.len(), "subject {}", subject.id);
+            assert_eq!(
+                drawn[0], data[0],
+                "subject {}: the first record is conditioned on",
+                subject.id
+            );
+            assert!(drawn.iter().all(|&s| s <= 1), "{drawn:?}");
+            changed += usize::from(drawn != data);
+        }
+    }
+    assert!(changed > 0, "every simulated chain reproduced its data");
+
+    let preds = ferx_core::predict_categorical(model, pop, params).expect("predict_categorical");
+    assert_eq!(preds.len(), n_records - pop.subjects.len());
+    for p in &preds {
+        let Prediction::CatProbs { probs } = &p.prediction else { panic!("{p:?}") };
+        assert_eq!(probs.len(), 2);
+        assert!((probs[0] + probs[1] - 1.0).abs() < 1e-15 && probs.iter().all(|&q| q > 0.0));
+    }
+
+    let err = ferx_core::predict(model, pop, params).expect_err("no continuous rows");
+    assert_eq!(err.code(), Some("E_DTMM_UNSUPPORTED"), "{err}");
+    assert!(err.to_string().contains("predict_categorical()"), "{err}");
+}

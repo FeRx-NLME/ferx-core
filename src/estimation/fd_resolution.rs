@@ -397,12 +397,13 @@ mod tests {
             converged,
             used_fallback,
             nm_polished,
-            grad_norm: 0.0,
             nll: 1.0,
             kappas: Vec::new(),
             hard_reject: false,
             screen_moved: false,
             twin_moved: false,
+            kink_stall: false,
+            iov_scan_moved: false,
             ipreds: None,
         };
         assert!(ebe_resolved(&ebe(true, false, false)));

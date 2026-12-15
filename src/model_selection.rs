@@ -9,7 +9,7 @@
 //!
 //! # BIC variants
 //!
-//! `FitResult::bic` is the classical `OFV + p·ln(n_obs)`. Pharmpy's `iivsearch`
+//! `FitResult::bic` is the classical `ofv_data + p·ln(n_obs)`. Pharmpy's `iivsearch`
 //! and `modelsearch` rank on the Delattre et al. (2014) *mixed* BIC instead,
 //! which penalises population parameters of the random-effects class on
 //! `ln(n_subjects)` and the rest on `ln(n_obs)` — ranking IIV structures on the
@@ -28,6 +28,8 @@
 //! initial estimates is ranked on an OFV that says nothing about the model.
 //! [`check_strictness`] evaluates the pyDarwin-style gates and returns the
 //! *reasons*, so a search report can say why a candidate was excluded.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use nalgebra::DMatrix;
 use serde::{Deserialize, Serialize};
@@ -56,27 +58,10 @@ pub enum BicType {
     Fixed,
 }
 
-impl BicInputs {
-    /// Total free parameters in the tally; equals `FitResult::n_parameters`
-    /// for a result produced by `fit()`.
-    pub fn n_free(&self) -> usize {
-        self.theta_random + self.theta_fixed + self.omega + self.kappa + self.sigma
-    }
-
-    /// Free parameters penalised on `ln(n_subjects)` by the mixed BIC.
-    pub fn n_random_class(&self) -> usize {
-        self.theta_random + self.omega + self.kappa + if self.sigma_random { self.sigma } else { 0 }
-    }
-
-    /// Free parameters penalised on `ln(n_obs)` by the mixed BIC.
-    pub fn n_fixed_class(&self) -> usize {
-        self.theta_fixed + if self.sigma_random { 0 } else { self.sigma }
-    }
-}
-
 /// The BIC of a fit under one of the four penalty conventions.
 ///
-/// `OFV + penalty`, where the penalty is:
+/// `FitResult::ofv_data + penalty`: the −2 log L without any prior penalty (#3399), as
+/// in `FitResult::bic`. The penalty is:
 ///
 /// | kind     | penalty |
 /// |----------|---------|
@@ -93,7 +78,7 @@ impl BicInputs {
 /// Returns `NaN` when the fit has no information criterion (`FitResult::bic` is `None`,
 /// #2973), or when the tally cannot support the penalty: a hand-built result
 /// (all-zero counts with `n_parameters > 0`), or a zero subject / record count under a convention that needs its log. A
-/// count of zero never needs a log — every variant is `ofv` for a fit with no
+/// count of zero never needs a log — every variant is `ofv_data` for a fit with no
 /// free parameter, whatever `n_subjects` / `n_obs` say — so the four variants
 /// agree on such a fit and `Fixed` stays equal to `FitResult::bic` on it.
 pub fn bic(result: &FitResult, kind: BicType) -> f64 {
@@ -137,7 +122,7 @@ pub fn bic(result: &FitResult, kind: BicType) -> f64 {
         }
     };
     match penalty {
-        Some(p) => result.ofv + p,
+        Some(p) => result.ofv_data + p,
         None => f64::NAN,
     }
 }
@@ -152,7 +137,7 @@ pub(crate) fn counted_held_mask(
     model: &CompiledModel, template: &ModelParameters, held_mask: &[bool],
 ) -> Vec<bool> {
     let mut out = held_mask.to_vec();
-    for i in model.indiv_param_partials.theta_blocks.profiled_theta_indices() {
+    for i in model.indiv_param_partials.theta_blocks().profiled_theta_indices() {
         if !template.theta_fixed.get(i).copied().unwrap_or(false) {
             if let Some(h) = out.get_mut(i) {
                 *h = false;
@@ -225,11 +210,12 @@ pub(crate) fn bic_inputs_for(
 ///
 /// `Default` is the pyDarwin posture: require convergence, do not require a
 /// covariance step, reject a condition number above 1000 or a parameter
-/// correlation above 0.95 *when a covariance matrix is present*, reject
-/// boundary estimates and init stalls. [`Strictness::none`] turns every gate
+/// correlation above 0.95 or a θ relative standard error above 1000 % *when a
+/// covariance matrix is present*, reject boundary estimates and init stalls.
+/// The RSE bound is ferx's addition to the pyDarwin posture (#1557). [`Strictness::none`] turns every gate
 /// off for a "rank everything, report everything" run.
 ///
-/// The two threshold gates are evaluated only when their input exists — a fit
+/// The three threshold gates are evaluated only when their input exists — a fit
 /// without a covariance matrix has no condition number to test. Combine them
 /// with `require_covariance` to make them mandatory; on their own they report
 /// the untestable case in [`StrictnessVerdict::skipped`] rather than failing
@@ -269,6 +255,20 @@ pub struct Strictness {
     /// Also fails a regularized covariance step — see
     /// [`max_condition_number`](Self::max_condition_number).
     pub max_correlation: Option<f64>,
+    /// Fail when any free θ's relative standard error, `100·SE/|θ|`, exceeds
+    /// this percentage — the RSE the `InflatedRse` warning reports, read by the
+    /// same function, so the gate and the warning agree on which θ have one (a
+    /// θ with `|θ| ≤ 1e-12` or a non-finite SE has none). θ only; Ω and σ are
+    /// not read. Default 1000: far above the warning's 50 %, so it excludes a
+    /// non-identified candidate — a collapsed peripheral whose covariance step
+    /// did not floor, with a well-conditioned matrix and RSEs in the tens of
+    /// thousands of percent (#1557) — not one that is merely imprecise.
+    ///
+    /// Also fails a regularized covariance step — see
+    /// [`max_condition_number`](Self::max_condition_number): a floored SE
+    /// understates the true one, so an RSE read from it could pass a fit it
+    /// should not.
+    pub max_rse_pct: Option<f64>,
     /// Fail a fit with a θ pinned to a declared bound — the predicate
     /// `bootstrap`'s `skip_estimate_near_boundary` applies
     /// ([`estimate_near_boundary`]).
@@ -295,6 +295,7 @@ impl Default for Strictness {
             require_covariance: false,
             max_condition_number: Some(1000.0),
             max_correlation: Some(0.95),
+            max_rse_pct: Some(1000.0),
             reject_on_boundary: true,
             reject_init_stall: true,
         }
@@ -309,6 +310,7 @@ impl Strictness {
             require_covariance: false,
             max_condition_number: None,
             max_correlation: None,
+            max_rse_pct: None,
             reject_on_boundary: false,
             reject_init_stall: false,
         }
@@ -387,26 +389,55 @@ pub fn check_strictness(result: &FitResult, s: &Strictness) -> StrictnessVerdict
     if let Some(max_r) = s.max_correlation {
         match max_abs_correlation_indexed(result) {
             Some((r, a, b)) if r > max_r => {
+                // The correlation is natural-scale, so is its pair's name (#3241). Where
+                // `natural_coordinate_names` cannot name every coordinate — a multi-η/κ
+                // layout the result does not record, or override values without
+                // descriptors; `fit()` records both — the packed name is kept. The pair is
+                // joined by `and`: a natural name may itself contain ` ~ `.
                 let n = result.covariance_matrix.as_ref().map_or(0, |c| c.nrows());
-                let names = crate::io::output::packed_param_names(result, n);
+                let names = crate::io::output::natural_coordinate_names(result)
+                    .unwrap_or_else(|| crate::io::output::packed_param_names(result, n));
                 let name = |k: usize| {
                     names.get(k).cloned().unwrap_or_else(|| format!("packed coordinate {k}"))
                 };
                 v.failures.push(format!(
-                    "parameter correlation |r| = {r:.4} exceeds {max_r:.4} ({} ~ {})",
+                    "parameter correlation |r| = {r:.4} exceeds {max_r:.4} ({} and {})",
                     name(a),
                     name(b)
                 ));
             }
             Some(_) => {}
+            None => v.skipped.push(correlation_skip_reason(result).to_string()),
+        }
+    }
+
+    if let Some(max_rse) = s.max_rse_pct {
+        match &result.se_theta {
+            Some(se) => {
+                let hits = theta_rses_above(
+                    &result.theta,
+                    &result.theta_fixed,
+                    &result.theta_names,
+                    se,
+                    max_rse,
+                );
+                if !hits.is_empty() {
+                    let list: Vec<String> =
+                        hits.iter().map(|(n, _, _, rse)| format!("{n} ({rse:.1}%)")).collect();
+                    v.failures.push(format!(
+                        "relative standard error exceeds {max_rse:.1}%: {}",
+                        list.join(", ")
+                    ));
+                }
+            }
             None => v.skipped.push(
-                "parameter correlation: no covariance matrix with two or more free parameters"
+                "relative standard error: no standard errors (covariance step not run or failed)"
                     .to_string(),
             ),
         }
     }
 
-    // #1512: both gates above read the covariance matrix, and on a fit whose Hessian
+    // #1512: the condition-number and correlation gates above read the covariance matrix, and on a fit whose Hessian
     // eigenvalue floor fired that matrix is not the inverse of the fit's Hessian. The floor
     // replaces a direction of near-zero (or negative) curvature with a finite one, so a
     // collapsed compartment — V2 → 0 with Q free — leaves no |r| = 1 and no large
@@ -423,13 +454,18 @@ pub fn check_strictness(result: &FitResult, s: &Strictness) -> StrictnessVerdict
     // reported variance it loads on. With the relative `floor = 1e-10·λ_max` and some `q_k² ≥ 1/n_free`,
     // that puts a reported variance ≥ ~5e11/(n_free·λ_max) — a parameter determined ~1e10×
     // worse than the best direction — so even a `minor` floor sits on a non-identified model.
-    if (s.max_condition_number.is_some() || s.max_correlation.is_some())
+    //
+    // The RSE gate reads the same matrix's diagonal, and a floored SE understates the true one
+    // (the floor raises the near-zero eigenvalue the variance divides by), so it triggers
+    // this failure too.
+    if (s.max_condition_number.is_some() || s.max_correlation.is_some() || s.max_rse_pct.is_some())
         && covariance_regularized(result)
     {
         v.failures.push(
             "covariance matrix regularized: the Hessian had a direction of negative or \
              near-zero curvature that the covariance step's eigenvalue floor replaced, so the \
-             condition number and correlations read from it describe the floored matrix, not \
+             condition number, correlations and standard errors read from it describe the \
+             floored matrix, not \
              the fit (see the `covariance_regularized` warning)"
                 .to_string(),
         );
@@ -474,6 +510,29 @@ pub fn check_strictness(result: &FitResult, s: &Strictness) -> StrictnessVerdict
 
     v.passed = v.failures.is_empty();
     v
+}
+
+/// Free (non-fixed) θ whose relative standard error ([`crate::io::output::rse_pct`], the
+/// figure every fit table prints, #3241) exceeds `threshold_pct`, as
+/// `(name, estimate, se, rse_pct)`. A θ with `|θ| ≤ 1e-12` or a non-finite SE has no
+/// finite RSE and is never listed. The one definition behind both the `InflatedRse`
+/// warning and [`Strictness::max_rse_pct`].
+pub(crate) fn theta_rses_above(
+    theta: &[f64], theta_fixed: &[bool], theta_names: &[String], se: &[f64], threshold_pct: f64,
+) -> Vec<(String, f64, f64, f64)> {
+    let mut hits = Vec::new();
+    for (i, &est) in theta.iter().enumerate() {
+        if theta_fixed.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let se_i = se.get(i).copied().unwrap_or(f64::NAN);
+        let rse = crate::io::output::rse_pct(est, se_i);
+        if rse.is_finite() && rse > threshold_pct {
+            let name = theta_names.get(i).cloned().unwrap_or_else(|| format!("THETA{}", i + 1));
+            hits.push((name, est, se_i, rse));
+        }
+    }
+    hits
 }
 
 /// Whether any θ estimate is pinned to a declared optimizer bound — the
@@ -612,23 +671,75 @@ pub fn stalled_at_init(result: &FitResult) -> Option<bool> {
     Some(!any_moved)
 }
 
-/// Largest absolute off-diagonal correlation implied by the fit's covariance
-/// matrix, over every coordinate with a positive variance (θ, Ω, σ alike —
-/// pyDarwin's and Pharmpy's `check_high_correlations` read the whole matrix,
-/// unlike the θ-only `HighCorrelation` warning).
+/// Largest absolute off-diagonal entry of [`parameter_correlation`], over every
+/// coordinate with a usable variance (θ, Ω, σ alike — pyDarwin's and Pharmpy's
+/// `check_high_correlations` read the whole matrix, unlike the θ-only
+/// `HighCorrelation` warning).
 ///
 /// Read on the **natural** scale, which is what those tools see in a NONMEM
-/// `.cor`: the stored matrix is on the packed scale, and while a log-packed θ
-/// or σ, or the diagonal of a diagonal Ω, is a monotone function of one packed
-/// coordinate (correlations unchanged), a `block_omega` element mixes several
-/// Cholesky entries, so its packed-scale correlations are not the ω
-/// correlations. [`natural_scale_covariance`] applies that delta-method
-/// transform before the correlations are read.
+/// `.cor`, and with every coordinate the covariance step held left out (a
+/// block's `L_ii` held on the guard keeps a positive natural variance through
+/// its free `L_ij`, and would otherwise report a correlation near ±1 that is an
+/// artifact of the hold, #3605).
 ///
-/// `None` without a covariance matrix or with fewer than two usable
-/// coordinates.
+/// `None` without a covariance matrix, when a block Ω/κ cannot be put on the
+/// natural scale (see [`natural_scale_covariance`]), or with fewer than two
+/// usable coordinates.
 pub fn max_abs_correlation(result: &FitResult) -> Option<f64> {
     max_abs_correlation_indexed(result).map(|(r, _, _)| r)
+}
+
+/// The fit's parameter correlation matrix on the natural scale (#3605): entry
+/// `(i, j)` is `c_ij / (√c_ii √c_jj)` of [`natural_scale_covariance`], indexed
+/// like `FitResult::covariance_matrix`.
+///
+/// A row and column are `NaN` where the coordinate is not estimated: the
+/// covariance step held it (`FitResult::cov_fixed` when it matches the matrix,
+/// otherwise a zero variance in the stored matrix), or its natural
+/// variance is not positive and finite. A held coordinate is `NaN` even where
+/// the transform gives it a positive variance. Packed and natural block
+/// coordinates share one column-major lower-triangle order, so a held packed
+/// `L_ii` marks its own `ω_ii`, the slot whose `se_omega` is `0.0`. Usable
+/// diagonals are exactly `1.0`; off-diagonals are clipped to `[-1, 1]`.
+///
+/// For a fit with a `block_omega` or block κ this differs from the correlation
+/// of the stored (packed, Cholesky-scale) matrix. `None` where
+/// [`natural_scale_covariance`] is `None`.
+pub fn parameter_correlation(result: &FitResult) -> Option<DMatrix<f64>> {
+    let cov = natural_scale_covariance(result)?;
+    let packed = result.covariance_matrix.as_ref()?;
+    let n = cov.nrows();
+    // The same zero-diagonal test `apply_held_at_bound` and `cov_fixed_mask` use.
+    let held = |i: usize| match result.cov_fixed.get(i) {
+        Some(&h) if result.cov_fixed.len() == n => h,
+        _ => crate::estimation::parameterization::step_held(Some(packed), i),
+    };
+    let sd: Vec<Option<f64>> = (0..n)
+        .map(|i| {
+            let v = cov[(i, i)];
+            (!held(i) && v > 0.0 && v.is_finite()).then(|| v.sqrt())
+        })
+        .collect();
+    Some(DMatrix::from_fn(n, n, |a, b| match (sd[a], sd[b]) {
+        (Some(_), Some(_)) if a == b => 1.0,
+        // sqrt·sqrt rather than sqrt(product): no overflow on extreme variances.
+        (Some(sa), Some(sb)) => (cov[(a, b)] / (sa * sb)).clamp(-1.0, 1.0),
+        _ => f64::NAN,
+    }))
+}
+
+/// Why [`max_abs_correlation`] is `None`, for the `max_correlation` gate's skip
+/// line: one sentence per cause, so each names only what is true of the fit.
+fn correlation_skip_reason(result: &FitResult) -> &'static str {
+    if result.covariance_matrix.is_none() {
+        "parameter correlation: no covariance matrix (covariance step not run or failed)"
+    } else if natural_scale_covariance(result).is_none() {
+        "parameter correlation: a block Ω/κ cannot be put on the natural scale (the result \
+         does not record the block layout, the block is not positive definite, or it does not \
+         fit the covariance matrix)"
+    } else {
+        "parameter correlation: fewer than two estimated parameters with a positive variance"
+    }
 }
 
 /// The fit's covariance matrix with every `block_omega` / block-κ segment
@@ -640,71 +751,84 @@ pub fn max_abs_correlation(result: &FitResult) -> Option<f64> {
 /// packed coordinate (`θ = exp(x)` or identity, `σ = exp(x)`, `ω_ii = L_ii²`,
 /// a `block_sigma` Fisher-z `ρ`), whose Jacobian is diagonal and cancels out
 /// of a correlation — so for a fit with no block Ω this is the stored matrix
-/// and the correlations are already natural-scale.
+/// and the correlations are already natural-scale. The variances of those
+/// coordinates stay on the packed scale (the variance of `ln σ`, not of `σ`).
 ///
 /// Which segments are blocks is read from `FitResult::omega_is_diagonal` /
 /// `kappa_is_diagonal`, never inferred from the matrix size (the packed
 /// vector also carries mixture-override and `block_sigma` coordinates, and a
-/// guessed layout would embed the Jacobian over the wrong coordinates). A
-/// hand-built result, which does not record the layout, is returned as stored, packed
-/// scale and all.
+/// guessed layout would embed the Jacobian over the wrong coordinates). Where
+/// a layout is not recorded (a hand-built result, a `.fitrx` written before
+/// the field existed) an Ω/κ whose off-diagonals are all exactly zero is
+/// returned as stored, which is exact there (its Jacobian is diagonal); one
+/// with a non-zero off-diagonal gives `None` (#3605). So does a block whose
+/// Cholesky factor fails, a block κ behind an Ω of unrecorded layout (its
+/// offset is unknown), and a block that straddles the end of the matrix.
 /// `None` without a covariance matrix.
 pub fn natural_scale_covariance(result: &FitResult) -> Option<DMatrix<f64>> {
     let cov = result.covariance_matrix.as_ref()?;
     let n = cov.nrows().min(cov.ncols());
     let cov = cov.view((0, 0), (n, n));
-    let Some(omega_diagonal) = result.omega_is_diagonal else {
-        return Some(cov.into_owned());
-    };
     let n_theta = result.theta_names.len();
-    let n_eta = result.omega.nrows();
     let n_sigma = result.sigma_names.len();
-    let n_omega = omega_packed_len(n_eta, omega_diagonal);
 
     let mut j = DMatrix::<f64>::identity(n, n);
-    let mut embed = |start: usize, matrix: &DMatrix<f64>, diagonal: bool| {
-        let len = omega_packed_len(matrix.nrows(), diagonal);
-        if diagonal || len == 0 || start + len > n {
-            return;
+    let mut transformed = false;
+    // A block past the matrix's end is not in it (nothing to transform); one that
+    // straddles the end cannot be transformed.
+    let mut embed = |start: usize, block: DMatrix<f64>| -> Option<()> {
+        let len = block.nrows();
+        if start + len > n {
+            return (start >= n).then_some(());
         }
-        let Some(l) = matrix.clone().cholesky() else {
-            return;
-        };
-        let block = crate::estimation::parameterization::omega_cholesky_jacobian(&l.l());
         j.view_mut((start, start), (len, len)).copy_from(&block);
+        transformed = true;
+        Some(())
     };
-    embed(n_theta, &result.omega, omega_diagonal);
-    if let (Some(iov), Some(kappa_diagonal)) = (result.omega_iov.as_ref(), result.kappa_is_diagonal)
-    {
-        embed(n_theta + n_omega + n_sigma, iov, kappa_diagonal);
+    if let Some(block) = block_jacobian(&result.omega, result.omega_is_diagonal)? {
+        embed(n_theta, block)?;
+    }
+    if let Some(iov) = result.omega_iov.as_ref() {
+        if let Some(block) = block_jacobian(iov, result.kappa_is_diagonal)? {
+            let n_omega = omega_packed_len(result.omega.nrows(), result.omega_is_diagonal?);
+            embed(n_theta + n_omega + n_sigma, block)?;
+        }
+    }
+    if !transformed {
+        return Some(cov.into_owned());
     }
     Some(&j * cov * j.transpose())
 }
 
-/// [`max_abs_correlation`] with the packed coordinate pair that attains it.
-fn max_abs_correlation_indexed(result: &FitResult) -> Option<(f64, usize, usize)> {
-    let cov = natural_scale_covariance(result)?;
-    let n = cov.nrows().min(cov.ncols());
-    let usable: Vec<usize> =
-        (0..n).filter(|&i| cov[(i, i)] > 0.0 && cov[(i, i)].is_finite()).collect();
-    if usable.len() < 2 {
-        return None;
-    }
-    let mut best: Option<(f64, usize, usize)> = None;
-    for (ai, &a) in usable.iter().enumerate() {
-        for &b in &usable[ai + 1..] {
-            // sqrt·sqrt rather than sqrt(product): no overflow on extreme variances.
-            let denom = cov[(a, a)].sqrt() * cov[(b, b)].sqrt();
-            let r = (cov[(a, b)] / denom).abs();
-            if !r.is_finite() {
-                continue;
-            }
-            if best.is_none_or(|(br, _, _)| r > br) {
-                best = Some((r, a, b));
-            }
+/// The Jacobian from one Ω/κ segment's packed Cholesky coordinates onto its
+/// natural elements: `Some(None)` when the segment needs no transform
+/// (diagonal, or every off-diagonal exactly zero under an unrecorded layout),
+/// `None` when it needs one that cannot be built (unrecorded layout with a
+/// non-zero off-diagonal, or a failed Cholesky factor).
+fn block_jacobian(matrix: &DMatrix<f64>, diagonal: Option<bool>) -> Option<Option<DMatrix<f64>>> {
+    let n = matrix.nrows();
+    match diagonal {
+        Some(true) => Some(None),
+        None => (0..n).all(|i| (0..i).all(|k| matrix[(i, k)] == 0.0)).then_some(None),
+        Some(false) if n == 0 => Some(None),
+        Some(false) => {
+            let l = matrix.clone().cholesky()?;
+            Some(Some(crate::estimation::parameterization::omega_cholesky_jacobian(&l.l())))
         }
     }
-    best
+}
+
+/// [`max_abs_correlation`] with the packed coordinate pair that attains it.
+fn max_abs_correlation_indexed(result: &FitResult) -> Option<(f64, usize, usize)> {
+    let corr = parameter_correlation(result)?;
+    let n = corr.nrows();
+    // An unusable row is NaN, so the finite off-diagonals are the usable pairs; fewer
+    // than two usable rows leaves none, and the first pair wins a tie.
+    (0..n)
+        .flat_map(|a| (a + 1..n).map(move |b| (a, b)))
+        .map(|(a, b)| (corr[(a, b)].abs(), a, b))
+        .filter(|(r, _, _)| r.is_finite())
+        .reduce(|best, x| if x.0 > best.0 { x } else { best })
 }
 
 #[cfg(test)]

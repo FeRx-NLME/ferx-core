@@ -9,6 +9,8 @@ ferx-core models are defined in `.ferx` files using a declarative DSL. Each file
 
 Fitting a model-based meta-analysis of arm-level summary data? Start at [Model-based meta-analysis: start here](mbma.qmd).
 
+Response data without drug concentrations? See [K-PD Models](kpd.qmd).
+
 ## Block Overview
 
 | Block | Required | Purpose |

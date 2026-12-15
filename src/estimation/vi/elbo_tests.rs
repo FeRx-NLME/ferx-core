@@ -5,6 +5,8 @@
 //! central finite differences of it are exact rather than noisy. That is the
 //! `Dual2`-vs-FD parity rule applied to the one new gradient path this module
 //! introduces.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use super::*;
 use crate::estimation::parameterization::pack_params;
@@ -861,7 +863,7 @@ fn mc_kl_kernel_converges_to_the_closed_form() {
     for _ in 0..n {
         let eps: Vec<f64> = (0..d).map(|_| StandardNormal.sample(&mut rng)).collect();
         let eta = family.sample(&phi, &eps);
-        let draw = mc_kl_draw(&family, &phi, &eta, &params.omega);
+        let draw = mc_kl_draw(&family, &phi, &eta, &params.omega, &[], &params.theta);
 
         value += inv_n * draw.integrand;
         d_omega += draw.d_omega * inv_n;

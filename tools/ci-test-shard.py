@@ -5,7 +5,6 @@
                            [--manifest DIR] [--list-all] -- BUILD_ARGS... [-- HARNESS...]
     tools/ci-test-shard.py invocations SUITE K N [--lib-parts P]
     tools/ci-test-shard.py plan SUITE N [--lib-parts P]
-    tools/ci-test-shard.py has-target SUITE K N [--lib-parts P] TARGET
     tools/ci-test-shard.py check SUITE N DIR [--result R] [--budget-min M]
     tools/ci-test-shard.py check-nn CORE_DIR NN_DIR [--list PATH]
     tools/ci-test-shard.py weights SUITE LOG [--output PATH]
@@ -217,6 +216,8 @@ def lib_groups(w):
     so a module whose `path::` contains another's is weighed with that one."""
     mods = {k[len(LIB):]: v for k, v in w.items() if k.startswith(LIB)}
     mods.pop(ROOT_TESTS, None)
+    # A weights file written before `module_of` mapped a root `tests::x` to ROOT_TESTS.
+    mods.pop("tests", None)
     groups = {}
     for m, secs in mods.items():
         owners = [a for a in mods if f"{a}::" in f"{m}::"]
@@ -304,11 +305,27 @@ def split_build(rest):
     return rest[:i], rest[i + 1:]
 
 
+ENGINE_CRATES = ["-p", "ferx-core", "-p", "ferx-model"]
+
+
+def with_engine_crates(build):
+    """BUILD selecting both engine crates when it selects no package itself.
+
+    Since #3041 the model layer is its own crate, `ferx-model`. A root-only
+    `cargo test` builds it as a dependency but never runs its unit tests, and the
+    endpoints job's build args select nothing (the workflow file pins them). So
+    the selection lives here: args that name a package (`-p`, `--workspace`) are
+    kept as written."""
+    selects = any(a in ("-p", "--package", "--workspace") or a.startswith("--package=") for a in build)
+    return list(build) if selects else ENGINE_CRATES + list(build)
+
+
 def run(suite, k, n, p, output, build):
     """Every invocation with `--no-report` (one without it deletes the profiles
     of the ones before), then one `--no-run --workspace` report. Keeps going
     after a failing invocation, like `--no-fail-fast` within one, and exits
     non-zero if any failed."""
+    build = with_engine_crates(build)
     failed = []
     for inv in invocations(suite, k, n, p):
         if "--" in inv:
@@ -784,10 +801,18 @@ def module_of(test):
     `*_tests` segment (`estimation::profile::tests::x` -> `estimation::profile`),
     `lib_tests::x` -> `lib_tests`; ROOT_TESTS for a test at the crate root."""
     segs = test.split("::")
-    if len(segs) == 1:
+    if len(segs) == 1 or segs[0] == "tests":
+        # A crate-root `tests::x` is no module worth a filter: `tests::` is a
+        # SUBSTRING of every `a::tests::x` and `a_tests::x`, so naming it in a
+        # part pulled the whole unit bundle into that part (core 1/6 ran 6821
+        # tests for 40+ min, the other lib part 199).
         return ROOT_TESTS
+    # `model_tests::` is the mirror of the model layer's source tree (#3041), not a
+    # test module itself: keep descending, or one `lib:model_tests` weight would
+    # make every model-layer unit test a single unsplittable block.
+    first = 1 if segs[0] == "model_tests" else 0
     for i, s in enumerate(segs):
-        if s == "tests" or s.endswith("_tests"):
+        if i >= first and (s == "tests" or s.endswith("_tests")):
             return "::".join(segs[: max(i, 1)])
     return "::".join(segs[:-1])
 
@@ -934,17 +959,6 @@ def cmd_plan(pos, p, output, opts):
         print(f"lib part {i}: {' '.join(fs)}")
 
 
-def cmd_has_target(pos, p, output, opts):
-    # One `present=true|false` line for `$GITHUB_OUTPUT`: the planner is the
-    # step's command, so an error here fails the step instead of reading false.
-    suite, k, n, name = suite_of(pos[0]), int(pos[1]), int(pos[2]), pos[3]
-    if name not in test_targets(suite):
-        die(f"has-target: `{name}` is not a test target of {suite}")
-    hit = any(inv[i + 1] == name for inv in invocations(suite, k, n, p)
-              for i, a in enumerate(inv[:-1]) if a == "--test")
-    print(f"present={'true' if hit else 'false'}")
-
-
 def cmd_check(pos, p, output, opts):
     budget = opts.get("budget-min")
     check(suite_of(pos[0]), int(pos[1]), pos[2], opts.get("result"),
@@ -963,7 +977,6 @@ def cmd_weights(pos, p, output, opts):
 COMMANDS = {
     "invocations": (3, cmd_invocations),
     "plan": (2, cmd_plan),
-    "has-target": (4, cmd_has_target),
     "check": (3, cmd_check),
     "check-nn": (2, cmd_check_nn),
     "weights": (2, cmd_weights),

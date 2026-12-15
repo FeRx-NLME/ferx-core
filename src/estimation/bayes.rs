@@ -18,18 +18,21 @@
 //!   - inverse-gamma via `1 / Gamma` ([`inverse_gamma_draw`]);
 //!   - inverse-Wishart via the Bartlett decomposition of a Wishart draw, then
 //!     matrix inversion ([`inverse_wishart_draw`], [`wishart_draw`]).
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use crate::cold_sort::ColdSort;
 use crate::estimation::bayes_mu_design::{within_bounds, DrawOutcome, MuDesign};
 use crate::estimation::mixture::combine_subject;
 use crate::estimation::outer_optimizer::OuterResult;
 use crate::estimation::saem::{mh_kappa_steps, mh_steps_componentwise, mh_steps_with_proposal};
+use crate::estimation::uncertainty_samples::LOGIT_DRAW_LIMIT;
 use crate::parser::model_parser::{eval_mixing_log_probs, MixtureClassGuard};
 use crate::pk::EventPkParams;
 use crate::stats::likelihood::{individual_nll_into_with_schedule_cov, individual_nll_iov};
 use crate::types::{
     BayesResult, CompiledModel, EstimationMethod, FitOptions, ModelParameters, OmegaMatrix,
-    Population, SigmaVector, Subject,
+    Population, SigmaVector, Subject, ThetaTransform,
 };
 use nalgebra::{Cholesky, DMatrix, DVector};
 use rand::rngs::StdRng;
@@ -540,8 +543,56 @@ fn rhat_warning(
 /// One coordinate of the population random-walk block.
 #[derive(Clone, Copy)]
 enum PopCoord {
-    Theta { idx: usize, log: bool },
+    Theta { idx: usize, scale: ThetaScale },
     Sigma { idx: usize },
+}
+
+/// The unconstrained scale `u` a random-walk θ moves on. The prior
+/// `N(u_init, POP_PRIOR_SD)` is placed on this same scale, so no Jacobian
+/// enters the acceptance ratio.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ThetaScale {
+    /// `u = θ` (declared lower bound < 0).
+    Identity,
+    /// `u = ln θ` (declared lower bound ≥ 0).
+    Log,
+    /// `u = logit θ`: a `LogitProbability` θ (`inv_logit(logit(θ) + η)`), which
+    /// lives on (0, 1) whatever its declared bounds (#1554). On the log scale a
+    /// proposal above 1 with a wide upper bound would be scored with the
+    /// clamped `Op::Logit`, where the likelihood is flat (`F = 1`), so the
+    /// posterior could carry mass on θ > 1.
+    Logit,
+}
+
+impl ThetaScale {
+    fn of(transform: Option<&ThetaTransform>, lower: f64) -> Self {
+        if transform == Some(&ThetaTransform::LogitProbability) {
+            ThetaScale::Logit
+        } else if crate::estimation::parameterization::theta_packs_log(lower) {
+            ThetaScale::Log
+        } else {
+            ThetaScale::Identity
+        }
+    }
+
+    fn to_u(self, theta: f64) -> f64 {
+        match self {
+            ThetaScale::Identity => theta,
+            ThetaScale::Log => theta.max(TINY).ln(),
+            ThetaScale::Logit => (theta / (1.0 - theta)).ln(),
+        }
+    }
+
+    /// Above `LOGIT_DRAW_LIMIT` `inv_logit(u)` rounds to 1 (the `F = 1` point
+    /// mass), so the logit scale returns `+inf`, which `within_bounds` rejects.
+    fn from_u(self, u: f64) -> f64 {
+        match self {
+            ThetaScale::Identity => u,
+            ThetaScale::Log => u.exp(),
+            ThetaScale::Logit if u > LOGIT_DRAW_LIMIT => f64::INFINITY,
+            ThetaScale::Logit => 1.0 / (1.0 + (-u).exp()),
+        }
+    }
 }
 
 /// Per-subject negative log-likelihood, routing to the IOV-aware kernel when the
@@ -871,8 +922,17 @@ pub fn run_bayes(
         {
             continue;
         }
-        let log = init_params.theta_lower.get(j).copied().unwrap_or(0.0) >= 0.0;
-        pop_coords.push(PopCoord::Theta { idx: j, log });
+        let scale = ThetaScale::of(
+            model.theta_transform.get(j),
+            init_params.theta_lower.get(j).copied().unwrap_or(0.0),
+        );
+        if scale == ThetaScale::Logit && !(init_params.theta[j] > 0.0 && init_params.theta[j] < 1.0)
+        {
+            let name = init_params.theta_names.get(j).map(String::as_str).unwrap_or("?");
+            let d = crate::entry_refusals::logit_theta_out_of_range(name, init_params.theta[j]);
+            return Err(crate::diagnostics::EngineError::with_suggestion_in_display(d).to_string());
+        }
+        pop_coords.push(PopCoord::Theta { idx: j, scale });
     }
     for k in 0..n_sigma {
         if !init_params.sigma_fixed.get(k).copied().unwrap_or(false) {
@@ -1049,13 +1109,7 @@ pub fn run_bayes(
             pop_coords
                 .iter()
                 .map(|c| match *c {
-                    PopCoord::Theta { idx, log } => {
-                        if log {
-                            theta[idx].max(TINY).ln()
-                        } else {
-                            theta[idx]
-                        }
-                    }
+                    PopCoord::Theta { idx, scale } => scale.to_u(theta[idx]),
                     PopCoord::Sigma { idx } => sigma[idx].max(TINY).ln(),
                 })
                 .collect()
@@ -1071,6 +1125,48 @@ pub fn run_bayes(
         let mut rw_scales = vec![0.1_f64; n_pop];
         let mut acc_pop = vec![0u64; n_pop];
         let mut prop_pop = vec![0u64; n_pop];
+        // #1716: θ–z shift moves. A density ETA is not mu-referenced, so the
+        // conjugate θ move is off and, at fixed η, `CL = TVCL·exp(z)` pins TVCL: the
+        // random walk alone mixed with ESS ≈ 3 in 40 000 draws (the Stan anchor,
+        // `tests/eta_density_stan_anchor.rs`). Each density ETA with a log anchor θ on
+        // the random walk gets a move `log θ + δ`, `z_i − δ` for every subject, which
+        // leaves each individual parameter where it was. It is volume-preserving in
+        // (log θ, z), so it is accepted on the exact posterior ratio. A θ the
+        // conjugate move draws is not on the random walk and gets none.
+        let shift_pairs: Vec<(usize, usize, usize)> = model
+            .eta_densities
+            .iter()
+            .flat_map(|d| {
+                d.etas().iter().zip(d.log_anchors()).filter_map(|(&k, &a)| a.map(|t| (k, t)))
+            })
+            // ... and every Gaussian η whose log mu-reference θ the conjugate move
+            // does not take (partial mu-referencing turns it off model-wide), which
+            // is pinned the same way.
+            .chain(mu_pairs.iter().enumerate().filter_map(|(k, t)| t.map(|t| (k, t))))
+            .filter_map(|(k, t)| {
+                pop_coords
+                    .iter()
+                    .position(|c| matches!(*c, PopCoord::Theta { idx, scale: ThetaScale::Log } if idx == t))
+                    .map(|c| (k, t, c))
+            })
+            .collect();
+        let mut shift_scales = vec![0.1_f64; shift_pairs.len()];
+        let mut shift_acc = vec![0u64; shift_pairs.len()];
+        let mut shift_prop = vec![0u64; shift_pairs.len()];
+        // A density ETA's ln-ω random walk (#1716): its step, adapted in warmup.
+        // Per Ω / Ω_IOV block of the Metropolis move (#1716): its step, adapted in warmup.
+        let conjugate0 = options.bayes_omega_prior == crate::types::OmegaPrior::InverseWishart;
+        let n_blk = bayes_blocks(model, &init_params.omega.free_mask, conjugate0).len();
+        let n_kblk = init_params
+            .omega_iov
+            .as_ref()
+            .map_or(0, |o| bayes_kappa_blocks(model, &o.free_mask, conjugate0).len());
+        let mut dens_step = vec![0.3f64; n_blk];
+        let mut dens_acc = vec![0u64; n_blk];
+        let mut dens_prop = vec![0u64; n_blk];
+        let mut kdens_step = vec![0.3f64; n_kblk];
+        let mut kdens_acc = vec![0u64; n_kblk];
+        let mut kdens_prop = vec![0u64; n_kblk];
         // Global η step: the HMC leapfrog step and the mixture MH kernel.
         let mut eta_scale = 0.6_f64;
         let mut acc_eta = 0u64;
@@ -1306,7 +1402,11 @@ pub fn run_bayes(
             }
 
             // ---- 2. Ω block (conjugate full conditional) ----
-            if !omega_all_fixed {
+            // A density ETA's variance (#1716) has no conjugate update: it is put
+            // back after the conjugate draw and moved by Metropolis below.
+            let omega_before = omega_mat.clone();
+            let conjugate = options.bayes_omega_prior == crate::types::OmegaPrior::InverseWishart;
+            if !omega_all_fixed && conjugate {
                 if init_params.omega.diagonal {
                     // Diagonal Ω: each variance has an INDEPENDENT inverse-gamma
                     // full conditional. Drawing a dense inverse-Wishart and then
@@ -1363,11 +1463,55 @@ pub fn run_bayes(
                 }
             }
 
+            // ---- 2d. Metropolis on Ω blocks (#1716): a density group's always (its
+            // block has no conjugate update), every block under a non-conjugate prior
+            // (`bayes_omega_prior = wishart | lkj`). Each against its exact latent
+            // density (a Gaussian block as a copula of normal margins), under the prior's
+            // marginal on the block.
+            let blocks = bayes_blocks(model, &init_params.omega.free_mask, conjugate);
+            if !blocks.is_empty() {
+                for (g, d) in blocks.iter().enumerate() {
+                    for &a in d.etas() {
+                        for &b in d.etas() {
+                            omega_mat[(a, b)] = omega_before[(a, b)];
+                        }
+                    }
+                    if d.etas()
+                        .iter()
+                        .any(|&a| init_params.omega_fixed.get(a).copied().unwrap_or(false))
+                    {
+                        continue;
+                    }
+                    let prior =
+                        block_prior(options.bayes_omega_prior, d.etas(), &lambda0, nu0, n_eta);
+                    dens_prop[g] += 1;
+                    if crate::estimation::eta_density_mstep::mh_group_omega_prior(
+                        d,
+                        &etas,
+                        &mut omega_mat,
+                        &theta,
+                        &prior,
+                        dens_step[g],
+                        &mut rng,
+                    ) {
+                        dens_acc[g] += 1;
+                    }
+                }
+                omega_cur = OmegaMatrix::from_matrix(
+                    omega_mat.clone(),
+                    init_params.omega.eta_names.clone(),
+                    init_params.omega.diagonal,
+                );
+            }
+
+            // A κ density group's Ω_IOV block (#1716) is put back after the conjugate
+            // draw below and moved by Metropolis after it.
+            let omega_iov_before = omega_iov_cur.as_ref().map(|o| o.matrix.clone());
             // ---- 2c. Ω_iov block (conjugate inverse-Wishart over kappas) ----
             // Posterior IW(ν0 + N_occ, Λ0_iov + Σᵢ Σₖ κᵢₖκᵢₖᵀ); the structural
             // template (free_mask, fixed rows, OMEGA_IOV_DIAG_FLOOR) is re-imposed
             // via impose_omega_structure, the same helper the Ω block uses.
-            if n_kappa > 0 && !omega_iov_all_fixed {
+            if n_kappa > 0 && !omega_iov_all_fixed && conjugate {
                 if let (Some(oi_ref), Some(lam)) =
                     (init_params.omega_iov.as_ref(), lambda0_iov.as_ref())
                 {
@@ -1392,6 +1536,61 @@ pub fn run_bayes(
                             &oi_ref.matrix,
                             OMEGA_IOV_DIAG_FLOOR,
                         );
+                        omega_iov_cur = Some(OmegaMatrix::from_matrix_with_mask(
+                            m,
+                            oi_ref.eta_names.clone(),
+                            oi_ref.diagonal,
+                            oi_ref.free_mask.clone(),
+                        ));
+                    }
+                }
+            }
+
+            // ---- 2e. Metropolis on Ω_IOV blocks (#1716), as on Ω's above, against
+            // every occasion's κ.
+            if n_kappa > 0 {
+                if let (Some(before), Some(cur), Some(lam0), Some(oi_ref)) = (
+                    omega_iov_before.as_ref(),
+                    omega_iov_cur.as_ref(),
+                    lambda0_iov.as_ref(),
+                    init_params.omega_iov.as_ref(),
+                ) {
+                    let kblocks = bayes_kappa_blocks(model, &oi_ref.free_mask, conjugate);
+                    if !kblocks.is_empty() {
+                        let mut m = cur.matrix.clone();
+                        let kdraws: Vec<Vec<f64>> = kappas.iter().flatten().cloned().collect();
+                        for (g, d) in kblocks.iter().enumerate() {
+                            for &a in d.etas() {
+                                for &b in d.etas() {
+                                    m[(a, b)] = before[(a, b)];
+                                }
+                            }
+                            if d.etas()
+                                .iter()
+                                .any(|&a| init_params.kappa_fixed.get(a).copied().unwrap_or(false))
+                            {
+                                continue;
+                            }
+                            let prior = block_prior(
+                                options.bayes_omega_prior,
+                                d.etas(),
+                                lam0,
+                                nu0_iov,
+                                n_kappa,
+                            );
+                            kdens_prop[g] += 1;
+                            if crate::estimation::eta_density_mstep::mh_group_omega_prior(
+                                d,
+                                &kdraws,
+                                &mut m,
+                                &theta,
+                                &prior,
+                                kdens_step[g],
+                                &mut rng,
+                            ) {
+                                kdens_acc[g] += 1;
+                            }
+                        }
                         omega_iov_cur = Some(OmegaMatrix::from_matrix_with_mask(
                             m,
                             oi_ref.eta_names.clone(),
@@ -1530,24 +1729,17 @@ pub fn run_bayes(
                 // regardless of whether the joint proposal exists or is well
                 // scaled (a mixture kernel: the joint move below can only help).
                 for c in 0..n_pop {
-                    let (idx, log, is_theta) = match pop_coords[c] {
-                        PopCoord::Theta { idx, log } => (idx, log, true),
-                        PopCoord::Sigma { idx } => (idx, true, false),
+                    let (idx, scale, is_theta) = match pop_coords[c] {
+                        PopCoord::Theta { idx, scale } => (idx, scale, true),
+                        PopCoord::Sigma { idx } => (idx, ThetaScale::Log, false),
                     };
-                    let u_old = if is_theta {
-                        if log {
-                            theta[idx].max(TINY).ln()
-                        } else {
-                            theta[idx]
-                        }
-                    } else {
-                        sigma[idx].max(TINY).ln()
-                    };
+                    let u_old =
+                        if is_theta { scale.to_u(theta[idx]) } else { sigma[idx].max(TINY).ln() };
                     let u_new = u_old + rw_scales[c] * rng.sample::<f64, _>(StandardNormal);
                     // A θ outside its declared bounds has zero posterior
                     // density: reject without evaluating (#1626).
                     if is_theta {
-                        let v = if log { u_new.exp() } else { u_new };
+                        let v = scale.from_u(u_new);
                         if !within_bounds(
                             v,
                             idx,
@@ -1563,7 +1755,7 @@ pub fn run_bayes(
                     // clone per move) and restore it on reject.
                     let old_val = if is_theta { theta[idx] } else { sigma[idx] };
                     if is_theta {
-                        theta[idx] = if log { u_new.exp() } else { u_new };
+                        theta[idx] = scale.from_u(u_new);
                     } else {
                         sigma[idx] = u_new.exp();
                     }
@@ -1597,6 +1789,57 @@ pub fn run_bayes(
                     }
                 }
 
+                // (a′) θ–z shift moves for density ETAs (#1716), see `shift_pairs`.
+                for (p, &(k, t, c)) in shift_pairs.iter().enumerate() {
+                    let delta = shift_scales[p] * rng.sample::<f64, _>(StandardNormal);
+                    let u_old = theta[t].max(TINY).ln();
+                    let u_new = u_old + delta;
+                    shift_prop[p] += 1;
+                    if !within_bounds(
+                        u_new.exp(),
+                        t,
+                        &init_params.theta_lower,
+                        &init_params.theta_upper,
+                    ) {
+                        continue;
+                    }
+                    let old_theta = theta[t];
+                    theta[t] = u_new.exp();
+                    for e in etas.iter_mut() {
+                        e[k] -= delta;
+                    }
+                    let nll_prop: Vec<f64> = (0..n_subjects)
+                        .map(|i| {
+                            subject_nll(
+                                model,
+                                &population.subjects[i],
+                                &theta,
+                                &etas[i],
+                                &kappas[i],
+                                &omega_cur,
+                                omega_iov_cur.as_ref(),
+                                &sigma,
+                                &mut scratch,
+                                schedules[i].as_ref(),
+                            )
+                        })
+                        .collect();
+                    let sum_cur: f64 = nll.iter().sum();
+                    let sum_prop: f64 = nll_prop.iter().sum();
+                    let d_nlp = 0.5 * ((u_new - u0[c]).powi(2) - (u_old - u0[c]).powi(2)) * inv_var;
+                    if sum_prop.is_finite()
+                        && rng.random::<f64>().ln() < (sum_cur - sum_prop) - d_nlp
+                    {
+                        nll = nll_prop;
+                        shift_acc[p] += 1;
+                    } else {
+                        theta[t] = old_theta;
+                        for e in etas.iter_mut() {
+                            e[k] += delta;
+                        }
+                    }
+                }
+
                 // (b) Joint adaptive-covariance (Haario) proposal — an ADDITIONAL
                 // move, available once `prop_chol` is built. Proposes all
                 // coordinates together along the estimated posterior covariance,
@@ -1614,9 +1857,7 @@ pub fn run_bayes(
                     let mut sigma_prop = sigma.clone();
                     for (c, &up) in pop_coords.iter().zip(&u_prop) {
                         match *c {
-                            PopCoord::Theta { idx, log } => {
-                                theta_prop[idx] = if log { up.exp() } else { up };
-                            }
+                            PopCoord::Theta { idx, scale } => theta_prop[idx] = scale.from_u(up),
                             PopCoord::Sigma { idx } => sigma_prop[idx] = up.exp(),
                         }
                     }
@@ -1698,6 +1939,31 @@ pub fn run_bayes(
 
             // ---- warmup adaptation of the step sizes ----
             if sweep < n_warmup && (sweep + 1) % 50 == 0 {
+                for g in 0..kdens_step.len() {
+                    if kdens_prop[g] > 0 {
+                        let r = kdens_acc[g] as f64 / kdens_prop[g] as f64;
+                        kdens_step[g] = (kdens_step[g] * (r - 0.44).exp()).clamp(1e-3, 10.0);
+                        kdens_acc[g] = 0;
+                        kdens_prop[g] = 0;
+                    }
+                }
+                for g in 0..dens_step.len() {
+                    if dens_prop[g] > 0 {
+                        let r = dens_acc[g] as f64 / dens_prop[g] as f64;
+                        dens_step[g] = (dens_step[g] * (r - 0.44).exp()).clamp(1e-3, 10.0);
+                        dens_acc[g] = 0;
+                        dens_prop[g] = 0;
+                    }
+                }
+                // θ–z shift steps (#1716): a one-dimensional move, ≈0.44 target.
+                for p in 0..shift_scales.len() {
+                    if shift_prop[p] > 0 {
+                        let r = shift_acc[p] as f64 / shift_prop[p] as f64;
+                        shift_scales[p] = (shift_scales[p] * (r - 0.44).exp()).clamp(1e-4, 10.0);
+                        shift_acc[p] = 0;
+                        shift_prop[p] = 0;
+                    }
+                }
                 // Componentwise scales (bootstrap kernel).
                 for c in 0..n_pop {
                     if prop_pop[c] > 0 {
@@ -2149,6 +2415,81 @@ pub fn run_bayes(
     })
 }
 
+/// The Ω blocks the Metropolis move updates (#1716): the density groups, and under a
+/// non-conjugate prior also every Gaussian block of `free_mask` (as a copula of normal
+/// margins, which is exactly the multivariate normal).
+fn bayes_blocks(
+    model: &CompiledModel, free_mask: &DMatrix<bool>, conjugate: bool,
+) -> Vec<crate::stats::eta_density::EtaDensity> {
+    blocks_with(&model.eta_densities, free_mask, conjugate)
+}
+
+/// [`bayes_blocks`] for Ω_IOV and the κ density groups.
+fn bayes_kappa_blocks(
+    model: &CompiledModel, free_mask: &DMatrix<bool>, conjugate: bool,
+) -> Vec<crate::stats::eta_density::EtaDensity> {
+    blocks_with(&model.kappa_densities, free_mask, conjugate)
+}
+
+fn blocks_with(
+    groups: &[crate::stats::eta_density::EtaDensity], free_mask: &DMatrix<bool>, conjugate: bool,
+) -> Vec<crate::stats::eta_density::EtaDensity> {
+    use crate::stats::eta_density::EtaDensity;
+    let mut out: Vec<EtaDensity> = groups.to_vec();
+    if conjugate {
+        return out;
+    }
+    let n = free_mask.nrows();
+    let mut seen = vec![false; n];
+    for d in groups {
+        for &a in d.etas() {
+            seen[a] = true;
+        }
+    }
+    for i in 0..n {
+        if seen[i] {
+            continue;
+        }
+        // The block of `i`: every coordinate linked to it through free entries.
+        let mut blk = vec![i];
+        let mut k = 0;
+        while k < blk.len() {
+            let a = blk[k];
+            for b in 0..n {
+                if !blk.contains(&b) && (free_mask[(a, b)] || free_mask[(b, a)]) {
+                    blk.push(b);
+                }
+            }
+            k += 1;
+        }
+        blk.sort_unstable();
+        for &b in &blk {
+            seen[b] = true;
+        }
+        out.push(EtaDensity::normal_copula_group(blk));
+    }
+    out
+}
+
+/// The prior an Ω block takes under `prior`, centred on the declared Ω's block `Λ₀`.
+fn block_prior(
+    prior: crate::types::OmegaPrior, etas: &[usize], lambda0: &DMatrix<f64>, nu0: f64, p: usize,
+) -> crate::estimation::eta_density_mstep::BlockPrior {
+    use crate::estimation::eta_density_mstep::BlockPrior;
+    let n = etas.len();
+    let lam = DMatrix::from_fn(n, n, |i, j| lambda0[(etas[i], etas[j])]);
+    let nu = nu0 - (p - n) as f64;
+    match prior {
+        crate::types::OmegaPrior::InverseWishart => BlockPrior::InverseWishart { nu, lambda: lam },
+        crate::types::OmegaPrior::Wishart => BlockPrior::Wishart { nu, lambda: lam },
+        crate::types::OmegaPrior::Lkj { eta } => BlockPrior::Lkj {
+            eta,
+            a: (nu0 - p as f64 + 1.0) / 2.0,
+            b: (0..n).map(|i| lam[(i, i)] / 2.0).collect(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2595,6 +2936,106 @@ mod tests {
         for s in &b.summaries {
             assert!(s.mean.is_finite() && s.sd.is_finite(), "{}", s.name);
         }
+    }
+
+    /// #1554: a `LogitProbability` θ moves on the logit scale, so every
+    /// proposal lies strictly inside (0, 1), whatever the declared bounds; the
+    /// other θ keep log / identity by their lower bound.
+    #[test]
+    fn theta_scale_keeps_logit_probability_inside_the_unit_interval() {
+        let lp = Some(&ThetaTransform::LogitProbability);
+        assert_eq!(ThetaScale::of(lp, 0.001), ThetaScale::Logit);
+        assert_eq!(ThetaScale::of(lp, -1.0), ThetaScale::Logit);
+        assert_eq!(ThetaScale::of(Some(&ThetaTransform::Log), 0.0), ThetaScale::Log);
+        assert_eq!(ThetaScale::of(None, 0.0), ThetaScale::Log);
+        assert_eq!(ThetaScale::of(None, -1.0), ThetaScale::Identity);
+        // #3624: `Log` and `Logit` are reported only; the scale is the bound's, as for
+        // `Identity`. Dies under: `of` branching on either.
+        for l in [0.0, -1.0] {
+            for tt in [ThetaTransform::Log, ThetaTransform::Logit] {
+                let id = ThetaScale::of(Some(&ThetaTransform::Identity), l);
+                assert_eq!(ThetaScale::of(Some(&tt), l), id, "{tt:?}, lower {l}");
+            }
+        }
+
+        let s = ThetaScale::Logit;
+        for u in [-40.0, -5.0, 0.0, 3.0, 20.0, LOGIT_DRAW_LIMIT] {
+            let t = s.from_u(u);
+            assert!(t > 0.0 && t < 1.0, "u = {u} -> {t}");
+            // Round trip, where θ itself carries the digits: measured worst
+            // 3.1e-15 (u = 3). Near 1 the stored θ cannot hold `1 − θ` (3.6e-8
+            // at u = 20, 0.1 at the limit), so the walk re-reads u from θ.
+            if u <= 3.0 {
+                assert!((s.to_u(t) - u).abs() < 1e-13, "u = {u}");
+            }
+        }
+        // Past the limit inv_logit rounds to 1: +inf, which within_bounds rejects.
+        assert_eq!(s.from_u(LOGIT_DRAW_LIMIT + 1e-9), f64::INFINITY);
+        assert!(!within_bounds(s.from_u(40.0), 0, &[0.001], &[1e9]));
+        assert_eq!(ThetaScale::Log.from_u(2.0f64.ln()), 2.0);
+        assert_eq!(ThetaScale::Identity.from_u(-0.5), -0.5);
+    }
+
+    /// #1554: with a wide upper bound (5) the bioavailability model's
+    /// THETA_F trades off against V (only V/F is identified from oral data).
+    /// On the old `ln θ` scale the random walk proposed θ > 1, where
+    /// `Op::Logit` clamps F = 1 and the likelihood is flat in θ. On the logit
+    /// scale the whole posterior stays inside (0, 1).
+    #[test]
+    fn run_bayes_logit_probability_theta_stays_below_one_with_a_wide_upper_bound() {
+        use std::path::Path;
+        let model = crate::parser::model_parser::parse_model_file(Path::new(
+            "examples/bioavailability.ferx",
+        ))
+        .expect("bioavailability model parses");
+        let pop = crate::read_nonmem_csv(Path::new("data/bioavailability_oral.csv"), None, None)
+            .expect("bioavailability data loads");
+        let f = model.theta_names.iter().position(|n| n == "THETA_F").expect("THETA_F");
+        assert_eq!(model.theta_transform[f], ThetaTransform::LogitProbability);
+        let v = model.theta_names.iter().position(|n| n == "TVV").expect("TVV");
+        let mut params = model.default_params.clone();
+        params.theta_upper[f] = 5.0;
+        params.theta[f] = 0.9;
+        // The data pin V/F near 71 (truth 50/0.7). A V floor of 80 puts that
+        // ridge at F > 1, so on the old `ln θ` scale the chain is pulled there.
+        params.theta_lower[v] = 80.0;
+        params.theta[v] = 90.0;
+
+        let mut opts = FitOptions::default();
+        opts.bayes_warmup = 100;
+        opts.bayes_iters = 200;
+        opts.bayes_chains = 1;
+        opts.bayes_seed = Some(1);
+        opts.saem_n_mh_steps = 3;
+
+        let res = run_bayes(&model, &pop, &params, &opts).expect("bayes runs");
+        let b = res.bayes.as_ref().expect("BayesResult present");
+        let s = b.summaries.iter().find(|s| s.name == "THETA_F").expect("THETA_F");
+        // Measured: 0.9959 .. 0.99990 (mean 0.9990). On the old ln θ scale:
+        // 1.010 .. 4.85 (mean 2.58), spread over the flat clamped region.
+        assert!(s.q025 > 0.0 && s.q975 < 1.0, "THETA_F 95% interval {} .. {}", s.q025, s.q975);
+        assert!(s.mean > 0.0 && s.mean < 1.0, "THETA_F mean {}", s.mean);
+    }
+
+    /// #1554: a free `LogitProbability` θ initialised outside (0, 1) has no
+    /// logit, so there is no logit-scale walk to start: refuse it.
+    #[test]
+    fn run_bayes_refuses_a_logit_probability_theta_initialised_at_one() {
+        use std::path::Path;
+        let model = crate::parser::model_parser::parse_model_file(Path::new(
+            "examples/bioavailability.ferx",
+        ))
+        .expect("bioavailability model parses");
+        let pop = crate::read_nonmem_csv(Path::new("data/bioavailability_oral.csv"), None, None)
+            .expect("bioavailability data loads");
+        let f = model.theta_names.iter().position(|n| n == "THETA_F").expect("THETA_F");
+        let mut params = model.default_params.clone();
+        params.theta_upper[f] = 5.0;
+        params.theta[f] = 1.0;
+        let Err(err) = run_bayes(&model, &pop, &params, &FitOptions::default()) else {
+            panic!("a LogitProbability theta initialised at 1 must be refused");
+        };
+        assert!(err.contains("THETA_F") && err.contains("(0, 1)"), "{err}");
     }
 
     /// IOV (per-occasion kappa) end-to-end: the warfarin IOV model has a
@@ -3252,7 +3693,8 @@ mod tests {
 
     #[test]
     fn worst_rhat_driver_classifies_every_recorded_block() {
-        let pop_coords = vec![PopCoord::Theta { idx: 1, log: true }, PopCoord::Sigma { idx: 0 }];
+        let pop_coords =
+            vec![PopCoord::Theta { idx: 1, scale: ThetaScale::Log }, PopCoord::Sigma { idx: 0 }];
         let conj: std::collections::HashSet<usize> = [0usize].into_iter().collect();
         // θ0 conjugate, θ1 random walk, θ2 FIX; Ω entries 3..5; σ / Ω_iov from 5.
         let d = |p| worst_rhat_driver(p, 3, 5, &pop_coords, &conj, &[None, None]);
@@ -3590,6 +4032,42 @@ mod tests {
     /// against them. TVV of the bioavailability model is a non-mu-referenced
     /// θ (random walk), its posterior sits near 50, and the bounds here cut
     /// through it on both sides.
+    /// TVCL's R̂ in `run_bayes_random_walk_theta_respects_its_bounds`: measured 1.062 with the
+    /// θ–η shift move; without it TVCL was the worst parameter, above THETA_F's 1.555.
+    const SHIFT_TVCL_RHAT_MAX: f64 = 1.2;
+
+    /// Bayes on an IOV model whose κ follows a density (#1716): the κ density group's
+    /// Ω_IOV block moves by its own Metropolis step (`mh_group_omega_prior`) under the
+    /// chosen `bayes_omega_prior`, and the warmup adapts that step every 50 sweeps. The
+    /// posterior of the κ variance is finite and positive, and the shape θ ν stays in its
+    /// bounds.
+    /// Dies under: the κ density block skipped (its variance never leaves the initial value),
+    /// or a non-finite draw from the block move.
+    #[test]
+    fn run_bayes_moves_a_kappa_density_block() {
+        let prep = crate::prepare_run(
+            "examples/warfarin_iov_eta_density.ferx",
+            Some("data/warfarin_iov.csv"),
+        )
+        .expect("prepare");
+        let (model, pop) = (&prep.parsed.model, &prep.population);
+        assert!(!model.kappa_densities.is_empty(), "fixture: a κ density");
+        let mut opts = FitOptions::default();
+        opts.bayes_warmup = 100;
+        opts.bayes_iters = 60;
+        opts.bayes_chains = 1;
+        opts.bayes_seed = Some(1716);
+        let res = run_bayes(model, pop, &prep.init_params, &opts).expect("bayes runs");
+        let b = res.bayes.as_ref().expect("BayesResult present");
+        let k = b.summaries.iter().find(|s| s.name == "OMEGA_IOV(1,1)").unwrap_or_else(|| {
+            panic!("no κ summary: {:?}", b.summaries.iter().map(|s| &s.name).collect::<Vec<_>>())
+        });
+        eprintln!("κ variance posterior mean {} (init 0.01), sd {}", k.mean, k.sd);
+        assert!(k.mean.is_finite() && k.mean > 0.0 && k.sd > 0.0, "{k:?}");
+        let nu = b.summaries.iter().find(|s| s.name == "NU").expect("ν");
+        assert!(nu.q025 >= 2.5 - 1e-12 && nu.q975.is_finite(), "{nu:?}");
+    }
+
     #[test]
     fn run_bayes_random_walk_theta_respects_its_bounds() {
         use std::path::Path;
@@ -3631,9 +4109,22 @@ mod tests {
             .find(|w| w.starts_with("Bayes: max split-R-hat"))
             .expect("non-convergence warning");
         assert!(w.contains(&format!(" on {} — ", worst.name)), "{w}");
-        // Measured: the worst is TVCL, a log mu-reference left to the random
-        // walk because ETA_F (logit) is not covered.
-        assert_eq!(worst.name, "TVCL", "{w}");
-        assert!(w.contains("It is already log mu-referenced"), "{w}");
+        // Measured R̂: TVV 1.244, THETA_F 1.221, TVCL 1.060 (macOS and Linux CI alike).
+        // The worst is one of the two θs only the random walk moves: TVV, pinned in
+        // [46, 49] here, or THETA_F, a logit θ (#1554 walks it on the logit scale, which
+        // brought it level with TVV). Before #1716's θ–η shift move it was TVCL, a log
+        // mu-reference left to the walk because ETA_F (logit) is not covered; the shift
+        // moves it now, so it must not be the worst. Which of the two near-equal walkers
+        // leads is not pinned.
+        assert!(matches!(worst.name.as_str(), "TVV" | "THETA_F"), "{w}");
+        assert!(w.contains("make it a log mu-referenced typical value"), "{w}");
+        let tvcl = b.summaries.iter().find(|s| s.name == "TVCL").expect("TVCL");
+        let theta_f = b.summaries.iter().find(|s| s.name == "THETA_F").expect("THETA_F");
+        eprintln!("R̂: TVV {:.3}, THETA_F {:.3}, TVCL {:.3}", worst.rhat, theta_f.rhat, tvcl.rhat);
+        assert!(
+            tvcl.rhat.is_finite() && tvcl.rhat < SHIFT_TVCL_RHAT_MAX,
+            "TVCL R̂ {}: the shift move no longer mixes it",
+            tvcl.rhat
+        );
     }
 }

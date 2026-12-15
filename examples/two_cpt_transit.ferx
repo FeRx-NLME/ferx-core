@@ -19,11 +19,10 @@
 # states) and examples/one_cpt_transit.ferx (the 1-cpt analytic case). This is the
 # 2-cpt analytic counterpart: continuous (estimable) N, closed form, fast.
 #
-# Domain / scope: the closed form needs both macro-rates below the transit rate
-# KTR = (N+1)/MTT (the absorption-rate-limited regime; since α ≥ β, α < KTR
-# suffices). Steady-state doses, IOV, time-varying covariates, and infusion doses
-# are not supported by this analytic model in its first version — use an ODE
-# transit model for those (it errors with an actionable message otherwise).
+# Domain / scope: the closed form serves every disposition rate, the flip-flop
+# regime α ≥ KTR = (N+1)/MTT included (#3258). Steady-state and infusion doses
+# and a TIME-dependent parameter are served by the model's ODE twin; IOV and
+# time-varying covariates by an exact event-driven walk.
 #
 # ── Unit convention ──────────────────────────────────────────────────────────
 #   CMT=1  depot       — oral dose lands here; absorbed through the transit chain
