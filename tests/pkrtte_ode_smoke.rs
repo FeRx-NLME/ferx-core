@@ -180,6 +180,49 @@ mod pkrtte_ode {
     // `ode_reltol` 1e-10, over 540 events. About 11×.
     const BOUND_SIM_T: f64 = 1e-5;
 
+    /// `vpc_rtte()` reaches the ODE stream through `simulate()`: on the Weibull twin, same seed,
+    /// its MCF band matches the analytic model's at all but a few grid times.
+    #[test]
+    fn vpc_rtte_runs_and_matches_the_analytic_band() {
+        let [params, indiv, family, hazard] = WEIBULL;
+        let band = |src: &str| {
+            let m = parse_model_string(src).unwrap();
+            let path = format!("{}/data/rtte_weibull_reset.csv", env!("CARGO_MANIFEST_DIR"));
+            let (mut pop, _) =
+                read_population_for(&m, &None, &path, None, None, None, &[]).unwrap();
+            pop.subjects.truncate(20);
+            let o = ferx_core::api::VpcRtteOptions {
+                n_sim: 40,
+                sim: ferx_core::SimulateOptions { seed: Some(3224), ..Default::default() },
+                ..Default::default()
+            };
+            let v =
+                ferx_core::api::vpc_rtte(&m, &pop, &m.default_params, &o).expect("vpc_rtte runs");
+            let mcf = &v.strata[0].mcf;
+            (mcf.grid.clone(), [mcf.lo.clone(), mcf.med.clone(), mcf.hi.clone()])
+        };
+        let (ga, a) = band(&model(params, indiv, family, hazard, false));
+        let (go, o) = band(&model(params, indiv, family, hazard, true));
+        assert_eq!(ga, go, "the same grid");
+        let (mut worst, mut differ, mut n) = (0.0_f64, 0usize, 0usize);
+        for (x, y) in a.iter().flatten().zip(o.iter().flatten()) {
+            let (x, y) = (x.expect("band defined"), y.expect("band defined"));
+            assert!(x.is_finite() && y.is_finite(), "{x} vs {y}");
+            worst = worst.max((x - y).abs());
+            differ += usize::from((x - y).abs() > 1e-12);
+            n += 1;
+        }
+        eprintln!(
+            "{} grid times, {differ}/{n} band entries differ, worst |Δ| {worst:.2e}",
+            ga.len()
+        );
+        // Measured (macOS arm64): 6/702 entries differ, worst 4.75e-2 = one event on one of the
+        // 20 subjects. Event times agree to ~1e-6 (`simulating_it_draws_the_analytic_stream`),
+        // so a step of a replicate's MCF can land on the other side of a grid time and move a
+        // band quantile. 2% is ~2.3× the measured fraction.
+        assert!(n > 0 && differ * 50 < n, "{differ}/{n} band entries differ");
+    }
+
     /// #762 on the ODE stream: a hazard expecting ~1e8 events before the horizon is skipped by
     /// the pre-flight read of `H(horizon)`, so each subject keeps one censor row and one warning
     /// instead of walking a million crossings.

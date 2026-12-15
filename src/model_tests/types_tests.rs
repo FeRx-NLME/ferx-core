@@ -1704,10 +1704,12 @@ fn has_lagtime_answers_from_routed_slots_and_indexed_names_only() {
     let base = test_helpers::analytical_model(GradientMethod::Auto);
     assert!(!base.has_lagtime() && !base.has_lagtime_on_cmt(1));
 
-    // Route 1, either engine: the slot in `pk_indices` is the whole answer.
+    // Route 1, either engine: the slot in `pk_indices` is the whole answer, and the bare
+    // slot is compartment 1's (and `CMT=0`'s) only (#3620).
     let mut m = test_helpers::analytical_model(GradientMethod::Auto);
     m.pk_indices = vec![PK_IDX_CL, PK_IDX_LAGTIME];
-    assert!(m.has_lagtime() && m.has_lagtime_on_cmt(1) && m.has_lagtime_on_cmt(2));
+    assert!(m.has_lagtime() && m.has_lagtime_on_cmt(1) && m.has_lagtime_on_cmt(0));
+    assert!(!m.has_lagtime_on_cmt(2), "the bare lag must not count for compartment 2");
 
     // A bare name alone — the analytical false positive — is no longer a lag.
     let mut m = test_helpers::analytical_model(GradientMethod::Auto);

@@ -251,7 +251,7 @@ equivalence:
 | Dataset feature | Code | What the SDE path does instead |
 |---|---|---|
 | `EVID=3`/`4` system reset after a subject's first record | `W_SDE_RESET` | the reset is ignored; compartment amounts carry through |
-| `lagtime` / `ALAGn` | `W_SDE_LAGTIME` | every dose is applied at its record time |
+| `lagtime` / `ALAGn` | `W_SDE_LAGTIME` | every dose is applied at its record time (the bare `F` and `F{n}` still apply to their own compartment) |
 
 One more gap raises no warning: **where the filter starts**. The ODE path starts each
 subject at its first record of any type, as NONMEM does, and that includes an `EVID=2` row

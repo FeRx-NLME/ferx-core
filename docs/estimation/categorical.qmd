@@ -2,6 +2,8 @@
 title: "Categorical endpoints (binary / logistic)"
 ---
 
+> **Maturity: experimental** — see [Feature Maturity](../maturity.qmd) for what this means.
+
 A [`[binary_model]`](../model-file/categorical.qmd) endpoint is fit with the same
 generalized negative-log-likelihood machinery as time-to-event: the per-subject data
 term is the Bernoulli `−log L`, and the population parameters are optimized with the
@@ -105,8 +107,8 @@ record (`P(Y = 0)`, `P(Y = 1)`) rather than a scalar. The plain `predict()` is t
 Gaussian predictor and returns no rows for a binary endpoint — the same split as
 `predict_survival()` for time-to-event.
 
-**From R (ferx-r).** `predict_categorical()` has no R binding yet (FeRx-NLME/ferx-r#274,
-planned for 0.6.0), so R has no call that returns a record's probabilities without
+**From R (ferx-r).** `predict_categorical()` has no R binding in this release (FeRx-NLME/ferx-r#274),
+so R has no call that returns a record's probabilities without
 simulating. Simulate instead. `ferx_simulate()` returns each binary record's 0/1 draw in
 `DV_SIM` and the probability it was drawn around in `IPRED`. With `etas = fit` every fitted
 subject is simulated at its EBEs, so `IPRED` is `P(Y = 1)` at the EBEs, on any records or

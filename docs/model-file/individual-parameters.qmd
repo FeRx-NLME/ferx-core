@@ -978,6 +978,37 @@ too. The view's `eta_linked_thetas` carries each ETA's θ name, estimate and
 transform, resolved by name like the types. An ETA whose uses link different θs
 has none.
 
+### How a θ's transform is reported
+
+Each θ also carries a **transform** — `identity`, `log`, `logit` or
+`logit_probability` — in the fit result, the `.fitrx` file and the fit YAML. A
+wrapper back-transforms the estimate with it (ferx-r's `estimate_natural`). It
+is read from every place the θ appears in `[individual_parameters]`, apart from
+the ETAs (#3624, #3625):
+
+| Every appearance of θ is | Transform | Examples |
+|---|---|---|
+| a `+` term of an `exp(...)` argument | `log` | `exp(TVCL + ETA_CL)`, `exp(TVCL) * exp(ETA_CL)`, ETA-free `exp(TVCL)`, `exp(TVCL + 0.75*log(WT/70) + ETA_CL)`, `exp(TVCL) * (WT/70)^0.75 * exp(ETA_CL)`, `exp(TVCL + boxcox(ETA_CL, L))` |
+| a `+` term of an `inv_logit` / `expit` argument, or a `-` term of `X` in `1 / (1 + exp(X))` | `logit` | `inv_logit(TH + ETA)`, `inv_logit(TH + 0.1*WT + ETA)`, ETA-free `inv_logit(TH)`, `1 / (1 + exp(-(TH + ETA)))` |
+| `logit(θ)` as a `+` or `-` term of such a logistic argument | `logit_probability` | `inv_logit(logit(TH) + ETA)`, `inv_logit(logit(TH) + 0.1*WT + ETA)` |
+| anything else | `identity` | `TVCL * exp(ETA_CL)`, `exp(log(TVCL) + ETA_CL)`, `exp(2*TVCL)`, `exp(-TVCL)` |
+
+A term is a top-level `+` operand, or the left side of a `-`. The right side of
+a `-` and a unary minus negate θ, so `exp(0.1*WT - TVCL)` is `identity` (its
+natural value would be `exp(-θ)`). What sits above the `exp` or `inv_logit`
+does not matter: `exp(TVCL) + ETA_CL`, `TVV / exp(TVCL)` and `exp(TVCL)^0.5`
+are all `log`. A θ that is also read anywhere else — raw (`V = TVV * TVCL`),
+in an `if` condition, or on another scale — is `identity`, since it has no
+single natural value. An intermediate counts as part of the argument when it
+is assigned once, outside any `if`, no other block reads it, and every use of it
+is itself a term of the argument: with `ECL = TVCL + ETA_CL` and
+`CL = exp(ECL)`, `TVCL` is `log`. A θ read only outside `[individual_parameters]`
+(a `[markov]` rate written `exp(LQ01)`) is not scanned and stays `identity`.
+
+Only `logit_probability` changes an estimate: SIR, the uncertainty draws and
+Bayes keep such a θ inside (0, 1) ([SIR](../estimation/sir.qmd)). `log` and
+`logit` are reported only; the estimates and the OFV do not depend on them.
+
 ## Covariate Detection
 
 Any uppercase identifier in the expression that does not match a theta name,

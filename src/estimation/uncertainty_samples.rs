@@ -1654,6 +1654,12 @@ mod tests {
             vec![LogitThetaCoord { index: 2, log_packed: true }]
         );
         assert!(logit_theta_coords(&template, &[], &free).unwrap().is_empty());
+        // #3624: `Log` and `Logit` are reported only: the selection `Identity` makes.
+        let id = [ThetaTransform::Identity, ThetaTransform::Identity, tt[2]];
+        assert_eq!(
+            logit_theta_coords(&template, &tt, &free).unwrap(),
+            logit_theta_coords(&template, &id, &free).unwrap()
+        );
         let mut fixed = free;
         fixed[2] = true;
         assert!(logit_theta_coords(&template, &tt, &fixed).unwrap().is_empty());
@@ -1682,7 +1688,7 @@ mod tests {
                 d.message,
                 format!(
                     "Cannot draw parameter uncertainty for F: it is used as \
-                     inv_logit(logit(F) + ETA), so it must lie strictly inside \
+                     logit(F) inside inv_logit, so it must lie strictly inside \
                      (0, 1), but its estimate is {f_hat}."
                 )
             );
@@ -1709,7 +1715,7 @@ mod tests {
         assert_eq!(
             err,
             "Cannot draw parameter uncertainty for F: it is used as \
-             inv_logit(logit(F) + ETA), so it must lie strictly inside \
+             logit(F) inside inv_logit, so it must lie strictly inside \
              (0, 1), but its estimate is 1.2. Declare its upper bound below 1 \
              (e.g. 0.999) and refit."
         );
@@ -1783,7 +1789,7 @@ mod tests {
                 "E_LOGIT_THETA_OUT_OF_RANGE",
                 Some("parameters"),
                 "Cannot draw parameter uncertainty for F: it is used as \
-                 inv_logit(logit(F) + ETA), so it must lie strictly inside \
+                 logit(F) inside inv_logit, so it must lie strictly inside \
                  (0, 1), but its estimate is 1.2. Declare its upper bound below 1 \
                  (e.g. 0.999) and refit."
                     .to_string(),

@@ -381,6 +381,7 @@ pub fn individual_predictions_at<K: AsRef<[f64]>>(
             });
         out = super::event_driven::event_driven_predictions_with_readouts(
             model.pk_model,
+            model.active_dose_attr_map(),
             &resolved,
             &p.dose,
             &p.obs,

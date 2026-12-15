@@ -34,7 +34,7 @@ use crate::ode::predictions::{input_rate_consumes_cmt, OdeReadout, OdeSpec, Prep
 use crate::ode::solver::{solve_ode_g_certified, solve_ode_g_with_auto_state, OdeAutoSwitchState};
 use crate::pk::absorption::{InputRateForcing, PreparedInputRate};
 use crate::sens::num::NonRecRead;
-use crate::types::{CompiledModel, ScalingSpec, Subject, PK_IDX_F, PK_IDX_LAGTIME};
+use crate::types::{CompiledModel, ScalingSpec, Subject, PK_IDX_LAGTIME};
 use std::cell::RefCell;
 
 /// The ODE walks' model-level scope as the adjoint gradient sees it: what the dual
@@ -111,7 +111,7 @@ pub fn ode_walk_model_scope(model: &CompiledModel) -> bool {
     // via the per-dose shift and the event-time saltation, the indexed slot resolved through
     // `DoseAttrMap::lag_slot`; `static_walk_subject_supported` routes any lagtime subject to that walk
     // (#439/#472). Per-compartment bioavailability (`F1`/`F2`, #369/#486) is supported too: both walks
-    // resolve `F` per dose compartment via `f_bio_slot` (indexed `F{cmt}` slot, else bare `PK_IDX_F`),
+    // resolve `F` per dose compartment via `dose_f_bio` (indexed `F{cmt}` slot, else bare `PK_IDX_F` for CMT 1),
     // mirroring `DoseAttrMap::f_bio`, so the gradient carries `∂/∂F{cmt}` exactly; both indexed slots
     // are ordinary individual parameters seeded in `params_dual`, so lagtime and indexed-`F` compose.
     // Lagtime + a built-in absorption **input rate** composes on the event-driven walk (#486): the
@@ -777,15 +777,14 @@ fn resolve_obs_readout<T: crate::sens::num::vm::VmNum>(
     }
 }
 
-/// PK-parameter slot holding bioavailability `F` for a dose into 1-based `cmt`:
-/// the compartment-indexed `F{cmt}` slot when the model declared one (#369), else
-/// the bare `PK_IDX_F` (default 1.0). Mirrors production's
-/// `DoseAttrMap::f_bio` slot resolution so the
-/// dual walk applies the same per-compartment `F` the f64 predictor does —
-/// `params_dual[slot]` then carries `∂/∂F{cmt}`, since an indexed `F{cmt}` is an
-/// ordinary seeded individual parameter (#486).
-fn f_bio_slot(ode: &OdeSpec, cmt: usize) -> usize {
-    ode.dose_attr_map.indexed_slot(crate::types::DoseAttr::F, cmt).unwrap_or(PK_IDX_F)
+/// Bioavailability `F` of a dose into 1-based `cmt`, read off the slot vector `params`:
+/// the compartment-indexed `F{cmt}` slot when the model declared one (#369), else for
+/// compartment 1 the bare `PK_IDX_F`, else a constant 1 with no tangent (#3620). Production's
+/// `DoseAttrMap::f_bio` over the dual type, so the walk applies the same per-compartment `F`
+/// the f64 predictor does — a slot then carries `∂/∂F`, an ordinary seeded individual
+/// parameter (#486).
+fn dose_f_bio<T: crate::sens::num::PkNum>(ode: &OdeSpec, params: &[T], cmt: usize) -> T {
+    ode.dose_attr_map.f_slot(cmt).map_or(T::from_f64(1.0), |s| params[s])
 }
 
 /// The static walk from already-seeded PK-slot duals: dose bioavailability, absorption
@@ -824,7 +823,7 @@ pub fn integrate_seeded_readout<T: crate::sens::num::vm::VmNum>(
     // mid-fit scales the dose by F exactly as the f64 predictor does, rather than
     // substituting 1.0 and dropping ∂/∂F (#451 / #433 review #3).
     let dose_f_bio: Vec<T> =
-        subject.doses.iter().map(|d| params_dual[f_bio_slot(ode, d.cmt_raw())]).collect();
+        subject.doses.iter().map(|d| dose_f_bio(ode, params_dual, d.cmt_raw())).collect();
 
     // Built-in absorption input-rate forcings (#430), parallel to `ode.input_rate`,
     // built over the dual type `T` (so they thread through `Dual2` and the recording types
@@ -921,7 +920,7 @@ pub fn integrate_tvcov_readout<T: crate::sens::num::vm::VmNum>(
         .doses
         .iter()
         .zip(pk_at_dose.iter())
-        .map(|(d, p)| p[f_bio_slot(ode, d.cmt_raw())])
+        .map(|(d, p)| dose_f_bio(ode, p, d.cmt_raw()))
         .collect();
     // Initial compartment state from `init(...)`, seeded on the walk's own dual basis at
     // the subject's first-record covariate snapshot (matching production `init_pk`); all
@@ -935,10 +934,10 @@ pub fn integrate_tvcov_readout<T: crate::sens::num::vm::VmNum>(
         None => vec![T::from_f64(0.0); ode.n_states],
     };
 
-    // Per-dose lagtime slot: the bare `PK_IDX_LAGTIME`, or a compartment-indexed
-    // `ALAG{cmt}` slot when declared (#369). Empty when the model has no lagtime (the
+    // Per-dose lagtime slot: a compartment-indexed `ALAG{cmt}` slot when declared (#369),
+    // else the bare `PK_IDX_LAGTIME` for compartment 1, else none (#3620). Empty when the model has no lagtime (the
     // walk then skips the dose-time shift / saltation entirely).
-    let dose_lag_slot: Vec<usize> = if model.has_dose_lag() {
+    let dose_lag_slot: Vec<Option<usize>> = if model.has_dose_lag() {
         let attr_map = model.active_dose_attr_map();
         subject.doses.iter().map(|d| attr_map.lag_slot_for_dose(d)).collect()
     } else {
@@ -2617,7 +2616,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
     pk_at_reset: &[Vec<T>],
     f_bio_at_dose: &[T],
     init_state: &[T],
-    dose_lag_slot: &[usize],
+    dose_lag_slot: &[Option<usize>],
     dose_modeled_slot: &[Option<(crate::types::RateMode, usize)>],
     opts: &crate::ode::solver::OdeSolverOptions,
     disposition: Option<&[T]>,
@@ -2638,9 +2637,9 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
     let subject: &Subject = &with_cutoffs;
 
     // Per-dose lagtime: dose `k` arrives at `d.time + lag_val(k)`, with its lag read from
-    // `pk_at_dose[k][dose_lag_slot[k]]` — the bare `PK_IDX_LAGTIME` slot or, for a
-    // compartment-indexed `ALAG{cmt}`, that compartment's slot (so per-dose differing lags
-    // are exact). `dose_lag_slot` is empty when the model has no lagtime (byte-identical to
+    // `pk_at_dose[k][dose_lag_slot[k]]` — `ALAG{cmt}`, else for compartment 1 the bare
+    // `PK_IDX_LAGTIME` slot, else no lag (`None`, #3620), so per-dose differing lags
+    // are exact. `dose_lag_slot` is empty when the model has no lagtime (byte-identical to
     // the pre-lag walk).
     let has_lagtime = !dose_lag_slot.is_empty();
     // #859: does any built-in forcing carry a per-route lag (`fn(..., lag=L)`)? Route-lagged
@@ -2658,10 +2657,9 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
     // constant (`T::from_f64(0.0)`) when there is no lagtime, so `tad` reduces to the
     // pre-#486 fixed-boundary computation.
     let lag_dual = |k: usize| -> T {
-        if has_lagtime {
-            pk_at_dose[k][dose_lag_slot[k]]
-        } else {
-            T::from_f64(0.0)
+        match dose_lag_slot.get(k).copied().flatten() {
+            Some(slot) => pk_at_dose[k][slot],
+            None => T::from_f64(0.0),
         }
     };
     // Value-only counterpart of `lag_dual`: a time, not a jet. A `T` (#2786), so a lag that
@@ -4090,7 +4088,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                         // no crossing is needed — the continuous forcing above already
                         // carries every other parameter's exact sensitivity.
                         if has_lagtime && arrival_live {
-                            let lag = pk_at_dose[idx][dose_lag_slot[idx]];
+                            let lag = lag_dual(idx);
                             let dlag = jet_only(lag);
                             let dose_mass = f_bio_at_dose[idx] * T::from_f64(d.amt);
                             // The onset jump is THIS dose's `frac·R_in(0⁺)`: its kernel
@@ -4248,7 +4246,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                         // segment forcing skips it on the same gate, so there is no rate
                         // boundary here to differentiate.
                         if has_lagtime && arrival_live {
-                            let lag = pk_at_dose[idx][dose_lag_slot[idx]];
+                            let lag = lag_dual(idx);
                             let dlag = jet_only(lag);
                             if crate::dosing::ss_equilibrates_at_arrival_g(d, lag_val(idx)) {
                                 // The field at the clock `t_event + s` (the flow-back's step
@@ -4447,8 +4445,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                         // distinction was invisible, but the pre-arrival segment now runs
                         // on the enclosing record's snapshot (the outer `params`). Mixing
                         // the two here evaluates `g(x⁻)` under the wrong record.
-                        let dose_params = &pk_at_dose[idx];
-                        let lag = dose_params[dose_lag_slot[idx]];
+                        let lag = lag_dual(idx);
                         let dlag = jet_only(lag);
                         // TAD anchor for the *pre*-dose velocity `g(x⁻)`: the most recent
                         // earlier dose. Since #1073 `last_dose_eff` is SEEDED to the
@@ -4626,11 +4623,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                 // It is the second site #1069 named, and it resolves its own snapshot rather
                 // than sharing the `K_DOSE` arm's, so fixing the shared arms did not reach it.
                 let dr = dose_forcings.get(fi, dose_idx);
-                let lag_cmt = if has_lagtime {
-                    pk_at_dose[dose_idx][dose_lag_slot[dose_idx]]
-                } else {
-                    T::from_f64(0.0)
-                };
+                let lag_cmt = if has_lagtime { lag_dual(dose_idx) } else { T::from_f64(0.0) };
                 let dlag = jet_only(lag_cmt + dr.route_lag);
                 let dose_mass = f_bio_at_dose[dose_idx] * T::from_f64(d.amt);
                 // This forcing's onset (its kernel continued through `τ = 0`), plus — for a
@@ -4731,7 +4724,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             // segment from here to the lagged arrival then flows this seed forward
             // through the walk's ordinary integration.
             let d = &subject.doses[idx];
-            let lag = pk_at_dose[idx][dose_lag_slot[idx]];
+            let lag = lag_dual(idx);
             // `crate::dosing::ss_seed_phase` in dual form. The clamp is on the VALUE, and
             // it kills the jet with it: past `lag = II` the phase is pinned at 0 for every
             // nearby lag, so `∂phase/∂lag = 0` there. Taking `T::from_f64(d.ii) - lag`
@@ -4837,11 +4830,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                 && d.cmt_idx() < n_states
             {
                 let cmt = d.cmt_idx();
-                let dlag = if has_lagtime {
-                    jet_only(pk_at_dose[idx][dose_lag_slot[idx]])
-                } else {
-                    T::from_f64(0.0)
-                };
+                let dlag = if has_lagtime { jet_only(lag_dual(idx)) } else { T::from_f64(0.0) };
                 let dtinf = jet_only(inf_eff[idx].1);
                 // A residual end `d.time + T_inf − ψ − j·II` moves as its phase `ψ` does: with
                 // the lag when seeded inside the interval, not at all at the clamp or unseeded.
@@ -4887,11 +4876,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             {
                 // The end of an infusion into the compartment's absorption kernels: the kink of
                 // the convolved `R_in_inf`, at the window end `t + lag + T_inf`.
-                let dlag = if has_lagtime {
-                    jet_only(pk_at_dose[idx][dose_lag_slot[idx]])
-                } else {
-                    T::from_f64(0.0)
-                };
+                let dlag = if has_lagtime { jet_only(lag_dual(idx)) } else { T::from_f64(0.0) };
                 let delta = dlag + jet_only(inf_eff[idx].1);
                 if ode.input_rate.iter().any(|f| {
                     f.cmt == d.cmt_idx()
@@ -4924,11 +4909,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                 && crate::dosing::infusion_has_rate_channel(d)
                 && event_gate().live(&subject.doses, dose_idx)
             {
-                let lag_cmt = if has_lagtime {
-                    pk_at_dose[dose_idx][dose_lag_slot[dose_idx]]
-                } else {
-                    T::from_f64(0.0)
-                };
+                let lag_cmt = if has_lagtime { lag_dual(dose_idx) } else { T::from_f64(0.0) };
                 let delta = jet_only(lag_cmt + dose_forcings.get(fi, dose_idx).route_lag)
                     + jet_only(inf_eff[dose_idx].1);
                 if crate::ode::predictions::anchorable_dose(ode.input_rate[fi].kind, d)
@@ -4996,11 +4977,8 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                     let mut off: Vec<(usize, T)> = Vec::new();
                     for &j in &cohort {
                         let (cmt, rate, _, _, dur_j, k_j) = zero_windows[j];
-                        let dlag_j = if has_lagtime {
-                            jet_only(pk_at_dose[k_j][dose_lag_slot[k_j]])
-                        } else {
-                            T::from_f64(0.0)
-                        };
+                        let dlag_j =
+                            if has_lagtime { jet_only(lag_dual(k_j)) } else { T::from_f64(0.0) };
                         let route_lag_j = zero_order_route_lag(ode, cmt, &pk_at_dose[k_j])
                             .map_or_else(|| T::from_f64(0.0), jet_only);
                         let d_off_j = dlag_j + jet_only(dur_j) + route_lag_j;

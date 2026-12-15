@@ -1505,7 +1505,7 @@ fn a_nan_from_the_closed_form_survives_the_zero_floor() {
 
     // The arrival is finite, so the other guard cannot be what catches this.
     assert!(
-        !superposition_arrival_non_finite(&doses, pk.lagtime()),
+        !superposition_arrival_non_finite(&Default::default(), &doses, &pk),
         "the arrival guard must NOT cover the F case — otherwise this test is \
          passing on the strength of a different gate"
     );
@@ -2883,7 +2883,7 @@ fn single_dose_states_central_matches_concentration_for_ss_doses() {
 
     // OneCptIv SS bolus — central index 0
     let d = bolus_ss(amt, ii);
-    let states = single_dose_states(PkModel::OneCptIv, &d, tau, &p1iv);
+    let states = single_dose_states(PkModel::OneCptIv, &d, tau, &p1iv, p1iv.f_bio());
     let expected = one_cpt_iv_bolus_ss(&d, tau, cl, v);
     assert!(
         approx::relative_eq!(states[0], expected, max_relative = 1e-9),
@@ -2892,7 +2892,7 @@ fn single_dose_states_central_matches_concentration_for_ss_doses() {
 
     // OneCptIv SS infusion — was using non-SS formula before fix
     let d = infusion_ss(amt, rate, ii);
-    let states = single_dose_states(PkModel::OneCptIv, &d, tau, &p1iv);
+    let states = single_dose_states(PkModel::OneCptIv, &d, tau, &p1iv, p1iv.f_bio());
     let expected = one_cpt_infusion_ss(&d, tau, cl, v);
     assert!(
         approx::relative_eq!(states[0], expected, max_relative = 1e-9),
@@ -2901,7 +2901,7 @@ fn single_dose_states_central_matches_concentration_for_ss_doses() {
 
     // OneCptOral SS bolus — was using one_cpt_oral_f (non-SS) before fix
     let d = bolus_ss(amt, ii);
-    let states = single_dose_states(PkModel::OneCptOral, &d, tau, &p1oral);
+    let states = single_dose_states(PkModel::OneCptOral, &d, tau, &p1oral, p1oral.f_bio());
     let expected = one_cpt_oral_f_ss(&d, tau, cl, v, ka, f_bio);
     assert!(
         approx::relative_eq!(states[1], expected, max_relative = 1e-9),
@@ -2910,7 +2910,7 @@ fn single_dose_states_central_matches_concentration_for_ss_doses() {
 
     // TwoCptIv SS bolus
     let d = bolus_ss(amt, ii);
-    let states = single_dose_states(PkModel::TwoCptIv, &d, tau, &p2iv);
+    let states = single_dose_states(PkModel::TwoCptIv, &d, tau, &p2iv, p2iv.f_bio());
     let expected = two_cpt_iv_bolus_ss(&d, tau, cl, v, q, v2);
     assert!(
         approx::relative_eq!(states[0], expected, max_relative = 1e-9),
@@ -2919,7 +2919,7 @@ fn single_dose_states_central_matches_concentration_for_ss_doses() {
 
     // TwoCptIv SS infusion — was using two_cpt_infusion (non-SS) before fix
     let d = infusion_ss(amt, rate, ii);
-    let states = single_dose_states(PkModel::TwoCptIv, &d, tau, &p2iv);
+    let states = single_dose_states(PkModel::TwoCptIv, &d, tau, &p2iv, p2iv.f_bio());
     let expected = two_cpt_infusion_ss(&d, tau, cl, v, q, v2);
     assert!(
         approx::relative_eq!(states[0], expected, max_relative = 1e-9),
@@ -2928,7 +2928,7 @@ fn single_dose_states_central_matches_concentration_for_ss_doses() {
 
     // TwoCptOral SS bolus — was using two_cpt_oral_f (non-SS) before fix
     let d = bolus_ss(amt, ii);
-    let states = single_dose_states(PkModel::TwoCptOral, &d, tau, &p2oral);
+    let states = single_dose_states(PkModel::TwoCptOral, &d, tau, &p2oral, p2oral.f_bio());
     let expected = two_cpt_oral_f_ss(&d, tau, cl, v, q, v2, ka, f_bio);
     assert!(
         approx::relative_eq!(states[1], expected, max_relative = 1e-9),
@@ -2937,7 +2937,7 @@ fn single_dose_states_central_matches_concentration_for_ss_doses() {
 
     // TwoCptOral SS infusion central — was using two_cpt_infusion (non-SS) before fix
     let d = infusion_ss(amt, rate, ii);
-    let states = single_dose_states(PkModel::TwoCptOral, &d, tau, &p2oral);
+    let states = single_dose_states(PkModel::TwoCptOral, &d, tau, &p2oral, p2oral.f_bio());
     let expected = two_cpt_infusion_ss(&d, tau, cl, v, q, v2);
     assert!(
         approx::relative_eq!(states[1], expected, max_relative = 1e-9),
@@ -2946,8 +2946,10 @@ fn single_dose_states_central_matches_concentration_for_ss_doses() {
 
     // SS states must exceed single-dose states (accumulation guard).
     let d_single = DoseEvent::new(0.0, amt, 1, 0.0, false, 0.0);
-    let states_ss = single_dose_states(PkModel::OneCptOral, &bolus_ss(amt, ii), tau, &p1oral);
-    let states_sd = single_dose_states(PkModel::OneCptOral, &d_single, tau, &p1oral);
+    let states_ss =
+        single_dose_states(PkModel::OneCptOral, &bolus_ss(amt, ii), tau, &p1oral, p1oral.f_bio());
+    let states_sd =
+        single_dose_states(PkModel::OneCptOral, &d_single, tau, &p1oral, p1oral.f_bio());
     assert!(
         states_ss[1] > states_sd[1],
         "SS central must be > single-dose central (accumulation): ss={} sd={}",
@@ -2967,7 +2969,7 @@ fn single_dose_states_transit_returns_depot_and_central() {
     p.values[crate::types::PK_IDX_N] = 3.0;
     p.values[crate::types::PK_IDX_MTT] = 1.5;
     let d = DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
-    let states = single_dose_states(PkModel::OneCptTransit, &d, 2.0, &p);
+    let states = single_dose_states(PkModel::OneCptTransit, &d, 2.0, &p, p.f_bio());
     assert_eq!(states.len(), 2, "transit exposes [depot, central]");
     assert!(states[0] > 0.0 && states[1] > 0.0, "both amounts positive mid-absorption: {states:?}");
 }
@@ -2986,14 +2988,14 @@ fn single_dose_states_two_cpt_transit_returns_depot_central_periph() {
     p.values[crate::types::PK_IDX_N] = 3.0;
     p.values[crate::types::PK_IDX_MTT] = 1.5;
     let d = DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
-    let states = single_dose_states(PkModel::TwoCptTransit, &d, 2.0, &p);
+    let states = single_dose_states(PkModel::TwoCptTransit, &d, 2.0, &p, p.f_bio());
     assert_eq!(states.len(), 3, "2-cpt transit exposes [depot, central, periph]");
     assert!(
         states.iter().all(|&x| x > 0.0),
         "all three amounts positive mid-absorption: {states:?}"
     );
     // Central state must equal the standalone concentration entry point.
-    let c = single_dose_concentration(PkModel::TwoCptTransit, &d, 2.0, &p);
+    let c = single_dose_concentration(PkModel::TwoCptTransit, &d, 2.0, &p, p.f_bio());
     assert!(
         (states[1] - c).abs() <= 1e-9 * c.abs().max(1.0),
         "central state {} vs single_dose_concentration {}",
@@ -3014,11 +3016,11 @@ fn single_dose_states_ig_returns_depot_and_central() {
     p.values[crate::types::PK_IDX_MAT] = 1.5;
     p.values[crate::types::PK_IDX_CV2] = 0.3;
     let d = DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
-    let states = single_dose_states(PkModel::OneCptIg, &d, 2.0, &p);
+    let states = single_dose_states(PkModel::OneCptIg, &d, 2.0, &p, p.f_bio());
     assert_eq!(states.len(), 2, "IG exposes [depot, central]");
     assert!(states[0] > 0.0 && states[1] > 0.0, "both amounts positive mid-absorption: {states:?}");
     // Central state must equal the standalone concentration entry point.
-    let c = single_dose_concentration(PkModel::OneCptIg, &d, 2.0, &p);
+    let c = single_dose_concentration(PkModel::OneCptIg, &d, 2.0, &p, p.f_bio());
     assert!((states[1] - c).abs() <= 1e-9 * c.abs().max(1.0));
 }
 
@@ -3034,13 +3036,13 @@ fn single_dose_states_two_cpt_ig_returns_depot_central_periph() {
     p.values[crate::types::PK_IDX_MAT] = 1.5;
     p.values[crate::types::PK_IDX_CV2] = 0.3;
     let d = DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
-    let states = single_dose_states(PkModel::TwoCptIg, &d, 2.0, &p);
+    let states = single_dose_states(PkModel::TwoCptIg, &d, 2.0, &p, p.f_bio());
     assert_eq!(states.len(), 3, "2-cpt IG exposes [depot, central, periph]");
     assert!(
         states.iter().all(|&x| x > 0.0),
         "all three amounts positive mid-absorption: {states:?}"
     );
-    let c = single_dose_concentration(PkModel::TwoCptIg, &d, 2.0, &p);
+    let c = single_dose_concentration(PkModel::TwoCptIg, &d, 2.0, &p, p.f_bio());
     assert!((states[1] - c).abs() <= 1e-9 * c.abs().max(1.0));
 }
 
@@ -3062,7 +3064,7 @@ fn pk_valid_cl_v() -> PkParams {
 fn single_dose_concentration_one_cpt_ig_ss_unreachable() {
     let p = pk_valid_cl_v();
     let ss = DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0);
-    let _ = single_dose_concentration(PkModel::OneCptIg, &ss, 2.0, &p);
+    let _ = single_dose_concentration(PkModel::OneCptIg, &ss, 2.0, &p, p.f_bio());
 }
 
 #[test]
@@ -3070,7 +3072,7 @@ fn single_dose_concentration_one_cpt_ig_ss_unreachable() {
 fn single_dose_states_two_cpt_ig_ss_unreachable() {
     let p = pk_valid_cl_v();
     let ss = DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0);
-    let _ = single_dose_states(PkModel::TwoCptIg, &ss, 2.0, &p);
+    let _ = single_dose_states(PkModel::TwoCptIg, &ss, 2.0, &p, p.f_bio());
 }
 
 /// SS doses reroute to the ODE twin (`effective_for`, #719) before reaching the transit
@@ -3081,7 +3083,7 @@ fn single_dose_states_two_cpt_ig_ss_unreachable() {
 fn single_dose_concentration_two_cpt_transit_ss_unreachable() {
     let p = pk_valid_cl_v();
     let ss = DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0);
-    let _ = single_dose_concentration(PkModel::TwoCptTransit, &ss, 2.0, &p);
+    let _ = single_dose_concentration(PkModel::TwoCptTransit, &ss, 2.0, &p, p.f_bio());
 }
 
 /// The mirror SS `unreachable!` arm in `single_dose_states`.
@@ -3090,7 +3092,7 @@ fn single_dose_concentration_two_cpt_transit_ss_unreachable() {
 fn single_dose_states_two_cpt_transit_ss_unreachable() {
     let p = pk_valid_cl_v();
     let ss = DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0);
-    let _ = single_dose_states(PkModel::TwoCptTransit, &ss, 2.0, &p);
+    let _ = single_dose_states(PkModel::TwoCptTransit, &ss, 2.0, &p, p.f_bio());
 }
 
 /// Regression: `single_dose_concentration` and `single_dose_states[central]` must
@@ -3124,8 +3126,8 @@ fn single_dose_concentration_matches_states_for_one_cpt_oral_infusion() {
 
     // Non-SS infusion: central (index 1) must equal single_dose_concentration
     let d = infusion(amt, rate);
-    let conc = single_dose_concentration(PkModel::OneCptOral, &d, tau, &p);
-    let states = single_dose_states(PkModel::OneCptOral, &d, tau, &p);
+    let conc = single_dose_concentration(PkModel::OneCptOral, &d, tau, &p, p.f_bio());
+    let states = single_dose_states(PkModel::OneCptOral, &d, tau, &p, p.f_bio());
     assert!(
         approx::relative_eq!(conc, states[1], max_relative = 1e-9),
         "OneCptOral non-SS infusion: concentration={conc} ≠ central state={} \
@@ -3137,8 +3139,8 @@ fn single_dose_concentration_matches_states_for_one_cpt_oral_infusion() {
 
     // SS infusion
     let d = infusion_ss(amt, rate, ii);
-    let conc = single_dose_concentration(PkModel::OneCptOral, &d, tau, &p);
-    let states = single_dose_states(PkModel::OneCptOral, &d, tau, &p);
+    let conc = single_dose_concentration(PkModel::OneCptOral, &d, tau, &p, p.f_bio());
+    let states = single_dose_states(PkModel::OneCptOral, &d, tau, &p, p.f_bio());
     assert!(
         approx::relative_eq!(conc, states[1], max_relative = 1e-9),
         "OneCptOral SS infusion: concentration={conc} ≠ central state={}",
@@ -3148,8 +3150,8 @@ fn single_dose_concentration_matches_states_for_one_cpt_oral_infusion() {
 
     // Bolus must be unchanged (oral formula correct for bolus)
     let d_bolus = DoseEvent::new(0.0, amt, 1, 0.0, false, 0.0);
-    let conc = single_dose_concentration(PkModel::OneCptOral, &d_bolus, tau, &p);
-    let states = single_dose_states(PkModel::OneCptOral, &d_bolus, tau, &p);
+    let conc = single_dose_concentration(PkModel::OneCptOral, &d_bolus, tau, &p, p.f_bio());
+    let states = single_dose_states(PkModel::OneCptOral, &d_bolus, tau, &p, p.f_bio());
     assert!(
         approx::relative_eq!(conc, states[1], max_relative = 1e-9),
         "OneCptOral bolus: concentration={conc} ≠ central state={}",
@@ -3196,8 +3198,8 @@ fn single_dose_concentration_matches_states_for_two_cpt_oral_infusion() {
 
     // Non-SS infusion: single_dose_concentration must equal central state
     let d = infusion(amt, rate);
-    let conc = single_dose_concentration(PkModel::TwoCptOral, &d, tau, &p);
-    let states = single_dose_states(PkModel::TwoCptOral, &d, tau, &p);
+    let conc = single_dose_concentration(PkModel::TwoCptOral, &d, tau, &p, p.f_bio());
+    let states = single_dose_states(PkModel::TwoCptOral, &d, tau, &p, p.f_bio());
     // central is index 1 for TwoCptOral: [depot=0, central=1, periph=2]
     assert!(
         approx::relative_eq!(conc, states[1], max_relative = 1e-9),
@@ -3207,8 +3209,8 @@ fn single_dose_concentration_matches_states_for_two_cpt_oral_infusion() {
 
     // SS infusion
     let d = infusion_ss(amt, rate, ii);
-    let conc = single_dose_concentration(PkModel::TwoCptOral, &d, tau, &p);
-    let states = single_dose_states(PkModel::TwoCptOral, &d, tau, &p);
+    let conc = single_dose_concentration(PkModel::TwoCptOral, &d, tau, &p, p.f_bio());
+    let states = single_dose_states(PkModel::TwoCptOral, &d, tau, &p, p.f_bio());
     assert!(
         approx::relative_eq!(conc, states[1], max_relative = 1e-9),
         "TwoCptOral SS infusion: concentration={conc} ≠ central state={}",
@@ -3217,8 +3219,8 @@ fn single_dose_concentration_matches_states_for_two_cpt_oral_infusion() {
 
     // Bolus should be unchanged (oral formula is correct for bolus)
     let d = DoseEvent::new(0.0, amt, 1, 0.0, false, 0.0);
-    let conc = single_dose_concentration(PkModel::TwoCptOral, &d, tau, &p);
-    let states = single_dose_states(PkModel::TwoCptOral, &d, tau, &p);
+    let conc = single_dose_concentration(PkModel::TwoCptOral, &d, tau, &p, p.f_bio());
+    let states = single_dose_states(PkModel::TwoCptOral, &d, tau, &p, p.f_bio());
     assert!(
         approx::relative_eq!(conc, states[1], max_relative = 1e-9),
         "TwoCptOral bolus: concentration={conc} ≠ central state={}",
@@ -3280,8 +3282,8 @@ fn single_dose_states_scales_every_compartment_by_f() {
 
     for model in models {
         for (label, dose) in &doses {
-            let s1 = single_dose_states(model, dose, tau, &p1);
-            let sf = single_dose_states(model, dose, tau, &pf);
+            let s1 = single_dose_states(model, dose, tau, &p1, p1.f_bio());
+            let sf = single_dose_states(model, dose, tau, &pf, pf.f_bio());
             assert_eq!(
                 s1.len(),
                 sf.len(),
