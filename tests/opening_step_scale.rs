@@ -48,12 +48,12 @@ fn fit_with(optimizer: Optimizer, outer_maxiter: usize) -> ferx_core::FitResult 
 }
 
 /// After four outer iterations the fit is descending towards the optimum, not collapsing:
-/// `TH_KIN` (θ 0) is within a factor of two of its true 0.0195, and the objective is below
-/// zero, which neither `main` fit reached at this budget.
-fn assert_not_collapsing(optimizer: Optimizer) {
+/// `TH_KIN` (θ 0) stays off its guard and below `max_kin`, and the objective is below
+/// `max_ofv`, which neither `main` fit reached at this budget (`main`: 58.5 / 581.9).
+fn assert_not_collapsing(optimizer: Optimizer, max_kin: f64, max_ofv: f64) {
     let r = fit_with(optimizer, 4);
     assert!(
-        r.theta[0] > 0.01 && r.theta[0] < 0.04 && r.ofv < 0.0,
+        r.theta[0] > 0.01 && r.theta[0] < max_kin && r.ofv < max_ofv,
         "{optimizer:?}: θ_KIN {} and OFV {} after four iterations (main: ≤ 0.0036 and ≥ 58); θ = {:?}",
         r.theta[0],
         r.ofv,
@@ -82,13 +82,19 @@ fn assert_converges_to_the_optimum(optimizer: Optimizer) {
 /// L-BFGS, the default path.
 #[test]
 fn the_default_lbfgs_descends_from_the_turnover_start_instead_of_collapsing_onto_the_guard() {
-    assert_not_collapsing(Optimizer::NloptLbfgs);
+    assert_not_collapsing(Optimizer::NloptLbfgs, 0.04, 0.0);
 }
 
 /// SLSQP, which `main` capped on every evaluation.
 #[test]
 fn slsqp_descends_from_the_turnover_start_instead_of_collapsing() {
-    assert_not_collapsing(Optimizer::Slsqp);
+    // `optimizer = slsqp` under `auto` scaling steps in the curvature-scaled coordinates
+    // (#2975), so its fourth iterate is a different point on the way down than the
+    // magnitude-scaled one the bound above was measured on: θ_KIN 0.080 at OFV 56.7 (Linux
+    // may differ slightly) against `main`'s collapsed 0 / 581.9. It is still far from the guard and
+    // below `main`'s collapsed objective, and `slsqp_reaches_the_turnover_optimum` pins that it
+    // arrives at the optimum within twenty.
+    assert_not_collapsing(Optimizer::Slsqp, 0.2, 100.0);
 }
 
 #[test]

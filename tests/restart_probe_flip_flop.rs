@@ -31,7 +31,7 @@
 //! macOS arm64 numbers are still to be measured on the #3153 seed.
 
 use ferx_core::parser::model_parser::parse_full_model;
-use ferx_core::types::{FitResult, OmegaMatrix, WarningCode};
+use ferx_core::types::{FitResult, OmegaMatrix, Optimizer, ParameterScaling, WarningCode};
 use ferx_core::{fit, read_nonmem_csv};
 use std::path::Path;
 
@@ -47,6 +47,12 @@ fn fit_example(model: &str) -> FitResult {
     let population = read_nonmem_csv(Path::new(DATA), None, None).expect("example data must load");
     let mut opts = parsed.fit_options.clone();
     opts.verbose = false;
+    // The restart probe is the NLopt leg's (#2506); `auto` now resolves to the trust region on
+    // these exact-gradient fixtures (#2975), which has no restart chain, so L-BFGS is pinned,
+    // under `abs` scaling (what `auto` meant before #2975: the evaluation counts below were
+    // measured on that trajectory, and curvature scaling reaches the optimum in fewer legs).
+    opts.optimizer = Optimizer::NloptLbfgs;
+    opts.parameter_scaling = ParameterScaling::Abs;
     fit(&parsed.model, &population, &parsed.model.default_params, &opts)
         .expect("the example fit returns a result")
 }
@@ -192,6 +198,12 @@ fn assert_warm_start_verified(
     let population = read_nonmem_csv(Path::new(DATA), None, None).expect("data loads");
     let mut opts = parsed.fit_options.clone();
     opts.verbose = false;
+    // The restart probe is the NLopt leg's (#2506); `auto` now resolves to the trust region on
+    // these exact-gradient fixtures (#2975), which has no restart chain, so L-BFGS is pinned,
+    // under `abs` scaling (what `auto` meant before #2975: the evaluation counts below were
+    // measured on that trajectory, and curvature scaling reaches the optimum in fewer legs).
+    opts.optimizer = Optimizer::NloptLbfgs;
+    opts.parameter_scaling = ParameterScaling::Abs;
     opts.run_covariance_step = false;
     let mut start = parsed.model.default_params.clone();
     start.theta = theta.to_vec();
@@ -270,6 +282,12 @@ fn the_restart_probe_spends_only_what_is_left_of_the_fits_budget() {
     let population = read_nonmem_csv(Path::new(DATA), None, None).expect("data loads");
     let mut opts = parsed.fit_options.clone();
     opts.verbose = false;
+    // The restart probe is the NLopt leg's (#2506); `auto` now resolves to the trust region on
+    // these exact-gradient fixtures (#2975), which has no restart chain, so L-BFGS is pinned,
+    // under `abs` scaling (what `auto` meant before #2975: the evaluation counts below were
+    // measured on that trajectory, and curvature scaling reaches the optimum in fewer legs).
+    opts.optimizer = Optimizer::NloptLbfgs;
+    opts.parameter_scaling = ParameterScaling::Abs;
     opts.outer_maxiter = 14;
     opts.run_covariance_step = false;
     let result = fit(&parsed.model, &population, &parsed.model.default_params, &opts)

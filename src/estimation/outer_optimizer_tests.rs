@@ -15793,7 +15793,15 @@ fn a_first_attempt_probe_cut_by_the_budget_hands_on_the_spent_budget() {
     let (mut model, pop) = two_cpt_iv_fixture();
     model.name = "start_probe_budget_2902".into();
     forced_stop_at_start::set(&model.name, Some(nlopt::SuccessState::XtolReached), false);
-    let opts = FitOptions { outer_maxiter: 2, ..options_2506(crate::types::Optimizer::NloptLbfgs) };
+    // `abs` is the scaling `auto` meant before #2975. Under `auto` the L-BFGS leg now steps in
+    // curvature-scaled coordinates, so the probe from the perturbed start returns within the
+    // two-iteration budget (7 evaluations, verified), and there is no cut probe to hand the
+    // budget on; the wiring under test (probe cut, budget reported once) needs the slower path.
+    let opts = FitOptions {
+        outer_maxiter: 2,
+        parameter_scaling: crate::types::ParameterScaling::Abs,
+        ..options_2506(crate::types::Optimizer::NloptLbfgs)
+    };
     let mut at_optimum = model.default_params.clone();
     at_optimum.theta = vec![4.414381, 15.532451, 3.137725, 29.347620];
     at_optimum.omega = OmegaMatrix::from_diagonal(
@@ -17917,6 +17925,10 @@ fn mixture_fit(
         verbose: false,
         run_covariance_step: false,
         interaction: true,
+        // The verification leg is the NLopt L-BFGS leg's. A mixture resolves to it under `auto`
+        // (no exact Hessian, #3025); the single-population twin would resolve to the trust
+        // region (#2975), which has no leg, so it is pinned here.
+        optimizer: crate::types::Optimizer::NloptLbfgs,
         ..FitOptions::default()
     };
     with_verify_leg(on, || optimize_population(&model, &pop, &model.default_params, &opts))

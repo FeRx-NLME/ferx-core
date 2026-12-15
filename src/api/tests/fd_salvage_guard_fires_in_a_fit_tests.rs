@@ -73,6 +73,11 @@ fn a_blown_up_first_trial_skips_the_salvage_under_slsqp_and_never_under_lbfgs() 
             // evaluations (measured: SLSQP on Linux, NLopt L-BFGS on macOS arm64), so the
             // guard has nothing to skip. The screen is not what this test is about.
             inner_screen: 0,
+            // The trajectory the start above was measured on is the magnitude-scaled one; under
+            // `auto` (curvature scaling, #2975) SLSQP takes different first steps and no trial
+            // blows up within 8 evaluations. The guard's wiring is what is under test, so the
+            // scaling it was measured under is pinned (`abs` is what `auto` meant before).
+            parameter_scaling: crate::types::ParameterScaling::Abs,
             run_covariance_step: false,
             verbose: false,
             ..FitOptions::default()

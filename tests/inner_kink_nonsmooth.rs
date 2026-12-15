@@ -322,13 +322,27 @@ fn an_estimating_fit_names_the_stall_at_its_final_re_solve() {
 }
 
 /// #3205 at the trust region's final re-solve: subject 40 of `stall_iiv.csv` (non-IOV, L-BFGS
-/// inner) under `gradient = fd`, one iteration. Measured (macOS): 0.1 s, names `(40)`, and the
-/// same at 2, 3 and 5 iterations.
+/// inner) under `gradient = fd`, one iteration. The trust region always holds the modes of its
+/// reported point (#2975), so the final re-solve is `final_ebe_check`'s cold comparison against
+/// them, not the only solve: subject 40's cold re-solve scores worse, the reported fit
+/// keeps the held (warm) EBE for it, and `W_EBE_NOT_STATIONARY` (which names the stalls of the
+/// *reported* EBEs) correctly stays silent. The stall is surfaced by `W_EBE_START_DEPENDENT`
+/// naming `(40)` instead. Measured: 0.1787 OFV units cold-worse, 5 s.
 #[test]
 fn a_trust_region_fit_names_the_stall_at_its_final_re_solve() {
     let fd = "  gradient = fd\n  maxiter = 1\n  optimizer = trust_region\n";
-    let w = not_stationary(&fit_src(without_iov, stall_iiv_occ1, "lbfgs", fd)).expect("warns");
-    assert!(w.contains("of 1 subject (40) were accepted"), "{w}");
+    let fit = fit_src(without_iov, stall_iiv_occ1, "lbfgs", fd);
+    assert_eq!(
+        not_stationary(&fit),
+        None,
+        "the reported EBE for subject 40 is the held, settled one"
+    );
+    let w = fit
+        .warnings
+        .iter()
+        .find(|w| w.contains("W_EBE_START_DEPENDENT"))
+        .expect("the cold re-solve's stall is surfaced as start-dependence");
+    assert!(w.contains("on 1 subject (40)"), "{w}");
 }
 
 /// #3219: the default full fit of the clipped fixture converges at the optimum, with no
