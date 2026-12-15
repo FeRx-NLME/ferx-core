@@ -9597,7 +9597,7 @@ mod tests {
         let pop = mix996_pop(3);
         let mut opts = FitOptions::default();
         opts.method = crate::types::EstimationMethod::Saem;
-        opts.saem_n_exploration = 4;
+        opts.saem_n_exploration = Some(4);
         opts.saem_n_convergence = 6;
         opts.saem_seed = Some(3433);
         opts.run_covariance_step = false;

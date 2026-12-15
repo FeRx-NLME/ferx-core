@@ -161,7 +161,7 @@ pub fn effective_sample_size(chains: &[Vec<f64>]) -> f64 {
 /// `O(n · lags used)` rather than `O(n²)` — for callers that only need to know
 /// `min(τ, cap)`, every iteration of a long run. Returns at least `1`; a constant or
 /// too-short (`< 4`) series returns `1`.
-pub(crate) fn integrated_autocorr_time(x: &[f64], cap: f64) -> f64 {
+pub fn integrated_autocorr_time(x: &[f64], cap: f64) -> f64 {
     let n = x.len();
     if n < 4 {
         return 1.0;

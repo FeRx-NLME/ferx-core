@@ -939,7 +939,7 @@ fn sigma_only_score(
     let free: Vec<usize> =
         (0..n_sigma).filter(|&k| lower[n_theta + k] != upper[n_theta + k]).collect();
     let m = free.len();
-    if m > SIGMA_ONLY_MAX || model.ruv_magnitude_reads_theta() {
+    if m > SIGMA_ONLY_MAX || model.has_theta_dependent_ruv_magnitude() {
         return None;
     }
     let ruv_mult = model.ruv_obs_mult(subject, theta);
