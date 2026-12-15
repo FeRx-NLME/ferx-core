@@ -6462,7 +6462,7 @@ fn measure_mu_fold_axes() {
                 for _ in 0..5 {
                     let t0 = std::time::Instant::now();
                     last = cov_hessian_axes(m, s, objective, fold_off);
-                    best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+                    best = best.min(t0.elapsed().as_secs_f64() * 1e3); // nan-ok: a duration
                 }
                 let h = last.0.clone().expect("in scope");
                 let gap = first.as_ref().map_or(0.0, |f| rel_gap(h.as_slice(), f.as_slice()));
