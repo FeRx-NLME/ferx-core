@@ -2,13 +2,16 @@
 title: "Categorical endpoints — `[binary_model]`"
 ---
 
+> **Maturity: experimental** — see [Feature Maturity](../maturity.qmd) for what this means.
+
 Categorical (discrete-state) endpoints let a model score a **non-Gaussian**
 observation — a category index rather than a continuous concentration. The first
 member of the family is the **binary / Bernoulli** endpoint: mixed-effects
 **logistic regression**, declared with a `[binary_model]` block.
 
-> Ordinal (proportional-odds), Poisson, and negative-binomial endpoints are planned
-> follow-ups in the same family. This page documents the binary endpoint only.
+> Poisson and negative-binomial counts have their own block, documented in
+> [Count endpoints](count.qmd). An ordinal (proportional-odds) endpoint is not in
+> this release. This page documents the binary endpoint only.
 
 ## The `[binary_model]` block
 
@@ -27,10 +30,14 @@ $$
 p = \operatorname{logit}^{-1}(\eta_\text{lp}) = \frac{1}{1 + e^{-\eta_\text{lp}}},
 $$
 
-where the **linear predictor** `logit` (the log-odds) is any expression over the
-same namespace the hazard and error blocks use — population parameters `θ`, random
-effects `η`, data covariates, values from `[individual_parameters]`, and the
-per-record `TIME` builtin. The data term is the negative Bernoulli log-likelihood
+where the **linear predictor** `logit` (the log-odds) is any expression over
+population parameters `θ`, random effects `η`, data covariates, values from
+`[individual_parameters]`, and the per-record `TIME` builtin. It does **not** read PK
+states: a predictor that names an ODE state or a closed-form compartment
+(`logit = … central / V`), directly or through an `[individual_parameters]` value it
+reads, is refused when the model is parsed, with
+`E_ENDPOINT_READS_STATE`. Compute an exposure summary from parameters and
+covariates in `[individual_parameters]` instead (`AUC = DOSE / CL`) and read that. The data term is the negative Bernoulli log-likelihood
 
 $$
 -\log L = -\sum_j \big[\, y_j \log p_j + (1 - y_j)\log(1 - p_j) \,\big].
@@ -115,7 +122,7 @@ ID,TIME,DV,CMT,EVID,MDV,X
 
 A `DV` value of `2` or more on a binary CMT is a data error — the fit stops with a
 clear message (an ordered response with more than two categories needs an ordinal
-endpoint, which is not yet available).
+endpoint, which is not in this release).
 
 ## Example
 

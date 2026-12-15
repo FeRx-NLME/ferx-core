@@ -1,4 +1,4 @@
-//! Tier-2 boundary tests for the opt-in PX-SAEM option `saem_px`.
+//! Tier-2 boundary tests for the opt-in PX-SAEM option `saem_px_omega`.
 //!
 //! Each fit is a handful of iterations on the warfarin example: the tests pin the routing
 //! (the option changes the iterates; the default does not; the result is shaped for the
@@ -30,12 +30,12 @@ fn fit_with(o: &FitOptions) -> ferx_core::FitResult {
     fit(&model, &pop, &model.default_params, o).expect("SAEM fit")
 }
 
-/// `saem_px = off` is the plain algorithm: spelling the default out changes nothing, bit for bit.
+/// `saem_px_omega = off` is the plain algorithm: spelling the default out changes nothing, bit for bit.
 #[test]
 fn off_is_the_plain_algorithm() {
     let a = fit_with(&opts());
     let mut o = opts();
-    o.saem_px = SaemPx::Off;
+    o.saem_px_omega = SaemPx::Off;
     let b = fit_with(&o);
     assert_eq!(a.ofv.to_bits(), b.ofv.to_bits());
 }
@@ -48,15 +48,11 @@ fn each_mode_changes_the_iterates() {
     let n = base.subjects.len();
     for (label, mode) in [("all", SaemPx::All), ("exploration", SaemPx::Exploration)] {
         let mut o = opts();
-        o.saem_px = mode;
+        o.saem_px_omega = mode;
         let r = fit_with(&o);
         assert_eq!(r.subjects.len(), n, "{label}: one EBE row per subject");
         assert!(r.ofv.is_finite(), "{label}: {}", r.ofv);
-        assert_ne!(
-            r.ofv.to_bits(),
-            base.ofv.to_bits(),
-            "{label} did not change the fit"
-        );
+        assert_ne!(r.ofv.to_bits(), base.ofv.to_bits(), "{label} did not change the fit");
     }
 }
 
@@ -65,9 +61,9 @@ fn each_mode_changes_the_iterates() {
 #[test]
 fn exploration_px_stops_with_the_exploration_phase() {
     let mut a = opts();
-    a.saem_px = SaemPx::Exploration;
+    a.saem_px_omega = SaemPx::Exploration;
     let mut b = opts();
-    b.saem_px = SaemPx::All;
+    b.saem_px_omega = SaemPx::All;
     assert_ne!(
         fit_with(&a).ofv.to_bits(),
         fit_with(&b).ofv.to_bits(),
@@ -83,28 +79,16 @@ fn fit_option_keys_parse() {
     std::fs::create_dir_all(&dir).unwrap();
     let parse = |extra: &str| {
         let path = dir.join("m.ferx");
-        std::fs::write(
-            &path,
-            src.replace("[fit_options]", &format!("[fit_options]\n  {extra}")),
-        )
-        .unwrap();
+        std::fs::write(&path, src.replace("[fit_options]", &format!("[fit_options]\n  {extra}")))
+            .unwrap();
         parse_full_model_file(&path)
     };
+    assert_eq!(parse("saem_px_omega = all").expect("px").fit_options.saem_px_omega, SaemPx::All);
     assert_eq!(
-        parse("saem_px = all").expect("px").fit_options.saem_px,
-        SaemPx::All
-    );
-    assert_eq!(
-        parse("saem_px = exploration")
-            .expect("px")
-            .fit_options
-            .saem_px,
+        parse("saem_px_omega = exploration").expect("px").fit_options.saem_px_omega,
         SaemPx::Exploration
     );
-    assert_eq!(
-        parse("saem_px = off").expect("px").fit_options.saem_px,
-        SaemPx::Off
-    );
-    assert!(parse("saem_px = bogus").is_err());
+    assert_eq!(parse("saem_px_omega = off").expect("px").fit_options.saem_px_omega, SaemPx::Off);
+    assert!(parse("saem_px_omega = bogus").is_err());
     std::fs::remove_dir_all(&dir).ok();
 }

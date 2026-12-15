@@ -28,7 +28,9 @@ newline all survive — which is what makes the surgery safe to trust: anything
 an edit does not deliberately touch is provably unchanged, so a mistake shows
 up as a visible diff instead of a silent rewrite of the rest of the file. Every
 model in `examples/**` is pinned against that property in
-`tests/model_text_roundtrip.rs`.
+`tests/model_text_roundtrip.rs`. A line an edit rewrites keeps its indentation
+and its end-of-line comment; a multi-line declaration is rewritten onto its
+first line, so comments on its continuation lines go with them.
 
 An edit that cannot be applied returns `Err` and leaves the text untouched, so
 a search loop can propose, be refused, and move on.

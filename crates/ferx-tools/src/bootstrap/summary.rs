@@ -43,22 +43,14 @@ pub struct BootstrapSummary {
     pub diagnostic_means: Vec<(String, f64)>,
 }
 
-/// PsN's percentile estimator: the weighted average at `x_((n+1)p)`.
+/// The type-6 sample quantile (Hyndman & Fan, *Am Stat* 1996), which is also the
+/// estimator PsN reports: with `h = (m + 1)·p` in a sample of size `m`, interpolate
+/// linearly between order statistics `⌊h⌋` and `⌊h⌋ + 1` (`h = m` gives the largest).
 ///
-/// Verbatim from the bootstrap user guide:
-///
-/// ```text
-/// n = number of observations + 1
-/// p = percentile / 100
-/// i = integer part of n*p
-/// f = decimal part of n*p
-/// percentile = (1-f)*x_i + f*x_(i+1)
-/// ```
-///
-/// Returns `None` when the sample is too small to resolve the tail — when
-/// `(n+1)p < 1` there is no `x_i` below the requested quantile and any answer
-/// would be an extrapolation past the smallest observation. That one condition
-/// reproduces every threshold the guide tabulates: **19** samples for 5–95%,
+/// Returns `None` outside `1 ≤ (m+1)p ≤ m`, where the usual type-6 definition would
+/// clamp to the smallest or largest observation: there is no order statistic beyond
+/// the requested quantile, so any answer would be an extrapolation. That condition
+/// gives the minimum sample counts **19** samples for 5–95%,
 /// **39** for 2.5–97.5%, **199** for 0.5–99.5%, **1999** for 0.05–99.95%.
 ///
 /// `sorted` must be ascending.
@@ -69,8 +61,9 @@ pub fn percentile(sorted: &[f64], pct: f64) -> Option<f64> {
     let p = pct / 100.0;
     let n = sorted.len() as f64 + 1.0;
     let np = n * p;
-    // Both tails: the upper one runs out of data at `(n+1)(1-p) < 1` by the same
-    // argument, which is why PsN quotes a single sample count per interval.
+    // `n` is `m + 1` and `np` is `h` in the doc above. Both tails: the upper one
+    // runs out of data at `n·(1-p) < 1` by the same argument, which is why PsN
+    // quotes a single sample count per interval.
     if np < 1.0 || np > sorted.len() as f64 {
         return None;
     }
@@ -79,11 +72,7 @@ pub fn percentile(sorted: &[f64], pct: f64) -> Option<f64> {
     let idx = i as usize; // 1-based in the formula
     let lo = sorted[idx - 1];
     // `i == n-1` lands exactly on the last element, with `f == 0`.
-    let hi = if idx < sorted.len() {
-        sorted[idx]
-    } else {
-        sorted[idx - 1]
-    };
+    let hi = if idx < sorted.len() { sorted[idx] } else { sorted[idx - 1] };
     Some((1.0 - f) * lo + f * hi)
 }
 
@@ -184,9 +173,7 @@ pub fn exclusion_reason(r: &ReplicateResult, options: &BootstrapOptions) -> Opti
 /// bias and for the standard-error interval, and is never itself part of the
 /// bootstrap distribution.
 pub fn summarize(
-    names: &[String],
-    original: Option<&ReplicateResult>,
-    replicates: &[ReplicateResult],
+    names: &[String], original: Option<&ReplicateResult>, replicates: &[ReplicateResult],
     options: &BootstrapOptions,
 ) -> BootstrapSummary {
     let n_completed = replicates.iter().filter(|r| r.error.is_none()).count();
@@ -222,11 +209,7 @@ pub fn summarize(
             .filter(|v| v.is_finite())
             .collect();
         let n = values.len();
-        let mean = if n == 0 {
-            f64::NAN
-        } else {
-            values.iter().sum::<f64>() / n as f64
-        };
+        let mean = if n == 0 { f64::NAN } else { values.iter().sum::<f64>() / n as f64 };
         // Sample standard deviation (n−1). The bootstrap distribution is a
         // sample from the sampling distribution, so the unbiased divisor is the
         // right one; with n=1 there is no spread to report.
@@ -238,10 +221,7 @@ pub fn summarize(
         let mut sorted = values.clone();
         sorted.sort_by(|a, b| a.partial_cmp(b).expect("finite values sort"));
         let median = percentile(&sorted, 50.0).unwrap_or(f64::NAN);
-        let ci_percentile = match (
-            percentile(&sorted, alpha),
-            percentile(&sorted, 100.0 - alpha),
-        ) {
+        let ci_percentile = match (percentile(&sorted, alpha), percentile(&sorted, 100.0 - alpha)) {
             (Some(lo), Some(hi)) => Some((lo, hi)),
             _ => None,
         };
@@ -288,30 +268,12 @@ fn diagnostic_means(replicates: &[ReplicateResult]) -> Vec<(String, f64)> {
         completed.iter().filter(|r| f(r)).count() as f64 / n
     };
     vec![
-        (
-            "minimization_successful".to_string(),
-            frac(&|r| r.converged),
-        ),
-        (
-            "estimate_near_boundary".to_string(),
-            frac(&|r| r.estimate_near_boundary),
-        ),
-        (
-            "covariance_step_successful".to_string(),
-            frac(&|r| r.covariance_step_successful),
-        ),
-        (
-            "covariance_step_warnings".to_string(),
-            frac(&|r| r.covariance_step_warnings),
-        ),
-        (
-            "ofv".to_string(),
-            completed.iter().map(|r| r.ofv).sum::<f64>() / n,
-        ),
-        (
-            "subproblem_est_time".to_string(),
-            completed.iter().map(|r| r.seconds).sum::<f64>() / n,
-        ),
+        ("minimization_successful".to_string(), frac(&|r| r.converged)),
+        ("estimate_near_boundary".to_string(), frac(&|r| r.estimate_near_boundary)),
+        ("covariance_step_successful".to_string(), frac(&|r| r.covariance_step_successful)),
+        ("covariance_step_warnings".to_string(), frac(&|r| r.covariance_step_warnings)),
+        ("ofv".to_string(), completed.iter().map(|r| r.ofv).sum::<f64>() / n),
+        ("subproblem_est_time".to_string(), completed.iter().map(|r| r.seconds).sum::<f64>() / n),
     ]
 }
 

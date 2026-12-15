@@ -1,0 +1,118 @@
+{
+ "nonmem_version": "7.5.1",
+ "data_file": "cqtc_eq1_dofetilide.csv",
+ "data_records": 658,
+ "observations": 658,
+ "individuals": 22,
+ "nmtran_warnings": [2],
+ "markers": [
+  "MINIMIZATION TERMINATED",
+  "ROUNDING ERRORS"
+ ],
+ "steps": [
+  {
+   "method": "First Order Conditional Estimation",
+   "objv": 3700.235,
+   "objv_without_constant": 3700.2346150507888,
+   "objv_with_constant": 4909.557724748138,
+   "function_evaluations": 864,
+   "etabar": [
+    [0.00010859, 0.0022026]
+   ],
+   "etabar_se": [
+    [1.1624, 1.2541]
+   ],
+   "p_val": [
+    [0.99993, 0.9986]
+   ],
+   "etashrinksd": [
+    [6.2256, 3.9144]
+   ],
+   "etashrinkvr": [
+    [12.064, 7.6755]
+   ],
+   "ebvshrinksd": [
+    [6.2277, 3.9208]
+   ],
+   "ebvshrinkvr": [
+    [12.067, 7.688]
+   ],
+   "relativeinf": [
+    [87.781, 92.149]
+   ],
+   "epsshrinksd": [
+    [3.0643]
+   ],
+   "epsshrinkvr": [
+    [6.0348]
+   ],
+   "final": {
+    "theta": [-13.1, -1.69, 26.9, -0.281, 0.408, 6.27, 10.7, 14.2, 10.5, 5.9, 6.88, 6.22, 5.6, 5.13, 4.29, 0.585, 0.819, 8.14],
+    "omega": {
+     "ETA1": [33.8],
+     "ETA2": [-1.09, 37.5]
+    },
+    "sigma": {
+     "EPS1": [85.8]
+    }
+   },
+   "standard_error": {
+    "theta": [1.96, 1.53, 1.57, 0.0727, 2.03, 2.06, 2.14, 2.17, 2.14, 2.1, 2.09, 2.05, 2.04, 2.02, 2.01, 2.0, 2.0, 2.01],
+    "omega": {
+     "ETA1": [12.2],
+     "ETA2": [9.29, 12.3]
+    },
+    "sigma": {
+     "EPS1": [4.9]
+    }
+   },
+   "markers": [
+    "MINIMIZATION TERMINATED",
+    "ROUNDING ERRORS"
+   ]
+  }
+ ],
+ "control_stream_as_run": [
+  "$PROBLEM Concentration-QTc white-paper model (Garnett 2018 Eq. 1), dofetilide (#3163)",
+  "; dQTcF = (TH1+ETA1) + TH2*TRT + (TH3+ETA2)*CONC + TIME(categorical) + TH4*BLC + EPS1",
+  "; Drug and placebo periods of the PhysioNet ECGRDVQ crossover; T2..T15 are the",
+  "; 0/1 indicators of the nominal post-dose times after 0.5 h (the reference level).",
+  "; Data: cqtc_eq1_dofetilide.csv, built by cqtc_prep.R. ferx twin: cqtc_eq1_fit.ferx",
+  "; (same equation, same initial estimates and bounds).",
+  "$INPUT ID TIME DV MDV TRT CONC BLC T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 T13 T14 T15",
+  "$DATA cqtc_eq1_dofetilide.csv IGNORE=@",
+  "",
+  "$PRED",
+  "INT = THETA(1) + ETA(1)",
+  "SL  = THETA(3) + ETA(2)",
+  "TFX = THETA(5)*T2 + THETA(6)*T3 + THETA(7)*T4 + THETA(8)*T5 + THETA(9)*T6",
+  "TFX = TFX + THETA(10)*T7 + THETA(11)*T8 + THETA(12)*T9 + THETA(13)*T10",
+  "TFX = TFX + THETA(14)*T11 + THETA(15)*T12 + THETA(16)*T13 + THETA(17)*T14",
+  "TFX = TFX + THETA(18)*T15",
+  "Y = INT + THETA(2)*TRT + SL*CONC + TFX + THETA(4)*BLC + EPS(1)",
+  "",
+  "$THETA (-100, -10, 100)    ; TVINT",
+  "$THETA (-100, 1, 100)      ; TRTFX",
+  "$THETA (-1000, 20, 1000)   ; SLOPE",
+  "$THETA (-5, -0.3, 5)       ; BLFX",
+  "$THETA (-100, 5, 100)      ; TM2",
+  "$THETA (-100, 5, 100)      ; TM3",
+  "$THETA (-100, 5, 100)      ; TM4",
+  "$THETA (-100, 5, 100)      ; TM5",
+  "$THETA (-100, 5, 100)      ; TM6",
+  "$THETA (-100, 5, 100)      ; TM7",
+  "$THETA (-100, 5, 100)      ; TM8",
+  "$THETA (-100, 5, 100)      ; TM9",
+  "$THETA (-100, 5, 100)      ; TM10",
+  "$THETA (-100, 5, 100)      ; TM11",
+  "$THETA (-100, 5, 100)      ; TM12",
+  "$THETA (-100, 5, 100)      ; TM13",
+  "$THETA (-100, 5, 100)      ; TM14",
+  "$THETA (-100, 5, 100)      ; TM15",
+  "$OMEGA BLOCK(2) 40 -1 40  ; ETA_INT, ETA_SLOPE",
+  "$SIGMA 60           ; ADD (variance)",
+  "",
+  "$ESTIMATION METHOD=1 SLOW MAXEVAL=9999 PRINT=5 NOABORT SIGDIGITS=4",
+  "$COVARIANCE MATRIX=R UNCONDITIONAL"
+ ]
+}

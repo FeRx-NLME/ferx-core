@@ -20,9 +20,7 @@ fn main() {
     use ferx_core::types::{DoseEvent, EventType, ObsRecord, Population};
     use ferx_core::{simulate_with_options, SimOutcome, SimulateOptions};
 
-    let out = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "ferx_events.csv".into());
+    let out = std::env::args().nth(1).unwrap_or_else(|| "ferx_events.csv".into());
     const N: usize = 500;
     const DOSE: f64 = 100.0;
     const HORIZON: f64 = 24.0;
@@ -72,6 +70,8 @@ fn main() {
             doses: vec![DoseEvent::new(0.0, DOSE, 1, 0.0, false, 0.0)],
             obs_times: vec![],
             obs_raw_times: vec![],
+            obs_rows: Vec::new(),
+            record_rows: Vec::new(),
             observations: vec![],
             obs_cmts: vec![],
             covariates: HashMap::new(),
@@ -82,6 +82,7 @@ fn main() {
             reset_period_times: Vec::new(),
             pk_only_covariates: vec![],
             reset_times: vec![],
+            restart_times: Vec::new(),
             reset_covariates: vec![],
             cmt_toggles: Vec::new(),
             cens: vec![],
@@ -98,6 +99,7 @@ fn main() {
                 cmt: 3,
             }],
             endpoint_covariates: Vec::new(),
+            endpoint_occasions: Vec::new(),
             filled_cells: Vec::new(),
             simulated_mixnum: None,
         })

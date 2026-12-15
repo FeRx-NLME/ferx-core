@@ -1,8 +1,11 @@
 # One-compartment oral PK model (warfarin) with [derived] and [output]
 #
-# Demonstrates post-fit column computation:
-#   - individual exposure metrics (AUC, Cmax, Tmax) via [derived]
-#   - echo of covariates and individual parameters via [output]
+# Demonstrates post-fit column computation on single-dose data
+# (data/warfarin.csv):
+#   - per-row values and per-subject exposure metrics via [derived]
+#   - individual parameters echoed into the sdtab via [output]
+# For multi-dose windows (dosing day, AUC per dosing interval, trough via
+# TAD) see examples/warfarin_addl.ferx.
 
 [parameters]
   theta TVCL(0.2, 0.001, 10.0)
@@ -32,23 +35,20 @@
   covariance = true
 
 [derived]
-  # Individual PK parameters (echoed for convenience)
-  CLi  = CL
-  Vi   = V
-  KAi  = KA
+  # Per-row: elimination rate and half-life
+  KE     = CL / V
+  T_HALF = 0.6931472 / KE
 
-  # Clearance adjusted for body weight (requires WT covariate in data)
-  CL_kg = CL / WT
+  # Subject-level aggregates (one scalar per subject, repeated across rows)
+  CMAX    = max(IPRED)
+  TMAX    = tmax(IPRED)
+  CTROUGH = min(IPRED, TIME > 12)
 
-  # Exposure: AUC over the first 120 hours from the predicted curve
-  AUC120 = integral(IPRED, from=0, to=120)
+  # AUC over the first 120 h from the predicted curve
+  AUC_0_120 = integral(IPRED, from=0, to=120)
 
-  # Peak concentration and time of peak from predictions
-  Cmax = max(IPRED)
-  Tmax = tmax(IPRED)
-
-  # Trough: minimum IPRED after the first 12 hours (filter is the second arg)
-  Ctrough = min(IPRED, TIME > 12)
+  # DV-based AUC (observation times only -- no interpolation)
+  AUC_DV_120 = integral(DV, from=0, to=120)
 
 [output]
-  WT
+  CL V KA

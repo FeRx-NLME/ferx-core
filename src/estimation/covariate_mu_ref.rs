@@ -80,8 +80,10 @@
 //! inner-loop centring, `suggest_start` and reporting; only the SAEM / IMP
 //! M-steps prefer the group. FOCE / FOCEI / Laplace fits are byte-identical with
 //! and without a group.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
-use crate::parser::model_parser::{eval_typical_value, CovariateSnapshot};
+use crate::parser::model_parser::CompiledTypical;
 use crate::types::{CompiledModel, CovariateMuRef, MuTransform, Population, Subject};
 use nalgebra::{DMatrix, DVector};
 
@@ -101,36 +103,245 @@ pub(crate) struct GroupMember<'m> {
     pub eta_idx: usize,
     pub transform: MuTransform,
     spec: &'m CovariateMuRef,
+    /// The covariates the typical value reads, in the order of [`Self::compiled`]'s slots.
+    names: Vec<String>,
+    /// The typical value compiled once (#2986): bit for bit the interpreter's value, and the
+    /// generic VM the M-step's exact ∂A/∂θ runs on.
+    compiled: CompiledTypical,
+    /// [`Self::distinct_slots`] of the last population asked for, keyed by its address and
+    /// size: a fit asks for the same one every iteration, and its covariates do not change.
+    slots_cache: std::sync::Mutex<Option<(usize, usize, std::sync::Arc<DistinctSlots>)>>,
+    /// [`Self::linear_form`] for the last population and free set asked for (`None` inside:
+    /// the mu is not linear in the mixed coordinates, so the solve iterates).
+    #[allow(clippy::type_complexity)]
+    linear_cache:
+        std::sync::Mutex<Option<(usize, usize, Vec<usize>, Option<std::sync::Arc<LinearForm>>)>>,
 }
 
-impl GroupMember<'_> {
+/// How a free θ enters a mu that is affine in the mixed coordinates `z` (#2986): `z = log θ`
+/// for a multiplicative scale (`TVCL` in `log(TVCL·(WT/70)^B)`), `z = θ` for an exponent or
+/// slope (`B`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinRole {
+    Lin,
+    Log,
+}
+
+/// A member's mu over its distinct covariate vectors as `μ_u(θ) = c_u + X_u·z(θ)` with `X`
+/// constant: the closed-form M-step solves one least-squares problem in `z` instead of
+/// iterating Levenberg–Marquardt in θ.
+struct LinearForm {
+    roles: Vec<LinRole>,
+    /// `∂μ_u/∂z_j`, one row per distinct covariate vector.
+    x: DMatrix<f64>,
+}
+
+impl<'m> GroupMember<'m> {
     /// `g(A_i(θ))` for one subject: `log A_i` under the lognormal link, `A_i`
     /// itself under the logit link (the typical value is already on the logit
     /// scale). `NaN` when the lognormal typical value is not positive — the
     /// caller treats a `NaN` mu as "this θ is not admissible".
     pub fn mu(&self, theta: &[f64], subject: &Subject) -> f64 {
-        let a = eval_typical_value(&self.spec.typical, theta, &subject.covariates);
-        self.link(a)
+        self.mu_at(theta, &self.covariate_slots(subject))
     }
 
-    /// [`Self::mu`] over a subject's covariates read once ([`Self::snapshots`]).
-    fn mu_snapshot(&self, theta: &[f64], snapshot: &CovariateSnapshot<'_>) -> f64 {
-        self.link(self.spec.typical.eval_snapshot(theta, snapshot))
+    fn new(eta_idx: usize, spec: &'m CovariateMuRef) -> Self {
+        let names = spec.typical().covariate_names();
+        let compiled = spec.typical().compile(&names);
+        GroupMember {
+            eta_idx,
+            transform: spec.transform,
+            spec,
+            names,
+            compiled,
+            slots_cache: std::sync::Mutex::new(None),
+            linear_cache: std::sync::Mutex::new(None),
+        }
     }
 
-    /// Each subject's covariates this member's typical value reads, looked up once for a solve
-    /// that evaluates [`Self::mu_snapshot`] at many θ. `names` is
-    /// `TypicalProgram::covariate_names`.
-    fn snapshots<'n>(
-        &self,
-        names: &'n [String],
-        population: &Population,
-    ) -> Vec<CovariateSnapshot<'n>> {
-        population
+    /// Whether this member's mu is affine in the mixed coordinates `z` over the free thetas
+    /// (see [`LinRole`]), and its constant design if so — decided once per population and
+    /// free set from the exact gradient at θ, at θ with each free θ moved alone, and at θ with
+    /// all of them moved by different factors: a column `∂μ/∂θ_j` that does not move is linear
+    /// in `θ_j`, one whose `θ_j·∂μ/∂θ_j` does not move is linear in `log θ_j`. The points are
+    /// evidence, not proof; the solve also checks every value it returns against the mu itself
+    /// ([`solve_linear`]).
+    fn linear_form(
+        &self, theta: &[f64], d: &DistinctSlots, free: &[usize],
+    ) -> Option<std::sync::Arc<LinearForm>> {
+        let key = (d as *const DistinctSlots as usize, d.uniq.len());
+        let mut cache = self.linear_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((a, n, f, lf)) = cache.as_ref() {
+            if (*a, *n) == key && f.as_slice() == free {
+                return lf.clone();
+            }
+        }
+        let lf = self.detect_linear_form(theta, d, free).map(std::sync::Arc::new);
+        *cache = Some((key.0, key.1, free.to_vec(), lf.clone()));
+        lf
+    }
+
+    fn detect_linear_form(
+        &self, theta: &[f64], d: &DistinctSlots, free: &[usize],
+    ) -> Option<LinearForm> {
+        let nf = free.len();
+        if nf == 0 || d.uniq.is_empty() {
+            return None;
+        }
+        // θ itself, each free θ moved alone, and all of them moved by different factors: a
+        // common factor would let a homogeneous mu (`log(TVCL + c·TH)` is invariant to scaling
+        // both) pass for log-affine.
+        let moved = |t: &mut [f64], j: usize, factor: f64| {
+            t[j] = if t[j] > 0.0 {
+                t[j] * factor
+            } else {
+                t[j] + (factor - 1.0) * t[j].abs().max(1.0)
+            };
+        };
+        let mut points = vec![theta.to_vec()];
+        for &j in free {
+            let mut t = theta.to_vec();
+            moved(&mut t, j, 1.37);
+            points.push(t);
+        }
+        let mut all = theta.to_vec();
+        for (k, &j) in free.iter().enumerate() {
+            moved(&mut all, j, 0.71 + 0.13 * k as f64);
+        }
+        points.push(all);
+        let grads: Vec<Vec<Vec<f64>>> = points
+            .iter()
+            .map(|t| d.uniq.iter().map(|c| self.mu_grad(t, c, free)).collect::<Option<Vec<_>>>())
+            .collect::<Option<_>>()?;
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1e-12);
+        let mut roles = Vec::with_capacity(nf);
+        for (j, &t) in free.iter().enumerate() {
+            let np = points.len();
+            let lin =
+                (0..d.uniq.len()).all(|u| (1..np).all(|k| close(grads[0][u][j], grads[k][u][j])));
+            let log = points.iter().all(|p| p[t] > 0.0)
+                && (0..d.uniq.len()).all(|u| {
+                    let s = |k: usize| points[k][t] * grads[k][u][j];
+                    (1..np).all(|k| close(s(0), s(k)))
+                });
+            roles.push(if lin {
+                LinRole::Lin
+            } else if log {
+                LinRole::Log
+            } else {
+                return None;
+            });
+        }
+        let mut x = DMatrix::<f64>::zeros(d.uniq.len(), nf);
+        for u in 0..d.uniq.len() {
+            for (j, &t) in free.iter().enumerate() {
+                x[(u, j)] = match roles[j] {
+                    LinRole::Lin => grads[0][u][j],
+                    LinRole::Log => theta[t] * grads[0][u][j],
+                };
+            }
+        }
+        Some(LinearForm { roles, x })
+    }
+
+    /// The covariates this member's typical value reads, from one subject, in slot order
+    /// (absent reads `0.0`).
+    fn covariate_slots(&self, subject: &Subject) -> Vec<f64> {
+        self.names.iter().map(|n| subject.covariates.get(n).copied().unwrap_or(0.0)).collect()
+    }
+
+    /// The distinct [`Self::covariate_slots`] of the population, and each subject's index
+    /// into them, read once for a solve that evaluates [`Self::mu_at`] at many θ. A typical
+    /// value depends on θ and these slots alone, so a solve evaluates it once per distinct
+    /// vector: SAEM's chain copies share their subject's covariates (#2986), and a covariate
+    /// with few levels collapses further. Bit for bit the per-subject values.
+    fn distinct_slots(&self, population: &Population) -> std::sync::Arc<DistinctSlots> {
+        let key = (population as *const Population as usize, population.subjects.len());
+        let mut cache = self.slots_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((a, n, d)) = cache.as_ref() {
+            if (*a, *n) == key {
+                return d.clone();
+            }
+        }
+        let d = std::sync::Arc::new(self.build_distinct_slots(population));
+        *cache = Some((key.0, key.1, d.clone()));
+        d
+    }
+
+    fn build_distinct_slots(&self, population: &Population) -> DistinctSlots {
+        let mut index: std::collections::HashMap<Vec<u64>, usize> =
+            std::collections::HashMap::new();
+        let mut uniq: Vec<Vec<f64>> = Vec::new();
+        let of = population
             .subjects
             .iter()
-            .map(|s| CovariateSnapshot::new(names, &s.covariates))
-            .collect()
+            .map(|s| {
+                let slots = self.covariate_slots(s);
+                let key: Vec<u64> = slots.iter().map(|v| v.to_bits()).collect();
+                *index.entry(key).or_insert_with(|| {
+                    uniq.push(slots);
+                    uniq.len() - 1
+                })
+            })
+            .collect();
+        DistinctSlots { uniq, of }
+    }
+
+    /// [`Self::mu_at`] at every distinct slot vector, or `None` at the first non-finite one —
+    /// the same verdict as a walk over the subjects, which reach exactly these vectors.
+    fn mus_distinct(&self, theta: &[f64], d: &DistinctSlots) -> Option<Vec<f64>> {
+        d.uniq.iter().map(|c| Some(self.mu_at(theta, c)).filter(|m| m.is_finite())).collect()
+    }
+
+    /// [`Self::mu`] at one subject's [`Self::covariate_slots`].
+    fn mu_at(&self, theta: &[f64], covariates: &[f64]) -> f64 {
+        self.link(self.compiled.eval(theta, covariates))
+    }
+
+    /// `∂μ/∂θ` over the thetas `free`, exactly: one pass of the typical value's VM on a forward
+    /// dual seeded on them (`sens::jet::DualT`, the type FOCEI/Laplace differentiate their
+    /// parameter programs with), then the link's derivative. `None` when the mu is not
+    /// admissible there, a derivative is not finite, or `free` is wider than the dispatch
+    /// below; the caller then takes finite differences.
+    fn mu_grad(&self, theta: &[f64], covariates: &[f64], free: &[usize]) -> Option<Vec<f64>> {
+        fn at<const N: usize>(
+            c: &CompiledTypical, theta: &[f64], covariates: &[f64], free: &[usize],
+        ) -> (f64, Vec<f64>) {
+            use crate::sens::jet::DualT;
+            use crate::sens::num::PkNum;
+            let seeded: Vec<DualT<N, f64>> = theta
+                .iter()
+                .enumerate()
+                .map(|(t, &v)| match free.iter().position(|&f| f == t) {
+                    Some(j) => <DualT<N, f64> as PkNum>::var(v, j),
+                    None => DualT::constant(v),
+                })
+                .collect();
+            let a = c.eval_g(&seeded, covariates);
+            (a.v, a.g.to_vec())
+        }
+        let c = &self.compiled;
+        let (a, da) = match free.len() {
+            1 => at::<1>(c, theta, covariates, free),
+            2 => at::<2>(c, theta, covariates, free),
+            3 => at::<3>(c, theta, covariates, free),
+            4 => at::<4>(c, theta, covariates, free),
+            5 => at::<5>(c, theta, covariates, free),
+            6 => at::<6>(c, theta, covariates, free),
+            7 => at::<7>(c, theta, covariates, free),
+            8 => at::<8>(c, theta, covariates, free),
+            _ => return None,
+        };
+        let g: Vec<f64> = match self.transform {
+            MuTransform::Log => {
+                if !(a.is_finite() && a > 0.0) {
+                    return None;
+                }
+                da.iter().map(|d| d / a).collect()
+            }
+            MuTransform::Logit | MuTransform::Identity | MuTransform::LogitProbability => da,
+        };
+        g.iter().all(|v| v.is_finite()).then_some(g)
     }
 
     fn link(&self, a: f64) -> f64 {
@@ -148,7 +359,7 @@ impl GroupMember<'_> {
 
     /// The eta-free typical value `A(θ, covariates)`, locals resolved.
     pub(crate) fn typical(&self) -> &crate::parser::model_parser::TypicalProgram {
-        &self.spec.typical
+        self.spec.typical()
     }
 
     /// The thetas this member's typical value reads, by name.
@@ -156,14 +367,19 @@ impl GroupMember<'_> {
         &self.spec.theta_names
     }
 
-    /// [`Self::mu`] over the population.
+    /// [`Self::mu`] over the population, evaluated once per distinct covariate vector.
     pub fn mus(&self, theta: &[f64], population: &Population) -> Vec<f64> {
-        population
-            .subjects
-            .iter()
-            .map(|s| self.mu(theta, s))
-            .collect()
+        let d = self.distinct_slots(population);
+        let mu: Vec<f64> = d.uniq.iter().map(|c| self.mu_at(theta, c)).collect();
+        d.of.iter().map(|&u| mu[u]).collect()
     }
+}
+
+/// A member's distinct covariate vectors over a population and each subject's index into
+/// them ([`GroupMember::distinct_slots`]).
+struct DistinctSlots {
+    uniq: Vec<Vec<f64>>,
+    of: Vec<usize>,
 }
 
 /// The covariate mu-references one M-step moves together, resolved against the
@@ -262,11 +478,8 @@ struct Admitted<'m> {
 /// `A{t1}`, `B{t2}`, `C{t1, t2}` — become one group (#1620). A shared `FIX`ed
 /// theta links nothing: no step moves it, so it cannot drift.
 pub(crate) fn resolve_covariate_mu_groups<'m>(
-    model: &'m CompiledModel,
-    population: &Population,
-    plain_pairs: &[(usize, usize)],
-    theta_fixed: &[bool],
-    omega: &DMatrix<f64>,
+    model: &'m CompiledModel, population: &Population, plain_pairs: &[(usize, usize)],
+    theta_fixed: &[bool], omega: &DMatrix<f64>,
 ) -> (Vec<CovariateMuGroup<'m>>, Vec<String>) {
     let is_free = |t: usize| !theta_fixed.get(t).copied().unwrap_or(false);
     let theta_name = |t: usize| model.theta_names.get(t).map(String::as_str).unwrap_or("?");
@@ -279,7 +492,7 @@ pub(crate) fn resolve_covariate_mu_groups<'m>(
     // anchor's eta must clear the IIV floor a group's own eta must clear.
     let anchor_of =
         |spec: &'m CovariateMuRef, t: usize, e: usize| -> Result<&'m CovariateMuRef, String> {
-            let found = spec.colliding_anchors.iter().find(|a| {
+            let found = spec.colliding_anchors().iter().find(|a| {
                 a.eta_name == eta_name(e)
                     && a.theta_names.len() == 1
                     && a.theta_names[0] == theta_name(t)
@@ -327,12 +540,7 @@ pub(crate) fn resolve_covariate_mu_groups<'m>(
             ));
             continue;
         }
-        candidates.push(Admitted {
-            eta_idx,
-            theta_idx,
-            spec,
-            absorbed_anchor: false,
-        });
+        candidates.push(Admitted { eta_idx, theta_idx, spec, absorbed_anchor: false });
     }
 
     // 2. Collisions with a single-anchor pair on another eta (#1630). Only a
@@ -458,10 +666,8 @@ pub(crate) fn resolve_covariate_mu_groups<'m>(
     let mut groups: Vec<CovariateMuGroup<'m>> = Vec::with_capacity(components.len());
     for component in components {
         let members: Vec<&Admitted<'m>> = component.iter().map(|&a| &admitted[a]).collect();
-        let mut theta_idx: Vec<usize> = members
-            .iter()
-            .flat_map(|m| m.theta_idx.iter().copied())
-            .collect();
+        let mut theta_idx: Vec<usize> =
+            members.iter().flat_map(|m| m.theta_idx.iter().copied()).collect();
         theta_idx.sort_unstable();
         theta_idx.dedup();
         let free: Vec<usize> = theta_idx.iter().copied().filter(|&t| is_free(t)).collect();
@@ -469,11 +675,7 @@ pub(crate) fn resolve_covariate_mu_groups<'m>(
         let eta_list = join_names(members.iter().map(|m| m.spec.eta_name.as_str()));
         // An absorbed anchor is not a covariate mu-reference (#1630).
         let anchors: Vec<&&Admitted<'m>> = members.iter().filter(|m| m.absorbed_anchor).collect();
-        let kind = if anchors.is_empty() {
-            "covariate mu-references"
-        } else {
-            "mu-references"
-        };
+        let kind = if anchors.is_empty() { "covariate mu-references" } else { "mu-references" };
         // How a note names the group: one member keeps the historical wording.
         let (subject, keeps, its) = if joint {
             (format!("{kind} on {eta_list}"), "keep", "their joint")
@@ -497,27 +699,15 @@ pub(crate) fn resolve_covariate_mu_groups<'m>(
                 .map(theta_name)
                 .collect();
             let described = join_names(members.iter().map(|m| {
-                let reads = if m.absorbed_anchor {
-                    "anchored on"
-                } else {
-                    "reads"
-                };
-                format!(
-                    "{} ({reads} {})",
-                    m.spec.eta_name,
-                    m.spec.theta_names.join(", ")
-                )
+                let reads = if m.absorbed_anchor { "anchored on" } else { "reads" };
+                format!("{} ({reads} {})", m.spec.eta_name, m.spec.theta_names.join(", "))
             }));
             let all = if members.len() == 2 {
                 "both".to_string()
             } else {
                 format!("all {} of them", members.len())
             };
-            let issue = if anchors.is_empty() {
-                "#1620"
-            } else {
-                "#1620, #1630"
-            };
+            let issue = if anchors.is_empty() { "#1620" } else { "#1620, #1630" };
             notes.push(format!(
                 "{kind} on {described} share {} and take one joint M-step that re-centres {all} \
                  ({issue}).",
@@ -526,12 +716,10 @@ pub(crate) fn resolve_covariate_mu_groups<'m>(
         }
 
         let time_varying = members.iter().any(|m| {
-            m.spec.covariate_names.iter().any(|c| {
-                population
-                    .subjects
-                    .iter()
-                    .any(|s| covariate_varies_within(s, c))
-            })
+            m.spec
+                .covariate_names
+                .iter()
+                .any(|c| population.subjects.iter().any(|s| covariate_varies_within(s, c)))
         });
         // A free theta that reaches the data by a route no member's `φ_i`
         // pins keeps the data term live even with every covariate
@@ -547,7 +735,7 @@ pub(crate) fn resolve_covariate_mu_groups<'m>(
         // its one theta, so stopping at it hides no other theta's route.
         let unabsorbed_anchor_thetas: Vec<&str> = members
             .iter()
-            .flat_map(|m| m.spec.colliding_anchors.iter())
+            .flat_map(|m| m.spec.colliding_anchors().iter())
             .filter(|a| !members.iter().any(|m| m.spec.eta_name == a.eta_name))
             .map(|a| a.theta_names[0].as_str())
             .collect();
@@ -557,12 +745,9 @@ pub(crate) fn resolve_covariate_mu_groups<'m>(
             .map(theta_name)
             .filter(|n| {
                 unabsorbed_anchor_thetas.contains(n)
-                    || members.iter().any(|m| {
-                        m.spec
-                            .read_outside_groups_and_anchors
-                            .iter()
-                            .any(|r| r == n)
-                    })
+                    || members
+                        .iter()
+                        .any(|m| m.spec.read_outside_groups_and_anchors().iter().any(|r| r == n))
             })
             .collect();
         if !outside.is_empty() {
@@ -613,7 +798,7 @@ pub(crate) fn resolve_covariate_mu_groups<'m>(
         // `η_ik`, so a second typical value reading that eta has its
         // prediction moved while `φ_i` stays put, and the data term is live in
         // the group's thetas after all (#918 review).
-        for m in members.iter().filter(|m| m.spec.eta_shared) {
+        for m in members.iter().filter(|m| m.spec.eta_shared()) {
             let (what, reads) = if m.absorbed_anchor {
                 ("mu-reference", "anchored on")
             } else {
@@ -628,16 +813,9 @@ pub(crate) fn resolve_covariate_mu_groups<'m>(
                 m.spec.eta_name
             ));
         }
-        let eta_shared = members.iter().any(|m| m.spec.eta_shared);
+        let eta_shared = members.iter().any(|m| m.spec.eta_shared());
         groups.push(CovariateMuGroup {
-            members: members
-                .iter()
-                .map(|m| GroupMember {
-                    eta_idx: m.eta_idx,
-                    transform: m.spec.transform,
-                    spec: m.spec,
-                })
-                .collect(),
+            members: members.iter().map(|m| GroupMember::new(m.eta_idx, m.spec)).collect(),
             theta_idx,
             needs_data_term: time_varying || !outside.is_empty() || dropped_reader || eta_shared,
         });
@@ -706,11 +884,7 @@ fn cross_weights(k: usize, omega: &DMatrix<f64>) -> Option<Vec<f64>> {
     if !(wkk.is_finite() && wkk > 0.0) {
         return None;
     }
-    Some(
-        (0..n)
-            .map(|l| if l == k { 0.0 } else { w[(k, l)] / wkk })
-            .collect(),
-    )
+    Some((0..n).map(|l| if l == k { 0.0 } else { w[(k, l)] / wkk }).collect())
 }
 
 /// `Ω⁻¹`, or its diagonal approximation when Ω is singular — the weight the
@@ -728,19 +902,17 @@ fn prior_weight(omega: &DMatrix<f64>) -> DMatrix<f64> {
 /// Gauss–Newton with Levenberg–Marquardt damping on `residuals` over the free
 /// thetas, started at `input.theta` and kept inside the bounds. `residuals`
 /// returns the residual vector and its sum of squares, or `None` at an
-/// inadmissible θ. Returns the full natural theta vector, or `None` when the
-/// starting point itself is inadmissible.
+/// inadmissible θ. `jacobian` is the residual's exact Jacobian over the free thetas
+/// (#2986), or `None` where it cannot be had; that iteration then takes central
+/// differences of `residuals`. Returns the full natural theta vector, or `None`
+/// when the starting point itself is inadmissible.
 fn levenberg_marquardt(
-    input: &GroupStepInput<'_>,
-    free: &[usize],
+    input: &GroupStepInput<'_>, free: &[usize],
     residuals: impl Fn(&[f64]) -> Option<(Vec<f64>, f64)>,
+    jacobian: impl Fn(&[f64]) -> Option<DMatrix<f64>>,
 ) -> Option<Vec<f64>> {
     let clamp = |t: usize, v: f64| -> f64 {
-        let lo = input
-            .theta_lower
-            .get(t)
-            .copied()
-            .unwrap_or(f64::NEG_INFINITY);
+        let lo = input.theta_lower.get(t).copied().unwrap_or(f64::NEG_INFINITY);
         let hi = input.theta_upper.get(t).copied().unwrap_or(f64::INFINITY);
         v.clamp(lo, hi)
     };
@@ -751,21 +923,28 @@ fn levenberg_marquardt(
     let d = free.len();
     let mut lambda = 1e-3;
     for _ in 0..EXACT_MAX_ITER {
-        // Jacobian of the residual, central differences per free theta.
-        let mut jac = DMatrix::<f64>::zeros(n, d);
-        for (j, &t) in free.iter().enumerate() {
-            let h = 1e-6 * theta[t].abs().max(1.0);
-            let mut up = theta.clone();
-            up[t] += h;
-            let mut dn = theta.clone();
-            dn[t] -= h;
-            let (Some((ru, _)), Some((rd, _))) = (residuals(&up), residuals(&dn)) else {
-                return Some(theta);
-            };
-            for i in 0..n {
-                jac[(i, j)] = (ru[i] - rd[i]) / (2.0 * h);
+        // The exact Jacobian; central differences per free theta only where it is
+        // unavailable.
+        let jac = match jacobian(&theta).filter(|j| j.nrows() == n && j.ncols() == d) {
+            Some(j) => j,
+            None => {
+                let mut jac = DMatrix::<f64>::zeros(n, d);
+                for (j, &t) in free.iter().enumerate() {
+                    let h = 1e-6 * theta[t].abs().max(1.0);
+                    let mut up = theta.clone();
+                    up[t] += h;
+                    let mut dn = theta.clone();
+                    dn[t] -= h;
+                    let (Some((ru, _)), Some((rd, _))) = (residuals(&up), residuals(&dn)) else {
+                        return Some(theta);
+                    };
+                    for i in 0..n {
+                        jac[(i, j)] = (ru[i] - rd[i]) / (2.0 * h);
+                    }
+                }
+                jac
             }
-        }
+        };
         let rv = DVector::from_vec(r.clone());
         let jtj = jac.transpose() * &jac;
         let g = jac.transpose() * &rv;
@@ -835,16 +1014,10 @@ impl CovariateMuGroup<'_> {
     /// "its typical value was")` for one member, the plural for a joint group.
     pub fn skipped_step_phrases(&self) -> (String, &'static str) {
         if self.members.len() == 1 {
-            (
-                format!("covariate mu-reference on {}", self.eta_names()),
-                "its typical value was",
-            )
+            (format!("covariate mu-reference on {}", self.eta_names()), "its typical value was")
         } else {
             (
-                format!(
-                    "covariate mu-references on {} (one joint group)",
-                    self.eta_names()
-                ),
+                format!("covariate mu-references on {} (one joint group)", self.eta_names()),
                 "one of their typical values was",
             )
         }
@@ -852,10 +1025,7 @@ impl CovariateMuGroup<'_> {
 
     /// [`GroupMember::mus`] for every member: `mus[m][i]`.
     pub fn mus(&self, theta: &[f64], population: &Population) -> Vec<Vec<f64>> {
-        self.members
-            .iter()
-            .map(|m| m.mus(theta, population))
-            .collect()
+        self.members.iter().map(|m| m.mus(theta, population)).collect()
     }
 
     /// Whether a group step started from `theta` can do anything at all — the
@@ -872,10 +1042,7 @@ impl CovariateMuGroup<'_> {
     /// fit (#918 review).
     pub fn can_step(&self, theta: &[f64], population: &Population, theta_fixed: &[bool]) -> bool {
         !self.free_thetas(theta_fixed).is_empty()
-            && self
-                .members
-                .iter()
-                .all(|m| m.mus(theta, population).iter().all(|v| v.is_finite()))
+            && self.members.iter().all(|m| m.mus(theta, population).iter().all(|v| v.is_finite()))
     }
 
     /// Add `shifts[m][i]` to member `m`'s coordinate of `eta`, one of subject
@@ -898,10 +1065,7 @@ impl CovariateMuGroup<'_> {
     /// eta `members[m].eta_idx`. A non-finite entry means "leave this subject
     /// alone".
     pub fn recentre_deltas(
-        &self,
-        theta_old: &[f64],
-        theta_new: &[f64],
-        population: &Population,
+        &self, theta_old: &[f64], theta_new: &[f64], population: &Population,
     ) -> Vec<Vec<f64>> {
         self.members
             .iter()
@@ -948,9 +1112,7 @@ impl CovariateMuGroup<'_> {
     /// the residual is `Lᵀ η'_i` with `Ω⁻¹ = L Lᵀ`, which carries the cross
     /// terms between members and to the non-member etas alike.
     pub fn solve_exact(
-        &self,
-        population: &Population,
-        input: &GroupStepInput<'_>,
+        &self, population: &Population, input: &GroupStepInput<'_>,
     ) -> Option<Vec<f64>> {
         let free = self.free_thetas(input.theta_fixed);
         if free.is_empty() {
@@ -963,10 +1125,7 @@ impl CovariateMuGroup<'_> {
     }
 
     fn solve_exact_joint(
-        &self,
-        population: &Population,
-        input: &GroupStepInput<'_>,
-        free: &[usize],
+        &self, population: &Population, input: &GroupStepInput<'_>, free: &[usize],
     ) -> Option<Vec<f64>> {
         let mu_old = self.mus(input.theta, population);
         if mu_old.iter().flatten().any(|m| !m.is_finite()) {
@@ -978,18 +1137,15 @@ impl CovariateMuGroup<'_> {
             Some(c) => c.l().transpose(),
             None => DMatrix::from_diagonal(&w.diagonal().map(|v| v.max(0.0).sqrt())),
         };
-        let names: Vec<Vec<String>> = self
-            .members
-            .iter()
-            .map(|m| m.spec.typical.covariate_names())
-            .collect();
-        let snaps: Vec<Vec<CovariateSnapshot<'_>>> = self
-            .members
-            .iter()
-            .zip(&names)
-            .map(|(m, n)| m.snapshots(n, population))
-            .collect();
+        let slots: Vec<std::sync::Arc<DistinctSlots>> =
+            self.members.iter().map(|m| m.distinct_slots(population)).collect();
         let residuals = |theta: &[f64]| -> Option<(Vec<f64>, f64)> {
+            let mu_new: Vec<Vec<f64>> = self
+                .members
+                .iter()
+                .zip(&slots)
+                .map(|(m, d)| m.mus_distinct(theta, d))
+                .collect::<Option<_>>()?;
             let mut r = Vec::with_capacity(population.subjects.len() * q);
             let mut ss = 0.0;
             for i in 0..population.subjects.len() {
@@ -998,10 +1154,7 @@ impl CovariateMuGroup<'_> {
                     e[l] = *v;
                 }
                 for (m, member) in self.members.iter().enumerate() {
-                    let mu = member.mu_snapshot(theta, &snaps[m][i]);
-                    if !mu.is_finite() {
-                        return None;
-                    }
+                    let mu = mu_new[m][slots[m].of[i]];
                     if member.eta_idx < q {
                         e[member.eta_idx] += mu_old[m][i] - mu;
                     }
@@ -1013,7 +1166,35 @@ impl CovariateMuGroup<'_> {
             }
             Some((r, ss))
         };
-        levenberg_marquardt(input, free, residuals)
+        // `∂r_i/∂θ_j = Lᵀ d_ij`, `d_ij` zero but `−∂μ_m/∂θ_j` at each member's eta.
+        let jacobian = |theta: &[f64]| -> Option<DMatrix<f64>> {
+            let d = free.len();
+            // `∂μ/∂θ` once per member and distinct covariate vector.
+            let grads: Vec<Vec<Vec<f64>>> = self
+                .members
+                .iter()
+                .zip(&slots)
+                .map(|(m, ds)| {
+                    ds.uniq.iter().map(|c| m.mu_grad(theta, c, free)).collect::<Option<Vec<_>>>()
+                })
+                .collect::<Option<_>>()?;
+            let mut jac = DMatrix::<f64>::zeros(population.subjects.len() * q, d);
+            for i in 0..population.subjects.len() {
+                let mut di = DMatrix::<f64>::zeros(q, d);
+                for (m, member) in self.members.iter().enumerate() {
+                    if member.eta_idx >= q {
+                        continue;
+                    }
+                    let g = &grads[m][slots[m].of[i]];
+                    for j in 0..d {
+                        di[(member.eta_idx, j)] -= g[j];
+                    }
+                }
+                jac.rows_mut(i * q, q).copy_from(&(&lt * di));
+            }
+            Some(jac)
+        };
+        levenberg_marquardt(input, free, residuals, jacobian)
     }
 
     /// Numerical M-step: minimise the prior quadratic form plus the data term
@@ -1026,10 +1207,7 @@ impl CovariateMuGroup<'_> {
     /// that member's individual parameter moving with the shared theta. Returns
     /// the full natural theta vector, or `None` when nothing can move.
     pub fn solve_numerical(
-        &self,
-        population: &Population,
-        input: &GroupStepInput<'_>,
-        maxiter: u32,
+        &self, population: &Population, input: &GroupStepInput<'_>, maxiter: u32,
         data_nll: &dyn Fn(&[f64], &[Vec<f64>]) -> f64,
     ) -> Option<Vec<f64>> {
         let free = self.free_thetas(input.theta_fixed);
@@ -1127,13 +1305,8 @@ impl CovariateMuGroup<'_> {
         };
         let mut x = start.clone();
         {
-            let mut opt = nlopt::Nlopt::new(
-                nlopt::Algorithm::Bobyqa,
-                d,
-                obj,
-                nlopt::Target::Minimize,
-                (),
-            );
+            let mut opt =
+                nlopt::Nlopt::new(nlopt::Algorithm::Bobyqa, d, obj, nlopt::Target::Minimize, ());
             opt.set_lower_bounds(&lower).ok()?;
             opt.set_upper_bounds(&upper).ok()?;
             opt.set_maxeval(maxiter.max(1) * (d as u32 + 2)).ok()?;
@@ -1152,10 +1325,7 @@ impl CovariateMuGroup<'_> {
 /// [`CovariateMuGroup::solve_exact`] for one member: `Σ_i (t_i − g(A_i(θ)))²`
 /// with the block-Ω cross terms folded into the constant target `t_i`.
 fn solve_exact_single(
-    member: &GroupMember<'_>,
-    population: &Population,
-    input: &GroupStepInput<'_>,
-    free: &[usize],
+    member: &GroupMember<'_>, population: &Population, input: &GroupStepInput<'_>, free: &[usize],
 ) -> Option<Vec<f64>> {
     let n = population.subjects.len();
     let mu_old = member.mus(input.theta, population);
@@ -1177,23 +1347,94 @@ fn solve_exact_single(
             t
         })
         .collect();
-    let names = member.spec.typical.covariate_names();
-    let snaps = member.snapshots(&names, population);
+    let slots = member.distinct_slots(population);
+    // An affine mu in the mixed coordinates: one least-squares solve (#2986).
+    if let Some(lf) = member.linear_form(input.theta, &slots, free) {
+        if let Some(t) = solve_linear(member, input, free, &lf, &slots, &target) {
+            return Some(t);
+        }
+    }
     let residuals = |theta: &[f64]| -> Option<(Vec<f64>, f64)> {
+        let mu = member.mus_distinct(theta, &slots)?;
         let mut r = Vec::with_capacity(n);
         let mut ss = 0.0;
         for i in 0..n {
-            let m = member.mu_snapshot(theta, &snaps[i]);
-            if !m.is_finite() {
-                return None;
-            }
-            let ri = target[i] - m;
+            let ri = target[i] - mu[slots.of[i]];
             ss += ri * ri;
             r.push(ri);
         }
         Some((r, ss))
     };
-    levenberg_marquardt(input, free, residuals)
+    // `∂r_i/∂θ_j = −∂μ_i/∂θ_j`: the target is constant.
+    let jacobian = |theta: &[f64]| -> Option<DMatrix<f64>> {
+        let grads: Vec<Vec<f64>> =
+            slots.uniq.iter().map(|c| member.mu_grad(theta, c, free)).collect::<Option<_>>()?;
+        let mut jac = DMatrix::<f64>::zeros(n, free.len());
+        for i in 0..n {
+            for (j, g) in grads[slots.of[i]].iter().enumerate() {
+                jac[(i, j)] = -g;
+            }
+        }
+        Some(jac)
+    };
+    levenberg_marquardt(input, free, residuals, jacobian)
+}
+
+/// The closed-form step of an affine mu (#2986): `z* = argmin Σ_i (t_i − c_u(i) − X_u(i)·z)²`
+/// with `c_u = μ_u(θ) − X_u·z(θ)`, the normal equations over the distinct covariate vectors
+/// weighted by their subject counts. `None` — the caller then iterates — when the system is
+/// singular, a log-coordinate θ is not positive, the solution leaves a bound, or the mu at
+/// the solution is not the affine prediction to 1e-9 (the design was not affine after all).
+fn solve_linear(
+    member: &GroupMember<'_>, input: &GroupStepInput<'_>, free: &[usize], lf: &LinearForm,
+    slots: &DistinctSlots, target: &[f64],
+) -> Option<Vec<f64>> {
+    let nf = free.len();
+    let nu = slots.uniq.len();
+    let z0: Vec<f64> = free
+        .iter()
+        .zip(&lf.roles)
+        .map(|(&t, r)| match r {
+            LinRole::Lin => Some(input.theta[t]),
+            LinRole::Log => (input.theta[t] > 0.0).then(|| input.theta[t].ln()),
+        })
+        .collect::<Option<_>>()?;
+    let mu0 = member.mus_distinct(input.theta, slots)?;
+    let c: Vec<f64> =
+        (0..nu).map(|u| mu0[u] - (0..nf).map(|j| lf.x[(u, j)] * z0[j]).sum::<f64>()).collect();
+    let mut a = DMatrix::<f64>::zeros(nf, nf);
+    let mut b = DVector::<f64>::zeros(nf);
+    for (i, &u) in slots.of.iter().enumerate() {
+        let r = target[i] - c[u];
+        for j in 0..nf {
+            b[j] += lf.x[(u, j)] * r;
+            for k in 0..nf {
+                a[(j, k)] += lf.x[(u, j)] * lf.x[(u, k)];
+            }
+        }
+    }
+    let z = a.cholesky()?.solve(&b);
+    let mut theta = input.theta.to_vec();
+    for (j, &t) in free.iter().enumerate() {
+        let v = match lf.roles[j] {
+            LinRole::Lin => z[j],
+            LinRole::Log => z[j].exp(),
+        };
+        let lo = input.theta_lower.get(t).copied().unwrap_or(f64::NEG_INFINITY);
+        let hi = input.theta_upper.get(t).copied().unwrap_or(f64::INFINITY);
+        if !(v.is_finite() && v >= lo && v <= hi) {
+            return None;
+        }
+        theta[t] = v;
+    }
+    let mu1 = member.mus_distinct(&theta, slots)?;
+    for u in 0..nu {
+        let pred = c[u] + (0..nf).map(|j| lf.x[(u, j)] * z[j]).sum::<f64>();
+        if (mu1[u] - pred).abs() > 1e-9 * pred.abs().max(1.0) {
+            return None;
+        }
+    }
+    Some(theta)
 }
 
 #[cfg(test)]

@@ -103,9 +103,18 @@ of the CSV).  An entirely excluded subject does not appear in any output.
 | `CENS` | numeric | |
 | `II`   | numeric | |
 | `SS`   | numeric | |
-| any covariate column | numeric, or string via `==`/`!=` | case-insensitive (`BW`, `bw`, `Bw` all match); a non-numeric label column (e.g. NONMEM's comment flag `C`) is compared as a raw string — see [Comment-flag column](#comment-flag-column-ignorec) |
+| any covariate column | numeric, or string via `==`/`!=` | the header spelt as written, else its all-upper- or all-lower-case spelling — see below; a non-numeric label column (e.g. NONMEM's comment flag `C`) is compared as a raw string — see [Comment-flag column](#comment-flag-column-ignorec) |
 
-Column names in expressions are case-insensitive.
+The standard column names above are case-insensitive (`Time`, `time`, `TIME`).
+A covariate column name reads the header spelt exactly as written; otherwise
+the single header it is the all-upper- or all-lower-case spelling of, the same
+rule as `[derived]`. So `BW >= 30` reads a `BW` column, or a `bw` column when
+there is no `BW`, but `Bw >= 30` reads neither (a `W_FILTER_COLUMN_ABSENT`
+warning names it). When the dataset has both `BW` and `bw`, `BW` reads `BW` and
+`bw` reads `bw`. When two headers match a name only by case and neither is spelt
+as written (`Bw` and `bW` for `BW`), the read is refused before any row is read
+with `E_FILTER_AMBIGUOUS_COLUMN`: write one of them as it is spelt. The
+`[covariates]` block does not change which header a condition reads ([#3493](https://github.com/FeRx-NLME/ferx-core/issues/3493)).
 
 ### Missing and unreadable cells
 
@@ -264,11 +273,21 @@ uncovered compartment that a clause deletes, with a non-zero exit code.
   which records the filter removes. This matters only when filtering on a
   time-varying covariate whose value differs on the rows being excluded.
 - A column name that is not present in the dataset always evaluates to false
-  (never fires). This is surfaced as a `W_FILTER_COLUMN_ABSENT` warning naming
-  the missing column(s), so a typo (e.g. `ignore = Coment`) no longer silently
-  has no effect. (Covariate columns referenced by a condition are read even when
-  a `[covariates]` block does not declare them, so filtering on an undeclared
-  covariate works as expected.)
+  (never fires): an `ignore` condition on it excludes nothing, and an `accept`
+  condition on it excludes **every** record. This is surfaced as a
+  `W_FILTER_COLUMN_ABSENT` warning naming the missing column(s) per key, so a
+  typo (e.g. `ignore = Coment`) no longer silently has no effect. When an
+  `accept` condition empties the data this way, the fit is refused with
+  `E_NO_SCORED_OBSERVATIONS`; the refusal lists the reader's warnings after it
+  (`Warning: W_FILTER_COLUMN_ABSENT: …`), so the error names the column too
+  ([#3209](https://github.com/FeRx-NLME/ferx-core/issues/3209)). (Covariate
+  columns referenced by a condition are read even when a `[covariates]` block
+  does not declare them, so filtering on an undeclared covariate works as
+  expected.)
+- A filter that removes every subject (e.g. `ignore = TIME >= 0`) is refused
+  with `E_NO_SCORED_OBSERVATIONS` alone, naming `[data_selection]`, before any
+  other data check: a covariate no subject is left to carry is a symptom, not a
+  second error ([#3190](https://github.com/FeRx-NLME/ferx-core/issues/3190)).
 - A non-numeric value against a **standard** numeric column (the columns in the
   table above, e.g. `DV == 0.O01` with a letter O, or `EVID == abc`) is rejected
   at parse time. Such a comparison could never match, so it is treated as a typo
@@ -276,7 +295,10 @@ uncovered compartment that a clause deletes, with a non-zero exit code.
   a covariate/label column (the `IGNORE(C.EQ.C)` case).
 - The covariate table echo (`*-covtab.csv`, written only when a `[covariates]`
   block is declared) is a faithful echo of the **raw input file** and therefore
-  still lists records that `[data_selection]` excluded from the fit. The fit
+  still lists records that `[data_selection]` excluded from the fit. Its `USED`
+  column says which: `1` for a record the fit used, `0` for one an `ignore`,
+  `accept` or `ignore_subjects` rule removed, and for every record of a subject
+  the filter left with no doses or observations (that subject is dropped). The fit
   itself, the residual table (`*-sdtab.csv`), and all `[output]` columns are
   computed from the filtered data, so they only contain retained records.
 

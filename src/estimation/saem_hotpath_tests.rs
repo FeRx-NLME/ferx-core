@@ -17,6 +17,8 @@
 //! prefix served for inputs it was not built at — and each one is mutation-
 //! tested against exactly that, by widening the soundness gate that currently
 //! keeps the unsound case out. The transcripts are in each test's doc comment.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use super::{cholesky_perturbation_into, mh_steps, run_saem, MhScratch, ScheduleCacheOff};
 use crate::estimation::inner_optimizer::build_schedule_cache;
@@ -108,11 +110,7 @@ fn lagtime_model() -> CompiledModel {
 }
 
 fn covmap(wt: f64, ht: f64, age: f64) -> HashMap<String, f64> {
-    HashMap::from([
-        ("WT".to_string(), wt),
-        ("HT".to_string(), ht),
-        ("AGE".to_string(), age),
-    ])
+    HashMap::from([("WT".to_string(), wt), ("HT".to_string(), ht), ("AGE".to_string(), age)])
 }
 
 /// Six subjects, all carrying **time-varying** covariates (that is what routes
@@ -130,11 +128,7 @@ fn tv_population(with_occasions: bool) -> Population {
                     DoseEvent::new(0.0, 100.0 + 10.0 * f, 1, 0.0, false, 0.0),
                     DoseEvent::new(24.0, 100.0 + 10.0 * f, 1, 0.0, false, 0.0),
                 ],
-                dose_occasions: if with_occasions {
-                    vec![1, 2]
-                } else {
-                    Vec::new()
-                },
+                dose_occasions: if with_occasions { vec![1, 2] } else { Vec::new() },
                 dose_covariates: vec![
                     covmap(wt0, 160.0 + f, 4.0 + f),
                     covmap(wt0 + 3.0, 160.0 + f, 4.0 + f),
@@ -142,11 +136,7 @@ fn tv_population(with_occasions: bool) -> Population {
                 obs_times: vec![1.0, 6.0, 25.0, 30.0],
                 observations: vec![9.0 + f, 6.0 + 0.5 * f, 11.0 + f, 7.5 + 0.5 * f],
                 obs_cmts: vec![1; 4],
-                occasions: if with_occasions {
-                    vec![1, 1, 2, 2]
-                } else {
-                    Vec::new()
-                },
+                occasions: if with_occasions { vec![1, 1, 2, 2] } else { Vec::new() },
                 obs_covariates: vec![
                     covmap(wt0, 160.0 + f, 4.0 + f),
                     covmap(wt0 + 1.0, 160.0 + f, 4.0 + f),
@@ -211,10 +201,7 @@ fn run_bits_with(model: &CompiledModel, pop: &Population, opts: &FitOptions) -> 
 /// this is zero cannot observe anything about the cache, which is the fast-path
 /// trap `AGENTS.md` names: the code short-circuits before the thing under test.
 fn n_cached(model: &CompiledModel, pop: &Population) -> usize {
-    build_schedule_cache(model, pop)
-        .iter()
-        .filter(|s| s.is_some())
-        .count()
+    build_schedule_cache(model, pop).iter().filter(|s| s.is_some()).count()
 }
 
 // ─── The `EventSchedule` cache ────────────────────────────────────────────
@@ -321,18 +308,8 @@ fn schedule_cache_declines_an_eta_dependent_lagtime() {
 #[test]
 fn saem_individual_parameter_hoist_is_bit_identical() {
     for (name, hoisted, unhoisted, pop) in [
-        (
-            "analytic",
-            analytic_model(),
-            analytic_model_unhoisted(),
-            tv_population(false),
-        ),
-        (
-            "iov",
-            iov_model(),
-            iov_model_unhoisted(),
-            tv_population(true),
-        ),
+        ("analytic", analytic_model(), analytic_model_unhoisted(), tv_population(false)),
+        ("iov", iov_model(), iov_model_unhoisted(), tv_population(true)),
     ] {
         assert!(
             closure_hoists(&hoisted),
@@ -469,15 +446,10 @@ fn mh_scratch_reuse_across_subjects_is_bit_identical() {
     );
 
     for (i, (a, b)) in reused.iter().zip(fresh_out.iter()).enumerate() {
-        assert_eq!(
-            a.2, b.2,
-            "subject {i}: reused-scratch NLL differs from the fresh-scratch one"
-        );
+        assert_eq!(a.2, b.2, "subject {i}: reused-scratch NLL differs from the fresh-scratch one");
         assert_eq!(a.1, b.1, "subject {i}: acceptance count differs");
-        let (ab, bb): (Vec<u64>, Vec<u64>) = (
-            a.0.iter().map(|v| v.to_bits()).collect(),
-            b.0.iter().map(|v| v.to_bits()).collect(),
-        );
+        let (ab, bb): (Vec<u64>, Vec<u64>) =
+            (a.0.iter().map(|v| v.to_bits()).collect(), b.0.iter().map(|v| v.to_bits()).collect());
         assert_eq!(ab, bb, "subject {i}: final η differs");
     }
 }
@@ -576,11 +548,7 @@ fn individual_nll_prepared_matches_the_wrapper_it_replaced() {
 
     let arms: Vec<(&str, CompiledModel, Population)> = vec![
         ("magnitude", analytic_model(), tv_population(false)),
-        (
-            "selected",
-            selected_error_model(),
-            tv_population_with_assay(),
-        ),
+        ("selected", selected_error_model(), tv_population_with_assay()),
     ];
 
     for (arm, model, pop) in arms {
@@ -784,10 +752,7 @@ fn mh_steps_consumes_the_cached_schedule_on_both_arms() {
         let n_eta = model.n_eta;
         let schedules = build_schedule_cache(&model, &pop);
         let subject = &pop.subjects[0];
-        assert!(
-            schedules[0].is_some(),
-            "{arm}: no schedule for the fixture subject"
-        );
+        assert!(schedules[0].is_some(), "{arm}: no schedule for the fixture subject");
         // IOV kernels need a κ per occasion group.
         let kappas: Vec<Vec<f64>> = if model.n_kappa > 0 {
             crate::stats::likelihood::iov_occasion_groups(subject)
@@ -798,10 +763,8 @@ fn mh_steps_consumes_the_cached_schedule_on_both_arms() {
             Vec::new()
         };
         let omega_iov = params.omega_iov.clone();
-        let kappas_opt = omega_iov
-            .as_ref()
-            .filter(|_| model.n_kappa > 0)
-            .map(|oi| (kappas.as_slice(), oi));
+        let kappas_opt =
+            omega_iov.as_ref().filter(|_| model.n_kappa > 0).map(|oi| (kappas.as_slice(), oi));
 
         const N_STEPS: usize = 20;
         // Computed outside the counted region: it is the same call on both arms
@@ -830,11 +793,7 @@ fn mh_steps_consumes_the_cached_schedule_on_both_arms() {
                 sched,
                 kappas_opt,
             );
-            (
-                eta.iter().map(|v| v.to_bits()).collect::<Vec<u64>>(),
-                acc,
-                nll.to_bits(),
-            )
+            (eta.iter().map(|v| v.to_bits()).collect::<Vec<u64>>(), acc, nll.to_bits())
         };
 
         let (cached, builds_cached) = with_build_count(|| run(schedules[0].as_ref()));
@@ -855,10 +814,7 @@ fn mh_steps_consumes_the_cached_schedule_on_both_arms() {
             cached, uncached,
             "{arm}: the cached sweep diverged from the rebuild-per-call sweep"
         );
-        assert!(
-            cached.1 > 0,
-            "{arm}: no proposal accepted; the sweep is inert"
-        );
+        assert!(cached.1 > 0, "{arm}: no proposal accepted; the sweep is inert");
     }
     crate::stats::likelihood::PLAN_VALUES_OFF.with(|c| c.set(false));
 }
@@ -1074,6 +1030,9 @@ fn the_score_sa_mstep_rebuilds_the_event_schedule() {
     let n = pop.subjects.len() as u64;
     let short = FitOptions {
         saem_mstep_solver: crate::types::SaemMstepSolver::ScoreSa,
+        // One rebuild per *data* subject per iteration is what is counted; a second
+        // chain would add one per copy (#2986).
+        saem_n_chains: 1,
         ..saem_opts()
     };
     let long = FitOptions {
@@ -1141,16 +1100,11 @@ fn schedule_cache_covers_a_time_only_baseline_covariate_subject() {
     let model = time_only_model();
     let pop = baseline_cov_population();
     assert!(
-        pop.subjects
-            .iter()
-            .all(|s| !s.has_tv_covariates() && !s.has_resets()),
+        pop.subjects.iter().all(|s| !s.has_tv_covariates() && !s.has_resets()),
         "the fixture must have baseline covariates only, or it is the ordinary \
          TV case already covered above"
     );
-    assert!(
-        crate::pk::model_uses_time_anywhere(&model),
-        "the fixture must read the TIME built-in"
-    );
+    assert!(crate::pk::model_uses_time_anywhere(&model), "the fixture must read the TIME built-in");
     assert_eq!(
         n_cached(&model, &pop),
         pop.subjects.len(),
@@ -1366,4 +1320,108 @@ fn e_step_prep_is_built_inside_the_drawn_mixture_class() {
     let r = run_saem(&model, &pop, &model.default_params, &saem_opts())
         .expect("mixture SAEM run must succeed");
     assert!(r.ofv.is_finite(), "mixture SAEM produced a non-finite OFV");
+}
+
+/// #2986: the chain copies `run_saem` builds are registered with the fit, so the kernel JIT
+/// reads each one's plan key by address. Unregistered, every likelihood evaluation
+/// fingerprints the whole subject again (measured at ~28 % of a two-chain run). A fit
+/// fingerprints each data subject once (`fit`'s registration) and each copy once (the
+/// chains'), so at most three per subject with two chains — not one per evaluation.
+#[test]
+fn chain_copies_are_fingerprinted_once_not_per_evaluation() {
+    use crate::parser::model_parser::rhs_regcode::kernel_jit::{
+        SUBJECT_DESC_MARK, SUBJECT_DESC_MARKED,
+    };
+    use std::sync::atomic::Ordering::Relaxed;
+    // The pk2_big shape whose profile showed it: a two-compartment oral model with
+    // allometric covariates, evaluated through the planned (kernel-JIT) path.
+    let model = parse_model_string(
+        r"
+[parameters]
+  theta TVCL(3.0, 0.5, 30.0)
+  theta TVV1(20.0, 2.0, 200.0)
+  theta TVQ(5.0, 0.5, 50.0)
+  theta TVV2(40.0, 2.0, 400.0)
+  theta TVKA(1.0, 0.05, 10.0)
+  theta B_CL(0.75, 0.0, 3.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V1 ~ 0.05
+  sigma PROP ~ 0.04
+
+[individual_parameters]
+  CL = TVCL * (WT / 70)^B_CL * exp(ETA_CL)
+  V1 = TVV1 * (WT / 70) * exp(ETA_V1)
+  Q  = TVQ
+  V2 = TVV2
+  KA = TVKA
+
+[structural_model]
+  pk two_cpt_oral(cl=CL, v1=V1, q=Q, v2=V2, ka=KA)
+
+[error_model]
+  DV ~ proportional(PROP)
+",
+    )
+    .expect("two-compartment covariate model parses");
+    let mut pop = baseline_cov_population();
+    for s in &mut pop.subjects {
+        s.id = format!("{SUBJECT_DESC_MARK}{}", s.id);
+    }
+    let n = pop.subjects.len();
+    let opts = FitOptions {
+        method: crate::types::EstimationMethod::Saem,
+        saem_n_chains: 2,
+        run_covariance_step: false,
+        ..saem_opts()
+    };
+    let before = SUBJECT_DESC_MARKED.load(Relaxed);
+    crate::fit(&model, &pop, &model.default_params, &opts).expect("SAEM fit");
+    let calls = SUBJECT_DESC_MARKED.load(Relaxed) - before;
+    assert!(
+        calls <= 3 * n,
+        "{calls} subject fingerprints for {n} subjects × 2 chains: the chain copies are not \
+         registered, so every likelihood evaluation re-hashes its subject"
+    );
+}
+
+/// #2986: kernel 1B proposes from a chain's running draw moments — nothing before
+/// `NONMEM_M1B_MIN_DRAWS` draws, then their mean and the Cholesky factor of their
+/// covariance, and the diagonal when that covariance is not positive definite.
+#[test]
+fn m1b_proposal_reads_the_running_moments() {
+    use super::{m1b_proposal, NONMEM_M1B_MIN_DRAWS};
+    use nalgebra::DMatrix;
+    let draws = [[0.1, -0.2], [0.3, 0.0], [-0.1, 0.4], [0.2, 0.1]];
+    let n = NONMEM_M1B_MIN_DRAWS.max(draws.len());
+    let mut sum = vec![0.0; 2];
+    let mut sumsq = DMatrix::<f64>::zeros(2, 2);
+    for k in 0..n {
+        let e = draws[k % draws.len()];
+        for a in 0..2 {
+            sum[a] += e[a];
+            for b in 0..2 {
+                sumsq[(a, b)] += e[a] * e[b];
+            }
+        }
+    }
+    assert!(m1b_proposal(&sum, &sumsq, NONMEM_M1B_MIN_DRAWS - 1).is_none());
+    let (mean, l) = m1b_proposal(&sum, &sumsq, n).expect("enough draws");
+    let nf = n as f64;
+    for a in 0..2 {
+        assert!((mean[a] - sum[a] / nf).abs() < 1e-15);
+    }
+    let cov = &l * l.transpose();
+    for a in 0..2 {
+        for b in 0..2 {
+            let want = sumsq[(a, b)] / nf - mean[a] * mean[b];
+            assert!((cov[(a, b)] - want).abs() < 1e-12, "cov[{a},{b}] {} vs {want}", cov[(a, b)]);
+        }
+    }
+    // Identical draws: zero covariance, not positive definite — the floored diagonal.
+    let (_, l0) =
+        m1b_proposal(&[1.0, 2.0], &DMatrix::from_row_slice(2, 2, &[0.1, 0.2, 0.2, 0.4]), 10)
+            .expect("enough draws");
+    assert_eq!(l0[(0, 1)], 0.0);
+    assert_eq!(l0[(1, 0)], 0.0);
+    assert!(l0[(0, 0)] > 0.0 && l0[(1, 1)] > 0.0);
 }

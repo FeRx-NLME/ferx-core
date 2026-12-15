@@ -16,37 +16,37 @@
 //! `se_sigma` is; Ω and the IOV variance are on the variance scale in both.
 //!
 //! Measured worst relative SE gaps (Linux x86_64, the reference platform; an earlier Windows run
-//! printed the same figures to the digits shown), and the bound each gets:
+//! printed the same figures to the digits shown), and the bound each gets. `r12` is
+//! `MATRIX=R SIGL=12` (`wf_*_cov_r12.ctl`, #2201; macOS arm64 and Linux aarch64 agree to the digits shown):
 //!
-//! | model          | `s` vs `MATRIX=S` | before #2974 | `r` vs `MATRIX=R` | `rsr` vs default |
-//! |----------------|-------------------|--------------|-------------------|------------------|
-//! | warfarin FOCEI | 2.6e-6            | 5.9e-2       | 1.8e-4            | 3.1e-4           |
-//! | warfarin FOCE  | 2.3e-6            | 8.8e-4       | 8.7e-5            | 1.5e-4           |
-//! | warfarin IOV   | 8.5e-6            | 2.5e-1       | 3.1e-3            | 6.2e-3           |
+//! | model          | `s` vs `MATRIX=S` | before #2974 | `r` vs `MATRIX=R` | `r` vs `r12` | `rsr` vs default |
+//! |----------------|-------------------|--------------|-------------------|--------------|------------------|
+//! | warfarin FOCEI | 2.6e-6            | 5.9e-2       | 1.8e-4            | 1.2e-3       | 3.1e-4           |
+//! | warfarin FOCE  | 2.3e-6            | 8.8e-4       | 8.7e-5            | 4.4e-3       | 1.5e-4           |
+//! | warfarin IOV   | 8.5e-6            | 2.5e-1       | 3.1e-3            | 8.5e-3       | 6.2e-3           |
 //!
 //! `s` is bounded at 3e-5 (3.5× the IOV row; NONMEM prints six figures, ≤ 5e-6 of rounding),
 //! which every pre-#2974 row exceeds by ≥ 29×, so the anchor fails on the fixed-mode score.
 //! The `r` / `rsr` gaps are `R`'s — ferx's exact analytic Hessian against NONMEM's finite
 //! difference — and get 5× (FOCE/FOCEI: 1e-3, 2e-3) and 3× (IOV: 1e-2, 2e-2) headroom.
+//! The `r12` gap is SE(TVKA) in every row and is NONMEM's: `SIGL=12` moves it away from both
+//! NONMEM's default-precision `R` and ferx's, while ferx's reconverged-FD `R` agrees with its
+//! analytic one to ≤ 2e-4. It gets ~1.6–1.8× headroom (2e-3, 7e-3, 1.5e-2).
+
+mod common;
 
 use ferx_core::parser::model_parser::parse_model_string;
 use ferx_core::{fit, read_nonmem_csv, CovarianceMethod, EstimationMethod, FitOptions};
 use std::path::Path;
 
 const NAMES: [&str; 7] = ["TVCL", "TVV", "TVKA", "PROP_ERR", "w2CL", "w2V", "w2KA"];
-const NAMES_IOV: [&str; 8] = [
-    "TVCL", "TVV", "TVKA", "PROP_ERR", "w2CL", "w2V", "w2KA", "k2CL",
-];
+const NAMES_IOV: [&str; 8] = ["TVCL", "TVV", "TVKA", "PROP_ERR", "w2CL", "w2V", "w2KA", "k2CL"];
 
 fn warfarin_src(theta: [f64; 4], omega: [f64; 3], kappa: Option<f64>) -> String {
     let [cl, v, ka, prop] = theta;
     let [ocl, ov, oka] = omega;
     let (kap_line, kap_term, iov_opt) = match kappa {
-        Some(k) => (
-            format!("  kappa KAPPA_CL ~ {k:?}\n"),
-            " + KAPPA_CL",
-            "  iov_column = OCC\n",
-        ),
+        Some(k) => (format!("  kappa KAPPA_CL ~ {k:?}\n"), " + KAPPA_CL", "  iov_column = OCC\n"),
         None => (String::new(), "", ""),
     };
     format!(
@@ -81,11 +81,7 @@ fn ferx_ses(src: &str, data: &str, iov: bool, focei: bool, method: CovarianceMet
     let model = parse_model_string(src).expect("model parses");
     let pop = read_nonmem_csv(Path::new(data), None, iov.then_some("OCC")).expect("data loads");
     let opts = FitOptions {
-        method: if focei {
-            EstimationMethod::FoceI
-        } else {
-            EstimationMethod::Foce
-        },
+        method: if focei { EstimationMethod::FoceI } else { EstimationMethod::Foce },
         interaction: focei,
         outer_maxiter: 0,
         run_covariance_step: true,
@@ -94,10 +90,7 @@ fn ferx_ses(src: &str, data: &str, iov: bool, focei: bool, method: CovarianceMet
         ..Default::default()
     };
     let r = fit(&model, &pop, &model.default_params, &opts).expect("eval-only fit");
-    let t = r
-        .se_theta
-        .clone()
-        .unwrap_or_else(|| panic!("{method:?}: no SEs: {:?}", r.warnings));
+    let t = r.se_theta.clone().unwrap_or_else(|| panic!("{method:?}: no SEs: {:?}", r.warnings));
     let om = r.se_omega.clone().expect("omega SEs");
     let sg = r.se_sigma.clone().expect("sigma SEs");
     let mut v = vec![t[0], t[1], t[2], sg[0], om[0], om[1], om[2]];
@@ -105,46 +98,6 @@ fn ferx_ses(src: &str, data: &str, iov: bool, focei: bool, method: CovarianceMet
         v.push(r.se_kappa.clone().expect("kappa SEs")[0]);
     }
     v
-}
-
-/// NONMEM's `.ext` SE row (`-1000000001`), in `NAMES[_IOV]` order: θ1..θ4, then the Ω
-/// diagonal (and the first IOV block).
-fn nonmem_ses(stem: &str, iov: bool) -> Vec<f64> {
-    let path = format!("nonmem_anchor/results/{stem}.ext");
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let header: Vec<&str> = text
-        .lines()
-        .find(|l| l.trim_start().starts_with("ITERATION"))
-        .expect("header")
-        .split_whitespace()
-        .collect();
-    let row: Vec<f64> = text
-        .lines()
-        .find(|l| l.split_whitespace().next() == Some("-1000000001"))
-        .unwrap_or_else(|| panic!("{path}: no SE row"))
-        .split_whitespace()
-        .map(|v| v.parse().unwrap())
-        .collect();
-    let mut cols = vec![
-        "THETA1",
-        "THETA2",
-        "THETA3",
-        "THETA4",
-        "OMEGA(1,1)",
-        "OMEGA(2,2)",
-        "OMEGA(3,3)",
-    ];
-    if iov {
-        cols.push("OMEGA(4,4)");
-    }
-    cols.iter()
-        .map(|c| {
-            row[header
-                .iter()
-                .position(|h| h == c)
-                .unwrap_or_else(|| panic!("{c}"))]
-        })
-        .collect()
 }
 
 fn worst_rel(label: &str, names: &[&str], got: &[f64], want: &[f64]) -> f64 {
@@ -169,24 +122,18 @@ const IOV_OMEGA: [f64; 3] = [0.039936, 0.0107779, 0.0254341];
 const IOV_KAPPA: f64 = 0.0357079;
 
 fn check(
-    label: &str,
-    src: &str,
-    data: &str,
-    iov: bool,
-    focei: bool,
-    stem: &str,
-    s_tol: f64,
-    r_tol: f64,
-    rsr_tol: f64,
+    label: &str, src: &str, data: &str, iov: bool, focei: bool, stem: &str, s_tol: f64, r_tol: f64,
+    r12_tol: f64, rsr_tol: f64,
 ) {
     let names: &[&str] = if iov { &NAMES_IOV } else { &NAMES };
     for (method, suf, tol) in [
         (CovarianceMethod::CrossProduct, "s", s_tol),
         (CovarianceMethod::Hessian, "r0", r_tol),
+        (CovarianceMethod::Hessian, "r12", r12_tol),
         (CovarianceMethod::Sandwich, "rsr", rsr_tol),
     ] {
         let got = ferx_ses(src, data, iov, focei, method);
-        let want = nonmem_ses(&format!("{stem}_cov_{suf}"), iov);
+        let want = common::warfarin_nonmem_ses(&format!("{stem}_cov_{suf}"), iov);
         let w = worst_rel(&format!("{label} {suf}"), names, &got, &want);
         assert!(w < tol, "{label} {suf}: worst rel {w:.3e} ≥ {tol:.0e}");
     }
@@ -204,6 +151,7 @@ fn warfarin_focei_s_matches_nonmem_matrix_s() {
         3e-5,
         1e-3,
         2e-3,
+        2e-3,
     );
 }
 
@@ -218,6 +166,7 @@ fn warfarin_foce_s_matches_nonmem_matrix_s() {
         "wf_foce",
         3e-5,
         1e-3,
+        7e-3,
         2e-3,
     );
 }
@@ -233,6 +182,7 @@ fn warfarin_iov_s_matches_nonmem_matrix_s() {
         "wf_iov",
         3e-5,
         1e-2,
+        1.5e-2,
         2e-2,
     );
 }

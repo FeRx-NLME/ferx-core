@@ -13,6 +13,8 @@
 //!   centred on `PRED` instead of `EPRED` is visible, and the `η_S·t` term makes
 //!   the within-subject correlation unequal across pairs, so the decorrelation is
 //!   not a scalar.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use super::*;
 use approx::assert_relative_eq;
@@ -23,9 +25,7 @@ fn analytic(sigma: &DMatrix<f64>, r: &DVector<f64>) -> (DVector<f64>, DVector<f6
     let inv_sqrt = &eig.eigenvectors
         * DMatrix::from_diagonal(&eig.eigenvalues.map(|l| 1.0 / l.sqrt()))
         * eig.eigenvectors.transpose();
-    let l = nalgebra::Cholesky::new(sigma.clone())
-        .expect("the oracle Σ is PD")
-        .l();
+    let l = nalgebra::Cholesky::new(sigma.clone()).expect("the oracle Σ is PD").l();
     let chol = l.solve_lower_triangular(r).expect("PD factor");
     (inv_sqrt * r, chol)
 }
@@ -35,10 +35,7 @@ fn analytic(sigma: &DMatrix<f64>, r: &DVector<f64>) -> (DVector<f64>, DVector<f6
 fn worst(a: &[f64], b: &[f64]) -> f64 {
     assert_eq!(a.len(), b.len());
     let diffs: Vec<f64> = a.iter().zip(b).map(|(x, y)| (x - y).abs()).collect();
-    assert!(
-        diffs.iter().all(|e| e.is_finite()),
-        "non-finite operand in {a:?} / {b:?}"
-    );
+    assert!(diffs.iter().all(|e| e.is_finite()), "non-finite operand in {a:?} / {b:?}");
     diffs.into_iter().fold(0.0, f64::max)
 }
 
@@ -212,9 +209,7 @@ fn end_to_end_model_and_population(observed: &[f64]) -> (CompiledModel, Populati
          [structural_model]\n  y = BASE + SL * TIME\n\
          [error_model]\n  DV ~ additive(ADD)\n"
     );
-    let model = crate::parser::model_parser::parse_full_model(&text)
-        .expect("parse")
-        .model;
+    let model = crate::parser::model_parser::parse_full_model(&text).expect("parse").model;
     let pop = Population {
         subjects: vec![crate::types::Subject {
             id: "1".into(),
@@ -264,15 +259,8 @@ fn epred_and_pwres_match_the_closed_form_moments_end_to_end() {
     let r = DVector::from_iterator(3, observed.iter().zip(mu.iter()).map(|(y, m)| y - m));
     let (sym, chol) = analytic(&sigma, &r);
 
-    let out = compute_npde_npd(
-        &model,
-        &pop,
-        &model.default_params,
-        40_000,
-        Some(2871),
-        None,
-    )
-    .expect("npde");
+    let out = compute_npde_npd(&model, &pop, &model.default_params, 40_000, Some(2871), None, None)
+        .expect("npde");
     let s = &out[0];
     let epred_gap = worst(&s.epred, mu.as_slice());
     let pwres_gap = worst(&s.pwres, sym.as_slice());
@@ -312,7 +300,8 @@ fn epred_and_pwres_match_the_closed_form_moments_end_to_end() {
 /// censored row the NPDE and PWRES are `NaN` (the LLOQ would mix into the
 /// decorrelation), while EPRED — a prediction, like `PRED` — stays finite on every
 /// row, censored or not. And with `K <= n_obs` the covariance is singular, so the
-/// same split holds.
+/// same split holds. Each blanking is reported, under its own code (#3573 T3): the
+/// per-subject walk feeds the census, so `compute_npde_npd_diag` returns it.
 #[test]
 fn epred_is_emitted_where_pwres_is_masked() {
     let observed = [14.0, 10.0, 12.0];
@@ -320,16 +309,31 @@ fn epred_is_emitted_where_pwres_is_masked() {
     pop.subjects[0].cens = vec![0, 1, 0];
     model.bloq_method = BloqMethod::M3;
     assert!(model.bloq_in_force().is_censored_row(1));
-    let out =
-        compute_npde_npd(&model, &pop, &model.default_params, 500, Some(1), None).expect("npde");
+    let (out, warnings) =
+        compute_npde_npd_diag(&model, &pop, &model.default_params, 500, Some(1), None, None)
+            .expect("npde");
     let s = &out[0];
     assert!(s.pwres.iter().chain(&s.npde).all(|v| v.is_nan()), "{s:?}");
     assert!(s.epred.iter().all(|v| v.is_finite()), "{s:?}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with(
+            "W_NPDE_CENSORED_SUBJECTS: NPDE and PWRES are blank (NaN) on every row of 1 of 1 \
+             subjects, which hold 3 of 3 observations (100%)."
+        ),
+        "{warnings:?}"
+    );
 
     let (model, pop) = end_to_end_model_and_population(&observed);
-    let out =
-        compute_npde_npd(&model, &pop, &model.default_params, 3, Some(1), None).expect("npde");
+    let (out, warnings) =
+        compute_npde_npd_diag(&model, &pop, &model.default_params, 3, Some(1), None, None)
+            .expect("npde");
     let s = &out[0];
     assert!(s.pwres.iter().all(|v| v.is_nan()), "K = n_obs: {s:?}");
     assert!(s.epred.iter().all(|v| v.is_finite()), "K = n_obs: {s:?}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("W_NPDE_RANK_DEFICIENT: ") && warnings[0].ends_with("above 3."),
+        "{warnings:?}"
+    );
 }

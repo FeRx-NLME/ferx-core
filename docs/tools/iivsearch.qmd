@@ -57,7 +57,7 @@ cache_dir = "warfarin-iivsearch"
 | `correlation_algorithm` | Pharmpy's derivation | `top_down_exhaustive` over the blocks after any algorithm but `simultaneous_stepwise`, which has no second stage; `skip` stops after the η |
 | `as_fullblock` | `false` | Pharmpy's flag: a bottom-up candidate blocks every η it carries |
 | `block_retries` | `2` | extra starts, on top of `[run] retries + 1`, per η beyond two in a candidate's largest block — a 3-block gets two more, a 4-block four |
-| `[rank] type` | `bic` | the BIC(iiv) — `OFV + n_ω·ln(n_subjects)`, Pharmpy's `bic_iiv`; `bic_mixed` for the mixed BIC, or any other [rank type](search.qmd#ranking-strictness-and-run-settings) |
+| `[rank] type` | `bic` | the BIC(iiv) — `ofv_data + n_ω·ln(n_subjects)`, Pharmpy's `bic_iiv`; `bic_mixed` for the mixed BIC, or any other [rank type](search.qmd#ranking-strictness-and-run-settings) |
 | `[rank] cutoff` | none | the improvement over its parent a candidate must show to replace it |
 
 Pharmpy's default space is `IIV?(@IIV,EXP); COVARIANCE?(IIV,@IIV)` — every
@@ -169,7 +169,7 @@ Each step ranks its candidates **and its parent** on `[rank] type` among
 the models that pass the `[strictness]` gate — Pharmpy's `rank_models` with
 the parent as reference. The parent wins a tie; with a `cutoff` a candidate
 must beat the parent by at least that much. The default criterion is the
-**BIC(iiv)**, `OFV + n_ω·ln(n_subjects)`: the observation-count BIC
+**BIC(iiv)**, `ofv_data + n_ω·ln(n_subjects)`: the observation-count BIC
 systematically mis-ranks variability structures (#1177), which is why this
 tool reads `type = "bic"` as Pharmpy does, as `bic_iiv`. At the end the
 selected model is compared with the **input** the same way, and the input
@@ -226,7 +226,7 @@ reference-model ranking and the final comparison with the input are Pharmpy
 
 ### The anchor
 
-`crates/ferx-tools/tests/pharmpy/iivsearch_anchor/` holds a 40-subject oral
+`crates/ferx-search/tests/pharmpy/iivsearch_anchor/` holds a 40-subject oral
 dataset simulated with IIV on CL and V only, correlated (r = 0.6), and none
 on KA; a diagonal three-η input model; and Pharmpy 2.2.0's runs on it
 through NONMEM 7.5.1 (`pharmpy_iivsearch.json`) for all three algorithms.
@@ -272,18 +272,18 @@ core (#1177); the trajectory above re-asserts it end to end.
 ## From Rust
 
 ```rust
-use ferx_tools::iivsearch::{run_iivsearch, IivsearchRun};
-use ferx_tools::search::SearchConfig;
+use ferx_search::iivsearch::{run_iivsearch, IivsearchRun};
+use ferx_search::search::SearchConfig;
 
 let config = SearchConfig::load("warfarin.ferxsearch")?;
 let base = config.load_base()?;
 let result = run_iivsearch(&config, &base, IivsearchRun::default())?;
-println!("{}", ferx_tools::iivsearch::render_summary(&result));
+println!("{}", ferx_search::iivsearch::render_summary(&result));
 println!("final: {}", result.final_structure.description());
 ```
 
 `IivsearchRun` takes the directory, a thread override, a cancel flag and a
-progress callback; every field is optional. Besides its step events, the callback receives a `CandidateFinished` event as each candidate's fit completes — its step, id, features, OFV, criterion and, when it cannot be ranked, the failed gate (`ferx_tools::search::CandidateFinished`, #2512). The structure reader behind
+progress callback; every field is optional. Besides its step events, the callback receives a `CandidateFinished` event as each candidate's fit completes — its step, id, features, OFV, criterion and, when it cannot be ranked, the failed gate (`ferx_search::search::CandidateFinished`, #2512). The structure reader behind
 the tool, `ferx_core::edit::VariabilityText::read`, is public too: it
 reports which parameter carries which η and κ, how they are blocked, and
 whether each line is in the canonical form.

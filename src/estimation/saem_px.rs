@@ -54,10 +54,7 @@ impl PxLayout {
     /// uses [`PxLayout::block`], which equals this on a diagonal Ω.
     #[cfg(test)]
     pub(crate) fn diagonal(n: usize) -> Self {
-        Self {
-            n,
-            idx: (0..n).map(|j| (j, j)).collect(),
-        }
+        Self { n, idx: (0..n).map(|j| (j, j)).collect() }
     }
 
     /// Lower-triangular `A` with a free `(j, l)` entry wherever Ω has a free covariance.
@@ -80,22 +77,13 @@ impl PxLayout {
 
     /// The parameter vector of `A = I`.
     pub(crate) fn base(&self) -> Vec<f64> {
-        self.idx
-            .iter()
-            .map(|&(j, l)| if j == l { 1.0 } else { 0.0 })
-            .collect()
+        self.idx.iter().map(|&(j, l)| if j == l { 1.0 } else { 0.0 }).collect()
     }
 
     pub(crate) fn bounds(&self) -> Vec<(f64, f64)> {
         self.idx
             .iter()
-            .map(|&(j, l)| {
-                if j == l {
-                    (DIAG_MIN, DIAG_MAX)
-                } else {
-                    (-OFF_MAX, OFF_MAX)
-                }
-            })
+            .map(|&(j, l)| if j == l { (DIAG_MIN, DIAG_MAX) } else { (-OFF_MAX, OFF_MAX) })
             .collect()
     }
 
@@ -124,39 +112,19 @@ pub(crate) struct StackedObjective<'a> {
 
 impl<'a> StackedObjective<'a> {
     pub(crate) fn new(
-        model: &'a CompiledModel,
-        subject: &'a Subject,
-        params: &'a ModelParameters,
-        kappas: Option<(&'a [Vec<f64>], &'a OmegaMatrix)>,
-        n_eta: usize,
+        model: &'a CompiledModel, subject: &'a Subject, params: &'a ModelParameters,
+        kappas: Option<(&'a [Vec<f64>], &'a OmegaMatrix)>, n_eta: usize,
     ) -> Self {
-        let k_lens: Vec<usize> = kappas
-            .map(|(k, _)| k.iter().map(|v| v.len()).collect())
-            .unwrap_or_default();
+        let k_lens: Vec<usize> =
+            kappas.map(|(k, _)| k.iter().map(|v| v.len()).collect()).unwrap_or_default();
         let width = n_eta + k_lens.iter().sum::<usize>();
-        let mult = if kappas.is_some() {
-            model.ruv_obs_mult(subject, &params.theta)
-        } else {
-            None
-        };
-        Self {
-            model,
-            subject,
-            params,
-            kappas,
-            n_eta,
-            k_lens,
-            mult,
-            width,
-        }
+        let mult = if kappas.is_some() { model.ruv_obs_mult(subject, &params.theta) } else { None };
+        Self { model, subject, params, kappas, n_eta, k_lens, mult, width }
     }
 
     pub(crate) fn value(&self, x: &[f64]) -> f64 {
-        let (theta, omega, sigma) = (
-            &self.params.theta,
-            &self.params.omega,
-            &self.params.sigma.values,
-        );
+        let (theta, omega, sigma) =
+            (&self.params.theta, &self.params.omega, &self.params.sigma.values);
         match self.kappas {
             Some((_, omega_iov)) => {
                 let mut off = self.n_eta;
@@ -192,11 +160,8 @@ impl<'a> StackedObjective<'a> {
     }
 
     pub(crate) fn grad(&self, x: &[f64]) -> Option<Vec<f64>> {
-        let (theta, omega, sigma) = (
-            &self.params.theta,
-            &self.params.omega,
-            &self.params.sigma.values,
-        );
+        let (theta, omega, sigma) =
+            (&self.params.theta, &self.params.omega, &self.params.sigma.values);
         let g = match self.kappas {
             Some((_, omega_iov)) => {
                 crate::estimation::inner_optimizer::analytic_eta_nll_gradient_iov(
@@ -230,10 +195,7 @@ impl<'a> StackedObjective<'a> {
 /// data term is not convex away from the optimum) takes a short step; every entry is clamped to
 /// `bounds`. Returns `base` unless a backtracked step lowers `F`.
 pub(crate) fn px_newton(
-    grad: &[f64],
-    hess: &DMatrix<f64>,
-    base: &[f64],
-    bounds: &[(f64, f64)],
+    grad: &[f64], hess: &DMatrix<f64>, base: &[f64], bounds: &[(f64, f64)],
     mut objective: impl FnMut(&[f64]) -> f64,
 ) -> Vec<f64> {
     let n = grad.len();
@@ -256,9 +218,8 @@ pub(crate) fn px_newton(
     }
     let mut t = 1.0_f64;
     for _ in 0..BACKTRACKS {
-        let p: Vec<f64> = (0..n)
-            .map(|j| (base[j] - t * step[j]).clamp(bounds[j].0, bounds[j].1))
-            .collect();
+        let p: Vec<f64> =
+            (0..n).map(|j| (base[j] - t * step[j]).clamp(bounds[j].0, bounds[j].1)).collect();
         let f = objective(&p);
         if f.is_finite() && f < f0 {
             return p;
@@ -270,9 +231,7 @@ pub(crate) fn px_newton(
 
 /// Subject `i`'s occasion effects as the IOV objective wants them (`None` without IOV).
 fn kappa_arg<'a>(
-    omega_iov: Option<&'a OmegaMatrix>,
-    kappas: &'a [Vec<Vec<f64>>],
-    i: usize,
+    omega_iov: Option<&'a OmegaMatrix>, kappas: &'a [Vec<Vec<f64>>], i: usize,
 ) -> Option<(&'a [Vec<f64>], &'a OmegaMatrix)> {
     match (omega_iov, kappas.get(i)) {
         (Some(o), Some(k)) if !k.is_empty() => Some((k.as_slice(), o)),
@@ -284,13 +243,8 @@ fn kappa_arg<'a>(
 /// objective with the prior's `η`-term removed (`∂η_j/∂A_jl = η_l`). `None` when the exact
 /// gradient or Hessian is unavailable for some subject.
 pub(crate) fn px_terms_at(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    etas: &[Vec<f64>],
-    kappas: &[Vec<Vec<f64>>],
-    layout: &PxLayout,
-    a: &DMatrix<f64>,
+    model: &CompiledModel, population: &Population, params: &ModelParameters, etas: &[Vec<f64>],
+    kappas: &[Vec<Vec<f64>>], layout: &PxLayout, a: &DMatrix<f64>,
 ) -> Option<(Vec<f64>, DMatrix<f64>)> {
     use crate::sens::ode_provider::adjoint::exact_inner_hessian;
     let omega: &OmegaMatrix = &params.omega;
@@ -303,10 +257,7 @@ pub(crate) fn px_terms_at(
             let kap = kappa_arg(omega_iov, kappas, i);
             let st = StackedObjective::new(model, subject, params, kap, n_eta);
             let eta = &etas[i];
-            let scaled: Vec<f64> = (a * DVector::from_column_slice(eta))
-                .iter()
-                .copied()
-                .collect();
+            let scaled: Vec<f64> = (a * DVector::from_column_slice(eta)).iter().copied().collect();
             let mut x = scaled.clone();
             if let Some((k, _)) = kap {
                 x.extend(k.iter().flatten().copied());
@@ -338,12 +289,8 @@ pub(crate) fn px_terms_at(
 
 /// `F(A) = Σ_i nll_data_i(A η_i)` (see [`px_terms_at`]).
 pub(crate) fn px_objective(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    etas: &[Vec<f64>],
-    kappas: &[Vec<Vec<f64>>],
-    a: &DMatrix<f64>,
+    model: &CompiledModel, population: &Population, params: &ModelParameters, etas: &[Vec<f64>],
+    kappas: &[Vec<Vec<f64>>], a: &DMatrix<f64>,
 ) -> f64 {
     let omega: &OmegaMatrix = &params.omega;
     let omega_iov = params.omega_iov.as_ref();
@@ -352,10 +299,7 @@ pub(crate) fn px_objective(
         let subject = &population.subjects[i];
         let kap = kappa_arg(omega_iov, kappas, i);
         let st = StackedObjective::new(model, subject, params, kap, n_eta);
-        let scaled: Vec<f64> = (a * DVector::from_column_slice(&etas[i]))
-            .iter()
-            .copied()
-            .collect();
+        let scaled: Vec<f64> = (a * DVector::from_column_slice(&etas[i])).iter().copied().collect();
         let mut x = scaled.clone();
         if let Some((k, _)) = kap {
             x.extend(k.iter().flatten().copied());
@@ -372,12 +316,8 @@ pub(crate) fn px_objective(
 ///
 /// `kappas[i]` are subject `i`'s current occasion effects (held fixed; empty without IOV).
 pub(crate) fn px_matrix(
-    model: &CompiledModel,
-    population: &Population,
-    params: &ModelParameters,
-    etas: &[Vec<f64>],
-    kappas: &[Vec<Vec<f64>>],
-    layout: &PxLayout,
+    model: &CompiledModel, population: &Population, params: &ModelParameters, etas: &[Vec<f64>],
+    kappas: &[Vec<Vec<f64>>], layout: &PxLayout,
 ) -> Option<DMatrix<f64>> {
     let n = layout.n;
     let ident = DMatrix::identity(n, n);
@@ -400,10 +340,7 @@ mod tests {
         let y = [1.0, -0.4, 2.2, 0.7];
         let eta = [0.5, -0.9, 1.1, 0.2];
         let f = |a: &[f64]| -> f64 {
-            y.iter()
-                .zip(&eta)
-                .map(|(y, e)| 0.5 * (y - a[0] * e).powi(2))
-                .sum()
+            y.iter().zip(&eta).map(|(y, e)| 0.5 * (y - a[0] * e).powi(2)).sum()
         };
         let grad = [y.iter().zip(&eta).map(|(y, e)| -e * (y - e)).sum::<f64>()];
         let hess = DMatrix::from_element(1, 1, eta.iter().map(|e| e * e).sum::<f64>());
@@ -415,10 +352,7 @@ mod tests {
         // At the optimum (gradient zero) the step is the identity: A = I exactly, so the
         // expanded statistic A S Aᵀ is S bit for bit.
         let at_opt = |a: &[f64]| -> f64 {
-            y.iter()
-                .zip(&eta)
-                .map(|(y, e)| 0.5 * (y - star * a[0] * e).powi(2))
-                .sum()
+            y.iter().zip(&eta).map(|(y, e)| 0.5 * (y - star * a[0] * e).powi(2)).sum()
         };
         assert_eq!(px_newton(&[0.0], &hess, &[1.0], &bounds, at_opt), vec![1.0]);
     }
@@ -437,10 +371,7 @@ mod tests {
         let neg = DMatrix::from_element(1, 1, -2.0);
         let down = |a: &[f64]| (a[0] - 0.5).powi(2);
         assert_eq!(px_newton(&[0.5], &neg, &[1.0], &b, down), vec![1.0]);
-        assert_eq!(
-            px_newton(&[f64::NAN], &hess, &[1.0], &b, |_| 1.0),
-            vec![1.0]
-        );
+        assert_eq!(px_newton(&[f64::NAN], &hess, &[1.0], &b, |_| 1.0), vec![1.0]);
         // The step direction: a positive gradient lowers alpha.
         let r = px_newton(&[1.0], &hess, &[1.0], &b, down);
         assert!(r[0] < 1.0, "{r:?}");
@@ -510,9 +441,7 @@ mod tests {
         let kappas = vec![Vec::new(); etas.len()];
         let full = PxLayout {
             n: n_eta,
-            idx: (0..n_eta)
-                .flat_map(|j| (0..=j).map(move |l| (j, l)))
-                .collect(),
+            idx: (0..n_eta).flat_map(|j| (0..=j).map(move |l| (j, l))).collect(),
         };
         for (name, layout) in [("diagonal", PxLayout::diagonal(n_eta)), ("full", full)] {
             let ident = DMatrix::identity(n_eta, n_eta);
@@ -593,10 +522,7 @@ mod tests {
         assert_eq!(PxLayout::block(&diag).idx, vec![(0, 0), (1, 1), (2, 2)]);
         let m = DMatrix::from_row_slice(3, 3, &[0.4, 0.1, 0.0, 0.1, 0.3, 0.0, 0.0, 0.0, 0.2]);
         let blk = OmegaMatrix::from_matrix(m, names, false);
-        assert_eq!(
-            PxLayout::block(&blk).idx,
-            vec![(0, 0), (1, 0), (1, 1), (2, 2)]
-        );
+        assert_eq!(PxLayout::block(&blk).idx, vec![(0, 0), (1, 0), (1, 1), (2, 2)]);
         // A = I at the base point, whatever the layout.
         let l = PxLayout::block(&blk);
         assert_eq!(l.matrix(&l.base()), DMatrix::identity(3, 3));

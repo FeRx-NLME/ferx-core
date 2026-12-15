@@ -58,14 +58,9 @@ const MIXTURE: &str = "[parameters]\n  theta TVCL1(1.0, 0.01, 100.0)\n  \
     [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ proportional(EPS)\n";
 
 fn fit_refusal(
-    model: &CompiledModel,
-    pop: &Population,
-    params: &ModelParameters,
-    opts: &FitOptions,
+    model: &CompiledModel, pop: &Population, params: &ModelParameters, opts: &FitOptions,
 ) -> EngineError {
-    fit(model, pop, params, opts)
-        .err()
-        .expect("the fixture is refused before the fit")
+    fit(model, pop, params, opts).err().expect("the fixture is refused before the fit")
 }
 
 /// The code, the block and the text of one refusal, named by `label` on failure.
@@ -100,10 +95,7 @@ fn check_codes(text: &str) -> Vec<String> {
 fn mixture_refusals_are_coded() {
     let model = parse_model_string(MIXTURE).expect("parse");
     let pop = gaussian_population();
-    let foce = FitOptions {
-        method: EstimationMethod::Foce,
-        ..FitOptions::default()
-    };
+    let foce = FitOptions { method: EstimationMethod::Foce, ..FitOptions::default() };
 
     let mut no_classes = model.default_params.clone();
     no_classes.mixture = None;
@@ -117,42 +109,71 @@ fn mixture_refusals_are_coded() {
          them from the model file) rather than params with `mixture: None`",
     );
 
-    let quadrature = FitOptions {
-        method: EstimationMethod::FoceI,
-        interaction: true,
-        n_agq: 3,
-        ..FitOptions::default()
-    };
-    assert_coded(
-        &fit_refusal(&model, &pop, &model.default_params, &quadrature),
-        "n_agq > 1",
-        "E_MIXTURE_METHOD",
-        Some("fit_options"),
-        "mixture models do not yet support FOCEI quadrature (n_agq > 1); use n_agq = 1 \
-         for mixture FOCEI. The mixture objective does not evaluate the quadrature grid.",
-    );
+    // Laplace and FOCEI quadrature are accepted since #3025 (the refusal is lifted).
+    for (label, opts) in [
+        (
+            "focei n_agq = 3",
+            FitOptions {
+                method: EstimationMethod::FoceI,
+                interaction: true,
+                n_agq: 3,
+                ..FitOptions::default()
+            },
+        ),
+        ("laplace", FitOptions { method: EstimationMethod::Laplace, ..FitOptions::default() }),
+    ] {
+        assert!(
+            crate::api::validation::check_mixture_options(&model, &opts, &model.default_params)
+                .is_empty(),
+            "{label}: a mixture under quadrature is accepted"
+        );
+    }
 
-    let laplace = FitOptions {
-        method: EstimationMethod::Laplace,
-        ..FitOptions::default()
-    };
+    // `agq_eval_only` would overwrite the mixture OFV with a one-class quadrature value.
+    // Refused per stage: a chain that merely contains Laplace is refused too, and the
+    // estimating Laplace stage without it stays accepted (asserted above).
+    for (label, opts) in [
+        (
+            "laplace + agq_eval_only",
+            FitOptions {
+                method: EstimationMethod::Laplace,
+                agq_eval_only: true,
+                ..FitOptions::default()
+            },
+        ),
+        (
+            "[focei, laplace] + agq_eval_only",
+            FitOptions {
+                methods: vec![EstimationMethod::FoceI, EstimationMethod::Laplace],
+                agq_eval_only: true,
+                ..FitOptions::default()
+            },
+        ),
+    ] {
+        let err = fit_refusal(&model, &pop, &model.default_params, &opts);
+        assert_eq!(err.code(), Some("E_MIXTURE_METHOD"), "{label}: {err}");
+        assert_eq!(err.block(), Some("fit_options"), "{label}");
+        assert!(
+            err.to_string().contains("agq_eval_only") && err.to_string().contains("one-class"),
+            "{label}: {err}"
+        );
+    }
+
+    let vi = FitOptions { method: EstimationMethod::Vi, ..FitOptions::default() };
     assert_coded(
-        &fit_refusal(&model, &pop, &model.default_params, &laplace),
-        "laplace",
+        &fit_refusal(&model, &pop, &model.default_params, &vi),
+        "vi",
         "E_MIXTURE_METHOD",
         Some("fit_options"),
-        "mixture models (#977) currently support FOCE / FOCEI / SAEM / Bayes / IMP / \
-         IMPMAP; the LAPLACE method is not yet wired for mixtures (#985)",
+        "mixture models (#977) currently support FOCE / FOCEI / Laplace / SAEM / Bayes / \
+         IMP / IMPMAP; the VI method is not yet wired for mixtures (#985)",
     );
 
     let overrides = parse_model_string(
         &MIXTURE.replace("  p(1) = P1\n", "  p(1) = P1\n  omega(2) ETA_CL ~ 0.4\n"),
     )
     .expect("parse with an omega(2) override");
-    let bayes = FitOptions {
-        method: EstimationMethod::Bayes,
-        ..FitOptions::default()
-    };
+    let bayes = FitOptions { method: EstimationMethod::Bayes, ..FitOptions::default() };
     assert_coded(
         &fit_refusal(&overrides, &pop, &overrides.default_params, &bayes),
         "bayes + omega(2)",
@@ -168,12 +189,16 @@ fn mixture_refusals_are_coded() {
     // for the accepted one.
     let with = |opts: &str| format!("{MIXTURE}[fit_options]\n  {opts}\n");
     assert!(
-        check_codes(&with("method = laplace")).contains(&"E_MIXTURE_METHOD".to_string()),
+        check_codes(&with("method = vi")).contains(&"E_MIXTURE_METHOD".to_string()),
         "ferx check misses the mixture method"
     );
     assert!(
         !check_codes(&with("method = foce")).contains(&"E_MIXTURE_METHOD".to_string()),
         "ferx check refuses an accepted mixture method"
+    );
+    assert!(
+        !check_codes(&with("method = laplace")).contains(&"E_MIXTURE_METHOD".to_string()),
+        "ferx check refuses a Laplace mixture (#3025)"
     );
 }
 
@@ -196,10 +221,8 @@ fn ltbs_refusals_are_coded() {
     proportional.error_model = ErrorModel::Proportional;
     // A per-CMT spec is accepted under LTBS when every endpoint is a log-scale one
     // (#2729); one proportional endpoint is refused.
-    let endpoint = |error_model, sigma_idx: Vec<usize>| crate::types::EndpointError {
-        error_model,
-        sigma_idx,
-    };
+    let endpoint =
+        |error_model, sigma_idx: Vec<usize>| crate::types::EndpointError { error_model, sigma_idx };
     let mut per_cmt = ltbs();
     per_cmt.error_spec = ErrorSpec::PerCmt(std::collections::HashMap::from([
         (2, endpoint(ErrorModel::LogCombined, vec![0, 1])),
@@ -302,37 +325,21 @@ fn iiv_on_ruv_with_a_dense_r_refuses_only_what_each_half_refuses() {
     };
     let with_method = |src: &str, m: &str| src.replace("method = focei", &format!("method = {m}"));
     let errors = |src: &str| -> Vec<String> {
-        check_codes(src)
-            .into_iter()
-            .filter(|c| c.starts_with("E_"))
-            .collect()
+        check_codes(src).into_iter().filter(|c| c.starts_with("E_")).collect()
     };
     let block = twin("pair");
     for m in ["focei", "saem", "imp", "laplace", "vi"] {
         assert_eq!(errors(&with_method(&block, m)), Vec::<String>::new(), "{m}");
     }
-    assert_eq!(
-        errors(&with_method(&block, "gn")),
-        ["E_BLOCK_SIGMA_METHOD_UNSUPPORTED"],
-    );
-    assert_eq!(
-        errors(&with_method(&block, "foce")),
-        ["E_IIV_ON_RUV_METHOD"]
-    );
+    assert_eq!(errors(&with_method(&block, "gn")), ["E_BLOCK_SIGMA_METHOD_UNSUPPORTED"],);
+    assert_eq!(errors(&with_method(&block, "foce")), ["E_IIV_ON_RUV_METHOD"]);
 
     let serial = twin("triple");
     assert_eq!(errors(&serial), Vec::<String>::new());
     for m in ["saem", "imp", "laplace", "vi"] {
-        assert_eq!(
-            errors(&with_method(&serial, m)),
-            ["E_RESIDUAL_CORRELATION_SCOPE"],
-            "{m}"
-        );
+        assert_eq!(errors(&with_method(&serial, m)), ["E_RESIDUAL_CORRELATION_SCOPE"], "{m}");
     }
-    assert_eq!(
-        errors(&with_method(&serial, "foce")),
-        ["E_IIV_ON_RUV_METHOD"]
-    );
+    assert_eq!(errors(&with_method(&serial, "foce")), ["E_IIV_ON_RUV_METHOD"]);
 }
 
 /// A shared η is `E_IIV_ON_RUV_SHARED_ETA` on `error_model`; a non-interaction method
@@ -342,11 +349,8 @@ fn iiv_on_ruv_with_a_dense_r_refuses_only_what_each_half_refuses() {
 fn iiv_on_ruv_refusals_are_coded() {
     let pop = gaussian_population();
     let src = iiv_on_ruv_model();
-    let focei = FitOptions {
-        method: EstimationMethod::FoceI,
-        interaction: true,
-        ..FitOptions::default()
-    };
+    let focei =
+        FitOptions { method: EstimationMethod::FoceI, interaction: true, ..FitOptions::default() };
 
     let shared_src = src.replace("iiv_on_ruv = ETA_RUV", "iiv_on_ruv = ETA_V");
     let shared = parse_model_string(&shared_src).expect("parse a shared iiv_on_ruv eta");
@@ -362,11 +366,8 @@ fn iiv_on_ruv_refusals_are_coded() {
     assert!(check_codes(&shared_src).contains(&"E_IIV_ON_RUV_SHARED_ETA".to_string()));
 
     let model = parse_model_string(&src).expect("parse");
-    let foce = FitOptions {
-        method: EstimationMethod::Foce,
-        interaction: false,
-        ..FitOptions::default()
-    };
+    let foce =
+        FitOptions { method: EstimationMethod::Foce, interaction: false, ..FitOptions::default() };
     assert_coded(
         &fit_refusal(&model, &pop, &model.default_params, &foce),
         "foce",
@@ -381,10 +382,7 @@ fn iiv_on_ruv_refusals_are_coded() {
     assert!(check_codes(&foce_src).contains(&"E_IIV_ON_RUV_METHOD".to_string()));
     // The example as written (focei, a dedicated η) is neither.
     let clean = check_codes(&src);
-    assert!(
-        !clean.iter().any(|c| c.starts_with("E_IIV_ON_RUV")),
-        "{clean:?}"
-    );
+    assert!(!clean.iter().any(|c| c.starts_with("E_IIV_ON_RUV")), "{clean:?}");
 }
 
 // ── AGQ grid under IOV, single occasion ─────────────────────────────────────
@@ -415,11 +413,8 @@ fn agq_grid_under_iov_is_coded() {
         s.occasions = (1..=6).collect();
         s.dose_occasions = vec![1];
     }
-    let laplace = FitOptions {
-        method: EstimationMethod::Laplace,
-        n_agq: 6,
-        ..FitOptions::default()
-    };
+    let laplace =
+        FitOptions { method: EstimationMethod::Laplace, n_agq: 6, ..FitOptions::default() };
     let err = fit_refusal(&model, &pop, &model.default_params, &laplace);
     assert_eq!(err.code(), Some("E_AGQ_GRID_TOO_LARGE"), "{err}");
     assert_eq!(err.block(), Some("fit_options"), "{err}");
@@ -509,10 +504,8 @@ fn agq_grid_under_iov_counts_derived_occasions() {
         );
     }
     // The control: a rule giving two windows (`d = 3`, `6^3 = 216`) is under the cap.
-    let two = FitOptions {
-        iov_occasion: IovOccasionRule::TimeWindows(vec![3.5]),
-        ..laplace.clone()
-    };
+    let two =
+        FitOptions { iov_occasion: IovOccasionRule::TimeWindows(vec![3.5]), ..laplace.clone() };
     assert!(crate::api::validation::check_agq_grid_iov(
         &model,
         &six_obs(Vec::new(), Vec::new()),
@@ -564,18 +557,11 @@ fn ferx_check_reports_a_single_derived_occasion() {
         ..FitOptions::default()
     };
     let err = fit_refusal(&model, &gaussian_population(), &model.default_params, &opts);
-    assert_eq!(
-        err.to_string(),
-        d.message,
-        "fit() and ferx check say the same"
-    );
+    assert_eq!(err.to_string(), d.message, "fit() and ferx check say the same");
 
     let inside = check("6");
     assert!(
-        !inside
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "E_IOV_SINGLE_OCCASION"),
+        !inside.diagnostics.iter().any(|d| d.code == "E_IOV_SINGLE_OCCASION"),
         "{:?}",
         inside.diagnostics
     );
@@ -617,10 +603,88 @@ fn rtte_records_out_of_order_are_coded() {
         want,
     );
     let check = crate::api::check_model_data(&model, &pop);
-    assert!(
-        check.iter().any(|d| d.code == "E_RTTE_RECORDS"),
-        "{check:?}"
-    );
+    assert!(check.iter().any(|d| d.code == "E_RTTE_RECORDS"), "{check:?}");
+}
+
+/// #3152: on an ODE-accumulated clock-forward RTTE endpoint, an EVID=3/4 reset inside the
+/// risk window zeroes `H` and scored the subject at the silent 1e20 sentinel. It is
+/// `E_RTTE_RECORDS`; a reset at TIME 0 or after the last record is not. A hand-built
+/// `clock = reset` model, which the parser refuses, is refused here too.
+#[cfg(feature = "survival")]
+#[test]
+fn an_ode_rtte_reset_inside_the_risk_window_is_coded() {
+    use crate::types::{EndpointLikelihood, EventType, ObsRecord, RtteClock, TteRecurrence};
+    let src = crate::test_models::ODE_9.replace("  cmt    = 2\n", "  cmt    = 2\n  type = rtte\n");
+    let mut model = parse_model_string(&src).expect("parse");
+    let pop_entering_at = |entry_time: f64, reset_times: Vec<f64>| {
+        let rec = |time, event_type| ObsRecord::Event { time, event_type, entry_time, cmt: 2 };
+        population_of(vec![Subject {
+            id: "1".to_string(),
+            doses: [0.0, 12.0, 24.0]
+                .map(|t| crate::types::DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0))
+                .to_vec(),
+            obs_records: vec![
+                rec(8.0, EventType::Exact),
+                rec(20.0, EventType::Exact),
+                rec(30.0, EventType::RightCensored),
+            ],
+            reset_times,
+            ..Default::default()
+        }])
+    };
+    let pop = |reset_times: Vec<f64>| pop_entering_at(0.0, reset_times);
+    let coded = |model: &CompiledModel, pop: &Population| {
+        crate::api::check_model_data(model, pop).into_iter().find(|d| d.code == "E_RTTE_RECORDS")
+    };
+    let want = "Subject '1': RTTE endpoint CMT=2 has an ODE-accumulated `hazard = ...` and an \
+                EVID=3/4 reset at TIME=14, inside its risk window. The reset zeroes the \
+                cumulative hazard, so the gaps across it cannot be scored. Drop the reset, or \
+                end the subject's records before it.";
+    let err = fit_refusal(&model, &pop(vec![14.0]), &model.default_params, &FitOptions::default());
+    assert_coded(&err, "reset", "E_RTTE_RECORDS", Some("event_model"), want);
+    assert_eq!(coded(&model, &pop(vec![14.0])).expect("check").message, want);
+    for t in [0.0, 31.0] {
+        assert!(coded(&model, &pop(vec![t])).is_none(), "a reset at {t} is outside the window");
+    }
+    // A reset at a window end counts (#3204 review round 2, mutant A): at an interior
+    // record (8), at the last record (30), and at a first record's entry (4).
+    for (entry, t) in [(0.0, 8.0), (0.0, 30.0), (4.0, 4.0)] {
+        let d = coded(&model, &pop_entering_at(entry, vec![t])).expect("a window end is inside");
+        assert!(d.message.contains(&format!("reset at TIME={t},")), "{}", d.message);
+    }
+    // The window starts at the first record's entry: a reset at 2 on a subject entering at 4
+    // precedes both reads of `H`, so it is not refused (#3600 review round 1, row 1).
+    assert!(coded(&model, &pop_entering_at(4.0, vec![2.0])).is_none(), "a reset before entry");
+    for ep in model.endpoints.values_mut() {
+        if let EndpointLikelihood::Tte { recurrence, .. } = ep {
+            *recurrence = TteRecurrence::Repeated { clock: RtteClock::Reset };
+        }
+    }
+    let d = coded(&model, &pop(Vec::new())).expect("a hand-built clock = reset is refused");
+    assert!(d.message.contains("`clock = reset`"), "{}", d.message);
+}
+
+/// The risk-window reset refusal is scoped to ODE-accumulated hazards: on an analytic-family
+/// RTTE endpoint the same reset at TIME=14 is not refused (#3204 review round 2, mutant B).
+#[cfg(feature = "survival")]
+#[test]
+fn an_analytic_rtte_reset_inside_the_risk_window_is_not_refused() {
+    use crate::types::{EventType, ObsRecord};
+    let src = std::fs::read_to_string("examples/rtte_exponential.ferx").expect("example");
+    let model = parse_model_string(&src).expect("parse");
+    let rec = |time, event_type| ObsRecord::Event { time, event_type, entry_time: 0.0, cmt: 2 };
+    let pop = population_of(vec![Subject {
+        id: "1".to_string(),
+        obs_records: vec![
+            rec(8.0, EventType::Exact),
+            rec(20.0, EventType::Exact),
+            rec(30.0, EventType::RightCensored),
+        ],
+        reset_times: vec![14.0],
+        ..Default::default()
+    }]);
+    let check = crate::api::check_model_data(&model, &pop);
+    assert!(check.iter().all(|d| d.code != "E_RTTE_RECORDS"), "{check:?}");
 }
 
 /// With two repeated-event endpoints both out of time order, `E_RTTE_RECORDS` names the
@@ -632,7 +696,7 @@ fn rtte_records_out_of_order_are_coded() {
 #[cfg(feature = "survival")]
 #[test]
 fn rtte_records_refusal_names_the_lowest_bad_cmt_on_every_compile() {
-    use crate::survival::endpoint_order_test_helpers::COMPILES;
+    use crate::model_tests::survival::endpoint_order_test_helpers::COMPILES;
     use crate::types::{EventType, ObsRecord};
     let src = "[parameters]\n  theta TVA(0.15, 0.001, 10.0)\n  theta TVB(0.10, 0.001, 10.0)\n\
                [event_model a]\n  cmt = 2\n  type = rtte\n  family = exponential\n  scale = TVA\n\
@@ -654,11 +718,7 @@ fn rtte_records_refusal_names_the_lowest_bad_cmt_on_every_compile() {
                 ]
             })
             .collect();
-        population_of(vec![Subject {
-            id: "1".to_string(),
-            obs_records,
-            ..Default::default()
-        }])
+        population_of(vec![Subject { id: "1".to_string(), obs_records, ..Default::default() }])
     };
     let message = |model: &crate::types::CompiledModel, pop: &Population| {
         let check = crate::api::check_model_data(model, pop);
@@ -694,12 +754,8 @@ fn binary_state_outside_zero_one_is_coded() {
     use crate::types::ObsRecord;
     let src = std::fs::read_to_string("examples/binary_logistic.ferx").expect("example");
     let model = parse_model_string(&src).expect("parse");
-    let state = |time: f64, state: usize| ObsRecord::DiscreteState {
-        time,
-        raw_time: time,
-        state,
-        cmt: 3,
-    };
+    let state =
+        |time: f64, state: usize| ObsRecord::DiscreteState { time, raw_time: time, state, cmt: 3 };
     let mut pop = population_of(vec![Subject {
         id: "1".to_string(),
         obs_records: vec![state(1.0, 0), state(2.0, 2)],
@@ -717,10 +773,7 @@ fn binary_state_outside_zero_one_is_coded() {
          ordinal endpoint (not yet supported).",
     );
     let check = crate::api::check_model_data(&model, &pop);
-    assert!(
-        check.iter().any(|d| d.code == "E_BINARY_STATE"),
-        "{check:?}"
-    );
+    assert!(check.iter().any(|d| d.code == "E_BINARY_STATE"), "{check:?}");
 }
 
 /// An undeclared state and decreasing times are `E_CTMM_RECORDS` on `markov_model`. An
@@ -733,12 +786,8 @@ fn ctmm_refusals_are_coded() {
     use crate::types::{EndpointLikelihood, ObsRecord};
     let src = std::fs::read_to_string("examples/ctmm_2state.ferx").expect("example");
     let model = parse_model_string(&src).expect("parse");
-    let state = |time: f64, state: usize| ObsRecord::DiscreteState {
-        time,
-        raw_time: time,
-        state,
-        cmt: 5,
-    };
+    let state =
+        |time: f64, state: usize| ObsRecord::DiscreteState { time, raw_time: time, state, cmt: 5 };
     let pop_with = |records: Vec<ObsRecord>| {
         population_of(vec![Subject {
             id: "1".to_string(),
@@ -748,12 +797,7 @@ fn ctmm_refusals_are_coded() {
     };
     let undeclared = pop_with(vec![state(1.0, 0), state(2.0, 7)]);
     assert_coded(
-        &fit_refusal(
-            &model,
-            &undeclared,
-            &model.default_params,
-            &FitOptions::default(),
-        ),
+        &fit_refusal(&model, &undeclared, &model.default_params, &FitOptions::default()),
         "undeclared state",
         "E_CTMM_RECORDS",
         Some("markov_model"),
@@ -762,12 +806,7 @@ fn ctmm_refusals_are_coded() {
     );
     let unsorted = pop_with(vec![state(2.0, 0), state(1.0, 1)]);
     assert_coded(
-        &fit_refusal(
-            &model,
-            &unsorted,
-            &model.default_params,
-            &FitOptions::default(),
-        ),
+        &fit_refusal(&model, &unsorted, &model.default_params, &FitOptions::default()),
         "unsorted times",
         "E_CTMM_RECORDS",
         Some("markov_model"),
@@ -781,10 +820,7 @@ fn ctmm_refusals_are_coded() {
 
     let mut no_ode = parse_model_string(&src).expect("parse");
     for ep in no_ode.endpoints.values_mut() {
-        if let EndpointLikelihood::Ctmm {
-            generator_states, ..
-        } = ep
-        {
+        if let EndpointLikelihood::Ctmm { generator_states, .. } = ep {
             generator_states.push(("central".to_string(), 0));
         }
     }
@@ -809,10 +845,7 @@ fn a_missing_data_path_is_coded() {
             "fit_from_files",
             crate::api::fit_from_files(path, None, None, None).expect_err("no data"),
         ),
-        (
-            "prepare_run",
-            crate::api::prepare_run(path, None).err().expect("no data"),
-        ),
+        ("prepare_run", crate::api::prepare_run(path, None).err().expect("no data")),
     ];
     for (entry, err) in &errs {
         assert_coded(err, entry, "E_DATA_PATH_MISSING", None, want);
@@ -907,4 +940,36 @@ fn run_model_simulate_survival_design_refusals_are_coded() {
         ),
         "{err}"
     );
+}
+
+/// #3025: `optimizer = auto` on a mixture is NLopt L-BFGS on the exact mixture gradient for
+/// every method (Laplace, FOCE, FOCEI), the same as a single population; an explicit
+/// `bobyqa` is honoured. One rule in `resolve_outer_optimizer`, keyed on the model.
+#[test]
+fn mixture_auto_resolves_to_lbfgs_for_every_method_and_explicit_bobyqa_is_honoured() {
+    use crate::api::fit::stage_optimizer_request;
+    use crate::estimation::outer_optimizer::resolve_outer_optimizer;
+    use crate::types::Optimizer;
+    let mix = parse_model_string(MIXTURE).expect("parse");
+    let single = parse_model_string(ONE_CPT_IV).expect("parse");
+    let resolve = |m: &CompiledModel, method, req| {
+        let request = stage_optimizer_request(method, req);
+        resolve_outer_optimizer(request, m, m.mixture.is_some(), true).0
+    };
+    // The single-population control resolves the same way.
+    assert_eq!(resolve(&single, EstimationMethod::Laplace, Optimizer::Auto), Optimizer::NloptLbfgs);
+    for method in [EstimationMethod::Laplace, EstimationMethod::Foce, EstimationMethod::FoceI] {
+        assert_eq!(
+            resolve(&mix, method, Optimizer::Auto),
+            Optimizer::NloptLbfgs,
+            "{method:?}: a mixture under `auto` is L-BFGS whatever the method"
+        );
+    }
+    for method in [EstimationMethod::Laplace, EstimationMethod::FoceI] {
+        assert_eq!(
+            resolve(&mix, method, Optimizer::Bobyqa),
+            Optimizer::Bobyqa,
+            "{method:?}: an explicit bobyqa is honoured"
+        );
+    }
 }

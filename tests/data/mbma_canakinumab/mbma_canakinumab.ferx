@@ -7,11 +7,9 @@
 # fresh in the ferx DSL from the model's equations. 9 studies, 15 arms, 140
 # longitudinal ACR20 responder proportions.
 #
-# THE DATA ARE NOT IN THIS REPOSITORY and may not be redistributed (the article
-# is CC BY-NC-ND 4.0; #1913). Provision them locally with
-#   python3 tools/mbma_canakinumab_fetch.py
-# which writes the git-ignored data/external/mbma_canakinumab.csv. The anchor
-# test is tests/mbma_canakinumab_case_study.rs.
+# The data are mbma_canakinumab.csv beside this file, committed by permission
+# of the authors; source, licence and derivation in NOTICE.md. The anchor test
+# is tests/mbma_canakinumab_case_study.rs.
 #
 # The bounded-endpoint MBMA weighting, three pieces:
 #

@@ -57,10 +57,32 @@ Two cases where the objective alone is the wrong guide, both changed in #2093:
 
 #### A start next to the mode {#inner-loop-near-mode}
 
-A warm start is often close to the mode of the previous outer evaluation, a few `inner_tol` from the new one. Two rules keep BFGS finishing from there, rather than handing the subject to the Nelder–Mead fallback (#2270). Both apply to exact objectives only; an ODE objective keeps the rules above.
+A warm start is often close to the mode of the previous outer evaluation, a few `inner_tol` from the new one. Two rules keep BFGS finishing from there, rather than handing the subject to the Nelder–Mead fallback (#2270). Both apply to exact objectives; the second also to an ODE objective while every gradient its search has taken is exact, none from finite differences, unless the kink escape [below](#inner-loop-kinks) is armed: that escape runs from the stall stop, which verified steps would carry the search past (#3282). Otherwise an ODE objective keeps the rules above.
 
 - **A short step still teaches curvature.** BFGS updates its metric from each accepted step's pair $(s, y)$ when $s^\top y > 10^{-12}$, *or* when $s^\top y > 10^{-8}\lVert s\rVert\lVert y\rVert$. Near the mode $s^\top y \approx \lambda\lVert s\rVert^2$ is tiny for every step, so the absolute test alone stopped updating the metric, and the search zigzagged to `inner_maxiter`. On `examples/warfarin` the inner objective evaluations fell from 143,927 to 18,424 with both rules, and the BFGS failures from 63 to 2. With every IOV warm start at the previous mode (η̂, κ̂), as #2271 makes it, `nested_levels_3` had 24 such failures and went from 100,960 to 16,879 evaluations. An ODE objective keeps the absolute test only: there a short step's $y$ is the solver's noise, which the relative test would admit as curvature.
-- **On an exact objective, the gradient verifies a step the objective cannot resolve.** When a step's predicted gain is below $10^{-11}(1+|f|)$, the same verification as at an ODE's noise floor runs first: the full step is taken when it keeps the objective within that resolution and at least halves the gradient norm. Otherwise the line search runs as before. This only accepts steps. The solve still counts as converged only at $\lVert\nabla_\eta\rVert < \texttt{inner\_tol}$.
+- **The gradient verifies a step the objective cannot resolve.** When a step's predicted gain is below $10^{-11}(1+|f|)$, the same verification as at an ODE's noise floor runs first: the full step is taken when it keeps the objective within that resolution and at least halves the gradient norm. Otherwise the line search runs as before. This only accepts steps. On an exact objective the solve still counts as converged only at $\lVert\nabla_\eta\rVert < \texttt{inner\_tol}$; on an ODE objective the stall stop above still applies once the steps stop verifying.
+  On an ODE objective with the exact gradient, the line search used to backtrack such a step to a near-zero length, which the objective could not tell from no move, and the stall stop fired. A warm re-solve after the mode moved by $7 \times 10^{-7}$ (a transit + IOV model on its ODE twin, `ode_reltol = 1e-10`) stopped $1.4 \times 10^{-8}$ short of the mode in η, a first-order error in the FOCEI objective. With the verified steps it converges to $\lVert\nabla_\eta\rVert < 10^{-12}$, $2 \times 10^{-14}$ from the mode. On the bundled nonlinear ODE examples the final OFV moved by at most $8 \times 10^{-11}$, at the same run time. A finite-difference gradient carries the solver's noise, so a search that has taken one — under `gradient = fd`, or at a point the exact gradient declines — keeps the line search.
+
+#### A kink in the individual objective {#inner-loop-kinks}
+
+A prediction clipped at a threshold (`y = if (x - TH < 0) 0 else x - TH`) puts a kink in a subject's individual objective wherever a record crosses it, and the inner search can go wrong there in two ways (#3159).
+
+- **A stall on a kink's valley floor.** BFGS arrives on the kink, where the gradient is large and points across the valley, and every step along the valley gains less than the objective-stall stop treats as flat. The stop certifies that point at $\lVert\nabla\rVert \approx 10$, up to 0.175 above the minimum of the individual objective, with nothing flagged. A large gradient is not what is wrong: the *minimum* of such an objective is itself a kink minimum, also certified at a large gradient. So, when the stall stop of an ODE model's search fires at $\lVert\nabla\rVert \ge 1$ (the noise floor of a smooth ODE objective is at most about $6 \times 10^{-3}$), the gradients at the point and at $\pm 10^{-5}$ along each axis are taken, and their convex hull is asked whether it contains zero (gradient sampling, Burke–Lewis–Overton). If it does, the point is a minimum and is certified as before. If not, the hull's minimum-norm element is a descent direction along the valley; the search steps along it and restarts. It runs by default only on a model with a kink on its prediction path: an `if`, `min`, `max`, `clamp`, `abs`, `floor`, `ceil` or `round` that reads a random effect or a state, in `[individual_parameters]` or a `y` readout (#3210). `inner_kick = true` runs it on every model. A smooth ODE objective can stall there too: in a one-η flip-flop transit fit the escape moved 55 of 390 solves by up to 0.75, back and forth between outer evaluations, so BOBYQA could not settle. An `[odes]` switch or an η on a dose time is a kink it does not detect; a closed-form model has no stall stop.
+- **A second mode a barrier away.** A record that crosses the threshold between two points makes a second local minimum close to the first (0.011 away in the fixture) that no descent from the incumbent reaches. A kicked solve kicks each informative coordinate (at most 16, widest prior first) by $\pm 0.25$ prior standard deviations and keeps a descent of at most 12 iterations from each when it ends lower by more than $10^{-9}$; a subject with one mode ends where it started. The search's solves kick too: kicked in the final pass only, a fit's final EBE check (#833) reported the search's unkicked EBE, which scores lower on OFV (the log-determinant jumps at the kink). `inner_kick` says where (#3219): `auto`, the default, where the escape runs by default, except in the `W_ODE_OFV_NOT_SETTLED` re-score (it tests tolerance, not modes), so no other model changes; `true` in every solve that reads it, any model, 2-20× on fast ODE examples without a kink; `false` never (the escape still runs). AGQ's FD salvage, IMP, IMPMAP and `suggest_start` do not read it yet (#3395); a FOCE mixture's class solves do.
+
+On the fixture of #3159 (40 subjects, one subject objective each), 4 subjects ended 0.175, 0.165, 0.055 and 0.032 above the minimum; with both, none does. Fitted (6 subjects, `tests/fixtures/clipped_decay`, Linux), the default reaches OFV −4844.3147 converged under bfgs and lbfgs; `inner_kick = false` ends unconverged, bfgs there with `W_EBE_START_DEPENDENT`, lbfgs 2.66 above. The reported EBE being the lower mode moves a flagged model's OFV against `false`: at `maxiter = 0`, FOCE −4826.219 → −4825.744, Laplace +0.477. The OFV of a fit with an EBE on a kink depends on which side it lands: the FOCE log-determinant jumps there, so the individual objective, not the OFV, is what is minimised. Two multi-start starts whose `ETA_TH` variance collapsed still end unconverged (measured before #3219).
+
+##### A cold re-solve on the other side of the kink {#inner-loop-kink-cold-side}
+
+The verified stop of an NLopt fit re-solves the EBEs cold and treats a materially worse cold OFV as start dependence, which sends the stop to a restart ([verified stops](optimizers.qmd#gradient-stop-verification)). At a kink the cold search can stop a hair from the held EBE on the other side of it: the FOCE term jumps while the mode does not move (#3578). So a subject whose cold term differs from its held one by more than $10^{-3}$, either way, keeps its held EBE when all of these hold: the warm verification legs ended on an NLopt tolerance stop (`FTOL_REACHED`, `XTOL_REACHED` or `SUCCESS`, not a budget), the two EBEs score within $10^{-3}$ of each other in the individual objective (as $-2\log L$, either way), and that objective has no barrier on the segment between them (7 interior samples, none more than $10^{-3}$ above the higher end). Neither side's term is the FOCE term at the mode, which the linearisation does not define on a kink, so where the cold solve judges the held EBEs (here, and in the final checks below) the held one is kept in both directions (#3588): it is the term the estimates minimise, and a cold search's last digits move neither the OFV nor the verdict. A lower cold term on the held mode is no lower mode and does not count toward a [basin shift](#cold-solve-better). A second mode, a barrier away, still reads worse; so does a cold descent that stopped short of the mode, and a held EBE the cold one beats in the individual objective, since neither is at its mode. A subject given its held EBE back is not named in the cold solve's `W_EBE_NOT_STATIONARY` warning, which described the cold search; it stays named in the screen warning (#2013), since the held EBE is at the mode the screen found and the descent from η = 0 still stops short of it (#3588). The `W_EBE_START_DEPENDENT` messages that print the cold objective say how many subjects it gave back. The rule does not run under Laplace/AGQ, under non-interaction FOCE with a prediction-dependent error model (whose search holds the variance at $R^0$), or with `block_sigma` correlations estimated away from their declared values: there its two objectives are not the fit's. On `tests/fixtures/clipped_decay` with `inner_kick = true` (macOS arm64), the cold re-solve of one subject stopped $1.2 \times 10^{-3}$ from its held EBE, 8.20 worse in its term and $1.6 \times 10^{-4}$ in the individual objective. That cost two restarts and a start probe that ended at the same OFV, −4844.314733, in 342 outer iterations.
+
+The collapse and rail completions re-score the stop the same cold way before they probe it ([variance collapse](optimizers.qmd#variance-collapsed-below-start)), so the re-score gets the same test of one mode, at the stop's own θ and not for a mixture: a subject it found on the stop's EBE but scored worse keeps the stop's EBE, and the re-score drops by exactly the difference between that subject's two terms. Only that direction: the re-score is the baseline the probes, cold too, are read against, and a probe that lands on a kink's lower side must not read as downhill of a re-score lifted to the higher one. The warm-leg condition has no counterpart there, since the stop has already been reported. On the same fit the re-score read −4836.111153 against a probe at −4844.314030, and the completion resumed a run that ended at the stop's OFV. With both, the fit converges in 95 outer iterations at the same OFV, against 74 without kicks. On Linux, the reference platform, the cold re-solve of that fit does not cross the kink, and the four `clipped_decay` cases take the same iterations to the same OFV with and without the rule.
+
+The final EBE check of Gauss–Newton and the trust region, which compares a cold re-solve with the optimizer's own EBEs at the final estimates ([Gauss–Newton convergence](gauss-newton.qmd#convergence); the trust region runs the same check, #2097), applies the same test against those EBEs, with no tolerance-stop condition, since they are the final estimates' own (#3588): a same-mode subject is not named in `W_EBE_START_DEPENDENT` and, under the trust region, is not reported at its cold term, higher or lower; a lower one no longer demotes the fit as a basin shift. On Linux this changes no `clipped_decay` result; a start probe's Gauss–Newton restart there had read one subject's 6.49 kink gap as start dependence, in a warning the probe does not report. With such a subject given back, a real lower cold mode in another subject is no longer masked by it, and is reported as a basin shift (#1565).
+
+##### Stalls the escape does not check {#inner-loop-unchecked-stalls}
+
+The stall escape does not run on every stall: not without an analytic inner gradient (under `gradient = fd`, or on a model outside its scope), where its gradient samples would carry the solver noise the stall stop tolerates, not on a model with no detected kink unless `inner_kick = true`, not on the multi-start's screen and twin-seed descents, and not once 25 escapes are spent. A subject the stop certifies at a raw $\lVert\nabla\rVert \ge 1$ in one of those cases, or whose escape samples were not finite, or where the escape skipped the check because the step into the stall started at a small gradient, is named in `W_EBE_NOT_STATIONARY` (#3205). An escape that finds no lower point certifies as before. The EBEs may then sit above their minima: with `gradient = fd` on the fixture of #3159, subject 17 ends 4.6e-3 from its minimum, against 4.2e-6 under the analytic gradient. At an estimating fit's end the warning follows the reported EBEs: a subject is named for a stall in the cold re-solve while its reported EBE is at that solve's mode, unless a final check gave it back the optimizer's EBE at that mode ([kink cold side](#inner-loop-kink-cold-side), #3578, #3588), and for one in the re-solve seeded at the optimizer's EBEs where that re-solve's EBE replaced the cold one; a stall in the optimizer's own EBEs is not tracked (#3560). Where the model supports an analytic inner gradient, refit without `gradient = fd` and with `inner_kick = true`; once the 25 escapes are spent, more cannot help. On a smooth model under `gradient = fd` the stall can be the gradient's noise rather than a kink: `mm_oral` under `gradient = fd` names 4 subjects.
 
 #### Where the residual variance is taken {#inner-loop-residual-variance}
 
@@ -132,14 +154,16 @@ The `gradient:` banner and the `gradient_method_inner` field describe the **inne
 The two can disagree. A subject no recorder serves — an out-of-scope ODE dose event, or any subject whose inner Hessian is not positive-definite at the trial point — is salvaged individually, while the model as a whole stays in scope and keeps reporting `analytic`. Since #1154 that mismatch is stated rather than left to be inferred from the run time:
 
 ```
-1 of 32 subjects could not be given the exact analytic outer gradient during this fit
-(e.g. subject 7) (1 with an inner Hessian at the EBE that was singular, or indefinite
-at an EBE that was not stationary (an EBE off a strict mode), at some trial point) and
-used fixed-EBE outer gradients, which omit the EBE-response term the analytic gradient
-carries. If the fit stalls, `reconverge_gradient_interval = N` restores the reconverged
-gradient every N-th evaluation. The reported outer gradient method is the model-level
-route, not the per-subject one.
+1 of 32 subjects could not be given the exact analytic outer gradient at the EBE the
+optimizer held during this fit (e.g. subject 7) (1 with a shape no analytic recorder
+serves, or a recording that failed or came back non-finite at some trial point) and used
+reconverged finite-difference outer gradients because no analytic recorder serves them:
+recording their exact derivatives failed, as it will at every parameter point. Those
+gradients include the EBE-response term but are slower. The reported outer gradient
+method is the model-level route, not the per-subject one.
 ```
+
+A fit in which every declined subject was served exactly at its re-solved EBE (below) has no fallback to report and emits no warning. The consequence sentence is chosen per subject from what actually ran: reconverged finite differences (structural, or the exact route failed too), the exact gradient at the re-solved EBE (named only beside another group), or zero (the subject was repelled, or the blown-up-trial guard dropped it).
 
 The parenthesis counts the declined subjects by cause (#2713), one clause per cause:
 
@@ -148,40 +172,22 @@ The parenthesis counts the declined subjects by cause (#2713), one clause per ca
 
 The counts cover every trial point of the fit, including rejected ones. A subject that declined for both causes is counted under each, so the counts can add up to more than the declined total.
 
-#### When the optimizer stops short {#outer-stop-report}
-
-When a gradient-driven outer optimizer (L-BFGS, SLSQP, MMA, BFGS) stops without converging, the fit adds a warning about the gradient at the reported estimates (#2713). It counts the subjects whose outer gradient there is the fixed-EBE fallback and says how far the gradient the fit used is from the exact one, in which those subjects are reconverged:
-
-```
-The outer optimizer stopped without converging (#2713). At the reported estimates 3 of
-40 subjects carry fixed-EBE outer gradients, and the gradient the fit used there is
-12.346% off the exact one. Unless the stop was the evaluation budget, test whether that
-caused it by rerunning with `reconverge_gradient_interval = 1`: if the stop goes away,
-the fallback was the cause; if it stays, look at the objective: EBEs that change mode
-between nearby estimates, or a kink in the model such as `if`, `abs` or `max`.
-```
-
-When no subject carries the fallback there, the warning says the final gradient is exact and points at the objective instead. The fallback can still have biased the gradient at a line-search trial point, so this rules it out only at the reported estimates. A fit that ran out of its evaluation budget gets the report too, beside its own budget warning; there the budget is the cause, and the report only says whether the final gradient was exact.
-
-The check costs one population outer gradient plus, for each subject on the fallback, one held-EBE and one reconverged finite-difference gradient. It is skipped for IOV models and under `reconverge_gradient_interval = 1`, where every declined subject is already reconverged; under AGQ/Laplace and for mixture models, which assemble their gradient elsewhere; and for a model off the analytic outer gradient (`gradient = fd`, or out of its scope), whose gradient is finite differences throughout. Under `reconverge_gradient_interval` above 1 the report measures the held-EBE gradient, the one the fit used on the evaluations the schedule does not reconverge; the last evaluation may have been one it does.
-
 #### What a declined subject is charged {#declined-subject-salvage}
 
-The salvage follows the [`reconverge_gradient_interval`](#gradient-accuracy-vs-cost-reconverged-ebes) schedule like every other fixed-EBE gradient (#1529): a declined subject gets the gradient at its **held** EBE — `2·n_free` evaluations of that one subject, no inner re-solve — and an evaluation the schedule reconverges re-solves every subject's EBE anyway. Before #1529 a declined subject was always charged a reconverged finite-difference gradient (`2·n_free` full EBE solves) whatever the setting. Because declines depend on the trial point, a blown-up line-search trial could send most of the population down that path at once: on a 55-subject parent–metabolite ODE model, 46 subjects declined at one such trial, about 1,200 EBE solves for a single gradient and 82% of the fit's wall time.
+A subject the analytic gradient declines at a trial point is never given a held-EBE gradient, which omits the EBE-response term $\tfrac12\,\partial_\eta\log|\tilde H|\cdot\mathrm d\hat\eta/\mathrm dx$ and so biases every step it enters (#1529, #3004). It takes one of two gradients, both of which carry that term:
 
-The held-EBE gradient differentiates the same per-subject objective the fit reports. Where a closed form would miss a term of it — a θ-dependent residual magnitude, `block_sigma` correlations, M3, IIV on residual error — it is a central difference of that objective instead. A declined subject that is **repelled** at the trial point (its objective is the `1e20` sentinel) contributes a zero gradient: the population objective there carries the sentinel, so no line search accepts the point and its gradient is never used to take a step. If the held-EBE gradient comes back non-finite at a usable objective, that subject alone falls back to the reconverged gradient.
+- **Exact, at a re-solved EBE.** The subject's EBE is re-solved at the trial point (warm from the held one, at the finite-difference stencil's tight tolerance) and the adjoint is run there: one inner solve and one adjoint pass. This serves a decline that is a property of the point, such as an inner Hessian that is not positive definite at an EBE off its mode. Under IOV the re-solve is the joint $(\hat\eta, \hat\kappa)$ mode. Beside subjects that did fall back, the warning says so: `were re-solved to their EBEs at the trial point and given the exact analytic gradient there`. The re-solved mode is handed back to the EBE store as a polished mode is, so the next evaluation starts there and the subject does not decline again from the same off-mode $\hat\eta$.
+- **Reconverged finite differences.** Where the adjoint declines the subject at the re-solved EBE too, and for a **structural** decline (one the subject takes at every parameter point because its exact recording fails, #1536), the gradient is the central difference of the subject's objective with its EBE re-solved at every probe (`2·n_free` warm solves). A structural subject skips the exact attempt, since it would fail again. On a 31-subject fluconazole model with paired total/unbound rows, L-BFGS stalled at OFV 807.9 on the held-EBE gradient against 738.0 with the reconverged one (NONMEM: 734.6). The warning names the two cases separately.
 
-One kind of decline is exempt from the schedule: a **structural** one, which the subject takes at every parameter point rather than at an occasional trial (#1536). Since #2786 no supported data shape is outside the recorders' scope, so that means a subject whose exact recording fails: the failure depends on the model and the data alone, so it recurs at every parameter point and such a subject is never analytic. The held-EBE gradient would then be the only gradient it ever contributes, and its missing EBE-response term biases every step rather than a few. On a 31-subject fluconazole model with paired total/unbound rows, L-BFGS stalled at OFV 807.9 on the held-EBE gradient against 738.0 with the reconverged one (NONMEM: 734.6). Structural declines therefore take the reconverged gradient whatever `reconverge_gradient_interval` says. The one exception is the blown-up-trial guard (#1520): under SLSQP or MMA, a trial that guard skips gets a zero contribution from a structural decline too, at a point the optimizer rejects anyway. The warning names structural declines separately: `used reconverged finite-difference outer gradients because no analytic recorder serves them`. (Before #2093 the structural cause was a cross-row residual covariance combined with a feature the dense assembly did not cover; the adjoint's kernel scores every such combination itself.)
+A declined subject that is **repelled** at the trial point (its objective is the `1e20` sentinel) contributes a zero gradient: the population objective there carries the sentinel, so no line search accepts the point and its gradient is never used to take a step. The warning names it as `contributed no gradient at the trial points where they declined`. The blown-up-trial guard (#1520) applies before either gradient, [below](#blown-up-trial-salvage).
 
-A subject with a cross-row residual covariance takes the **exact analytic gradient of the dense-`R` objective** (#1960; since #2093 from the adjoint's likelihood kernel), under both FOCEI and FOCE. For FOCEI that is the same Laplace marginal, with `H̃ = JᵀR⁻¹J + ½B + Ω⁻¹` and `B_kl = tr(R⁻¹M_kR⁻¹M_l)`; for FOCE the Sheiner–Beal marginal with `R̃ = JΩJᵀ + R⁰`. Either is differentiated along every θ, Ω, σ and ρ coordinate together with its EBE response in one reverse sweep, so no EBE is re-solved and no difference is taken. The kernel scores a paired `block_sigma` and `correlation cs|ar1|car1` blocks on closed-form and ODE models, with IOV κ (#2101) and `iiv_on_ruv`; a subject with censored (M3) or FREM rows is scored row by row with the live correlated variance, as production scores it. On the 31-subject fluconazole model above, where every subject is paired, the reconverged gradient was about 81% of the fit's time. With the dense assembly the FOCEI fit takes 1.9 s instead of 23.9 s, and FOCE 4.5 s instead of 36.2 s, at the same OFV (Linux arm64, one thread).
-
-IOV models (`kappa`/`block_kappa`) always reconverge and ignore `reconverge_gradient_interval`, so a declined IOV subject still takes the reconverged gradient, and the warning says so: `used reconverged finite-difference outer gradients; their results are correct but slower`. A fit with a `profile`d θ level block does the same for every decline, IOV or not, because its optimizer stops short on a gradient without the EBE-response term (#2136). It reports its declines with the same warning and that sentence, or the structural one when every decline is structural. Before, a profiled fit never reported them.
+Because the gradient at the reported estimates is then exact for every subject served at a re-solved EBE, `final_gradient_source` reads `analytic` there; it reads `finite_difference` only when a subject took the finite-difference route.
 
 #### How declines are counted {#how-declines-are-counted}
 
 The count is **recorded as the fit runs**, from the gradient evaluations that actually happened — not predicted by probing the provider at some chosen parameter point. That distinction is load-bearing, because a decline is not purely a property of the subject's records: the separability check on modeled infusion windows reads the *resolved* durations and lag times, so a subject can decline at `η = 0` and be served at its EBE. A probe would announce a fallback that never occurred.
 
-Recording also means the warning is self-gating. A derivative-free BOBYQA fit (including a `[mixture]` model left on `optimizer = auto`, which resolves to BOBYQA), a Gauss-Newton or trust-region fit, a `reconverge_gradient_interval = 1` fit that forces the reconverged gradient on every evaluation, and an `outer_maxiter = 0` evaluation-only run never select the analytic branch for the optimizer, so they have nothing to record and say nothing. The one outer gradient most of them do evaluate — the flat-θ pre-flight check at the start estimates — keeps its own record, which is discarded. Conversely, any recorded decline is by construction a mismatch with the model-level label — including when *every* subject declines, which is the case that label gets most wrong.
+Recording also means the warning is self-gating. A derivative-free BOBYQA fit (including a `[mixture]` model on `optimizer = auto` without an analytic outer gradient, which resolves to BOBYQA as a single population does), a Gauss-Newton or trust-region fit, a `reconverge_gradient_interval = 1` fit that forces the reconverged gradient on every evaluation, and an `outer_maxiter = 0` evaluation-only run never select the analytic branch for the optimizer, so they have nothing to record and say nothing. The one outer gradient most of them do evaluate — the flat-θ pre-flight check at the start estimates — keeps its own record, which is discarded. Conversely, any recorded decline is by construction a mismatch with the model-level label — including when *every* subject declines, which is the case that label gets most wrong.
 
 #### Declines at a non-positive-definite inner Hessian {#declines-at-a-non-pd-inner-hessian}
 
@@ -191,13 +197,13 @@ That gate looks one degree too strict, because $-H^{-1}M$ needs $H$ only **nonsi
 
 This was measured rather than assumed ([#1513](https://github.com/FeRx-NLME/ferx-core/issues/1513)). Substituting a full-pivot LU makes a 100-subject transit-absorption fit 12% faster and eliminates all 16 of its declines, but over those 16 events the resulting gradient disagrees with the reconverged finite-difference one by a median relative $0.378$ — against a $1.4 \times 10^{-3}$ noise floor measured on the *same fit's* positive-definite subjects — and points in a near-orthogonal direction (cosine $0.032$) at the worst of them. The $H$ matrices are well conditioned throughout, so that is the broken precondition, not a numerical artifact. The fit still lands at the same optimum, which is exactly why an OFV comparison cannot settle a question like this one.
 
-The practical reading for a user: a `gradient:` banner of `analytic` together with a per-subject fallback warning means some subjects' inner loops are finishing away from their optimum, not that ferx is being needlessly cautious. Those subjects get the held-EBE gradient (the reconverged one under IOV) at those points.
+The practical reading for a user: a `gradient:` banner of `analytic` together with a per-subject fallback warning means some subjects' inner loops are finishing away from their optimum, not that ferx is being needlessly cautious. Those subjects get the exact gradient at a re-solved EBE (reconverged finite differences if that fails too) at those points.
 
 #### Why an inner loop finishes away from its optimum {#inner-loop-noise-floor}
 
 "Finishing away from the optimum" has a specific, fixable cause on closed-form absorption models, found by instrumenting every one of the 19,924 inner solves in the fit above ([#1519](https://github.com/FeRx-NLME/ferx-core/issues/1519)).
 
-A transit or inverse-Gaussian closed form is valid only while absorption outruns elimination ($k_e < K_{tr}$ for transit, $k_e < 1/(2\,\mathrm{MAT}\,\mathrm{CV}^2)$ for IG). Outside that domain — the flip-flop regime — ferx reroutes the subject to the model's ODE twin, which is valid in both regimes. The reroute is a function of $(\theta, \eta)$, not of the subject's records: a fit can start in-domain and closed-form, and walk across the abscissa as $\theta$ moves. From that point on, that subject's individual objective is an adaptive RK45 integration, and so carries the solver's local-error noise floor.
+An inverse-Gaussian closed form is valid only while absorption outruns elimination ($k_e < 1/(2\,\mathrm{MAT}\,\mathrm{CV}^2)$); so was a transit one ($k_e < K_{tr}$) until [#3258](https://github.com/FeRx-NLME/ferx-core/issues/3258), which serves every rate in closed form, and the measurements below are of that earlier transit reroute. Outside that domain — the flip-flop regime — ferx reroutes the subject to the model's ODE twin, which is valid in both regimes. The reroute is a function of $(\theta, \eta)$, not of the subject's records: a fit can start in-domain and closed-form, and walk across the abscissa as $\theta$ moves. From that point on, that subject's individual objective is an adaptive RK45 integration, and so carries the solver's local-error noise floor.
 
 The inner loop already has the right response to a noisy objective — the objective-stall stop, which accepts a point whose objective has flattened and whose gradient has stopped improving, instead of chasing a `gnorm < inner_tol` target that solver noise makes unreachable. Until #1519 that stop was keyed on the *subject-static* reroutes only (a time-varying covariate, a `TIME` reference, IOV), so it stayed off for every flip-flop-rerouted subject. The measured consequence, on `examples/one_cpt_transit.ferx` + `data/datsim_oral.csv`:
 
@@ -212,7 +218,7 @@ What this does **not** do is make the declines go away: 16 decline events before
 
 #### The salvage is not bought at a blown-up trial point {#blown-up-trial-salvage}
 
-A reconverged salvage — every declined subject before #1529, and still every declined IOV subject — costs `2·n_free` warm EBE re-solves for one subject, and much of that spend used to land on trial points the optimizer was about to reject anyway — line-search steps whose objective sits thousands to $10^{15}$ units above the incumbent ([#1520](https://github.com/FeRx-NLME/ferx-core/issues/1520)). Since #1520 a declined subject at such a point contributes nothing to the outer gradient there instead of buying the salvage, and the warning above says how many salvages were skipped.
+A reconverged salvage — every declined subject before #1529 — costs `2·n_free` warm EBE re-solves for one subject, and much of that spend used to land on trial points the optimizer was about to reject anyway — line-search steps whose objective sits thousands to $10^{15}$ units above the incumbent ([#1520](https://github.com/FeRx-NLME/ferx-core/issues/1520)). Since #1520 a declined subject at such a point contributes nothing to the outer gradient there instead of buying the salvage, and the warning above says how many salvages were skipped.
 
 Two gates, both required, both in the same units — excess of a `−2LL` over its value at the reference point, per observation:
 
@@ -235,19 +241,21 @@ Measured on the bundled examples: under SLSQP, every fit on which the guard fire
 
 ### Analytic scope: models and readouts {#analytic-scope-models-and-readouts}
 
-The analytic route serves the analytical 1-/2-/3-cpt PK models and — since #410 — in-scope user-`[odes]` models (via the compiled per-subject plans over the ODE solver), including multi-endpoint **per-CMT** Form-C readouts (`y[CMT=N] = …`, since #439) and Form-C readouts that reference a θ/η **directly** (e.g. `y = central/V1 * (1 + ETA_CL) + TVBASE`, since #486 — each bare θ/η in the readout is desugared into a hidden individual parameter so its `∂y/∂θ`/`∂y/∂η` rides the same individual-parameter sensitivity chain; a readout referencing a neural-network output still falls back to FD).
+The analytic route serves the analytical 1-/2-/3-cpt PK models and — since #410 — in-scope user-`[odes]` models (via the compiled per-subject plans over the ODE solver), including multi-endpoint **per-CMT** Form-C readouts (`y[CMT=N] = …`, since #439) and Form-C readouts that reference a θ/η **directly** (e.g. `y = central/V1 * (1 + ETA_CL) + TVBASE`, since #486 — each bare θ/η in the readout is desugared into a hidden individual parameter so its `∂y/∂θ`/`∂y/∂η` rides the same individual-parameter sensitivity chain; a readout referencing a neural-network output or a generated network weight is served too, the weights being θ leaves of the plan).
+
+An `[odes]` RHS with a `max`, `min` or `if` on a state (e.g. `CE = max(eff, 0)`) is analytic too, on both loops: the compiled plan records both arms and the condition as data, so its gradient is exact for the arm that holds at each evaluation (#3350; before, every such subject's plan failed and the fit ran on finite differences with `W_PLAN_FD_FALLBACK`).
 
 A structural parameter that reads the **event-time built-in** `TIME`/`time` (a NONMEM `$PK IF (TIME.GE.45) CL=…` time-dependent switch) is analytic since #486 too: the per-event time is threaded into the same event-driven walk (recorded into the compiled plan) used for time-varying covariates, so its `∂f/∂θ`/`∂f/∂η` are exact rather than finite-differenced — covering **closed-form** (non-IOV and IOV — each occasion's stacked `[η_bsv, κ]` seeding is evaluated at the event time) and **ODE** (non-IOV and IOV) models alike. `TIME` composes with the other event-driven-walk features too: a direct `pk(...=TIME)` mapping (desugared into a synthetic individual parameter, #486), a built-in absorption **input-rate forcing** (the walk carries `R_in` alongside the per-event time, #486), and a non-zero ODE **`init(...)` baseline** (the walk seeds the init state, #486) — none of these remains a `TIME`-specific fallback.
 
 Separately, an `[odes]` RHS that reads the **`TAD` built-in while the model carries an estimated lagtime** is analytic on both loops and under IOV since #1070. `TAD`'s anchor is the dose's *lagged arrival*, so it moves with the lagtime: it is threaded through the sensitivity walks as a dual carrying `∂TAD/∂ALAG = −1`, rather than lifted into the RHS as a constant. While it was lifted, that term was missing from the analytic chain everywhere the trajectory is integrated — not merely at a dose event. Predictions were unaffected — only the gradient (the closed-form route had a *value* defect for the same built-in, fixed separately in [#1124](https://github.com/FeRx-NLME/ferx-core/issues/1124); such models now always integrate) — but FOCEI builds its `h` matrix from that gradient, so the error reached the reported OFV: 66%–68% on the lag axis against finite differences of the production predictor, and 0.176 OFV against NONMEM where the fixed route now agrees to 0.0004 (`nonmem_anchor/tad_lag_*`). The anchor also carries its jet **before the first dose arrives**, where both ODE predictors anchor the pre-arrival window at the subject's first arrival (#1073) and an `init(...)` baseline gives that window live state. Neighbouring cells are unchanged because they never carried the term: `TAFD` anchors at the *unlagged* first dose time, a per-route absorption lag does not move the `TAD` anchor at all, and a literal constant lagtime carries no derivative — all three were exact before and remain so.
 
-`TAD` combined with a **steady-state** dose is analytic too when the SS dose carries no lagtime: the dual run-in replays production's per-window clocks (`TAD` from each cycle's pulse, an infusion's quiet window continuing at `T_inf`), so its cycle recurrence is the value path's. Under a *lagged* SS dose, and for any RHS reading `TIME`/`T`/`TAFD` under SS, the subject stays on FD (the steady-state rule above).
+`TAD` combined with a **steady-state** dose is analytic too when the SS dose carries no lagtime: the dual run-in replays production's per-window clocks (`TAD` from each cycle's pulse, an infusion's quiet window continuing at `T_inf`), so its cycle recurrence is the value path's. A lagged SS dose and an RHS reading `TIME`/`T`/`TAFD` under SS are analytic as well: the dual run-in replays production's per-window clocks.
 
 ### Analytic scope: likelihood and scaling {#analytic-scope-likelihood-and-scaling}
 
 #### LTBS {#analytic-scope-ltbs}
 
-**Log-transform-both-sides (LTBS)** on *analytical* models is now analytic on **both** loops for the plain closed-form path — the inner EBE gradient applies the same `g = ln(f)` jet as the outer since #665, with the covariance step reconverging the EBEs tighter (`cov_inner_tol`, default `min(inner_tol, 1e-8)`) and, for a closed-form LTBS fit, the fit's inner loop tightened to at least `1e-6` so the standard errors of weakly-identified variances are reproducible. Both tightenings follow the analytic inner gradient rather than the model shape, so a closed-form LTBS fit that also carries `[iov]` takes them too (#486) — its inner loop runs the same `ln(f)` jet and carries the same sensitivity. LTBS combined with **time-varying covariates**, a `TIME`-built-in structural parameter, or an η-dependent `ExpressionScale obs_scale` now also takes the analytic **inner** gradient — the event-driven / static inner walks apply the same `ln(f)` jet last, matching the outer (#486). LTBS × **IOV** is analytic on **both** loops on closed-form models (#486): each walk applies the `ln(f)` jet after its own per-occasion scale quotient, reproducing production's scale-then-log order — the outer θ/Ω/σ gradient and the inner EBE gradient alike, including combined with an `ExpressionScale obs_scale`. The transform is one per-observation scalar quotient, identical on every stacked axis, so the occasion κ columns carry it exactly as the BSV η columns do. (LTBS × IOV on **ODE** models remains finite differences on both loops — that walk applies LTBS in PK-parameter space *before* the η/θ/κ chain, so production's scale-then-log order cannot be rebuilt post-walk.)
+**Log-transform-both-sides (LTBS)** on *analytical* models is now analytic on **both** loops for the plain closed-form path — the inner EBE gradient applies the same `g = ln(f)` jet as the outer since #665, with the covariance step reconverging the EBEs tighter (`cov_inner_tol`, default `min(inner_tol, 1e-8)`) and, for a closed-form LTBS fit, the fit's inner loop tightened to at least `1e-6` so the standard errors of weakly-identified variances are reproducible. Both tightenings follow the analytic inner gradient rather than the model shape, so a closed-form LTBS fit that also carries `[iov]` takes them too (#486) — its inner loop runs the same `ln(f)` jet and carries the same sensitivity. LTBS combined with **time-varying covariates**, a `TIME`-built-in structural parameter, or an η-dependent `ExpressionScale obs_scale` now also takes the analytic **inner** gradient — the event-driven / static inner walks apply the same `ln(f)` jet last, matching the outer (#486). LTBS × **IOV** is analytic on **both** loops on closed-form models (#486): each walk applies the `ln(f)` jet after its own per-occasion scale quotient, reproducing production's scale-then-log order — the outer θ/Ω/σ gradient and the inner EBE gradient alike, including combined with an `ExpressionScale obs_scale`. The transform is one per-observation scalar quotient, identical on every stacked axis, so the occasion κ columns carry it exactly as the BSV η columns do. (LTBS × IOV on **ODE** models is analytic on both loops too: the recorder applies the scale and the `ln` in production's order.)
 
 #### IIV on residual error {#analytic-scope-iiv-on-ruv}
 
@@ -255,17 +263,17 @@ On *analytical* (closed-form 1-/2-/3-cpt) models, **IIV-on-residual-error** (`ii
 
 #### M3 BLOQ under IOV {#analytic-scope-m3-iov}
 
-**M3 BLOQ combined with inter-occasion variability** is analytic across the full estimator matrix on closed-form models (FOCEI since #580; non-interaction **FOCE** and the triple **M3 + IOV + `iiv_on_ruv`** since #591): the censored `−logΦ((LLOQ−f)/√v)` data term and its `f`-derivatives ride the stacked `[η_bsv, κ]` assembly — entering the data gradient, the true inner Hessian, and (since #486) the Laplace `H̃` at FOCEI order, consistently with quantified rows and exactly as on the non-IOV M3 path. Under FOCEI the inner EBE and the outer θ/Ω/σ gradient match reconverged FD of the censored FOCEI marginal; under FOCE the censored rows leave the augmented Sheiner–Beal marginal and re-enter as the marginal tail probability `−logΦ((LLOQ−f0)/√R̃ⱼⱼ)`, R̃ⱼⱼ = HⱼΣ_bHⱼᵀ + R⁰ⱼ — the **same linearized-marginal moments the quantified rows use** (#646), matching the way Monolix's linearization likelihood treats censored data — so plain FOCE stays a consistent Sheiner–Beal objective for the whole subject (no silent promotion to FOCEI). FOCEI (a *conditional* first-order method) instead keeps the censored term at the conditional `f(η̂)`/`R⁰`, so FOCE-M3 and FOCEI-M3 are genuinely different optima. FOCEI is the conditional-family method NONMEM's `METHOD=1 LAPLACE` M3 belongs to (NONMEM cannot run M3 without LAPLACE) — but ferx's FOCEI drops the `∂²f/∂η²` second-order term that full Laplace keeps, so it matches NONMEM's Laplace M3 only **up to that FOCEI-vs-Laplace term** (ferx has no full-Laplace M3 mode yet). The ODE engine serves the same combinations, the M3 + IOV + `iiv_on_ruv` triple included.
+**M3 BLOQ combined with inter-occasion variability** is analytic across the full estimator matrix on closed-form models (FOCEI since #580; non-interaction **FOCE** and the triple **M3 + IOV + `iiv_on_ruv`** since #591): the censored `−logΦ((LLOQ−f)/√v)` data term and its `f`-derivatives ride the stacked `[η_bsv, κ]` assembly — entering the data gradient, the true inner Hessian, and (since #486) the Laplace `H̃` at FOCEI order, consistently with quantified rows and exactly as on the non-IOV M3 path. Under FOCEI the inner EBE and the outer θ/Ω/σ gradient match reconverged FD of the censored FOCEI marginal; under FOCE the censored rows leave the augmented Sheiner–Beal marginal and re-enter as the marginal tail probability `−logΦ((LLOQ−f0)/√R̃ⱼⱼ)`, R̃ⱼⱼ = HⱼΣ_bHⱼᵀ + R⁰ⱼ — the **same linearized-marginal moments the quantified rows use** (#646), matching the way Monolix's linearization likelihood treats censored data — so plain FOCE stays a consistent Sheiner–Beal objective for the whole subject (no silent promotion to FOCEI). FOCEI (a *conditional* first-order method) instead keeps the censored term at the conditional `f(η̂)`/`R⁰`, so FOCE-M3 and FOCEI-M3 are genuinely different optima. FOCEI is the conditional-family method NONMEM's `METHOD=1 LAPLACE` M3 belongs to (NONMEM cannot run M3 without LAPLACE) — but ferx's FOCEI drops the `∂²f/∂η²` second-order term that full Laplace keeps, so it matches NONMEM's Laplace M3 only **up to that FOCEI-vs-Laplace term** (`method = laplace` keeps it). Under a residual variance that depends on the prediction, FOCEI-M3 is biased; see [FOCEI with M3](#focei-m3-prediction-dependent-variance). The ODE engine serves the same combinations, the M3 + IOV + `iiv_on_ruv` triple included.
 
 #### Output scaling {#analytic-scope-output-scaling}
 
-An η-dependent expression `obs_scale` is fully analytic on both loops (since #486): on *analytical* models the inner EBE gradient applies the η-block of the outer's scale quotient rule; on *ODE* models the same quotient is applied on the static walk and on the event-driven walk (**time-varying covariates and/or the `TIME` built-in**) — the divisor is subject-static (production evaluates it at the subject covariate snapshot), so the non-IOV event-driven walk applies one subject-static jet since #486 — and the IOV ODE walk evaluates one scale jet per occasion group so IOV + time-varying covariates (and `TIME`) remains analytic since #590 (combined with LTBS it still falls back to FD). A **constant** `ScalarScale` output divisor (`f/k`) is analytic under IOV on **both** engines since #486 — the trivial covariate/η/κ-independent case of the same quotient: on *analytical* (closed-form) models it divides the final jet uniformly, and on *ODE* models the in-walk readout already divides `p/k` over the stacked dual.
+An η-dependent expression `obs_scale` is fully analytic on both loops (since #486): on *analytical* models the inner EBE gradient applies the η-block of the outer's scale quotient rule; on *ODE* models the same quotient is applied on the static walk and on the event-driven walk (**time-varying covariates and/or the `TIME` built-in**) — since #3248 each observation's divisor at its own record's covariates and `TIME`, as production evaluates it — and the IOV ODE walk does the same under each occasion's κ, so IOV + time-varying covariates (and `TIME`) remains analytic since #590 (combined with LTBS too: the walk applies the scale quotient before the `ln`). A **constant** `ScalarScale` output divisor (`f/k`) is analytic under IOV on **both** engines since #486 — the trivial covariate/η/κ-independent case of the same quotient: on *analytical* (closed-form) models it divides the final jet uniformly, and on *ODE* models the in-walk readout already divides `p/k` over the stacked dual.
 
 ### Analytic scope: dose events {#analytic-scope-dose-events}
 
-On *analytical* (closed-form 1-/2-/3-cpt) models, **modeled-duration/rate doses** (`RATE=-1`/`-2` → `D{cmt}`/`R{cmt}`) are analytic on both loops since #486, closing the largest closed-form-vs-ODE gap (the ODE path had it via #530/#635): the modeled infusion window resolves from the PK parameters, so the infusion *end* is a moving boundary in `D`/`R` that the event-driven walk carries exactly — to second order — via the dual window length (the sign-mirror of the dose-*start* lagtime handling), for **non-IOV and IOV** (each occasion resolves its own window from the per-occasion PK jet, including a κ-coupled modeled slot), on both the outer θ/Ω/σ gradient and the inner EBE η-gradient. Modeled-dose × **steady state** is analytic too (#486): the closed-form dual SS equilibration threads the modeled-window jet `(rate, dur)` into each cycle's active/quiet split, so the moving infusion-end flows through the SS trough exactly as it does through the current pulse (matching the ODE path). Only a **rate-defined** (`RATE=-1`) infusion under `F ≠ 1` stays on FD (as on the ODE path).
+On *analytical* (closed-form 1-/2-/3-cpt) models, **modeled-duration/rate doses** (`RATE=-1`/`-2` → `D{cmt}`/`R{cmt}`) are analytic on both loops since #486, closing the largest closed-form-vs-ODE gap (the ODE path had it via #530/#635): the modeled infusion window resolves from the PK parameters, so the infusion *end* is a moving boundary in `D`/`R` that the event-driven walk carries exactly — to second order — via the dual window length (the sign-mirror of the dose-*start* lagtime handling), for **non-IOV and IOV** (each occasion resolves its own window from the per-occasion PK jet, including a κ-coupled modeled slot), on both the outer θ/Ω/σ gradient and the inner EBE η-gradient. Modeled-dose × **steady state** is analytic too (#486): the closed-form dual SS equilibration threads the modeled-window jet `(rate, dur)` into each cycle's active/quiet split, so the moving infusion-end flows through the SS trough exactly as it does through the current pulse (matching the ODE path). A **rate-defined** (`RATE=-1`) infusion under `F ≠ 1` is analytic too (the event walk carries the bioavailable window length as a moving boundary in `F`, as on the ODE path).
 
-On *analytical* (closed-form) models, an **estimated lagtime** (`ALAG`/`LAGTIME`) is analytic on both loops even when the subject also carries **inter-occasion variability**, **time-varying covariates**, or a **`TIME`-dependent** structural parameter (#486). Previously any of those routed the subject to the event-driven walk, which declined a lagtime and dropped the whole fit to finite differences — so an everyday oral model with a lag and IOV never got its exact gradient. The walk now threads each dose's *arrival* `t + ALAG` as a **moving boundary** carried in the dual sub-interval lengths, which is the same mechanism the modeled infusion *end* already used: because the closed-form flow is analytic in the interval length, the bolus saltation falls out to all orders and no explicit saltation term is injected (the ODE path must inject one only because its RK45 timeline is `f64`). This covers a lag that varies **per occasion** (a κ on the lag: each occasion's doses arrive at their own offset) and a **fixed-duration infusion** under a lag (whose window end rides the arrival). One deliberate exception remains on FD: the measure-zero case of an observation, reset, or covariate change landing exactly on a lagged arrival (the walk resolves one dual position per break time, so it declines rather than return a subtly wrong jet). A **steady-state infusion under an estimated lag** is analytic on the walk as well: the dual walk seeds the record at the phase `II − ALAG` and carries the earlier pulses still infusing past the record as windows whose ends move with the lag, as the value walk does (#2786). **Steady-state dosing combined with an EVID 3/4 reset** is analytic on the closed-form engine too (#486): dose superposition genuinely cannot express it — an SS dose folds in an infinite periodic history that the reset truncates — but the event-driven walk can, and production already computes exactly these subjects with the `f64` instance of that same walk, so the dual walk simply mirrors it.
+On *analytical* (closed-form) models, an **estimated lagtime** (`ALAG`/`LAGTIME`) is analytic on both loops even when the subject also carries **inter-occasion variability**, **time-varying covariates**, or a **`TIME`-dependent** structural parameter (#486). Previously any of those routed the subject to the event-driven walk, which declined a lagtime and dropped the whole fit to finite differences — so an everyday oral model with a lag and IOV never got its exact gradient. The walk now threads each dose's *arrival* `t + ALAG` as a **moving boundary** carried in the dual sub-interval lengths, which is the same mechanism the modeled infusion *end* already used: because the closed-form flow is analytic in the interval length, the bolus saltation falls out to all orders and no explicit saltation term is injected (the ODE path must inject one only because its RK45 timeline is `f64`). This covers a lag that varies **per occasion** (a κ on the lag: each occasion's doses arrive at their own offset) and a **fixed-duration infusion** under a lag (whose window end rides the arrival). A reset, covariate change or observation landing exactly on a lagged arrival, and two moving boundaries on one instant, are served too: each break keeps its own jet and a coincident group is crossed together. A **steady-state infusion under an estimated lag** is analytic on the walk as well: the dual walk seeds the record at the phase `II − ALAG` and carries the earlier pulses still infusing past the record as windows whose ends move with the lag, as the value walk does (#2786). **Steady-state dosing combined with an EVID 3/4 reset** is analytic on the closed-form engine too (#486): dose superposition genuinely cannot express it — an SS dose folds in an infinite periodic history that the reset truncates — but the event-driven walk can, and production already computes exactly these subjects with the `f64` instance of that same walk, so the dual walk simply mirrors it.
 
 On ODE models the event-driven dual walk (since #439) is analytic for **bolus** dosing — with or without **time-varying covariates**, the `TIME` built-in, and **IOV** — and now also covers an **estimated lagtime** (bare `LAGTIME`/`ALAG` or per-compartment `ALAG{n}`, injected as an event-time saltation), **finite-duration infusions**, **modeled-duration/rate doses** (`RATE=-1`/`-2` → `D{cmt}`/`R{cmt}`, whose infusion window is a moving boundary in the modeled parameter carried by a rate-off saltation — analytic since #530, and combined with **IOV** since #486, where each occasion resolves its own window from the per-occasion PK jet, including a κ-coupled modeled slot), **EVID 3/4 resets**, and **EVID=2 covariate-only breakpoints** on **both** the non-IOV and IOV ODE paths (κ fixed at zero on the IOV path), for both the outer θ/Ω/σ gradient and the inner EBE η-gradient (since #449/#590/#486).
 
@@ -275,7 +283,7 @@ A **time-varying-covariate + `init(...)`** ODE model is analytic, with the initi
 
 A built-in **absorption input-rate forcing** (`igd`/`transit`/`weibull`/`first_order`) combined with an **EVID 3/4 reset** or **time-varying covariates** is analytic since #486: the reset case threads the tracked `reset_floor` into the shared forcing helper, and the TV-cov case builds each dose's forcing constants once, from its own dose record's PK jet (#1569). Combined with an **estimated lagtime**, `igd`/`transit`/`first_order` are also analytic since #486 — the continuous `∂R_in/∂lag` flows through the walk's dual time-after-dose, and the forcing's onset at the dose's lagged arrival is injected as an exact rate-on saltation. A `weibull` or `transit` bolus is analytic under a compartment or per-route lag for every shape, including `β < 1` / `n < 1` where the onset is singular: the segment after a moving onset starts from the state at the true onset, and a Weibull with `β < 1` is integrated as the absorbed mass (a state shift by the closed-form not-yet-absorbed fraction). An *infusion* into a `weibull` or `transit` kernel under an estimated lag is analytic for every shape as well: its convolved input carries the kernel's CDF, singular at the lagged onset and again where the window ends, and the segment after each is anchored at the true boundary so the kernel is read at an age with no jet. **`zero_order(dur)`** is also analytic combined with **time-varying covariates** or an estimated **lagtime** since #486: the event-driven walk now carries its moving-boundary window (delivered as a per-segment constant, with rate-on / rate-off saltations at the moving window start / end — the rate-off using the general `g⁻ − g⁺` saltation so a covariate that varies across the window end is exact). Because the IOV walk is the *same* event-driven walk, **every input-rate kind the non-IOV walk carries is analytic under IOV too** (#486): the smooth densities `igd`/`transit`/`weibull`/`first_order`, the moving-window `zero_order`, and any composition (`mixed`, `parallel`) — each forcing's rate/window is rebuilt from its dose's own occasion-seeded PK jet, so κ rides through. Compartment-indexed bioavailability `F{cmt}` and lagtime `ALAG{cmt}` are analytic under IOV as well (the walk resolves each dose's own compartment slot).
 
-An **infusion into a built-in absorption compartment** is analytic on both loops, including when its window start or end moves (a rate-defined infusion under an estimated `F`, a modeled `RATE`/`D` dose, a compartment or per-route lag): the infusion is delivered through the convolved `R_in_inf`, whose kink at the window end (and at a moving onset) is crossed as a moving boundary. A **steady-state (`SS=1`) dose into a built-in absorption compartment** is analytic on both loops and both engines since #835: the closed-form periodic steady-state trough `u_ss = (I − M)⁻¹·b` is carried over the dual type (its implicit-function derivative rides the same linear solve), so `first_order`/`transit`/`igd`/`weibull` SS absorption gets exact FOCEI gradients — including under IOV, where the SS-dosed occasion's κ enters the trough and later occasions' κ enter the forward walk. The only input-rate holdouts under IOV are a **steady-state** dose into a `zero_order` **window** or combined with an absorption **lagtime** — the zero-order window's periodic-window equilibration and the SS+lagtime pre-arrival seed are not yet carried through the kernel (both are rejected upstream with a clear error rather than silently mis-served). **Steady-state (`SS=1`) dosing** is analytic too (#473), including combined with a **modeled-duration/rate dose**, a **rate-defined infusion under `F ≠ 1`**, or an **estimated lagtime** (each closed by #486 — see [Steady-state dosing](../model-file/steady-state.qmd)); only SS combined with an RHS reading an absolute clock (`TIME`/`T`/`TAFD`), or `TAD` under a lagged SS dose, stays on FD; a `TAD`-only RHS under unlagged SS dosing is analytic.
+An **infusion into a built-in absorption compartment** is analytic on both loops, including when its window start or end moves (a rate-defined infusion under an estimated `F`, a modeled `RATE`/`D` dose, a compartment or per-route lag): the infusion is delivered through the convolved `R_in_inf`, whose kink at the window end (and at a moving onset) is crossed as a moving boundary. A **steady-state (`SS=1`) dose into a built-in absorption compartment** is analytic on both loops and both engines since #835: the closed-form periodic steady-state trough `u_ss = (I − M)⁻¹·b` is carried over the dual type (its implicit-function derivative rides the same linear solve), so `first_order`/`transit`/`igd`/`weibull` SS absorption gets exact FOCEI gradients — including under IOV, where the SS-dosed occasion's κ enters the trough and later occasions' κ enter the forward walk. The only input-rate holdouts under IOV are a **steady-state** dose into a `zero_order` **window** or combined with an absorption **lagtime** — the zero-order window's periodic-window equilibration and the SS+lagtime pre-arrival seed are not yet carried through the kernel (both are rejected upstream with a clear error rather than silently mis-served). **Steady-state (`SS=1`) dosing** is analytic too (#473), including combined with a **modeled-duration/rate dose**, a **rate-defined infusion under `F ≠ 1`**, or an **estimated lagtime** (each closed by #486 — see [Steady-state dosing](../model-file/steady-state.qmd)); SS combined with an RHS reading a clock (`TIME`/`T`/`TAFD`/`TAD`, lagged or not) is analytic too; a `TAD`-only RHS under unlagged SS dosing is analytic.
 
 ### Known FD fallbacks {#known-fd-fallbacks}
 
@@ -285,22 +293,20 @@ above.
 
 | Feature / combination | Engine | Loops on FD | Why |
 |---|---|---|---|
-| `input_rate` forcing + SDE `[diffusion]` | both | both | the EKF filter has no recording of the forcing |
-| SS + an RHS reading `TIME`/`T`/`TAFD`, or `TAD` with a lagged SS dose | ODE | both | an absolute clock has no periodic steady state; the lagged pre-arrival window's `TAD` convention is open (#1126). A `TAD`-only RHS under unlagged SS is analytic |
-| a reset or covariate change exactly on a moving boundary (a lagged arrival, a moving window end), or two moving boundaries coinciding | closed-form | both | the walk resolves one dual position per break time. An *observation* on a moving boundary is analytic ([below](#sampling-on-a-moving-boundary)) |
 | a TTE hazard built through the Rust API without a compiled program | both | both | no dual-evaluable hazard program to differentiate |
-| a `[mixture]` model under Laplace / AGQ | both | covariance step | the exact mixture R matrix covers FOCE/FOCEI only |
+| a hand-built `CompiledModel` (Rust API) with no compiled individual-parameter program | both | both | `recorder_in_scope` is false: nothing to record |
 
 Since the adjoint gradient (#486), LTBS × IOV on ODE models, a rate-defined infusion under
-`F ≠ 1`, the M3 × IOV × `iiv_on_ruv` triple's inner gradient, and models past the forward
-provider's old `θ + η` size caps are analytic: the recorder has no θ, slot or random-effect
-limit. The TTE, binary and CTMM
+`F ≠ 1`, the M3 × IOV × `iiv_on_ruv` triple's inner gradient, an SS dose into a clock-reading
+RHS, a reset or covariate change on a moving boundary, coincident moving boundaries, and models
+past the forward provider's old `θ + η` size caps are analytic: the recorder has no θ, slot or
+random-effect limit. The TTE, binary and CTMM
 endpoints — drug-driven hazards and generators and IOV included — and a `[mixture]`'s outer
 gradient under IOV or a block Ω are exact too; they used to be differenced on every loop. On a
 joint PK-TTE model the ODE-accumulated hazard term is exact for every subject the dual walks
 serve — a steady-state dose, a lag, a modeled dose or a `TIME`-reading `$PK` included: the
-hazard solve then takes the event-driven walk, one disposition snapshot (`$PK` at `TIME = 0`)
-with every dose quantity read at its own record, as production's single-pass hazard solve does.
+hazard solve then takes the event-driven walk, with `$PK` read per record (#1920) and every dose
+quantity at its own record, as production's hazard solve does.
 An SDE `[diffusion]` model is exact on every route too, a modeled `RATE`/`D` dose and a
 rate-defined infusion under an estimated `F` included: the filter's moving window end carries its
 derivatives through the mean solve and the covariance quadrature.
@@ -309,13 +315,13 @@ A **steady-state dose into a `zero_order` window** and a **steady-state dose com
 absorption lagtime** are not on this list because they are not served at all: both are rejected
 upstream with a clear error rather than silently falling back.
 
-Other per-subject FD fallbacks include an `input_rate` forcing combined with an SDE `[diffusion]` block. IIV-on-residual-error combined with **M3 BLOQ** is analytic on both loops on ODE models too (`ode_iiv_on_ruv_with_m3_and_closed_form_ss_with_lag_are_analytic`).
+An `input_rate` forcing combined with an SDE `[diffusion]` block is not a fallback: it is rejected (`E_ABSORPTION_DIFFUSION`). A `[mixture]` under Laplace or AGQ is rejected too (`E_MIXTURE_METHOD`). IIV-on-residual-error combined with **M3 BLOQ** is analytic on both loops on ODE models too (`ode_iiv_on_ruv_with_m3_and_closed_form_ss_with_lag_are_analytic`).
 
 ### The FD Jacobian of an integrated model {#fd-jacobian-tolerance}
 
 The objective's $H = \partial f / \partial \eta$ comes from an exact Jacobian wherever one serves the model. Otherwise, under `gradient = fd` or for a model the recorders decline, it is a central difference. Integration error reaches that difference as error divided by the step, and from there the determinant term, so it raises the objective at an unchanged mode and residuals.
 
-So on a model with an integrator, $H$ is differenced with a step of `1e-3` per unit of $1 + |\eta|$, at no looser than `ode_reltol = 1e-8` / `ode_abstol = 1e-10`, with a step budget 32 times `ode_max_steps`. A closed form keeps a step of `1e-6`. Predictions and the EBE search stay at the fit's tolerance, so a fit's cost barely moves: $H$ is built once per subject per objective, not per inner step. This pass runs on a fit already that tight too, at the fit's own tolerances. If it gives a non-finite $H$, leaves a segment unfinished, or force-accepts a step at the minimum step size, it is redone at the fit's own settings with the same step, and `W_FD_JACOBIAN_NOT_TIGHTENED` reports how many subjects that happened to at the final estimates, counting every class that contributes to a `[mixture]` subject. A redo earlier in the fit is not reported, since the OFV does not read that $H$.
+So on a model with an integrator, $H$ is differenced with a step of `1e-3` per unit of $1 + |\eta|$, at no looser than `ode_reltol = 1e-8` / `ode_abstol = 1e-10`, with a step budget 32 times `ode_max_steps`. A closed form keeps a step of `1e-6`. Predictions and the EBE search stay at the fit's tolerance, so a fit's cost barely moves: $H$ is built once per subject per objective, not per inner step. This pass runs on a fit already that tight too, at the fit's own tolerances. If it gives a non-finite $H$, leaves a segment unfinished, or force-accepts a step at the minimum step size, it is redone at the fit's own settings with the same step, and `W_FD_JACOBIAN_NOT_TIGHTENED` reports how many subjects that happened to at the final estimates, counting every class that contributes to a `[mixture]` subject. A redo earlier in the fit is not reported, since the OFV does not read that $H$. A subject with no Gaussian rows (doses only, or count, TTE or categorical rows only) has an $H$ with no rows: it takes no pass and is never counted (#3245).
 
 Measured on an 8-state neutropenia model with an `if` in `[odes]`, 5112 subjects, FOCEI, `maxiter = 0`, macOS arm64 ([#2701](https://github.com/FeRx-NLME/ferx-core/issues/2701)). The analytic route scores the same model at −5732.82, and NONMEM 7.5.1 at −5790.14 with its own EBE modes:
 
@@ -326,6 +332,26 @@ Measured on an 8-state neutropenia model with an `if` in `[odes]`, 5112 subjects
 | `1e-9` / `1e-12` | −5724.52 | −5738.92 |
 
 The spread that remains is the fit's own tolerance acting on predictions and on which EBE mode a subject lands in. It is not specific to the FD route. A state far below `ode_abstol`, as in `log(state + c)` at its floor, has no usable derivative on any route.
+
+### The FD gradient of the EBE search {#fd-ebe-gradient}
+
+The EBE search takes an exact gradient of the inner objective wherever the recorders serve the subject. Under `gradient = fd`, or for a subject they decline, it takes a central difference. An adaptive integrator does not solve two nearby points with the same step sequence, so their values differ by up to about `ode_reltol` for reasons unrelated to $\eta$. A step of `1e-7` reads that jump as slope, and the search stops short of the mode wherever the jump is larger than the true slope.
+
+So on a model with an integrator, the search differences with a step of `1e-3` per unit of $1 + |\eta|$ at the default `ode_reltol = 1e-4`, the step the [FD Jacobian](#fd-jacobian-tolerance) uses. At a tighter tolerance the step shrinks as `ode_reltol^(1/3)`: truncation error grows as the square of the step and integration noise as its inverse, so the best step follows the cube root of the noise. At a looser tolerance the step stays at `1e-3`; that direction has not been measured on a fit. A model on the exact matrix-exponential path (`ode_method = linear`, or `auto` on an affine `[odes]` block) keeps a step of `1e-7`, because its solve has no step sequence to jump between. A closed form keeps it too, except where a transit or inverse-Gaussian absorption subject is solved on its ODE twin. That solve integrates, so it takes the integrating step; no measurement above covers that case. An IOV search with μ-referencing scales the step by $|\eta|$, not by the μ-shifted coordinate it searches over.
+
+The integrating step assumes an integration error of about `ode_reltol`. Where a solve behind the difference stops at its step budget (`ode_max_steps`) before the end of a segment, that does not hold, and the gradient at that point uses the `1e-7` step ([#3145](https://github.com/FeRx-NLME/ferx-core/issues/3145)). This is reached mostly on outer line-search trials the EBE guard goes on to reject, including in fits whose inner gradient is otherwise exact.
+
+Measured on the full-TMDD model of [#2845](https://github.com/FeRx-NLME/ferx-core/issues/2845), 30 subjects, FOCEI, `maxiter = 0`, at 25 values of `TVKON` from 1.300 to 1.348, macOS arm64 ([#2868](https://github.com/FeRx-NLME/ferx-core/issues/2868)). Each cell is the worst distance from the analytic route's objective at the same settings:
+
+| `ode_method`, `ode_reltol` / `ode_abstol` | step `1e-7` (before) | integrating step (now) |
+|---|---|---|
+| `rodas4`, `1e-4` / `1e-6` (default) | 2.0 | 0.0059 |
+| `rodas4`, `1e-5` / `1e-8` | 0.57 | 0.0011 |
+| `rodas4`, `1e-6` / `1e-9` | 0.0007 | 0.0007 |
+| `rk45`, `1e-4` / `1e-6` | 109.3 | 0.125 |
+| `auto`, `1e-4` / `1e-6` | 19.9 | 0.0093 |
+
+Where the search stalls it also costs more, because it keeps iterating on noise: under `rk45` the 25 points took 54 s against 68 s, and the other rows took the same wall. On `examples/warfarin_sde` (macOS arm64, every θ scaled by 0.90 to 1.10) the step makes no difference: seven starts at the default tolerance and six at `1e-6` / `1e-8` ending at the same OFV in a median 0.998 and 1.001 of the old wall.
 
 ### Moving boundaries and one-sided derivatives {#moving-boundaries}
 
@@ -417,7 +443,7 @@ A larger `reconverge_gradient_interval` trades that accuracy back for speed: rec
 
 #### The step of a small θ {#small-theta-fd-step}
 
-A small identity-packed θ (declared at $0 < |\theta_0| < 1$) is stepped relative to $|\theta_0|$ ([#2187](https://github.com/FeRx-NLME/ferx-core/issues/2187)). That is the right step when the objective's sensitivity scales as $1/\theta_0$, e.g. a volume written `TVV/k`. It is the wrong step when the sensitivity is O(1), e.g. a covariate exponent declared near 0: the probes move too little for their re-solves to follow, so they stop inside the inner tolerance and the difference is that of a part-reconverged objective. Which case a coordinate is in cannot be read off the model, so ferx measures it ([#2406](https://github.com/FeRx-NLME/ferx-core/issues/2406)). It re-solves that coordinate's probes a second time, at a hundredth of the tolerance, and keeps the step only when the two differences agree to $10^{-5}$ relative and the difference's numerator clears about $\sqrt{\varepsilon}\,|f|$. That is the noise floor of a re-solved objective: the inner solve resolves η only to about $\sqrt{\varepsilon}$, while the marginal's $\log\det H$ term reads that η error at first order. Below it a re-solve can stop where the first one did, and the two differences agree because neither measured anything. Otherwise the step grows ×10, at most to the step a θ declared at 1 takes, and the tighter difference is used. Growth stops early once the tighter difference moves, from one step to the next, by more than a hundred times the two steps' disagreements between the two tolerances. Such a move is the larger step's own truncation error, not resolution, so the smaller step's difference is kept. A re-solve that falls back to Nelder–Mead or does not converge counts as a disagreement. When that happens at every step, nothing was measured, and the first step's difference is kept. A step whose probe goes missing, e.g. one through `V ≤ 0`, keeps what the smaller steps measured. On the first 8 subjects of `data/two_cpt_oral_cov.csv`, with an exponent `BETA` on CRCL added to `examples/two_cpt_oral_cov.ferx` and declared at $10^{-4}$, the reconverged gradient's relative error in `BETA` falls from $2.8 \times 10^{-3}$ to $5.8 \times 10^{-9}$, at 20 re-solves of the population instead of 2. A `TVV/k` volume is accepted at its first step. At its stationary point (the estimate), its gradient is too small for either test to pass, and growth stops on the truncation test at the second step. It keeps the first step's difference, as close to the exact gradient as the ungated step. Without that stop the step grew until truncation made the difference pass: 2550× worse on a scaled-volume fixture. Every other coordinate is stepped exactly as before. The covariance step's finite-difference R-matrix runs the same test on each such θ's diagonal entry, re-solving at a hundredth of `cov_inner_tol`, and takes the pairs that θ enters at the grown step. On the same model at its estimate with `BETA` declared at $10^{-4}$, the finite-difference SE(`BETA`) is $4 \times 10^{-5}$ relative from the analytic R-matrix's, where it was 96% off.
+A small identity-packed θ (declared at $0 < |\theta_0| < 1$) is stepped relative to $|\theta_0|$ ([#2187](https://github.com/FeRx-NLME/ferx-core/issues/2187)). That is the right step when the objective's sensitivity scales as $1/\theta_0$, e.g. a volume written `TVV/k`. It is the wrong step when the sensitivity is O(1), e.g. a covariate exponent declared near 0: the probes move too little for their re-solves to follow, so they stop inside the inner tolerance and the difference is that of a part-reconverged objective. Which case a coordinate is in cannot be read off the model, so ferx measures it ([#2406](https://github.com/FeRx-NLME/ferx-core/issues/2406)). It re-solves that coordinate's probes a second time, at a hundredth of the tolerance, and keeps the step only when the two differences agree to $10^{-5}$ relative and the difference's numerator clears about $\sqrt{\varepsilon}\,|f|$. That is the noise floor of a re-solved objective: the inner solve resolves η only to about $\sqrt{\varepsilon}$, while the marginal's $\log\det H$ term reads that η error at first order. Below it a re-solve can stop where the first one did, and the two differences agree because neither measured anything. Otherwise the step grows ×10, at most to the step a θ declared at 1 takes, and the tighter difference is used. Growth stops early once the tighter difference moves, from one step to the next, by more than a hundred times the two steps' disagreements between the two tolerances. Such a move is the larger step's own truncation error, not resolution, so the smaller step's difference is kept. A re-solve that falls back to Nelder–Mead or does not converge counts as a disagreement. When that happens at every step, nothing was measured, and the first step's difference is kept. A step whose probe goes missing, e.g. one through `V ≤ 0`, keeps what the smaller steps measured. On the first 8 subjects of `data/two_cpt_oral_cov.csv`, with an exponent `BETA` on CRCL added to `examples/two_cpt_oral_cov.ferx` and declared at $10^{-4}$, the reconverged gradient's relative error in `BETA` falls from $2.8 \times 10^{-3}$ to $5.8 \times 10^{-9}$, at 20 re-solves of the population instead of 2. A `TVV/k` volume is accepted at its first step. At its stationary point (the estimate), its gradient is too small for either test to pass, and growth stops on the truncation test at the second step. It keeps the first step's difference, as close to the exact gradient as the ungated step. Without that stop the step grew until truncation made the difference pass: 2550× worse on a scaled-volume fixture. Every other coordinate is stepped exactly as before. The covariance step's finite-difference R-matrix runs the same test on each such θ's diagonal entry, re-solving at a hundredth of `cov_inner_tol`, and takes the pairs that θ enters at the grown step. On the same model at its estimate with `BETA` declared at $10^{-4}$, the finite-difference SE(`BETA`) is $4 \times 10^{-5}$ relative from the analytic R-matrix's, where it was 96% off. Since [#2678](https://github.com/FeRx-NLME/ferx-core/issues/2678) the same gate also serves the reconverged finite-difference score of an AGQ or Laplace subject the adjoint declines, and the profiled covariance step's structural stencils, the population's and a declined subject's own. Since [#3096](https://github.com/FeRx-NLME/ferx-core/issues/3096) it also serves the profiled level blocks' θ steps (`Bᵢ`) and a `[mixture]` model's `gradient = fd` outer gradient, whose cold re-solves were 46% off on a covariate exponent declared at $10^{-6}$. An AGQ or Laplace subject's score is declined, as before, only when a probe at the coordinate's first step goes missing, or when its difference overflows ([#3097](https://github.com/FeRx-NLME/ferx-core/issues/3097)): one that goes missing at a larger step keeps what the smaller steps measured.
 
 ## FOCE vs FOCEI
 
@@ -484,6 +510,27 @@ FOCEI is more accurate when the residual variance depends on the predicted value
 
 > Almquist, J., et al. (2015). *Comparison of maximum a posteriori and conditional likelihood estimation in the FOCE method.* PAGE 24, Abstr 3516.
 
+### FOCEI with M3 under a prediction-dependent variance {#focei-m3-prediction-dependent-variance}
+
+**Do not combine `method = focei` with `bloq_method = m3` when the residual variance depends on the prediction**: proportional, combined, or any error model whose variance changes with $f$. Use AGQ (`method = laplace` with `n_agq > 1`) instead. Plain `method = laplace`, which is how NONMEM runs M3, removes the OFV error but underestimated ω² on the design below. With additive error the censored curvature stays positive and this bias does not arise; on that design, whose prediction is linear in η, FOCEI coincided with Laplace. `ferx check` and `fit()` report this combination as `W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE`. It also fires for `gn` or `gn_hybrid` with interaction, and for `focei` with `n_agq > 1`, whose quadrature grid is scaled by the same inner Hessian. The estimator fix is open in [#2647](https://github.com/FeRx-NLME/ferx-core/issues/2647).
+
+FOCEI weights each quantified row in the inner Hessian by its expected curvature, and each censored row by its observed curvature $-\partial^2 \log\Phi(z)/\partial f^2$, with $z = (\mathrm{LLOQ} - f)/\sqrt{R(f)}$. When $R$ grows with $f$, that curvature turns negative once the prediction is above the LLOQ. At a proportional CV of 0.3 and LLOQ 3.5 it is 0.422 at $f = 3$, −0.013 at $f = 4$ and −0.11 at $f = 5$ and 6. A negative weight shrinks the inner Hessian, so the FOCEI Gaussian is too wide: ω² is biased up and the OFV down.
+
+Measured in ferx (#2647): $y = \theta + \eta + \varepsilon$, θ = 5, ω² = 1, 100 subjects with 4 observations each, 10 simulated datasets per condition. Each entry is the mean difference from a `laplace` fit with `n_agq = 21` of the same dataset, with the range over the 10 datasets.
+
+| condition | method | ω² | ΔOFV |
+|---|---|---|---|
+| proportional CV 0.3, LLOQ 3.5 (22 % censored) | `focei` | +8.6 % (+2.2, +14.5) | −15.3 (−18.8, −11.1) |
+| same, censored curvature floored at 0 (prototype) | `focei` | +7.7 % | −13.7 |
+| same | `laplace` | −9.7 % | +1.3 |
+| same draws, uncensored | `focei` | +0.3 % | +3.2 |
+| additive SD 1.5, LLOQ 3.5 (23 % censored) | `focei` | −0.3 % | +0.1 |
+| additive SD 1.5, LLOQ 5 (50 % censored) | `focei` | −1.7 % | +0.4 |
+
+The uncensored control isolates the censoring: it removes the ω² bias and the OFV deficit. Flooring the censored curvature at zero removes little of the bias, because most of it comes from mixing observed curvature on censored rows with expected curvature on quantified ones. On this small design `laplace` itself underestimates ω²; AGQ with `n_agq = 11` agreed with `n_agq = 21` to within 0.005 OFV and 0.02 % in ω².
+
+Not yet measured: `iiv_on_ruv` with additive error (its censored cross terms mix observed and expected curvature the same way), and `focei` with `n_agq > 1`. SAEM's estimates are not affected. Under `saem_ofv = focei` its reported OFV is the FOCEI-M3 marginal and carries the same deficit, and the warning fires with an OFV-only message; the default `saem_ofv` (NONMEM's SAEM objective), `agq` and `imp` are not affected, unless their read-out fails and the fit falls back to the FOCE/Laplace OFV, which it reports in a separate warning. Under multiple endpoints the warning fires when any endpoint's variance depends on the prediction.
+
 ## Optimizer Options
 
 The outer optimizer is configured independently of the estimation method. See **[Outer Optimizers](optimizers.qmd)** for a full description of all available algorithms (SLSQP, BOBYQA, trust-region, BFGS, L-BFGS, MMA) and guidance on when to use each.
@@ -539,7 +586,7 @@ The covariance is `2·H⁻¹`, where `H` is the Hessian of the objective. There 
 
 #### Sensitivity assembly
 
-The **analytic R-matrix** (`analytic_cov_hessian = true`, the default since [#436](https://github.com/FeRx-NLME/ferx-core/issues/436)) assembles `H` exactly, differencing nothing. Since #486 it is the adjoint gradient's identity one order up: at the mode, `Ψ = F − wᵀ∇_η l` (`w = H⁻¹∇_η F`) is stationary in `η`, so the profile Hessian is the second derivative of that one scalar along the mode's tangent directions, `Uᵀ∇²Ψ U` with `U = [I; dη̂/dx]`. It is assembled by reverse over forward through the same recorder and likelihood kernel the gradient uses: a forward first-order pass along eight tangent directions, with its components on the reverse tape, and one reverse sweep per direction give eight Hessian columns at a time (one more pass, swept once per output, gives `∇_η F`, `H` and `dη̂/dx`), with the predictions carrying an inner η-dual for `∂f/∂η` (and `∂²f/∂η²` under Laplace's exact anchor). All passes run at the converged point, with no inner re-solve and no finite-difference step.
+The **analytic R-matrix** (`analytic_cov_hessian = true`, the default since [#436](https://github.com/FeRx-NLME/ferx-core/issues/436)) assembles `H` exactly, differencing nothing. Since #486 it is the adjoint gradient's identity one order up: at the mode, `Ψ = F − wᵀ∇_η l` (`w = H⁻¹∇_η F`) is stationary in `η`, so the profile Hessian is the second derivative of that one scalar along the mode's tangent directions, `Uᵀ∇²Ψ U` with `U = [I; dη̂/dx]`. It is assembled by forward over reverse through the same recorder the gradient uses, with the predictions carrying an inner η-dual for `∂f/∂η` (and `∂²f/∂η²` under Laplace's exact anchor). Three structural facts keep it cheap ([Why the assembly is cheap](#why-the-assembly-is-cheap), [#2980](https://github.com/FeRx-NLME/ferx-core/issues/2980)). All passes run at the converged point, with no inner re-solve and no finite-difference step.
 
 Event times that move with the parameters are inside it too: an estimated `LAGTIME`, a per-route `lag=`, a modeled infusion duration `D{n}`. The ODE walk crosses each moving event exactly, by flowing the state over the event's (dual) shift on either side of the switch. That keeps the third-order derivatives the R-matrix needs exact, not only the gradient's. So is an `[odes]` `if` whose switching time moves with a parameter (#2649; see [ODE models](../model-file/ode-models.qmd)).
 
@@ -547,9 +594,17 @@ For IOV, the random-effect axes include every occasion's κ, while each shared I
 
 Its scope is the adjoint's: every model a recorder serves, for FOCE (its frozen-variance mode included), FOCEI, Laplace and AGQ under either anchor. That covers IOV, M3 censoring, LTBS, observation scaling, Form-C readouts, `[initial_conditions]`, `iiv_on_ruv`, correlated and custom-magnitude residual error and FREM, and the TTE, binary and CTMM endpoints (at any random-effect width). A FOCE/FOCEI mixture takes an exact R matrix of the mixture marginal; a mixture under Laplace or AGQ keeps the stencil below, as does `gradient = fd`, which opts out of analytic derivatives. The scope is applied **per subject**, not to the population as a whole ([#1514](https://github.com/FeRx-NLME/ferx-core/issues/1514)). The observed information is the sum $\sum_i R_i$, and every term in it is the second derivative of one subject's own marginal, so a subject the analytic assembly declines is finite-differenced on its own — from the same objective, at the same converged point, warm-started from the same modes — while every other subject keeps its exact term. That is a different operation from averaging two approximations of one matrix: each term here estimates itself, which is how the fit-side gradient has assembled the population since [#466](https://github.com/FeRx-NLME/ferx-core/issues/466). What licenses the decomposition is that both halves of the covariance objective are per-subject: the EBE reconvergence warm-starts every perturbed point from the *fit's* modes, a constant across the stencil, so $x \mapsto \hat\eta_i(x)$ is a deterministic per-subject map; and the population marginal is a sum over subjects.
 
-Two limits on the salvage. A **model-level** exclusion — a mixture under Laplace or AGQ, `gradient = fd`, `analytic_cov_hessian = false` — is not per-subject and still returns the whole fit to the stencil. And when **at least half** the population declines, the whole-population stencil is taken instead of salvaging: the win comes from an analytic majority carrying the cost, and at parity there is none. On a 56-subject FOCEI ODE fit where all 56 declined, rebuilding the matrix as 56 per-subject stencils cost +4% wall for cells identical to 7 significant figures.
+Two limits on the salvage. A **model-level** exclusion — `gradient = fd`, `analytic_cov_hessian = false` — is not per-subject and still returns the whole fit to the stencil. And when **at least half** the population declines, the whole-population stencil is taken instead of salvaging: the win comes from an analytic majority carrying the cost, and at parity there is none. On a 56-subject FOCEI ODE fit where all 56 declined, rebuilding the matrix as 56 per-subject stencils cost +4% wall for cells identical to 7 significant figures.
 
 The measured effect where it does apply: on a 55-subject 2-state ODE FOCEI fit with 13 free parameters, one out-of-scope subject cost **23.4 s** of covariance under the old all-or-nothing rule and **2.0 s** under the salvage — 11.5× on the step, −38% total wall, with estimates and OFV identical to every printed digit. On warfarin, forcing one subject in ten to decline moves the standard errors by **8.4e-5** relative, against a **2.7e-4** gap between the whole-population FD and whole-population analytic routes the code already ships as interchangeable. A fit that salvages any subject reports a `W_COV_ANALYTIC_SALVAGE` note naming them. Everything outside the scope keeps the stencil below, subject to numerical convergence and step-size limits.
+
+##### Why the assembly is cheap
+
+- **The prediction plans are linear in their input tangents.** Each runs once per subject along its own input axes — the random effects, plus any θ not carried by the mu fold below — and every direction's tangents are combinations of those runs, as are the second-order terms seeded with the likelihood's adjoint.
+- **A mu-referenced θ moves the predictions as a random effect does.** A θ that reaches the likelihood only through exclusive lines `P = g⁻¹(μ(θ) + η)` is folded onto the η axes along `∂μ/∂θ`, with the curvature of `μ` added back exactly; the fold checks itself on each subject and declines where the model reads θ another way.
+- **The likelihood reads its rows through a few aggregates.** FOCE, FOCEI, Laplace and AGQ (either anchor) depend on the observations only through sums such as `Σℓ`, `Σ ℓ′·G` and `Σ α·GGᵀ` (per quadrature node, `Σℓ` at the node's predictions), so the rows are evaluated once per subject and only a small program over the aggregates is differentiated along the directions.
+
+Every compiled kernel carries one tangent: a kernel's code grows with its width while the calls that pay for compiling it shrink, and the arithmetic is the same however the directions are split.
 
 ##### Moving dose events
 
@@ -574,31 +629,33 @@ For a mixed block + diagonal Ω, the structural-zero cross-block off-diagonals (
 
 ### NONMEM cross-check
 
-On `data/warfarin.csv` (10 subjects, 1-cpt oral, proportional error) against NONMEM 7.5.1 `$COVARIANCE MATRIX=R`, **FOCEI** (`$EST METHOD=1 INTER`):
+On `data/warfarin.csv` (10 subjects, 1-cpt oral, proportional error), ferx's converged fit against NONMEM 7.6.0 `$COVARIANCE MATRIX=R` at NONMEM's MLE (`nonmem_anchor/wf_{focei,foce}_cov_{r0,r12}.ctl`: the MLE printed to six significant figures, `MAXEVAL=0`), at the default precision and at `SIGL=12` ([#2201](https://github.com/FeRx-NLME/ferx-core/issues/2201)). ferx reaches NONMEM's OBJ to 1e-6 in both methods. **FOCEI** (`$EST METHOD=1 INTER`, OBJ −286.0042):
 
-| Parameter | ferx SE | NONMEM SE | rel. diff |
-|-----------|---------|-----------|-----------|
-| TVCL      | 0.00712 | 0.00710   | +0.3% |
-| TVV       | 0.2350  | 0.2401    | −2.1% |
-| TVKA      | 0.1506  | 0.1486    | +1.3% |
-| PROP_ERR (SD) | 0.000832 | 0.000835 | −0.4% |
-| ω²(CL)    | 0.01291 | 0.01279   | +0.9% |
-| ω²(V)     | 0.00403 | 0.00431   | −6.4% |
-| ω²(KA)    | 0.1530  | 0.1504    | +1.8% |
+| Parameter | ferx SE | NONMEM `MATRIX=R` | rel. diff | NONMEM `MATRIX=R SIGL=12` | rel. diff |
+|-----------|---------|---------|--------|---------|--------|
+| TVCL      | 0.007097 | 0.007097 | −0.00% | 0.007098 | −0.01% |
+| TVV       | 0.2401  | 0.2401  | −0.01% | 0.2401  | −0.01% |
+| TVKA      | 0.1486  | 0.1487  | −0.02% | 0.1488  | −0.12% |
+| PROP_ERR (SD) | 0.0008354 | 0.0008355 | −0.01% | 0.0008356 | −0.02% |
+| ω²(CL)    | 0.01279 | 0.01279 | +0.01% | 0.01279 | +0.01% |
+| ω²(V)     | 0.004305 | 0.004306 | −0.01% | 0.004306 | −0.01% |
+| ω²(KA)    | 0.1504  | 0.1504  | +0.01% | 0.1504  | +0.00% |
 
-and **FOCE** (`$EST METHOD=1`, no `INTER`), where ferx's OFV equals NONMEM's (−280.3595 for both since #1722 froze the EBE search's residual variance at $f(\eta{=}0)$; −280.3640 before) and so do the standard errors:
+and **FOCE** (`$EST METHOD=1`, no `INTER`, OBJ −280.3595; ferx's OFV has equalled NONMEM's since #1722 froze the EBE search's residual variance at $f(\eta{=}0)$):
 
-| Parameter | ferx SE | NONMEM SE | rel. diff |
-|-----------|---------|-----------|-----------|
-| TVCL      | 0.006630 | 0.006627 | +0.04% |
-| TVV       | 0.2341  | 0.2340    | +0.01% |
-| TVKA      | 0.1245  | 0.1245    | 0.00% |
-| PROP_ERR (SD) | 0.000942 | 0.000941 | +0.04% |
-| ω²(CL)    | 0.01280 | 0.01280   | +0.01% |
-| ω²(V)     | 0.004297 | 0.004297 | −0.01% |
-| ω²(KA)    | 0.1608  | 0.1606    | +0.09% |
+| Parameter | ferx SE | NONMEM `MATRIX=R` | rel. diff | NONMEM `MATRIX=R SIGL=12` | rel. diff |
+|-----------|---------|---------|--------|---------|--------|
+| TVCL      | 0.006628 | 0.006628 | −0.00% | 0.006626 | +0.02% |
+| TVV       | 0.2340  | 0.2341  | −0.00% | 0.2341  | −0.00% |
+| TVKA      | 0.1245  | 0.1245  | +0.01% | 0.1250  | −0.44% |
+| PROP_ERR (SD) | 0.0009416 | 0.0009415 | +0.00% | 0.0009419 | −0.03% |
+| ω²(CL)    | 0.01280 | 0.01280 | −0.00% | 0.01280 | −0.00% |
+| ω²(V)     | 0.004298 | 0.004298 | +0.00% | 0.004298 | +0.00% |
+| ω²(KA)    | 0.1608  | 0.1608  | +0.01% | 0.1608  | −0.02% |
 
-(macOS arm64. Before #1722 the FOCE column was off by up to 6% — ω²(KA) 0.1510 — because the covariance step linearised around EBEs NONMEM does not use. A FOCE fit with proportional or combined error now takes the FD covariance stencil; see [Where the residual variance is taken](#inner-loop-residual-variance).) Both are guarded by `tests/warfarin_covariance_nonmem.rs` within a 20% band.
+(macOS arm64 and Linux aarch64 give the same gaps to the digits shown.) The IOV fit (`data/warfarin_iov.csv`, κ on CL, FOCEI, OBJ 308.8305) agrees as closely: worst gap −0.31% against the default precision and +0.85% against `SIGL=12`, both SE(TVKA); κ²(CL) within 0.02%. All three are guarded by `tests/warfarin_covariance_nonmem.rs` against the `SIGL=12` column, with bands set from the measured worst gaps: 0.2% (FOCEI), 0.7% (FOCE) and 1.5% (IOV). Before #2201 the anchors read NONMEM 7.5.1 at default precision with a 20% band (40% on κ, whose two fits then sat at different optima).
+
+Here the default-precision column is the closer one. `SIGL=12` moves NONMEM's θ SEs, SE(TVKA) most, away from both its own default and ferx's analytic R; the Ω SEs barely move. ferx's reconverged finite-difference R agrees with its analytic R to 2e-4, and a tighter `$ESTIMATION SIGL=12` leaves NONMEM's numbers unchanged. The gap is therefore NONMEM's finite-difference error at the smaller step. (Before #1722 the FOCE column was off by up to 6% — ω²(KA) 0.1510 — because the covariance step linearised around EBEs NONMEM does not use. A FOCE fit with proportional or combined error now takes the FD covariance stencil; see [Where the residual variance is taken](#inner-loop-residual-variance).)
 
 #### Compare against `$COV SIGL=12`, not the default {#nonmem-cov-precision}
 
@@ -611,7 +668,7 @@ NONMEM builds its R-matrix by finite differences, at a precision `$COVARIANCE` i
 | ω²(sponsor) | 0.05712 | 0.07262 | −21.3% | 0.05713 | −0.02% |
 | σ² (ADD)  | 0.02621 | 0.03253 | −19.4% | 0.02629 | −0.30% |
 
-The other four parameters agree within 1% at `SIGL=12` too. A central-difference Hessian of ferx's own OFV, re-finding the EBEs at every point, agrees with the analytic R to 2.3e-4, so the default-precision column was NONMEM's error, not ferx's. For an SE comparison, set `$COVARIANCE MATRIX=R SIGL=12` (with `$ESTIMATION SIGDIG` unchanged, the optimum does not move). Guarded by `nested_levels_r_ses_match_nonmem_matrix_r_at_sigl12` in `tests/nested_levels_nonmem_anchor.rs` (3% band; it also asserts the default-precision column fails that band).
+The other four parameters agree within 1% at `SIGL=12` too. A central-difference Hessian of ferx's own OFV, re-finding the EBEs at every point, agrees with the analytic R to 2.3e-4, so the default-precision column was NONMEM's error, not ferx's. For an SE comparison, set `$COVARIANCE MATRIX=R SIGL=12` (with `$ESTIMATION SIGDIG` unchanged, the optimum does not move). `SIGL=12` is not uniformly closer, though: on the warfarin anchors above it moves SE(TVKA) by up to 1.2% away from both ferx and NONMEM's own default, so when the two NONMEM columns disagree, a third computation (ferx's reconverged finite-difference R, `analytic_cov_hessian = false`) decides which side is wrong. Guarded by `nested_levels_r_ses_match_nonmem_matrix_r_at_sigl12` in `tests/nested_levels_nonmem_anchor.rs` (3% band; it also asserts the default-precision column fails that band).
 
 ### Covariance estimator: R, S, or sandwich
 
@@ -638,7 +695,7 @@ Before #2974 the score held each subject's EBEs and their linearisation at the e
 
 #### NONMEM cross-check at a common point (S, R, RSR)
 
-`S` contains no `R`, so it is the like-for-like comparison with NONMEM's `MATRIX=S`: both engines are evaluated at one fixed point, NONMEM 7.6's own MLE printed to six significant figures (`$ESTIMATION MAXEVAL=0`; ferx `outer_maxiter = 0`), and both re-estimate the EBEs there. Control streams are `nonmem_anchor/wf_{focei,foce,iov}_*.ctl` and their outputs `nonmem_anchor/results/wf_{focei,foce,iov}_*.{ext,lst}`, guarded by `tests/covariance_s_nonmem_eval_anchor.rs`. Worst relative SE gap over θ, Ω (and the IOV variance):
+`S` contains no `R`, so it is the like-for-like comparison with NONMEM's `MATRIX=S`: both engines are evaluated at one fixed point, NONMEM 7.6's own MLE printed to six significant figures (`$ESTIMATION MAXEVAL=0`; ferx `outer_maxiter = 0`), and both re-estimate the EBEs there. Control streams are `nonmem_anchor/wf_{focei,foce,iov}_*.ctl` and their outputs `nonmem_anchor/results/wf_{focei,foce,iov}_*.{ext,nm.json}`, guarded by `tests/covariance_s_nonmem_eval_anchor.rs`. Worst relative SE gap over θ, Ω (and the IOV variance):
 
 | Model | `s` vs `MATRIX=S` | `s` before #2974 | `r` vs `MATRIX=R` | `rsr` vs default `$COV` |
 |---|---|---|---|---|
@@ -762,7 +819,7 @@ The SIR fallback inherits all `sir_*` settings (`sir_samples`, `sir_df`, `sir_re
 
 The outer loop terminates when any of:
 - The gradient norm falls below `outer_gtol` (default 1e-6)
-- The maximum number of iterations (`maxiter`) is reached
+- `maxiter` is spent (objective evaluations on the NLopt optimizers, iterations on `trust_region`; [what it counts](../model-file/fit-options.qmd#maxiter-budget))
 - The optimizer reports convergence (NLopt `XtolReached` or `FtolReached`)
 
 The inner loop terminates when the gradient norm falls below `inner_tol` (default `1e-5`, tight enough that residual EBE noise does not perturb the marginal objective the outer optimizer minimises — see [`fit-options.md`](../model-file/fit-options.qmd#general-options) for tuning guidance) or `inner_maxiter` (default 200) iterations are reached.
@@ -786,7 +843,8 @@ When they do not, the optimizer is **restarted once from the best point it reach
 ([#1277](https://github.com/FeRx-NLME/ferx-core/issues/1277)), on whatever is left of the
 fit's `maxiter` budget. It usually costs nothing in the sense that matters: the restart is
 adopted only if it ends at a **strictly lower** objective, so it can never make a reported
-fit worse. On the two-compartment deep-compartment model in
+fit worse. The one tie it wins is a restart that
+[the check below](#restart-at-its-own-start) verified as an optimum. On the two-compartment deep-compartment model in
 `tests/fixtures/two_cpt_dcm_regularized.ferx`, started without an `init` line, L-BFGS quit
 at evaluation 12 with the trace
 still falling ~2600 OFV per evaluation; the restart ran to convergence 3886 OFV units lower
@@ -804,6 +862,15 @@ point; what the restart does is re-arm that rescale around a gradient that is no
 Later in the same fixture the other cap fires — a subject switches EBE mode, the curvature
 pair goes degenerate, the next direction is ~$10^{17}$ long and ten reductions cannot find a
 decrease — and there the restart's fresh curvature memory is what helps.
+
+A gradient-based fit that still ends in a `Failure` says whether the objective **jumps** at the
+best point ([#2713](https://github.com/FeRx-NLME/ferx-core/issues/2713)). ferx moves the parameters
+by `1e-6` down the gradient, re-solves the EBEs at both ends from the same modes, and counts the
+subjects whose objective changes by more than 0.01. Jumps larger than the remaining
+descent can stop a line search: on a fit of 5,112 subjects that ended this way, 16 jumped, by up to
+2.2.
+Integration error in `[odes]` can cause them, so a tighter `ode_reltol` / `ode_abstol` may help.
+If none jump, the warning says so. Quadrature and `[mixture]` fits skip this check.
 
 A restarted fit says so: `FitResult.warnings` carries an `optimizer_health` entry naming
 the objective and evaluation count it was restarted from, and the run's own `converged`
@@ -995,8 +1062,8 @@ with proportional error the objective is rough on the scale an inner solve works
 EBE the inner loop certified, one subject's finite-difference curvature is −2189 and its
 exact $\nabla_\eta l$ 0.36 at the default tolerances, and +2824 and $4 \times 10^{-7}$ at
 `ode_reltol = 1e-10`, `ode_abstol = 1e-12` (macOS). The same roughness is why some subjects
-take [fixed-EBE outer gradients](#declines-at-a-non-pd-inner-hessian) on this fit: the exact
-$H$ at such an EBE can be indefinite.
+decline the outer gradient at their EBE on this fit (the exact $H$ there can be indefinite)
+and are [served at a re-solved EBE](#declines-at-a-non-pd-inner-hessian).
 
 A fit that reports an objective materially above the one its first evaluation scored is
 therefore **not reported as converged**. It carries a `Critical` `convergence` warning
@@ -1020,7 +1087,11 @@ loop and the outer loop of a fit with a
 both objectives are the profiled one, the levels solved at the point: the start's is what
 `maxiter = 0` reports, plus any covariate-network penalty. On the profile tests' MBMA fixture with `inner_maxiter = 2`, the guard
 rejects the start (OFV 26.47) and the run ends at 66.02, which is now reported not
-converged. `gn` and `gn_hybrid` (including its FOCE-I polish) do not run the check.
+converged. `gn` and `gn_hybrid` need no check: a trust-region step is kept only when it
+lowers the objective, the FOCE-I polish only when it ends below the GN result, and a start
+probe only when it beats the start, all on the penalized objective. On `two_cpt_oral_cov`
+with `inner_maxiter = 2` the polish found no feasible evaluation and scored the GN endpoint
+at 166.42, above the start's −740.45, so it was discarded (#2519).
 
 On that transit fit, `max_unconverged_frac = 0.3` lets the optimizer rank the start: the
 same L-BFGS fit then stays at OFV −228.8107 (macOS), reported with `W_STALLED_AT_INIT`,
@@ -1042,6 +1113,54 @@ The start is left unscored, and not compared, when it fails at `inner_maxiter` o
 more (a re-score would repeat the same solve), when the re-score fails as well, and in an
 evaluation-only fit. The unprofiled loop never needs this: an inner loop that runs out of
 iterations still scores, and the guard rejects the start as above.
+
+### When Ω converges next to singular {#lower-optimum-probe}
+
+A fit can converge to a genuine local minimum while a lower one exists at a different
+*population* mode, for example with the inter-individual variability carried by a different
+parameter. The EBE checks of [the final inner loop](#final-inner-loop) cannot see this,
+because the EBEs are not what moved. The one sign ferx reads is an estimated Ω correlation
+at the edge of the positive-definite cone: when a converged single-start `foce`, `focei`,
+`laplace`, `gn` or `gn_hybrid` fit ends with an estimated (not fixed, not structural)
+correlation at `|ρ| ≥ 0.99`, ferx **refits once** from the fit's own θ and σ with the model's
+initial Ω, without the covariance step
+([#3366](https://github.com/FeRx-NLME/ferx-core/issues/3366)). When that refit reaches an OFV
+more than 0.5 below the reported one, the fit carries `W_LOWER_OPTIMUM_FOUND` and its status
+reads `CONVERGED WITH ISSUES`. The message gives the refit's OFV and every estimate a restart
+needs (θ, the whole Ω, Ω_IOV, σ and residual correlations), and the warning's `details` carry
+the same values as JSON (`refit.theta`, `refit.omega`, `refit.sigma`, …). The reported
+estimates are not replaced and `converged` is not changed: the message is for you to refit
+from those values, or with `n_starts > 1`, and compare. A refit within 0.5, or one that
+fails, is noted at `Info` as `W_LOWER_OPTIMUM_NOT_FOUND` (same code, `lower_optimum_probe`),
+so a run says that it checked; the status is unchanged. Under a covariate-network penalty (`nn_l2` / `nn_smooth`) the two fits
+are compared on the penalized objective they both minimised, as multi-start ranks its starts. The 0.5 sits above the 0.33 OFV that `bobyqa` starts on one optimum
+were measured apart, so a derivative-free stop short of the same optimum does not warn.
+
+A multi-start fit (`n_starts > 1`), a method chain and a `[mixture]` model are not probed:
+the first already compares starts, the probe would restart only the chain's last stage, and
+the restart does not carry a mixture's per-class Ω. The refit's cost,
+one more fit without the covariance step, is paid only when the trigger fires, and is not
+counted in the reported wall time. It can exceed the fit's own: on the synthetic fixture of
+`tests/lower_optimum_probe.rs` the fit takes 0.8 s and the refit 5.4 s (macOS arm64, one
+thread), and on the melphalan model below 1.1 s and 0.4 s.
+
+The probe is a single restart, not a search, and on a flat objective its outcome can depend
+on the platform: on that fixture the refit lands 3.15 below the fit on macOS arm64 (a
+warning) and 0.08 below it on Linux arm64 (a note). A clean note is not proof that no lower
+optimum exists.
+
+On a melphalan two-compartment ODE model (68 subjects, 221 observations, block Ω on CL, V
+and V2; macOS arm64):
+
+| Run | OFV | ω²(V) | ω²(V2) |
+|---|---|---|---|
+| ferx from the model's initial values | 2686.6707 | 0.185 | 0.423 |
+| the probe's refit | 2685.9107 | 0.357 | 0.187 |
+| NONMEM 7 FOCEI, stopped at its evaluation limit | 2686.2386 | 0.360 | 0.183 |
+
+The first run converges with ρ(η_CL, η_V) = 0.999 and the variability on V2, and now warns;
+the refit carries it on V, with ρ ≈ 0.86. ferx scores NONMEM's final estimates at 2686.2388,
+so the three runs share one objective: NONMEM was on its way into the lower basin.
 
 ## Warm Starting
 
@@ -1163,7 +1282,7 @@ subjects are the ones the warning names; read their `IPRED` and `IWRES` with tha
 #### The comparison as a diagnostic {#final-ebes-diagnostic}
 
 A cold re-solve that lands materially worse — or returns no usable number at all — raises the
-`ebe_start_dependent` warning (see [Warnings](../warnings.qmd#codes-convergence-fit)), which
+`ebe_start_dependent` warning (see [Warnings](../warnings.qmd#codes-start-dependence)), which
 quotes both objectives and names the subjects the cold solve missed on, largest gap first (the
 first ten, then a count). The estimates are
 unaffected; what depends on the starting point is the EBEs at them, and so every diagnostic
@@ -1211,9 +1330,9 @@ and a gap ends the leg for the restart. Before, a trapped leg ran until NLopt it
 On a 10-subject subset of the Michaelis–Menten benchmark below (`tests/ebe_basin_shift.rs`)
 the probe stops the trapped first leg at its 33rd evaluation, where a cold solve scores
 68.08, and the restart converges at 63.29. A leg the probe clears runs on unchanged, at the
-cost of one cold inner pass per probe. On `examples/warfarin_dcm.ferx` (Linux) the probe
-catches a trapped first leg at its 64th evaluation instead of the 96th, and the restart
-converges at −1173.56 either way (#2204).
+cost of one cold inner pass per probe. On `examples/warfarin_dcm.ferx` as it was before it declared `init`
+(Linux), the probe caught a trapped first leg at its 64th evaluation instead of the 96th, and
+the restart converged at −1173.56 either way (#2204).
 
 A probe ends the leg only when the gap comes from at least **1 % of the subjects** (#2600).
 On a large population a handful of subjects almost always sits in a lower cold mode: a
@@ -1233,6 +1352,41 @@ mode. The restart reaches 775.39 with different estimates (TVVMAX 1.261 → 1.19
 search gets enough starts (`MCETA=200`), a gap of 8.935 against ferx's 8.938. Without
 `MCETA`, NONMEM's cold η search puts one subject in the higher mode at the optimum. Its own
 estimation from these starting values stops with rounding errors at 814.84.
+
+#### A restart that does not leave its own start {#restart-at-its-own-start}
+
+A restart, for a basin shift or a [mid-descent stall](#stopping-without-converging), starts at
+the previous leg's estimates. A basin-shift restart's gain is mostly the EBE modes the cold
+solve found, not a step in θ, so it often ends closer to its own start than the escape step of
+0.01 in the optimizer's scaled space. The plateau rule and the
+verified-stop rule both require that step of a stop NLopt reported as a bare `Failure`, to
+tell a fit that descended from one that twitched and died at its start (#751). Before
+[#2707](https://github.com/FeRx-NLME/ferx-core/issues/2707), that alone made such a restart
+`converged: false`, however sound its stop: flat tail, a cold solve that reproduces the best
+objective seen, no subject off its modes.
+
+Now a restart rejected on that one ground is asked the question a
+[warm start at an optimum](optimizers.qmd#warm-start-at-an-optimum) is asked: the optimizer is
+restarted from a perturbation of the restart's point, and if it comes back to within 0.01 OFV,
+the point is reported converged. On a multimodal inner problem that perturbed run can trap in
+a higher mode as the fit did, so it runs the same restart chain before its answer is read.
+Only the fit's own restarts are announced in `FitResult.warnings`, not the perturbed run's.
+
+The check costs nothing on a restart that converged on its own terms, or that was rejected
+for any other reason. When the perturbed run instead ends more than 0.01 below the restart,
+the restart was not finished, and the perturbed run's result is reported, with its own
+`converged` verdict. That is not done on the first attempt, whose stall at the user's
+initial estimates stays flagged; a restart's start is not the user's. When it reaches no
+verdict, the restart is reported `converged: false` as before. The perturbed run spends what
+is left of the fit's `maxiter` budget; when it runs out, the fit reports the budget spent
+(`eval_budget_spent`) and the advice to increase `maxiter`. Either way the restart's
+notice in `FitResult.warnings` says which run the reported estimates come from.
+
+On a simulated population of 80 subjects, 24 of them flip-flop
+(`tests/fixtures/flip_flop_pop/`, fitted in closed form and as an ODE), both fits end at the
+optimum, OFV −3392.235417, and are now reported converged. The closed form stops through the
+verified-stop rule and the ODE twin through the plateau rule. The check costs about 85–95 more
+objective evaluations (73 → 156 and 112 → 208), about twice each fit's run time (Linux).
 
 ## Configuration Example
 

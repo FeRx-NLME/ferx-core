@@ -15,11 +15,11 @@
 //!   - `MODEL_SRC` below is byte-identical to his `datsim.ferx`;
 //!   - `data/datsim_oral.csv` is his `data.ferx.csv` (the `EVID` column is
 //!     present, so this does not depend on the no-EVID dose inference in #262);
-//!   - `tests/nonmem/datsim_oral.{ctl,lst}` is his NONMEM 7.6 control + output.
+//!   - `tests/nonmem/datsim_oral.{ctl,nm.json}` is his NONMEM 7.6 control + output.
 //!
 //! ## NONMEM cross-check
 //!
-//! From `tests/nonmem/datsim_oral.lst` (NONMEM 7.6, FOCEI INTER, `$SIGMA 1`):
+//! From `tests/nonmem/datsim_oral.nm.json` (NONMEM 7.6, FOCEI INTER, `$SIGMA 1`):
 //!
 //! | Parameter | ferx (FD) | NONMEM 7.6 |
 //! |-----------|-----------|------------|
@@ -107,15 +107,11 @@ fn corrected_structural_model_matches_nonmem_ofv() {
     let result =
         fit(&model, &pop, &model.default_params, &opts).expect("corrected #154 fit must run");
 
-    assert!(
-        result.ofv.is_finite(),
-        "OFV must be finite, got {}",
-        result.ofv
-    );
+    assert!(result.ofv.is_finite(), "OFV must be finite, got {}", result.ofv);
     assert!(
         (result.ofv - EXPECTED_OFV).abs() < TOLERANCE,
         "OFV {:.3} is outside the NONMEM-anchored band {:.2} ± {:.1} (NONMEM #OBJV \
-         70.851, tests/nonmem/datsim_oral.lst); a value near -29.5 (marginal collapse) \
+         70.851, tests/nonmem/datsim_oral.nm.json); a value near -29.5 (marginal collapse) \
          or ~2400 (floored predictions) is the #261 / ferx-r#154 regression this guards",
         result.ofv,
         EXPECTED_OFV,
