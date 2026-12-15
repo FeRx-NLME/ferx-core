@@ -166,6 +166,7 @@ pub use ferx_core::SaemKernel
 pub use ferx_core::SaemMstepSolver
 pub use ferx_core::SaemObjective
 pub use ferx_core::SaemOfv
+pub use ferx_core::SaemPx
 pub use ferx_core::ScaleAdaptation
 pub use ferx_core::ScaleFn
 pub use ferx_core::ScalingSpec
@@ -1941,6 +1942,7 @@ pub use ferx_core::types::SaemKernel
 pub use ferx_core::types::SaemMstepSolver
 pub use ferx_core::types::SaemObjective
 pub use ferx_core::types::SaemOfv
+pub use ferx_core::types::SaemPx
 pub use ferx_core::types::ScaleAdaptation
 pub use ferx_core::types::ScaleFn
 pub use ferx_core::types::ScalingSpec

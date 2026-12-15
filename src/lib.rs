@@ -460,7 +460,7 @@ pub mod types {
         ParameterScaling, ParsedModel, PkModel, PkParamFn, PkParams, PlanId, Population,
         PopulationFingerprint, PosteriorSummary, Prediction, PriorSpread, PriorSummary, RateMode,
         ResidualCorrelation, ResidualSerial, ResidualSerialKind, RuvMagFn, RuvMagnitude,
-        SaemGradientKernelStats, SaemKernel, SaemMstepSolver, SaemObjective, SaemOfv,
+        SaemGradientKernelStats, SaemKernel, SaemMstepSolver, SaemObjective, SaemOfv, SaemPx,
         ScaleAdaptation, ScaleFn, ScalingSpec, SigmaType, SigmaVector, SimOutcome, SimulationSpec,
         SirScale, StartRecord, StatusReason, Subject, SubjectResult, ThetaBlocks, ThetaTransform,
         TvFn, TypicalStatistic, TypicalValue, ViEtaGrad, ViFamily, ViFinalOfv, ViKl, ViOmegaUpdate,
