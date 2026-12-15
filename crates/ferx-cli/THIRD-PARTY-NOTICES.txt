@@ -4780,7 +4780,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ==============================================================================
 [44039a06cc56]
-nlopt 0.8.1: nlopt-2.9.1\COPYING
+nlopt 0.8.1: nlopt-2.9.1/COPYING
 ==============================================================================
 NLopt combines several free/open-source nonlinear optimization
 libraries by various authors.  See the COPYING, COPYRIGHT, and README
@@ -4824,7 +4824,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 [a3d919c29daf]
-nlopt 0.8.1: nlopt-2.9.1\COPYRIGHT
+nlopt 0.8.1: nlopt-2.9.1/COPYRIGHT
 ==============================================================================
 /* Copyright (c) 2007-2020 Massachusetts Institute of Technology
  *                         and other contributors
@@ -4851,7 +4851,7 @@ nlopt 0.8.1: nlopt-2.9.1\COPYRIGHT
 
 ==============================================================================
 [af4307d3bff9]
-nlopt 0.8.1: nlopt-2.9.1\src\algs\ags\COPYRIGHT
+nlopt 0.8.1: nlopt-2.9.1/src/algs/ags/COPYRIGHT
 ==============================================================================
 The MIT License (MIT)
 
@@ -4877,7 +4877,7 @@ SOFTWARE.
 
 ==============================================================================
 [b1bec5db134c]
-nlopt 0.8.1: nlopt-2.9.1\src\algs\bobyqa\COPYRIGHT
+nlopt 0.8.1: nlopt-2.9.1/src/algs/bobyqa/COPYRIGHT
 ==============================================================================
 /* Copyright (c) 2009 M. J. D. Powell (mjdp@cam.ac.uk)
  * Modifications Copyright (c) 2010 Massachusetts Institute of Technology
@@ -4904,7 +4904,7 @@ nlopt 0.8.1: nlopt-2.9.1\src\algs\bobyqa\COPYRIGHT
 
 ==============================================================================
 [ccd27c78f093]
-nlopt 0.8.1: nlopt-2.9.1\src\algs\cobyla\COPYRIGHT
+nlopt 0.8.1: nlopt-2.9.1/src/algs/cobyla/COPYRIGHT
 ==============================================================================
 Copyright (c) 1992, Michael J. D. Powell (M.J.D.Powell@damtp.cam.ac.uk)
 Copyright (c) 2004, Jean-Sebastien Roy (js@jeannot.org)
@@ -4931,7 +4931,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 [a7669da81aac]
-nlopt 0.8.1: nlopt-2.9.1\src\algs\direct\COPYING
+nlopt 0.8.1: nlopt-2.9.1/src/algs/direct/COPYING
 ==============================================================================
 This code is based on the DIRECT 2.0.4 Fortran code by Gablonsky et al. at
 	http://www4.ncsu.edu/~ctk/SOFTWARE/DIRECTv204.tar.gz
@@ -4964,7 +4964,7 @@ SOFTWARE.
 
 ==============================================================================
 [3c5c46128428]
-nlopt 0.8.1: nlopt-2.9.1\src\algs\esch\COPYRIGHT
+nlopt 0.8.1: nlopt-2.9.1/src/algs/esch/COPYRIGHT
 ==============================================================================
 /* Copyright (c) 2008-2013 Carlos Henrique da Silva Santos
  *
@@ -4990,7 +4990,7 @@ nlopt 0.8.1: nlopt-2.9.1\src\algs\esch\COPYRIGHT
 
 ==============================================================================
 [710d75277006]
-nlopt 0.8.1: nlopt-2.9.1\src\algs\luksan\COPYRIGHT
+nlopt 0.8.1: nlopt-2.9.1/src/algs/luksan/COPYRIGHT
 ==============================================================================
 ---------------------------------------------------------------------------
 
@@ -5038,7 +5038,7 @@ Acknowledgements:
 
 ==============================================================================
 [a99aa3c3b111]
-nlopt 0.8.1: nlopt-2.9.1\src\algs\newuoa\COPYRIGHT
+nlopt 0.8.1: nlopt-2.9.1/src/algs/newuoa/COPYRIGHT
 ==============================================================================
 /* Copyright (c) 2004 M. J. D. Powell (mjdp@cam.ac.uk)
  * Copyright (c) 2007-2011 Massachusetts Institute of Technology
@@ -5065,7 +5065,7 @@ nlopt 0.8.1: nlopt-2.9.1\src\algs\newuoa\COPYRIGHT
 
 ==============================================================================
 [f649b38c5067]
-nlopt 0.8.1: nlopt-2.9.1\src\algs\slsqp\COPYRIGHT
+nlopt 0.8.1: nlopt-2.9.1/src/algs/slsqp/COPYRIGHT
 ==============================================================================
 Copyright (c) 1988 Dieter Kraft
 
@@ -5130,7 +5130,7 @@ C      ------
 
 ==============================================================================
 [d49e3331fbd5]
-nlopt 0.8.1: nlopt-2.9.1\src\algs\stogo\COPYRIGHT
+nlopt 0.8.1: nlopt-2.9.1/src/algs/stogo/COPYRIGHT
 ==============================================================================
 The original StoGO code is:
 
