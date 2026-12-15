@@ -6,8 +6,8 @@ pagetitle: "Absorption lag time"
 
 > **Maturity: stable** — see [Feature Maturity](../maturity.qmd) for what this means.
 
-A `lagtime` PK parameter shifts the effective start of every dose record by
-a fixed amount. This is the standard way to model delayed-onset oral
+A `lagtime` PK parameter shifts the effective start of every dose into
+compartment 1 by a fixed amount; a dose into compartment n takes `ALAG{n}`. This is the standard way to model delayed-onset oral
 absorption: even after the dose is administered at clock time `t_dose`,
 no drug enters the system until `t_dose + lagtime`.
 
@@ -48,8 +48,10 @@ value (optionally with a random effect) flows through
 
 ## Semantics
 
-For every dose record (bolus, infusion, or oral depot), the effective
-arrival time is `dose.time + lagtime`. For infusions the duration is
+For every dose record into compartment 1 (bolus, infusion, or oral depot),
+the effective arrival time is `dose.time + lagtime`; a dose into compartment n
+arrives at `dose.time + ALAG{n}`, or undelayed when the model declares no
+`ALAG{n}`. For infusions the duration is
 unchanged — only the start (and therefore the end) shifts. An observation
 before the lagged arrival reads `0`.
 
@@ -73,18 +75,13 @@ the same event-time saltation as any other lagged dose.
 
 ## NONMEM equivalence
 
-NONMEM's per-compartment `ALAG1`, `ALAG2`, ... are mapped to a single
-`lagtime` slot in ferx-core, applied to all dose records of the model.
-For typical PK models (one absorption compartment, doses into the depot)
-this is equivalent to setting `ALAG1` on the depot compartment.
-
-On an **analytical** `pk` model, bind the lag through the bare `lagtime=`
-(alias `alag=`) argument. You may name the parameter `ALAG1`/`LAGTIME1` and map
-it — `pk(..., lagtime=ALAG1)` applies it exactly like `lagtime=TLAG` — but an
-`ALAG{n}`/`LAGTIME{n}` parameter left *unmapped* is a parse error, since on the
-single-route analytical engine it would otherwise be silently discarded (#725).
-Genuinely per-compartment lag (a different `ALAG{n}` per dose compartment) is an
-[ODE-model](ode-models.qmd) feature.
+The bare `lagtime` is NONMEM's `ALAG1`: it delays doses into compartment 1
+(and `CMT=0` doses) only ([#3620](https://github.com/FeRx-NLME/ferx-core/issues/3620)).
+A dose into compartment n takes `ALAG{n}` (alias `LAGTIME{n}`) when the model
+declares one, and no lag otherwise — on `pk` and ODE models alike. An unmapped
+`ALAG1` is another spelling of `lagtime=`; `ALAG{n}` for n ≥ 2 is read by its name,
+so `lagtime=ALAG2` is refused with a pointer to that form. Before #3620 the bare
+lag also delayed doses into every other compartment.
 
 ### Numeric cross-check against NONMEM 7.5.1
 

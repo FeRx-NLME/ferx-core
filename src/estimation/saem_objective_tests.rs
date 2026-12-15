@@ -1,4 +1,5 @@
 use super::*;
+use crate::types::SaemKernel;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -15,10 +16,7 @@ fn root() -> PathBuf {
 struct Normals(u64);
 impl Normals {
     fn u(&mut self) -> f64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         ((self.0 >> 11) as f64 + 0.5) / (1u64 << 53) as f64
     }
     fn z(&mut self) -> f64 {
@@ -36,10 +34,8 @@ fn accumulator_is_minus_two_log_of_the_mean_density() {
     for t in 0..3 {
         acc.update(&[draws[0][t], draws[1][t]]);
     }
-    let want: f64 = draws
-        .iter()
-        .map(|d| -2.0 * (d.iter().map(|v| (-v).exp()).sum::<f64>() / 3.0).ln())
-        .sum();
+    let want: f64 =
+        draws.iter().map(|d| -2.0 * (d.iter().map(|v| (-v).exp()).sum::<f64>() / 3.0).ln()).sum();
     let got = acc.value().unwrap();
     assert!((got - want).abs() < 1e-12, "{got} vs {want}");
 }
@@ -94,9 +90,7 @@ fn linear_gaussian_offset_from_the_posterior_expectation_is_ln2_minus_one() {
     let nll = |y: &[f64], eta: f64| {
         0.5 * (eta * eta / omega
             + omega.ln()
-            + y.iter()
-                .map(|v| s2.ln() + (v - eta).powi(2) / s2)
-                .sum::<f64>())
+            + y.iter().map(|v| s2.ln() + (v - eta).powi(2) / s2).sum::<f64>())
     };
     let mut rng = Normals(7);
     let k = 200_000;
@@ -110,21 +104,14 @@ fn linear_gaussian_offset_from_the_posterior_expectation_is_ln2_minus_one() {
         })
         .collect();
     for _ in 0..k {
-        let nlls: Vec<f64> = subjects
-            .iter()
-            .zip(&posts)
-            .map(|(y, (m, v))| nll(y, m + v.sqrt() * rng.z()))
-            .collect();
+        let nlls: Vec<f64> =
+            subjects.iter().zip(&posts).map(|(y, (m, v))| nll(y, m + v.sqrt() * rng.z())).collect();
         for (e, n) in expectation.iter_mut().zip(&nlls) {
             *e += 2.0 * n / k as f64;
         }
         acc.update(&nlls);
     }
-    let c_sum: f64 = subjects
-        .iter()
-        .zip(&posts)
-        .map(|(y, (m, _))| nll(y, *m))
-        .sum();
+    let c_sum: f64 = subjects.iter().zip(&posts).map(|(y, (m, _))| nll(y, *m)).sum();
     let got = acc.value().unwrap();
     let exact = 2.0 * c_sum + subjects.len() as f64 * 2.0_f64.ln();
     let expect_sum: f64 = expectation.iter().sum();
@@ -167,23 +154,42 @@ fn ext_first_table_final(name: &str) -> HashMap<String, f64> {
     last
 }
 
-/// (ferx model, data, NONMEM .ext): the 1-η additive-mu-reference anchor (6 subjects) and the
-/// two-η covariate anchors, the fast ones.
-const ANCHORS: &[(&str, &str, &str)] = &[
+/// (ferx model, data, NONMEM .ext, E-step kernel): the 1-η additive-mu-reference anchor
+/// (6 subjects), the two-η covariate anchors, and the five-η shared-exponent anchor.
+///
+/// The shared anchor runs `saem_kernel = imh` (#3497). Its likelihood has a second basin:
+/// subject 2 in the flip-flop mode of its V1/KA posterior (η_V1 ≈ −1.8, η_KA ≈ −1.0) with
+/// ω²(V1) doubled to ≈ 0.23, an IS −2LL about 29 above the main basin's −1199.4. The default
+/// random walk lands there on 6 of seeds 1..=15 (seed 1 among them, SAEMOBJ −2177.3, +0.22 per
+/// N·n_η) and stays there at 2000 exploration iterations; NONMEM 7.6.0 (`ISAMPLE=10`) reached
+/// the main basin on all of seeds 1..=5, and the IMH kernel on all of seeds 1..=15. Under the
+/// random walk this entry would test which basin seed 1 falls in, not the objective.
+/// Realised under `imh`, seed 1: −0.0216 on Linux aarch64, −0.0183 on macOS arm64; seeds
+/// 1..=15 on macOS span −0.021 … +0.031.
+const ANCHORS: &[(&str, &str, &str, SaemKernel)] = &[
     (
         "saem_additive_mu.ferx",
         "nonmem_anchor/saem_additive_mu.csv",
         "saem_additive_mu.ext",
+        SaemKernel::RandomWalk,
     ),
     (
         "covmuref_additive_saem_fit.ferx",
         "data/covmuref_additive.csv",
         "covmuref_additive_saem.ext",
+        SaemKernel::RandomWalk,
     ),
     (
         "covmuref_power_saem_fit.ferx",
         "data/covmuref_power.csv",
         "covmuref_power_saem.ext",
+        SaemKernel::RandomWalk,
+    ),
+    (
+        "covmuref_shared_saem_fit.ferx",
+        "nonmem_anchor/covmuref_shared.csv",
+        "covmuref_shared_saem.ext",
+        SaemKernel::Imh,
     ),
 ];
 
@@ -195,7 +201,7 @@ const ANCHOR_BAND_PER_ETA: f64 = 0.04;
 #[test]
 fn saem_objective_of_a_ferx_fit_matches_nonmems_printed_saemobj() {
     let mut worst = 0.0_f64;
-    for (model, data, ext) in ANCHORS {
+    for (model, data, ext, kernel) in ANCHORS {
         let nm = ext_first_table_final(ext)["SAEMOBJ"];
         let prep = crate::prepare_run(
             root().join("nonmem_anchor").join(model).to_str().unwrap(),
@@ -205,15 +211,11 @@ fn saem_objective_of_a_ferx_fit_matches_nonmems_printed_saemobj() {
         let opts = crate::types::FitOptions {
             verbose: false,
             run_covariance_step: false,
+            saem_kernel: *kernel,
             ..prep.parsed.fit_options.clone()
         };
-        let r = crate::fit(
-            &prep.parsed.model,
-            &prep.population,
-            &prep.init_params,
-            &opts,
-        )
-        .expect("fit");
+        let r = crate::fit(&prep.parsed.model, &prep.population, &prep.init_params, &opts)
+            .expect("fit");
         let obj = r.saem_objective.as_ref().expect("a SAEM objective");
         assert_eq!(obj.kind, crate::types::SaemOfv::Saem, "{ext}");
         let n_ne = (prep.population.subjects.len() * prep.parsed.model.n_eta) as f64;
@@ -224,10 +226,7 @@ fn saem_objective_of_a_ferx_fit_matches_nonmems_printed_saemobj() {
             r.ofv
         );
         worst = worst.max(off.abs());
-        assert!(
-            off.abs() <= ANCHOR_BAND_PER_ETA,
-            "{ext}: {off:+.5} per N*neta"
-        );
+        assert!(off.abs() <= ANCHOR_BAND_PER_ETA, "{ext}: {off:+.5} per N*neta");
     }
     assert!(worst.is_finite());
 }

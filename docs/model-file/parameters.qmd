@@ -1191,7 +1191,7 @@ omega ETA_CL ~ 0.0          # rejected: E_OMEGA_INIT_AT_RAIL
 
 A *free* zero asks the optimizer to estimate a variance from a start it cannot
 leave. The optimizer works on `ln(L_ii)` (the log Cholesky diagonal), bounded
-below at `-6`; a declared zero is regularised to a variance of `1e-8`, which
+below at `-6`; a free declared zero is regularised to a variance of `1e-8`, which
 packs to `ln(L) = -9.21` — below its own bound — so the start is clamped onto
 the rail. From there the coordinate either stays collapsed or runs away to the
 opposite rail (variance ≈ 1.6e5), and the **theta** estimates move with it: on a
@@ -1214,9 +1214,8 @@ Two things are deliberately outside the check. **Sigma**: a free
 optimum, so it is not rejected. **Runs where nothing searches**: with
 `maxiter = 0` (NONMEM `MAXEVAL=0`) a zero variance is accepted — which is what
 lets `ferx gam --no-fit`, and any evaluation at fixed parameters, keep working.
-`saem`, `imp`, `impmap`, `bayes` and `vi` carry their own iteration counts, and
-`gn_hybrid` runs a fixed polish budget, so all six are checked regardless of
-`maxiter`.
+`saem`, `imp`, `impmap`, `bayes` and `vi` carry their own iteration counts, so
+all five are checked regardless of `maxiter`.
 
 ::: {.callout-warning}
 ## `maxiter = 0` still clamps the start
@@ -1228,7 +1227,8 @@ with `maxiter = 0`, a free `omega ETA_CL ~ 0.0` is **evaluated at the rail
 variance `exp(-12) ≈ 6.14e-6`**, not at the `1e-8` it is stored as, and nothing
 says so. Write `omega ETA_CL ~ 0.0 FIX` if you want the objective evaluated at
 the variance you declared — a fixed coordinate is pinned at its own packed
-start, so the clamp cannot move it.
+start, so the clamp cannot move it. (A fixed zero the model removes is held at 0,
+not evaluated: see [individual parameters](individual-parameters.qmd).)
 
 This is not specific to variances: a `theta TVCL(0.05, 0.1, 10.0)` is scored at
 `0.1`, a factor of two. The `theta` case is reported at `maxiter = 0`: the run
@@ -1471,14 +1471,44 @@ Kappa declaration order determines the IOV omega matrix layout and the kappa col
 
 ## Parameter-level correlation in output
 
-When a `block_omega` (or `block_kappa`) is estimated, ferx reports a **parameter-level correlation** for each off-diagonal pair in the console and YAML output. This differs from the eta-level (normal-scale) correlation `ω_ij / √(ω_ii · ω_jj)`:
+When a `block_omega` (or `block_kappa`) is estimated, ferx reports a **parameter-level correlation** for each off-diagonal pair in the console and YAML output. This differs from the eta-level (normal-scale) correlation `ω_ij / √(ω_ii · ω_jj)`. The formula is chosen from each ETA's type, the type the OMEGA rows report:
 
-| Both etas lognormal (`THETA * exp(ETA)`) | `(exp(ω_ij) − 1) / √((exp(ω_ii) − 1)(exp(ω_jj) − 1))` |
+| ETA `i` × ETA `j` | Reported correlation |
 |---|---|
-| Both etas additive (`THETA + ETA`) | `ω_ij / √(ω_ii · ω_jj)` (same as eta-level) |
-| Mixed or complex expressions | Falls back to eta-level; a warning is added to `FitResult.warnings` |
+| `log_normal` × `log_normal` (`THETA * exp(ETA)`, also `exp(ETA + KAPPA)`) | `(exp(ω_ij) − 1) / √((exp(ω_ii) − 1)(exp(ω_jj) − 1))` |
+| `additive` × `additive` (`THETA + ETA`) | `ω_ij / √(ω_ii · ω_jj)` (same as eta-level) |
+| `log_normal` (`i`) × `additive` (`j`) | `ω_ij / √(ω_jj (exp(ω_ii) − 1))` (the log-normal index sits in the exponent) |
+| any pair with a `logit`, `logit_probability`, `custom` or unknown type | Eta-level; a warning in `FitResult.warnings` names each ETA's type, e.g. `ETA_V × ETA_CL are not both log-normal (ETA_V is log_normal, ETA_CL is custom)` |
 
-The formula for lognormal pairs is the standard bivariate lognormal identity and reflects the correlation between the actual PK/PD parameters (e.g. CL and V) rather than their underlying normal variates.
+For log-normal and additive ETAs the value is the correlation of each parameter's η factor: `exp(±η)` for a log-normal one, `±η` for an additive one.
+
+### A negated ETA {#param-corr-negated-eta}
+
+An ETA can enter its parameter with a minus sign: `TVV * exp(-ETA_V)`, `TVV / exp(ETA_V)`, `exp(TVV - ETA_V)` or `TVV - ETA_V`. Its factor is then `exp(−η)` or `−η`, so its covariance with the other ETA's factor is `−ω_ij`. Every formula in the table reads `s_i · s_j · ω_ij` in place of `ω_ij`, with `s = −1` for a negated ETA and `+1` otherwise. Two negated ETAs give the same value as two plain ones. The type, and so the CV% or SD, does not change.
+
+An ETA that enters with both signs has no single factor. Examples: `+ETA_V` in one `if` branch and `-ETA_V` in another (an `if` without an `else` counts), or `exp(ETA_CL)` in `CL` and `exp(-ETA_CL)` in `Q`. Its pairs are reported eta-level, with a warning that names it: `ETA_V × ETA_CL: ETA_V enters with both signs (+η and −η); falling back to eta-level correlation`. A pair whose type has no closed form gets only the type warning above.
+
+### A negative typical value {#param-corr-negative-factor}
+
+A log-normal parameter whose η-free part is negative, `P = −A · exp(η)` (`-TVV * exp(ETA_V)`, `TVV * -exp(ETA_V)`, a θ estimated below zero), is minus a log-normal factor, so the whole correlation flips sign. After the fit, ferx evaluates every parameter at the estimated θ, `η = 0` and each subject's covariates at each of its observation records (its baseline covariates when it has none), in every mixture class. It takes the sign of the parameters each ETA is log-normal on (those with `∂ log|P| / ∂η = ±1`, the [#1724](https://github.com/FeRx-NLME/ferx-core/issues/1724) definition), and multiplies the log-normal formulas by it; an ETA on no such parameter counts as positive. The parameters are the variables the ETA reaches that a consuming block reads, or that nothing reads, as for its η sign; a variable assigned inside an `if` that nothing reads is dead code and is not measured. An additive parameter `A ± η` correlates as `±η` whatever the sign of `A`, so its sign is not used.
+
+An ETA has no single factor sign when its parameter values are positive in some places and negative in others: across subjects or records, as for `(WT - 70) * exp(ETA_V)` on a dataset with weights on both sides of 70, or across its parameters, as for `CL = TVCL * exp(ETA_CL)` beside `Q = -TVQ * exp(ETA_CL)`. So does an ETA with a parameter ferx does not evaluate: one assigned in both branches of an `if` and read only by `[binary_model]`, `[count_model]` or `[markov_model]`. Its pairs are reported eta-level with the warning `ETA_V has no single parameter sign on the data`.
+
+### Which parameter {#param-corr-which-parameter}
+
+Signs, like the type, are read **by use**: on the variable the structural model, `[odes]` or another consuming block reads. With `MTT = TVMTT * exp(ETA_MTT)` and `[odes]` reading only `KTR = 4 / MTT`, the parameter is `KTR = (4 / TVMTT) · exp(−ETA_MTT)`: the reported correlation is that of `CL` and `KTR` (negative for a positive `ω_ij`), not of `CL` and `MTT`, though the OMEGA row is named after `ETA_MTT`. The same holds for a micro-constant `K21 = Q / V2` or a rate `K = 0.693 / THALF`. The CV% is the same either way.
+
+NONMEM check (#3262, `nonmem_anchor/param_corr_neg_sim.ctl`): NONMEM 7.6.0 `$SIMULATION`, the mean empirical correlation of 20 subproblems of 100 000 subjects at `ω = [[1, 0.4], [0.4, 1]]`.
+
+| Pair | NONMEM (SE) | ferx | Without the sign |
+|---|---|---|---|
+| `THETA * exp(ETA_1)` × `THETA * exp(-ETA_2)` | −0.191347 (7.6e-4) | −0.191866 | +0.286231 |
+| `THETA * exp(ETA_1)` × `THETA - ETA_2` | −0.303275 (9.2e-4) | −0.305150 | +0.305150 |
+| `THETA * exp(ETA_1)` × `-THETA * exp(ETA_2)` | −0.284604 (1.2e-3) | −0.286231 | +0.286231 |
+
+### What the value means {#param-corr-meaning}
+
+The reported value equals the correlation of the parameters (e.g. CL and V) when each parameter carries only that ETA, unconditionally. A second random effect in the same `exp` (`exp(ETA_CL + KAPPA_CL)`) dilutes the parameter correlation toward zero relative to the reported one. For a conditional parameter such as `if (WT > 70) TVCL * exp(ETA) else TVCL`, it is the correlation within the branch that carries the ETA. For a `block_kappa` it is the within-subject, between-occasion correlation of the kappa factors. The log-normal × log-normal formula is the bivariate log-normal identity; the log-normal × additive one follows from Stein's lemma. Neither depends on the size of a positive typical value. A logit or shaped ETA has no such closed form: its parameter-scale correlation depends on the typical value, so ferx reports the eta-level number and says so.
 
 The result is exposed as `FitResult.omega_param_corr` (BSV) and `FitResult.omega_iov_param_corr` (IOV), and is used wherever ferx prints a `corr` or `correlation` value for a block omega pair.
 

@@ -94,19 +94,11 @@ fn population() -> Population {
 
 #[test]
 fn analytical_central_init_matches_ode_init() {
-    let an = parse_full_model(&analytical_src())
-        .expect("analytical model parses")
-        .model;
-    let ode = parse_full_model(&ode_src())
-        .expect("ODE model parses")
-        .model;
+    let an = parse_full_model(&analytical_src()).expect("analytical model parses").model;
+    let ode = parse_full_model(&ode_src()).expect("ODE model parses").model;
 
     // The analytical model must actually carry the parsed init.
-    assert_eq!(
-        an.analytical_init.len(),
-        1,
-        "[initial_conditions] should populate analytical_init"
-    );
+    assert_eq!(an.analytical_init.len(), 1, "[initial_conditions] should populate analytical_init");
     assert!(
         ode.analytical_init.is_empty(),
         "ODE model seeds state via init_fn, not analytical_init"
@@ -248,9 +240,7 @@ fn analytical_and_ode_init_agree_when_the_seed_reads_bioavailability() {
 fn predict_iov_carries_analytical_init() {
     use ferx_core::pk::predict_iov;
 
-    let an = parse_full_model(&analytical_src())
-        .expect("analytical model parses")
-        .model;
+    let an = parse_full_model(&analytical_src()).expect("analytical model parses").model;
     let pop = population();
     let subject = &pop.subjects[0];
 
@@ -420,51 +410,109 @@ fn analytical_3cpt_central_init_matches_ode_init() {
     assert_pred_agrees(&an, &ode, &iv_population(), 35.0);
 }
 
-/// A system reset (EVID=3/4) zeros every compartment, including the residual
-/// init baseline; nothing re-deposits the t=0 amount. Observations at/after the
-/// first reset must therefore carry NO baseline contribution (issue #521 review:
-/// the old code decayed the baseline across the reset-shifted clock, double-
-/// applying it to every post-reset occasion).
+/// A system reset (EVID=3/4) wipes every compartment and lays the init baseline down again,
+/// as NONMEM re-applies `A_0` (#3140, `nonmem_anchor/param_time_reset_seed.ctl`) and the
+/// `[odes]` twin re-seeds `init(...)` (#1133). Subject 1 resets twice mid-profile (the second
+/// at 9, so `t = 12` decays from the latest reset), subject 2 is an
+/// `EVID=4` first dose (a reset at its first record), and subject 3 is subject 2 without the
+/// reset. Before #3140 the closed form dropped the baseline from the first reset on: 30 → 0 at
+/// subject 1's `t = 5`, and subject 2 lost it entirely.
 #[test]
-fn analytical_init_zeroed_after_reset() {
-    let an = parse_full_model(&analytical_src())
-        .expect("analytical model parses")
-        .model;
-
-    // No doses: the only signal is the central baseline (30*V → conc 30 at t=0).
-    // A reset at t=5 must wipe it, so obs at t>=5 see 0 baseline.
-    let obs_times = vec![0.0, 1.0, 5.0, 8.0];
-    let n = obs_times.len();
-    let mut subj = common::subject("1", vec![], obs_times, vec![0.0; n], vec![2; n]);
-    subj.reset_times = vec![5.0];
+fn analytical_init_is_reseeded_at_a_reset_as_the_ode_twin() {
+    let an = parse_full_model(&analytical_src()).expect("analytical model parses").model;
+    let ode = parse_full_model(&ode_src()).expect("ODE model parses").model;
+    let obs = vec![0.0, 1.0, 5.0, 8.0, 12.0];
+    let n = obs.len();
+    let subject = |id: &str, resets: Vec<f64>| {
+        let dose = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+        let mut s = common::subject(id, dose, obs.clone(), vec![0.0; n], vec![2; n]);
+        s.reset_times = resets;
+        s
+    };
     let pop = Population {
         covariate_names: Vec::new(),
         dv_column: "DV".into(),
         input_columns: vec![],
         exclusions: None,
         warnings: vec![],
-        subjects: vec![subj],
+        subjects: vec![subject("1", vec![5.0, 9.0]), subject("2", vec![0.0]), subject("3", vec![])],
     };
-
     let pa = predict(&an, &pop, &an.default_params).unwrap();
-    assert!(
-        (pa[0].pred - 30.0).abs() < 1e-6,
-        "pre-reset baseline at t=0 should be 30, got {}",
-        pa[0].pred
-    );
-    assert!(
-        pa[1].pred > 0.0 && pa[1].pred < 30.0,
-        "pre-reset baseline at t=1 should decay below 30, got {}",
-        pa[1].pred
-    );
-    assert!(
-        pa[2].pred.abs() < 1e-12,
-        "baseline at reset time t=5 should be wiped to 0, got {}",
-        pa[2].pred
-    );
-    assert!(
-        pa[3].pred.abs() < 1e-12,
-        "baseline after reset (t=8) should stay 0, got {}",
-        pa[3].pred
-    );
+    let po = predict(&ode, &pop, &ode.default_params).unwrap();
+    for (x, y) in pa.iter().zip(&po) {
+        let tol = ATOL + RTOL * x.pred.abs();
+        assert!((x.pred - y.pred).abs() <= tol, "{x:?} vs ODE {y:?}");
+    }
+    // Subject 1 at the reset: the dose is wiped and the baseline restarts at 30 (30·V / V).
+    assert!((pa[2].pred - 30.0).abs() < 1e-9, "re-seeded baseline {}", pa[2].pred);
+    // A first-record reset is a no-op.
+    for j in 0..n {
+        assert!((pa[n + j].pred - pa[2 * n + j].pred).abs() < 1e-12, "t = {}", obs[j]);
+    }
+}
+
+/// #3304: the re-seed at a reset reads the reset row's own `$PK` inputs, for the amount and
+/// its decay kernel alike, as NONMEM re-evaluates `A_0` there and the `[odes]` twin re-seeds
+/// `init(...)` from the reset row (#1133). `WT` steps 70 → 140 at the reset at 5, read by the
+/// amount (`V ~ WT`, `init(central) = 30·V`) in one case and only by the decay (`CL ~ WT`) in
+/// the other; a dose after the reset keeps the dose path live on the new weight too. Before
+/// #3304 the closed form re-seeded from the subject's `t = 0` snapshot (`WT = 70`): at
+/// `t = 6.5` it read 24.73 against the twin's 27.58 (`V ~ WT`) and 25.43 against 22.02
+/// (`CL ~ WT`); each case reddens alone. Measured worst |diff| 5.6e-12 of the tolerance
+/// (macOS arm64; the linear twin is solved exactly).
+#[test]
+fn analytical_init_reseed_reads_the_reset_row_as_the_ode_twin() {
+    use std::collections::HashMap;
+    let obs = vec![0.0, 1.0, 5.0, 6.5, 8.0, 12.0];
+    let n = obs.len();
+    let wt = |t: f64| if t >= 5.0 { 140.0 } else { 70.0 };
+    let cov = |t: f64| HashMap::from([("WT".to_string(), wt(t))]);
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(6.0, 80.0, 1, 0.0, false, 0.0),
+    ];
+    let mut s = common::subject("1", doses.clone(), obs.clone(), vec![0.0; n], vec![2; n]);
+    s.covariates = cov(0.0);
+    s.obs_covariates = obs.iter().map(|&t| cov(t)).collect();
+    s.dose_covariates = doses.iter().map(|d| cov(d.time)).collect();
+    s.reset_times = vec![5.0];
+    s.reset_covariates = vec![cov(5.0)];
+    let pop = Population {
+        covariate_names: vec!["WT".into()],
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+        subjects: vec![s],
+    };
+    for (case, from, to) in [
+        ("V ~ WT", "  V  = TVV\n", "  V  = TVV * (WT / 70.0)\n"),
+        (
+            "CL ~ WT",
+            "  CL = TVCL * exp(ETA_CL)\n",
+            "  CL = TVCL * (WT / 70.0)^0.75 * exp(ETA_CL)\n",
+        ),
+    ] {
+        let an_src = analytical_src().replace(from, to);
+        let ode_src = ode_src().replace(from, to);
+        assert!(an_src.contains("WT") && ode_src.contains("WT"), "{case}: the edit applied");
+        let with_wt = |src: String| {
+            src.replace("[structural_model]", "[covariates]\n  WT continuous\n\n[structural_model]")
+        };
+        let an = parse_full_model(&with_wt(an_src)).expect("analytical model parses").model;
+        let ode = parse_full_model(&with_wt(ode_src)).expect("ODE model parses").model;
+        let pa = predict(&an, &pop, &an.default_params).unwrap();
+        let po = predict(&ode, &pop, &ode.default_params).unwrap();
+        assert_eq!(pa.len(), n);
+        let mut worst = 0.0_f64;
+        for (x, y) in pa.iter().zip(&po) {
+            assert!(x.pred.is_finite() && y.pred.is_finite(), "{case}: {x:?} vs {y:?}");
+            let tol = ATOL + RTOL * x.pred.abs();
+            worst = worst.max((x.pred - y.pred).abs() / tol); // nan-ok: both preds asserted finite above
+            assert!((x.pred - y.pred).abs() <= tol, "{case}: {x:?} vs ODE {y:?}");
+        }
+        eprintln!("{case}: worst |diff|/tol {worst:.2e}; t=8 analytical {:.6}", pa[4].pred);
+        // At the reset the baseline restarts at 30 whatever `V` is (30·V / V).
+        assert!((pa[2].pred - 30.0).abs() < 1e-9, "{case}: re-seeded baseline {}", pa[2].pred);
+    }
 }

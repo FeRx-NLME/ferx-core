@@ -13,22 +13,11 @@
 //! published `clamp` before the logit, but the clamp never binds on these data, so
 //! nothing here tests it (see [`TOL_PUB_OFV`]).
 //!
-//! ## The data are not in the repository
+//! ## The data
 //!
-//! The article is CC BY-NC-**ND** 4.0 and its supplement carries no licence of its
-//! own; a ferx-layout CSV is an adaptation, which ND forbids distributing. So the
-//! tests read a locally provisioned file:
-//!
-//! ```text
-//! python3 tools/mbma_canakinumab_fetch.py      # → data/external/mbma_canakinumab.csv (git-ignored)
-//! ```
-//!
-//! or the path in `FERX_CANAKINUMAB_CSV`. Without it each data-reading test prints
-//! `SKIPPED: …` and returns — **a green skip is not a passing anchor**. With
-//! `FERX_REQUIRE_EXTERNAL_DATA=1` a missing file panics instead. The nightly
-//! `slow-tests.yml` core leg fetches the data and sets that flag, so that is where
-//! this anchor actually runs; in per-PR CI it skips. `no_external_data_is_tracked` runs everywhere
-//! and fails if anything under `data/external/` is ever committed.
+//! `tests/data/mbma_canakinumab/mbma_canakinumab.csv`, the ferx layout of the
+//! article's `data_9studies.csv`, committed by permission of the authors; source,
+//! licence and derivation are in `tests/data/mbma_canakinumab/NOTICE.md`.
 //!
 //! ## Three references, three claims
 //!
@@ -63,11 +52,11 @@ use ferx_core::{fit, prepare_run, FitResult};
 use std::path::{Path, PathBuf};
 
 const MODEL: &str = "tests/data/mbma_canakinumab/mbma_canakinumab.ferx";
-const DEFAULT_DATA: &str = "data/external/mbma_canakinumab.csv";
+const DATA: &str = "tests/data/mbma_canakinumab/mbma_canakinumab.csv";
 
 // ---- Data fingerprint ------------------------------------------------------------
 //
-// The fetch script pins the derived file's sha256 (ecc4a9fb…f738). The test has no
+// The committed file's sha256 is ecc4a9fb…f738 (NOTICE.md). The test has no
 // hashing crate, so it checks the shape and per-column sums as read by ferx's own
 // reader instead: Σ DV for the response, Σ NARM for the weights, and one sum per
 // drug indicator. A Y-derived DV, a dropped arm, a changed arm size or a recoded drug
@@ -75,12 +64,8 @@ const DEFAULT_DATA: &str = "data/external/mbma_canakinumab.csv";
 const N_STUDIES: usize = 9;
 const N_OBS: usize = 140;
 /// `Σ NARM` and `Σ` of each drug indicator over the 140 observation rows.
-const SUM_COVARIATES: [(&str, f64); 4] = [
-    ("NARM", 27608.0),
-    ("ABATA", 40.0),
-    ("ADALI", 43.0),
-    ("CANAKI", 4.0),
-];
+const SUM_COVARIATES: [(&str, f64); 4] =
+    [("NARM", 27608.0), ("ABATA", 40.0), ("ADALI", 43.0), ("CANAKI", 4.0)];
 /// `Σ DV` over the derived file, `DV = transY/√Narm` — the published transform, not
 /// `logit(Y/100)`, which differs by up to 5.5e-3 per row.
 const SUM_DV: f64 = -28.777668972433098;
@@ -168,75 +153,8 @@ const TOL_NM_REL: f64 = 1e-4;
 /// instead would read |ln| 0.38.
 const TOL_SE_RATIO: f64 = 0.03;
 
-/// The derived dataset, or `None` (with a printed `SKIPPED:` line) when it has not
-/// been provisioned. Panics instead under `FERX_REQUIRE_EXTERNAL_DATA=1`.
-fn data_path() -> Option<PathBuf> {
-    locate_data(
-        std::env::var_os("FERX_CANAKINUMAB_CSV").map(PathBuf::from),
-        require_flag(std::env::var("FERX_REQUIRE_EXTERNAL_DATA").ok().as_deref()),
-    )
-}
-
-/// The value of `FERX_REQUIRE_EXTERNAL_DATA` that turns a skip into a panic: exactly
-/// `"1"`, which is what `slow-tests.yml` sets on the leg that fetches the data, while
-/// the other leg gets `""`.
-fn require_flag(value: Option<&str>) -> bool {
-    value == Some("1")
-}
-
-/// Both sides of the flag, as the workflow spells them: `"1"` requires the data,
-/// and the other leg's `""`, an unset variable, and `"0"` do not.
-#[test]
-fn require_flag_is_exactly_one() {
-    assert!(require_flag(Some("1")));
-    for v in [Some(""), None, Some("0")] {
-        assert!(!require_flag(v), "{v:?} must not require the data");
-    }
-}
-
-/// [`data_path`] with the environment passed in, so the require-or-skip rule is
-/// testable without mutating process-global state.
-fn locate_data(override_path: Option<PathBuf>, require: bool) -> Option<PathBuf> {
-    let path =
-        override_path.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(DEFAULT_DATA));
-    if path.is_file() {
-        return Some(path);
-    }
-    let msg = format!(
-        "canakinumab anchor: no data at {} — run `python3 tools/mbma_canakinumab_fetch.py` \
-         or set FERX_CANAKINUMAB_CSV (the data cannot be committed; #1913)",
-        path.display()
-    );
-    if require {
-        panic!("FERX_REQUIRE_EXTERNAL_DATA=1 and {msg}");
-    }
-    eprintln!("SKIPPED: {msg}");
-    None
-}
-
-/// Acceptance 4 of #1913: a job that provisions the data sets
-/// `FERX_REQUIRE_EXTERNAL_DATA=1`, and then a missing file is a red test, never a
-/// green skip.
-#[test]
-#[should_panic(expected = "FERX_REQUIRE_EXTERNAL_DATA=1 and canakinumab anchor: no data at")]
-fn a_missing_file_panics_when_external_data_is_required() {
-    locate_data(
-        Some(PathBuf::from("/nonexistent/mbma_canakinumab.csv")),
-        true,
-    );
-}
-
-/// …and without the flag the same missing file is a skip (`None`), not a panic —
-/// the other side of the same gate, so forcing it either way reddens one of the two.
-#[test]
-fn a_missing_file_skips_when_external_data_is_not_required() {
-    assert_eq!(
-        locate_data(
-            Some(PathBuf::from("/nonexistent/mbma_canakinumab.csv")),
-            false
-        ),
-        None
-    );
+fn data_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(DATA)
 }
 
 fn model_path() -> PathBuf {
@@ -260,14 +178,8 @@ fn published_model_file() -> PathBuf {
         ("B_EMAX_CAN(1.0,", format!("B_EMAX_CAN({PUB_B_EMAX_CAN},")),
         ("T50_POP(4.0,", format!("T50_POP({PUB_T50_POP},")),
         ("B_T50_ADA(-0.5,", format!("B_T50_ADA({PUB_B_T50_ADA},")),
-        (
-            "ETA_BSV_EMAX ~ 0.3 (sd)",
-            format!("ETA_BSV_EMAX ~ {PUB_OMEGA_SD} (sd)"),
-        ),
-        (
-            "KAPPA_EMAX ~ 2.0 (sd)",
-            format!("KAPPA_EMAX ~ {PUB_GAMMA_SD} (sd)"),
-        ),
+        ("ETA_BSV_EMAX ~ 0.3 (sd)", format!("ETA_BSV_EMAX ~ {PUB_OMEGA_SD} (sd)")),
+        ("KAPPA_EMAX ~ 2.0 (sd)", format!("KAPPA_EMAX ~ {PUB_GAMMA_SD} (sd)")),
         ("ADD_ERR ~ 2.5 (sd)", format!("ADD_ERR ~ {PUB_A} (sd)")),
     ];
     let mut out = src.clone();
@@ -279,29 +191,23 @@ fn published_model_file() -> PathBuf {
         );
         out = out.replace(from, to);
     }
-    let path = std::env::temp_dir().join(format!(
-        "ferx_mbma_canakinumab_published_{}_{call}.ferx",
-        std::process::id()
-    ));
+    let path = std::env::temp_dir()
+        .join(format!("ferx_mbma_canakinumab_published_{}_{call}.ferx", std::process::id()));
     std::fs::write(&path, out).expect("write the published-value model");
     path
 }
 
-/// Shape and checksum of the provisioned file, through ferx's own reader.
+/// Shape and checksum of the committed file, through ferx's own reader.
 fn check_population(pop: &ferx_core::types::Population) {
     assert_eq!(pop.subjects.len(), N_STUDIES, "9 studies");
-    let dv: Vec<f64> = pop
-        .subjects
-        .iter()
-        .flat_map(|s| s.observations.iter().copied())
-        .collect();
+    let dv: Vec<f64> = pop.subjects.iter().flat_map(|s| s.observations.iter().copied()).collect();
     assert_eq!(dv.len(), N_OBS, "140 observations");
     assert!(dv.iter().all(|v| v.is_finite()), "non-finite DV");
     let sum: f64 = dv.iter().sum();
     assert!(
         (sum - SUM_DV).abs() < 1e-9,
-        "Σ DV = {sum:.12}, expected {SUM_DV:.12}: not the file tools/mbma_canakinumab_fetch.py \
-         derives (sha256 ecc4a9fb…f738)"
+        "Σ DV = {sum:.12}, expected {SUM_DV:.12}: not the committed file \
+         (sha256 ecc4a9fb…f738)"
     );
     for (name, want) in SUM_COVARIATES {
         let mut got = 0.0;
@@ -331,42 +237,17 @@ fn check_population(pop: &ferx_core::types::Population) {
         }
         assert!(
             (got - want).abs() < 1e-9,
-            "Σ {name} = {got}, expected {want}: not the file tools/mbma_canakinumab_fetch.py \
-             derives (sha256 ecc4a9fb…f738)"
+            "Σ {name} = {got}, expected {want}: not the committed file \
+             (sha256 ecc4a9fb…f738)"
         );
     }
-}
-
-/// Acceptance 5 of #1913: the licence forbids redistributing the data or anything
-/// derived from it, so nothing under `data/external/` may ever be tracked, and no
-/// `mbma_canakinumab*.csv` anywhere. The second pathspec exists because the NONMEM
-/// twin reads the same file next to its `.ctl` in `nonmem_anchor/`, a directory where
-/// committing `<name>.csv` beside `<name>.ctl` is the convention. Runs on every PR;
-/// needs no data.
-#[test]
-fn no_external_data_is_tracked() {
-    let out = std::process::Command::new("git")
-        .args(["ls-files", "--", "data/external", "*mbma_canakinumab*.csv"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .expect("git must be runnable for this check");
-    assert!(
-        out.status.success(),
-        "git ls-files failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let tracked = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        tracked.trim().is_empty(),
-        "canakinumab data are tracked, and may not be (CC BY-NC-ND; #1913):\n{tracked}"
-    );
 }
 
 /// Reference 1: at the published estimates, ferx's objective is the published
 /// linearised −2LL less the two data-only terms. An evaluation, not a fit.
 #[test]
 fn objective_at_the_published_estimates_matches_monolix_linearised_m2ll() {
-    let Some(data) = data_path() else { return };
+    let data = data_path();
     let model = published_model_file();
     let prep = prepare_run(model.to_str().unwrap(), Some(data.to_str().unwrap()))
         .expect("prepare the published-value model");
@@ -378,18 +259,9 @@ fn objective_at_the_published_estimates_matches_monolix_linearised_m2ll() {
         verbose: false,
         ..prep.parsed.fit_options.clone()
     };
-    let r = fit(
-        &prep.parsed.model,
-        &prep.population,
-        &prep.init_params,
-        &opts,
-    )
-    .expect("evaluate at the published estimates");
-    assert!(
-        r.ofv.is_finite(),
-        "OFV at the published estimates: {}",
-        r.ofv
-    );
+    let r = fit(&prep.parsed.model, &prep.population, &prep.init_params, &opts)
+        .expect("evaluate at the published estimates");
+    assert!(r.ofv.is_finite(), "OFV at the published estimates: {}", r.ofv);
     let m2ll = r.ofv + SUM_LN_N + N_LN_2PI;
     let err = (m2ll - PUB_M2LL_LIN).abs();
     eprintln!(
@@ -415,13 +287,8 @@ fn fit_shipped(data: &Path) -> (FitResult, f64) {
         sir_seed: Some(1913),
         ..prep.parsed.fit_options.clone()
     };
-    let r = fit(
-        &prep.parsed.model,
-        &prep.population,
-        &prep.init_params,
-        &opts,
-    )
-    .expect("fit the canakinumab model");
+    let r = fit(&prep.parsed.model, &prep.population, &prep.init_params, &opts)
+        .expect("fit the canakinumab model");
 
     // The same objective at the published point, for claim 2's "not a better point".
     let model = published_model_file();
@@ -434,14 +301,9 @@ fn fit_shipped(data: &Path) -> (FitResult, f64) {
         verbose: false,
         ..pprep.parsed.fit_options.clone()
     };
-    let at_pub = fit(
-        &pprep.parsed.model,
-        &pprep.population,
-        &pprep.init_params,
-        &popts,
-    )
-    .expect("evaluate at the published estimates")
-    .ofv;
+    let at_pub = fit(&pprep.parsed.model, &pprep.population, &pprep.init_params, &popts)
+        .expect("evaluate at the published estimates")
+        .ofv;
     (r, at_pub)
 }
 
@@ -453,7 +315,7 @@ fn fit_shipped(data: &Path) -> (FitResult, f64) {
     ignore = "slow convergence fit against a published MBMA case study (#1913): opt in with --features slow-tests"
 )]
 fn fit_reproduces_nonmem_foce_optimum_profile_ses_and_runs_sir() {
-    let Some(data) = data_path() else { return };
+    let data = data_path();
     let (r, ofv_at_pub) = fit_shipped(&data);
     assert!(r.converged, "the published model must converge");
     assert!(r.ofv.is_finite() && ofv_at_pub.is_finite());
@@ -466,18 +328,9 @@ fn fit_reproduces_nonmem_foce_optimum_profile_ses_and_runs_sir() {
     let se_kappa = r.se_kappa.as_ref().expect("covariance step: se_kappa");
 
     // ---- Monolix, for the reader ----
-    let pubs = [
-        PUB_EMAX_POP,
-        PUB_B_EMAX_ABA,
-        PUB_B_EMAX_ADA,
-        PUB_B_EMAX_CAN,
-        PUB_T50_POP,
-        PUB_B_T50_ADA,
-    ];
-    eprintln!(
-        "{:<14} {:>12} {:>12} {:>12}",
-        "", "ferx", "NONMEM", "Monolix"
-    );
+    let pubs =
+        [PUB_EMAX_POP, PUB_B_EMAX_ABA, PUB_B_EMAX_ADA, PUB_B_EMAX_CAN, PUB_T50_POP, PUB_B_T50_ADA];
+    eprintln!("{:<14} {:>12} {:>12} {:>12}", "", "ferx", "NONMEM", "Monolix");
     for i in 0..6 {
         eprintln!(
             "{:<14} {:>12.6} {:>12.6} {:>12.6}",
@@ -505,11 +358,7 @@ fn fit_reproduces_nonmem_foce_optimum_profile_ses_and_runs_sir() {
     // ---- NONMEM FOCE-I optimum ----
     let d_ofv = (r.ofv - NM_OFV).abs();
     eprintln!("OFV vs NONMEM: |Δ| {d_ofv:.3e}");
-    assert!(
-        d_ofv < TOL_NM_OFV,
-        "OFV: ferx {:.8} vs NONMEM {NM_OFV:.8} (|Δ| {d_ofv:.3e})",
-        r.ofv
-    );
+    assert!(d_ofv < TOL_NM_OFV, "OFV: ferx {:.8} vs NONMEM {NM_OFV:.8} (|Δ| {d_ofv:.3e})", r.ofv);
     let est = [
         r.theta[0],
         r.theta[1],
@@ -599,20 +448,14 @@ fn fit_reproduces_nonmem_foce_optimum_profile_ses_and_runs_sir() {
         ("σ", &r.sir_ci_sigma),
         ("κ", &r.sir_ci_kappa),
     ] {
-        let ci = ci
-            .as_ref()
-            .unwrap_or_else(|| panic!("SIR filled no {what} interval"));
+        let ci = ci.as_ref().unwrap_or_else(|| panic!("SIR filled no {what} interval"));
         assert!(
-            ci.iter()
-                .all(|(lo, hi)| lo.is_finite() && hi.is_finite() && lo < hi),
+            ci.iter().all(|(lo, hi)| lo.is_finite() && hi.is_finite() && lo < hi),
             "{what}: SIR interval not finite and ordered: {ci:?}"
         );
     }
     let (lo, hi) = r.sir_ci_kappa.as_ref().unwrap()[0];
     let kappa = iov[(0, 0)];
     eprintln!("SIR: ESS {ess:.1}, γ² {kappa:.6} in [{lo:.6}, {hi:.6}]");
-    assert!(
-        lo < kappa && kappa < hi,
-        "SIR κ interval [{lo}, {hi}] does not bracket γ² = {kappa}"
-    );
+    assert!(lo < kappa && kappa < hi, "SIR κ interval [{lo}, {hi}] does not bracket γ² = {kappa}");
 }

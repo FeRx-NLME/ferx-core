@@ -27,9 +27,7 @@ fn main() {
     use ferx_core::{simulate_with_options, SimOutcome, SimulateOptions};
     use std::collections::BTreeMap;
 
-    let out = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "rtte_sim.csv".into());
+    let out = std::env::args().nth(1).unwrap_or_else(|| "rtte_sim.csv".into());
     const N: usize = 300;
     const HORIZON: f64 = 20.0;
     const SEED: u64 = 20260709;
@@ -61,6 +59,8 @@ fn main() {
                 doses: vec![],
                 obs_times: vec![],
                 obs_raw_times: vec![],
+                obs_rows: Vec::new(),
+                record_rows: Vec::new(),
                 observations: vec![],
                 obs_cmts: vec![],
                 covariates: HashMap::new(),
@@ -71,6 +71,7 @@ fn main() {
                 reset_period_times: Vec::new(),
                 pk_only_covariates: vec![],
                 reset_times: vec![],
+                restart_times: vec![],
                 reset_covariates: vec![],
                 cmt_toggles: Vec::new(),
                 cens: vec![],
@@ -87,6 +88,7 @@ fn main() {
                     cmt: 2,
                 }],
                 endpoint_covariates: Vec::new(),
+                endpoint_occasions: Vec::new(),
                 filled_cells: Vec::new(),
                 simulated_mixnum: None,
             })
@@ -154,6 +156,8 @@ fn main() {
                 doses: vec![],
                 obs_times: vec![],
                 obs_raw_times: vec![],
+                obs_rows: Vec::new(),
+                record_rows: Vec::new(),
                 observations: vec![],
                 obs_cmts: vec![],
                 covariates: HashMap::new(),
@@ -164,6 +168,7 @@ fn main() {
                 reset_period_times: Vec::new(),
                 pk_only_covariates: vec![],
                 reset_times: vec![],
+                restart_times: vec![],
                 reset_covariates: vec![],
                 cmt_toggles: Vec::new(),
                 cens: vec![],
@@ -180,6 +185,7 @@ fn main() {
                     cmt: 2,
                 }],
                 endpoint_covariates: Vec::new(),
+                endpoint_occasions: Vec::new(),
                 filled_cells: Vec::new(),
                 simulated_mixnum: None,
             })

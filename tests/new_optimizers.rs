@@ -11,10 +11,7 @@ use ferx_core::parser::model_parser::parse_model_file;
 use ferx_core::{fit, read_nonmem_csv, EstimationMethod, FitOptions, Optimizer};
 use std::path::Path;
 
-fn data_and_model() -> (
-    ferx_core::types::CompiledModel,
-    ferx_core::types::Population,
-) {
+fn data_and_model() -> (ferx_core::types::CompiledModel, ferx_core::types::Population) {
     let model =
         parse_model_file(Path::new("examples/warfarin.ferx")).expect("warfarin example must parse");
     let population = read_nonmem_csv(Path::new("data/warfarin.csv"), None, None)
@@ -39,11 +36,7 @@ fn slsqp_reaches_a_sane_ofv() {
     opts.optimizer = Optimizer::Slsqp;
     let result =
         fit(&model, &population, &model.default_params, &opts).expect("slsqp fit must succeed");
-    assert!(
-        result.ofv.is_finite(),
-        "SLSQP OFV should be finite, got {}",
-        result.ofv
-    );
+    assert!(result.ofv.is_finite(), "SLSQP OFV should be finite, got {}", result.ofv);
 }
 
 #[test]
@@ -56,11 +49,7 @@ fn bobyqa_fit_converges_to_finite_ofv() {
     opts.outer_maxiter = 200;
     let result =
         fit(&model, &population, &model.default_params, &opts).expect("bobyqa fit must succeed");
-    assert!(
-        result.ofv.is_finite(),
-        "BOBYQA OFV must be finite, got {}",
-        result.ofv
-    );
+    assert!(result.ofv.is_finite(), "BOBYQA OFV must be finite, got {}", result.ofv);
     // Theta should stay inside the declared bounds from the model file.
     for (i, &th) in result.theta.iter().enumerate() {
         let lo = model.default_params.theta_lower[i];
@@ -77,11 +66,7 @@ fn trust_region_fit_converges_to_finite_ofv() {
     opts.steihaug_max_iters = Some(30);
     let result = fit(&model, &population, &model.default_params, &opts)
         .expect("trust_region fit must succeed");
-    assert!(
-        result.ofv.is_finite(),
-        "trust_region OFV must be finite, got {}",
-        result.ofv
-    );
+    assert!(result.ofv.is_finite(), "trust_region OFV must be finite, got {}", result.ofv);
     for (i, &th) in result.theta.iter().enumerate() {
         let lo = model.default_params.theta_lower[i];
         let hi = model.default_params.theta_upper[i];
@@ -201,10 +186,8 @@ fn final_ofv_no_worse_than_best_seen_during_trace() {
         fit(&model, &population, &model.default_params, &opts).expect("slsqp fit must succeed");
     assert!(result.ofv.is_finite());
 
-    let trace_path = result
-        .trace_path
-        .clone()
-        .expect("optimizer_trace=true must produce a trace path");
+    let trace_path =
+        result.trace_path.clone().expect("optimizer_trace=true must produce a trace path");
     let csv = std::fs::read_to_string(&trace_path).expect("trace file must be readable");
     assert_eq!(
         result.trace_csv.as_deref(),
@@ -222,10 +205,7 @@ fn final_ofv_no_worse_than_best_seen_during_trace() {
         .filter(|x| x.is_finite())
         .fold(f64::INFINITY, f64::min);
 
-    assert!(
-        min_trace_ofv.is_finite(),
-        "trace must record at least one finite OFV"
-    );
+    assert!(min_trace_ofv.is_finite(), "trace must record at least one finite OFV");
     // Tolerance absorbs the slight OFV change from the final fresh-start
     // inner loop (vs the warm-started ones during the trace). Without the
     // best-seen restoration, the gap can blow up arbitrarily as the
@@ -254,15 +234,8 @@ fn gn_tr_warmstart_returns_finite_ofv() {
     opts.outer_maxiter = 5;
     let result = fit(&model, &population, &model.default_params, &opts)
         .expect("GN trust-region must not panic");
-    assert!(
-        result.ofv.is_finite(),
-        "GN-TR OFV must be finite after 5 iters, got {}",
-        result.ofv
-    );
-    assert!(
-        !result.theta.iter().any(|x| x.is_nan()),
-        "GN-TR theta must not contain NaN"
-    );
+    assert!(result.ofv.is_finite(), "GN-TR OFV must be finite after 5 iters, got {}", result.ofv);
+    assert!(!result.theta.iter().any(|x| x.is_nan()), "GN-TR theta must not contain NaN");
 }
 
 /// The exact-Hessian trust region (#2975) returns a finite, non-NaN fit after a handful
@@ -275,15 +248,8 @@ fn trust_region_returns_a_finite_fit_after_a_few_iterations() {
     opts.outer_maxiter = 5;
     let result =
         fit(&model, &population, &model.default_params, &opts).expect("trust_region must return");
-    assert!(
-        result.ofv.is_finite(),
-        "OFV must be finite, got {}",
-        result.ofv
-    );
-    assert!(
-        !result.theta.iter().any(|x| x.is_nan()),
-        "theta must not contain NaN"
-    );
+    assert!(result.ofv.is_finite(), "OFV must be finite, got {}", result.ofv);
+    assert!(!result.theta.iter().any(|x| x.is_nan()), "theta must not contain NaN");
 }
 
 /// `steihaug_max_iters` still parses but no longer has an effect (#2975): the trust region
@@ -322,11 +288,7 @@ fn iov_analytical_gradient_path_returns_finite_ofv() {
     opts.verbose = false;
     let result =
         fit(&model, &population, &model.default_params, &opts).expect("IOV fit must not error");
-    assert!(
-        result.ofv.is_finite(),
-        "IOV fit OFV must be finite, got {}",
-        result.ofv
-    );
+    assert!(result.ofv.is_finite(), "IOV fit OFV must be finite, got {}", result.ofv);
 }
 
 /// Fast coverage for the `Rescale2` scaling path and the non-mu-ref (covariate)
@@ -390,15 +352,10 @@ fn flat_theta_is_frozen_and_fit_proceeds() {
 
     // Flat theta: frozen (FIX) and held exactly at its initial value.
     assert!(r.theta_fixed[i_flat], "TVFLAT must be frozen");
-    assert_eq!(
-        r.theta[i_flat], init.theta[i_flat],
-        "frozen TVFLAT must stay at its initial value"
-    );
+    assert_eq!(r.theta[i_flat], init.theta[i_flat], "frozen TVFLAT must stay at its initial value");
     // A warning names the flat param and its lack of effect on the objective.
     assert!(
-        r.warnings
-            .iter()
-            .any(|w| w.contains("TVFLAT") && w.contains("no effect")),
+        r.warnings.iter().any(|w| w.contains("TVFLAT") && w.contains("no effect")),
         "a flat-theta warning must be emitted: {:?}",
         r.warnings
     );
@@ -422,10 +379,7 @@ fn flat_theta_is_frozen_and_fit_proceeds() {
 /// picks for the same options rather than a hardcoded constant, and the bound is 1e-3 — the
 /// BHHH trust region it replaced settled 4.1 OFV units above `auto` on this objective (#864).
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn trust_region_reports_converged_when_it_settles() {
     let (model, population) = data_and_model();
     let mut opts = base_options();
@@ -441,10 +395,7 @@ fn trust_region_reports_converged_when_it_settles() {
         result.ofv, result.warnings
     );
     assert!(
-        !result
-            .warnings
-            .iter()
-            .any(|w| w.contains("iteration budget")),
+        !result.warnings.iter().any(|w| w.contains("iteration budget")),
         "a settled fit must not carry the budget-exhaustion warning: {:?}",
         result.warnings
     );
@@ -474,10 +425,7 @@ fn trust_region_reports_converged_when_it_settles() {
 /// check carry κ̂, so it must land at the default optimizer's optimum (one-sided, 1e-3). On
 /// the #2975 benchmark it took 8 iterations on `warfarin_iov` against L-BFGS's ~47.
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn trust_region_reaches_the_default_optimum_on_an_iov_model() {
     let model =
         ferx_core::parser::model_parser::parse_model_file(Path::new("examples/warfarin_iov.ferx"))
@@ -493,12 +441,7 @@ fn trust_region_reaches_the_default_optimum_on_an_iov_model() {
     assert!(tr.converged, "warnings {:?}", tr.warnings);
     opts.optimizer = Optimizer::NloptLbfgs; // the reference: `auto` is `trust_region` since #2976
     let reference = fit(&model, &population, &model.default_params, &opts).expect("reference");
-    assert!(
-        tr.ofv < reference.ofv + 1e-3,
-        "trust_region {} vs L-BFGS {}",
-        tr.ofv,
-        reference.ofv
-    );
+    assert!(tr.ofv < reference.ofv + 1e-3, "trust_region {} vs L-BFGS {}", tr.ofv, reference.ofv);
 }
 
 /// #2975, Tier 3: the trust region's basin-shift restart. From every θ at half its start
@@ -510,10 +453,7 @@ fn trust_region_reaches_the_default_optimum_on_an_iov_model() {
 /// Regression it catches: without the chain the fit ends at −1176.8 against −1199.3, reported
 /// not converged (`W_EBE_START_DEPENDENT`).
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn trust_region_resumes_with_cold_ebes_after_a_basin_shift() {
     let model = parse_model_file(Path::new("examples/two_cpt_oral_cov.ferx"))
         .expect("two_cpt_oral_cov must parse");
@@ -539,9 +479,7 @@ fn trust_region_resumes_with_cold_ebes_after_a_basin_shift() {
     );
     assert!(tr.converged, "warnings {:?}", tr.warnings);
     assert!(
-        tr.warnings
-            .iter()
-            .any(|w| w.contains("resumed from the best point seen with cold EBEs")),
+        tr.warnings.iter().any(|w| w.contains("resumed from the best point seen with cold EBEs")),
         "the fit must report the restart: {:?}",
         tr.warnings
     );
@@ -554,10 +492,7 @@ fn trust_region_resumes_with_cold_ebes_after_a_basin_shift() {
 /// 2 of 5 starts converged to the second minimum at OFV 1104.4 instead of 647.3. The default
 /// start was one of them.
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn trust_region_remodels_when_the_free_set_changes() {
     let model = parse_model_file(Path::new("examples/bioavailability.ferx"))
         .expect("bioavailability must parse");
@@ -584,10 +519,7 @@ fn trust_region_remodels_when_the_free_set_changes() {
 /// benchmark), so the fit must be converged at the default optimizer's optimum.
 /// Regression it catches: without the leg the fit ends at the optimum but `converged = false`.
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn trust_region_verifies_an_unsettled_stop_at_a_tight_inner_tolerance() {
     let model = parse_model_file(Path::new("examples/warfarin_logit_f.ferx"))
         .expect("warfarin_logit_f must parse");
@@ -605,12 +537,7 @@ fn trust_region_verifies_an_unsettled_stop_at_a_tight_inner_tolerance() {
     opts.optimizer = Optimizer::NloptLbfgs; // the reference: `auto` is `trust_region` since #2976
     let reference = fit(&model, &population, &start, &opts).expect("reference");
     assert!(tr.converged, "warnings {:?}", tr.warnings);
-    assert!(
-        tr.ofv < reference.ofv + 1e-3,
-        "trust_region {} vs L-BFGS {}",
-        tr.ofv,
-        reference.ofv
-    );
+    assert!(tr.ofv < reference.ofv + 1e-3, "trust_region {} vs L-BFGS {}", tr.ofv, reference.ofv);
 }
 
 /// #2975, Tier 3: where the exact Hessian is not resolved at the very start (no model yet to
@@ -620,10 +547,7 @@ fn trust_region_verifies_an_unsettled_stop_at_a_tight_inner_tolerance() {
 /// Regression it catches: without the fallback the fit stops on its first iteration at the
 /// start values (`W_STALLED_AT_INIT`, about 11 OFV above the optimum).
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn trust_region_starts_on_the_fd_hessian_where_the_exact_one_is_unresolved() {
     let src = std::fs::read_to_string("examples/per_route_lag_absorption.ferx")
         .expect("per_route_lag_absorption must read");
@@ -637,9 +561,7 @@ fn trust_region_starts_on_the_fd_hessian_where_the_exact_one_is_unresolved() {
         );
         let path = dir.join(format!("m_{optimizer}.ferx"));
         std::fs::write(&path, text).expect("write model");
-        ferx_core::run_model_simulate(path.to_str().unwrap())
-            .expect("simulate and fit")
-            .0
+        ferx_core::run_model_simulate(path.to_str().unwrap()).expect("simulate and fit").0
     };
     let tr = fit_with("trust_region");
     let reference = fit_with("nlopt_lbfgs");

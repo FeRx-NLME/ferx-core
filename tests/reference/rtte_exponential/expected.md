@@ -37,39 +37,91 @@ RTTE-specific software (`glmer`, `count_equivalence.R`). It is the MLE for *this
 realization, so ferx must match the GLMM, not the data-generating values (the frailty
 `omega^2` is weakly identified at N=100 and this draw sits high).
 
+The GLMM is exact only with adaptive quadrature. `glmer`'s default `nAGQ = 1` is the
+**Laplace approximation**, the same one FOCEI and NONMEM LAPLACE compute, and here it puts
+`omega^2` 0.0038 above the exact MLE. Until #3496 this file called the `nAGQ = 1` row the
+exact MLE.
+
 | Source | TVLAMBDA | omega^2(log rate) | OFV |
 |---|---|---|---|
-| Poisson-LN GLMM (exact MLE) | 0.14062 | 0.16455 | — |
+| Poisson-LN GLMM, adaptive quadrature (`nAGQ = 25`; **exact MLE**) | **0.14089** | **0.16078** | 1748.889 (exact −2LL) |
+| Poisson-LN GLMM, Laplace (`nAGQ = 1`, glmer default) | 0.14062 | 0.16455 | — |
 | **NONMEM** LAPLACE (`nonmem.ctl`) | **0.140618** (SE 0.01274) | **0.164496** (SE 0.07283) | **1748.493** |
-| **ferx FOCEI** | **0.14062** (SE 0.01098) | **0.164714** (SE 0.07468) | **1748.493** |
-| **ferx SAEM** (seed 31) | 0.14033 (SE 0.01101) | 0.169931 (SE 0.07532) | 1748.498 |
+| **ferx FOCEI** | **0.14062** (SE 0.01099) | **0.164552** (SE 0.07485) | **1748.493** |
+| **ferx SAEM** (seed 31) | 0.13894 (SE 0.01104) | 0.157302 (SE 0.07679) | 1748.549 |
+| ferx SAEM, seeds 1–20 (range; mean) | 0.1380–0.1443 | 0.1136–0.1893; mean 0.1603 | 1748.49–1749.04 |
 | data-generating | 0.15000 | 0.09000 | — |
 
 ferx FOCEI reproduces **NONMEM LAPLACE to 4–5 significant figures on every parameter and
-the OFV to the decimal** (1748.493), and both land on the exact Poisson-LN GLMM MLE. ferx
-SAEM agrees within its stochastic tolerance.
+the OFV to the decimal** (1748.493), and both land on the Laplace GLMM. Laplace is close to
+exact here: the exact `−2 log L` at the Laplace estimates is 1748.891, 0.002 above its
+minimum, and the `omega^2` difference is 0.05 of its SE. ferx SAEM targets the exact MLE.
+It is stochastic: with this chain length (400 + 200 iterations) its `omega^2` moves by
+about ±0.04 from seed to seed, so one seed's value is a draw, not an anchor. Its seeds 1–20
+mean is 0.1603 (sd 0.0172, SE 0.0039), 0.1 SE from the exact 0.16078.
+`tests/tte_convergence.rs::rtte_saem_seed_mean_omega_matches_exact_mle` pins that mean
+within 1 SE. The SAEM OFV column is the FOCE/Laplace diagnostic OFV at the estimates, not
+SAEMOBJ.
+
+How SAEM's `omega^2` reaches the MLE (#3306, #3433, #3495, #3496; macOS arm64):
+
+- **The fixed point is the exact MLE.** Started at the exact MLE with Ω held for 50
+  iterations (`omega_burnin = 50`) and `n_convergence = 10000`, 80 seeds settle at 0.16102
+  (SE 0.00038); 40 seeds at 30000 at 0.16014 (SE 0.00051). Started at the Laplace
+  estimate, 40 seeds give 0.16140 (SE 0.00061), and from the model file's start 0.16190
+  (SE 0.00060). `rtte_saem_fixed_point_is_the_exact_mle` pins the first, 20 seeds.
+- **The E-step samples the exact conditional.** With θ and Ω fixed at the exact MLE the
+  conditional-distribution chain (`conddist`, 40000 draws per subject) gives mean
+  `E[eta^2]` 0.16076–0.16092 over four seeds, against 0.16078 by per-subject quadrature.
+  `mh_kernels_sample_the_exact_conditional_moments` (`src/estimation/saem.rs`) checks
+  both kernels against quadrature.
+- **#3496 was the reference, not the sampler.** That issue found SAEM settling about
+  0.002 below 0.16455 when started there, and read it as an E-step offset. 0.16455 is the
+  Laplace estimate; the fit was walking down to the exact MLE 0.0038 below it, at an EM
+  rate near 1.
+- **The step-size schedule.** γ = 1/k forgets the state exploration ended in only like
+  k^-(1−r) when the EM rate r is close to 1, as it is for a frailty variance with 68%
+  posterior-to-prior variance. Since #3433 the default step is γ = k^-0.6
+  (`saem_step_exponent`), which moves the 20-seed mean from 0.1521 (SE 0.0050, 1.7 SE
+  low) to 0.1603 at 200 iterations. Exploration ends at a mean of 0.1535 (40 seeds) with
+  ω² still climbing, so 400 + 200 is short: seeds 21–40 at the default give 0.1550 (SE
+  0.0041), and plain SAEM at `n_convergence = 2000` gives 0.1584 (seeds 1–20, SE 0.0013).
+  Polyak–Ruppert averaging of the iterates did not help (0.1583–0.1604).
+- **`saem_px` (#3495)** speeds up that climb: at `n_convergence = 2000` it gives 0.16046
+  (SE 0.00088). At 400 + 200 it overshoots instead, 0.16436 (SE 0.00172, 2.1 SE above the
+  exact MLE); it was tuned there against the Laplace value.
+- **History.** At `0caf62126` (#718, where this anchor was added; same model file and
+  data, macOS arm64, release CLI) seeds 1–20 gave mean 0.1825 (sd 0.0204, SE 0.0046), and
+  at `3e3c1be7d` 0.1512. The cause of that move has not been bisected.
+
+The FOCEI and SAEM rows were measured on macOS arm64 at the #3433 commit; the FOCEI row
+also at `3e3c1be7d` on Linux aarch64, which agreed to every printed digit. Rerun them
+after any SAEM or FOCEI change.
 
 ## Notes
 
-- **Laplace is unbiased here.** The Karlsson et al. (2009) −91…−96% `omega^2` bias for
-  RTTE under Laplace is a *low-event-rate* phenomenon (event rate < 43%). This dataset is
-  event-rich (every subject has events, mean 3.05), so FOCEI ≈ SAEM ≈ NONMEM ≈ GLMM. The
-  ferx `method = saem`/`imp` recommendation warning still fires (it is a standing caution),
-  but the estimates coincide. A sparser design would separate them.
+- **Laplace is nearly unbiased here.** The Karlsson et al. (2009) −91…−96% `omega^2` bias
+  for RTTE under Laplace is a *low-event-rate* phenomenon (event rate < 43%). This dataset
+  is event-rich (every subject has events, mean 3.05), so Laplace sits only 0.0038 (2%)
+  above the exact `omega^2`. The ferx `method = saem`/`imp` recommendation warning still
+  fires (it is a standing caution). A sparser design would separate them further. SAEM's
+  low mean at 400 + 200 iterations (above) is a separate effect, not the Karlsson bias.
 - **OFV convention.** ferx and NONMEM (LIKELIHOOD) report `−2·Σ log L` without the
   Gaussian `N·log(2π)` constant (there are no normally-distributed observations), so the
   OFVs are directly comparable — hence the exact 1748.493 match.
 - **NONMEM control stream.** Pure-TTE model (no `F_FLAG`, which is only for mixed
   continuous+likelihood data); `$EST … LIKELIHOOD`. Constant hazard needs no `$DES` — a
   `TLAST` reset in `$PRED` makes each row contribute the survival over its inter-event gap,
-  which telescopes to the AG likelihood. Full output in `nonmem.lst` / `nonmem.ext`.
+  which telescopes to the AG likelihood. Full output in `nonmem.nm.json` / `nonmem.ext`.
 
 ## Reproduce
 
 ```
 Rscript simulate.R                 # regenerate rtte_exp.csv (seed 31)
-Rscript count_equivalence.R        # exact fixed + mixed anchors (base R + lme4)
+Rscript count_equivalence.R        # exact fixed + mixed (Laplace and exact) anchors (base R + lme4)
 ferx rtte_exp_fixed.ferx --data rtte_exp.csv   # ferx fixed-effects  -> 0.15250
-ferx rtte_exp.ferx       --data rtte_exp.csv   # ferx SAEM mixed fit
+ferx rtte_exp.ferx       --data rtte_exp.csv   # ferx SAEM mixed fit (seed 31)
+# seed spread: rerun with saem_seed = 1..20 in [fit_options]
+# both need a CLI built with: cargo build --release -p ferx-cli --features ferx-core/survival
 # NONMEM (Docker): nmfe76 nonmem.ctl nonmem.lst
 ```

@@ -14,7 +14,6 @@ use crate::sim::adaptive::{
     AdaptiveAction, AdaptiveDosingSpec, AdaptiveRoute, AdaptiveRule, Comparison, ControllerCtx,
     DoseAction, DoseStep, MonitorSpec, ObserveMode,
 };
-use std::collections::HashMap;
 
 /// 1-cpt ODE plus an independent second state (so Form B has two observed CMTs), with
 /// one FREM covariate `WT`: `TV_WT` + `ETA_WT` predict the `FREMTYPE = 100` rows. With
@@ -62,11 +61,7 @@ const PER_CMT_ERR: &str = "  CMT=1: DV ~ proportional(S)\n  CMT=2: DV ~ proporti
 /// model. Form A divides by an η-dependent `V`, Form B per CMT, Form C is the twin.
 const FORMS: [(&str, &str, [usize; 6]); 3] = [
     ("A: obs_scale = V", "  obs_scale = V", [1; 6]),
-    (
-        "B: obs_scale[CMT=n]",
-        "  obs_scale[CMT=1] = V\n  obs_scale[CMT=2] = 10",
-        [1, 1, 2, 1, 1, 2],
-    ),
+    ("B: obs_scale[CMT=n]", "  obs_scale[CMT=1] = V\n  obs_scale[CMT=2] = 10", [1, 1, 2, 1, 1, 2]),
     ("C: y = central / V", "  y = central / V", [1; 6]),
 ];
 
@@ -90,9 +85,7 @@ const DECISIONS: [f64; 2] = [4.0, 12.0];
 /// (`occasion_of`), `0` before the first decision. Used only by the sink parity test,
 /// so `predict_iov` reads each row under the κ the adaptive driver reads it with.
 fn window_occasions() -> Vec<u32> {
-    OBS.iter()
-        .map(|&t| crate::pk::occasion_of(&DECISIONS, t).map_or(0, |g| g as u32 + 1))
-        .collect()
+    OBS.iter().map(|&t| crate::pk::occasion_of(&DECISIONS, t).map_or(0, |g| g as u32 + 1)).collect()
 }
 
 fn subject(id: &str, cmts: [usize; 6], occasions: Vec<u32>) -> Subject {
@@ -102,34 +95,16 @@ fn subject(id: &str, cmts: [usize; 6], occasions: Vec<u32>) -> Subject {
     ];
     let n = OBS.len();
     Subject {
-        obs_rgroup: Vec::new(),
         id: id.to_string(),
         dose_occasions: vec![occasions[0]; doses.len()],
         doses,
         obs_times: OBS.to_vec(),
-        obs_raw_times: Vec::new(),
         observations: vec![0.0; n],
         obs_cmts: cmts.to_vec(),
-        covariates: HashMap::new(),
-        dose_covariates: Vec::new(),
-        obs_covariates: Vec::new(),
-        pk_only_times: Vec::new(),
-        pk_only_raw_times: Vec::new(),
-        reset_period_times: Vec::new(),
-        pk_only_covariates: Vec::new(),
-        reset_times: Vec::new(),
-        reset_covariates: Vec::new(),
-        cmt_toggles: Vec::new(),
         cens: vec![0; n],
         occasions,
-        obs_l2: Vec::new(),
-        reset_occasions: Vec::new(),
-        pk_only_occasions: Vec::new(),
         fremtype: FREMTYPE.to_vec(),
-        obs_records: vec![],
-        endpoint_covariates: Vec::new(),
-        filled_cells: Vec::new(),
-        simulated_mixnum: None,
+        ..Default::default()
     }
 }
 
@@ -217,11 +192,7 @@ fn assert_values_are_ipreds(r: &AdaptiveSimulationResult, label: &str) {
 /// left on the readout cannot be within 1 of 70 unless η_WT ≈ -68, i.e. 6.8 SD.
 fn assert_frem_rows_are_not_the_readout(rows: &[f64], label: &str) {
     for j in FREM_ROWS {
-        assert!(
-            rows[j] > 20.0,
-            "{label}: FREM row {j} = {} is the readout, not θ + η",
-            rows[j]
-        );
+        assert!(rows[j] > 20.0, "{label}: FREM row {j} = {} is the readout, not θ + η", rows[j]);
     }
 }
 
@@ -229,31 +200,62 @@ fn assert_frem_rows_are_not_the_readout(rows: &[f64], label: &str) {
 /// row for row — FREM covariate rows included — under Form A, B and C, through both
 /// non-supplied entry points, with the frozen-replay verifier on.
 ///
-/// Same seed ⇒ same η: both entry points draw η first from one seeded stream. Every
-/// row is compared bit for bit: the realised difference is exactly 0 on all 24 PK rows
-/// (the conversion runs the sink's own `apply_scaling` on the same readout), and the
-/// FREM rows are `θ + η` on both sides.
+/// Both sides run at one supplied, non-zero η (#947: the adaptive run draws η on its own
+/// id-keyed substream, so a drawn η is no longer shared with `simulate()`). `simulate()`'s
+/// parameter table must carry that η, and it must move every PK row by more than 1% off
+/// the η = 0 run, so parity shows the adaptive run read the same η. Every row is compared
+/// bit for bit: the realised difference is exactly 0 on all PK rows (the conversion runs
+/// the sink's own `apply_scaling` on the same readout), and the FREM rows are `θ + η` on
+/// both sides.
 ///
 /// Regression: drop `apply_frem_prediction_override` from
 /// `adaptive_rows_to_model_scale` → each FREM row is the readout (Form A row 0: 2.5545
 /// against `simulate()`'s 64.2325, measured), and the parity and the straddle fail.
+/// The supplied `[ETA_V, ETA_WT]` of the `simulate()` parity: both non-zero.
+const SUPPLIED: [f64; 2] = [0.3, 11.5];
+
 #[test]
 fn holding_controller_matches_simulate_on_frem_rows() {
     for (label, readout, cmts) in FORMS {
         let m = model(readout, false, cmts);
         let pop = population(cmts);
-        let reference = simulate_with_seed(&m, &pop, &m.default_params, 1, 7).expect("sim");
-        let want: Vec<f64> = reference.iter().map(|r| r.ipred).collect();
+        let sim_at = |eta: [f64; 2]| {
+            let e = SuppliedEtas::from_table(
+                vec!["1".to_string()],
+                vec!["ETA_V".to_string(), "ETA_WT".to_string()],
+                vec![eta.to_vec()],
+            )
+            .expect("valid table");
+            let o = SimulateOptions { seed: Some(7), ..Default::default() };
+            let out = simulate_at_etas_diag(&m, &pop, &m.default_params, &e, 1, &o).expect("sim");
+            assert_eq!(out.parameters.rows.len(), 1, "{label}: one simulated subject");
+            assert_eq!(out.parameters.rows[0].eta, eta.to_vec(), "{label}: simulate() η");
+            (e, out.results.iter().map(|r| r.ipred).collect::<Vec<f64>>())
+        };
+        let (e, want) = sim_at(SUPPLIED);
+        let (_, at_zero) = sim_at([0.0, 0.0]);
         assert_frem_rows_are_not_the_readout(&want, &format!("{label}: simulate()"));
+        for (j, (w, z)) in want.iter().zip(&at_zero).enumerate() {
+            if FREMTYPE[j] == 0 {
+                assert!((w - z).abs() > 0.01 * z.abs(), "{label}: PK row {j}: {w} vs η = 0 {z}");
+            }
+        }
 
+        let inputs = AdaptiveInputs::new(&m.default_params).with_etas(&e);
         let programmatic =
-            simulate_adaptive(&m, &pop, &m.default_params, 1, hold, &opts()).expect("adaptive");
-        let declarative =
-            simulate_adaptive_from_spec(&m, &pop, &m.default_params, 1, &spec_hold(), &spec_opts())
-                .expect("from spec");
+            simulate_adaptive_with_inputs(&m, &pop, &inputs, 1, hold, &opts()).expect("adaptive");
+        let declarative = simulate_adaptive_from_spec_with_inputs(
+            &m,
+            &pop,
+            &inputs,
+            1,
+            &spec_hold(),
+            &spec_opts(),
+        )
+        .expect("from spec");
         for (entry, run) in [
-            ("simulate_adaptive", &programmatic),
-            ("simulate_adaptive_from_spec", &declarative),
+            ("simulate_adaptive_with_inputs", &programmatic),
+            ("simulate_adaptive_from_spec_with_inputs", &declarative),
         ] {
             let label = format!("{label}, {entry}");
             let got = ipreds(run);
@@ -358,11 +360,7 @@ fn row_conversion_matches_the_full_pk_sink() {
             stripped.scaling = crate::types::ScalingSpec::None;
             stripped.frem_config = None;
 
-            let occasions = if iov {
-                window_occasions()
-            } else {
-                vec![1u32; OBS.len()]
-            };
+            let occasions = if iov { window_occasions() } else { vec![1u32; OBS.len()] };
             let s = subject("1", cmts, occasions);
             let mut eta_slice = eta_bsv.to_vec();
             eta_slice.resize(m.n_eta + m.n_kappa, 0.0);
@@ -453,22 +451,19 @@ fn drawn_head(n: usize, of: usize, rows: bool) -> String {
 
 const SIMULATE_REMEDY: &str = "To keep each subject's PK with its own covariates, set \
      `SimulateOptions::match_method`, which reassigns the drawn etas by matching them to each \
-     subject's posthoc eta (approximately), or simulate the fitted subjects from the FREM \
-     fit's EBEs with `simulate_adaptive_with_inputs` and `SuppliedEtas`.";
+     subject's posthoc eta (approximately), or simulate the fitted subjects at the FREM \
+     fit's EBEs with `simulate_at_etas_diag` and `SuppliedEtas::from_fit`.";
 const UNCERTAINTY_REMEDY: &str = "`simulate_with_uncertainty` has no matching option: to keep \
      each subject's PK with its own covariates, use `simulate_with_options` with \
-     `SimulateOptions::match_method`, or `simulate_adaptive_with_inputs` with the FREM fit's \
-     EBEs as `SuppliedEtas`.";
+     `SimulateOptions::match_method`, or `simulate_at_etas_diag` with the FREM fit's EBEs as \
+     `SuppliedEtas::from_fit`.";
 const ADAPTIVE_REMEDY: &str = "A controller reading `ControllerCtx::covariates` doses these \
      subjects on covariate values their PK does not follow. Supply the FREM fit's EBEs as \
      `SuppliedEtas` (`AdaptiveInputs::with_etas`), which are conditioned on each subject's \
      covariate rows.";
 
 fn drawn_warnings(warnings: &[String]) -> Vec<&String> {
-    warnings
-        .iter()
-        .filter(|w| w.starts_with(DRAWN_CODE))
-        .collect()
+    warnings.iter().filter(|w| w.starts_with(DRAWN_CODE)).collect()
 }
 
 /// A FREM fixture subject with no `FREMTYPE` column at all.
@@ -491,15 +486,9 @@ fn frem_drawn_eta_warning_gates_and_text() {
     let without_rows = subject_without_frem_rows("2");
 
     let got = crate::api::frem_drawn_eta_warning(&m, 3, [&with_rows, &without_rows], "R.");
-    assert_eq!(
-        got.as_deref(),
-        Some(format!("{}R.", drawn_head(2, 3, true)).as_str())
-    );
+    assert_eq!(got.as_deref(), Some(format!("{}R.", drawn_head(2, 3, true)).as_str()));
     let got = crate::api::frem_drawn_eta_warning(&m, 3, [&without_rows], "R.");
-    assert_eq!(
-        got.as_deref(),
-        Some(format!("{}R.", drawn_head(1, 3, false)).as_str())
-    );
+    assert_eq!(got.as_deref(), Some(format!("{}R.", drawn_head(1, 3, false)).as_str()));
 
     assert_eq!(
         crate::api::frem_drawn_eta_warning(&m, 3, std::iter::empty(), "R."),
@@ -536,10 +525,7 @@ fn simulate_with_options_diag_reports_a_drawn_frem_eta() {
         &pop,
         &m.default_params,
         1,
-        &SimulateOptions {
-            seed: Some(7),
-            ..Default::default()
-        },
+        &SimulateOptions { seed: Some(7), ..Default::default() },
     )
     .expect("simulate");
     let want = format!("{}{SIMULATE_REMEDY}", drawn_head(1, 1, true));
@@ -562,6 +548,28 @@ fn simulate_with_options_diag_reports_a_drawn_frem_eta() {
         "propensity matching is the named remedy: {:?}",
         matched.warnings
     );
+}
+
+/// #3424 T10: `simulate_at_etas_diag` draws no η, so the warning's premise is false and it
+/// stays silent; the same population through `simulate_with_options_diag` still warns.
+///
+/// Regression: emit the warning on the supplied-η run too → the first assertion fails.
+#[test]
+fn simulate_at_etas_diag_reports_no_drawn_frem_eta() {
+    let m = model("  obs_scale = V", false, [1; 6]);
+    let pop = population([1; 6]);
+    let opts = SimulateOptions { seed: Some(7), ..Default::default() };
+    let etas = SuppliedEtas::from_table(
+        pop.subjects.iter().map(|s| s.id.clone()).collect(),
+        m.eta_names.clone(),
+        vec![vec![0.0; m.eta_names.len()]; pop.subjects.len()],
+    )
+    .unwrap();
+    let supplied = simulate_at_etas_diag(&m, &pop, &m.default_params, &etas, 1, &opts)
+        .expect("simulate at supplied η");
+    assert!(drawn_warnings(&supplied.warnings).is_empty(), "{:?}", supplied.warnings);
+    let drawn = simulate_with_options_diag(&m, &pop, &m.default_params, 1, &opts).unwrap();
+    assert_eq!(drawn_warnings(&drawn.warnings).len(), 1, "{:?}", drawn.warnings);
 }
 
 /// `simulate_with_uncertainty_diag` always draws η, so it always warns on a FREM model,

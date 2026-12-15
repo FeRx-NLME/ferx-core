@@ -26,8 +26,9 @@
 //!
 //! ferx keeps, per subject, a running log-sum-exp of `−nll_i` over the convergence phase, one
 //! draw per iteration: the chain state after the E-step, scored under the parameters the
-//! iteration ends with. With step `γ_k = 1/(k − K₁)` the stochastic-approximation average *is*
-//! this plain mean. The accumulator reads the NLL cache the iteration refreshes anyway, so the
+//! iteration ends with. It is this plain mean whatever `saem_step_exponent` is; under the
+//! classical step `γ_k = 1/(k − K₁)` the stochastic-approximation average coincides with it.
+//! The accumulator reads the NLL cache the iteration refreshes anyway, so the
 //! objective is free.
 
 use crate::types::CompiledModel;
@@ -69,13 +70,7 @@ pub(crate) struct SaemObjAccumulator {
 impl SaemObjAccumulator {
     pub(crate) fn new(n_subjects: usize, enabled: bool, last_only: bool) -> Self {
         let n = if enabled { n_subjects } else { 0 };
-        Self {
-            enabled,
-            last_only,
-            max: vec![f64::NEG_INFINITY; n],
-            sum: vec![0.0; n],
-            n: 0,
-        }
+        Self { enabled, last_only, max: vec![f64::NEG_INFINITY; n], sum: vec![0.0; n], n: 0 }
     }
 
     /// One draw per subject: `nll[i]` is `−log p(y_i, η_i)` (no constants), the joint NLL.

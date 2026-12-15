@@ -292,10 +292,9 @@ absorption *shape* is estimable), and `F` / `lagtime` map exactly as for
 `one_cpt_oral`. With `N = 0` the model reduces exactly to first-order (Bateman) oral
 absorption with `ka = 1/MTT`.
 
-**Domain.** The closed form converges for `ke = CL/V` below the transit rate
-`KTR = (N+1)/MTT` (the absorption-rate-limited regime — the usual case). At or above
-it (the flip-flop regime) ferx routes the model to its ODE twin automatically — see
-the flip-flop note below.
+**Domain.** Every valid `CL`, `V`, `N`, `MTT`: at or above the transit rate
+`KTR = (N+1)/MTT` (the flip-flop regime) the closed form switches to a form valid for every
+rate — see the flip-flop note below.
 
 ### Scope (first version)
 
@@ -327,7 +326,7 @@ serves:
 
 - a `TIME`-dependent structural parameter;
 - a **steady-state (`SS=1`) dose** or an **infusion (`RATE>0`)** (#719);
-- any subject the walk cannot factorise — the flip-flop regime, below;
+- a 2-cpt subject the walk cannot factorise (`Q = 0`);
 - a subject whose gradient the walk cannot serve analytically, so that it keeps the twin's
   analytic ODE sensitivities rather than falling back to finite differences: an IOV subject
   with `n_eta + K·n_kappa ≥ 24` stacked random effects (`K` occasions), or a time-varying
@@ -339,25 +338,24 @@ The two paths agree to ODE-solver tolerance (`tests/transit_analytic_equivalence
 
 ### The flip-flop regime
 
-When the disposition rate reaches or exceeds the transit rate `KTR = (n+1)/mtt`
-(the **flip-flop** regime — a slow-absorption depot whose absorption rate-limits a
-faster disposition), the closed form is outside its convergence domain. ferx detects
-this *per evaluation* and routes the model to its exact ODE `transit()` twin, which
-is valid in both regimes. On the IOV / time-varying-covariate walk the test is per
-**(interval, arrived dose) pair**: every interval's `ke` must sit below the `KTR` of every
-dose that has arrived by then — even one long since absorbed — each at its own dose-record
-kernel. So one slow dose followed by a later occasion that raises `CL` past its `KTR` sends
-that subject to the twin (matched to a NONMEM ADVAN13 transit simulation to ~1e-4),
-so a flip-flop model fits and predicts correctly instead of returning a zero
-profile. A `W_TRANSIT_FLIP_FLOP` note still flags the regime at the typical-value
-estimates. The reroute needs an ODE twin. A closed-form transit model that carries a
-`lagtime` or bioavailability `f` mapping is desugared to a twin that applies them too
-(since #735), so it auto-routes just like the plain form. Only a model with a user
-`[odes]` / `[scaling]` / `[initial_conditions]` block cannot be desugared (no unique
-twin); rather than silently returning a zero profile that degenerates the objective,
-such a twin-less model is **rejected with a hard error** (`E_TRANSIT_FLIP_FLOP`) on
-`fit`, `predict`, `simulate`, and `ferx check` — rewrite it as an explicit ODE
-`transit()` model, or adjust the MTT / CL starting estimates.
+When the disposition rate reaches or exceeds the transit rate `KTR = (n+1)/mtt` (the
+**flip-flop** regime — a slow-absorption depot whose absorption rate-limits a faster
+disposition), the tilting product `M(ke)·e^{−ke t}·P(n+1, (KTR−ke)t)` has no value: its
+`M(ke)` diverges at `KTR`. ferx evaluates the same convolution there in a form valid for
+every rate (#3258):
+
+```text
+∫₀ᵗ f(u) e^{−ke(t−u)} du = s^a e^{−s} / Γ(a+1) · ₁F₁(1; a+1; −(ke−KTR)t),   a = n+1, s = KTR·t
+```
+
+The hypergeometric factor is a Poisson-weighted sum of positive terms, so nothing cancels;
+it takes over from `KTR·(1 − 0.01)` up, where the product's second derivatives start to
+lose digits. So a flip-flop subject stays on the closed form on both engines — the static
+superposition and the IOV / time-varying-covariate walk, per interval and open dose — with
+exact predictions and exact `Dual2` gradients. Matched against an exact 80-digit evaluation
+outside ferx to 1.6e-13 (`nonmem_anchor/transit_flipflop_closed_form.py`). A twin-less
+transit model (a user `[odes]` / `[scaling]` / `[initial_conditions]` block) fits in the
+flip-flop regime too; there is no flip-flop warning or error for transit.
 
 ::: {.callout-note}
 ## When a model loses its ODE twin
@@ -372,7 +370,7 @@ closed form, which has no compartment namespace, but collides with the twin's st
 Such a model still parses and still fits — it simply keeps no ODE fallback, and ferx says
 so with a `W_ABSORPTION_TWIN_DECLINED` warning quoting the reason. The consequence is that
 every feature reached through the twin becomes unavailable: SS and infusion doses, IOV,
-time-varying covariates, a `TIME`-dependent parameter, and the flip-flop reroute above are
+time-varying covariates and a `TIME`-dependent parameter are
 all rejected with an explicit error instead — and that error repeats the reason, so you do
 not have to go back to the parse warning to find out what broke. Renaming the offending
 parameter restores the twin.
@@ -415,13 +413,12 @@ transit density gives the two-term tilting form
 with `cα = (α−k21)/(α−β)`, `cβ = (k21−β)/(α−β)` (`cα + cβ = 1`). It carries the same
 **exact `Dual2` FOCE/FOCEI sensitivities** `∂C/∂{CL, V1, Q, V2, N, MTT, F, η}`, and
 with `N = 0` reduces exactly to 2-cpt first-order oral absorption with `ka = 1/MTT`.
-The **domain** (`α < KTR`, since `α ≥ β`) and **scope/limits** are identical to
+The **domain** (every rate, flip-flop `α ≥ KTR` included) and **scope/limits** are identical to
 `one_cpt_transit`: bolus doses into the depot, bioavailability, lag time; time-varying
 covariates and IOV (`n_kappa > 0`) served by the exact event-driven walk, whose 2-cpt step
 carries the central **and** peripheral amounts and adds each open dose's window at both
-macro-rates (#1560); `TIME`-dependent parameters, an `SS=1` dose (#719), an infusion, and the
-flip-flop regime (`α ≥ KTR`, per interval and open dose on the walk) auto-rerouted to an
-exact 2-cpt ODE `transit()` twin; resets / non-depot (`CMT≠1`) doses / `depot`-init still
+macro-rates (#1560); `TIME`-dependent parameters, an `SS=1` dose (#719) and an infusion
+auto-rerouted to an exact 2-cpt ODE `transit()` twin; resets / non-depot (`CMT≠1`) doses / `depot`-init still
 rejected — use an ODE transit model for those.
 
 [`examples/two_cpt_transit.ferx`](https://github.com/FeRx-NLME/ferx-core/blob/main/examples/two_cpt_transit.ferx)
@@ -1031,7 +1028,7 @@ integration pass.
 
 It applies only to **static** subjects: a time-varying covariate, IOV, a reset (`EVID 3/4`),
 a steady-state or infusion dose, a compartment-indexed `F{c}`/`ALAG{c}`, a `weibull` pathway,
-or a route in its flip-flop domain routes the subject back to the ODE solver automatically —
+or an `igd` route in its flip-flop domain routes the subject back to the ODE solver automatically —
 the result is identical, only slower.
 
 ::: {.callout-note}

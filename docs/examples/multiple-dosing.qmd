@@ -61,7 +61,7 @@ This is the contents of [`examples/warfarin_addl.ferx`](https://github.com/FeRx-
   DAY    = floor(TAFD / 24) + 1
 
   CMAX        = max(IPRED)
-  CMIN_TAU    = min(IPRED, TAD < 1e-10)
+  CMIN_TAU    = min(IPRED, window=24, anchor=0, step=0.1)
   CMIN_LATE   = min(IPRED, TAD > 20)
   AUC_TAU     = integral(IPRED, window=24, anchor=0, step=0.1)
 
@@ -73,7 +73,7 @@ This is the contents of [`examples/warfarin_addl.ferx`](https://github.com/FeRx-
   maxiter = 300
 ```
 
-After ADDL expansion, `TAD` automatically resets to 0 at each expanded dose time, so `min(IPRED, TAD < 1e-10)` correctly captures the trough at every dosing interval.
+`CMIN_TAU` reads the model's prediction on a `0.1` h grid over each 24 h dosing interval and gives each row the lowest predicted level of its own interval: at steady state the level just before the next dose, including the expanded `ADDL` doses, which have no record. The first interval of this oral model reads `0`, the empty central compartment at the first dose. It does not depend on where the trough samples sit or on their record order. The row filter `min(IPRED, TAD < 1e-10)` is narrower: `TAD` resets to 0 at each expanded dose, but it catches a sample at a dose time only when the dose comes first, and misses a sample just ahead of an implied dose whose computed time rounds above it (`3·0.1 > 0.3`). See [`[derived]` filters](../model-file/derived.qmd#on-the-model-grid-step-window).
 
 ## Time-varying covariates across an ADDL train
 
@@ -83,7 +83,7 @@ An implied dose has no record of its own, so no row's covariates belong to it. L
 - its bioavailability `F`;
 - its modelled infusion duration `D{n}` (`RATE=-2`).
 
-The **lag** is the exception. An implied dose keeps the lag of the row that carried `ADDL`, evaluated at that row's covariates and `TIME`. This applies to both kinds of lag: the compartment lag (`lagtime`, NONMEM's `ALAG`) and a route's own lag, `first_order(ka=…, lag=L)`. A first-order route lagged by `L` with constant `KA` is a depot dosed with `ALAG = L`, so the two follow the same row. Before [#2367](https://github.com/FeRx-NLME/ferx-core/issues/2367), ferx read the route lag at the governing record. A dose implied after the subject's last record has no governing record, so it keeps the parent row's values for everything.
+The **lag** is the exception. An implied dose keeps the lag of the row that carried `ADDL`, evaluated at that row's covariates and `TIME`. This applies to both kinds of lag: the compartment lag (`lagtime`, NONMEM's `ALAG`) and a route's own lag, `first_order(ka=…, lag=L)`. A first-order route lagged by `L` with constant `KA` is a depot dosed with `ALAG = L`, so the two follow the same row. Before [#2367](https://github.com/FeRx-NLME/ferx-core/issues/2367), ferx read the route lag at the governing record. Only the lag itself follows the parent row: in `first_order(ka=L, lag=L)` the implied dose reads `ka` at the governing record, as NONMEM reads `KA` there ([#2873](https://github.com/FeRx-NLME/ferx-core/issues/2873)). A dose implied after the subject's last record has no governing record, so it keeps the parent row's values for everything.
 
 **A modelled infusion rate `R{n}` (`RATE=-1`) on an implied dose still differs from NONMEM.** NONMEM re-reads `R1` on every advance, so the rate follows the record that ends each advance. ferx fixes the rate when the dose starts ([#2332](https://github.com/FeRx-NLME/ferx-core/issues/2332)).
 

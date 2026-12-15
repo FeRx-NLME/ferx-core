@@ -12,11 +12,12 @@
 //!   for WT = 140. At the first instant: obs/obs, EVID=2/obs and dose/obs, each in both
 //!   file orders; a dose at 0 with no tie (ID 7); time-varying WT later (IDs 9, 10);
 //!   co-timed resets (IDs 12–14).
-//! * `init_seed_tie_cells`: an EVID=3 row tied with the first observation (IDs 16, 17), an
-//!   SS=1 dose at the first instant (ID 18), and the dose/EVID=2 pair in both file orders
-//!   (IDs 19, 20; both read the WT = 70 seed at t = 2, 13.0997, and the dose-first scan
-//!   took WT = 140 on ID 20). With these, every pair of the three record kinds is anchored
-//!   in both orders.
+//! * `init_seed_tie_cells`: an observation listed before a co-timed SS=1 dose (ID 15; reads
+//!   the seed 28, 2.862 before #2567, #2126), an EVID=3 row tied with the first observation
+//!   (IDs 16, 17), an SS=1 dose at the first instant (ID 18), and the dose/EVID=2 pair in
+//!   both file orders (IDs 19, 20; both read the WT = 70 seed at t = 2, 13.0997, and the
+//!   dose-first scan took WT = 140 on ID 20). With these, every pair of the three record
+//!   kinds is anchored in both orders.
 //! * `init_seed_tie_ofv_{a,b}`: 20 subjects in the EVID=2-then-observation shape with η on
 //!   the seed, `METHOD=1 INTER MAXEVAL=0 POSTHOC`. Arm b is the control: both rows carry the
 //!   observation's WT, so it reads the same under either rule.
@@ -41,19 +42,14 @@ use std::path::Path;
 fn nonmem_ipred(name: &str) -> Vec<(String, f64, f64)> {
     let path = format!("nonmem_anchor/results/{name}.tab");
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let mut lines = text
-        .lines()
-        .skip_while(|l| !l.trim_start().starts_with("ID"));
+    let mut lines = text.lines().skip_while(|l| !l.trim_start().starts_with("ID"));
     let header: Vec<&str> = lines.next().expect("header").split_whitespace().collect();
     let col = |c: &str| header.iter().position(|h| *h == c).expect(c);
     let (id, time, evid, ipred) = (col("ID"), col("TIME"), col("EVID"), col("IPRED"));
     lines
         .map(|l| {
             l.split_whitespace()
-                .map(|v| {
-                    v.parse::<f64>()
-                        .unwrap_or_else(|e| panic!("{path}: {v}: {e}"))
-                })
+                .map(|v| v.parse::<f64>().unwrap_or_else(|e| panic!("{path}: {v}: {e}")))
                 .collect::<Vec<f64>>()
         })
         .filter(|r| r[evid] == 0.0)
@@ -87,20 +83,10 @@ fn data(name: &str) -> Population {
 /// worst absolute error. Every compared value is checked finite first (`f64::max` would
 /// drop a NaN) and against `bound` individually, so the message names the row.
 fn assert_matches(
-    leg: &str,
-    got: &[(String, f64, f64)],
-    nm: &[(String, f64, f64)],
-    skip: &[&str],
-    bound: f64,
+    leg: &str, got: &[(String, f64, f64)], nm: &[(String, f64, f64)], skip: &[&str], bound: f64,
 ) -> f64 {
-    let nm: Vec<_> = nm
-        .iter()
-        .filter(|r| !skip.contains(&r.0.as_str()))
-        .collect();
-    let got: Vec<_> = got
-        .iter()
-        .filter(|r| !skip.contains(&r.0.as_str()))
-        .collect();
+    let nm: Vec<_> = nm.iter().filter(|r| !skip.contains(&r.0.as_str())).collect();
+    let got: Vec<_> = got.iter().filter(|r| !skip.contains(&r.0.as_str())).collect();
     assert_eq!(got.len(), nm.len(), "{leg}: observation count");
     let mut worst = 0.0_f64;
     for ((id, t, v), (nid, nt, want)) in got.iter().zip(&nm) {
@@ -116,10 +102,7 @@ fn assert_matches(
         );
         worst = worst.max(err);
     }
-    println!(
-        "{leg}: worst |ferx − NONMEM| {worst:.3e} over {} observations",
-        nm.len()
-    );
+    println!("{leg}: worst |ferx − NONMEM| {worst:.3e} over {} observations", nm.len());
     worst
 }
 
@@ -163,15 +146,8 @@ fn via_dual(m: &CompiledModel, pop: &Population) -> Vec<(String, f64, f64)> {
 /// this leg is judged against NONMEM, not against the replay.
 fn via_adaptive(m: &CompiledModel, pop: &Population, skip: &[&str]) -> Vec<(String, f64, f64)> {
     let mut out = Vec::new();
-    for s in pop
-        .subjects
-        .iter()
-        .filter(|s| !skip.contains(&s.id.as_str()))
-    {
-        let one = Population {
-            subjects: vec![s.clone()],
-            ..pop.clone()
-        };
+    for s in pop.subjects.iter().filter(|s| !skip.contains(&s.id.as_str())) {
+        let one = Population { subjects: vec![s.clone()], ..pop.clone() };
         let mut opts = AdaptiveSimulateOptions::default();
         opts.seed = Some(1);
         opts.decision_times = vec![2.5];
@@ -185,16 +161,8 @@ fn via_adaptive(m: &CompiledModel, pop: &Population, skip: &[&str]) -> Vec<(Stri
             &opts,
         )
         .unwrap_or_else(|e| panic!("ID {}: adaptive run refused: {e}", s.id));
-        assert!(
-            res.ledger.is_empty(),
-            "ID {}: the no-op controller dosed",
-            s.id
-        );
-        out.extend(
-            res.trajectories
-                .into_iter()
-                .map(|r| (r.id, r.time, r.ipred)),
-        );
+        assert!(res.ledger.is_empty(), "ID {}: the no-op controller dosed", s.id);
+        out.extend(res.trajectories.into_iter().map(|r| (r.id, r.time, r.ipred)));
     }
     out
 }
@@ -205,10 +173,6 @@ fn via_adaptive(m: &CompiledModel, pop: &Population, skip: &[&str]) -> Vec<(Stri
 // figures at values ≈ 14, so its own rounding is ~1e-9; the rest is the ODE solve. The
 // smallest defect it guards is 14.
 const IPRED_BOUND: f64 = 1e-6;
-
-/// #2126: an observation listed before a co-timed SS=1 dose reads post-SS in ferx (2.862)
-/// and the pre-SS seed in NONMEM (28). A reader ordering question, not the seed's.
-const CELLS_SKIP: &[&str] = &["15"];
 
 #[test]
 fn predict_seeds_init_from_the_first_record_in_file_order_matches_nonmem() {
@@ -224,7 +188,7 @@ fn predict_seeds_init_from_the_first_record_in_file_order_matches_nonmem() {
         "predict, init_seed_tie_cells",
         &via_predict(&m, &data("init_seed_tie_cells")),
         &nonmem_ipred("init_seed_tie_cells"),
-        CELLS_SKIP,
+        &[],
         IPRED_BOUND,
     );
 }
@@ -239,18 +203,18 @@ fn dual_walk_seeds_init_from_the_first_record_in_file_order_matches_nonmem() {
         &[],
         IPRED_BOUND,
     );
-    // The cells' EVID=3 ties and the dose/EVID=2 pair (IDs 16, 17, 19, 20). ID 15 is #2126,
-    // and ID 18's SS=1 dose replaces the state, so its seed is not observable.
+    // The cells' EVID=3 ties, the dose/EVID=2 pair (IDs 16, 17, 19, 20) and ID 15, an
+    // observation listed before a co-timed SS=1 dose, which reads the pre-SS seed 28 as
+    // NONMEM does (#2126; 2.862 until #2567). ID 18's SS=1 dose replaces the state, so its
+    // seed is not observable.
     let mut cells = data("init_seed_tie_cells");
-    cells
-        .subjects
-        .retain(|s| !["15", "18"].contains(&s.id.as_str()));
-    assert_eq!(cells.subjects.len(), 4, "cells subjects on the dual leg");
+    cells.subjects.retain(|s| s.id != "18");
+    assert_eq!(cells.subjects.len(), 5, "cells subjects on the dual leg");
     assert_matches(
         "dual, init_seed_tie_cells",
         &via_dual(&m, &cells),
         &nonmem_ipred("init_seed_tie_cells"),
-        &["15", "18"],
+        &["18"],
         IPRED_BOUND,
     );
 }
@@ -284,19 +248,14 @@ fn fit_objective_at_an_evid2_obs_tie_matches_nonmem() {
         let want = nonmem_objv(arm);
         assert!(r.ofv.is_finite(), "{arm}: OFV {}", r.ofv);
         let err = (r.ofv - want).abs();
-        println!(
-            "{arm}: ferx OFV {:.8}, NONMEM {want:.8}, |Δ| {err:.3e}",
-            r.ofv
-        );
+        println!("{arm}: ferx OFV {:.8}, NONMEM {want:.8}, |Δ| {err:.3e}", r.ofv);
         assert!(
             err < OFV_BOUND,
             "{arm}: ferx OFV {} vs NONMEM #OBJV {want} (|Δ| {err:.3e})",
             r.ofv
         );
         assert!(
-            !r.warnings
-                .iter()
-                .any(|w| w.contains("finite-difference inner gradients")),
+            !r.warnings.iter().any(|w| w.contains("finite-difference inner gradients")),
             "{arm}: a subject routed to FD, so the dual seed was not exercised: {:?}",
             r.warnings
         );
@@ -349,15 +308,15 @@ const STATES_SKIP: &[&str] = &[];
 /// (NONMEM 14 / 16 / 14.477 / 12.668), 14 for ID 13's post-reset sample (NONMEM 28) and 11.46
 /// at t = 6 on IDs 12 and 13 (NONMEM 22.92). The obs-first subjects (IDs 1, 2, 9–11) are the
 /// control, right under either rule; the cells' EVID=3 ties (IDs 16, 17) and dose/EVID=2
-/// pairs (IDs 19, 20) put each kind first in both file orders. Same `IPRED_BOUND`: the
+/// pairs (IDs 19, 20) put each kind first in both file orders; ID 15 (an observation
+/// before a co-timed SS=1 dose, #2126) reads the pre-SS seed 28. Same `IPRED_BOUND`: the
 /// realized worst error is the predict leg's, since the states and IPRED share one solve
 /// per record order.
 #[test]
 fn state_pass_seeds_init_from_the_first_record_and_each_reset_matches_nonmem() {
     let m = model("init_seed_tie_fit").0;
     let mut pop = data("init_seed_tie");
-    pop.subjects
-        .retain(|s| !STATES_SKIP.contains(&s.id.as_str()));
+    pop.subjects.retain(|s| !STATES_SKIP.contains(&s.id.as_str()));
     assert_matches(
         "states, init_seed_tie",
         &via_states(&m, &pop),
@@ -365,15 +324,11 @@ fn state_pass_seeds_init_from_the_first_record_and_each_reset_matches_nonmem() {
         STATES_SKIP,
         IPRED_BOUND,
     );
-    let mut cells = data("init_seed_tie_cells");
-    cells
-        .subjects
-        .retain(|s| !CELLS_SKIP.contains(&s.id.as_str()));
     assert_matches(
         "states, init_seed_tie_cells",
-        &via_states(&m, &cells),
+        &via_states(&m, &data("init_seed_tie_cells")),
         &nonmem_ipred("init_seed_tie_cells"),
-        CELLS_SKIP,
+        &[],
         IPRED_BOUND,
     );
 }

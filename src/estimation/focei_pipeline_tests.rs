@@ -6,11 +6,7 @@ use crate::parser::model_parser::parse_model_string;
 
 fn fixture(iov: bool, mixed_fallback: bool) -> (CompiledModel, Population) {
     let kappa = if iov { "kappa KAPPA_CL ~ 0.03" } else { "" };
-    let cl = if iov {
-        "TVCL * exp(ETA_CL + KAPPA_CL)"
-    } else {
-        "TVCL * exp(ETA_CL)"
-    };
+    let cl = if iov { "TVCL * exp(ETA_CL + KAPPA_CL)" } else { "TVCL * exp(ETA_CL)" };
     let model = parse_model_string(&format!(
         "[parameters]\n theta TVCL(5, 0.1, 50)\n theta TVV(50, 5, 500)\n omega ETA_CL ~ 0.04\n {kappa}\n sigma PROP ~ 0.01\n[individual_parameters]\n CL = {cl}\n V = TVV\n F = 0.7\n ALAG = 0.3\n[structural_model]\n pk one_cpt_iv(cl=CL, v=V, f=F, lagtime=ALAG)\n[error_model]\n DV ~ proportional(PROP)"
     )).unwrap();
@@ -164,12 +160,7 @@ fn fused_dispatch_keeps_laplace_and_agq_objectives() {
     let (model, pop) = fixture(false, false);
     let params = &model.default_params;
     for (method, n_agq) in [(EstimationMethod::Laplace, 1), (EstimationMethod::FoceI, 3)] {
-        let opts = FitOptions {
-            method,
-            n_agq,
-            inner_maxiter: 3,
-            ..Default::default()
-        };
+        let opts = FitOptions { method, n_agq, inner_maxiter: 3, ..Default::default() };
         // Same seed as the fused pass (exact for one-node Laplace, Gauss–Newton for AGQ), so
         // the comparison isolates the fused dispatch — including, for Laplace, the reuse of
         // the retained terminal Hessian against `pop_nll_opts`'s from-scratch anchor.
@@ -187,15 +178,8 @@ fn fused_dispatch_keeps_laplace_and_agq_objectives() {
             &opts,
             PrevEtas::Placeholder,
         );
-        let expected = pop_nll_opts(
-            &model,
-            &pop,
-            params,
-            &separate.0,
-            &separate.1,
-            &separate.3,
-            &opts,
-        );
+        let expected =
+            pop_nll_opts(&model, &pop, params, &separate.0, &separate.1, &separate.3, &opts);
         let fused = run_inner_loop_and_nll(
             &model,
             &pop,
@@ -220,11 +204,7 @@ fn fused_gradient_preserves_analytic_and_subject_fallback_results() {
             let x = pack_params(params);
             let bounds = compute_bounds(params);
             for interaction in [false, true] {
-                let opts = FitOptions {
-                    interaction,
-                    inner_maxiter: 4,
-                    ..Default::default()
-                };
+                let opts = FitOptions { interaction, inner_maxiter: 4, ..Default::default() };
                 let (etas, hms, _, kappas) =
                     run_inner_loop_warm(&model, &pop, params, 4, opts.inner_tol, None, None, 0, 0);
                 let per_subject = if iov {
@@ -249,14 +229,8 @@ fn fused_gradient_preserves_analytic_and_subject_fallback_results() {
                     )
                 };
                 if mixed {
-                    assert!(
-                        per_subject[0].is_none(),
-                        "infusion must exercise FD fallback"
-                    );
-                    assert!(
-                        per_subject[1].is_some(),
-                        "bolus must keep analytic gradient"
-                    );
+                    assert!(per_subject[0].is_none(), "infusion must exercise FD fallback");
+                    assert!(per_subject[1].is_some(), "bolus must keep analytic gradient");
                 }
                 let mut expected = vec![0.0; x.len()];
                 for (i, g) in per_subject.clone().into_iter().enumerate() {
@@ -354,11 +328,8 @@ fn fused_gradient_preserves_analytic_and_subject_fallback_results() {
                     let contribs = vec![0.0; n];
                     let mut best = vec![0.0; n];
                     best[0] = -1e6;
-                    let blown = OuterTrial {
-                        ofv: 1e6,
-                        contribs: &contribs,
-                        incumbent: Some((0.0, &best)),
-                    };
+                    let blown =
+                        OuterTrial { ofv: 1e6, contribs: &contribs, incumbent: Some((0.0, &best)) };
                     let declines = OuterFdDeclineLog::new(n);
                     let guarded = if iov {
                         population_gradient_sens_iov_mixed(
@@ -423,25 +394,13 @@ fn inner_map_completes_each_subject_before_returning_its_buffers() {
         InnerSolvePolicy::default(),
         None,
         |subject, ebe| {
-            (
-                subject.id.clone(),
-                ebe.eta.as_ptr() as usize,
-                ebe.h_matrix.as_ptr() as usize,
-            )
+            (subject.id.clone(), ebe.eta.as_ptr() as usize, ebe.h_matrix.as_ptr() as usize)
         },
     );
     for (i, (id, eta_ptr, h_ptr)) in result.4.iter().enumerate() {
         assert_eq!(id, &pop.subjects[i].id);
-        assert_eq!(
-            *eta_ptr,
-            result.0[i].as_ptr() as usize,
-            "eta buffer was copied after EBE"
-        );
-        assert_eq!(
-            *h_ptr,
-            result.1[i].as_ptr() as usize,
-            "Jacobian buffer was copied after EBE"
-        );
+        assert_eq!(*eta_ptr, result.0[i].as_ptr() as usize, "eta buffer was copied after EBE");
+        assert_eq!(*h_ptr, result.1[i].as_ptr() as usize, "Jacobian buffer was copied after EBE");
     }
 }
 
@@ -464,11 +423,7 @@ fn cancel_fixture(iov: bool) -> (CompiledModel, Population) {
         "[parameters]\n theta TVCL(5, 0.1, 50)\n theta TVV(50, 5, 500)\n omega ETA_CL ~ 0.04\n omega ETA_V ~ 0.04\n kappa KAPPA_CL ~ 0.03\n sigma PROP ~ 0.01\n[individual_parameters]\n CL = TVCL * exp(ETA_CL + KAPPA_CL)\n V = TVV * exp(ETA_V)\n F = 0.7\n[structural_model]\n pk one_cpt_iv(cl=CL, v=V, f=F)\n[error_model]\n DV ~ proportional(PROP)",
     )
     .unwrap();
-    assert_eq!(
-        (model.n_eta, model.n_kappa),
-        (2, 1),
-        "fixture: η and κ widths differ"
-    );
+    assert_eq!((model.n_eta, model.n_kappa), (2, 1), "fixture: η and κ widths differ");
     (model, pop)
 }
 
@@ -500,23 +455,403 @@ fn a_cancelled_cold_round_solve_starts_nothing_and_seeds_no_leg() {
     let params = &model.default_params;
     let mu_k = compute_mu_k(&model, &params.theta, true);
     let flag = crate::cancel::CancelFlag::new();
-    let options = FitOptions {
-        cancel: Some(flag.clone()),
-        ..FitOptions::default()
-    };
+    let options = FitOptions { cancel: Some(flag.clone()), ..FitOptions::default() };
     let solve = || {
-        let (cold, solves) = solves_during(&pool, || {
-            cold_modes_solve(&model, &pop, params, &mu_k, &options)
-        });
+        let (cold, solves) =
+            solves_during(&pool, || cold_modes_solve(&model, &pop, params, &mu_k, &options));
         (cold.is_some(), solves)
     };
-    assert_eq!(
-        solve(),
-        (true, pop.subjects.len()),
-        "the uncancelled control"
-    );
+    assert_eq!(solve(), (true, pop.subjects.len()), "the uncancelled control");
     flag.cancel();
     assert_eq!(solve(), (false, 0));
+}
+
+/// #3578: [`one_basin`] reads a barrier between the two ends, not the gap between them (the
+/// caller bounds that gap). Ends far apart with nothing above the higher one have no barrier,
+/// and a bump in the middle is one once it clears [`PLATEAU_OFV_THRESHOLD`] above the higher
+/// end: the straddle at 0.9 and 1.1 of it. A non-finite sample, at an end or inside, is not
+/// read as one mode.
+#[test]
+fn one_basin_reads_a_barrier_not_the_gap_between_the_ends() {
+    let tol = PLATEAU_OFV_THRESHOLD;
+    let ob = |f: &dyn Fn(f64) -> f64| one_basin(f(0.0), f(1.0), f);
+    assert!(ob(&|t| 8.0 * t), "a monotone segment, ends 8 apart");
+    assert!(ob(&|t| -8.0 * t));
+    let bump = |c: f64| move |t: f64| c * (std::f64::consts::PI * t).sin();
+    assert!(ob(&bump(0.9 * tol)));
+    assert!(!ob(&bump(1.1 * tol)));
+    // Above the higher end, not the lower one: the same bump on a slope of 2·tol.
+    assert!(ob(&move |t| 2.0 * tol * t + bump(0.9 * tol)(t)));
+    assert!(!ob(&|t| if t == 0.5 { f64::NAN } else { 0.0 }));
+    assert!(!ob(&|t| if t == 1.0 { f64::NAN } else { 0.0 }));
+}
+
+/// #3578: a cold solve that scores a subject worse only through the FOCE linearisation, at the
+/// held EBE itself, gives the held triple back, so the verified stop is not read as
+/// start-dependent. A kink's one-sided Jacobian is not reachable on a smooth objective, so the
+/// cold `H` stands for it: the held EBE with `H` scaled ×4, worse in the term and equal in the
+/// individual objective. The negatives, one per gate: a cold EBE nudged 0.3 (1.5 prior SDs) off
+/// the mode, which is a descent stopped short, higher in the individual objective too, stays
+/// cold (the #833 readout re-solves it); and a subject whose held EBE is the one off its mode
+/// keeps its cold EBE even where the cold term loses (its `H` ×4 too): the cold EBE is lower in
+/// the individual objective, so the held one is not at its mode (review r1, finding 2).
+#[test]
+fn a_cold_solve_worse_only_in_its_linearisation_gives_the_held_modes_back() {
+    for iov in [false, true] {
+        let (model, pop) = cancel_fixture(iov);
+        let params = &model.default_params;
+        let options = FitOptions::default();
+        let mu_k = compute_mu_k(&model, &params.theta, true);
+        let held = final_inner_solve(&model, &pop, params, &mu_k, None, &options);
+        let score = |s: &FinalInnerSolve| {
+            2.0 * pop_nll_opts(&model, &pop, params, &s.etas, &s.h_mats, &s.kappas, &options)
+        };
+        let best = score(&held);
+        let mut cold = held.clone();
+        cold.h_mats[0] *= 4.0;
+        cold.h_mats[1] *= 4.0;
+        cold.etas[2][0] += 0.3;
+        let worse = score(&cold);
+        assert!(verified_stop_owes_a_restart(best, worse), "premise: {best} vs {worse}");
+        let mut held_etas = held.etas.clone();
+        held_etas[1][0] += 0.05;
+        // Subject 1's premise: its cold term loses, and its cold EBE is lower than the held one
+        // in the individual objective by more than the threshold.
+        let s1 = &pop.subjects[1];
+        let k1 = held.kappas.get(1).map_or(&[][..], Vec::as_slice);
+        let term = |e: &DVector<f64>, h: &DMatrix<f64>| {
+            2.0 * subject_nll(&model, s1, params, e, h, k1, options.interaction)
+        };
+        let lost = term(&cold.etas[1], &cold.h_mats[1]) - term(&held_etas[1], &held.h_mats[1]);
+        assert!(lost > PLATEAU_OFV_THRESHOLD, "iov {iov} premise: {lost}");
+        let io = |e: &DVector<f64>| 2.0 * individual_objective(&model, s1, params, e, k1);
+        let lower = io(&held_etas[1]) - io(&cold.etas[1]);
+        assert!(lower > PLATEAU_OFV_THRESHOLD, "iov {iov} premise: {lower}");
+        let before = score(&cold);
+        let (kept, delta) = keep_held_modes_cold_found(
+            &model,
+            &pop,
+            params,
+            (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
+            (&held_etas, &held.h_mats, &held.kappas),
+            KinkSides::Both,
+            &options,
+        );
+        assert_eq!(kept, [0], "iov {iov}");
+        // The delta is what the population objective drops, to round-off.
+        let realised = score(&cold) - before;
+        assert!(delta < 0.0 && (delta - realised).abs() < 1e-9, "{delta} vs {realised}");
+        assert_eq!(cold.h_mats[0], held.h_mats[0]);
+        assert_eq!(cold.etas[1], held.etas[1], "iov {iov}: the cold EBE at the mode stays");
+        assert_eq!(cold.h_mats[1], &held.h_mats[1] * 4.0, "iov {iov}");
+        assert_eq!(cold.etas[2][0], held.etas[2][0] + 0.3, "iov {iov}: a short descent stays");
+        // Without the stalled subject and subject 1's `H`, the stop no longer owes a restart.
+        cold.etas[2] = held.etas[2].clone();
+        cold.h_mats[1] = held.h_mats[1].clone();
+        let after = score(&cold);
+        assert!(!verified_stop_owes_a_restart(best, after), "iov {iov}: {best} vs {after}");
+    }
+}
+
+/// #3588: the mirror of the test above. A cold solve that scores a subject *better* only through
+/// the FOCE linearisation, at the held EBE itself (its `H` ×0.25), gives the held triple back
+/// too, and the population objective rises by exactly that subject's gap: a lower term on the
+/// same mode is the other side of a kink, not a lower mode. The other subjects stay cold. Under
+/// `KinkSides::WorseOnly` (a baseline for later cold runs) the lower reading stays.
+///
+/// Mutations: the `Both` arm one-sided reddens it on `kept`; the `WorseOnly` arm two-sided
+/// reddens it on the negative.
+#[test]
+fn a_cold_solve_better_only_in_its_linearisation_gives_the_held_modes_back_too() {
+    for iov in [false, true] {
+        let (model, pop) = cancel_fixture(iov);
+        let params = &model.default_params;
+        let options = FitOptions::default();
+        let mu_k = compute_mu_k(&model, &params.theta, true);
+        let held = final_inner_solve(&model, &pop, params, &mu_k, None, &options);
+        let score = |s: &FinalInnerSolve| {
+            2.0 * pop_nll_opts(&model, &pop, params, &s.etas, &s.h_mats, &s.kappas, &options)
+        };
+        let mut cold = held.clone();
+        cold.h_mats[0] *= 0.25;
+        let before = score(&cold);
+        assert!(score(&held) - before > 1.0, "iov {iov} premise: the cold solve scores lower");
+        let (kept, delta) = keep_held_modes_cold_found(
+            &model,
+            &pop,
+            params,
+            (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
+            (&held.etas, &held.h_mats, &held.kappas),
+            KinkSides::Both,
+            &options,
+        );
+        assert_eq!(kept, [0], "iov {iov}");
+        // A baseline for later cold runs keeps the lower reading (review r2 of #3590).
+        let mut baseline = held.clone();
+        baseline.h_mats[0] *= 0.25;
+        let (none, zero) = keep_held_modes_cold_found(
+            &model,
+            &pop,
+            params,
+            (&mut baseline.etas, &mut baseline.h_mats, &mut baseline.kappas),
+            (&held.etas, &held.h_mats, &held.kappas),
+            KinkSides::WorseOnly,
+            &options,
+        );
+        assert_eq!((none.len(), zero), (0, 0.0), "iov {iov}: worse side only");
+        let realised = score(&cold) - before;
+        assert!(delta > 0.0 && (delta - realised).abs() < 1e-9, "{delta} vs {realised}");
+        assert_eq!(cold.h_mats[0], held.h_mats[0], "iov {iov}");
+        assert_eq!(score(&cold), score(&held), "iov {iov}: the held objective, exactly");
+    }
+}
+
+/// #3578 review r1 (finding 5): a cold EBE that is a *second* mode stays cold, however its term
+/// compares. `CL = TVCL·exp(ETA_CL²)` is even in `ETA_CL`, and with `TVCL` at half the data's
+/// clearance the individual objective has two modes, ±a, with a barrier at 0. The held EBE is
+/// +a, the cold one its mirror −a: the same individual objective at both ends, so only the
+/// barrier tells them apart. The cold `H` ×4 makes the cold term lose, as in the test above, and
+/// ×0.25 makes it win (#3588): either way it stays cold.
+#[test]
+fn a_cold_solve_on_a_second_mode_stays_cold() {
+    let model = parse_model_string(
+        "[parameters]\n theta TVCL(2.5, 0.1, 50)\n theta TVV(50, 5, 500)\n omega ETA_CL ~ 1\n sigma PROP ~ 0.01\n[individual_parameters]\n CL = TVCL * exp(ETA_CL * ETA_CL)\n V = TVV\n F = 0.7\n ALAG = 0.3\n[structural_model]\n pk one_cpt_iv(cl=CL, v=V, f=F, lagtime=ALAG)\n[error_model]\n DV ~ proportional(PROP)",
+    )
+    .unwrap();
+    let (_, pop) = fixture(false, false);
+    let params = &model.default_params;
+    let options = FitOptions::default();
+    let mu_k = compute_mu_k(&model, &params.theta, true);
+    let seed: Vec<DVector<f64>> =
+        pop.subjects.iter().map(|_| DVector::from_element(1, 0.5)).collect();
+    let held = final_inner_solve(&model, &pop, params, &mu_k, Some(&seed), &options);
+    let subject = &pop.subjects[0];
+    let obj = |e: f64| {
+        2.0 * individual_objective(&model, subject, params, &DVector::from_element(1, e), &[])
+    };
+    let a = held.etas[0][0];
+    // Premise: an interior mode, its mirror equal, and the barrier at 0 well above the threshold.
+    assert!(a > 0.3, "the seeded mode: {a}");
+    assert!((obj(a) - obj(-a)).abs() < 1e-9, "{} vs {}", obj(a), obj(-a));
+    let barrier = obj(0.0) - obj(a);
+    assert!(barrier > 100.0 * PLATEAU_OFV_THRESHOLD, "barrier {barrier}");
+
+    for scale in [4.0, 0.25] {
+        let mut cold = held.clone();
+        cold.etas[0][0] = -a;
+        cold.h_mats[0] *= scale;
+        let (kept, delta) = keep_held_modes_cold_found(
+            &model,
+            &pop,
+            params,
+            (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
+            (&held.etas, &held.h_mats, &held.kappas),
+            KinkSides::Both,
+            &options,
+        );
+        assert_eq!((kept.len(), delta), (0, 0.0), "H x{scale}");
+        assert_eq!(cold.etas[0][0], -a, "H x{scale}: the second mode stays cold");
+    }
+}
+
+/// #3578 follow-up: the verified stop's gates and flags. Its cold solve gets the held modes back
+/// only when the warm legs certified the stop and the held modes were solved at the stop's own
+/// point; one negative per gate, each leaving the cold solve as it was. Where a subject is kept,
+/// its stall ID comes off it (and only it), its screen ID stays (#3588: the held EBE is at the
+/// screen's mode), its κ seed is the held modes' (`false` here, against the cold scan's `true`),
+/// and the solve counts it in `held_kept`.
+#[test]
+fn the_verified_stop_keeps_the_held_modes_only_where_certified_and_its_flags_follow() {
+    for iov in [false, true] {
+        let (model, pop) = cancel_fixture(iov);
+        let params = &model.default_params;
+        let options = FitOptions::default();
+        let mu_k = compute_mu_k(&model, &params.theta, true);
+        let held = final_inner_solve(&model, &pop, params, &mu_k, None, &options);
+        let n = pop.subjects.len();
+        let ids: Vec<String> = pop.subjects.iter().map(|s| s.id.clone()).collect();
+        let x = vec![0.1, 0.2];
+        let inc = IncumbentSolve {
+            xs: x.clone(),
+            etas: held.etas.clone(),
+            h_mats: held.h_mats.clone(),
+            kappas: held.kappas.clone(),
+            class_etas: Vec::new(),
+            scores: None,
+            kappa_seeded: vec![false; n],
+        };
+        let cold = || {
+            let mut c = held.clone();
+            c.h_mats[0] *= 4.0;
+            c.screen_moved_ids = ids.clone();
+            c.kink_stall_ids = ids.clone();
+            c.iov_scan_moved = vec![true; n];
+            c
+        };
+        let ftol: NloptReturn = Ok((nlopt::SuccessState::FtolReached, 1.0));
+        let budget: NloptReturn = Ok((nlopt::SuccessState::MaxEvalReached, 1.0));
+        let run = |held: Option<&IncumbentSolve>, best_x: &[f64], leg: NloptReturn| {
+            let mut c = cold();
+            let kept = keep_held_at_verified_stop(
+                &model, &pop, params, &mut c, held, best_x, &leg, &options,
+            );
+            (kept, c)
+        };
+        for (case, (kept, c)) in [
+            ("a leg stopped by its budget", run(Some(&inc), &x, budget)),
+            ("held modes at another point", run(Some(&inc), &[0.1, 0.3], ftol)),
+            ("no held modes", run(None, &x, ftol)),
+        ] {
+            assert_eq!(kept, 0, "iov {iov}: {case}");
+            assert_eq!(c.h_mats[0], &held.h_mats[0] * 4.0, "iov {iov}: {case}");
+            let flags = (c.screen_moved_ids, c.kink_stall_ids);
+            assert_eq!(flags, (ids.clone(), ids.clone()), "iov {iov}: {case}");
+            assert_eq!(c.iov_scan_moved, vec![true; n], "iov {iov}: {case}");
+            assert_eq!(c.held_kept, 0, "iov {iov}: {case}");
+        }
+        let (kept, c) = run(Some(&inc), &x, ftol);
+        assert_eq!(kept, 1, "iov {iov}");
+        assert_eq!(c.h_mats[0], held.h_mats[0], "iov {iov}");
+        assert_eq!(c.screen_moved_ids, ids, "iov {iov}: the screen ID stays");
+        assert_eq!(c.kink_stall_ids, ids[1..], "iov {iov}");
+        assert_eq!(c.held_kept, 1, "iov {iov}");
+        let mut seeds = vec![true; n];
+        seeds[0] = false;
+        assert_eq!(c.iov_scan_moved, seeds, "iov {iov}");
+    }
+}
+
+/// #3578 follow-up: a warm leg certifies its stop only by NLopt's tolerance tests. A budget or a
+/// stop value is an NLopt success too, but no test of the stop, and a failure is none.
+#[test]
+fn a_leg_certifies_its_stop_only_by_a_tolerance_test() {
+    use nlopt::{FailState as F, SuccessState as S};
+    for s in [S::Success, S::FtolReached, S::XtolReached] {
+        assert!(leg_certifies_a_stop(&Ok((s, 1.0))), "{s:?}");
+    }
+    for s in [S::MaxEvalReached, S::MaxTimeReached, S::StopValReached] {
+        assert!(!leg_certifies_a_stop(&Ok((s, 1.0))), "{s:?}");
+    }
+    assert!(!leg_certifies_a_stop(&Err((F::Failure, 1.0))));
+}
+
+/// #3578 review r1 (finding 6): the configurations whose per-subject term or individual
+/// objective is not the rule's decline it, keeping the cold solve: AGQ (its term is not
+/// `subject_nll`'s), non-interaction FOCE with a prediction-dependent error model (its search
+/// holds `V` at `R⁰`), and live `block_sigma` correlations off the declared ones. The control is
+/// the first test's case: the default options keep the subject.
+#[test]
+fn the_rule_declines_where_its_objectives_are_not_the_fits() {
+    let (model, pop) = cancel_fixture(false);
+    let params = &model.default_params;
+    let mu_k = compute_mu_k(&model, &params.theta, true);
+    let held = final_inner_solve(&model, &pop, params, &mu_k, None, &FitOptions::default());
+    let kept = |p: &ModelParameters, options: &FitOptions| {
+        let mut cold = held.clone();
+        cold.h_mats[0] *= 4.0;
+        keep_held_modes_cold_found(
+            &model,
+            &pop,
+            p,
+            (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
+            (&held.etas, &held.h_mats, &held.kappas),
+            KinkSides::Both,
+            options,
+        )
+        .0
+        .len()
+    };
+    assert_eq!(kept(params, &FitOptions::default()), 1, "control");
+    let agq = FitOptions { method: EstimationMethod::Laplace, n_agq: 3, ..FitOptions::default() };
+    assert!(agq.agq_nodes().is_some(), "premise");
+    assert_eq!(kept(params, &agq), 0, "Laplace / AGQ");
+    // The fixture's proportional error is prediction-dependent.
+    let foce =
+        FitOptions { method: EstimationMethod::Foce, interaction: false, ..FitOptions::default() };
+    assert_eq!(
+        crate::estimation::inner_optimizer::EbeVariance::for_options(&foce, &model),
+        crate::estimation::inner_optimizer::EbeVariance::Population,
+        "premise"
+    );
+    assert_eq!(kept(params, &foce), 0, "frozen-variance FOCE");
+    let mut rho = params.clone();
+    rho.residual_correlations =
+        vec![crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 0, rho: 0.1 }];
+    assert_ne!(rho.residual_correlations, model.residual_correlations, "premise");
+    assert_eq!(kept(&rho, &FitOptions::default()), 0, "live ρ off the declared ρ");
+}
+
+/// The collapse and rail probes' re-score of a stop (#3578): a subject the re-score found on
+/// the stop's mode, scored worse only through its `H`, gets the stop's EBE back and the
+/// re-score's objective drops by exactly that subject's term, back to the stop's; one scored
+/// *lower* that way keeps its reading (review r2 of #3590). A re-score
+/// at other θ is not the stop's, and a mixture's term is not `subject_nll`'s: both are
+/// returned untouched.
+#[test]
+fn a_rescore_of_the_stop_is_settled_onto_its_modes() {
+    for iov in [false, true] {
+        let (model, pop) = cancel_fixture(iov);
+        let options = FitOptions::default();
+        let at = || evaluate_at_initial_params(&model, &pop, &model.default_params, &options);
+        let stop = at();
+        assert_eq!(stop.eta_hats.len(), pop.subjects.len(), "premise");
+        // The stop re-scored cold on the high side: subject 0's `H` ×4, its term with it.
+        let cold = || {
+            let mut c = at();
+            c.h_matrices[0] *= 4.0;
+            let p = &c.params;
+            c.ofv = 2.0
+                * pop_nll_opts(&model, &pop, p, &c.eta_hats, &c.h_matrices, &c.kappas, &options);
+            c
+        };
+        let gap = cold().ofv - stop.ofv;
+        assert!(gap > 1.0, "iov {iov} premise: {gap}");
+
+        let settled = settled_stop_rescore(&model, &pop, &options, &stop, cold());
+        assert!(
+            (settled.ofv - stop.ofv).abs() < 1e-9,
+            "iov {iov}: {} vs {}",
+            settled.ofv,
+            stop.ofv
+        );
+        assert_eq!(settled.h_matrices[0], stop.h_matrices[0]);
+
+        // Review r2 of #3590: a re-score on the stop's mode that reads *lower* only through its
+        // `H` keeps that reading. The probes compared against it are cold too, and one landing
+        // on a kink's lower side must not read as downhill of a re-score lifted to the stop's.
+        let mut low = at();
+        low.h_matrices[0] *= 0.25;
+        let p = &low.params;
+        low.ofv = 2.0
+            * pop_nll_opts(&model, &pop, p, &low.eta_hats, &low.h_matrices, &low.kappas, &options);
+        assert!(stop.ofv - low.ofv > 1.0, "iov {iov} premise: {} vs {}", low.ofv, stop.ofv);
+        let (ofv, h) = (low.ofv, low.h_matrices[0].clone());
+        let kept_low = settled_stop_rescore(&model, &pop, &options, &stop, low);
+        assert_eq!(kept_low.ofv.to_bits(), ofv.to_bits(), "iov {iov}: the lower reading stays");
+        assert_eq!(kept_low.h_matrices[0], h, "iov {iov}");
+
+        // A mixture's re-score is returned as it is: its term is not `subject_nll`'s.
+        let mut mixed = cold();
+        let (om, sg) = (mixed.params.omega.clone(), mixed.params.sigma.clone());
+        mixed.params.mixture = Some(crate::types::MixtureParams {
+            omega: vec![om.clone(), om],
+            sigma: vec![sg.clone(), sg],
+            omega_override_addr: Vec::new(),
+            omega_override_fixed: Vec::new(),
+            sigma_override_addr: Vec::new(),
+            sigma_override_fixed: Vec::new(),
+        });
+        let ofv = mixed.ofv;
+        let untouched = settled_stop_rescore(&model, &pop, &options, &stop, mixed);
+        assert_eq!(untouched.ofv.to_bits(), ofv.to_bits(), "iov {iov}: mixture");
+
+        let mut moved = cold();
+        moved.params.theta[0] *= 1.01;
+        let (ofv, h) = (moved.ofv, moved.h_matrices[0].clone());
+        let untouched = settled_stop_rescore(&model, &pop, &options, &stop, moved);
+        assert_eq!(untouched.ofv.to_bits(), ofv.to_bits(), "iov {iov}");
+        assert_eq!(untouched.h_matrices[0], h);
+    }
 }
 
 /// A cancel flipped by the first subject's finish skips every later subject: their solve
@@ -531,9 +866,8 @@ fn a_cancel_during_the_inner_pass_skips_every_subject_not_yet_started() {
         let n = pop.subjects.len();
         let params = &model.default_params;
         // A non-zero warm start, so the placeholder's η is distinguishable from zeros.
-        let warm: Vec<DVector<f64>> = (0..n)
-            .map(|i| DVector::from_element(model.n_eta, 0.01 * (i + 1) as f64))
-            .collect();
+        let warm: Vec<DVector<f64>> =
+            (0..n).map(|i| DVector::from_element(model.n_eta, 0.01 * (i + 1) as f64)).collect();
         let run = |flip: bool| {
             let flag = crate::cancel::CancelFlag::new();
             solves_during(&pool, || {
@@ -560,27 +894,15 @@ fn a_cancel_during_the_inner_pass_skips_every_subject_not_yet_started() {
         };
 
         let (control, control_solves) = run(false);
-        assert_eq!(
-            control_solves, n,
-            "iov={iov}: control must solve every subject"
-        );
-        assert_eq!(
-            control.2.n_start_rejected, 0,
-            "iov={iov}: control rejected a subject"
-        );
+        assert_eq!(control_solves, n, "iov={iov}: control must solve every subject");
+        assert_eq!(control.2.n_start_rejected, 0, "iov={iov}: control rejected a subject");
         assert!(control.4.iter().all(|v| v.is_finite()), "iov={iov}");
         if iov {
-            assert!(
-                !control.3[1].is_empty(),
-                "fixture: IOV subjects must carry κ"
-            );
+            assert!(!control.3[1].is_empty(), "fixture: IOV subjects must carry κ");
         }
 
         let (cancelled, cancelled_solves) = run(true);
-        assert_eq!(
-            cancelled_solves, 1,
-            "iov={iov}: subjects after the cancel must not be solved"
-        );
+        assert_eq!(cancelled_solves, 1, "iov={iov}: subjects after the cancel must not be solved");
         assert_eq!(
             cancelled.2.n_start_rejected,
             n - 1,
@@ -588,39 +910,17 @@ fn a_cancel_during_the_inner_pass_skips_every_subject_not_yet_started() {
         );
         // The solved subject is untouched; the skipped ones are placeholders with the
         // shapes of a real result, so nothing downstream indexes out of bounds.
-        assert_eq!(
-            cancelled.0[0].as_slice(),
-            control.0[0].as_slice(),
-            "iov={iov}"
-        );
+        assert_eq!(cancelled.0[0].as_slice(), control.0[0].as_slice(), "iov={iov}");
         for i in 1..n {
-            assert_eq!(
-                cancelled.0[i].as_slice(),
-                warm[i].as_slice(),
-                "iov={iov} subj {i}"
-            );
-            assert_eq!(
-                cancelled.1[i].shape(),
-                control.1[i].shape(),
-                "iov={iov} subj {i}"
-            );
-            assert!(
-                cancelled.1[i].iter().all(|&v| v == 0.0),
-                "iov={iov} subj {i}"
-            );
-            assert_eq!(
-                cancelled.3[i].len(),
-                control.3[i].len(),
-                "iov={iov} subj {i}"
-            );
+            assert_eq!(cancelled.0[i].as_slice(), warm[i].as_slice(), "iov={iov} subj {i}");
+            assert_eq!(cancelled.1[i].shape(), control.1[i].shape(), "iov={iov} subj {i}");
+            assert!(cancelled.1[i].iter().all(|&v| v == 0.0), "iov={iov} subj {i}");
+            assert_eq!(cancelled.3[i].len(), control.3[i].len(), "iov={iov} subj {i}");
             for (k, (got, want)) in cancelled.3[i].iter().zip(&control.3[i]).enumerate() {
                 assert_eq!(got.len(), want.len(), "iov={iov} subj {i} κ {k}: width");
                 assert!(got.iter().all(|&v| v == 0.0), "iov={iov} subj {i} κ {k}");
             }
-            assert_eq!(
-                cancelled.4[i], 0.0,
-                "iov={iov}: skipped subject ran its finish"
-            );
+            assert_eq!(cancelled.4[i], 0.0, "iov={iov}: skipped subject ran its finish");
         }
     }
 }
@@ -635,11 +935,7 @@ fn the_stage_seeded_inner_pass_ignores_a_cancel() {
     let params = &model.default_params;
     let flag = crate::cancel::CancelFlag::new();
     flag.cancel();
-    let stage = FitOptions {
-        inner_maxiter: 20,
-        cancel: Some(flag),
-        ..Default::default()
-    };
+    let stage = FitOptions { inner_maxiter: 20, cancel: Some(flag), ..Default::default() };
     let (stats, solves) = solves_during(&pool, || {
         run_inner_loop_warm_seeded(
             &model,
@@ -684,11 +980,7 @@ fn a_cancelled_inner_pass_scores_no_objective() {
             cancel: Some(flag.clone()),
             ..Default::default()
         };
-        assert_eq!(
-            opts.agq_nodes().is_some(),
-            agq,
-            "fixture: one arm per branch"
-        );
+        assert_eq!(opts.agq_nodes().is_some(), agq, "fixture: one arm per branch");
         let gradient_inputs = agq.then_some((params, x.as_slice(), &bounds, false, None));
         let run = |cancel| {
             run_inner_loop_and_nll_prepared(
@@ -708,25 +1000,15 @@ fn a_cancelled_inner_pass_scores_no_objective() {
         };
 
         let (_, _, stats, _, nll, evaluation, _) = run(None);
-        assert!(
-            nll.is_finite(),
-            "{method:?}: an uncancellable pass must score"
-        );
+        assert!(nll.is_finite(), "{method:?}: an uncancellable pass must score");
         assert_eq!(stats.n_start_rejected, 0, "{method:?}");
         assert_eq!(evaluation.is_some(), agq, "{method:?}: control evaluation");
 
         let (etas, _, stats, _, nll, evaluation, _) = run(Some(&flag));
-        assert_eq!(
-            nll,
-            f64::INFINITY,
-            "{method:?}: a cancelled pass scored {nll}"
-        );
+        assert_eq!(nll, f64::INFINITY, "{method:?}: a cancelled pass scored {nll}");
         assert_eq!(stats.n_start_rejected, pop.subjects.len(), "{method:?}");
         assert_eq!(etas.len(), pop.subjects.len(), "{method:?}");
-        assert!(
-            evaluation.is_none(),
-            "{method:?}: quadrature ran on placeholders"
-        );
+        assert!(evaluation.is_none(), "{method:?}: quadrature ran on placeholders");
     }
 }
 
@@ -751,9 +1033,7 @@ fn a_cancel_inside_the_first_nlopt_evaluation_solves_nothing_more() {
                 cancel: Some(flag),
                 ..Default::default()
             };
-            solves_during(&pool, || {
-                optimize_population(&model, &pop, &model.default_params, &opts)
-            })
+            solves_during(&pool, || optimize_population(&model, &pop, &model.default_params, &opts))
         };
         let (_, pre_cancelled) = run(crate::cancel::CancelFlag::trip_after(0));
         let (mid_result, mid_eval) = run(crate::cancel::CancelFlag::trip_after(1));
@@ -802,17 +1082,11 @@ fn a_cancel_inside_the_global_pre_search_solves_nothing_more() {
             cancel: Some(flag),
             ..Default::default()
         };
-        solves_during(&pool, || {
-            optimize_population(&model, &pop, &model.default_params, &opts)
-        })
-        .1
+        solves_during(&pool, || optimize_population(&model, &pop, &model.default_params, &opts)).1
     };
     let baseline = run(false, crate::cancel::CancelFlag::trip_after(0));
     let control = run(true, crate::cancel::CancelFlag::new());
-    assert!(
-        control > baseline + 2 * n,
-        "fixture: the pre-search must run ({control})"
-    );
+    assert!(control > baseline + 2 * n, "fixture: the pre-search must run ({control})");
     assert_eq!(
         run(true, crate::cancel::CancelFlag::trip_after(0)),
         baseline,
@@ -893,17 +1167,10 @@ fn iov_salvage_probes_start_at_the_subject_mode() {
         })
         .1
     });
-    assert_eq!(
-        declines.declined_indices(),
-        vec![0],
-        "fixture: subject 0 is salvaged"
-    );
+    assert_eq!(declines.declined_indices(), vec![0], "fixture: subject 0 is salvaged");
     // #2713: the IOV assembly records the cause too: a recorder decline.
     assert_eq!(
-        (
-            declines.n_cause(DeclineCause::ModeSystem),
-            declines.n_cause(DeclineCause::Recording)
-        ),
+        (declines.n_cause(DeclineCause::ModeSystem), declines.n_cause(DeclineCause::Recording)),
         (0, 1),
         "the IOV route must record why subject 0 declined"
     );
@@ -918,10 +1185,7 @@ fn iov_salvage_probes_start_at_the_subject_mode() {
         rec.starts.iter().all(|s| s.subject == pop.subjects[0].id),
         "only the declined subject is re-solved"
     );
-    assert!(
-        n >= 2,
-        "a central difference has two probes per free coordinate, got {n}"
-    );
+    assert!(n >= 2, "a central difference has two probes per free coordinate, got {n}");
 }
 
 /// #2261: the covariance step's per-subject salvage (#1514) reconverges the subject the
@@ -936,10 +1200,7 @@ fn covariance_salvage_points_start_at_the_subject_mode() {
     let params = &model.default_params;
     let x = pack_params(params);
     let opts = FitOptions::default();
-    assert!(
-        opts.analytic_cov_hessian,
-        "the exact R-matrix routes the salvage"
-    );
+    assert!(opts.analytic_cov_hessian, "the exact R-matrix routes the salvage");
     let (etas, hms, _, kappas) =
         run_inner_loop_warm(&model, &pop, params, 200, 1e-8, None, None, 0, 0);
     let rec = on_one_thread(|| {
@@ -952,17 +1213,9 @@ fn covariance_salvage_points_start_at_the_subject_mode() {
     });
     let starts_of = |id: &str| rec.starts.iter().filter(|s| s.subject == id).count();
     for s in &pop.subjects[1..] {
-        assert_eq!(
-            starts_of(&s.id),
-            1,
-            "exact subject {} solves at the base only",
-            s.id
-        );
+        assert_eq!(starts_of(&s.id), 1, "exact subject {} solves at the base only", s.id);
     }
-    assert!(
-        starts_of(&pop.subjects[0].id) > 1,
-        "fixture: subject 0 must take the subset stencil"
-    );
+    assert!(starts_of(&pop.subjects[0].id) > 1, "fixture: subject 0 must take the subset stencil");
     assert_starts_at_modes("covariance salvage", &rec, |_| true, &pop, &etas, &kappas);
 }
 
@@ -1002,10 +1255,6 @@ fn non_iov_salvage_probes_resolve_at_the_stencil_tol() {
         })
         .1
     });
-    assert_eq!(
-        declines.declined_indices(),
-        vec![0],
-        "fixture: subject 0 is salvaged"
-    );
+    assert_eq!(declines.declined_indices(), vec![0], "fixture: subject 0 is salvaged");
     assert_solves_at_stencil_tol("non-IOV salvage", &rec, |_| true, opts.inner_tol);
 }

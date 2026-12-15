@@ -146,13 +146,13 @@ fn ferx_ofv(data: &str) -> f64 {
 /// platform drift while still catching the 14.89-unit class of defect #1060 was.
 const TOL: f64 = 0.5;
 
-/// `nonmem_anchor/results/tvcov_lag_saltation.lst`.
+/// `nonmem_anchor/results/tvcov_lag_saltation.nm.json`.
 const NM_OBJV_SINGLE: f64 = -302.914_708_127_690_74;
 
-/// `nonmem_anchor/results/tvcov_lag_saltation_md_control.lst`.
+/// `nonmem_anchor/results/tvcov_lag_saltation_md_control.nm.json`.
 const NM_OBJV_CONTROL: f64 = -415.644_109_023_425_07;
 
-/// `nonmem_anchor/results/tvcov_lag_saltation_multidose.lst`.
+/// `nonmem_anchor/results/tvcov_lag_saltation_multidose.nm.json`.
 const NM_OBJV_MULTIDOSE: f64 = -459.772_591_872_574_08;
 
 #[test]
@@ -248,8 +248,5 @@ fn a_record_inside_the_dose_to_arrival_window_does_not_move_the_prediction() {
     );
     // Non-degeneracy: two wrong-but-equal numbers would satisfy the invariance, so
     // pin the shared value to NONMEM's as well.
-    assert!(
-        (b - 0.846_890).abs() < 1e-4,
-        "B and C agree at {b:.6}, but NONMEM gives 0.846890"
-    );
+    assert!((b - 0.846_890).abs() < 1e-4, "B and C agree at {b:.6}, but NONMEM gives 0.846890");
 }

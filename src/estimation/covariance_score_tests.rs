@@ -37,18 +37,10 @@ fn modes(model: &CompiledModel, pop: &Population, opts: &FitOptions, tol: f64) -
 /// is about 10× the measured total-score error and at least 4× below the fixed-mode miss.
 /// Returns `(worst total, worst fixed-mode)`.
 fn score_vs_oracle(
-    model: &CompiledModel,
-    pop: &Population,
-    opts: &FitOptions,
-    label: &str,
+    model: &CompiledModel, pop: &Population, opts: &FitOptions, label: &str,
 ) -> (f64, f64) {
     let template = &model.default_params;
-    let PackedStart {
-        packed: x,
-        bounds,
-        fixed,
-        ..
-    } = pack_with_bounds(template);
+    let PackedStart { packed: x, bounds, fixed, .. } = pack_with_bounds(template);
     let (etas, hs, kappas) = modes(model, pop, opts, 1e-12);
     let pt = PackedPoint::new(template, &x);
     let (mut worst, mut worst_held) = (0.0f64, 0.0f64);
@@ -126,10 +118,7 @@ fn focei_score_is_the_reconverged_total_derivative() {
     let (model, pop, opts) = warfarin(4, true);
     let (total, held) = score_vs_oracle(&model, &pop, &opts, "warfarin FOCEI");
     assert!(total < 1e-6, "FOCEI total score vs oracle: {total:.3e}");
-    assert!(
-        held > 1e-2,
-        "straddle: the fixed-mode score must miss the oracle: {held:.3e}"
-    );
+    assert!(held > 1e-2, "straddle: the fixed-mode score must miss the oracle: {held:.3e}");
 }
 
 // Measured (Linux x86_64; Windows printed the same): total score vs oracle 5.06e-7 (bound 5e-6,
@@ -139,10 +128,7 @@ fn foce_score_is_the_reconverged_total_derivative() {
     let (model, pop, opts) = warfarin(4, false);
     let (total, held) = score_vs_oracle(&model, &pop, &opts, "warfarin FOCE");
     assert!(total < 5e-6, "FOCE total score vs oracle: {total:.3e}");
-    assert!(
-        held > 1e-3,
-        "straddle: the fixed-mode score must miss the oracle: {held:.3e}"
-    );
+    assert!(held > 1e-3, "straddle: the fixed-mode score must miss the oracle: {held:.3e}");
 }
 
 // Measured (Linux x86_64; Windows printed the same): total score vs oracle 4.61e-7 (bound 5e-6,
@@ -151,16 +137,10 @@ fn foce_score_is_the_reconverged_total_derivative() {
 fn iov_score_is_the_reconverged_total_derivative() {
     let (model, pop, opts) =
         crate::estimation::inner_optimizer::test_helpers::warfarin_iov_fixture();
-    let opts = FitOptions {
-        inner_tol: 1e-10,
-        ..opts
-    };
+    let opts = FitOptions { inner_tol: 1e-10, ..opts };
     let (total, held) = score_vs_oracle(&model, &pop, &opts, "warfarin IOV");
     assert!(total < 5e-6, "IOV total score vs oracle: {total:.3e}");
-    assert!(
-        held > 1e-2,
-        "straddle: the fixed-mode score must miss the oracle: {held:.3e}"
-    );
+    assert!(held > 1e-2, "straddle: the fixed-mode score must miss the oracle: {held:.3e}");
 }
 
 #[cfg(feature = "survival")]
@@ -181,10 +161,7 @@ fn tte_score_is_the_reconverged_total_derivative() {
     };
     let (total, held) = score_vs_oracle(&model, &pop, &opts, "TTE exponential");
     assert!(total < 1e-6, "TTE total score vs oracle: {total:.3e}");
-    assert!(
-        held > 1e-3,
-        "straddle: the fixed-mode score must miss the oracle: {held:.3e}"
-    );
+    assert!(held > 1e-3, "straddle: the fixed-mode score must miss the oracle: {held:.3e}");
 }
 
 /// #2978 review, item 1: the reconverged fallback's probes of S's rows re-solve at the
@@ -203,23 +180,15 @@ fn the_fd_fallback_rows_of_s_use_the_covariance_inner_tolerance() {
         ..opts
     };
     let template = &model.default_params;
-    let PackedStart {
-        packed: x,
-        bounds,
-        fixed,
-        ..
-    } = pack_with_bounds(template);
+    let PackedStart { packed: x, bounds, fixed, .. } = pack_with_bounds(template);
     let (etas, _, kappas) = modes(&model, &pop, &opts, 1e-12);
     let free: Vec<usize> = (0..x.len()).filter(|&j| !fixed[j]).collect();
-    let s = assemble_score_cross_product(
-        &x, template, &model, &pop, &etas, &kappas, &bounds, &opts, &free,
+    let (s, _) = assemble_score_cross_product(
+        &x, template, &model, &pop, &etas, &kappas, &bounds, &opts, &free, None,
     )
     .expect("S assembles");
     let cross = |inner_tol: f64| {
-        let o = FitOptions {
-            inner_tol,
-            ..opts.clone()
-        };
+        let o = FitOptions { inner_tol, ..opts.clone() };
         let mut m = DMatrix::<f64>::zeros(free.len(), free.len());
         for i in 0..pop.subjects.len() {
             let g = subject_total_score(
@@ -232,16 +201,11 @@ fn the_fd_fallback_rows_of_s_use_the_covariance_inner_tolerance() {
     };
     let at_cov = cross(1e-12);
     let at_fit = cross(1e-5);
-    let gap = (&at_cov - &at_fit)
-        .iter()
-        .fold(0.0_f64, |m, v| m.max(v.abs())); // nan-ok: asserted finite next
+    let gap = (&at_cov - &at_fit).iter().fold(0.0_f64, |m, v| m.max(v.abs())); // nan-ok: asserted finite next
     assert!(at_cov.iter().chain(at_fit.iter()).all(|v| v.is_finite()));
     eprintln!("S at cov tolerance vs at the fit's: max abs gap {gap:.3e}");
     assert_eq!(s, at_cov, "S rows re-solve at cov_inner_tol");
-    assert_ne!(
-        at_cov, at_fit,
-        "straddle: the fit's tolerance gives different rows"
-    );
+    assert_ne!(at_cov, at_fit, "straddle: the fit's tolerance gives different rows");
 }
 
 /// #2978 review, item 2: a subject repelled at the point (some packed coordinate pushed to an
@@ -255,9 +219,7 @@ fn the_fd_fallback_rows_of_s_use_the_covariance_inner_tolerance() {
 fn a_repelled_subject_contributes_a_zero_row() {
     let (model, pop, opts) = warfarin(2, true);
     let template = &model.default_params;
-    let PackedStart {
-        packed: x, bounds, ..
-    } = pack_with_bounds(template);
+    let PackedStart { packed: x, bounds, .. } = pack_with_bounds(template);
     let (etas, _, kappas) = modes(&model, &pop, &opts, 1e-12);
     let probe = crate::estimation::outer_optimizer::subject_mode_probe(
         template,
@@ -299,11 +261,7 @@ fn a_repelled_subject_contributes_a_zero_row() {
         healthy.iter().any(|v| v.abs() > 1e-6),
         "control: the healthy row is live: {healthy:?}"
     );
-    assert_eq!(
-        row(&bad),
-        vec![0.0; x.len()],
-        "a repelled subject's row is zero"
-    );
+    assert_eq!(row(&bad), vec![0.0; x.len()], "a repelled subject's row is zero");
 }
 
 /// The κ wiring (#1817): an IOV subject's row is the adjoint's total derivative over the
@@ -316,20 +274,12 @@ fn iov_s_matrix_is_the_adjoint_rows_over_the_stacked_mode() {
     let (model, pop, opts) =
         crate::estimation::inner_optimizer::test_helpers::warfarin_iov_fixture();
     let template = &model.default_params;
-    let PackedStart {
-        packed: x,
-        bounds,
-        fixed,
-        ..
-    } = pack_with_bounds(template);
+    let PackedStart { packed: x, bounds, fixed, .. } = pack_with_bounds(template);
     let free: Vec<usize> = (0..x.len()).filter(|&j| !fixed[j]).collect();
     let (etas, _, kappas) = modes(&model, &pop, &opts, 1e-10);
-    assert!(
-        kappas.iter().any(|k| !k.is_empty()),
-        "fixture: some subject carries κ̂"
-    );
-    let s = assemble_score_cross_product(
-        &x, template, &model, &pop, &etas, &kappas, &bounds, &opts, &free,
+    assert!(kappas.iter().any(|k| !k.is_empty()), "fixture: some subject carries κ̂");
+    let (s, _) = assemble_score_cross_product(
+        &x, template, &model, &pop, &etas, &kappas, &bounds, &opts, &free, None,
     )
     .expect("S");
     let pt = PackedPoint::new(template, &x).expect("packed point");
@@ -349,4 +299,222 @@ fn iov_s_matrix_is_the_adjoint_rows_over_the_stacked_mode() {
         want.ger(1.0, &gf, &gf, 1.0);
     }
     assert_eq!(s, want, "S is the adjoint rows' cross-product");
+}
+
+// ── #1780: the reason `covariance_method = s` gives when `S` is singular ─────────────────
+
+/// `S = Σᵢ gᵢgᵢᵀ` from per-subject scores `g`.
+fn cross(g: &[[f64; 3]]) -> DMatrix<f64> {
+    g.iter().fold(DMatrix::zeros(3, 3), |s, r| {
+        let v = DVector::from_row_slice(r);
+        s + &v * v.transpose()
+    })
+}
+
+fn singular_msg(s: &DMatrix<f64>, n_subjects: usize) -> String {
+    use super::CoordUnits::{Dimensionless, IdentityTheta};
+    let names = ["TVKON".to_string(), "TVVB".into(), "TVV".into()];
+    super::s_singular_msg(s, &[Dimensionless, Dimensionless, IdentityTheta], &names, n_subjects)
+}
+
+/// A score that is zero in every subject names its parameters, for all of them and for some,
+/// and gives neither the design's rank nor the `r`/`rsr` advice, which cannot help there.
+#[test]
+fn a_zero_score_names_its_parameters() {
+    let all = singular_msg(&DMatrix::zeros(3, 3), 1);
+    assert!(all.starts_with(
+        "Covariance step failed: the score cross-product matrix S is singular \
+         (covariance_method = s). The per-subject score is zero for every free parameter, so \
+         no subject's likelihood depends on the estimated parameters as scored."
+    ));
+    assert!(all.ends_with(" SE estimates not available."), "{all}");
+    let one = singular_msg(&cross(&[[1.0, 0.0, 2.0], [3.0, 0.0, -1.0], [2.0, 0.0, 5.0]]), 3);
+    assert!(
+        one.contains(
+            "The score for TVVB is zero in every subject, so the data do not inform it; fix or \
+             remove it."
+        ),
+        "{one}"
+    );
+    let two = singular_msg(&cross(&[[1.0, 0.0, 0.0], [3.0, 0.0, 0.0]]), 3);
+    assert!(
+        two.contains(
+            "The score for TVVB, TVV is zero in every subject, so the data do not inform them; \
+             fix or remove them."
+        ),
+        "{two}"
+    );
+    // Between the zero floor (1e-20) and the eigen floor (1e-10): named alone, not collinear.
+    let near = singular_msg(&cross(&[[1.0, 1e-7, 2.0], [3.0, -2e-7, -1.0], [2.0, 1e-7, 5.0]]), 3);
+    assert!(
+        near.contains(
+            "(covariance_method = s). The score for TVVB is nearly zero in every subject \
+             relative to the others, so the data barely inform it; fix or remove it. SE"
+        ),
+        "{near}"
+    );
+    for m in [&all, &one, &two, &near] {
+        let other = ["rank at most", "rsr", "collinear"];
+        assert!(!other.iter().any(|o| m.contains(o)), "{m}");
+    }
+}
+
+/// Fewer subjects than free parameters states the rank and advises `r`/`rsr`; the same `S`
+/// with as many subjects as parameters is diagnosed by its scores instead.
+#[test]
+fn fewer_subjects_than_parameters_states_the_rank_only_below_the_count() {
+    let s = cross(&[[1.0, 2.0, 0.5], [-1.0, 0.5, 2.0]]);
+    let design = |n: usize, subjects: &str| {
+        format!(
+            "With {n} {subjects} and 3 free parameters S has rank at most {n}, so it is singular \
+             on this design at any estimate. Use covariance_method = r or rsr, which never \
+             invert S; both need R positive definite at the estimate, which after saem, imp, \
+             impmap or vi it may not be."
+        )
+    };
+    assert!(singular_msg(&s, 2).contains(&design(2, "subjects")));
+    assert!(singular_msg(&s, 1).contains(&design(1, "subject")));
+    let at_count = singular_msg(&s, 3);
+    assert!(!at_count.contains("rank at most") && !at_count.contains("rsr"), "{at_count}");
+    assert!(at_count.contains("are collinear"), "{at_count}");
+    // A zero score and the design are separate causes, and both are named; `r`/`rsr` is not
+    // advised, since `R` is singular along the zero score too.
+    let both = singular_msg(&cross(&[[1.0, 0.0, 2.0], [3.0, 0.0, -1.0]]), 2);
+    assert!(
+        both.contains(
+            "fix or remove it. With 2 subjects and 3 free parameters S has rank at most 2, so it \
+             is singular on this design at any estimate. SE"
+        ),
+        "{both}"
+    );
+    assert!(!both.contains("collinear") && !both.contains("rsr"), "{both}");
+}
+
+/// #3092: the design sentence counts the subjects that score, not the subjects listed. Ten
+/// subjects, two with a score on the three free coordinates, one scoring only on a fixed
+/// coordinate: `S` has rank at most 2, which is the cause to name. Counting the listed subjects
+/// (10 ≥ 3) reports collinearity among all three instead, which the straddle asserts.
+/// Mutations: count every row, or judge a row on its fixed coordinate too, and the count fails.
+#[test]
+fn zero_score_subjects_do_not_count_toward_the_design() {
+    let mut rows = vec![vec![0.0; 4]; 10];
+    rows[2] = vec![1.0, 2.0, 0.5, 0.0];
+    rows[6] = vec![-1.0, 0.5, 2.0, 0.0];
+    rows[8] = vec![0.0, 0.0, 0.0, 7.0]; // nonzero only on the fixed coordinate 3
+    let (s, n_scoring) = super::score_cross_product_of(&rows, &[0, 1, 2]);
+    assert_eq!(n_scoring, 2);
+    assert_eq!(s, cross(&[[1.0, 2.0, 0.5], [-1.0, 0.5, 2.0]]));
+    let m = singular_msg(&s, n_scoring);
+    assert!(m.contains("With 2 subjects and 3 free parameters S has rank at most 2"), "{m}");
+    assert!(!m.contains("collinear"), "{m}");
+    let listed = singular_msg(&s, rows.len());
+    assert!(listed.contains("are collinear") && !listed.contains("rank at most"), "{listed}");
+}
+
+/// #3092, through the assembly: a dose-only subject (no scored record) adds a zero row and is
+/// not counted; the scoring subjects are. Mutation: return `n_subj` and the count fails.
+#[test]
+fn the_score_assembly_counts_only_scoring_subjects() {
+    let (model, mut pop, opts) = warfarin(3, true);
+    let template = &model.default_params;
+    let PackedStart { packed: x, bounds, fixed, .. } = pack_with_bounds(template);
+    let (mut etas, _, mut kappas) = modes(&model, &pop, &opts, 1e-10);
+    let first = &pop.subjects[0];
+    pop.subjects.push(crate::types::Subject {
+        id: "dose-only".into(),
+        doses: first.doses.clone(),
+        covariates: first.covariates.clone(),
+        ..Default::default()
+    });
+    etas.push(DVector::zeros(etas[0].len()));
+    kappas.push(Vec::new());
+    let free: Vec<usize> = (0..x.len()).filter(|&j| !fixed[j]).collect();
+    let (_, n_scoring) = assemble_score_cross_product(
+        &x, template, &model, &pop, &etas, &kappas, &bounds, &opts, &free, None,
+    )
+    .expect("S");
+    assert_eq!(pop.subjects.len(), 4);
+    assert_eq!(n_scoring, 3);
+}
+
+/// Two parameters whose scores cancel in every subject (the likelihood reads only their ratio)
+/// are named, and the third is not; the same design with the pair informed separately inverts.
+#[test]
+fn collinear_scores_name_the_parameters_they_cancel_in() {
+    let bad = cross(&[[1.0, -1.0, 40.0], [2.0, -2.0, -30.0], [-0.5, 0.5, 70.0], [3.0, -3.0, 10.0]]);
+    let ok = cross(&[[1.0, -0.2, 40.0], [2.0, -2.0, -30.0], [-0.5, 0.9, 70.0], [3.0, -1.0, 10.0]]);
+    let units = [super::CoordUnits::Dimensionless; 3];
+    assert!(super::invert_cross_product(&bad, &units).is_none());
+    assert!(super::invert_cross_product(&ok, &units).is_some());
+    // A zero score does not hide a collinear pair among the others.
+    let with_zero =
+        singular_msg(&cross(&[[1.0, -1.0, 0.0], [2.0, -2.0, 0.0], [-0.5, 0.5, 0.0]]), 3);
+    assert!(
+        with_zero.contains("fix or remove it. The per-subject scores of TVKON, TVVB are collinear"),
+        "{with_zero}"
+    );
+    let m = singular_msg(&bad, 4);
+    assert!(
+        m.contains(
+            "(covariance_method = s). The per-subject scores of TVKON, TVVB are collinear, so \
+             the data inform only a combination of them; fix or remove one of them. SE"
+        ),
+        "{m}"
+    );
+    // Rank 1 over three: two clipped eigenvalues, both loading on every coordinate, so each
+    // name is listed once and two must go.
+    let rank1 = singular_msg(&cross(&[[1.0, 2.0, 3.0], [-2.0, -4.0, -6.0], [0.5, 1.0, 1.5]]), 3);
+    assert!(
+        rank1.contains(
+            "(covariance_method = s). The per-subject scores of TVKON, TVVB, TVV are collinear, \
+             so the data inform only a combination of them; fix or remove 2 of them. SE"
+        ),
+        "{rank1}"
+    );
+}
+
+/// #3093: the #1781 fallback (a non-positive-definite `R` falling back to `S`) and
+/// `covariance_method = s` name the same parameters for one singular `S` — a zero score and a
+/// collinear pair, with enough subjects and below the design's rank — and the fallback never
+/// carries the `s`-route's design sentence or its `r`/`rsr` advice, which `R` has just failed.
+#[test]
+fn the_r_fallback_names_the_parameters_covariance_method_s_names() {
+    use super::CoordUnits::{Dimensionless, IdentityTheta};
+    use crate::estimation::cov_diagnostics::{format_non_stationary_warning, NonStationaryFacts};
+    use crate::types::{CovarianceMethod, EstimationMethod};
+    let names = ["TVKON".to_string(), "TVVB".into(), "TVV".into()];
+    let units = [Dimensionless, Dimensionless, IdentityTheta];
+    let zero = cross(&[[1.0, 0.0, 2.0], [3.0, 0.0, -1.0], [2.0, 0.0, 5.0]]);
+    let collinear =
+        cross(&[[1.0, -1.0, 40.0], [2.0, -2.0, -30.0], [-0.5, 0.5, 70.0], [3.0, -3.0, 10.0]]);
+    let cases = [
+        (&zero, 3, "The score for TVVB is zero in every subject"),
+        (&zero, 2, "The score for TVVB is zero in every subject"),
+        (&collinear, 4, "The per-subject scores of TVKON, TVVB are collinear"),
+    ];
+    for (s, n_subjects, want) in cases {
+        let (causes, _) = super::s_parameter_causes(s, &units, &names, n_subjects);
+        assert_eq!(causes.len(), 1, "{causes:?}");
+        assert!(causes[0].starts_with(want), "{causes:?}");
+        let s_route = singular_msg(s, n_subjects);
+        let fallback = format_non_stationary_warning(&NonStationaryFacts {
+            method: EstimationMethod::Saem,
+            objective: EstimationMethod::FoceI,
+            requested: CovarianceMethod::Hessian,
+            min_eigenvalue: -0.1,
+            max_eigenvalue: 10.0,
+            s_unavailable: Some("S is singular"),
+            s_causes: &causes,
+            quadrature_nodes: None,
+            n_subjects,
+            n_free: 3,
+            sir_interaction: true,
+            sir_armed: false,
+        });
+        for m in [&s_route, &fallback] {
+            assert!(m.contains(&format!("{} ", causes[0])), "{m}");
+        }
+        assert!(!fallback.contains("covariance_method = r or rsr"), "{fallback}");
+        assert_eq!(fallback.matches("rank at most").count(), usize::from(n_subjects < 3));
+    }
 }

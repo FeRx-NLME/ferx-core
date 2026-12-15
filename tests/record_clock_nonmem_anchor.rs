@@ -11,7 +11,7 @@
 //!   file order.
 //!
 //! The control streams are the drafts NONMEM 7.6.0 ran (`nonmem:7.6.0-anchor`, `METHOD=0
-//! MAXEVAL=0`), identical to each `.lst`'s echo; @TeunP ran them on PR #1875 and posted the
+//! MAXEVAL=0`), identical to each run's echo (`control_stream_as_run`); @TeunP ran them on PR #1875 and posted the
 //! `results/` files and the `_fit.ferx` twins. The comparison is `PRED` (η = 0) against the
 //! `.tab`, printed to 11 significant figures, so the `$ESTIMATION` method does not enter.
 //! On the merge-base `9a12c915`, TeunP measured the worst `PRED` error as 3.90, 4.00 and 2.47,
@@ -29,7 +29,7 @@
 //!   an explicit dose governs, after the implied one (13) or tied with it (14). Each case
 //!   is multi-dose, so each implied dose lands on residual drug. The analytic and ODE twins
 //!   run against the same `.tab`. NONMEM 7.5.1, `METHOD=0 MAXEVAL=0`, `.tab` at 17
-//!   significant figures. The control stream equals the `.lst`'s echo up to layout. A
+//!   significant figures. The control stream equals the run's echo up to layout. A
 //!   closed form outside both engines, a sum of exponentials over the records,
 //!   reproduces the `.tab` to rounding under this rule. Under the parent-row rule it
 //!   reproduces ferx before the fix: a worst error of 2.34 (30 %, ID 9 at `TIME 30`).
@@ -51,39 +51,41 @@
 //!   takes `D1 = X` and `D1 = 0.5 + 0.1·TIME` from the governing record, where the
 //!   parent-row rule is 6.50 and 6.97 off. Its `RATE=-1` subjects are left out (see the
 //!   test).
+//! * `addl_endpoint` (#2368): an endpoint row, or a row skipped for its missing DV, is a
+//!   record of the PK model, so it governs an implied dose as `addl_tie`'s rows do. The
+//!   `addl_tie` model with a binary endpoint on CMT 3 (see the `.ctl` for the seven cases);
+//!   NONMEM reads those rows as `MDV=1` records. Both twins match the `.tab` exactly (macOS
+//!   arm64). With those rows not records, a closed form is up to 2.03 off. NONMEM 7.5.1,
+//!   `.tab` at 17 significant figures.
+//! * `addl_trough` (#2369, folded in from PR #3453): an observation listed before an explicit
+//!   dose at an `ADDL`-implied dose's time sees the implied dose and not the explicit one. The
+//!   `addl_tie` model, nine cases (see the `.ctl`): that layout, its mirror, observations on
+//!   both sides of the explicit dose, the layout in a period whose `TIME` restarts, X changing
+//!   at the tie, the layout at `II = 6` (a tie below `TIME 8`, where two events one ULP apart
+//!   merge in the `[odes]` walks), and an `EVID=2` row at the tie in three orders. On `main`
+//!   ferx gave the observation both doses: 10.0 off at `TIME 12`. NONMEM 7.6.0, `.tab` at 17
+//!   significant figures.
 //!
 //! Tier 2: one `predict()` per anchor.
 
-use ferx_core::{parse_model_file, predict, read_nonmem_csv};
+use ferx_core::api::read_population_for;
+use ferx_core::{parse_model_file, predict};
 use std::path::Path;
 
 /// `(ID, TIME, PRED)` of every scored observation in `nonmem_anchor/results/<name>.tab`.
 fn nonmem_preds(name: &str) -> Vec<(String, f64, f64)> {
     let path = format!("nonmem_anchor/results/{name}.tab");
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let mut lines = text
-        .lines()
-        .skip_while(|l| !l.trim_start().starts_with("ID"));
-    let header: Vec<&str> = lines
-        .next()
-        .expect(".tab header")
-        .split_whitespace()
-        .collect();
+    let mut lines = text.lines().skip_while(|l| !l.trim_start().starts_with("ID"));
+    let header: Vec<&str> = lines.next().expect(".tab header").split_whitespace().collect();
     let col = |name: &str| header.iter().position(|h| *h == name);
-    let (id, time, evid, pred) = (
-        col("ID").unwrap(),
-        col("TIME").unwrap(),
-        col("EVID").unwrap(),
-        col("PRED").unwrap(),
-    );
+    let (id, time, evid, pred) =
+        (col("ID").unwrap(), col("TIME").unwrap(), col("EVID").unwrap(), col("PRED").unwrap());
     let mdv = col("MDV");
     lines
         .map(|l| {
             l.split_whitespace()
-                .map(|v| {
-                    v.parse::<f64>()
-                        .unwrap_or_else(|e| panic!("{path}: {v}: {e}"))
-                })
+                .map(|v| v.parse::<f64>().unwrap_or_else(|e| panic!("{path}: {v}: {e}")))
                 .collect::<Vec<f64>>()
         })
         .filter(|r| r[evid] == 0.0 && mdv.is_none_or(|m| r[m] == 0.0))
@@ -102,17 +104,15 @@ fn worst_pred_error(anchor: &str, twin: &str, csv: &str, pk_only: &[(&str, &[f64
 
 /// [`worst_pred_error`] restricted to the subjects in `only` when it is `Some`.
 fn worst_pred_error_on(
-    anchor: &str,
-    twin: &str,
-    csv: &str,
-    pk_only: &[(&str, &[f64])],
-    only: Option<&[&str]>,
+    anchor: &str, twin: &str, csv: &str, pk_only: &[(&str, &[f64])], only: Option<&[&str]>,
 ) -> f64 {
     let keep = |id: &str| only.is_none_or(|ids| ids.contains(&id));
     let model_path = format!("nonmem_anchor/{twin}_fit.ferx");
     let model = parse_model_file(Path::new(&model_path)).unwrap_or_else(|e| panic!("{e}"));
     let csv = format!("nonmem_anchor/{csv}.csv");
-    let pop = read_nonmem_csv(Path::new(&csv), None, None).unwrap_or_else(|e| panic!("{e}"));
+    // Routed, so an endpoint's rows reach `obs_records` (#2368).
+    let (pop, _) = read_population_for(&model, &None, &csv, None, None, None, &[])
+        .unwrap_or_else(|e| panic!("{e}"));
     for &(id, want) in pk_only {
         let s = pop.subjects.iter().find(|s| s.id == id).expect("subject");
         let got = &s.pk_only_times;
@@ -137,11 +137,7 @@ fn worst_pred_error_on(
             r.time
         );
         // Finite first: `f64::max` would discard a NaN.
-        assert!(
-            r.pred.is_finite(),
-            "{anchor} ID {id} TIME {t}: PRED {}",
-            r.pred
-        );
+        assert!(r.pred.is_finite(), "{anchor} ID {id} TIME {t}: PRED {}", r.pred);
         let err = (r.pred - want).abs();
         assert!(
             err < tol,
@@ -150,10 +146,7 @@ fn worst_pred_error_on(
         );
         worst = worst.max(err);
     }
-    println!(
-        "{anchor}: worst |PRED − NONMEM| {worst:.3e} over {} observations",
-        nm.len()
-    );
+    println!("{anchor}: worst |PRED − NONMEM| {worst:.3e} over {} observations", nm.len());
     worst
 }
 
@@ -163,13 +156,7 @@ fn a_leading_evid2_or_mdv1_record_starts_the_clock_matches_nonmem() {
         "evid2_clock",
         "evid2_clock",
         "evid2_clock",
-        &[
-            ("1", &[0.0]),
-            ("2", &[0.0]),
-            ("3", &[0.0]),
-            ("4", &[0.0]),
-            ("5", &[0.0]),
-        ],
+        &[("1", &[0.0]), ("2", &[0.0]), ("3", &[0.0]), ("4", &[0.0]), ("5", &[0.0])],
     );
 }
 
@@ -188,12 +175,7 @@ fn co_timed_records_follow_file_order_matches_nonmem() {
         ("7", &[]),
     ];
     worst_pred_error("tied_evid2", "tied_evid2", "tied_evid2", pk_only);
-    worst_pred_error(
-        "tied_evid2_advan1",
-        "tied_evid2_advan1",
-        "tied_evid2",
-        pk_only,
-    );
+    worst_pred_error("tied_evid2_advan1", "tied_evid2_advan1", "tied_evid2", pk_only);
 }
 
 #[test]
@@ -218,6 +200,33 @@ fn an_addl_implied_dose_runs_under_the_record_that_ends_its_interval_matches_non
     ];
     worst_pred_error("addl_tie", "addl_tie", "addl_tie", pk_only);
     worst_pred_error("addl_tie", "addl_tie_ode", "addl_tie", pk_only);
+}
+
+#[test]
+fn an_implied_dose_at_a_trough_before_an_explicit_dose_matches_nonmem() {
+    // #2369: the observation listed before the explicit dose sees the implied dose only.
+    worst_pred_error("addl_trough", "addl_trough", "addl_trough", &[]);
+    worst_pred_error("addl_trough", "addl_trough_ode", "addl_trough", &[]);
+}
+
+#[cfg(feature = "survival")]
+#[test]
+fn an_endpoint_or_missing_dv_row_governs_an_addl_implied_dose_matches_nonmem() {
+    // ID 7's endpoint row at 0 leads every other record and is still one, as in NONMEM
+    // (#3095): the subject has other records. Listed before the co-timed dose, it sits one
+    // ULP below 0 (#1810).
+    let at15: &[f64] = &[15.0];
+    let pk_only: &[(&str, &[f64])] = &[
+        ("1", &[12.0]),
+        ("2", at15),
+        ("3", at15),
+        ("4", at15),
+        ("5", at15),
+        ("6", &[15.0, 24.0]),
+        ("7", &[0.0, 15.0]),
+    ];
+    worst_pred_error("addl_endpoint", "addl_endpoint", "addl_endpoint", pk_only);
+    worst_pred_error("addl_endpoint", "addl_endpoint_ode", "addl_endpoint", pk_only);
 }
 
 #[test]
@@ -248,13 +257,7 @@ fn an_addl_implied_infusion_takes_its_modelled_duration_from_the_governing_recor
     let d1: &[&str] = &["1", "2", "5"];
     for anchor in ["addl_dx", "addl_dt"] {
         worst_pred_error_on(anchor, anchor, "addl_inf", pk_only, Some(d1));
-        worst_pred_error_on(
-            anchor,
-            &format!("{anchor}_ode"),
-            "addl_inf",
-            pk_only,
-            Some(d1),
-        );
+        worst_pred_error_on(anchor, &format!("{anchor}_ode"), "addl_inf", pk_only, Some(d1));
     }
 }
 
@@ -282,6 +285,11 @@ const PRED_TOL_17: f64 = 1e-12;
 // moves a PRED by 1.67 (ID 1 at `TIME 14`), and no affected row by less than 8.9e-2.
 const PRED_TOL_ROUTE_FORCING: f64 = 1e-8;
 
+/// `addl_trough` (#2369): the reader moves the explicit dose listed after a trough up
+/// `RESET_TIE_GAP` (1e-10), so `PRED` after it is off by the decay over 1e-10. Measured worst
+/// 7.7e-11 on both twins (macOS arm64, 29 observations); bound 2e-10.
+const PRED_TOL_TIE_GAP: f64 = 2e-10;
+
 /// The bound for `twin` against `anchor`'s `.tab`. It is set by how many significant figures
 /// the `.tab` prints, except for a twin whose own integration error is larger than that.
 fn pred_tol(anchor: &str, twin: &str) -> f64 {
@@ -290,9 +298,9 @@ fn pred_tol(anchor: &str, twin: &str) -> f64 {
     }
     match anchor {
         "evid2_clock" | "tied_evid2" | "tied_evid2_advan1" => PRED_TOL,
-        "addl_tie" | "addl_f" | "addl_lag" | "addl_ftime" | "addl_lagt" | "addl_dx" | "addl_dt" => {
-            PRED_TOL_17
-        }
+        "addl_tie" | "addl_f" | "addl_lag" | "addl_ftime" | "addl_lagt" | "addl_dx" | "addl_dt"
+        | "addl_endpoint" => PRED_TOL_17,
+        "addl_trough" => PRED_TOL_TIE_GAP,
         other => panic!("{other}: no PRED bound; name its `.tab` precision in `pred_tol`"),
     }
 }

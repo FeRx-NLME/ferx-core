@@ -60,8 +60,12 @@
 //! platform its noise next lands wrong.
 //!
 //! The test asserts the straddle first — the same fit with the floor warning removed *passes*
-//! `Strictness::default()` outright — so the exclusion it then asserts can only come from the
-//! regularization check.
+//! every default gate but `max_rse_pct` — so the exclusion it then asserts can only come from
+//! the regularization check. `max_rse_pct` (#1557) is off in the straddle because the collapsed
+//! `Q` fails it too: TVQ RSE 310242 %, against a default of 1000 %. That RSE is the floored
+//! one, so the floor sets it (`100·√(2/floor)` = 310236 %) and not `Q`'s own curvature. The
+//! default gates are asserted last, where both failures must show, so a new default gate that
+//! this collapse fails reddens here and needs the same treatment.
 
 use ferx_core::parser::model_parser::parse_model_string;
 use ferx_core::{
@@ -139,22 +143,15 @@ fn floor_message(r: &FitResult) -> Option<&str> {
 
 /// `<key> = <number>` out of the floor message.
 fn field(msg: &str, key: &str) -> f64 {
-    let tail = &msg[msg
-        .find(key)
-        .unwrap_or_else(|| panic!("no `{key}` in {msg}"))
-        + key.len()..];
+    let tail = &msg[msg.find(key).unwrap_or_else(|| panic!("no `{key}` in {msg}")) + key.len()..];
     let end = tail.find([',', ';']).unwrap_or(tail.len());
-    tail[..end]
-        .trim()
-        .parse()
-        .unwrap_or_else(|e| panic!("`{key}` in {msg}: {e}"))
+    tail[..end].trim().parse().unwrap_or_else(|e| panic!("`{key}` in {msg}: {e}"))
 }
 
 /// `r` with the eigenvalue-floor warning removed: the fit as the numeric gates alone see it.
 fn without_floor_warning(r: &FitResult) -> FitResult {
     let mut bare = r.clone();
-    bare.warnings_structured
-        .retain(|w| w.category != WarningCode::CovarianceRegularized);
+    bare.warnings_structured.retain(|w| w.category != WarningCode::CovarianceRegularized);
     bare
 }
 
@@ -166,10 +163,7 @@ fn cites_regularization(r: &FitResult) -> bool {
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_collapsed_peripheral_fails_strictness_on_its_regularized_covariance() {
     let (_, _, r) = fit_under(CovarianceMethod::Hessian);
 
@@ -208,9 +202,10 @@ fn a_collapsed_peripheral_fails_strictness_on_its_regularized_covariance() {
     );
 
     // The straddle, both sides from the one fit. Without the floor warning — the matrix as the
-    // numeric gates see it — the fit passes `Strictness::default()` outright: every gate,
-    // not just the two thresholds, so nothing but the regularization check can fail it.
-    let s = Strictness::default();
+    // numeric gates see it — the fit passes every default gate but the RSE one (off here, see
+    // the module docs), not just the two thresholds, so nothing but the regularization check
+    // can fail it.
+    let s = Strictness { max_rse_pct: None, ..Strictness::default() };
     let cn = r.cov_condition_number.expect("condition number");
     let max_r = max_abs_correlation(&r).expect("correlation");
     eprintln!(
@@ -229,6 +224,15 @@ fn a_collapsed_peripheral_fails_strictness_on_its_regularized_covariance() {
     assert!(!v.passed, "a collapsed peripheral passed strictness: {v:?}");
     assert_eq!(v.failures.len(), 1, "{v:?}");
     assert!(v.failures[0].starts_with(REGULARIZED_FAILURE), "{v:?}");
+
+    // Under the defaults the RSE gate (#1557) fails the same collapse, naming TVQ first (it is
+    // the last free θ), and does not displace the regularization failure.
+    let d = check_strictness(&r, &Strictness::default());
+    eprintln!("default gates: {:?}", d.failures);
+    assert_eq!(d.failures.len(), 2, "{d:?}");
+    for want in ["relative standard error exceeds 1000.0%: TVQ (", REGULARIZED_FAILURE] {
+        assert!(d.failures.iter().any(|f| f.starts_with(want)), "no `{want}`: {d:?}");
+    }
 }
 
 /// The gate follows the covariance step that produced the fit's matrix.
@@ -238,31 +242,24 @@ fn a_collapsed_peripheral_fails_strictness_on_its_regularized_covariance() {
 /// The second leg is `run_covariance` re-running the `r` fit under `s`: the incoming fit
 /// carries the floor warning, and a re-run that kept it would have the gate exclude the fit
 /// over a step that no longer exists. On this fixture the `s` step itself *fails* ("the score
-/// cross-product matrix S is singular or rank-deficient", measured under FOCE and again under
-/// FOCEI), so the re-run stores no matrix. That is why there is no fresh-`s`-fit leg here: it
+/// cross-product matrix S is singular", measured under FOCE and again under FOCEI), so the
+/// re-run stores no matrix. That is why there is no fresh-`s`-fit leg here: it
 /// would pass by skipping (no matrix, nothing to read), whatever the estimator gating did —
 /// measured under FOCE, making the floor warning fire under `s` too left such a leg green.
 /// The re-run leg is live regardless, since the stale warning is carried in on `r`: dropping
 /// `CovarianceRegularized` from `run_covariance`'s superseded set reddens it (re-run under
 /// FOCEI).
 #[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: opt in with --features slow-tests"
-)]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_regularization_failure_follows_the_covariance_step() {
     let (model, pop, r) = fit_under(CovarianceMethod::Hessian);
     assert!(cites_regularization(&r), "r: {:?}", r.warnings);
     let (_, _, rsr) = fit_under(CovarianceMethod::Sandwich);
     assert!(cites_regularization(&rsr), "rsr: {:?}", rsr.warnings);
 
-    let rerun = run_covariance(
-        &r,
-        Some(&model),
-        Some(&pop),
-        &options(CovarianceMethod::CrossProduct),
-    )
-    .expect("s re-run");
+    let rerun =
+        run_covariance(&r, Some(&model), Some(&pop), &options(CovarianceMethod::CrossProduct))
+            .expect("s re-run");
     assert!(
         rerun.covariance_matrix.is_none(),
         "the premise changed: `s` now succeeds on this fixture, so add a fresh-`s`-fit leg \

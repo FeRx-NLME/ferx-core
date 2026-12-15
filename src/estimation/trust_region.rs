@@ -92,10 +92,7 @@ struct TrFeasibility {
 /// cover), the same rule runs on the finite-difference Hessian of the same objective and the
 /// #2974 rows' gradient (non-IOV models): one rule, two precisions.
 fn exact_trust_region(
-    problem: &FoceiProblem<'_>,
-    x0: &[f64],
-    bounds: &PackedBounds,
-    options: &FitOptions,
+    problem: &FoceiProblem<'_>, x0: &[f64], bounds: &PackedBounds, options: &FitOptions,
     budget_spent: &mut bool,
 ) -> (bool, Vec<f64>, usize, Option<Vec<f64>>, HeldEbes, f64, f64) {
     use crate::estimation::covariance::{
@@ -105,9 +102,7 @@ fn exact_trust_region(
     let n = x0.len();
     let model = problem.model;
     let population = problem.population;
-    let axes: Vec<usize> = (0..n)
-        .filter(|&k| bounds.lower[k] < bounds.upper[k])
-        .collect();
+    let axes: Vec<usize> = (0..n).filter(|&k| bounds.lower[k] < bounds.upper[k]).collect();
     let n_subj = population.subjects.len();
     // The inner solve at `x` from `warm` (η̂, then each κ̂ cell): the penalized objective and the
     // modes. `prev` says what `warm` is (#2076): the start's cache kind for the first
@@ -160,10 +155,8 @@ fn exact_trust_region(
     } else {
         vec![DVector::zeros(model.n_eta); n_subj]
     };
-    let start_kind = std::mem::replace(
-        &mut *problem.cached_etas_kind.lock().unwrap(),
-        PrevEtas::Solved,
-    );
+    let start_kind =
+        std::mem::replace(&mut *problem.cached_etas_kind.lock().unwrap(), PrevEtas::Solved);
     let (mut f, mut etas, mut hms, mut kappas, start_stats, start_raw) =
         eval(&x, &start_warm, start_kind);
     // #2682, on the NLopt leg's rule: a start the guard rejects on its *fraction* of
@@ -186,11 +179,7 @@ fn exact_trust_region(
         // The start is infeasible (#1617): there is no objective to model or to improve on,
         // and a step from it would rank a guard value against a guard value. Stop here, not
         // converged; the caller reports the start with the no-feasible-evaluation verdict.
-        let held = HeldEbes {
-            etas,
-            h_mats: hms,
-            kappas,
-        };
+        let held = HeldEbes { etas, h_mats: hms, kappas };
         return (false, x, 0, None, held, f, f);
     }
     let f_start = f;
@@ -268,14 +257,12 @@ fn exact_trust_region(
         // The exact Hessian re-solves the joint [η, κ] modes; the trial's inner solve starts
         // from the warm starts the NLopt objective uses (κ̂ restarted at 0 on ODE + IOV, #2508).
         let warm = joint_warm_starts(&etas, &kappas);
-        let trial_warm = outer_cache_warm_starts(model, &etas, &kappas);
+        let trial_warm = outer_cache_warm_starts(model, &etas, &kappas, None, None);
         let params = unpack_params(&x, problem.init_params);
         let mut pg = vec![0.0; n];
         let mut ph = DMatrix::<f64>::zeros(n, n);
         problem.nn_reg.add_packed_gradient(&params.theta, &mut pg);
-        problem
-            .nn_reg
-            .add_packed_hessian(&params.theta, &mut |i, j, v| ph[(i, j)] += v);
+        problem.nn_reg.add_packed_hessian(&params.theta, &mut |i, j, v| ph[(i, j)] += v);
         problem.priors.add_gradient(&x, &mut pg);
         problem.priors.add_hessian(&mut |i, j, v| ph[(i, j)] += v);
         // The secant model: the exact gradient at the iterate's own modes (no re-solve), and
@@ -405,11 +392,7 @@ fn exact_trust_region(
             exact_at = Some(x.clone());
         }
         let exact_here = exact_at.as_ref() == Some(&x);
-        model_b = Some(if used_quasi {
-            h_ax.clone()
-        } else {
-            saddle_free(&h_ax)
-        });
+        model_b = Some(if used_quasi { h_ax.clone() } else { saddle_free(&h_ax) });
         last = Some((x.clone(), g_ax.clone()));
         let g_full: Vec<f64> = (0..n)
             .map(|k| axes.iter().position(|&a| a == k).map_or(0.0, |i| g_ax[i]) + pg[k])
@@ -462,9 +445,8 @@ fn exact_trust_region(
             break;
         }
         let m = fr.len();
-        let h = DMatrix::from_fn(m, m, |i, j| {
-            h_ax[(fr[i], fr[j])] + ph[(axes[fr[i]], axes[fr[j]])]
-        });
+        let h =
+            DMatrix::from_fn(m, m, |i, j| h_ax[(fr[i], fr[j])] + ph[(axes[fr[i]], axes[fr[j]])]);
         if h.iter().chain(g_full.iter()).any(|v| !v.is_finite()) {
             break;
         }
@@ -557,9 +539,7 @@ fn exact_trust_region(
             // radius it is left with must allow one more step there before a collapse can be
             // judged against its noise.
             last_mismatch = f64::NAN;
-            last_step = Some(l2_norm(
-                &xn.iter().zip(&x).map(|(a, b)| a - b).collect::<Vec<f64>>(),
-            ));
+            last_step = Some(l2_norm(&xn.iter().zip(&x).map(|(a, b)| a - b).collect::<Vec<f64>>()));
             x = xn;
             f = fnew;
             etas = en;
@@ -589,11 +569,7 @@ fn exact_trust_region(
             radius = 0.25 * snorm.max(1e-12);
             // A guard-rejected or non-finite trial measures no noise: its `1e20` is a wall,
             // not an objective, and must not settle a stop at the noise floor.
-            last_mismatch = if fnew < 1e20 {
-                ((f - fnew) - pred).abs()
-            } else {
-                f64::NAN
-            };
+            last_mismatch = if fnew < 1e20 { ((f - fnew) - pred).abs() } else { f64::NAN };
         }
         if radius < 1e-10 {
             // The noise floor: no step can realise a predicted gain smaller than the
@@ -615,11 +591,7 @@ fn exact_trust_region(
     if iters == options.outer_maxiter && !converged {
         *budget_spent = true;
     }
-    let held = HeldEbes {
-        etas,
-        h_mats: hms,
-        kappas,
-    };
+    let held = HeldEbes { etas, h_mats: hms, kappas };
     (converged, x, iters, last_g, held, f_start, f)
 }
 
@@ -653,11 +625,7 @@ pub(crate) fn damped_bfgs_update(b: &mut DMatrix<f64>, s: &DVector<f64>, y: &DVe
         return;
     }
     let sy = s.dot(y);
-    let theta = if sy >= 0.2 * sbs {
-        1.0
-    } else {
-        0.8 * sbs / (sbs - sy)
-    };
+    let theta = if sy >= 0.2 * sbs { 1.0 } else { 0.8 * sbs / (sbs - sy) };
     let r = y * theta + &bs * (1.0 - theta);
     let sr = s.dot(&r);
     if sr > 0.0 {
@@ -681,9 +649,7 @@ pub(crate) struct Subproblem {
 /// bisection so the step lies on the boundary. Saddle-free: a negative eigenvalue counts by its
 /// magnitude, so the step always descends. `None` when `H` is zero or not finite.
 pub(crate) fn saddle_free_subproblem(
-    g: &DVector<f64>,
-    h: DMatrix<f64>,
-    radius: f64,
+    g: &DVector<f64>, h: DMatrix<f64>, radius: f64,
 ) -> Option<Subproblem> {
     let m = g.len();
     if g.iter().chain(h.iter()).any(|v| !v.is_finite()) {
@@ -694,19 +660,10 @@ pub(crate) fn saddle_free_subproblem(
     if lmax <= 0.0 {
         return None;
     }
-    let lam: Vec<f64> = eig
-        .eigenvalues
-        .iter()
-        .map(|l| l.abs().max(1e-10 * lmax))
-        .collect();
+    let lam: Vec<f64> = eig.eigenvalues.iter().map(|l| l.abs().max(1e-10 * lmax)).collect();
     let along = eig.eigenvectors.transpose() * g;
     let decrement: f64 = (0..m).map(|j| 0.5 * along[j] * along[j] / lam[j]).sum();
-    let norm_at = |mu: f64| {
-        (0..m)
-            .map(|j| (along[j] / (lam[j] + mu)).powi(2))
-            .sum::<f64>()
-            .sqrt()
-    };
+    let norm_at = |mu: f64| (0..m).map(|j| (along[j] / (lam[j] + mu)).powi(2)).sum::<f64>().sqrt();
     let mu = if norm_at(0.0) <= radius {
         0.0
     } else {
@@ -725,11 +682,7 @@ pub(crate) fn saddle_free_subproblem(
     let habs = &eig.eigenvectors
         * DMatrix::from_diagonal(&DVector::from_vec(lam))
         * eig.eigenvectors.transpose();
-    Some(Subproblem {
-        step: &eig.eigenvectors * coef,
-        decrement,
-        habs,
-    })
+    Some(Subproblem { step: &eig.eigenvectors * coef, decrement, habs })
 }
 
 /// The exact Newton decrement at or below which the exact-Hessian trust region stops (#2975).
@@ -739,18 +692,11 @@ impl FoceiProblem<'_> {
     fn run_inner(&self, x: &[f64]) -> (Vec<DVector<f64>>, Vec<DMatrix<f64>>) {
         let params = unpack_params(x, self.init_params);
         let warm = self.cached_etas.lock().unwrap().clone();
-        let warm_ref = if warm.is_empty() {
-            None
-        } else {
-            Some(warm.as_slice())
-        };
+        let warm_ref = if warm.is_empty() { None } else { Some(warm.as_slice()) };
         let mu_k = compute_mu_k(self.model, &params.theta, self.options.mu_referencing);
         // `run_inner_loop_warm_seeded`'s solve, with the #2076 certificate carried through.
         // Every pass's modes become the cache below.
-        let prev = std::mem::replace(
-            &mut *self.cached_etas_kind.lock().unwrap(),
-            PrevEtas::Solved,
-        );
+        let prev = std::mem::replace(&mut *self.cached_etas_kind.lock().unwrap(), PrevEtas::Solved);
         let (etas, h_mats, _, _kappas, _) = run_inner_loop_warm_map(
             self.model,
             self.population,
@@ -874,10 +820,7 @@ impl FoceiProblem<'_> {
 ///
 /// Returns the step `δ` satisfying the trust constraint.
 pub(crate) fn solve_trust_region_subproblem(
-    g: &DVector<f64>,
-    h: &DMatrix<f64>,
-    trust_radius: f64,
-    max_iters: usize,
+    g: &DVector<f64>, h: &DMatrix<f64>, trust_radius: f64, max_iters: usize,
 ) -> DVector<f64> {
     let n = g.len();
 
@@ -940,11 +883,7 @@ fn boundary_step(p: &DVector<f64>, d: &DVector<f64>, delta: f64) -> DVector<f64>
     if d_sq < 1e-30 {
         // d is negligible — return p clamped to the boundary (or as-is if inside).
         let p_norm = p_sq.sqrt();
-        return if p_norm > 1e-30 {
-            p * (delta / p_norm)
-        } else {
-            p.clone()
-        };
+        return if p_norm > 1e-30 { p * (delta / p_norm) } else { p.clone() };
     }
 
     // disc = (p·d)² − ‖d‖²(‖p‖² − Δ²) ≥ 0 since p is inside the ball.
@@ -983,32 +922,23 @@ struct HeldEbes {
     kappas: Vec<Vec<DVector<f64>>>,
 }
 
-pub fn optimize_trust_region(
-    model: &CompiledModel,
-    population: &Population,
-    init_params: &ModelParameters,
+#[cfg(test)]
+pub(crate) fn optimize_trust_region(
+    model: &CompiledModel, population: &Population, init_params: &ModelParameters,
     options: &FitOptions,
 ) -> OuterResult {
     optimize_trust_region_seeded(model, population, init_params, options, None)
 }
 
-/// [`optimize_trust_region`] with the first evaluation's EBEs supplied: `first_eval_etas`
+/// `optimize_trust_region` with the first evaluation's EBEs supplied: `first_eval_etas`
 /// are the EBEs already solved at the packed, clamped `init_params` (the flat-theta
 /// pre-flight's, #2076), so the first inner solve starts at that mode instead of solving
 /// it cold a second time. `None` is the cold start.
 pub(crate) fn optimize_trust_region_seeded(
-    model: &CompiledModel,
-    population: &Population,
-    init_params: &ModelParameters,
-    options: &FitOptions,
-    first_eval_etas: Option<&[DVector<f64>]>,
+    model: &CompiledModel, population: &Population, init_params: &ModelParameters,
+    options: &FitOptions, first_eval_etas: Option<&[DVector<f64>]>,
 ) -> OuterResult {
-    let PackedStart {
-        packed: mut x0,
-        bounds,
-        fixed,
-        ..
-    } = pack_with_bounds(init_params);
+    let PackedStart { packed: mut x0, bounds, fixed, .. } = pack_with_bounds(init_params);
     clamp_to_bounds(&mut x0, &bounds);
 
     let mut warnings = Vec::new();
@@ -1020,10 +950,7 @@ pub(crate) fn optimize_trust_region_seeded(
     let nn_reg_active = nn_reg.is_active();
     // The loop needs the box beside `problem`, which owns one. Two `Vec<f64>` copies,
     // against a second `compute_bounds` walk of the same unchanged template (#1252).
-    let post_run_bounds = PackedBounds {
-        lower: bounds.lower.clone(),
-        upper: bounds.upper.clone(),
-    };
+    let post_run_bounds = PackedBounds { lower: bounds.lower.clone(), upper: bounds.upper.clone() };
     let problem = FoceiProblem {
         model,
         population,
@@ -1050,21 +977,12 @@ pub(crate) fn optimize_trust_region_seeded(
     };
 
     if options.verbose {
-        eprintln!(
-            "Starting trust-region optimization ({} parameters)...",
-            x0.len()
-        );
+        eprintln!("Starting trust-region optimization ({} parameters)...", x0.len());
     }
 
     let mut tr_budget_spent = false;
     let (mut converged, mut best_x, mut n_iterations, mut final_gradient, mut held, _, _) =
-        exact_trust_region(
-            &problem,
-            &x0,
-            &post_run_bounds,
-            options,
-            &mut tr_budget_spent,
-        );
+        exact_trust_region(&problem, &x0, &post_run_bounds, options, &mut tr_budget_spent);
     // The NLopt leg's basin-shift restart (#1565, #2093), on its rules: a converged leg whose
     // cold EBE re-solve scores more than `BASIN_SHIFT_ABS_TOL` below the objective it minimised
     // held some subjects in a higher individual mode; resume from the same point with the cold
@@ -1110,9 +1028,11 @@ pub(crate) fn optimize_trust_region_seeded(
                 incumbent.3
             );
         }
-        warnings.push(
-            crate::estimation::outer_optimizer::basin_shift_restart_warning(cold.3, n_iterations),
-        );
+        warnings.push(crate::estimation::outer_optimizer::basin_shift_restart_warning(
+            cold.3,
+            n_iterations,
+            false,
+        ));
         // The cold modes whole, κ̂ included: they are the modes at this point, which is what
         // `ModesHere` tells the first evaluation (the κ = 0 restart of an ODE + IOV *trial*,
         // `outer_cache_warm_starts`, is for a moved point).
@@ -1199,11 +1119,7 @@ pub(crate) fn optimize_trust_region_seeded(
     if crate::cancel::is_cancelled(&options.cancel) {
         warnings.push("Trust-region did not converge: cancelled by user".to_string());
     } else if !converged {
-        let label = if nn_reg_active {
-            "∂(OFV + NN penalty)/∂x"
-        } else {
-            "∂OFV/∂x"
-        };
+        let label = if nn_reg_active { "∂(OFV + NN penalty)/∂x" } else { "∂OFV/∂x" };
         let reason = if problem.feasibility.lock().unwrap().feasible == 0 {
             "found no feasible objective at its start (W_NO_FEASIBLE_EVAL)".to_string()
         } else if tr_budget_spent {
@@ -1259,15 +1175,8 @@ pub(crate) fn optimize_trust_region_seeded(
         (held.etas, held.h_mats, held.kappas),
         options,
     );
-    let (reported, ebe_warnings) = final_ebe_check(
-        model,
-        population,
-        &final_params,
-        incumbent,
-        true,
-        options,
-        &mut converged,
-    );
+    let (reported, ebe_warnings) =
+        final_ebe_check(model, population, &final_params, incumbent, true, options, &mut converged);
     warnings.extend(ebe_warnings);
     let (final_ehs, final_hms, final_kappas, final_ofv) = reported;
 
@@ -1321,7 +1230,6 @@ pub(crate) fn optimize_trust_region_seeded(
     );
 
     OuterResult {
-        params: final_params,
         ofv: final_ofv,
         converged,
         // Outer trust-region iterations actually run. This is the number the
@@ -1336,20 +1244,10 @@ pub(crate) fn optimize_trust_region_seeded(
         covariance_method,
         covariance_wall_time_secs,
         warnings,
-        saem_mu_ref_m_step_evals_saved: None,
-        saem_objective_value: None,
-        saem_n_subjects_hmc: None,
-        saem_mh_accept_tail: None,
-        ebe_convergence_warnings: 0,
         max_unconverged_subjects: u32::try_from(tally.max_unconverged).unwrap_or(u32::MAX),
-        total_ebe_fallbacks: 0,
-        total_ebe_nm_polished: 0,
         final_gradient_source: final_gradient.as_ref().map(|_| "optimizer".to_string()),
         final_gradient,
         sir_fallback_proposal,
-        impmap_trace: None,
-        bayes: None,
-        cond_dist: None,
         // The exact packed vector this stage's inline covariance step used
         // (`compute_covariance(&best_x, …)` above). The trust-region optimizer
         // works in packed Cholesky space, so `best_x`'s omega block is the exact
@@ -1379,15 +1277,9 @@ pub(crate) fn optimize_trust_region_seeded(
                 &scaled_free(&x0),
             ) < crate::estimation::outer_optimizer::INIT_ESCAPE_STEP_S)
         }),
-        stationary_start: false,
-        mixture_posteriors: None,
-        vi: None,
-        start_eval: None,
-        mcem_lowest_objective: None,
-        mcem_objective_trail: None,
         newton_decrement,
-        optimizer_stop: None,
         eval_budget_spent: tr_budget_spent,
+        ..OuterResult::from_params(final_params)
     }
 }
 
@@ -1435,26 +1327,11 @@ mod tests {
     /// infinite-mismatch row.
     #[test]
     fn the_noise_floor_settles_only_an_exact_decrement_within_the_measured_noise() {
-        assert!(
-            settles_at_noise_floor(true, 5e-5, 3e-5),
-            "decrement inside the noise"
-        );
-        assert!(
-            settles_at_noise_floor(true, 3e-5, 3e-5),
-            "boundary is inclusive"
-        );
-        assert!(
-            !settles_at_noise_floor(true, 2e-7, 3.2),
-            "a real gain left: not noise"
-        );
-        assert!(
-            !settles_at_noise_floor(false, 5e-5, 3e-5),
-            "a secant model never settles"
-        );
-        assert!(
-            !settles_at_noise_floor(true, f64::NAN, 3e-5),
-            "no rejected step measured"
-        );
+        assert!(settles_at_noise_floor(true, 5e-5, 3e-5), "decrement inside the noise");
+        assert!(settles_at_noise_floor(true, 3e-5, 3e-5), "boundary is inclusive");
+        assert!(!settles_at_noise_floor(true, 2e-7, 3.2), "a real gain left: not noise");
+        assert!(!settles_at_noise_floor(false, 5e-5, 3e-5), "a secant model never settles");
+        assert!(!settles_at_noise_floor(true, f64::NAN, 3e-5), "no rejected step measured");
         assert!(
             !settles_at_noise_floor(true, f64::INFINITY, 3e-5),
             "an unbounded mismatch is not a measurement"
@@ -1470,24 +1347,15 @@ mod tests {
     #[test]
     fn saddle_free_keeps_pd_curvature_and_flips_negative_curvature() {
         let pd = DMatrix::from_row_slice(2, 2, &[4.0, 1.0, 1.0, 3.0]);
-        assert!(
-            (saddle_free(&pd) - &pd).norm() < 1e-12,
-            "|H| = H on a PD matrix"
-        );
+        assert!((saddle_free(&pd) - &pd).norm() < 1e-12, "|H| = H on a PD matrix");
         // Eigenvalues 3 and −2 on the basis (1, 1)/√2, (1, −1)/√2.
         let ind = DMatrix::from_row_slice(2, 2, &[0.5, 2.5, 2.5, 0.5]);
         let e = saddle_free(&ind).symmetric_eigen();
         let mut lam: Vec<f64> = e.eigenvalues.iter().copied().collect();
         lam.sort_by(f64::total_cmp);
-        assert!(
-            (lam[0] - 2.0).abs() < 1e-12 && (lam[1] - 3.0).abs() < 1e-12,
-            "{lam:?}"
-        );
+        assert!((lam[0] - 2.0).abs() < 1e-12 && (lam[1] - 3.0).abs() < 1e-12, "{lam:?}");
         let v = DVector::from_vec(vec![1.0, -1.0]) / 2f64.sqrt();
-        assert!(
-            (saddle_free(&ind) * &v - &v * 2.0).norm() < 1e-12,
-            "same eigenvector"
-        );
+        assert!((saddle_free(&ind) * &v - &v * 2.0).norm() < 1e-12, "same eigenvector");
         let singular = DMatrix::from_row_slice(2, 2, &[1.0, 0.0, 0.0, 0.0]);
         let min = saddle_free(&singular).symmetric_eigen().eigenvalues.min();
         assert!(min > 0.0 && min <= 1e-10, "floored at 1e-10·max|λ|: {min}");
@@ -1512,15 +1380,9 @@ mod tests {
         assert!(s.dot(&y_neg) < 0.0);
         let mut b = b0.clone();
         damped_bfgs_update(&mut b, &s, &y_neg);
-        assert!(
-            b.clone().symmetric_eigen().eigenvalues.min() > 0.0,
-            "stays PD"
-        );
+        assert!(b.clone().symmetric_eigen().eigenvalues.min() > 0.0, "stays PD");
         let sbs0 = s.dot(&(&b0 * &s));
-        assert!(
-            (s.dot(&(&b * &s)) - 0.2 * sbs0).abs() < 1e-12,
-            "damped to 0.2·sᵀBs"
-        );
+        assert!((s.dot(&(&b * &s)) - 0.2 * sbs0).abs() < 1e-12, "damped to 0.2·sᵀBs");
     }
 
     #[test]
@@ -1535,11 +1397,7 @@ mod tests {
 
         let r = 0.1 * newton.norm();
         let edge = saddle_free_subproblem(&g, h.clone(), r).unwrap();
-        assert!(
-            (edge.step.norm() - r).abs() < 1e-9 * r,
-            "{}",
-            edge.step.norm()
-        );
+        assert!((edge.step.norm() - r).abs() < 1e-9 * r, "{}", edge.step.norm());
         let model = |s: &DVector<f64>| g.dot(s) + 0.5 * s.dot(&(&h * s));
         let cauchy = -&g * (r / g.norm());
         assert!(model(&edge.step) < model(&cauchy));
@@ -1548,10 +1406,7 @@ mod tests {
         let gi = DVector::from_vec(vec![0.5, 0.5]);
         let sub = saddle_free_subproblem(&gi, indefinite, 10.0).unwrap();
         assert!(gi.dot(&sub.step) < 0.0, "must descend: {:?}", sub.step);
-        assert!(
-            (sub.step[1] + 0.5).abs() < 1e-12,
-            "|−1| = 1 on the second axis"
-        );
+        assert!((sub.step[1] + 0.5).abs() < 1e-12, "|−1| = 1 on the second axis");
 
         assert!(saddle_free_subproblem(&g, DMatrix::zeros(2, 2), 1.0).is_none());
         assert!(saddle_free_subproblem(&DVector::from_vec(vec![f64::NAN, 0.0]), h, 1.0).is_none());
@@ -1598,9 +1453,7 @@ mod tests {
             ..FitOptions::default()
         };
         let res = optimize_trust_region(&model, &population, &model.default_params, &opts);
-        let packed = res
-            .packed_estimate
-            .expect("trust_region must carry packed_estimate");
+        let packed = res.packed_estimate.expect("trust_region must carry packed_estimate");
         assert_eq!(packed.len(), packed_len(&model.default_params));
     }
 
@@ -1702,20 +1555,11 @@ mod tests {
             g.iter().chain(&want).chain(&fd).chain(&raw).all(|v| v.is_finite()),
             "every side must be finite: gradient {g:?}, exact {want:?}, reconverged {fd:?}, raw {raw:?}"
         );
-        let vs_fd = want
-            .iter()
-            .zip(&fd)
-            .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+        let vs_fd = want.iter().zip(&fd).fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
         // The reconverged difference's own error at its step and the inner tolerance.
         assert!(vs_fd < 1e-4, "exact vs reconverged {vs_fd:.3e}");
-        let off = g
-            .iter()
-            .zip(&want)
-            .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
-        let raw_gap = raw
-            .iter()
-            .zip(&want)
-            .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+        let off = g.iter().zip(&want).fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+        let raw_gap = raw.iter().zip(&want).fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
         eprintln!("[#1778] trust-region: ‖g − 2Σd‖∞ = {off:.3e}, ‖2Σg − 2Σd‖∞ = {raw_gap:.3e}");
         // The gradient sums the rows `dᵢ` themselves: 1e-10 allows for summation-order
         // rounding. The raw gap was measured at 2.435e-1; 5e-2 is 4.9× under it.
@@ -1902,12 +1746,9 @@ mod tests {
         let parsed =
             parse_full_model(&crate::nn::dcm_fixture_without_init()).expect("DCM fixture parses");
         let model = parsed.model;
-        let population = read_nonmem_csv(
-            Path::new("data/two_cpt_oral_cov.csv"),
-            Some(&["WT", "CRCL"]),
-            None,
-        )
-        .expect("dataset loads");
+        let population =
+            read_nonmem_csv(Path::new("data/two_cpt_oral_cov.csv"), Some(&["WT", "CRCL"]), None)
+                .expect("dataset loads");
 
         let mk_options = |l2: f64, smooth: f64| FitOptions {
             inner_tol: 1e-10,
@@ -1924,9 +1765,7 @@ mod tests {
         clamp_to_bounds(&mut x, &bounds);
 
         fn fresh<'a>(
-            model: &'a CompiledModel,
-            population: &'a Population,
-            init: &'a ModelParameters,
+            model: &'a CompiledModel, population: &'a Population, init: &'a ModelParameters,
             options: &'a FitOptions,
         ) -> FoceiProblem<'a> {
             FoceiProblem {
@@ -1948,9 +1787,7 @@ mod tests {
                 priors: crate::estimation::outer_optimizer::build_prior_set(model, init),
             }
         }
-        assert!(fresh(&model, &population, init, &options)
-            .nn_reg
-            .is_active());
+        assert!(fresh(&model, &population, init, &options).nn_reg.is_active());
 
         let nn = &model.covariate_nns[0];
         let (w_lo, w_hi) = (nn.weights_offset, nn.weights_offset + nn.mapper.n_weights());
@@ -1964,9 +1801,7 @@ mod tests {
         // EBE-fixpoint FD noise the DCM likelihood carries. The likelihood part
         // of the assembled gradient is pinned by the warfarin test above.
         let grad_at = |o: &FitOptions, p: &Vec<f64>| -> Vec<f64> {
-            fresh(&model, &population, init, o)
-                .gradient(p)
-                .expect("gradient must evaluate")
+            fresh(&model, &population, init, o).gradient(p).expect("gradient must evaluate")
         };
         let pen_cost_at = |p: &Vec<f64>| -> f64 {
             fresh(&model, &population, init, &options).cost(p).unwrap()
@@ -2025,10 +1860,7 @@ mod tests {
             ..FitOptions::default()
         };
         let res = optimize_trust_region(&model, &population, &model.default_params, &opts);
-        assert!(
-            !res.converged,
-            "a run that exhausted outer_maxiter must not report converged"
-        );
+        assert!(!res.converged, "a run that exhausted outer_maxiter must not report converged");
         // #2799: the typed form of the same fact.
         assert!(res.eval_budget_spent, "MaxItersReached is a spent budget");
         assert!(
@@ -2038,10 +1870,7 @@ mod tests {
         );
         // The same run must now carry the gradient it stopped at, which the
         // trust-region path previously left unset.
-        assert!(
-            res.final_gradient.is_some(),
-            "trust_region must report final_gradient"
-        );
+        assert!(res.final_gradient.is_some(), "trust_region must report final_gradient");
         // ...and the iteration count it stopped at, which was hardcoded to 0
         // right next to the warning that names the budget.
         assert_eq!(
@@ -2079,10 +1908,7 @@ mod tests {
             res.warnings
         );
         assert!(res.n_iterations <= 1, "ran {} iterations", res.n_iterations);
-        assert!(
-            res.final_gradient.is_none(),
-            "a cancelled run paid a gradient pass"
-        );
+        assert!(res.final_gradient.is_none(), "a cancelled run paid a gradient pass");
     }
 
     fn warfarin_model() -> crate::types::CompiledModel {

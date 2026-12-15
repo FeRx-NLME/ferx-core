@@ -8,6 +8,9 @@
 //! `.ctl`-backed comparison, and adds the F≠1 interaction (#327/#349/#419) the
 //! transitive check could reach only via self-consistency.
 //!
+//! Since #3620 the ferx model declares the central compartment's `F2`, as the control streams
+//! do: the bare `f=` is compartment 1's and reaches no dose here (pinned by the last test).
+//!
 //! ## Reference values
 //!
 //! `PRED` from **NONMEM 7.6.0**, `$ESTIMATION MAXEVAL=0` (evaluation at fixed
@@ -21,10 +24,10 @@
 //! other — a curve that agrees at every point under both `F` values cannot be
 //! matching by a rate/duration mix-up on one side.
 //!
-//! Control streams, datasets and verbatim NONMEM output are committed under
+//! Control streams, datasets and extracted NONMEM numbers and tables are committed under
 //! `nonmem_anchor/` as `oral_central_inf_advan{2,4}_f{1,06}.{ctl}` /
 //! `oral_central_inf_advan{2,4}.csv` and
-//! `nonmem_anchor/results/oral_central_inf_advan{2,4}_f{1,06}.{lst,tab}`.
+//! `nonmem_anchor/results/oral_central_inf_advan{2,4}_f{1,06}.{nm.json,tab}`.
 //!
 //! ## What is pinned
 //!
@@ -55,21 +58,25 @@ fn pop_of(csv: &str) -> Population {
     read_nonmem_csv(f.path(), None, None).expect("dataset loads")
 }
 
-/// 1- or 2-cpt oral model with a bound bioavailability `F` (initial value
-/// `tvf`). `F` is bound even when `tvf == 1.0`, so the `F=1` case exercises the
-/// F codepath as an identity rather than skipping it. Structural parameters
-/// match the control streams; `ETA_CL ~ 0` and evaluation at the initial thetas
-/// reproduce `PRED` at `η = 0`.
+/// 1- or 2-cpt oral model with the central compartment's bioavailability `F2`
+/// (initial value `tvf`), read by name (#3620), as the control streams' `F2`.
+/// `F2` is declared even when `tvf == 1.0`, so the `F=1` case exercises the F
+/// codepath as an identity rather than skipping it. Structural parameters match
+/// the control streams; `ETA_CL ~ 0` and evaluation at the initial thetas
+/// reproduce `PRED` at `η = 0`. With `bare`, the value is bound to the bare
+/// `f=` instead, which is compartment 1's and so reaches no dose here.
 fn oral_model(cpt: usize, tvf: f64) -> String {
+    oral_model_with(cpt, tvf, false)
+}
+
+fn oral_model_with(cpt: usize, tvf: f64, bare: bool) -> String {
+    let f_arg = if bare { ", f=F" } else { "" };
+    let f_name = if bare { "F" } else { "F2" };
     let (structural, extra_params, extra_indiv) = if cpt == 1 {
-        (
-            "pk one_cpt_oral(cl=CL, v=V, ka=KA, f=F)".to_string(),
-            String::new(),
-            String::new(),
-        )
+        (format!("pk one_cpt_oral(cl=CL, v=V, ka=KA{f_arg})"), String::new(), String::new())
     } else {
         (
-            "pk two_cpt_oral(cl=CL, v=V, q=Q, v2=V2, ka=KA, f=F)".to_string(),
+            format!("pk two_cpt_oral(cl=CL, v=V, q=Q, v2=V2, ka=KA{f_arg})"),
             "  theta TVQ(3.0, 0.1, 50.0)\n  theta TVV2(80.0, 5.0, 500.0)".to_string(),
             "  Q  = TVQ\n  V2 = TVV2".to_string(),
         )
@@ -89,7 +96,7 @@ fn oral_model(cpt: usize, tvf: f64) -> String {
   CL = TVCL * exp(ETA_CL)
   V  = TVV
   KA = TVKA
-  F  = TVF
+  {f_name} = TVF
 {extra_indiv}
 
 [structural_model]
@@ -186,78 +193,38 @@ fn assert_close(got: &[f64], nonmem: &[f64], tol: f64, case: &str) {
 fn assert_both_paths_match(src: &str, rate: f64, nonmem: &[f64], case: &str) {
     let walk = walk_preds(src, rate);
     let plain = plain_preds(src, rate);
-    assert_close(
-        &walk,
-        nonmem,
-        NONMEM_TOL,
-        &format!("{case} [event-driven walk]"),
-    );
-    assert_close(
-        &plain,
-        nonmem,
-        NONMEM_TOL,
-        &format!("{case} [default dispatch]"),
-    );
+    assert_close(&walk, nonmem, NONMEM_TOL, &format!("{case} [event-driven walk]"));
+    assert_close(&plain, nonmem, NONMEM_TOL, &format!("{case} [default dispatch]"));
     assert_close(&plain, &walk, NONMEM_TOL, &format!("{case} [paths agree]"));
 }
 
 // ── NONMEM PRED (nonmem_anchor/results/oral_central_inf_*.tab) ────────────────
 
 /// `oral_central_inf_advan2_f1.tab` — 1-cpt oral, `CMT=2` infusion, `F=1`.
-const ADVAN2_F1: [f64; 5] = [
-    4.7581290982e-01,
-    1.2959088966e+00,
-    1.3495955849e+00,
-    9.0466097461e-01,
-    4.9648846959e-01,
-];
+const ADVAN2_F1: [f64; 5] =
+    [4.7581290982e-01, 1.2959088966e+00, 1.3495955849e+00, 9.0466097461e-01, 4.9648846959e-01];
 /// `oral_central_inf_advan2_f06.tab` — 1-cpt oral, `CMT=2` infusion, `F2=0.6`.
-const ADVAN2_F06: [f64; 5] = [
-    4.7581290982e-01,
-    1.0047315645e+00,
-    7.4432344989e-01,
-    4.9893492919e-01,
-    2.7382129479e-01,
-];
+const ADVAN2_F06: [f64; 5] =
+    [4.7581290982e-01, 1.0047315645e+00, 7.4432344989e-01, 4.9893492919e-01, 2.7382129479e-01];
 /// `oral_central_inf_advan4_f1.tab` — 2-cpt oral, `CMT=2` infusion, `F=1`.
-const ADVAN4_F1: [f64; 5] = [
-    4.6222223658e-01,
-    1.1951957279e+00,
-    1.0956488990e+00,
-    6.2303307734e-01,
-    3.1054165440e-01,
-];
+const ADVAN4_F1: [f64; 5] =
+    [4.6222223658e-01, 1.1951957279e+00, 1.0956488990e+00, 6.2303307734e-01, 3.1054165440e-01];
 /// `oral_central_inf_advan4_f06.tab` — 2-cpt oral, `CMT=2` infusion, `F2=0.6`.
-const ADVAN4_F06: [f64; 5] = [
-    4.6222223658e-01,
-    9.0910738405e-01,
-    5.7799283210e-01,
-    3.3374887600e-01,
-    1.7144103343e-01,
-];
+const ADVAN4_F06: [f64; 5] =
+    [4.6222223658e-01, 9.0910738405e-01, 5.7799283210e-01, 3.3374887600e-01, 1.7144103343e-01];
 
 // ── 1. The pure #350 case: 1-cpt oral central infusion, F=1, direct anchor ────
 
 #[test]
 fn one_cpt_oral_central_infusion_f1_matches_nonmem() {
-    assert_both_paths_match(
-        &oral_model(1, 1.0),
-        25.0,
-        &ADVAN2_F1,
-        "ADVAN2 CMT=2 infusion F=1",
-    );
+    assert_both_paths_match(&oral_model(1, 1.0), 25.0, &ADVAN2_F1, "ADVAN2 CMT=2 infusion F=1");
 }
 
 // ── 2. F≠1 on the depot-bypass central route (#327/#349/#419) ─────────────────
 
 #[test]
 fn one_cpt_oral_central_infusion_f06_matches_nonmem() {
-    assert_both_paths_match(
-        &oral_model(1, 0.6),
-        25.0,
-        &ADVAN2_F06,
-        "ADVAN2 CMT=2 infusion F=0.6",
-    );
+    assert_both_paths_match(&oral_model(1, 0.6), 25.0, &ADVAN2_F06, "ADVAN2 CMT=2 infusion F=0.6");
 }
 
 // ── 3-4. 2-cpt oral central infusion — closes the gap the dose_cmt anchors left
@@ -265,22 +232,12 @@ fn one_cpt_oral_central_infusion_f06_matches_nonmem() {
 
 #[test]
 fn two_cpt_oral_central_infusion_f1_matches_nonmem() {
-    assert_both_paths_match(
-        &oral_model(2, 1.0),
-        25.0,
-        &ADVAN4_F1,
-        "ADVAN4 CMT=2 infusion F=1",
-    );
+    assert_both_paths_match(&oral_model(2, 1.0), 25.0, &ADVAN4_F1, "ADVAN4 CMT=2 infusion F=1");
 }
 
 #[test]
 fn two_cpt_oral_central_infusion_f06_matches_nonmem() {
-    assert_both_paths_match(
-        &oral_model(2, 0.6),
-        25.0,
-        &ADVAN4_F06,
-        "ADVAN4 CMT=2 infusion F=0.6",
-    );
+    assert_both_paths_match(&oral_model(2, 0.6), 25.0, &ADVAN4_F06, "ADVAN4 CMT=2 infusion F=0.6");
 }
 
 // ── 5. License-free oracle: ferx (and the committed NONMEM digits) reproduce the
@@ -315,12 +272,7 @@ fn one_cpt_central_infusion_matches_closed_form_and_nonmem() {
         // gap is ~1.6e-11 — both sides are pure 1-cpt closed forms with no
         // root-finder — so this bound is the reference's last-printed-digit
         // resolution, not slack that could hide a real divergence.
-        assert_close(
-            nonmem,
-            &oracle,
-            NONMEM_TOL,
-            &format!("NONMEM vs closed form F={tvf}"),
-        );
+        assert_close(nonmem, &oracle, NONMEM_TOL, &format!("NONMEM vs closed form F={tvf}"));
         // ferx reproduces it too, on both analytical paths.
         assert_both_paths_match(
             &oral_model(1, tvf),
@@ -328,5 +280,15 @@ fn one_cpt_central_infusion_matches_closed_form_and_nonmem() {
             &oracle,
             &format!("closed form F={tvf}"),
         );
+    }
+}
+
+// ── 6. The bare `f=` is compartment 1's (#3620): it leaves the CMT=2 infusion alone ──
+
+#[test]
+fn a_bare_f_does_not_reach_the_central_infusion() {
+    for (cpt, nonmem) in [(1, &ADVAN2_F1), (2, &ADVAN4_F1)] {
+        let case = format!("{cpt}-cpt bare f=0.6 on a CMT=2 infusion is F=1");
+        assert_both_paths_match(&oral_model_with(cpt, 0.6, true), 25.0, nonmem, &case);
     }
 }

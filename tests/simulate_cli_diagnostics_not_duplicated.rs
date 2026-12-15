@@ -17,9 +17,10 @@ use std::io::Write;
 /// the simulation runs on the `DV = .` design template, the fit on the population it wrote
 /// back. `W_NEGATIVE_LAG_SCALE` is therefore the wrong choice — it reads `|DV|`, so it is
 /// inert on the template and fires only on the fit half (measured: the unfiltered-append
-/// mutation stayed green on it). `W_TRANSIT_FLIP_FLOP` reads the model at its typical values
+/// mutation stayed green on it). `W_IG_FLIP_FLOP` reads the model at its typical values
 /// and the subjects' covariates, which the two halves share, so both raise it in identical
-/// wording. (This used `W_NEGATIVE_LAGTIME` until #1189 made a negative lag a fit error.)
+/// wording. (This used `W_NEGATIVE_LAGTIME` until #1189 made a negative lag a fit error, and
+/// `W_TRANSIT_FLIP_FLOP` until #3258 retired it; `CV² = 1/(2(n+1))` keeps the same switch.)
 const MODEL: &str = r#"
 [parameters]
   theta TVCL(1.0, 0.001, 100.0)
@@ -32,11 +33,11 @@ const MODEL: &str = r#"
 [individual_parameters]
   CL  = TVCL * exp(ETA_CL)
   V   = TVV
-  NTR = TVNTR
+  CV2 = 1 / (2 * (TVNTR + 1))
   MTT = TVMTT
 
 [structural_model]
-  pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)
+  pk one_cpt_ig(cl=CL, v=V, mat=MTT, cv2=CV2)
 
 [error_model]
   DV ~ proportional(PROP)
@@ -74,11 +75,7 @@ fn a_simulate_run_reports_each_model_data_finding_exactly_once() {
     let (result, _population) =
         ferx_core::run_model_simulate(model_path.to_str().unwrap()).expect("simulate");
 
-    let n = result
-        .warnings
-        .iter()
-        .filter(|w| w.contains(FLIP_FLOP))
-        .count();
+    let n = result.warnings.iter().filter(|w| w.contains(FLIP_FLOP)).count();
     assert!(
         n > 0,
         "the model/data bundle must reach a --simulate run at all: {:?}",
@@ -92,11 +89,8 @@ fn a_simulate_run_reports_each_model_data_finding_exactly_once() {
     );
 
     // The structured channel is rebuilt from `warnings`, so it inherits the count.
-    let structured = result
-        .warnings_structured
-        .iter()
-        .filter(|e| e.message.contains(FLIP_FLOP))
-        .count();
+    let structured =
+        result.warnings_structured.iter().filter(|e| e.message.contains(FLIP_FLOP)).count();
     assert_eq!(
         structured, 1,
         "the typed / JSON surface is rebuilt from `warnings` and must agree with it"
