@@ -1,10 +1,12 @@
 name: CI
 
 on:
+  # `release-*` (#3616): a release branch takes fixes by PR, so it needs the same gates
+  # as `main`; the `release-protection` ruleset requires them there.
   push:
-    branches: [main]
+    branches: [main, 'release-*']
   pull_request:
-    branches: [main]
+    branches: [main, 'release-*']
   # The merge queue on `main` (#2042). Two PRs, each green against the `main` it was
   # opened on and with no textual conflict, broke `main` together twice (#1768 × #1746,
   # #1957 × #1925): the `main-protection` ruleset does not require a PR to be up to date,

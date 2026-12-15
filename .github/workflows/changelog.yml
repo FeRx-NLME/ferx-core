@@ -8,11 +8,13 @@ name: Changelog fragment
 # The fragment's *shape* is checked separately, by `tools/preflight.sh changelog`
 # in `ci.yml`'s `Changelog` job; this one asks whether the PR adds one, and that
 # it deletes no other PR's pending fragment. `edited` covers a PR retargeted onto
-# `main` from another base, which fires no other event.
+# `main` from another base, which fires no other event. `release-*` (#3616): a fix
+# PR into a release branch needs its fragment too; `HEAD^1` below is the tip of
+# whichever branch the PR targets, so the diff is against the release branch.
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, 'release-*']
     types: [opened, synchronize, reopened, edited, labeled, unlabeled]
 
 permissions:
