@@ -25,8 +25,9 @@ fn load(example: &str, data: &str, edit: impl Fn(String) -> String) -> (Compiled
 
 /// The example's initial estimates moved to warfarin's FOCEI minimum (where `R` is positive
 /// definite and unclipped, so the stationarity test runs): a line starting with `key` has its
-/// first occurrence of `old` replaced by `new`. A parameter the example holds (`FIX`) keeps
-/// its value because its `old` literal differs.
+/// first occurrence of `old` replaced by `new`. A held (`FIX`) parameter is moved too, and
+/// stays held. Every edit must land on exactly one line, so a reformatted example fails here
+/// instead of silently running at its initial estimates.
 fn at_minimum(src: String) -> String {
     let edits = [
         ("theta TVCL", "0.2,", "0.1327,"),
@@ -37,16 +38,25 @@ fn at_minimum(src: String) -> String {
         ("omega ETA_KA", "0.30", "0.336"),
         ("sigma PROP_ERR", "0.02", "0.0106"),
     ];
-    src.lines()
+    let mut applied = [0usize; 7];
+    let out = src
+        .lines()
         .map(|l| {
             let t = l.trim_start();
-            match edits.iter().find(|(k, _, _)| t.starts_with(k)) {
-                Some((_, old, new)) => l.replacen(old, new, 1),
-                None => l.to_string(),
+            match edits.iter().position(|(k, _, _)| t.starts_with(k)) {
+                Some(i) if l.contains(edits[i].1) => {
+                    applied[i] += 1;
+                    l.replacen(edits[i].1, edits[i].2, 1)
+                }
+                _ => l.to_string(),
             }
         })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    for (&(key, old, _), &n) in edits.iter().zip(&applied) {
+        assert_eq!(n, 1, "`{key}` with `{old}` matched {n} lines, not one");
+    }
+    out
 }
 
 fn opts(interaction: bool) -> FitOptions {
@@ -117,7 +127,10 @@ fn focei_and_foce_take_the_pass_gradient_and_agree() {
 #[test]
 fn a_displaced_estimate_reads_the_same_decrement() {
     let (model, pop) = load("warfarin", "warfarin", |s| {
-        at_minimum(s).replace("theta TVCL(0.1327,", "theta TVCL(0.14,")
+        let at = at_minimum(s);
+        let displaced = at.replacen("theta TVCL(0.1327,", "theta TVCL(0.14,", 1);
+        assert_ne!(displaced, at, "the TVCL estimate was not displaced");
+        displaced
     });
     let (dec, hits) = agree(&model, &pop, &opts(true));
     assert_eq!(hits, 1);
@@ -145,16 +158,17 @@ fn an_ode_model_agrees() {
 #[test]
 fn quadrature_objectives_agree() {
     let (model, pop) = load("warfarin", "warfarin", at_minimum);
-    for (n_agq, label) in [(1, "Laplace"), (3, "AGQ")] {
-        let o = FitOptions {
-            n_agq,
-            method: if n_agq == 1 {
-                crate::types::EstimationMethod::Laplace
-            } else {
-                crate::types::EstimationMethod::FoceI
-            },
-            ..opts(true)
-        };
+    // There is no `EstimationMethod::Agq` (`method = agq` was removed, #251): AGQ is
+    // `laplace` with `n_agq > 1` (exact-Hessian anchor) or `focei` with `n_agq > 1`
+    // (Gauss-Newton anchor), so both anchors are run.
+    use crate::types::EstimationMethod::{FoceI, Laplace};
+    for (method, n_agq, label) in [
+        (Laplace, 1, "Laplace"),
+        (Laplace, 3, "AGQ, exact-Hessian anchor"),
+        (FoceI, 3, "AGQ, Gauss-Newton anchor"),
+    ] {
+        let o = FitOptions { n_agq, method, ..opts(true) };
+        assert_eq!(o.agq_nodes(), Some(n_agq), "{label}: not a quadrature objective");
         let (_, hits) = agree(&model, &pop, &o);
         assert_eq!(hits, 1, "{label}");
     }
