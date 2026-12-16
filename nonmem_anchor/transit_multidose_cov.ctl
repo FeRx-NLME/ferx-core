@@ -14,8 +14,8 @@ $PROBLEM one_cpt_transit (N=3) + WT-on-CL covariate + MULTIPLE doses -- NONMEM a
 ; single-compartment one_cpt_transit(n=3 FIX) yields the identical central profile.
 ;
 ; Dose lands in CMT 1 (matches ferx's dose CMT 1). Observations are on CMT 5 (central) here; the
-; ferx copy (data/transit_multidose_cov.csv) re-keys obs to CMT 1 (ferx's single disposition
-; compartment) -- same DV, likelihood-identical. Data simulated FROM ferx
+; ferx copy (data/transit_multidose_cov.csv) re-keys obs to CMT 2 (central of ferx's
+; one_cpt_transit, whose CMT 1 is the depot; #3621) -- same DV, likelihood-identical. Data simulated FROM ferx
 ; (tests/gen_transit_multidose_cov_anchor.rs), so NONMEM also recovers the truths.
 
 $INPUT ID TIME DV EVID AMT CMT MDV WT

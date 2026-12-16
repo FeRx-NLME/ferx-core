@@ -7276,6 +7276,19 @@ impl CompiledModel {
         &self.indiv_param_partials.derived_reads
     }
 
+    /// The covariates the model reads that cannot reach a Gaussian prediction or error
+    /// model: read only by endpoint blocks or by `[individual_parameters]` statements no
+    /// live Gaussian read reaches (#3621 review rounds 3 to 6).
+    pub(crate) fn non_gaussian_covariates(&self) -> &[String] {
+        &self.indiv_param_partials.non_gaussian_covariates
+    }
+
+    /// The `ode_template` the model was written with (`one_cpt_oral`), `None` for a model
+    /// written as `pk`, `[odes]` or an algebraic prediction (#3621).
+    pub(crate) fn ode_template_name(&self) -> Option<&str> {
+        self.indiv_param_partials.ode_template_name.as_deref()
+    }
+
     /// `(derived column, name)` for each `[derived]` read only the data can resolve
     /// (#3445): the names `check_derived_names` looks up in the population.
     pub(crate) fn derived_data_names(&self) -> &[(String, String)] {
@@ -8844,6 +8857,12 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // and `ferx-r`'s `ferx_get_warnings()` already has remediation guidance keyed
         // on `data_quality`. That arm serves several unrelated inputs, so a test
         // asserting only the category asserts almost nothing — assert the token.
+        (WarningSeverity::Warning, WarningCode::DataQuality)
+    } else if lower.contains("w_obs_cmt_unread") || lower.contains("w_obs_cmt_not_predicted") {
+        // #3621: the mirror of `w_per_cmt_unmatched` — observations on several
+        // compartments predicted by one output, or on a `pk` compartment the closed form
+        // does not predict. A token arm for the same reason, and
+        // `DataQuality` for the same reason: the advice is about what the dataset holds.
         (WarningSeverity::Warning, WarningCode::DataQuality)
     } else if lower.starts_with("w_covariate_missing") {
         // #2041: a covariate column with no value for some subjects. A token arm

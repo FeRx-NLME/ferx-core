@@ -20,7 +20,7 @@ The dataset for this example records `AMT` in micrograms (100 mg = 100 000 µg) 
 ```csv
 ID,TIME,DV,EVID,AMT,CMT,RATE,MDV
 1,0,.,1,100000.0,1,0,1
-1,0.5,5.37,0,.,1,0,0
+1,0.5,5.37,0,.,2,0,0
 ...
 ```
 

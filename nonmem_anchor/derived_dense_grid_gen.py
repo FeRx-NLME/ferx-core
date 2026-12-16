@@ -9,7 +9,8 @@ from it (the record before it, the t = 25 sample, reads WT = 70 itself, so a rea
   A grid row carries the WT of the next record (NOCB), so it repeats the parameters NONMEM
   already propagates that interval with and changes nothing; its IPRED is the model's
   between records. A grid row at a dose time sorts after the dose (the post-dose level).
-* `derived_dense_grid_ferx.csv` - ferx: the records only (CMT 1 on observations, ferx keying).
+* `derived_dense_grid_ferx.csv` - ferx: the records only (CMT 2 on observations, central, as
+  in the NONMEM file; #3621).
   ferx reads the grid itself, as `[derived]` readouts.
 * `derived_dense_formc.csv` - NONMEM, for the #3442 Form C anchor (`derived_dense_formc.ctl`):
   `derived_dense_grid.csv` plus a grid row ahead of each dose (the pre-dose level). The Form C
@@ -60,5 +61,5 @@ def write(path, grid, obs_cmt, predose=False):
 
 
 write("derived_dense_grid.csv", grid=True, obs_cmt=2)
-write("derived_dense_grid_ferx.csv", grid=False, obs_cmt=1)
+write("derived_dense_grid_ferx.csv", grid=False, obs_cmt=2)
 write("derived_dense_formc.csv", grid=True, obs_cmt=2, predose=True)
