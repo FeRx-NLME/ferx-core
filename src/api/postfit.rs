@@ -3461,6 +3461,127 @@ pub(crate) fn inflated_rse_warning(
     )
 }
 
+/// Standard error, on the log scale, above which a combination of log-packed THETAs is
+/// practically unidentifiable (#3657): the data do not determine it to within a factor of `e`.
+///
+/// Measured on the fits that motivated it (Linux, FOCEI, analytic R-matrix): the largest
+/// such standard error of every well-determined fit there was ≤ 0.21; the unidentified
+/// directions were 65 (full TMDD, `KON` running toward infinity) and 307 and 856 (two-target
+/// binding, `KD2` and `S0` both estimated). Of 15 `examples/` fits with a covariance (from the
+/// first 25 alphabetically with a same-named `data/` file), two warn: `bioavailability` (`TVCL`, `TVV` beside `F`;
+/// 2326) and `emax_pkpd` (`TVE0`, `TVGAMMA`; 1.32, `TVE0` at RSE 124 %). An RSE of 100 % is
+/// about 1 on this scale.
+const UNIDENTIFIABLE_LOG_SE: f64 = 1.0;
+
+/// The share of a weak direction (sum of squared loadings) its named THETAs must make up.
+const UNIDENTIFIABLE_LOADING_SHARE: f64 = 0.9;
+
+/// A combination of log-packed THETAs the data do not determine: the eigenvector of the
+/// THETAs' covariance block with a standard error above [`UNIDENTIFIABLE_LOG_SE`].
+struct WeakDirection {
+    log_se: f64,
+    /// `(θ index, loading)`, largest `|loading|` first, until they make up
+    /// [`UNIDENTIFIABLE_LOADING_SHARE`] of the direction.
+    loadings: Vec<(usize, f64)>,
+}
+
+/// The weak directions of `cov`'s block of free, log-packed THETAs, largest standard error
+/// first. Empty without a covariance, or when the block has a non-finite entry.
+///
+/// Only log-packed THETAs (`theta_lower >= 0`) are examined: their packed coordinate is
+/// `log θ`, so a standard error there is a relative one in every coordinate alike and the
+/// eigenvalues of the block compare across THETAs. An identity-packed THETA's coordinate
+/// carries its own unit.
+fn weak_directions(cov: Option<&DMatrix<f64>>, params: &ModelParameters) -> Vec<WeakDirection> {
+    let Some(cov) = cov else {
+        return Vec::new();
+    };
+    let idx: Vec<usize> = (0..params.theta.len().min(cov.nrows()))
+        .filter(|&i| {
+            !params.theta_fixed.get(i).copied().unwrap_or(false)
+                && crate::estimation::parameterization::theta_packs_log(params.theta_lower[i])
+        })
+        .collect();
+    let block = DMatrix::from_fn(idx.len(), idx.len(), |a, b| cov[(idx[a], idx[b])]);
+    if idx.is_empty() || block.iter().any(|v| !v.is_finite()) {
+        return Vec::new();
+    }
+    let eig = block.symmetric_eigen();
+    let mut out: Vec<WeakDirection> = (0..idx.len())
+        .filter(|&k| eig.eigenvalues[k] > UNIDENTIFIABLE_LOG_SE * UNIDENTIFIABLE_LOG_SE)
+        .map(|k| {
+            let v = eig.eigenvectors.column(k);
+            let mut order: Vec<usize> = (0..idx.len()).collect();
+            order.sort_by(|&a, &b| v[b].abs().total_cmp(&v[a].abs()));
+            let mut share = 0.0;
+            let loadings = order
+                .into_iter()
+                .take_while(|&a| {
+                    let more = share < UNIDENTIFIABLE_LOADING_SHARE;
+                    share += v[a] * v[a];
+                    more
+                })
+                .map(|a| (idx[a], v[a]))
+                .collect();
+            WeakDirection { log_se: eig.eigenvalues[k].sqrt(), loadings }
+        })
+        .collect();
+    out.sort_by(|a, b| b.log_se.total_cmp(&a.log_se));
+    out
+}
+
+/// The `practically_unidentifiable` warning (#3657), or `None` when the covariance has no
+/// weak direction ([`weak_directions`]). Names the THETAs that make up the weak directions,
+/// in THETA order, and the remedies.
+pub(crate) fn practically_unidentifiable_warning(
+    cov: Option<&DMatrix<f64>>, params: &ModelParameters,
+) -> Option<(String, WarningEntry)> {
+    let dirs = weak_directions(cov, params);
+    let worst = dirs.first()?.log_se;
+    let name = |i: usize| params.theta_names[i].clone();
+    let mut named: Vec<usize> = dirs.iter().flat_map(|d| d.loadings.iter().map(|l| l.0)).collect();
+    named.sort_unstable();
+    named.dedup();
+    let list = named.iter().map(|&i| name(i)).collect::<Vec<_>>().join(", ");
+    let (what, fix) = if named.len() == 1 {
+        (
+            format!("the data do not determine {list}"),
+            "Fix it at a value from the literature or an earlier study",
+        )
+    } else {
+        (
+            format!("the data do not determine {} combination(s) of {list}", dirs.len()),
+            "Fix one of them at a value from the literature or an earlier study; reparameterize \
+             so the model estimates what the data do determine (for example their ratio or \
+             product)",
+        )
+    };
+    let msg = format!(
+        "Practically unidentifiable: {what} (standard error {worst:.2} on the log scale; \
+         above {UNIDENTIFIABLE_LOG_SE}, not determined to within a factor of e). {fix}; \
+         replace a process the fit drives toward a limit by that limit (for example a binding \
+         rate running toward infinity by a quasi-equilibrium or quasi-steady-state form); or \
+         change the design or the observed quantity so the data inform it."
+    );
+    let details = serde_json::json!({
+        "log_se_threshold": UNIDENTIFIABLE_LOG_SE,
+        "parameters": named.iter().map(|&i| name(i)).collect::<Vec<_>>(),
+        "directions": dirs
+            .iter()
+            .map(|d| serde_json::json!({
+                "log_se": d.log_se,
+                "loadings": d
+                    .loadings
+                    .iter()
+                    .map(|&(i, l)| serde_json::json!({ "parameter": name(i), "loading": l }))
+                    .collect::<Vec<_>>(),
+            }))
+            .collect::<Vec<_>>(),
+    });
+    let entry = warning_entry(WarningCode::PracticallyUnidentifiable, msg.clone(), Some(details));
+    Some((msg, entry))
+}
+
 /// Absolute correlation above which a parameter pair is flagged as
 /// collinear/non-identified. `0.95` is a common rule of thumb.
 const CORRELATION_WARN_THRESHOLD: f64 = 0.95;
