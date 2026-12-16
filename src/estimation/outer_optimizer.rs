@@ -9686,6 +9686,13 @@ fn optimize_bfgs(
                     return (f_only_s(xs_try, &cached_etas, None).0, None);
                 };
                 let x_try_real: Vec<f64> = (0..n).map(|i| xs_try[i] * scale[i]).collect();
+                #[cfg(test)]
+                crate::estimation::inner_optimizer::record_prediction(
+                    &cached_etas,
+                    jac,
+                    &x_anchor_real,
+                    &x_try_real,
+                );
                 let start = crate::estimation::sens_outer_gradient::predict_warm_etas(
                     &cached_etas,
                     jac,

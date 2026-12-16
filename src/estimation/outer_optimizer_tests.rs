@@ -13145,13 +13145,14 @@ fn non_iov_model_is_handed_eta_hat_alone() {
         ("gn", WarmAnchor::FirstPass, gn_first_trial),
     ];
     for (label, anchor, run) in runs {
-        // NLopt predicts a BSV-only model's next start (#2549); the other two do not.
+        // NLopt and the built-in BFGS (its line-search probes, #3638) predict a BSV-only model's
+        // next start (#2549); Gauss-Newton does not.
         let counts = assert_next_pass_starts_at_previous_mode_or_prediction(
             label,
             fixture(),
             anchor,
             run,
-            label == "nlopt",
+            label != "gn",
         );
         assert_eq!(counts, WarmCounts { iov: 0, plain: 3 }, "warfarin {label}");
     }
