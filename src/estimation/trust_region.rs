@@ -2097,7 +2097,8 @@ mod tests {
             a.iter()
                 .zip(b)
                 .flat_map(|(r, q)| r.iter().zip(q).map(|(x, y)| (x - y).abs()))
-                .fold(0.0_f64, f64::max)
+                .max_by(|a, b| a.total_cmp(b))
+                .expect("non-empty")
         };
 
         let (bhhh, ex, de) = run(TrustRegionHessian::Bhhh, true);
