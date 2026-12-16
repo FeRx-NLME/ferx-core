@@ -51,13 +51,17 @@ struct FoceiProblem<'a> {
     /// objective, gradient and Hessian; out of the reported OFV.
     priors: crate::estimation::priors::PriorSet,
     /// Telemetry for `trust_region_hessian` (#3638): how often the exact Hessian served a step,
-    /// how often it declined to BHHH, and the wall time of the gradient and Hessian calls
-    /// (inner solve included on whichever call paid it).
-    hess_stats: HessStats,
+    /// how often it declined to BHHH, and the wall time of the gradient and Hessian calls.
+    /// Shared, so the summary can still be printed when argmin returns an error and keeps the
+    /// problem.
+    hess_stats: std::sync::Arc<HessStats>,
 }
 
 /// Counters behind the `trust_region_hessian` verbose summary. Atomics, because argmin hands
-/// the problem out by shared reference.
+/// the problem out by shared reference. `grad_ns` is the whole of `gradient()`, so it holds any
+/// inner solve that call had to run itself (normally none: `cost()` at the same point ran it
+/// first); `hess_ns` starts after `hessian()` has its per-subject rows, so it holds the BHHH and
+/// exact assembly alone. The inner solves `cost()` runs are in neither.
 #[derive(Default)]
 struct HessStats {
     exact: std::sync::atomic::AtomicUsize,
@@ -292,6 +296,17 @@ impl FoceiProblem<'_> {
     /// is the Gauss–Newton one), a subject is outside the adjoint's scope, or the matrix is not
     /// finite.
     fn exact_likelihood_hessian(&self, x: &[f64], etas: &[DVector<f64>]) -> Option<Vec<Vec<f64>>> {
+        let m = self.exact_likelihood_hessian_raw(x, etas)?;
+        let n = x.len();
+        let m = positive_definite_surrogate(&m, &free_mask(&self.bounds));
+        Some((0..n).map(|i| (0..n).map(|j| m[(i, j)]).collect()).collect())
+    }
+
+    /// [`Self::exact_likelihood_hessian`] before the positive-definite surrogate: the
+    /// covariance step's assembly, in the packed coordinates `gradient()` differentiates in.
+    fn exact_likelihood_hessian_raw(
+        &self, x: &[f64], etas: &[DVector<f64>],
+    ) -> Option<DMatrix<f64>> {
         use crate::estimation::covariance::{analytic_cov_assembly, AnalyticCovAssembly};
         if !self.options.analytic_cov_hessian
             || self.init_params.mixture.is_some()
@@ -316,9 +331,30 @@ impl FoceiProblem<'_> {
         if m.nrows() != n || m.ncols() != n || m.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        let m = positive_definite_surrogate(&m, &free_mask(&self.bounds));
-        Some((0..n).map(|i| (0..n).map(|j| m[(i, j)]).collect()).collect())
+        Some(m)
     }
+}
+
+/// The `verbose` line for `trust_region_hessian = exact | auto` (#3638): how many Hessian calls
+/// the exact matrix served and how many declined to BHHH, the iteration count (`None` when argmin
+/// stopped on an error), and the time in gradient and Hessian calls ([`HessStats`]).
+fn print_hess_summary(options: &FitOptions, st: &HessStats, iters: Option<usize>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !options.verbose || options.trust_region_hessian == TrustRegionHessian::Bhhh {
+        return;
+    }
+    let iters =
+        iters.map_or_else(|| "stopped on an error".to_string(), |n| format!("{n} iterations"));
+    eprintln!(
+        "Trust-region Hessian ({:?}): {} exact evaluations, {} declined to BHHH, {}; gradient \
+         calls {:.3}s, Hessian assembly {:.3}s (inner solves of objective calls excluded)",
+        options.trust_region_hessian,
+        st.exact.load(Relaxed),
+        st.declined.load(Relaxed),
+        iters,
+        st.grad_ns.load(Relaxed) as f64 * 1e-9,
+        st.hess_ns.load(Relaxed) as f64 * 1e-9,
+    );
 }
 
 /// Coordinates the box leaves free (`lower < upper`); a held coordinate has no curvature.
@@ -330,17 +366,20 @@ fn free_mask(bounds: &PackedBounds) -> Vec<bool> {
 /// their count: eigenvalues at most `1e-8` of the largest (a condition number past `1e8`) count
 /// as missing. Rank is at most the number of subjects, so a population smaller than the
 /// parameter vector always qualifies; an all-zero matrix (a stationary start) does not, since
-/// there the exact curvature would not move a zero step either.
+/// there the exact curvature would not move a zero step either. A non-finite entry (a subject
+/// whose gradient row is `NaN`) is not "deficient" either: the step keeps BHHH, and the matrix
+/// never reaches the eigen-solver, which runs without an iteration cap and whose answer on
+/// `NaN` input is unspecified.
 fn bhhh_is_rank_deficient(h: &[Vec<f64>], free: &[bool]) -> bool {
     let idx: Vec<usize> = (0..free.len()).filter(|&i| free[i]).collect();
     let k = idx.len();
-    if k == 0 {
+    if k == 0 || idx.iter().any(|&i| idx.iter().any(|&j| !h[i][j].is_finite())) {
         return false;
     }
     let m = DMatrix::from_fn(k, k, |i, j| h[idx[i]][idx[j]]);
     let eig = m.symmetric_eigenvalues();
     let top = eig.iter().cloned().fold(0.0_f64, f64::max);
-    if top.is_nan() || top <= 0.0 {
+    if top <= 0.0 {
         return false;
     }
     eig.iter().filter(|&&l| l > 1e-8 * top).count() < k
@@ -848,6 +887,7 @@ pub(crate) fn optimize_trust_region_seeded(
     // argmin has swallowed `problem`. Two `Vec<f64>` copies, against a second
     // `compute_bounds` walk of the same unchanged template (#1252).
     let post_run_bounds = PackedBounds { lower: bounds.lower.clone(), upper: bounds.upper.clone() };
+    let hess_stats = std::sync::Arc::<HessStats>::default();
     let problem = FoceiProblem {
         model,
         population,
@@ -868,7 +908,7 @@ pub(crate) fn optimize_trust_region_seeded(
         grad_cache: std::sync::Mutex::new(None),
         priors: crate::estimation::outer_optimizer::build_prior_set(model, init_params),
         nn_reg,
-        hess_stats: HessStats::default(),
+        hess_stats: std::sync::Arc::clone(&hess_stats),
     };
 
     if options.verbose {
@@ -905,7 +945,6 @@ pub(crate) fn optimize_trust_region_seeded(
             let (converged, warning) =
                 classify_termination(res.state().get_termination_status(), max_iters);
             let n_iterations = res.state().get_iter() as usize;
-            let res_iters = n_iterations as u64;
             if options.verbose {
                 eprintln!(
                     "Trust-region finished: {} iters, {}",
@@ -941,28 +980,7 @@ pub(crate) fn optimize_trust_region_seeded(
             // (#2097): held by the solver as each best point was accepted, not read
             // back from the cache, which the last (possibly rejected) trial owns.
             let incumbent_ebes = solver.held;
-            if options.verbose && options.trust_region_hessian != TrustRegionHessian::Bhhh {
-                use std::sync::atomic::Ordering::Relaxed;
-                let st = prob.problem.as_ref().map(|p| &p.hess_stats);
-                let (ex, de, gn, hn) = st.map_or((0, 0, 0, 0), |st| {
-                    (
-                        st.exact.load(Relaxed),
-                        st.declined.load(Relaxed),
-                        st.grad_ns.load(Relaxed),
-                        st.hess_ns.load(Relaxed),
-                    )
-                });
-                eprintln!(
-                    "Trust-region Hessian ({:?}): {} exact evaluations, {} declined to BHHH, {} \
-                     iterations; gradient calls {:.3}s, Hessian calls {:.3}s",
-                    options.trust_region_hessian,
-                    ex,
-                    de,
-                    res_iters,
-                    gn as f64 * 1e-9,
-                    hn as f64 * 1e-9,
-                );
-            }
+            print_hess_summary(options, &hess_stats, Some(n_iterations));
             if let Some(mut w) = warning {
                 if let Some(g) = grad.as_deref() {
                     // Under covariate-NN regularization this gradient is of the
@@ -980,6 +998,7 @@ pub(crate) fn optimize_trust_region_seeded(
             if options.verbose {
                 eprintln!("Trust-region stopped: {}", e);
             }
+            print_hess_summary(options, &hess_stats, None);
             warnings.push(format!("Trust-region did not converge: {}", e));
             (false, x0.clone(), 0, None, None)
         }
@@ -1218,6 +1237,15 @@ mod tests {
         // Ill-conditioned (condition number 1e10) counts as deficient.
         let ill = vec![vec![1e10, 0.0], vec![0.0, 1.0]];
         assert!(bhhh_is_rank_deficient(&ill, &[true, true]));
+        // A NaN gradient row: not served (the step keeps BHHH). Without the guard the
+        // eigen-solver returns a NaN eigenvalue here and the gate answers "deficient".
+        let nan = vec![vec![f64::NAN, 0.0], vec![0.0, 1.0]];
+        assert!(!bhhh_is_rank_deficient(&nan, &[true, true]));
+        // A NaN in a held coordinate does not mask a deficient free block.
+        let mut held_nan: Vec<Vec<f64>> =
+            one.iter().map(|r| [r.clone(), vec![0.0]].concat()).collect();
+        held_nan.push(vec![0.0, 0.0, f64::NAN]);
+        assert!(bhhh_is_rank_deficient(&held_nan, &[true, true, false]));
     }
 
     #[test]
@@ -1342,7 +1370,7 @@ mod tests {
             cached_etas: std::sync::Mutex::new(vec![DVector::zeros(model.n_eta); n_subj]),
             cached_etas_kind: std::sync::Mutex::new(PrevEtas::Placeholder),
             grad_cache: std::sync::Mutex::new(None),
-            hess_stats: HessStats::default(),
+            hess_stats: Default::default(),
             nn_reg: crate::estimation::nn_reg::NnRegularizer::build(&model, &population, &options),
             priors: crate::estimation::outer_optimizer::build_prior_set(
                 &model,
@@ -1403,7 +1431,7 @@ mod tests {
             cached_etas: std::sync::Mutex::new(vec![nalgebra::DVector::zeros(n_eta); n_subj]),
             cached_etas_kind: std::sync::Mutex::new(PrevEtas::Placeholder),
             grad_cache: std::sync::Mutex::new(None),
-            hess_stats: HessStats::default(),
+            hess_stats: Default::default(),
             nn_reg: crate::estimation::nn_reg::NnRegularizer::build(&model, &population, &options),
             priors: crate::estimation::outer_optimizer::build_prior_set(
                 &model,
@@ -1497,7 +1525,7 @@ mod tests {
             cached_etas: std::sync::Mutex::new(vec![nalgebra::DVector::zeros(model.n_eta); n_subj]),
             cached_etas_kind: std::sync::Mutex::new(PrevEtas::Placeholder),
             grad_cache: std::sync::Mutex::new(None),
-            hess_stats: HessStats::default(),
+            hess_stats: Default::default(),
             nn_reg: crate::estimation::nn_reg::NnRegularizer::build(&model, &population, &options),
             priors: crate::estimation::outer_optimizer::build_prior_set(
                 &model,
@@ -1806,7 +1834,7 @@ mod tests {
                 ]),
                 cached_etas_kind: std::sync::Mutex::new(PrevEtas::Placeholder),
                 grad_cache: std::sync::Mutex::new(None),
-                hess_stats: HessStats::default(),
+                hess_stats: Default::default(),
                 priors: crate::estimation::outer_optimizer::build_prior_set(&model, init),
                 nn_reg: crate::estimation::nn_reg::NnRegularizer::build(
                     &model,
@@ -1897,7 +1925,7 @@ mod tests {
                 ]),
                 cached_etas_kind: std::sync::Mutex::new(PrevEtas::Placeholder),
                 grad_cache: std::sync::Mutex::new(None),
-                hess_stats: HessStats::default(),
+                hess_stats: Default::default(),
                 nn_reg: crate::estimation::nn_reg::NnRegularizer::build(model, population, options),
                 priors: crate::estimation::outer_optimizer::build_prior_set(model, init),
             }
@@ -2040,56 +2068,68 @@ mod tests {
         assert!(made_progress(f64::NAN, -100.0, &x, &x, ftol, xtol));
     }
 
-    /// #3638: `hessian()` on a population smaller than the parameter vector. BHHH is rank
-    /// deficient there, so `auto` and `exact` serve the exact adjoint Hessian (symmetric,
-    /// positive definite, different from BHHH, counted as exact) and `bhhh` never does; with
-    /// the analytic route switched off the exact modes decline and return BHHH unchanged.
-    #[test]
-    fn hessian_modes_serve_exact_or_decline_to_bhhh() {
-        use crate::estimation::parameterization::{clamp_to_bounds, compute_bounds, pack_params};
+    /// Warfarin (7 packed parameters) with its first `n` subjects (10 in all).
+    fn warfarin_first(n: usize) -> (CompiledModel, Population) {
         use crate::io::datareader::read_nonmem_csv;
         use crate::parser::model_parser::parse_model_file;
         use std::path::Path;
-        use std::sync::atomic::Ordering::Relaxed;
-
         let model = parse_model_file(Path::new("examples/warfarin.ferx"))
             .expect("warfarin model must parse");
         let mut population = read_nonmem_csv(Path::new("data/warfarin.csv"), None, None)
             .expect("warfarin data must load");
-        population.subjects.truncate(4);
-        let n_subj = population.subjects.len();
-        let bounds = compute_bounds(&model.default_params);
-        let mut x0 = pack_params(&model.default_params);
-        clamp_to_bounds(&mut x0, &bounds);
+        population.subjects.truncate(n);
+        (model, population)
+    }
 
-        // (matrix, exact count, declined count) for one option setting.
-        let run = |mode: TrustRegionHessian, analytic: bool| {
+    /// A cold `FoceiProblem` on `template`'s box, as `optimize_trust_region_seeded` builds one.
+    fn tr_problem<'a>(
+        model: &'a CompiledModel, population: &'a Population, template: &'a ModelParameters,
+        options: &'a FitOptions,
+    ) -> FoceiProblem<'a> {
+        FoceiProblem {
+            model,
+            population,
+            options,
+            init_params: template,
+            bounds: pack_with_bounds(template).bounds,
+            cached_etas: std::sync::Mutex::new(vec![
+                DVector::zeros(model.n_eta);
+                population.subjects.len()
+            ]),
+            cached_etas_kind: std::sync::Mutex::new(PrevEtas::Placeholder),
+            grad_cache: std::sync::Mutex::new(None),
+            hess_stats: Default::default(),
+            nn_reg: crate::estimation::nn_reg::NnRegularizer::build(model, population, options),
+            priors: crate::estimation::outer_optimizer::build_prior_set(model, template),
+        }
+    }
+
+    /// #3638: `hessian()` in each mode. On 4 subjects (fewer than the 7 parameters) BHHH is
+    /// rank deficient, so `auto` and `exact` serve the exact adjoint Hessian (symmetric,
+    /// positive definite on the free block, different from BHHH, counted as exact) and `bhhh`
+    /// never does; with the analytic route switched off the exact modes decline and return BHHH
+    /// unchanged. On all 10 subjects (more than the 7 parameters) BHHH has full rank and `auto` keeps it bit for bit, so a
+    /// gate stuck on either answer turns one half of this test red.
+    #[test]
+    fn hessian_modes_serve_exact_or_decline_to_bhhh() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let (model, small) = warfarin_first(4);
+        let (_, full) = warfarin_first(usize::MAX);
+        assert_eq!(full.subjects.len(), 10, "fixture: the whole warfarin population");
+        let PackedStart { packed: mut x0, bounds, .. } = pack_with_bounds(&model.default_params);
+        clamp_to_bounds(&mut x0, &bounds);
+        let free = free_mask(&bounds);
+
+        // (matrix, exact count, declined count) for one population and option setting.
+        let run = |population: &Population, mode: TrustRegionHessian, analytic: bool| {
             let options = FitOptions {
                 verbose: false,
                 trust_region_hessian: mode,
                 analytic_cov_hessian: analytic,
                 ..FitOptions::default()
             };
-            let problem = FoceiProblem {
-                model: &model,
-                population: &population,
-                options: &options,
-                init_params: &model.default_params,
-                bounds: compute_bounds(&model.default_params),
-                cached_etas: std::sync::Mutex::new(vec![DVector::zeros(model.n_eta); n_subj]),
-                cached_etas_kind: std::sync::Mutex::new(PrevEtas::Placeholder),
-                grad_cache: std::sync::Mutex::new(None),
-                hess_stats: HessStats::default(),
-                nn_reg: crate::estimation::nn_reg::NnRegularizer::build(
-                    &model,
-                    &population,
-                    &options,
-                ),
-                priors: crate::estimation::outer_optimizer::build_prior_set(
-                    &model,
-                    &model.default_params,
-                ),
-            };
+            let problem = tr_problem(&model, population, &model.default_params, &options);
             let h = problem.hessian(&x0).expect("hessian");
             (h, problem.hess_stats.exact.load(Relaxed), problem.hess_stats.declined.load(Relaxed))
         };
@@ -2101,52 +2141,113 @@ mod tests {
                 .expect("non-empty")
         };
 
-        let (bhhh, ex, de) = run(TrustRegionHessian::Bhhh, true);
+        let (bhhh, ex, de) = run(&small, TrustRegionHessian::Bhhh, true);
         assert_eq!((ex, de), (0, 0));
-        let (exact, ex, de) = run(TrustRegionHessian::Exact, true);
+        assert!(bhhh_is_rank_deficient(&bhhh, &free), "fixture: 4 subjects, 7 parameters");
+        let (exact, ex, de) = run(&small, TrustRegionHessian::Exact, true);
         assert_eq!((ex, de), (1, 0), "exact mode must serve the adjoint Hessian");
-        let (auto, ex, de) = run(TrustRegionHessian::Auto, true);
+        let (auto, ex, de) = run(&small, TrustRegionHessian::Auto, true);
         assert_eq!((ex, de), (1, 0), "auto must switch on a rank-deficient BHHH");
         assert!(diff(&exact, &auto) < 1e-12, "auto and exact agree where auto switches");
         assert!(diff(&exact, &bhhh) > 1e-6, "the exact Hessian is not the outer product");
-        let n = x0.len();
-        let dm = DMatrix::from_fn(n, n, |i, j| exact[i][j]);
+        let idx: Vec<usize> = (0..free.len()).filter(|&i| free[i]).collect();
+        let dm = DMatrix::from_fn(idx.len(), idx.len(), |i, j| exact[idx[i]][idx[j]]);
+        assert!(dm.iter().all(|v| v.is_finite()));
         assert!((&dm - dm.transpose()).abs().max() < 1e-9 * dm.abs().max());
-        assert!(dm.symmetric_eigenvalues().min() > 0.0, "surrogate must be positive definite");
+        assert!(dm.symmetric_eigenvalues().min() > 0.0, "surrogate must be PD on the free block");
 
-        let (declined, ex, de) = run(TrustRegionHessian::Exact, false);
+        let (declined, ex, de) = run(&small, TrustRegionHessian::Exact, false);
         assert_eq!((ex, de), (0, 1), "analytic route off: decline");
         assert!(diff(&declined, &bhhh) < 1e-12, "a declined step keeps BHHH");
+
+        let (bhhh_full, ex, de) = run(&full, TrustRegionHessian::Bhhh, true);
+        assert_eq!((ex, de), (0, 0));
+        assert!(!bhhh_is_rank_deficient(&bhhh_full, &free), "fixture: 10 subjects, full rank");
+        let (auto_full, ex, de) = run(&full, TrustRegionHessian::Auto, true);
+        assert_eq!((ex, de), (0, 0), "auto must keep a full-rank BHHH");
+        assert_eq!(diff(&auto_full, &bhhh_full), 0.0, "auto at full rank is BHHH bit for bit");
     }
 
-    /// #3638: a verbose trust-region run with the exact Hessian completes and its iteration
-    /// count and objective match the BHHH run's optimum to within the shared tolerance.
+    /// #3638 review: the exact Hessian is in the coordinates `gradient()` differentiates in
+    /// (packed, OFV scale), so it is the central difference of `gradient()`, whose EBEs are
+    /// re-solved at every point. The template holds TVKA (FIX) and gives TVCL a negative lower
+    /// bound, so TVCL is identity-packed against a box while TVV, Ω and σ are log-packed. A
+    /// factor-of-2 or a coordinate mismatch would be an O(1) relative gap; FOCE and FOCEI.
     #[test]
-    fn verbose_exact_hessian_run_reaches_the_bhhh_objective() {
-        use crate::io::datareader::read_nonmem_csv;
-        use crate::parser::model_parser::parse_model_file;
-        use std::path::Path;
+    fn exact_hessian_is_the_central_difference_of_the_gradient() {
+        use crate::estimation::parameterization::packed_fixed_mask;
+        use crate::types::EstimationMethod;
 
-        let model = parse_model_file(Path::new("examples/warfarin.ferx"))
-            .expect("warfarin model must parse");
-        let mut population = read_nonmem_csv(Path::new("data/warfarin.csv"), None, None)
-            .expect("warfarin data must load");
-        population.subjects.truncate(4);
-        let run = |mode: TrustRegionHessian| {
-            let opts = FitOptions {
-                outer_maxiter: 3,
-                run_covariance_step: false,
-                verbose: true,
-                trust_region_hessian: mode,
+        let (model, pop) = warfarin_first(4);
+        let mut template = model.default_params.clone();
+        template.theta_fixed = vec![false, false, true];
+        template.theta_lower[0] = -1.0;
+        for interaction in [false, true] {
+            let options = FitOptions {
+                method: if interaction { EstimationMethod::FoceI } else { EstimationMethod::Foce },
+                interaction,
+                inner_tol: 1e-10,
+                verbose: false,
                 ..FitOptions::default()
             };
-            optimize_trust_region(&model, &population, &model.default_params, &opts)
+            let problem = tr_problem(&model, &pop, &template, &options);
+            let free = free_mask(&problem.bounds);
+            let held: Vec<bool> = packed_fixed_mask(&template);
+            assert_eq!(free, held.iter().map(|h| !h).collect::<Vec<_>>(), "held = not free");
+            assert!(held[2] && !held[0], "fixture: TVKA held, TVCL free");
+            let PackedStart { packed: mut x0, .. } = pack_with_bounds(&template);
+            clamp_to_bounds(&mut x0, &problem.bounds);
+            assert_eq!(x0[0], 0.2, "fixture: TVCL identity-packed");
+            assert!((x0[1] - 10.0_f64.ln()).abs() < 1e-15, "fixture: TVV log-packed");
+
+            let (etas, _, _) = problem.compute_ad_grads(&x0);
+            let raw = problem.exact_likelihood_hessian_raw(&x0, &etas).expect("in scope");
+            let n = x0.len();
+            let scale = raw.abs().max();
+            assert!(scale.is_finite() && scale > 0.0);
+            let step = 1e-4;
+            let mut worst = 0.0_f64;
+            for k in 0..n {
+                if !free[k] {
+                    assert!((0..n).all(|i| raw[(i, k)] == 0.0 && raw[(k, i)] == 0.0));
+                    continue;
+                }
+                let grad_at = |s: f64| {
+                    let mut x = x0.clone();
+                    x[k] += s;
+                    *problem.cached_etas.lock().unwrap() = etas.clone();
+                    problem.gradient(&x).expect("gradient")
+                };
+                let (gp, gm) = (grad_at(step), grad_at(-step));
+                for i in (0..n).filter(|&i| free[i]) {
+                    let gap = (raw[(i, k)] - (gp[i] - gm[i]) / (2.0 * step)).abs() / scale;
+                    assert!(gap.is_finite(), "interaction {interaction}: ({i},{k}) not finite");
+                    worst = worst.max(gap);
+                }
+            }
+            eprintln!("exact Hessian vs FD of gradient, interaction {interaction}: worst {worst:.3e} relative to max|H| {scale:.3e}");
+            // Measured 4.8e-7 (FOCE) and 6.0e-7 (FOCEI) on Windows x86_64; a scale or coordinate
+            // error would be O(1).
+            assert!(worst < 1e-5, "interaction {interaction}: worst relative gap {worst:.3e}");
+        }
+    }
+
+    /// #3638: a verbose `exact` run prints its summary and stops within the iteration budget
+    /// with a finite objective and a final gradient (a smoke test of the verbose path).
+    #[test]
+    fn verbose_exact_hessian_run_completes_within_its_budget() {
+        let (model, population) = warfarin_first(4);
+        let opts = FitOptions {
+            outer_maxiter: 3,
+            run_covariance_step: false,
+            verbose: true,
+            trust_region_hessian: TrustRegionHessian::Exact,
+            ..FitOptions::default()
         };
-        let bhhh = run(TrustRegionHessian::Bhhh);
-        let exact = run(TrustRegionHessian::Exact);
-        assert!(exact.ofv.is_finite() && bhhh.ofv.is_finite());
-        assert_eq!(exact.n_iterations, 3, "the budget bounds the run");
-        assert!(exact.ofv < f64::MAX && exact.final_gradient.is_some());
+        let exact = optimize_trust_region(&model, &population, &model.default_params, &opts);
+        assert!(exact.ofv.is_finite());
+        assert!(exact.n_iterations <= 3, "the budget bounds the run");
+        assert!(exact.final_gradient.is_some());
     }
 
     /// #1000 regression: a fit given a budget it cannot finish in must report

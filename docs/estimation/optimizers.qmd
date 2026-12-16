@@ -767,7 +767,9 @@ the quadratic model is flat in some directions and the step length there is set 
 `trust_region_hessian = exact` replaces it with the exact `∂²OFV/∂x²` assembled per subject from the
 adjoint (the matrix the covariance step uses), symmetrised and passed through
 `max(|λ|, 1e-8 λ_max)` on its eigenvalues so the model stays convex and a Newton step is exact
-wherever the Hessian is already positive definite. `auto` takes this route only on iterations where the
+wherever the Hessian is already positive definite and well conditioned (no eigenvalue below
+`1e-8 λ_max`). `auto` takes this route only on iterations where the
 BHHH matrix is numerically rank-deficient. Whenever the exact route declines, the iteration uses BHHH.
 Covariate-NN penalties and mixtures always use BHHH. With `verbose = true` the fit reports how many
-iterations used the exact Hessian and the time spent in gradient and Hessian calls.
+Hessian calls used the exact matrix, and the time spent in gradient calls and in the Hessian
+assembly. The inner solves run by objective evaluations are counted in neither.
