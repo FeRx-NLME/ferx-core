@@ -265,7 +265,11 @@ mod pkrtte_ode {
             let (mut pop, _) =
                 read_population_for(&m, &None, &path, None, None, None, &[]).unwrap();
             pop.subjects.truncate(n);
-            let o = ferx_core::SimulateOptions { horizon: Some(20.0), ..Default::default() };
+            let o = ferx_core::SimulateOptions {
+                horizon: Some(20.0),
+                seed: Some(3507),
+                ..Default::default()
+            };
             ferx_core::api::simulate_with_options_diag(&m, &pop, &m.default_params, 1, &o).unwrap()
         };
         let events = |o: &ferx_core::api::SimulationOutput| {
@@ -279,6 +283,7 @@ mod pkrtte_ode {
         let weibull =
             run("[parameters]\n  theta TVS(0.01, 1e-9, 1.0)\n", "  S = TVS\n", "2 * TSLE / S^2", 2);
         eprintln!("weibull: {} events, warnings {:?}", events(&weibull), weibull.warnings);
+        // Measured (macOS arm64, seed 3507): 4582 events over the two subjects.
         assert!(weibull.warnings.is_empty(), "{:#?}", weibull.warnings);
         assert!(
             (4000..6000).contains(&events(&weibull)),
@@ -298,7 +303,7 @@ mod pkrtte_ode {
         );
         eprintln!("decaying: {} events, warnings {:?}", events(&decaying), decaying.warnings);
         assert!(decaying.warnings.is_empty(), "{:#?}", decaying.warnings);
-        // Measured (macOS arm64, the seed varies by run): 90–102 events over the 100 subjects.
+        // Measured (macOS arm64, seed 3507): 101 events over the 100 subjects.
         assert!((60..140).contains(&events(&decaying)), "~1 per subject: {}", events(&decaying));
         assert_eq!(decaying.results.len(), events(&decaying) + 100, "one censor row each");
     }
