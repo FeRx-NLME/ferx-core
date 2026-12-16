@@ -164,17 +164,42 @@ impl<'s> FoldPoints<'s> {
     }
 }
 
+/// Most `(covariates, κ)` points `MuFold::at` checks a subject at; past it the subject keeps
+/// its θ axes. A point costs `2 + C` program runs for `C` candidate θ, plus one per θ pair
+/// sharing a line (each a few operations of the mu lines). Measured on `ODE_TVCOV` with a
+/// time-varying `WT` (#3638): 200 distinct records, 202 points, cost 1,416 runs, 4.8 ms in a
+/// debug build beside 63 ms for the subject's Hessian, and save 2 of its 6 axes. The cap
+/// bounds a subject whose covariates change at every one of many records, under IOV crossed
+/// with every occasion's `κ`, where the check could cost more than the axes it saves. The
+/// check runs only for a plan the fold could narrow below its directions (`mu_fold`).
+pub(super) const MAX_FOLD_POINTS: usize = 512;
+
+/// Adds the time `MuFold::at` took to `FOLD_CHECK_NANOS` when it returns.
+#[cfg(any(test, feature = "test-support"))]
+struct FoldTimer(std::time::Instant);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for FoldTimer {
+    fn drop(&mut self) {
+        let ns = self.0.elapsed().as_nanos() as u64;
+        FOLD_CHECK_NANOS.with(|c| c.set(c.get() + ns));
+    }
+}
+
 impl MuFold {
     /// The fold at `(θ, η)`: `None` where the model has no foldable θ, where its plans read θ
-    /// another way the parse cannot see (covariate networks, mixtures, nested levels), or where
+    /// another way the parse cannot see (covariate networks, mixtures, nested levels, the
+    /// `TIME` built-in, whose value the check cannot vary), past `MAX_FOLD_POINTS`, or where
     /// the program does not reproduce `g⁻¹(μ + η)` at this `η`, at every covariate state the
     /// subject's records read and at every occasion's `κ`. A θ whose `∂μ/∂θ` (or `∂²μ/∂θ²`)
     /// differs between records — a covariate effect, under time-varying covariates — keeps its
-    /// own axis, because its direction is no single η-direction. One program run per folded θ
-    /// and point. `eta` is the plan's stacked vector, `kappas` its occasions' `κ`.
+    /// own axis, because its direction is no single η-direction. `eta` is the plan's stacked
+    /// vector, `kappas` its occasions' `κ`.
     pub fn at(
         model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], kappas: &[Vec<f64>],
     ) -> Option<Self> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _timer = FoldTimer(std::time::Instant::now());
         let spec = &model.indiv_param_partials.mu_fold;
         if spec.thetas.is_empty()
             || model.has_covariate_nn()
@@ -187,7 +212,16 @@ impl MuFold {
         let prog = model.indiv_param_partials.indiv_param_program.as_ref()?;
         let n_th = theta.len();
         let (nb, nk) = (model.n_eta, model.n_kappa);
-        if eta.len() < nb || (nk > 0 && kappas.is_empty()) {
+        let cands: Vec<usize> = spec.thetas.iter().copied().filter(|&i| i < n_th).collect();
+        if prog.reads_time_builtin()
+            || cands.is_empty()
+            || eta.len() < nb
+            || (nk > 0 && kappas.is_empty())
+        {
+            return None;
+        }
+        let points = FoldPoints::of(model, subject, kappas);
+        if points.pts.len() > MAX_FOLD_POINTS {
             return None;
         }
         let inv = |t: MuTransform, u: f64| match t {
@@ -196,28 +230,54 @@ impl MuFold {
             _ => u,
         };
         let slots: Vec<usize> = spec.lines.iter().map(|l| l.1).collect();
-        let cands: Vec<usize> = spec.thetas.iter().copied().filter(|&i| i < n_th).collect();
-        let points = FoldPoints::of(model, subject, kappas);
         // `z` at a point: BSV η zero, then its κ.
         let zero_at = |k: &[f64]| -> Vec<f64> {
             let mut z = vec![0.0; nb];
             z.extend_from_slice(k);
             z
         };
-        let mut d1 = vec![Vec::new(); n_th];
-        let mut keep = vec![true; n_th];
+        let cand = |j: usize| cands.contains(&j);
+        let run = |cov, z: &[f64], i: usize, j: usize| {
+            #[cfg(any(test, feature = "test-support"))]
+            FOLD_CHECK_RUNS.with(|c| c.set(c.get() + 1));
+            mu_dual(model, cov, theta, z, i, j)
+        };
+        // Equal up to rounding: the points evaluate one expression of `θ`, and a difference
+        // below `1e-12` of the scale (an absolute `1e-12` near zero) is no direction change.
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * (1.0 + a.abs().max(b.abs()));
+        // Per candidate its `∂μ_k/∂θ` on every line at the first point, and whether every point
+        // agrees with it.
+        let mut g0: Vec<Vec<f64>> = vec![Vec::new(); n_th];
+        let mut keep = vec![true; n_th];
         for (pi, (cov, k)) in points.pts.iter().enumerate() {
             let z = zero_at(k);
+            let mut mu: Vec<f64> = Vec::new();
+            for &i in &cands {
+                // A θ already dropped needs no more runs, but the first gives `μ`.
+                if !keep[i] && !mu.is_empty() {
+                    continue;
+                }
+                let d = run(cov, &z, i, usize::MAX)?;
+                if d.iter().any(|x| !(x.value.is_finite() && x.grad[0].is_finite())) {
+                    return None;
+                }
+                if mu.is_empty() {
+                    mu = d.iter().map(|x| x.value).collect();
+                }
+                let g: Vec<f64> = d.iter().map(|x| x.grad[0]).collect();
+                if pi == 0 {
+                    g0[i] = g;
+                } else if keep[i] && g.iter().zip(&g0[i]).any(|(&a, &b)| !close(a, b)) {
+                    keep[i] = false;
+                }
+            }
             // The structure: each line's value is `g⁻¹(μ + η)` at the current η and at η moved
             // by a half on every effect — one point alone says nothing where η̂ is (near) zero,
             // and AGQ's plans run at nodes away from it. The two sides are one identity
             // evaluated two ways (through `exp`/`log` and back), so they differ by rounding,
             // ~1e-15 relative; a line that is not of that form misses by O(1) at the moved
             // point. Under IOV `μ` is the line at this `κ`, whose own `η`-additivity is the
-            // check, and the derivative below must not move with `κ`.
-            let mu_pt = mu_dual(model, cov, theta, &z, usize::MAX, usize::MAX)?;
-            let mu: Vec<f64> = mu_pt.iter().map(|x| x.value).collect();
+            // check, and the derivative above must not move with `κ`.
             let base_eta: Vec<f64> = eta[..nb].iter().chain(k.iter()).copied().collect();
             let moved: Vec<f64> = base_eta
                 .iter()
@@ -225,6 +285,8 @@ impl MuFold {
                 .map(|(m, v)| if m < nb { v + 0.5 } else { *v })
                 .collect();
             for at in [base_eta.as_slice(), moved.as_slice()] {
+                #[cfg(any(test, feature = "test-support"))]
+                FOLD_CHECK_RUNS.with(|c| c.set(c.get() + 1));
                 let vals = prog.eval_var_slots_g(theta, at, cov, &slots);
                 for (m, (&(e, _, t), &p)) in spec.lines.iter().zip(&vals).enumerate() {
                     let want = inv(t, mu[m] + at.get(e).copied()?);
@@ -233,52 +295,45 @@ impl MuFold {
                     }
                 }
             }
-            for &i in &cands {
-                let d = mu_dual(model, cov, theta, &z, i, usize::MAX)?;
-                let mut here = Vec::new();
-                for (m, x) in d.iter().enumerate() {
-                    if !(x.value.is_finite() && x.grad[0].is_finite()) {
-                        return None;
-                    }
-                    if x.grad[0] != 0.0 {
-                        here.push((spec.lines[m].0, x.grad[0]));
-                    }
-                }
-                if pi == 0 {
-                    d1[i] = here;
-                } else if here.len() != d1[i].len()
-                    || here.iter().zip(&d1[i]).any(|(a, b)| a.0 != b.0 || !close(a.1, b.1))
-                {
-                    keep[i] = false;
-                }
-            }
         }
         // Where the fold holds at more than one point, the curvature it adds back
-        // ([`Self::d2`], read at the first point) must hold at all of them too.
+        // ([`Self::d2`], read at the first point) must hold at all of them too: per pair of θ
+        // sharing a line, once (`∂²μ/∂θ_i∂θ_j` is symmetric), while a candidate of it is kept.
         if points.pts.len() > 1 {
-            for (cov, k) in points.pts.iter().skip(1) {
-                let z = zero_at(k);
-                let (cov0, k0) = &points.pts[0];
-                let z0 = zero_at(k0);
-                for &i in &cands {
-                    for j in (0..n_th)
-                        .filter(|&j| spec.reach.iter().any(|r| r.contains(&i) && r.contains(&j)))
-                    {
-                        let a = mu_dual(model, cov, theta, &z, i, j)?;
-                        let b = mu_dual(model, cov0, theta, &z0, i, j)?;
+            let (cov0, k0) = &points.pts[0];
+            let z0 = zero_at(k0);
+            let share =
+                |i: usize, j: usize| spec.reach.iter().any(|r| r.contains(&i) && r.contains(&j));
+            for &i in &cands {
+                for j in (0..n_th).filter(|&j| share(i, j) && !(cand(j) && j < i)) {
+                    if !keep[i] && !(cand(j) && keep[j]) {
+                        continue;
+                    }
+                    let b = run(cov0, &z0, i, j)?;
+                    for (cov, k) in points.pts.iter().skip(1) {
+                        let a = run(cov, &zero_at(k), i, j)?;
                         if a.iter().zip(&b).any(|(x, y)| !close(x.hess[0][1], y.hess[0][1])) {
                             keep[i] = false;
-                            keep[j] = false;
+                            if cand(j) {
+                                keep[j] = false;
+                            }
+                            break;
                         }
                     }
                 }
             }
         }
-        for i in 0..n_th {
-            if !keep[i] {
-                d1[i].clear();
-            }
-        }
+        let d1: Vec<Vec<(usize, f64)>> = (0..n_th)
+            .map(|i| {
+                let g = g0[i].iter().filter(|_| keep[i]);
+                spec.lines
+                    .iter()
+                    .zip(g)
+                    .filter(|(_, &x)| x != 0.0)
+                    .map(|(l, &x)| (l.0, x))
+                    .collect()
+            })
+            .collect();
         (d1.iter().any(|d| !d.is_empty())).then_some(MuFold {
             d1,
             d2: std::cell::OnceCell::new(),
@@ -428,6 +483,10 @@ thread_local! {
     pub static BASIS_PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Axes (plan runs) the bases built on this thread carry in total.
     pub static BASIS_AXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Program runs the mu fold's per-subject check (`MuFold::at`) took on this thread.
+    pub static FOLD_CHECK_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Nanoseconds the mu fold's per-subject check took on this thread.
+    pub static FOLD_CHECK_NANOS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The worst relative gap the fold's adjoint check has seen on this thread.
     pub static FOLD_CHECK_WORST: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
 }
@@ -525,7 +584,16 @@ impl CovPlan<'_> {
             return direct();
         };
         let pop_is_model = std::ptr::eq(self.sc.pop_model, self.sc.model);
-        let fold = self.fold.as_ref().filter(|_| key.folds(pop_is_model));
+        // The fewest axes any fold leaves: the η slots where read, and the moved parameters no
+        // mu line can carry. At or above the directions the plan runs directly, fold or not,
+        // so the fold's check is not run for it.
+        let cands = &self.sc.model.indiv_param_partials.mu_fold.thetas;
+        let floor = if eta_up { n_eta } else { 0 }
+            + (0..n_par).filter(|&i| self.moved_param(m, i) && !cands.contains(&i)).count();
+        if floor >= m.n_dirs {
+            return direct();
+        }
+        let fold = self.mu_fold().filter(|_| key.folds(pop_is_model));
         let folds = |i: usize| fold.and_then(|f| f.of(i));
         // The axes: the η slots where read (or where a folded θ lands), and the parameter slots
         // some direction moves that the fold does not carry.
@@ -775,7 +843,7 @@ impl CovPlan<'_> {
             // along `∂μ/∂θ` — one sum two ways, equal to rounding. Any other route (a name the
             // parse did not see) shows as an O(1) gap, and the subject declines rather than
             // returning a Hessian without that route.
-            if let Some(f) = self.fold.as_ref().filter(|_| b.folded) {
+            if let Some(f) = self.mu_fold().filter(|_| b.folded) {
                 for i in 0..b.n_par.min(self.th.len()) {
                     let Some(d) = f.of(i) else { continue };
                     let gi = g[b.n_eta + i];
@@ -822,7 +890,7 @@ impl CovPlan<'_> {
                 }
             }
         }
-        let fold = self.fold.as_ref().filter(|_| b.folded);
+        let fold = self.mu_fold().filter(|_| b.folded);
         // The fold's second derivatives, formed here on first use (the curvature below).
         let fold_d2 = match fold {
             Some(f) => Some(f.d2(self.sc.model, &self.th)?),

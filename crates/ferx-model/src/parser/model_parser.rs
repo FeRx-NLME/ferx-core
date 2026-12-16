@@ -1842,21 +1842,18 @@ pub fn mu_fold_spec(
     if gathered || stmts.iter().any(|s| !matches!(s, Statement::Assign(..))) {
         return MuFoldSpec::default();
     }
-    // The BSV effects an expression reads. A κ (index `>= n_bsv`) adds on `P`'s link scale
-    // the same way for every occasion, so it moves no θ-direction: the fold's runtime check
-    // verifies the `η`-additivity and the θ-derivatives at each occasion's κ (#3638).
+    // The effects an expression reads, κ included.
     let etas_of = |expr: &Expression| {
         let mut set = std::collections::BTreeSet::new();
         visit_expr_nodes(expr, &mut |n| {
             if let Expression::Eta(i) = n {
-                if *i < n_bsv {
-                    set.insert(*i);
-                }
+                set.insert(*i);
             }
         });
         set
     };
-    // Names whose value depends on some η (through any chain of locals).
+    // Names whose value depends on some η or κ (through any chain of locals): a line reading
+    // one is refused, so a κ reaches a mu line only written on it.
     let mut eta_tainted: HashSet<String> = HashSet::new();
     for s in stmts {
         if let Statement::Assign(name, expr) = s {
@@ -1906,7 +1903,11 @@ pub fn mu_fold_spec(
         let Some(slot) = indiv_var_names.iter().position(|n| n.eq_ignore_ascii_case(var)) else {
             continue;
         };
-        if etas_of(expr).len() != 1 || local_eta || assigned != 1 {
+        // One BSV η per line. A κ (index `>= n_bsv`) written on the line may add on `P`'s
+        // link scale, the same way for every occasion, and so moves no θ-direction: the fold's
+        // runtime check verifies the `η`-additivity and the θ-derivatives at each occasion's
+        // κ (#3638).
+        if etas_of(expr).iter().filter(|&&i| i < n_bsv).count() != 1 || local_eta || assigned != 1 {
             continue;
         }
         lines.push((e, slot, transform));
@@ -35500,7 +35501,7 @@ pub struct IndivParamProgram {
 }
 
 impl IndivParamProgram {
-    #[cfg(any(test, feature = "test-support"))]
+    /// Whether a statement reads the `TIME` built-in (the mu fold declines then, #3638).
     pub(crate) fn reads_time_builtin(&self) -> bool {
         self.reads_time_builtin
     }

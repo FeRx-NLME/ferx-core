@@ -1501,7 +1501,7 @@ impl CovPlan<'_> {
                         Input::Param(i) => node_row[self.nx + (i - n_th)] += on[bb],
                     }
                 }
-                if let Some(f) = self.fold.as_ref() {
+                if let Some(f) = self.mu_fold() {
                     for i in 0..n_th {
                         if let Some(dd) = f.of(i) {
                             let sm: f64 = dd
@@ -1580,7 +1580,7 @@ impl CovPlan<'_> {
         // kernel's own η and x.
         let width = self.nx + self.nz + pn;
         let n_th = self.th.len();
-        let fold = self.fold.as_ref();
+        let fold = self.mu_fold();
         let mut out = vec![vec![0.0; width]; ny];
         for (y, row) in out.iter_mut().enumerate() {
             let mut on_axis = vec![0.0; n_ax];
