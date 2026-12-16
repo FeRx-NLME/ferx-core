@@ -3122,7 +3122,7 @@ fn test_slsqp_moves_on_mu_referenced_two_cpt_oral_cov() {
 
 /// Drives the `Optimizer::Bfgs` branch of `optimize_population` for a few
 /// outer iterations. Exercises `optimize_bfgs`, `bfgs_update`, and
-/// `backtracking_line_search_warm` end-to-end on a tiny 1-cpt IV problem
+/// `backtracking_line_search_probing` end-to-end on a tiny 1-cpt IV problem
 /// without running to convergence (fast, Tier-1).
 #[test]
 fn bfgs_optimizer_runs_and_improves_ofv() {
@@ -13145,13 +13145,14 @@ fn non_iov_model_is_handed_eta_hat_alone() {
         ("gn", WarmAnchor::FirstPass, gn_first_trial),
     ];
     for (label, anchor, run) in runs {
-        // NLopt predicts a BSV-only model's next start (#2549); the other two do not.
+        // NLopt and the built-in BFGS (its line-search probes, #3638) predict a BSV-only model's
+        // next start (#2549); Gauss-Newton does not.
         let counts = assert_next_pass_starts_at_previous_mode_or_prediction(
             label,
             fixture(),
             anchor,
             run,
-            label == "nlopt",
+            label != "gn",
         );
         assert_eq!(counts, WarmCounts { iov: 0, plain: 3 }, "warfarin {label}");
     }
@@ -18029,4 +18030,172 @@ fn a_mixture_takes_no_leg_pass() {
         );
         assert_eq!(*ran.borrow(), want, "mixture = {mixture}");
     }
+}
+
+// ── predicted line-search probes in the built-in BFGS loop (#3638) ───────
+
+/// `optimize_bfgs` on a fixture to convergence, with the probes' predicted starts on or off:
+/// the result and `(probes, predicted probes, reused accepted probes)`.
+fn bfgs_probe_run(
+    model: &CompiledModel, pop: &Population, opts: &FitOptions, predict: bool,
+) -> (OuterResult, (usize, usize, usize)) {
+    let opts = FitOptions { outer_maxiter: 60, ..opts.clone() };
+    let _off = (!predict).then(ProbePredictOff::new);
+    BFGS_PROBE_STATS.with(|c| c.set((0, 0, 0)));
+    let declines = OuterFdDeclineLog::new(pop.subjects.len());
+    let result = optimize_bfgs(model, pop, &model.default_params, &opts, &declines, None);
+    (result, BFGS_PROBE_STATS.with(|c| c.get()))
+}
+
+/// Where the warm-start predictor serves, the probes start from a prediction and the
+/// gradient pass reuses the accepted probe's modes; the `Optimizer::Bfgs` fit lands where the
+/// old path does. (`bfgs_gradient_pass_starts_at_the_accepted_probes_modes` covers L-BFGS.)
+#[test]
+fn bfgs_line_search_predicts_probes_and_reuses_the_accepted_one() {
+    for (src, label) in [
+        (include_str!("../../examples/warfarin.ferx"), "closed form"),
+        (include_str!("../../examples/warfarin_ode.ferx"), "ode"),
+    ] {
+        let (model, pop, opts) = load_iov_fixture(src, "data/warfarin.csv", 12);
+        let opts = FitOptions { method: EstimationMethod::FoceI, interaction: true, ..opts };
+        assert_eq!(model.n_kappa, 0, "{label}: fixture precondition");
+        let (old, old_stats) = bfgs_probe_run(&model, &pop, &opts, false);
+        let (new, (probes, predicted, reused)) = bfgs_probe_run(&model, &pop, &opts, true);
+        assert_eq!(old_stats.1 + old_stats.2, 0, "{label}: the switch off predicts nothing");
+        assert!(old.converged && new.converged, "{label}: {:?} {:?}", old.warnings, new.warnings);
+        // A converging last iteration stops before its line search, so it runs no probe; and
+        // a probe has no prediction while the incumbent has no mode response.
+        assert!(probes + 1 >= new.n_iterations, "{label}: a probe per accepted step at least");
+        assert!(predicted > 0 && predicted <= probes, "{label}: predicted {predicted} of {probes}");
+        assert!(reused > 0 && reused <= new.n_iterations, "{label}: reused {reused}");
+        assert!(
+            (old.ofv - new.ofv).abs() < 1e-5 * (1.0 + old.ofv.abs()),
+            "{label}: OFV {} vs {}",
+            old.ofv,
+            new.ofv
+        );
+        for (a, b) in old.params.theta.iter().zip(&new.params.theta) {
+            assert!((a - b).abs() < 1e-3 * (1.0 + a.abs()), "{label}: theta {a} vs {b}");
+        }
+    }
+}
+
+/// The mechanism behind the reuse counter: after an accepted predicted probe, the gradient
+/// pass at that step starts at the probe's own returned modes, bit for bit, for every subject,
+/// once per reuse, under both `Optimizer::Bfgs` and `Optimizer::Lbfgs`. A gradient pass started
+/// from a fresh prediction or from the incumbent's modes fails it.
+#[test]
+fn bfgs_gradient_pass_starts_at_the_accepted_probes_modes() {
+    use crate::estimation::inner_optimizer::record_inner_solves;
+    use std::collections::BTreeSet;
+    let (model, pop, opts) =
+        load_iov_fixture(include_str!("../../examples/warfarin.ferx"), "data/warfarin.csv", 8);
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    for optimizer in [Optimizer::Bfgs, Optimizer::Lbfgs] {
+        let opts = FitOptions {
+            optimizer,
+            method: EstimationMethod::FoceI,
+            interaction: true,
+            outer_maxiter: 6,
+            ..opts.clone()
+        };
+        let ((_, (_, predicted, reused)), rec) = on_one_thread(|| {
+            record_inner_solves(|| {
+                BFGS_PROBE_STATS.with(|c| c.set((0, 0, 0)));
+                let declines = OuterFdDeclineLog::new(pop.subjects.len());
+                let r = optimize_bfgs(&model, &pop, &model.default_params, &opts, &declines, None);
+                (r, BFGS_PROBE_STATS.with(|c| c.get()))
+            })
+        });
+        assert!(
+            predicted > 0 && reused > 0,
+            "{optimizer:?}: predicted {predicted}, reused {reused}"
+        );
+        let probe_passes: BTreeSet<usize> = rec.predictions.iter().map(|p| p.pass).collect();
+        let pass = |k: usize| -> Vec<_> { rec.passes.iter().filter(|p| p.pass == k).collect() };
+        let mut started_at_probe = 0;
+        for &p in &probe_passes {
+            let q = p + 1;
+            if probe_passes.contains(&q) {
+                continue; // the probe was rejected: the next pass is the next probe
+            }
+            let (probe, next) = (pass(p), pass(q));
+            if next.len() != pop.subjects.len() {
+                continue;
+            }
+            assert_eq!(probe.len(), pop.subjects.len(), "{optimizer:?}: probe pass {p}");
+            if probe
+                .iter()
+                .zip(&next)
+                .all(|(a, b)| b.init.as_deref().map(bits) == Some(bits(&a.eta)))
+            {
+                started_at_probe += 1;
+            }
+        }
+        assert_eq!(
+            started_at_probe, reused,
+            "{optimizer:?}: gradient passes started at the accepted probe's modes"
+        );
+    }
+}
+
+/// Outside the predictor's scope (IOV) the probes start from the previous mode and nothing is
+/// reused, exactly as before: the same fit bit for bit with the switch on or off.
+#[test]
+fn bfgs_line_search_is_unchanged_where_the_predictor_does_not_serve() {
+    let src = include_str!("../../examples/warfarin_iov.ferx");
+    let (model, pop, opts) = load_iov_fixture(src, "data/warfarin_iov.csv", 6);
+    assert!(model.n_kappa > 0, "fixture precondition: IOV");
+    let opts = FitOptions { outer_maxiter: 8, ..opts };
+    let (off, off_stats) = bfgs_probe_run(&model, &pop, &opts, false);
+    let (on, on_stats) = bfgs_probe_run(&model, &pop, &opts, true);
+    assert!(on_stats.0 > 0, "probes ran");
+    assert_eq!((on_stats.1, on_stats.2), (0, 0), "no prediction, no reuse");
+    assert_eq!(on_stats, off_stats);
+    assert_eq!(on.ofv.to_bits(), off.ofv.to_bits());
+}
+
+/// The NLopt path never reaches the BFGS loop's probes: its counters stay untouched.
+#[test]
+fn nlopt_does_not_touch_the_bfgs_probe_counters() {
+    let (model, pop, opts) =
+        load_iov_fixture(include_str!("../../examples/warfarin.ferx"), "data/warfarin.csv", 6);
+    let opts = FitOptions { optimizer: Optimizer::NloptLbfgs, outer_maxiter: 5, ..opts };
+    BFGS_PROBE_STATS.with(|c| c.set((7, 7, 7)));
+    let off = {
+        let _off = ProbePredictOff::new();
+        optimize_population(&model, &pop, &model.default_params, &opts)
+    };
+    let on = optimize_population(&model, &pop, &model.default_params, &opts);
+    assert_eq!(BFGS_PROBE_STATS.with(|c| c.get()), (7, 7, 7));
+    assert_eq!(on.ofv.to_bits(), off.ofv.to_bits());
+}
+
+/// The accepted probe's own EBEs come back with its step, and a rejected probe's do not.
+#[test]
+fn line_search_returns_the_accepted_probes_solved_modes() {
+    let bounds = PackedBounds { lower: vec![-10.0], upper: vec![10.0] };
+    // f(x) = x², from x = 1 along d = -4: α = 1 lands at -3 and α = 0.5 at -1 (both rejected),
+    // α = 0.25 at 0 (accepted).
+    let mut seen = Vec::new();
+    let (alpha, solved) = backtracking_line_search_probing(
+        &[1.0],
+        &[-4.0],
+        &[2.0],
+        1.0,
+        &bounds,
+        &mut |x: &[f64]| {
+            seen.push(x[0]);
+            (x[0] * x[0], Some(vec![DVector::from_element(1, x[0])]))
+        },
+    );
+    assert_eq!(alpha, 0.25);
+    assert_eq!(seen, vec![-3.0, -1.0, 0.0]);
+    assert_eq!(solved.expect("kept")[0][0], 0.0);
+    // No descent: no probe runs.
+    let (alpha, solved) =
+        backtracking_line_search_probing(&[1.0], &[4.0], &[2.0], 1.0, &bounds, &mut |_| {
+            panic!("no probe at a non-descent direction")
+        });
+    assert_eq!((alpha, solved.is_none()), (0.0, true));
 }

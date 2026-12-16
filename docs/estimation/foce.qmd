@@ -1233,6 +1233,16 @@ that grows with the node grid, while the inner work the prediction saves does no
 and 1.2× under the Gauss–Newton anchor, for 0.026 and 0.013 OFV, and on the `pk1` AGQ-3 fits
 0.88–1.02× for none.
 
+### Predicted line-search probes {#predicted-line-search-probes}
+
+The built-in BFGS and L-BFGS loops (`Optimizer::Bfgs` and `Optimizer::Lbfgs`, reachable from the
+Rust API only: the model-file keywords `bfgs` and `lbfgs` select NLopt L-BFGS, which this does not
+change) predict the starts of their line-search probes the same way, from the incumbent's
+mode response ([#3638](https://github.com/FeRx-NLME/ferx-core/issues/3638)). The accepted probe's
+modes then start the gradient pass at that step, which adds only the gradient instead of solving
+the same point a second time. A model outside the predictor's scope keeps the previous-mode
+probes, and `FERX_PROBE_PREDICT=0` restores them everywhere.
+
 ### The final inner loop {#final-inner-loop}
 
 When the outer optimizer stops, ferx restores the best point it saw
