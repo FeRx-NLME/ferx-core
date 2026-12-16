@@ -5393,7 +5393,11 @@ pub fn parse_full_model_with(
                         let synth = format!("{GAP_CLOCK_SYNTH_PREFIX}{cmt}");
                         let i =
                             indiv_var_names.iter().position(|n| *n == synth).expect("pushed above");
-                        crate::ode::GapClock { cmt, slot: ode_slot_map[i] }
+                        crate::ode::GapClock {
+                            cmt,
+                            slot: ode_slot_map[i],
+                            chz_state: chz_state_map[&cmt],
+                        }
                     })
                     .collect();
         }

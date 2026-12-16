@@ -4213,6 +4213,8 @@ pub(crate) struct GapClock {
     pub(crate) cmt: usize,
     /// The PK slot the `[odes]` RHS reads the last record time from.
     pub(crate) slot: usize,
+    /// The state slot of the endpoint's cumulative-hazard accumulator.
+    pub(crate) chz_state: usize,
 }
 
 /// ODE specification for a model
@@ -10524,6 +10526,11 @@ pub(crate) fn ode_walk_chz_thresholds(
     // Apply-once masks (#1186) — same ownership as the dense solve's pair.
     let mut seed_applied = vec![false; subject.doses.len()];
     let mut applied = vec![false; subject.doses.len()];
+    // A gap clock on this accumulator (#3507) restarts at each crossing the walk draws, not at
+    // the subject's recorded events: its anchor is the last crossing (written clock), `0`
+    // before the first. The segment boundary writes the recorded one, so it is overwritten.
+    let gap_slot = ode.gap_clocks().iter().find(|g| g.chz_state == chz_state).map(|g| g.slot);
+    let mut gap_anchor = 0.0;
 
     for w in break_times.windows(2) {
         let (t_start, t_end) = (w[0], w[1]);
@@ -10555,6 +10562,9 @@ pub(crate) fn ode_walk_chz_thresholds(
             &mut seed_applied,
             &mut applied,
         );
+        if let Some(slot) = gap_slot {
+            ext_params[slot] = gap_anchor;
+        }
 
         let autonomous = segment_autonomous(ode, &prepared, forcings.gated.is_empty());
         let force = forcing_adder(
@@ -10576,12 +10586,12 @@ pub(crate) fn ode_walk_chz_thresholds(
 
         // The absolute CHZ threshold is held across segments — `u[chz_state]`
         // accumulates continuously, so a crossing in any segment is the event.
-        let search = |u: &mut [f64], from: f64, to: f64, threshold: f64| {
+        let search = |u: &mut [f64], from: f64, to: f64, threshold: f64, ext_params: &[f64]| {
             solve_ode_until_threshold_labelled(
                 &wrapped_rhs,
                 u,
                 (from, to),
-                &ext_params,
+                ext_params,
                 &opts,
                 chz_state,
                 threshold,
@@ -10591,7 +10601,7 @@ pub(crate) fn ode_walk_chz_thresholds(
         let mut from = t_start;
         let mut u_from = u.clone();
         loop {
-            match search(&mut u, from, t_end, threshold) {
+            match search(&mut u, from, t_end, threshold, &ext_params) {
                 ThresholdCrossing::Crossed(t) => {
                     threshold = match on_cross(t) {
                         Some(next) => next,
@@ -10600,10 +10610,15 @@ pub(crate) fn ode_walk_chz_thresholds(
                     // `u` is unspecified at a crossing: integrate `from → t` again, with no
                     // threshold to stop at, for the state the next search starts from.
                     u.copy_from_slice(&u_from);
-                    if let ThresholdCrossing::Failed(why) = search(&mut u, from, t, f64::INFINITY) {
+                    let to_t = search(&mut u, from, t, f64::INFINITY, &ext_params);
+                    if let ThresholdCrossing::Failed(why) = to_t {
                         return Err(why);
                     }
                     (from, u_from) = (t, u.clone());
+                    if let Some(slot) = gap_slot {
+                        gap_anchor = t - subject.segment_time_offset(t);
+                        ext_params[slot] = gap_anchor;
+                    }
                 }
                 // `u` advanced (in the cumulative frame, if any): carry it into the next segment.
                 ThresholdCrossing::ReachedEnd => {

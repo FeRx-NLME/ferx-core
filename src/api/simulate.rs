@@ -192,12 +192,10 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
 ///
 /// **Repeated events (RTTE, `type = rtte`, Slice 3.3)** are simulated as a recurrent
 /// stream: by `simulate_rtte_stream` for an analytic hazard, by `simulate_ode_rtte_stream`
-/// for an ODE-accumulated one (clock-forward, #3224). Several preconditions are
+/// for an ODE-accumulated one (#3224; under `clock = reset` its gap clock `TSLE` restarts at
+/// each drawn crossing, #3507). Several preconditions are
 /// *user-fixable* and would otherwise corrupt the stream silently, so they are rejected
 /// here (a clean `Err` from every `simulate*` entry point):
-/// - **`clock = reset` with an ODE-accumulated hazard** is refused: `fit()` scores it, its
-///   gap clock `TSLE` restarting at each record (#3507), but the threshold walk does not yet
-///   restart that clock at each drawn crossing;
 /// - a **finite, positive horizon** is required — the recurrent stream is generated up
 ///   to that administrative window; there is no implicit one;
 /// - **left truncation** (`entry_time > 0`) *is* supported (#740): the stream is drawn on
@@ -271,25 +269,6 @@ pub(crate) fn validate_tte_simulatable(
         matches!(e, EndpointLikelihood::Tte { recurrence: TteRecurrence::Repeated { .. }, .. })
     });
     if has_rtte {
-        // `fit()` scores this pairing; the threshold walk does not restart `TSLE` at a drawn
-        // crossing yet (#3507).
-        if let Some(cmt) = model.endpoints.iter().find_map(|(c, e)| {
-            matches!(
-                e,
-                EndpointLikelihood::Tte {
-                    recurrence: TteRecurrence::Repeated { clock: crate::types::RtteClock::Reset },
-                    hazard: HazardSpec::OdeAccumulated { .. },
-                    ..
-                }
-            )
-            .then_some(*c)
-        }) {
-            return Err(tte_not_simulatable(format!(
-                "CMT={cmt}: simulating repeated events under `clock = reset` with an \
-                 ODE-accumulated `hazard = ...` is not supported (#3507). Use `clock = forward`, \
-                 or an analytic `family` hazard for gap-time events."
-            )));
-        }
         // A finite, positive administrative horizon bounds the recurrent stream.
         match horizon {
             Some(h) if h.is_finite() && h > 0.0 => {}

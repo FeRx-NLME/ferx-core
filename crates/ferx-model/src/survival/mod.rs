@@ -1450,15 +1450,12 @@ pub fn simulate_tte_reporting<R: rand::Rng>(
                 let params = param_fn(theta, eta, &subject.covariates);
                 simulate_rtte_stream(*family, &params, clock, entry, &rows, rng, results, warnings);
             }
-            (HazardSpec::OdeAccumulated { chz_state }, RtteClock::Forward) => {
+            // Either clock: a clock-reset hazard's gap clock restarts inside the walk (#3507).
+            (HazardSpec::OdeAccumulated { chz_state }, _) => {
                 simulate_ode_rtte_stream(
                     model, subject, theta, eta, *chz_state, &rows, rng, results, warnings,
                 );
             }
-            (HazardSpec::OdeAccumulated { .. }, RtteClock::Reset) => panic!(
-                "CMT={cmt}: clock-reset RTTE with an ODE-accumulated hazard reached simulation; \
-                 `validate_tte_simulatable` refuses it, so this is unreachable"
-            ),
         }
         return;
     }

@@ -6,7 +6,7 @@
 //! numbers. Exponential is a constant hazard; Weibull (shape 1.5) varies in time through `TIME`.
 //! Left truncation is twinned too, and so is `simulate()`'s recurrent stream (#3224).
 //! #3507: `clock = reset` with an ODE hazard reading the gap clock `TSLE`, against the analytic
-//! `family = weibull, clock = reset`.
+//! `family = weibull, clock = reset`: the fit and `simulate()`'s stream.
 //!
 //! Tier 2 (the converged pairs: Tier 3).
 
@@ -311,6 +311,35 @@ mod pkrtte_ode {
         let gap = ofv(WEIBULL_GAP[3], "reset");
         eprintln!("forward {forward:.6}, gap clock {gap:.6}");
         assert!(gap.is_finite() && (gap - forward).abs() > 1.0, "{gap} vs {forward}");
+    }
+
+    /// #3507: `simulate()` restarts the gap clock at each crossing it draws. On the Weibull twin
+    /// it draws the analytic clock-reset stream event for event: the same rows, flags and times
+    /// to the solve's tolerance. A walk that kept the recorded events' clock, or never restarted
+    /// it, draws the clock-forward stream instead, which the last assertion tells apart.
+    #[test]
+    fn simulating_the_gap_clock_draws_the_clock_reset_stream() {
+        let [params, indiv, family, hazard] = WEIBULL_GAP;
+        let sim = |ode: bool, hazard: &str| {
+            let src = model_on(params, indiv, family, hazard, ode, "reset");
+            simulate(&src, GAP_DATA, ode.then_some(1e-10))
+        };
+        let a = sim(false, hazard);
+        let o = sim(true, hazard);
+        let events = a.iter().filter(|r| r.2).count();
+        assert!(events > 100, "{events} events: the streams recur");
+        assert_eq!(a.len(), o.len(), "the same number of rows");
+        let mut worst = 0.0_f64;
+        for (x, y) in a.iter().zip(&o) {
+            assert_eq!((&x.0, x.2), (&y.0, y.2), "row {x:?} vs {y:?}");
+            assert!(x.1.is_finite() && y.1.is_finite(), "{x:?} vs {y:?}");
+            worst = worst.max((x.1 - y.1).abs());
+        }
+        eprintln!("{events} events over {} rows, worst |Δt| {worst:.2e}", a.len());
+        // Measured (macOS arm64): worst |Δt| 9.73e-7 over 264 events, under `BOUND_SIM_T`.
+        assert!(worst < BOUND_SIM_T, "worst |Δt| {worst:.2e}");
+        let forward = sim(true, WEIBULL[3]);
+        assert_ne!(forward, o, "the restarting clock draws another stream");
     }
 
     const GAP_DATA: &str = "rtte_weibull_reset.csv";
