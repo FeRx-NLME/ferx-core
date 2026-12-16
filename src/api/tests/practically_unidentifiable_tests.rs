@@ -10,10 +10,18 @@
 //! the log-SE threshold, the loading share that names a THETA, and the THETAs it examines
 //! (free, log-packed, finite block, the THETA block only).
 
-use crate::types::{test_helpers::bare_params, ModelParameters, OmegaMatrix, WarningCode};
+use crate::types::{
+    test_helpers::bare_params, ModelParameters, OmegaMatrix, ThetaTransform, WarningCode,
+    WarningEntry,
+};
 use nalgebra::{DMatrix, DVector};
 
-use super::postfit::practically_unidentifiable_warning as warn;
+use super::postfit::practically_unidentifiable_warning;
+
+/// The warning for a model that uses every THETA on its natural scale.
+fn warn(cov: Option<&DMatrix<f64>>, p: &ModelParameters) -> Option<(String, WarningEntry)> {
+    practically_unidentifiable_warning(cov, p, &[])
+}
 
 /// `n` free, log-packed THETAs `TH1..THn`.
 fn params(n: usize) -> ModelParameters {
@@ -158,7 +166,7 @@ fn loading_share_names_the_theta_that_make_up_the_direction() {
 }
 
 /// Coordinates outside the examined block never warn, however large their variance: an
-/// identity-packed THETA (negative lower bound), a fixed one, and a coordinate past the
+/// identity-packed THETA (negative lower bound) not used on the log scale, a fixed one, and a coordinate past the
 /// THETAs (here Ω's). A non-finite entry in the block silences the whole detector rather
 /// than reporting from a spectrum it cannot compute.
 #[test]
@@ -176,6 +184,17 @@ fn only_free_log_packed_theta_with_finite_variance_are_examined() {
     assert!(warn(Some(&big), &p).is_none(), "fixed");
     p.theta_fixed[0] = true;
     assert!(warn(Some(&big), &p).is_none(), "every THETA fixed: an empty block");
+
+    // An identity-packed THETA the model uses on the log scale (`exp(THETA)`) is examined:
+    // its coordinate is already a log (#3659 review r1). A logit-scale one is not.
+    let mut p = params(2);
+    p.theta_lower[1] = f64::NEG_INFINITY;
+    let log_scale = [ThetaTransform::Identity, ThetaTransform::Log];
+    let (_, e) = practically_unidentifiable_warning(Some(&big), &p, &log_scale)
+        .expect("a log-scale THETA is examined");
+    assert_eq!(e.details.unwrap()["parameters"], serde_json::json!(["TH2"]));
+    let logit = [ThetaTransform::Identity, ThetaTransform::Logit];
+    assert!(practically_unidentifiable_warning(Some(&big), &p, &logit).is_none(), "logit");
 
     let omega = DMatrix::from_diagonal(&DVector::from_vec(vec![0.01, 0.01, 100.0]));
     assert!(warn(Some(&omega), &params(2)).is_none(), "Ω's coordinate is past the THETAs");
@@ -219,4 +238,62 @@ fn fit_warns_on_a_product_only_the_data_determine() {
         .find(|w| w.category == WarningCode::PracticallyUnidentifiable)
         .unwrap_or_else(|| panic!("no warning in {:#?}", r.warnings));
     assert_eq!(w.details.as_ref().unwrap()["parameters"], serde_json::json!(["TVCL", "TVF"]));
+}
+
+/// `run_covariance` replaces the matrix, so the fit's SE-derived warnings describe one that is
+/// gone (#3659 review r1): the refresh drops every one of them, keeps every other warning,
+/// and re-derives them from the matrix and SEs now on the result.
+#[test]
+fn se_derived_warnings_are_rederived_from_the_current_matrix() {
+    use super::postfit::{rebuild_warnings_structured, refresh_se_derived_warnings};
+    let p = params(3);
+    let model = crate::types::test_helpers::bare_model(p.clone());
+    let stale = [
+        "Practically unidentifiable: the data do not determine TH9 (stale).",
+        "High relative standard error (RSE > 50%): TH9 (900.0%). Stale.",
+        "Highly correlated parameter pair(s) (|r| >= 0.95): TH8 ~ TH9 (0.99). Stale.",
+    ];
+    let other = "An unrelated note the refresh must keep.";
+    let mut fit = crate::types::test_helpers::minimal_fit_result();
+    fit.warnings = stale.iter().map(|s| s.to_string()).chain([other.to_string()]).collect();
+    rebuild_warnings_structured(&mut fit);
+    let codes = |f: &crate::types::FitResult| {
+        f.warnings_structured.iter().map(|e| e.category).collect::<Vec<_>>()
+    };
+    assert!(codes(&fit).contains(&WarningCode::PracticallyUnidentifiable), "the control");
+
+    // A well-determined matrix: all three stale ones go, nothing new comes, the note stays.
+    fit.covariance_matrix = Some(DMatrix::identity(3, 3) * 0.01);
+    fit.se_theta = Some(vec![0.1, 0.2, 0.05]);
+    refresh_se_derived_warnings(&model, &p, &mut fit);
+    rebuild_warnings_structured(&mut fit);
+    assert_eq!(fit.warnings, vec![other.to_string()]);
+    assert_eq!(fit.warnings_structured.len(), 1, "{:?}", codes(&fit));
+
+    // A matrix with TH2 undetermined and TH1 ~ TH3 at r = 0.99, and TH1 at RSE 90 %: each
+    // of the three is derived from what is on the result now.
+    fit.covariance_matrix = Some(DMatrix::from_row_slice(
+        3,
+        3,
+        &[0.01, 0.0, 0.0099, 0.0, 100.0, 0.0, 0.0099, 0.0, 0.01],
+    ));
+    fit.se_theta = Some(vec![0.9, 0.2, 0.05]);
+    refresh_se_derived_warnings(&model, &p, &mut fit);
+    rebuild_warnings_structured(&mut fit);
+    for code in [
+        WarningCode::InflatedRse,
+        WarningCode::HighCorrelation,
+        WarningCode::PracticallyUnidentifiable,
+    ] {
+        let n = codes(&fit).iter().filter(|&&c| c == code).count();
+        assert_eq!(n, 1, "{code:?} in {:?}", fit.warnings);
+    }
+    let e = fit
+        .warnings_structured
+        .iter()
+        .find(|e| e.category == WarningCode::PracticallyUnidentifiable)
+        .expect("checked above");
+    assert_eq!(e.details.as_ref().unwrap()["parameters"], serde_json::json!(["TH2"]));
+    assert_eq!(fit.warnings.len(), 4, "the three and the note: {:?}", fit.warnings);
+    assert!(fit.warnings.iter().any(|w| w == other));
 }

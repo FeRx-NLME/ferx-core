@@ -422,8 +422,10 @@ parameters that only enter the predictions through their ratio. The optimizer st
 somewhere on a flat ridge of the objective. The estimate is then arbitrary, and its RSE is
 very large.
 
-After the covariance step, ferx examines the covariance of the THETAs with a lower bound
-≥ 0, on the log scale where the optimizer estimates them. A combination with a standard
+After the covariance step, ferx examines the covariance of the THETAs it estimates on the
+log scale: those with a lower bound ≥ 0, which the optimizer estimates as `log θ`, and
+log-scale THETAs such as `LCL` in `CL = exp(LCL) * exp(ETA_CL)`. A partner among the other
+parameters (a covariate effect, an Ω or a σ) is not named. A combination with a standard
 error above 1 there (the data do not determine it to within a factor of e, about an RSE of
 100 % or more) gives the `practically_unidentifiable` warning
 ([warning codes](warnings.qmd#codes-identifiability)). The warning names the THETAs that make

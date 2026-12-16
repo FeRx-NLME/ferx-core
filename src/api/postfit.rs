@@ -3485,21 +3485,26 @@ struct WeakDirection {
     loadings: Vec<(usize, f64)>,
 }
 
-/// The weak directions of `cov`'s block of free, log-packed THETAs, largest standard error
+/// The weak directions of `cov`'s block of free, log-scale THETAs, largest standard error
 /// first. Empty without a covariance, or when the block has a non-finite entry.
 ///
-/// Only log-packed THETAs (`theta_lower >= 0`) are examined: their packed coordinate is
-/// `log θ`, so a standard error there is a relative one in every coordinate alike and the
-/// eigenvalues of the block compare across THETAs. An identity-packed THETA's coordinate
-/// carries its own unit.
-fn weak_directions(cov: Option<&DMatrix<f64>>, params: &ModelParameters) -> Vec<WeakDirection> {
+/// Only THETAs whose packed coordinate is a log are examined: a log-packed one
+/// (`theta_lower >= 0`, coordinate `log θ`), and an identity-packed one the model uses on the
+/// log scale (`transform[i]` is [`ThetaTransform::Log`], `exp(THETA)`; #3659 review r1). A
+/// standard error there is a relative one in every coordinate alike, so the eigenvalues of
+/// the block compare across THETAs. Any other identity-packed THETA's coordinate carries its
+/// own unit; a partner of the block among those, or among Ω and σ, is not named.
+fn weak_directions(
+    cov: Option<&DMatrix<f64>>, params: &ModelParameters, transform: &[ThetaTransform],
+) -> Vec<WeakDirection> {
     let Some(cov) = cov else {
         return Vec::new();
     };
     let idx: Vec<usize> = (0..params.theta.len().min(cov.nrows()))
         .filter(|&i| {
             !params.theta_fixed.get(i).copied().unwrap_or(false)
-                && crate::estimation::parameterization::theta_packs_log(params.theta_lower[i])
+                && (crate::estimation::parameterization::theta_packs_log(params.theta_lower[i])
+                    || transform.get(i) == Some(&ThetaTransform::Log))
         })
         .collect();
     let block = DMatrix::from_fn(idx.len(), idx.len(), |a, b| cov[(idx[a], idx[b])]);
@@ -3534,9 +3539,9 @@ fn weak_directions(cov: Option<&DMatrix<f64>>, params: &ModelParameters) -> Vec<
 /// weak direction ([`weak_directions`]). Names the THETAs that make up the weak directions,
 /// in THETA order, and the remedies.
 pub(crate) fn practically_unidentifiable_warning(
-    cov: Option<&DMatrix<f64>>, params: &ModelParameters,
+    cov: Option<&DMatrix<f64>>, params: &ModelParameters, transform: &[ThetaTransform],
 ) -> Option<(String, WarningEntry)> {
-    let dirs = weak_directions(cov, params);
+    let dirs = weak_directions(cov, params, transform);
     let worst = dirs.first()?.log_se;
     let name = |i: usize| params.theta_names[i].clone();
     let mut named: Vec<usize> = dirs.iter().flat_map(|d| d.loadings.iter().map(|l| l.0)).collect();
@@ -3601,6 +3606,37 @@ pub(crate) fn practically_unidentifiable_warning(
     });
     let entry = warning_entry(WarningCode::PracticallyUnidentifiable, msg.clone(), Some(details));
     Some((msg, entry))
+}
+
+/// The codes of the post-fit warnings read off the covariance matrix and the standard errors.
+const SE_DERIVED_CODES: [WarningCode; 3] = [
+    WarningCode::InflatedRse,
+    WarningCode::HighCorrelation,
+    WarningCode::PracticallyUnidentifiable,
+];
+
+/// Replaces `out`'s SE-derived warnings ([`SE_DERIVED_CODES`]) by those of its current
+/// covariance matrix and standard errors, with the helpers `fit_inner` calls: after
+/// `run_covariance` swaps the matrix, the fit's own ones describe a matrix that is gone
+/// (#3659 review r1). Their structured entries follow at the next
+/// [`rebuild_warnings_structured`], which keys the entries by message.
+pub(crate) fn refresh_se_derived_warnings(
+    model: &CompiledModel, params: &ModelParameters, out: &mut FitResult,
+) {
+    out.warnings.retain(|w| !SE_DERIVED_CODES.contains(&classify_warning(w).category));
+    let fresh = [
+        inflated_rse_warning(&out.se_theta, params),
+        high_correlation_warning(out),
+        practically_unidentifiable_warning(
+            out.covariance_matrix.as_ref(),
+            params,
+            &model.theta_transform,
+        ),
+    ];
+    for (msg, entry) in fresh.into_iter().flatten() {
+        out.warnings.push(msg);
+        out.warnings_structured.push(entry);
+    }
 }
 
 /// Absolute correlation above which a parameter pair is flagged as

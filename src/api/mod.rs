@@ -124,8 +124,8 @@ pub(crate) use postfit::{
     nonfinite_objective_warning, ode_solver_diagnostics_warning,
     practically_unidentifiable_warning, probe_nlopt_algorithms, profiled_bound_report,
     rebuild_warnings_structured, refresh_held_at_bound_report, refresh_profiled_bound_report,
-    report_resolved_levels, resolve_covariance_status, resolve_sir_fallback,
-    runaway_guard_warning_for, sir_unavailable_warning, solver_stats_scope,
+    refresh_se_derived_warnings, report_resolved_levels, resolve_covariance_status,
+    resolve_sir_fallback, runaway_guard_warning_for, sir_unavailable_warning, solver_stats_scope,
     stalled_at_init_warning, with_solver_stats, ContributionSource, SolverStatsPhase,
 };
 #[cfg(test)]

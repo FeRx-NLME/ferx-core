@@ -3664,9 +3664,11 @@ fn fit_inner(
     }
     // Combinations of THETAs the covariance says the data do not determine, with the
     // remedies (#3657).
-    if let Some((msg, entry)) =
-        practically_unidentifiable_warning(result.covariance_matrix.as_ref(), &result.params)
-    {
+    if let Some((msg, entry)) = practically_unidentifiable_warning(
+        result.covariance_matrix.as_ref(),
+        &result.params,
+        &model.theta_transform,
+    ) {
         warnings.push(msg);
         native_warnings.push(entry);
     }
