@@ -33,6 +33,8 @@ pub mod fixed;
 pub mod matrix;
 #[path = "kernel_jit_loop.rs"]
 pub mod ode_loop;
+#[path = "kernel_jit_reach.rs"]
+pub mod reach;
 #[cfg(any(test, feature = "test-support"))]
 pub use ode_loop::{REPLAYED, REPLAY_FROM_FULL};
 #[cfg(test)]
@@ -4997,6 +4999,9 @@ impl Recording {
         let lanes = layout.lanes();
         let n_regs = self.n_regs as usize;
         let masks = direction_masks(&self.code, n_regs, &self.eta_regs, self.dense);
+        if reach::enabled() && self.ode {
+            reach::analyse(&self.code, n_regs, &self.eta_regs, &self.loops, &self.outs, n_eta);
+        }
         let is_input = |f: &Flat| matches!(f, Flat::LoadState { .. } | Flat::LoadParam { .. });
         // Slots: η, θ, then outputs as they appear.
         const NONE: u32 = u32::MAX;

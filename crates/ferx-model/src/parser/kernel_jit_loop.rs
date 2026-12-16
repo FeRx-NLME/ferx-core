@@ -43,6 +43,10 @@ pub struct LoopBody {
     reads: Box<[bool]>,
     /// Per output the variable it is, when the body passes that variable through unchanged.
     copy_of: Box<[Option<u32>]>,
+    /// Per output the inputs (variables, then captures, as a bitset over the body's inputs) its
+    /// value can depend on: the body's structural Jacobian, for the counts diagnostic
+    /// ([`reach_diag`]). Empty unless the diagnostic is on.
+    deps: Box<[Box<[u64]>]>,
 }
 
 /// A method's step as bodies: `start` and `step`, `[u, carried, t, dt] → carried`, and
@@ -89,7 +93,41 @@ pub struct LoopSpec {
     tables: OnceLock<Arc<LoopTables>>,
 }
 
+/// A right-hand side's structure: per state the states, and the captures, its derivative reads.
+pub(super) type RhsStructure = (Vec<Vec<usize>>, Vec<Vec<usize>>);
+
 impl LoopSpec {
+    /// The right-hand side's structure for the counts diagnostic: the states each state's
+    /// derivative depends on, and the captures it depends on (indices into the call's captures).
+    /// `None` unless the diagnostic is on.
+    pub(super) fn rhs_structure(&self) -> Option<RhsStructure> {
+        let b = &self.rhs;
+        if b.deps.len() < self.n {
+            return None;
+        }
+        let bit = |d: &[u64], j: usize| d[j / 64] >> (j % 64) & 1 == 1;
+        let states = (0..self.n).map(|i| (0..self.n).filter(|&j| bit(&b.deps[i], j)).collect());
+        let caps = (0..self.n).map(|i| {
+            // Inputs are the variables (`n` states, then the clock), then the captures.
+            (0..b.caps.len())
+                .filter(|&c| bit(&b.deps[i], b.n_vars + c))
+                .map(|c| b.caps[c])
+                .collect()
+        });
+        Some((states.collect(), caps.collect()))
+    }
+    /// The states the call carries.
+    pub(super) fn n_state(&self) -> usize {
+        self.n
+    }
+    /// Whether the call has moving switches, whose jumps the diagnostic does not follow.
+    pub(super) fn has_switches(&self) -> bool {
+        self.sw_g.is_some()
+    }
+    /// The captures the span's ends depend on.
+    pub(super) fn span_captures(&self) -> impl Iterator<Item = usize> + '_ {
+        self.span_caps.iter().flatten().copied()
+    }
     /// Outputs: every state component at each `saveat` time, then at each `interp_at` time.
     pub fn n_out(&self) -> usize {
         self.n * (self.saveat.len() + self.interp_at.len())
@@ -284,6 +322,11 @@ fn record_body(
         .iter()
         .map(|o| var_regs.iter().position(|v| v == o).map(|j| j as u32))
         .collect();
+    let deps: Box<[Box<[u64]>]> = if super::reach::enabled() {
+        super::reach::out_deps(&body, &ins, &outs_r[..n_out])
+    } else {
+        Box::default()
+    };
     let spec: Vec<(DirMask, u16)> = ins
         .iter()
         .enumerate()
@@ -307,6 +350,7 @@ fn record_body(
             guarded: guard.is_some(),
             reads,
             copy_of,
+            deps,
         },
         out_vals,
     )
@@ -966,8 +1010,11 @@ impl Log {
     fn w(&self) -> usize {
         self.l * (1 + self.seeds)
     }
+    /// Accepted steps the log holds (one checkpoint each).
+    fn steps(&self) -> usize {
+        self.entries.iter().filter(|e| matches!(e, Entry::Ckpt)).count()
+    }
     /// Heap the log holds, in bytes (test builds leave their full copy out).
-    #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.entries.len() * std::mem::size_of::<Entry>()
             + self.saves.len() * 4
@@ -1812,6 +1859,9 @@ fn run_loop_g(
         return false;
     }
     if let (Some(dst), Some(src)) = (log, st.log.take()) {
+        if super::reach::enabled() {
+            super::reach::note_run(l, src.steps(), src.bytes());
+        }
         *dst = src;
     }
     let nh = st.hard.len();
