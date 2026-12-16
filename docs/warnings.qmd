@@ -478,6 +478,7 @@ outer (population) one.
 | `parameter_at_runaway_guard` | Critical / Warning | A free coordinate is pinned to a hidden optimizer guard (implicit THETA cap, OMEGA / SIGMA rail), with a `verdict` the side does not decide. | `collapse` (`Warning`): remove or simplify it. Its standard error is not reported: it is listed in `FitResult::held_at_bound`, and when the covariance step's `R` was clean the step holds it and the other SEs are conditional on it ([held parameters](estimation/parameterization.qmd#held-parameters)); the message says which. `runaway` (`Critical`): `converged: false` — reject; revisit model, data, inits; for SIGMA, rescale DV. A runaway is never held. |
 | `inflated_rse` | Warning | One or more THETA estimates have RSE > ~50%. | Imprecisely estimated — often over-parameterization; consider simplifying. |
 | `high_correlation` | Warning | One or more THETA (fixed-effect) pairs have \|correlation\| ≥ 0.95. | Over-parameterization / non-identifiability — fix or remove one of each pair. |
+| `practically_unidentifiable` | Warning | The covariance has a combination of THETAs that the data do not determine to within a factor of e (standard error above 1 on the log scale). The message names a THETA undetermined on its own apart from the THETAs that make up a combination. Only THETAs estimated on the log scale are examined (a lower bound ≥ 0, or a log-scale THETA such as `exp(LCL)`), and only when a covariance matrix was produced; a partner among the other parameters is not named ([FAQ](faq.qmd#unidentifiable)). `run_covariance()` re-derives it, with `inflated_rse` and `high_correlation`, from its own matrix. | Fix one of the named THETAs, reparameterize so the model estimates what the data determine, replace a process that runs toward a limit by that limit (for example a quasi-equilibrium binding model), or change the design. |
 
 ### Dataset and model structure {#codes-structure}
 
@@ -805,11 +806,8 @@ Treat `details` as optional: check for its presence rather than assuming it.
 | `dw_autocorrelation` | `durbin_watson`, `iwres_lag1_autocorr` (both the pooled values, also on the cross-block warning, whose own statistic and pair count are in the message only) |
 | `eps_shrinkage` | `eps_shrinkage` (fraction), `eps_shrinkage_pct` |
 | `eta_shrinkage` | `threshold_pct`, `high_shrinkage_etas` (array of `{eta, shrinkage_pct}`) |
-| `boundary_estimate` | `parameters` (array of `{parameter, estimate, bound, side}`) |
 | `stalled_at_init` | `verdict_source` (`optimizer_escape_test` / `natural_scale`), `n_free_parameters`, `theta` (array of `{parameter, estimate, init}`) |
 | `parameter_at_runaway_guard` | `guard_space` (`"packed"`), `parameters` (array of `{parameter, estimate, packed_estimate, packed_guard, side, verdict, held}`; `held` is `true` only when the covariance step held that coordinate, mirroring `cov_fixed`) |
-| `inflated_rse` | `threshold_pct`, `parameters` (array of `{parameter, estimate, se, rse_pct}`) |
-| `high_correlation` | `threshold`, `pairs` (array of `{parameter_a, parameter_b, correlation}`) |
 | `flip_flop` | `phase` (`"ebe"`), `model`, `subjects` (array of affected subject IDs) |
 | `ode_solver` | `phase` (`"postfit_predictions"`), `ode_method`, `attempted_steps`, `accepted_steps`, `rejected_steps`, `min_step_clamped_steps`, `stiff_min_step_clamped_steps`, `discarded_clamped_steps`, `kept_clamped_steps`, `auto_stiff_segments`, `auto_switched_segments`, `auto_stiff_rejected`, `auto_stiff_rejected_jets`, `auto_fallback_failed`, `unfinished_segments`, `discarded_unfinished_segments`, `kept_unfinished_segments`, `stiff_aborted_segments`, `abandoned_non_finite_timeline`. These are not all disjoint: `kept_unfinished_segments` is a roll-up that already includes `stiff_aborted_segments`, and `auto_fallback_failed` ⊆ `auto_stiff_rejected` ⊆ `auto_stiff_segments`. `auto_stiff_rejected_jets` is the one key the prediction pass cannot set (only a dual-typed solve takes that decision), so on a fit it is always 0 (#3076). `abandoned_non_finite_timeline` is disjoint too, and for the opposite reason: every other key describes a segment that *started*, and an abandoned walk never called the solver, so all of them are zero for it. It counts **walks, not subjects** — one subject whose predictions and whose `[odes]` state readout are both requested contributes more than one (measured: 3 per subject on a plain FOCEI post-fit sweep). The message text subtracts the overlaps before reporting; a consumer reading the payload should not add these keys together. |
 | `convergence` (`W_NONFINITE_OBJECTIVE` only) | `ofv` (the offending value — a JSON number when finite, otherwise the string `"NaN"` / `"inf"` / `"-inf"`, since JSON has no non-finite numbers), `reason` (`"NaN"`, `"infinite"`, `"at the divergence sentinel"` or `"too large to be a fit"`), `reason_read_from` (`"subjects"` when `reason` was reread from the subjects, else `"total"`; [A non-finite objective](#non-finite-objective)), `divergence_cutoff` (`1e14`, the value at and above which a finite objective is unusable), `method` (the stage that produced the objective); and, when a subject's own contribution is unusable, `unusable_subjects` — one object per such subject with `id`, `ofv_contribution` (number, or string when non-finite), `nonfinite_predictions` (observations with a non-finite `IPRED` or `PRED`), `n_obs` and `first_time` (the written `TIME` of the first; `null` when there is none, the subject is unmatched, or that `TIME` is not finite), and `unusable_terms` / `first_unusable_term_time`, the same for likelihood terms, and `failed_terms`; with it, `contribution_score`, `contributions_are_objective_terms` and `ofv_prior` ([Which subjects](#which-subjects)); and, when the message names the largest contributions ([When no subject is named](#when-no-subject-is-named)), `largest_subjects` — at most ten, as `{id, ofv_contribution}`, largest first |
@@ -825,6 +823,17 @@ Treat `details` as optional: check for its presence rather than assuming it.
   "details": { "durbin_watson": 1.20, "iwres_lag1_autocorr": 0.40 }
 }
 ```
+
+### Identifiability payloads {#details-identifiability}
+
+The [identifiability codes](#codes-identifiability) name the parameters they flag.
+
+| Code | `details` keys |
+|------|----------------|
+| `boundary_estimate` | `parameters` (array of `{parameter, estimate, bound, side}`) |
+| `inflated_rse` | `threshold_pct`, `parameters` (array of `{parameter, estimate, se, rse_pct}`) |
+| `high_correlation` | `threshold`, `pairs` (array of `{parameter_a, parameter_b, correlation}`) |
+| `practically_unidentifiable` | `log_se_threshold` (1), `parameters` (the named THETAs, in THETA order), `directions` (array of `{log_se, loadings}`, largest `log_se` first; `loadings` is an array of `{parameter, loading}`, the eigenvector's entries for the THETAs that make up 90 % of it) |
 
 ### IMP and IMPMAP payloads
 

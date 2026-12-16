@@ -2440,6 +2440,7 @@ pub ferx_model::types::WarningCode::OmegaStructure
 pub ferx_model::types::WarningCode::OptimizerConfig
 pub ferx_model::types::WarningCode::OptimizerHealth
 pub ferx_model::types::WarningCode::ParameterAtRunawayGuard
+pub ferx_model::types::WarningCode::PracticallyUnidentifiable
 pub ferx_model::types::WarningCode::Simulation
 pub ferx_model::types::WarningCode::Sir
 pub ferx_model::types::WarningCode::StalledAtInit

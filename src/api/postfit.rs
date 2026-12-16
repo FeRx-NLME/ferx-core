@@ -3461,6 +3461,184 @@ pub(crate) fn inflated_rse_warning(
     )
 }
 
+/// Standard error, on the log scale, above which a combination of log-packed THETAs is
+/// practically unidentifiable (#3657): the data do not determine it to within a factor of `e`.
+///
+/// Measured on the fits that motivated it (Linux, FOCEI, analytic R-matrix): the largest
+/// such standard error of every well-determined fit there was ≤ 0.21; the unidentified
+/// directions were 65 (full TMDD, `KON` running toward infinity) and 307 and 856 (two-target
+/// binding, `KD2` and `S0` both estimated). Of 15 `examples/` fits with a covariance (from the
+/// first 25 alphabetically with a same-named `data/` file), two warn: `bioavailability` (`TVCL`, `TVV` beside `F`;
+/// 2326) and `emax_pkpd` (`TVE0`, `TVGAMMA`; 1.32, `TVE0` at RSE 124 %). An RSE of 100 % is
+/// about 1 on this scale.
+const UNIDENTIFIABLE_LOG_SE: f64 = 1.0;
+
+/// The share of a weak direction (sum of squared loadings) its named THETAs must make up.
+const UNIDENTIFIABLE_LOADING_SHARE: f64 = 0.9;
+
+/// A combination of log-packed THETAs the data do not determine: the eigenvector of the
+/// THETAs' covariance block with a standard error above [`UNIDENTIFIABLE_LOG_SE`].
+struct WeakDirection {
+    log_se: f64,
+    /// `(θ index, loading)`, largest `|loading|` first, until they make up
+    /// [`UNIDENTIFIABLE_LOADING_SHARE`] of the direction.
+    loadings: Vec<(usize, f64)>,
+}
+
+/// The weak directions of `cov`'s block of free, log-scale THETAs, largest standard error
+/// first. Empty without a covariance, or when the block has a non-finite entry.
+///
+/// Only THETAs whose packed coordinate is a log are examined: a log-packed one
+/// (`theta_lower >= 0`, coordinate `log θ`), and an identity-packed one the model uses on the
+/// log scale (`transform[i]` is [`ThetaTransform::Log`], `exp(THETA)`; #3659 review r1). A
+/// standard error there is a relative one in every coordinate alike, so the eigenvalues of
+/// the block compare across THETAs. Any other identity-packed THETA's coordinate carries its
+/// own unit; a partner of the block among those, or among Ω and σ, is not named.
+fn weak_directions(
+    cov: Option<&DMatrix<f64>>, params: &ModelParameters, transform: &[ThetaTransform],
+) -> Vec<WeakDirection> {
+    let Some(cov) = cov else {
+        return Vec::new();
+    };
+    let idx: Vec<usize> = (0..params.theta.len().min(cov.nrows()))
+        .filter(|&i| {
+            !params.theta_fixed.get(i).copied().unwrap_or(false)
+                && (crate::estimation::parameterization::theta_packs_log(params.theta_lower[i])
+                    || transform.get(i) == Some(&ThetaTransform::Log))
+        })
+        .collect();
+    let block = DMatrix::from_fn(idx.len(), idx.len(), |a, b| cov[(idx[a], idx[b])]);
+    if idx.is_empty() || block.iter().any(|v| !v.is_finite()) {
+        return Vec::new();
+    }
+    let eig = block.symmetric_eigen();
+    let mut out: Vec<WeakDirection> = (0..idx.len())
+        .filter(|&k| eig.eigenvalues[k] > UNIDENTIFIABLE_LOG_SE * UNIDENTIFIABLE_LOG_SE)
+        .map(|k| {
+            let v = eig.eigenvectors.column(k);
+            let mut order: Vec<usize> = (0..idx.len()).collect();
+            order.sort_by(|&a, &b| v[b].abs().total_cmp(&v[a].abs()));
+            let mut share = 0.0;
+            let loadings = order
+                .into_iter()
+                .take_while(|&a| {
+                    let more = share < UNIDENTIFIABLE_LOADING_SHARE;
+                    share += v[a] * v[a];
+                    more
+                })
+                .map(|a| (idx[a], v[a]))
+                .collect();
+            WeakDirection { log_se: eig.eigenvalues[k].sqrt(), loadings }
+        })
+        .collect();
+    out.sort_by(|a, b| b.log_se.total_cmp(&a.log_se));
+    out
+}
+
+/// The `practically_unidentifiable` warning (#3657), or `None` when the covariance has no
+/// weak direction ([`weak_directions`]). Names the THETAs that make up the weak directions,
+/// in THETA order, and the remedies.
+pub(crate) fn practically_unidentifiable_warning(
+    cov: Option<&DMatrix<f64>>, params: &ModelParameters, transform: &[ThetaTransform],
+) -> Option<(String, WarningEntry)> {
+    let dirs = weak_directions(cov, params, transform);
+    let worst = dirs.first()?.log_se;
+    let name = |i: usize| params.theta_names[i].clone();
+    let mut named: Vec<usize> = dirs.iter().flat_map(|d| d.loadings.iter().map(|l| l.0)).collect();
+    named.sort_unstable();
+    named.dedup();
+    // A direction that names one THETA is that THETA alone; only a direction naming several
+    // is a combination, and only then is a ratio or product of them determined (#3659 review
+    // r1). Single THETAs first, then each distinct set of several with its count, in THETA
+    // order whatever the eigensolver's order.
+    let mut sets: Vec<Vec<usize>> = dirs
+        .iter()
+        .map(|d| {
+            let mut s: Vec<usize> = d.loadings.iter().map(|l| l.0).collect();
+            s.sort_unstable();
+            s
+        })
+        .collect();
+    sets.sort();
+    let names = |s: &[usize]| s.iter().map(|&i| name(i)).collect::<Vec<_>>().join(", ");
+    let singles: Vec<usize> = sets.iter().filter(|s| s.len() == 1).map(|s| s[0]).collect();
+    let mut items: Vec<String> = Vec::new();
+    if !singles.is_empty() {
+        items.push(names(&singles));
+    }
+    for group in sets.chunk_by(|a, b| a == b).filter(|g| g[0].len() > 1) {
+        items.push(match group.len() {
+            1 => format!("a combination of {}", names(&group[0])),
+            k => format!("{k} combinations of {}", names(&group[0])),
+        });
+    }
+    let fix = if singles.len() < sets.len() {
+        "Fix one of them at a value from the literature or an earlier study; reparameterize so \
+         the model estimates what the data do determine (for example their ratio or product)"
+    } else if singles.len() == 1 {
+        "Fix it at a value from the literature or an earlier study"
+    } else {
+        "Fix them at values from the literature or an earlier study"
+    };
+    let what = format!("the data do not determine {}", items.join("; "));
+    let se = if dirs.len() == 1 { "standard error" } else { "largest standard error" };
+    let msg = format!(
+        "Practically unidentifiable: {what} ({se} {worst:.2} on the log scale; \
+         above {UNIDENTIFIABLE_LOG_SE}, not determined to within a factor of e). {fix}; \
+         replace a process the fit drives toward a limit by that limit (for example a binding \
+         rate running toward infinity by a quasi-equilibrium or quasi-steady-state form); or \
+         change the design or the observed quantity so the data inform it."
+    );
+    let details = serde_json::json!({
+        "log_se_threshold": UNIDENTIFIABLE_LOG_SE,
+        "parameters": named.iter().map(|&i| name(i)).collect::<Vec<_>>(),
+        "directions": dirs
+            .iter()
+            .map(|d| serde_json::json!({
+                "log_se": d.log_se,
+                "loadings": d
+                    .loadings
+                    .iter()
+                    .map(|&(i, l)| serde_json::json!({ "parameter": name(i), "loading": l }))
+                    .collect::<Vec<_>>(),
+            }))
+            .collect::<Vec<_>>(),
+    });
+    let entry = warning_entry(WarningCode::PracticallyUnidentifiable, msg.clone(), Some(details));
+    Some((msg, entry))
+}
+
+/// The codes of the post-fit warnings read off the covariance matrix and the standard errors.
+const SE_DERIVED_CODES: [WarningCode; 3] = [
+    WarningCode::InflatedRse,
+    WarningCode::HighCorrelation,
+    WarningCode::PracticallyUnidentifiable,
+];
+
+/// Replaces `out`'s SE-derived warnings ([`SE_DERIVED_CODES`]) by those of its current
+/// covariance matrix and standard errors, with the helpers `fit_inner` calls: after
+/// `run_covariance` swaps the matrix, the fit's own ones describe a matrix that is gone
+/// (#3659 review r1). Their structured entries follow at the next
+/// [`rebuild_warnings_structured`], which keys the entries by message.
+pub(crate) fn refresh_se_derived_warnings(
+    model: &CompiledModel, params: &ModelParameters, out: &mut FitResult,
+) {
+    out.warnings.retain(|w| !SE_DERIVED_CODES.contains(&classify_warning(w).category));
+    let fresh = [
+        inflated_rse_warning(&out.se_theta, params),
+        high_correlation_warning(out),
+        practically_unidentifiable_warning(
+            out.covariance_matrix.as_ref(),
+            params,
+            &model.theta_transform,
+        ),
+    ];
+    for (msg, entry) in fresh.into_iter().flatten() {
+        out.warnings.push(msg);
+        out.warnings_structured.push(entry);
+    }
+}
+
 /// Absolute correlation above which a parameter pair is flagged as
 /// collinear/non-identified. `0.95` is a common rule of thumb.
 const CORRELATION_WARN_THRESHOLD: f64 = 0.95;

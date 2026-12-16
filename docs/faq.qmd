@@ -414,6 +414,34 @@ $A_{50}$ and fix $K_M^*$. The identifiability caveats (Monolix's documentation w
 of them too) apply in every tool: $K_{DE}$ and $k_{out}$ can swap unless the design
 has several dose levels and both the onset and the offset of the effect.
 
+## What does "practically unidentifiable" mean? {#unidentifiable}
+
+A fit can end with a parameter, or a combination of parameters, that the data cannot
+determine. Typical cases are a binding rate `KON` that the fit drives toward infinity, or two
+parameters that only enter the predictions through their ratio. The optimizer stops
+somewhere on a flat ridge of the objective. The estimate is then arbitrary, and its RSE is
+very large.
+
+After the covariance step, ferx examines the covariance of the THETAs it estimates on the
+log scale: those with a lower bound ≥ 0, which the optimizer estimates as `log θ`, and
+log-scale THETAs such as `LCL` in `CL = exp(LCL) * exp(ETA_CL)`. A partner among the other
+parameters (a covariate effect, an Ω or a σ) is not named. A combination with a standard
+error above 1 there (the data do not determine it to within a factor of e, about an RSE of
+100 % or more) gives the `practically_unidentifiable` warning
+([warning codes](warnings.qmd#codes-identifiability)). The warning names the THETAs that make
+up the combination. The remedies are:
+
+- **Fix** the parameter, or one of the named parameters, at a value from the literature or
+  an earlier study.
+- **Reparameterize** so the model estimates what the data determine, for example a ratio.
+- **Replace a fast process by its limit.** When a binding rate runs toward infinity, use a
+  quasi-equilibrium or quasi-steady-state binding model in place of `KON` and `KOFF`.
+- **Change the design or the observed quantity** so that the data inform the parameter.
+
+The warning needs a covariance matrix: with `covariance = false`, or when the covariance step
+fails, it is not given. A parameter at a declared bound also gives `boundary_estimate`, and a
+THETA with an RSE above 50 % gives `inflated_rse`.
+
 ## How do I validate a model file without running a full fit?
 
 Use `ferx check`:
