@@ -68,6 +68,10 @@ pub enum HostFn {
     /// The shape `m` of the scaled chi (Nakagami) with mean 1 and variance `ω` (#1716), as
     /// [`Self::WeibullShape`].
     NakagamiShape,
+    /// `[c, R_c]` of a `root(...)` in `[odes]` (DAE spike): the root `c` of the residual program
+    /// registered under this id (`model_parser::root_host`) and its exact slope there, which
+    /// the solve then refines by chord steps over its own type.
+    Root(u32),
 }
 
 impl HostFn {
@@ -94,15 +98,23 @@ impl HostFn {
             HostFn::WeibullShape => 5,
             HostFn::FrechetShape => 6,
             HostFn::NakagamiShape => 7,
+            HostFn::Root(id) => 8 + id as u16,
         }
     }
     pub(crate) fn from_index(i: u16) -> HostFn {
-        Self::ALL[i as usize]
+        match Self::ALL.get(i as usize) {
+            Some(&f) => f,
+            None => HostFn::Root((i - 8) as u32),
+        }
     }
     /// Run the analysis on `args`' values into `out` — or reuse the result of the same
     /// analysis on the same bits: one point's generator is analysed by its `f64` prediction and
     /// by every derivative layout of its gradient, and the analyses are pure.
     pub(crate) fn run(self, args: &[f64], out: &mut Vec<f64>) {
+        // A root sees a new state on nearly every call, so the memo would only cost (DAE spike).
+        if let HostFn::Root(id) = self {
+            return crate::parser::model_parser::root_host(id, args, out);
+        }
         use std::cell::RefCell;
         thread_local! {
             /// The last few analyses: `(f, argument bits, result)`, most recent last.
@@ -162,6 +174,7 @@ impl HostFn {
                 out.clear();
                 out.push(crate::stats::eta_density::implied_shape_root(self, args[0]));
             }
+            HostFn::Root(id) => crate::parser::model_parser::root_host(id, args, out),
         }
     }
 }

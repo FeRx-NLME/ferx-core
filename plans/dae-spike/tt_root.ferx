@@ -1,0 +1,46 @@
+# Two targets in quasi-equilibrium: membrane R (internalised), soluble S. Free drug cf is the
+# root of the binding balance (a cubic); total drug is observed.
+[parameters]
+  theta TVKEL(0.1, 0.001, 10.0)
+  theta TVKD1(1.0, 0.01, 100.0)
+  theta TVKD2(20.0, 0.1, 1000.0)
+  theta TVKINT(0.05, 0.001, 10.0)
+  theta TVR0(5.0, 0.01, 100.0)
+  theta TVS0(20.0, 0.01, 1000.0)
+  omega ETA_KEL ~ 0.09
+  sigma PROP ~ 0.1 (sd)
+
+[individual_parameters]
+  KEL  = TVKEL * exp(ETA_KEL)
+  KD1  = TVKD1
+  KD2  = TVKD2
+  KINT = TVKINT
+  R0   = TVR0
+  S0   = TVS0
+  KDEGR = 0.2
+  KDEGS = 0.1
+  KS    = 0.02
+
+[structural_model]
+  ode(states=[ctot, rtot, stot])
+
+[odes]
+  init(rtot) = R0
+  init(stot) = S0
+  root(cf, 0, ctot) = cf + rtot * cf / (KD1 + cf) + stot * cf / (KD2 + cf) - ctot
+  rc = rtot * cf / (KD1 + cf)
+  sc = stot * cf / (KD2 + cf)
+  d/dt(ctot) = -KEL * cf - KINT * rc - KS * sc
+  d/dt(rtot) = KDEGR * R0 - KDEGR * (rtot - rc) - KINT * rc
+  d/dt(stot) = KDEGS * S0 - KDEGS * (stot - sc) - KS * sc
+
+[scaling]
+  y = ctot
+
+[error_model]
+  DV ~ proportional(PROP)
+
+[fit_options]
+  method = focei
+  maxiter = 0
+  covariance = false

@@ -1,0 +1,46 @@
+# Full mechanistic two-target binding (KON fixed at 1000): the stiff reference for tt_root.ferx.
+# Total drug c + rc + sc is observed.
+[parameters]
+  theta TVKEL(0.1, 0.001, 10.0)
+  theta TVKD1(1.0, 0.01, 100.0)
+  theta TVKD2(20.0, 0.1, 1000.0)
+  theta TVKINT(0.05, 0.001, 10.0)
+  theta TVR0(5.0, 0.01, 100.0)
+  theta TVS0(20.0, 0.01, 1000.0)
+  omega ETA_KEL ~ 0.09
+  sigma PROP ~ 0.1 (sd)
+
+[individual_parameters]
+  KEL  = TVKEL * exp(ETA_KEL)
+  KD1  = TVKD1
+  KD2  = TVKD2
+  KINT = TVKINT
+  R0   = TVR0
+  S0   = TVS0
+  KDEGR = 0.2
+  KDEGS = 0.1
+  KS    = 0.02
+  KON   = 1000
+
+[structural_model]
+  ode(states=[c, r, rc, s, sc])
+
+[odes]
+  init(r) = R0
+  init(s) = S0
+  d/dt(c)  = -KEL * c - KON * c * r + KON * KD1 * rc - KON * c * s + KON * KD2 * sc
+  d/dt(r)  = KDEGR * R0 - KDEGR * r - KON * c * r + KON * KD1 * rc
+  d/dt(rc) = KON * c * r - KON * KD1 * rc - KINT * rc
+  d/dt(s)  = KDEGS * S0 - KDEGS * s - KON * c * s + KON * KD2 * sc
+  d/dt(sc) = KON * c * s - KON * KD2 * sc - KS * sc
+
+[scaling]
+  y = c + rc + sc
+
+[error_model]
+  DV ~ proportional(PROP)
+
+[fit_options]
+  method = focei
+  maxiter = 0
+  covariance = false

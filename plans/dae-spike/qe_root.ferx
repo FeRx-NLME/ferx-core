@@ -1,0 +1,44 @@
+# Quasi-equilibrium TMDD: states total drug and total target; free drug from the binding root.
+[parameters]
+  theta TVKEL(0.1, 0.001, 10.0)
+  theta TVKD(1.0, 0.01, 100.0)
+  theta TVKINT(0.05, 0.001, 10.0)
+  theta TVKDEG(0.2, 0.001, 10.0)
+  theta TVR0(5.0, 0.01, 100.0)
+  omega ETA_KEL ~ 0.09
+  sigma PROP ~ 0.1 (sd)
+
+[individual_parameters]
+  KEL  = TVKEL * exp(ETA_KEL)
+  KD   = TVKD
+  KINT = TVKINT
+  KDEG = TVKDEG
+  R0   = TVR0
+  KSYN = KDEG * R0
+
+[structural_model]
+  ode(states=[ctot, rtot])
+
+[odes]
+  init(rtot) = R0
+  root(cf, 0, ctot) = cf + rtot * cf / (KD + cf) - ctot
+  d/dt(ctot) = -KEL * cf - KINT * (ctot - cf)
+  d/dt(rtot) = KSYN - KDEG * (rtot - (ctot - cf)) - KINT * (ctot - cf)
+
+[scaling]
+  y = 0.5 * ((ctot - rtot - KD) + sqrt((ctot - rtot - KD) * (ctot - rtot - KD) + 4 * KD * ctot))
+
+[error_model]
+  DV ~ proportional(PROP)
+
+[fit_options]
+  method = focei
+  maxiter = 0
+  covariance = false
+
+[simulation]
+  n_subjects = 40
+  dose_amt   = 100.0
+  dose_cmt   = 1
+  times      = [0.5, 1, 2, 4, 8, 24, 48, 72, 120, 168]
+  seed       = 3

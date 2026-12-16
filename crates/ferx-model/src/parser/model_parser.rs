@@ -30592,6 +30592,15 @@ pub enum Op {
     Floor, // unary
     Ceil,  // unary
     Round, // unary
+    /// `root(NAME, lo, hi) = residual` in `[odes]` (DAE spike): pops `hi` then `lo`, pushes
+    /// the `c` in `[lo, hi]` where the residual `ops[pc + 1 .. end]` is zero with `vars[slot]`
+    /// set to `c`, then jumps to `end`. The residual is inline so every linear walker over
+    /// the ops sees what it reads. See `root_solve_g`.
+    Root {
+        slot: u32,
+        end: u32,
+        id: u32,
+    },
 }
 
 // ─── η-independent prefix hoisting for `[individual_parameters]` (E6) ──────
@@ -30692,6 +30701,8 @@ pub fn ip_deps_bytecode(bc: &Bytecode, d: &mut IpStmtDeps) {
             // here, which is the intended forcing function; classify it, do not
             // widen the match.
             Op::PushConst(_)
+            // Its residual and bracket are inline ops of this loop.
+            | Op::Root { .. }
             | Op::Add
             | Op::Sub
             | Op::RSub
@@ -30902,7 +30913,7 @@ pub fn ip_op_pops(op: &Op) -> Option<usize> {
         | Op::CmpNe
         | Op::LogicAnd
         | Op::LogicOr => 2,
-        Op::JumpIfFalse(_) | Op::Jump(_) => return None,
+        Op::JumpIfFalse(_) | Op::Jump(_) | Op::Root { .. } => return None,
     })
 }
 
@@ -31571,6 +31582,9 @@ pub fn scan_stack_depth(ops: &[Op]) -> (i32, i32) {
             | Op::Round => 0,
             Op::JumpIfFalse(_) => -1,
             Op::Jump(_) => 0,
+            // Pops the bracket, pushes the root; the linear scan then walks the inline
+            // residual too, as it walks both arms of a conditional.
+            Op::Root { .. } => -1,
         };
         depth += delta;
         // Liveness invariant: every Op's deltas must keep the running
@@ -31595,7 +31609,7 @@ pub fn scan_stack_depth(ops: &[Op]) -> (i32, i32) {
 /// unit-tested directly) so the branch check is exercised independently of the
 /// debug-only assertion that consumes it.
 pub fn bytecode_has_branch(ops: &[Op]) -> bool {
-    ops.iter().any(|op| matches!(op, Op::Jump(_) | Op::JumpIfFalse(_)))
+    ops.iter().any(|op| matches!(op, Op::Jump(_) | Op::JumpIfFalse(_) | Op::Root { .. }))
 }
 
 /// Whether a completed linear scan of `ops` ending at `depth` satisfies the
@@ -31610,6 +31624,22 @@ pub fn bytecode_has_branch(ops: &[Op]) -> bool {
 /// compiled out and the assertion itself never runs.
 pub fn ends_at_expected_depth(ops: &[Op], depth: i32) -> bool {
     depth == 1 || ops.is_empty() || bytecode_has_branch(ops)
+}
+
+/// The internal function a `root(NAME, lo, hi) = residual` line of `[odes]` lowers to (DAE
+/// spike): `NAME = __root(((NAME + lo) + hi) + residual)`. The sums only carry the four parts,
+/// so every analysis that walks sub-expressions sees what the residual and the bracket read.
+pub(crate) const ROOT_FN: &str = "__root";
+
+/// The resolved slot of `NAME`, the bracket and the residual of a [`ROOT_FN`] argument.
+pub(crate) fn root_parts(
+    arg: &Expression,
+) -> Option<(usize, &Expression, &Expression, &Expression)> {
+    let Expression::BinOp(a, BinOp::Add, residual) = arg else { return None };
+    let Expression::BinOp(b, BinOp::Add, hi) = a.as_ref() else { return None };
+    let Expression::BinOp(name, BinOp::Add, lo) = b.as_ref() else { return None };
+    let Expression::VariableIdx(slot) = name.as_ref() else { return None };
+    Some((*slot, lo, hi, residual))
 }
 
 pub fn compile_expr_into(bc: &mut Bytecode, expr: &Expression) {
@@ -31677,6 +31707,19 @@ pub fn compile_expr_into(bc: &mut Bytecode, expr: &Expression) {
             compile_expr_into(bc, base);
             compile_expr_into(bc, exp);
             bc.ops.push(Op::Pow);
+        }
+        Expression::UnaryFn(name, arg) if name == ROOT_FN => {
+            // `[lo] [hi] Root [residual]`; see `Op::Root`.
+            let (slot, lo, hi, residual) =
+                root_parts(arg).expect("root(...) lowered by the parser");
+            compile_expr_into(bc, lo);
+            compile_expr_into(bc, hi);
+            let id = register_root(compile_bytecode(residual), slot);
+            let at = bc.ops.len();
+            bc.ops.push(Op::Root { slot: slot as u32, end: 0, id });
+            compile_expr_into(bc, residual);
+            let end = bc.ops.len() as u32;
+            bc.ops[at] = Op::Root { slot: slot as u32, end, id };
         }
         Expression::UnaryFn(name, arg) => {
             compile_expr_into(bc, arg);
@@ -31771,8 +31814,11 @@ pub fn eval_bytecode(
     bc: &Bytecode, theta: &[f64], eta: &[f64], covariates: &[f64], vars: &[f64],
     nn_outputs: &[Vec<f64>], stack: &mut Vec<f64>,
 ) -> f64 {
-    // One lane cannot disagree with itself at a jump, so the `None` arm is unreachable.
-    eval_bytecode_lanes(bc, theta, eta, covariates, vars, nn_outputs, stack).unwrap_or(f64::NAN)
+    // One lane cannot disagree with itself at a jump, so `None` means an `Op::Root`, which
+    // the lane evaluator declines: the generic evaluator over `f64` runs it instead.
+    eval_bytecode_lanes(bc, theta, eta, covariates, vars, nn_outputs, stack).unwrap_or_else(|| {
+        eval_bytecode_g::<f64>(bc, theta, eta, covariates, vars, nn_outputs, stack)
+    })
 }
 
 /// A value of the `f64` bytecode VM: one `f64`, or `K` of them evaluated in lockstep
@@ -31960,6 +32006,7 @@ pub fn eval_bytecode_lanes<L: Lane>(
                 pc = target as usize;
                 continue;
             }
+            Op::Root { .. } => return None,
         }
         pc += 1;
     }
@@ -32393,10 +32440,308 @@ pub fn eval_bytecode_range_g<T: crate::sens::num::vm::VmNum>(
                 pc = target as usize;
                 continue;
             }
+            Op::Root { slot, end, id } => {
+                let hi = pop!();
+                let lo = pop!();
+                let (slot, end) = (slot as usize, end as usize);
+                push!(root_solve_g(
+                    bc,
+                    id,
+                    slot,
+                    pc + 1,
+                    end,
+                    lo,
+                    hi,
+                    theta,
+                    eta,
+                    covariates,
+                    vars,
+                    nn_outputs
+                ));
+                pc = end;
+                continue;
+            }
         }
         pc += 1;
     }
     stack.pop().unwrap_or_else(|| k(0.0))
+}
+
+/// The root `c ∈ [lo, hi]` of the residual `ops[start..end]` with `vars[slot] = c` (DAE spike,
+/// `Op::Root`), with the derivatives of the implicit function `R(c(p), p) = 0`, on every type.
+///
+/// The root and its exact slope `R_c` come from a host call (`HostFn::Root`): constants, and
+/// re-solved on the values at every evaluation, a compiled plan's included. Chord steps
+/// `c ← c − R(c)/R_c(c*)` over `T` then give the jets: the step map has zero derivative at the
+/// root, so step `k` makes derivative order `k` exact, and `order_gate` lets a compiled variant
+/// run only the steps its order needs. Each step adds its jets with a zero value, so the value
+/// lane is `c*` bit for bit. (The pattern of `stats::eta_density_kinds::implied_shape`.)
+///
+/// `NaN` when the bracket holds no sign change or the search fails, so the solve fails loudly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn root_solve_g<T: crate::sens::num::vm::VmNum>(
+    bc: &Bytecode, id: u32, slot: usize, start: usize, end: usize, lo: T, hi: T, theta: &[T],
+    eta: &[T], covariates: &[f64], vars: &[T], nn_outputs: &[Vec<T>],
+) -> T {
+    let k = T::from_f64;
+    if !nn_outputs.is_empty() {
+        T::note_point_decline("a root(...) beside a [covariate_nn] (DAE spike)");
+        return k(f64::NAN);
+    }
+    let sizes = [vars.len(), theta.len(), eta.len(), covariates.len()];
+    // A plain value (`f64`): the host analysis directly, through reused buffers.
+    if T::JET_ORDER == 0 && !T::RECORDS_BRANCHES && lo.is_constant() && hi.is_constant() {
+        thread_local! {
+            static BUF: std::cell::RefCell<(Vec<f64>, Vec<f64>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        let v = |x: &T| x.nonrec_val().unwrap_or(f64::NAN);
+        let c = BUF.with(|b| {
+            let (args, out) = &mut *b.borrow_mut();
+            args.clear();
+            args.extend([v(&lo), v(&hi)]);
+            args.extend(sizes.iter().map(|&n| n as f64));
+            args.extend(vars.iter().map(v));
+            args.extend(theta.iter().map(v));
+            args.extend(eta.iter().map(v));
+            args.extend_from_slice(covariates);
+            root_host(id, args, out);
+            out[0]
+        });
+        return k(c);
+    }
+    let mut args = vec![lo, hi];
+    args.extend(sizes.iter().map(|&n| k(n as f64)));
+    args.extend_from_slice(vars);
+    args.extend_from_slice(theta);
+    args.extend_from_slice(eta);
+    args.extend(covariates.iter().map(|&c| k(c)));
+    let out = T::host(crate::sens::num::HostFn::Root(id), &args);
+    let residual = |c: T| -> T {
+        let mut w = vars.to_vec();
+        w[slot] = c;
+        let mut st = Vec::new();
+        eval_bytecode_range_g(bc, start, end, theta, eta, covariates, &w, nn_outputs, &mut st)
+    };
+    let mut x = out[0];
+    let mut r = residual(x);
+    if r.is_constant() {
+        return x;
+    }
+    let neg_inv_slope = k(-1.0) / out[1];
+    for step in 1..=4u8 {
+        let d = r * neg_inv_slope;
+        x = T::order_gate(step, x, x + (d - d.value_only()));
+        if step < 4 {
+            r = residual(x);
+        }
+    }
+    x
+}
+
+/// The residual programs of the `root(...)` lines compiled so far (DAE spike), by id: the
+/// residual as its own bytecode, and the slot of the unknown.
+static ROOT_PROGRAMS: std::sync::RwLock<Vec<(std::sync::Arc<Bytecode>, usize)>> =
+    std::sync::RwLock::new(Vec::new());
+
+fn register_root(bc: Bytecode, slot: usize) -> u32 {
+    let mut progs = ROOT_PROGRAMS.write().unwrap_or_else(|e| e.into_inner());
+    progs.push((std::sync::Arc::new(bc), slot));
+    (progs.len() - 1) as u32
+}
+
+/// `HostFn::Root` on values: `args` is `[lo, hi, |vars|, |θ|, |η|, |cov|, vars, θ, η, cov]`;
+/// `out` becomes `[c, R_c(c)]`, `NaN`s when the bracket holds no root.
+///
+/// Secant iteration from this thread's last root of the same program, started on that root's
+/// slope (an integrator's consecutive calls sit close together), on the plain `f64` evaluator; then
+/// one tangent evaluation for the exact slope and a last Newton correction. The bracketed
+/// search instead when there is no warm start or the iteration leaves the bracket or stalls.
+pub(crate) fn root_host(id: u32, args: &[f64], out: &mut Vec<f64>) {
+    out.clear();
+    type D = crate::sens::jet::DualT<1, f64>;
+    struct Scratch {
+        w: Vec<f64>,
+        wd: Vec<D>,
+        thd: Vec<D>,
+        etd: Vec<D>,
+        st: Vec<f64>,
+        std: Vec<D>,
+        last: Vec<(f64, f64)>,
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Scratch> = const { std::cell::RefCell::new(Scratch {
+            w: Vec::new(), wd: Vec::new(), thd: Vec::new(), etd: Vec::new(), st: Vec::new(),
+            std: Vec::new(), last: Vec::new(),
+        }) };
+    }
+    let (prog, slot) = {
+        let progs = ROOT_PROGRAMS.read().unwrap_or_else(|e| e.into_inner());
+        progs[id as usize].clone()
+    };
+    let n = [args[2], args[3], args[4], args[5]].map(|x| x as usize);
+    let (vars, rest) = args[6..].split_at(n[0]);
+    let (theta, rest) = rest.split_at(n[1]);
+    let (eta, cov) = rest.split_at(n[2]);
+    let (lo, hi) = (args[0].min(args[1]), args[0].max(args[1]));
+    SCRATCH.with(|sc| {
+        let sc = &mut *sc.borrow_mut();
+        let lift = |dst: &mut Vec<D>, v: &[f64]| {
+            dst.clear();
+            dst.extend(v.iter().map(|&x| D { v: x, g: [0.0] }));
+        };
+        sc.w.clear();
+        sc.w.extend_from_slice(vars);
+        let Scratch { w, wd, thd, etd, st, std, last } = sc;
+        let mut r64 = |c: f64| {
+            w[slot] = c;
+            eval_bytecode(&prog, theta, eta, cov, w, &[], st)
+        };
+        let warm = last
+            .get(id as usize)
+            .copied()
+            .filter(|(c, s)| *c >= lo && *c <= hi && s.is_finite() && *s != 0.0);
+        let mut found = None;
+        if let Some((c0, s)) = warm {
+            // Secant from the warm start, its first step on the warm slope; the exact-slope
+            // Newton correction below restores the last digits, so it may stop early.
+            let (mut a, mut ra) = (c0, r64(c0));
+            let mut b = c0 - ra / s;
+            for _ in 0..10 {
+                if ra == 0.0 {
+                    found = Some(a);
+                    break;
+                }
+                if !(b.is_finite() && b >= lo && b <= hi) {
+                    break;
+                }
+                let rb = r64(b);
+                if (b - a).abs() <= 1e-10 * b.abs() || rb == 0.0 {
+                    found = Some(b);
+                    break;
+                }
+                let next = b - rb * (b - a) / (rb - ra);
+                (a, ra, b) = (b, rb, next);
+            }
+        }
+        let c = match found {
+            Some(c) => c,
+            None => match bracketed_root(lo, hi, |c| Some(r64(c))) {
+                Some(c) => c,
+                None => {
+                    out.extend([f64::NAN, f64::NAN]);
+                    return;
+                }
+            },
+        };
+        // The exact slope at `c`, and with it a last Newton correction.
+        lift(wd, vars);
+        lift(thd, theta);
+        lift(etd, eta);
+        wd[slot] = D { v: c, g: [1.0] };
+        let rd = eval_bytecode_g::<D>(&prog, thd, etd, cov, wd, &[], std);
+        let slope = rd.g[0];
+        let mut c = if slope.is_finite() && slope != 0.0 {
+            let n = c - rd.v / slope;
+            if n >= lo && n <= hi {
+                n
+            } else {
+                c
+            }
+        } else {
+            c
+        };
+        // A canonical root, whatever the start: the smallest float with `σ·R ≥ 0`, `σ` the
+        // slope's sign. A warm start makes the iterates depend on the call history, and the
+        // value lanes of every engine at one point must agree bit for bit.
+        let sigma = if slope < 0.0 { -1.0 } else { 1.0 };
+        let up = |c: f64, r64: &mut dyn FnMut(f64) -> f64| sigma * r64(c) >= 0.0;
+        if up(c, &mut r64) {
+            for _ in 0..16 {
+                let p = c.next_down();
+                if p < lo || !up(p, &mut r64) {
+                    break;
+                }
+                c = p;
+            }
+        } else {
+            for _ in 0..16 {
+                c = c.next_up();
+                if c >= hi || up(c, &mut r64) {
+                    break;
+                }
+            }
+        }
+        if last.len() <= id as usize {
+            last.resize(id as usize + 1, (f64::NAN, f64::NAN));
+        }
+        last[id as usize] = (c, slope);
+        out.extend([c, slope]);
+    });
+}
+
+/// A root of `f` in `[lo, hi]`, which must bracket a sign change: Illinois regula falsi,
+/// with a bisection (geometric where both ends are positive) whenever the bracket fails to
+/// halve, to full precision. `None` without a sign change or on a non-finite `f`.
+pub(crate) fn bracketed_root(
+    lo: f64, hi: f64, mut f: impl FnMut(f64) -> Option<f64>,
+) -> Option<f64> {
+    let (mut a, mut b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    let (mut fa, mut fb) = (f(a)?, f(b)?);
+    if !(fa.is_finite() && fb.is_finite()) {
+        return None;
+    }
+    if fa == 0.0 {
+        return Some(a);
+    }
+    if fb == 0.0 {
+        return Some(b);
+    }
+    if (fa < 0.0) == (fb < 0.0) {
+        return None;
+    }
+    let mut side = 0i8;
+    let mut width = b - a;
+    for it in 0..400 {
+        let mut c = (a * fb - b * fa) / (fb - fa);
+        // Every third step must have halved the bracket, or it bisects.
+        if !(c > a && c < b) || (it % 3 == 2 && b - a > 0.5 * width) {
+            c = if a > 0.0 { (a * b).sqrt() } else { 0.5 * (a + b) };
+            if !(c > a && c < b) {
+                c = 0.5 * (a + b);
+            }
+            side = 0;
+        }
+        if it % 3 == 2 {
+            width = b - a;
+        }
+        let fc = f(c)?;
+        if !fc.is_finite() {
+            return None;
+        }
+        if fc == 0.0 {
+            return Some(c);
+        }
+        if (fc < 0.0) == (fb < 0.0) {
+            b = c;
+            fb = fc;
+            if side == -1 {
+                fa *= 0.5;
+            }
+            side = -1;
+        } else {
+            a = c;
+            fa = fc;
+            if side == 1 {
+                fb *= 0.5;
+            }
+            side = 1;
+        }
+        if b - a <= 4.0 * f64::EPSILON * a.abs().max(b.abs()) || b - a <= f64::MIN_POSITIVE {
+            return Some(if fa.abs() <= fb.abs() { a } else { b });
+        }
+    }
+    None
 }
 
 /// Indexed-form evaluator: `vars` is a `Vec<f64>` indexed by parse-time
@@ -34442,7 +34787,9 @@ pub fn bytecode_is_dynamic(bc: &Bytecode, dyn_vars: &[bool]) -> bool {
         | Op::PushMixNum
         | Op::PushNnOutput(_, _) => true,
         Op::PushVar(i) => dyn_vars.get(*i as usize).copied().unwrap_or(false),
-        Op::PushConst(_)
+        // Its residual and bracket are inline ops, judged on their own.
+        Op::Root { .. }
+        | Op::PushConst(_)
         | Op::PushCov(_)
         | Op::Add
         | Op::Sub
@@ -37840,6 +38187,36 @@ pub fn parse_one_statement(
             let (expr, p) = parse_add_sub(tokens, p + 1, ctx)?;
             return Ok((Statement::DiffEq(state_name, expr), p));
         }
+        // root(NAME, lo, hi) = residual  →  NAME = __root(...) (DAE spike, `ROOT_FN`).
+        if mode == StatementMode::Ode
+            && name == "root"
+            && tokens.get(pos + 1) == Some(&Token::LParen)
+        {
+            let unknown = match tokens.get(pos + 2) {
+                Some(Token::Ident(n)) => n.clone(),
+                other => return Err(format!("root(NAME, lo, hi): expected a name, got {other:?}")),
+            };
+            if tokens.get(pos + 3) != Some(&Token::Comma) {
+                return Err("root(NAME, lo, hi): expected `,` after NAME".to_string());
+            }
+            let (lo, p) = parse_add_sub(tokens, pos + 4, ctx)?;
+            if tokens.get(p) != Some(&Token::Comma) {
+                return Err("root(NAME, lo, hi): expected `,` after lo".to_string());
+            }
+            let (hi, p) = parse_add_sub(tokens, p + 1, ctx)?;
+            if tokens.get(p) != Some(&Token::RParen) || tokens.get(p + 1) != Some(&Token::Eq) {
+                return Err("root(NAME, lo, hi) = residual: expected `) =`".to_string());
+            }
+            let (residual, p) = parse_add_sub(tokens, p + 2, ctx)?;
+            let add = |a: Expression, b: Expression| {
+                Expression::BinOp(Box::new(a), BinOp::Add, Box::new(b))
+            };
+            let arg = add(add(add(Expression::Variable(unknown.clone()), lo), hi), residual);
+            return Ok((
+                Statement::Assign(unknown, Expression::UnaryFn(ROOT_FN.into(), Box::new(arg))),
+                p,
+            ));
+        }
         // Plain assignment: `NAME = expr`
         if pos + 1 < tokens.len() && tokens[pos + 1] == Token::Eq {
             let var = name.clone();
@@ -37944,6 +38321,10 @@ mod tests;
 #[cfg(test)]
 #[path = "model_parser_param_consumer_tests.rs"]
 mod param_consumer_tests;
+
+#[cfg(test)]
+#[path = "model_parser_root_tests.rs"]
+mod root_tests;
 
 #[cfg(test)]
 #[path = "model_parser_case_twins_tests.rs"]

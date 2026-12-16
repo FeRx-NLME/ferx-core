@@ -691,6 +691,7 @@ fn refused_construct(op: Op) -> Option<RhsConstruct> {
         Op::PushVar(_) => RhsConstruct::Read("a variable outside the RHS's slots"),
         // A `Jump` outside an `if`'s shape (`Builder::conditional` consumes the one it emits).
         Op::Jump(_) => RhsConstruct::InlineIf,
+        Op::Root { .. } => RhsConstruct::Function("root"),
         Op::CmpLt
         | Op::CmpLe
         | Op::CmpGt
@@ -1729,7 +1730,8 @@ impl Builder {
                 | Op::Pnorm
                 | Op::Mod
                 | Op::Shape(_)
-                | Op::Jump(_),
+                | Op::Jump(_)
+                | Op::Root { .. },
                 _,
             ) => return Err(refused_construct(ops[pc]).unwrap_or(SHAPE)),
         }
