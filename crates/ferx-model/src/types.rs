@@ -8353,6 +8353,12 @@ pub enum WarningCode {
     /// One or more parameter pairs are highly correlated in the covariance —
     /// over-parameterization / non-identifiability.
     HighCorrelation,
+    /// One or more combinations of log-scaled THETAs have a standard error above 1 on the
+    /// log scale in the covariance: the data do not determine them to within a factor of
+    /// `e` (#3657). Names the THETAs that make up each such combination and the remedies
+    /// (fix, reparameterize, replace a fast process by its limit, or change the design).
+    /// Distinct from [`WarningCode::InflatedRse`], which grades each THETA alone.
+    PracticallyUnidentifiable,
     /// Dataset-quality issue (missing DV, ADDL/II, non-positive DV, …).
     DataQuality,
     /// Omega structure caveat (a block pairing ETAs with no closed-form
@@ -8467,6 +8473,7 @@ impl WarningCode {
             WarningCode::EbeNotStationary => "ebe_not_stationary",
             WarningCode::InflatedRse => "inflated_rse",
             WarningCode::HighCorrelation => "high_correlation",
+            WarningCode::PracticallyUnidentifiable => "practically_unidentifiable",
             WarningCode::DataQuality => "data_quality",
             WarningCode::OmegaStructure => "omega_structure",
             WarningCode::GradientFallback => "gradient_fallback",
@@ -9008,6 +9015,8 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // claims it first, by arm order. Anchoring this one at the start is not what keeps
         // it out (#2402 review r2).
         (WarningSeverity::Warning, WarningCode::BoundaryEstimate)
+    } else if lower.starts_with("practically unidentifiable") {
+        (WarningSeverity::Warning, WarningCode::PracticallyUnidentifiable)
     } else if lower.contains("relative standard error") {
         (WarningSeverity::Warning, WarningCode::InflatedRse)
     } else if lower.contains("highly correlated") {
