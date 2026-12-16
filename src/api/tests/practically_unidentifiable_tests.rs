@@ -205,16 +205,13 @@ fn only_free_log_packed_theta_with_finite_variance_are_examined() {
     assert!(warn(Some(&nan), &params(2)).is_none(), "non-finite block");
 }
 
-/// The fit pushes the warning (a deleted call site kills this one, not the helper tests): the
-/// warfarin model with clearance written as `TVCL * TVF`, so only the product is determined.
-/// Release, Linux: converges in 0.06 s with `TVCL ~ TVF` at r = −1.00 and the covariance
-/// floored; TVV and TVKA are well determined (RSE 3 % and 17 %) and must not be named.
-#[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
-fn fit_warns_on_a_product_only_the_data_determine() {
+/// The warfarin model with clearance written as `{cl} * TVF`, fitted with a covariance step,
+/// and the THETAs its `practically_unidentifiable` warning names.
+fn warfarin_times_tvf_names(cl_theta: &str, cl: &str) -> serde_json::Value {
     let text = std::fs::read_to_string("examples/warfarin.ferx")
         .unwrap()
-        .replace("CL = TVCL * exp(ETA_CL)", "CL = TVCL * TVF * exp(ETA_CL)")
+        .replace("theta TVCL(0.2, 0.001, 10.0)", cl_theta)
+        .replace("CL = TVCL * exp(ETA_CL)", &format!("CL = {cl} * TVF * exp(ETA_CL)"))
         .replace(
             "theta TVKA(1.5, 0.01, 50.0)",
             "theta TVKA(1.5, 0.01, 50.0)\n  theta TVF(1.0, 0.1, 10.0)",
@@ -237,7 +234,28 @@ fn fit_warns_on_a_product_only_the_data_determine() {
         .iter()
         .find(|w| w.category == WarningCode::PracticallyUnidentifiable)
         .unwrap_or_else(|| panic!("no warning in {:#?}", r.warnings));
-    assert_eq!(w.details.as_ref().unwrap()["parameters"], serde_json::json!(["TVCL", "TVF"]));
+    w.details.as_ref().unwrap()["parameters"].clone()
+}
+
+/// The fit pushes the warning (a deleted call site kills this one, not the helper tests): the
+/// warfarin model with clearance written as `TVCL * TVF`, so only the product is determined.
+/// Release, Linux: converges in 0.06 s with `TVCL ~ TVF` at r = −1.00 and the covariance
+/// floored; TVV and TVKA are well determined (RSE 3 % and 17 %) and must not be named.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn fit_warns_on_a_product_only_the_data_determine() {
+    let names = warfarin_times_tvf_names("theta TVCL(0.2, 0.001, 10.0)", "TVCL");
+    assert_eq!(names, serde_json::json!(["TVCL", "TVF"]));
+}
+
+/// The same product with clearance's THETA on the log scale and unbounded below, so it is
+/// identity-packed: `fit_inner` hands the model's `theta_transform` to the detector, which
+/// names it beside `TVF` (#3659 review r1; passing no transform names `TVF` alone).
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn fit_names_a_log_scale_theta_beside_its_partner() {
+    let names = warfarin_times_tvf_names("theta LCL(-1.6, -10.0, 5.0)", "exp(LCL)");
+    assert_eq!(names, serde_json::json!(["LCL", "TVF"]));
 }
 
 /// `run_covariance` replaces the matrix, so the fit's SE-derived warnings describe one that is
