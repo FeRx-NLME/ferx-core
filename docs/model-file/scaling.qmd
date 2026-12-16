@@ -606,6 +606,15 @@ offered as the cause. Validating a model without `--data` reports
 nothing here: an empty population is no evidence about which entries are
 exercised.
 
+**The mirror case is a warning too** (since [#3621](https://github.com/FeRx-NLME/ferx-core/issues/3621)).
+When observations sit on two or more compartments and the model has no
+per-CMT entry at all, every one of those rows is predicted by the same
+output: a PK-only model fitted to PK+PD data treats the PD rows as
+concentrations. `W_OBS_CMT_UNREAD` names the compartments and their row
+counts. It stays silent when a data column the model reads takes one value
+per compartment, as with `if (CMT == 2)` or a `DVID` column aligned with
+`CMT`; see [the data format](../data-format.qmd#the-cmt-column-on-observation-rows).
+
 ### Mixing rule
 
 **Mixing rule** — the uniform form (`obs_scale = K`) and the per-CMT

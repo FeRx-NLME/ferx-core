@@ -150,12 +150,13 @@ Notes:
 - `clock` is only valid with `type = rtte`.
 - A **drug-driven ODE hazard** (`hazard =`) with `type = rtte` fits and simulates under
   `clock = forward` (#3152, #3224), so `vpc_rtte()` runs on it too. Under `clock = reset` it
-  is rejected (#3507): the hazard has no gap-time clock to restart. Use an analytic `family`
-  for gap-time events.
+  fits, reading the gap clock `TSLE` (the time since the previous record on its `cmt`; see
+  [Repeated events](../estimation/tte.qmd#rtte)) and simulates, the clock restarting at each
+  drawn event (#3507).
+  `TSLE` is reserved in `[odes]` and readable only in such a hazard.
 - Left truncation (`TENTRY`) applies to the subject's first record.
 - **`simulate()` draws a recurrent stream** per subject to the administrative
-  `[simulation] horizon` (both clocks with an analytic family; `clock = forward` with an ODE
-  hazard). See
+  `[simulation] horizon` (both clocks, analytic family or ODE hazard). See
   [Simulating repeated events](../estimation/tte.qmd#simulating-repeated-events) for the
   method and validation. A finite horizon is required. Left truncation is supported.
   Multiple RTTE causes, an RTTE cause mixed with a competing single-event cause, and

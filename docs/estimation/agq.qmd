@@ -281,9 +281,11 @@ endpoints, sparse data, and large `ω²`.
 
 > **Reproducing the NONMEM anchor.** The runner is
 > `C:\package\ferx\nm_agq_laplace_warfarin.R` (klebsiella, `nmfe75`). It submits
-> the four control streams above and prints the comparison table. Note the
-> warfarin data has `CMT = 1` on observation rows, so the `$ERROR` block must use
-> `IPRED = A(2)/V`, not `IPRED = F`.
+> the four control streams above and prints the comparison table. The warfarin
+> data records observations on `CMT = 2`, the central compartment of `ADVAN2`,
+> so `IPRED = F` with `S2 = V` reads them. These runs predate that recoding
+> ([#3621](https://github.com/FeRx-NLME/ferx-core/issues/3621)): with the file's
+> old `CMT = 1` they used `IPRED = A(2)/V`, which gives the same prediction.
 
 ## What runs under the hood
 

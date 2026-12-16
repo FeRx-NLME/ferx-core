@@ -50,6 +50,15 @@ fn parser_populates_ignore_exprs() {
     assert!(parsed.fit_options.accept_exprs.is_empty());
 }
 
+/// NONMEM `IGNORE=(ID.GT.1200)` parses at the block level (#3641); it was an
+/// `E_PARSE` refusal.
+#[test]
+fn parser_accepts_an_ordered_id_comparison() {
+    let src = format!("{}\n[data_selection]\n  ignore = ID > 1200\n", MODEL_SRC);
+    let parsed = parse_full_model(&src).expect("parse ok");
+    assert_eq!(parsed.fit_options.ignore_exprs, vec!["ID > 1200"]);
+}
+
 #[test]
 fn parser_accepts_c_eq_c_and_bare_shorthand() {
     // NONMEM `IGNORE(C.EQ.C)` spellings must parse at the block level.

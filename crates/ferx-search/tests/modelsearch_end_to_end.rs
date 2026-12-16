@@ -745,3 +745,49 @@ fn every_ode_candidate_compiles_and_evaluates() {
         weibull.block_lines("parameters")
     );
 }
+
+/// A search across absorption families yields candidates whose own fit reports
+/// `W_OBS_CMT_NOT_PREDICTED` when their compartment numbering puts the data's observation compartment
+/// somewhere other than central (#3621, TeunP's review). On `warfarin.csv`
+/// (observations on CMT 2, central of the oral templates) the `INST` candidate with a
+/// peripheral (`two_cpt_iv`, central 1) reads CMT 2 as its peripheral, as NONMEM would;
+/// the oral candidates and `one_cpt_iv` (no compartment 2) are silent. Each rendered
+/// candidate is fitted as a user would fit it: the search result does not carry candidate
+/// fit warnings. The finding does not enter the ranking: every candidate still ranks.
+#[test]
+fn a_cross_family_search_reports_the_depot_finding_on_the_candidates_it_concerns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(
+        dir.path(),
+        "ABSORPTION([INST,FO]); PERIPHERALS(0..1)",
+        "[modelsearch]\nalgorithm = \"exhaustive\"\n",
+    );
+    let (_, result) = run(dir.path(), &path);
+    let pop =
+        ferx_core::read_nonmem_csv(&Path::new(env!("CARGO_MANIFEST_DIR")).join(DATA), None, None)
+            .unwrap();
+    let findings = |text: &str| -> Vec<String> {
+        let parsed = parse_full_model(text).expect("candidate parses");
+        let mut o = parsed.fit_options.clone().quiet();
+        o.threads = Some(2);
+        let fit = fit(&parsed.model, &pop, &parsed.model.default_params, &o).unwrap();
+        fit.warnings.into_iter().filter(|w| w.contains("W_OBS_CMT")).collect()
+    };
+    let mut seen = Vec::new();
+    for r in result.layer_rows(0).chain(result.layer_rows(1)) {
+        let features = r.structure.feature_vector().render();
+        let text = if r.id == "base" { BASE.to_string() } else { result.models[&r.id].render() };
+        let found = findings(&text);
+        assert!(r.rank.is_some(), "{}: {features} unranked", r.id);
+        if features.contains("ABSORPTION=INST") && features.contains("PERIPHERALS=1") {
+            assert_eq!(found.len(), 1, "{features}: {found:?}");
+            assert!(found[0].starts_with("W_OBS_CMT_NOT_PREDICTED"), "{found:?}");
+            assert!(found[0].contains("2 (peripheral"), "{found:?}");
+        } else {
+            assert!(found.is_empty(), "{features}: {found:?}");
+        }
+        seen.push(features);
+    }
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    assert!(seen.iter().any(|f| f.contains("ABSORPTION=INST") && f.contains("PERIPHERALS=1")));
+}

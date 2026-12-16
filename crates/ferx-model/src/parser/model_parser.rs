@@ -4393,6 +4393,125 @@ pub fn register_referenced_covariates(
     referenced.sort();
 }
 
+/// Register the covariates an endpoint block (`[event_model]`, `[binary_model]`,
+/// `[count_model]`, `[markov_model]`) reads, directly or through `[individual_parameters]`,
+/// and remember them in `endpoint_covs` for [`non_gaussian_covariates`].
+#[cfg(feature = "survival")]
+fn register_endpoint_covariates(
+    referenced: &mut Vec<String>, endpoint_covs: &mut Vec<String>,
+    covs: impl IntoIterator<Item = String>,
+) {
+    for cov in covs {
+        if !endpoint_covs.contains(&cov) {
+            endpoint_covs.push(cov.clone());
+        }
+        if !referenced.contains(&cov) {
+            referenced.push(cov);
+        }
+    }
+}
+
+/// The covariates the model reads that cannot reach a Gaussian prediction or error model
+/// (#3621 review rounds 3 to 6): those an endpoint block (`endpoint_covs`) or an
+/// `[individual_parameters]` statement reads, minus those a live Gaussian read reaches.
+/// The Gaussian side is every [`OUTSIDE_READER_BLOCKS`] block but the endpoint ones, plus
+/// the engine's dose attributes bound by name (`F1`, `ALAG1`); [`live_reads_backwards`]
+/// runs the statements backwards with last-assignment semantics, so an assignment a later
+/// one overwrites (`V = CMT` before `V = TVV`, or before an `if` / `else` assigning `V` in
+/// every arm) is dead. A PK slot counts only through those
+/// blocks: `pk(...)` names its variables and an ODE reads its own, so an unread canonical
+/// name (`Q` beside `one_cpt_oral`) seeds nothing. A covariate read elsewhere (a level
+/// block's index column) is not listed.
+fn non_gaussian_covariates(
+    extracted: &ExtractedBlocks, indiv_stmts: &[Statement], endpoint_covs: Vec<String>,
+) -> Vec<String> {
+    let blocks: Vec<&str> = OUTSIDE_READER_BLOCKS
+        .iter()
+        .copied()
+        .filter(|b| !matches!(*b, "event_model" | "binary_model" | "count_model" | "markov_model"))
+        .collect();
+    let ids = identifiers_of_blocks(extracted, &blocks);
+    let mut needed: HashSet<String> = ids.clone();
+    needed.extend(
+        assigned_vars_in_order(indiv_stmts)
+            .into_iter()
+            .filter(|n| engine_dose_attr(n, false).is_some())
+            .map(|n| n.to_ascii_uppercase()),
+    );
+    let mut gaussian: HashSet<String> = HashSet::new();
+    live_reads_backwards(indiv_stmts, &mut needed, &mut gaussian);
+    let mut read = HashSet::new();
+    collect_covariates_in_stmts(indiv_stmts, &mut read);
+    let mut out: Vec<String> = endpoint_covs;
+    out.extend(read.into_iter().filter(|c| !out.contains(c)).collect::<Vec<_>>());
+    out.retain(|c| !gaussian.contains(c) && !ids.contains(&c.to_ascii_uppercase()));
+    out.sort();
+    out
+}
+
+/// Backward liveness over `stmts` (#3621 review rounds 6 and 7). On entry `needed` holds
+/// the upper-cased names read after `stmts`; on exit, those read before them. Every
+/// covariate a live statement reads goes into `gaussian`.
+///
+/// An assignment to a needed name is live and kills it (its own right-hand side may read it
+/// back). An `if` runs each arm on a copy of what is needed after it; what is needed before
+/// it is the union of the arms, plus the after-set itself when there is no `else` (no arm
+/// may run), so only an `if` / `else` assigning a name in every arm kills it. Its
+/// conditions are live when any arm assigns a needed name.
+fn live_reads_backwards(
+    stmts: &[Statement], needed: &mut HashSet<String>, gaussian: &mut HashSet<String>,
+) {
+    fn note(needed: &mut HashSet<String>, gaussian: &mut HashSet<String>, e: &Expression) {
+        match e {
+            Expression::Variable(n) => {
+                needed.insert(n.to_ascii_uppercase());
+            }
+            Expression::Covariate(n) => {
+                gaussian.insert(n.clone());
+            }
+            _ => {}
+        }
+    }
+    for s in stmts.iter().rev() {
+        match s {
+            Statement::Assign(name, e) => {
+                if needed.remove(&name.to_ascii_uppercase()) {
+                    visit_expr_nodes(e, &mut |x| note(needed, gaussian, x));
+                }
+            }
+            Statement::If { branches, else_body } => {
+                let after = needed.clone();
+                let mut before = if else_body.is_none() { after.clone() } else { HashSet::new() };
+                for body in branches.iter().map(|(_, b)| b).chain(else_body) {
+                    let mut arm = after.clone();
+                    live_reads_backwards(body, &mut arm, gaussian);
+                    before.extend(arm);
+                }
+                *needed = before;
+                let stmt = std::slice::from_ref(s);
+                if assigned_vars_in_order(stmt)
+                    .iter()
+                    .any(|n| after.contains(&n.to_ascii_uppercase()))
+                {
+                    for (cond, _) in branches {
+                        visit_condition_nodes(cond, &mut |x| note(needed, gaussian, x));
+                    }
+                }
+            }
+            // Not built before resolution; read conservatively: all or nothing.
+            _ => {
+                let stmt = std::slice::from_ref(s);
+                if assigned_vars_in_order(stmt)
+                    .iter()
+                    .any(|n| needed.contains(&n.to_ascii_uppercase()))
+                {
+                    visit_stmt_nodes(stmt, &mut |x| note(needed, gaussian, x));
+                }
+            }
+        }
+    }
+}
+
 /// Parse a full model string including all optional blocks.
 pub fn parse_full_model(content: &str) -> Result<ParsedModel, String> {
     parse_full_model_with(content, &ParseBindings::default())
@@ -4518,6 +4637,14 @@ pub fn parse_full_model_with(
     // hand-written `ode(...)` form *before* anything else looks at the blocks, so
     // the rest of this function — including ODE detection below — sees a normal
     // ODE model with no special-casing.
+    // The template's name, for `W_OBS_CMT_NOT_PREDICTED` (#3621): after the rewrite the
+    // model reads as a hand-written `ode(...)`.
+    let ode_template_name = extracted.unnamed.get("structural_model").and_then(|lines| {
+        lines.iter().find_map(|l| {
+            let rest = l.strip_prefix("ode_template")?.trim_start();
+            Some(rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next()?.to_string())
+        })
+    });
     apply_ode_template(&mut extracted)?;
     // Compartment-free (`$PRED`-equivalent) structural model (#811): if
     // [structural_model] declares its prediction directly instead of a `pk`/`ode`
@@ -5221,16 +5348,18 @@ pub fn parse_full_model_with(
         .chain(eta_names.iter())
         .find(|n| is_synthetic_readout_param(n.as_str()))
     {
-        let (prefix, reserved_for) = if bad.starts_with(PKTIME_SYNTH_PREFIX) {
-            (PKTIME_SYNTH_PREFIX, "internal `pk(...=TIME)` mapping parameters")
+        let (prefix, reserved_for, issue) = if bad.starts_with(PKTIME_SYNTH_PREFIX) {
+            (PKTIME_SYNTH_PREFIX, "internal `pk(...=TIME)` mapping parameters", "#486")
         } else if bad.starts_with(ROUTE_LAG_SYNTH_PREFIX) {
-            (ROUTE_LAG_SYNTH_PREFIX, "internal route-lag parameters")
+            (ROUTE_LAG_SYNTH_PREFIX, "internal route-lag parameters", "#486")
+        } else if bad.starts_with(GAP_CLOCK_SYNTH_PREFIX) {
+            (GAP_CLOCK_SYNTH_PREFIX, "the internal gap-clock anchor of `TSLE`", "#3507")
         } else {
-            (READOUT_SYNTH_PREFIX, "internal Form-C readout parameters")
+            (READOUT_SYNTH_PREFIX, "internal Form-C readout parameters", "#486")
         };
         return Err(format!(
             "parameter name `{bad}` uses the reserved `{prefix}` prefix, which ferx \
-             reserves for {reserved_for} (#486). Rename it."
+             reserves for {reserved_for} ({issue}). Rename it."
         ));
     }
     // #3465: a `[derived]` read of `__cmt_<i>` is always compartment `i`.
@@ -5292,6 +5421,32 @@ pub fn parse_full_model_with(
     // reserving PK_IDX_F / PK_IDX_LAGTIME). The RHS evaluator, the parameter
     // writer (`build_pk_param_fn`), and `pk_indices` all share this map.
     // Empty for analytical models, which route through `pk_param_map` instead.
+    // #3507: each clock-reset hazard that reads the gap clock `TSLE` gets a synthetic
+    // individual parameter `__ferx_tlast_<cmt>` (a PK slot the walks overwrite with the last
+    // record time at each segment start), and its hazard reads `TSLE` as `TIME` minus it.
+    #[cfg(feature = "survival")]
+    let gap_clock_cmts: Vec<usize> = if uses_ode_param_layout {
+        let mut cmts = Vec::new();
+        for (cmt, expr, reset) in prescan_ode_hazard_decls(&extracted)? {
+            if !reads_ident(&expr, GAP_CLOCK_NAME) {
+                continue;
+            }
+            if !reset {
+                return Err(format!(
+                    "[event_model] CMT={cmt} `hazard = {expr}` reads `{GAP_CLOCK_NAME}`, the time \
+                     since the previous event, which only a `type = rtte, clock = reset` \
+                     endpoint restarts (#3507). Use `TIME` for a hazard on absolute time."
+                ));
+            }
+            let synth = format!("{GAP_CLOCK_SYNTH_PREFIX}{cmt}");
+            indiv_var_names.push(synth.clone());
+            indiv_stmts.push(Statement::Assign(synth, Expression::Literal(0.0)));
+            cmts.push(cmt);
+        }
+        cmts
+    } else {
+        Vec::new()
+    };
     let ode_slot_map: Vec<usize> =
         if uses_ode_param_layout { ode_param_slots(&indiv_var_names)? } else { Vec::new() };
 
@@ -5343,6 +5498,12 @@ pub fn parse_full_model_with(
             if let Some(why) = ode_level_block_read(&hazard_expr)? {
                 return Err(format!("[event_model] CMT={cmt} `hazard = {hazard_expr}`: {why}"));
             }
+            let hazard_expr = if gap_clock_cmts.contains(&cmt) {
+                let anchor = format!("(TIME - {GAP_CLOCK_SYNTH_PREFIX}{cmt})");
+                replace_ident(&hazard_expr, GAP_CLOCK_NAME, &anchor)
+            } else {
+                hazard_expr
+            };
             ode_lines.push(format!("d/dt({state}) = {hazard_expr}"));
             state_names.push(state);
             chz_state_map.insert(cmt, chz_idx);
@@ -5356,6 +5517,23 @@ pub fn parse_full_model_with(
             &ode_slot_map,
             &chz_state_slots,
         )?;
+        #[cfg(feature = "survival")]
+        {
+            ode_spec.rhs_program.as_mut().expect("the parser compiles the RHS").gap_clocks =
+                gap_clock_cmts
+                    .iter()
+                    .map(|&cmt| {
+                        let synth = format!("{GAP_CLOCK_SYNTH_PREFIX}{cmt}");
+                        let i =
+                            indiv_var_names.iter().position(|n| *n == synth).expect("pushed above");
+                        crate::ode::GapClock {
+                            cmt,
+                            slot: ode_slot_map[i],
+                            chz_state: chz_state_map[&cmt],
+                        }
+                    })
+                    .collect();
+        }
 
         // Parse optional [diffusion] block: one `DIFF_<STATE>` theta per declared state.
         let diffusion_decls: Vec<(usize, String, DiffusionDecl)> = match blocks.get("diffusion") {
@@ -6609,14 +6787,19 @@ pub fn parse_full_model_with(
     // ── [data_selection] block ────────────────────────────────────────────────
     // Parsed after [fit_options] and merged into the same FitOptions so the
     // read-time filtering code has a single place to look.
+    // A bracketed `ignore_subjects` list may wrap over several lines (#3640): join
+    // it up to its `]` first. A line that is still not `key = value` is an error,
+    // never skipped: a skipped wrapped line once kept its subjects in the fit.
     if let Some(lines) = blocks.get("data_selection") {
-        for line in lines {
-            let parts: Vec<&str> = line.splitn(2, '=').map(|s| s.trim()).collect();
-            if parts.len() != 2 {
-                continue;
-            }
-            let key = parts[0];
-            let value = parts[1];
+        for line in join_wrapped_subject_lists(lines)? {
+            let Some((key, value)) = line.split_once('=') else {
+                return Err(format!(
+                    "[data_selection]: `{}` is not a `key = value` line — valid keys are \
+                     ignore, accept, ignore_subjects",
+                    line.trim()
+                ));
+            };
+            let (key, value) = (key.trim(), value.trim());
             if key != "ignore" && key != "accept" && key != "ignore_subjects" {
                 return Err(format!(
                     "[data_selection]: unknown key `{key}` — valid keys are \
@@ -6634,6 +6817,7 @@ pub fn parse_full_model_with(
     // and fits it with options that set no override scores it under the file's method. The
     // options keep `Some` too, so a file entry point passing them on states it explicitly.
     let mut model = model;
+    model.indiv_param_partials.ode_template_name = ode_template_name;
     if let Some(bloq) = fit_options.bloq_method {
         model.bloq_method = bloq;
     }
@@ -7519,6 +7703,8 @@ pub fn parse_full_model_with(
     #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
     let mut endpoint_stmts: Vec<Statement> = Vec::new();
     #[cfg(feature = "survival")]
+    let mut endpoint_covs: Vec<String> = Vec::new();
+    #[cfg(feature = "survival")]
     {
         let theta_names = model.theta_names.clone();
         let eta_names = model.eta_names.clone();
@@ -7551,11 +7737,11 @@ pub fn parse_full_model_with(
             model.endpoints.insert(cmt, endpoint);
             // Union covariate names from [event_model] expressions into the model's
             // covariate set so they appear in the covariate table and validation warnings.
-            for cov in event_covs {
-                if !model.referenced_covariates.contains(&cov) {
-                    model.referenced_covariates.push(cov);
-                }
-            }
+            register_endpoint_covariates(
+                &mut model.referenced_covariates,
+                &mut endpoint_covs,
+                event_covs,
+            );
             event_model_used_thetas.extend(blk_thetas);
             event_model_used_etas.extend(blk_etas);
         }
@@ -7588,11 +7774,11 @@ pub fn parse_full_model_with(
                 ));
             }
             model.endpoints.insert(cmt, endpoint);
-            for cov in bin_covs {
-                if !model.referenced_covariates.contains(&cov) {
-                    model.referenced_covariates.push(cov);
-                }
-            }
+            register_endpoint_covariates(
+                &mut model.referenced_covariates,
+                &mut endpoint_covs,
+                bin_covs,
+            );
             event_model_used_thetas.extend(blk_thetas);
             event_model_used_etas.extend(blk_etas);
         }
@@ -7625,11 +7811,11 @@ pub fn parse_full_model_with(
                 ));
             }
             model.endpoints.insert(cmt, endpoint);
-            for cov in cnt_covs {
-                if !model.referenced_covariates.contains(&cov) {
-                    model.referenced_covariates.push(cov);
-                }
-            }
+            register_endpoint_covariates(
+                &mut model.referenced_covariates,
+                &mut endpoint_covs,
+                cnt_covs,
+            );
             event_model_used_thetas.extend(blk_thetas);
             event_model_used_etas.extend(blk_etas);
         }
@@ -7676,11 +7862,11 @@ pub fn parse_full_model_with(
                     ));
                 }
                 model.endpoints.insert(cmt, endpoint);
-                for cov in ctmm_covs {
-                    if !model.referenced_covariates.contains(&cov) {
-                        model.referenced_covariates.push(cov);
-                    }
-                }
+                register_endpoint_covariates(
+                    &mut model.referenced_covariates,
+                    &mut endpoint_covs,
+                    ctmm_covs,
+                );
                 event_model_used_thetas.extend(blk_thetas);
                 event_model_used_etas.extend(blk_etas);
             }
@@ -7688,6 +7874,10 @@ pub fn parse_full_model_with(
 
         model.referenced_covariates.sort();
     }
+    #[cfg(not(feature = "survival"))]
+    let endpoint_covs = Vec::new();
+    model.indiv_param_partials.non_gaussian_covariates =
+        non_gaussian_covariates(&extracted, &indiv_stmts, endpoint_covs);
     // #2562: the gathers an endpoint block reads count for the pre-fit index check too, and
     // they were parsed after `theta_blocks` took its first copy.
     model.indiv_param_partials.theta_blocks.uses = VectorThetaScope::uses();
@@ -10803,22 +10993,9 @@ pub fn parse_event_model_block(
     // endpoint only records that accumulator's state index. Mutually exclusive with
     // the analytic closed-form `family` keys.
     if hazard_present {
-        // Clock-reset RTTE with a drug-driven ODE hazard needs a fresh ODE solve from
-        // each renewal state over gap time, integrating `h(τ, state_reset(τ))` per gap —
-        // not supported (#3507). Clock-forward is fully supported: the cumulative hazard
-        // is integrated once over the absolute risk window and gap contributions are
-        // `H(tₖ) − H(tₖ₋₁)` (#3152).
-        if matches!(
-            recurrence,
-            crate::types::TteRecurrence::Repeated { clock: crate::types::RtteClock::Reset }
-        ) {
-            return Err(format!(
-                "[event_model]: CMT={cmt} combines `type = rtte, clock = reset` with an \
-                 ODE-accumulated `hazard = ...` (drug-driven joint PK-RTTE, clock-reset). Use \
-                 `clock = forward` (Andersen–Gill) for an ODE-driven hazard, or an analytic \
-                 `family` hazard for clock-reset RTTE (#3507)."
-            ));
-        }
+        // Clock-reset RTTE (#3507): the hazard reads its gap clock as `TSLE`, and each gap
+        // scores `H(tₖ) − H(tₖ₋₁)` off the one solve, as clock-forward does (#3152). A hazard
+        // that does not read `TSLE` scores what `clock = forward` scores.
         if family_opt.is_some()
             || scale_expr.is_some()
             || shape_expr.is_some()
@@ -12649,6 +12826,15 @@ impl CtmmGeneratorTree {
 /// there, so they are skipped rather than errored on in this lightweight pass).
 #[cfg(feature = "survival")]
 pub fn prescan_ode_hazards(extracted: &ExtractedBlocks) -> Result<Vec<(usize, String)>, String> {
+    Ok(prescan_ode_hazard_decls(extracted)?.into_iter().map(|(c, e, _)| (c, e)).collect())
+}
+
+/// [`prescan_ode_hazards`] with each hazard's clock: `true` for a `type = rtte, clock = reset`
+/// endpoint, whose hazard may read the gap clock `TSLE` (#3507).
+#[cfg(feature = "survival")]
+fn prescan_ode_hazard_decls(
+    extracted: &ExtractedBlocks,
+) -> Result<Vec<(usize, String, bool)>, String> {
     let mut event_blocks: Vec<&Vec<String>> = Vec::new();
     if let Some(lines) = extracted.unnamed.get("event_model") {
         event_blocks.push(lines);
@@ -12659,10 +12845,11 @@ pub fn prescan_ode_hazards(extracted: &ExtractedBlocks) -> Result<Vec<(usize, St
         }
     }
 
-    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut out: Vec<(usize, String, bool)> = Vec::new();
     for lines in event_blocks {
         let mut cmt: Option<usize> = None;
         let mut hazard: Option<String> = None;
+        let (mut rtte, mut reset) = (false, false);
         for line in lines {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -12675,13 +12862,15 @@ pub fn prescan_ode_hazards(extracted: &ExtractedBlocks) -> Result<Vec<(usize, St
             match parts[0] {
                 "cmt" => cmt = parts[1].parse::<usize>().ok(),
                 "hazard" => hazard = Some(parts[1].to_string()),
+                "type" => rtte = parts[1] == "rtte",
+                "clock" => reset = parts[1] == "reset",
                 _ => {}
             }
         }
         if let Some(expr) = hazard {
             let cmt = cmt
                 .ok_or("[event_model]: `hazard` requires `cmt` (the TTE endpoint's compartment)")?;
-            out.push((cmt, expr));
+            out.push((cmt, expr, rtte && reset));
         }
     }
     Ok(out)
@@ -13601,9 +13790,8 @@ pub fn parse_data_block(lines: &[String]) -> Result<DataBlock, String> {
 /// directory happens in [`parse_full_model_file`], the same split `[data] path`
 /// uses, because this function only ever sees the model's *text*.
 ///
-/// An unknown key is an error rather than a silent skip. `[data_selection]`
-/// above does skip unknown keys, and that is the behaviour #1040 went and fixed
-/// for block *names* for the same reason it is wrong here: a typo'd
+/// An unknown key is an error rather than a silent skip, the behaviour #1040
+/// fixed for block *names* for the same reason it is wrong here: a typo'd
 /// `from_fit_file =` would parse cleanly, import nothing, and produce an
 /// unpenalized fit that looks exactly like a penalized one.
 pub fn parse_priors_block(lines: &[String]) -> Result<String, String> {
@@ -14749,7 +14937,14 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         }
         "ignore_subjects" => {
             // Accept `[3, 17, 42]` or `3` (single value).
-            let raw = value.trim().trim_start_matches('[').trim_end_matches(']');
+            let value = value.trim();
+            let raw = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(value);
+            if raw.contains(['[', ']']) {
+                return Err(format!(
+                    "[data_selection] ignore_subjects: unbalanced brackets in '{value}' — \
+                     write the list as `[id, id, …]`"
+                ));
+            }
             for part in raw.split(',') {
                 let id = part.trim().to_string();
                 if id.is_empty() {
@@ -14780,6 +14975,48 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
     }
     opts.user_set_keys.push(key.to_string());
     Ok(true)
+}
+
+/// Join an `ignore_subjects = [` list wrapped over several `[data_selection]`
+/// lines up to the line ending in its `]` (#3640). Only that key's list is joined:
+/// a `[` inside an `ignore`/`accept` filter (e.g. a quoted label) is never a list,
+/// and counting it would swallow the next rule into the filter's string.
+///
+/// A list whose `]` never comes is an error quoting its opening line, whether the
+/// block ends first or a later `key = value` line does, so the following rule is
+/// never read as list entries.
+fn join_wrapped_subject_lists(lines: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    // The open list's index in `out`, and its opening line for the error.
+    let mut open: Option<(usize, &str)> = None;
+    for line in lines {
+        if let Some((i, _)) = open {
+            if line.contains('=') {
+                break;
+            }
+            out[i].push(' ');
+            out[i].push_str(line.trim());
+            if line.trim_end().ends_with(']') {
+                open = None;
+            }
+            continue;
+        }
+        let opens_list = line.split_once('=').is_some_and(|(key, value)| {
+            let value = value.trim();
+            key.trim() == "ignore_subjects" && value.starts_with('[') && !value.ends_with(']')
+        });
+        if opens_list {
+            open = Some((out.len(), line.trim()));
+        }
+        out.push(line.clone());
+    }
+    match open {
+        Some((_, first)) => Err(format!(
+            "[data_selection] ignore_subjects: the `[` opened in `{first}` is never \
+             closed — end the list with `]` before the next `key = value` line"
+        )),
+        None => Ok(out),
+    }
 }
 
 /// Append `s` (trimmed) to `vec` only if not already present (case-sensitive).
@@ -18622,7 +18859,7 @@ pub fn build_ode_spec_with(
     // These names are reserved: reject any ODE state, individual parameter, or
     // intermediate that collides with a reserved slot so the injected solver-time
     // values are always reachable.
-    const RESERVED_ODE_NAMES: &[&str] = &["TIME", "T", "TAFD", "TAD", "MACHEPS"];
+    const RESERVED_ODE_NAMES: &[&str] = &["TIME", "T", "TAFD", "TAD", "MACHEPS", GAP_CLOCK_NAME];
     for reserved in RESERVED_ODE_NAMES {
         let collides = state_names_owned
             .iter()
@@ -18632,7 +18869,7 @@ pub fn build_ode_spec_with(
         if collides {
             return Err(format!(
                 "[odes] the name `{reserved}` is reserved for a solver-injected builtin \
-                 (TIME/TAFD/TAD/MACHEPS) and cannot be used as a state, \
+                 (TIME/TAFD/TAD/MACHEPS/TSLE) and cannot be used as a state, \
                  individual-parameter, or intermediate name"
             ));
         }
@@ -18673,6 +18910,12 @@ pub fn build_ode_spec_with(
     if !undefined_rhs.is_empty() {
         let mut names: Vec<String> = undefined_rhs.into_iter().collect();
         names.sort();
+        if let Some(n) = names.iter().find(|n| n.eq_ignore_ascii_case(GAP_CLOCK_NAME)) {
+            return Err(format!(
+                "[odes]: `{n}` (the time since the previous event) is readable only in the \
+                 `hazard = ...` of a `type = rtte, clock = reset` [event_model] (#3507)."
+            ));
+        }
         let mut defined: Vec<String> = state_names_owned
             .iter()
             .chain(indiv_names_owned.iter())
@@ -19044,6 +19287,7 @@ pub fn build_ode_spec_with(
         init_program,
         reg: rhs_reg.as_ref().ok().cloned(),
         reg_refusal: rhs_reg.err(),
+        gap_clocks: Vec::new(),
         hoist: rhs_hoist,
         binding,
         f64_rhs: 0,
@@ -29307,6 +29551,62 @@ pub fn is_synthetic_readout_param(name: &str) -> bool {
     name.starts_with(READOUT_SYNTH_PREFIX)
         || name.starts_with(PKTIME_SYNTH_PREFIX)
         || name.starts_with(ROUTE_LAG_SYNTH_PREFIX)
+        || name.starts_with(GAP_CLOCK_SYNTH_PREFIX)
+}
+
+/// The gap clock a clock-reset repeated-event hazard reads (#3507): the time since the
+/// subject's previous record on the endpoint's compartment, or since time 0 before the first.
+pub(crate) const GAP_CLOCK_NAME: &str = "TSLE";
+
+/// Reserved prefix for the synthetic individual parameter holding a gap clock's last record
+/// time (`__ferx_tlast_<cmt>`, #3507); see [`crate::ode::GapClock`].
+pub(crate) const GAP_CLOCK_SYNTH_PREFIX: &str = "__ferx_tlast_";
+
+/// Whether `src` reads the identifier `name` (ASCII case-insensitive, as the `[odes]` names
+/// are). An identifier starts at a letter or `_` not preceded by a word character or `.`.
+#[cfg(feature = "survival")]
+fn reads_ident(src: &str, name: &str) -> bool {
+    ident_spans(src).any(|(a, b)| src[a..b].eq_ignore_ascii_case(name))
+}
+
+/// `src` with every read of the identifier `name` (as [`reads_ident`] finds them) replaced by
+/// `with`.
+#[cfg(feature = "survival")]
+fn replace_ident(src: &str, name: &str, with: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut last = 0;
+    for (a, b) in ident_spans(src).filter(|&(a, b)| src[a..b].eq_ignore_ascii_case(name)) {
+        out.push_str(&src[last..a]);
+        out.push_str(with);
+        last = b;
+    }
+    out.push_str(&src[last..]);
+    out
+}
+
+/// The byte spans of the identifiers in `src` (see [`reads_ident`]).
+#[cfg(feature = "survival")]
+fn ident_spans(src: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let b = src.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < b.len() {
+            let start = i;
+            if word(b[i]) {
+                while i < b.len() && word(b[i]) {
+                    i += 1;
+                }
+                let preceded = start > 0 && b[start - 1] == b'.';
+                if !b[start].is_ascii_digit() && !preceded {
+                    return Some((start, i));
+                }
+            } else {
+                i += 1;
+            }
+        }
+        None
+    })
 }
 
 /// A θ/η reference desugared out of a Form-C readout into a synthetic individual
@@ -33660,6 +33960,8 @@ pub struct SwitchRhs {
 }
 
 pub struct OdeRhsProgram {
+    /// The gap clocks its hazards read as `TSLE` (#3507); see `OdeSpec::gap_clocks`.
+    pub(crate) gap_clocks: Vec<crate::ode::GapClock>,
     pub(crate) stmts: Vec<Statement>,
     pub(crate) n_vars_total: usize,
     state_count: usize,
@@ -36421,6 +36723,15 @@ pub struct IndivParamPartials {
     /// column (#3445). `check_derived_names` refuses each one no subject carries,
     /// which would otherwise read 0. Empty without a `[derived]` block.
     pub(crate) derived_data_names: Vec<(String, String)>,
+    /// The covariates the model reads that cannot reach a Gaussian prediction or error
+    /// model (#3621 review rounds 3 to 6), read through
+    /// [`crate::types::CompiledModel::non_gaussian_covariates`]. Empty for hand-built
+    /// fixtures.
+    pub(crate) non_gaussian_covariates: Vec<String>,
+    /// The `ode_template` the model was written with (`one_cpt_oral`), read through
+    /// [`crate::types::CompiledModel::ode_template_name`] (#3621). `None` for a model
+    /// written as `pk`, `[odes]` or an algebraic prediction.
+    pub(crate) ode_template_name: Option<String>,
     /// The `[data]` block's renames, `(new name, header)` (#3452). The reader keeps a
     /// renamed column under its new name only, so `check_derived_names` tells a
     /// `[derived]` read of the old header to write the new one. Empty without a
@@ -36459,6 +36770,8 @@ impl IndivParamPartials {
             slot_parameters: Vec::new(),
             derived_reads: Vec::new(),
             derived_data_names: Vec::new(),
+            non_gaussian_covariates: Vec::new(),
+            ode_template_name: None,
             data_renames: Vec::new(),
             random_indiv_params: None,
         }
@@ -36534,6 +36847,8 @@ pub fn build_indiv_param_partials(
         slot_parameters: Vec::new(),
         derived_reads: Vec::new(),
         derived_data_names: Vec::new(),
+        non_gaussian_covariates: Vec::new(),
+        ode_template_name: None,
         data_renames: Vec::new(),
         random_indiv_params: None,
     }
