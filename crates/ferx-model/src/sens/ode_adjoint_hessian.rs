@@ -90,9 +90,23 @@ pub fn subject_adjoint_cov_hessian_at(
     model: &CompiledModel, subject: &Subject, pt: &PackedPoint<'_>, eta_hat: &[f64],
     objective: Objective,
 ) -> Option<DMatrix<f64>> {
+    subject_adjoint_cov_hessian_with_gradient_at(model, subject, pt, eta_hat, objective)
+        .map(|(h, _)| h)
+}
+
+/// [`subject_adjoint_cov_hessian_at`] and, from the same pass, the subject's total packed
+/// gradient `dFᵢ/dx` over every packed axis (`pack_params` order): the `∇Ψ_w` the pass's
+/// sweeps form anyway, the mode's response included (`Ψ_w` differentiated along
+/// `(e_a, η′e_a)`). `None` for the gradient where the pass does not form it (a covariate
+/// network served through its reduced basis), in which case the caller takes the gradient
+/// elsewhere.
+pub fn subject_adjoint_cov_hessian_with_gradient_at(
+    model: &CompiledModel, subject: &Subject, pt: &PackedPoint<'_>, eta_hat: &[f64],
+    objective: Objective,
+) -> Option<(DMatrix<f64>, Option<Vec<f64>>)> {
     match cov_hessian(model, subject, pt, eta_hat, objective, HessianSel::Full)? {
-        HessianOut::Full(h) => Some(h),
-        HessianOut::Diag(_) | HessianOut::Block(..) => None,
+        HessianOut::Full(h, g) => Some((h, g)),
+        HessianOut::Diag(..) | HessianOut::Block(..) => None,
     }
 }
 
@@ -107,9 +121,23 @@ pub fn subject_adjoint_cov_diag_at(
     if axes.iter().any(|&i| i >= pt.x.len()) {
         return None;
     }
+    subject_adjoint_cov_diag_with_gradient_at(model, subject, pt, eta_hat, objective, axes)
+        .map(|(d, _)| d)
+}
+
+/// [`subject_adjoint_cov_diag_at`] and, from the same pass, the total packed gradient along
+/// `axes` (`dFᵢ/dx_a`, in `axes` order); `None` for the gradient where the pass does not form
+/// it (see [`subject_adjoint_cov_hessian_with_gradient_at`]).
+pub fn subject_adjoint_cov_diag_with_gradient_at(
+    model: &CompiledModel, subject: &Subject, pt: &PackedPoint<'_>, eta_hat: &[f64],
+    objective: Objective, axes: &[usize],
+) -> Option<(Vec<f64>, Option<Vec<f64>>)> {
+    if axes.iter().any(|&i| i >= pt.x.len()) {
+        return None;
+    }
     match cov_hessian(model, subject, pt, eta_hat, objective, HessianSel::Diag(axes))? {
-        HessianOut::Diag(d) => Some(d),
-        HessianOut::Full(_) | HessianOut::Block(..) => None,
+        HessianOut::Diag(d, g) => Some((d, g)),
+        HessianOut::Full(..) | HessianOut::Block(..) => None,
     }
 }
 
@@ -138,7 +166,7 @@ pub fn subject_adjoint_cov_block_with_gradient_at(
     }
     match cov_hessian(model, subject, pt, eta_hat, objective, HessianSel::Block(axes))? {
         HessianOut::Block(g, h) => Some((g, h)),
-        HessianOut::Full(_) | HessianOut::Diag(_) => None,
+        HessianOut::Full(..) | HessianOut::Diag(..) => None,
     }
 }
 
@@ -156,16 +184,18 @@ enum HessianSel<'a> {
 /// A covariance Hessian, the diagonal a [`HessianSel::Diag`] asked for, or the block a
 /// [`HessianSel::Block`] asked for with the total gradient along its axes.
 enum HessianOut {
-    Full(DMatrix<f64>),
-    Diag(Vec<f64>),
+    /// The matrix and, where the pass formed it, the total packed gradient over every axis.
+    Full(DMatrix<f64>, Option<Vec<f64>>),
+    /// The diagonal and, where the pass formed it, the total packed gradient along the axes.
+    Diag(Vec<f64>, Option<Vec<f64>>),
     Block(Vec<f64>, DMatrix<f64>),
 }
 
 impl HessianOut {
     fn all_finite(&self) -> bool {
         match self {
-            HessianOut::Full(h) => h.iter().all(|v| v.is_finite()),
-            HessianOut::Diag(d) => d.iter().all(|v| v.is_finite()),
+            HessianOut::Full(h, _) => h.iter().all(|v| v.is_finite()),
+            HessianOut::Diag(d, _) => d.iter().all(|v| v.is_finite()),
             HessianOut::Block(g, h) => {
                 g.iter().all(|v| v.is_finite()) && h.iter().all(|v| v.is_finite())
             }
@@ -183,8 +213,10 @@ fn cov_hessian(
         // The refusal sentinel is constant: its Hessian is the zero matrix.
         let n = pt.x.len();
         return match sel {
-            HessianSel::Full => Some(HessianOut::Full(DMatrix::zeros(n, n))),
-            HessianSel::Diag(axes) => Some(HessianOut::Diag(vec![0.0; axes.len()])),
+            HessianSel::Full => Some(HessianOut::Full(DMatrix::zeros(n, n), Some(vec![0.0; n]))),
+            HessianSel::Diag(axes) => {
+                Some(HessianOut::Diag(vec![0.0; axes.len()], Some(vec![0.0; axes.len()])))
+            }
             HessianSel::Block(axes) => Some(HessianOut::Block(
                 vec![0.0; axes.len()],
                 DMatrix::zeros(axes.len(), axes.len()),
@@ -342,12 +374,18 @@ fn hessian_with(
         .map(|(c, &i)| Dir::x(i, (0..sc.width).map(|k| eta_x[(k, c)]).collect()))
         .collect();
     let out = match sel {
-        HessianSel::Full => HessianOut::Full(psi_along(&plan, &w, &dirs)?.1),
+        HessianSel::Full => {
+            let (g, h) = psi_along(&plan, &w, &dirs)?;
+            HessianOut::Full(h, finite_gradient(g.as_slice()))
+        }
         HessianSel::Block(_) => {
             let (g, h) = psi_along(&plan, &w, &dirs)?;
             HessianOut::Block(g.as_slice().to_vec(), h)
         }
-        HessianSel::Diag(_) => HessianOut::Diag(psi_diag(&plan, &w, &dirs)?),
+        HessianSel::Diag(_) => {
+            let (d, g) = psi_diag(&plan, &w, &dirs)?;
+            HessianOut::Diag(d, finite_gradient(&g))
+        }
     };
     out.all_finite().then_some(out)
 }
@@ -371,10 +409,20 @@ fn psi_along(plan: &CovPlan<'_>, w: &[f64], dirs: &[Dir]) -> Option<(DVector<f64
 
 /// The diagonal of [`psi_along`]'s `∇²Ψ_w` along `dirs`: each lane read along its own
 /// direction only, `O(n)` reads instead of `O(n²)` and no `n × n` matrix.
-fn psi_diag(plan: &CovPlan<'_>, w: &[f64], dirs: &[Dir]) -> Option<Vec<f64>> {
+fn psi_diag(plan: &CovPlan<'_>, w: &[f64], dirs: &[Dir]) -> Option<(Vec<f64>, Vec<f64>)> {
     let mut diag = vec![0.0; dirs.len()];
-    psi_lanes(plan, w, dirs, |i, _, along| diag[i] = along(&dirs[i]))?;
-    Some(diag)
+    let mut grad = vec![0.0; dirs.len()];
+    psi_lanes(plan, w, dirs, |i, g, along| {
+        grad[i] = g;
+        diag[i] = along(&dirs[i]);
+    })?;
+    Some((diag, grad))
+}
+
+/// The pass's gradient when every component is finite, else `None`: a non-finite gradient
+/// is not served, and the caller takes it from its own route as if the pass had not formed it.
+fn finite_gradient(g: &[f64]) -> Option<Vec<f64>> {
+    g.iter().all(|v| v.is_finite()).then(|| g.to_vec())
 }
 
 /// The passes [`psi_along`] and [`psi_diag`] share: per pass [`pass_width`] of `dirs` as the
@@ -581,7 +629,7 @@ impl<'s> NnReduction<'s> {
                         hess[(a, b)] += gk * v;
                     }
                 }
-                HessianOut::Full(hess.symmetric_part())
+                HessianOut::Full(hess.symmetric_part(), None)
             }
             HessianSel::Block(_) => unreachable!("a block is assembled along its own axes"),
             // `cᵢᵀ H_B cᵢ` per axis plus the networks' own curvature on the diagonal, with no
@@ -604,6 +652,7 @@ impl<'s> NnReduction<'s> {
                             (ca.transpose() * &hbs * ca)[(0, 0)] + own[a]
                         })
                         .collect(),
+                    None,
                 )
             }
         };
