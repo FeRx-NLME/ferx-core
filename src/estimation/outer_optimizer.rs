@@ -9409,29 +9409,34 @@ fn optimize_bfgs(
         2.0 * pop_nll_opts(model, population, &params, eta_hats, h_matrices, kappas, options)
     };
 
-    let f_only = |x: &[f64], prev_etas: &[DVector<f64>]| -> f64 {
-        let params = unpack_params(x, init_params);
-        let mu_k = compute_mu_k(model, &params.theta, options.mu_referencing);
-        let (_, _, _, _, nll) = run_inner_loop_and_nll(
-            model,
-            population,
-            &params,
-            options,
-            Some(prev_etas),
-            // A line-search probe is never at the point the cache's modes were solved at.
-            cached_etas_kind.get().after_pass(false),
-            Some(&mu_k),
-            None,
-            None, // the built-in BFGS loop polls between iterations (#574)
-        );
-        // Penalized objective fed to the optimizer (unregularized fits unchanged).
-        let ofv = 2.0 * nll + nn_reg.penalty_value(&params.theta) + priors.penalty(x);
-        if ofv.is_finite() {
-            ofv
-        } else {
-            1e20
-        }
-    };
+    // One objective-only pass at a line-search probe, returning the value and the EBEs it
+    // solved. `predicted_from` carries the mode the start was predicted from, as in `fdfg`.
+    let f_only =
+        |x: &[f64],
+         prev_etas: &[DVector<f64>],
+         predicted_from: Option<crate::estimation::inner_optimizer::PredictedFromAll<'_>>|
+         -> (f64, Vec<DVector<f64>>) {
+            let params = unpack_params(x, init_params);
+            let mu_k = compute_mu_k(model, &params.theta, options.mu_referencing);
+            let (ehs, _, _, _, nll, _, _) = run_inner_loop_and_nll_prepared(
+                model,
+                population,
+                &params,
+                options,
+                Some(prev_etas),
+                predicted_from,
+                Some(&mu_k),
+                None,
+                None,
+                // A line-search probe is never at the point the cache's modes were solved at.
+                cached_etas_kind.get().after_pass(false),
+                None, // the built-in BFGS loop polls between iterations (#574)
+                None,
+            );
+            // Penalized objective fed to the optimizer (unregularized fits unchanged).
+            let ofv = 2.0 * nll + nn_reg.penalty_value(&params.theta) + priors.penalty(x);
+            (if ofv.is_finite() { ofv } else { 1e20 }, ehs)
+        };
 
     // `incumbent` is the #1520 salvage guard's reference: the optimizer-facing objective
     // and per-subject `2·nllᵢ` of the last accepted iterate. Returns this point's
@@ -9550,10 +9555,14 @@ fn optimize_bfgs(
             (f, g_s, ehs, hms, contribs)
         };
 
-    let f_only_s = |xs: &[f64], prev_etas: &[DVector<f64>]| -> f64 {
-        let x_r: Vec<f64> = (0..n).map(|i| xs[i] * scale[i]).collect();
-        f_only(&x_r, prev_etas)
-    };
+    let f_only_s =
+        |xs: &[f64],
+         prev_etas: &[DVector<f64>],
+         predicted_from: Option<crate::estimation::inner_optimizer::PredictedFromAll<'_>>|
+         -> (f64, Vec<DVector<f64>>) {
+            let x_r: Vec<f64> = (0..n).map(|i| xs[i] * scale[i]).collect();
+            f_only(&x_r, prev_etas, predicted_from)
+        };
 
     // Scale initial x into optimizer space.
     let mut xs: Vec<f64> = (0..n).map(|i| x[i] / scale[i]).collect();
@@ -9612,6 +9621,10 @@ fn optimize_bfgs(
     // #2799: as in pure Gauss–Newton, every `break` below sets this, so a loop that runs off
     // the end of `outer_maxiter` spent its budget.
     let mut exited_early = false;
+    // Line-search probes run, those started from a prediction, and accepted probes the
+    // gradient pass reused (#3638).
+    let (mut probe_count, mut predicted_probe_count, mut reused_probe_count) =
+        (0usize, 0usize, 0usize);
     for iter in 1..=options.outer_maxiter {
         n_iterations = iter;
 
@@ -9653,8 +9666,44 @@ fn optimize_bfgs(
             h_inv = DMatrix::identity(n, n);
         }
 
-        let alpha =
-            backtracking_line_search_warm(&xs, &d, &g, f_val, &bounds_s, &cached_etas, &f_only_s);
+        // Each probe starts at the first-order prediction from the accepted point's mode
+        // response (as the accepted step does below), and the accepted probe's EBEs are kept:
+        // the gradient pass at that step then starts at its mode instead of solving the
+        // same point again from a prediction (#3638). With no predictor, or with the
+        // `FERX_PROBE_PREDICT=0` A/B switch, a probe starts from the previous mode and
+        // nothing is kept.
+        let probe_reuse = use_predictor && probe_predict_enabled();
+        let (alpha, accepted_probe) = backtracking_line_search_probing(
+            &xs,
+            &d,
+            &g,
+            f_val,
+            &bounds_s,
+            &mut |xs_try: &[f64]| {
+                probe_count += 1;
+                let jac = last.eta_dx.as_ref().filter(|_| probe_reuse);
+                let Some(jac) = jac else {
+                    return (f_only_s(xs_try, &cached_etas, None).0, None);
+                };
+                let x_try_real: Vec<f64> = (0..n).map(|i| xs_try[i] * scale[i]).collect();
+                let start = crate::estimation::sens_outer_gradient::predict_warm_etas(
+                    &cached_etas,
+                    jac,
+                    &x_anchor_real,
+                    &x_try_real,
+                );
+                predicted_probe_count += 1;
+                let (f_try, solved) = f_only_s(
+                    xs_try,
+                    &start,
+                    Some(crate::estimation::inner_optimizer::PredictedFromAll {
+                        modes: &cached_etas,
+                        seeds: last.hessians.as_deref(),
+                    }),
+                );
+                (f_try, Some(solved))
+            },
+        );
 
         if alpha < 1e-18 {
             stall_count += 1;
@@ -9681,14 +9730,22 @@ fn optimize_bfgs(
         // falling back per subject to its mode where the solve fails from the prediction;
         // the plain warm start when there is no response.
         let x_new_real: Vec<f64> = (0..n).map(|i| xs[i] * scale[i]).collect();
-        let warm: Option<Vec<DVector<f64>>> = last.eta_dx.as_ref().map(|jac| {
-            crate::estimation::sens_outer_gradient::predict_warm_etas(
-                &cached_etas,
-                jac,
-                &x_anchor_real,
-                &x_new_real,
-            )
-        });
+        let warm: Option<Vec<DVector<f64>>> = match accepted_probe {
+            // The accepted probe already solved this very point: the gradient pass starts at
+            // its modes and only adds the gradient.
+            Some(solved) => {
+                reused_probe_count += 1;
+                Some(solved)
+            }
+            None => last.eta_dx.as_ref().map(|jac| {
+                crate::estimation::sens_outer_gradient::predict_warm_etas(
+                    &cached_etas,
+                    jac,
+                    &x_anchor_real,
+                    &x_new_real,
+                )
+            }),
+        };
         let mut new_last = crate::estimation::sens_outer_gradient::ModeResponses {
             want_dx: true,
             ..Default::default()
@@ -9796,6 +9853,15 @@ fn optimize_bfgs(
             exited_early = true;
             break;
         }
+    }
+
+    #[cfg(test)]
+    BFGS_PROBE_STATS.with(|c| c.set((probe_count, predicted_probe_count, reused_probe_count)));
+    if options.verbose && use_predictor {
+        eprintln!(
+            "Line search: {probe_count} probes, {predicted_probe_count} predicted, \
+             {reused_probe_count} accepted probes reused"
+        );
     }
 
     // Unscale xs back to real (log/Cholesky) space for unpacking and covariance.
@@ -10802,6 +10868,45 @@ pub(crate) fn warm_predictor_off() -> bool {
     return WARM_PREDICTOR_OFF.with(|c| c.get());
     #[cfg(not(test))]
     false
+}
+
+/// Whether the built-in BFGS/L-BFGS line search predicts its probes' EBE starts and hands the
+/// accepted probe's EBEs to the gradient pass (#3638). `FERX_PROBE_PREDICT=0` is the A/B
+/// switch; a test turns it off on its own thread with [`ProbePredictOff`].
+fn probe_predict_enabled() -> bool {
+    #[cfg(test)]
+    if PROBE_PREDICT_OFF.with(|c| c.get()) {
+        return false;
+    }
+    std::env::var("FERX_PROBE_PREDICT").map_or(true, |v| v != "0")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test switch: the built-in BFGS line search probes from the previous mode, as before #3638.
+    static PROBE_PREDICT_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `(line-search probes, probes started from a prediction, accepted probes reused by
+    /// the gradient pass)` of the last [`optimize_bfgs`] run on this thread.
+    static BFGS_PROBE_STATS: std::cell::Cell<(usize, usize, usize)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// RAII for [`PROBE_PREDICT_OFF`].
+#[cfg(test)]
+pub(crate) struct ProbePredictOff(bool);
+
+#[cfg(test)]
+impl ProbePredictOff {
+    pub(crate) fn new() -> Self {
+        Self(PROBE_PREDICT_OFF.with(|c| c.replace(true)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for ProbePredictOff {
+    fn drop(&mut self) {
+        PROBE_PREDICT_OFF.with(|c| c.set(self.0));
+    }
 }
 
 /// RAII for [`WARM_PREDICTOR_OFF`]: set while alive, the previous value restored on drop (so
@@ -12145,15 +12250,18 @@ fn lbfgs_two_loop(g: &[f64], s_hist: &[DVector<f64>], y_hist: &[DVector<f64>]) -
     (-r).iter().copied().collect()
 }
 
-fn backtracking_line_search_warm(
-    x: &[f64], d: &[f64], g: &[f64], f0: f64, bounds: &PackedBounds, prev_etas: &[DVector<f64>],
-    f_only: &dyn Fn(&[f64], &[DVector<f64>]) -> f64,
-) -> f64 {
+/// Armijo backtracking over `probe`, which evaluates the objective at a trial point and may
+/// hand back the EBEs it solved there. Returns the accepted step and the accepted probe's
+/// EBEs (`None` when it kept none, or no step was accepted).
+fn backtracking_line_search_probing(
+    x: &[f64], d: &[f64], g: &[f64], f0: f64, bounds: &PackedBounds,
+    probe: &mut dyn FnMut(&[f64]) -> (f64, Option<Vec<DVector<f64>>>),
+) -> (f64, Option<Vec<DVector<f64>>>) {
     let c1 = 1e-4;
     let n = x.len();
     let dg: f64 = d.iter().zip(g.iter()).map(|(di, gi)| di * gi).sum();
     if dg >= 0.0 {
-        return 0.0;
+        return (0.0, None);
     }
 
     let mut alpha = 1.0;
@@ -12162,16 +12270,25 @@ fn backtracking_line_search_warm(
         for i in 0..n {
             x_new[i] = (x[i] + alpha * d[i]).clamp(bounds.lower[i], bounds.upper[i]);
         }
-        let f_new = f_only(&x_new, prev_etas);
+        let (f_new, solved) = probe(&x_new);
         if f_new <= f0 + c1 * alpha * dg {
-            return alpha;
+            return (alpha, solved);
         }
         alpha *= 0.5;
         if alpha < 1e-18 {
-            return 0.0;
+            return (0.0, None);
         }
     }
-    0.0
+    (0.0, None)
+}
+
+/// [`backtracking_line_search_probing`] with every probe started from `prev_etas` unchanged.
+#[cfg(test)]
+fn backtracking_line_search_warm(
+    x: &[f64], d: &[f64], g: &[f64], f0: f64, bounds: &PackedBounds, prev_etas: &[DVector<f64>],
+    f_only: &dyn Fn(&[f64], &[DVector<f64>]) -> f64,
+) -> f64 {
+    backtracking_line_search_probing(x, d, g, f0, bounds, &mut |xp| (f_only(xp, prev_etas), None)).0
 }
 
 /// Analytic covariance-step gradient with ETAs/H fixed: `2·pop_nll` with no

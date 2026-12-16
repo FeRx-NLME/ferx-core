@@ -1199,6 +1199,13 @@ instead, and a solve that ends there is retried from it. Both are triggered by t
 objective, not by the size of the step, so neither touches a working prediction. A subject
 the adjoint declines, or one with no data, is predicted not to move.
 
+The built-in BFGS and L-BFGS loops (`Optimizer::Bfgs` and `Optimizer::Lbfgs`, reachable from the
+Rust API only) predict the starts of their line-search probes the same way, from the incumbent's
+mode response ([#3638](https://github.com/FeRx-NLME/ferx-core/issues/3638)). The accepted probe's
+modes then start the gradient pass at that step, which adds only the gradient instead of solving
+the same point a second time. A model outside the predictor's scope keeps the previous-mode
+probes, and `FERX_PROBE_PREDICT=0` restores them everywhere.
+
 On the FOCE/FOCEI benchmark fits the outer iterations fell by up to 60% at the same optimum
 (`mm` 166 → 67, `ctmm_pd_2state` 173 → 77, `pktte_joint` 110 → 46, `pk1` 51 → 31, `pk2_big`
 98 → 71).
