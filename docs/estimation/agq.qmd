@@ -39,7 +39,7 @@ default) is the Laplace approximation.
 From R:
 
 ```r
-fit <- ferx_fit(model, data, method = "agq", settings = list(n_agq = 5))
+fit <- ferx_fit(model, data, method = "laplace", settings = list(n_agq = 5))
 ```
 
 `n_agq` is the number of nodes **per random effect**. Odd values are
@@ -91,7 +91,7 @@ NONMEM-`LAPLACIAN`-comparable fit or a baseline to raise `n_agq` from.
 
 It is the cheapest quadrature configuration — one node, no grid. It still costs more
 per iteration than FOCEI, which needs no second derivatives of the prediction: on
-warfarin it takes fewer outer iterations than FOCEI (27 against 30) but about 1.5× its
+warfarin it takes fewer objective evaluations than FOCEI (27 against 30) but about 1.5× its
 wall time ([Speed](#speed)).
 
 The **Hessian anchor** is what the method name selects: `method = laplace` anchors
@@ -207,9 +207,10 @@ near 100, not the objective.
 
 Same model and data (10 subjects), covariance step off, measured 2026-12-15 on an
 Apple M5 Pro with the release `ferx` binary. Wall is the engine's `wall_time_secs`,
-median of 5 runs; the outer-iteration count does not depend on the machine.
+median of 5 runs. Evaluations are the outer optimizer's objective evaluations, as
+the fit reports them in `n_iterations`.
 
-| | outer iterations | wall, 1 thread | wall, 8 threads |
+| | evaluations | wall, 1 thread | wall, 8 threads |
 |---|---|---|---|
 | ferx FOCEI (analytic gradient) | 30 | 0.012 s | 0.008 s |
 | **ferx `laplace`, `n_agq = 1`** | 27 | **0.019 s** | **0.012 s** |
