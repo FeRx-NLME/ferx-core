@@ -13252,69 +13252,106 @@ fn m3_censored_rows_take_the_structured_kernel_exactly() {
 /// RUV IIV (`iiv_on_ruv`) rows take the structured kernel on the FOCEI-anchored objectives
 /// (#3638): FOCEI and the Gauss-Newton anchor's one node match the recorded kernel's Hessian,
 /// the rows gaining an `η_r` lane, `B`'s explicit `∂ℓ/∂η_r`, `H̃`'s `e_r G'ᵀ` cross term and its
-/// `e_r e_rᵀ` count. The exact anchor, quadrature and an M3-censored row under RUV IIV stay on
-/// the recorded kernel (asserted by the pass counter), with the same Hessian either way.
+/// `e_r e_rᵀ` count. `iiv_on_ruv` scales the whole residual variance by `exp(2η_r)` on every
+/// error model (`LikCtx::ruv_scale` times `variance_v`, in `focei_rows` as in
+/// `focei_gauss_row_r`), so `c̃_r = 2` holds on each; the table checks it numerically on the
+/// additive, proportional and combined models, and moves the `η_r` lane: two σ, three σ (the
+/// lane count `n_σ + 2 = NL`), `η_r` first or between two structural η, and `η_r` inside an
+/// Ω block. A power model (a custom magnitude), an `η_r` that also enters the prediction
+/// (`G_r ≠ 0`, declined once per point), the exact anchor, quadrature and an M3-censored row
+/// under RUV IIV stay on the recorded kernel (asserted by the pass counter), with the same
+/// Hessian either way.
 /// Mutation: drop the `e_r e_rᵀ` count (`2·ag(at[5])`) or the explicit `∂ℓ/∂η_r` from the
-/// reduce → the FOCEI and Gauss-Newton gaps leave rounding.
+/// reduce → the FOCEI and Gauss-Newton gaps leave rounding; restore the lane gate's
+/// `+ usize::from(ruv)` → the three-σ rows stop taking the structured kernel.
 #[test]
 fn iiv_on_ruv_rows_take_the_structured_kernel_exactly() {
     use ferx_model::sens::ode_provider::adjoint::hessian::st::{STRUCT_OFF, STRUCT_PASSES};
-    let mut m3 = parse_model_string(TWO_CPT_ODE_RUV).unwrap();
-    m3.bloq_method = crate::types::BloqMethod::M3;
-    let model = parse_model_string(TWO_CPT_ODE_RUV).unwrap();
-    assert!(model.residual_error_eta.is_some());
-    let mk = |m: &CompiledModel| {
-        subject(
-            m,
-            vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
-            &TIMES,
-            &[0.1, -0.05, 0.12],
-        )
+    const PROP: &str = "DV ~ proportional(PROP_ERR)";
+    const SIG: &str = "sigma PROP_ERR ~ 0.04";
+    const OM: &str = "omega ETA_CL ~ 0.09\n  omega ETA_V1 ~ 0.04\n  omega ETA_RUV ~ 0.10";
+    assert!(TWO_CPT_ODE_RUV.contains(PROP) && TWO_CPT_ODE_RUV.contains(SIG));
+    assert!(TWO_CPT_ODE_RUV.contains(OM));
+    let combined = |src: &str| {
+        src.replace(SIG, "sigma PROP_ERR ~ 0.04\n  sigma ADD_ERR ~ 0.01")
+            .replace(PROP, "DV ~ combined(PROP_ERR, ADD_ERR)")
     };
-    let plain = mk(&model);
-    let censored = censor(mk(&m3), &[0, 7, 8]);
+    let additive = TWO_CPT_ODE_RUV
+        .replace(SIG, "sigma ADD_ERR ~ 0.04")
+        .replace(PROP, "DV ~ additive(ADD_ERR)");
+    let combined_first = combined(
+        &TWO_CPT_ODE_RUV
+            .replace(OM, "omega ETA_RUV ~ 0.10\n  omega ETA_CL ~ 0.09\n  omega ETA_V1 ~ 0.04"),
+    );
+    // Three σ (the third read by no row) and `η_r` between the structural η, in a block.
+    let combined_block =
+        combined(&TWO_CPT_ODE_RUV.replace(
+            OM,
+            "block_omega (ETA_CL, ETA_RUV) = [0.09, 0.02, 0.10]\n  omega ETA_V1 ~ 0.04",
+        ))
+        .replace("sigma ADD_ERR ~ 0.01", "sigma ADD_ERR ~ 0.01\n  sigma SPARE_ERR ~ 0.01");
+    let power = TWO_CPT_ODE_RUV.replace(PROP, "DV ~ power(PROP_ERR, 0.8)");
+    let in_pred = TWO_CPT_ODE_RUV.replace("V2 = TVV2", "V2 = TVV2 * exp(ETA_RUV)");
+    let gn = Objective::Agq { n_agq: 1, exact: false };
+    let mut cases: Vec<(&str, String, Objective, bool, bool)> = Vec::new();
+    for (name, src, structured) in [
+        ("proportional", TWO_CPT_ODE_RUV.to_string(), true),
+        ("additive", additive, true),
+        ("combined, eta_r first", combined_first, true),
+        ("combined, three sigma, eta_r in a block", combined_block, true),
+        ("power", power, false),
+        ("eta_r in the prediction", in_pred, false),
+    ] {
+        cases.push((name, src.clone(), Objective::Focei, structured, false));
+        cases.push((name, src, gn, structured, false));
+    }
+    let p = TWO_CPT_ODE_RUV.to_string();
+    cases.push(("proportional", p.clone(), Objective::Agq { n_agq: 1, exact: true }, false, false));
+    cases.push((
+        "proportional",
+        p.clone(),
+        Objective::Agq { n_agq: 3, exact: false },
+        false,
+        false,
+    ));
+    cases.push(("proportional, M3 rows", p, Objective::Focei, false, true));
     with_fit_stack(|| {
-        for (label, m, s, objective, want_structured) in [
-            ("FOCEI", &model, &plain, Objective::Focei, true),
-            (
-                "Laplace, Gauss-Newton anchor",
-                &model,
-                &plain,
-                Objective::Agq { n_agq: 1, exact: false },
-                true,
-            ),
-            (
-                "Laplace, exact anchor",
-                &model,
-                &plain,
-                Objective::Agq { n_agq: 1, exact: true },
-                false,
-            ),
-            (
-                "AGQ 3, Gauss-Newton anchor",
-                &model,
-                &plain,
-                Objective::Agq { n_agq: 3, exact: false },
-                false,
-            ),
-            ("FOCEI, M3 rows", &m3, &censored, Objective::Focei, false),
-        ] {
-            let params = moved_params(m);
+        for (name, src, objective, want_structured, m3) in &cases {
+            let mut m = parse_model_string(src).unwrap();
+            assert!(m.residual_error_eta.is_some(), "{name}");
+            if *m3 {
+                m.bloq_method = crate::types::BloqMethod::M3;
+            }
+            let mut s = subject(
+                &m,
+                vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+                &TIMES,
+                &[0.1, -0.05, 0.12],
+            );
+            if *m3 {
+                s = censor(s, &[0, 7, 8]);
+            }
+            let params = moved_params(&m);
             let x = pack_params(&params);
-            let eta = ebe_for(m, s, &params, 1e-12, true);
+            let eta = ebe_for(&m, &s, &params, 1e-12, true);
             let h = |off: bool| {
                 STRUCT_OFF.with(|c| c.set(off));
                 STRUCT_PASSES.with(|c| c.set(0));
-                let h = subject_adjoint_cov_hessian(m, s, &params, &x, eta.as_slice(), objective);
+                let h =
+                    subject_adjoint_cov_hessian(&m, &s, &params, &x, eta.as_slice(), *objective);
                 STRUCT_OFF.with(|c| c.set(false));
                 h
             };
+            let label = format!("{name}, {objective:?}");
             let got = h(false).expect("the exact Hessian");
             let structured = STRUCT_PASSES.with(std::cell::Cell::get) > 0;
-            assert_eq!(structured, want_structured, "{label}: structured passes {structured}");
+            assert_eq!(structured, *want_structured, "{label}: structured passes {structured}");
+            if !want_structured {
+                continue;
+            }
             let want = h(true).expect("the recorded kernel's Hessian");
             let gap = rel_gap(got.as_slice(), want.as_slice());
-            eprintln!("RUV IIV, {label}: structured {structured}, gap {gap:.2e}");
+            eprintln!("RUV IIV, {label}: gap {gap:.2e}");
             assert!(gap < 1e-10, "{label}: {gap:.2e}");
         }
     });

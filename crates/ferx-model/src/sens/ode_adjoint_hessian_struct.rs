@@ -442,66 +442,78 @@ impl CovPlan<'_> {
     ) -> Option<std::cell::Ref<'_, Rows>> {
         if self.st_rows.borrow().is_none() {
             let family = self.family()?;
-            let pn = self.pn();
-            let n_obs = self.subject.observations.len();
-            let pop_lane = (family == Family::Foce).then_some(1);
-            let s0 = packed_segments(self.template).sigma_start();
-            let sig: Vec<usize> = (0..self.sc.params.sigma.values.len()).map(|k| s0 + k).collect();
-            let lane0 = 1 + usize::from(pop_lane.is_some());
-            let ruv = self
-                .ctx
-                .model
-                .residual_error_eta
-                .filter(|_| matches!(family.rows(), Family::FoceiR));
-            let lanes = lane0 + sig.len() + usize::from(ruv.is_some());
-            let (rs, l_chol) = match lanes {
-                0..=2 => self.eval_rows::<2>(family, n_obs, f, fp, xv, ev, &sig, lane0, ruv),
-                3 => self.eval_rows::<3>(family, n_obs, f, fp, xv, ev, &sig, lane0, ruv),
-                4 => self.eval_rows::<4>(family, n_obs, f, fp, xv, ev, &sig, lane0, ruv),
-                _ => self.eval_rows::<NL>(family, n_obs, f, fp, xv, ev, &sig, lane0, ruv),
-            }?;
-            let aggs = family.aggs();
-            let (at, na) = offsets(aggs, pn);
-            let nq = if family.rows() == Family::Laplace { pn * (pn + 1) / 2 } else { 0 };
-            let mut s = Vec::with_capacity(n_obs);
-            let mut g = Vec::with_capacity(n_obs);
-            let mut qs = Vec::with_capacity(n_obs);
-            let mut aggr = vec![0.0; na];
-            for (j, r) in rs.into_iter().enumerate() {
-                let gj: Vec<f64> = (0..pn).map(|k| gv(j, k)).collect();
-                // `focei_gauss_row_r`'s cross terms hold only where `η_r` is outside the
-                // prediction.
-                if ruv.is_some_and(|r| gj[r] != 0.0) {
-                    return None;
-                }
-                let qj: Vec<f64> = (0..nq).map(|t| qv(j, t)).collect();
-                for (k, &(si, mono)) in aggs.iter().enumerate() {
-                    let v = if mono == Mono::Q { &qj } else { &gj };
-                    let zero = vec![0.0; v.len()];
-                    aggr_t(mono, v, &zero, 0.0, r[si].value, pn, &mut aggr[at[k]..]);
-                }
-                s.push(r);
-                g.push(gj);
-                qs.push(qj);
+            if self.st_declined.get() {
+                return None;
             }
-            if family == Family::Foce {
-                // Production's gate: `1 + tr(LᵀSL)` (`S` the third aggregate).
-                let l = &l_chol;
-                let sq = sym(&aggr[at[2]..at[2] + pn * (pn + 1) / 2], pn);
-                let mut tr = 0.0;
-                for c in 0..pn {
-                    for a in 0..pn {
-                        for b in 0..pn {
-                            tr += l[a][c] * sq[a][b] * l[b][c];
+            // Formed or declined once per point: a decline is cached, so a later call (the mode
+            // response, then each pass) does not re-evaluate the rows to fail again.
+            let formed = (|| {
+                let pn = self.pn();
+                let n_obs = self.subject.observations.len();
+                let pop_lane = (family == Family::Foce).then_some(1);
+                let s0 = packed_segments(self.template).sigma_start();
+                let sig: Vec<usize> =
+                    (0..self.sc.params.sigma.values.len()).map(|k| s0 + k).collect();
+                let lane0 = 1 + usize::from(pop_lane.is_some());
+                let ruv = self
+                    .ctx
+                    .model
+                    .residual_error_eta
+                    .filter(|_| matches!(family.rows(), Family::FoceiR));
+                let lanes = lane0 + sig.len() + usize::from(ruv.is_some());
+                let (rs, l_chol) = match lanes {
+                    0..=2 => self.eval_rows::<2>(family, n_obs, f, fp, xv, ev, &sig, lane0, ruv),
+                    3 => self.eval_rows::<3>(family, n_obs, f, fp, xv, ev, &sig, lane0, ruv),
+                    4 => self.eval_rows::<4>(family, n_obs, f, fp, xv, ev, &sig, lane0, ruv),
+                    _ => self.eval_rows::<NL>(family, n_obs, f, fp, xv, ev, &sig, lane0, ruv),
+                }?;
+                let aggs = family.aggs();
+                let (at, na) = offsets(aggs, pn);
+                let nq = if family.rows() == Family::Laplace { pn * (pn + 1) / 2 } else { 0 };
+                let mut s = Vec::with_capacity(n_obs);
+                let mut g = Vec::with_capacity(n_obs);
+                let mut qs = Vec::with_capacity(n_obs);
+                let mut aggr = vec![0.0; na];
+                for (j, r) in rs.into_iter().enumerate() {
+                    let gj: Vec<f64> = (0..pn).map(|k| gv(j, k)).collect();
+                    // `focei_gauss_row_r`'s cross terms hold only where `η_r` is outside the
+                    // prediction.
+                    if ruv.is_some_and(|r| gj[r] != 0.0) {
+                        return None;
+                    }
+                    let qj: Vec<f64> = (0..nq).map(|t| qv(j, t)).collect();
+                    for (k, &(si, mono)) in aggs.iter().enumerate() {
+                        let v = if mono == Mono::Q { &qj } else { &gj };
+                        let zero = vec![0.0; v.len()];
+                        aggr_t(mono, v, &zero, 0.0, r[si].value, pn, &mut aggr[at[k]..]);
+                    }
+                    s.push(r);
+                    g.push(gj);
+                    qs.push(qj);
+                }
+                if family == Family::Foce {
+                    // Production's gate: `1 + tr(LᵀSL)` (`S` the third aggregate).
+                    let l = &l_chol;
+                    let sq = sym(&aggr[at[2]..at[2] + pn * (pn + 1) / 2], pn);
+                    let mut tr = 0.0;
+                    for c in 0..pn {
+                        for a in 0..pn {
+                            for b in 0..pn {
+                                tr += l[a][c] * sq[a][b] * l[b][c];
+                            }
                         }
                     }
+                    if !foce_woodbury_ok(tr) {
+                        return None;
+                    }
                 }
-                if !foce_woodbury_ok(tr) {
-                    return None;
-                }
-            }
-            *self.st_rows.borrow_mut() =
-                Some(Rows { family, pop_lane, sig, ruv, s, g, q: qs, aggr });
+                Some(Rows { family, pop_lane, sig, ruv, s, g, q: qs, aggr })
+            })();
+            let Some(formed) = formed else {
+                self.st_declined.set(true);
+                return None;
+            };
+            *self.st_rows.borrow_mut() = Some(formed);
         }
         let rows = self.st_rows.borrow();
         std::cell::Ref::filter_map(rows, Option::as_ref).ok()
@@ -1387,7 +1399,7 @@ impl CovPlan<'_> {
     pub(super) fn struct_mode(
         &self, along: &[Dir],
     ) -> Option<(Vec<f64>, DMatrix<f64>, DMatrix<f64>)> {
-        let family = self.family()?;
+        let family = self.family().filter(|_| !self.st_declined.get())?;
         let model = self.sc.model;
         let pn = self.pn();
         let nx = self.nx;
