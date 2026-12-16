@@ -697,6 +697,40 @@ pub fn focei_gauss_row<T: PkNum>(ctx: &LikCtx, j: usize, f: T, p: &ParT<T>) -> O
     Some((lj.v, lj.g[0], focei_alpha(vd.v, vd.g[0])))
 }
 
+/// Row `j` of the FOCEI diagonal path under RUV IIV as the structured covariance Hessian reads
+/// it (#3638): `(ℓ, ∂ℓ/∂f, α, ∂ℓ/∂η_r, c̃_f, 1)` at prediction `f` and RUV random effect `eta_r`
+/// — an uncensored Gaussian row, no SDE, no FREM. `V = V₀(f)·exp(2η_r)`, `α = 1/V + ½c̃_f²` with
+/// `c̃_f = ∂V/∂f / V`, so that `focei_rows`' `H̃` terms `g gᵀ/V + ½c̃ c̃ᵀ` (`c̃ = c̃_f·g` off `η_r`,
+/// `2` at it, `g_r = 0`) sum to `α·GGᵀ + c̃_f·(e_r Gᵀ + G e_rᵀ) + 2·e_r e_rᵀ` over the rows, the
+/// last scalar being the row's count.
+pub fn focei_gauss_row_r<T: PkNum>(
+    ctx: &LikCtx, j: usize, f: T, eta_r: T, p: &ParT<T>,
+) -> Option<[T; 6]> {
+    let r = ctx.model.residual_error_eta?;
+    let c = T::from_f64;
+    let pk = p.wrap_rows::<2>();
+    let lift = |x: T| DualT::<2, T> { v: x, g: [c(0.0); 2] };
+    let mut fd = lift(f);
+    fd.g[0] = c(1.0);
+    let ed: Vec<DualT<2, T>> = (0..=r)
+        .map(|k| {
+            let mut d = lift(if k == r { eta_r } else { c(0.0) });
+            if k == r {
+                d.g[1] = c(1.0);
+            }
+            d
+        })
+        .collect();
+    let ruv = ctx.ruv_scale(&ed);
+    let vd = ctx.variance_v(j, fd, ruv, &pk);
+    if !positive_finite(vd.v) {
+        return None;
+    }
+    let lj = gauss_l(ctx.subject.observations[j], fd, vd);
+    let cs = vd.g[0] / vd.v;
+    Some([lj.v, lj.g[0], focei_alpha(vd.v, vd.g[0]), lj.g[1], cs, c(1.0)])
+}
+
 /// An M3-censored row (`cens` its side) on the structured path: [`focei_rows`]' censored arm
 /// at no RUV IIV and no SDE, `(ℓ, ∂ℓ/∂f, g2)` with `ℓ = −2·log Φ(±(y − f)/√V)` and `g2` the
 /// `H̃` weight of [`m3_terms`] (#3638). `ℓ` and `∂ℓ/∂f` both come from one [`m3_l`] dual. A
@@ -743,11 +777,23 @@ pub fn gauss_row_l<T: PkNum>(ctx: &LikCtx, j: usize, f: T, p: &ParT<T>) -> Optio
 /// (plain FOCE) also excludes every M3-censored row: FOCE scores one at the marginal variance
 /// `R̃_jj = G_jΩG_jᵀ + R⁰`, which no row-local scalar holds (#3638).
 pub fn structured_rows_supported(ctx: &LikCtx, interaction: bool) -> bool {
+    ctx.model.residual_error_eta.is_none() && structured_rows_common(ctx, interaction)
+}
+
+/// Whether a subject with RUV IIV (`iiv_on_ruv`) has the FOCEI rows [`focei_gauss_row_r`]
+/// describes: the rest of [`structured_rows_supported`]'s conditions, and no M3-censored row (the
+/// censored arm's `η_r` cross terms are not derived here, #3638).
+pub fn structured_rows_supported_ruv(ctx: &LikCtx) -> bool {
+    ctx.model.residual_error_eta.is_some() && structured_rows_common(ctx, false)
+}
+
+/// The conditions [`structured_rows_supported`] and [`structured_rows_supported_ruv`] share;
+/// `censored_ok = false` excludes every M3-censored row.
+fn structured_rows_common(ctx: &LikCtx, censored_ok: bool) -> bool {
     let m = ctx.model;
-    (interaction || !(0..ctx.n()).any(|j| ctx.censored(j).is_some()))
+    (censored_ok || !(0..ctx.n()).any(|j| ctx.censored(j).is_some()))
         && ctx.densities.is_empty()
         && !ctx.cov.is_dense()
-        && m.residual_error_eta.is_none()
         && !ctx.sde
         && m.frem_config.is_none()
         && !ctx.subject.fremtype.iter().any(|&ft| ft > 0)
