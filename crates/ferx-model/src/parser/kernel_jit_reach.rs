@@ -3,14 +3,14 @@
 //! changes a plan, a kernel or a result.
 //!
 //! The recorded ODE plan carries every state of a segment on the same lanes: the η directions
-//! live anywhere in the segment's inputs ([`DirMask`]), for every state. The sensitivity of a
+//! live anywhere in the segment's inputs (`DirMask`), for every state. The sensitivity of a
 //! state in a direction vanishes identically when no path through the state Jacobian's
 //! structurally nonzero entries leads to that state from the states whose right-hand side or
 //! initial value depends on that direction; and the adjoint of a state vanishes when no
 //! observed state can be reached from it. The analysis here follows both over the recording:
 //! each loop call's outputs get the directions their *state* can carry, which the next call
 //! then reads as its initial state's directions, where the production masks
-//! ([`direction_masks`]) give every output the union of all the call's inputs.
+//! (`direction_masks`) give every output the union of all the call's inputs.
 use super::{def, direction_masks, uses, CallKind, DirMask, Flat};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
