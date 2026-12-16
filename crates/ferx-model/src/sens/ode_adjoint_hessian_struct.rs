@@ -383,8 +383,8 @@ impl CovPlan<'_> {
         let fam = match self.objective {
             Objective::Focei => Family::Focei,
             Objective::Foce => Family::Foce,
-            Objective::Agq { n_agq: 1, exact: true } => Family::Laplace,
-            Objective::Agq { n_agq: 1, exact: false } => Family::LaplaceGn,
+            Objective::Agq { n_agq: 1, exact: true, .. } => Family::Laplace,
+            Objective::Agq { n_agq: 1, exact: false, .. } => Family::LaplaceGn,
             Objective::Agq { exact: true, .. } => Family::AgqExact,
             Objective::Agq { exact: false, .. } => Family::AgqGn,
         };

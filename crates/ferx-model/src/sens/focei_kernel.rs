@@ -1372,10 +1372,11 @@ fn note_inner_hessian_route(subject: &Subject, generic: bool) {
     }
 }
 
-/// The exact η-Hessian `∂²l/∂η∂ηᵀ` of the conditional [`inner_l`] (`frozen = None`) at
+/// The exact η-Hessian `∂²l/∂η∂ηᵀ` of [`inner_l`] (conditional, or under `frozen`) at
 /// predictions with values `f`, η-gradients `G` and packed η-Hessians `Q` (the full mixed
 /// partials at `tri(k, l)`), for every site that anchors on it: the Laplace/AGQ gradient
-/// (taped and untaped), `exact_inner_hessian`, and the covariance step.
+/// (taped and untaped), `exact_inner_hessian`, and the covariance step. `frozen` is a
+/// non-interaction Laplace's `R⁰` (#3156).
 ///
 /// By the chain rule through the predictions ([`inner_hessian_through_predictions`]) unless a
 /// row reads η directly (`reads_eta_directly`), and otherwise by [`inner_l`] over a
@@ -1384,14 +1385,14 @@ fn note_inner_hessian_route(subject: &Subject, generic: bool) {
 /// valid variance): the generic path fails at the same row, so it is not re-run.
 ///
 pub fn exact_inner_hessian_kernel<T: PkNum>(
-    ctx: &LikCtx, f: &[T], g: &[Vec<T>], q: &[Vec<T>], eta: &[T], p: &ParT<T>,
+    ctx: &LikCtx, f: &[T], g: &[Vec<T>], q: &[Vec<T>], eta: &[T], p: &ParT<T>, frozen: Option<&[T]>,
 ) -> Option<Vec<Vec<T>>> {
     // A density's prior curvature depends on η, which the through-predictions form does not
     // read: the generic route differentiates the prior, density included (#1716).
     if reads_eta_directly(ctx) || !ctx.densities.is_empty() {
-        inner_hessian_generic(ctx, f, g, q, eta, p)
+        inner_hessian_generic(ctx, f, g, q, eta, p, frozen)
     } else {
-        inner_hessian_through_predictions(ctx, f, g, q, p)
+        inner_hessian_through_predictions(ctx, f, g, q, p, frozen)
     }
 }
 
@@ -1405,7 +1406,7 @@ pub fn exact_inner_hessian_kernel<T: PkNum>(
 /// one 4-component pass plus the `n(n+1)/2` assembly. The caller has established that no row
 /// reads η directly ([`exact_inner_hessian_kernel`]); `None` is an undefined row.
 pub fn inner_hessian_through_predictions<T: PkNum>(
-    ctx: &LikCtx, f: &[T], g: &[Vec<T>], q: &[Vec<T>], p: &ParT<T>,
+    ctx: &LikCtx, f: &[T], g: &[Vec<T>], q: &[Vec<T>], p: &ParT<T>, frozen: Option<&[T]>,
 ) -> Option<Vec<Vec<T>>> {
     #[cfg(any(test, feature = "test-support"))]
     note_inner_hessian_route(ctx.subject, false);
@@ -1426,7 +1427,8 @@ pub fn inner_hessian_through_predictions<T: PkNum>(
         (0..n).map(|a| (0..n).map(|b| half * (oi[a][b] + oi[b][a])).collect()).collect();
     for j in 0..f.len() {
         let fj = d2_seed(f[j]);
-        let l = row_l(ctx, j, fj, fj, d2_const(T::from_f64(0.0)), ruv, &el, &pl)?;
+        let vf = frozen.map_or(fj, |z| d2_const(z[j]));
+        let l = row_l(ctx, j, fj, vf, d2_const(T::from_f64(0.0)), ruv, &el, &pl)?;
         // Row invariants hoisted: `½ℓ″`, `½ℓ′`, and `½ℓ″·G_a` per `a`.
         let (hd1, hd2) = (half * l.v.g[0], half * l.g[0].g[0]);
         let (gj, qj) = (&g[j], &q[j]);
@@ -1449,13 +1451,14 @@ pub fn inner_hessian_through_predictions<T: PkNum>(
 /// direction is `η_a` and the inner `η_b`, the predictions carry `(f, G_·b, G_·a, Q_·ab)` and
 /// η its two unit vectors, so `l`'s `∂²/∂η_a∂η_b` is the entry. `None` where `inner_l` is.
 pub fn inner_hessian_generic<T: PkNum>(
-    ctx: &LikCtx, f: &[T], g: &[Vec<T>], q: &[Vec<T>], eta: &[T], p: &ParT<T>,
+    ctx: &LikCtx, f: &[T], g: &[Vec<T>], q: &[Vec<T>], eta: &[T], p: &ParT<T>, frozen: Option<&[T]>,
 ) -> Option<Vec<Vec<T>>> {
     #[cfg(any(test, feature = "test-support"))]
     note_inner_hessian_route(ctx.subject, true);
     let n = eta.len();
     let (zero, one) = (T::from_f64(0.0), T::from_f64(1.0));
     let pd = p.map(d2_const);
+    let fz: Option<Vec<D2<T>>> = frozen.map(|z| z.iter().map(|&x| d2_const(x)).collect());
     let mut h: Vec<Vec<T>> = vec![vec![zero; n]; n];
     for a in 0..n {
         for b in 0..=a {
@@ -1472,7 +1475,7 @@ pub fn inner_hessian_generic<T: PkNum>(
                     g: [DualT { v: if m == a { one } else { zero }, g: [zero] }],
                 })
                 .collect();
-            let e = inner_l(ctx, &fh, &eh, &pd, None)?.g[0].g[0];
+            let e = inner_l(ctx, &fh, &eh, &pd, fz.as_deref())?.g[0].g[0];
             h[a][b] = e;
             h[b][a] = e;
         }

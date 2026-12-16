@@ -30,7 +30,8 @@
 //!
 //! There are no third-order sensitivity tables and no finite differences, and FOCE's
 //! frozen-variance mode (whose `R⁰` moves with θ through `f(η = 0)`) is just another term
-//! of `g`.
+//! of `g`. A non-interaction Laplace stage (`Objective::Agq { frozen: true, .. }`, #3156) is
+//! declined here and takes the finite difference, though its gradient is analytic.
 #![allow(clippy::needless_range_loop)]
 
 use super::*;
@@ -179,6 +180,10 @@ fn cov_hessian(
     model: &CompiledModel, subject: &Subject, pt: &PackedPoint<'_>, eta_hat: &[f64],
     objective: Objective, sel: HessianSel<'_>,
 ) -> Option<HessianOut> {
+    if matches!(objective, Objective::Agq { frozen: true, .. }) {
+        // Not recorded for a frozen-`R⁰` Laplace stage (#3156): its finite difference serves.
+        return None;
+    }
     if super::marginal_refused(model, subject, objective) {
         // The refusal sentinel is constant: its Hessian is the zero matrix.
         let n = pt.x.len();
@@ -970,7 +975,7 @@ impl<'a> CovPlan<'a> {
         let (ka, n_agq) = match objective {
             Objective::Foce => (0u8, 0),
             Objective::Focei => (1, 0),
-            Objective::Agq { n_agq, exact } => (2 + exact as u8, n_agq),
+            Objective::Agq { n_agq, exact, .. } => (2 + exact as u8, n_agq),
         };
         let variant = super::kernel::variant_of(&(
             6u8,
@@ -1566,14 +1571,16 @@ impl<'a> CovPlan<'a> {
                     )?,
                 }
             }
-            Objective::Agq { n_agq, exact } => {
+            Objective::Agq { n_agq, exact, .. } => {
                 // The anchor H_a — the exact Hessian over the predictions' (f, G, Q), or
                 // FOCEI's H̃ — jittered as production's proposal is.
                 let mut h_a: Vec<Vec<T>> = if exact {
                     let q: Vec<Vec<T>> = (0..n_rows)
                         .map(|j| (0..pn * (pn + 1) / 2).map(|t| lv[sl.f(j, 1 + pn + t)]).collect())
                         .collect();
-                    crate::sens::focei_kernel::exact_inner_hessian_kernel(ctx, &f, &g, &q, &eo, &p)?
+                    crate::sens::focei_kernel::exact_inner_hessian_kernel(
+                        ctx, &f, &g, &q, &eo, &p, None,
+                    )?
                 } else {
                     focei_htilde(ctx, &f, &g, &eo, &p)?
                 };

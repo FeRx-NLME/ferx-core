@@ -1206,10 +1206,7 @@ impl ProfileCtx<'_> {
     fn objective(&self) -> crate::sens::ode_provider::adjoint::Objective {
         use crate::sens::ode_provider::adjoint::Objective;
         if let Some(n_agq) = self.options.agq_nodes() {
-            return Objective::Agq {
-                n_agq,
-                exact: self.options.hessian_anchor() == crate::types::HessianAnchor::Exact,
-            };
+            return Objective::agq(n_agq, self.options.hessian_anchor(), self.model);
         }
         if self.options.interaction {
             Objective::Focei

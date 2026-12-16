@@ -141,7 +141,7 @@ Warfarin, OFV evaluated at identical initial parameters (`MAXEVAL=0`):
 |-----------|------|--------|
 | FOCEI — Laplace, Gauss-Newton Hessian (`METHOD=1 INTER`) | 7.496684 | **7.4967** |
 | **AGQ `n_agq = 1`** — Laplace, exact Hessian (`METHOD=1 LAPLACIAN INTER`) | 7.899403 | **7.8994** |
-| `METHOD=1 LAPLACIAN` *without* `INTER` | — | 17.2049 |
+| `METHOD=1 LAPLACIAN` *without* `INTER` (`interaction = false`, [#3156](https://github.com/FeRx-NLME/ferx-core/issues/3156)) | 17.204921 | **17.2049** |
 
 AGQ(1) reproduces NONMEM's LAPLACIAN to **5 significant figures**. Three things
 follow, and together they are the strongest statement available about this
@@ -157,7 +157,9 @@ implementation:
    η-dependent residual variance (`ln V(f(η))` under a proportional error model).
    ferx's `individual_nll` includes that term, which is exactly why the Hessian is
    taken from the true NLL rather than from the Gauss-Newton
-   form — the latter would have silently dropped it.
+   form — the latter would have silently dropped it. Plain `LAPLACIAN` is its own
+   objective, not a degraded one: `interaction = false` reproduces it (see
+   [Laplace without interaction](#laplace-without-interaction)).
 
 Converged fit (`MAXEVAL=9999` / `maxiter = 500`, `optimizer = auto` → L-BFGS on
 the analytic gradient). `n_agq = 1` is the like-for-like comparison — both are
@@ -179,6 +181,30 @@ moves the OFV to −285.9739 (a strictly better marginal) and barely moves the
 estimates — on warfarin the Laplace approximation is already near-exact, so the two
 share a minimum. That is the *point*: where Laplace is good, AGQ confirms it; where
 it is not, AGQ moves away from it and you can watch it happen by raising `n_agq`.
+
+### Laplace without interaction {#laplace-without-interaction}
+
+`interaction = false` on `method = laplace` is NONMEM `LAPLACE` without `INTERACTION`
+([#3156](https://github.com/FeRx-NLME/ferx-core/issues/3156)). The EBE search and the Laplace
+marginal hold each quantified row's residual variance at the population prediction,
+`R⁰ = V(f(η = 0))`, and the Hessian is the exact one of that objective:
+
+`OFV = Σᵢ [ nllᵢ(η̂ᵢ) + ½ log|½∇²nllᵢ(η̂ᵢ)| + … ]`, with `nllᵢ(η) = ½Σⱼ [(yⱼ − fⱼ(η))²/R⁰ⱼ + log R⁰ⱼ] + ½ηᵀΩ⁻¹η`.
+
+That is neither `foce` (whose Sheiner–Beal marginal linearises `f`) nor the interaction
+objective. On the warfarin example's values (`nonmem_anchor/laplace_{prop,cmb}_{inter,nointer}.ctl`,
+NONMEM 7.5.1, `MAXEVAL=0`):
+
+| Error model | NONMEM `LAPLACE INTERACTION` | ferx `laplace` | NONMEM `LAPLACE` | ferx `laplace`, `interaction = false` |
+|---|---|---|---|---|
+| proportional | 108.475039002 | 108.475039294 | 73.887831803 | 73.887831804 |
+| combined | 116.527943701 | 116.527944068 | 88.179427768 | 88.179427764 |
+
+With `n_agq > 1` the grid integrates the same frozen integrand. An additive error does not read
+the prediction, so there the two objectives are one, bit for bit. The outer gradient is analytic,
+the adjoint of the same frozen objective; the covariance step's R-matrix is the finite-difference
+one for now. `interaction = false` is refused (`E_LAPLACE_INTERACTION_SCOPE`) with M3 censoring,
+a `[mixture]` model or between-occasion variability.
 
 ### The one-node rule carries no jitter (#2538)
 
