@@ -33,9 +33,8 @@ use super::basis::Input;
 use super::*;
 use crate::sens::dual2::Dual2;
 use crate::sens::focei_kernel::{
-    chol, foce_row, foce_woodbury_ok, focei_gauss_row, focei_gauss_row_r, gauss_row_l,
-    has_censored_rows, laplace_row, prior_of, structured_rows_supported,
-    structured_rows_supported_ruv,
+    chol, foce_row, foce_woodbury_ok, focei_gauss_row, focei_gauss_row_r, gauss_row_l, laplace_row,
+    prior_of, structured_rows_supported, structured_rows_supported_ruv,
 };
 
 /// A row's local dual: its prediction, its population prediction (FOCE), then up to `NL − 2`
@@ -416,14 +415,14 @@ impl CovPlan<'_> {
         (!struct_off()
             && !reverse_per_direction()
             && self.nn_z.is_none()
-            && self.sc.params.sigma.values.len() + 2 + usize::from(ruv) <= NL
+            // The RUV lane takes the slot of FOCE's population lane, which RUV IIV excludes.
+            && self.sc.params.sigma.values.len() + 2 <= NL
             && ruv_ok
             && if ruv {
                 structured_rows_supported_ruv(self.ctx)
             } else {
-                structured_rows_supported(self.ctx)
-            }
-            && !(fam == Family::Foce && has_censored_rows(self.ctx)))
+                structured_rows_supported(self.ctx, fam != Family::Foce)
+            })
         .then_some(fam)
     }
 
