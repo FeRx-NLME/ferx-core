@@ -26274,9 +26274,8 @@ fn no_priors_block_leaves_from_fit_unset() {
 
 /// A misspelled key is an error, not a skip.
 ///
-/// `[data_selection]` skips unknown keys and `[fit_options]` is lenient in
-/// places, so "unknown key is ignored" is the house style this deliberately
-/// departs from: a typo'd `from_fit_file =` would parse cleanly, import nothing,
+/// `[fit_options]` is lenient in places, so "unknown key is ignored" is a
+/// house style this deliberately departs from: a typo'd `from_fit_file =` would parse cleanly, import nothing,
 /// and produce an unpenalized fit indistinguishable from a penalized one.
 #[test]
 fn an_unknown_priors_key_is_an_error() {
@@ -26299,6 +26298,74 @@ fn a_malformed_priors_line_is_an_error() {
         .map(|_| ())
         .unwrap_err();
     assert!(err.contains("more than once"), "{err}");
+}
+
+fn data_selection_model(block: &str) -> String {
+    format!("{}\n[data_selection]\n{block}\n", priored_model(PRIOR_BASE_PARAMS))
+}
+
+/// A wrapped `ignore_subjects` list is joined up to its `]` (#3640). Before the
+/// fix the continuation line had no `=` and was skipped, so subjects 4 and 5
+/// stayed in the fit with nothing said.
+#[test]
+fn a_wrapped_ignore_subjects_list_keeps_every_line() {
+    let one_line = data_selection_model("  ignore_subjects = [2, 3, 4, 5]");
+    let wrapped = data_selection_model("  ignore_subjects = [2, 3,\n                     4, 5]");
+    for src in [one_line, wrapped] {
+        let parsed = parse_full_model(&src).unwrap_or_else(|e| panic!("should parse: {e}"));
+        assert_eq!(parsed.fit_options.ignore_subjects, ["2", "3", "4", "5"], "{src}");
+    }
+}
+
+/// A `[data_selection]` line that is not `key = value` is an error quoting the
+/// line, not a skip (#3640): a mistyped `ignore DV < 0.001` filtered nothing.
+#[test]
+fn a_data_selection_line_without_equals_is_an_error() {
+    let err =
+        parse_full_model(&data_selection_model("  ignore DV < 0.001")).map(|_| ()).unwrap_err();
+    assert!(err.contains("`ignore DV < 0.001` is not a `key = value` line"), "{err}");
+}
+
+/// An `ignore_subjects` list whose `[` is never closed is an error quoting its
+/// opening line (#3640): at the end of the block, and before a later `key = value`
+/// line, even another bracketed `ignore_subjects` whose `]` would otherwise close
+/// the joined value (subject 4 once parsed as the ID `ignore_subjects = [4`).
+#[test]
+fn an_unclosed_ignore_subjects_list_is_an_error() {
+    for block in [
+        "  ignore_subjects = [2, 3,",
+        "  ignore_subjects = [2, 3,\n  4, 5",
+        "  ignore_subjects = [2, 3,\n  ignore_subjects = [4, 5]",
+        "  ignore_subjects = [2, 3,\n  ignore = DV < 0",
+    ] {
+        let err = parse_full_model(&data_selection_model(block))
+            .map(|_| ())
+            .expect_err(&format!("`{block}` must be rejected"));
+        assert!(err.contains("`ignore_subjects = [2, 3,` is never closed"), "{block}: {err}");
+    }
+}
+
+/// A stray or nested bracket in a one-line `ignore_subjects` value is an error,
+/// not part of an ID.
+#[test]
+fn an_unbalanced_one_line_ignore_subjects_value_is_an_error() {
+    for block in ["  ignore_subjects = 2, 3]", "  ignore_subjects = [2, [3]"] {
+        let err = parse_full_model(&data_selection_model(block))
+            .map(|_| ())
+            .expect_err(&format!("`{block}` must be rejected"));
+        assert!(err.contains("unbalanced brackets"), "{block}: {err}");
+    }
+}
+
+/// A `[` inside an `ignore`/`accept` filter is not a list opener (#3640 review):
+/// counting it joined the next rule into the filter's quoted string, so the
+/// `accept` below was silently dropped.
+#[test]
+fn a_bracket_in_a_filter_does_not_swallow_the_next_rule() {
+    let src = data_selection_model("  ignore = FLAG == \"[\"\n  accept = DV >= 0");
+    let parsed = parse_full_model(&src).unwrap_or_else(|e| panic!("should parse: {e}"));
+    assert_eq!(parsed.fit_options.ignore_exprs, ["FLAG == \"[\""]);
+    assert_eq!(parsed.fit_options.accept_exprs, ["DV >= 0"]);
 }
 
 /// A `[priors]` block that declares nothing is an error.
