@@ -564,6 +564,8 @@ When `covariance = true`, ferx-core computes the variance-covariance matrix of t
 - **Relative standard errors (%RSE)** for assessing estimation precision
 - **Omega SEs** via delta method from the Cholesky parameterization
 
+The analytic R-matrix shares one row-by-row pass across all of its directions on the Gaussian diagonal-error rows of FOCE, FOCEI, Laplace and AGQ, and, since [#3638](https://github.com/FeRx-NLME/ferx-core/issues/3638), on M3-censored rows under every one of these except plain FOCE (whose censored rows read the marginal variance, not a row-local term). The standard errors are identical to those of the general path, which covers the remaining residual-error classes.
+
 ### Which stage runs it, and when it does not run at all {#which-stage-runs-the-covariance-step}
 
 In a method chain the covariance step runs **once**, on the last stage that estimates — a trailing evaluation-only stage (`imp_eval_only`, `agq_eval_only`) reads out a likelihood at fixed parameters and does not take ownership of it. Recomputing the step after every stage would pay for it several times over for one reported result ([#615](https://github.com/FeRx-NLME/ferx-core/issues/615)).
