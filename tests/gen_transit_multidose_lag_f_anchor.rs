@@ -8,8 +8,9 @@
 //! estimates compared:
 //!   * `nonmem_anchor/transit_multidose_lag_f.csv` — dose CMT 1, **obs CMT 5** (explicit chain's
 //!     central).
-//!   * `data/transit_multidose_lag_f.csv`          — dose CMT 1, **obs CMT 1** (ferx's single
-//!     disposition compartment). Same DV; only the obs-CMT label differs.
+//!   * `data/transit_multidose_lag_f.csv`          — dose CMT 1, **obs CMT 2** (central of ferx's
+//!     `one_cpt_transit`, whose CMT 1 is the depot; #3621). Same DV; only the obs-CMT label
+//!     differs.
 //!
 //! ## What this anchors
 //!
@@ -131,7 +132,7 @@ fn generate_transit_multidose_lag_f_anchor() {
                 oi += 1;
                 let t = start + tad;
                 let _ = writeln!(csv_nm, "{},{},{:.6},0,.,5,0,{}", subj.id, t, dv, wt);
-                let _ = writeln!(csv_ferx, "{},{},{:.6},0,.,1,0,{}", subj.id, t, dv, wt);
+                let _ = writeln!(csv_ferx, "{},{},{:.6},0,.,2,0,{}", subj.id, t, dv, wt);
             }
         }
     }

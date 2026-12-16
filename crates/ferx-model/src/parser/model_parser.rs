@@ -4387,6 +4387,125 @@ pub fn register_referenced_covariates(
     referenced.sort();
 }
 
+/// Register the covariates an endpoint block (`[event_model]`, `[binary_model]`,
+/// `[count_model]`, `[markov_model]`) reads, directly or through `[individual_parameters]`,
+/// and remember them in `endpoint_covs` for [`non_gaussian_covariates`].
+#[cfg(feature = "survival")]
+fn register_endpoint_covariates(
+    referenced: &mut Vec<String>, endpoint_covs: &mut Vec<String>,
+    covs: impl IntoIterator<Item = String>,
+) {
+    for cov in covs {
+        if !endpoint_covs.contains(&cov) {
+            endpoint_covs.push(cov.clone());
+        }
+        if !referenced.contains(&cov) {
+            referenced.push(cov);
+        }
+    }
+}
+
+/// The covariates the model reads that cannot reach a Gaussian prediction or error model
+/// (#3621 review rounds 3 to 6): those an endpoint block (`endpoint_covs`) or an
+/// `[individual_parameters]` statement reads, minus those a live Gaussian read reaches.
+/// The Gaussian side is every [`OUTSIDE_READER_BLOCKS`] block but the endpoint ones, plus
+/// the engine's dose attributes bound by name (`F1`, `ALAG1`); [`live_reads_backwards`]
+/// runs the statements backwards with last-assignment semantics, so an assignment a later
+/// one overwrites (`V = CMT` before `V = TVV`, or before an `if` / `else` assigning `V` in
+/// every arm) is dead. A PK slot counts only through those
+/// blocks: `pk(...)` names its variables and an ODE reads its own, so an unread canonical
+/// name (`Q` beside `one_cpt_oral`) seeds nothing. A covariate read elsewhere (a level
+/// block's index column) is not listed.
+fn non_gaussian_covariates(
+    extracted: &ExtractedBlocks, indiv_stmts: &[Statement], endpoint_covs: Vec<String>,
+) -> Vec<String> {
+    let blocks: Vec<&str> = OUTSIDE_READER_BLOCKS
+        .iter()
+        .copied()
+        .filter(|b| !matches!(*b, "event_model" | "binary_model" | "count_model" | "markov_model"))
+        .collect();
+    let ids = identifiers_of_blocks(extracted, &blocks);
+    let mut needed: HashSet<String> = ids.clone();
+    needed.extend(
+        assigned_vars_in_order(indiv_stmts)
+            .into_iter()
+            .filter(|n| engine_dose_attr(n, false).is_some())
+            .map(|n| n.to_ascii_uppercase()),
+    );
+    let mut gaussian: HashSet<String> = HashSet::new();
+    live_reads_backwards(indiv_stmts, &mut needed, &mut gaussian);
+    let mut read = HashSet::new();
+    collect_covariates_in_stmts(indiv_stmts, &mut read);
+    let mut out: Vec<String> = endpoint_covs;
+    out.extend(read.into_iter().filter(|c| !out.contains(c)).collect::<Vec<_>>());
+    out.retain(|c| !gaussian.contains(c) && !ids.contains(&c.to_ascii_uppercase()));
+    out.sort();
+    out
+}
+
+/// Backward liveness over `stmts` (#3621 review rounds 6 and 7). On entry `needed` holds
+/// the upper-cased names read after `stmts`; on exit, those read before them. Every
+/// covariate a live statement reads goes into `gaussian`.
+///
+/// An assignment to a needed name is live and kills it (its own right-hand side may read it
+/// back). An `if` runs each arm on a copy of what is needed after it; what is needed before
+/// it is the union of the arms, plus the after-set itself when there is no `else` (no arm
+/// may run), so only an `if` / `else` assigning a name in every arm kills it. Its
+/// conditions are live when any arm assigns a needed name.
+fn live_reads_backwards(
+    stmts: &[Statement], needed: &mut HashSet<String>, gaussian: &mut HashSet<String>,
+) {
+    fn note(needed: &mut HashSet<String>, gaussian: &mut HashSet<String>, e: &Expression) {
+        match e {
+            Expression::Variable(n) => {
+                needed.insert(n.to_ascii_uppercase());
+            }
+            Expression::Covariate(n) => {
+                gaussian.insert(n.clone());
+            }
+            _ => {}
+        }
+    }
+    for s in stmts.iter().rev() {
+        match s {
+            Statement::Assign(name, e) => {
+                if needed.remove(&name.to_ascii_uppercase()) {
+                    visit_expr_nodes(e, &mut |x| note(needed, gaussian, x));
+                }
+            }
+            Statement::If { branches, else_body } => {
+                let after = needed.clone();
+                let mut before = if else_body.is_none() { after.clone() } else { HashSet::new() };
+                for body in branches.iter().map(|(_, b)| b).chain(else_body) {
+                    let mut arm = after.clone();
+                    live_reads_backwards(body, &mut arm, gaussian);
+                    before.extend(arm);
+                }
+                *needed = before;
+                let stmt = std::slice::from_ref(s);
+                if assigned_vars_in_order(stmt)
+                    .iter()
+                    .any(|n| after.contains(&n.to_ascii_uppercase()))
+                {
+                    for (cond, _) in branches {
+                        visit_condition_nodes(cond, &mut |x| note(needed, gaussian, x));
+                    }
+                }
+            }
+            // Not built before resolution; read conservatively: all or nothing.
+            _ => {
+                let stmt = std::slice::from_ref(s);
+                if assigned_vars_in_order(stmt)
+                    .iter()
+                    .any(|n| needed.contains(&n.to_ascii_uppercase()))
+                {
+                    visit_stmt_nodes(stmt, &mut |x| note(needed, gaussian, x));
+                }
+            }
+        }
+    }
+}
+
 /// Parse a full model string including all optional blocks.
 pub fn parse_full_model(content: &str) -> Result<ParsedModel, String> {
     parse_full_model_with(content, &ParseBindings::default())
@@ -4512,6 +4631,14 @@ pub fn parse_full_model_with(
     // hand-written `ode(...)` form *before* anything else looks at the blocks, so
     // the rest of this function — including ODE detection below — sees a normal
     // ODE model with no special-casing.
+    // The template's name, for `W_OBS_CMT_NOT_PREDICTED` (#3621): after the rewrite the
+    // model reads as a hand-written `ode(...)`.
+    let ode_template_name = extracted.unnamed.get("structural_model").and_then(|lines| {
+        lines.iter().find_map(|l| {
+            let rest = l.strip_prefix("ode_template")?.trim_start();
+            Some(rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next()?.to_string())
+        })
+    });
     apply_ode_template(&mut extracted)?;
     // Compartment-free (`$PRED`-equivalent) structural model (#811): if
     // [structural_model] declares its prediction directly instead of a `pk`/`ode`
@@ -6633,6 +6760,7 @@ pub fn parse_full_model_with(
     // and fits it with options that set no override scores it under the file's method. The
     // options keep `Some` too, so a file entry point passing them on states it explicitly.
     let mut model = model;
+    model.indiv_param_partials.ode_template_name = ode_template_name;
     if let Some(bloq) = fit_options.bloq_method {
         model.bloq_method = bloq;
     }
@@ -7518,6 +7646,8 @@ pub fn parse_full_model_with(
     #[cfg_attr(not(feature = "survival"), allow(unused_mut))]
     let mut endpoint_stmts: Vec<Statement> = Vec::new();
     #[cfg(feature = "survival")]
+    let mut endpoint_covs: Vec<String> = Vec::new();
+    #[cfg(feature = "survival")]
     {
         let theta_names = model.theta_names.clone();
         let eta_names = model.eta_names.clone();
@@ -7550,11 +7680,11 @@ pub fn parse_full_model_with(
             model.endpoints.insert(cmt, endpoint);
             // Union covariate names from [event_model] expressions into the model's
             // covariate set so they appear in the covariate table and validation warnings.
-            for cov in event_covs {
-                if !model.referenced_covariates.contains(&cov) {
-                    model.referenced_covariates.push(cov);
-                }
-            }
+            register_endpoint_covariates(
+                &mut model.referenced_covariates,
+                &mut endpoint_covs,
+                event_covs,
+            );
             event_model_used_thetas.extend(blk_thetas);
             event_model_used_etas.extend(blk_etas);
         }
@@ -7587,11 +7717,11 @@ pub fn parse_full_model_with(
                 ));
             }
             model.endpoints.insert(cmt, endpoint);
-            for cov in bin_covs {
-                if !model.referenced_covariates.contains(&cov) {
-                    model.referenced_covariates.push(cov);
-                }
-            }
+            register_endpoint_covariates(
+                &mut model.referenced_covariates,
+                &mut endpoint_covs,
+                bin_covs,
+            );
             event_model_used_thetas.extend(blk_thetas);
             event_model_used_etas.extend(blk_etas);
         }
@@ -7624,11 +7754,11 @@ pub fn parse_full_model_with(
                 ));
             }
             model.endpoints.insert(cmt, endpoint);
-            for cov in cnt_covs {
-                if !model.referenced_covariates.contains(&cov) {
-                    model.referenced_covariates.push(cov);
-                }
-            }
+            register_endpoint_covariates(
+                &mut model.referenced_covariates,
+                &mut endpoint_covs,
+                cnt_covs,
+            );
             event_model_used_thetas.extend(blk_thetas);
             event_model_used_etas.extend(blk_etas);
         }
@@ -7675,11 +7805,11 @@ pub fn parse_full_model_with(
                     ));
                 }
                 model.endpoints.insert(cmt, endpoint);
-                for cov in ctmm_covs {
-                    if !model.referenced_covariates.contains(&cov) {
-                        model.referenced_covariates.push(cov);
-                    }
-                }
+                register_endpoint_covariates(
+                    &mut model.referenced_covariates,
+                    &mut endpoint_covs,
+                    ctmm_covs,
+                );
                 event_model_used_thetas.extend(blk_thetas);
                 event_model_used_etas.extend(blk_etas);
             }
@@ -7687,6 +7817,10 @@ pub fn parse_full_model_with(
 
         model.referenced_covariates.sort();
     }
+    #[cfg(not(feature = "survival"))]
+    let endpoint_covs = Vec::new();
+    model.indiv_param_partials.non_gaussian_covariates =
+        non_gaussian_covariates(&extracted, &indiv_stmts, endpoint_covs);
     // #2562: the gathers an endpoint block reads count for the pre-fit index check too, and
     // they were parsed after `theta_blocks` took its first copy.
     model.indiv_param_partials.theta_blocks.uses = VectorThetaScope::uses();
@@ -36462,6 +36596,15 @@ pub struct IndivParamPartials {
     /// column (#3445). `check_derived_names` refuses each one no subject carries,
     /// which would otherwise read 0. Empty without a `[derived]` block.
     pub(crate) derived_data_names: Vec<(String, String)>,
+    /// The covariates the model reads that cannot reach a Gaussian prediction or error
+    /// model (#3621 review rounds 3 to 6), read through
+    /// [`crate::types::CompiledModel::non_gaussian_covariates`]. Empty for hand-built
+    /// fixtures.
+    pub(crate) non_gaussian_covariates: Vec<String>,
+    /// The `ode_template` the model was written with (`one_cpt_oral`), read through
+    /// [`crate::types::CompiledModel::ode_template_name`] (#3621). `None` for a model
+    /// written as `pk`, `[odes]` or an algebraic prediction.
+    pub(crate) ode_template_name: Option<String>,
     /// The `[data]` block's renames, `(new name, header)` (#3452). The reader keeps a
     /// renamed column under its new name only, so `check_derived_names` tells a
     /// `[derived]` read of the old header to write the new one. Empty without a
@@ -36500,6 +36643,8 @@ impl IndivParamPartials {
             slot_parameters: Vec::new(),
             derived_reads: Vec::new(),
             derived_data_names: Vec::new(),
+            non_gaussian_covariates: Vec::new(),
+            ode_template_name: None,
             data_renames: Vec::new(),
             random_indiv_params: None,
         }
@@ -36575,6 +36720,8 @@ pub fn build_indiv_param_partials(
         slot_parameters: Vec::new(),
         derived_reads: Vec::new(),
         derived_data_names: Vec::new(),
+        non_gaussian_covariates: Vec::new(),
+        ode_template_name: None,
         data_renames: Vec::new(),
         random_indiv_params: None,
     }

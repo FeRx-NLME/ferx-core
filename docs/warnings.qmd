@@ -332,12 +332,14 @@ Carried, in this order:
    suppress exactly the same ones.
 3. **Model/data warnings** — `W_STEADY_STATE_*`, `W_SDE_*`,
    `W_MODELED_*`, `W_ADDITIVE_INIT_SCALE`,
-   `W_COMPARTMENT_FREE_DOSES`, `W_PER_CMT_UNMATCHED`, …
-   The last is the one whose membership was argued rather than inherited: a
+   `W_COMPARTMENT_FREE_DOSES`, `W_PER_CMT_UNMATCHED`, `W_OBS_CMT_UNREAD`, `W_OBS_CMT_NOT_PREDICTED`, …
+   `W_PER_CMT_UNMATCHED` is the one whose membership was argued rather than inherited: a
    declared per-CMT entry that no observation matched is a statement about the
    model and the data the caller handed in, and `predict()` dispatches through
    the same per-CMT map, so the entry is exactly as inert there as in a fit
-   ([#1405](https://github.com/FeRx-NLME/ferx-core/issues/1405)).
+   ([#1405](https://github.com/FeRx-NLME/ferx-core/issues/1405)). Its mirror
+   `W_OBS_CMT_UNREAD` and `W_OBS_CMT_NOT_PREDICTED` are the same kind of statement
+   ([#3621](https://github.com/FeRx-NLME/ferx-core/issues/3621)).
    Followed by `W_NEGATIVE_LAGTIME`: a negative lag at the typical values is
    the error `E_NEGATIVE_LAGTIME` on `fit()` and `ferx check`, and this warning
    where the lag is served instead
