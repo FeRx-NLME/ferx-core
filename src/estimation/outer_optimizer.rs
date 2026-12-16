@@ -9625,6 +9625,10 @@ fn optimize_bfgs(
     // gradient pass reused (#3638).
     let (mut probe_count, mut predicted_probe_count, mut reused_probe_count) =
         (0usize, 0usize, 0usize);
+    // Each probe starts at the first-order prediction from the accepted point's mode response
+    // and the accepted probe's EBEs are kept, where the predictor serves and the
+    // `FERX_PROBE_PREDICT=0` A/B switch (read once per fit) is not set.
+    let probe_reuse = use_predictor && probe_predict_enabled();
     for iter in 1..=options.outer_maxiter {
         n_iterations = iter;
 
@@ -9672,7 +9676,6 @@ fn optimize_bfgs(
         // same point again from a prediction (#3638). With no predictor, or with the
         // `FERX_PROBE_PREDICT=0` A/B switch, a probe starts from the previous mode and
         // nothing is kept.
-        let probe_reuse = use_predictor && probe_predict_enabled();
         let (alpha, accepted_probe) = backtracking_line_search_probing(
             &xs,
             &d,
@@ -9864,7 +9867,7 @@ fn optimize_bfgs(
 
     #[cfg(test)]
     BFGS_PROBE_STATS.with(|c| c.set((probe_count, predicted_probe_count, reused_probe_count)));
-    if options.verbose && use_predictor {
+    if options.verbose && probe_reuse {
         eprintln!(
             "Line search: {probe_count} probes, {predicted_probe_count} predicted, \
              {reused_probe_count} accepted probes reused"

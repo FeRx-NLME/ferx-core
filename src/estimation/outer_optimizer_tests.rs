@@ -18039,7 +18039,7 @@ fn a_mixture_takes_no_leg_pass() {
 fn bfgs_probe_run(
     model: &CompiledModel, pop: &Population, opts: &FitOptions, predict: bool,
 ) -> (OuterResult, (usize, usize, usize)) {
-    let opts = FitOptions { optimizer: Optimizer::Bfgs, outer_maxiter: 60, ..opts.clone() };
+    let opts = FitOptions { outer_maxiter: 60, ..opts.clone() };
     let _off = (!predict).then(ProbePredictOff::new);
     BFGS_PROBE_STATS.with(|c| c.set((0, 0, 0)));
     let declines = OuterFdDeclineLog::new(pop.subjects.len());
@@ -18048,7 +18048,8 @@ fn bfgs_probe_run(
 }
 
 /// Where the warm-start predictor serves, the probes start from a prediction and the
-/// gradient pass reuses the accepted probe's modes; the fit lands where the old path does.
+/// gradient pass reuses the accepted probe's modes; the `Optimizer::Bfgs` fit lands where the
+/// old path does. (`bfgs_gradient_pass_starts_at_the_accepted_probes_modes` covers L-BFGS.)
 #[test]
 fn bfgs_line_search_predicts_probes_and_reuses_the_accepted_one() {
     for (src, label) in [
@@ -18062,8 +18063,10 @@ fn bfgs_line_search_predicts_probes_and_reuses_the_accepted_one() {
         let (new, (probes, predicted, reused)) = bfgs_probe_run(&model, &pop, &opts, true);
         assert_eq!(old_stats.1 + old_stats.2, 0, "{label}: the switch off predicts nothing");
         assert!(old.converged && new.converged, "{label}: {:?} {:?}", old.warnings, new.warnings);
-        assert!(probes >= new.n_iterations, "{label}: a probe per accepted step at least");
-        assert_eq!(predicted, probes, "{label}: every probe starts from a prediction");
+        // A converging last iteration stops before its line search, so it runs no probe; and
+        // a probe has no prediction while the incumbent has no mode response.
+        assert!(probes + 1 >= new.n_iterations, "{label}: a probe per accepted step at least");
+        assert!(predicted > 0 && predicted <= probes, "{label}: predicted {predicted} of {probes}");
         assert!(reused > 0 && reused <= new.n_iterations, "{label}: reused {reused}");
         assert!(
             (old.ofv - new.ofv).abs() < 1e-5 * (1.0 + old.ofv.abs()),
@@ -18074,6 +18077,65 @@ fn bfgs_line_search_predicts_probes_and_reuses_the_accepted_one() {
         for (a, b) in old.params.theta.iter().zip(&new.params.theta) {
             assert!((a - b).abs() < 1e-3 * (1.0 + a.abs()), "{label}: theta {a} vs {b}");
         }
+    }
+}
+
+/// The mechanism behind the reuse counter: after an accepted predicted probe, the gradient
+/// pass at that step starts at the probe's own returned modes, bit for bit, for every subject,
+/// once per reuse, under both `Optimizer::Bfgs` and `Optimizer::Lbfgs`. A gradient pass started
+/// from a fresh prediction or from the incumbent's modes fails it.
+#[test]
+fn bfgs_gradient_pass_starts_at_the_accepted_probes_modes() {
+    use crate::estimation::inner_optimizer::record_inner_solves;
+    use std::collections::BTreeSet;
+    let (model, pop, opts) =
+        load_iov_fixture(include_str!("../../examples/warfarin.ferx"), "data/warfarin.csv", 8);
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    for optimizer in [Optimizer::Bfgs, Optimizer::Lbfgs] {
+        let opts = FitOptions {
+            optimizer,
+            method: EstimationMethod::FoceI,
+            interaction: true,
+            outer_maxiter: 6,
+            ..opts.clone()
+        };
+        let ((_, (_, predicted, reused)), rec) = on_one_thread(|| {
+            record_inner_solves(|| {
+                BFGS_PROBE_STATS.with(|c| c.set((0, 0, 0)));
+                let declines = OuterFdDeclineLog::new(pop.subjects.len());
+                let r = optimize_bfgs(&model, &pop, &model.default_params, &opts, &declines, None);
+                (r, BFGS_PROBE_STATS.with(|c| c.get()))
+            })
+        });
+        assert!(
+            predicted > 0 && reused > 0,
+            "{optimizer:?}: predicted {predicted}, reused {reused}"
+        );
+        let probe_passes: BTreeSet<usize> = rec.predictions.iter().map(|p| p.pass).collect();
+        let pass = |k: usize| -> Vec<_> { rec.passes.iter().filter(|p| p.pass == k).collect() };
+        let mut started_at_probe = 0;
+        for &p in &probe_passes {
+            let q = p + 1;
+            if probe_passes.contains(&q) {
+                continue; // the probe was rejected: the next pass is the next probe
+            }
+            let (probe, next) = (pass(p), pass(q));
+            if next.len() != pop.subjects.len() {
+                continue;
+            }
+            assert_eq!(probe.len(), pop.subjects.len(), "{optimizer:?}: probe pass {p}");
+            if probe
+                .iter()
+                .zip(&next)
+                .all(|(a, b)| b.init.as_deref().map(bits) == Some(bits(&a.eta)))
+            {
+                started_at_probe += 1;
+            }
+        }
+        assert_eq!(
+            started_at_probe, reused,
+            "{optimizer:?}: gradient passes started at the accepted probe's modes"
+        );
     }
 }
 
