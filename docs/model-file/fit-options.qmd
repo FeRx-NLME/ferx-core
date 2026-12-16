@@ -1292,7 +1292,16 @@ warnings.
 | `start_sigma` | `0.3` | Log-space perturbation applied to initial theta values for starts 1..n. Log-packed thetas are multiplied by `exp(N(0, start_sigma))`; thetas with negative lower bounds are shifted additively. |
 | `multi_start_seed` | `42` | RNG seed for the multi-start theta perturbations. Independent of `seed` (SAEM) so that changing the SAEM seed does not silently alter which perturbed starting points are used in FOCE multi-start runs. |
 
-Multi-start is most useful for models prone to local minima: nonlinear elimination (Michaelis-Menten), full-block omega, or many covariate parameters. On an 8-core machine `n_starts = 8` costs the same wall-clock time as a single run but has ~8× lower probability of a local minimum.
+Multi-start is most useful for models prone to local minima: nonlinear elimination (Michaelis-Menten), full-block omega, or many covariate parameters. It is not free in wall time. The starts share the fit's thread pool with the per-subject loops, which a single fit already spreads over every worker, so the wall time grows with the number of starts. Measured 2026-12-15 on an Apple M5 Pro, whole `ferx` run, median of 5, covariance step off:
+
+| Model | Threads | `n_starts = 1` | `n_starts = 8` | Ratio |
+|---|---|---|---|---|
+| `examples/warfarin.ferx` (closed form, 10 subjects) | 8 | 0.02 s | 0.04 s | 2× |
+| `examples/mm_multistart.ferx` (`[odes]`, 40 subjects, `--simulate`) | 8 | 0.20 s | 0.98 s | 4.9× |
+| `examples/warfarin.ferx` | 1 | 0.03 s | 0.18 s | 6× |
+| `examples/mm_multistart.ferx` | 1 | 1.04 s | 7.05 s | 6.8× |
+
+Eight starts cost less than eight fits only to the extent that a single fit leaves workers idle: a small population on many threads gains the most.
 
 ### What the starts did {#multi-start-spread}
 

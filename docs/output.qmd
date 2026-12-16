@@ -4,11 +4,16 @@ pagetitle: "ferx fit output files and diagnostics"
 
 # Output Files
 
-Each model run produces two output files (plus a third, `{model}-covtab.csv`,
-when the model declares a [`[covariates]`](model-file/covariates.qmd) block).
-The human-readable fit estimates default to YAML; pass
-[`--output-format json` or `both`](#fit-json-modelfitjson) to additionally emit
-a complete, machine-readable JSON result for programmatic or agentic consumers.
+Each model run produces at least two output files, the fit estimates
+(`{model}-fit.yaml`) and the per-observation diagnostics (`{model}-sdtab.csv`).
+Others are written when asked for or when the model needs them:
+
+| File | Written when |
+|------|--------------|
+| `{model}-covtab.csv` | the model declares a [`[covariates]`](model-file/covariates.qmd) block |
+| `{model}-fit.json` | [`--output-format json` or `both`](#fit-json-modelfitjson) — a complete, machine-readable result for programmatic or agentic consumers (`json` writes it instead of the YAML, `both` writes both) |
+| `run.fitrx` | [`--output run.fitrx`](cli.qmd#portable-fit-bundle---output): the portable fit bundle |
+| `{model}-gam.csv` | `ferx gam`, or a fit run with `--gam` ([GAM covariate screening](cli.qmd#gam-covariate-screening-gam)) |
 
 ## Quick reference: where to find what
 
@@ -51,6 +56,10 @@ A CSV file with per-observation diagnostics, one row per observation per subject
 | `EWRES`, `PWRES` | Monte-Carlo population-weighted residual `Σ_sim^(-1/2)(y − EPRED)`, one value under its NONMEM and its Monolix name; only with `npde_nsim > 0` |
 | `EBE_OFV` | Each subject's contribution to the total OFV; they sum to it for `foce`, `focei`, `laplace` and AGQ, and for other objectives it is the post-hoc FOCE/FOCEI score ([warnings](warnings.qmd#contributions-from-another-objective)). A SAEM fit's contributions sum to `saem_objective.foce_ofv`, which is its `ofv` only under `saem_ofv = focei` |
 | `N_OBS` | Number of Gaussian observations for the subject (blank on a discrete-record row). Binary, count, Markov and time-to-event records are not counted, so for such a fit these do not sum to the fit's `n_obs`, which counts every scored record |
+| `MIXNUM` | The class a subject was *simulated* under (1-based), on a `--simulate` run of a [`[mixture]`](estimation/mixture.qmd#output) model; written before `MIXEST`. An `[output] MIXNUM` replaces it |
+| `MIXEST` | Mixture fits only: the subject's most-probable class (1-based), repeated on each of its rows ([Mixture output](estimation/mixture.qmd#output)) |
+| `PMIX_1` … `PMIX_K` | Mixture fits only: the subject's posterior probability of each of the `K` classes |
+| *kappa names* | Models with [nested levels](model-file/iov.qmd#nested-levels-output) only: one column per kappa, the estimate for the row's own group at that level |
 | `TAFD` | Time after first dose (of the occasion, after a reset); negative before it, `NaN` when neither the occasion nor the rest of its [restart period](model-file/ode-models.qmd#time-after-reset) has a dose. Filled on binary, count and time-to-event rows too |
 | `TAD` | Time after most recent dose (SS-aware; with a lag time, after its arrival). A dose counts only once it is applied before the row, the same history the row's `PRED` comes from: a dose at the row's `TIME` counts when its record comes first, as in NONMEM. A trough listed before its dose reads the time since the previous dose, not `0`, and an `ADDL` dose whose computed time lands a rounding error after the row counts as after it. `NaN` before the first dose, and after a reset that restarts `TIME` before that period's first dose; never negative. Binary, count and time-to-event rows follow the same rules |
 | *`[derived]` names* | One column per expression in the `[derived]` block |
