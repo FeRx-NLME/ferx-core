@@ -6603,14 +6603,19 @@ pub fn parse_full_model_with(
     // ── [data_selection] block ────────────────────────────────────────────────
     // Parsed after [fit_options] and merged into the same FitOptions so the
     // read-time filtering code has a single place to look.
+    // A bracketed `ignore_subjects` list may wrap over several lines (#3640): join
+    // it up to its `]` first. A line that is still not `key = value` is an error,
+    // never skipped: a skipped wrapped line once kept its subjects in the fit.
     if let Some(lines) = blocks.get("data_selection") {
-        for line in lines {
-            let parts: Vec<&str> = line.splitn(2, '=').map(|s| s.trim()).collect();
-            if parts.len() != 2 {
-                continue;
-            }
-            let key = parts[0];
-            let value = parts[1];
+        for line in join_wrapped_subject_lists(lines)? {
+            let Some((key, value)) = line.split_once('=') else {
+                return Err(format!(
+                    "[data_selection]: `{}` is not a `key = value` line — valid keys are \
+                     ignore, accept, ignore_subjects",
+                    line.trim()
+                ));
+            };
+            let (key, value) = (key.trim(), value.trim());
             if key != "ignore" && key != "accept" && key != "ignore_subjects" {
                 return Err(format!(
                     "[data_selection]: unknown key `{key}` — valid keys are \
@@ -13595,9 +13600,8 @@ pub fn parse_data_block(lines: &[String]) -> Result<DataBlock, String> {
 /// directory happens in [`parse_full_model_file`], the same split `[data] path`
 /// uses, because this function only ever sees the model's *text*.
 ///
-/// An unknown key is an error rather than a silent skip. `[data_selection]`
-/// above does skip unknown keys, and that is the behaviour #1040 went and fixed
-/// for block *names* for the same reason it is wrong here: a typo'd
+/// An unknown key is an error rather than a silent skip, the behaviour #1040
+/// fixed for block *names* for the same reason it is wrong here: a typo'd
 /// `from_fit_file =` would parse cleanly, import nothing, and produce an
 /// unpenalized fit that looks exactly like a penalized one.
 pub fn parse_priors_block(lines: &[String]) -> Result<String, String> {
@@ -14756,7 +14760,14 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
         }
         "ignore_subjects" => {
             // Accept `[3, 17, 42]` or `3` (single value).
-            let raw = value.trim().trim_start_matches('[').trim_end_matches(']');
+            let value = value.trim();
+            let raw = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(value);
+            if raw.contains(['[', ']']) {
+                return Err(format!(
+                    "[data_selection] ignore_subjects: unbalanced brackets in '{value}' — \
+                     write the list as `[id, id, …]`"
+                ));
+            }
             for part in raw.split(',') {
                 let id = part.trim().to_string();
                 if id.is_empty() {
@@ -14787,6 +14798,48 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
     }
     opts.user_set_keys.push(key.to_string());
     Ok(true)
+}
+
+/// Join an `ignore_subjects = [` list wrapped over several `[data_selection]`
+/// lines up to the line ending in its `]` (#3640). Only that key's list is joined:
+/// a `[` inside an `ignore`/`accept` filter (e.g. a quoted label) is never a list,
+/// and counting it would swallow the next rule into the filter's string.
+///
+/// A list whose `]` never comes is an error quoting its opening line, whether the
+/// block ends first or a later `key = value` line does, so the following rule is
+/// never read as list entries.
+fn join_wrapped_subject_lists(lines: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    // The open list's index in `out`, and its opening line for the error.
+    let mut open: Option<(usize, &str)> = None;
+    for line in lines {
+        if let Some((i, _)) = open {
+            if line.contains('=') {
+                break;
+            }
+            out[i].push(' ');
+            out[i].push_str(line.trim());
+            if line.trim_end().ends_with(']') {
+                open = None;
+            }
+            continue;
+        }
+        let opens_list = line.split_once('=').is_some_and(|(key, value)| {
+            let value = value.trim();
+            key.trim() == "ignore_subjects" && value.starts_with('[') && !value.ends_with(']')
+        });
+        if opens_list {
+            open = Some((out.len(), line.trim()));
+        }
+        out.push(line.clone());
+    }
+    match open {
+        Some((_, first)) => Err(format!(
+            "[data_selection] ignore_subjects: the `[` opened in `{first}` is never \
+             closed — end the list with `]` before the next `key = value` line"
+        )),
+        None => Ok(out),
+    }
 }
 
 /// Append `s` (trimmed) to `vec` only if not already present (case-sensitive).
