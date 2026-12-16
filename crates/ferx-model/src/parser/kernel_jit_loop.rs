@@ -215,21 +215,22 @@ fn record_body(
     vals: &[f64], caps: &mut Vec<u32>, masks: &[DirMask], dense: &DirMask,
     var_mask: impl Fn(usize) -> DirMask, f: impl FnOnce(&[Tr]) -> Vec<Tr>,
 ) -> (LoopBody, Vec<f64>) {
-    let (start_code, start_reg, outer_guard, outer_guarded) =
-        rec(|r| (r.code.len(), r.n_regs, r.guard.take(), std::mem::take(&mut r.guarded)));
+    let (start_code, start_reg, outer_guard, outer_guarded, start_log) = rec(|r| {
+        (r.code.len(), r.n_regs, r.guard.take(), std::mem::take(&mut r.guarded), r.cse_log.len())
+    });
     let vars: Vec<Tr> =
         vals.iter().map(|&v| Tr::mk(v, node(None, |d| Flat::LoadK { d, c: v }), true)).collect();
     let outs = f(&vars);
     let out_vals: Vec<f64> = outs.iter().map(|o| o.v).collect();
-    let (region, guard, pool) = rec(|r| {
+    let (region, guard) = rec(|r| {
         let region = r.cut(start_code);
         let g = r.guard.take();
         r.guard = outer_guard;
         r.guarded = outer_guarded;
-        r.marks.retain(|&m| m <= start_code);
-        // A body's registers exist only inside it: nothing outside may share them.
-        r.cse.retain(|_, v| *v < start_reg);
-        (region, g, r.pool.clone())
+        // The marks are in code order.
+        r.marks.truncate(r.marks.partition_point(|&m| m <= start_code));
+        r.drop_cse_since(start_log, start_reg);
+        (region, g)
     });
     let var_regs: Vec<u32> = vars.iter().map(|v| v.r as u32).collect();
     let is_var = |r: u32| var_regs.contains(&r);
@@ -300,7 +301,7 @@ fn record_body(
     (
         LoopBody {
             prog,
-            lits: lits.iter().map(|&k| pool[k as usize]).collect(),
+            lits: rec(|r| lits.iter().map(|&k| r.pool[k as usize]).collect()),
             n_vars: var_regs.len(),
             caps: cap_idx,
             n_out,
@@ -508,9 +509,10 @@ pub(super) fn record_segment(
         tables: OnceLock::new(),
     });
     // The record-time values: a run at the value-only layout.
-    let vals = rec(|r| r.vals.clone());
     let mut inputs: Vec<f64> = u0v.clone();
-    inputs.extend(caps.iter().map(|&c| vals.get(c as usize).copied().unwrap_or(f64::NAN)));
+    rec(|r| {
+        inputs.extend(caps.iter().map(|&c| r.vals.get(c as usize).copied().unwrap_or(f64::NAN)))
+    });
     let mut out = vec![0.0; spec.n_out()];
     // No kernel for this segment is structural (the subject's); a run that fails on its values
     // is this point's.
