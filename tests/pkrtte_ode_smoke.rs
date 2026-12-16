@@ -5,7 +5,8 @@
 //! the value; equal optima pin the gradient, which runs through the same scorer over dual
 //! numbers. Exponential is a constant hazard; Weibull (shape 1.5) varies in time through `TIME`.
 //! Left truncation is twinned too, and so is `simulate()`'s recurrent stream (#3224).
-//! `clock = reset` with an ODE hazard is still refused (#3507).
+//! #3507: `clock = reset` with an ODE hazard reading the gap clock `TSLE`, against the analytic
+//! `family = weibull, clock = reset`.
 //!
 //! Tier 2 (the converged pairs: Tier 3).
 
@@ -19,7 +20,14 @@ mod pkrtte_ode {
     /// The analytic event model, or its `[odes]` transcription when `ode` is set: one inert
     /// state, and the `[error_model]` an ODE model needs, with no Gaussian row to score.
     fn model(params: &str, indiv: &str, family: &str, hazard: &str, ode: bool) -> String {
-        let head = "[event_model]\n  cmt = 2\n  type = rtte\n  clock = forward\n";
+        model_on(params, indiv, family, hazard, ode, "forward")
+    }
+
+    /// [`model`] under `clock`.
+    fn model_on(
+        params: &str, indiv: &str, family: &str, hazard: &str, ode: bool, clock: &str,
+    ) -> String {
+        let head = format!("[event_model]\n  cmt = 2\n  type = rtte\n  clock = {clock}\n");
         if !ode {
             return format!("{params}{head}{family}");
         }
@@ -33,6 +41,11 @@ mod pkrtte_ode {
 
     /// `entry`: each subject enters (left truncation) halfway to its first record.
     fn run(src: &str, data: &str, maxiter: usize, entry: bool) -> FitResult {
+        run_at(src, data, maxiter, entry, 1e-8)
+    }
+
+    /// [`run`] at `ode_reltol` (`ode_abstol` a hundredth of it).
+    fn run_at(src: &str, data: &str, maxiter: usize, entry: bool, reltol: f64) -> FitResult {
         let m = parse_model_string(src).unwrap_or_else(|e| panic!("parses: {e}\n{src}"));
         let path = format!("{}/data/{data}", env!("CARGO_MANIFEST_DIR"));
         let (mut pop, _) = read_population_for(&m, &None, &path, None, None, None, &[]).unwrap();
@@ -48,8 +61,8 @@ mod pkrtte_ode {
         let o = FitOptions {
             outer_maxiter: maxiter,
             run_covariance_step: false,
-            ode_reltol: 1e-8,
-            ode_abstol: 1e-10,
+            ode_reltol: reltol,
+            ode_abstol: reltol * 1e-2,
             ..FitOptions::default()
         };
         fit(&m, &pop, &m.default_params, &o).expect("fit runs")
@@ -61,10 +74,20 @@ mod pkrtte_ode {
 
     /// `|ΔOFV| < tol` and `|Δθ| < tol·|θ|` at each budget in `budgets`.
     fn assert_twins(p: [&str; 4], data: &str, budgets: &[usize], tol: f64, entry: bool) {
+        assert_twins_on(p, data, budgets, tol, entry, "forward", 1e-8);
+    }
+
+    /// [`assert_twins`] under `clock`, the ODE twin at `ode_reltol` `reltol`.
+    fn assert_twins_on(
+        p: [&str; 4], data: &str, budgets: &[usize], tol: f64, entry: bool, clock: &str,
+        reltol: f64,
+    ) {
         let [params, indiv, family, hazard] = p;
         for &maxiter in budgets {
-            let a = run(&model(params, indiv, family, hazard, false), data, maxiter, entry);
-            let o = run(&model(params, indiv, family, hazard, true), data, maxiter, entry);
+            let a =
+                run(&model_on(params, indiv, family, hazard, false, clock), data, maxiter, entry);
+            let ode = model_on(params, indiv, family, hazard, true, clock);
+            let o = run_at(&ode, data, maxiter, entry, reltol);
             assert!(a.theta.iter().chain(&o.theta).all(|v| v.is_finite()), "{data}: θ finite");
             let dth =
                 a.theta.iter().zip(&o.theta).map(|(x, y)| ((x - y) / x).abs()).fold(0.0, f64::max); // nan-ok: θ asserted finite above; every θ bound is > 0
@@ -253,12 +276,53 @@ mod pkrtte_ode {
         );
     }
 
+    /// The Weibull twin on the gap clock (#3507): the ODE hazard reads `TSLE`, the time since
+    /// the previous record, and the analytic side scores `family = weibull, clock = reset`.
+    const WEIBULL_GAP: [&str; 4] =
+        [WEIBULL[0], WEIBULL[1], WEIBULL[2], "(SHAPE / SCALE) * (TSLE / SCALE)^(SHAPE - 1)"];
+
     #[test]
-    fn clock_reset_with_an_ode_hazard_is_still_refused() {
-        let params = "[parameters]\n  theta TVH(0.1, 0.001, 10.0)\n";
-        let src =
-            model(params, "  H = TVH\n", "", "H", true).replace("clock = forward", "clock = reset");
-        let err = parse_model_string(&src).err().expect("refused");
-        assert!(err.contains("clock = reset") && err.contains("clock = forward"), "{err}");
+    fn weibull_gap_clock_hazard_matches_its_clock_reset_family() {
+        assert_twins_on(WEIBULL_GAP, GAP_DATA, &[0], BOUND_GAP, false, "reset", GAP_RTOL);
+        if cfg!(feature = "slow-tests") {
+            assert_twins_on(WEIBULL_GAP, GAP_DATA, &[200], BOUND_GAP_OPT, false, "reset", GAP_RTOL);
+        }
     }
+
+    /// Convention B on the gap clock: the first sojourn runs on absolute time from 0 and is
+    /// conditioned on the entry, as the analytic clock-reset likelihood scores it (#740).
+    #[test]
+    fn gap_clock_left_truncation_matches_its_family() {
+        assert_twins_on(WEIBULL_GAP, GAP_DATA, &[0], BOUND_GAP, true, "reset", GAP_RTOL);
+    }
+
+    /// The gap clock is live: the same hazard on `TIME` under `clock = reset` scores what
+    /// `clock = forward` scores (one solve, `H(tₖ) − H(tₖ₋₁)`), and reading `TSLE` instead moves
+    /// the objective.
+    #[test]
+    fn the_gap_clock_moves_the_objective() {
+        let [params, indiv, family, hazard] = WEIBULL;
+        let data = "rtte_weibull_reset.csv";
+        let ofv = |hazard: &str, clock: &str| {
+            run(&model_on(params, indiv, family, hazard, true, clock), data, 0, false).ofv
+        };
+        let forward = ofv(hazard, "forward");
+        assert_eq!(ofv(hazard, "reset").to_bits(), forward.to_bits(), "TIME: reset = forward");
+        let gap = ofv(WEIBULL_GAP[3], "reset");
+        eprintln!("forward {forward:.6}, gap clock {gap:.6}");
+        assert!(gap.is_finite() && (gap - forward).abs() > 1.0, "{gap} vs {forward}");
+    }
+
+    const GAP_DATA: &str = "rtte_weibull_reset.csv";
+
+    // Each gap restarts `TSLE` at 0, where a shape-1.5 hazard has its `√τ` kink, so the ODE twin's
+    // error grows with the gap count: |ΔOFV| at the start 4.65e-4 at `ode_reltol` 1e-8, and per
+    // subject it falls with the tolerance (3.3e-5 / 3.5e-7 / 1.3e-8 on subject 1 at 1e-8 / 1e-10
+    // / 1e-12): the integration error, not the scoring. At 1e-12 (macOS arm64): |ΔOFV| 9.6e-9 at
+    // the start, 7.0e-8 with left truncation (14×); at the optimum |ΔOFV| 1.6e-7 and worst
+    // relative θ 2.46e-5 (4×), the ODE side's optimizer stopping on FD gradients (the dual walks
+    // decline a gap clock).
+    const GAP_RTOL: f64 = 1e-12;
+    const BOUND_GAP: f64 = 1e-6;
+    const BOUND_GAP_OPT: f64 = 1e-4;
 }

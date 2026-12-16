@@ -312,7 +312,7 @@ fn tte_simulation_refusals_carry_their_codes() {
     .expect("parse");
     let single = parse_model_string(&competing).expect("parse");
     let ode_tte = parse_model_string(&read("examples/pktte_joint.ferx")).expect("parse");
-    // The parser refuses `clock = reset` with an ODE hazard; a hand-built model reaches here.
+    // `fit()` scores `clock = reset` with an ODE hazard; `simulate()` refuses it (#3507).
     let mut ode_rtte_reset = parse_model_string(
         &read("examples/pktte_joint.ferx")
             .replace("  cmt    = 3\n", "  cmt    = 3\n  type = rtte\n"),

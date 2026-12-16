@@ -3578,27 +3578,64 @@ pub fn dose_lagtimes_reading(
 #[cfg(feature = "survival")]
 #[inline]
 pub fn rhs_ext_params_at(
-    subject: &Subject, dose_lagtimes: &[f64], pk_params_flat: &[f64], t: f64,
+    ode: &OdeSpec, subject: &Subject, dose_lagtimes: &[f64], pk_params_flat: &[f64], t: f64,
 ) -> [f64; crate::types::EXT_PARAMS_LEN] {
     let mut ext_params = seed_ext_params(pk_params_flat, subject.segment_tafd_anchor(t));
-    write_segment_clocks(&mut ext_params, subject, dose_lagtimes, t);
+    write_segment_clocks(ode, &mut ext_params, subject, dose_lagtimes, t);
+    // A point read is the left limit, under the interval ending at `t`: a hazard read at an
+    // event record is the one that accrued up to it, still on the previous gap's clock (#3507).
+    for gc in &ode.gap_clocks {
+        ext_params[gc.slot] = gap_clock_anchor(subject, gc.cmt, t, false);
+    }
     ext_params
+}
+
+/// The times of `subject`'s records on `cmt`, where a gap clock restarts (#3507). None without
+/// `survival`, which is the only build whose parser makes a gap clock.
+fn gap_clock_records(subject: &Subject, cmt: usize) -> impl Iterator<Item = f64> + '_ {
+    #[cfg(feature = "survival")]
+    let times = subject.obs_records.iter().filter_map(move |r| match r {
+        crate::types::ObsRecord::Event { time, cmt: c, .. } if *c == cmt => Some(*time),
+        _ => None,
+    });
+    #[cfg(not(feature = "survival"))]
+    let times = {
+        let _ = (subject, cmt);
+        std::iter::empty()
+    };
+    times
+}
+
+/// The `TSLE` anchor of a gap clock on `cmt` at `t` (#3507), on the written clock the RHS
+/// reads `TIME` on: the latest record time on `cmt` at or before `t` (`inclusive`, a segment
+/// starting at `t`) or strictly before it (a point read, the left limit), less the reset
+/// period's `TIME` offset; `0` before the first record, so the first sojourn runs on absolute
+/// time, as the analytic clock-reset likelihood scores it (convention B, #740).
+pub(crate) fn gap_clock_anchor(subject: &Subject, cmt: usize, t: f64, inclusive: bool) -> f64 {
+    gap_clock_records(subject, cmt)
+        .filter(|&rt| if inclusive { rt <= t } else { rt < t })
+        .fold(None, |acc: Option<f64>, rt| Some(acc.map_or(rt, |a| a.max(rt))))
+        .map_or(0.0, |rt| rt - subject.segment_time_offset(t))
 }
 
 /// Writes the dose and reset clocks a segment starting at `t_start` reads into `ext_params`:
 /// the `TAD` anchor ([`tad_anchor`]), the reset period's `TIME` offset (#1978) and, for a
-/// subject with a reset that restarts `TIME`, the restart period's `TAFD` anchor (#3612).
+/// subject with a reset that restarts `TIME`, the restart period's `TAFD` anchor (#3612), and
+/// each gap clock's last record time (#3507).
 /// Without a restart the `TAFD` slot keeps what the walk seeded (the adaptive driver moves it
 /// to the first realized dose). Every walk writes its clocks here, so none can drift.
 #[inline]
 pub(crate) fn write_segment_clocks(
-    ext_params: &mut [f64], subject: &Subject, dose_lagtimes: &[f64], t_start: f64,
+    ode: &OdeSpec, ext_params: &mut [f64], subject: &Subject, dose_lagtimes: &[f64], t_start: f64,
 ) {
     ext_params[TAD_ANCHOR_SLOT] = tad_anchor(subject, dose_lagtimes, t_start);
     if !subject.restart_times.is_empty() {
         ext_params[TAFD_ANCHOR_SLOT] = subject.segment_tafd_anchor(t_start);
     }
     ext_params[crate::types::TIME_OFFSET_SLOT] = subject.segment_time_offset(t_start);
+    for gc in &ode.gap_clocks {
+        ext_params[gc.slot] = gap_clock_anchor(subject, gc.cmt, t_start, true);
+    }
 }
 
 /// Earliest dose record time, or `+∞` when there are no doses.
@@ -4163,6 +4200,20 @@ impl ObsIndex {
     }
 }
 
+/// The gap clock of one clock-reset repeated-event endpoint (#3507): its hazard reads `TSLE`,
+/// the time since the subject's previous record on `cmt` (since time 0 before the first one),
+/// which the parser spells `TIME − p[slot]`. `slot` is the PK slot of a synthetic individual
+/// parameter (`__ferx_tlast_<cmt>`) that every walk overwrites at each segment start with the
+/// last record time (`write_segment_clocks`); each record on `cmt` is a segment break
+/// ([`build_segment_break_times`]), so the anchor is constant on every segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GapClock {
+    /// The endpoint's compartment: the records whose times restart the clock.
+    pub cmt: usize,
+    /// The PK slot the `[odes]` RHS reads the last record time from.
+    pub slot: usize,
+}
+
 /// ODE specification for a model
 pub struct OdeSpec {
     /// RHS function: (u, pk_params_flat, t, du) — writes derivatives into du
@@ -4185,6 +4236,10 @@ pub struct OdeSpec {
     /// `__chz_1`, and a name-prefix filter would then silently treat that user's own state as
     /// an accumulator.
     pub chz_state_slots: Vec<usize>,
+    /// The gap clocks a clock-reset hazard reads as `TSLE` (#3507), one per `type = rtte,
+    /// clock = reset` endpoint whose ODE-accumulated hazard reads it. Empty for every other
+    /// model.
+    pub gap_clocks: Vec<GapClock>,
     /// How the per-observation observable is computed. Replaces the
     /// earlier `(obs_cmt_idx, output_fn)` pair — see [`OdeReadout`].
     pub readout: OdeReadout,
@@ -4479,7 +4534,7 @@ pub fn integrate_segment(
 
     // TAD anchor (last effective dose before this segment, SS-aware), the reset period's
     // `TIME` offset (#1978) and the restart period's `TAFD` anchor (#3612).
-    write_segment_clocks(ext_params, subject, dose_lagtimes, t_start);
+    write_segment_clocks(ode, ext_params, subject, dose_lagtimes, t_start);
 
     // Integrate. If any infusions are active in this segment, wrap
     // the user RHS so it adds `+rate` to each infusion's compartment.
@@ -8673,7 +8728,7 @@ pub fn event_driven_walk(
      -> Vec<crate::ode::solver::SolPoint> {
         let (cur_t, t_event) = seg;
         let mut ext_params_ed = seed_ext_params(&pk_now.values, subject.segment_tafd_anchor(cur_t));
-        write_segment_clocks(&mut ext_params_ed, subject, &dose_lagtimes, cur_t);
+        write_segment_clocks(ode, &mut ext_params_ed, subject, &dose_lagtimes, cur_t);
 
         // Wrap the user RHS so any infusion fully spanning
         // [cur_t, t_event] contributes `+rate` to its compartment.
@@ -9417,7 +9472,7 @@ pub fn ode_predictions_with_states(
         // TAD anchor: last effective dose time before this segment, SS-aware.
         // For SS doses, rem_euclid maps the elapsed time back into [0, II) so
         // TAD stays within one dosing interval — matching ode_predictions.
-        write_segment_clocks(&mut ext_params, subject, &dose_lagtimes, t_start);
+        write_segment_clocks(ode, &mut ext_params, subject, &dose_lagtimes, t_start);
 
         active_infusions.retain(|(_, _, e, _)| *e > t_start + 1e-12);
         // Resolve each active infusion to (cmt_idx, F·rate, t_start, t_end) for
@@ -9682,6 +9737,12 @@ pub fn build_segment_break_times(
     // EVID=3/4 resets must be break-points so the re-seed happens at the exact boundary.
     for &rt in &subject.reset_times {
         break_times.push(rt);
+    }
+    // A gap clock restarts at each record on its compartment (#3507), so its anchor is
+    // constant on every segment.
+    for gc in &ode.gap_clocks {
+        break_times
+            .extend(gap_clock_records(subject, gc.cmt).filter(|&t| start < t && t <= terminal));
     }
     // Per-route absorption onset (`fn(..., lag=L)`), the same call
     // `collect_dose_break_times` makes (#1171). Zero-order no longer depends on this —
@@ -9999,7 +10060,7 @@ pub fn apply_segment_boundary(
     ext_params[..copy_n].copy_from_slice(&pk[..copy_n]);
     // TAD anchor: SS-aware, matching ode_predictions (rem_euclid wraps the elapsed
     // time back into [0, II)).
-    write_segment_clocks(ext_params, subject, dose_lagtimes, t_start);
+    write_segment_clocks(ode, ext_params, subject, dose_lagtimes, t_start);
 
     active_infusions.retain(|(_, _, e, _)| *e > t_start + 1e-12);
     // Resolve to (cmt_idx, F·rate, t_start, t_end) for the seam's time-gated

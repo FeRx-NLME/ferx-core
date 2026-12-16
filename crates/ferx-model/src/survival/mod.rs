@@ -121,15 +121,19 @@ pub(crate) fn curves_nll_visit_g<T: PkNum>(
 }
 
 /// [`curves_nll_visit_g`] over an ODE-accumulated hazard's curves, which run on absolute time.
-/// Clock-reset needs each gap's own solve from its renewal state, so the parser and
-/// `check_rtte_records` refuse it with an ODE hazard and it is the repel sentinel here (#3152).
+/// A clock-reset hazard reads its gap clock inside the solve (`TSLE`, #3507): the accumulator
+/// integrates `h(t − tₖ₋₁, A(t))` over each gap and `h(tₖ)` is read on the clock of the gap it
+/// ends, so gap `k` scores `H(tₖ) − H(tₖ₋₁) − log h(tₖ)` off the one solve, which is the
+/// clock-forward telescoping (#3152). [`rtte_reset_nll_from_curves_g`] instead reads one curve
+/// at each gap's duration, which only a hazard of gap time alone has.
 pub(crate) fn ode_curves_nll_visit_g<T: PkNum>(
     records: &[ObsRecord], recurrence: TteRecurrence, cumhaz_at: impl Fn(f64) -> T,
     hazard_at: impl Fn(f64) -> T, tol: MonoTol, visit: &mut impl FnMut(RecordTerm<T>),
 ) -> T {
-    if matches!(recurrence, TteRecurrence::Repeated { clock: RtteClock::Reset }) {
-        return T::from_f64(SUBJECT_SENTINEL_NLL);
-    }
+    let recurrence = match recurrence {
+        TteRecurrence::Repeated { .. } => TteRecurrence::Repeated { clock: RtteClock::Forward },
+        single => single,
+    };
     curves_nll_visit_g(records, recurrence, cumhaz_at, hazard_at, tol, visit)
 }
 
@@ -1091,6 +1095,7 @@ pub fn ode_cumhaz_hazard(
     for (i, &t) in times.iter().enumerate() {
         cum[i] = states[i][chz_state];
         let rhs_params = crate::ode::predictions::rhs_ext_params_at(
+            ode,
             subject,
             &dose_lagtimes,
             pk.disposition().at(t),

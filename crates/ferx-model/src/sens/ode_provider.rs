@@ -54,6 +54,12 @@ pub fn ode_walk_model_scope(model: &CompiledModel) -> bool {
     let Some(program) = ode.rhs_program.as_ref() else {
         return false;
     };
+    // A gap clock's anchor (#3507) is written into its PK slot by the value walks only; the
+    // dual walks read the slot from the parameter program, where it is `0`, so the model takes
+    // finite differences until they carry it.
+    if !ode.gap_clocks.is_empty() {
+        return false;
+    }
     // An `init(...)` seeds the walks through its compiled program (`init_seed`); one without
     // it has no exact seed, so the model declines to the FD fallback.
     if ode.init_fn.is_some() && !program.has_init_program() {

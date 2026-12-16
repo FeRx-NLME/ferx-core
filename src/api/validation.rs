@@ -3175,15 +3175,7 @@ fn check_rtte_records(model: &CompiledModel, population: &Population) -> Option<
         } = ep
         {
             rtte_cmts.push(*cmt);
-            let ode = matches!(hazard, crate::types::HazardSpec::OdeAccumulated { .. });
-            // The parser refuses this pairing; a hand-built model reaches it here (#3152).
-            if ode && matches!(clock, RtteClock::Reset) {
-                return Some(format!(
-                    "RTTE endpoint CMT={cmt}: `clock = reset` with an ODE-accumulated \
-                     `hazard = ...` is not supported (#3507). Use `clock = forward`."
-                ));
-            }
-            if ode {
+            if matches!(hazard, crate::types::HazardSpec::OdeAccumulated { .. }) {
                 ode_cmts.insert(*cmt);
             }
             if matches!(clock, RtteClock::Reset) {

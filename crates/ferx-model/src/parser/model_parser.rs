@@ -5286,6 +5286,32 @@ pub fn parse_full_model_with(
     // reserving PK_IDX_F / PK_IDX_LAGTIME). The RHS evaluator, the parameter
     // writer (`build_pk_param_fn`), and `pk_indices` all share this map.
     // Empty for analytical models, which route through `pk_param_map` instead.
+    // #3507: each clock-reset hazard that reads the gap clock `TSLE` gets a synthetic
+    // individual parameter `__ferx_tlast_<cmt>` (a PK slot the walks overwrite with the last
+    // record time at each segment start), and its hazard reads `TSLE` as `TIME` minus it.
+    #[cfg(feature = "survival")]
+    let gap_clock_cmts: Vec<usize> = if uses_ode_param_layout {
+        let mut cmts = Vec::new();
+        for (cmt, expr, reset) in prescan_ode_hazard_decls(&extracted)? {
+            if !reads_ident(&expr, GAP_CLOCK_NAME) {
+                continue;
+            }
+            if !reset {
+                return Err(format!(
+                    "[event_model] CMT={cmt} `hazard = {expr}` reads `{GAP_CLOCK_NAME}`, the time \
+                     since the previous event, which only a `type = rtte, clock = reset` \
+                     endpoint restarts (#3507). Use `TIME` for a hazard on absolute time."
+                ));
+            }
+            let synth = format!("{GAP_CLOCK_SYNTH_PREFIX}{cmt}");
+            indiv_var_names.push(synth.clone());
+            indiv_stmts.push(Statement::Assign(synth, Expression::Literal(0.0)));
+            cmts.push(cmt);
+        }
+        cmts
+    } else {
+        Vec::new()
+    };
     let ode_slot_map: Vec<usize> =
         if uses_ode_param_layout { ode_param_slots(&indiv_var_names)? } else { Vec::new() };
 
@@ -5337,6 +5363,12 @@ pub fn parse_full_model_with(
             if let Some(why) = ode_level_block_read(&hazard_expr)? {
                 return Err(format!("[event_model] CMT={cmt} `hazard = {hazard_expr}`: {why}"));
             }
+            let hazard_expr = if gap_clock_cmts.contains(&cmt) {
+                let anchor = format!("(TIME - {GAP_CLOCK_SYNTH_PREFIX}{cmt})");
+                replace_ident(&hazard_expr, GAP_CLOCK_NAME, &anchor)
+            } else {
+                hazard_expr
+            };
             ode_lines.push(format!("d/dt({state}) = {hazard_expr}"));
             state_names.push(state);
             chz_state_map.insert(cmt, chz_idx);
@@ -5350,6 +5382,17 @@ pub fn parse_full_model_with(
             &ode_slot_map,
             &chz_state_slots,
         )?;
+        #[cfg(feature = "survival")]
+        {
+            ode_spec.gap_clocks = gap_clock_cmts
+                .iter()
+                .map(|&cmt| {
+                    let synth = format!("{GAP_CLOCK_SYNTH_PREFIX}{cmt}");
+                    let i = indiv_var_names.iter().position(|n| *n == synth).expect("pushed above");
+                    crate::ode::GapClock { cmt, slot: ode_slot_map[i] }
+                })
+                .collect();
+        }
 
         // Parse optional [diffusion] block: one `DIFF_<STATE>` theta per declared state.
         let diffusion_decls: Vec<(usize, String, DiffusionDecl)> = match blocks.get("diffusion") {
@@ -10797,22 +10840,9 @@ pub fn parse_event_model_block(
     // endpoint only records that accumulator's state index. Mutually exclusive with
     // the analytic closed-form `family` keys.
     if hazard_present {
-        // Clock-reset RTTE with a drug-driven ODE hazard needs a fresh ODE solve from
-        // each renewal state over gap time, integrating `h(τ, state_reset(τ))` per gap —
-        // not supported (#3507). Clock-forward is fully supported: the cumulative hazard
-        // is integrated once over the absolute risk window and gap contributions are
-        // `H(tₖ) − H(tₖ₋₁)` (#3152).
-        if matches!(
-            recurrence,
-            crate::types::TteRecurrence::Repeated { clock: crate::types::RtteClock::Reset }
-        ) {
-            return Err(format!(
-                "[event_model]: CMT={cmt} combines `type = rtte, clock = reset` with an \
-                 ODE-accumulated `hazard = ...` (drug-driven joint PK-RTTE, clock-reset). Use \
-                 `clock = forward` (Andersen–Gill) for an ODE-driven hazard, or an analytic \
-                 `family` hazard for clock-reset RTTE (#3507)."
-            ));
-        }
+        // Clock-reset RTTE (#3507): the hazard reads its gap clock as `TSLE`, and each gap
+        // scores `H(tₖ) − H(tₖ₋₁)` off the one solve, as clock-forward does (#3152). A hazard
+        // that does not read `TSLE` scores what `clock = forward` scores.
         if family_opt.is_some()
             || scale_expr.is_some()
             || shape_expr.is_some()
@@ -12643,6 +12673,15 @@ impl CtmmGeneratorTree {
 /// there, so they are skipped rather than errored on in this lightweight pass).
 #[cfg(feature = "survival")]
 pub fn prescan_ode_hazards(extracted: &ExtractedBlocks) -> Result<Vec<(usize, String)>, String> {
+    Ok(prescan_ode_hazard_decls(extracted)?.into_iter().map(|(c, e, _)| (c, e)).collect())
+}
+
+/// [`prescan_ode_hazards`] with each hazard's clock: `true` for a `type = rtte, clock = reset`
+/// endpoint, whose hazard may read the gap clock `TSLE` (#3507).
+#[cfg(feature = "survival")]
+fn prescan_ode_hazard_decls(
+    extracted: &ExtractedBlocks,
+) -> Result<Vec<(usize, String, bool)>, String> {
     let mut event_blocks: Vec<&Vec<String>> = Vec::new();
     if let Some(lines) = extracted.unnamed.get("event_model") {
         event_blocks.push(lines);
@@ -12653,10 +12692,11 @@ pub fn prescan_ode_hazards(extracted: &ExtractedBlocks) -> Result<Vec<(usize, St
         }
     }
 
-    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut out: Vec<(usize, String, bool)> = Vec::new();
     for lines in event_blocks {
         let mut cmt: Option<usize> = None;
         let mut hazard: Option<String> = None;
+        let (mut rtte, mut reset) = (false, false);
         for line in lines {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -12669,13 +12709,15 @@ pub fn prescan_ode_hazards(extracted: &ExtractedBlocks) -> Result<Vec<(usize, St
             match parts[0] {
                 "cmt" => cmt = parts[1].parse::<usize>().ok(),
                 "hazard" => hazard = Some(parts[1].to_string()),
+                "type" => rtte = parts[1] == "rtte",
+                "clock" => reset = parts[1] == "reset",
                 _ => {}
             }
         }
         if let Some(expr) = hazard {
             let cmt = cmt
                 .ok_or("[event_model]: `hazard` requires `cmt` (the TTE endpoint's compartment)")?;
-            out.push((cmt, expr));
+            out.push((cmt, expr, rtte && reset));
         }
     }
     Ok(out)
@@ -18616,7 +18658,7 @@ pub fn build_ode_spec_with(
     // These names are reserved: reject any ODE state, individual parameter, or
     // intermediate that collides with a reserved slot so the injected solver-time
     // values are always reachable.
-    const RESERVED_ODE_NAMES: &[&str] = &["TIME", "T", "TAFD", "TAD", "MACHEPS"];
+    const RESERVED_ODE_NAMES: &[&str] = &["TIME", "T", "TAFD", "TAD", "MACHEPS", GAP_CLOCK_NAME];
     for reserved in RESERVED_ODE_NAMES {
         let collides = state_names_owned
             .iter()
@@ -18626,7 +18668,7 @@ pub fn build_ode_spec_with(
         if collides {
             return Err(format!(
                 "[odes] the name `{reserved}` is reserved for a solver-injected builtin \
-                 (TIME/TAFD/TAD/MACHEPS) and cannot be used as a state, \
+                 (TIME/TAFD/TAD/MACHEPS/TSLE) and cannot be used as a state, \
                  individual-parameter, or intermediate name"
             ));
         }
@@ -18667,6 +18709,12 @@ pub fn build_ode_spec_with(
     if !undefined_rhs.is_empty() {
         let mut names: Vec<String> = undefined_rhs.into_iter().collect();
         names.sort();
+        if let Some(n) = names.iter().find(|n| n.eq_ignore_ascii_case(GAP_CLOCK_NAME)) {
+            return Err(format!(
+                "[odes]: `{n}` (the time since the previous event) is readable only in the \
+                 `hazard = ...` of a `type = rtte, clock = reset` [event_model] (#3507)."
+            ));
+        }
         let mut defined: Vec<String> = state_names_owned
             .iter()
             .chain(indiv_names_owned.iter())
@@ -19350,6 +19398,7 @@ pub fn build_ode_spec_with(
         // compiled system can tell a PK compartment from a pure integrator without re-deriving
         // it from names (#1166's reason) — steady-state equilibration above all (#1210).
         chz_state_slots: chz_state_slots.to_vec(),
+        gap_clocks: Vec::new(),
         rhs,
         n_states,
         state_names: state_names.to_vec(),
@@ -29301,6 +29350,62 @@ pub fn is_synthetic_readout_param(name: &str) -> bool {
     name.starts_with(READOUT_SYNTH_PREFIX)
         || name.starts_with(PKTIME_SYNTH_PREFIX)
         || name.starts_with(ROUTE_LAG_SYNTH_PREFIX)
+        || name.starts_with(GAP_CLOCK_SYNTH_PREFIX)
+}
+
+/// The gap clock a clock-reset repeated-event hazard reads (#3507): the time since the
+/// subject's previous record on the endpoint's compartment, or since time 0 before the first.
+pub(crate) const GAP_CLOCK_NAME: &str = "TSLE";
+
+/// Reserved prefix for the synthetic individual parameter holding a gap clock's last record
+/// time (`__ferx_tlast_<cmt>`, #3507); see [`crate::ode::GapClock`].
+pub(crate) const GAP_CLOCK_SYNTH_PREFIX: &str = "__ferx_tlast_";
+
+/// Whether `src` reads the identifier `name` (ASCII case-insensitive, as the `[odes]` names
+/// are). An identifier starts at a letter or `_` not preceded by a word character or `.`.
+#[cfg(feature = "survival")]
+fn reads_ident(src: &str, name: &str) -> bool {
+    ident_spans(src).any(|(a, b)| src[a..b].eq_ignore_ascii_case(name))
+}
+
+/// `src` with every read of the identifier `name` (as [`reads_ident`] finds them) replaced by
+/// `with`.
+#[cfg(feature = "survival")]
+fn replace_ident(src: &str, name: &str, with: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut last = 0;
+    for (a, b) in ident_spans(src).filter(|&(a, b)| src[a..b].eq_ignore_ascii_case(name)) {
+        out.push_str(&src[last..a]);
+        out.push_str(with);
+        last = b;
+    }
+    out.push_str(&src[last..]);
+    out
+}
+
+/// The byte spans of the identifiers in `src` (see [`reads_ident`]).
+#[cfg(feature = "survival")]
+fn ident_spans(src: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let b = src.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < b.len() {
+            let start = i;
+            if word(b[i]) {
+                while i < b.len() && word(b[i]) {
+                    i += 1;
+                }
+                let preceded = start > 0 && b[start - 1] == b'.';
+                if !b[start].is_ascii_digit() && !preceded {
+                    return Some((start, i));
+                }
+            } else {
+                i += 1;
+            }
+        }
+        None
+    })
 }
 
 /// A θ/η reference desugared out of a Form-C readout into a synthetic individual

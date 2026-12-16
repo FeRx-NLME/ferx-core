@@ -195,8 +195,9 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
 /// for an ODE-accumulated one (clock-forward, #3224). Several preconditions are
 /// *user-fixable* and would otherwise corrupt the stream silently, so they are rejected
 /// here (a clean `Err` from every `simulate*` entry point):
-/// - **`clock = reset` with an ODE-accumulated hazard** is refused, as the parser and
-///   `fit()` refuse it: the hazard has no gap-time clock to restart (#3507);
+/// - **`clock = reset` with an ODE-accumulated hazard** is refused: `fit()` scores it, its
+///   gap clock `TSLE` restarting at each record (#3507), but the threshold walk does not yet
+///   restart that clock at each drawn crossing;
 /// - a **finite, positive horizon** is required — the recurrent stream is generated up
 ///   to that administrative window; there is no implicit one;
 /// - **left truncation** (`entry_time > 0`) *is* supported (#740): the stream is drawn on
@@ -270,7 +271,8 @@ pub(crate) fn validate_tte_simulatable(
         matches!(e, EndpointLikelihood::Tte { recurrence: TteRecurrence::Repeated { .. }, .. })
     });
     if has_rtte {
-        // The parser refuses this pairing and `fit()` refuses a hand-built one (#3507).
+        // `fit()` scores this pairing; the threshold walk does not restart `TSLE` at a drawn
+        // crossing yet (#3507).
         if let Some(cmt) = model.endpoints.iter().find_map(|(c, e)| {
             matches!(
                 e,

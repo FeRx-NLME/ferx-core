@@ -127,8 +127,8 @@ pub mod ode {
         ode_predictions_event_driven, ode_predictions_event_driven_with_states,
         ode_predictions_with_solver_stats, ode_predictions_with_states, solve_ode, solve_ode_g,
         solve_ode_g_dense, solve_ode_g_with_stats, solve_ode_until_threshold, solve_ode_with_stats,
-        OdeMethod, OdeOutputFn, OdeReadout, OdeRhsFn, OdeSolverOptions, OdeSolverStats, OdeSpec,
-        PerCmtReadout, SolPoint, SolPointG, ThresholdCrossing,
+        GapClock, OdeMethod, OdeOutputFn, OdeReadout, OdeRhsFn, OdeSolverOptions, OdeSolverStats,
+        OdeSpec, PerCmtReadout, SolPoint, SolPointG, ThresholdCrossing,
     };
     pub mod predictions {
         #[cfg(feature = "survival")]
@@ -138,7 +138,7 @@ pub mod ode {
         pub use ferx_model::ode::predictions::{
             ode_dense_solve_states, ode_predictions, ode_predictions_ekf_with_diffusion,
             ode_predictions_event_driven, ode_predictions_event_driven_with_states,
-            ode_predictions_with_solver_stats, ode_predictions_with_states, OdeOutputFn,
+            ode_predictions_with_solver_stats, ode_predictions_with_states, GapClock, OdeOutputFn,
             OdeReadout, OdeSpec, PerCmtReadout,
         };
     }

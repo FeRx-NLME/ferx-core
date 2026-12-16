@@ -21,7 +21,7 @@ error code shown.
 | Single event, drug-driven `hazard =` (joint PK-TTE) | yes | yes; a missing `horizon` is refused (`E_SIMULATE_HORIZON`); EVID=3/4 resets and left truncation refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_tte()` runs; no test covers this hazard | yes |
 | Competing risks (several single-event causes, analytic families) | yes | yes | `vpc_cif()`; `vpc_tte()` with `cmt` set | refused (`E_NPDE_TTE_INPUT`) |
 | Repeated events (`type = rtte`), analytic family, either `clock` | yes | yes; a missing `horizon` is refused (`E_SIMULATE_HORIZON`); EVID=3/4 resets, several recurrent causes, and a recurrent cause with a single-event cause refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_rtte()` | refused (`E_NPDE_TTE_INPUT`) |
-| Repeated events, drug-driven `hazard =` | `clock = forward` only; `clock = reset` refused at parse (#3507); an EVID=3/4 reset inside a risk window refused (`E_RTTE_RECORDS`) | `clock = forward` (#3224); a missing `horizon` is refused (`E_SIMULATE_HORIZON`); EVID=3/4 resets and left truncation refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_rtte()` | refused (`E_NPDE_TTE_INPUT`) |
+| Repeated events, drug-driven `hazard =` | either `clock`; under `clock = reset` the hazard reads the gap clock `TSLE` (#3507) and the gradient is by finite differences; an EVID=3/4 reset inside a risk window refused (`E_RTTE_RECORDS`) | `clock = forward` (#3224); `clock = reset` refused (`E_TTE_NOT_SIMULATABLE`); a missing `horizon` is refused (`E_SIMULATE_HORIZON`); EVID=3/4 resets and left truncation refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_rtte()` | refused (`E_NPDE_TTE_INPUT`) |
 | Any of the above with left truncation (`TENTRY`) | yes | analytic families only | refused (`E_VPC_TTE_INPUT`) | refused (`E_NPDE_TTE_INPUT`) |
 | Any of the above with interval-censored records | single event: yes; repeated events: refused (`E_RTTE_RECORDS`) | draws exact or right-censored times only | refused (`E_VPC_TTE_INPUT`) | refused (`E_NPDE_TTE_INPUT`) |
 
@@ -699,8 +699,29 @@ inter-event gaps). For a time-homogeneous hazard the two coincide. See
 A drug-driven [ODE-accumulated hazard](#joint-pk-tte) (`hazard = H0 * exp(BETA * (central / V))`,
 joint PK-RTTE) fits under `clock = forward`: each gap scores `H(tₖ) − H(tₖ₋₁)` off the one
 integrated cumulative hazard ([#3152](https://github.com/FeRx-NLME/ferx-core/issues/3152)).
-Under `clock = reset` it is rejected: the hazard has no gap-time clock to restart, so it would
-score what `clock = forward` scores ([#3507](https://github.com/FeRx-NLME/ferx-core/issues/3507)). So is an EVID=3/4 reset inside a subject's risk window
+Under `clock = reset` the hazard reads the **gap clock `TSLE`**, the time since the subject's
+previous record on the endpoint's `cmt` (since TIME 0 before the first record), while `TIME`
+keeps meaning absolute time and the PK states carry on across events
+([#3507](https://github.com/FeRx-NLME/ferx-core/issues/3507)):
+
+```
+[event_model]
+  cmt    = 3
+  type   = rtte
+  clock  = reset
+  hazard = (SHAPE / SCALE) * (TSLE / SCALE)^(SHAPE - 1) * exp(BETA * central / V)
+```
+
+Each record restarts `TSLE`, so each gap scores `H(tₖ) − H(tₖ₋₁) − log h(tₖ)` off the one
+solve, with `h(tₖ)` on the clock of the gap it ends (NONMEM's `$DES` reading `T − TLAST`). A
+hazard that reads no `TSLE` scores what `clock = forward` scores, and `TSLE` in any other
+hazard or `[odes]` line is refused. Such a model takes finite-difference gradients (the
+exact-gradient walks do not carry the gap clock yet), and `simulate()` refuses it
+(`E_TTE_NOT_SIMULATABLE`). A Weibull hazard on `TSLE` matches the analytic
+`family = weibull, clock = reset` (`tests/pkrtte_ode_smoke.rs`), and a drug-driven one
+matches a hand quadrature on multi-dose data.
+
+An EVID=3/4 reset inside a subject's risk window is refused under either clock
 (after TIME 0, from its entry to its last record): the reset zeroes the cumulative hazard, so
 the gaps across it cannot be scored (`E_RTTE_RECORDS`).
 

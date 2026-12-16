@@ -1345,6 +1345,7 @@ pub use ferx_core::nn::export::DcmWeightForm
 pub use ferx_core::nn::export::export_dcm_as_analytic
 pub use ferx_core::nn::export::export_dcm_from_fit
 pub mod ferx_core::ode
+pub use ferx_core::ode::GapClock
 pub use ferx_core::ode::OdeMethod
 pub use ferx_core::ode::OdeOutputFn
 pub use ferx_core::ode::OdeReadout
@@ -1371,6 +1372,7 @@ pub use ferx_core::ode::solve_ode_g_with_stats
 pub use ferx_core::ode::solve_ode_until_threshold
 pub use ferx_core::ode::solve_ode_with_stats
 pub mod ferx_core::ode::predictions
+pub use ferx_core::ode::predictions::GapClock
 pub use ferx_core::ode::predictions::OdeOutputFn
 pub use ferx_core::ode::predictions::OdeReadout
 pub use ferx_core::ode::predictions::OdeSpec
