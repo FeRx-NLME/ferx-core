@@ -8134,6 +8134,23 @@ pub enum CovarianceStatus {
     SirFallback,
 }
 
+/// Which curvature the `trust_region` outer optimizer builds its quadratic model from
+/// (`[fit_options] trust_region_hessian`, #3638).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrustRegionHessian {
+    /// BHHH `4 Σ dᵢdᵢᵀ` from the per-subject total derivatives (default). Always positive
+    /// semi-definite, free, but rank at most the number of subjects.
+    #[default]
+    Bhhh,
+    /// The exact observed-information Hessian of the objective the covariance step builds
+    /// from the adjoint; falls back to BHHH at any point where it is out of scope or not
+    /// finite.
+    Exact,
+    /// The exact Hessian where BHHH is rank-deficient (fewer subjects than free parameters,
+    /// or an ill-conditioned outer product), BHHH elsewhere.
+    Auto,
+}
+
 /// What to do when the covariance step produces a non-positive-definite Hessian.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CovarianceFallback {
@@ -11357,6 +11374,9 @@ pub struct FitOptions {
     /// Maximum Steihaug CG iterations (trust-region only). `None` (default):
     /// `ceil(sqrt(n_params)).clamp(5, n_params)`; `Some(50)` recovers the old fixed budget.
     pub steihaug_max_iters: Option<usize>,
+    /// Curvature of the trust-region quadratic model (trust-region only, #3638). Default
+    /// [`TrustRegionHessian::Bhhh`].
+    pub trust_region_hessian: TrustRegionHessian,
     /// Use detected mu-referencing to centre ETA starting points (default `true`).
     pub mu_referencing: bool,
     /// Rayon worker threads for the per-subject parallel loops. `None` / `Some(0)`: the
@@ -11589,6 +11609,7 @@ impl Default for FitOptions {
             npde_seed: None,
             npde_match: None,
             steihaug_max_iters: None,
+            trust_region_hessian: TrustRegionHessian::Bhhh,
             mu_referencing: true,
             threads: None,
             n_starts: 1,
@@ -12785,6 +12806,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "outer_xtol",
             "outer_ftol",
             "steihaug_max_iters",
+            "trust_region_hessian",
             "global_search",
             "global_maxeval",
             "stagnation_guard",
@@ -12807,6 +12829,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "outer_xtol",
             "outer_ftol",
             "steihaug_max_iters",
+            "trust_region_hessian",
             "global_search",
             "global_maxeval",
             "stagnation_guard",
@@ -12830,6 +12853,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "outer_xtol",
             "outer_ftol",
             "steihaug_max_iters",
+            "trust_region_hessian",
             "global_search",
             "global_maxeval",
             "stagnation_guard",
@@ -12862,6 +12886,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "outer_xtol",
             "outer_ftol",
             "steihaug_max_iters",
+            "trust_region_hessian",
             "global_search",
             "global_maxeval",
             "stagnation_guard",

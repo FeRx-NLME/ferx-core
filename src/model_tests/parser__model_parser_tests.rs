@@ -10635,6 +10635,26 @@ fn test_steihaug_max_iters_default() {
 }
 
 #[test]
+fn test_parse_trust_region_hessian() {
+    use crate::types::TrustRegionHessian;
+    let content = minimal_model_with_fit_options("  optimizer = trust_region");
+    assert_eq!(
+        parse_full_model(&content).unwrap().fit_options.trust_region_hessian,
+        TrustRegionHessian::Bhhh
+    );
+    let mut opts = FitOptions::default();
+    for (v, want) in [
+        ("bhhh", TrustRegionHessian::Bhhh),
+        ("EXACT", TrustRegionHessian::Exact),
+        ("auto", TrustRegionHessian::Auto),
+    ] {
+        assert_eq!(apply_fit_option(&mut opts, "trust_region_hessian", v), Ok(true));
+        assert_eq!(opts.trust_region_hessian, want);
+    }
+    assert!(apply_fit_option(&mut opts, "trust_region_hessian", "newton").is_err());
+}
+
+#[test]
 fn test_parse_inner_maxiter_and_tol() {
     let content = minimal_model_with_fit_options("  inner_maxiter = 75\n  inner_tol = 1e-5");
     let parsed = parse_full_model(&content).unwrap();
