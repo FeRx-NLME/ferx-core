@@ -34,7 +34,7 @@ use crate::ode::predictions::{input_rate_consumes_cmt, OdeReadout, OdeSpec, Prep
 use crate::ode::solver::{solve_ode_g_certified, solve_ode_g_with_auto_state, OdeAutoSwitchState};
 use crate::pk::absorption::{InputRateForcing, PreparedInputRate};
 use crate::sens::num::NonRecRead;
-use crate::types::{CompiledModel, ScalingSpec, Subject, PK_IDX_F, PK_IDX_LAGTIME};
+use crate::types::{CompiledModel, ScalingSpec, Subject, PK_IDX_LAGTIME};
 use std::cell::RefCell;
 
 /// The ODE walks' model-level scope as the adjoint gradient sees it: what the dual
@@ -111,7 +111,7 @@ pub fn ode_walk_model_scope(model: &CompiledModel) -> bool {
     // via the per-dose shift and the event-time saltation, the indexed slot resolved through
     // `DoseAttrMap::lag_slot`; `static_walk_subject_supported` routes any lagtime subject to that walk
     // (#439/#472). Per-compartment bioavailability (`F1`/`F2`, #369/#486) is supported too: both walks
-    // resolve `F` per dose compartment via `f_bio_slot` (indexed `F{cmt}` slot, else bare `PK_IDX_F`),
+    // resolve `F` per dose compartment via `dose_f_bio` (indexed `F{cmt}` slot, else bare `PK_IDX_F` for CMT 1),
     // mirroring `DoseAttrMap::f_bio`, so the gradient carries `∂/∂F{cmt}` exactly; both indexed slots
     // are ordinary individual parameters seeded in `params_dual`, so lagtime and indexed-`F` compose.
     // Lagtime + a built-in absorption **input rate** composes on the event-driven walk (#486): the
@@ -777,15 +777,14 @@ fn resolve_obs_readout<T: crate::sens::num::vm::VmNum>(
     }
 }
 
-/// PK-parameter slot holding bioavailability `F` for a dose into 1-based `cmt`:
-/// the compartment-indexed `F{cmt}` slot when the model declared one (#369), else
-/// the bare `PK_IDX_F` (default 1.0). Mirrors production's
-/// `DoseAttrMap::f_bio` slot resolution so the
-/// dual walk applies the same per-compartment `F` the f64 predictor does —
-/// `params_dual[slot]` then carries `∂/∂F{cmt}`, since an indexed `F{cmt}` is an
-/// ordinary seeded individual parameter (#486).
-fn f_bio_slot(ode: &OdeSpec, cmt: usize) -> usize {
-    ode.dose_attr_map.indexed_slot(crate::types::DoseAttr::F, cmt).unwrap_or(PK_IDX_F)
+/// Bioavailability `F` of a dose into 1-based `cmt`, read off the slot vector `params`:
+/// the compartment-indexed `F{cmt}` slot when the model declared one (#369), else for
+/// compartment 1 the bare `PK_IDX_F`, else a constant 1 with no tangent (#3620). Production's
+/// `DoseAttrMap::f_bio` over the dual type, so the walk applies the same per-compartment `F`
+/// the f64 predictor does — a slot then carries `∂/∂F`, an ordinary seeded individual
+/// parameter (#486).
+fn dose_f_bio<T: crate::sens::num::PkNum>(ode: &OdeSpec, params: &[T], cmt: usize) -> T {
+    ode.dose_attr_map.f_slot(cmt).map_or(T::from_f64(1.0), |s| params[s])
 }
 
 /// The static walk from already-seeded PK-slot duals: dose bioavailability, absorption
@@ -824,10 +823,7 @@ pub fn integrate_seeded_readout<T: crate::sens::num::vm::VmNum>(
     // mid-fit scales the dose by F exactly as the f64 predictor does, rather than
     // substituting 1.0 and dropping ∂/∂F (#451 / #433 review #3).
     let dose_f_bio: Vec<T> =
-        subject.doses.iter().map(|d| params_dual[f_bio_slot(ode, d.cmt_raw())]).collect();
-
-    // Dose-time anchors for TAFD/TAD (constants w.r.t. the parameters).
-    let first_dose_time = subject.doses.iter().map(|d| d.time).fold(f64::INFINITY, f64::min);
+        subject.doses.iter().map(|d| dose_f_bio(ode, params_dual, d.cmt_raw())).collect();
 
     // Built-in absorption input-rate forcings (#430), parallel to `ode.input_rate`,
     // built over the dual type `T` (so they thread through `Dual2` and the recording types
@@ -851,7 +847,6 @@ pub fn integrate_seeded_readout<T: crate::sens::num::vm::VmNum>(
         params_dual,
         &dose_f_bio,
         init_state,
-        first_dose_time,
         &opts,
     )?;
 
@@ -925,9 +920,8 @@ pub fn integrate_tvcov_readout<T: crate::sens::num::vm::VmNum>(
         .doses
         .iter()
         .zip(pk_at_dose.iter())
-        .map(|(d, p)| p[f_bio_slot(ode, d.cmt_raw())])
+        .map(|(d, p)| dose_f_bio(ode, p, d.cmt_raw()))
         .collect();
-    let first_dose_time = subject.doses.iter().map(|d| d.time).fold(f64::INFINITY, f64::min);
     // Initial compartment state from `init(...)`, seeded on the walk's own dual basis at
     // the subject's first-record covariate snapshot (matching production `init_pk`); all
     // zeros when no `init(...)` is declared (#486). An EVID 3/4 reset re-seeds from its
@@ -940,10 +934,10 @@ pub fn integrate_tvcov_readout<T: crate::sens::num::vm::VmNum>(
         None => vec![T::from_f64(0.0); ode.n_states],
     };
 
-    // Per-dose lagtime slot: the bare `PK_IDX_LAGTIME`, or a compartment-indexed
-    // `ALAG{cmt}` slot when declared (#369). Empty when the model has no lagtime (the
+    // Per-dose lagtime slot: a compartment-indexed `ALAG{cmt}` slot when declared (#369),
+    // else the bare `PK_IDX_LAGTIME` for compartment 1, else none (#3620). Empty when the model has no lagtime (the
     // walk then skips the dose-time shift / saltation entirely).
-    let dose_lag_slot: Vec<usize> = if model.has_dose_lag() {
+    let dose_lag_slot: Vec<Option<usize>> = if model.has_dose_lag() {
         let attr_map = model.active_dose_attr_map();
         subject.doses.iter().map(|d| attr_map.lag_slot_for_dose(d)).collect()
     } else {
@@ -977,7 +971,6 @@ pub fn integrate_tvcov_readout<T: crate::sens::num::vm::VmNum>(
         pk_at_reset,
         &f_bio_at_dose,
         &init_state,
-        first_dose_time,
         &dose_lag_slot,
         &dose_modeled_slot,
         &opts,
@@ -1346,12 +1339,14 @@ fn later_arrival<T: crate::sens::num::PkNum>(incumbent: T, candidate: T) -> T {
 /// written once (#449 review #11). `TAFD` is a parameter-independent constant;
 /// `TAD` is **not**, and takes its anchor as a dual (#1070 — see below). The static walk's
 /// infusion rate forcing is applied by its caller after this returns (the TV-cov
-/// subset is bolus-only, so it has none).
+/// subset is bolus-only, so it has none). `time_offset` is the reset period's clock offset
+/// (`Subject::segment_time_offset`, #1978): `TIME`/`T` read `t − time_offset`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn eval_rhs_anchored<T: crate::sens::num::vm::VmNum>(
     program: &crate::parser::model_parser::OdeRhsProgram, us: &[T], ps: &[T], t: T,
-    first_dose_time: f64, last_dose_eff: T, du: &mut [T], vars: &mut Vec<T>, stack: &mut Vec<T>,
+    first_dose_time: f64, time_offset: f64, last_dose_eff: T, du: &mut [T], vars: &mut Vec<T>,
+    stack: &mut Vec<T>,
 ) {
     eval_rhs_at_offset(
         program,
@@ -1360,6 +1355,7 @@ fn eval_rhs_anchored<T: crate::sens::num::vm::VmNum>(
         t,
         T::from_f64(0.0),
         first_dose_time,
+        time_offset,
         last_dose_eff,
         du,
         vars,
@@ -1370,14 +1366,17 @@ fn eval_rhs_anchored<T: crate::sens::num::vm::VmNum>(
 /// `eval_rhs_anchored` at the clock `t + dt`, `dt` a jet-only offset (a moving-boundary
 /// flow's, `cross_moving_boundary`): every clock the RHS reads — `TIME`/`T`, `TAFD`, `TAD` —
 /// moves by `dt`, so the field's explicit time dependence carries the offset's jet exactly.
+/// `TIME`/`T` is the written clock, `t − time_offset` (#1978); the offset is data, so it
+/// carries no jet.
 #[allow(clippy::too_many_arguments)]
 pub fn eval_rhs_at_offset<T: crate::sens::num::vm::VmNum>(
     program: &crate::parser::model_parser::OdeRhsProgram, us: &[T], ps: &[T], t: T, dt: T,
-    first_dose_time: f64, last_dose_eff: T, du: &mut [T], vars: &mut Vec<T>, stack: &mut Vec<T>,
+    first_dose_time: f64, time_offset: f64, last_dose_eff: T, du: &mut [T], vars: &mut Vec<T>,
+    stack: &mut Vec<T>,
 ) {
     // A recording type's clock is an input of the code it records (#2786): the seeds are
-    // formed as offsets from a base of 0 — `0 + (t + dt)`, `−first + (t + dt)`, `(0 − L) +
-    // (t + dt)` — the same values the constant clock gives.
+    // formed as offsets from a base of 0 — `−offset + (t + dt)`, `−first + (t + dt)`, `(0 −
+    // L) + (t + dt)` — the same values the constant clock gives.
     let (t, dt) = if T::RECORDS_BRANCHES { (0.0, t + dt) } else { (t.plain(), dt) };
     let tafd = if first_dose_time.is_finite() { t - first_dose_time } else { f64::NAN };
     // `TAD = t − (lagged arrival)`. The arrival carries the lagtime's jet, so `TAD` is a
@@ -1391,18 +1390,19 @@ pub fn eval_rhs_at_offset<T: crate::sens::num::vm::VmNum>(
     } else {
         T::from_f64(f64::NAN)
     };
-    program.eval_rhs_g::<T>(us, ps, t, tafd, tad, dt, du, vars, stack);
+    program.eval_rhs_g::<T>(us, ps, t - time_offset, tafd, tad, dt, du, vars, stack);
 }
 
 /// The exact `J = ∂f/∂u` (row-major) and `f_t = ∂f/∂t` (zero unless `clock`) of the `[odes]`
-/// program at `(u, p, t)` over the clocks `first_dose_time` (`TAFD`) and `last_dose_eff`
-/// (`TAD`), one forward `DualT<1, T>` pass of the program per state and one along the clock:
+/// program at `(u, p, t)` over the clocks `first_dose_time` (`TAFD`), `time_offset` (`TIME`,
+/// #1978) and `last_dose_eff` (`TAD`), one forward `DualT<1, T>` pass of the program per state and one along the clock:
 /// `J` and `f_t` carry `T`'s own derivatives (the parameters', the lagtime's through `TAD`). The
 /// program alone: a caller adds whatever forcing its right-hand side carries.
 #[allow(clippy::too_many_arguments)]
 pub fn anchored_jacobian<T: crate::sens::num::vm::VmNum>(
     prog: &crate::parser::model_parser::OdeRhsProgram, u: &[T], p: &[T], t: T,
-    first_dose_time: f64, last_dose_eff: T, clock: bool, jac: &mut [T], ft: &mut [T],
+    first_dose_time: f64, time_offset: f64, last_dose_eff: T, clock: bool, jac: &mut [T],
+    ft: &mut [T],
 ) {
     use crate::sens::jet::DualT;
     type D<T> = DualT<1, T>;
@@ -1420,6 +1420,7 @@ pub fn anchored_jacobian<T: crate::sens::num::vm::VmNum>(
             lift(t),
             D::<T> { v: zero, g: [dt] },
             first_dose_time,
+            time_offset,
             lift(last_dose_eff),
             du,
             &mut vars,
@@ -1452,6 +1453,8 @@ pub fn anchored_jacobian<T: crate::sens::num::vm::VmNum>(
 pub struct ProgJac<'a, T: crate::sens::num::vm::VmNum> {
     program: &'a crate::parser::model_parser::OdeRhsProgram,
     first_dose_time: f64,
+    /// The reset period's clock offset (`with_time_offset`, #1978); `0.0` reads the engine clock.
+    time_offset: f64,
     last_dose_eff: T,
     zero_rows: Vec<usize>,
     forcing_ft: Option<Box<dyn Fn(T, &mut [T]) + 'a>>,
@@ -1468,6 +1471,7 @@ impl<'a, T: crate::sens::num::vm::VmNum> ProgJac<'a, T> {
         Self {
             program,
             first_dose_time,
+            time_offset: 0.0,
             last_dose_eff,
             zero_rows: zero_rows.to_vec(),
             forcing_ft: None,
@@ -1478,6 +1482,12 @@ impl<'a, T: crate::sens::num::vm::VmNum> ProgJac<'a, T> {
     /// This Jacobian declining (`eval` writes nothing and returns `false`) when `declined`.
     pub fn declining(mut self, declined: bool) -> Self {
         self.declined = declined;
+        self
+    }
+
+    /// This Jacobian read at the written clock `t − time_offset` (#1978).
+    pub fn with_time_offset(mut self, time_offset: f64) -> Self {
+        self.time_offset = time_offset;
         self
     }
 
@@ -1497,6 +1507,7 @@ impl<'a, T: crate::sens::num::vm::VmNum> ProgJac<'a, T> {
             p,
             t,
             self.first_dose_time,
+            self.time_offset,
             self.last_dose_eff,
             self.program.reads_model_time(),
             jac,
@@ -1807,6 +1818,7 @@ fn equilibrate_ss_state_g<T: crate::sens::num::vm::VmNum>(
             t,
             dt,
             f64::NAN,
+            0.0,
             pulse,
             du,
             &mut vars_cell.borrow_mut(),
@@ -2152,6 +2164,7 @@ fn equilibrate_ss_input_rate_state_g<T: crate::sens::num::vm::VmNum>(
             ps,
             t,
             f64::NAN,
+            0.0,
             T::from_f64(0.0),
             du,
             &mut vars_cell.borrow_mut(),
@@ -2438,6 +2451,7 @@ fn ss_state_at_phase_g<T: crate::sens::num::vm::VmNum>(
             t,
             dt,
             f64::NAN,
+            0.0,
             pulse,
             du,
             &mut vars_cell.borrow_mut(),
@@ -2602,8 +2616,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
     pk_at_reset: &[Vec<T>],
     f_bio_at_dose: &[T],
     init_state: &[T],
-    first_dose_time: f64,
-    dose_lag_slot: &[usize],
+    dose_lag_slot: &[Option<usize>],
     dose_modeled_slot: &[Option<(crate::types::RateMode, usize)>],
     opts: &crate::ode::solver::OdeSolverOptions,
     disposition: Option<&[T]>,
@@ -2624,9 +2637,9 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
     let subject: &Subject = &with_cutoffs;
 
     // Per-dose lagtime: dose `k` arrives at `d.time + lag_val(k)`, with its lag read from
-    // `pk_at_dose[k][dose_lag_slot[k]]` — the bare `PK_IDX_LAGTIME` slot or, for a
-    // compartment-indexed `ALAG{cmt}`, that compartment's slot (so per-dose differing lags
-    // are exact). `dose_lag_slot` is empty when the model has no lagtime (byte-identical to
+    // `pk_at_dose[k][dose_lag_slot[k]]` — `ALAG{cmt}`, else for compartment 1 the bare
+    // `PK_IDX_LAGTIME` slot, else no lag (`None`, #3620), so per-dose differing lags
+    // are exact. `dose_lag_slot` is empty when the model has no lagtime (byte-identical to
     // the pre-lag walk).
     let has_lagtime = !dose_lag_slot.is_empty();
     // #859: does any built-in forcing carry a per-route lag (`fn(..., lag=L)`)? Route-lagged
@@ -2644,10 +2657,9 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
     // constant (`T::from_f64(0.0)`) when there is no lagtime, so `tad` reduces to the
     // pre-#486 fixed-boundary computation.
     let lag_dual = |k: usize| -> T {
-        if has_lagtime {
-            pk_at_dose[k][dose_lag_slot[k]]
-        } else {
-            T::from_f64(0.0)
+        match dose_lag_slot.get(k).copied().flatten() {
+            Some(slot) => pk_at_dose[k][slot],
+            None => T::from_f64(0.0),
         }
     };
     // Value-only counterpart of `lag_dual`: a time, not a jet. A `T` (#2786), so a lag that
@@ -3246,7 +3258,8 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             side_params,
             t_ev,
             s,
-            first_dose_time,
+            subject.segment_tafd_anchor(t_ev),
+            subject.segment_time_offset(t_ev),
             last_dose,
             &mut v,
             &mut vars_cell.borrow_mut(),
@@ -3462,23 +3475,31 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
     // 66 % on the `η_LAG` axis, 68 % on `TVLAG`). The seed is the *first* arrival, so it
     // carries the jet of whichever dose arrives first — `d.time` is a data constant and
     // the whole jet comes from `lag_dual(k)`.
-    let mut last_dose_eff = T::from_f64(f64::NAN);
+    //
     // Whether `last_dose_eff` is still that seed: no dose has a `TAD` referent yet
     // (`dosing::tad_referent`), so the first one to acquire it replaces the seed outright rather
     // than competing with it for the latest (the seed is the earliest *arrival*, which a lagged
     // `SS=1` dose's pre-arrival referent -- the previous cycle's pulse -- precedes).
     let mut anchor_is_seed = true;
     let ss_tad_doses = program.pk_reads_tad() && subject.doses.iter().any(|d| d.ss && d.ii > 0.0);
-    {
+    // The TAD seed of a restart period (#3611): its earliest arrival, the value path's
+    // fallback in `tad_anchor_for`. Re-seeded at each restart below.
+    let period_seed = |b: (f64, f64)| -> T {
         let mut earliest = tf(f64::INFINITY);
+        let mut seed = T::from_f64(f64::NAN);
         for (k, d) in subject.doses.iter().enumerate() {
+            if !Subject::in_period(b, d) {
+                continue;
+            }
             let arrival = tf(d.time) + lag_val(k);
             if arrival.br_cmp(Lt, earliest) {
                 earliest = arrival;
-                last_dose_eff = T::from_f64(d.time) + lag_dual(k);
+                seed = T::from_f64(d.time) + lag_dual(k);
             }
         }
-    }
+        seed
+    };
+    let mut last_dose_eff = period_seed(subject.period_bounds(f64::NEG_INFINITY));
 
     // Most-recent EVID 3/4 reset time (`NEG_INFINITY` until the first reset). Infusions
     // whose window started before it are turned off — the reset zeroed the compartments,
@@ -3546,8 +3567,11 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             // an RHS reading `TAD` consumes the anchor; other doses keep their arrival, taken at
             // the dose events.
             if ss_tad_doses {
+                // Only the restart period's doses, as `period_doses` gives the value walks:
+                // an earlier period's pulse train does not run on past a restart (#3612).
+                let period = subject.period_bounds(cur_t);
                 for (k, d) in subject.doses.iter().enumerate() {
-                    if !(d.ss && d.ii > 0.0) {
+                    if !(d.ss && d.ii > 0.0 && Subject::in_period(period, d)) {
                         continue;
                     }
                     if let Some(r) = crate::dosing::tad_referent_g(d, lag_dual(k), cur_t) {
@@ -3643,6 +3667,9 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             // the state flows back by `−δ` at the end (below), where the field is smooth.
             let sj = onset_shift.take();
             let seg_since = sj.map_or(cur_t, |j| cur_t + j);
+            // The reset period's clock offset (#1978; a segment never spans a reset row) and the subject's `TAFD` anchor.
+            let time_offset = subject.segment_time_offset(cur_t);
+            let first_dose_time = subject.segment_tafd_anchor(cur_t);
             let cum = crate::ode::predictions::CumulativeInputs::for_segment(
                 ode,
                 &dose_forcings,
@@ -3669,6 +3696,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                     ps,
                     t,
                     first_dose_time,
+                    time_offset,
                     last_dose_eff,
                     du,
                     &mut vars_cell.borrow_mut(),
@@ -3830,6 +3858,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                 // forcing's `f_t`, a zero row for each state held off.
                 let pj =
                     ProgJac::new(program, first_dose_time, last_dose_eff, &off_states.borrow())
+                        .with_time_offset(time_offset)
                         .declining(!cum.is_empty() || sj.is_some())
                         .with_forcing_ft(input_rate_ft(
                             ode,
@@ -4059,7 +4088,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                         // no crossing is needed — the continuous forcing above already
                         // carries every other parameter's exact sensitivity.
                         if has_lagtime && arrival_live {
-                            let lag = pk_at_dose[idx][dose_lag_slot[idx]];
+                            let lag = lag_dual(idx);
                             let dlag = jet_only(lag);
                             let dose_mass = f_bio_at_dose[idx] * T::from_f64(d.amt);
                             // The onset jump is THIS dose's `frac·R_in(0⁺)`: its kernel
@@ -4217,7 +4246,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                         // segment forcing skips it on the same gate, so there is no rate
                         // boundary here to differentiate.
                         if has_lagtime && arrival_live {
-                            let lag = pk_at_dose[idx][dose_lag_slot[idx]];
+                            let lag = lag_dual(idx);
                             let dlag = jet_only(lag);
                             if crate::dosing::ss_equilibrates_at_arrival_g(d, lag_val(idx)) {
                                 // The field at the clock `t_event + s` (the flow-back's step
@@ -4231,7 +4260,8 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                                         ps,
                                         t,
                                         s,
-                                        first_dose_time,
+                                        subject.segment_tafd_anchor(t_event),
+                                        subject.segment_time_offset(t_event),
                                         t_event,
                                         du,
                                         &mut vars_cell.borrow_mut(),
@@ -4415,8 +4445,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                         // distinction was invisible, but the pre-arrival segment now runs
                         // on the enclosing record's snapshot (the outer `params`). Mixing
                         // the two here evaluates `g(x⁻)` under the wrong record.
-                        let dose_params = &pk_at_dose[idx];
-                        let lag = dose_params[dose_lag_slot[idx]];
+                        let lag = lag_dual(idx);
                         let dlag = jet_only(lag);
                         // TAD anchor for the *pre*-dose velocity `g(x⁻)`: the most recent
                         // earlier dose. Since #1073 `last_dose_eff` is SEEDED to the
@@ -4594,11 +4623,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                 // It is the second site #1069 named, and it resolves its own snapshot rather
                 // than sharing the `K_DOSE` arm's, so fixing the shared arms did not reach it.
                 let dr = dose_forcings.get(fi, dose_idx);
-                let lag_cmt = if has_lagtime {
-                    pk_at_dose[dose_idx][dose_lag_slot[dose_idx]]
-                } else {
-                    T::from_f64(0.0)
-                };
+                let lag_cmt = if has_lagtime { lag_dual(dose_idx) } else { T::from_f64(0.0) };
                 let dlag = jet_only(lag_cmt + dr.route_lag);
                 let dose_mass = f_bio_at_dose[dose_idx] * T::from_f64(d.amt);
                 // This forcing's onset (its kernel continued through `τ = 0`), plus — for a
@@ -4699,7 +4724,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             // segment from here to the lagged arrival then flows this seed forward
             // through the walk's ordinary integration.
             let d = &subject.doses[idx];
-            let lag = pk_at_dose[idx][dose_lag_slot[idx]];
+            let lag = lag_dual(idx);
             // `crate::dosing::ss_seed_phase` in dual form. The clamp is on the VALUE, and
             // it kills the jet with it: past `lag = II` the phase is pinned at 0 for every
             // nearby lag, so `∂phase/∂lag = 0` there. Taking `T::from_f64(d.ii) - lag`
@@ -4805,11 +4830,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                 && d.cmt_idx() < n_states
             {
                 let cmt = d.cmt_idx();
-                let dlag = if has_lagtime {
-                    jet_only(pk_at_dose[idx][dose_lag_slot[idx]])
-                } else {
-                    T::from_f64(0.0)
-                };
+                let dlag = if has_lagtime { jet_only(lag_dual(idx)) } else { T::from_f64(0.0) };
                 let dtinf = jet_only(inf_eff[idx].1);
                 // A residual end `d.time + T_inf − ψ − j·II` moves as its phase `ψ` does: with
                 // the lag when seeded inside the interval, not at all at the clamp or unseeded.
@@ -4855,11 +4876,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             {
                 // The end of an infusion into the compartment's absorption kernels: the kink of
                 // the convolved `R_in_inf`, at the window end `t + lag + T_inf`.
-                let dlag = if has_lagtime {
-                    jet_only(pk_at_dose[idx][dose_lag_slot[idx]])
-                } else {
-                    T::from_f64(0.0)
-                };
+                let dlag = if has_lagtime { jet_only(lag_dual(idx)) } else { T::from_f64(0.0) };
                 let delta = dlag + jet_only(inf_eff[idx].1);
                 if ode.input_rate.iter().any(|f| {
                     f.cmt == d.cmt_idx()
@@ -4892,11 +4909,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                 && crate::dosing::infusion_has_rate_channel(d)
                 && event_gate().live(&subject.doses, dose_idx)
             {
-                let lag_cmt = if has_lagtime {
-                    pk_at_dose[dose_idx][dose_lag_slot[dose_idx]]
-                } else {
-                    T::from_f64(0.0)
-                };
+                let lag_cmt = if has_lagtime { lag_dual(dose_idx) } else { T::from_f64(0.0) };
                 let delta = jet_only(lag_cmt + dose_forcings.get(fi, dose_idx).route_lag)
                     + jet_only(inf_eff[dose_idx].1);
                 if crate::ode::predictions::anchorable_dose(ode.input_rate[fi].kind, d)
@@ -4964,11 +4977,8 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                     let mut off: Vec<(usize, T)> = Vec::new();
                     for &j in &cohort {
                         let (cmt, rate, _, _, dur_j, k_j) = zero_windows[j];
-                        let dlag_j = if has_lagtime {
-                            jet_only(pk_at_dose[k_j][dose_lag_slot[k_j]])
-                        } else {
-                            T::from_f64(0.0)
-                        };
+                        let dlag_j =
+                            if has_lagtime { jet_only(lag_dual(k_j)) } else { T::from_f64(0.0) };
                         let route_lag_j = zero_order_route_lag(ode, cmt, &pk_at_dose[k_j])
                             .map_or_else(|| T::from_f64(0.0), jet_only);
                         let d_off_j = dlag_j + jet_only(dur_j) + route_lag_j;
@@ -5021,6 +5031,12 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             // consult it (#472 review #1/#2).
             reset_floor = t_event;
             off_states.borrow_mut().clear();
+            // A restart starts a new dose history for TAD (#3611): re-seed at its first arrival.
+            let rt = subject.reset_times[idx];
+            if subject.restart_times.contains(&rt) {
+                last_dose_eff = period_seed(subject.period_bounds(rt));
+                anchor_is_seed = true;
+            }
         }
     }
     states
@@ -5078,7 +5094,6 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
     params_dual: &[T],
     dose_f_bio: &[T],
     init_state: &[T],
-    first_dose_time: f64,
     opts: &crate::ode::solver::OdeSolverOptions,
 ) -> Option<Vec<Vec<T>>> {
     let n_obs = obs_times.len();
@@ -5248,7 +5263,12 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
     // the "NaN-safe" spelling was neither safe nor reliably loud (#1189). The guard
     // below is what makes the outcome deterministic.
     sort_times(&mut break_times);
-    break_times.dedup_by(|a, b| a.br_absdiff_lt(*b, 1e-15));
+    // An observation keeps a break of its own beside a sub-1e-15 event (#3595), as on the
+    // dense walk (`build_segment_break_times`).
+    crate::ode::predictions::dedup_breaks_keeping_record_neighbours(&mut break_times, |t: T| {
+        let i = sorted_obs.partition_point(|&(o, _)| tf(o).br_cmp(Lt, t));
+        sorted_obs.get(i).is_some_and(|&(o, _)| tf(o).br_cmp(Le, t))
+    });
     // A non-finite break time makes the subject non-finite (#1189) — see
     // `ode::predictions::times_have_non_finite`. Without this the NaN-lagged dose is simply
     // never applied and the gradient comes back finite and wrong.
@@ -5361,6 +5381,13 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
     let mut auto_state = OdeAutoSwitchState::default();
     for w in 0..break_times.len() {
         let t_start = break_times[w];
+        // `event_on_break` on `T` (#3595): within the band, and no later break at or before
+        // the event, which then fires there. The last break has no successor.
+        let t_next = break_times.get(w + 1).copied();
+        let on_this_break = |t_event: f64| {
+            (tf(t_event) - t_start).br_abs_lt(crate::ode::predictions::EVENT_MATCH_TOL)
+                && t_next.is_none_or(|n| tf(t_event).br_cmp(Lt, n))
+        };
 
         // #2124: the state before this break's events, kept only when an observation is
         // close enough to be read here — the f64 walk's `u_before`. `first_event` is the
@@ -5377,12 +5404,14 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
         // EVID 3/4 reset: re-seed the state to the initial conditions at this time, *before*
         // the same-time dose (EVID=4 = reset + dose), and record the reset time so an
         // infusion whose window straddles it is turned off below.
-        // `event_on_break` with no successor: within `EVENT_MATCH_TOL` of the break.
+        // `reset_on_break`: on this break, and not before the reset — a reset has no
+        // apply-once mask, so matched by the band alone it re-fired at a later dose's break
+        // and wiped that dose (#3595).
         let reset_here = subject
             .reset_times
             .iter()
             .copied()
-            .filter(|&rt| (tf(rt) - t_start).br_abs_lt(crate::ode::predictions::EVENT_MATCH_TOL))
+            .filter(|&rt| on_this_break(rt) && tf(rt).br_cmp(Ge, t_start))
             .fold(f64::INFINITY, f64::min);
         if reset_here.is_finite() {
             u.copy_from_slice(init_state);
@@ -5408,11 +5437,12 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
             if dose_applied[k] {
                 continue;
             }
-            if !(tf(dose.time) - t_start).br_abs_lt(crate::ode::predictions::EVENT_MATCH_TOL) {
+            if !on_this_break(dose.time) {
                 continue;
             }
             // Marked for every dose matched at this break, infusion included — the
-            // arrival is one event and fires at the first break inside the match (#1186).
+            // arrival is one event and fires at one break inside the match (#1186): the last
+            // at or before it (#3595).
             dose_applied[k] = true;
             first_event = first_event.min(dose.time);
             if !dose.is_infusion() && !input_rate_consumes_cmt(ode, dose.cmt_raw()) {
@@ -5439,9 +5469,11 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
         // zero-order saltation below and the RHS forcing — one fold over `subject.doses` per
         // segment, so the two consumers can never drift on a different filter epsilon (#530
         // review finding 4).
+        let period = subject.period_bounds(t_start);
         let last_dose_eff = subject
             .doses
             .iter()
+            .filter(|d| Subject::in_period(period, d))
             .map(|d| d.time)
             .filter(|&dt| tf(dt).br_cmp(Le, t_start + tf(1e-12)))
             .fold(f64::NEG_INFINITY, f64::max);
@@ -5451,12 +5483,7 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
         let last_dose_eff = if last_dose_eff.is_finite() {
             last_dose_eff
         } else {
-            let first = subject.doses.iter().map(|d| d.time).fold(f64::INFINITY, f64::min);
-            if first.is_finite() {
-                first
-            } else {
-                f64::NAN
-            }
+            subject.segment_tafd_anchor(t_start)
         };
 
         // #530: zero-order rate-off saltation. At a window end `w_end = dose.time + dur`, the
@@ -5466,13 +5493,19 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
         // *after* recording an obs at `w_end` (so an obs at the boundary reads the rate still
         // on, matching the closed `(0, dur]` window) and only for a window not turned off by an
         // intervening reset (`gate`). The state value is continuous — only its `∂/∂dur` jet
-        // changes.
+        // changes. One-sided and bounded by the next break, as `reset_on_break` (#3602): a
+        // crossing has no apply-once mask, so matched by its 1e-9 window alone it fired again
+        // at a second break inside that window (an event within 1e-9 of `w_end`, on either
+        // side), and doubled the `∂/∂dur` jump.
         if has_zero_order {
             let ending: Vec<(usize, T, T)> = zero_windows
                 .iter()
                 .filter(|&&(_, _, w_start, dur, k)| {
+                    let w_end = (tf(w_start) + dur).value_only();
                     gate.live(&subject.doses, k)
-                        && ((tf(w_start) + dur).value_only() - t_start).br_abs_lt(1e-9)
+                        && (w_end - t_start).br_abs_lt(1e-9)
+                        && t_next.is_none_or(|n| w_end.br_cmp(Lt, n))
+                        && w_end.br_cmp(Ge, t_start)
                 })
                 .map(|&(cmt, rate, _, dur, _)| (cmt, rate, dur - dur.value_only()))
                 .collect();
@@ -5490,7 +5523,8 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
                         params_dual,
                         t_start,
                         s,
-                        first_dose_time,
+                        subject.segment_tafd_anchor(t_start),
+                        subject.segment_time_offset(t_start),
                         T::from_f64(last_dose_eff),
                         out,
                         &mut vars_cell.borrow_mut(),
@@ -5654,6 +5688,9 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
             gate,
             t_start,
         );
+        // The reset period's clock offset (#1978; a segment never spans a reset row) and the subject's `TAFD` anchor.
+        let time_offset = subject.segment_time_offset(t_start);
+        let first_dose_time = subject.segment_tafd_anchor(t_start);
         let rhs = |us: &[T], ps: &[T], t: T, du: &mut [T]| {
             let shifted: Vec<T>;
             let us: &[T] = if cum.is_empty() {
@@ -5670,6 +5707,7 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
                 ps,
                 t,
                 first_dose_time,
+                time_offset,
                 // Zero jet by construction: this walk folds the *unlagged* dose times and
                 // `static_walk_subject_supported` declines an estimated lagtime outright, so
                 // #1070's `∂TAD/∂lag` term is absent here rather than dropped.
@@ -5726,6 +5764,7 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
         // The exact `J` at `T = f64`: the program over this segment's clocks and the input-rate
         // forcing's `f_t` (the infusion and zero-order rates are constants).
         let pj = ProgJac::new(program, first_dose_time, T::from_f64(last_dose_eff), &[])
+            .with_time_offset(time_offset)
             .declining(!cum.is_empty())
             .with_forcing_ft(input_rate_ft(
                 ode,

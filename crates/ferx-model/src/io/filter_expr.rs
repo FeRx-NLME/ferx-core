@@ -92,33 +92,25 @@ impl FilterExpr {
                         s.trim()
                     ));
                 }
-                // ID is a string label; ordered comparisons on it are not
-                // meaningful and would otherwise silently evaluate to false.
-                // Reject them up front with a clear message.
-                if role == Some(Role::Id) && !matches!(op, CmpOp::Eq | CmpOp::Ne) {
-                    return Err(format!(
-                        "filter expression '{}': ordered comparisons (<, <=, >, >=) are not \
-                         supported on ID (a string label); use == / != or ignore_subjects.",
-                        s.trim()
-                    ));
-                }
                 // String RHS: `"A"` or `'A'`. Require length >= 2 so a lone quote
                 // (`\"` / `'`) does not underflow the `[1..len-1]` slice below.
+                let is_equality = matches!(op, CmpOp::Eq | CmpOp::Ne);
                 let is_quoted = rhs_raw.len() >= 2
                     && ((rhs_raw.starts_with('"') && rhs_raw.ends_with('"'))
                         || (rhs_raw.starts_with('\'') && rhs_raw.ends_with('\'')));
                 let rhs = if is_quoted {
                     FilterValue::Str(rhs_raw[1..rhs_raw.len() - 1].to_string())
-                } else if role == Some(Role::Id) {
-                    // ID is a string label, so it is always compared as a string —
-                    // even when written bare (`ID == 3`). Without this, a bare
-                    // numeric would be parsed as `Num`, and `eval` short-circuits
-                    // every numeric comparison against `id` to `false`, so
-                    // `ID == 3` would silently never match.
+                } else if role == Some(Role::Id) && is_equality {
+                    // ID is a string label, so equality compares it as a string —
+                    // even when written bare (`ID == 3`), so `ID == 003` matches
+                    // only the cell `003`. An ordered comparison (`ID > 1200`,
+                    // NONMEM's `IGNORE=(ID.GT.1200)`, #3641) falls through to the
+                    // numeric branch below and compares the ID as a number; the
+                    // reader refuses it when some ID in the data is not a number.
                     FilterValue::Str(rhs_raw.to_string())
                 } else if let Some(n) = rhs_raw.parse::<f64>().ok().filter(|n| n.is_finite()) {
                     FilterValue::Num(n)
-                } else if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                } else if is_equality {
                     // Bare (unquoted) string label compared for equality, e.g.
                     // NONMEM's `IGNORE(C.EQ.C)` (drop rows whose `C` column holds
                     // the literal label `C`). Case is preserved so it matches the
@@ -145,6 +137,15 @@ impl FilterExpr {
                 // typo than intent — reject at parse time so the user gets a clear
                 // error instead of a no-op fit on unfiltered data. ID is exempt: it
                 // is itself a string label and is compared as one.
+                if role == Some(Role::Id) && matches!(rhs, FilterValue::Str(_)) && !is_equality {
+                    return Err(format!(
+                        "filter expression '{}': an ordered comparison (<, <=, >, >=) on ID \
+                         compares it as a number, so its value must be an unquoted number \
+                         (got '{}'); use == / != or ignore_subjects to match an ID label.",
+                        s.trim(),
+                        rhs_raw
+                    ));
+                }
                 if matches!(rhs, FilterValue::Str(_)) && role.is_some_and(|r| r != Role::Id) {
                     return Err(format!(
                         "filter expression '{}': '{}' is a numeric column, so its value must be \
@@ -184,8 +185,11 @@ impl FilterExpr {
         match &self.rhs {
             FilterValue::Num(rhs) => {
                 let lhs = match self.role {
-                    // A numeric comparison against the ID string never matches.
-                    Some(Role::Id) => return false,
+                    // An ordered comparison on ID (#3641). The reader refuses the
+                    // filter when an ID in the data is not a number
+                    // (`SelectionFilter::check_numeric_ids`), so the `NaN` here
+                    // (which never matches) is reached only by a direct caller.
+                    Some(Role::Id) => ctx.id.parse::<f64>().unwrap_or(f64::NAN),
                     Some(Role::Time) => ctx.time,
                     Some(Role::Dv) => ctx.dv,
                     Some(Role::Evid) => ctx.evid as f64,
@@ -369,6 +373,12 @@ impl FilterClause {
     /// map holds as `NaN` is not a missing value to it (#2599).
     pub(crate) fn numeric_columns(&self) -> impl Iterator<Item = &str> {
         self.exprs.iter().filter(|e| matches!(e.rhs, FilterValue::Num(_))).map(|e| e.col.as_str())
+    }
+
+    /// True when a sub-expression compares `ID` as a number: an ordered comparison
+    /// (`ID > 1200`, #3641), which needs every ID in the data to be a number.
+    pub(crate) fn compares_id_numerically(&self) -> bool {
+        self.exprs.iter().any(|e| e.role == Some(Role::Id) && matches!(e.rhs, FilterValue::Num(_)))
     }
 
     /// True when any sub-expression compares a covariate column as a raw string
@@ -556,7 +566,10 @@ pub mod tests {
             assert!(!c.eval(&row("4", 0.0, 0, &cov, &s)), "{id}");
             assert_eq!(c.covariate_columns().count(), 0, "{id}");
         }
-        assert!(FilterClause::parse("Id >= 3").is_err(), "ordered ID comparison");
+        // `Id >= 3` reads the subject label too, as a number (#3641).
+        let ge = FilterClause::parse("Id >= 3").expect("parses");
+        assert!(ge.eval(&row("3", 0.0, 0, &cov, &s)) && !ge.eval(&row("2", 0.0, 0, &cov, &s)));
+        assert_eq!(ge.covariate_columns().count(), 0);
         // `Time` still reads the record time, not a covariate.
         let time = FilterClause::parse("Time > 1").expect("parses");
         let mut r = row("1", 0.0, 0, &cov, &s);
@@ -700,15 +713,43 @@ pub mod tests {
     }
 
     #[test]
-    fn test_id_ordered_comparison_rejected() {
-        // Ordered comparisons on ID are a parse error (not a silent no-op).
-        assert!(FilterClause::parse("ID >= 3").is_err());
-        assert!(FilterClause::parse("ID < 10").is_err());
-        assert!(FilterClause::parse("ID > 0").is_err());
-        assert!(FilterClause::parse("ID <= 5").is_err());
-        // == / != still allowed.
+    fn test_id_ordered_comparison_is_numeric() {
+        // NONMEM's `IGNORE=(ID.GT.1200)` (#3641): an ordered comparison on ID
+        // compares it as a number, so `ID > 9` keeps `10` (a string compare would
+        // drop it, "10" < "9") and `ID >= 0100` matches `100`.
+        assert!(eval("ID > 1200", "1201", 1.0, 0, 70.0));
+        assert!(!eval("ID > 1200", "1200", 1.0, 0, 70.0));
+        assert!(eval("ID >= 1200", "1200", 1.0, 0, 70.0));
+        assert!(eval("ID > 9", "10", 1.0, 0, 70.0));
+        assert!(eval("ID < 10", "9", 1.0, 0, 70.0));
+        assert!(!eval("ID < 10", "10", 1.0, 0, 70.0));
+        assert!(eval("ID <= 5", "5.0", 1.0, 0, 70.0));
+        assert!(eval("ID >= 0100", "100", 1.0, 0, 70.0));
+        // A non-numeric ID never matches here; the reader refuses the data first.
+        assert!(!eval("ID > 0", "A1", 1.0, 0, 70.0));
+        assert!(!eval("ID < 1e9", "A1", 1.0, 0, 70.0));
+        // Equality still compares the label as a string: `ID == 100` misses `0100`.
+        assert!(!eval("ID == 100", "0100", 1.0, 0, 70.0));
+        assert!(eval("ID == 0100", "0100", 1.0, 0, 70.0));
+    }
+
+    #[test]
+    fn test_id_ordered_comparison_needs_a_bare_number() {
+        // A quoted or non-numeric value cannot be compared as a number; each is a
+        // parse error naming the value, not a silent no-op.
+        for clause in ["ID > \"3\"", "ID < 'A'"] {
+            let err = FilterClause::parse(clause).unwrap_err();
+            assert!(err.contains("ordered comparison (<, <=, >, >=) on ID"), "{clause}: {err}");
+            assert!(err.contains("unquoted number"), "{clause}: {err}");
+        }
+        let err = FilterClause::parse("ID >= abc").unwrap_err();
+        assert!(err.contains("right-hand side 'abc' is not a number"), "{err}");
         assert!(FilterClause::parse("ID == 3").is_ok());
-        assert!(FilterClause::parse("ID != 3").is_ok());
+        assert!(FilterClause::parse("ID != \"3\"").is_ok());
+        // Only an ordered ID comparison needs numeric IDs.
+        assert!(FilterClause::parse("ID > 3").unwrap().compares_id_numerically());
+        assert!(!FilterClause::parse("ID == 3").unwrap().compares_id_numerically());
+        assert!(!FilterClause::parse("DV > 3").unwrap().compares_id_numerically());
     }
 
     // ── NONMEM IGNORE(C.EQ.C): string label column ───────────────────────────

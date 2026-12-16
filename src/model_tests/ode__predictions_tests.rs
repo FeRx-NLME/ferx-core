@@ -218,6 +218,57 @@ fn until_chz_threshold_parity_with_dense_solve() {
     assert_relative_eq!(states[0][1], threshold, epsilon = 1e-4);
 }
 
+/// #3224: the walk carried past each crossing finds every level `20, 40, …` the accumulator
+/// reaches, on one solve across three doses, each where a fresh search from `t = 0` for that
+/// level finds it. The levels fall inside dose segments and on both sides of the later doses, so
+/// a walk that lost the state at a crossing, or the segment it was in, would land elsewhere.
+#[cfg(feature = "survival")]
+#[test]
+fn walk_chz_thresholds_finds_every_level_across_doses() {
+    let ode = one_cpt_chz_ode_spec();
+    let doses = [0.0, 12.0, 24.0].map(|t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0)).to_vec();
+    let subject = make_subject(doses, vec![]);
+    let pk = pk_one(10.0, 100.0);
+    let reads = || {
+        (
+            DispositionReads::Shared(&pk.values),
+            InitReads::Disposition,
+            DoseReads::Shared(&pk.values),
+        )
+    };
+    let (horizon, step) = (36.0, 20.0);
+    let mut crossings = Vec::new();
+    let (d, i, r) = reads();
+    ode_walk_chz_thresholds(&ode, d, i, r, &subject, 1, step, horizon, &mut |t| {
+        crossings.push(t);
+        Some(step * (crossings.len() + 1) as f64)
+    })
+    .expect("the walk reaches the horizon");
+    let segments = [12.0, 24.0, horizon].map(|end| crossings.iter().filter(|&&t| t < end).count());
+    assert!(
+        segments[0] > 0 && segments[1] > segments[0] && segments[2] > segments[1],
+        "{crossings:?}"
+    );
+    let h_end = ode_dense_solve_states(&ode, &pk.values, &[], &[], &subject, &[horizon])[0][1];
+    assert_eq!(crossings.len(), (h_end / step).floor() as usize, "H({horizon}) = {h_end}");
+    let mut worst = 0.0_f64;
+    for (k, &t) in crossings.iter().enumerate() {
+        let (d, i, r) = reads();
+        let level = step * (k + 1) as f64;
+        let fresh = match ode_solve_until_chz_threshold(&ode, d, i, r, &subject, 1, level, horizon)
+        {
+            ThresholdOutcome::Crossed(t) => t,
+            other => panic!("level {level}: {other:?}"),
+        };
+        assert!(t.is_finite() && fresh.is_finite(), "{t} vs {fresh}");
+        worst = worst.max((t - fresh).abs());
+    }
+    eprintln!("{} crossings {crossings:?}, worst |Δt| {worst:.2e}", crossings.len());
+    // Measured (macOS arm64; no fit, so no libm-sensitive optimum): 3.66e-7, the two searches'
+    // bisection tolerance. About 5×.
+    assert!(worst < 2e-6, "worst |Δt| {worst:.2e}");
+}
+
 /// #570 driver-level share: `ode_predictions_and_chz` returns the Gaussian
 /// predictions **bit-identical** to `ode_predictions` (the obs `saveat` / step
 /// sequence is untouched) and the **full** ODE state at every event time equal to
@@ -1089,7 +1140,7 @@ fn integrate_segment_zero_length_is_a_noop() {
     let ode = one_cpt_ode_spec();
     let subject = make_subject(vec![], vec![5.0]);
     let pk = pk_one(1.0, 10.0);
-    let mut ext_params = [0.0f64; crate::types::MAX_PK_PARAMS + 2];
+    let mut ext_params = [0.0f64; ferx_model::types::EXT_PARAMS_LEN];
     let mut u = vec![10.0];
     let mut predictions = vec![f64::NAN; subject.obs_times.len()];
     let obs_map = obs_index_map(&subject.obs_times);
@@ -1127,7 +1178,7 @@ fn integrate_segment_advances_state_and_records_obs() {
     let ode = one_cpt_ode_spec();
     let subject = make_subject(vec![], vec![10.0]);
     let pk = pk_one(1.0, 10.0);
-    let mut ext_params = [0.0f64; crate::types::MAX_PK_PARAMS + 2];
+    let mut ext_params = [0.0f64; ferx_model::types::EXT_PARAMS_LEN];
     ext_params[crate::types::PK_IDX_CL] = 1.0;
     ext_params[crate::types::PK_IDX_V] = 10.0;
     let mut u = vec![10.0];
@@ -3554,6 +3605,110 @@ fn adaptive_base_regimen_with_reset_matches_static_ode_driver() {
     }
 }
 
+/// #3595 C on the time-varying driver and its frozen replay (`adaptive_frozen_replay_tv`): an
+/// EVID=3 reset at 12, with controller boluses (a base regimen with resets is refused on this
+/// path): 500 decided at 0, so the reset has drug to wipe, and 100 each decided 1e-13 and 5e-13
+/// after it, each decision a break of its own inside the reset's `EVENT_MATCH_TOL` band. A reset
+/// matched by the band alone re-fires at those breaks and wipes the doses. The replay is pinned
+/// through the verifier, the driver against the closed form `central(18) = 200·e^{−0.6}`.
+#[test]
+fn adaptive_tv_replay_keeps_doses_just_after_a_reset() {
+    let ode = one_cpt_ode_spec();
+    let pk = pk_one(1.0, 10.0);
+    let reset_at = 12.0;
+    let mut base = make_subject(vec![], vec![18.0]);
+    base.reset_times = vec![reset_at];
+    base.obs_covariates = vec![HashMap::new()];
+    let event_pk = crate::pk::EventPkParams {
+        dose: Vec::new(),
+        obs: vec![pk.clone()],
+        pk_only: Vec::new(),
+        reset: vec![pk.clone()],
+    };
+    let decisions = [0.0, reset_at + 1e-13, reset_at + 5e-13];
+    let mut decide = |ctx: &ControllerCtx| ControllerDecision {
+        actions: vec![DoseAction::Bolus { amt: if ctx.t < 1.0 { 500.0 } else { 100.0 }, cmt: 1 }],
+        rule: None,
+    };
+    let recs = locf_decision_records(&decisions, &base, &event_pk, &pk.values);
+    let run = ode_predictions_adaptive_impl(
+        &ode,
+        &pk.values,
+        Some(&event_pk),
+        Some(&recs),
+        None,
+        &[],
+        &[],
+        &base,
+        &decisions,
+        &[],
+        &mut decide,
+        100,
+        None,
+        None,
+        None,
+    )
+    .expect("driver runs");
+    assert_eq!(run.ledger.len(), 3, "one bolus per decision");
+    let want = 200.0 * (-0.6f64).exp();
+    let rel = (run.predictions[0] - want).abs() / want;
+    // Measured 3.7e-7, as on the constant path.
+    assert!(rel < 1e-6, "driver: central(18) = {}, closed form {want}", run.predictions[0]);
+    verify_adaptive_frozen_replay(
+        &ode,
+        &pk.values,
+        Some(&event_pk),
+        Some(&recs),
+        None,
+        &[],
+        &[],
+        &base,
+        &decisions,
+        &run,
+    )
+    .expect("the tv replay keeps both doses");
+}
+
+/// #3595 C on the adaptive driver and the static walk it is checked against: two base doses
+/// 1e-13 and 5e-13 after an EVID=3 reset, each with a break of its own inside the reset's
+/// `EVENT_MATCH_TOL` band. Matched by the band alone, the reset re-fired at each dose's break and
+/// wiped it, so both walks read no drug after the reset. Pinned to the closed form: both doses
+/// survive, `central(18) = 200·e^{−0.6}`.
+#[test]
+fn adaptive_driver_keeps_doses_just_after_a_reset() {
+    let ode = one_cpt_ode_spec();
+    let pk = pk_one(1.0, 10.0);
+    let reset_at = 12.0;
+    let doses = vec![
+        DoseEvent::new(0.0, 500.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(reset_at + 1e-13, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(reset_at + 5e-13, 100.0, 1, 0.0, false, 0.0),
+    ];
+    let mut base = make_subject(doses, vec![18.0]);
+    base.reset_times = vec![reset_at];
+    let mut controller = |_ctx: &ControllerCtx| Vec::new();
+    let run = ode_predictions_adaptive(
+        &ode,
+        &pk.values,
+        &[],
+        &[],
+        &base,
+        &[24.0],
+        &[],
+        &mut controller,
+        100,
+        None,
+    )
+    .expect("driver runs");
+    let static_preds = ode_predictions(&ode, &pk.values, &[], &[], &base);
+    let want = 200.0 * (-0.6f64).exp();
+    for (walk, got) in [("driver", run.predictions[0]), ("static", static_preds[0])] {
+        // Measured 3.7e-7 (the spec's default solver tolerance over 18 h).
+        let rel = (got - want).abs() / want;
+        assert!(rel < 1e-6, "{walk}: central(18) = {got}, closed form {want}");
+    }
+}
+
 // The `max_decisions` runaway guard is refused at the API entry since #1983, before any
 // subject runs: `entry_refusal_codes_tests::adaptive_entry_refusals_simulate_no_subject`.
 
@@ -4495,7 +4650,7 @@ fn integrate_segment_tad_anchor_set_when_prior_dose_exists() {
     let dose = crate::types::DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
     let subject = make_subject(vec![dose], vec![10.0]);
     let pk = pk_one(1.0, 10.0);
-    let mut ext_params = [0.0f64; crate::types::MAX_PK_PARAMS + 2];
+    let mut ext_params = [0.0f64; ferx_model::types::EXT_PARAMS_LEN];
     ext_params[crate::types::PK_IDX_CL] = 1.0;
     ext_params[crate::types::PK_IDX_V] = 10.0;
     let mut u = vec![100.0]; // pre-loaded with the bolus amount
@@ -9516,6 +9671,7 @@ fn route_lagged_zero_order_break_builders_agree() {
         &windows,
         24.0,
         &[],
+        &[],
     );
 
     assert_eq!(
@@ -9654,6 +9810,7 @@ fn route_lagged_first_order_onset_reaches_both_dense_builders() {
         &f_bio,
         &windows,
         24.0,
+        &[],
         &[],
     );
     for want in [LAG_CMT + LAG_ROUTE, 12.0 + LAG_CMT + LAG_ROUTE] {
@@ -13150,7 +13307,7 @@ fn dose_clock_ode_spec_with_states(states: &str, odes: &str) -> OdeSpec {
 /// snapshot in its slots (`CL = 5`, `V = 50`), and both dose-clock anchors `NaN` — the `TAD`
 /// slot from `integrate_segment`'s empty fold, the `TAFD` slot until `update_tafd_anchor`
 /// lowers it at the first realized dose.
-fn dose_clock_ext_params() -> [f64; crate::types::MAX_PK_PARAMS + 2] {
+fn dose_clock_ext_params() -> [f64; ferx_model::types::EXT_PARAMS_LEN] {
     let mut pk = [0.0; crate::types::MAX_PK_PARAMS];
     pk[crate::types::PK_IDX_CL] = 5.0;
     pk[crate::types::PK_IDX_V] = 50.0;
@@ -13518,7 +13675,7 @@ fn unanchored_dose_clock_error_is_silent_without_a_compiled_rhs_program() {
     // nothing can be unanchored. Pins the early `?` rather than leaving it to a panic.
     let ode = one_cpt_ode_spec();
     let subject = make_subject(vec![], vec![6.0]);
-    let ext_params = [f64::NAN; crate::types::MAX_PK_PARAMS + 2];
+    let ext_params = [f64::NAN; ferx_model::types::EXT_PARAMS_LEN];
     let u_start = [0.0];
     let u = [f64::NAN];
 
@@ -15048,7 +15205,7 @@ fn stiff_params(model: &crate::types::CompiledModel) -> Vec<f64> {
     let mut p = (model.pk_param_fn)(&model.default_params.theta, &[0.1], &Default::default(), 0.0)
         .values
         .to_vec();
-    p.resize(crate::types::MAX_PK_PARAMS + 2, 0.0);
+    p.resize(ferx_model::types::EXT_PARAMS_LEN, 0.0);
     p
 }
 
@@ -15172,6 +15329,7 @@ fn the_recorded_rhs_jacobian_matches_the_f64_one() {
                 t,
                 kj::Tr::from_f64(0.0),
                 p[crate::types::MAX_PK_PARAMS].val(),
+                p[ferx_model::types::TIME_OFFSET_SLOT].val(),
                 p[crate::types::MAX_PK_PARAMS + 1],
                 du,
                 &mut vars,

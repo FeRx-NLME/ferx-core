@@ -905,4 +905,37 @@ fn refuses_an_empty_grid_in_every_entry_point() {
         crate::api::vpc_kmmc(&m, &uniform_pop(3, 1.0, true), &m.default_params, &ko),
         &refusal("vpc_kmmc"),
     );
+
+    let m = model(COMPETING);
+    let co =
+        crate::api::VpcCifOptions { n_sim: 20, grid: VpcGrid::Times(vec![]), ..Default::default() };
+    assert_refusal(
+        crate::api::vpc_cif(&m, &uniform_pop(3, 1.0, true), &m.default_params, &co),
+        &refusal("vpc_cif"),
+    );
+}
+
+/// #2957. The last `Auto` point is `H` itself. `H * 100 / 100` rounds 1 ULP below this
+/// `H`, so computing the last point as `H * n / n` put it beside an observed step at
+/// `H` as a second point (102 points, gap 8.9e-16); for another `H` it rounds above, past
+/// the horizon. Dropping the `k == n` arm, or the endpoint itself, reddens it.
+#[test]
+fn auto_grid_ends_at_the_horizon_exactly() {
+    const H: f64 = 5.472989655495446;
+    assert_ne!((H * 100.0) / 100.0, H, "the straddle: H * n / n is not H");
+    let g = stratum_grid(&VpcGrid::Auto, H, &[H], std::iter::empty());
+    assert_eq!(g.len(), 101);
+    assert_eq!(g.last(), Some(&H));
+    let gap = g.windows(2).map(|w| w[1] - w[0]).fold(f64::INFINITY, f64::min); // nan-ok: grid times are finite
+    assert!(gap > 1e-12 * H, "min gap {gap}");
+    // With no observed time the endpoint is the `Auto` arm's own. `H * n / n` rounds below
+    // the first `H` and above the second (past the horizon); dropping the endpoint, or
+    // computing it as `H * n / n`, reddens this.
+    const ABOVE: f64 = 763.7769812304242;
+    assert!((ABOVE * 100.0) / 100.0 > ABOVE, "the straddle: H * n / n is above H");
+    for h in [H, ABOVE] {
+        let g = stratum_grid(&VpcGrid::Auto, h, &[], std::iter::empty());
+        assert_eq!(g.len(), 101);
+        assert_eq!(g.last(), Some(&h));
+    }
 }

@@ -646,6 +646,10 @@ pub struct EbeResult {
     /// True when the cold multi-start's flip-flop twin seed (#2095) replaced the EBE the
     /// search would otherwise have returned. Named in the same warning as `screen_moved`.
     pub(crate) twin_moved: bool,
+    /// True when the returned η̂ is certified by the objective-stall stop at a large gradient no
+    /// stall escape showed stationary ([`InnerExit::KinkStall`]). The final re-solve names these
+    /// subjects in `W_EBE_NOT_STATIONARY` (#3205).
+    pub(crate) kink_stall: bool,
     /// True when the cold IOV multi-start (#2730) replaced the point the descent from the
     /// prior centre reached with one whose κ block lies elsewhere ([`kappa_block_moved`]):
     /// the subject has a κ mode the descent misses. A swap that moves only η does not count.
@@ -1092,10 +1096,15 @@ pub(crate) struct InnerSolvePolicy {
     pub(crate) skip_refused: bool,
     /// Restart from a small kick of each informative coordinate of the returned EBE and keep a
     /// lower mode ([`kink::kick_restarts`], #3159), where a second mode a barrier away is
-    /// otherwise reported as the subject's EBE. `[fit_options] inner_kick`, in every solve: kicked
-    /// in the final pass only, a fit's #833 recovery scores the warm, unkicked EBEs lower on OFV
-    /// and reports them (#3159 review). `false`, the `Default`.
-    pub(crate) kick: bool,
+    /// otherwise reported as the subject's EBE. `[fit_options] inner_kick`, in every stage
+    /// solve, gated by [`kink::kicks_allowed`]: kicked in the final pass only, a fit's #833
+    /// recovery scores the warm, unkicked EBEs lower on OFV and reports them (#3159 review).
+    /// `Never`, the `Default`.
+    pub(crate) kick: InnerKick,
+    /// A re-score at fixed parameters warm from a fit's final EBEs (the OFV settlement check,
+    /// #2994): `auto` does not kick there ([`kink::kicks_allowed`], #3219). `false`, the
+    /// `Default`.
+    pub(crate) settling: bool,
 }
 
 impl InnerSolvePolicy {
@@ -1118,6 +1127,7 @@ impl InnerSolvePolicy {
             unseeded_iov_warm: false,
             skip_refused: skips_refused_subjects(options),
             kick: options.inner_kick,
+            settling: false,
         }
     }
 
@@ -2451,6 +2461,8 @@ pub(crate) struct InnerRecording {
     /// Every terminal η-Jacobian [`ebe_h_matrix`] recorded afresh on the analytic route (no
     /// held or captured rows to reuse): its subject.
     pub(crate) fresh_jacobians: Vec<String>,
+    /// Every solve that ran [`kink::kick_restarts`], IOV or not: its subject (#3219).
+    pub(crate) kicked: Vec<String>,
     n_passes: usize,
     current_pass: Option<usize>,
 }
@@ -2689,6 +2701,7 @@ fn find_ebe_routed(
             hard_reject: true,
             screen_moved: false,
             twin_moved: false,
+            kink_stall: false,
             iov_scan_moved: false,
         };
     }
@@ -2717,6 +2730,7 @@ fn find_ebe_routed(
             policy.init_is_warm && !refused,
             if policy.unseeded_iov_warm { InnerHessianSeed::None } else { policy.seed },
             policy.kick,
+            policy.settling,
         );
         #[cfg(test)]
         with_recording(|r| {
@@ -3093,6 +3107,7 @@ fn find_ebe_solve(
             hard_reject: false,
             screen_moved: false,
             twin_moved: false,
+            kink_stall: false,
             iov_scan_moved: false,
         });
     }
@@ -3429,10 +3444,10 @@ fn find_ebe_solve(
             stop_precond,
             &stall_at,
             short_line_search,
-            &|| !kink::kink_suspected(model, policy.kick) && fd_taken.get() == 0,
+            &|| !kink::kink_suspected(model, kink::everywhere(policy.kick)) && fd_taken.get() == 0,
             // Not on every model (#3159 land): on by default it fired 390 times in a smooth
             // transit fit, and the EBEs it moved broke BOBYQA's convergence.
-            kink::kink_escape_allowed(model, use_analytic, policy.kick),
+            kink::kink_escape_allowed(model, use_analytic, kink::everywhere(policy.kick)),
         )
     };
 
@@ -3724,7 +3739,9 @@ fn find_ebe_solve(
     // Kick restarts around the incumbent (#3159): a second mode a barrier away. Each probe is
     // capped and cheap; the walk's end point is re-descended to the search's own tolerance
     // before it is compared and adopted (`kink::kick_restarts`'s `finish`, #3159 review).
-    if policy.kick {
+    if kink::kicks_allowed(model, use_analytic, policy.kick, policy.settling) {
+        #[cfg(test)]
+        with_recording(|r| r.kicked.push(subject.id.clone()));
         let sds: Vec<f64> =
             omega_prior_diag(&params.omega, n_eta).iter().map(|p| p.var.max(0.0).sqrt()).collect();
         let probe = |cand: &mut Vec<f64>| {
@@ -3894,6 +3911,7 @@ fn find_ebe_solve(
         hard_reject: false,
         screen_moved,
         twin_moved,
+        kink_stall: ebe_exit == InnerExit::KinkStall,
         iov_scan_moved: false,
     })
 }
@@ -4090,6 +4108,7 @@ fn find_ebe_iov(
         init_is_mode,
         false,
         InnerHessianSeed::GaussNewton,
+        InnerKick::Never,
         false,
     )
 }
@@ -4100,7 +4119,8 @@ fn find_ebe_iov(
 fn find_ebe_iov_seeded(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, max_iter: usize, tol: f64,
     eta_init: Option<&[f64]>, mu_k: Option<&[f64]>, restarts: usize, ebe_variance: EbeVariance,
-    init_is_mode: bool, init_is_warm: bool, seed: InnerHessianSeed, kick: bool,
+    init_is_mode: bool, init_is_warm: bool, seed: InnerHessianSeed, kick: InnerKick,
+    settling: bool,
 ) -> EbeResult {
     let n_eta = model.n_eta;
     let n_kappa = model.n_kappa;
@@ -4507,6 +4527,7 @@ fn find_ebe_iov_seeded(
             hard_reject: true,
             screen_moved: false,
             twin_moved: false,
+            kink_stall: false,
             iov_scan_moved: false,
         };
     }
@@ -4590,8 +4611,8 @@ fn find_ebe_iov_seeded(
         None,
         &stall_at,
         false,
-        &|| !kink::kink_suspected(model, kick) && fd_taken.get() == 0,
-        kink::kink_escape_allowed(model, analytic_iov_inner, kick),
+        &|| !kink::kink_suspected(model, kink::everywhere(kick)) && fd_taken.get() == 0,
+        kink::kink_escape_allowed(model, analytic_iov_inner, kink::everywhere(kick)),
     );
     // On BFGS failure, recover exactly as the non-IOV `find_ebe` does (cold seed = prior
     // mode `bsv_psi = μ`, κ = 0): keep the lower-objective of {BFGS partial, NM restart}
@@ -4756,7 +4777,9 @@ fn find_ebe_iov_seeded(
     // Kick restarts around the incumbent (#3159), on the flat `[ψ, κ_1, …, κ_K]`. Each probe is
     // capped and cheap; the walk's end point is re-descended to the search's own tolerance
     // before it is compared and adopted (`kink::kick_restarts`'s `finish`, #3159 review).
-    if kick {
+    if kink::kicks_allowed(model, analytic_iov_inner, kick, settling) {
+        #[cfg(test)]
+        with_recording(|r| r.kicked.push(subject.id.clone()));
         let nll = obj(&x);
         let sds: Vec<f64> = iov_prior_diag(n_eta, n_kappa, k_occasions, nested, params)
             .iter()
@@ -4851,6 +4874,7 @@ fn find_ebe_iov_seeded(
         hard_reject: false,
         screen_moved: false,
         twin_moved: false,
+        kink_stall: ebe_exit == InnerExit::KinkStall,
         iov_scan_moved,
     }
 }
@@ -4874,6 +4898,7 @@ fn refused_iov_ebe(model: &CompiledModel, subject: &Subject) -> EbeResult {
         hard_reject: false,
         screen_moved: false,
         twin_moved: false,
+        kink_stall: false,
         iov_scan_moved: false,
     }
 }
@@ -6590,6 +6615,9 @@ enum InnerExit {
     /// `inner_optimizer = nelder_mead` only: Nelder–Mead's stop was not a mode, and the
     /// certificate's gradient steps moved it to a certified one (#2571).
     NmMoved,
+    /// `Converged` by the objective-stall stop at a raw ‖∇f‖ ≥ `STALL_GNORM` that no stall escape
+    /// checked (#3205). Converged, and named in `W_EBE_NOT_STATIONARY`.
+    KinkStall,
     /// [`exact_search_stuck`]: accepted steps no longer move an exact objective or its
     /// gradient. Unconverged, but the one exit where the end point may be at its mode with the
     /// last decrease below the objective's resolution — see [`certified_stuck_partial`] (#2497).
@@ -6606,7 +6634,7 @@ impl InnerExit {
     }
 
     fn converged(self) -> bool {
-        matches!(self, Self::Converged | Self::NmMoved)
+        matches!(self, Self::Converged | Self::NmMoved | Self::KinkStall)
     }
 }
 
@@ -6872,21 +6900,37 @@ fn lbfgs_run(
             // forced to `gradient = fd`, moved OFV -442.3578 to -438.8685 on a measured
             // example before this gate (#3159 review). `allow_kink_escape` is the caller's
             // `analytic_inner_grad_supported` / `analytic_iov_inner_supported` verdict, and `inner_kick`.
+            // A large-gradient stall no escape looked at is flagged (#3205): none ran (an FD
+            // gradient, a kink-free model, the escapes spent), it declined on a small step-from
+            // gradient without reading ∇f(x), or its samples were not finite.
+            let mut checked = false;
             if allow_kink_escape && escapes < kink::MAX_STALL_ESCAPES {
                 escapes += 1;
-                if let Some(e) = kink::stall_escape(obj, grad, x, f_cur, &g) {
-                    x.copy_from_slice(&e.x);
-                    f_cur = e.f;
-                    g = e.g;
-                    s_hist.clear();
-                    y_hist.clear();
-                    rho_hist.clear();
-                    stall = 0;
-                    best_gnorm = f64::INFINITY;
-                    continue;
+                match kink::stall_escape(obj, grad, x, f_cur, &g) {
+                    kink::Stall::Escape(e) => {
+                        x.copy_from_slice(&e.x);
+                        f_cur = e.f;
+                        g = e.g;
+                        s_hist.clear();
+                        y_hist.clear();
+                        rho_hist.clear();
+                        stall = 0;
+                        best_gnorm = f64::INFINITY;
+                        continue;
+                    }
+                    kink::Stall::Clean => checked = true,
+                    kink::Stall::Unchecked => {}
                 }
             }
-            return InnerExit::Converged;
+            // The gradient at the stalled point, as `stall_escape` reads it, not the previous one;
+            // taken only when no escape checked the stall.
+            return if !checked
+                && l2_norm(&verified_g.take().unwrap_or_else(|| grad(x))) >= kink::STALL_GNORM
+            {
+                InnerExit::KinkStall
+            } else {
+                InnerExit::Converged
+            };
         }
         enable_stall = enable_stall || stall_at(x);
 
@@ -7220,20 +7264,36 @@ fn dense_bfgs_run(
             // forced to `gradient = fd`, moved OFV -442.3578 to -438.8685 on a measured
             // example before this gate (#3159 review). `allow_kink_escape` is the caller's
             // `analytic_inner_grad_supported` / `analytic_iov_inner_supported` verdict, and `inner_kick`.
+            // A large-gradient stall no escape looked at is flagged (#3205): none ran (an FD
+            // gradient, a kink-free model, the escapes spent), it declined on a small step-from
+            // gradient without reading ∇f(x), or its samples were not finite.
+            let mut checked = false;
             if allow_kink_escape && escapes < kink::MAX_STALL_ESCAPES {
                 escapes += 1;
-                if let Some(e) = kink::stall_escape(obj, grad, x, f_cur, &g) {
-                    x.copy_from_slice(&e.x);
-                    f_cur = e.f;
-                    g = e.g;
-                    h_inv = init_h_inv(n, precond, seed_inv.as_ref());
-                    h_unshaped = true;
-                    stall = 0;
-                    best_gnorm = f64::INFINITY;
-                    continue;
+                match kink::stall_escape(obj, grad, x, f_cur, &g) {
+                    kink::Stall::Escape(e) => {
+                        x.copy_from_slice(&e.x);
+                        f_cur = e.f;
+                        g = e.g;
+                        h_inv = init_h_inv(n, precond, seed_inv.as_ref());
+                        h_unshaped = true;
+                        stall = 0;
+                        best_gnorm = f64::INFINITY;
+                        continue;
+                    }
+                    kink::Stall::Clean => checked = true,
+                    kink::Stall::Unchecked => {}
                 }
             }
-            return InnerExit::Converged;
+            // The gradient at the stalled point, as `stall_escape` reads it, not the previous one;
+            // taken only when no escape checked the stall.
+            return if !checked
+                && l2_norm(&verified_g.take().unwrap_or_else(|| grad(x))) >= kink::STALL_GNORM
+            {
+                InnerExit::KinkStall
+            } else {
+                InnerExit::Converged
+            };
         }
         enable_stall = enable_stall || stall_at(x);
 
@@ -8817,6 +8877,7 @@ fn cancelled_ebe_placeholder(
         hard_reject: true,
         screen_moved: false,
         twin_moved: false,
+        kink_stall: false,
         iov_scan_moved: false,
     }
 }

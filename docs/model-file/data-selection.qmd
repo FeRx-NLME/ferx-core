@@ -20,7 +20,9 @@ NONMEM's `$DATA IGNORE=` / `$DATA ACCEPT=`.
 ```
 
 All three keys are optional and may be repeated.  Missing the block entirely
-means "use all records".
+means "use all records".  Every line must be `key = value`; any other line is
+a parse error that quotes it, so a mistyped `ignore DV < 0.001` fails instead of
+filtering nothing.
 
 ---
 
@@ -76,6 +78,15 @@ Exclude all records for one or more subjects, given by their ID values:
   ignore_subjects = [3, 17]
 ```
 
+A long list may wrap over several lines; it is read up to its closing `]`.
+A `[` that is never closed is a parse error.
+
+```
+[data_selection]
+  ignore_subjects = [3, 17,
+                     42, 58]
+```
+
 Single-subject shorthand (no brackets):
 
 ```
@@ -86,13 +97,32 @@ Single-subject shorthand (no brackets):
 Subject IDs are matched as strings (the same way they appear in the ID column
 of the CSV).  An entirely excluded subject does not appear in any output.
 
+### ID ranges
+
+NONMEM IDs are numbers, and an ID range often encodes the study or site.
+An ordered comparison on `ID` compares IDs as numbers, like NONMEM's
+`IGNORE=(ID.GT.1200)`:
+
+```
+[data_selection]
+  ignore = ID > 1200
+```
+
+`ID > 9` keeps subject `10`, and `ID >= 0100` matches `100`. The value must be
+an unquoted number. Every ID in the data must then be a number too: if one is
+not, the read is refused with `E_FILTER_ID_NOT_NUMERIC`, naming the condition
+and the first non-numeric ID. `==` and `!=` still compare the ID as a string
+(`ID == 100` does not match `0100`). The subjects a range removes are listed
+in the fit's Data Selection summary, as for `ignore_subjects`
+([#3641](https://github.com/FeRx-NLME/ferx-core/issues/3641)).
+
 ---
 
 ## Supported columns
 
 | Column | Type | Notes |
 |--------|------|-------|
-| `ID`   | string equality / inequality | `ID == "3"` or `ID == 3` |
+| `ID`   | string equality / inequality; numeric `<`, `<=`, `>`, `>=` | `ID == "3"` or `ID == 3`; `ID > 1200` — see below |
 | `TIME` | numeric | |
 | `DV`   | numeric | |
 | `EVID` | numeric (0/1/2/3/4) | |
@@ -264,7 +294,8 @@ uncovered compartment that a clause deletes, with a non-zero exit code.
 - `AND` / `OR` keywords are not supported; use `&&` within a line.
 - String comparisons (`ID` or a non-numeric label column) are limited to `==`
   and `!=`. Ordered comparisons (`<`, `<=`, `>`, `>=`) on a string value are
-  rejected at parse time — use `==`/`!=` or `ignore_subjects`.
+  rejected at parse time — use `==`/`!=` or `ignore_subjects`. `ID` is the
+  exception: an ordered comparison on it compares IDs as numbers (below).
 - `ADDL` and the occasion / IOV column are **not** filter targets; a condition
   referencing them is an inert no-op. Filter on the columns in the table above
   (or expand `ADDL` rows beforehand if you must select on dose number).
@@ -325,6 +356,7 @@ See the ferx-r documentation for `ferx_apply_selection()` and `ferx_fit()`.
 | `$DATA IGNORE=(BW.GT.80)` | `[data_selection]  ignore = BW > 80` |
 | `$DATA ACCEPT=(DV.GE.0.001)` | `[data_selection]  accept = DV >= 0.001` |
 | `$DATA IGNORE=(ID.EQ.3) IGNORE=(ID.EQ.17)` | `[data_selection]  ignore_subjects = [3, 17]` |
+| `$DATA IGNORE=(ID.GT.1200)` | `[data_selection]  ignore = ID > 1200` |
 
 ferx uses standard inequality operators (`>`, `>=`, `<`, `<=`, `==`, `!=`)
 instead of NONMEM's Fortran-style `.GT.`, `.GE.`, etc.

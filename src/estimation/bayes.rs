@@ -1482,8 +1482,7 @@ pub fn run_bayes(
                     {
                         continue;
                     }
-                    let prior =
-                        block_prior(options.bayes_omega_prior, d.etas(), &lambda0, nu0, n_eta);
+                    let prior = block_prior(options.bayes_omega_prior, d, &lambda0, nu0, n_eta);
                     dens_prop[g] += 1;
                     if crate::estimation::eta_density_mstep::mh_group_omega_prior(
                         d,
@@ -1571,13 +1570,8 @@ pub fn run_bayes(
                             {
                                 continue;
                             }
-                            let prior = block_prior(
-                                options.bayes_omega_prior,
-                                d.etas(),
-                                lam0,
-                                nu0_iov,
-                                n_kappa,
-                            );
+                            let prior =
+                                block_prior(options.bayes_omega_prior, d, lam0, nu0_iov, n_kappa);
                             kdens_prop[g] += 1;
                             if crate::estimation::eta_density_mstep::mh_group_omega_prior(
                                 d,
@@ -2473,6 +2467,23 @@ fn blocks_with(
 
 /// The prior an Ω block takes under `prior`, centred on the declared Ω's block `Λ₀`.
 fn block_prior(
+    prior: crate::types::OmegaPrior, d: &crate::stats::eta_density::EtaDensity,
+    lambda0: &DMatrix<f64>, nu0: f64, p: usize,
+) -> crate::estimation::eta_density_mstep::BlockPrior {
+    use crate::estimation::eta_density_mstep::BlockPrior;
+    // A diagonal block (a non-elliptical copula, #1716): each ETA's own 1×1 prior.
+    if d.diagonal_omega() {
+        return BlockPrior::Diagonal(
+            d.etas()
+                .iter()
+                .map(|a| block_prior_for_etas(prior, std::slice::from_ref(a), lambda0, nu0, p))
+                .collect(),
+        );
+    }
+    block_prior_for_etas(prior, d.etas(), lambda0, nu0, p)
+}
+
+fn block_prior_for_etas(
     prior: crate::types::OmegaPrior, etas: &[usize], lambda0: &DMatrix<f64>, nu0: f64, p: usize,
 ) -> crate::estimation::eta_density_mstep::BlockPrior {
     use crate::estimation::eta_density_mstep::BlockPrior;
@@ -2949,6 +2960,14 @@ mod tests {
         assert_eq!(ThetaScale::of(Some(&ThetaTransform::Log), 0.0), ThetaScale::Log);
         assert_eq!(ThetaScale::of(None, 0.0), ThetaScale::Log);
         assert_eq!(ThetaScale::of(None, -1.0), ThetaScale::Identity);
+        // #3624: `Log` and `Logit` are reported only; the scale is the bound's, as for
+        // `Identity`. Dies under: `of` branching on either.
+        for l in [0.0, -1.0] {
+            for tt in [ThetaTransform::Log, ThetaTransform::Logit] {
+                let id = ThetaScale::of(Some(&ThetaTransform::Identity), l);
+                assert_eq!(ThetaScale::of(Some(&tt), l), id, "{tt:?}, lower {l}");
+            }
+        }
 
         let s = ThetaScale::Logit;
         for u in [-40.0, -5.0, 0.0, 3.0, 20.0, LOGIT_DRAW_LIMIT] {

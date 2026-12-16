@@ -191,9 +191,12 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
 /// clear `Err` for a caller to act on.
 ///
 /// **Repeated events (RTTE, `type = rtte`, Slice 3.3)** are simulated as a recurrent
-/// stream by `simulate_rtte_stream` (analytic hazards only). Several preconditions are
+/// stream: by `simulate_rtte_stream` for an analytic hazard, by `simulate_ode_rtte_stream`
+/// for an ODE-accumulated one (clock-forward, #3224). Several preconditions are
 /// *user-fixable* and would otherwise corrupt the stream silently, so they are rejected
 /// here (a clean `Err` from every `simulate*` entry point):
+/// - **`clock = reset` with an ODE-accumulated hazard** is refused, as the parser and
+///   `fit()` refuse it: the hazard has no gap-time clock to restart (#3507);
 /// - a **finite, positive horizon** is required — the recurrent stream is generated up
 ///   to that administrative window; there is no implicit one;
 /// - **left truncation** (`entry_time > 0`) *is* supported (#740): the stream is drawn on
@@ -201,10 +204,10 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
 ///   conditioning (clock-forward seeds its clock at entry; clock-reset conditions its first
 ///   sojourn, convention B). `entry_time == 0` is byte-identical to the non-truncated draw;
 /// - exactly **one recurrent stream per subject** — multiple RTTE CMTs, or an RTTE
-///   cause mixed with a competing single-event TTE cause, are a later slice (they need
+///   cause mixed with a competing single-event TTE cause, are rejected (they would need
 ///   a shared-horizon multi-stream draw);
 /// - **EVID-3/4 resets** are rejected — a reset would disturb the hazard clock
-///   mid-stream (selective per-state reset is a later slice).
+///   mid-stream.
 ///
 /// For **ODE-accumulated (joint PK-TTE)** endpoints, a model with no such endpoint is
 /// otherwise unaffected (returns `Ok`).
@@ -217,7 +220,7 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
 ///   and never fire, so there is no implicit observation window to censor at;
 /// - **EVID-3/4 resets** and **left truncation** (`entry_time > 0`) on an ODE-TTE
 ///   subject are unsupported (a full reset would zero the hazard accumulator
-///   mid-flight; conditional sampling past entry is a deferred follow-up).
+///   mid-flight; there is no conditional sampling past entry for a drug-driven hazard).
 ///
 /// A genuinely divergent model (a diverged `[odes]` state, a negative / non-finite
 /// hazard) is *not* preventable here — it depends on the parameter draw. It surfaces
@@ -246,9 +249,9 @@ pub(crate) fn validate_tte_simulatable(
     };
     use crate::types::{EndpointLikelihood, HazardSpec, ObsRecord, TteRecurrence};
 
-    // RTTE (repeated-event, Slice 3.3) preconditions. The stream generator
-    // (`survival::simulate_rtte_stream`) handles a single analytic recurrent cause
-    // per subject; the cases below are user-fixable and would otherwise corrupt the
+    // RTTE (repeated-event, Slice 3.3) preconditions. The stream generators
+    // (`survival::simulate_rtte_stream`, `simulate_ode_rtte_stream`) handle a single
+    // recurrent cause per subject; the cases below are user-fixable and would otherwise corrupt the
     // draw silently, so reject them at every simulate entry point (`simulate*`,
     // uncertainty).
     let is_rtte = |cmt: &usize| {
@@ -267,6 +270,24 @@ pub(crate) fn validate_tte_simulatable(
         matches!(e, EndpointLikelihood::Tte { recurrence: TteRecurrence::Repeated { .. }, .. })
     });
     if has_rtte {
+        // The parser refuses this pairing and `fit()` refuses a hand-built one (#3507).
+        if let Some(cmt) = model.endpoints.iter().find_map(|(c, e)| {
+            matches!(
+                e,
+                EndpointLikelihood::Tte {
+                    recurrence: TteRecurrence::Repeated { clock: crate::types::RtteClock::Reset },
+                    hazard: HazardSpec::OdeAccumulated { .. },
+                    ..
+                }
+            )
+            .then_some(*c)
+        }) {
+            return Err(tte_not_simulatable(format!(
+                "CMT={cmt}: simulating repeated events under `clock = reset` with an \
+                 ODE-accumulated `hazard = ...` is not supported (#3507). Use `clock = forward`, \
+                 or an analytic `family` hazard for gap-time events."
+            )));
+        }
         // A finite, positive administrative horizon bounds the recurrent stream.
         match horizon {
             Some(h) if h.is_finite() && h > 0.0 => {}
@@ -304,8 +325,8 @@ pub(crate) fn validate_tte_simulatable(
             if rtte_cmts.len() > 1 {
                 return Err(tte_not_simulatable(format!(
                     "RTTE simulation supports one recurrent stream per subject, but subject '{}' \
-                     has RTTE endpoints on multiple CMTs ({:?}); multi-cause RTTE simulation is a \
-                     later slice",
+                     has RTTE endpoints on multiple CMTs ({:?}); multi-cause RTTE simulation is not \
+                     supported",
                     subject.id, rtte_cmts
                 )));
             }
@@ -319,7 +340,7 @@ pub(crate) fn validate_tte_simulatable(
             if !subject.reset_times.is_empty() {
                 return Err(tte_not_simulatable(format!(
                     "RTTE simulation does not support EVID=3/4 resets (a reset would disturb the \
-                     hazard clock mid-stream; selective per-state reset is a later slice); subject \
+                     hazard clock mid-stream); subject \
                      '{}' has resets",
                     subject.id
                 )));
@@ -357,8 +378,7 @@ pub(crate) fn validate_tte_simulatable(
         if !subject.reset_times.is_empty() {
             return Err(tte_not_simulatable(format!(
                 "ODE-accumulated TTE simulation does not support EVID=3/4 resets (a full reset \
-                 zeros the cumulative hazard mid-flight; selective per-state reset is a later \
-                 slice); subject '{}' has resets",
+                 zeros the cumulative hazard mid-flight); subject '{}' has resets",
                 subject.id
             )));
         }
@@ -370,7 +390,7 @@ pub(crate) fn validate_tte_simulatable(
             return Err(tte_not_simulatable(format!(
                 "ODE-accumulated TTE simulation does not support left truncation \
                  (entry_time={entry_time} for subject '{}'); conditional sampling past entry is \
-                 a deferred follow-up",
+                 not supported for a drug-driven hazard",
                 subject.id
             )));
         }
@@ -795,6 +815,10 @@ pub fn simulate_at_etas_diag(
              `match_method` unset, or call `simulate_with_options_diag` to match drawn η",
         ));
     }
+    // η from a fit integrate at that fit's ODE settings (#3565), as its IPRED did. The
+    // simulation loop is serial; its `[derived]` fan-out takes the armed settings to its
+    // workers (`pool::install_on_pool_sized`).
+    let _ode = super::ode_abstol::arm_fit_ode_settings(etas.fit_ode_settings(), model, population);
     simulate_with_options_tallied(model, population, params, n_sim, opts, true, None, Some(etas))
 }
 
@@ -1286,6 +1310,7 @@ fn emit_subject_rows<R: rand::Rng>(
                 ipred,
                 outcome: SimOutcome::Continuous { value },
                 mixnum: None, // stamped by the caller that holds the class (#2372)
+                row: subject.obs_row(j),
             });
         }
     }
@@ -1504,6 +1529,7 @@ pub(crate) fn emit_correlated_residual_rows<R: rand::Rng>(
             ipred,
             outcome: SimOutcome::Continuous { value },
             mixnum: None, // stamped by the caller that holds the class (#2372)
+            row: subject.obs_row(j),
         });
     }
 }
@@ -1782,9 +1808,9 @@ fn simulate_inner_with_draw<R: rand::Rng>(
     #[cfg(feature = "markov")]
     if model.has_ctmm() {
         return Err(crate::entry_refusals::ctmm_unsupported(
-            "simulate()/predict() does not support a [markov_model] (CTMM) endpoint yet — its \
+            "simulate() does not support a [markov_model] (CTMM) endpoint — its \
              discrete-state trajectory has no simulation path, so the Gaussian emitter would \
-             produce meaningless all-zero observations. CTMM simulation is a later slice.",
+             produce meaningless all-zero observations. CTMM simulation is not supported (#820).",
         ));
     }
 
@@ -2160,6 +2186,9 @@ fn drawn_derived_columns(
                 mixest: None,
                 extra_columns: Vec::new(),
                 per_obs_tad: Vec::new(),
+                per_discrete_tad: Vec::new(),
+                #[cfg(feature = "survival")]
+                per_tte_tad: Vec::new(),
                 compartment_states,
                 discrete_rows: Vec::new(),
                 #[cfg(feature = "survival")]
@@ -2289,6 +2318,15 @@ fn simulate_with_uncertainty_impl(
     opts: &SimulateUncertaintyOptions, with_parameters: bool,
 ) -> Result<SimulationOutput, EngineError> {
     use rand::SeedableRng;
+
+    // The draws integrate at the fit's ODE settings (#2960, #3565). The draw loop is serial;
+    // its `[derived]` fan-out takes the armed settings to its workers
+    // (`pool::install_on_pool_sized`).
+    let _ode = super::ode_abstol::arm_fit_ode_settings(
+        Some(super::ode_abstol::fit_ode_record(fit_result)),
+        model,
+        population,
+    );
 
     // Start the SS-equilibration non-convergence sink clean, as `simulate_with_options_diag`
     // does, so this run's `warnings` carry only its own capped equilibrations (#867).

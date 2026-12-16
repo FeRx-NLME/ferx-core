@@ -59,6 +59,7 @@ use crate::model_tests::sens::ode_provider::adjoint::tests::{
     objective_gaps, oracle_cells, oracle_jacobian, parity, subject, subject_shell, tight, with_tol,
 };
 use crate::parser::model_parser::parse_model_string;
+use crate::sens::dual2::Dual2;
 use crate::types::{DoseEvent, RateMode, Subject};
 use ferx_model::sens::ode_provider::adjoint::*;
 use std::collections::HashMap;
@@ -405,6 +406,142 @@ fn zero_order_end_a_few_ulps_below_a_covariate_record_reads_one_snapshot() {
     // Measured 1.3e-10 and |fwd − bwd| 2.6e-10 on macOS, 1.41e-2 before #1160.
     assert!(fwd_bwd < 3e-9, "K_ZO_END: the one-sided limits must agree ({fwd_bwd:.2e})");
     assert!(gap < 1e-9, "K_ZO_END: exact ∂f/∂η_DUR vs backward limit {gap:.2e}");
+}
+
+// ---- a zero-order rate-off with another event inside its 1e-9 window (#3602) ----------
+
+/// A zero-order window over Michaelis–Menten elimination, which `mr_scope` declines, so the
+/// adjoint records it on the static walk (`integrate_g`). Linear elimination would be served
+/// as the modified-release closed form, which never had the defect.
+fn zo_window_src(elimination: &str, dur: &str) -> String {
+    format!(
+        "[parameters]\n  theta TVCL(1.0, 0.001, 10.0)\n  theta TVV(10.0, 0.1, 500.0)\n  \
+         theta TVDUR(3.7, 0.05, 24.0)\n  omega ETA_CL ~ 0.04\n  sigma ADD ~ 0.04\n\
+         [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n  DUR = {dur}\n\
+         [structural_model]\n  ode(states=[central])\n[odes]\n  \
+         d/dt(central) = zero_order(dur=DUR) - {elimination}\n[scaling]\n  y = central\n\
+         [error_model]\n  DV ~ additive(ADD)\n"
+    )
+}
+const ZO_MM: &str = "CL/V*central/(1.0 + central/1000.0)";
+const ZO_LINEAR: &str = "CL/V*central";
+
+/// Zero-order doses of 100 at `0` and `t` (window `dur`, the model's `DUR`), a third at
+/// `w_end + δ`; records at `w_end + 1` and `w_end + 6`. The in-band record is left out: it sits
+/// on the kink, where a central difference straddles the two one-sided derivatives.
+fn zo_window_subject(m: &CompiledModel, dur: f64, t: f64, delta: f64) -> Subject {
+    let w_end = t + dur;
+    let doses = [0.0, t, w_end + delta].map(|d| DoseEvent::new(d, 100.0, 1, 0.0, false, 0.0));
+    subject(m, doses.to_vec(), &[w_end + 1.0, w_end + 6.0], &[0.0])
+}
+
+/// Worst `|dual − FD|` of `∂pred/∂TVDUR` over the records: `record_ode` with TVDUR seeded,
+/// against a central difference of the production predictor (the dense `ode_predictions`).
+fn zo_window_dur_gap(m: &CompiledModel, s: &Subject) -> f64 {
+    let theta = m.default_params.theta.clone();
+    let eta = [0.0];
+    let th: Vec<Dual2<1>> = theta
+        .iter()
+        .enumerate()
+        .map(|(k, &v)| if k == 2 { Dual2::var(v, 0) } else { Dual2::constant(v) })
+        .collect();
+    let et = [Dual2::constant(0.0)];
+    let rec = record_ode(m, s, &theta, &eta, &ThetaLeaves::theta(&th), &et)
+        .expect("the recorder must serve this subject");
+    let h = 1e-6;
+    let pred = |d: f64| {
+        let mut th = theta.clone();
+        th[2] += d;
+        crate::pk::compute_predictions_with_tv(m, s, &th, &eta)
+    };
+    let (up, dn) = (pred(h), pred(-h));
+    let mut worst = 0.0f64;
+    for (j, q) in rec.iter().enumerate() {
+        let fd = (up[j] - dn[j]) / (2.0 * h);
+        assert!(fd.is_finite() && q.grad[0].is_finite(), "row {j}: {} vs {fd}", q.grad[0]);
+        // The defect is a ~15–25 jump in this derivative; the read must move far more than
+        // the bound below.
+        assert!(fd.abs() > 0.1, "row {j}: the window length must move the read ({fd})");
+        worst = worst.max((q.grad[0] - fd).abs()); // nan-ok: both asserted finite above
+    }
+    worst
+}
+
+/// #3602: the zero-order rate-off crossing fires once, at the last break at or before `w_end`,
+/// when a later dose lies within its 1e-9 window. The crossing has no apply-once mask, so
+/// matched by the window alone it fired at both breaks and doubled the `∂/∂DUR` jump: measured
+/// before the fix, gap 25.03 / 17.33 at the +1 h / +6 h records (t = 6) and 24.86 / 16.78
+/// (t = 1000), at δ ∈ {±5e-13, ±5e-10}. δ = 1e-6 is outside the window (control).
+///
+/// Cells: the static walk (MM elimination; premises `mr_scope` declines and
+/// `static_walk_subject_supported`), t ∈ {6, 1000}, δ ∈ {±5e-13, ±5e-10, 1e-6}; one
+/// event-walk control (`DUR` reading `TIME`, so the `K_ZO_END` walk, green before the fix:
+/// gap ≤ 3.9e-6); and one linear window recorded as its ODE twin under `MR_PLAN_OFF`
+/// (24.46 before).
+///
+/// Mutations: dropping the `t_next` clause reddens the δ < 0 static cells; dropping the
+/// `Ge t_start` clause reddens the δ > 0 static cells and the `MR_PLAN_OFF` cell (δ = +5e-13).
+#[test]
+fn zero_order_end_with_an_event_inside_its_window_crosses_once() {
+    let mut cells: Vec<(String, f64)> = Vec::new();
+    let mm = tight(parse_model_string(&zo_window_src(ZO_MM, "TVDUR")).unwrap());
+    let th = &mm.default_params.theta;
+    for t in [6.0f64, 1000.0] {
+        for delta in [5e-13, -5e-13, 5e-10, -5e-10, 1e-6] {
+            let s = zo_window_subject(&mm, th[2], t, delta);
+            assert!(
+                crate::pk::modified_release::mr_scope(&mm, &s, th, &[0.0]).is_none(),
+                "MM elimination must not be the modified-release closed form"
+            );
+            assert!(crate::sens::ode_provider::static_walk_subject_supported(&mm, &s));
+            cells
+                .push((format!("static walk, t = {t}, δ = {delta:e}"), zo_window_dur_gap(&mm, &s)));
+        }
+    }
+
+    let event =
+        tight(parse_model_string(&zo_window_src(ZO_MM, "TVDUR * (1.0 + 0.0 * TIME)")).unwrap());
+    let s = zo_window_subject(&event, th[2], 1000.0, 5e-13);
+    assert!(!crate::sens::ode_provider::static_walk_subject_supported(&event, &s));
+    cells.push(("event walk control, t = 1000, δ = 5e-13".into(), zo_window_dur_gap(&event, &s)));
+
+    let gap = with_mr_plan_off(|| {
+        let lin = tight(parse_model_string(&zo_window_src(ZO_LINEAR, "TVDUR")).unwrap());
+        let th = &lin.default_params.theta;
+        let s = zo_window_subject(&lin, th[2], 6.0, 5e-13);
+        assert!(
+            crate::pk::modified_release::mr_scope(&lin, &s, th, &[0.0]).is_some(),
+            "without MR_PLAN_OFF the linear window is the closed form"
+        );
+        zo_window_dur_gap(&lin, &s)
+    });
+    cells.push(("linear window under MR_PLAN_OFF, t = 6, δ = 5e-13".into(), gap));
+
+    for (cell, gap) in &cells {
+        eprintln!("{cell}: ∂/∂DUR gap {gap:.3e}");
+    }
+    // Measured worst 4.3e-6 (static walk, t = 1000, FD noise; the δ = 1e-6 control 2.0e-6) on
+    // macOS, against 14.8–25.0 before the fix: ~5× headroom.
+    let bad: Vec<&(String, f64)> = cells.iter().filter(|(_, g)| !(*g < 2e-5)).collect();
+    assert!(bad.is_empty(), "∂/∂DUR gap over 2e-5: {bad:?}");
+}
+
+/// #3602 on the compiled plan: the reconverged-FD objective gradient ([`fd_oracle`]) on the
+/// MM-elimination window with a dose `5e-13` after and before its end (t = 6). `fd_oracle`
+/// evaluates at [`moved_params`], so the window is built on the moved `DUR`. Each cell costs
+/// well under a second. Mutations: dropping the `Ge t_start` clause reddens δ > 0, dropping the
+/// `t_next` clause δ < 0.
+#[test]
+fn zero_order_end_with_an_event_inside_its_window_matches_reconverged_fd() {
+    let mm = tight(parse_model_string(&zo_window_src(ZO_MM, "TVDUR")).unwrap());
+    let dur = moved_params(&mm).theta[2];
+    let worst: Vec<(f64, f64)> = [5e-13, -5e-13]
+        .map(|delta| (delta, fd_oracle(&mm, &zo_window_subject(&mm, dur, 6.0, delta), true)))
+        .to_vec();
+    eprintln!("zo window fd_oracle (δ, worst): {worst:?}");
+    // Measured 3.2e-10 (δ > 0) and 8.3e-10 (δ < 0) on macOS; ~10× headroom.
+    let bad: Vec<&(f64, f64)> = worst.iter().filter(|(_, w)| !(*w < 1e-8)).collect();
+    assert!(bad.is_empty(), "(δ, worst) over 1e-8: {bad:?}");
 }
 
 // ---- steady state into a built-in absorption kernel; SS on the non-linear walk -------
@@ -974,6 +1111,44 @@ fn a_clock_stop_inside_a_span_keeps_the_exact_derivatives() {
     let (jac, grad) = measure(&m, &s, &[0, 1], "clock stop");
     // Measured 3.9e-11 and 1.3e-9 (Linux); ~10×.
     assert!(jac < 4e-10 && grad < 1.3e-8, "∂f/∂η {jac:.2e}, gradient {grad:.2e}");
+}
+
+/// #3514: a block `if` on the clock, off at t = 0, on after t = 3 (`TON`, so the switch is
+/// located). Spelled `TIME` or `time`, the recording read the condition at a clock of 0, so the
+/// plan kept the off arm and `∂f/∂η_K` was 0 after the switch; `T` read the time slot.
+/// Every case is measured before any is asserted, so a mutation run reports each one.
+/// Not covered here: a literal switch time (`TIME > 6`, #3523) and an `else` arm, which the
+/// adjoint declines (#3524).
+#[test]
+fn a_block_if_on_the_clock_matches_fd() {
+    let src = "[parameters]\n  theta TVK(0.2, 0.001, 5)\n  theta TVV(10, 0.1, 100)\n  \
+        omega ETA_K ~ 0.09\n  omega ETA_V ~ 0.09\n  sigma PROP ~ 0.1\n[individual_parameters]\n  \
+        K = TVK * exp(ETA_K)\n  V = TVV * exp(ETA_V)\n  TON = 3\n[structural_model]\n  \
+        ode(states=[central])\n[odes]\n  R = 0\n  if ({C}) { R = -K * central }\n  \
+        d/dt(central) = R\n[scaling]\n  y[CMT=1] = central / V\n[error_model]\n  \
+        DV ~ proportional(PROP)\n";
+    let dose = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let gaps: Vec<(&str, f64, f64)> = [
+        "TIME > TON",
+        "time > TON",
+        "T > TON",
+        "K > 0 && TIME - 1 > TON - 1",
+        "!(TIME <= TON) || K < 0",
+    ]
+    .into_iter()
+    .map(|c| {
+        let m = tight(parse_model_string(&src.replace("{C}", c)).unwrap());
+        let s = subject(&m, dose.clone(), &[1.0, 2.0, 4.0, 6.0, 12.0, 24.0], &[0.1, -0.05]);
+        let (jac, grad) = measure(&m, &s, &[0, 1], c);
+        (c, jac, grad)
+    })
+    .collect();
+    // Measured at most 8.2e-9 and 4.1e-8 on Linux and macOS arm64; ~12× headroom.
+    let report: Vec<String> = gaps
+        .iter()
+        .map(|(c, jac, grad)| format!("{c}: ∂f/∂η {jac:.2e}, gradient {grad:.2e}"))
+        .collect();
+    assert!(gaps.iter().all(|&(_, jac, grad)| jac < 1e-7 && grad < 5e-7), "{}", report.join("; "));
 }
 
 // ---- CMT=0 doses ---------------------------------------------------------------------
@@ -2452,8 +2627,7 @@ fn ode_iiv_on_ruv_with_m3_and_closed_form_ss_with_lag_are_analytic() {
     // Measured 6.2e-7 on Linux; ~10× headroom.
     assert!(g < 6e-6, "{g:.2e}");
     // (2) closed-form SS bolus + estimated lag.
-    let cf = crate::test_models::ONE_CPT_ORAL_3;
-    let m = parse_model_string(cf).unwrap();
+    let m = parse_model_string(CF_SS_LAG).unwrap();
     // The SS dose as a bolus into the depot, and (#2786) as an infusion into the central
     // compartment, whose seed at the record carries the previous cycle's window: one that
     // closes before the record (2 h), and one still running across it (11.8 h against a phase
@@ -3409,7 +3583,28 @@ fn churn_points() -> Vec<(f64, Vec<f64>)> {
         .collect()
 }
 
-const CF_SS_LAG: &str = crate::test_models::ONE_CPT_ORAL_3;
+/// `test_models::ONE_CPT_ORAL_3` with the lag also declared as `ALAG2`: the cells below dose
+/// central (compartment 2), which takes `ALAG2`, never the bare `lagtime=` (#3620).
+const CF_SS_LAG: &str = r"
+[parameters]
+  theta TVCL(4.0, 0.1, 100.0)
+  theta TVV(30.0, 1.0, 500.0)
+  theta TVKA(1.2, 0.05, 20.0)
+  theta TVLAG(0.5, 0.01, 5.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_LAG ~ 0.1
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV
+  KA = TVKA
+  ALAG = TVLAG * exp(ETA_LAG)
+  ALAG2 = TVLAG * exp(ETA_LAG)
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA, lagtime=ALAG)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+";
 
 /// A closed-form SS dose under an estimated lag, a later dose on residual drug: `cmt` 1 a bolus,
 /// 2 an infusion at `rate`. The variants a plan holds after `churn_points`.
@@ -3890,7 +4085,7 @@ fn coincident_model(ode: bool, lag: bool, d1: bool, wt: bool) -> CompiledModel {
     let mut theta = String::from("  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n");
     let mut omega = String::from("  omega ETA_CL ~ 0.09\n");
     let mut indiv = String::from("  CL = TVCL * exp(ETA_CL)\n  V = TVV\n");
-    let mut call = String::from("cl=CL, v=V, ka=KA");
+    let call = "cl=CL, v=V, ka=KA";
     if !ode {
         theta += "  theta TVKA(1.2, 0.05, 20.0)\n";
         indiv += "  KA = TVKA\n";
@@ -3898,8 +4093,9 @@ fn coincident_model(ode: bool, lag: bool, d1: bool, wt: bool) -> CompiledModel {
     if lag {
         theta += "  theta TVLAG(0.5, 0.01, 5.0)\n";
         omega += "  omega ETA_LAG ~ 0.1\n";
-        indiv += "  ALAG = TVLAG * exp(ETA_LAG)\n";
-        call += ", lagtime=ALAG";
+        // The closed form's doses enter central (compartment 2), which takes `ALAG2`: a bare
+        // `lagtime=` is compartment 1's (#3620). The one-state ODE doses compartment 1.
+        indiv += "  ALAG2 = TVLAG * exp(ETA_LAG)\n";
     }
     if d1 {
         theta += "  theta TVD1(2.0, 0.1, 24.0)\n";
@@ -3919,7 +4115,7 @@ fn coincident_model(ode: bool, lag: bool, d1: bool, wt: bool) -> CompiledModel {
          [structural_model]\n{structure}[error_model]\n  DV ~ proportional(PROP_ERR)\n"
     );
     if ode && lag {
-        src = src.replace("ALAG =", "LAGTIME =");
+        src = src.replace("ALAG2 =", "LAGTIME =");
     }
     if wt {
         // `WT` scales the clearance: a covariate-change record moves it.
@@ -6121,5 +6317,109 @@ fn first_order_kernel_with_obs_scale_under_ltbs_matches_reconverged_fd() {
                 }
             }
         }
+    }
+}
+
+/// #3620: F and lag belong to the compartment a dose enters. A bare `F` scales the compartment-1
+/// bolus only, and `F2` / `ALAG2` the compartment-2 bolus and infusion, on the closed form (read
+/// by name since #3620) and on the ODE twin. The plan must serve each subject, its `∂f/∂η`
+/// must match a Richardson difference of the production predictor in every column (so each
+/// attribute moves a prediction), and the FOCEI gradient the reconverged-FD oracle.
+/// Mutation: recording every closed-form dose with the bare `F` in `record_analytic_events`
+/// fails the Jacobian (5.6e-1).
+#[test]
+fn per_compartment_f_and_lag_match_fd_on_the_plan() {
+    for ode in [false, true] {
+        let (ka_theta, ka_indiv, structure) = if ode {
+            (
+                "  theta TVKA(1.2, 0.05, 20.0)\n",
+                "  KA = TVKA\n",
+                "  ode(states=[depot, central])\n[odes]\n  d/dt(depot) = -KA * depot\n  \
+                 d/dt(central) = KA * depot - CL/V * central\n[scaling]\n  y = central / V\n",
+            )
+        } else {
+            (
+                "  theta TVKA(1.2, 0.05, 20.0)\n",
+                "  KA = TVKA\n",
+                "  pk one_cpt_oral(cl=CL, v=V, ka=KA, f=F)\n",
+            )
+        };
+        let src = format!(
+            "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n{ka_theta}\
+             theta TVF(0.6, 0.01, 1.0)\n  theta TVF2(0.8, 0.01, 1.0)\n  theta TVLAG2(0.7, 0.01, 5.0)\n\
+             omega ETA_CL ~ 0.09\n  omega ETA_F ~ 0.1\n  omega ETA_F2 ~ 0.1\n  omega ETA_LAG2 ~ 0.1\n\
+             sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n\
+             {ka_indiv}  F = TVF * exp(ETA_F)\n  F2 = TVF2 * exp(ETA_F2)\n  ALAG2 = TVLAG2 * exp(ETA_LAG2)\n\
+             [structural_model]\n{structure}[error_model]\n  DV ~ proportional(PROP_ERR)\n"
+        );
+        let m = parse_model_string(&src).expect("model parses");
+        let label = if ode { "ODE" } else { "closed form" };
+        let doses = vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(6.0, 50.0, 2, 0.0, false, 0.0),
+            DoseEvent::new(12.0, 60.0, 2, 30.0, false, 0.0),
+        ];
+        let obs = [1.0, 3.0, 6.5, 7.5, 10.0, 12.5, 13.5, 15.0, 20.0];
+        let eta = vec![0.05, -0.08, 0.06, -0.05];
+        let s = subject(&m, doses, &obs, &eta);
+        let theta = m.default_params.theta.clone();
+        let layout = terms::layout1(m.n_eta);
+        assert!(plan_forward(&m, &s, None, &theta, &eta, layout).is_some(), "{label}: served");
+        let jac = jacobian_gap(&m, &s, &eta, label);
+        eprintln!("{label}: dF/dEta vs FD {jac:.2e}");
+        // Measured (macOS arm64, dev profile): closed form 2.59e-12, ODE 2.22e-12.
+        assert!(jac < 3e-11, "{label}: {jac:.2e}");
+        let grad = parity(&m, &s);
+        eprintln!("{label}: FOCEI gradient vs reconverged FD {grad:.2e}");
+        // Measured: closed form 4.54e-9, ODE 3.65e-9 (the oracle's own noise).
+        assert!(grad < 5e-8, "{label}: gradient {grad:.2e}");
+    }
+}
+
+/// #3620: the modified-release closed form applies the bare `F` / lag to every dose, but they
+/// are compartment 1's. A forcing on central declared as compartment 2 therefore leaves the
+/// closed form when the model sets a bare `F`, and the ODE path it falls back to leaves that
+/// dose unscaled: the prediction equals the model without `F`. The control (no `F`) stays in
+/// scope. Mutation: deleting the decline in `mr_scope` serves the `F` model (first assertion).
+#[test]
+fn modified_release_declines_a_bare_f_on_a_forced_compartment_2() {
+    let src = |f: bool| {
+        format!(
+            "[parameters]\n  theta TVCL(1.0, 0.001, 10.0)\n  theta TVV(10.0, 0.1, 500.0)\n  \
+             theta TVDUR(3.7, 0.05, 24.0)\n  theta TVF(0.6, 0.01, 1.0)\n  omega ETA_CL ~ 0.04\n  \
+             sigma ADD ~ 0.04\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n  \
+             DUR = TVDUR\n{}[structural_model]\n  ode(states=[periph, central])\n[odes]\n  \
+             d/dt(periph) = 0.3*central - 0.2*periph\n  \
+             d/dt(central) = zero_order(dur=DUR) - CL/V*central - 0.3*central + 0.2*periph\n[scaling]\n  y = central\n\
+             [error_model]\n  DV ~ additive(ADD)\n",
+            if f { "  F = TVF\n" } else { "" }
+        )
+    };
+    // `with_f` integrates (it leaves the closed form), so its tolerance is tightened to put
+    // the comparison with the exact closed form well below the 40 % an applied F would move.
+    let (with_f, without) =
+        (tight(parse_model_string(&src(true)).unwrap()), parse_model_string(&src(false)).unwrap());
+    let doses = vec![DoseEvent::new(0.0, 100.0, 2, 0.0, false, 0.0)];
+    let s = subject(&without, doses, &[1.0, 3.0, 6.0, 10.0], &[0.0]);
+    let th = &with_f.default_params.theta;
+    assert!(
+        crate::pk::modified_release::mr_scope(&with_f, &s, th, &[0.0]).is_none(),
+        "a bare F with a forcing on compartment 2 must leave the closed form"
+    );
+    assert!(
+        crate::pk::modified_release::mr_scope(&without, &s, &without.default_params.theta, &[0.0])
+            .is_some(),
+        "control: the same forcing without F is the closed form"
+    );
+    let p = |m: &CompiledModel| {
+        crate::pk::compute_predictions_with_tv(m, &s, &m.default_params.theta, &[0.0])
+    };
+    let (a, b) = (p(&with_f), p(&without));
+    for (x, y) in a.iter().zip(&b) {
+        assert!(x.is_finite() && *x > 0.0, "prediction {x}");
+        let rel = (x - y).abs() / y.abs();
+        eprintln!("ODE fallback vs closed form: rel {rel:.2e}");
+        // Measured worst 2.62e-11 (macOS arm64); an applied F moves it by 0.4.
+        assert!(rel <= 1e-10, "the bare F reached compartment 2: {x} vs {y} (rel {rel:.2e})");
     }
 }

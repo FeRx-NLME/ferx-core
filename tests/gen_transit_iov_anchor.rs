@@ -110,6 +110,8 @@ fn generate_transit_iov_anchor() {
     }
 
     // NONMEM-format CSV, records time-sorted per subject (dose then its occasion's obs).
+    // Observations on CMT 1, the `$DES` model's only compartment; the anchor test re-keys
+    // them to CMT 2, `one_cpt_transit`'s central (#3621).
     let mut csv = String::from("ID,TIME,DV,EVID,AMT,CMT,MDV,OCC\n");
     for subj in &pop.subjects {
         let mut oi = 0usize;

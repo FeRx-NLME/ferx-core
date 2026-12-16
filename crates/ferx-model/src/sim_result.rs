@@ -31,4 +31,9 @@ pub struct SimulationResult {
     /// NONMEM's `$TABLE MIXNUM` under `$SIMULATION`. Every row of one subject in one
     /// replicate carries the same class; the class is redrawn per replicate (#2163).
     pub mixnum: Option<usize>,
+    /// 1-based data-file row of the record this row simulates (#3591), as
+    /// [`crate::types::Subject::obs_rows`] numbers it: the `ROW` a caller joins back to
+    /// its data on. `None` for a sampled time-to-event row, which has no record time,
+    /// and for a subject with no data file (in memory, or a `[simulation]` design).
+    pub row: Option<usize>,
 }

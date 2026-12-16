@@ -14,7 +14,7 @@
 //! evaluated **per record** under the model-time guard so a `TIME` term in the
 //! predictor is honoured (baseline covariates are read from `subject.covariates`).
 //! The Poisson / negative-binomial count endpoint (`[count_model]`, #2877) lives in the
-//! `count` submodule and joins the same discrete seam; ordinal is a later slice.
+//! `count` submodule and joins the same discrete seam; there is no ordinal endpoint.
 //!
 //! The whole module is gated behind `survival` (the non-Gaussian endpoint feature —
 //! see `Cargo.toml`); [`LinkFn`]/[`LinearPredictorFn`] live under the same gate.
@@ -184,14 +184,16 @@ pub fn for_each_binary_lp<F>(
             // The predictor is evaluated **once per record** inside `with_model_time`
             // so a `TIME` term resolves to that record's time; a predictor without
             // `TIME` is constant across records (the guard is a cheap thread-local
-            // set/restore). The guard gets the **internal** clock (what the engine and
-            // the likelihood use); `raw_time` is carried alongside purely for reporting.
+            // set/restore). The guard gets the **written** `TIME` (`raw_time`), as NONMEM's
+            // `$ERROR` reads it on reset data that restarts `TIME` (#1978); `model_time`, the
+            // engine clock, is carried alongside for the sdtab.
             // Each record reads its own covariate snapshot when the subject carries one
             // aligned with its records (#2562): a time-varying covariate, or a θ level
             // index that changes between visits. Otherwise the baseline map is exact.
             let covariates = snaps.and_then(|s| s.get(idx)).unwrap_or(baseline);
-            let lp = with_model_time(*time, || lp_fn(theta, eta, covariates));
+            let lp = with_model_time(*raw_time, || lp_fn(theta, eta, covariates));
             f(BinaryRecordLp {
+                idx,
                 model_time: *time,
                 covariates,
                 raw_time: *raw_time,
@@ -211,6 +213,9 @@ pub fn for_each_binary_lp<F>(
 /// The predictor itself is always evaluated on the internal clock; only reporting uses
 /// this field.
 pub struct BinaryRecordLp<'a> {
+    /// Index into the walked `records` (a subject's `obs_records`): its data-file row is
+    /// `Subject::record_row(idx)` (#3591).
+    idx: usize,
     /// Internal (occasion-shifted) clock — what `with_model_time` must be given for any
     /// *further* predictor evaluation on this record, so it agrees with `lp` above.
     model_time: f64,
@@ -426,15 +431,16 @@ impl crate::survival::SubjectTerm for DiscreteTerm<'_> {
             let prog = lp_program.as_ref()?;
             let snaps = self.subject.record_covariate_snapshots();
             for (idx, r) in self.subject.obs_records.iter().enumerate() {
-                let ObsRecord::DiscreteState { time, state, cmt: c, .. } = r else {
+                let ObsRecord::DiscreteState { raw_time, state, cmt: c, .. } = r else {
                     continue;
                 };
                 if *c != cmt {
                     continue;
                 }
-                // The value path's map (`for_each_binary_lp`), so the two cannot drift.
+                // The value path's map and clock (`for_each_binary_lp`), so the two cannot drift.
                 let cov = self.subject.record_cov(snaps, idx);
-                let lp = with_model_time(*time, || prog.eval_g(th, et, cov))?.into_iter().next()?;
+                let lp =
+                    with_model_time(*raw_time, || prog.eval_g(th, et, cov))?.into_iter().next()?;
                 // `|lp| < ∞`: finite, through the branch API (#2786).
                 if !lp.br_abs_lt(f64::INFINITY) {
                     return None;
@@ -554,6 +560,7 @@ pub fn simulate_binary<R: rand::Rng>(
                     ipred: p,
                     outcome: crate::types::SimOutcome::Category { state },
                     mixnum: None, // stamped by the caller that holds the class (#2372)
+                    row: subject.record_row(r.idx),
                 });
             },
         );
@@ -673,17 +680,19 @@ pub fn binary_diagnostics(
                 let q = binary_prob(*link, -r.lp);
                 // PRED is the typical-subject probability (η = 0), mirroring the Gaussian
                 // `pred`/`ipred` split; IPRED conditions on this subject's EBE.
-                let pred = with_model_time(r.model_time, || {
+                let pred = with_model_time(r.raw_time, || {
                     binary_prob(*link, lp_fn(theta, &zero_eta, r.covariates))
                 });
                 let y = (r.state as f64).min(1.0);
                 rows.push(DiscreteObsDiagnostic {
                     cmt,
                     time: r.raw_time,
+                    model_time: r.model_time,
                     dv: y,
                     pred,
                     ipred: p,
                     iwres: binary_pearson_residual(y, p, q),
+                    row: subject.record_row(r.idx),
                 });
             },
         );

@@ -751,14 +751,16 @@ fn every_legitimate_cell_resolves_to_the_fitted_population() {
             (None, Some(pop), "None/Some"),
         ];
         for (m, p, what) in cells {
-            let inputs = resolve_fit_inputs(&c.fit, m, p, "t10")
+            let inputs = resolve_fit_inputs(&c.fit, m, p, &FitOptions::default(), "t10")
                 .unwrap_or_else(|e| panic!("{kind:?} {what}: {e}"));
             assert_eq!(fp.first_difference(inputs.population()), None, "{kind:?} {what}");
         }
         // And the unbound parse with the fit's population: refused on its bindings
         // where it has any, never on the fingerprint.
         let bare = unbound(&c);
-        if let Err(e) = resolve_fit_inputs(&c.fit, Some(&bare), Some(pop), "t10") {
+        if let Err(e) =
+            resolve_fit_inputs(&c.fit, Some(&bare), Some(pop), &FitOptions::default(), "t10")
+        {
             assert!(!e.to_string().contains("not the one the fit was given"), "{kind:?}: {e}");
         }
     }
@@ -793,9 +795,15 @@ fn the_population_a_file_fit_returns_with_derived_occasions_is_accepted() {
 
     let opts = prep.parsed.fit_options.clone();
     for (p, what) in [(Some(&returned), "returned"), (Some(&prep.population), "read")] {
-        crate::estimation::fit_inputs::resolve_fit_inputs(&fit, None, p, "probe")
-            .map(|_| ())
-            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        crate::estimation::fit_inputs::resolve_fit_inputs(
+            &fit,
+            None,
+            p,
+            &FitOptions::default(),
+            "probe",
+        )
+        .map(|_| ())
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
     }
     // #1783: and it is the population the fit scored — the step is the inline one.
     // At 2 outer iterations the inline step is `Computed` (measured; asserted).
@@ -1483,7 +1491,9 @@ fn off_default_scoring() -> ScoringSettings {
         inner_restarts: 4,
         inner_screen: 7,
         inner_twin_seed: false,
-        inner_kick: true, // off-default (default is false)
+        // Off-default (`auto`), and the value every pre-#3219 record without `inner_kick = true`
+        // reads: a default caller (`auto`) takes it, so an old fit is re-scored unkicked.
+        inner_kick: crate::types::InnerKick::Never,
         mu_referencing: false,
         n_agq: 5,
         inner_optimizer: InnerOptimizer::Lbfgs,
@@ -1523,7 +1533,7 @@ fn scoring_record_fills_each_field_the_caller_left_default() {
         inner_restarts: 5,
         inner_screen: 8,
         inner_twin_seed: false,
-        inner_kick: true, // off-default (non-default caller keeps its value)
+        inner_kick: crate::types::InnerKick::Always, // off-default and off the record
         mu_referencing: false,
         n_agq: 6,
         inner_optimizer: InnerOptimizer::NelderMead,
@@ -2228,4 +2238,74 @@ fn unrecorded_fd_route_note_clauses() {
         assert!(!note(fd, fd, &auto, false), "a resolved gradient_method = fd");
         assert!(!note(fd, fd, &auto, true), "…takes a carried-over copy off");
     }
+}
+
+/// #3565: `ScoringSettings::ode_options` carries each of the record's six ODE fields over the
+/// caller's options, each checked by name after its premise (record ≠ caller), and keeps
+/// every other field the caller's. A swapped field reddens its own line.
+#[test]
+fn ode_options_carries_the_six_ode_fields_of_the_record() {
+    use crate::ode::OdeMethod;
+    let rec = off_default_scoring();
+    let caller = FitOptions {
+        ode_reltol: 1e-3,
+        ode_abstol: 1e-3,
+        ode_max_steps: 5,
+        ode_method: OdeMethod::Vern7,
+        ode_stiff_abort_after: Some(3),
+        ode_auto_switch: true,
+        inner_tol: 0.5,
+        ..FitOptions::default()
+    };
+    let out = rec.ode_options(&caller);
+    macro_rules! carried {
+        ($($f:ident),*) => {$(
+            assert_ne!(caller.$f, rec.$f, concat!("premise: ", stringify!($f)));
+            assert_eq!(out.$f, rec.$f, stringify!($f));
+        )*};
+    }
+    carried!(
+        ode_reltol,
+        ode_abstol,
+        ode_max_steps,
+        ode_method,
+        ode_stiff_abort_after,
+        ode_auto_switch
+    );
+    assert_eq!(out.inner_tol, caller.inner_tol, "a non-ODE field is the caller's");
+}
+
+/// #3565: the record's `ode_abstol` is the one that ran (`of_run`), so `ode_options` marks it
+/// set and the armed override carries it also at the default value, where a model file's own
+/// would otherwise win. The straddle: unmarked default options carry none.
+#[test]
+fn ode_options_marks_a_default_valued_abstol_as_set() {
+    let default = FitOptions::default();
+    assert_eq!(default.ode_solver_override().abstol, None, "premise: a default is no opinion");
+    let rec = ScoringSettings::default();
+    assert_eq!(rec.ode_abstol, default.ode_abstol, "premise: the record holds the default");
+    let out = rec.ode_options(&default);
+    assert_eq!(out.ode_solver_override().abstol, Some(default.ode_abstol));
+    let twice = rec.ode_options(&out);
+    assert_eq!(twice.user_set_keys, out.user_set_keys, "the key is pushed once");
+}
+
+/// #3565: `with_scoring_record` marks the recorded `ode_abstol` set, so a post-hoc step
+/// (`run_covariance`, `run_sir`) arms it also at the default value, over a model file's own.
+/// Straddle: the caller's default options alone carry none. A caller who set the key keeps
+/// theirs.
+#[test]
+fn with_scoring_record_marks_the_recorded_abstol_set() {
+    let caller = FitOptions::default();
+    assert_eq!(caller.ode_solver_override().abstol, None, "premise: a default is no opinion");
+    let rec = ScoringSettings::default();
+    let out = with_scoring_record(Some(&rec), &caller);
+    assert_eq!(out.ode_solver_override().abstol, Some(rec.ode_abstol));
+
+    let mut set = FitOptions::default();
+    crate::parser::model_parser::apply_fit_option(&mut set, "ode_abstol", "1e-6").unwrap();
+    let rec = ScoringSettings { ode_abstol: 1e-9, ..ScoringSettings::default() };
+    let out = with_scoring_record(Some(&rec), &set);
+    assert_eq!(out.ode_abstol, 1e-6, "the caller's explicit key wins");
+    assert_eq!(out.user_set_keys.iter().filter(|k| *k == "ode_abstol").count(), 1);
 }

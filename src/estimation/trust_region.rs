@@ -9,8 +9,9 @@ use crate::estimation::inner_optimizer::{
     run_inner_loop_warm_map, InnerHessianSeed, InnerSolvePolicy, PrevEtas,
 };
 use crate::estimation::outer_optimizer::{
-    ebe_screen_moved_warning, final_ebe_check, final_inner_solve, gate_converged_on_objective,
-    pop_nll_opts, resolve_outer_ftol, score_final_ebes, FinalInnerSolve, OuterResult,
+    ebe_not_stationary_warning, ebe_screen_moved_warning, final_ebe_check, final_inner_solve,
+    gate_converged_on_objective, pop_nll_opts, resolve_outer_ftol, score_final_ebes,
+    FinalInnerSolve, OuterResult,
 };
 use crate::estimation::parameterization::{
     clamp_to_bounds, compute_mu_k, pack_with_bounds, unpack_params, PackedBounds, PackedStart,
@@ -883,9 +884,10 @@ pub(crate) fn optimize_trust_region_seeded(
         }
         None => {
             let final_mu_k = compute_mu_k(model, &final_params.theta, options.mu_referencing);
-            let FinalInnerSolve { etas, h_mats, kappas, screen_moved_ids, .. } =
+            let FinalInnerSolve { etas, h_mats, kappas, screen_moved_ids, kink_stall_ids, .. } =
                 final_inner_solve(model, population, &final_params, &final_mu_k, None, options);
             warnings.extend(ebe_screen_moved_warning(&screen_moved_ids));
+            warnings.extend(ebe_not_stationary_warning(&kink_stall_ids));
             score_final_ebes(model, population, &final_params, (etas, h_mats, kappas), options)
         }
     };

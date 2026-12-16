@@ -26,8 +26,9 @@
 //! `the_lognormal_density_is_its_affine_gaussian_twin` runs the first reduction inside
 //! ferx as well: the density path against ferx's own Gaussian path.
 
-use std::collections::HashMap;
 use std::path::Path;
+
+mod common;
 
 use ferx_core::parser::model_parser::parse_full_model;
 use ferx_core::types::{FitOptions, FitResult};
@@ -113,28 +114,9 @@ fn the_lognormal_density_is_its_affine_gaussian_twin() {
 const OFV_TOL: f64 = 1e-6;
 const ETA_TOL: f64 = 1e-6;
 
-/// Rows of a committed NONMEM output, as `header → column` maps, `skip` lines in.
-fn nonmem_rows(file: &str, skip: usize) -> Vec<HashMap<String, f64>> {
-    let text = std::fs::read_to_string(Path::new("nonmem_anchor/results").join(file))
-        .unwrap_or_else(|e| panic!("{file} must be readable: {e}"));
-    let mut lines = text.lines().skip(skip);
-    let header: Vec<String> =
-        lines.next().expect("a header line").split_whitespace().map(str::to_string).collect();
-    lines
-        .filter(|l| !l.trim_start().starts_with("TABLE"))
-        .map(|l| {
-            header
-                .iter()
-                .cloned()
-                .zip(l.split_whitespace().map(|v| v.parse().expect("a number")))
-                .collect()
-        })
-        .collect()
-}
-
 /// The `OBJ` of a `.ext` row whose `ITERATION` is `iter`.
 fn ext_obj(file: &str, iter: f64) -> f64 {
-    nonmem_rows(file, 1)
+    common::nonmem_rows(file)
         .into_iter()
         .find(|r| r["ITERATION"] == iter)
         .unwrap_or_else(|| panic!("{file}: no ITERATION {iter}"))["OBJ"]
@@ -151,7 +133,7 @@ fn the_lognormal_density_matches_nonmem() {
     let nm = ext_obj("eta_density_lognormal.ext", -1_000_000_000.0);
     assert!(nm.is_finite(), "NONMEM OBJ {nm}");
     let gap = (r.ofv - nm).abs();
-    let phi = nonmem_rows("eta_density_lognormal.phi", 1);
+    let phi = common::nonmem_rows("eta_density_lognormal.phi");
     let mut worst_eta = 0.0f64;
     for subj in &r.subjects {
         let id: f64 = subj.id.parse().expect("numeric IDs");
@@ -179,7 +161,7 @@ fn the_lognormal_density_matches_nonmem() {
 #[test]
 fn the_logistic_density_matches_nonmem_net_of_the_null() {
     let mean_iters = |file: &str| {
-        let objs: Vec<f64> = nonmem_rows(file, 1)
+        let objs: Vec<f64> = common::nonmem_rows(file)
             .into_iter()
             .filter(|r| r["ITERATION"] >= 0.0)
             .map(|r| r["OBJ"])

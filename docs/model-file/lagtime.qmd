@@ -6,8 +6,8 @@ pagetitle: "Absorption lag time"
 
 > **Maturity: stable** — see [Feature Maturity](../maturity.qmd) for what this means.
 
-A `lagtime` PK parameter shifts the effective start of every dose record by
-a fixed amount. This is the standard way to model delayed-onset oral
+A `lagtime` PK parameter shifts the effective start of every dose into
+compartment 1 by a fixed amount; a dose into compartment n takes `ALAG{n}`. This is the standard way to model delayed-onset oral
 absorption: even after the dose is administered at clock time `t_dose`,
 no drug enters the system until `t_dose + lagtime`.
 
@@ -48,8 +48,10 @@ value (optionally with a random effect) flows through
 
 ## Semantics
 
-For every dose record (bolus, infusion, or oral depot), the effective
-arrival time is `dose.time + lagtime`. For infusions the duration is
+For every dose record into compartment 1 (bolus, infusion, or oral depot),
+the effective arrival time is `dose.time + lagtime`; a dose into compartment n
+arrives at `dose.time + ALAG{n}`, or undelayed when the model declares no
+`ALAG{n}`. For infusions the duration is
 unchanged — only the start (and therefore the end) shifts. An observation
 before the lagged arrival reads `0`.
 
@@ -73,18 +75,13 @@ the same event-time saltation as any other lagged dose.
 
 ## NONMEM equivalence
 
-NONMEM's per-compartment `ALAG1`, `ALAG2`, ... are mapped to a single
-`lagtime` slot in ferx-core, applied to all dose records of the model.
-For typical PK models (one absorption compartment, doses into the depot)
-this is equivalent to setting `ALAG1` on the depot compartment.
-
-On an **analytical** `pk` model, bind the lag through the bare `lagtime=`
-(alias `alag=`) argument. You may name the parameter `ALAG1`/`LAGTIME1` and map
-it — `pk(..., lagtime=ALAG1)` applies it exactly like `lagtime=TLAG` — but an
-`ALAG{n}`/`LAGTIME{n}` parameter left *unmapped* is a parse error, since on the
-single-route analytical engine it would otherwise be silently discarded (#725).
-Genuinely per-compartment lag (a different `ALAG{n}` per dose compartment) is an
-[ODE-model](ode-models.qmd) feature.
+The bare `lagtime` is NONMEM's `ALAG1`: it delays doses into compartment 1
+(and `CMT=0` doses) only ([#3620](https://github.com/FeRx-NLME/ferx-core/issues/3620)).
+A dose into compartment n takes `ALAG{n}` (alias `LAGTIME{n}`) when the model
+declares one, and no lag otherwise — on `pk` and ODE models alike. An unmapped
+`ALAG1` is another spelling of `lagtime=`; `ALAG{n}` for n ≥ 2 is read by its name,
+so `lagtime=ALAG2` is refused with a pointer to that form. Before #3620 the bare
+lag also delayed doses into every other compartment.
 
 ### Numeric cross-check against NONMEM 7.5.1
 
@@ -233,25 +230,8 @@ stays on the lag-free fast paths.
   erased such a dose (up to −54 % against NONMEM,
   `nonmem_anchor/ss_arrival_flow_lag*.ctl`).
 - A `lagtime` of a **full dosing interval or longer** (`lagtime >= II`)
-  on a steady-state dose is supported, and follows NONMEM: the cycle
-  phase at the record is **clamped** to zero rather than wrapped into
-  `[0, II)`, so the record carries the steady-state *peak* and decays from
-  there, with no intervening pulse before the real arrival. Verified
-  against NONMEM 7.6.0 (`nonmem_anchor/ss_lag_ge_ii.ctl`); wrapping the
-  phase instead would put the whole pre-arrival window a factor
-  `exp(-k*II)` low.
-
-  Clamping is also the only *continuous* choice, which matters when
-  `lagtime` is estimated: nothing in the objective steps as the optimiser
-  walks a lagtime across the dosing interval.
-- A steady-state **infusion** whose lagtime is a full interval or longer
-  is the one corner where ferx and NONMEM disagree. ferx starts the
-  previous cycle's infusion at the dose record (what the clamped phase
-  means) and so delivers exactly `AMT`. NONMEM instead infuses for
-  `T_inf + (lagtime - II)` hours — 8 h at `RATE = 100` for an `AMT = 600`
-  dose, i.e. 800 mg — which is not a mass-balanced reading of the dose, so
-  ferx does not reproduce it. Every ferx engine agrees with every other
-  here; only NONMEM differs.
+  on a steady-state dose is supported; see
+  [the section below](#steady-state-lagtime-of-a-full-interval-or-longer).
 - A steady-state **infusion** whose lagtime exceeds `II - T_inf` (so the
   previous cycle is still running when the dose record arrives) is
   supported: that residual rate keeps flowing past the record and stops at
@@ -259,5 +239,56 @@ stays on the lag-free fast paths.
   (`nonmem_anchor/ss_lag_infusion.ctl`). Before ferx 0.3 the rate was
   dropped at the record, which read ~4 % low across the whole pre-arrival
   window.
+
+## Steady-state lagtime of a full interval or longer
+
+With `lagtime >= II` on an `SS=1` dose there is no phase `II - lagtime`
+in `[0, II)` at the record. ferx **clamps** the phase to zero rather than
+wrapping it, so the record carries the steady-state *peak* and decays
+from there, with no intervening pulse before the real arrival. Wrapping
+the phase instead would put the whole pre-arrival window a factor
+`exp(-k*II)` low. Clamping is also the only *continuous* choice, which
+matters when `lagtime` is estimated: nothing in the objective steps as
+the optimiser walks a lagtime across the dosing interval.
+
+**NONMEM's general ODE route (`ADVAN13`) does the same**, and ferx
+matches it on every engine. The clamp was verified against NONMEM 7.6.0
+`ADVAN13` for an IV bolus (`nonmem_anchor/ss_lag_ge_ii.ctl`) and for a
+depot dose (`nonmem_anchor/ss_arrival_flow_lag13.ctl`, `TOL=12`), and
+against an independent closed form
+(`nonmem_anchor/ss_arrival_flow_closed_form.py`;
+`ADVAN13` agrees with it to 5.8e-12).
+
+**NONMEM's closed-form ADVANs (`ADVAN1`, `ADVAN2`) do not** (#1604).
+They evaluate the steady-state solution at the *negative* phase
+`II - lagtime`: the state at the record is the steady-state peak due at
+`record + lagtime - II`, run backwards in time to the record. From
+`record + lagtime - II` on they follow the unclamped periodic train.
+Before that point the IV amount exceeds the steady-state peak by
+`exp(k*(lagtime - II))` with no dose delivered, so it is not a physical
+state. Measured on NONMEM 7.6.0, same data and parameters, only the
+ADVAN changed:
+
+| Case | `ADVAN13` (= ferx) | closed-form ADVAN |
+|---|---|---|
+| IV bolus, `II = 12`, `ALAG1 = 15`, `k = 0.2` (`nonmem_anchor/ss_lag_ge_ii_advan1.ctl`) | record: `13.197` (the SS peak) | `ADVAN1`: `24.047`, +82 % until the arrival, about +1 % after it |
+| depot bolus, `II = 12`, `ALAG1 = 13`, `KA = 0.15`, `k = 0.1` (`nonmem_anchor/ss_arrival_flow_lag13_advan2.ctl`) | t = 10.5 / 11.5 / 23.5: `3.7463` / `4.1255` / `3.5449` | `ADVAN2`: `3.1956` / `3.7463` / `3.7463`, up to −15 % (ferx reads 17 % above `ADVAN2`); +5.7 % after the arrival |
+
+Both closed-form ADVAN runs equal the steady-state closed form evaluated
+at `t - record - (lagtime - II)` to the printed digits. At
+`lagtime <= II` the ADVANs agree with each other and with ferx; at
+`lagtime = II` both readings give phase zero. ferx follows `ADVAN13` and
+the closed form. When you cross-check a lagged steady-state model with
+`lagtime > II` against NONMEM, run the reference on `ADVAN13`: an
+`ADVAN1`/`ADVAN2` run differs by design, not by a ferx defect.
+
+A steady-state **infusion** whose lagtime is a full interval or longer
+is the one corner where ferx and NONMEM's `ADVAN13` disagree. ferx
+starts the previous cycle's infusion at the dose record (what the clamped phase
+means) and so delivers exactly `AMT`. NONMEM instead infuses for
+`T_inf + (lagtime - II)` hours — 8 h at `RATE = 100` for an `AMT = 600`
+dose, i.e. 800 mg — which is not a mass-balanced reading of the dose, so
+ferx does not reproduce it. Every ferx engine agrees with every other
+here; only NONMEM differs.
 
 See `examples/oral_with_lagtime.ferx` for a runnable model.

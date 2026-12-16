@@ -143,6 +143,8 @@ fn yaml_skips_block_omega_off_diagonal_entries() {
     // magnitude, on a coordinate v1 rejects anyway.
     let mut r = minimal_fit_result();
     r.omega = DMatrix::from_row_slice(2, 2, &[0.1, 0.03, 0.03, 0.2]);
+    // A block layout: the YAML lists the off-diagonals the layout makes parameters (#3241).
+    r.omega_is_diagonal = Some(false);
     r.se_omega = Some(vec![0.01, 0.005, 0.02]);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("blk-fit.yaml");

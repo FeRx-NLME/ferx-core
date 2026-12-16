@@ -666,8 +666,7 @@ fn check_per_cmt_unmatched(model: &CompiledModel, population: &Population) -> Ve
     // residual: the reader also raises `W_CMT_DEFAULTED` when only *dose* rows were
     // defaulted (`cmt_defaults.record_dose`), so this is slightly broader than
     // "observations were defaulted"; splitting that is a reader-side change.
-    let cmt_defaulted = population.warnings.iter().any(|w| w.starts_with("W_CMT_DEFAULTED"));
-    let advice = if cmt_defaulted {
+    let advice = if cmt_defaulted(population) {
         "The usual cause is on the data side: a missing or mis-mapped CMT column keys \
          every observation to compartment 1. Check the CMT column, or delete the unused \
          entries."
@@ -749,6 +748,275 @@ fn check_per_cmt_unmatched(model: &CompiledModel, population: &Population) -> Ve
 /// without `Vec`'s `Debug` brackets.
 fn join_cmts(cmts: &[usize]) -> String {
     cmts.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ")
+}
+
+/// Whether the reader defaulted some `CMT` cell to compartment 1 (`W_CMT_DEFAULTED`,
+/// #1009). Matched on the code prefix because `Population::warnings` is `Vec<String>`.
+/// Shared by the two per-CMT data warnings, whose advice both depend on it.
+fn cmt_defaulted(population: &Population) -> bool {
+    population.warnings.iter().any(|w| w.starts_with("W_CMT_DEFAULTED"))
+}
+
+/// The mirror of [`check_per_cmt_unmatched`] (#3621): Gaussian observations recorded
+/// on two or more compartments, and a model with nothing that tells them apart, so
+/// every one of those rows is predicted by the same output. The common trigger is a
+/// PK+PD or parent+metabolite dataset fitted with a PK-only model, whose PD rows are
+/// then fitted as concentrations. Measured at `55f8ba5e4`: `pk one_cpt_oral` on
+/// `data/emax_pkpd.csv` (CMT 2 and 3) and `data/pkpd_nonmem.csv` (CMT 1 and 2) fitted
+/// and checked with no diagnostic.
+///
+/// Silent when any of these holds:
+/// - fewer than two non-zero compartments carry a Gaussian observation. `CMT = 0` is
+///   NONMEM's default compartment, not a second quantity, and `obs_cmts` holds Gaussian
+///   rows only: an endpoint row has its own prediction;
+/// - a per-CMT `[scaling]`, `[error_model]` or `y[CMT=N]` channel declares a map.
+///   [`CmtConsumer::declared_cmts`] is `Some` when such a channel is live on a parsed
+///   model: the parser builds `ScalingSpec::PerCmt` and `OdeReadout::PerCmt` only from
+///   a non-empty map, and the one empty per-CMT map it builds, the endpoint-only
+///   `ErrorSpec::PerCmt`, has no Gaussian rows to reach this check
+///   (`declared_cmts_is_some_only_when_the_channel_is_live` pins both directions);
+/// - [`output_selected_by_column`]: the model reads a data column that separates the
+///   compartments (`CMT` itself, or a `DVID` / `FLAG` aligned with it).
+fn check_obs_cmt_unread(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
+    use std::collections::BTreeMap;
+    let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+    for subj in &population.subjects {
+        for &c in subj.obs_cmts.iter().filter(|&&c| c != 0) {
+            *counts.entry(c).or_default() += 1;
+        }
+    }
+    // A model whose Gaussian side reads `CMT` itself chooses its prediction by compartment
+    // (`y = if (CMT == 1) depot else central / V`), on one compartment as on several
+    // (#3621 review round 7).
+    if gaussian_columns(model).any(|c| c.eq_ignore_ascii_case("CMT")) {
+        return Vec::new();
+    }
+    // Another column that separates two or more compartments silences both findings
+    // (maintainer decision a). Not on a single compartment, where any constant column
+    // would trivially "separate" it.
+    let cmts: Vec<usize> = counts.keys().copied().collect();
+    if cmts.len() >= 2 && output_selected_by_column(model, population, &cmts) {
+        return Vec::new();
+    }
+    // The more specific cause first: on `{1, 2}` of an oral `pk` model both findings are
+    // true, and the depot is the one to fix, so it replaces the shared-output finding. Only
+    // when every observed compartment is one of the model's, though: on `{1, 3}` of
+    // `one_cpt_oral` the CMT-3 rows (a PD endpoint past the model's two compartments) still
+    // share the output, and that is reported too (#3621 review round 2).
+    let mut diags: Vec<Diagnostic> =
+        obs_cmt_not_predicted(model, population, &counts).into_iter().collect();
+    let n_cmts = default_readout_layout(model).map_or(0, |l| l.names.len());
+    if !diags.is_empty() && cmts.iter().all(|&c| c <= n_cmts) {
+        return diags;
+    }
+    if counts.len() < 2 || CmtConsumer::iter().any(|c| c.declared_cmts(model).is_some()) {
+        return diags;
+    }
+    let listed = counts.iter().map(|(c, n)| format!("{c} ({n} rows)")).collect::<Vec<_>>();
+    // `CMT=N:` error models parse on `[odes]` models only ("Per-CMT error models …
+    // require an ODE-based [structural_model]"), so the advice depends on the engine.
+    let how = if model.is_ode_based() {
+        "give each compartment its own output with `y[CMT=N]` entries in `[scaling]` and \
+         `CMT=N:` entries in `[error_model]`"
+    } else {
+        "give each compartment its own output with `y[CMT=N]` entries, select the error \
+         model with `if (CMT == N)` in `[error_model]`, or write the model in `[odes]`"
+    };
+    let defaulted = if cmt_defaulted(population) {
+        " Some `CMT` cells were blank or missing and were read as compartment 1 \
+         (`W_CMT_DEFAULTED`), so check the `CMT` column first."
+    } else {
+        ""
+    };
+    diags.push(Diagnostic::warning(
+        "W_OBS_CMT_UNREAD",
+        format!(
+            "W_OBS_CMT_UNREAD: observations are recorded on compartments {}, but the model \
+             has one output for all of them, so every one of these rows is predicted by the \
+             same output.{defaulted} If the compartments hold different quantities (PK and \
+             PD, parent and metabolite), {how}; if they do not, select one compartment with \
+             `[data_selection]`.",
+            listed.join(", "),
+        ),
+    ));
+    diags
+}
+
+/// `W_OBS_CMT_NOT_PREDICTED` (#3621, folded in from #3622): Gaussian observations on a
+/// compartment of a closed-form model (`pk` or `ode_template`, [`default_readout_layout`])
+/// other than central, typically CMT 1 of an oral model, the depot. The closed form predicts the central concentration for every
+/// observation whatever its `CMT`, while NONMEM reads an observation from the compartment
+/// its `CMT` names: ADVAN2 at t = 1 after 100 into CMT 1 gives 36.787944 (the depot
+/// amount) on a CMT-1 observation and 1.1932399 (the central concentration) on CMT 0 or
+/// 2, so one dataset means two different fits. Fires on a single observed compartment.
+///
+/// Silent when:
+/// - the model is not a closed form, or reads each compartment with its own `y[CMT=N]`: a
+///   hand-written `[odes]` or algebraic model numbers its own compartments. A uniform
+///   `y = …` readout still gives every row one prediction, so it warns, worded for it
+///   (#3621 review round 6);
+/// - the compartment is central, `0`, or not a compartment of the model at all (a PD
+///   compartment past the end of the state vector is [`check_obs_cmt_unread`]'s case);
+/// - a data column the model reads separates two or more observed compartments (the
+///   gate in [`check_obs_cmt_unread`]).
+///
+/// A per-CMT `obs_scale[CMT=N]` does not silence it: scaling divides the central
+/// prediction and does not make the model predict the depot.
+///
+/// CMT-1 rows the reader defaulted (a blank cell, or no `CMT` column) are not counted:
+/// NONMEM reads those from the default observation compartment, which is central, as
+/// ferx does. The reader stores them as 1 without a per-row flag, so their number is
+/// taken from its `W_CMT_DEFAULTED` count ([`defaulted_obs_rows`]) and subtracted.
+fn obs_cmt_not_predicted(
+    model: &CompiledModel, population: &Population,
+    counts: &std::collections::BTreeMap<usize, usize>,
+) -> Option<Diagnostic> {
+    let ReadoutLayout { spelling, names, central, uniform } = default_readout_layout(model)?;
+    let defaulted = defaulted_obs_rows(population);
+    let off: Vec<String> = counts
+        .iter()
+        .map(|(&c, &n)| (c, if c == 1 { n.saturating_sub(defaulted) } else { n }))
+        .filter(|&(c, n)| n > 0 && c != central && c <= names.len())
+        .map(|(c, n)| format!("{c} ({}, {n} rows)", names[c - 1]))
+        .collect();
+    if off.is_empty() {
+        return None;
+    }
+    let (predicts, what) = if uniform {
+        ("whose `y = …` readout gives one prediction", "what that readout predicts")
+    } else {
+        (
+            &*format!("which predicts the central concentration (compartment {central})"),
+            "central concentrations",
+        )
+    };
+    Some(Diagnostic::warning(
+        "W_OBS_CMT_NOT_PREDICTED",
+        format!(
+            "W_OBS_CMT_NOT_PREDICTED: observations are recorded on compartment(s) {} of \
+             `{spelling}`, {predicts} for every observation, whatever its CMT. NONMEM reads \
+             an observation from the compartment its CMT names, so it would fit these rows \
+             to that compartment's amount instead. If they are {what}, record them on CMT \
+             {central} (or 0); if they measure that compartment, write a `y[CMT=N]` \
+             readout or an `[odes]` model.",
+            off.join(", "),
+        ),
+    ))
+}
+
+/// The compartments of a closed-form model, as [`obs_cmt_not_predicted`] reports them.
+struct ReadoutLayout<'a> {
+    /// How the model was written: `pk one_cpt_oral`, `ode_template one_cpt_oral`.
+    spelling: String,
+    /// Compartment names in CMT order.
+    names: Vec<&'a str>,
+    /// The central compartment's CMT.
+    central: usize,
+    /// Whether a uniform `y = …` readout, not the central concentration, is the prediction.
+    uniform: bool,
+}
+
+/// For a model that gives every observation one prediction whatever its `CMT`, on a
+/// compartment numbering it did not choose: a closed-form `pk` model, and an
+/// `ode_template` model (#3621 review: the same closed form, same numbering, same
+/// prediction). Either reads central by default or a uniform `y = …` readout. `None` for
+/// an `[odes]` or algebraic model, which numbers its own compartments, and for a per-CMT
+/// `y[CMT=N]` readout, which gives each compartment its own prediction.
+fn default_readout_layout(model: &CompiledModel) -> Option<ReadoutLayout<'_>> {
+    use crate::ode::OdeReadout;
+    let central_of = |names: &[&str]| names.iter().position(|n| *n == "central").map(|i| i + 1);
+    if let Some(name) = model.ode_template_name() {
+        let spec = model.ode_spec.as_ref()?;
+        let names: Vec<&str> = spec.state_names.iter().map(String::as_str).collect();
+        let (central, uniform) = match &spec.readout {
+            OdeReadout::ObsCmt(i) => (i + 1, false),
+            OdeReadout::Single(_) => (central_of(&names)?, true),
+            OdeReadout::PerCmt(_) => return None,
+        };
+        let spelling = format!("ode_template {name}");
+        return Some(ReadoutLayout { spelling, names, central, uniform });
+    }
+    if !model.has_structural_model() || model.is_ode_based() || model.is_algebraic() {
+        return None;
+    }
+    let uniform = match model.analytic_readout.as_ref().map(|r| &r.readout) {
+        None | Some(OdeReadout::ObsCmt(_)) => false,
+        Some(OdeReadout::Single(_)) => true,
+        Some(OdeReadout::PerCmt(_)) => return None,
+    };
+    let topo = model.pk_model.topology();
+    let spelling = format!("pk {}", model.pk_model.canonical_name());
+    let names = topo.compartment_names.to_vec();
+    Some(ReadoutLayout { spelling, names, central: topo.central_slot + 1, uniform })
+}
+
+/// How many observation rows the reader assigned to compartment 1 because their `CMT`
+/// cell was blank, unreadable or absent: the observation count of its
+/// `W_CMT_DEFAULTED` warning (`… and N observation row(s) were assigned compartment 1`).
+/// Read off the message because `Population::warnings` is `Vec<String>`;
+/// `the_reader_count_of_defaulted_observations_is_read_back` pins the format. 0 when the
+/// reader defaulted nothing, or only dose rows.
+pub(crate) fn defaulted_obs_rows(population: &Population) -> usize {
+    const TAIL: &str = " observation row(s) were assigned compartment 1";
+    population
+        .warnings
+        .iter()
+        .filter(|w| w.starts_with("W_CMT_DEFAULTED"))
+        .filter_map(|w| w[..w.find(TAIL)?].rsplit(' ').next()?.parse::<usize>().ok())
+        .sum()
+}
+
+/// Whether some data column the model reads separates the observed compartments: on
+/// every observation row it has one value per compartment, and the values differ
+/// between compartments (#3621, maintainer decision a). This is how a model that
+/// selects its output with `CMT` itself, or with a `DVID` / `TYPE` / `FLAG` column, gives
+/// each compartment its own prediction without a per-CMT map. A time-varying `WT` is
+/// not constant within a compartment and does not count.
+///
+/// A column whose every read cannot reach the Gaussian prediction does not count: one only
+/// an endpoint block reads, or one read by an assignment a later one overwrites
+/// (`V = CMT` before `V = TVV`).
+///
+/// A name `[data]` renames to `CMT` (`CMT = COMP`) is the compartment itself: the reader
+/// keeps that column under its role only, so no row snapshot carries it.
+fn output_selected_by_column(
+    model: &CompiledModel, population: &Population, cmts: &[usize],
+) -> bool {
+    gaussian_columns(model).any(|name| {
+        let is_cmt = name.eq_ignore_ascii_case("CMT");
+        // One value per compartment, `None` once two rows disagree or a row lacks it. A
+        // missing cell reads as NaN, which no comparison matches: dropped here, so a column
+        // missing on every row of two compartments does not pass as separating them.
+        let mut per_cmt: std::collections::BTreeMap<usize, Option<f64>> = Default::default();
+        for subj in &population.subjects {
+            for (k, &c) in subj.obs_cmts.iter().enumerate() {
+                if c == 0 {
+                    continue;
+                }
+                let snapshot = subj.obs_covariates.get(k).unwrap_or(&subj.covariates);
+                let v = if is_cmt { Some(c as f64) } else { snapshot.get(name).copied() }
+                    .filter(|x| x.is_finite());
+                per_cmt.entry(c).and_modify(|e| *e = e.filter(|&x| Some(x) == v)).or_insert(v);
+            }
+        }
+        let values: Vec<f64> =
+            cmts.iter().filter_map(|c| per_cmt.get(c).copied().flatten()).collect();
+        values.len() == cmts.len()
+            && values.iter().enumerate().all(|(i, a)| values[..i].iter().all(|b| a != b))
+    })
+}
+
+/// The data columns a live Gaussian read reaches, under their `[data]` names: only such a
+/// column can give the Gaussian rows separate outputs (#3621 review rounds 3, 6 and 7).
+fn gaussian_columns(model: &CompiledModel) -> impl Iterator<Item = &str> {
+    let renames = model.indiv_param_partials.data_renames();
+    let non_gaussian = model.non_gaussian_covariates();
+    model.referenced_covariates.iter().filter(|c| !non_gaussian.contains(c)).map(|name| {
+        renames
+            .iter()
+            .find(|(_, header)| header.eq_ignore_ascii_case(name))
+            .map_or(name.as_str(), |(new, _)| new.as_str())
+    })
 }
 
 /// Per-CMT (multi-endpoint) error models: every observed CMT must have a
@@ -1429,7 +1697,7 @@ impl CmtConsumer {
     /// (widening that `pub` signature would be an API change). The two agree by
     /// construction (each arm reads the field its `is_live` arm matches; an empty map
     /// gives an empty difference), pinned by
-    /// `declared_cmts_is_some_exactly_when_the_channel_is_live`.
+    /// `declared_cmts_is_some_only_when_the_channel_is_live`.
     pub(crate) fn declared_cmts(
         self, model: &CompiledModel,
     ) -> Option<(&'static str, &'static str, std::collections::BTreeSet<usize>)> {
@@ -2418,7 +2686,7 @@ pub(crate) fn check_absorption_dosing(
                 "A steady-state infusion (SS=1 with RATE>0) into a built-in absorption \
                  compartment is not yet supported: steady-state dosing and infusion-into-kernel \
                  are each supported alone, but their combination (a periodic zero-order source \
-                 feeding the absorption kernel) is a follow-up. Use a non-SS infusion, or an SS \
+                 feeding the absorption kernel) is not. Use a non-SS infusion, or an SS \
                  bolus.",
             )
             .with_block("odes"),
@@ -2430,7 +2698,7 @@ pub(crate) fn check_absorption_dosing(
                 "An infusion (RATE>0) into a zero_order() absorption compartment is not yet \
                  supported: unlike the pointwise density kernels (transit/igd/weibull/\
                  first_order), a zero-order input is itself a spanning window, so infusing it is a \
-                 window-with-window convolution (a follow-up). Use a plain bolus into the \
+                 window-with-window convolution. Use a plain bolus into the \
                  zero_order compartment, or a density absorption kernel.",
             )
             .with_block("odes"),
@@ -3072,8 +3340,8 @@ pub(crate) fn check_absorption_closed_form_support(
                 return Some(format!(
                     "{name} does not support a steady-state infusion (SS=1 with RATE>0) into an \
                      absorption compartment (subject {}): steady-state dosing and infusion are \
-                     each supported alone (rerouted to the ODE twin), but their combination is a \
-                     follow-up. Use a non-SS infusion, or an SS bolus.",
+                     each supported alone (rerouted to the ODE twin), but their combination is \
+                     not. Use a non-SS infusion, or an SS bolus.",
                     subject.id
                 ));
             }
@@ -3097,7 +3365,7 @@ pub(crate) fn check_absorption_closed_form_support(
                         if model.has_lagtime_on_cmt(dose.cmt_raw()) {
                             // The lagtime case is a twin-*carrying* scope limit, so it names the
                             // combination rather than the twin-less cause.
-                            "for the SS + lagtime combination (a follow-up)"
+                            "for the SS + lagtime combination"
                         } else {
                             no_twin_cause
                         }
@@ -3140,6 +3408,8 @@ pub(crate) fn check_absorption_closed_form_support(
 ///     negative gap folded to `1e20` (reset).
 ///   * **`entry_time > TIME`**: a negative first gap (reset) or `H(entry) > H(TIME)` (forward).
 ///     The datareader skips such rows on load; a hand-built caller bypasses that.
+///   * **an ODE-accumulated hazard with an EVID=3/4 reset in the risk window**: the reset
+///     zeroes `H`, so a gap goes negative; with `clock = reset` the pairing itself (#3152).
 ///
 /// For **`clock = reset`** only:
 ///
@@ -3163,9 +3433,27 @@ fn check_rtte_records(model: &CompiledModel, population: &Population) -> Option<
     // final record, gaps must be strictly positive); track them so those checks stay
     // scoped to reset and don't reject clock-forward data that telescopes fine.
     let mut reset_cmts: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    // ODE-accumulated hazards: an EVID=3/4 reset zeroes the cumulative-hazard state (#3152).
+    let mut ode_cmts: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for (cmt, ep) in &model.endpoints {
-        if let EndpointLikelihood::Tte { recurrence: TteRecurrence::Repeated { clock }, .. } = ep {
+        if let EndpointLikelihood::Tte {
+            recurrence: TteRecurrence::Repeated { clock },
+            hazard,
+            ..
+        } = ep
+        {
             rtte_cmts.push(*cmt);
+            let ode = matches!(hazard, crate::types::HazardSpec::OdeAccumulated { .. });
+            // The parser refuses this pairing; a hand-built model reaches it here (#3152).
+            if ode && matches!(clock, RtteClock::Reset) {
+                return Some(format!(
+                    "RTTE endpoint CMT={cmt}: `clock = reset` with an ODE-accumulated \
+                     `hazard = ...` is not supported (#3507). Use `clock = forward`."
+                ));
+            }
+            if ode {
+                ode_cmts.insert(*cmt);
+            }
             if matches!(clock, RtteClock::Reset) {
                 reset_cmts.insert(*cmt);
             }
@@ -3217,6 +3505,23 @@ fn check_rtte_records(model: &CompiledModel, population: &Population) -> Option<
                         subject.id
                     ));
                 }
+                // An ODE hazard's gaps are `H(tₖ) − H(tₖ₋₁)` on one solve from the first record's
+                // entry; an EVID=3/4 reset in that window zeroes `H`, so a gap would fold to the
+                // silent 1e20 sentinel. A reset at a window end counts (which side of it `H` is
+                // read on is not defined); one at TIME 0 cannot move `H` (#3152).
+                let lo = if prev == f64::NEG_INFINITY { *entry_time } else { prev };
+                let in_window = |&&t: &&f64| t > 0.0 && t >= lo && t <= *time;
+                if let Some(t) =
+                    subject.reset_times.iter().find(in_window).filter(|_| ode_cmts.contains(&cmt))
+                {
+                    return Some(format!(
+                        "Subject '{}': RTTE endpoint CMT={cmt} has an ODE-accumulated `hazard = \
+                         ...` and an EVID=3/4 reset at TIME={t}, inside its risk window. The \
+                         reset zeroes the cumulative hazard, so the gaps across it cannot be \
+                         scored. Drop the reset, or end the subject's records before it.",
+                        subject.id
+                    ));
+                }
                 if *time < prev {
                     return Some(format!(
                         "Subject '{}': RTTE endpoint CMT={cmt} has records out of time order \
@@ -3236,7 +3541,7 @@ fn check_rtte_records(model: &CompiledModel, population: &Population) -> Option<
                     // censoring does NOT reset the renewal clock, so the following gap would
                     // be measured from the censor instead of the last event (also diverging
                     // from the NONMEM gap-time anchor, which advances the clock only on
-                    // events). Interrupted-observation renewal is a later slice; fail loud.
+                    // events). Interrupted-observation renewal is not supported; fail loud.
                     if seen_censor {
                         return Some(format!(
                             "Subject '{}': RTTE endpoint CMT={cmt} (clock=reset) has a \
@@ -4163,6 +4468,61 @@ pub(crate) fn check_profiled_levels(
     out
 }
 
+/// `W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE` (#2647): a fit under `bloq_method = m3` and a
+/// residual variance that depends on the prediction reports a number from the FOCEI `H̃`.
+/// `H̃` weights a censored row by its observed curvature, which turns negative once the
+/// prediction is above the LLOQ, so the FOCEI marginal is too wide. Two cases:
+/// - the estimates come from it (`focei`, or `gn`/`gn_hybrid` with interaction): ω² is
+///   biased up and the OFV down. `focei` with `n_agq > 1` counts: its grid is anchored on the
+///   same `H̃` (`HessianAnchor::GaussNewton`), and its error there is unmeasured;
+/// - SAEM's estimates do not use it, but under `saem_ofv = focei` with interaction its
+///   reported OFV is that marginal (`api::fit`'s `saem_ofv` readout), so only the OFV is low.
+///
+/// Under additive error the censored curvature stays positive. Laplace and AGQ anchor on
+/// the exact Hessian.
+fn check_focei_m3_prediction_dependent_variance(
+    model: &CompiledModel, options: &FitOptions,
+) -> Option<Diagnostic> {
+    if model.bloq_in_force() != crate::types::BloqMethod::M3 || !model.has_f_dependent_variance() {
+        return None;
+    }
+    let stage = options.covariance_stage()?;
+    // The flag that stage runs with, as the stage loop resolves it (#1710).
+    let interaction = crate::types::interaction_for(stage, options.interaction);
+    let message = match stage {
+        EstimationMethod::FoceI => FOCEI_M3_ESTIMATES,
+        EstimationMethod::FoceGn | EstimationMethod::FoceGnHybrid if interaction => {
+            FOCEI_M3_ESTIMATES
+        }
+        // `saem_ofv` is read only when SAEM is the chain's last stage (no evaluator after it).
+        EstimationMethod::Saem
+            if options.method_chain().last() == Some(&EstimationMethod::Saem)
+                && options.saem_ofv == crate::types::SaemOfv::Focei
+                && interaction =>
+        {
+            FOCEI_M3_SAEM_OFV
+        }
+        _ => return None,
+    };
+    Some(
+        Diagnostic::warning("W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE", message)
+            .with_block("fit_options"),
+    )
+}
+
+const FOCEI_M3_ESTIMATES: &str = "bloq_method = m3 under the FOCEI objective with a residual \
+     variance that depends on the prediction (proportional or combined error) biases omega \
+     upward and the OFV downward: a censored row whose prediction is above the LLOQ \
+     subtracts curvature from the inner Hessian (#2647). For M3 with this error model use \
+     adaptive quadrature (method = laplace with n_agq > 1); plain method = laplace fixes \
+     the OFV but can underestimate omega on sparse designs.";
+
+const FOCEI_M3_SAEM_OFV: &str = "saem_ofv = focei under bloq_method = m3 with a residual \
+     variance that depends on the prediction (proportional or combined error) reports an OFV \
+     biased downward; the SAEM estimates are not affected: a censored row whose prediction \
+     is above the LLOQ subtracts curvature from the inner Hessian (#2647). Use \
+     saem_ofv = agq or saem_ofv = imp for an OFV to compare.";
+
 /// Model + estimation-option *compatibility* checks that don't depend on data:
 /// estimation method vs an SDE (`[diffusion]`) model, IMP chain placement, and
 /// optimizer vs IOV. These mirror the guards at the top of `fit_inner`, so a
@@ -4224,13 +4584,24 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                 ),
             };
             let name = method.label().to_ascii_lowercase();
+            // A model whose ηs were all `0 FIX` placeholders lost them at parse (#3381): say so.
+            let placeholders = crate::types::dropped_zero_eta_note(model)
+                .and_then(|note| note.split_once("omega ")?.1.split_once(" ~ 0 FIX"))
+                .map(|(names, _)| {
+                    format!(
+                        " Its random effects were all `omega ... ~ 0 FIX` placeholders ({names}), \
+                         removed from the model (W_ZERO_FIX_ETA_DROPPED): declare an estimated \
+                         omega to use method = {name}."
+                    )
+                })
+                .unwrap_or_default();
             diags.push(
                 Diagnostic::error(
                     code,
                     format!(
                         "method = {name} requires at least one random effect \
                          (n_eta = 0). {why} Use method = foce, focei, or laplace \
-                         for a fixed-effects-only (naive-pooled) model."
+                         for a fixed-effects-only (naive-pooled) model.{placeholders}"
                     ),
                 )
                 .with_block("fit_options"),
@@ -4273,6 +4644,10 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
             )
             .with_block("fit_options"),
         );
+    }
+
+    if let Some(d) = check_focei_m3_prediction_dependent_variance(model, options) {
+        diags.push(d);
     }
 
     // VI's scope limits are about the *objective*, not the gradient: its data term
@@ -7479,6 +7854,7 @@ pub(crate) fn check_model_data_warnings_rule(
     // moves within an occasion. The error half rides the fatal list.
     diags.extend(check_kappa_weight_variation(model, population));
     diags.extend(output_mixnum_is_class(model, population));
+    diags.extend(dose_clock_without_a_dose(model, population));
     diags.extend(residual_correlation_inert(model, population));
     diags.extend(residual_correlation_partly_confounded(model, population, iov_rule));
     diags.extend(residual_correlation_partly_confounded_eta(
@@ -7531,6 +7907,13 @@ pub(crate) fn check_model_data_warnings_rule(
     // keeps errors and drops warnings, so a finding added there reaches `ferx check`
     // and is silently lost by `fit()`.
     diags.extend(check_per_cmt_unmatched(model, population));
+    // Its mirror (#3621): observations on several compartments that the model predicts
+    // with one output. Same bundle, for the same reason.
+    diags.extend(check_obs_cmt_unread(model, population));
+
+    // A bare `F` / `lagtime` that no dose takes (#3620): it is compartment 1's, and every
+    // dose enters another compartment.
+    diags.extend(crate::model_checks::check_bare_dose_attrs_reach_a_dose(model, population));
 
     // SS=1 with II ≤ 0 — the SS branch is gated on `dose.ii > 0`, so the dose
     // is silently treated as a single (non-SS) dose.
@@ -9133,6 +9516,57 @@ pub(crate) fn bind_for_check(
     crate::covariate_stats::bind_covariate_stats_diag(parsed, model_text, population)
 }
 
+/// `W_DOSE_CLOCK_NO_DOSE` (#3612): the `[odes]` RHS reads `TAFD` or `TAD` and some subject has
+/// an observation in a dose history with no dose: a subject with no dose at all, or a restart
+/// period (from a reset that restarts `TIME` to the next) with none, a washout. Both clocks have
+/// no value there, so every engine reads them as `NaN` and the predictions there are `NaN`. A
+/// warning, not a refusal: a model that reads the clock only in a branch the data never take
+/// is fine (#1534), and a comparison on `NaN` answers one way rather than failing, so the
+/// message claims nothing about the objective.
+fn dose_clock_without_a_dose(model: &CompiledModel, population: &Population) -> Option<Diagnostic> {
+    let prog = model.ode_spec.as_ref()?.rhs_program.as_ref()?;
+    let clocks = match (prog.pk_reads_tafd(), prog.pk_reads_tad()) {
+        (true, true) => "TAFD and TAD",
+        (true, false) => "TAFD",
+        (false, true) => "TAD",
+        (false, false) => return None,
+    };
+    let (mut no_dose, mut washout) = (Vec::new(), Vec::new());
+    for s in population.subjects.iter().filter(|s| s.observes_a_dose_free_period()) {
+        if s.doses.is_empty() { &mut no_dose } else { &mut washout }.push(s.id.as_str());
+    }
+    let ids = |v: &[&str]| {
+        let shown: Vec<&str> = v.iter().take(5).copied().collect();
+        let more = if v.len() > 5 { format!(" and {} more", v.len() - 5) } else { String::new() };
+        format!("{} ({}{more})", v.len(), shown.join(", "))
+    };
+    let mut cases = Vec::new();
+    if !no_dose.is_empty() {
+        cases.push(format!("subject(s) with no dose: {}", ids(&no_dose)));
+    }
+    if !washout.is_empty() {
+        cases.push(format!(
+            "subject(s) with an observation in a period that has no dose, before their first \
+             dose or after a reset that restarts TIME (an EVID=3/4 row written before the \
+             record above it) and before the next: {}",
+            ids(&washout)
+        ));
+    }
+    if cases.is_empty() {
+        return None;
+    }
+    Some(Diagnostic::warning(
+        "W_DOSE_CLOCK_NO_DOSE",
+        format!(
+            "W_DOSE_CLOCK_NO_DOSE: the [odes] right-hand side reads {clocks}, which counts from \
+             the doses of the current dose history; a reset that restarts TIME starts a new one. \
+             Where that history has no dose the clock has no value and reads NaN: arithmetic \
+             on it there is NaN, and a comparison with it picks one side: {}.",
+            cases.join("; ")
+        ),
+    ))
+}
+
 /// `W_OUTPUT_MIXNUM_IS_CLASS` (#2784): `[output] MIXNUM` on a `[mixture]` model whose
 /// data also carry a `MIXNUM` column. The sdtab column is the class, so a user who listed
 /// it expecting their covariate is told. A data column of that name is unreachable from
@@ -9176,7 +9610,16 @@ pub fn validate_output_columns(model: &CompiledModel, population: &Population) -
         // Already in mandatory minimum, or an ETA (reported via ebe_etas, not sdtab)?
         let is_eta = model.eta_names.iter().any(|e| e.eq_ignore_ascii_case(col));
         if OUTPUT_MANDATORY.iter().any(|m| m.eq_ignore_ascii_case(col)) || is_eta {
-            let msg = if is_eta {
+            let msg = if col.eq_ignore_ascii_case(crate::io::output::ROW_COLUMN) {
+                // Before #3591 `[output] ROW` echoed a data column of that name, which a
+                // dataset often carries from its master file. Say what replaced it.
+                format!(
+                    "[output] column `{col}` is reserved for the record's data-file row \
+                     (#3591), which sdtab writes when the data come from a file; a data \
+                     column named `{col}` is not echoed. To keep it, rename it in `[data]` \
+                     (e.g. `SRCROW = {col}`) and list the new name; the declaration is ignored"
+                )
+            } else if is_eta {
                 // sdtab is per-observation only; per-subject EBEs live in
                 // `ebe_etas` on the R side, so an ETA can't be an sdtab column.
                 format!(

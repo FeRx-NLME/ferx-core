@@ -637,8 +637,8 @@ impl DoseEvent {
     ///
     /// Every prediction path derives its infusion `F` handling from this: the
     /// injected/closed-form rate is the returned `rate`, and the infusion window /
-    /// break-time end is the returned `duration`. A bolus uses
-    /// [`PkParams::bioavailable_amount`] instead (`F·amt`); the oral depot bakes `F`
+    /// break-time end is the returned `duration`. A bolus scales its amount instead
+    /// (`F·amt`, [`Self::with_bioavailability`]); the oral depot bakes `F`
     /// in (so the analytical path passes the `1.0` branch of `route_f_scale`). The
     /// analytic-sensitivity engine (`sens/`) applies `F` as a `route_f_scale`
     /// post-multiply, so it declines a rate-defined infusion under `F ≠ 1` (which
@@ -658,6 +658,22 @@ impl DoseEvent {
     pub(crate) fn with_bioavailable_infusion(&self, f_bio: f64) -> DoseEvent {
         let (rate, duration) = self.bioavailable_infusion(f_bio);
         DoseEvent { rate, duration, ..self.clone() }
+    }
+
+    /// This dose with its bioavailability `f_bio` applied once, up front: an infusion
+    /// reshaped ([`Self::with_bioavailable_infusion`], #419), a bolus's amount scaled to
+    /// `F · amt`. `f_bio` is the dose's own compartment's (`DoseAttrMap::f_bio_for_dose`:
+    /// the bare `F` is compartment 1's, NONMEM's `F1`, #327, #3620). What the event walk
+    /// injects, so no site of the walk applies `F` again. The superposition closed forms
+    /// apply the same two rules (`route_f_scale`, the oral `*_oral_f` forms, and
+    /// [`Self::with_bioavailable_infusion`]); the sensitivity walk scales each dose by its
+    /// own `F` dual. A change to either rule must be mirrored in those sites.
+    pub(crate) fn with_bioavailability(&self, f_bio: f64) -> DoseEvent {
+        if self.is_infusion() {
+            self.with_bioavailable_infusion(f_bio)
+        } else {
+            DoseEvent { amt: f_bio * self.amt, ..self.clone() }
+        }
     }
 
     /// The infusions one steady-state cycle of this dose replays, at the cycle origin with
@@ -724,6 +740,16 @@ impl DoseEvent {
 /// `tests/large_ode_slot_headroom.rs` for the stack-safety smoke tests.
 pub const MAX_PK_PARAMS: usize = 128;
 
+/// The `ext_params` slot the `[odes]` right-hand side reads the clock offset of the current
+/// reset period from: engine time minus the written `TIME` (#1978). The RHS seeds `TIME`/`T`
+/// as `t − offset`. `0.0` for a subject without a reset that restarts `TIME`, where the
+/// engine clock is the written clock.
+pub const TIME_OFFSET_SLOT: usize = MAX_PK_PARAMS + 2;
+
+/// The length of the extended parameter buffer the `[odes]` right-hand side reads: the PK
+/// slots, then the `TAFD` and `TAD` anchors, then [`TIME_OFFSET_SLOT`].
+pub const EXT_PARAMS_LEN: usize = MAX_PK_PARAMS + 3;
+
 pub const PK_IDX_CL: usize = 0;
 pub const PK_IDX_V: usize = 1;
 pub const PK_IDX_Q: usize = 2;
@@ -776,7 +802,7 @@ impl DoseAttrConsumption {
     /// The dose-attribute meaning an `[individual_parameters]` name carries on an
     /// ODE model, or `None` for an ordinary parameter. Returns the attribute, when
     /// the engine consumes it, and the compartment it applies to (`None` for the
-    /// bare all-compartment forms).
+    /// bare forms, which are compartment 1's, #3620).
     ///
     /// The engine applies these at the **dose event**, never through the `[odes]`
     /// RHS, so they are the one class of parameter that is load-bearing while
@@ -822,9 +848,9 @@ impl DoseAttrConsumption {
 /// A dose-modifying attribute that NONMEM keys by **compartment** — `Fn`
 /// (bioavailability), `ALAGn` (absorption lag), `Dn` (modeled infusion
 /// *duration*, `RATE=-2`), `Rn` (modeled infusion *rate*, `RATE=-1`). A dose
-/// into compartment `n` uses the attribute declared for `n`; ferx additionally
-/// honours a bare `F`/`lagtime` as the all-compartment default (see
-/// [`DoseAttrMap`]).
+/// into compartment `n` uses the attribute declared for `n`; a bare `F`/`lagtime`
+/// is compartment 1's (`F1`/`ALAG1`), never a default for another compartment
+/// (see [`DoseAttrMap`], #3620).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DoseAttr {
     /// Bioavailability fraction (`Fn`); default 1.0.
@@ -843,26 +869,26 @@ pub enum DoseAttr {
 ///
 /// NONMEM makes these dose attributes compartment-indexed (`F1`/`F2`,
 /// `ALAG1`/`ALAG2`, `D1`/`D2`, `R1`/`R2`); the single `PK_IDX_F`/`PK_IDX_LAGTIME`
-/// slots can only carry one value, which silently mis-applies when a subject is
-/// dosed into more than one compartment (the ODE-engine case; the analytical
-/// engine has a single fixed route, so this collapses to the bare slot there).
-/// This map is the **single source of truth** for "which slot holds attribute
-/// `a` for compartment `c`", so every dose-application path (ODE RHS, analytical
-/// infusion, FD gradient) resolves identically and a new path cannot drift.
+/// slots can only carry compartment 1's value. This map is the **single source of
+/// truth** for "which slot holds attribute `a` for compartment `c`" on both engines
+/// (`pk` models declare `F{n}`/`ALAG{n}` for n ≥ 2 by name too, #3620), so every
+/// dose-application path (ODE RHS, analytical walk, sensitivities, FD gradient)
+/// resolves identically and a new path cannot drift.
 ///
-/// Resolution order for a dose into 1-based compartment `cmt`:
+/// Resolution order for a dose into 1-based compartment `cmt` (`CMT=0` is 1):
 ///   1. the indexed entry `(attr, cmt)` if the model declared one (`Fn`/`ALAGn`/…);
-///   2. for `F`/`Lag` only, the bare slot (`PK_IDX_F` = 1.0, `PK_IDX_LAGTIME` = 0.0)
-///      as the all-compartment default — preserving pre-existing bare-`F`/`lagtime`
-///      models unchanged;
-///   3. `Duration`/`Rate` have no bare fallback (a coded `RATE` with no matching
-///      `Dn`/`Rn` parameter is rejected upstream), so [`Self::indexed_slot`]
-///      returns `None` and the caller errors.
+///   2. for `F`/`Lag` and compartment 1 only, the bare slot (`PK_IDX_F` = 1.0,
+///      `PK_IDX_LAGTIME` = 0.0): the bare spelling is NONMEM's `F1`/`ALAG1`
+///      (`takes_bare_dose_attrs`, #3620);
+///   3. otherwise no slot: F = 1 and lag = 0, NONMEM's defaults. `Duration`/`Rate`
+///      have no bare slot (a coded `RATE` with no matching `Dn`/`Rn` parameter is
+///      rejected upstream), so [`Self::indexed_slot`] returns `None` and the caller
+///      errors.
 #[derive(Debug, Clone, Default)]
 pub struct DoseAttrMap {
     /// `(attribute, 1-based compartment) -> PkParams slot`. Empty for the common
-    /// single-route / bare-`F`/`lagtime` model, where every lookup falls through
-    /// to the reserved slot.
+    /// single-route / bare-`F`/`lagtime` model, where a compartment-1 lookup falls
+    /// through to the reserved slot.
     indexed: HashMap<(DoseAttr, usize), usize>,
     /// The entries whose parameter is **also** read on the model's prediction path
     /// (`[odes]` RHS / `[scaling]` readout), carrying the parameter's name for the
@@ -906,27 +932,18 @@ impl DoseAttr {
     }
 
     /// Whether `name` is a compartment-indexed dose attribute the engine reads
-    /// **by name**, so that no textual reference is needed to keep it alive.
-    ///
-    /// `is_ode` picks the route; a compartment-free model has no doses, so it
-    /// takes neither and must not ask.
-    ///
-    /// * ODE: every indexed form — `F{n}`, `ALAG{n}`/`LAGTIME{n}`, `D{n}`, `R{n}`.
-    /// * Analytical: only `D{n}` and `R{n}`, which the parser routes to spare
-    ///   `PkParams` slots and which are consulted solely through coded-`RATE`
-    ///   data. An `F{n}`/`ALAG{n}` reaches the single analytical dose route only
-    ///   through a `pk(...)` mapping, which is a textual reference, and an unmapped
-    ///   one is a parse error.
+    /// **by name**, so that no textual reference is needed to keep it alive: every
+    /// indexed form — `F{n}`, `ALAG{n}`/`LAGTIME{n}`, `D{n}`, `R{n}` — on either
+    /// engine. A `pk` model routes `F{n}`/`ALAG{n}` by name as an ODE model does
+    /// (`F1`/`ALAG1` to the bare slots, n ≥ 2 to spare slots, #3620), and `D{n}`/`R{n}`
+    /// to spare slots consulted solely through coded-`RATE` data. A compartment-free
+    /// model has no doses, so it takes none and must not ask.
     ///
     /// Single source of truth for the "computed but never used" census and the
     /// `edit` layer's declaration pruner, which must agree: a name the census
     /// calls load-bearing and the pruner deletes is how #2789 lost `D1`.
-    pub(crate) fn is_read_by_name(name: &str, is_ode: bool) -> bool {
-        match Self::from_indexed_name(name) {
-            Some((DoseAttr::Duration | DoseAttr::Rate, _)) => true,
-            Some((DoseAttr::F | DoseAttr::Lag, _)) => is_ode,
-            None => false,
-        }
+    pub(crate) fn is_read_by_name(name: &str) -> bool {
+        Self::from_indexed_name(name).is_some()
     }
 
     /// Recognise a compartment-indexed dose-attribute parameter name, returning
@@ -1030,11 +1047,11 @@ impl DoseAttrMap {
     /// dose on a closed-form absorption model as non-depot — a loud error, not a
     /// silent mis-dose — corrected in the same spirit by the #913 review.)
     ///
-    /// Analytical models are unaffected: per-compartment `F{cmt}`/`ALAG{cmt}` are
-    /// ODE-only (`model_parser`, which rejects an unbound `F{cmt}` on a `pk(...)`
-    /// model outright), so their `indexed` map holds only `D{cmt}`/`R{cmt}` — and
-    /// a `CMT=0` modeled-`RATE` dose is an infusion by `DoseEvent::is_infusion`,
-    /// which `check_dose_compartments` rejects on both engines.
+    /// On an analytical model `F1`/`ALAG1` are the bare slots themselves (the parser
+    /// routes them there), so its map holds `F{n}`/`ALAG{n}` for n ≥ 2 and
+    /// `D{cmt}`/`R{cmt}` only (#3620) — and a `CMT=0` modeled-`RATE` dose is an infusion
+    /// by `DoseEvent::is_infusion`, which `check_dose_compartments` rejects on both
+    /// engines.
     pub fn indexed_slot(&self, attr: DoseAttr, cmt: usize) -> Option<usize> {
         self.indexed.get(&(attr, cmt.max(1))).copied().or_else(|| {
             // A dose lowered from a pure zero-order compartment reads its duration from the
@@ -1087,19 +1104,22 @@ impl DoseAttrMap {
         }
     }
 
-    /// [`Self::lag_slot`] for the dose `d`: a dose lowered from a route-lagged zero-order
+    /// `lag_slot_of` for the dose `d`: a dose lowered from a route-lagged zero-order
     /// compartment lags by the route's `lag=` slot (its lag now lives on the dose); every other
-    /// dose by its compartment's lag. The one reader every dose-lag consumer goes through.
-    pub(crate) fn lag_slot_for_dose(&self, d: &DoseEvent) -> usize {
-        self.lowered_dose_lag_slot(d).unwrap_or_else(|| self.lag_slot(d.cmt_raw()))
+    /// dose by its compartment's lag. `None` when the dose carries no lag (lag 0, no tangent).
+    /// The one reader every dose-lag consumer goes through.
+    pub(crate) fn lag_slot_for_dose(&self, d: &DoseEvent) -> Option<usize> {
+        self.lowered_dose_lag_slot(d).or_else(|| self.lag_slot_of(d.cmt_raw()))
     }
 
     /// [`Self::lagtime`] for the dose `d` ([`Self::lag_slot_for_dose`]).
     pub(crate) fn lagtime_for_dose(&self, d: &DoseEvent, params: &[f64]) -> f64 {
-        match self.lowered_dose_lag_slot(d) {
-            Some(slot) => params.get(slot).copied().unwrap_or(0.0),
-            None => self.lagtime(d.cmt_raw(), params),
-        }
+        read_slot_or(self.lag_slot_for_dose(d), params, 0.0)
+    }
+
+    /// [`Self::f_bio`] for the dose `d`: its compartment's bioavailability.
+    pub(crate) fn f_bio_for_dose(&self, d: &DoseEvent, params: &[f64]) -> f64 {
+        self.f_bio(d.cmt_raw(), params)
     }
 
     /// Whether any compartment is a pure zero-order one.
@@ -1115,35 +1135,61 @@ impl DoseAttrMap {
         self.indexed.keys().any(|&(a, _)| a == attr)
     }
 
-    /// Bioavailability for a dose into 1-based `cmt`: `F{cmt}` if declared, else
-    /// the bare `PK_IDX_F` slot (default 1.0 when the model has no `F` at all).
-    pub fn f_bio(&self, cmt: usize, params: &[f64]) -> f64 {
-        self.resolve_or(DoseAttr::F, cmt, PK_IDX_F, 1.0, params)
+    /// The PkParams slot holding bioavailability for a dose into 1-based `cmt`: `F{cmt}` if
+    /// declared, else the bare `PK_IDX_F` for compartment 1 only, else `None` (F = 1, no
+    /// tangent). See `takes_bare_dose_attrs` (#3620).
+    pub(crate) fn f_slot(&self, cmt: usize) -> Option<usize> {
+        self.slot_or_bare(DoseAttr::F, cmt, PK_IDX_F)
     }
 
-    /// Lag time for a dose into 1-based `cmt`: `ALAG{cmt}` if declared, else the
-    /// bare `PK_IDX_LAGTIME` slot (default 0.0 when the model has no lag at all).
-    pub fn lagtime(&self, cmt: usize, params: &[f64]) -> f64 {
-        self.resolve_or(DoseAttr::Lag, cmt, PK_IDX_LAGTIME, 0.0, params)
-    }
-
-    /// The PkParams slot holding the lag time for a dose into 1-based `cmt`:
-    /// `ALAG{cmt}` if compartment-indexed, else the bare `PK_IDX_LAGTIME`. Single-
-    /// sources the slot-resolution fallback that callers (e.g. the ODE sensitivity
-    /// walk's `dose_lag_slot`) would otherwise re-implement.
+    /// The PkParams slot a lag time for 1-based `cmt` is stored in: `ALAG{cmt}` if
+    /// compartment-indexed, else the bare `PK_IDX_LAGTIME`. The bare slot is compartment 1's
+    /// only (#3620), so for any other compartment without `ALAG{cmt}` it holds no lag that
+    /// compartment's doses take; read the applied lag with [`Self::lagtime`].
     pub fn lag_slot(&self, cmt: usize) -> usize {
         self.indexed_slot(DoseAttr::Lag, cmt).unwrap_or(PK_IDX_LAGTIME)
     }
 
-    /// Read `attr` for `cmt` from its indexed slot, else from `bare_slot`, else
-    /// `dflt` (both reads are bounds-checked so a short `params` slice — e.g. an
-    /// analytical model whose vector stops at slot 8 — cannot panic).
-    fn resolve_or(
-        &self, attr: DoseAttr, cmt: usize, bare_slot: usize, dflt: f64, params: &[f64],
-    ) -> f64 {
-        let slot = self.indexed_slot(attr, cmt).unwrap_or(bare_slot);
-        params.get(slot).copied().unwrap_or(dflt)
+    /// The PkParams slot holding the lag time a dose into 1-based `cmt` takes: `ALAG{cmt}` if
+    /// declared, else the bare `PK_IDX_LAGTIME` for compartment 1 only, else `None` (no lag).
+    /// Single-sources the slot resolution every value and derivative path reads (#3620).
+    pub(crate) fn lag_slot_of(&self, cmt: usize) -> Option<usize> {
+        self.slot_or_bare(DoseAttr::Lag, cmt, PK_IDX_LAGTIME)
     }
+
+    /// Bioavailability for a dose into 1-based `cmt` (`f_slot`); 1.0 when no slot
+    /// applies.
+    pub fn f_bio(&self, cmt: usize, params: &[f64]) -> f64 {
+        read_slot_or(self.f_slot(cmt), params, 1.0)
+    }
+
+    /// Lag time for a dose into 1-based `cmt` (`lag_slot_of`: `ALAG{cmt}`, else the bare lag for compartment 1 only); 0.0 when no slot applies.
+    pub fn lagtime(&self, cmt: usize, params: &[f64]) -> f64 {
+        read_slot_or(self.lag_slot_of(cmt), params, 0.0)
+    }
+
+    /// `attr`'s slot for `cmt`: the indexed entry, else `bare_slot` when `cmt` takes the bare
+    /// attributes, else `None`. The bare value is compartment 1's, never a fallback for another
+    /// compartment (NONMEM's `F1`/`ALAG1`, #3620).
+    fn slot_or_bare(&self, attr: DoseAttr, cmt: usize, bare_slot: usize) -> Option<usize> {
+        self.indexed_slot(attr, cmt).or_else(|| takes_bare_dose_attrs(cmt).then_some(bare_slot))
+    }
+}
+
+/// Whether a dose into 1-based `cmt` (`CMT=0` is compartment 1) takes the **bare** `F` /
+/// `lagtime`. The bare spelling is NONMEM's `F1` / `ALAG1`: it belongs to compartment 1 and
+/// reaches no other dose, which takes its own `F{n}`/`ALAG{n}` or F = 1, lag = 0 (#3620). The
+/// one predicate every engine reads, through [`DoseAttrMap`].
+#[inline]
+pub(crate) fn takes_bare_dose_attrs(cmt: usize) -> bool {
+    cmt.max(1) == 1
+}
+
+/// `params[slot]`, or `dflt` when there is no slot or the slice is short (an analytical
+/// model's vector may stop before a spare slot).
+#[inline]
+fn read_slot_or(slot: Option<usize>, params: &[f64], dflt: f64) -> f64 {
+    slot.and_then(|s| params.get(s).copied()).unwrap_or(dflt)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1198,27 +1244,6 @@ impl PkParams {
         self.values[PK_IDX_F]
     }
 
-    /// Bioavailable dose **amount**: `F · amount`. `F` scales the input on every
-    /// instantaneous route — IV bolus and oral-depot load alike — matching NONMEM's
-    /// `F1` (#327).
-    ///
-    /// Single source of truth for `F` on a *bolus/amount*. The infusion *shape*
-    /// rule (which of rate/duration `F` scales) lives in
-    /// [`DoseEvent::bioavailable_infusion`] (#419); together they cover every route.
-    /// The prediction paths derive their `F` handling from these:
-    /// * event-driven (`pk/event_driven.rs`) calls them directly;
-    /// * the analytical superposition path (`pk/mod.rs`) applies the amount rule as
-    ///   a post-multiply via `route_f_scale` (oral-depot closed forms bake `F` in,
-    ///   so they take the `1.0` branch) and feeds the infusion rule in via
-    ///   [`DoseEvent::with_bioavailable_infusion`];
-    /// * the analytic-sensitivity engine (`sens/`) post-multiplies by `F`
-    ///   (`route_f_scale`) and declines the #419 reshaping case (rate-defined
-    ///   infusion, `F ≠ 1`) to the FD gradient.
-    ///
-    /// A change to either rule must be mirrored in those sites.
-    pub(crate) fn bioavailable_amount(&self, amount: f64) -> f64 {
-        self.f_bio() * amount
-    }
     pub fn q3(&self) -> f64 {
         self.values[PK_IDX_Q3]
     }
@@ -1345,7 +1370,10 @@ pub struct Subject {
     /// `Subject::param_time_at`: a dose row is never moved one ULP, so its engine time
     /// finds its row here exactly. A reset is moved one ULP only with a trough listed
     /// after it at a dose tie (#2728); the reader then adds a row for both its moved time
-    /// and the tie, so it and the doses there each find their own. The written time is stored rather than
+    /// and the tie, so it and the doses there each find their own. A dose listed after a
+    /// co-timed record that must not see it makes the part of the tie before it move down
+    /// `RESET_TIE_GAP` (#2568); each moved engine time gets a row, and so does the tie,
+    /// which restores the offset before the move. The written time is stored rather than
     /// recomputed as `engine − offset`, which is inexact for most decimal times
     /// (`(0.1 + 73.1) − 73.1` is `0.09999999999999432`).
     pub reset_period_times: Vec<(f64, f64)>,
@@ -1363,6 +1391,12 @@ pub struct Subject {
     /// state-propagating path. Resets break dose superposition, so a subject
     /// with any reset is forced onto the event-driven analytical / ODE path.
     pub reset_times: Vec<f64>,
+    /// Engine times of the resets that restart `TIME` (written `TIME` before the latest
+    /// earlier record), ascending, each also in `reset_times` (#3612). Each starts a new dose
+    /// history: `TAFD` and `TAD` read only the doses of their restart period. A reset that
+    /// does not restart `TIME` (a continuous `EVID=3`, or one tied with the record before it)
+    /// is not listed and changes neither clock. Empty for a subject with no such reset.
+    pub restart_times: Vec<f64>,
     /// Per-EVID-3/4 covariate snapshot (LOCF), parallel to `reset_times`.
     /// Empty when no TV covariates.
     ///
@@ -1434,6 +1468,19 @@ pub struct Subject {
     /// (Track D) endpoints, so it must be present on the default build. Only the
     /// TTE `Event` variant it can hold stays behind the `survival` feature.
     pub obs_records: Vec<ObsRecord>,
+    /// 1-based data-file row of each Gaussian observation, parallel to `obs_times`
+    /// (#3591): the record's position among the file's data records, header excluded,
+    /// counted before any `[data_selection]` (the row in the file, not in the kept set).
+    /// Reported as the `ROW` column of sdtab and `simulate()` rows, so output joins back
+    /// to its record exactly. Empty for an in-memory subject; read through
+    /// [`Self::obs_row`].
+    pub obs_rows: Vec<usize>,
+    /// 1-based data-file row of each of [`Self::obs_records`], parallel to it (#3591),
+    /// numbered as [`Self::obs_rows`]. A time-to-event record carries the row that
+    /// placed it: an exact event its own row, a right censor its `DV=0` row, an
+    /// interval its `DV=2` right bound. Empty for an in-memory subject, and cleared by
+    /// any edit that cannot keep it parallel; read through [`Self::record_row`].
+    pub record_rows: Vec<usize>,
     /// LOCF covariate snapshot of each data row routed to a non-Gaussian endpoint (the
     /// rows behind [`Self::obs_records`]), in reading order. Empty when no covariate is
     /// time-varying, like the other per-event snapshots.
@@ -1444,6 +1491,12 @@ pub struct Subject {
     /// endpoint row (a CTMM state, a TTE event): without it such a change reached no
     /// snapshot at all, and an endpoint that reads the baseline was not refused (#1854).
     pub endpoint_covariates: Vec<HashMap<String, f64>>,
+    /// Occasion label of each of [`Self::obs_records`], parallel to it: the `OCC` of the
+    /// data row behind the record (an interval-censored event's right bound), or the
+    /// model-side rule's label for its engine time. Empty without an occasion column or
+    /// rule, as [`Self::occasions`] is. The sdtab `OCC` of a binary, count or
+    /// time-to-event row reads it (#3586).
+    pub endpoint_occasions: Vec<u32>,
     /// `(column, TIME as written)` of the first dose, observation, pk-only or reset
     /// record with no numeric value in a covariate column whose value the reader took
     /// from another record instead, one entry per such column, in reading order
@@ -1660,7 +1713,9 @@ impl Subject {
     /// containing `obs_time` has no dose at or after its reset — which includes
     /// the no-doses-at-all case and a pure-reset (EVID=3) occasion with no
     /// subsequent dose; callers treat a non-finite result as an undefined TAFD
-    /// (NaN). Both comparisons are exact: a reset tied with the record before it runs
+    /// (NaN). The search stops at the next reset that restarts `TIME` (#3612): an
+    /// occasion with no dose before it (a washout) has no first dose, rather than the next
+    /// period's. Both comparisons are exact: a reset tied with the record before it runs
     /// 1e-10 h after that record (#3470), so any slack moves the record across it.
     pub fn occasion_first_dose_time(&self, obs_time: f64) -> f64 {
         let seg_start = self
@@ -1669,7 +1724,12 @@ impl Subject {
             .copied()
             .filter(|&r| r <= obs_time)
             .fold(f64::NEG_INFINITY, f64::max);
-        self.doses.iter().map(|d| d.time).filter(|&t| t >= seg_start).fold(f64::INFINITY, f64::min)
+        let end = self.period_bounds(obs_time).1;
+        self.doses
+            .iter()
+            .map(|d| d.time)
+            .filter(|&t| t >= seg_start && t < end)
+            .fold(f64::INFINITY, f64::min)
     }
 
     /// Every per-record covariate snapshot of the subject — observation, dose, PK-only,
@@ -1747,7 +1807,9 @@ impl Subject {
 
     /// `Vec::retain_mut` on [`Self::obs_records`] that keeps the per-record covariate
     /// snapshots aligned (#2562): when [`Self::record_covariate_snapshots`] lines up with
-    /// the records, a dropped record drops its snapshot too.
+    /// the records, a dropped record drops its snapshot too. [`Self::record_rows`] (#3591)
+    /// and [`Self::endpoint_occasions`] (#3586) stay parallel, or are cleared when they
+    /// were not.
     #[cfg(feature = "survival")]
     pub(crate) fn retain_records(&mut self, mut keep: impl FnMut(&mut ObsRecord) -> bool) {
         let aligned = self.record_covariate_snapshots().is_some();
@@ -1758,9 +1820,74 @@ impl Subject {
             k
         });
         if aligned {
-            let mut k = kept.into_iter();
-            self.endpoint_covariates.retain(|_| k.next().unwrap_or(true));
+            let mut k = kept.iter();
+            self.endpoint_covariates.retain(|_| k.next().copied().unwrap_or(true));
         }
+        if self.record_rows.len() == kept.len() {
+            let mut k = kept.iter();
+            self.record_rows.retain(|_| *k.next().expect("`kept` is parallel to `record_rows`"));
+        } else {
+            self.record_rows.clear();
+        }
+        if self.endpoint_occasions.len() == kept.len() {
+            let mut k = kept.iter();
+            self.endpoint_occasions
+                .retain(|_| *k.next().expect("`kept` is parallel to `endpoint_occasions`"));
+        } else {
+            self.endpoint_occasions.clear();
+        }
+    }
+
+    /// The sdtab `OCC` of this subject's endpoint rows, given in order as `(CMT, engine
+    /// time, source row)` (#3586). A row that carries its data-file row (#3591) reads the
+    /// label of the record from that row, through [`Self::record_rows`]: exact, and one
+    /// map per subject. A row without one (an in-memory subject, a bundle written without
+    /// `ROW`), or whose data row holds a record on another CMT or engine time (rows from
+    /// another file layout than this population's), falls back to
+    /// [`Self::endpoint_occasion_at`]. `NaN` where no single label is found, like an
+    /// unlabelled Gaussian sample's.
+    pub(crate) fn endpoint_occasion_cells(
+        &self, rows: impl Iterator<Item = (usize, f64, Option<usize>)>,
+    ) -> Vec<f64> {
+        let n = self.obs_records.len();
+        // Each data row's record `(CMT, engine time, label)`; `None` marks a data row
+        // behind two records that differ in any of them.
+        let mut by_row: HashMap<usize, Option<(usize, f64, u32)>> = HashMap::new();
+        if self.endpoint_occasions.len() == n && self.record_rows.len() == n {
+            let records = self.obs_records.iter().zip(&self.endpoint_occasions);
+            for (&r, (rec, &occ)) in self.record_rows.iter().zip(records) {
+                let (cmt, t) = rec.cmt_and_time();
+                let cell = by_row.entry(r).or_insert(Some((cmt, t, occ)));
+                if *cell != Some((cmt, t, occ)) {
+                    *cell = None;
+                }
+            }
+        }
+        rows.map(|(cmt, t, row)| match row.filter(|_| !by_row.is_empty()).map(|r| by_row.get(&r)) {
+            Some(Some(Some((c, u, occ)))) if (*c, *u) == (cmt, t) => Some(*occ),
+            Some(Some(Some(_))) | None => self.endpoint_occasion_at(cmt, t),
+            Some(_) => None,
+        })
+        .map(|occ| occ.map_or(f64::NAN, f64::from))
+        .collect()
+    }
+
+    /// The occasion label of the endpoint record on `cmt` at engine time `t`, from
+    /// [`Self::endpoint_occasions`] (#3586). `None`, like an unlabelled Gaussian sample's,
+    /// when the labels do not line up with the records, when no record matches, or when
+    /// two matching records carry different labels.
+    pub(crate) fn endpoint_occasion_at(&self, cmt: usize, t: f64) -> Option<u32> {
+        if self.endpoint_occasions.len() != self.obs_records.len() {
+            return None;
+        }
+        let mut labels = self
+            .obs_records
+            .iter()
+            .zip(&self.endpoint_occasions)
+            .filter(|(r, _)| r.cmt_and_time() == (cmt, t))
+            .map(|(_, &occ)| occ);
+        let first = labels.next()?;
+        labels.all(|occ| occ == first).then_some(first)
     }
 
     /// The covariate map record `r` of [`Self::obs_records`] is evaluated with: its own
@@ -1799,6 +1926,18 @@ impl Subject {
         written_time(&self.obs_times, &self.obs_raw_times, j)
     }
 
+    /// The data-file row of observation `j` ([`Self::obs_rows`]); `None` for an
+    /// in-memory subject.
+    pub fn obs_row(&self, j: usize) -> Option<usize> {
+        self.obs_rows.get(j).copied()
+    }
+
+    /// The data-file row of record `r` of [`Self::obs_records`] ([`Self::record_rows`]);
+    /// `None` for an in-memory subject.
+    pub fn record_row(&self, r: usize) -> Option<usize> {
+        self.record_rows.get(r).copied()
+    }
+
     /// The `TIME` `[individual_parameters]` (and a kappa `weight`) reads at observation
     /// `j`: the TIME as written, as NONMEM's `$PK` sees it (#1969). The same value as
     /// [`Subject::readout_time`]; the engines keep ordering and integrating on
@@ -1822,6 +1961,100 @@ impl Subject {
     /// with none, the engine clock is the written clock.
     pub(crate) fn param_time_at(&self, engine_t: f64) -> f64 {
         period_written_time(&self.reset_period_times, engine_t)
+    }
+
+    /// Engine minus written time over the segment that starts at engine time `t_start`
+    /// (#1978): the offset the `[odes]` RHS subtracts from its clock to read `TIME` as
+    /// written ([`TIME_OFFSET_SLOT`]), that of the latest [`Self::reset_period_times`] row at
+    /// or before `t_start` ([`Self::param_time_at`]'s offset, taken exactly). Taken at the
+    /// segment's start, never its end: a segment never spans a reset row, and a reset row at
+    /// its end belongs to the next period. Exactly `0.0` before the first shifted row and for
+    /// a subject with none.
+    ///
+    /// Generic so a walk can ask it at a time that moves with a lag: the comparison with
+    /// each row goes through the branch API, so a recording type guards the row order
+    /// instead of reading the time's value (which fails the recording, #2786).
+    pub(crate) fn segment_time_offset<T: crate::sens::num::PkNum>(&self, t_start: T) -> f64 {
+        use crate::sens::num::BranchCmp::Le;
+        let table = &self.reset_period_times;
+        let after = table.partition_point(|&(e, _)| T::from_f64(e).br_cmp(Le, t_start));
+        after.checked_sub(1).map_or(0.0, |i| table[i].0 - table[i].1)
+    }
+
+    /// The restart period holding `t`: `[latest restart ≤ t, next restart)`, `(−∞, +∞)` for a
+    /// subject with none (#3612). A reset that restarts `TIME` starts a new dose history for
+    /// `TAFD` and `TAD`, so both read only the doses of this period. A restart row belongs to
+    /// the period it opens, as in [`Self::segment_time_offset`]; dose membership is by record
+    /// time ([`Self::in_period`]). Generic: compares through the branch API, as that does.
+    pub(crate) fn period_bounds<T: crate::sens::num::PkNum>(&self, t: T) -> (f64, f64) {
+        use crate::sens::num::BranchCmp::Le;
+        let r = &self.restart_times;
+        debug_assert!(
+            r.iter().all(|x| self.reset_times.contains(x)),
+            "every restart is a reset row: {r:?} vs {:?}",
+            self.reset_times
+        );
+        let after = r.partition_point(|&e| T::from_f64(e).br_cmp(Le, t));
+        (
+            after.checked_sub(1).map_or(f64::NEG_INFINITY, |i| r[i]),
+            r.get(after).copied().unwrap_or(f64::INFINITY),
+        )
+    }
+
+    /// Whether dose `d` belongs to the restart period `bounds` ([`Self::period_bounds`]).
+    pub(crate) fn in_period(bounds: (f64, f64), d: &DoseEvent) -> bool {
+        bounds.0 <= d.time && d.time < bounds.1
+    }
+
+    /// The doses of `t`'s restart period with their lags (a lag `lags` does not hold reads
+    /// `zero`), the dose history `TAD` reads there (#3611). Borrowed unchanged for a subject
+    /// with no restart, so every reader is bit for bit as before.
+    pub(crate) fn period_doses<'a, L: Clone>(
+        &'a self, t: f64, lags: &'a [L], zero: L,
+    ) -> (std::borrow::Cow<'a, [DoseEvent]>, std::borrow::Cow<'a, [L]>) {
+        use std::borrow::Cow;
+        if self.restart_times.is_empty() {
+            return (Cow::Borrowed(&self.doses), Cow::Borrowed(lags));
+        }
+        let b = self.period_bounds(t);
+        let (doses, lags) = self
+            .doses
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| Self::in_period(b, d))
+            .map(|(i, d)| (d.clone(), lags.get(i).cloned().unwrap_or_else(|| zero.clone())))
+            .unzip();
+        (Cow::Owned(doses), Cow::Owned(lags))
+    }
+
+    /// Whether an observation falls in a dose history with no dose (#3612): the subject's
+    /// first period, or a restart period, with an observation and no dose. `TAFD` and `TAD`
+    /// have no value there.
+    pub(crate) fn observes_a_dose_free_period(&self) -> bool {
+        std::iter::once(f64::NEG_INFINITY).chain(self.restart_times.iter().copied()).any(|start| {
+            let b = self.period_bounds(start);
+            self.obs_times.iter().any(|&t| b.0 <= t && t < b.1)
+                && !self.doses.iter().any(|d| Self::in_period(b, d))
+        })
+    }
+
+    /// The `TAFD` anchor the `[odes]` RHS reads at `t`: the first dose of `t`'s restart period
+    /// (#3612), `NaN` when it has none (a dose-free subject, or a washout period). The
+    /// subject's first dose for a subject with no restart. Constant within a period, so it
+    /// changes only at a restart row, which is already a segment break.
+    pub(crate) fn segment_tafd_anchor<T: crate::sens::num::PkNum>(&self, t: T) -> f64 {
+        let b = self.period_bounds(t);
+        let first = self
+            .doses
+            .iter()
+            .filter(|d| Self::in_period(b, d))
+            .map(|d| d.time)
+            .fold(f64::INFINITY, f64::min);
+        if first.is_finite() {
+            first
+        } else {
+            f64::NAN
+        }
     }
 
     /// The `TIME` `[individual_parameters]` reads at dose `k`: its own row's
@@ -1943,17 +2176,43 @@ impl Subject {
     /// row's `PRED` comes from (#3422). Never negative.
     pub(crate) fn time_after_dose_at_or_before(&self, j: usize) -> f64 {
         match self.obs_times.get(j) {
-            Some(&obs_t) => self.data_tad_at(obs_t, DataTadTie::RecordOrder),
+            Some(&obs_t) => self.sdtab_tad_at(obs_t),
             None => f64::NAN,
         }
     }
 
+    /// The sdtab `TAD` fallback at engine time `t`, the kernel of
+    /// [`Self::time_after_dose_at_or_before`]. A binary or count record reads it at its
+    /// own engine time, which the reader moves at a co-timed dose as it moves a
+    /// Gaussian sample (#2568), so both rows at one record position carry the same
+    /// value (#3586).
+    pub(crate) fn sdtab_tad_at(&self, t: f64) -> f64 {
+        self.data_tad_at(t, DataTadTie::RecordOrder)
+    }
+
+    /// The sdtab `TAFD` at engine time `t`: time after the first dose of the occasion
+    /// holding `t` ([`Self::occasion_first_dose_time`]), `NaN` when that occasion has no
+    /// dose. Negative before the occasion's first dose. The one source of the column for
+    /// Gaussian and discrete rows, and of ferx-core's `tafd_tad_for_subject` (#3586).
+    pub(crate) fn sdtab_tafd_at(&self, t: f64) -> f64 {
+        let first_dose = self.occasion_first_dose_time(t);
+        if first_dose.is_finite() {
+            t - first_dose
+        } else {
+            f64::NAN
+        }
+    }
+
     /// The one data-TAD kernel behind both conventions. `tie` decides which
-    /// doses at or near the observation's time count; see [`DataTadTie`].
+    /// doses at or near the observation's time count; see [`DataTadTie`]. Only the doses
+    /// of `obs_t`'s restart period count (#3611): `NaN` before that period's first dose,
+    /// as before a subject's.
     fn data_tad_at(&self, obs_t: f64, tie: DataTadTie) -> f64 {
+        let start = self.period_bounds(obs_t).0;
         let last_eff = self
             .doses
             .iter()
+            .filter(|d| d.time >= start)
             .filter(|d| match tie {
                 DataTadTie::RecordOrder => d.time <= obs_t,
                 DataTadTie::DoseGroup if d.ss => d.time <= obs_t,
@@ -4747,6 +5006,17 @@ pub enum ObsRecord {
 }
 
 impl ObsRecord {
+    /// The record's CMT and engine time (an interval-censored event's right bound).
+    pub(crate) fn cmt_and_time(&self) -> (usize, f64) {
+        match self {
+            #[cfg(feature = "survival")]
+            ObsRecord::Event { cmt, time, .. } => (*cmt, *time),
+            ObsRecord::DiscreteState { cmt, time, .. } | ObsRecord::Count { cmt, time, .. } => {
+                (*cmt, *time)
+            }
+        }
+    }
+
     /// The CMT the row was routed to — the same value for every variant.
     #[cfg(feature = "survival")]
     pub(crate) fn cmt(&self) -> usize {
@@ -6211,7 +6481,13 @@ impl CompiledModel {
     /// predictions integrated at the model file's value, with nothing to say the two differ.
     /// Sync an owned model when both paths have to agree.
     ///
-    /// One asymmetry to know when reading the two together: this stamps all six fields
+    /// That includes a fit that set no `ode_abstol`, which runs at a value scaled to its data
+    /// (#2960). Its ODE settings are `FitResult::scoring_settings`: pass
+    /// `scoring.ode_options(&parsed.fit_options)`
+    /// ([`ScoringSettings::ode_options`](crate::estimation::population_check::ScoringSettings::ode_options))
+    /// here before predicting or simulating from the fit (#3565).
+    ///
+    /// One asymmetry to know when reading the two together: this stamps all its fields
     /// unconditionally, so an `opts` field left at the `FitOptions` default overwrites a model
     /// file that pinned one — the opposite of the override's "a default reads as no opinion"
     /// rule. That is why the R wrapper builds `opts` from the parsed `[fit_options]` and merges
@@ -6220,6 +6496,7 @@ impl CompiledModel {
         if let Some(ode) = self.ode_spec.as_mut() {
             ode.solver_opts.reltol = opts.ode_reltol;
             ode.solver_opts.abstol = opts.ode_abstol;
+            ode.solver_opts.abstol_pinned = opts.sets_ode_abstol();
             ode.solver_opts.max_steps = opts.ode_max_steps;
             ode.solver_opts.method = opts.ode_method;
             ode.solver_opts.stiff_abort_after = opts.ode_stiff_abort_after;
@@ -6674,9 +6951,9 @@ impl CompiledModel {
     ///   2. On the ODE engine, a compartment-indexed `ALAGn`/`LAGTIMEn` (#369)
     ///      is not a canonical PK name, so `ode_param_slots` gives it an ordinary
     ///      structural slot that `pk_indices` cannot identify; it is found by
-    ///      scanning `indiv_param_names`. (On the analytical engine an unbound
-    ///      `ALAGn` is rejected at parse time, and one bound via `lagtime=` /
-    ///      `alag=` is covered by route 1.)
+    ///      scanning `indiv_param_names`. On the analytical engine `ALAG1` is the
+    ///      bare slot (route 1) and an `ALAGn`, n ≥ 2, takes a spare slot recorded
+    ///      in the dose-attribute map (#3620).
     ///
     ///   3. A numeric **literal** on the analytical line (`lagtime=0.5`) writes
     ///      the slot with no variable behind it, so `pk_indices` cannot record
@@ -6714,28 +6991,38 @@ impl CompiledModel {
     /// by a declared parameter (`pk_indices`) or by a literal on the `pk(...)`
     /// line (`const_pk_slots`).
     fn routes_lag_slot(&self) -> bool {
-        self.pk_indices.contains(&PK_IDX_LAGTIME)
-            || self.indiv_param_partials.const_pk_slots().contains(&PK_IDX_LAGTIME)
+        self.routes_slot(PK_IDX_LAGTIME)
     }
 
-    /// Route 2 of [`Self::has_lagtime`] / [`Self::has_bioavailability`]: an ODE
-    /// model declaring a compartment-indexed `ALAGn`/`LAGTIMEn`/`Fn` (#369). Only
-    /// the ODE engine routes those; `ode_param_slots` gives them ordinary
-    /// structural slots, so they are recognised by name. With `cmt = Some(c)` only
-    /// the entry indexed for 1-based `c` counts ([`Self::has_lagtime_on_cmt`]).
+    /// Whether PK slot `slot` is written, by a declared parameter (`pk_indices`) or by a
+    /// literal on the `pk(...)` line (`const_pk_slots`).
+    pub(crate) fn routes_slot(&self, slot: usize) -> bool {
+        self.pk_indices.contains(&slot)
+            || self.indiv_param_partials.const_pk_slots().contains(&slot)
+    }
+
+    /// Route 2 of [`Self::has_lagtime`] / [`Self::has_bioavailability`]: a
+    /// compartment-indexed `ALAGn`/`LAGTIMEn`/`Fn` (#369). An ODE model gives them
+    /// ordinary structural slots, so they are recognised by name; an analytical model
+    /// routes `F{n}`/`ALAG{n}` (n ≥ 2) to spare slots recorded in its map (#3620). With
+    /// `cmt = Some(c)` only the entry indexed for 1-based `c` counts
+    /// ([`Self::has_lagtime_on_cmt`]).
     fn has_indexed_dose_attr(&self, attr: DoseAttr, cmt: Option<usize>) -> bool {
-        self.ode_spec.is_some()
-            && (self.indiv_param_names.iter().any(|n| {
-                matches!(
-                    DoseAttr::from_indexed_name(n),
-                    Some((a, indexed_cmt)) if a == attr && cmt.is_none_or(|c| c == indexed_cmt)
-                )
-            }) || self.ode_spec.as_ref().is_some_and(|o| match cmt {
-                // An entry the parser registered without the name (a per-route `lag=` on a
-                // lone zero-order compartment is its `ALAG{c}`, #2786).
-                None => o.dose_attr_map.has_indexed_attr(attr),
-                Some(c) => o.dose_attr_map.indexed_slot(attr, c).is_some(),
-            }))
+        // An entry the parser registered without the name (a per-route `lag=` on a lone
+        // zero-order compartment is its `ALAG{c}`, #2786; an analytical `F{n}`).
+        let map = self.active_dose_attr_map();
+        let in_map = match cmt {
+            None => map.has_indexed_attr(attr),
+            Some(c) => map.indexed_slot(attr, c).is_some(),
+        };
+        in_map
+            || (self.ode_spec.is_some()
+                && self.indiv_param_names.iter().any(|n| {
+                    matches!(
+                        DoseAttr::from_indexed_name(n),
+                        Some((a, indexed_cmt)) if a == attr && cmt.is_none_or(|c| c == indexed_cmt)
+                    )
+                }))
     }
 
     /// True when any built-in absorption input-rate forcing carries a per-route
@@ -6752,14 +7039,14 @@ impl CompiledModel {
 
     /// Compartment-scoped variant of [`Self::has_lagtime`]: true only when a
     /// lag actually resolves for a dose into 1-based `cmt` — a bare
-    /// `LAGTIME`/`ALAG` (which, per [`DoseAttrMap::lagtime`]'s fallback, applies
-    /// to every compartment lacking its own indexed override) or an
-    /// `ALAG{cmt}`/`LAGTIME{cmt}` indexed specifically for this compartment.
-    /// Unlike `has_lagtime`, a lag declared on a *different* compartment
-    /// (`ALAG2` while `cmt` is 1) does not count — used to scope the SS+lag
+    /// `LAGTIME`/`ALAG` for compartment 1 (the bare lag is `ALAG1`, never another
+    /// compartment's, `takes_bare_dose_attrs`, #3620) or an `ALAG{cmt}`/`LAGTIME{cmt}`
+    /// indexed specifically for this compartment. Unlike `has_lagtime`, a lag declared
+    /// on a *different* compartment does not count — used to scope the SS+lag
     /// rejection (#719 gap 1) to the actual SS-dosed compartment.
     pub fn has_lagtime_on_cmt(&self, cmt: usize) -> bool {
-        self.routes_lag_slot() || self.has_indexed_dose_attr(DoseAttr::Lag, Some(cmt))
+        (takes_bare_dose_attrs(cmt) && self.routes_lag_slot())
+            || self.has_indexed_dose_attr(DoseAttr::Lag, Some(cmt))
     }
 
     /// True when the model wires in a bioavailability `F`/`Fn` parameter (on
@@ -6767,8 +7054,8 @@ impl CompiledModel {
     /// `pk_indices` when `f=` binds it on the analytical `[structural_model]`
     /// line, or when an ODE / compartment-free model declares a bare `F`
     /// (`ode_param_slots` routes the canonical name to that slot); a
-    /// compartment-indexed `Fn` routes on the ODE engine only and is found by
-    /// name. An analytical `F` declared without an `f=` binding is never applied
+    /// compartment-indexed `Fn` is found by name (ODE) or in the analytical
+    /// dose-attribute map (#3620). An analytical `F` declared without an `f=` binding is never applied
     /// and is not a bioavailability here (#1359). A literal `f=0.8` is not one
     /// either, deliberately: unlike the lag (route 3 of [`Self::has_lagtime`]) a
     /// constant `F` is read off the slot by both the production predictor and the
@@ -6987,6 +7274,19 @@ impl CompiledModel {
     /// `[derived]`-only name is not a required column.
     pub(crate) fn derived_reads(&self) -> &[String] {
         &self.indiv_param_partials.derived_reads
+    }
+
+    /// The covariates the model reads that cannot reach a Gaussian prediction or error
+    /// model: read only by endpoint blocks or by `[individual_parameters]` statements no
+    /// live Gaussian read reaches (#3621 review rounds 3 to 6).
+    pub(crate) fn non_gaussian_covariates(&self) -> &[String] {
+        &self.indiv_param_partials.non_gaussian_covariates
+    }
+
+    /// The `ode_template` the model was written with (`one_cpt_oral`), `None` for a model
+    /// written as `pk`, `[odes]` or an algebraic prediction (#3621).
+    pub(crate) fn ode_template_name(&self) -> Option<&str> {
+        self.indiv_param_partials.ode_template_name.as_deref()
     }
 
     /// `(derived column, name)` for each `[derived]` read only the data can resolve
@@ -7213,6 +7513,12 @@ pub struct DiscreteObsDiagnostic {
     pub cmt: usize,
     /// Raw data TIME (joins back to the input CSV).
     pub time: f64,
+    /// The record's engine time: the internal (occasion-shifted) clock, after the
+    /// reader's record-order move at a co-timed dose (#2568). The sdtab `TAD` and
+    /// `TAFD` of the row are read at it (#3586). `NaN` when unknown (a `.fitrx` bundle
+    /// written before #3586), and then both cells are blank.
+    #[serde(default = "nan_f64")]
+    pub model_time: f64,
     /// Observed outcome (the 0/1 DV for a binary endpoint).
     pub dv: f64,
     /// Population prediction `P(Y = 1)` at η = 0.
@@ -7222,6 +7528,10 @@ pub struct DiscreteObsDiagnostic {
     /// Standardized (Pearson) residual `(y − p)/√(p(1−p))` at the EBE. NaN at a
     /// degenerate `p ∈ {0,1}`, where it is undefined.
     pub iwres: f64,
+    /// 1-based data-file row of the record (#3591), the sdtab `ROW`; `None` for an
+    /// in-memory subject or a bundle written without the column.
+    #[serde(default)]
+    pub row: Option<usize>,
 }
 
 /// One time-to-event record's post-fit residuals at the subject's EBE (#901), in the
@@ -7245,6 +7555,12 @@ pub struct TteObsDiagnostic {
     pub cmt: usize,
     /// Data TIME as written (joins back to the input CSV).
     pub time: f64,
+    /// The record's engine time, as [`DiscreteObsDiagnostic::model_time`]: the sdtab
+    /// `TAD` and `TAFD` of the row are read at it (#3586). For an interval-censored record
+    /// it is the right bound, the time `time` writes. `NaN` when unknown (a `.fitrx`
+    /// bundle written before #3586).
+    #[serde(default = "nan_f64")]
+    pub model_time: f64,
     /// Event indicator `δ`: 1 for an event, 0 for a right censor, NaN for an
     /// interval-censored record.
     pub dv: f64,
@@ -7270,11 +7586,14 @@ pub struct TteObsDiagnostic {
     /// serialised before #1889, which reads back as NaN.
     #[serde(default = "nan_f64")]
     pub npde: f64,
+    /// 1-based data-file row of the record (#3591), the sdtab `ROW`; `None` for an
+    /// in-memory subject, or a bundle or value written without it.
+    #[serde(default)]
+    pub row: Option<usize>,
 }
 
-/// Serde default of an optional score: NaN, "not computed". The derive default of an
-/// `f64` is `0.0`, a valid-looking score.
-#[cfg(feature = "survival")]
+/// Serde default of an optional score or time: NaN, "not computed". The derive default
+/// of an `f64` is `0.0`, a valid-looking score, and a time that would give a wrong `TAD`.
 pub fn nan_f64() -> f64 {
     f64::NAN
 }
@@ -7345,6 +7664,17 @@ pub struct SubjectResult {
     /// blocks exist. Empty if those conditions are not met; output.rs falls back to
     /// a lagtime=0 approximation in that case (correct for the common case).
     pub per_obs_tad: Vec<f64>,
+    /// The lag-aware `TAD` of each [`Self::discrete_rows`] entry, parallel to it, from the
+    /// same engine as [`Self::per_obs_tad`] at the row's `model_time` (#3586). Empty when
+    /// that pass did not run (no lag time, `[derived]` or `[output]`), and output.rs then
+    /// reads the same fallback as for a Gaussian row. Each row kind is gated on its own
+    /// vector: a fit with no Gaussian rows has `per_obs_tad` empty and this one filled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_discrete_tad: Vec<f64>,
+    /// [`Self::per_discrete_tad`] for [`Self::tte_rows`] (#3586).
+    #[cfg(feature = "survival")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_tte_tad: Vec<f64>,
     /// Full compartment state vector at each observation time. For ODE models this
     /// is the raw solver state `u[i]` in whatever units the ODE defines (typically
     /// amounts for standard PK ODEs). For SDE models (`[diffusion]` block), these are
@@ -8012,6 +8342,11 @@ pub enum WarningCode {
     /// reported fit uses whichever EBE set scores the lowest objective, so the number is
     /// the best of the candidates, not a coin flip.
     EbeStartDependent,
+    /// Subjects' EBEs at the final parameters were certified where the inner search stalled at
+    /// a large gradient that no stall escape checked: a kink the search could not
+    /// cross on a non-smooth individual objective (#3205). Distinct from
+    /// [`WarningCode::EbeStartDependent`]: no second start was compared.
+    EbeNotStationary,
     /// One or more THETA estimates have a large relative standard error — poorly
     /// estimated / imprecise parameters.
     InflatedRse,
@@ -8129,6 +8464,7 @@ impl WarningCode {
             WarningCode::InitNotRepresentable => "init_not_representable",
             WarningCode::StalledAtInit => "stalled_at_init",
             WarningCode::EbeStartDependent => "ebe_start_dependent",
+            WarningCode::EbeNotStationary => "ebe_not_stationary",
             WarningCode::InflatedRse => "inflated_rse",
             WarningCode::HighCorrelation => "high_correlation",
             WarningCode::DataQuality => "data_quality",
@@ -8360,6 +8696,9 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // claim on substrings like "shrinkage" (`eta_shrinkage`, whose category drives
         // a different user action entirely) and "converge".
         (WarningSeverity::Warning, WarningCode::EbeStartDependent)
+    } else if lower.contains("w_ebe_not_stationary") {
+        // #3205: matched on its token, like the arm above, ahead of the prose arms.
+        (WarningSeverity::Warning, WarningCode::EbeNotStationary)
     } else if lower.contains("w_cov_analytic_salvage") {
         // #1514: the covariance step assembled the exact analytic R-matrix for most of the
         // population and finite-differenced the terms of the subjects outside its scope.
@@ -8518,6 +8857,12 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // and `ferx-r`'s `ferx_get_warnings()` already has remediation guidance keyed
         // on `data_quality`. That arm serves several unrelated inputs, so a test
         // asserting only the category asserts almost nothing — assert the token.
+        (WarningSeverity::Warning, WarningCode::DataQuality)
+    } else if lower.contains("w_obs_cmt_unread") || lower.contains("w_obs_cmt_not_predicted") {
+        // #3621: the mirror of `w_per_cmt_unmatched` — observations on several
+        // compartments predicted by one output, or on a `pk` compartment the closed form
+        // does not predict. A token arm for the same reason, and
+        // `DataQuality` for the same reason: the advice is about what the dataset holds.
         (WarningSeverity::Warning, WarningCode::DataQuality)
     } else if lower.starts_with("w_covariate_missing") {
         // #2041: a covariate column with no value for some subjects. A token arm
@@ -9820,8 +10165,9 @@ pub struct FitResult {
     /// packed coordinate per η) or a full Cholesky block (`block_omega`, a
     /// lower triangle) — the packed layout of `covariance_matrix`, which the
     /// result otherwise does not record. `None` on hand-built results; consumers that need
-    /// the layout (`crate::natural_scale_covariance`) then leave the matrix as
-    /// stored rather than guess it from the matrix size.
+    /// the layout (`crate::natural_scale_covariance`) then never guess it from the matrix
+    /// size: they read the matrix as stored only where every block off-diagonal is zero
+    /// (exact there), and give up otherwise (#3605).
     #[serde(default)]
     pub omega_is_diagonal: Option<bool>,
     /// The same for the IOV κ block (`omega_iov`): `Some` when the fit has
@@ -10155,21 +10501,30 @@ pub struct FitOptions {
     /// unaffected — an alternate seed that reconverges to the same mode is not
     /// accepted — so `0` and the untriggered subjects stay bit-identical.
     pub inner_restarts: usize,
-    /// Restart every inner EBE solve from a small kick of each informative coordinate and keep a
-    /// lower mode (`[fit_options] inner_kick`, #3159). **Default `false`.** A clipped prediction
-    /// (`if (x - TH < 0) 0 else x - TH`) makes a second local minimum of a subject's individual
-    /// objective a barrier away from the first, which no descent from the first reaches; the
-    /// kicks do (at most 16 coordinates, two descents of at most 12 iterations each, per
-    /// subject and solve). A subject with one mode ends where it started. The search's solves
-    /// kick too: kicked in the final pass only, the #833 recovery reported the search's unkicked
-    /// EBEs, which score lower on OFV. The kicks run whether or not the model has a kink
-    /// (measured 2-20× on four fast ODE examples without one), so turn it on only for a model
-    /// with a clipped or thresholded prediction. It also turns on the stall escape for every
-    /// model: a stall at ‖∇‖ ≥ 1 is checked by gradient sampling, and left along the valley when
-    /// the sampled gradients' hull excludes zero. Without it the escape runs only on a model whose
-    /// prediction has a kink ([`CompiledModel::prediction_has_kink`], #3210), since a smooth ODE
-    /// objective stalls there too.
-    pub inner_kick: bool,
+    /// When an inner EBE solve restarts from a small kick of each informative coordinate and
+    /// keeps a lower mode (`[fit_options] inner_kick = auto | true | false`, #3159, #3219).
+    /// **Default [`InnerKick::Auto`].** A clipped prediction (`if (x - TH < 0) 0 else x - TH`)
+    /// makes a second local minimum of a subject's individual objective a barrier away from
+    /// the first, which no descent from the first reaches; the kicks do (at most 16
+    /// coordinates, two descents of at most 12 iterations each, per subject and solve). A
+    /// subject with one mode ends where it started.
+    ///
+    /// - `auto` kicks on a model whose prediction has a kink
+    ///   ([`CompiledModel::prediction_has_kink`], #3210) when the inner gradient is analytic,
+    ///   except in the OFV settlement check's re-score passes (#2994). On every other model
+    ///   it is `false`, bit for bit. On a flagged model the reported EBE can be the lower mode,
+    ///   so the OFV can move against `false`.
+    /// - `true` kicks in every solve that reads `inner_kick`, on every model (measured 2-20×
+    ///   on four fast ODE examples without a kink), and turns the stall escape on for every
+    ///   model. Solves that do not read it yet: #3395.
+    /// - `false` never kicks. The stall escape still runs on a flagged model.
+    ///
+    /// The search's solves kick too: kicked in the final pass only, the #833 recovery reported
+    /// the search's unkicked EBEs, which score lower on OFV. The stall escape checks a stall
+    /// at ‖∇‖ ≥ 1 by gradient sampling and leaves along the valley when the sampled
+    /// gradients' hull excludes zero; it runs on a flagged model under every value, since a
+    /// smooth ODE objective stalls there too.
+    pub inner_kick: InnerKick,
     /// Size of the inner multi-start's quasi-random screen (`[fit_options] inner_screen`,
     /// default `100`; set `0` to disable, #2013). Runs inside the cold multi-start
     /// [`inner_restarts`](Self::inner_restarts) gates, before its per-coordinate scan, so it
@@ -10230,7 +10585,8 @@ pub struct FitOptions {
     /// opinion" and yields to a model file that pinned one (#1212).
     pub ode_reltol: f64,
     /// RK45 ODE solver absolute tolerance (`[fit_options] ode_abstol`).
-    /// Default `1e-6`. See [`FitOptions::ode_reltol`].
+    /// Default `1e-6`, which `fit()` scales down when the observations or doses are smaller
+    /// than 1 and the user did not set the key (#2960). See [`FitOptions::ode_reltol`].
     pub ode_abstol: f64,
     /// RK45 ODE solver maximum step count per integration segment
     /// (`[fit_options] ode_max_steps`). Default `10000`. Raise if a tight
@@ -10362,7 +10718,7 @@ pub struct FitOptions {
     /// Read by nothing. It was never a `[fit_options]` key, and no optimizer takes its
     /// L-BFGS history length from it. The field goes at the next minor release, with
     /// `gn_lambda` (#1841).
-    #[deprecated(since = "0.4.1", note = "never read; removed at the next minor release (#1841)")]
+    #[deprecated(since = "0.5.0", note = "never read; removed at the next minor release (#1841)")]
     pub lbfgs_memory: usize,
     /// Run a gradient-free global pre-search (NLopt GN_CRS2_LM) before local optimization.
     pub global_search: bool,
@@ -10628,7 +10984,7 @@ pub struct FitOptions {
     /// `[fit_options]` key is still parsed and draws a warning (#1841); the key and this
     /// field go at the next minor release.
     #[deprecated(
-        since = "0.4.1",
+        since = "0.5.0",
         note = "has no effect: Gauss-Newton has used a trust region since 0.1.0; \
                 the field is removed at the next minor release (#1841)"
     )]
@@ -11101,7 +11457,7 @@ impl Default for FitOptions {
             // One Ω-scaled restart pass; only accepts a strictly-lower mode. See
             // `FitOptions::inner_restarts`.
             inner_restarts: 1,
-            inner_kick: false,
+            inner_kick: InnerKick::Auto,
             // #2013; see `FitOptions::inner_screen`.
             inner_screen: 100,
             // #2095; see `FitOptions::inner_twin_seed`.
@@ -11537,6 +11893,67 @@ impl MstepOptimizer {
     }
 }
 
+/// When an inner EBE solve runs the second-mode kicks, set via `[fit_options] inner_kick`
+/// (#3159, #3219); see [`FitOptions::inner_kick`]. Serialised as its token (`auto` / `true` /
+/// `false`). A record written before #3219 holds a bool, read as `true` → `Always`,
+/// `false` → `Never`. `Default` is `Never`, what a record without the key reads (its fit never
+/// kicked) and the historical solve; [`FitOptions::default`] sets `Auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+pub enum InnerKick {
+    /// Kick on a model whose prediction has a flagged kink, on the analytic inner gradient,
+    /// except in the passes that re-score a fit at fixed parameters. The option's default.
+    #[serde(rename = "auto")]
+    Auto,
+    /// Kick in every solve that reads `inner_kick`, on every model.
+    #[serde(rename = "true")]
+    Always,
+    /// Never kick.
+    #[default]
+    #[serde(rename = "false")]
+    Never,
+}
+
+/// The bool a `[fit_options]` token spells: `true t yes 1 on` / `false f no 0 off`, in any case.
+/// The one list every bool option and [`InnerKick`] read.
+pub(crate) fn bool_token(token: &str) -> Option<bool> {
+    match token.to_lowercase().as_str() {
+        "true" | "t" | "yes" | "1" | "on" => Some(true),
+        "false" | "f" | "no" | "0" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+impl InnerKick {
+    /// The value an `inner_kick` token names: `auto`, or any spelling of a bool
+    /// ([`bool_token`]), in any case.
+    pub(crate) fn from_token(token: &str) -> Option<Self> {
+        if token.eq_ignore_ascii_case("auto") {
+            return Some(Self::Auto);
+        }
+        bool_token(token).map(|b| if b { Self::Always } else { Self::Never })
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for InnerKick {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Recorded {
+            Bool(bool),
+            Token(String),
+        }
+        match Recorded::deserialize(d)? {
+            Recorded::Bool(true) => Ok(Self::Always),
+            Recorded::Bool(false) => Ok(Self::Never),
+            Recorded::Token(t) => Self::from_token(&t).ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "inner_kick: expected auto, true or false, got {t:?}"
+                ))
+            }),
+        }
+    }
+}
+
 /// Inner-loop (EBE) optimizer, set via `[fit_options] inner_optimizer`. Lets the
 /// user pin the per-subject solver explicitly instead of the size-based default.
 /// Serialised as its `[fit_options]` token (`auto` / `bfgs` / `lbfgs` /
@@ -11894,16 +12311,24 @@ impl FitOptions {
         self.gradient_method == GradientMethod::Fd
     }
 
+    /// Whether the `ode_abstol` key was set explicitly, at any value (#2960).
+    pub(crate) fn sets_ode_abstol(&self) -> bool {
+        self.user_set_keys.iter().any(|k| k == "ode_abstol")
+    }
+
     /// The ODE solver fields this caller moved away from their defaults (#1212), armed by
     /// [`fit`](crate::fit) for the run and merged over the spec's parse-time
     /// `OdeSpec::solver_opts`. A field is carried only when it differs from
     /// [`FitOptions::default`] (equal to [`OdeSolverOptions::default`](crate::ode::OdeSolverOptions),
     /// pinned by a test), so a model file's pinned tolerance wins over an untouched field.
+    /// `ode_abstol` is also carried when its key was set, at whatever value (#2960): a caller
+    /// who names `1e-6` gets it over a model file that pinned something else.
     pub(crate) fn ode_solver_override(&self) -> crate::ode::solver::OdeSolverOverride {
         let d = Self::default();
         crate::ode::solver::OdeSolverOverride {
             reltol: (self.ode_reltol != d.ode_reltol).then_some(self.ode_reltol),
-            abstol: (self.ode_abstol != d.ode_abstol).then_some(self.ode_abstol),
+            abstol: (self.ode_abstol != d.ode_abstol || self.sets_ode_abstol())
+                .then_some(self.ode_abstol),
             max_steps: (self.ode_max_steps != d.ode_max_steps).then_some(self.ode_max_steps),
             method: (self.ode_method != d.ode_method).then_some(self.ode_method),
             stiff_abort_after: (self.ode_stiff_abort_after != d.ode_stiff_abort_after)

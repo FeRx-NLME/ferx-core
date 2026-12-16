@@ -72,8 +72,10 @@ pub const INFUSION_EPS: f64 = 1e-12;
 /// **Invariant: `dedup (1e-15) ≤ EVENT_MATCH_TOL`, and a dose fires at one break
 /// within `EVENT_MATCH_TOL` and at no other** — enforced by the `seed_applied` /
 /// `applied` masks the rescanning loops carry, not by the tolerance. Which break:
-/// the last one at or before the event on every walk that applies a lag (#2532, #2534); the
-/// first one in the band on the adjoint's `integrate_g` and the EKF (see [`event_on_break`]).
+/// the last one at or before the event on every walk that applies a lag (#2532, #2534) and on
+/// the adjoint's `integrate_g` (#3595); the first one in the band on the EKF (see
+/// [`event_on_break`]). A reset has no mask, so it is matched one-sidedly instead
+/// ([`reset_on_break`]).
 ///
 /// #1186: a *derived* break (a route onset `dose.time + lag_cmt +
 /// lag_route`, an infusion end `dose.time + amt/rate`) is a multi-term float sum,
@@ -206,6 +208,29 @@ pub fn dedup_breaks_keeping_records(
     });
 }
 
+/// Merge a sorted break list's sub-`1e-15` neighbours, except a bit-distinct pair in which
+/// **either** time is a record (`is_record`), which both stay (#3595). For the walks that match
+/// events with [`event_on_break`] and read records with [`band_read_state`]: the dense hazard
+/// and threshold walks (`build_segment_break_times`) and the adjoint's `integrate_g`.
+///
+/// The reader puts a record listed before a co-timed dose at `t.next_down()` (#614, #1810),
+/// and a reset there with it. At or below `t = 8` that ULP is under `1e-15`, so the plain dedup
+/// merged the record's break into the dose's, the dose fired at the record's break, and the
+/// record read post-dose. Kept apart, every event in a band fires at the last break at or
+/// before it, so a record's break never carries a later event.
+///
+/// "Either", not "both" as in [`dedup_breaks_keeping_records`]: here the other time is an
+/// event, not a record. That helper keeps "both" because the adaptive driver refuses a record
+/// merged into a derived break, and that refusal depends on the merge.
+pub(crate) fn dedup_breaks_keeping_record_neighbours<T: crate::sens::num::PkNum>(
+    break_times: &mut Vec<T>, is_record: impl Fn(T) -> bool,
+) {
+    use crate::sens::num::BranchCmp::Eq;
+    break_times.dedup_by(|a, b| {
+        a.br_absdiff_lt(*b, 1e-15) && (a.br_cmp(Eq, *b) || !(is_record(*a) || is_record(*b)))
+    });
+}
+
 /// True when an event at `t_event` (dose arrival, SS seed, EVID=3/4 reset) is applied at the break
 /// `t_break`, whose successor is `t_next` (`f64::INFINITY` at the last break).
 ///
@@ -228,26 +253,45 @@ pub fn dedup_breaks_keeping_records(
 /// a lag: the static engine, `ode_predictions_with_states`, `apply_segment_boundary`, the
 /// adaptive driver and both frozen replays. Matched by the band alone, a dose listed after a
 /// trough that a lag arrival lands one ULP below fired at the arrival's break, and the trough
-/// read post-dose (#2534). The adjoint's `integrate_g` and the EKF still match by the band:
-/// they apply no lag (`plain_walk_subject_supported` routes a lag to the event-driven walk;
-/// the EKF ignores one under `W_SDE_LAGTIME`), and an infusion end or route onset there
-/// leaves the state unchanged, so [`band_read_state`] already reads the trough pre-dose.
-/// Resets go through it with the real `t_next` in `apply_segment_boundary` (#2141).
+/// read post-dose (#2534). The adjoint's `integrate_g` matches resets and dose arrivals the
+/// same way (#3595): it applies no lag, but a reset and a dose 1e-13 later have breaks of their
+/// own inside one band, and matched by the band alone the dose fired at the reset's break, so a
+/// read on the reset saw it. Its zero-order rate-off crossing goes through `reset_on_break`'s
+/// shape (#3602): a crossing has no apply-once mask, so it is one-sided as well. Its infusion
+/// windows are membership by containment within `INFUSION_EPS`, not an event match. The EKF
+/// matches its doses this way too (#3602), and bounds a break's records by the next break: it
+/// breaks at its first record, so a record one ULP below a dose owns a break whose band also
+/// takes the record at the dose.
+/// Resets go through it with the real `t_next`, one-sidedly ([`reset_on_break`]), in
+/// `apply_segment_boundary` (#2141) and `integrate_g`.
 #[inline]
 pub fn event_on_break(t_event: f64, t_break: f64, t_next: f64) -> bool {
     (t_event - t_break).abs() < EVENT_MATCH_TOL && t_event < t_next
 }
 
-/// The earliest EVID=3/4 reset time applied at the break `t_start` ([`event_on_break`] with
+/// True when an EVID=3/4 reset at `rt` is applied at the break `t_break`: [`event_on_break`],
+/// and **not before the reset** (`rt >= t_break`).
+///
+/// One-sided because a reset has no apply-once mask, unlike a dose (#1186). Matched by the
+/// symmetric band, a reset re-fired at every later break within [`EVENT_MATCH_TOL`] of it, so a
+/// dose that has a break of its own just after the reset was applied there and then wiped: the
+/// dose was lost for every later read (#3595). Never leaves a reset unapplied: the timeline's
+/// dedup keeps the earliest of a cluster, so some break lies in `[rt − 1e-15, rt]`.
+#[inline]
+pub fn reset_on_break(rt: f64, t_break: f64, t_next: f64) -> bool {
+    event_on_break(rt, t_break, t_next) && rt >= t_break
+}
+
+/// The earliest EVID=3/4 reset time applied at the break `t_start` ([`reset_on_break`] with
 /// successor `t_next`), or `+∞` when none is: a reset's share of [`band_read_state`]'s
-/// `first_event`. One spelling for every walk and its replay/dual twins; band-only walks pass
-/// `f64::INFINITY`.
+/// `first_event`. One spelling for every walk and its replay/dual twins; walks that do not bound
+/// an event by its successor pass `f64::INFINITY`, and a reset is still one-sided there.
 #[inline]
 pub fn earliest_reset_at_break(reset_times: &[f64], t_start: f64, t_next: f64) -> f64 {
     reset_times
         .iter()
         .copied()
-        .filter(|&rt| event_on_break(rt, t_start, t_next))
+        .filter(|&rt| reset_on_break(rt, t_start, t_next))
         .fold(f64::INFINITY, f64::min)
 }
 
@@ -674,7 +718,7 @@ where
 #[inline]
 pub fn ss_run_in_params(
     pk_params_flat: &[f64], pulse_at: f64,
-) -> [f64; crate::types::MAX_PK_PARAMS + 2] {
+) -> [f64; crate::types::EXT_PARAMS_LEN] {
     // `seed_ext_params` copies `min(len, MAX_PK_PARAMS)` and leaves the rest `NaN`, so a
     // short slice would turn what used to be an index panic inside the RHS into a silent
     // `NaN` `CL` — the loud-to-silent conversion this whole change exists to reverse.
@@ -2802,6 +2846,7 @@ pub fn jet_jacobian(
         p,
         t,
         anchor(crate::types::MAX_PK_PARAMS),
+        crate::parser::model_parser::time_offset(p),
         anchor(crate::types::MAX_PK_PARAMS + 1),
         clock,
         jac,
@@ -3397,9 +3442,14 @@ pub fn clamp_negative_predictions(readout: &OdeReadout, predictions: &mut [f64])
 /// steady-state** dose's pre-arrival window is different: the periodic fiction has a prior pulse and
 /// the referent is determined ([`crate::dosing::tad_referent`], #1126). Returns NaN only for a
 /// **dose-free** subject (the sdtab convention).
+///
+/// A reset that restarts `TIME` is a subject start for `TAD` (#3611): only the doses of
+/// `t_start`'s restart period count (`Subject::period_doses`), the fallback included, and a
+/// dose-free period reads `NaN`.
 #[inline]
 pub fn tad_anchor(subject: &Subject, dose_lagtimes: &[f64], t_start: f64) -> f64 {
-    tad_anchor_for(&subject.doses, dose_lagtimes, t_start)
+    let (doses, lags) = subject.period_doses(t_start, dose_lagtimes, 0.0);
+    tad_anchor_for(&doses, &lags, t_start)
 }
 
 /// The dose-list body of [`tad_anchor`], split out so an engine that holds only a `&[DoseEvent]`
@@ -3523,16 +3573,32 @@ pub fn dose_lagtimes_reading(
 /// each segment boundary. Readout-only callers (the TTE hazard derivative) do not
 /// own that walk, so they must derive both anchors from the same dose-time helpers
 /// instead of passing a bare [`PkParams::values`](crate::types::PkParams::values)
-/// array to the RHS (#1261).
+/// array to the RHS (#1261). The clock offset is the reset period's at `t`, as the
+/// integrating paths set it (#1978).
 #[cfg(feature = "survival")]
 #[inline]
 pub fn rhs_ext_params_at(
-    doses: &[DoseEvent], dose_lagtimes: &[f64], first_dose_time: f64, pk_params_flat: &[f64],
-    t: f64,
-) -> [f64; crate::types::MAX_PK_PARAMS + 2] {
-    let mut ext_params = seed_ext_params(pk_params_flat, first_dose_time);
-    ext_params[crate::types::MAX_PK_PARAMS + 1] = tad_anchor_for(doses, dose_lagtimes, t);
+    subject: &Subject, dose_lagtimes: &[f64], pk_params_flat: &[f64], t: f64,
+) -> [f64; crate::types::EXT_PARAMS_LEN] {
+    let mut ext_params = seed_ext_params(pk_params_flat, subject.segment_tafd_anchor(t));
+    write_segment_clocks(&mut ext_params, subject, dose_lagtimes, t);
     ext_params
+}
+
+/// Writes the dose and reset clocks a segment starting at `t_start` reads into `ext_params`:
+/// the `TAD` anchor ([`tad_anchor`]), the reset period's `TIME` offset (#1978) and, for a
+/// subject with a reset that restarts `TIME`, the restart period's `TAFD` anchor (#3612).
+/// Without a restart the `TAFD` slot keeps what the walk seeded (the adaptive driver moves it
+/// to the first realized dose). Every walk writes its clocks here, so none can drift.
+#[inline]
+pub(crate) fn write_segment_clocks(
+    ext_params: &mut [f64], subject: &Subject, dose_lagtimes: &[f64], t_start: f64,
+) {
+    ext_params[TAD_ANCHOR_SLOT] = tad_anchor(subject, dose_lagtimes, t_start);
+    if !subject.restart_times.is_empty() {
+        ext_params[TAFD_ANCHOR_SLOT] = subject.segment_tafd_anchor(t_start);
+    }
+    ext_params[crate::types::TIME_OFFSET_SLOT] = subject.segment_time_offset(t_start);
 }
 
 /// Earliest dose record time, or `+∞` when there are no doses.
@@ -3653,6 +3719,8 @@ pub fn unanchored_dose_clock_error(
     )?;
     let slot = dependence.slot_names();
     let reads = clock_window_reads(subject, t_start, t_end);
+    let h = DoseHistory::at(subject, t_start);
+    let (since, owner) = (h.since.as_deref().unwrap_or("in this run"), h.owner);
     // The state went non-finite (the precondition), so the opener turns on the cause alone:
     // without it, it would blame the clock for a divergence it did not cause (see the doc
     // comment).
@@ -3660,12 +3728,12 @@ pub fn unanchored_dose_clock_error(
         format!(
             "ode_predictions_adaptive: the segment ({t_start}, {t_end}] integrated to a \
              non-finite state, and the [odes] RHS reads {slot}, which has no referent there: no \
-             dose has been given in this run."
+             dose has been given {since}."
         )
     } else {
         format!(
             "ode_predictions_adaptive: over the segment ({t_start}, {t_end}] the [odes] RHS \
-             reads {slot}, which has no referent there: no dose has been given in this run. \
+             reads {slot}, which has no referent there: no dose has been given {since}. \
              The derivative it computes there changes when that clock is anchored, so the \
              trajectory depends on a dose time this run does not have. {CLOCK_COMPARISON_NOTE}"
         )
@@ -3674,11 +3742,50 @@ pub fn unanchored_dose_clock_error(
         "{opener} {reads} Where the record contains a dose, the \
          static engines anchor such a window at the first one — a dose a reactive run has \
          not decided yet, and may never decide — so this driver refuses the window rather \
-         than read one out of the future. Give the subject a pre-scheduled base regimen, or \
-         have the controller dose at a decision at or before the subject's first record; a \
-         controller that never doses leaves a model reading {slot} unanchored for the whole \
-         run."
+         than read one out of the future. Give the {owner} a pre-scheduled base regimen, or \
+         have the controller dose at a decision at or before the {owner}'s first record; a \
+         controller that never doses leaves a model reading {slot} unanchored {until}.",
+        until = h.until,
     ))
+}
+
+/// Where the dose history a refused clock window lacks a dose in starts (#3612): the run's
+/// start, or the latest reset at or before the window that restarts `TIME`, after which `TAFD`
+/// and `TAD` read only that restart period's doses. The phrases the #1572 messages use.
+struct DoseHistory {
+    /// Whether the window sits behind a reset that restarts `TIME`.
+    restarted: bool,
+    /// Completes "no dose has been given …" after a restart; `None` before any.
+    since: Option<String>,
+    /// Whose first record a pre-scheduled dose or a decision must reach: the subject's, or the
+    /// restart period's.
+    owner: &'static str,
+    /// How long a controller that never doses leaves the clock unanchored.
+    until: &'static str,
+}
+
+impl DoseHistory {
+    fn at(subject: &Subject, t_start: f64) -> Self {
+        let restart = subject.period_bounds(t_start).0;
+        if !restart.is_finite() {
+            return DoseHistory {
+                restarted: false,
+                since: None,
+                owner: "subject",
+                until: "for the whole run",
+            };
+        }
+        let written = restart - subject.segment_time_offset(restart);
+        DoseHistory {
+            restarted: true,
+            since: Some(format!(
+                "since TIME restarted at the reset written at TIME={written}, where TAFD and \
+                 TAD restart with it"
+            )),
+            owner: "restart period",
+            until: "until the next reset that restarts TIME",
+        }
+    }
 }
 
 /// The sentence both openers that blame a comparison share: how a finite run can depend on an
@@ -3754,15 +3861,20 @@ pub fn unanchored_dose_clock_error_at_dose(
     let slot = dependence.slot_names();
     let (t_start, t_end) = (window.t_start, window.t_end);
     let reads = clock_window_reads(subject, t_start, t_end);
+    let h = DoseHistory::at(subject, t_start);
+    let (since, owner) = (h.since.as_deref().unwrap_or("yet"), h.owner);
+    // Before any restart the run's first dose; after one, that period's first (the driver
+    // drops a window still pending at the next restart).
+    let first = if h.restarted { "this run gave in that period" } else { "this run gave" };
     Some(format!(
         "ode_predictions_adaptive: over the segment ({t_start}, {t_end}] the [odes] RHS reads \
-         {slot}, which had no referent there: no dose had been given yet. The derivative it \
-         computes there changes when that clock is anchored at the first dose this run gave, \
+         {slot}, which had no referent there: no dose had been given {since}. The derivative \
+         it computes there changes when that clock is anchored at the first dose {first}, \
          at t={dose_time}, which is where the static engines anchor that window on the \
          realized schedule. {CLOCK_COMPARISON_NOTE} {reads} The window was integrated before \
          the controller decided that dose, so this driver refuses the run rather than return a \
-         trajectory the dose's own clock contradicts. Give the subject a pre-scheduled base \
-         regimen, or have the controller dose at a decision at or before the subject's first \
+         trajectory the dose's own clock contradicts. Give the {owner} a pre-scheduled base \
+         regimen, or have the controller dose at a decision at or before the {owner}'s first \
          record."
     ))
 }
@@ -3994,16 +4106,20 @@ pub fn update_tafd_anchor(ext_params: &mut [f64], t: f64) {
 /// Seed the extended-parameter array for the ODE RHS: slots `0..MAX_PK_PARAMS`
 /// hold the PK snapshot; slot `MAX_PK_PARAMS` carries the TAFD anchor (the first
 /// dose time, NaN when there are no doses so the RHS injects NaN rather than `-∞`);
-/// slot `MAX_PK_PARAMS + 1` (TAD) is left NaN for the per-segment update.
+/// slot `MAX_PK_PARAMS + 1` (TAD) is left NaN for the per-segment update. The clock offset
+/// ([`crate::types::TIME_OFFSET_SLOT`]) starts at `0.0`, never `NaN`, whatever the fill: an
+/// unset offset reads the engine clock, which is the written clock for every subject without
+/// a reset that restarts `TIME` and inside every steady-state run-in (#1978).
 #[inline]
 pub fn seed_ext_params(
     pk_params_flat: &[f64], first_dose_time: f64,
-) -> [f64; crate::types::MAX_PK_PARAMS + 2] {
-    let mut ext_params = [f64::NAN; crate::types::MAX_PK_PARAMS + 2];
+) -> [f64; crate::types::EXT_PARAMS_LEN] {
+    let mut ext_params = [f64::NAN; crate::types::EXT_PARAMS_LEN];
     let copy_n = pk_params_flat.len().min(crate::types::MAX_PK_PARAMS);
     ext_params[..copy_n].copy_from_slice(&pk_params_flat[..copy_n]);
     ext_params[crate::types::MAX_PK_PARAMS] =
         if first_dose_time.is_finite() { first_dose_time } else { f64::NAN };
+    ext_params[crate::types::TIME_OFFSET_SLOT] = 0.0;
     ext_params
 }
 
@@ -4132,6 +4248,14 @@ pub struct OdeSpec {
 
 impl OdeSpec {
     /// The solver options this spec is actually integrated at: its baked
+    /// [`solver_opts`](Self::solver_opts) with any fit-scoped override merged in, before
+    /// [`effective_solver_opts`](Self::effective_solver_opts) chooses the linear fast path:
+    /// the settings a run asked for, which a fit records (#3565). Integrate at the effective
+    /// options, never these.
+    pub(crate) fn requested_solver_opts(&self) -> crate::ode::OdeSolverOptions {
+        crate::ode::solver::effective_solver_options(self.solver_opts)
+    }
+
     /// [`solver_opts`](Self::solver_opts) with any fit-scoped override merged in (#1212).
     ///
     /// **Every integration path must read this, not the field.** `solver_opts` is stamped at
@@ -4148,7 +4272,7 @@ impl OdeSpec {
     /// a fit-scoped override. A named integrator is left alone, which is how a user opts out.
     pub(crate) fn effective_solver_opts(&self) -> crate::ode::OdeSolverOptions {
         use crate::ode::OdeMethod;
-        let mut opts = crate::ode::solver::effective_solver_options(self.solver_opts);
+        let mut opts = self.requested_solver_opts();
         match opts.method {
             OdeMethod::Auto if self.linear_eligible() => opts.method = OdeMethod::Linear,
             OdeMethod::Linear if !self.linear_eligible() => opts.method = OdeMethod::Auto,
@@ -4353,9 +4477,9 @@ pub fn integrate_segment(
         return Vec::new();
     }
 
-    // Update TAD anchor (slot MAX_PK_PARAMS+1): last effective dose time
-    // before this segment, SS-aware (gives TAD = t - last_dose_eff).
-    ext_params[TAD_ANCHOR_SLOT] = tad_anchor(subject, dose_lagtimes, t_start);
+    // TAD anchor (last effective dose before this segment, SS-aware), the reset period's
+    // `TIME` offset (#1978) and the restart period's `TAFD` anchor (#3612).
+    write_segment_clocks(ext_params, subject, dose_lagtimes, t_start);
 
     // Integrate. If any infusions are active in this segment, wrap
     // the user RHS so it adds `+rate` to each infusion's compartment.
@@ -6233,11 +6357,10 @@ pub fn ode_predictions_adaptive_impl(
     // dose)` — the true global earliest, matching the verifier when a controller dose
     // precedes the earliest base dose (#934; the ascending walk means only the first
     // controller dose can lower a finite base seed).
-    let mut ext_params = [f64::NAN; crate::types::MAX_PK_PARAMS + 2];
-    let copy_n = pk_params_flat.len().min(crate::types::MAX_PK_PARAMS);
-    ext_params[..copy_n].copy_from_slice(&pk_params_flat[..copy_n]);
-    ext_params[crate::types::MAX_PK_PARAMS] =
-        if n_base > 0 { earliest_dose_time(&shadow.doses) } else { f64::NAN };
+    let mut ext_params = seed_ext_params(
+        pk_params_flat,
+        if n_base > 0 { earliest_dose_time(&shadow.doses) } else { f64::NAN },
+    );
 
     let obs_map = build_obs_index_map(&shadow.obs_times);
 
@@ -6506,6 +6629,12 @@ pub fn ode_predictions_adaptive_impl(
         .map(|mon| AdaptiveWindowAucs::new(decision_times, mon));
     while k < break_times.len() {
         let t_start = break_times[k];
+        // A restart starts a new dose history (#3612). Windows still pending from the period
+        // it ends saw no dose there and read `NaN`, as in `predict()`; drop them before this
+        // break's decision hook, or a dose given at the restart is judged against them.
+        if shadow.restart_times.contains(&t_start) {
+            pending_clock_windows.clear();
+        }
         if t_start >= t_base0 - EVENT_MATCH_TOL {
             started = true;
         }
@@ -6570,7 +6699,7 @@ pub fn ode_predictions_adaptive_impl(
             // per reset and applies them in order, so the LAST one's seed is the state that
             // survives. Matching that here keeps the adaptive driver, its replay and
             // `predict()` on one answer rather than splitting the degenerate oracle (#1133).
-            .rposition(|&rt| (rt - t_start).abs() < EVENT_MATCH_TOL)
+            .rposition(|&rt| reset_on_break(rt, t_start, f64::INFINITY))
         {
             // `tv` is `event_pk.is_some()`, so this is the constant path (`pk_readout` is
             // the frozen `pk_params_flat`, where every candidate snapshot agrees) or the
@@ -7228,7 +7357,7 @@ pub fn ode_predictions_adaptive_impl(
             // row at `t_end` as the *next* period's restarted `TIME`. With no restarted period
             // the offset is 0 and every node reads its engine time exactly.
             let w_start = subject.param_time_at(t_start);
-            let seg_offset = t_start - w_start;
+            let seg_offset = subject.segment_time_offset(t_start);
             let written = |t: f64| {
                 if t == t_start {
                     w_start
@@ -7273,6 +7402,12 @@ pub fn ode_predictions_adaptive_impl(
                 // requests the trajectory's soft samples on the probe grid. Every other segment
                 // passes `&[]`, which is the solve it always was, bit for bit. A zero-length
                 // segment integrates nothing, so it has nothing to hold.
+                // The restart period's `TAFD` anchor (#3612), before the probe reads it: a
+                // window before the period's first realized dose is then held here, not left
+                // to the frozen-schedule verifier.
+                if !shadow.restart_times.is_empty() {
+                    ext_params[TAFD_ANCHOR_SLOT] = shadow.segment_tafd_anchor(t_start);
+                }
                 let clock_candidates = if (t_end - t_start).abs() >= 1e-15 {
                     unanchored_clock_candidates(
                         ode,
@@ -7654,12 +7789,9 @@ pub fn adaptive_frozen_replay_tv(
     // too. Declared before the break-time build because that build reads it (below).
     let dose_lagtimes = vec![0.0; subject.doses.len()];
 
-    // NB: PK slots are left NaN here (unlike `seed_ext_params`) — the replay
-    // overwrites them per-segment from each event's own snapshot before integrating.
-    let mut ext_params = [f64::NAN; crate::types::MAX_PK_PARAMS + 2];
-    let first_dose_time = earliest_dose_time(&subject.doses);
-    ext_params[crate::types::MAX_PK_PARAMS] =
-        if first_dose_time.is_finite() { first_dose_time } else { f64::NAN };
+    // NB: PK slots are left NaN here (an empty snapshot) — the replay overwrites them
+    // per-segment from each event's own snapshot before integrating.
+    let mut ext_params = seed_ext_params(&[], earliest_dose_time(&subject.doses));
 
     // The same break set the reactive driver visited: 0, the last time, every dose
     // time, F-scaled infusion ends, obs / pk-only records, and the decision breaks.
@@ -7803,7 +7935,7 @@ pub fn adaptive_frozen_replay_tv(
             // per reset and applies them in order, so the LAST one's seed is the state that
             // survives. Matching that here keeps the adaptive driver, its replay and
             // `predict()` on one answer rather than splitting the degenerate oracle (#1133).
-            .rposition(|&rt| (rt - t_start).abs() < EVENT_MATCH_TOL)
+            .rposition(|&rt| reset_on_break(rt, t_start, f64::INFINITY))
         {
             // Indexed, not defaulted — see the driver's matching assert. The two used to
             // fall back to *different* quantities (`pk_readout` there, `last_pk` here), so
@@ -8242,18 +8374,6 @@ pub fn event_driven_walk(
     let n_obs = subject.obs_times.len();
     let opts = ode.effective_solver_opts();
 
-    // First-dose time anchor for TAFD injection via extended params.
-    // fold yields INFINITY when there are no doses; convert to NaN so the ODE
-    // RHS injects NaN for TAFD (consistent with sdtab) rather than -∞.
-    let first_dose_time_ed = {
-        let t = subject.doses.iter().map(|d| d.time).fold(f64::INFINITY, f64::min);
-        if t.is_finite() {
-            t
-        } else {
-            f64::NAN
-        }
-    };
-
     // Seed compartments from `init(state) = expr` (zeros when none declared).
     // The init expression folds covariates/eta in via the individual-parameter
     // layer, so evaluate it with the snapshot from the subject's *first record*
@@ -8552,12 +8672,8 @@ pub fn event_driven_walk(
                          auto_state: &mut OdeAutoSwitchState|
      -> Vec<crate::ode::solver::SolPoint> {
         let (cur_t, t_event) = seg;
-        let last_dose_eff_ed = tad_anchor_for(&subject.doses, &dose_lagtimes, cur_t);
-        let mut ext_params_ed = [f64::NAN; crate::types::MAX_PK_PARAMS + 2];
-        ext_params_ed[..crate::types::MAX_PK_PARAMS]
-            .copy_from_slice(&pk_now.values[..crate::types::MAX_PK_PARAMS]);
-        ext_params_ed[crate::types::MAX_PK_PARAMS] = first_dose_time_ed;
-        ext_params_ed[crate::types::MAX_PK_PARAMS + 1] = last_dose_eff_ed;
+        let mut ext_params_ed = seed_ext_params(&pk_now.values, subject.segment_tafd_anchor(cur_t));
+        write_segment_clocks(&mut ext_params_ed, subject, &dose_lagtimes, cur_t);
 
         // Wrap the user RHS so any infusion fully spanning
         // [cur_t, t_event] contributes `+rate` to its compartment.
@@ -9301,7 +9417,7 @@ pub fn ode_predictions_with_states(
         // TAD anchor: last effective dose time before this segment, SS-aware.
         // For SS doses, rem_euclid maps the elapsed time back into [0, II) so
         // TAD stays within one dosing interval — matching ode_predictions.
-        ext_params[crate::types::MAX_PK_PARAMS + 1] = tad_anchor(subject, &dose_lagtimes, t_start);
+        write_segment_clocks(&mut ext_params, subject, &dose_lagtimes, t_start);
 
         active_infusions.retain(|(_, _, e, _)| *e > t_start + 1e-12);
         // Resolve each active infusion to (cmt_idx, F·rate, t_start, t_end) for
@@ -9529,10 +9645,13 @@ pub(crate) fn event_driven_with_states(
 pub fn build_segment_break_times(
     ode: &OdeSpec, dose_reads: DoseReads<'_>, subject: &Subject, dose_lagtimes: &[f64],
     dose_f_bio: &[f64], zo_windows: &[ZeroOrderWindow], terminal: f64, record_breaks: &[f64],
+    records: &[f64],
 ) -> Vec<f64> {
     // Integration starts at the subject's first event, not a phantom t=0 (#573) —
     // shared by the dense fit path and the TTE event-time search so both segment
-    // the timeline identically.
+    // the timeline identically, except for `records`: the dense pass keeps a break per
+    // `saveat` time beside a sub-1e-15 event (#3595), and the threshold walk reads no
+    // records, so it passes none.
     let start = subject_integration_start(subject);
     let mut break_times: Vec<f64> = vec![start];
     // A per-record disposition changes at each record (#1920; empty for one snapshot).
@@ -9583,7 +9702,11 @@ pub fn build_segment_break_times(
     push_zero_order_break_times(&mut break_times, zo_windows);
     break_times.push(terminal);
     break_times.sort_by(|a, b| a.total_cmp(b));
-    break_times.dedup_by(|a, b| (*a - *b).abs() < 1e-15);
+    // A record keeps a break of its own beside a sub-1e-15 event (#3595).
+    let record_bits: std::collections::HashSet<u64> = records.iter().map(|t| t.to_bits()).collect();
+    dedup_breaks_keeping_record_neighbours(&mut break_times, |t: f64| {
+        record_bits.contains(&t.to_bits())
+    });
     break_times
 }
 
@@ -9777,7 +9900,7 @@ pub fn apply_segment_boundary(
     // precedes it, as an observation between the two rows does in the event-driven walk.
     // On the final break (`t_end == t_start`) nothing later exists.
     let t_next = if t_end <= t_start { f64::INFINITY } else { t_end };
-    let on_this_break = |rt: f64| event_on_break(rt, t_start, t_next);
+    let on_this_break = |rt: f64| reset_on_break(rt, t_start, t_next);
     let mut first_event = earliest_reset_at_break(&subject.reset_times, t_start, t_next);
     if let Some(r) = subject.reset_times.iter().rposition(|&rt| on_this_break(rt)) {
         let rt = subject.reset_times[r];
@@ -9876,7 +9999,7 @@ pub fn apply_segment_boundary(
     ext_params[..copy_n].copy_from_slice(&pk[..copy_n]);
     // TAD anchor: SS-aware, matching ode_predictions (rem_euclid wraps the elapsed
     // time back into [0, II)).
-    ext_params[crate::types::MAX_PK_PARAMS + 1] = tad_anchor(subject, dose_lagtimes, t_start);
+    write_segment_clocks(ext_params, subject, dose_lagtimes, t_start);
 
     active_infusions.retain(|(_, _, e, _)| *e > t_start + 1e-12);
     // Resolve to (cmt_idx, F·rate, t_start, t_end) for the seam's time-gated
@@ -9999,6 +10122,7 @@ pub fn ode_dense_solve_states_seeded(
         &zo_windows,
         t_last,
         disposition.record_breaks(),
+        saveat,
     );
 
     // A non-finite break time makes the subject non-finite (#1189); `result` is
@@ -10243,6 +10367,45 @@ pub fn ode_solve_until_chz_threshold(
     ode: &OdeSpec, disposition: DispositionReads<'_>, init_reads: InitReads<'_>,
     dose_reads: DoseReads<'_>, subject: &Subject, chz_state: usize, threshold: f64, horizon: f64,
 ) -> ThresholdOutcome {
+    let mut crossed = None;
+    let walked = ode_walk_chz_thresholds(
+        ode,
+        disposition,
+        init_reads,
+        dose_reads,
+        subject,
+        chz_state,
+        threshold,
+        horizon,
+        &mut |t| {
+            crossed = Some(t);
+            None
+        },
+    );
+    match (walked, crossed) {
+        (Err(why), _) => ThresholdOutcome::SolveFailed(why),
+        (Ok(()), Some(t)) => ThresholdOutcome::Crossed(t),
+        (Ok(()), None) => ThresholdOutcome::CensoredAtHorizon,
+    }
+}
+
+/// The segmented walk behind [`ode_solve_until_chz_threshold`], carried past a crossing: at each
+/// time `t` the accumulator reaches the current absolute `threshold`, `on_cross(t)` returns the
+/// next absolute threshold to search for, or `None` to stop there. The walk then re-integrates
+/// the segment from its entry (or the previous crossing) to `t`, since the search leaves the
+/// state unspecified at a crossing, and goes on from that state. This draws a clock-forward
+/// repeated-event stream on one solve (#3224): with thresholds `E₁, E₁ + E₂, …`, `Eₖ ~ Exp(1)`,
+/// the crossings are the events of the process with cumulative intensity `H`.
+///
+/// `Ok(())` when the walk reached `horizon` or `on_cross` stopped it; `Err` with the solver's
+/// reason when a segment failed, after any crossings already reported.
+#[cfg(feature = "survival")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ode_walk_chz_thresholds(
+    ode: &OdeSpec, disposition: DispositionReads<'_>, init_reads: InitReads<'_>,
+    dose_reads: DoseReads<'_>, subject: &Subject, chz_state: usize, mut threshold: f64,
+    horizon: f64, on_cross: &mut dyn FnMut(f64) -> Option<f64>,
+) -> Result<(), String> {
     use crate::ode::solver::{solve_ode_until_threshold_labelled, ThresholdCrossing};
 
     let n = ode.n_states;
@@ -10276,6 +10439,7 @@ pub fn ode_solve_until_chz_threshold(
         &zo_windows,
         horizon,
         disposition.record_breaks(),
+        &[],
     );
     // A non-finite break time makes the subject unsolvable (#1189). This engine has a
     // typed failure, so it uses it rather than reporting a NaN crossing time.
@@ -10287,7 +10451,7 @@ pub fn ode_solve_until_chz_threshold(
     // never apply it, and return a finite crossing time — the silent-wrong-number
     // outcome, on the one engine whose typed failure was supposed to make it loud.
     if abandon_non_finite_timeline(break_times.iter().copied(), None) {
-        return ThresholdOutcome::SolveFailed("non-finite break time".to_string());
+        return Err("non-finite break time".to_string());
     }
     break_times.retain(|&t| t <= horizon + 1e-15);
 
@@ -10347,24 +10511,46 @@ pub fn ode_solve_until_chz_threshold(
 
         // The absolute CHZ threshold is held across segments — `u[chz_state]`
         // accumulates continuously, so a crossing in any segment is the event.
-        match solve_ode_until_threshold_labelled(
-            &wrapped_rhs,
-            &mut u,
-            (t_start, t_end),
-            &ext_params,
-            &opts,
-            chz_state,
-            threshold,
-            Some(&labels),
-        ) {
-            ThresholdCrossing::Crossed(t) => return ThresholdOutcome::Crossed(t),
-            // `u` advanced (in the cumulative frame, if any): carry it into the next segment.
-            ThresholdCrossing::ReachedEnd => force.to_physical(t_end, &mut u),
-            ThresholdCrossing::Failed(why) => return ThresholdOutcome::SolveFailed(why),
+        let search = |u: &mut [f64], from: f64, to: f64, threshold: f64| {
+            solve_ode_until_threshold_labelled(
+                &wrapped_rhs,
+                u,
+                (from, to),
+                &ext_params,
+                &opts,
+                chz_state,
+                threshold,
+                Some(&labels),
+            )
+        };
+        let mut from = t_start;
+        let mut u_from = u.clone();
+        loop {
+            match search(&mut u, from, t_end, threshold) {
+                ThresholdCrossing::Crossed(t) => {
+                    threshold = match on_cross(t) {
+                        Some(next) => next,
+                        None => return Ok(()),
+                    };
+                    // `u` is unspecified at a crossing: integrate `from → t` again, with no
+                    // threshold to stop at, for the state the next search starts from.
+                    u.copy_from_slice(&u_from);
+                    if let ThresholdCrossing::Failed(why) = search(&mut u, from, t, f64::INFINITY) {
+                        return Err(why);
+                    }
+                    (from, u_from) = (t, u.clone());
+                }
+                // `u` advanced (in the cumulative frame, if any): carry it into the next segment.
+                ThresholdCrossing::ReachedEnd => {
+                    force.to_physical(t_end, &mut u);
+                    break;
+                }
+                ThresholdCrossing::Failed(why) => return Err(why),
+            }
         }
     }
 
-    ThresholdOutcome::CensoredAtHorizon
+    Ok(())
 }
 
 #[cfg(test)]

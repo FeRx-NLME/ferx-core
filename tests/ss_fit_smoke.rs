@@ -183,7 +183,7 @@ fn generate_ss_oral_q24_dataset() {
         for (j, &t) in obs_times.iter().enumerate() {
             let dv_true = one_cpt_oral_ss(&dose, t, cl, v, ka);
             let dv = dv_true * noise[j];
-            csv.push_str(&format!("{},{},{:.6},0,.,1,0,0,.,.\n", id, t, dv));
+            csv.push_str(&format!("{},{},{:.6},0,.,2,0,0,.,.\n", id, t, dv));
         }
     }
 

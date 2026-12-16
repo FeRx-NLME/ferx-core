@@ -1749,10 +1749,10 @@ mod tests {
         .unwrap();
         let pop = crate::io::datareader::read_nonmem_csv(&data, None, None).unwrap();
 
-        let run = |upper: &str, tvp: f64| -> Result<Vec<f64>, String> {
-            let model =
-                crate::parser::model_parser::parse_model_string(&model_src.replace("UPPER", upper))
-                    .expect("parse");
+        // `form` replaces the two-term `logit(TVP) + ETA_P` argument of `P`.
+        let run = |form: &str, upper: &str, tvp: f64| -> Result<Vec<f64>, String> {
+            let src = model_src.replace("UPPER", upper).replace("logit(TVP) + ETA_P", form);
+            let model = crate::parser::model_parser::parse_model_string(&src).expect("parse");
             assert_eq!(model.theta_transform[3], ThetaTransform::LogitProbability);
             let mut params = model.default_params.clone();
             params.theta[3] = tvp;
@@ -1774,7 +1774,7 @@ mod tests {
             Ok(r.resamples_packed.expect("kept").iter().map(|x| x[3]).collect())
         };
 
-        let x = run("0.999", 0.5).expect("sir");
+        let x = run("logit(TVP) + ETA_P", "0.999", 0.5).expect("sir");
         let mean = x.iter().sum::<f64>() / x.len() as f64;
         let want = (f64::ln(0.001) + f64::ln(0.999)) / 2.0;
         assert!(
@@ -1782,11 +1782,17 @@ mod tests {
             "resampled E[ln θ] = {mean}, flat-in-ln-θ target {want} (no-Jacobian target −1.846)"
         );
 
-        let x_wide = run("5.0", 0.5).expect("sir");
-        assert!(
-            x_wide.iter().all(|&xi| xi < 0.0),
-            "a resampled θ reached 1 with the upper bound widened to 5"
-        );
+        // #3625: a term beside `logit(TVP)` (here a constant, as a covariate
+        // effect would be) left TVP `Identity`, so it was drawn log-normal.
+        // Measured with that rule removed: 847 of the 4000 resampled θ at or
+        // above 1; with it, 0.
+        for form in ["logit(TVP) + ETA_P", "logit(TVP) + 0.2 + ETA_P"] {
+            let x_wide = run(form, "5.0", 0.5).expect("sir");
+            assert!(
+                x_wide.iter().all(|&xi| xi < 0.0),
+                "{form}: a resampled θ reached 1 with the upper bound widened to 5"
+            );
+        }
 
         // An estimate past 1 (reachable only with such a bound) has no logit:
         // SIR refuses rather than falling back to the packed-scale proposal.
@@ -1794,11 +1800,11 @@ mod tests {
         // `to_string()` and `fit()`'s `SIR failed:` warning also carry. Building the
         // coded error with `from_diagnostic` instead of `with_suggestion_in_display`
         // drops the last sentence and reddens this (#2061 review, finding 1).
-        let err = run("5.0", 1.2).unwrap_err();
+        let err = run("logit(TVP) + ETA_P", "5.0", 1.2).unwrap_err();
         assert_eq!(
             err,
             "Cannot draw parameter uncertainty for TVP: it is used as \
-             inv_logit(logit(TVP) + ETA), so it must lie strictly inside \
+             logit(TVP) inside inv_logit, so it must lie strictly inside \
              (0, 1), but its estimate is 1.2. Declare its upper bound below 1 \
              (e.g. 0.999) and refit."
         );

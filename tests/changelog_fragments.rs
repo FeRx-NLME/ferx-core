@@ -697,7 +697,7 @@ fn the_changelog_workflow_is_wired_to_the_pr_base_and_its_labels() {
     // Context-bearing, indentation and all: `pull_request_target:` (base-branch code,
     // an empty diff) or another target branch must not keep these lines green.
     for want in [
-        "\non:\n  pull_request:\n    branches: [main]\n    \
+        "\non:\n  pull_request:\n    branches: [main, 'release-*']\n    \
          types: [opened, synchronize, reopened, edited, labeled, unlabeled]\n",
         "\npermissions:\n  contents: read\n",
     ] {

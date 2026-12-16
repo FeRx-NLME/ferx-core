@@ -425,6 +425,15 @@ impl Space {
                 .to_string()
         })?;
         let input_structure = Structure::from_model(template, Some(&base.text))?;
+        // A `pk` model reads an unmapped `ALAG1` / `LAGTIME1` as its lag time by name (#3620),
+        // which the template line does not show: the search would read the base as lag-free
+        // and could neither keep nor drop that lag. Refused until the line binds it.
+        if !input_structure.lagtime && base.prepared.parsed.model.has_lagtime() {
+            return Err("modelsearch: the base model has a lag time the `pk NAME(...)` line does \
+                        not bind (an `ALAG1` / `LAGTIME1`, or an `ALAG{n}` read by name); bind \
+                        compartment 1's lag on the line (`lagtime=ALAG1`) to search over it"
+                .to_string());
+        }
         let defaults = Defaults::new(
             ctx.parameters.clone(),
             base.prepared.init_params.theta_names.clone(),

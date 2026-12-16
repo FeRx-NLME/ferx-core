@@ -217,9 +217,9 @@ pub(crate) fn predict_diag_undrained(
     #[cfg(feature = "markov")]
     if model.has_ctmm() && population.subjects.iter().all(|s| s.obs_times.is_empty()) {
         return Err(crate::entry_refusals::ctmm_unsupported(
-            "predict() does not support a [markov_model] (CTMM) endpoint yet, and this population \
+            "predict() does not support a [markov_model] (CTMM) endpoint, and this population \
              has no continuous observations either — so the call would return an empty vec rather \
-             than an occupancy π(t). State-occupancy prediction is a later slice (#820).",
+             than an occupancy π(t). State-occupancy prediction is not supported (#820).",
         ));
     }
 
@@ -471,9 +471,9 @@ pub(crate) fn grid_median_from_cumhaz(time_grid: &[f64], cum_haz: &[f64]) -> f64
 /// event count `E[N(t)] = H(t)` — is the `cum_hazard` field (with `hazard` its rate
 /// `h(t)`). For `clock = reset` (gap-time / renewal), `cum_hazard` is the cumulative
 /// hazard of a single gap evaluated at *absolute* time and is **not** the renewal mean
-/// `E[N(t)]`, so it is not a meaningful recurrent quantity here. A recurrence-aware
-/// predictor is a later slice (3.3); until then read `cum_hazard`/`hazard` only for
-/// clock-forward RTTE, not the survival summaries and not for clock-reset.
+/// `E[N(t)]`, so it is not a meaningful recurrent quantity here. There is no
+/// recurrence-aware predictor: read `cum_hazard`/`hazard` only for clock-forward RTTE,
+/// not the survival summaries and not for clock-reset.
 ///
 /// Returns an empty Vec when the model has no TTE endpoints.
 ///
@@ -572,6 +572,8 @@ pub fn predict_survival_at_etas_diag(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
     etas: &super::SuppliedEtas, time_grid: &[f64],
 ) -> Result<SurvivalPredictionOutput, EngineError> {
+    // η from a fit integrate at that fit's ODE settings (#3565); the rows are serial.
+    let _ode = super::ode_abstol::arm_fit_ode_settings(etas.fit_ode_settings(), model, population);
     predict_survival_output(model, population, params, Some(etas), time_grid)
 }
 
@@ -717,7 +719,7 @@ fn predict_survival_rows(
                         );
                         // Median where S(t) = 0.5 ⇔ H(t) = ln2, linearly interpolated on the
                         // grid (NaN if the grid never reaches it). Mean needs ∫₀^∞ S and is
-                        // left NaN for ODE hazards (a numerical-to-∞ summary is a follow-up).
+                        // left NaN for ODE hazards (no numerical-to-∞ summary is computed).
                         let t_median = grid_median_from_cumhaz(time_grid, &cum_row);
                         rows.push((cmt, h_row, cum_row, t_median, f64::NAN));
                     }

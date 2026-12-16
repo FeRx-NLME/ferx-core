@@ -21,7 +21,7 @@
 
 use crate::pk::readouts::{Readout, ReadoutCursor};
 use crate::pk::topology::Channel;
-use crate::types::{DoseEvent, PkModel, PkParams, Subject};
+use crate::types::{DoseAttrMap, DoseEvent, PkModel, PkParams, Subject};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
@@ -488,8 +488,8 @@ fn equilibrate_ss_state_event_driven(
     let advance = |u0: &[f64], forced: bool| -> Option<Vec<f64>> {
         let mut s = u0.to_vec();
         if forced && !is_inf {
-            // Bolus pulse: instantaneous amount jump (with F).
-            s[cmt_idx] += pk.bioavailable_amount(dose.amt);
+            // Bolus pulse: instantaneous amount jump (`dose` carries its `F`).
+            s[cmt_idx] += dose.amt;
         }
         let (doses, lagtimes, index): (&[DoseEvent], &[f64], _) = if forced {
             (&synthetic_dose, &synthetic_lagtimes, &synthetic_index)
@@ -535,7 +535,7 @@ fn equilibrate_ss_state_event_driven(
     let mut early_stopped = false;
     for cycle in 0..crate::dosing::SS_EQUILIBRATION_CYCLES {
         if !is_inf {
-            state[cmt_idx] += pk.bioavailable_amount(dose.amt);
+            state[cmt_idx] += dose.amt;
         }
         propagate_with_bounds(
             &mut state,
@@ -590,7 +590,7 @@ fn ss_state_at_phase_event_driven(
         // is carried by the caller's residual window. Mirrors the ODE twin
         // (`ode::predictions::ss_state_at_phase`).
         if !is_inf {
-            state[cmt_idx] += pk.bioavailable_amount(dose.amt);
+            state[cmt_idx] += dose.amt;
         }
         return state;
     }
@@ -617,7 +617,7 @@ fn ss_state_at_phase_event_driven(
             &synthetic_index,
         );
     } else {
-        state[cmt_idx] += pk.bioavailable_amount(dose.amt);
+        state[cmt_idx] += dose.amt;
         propagate_with_bounds(
             &mut state,
             &[0.0, phase],
@@ -637,13 +637,6 @@ fn ss_state_at_phase_event_driven(
 // `is_oral` was a helper for the previous infusion dispatcher; the
 // per-model `match (pk_model, d.cmt)` now subsumes it.
 
-/// Per-dose bioavailability-adjusted copies for the event-driven walker: each
-/// dose's `(rate, duration)` is replaced by `DoseEvent::bioavailable_infusion`
-/// using the dose-time bioavailability `F` (`pk_at_dose[k].f_bio()`), so `F` is
-/// applied exactly once, up front, for every infusion (#419) - rate-defined doses
-/// get an `F`-scaled duration, duration-defined doses an `F`-scaled rate.
-/// Boluses are returned unchanged (`(0, 0)`); their `F` is applied to the amount
-/// via `PkParams::bioavailable_amount` in the walk. Parallel to `subject.doses`.
 /// Per-record PK parameters as the walk reads them (#2549): a slice, one snapshot per
 /// record, or an [`Indexed`] table, where records sharing a snapshot hold its index
 /// instead of a 1 KB copy each. The walk only ever borrows a record's snapshot.
@@ -680,14 +673,44 @@ impl PkAt for Indexed<'_> {
     }
 }
 
-fn bioavailable_doses<P: PkAt + ?Sized>(subject: &Subject, pk_at_dose: &P) -> Vec<DoseEvent> {
+/// Per-dose bioavailability-adjusted copies for the event-driven walker
+/// (`DoseEvent::with_bioavailability`): each dose's own compartment's `F` (`map`, #3620)
+/// at the dose's time, applied exactly once, up front — a rate-defined infusion gets an
+/// `F`-scaled duration, a duration-defined one an `F`-scaled rate (#419), a bolus an
+/// `F`-scaled amount. Parallel to `subject.doses`.
+fn bioavailable_doses<P: PkAt + ?Sized>(
+    map: &DoseAttrMap, subject: &Subject, pk_at_dose: &P,
+) -> Vec<DoseEvent> {
     subject
         .doses
         .iter()
         .take(pk_at_dose.count())
         .enumerate()
-        .map(|(k, d)| d.with_bioavailable_infusion(pk_at_dose.at(k).f_bio()))
+        .map(|(k, d)| d.with_bioavailability(map.f_bio_for_dose(d, &pk_at_dose.at(k).values)))
         .collect()
+}
+
+/// Each dose's lag, its own compartment's (`map`, #3620) at the dose's time: the schedule's
+/// `dose_lagtimes`.
+fn dose_lagtimes(map: &DoseAttrMap, subject: &Subject, pk_at_dose: &[PkParams]) -> Vec<f64> {
+    subject.doses.iter().zip(pk_at_dose).map(|(d, p)| map.lagtime_for_dose(d, &p.values)).collect()
+}
+
+/// `event_driven_predictions_with_map` for a model with no compartment-indexed dose attributes: the
+/// bare `F` / lag in the parameters apply to doses into compartment 1 (and `CMT=0`) only,
+/// every other dose taking F = 1 and no lag (#3620).
+pub fn event_driven_predictions(
+    pk_model: PkModel, subject: &Subject, pk_at_dose: &[PkParams], pk_at_obs: &[PkParams],
+    pk_at_pk_only: &[PkParams],
+) -> Vec<f64> {
+    event_driven_predictions_with_map(
+        pk_model,
+        &DoseAttrMap::default(),
+        subject,
+        pk_at_dose,
+        pk_at_obs,
+        pk_at_pk_only,
+    )
 }
 
 /// Compute predictions by walking events in time order and propagating the
@@ -702,9 +725,11 @@ fn bioavailable_doses<P: PkAt + ?Sized>(subject: &Subject, pk_at_dose: &P) -> Ve
 /// Concentration at observation `j` is read out as `state_central / V` where
 /// `V` is `pk_at_obs[j].v()` — i.e. the central-compartment volume at the
 /// *observation's* time. This matches NONMEM `S1 = V1` / `IPRED = A(1)/S1`.
-pub fn event_driven_predictions(
-    pk_model: PkModel, subject: &Subject, pk_at_dose: &[PkParams], pk_at_obs: &[PkParams],
-    pk_at_pk_only: &[PkParams],
+///
+/// `map` resolves each dose's bioavailability and lag by its compartment (#3620).
+pub(crate) fn event_driven_predictions_with_map(
+    pk_model: PkModel, map: &DoseAttrMap, subject: &Subject, pk_at_dose: &[PkParams],
+    pk_at_obs: &[PkParams], pk_at_pk_only: &[PkParams],
 ) -> Vec<f64> {
     // Defensive guard (#324/#394): modeled-RATE doses (e.g. RATE=-2 -> D{cmt})
     // must be resolved to concrete `rate`/`duration` before this event-driven
@@ -721,14 +746,14 @@ pub fn event_driven_predictions(
         "modeled-RATE dose reached the analytical predictor unresolved \
          (resolve via dose_attr_map, or validate with check_model_data, before predicting)"
     );
-    let dose_lagtimes: Vec<f64> = pk_at_dose.iter().map(|p| p.lagtime()).collect();
+    let dose_lagtimes = dose_lagtimes(map, subject, pk_at_dose);
     // Bioavailability-adjusted doses: `F` reshapes a rate-defined infusion by
     // scaling its duration (#419), which moves the infusion-end break time. Build
     // the schedule from these so the (non-cached, per-call) break times track `F`,
     // and hand the same `eff_doses` to the walk so they are built only once (the
     // cached fast path stays correct because it only caches when `F` cannot reshape
     // a window — see `inner_optimizer`/`bayes` schedule gating).
-    let eff_doses: Vec<DoseEvent> = bioavailable_doses(subject, pk_at_dose);
+    let eff_doses: Vec<DoseEvent> = bioavailable_doses(map, subject, pk_at_dose);
     let schedule = EventSchedule::for_subject(subject, pk_model, &eff_doses, &dose_lagtimes);
     event_driven_predictions_run(
         pk_model,
@@ -745,13 +770,14 @@ pub fn event_driven_predictions(
 /// readout values)`. The observation predictions are bit-identical to
 /// [`event_driven_predictions`]'s; a readout is `NaN` where the walk returns before reading it
 /// (no observation, a non-finite event time).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn event_driven_predictions_with_readouts(
-    pk_model: PkModel, subject: &Subject, pk_at_dose: &[PkParams], pk_at_obs: &[PkParams],
-    pk_at_pk_only: &[PkParams], readouts: &[Readout],
+    pk_model: PkModel, map: &DoseAttrMap, subject: &Subject, pk_at_dose: &[PkParams],
+    pk_at_obs: &[PkParams], pk_at_pk_only: &[PkParams], readouts: &[Readout],
 ) -> (Vec<f64>, Vec<f64>) {
     assert!(subject.all_doses_fixed(), "modeled-RATE dose reached the readout walk unresolved");
-    let dose_lagtimes: Vec<f64> = pk_at_dose.iter().map(|p| p.lagtime()).collect();
-    let eff_doses: Vec<DoseEvent> = bioavailable_doses(subject, pk_at_dose);
+    let dose_lagtimes = dose_lagtimes(map, subject, pk_at_dose);
+    let eff_doses: Vec<DoseEvent> = bioavailable_doses(map, subject, pk_at_dose);
     let schedule = EventSchedule::for_subject(subject, pk_model, &eff_doses, &dose_lagtimes);
     let mut out = vec![f64::NAN; readouts.len()];
     let preds = event_driven_predictions_with_schedule_impl(
@@ -768,19 +794,37 @@ pub(crate) fn event_driven_predictions_with_readouts(
     (preds, out)
 }
 
+/// `event_driven_predictions_with_schedule_with_map` for a model with no compartment-indexed dose attributes: the
+/// bare `F` / lag in the parameters apply to doses into compartment 1 (and `CMT=0`) only,
+/// every other dose taking F = 1 and no lag (#3620).
+pub fn event_driven_predictions_with_schedule(
+    pk_model: PkModel, subject: &Subject, schedule: &EventSchedule, pk_at_dose: &[PkParams],
+    pk_at_obs: &[PkParams], pk_at_pk_only: &[PkParams],
+) -> Vec<f64> {
+    event_driven_predictions_with_schedule_with_map(
+        pk_model,
+        &DoseAttrMap::default(),
+        subject,
+        schedule,
+        pk_at_dose,
+        pk_at_obs,
+        pk_at_pk_only,
+    )
+}
+
 /// Same as [`event_driven_predictions`] but takes a pre-built
 /// [`EventSchedule`]. Hot loops should build the schedule once per
 /// subject (e.g., once per `find_ebe` call) and pass it here on every
 /// `(theta, eta)` evaluation — the merged event sort and per-interval
 /// infusion-bound construction otherwise dominate per-call CPU on the
 /// TV-cov path.
-pub fn event_driven_predictions_with_schedule(
-    pk_model: PkModel, subject: &Subject, schedule: &EventSchedule, pk_at_dose: &[PkParams],
-    pk_at_obs: &[PkParams], pk_at_pk_only: &[PkParams],
+pub(crate) fn event_driven_predictions_with_schedule_with_map(
+    pk_model: PkModel, map: &DoseAttrMap, subject: &Subject, schedule: &EventSchedule,
+    pk_at_dose: &[PkParams], pk_at_obs: &[PkParams], pk_at_pk_only: &[PkParams],
 ) -> Vec<f64> {
     // `eff_doses` are built here (once) and threaded into the walk so the
     // bioavailability adjustment is not recomputed per call (#419).
-    let eff_doses = bioavailable_doses(subject, pk_at_dose);
+    let eff_doses = bioavailable_doses(map, subject, pk_at_dose);
     event_driven_predictions_run(
         pk_model,
         subject,
@@ -798,11 +842,12 @@ pub fn event_driven_predictions_with_schedule(
 /// build them exactly once (#419).
 /// [`event_driven_predictions_with_schedule`] over per-record parameters held as a table and
 /// indices (#2549): the same walk, borrowing each record's snapshot from the table.
+#[allow(clippy::too_many_arguments)]
 pub fn event_driven_predictions_with_schedule_at<P: PkAt + ?Sized>(
-    pk_model: PkModel, subject: &Subject, schedule: &EventSchedule, pk_at_dose: &P, pk_at_obs: &P,
-    pk_at_pk_only: &P,
+    pk_model: PkModel, map: &DoseAttrMap, subject: &Subject, schedule: &EventSchedule,
+    pk_at_dose: &P, pk_at_obs: &P, pk_at_pk_only: &P,
 ) -> Vec<f64> {
-    let eff_doses = bioavailable_doses(subject, pk_at_dose);
+    let eff_doses = bioavailable_doses(map, subject, pk_at_dose);
     event_driven_predictions_run(
         pk_model,
         subject,
@@ -844,9 +889,8 @@ fn event_driven_predictions_with_schedule_impl<P: PkAt + ?Sized>(
     subject: &Subject,
     schedule: &EventSchedule,
     // Bioavailability-adjusted doses (`F` applied once, up front; #419). Every
-    // infusion site below reads these instead of `subject.doses`, so the injected
-    // rate and the infusion window already carry `F`. A bolus is unchanged here
-    // and gets `F` on its amount via `bioavailable_amount`. The passed `schedule`'s
+    // dose site below reads these instead of `subject.doses`, so the injected
+    // rate, the infusion window and a bolus's amount already carry `F`. The passed `schedule`'s
     // break times must match these durations: the non-cached path built it from the
     // same adjusted doses, and the cached path only caches when `F` cannot reshape a
     // rate-defined window. Built once by the caller (`event_driven_predictions_run`).
@@ -1114,7 +1158,7 @@ fn event_driven_predictions_with_schedule_impl<P: PkAt + ?Sized>(
                     // high-dose subjects came out F× too small.
                     let cmt_idx = d.cmt_idx();
                     if cmt_idx < n_states {
-                        state[cmt_idx] += dose_pk.bioavailable_amount(d.amt);
+                        state[cmt_idx] += d.amt;
                     } else {
                         // Unreachable from a validated call: `check_dose_compartments`
                         // (#375) rejects `cmt > n_states` up front — as an `Err`
@@ -1532,6 +1576,16 @@ pub fn propagate_one_cpt_oral(
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    /// The spare slot the fixtures below hold `F2` in: a dose into compartment 2 takes `F2`,
+    /// never the bare `F` (#3620).
+    const F2_SLOT: usize = crate::types::PK_IDX_LAGTIME + 1;
+
+    fn f2_map() -> DoseAttrMap {
+        let mut map = DoseAttrMap::default();
+        map.insert(crate::types::DoseAttr::F, 2, F2_SLOT);
+        map
+    }
     use crate::types::DoseEvent;
     use approx::assert_relative_eq;
 
@@ -1840,10 +1894,18 @@ pub mod tests {
         let preds = |amt: f64, f: f64| -> Vec<f64> {
             let doses = vec![DoseEvent::new(0.0, amt, 2, 25.0, false, 0.0)];
             let mut pk = pk_one_oral(5.0, 50.0, 1.2);
-            pk.values[crate::types::PK_IDX_F] = f;
+            pk.values[F2_SLOT] = f;
             obs_times
                 .iter()
-                .map(|&t| crate::pk::predict_concentration(PkModel::OneCptOral, &doses, t, &pk))
+                .map(|&t| {
+                    crate::pk::predict_concentration_with_map(
+                        PkModel::OneCptOral,
+                        &f2_map(),
+                        &doses,
+                        t,
+                        &pk,
+                    )
+                })
                 .collect()
         };
         let full = preds(100.0, 1.0);
@@ -1857,6 +1919,17 @@ pub mod tests {
             half_f.iter().zip(full.iter()).any(|(&h, &f)| (h - 0.4 * f).abs() > 1e-6),
             "rate-defined oral infusion under F must reshape, not scale"
         );
+        // The bare `F` is compartment 1's (#3620): it leaves this compartment-2 infusion alone.
+        let doses = vec![DoseEvent::new(0.0, 100.0, 2, 25.0, false, 0.0)];
+        let mut pk = pk_one_oral(5.0, 50.0, 1.2);
+        pk.values[crate::types::PK_IDX_F] = 0.4;
+        let bare: Vec<f64> = obs_times
+            .iter()
+            .map(|&t| crate::pk::predict_concentration(PkModel::OneCptOral, &doses, t, &pk))
+            .collect();
+        for (&b, &fu) in bare.iter().zip(full.iter()) {
+            assert_relative_eq!(b, fu, max_relative = 1e-12);
+        }
     }
 
     #[test]
@@ -3139,9 +3212,10 @@ pub mod tests {
         for (label, model, base) in cases {
             // (1) F=1: event-driven matches the superposition reference.
             let mut pk1 = base;
-            pk1.values[crate::types::PK_IDX_F] = 1.0;
-            let ed = event_driven_predictions(
+            pk1.values[F2_SLOT] = 1.0;
+            let ed = event_driven_predictions_with_map(
                 model,
+                &f2_map(),
                 &subj,
                 &vec![pk1; 1],
                 &vec![pk1; obs_times.len()],
@@ -3149,7 +3223,15 @@ pub mod tests {
             );
             let sup: Vec<f64> = obs_times
                 .iter()
-                .map(|&t| crate::pk::predict_concentration(model, &subj.doses, t, &pk1))
+                .map(|&t| {
+                    crate::pk::predict_concentration_with_map(
+                        model,
+                        &f2_map(),
+                        &subj.doses,
+                        t,
+                        &pk1,
+                    )
+                })
                 .collect();
             for (j, (&e, &s)) in ed.iter().zip(sup.iter()).enumerate() {
                 assert!(
@@ -3164,9 +3246,10 @@ pub mod tests {
             // rate and scales the duration, so the (F=0.4, AMT=100) curve equals
             // the (F=1, AMT=40) curve at the same rate - not 0.4x the F=1 curve.
             let mut pkf = base;
-            pkf.values[crate::types::PK_IDX_F] = 0.4;
-            let ed_f = event_driven_predictions(
+            pkf.values[F2_SLOT] = 0.4;
+            let ed_f = event_driven_predictions_with_map(
                 model,
+                &f2_map(),
                 &subj,
                 &vec![pkf; 1],
                 &vec![pkf; obs_times.len()],
@@ -3176,8 +3259,9 @@ pub mod tests {
                 vec![DoseEvent::new(0.0, 40.0, 2, 25.0, false, 0.0)],
                 obs_times.clone(),
             );
-            let ed_scaled = event_driven_predictions(
+            let ed_scaled = event_driven_predictions_with_map(
                 model,
+                &f2_map(),
                 &subj_scaled,
                 &vec![pk1; 1],
                 &vec![pk1; obs_times.len()],
@@ -3192,7 +3276,15 @@ pub mod tests {
             // one path applies F to the infusion rate and the other does not.
             let sup_f: Vec<f64> = obs_times
                 .iter()
-                .map(|&t| crate::pk::predict_concentration(model, &subj.doses, t, &pkf))
+                .map(|&t| {
+                    crate::pk::predict_concentration_with_map(
+                        model,
+                        &f2_map(),
+                        &subj.doses,
+                        t,
+                        &pkf,
+                    )
+                })
                 .collect();
             for (a_f, s_f) in ed_f.iter().zip(sup_f.iter()) {
                 assert_relative_eq!(*a_f, *s_f, epsilon = 1e-9, max_relative = 1e-7);
@@ -3226,9 +3318,10 @@ pub mod tests {
 
         for (label, model, base) in cases {
             let mut pk1 = base;
-            pk1.values[crate::types::PK_IDX_F] = 1.0;
-            let ed = event_driven_predictions(
+            pk1.values[F2_SLOT] = 1.0;
+            let ed = event_driven_predictions_with_map(
                 model,
+                &f2_map(),
                 &subj,
                 &vec![pk1; 1],
                 &vec![pk1; obs_times.len()],
@@ -3236,7 +3329,15 @@ pub mod tests {
             );
             let sup: Vec<f64> = obs_times
                 .iter()
-                .map(|&t| crate::pk::predict_concentration(model, &subj.doses, t, &pk1))
+                .map(|&t| {
+                    crate::pk::predict_concentration_with_map(
+                        model,
+                        &f2_map(),
+                        &subj.doses,
+                        t,
+                        &pk1,
+                    )
+                })
                 .collect();
             for (j, (&e, &s)) in ed.iter().zip(sup.iter()).enumerate() {
                 assert!(
@@ -3250,9 +3351,10 @@ pub mod tests {
             // rate and scales the duration, so the (F=0.4, AMT=100) SS curve
             // equals the (F=1, AMT=40) SS curve at the same rate - not 0.4x.
             let mut pkf = base;
-            pkf.values[crate::types::PK_IDX_F] = 0.4;
-            let ed_f = event_driven_predictions(
+            pkf.values[F2_SLOT] = 0.4;
+            let ed_f = event_driven_predictions_with_map(
                 model,
+                &f2_map(),
                 &subj,
                 &vec![pkf; 1],
                 &vec![pkf; obs_times.len()],
@@ -3262,8 +3364,9 @@ pub mod tests {
                 vec![DoseEvent::new(0.0, 40.0, 2, 25.0, true, 24.0)],
                 obs_times.clone(),
             );
-            let ed_scaled = event_driven_predictions(
+            let ed_scaled = event_driven_predictions_with_map(
                 model,
+                &f2_map(),
                 &subj_scaled,
                 &vec![pk1; 1],
                 &vec![pk1; obs_times.len()],
@@ -3279,7 +3382,15 @@ pub mod tests {
             // against silently dropping F.
             let sup_f: Vec<f64> = obs_times
                 .iter()
-                .map(|&t| crate::pk::predict_concentration(model, &subj.doses, t, &pkf))
+                .map(|&t| {
+                    crate::pk::predict_concentration_with_map(
+                        model,
+                        &f2_map(),
+                        &subj.doses,
+                        t,
+                        &pkf,
+                    )
+                })
                 .collect();
             for (a_f, s_f) in ed_f.iter().zip(sup_f.iter()) {
                 assert_relative_eq!(*a_f, *s_f, epsilon = 1e-12, max_relative = 1e-12);
@@ -4406,6 +4517,7 @@ pub mod tests {
             event_driven_predictions(PkModel::OneCptOral, &subj, &pk_dose, &pk_obs, &pk_only);
         let (preds, dense) = event_driven_predictions_with_readouts(
             PkModel::OneCptOral,
+            &DoseAttrMap::default(),
             &subj,
             &pk_dose,
             &pk_obs,
@@ -4451,8 +4563,15 @@ pub mod tests {
         let subj = make_subject(doses, vec![6.0, 18.0]);
         let pk = vec![pk_one(cl, v); 2];
         let rs = [Readout::before(12.0), Readout::after(12.0), Readout::before(24.0)];
-        let (_, dense) =
-            event_driven_predictions_with_readouts(PkModel::OneCptIv, &subj, &pk, &pk, &[], &rs);
+        let (_, dense) = event_driven_predictions_with_readouts(
+            PkModel::OneCptIv,
+            &DoseAttrMap::default(),
+            &subj,
+            &pk,
+            &pk,
+            &[],
+            &rs,
+        );
         let k = cl / v;
         let trough = 100.0 / v * (-k * 12.0).exp();
         assert_relative_eq!(dense[0], trough, max_relative = 1e-14);

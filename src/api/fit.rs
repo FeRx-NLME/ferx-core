@@ -161,6 +161,10 @@ mod optimizer_label_tests;
 #[path = "tests/joint_warm_start_tests.rs"]
 mod joint_warm_start_tests;
 
+#[cfg(test)]
+#[path = "tests/floor_escaped_settle_tests.rs"]
+mod floor_escaped_settle_tests;
+
 #[cfg(all(test, feature = "nn"))]
 #[path = "tests/nn_info_tests.rs"]
 mod nn_info_tests;
@@ -1050,6 +1054,11 @@ fn fit_unstamped(
     model: &CompiledModel, population: &Population, init_params: &ModelParameters,
     options: &FitOptions,
 ) -> Result<FitResult, EngineError> {
+    // #2960: the default `ode_abstol` on the scale of the data. First, so that everything
+    // below, the pool scope and the recorded settings included, sees the one value.
+    let scaled = super::ode_abstol::scaled_ode_abstol(model, population, options)
+        .map(|ode_abstol| FitOptions { ode_abstol, ..options.clone() });
+    let options = scaled.as_ref().unwrap_or(options);
     // #426: this call's `inner_optimizer` / `ebe_warm_start` are armed by `install_on_fit_pool`
     // (on the thread that runs the fit, and on the workers of the pool it picks), not here: unlike the ODE
     // override below, nothing before the pool solves an EBE. They were process globals that
@@ -1486,10 +1495,21 @@ fn floor_escaped(
     let nn_reg = crate::estimation::nn_reg::NnRegularizer::build(model, population, options);
     let priors = crate::estimation::outer_optimizer::build_prior_set(model, params);
     let n_subj = population.subjects.len();
-    crate::estimation::floor_escape::escape_floor(params, options, n_subj, run, |p| {
-        nn_reg.penalty_value(&p.theta)
-            + priors.penalty(&crate::estimation::parameterization::pack_params(p))
-    })
+    crate::estimation::floor_escape::escape_floor(
+        params,
+        options,
+        n_subj,
+        run,
+        |p| {
+            nn_reg.penalty_value(&p.theta)
+                + priors.penalty(&crate::estimation::parameterization::pack_params(p))
+        },
+        |stop, rescore| {
+            crate::estimation::outer_optimizer::settled_stop_rescore(
+                model, population, options, stop, rescore,
+            )
+        },
+    )
 }
 
 /// The optimizer a stage hands to the outer loop. A Laplace stage turns `auto` into NLopt
@@ -3139,11 +3159,14 @@ fn fit_inner(
             options.npde_match,
         )?;
         // The reference distribution's flip-flop count (#1928) has no other channel: the
-        // η = 0 refusal and the #785 EBE warning never see the reference draws. Only that
-        // one — the no-occasion warning is the fit's own, already reported for the fit.
-        result
-            .warnings
-            .extend(npde_warnings.into_iter().filter(|w| w.starts_with("W_SIMULATED_FLIP_FLOP")));
+        // η = 0 refusal and the #785 EBE warning never see the reference draws. So do the
+        // counts of subjects left without an NPDE (#3573). Not the no-occasion warning:
+        // that one is the fit's own, already reported for the fit.
+        result.warnings.extend(npde_warnings.into_iter().filter(|w| {
+            ["W_SIMULATED_FLIP_FLOP", "W_NPDE_CENSORED_SUBJECTS", "W_NPDE_RANK_DEFICIENT"]
+                .iter()
+                .any(|code| w.starts_with(code))
+        }));
         for (sr, sn) in subjects.iter_mut().zip(per_subj) {
             sr.npde = sn.npde;
             sr.npd = sn.npd;
@@ -3357,7 +3380,8 @@ fn fit_inner(
         warnings.push(
             "M3 censoring under FOCE uses non-interaction (Sheiner–Beal) semantics; \
              FOCE-M3 and FOCEI-M3 are different optima (as in NONMEM METHOD=1 LAPLACE \
-             with vs without INTER). Set method=focei for interaction semantics."
+             with vs without INTER). Set method=focei for interaction semantics, or method=laplace \
+             with n_agq > 1 under proportional or combined error (#2647)."
                 .to_string(),
         );
     }
@@ -3665,9 +3689,13 @@ fn fit_inner(
     // escalations, and escalations the guard discarded — none of which any production path
     // reported before. Emitted typed at source, at `Info` severity when the only thing to
     // report is that `auto` escalated and it worked.
+    // #3206 / #3273: the solver settings the fit integrated at (a model file's pin, unless the
+    // caller set one) — `ode_reltol` names the stiff method `auto` escalated to. Resolved from
+    // the options rather than the thread's armed override, so it does not depend on where that
+    // guard is dropped.
     if let Some((msg, entry)) = ode_solver_diagnostics_warning(
         &ode_solver_stats,
-        options,
+        &super::postfit::fit_reporting_options(model, options),
         SolverStatsPhase::PostfitPredictions,
     ) {
         warnings.push(msg);

@@ -346,7 +346,9 @@ Since #3005, after the outer optimizer of a FOCE-family fit stops (and after the
 `[mixture]` overrides, wherever it landed, on its internal guard included. It re-scores the stop and
 evaluates the objective once per such variance with that variance alone raised back to 1/1000 of its
 initial value, at the same one inner budget as the guard check below. Each variance that is lower
-there by more than `1e-6` is re-inflated to its initial value and the fit is resumed once.
+there by more than `1e-6` is re-inflated to its initial value and the fit is resumed once. The
+re-score is cold; a subject it finds on the stop's own EBE but scores worse there, across a kink of
+the prediction, keeps the stop's EBE ([a cold re-solve on the other side of the kink](foce.qmd#inner-loop-kink-cold-side), #3578).
 
 The outcomes are those of the guard check. A resumed run that ends lower is reported with an
 `optimizer_health` warning naming each variance, its value and both objectives; on the C-QTc model

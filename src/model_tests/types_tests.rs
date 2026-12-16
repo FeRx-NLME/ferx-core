@@ -1215,6 +1215,7 @@ fn warning_code_tokens_are_stable() {
         (DegenerateClearanceOrVolume, "degenerate_clearance_or_volume"),
         (OdeRhsRoute, "ode_rhs_route"),
         (LowerOptimumProbe, "lower_optimum_probe"),
+        (EbeNotStationary, "ebe_not_stationary"),
     ];
     // The list is hand-maintained, and had silently fallen four variants behind
     // when `StalledAtInit` was added (#997) — `FlipFlop`, `AbsorptionTwinDeclined`,
@@ -1267,11 +1268,12 @@ fn warning_code_tokens_are_stable() {
             DegenerateClearanceOrVolume => 38,
             OdeRhsRoute => 39,
             LowerOptimumProbe => 40,
+            EbeNotStationary => 41,
         }
     }
     assert_eq!(
         expected.len(),
-        41,
+        42,
         "every arm of `_every_variant_is_listed_above` needs a row in `expected`"
     );
     for (i, (code, _)) in expected.iter().enumerate() {
@@ -1702,10 +1704,12 @@ fn has_lagtime_answers_from_routed_slots_and_indexed_names_only() {
     let base = test_helpers::analytical_model(GradientMethod::Auto);
     assert!(!base.has_lagtime() && !base.has_lagtime_on_cmt(1));
 
-    // Route 1, either engine: the slot in `pk_indices` is the whole answer.
+    // Route 1, either engine: the slot in `pk_indices` is the whole answer, and the bare
+    // slot is compartment 1's (and `CMT=0`'s) only (#3620).
     let mut m = test_helpers::analytical_model(GradientMethod::Auto);
     m.pk_indices = vec![PK_IDX_CL, PK_IDX_LAGTIME];
-    assert!(m.has_lagtime() && m.has_lagtime_on_cmt(1) && m.has_lagtime_on_cmt(2));
+    assert!(m.has_lagtime() && m.has_lagtime_on_cmt(1) && m.has_lagtime_on_cmt(0));
+    assert!(!m.has_lagtime_on_cmt(2), "the bare lag must not count for compartment 2");
 
     // A bare name alone — the analytical false positive — is no longer a lag.
     let mut m = test_helpers::analytical_model(GradientMethod::Auto);
@@ -4074,10 +4078,13 @@ fn requires_random_effects_is_exactly_saem_imp_impmap_bayes() {
     }
 }
 
-/// `retain_records` drops a record's aligned covariate snapshot with it (#2562), so the
-/// snapshots still line up after the drop; a subject with no snapshot is left without.
+/// `retain_records` drops a record's aligned covariate snapshot (#2562) and occasion label
+/// (#3586) with it, so both still line up after the drop; a subject with neither is left
+/// without.
 ///
-/// Mutation: retain the records alone and the second record reads the third's `X`.
+/// Mutation: retain the records alone and the second record reads the third's `X`, or
+/// the labels no longer line up (the record's sdtab `OCC` goes blank); drop the `else`
+/// arm and misaligned labels survive with the kept records' length.
 #[cfg(feature = "survival")]
 #[test]
 fn retain_records_keeps_the_record_snapshots_aligned() {
@@ -4086,15 +4093,29 @@ fn retain_records_keeps_the_record_snapshots_aligned() {
     let mut s = Subject {
         obs_records: vec![rec(0.0), rec(1.0), rec(2.0)],
         endpoint_covariates: vec![x(0.0), x(1.0), x(2.0)],
+        endpoint_occasions: vec![7, 8, 9],
         ..Default::default()
     };
     s.retain_records(|r| !matches!(r, ObsRecord::DiscreteState { time, .. } if *time == 1.0));
     let snaps = s.record_covariate_snapshots().expect("still aligned");
     assert_eq!(snaps.iter().map(|m| m["X"]).collect::<Vec<_>>(), [0.0, 2.0]);
+    assert_eq!(s.endpoint_occasions, [7, 9]);
 
     let mut bare = Subject { obs_records: vec![rec(0.0), rec(1.0)], ..Default::default() };
     bare.retain_records(|_| false);
     assert!(bare.obs_records.is_empty() && bare.endpoint_covariates.is_empty());
+    assert!(bare.endpoint_occasions.is_empty());
+
+    // Labels that did not line up are cleared, not trimmed into a false alignment: two
+    // labels for three records would otherwise match the two records kept.
+    let mut skewed = Subject {
+        obs_records: vec![rec(0.0), rec(1.0), rec(2.0)],
+        endpoint_occasions: vec![7, 8],
+        ..Default::default()
+    };
+    skewed.retain_records(|r| !matches!(r, ObsRecord::DiscreteState { time, .. } if *time == 1.0));
+    assert_eq!(skewed.obs_records.len(), 2);
+    assert!(skewed.endpoint_occasions.is_empty(), "{:?}", skewed.endpoint_occasions);
 }
 
 /// #2741 T12: `time_after_dose(j)` is a thin wrapper over the time-keyed
@@ -4501,4 +4522,30 @@ fn saem_ofv_imp_readout_keys_do_not_warn() {
     .unsupported_keys_warnings();
     assert_eq!(w.len(), 1, "{w:?}");
     assert!(w[0].contains("`imp_seed` is not used"), "{}", w[0]);
+}
+
+/// `retain_records` keeps `record_rows` parallel to the records it keeps (#3591), and clears
+/// a `record_rows` that was not parallel to begin with rather than leave rows on the wrong
+/// records. Mutation: retain the records alone and the second record reports the dropped
+/// one's row.
+#[cfg(feature = "survival")]
+#[test]
+fn retain_records_keeps_the_record_rows_aligned() {
+    let rec = |t: f64| ObsRecord::DiscreteState { time: t, raw_time: t, state: 0, cmt: 1 };
+    let mut s = Subject {
+        obs_records: vec![rec(0.0), rec(1.0), rec(2.0)],
+        record_rows: vec![4, 7, 9],
+        ..Default::default()
+    };
+    s.retain_records(|r| !matches!(r, ObsRecord::DiscreteState { time, .. } if *time == 1.0));
+    assert_eq!(s.record_rows, [4, 9]);
+    assert_eq!((s.record_row(1), s.record_row(2)), (Some(9), None));
+
+    let mut short = Subject {
+        obs_records: vec![rec(0.0), rec(1.0)],
+        record_rows: vec![3],
+        ..Default::default()
+    };
+    short.retain_records(|_| true);
+    assert!(short.record_rows.is_empty(), "a row list that was not parallel is dropped");
 }

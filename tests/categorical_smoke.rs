@@ -860,14 +860,14 @@ mod binary_smoke {
         assert!(sims.iter().all(|r| (r.ipred - 0.8).abs() < 1e-9), "ipred must carry p = 0.8");
     }
 
-    /// **`raw_time` ≠ `time`.** The predictor runs on the engine's internal
-    /// (occasion-shifted) clock while every reported row carries the user's `raw_time` —
-    /// the reset-occasion case the field exists for. Every other test sets the two equal
-    /// and so cannot tell them apart; a mutation swapping `time` ↔ `raw_time` in
-    /// `for_each_binary_lp` passes the whole suite. Here `logit = THT · TIME` with internal
-    /// `time = 4.0` and user `raw_time = 1.0` pins both directions at once.
+    /// **`raw_time` ≠ `time`.** The predictor reads the written `TIME` (`raw_time`), as
+    /// NONMEM's `$ERROR` does on reset data that restarts `TIME` (#1978), and every reported
+    /// row carries it too — the reset-occasion case the field exists for. Every other test
+    /// sets the two equal and so cannot tell them apart; a mutation swapping `time` ↔
+    /// `raw_time` in `for_each_binary_lp` passes the whole suite. Here `logit = THT · TIME`
+    /// with internal `time = 4.0` and user `raw_time = 1.0` pins both directions at once.
     #[test]
-    fn binary_predict_uses_internal_time_and_reports_raw_time() {
+    fn binary_predict_uses_raw_time_and_reports_raw_time() {
         use ferx_core::types::{ObsRecord, Population, Prediction};
         let src = r"
 [parameters]
@@ -880,8 +880,8 @@ mod binary_smoke {
         let model = parse_model_string(src).unwrap();
         let mut s = common::subject("1", vec![], vec![], vec![], vec![]);
         s.obs_records = vec![ObsRecord::DiscreteState {
-            time: 4.0,     // internal (occasion-shifted) clock the predictor must use
-            raw_time: 1.0, // user clock every reported row must carry
+            time: 4.0,     // internal (occasion-shifted) clock the predictor must not read
+            raw_time: 1.0, // written clock the predictor reads and every row carries
             state: 1,
             cmt: 3,
         }];
@@ -904,15 +904,15 @@ mod binary_smoke {
         };
         let inv_logit = |x: f64| 1.0 / (1.0 + (-x).exp());
         assert!(
-            (probs[1] - inv_logit(4.0)).abs() < 1e-9,
-            "predictor must evaluate at internal time 4.0 (p≈{:.3}), got {}",
-            inv_logit(4.0),
+            (probs[1] - inv_logit(1.0)).abs() < 1e-9,
+            "predictor must evaluate at written time 1.0 (p≈{:.3}), got {}",
+            inv_logit(1.0),
             probs[1]
         );
         assert!(
-            (probs[1] - inv_logit(1.0)).abs() > 0.2,
-            "predictor must not have used raw_time 1.0 (p≈{:.3})",
-            inv_logit(1.0)
+            (probs[1] - inv_logit(4.0)).abs() > 0.2,
+            "predictor must not have used the internal time 4.0 (p≈{:.3})",
+            inv_logit(4.0)
         );
     }
 

@@ -1384,39 +1384,6 @@ fn the_nn_leg_runs_exactly_the_listed_binaries_and_the_lib() {
     assert!(body.contains("ferx-core/nn"), "the nn job does not turn `nn` on");
 }
 
-/// The canakinumab fetch keys on the planner: the anchor runs on exactly one shard
-/// at every N, and an unknown target is an error, not a silent `false`.
-#[test]
-fn has_target_finds_the_one_shard_running_a_target() {
-    for n in 1..=6 {
-        let hits: Vec<usize> = (1..=n)
-            .filter(|k| {
-                let out = shard_tool(
-                    &[
-                        "has-target",
-                        "slow",
-                        &k.to_string(),
-                        &n.to_string(),
-                        "--lib-parts",
-                        "1",
-                        "mbma_canakinumab_case_study",
-                    ]
-                    .map(|s| s.to_string()),
-                );
-                assert!(out.status.success());
-                match String::from_utf8_lossy(&out.stdout).trim() {
-                    "present=true" => true,
-                    "present=false" => false,
-                    other => panic!("has-target printed `{other}`"),
-                }
-            })
-            .collect();
-        assert_eq!(hits.len(), 1, "N={n}: the anchor is on shards {hits:?}");
-    }
-    let out = shard_tool(&["has-target", "slow", "1", "4", "no_such_target"].map(str::to_owned));
-    assert!(!out.status.success(), "an unknown target read as a plain `false`");
-}
-
 /// T13. `weights` reads a log fetched with `gh run view --log`, which writes colour
 /// codes in caret form (`^[[32m`) and prefixes every line with `job<TAB>step<TAB>`
 /// before the timestamp. The fixture is 38 lines of the `3b70b24b` core log. Each

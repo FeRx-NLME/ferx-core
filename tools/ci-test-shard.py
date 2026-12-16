@@ -5,7 +5,6 @@
                            [--manifest DIR] [--list-all] -- BUILD_ARGS... [-- HARNESS...]
     tools/ci-test-shard.py invocations SUITE K N [--lib-parts P]
     tools/ci-test-shard.py plan SUITE N [--lib-parts P]
-    tools/ci-test-shard.py has-target SUITE K N [--lib-parts P] TARGET
     tools/ci-test-shard.py check SUITE N DIR [--result R] [--budget-min M]
     tools/ci-test-shard.py check-nn CORE_DIR NN_DIR [--list PATH]
     tools/ci-test-shard.py weights SUITE LOG [--output PATH]
@@ -960,17 +959,6 @@ def cmd_plan(pos, p, output, opts):
         print(f"lib part {i}: {' '.join(fs)}")
 
 
-def cmd_has_target(pos, p, output, opts):
-    # One `present=true|false` line for `$GITHUB_OUTPUT`: the planner is the
-    # step's command, so an error here fails the step instead of reading false.
-    suite, k, n, name = suite_of(pos[0]), int(pos[1]), int(pos[2]), pos[3]
-    if name not in test_targets(suite):
-        die(f"has-target: `{name}` is not a test target of {suite}")
-    hit = any(inv[i + 1] == name for inv in invocations(suite, k, n, p)
-              for i, a in enumerate(inv[:-1]) if a == "--test")
-    print(f"present={'true' if hit else 'false'}")
-
-
 def cmd_check(pos, p, output, opts):
     budget = opts.get("budget-min")
     check(suite_of(pos[0]), int(pos[1]), pos[2], opts.get("result"),
@@ -989,7 +977,6 @@ def cmd_weights(pos, p, output, opts):
 COMMANDS = {
     "invocations": (3, cmd_invocations),
     "plan": (2, cmd_plan),
-    "has-target": (4, cmd_has_target),
     "check": (3, cmd_check),
     "check-nn": (2, cmd_check_nn),
     "weights": (2, cmd_weights),
