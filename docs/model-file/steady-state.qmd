@@ -578,14 +578,17 @@ committed as the anchor for this behaviour (`nonmem_anchor/ss_chz_r2_*.ctl`).
 
 ### `SS=2`
 
-NONMEM's `SS=2` semantic ("add to the existing train without
-re-equilibrating") is **not implemented**. The CSV reader accepts any
-positive integer in the `SS` column and treats it as a boolean: an
-`SS=2` row is parsed identically to `SS=1` and goes through the
-re-equilibration path described above. This is not bit-for-bit
-NONMEM-compatible for datasets that distinguish `SS=1` and `SS=2`
-records — convert `SS=2` rows to explicit dose records if the
-no-re-equilibration semantic is required.
+NONMEM's `SS=2` semantic (superimpose the steady state on the compartment's
+existing amounts, without a reset) is **not implemented**, and the CSV reader
+refuses it: an `SS=2` row fails at read time with an error that names
+[issue #694](https://github.com/FeRx-NLME/ferx-core/issues/694), rather than
+being run as `SS=1`. The reader accepts only `SS=0` and `SS=1`; `SS=3` and
+any other code are refused too.
+
+To keep the NONMEM meaning, write the doses out as explicit records: replace
+the `SS=2` row with the dosing history that brings the train to steady state
+(for example a run of doses at the same `II`, or an earlier dose row with
+`ADDL`), so that it adds to whatever the compartment already holds.
 
 ## NONMEM equivalence
 
