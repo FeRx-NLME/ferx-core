@@ -246,26 +246,28 @@ mod pkrtte_ode {
         assert!(n > 0 && differ * 50 < n, "{differ}/{n} band entries differ");
     }
 
-    /// #3507: the degeneracy guard counts renewals on a gap clock (`horizon / median gap`, as the
-    /// analytic reset stream does), not `H(horizon)` on one clock. A shape-2 gap hazard of scale
-    /// `s`, `H(τ) = (τ/s)²`, expects `20 / (s·√ln 2)` events by the horizon: at `s = 0.01` that
-    /// is ~2400, drawn (4483 over the two subjects), though `H(20)` on the recorded events' clock
-    /// is past the 1e6 cap (the old guard skipped subject 2 at ~2.25e6); at `s = 1e-5` it is
-    /// ~2.4e6, skipped with one warning per subject.
+    /// #3507: a gap-clock stream has no pre-flight event count; the walk's event cap bounds it.
+    /// Both cases are finite streams a count read off one clock, or off the first gap, skipped:
+    /// - a shape-2 gap hazard of scale `s = 0.01`, `H(τ) = (τ/s)²`, expects ~2400 renewals per
+    ///   subject by the horizon, though `H(20)` on the recorded events' clock is past the 1e6 cap
+    ///   (a `H(horizon)` guard skipped subject 2 at ~2.25e6);
+    /// - `K·exp(−K·TIME)/(1 + TSLE)` at `K = 1e8` integrates to at most 1 over the whole
+    ///   stream, so it expects at most one event per subject, though its first median gap,
+    ///   ~`ln(1/(1 − ln 2))/K`, is under `horizon / 1e6` (a `horizon / median gap` guard skipped
+    ///   every subject). The hazard is nonzero at `t = 0`: a `TSLE·…` pulse is 0 there, and the
+    ///   solver's error estimate steps over a pulse that narrow.
     #[test]
-    fn the_gap_clock_degeneracy_guard_counts_renewals() {
-        let run = |s: f64| {
-            let p = format!("[parameters]\n  theta TVS({s:e}, 1e-9, 1.0)\n");
-            let src = model_on(&p, "  S = TVS\n", "", "2 * TSLE / S^2", true, "reset");
+    fn a_gap_clock_stream_is_not_skipped_by_a_stationary_count() {
+        let run = |p: &str, indiv: &str, hazard: &str, n: usize| {
+            let src = model_on(p, indiv, "", hazard, true, "reset");
             let m = parse_model_string(&src).unwrap();
             let path = format!("{}/data/rtte_exponential.csv", env!("CARGO_MANIFEST_DIR"));
             let (mut pop, _) =
                 read_population_for(&m, &None, &path, None, None, None, &[]).unwrap();
-            pop.subjects.truncate(2);
+            pop.subjects.truncate(n);
             let o = ferx_core::SimulateOptions { horizon: Some(20.0), ..Default::default() };
             ferx_core::api::simulate_with_options_diag(&m, &pop, &m.default_params, 1, &o).unwrap()
         };
-        let drawn = run(0.01);
         let events = |o: &ferx_core::api::SimulationOutput| {
             o.results
                 .iter()
@@ -274,21 +276,31 @@ mod pkrtte_ode {
                 })
                 .count()
         };
-        eprintln!("s = 0.01: {} events, warnings {:?}", events(&drawn), drawn.warnings);
-        assert!(drawn.warnings.is_empty(), "{:#?}", drawn.warnings);
-        assert!((4000..6000).contains(&events(&drawn)), "~2400 per subject: {}", events(&drawn));
-        let skipped = run(1e-5);
-        assert_eq!((events(&skipped), skipped.results.len()), (0, 2), "one censor row each");
-        assert_eq!(skipped.warnings.len(), 2, "{:#?}", skipped.warnings);
+        let weibull =
+            run("[parameters]\n  theta TVS(0.01, 1e-9, 1.0)\n", "  S = TVS\n", "2 * TSLE / S^2", 2);
+        eprintln!("weibull: {} events, warnings {:?}", events(&weibull), weibull.warnings);
+        assert!(weibull.warnings.is_empty(), "{:#?}", weibull.warnings);
         assert!(
-            skipped
-                .warnings
-                .iter()
-                .all(|w| w.starts_with("W_RTTE_DEGENERATE")
-                    && w.contains("~2.402e6 events expected")),
-            "{:#?}",
-            skipped.warnings
+            (4000..6000).contains(&events(&weibull)),
+            "~2400 per subject: {}",
+            events(&weibull)
         );
+        let k = 1e8_f64;
+        assert!(
+            (1.0 / (1.0 - std::f64::consts::LN_2)).ln() / k < 20.0 / 1e6,
+            "premise: the first median gap is under horizon / 1e6"
+        );
+        let decaying = run(
+            &format!("[parameters]\n  theta TVK({k:e}, 1.0, 1e9)\n"),
+            "  K = TVK\n",
+            "K * exp(-K * TIME) / (1 + TSLE)",
+            100,
+        );
+        eprintln!("decaying: {} events, warnings {:?}", events(&decaying), decaying.warnings);
+        assert!(decaying.warnings.is_empty(), "{:#?}", decaying.warnings);
+        // Measured (macOS arm64, the seed varies by run): 90–102 events over the 100 subjects.
+        assert!((60..140).contains(&events(&decaying)), "~1 per subject: {}", events(&decaying));
+        assert_eq!(decaying.results.len(), events(&decaying) + 100, "one censor row each");
     }
 
     /// #762 on the ODE stream: a hazard expecting ~1e8 events before the horizon is skipped by

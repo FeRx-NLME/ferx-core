@@ -1575,7 +1575,9 @@ censoring takes the coverage at 3H/4 to 82 %, out of it.
 A degenerate draw is handled *per subject*, not by aborting the run: a non-positive /
 non-finite analytic hazard rate produces no event (the subject is censored), and an RTTE
 hazard so extreme it would fire more than a million times over the window has its stream
-skipped (also censored). For an ODE-accumulated (drug-driven) hazard, an event-time solve
+skipped (also censored); a drug-driven hazard on the gap clock `TSLE` has no up-front count
+(its gaps need not resemble one another), so its stream is cut at the millionth event
+instead (#3507). For an ODE-accumulated (drug-driven) hazard, an event-time solve
 that fails, for example because an `[odes]` state diverged for that subject's parameter
 draw, censors the subject at the observation window too. Under competing risks every cause
 of that subject is censored. The subject is not simulated past the failure, so its

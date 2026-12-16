@@ -1346,34 +1346,18 @@ fn simulate_ode_rtte_stream<R: rand::Rng>(
     let horizon = rows.horizon;
     let pk = EndpointStatePk::new(model, subject, theta, eta);
     let ode = model.ode_spec.as_ref().expect("ODE-accumulated hazard requires an [odes] block");
-    // The expected event count, as the analytic stream estimates it (#762): `H(horizon)` on
-    // one clock; on a gap clock (#3507), which restarts at each event, `horizon / median gap`,
-    // the median gap being where `H` on a fresh clock reaches `ln 2` (no RNG drawn). `H` on
-    // the recorded events' clock would count neither (`(t/s)²` at `t/s = 2000` is 4e6 against
-    // ~2400 renewals). A non-finite count is a failed solve, which the walk reports in its
-    // own words; a first gap past the horizon expects under one event.
-    let expected = if ode.gap_clocks().iter().any(|g| g.chz_state == chz_state) {
-        match crate::ode::predictions::ode_solve_until_chz_threshold(
-            ode,
-            pk.disposition(),
-            pk.init_reads(),
-            pk.dose_reads(),
-            subject,
-            chz_state,
-            std::f64::consts::LN_2,
-            horizon,
-        ) {
-            crate::ode::ThresholdOutcome::Crossed(t) => horizon / t,
-            crate::ode::ThresholdOutcome::CensoredAtHorizon => 0.0,
-            crate::ode::ThresholdOutcome::SolveFailed(_) => f64::NAN,
+    // The #762 pre-flight reads `H(horizon)` as the expected event count, which holds on one
+    // clock. A gap clock (#3507) restarts at each drawn event, and its gaps need not resemble
+    // one another (the hazard may read `TIME` or the PK), so no closed count exists: the walk's
+    // `MAX_RTTE_EVENTS` cap bounds it instead. A non-finite `H` is a failed solve, which the
+    // walk reports in its own words.
+    if !ode.gap_clocks().iter().any(|g| g.chz_state == chz_state) {
+        let expected = ode_cumhaz_hazard(model, subject, chz_state, theta, eta, &[horizon]).0[0];
+        if expected.is_finite() && expected > MAX_RTTE_EVENTS as f64 {
+            warnings.push(rows.skipped(expected));
+            rows.push(horizon, false, results);
+            return;
         }
-    } else {
-        ode_cumhaz_hazard(model, subject, chz_state, theta, eta, &[horizon]).0[0]
-    };
-    if expected.is_finite() && expected > MAX_RTTE_EVENTS as f64 {
-        warnings.push(rows.skipped(expected));
-        rows.push(horizon, false, results);
-        return;
     }
     let start = results.len();
     let exp1 = |rng: &mut R| -rng.sample::<f64, _>(rand::distr::Open01).ln();
