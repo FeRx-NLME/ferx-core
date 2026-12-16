@@ -1459,6 +1459,7 @@ fn analytic_cov_axes(
 ///
 /// Parallel subject assembly with a fixed-subject-order reduction, preserving deterministic
 /// results while distributing the quadrature node sweeps across workers.
+#[cfg(test)]
 pub(super) fn analytic_cov_assembly(
     model: &CompiledModel, population: &Population, template: &ModelParameters, x_hat: &[f64],
     eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], options: &FitOptions,
