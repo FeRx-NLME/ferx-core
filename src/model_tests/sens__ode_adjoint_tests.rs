@@ -13199,6 +13199,77 @@ fn m3_censored_rows_take_the_structured_kernel_exactly() {
     });
 }
 
+/// RUV IIV (`iiv_on_ruv`) rows take the structured kernel on the FOCEI-anchored objectives
+/// (#3638): FOCEI and the Gauss-Newton anchor's one node match the recorded kernel's Hessian,
+/// the rows gaining an `η_r` lane, `B`'s explicit `∂ℓ/∂η_r`, `H̃`'s `e_r G'ᵀ` cross term and its
+/// `e_r e_rᵀ` count. The exact anchor, quadrature and an M3-censored row under RUV IIV stay on
+/// the recorded kernel (asserted by the pass counter), with the same Hessian either way.
+/// Mutation: drop the `e_r e_rᵀ` count (`2·ag(at[5])`) or the explicit `∂ℓ/∂η_r` from the
+/// reduce → the FOCEI and Gauss-Newton gaps leave rounding.
+#[test]
+fn iiv_on_ruv_rows_take_the_structured_kernel_exactly() {
+    use ferx_model::sens::ode_provider::adjoint::hessian::st::{STRUCT_OFF, STRUCT_PASSES};
+    let mut m3 = parse_model_string(TWO_CPT_ODE_RUV).unwrap();
+    m3.bloq_method = crate::types::BloqMethod::M3;
+    let model = parse_model_string(TWO_CPT_ODE_RUV).unwrap();
+    assert!(model.residual_error_eta.is_some());
+    let mk = |m: &CompiledModel| {
+        subject(
+            m,
+            vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+            &TIMES,
+            &[0.1, -0.05, 0.12],
+        )
+    };
+    let plain = mk(&model);
+    let censored = censor(mk(&m3), &[0, 7, 8]);
+    with_fit_stack(|| {
+        for (label, m, s, objective, want_structured) in [
+            ("FOCEI", &model, &plain, Objective::Focei, true),
+            (
+                "Laplace, Gauss-Newton anchor",
+                &model,
+                &plain,
+                Objective::Agq { n_agq: 1, exact: false },
+                true,
+            ),
+            (
+                "Laplace, exact anchor",
+                &model,
+                &plain,
+                Objective::Agq { n_agq: 1, exact: true },
+                false,
+            ),
+            (
+                "AGQ 3, Gauss-Newton anchor",
+                &model,
+                &plain,
+                Objective::Agq { n_agq: 3, exact: false },
+                false,
+            ),
+            ("FOCEI, M3 rows", &m3, &censored, Objective::Focei, false),
+        ] {
+            let params = moved_params(m);
+            let x = pack_params(&params);
+            let eta = ebe_for(m, s, &params, 1e-12, true);
+            let h = |off: bool| {
+                STRUCT_OFF.with(|c| c.set(off));
+                STRUCT_PASSES.with(|c| c.set(0));
+                let h = subject_adjoint_cov_hessian(m, s, &params, &x, eta.as_slice(), objective);
+                STRUCT_OFF.with(|c| c.set(false));
+                h
+            };
+            let got = h(false).expect("the exact Hessian");
+            let structured = STRUCT_PASSES.with(std::cell::Cell::get) > 0;
+            assert_eq!(structured, want_structured, "{label}: structured passes {structured}");
+            let want = h(true).expect("the recorded kernel's Hessian");
+            let gap = rel_gap(got.as_slice(), want.as_slice());
+            eprintln!("RUV IIV, {label}: structured {structured}, gap {gap:.2e}");
+            assert!(gap < 1e-10, "{label}: {gap:.2e}");
+        }
+    });
+}
+
 /// `foce_f`'s inputs for `s` at `eta` (`f`, `G`, FOCE's `f(η = 0)`, the parameters) and the
 /// gate's `1 + tr S`.
 fn foce_inputs(
