@@ -392,7 +392,7 @@ impl CovPlan<'_> {
             && !reverse_per_direction()
             && self.nn_z.is_none()
             && self.sc.params.sigma.values.len() + 2 <= NL
-            && structured_rows_supported(self.ctx))
+            && structured_rows_supported(self.ctx, fam != Family::Foce))
         .then_some(fam)
     }
 

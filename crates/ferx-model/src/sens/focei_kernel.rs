@@ -534,12 +534,27 @@ fn log_phi<T: PkNum>(z: T) -> T {
     z.jet_unary(crate::sens::num::JetFn::LogNormCdf)
 }
 
+/// `|x| < ∞` as a branch: `false` on `NaN`.
+#[inline]
+fn finite<T: PkNum>(x: T) -> bool {
+    x.br_cmp_c(BranchCmp::Gt, f64::NEG_INFINITY) && x.br_cmp_c(BranchCmp::Lt, f64::INFINITY)
+}
+
 /// Inverse Mills ratio `h(z) = φ/Φ` with `h′ = −h(z + h)`, lifted to fourth order so the
 /// exact anchor's nested covariance dual differentiates it rather than poisoning (`lift2` left
 /// `h‴` unknown, #2093 review).
 #[inline]
 fn inv_mills<T: PkNum>(z: T) -> T {
     z.jet_unary(crate::sens::num::JetFn::InvMills)
+}
+
+/// An M3-censored row's `ℓ = −2·log Φ(±(y − f)/√V)` (`cens` its side) at prediction `fd` with
+/// variance `vd`, over any dual the caller carries: the one formula of `focei_rows`' censored
+/// arm, the structured covariance rows, `row_l` and FOCE's marginal censored term (#3638).
+#[inline]
+fn m3_l<D: PkNum>(y: f64, cens: i8, fd: D, vd: D) -> D {
+    let sgn = if cens < 0 { -1.0 } else { 1.0 };
+    D::from_f64(-2.0) * log_phi(D::from_f64(sgn) * (D::from_f64(y) - fd) / vd.sqrt())
 }
 
 /// One censored row's `−2·log Φ(z)` and the `H̃` coefficients `(g2, cz, cm)` of
@@ -663,12 +678,16 @@ fn focei_alpha<T: PkNum>(v: T, vf: T) -> T {
 }
 
 /// Row `j` of the FOCEI diagonal path as the structured covariance Hessian reads it (#2980):
-/// `(ℓ, ∂ℓ/∂f, α)` at prediction `f` — an uncensored Gaussian row, no RUV IIV, no SDE, no
-/// FREM ([`structured_rows_supported`]). `T` carries the derivatives the caller needs (a dual
-/// over the row's local inputs); the arithmetic is `focei_rows`'.
+/// `(ℓ, ∂ℓ/∂f, α)` at prediction `f` — a Gaussian or an M3-censored row (`α` then `m3_terms`'
+/// `H̃` weight), no RUV IIV, no SDE, no FREM ([`structured_rows_supported`]). `T` carries the
+/// derivatives the caller needs (a dual over the row's local inputs); the arithmetic is
+/// `focei_rows`'.
 pub fn focei_gauss_row<T: PkNum>(ctx: &LikCtx, j: usize, f: T, p: &ParT<T>) -> Option<(T, T, T)> {
     let pk = p.wrap_rows::<1>();
     let fd = DualT::<1, T> { v: f, g: [T::from_f64(1.0)] };
+    if let Some(cens) = ctx.censored(j) {
+        return focei_censored_row(ctx, j, cens, fd, p);
+    }
     let ruv = DualT::<1, T> { v: T::from_f64(1.0), g: [T::from_f64(0.0)] };
     let vd = ctx.variance_v(j, fd, ruv, &pk);
     if !positive_finite(vd.v) {
@@ -678,10 +697,35 @@ pub fn focei_gauss_row<T: PkNum>(ctx: &LikCtx, j: usize, f: T, p: &ParT<T>) -> O
     Some((lj.v, lj.g[0], focei_alpha(vd.v, vd.g[0])))
 }
 
-/// Row `j`'s `ℓ = r²/V + log V` alone at prediction `f` (an uncensored Gaussian row, as
-/// [`focei_gauss_row`]): what a quadrature node's aggregate `Σℓ` reads (#2980) — no
-/// derivative in `f` carried beyond `T`'s own.
+/// An M3-censored row (`cens` its side) on the structured path: [`focei_rows`]' censored arm
+/// at no RUV IIV and no SDE, `(ℓ, ∂ℓ/∂f, g2)` with `ℓ = −2·log Φ(±(y − f)/√V)` and `g2` the
+/// `H̃` weight of [`m3_terms`] (#3638). `ℓ` and `∂ℓ/∂f` both come from one [`m3_l`] dual. A
+/// non-finite `ℓ`, `∂ℓ/∂f` or `g2` (a limit so far into the tail that `z²` overflows) returns
+/// `None`, as a non-finite `V` does, so the subject declines to the recorded kernel.
+fn focei_censored_row<T: PkNum>(
+    ctx: &LikCtx, j: usize, cens: i8, fd: DualT<1, T>, p: &ParT<T>,
+) -> Option<(T, T, T)> {
+    let c = |x: f64| T::from_f64(x);
+    let y = ctx.subject.observations[j];
+    let (v, d, d2) = ctx.variance(j, fd.v, c(1.0), p);
+    if !positive_finite(v) {
+        return None;
+    }
+    let (_, g2, _, _) = m3_terms(y, fd.v, v, d, d2, cens);
+    let lift = |x: T| DualT::<1, T> { v: x, g: [c(0.0)] };
+    let mut vk = lift(v);
+    vk.g[0] = d;
+    let lj = m3_l(y, cens, fd, vk);
+    [lj.v, lj.g[0], g2].into_iter().all(finite).then_some((lj.v, lj.g[0], g2))
+}
+
+/// Row `j`'s `ℓ` alone at prediction `f` (`r²/V + log V` of a Gaussian row, `−2·log Φ` of an
+/// M3-censored one, as [`focei_gauss_row`]): what a quadrature node's aggregate `Σℓ` reads
+/// (#2980) — no derivative in `f` carried beyond `T`'s own.
 pub fn gauss_row_l<T: PkNum>(ctx: &LikCtx, j: usize, f: T, p: &ParT<T>) -> Option<T> {
+    if ctx.censored(j).is_some() {
+        return row_l(ctx, j, f, f, T::from_f64(0.0), T::from_f64(1.0), &[], p);
+    }
     let v = ctx.variance_v(j, f, T::from_f64(1.0), p);
     if !positive_finite(v) {
         return None;
@@ -691,21 +735,23 @@ pub fn gauss_row_l<T: PkNum>(ctx: &LikCtx, j: usize, f: T, p: &ParT<T>) -> Optio
 
 /// Whether a subject's FOCEI objective is the row-and-reduce form [`focei_gauss_row`] and the
 /// reduce `½·[ηᵀΩ⁻¹η + log|Ω| + log|Ω⁻¹ + Σ αGGᵀ|]` describe exactly: the diagonal path with
-/// every row an uncensored Gaussian one, no RUV IIV, no SDE, no FREM rows, no non-Gaussian
-/// records, no custom residual magnitude, a diagonal residual covariance — asked of
-/// `ResidualCov::is_dense` (`stats::residual_error`), which sees every correlation source,
+/// every row a Gaussian or an M3-censored one, no RUV IIV, no SDE, no FREM rows, no
+/// non-Gaussian records, no custom residual magnitude, a diagonal residual covariance — asked
+/// of `ResidualCov::is_dense` (`stats::residual_error`), which sees every correlation source,
 /// not only `block_sigma` pairs (#1081) — and a Gaussian prior: a density group (#1716) adds
-/// `½∇²c` to `H̃`, which the reduce's `Ω⁻¹ + Σ αGGᵀ` does not hold.
-pub fn structured_rows_supported(ctx: &LikCtx) -> bool {
+/// `½∇²c` to `H̃`, which the reduce's `Ω⁻¹ + Σ αGGᵀ` does not hold. `interaction = false`
+/// (plain FOCE) also excludes every M3-censored row: FOCE scores one at the marginal variance
+/// `R̃_jj = G_jΩG_jᵀ + R⁰`, which no row-local scalar holds (#3638).
+pub fn structured_rows_supported(ctx: &LikCtx, interaction: bool) -> bool {
     let m = ctx.model;
-    ctx.densities.is_empty()
+    (interaction || !(0..ctx.n()).any(|j| ctx.censored(j).is_some()))
+        && ctx.densities.is_empty()
         && !ctx.cov.is_dense()
         && m.residual_error_eta.is_none()
         && !ctx.sde
         && m.frem_config.is_none()
         && !ctx.subject.fremtype.iter().any(|&ft| ft > 0)
         && ctx.subject.obs_records.is_empty()
-        && !(0..ctx.n()).any(|j| ctx.censored(j).is_some())
         && !m.ruv_magnitude.as_ref().is_some_and(|rm| rm.is_active())
 }
 
@@ -879,8 +925,7 @@ fn focei_rows<T: PkNum, const K: usize>(
                 if ctx.sde {
                     vk.g[ip] = one;
                 }
-                let sgn = if cens < 0 { -1.0 } else { 1.0 };
-                let lj = lift(c(-2.0)) * log_phi(lift(c(sgn)) * (lift(c(y)) - fd) / vk.sqrt());
+                let lj = m3_l(y, cens, fd, vk);
                 dl[j] = lj.g[0];
                 if let Some(r) = rr {
                     explicit[r] = explicit[r] + lj.g[1];
@@ -1033,10 +1078,7 @@ pub fn foce_f<T: PkNum>(
         match ctx.censored(j) {
             Some(cens) if ctx.frem_row(j).is_none() => {
                 let rt = wsum3(0.0, (0..nn).map(|k| (one, lg[j][k], lg[j][k]))) + rd;
-                let sgn = if cens < 0 { -1.0 } else { 1.0 };
-                bloq = bloq
-                    + c(-2.0)
-                        * log_phi(c(sgn) * (c(ctx.subject.observations[j]) - f0[j]) / rt.sqrt());
+                bloq = bloq + m3_l(ctx.subject.observations[j], cens, f0[j], rt);
             }
             _ => quant.push(j),
         }
@@ -1269,10 +1311,7 @@ fn row_l<T: PkNum>(
             let r = c(y) - f;
             r * r / v + v.ln()
         }
-        Some(cens) => {
-            let sgn = if cens < 0 { -1.0 } else { 1.0 };
-            c(-2.0) * log_phi(c(sgn) * (c(y) - f) / v.sqrt())
-        }
+        Some(cens) => m3_l(y, cens, f, v),
     })
 }
 
