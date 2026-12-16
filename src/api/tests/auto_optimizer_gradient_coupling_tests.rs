@@ -72,7 +72,7 @@ fn fd_on_an_analytic_model_warns_and_names_both_optimizers() {
     // `auto (bobyqa)`), so the user can match the two up without the docs.
     assert!(d.message.contains("bobyqa"), "must name what auto resolved to: {}", d.message);
     assert!(
-        d.message.contains("nlopt_lbfgs"),
+        d.message.contains("trust_region"),
         "must name what auto would have resolved to under gradient = auto: {}",
         d.message
     );
@@ -263,7 +263,7 @@ fn the_warning_is_warning_severity_so_fit_forwards_it() {
 #[test]
 fn resolve_auto_is_unchanged_by_the_split() {
     for (model, expected) in [
-        (analytical_model(GradientMethod::Auto), Optimizer::NloptLbfgs),
+        (analytical_model(GradientMethod::Auto), Optimizer::TrustRegion),
         (analytical_model(GradientMethod::Fd), Optimizer::Bobyqa),
         (ode_model(GradientMethod::Auto), Optimizer::Bobyqa),
         (ode_model(GradientMethod::Fd), Optimizer::Bobyqa),
@@ -390,6 +390,7 @@ fn a_mixture_fit_warns_like_its_single_population_twin() {
             &model,
             true,
             true,
+            true,
         )
         .0,
         Optimizer::NloptLbfgs,
@@ -401,6 +402,7 @@ fn a_mixture_fit_warns_like_its_single_population_twin() {
             &model,
             true,
             false,
+            true,
         )
         .0,
         Optimizer::Bobyqa,

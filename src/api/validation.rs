@@ -5096,37 +5096,6 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
         }
     }
 
-    // ── Quadrature × trust_region: objective and gradient would disagree ──────────────────
-    // A quadrature stage minimises the AGQ marginal. `optimize_nlopt` and `optimize_bfgs` go through
-    // `population_gradient`, which branches on `agq_nodes()` to `agq::agq_population_gradient`; the
-    // trust-region path has its own `Gradient` impl (`trust_region::FoceiProblem`) with no such branch
-    // and returns the FOCE/Laplace closed form. That does not fail loudly: the outer loop would
-    // converge, silently, to the wrong parameters (AGQ OFVs at the FOCE optimum; see
-    // `FitOptions::agq_nodes`). Reject up front until the trust region routes the quadrature gradient
-    // (and gets a BHHH Hessian from per-subject AGQ scores), #1047.
-    if (laplace_stage || focei_quadrature) && options.optimizer == Optimizer::TrustRegion {
-        let label = if laplace_stage { "laplace" } else { "focei" };
-        diags.push(
-            Diagnostic::error(
-                "E_OPTIMIZER_AGQ",
-                format!(
-                    "optimizer = trust_region does not support the quadrature objective \
-                     (method = {label}{}). Its gradient is the FOCE/Laplace closed form, so it \
-                     would descend on a different function than the one being scored and \
-                     converge silently to the FOCE optimum while reporting quadrature OFVs. \
-                     Use optimizer = bobyqa, slsqp, lbfgs, nlopt_lbfgs, mma, or bfgs, which \
-                     route the quadrature gradient.",
-                    if focei_quadrature && !laplace_stage {
-                        format!(" with n_agq = {}", options.n_agq)
-                    } else {
-                        String::new()
-                    }
-                ),
-            )
-            .with_block("fit_options"),
-        );
-    }
-
     // Explicit `gradient_method = ad`: the Enzyme autodiff path was retired; the exact
     // derivatives are the default. Reject it rather than silently running a different
     // method. `auto` and `fd` are unaffected.
@@ -5184,12 +5153,21 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
             });
         let has_mixture = model.default_params.mixture.is_some();
         let in_scope = crate::sens::provider::analytic_outer_gradient_in_scope(model);
+        let unforced_options =
+            FitOptions { gradient_method: crate::types::GradientMethod::Auto, ..options.clone() };
         let resolve = |analytic: bool| {
             crate::estimation::outer_policy::resolve_outer_optimizer(
                 Optimizer::Auto,
                 model,
                 has_mixture,
                 analytic,
+                // The exact Hessian as the unforced fit would have it: `gradient = fd` also
+                // moves the covariance step to the stencil, and the counterfactual asks what
+                // `auto` picks with the gradient left at `auto`.
+                crate::estimation::covariance::analytic_r_expected_unforced(
+                    model,
+                    &unforced_options,
+                ),
             )
             .0
         };
@@ -5433,19 +5411,6 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                 .with_block("fit_options"),
             );
         }
-    }
-
-    // The trust-region outer optimizer does not thread kappas through its OFV.
-    if model.n_kappa > 0 && options.optimizer == Optimizer::TrustRegion {
-        diags.push(
-            Diagnostic::error(
-                "E_OPTIMIZER_IOV",
-                "optimizer = trust_region does not support IOV (n_kappa > 0). \
-                 Use optimizer = bobyqa, slsqp, lbfgs, nlopt_lbfgs, mma, or bfgs \
-                 for models with kappa declarations.",
-            )
-            .with_block("fit_options"),
-        );
     }
 
     diags

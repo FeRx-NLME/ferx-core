@@ -7,8 +7,13 @@ use crate::types::*;
 /// `Optimizer::resolve_auto` alone is wrong on a mixture model (#1381).
 /// `analytic_outer_gradient` is a parameter so the same rule answers the
 /// counterfactual "what would `auto` pick had the gradient not been forced?".
+/// `exact_hessian` says whether the exact Hessian serves the fit: `auto` takes the trust
+/// region on an exact gradient only where it does (#2976), because without it every model
+/// refresh is a finite-difference Hessian of ~2n² reconverged population solves, where
+/// L-BFGS needs none.
 pub fn resolve_outer_optimizer(
     requested: Optimizer, model: &CompiledModel, has_mixture: bool, analytic_outer_gradient: bool,
+    exact_hessian: bool,
 ) -> (Optimizer, Option<String>) {
     // Mixture models (#977, #3025). An analytic posterior-weighted outer gradient exists
     // for the mixture objective, so `auto` resolves exactly as for a single population
@@ -26,8 +31,13 @@ pub fn resolve_outer_optimizer(
             Optimizer::Bobyqa | Optimizer::Slsqp | Optimizer::NloptLbfgs | Optimizer::Mma => {
                 requested
             }
+            // The trust region does not carry the mixture objective either (#2976): a
+            // mixture takes L-BFGS on the exact gradient, where `auto` would say trust region.
             Optimizer::Auto | Optimizer::Bfgs | Optimizer::Lbfgs | Optimizer::TrustRegion => {
-                Optimizer::Auto.resolve_auto_given_analytic(model, analytic_outer_gradient)
+                match Optimizer::Auto.resolve_auto_given_analytic(model, analytic_outer_gradient) {
+                    Optimizer::TrustRegion => Optimizer::NloptLbfgs,
+                    other => other,
+                }
             }
         };
         // The warning is owed exactly when an *explicit* choice did not run — keyed
@@ -50,7 +60,11 @@ pub fn resolve_outer_optimizer(
         });
         return (resolved, warning);
     }
-    (requested.resolve_auto_given_analytic(model, analytic_outer_gradient), None)
+    let resolved = requested.resolve_auto_given_analytic(model, analytic_outer_gradient);
+    if requested == Optimizer::Auto && resolved == Optimizer::TrustRegion && !exact_hessian {
+        return (Optimizer::NloptLbfgs, None);
+    }
+    (resolved, None)
 }
 
 /// Resolve the derivative-free `bobyqa` outer optimizer's `ftol_rel` stop tolerance.

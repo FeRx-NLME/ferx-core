@@ -954,7 +954,7 @@ fn mixture_auto_resolves_to_lbfgs_for_every_method_and_explicit_bobyqa_is_honour
     let single = parse_model_string(ONE_CPT_IV).expect("parse");
     let resolve = |m: &CompiledModel, method, req| {
         let request = stage_optimizer_request(method, req);
-        resolve_outer_optimizer(request, m, m.mixture.is_some(), true).0
+        resolve_outer_optimizer(request, m, m.mixture.is_some(), true, true).0
     };
     // The single-population control resolves the same way.
     assert_eq!(resolve(&single, EstimationMethod::Laplace, Optimizer::Auto), Optimizer::NloptLbfgs);

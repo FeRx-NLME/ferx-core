@@ -9950,7 +9950,7 @@ pub struct FitResult {
     /// Outer optimizer used for this fit, as a lowercase label ("bobyqa",
     /// "slsqp", "nlopt_lbfgs", "mma", "bfgs", "lbfgs", "trust_region"). When the
     /// `optimizer = auto` default resolved the choice, the label is the compound
-    /// form `"auto (<resolved>)"` — e.g. `"auto (nlopt_lbfgs)"` — recording both
+    /// form `"auto (<resolved>)"` — e.g. `"auto (trust_region)"` — recording both
     /// the setting and what actually ran. An explicit choice is reported as what
     /// ran too: a `[mixture]` model replaces an optimizer that cannot carry the
     /// mixture objective with what [`Optimizer::Auto`] resolves to, reported as such
@@ -11345,8 +11345,8 @@ pub struct FitOptions {
     /// draws each subject's η independently. Applies to the Gaussian NPDE/NPD/EPRED/PWRES,
     /// not the time-to-event NPDE.
     pub npde_match: Option<crate::propensity_match::MatchMethod>,
-    /// Maximum Steihaug CG iterations (trust-region only). `None` (default):
-    /// `ceil(sqrt(n_params)).clamp(5, n_params)`; `Some(50)` recovers the old fixed budget.
+    /// No effect since #2975: `optimizer = trust_region` solves its subproblem exactly on the
+    /// exact Hessian's eigenbasis. Kept so existing model files and callers still parse.
     pub steihaug_max_iters: Option<usize>,
     /// Use detected mu-referencing to centre ETA starting points (default `true`).
     pub mu_referencing: bool,
@@ -11723,10 +11723,10 @@ impl CompiledModel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Optimizer {
-    /// Pick the outer optimizer from the model (default): [`Optimizer::NloptLbfgs`] with an
-    /// analytic gradient, [`Optimizer::Bobyqa`] on FD, `NloptLbfgs` above
-    /// [`BOBYQA_MAX_DIM`]. A `[mixture]` model follows the same rule on the exact mixture
-    /// gradient (#3025). Benchmarks (#490).
+    /// Pick the outer optimizer from the model (default): [`Optimizer::TrustRegion`] with the
+    /// exact gradient and Hessian, [`Optimizer::NloptLbfgs`] with the exact gradient alone
+    /// (#2975), [`Optimizer::Bobyqa`] on FD, `NloptLbfgs` above [`BOBYQA_MAX_DIM`]. Benchmarks
+    /// (#490, #2975).
     /// See [`Optimizer::resolve_auto`].
     Auto,
     Bfgs,
@@ -11741,7 +11741,11 @@ pub enum Optimizer {
     /// NLopt LN_BOBYQA, derivative-free; re-evaluates the objective at every trial point, so
     /// it avoids the fixed-EBE gradient bias. See `docs/estimation/optimizers.qmd`.
     Bobyqa,
-    /// Newton trust-region with Steihaug CG subproblem (via argmin)
+    /// PORT-style model/trust-region method on exact second-order information (#2975):
+    /// a saddle-free exact Hessian seeds a damped BFGS model, refreshed exactly on a
+    /// poor step or a change of the active bound set, with an exact eigen-subproblem
+    /// and a stop certified on the exact Newton decrement. What [`Optimizer::Auto`]
+    /// resolves to on an exact gradient.
     TrustRegion,
 }
 
@@ -11977,14 +11981,14 @@ pub enum InnerOptimizer {
 /// [`FitOptions::scale_params`] bool when not `None`. `Rescale2` + `bfgs` reaches OFV
 /// −1198.97 on `two_cpt_oral_cov` (nlmixr2 −1199.24) where unscaled optimizers stall near
 /// −1152/−1192, but bound width is unrelated to curvature: it harms `Bobyqa` (`emax_pkpd`
-/// −36.76 → −13.51, `three_cpt_iv` −730.6 → −715.9) and drove L-BFGS into a bound on
-/// ill-conditioned fits, hence the default [`Auto`](Self::Auto) resolves to `Abs`
-/// (`outer_optimizer::resolve_scaling`).
+/// −36.76 → −13.51, `three_cpt_iv` −730.6 → −715.9), hence the default
+/// [`Auto`](Self::Auto) (`outer_optimizer::resolve_scaling`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ParameterScaling {
-    /// Default: `Abs` for the gradient-based optimizers (`Bfgs`, `Lbfgs`, `NloptLbfgs`,
-    /// `Slsqp` — which also keeps its IOV cold-start win, #335), else unscaled with the
-    /// legacy `scale_params` / IOV auto-enable.
+    /// **Default.** `NloptLbfgs` and `Slsqp` scale each free coordinate by its exact
+    /// curvature at the start, `1/√|∂²OFV/∂x²|` (#2975); the built-in `Bfgs`/`Lbfgs` take
+    /// `Abs`; `Bobyqa`, `Mma` and `TrustRegion` are left unscaled, with the legacy
+    /// `scale_params` / IOV-auto-enable still applying in that unscaled branch.
     #[default]
     Auto,
     /// No scaling: the legacy `scale_params` bool (and the IOV+SLSQP auto-enable).
@@ -12011,7 +12015,7 @@ impl Optimizer {
     }
 
     /// Resolve [`Optimizer::Auto`] for `model` (other variants unchanged):
-    /// [`Optimizer::NloptLbfgs`] when the analytic outer gradient is available (the same
+    /// [`Optimizer::TrustRegion`] when the exact outer gradient is available (the same
     /// predicate as `build_info::gradient_method_outer`), else [`Optimizer::Bobyqa`] (#490),
     /// except L-BFGS above [`BOBYQA_MAX_DIM`] free parameters (#1064).
     pub fn resolve_auto(self, model: &CompiledModel) -> Optimizer {
@@ -12035,8 +12039,9 @@ impl Optimizer {
             return Optimizer::NloptLbfgs;
         }
         // Shared predicate so `auto` never disagrees with the outer loop's gradient dispatch.
+        // With an exact gradient `auto` takes the trust region (#2975).
         if analytic_outer_gradient {
-            Optimizer::NloptLbfgs
+            Optimizer::TrustRegion
         } else {
             Optimizer::Bobyqa
         }
