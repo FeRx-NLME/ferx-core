@@ -719,7 +719,7 @@ pub fn gauss_row_l<T: PkNum>(ctx: &LikCtx, j: usize, f: T, p: &ParT<T>) -> Optio
 /// Whether a subject's FOCEI objective is the row-and-reduce form [`focei_gauss_row`] and the
 /// reduce `½·[ηᵀΩ⁻¹η + log|Ω| + log|Ω⁻¹ + Σ αGGᵀ|]` describe exactly: the diagonal path with
 /// every row a Gaussian or an M3-censored one (FOCE's censored rows read the marginal moments
-/// `R̃_jj`, not a row-local term: [`has_censored_rows`]), no RUV IIV, no SDE, no FREM rows, no non-Gaussian
+/// `R̃_jj`, not a row-local term: `has_censored_rows`), no RUV IIV, no SDE, no FREM rows, no non-Gaussian
 /// records, no custom residual magnitude, a diagonal residual covariance — asked of
 /// `ResidualCov::is_dense` (`stats::residual_error`), which sees every correlation source,
 /// not only `block_sigma` pairs (#1081) — and a Gaussian prior: a density group (#1716) adds
