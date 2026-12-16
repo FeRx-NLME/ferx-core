@@ -12289,15 +12289,6 @@ fn backtracking_line_search_probing(
     (0.0, None)
 }
 
-/// [`backtracking_line_search_probing`] with every probe started from `prev_etas` unchanged.
-#[cfg(test)]
-fn backtracking_line_search_warm(
-    x: &[f64], d: &[f64], g: &[f64], f0: f64, bounds: &PackedBounds, prev_etas: &[DVector<f64>],
-    f_only: &dyn Fn(&[f64], &[DVector<f64>]) -> f64,
-) -> f64 {
-    backtracking_line_search_probing(x, d, g, f0, bounds, &mut |xp| (f_only(xp, prev_etas), None)).0
-}
-
 /// Analytic covariance-step gradient with ETAs/H fixed: `2·pop_nll` with no
 /// omega-prior add-back (both the SB and Laplace marginals already carry Ω —
 /// #243/#249). The production stencil inlines a serial variant (plus the #274 Δ

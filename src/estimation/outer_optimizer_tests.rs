@@ -3122,7 +3122,7 @@ fn test_slsqp_moves_on_mu_referenced_two_cpt_oral_cov() {
 
 /// Drives the `Optimizer::Bfgs` branch of `optimize_population` for a few
 /// outer iterations. Exercises `optimize_bfgs`, `bfgs_update`, and
-/// `backtracking_line_search_warm` end-to-end on a tiny 1-cpt IV problem
+/// `backtracking_line_search_probing` end-to-end on a tiny 1-cpt IV problem
 /// without running to convergence (fast, Tier-1).
 #[test]
 fn bfgs_optimizer_runs_and_improves_ofv() {

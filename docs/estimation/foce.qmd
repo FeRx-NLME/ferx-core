@@ -1199,6 +1199,8 @@ instead, and a solve that ends there is retried from it. Both are triggered by t
 objective, not by the size of the step, so neither touches a working prediction. A subject
 the adjoint declines, or one with no data, is predicted not to move.
 
+### Predicted line-search probes {#predicted-line-search-probes}
+
 The built-in BFGS and L-BFGS loops (`Optimizer::Bfgs` and `Optimizer::Lbfgs`, reachable from the
 Rust API only) predict the starts of their line-search probes the same way, from the incumbent's
 mode response ([#3638](https://github.com/FeRx-NLME/ferx-core/issues/3638)). The accepted probe's
