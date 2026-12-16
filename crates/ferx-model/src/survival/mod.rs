@@ -121,15 +121,19 @@ pub(crate) fn curves_nll_visit_g<T: PkNum>(
 }
 
 /// [`curves_nll_visit_g`] over an ODE-accumulated hazard's curves, which run on absolute time.
-/// Clock-reset needs each gap's own solve from its renewal state, so the parser and
-/// `check_rtte_records` refuse it with an ODE hazard and it is the repel sentinel here (#3152).
+/// A clock-reset hazard reads its gap clock inside the solve (`TSLE`, #3507): the accumulator
+/// integrates `h(t − tₖ₋₁, A(t))` over each gap and `h(tₖ)` is read on the clock of the gap it
+/// ends, so gap `k` scores `H(tₖ) − H(tₖ₋₁) − log h(tₖ)` off the one solve, which is the
+/// clock-forward telescoping (#3152). [`rtte_reset_nll_from_curves_g`] instead reads one curve
+/// at each gap's duration, which only a hazard of gap time alone has.
 pub(crate) fn ode_curves_nll_visit_g<T: PkNum>(
     records: &[ObsRecord], recurrence: TteRecurrence, cumhaz_at: impl Fn(f64) -> T,
     hazard_at: impl Fn(f64) -> T, tol: MonoTol, visit: &mut impl FnMut(RecordTerm<T>),
 ) -> T {
-    if matches!(recurrence, TteRecurrence::Repeated { clock: RtteClock::Reset }) {
-        return T::from_f64(SUBJECT_SENTINEL_NLL);
-    }
+    let recurrence = match recurrence {
+        TteRecurrence::Repeated { .. } => TteRecurrence::Repeated { clock: RtteClock::Forward },
+        single => single,
+    };
     curves_nll_visit_g(records, recurrence, cumhaz_at, hazard_at, tol, visit)
 }
 
@@ -1091,6 +1095,7 @@ pub fn ode_cumhaz_hazard(
     for (i, &t) in times.iter().enumerate() {
         cum[i] = states[i][chz_state];
         let rhs_params = crate::ode::predictions::rhs_ext_params_at(
+            ode,
             subject,
             &dose_lagtimes,
             pk.disposition().at(t),
@@ -1339,15 +1344,21 @@ fn simulate_ode_rtte_stream<R: rand::Rng>(
     results: &mut Vec<crate::sim_result::SimulationResult>, warnings: &mut Vec<String>,
 ) {
     let horizon = rows.horizon;
-    let expected = ode_cumhaz_hazard(model, subject, chz_state, theta, eta, &[horizon]).0[0];
-    // A non-finite `H` is a failed solve, which the walk reports in its own words.
-    if expected.is_finite() && expected > MAX_RTTE_EVENTS as f64 {
-        warnings.push(rows.skipped(expected));
-        rows.push(horizon, false, results);
-        return;
-    }
     let pk = EndpointStatePk::new(model, subject, theta, eta);
     let ode = model.ode_spec.as_ref().expect("ODE-accumulated hazard requires an [odes] block");
+    // The #762 pre-flight reads `H(horizon)` as the expected event count, which holds on one
+    // clock. A gap clock (#3507) restarts at each drawn event, and its gaps need not resemble
+    // one another (the hazard may read `TIME` or the PK), so no closed count exists: the walk's
+    // `MAX_RTTE_EVENTS` cap bounds it instead. A non-finite `H` is a failed solve, which the
+    // walk reports in its own words.
+    if !ode.gap_clocks().iter().any(|g| g.chz_state == chz_state) {
+        let expected = ode_cumhaz_hazard(model, subject, chz_state, theta, eta, &[horizon]).0[0];
+        if expected.is_finite() && expected > MAX_RTTE_EVENTS as f64 {
+            warnings.push(rows.skipped(expected));
+            rows.push(horizon, false, results);
+            return;
+        }
+    }
     let start = results.len();
     let exp1 = |rng: &mut R| -rng.sample::<f64, _>(rand::distr::Open01).ln();
     let mut level = exp1(rng);
@@ -1445,15 +1456,12 @@ pub fn simulate_tte_reporting<R: rand::Rng>(
                 let params = param_fn(theta, eta, &subject.covariates);
                 simulate_rtte_stream(*family, &params, clock, entry, &rows, rng, results, warnings);
             }
-            (HazardSpec::OdeAccumulated { chz_state }, RtteClock::Forward) => {
+            // Either clock: a clock-reset hazard's gap clock restarts inside the walk (#3507).
+            (HazardSpec::OdeAccumulated { chz_state }, _) => {
                 simulate_ode_rtte_stream(
                     model, subject, theta, eta, *chz_state, &rows, rng, results, warnings,
                 );
             }
-            (HazardSpec::OdeAccumulated { .. }, RtteClock::Reset) => panic!(
-                "CMT={cmt}: clock-reset RTTE with an ODE-accumulated hazard reached simulation; \
-                 `validate_tte_simulatable` refuses it, so this is unreachable"
-            ),
         }
         return;
     }

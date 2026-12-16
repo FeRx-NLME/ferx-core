@@ -39146,3 +39146,63 @@ fn ode_hazard_mu_ref_comes_from_individual_parameters() {
         .expect("direct θ/η in an ODE hazard is refused");
     assert!(err.contains("ETA_H") && err.contains("TVH"), "{err}");
 }
+
+/// #3507: the gap clock `TSLE`. A `type = rtte, clock = reset` ODE hazard reading it (either
+/// case) gets one gap clock on its CMT, held on a hidden synthetic parameter; a hazard that
+/// does not read it gets none. `TSLE` in a clock-forward or single-event hazard, in another
+/// `[odes]` line, or as a declared name is refused, each with its own message; a longer name
+/// that starts with `TSLE` is not a read of it.
+#[cfg(feature = "survival")]
+#[test]
+fn the_gap_clock_tsle_is_read_only_by_a_clock_reset_hazard() {
+    let model = |head: &str, hazard: &str, odes_extra: &str, indiv_extra: &str| {
+        crate::test_models::ODE_9
+            .replace("  cmt    = 2\n", &format!("  cmt    = 2\n{head}"))
+            .replace("H0 * exp(BETA * (central / V))", hazard)
+            .replace(
+                "  d/dt(depot)   = -KA * depot\n",
+                &format!("{odes_extra}  d/dt(depot)   = -KA * depot\n"),
+            )
+            .replace("  BETA = TVBETA\n", &format!("  BETA = TVBETA\n{indiv_extra}"))
+    };
+    let reset = "  type = rtte\n  clock = reset\n";
+    let gap_clocks = |src: &str| {
+        let m = parse_model_string(src).unwrap_or_else(|e| panic!("parses: {e}"));
+        ferx_model::internal::gap_clock_cmts(&m.ode_spec.expect("ODE"))
+    };
+    for hazard in ["H0 * TSLE * exp(BETA * (central / V))", "H0 * tsle"] {
+        assert_eq!(gap_clocks(&model(reset, hazard, "", "")), vec![2], "{hazard}");
+    }
+    assert!(gap_clocks(&model(reset, "H0 * TIME", "", "")).is_empty(), "no TSLE, no gap clock");
+    assert!(is_synthetic_readout_param("__ferx_tlast_2"), "hidden from output");
+    // `TSLEX` is a parameter, not the gap clock, so a clock-forward hazard may read it.
+    let tslex = model("  type = rtte\n", "H0 * TSLEX", "", "  TSLEX = TVH0\n");
+    assert!(gap_clocks(&tslex).is_empty());
+
+    for head in ["  type = rtte\n", "  type = rtte\n  clock = forward\n", ""] {
+        let err = parse_model_string(&model(head, "H0 * TSLE", "", "")).expect_err(head);
+        assert!(
+            err.contains("reads `TSLE`") && err.contains("only a `type = rtte, clock = reset`"),
+            "{head}: {err}"
+        );
+    }
+    let err = parse_model_string(&model(reset, "H0 * TSLE", "  G = TSLE\n", "")).unwrap_err();
+    assert!(err.contains("`TSLE` (the time since the previous event) is readable only"), "{err}");
+    assert!(!err.contains("reads `TSLE`"), "{err}");
+    let err = parse_model_string(&model(reset, "H0", "", "  TSLE = TVH0\n")).unwrap_err();
+    assert!(err.contains("the name `TSLE` is reserved"), "{err}");
+    // The anchor's prefix is reserved under its own name, not as a readout's.
+    let err = parse_model_string(&model(
+        reset,
+        "H0",
+        "",
+        "  __ferx_tlast_9 = TVH0
+",
+    ))
+    .unwrap_err();
+    assert!(
+        err.contains("reserved `__ferx_tlast_` prefix") && err.contains("gap-clock anchor"),
+        "{err}"
+    );
+    assert!(!err.contains("__ferx_ro_") && !err.contains("Form-C"), "{err}");
+}

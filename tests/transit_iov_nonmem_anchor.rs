@@ -17,9 +17,10 @@
 //! no-ω-collapse design. NONMEM 7.6.0 FOCEI: #OBJV = -1374.269 at THETA = (9.2367, 27.920,
 //! 0.9951, 2.9893), ω²(BSV V) = 0.114001, ω²(IOV CL) = 0.060242, σ² = 0.010481.
 //!
-//! Because `one_cpt_transit`'s single disposition compartment *is* CMT 1, ferx reads the very
-//! same csv NONMEM does (no depot/central re-keying). ODE tolerances are pinned to 1e-9 to
-//! mirror NONMEM's `TOL=9`.
+//! NONMEM's `$DES` has a single compartment, so the csv records observations on CMT 1. ferx
+//! numbers `one_cpt_transit`'s compartments depot 1, central 2, so the test re-keys the loaded
+//! observations to CMT 2 (#3621): the same DV, likelihood-identical, and no
+//! `W_OBS_CMT_NOT_PREDICTED`. ODE tolerances are pinned to 1e-9 to mirror NONMEM's `TOL=9`.
 //!
 //! **Result:** ferx's transit+IOV OFV matches #OBJV to ~0.016, and its per-subject BSV-V EBEs and
 //! objective contributions match NONMEM's `.phi` — the ODE-path IOV FOCEI objective sits in the
@@ -120,8 +121,13 @@ fn transit_iov_objective_matches_nonmem() {
     );
 
     let model = parse_model_string(&fixed).expect("fixed-param transit IOV model parses");
-    let pop = read_nonmem_csv(Path::new("nonmem_anchor/transit_iov.csv"), None, Some("OCC"))
+    let mut pop = read_nonmem_csv(Path::new("nonmem_anchor/transit_iov.csv"), None, Some("OCC"))
         .expect("transit_iov anchor data loads");
+    // NONMEM's central is its only compartment, CMT 1; ferx's `one_cpt_transit` central is 2.
+    for subj in &mut pop.subjects {
+        assert!(subj.obs_cmts.iter().all(|&c| c == 1));
+        subj.obs_cmts.iter_mut().for_each(|c| *c = 2);
+    }
 
     let mut opts = FitOptions::default();
     opts.method = EstimationMethod::FoceI;
@@ -135,6 +141,7 @@ fn transit_iov_objective_matches_nonmem() {
     let result = fit(&model, &pop, &model.default_params, &opts)
         .expect("fixed-param transit IOV objective evaluation must run");
 
+    assert!(!result.warnings.iter().any(|w| w.contains("W_OBS_CMT")), "{:?}", result.warnings);
     let diff = (NM_OFV_NO_CONST - result.ofv).abs();
     println!(
         "FERX transit+IOV @ NONMEM optimum = {:.4}; NONMEM #OBJV = {:.4}; |gap| = {:.4}",

@@ -274,11 +274,11 @@ Hessian eigenvalue — the `Covariance step regularized: eigenvalue floor applie
 [`covariance_regularized`](../warnings.qmd#codes-covariance) warning — fails
 as well (#1512); the non-finite cross-partial note that shares that code does
 not. The floor replaces a direction of negative or
-near-zero curvature with a finite one, so the matrix both thresholds read no
+near-zero curvature with a finite one, so the matrix the thresholds read no
 longer shows the problem: a collapsed peripheral compartment (V2 → 0, Q free)
 on warfarin read a condition number of 2.98 next to a TVQ RSE of 293519 %, and
-passed. The floor fires only when the Hessian is indefinite or its smallest
-eigenvalue is below `1e-10` of its largest (or below `1e-12` outright, when
+passed before #1512 and `max_rse_pct`. The floor fires only when the Hessian is
+indefinite or its smallest eigenvalue is below `1e-10` of its largest (or below `1e-12` outright, when
 the whole spectrum is that small), the analogue of NONMEM's "R matrix
 algorithmically singular", so the check applies at every `severity` the
 warning reports: that grade measures how much the floor moved the *reported*

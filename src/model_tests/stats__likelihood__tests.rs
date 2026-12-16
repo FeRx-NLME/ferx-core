@@ -2036,6 +2036,106 @@ fn rtte_forward_ode_hazard_scores_the_same_on_every_arm() {
     assert!((single - on_walk).abs() > 0.1, "premise: the records couple");
 }
 
+/// #3507: a clock-reset RTTE endpoint on [`joint_pktte_ode_model`]'s drug-driven hazard, the
+/// hazard reading the gap clock `TSLE`. The parser gives CMT 2 one gap clock on a hidden
+/// synthetic parameter; the dual walks and the #570 share decline it (the same hazard on
+/// `TIME` takes both), so the dedicated solve scores it. Against a hand quadrature outside
+/// both engines (1-cpt oral superposition, Simpson per gap split at the doses): an event an
+/// hour after the 12 h dose, one long after the 0 h dose, and a censor, so the gap clock and
+/// the exposure both move. A segment not broken at a record, an anchor not restarted at it,
+/// or `h(tₖ)` read on the new gap's clock (`TSLE = 0`) each move the score.
+#[cfg(feature = "survival")]
+#[test]
+fn rtte_gap_clock_ode_hazard_restarts_at_each_record() {
+    use crate::types::{EventType, ObsRecord};
+    let src = |hazard: &str| {
+        crate::test_models::ODE_9
+            .replace("  cmt    = 2\n", "  cmt    = 2\n  type = rtte\n  clock = reset\n")
+            .replace("H0 * exp(BETA * (central / V))", hazard)
+    };
+    let parse = |h: &str| crate::parser::model_parser::parse_model_string(&src(h)).unwrap();
+    let mut gap = parse("H0 * TSLE * exp(BETA * (central / V))");
+    let on_time = parse("H0 * TIME * exp(BETA * (central / V))");
+    let ode = gap.ode_spec.as_mut().unwrap();
+    (ode.solver_opts.reltol, ode.solver_opts.abstol) = (1e-11, 1e-13);
+    let cmts = ferx_model::internal::gap_clock_cmts;
+    assert_eq!(cmts(ode), vec![2]);
+    assert!(cmts(on_time.ode_spec.as_ref().unwrap()).is_empty(), "TIME: no gap clock");
+
+    let mut s = ebe_pktte_subject("A", 0.0, false);
+    let rec = |time, event_type| ObsRecord::Event { time, event_type, entry_time: 0.0, cmt: 2 };
+    s.obs_records = vec![
+        rec(8.0, EventType::Exact),
+        rec(13.0, EventType::Exact),
+        rec(30.0, EventType::RightCensored),
+    ];
+    let (theta, eta) = (gap.default_params.theta.clone(), [0.3]);
+    let in_scope = crate::sens::ode_provider::adjoint::ode_hazard_walk_in_scope;
+    let model_scope = crate::sens::ode_provider::ode_walk_model_scope;
+    assert!(!in_scope(&gap, &s) && in_scope(&on_time, &s), "the walk straddle");
+    assert!(!model_scope(&gap) && model_scope(&on_time), "the recorder straddle");
+    assert!(try_joint_pktte_shared_solve(&gap, &s, &theta, &eta).is_none(), "share declines");
+    assert!(try_joint_pktte_shared_solve(&on_time, &s, &theta, &eta).is_some(), "share serves");
+
+    let score = |m: &CompiledModel| {
+        let Some(EndpointLikelihood::Tte { hazard, recurrence, .. }) = m.endpoints.get(&2) else {
+            panic!("a TTE endpoint on CMT 2");
+        };
+        tte_endpoint_nll_visit(
+            m,
+            &s,
+            hazard,
+            *recurrence,
+            &s.obs_records,
+            &theta,
+            &eta,
+            None,
+            &mut |_| {},
+        )
+    };
+
+    // The oracle: `central(t)` by superposition of the three oral doses, `h = H0·τ·exp(β·c/V)`.
+    let [cl, v, ka, h0, beta] = [theta[0] * eta[0].exp(), theta[1], theta[2], theta[3], theta[4]];
+    let ke = cl / v;
+    let central = |t: f64| -> f64 {
+        [0.0, 12.0, 24.0]
+            .iter()
+            .filter(|&&d| t > d)
+            .map(|&d| 100.0 * ka / (ka - ke) * ((-ke * (t - d)).exp() - (-ka * (t - d)).exp()))
+            .sum()
+    };
+    let h = |t: f64, anchor: f64| h0 * (t - anchor) * (beta * central(t) / v).exp();
+    let simpson = |a: f64, b: f64, anchor: f64| {
+        let n = 20_000;
+        let dx = (b - a) / n as f64;
+        let f = |i: usize| h(a + i as f64 * dx, anchor);
+        (f(0) + f(n) + (1..n).map(|i| f(i) * if i % 2 == 1 { 4.0 } else { 2.0 }).sum::<f64>()) * dx
+            / 3.0
+    };
+    let mut oracle = 0.0;
+    let mut prev = 0.0;
+    for (t, exact) in [(8.0, true), (13.0, true), (30.0, false)] {
+        let mut cuts = vec![prev];
+        cuts.extend([12.0, 24.0].into_iter().filter(|&d| prev < d && d < t));
+        cuts.push(t);
+        oracle += cuts.windows(2).map(|w| simpson(w[0], w[1], prev)).sum::<f64>();
+        if exact {
+            oracle -= h(t, prev).ln();
+        }
+        prev = t;
+    }
+    let got = score(&gap);
+    let forward = score(&on_time);
+    eprintln!(
+        "gap clock {got:.12}, oracle {oracle:.12}, |Δ| {:.2e}, TIME {forward:.6}",
+        (got - oracle).abs()
+    );
+    assert!(got.is_finite() && got < 1e19, "{got}");
+    // Measured (macOS arm64) 3.94e-12 at `ode_reltol` 1e-11; 25×.
+    assert!((got - oracle).abs() < 1e-10, "gap clock {got} vs oracle {oracle}");
+    assert!((forward - got).abs() > 0.1, "premise: the gap clock moves the score");
+}
+
 /// #1885's ODE fixture (the plan's M4): [`joint_pktte_ode_model`]'s subject on oral
 /// 100 at 0/12/24, so the later doses land on residual drug, with PK observations at
 /// 2/6/14/26 and one exact event at `t_event` on CMT 2. With `reset`, one EVID=3

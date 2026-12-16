@@ -163,7 +163,7 @@ fn generate_tvcov_oral_dataset() {
         seed_csv.push_str(&format!("{id},0,.,1,100,1,0,1,{wt0}\n"));
         for &tad in TADS {
             let wt = wt_at(base, step, tad);
-            seed_csv.push_str(&format!("{id},{tad},1,0,.,1,0,0,{wt}\n"));
+            seed_csv.push_str(&format!("{id},{tad},1,0,.,2,0,0,{wt}\n"));
         }
     }
     let tmp = std::env::temp_dir().join("ferx_tvcov_seed.csv");
@@ -186,7 +186,7 @@ fn generate_tvcov_oral_dataset() {
             // Deterministic ±~1.5% multiplicative noise (no RNG).
             let n = ((j as f64 * 1.7 + i as f64 * 2.3).sin()) * 0.015;
             let dv = preds[j] * (1.0 + n);
-            out.push_str(&format!("{id},{tad},{dv:.6},0,.,1,0,0,{wt}\n"));
+            out.push_str(&format!("{id},{tad},{dv:.6},0,.,2,0,0,{wt}\n"));
         }
     }
 
