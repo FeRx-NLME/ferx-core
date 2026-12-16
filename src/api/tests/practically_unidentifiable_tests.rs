@@ -1,9 +1,12 @@
 //! The `practically_unidentifiable` warning (#3657): its detector over a synthetic
-//! covariance, both sides of each gate, and its exact text in both of its forms.
+//! covariance, both sides of each gate, and its exact text in each of its forms.
 //!
-//! The message's input space: no weak direction (no warning); one THETA named (`Fix it`);
-//! several THETAs named (`Fix one of them`, the reparameterization sentence and the count of
-//! combinations). The tail (limit form, design) holds in every case. The detector's gates:
+//! The message's input space: no weak direction (no warning); one THETA alone (`Fix it`);
+//! several THETAs each alone (`Fix them`, no reparameterization); a direction naming several
+//! THETAs (`a combination of`, or `N combinations of` for several directions over one set,
+//! with `Fix one of them` and the reparameterization sentence), beside any lone THETAs; and
+//! `largest standard error` once there is more than one direction. The tail (limit form,
+//! design) holds in every case. The detector's gates:
 //! the log-SE threshold, the loading share that names a THETA, and the THETAs it examines
 //! (free, log-packed, finite block, the THETA block only).
 
@@ -64,7 +67,7 @@ fn combination_message_is_exact() {
     let (msg, entry) = warn(Some(&cov), &params(2)).expect("one weak direction");
     assert_eq!(
         msg,
-        "Practically unidentifiable: the data do not determine 1 combination(s) of TH1, TH2 \
+        "Practically unidentifiable: the data do not determine a combination of TH1, TH2 \
          (standard error 10.00 on the log scale; above 1, not determined to within a factor \
          of e). Fix one of them at a value from the literature or an earlier study; \
          reparameterize so the model estimates what the data do determine (for example their \
@@ -88,7 +91,9 @@ fn several_directions_are_counted_and_names_deduplicated() {
         let cov = DMatrix::from_row_slice(2, 2, &[a, b, b, a]);
         let (msg, entry) = warn(Some(&cov), &params(2)).expect("two weak directions");
         assert!(
-            msg.contains("do not determine 2 combination(s) of TH1, TH2 (standard error 5.00"),
+            msg.contains(
+                "do not determine 2 combinations of TH1, TH2 (largest standard error 5.00"
+            ),
             "{msg}"
         );
         let d = entry.details.expect("details");
@@ -96,10 +101,39 @@ fn several_directions_are_counted_and_names_deduplicated() {
         let se = |k: usize| d["directions"][k]["log_se"].as_f64().unwrap();
         assert!((se(0) - 5.0).abs() < 1e-12 && (se(1) - 3.0).abs() < 1e-12, "{d}");
     }
-    // Largest in the middle: the eigensolver's own order does not put it first.
+    // Largest in the middle: the eigensolver's own order does not put it first. Three
+    // independent THETAs are not a combination: no ratio of them is determined (#3659 review
+    // r1).
     let cov = DMatrix::from_diagonal(&DVector::from_vec(vec![4.0, 25.0, 9.0]));
     let (msg, _) = warn(Some(&cov), &params(3)).expect("three weak directions");
-    assert!(msg.contains("3 combination(s) of TH1, TH2, TH3 (standard error 5.00"), "{msg}");
+    assert_eq!(
+        msg,
+        "Practically unidentifiable: the data do not determine TH1, TH2, TH3 (largest standard \
+         error 5.00 on the log scale; above 1, not determined to within a factor of e). Fix \
+         them at values from the literature or an earlier study; replace a process the fit \
+         drives toward a limit by that limit (for example a binding rate running toward \
+         infinity by a quasi-equilibrium or quasi-steady-state form); or change the design or \
+         the observed quantity so the data inform it."
+    );
+}
+
+/// A THETA undetermined alone beside a pair undetermined together: the lone one is named
+/// apart from the combination, and the combination's remedies apply (#3659 review r1).
+#[test]
+fn a_lone_theta_is_named_apart_from_a_combination() {
+    let mut cov = DMatrix::from_diagonal(&DVector::from_vec(vec![4.0, 0.01, 0.01]));
+    cov.view_mut((1, 1), (2, 2)).copy_from(&one_direction(100.0, &[1.0, 1.0]));
+    let (msg, entry) = warn(Some(&cov), &params(3)).expect("two weak directions");
+    assert!(
+        msg.starts_with(
+            "Practically unidentifiable: the data do not determine TH1; a combination of TH2, \
+             TH3 (largest standard error 10.00 on the log scale"
+        ),
+        "{msg}"
+    );
+    assert!(msg.contains("Fix one of them") && msg.contains("their ratio or product"), "{msg}");
+    let d = entry.details.expect("details");
+    assert_eq!(d["parameters"], serde_json::json!(["TH1", "TH2", "TH3"]));
 }
 
 /// The threshold, straddled: log SE 0.99 is silent, 1.01 warns.

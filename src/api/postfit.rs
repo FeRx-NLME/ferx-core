@@ -3542,22 +3542,43 @@ pub(crate) fn practically_unidentifiable_warning(
     let mut named: Vec<usize> = dirs.iter().flat_map(|d| d.loadings.iter().map(|l| l.0)).collect();
     named.sort_unstable();
     named.dedup();
-    let list = named.iter().map(|&i| name(i)).collect::<Vec<_>>().join(", ");
-    let (what, fix) = if named.len() == 1 {
-        (
-            format!("the data do not determine {list}"),
-            "Fix it at a value from the literature or an earlier study",
-        )
+    // A direction that names one THETA is that THETA alone; only a direction naming several
+    // is a combination, and only then is a ratio or product of them determined (#3659 review
+    // r1). Single THETAs first, then each distinct set of several with its count, in THETA
+    // order whatever the eigensolver's order.
+    let mut sets: Vec<Vec<usize>> = dirs
+        .iter()
+        .map(|d| {
+            let mut s: Vec<usize> = d.loadings.iter().map(|l| l.0).collect();
+            s.sort_unstable();
+            s
+        })
+        .collect();
+    sets.sort();
+    let names = |s: &[usize]| s.iter().map(|&i| name(i)).collect::<Vec<_>>().join(", ");
+    let singles: Vec<usize> = sets.iter().filter(|s| s.len() == 1).map(|s| s[0]).collect();
+    let mut items: Vec<String> = Vec::new();
+    if !singles.is_empty() {
+        items.push(names(&singles));
+    }
+    for group in sets.chunk_by(|a, b| a == b).filter(|g| g[0].len() > 1) {
+        items.push(match group.len() {
+            1 => format!("a combination of {}", names(&group[0])),
+            k => format!("{k} combinations of {}", names(&group[0])),
+        });
+    }
+    let fix = if singles.len() < sets.len() {
+        "Fix one of them at a value from the literature or an earlier study; reparameterize so \
+         the model estimates what the data do determine (for example their ratio or product)"
+    } else if singles.len() == 1 {
+        "Fix it at a value from the literature or an earlier study"
     } else {
-        (
-            format!("the data do not determine {} combination(s) of {list}", dirs.len()),
-            "Fix one of them at a value from the literature or an earlier study; reparameterize \
-             so the model estimates what the data do determine (for example their ratio or \
-             product)",
-        )
+        "Fix them at values from the literature or an earlier study"
     };
+    let what = format!("the data do not determine {}", items.join("; "));
+    let se = if dirs.len() == 1 { "standard error" } else { "largest standard error" };
     let msg = format!(
-        "Practically unidentifiable: {what} (standard error {worst:.2} on the log scale; \
+        "Practically unidentifiable: {what} ({se} {worst:.2} on the log scale; \
          above {UNIDENTIFIABLE_LOG_SE}, not determined to within a factor of e). {fix}; \
          replace a process the fit drives toward a limit by that limit (for example a binding \
          rate running toward infinity by a quasi-equilibrium or quasi-steady-state form); or \
