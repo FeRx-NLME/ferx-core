@@ -425,11 +425,17 @@ mod tests {
     /// only the last state's elimination rate. The recording's outputs are the states `used`
     /// at the span's end.
     fn chain(used: &[usize]) -> Recording {
+        chain_with(used, false, false)
+    }
+
+    /// [`chain`], with the last rate a model parameter `theta` instead of η1's, and the outputs
+    /// scaled after the call `post` (so the call's outputs are followed by another instruction).
+    fn chain_with(used: &[usize], theta: bool, post: bool) -> Recording {
         FORCE.with(|f| f.set(true));
         let _rec = begin();
         let (e0, e1) = (Tr::eta(0, 0.1), Tr::eta(1, 0.1));
         let k = |c: f64| Tr::from_f64(c);
-        let p = [k(0.5) * e1.exp()];
+        let p = [if theta { Tr::theta(0, 0.5) } else { k(0.5) * e1.exp() }];
         let u0 = [k(1.0) + k(0.2) * e0, k(0.0), k(0.0)];
         let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
             du[0] = -(k(0.5) * u[0]);
@@ -440,7 +446,10 @@ mod tests {
         let mut auto = OdeAutoSwitchState::default();
         let (hard, _) = Tr::ode_segment(&rhs, &u0, (0.0, 4.0), &p, &[4.0], &[], &opts, &mut auto)
             .expect("records as a loop call");
-        let y: Vec<u32> = used.iter().map(|&i| hard[0].u[i].reg()).collect();
+        let y: Vec<u32> = used
+            .iter()
+            .map(|&i| if post { (hard[0].u[i] * k(2.0)).reg() } else { hard[0].u[i].reg() })
+            .collect();
         end(Some(y)).expect("records")
     }
 
@@ -506,5 +515,64 @@ mod tests {
         let g = RUNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let kept = g.as_ref().expect("runs were noted");
         assert!(kept.steps.contains(&9) && kept.steps.contains(&3) && kept.l >= 4);
+    }
+
+    /// A parameter feeding a rate carries no η direction, so only η0 (the first state's initial
+    /// value) has lanes, all of them reachable; scaling the outputs after the call changes no
+    /// count.
+    #[test]
+    fn a_parameter_rate_and_trailing_instructions_leave_the_counts() {
+        let p = count(&chain_with(&[0, 1, 2], true, true));
+        assert_eq!((p.calls, p.states), (1, 3));
+        assert_eq!((p.dense1, p.reach1), (3, 3));
+        assert_eq!((p.dense2, p.reach2), (3, 3));
+        assert_eq!((p.adj_states, p.adj_needed), (3, 3));
+        // Only the middle state observed, through a trailing scale: the last has no adjoint.
+        let p = count(&chain_with(&[1], true, true));
+        assert_eq!((p.adj_states, p.adj_needed), (3, 2));
+    }
+
+    /// No recorded call, no counts: a body without an ODE call adds nothing.
+    #[test]
+    fn a_recording_without_a_call_counts_nothing() {
+        let p = counts(&[], 0, &[], &[], &[], 3);
+        assert_eq!((p.calls, p.states, p.q, p.dense1, p.adj_states), (0, 0, 3, 0, 0));
+    }
+
+    /// Degenerate shares: nothing counted is 0%, not a division by zero.
+    #[test]
+    fn a_share_of_nothing_is_zero() {
+        assert_eq!(pct(0, 0), 0.0);
+        assert_eq!(pct(1, 4), 25.0);
+        let r = Runs::default();
+        let l = lines(&Plans { calls: 1, states: 1, max_states: 1, ..Plans::default() }, Some(&r));
+        assert!(l[2].contains("0 logged, 0 lanes/state"), "{}", l[2]);
+        assert!(l[2].contains("estimated removable 0.0%"), "{}", l[2]);
+    }
+
+    /// Planning an ODE recording adds its call to the totals, running the plan logs a run, and
+    /// the report (through the profile hook the CLI calls) prints them without panicking. Other
+    /// tests add to the same totals, so each is checked to have grown.
+    #[test]
+    fn planning_and_running_a_recording_feeds_the_totals() {
+        let calls = || PLANS.lock().unwrap().as_ref().map_or(0, |p| p.calls);
+        let runs = || RUNS.lock().unwrap().as_ref().map_or(0, |r| r.n);
+        let rec = chain(&[0, 1, 2]);
+        let (c0, r0) = (calls(), runs());
+        let l1 = super::super::Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let plan = rec.plan(l1, 2, 0).expect("plans");
+        assert!(calls() > c0, "planning counts the call");
+        let l = l1.lanes();
+        let mut u = vec![0.0; 2 * l];
+        for k in 0..2 {
+            u[k * l] = 0.1;
+            u[k * l + 1 + k] = 1.0;
+        }
+        plan.forward_kept(l1, &u, &[]).expect("runs");
+        assert!(runs() > r0, "a logged run is noted");
+        let steps = RUNS.lock().unwrap().as_ref().map(|r| r.steps.clone()).unwrap();
+        assert!(steps.iter().any(|&s| s > 0), "the run took steps");
+        report();
+        crate::pk::event_driven::profile_report();
     }
 }
