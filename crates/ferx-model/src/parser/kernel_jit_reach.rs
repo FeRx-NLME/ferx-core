@@ -7,14 +7,23 @@
 //! state in a direction vanishes identically when no path through the state Jacobian's
 //! structurally nonzero entries leads to that state from the states whose right-hand side or
 //! initial value depends on that direction; and the adjoint of a state vanishes when no
-//! observed state can be reached from it. The analysis here follows both over the recording:
-//! each loop call's outputs get the directions their *state* can carry, which the next call
-//! then reads as its initial state's directions, where the production masks
-//! (`direction_masks`) give every output the union of all the call's inputs.
-use super::{def, direction_masks, uses, CallKind, DirMask, Flat};
-use std::collections::HashMap;
+//! output of the recording can be reached from it. The analysis here follows both over the
+//! recording: each loop call's outputs get the directions their *state* can carry, which the
+//! next call then reads as its initial state's directions, where the production masks
+//! (`direction_masks`) give every output the union of all the call's inputs; and a backward
+//! pass carries what the recording's outputs need through every call to the ones before it.
+//!
+//! Each distinct recording structure is counted once, however often and at whatever layouts it
+//! is planned, and [`report`] clears the totals, so a report covers the plans and runs since
+//! the previous one. Turning the diagnostic on adds work (the right-hand sides' structure at
+//! record time, a lock per logged run), so profiled timings are not comparable with unprofiled
+//! ones.
+use super::ode_loop::RhsStructure;
+use super::{def, direction_masks, uses, CallKind, DirMask, Flat, Layout, LoopSpec};
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 /// Whether the diagnostic is on (`FERX_PROFILE=1`).
 pub(super) fn enabled() -> bool {
@@ -41,7 +50,9 @@ thread_local! {
 
 /// Per output of a body its structural dependence on the body's inputs `ins`, as a bitset: an
 /// instruction reads its operands, so a value depends on whatever its operands do. Branch-free:
-/// a recorded body selects with `Select` and `Gate`, whose condition counts as an operand.
+/// a recorded body selects with `Select` and `Gate`, whose condition counts as an operand. A
+/// body's registers are single-assignment (each instruction defines a fresh one, and the inputs
+/// are defined outside it), so no instruction overwrites an input's entry.
 pub(super) fn out_deps(body: &[Flat], ins: &[u32], outs: &[u32]) -> Box<[Box<[u64]>]> {
     let words = ins.len().div_ceil(64).max(1);
     let mut dep: HashMap<u32, Vec<u64>> = HashMap::new();
@@ -74,6 +85,9 @@ pub(super) struct Plans {
     pub(super) calls: u64,
     pub(super) states: u64,
     pub(super) max_states: usize,
+    /// ODE loop calls left out: their arguments do not match the call's inputs, or the
+    /// right-hand side's structure was not recorded.
+    pub(super) skipped: u64,
     /// η directions of the layout (largest).
     pub(super) q: usize,
     /// Structurally nonzero Jacobian entries, and the entries a dense one has.
@@ -85,7 +99,7 @@ pub(super) struct Plans {
     pub(super) reach1: u64,
     pub(super) dense2: u64,
     pub(super) reach2: u64,
-    /// States, and those with a path to an observed (used) state.
+    /// States, and those with a path to an output of the recording.
     pub(super) adj_states: u64,
     pub(super) adj_needed: u64,
 }
@@ -97,23 +111,31 @@ struct Runs {
     steps: Vec<u32>,
     bytes: u64,
     max_bytes: usize,
+    /// Lanes per state (largest).
     l: usize,
+    /// Per layout the bytes of the logs' saved lanes, the part of a log that grows with the
+    /// lanes per state.
+    lane_bytes: HashMap<Layout, u64>,
 }
 
 static PLANS: Mutex<Option<Plans>> = Mutex::new(None);
 static RUNS: Mutex<Option<Runs>> = Mutex::new(None);
+/// The recording structures counted so far ([`structure_key`]).
+static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
 /// Cap on the per-run step counts kept for the median.
 const MAX_RUNS_KEPT: usize = 1 << 20;
 
-/// A logged run took `steps` accepted steps at `l` lanes and left a log of `bytes`.
-pub(super) fn note_run(l: usize, steps: usize, bytes: usize) {
-    let mut g = RUNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+/// A run at `layout` took `steps` accepted steps at `l` lanes per state, and left a log of
+/// `bytes`, `lane_bytes` of them saved lanes.
+pub(super) fn note_run(layout: Layout, l: usize, steps: usize, lane_bytes: usize, bytes: usize) {
+    let mut g = RUNS.lock().unwrap_or_else(PoisonError::into_inner);
     let r = g.get_or_insert_with(Runs::default);
     r.n += 1;
     r.bytes += bytes as u64;
     r.max_bytes = r.max_bytes.max(bytes);
     r.l = r.l.max(l);
+    *r.lane_bytes.entry(layout).or_default() += lane_bytes as u64;
     if r.steps.len() < MAX_RUNS_KEPT {
         r.steps.push(steps as u32);
     }
@@ -123,7 +145,7 @@ fn dirs_of(m: &DirMask, d: &DirMask, q: usize) -> usize {
     (0..q).filter(|&k| m.has(k) && d.has(k)).count()
 }
 
-/// One call's lanes: `(dense, reach)` first-order and second-order, and the adjoint's.
+/// One call's lanes: `(dense, reach)` first-order and second-order.
 struct CallCounts {
     n: usize,
     nnz: usize,
@@ -131,17 +153,21 @@ struct CallCounts {
     reach1: usize,
     dense2: usize,
     reach2: usize,
-    needed: usize,
     out: Vec<DirMask>,
 }
 
-/// The call's lane counts, given its arguments' masks (`args`, the production ones, for the
-/// plan's dense set, and `ideal` for the sources), and which states' outputs are used.
+/// The call's right-hand side structure, when the call can be counted: its `n_args`
+/// arguments are its `n` initial states followed by its captures, as the run reads them.
+fn structure(spec: &LoopSpec, n_args: usize) -> Option<RhsStructure> {
+    (n_args == spec.n_in()).then(|| spec.rhs_structure()).flatten()
+}
+
+/// The call's lane counts, given its arguments' masks (`real`, the production ones, for the
+/// plan's dense set, and `ideal` for the sources).
 fn call_counts(
-    spec: &super::LoopSpec, real: &[DirMask], ideal: &[DirMask], used: &[bool], q: usize,
-) -> Option<CallCounts> {
+    spec: &LoopSpec, (adj, caps): &RhsStructure, real: &[DirMask], ideal: &[DirMask], q: usize,
+) -> CallCounts {
     let n = spec.n_state();
-    let (adj, caps) = spec.rhs_structure()?;
     let all = ideal.iter().fold(DirMask::NONE, |a, m| a | m);
     // The directions the plan keeps lanes for in this call.
     let dense = real.iter().fold(DirMask::NONE, |a, m| a | m);
@@ -185,13 +211,28 @@ fn call_counts(
     for m in &out {
         let live = dirs_of(m, &dense, q);
         reach1 += live;
-        reach2 += pairs(d) - pairs(d - live);
+        // `∂²u_i/∂η_a∂η_b` vanishes unless both directions reach `u_i`: a state that does not
+        // depend on `η_b` has a zero derivative in it at every `η`, and so in every `η_a` too.
+        reach2 += pairs(live);
     }
-    // The adjoint: a state matters when some used state is reachable from it.
-    let mut need = used.to_vec();
+    CallCounts {
+        n,
+        nnz: adj.iter().map(Vec::len).sum(),
+        dense1: n * d,
+        reach1,
+        dense2: n * pairs(d),
+        reach2,
+        out,
+    }
+}
+
+/// The states `used` and every state some used one can be reached from (`d u_i/dt` reading
+/// `u_j` carries `u_i`'s adjoint to `u_j`).
+fn needed_states(adj: &[Vec<usize>], used: Vec<bool>) -> Vec<bool> {
+    let mut need = used;
     loop {
         let mut changed = false;
-        for i in 0..n {
+        for i in 0..adj.len() {
             if need[i] {
                 for &j in &adj[i] {
                     if !need[j] {
@@ -205,32 +246,153 @@ fn call_counts(
             break;
         }
     }
-    Some(CallCounts {
-        n,
-        nnz: adj.iter().map(Vec::len).sum(),
-        dense1: n * d,
-        reach1,
-        dense2: n * pairs(d),
-        reach2,
-        needed: need.iter().filter(|&&x| x).count(),
-        out,
-    })
+    need
 }
 
-/// Count the lanes of `code`'s ODE calls and add them to the totals ([`counts`]).
+/// Per loop call, as the position of its `Loop` instruction, its arguments' registers (the
+/// `LoopArg`s since the previous call, as [`counts`] reads them) and its outputs' (`LoopOut`).
+type CallSites = Vec<(usize, Vec<u32>, Vec<(u32, u32)>)>;
+
+fn call_sites(code: &[Flat]) -> CallSites {
+    let mut sites = Vec::new();
+    let mut args = Vec::new();
+    for (at, f) in code.iter().enumerate() {
+        match *f {
+            Flat::LoopArg { a } => args.push(a),
+            Flat::Loop { .. } => {
+                let outs = code[at + 1..]
+                    .iter()
+                    .map_while(|g| match *g {
+                        Flat::LoopOut { d, k } => Some((d, k)),
+                        _ => None,
+                    })
+                    .collect();
+                sites.push((at, std::mem::take(&mut args), outs));
+            }
+            _ => {}
+        }
+    }
+    sites
+}
+
+/// Per counted loop call (by the position of its `Loop` instruction) how many of its states
+/// have an adjoint that can be nonzero: a backward pass from the recording's outputs through
+/// every instruction and call, so a state whose value no later call or output can reach has
+/// none on any segment, not only the last.
+fn adjoint_needed(
+    code: &[Flat], n_regs: usize, loops: &[CallKind], outs: &[u32], sites: &CallSites,
+) -> HashMap<usize, usize> {
+    let mut need = vec![false; n_regs];
+    for &o in outs {
+        need[o as usize] = true;
+    }
+    let mut found = HashMap::new();
+    let mut site = sites.len();
+    for at in (0..code.len()).rev() {
+        match code[at] {
+            Flat::Loop { id } => {
+                site -= 1;
+                let (_, args, louts) = &sites[site];
+                let any = louts.iter().any(|&(d, _)| need[d as usize]);
+                let ode = match loops.get(id as usize) {
+                    Some(CallKind::Ode(spec)) => structure(spec, args.len()).map(|s| (spec, s)),
+                    _ => None,
+                };
+                let Some((spec, (adj, caps))) = ode else {
+                    // Not followed: every argument may matter.
+                    for &a in args.iter().filter(|_| any) {
+                        need[a as usize] = true;
+                    }
+                    continue;
+                };
+                let n = spec.n_state();
+                let mut used = vec![false; n];
+                for &(d, k) in louts {
+                    used[k as usize % n] |= need[d as usize];
+                }
+                let mut st = needed_states(&adj, used);
+                // A jump may couple any states: the diagnostic does not follow it.
+                if spec.has_switches() && any {
+                    st = vec![true; n];
+                }
+                found.insert(at, st.iter().filter(|&&x| x).count());
+                let mut mark = |a: usize| need[args[a] as usize] = true;
+                for i in (0..n).filter(|&i| st[i]) {
+                    mark(i);
+                    caps[i].iter().for_each(|&c| mark(n + c));
+                }
+                if st.contains(&true) {
+                    spec.span_captures().for_each(|c| mark(n + c));
+                }
+            }
+            // A call's arguments and outputs are handled at the call.
+            Flat::LoopArg { .. } | Flat::LoopOut { .. } => {}
+            // Values with no derivative pass no adjoint on.
+            Flat::Cmp { .. }
+            | Flat::And { .. }
+            | Flat::Or { .. }
+            | Flat::Not { .. }
+            | Flat::Present { .. }
+            | Flat::HostOut { .. } => {}
+            ref f => {
+                // An instruction without a destination (a host argument, a derivative read)
+                // reads what it reads.
+                if def(f).is_none_or(|d| need[d as usize]) {
+                    for u in uses(f).into_iter().flatten() {
+                        need[u as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A recording's structure for [`analyse`]'s de-duplication: what [`counts`] reads.
+fn structure_key(
+    code: &[Flat], n_regs: usize, eta_regs: &[(u32, usize)], loops: &[CallKind], outs: &[u32],
+    q: usize,
+) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (code, n_regs, eta_regs, outs, q).hash(&mut h);
+    for c in loops {
+        match c {
+            CallKind::Ode(s) => {
+                let span: Vec<usize> = s.span_captures().collect();
+                (s.n_in(), s.rhs_structure(), s.has_switches(), span).hash(&mut h);
+            }
+            _ => u8::MAX.hash(&mut h),
+        }
+    }
+    h.finish()
+}
+
+/// Count the lanes of `code`'s ODE calls and add them to the totals ([`counts`]), once per
+/// distinct recording structure: a structure planned again (at another layout, by another
+/// worker, after its template left the cache) adds nothing.
 pub(super) fn analyse(
     code: &[Flat], n_regs: usize, eta_regs: &[(u32, usize)], loops: &[CallKind], outs: &[u32],
     q: usize,
 ) {
-    let totals = counts(code, n_regs, eta_regs, loops, outs, q);
-    if totals.calls == 0 {
+    let key = structure_key(code, n_regs, eta_regs, loops, outs, q);
+    let fresh = SEEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(HashSet::new)
+        .insert(key);
+    if !fresh {
         return;
     }
-    let mut g = PLANS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let totals = counts(code, n_regs, eta_regs, loops, outs, q);
+    if totals.calls + totals.skipped == 0 {
+        return;
+    }
+    let mut g = PLANS.lock().unwrap_or_else(PoisonError::into_inner);
     let p = g.get_or_insert_with(Plans::default);
     p.calls += totals.calls;
     p.states += totals.states;
     p.max_states = p.max_states.max(totals.max_states);
+    p.skipped += totals.skipped;
     p.q = p.q.max(q);
     p.nnz += totals.nnz;
     p.dense_entries += totals.dense_entries;
@@ -249,70 +411,56 @@ pub(super) fn counts(
     q: usize,
 ) -> Plans {
     let real = direction_masks(code, n_regs, eta_regs, false);
-    let mut used = vec![false; n_regs];
-    for f in code {
-        for u in uses(f).into_iter().flatten() {
-            used[u as usize] = true;
-        }
-    }
-    for &o in outs {
-        used[o as usize] = true;
-    }
+    let sites = call_sites(code);
+    let needed = adjoint_needed(code, n_regs, loops, outs, &sites);
     let mut m = vec![DirMask::NONE; n_regs];
     for &(r, k) in eta_regs {
         m[r as usize] = DirMask::eta(k);
     }
     let mut totals = Plans { q, ..Plans::default() };
-    let (mut args, mut acc): (Vec<u32>, DirMask) = (Vec::new(), DirMask::NONE);
-    let mut call: Option<Option<CallCounts>> = None;
+    let mut acc = DirMask::NONE;
+    let mut call: Option<CallCounts> = None;
+    let mut site = 0;
     for (at, f) in code.iter().enumerate() {
         match *f {
             Flat::LoopArg { a } => {
-                args.push(a);
                 acc |= &m[a as usize];
             }
             Flat::Loop { id } => {
                 call = None;
+                let args = &sites[site].1;
+                site += 1;
                 if let Some(CallKind::Ode(spec)) = loops.get(id as usize) {
-                    let n = spec.n_state();
-                    // Which states' outputs a later instruction reads.
-                    let mut used_out = vec![false; n];
-                    for g in &code[at + 1..] {
-                        if let Flat::LoopOut { d, k } = *g {
-                            if used[d as usize] {
-                                used_out[k as usize % n] = true;
-                            }
-                        } else {
-                            break;
+                    match structure(spec, args.len()) {
+                        Some(s) => {
+                            let r: Vec<DirMask> =
+                                args.iter().map(|&a| real[a as usize].clone()).collect();
+                            let i: Vec<DirMask> =
+                                args.iter().map(|&a| m[a as usize].clone()).collect();
+                            let c = call_counts(spec, &s, &r, &i, q);
+                            totals.calls += 1;
+                            totals.states += c.n as u64;
+                            totals.max_states = totals.max_states.max(c.n);
+                            totals.nnz += c.nnz as u64;
+                            totals.dense_entries += (c.n * c.n) as u64;
+                            totals.dense1 += c.dense1 as u64;
+                            totals.reach1 += c.reach1 as u64;
+                            totals.dense2 += c.dense2 as u64;
+                            totals.reach2 += c.reach2 as u64;
+                            totals.adj_states += c.n as u64;
+                            totals.adj_needed += needed.get(&at).copied().unwrap_or(c.n) as u64;
+                            call = Some(c);
                         }
-                    }
-                    let r: Vec<DirMask> = args.iter().map(|&a| real[a as usize].clone()).collect();
-                    let i: Vec<DirMask> = args.iter().map(|&a| m[a as usize].clone()).collect();
-                    if r.len() == spec.n_in() {
-                        call = Some(call_counts(spec, &r, &i, &used_out, q));
-                    }
-                    if let Some(Some(c)) = &call {
-                        totals.calls += 1;
-                        totals.states += c.n as u64;
-                        totals.max_states = totals.max_states.max(c.n);
-                        totals.nnz += c.nnz as u64;
-                        totals.dense_entries += (c.n * c.n) as u64;
-                        totals.dense1 += c.dense1 as u64;
-                        totals.reach1 += c.reach1 as u64;
-                        totals.dense2 += c.dense2 as u64;
-                        totals.reach2 += c.reach2 as u64;
-                        totals.adj_states += c.n as u64;
-                        totals.adj_needed += c.needed as u64;
+                        None => totals.skipped += 1,
                     }
                 }
-                args.clear();
                 acc = DirMask::NONE;
                 continue;
             }
             Flat::LoopOut { d, k } => {
                 m[d as usize] = match &call {
-                    Some(Some(c)) => c.out[k as usize % c.n].clone(),
-                    _ => acc.clone(),
+                    Some(c) => c.out[k as usize % c.n].clone(),
+                    None => acc.clone(),
                 };
                 continue;
             }
@@ -354,19 +502,40 @@ fn pct(a: u64, b: u64) -> f64 {
     }
 }
 
+/// The share of a state's lanes at `layout` the analysis removes, from the plans' mean
+/// per-state counts: the value lane stays; a tangent block repeats the base block's lanes, so
+/// the share is the base block's. A directional second-order payload (`th`, one lane per
+/// direction) loses what the first order does; a packed one the pairs. Directions beyond the
+/// counted η ones (θ) are kept.
+fn layout_share(p: &Plans, layout: Layout) -> f64 {
+    if p.states == 0 {
+        return 0.0;
+    }
+    let per = |a: u64, b: u64| (a - b) as f64 / p.states as f64;
+    let r1 = per(p.dense1, p.reach1);
+    let r2 = match (layout.m, layout.th) {
+        (0, _) => 0.0,
+        (_, true) => r1,
+        _ => per(p.dense2, p.reach2),
+    };
+    let r1 = if layout.n == 0 { 0.0 } else { r1 };
+    (r1 + r2) / layout.base_lanes() as f64
+}
+
 /// The report's lines for the plans and runs counted.
 fn lines(p: &Plans, r: Option<&Runs>) -> Vec<String> {
     let mut out = vec![
         format!(
-            "[profile] ode plan: {} calls, {:.1} states/call (max {}), {} eta axes, Jacobian density {:.0}%",
+            "[profile] ode plan: {} calls, {:.1} states/call (max {}), {} eta axes, Jacobian density {:.0}%{}",
             p.calls,
-            p.states as f64 / p.calls as f64,
+            p.states as f64 / p.calls.max(1) as f64,
             p.max_states,
             p.q,
-            pct(p.nnz, p.dense_entries)
+            pct(p.nnz, p.dense_entries),
+            if p.skipped > 0 { format!(", {} calls not counted", p.skipped) } else { String::new() }
         ),
         format!(
-            "[profile] ode lanes removable by reachability: first order {} of {} ({:.1}%), second order {} of {} ({:.1}%); adjoint states unreachable from an observed state {} of {} ({:.1}%)",
+            "[profile] ode lanes removable by reachability: first order {} of {} ({:.1}%), second order {} of {} ({:.1}%); adjoint states unreachable from an output {} of {} ({:.1}%)",
             p.dense1 - p.reach1,
             p.dense1,
             pct(p.dense1 - p.reach1, p.dense1),
@@ -382,35 +551,41 @@ fn lines(p: &Plans, r: Option<&Runs>) -> Vec<String> {
     let mut s = r.steps.clone();
     s.sort_unstable();
     let med = s.get(s.len() / 2).copied().unwrap_or(0);
-    // The share of a state's lanes the analysis removes: the value lane stays.
-    let per = |a: u64, b: u64| (a - b) as f64 / p.states as f64;
-    let (r1, r2) = (per(p.dense1, p.reach1), per(p.dense2, p.reach2));
-    // A layout wider than the value and first-order lanes carries the second-order payload.
-    let second = r.l > 1 + p.q;
-    let share = if r.l == 0 { 0.0 } else { (r1 + if second { r2 } else { 0.0 }) / r.l as f64 };
+    let kept = if (s.len() as u64) < r.n {
+        format!(" (of the first {} runs)", s.len())
+    } else {
+        String::new()
+    };
+    let lane: u64 = r.lane_bytes.values().sum();
+    let removable: f64 = r.lane_bytes.iter().map(|(&l, &b)| layout_share(p, l) * b as f64).sum();
+    let n = r.n.max(1) as f64;
     out.push(format!(
-        "[profile] ode runs: {} logged, {} lanes/state, steps median {} max {}, log bytes mean {:.0} max {}, estimated removable {:.1}% ({:.0} bytes/run)",
+        "[profile] ode runs: {} logged, {} lanes/state, steps median {} max {}{}, log bytes mean {:.0} max {}, saved-lane bytes mean {:.0}, estimated removable {:.1}% of them ({:.0} bytes/run)",
         r.n,
         r.l,
         med,
         s.last().copied().unwrap_or(0),
-        r.bytes as f64 / r.n as f64,
+        kept,
+        r.bytes as f64 / n,
         r.max_bytes,
-        100.0 * share,
-        share * r.bytes as f64 / r.n as f64
+        lane as f64 / n,
+        if lane == 0 { 0.0 } else { 100.0 * removable / lane as f64 },
+        removable / n
     ));
     out
 }
 
-/// Print the counts (no-op unless `FERX_PROFILE=1`, or when no ODE plan was recorded).
+/// Print the counts (no-op unless `FERX_PROFILE=1`, or when no ODE plan was recorded), and
+/// clear them: the next report covers what is planned and run after this one.
 pub fn report() {
     if !enabled() {
         return;
     }
-    let plans = PLANS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(p) = plans.as_ref() else { return };
-    let runs = RUNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    for l in lines(p, runs.as_ref()) {
+    let plans = PLANS.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let runs = RUNS.lock().unwrap_or_else(PoisonError::into_inner).take();
+    SEEN.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let Some(p) = plans else { return };
+    for l in lines(&p, runs.as_ref()) {
         eprintln!("{l}");
     }
 }
@@ -421,22 +596,27 @@ mod tests {
     use super::*;
     use crate::ode::solver::{OdeAutoSwitchState, OdeSolverOptions};
 
+    /// The tests that read or clear the process-wide totals take turns.
+    static TOTALS: Mutex<()> = Mutex::new(());
+
     /// A feed-forward chain `u0 -> u1 -> u2`: η0 moves only the first state's initial value, η1
     /// only the last state's elimination rate. The recording's outputs are the states `used`
     /// at the span's end.
     fn chain(used: &[usize]) -> Recording {
-        chain_with(used, false, false)
+        chain_with(used, false, false, 1)
     }
 
-    /// [`chain`], with the last rate a model parameter `theta` instead of η1's, and the outputs
-    /// scaled after the call `post` (so the call's outputs are followed by another instruction).
-    fn chain_with(used: &[usize], theta: bool, post: bool) -> Recording {
+    /// [`chain`], with the last rate a model parameter `theta` instead of η1's, the outputs
+    /// scaled after the call `post` (so the call's outputs are followed by another instruction),
+    /// over `segments` consecutive spans, each starting from the state the previous one ended at
+    /// (the outputs read at the last).
+    fn chain_with(used: &[usize], theta: bool, post: bool, segments: usize) -> Recording {
         FORCE.with(|f| f.set(true));
         let _rec = begin();
         let (e0, e1) = (Tr::eta(0, 0.1), Tr::eta(1, 0.1));
         let k = |c: f64| Tr::from_f64(c);
         let p = [if theta { Tr::theta(0, 0.5) } else { k(0.5) * e1.exp() }];
-        let u0 = [k(1.0) + k(0.2) * e0, k(0.0), k(0.0)];
+        let mut u = vec![k(1.0) + k(0.2) * e0, k(0.0), k(0.0)];
         let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
             du[0] = -(k(0.5) * u[0]);
             du[1] = k(0.5) * u[0] - k(0.5) * u[1];
@@ -444,12 +624,14 @@ mod tests {
         };
         let opts = OdeSolverOptions { reltol: 1e-3, abstol: 1e-5, ..Default::default() };
         let mut auto = OdeAutoSwitchState::default();
-        let (hard, _) = Tr::ode_segment(&rhs, &u0, (0.0, 4.0), &p, &[4.0], &[], &opts, &mut auto)
-            .expect("records as a loop call");
-        let y: Vec<u32> = used
-            .iter()
-            .map(|&i| if post { (hard[0].u[i] * k(2.0)).reg() } else { hard[0].u[i].reg() })
-            .collect();
+        for s in 0..segments {
+            let span = (4.0 * s as f64, 4.0 * (s + 1) as f64);
+            let (hard, _) = Tr::ode_segment(&rhs, &u, span, &p, &[span.1], &[], &opts, &mut auto)
+                .expect("records as a loop call");
+            u = hard[0].u.clone();
+        }
+        let y: Vec<u32> =
+            used.iter().map(|&i| if post { (u[i] * k(2.0)).reg() } else { u[i].reg() }).collect();
         end(Some(y)).expect("records")
     }
 
@@ -459,13 +641,15 @@ mod tests {
 
     /// A direction reaches the states downstream of where it enters and no other: η0 (the first
     /// state's initial value) all three, η1 (the last state's rate) only the last. Of the 3 × 2
-    /// first-order lanes 2 vanish, and of the 3 × 3 second-order ones 2.
+    /// first-order lanes 2 vanish; of the 3 × 3 second-order ones a pair survives only on a
+    /// state both its directions reach, `(η0, η0)` on the first two and all three pairs on the
+    /// last, so 5 stay and 4 vanish.
     #[test]
     fn a_feed_forward_chain_loses_the_lanes_no_path_reaches() {
         let p = count(&chain(&[0, 1, 2]));
-        assert_eq!((p.calls, p.states, p.q), (1, 3, 2));
+        assert_eq!((p.calls, p.states, p.q, p.skipped), (1, 3, 2, 0));
         assert_eq!((p.dense1, p.reach1), (6, 4));
-        assert_eq!((p.dense2, p.reach2), (9, 7));
+        assert_eq!((p.dense2, p.reach2), (9, 5));
         // `du0` reads `u0`, `du1` reads `u0 u1`, `du2` reads `u1 u2`.
         assert_eq!((p.nnz, p.dense_entries), (5, 9));
         assert_eq!((p.adj_states, p.adj_needed), (3, 3));
@@ -481,6 +665,22 @@ mod tests {
         assert_eq!((p.dense1, p.reach1), (6, 4));
     }
 
+    /// The adjoint is followed back across segments: the first segment's last state feeds only
+    /// the second segment's last state, which no output reads, so it has no adjoint on either
+    /// segment (4 of 6 needed, not the 5 a per-segment count gives). The directions follow the
+    /// segments forward the same way.
+    #[test]
+    fn a_vanishing_adjoint_is_found_on_every_segment() {
+        let p = count(&chain_with(&[1], false, false, 2));
+        assert_eq!((p.calls, p.states), (2, 6));
+        assert_eq!((p.adj_states, p.adj_needed), (6, 4));
+        assert_eq!((p.dense1, p.reach1), (12, 8));
+        assert_eq!((p.dense2, p.reach2), (18, 10));
+        // Every state observed: every adjoint is needed on both segments.
+        let p = count(&chain_with(&[0, 1, 2], false, false, 2));
+        assert_eq!((p.adj_states, p.adj_needed), (6, 6));
+    }
+
     #[test]
     fn out_deps_follow_operands() {
         // out0 = in0 * in1, out1 = in2 + 1, out2 = in1, out3 = a register no input reaches.
@@ -492,29 +692,52 @@ mod tests {
         assert_eq!(d[3][0], 0);
     }
 
+    /// The report's lines, with the byte estimate taken per layout over the saved lanes: at a
+    /// first-order layout (`n = 2`, 3 lanes) a state loses 2/3 of a lane of 3; at a packed
+    /// second-order one (`n = 2, m = 3`, 6 lanes) 2/3 + 4/3 of 6; at a directional one
+    /// (`th`, `m = 2`, 5 lanes) 2/3 + 2/3 of 5.
     #[test]
     fn the_report_states_what_was_counted() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
         let rec = chain(&[0, 1, 2]);
         let p = count(&rec);
+        let first = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let packed = Layout { m: 3, ..first };
+        let th = Layout { m: 2, th: true, ..first };
+        assert!((layout_share(&p, first) - 2.0 / 9.0).abs() < 1e-12);
+        assert!((layout_share(&p, packed) - 2.0 / 18.0 - 4.0 / 18.0).abs() < 1e-12);
+        assert!((layout_share(&p, th) - 4.0 / 15.0).abs() < 1e-12);
+        // A tangent block repeats the base block, so the share is the base block's.
+        assert_eq!(layout_share(&p, Layout { tan: 2, ..packed }), layout_share(&p, packed));
+        assert_eq!(layout_share(&p, Layout::F64), 0.0);
         FORCE.with(|f| f.set(true));
-        note_run(4, 9, 1000);
-        note_run(4, 3, 3000);
-        let r = Runs { n: 2, steps: vec![9, 3], bytes: 4000, max_bytes: 3000, l: 4 };
+        note_run(first, 3, 9, 900, 1000);
+        note_run(packed, 6, 3, 1800, 3000);
+        let lane_bytes = HashMap::from([(first, 900), (packed, 1800)]);
+        let r = Runs { n: 2, steps: vec![9, 3], bytes: 4000, max_bytes: 3000, l: 6, lane_bytes };
         let l = lines(&p, Some(&r));
         assert_eq!(l.len(), 3);
         assert!(l[0].contains("1 calls, 3.0 states/call (max 3), 2 eta axes"), "{}", l[0]);
-        assert!(l[0].contains("Jacobian density 56%"), "{}", l[0]);
+        assert!(l[0].contains("Jacobian density 56%") && !l[0].contains("not counted"), "{}", l[0]);
         assert!(l[1].contains("first order 2 of 6 (33.3%)"), "{}", l[1]);
-        assert!(l[1].contains("second order 2 of 9 (22.2%)"), "{}", l[1]);
-        // Steps sorted [3, 9]: the median is the upper middle, the maximum 9. A layout of 4 lanes
-        // beside 2 directions has the second-order payload: (2/3 + 2/3) of 4 lanes go.
-        assert!(l[2].contains("2 logged, 4 lanes/state, steps median 9 max 9"), "{}", l[2]);
+        assert!(l[1].contains("second order 4 of 9 (44.4%)"), "{}", l[1]);
+        // Steps sorted [3, 9]: the median is the upper middle, the maximum 9. Removable bytes
+        // 900 · 2/9 + 1800 · 1/3 = 800 of 2700 (29.6%), 400 per run.
+        assert!(l[2].contains("2 logged, 6 lanes/state, steps median 9 max 9, log"), "{}", l[2]);
         assert!(l[2].contains("log bytes mean 2000 max 3000"), "{}", l[2]);
-        assert!(l[2].contains("estimated removable 33.3%"), "{}", l[2]);
+        assert!(l[2].contains("saved-lane bytes mean 1350"), "{}", l[2]);
+        assert!(l[2].contains("estimated removable 29.6% of them (400 bytes/run)"), "{}", l[2]);
+        // Step counts kept for fewer runs than were logged are said to be.
+        let short = Runs { n: 3, ..r };
+        assert!(lines(&p, Some(&short))[2].contains("max 9 (of the first 2 runs)"));
         assert_eq!(lines(&p, None).len(), 2);
-        let g = RUNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A skipped call is reported.
+        let skipped = lines(&Plans { skipped: 2, ..p }, None);
+        assert!(skipped[0].contains(", 2 calls not counted"), "{}", skipped[0]);
+        let g = RUNS.lock().unwrap_or_else(PoisonError::into_inner);
         let kept = g.as_ref().expect("runs were noted");
-        assert!(kept.steps.contains(&9) && kept.steps.contains(&3) && kept.l >= 4);
+        assert!(kept.steps.contains(&9) && kept.steps.contains(&3) && kept.l >= 6);
+        assert!(kept.lane_bytes.get(&packed).is_some_and(|&b| b >= 1800));
     }
 
     /// A parameter feeding a rate carries no η direction, so only η0 (the first state's initial
@@ -522,13 +745,13 @@ mod tests {
     /// count.
     #[test]
     fn a_parameter_rate_and_trailing_instructions_leave_the_counts() {
-        let p = count(&chain_with(&[0, 1, 2], true, true));
+        let p = count(&chain_with(&[0, 1, 2], true, true, 1));
         assert_eq!((p.calls, p.states), (1, 3));
         assert_eq!((p.dense1, p.reach1), (3, 3));
         assert_eq!((p.dense2, p.reach2), (3, 3));
         assert_eq!((p.adj_states, p.adj_needed), (3, 3));
         // Only the middle state observed, through a trailing scale: the last has no adjoint.
-        let p = count(&chain_with(&[1], true, true));
+        let p = count(&chain_with(&[1], true, true, 1));
         assert_eq!((p.adj_states, p.adj_needed), (3, 2));
     }
 
@@ -539,6 +762,19 @@ mod tests {
         assert_eq!((p.calls, p.states, p.q, p.dense1, p.adj_states), (0, 0, 3, 0, 0));
     }
 
+    /// A call whose arguments do not match its inputs is not counted, and says so; its
+    /// outputs then carry the union of its arguments' directions and every argument is taken
+    /// as needed.
+    #[test]
+    fn a_call_that_cannot_be_counted_is_skipped() {
+        let rec = chain(&[0, 1, 2]);
+        let at = rec.code.iter().position(|f| matches!(f, Flat::LoopArg { .. })).unwrap();
+        let mut code = rec.code.clone();
+        code.remove(at);
+        let p = counts(&code, rec.n_regs as usize, &rec.eta_regs, &rec.loops, &rec.outs, 2);
+        assert_eq!((p.calls, p.skipped, p.states), (0, 1, 0));
+    }
+
     /// Degenerate shares: nothing counted is 0%, not a division by zero.
     #[test]
     fn a_share_of_nothing_is_zero() {
@@ -547,21 +783,35 @@ mod tests {
         let r = Runs::default();
         let l = lines(&Plans { calls: 1, states: 1, max_states: 1, ..Plans::default() }, Some(&r));
         assert!(l[2].contains("0 logged, 0 lanes/state"), "{}", l[2]);
-        assert!(l[2].contains("estimated removable 0.0%"), "{}", l[2]);
+        assert!(l[2].contains("estimated removable 0.0% of them"), "{}", l[2]);
+        assert_eq!(
+            layout_share(&Plans::default(), Layout { n: 2, m: 3, th: false, wide: false, tan: 0 }),
+            0.0
+        );
     }
 
-    /// Planning an ODE recording adds its call to the totals, running the plan logs a run, and
-    /// the report (through the profile hook the CLI calls) prints them without panicking. Other
-    /// tests add to the same totals, so each is checked to have grown.
+    /// Planning an ODE recording adds its call to the totals once, however often its structure
+    /// is planned; running the plan logs a run; and the report (through the profile hook the
+    /// CLI calls) prints them and clears the totals.
     #[test]
     fn planning_and_running_a_recording_feeds_the_totals() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
         let calls = || PLANS.lock().unwrap().as_ref().map_or(0, |p| p.calls);
         let runs = || RUNS.lock().unwrap().as_ref().map_or(0, |r| r.n);
+        FORCE.with(|f| f.set(true));
+        report();
+        assert_eq!((calls(), runs()), (0, 0), "a report clears the totals");
         let rec = chain(&[0, 1, 2]);
-        let (c0, r0) = (calls(), runs());
+        let p = count(&rec);
+        analyse(&rec.code, rec.n_regs as usize, &rec.eta_regs, &rec.loops, &rec.outs, 2);
+        assert_eq!(calls(), 1, "a structure is counted once");
+        analyse(&rec.code, rec.n_regs as usize, &rec.eta_regs, &rec.loops, &rec.outs, 2);
+        assert_eq!(calls(), 1, "and not again");
+        assert_eq!(PLANS.lock().unwrap().as_ref().map(|t| t.reach2), Some(p.reach2));
+        report();
+        assert_eq!(calls(), 0);
         let l1 = super::super::Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
         let plan = rec.plan(l1, 2, 0).expect("plans");
-        assert!(calls() > c0, "planning counts the call");
         let l = l1.lanes();
         let mut u = vec![0.0; 2 * l];
         for k in 0..2 {
@@ -569,10 +819,14 @@ mod tests {
             u[k * l + 1 + k] = 1.0;
         }
         plan.forward_kept(l1, &u, &[]).expect("runs");
-        assert!(runs() > r0, "a logged run is noted");
-        let steps = RUNS.lock().unwrap().as_ref().map(|r| r.steps.clone()).unwrap();
-        assert!(steps.iter().any(|&s| s > 0), "the run took steps");
-        report();
+        assert!(runs() > 0, "a logged run is noted");
+        {
+            let g = RUNS.lock().unwrap();
+            let r = g.as_ref().unwrap();
+            assert!(r.steps.iter().any(|&s| s > 0), "the run took steps");
+            assert!(r.lane_bytes.get(&l1).is_some_and(|&b| b > 0), "at its layout");
+        }
         crate::pk::event_driven::profile_report();
+        assert_eq!(runs(), 0, "the profile hook reports and clears");
     }
 }

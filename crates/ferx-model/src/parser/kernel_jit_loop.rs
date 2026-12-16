@@ -45,7 +45,8 @@ pub struct LoopBody {
     copy_of: Box<[Option<u32>]>,
     /// Per output the inputs (variables, then captures, as a bitset over the body's inputs) its
     /// value can depend on: the body's structural Jacobian, for the counts diagnostic
-    /// ([`reach_diag`]). Empty unless the diagnostic is on.
+    /// (`reach::out_deps`). Recorded for the right-hand side alone, and only while the
+    /// diagnostic is on; empty otherwise.
     deps: Box<[Box<[u64]>]>,
 }
 
@@ -253,6 +254,15 @@ fn record_body(
     vals: &[f64], caps: &mut Vec<u32>, masks: &[DirMask], dense: &DirMask,
     var_mask: impl Fn(usize) -> DirMask, f: impl FnOnce(&[Tr]) -> Vec<Tr>,
 ) -> (LoopBody, Vec<f64>) {
+    record_body_g(vals, caps, masks, dense, var_mask, f, false)
+}
+
+/// `record_body`, keeping the body's structure (`LoopBody::deps`) when `deps` and the
+/// counts diagnostic is on.
+fn record_body_g(
+    vals: &[f64], caps: &mut Vec<u32>, masks: &[DirMask], dense: &DirMask,
+    var_mask: impl Fn(usize) -> DirMask, f: impl FnOnce(&[Tr]) -> Vec<Tr>, deps: bool,
+) -> (LoopBody, Vec<f64>) {
     let (start_code, start_reg, outer_guard, outer_guarded) =
         rec(|r| (r.code.len(), r.n_regs, r.guard.take(), std::mem::take(&mut r.guarded)));
     let vars: Vec<Tr> =
@@ -322,7 +332,7 @@ fn record_body(
         .iter()
         .map(|o| var_regs.iter().position(|v| v == o).map(|j| j as u32))
         .collect();
-    let deps: Box<[Box<[u64]>]> = if super::reach::enabled() {
+    let deps: Box<[Box<[u64]>]> = if deps && super::reach::enabled() {
         super::reach::out_deps(&body, &ins, &outs_r[..n_out])
     } else {
         Box::default()
@@ -412,7 +422,7 @@ pub(super) fn record_segment(
     let mut vals = u0v.clone();
     vals.push(t0);
     sol::take_switches();
-    let (rhs_body, _) = record_body(
+    let (rhs_body, _) = record_body_g(
         &vals,
         &mut caps,
         &masks,
@@ -423,6 +433,7 @@ pub(super) fn record_segment(
             rhs(&v[..n], params, v[n], &mut du);
             du
         },
+        true,
     );
     let n_sw = sol::take_switches();
     // The switch functions and the jumps (#2649).
@@ -1007,14 +1018,20 @@ impl Log {
         self.full_at.push(usize::MAX);
     }
     /// The lanes a slot carries in this log: its values and each seed's tangents.
-    fn w(&self) -> usize {
+    pub(super) fn w(&self) -> usize {
         self.l * (1 + self.seeds)
     }
-    /// Accepted steps the log holds (one checkpoint each).
-    fn steps(&self) -> usize {
+    /// Accepted steps the log holds: one checkpoint each, while every step is checkpointed
+    /// (`CKPT_EVERY = 1`).
+    pub(super) fn steps(&self) -> usize {
         self.entries.iter().filter(|e| matches!(e, Entry::Ckpt)).count()
     }
-    /// Heap the log holds, in bytes (test builds leave their full copy out).
+    /// The bytes of the saved slots' lanes, the part of [`Self::bytes`] that grows with the
+    /// lanes per state.
+    pub(super) fn lane_bytes(&self) -> usize {
+        self.vals.len() * 8
+    }
+    /// Heap the log holds, in bytes; the test-support builds' full copy (`full`) is not counted.
     pub(crate) fn bytes(&self) -> usize {
         self.entries.len() * std::mem::size_of::<Entry>()
             + self.saves.len() * 4
@@ -1859,9 +1876,6 @@ fn run_loop_g(
         return false;
     }
     if let (Some(dst), Some(src)) = (log, st.log.take()) {
-        if super::reach::enabled() {
-            super::reach::note_run(l, src.steps(), src.bytes());
-        }
         *dst = src;
     }
     let nh = st.hard.len();

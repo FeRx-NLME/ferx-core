@@ -4999,7 +4999,9 @@ impl Recording {
         let lanes = layout.lanes();
         let n_regs = self.n_regs as usize;
         let masks = direction_masks(&self.code, n_regs, &self.eta_regs, self.dense);
-        if reach::enabled() && self.ode {
+        // A plan with no η slot (a steady-state sub-plan, a θ-input kernel) or a dense one
+        // carries no η lanes the analysis could remove.
+        if reach::enabled() && self.ode && !self.dense && !self.eta_regs.is_empty() {
             reach::analyse(&self.code, n_regs, &self.eta_regs, &self.loops, &self.outs, n_eta);
         }
         let is_input = |f: &Flat| matches!(f, Flat::LoadState { .. } | Flat::LoadParam { .. });
@@ -5648,6 +5650,15 @@ impl Plan {
                         give(out);
                         return None;
                     }
+                    if want && reach::enabled() {
+                        reach::note_run(
+                            layout,
+                            log.w(),
+                            log.steps(),
+                            log.lane_bytes(),
+                            log.bytes(),
+                        );
+                    }
                     if let Some(lg) = logs.as_deref_mut() {
                         lg.push(CallLog::Ode(log));
                     }
@@ -6219,6 +6230,9 @@ impl Plan {
                         Some(&mut lgs),
                     ) {
                         return None;
+                    }
+                    if let Some(lg) = lgs.first().filter(|_| reach::enabled()) {
+                        reach::note_run(layout, lg.w(), lg.steps(), lg.lane_bytes(), lg.bytes());
                     }
                     for (sd, lg) in lgs.into_iter().enumerate() {
                         logs[sd].push(CallLog::Ode(lg));
