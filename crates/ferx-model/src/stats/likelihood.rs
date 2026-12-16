@@ -224,7 +224,7 @@ pub fn try_joint_pktte_shared_solve(
         || crate::pk::model_uses_time_anywhere(model)
         || model.is_sde()
         || subject.fremtype.iter().any(|&f| f > 0)
-        || !ode.gap_clocks.is_empty()
+        || !ode.gap_clocks().is_empty()
     {
         return None;
     }

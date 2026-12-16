@@ -30,6 +30,11 @@ pub fn ode_walk_chz_thresholds(
         on_cross,
     )
 }
+/// The CMTs of `ode`'s gap clocks (#3507), for ferx-core's tests of the `TSLE` parse.
+#[cfg(any(test, feature = "test-support"))]
+pub fn gap_clock_cmts(ode: &OdeSpec) -> Vec<usize> {
+    ode.gap_clocks().iter().map(|g| g.cmt).collect()
+}
 use crate::diagnostics::Diagnostic;
 use crate::diagnostics::EngineError;
 use crate::estimation::population_check::OutOfDomain;

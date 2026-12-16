@@ -552,7 +552,6 @@ fn generate_mm_oral() {
         });
     let ode_spec = ferx_core::ode::OdeSpec {
         chz_state_slots: Vec::new(),
-        gap_clocks: Vec::new(),
         rhs: ode_rhs,
         n_states: 2,
         state_names: vec!["depot".into(), "central".into()],

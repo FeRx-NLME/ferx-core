@@ -691,7 +691,6 @@ fn until_chz_threshold_names_another_cause_accumulator_by_its_cmt() {
         n_states: 3,
         state_names: vec!["central".into(), "__chz_2".into(), "__chz_3".into()],
         chz_state_slots: vec![1, 2],
-        gap_clocks: Vec::new(),
         init_fn: Some(Box::new(|_p: &[f64]| vec![1.0, 0.0, 1.0])),
         ..one_cpt_chz_ode_spec()
     };
@@ -730,7 +729,6 @@ fn chz_threshold_state_labels_names_every_arm() {
         n_states: 4,
         state_names: vec!["central".into(), "__chz_2".into(), "__chz_3".into(), "odd".into()],
         chz_state_slots: vec![1, 2, 3],
-        gap_clocks: Vec::new(),
         ..one_cpt_chz_ode_spec()
     };
     assert_eq!(
@@ -7701,7 +7699,6 @@ fn ode_ss_iv_bolus_with_lagtime_matches_nonmem() {
 fn one_cpt_ode_spec_amount_form() -> OdeSpec {
     OdeSpec {
         chz_state_slots: Vec::new(),
-        gap_clocks: Vec::new(),
         rhs: Box::new(|y: &[f64], p: &[f64], _t: f64, dy: &mut [f64]| {
             let cl = p[crate::types::PK_IDX_CL];
             // dA/dt = -CL/V * A   (state is amount; same exp decay as
@@ -7864,7 +7861,6 @@ fn test_ode_predictions_still_clamps_negatives() {
     // clamp behavior (ODE solver overshoot guard).
     let ode = OdeSpec {
         chz_state_slots: Vec::new(),
-        gap_clocks: Vec::new(),
         // dA/dt = -1 → state goes negative quickly with starting amount 1
         rhs: Box::new(|_y, _p, _t, dy| {
             dy[0] = -1.0;
@@ -8379,7 +8375,6 @@ fn adaptive_observe_expression_flows_through_driver() {
 fn mm_ss_absorption_spec() -> OdeSpec {
     OdeSpec {
         chz_state_slots: Vec::new(),
-        gap_clocks: Vec::new(),
         // Vmax reuses the CL slot, Km the V slot; `first_order` ka at slot 4.
         rhs: Box::new(|y: &[f64], p: &[f64], _t: f64, dy: &mut [f64]| {
             let vmax = p[crate::types::PK_IDX_CL];
@@ -9040,7 +9035,6 @@ fn a_non_record_event_past_the_final_record_does_not_poison_the_walk() {
 fn one_cpt_tad_ode_spec() -> OdeSpec {
     let mut ode = OdeSpec {
         chz_state_slots: Vec::new(),
-        gap_clocks: Vec::new(),
         rhs: Box::new(|y: &[f64], p: &[f64], t: f64, dy: &mut [f64]| {
             let cl = p[crate::types::PK_IDX_CL];
             let v = p[crate::types::PK_IDX_V];
@@ -9876,7 +9870,6 @@ const SS_CHZ_II: f64 = 12.0;
 fn one_cpt_const_chz_spec() -> OdeSpec {
     OdeSpec {
         chz_state_slots: vec![1],
-        gap_clocks: Vec::new(),
         n_states: 2,
         state_names: vec!["central".into(), "__chz_3".into()],
         solver_opts: OdeSolverOptions {

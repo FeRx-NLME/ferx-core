@@ -5215,16 +5215,18 @@ pub fn parse_full_model_with(
         .chain(eta_names.iter())
         .find(|n| is_synthetic_readout_param(n.as_str()))
     {
-        let (prefix, reserved_for) = if bad.starts_with(PKTIME_SYNTH_PREFIX) {
-            (PKTIME_SYNTH_PREFIX, "internal `pk(...=TIME)` mapping parameters")
+        let (prefix, reserved_for, issue) = if bad.starts_with(PKTIME_SYNTH_PREFIX) {
+            (PKTIME_SYNTH_PREFIX, "internal `pk(...=TIME)` mapping parameters", "#486")
         } else if bad.starts_with(ROUTE_LAG_SYNTH_PREFIX) {
-            (ROUTE_LAG_SYNTH_PREFIX, "internal route-lag parameters")
+            (ROUTE_LAG_SYNTH_PREFIX, "internal route-lag parameters", "#486")
+        } else if bad.starts_with(GAP_CLOCK_SYNTH_PREFIX) {
+            (GAP_CLOCK_SYNTH_PREFIX, "the internal gap-clock anchor of `TSLE`", "#3507")
         } else {
-            (READOUT_SYNTH_PREFIX, "internal Form-C readout parameters")
+            (READOUT_SYNTH_PREFIX, "internal Form-C readout parameters", "#486")
         };
         return Err(format!(
             "parameter name `{bad}` uses the reserved `{prefix}` prefix, which ferx \
-             reserves for {reserved_for} (#486). Rename it."
+             reserves for {reserved_for} ({issue}). Rename it."
         ));
     }
     // #3465: a `[derived]` read of `__cmt_<i>` is always compartment `i`.
@@ -5384,14 +5386,16 @@ pub fn parse_full_model_with(
         )?;
         #[cfg(feature = "survival")]
         {
-            ode_spec.gap_clocks = gap_clock_cmts
-                .iter()
-                .map(|&cmt| {
-                    let synth = format!("{GAP_CLOCK_SYNTH_PREFIX}{cmt}");
-                    let i = indiv_var_names.iter().position(|n| *n == synth).expect("pushed above");
-                    crate::ode::GapClock { cmt, slot: ode_slot_map[i] }
-                })
-                .collect();
+            ode_spec.rhs_program.as_mut().expect("the parser compiles the RHS").gap_clocks =
+                gap_clock_cmts
+                    .iter()
+                    .map(|&cmt| {
+                        let synth = format!("{GAP_CLOCK_SYNTH_PREFIX}{cmt}");
+                        let i =
+                            indiv_var_names.iter().position(|n| *n == synth).expect("pushed above");
+                        crate::ode::GapClock { cmt, slot: ode_slot_map[i] }
+                    })
+                    .collect();
         }
 
         // Parse optional [diffusion] block: one `DIFF_<STATE>` theta per declared state.
@@ -19086,6 +19090,7 @@ pub fn build_ode_spec_with(
         init_program,
         reg: rhs_reg.as_ref().ok().cloned(),
         reg_refusal: rhs_reg.err(),
+        gap_clocks: Vec::new(),
         hoist: rhs_hoist,
         binding,
         f64_rhs: 0,
@@ -19398,7 +19403,6 @@ pub fn build_ode_spec_with(
         // compiled system can tell a PK compartment from a pure integrator without re-deriving
         // it from names (#1166's reason) — steady-state equilibration above all (#1210).
         chz_state_slots: chz_state_slots.to_vec(),
-        gap_clocks: Vec::new(),
         rhs,
         n_states,
         state_names: state_names.to_vec(),
@@ -33759,6 +33763,8 @@ pub struct SwitchRhs {
 }
 
 pub struct OdeRhsProgram {
+    /// The gap clocks its hazards read as `TSLE` (#3507); see `OdeSpec::gap_clocks`.
+    pub(crate) gap_clocks: Vec<crate::ode::GapClock>,
     pub(crate) stmts: Vec<Statement>,
     pub(crate) n_vars_total: usize,
     state_count: usize,

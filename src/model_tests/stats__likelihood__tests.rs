@@ -2058,10 +2058,9 @@ fn rtte_gap_clock_ode_hazard_restarts_at_each_record() {
     let on_time = parse("H0 * TIME * exp(BETA * (central / V))");
     let ode = gap.ode_spec.as_mut().unwrap();
     (ode.solver_opts.reltol, ode.solver_opts.abstol) = (1e-11, 1e-13);
-    let gc = ode.gap_clocks.clone();
-    assert_eq!(gc.len(), 1, "{gc:?}");
-    assert_eq!(gc[0].cmt, 2);
-    assert!(on_time.ode_spec.as_ref().unwrap().gap_clocks.is_empty(), "TIME: no gap clock");
+    let cmts = ferx_model::internal::gap_clock_cmts;
+    assert_eq!(cmts(ode), vec![2]);
+    assert!(cmts(on_time.ode_spec.as_ref().unwrap()).is_empty(), "TIME: no gap clock");
 
     let mut s = ebe_pktte_subject("A", 0.0, false);
     let rec = |time, event_type| ObsRecord::Event { time, event_type, entry_time: 0.0, cmt: 2 };

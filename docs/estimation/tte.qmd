@@ -713,7 +713,10 @@ keeps meaning absolute time and the PK states carry on across events
 ```
 
 Each record restarts `TSLE`, so each gap scores `H(tₖ) − H(tₖ₋₁) − log h(tₖ)` off the one
-solve, with `h(tₖ)` on the clock of the gap it ends (NONMEM's `$DES` reading `T − TLAST`). A
+solve, with `h(tₖ)` on the clock of the gap it ends (NONMEM's `$DES` reading `T − TLAST`). The
+first sojourn runs on `TIME` from the origin, not from `TENTRY`, as for an analytic
+`family` under `clock = reset`: entry conditions the first gap (`H(t₁) − H(TENTRY)`), it never
+restarts the clock (#740). A
 hazard that reads no `TSLE` scores what `clock = forward` scores, and `TSLE` in any other
 hazard or `[odes]` line is refused. Such a model takes finite-difference gradients (the
 exact-gradient walks do not carry the gap clock yet), and `simulate()` refuses it

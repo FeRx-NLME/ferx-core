@@ -3584,7 +3584,7 @@ pub fn rhs_ext_params_at(
     write_segment_clocks(ode, &mut ext_params, subject, dose_lagtimes, t);
     // A point read is the left limit, under the interval ending at `t`: a hazard read at an
     // event record is the one that accrued up to it, still on the previous gap's clock (#3507).
-    for gc in &ode.gap_clocks {
+    for gc in ode.gap_clocks() {
         ext_params[gc.slot] = gap_clock_anchor(subject, gc.cmt, t, false);
     }
     ext_params
@@ -3633,7 +3633,7 @@ pub(crate) fn write_segment_clocks(
         ext_params[TAFD_ANCHOR_SLOT] = subject.segment_tafd_anchor(t_start);
     }
     ext_params[crate::types::TIME_OFFSET_SLOT] = subject.segment_time_offset(t_start);
-    for gc in &ode.gap_clocks {
+    for gc in ode.gap_clocks() {
         ext_params[gc.slot] = gap_clock_anchor(subject, gc.cmt, t_start, true);
     }
 }
@@ -4206,12 +4206,13 @@ impl ObsIndex {
 /// parameter (`__ferx_tlast_<cmt>`) that every walk overwrites at each segment start with the
 /// last record time (`write_segment_clocks`); each record on `cmt` is a segment break
 /// ([`build_segment_break_times`]), so the anchor is constant on every segment.
+/// Carried by the compiled RHS program, which wrote the read; a hand-built spec has none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GapClock {
+pub(crate) struct GapClock {
     /// The endpoint's compartment: the records whose times restart the clock.
-    pub cmt: usize,
+    pub(crate) cmt: usize,
     /// The PK slot the `[odes]` RHS reads the last record time from.
-    pub slot: usize,
+    pub(crate) slot: usize,
 }
 
 /// ODE specification for a model
@@ -4236,10 +4237,6 @@ pub struct OdeSpec {
     /// `__chz_1`, and a name-prefix filter would then silently treat that user's own state as
     /// an accumulator.
     pub chz_state_slots: Vec<usize>,
-    /// The gap clocks a clock-reset hazard reads as `TSLE` (#3507), one per `type = rtte,
-    /// clock = reset` endpoint whose ODE-accumulated hazard reads it. Empty for every other
-    /// model.
-    pub gap_clocks: Vec<GapClock>,
     /// How the per-observation observable is computed. Replaces the
     /// earlier `(obs_cmt_idx, output_fn)` pair — see [`OdeReadout`].
     pub readout: OdeReadout,
@@ -4302,6 +4299,13 @@ pub struct OdeSpec {
 }
 
 impl OdeSpec {
+    /// The gap clocks a clock-reset hazard reads as `TSLE` (#3507), one per `type = rtte,
+    /// clock = reset` endpoint whose ODE-accumulated hazard reads it. Empty for every other
+    /// model, and for a spec without a compiled RHS program.
+    pub(crate) fn gap_clocks(&self) -> &[GapClock] {
+        self.rhs_program.as_ref().map_or(&[], |p| p.gap_clocks.as_slice())
+    }
+
     /// The solver options this spec is actually integrated at: its baked
     /// [`solver_opts`](Self::solver_opts) with any fit-scoped override merged in, before
     /// [`effective_solver_opts`](Self::effective_solver_opts) chooses the linear fast path:
@@ -9740,7 +9744,7 @@ pub fn build_segment_break_times(
     }
     // A gap clock restarts at each record on its compartment (#3507), so its anchor is
     // constant on every segment.
-    for gc in &ode.gap_clocks {
+    for gc in ode.gap_clocks() {
         break_times
             .extend(gap_clock_records(subject, gc.cmt).filter(|&t| start < t && t <= terminal));
     }

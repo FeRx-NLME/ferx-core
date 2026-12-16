@@ -30,7 +30,6 @@ pub fn bare_ode(rhs: crate::ode::solver::OdeRhsFn) -> crate::ode::OdeSpec {
     use crate::ode::{OdeReadout, OdeSolverOptions};
     crate::ode::OdeSpec {
         chz_state_slots: Vec::new(),
-        gap_clocks: Vec::new(),
         rhs,
         n_states: 1,
         state_names: vec!["central".into()],

@@ -722,14 +722,10 @@ pub enum ferx_model::ode::predictions::ThresholdOutcome
 pub ferx_model::ode::predictions::ThresholdOutcome::CensoredAtHorizon
 pub ferx_model::ode::predictions::ThresholdOutcome::Crossed(f64)
 pub ferx_model::ode::predictions::ThresholdOutcome::SolveFailed(alloc::string::String)
-pub struct ferx_model::ode::predictions::GapClock
-pub ferx_model::ode::predictions::GapClock::cmt: usize
-pub ferx_model::ode::predictions::GapClock::slot: usize
 pub struct ferx_model::ode::predictions::OdeSpec
 pub ferx_model::ode::predictions::OdeSpec::chz_state_slots: alloc::vec::Vec<usize>
 pub ferx_model::ode::predictions::OdeSpec::diffusion_var: alloc::vec::Vec<f64>
 pub ferx_model::ode::predictions::OdeSpec::dose_attr_map: ferx_model::types::DoseAttrMap
-pub ferx_model::ode::predictions::OdeSpec::gap_clocks: alloc::vec::Vec<ferx_model::ode::GapClock>
 pub ferx_model::ode::predictions::OdeSpec::indiv_param_program: core::option::Option<ferx_model::parser::model_parser::IndivParamProgram>
 pub ferx_model::ode::predictions::OdeSpec::init_fn: core::option::Option<alloc::boxed::Box<(dyn core::ops::function::Fn(&[f64]) -> alloc::vec::Vec<f64> + core::marker::Send + core::marker::Sync)>>
 pub ferx_model::ode::predictions::OdeSpec::input_rate: alloc::vec::Vec<ferx_model::pk::absorption::InputRateForcing>
@@ -843,9 +839,6 @@ pub enum ferx_model::ode::ThresholdOutcome
 pub ferx_model::ode::ThresholdOutcome::CensoredAtHorizon
 pub ferx_model::ode::ThresholdOutcome::Crossed(f64)
 pub ferx_model::ode::ThresholdOutcome::SolveFailed(alloc::string::String)
-pub struct ferx_model::ode::GapClock
-pub ferx_model::ode::GapClock::cmt: usize
-pub ferx_model::ode::GapClock::slot: usize
 pub struct ferx_model::ode::OdeSolverOptions
 pub ferx_model::ode::OdeSolverOptions::abstol: f64
 pub ferx_model::ode::OdeSolverOptions::abstol_pinned: bool
@@ -880,7 +873,6 @@ pub struct ferx_model::ode::OdeSpec
 pub ferx_model::ode::OdeSpec::chz_state_slots: alloc::vec::Vec<usize>
 pub ferx_model::ode::OdeSpec::diffusion_var: alloc::vec::Vec<f64>
 pub ferx_model::ode::OdeSpec::dose_attr_map: ferx_model::types::DoseAttrMap
-pub ferx_model::ode::OdeSpec::gap_clocks: alloc::vec::Vec<ferx_model::ode::GapClock>
 pub ferx_model::ode::OdeSpec::indiv_param_program: core::option::Option<ferx_model::parser::model_parser::IndivParamProgram>
 pub ferx_model::ode::OdeSpec::init_fn: core::option::Option<alloc::boxed::Box<(dyn core::ops::function::Fn(&[f64]) -> alloc::vec::Vec<f64> + core::marker::Send + core::marker::Sync)>>
 pub ferx_model::ode::OdeSpec::input_rate: alloc::vec::Vec<ferx_model::pk::absorption::InputRateForcing>
