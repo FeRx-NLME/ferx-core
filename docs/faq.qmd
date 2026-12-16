@@ -753,7 +753,8 @@ the record" and "equilibrate at the arrival" are genuinely different numbers:
   the same: on the committed anchor the concentration *rises* off the record and
   turns over exactly there.
 * **`ALAG` may exceed `II`.** There is then no phase `II − ALAG`. ferx clamps it
-  to zero rather than wrapping it, matching NONMEM: the pulse lands on the record
+  to zero rather than wrapping it, matching NONMEM's `ADVAN13` (the closed-form
+  `ADVAN1`/`ADVAN2` read it differently; see [Lagtime](model-file/lagtime.qmd#steady-state-lagtime-of-a-full-interval-or-longer)): the pulse lands on the record
   itself, so the record carries the steady-state *peak* and decays from there with
   no intervening pulse before the real arrival. Clamping is also the only choice
   that is continuous in `ALAG`, which matters whenever the lagtime is estimated —
