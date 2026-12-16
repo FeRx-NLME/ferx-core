@@ -21,7 +21,7 @@ error code shown.
 | Single event, drug-driven `hazard =` (joint PK-TTE) | yes | yes; a missing `horizon` is refused (`E_SIMULATE_HORIZON`); EVID=3/4 resets and left truncation refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_tte()` runs; no test covers this hazard | yes |
 | Competing risks (several single-event causes, analytic families) | yes | yes | `vpc_cif()`; `vpc_tte()` with `cmt` set | refused (`E_NPDE_TTE_INPUT`) |
 | Repeated events (`type = rtte`), analytic family, either `clock` | yes | yes; a missing `horizon` is refused (`E_SIMULATE_HORIZON`); EVID=3/4 resets, several recurrent causes, and a recurrent cause with a single-event cause refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_rtte()` | refused (`E_NPDE_TTE_INPUT`) |
-| Repeated events, drug-driven `hazard =` | `clock = forward` only; `clock = reset` refused at parse (#3507); an EVID=3/4 reset inside a risk window refused (`E_RTTE_RECORDS`) | `clock = forward` (#3224); a missing `horizon` is refused (`E_SIMULATE_HORIZON`); EVID=3/4 resets and left truncation refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_rtte()` | refused (`E_NPDE_TTE_INPUT`) |
+| Repeated events, drug-driven `hazard =` | either `clock`; under `clock = reset` the hazard reads the gap clock `TSLE` (#3507) and the gradient is by finite differences; an EVID=3/4 reset inside a risk window refused (`E_RTTE_RECORDS`) | either `clock` (#3224, #3507); a missing `horizon` is refused (`E_SIMULATE_HORIZON`); EVID=3/4 resets and left truncation refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_rtte()` | refused (`E_NPDE_TTE_INPUT`) |
 | Any of the above with left truncation (`TENTRY`) | yes | analytic families only | refused (`E_VPC_TTE_INPUT`) | refused (`E_NPDE_TTE_INPUT`) |
 | Any of the above with interval-censored records | single event: yes; repeated events: refused (`E_RTTE_RECORDS`) | draws exact or right-censored times only | refused (`E_VPC_TTE_INPUT`) | refused (`E_NPDE_TTE_INPUT`) |
 
@@ -699,8 +699,33 @@ inter-event gaps). For a time-homogeneous hazard the two coincide. See
 A drug-driven [ODE-accumulated hazard](#joint-pk-tte) (`hazard = H0 * exp(BETA * (central / V))`,
 joint PK-RTTE) fits under `clock = forward`: each gap scores `H(tₖ) − H(tₖ₋₁)` off the one
 integrated cumulative hazard ([#3152](https://github.com/FeRx-NLME/ferx-core/issues/3152)).
-Under `clock = reset` it is rejected: the hazard has no gap-time clock to restart, so it would
-score what `clock = forward` scores ([#3507](https://github.com/FeRx-NLME/ferx-core/issues/3507)). So is an EVID=3/4 reset inside a subject's risk window
+Under `clock = reset` the hazard reads the **gap clock `TSLE`**, the time since the subject's
+previous record on the endpoint's `cmt` (since TIME 0 before the first record), while `TIME`
+keeps meaning absolute time and the PK states carry on across events
+([#3507](https://github.com/FeRx-NLME/ferx-core/issues/3507)):
+
+```
+[event_model]
+  cmt    = 3
+  type   = rtte
+  clock  = reset
+  hazard = (SHAPE / SCALE) * (TSLE / SCALE)^(SHAPE - 1) * exp(BETA * central / V)
+```
+
+Each record restarts `TSLE`, so each gap scores `H(tₖ) − H(tₖ₋₁) − log h(tₖ)` off the one
+solve, with `h(tₖ)` on the clock of the gap it ends (NONMEM's `$DES` reading `T − TLAST`). The
+first sojourn runs on `TIME` from the origin, not from `TENTRY`, as for an analytic
+`family` under `clock = reset`: entry conditions the first gap (`H(t₁) − H(TENTRY)`), it never
+restarts the clock (#740). A
+hazard that reads no `TSLE` scores what `clock = forward` scores, and `TSLE` in any other
+hazard or `[odes]` line is refused. Such a model takes finite-difference gradients (the
+exact-gradient walks do not carry the gap clock yet). `simulate()` draws its stream on the
+threshold walk, restarting `TSLE` at each drawn event, so `vpc_rtte()` runs on it too. A Weibull hazard on `TSLE` matches the analytic
+`family = weibull, clock = reset` in the fit and, event for event, in `simulate()`
+(`tests/pkrtte_ode_smoke.rs`), and a drug-driven one
+matches a hand quadrature on multi-dose data.
+
+An EVID=3/4 reset inside a subject's risk window is refused under either clock
 (after TIME 0, from its entry to its last record): the reset zeroes the cumulative hazard, so
 the gaps across it cannot be scored (`E_RTTE_RECORDS`).
 
@@ -772,8 +797,8 @@ in `tests/reference/rtte_exponential/expected.md`.
 ### Simulating repeated events
 
 `simulate()` draws a **recurrent event stream** per subject up to the administrative
-`[simulation] horizon` (analytic hazard families under both clocks, a drug-driven ODE hazard
-under `clock = forward`). Under `clock = forward` each
+`[simulation] horizon` (analytic hazard families and drug-driven ODE hazards, under both
+clocks). Under `clock = forward` each
 next event is drawn *conditional on survival past the previous one* — the closed-form
 inverse of `H(t) − H(t_{k−1}) = −log u`
 — so a time-varying hazard keeps accumulating across the window; under `clock = reset`
@@ -790,7 +815,10 @@ one solve: the *k*-th event is the first time `H` reaches `E₁ + … + Eₖ`, `
 the PK state goes on through it ([#3224](https://github.com/FeRx-NLME/ferx-core/issues/3224)).
 It uses one uniform per event plus the one that misses the horizon, as the analytic stream
 does, so on a hazard that does not read the PK the two draw the same events, draw for draw
-(the Weibull twin in `tests/pkrtte_ode_smoke.rs` agrees to 9e-7 in time). Left truncation and
+(the Weibull twin in `tests/pkrtte_ode_smoke.rs` agrees to 9e-7 in time). Under
+`clock = reset` the gap clock `TSLE` restarts at each event the walk draws, not at the
+subject's recorded ones, so each gap's `H(tₖ) − H(tₖ₋₁)` is `Eₖ`, as the analytic reset stream
+draws it (#3507; its Weibull twin agrees to 1e-6). Left truncation and
 EVID=3/4 resets are refused as for a single drug-driven event, and a failed solve censors the
 subject at the horizon, dropping the events drawn before it, with `W_TTE_SOLVE_FAILED`.
 
@@ -1547,7 +1575,9 @@ censoring takes the coverage at 3H/4 to 82 %, out of it.
 A degenerate draw is handled *per subject*, not by aborting the run: a non-positive /
 non-finite analytic hazard rate produces no event (the subject is censored), and an RTTE
 hazard so extreme it would fire more than a million times over the window has its stream
-skipped (also censored). For an ODE-accumulated (drug-driven) hazard, an event-time solve
+skipped (also censored); a drug-driven hazard on the gap clock `TSLE` has no up-front count
+(its gaps need not resemble one another), so its stream is cut at the millionth event
+instead (#3507). For an ODE-accumulated (drug-driven) hazard, an event-time solve
 that fails, for example because an `[odes]` state diverged for that subject's parameter
 draw, censors the subject at the observation window too. Under competing risks every cause
 of that subject is censored. The subject is not simulated past the failure, so its
