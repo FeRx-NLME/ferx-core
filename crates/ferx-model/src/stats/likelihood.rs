@@ -204,7 +204,8 @@ pub struct JointPkTteSolve {
 
 /// Build the shared joint PK-TTE solve only when provably equivalent to the separate
 /// Gaussian + `ode_cumhaz_hazard` solves: a plain ODE model with an OdeAccumulated
-/// hazard and no TV covariates, EVID-3/4 resets, SDE diffusion or FREM. `None`
+/// hazard and no TV covariates, EVID-3/4 resets, SDE diffusion, FREM or gap clock (whose
+/// records the share's soft sampling does not break at, #3507). `None`
 /// otherwise (caller keeps the two-solve path).
 #[cfg(feature = "survival")]
 pub fn try_joint_pktte_shared_solve(
@@ -223,6 +224,7 @@ pub fn try_joint_pktte_shared_solve(
         || crate::pk::model_uses_time_anywhere(model)
         || model.is_sde()
         || subject.fremtype.iter().any(|&f| f > 0)
+        || !ode.gap_clocks().is_empty()
     {
         return None;
     }
@@ -273,7 +275,7 @@ pub fn try_joint_pktte_shared_solve(
     let rhs_params = times
         .iter()
         .map(|&t| {
-            crate::ode::predictions::rhs_ext_params_at(subject, &dose_lagtimes, &pk.values, t)
+            crate::ode::predictions::rhs_ext_params_at(ode, subject, &dose_lagtimes, &pk.values, t)
         })
         .collect();
     // Apply exactly the post-processing the standalone no-TV ODE prediction path does
@@ -365,7 +367,7 @@ pub fn tte_endpoint_nll(
 /// (objective, FD perturbations, [`non_gaussian_terms`], residuals via
 /// [`tte_endpoint_record_terms`]) goes through here, so residuals and objective share
 /// one engine. Every arm scores `recurrence` through `survival::curves_nll_visit_g`; the ODE
-/// arms take single events and clock-forward RTTE (#3152; clock-reset is refused at parse).
+/// arms take single events and either RTTE clock (#3152, #3507).
 #[cfg(feature = "survival")]
 #[allow(clippy::too_many_arguments)]
 pub fn tte_endpoint_nll_visit(
