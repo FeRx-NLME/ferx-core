@@ -246,6 +246,51 @@ mod pkrtte_ode {
         assert!(n > 0 && differ * 50 < n, "{differ}/{n} band entries differ");
     }
 
+    /// #3507: the degeneracy guard counts renewals on a gap clock (`horizon / median gap`, as the
+    /// analytic reset stream does), not `H(horizon)` on one clock. A shape-2 gap hazard of scale
+    /// `s`, `H(τ) = (τ/s)²`, expects `20 / (s·√ln 2)` events by the horizon: at `s = 0.01` that
+    /// is ~2400, drawn (4483 over the two subjects), though `H(20)` on the recorded events' clock
+    /// is past the 1e6 cap (the old guard skipped subject 2 at ~2.25e6); at `s = 1e-5` it is
+    /// ~2.4e6, skipped with one warning per subject.
+    #[test]
+    fn the_gap_clock_degeneracy_guard_counts_renewals() {
+        let run = |s: f64| {
+            let p = format!("[parameters]\n  theta TVS({s:e}, 1e-9, 1.0)\n");
+            let src = model_on(&p, "  S = TVS\n", "", "2 * TSLE / S^2", true, "reset");
+            let m = parse_model_string(&src).unwrap();
+            let path = format!("{}/data/rtte_exponential.csv", env!("CARGO_MANIFEST_DIR"));
+            let (mut pop, _) =
+                read_population_for(&m, &None, &path, None, None, None, &[]).unwrap();
+            pop.subjects.truncate(2);
+            let o = ferx_core::SimulateOptions { horizon: Some(20.0), ..Default::default() };
+            ferx_core::api::simulate_with_options_diag(&m, &pop, &m.default_params, 1, &o).unwrap()
+        };
+        let drawn = run(0.01);
+        let events = |o: &ferx_core::api::SimulationOutput| {
+            o.results
+                .iter()
+                .filter(|r| {
+                    matches!(r.outcome, ferx_core::types::SimOutcome::Event { observed: true, .. })
+                })
+                .count()
+        };
+        eprintln!("s = 0.01: {} events, warnings {:?}", events(&drawn), drawn.warnings);
+        assert!(drawn.warnings.is_empty(), "{:#?}", drawn.warnings);
+        assert!((4000..6000).contains(&events(&drawn)), "~2400 per subject: {}", events(&drawn));
+        let skipped = run(1e-5);
+        assert_eq!((events(&skipped), skipped.results.len()), (0, 2), "one censor row each");
+        assert_eq!(skipped.warnings.len(), 2, "{:#?}", skipped.warnings);
+        assert!(
+            skipped
+                .warnings
+                .iter()
+                .all(|w| w.starts_with("W_RTTE_DEGENERATE")
+                    && w.contains("~2.402e6 events expected")),
+            "{:#?}",
+            skipped.warnings
+        );
+    }
+
     /// #762 on the ODE stream: a hazard expecting ~1e8 events before the horizon is skipped by
     /// the pre-flight read of `H(horizon)`, so each subject keeps one censor row and one warning
     /// instead of walking a million crossings.
