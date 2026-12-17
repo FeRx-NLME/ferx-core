@@ -94,6 +94,11 @@ jobs:
   endpoints:
     name: Tests + coverage (TTE/CTMM endpoints ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
+    # The time budget (#3665, AGENTS.md "CI time budget"): an endpoints shard takes
+    # 10-20 min, so one still running at 45 min carries a test that belongs in the
+    # slow tier. It is killed and reports `cancelled`, which reddens the required
+    # check below, rather than holding every PR for 100 min.
+    timeout-minutes: 45
     strategy:
       # Every shard reports, like `--no-fail-fast` within one.
       fail-fast: false
@@ -183,7 +188,7 @@ jobs:
       - name: Every test shard passed
         if: needs.endpoints.result != 'success'
         run: |
-          echo "::error::a \`Tests + coverage (TTE/CTMM endpoints k/N)\` shard ended '${{ needs.endpoints.result }}' — see that job's log"
+          echo "::error::a \`Tests + coverage (TTE/CTMM endpoints k/N)\` shard ended '${{ needs.endpoints.result }}' — see that job's log (a shard killed at its timeout-minutes reports 'cancelled'; AGENTS.md, CI time budget)"
           exit 1
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -517,6 +522,11 @@ jobs:
   coverage-pr:
     name: Tests + coverage (core ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
+    # The time budget (#3665, AGENTS.md "CI time budget"): a core shard takes
+    # 10-20 min, so one still running at 45 min carries a test that belongs in the
+    # slow tier. It is killed and reports `cancelled`, which reddens the required
+    # check below, rather than holding every PR for 100 min.
+    timeout-minutes: 45
     strategy:
       # Every shard reports, like `--no-fail-fast` within one.
       fail-fast: false
@@ -639,7 +649,7 @@ jobs:
       - name: Every test shard passed
         if: needs.coverage-pr.result != 'success'
         run: |
-          echo "::error::a \`Tests + coverage (core k/N)\` shard ended '${{ needs.coverage-pr.result }}' — see that job's log"
+          echo "::error::a \`Tests + coverage (core k/N)\` shard ended '${{ needs.coverage-pr.result }}' — see that job's log (a shard killed at its timeout-minutes reports 'cancelled'; AGENTS.md, CI time budget)"
           exit 1
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
