@@ -10647,6 +10647,7 @@ fn test_parse_trust_region_hessian() {
         ("bhhh", TrustRegionHessian::Bhhh),
         ("EXACT", TrustRegionHessian::Exact),
         ("auto", TrustRegionHessian::Auto),
+        ("Bfgs", TrustRegionHessian::Bfgs),
     ] {
         assert_eq!(apply_fit_option(&mut opts, "trust_region_hessian", v), Ok(true));
         assert_eq!(opts.trust_region_hessian, want);

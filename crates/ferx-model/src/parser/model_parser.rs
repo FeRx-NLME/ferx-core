@@ -14346,10 +14346,11 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
                 "bhhh" => crate::types::TrustRegionHessian::Bhhh,
                 "exact" => crate::types::TrustRegionHessian::Exact,
                 "auto" => crate::types::TrustRegionHessian::Auto,
+                "bfgs" => crate::types::TrustRegionHessian::Bfgs,
                 other => {
                     return Err(format!(
                         "fit option `trust_region_hessian`: unknown value `{other}` — \
-                         expected bhhh/exact/auto"
+                         expected bhhh/exact/auto/bfgs"
                     ));
                 }
             };

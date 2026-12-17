@@ -8149,6 +8149,9 @@ pub enum TrustRegionHessian {
     /// The exact Hessian where BHHH is rank-deficient (fewer subjects than free parameters,
     /// or an ill-conditioned outer product), BHHH elsewhere.
     Auto,
+    /// A damped BFGS model updated from the gradients of accepted steps, seeded with the exact
+    /// Hessian (BHHH where that is out of scope) at the start and every fifth accepted step.
+    Bfgs,
 }
 
 /// What to do when the covariance step produces a non-positive-definite Hessian.

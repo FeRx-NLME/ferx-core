@@ -438,11 +438,12 @@ fn trust_region_reports_converged_when_it_settles() {
 
 /// #3638: with fewer subjects (5) than free parameters (7), the BHHH outer product has rank at
 /// most 5. The exact adjoint Hessian (`exact`, and `auto`, which switches to it because BHHH is
-/// rank-deficient) must reach the same optimum as BHHH in clearly fewer outer iterations
-/// (measured: BHHH 91, exact 31, auto 31). The iteration bound is what fails if the exact route
-/// silently falls back to BHHH, since the runs would then be identical. Runs three fits to
-/// convergence, so it is gated; `hessian_modes_serve_exact_or_decline_to_bhhh` is the per-PR
-/// check that the exact matrix is served.
+/// rank-deficient) and the quasi-Newton model seeded from it (`bfgs`) must reach the same optimum
+/// as BHHH in clearly fewer outer iterations (measured: BHHH 91, exact 31, auto 31, bfgs 35). The
+/// iteration bound is what fails if the route silently falls back to BHHH, since the runs would
+/// then be identical. Runs four fits to convergence, so it is gated;
+/// `hessian_modes_serve_exact_or_decline_to_bhhh` and `bfgs_mode_seeds_exact_updates_then_reseeds`
+/// are the per-PR checks that the matrices are served.
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn trust_region_exact_hessian_matches_bhhh_with_fewer_subjects_than_parameters() {
@@ -460,11 +461,19 @@ fn trust_region_exact_hessian_matches_bhhh_with_fewer_subjects_than_parameters()
     let bhhh = run(TrustRegionHessian::Bhhh);
     let exact = run(TrustRegionHessian::Exact);
     let auto = run(TrustRegionHessian::Auto);
+    let bfgs = run(TrustRegionHessian::Bfgs);
     eprintln!(
-        "bhhh {} ({} it), exact {} ({} it), auto {} ({} it)",
-        bhhh.ofv, bhhh.n_iterations, exact.ofv, exact.n_iterations, auto.ofv, auto.n_iterations
+        "bhhh {} ({} it), exact {} ({} it), auto {} ({} it), bfgs {} ({} it)",
+        bhhh.ofv,
+        bhhh.n_iterations,
+        exact.ofv,
+        exact.n_iterations,
+        auto.ofv,
+        auto.n_iterations,
+        bfgs.ofv,
+        bfgs.n_iterations
     );
-    for (name, r) in [("exact", &exact), ("auto", &auto)] {
+    for (name, r) in [("exact", &exact), ("auto", &auto), ("bfgs", &bfgs)] {
         assert!(r.ofv.is_finite(), "{name} OFV must be finite");
         assert!(
             r.ofv <= bhhh.ofv + 0.1,
@@ -479,4 +488,43 @@ fn trust_region_exact_hessian_matches_bhhh_with_fewer_subjects_than_parameters()
             bhhh.n_iterations
         );
     }
+}
+
+/// #3638: with full-rank BHHH (all 10 subjects, 7 parameters) `bfgs` reaches the BHHH optimum
+/// in fewer outer iterations (measured FOCEI on Windows: BHHH 70, bfgs 31, OFV gap 3.6e-8; the
+/// `1e-4` bound leaves headroom for platform and inner-solve noise). Two fits to convergence, so
+/// gated; the per-PR check of the update is
+/// `bfgs_mode_seeds_exact_updates_then_reseeds`.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn trust_region_bfgs_hessian_matches_bhhh_at_full_rank() {
+    use ferx_core::types::TrustRegionHessian;
+    let (model, population) = data_and_model();
+    let run = |mode: TrustRegionHessian| {
+        let mut opts = base_options();
+        opts.optimizer = Optimizer::TrustRegion;
+        opts.outer_maxiter = 300;
+        opts.trust_region_hessian = mode;
+        fit(&model, &population, &model.default_params, &opts)
+            .unwrap_or_else(|e| panic!("{mode:?} fit must succeed: {e:?}"))
+    };
+    let bhhh = run(TrustRegionHessian::Bhhh);
+    let bfgs = run(TrustRegionHessian::Bfgs);
+    eprintln!(
+        "bhhh {} ({} it), bfgs {} ({} it)",
+        bhhh.ofv, bhhh.n_iterations, bfgs.ofv, bfgs.n_iterations
+    );
+    assert!(bfgs.ofv.is_finite() && bhhh.ofv.is_finite());
+    assert!(
+        (bfgs.ofv - bhhh.ofv).abs() < 1e-4,
+        "bfgs OFV {} must match BHHH {}",
+        bfgs.ofv,
+        bhhh.ofv
+    );
+    assert!(
+        3 * bfgs.n_iterations < 2 * bhhh.n_iterations,
+        "bfgs used {} outer iterations, BHHH {}",
+        bfgs.n_iterations,
+        bhhh.n_iterations
+    );
 }
