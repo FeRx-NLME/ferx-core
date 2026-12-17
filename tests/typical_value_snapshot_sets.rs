@@ -1694,3 +1694,224 @@ fn fit_ipred_is_the_prediction_of_the_population_fit_scores() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// #1574 — a dose into another compartment is not a read site for a forcing
+// ---------------------------------------------------------------------------
+
+/// `TV_COV_PARALLEL_MODEL` with the two pathways on a **depot** that feeds `central`, so
+/// a dose can bypass the forcing's compartment. `TV_COV_PARALLEL_MODEL` has one state and
+/// cannot: every dose there feeds the forcing.
+const TV_COV_PARALLEL_DEPOT_MODEL: &str = r#"
+[parameters]
+  theta TVCL(5.0, 0.1, 100.0)
+  theta TVV(50.0, 5.0, 500.0)
+  theta TVFR1(0.6, 0.05, 0.95)
+  theta TVKA1(1.5, 0.05, 24.0)
+  theta TVKA2(0.3, 0.01, 24.0)
+  theta TVKD(0.8, 0.01, 24.0)
+  omega ETA_CL ~ 0.0 FIX
+  sigma PROP_ERR ~ 0.01 (sd)
+[individual_parameters]
+  CL  = TVCL * exp(ETA_CL)
+  V   = TVV
+  FR1 = TVFR1 + WT
+  FR2 = 1 - TVFR1
+  KA1 = TVKA1
+  KA2 = TVKA2
+  KD  = TVKD
+[structural_model]
+  ode(obs_cmt=central, states=[depot, central])
+[odes]
+  d/dt(depot)   = FR1*first_order(ka=KA1) + FR2*first_order(ka=KA2) - KD*depot
+  d/dt(central) = KD*depot - CL/V*central
+[scaling]
+  y = central / V
+[error_model]
+  DV ~ proportional(PROP_ERR)
+"#;
+
+/// Dose 1 into the depot (`CMT=1`, `t = 0`, `WT = 0`), still absorbing when dose 2 arrives
+/// at `t = 2` into `cmt2` with `WT = wt2`. Observations on `central` at 1, 4 and 8, all at
+/// `WT = 0`, so only dose 2's own snapshot varies between arms.
+fn second_dose_subject(id: &str, cmt2: usize, wt2: f64) -> Subject {
+    let mut s = common::subject(
+        id,
+        vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(2.0, 50.0, cmt2, 0.0, false, 0.0),
+        ],
+        vec![1.0, 4.0, 8.0],
+        vec![0.0; 3],
+        vec![2; 3],
+    );
+    s.covariates = wt(0.0);
+    s.dose_covariates = vec![wt(0.0), wt(wt2)];
+    s.obs_covariates = vec![wt(0.0); 3];
+    s
+}
+
+fn second_dose_pop(cmt2: usize, wt2: f64) -> Population {
+    population(second_dose_subject("1", cmt2, wt2), &["WT"])
+}
+
+/// Asserts the bad arm draws no `code` and predicts bit-identically to the control, and
+/// that the control is live drug.
+fn assert_unread_and_identical(
+    model: &ferx_core::types::CompiledModel, bad: &Population, ctl: &Population, code: &str,
+) {
+    let diags = check_model_data(model, bad);
+    assert!(
+        !diags.iter().any(|d| d.code == code),
+        "a dose into `central` never reads the depot's forcing, got {:?}",
+        codes(&diags)
+    );
+    let (b, c) = (preds(model, bad), preds(model, ctl));
+    assert!(c.iter().all(|p| p.is_finite() && *p > 0.0), "live drug in the control: {c:?}");
+    assert_eq!(
+        bits(&b),
+        bits(&c),
+        "the IV record's forcing value is never applied: {b:?} vs {c:?}"
+    );
+}
+
+/// **#1574 row 1.** `MTT = 1 − WT = −9` at dose 2, which goes into `central`: the engine
+/// applies the depot's transit kernel only to doses into the depot
+/// (`d.cmt_idx() == forcing.cmt`), so the value is never read. Not rejected, and
+/// `predict()` is bit-identical to an in-domain **time-varying** control (`WT = 0.5`,
+/// `MTT = 0.5`; a static `WT = 0` control would differ by path, not by value).
+///
+/// Non-degenerate: the control's `t = 4` prediction moves by more than 1 when dose 2 goes
+/// into the depot instead, so dose 2 is in the curve the comparison reads.
+///
+/// Dies if the domain loop in `check_absorption_dosing` loses its compartment filter.
+#[test]
+fn an_absorption_parameter_out_of_domain_only_at_a_dose_into_another_compartment_is_not_rejected_and_predicts_identically(
+) {
+    let model = parse_full_model(TV_COV_TRANSIT_MODEL)
+        .expect("the TV-covariate transit model parses")
+        .model;
+    let ctl = second_dose_pop(2, 0.5);
+    assert_unread_and_identical(&model, &second_dose_pop(2, 10.0), &ctl, "E_ABSORPTION_DOMAIN");
+    let (iv, oral) = (preds(&model, &ctl), preds(&model, &second_dose_pop(1, 0.5)));
+    assert!(
+        (iv[1] - oral[1]).abs() > 1.0,
+        "dose 2's route must move the t = 4 prediction: IV {iv:?} vs depot {oral:?}"
+    );
+}
+
+/// **#1574 row 2.** The same `MTT = −9` on a dose 2 **into the depot** is read, and still
+/// rejected, naming dose 2. Dies if the filter is inverted, or skips doses after the
+/// first.
+#[test]
+fn an_absorption_parameter_out_of_domain_at_a_second_dose_into_its_compartment_is_still_rejected() {
+    let model = parse_full_model(TV_COV_TRANSIT_MODEL)
+        .expect("the TV-covariate transit model parses")
+        .model;
+    let diags = check_model_data(&model, &second_dose_pop(1, 10.0));
+    let hit = find(&diags, "E_ABSORPTION_DOMAIN");
+    assert!(hit.message.contains("dose 2 at TIME=2"), "must name dose 2: {}", hit.message);
+}
+
+/// **#1574 row 3.** `FR1 = 0.6 + WT = 5.6` at a dose 2 into `central`: never read, so not
+/// rejected, and bit-identical to the in-domain time-varying control (`FR1 = 0.8`).
+/// Dies if the fraction loop loses its compartment filter (the range check fires).
+#[test]
+fn a_pathway_fraction_out_of_range_only_at_a_dose_into_another_compartment_is_not_rejected_and_predicts_identically(
+) {
+    let model = parse_full_model(TV_COV_PARALLEL_DEPOT_MODEL)
+        .expect("the TV-covariate depot-fraction model parses")
+        .model;
+    assert_unread_and_identical(
+        &model,
+        &second_dose_pop(2, 5.0),
+        &second_dose_pop(2, 0.2),
+        "E_ABSORPTION_FRACTION",
+    );
+}
+
+/// **#1574 row 4.** `WT = −0.1` at a dose 2 into `central`: each fraction is in range
+/// (`FR1 = 0.5`, `FR2 = 0.4`) but they sum to 0.9. Never read, so not rejected, and
+/// bit-identical to the control. Dies if the Σ is accumulated over unfiltered forcings.
+#[test]
+fn pathway_fractions_not_summing_to_one_only_at_a_dose_into_another_compartment_are_not_rejected() {
+    let model = parse_full_model(TV_COV_PARALLEL_DEPOT_MODEL)
+        .expect("the TV-covariate depot-fraction model parses")
+        .model;
+    assert_unread_and_identical(
+        &model,
+        &second_dose_pop(2, -0.1),
+        &second_dose_pop(2, 0.2),
+        "E_ABSORPTION_FRACTION",
+    );
+}
+
+/// **#1574 row 5.** The same Σ = 0.9 on a dose 2 **into the depot** is read and still
+/// rejected, naming the depot (1-based) and dose 2. Dies if the Σ check is skipped or
+/// names the compartment 0-based.
+#[test]
+fn a_pathway_fraction_sum_off_one_at_a_dose_into_its_compartment_is_still_rejected() {
+    let model = parse_full_model(TV_COV_PARALLEL_DEPOT_MODEL)
+        .expect("the TV-covariate depot-fraction model parses")
+        .model;
+    let diags = check_model_data(&model, &second_dose_pop(1, -0.1));
+    let hit = find(&diags, "E_ABSORPTION_FRACTION");
+    for want in ["compartment 1 ", "sum to 0.9 ", "dose 2 at TIME=2"] {
+        assert!(hit.message.contains(want), "must contain {want:?}: {}", hit.message);
+    }
+}
+
+/// **#1574 row 6.** `fit()` on six subjects whose dose 2 goes into `central` at
+/// `MTT = −9`: not refused, and OFV, θ and SE are bit-identical to the in-domain
+/// time-varying control (`MTT = 0.5`) under FOCEI with the covariance step. The fit runs
+/// the analytic inner and outer gradients, so the dual path is the one asserted.
+///
+/// Tier 2: three outer iterations, no convergence loop. Dies if the domain loop loses its
+/// compartment filter (the fit refuses).
+#[test]
+fn fit_ignores_an_absorption_parameter_out_of_domain_only_at_a_dose_into_another_compartment() {
+    use ferx_core::{fit, EstimationMethod, FitOptions};
+    let model = parse_full_model(&TV_COV_TRANSIT_MODEL.replace("~ 0.0 FIX", "~ 0.09"))
+        .expect("the TV-covariate transit model parses")
+        .model;
+    let scale = [0.8, 1.1, 0.95, 1.2, 0.9, 1.05];
+    let pop_at = |wt2: f64| {
+        let subjects = (0..6)
+            .map(|i| {
+                let mut s = second_dose_subject(&(i + 1).to_string(), 2, wt2);
+                s.observations = preds(&model, &second_dose_pop(2, 0.5))
+                    .iter()
+                    .enumerate()
+                    .map(|(j, p)| p * scale[i] * (1.0 + 0.03 * (j as f64 - 1.0)))
+                    .collect();
+                s
+            })
+            .collect();
+        Population { subjects, ..second_dose_pop(2, wt2) }
+    };
+    let opts = FitOptions {
+        method: EstimationMethod::FoceI,
+        outer_maxiter: 3,
+        run_covariance_step: true,
+        ..FitOptions::default()
+    };
+    let bad = fit(&model, &pop_at(10.0), &model.default_params, &opts)
+        .expect("a dose into `central` never reads the depot's `MTT`");
+    let ctl = fit(&model, &pop_at(0.5), &model.default_params, &opts).expect("control fits");
+    assert_eq!(
+        (bad.gradient_method_inner.as_str(), bad.gradient_method_outer.as_str()),
+        ("analytic", "analytic"),
+        "the assertion is meant to cover the dual path"
+    );
+    let se = |r: &ferx_core::types::FitResult| r.se_theta.as_deref().map(bits);
+    assert!(se(&ctl).is_some(), "the covariance step must run: {:?}", ctl.warnings);
+    assert_eq!(
+        (bad.ofv.to_bits(), bits(&bad.theta), se(&bad)),
+        (ctl.ofv.to_bits(), bits(&ctl.theta), se(&ctl)),
+        "OFV/θ/SE must be bit-identical: {} {:?} vs {} {:?}",
+        bad.ofv,
+        bad.theta,
+        ctl.ofv,
+        ctl.theta
+    );
+}

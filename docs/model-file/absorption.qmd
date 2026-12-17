@@ -122,13 +122,15 @@ the reference ferx is validated against.
 
 The domain is `mtt > 0` and `n ≥ 0`. It is enforced in two places:
 
-- **Typical values** (η = κ = 0) are validated at fit time, at **every dose
-  record's own snapshot** — that record's covariate values and its `TIME` — which
-  is where the engine reads them
+- **Typical values** (η = κ = 0) are validated at fit time, at the own snapshot of
+  **every dose record into the kernel's compartment** — that record's covariate
+  values and its `TIME` — which is where the engine reads them
   ([#1235](https://github.com/FeRx-NLME/ferx-core/issues/1235),
   [#1569](https://github.com/FeRx-NLME/ferx-core/issues/1569)). A value that leaves
-  the domain only at an observation, an EVID=2 row or an EVID=3/4 reset never
-  enters `IPRED` or `PRED`, and is not rejected. A non-finite or out-of-domain
+  the domain only at an observation, an EVID=2 row, an EVID=3/4 reset or a dose into
+  another compartment (an IV dose into `central`, say) never enters `IPRED` or
+  `PRED`, and is not rejected
+  ([#1574](https://github.com/FeRx-NLME/ferx-core/issues/1574)). A non-finite or out-of-domain
   typical value is rejected with `E_ABSORPTION_DOMAIN` — a clear error, not an
   opaque `NaN` fit failure — and the message names the dose. Constrain the
   parameter so it stays in range, e.g. `MTT = TVMTT * exp(ETA_MTT)` keeps
@@ -578,7 +580,7 @@ convention:
 - **Bioavailability `F`, lagtime, multiple-dose superposition, and IOV** behave
   exactly as for `transit`. Do not multiply `igd(...)` by `F`.
 - **Parameter domains** `mat > 0`, `cv2 > 0` are validated at typical values
-  (`E_ABSORPTION_DOMAIN`), at **every dose record's own snapshot** exactly as for
+  (`E_ABSORPTION_DOMAIN`), at **every dose record into that compartment** exactly as for
   `transit` above, and clamped for transient mid-fit
   excursions — a log-normal parameterisation avoids excursions and is recommended.
 - Steady-state (`SS=1`) dosing and an infusion (`RATE>0`) into the input-rate
@@ -627,7 +629,7 @@ Rules for the fraction multiplier:
   at **parse time**, so it fires for every entry point. The *value* checks — each
   fraction in `(0, 1]` and the fractions summing to ≈ 1 (`E_ABSORPTION_FRACTION`) —
   are evaluated at typical values by `fit()` / `ferx check`, at **every dose
-  record's own snapshot** as for the domain checks above, and enforced on
+  record into that compartment** as for the domain checks above, and enforced on
   `predict()` / `simulate()` as well (#588, #1235). A dose's fractions are read at
   its dose record and held for its whole absorption
   ([#1569](https://github.com/FeRx-NLME/ferx-core/issues/1569)), so the pathways
@@ -713,7 +715,7 @@ Add `weibull(...)` to the **central** compartment's ODE, writing the state as an
 - **Bioavailability `F`, lagtime, multiple-dose superposition, and IOV** behave
   exactly as for `transit`. Do not multiply `weibull(...)` by `F`.
 - **Parameter domains** `td > 0`, `beta > 0` are validated at typical values
-  (`E_ABSORPTION_DOMAIN`), at **every dose record's own snapshot** exactly as for
+  (`E_ABSORPTION_DOMAIN`), at **every dose record into that compartment** exactly as for
   `transit` above, and clamped for transient mid-fit
   excursions — a log-normal parameterisation avoids excursions and is recommended.
 - Steady-state (`SS=1`) dosing and an infusion (`RATE>0`) into the input-rate
@@ -802,8 +804,8 @@ term (there is no separate `sequential` keyword):
   window stays `dur`). Do not multiply `zero_order(...)` by `F`.
 - **Parameter domain** `dur > 0` is validated at typical values
   (`E_ABSORPTION_DOMAIN`) and clamped for transient mid-fit excursions. Like the
-  density kernels above, `dur` is checked at **each dose's own snapshot and nowhere
-  else**: the engine fixes the window's width, pathway fraction and per-route lag at
+  density kernels above, `dur` is checked at **the own snapshot of each dose into its
+  compartment and nowhere else**: the engine fixes the window's width, pathway fraction and per-route lag at
   dose time, which is what makes the delivered mass exact under a time-varying
   covariate. A `dur` that only leaves the domain at a later observation therefore
   never enters `IPRED` or `PRED`, and is not rejected.

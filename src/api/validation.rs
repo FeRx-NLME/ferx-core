@@ -2708,17 +2708,17 @@ pub(crate) fn check_absorption_dosing(
     // Parameter-domain validation (data-level): an out-of-domain or non-finite input-rate
     // parameter (transit `mtt ≤ 0` / `n < 0`, igd `mat`/`cv2 ≤ 0`) would propagate as a NaN
     // through the ODE RHS and surface only as an opaque fit failure. Evaluated at typical
-    // values (η = κ = 0) at every dose record's own snapshot (#1235, #1569), so a
-    // covariate or `TIME`-reading expression that pushes a typical parameter out of range
-    // at *any* dose is caught. Reported once (a fatal error halts the fit).
+    // values (η = κ = 0) at the own snapshot of every dose record into the forcing's
+    // compartment (#1235, #1569, #1574), so a covariate or `TIME`-reading expression that
+    // pushes a typical parameter out of range at *any* such dose is caught. Reported once (a
+    // fatal error halts the fit).
     //
     // Pathway-fraction **value** checks (below): each fraction in (0, 1] and the fractions
     // on a compartment sum to ≈ 1. The **structural** rules (every term on a ≥2-pathway
     // compartment carries a fraction; a *lone* fractioned term is rejected) are enforced
     // earlier in the parser's `build_ode_spec` (#505, #388, #588), also guarding the
     // `simulate()` / `predict()` paths, so the Σ ≈ 1 check runs unconditionally on any
-    // compartment that carries a fraction.
-    use std::collections::BTreeMap;
+    // dosed compartment that carries a fraction.
 
     let mut scratch = TypicalSnapshotScratch::default();
     'subjects: for subject in &population.subjects {
@@ -2726,11 +2726,14 @@ pub(crate) fn check_absorption_dosing(
         // read at the dose's own record (`ode::predictions::PreparedForcings`, #1569), by
         // every pass that integrates it (#1575), so a value out of domain only at an
         // observation, an EVID=2 row or a reset is never applied, and rejecting it is a
-        // false positive.
+        // false positive. Likewise a forcing is applied only to doses into its own
+        // compartment (`d.cmt_idx() == forcing.cmt`, the engine's predicate), so a dose into
+        // another compartment never reads it (#1574).
         for snap in
             typical_dose_snapshots(model, subject, &model.default_params.theta, &mut scratch)
         {
-            for forcing in &ode.input_rate {
+            let fed = subject.doses[snap.index].cmt_idx();
+            for forcing in ode.input_rate.iter().filter(|f| f.cmt == fed) {
                 if let Err(msg) = forcing.validate(snap.values) {
                     diags.push(
                         Diagnostic::error(
@@ -2751,10 +2754,10 @@ pub(crate) fn check_absorption_dosing(
             }
 
             // Pathway-fraction value checks (#388, η = 0, per dose so a covariate on a
-            // fraction is caught too): each fraction in (0, 1], and the fractions on a
-            // compartment sum to ≈ 1. Reported once — a single fatal error halts the fit.
-            let mut frac_sum: BTreeMap<usize, f64> = BTreeMap::new();
-            for forcing in &ode.input_rate {
+            // fraction is caught too): each fraction in (0, 1], and the fractions on the
+            // dosed compartment sum to ≈ 1. Reported once — a single fatal error halts the fit.
+            let mut frac_sum: Option<f64> = None;
+            for forcing in ode.input_rate.iter().filter(|f| f.cmt == fed) {
                 let Some(slot) = forcing.frac_slot else {
                     continue;
                 };
@@ -2776,9 +2779,9 @@ pub(crate) fn check_absorption_dosing(
                     );
                     break 'subjects;
                 }
-                *frac_sum.entry(forcing.cmt).or_insert(0.0) += fr;
+                *frac_sum.get_or_insert(0.0) += fr;
             }
-            for (&cmt, &sum) in &frac_sum {
+            if let Some(sum) = frac_sum {
                 // A lone fractioned term is rejected at parse (`build_ode_spec`), so every
                 // compartment reaching `frac_sum` has ≥2 partitioning terms — the Σ ≈ 1
                 // check needs no ≥2-pathway gate here (avoids the misleading "sum to <FR>,
@@ -2792,7 +2795,7 @@ pub(crate) fn check_absorption_dosing(
                                  values (subject {}, {}), not 1. Declare fractions that \
                                  partition the dose — e.g. a parameter `FR` and a \
                                  complementary `FR2 = 1 - FR`.",
-                                cmt + 1,
+                                fed + 1,
                                 subject.id,
                                 snap.record_label(),
                             ),
