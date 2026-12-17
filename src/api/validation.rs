@@ -2708,8 +2708,8 @@ pub(crate) fn check_absorption_dosing(
     // Parameter-domain validation (data-level): an out-of-domain or non-finite input-rate
     // parameter (transit `mtt ≤ 0` / `n < 0`, igd `mat`/`cv2 ≤ 0`) would propagate as a NaN
     // through the ODE RHS and surface only as an opaque fit failure. Evaluated at typical
-    // values (η = κ = 0) at the own snapshot of every dose record into the forcing's
-    // compartment (#1235, #1569, #1574), so a covariate or `TIME`-reading expression that
+    // values (η = κ = 0) at the snapshot of each dose record into the forcing's
+    // compartment, read at that record (#1235, #1569, #1574), so a covariate or `TIME`-reading expression that
     // pushes a typical parameter out of range at *any* such dose is caught. Reported once (a
     // fatal error halts the fit).
     //

@@ -122,8 +122,8 @@ the reference ferx is validated against.
 
 The domain is `mtt > 0` and `n ≥ 0`. It is enforced in two places:
 
-- **Typical values** (η = κ = 0) are validated at fit time, at the own snapshot of
-  **every dose record into the kernel's compartment** — that record's covariate
+- **Typical values** (η = κ = 0) are validated at fit time, at the snapshot of
+  **each dose record into the kernel's compartment** — that record's covariate
   values and its `TIME` — which is where the engine reads them
   ([#1235](https://github.com/FeRx-NLME/ferx-core/issues/1235),
   [#1569](https://github.com/FeRx-NLME/ferx-core/issues/1569)). A value that leaves
@@ -804,8 +804,8 @@ term (there is no separate `sequential` keyword):
   window stays `dur`). Do not multiply `zero_order(...)` by `F`.
 - **Parameter domain** `dur > 0` is validated at typical values
   (`E_ABSORPTION_DOMAIN`) and clamped for transient mid-fit excursions. Like the
-  density kernels above, `dur` is checked at **the own snapshot of each dose into its
-  compartment and nowhere else**: the engine fixes the window's width, pathway fraction and per-route lag at
+  density kernels above, `dur` is checked at **the snapshot of each dose record into
+  its compartment and nowhere else**: the engine fixes the window's width, pathway fraction and per-route lag at
   dose time, which is what makes the delivered mass exact under a time-varying
   covariate. A `dur` that only leaves the domain at a later observation therefore
   never enters `IPRED` or `PRED`, and is not rejected.
