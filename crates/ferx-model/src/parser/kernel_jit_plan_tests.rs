@@ -1594,7 +1594,8 @@ fn kept_programs_trim_least_recent_first_and_a_trimmed_one_recompiles() {
     let (wa, wb, wd) = (Arc::downgrade(&a), Arc::downgrade(&b), Arc::downgrade(&d));
     drop((a, b, d));
     assert!(wb.upgrade().is_some(), "kept past its last user");
-    let total: usize = c.kept.iter().map(|p| p.bytes()).sum();
+    let (n, total) = c.kept_bytes();
+    assert_eq!(n, 3);
     assert!(total > 3 * 4096, "each holds a page of code at least: {total}");
     let freed0 = KERNELS_FREED.with(std::cell::Cell::get);
     let out = c.trim(total - 1);
@@ -1707,15 +1708,18 @@ fn a_kept_chunk_kernel_serves_the_next_fit_without_a_compile() {
 }
 
 /// Two fits on two threads share one kept program while both run it, past the first tier's
-/// promotion (one of them compiles it under the other), and one fit's model dropping mid-run
-/// leaves the other's kernel valid. Dies when a program is freed while a plan still holds it,
-/// or when the two threads build two programs for one text.
+/// promotion (one of them compiles it under the other). One fit ends mid-run under a zero cap,
+/// so its model's drop evicts the program from the kept list while the other fit still runs
+/// it: that fit's kernel stays valid and computes the same bits. Dies when an evicted program
+/// is freed while a plan still holds it, or when the two threads build two programs for one
+/// text. Exclusive: the zero-cap trim evicts every test's kept programs.
 #[test]
 fn two_fits_on_two_threads_share_a_kept_program() {
-    let _resets = resets_shared();
+    let _resets = resets_exclusive();
     let eta = [0.25, -0.4];
     let go = std::sync::Barrier::new(2);
     let dropped = std::sync::Barrier::new(2);
+    let evicted = std::sync::Barrier::new(2);
     let fit = |drop_mid: bool| {
         let _keep = Keeping::on();
         let m = crate::types::test_helpers::analytical_model(Default::default());
@@ -1729,11 +1733,17 @@ fn two_fits_on_two_threads_share_a_kept_program() {
             if i == TIER1_CALLS / 2 {
                 dropped.wait();
                 if drop_mid {
-                    // This fit ends: its model, plan and program handle go (`drop_model`
-                    // prunes the caches), the other runs on.
+                    // This fit ends: its model, plan and program handle go, and `drop_model`
+                    // trims the kept programs to a zero cap. The other runs on.
+                    CAP.with(|c| c.set(Some(0)));
                     held = None;
+                    CAP.with(|c| c.set(None));
+                    evicted.wait();
                     break;
                 }
+                evicted.wait();
+                let (_, _, prog) = held.as_ref().expect("held");
+                assert!(!prog.kept.load(Relaxed), "evicted while this fit runs it");
             }
             let (_, plan, _) = held.as_ref().expect("held");
             assert!(plan.run(&[], &eta, &mut out));
@@ -1751,6 +1761,29 @@ fn two_fits_on_two_threads_share_a_kept_program() {
         vec![a.join().expect("fit a"), b.join().expect("fit b")]
     });
     assert_eq!(runs[0], runs[1], "one program, the same bits");
+}
+
+/// The cap is enforced where a fit ends (#3638): a model's drop trims the kept programs to
+/// [`kept_cap`], so under a zero cap a program only that model's plans ran is freed with it, and
+/// a zero cap keeps no new request at all. Dies when `prune_caches` stops trimming (`w` stays
+/// alive) or when `keep` ignores a zero cap. Exclusive: the zero-cap trim evicts every test's
+/// kept programs.
+#[test]
+fn a_zero_cap_frees_a_dropped_models_programs_and_keeps_none() {
+    let _resets = resets_exclusive();
+    let _keep = Keeping::on();
+    let m = crate::types::test_helpers::analytical_model(Default::default());
+    let (plan, prog) = chain_plan(&m, 47);
+    assert!(prog.kept.load(Relaxed), "kept at the default cap");
+    let w = Arc::downgrade(&prog);
+    drop((plan, prog));
+    CAP.with(|c| c.set(Some(0)));
+    drop(m);
+    assert!(w.upgrade().is_none(), "the model's drop trims to the cap, freeing the program");
+    let mut c = ChunkCache::default();
+    let p = chain_program(6, DirMask::ALL, &mut c);
+    CAP.with(|c| c.set(None));
+    assert!(c.kept.is_empty() && !p.kept.load(Relaxed), "a zero cap keeps nothing");
 }
 
 /// A bad mark is the subject's for every thread and every later caller, not for whichever

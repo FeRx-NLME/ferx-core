@@ -4140,7 +4140,7 @@ impl ChunkProgram {
     fn get(&self, layout: Layout, sweep: Sweep) -> Option<Arc<Tiered>> {
         let sweep = sweep.at(layout);
         let rev = sweep.rev();
-        let mut c = self.compiled.lock().unwrap();
+        let mut c = self.compiled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(k) = c.get(&(layout, sweep)) {
             return k.clone();
         }
@@ -4484,6 +4484,10 @@ pub const KEPT_CAP_MB: usize = 256;
 /// The memory the kept chunk programs may hold at a scope's end: `FERX_KJIT_CACHE_MB` MiB
 /// ([`KEPT_CAP_MB`] when unset or not a whole number); `0` keeps none.
 pub fn kept_cap() -> usize {
+    #[cfg(test)]
+    if let Some(cap) = CAP.with(std::cell::Cell::get) {
+        return cap;
+    }
     static C: OnceLock<usize> = OnceLock::new();
     *C.get_or_init(|| kept_cap_from(std::env::var("FERX_KJIT_CACHE_MB").ok().as_deref()))
 }
@@ -4498,6 +4502,8 @@ thread_local! {
     /// Whether this thread's requests keep their programs: off by default in this crate's unit
     /// tests, where a kept program would carry one test's tier state into another's.
     pub(crate) static KEEPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This thread's [`kept_cap`], in place of the variable's.
+    pub(crate) static CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 impl ChunkCache {
