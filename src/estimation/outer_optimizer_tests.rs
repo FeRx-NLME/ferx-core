@@ -18249,62 +18249,92 @@ fn warm_predictor_serves_the_exact_anchor_at_every_node_count() {
 }
 
 /// #3638 gap 4, end to end: an AGQ-3 fit under the exact anchor predicts its warm starts and
-/// reaches the optimum of the same fit without the predictor; under the Gauss–Newton anchor
-/// it predicts none. Warfarin, 3 effects (27 nodes), NLopt L-BFGS (the CLI's default path).
+/// stops where the same fit without the predictor stops; under the Gauss–Newton anchor it
+/// predicts none. Warfarin, 3 effects (27 nodes), NLopt L-BFGS (the CLI's default path), on
+/// the closed form and on its ODE twin (first 12 subjects, to keep the ODE fits short).
 #[test]
 fn agq_exact_anchor_fit_predicts_and_matches_the_unpredicted_fit() {
     use crate::estimation::inner_optimizer::record_inner_solves;
-    use crate::parser::model_parser::parse_model_file;
-    use crate::read_nonmem_csv;
-    use std::path::Path;
-    let model = parse_model_file(Path::new("examples/warfarin.ferx")).expect("parses");
-    let pop = read_nonmem_csv(Path::new("data/warfarin.csv"), None, None).expect("data loads");
-    let fit = |method| {
-        let opts = FitOptions {
-            method,
-            n_agq: 3,
-            optimizer: Optimizer::NloptLbfgs,
-            run_covariance_step: false,
-            report_final_gradient: false,
-            verbose: false,
-            ..FitOptions::default()
+    for (src, n_subj, label) in [
+        (include_str!("../../examples/warfarin.ferx"), usize::MAX, "closed form"),
+        (include_str!("../../examples/warfarin_ode.ferx"), 12, "ODE"),
+    ] {
+        let (model, pop, opts) = load_iov_fixture(src, "data/warfarin.csv", n_subj);
+        let fit = |method| {
+            let opts = FitOptions {
+                method,
+                n_agq: 3,
+                optimizer: Optimizer::NloptLbfgs,
+                outer_maxiter: 500,
+                report_final_gradient: false,
+                ..opts.clone()
+            };
+            record_inner_solves(|| {
+                optimize_nlopt(
+                    &model,
+                    &pop,
+                    &model.default_params,
+                    &opts,
+                    &OuterFdDeclineLog::new(pop.subjects.len()),
+                    None,
+                    &[],
+                )
+            })
         };
-        record_inner_solves(|| {
-            optimize_nlopt(
-                &model,
-                &pop,
-                &model.default_params,
-                &opts,
-                &OuterFdDeclineLog::new(pop.subjects.len()),
-                None,
-                &[],
-            )
-        })
-    };
-    let (on, rec_on) = fit(EstimationMethod::Laplace);
-    let (off, rec_off) = {
-        let _off = WarmPredictorOff::new();
-        fit(EstimationMethod::Laplace)
-    };
-    let (_, rec_gn) = fit(EstimationMethod::FoceI);
-    eprintln!(
-        "predictions on/off/GN: {} / {} / {}",
-        rec_on.predictions.len(),
-        rec_off.predictions.len(),
-        rec_gn.predictions.len()
-    );
-    assert!(!rec_on.predictions.is_empty(), "the exact anchor predicts at three nodes");
-    assert!(rec_off.predictions.is_empty(), "the switch turns it off");
-    assert!(rec_gn.predictions.is_empty(), "the Gauss–Newton anchor never predicts");
-    eprintln!(
-        "on: OFV {} in {} evals; off: OFV {} in {} evals",
-        on.ofv, on.n_iterations, off.ofv, off.n_iterations
-    );
-    assert!(on.ofv.is_finite() && off.ofv.is_finite());
-    // Measured (Windows x86_64): both reach OFV -285.973855 in 38 evaluations, equal to the
-    // last bit, with 37 predicted passes; the bounds leave room for a platform's other path.
-    assert!((on.ofv - off.ofv).abs() < 1e-4, "OFV {} vs {}", on.ofv, off.ofv);
-    for (k, (a, b)) in on.params.theta.iter().zip(&off.params.theta).enumerate() {
-        assert!((a - b).abs() <= 1e-4 * b.abs(), "theta {k}: {a} vs {b}");
+        let (on, rec_on) = fit(EstimationMethod::Laplace);
+        let (off, rec_off) = {
+            let _off = WarmPredictorOff::new();
+            fit(EstimationMethod::Laplace)
+        };
+        let (_, rec_gn) = fit(EstimationMethod::FoceI);
+        assert!(!rec_on.predictions.is_empty(), "{label}: the exact anchor predicts at 3 nodes");
+        assert!(rec_off.predictions.is_empty(), "{label}: the switch turns it off");
+        assert!(rec_gn.predictions.is_empty(), "{label}: the Gauss–Newton anchor never predicts");
+        // The two paths stop at the same optimum to the optimizer's own tolerance, not bit for
+        // bit: the predictor changes the trajectory, and with it where the stop falls.
+        assert!(
+            (on.ofv - off.ofv).abs() < 1e-5 * (1.0 + off.ofv.abs()),
+            "{label}: OFV {} vs {}",
+            on.ofv,
+            off.ofv
+        );
+        for (k, (a, b)) in on.params.theta.iter().zip(&off.params.theta).enumerate() {
+            assert!((a - b).abs() < 1e-3 * (1.0 + b.abs()), "{label}: theta {k}: {a} vs {b}");
+        }
+    }
+}
+
+/// #3638 gap 4 on the built-in BFGS/L-BFGS loop, which reads the same gate: under the exact
+/// anchor at three nodes its line-search probes start from a prediction and the fit stops
+/// where the unpredicted one does; under the Gauss–Newton anchor no probe is predicted.
+#[test]
+fn agq_exact_anchor_bfgs_probes_are_predicted() {
+    let (model, pop, opts) =
+        load_iov_fixture(include_str!("../../examples/warfarin.ferx"), "data/warfarin.csv", 12);
+    for optimizer in [Optimizer::Bfgs, Optimizer::Lbfgs] {
+        let opts = |method| FitOptions { method, n_agq: 3, optimizer, ..opts.clone() };
+        let laplace = opts(EstimationMethod::Laplace);
+        let (new, (probes, predicted, reused)) = bfgs_probe_run(&model, &pop, &laplace, true);
+        let (old, old_stats) = {
+            let _off = WarmPredictorOff::new();
+            bfgs_probe_run(&model, &pop, &laplace, false)
+        };
+        let (_, gn_stats) = bfgs_probe_run(&model, &pop, &opts(EstimationMethod::FoceI), true);
+        assert!(predicted > 0 && predicted <= probes, "{optimizer:?}: {predicted} of {probes}");
+        assert!(reused > 0, "{optimizer:?}: reused {reused}");
+        assert_eq!(old_stats.1 + old_stats.2, 0, "{optimizer:?}: off predicts nothing");
+        assert_eq!(gn_stats.1 + gn_stats.2, 0, "{optimizer:?}: the GN anchor predicts nothing");
+        assert!(
+            old.converged && new.converged,
+            "{optimizer:?}: {:?} {:?}",
+            old.warnings,
+            new.warnings
+        );
+        assert!(
+            (old.ofv - new.ofv).abs() < 1e-5 * (1.0 + old.ofv.abs()),
+            "{optimizer:?}: OFV {} vs {}",
+            old.ofv,
+            new.ofv
+        );
     }
 }

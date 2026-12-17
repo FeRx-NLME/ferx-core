@@ -1227,11 +1227,22 @@ iterations in. Each warm inner solve there starts from the exact inner Hessian t
 gradient pass formed at its mode, and the objective's exact anchor reuses that pass's
 Hessian too, so the Hessian is formed once per subject and evaluation.
 
+### Predicted warm starts under AGQ {#predicted-warm-starts-agq}
+
 AGQ with more nodes is served under the exact anchor (`laplace`, `n_agq > 1`;
-[#3638](https://github.com/FeRx-NLME/ferx-core/issues/3638)): at three nodes per effect
-`pk2_big` takes 156 outer evaluations instead of 209, though some fits take more (103 → 131
-on one dataset). The Gauss–Newton anchor (`focei`, `n_agq > 1`) is not served: there it took
-more evaluations on three of four fits.
+[#3638](https://github.com/FeRx-NLME/ferx-core/issues/3638)). The effect depends on the fit
+and is about neutral overall. At three nodes per effect `pk2_big` takes 156 outer evaluations
+instead of 209 (0.71× the wall time, and the fit without it stops unconverged), and its
+60-subject subset 111 instead of 130 (0.93×). The M3 variant takes 141 instead of 136
+(1.04×), and a heterogeneous variant, the same 300 subjects with two to eight re-timed
+observations each, 131 instead of 103 (1.29×). Removing its 20 sparsest subjects does not
+remove the loss, so no cheap feature of the data was found that predicts it. The
+Gauss–Newton anchor (`focei`, `n_agq > 1`) is not served: by the same measure it took more
+evaluations and more wall time on all five fits measured (1.00× to 1.18×).
+
+To switch the predictor off for a fit that runs slower with it, set the environment variable
+`FERX_EBE_PREDICTOR=0` before starting the fit (R: `Sys.setenv(FERX_EBE_PREDICTOR = "0")`).
+It applies to every method and optimizer the predictor serves.
 
 ### Predicted line-search probes {#predicted-line-search-probes}
 

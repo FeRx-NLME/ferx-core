@@ -10894,15 +10894,24 @@ thread_local! {
 ///
 /// AGQ with more nodes too, under the exact anchor (`laplace`, `n_agq > 1`; #3638 gap 4):
 /// the response rows are combinations of the base reverse, so they cost 0–3 % of the
-/// gradient pass at any node count. Measured at three nodes per effect (outer evaluations,
-/// on / off): `pk2_big` 156 / 209 (0.71× wall), its 60-subject subset 111 / 130 and its
-/// linear-ODE twin 106 / 61 (the run without it stops unconverged, 0.37× wall); a
-/// heterogeneous `pk2` dataset 131 / 103 and the M3 variant 141 / 136 lose; `pk1`, `mm_oral`,
-/// TTE and PK-TTE keep the same evaluations with 15–33 % fewer inner steps.
+/// gradient pass, measured at three nodes per effect (27 to 729 nodes). The effect depends on
+/// the trajectory and is about neutral overall. Measured at three nodes per effect on the CLI
+/// path (outer evaluations on / off, median wall of three runs): `pk2_big` 156 / 209, 0.71×
+/// (the run without it stops unconverged, 0.012 OFV higher); its 60-subject subset 111 / 130,
+/// 0.93×; a variant with 20 subjects cut to two or three observations 224 / 239, 0.97×; the M3
+/// variant 141 / 136, 1.04×; and a heterogeneous variant (the same 300 subjects with 2–8
+/// re-timed observations each, median 6) 131 / 103, 1.29×, and 130 / 98 with its 20 sparsest
+/// subjects removed, so the share of sparse subjects does not explain the loss. `pk1`,
+/// `mm_oral`, TTE and PK-TTE keep the same evaluations with 15–33 % fewer inner steps. The
+/// subset's linear-ODE twin is not counted: without the predictor it stops on a lower but
+/// non-stationary point of the same objective (the closed form agrees there), with it at the
+/// subset's optimum. The built-in BFGS/L-BFGS loop is covered on warfarin only.
 ///
-/// Not the Gauss–Newton-anchored quadrature (`focei`, `n_agq > 1`): there it took more
-/// evaluations on three of four fits (`pk2_big` 224 / 220, the subset 148 / 130, M3 142 /
-/// 131, the linear-ODE twin 155 / 130).
+/// Not the Gauss–Newton-anchored quadrature (`focei`, `n_agq > 1`): by the same measure it
+/// took more evaluations and more wall time on all five fits (`pk2_big` 224 / 220, 1.00×; the
+/// subset 148 / 130, 1.16×; its linear-ODE twin 155 / 130, 1.09×; the heterogeneous variant
+/// 113 / 103, 1.08×; M3 142 / 131, 1.18×), though it stopped 0.21 and 0.30 OFV lower on the
+/// two subset fits.
 fn warm_predictor_serves(
     model: &CompiledModel, init_params: &ModelParameters, options: &FitOptions,
 ) -> bool {
