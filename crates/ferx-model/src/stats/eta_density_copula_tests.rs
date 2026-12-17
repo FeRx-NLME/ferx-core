@@ -132,7 +132,12 @@ const T_TOL: f64 = 1e-12;
 /// grid does not.
 /// Dies under: a density off by a factor, or a parameter's jet dropped or mis-signed
 /// anywhere in a generator or its inverse.
+/// Slow tier (#3665): 160-180 s of the core coverage run and 43-116 s of the endpoints one.
+/// It has no per-PR twin: a coarser grid does not hold the bound (1 000 panels read BB2's
+/// wall as a 0.13 error, against 4.2e-5 at 4 000). Per PR `every_archimedean_family_is_
+/// copulas_jl` pins the densities' values; the parameter jet is pinned nightly only.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn each_bivariate_conditional_margin_is_uniform_with_zero_score() {
     type D = DualT<2, f64>;
     let n = 4000usize;

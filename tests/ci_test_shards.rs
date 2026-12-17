@@ -271,6 +271,8 @@ fn run_reports_once_over_every_invocation_and_fails_if_any_did() {
         .args(["run", "core", &k.to_string(), &n.to_string(), "--lib-parts", &p.to_string()])
         .args(["--output", "out.info", "--", "--workspace", "--profile", "ci-cov"])
         .env("CI_TEST_SHARD_CARGO", &fake)
+        // `run` appends its phase table to the job summary: not this fake shard's.
+        .env_remove("GITHUB_STEP_SUMMARY")
         .current_dir(repo_root())
         .output()
         .unwrap();
@@ -298,6 +300,67 @@ fn run_reports_once_over_every_invocation_and_fails_if_any_did() {
     assert_eq!(
         report, "llvm-cov --no-run --workspace --profile ci-cov --lcov --output-path out.info",
         "the report must be one `--no-run` over the same build args"
+    );
+}
+
+/// `run` folds each invocation into a `build` and a `tests` group at cargo's `Finished`
+/// line, and warns about a binary that took over 3x its weight plus 120 s (#3665), and
+/// only about that one: the fake cargo reports the shard's first integration binary at
+/// 99 999 s and the unit tests at 1 s.
+#[test]
+fn run_groups_its_phases_and_warns_on_a_binary_that_outgrew_its_weight() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ci_test_shards_drift");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = dir.join("cargo");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/sh
+case "$*" in *--no-report*) ;; *) exit 0 ;; esac
+echo '    Finished `ci-cov` profile [optimized] target(s) in 1s'
+case "$*" in *" --lib "*)
+  echo '     Running unittests src/lib.rs (target/ci-cov/deps/ferx_core-0123456789abcdef)'
+  echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s' ;;
+esac
+prev=; t=
+for a in "$@"; do [ "$prev" = "--test" ] && { t="$a"; break; }; prev="$a"; done
+if [ -n "$t" ]; then
+  echo "     Running tests/$t.rs (target/ci-cov/deps/$t-0123456789abcdef)"
+  echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 99999.00s'
+fi
+exit 0
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (k, n, p) = (1, 3, 2);
+    let first = invocations("core", k, n, p)
+        .into_iter()
+        .find_map(|inv| inv.iter().position(|a| a == "--test").map(|i| inv[i + 1].clone()))
+        .expect("shard 1 runs an integration binary");
+    let out = Command::new("python3")
+        .arg(repo_root().join("tools/ci-test-shard.py"))
+        .args(["run", "core", &k.to_string(), &n.to_string(), "--lib-parts", &p.to_string()])
+        .args(["--output", "out.info", "--", "--workspace", "--profile", "ci-cov"])
+        .env("CI_TEST_SHARD_CARGO", &fake)
+        .env_remove("GITHUB_STEP_SUMMARY")
+        .current_dir(repo_root())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    for group in ["::group::build: invocation 1/", "::group::tests: invocation 1/"] {
+        assert!(stdout.contains(group), "no `{group}` in:\n{stdout}");
+    }
+    let warnings: Vec<&str> = stdout.lines().filter(|l| l.starts_with("::warning::")).collect();
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    assert!(
+        warnings[0].starts_with(&format!("::warning::{first} took 99999 s, over 3x its")),
+        "{warnings:#?}"
     );
 }
 

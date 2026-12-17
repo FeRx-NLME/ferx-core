@@ -324,25 +324,136 @@ def run(suite, k, n, p, output, build):
     """Every invocation with `--no-report` (one without it deletes the profiles
     of the ones before), then one `--no-run --workspace` report. Keeps going
     after a failing invocation, like `--no-fail-fast` within one, and exits
-    non-zero if any failed."""
+    non-zero if any failed.
+
+    The log is folded into `::group::` sections (build, tests, report: cargo's
+    `Finished` line ends a build), each phase is timed, and `drift_warnings`
+    holds every binary's `finished in` against its weight. The phase times and
+    the runner's CPUs go to the job summary, so a slow shard says whether it was
+    the build, the tests, or the machine."""
     build = with_engine_crates(build)
+    measured = {}  # binary key -> seconds, from its `test result:` line
+    phases = {"build": 0.0, "tests": 0.0, "report": 0.0}
     failed = []
-    for inv in invocations(suite, k, n, p):
+    invs = invocations(suite, k, n, p)
+    for i, inv in enumerate(invs, 1):
         if "--" in inv:
-            i = inv.index("--")
-            targets, harness = inv[:i], inv[i:]
+            j = inv.index("--")
+            targets, harness = inv[:j], inv[j:]
         else:
             targets, harness = inv, []
         cmd = [CARGO, "llvm-cov", "--no-report", "--no-fail-fast", *build, *targets, *harness]
-        print("+ " + " ".join(cmd), flush=True)
-        if subprocess.run(cmd, cwd=ROOT).returncode != 0:
+        if timed_phases(cmd, f"invocation {i}/{len(invs)}", phases, measured) != 0:
             failed.append(" ".join(targets))
     cmd = [CARGO, "llvm-cov", "--no-run", *build, "--lcov", "--output-path", output]
+    print("::group::report: lcov export", flush=True)
+    t0 = time.monotonic()
     print("+ " + " ".join(cmd), flush=True)
     if subprocess.run(cmd, cwd=ROOT).returncode != 0:
         failed.append("report")
+    phases["report"] = time.monotonic() - t0
+    print("::endgroup::", flush=True)
+    drift = drift_warnings(suite, k, n, p, measured)
+    shard_summary(suite, k, n, p, phases, drift)
     if failed:
         die(f"shard {k}/{n} of {suite}: failed: {failed}")
+
+
+FINISHED = re.compile(r"^\s*Finished `")
+FINISHED_IN = re.compile(r"^test result: .* finished in ([\d.]+)s")
+
+
+def timed_phases(cmd, label, phases, measured):
+    """`cmd` streamed into a `build` group up to cargo's `Finished` line and a
+    `tests` group after it, adding each phase's seconds to `phases` and each
+    binary's `finished in` seconds to `measured`. Returns the exit status."""
+    cur = [None]
+    t = [time.monotonic(), "build"]
+    print(f"::group::build: {label}", flush=True)
+
+    def on_line(line):
+        if t[1] == "build" and FINISHED.match(line):
+            now = time.monotonic()
+            phases["build"] += now - t[0]
+            t[0], t[1] = now, "tests"
+            print(f"::endgroup::\n::group::tests: {label}", flush=True)
+            return
+        b = binary_of(line)
+        if b is not None:
+            cur[0] = b
+            return
+        m = FINISHED_IN.match(line)
+        if m and cur[0] is not None:
+            measured[cur[0]] = measured.get(cur[0], 0.0) + float(m.group(1))
+            cur[0] = None
+
+    status = stream(cmd, on_line)
+    phases[t[1]] += time.monotonic() - t[0]
+    print("::endgroup::", flush=True)
+    return status
+
+
+def outgrew(secs, weight):
+    """A binary that took over three times its weight plus two minutes: the
+    weights file no longer describes it (#3665)."""
+    return secs > 3 * weight + 120
+
+
+def drift_warnings(suite, k, n, p, measured):
+    """A `::warning::` per binary of this shard that `outgrew` its weight (the
+    unit tests against their lib part's planned share). Returns the lines, for
+    the job summary. A warning, not a failure: stale weights only unbalance the
+    shards."""
+    w = load_weights(suite)
+    filters, binaries, _ = plan(suite, n, p)
+    out = []
+    for t in binaries[k - 1]:
+        secs, ref = measured.get(binary_key(t)), w.get(t, DEFAULT_WEIGHT)
+        if secs is not None and outgrew(secs, ref):
+            out.append(f"{t} took {secs:.0f} s, over 3x its {ref:.0f} s weight + 120 s")
+    if k <= p:
+        unit = sum(s for b, s in measured.items() if b.endswith("[unit]"))
+        ref = part_seconds(w, filters)[k - 1]
+        if outgrew(unit, ref):
+            out.append(f"the unit tests (lib part {k}/{p}) took {unit:.0f} s, over 3x "
+                       f"their planned {ref:.0f} s + 120 s")
+    for line in out:
+        gh("warning", f"{line} — refresh {weights_path(suite).relative_to(ROOT)} "
+                      f"(tools/ci-test-shard.py weights {suite} LOG)")
+    return out
+
+
+def cpu_model():
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return "?"
+
+
+def shard_summary(suite, k, n, p, phases, drift):
+    """The shard's phase times, its planned test seconds and its runner, printed
+    and appended to the job summary."""
+    _, _, load = plan(suite, n, p)
+    planned = load[k - 1] - (LIB_HARNESS_COMPILE if k <= p else 0.0)
+    lines = [
+        f"### {suite} shard {k}/{n}",
+        "",
+        f"Runner: {os.cpu_count()} CPUs, {cpu_model()}",
+        "",
+        "| build (s) | tests (s) | planned tests (s) | report (s) |",
+        "|---|---|---|---|",
+        f"| {phases['build']:.0f} | {phases['tests']:.0f} | {planned:.0f} | "
+        f"{phases['report']:.0f} |",
+    ]
+    lines += [""] + [f"- weight drift: {d}" for d in drift] if drift else []
+    report = "\n".join(lines) + "\n"
+    print(report, flush=True)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(report + "\n")
 
 
 ANSI = re.compile(r"(?:\x1b|\^\[)\[[0-9;]*[A-Za-z]")
