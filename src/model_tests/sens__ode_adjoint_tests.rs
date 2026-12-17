@@ -1798,7 +1798,7 @@ fn ode_dose_diary_on_the_event_walk_matches_reconverged_fd() {
 
 /// An estimated lag and a clearance that both read `X`, on the ODE and closed-form walks;
 /// under `iov` the lag also carries a κ.
-fn addl_lag_src(ode: bool, iov: bool) -> String {
+pub(super) fn addl_lag_src(ode: bool, iov: bool) -> String {
     let structural = if ode {
         "  ode(states=[depot, central])\n[odes]\n  d/dt(depot) = -KA * depot\n  \
          d/dt(central) = KA * depot - (CL/V) * central\n[scaling]\n  y = central / V\n"
@@ -1828,7 +1828,7 @@ fn addl_lag_src(ode: bool, iov: bool) -> String {
 /// so that only an occasion separates the two records (the IOV walk's static branch);
 /// under IOV the dose rows sit on occasions 1 and 2, the implied one on its governing
 /// record's.
-fn addl_implied_lag_subject(model: &CompiledModel, tv: bool) -> Subject {
+pub(super) fn addl_implied_lag_subject(model: &CompiledModel, tv: bool) -> Subject {
     let mut implied = DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0);
     *implied.implied_mut() =
         Some(crate::types::ImpliedDose { parent: 0, param_time: 13.0, gov_time: 13.0 });
