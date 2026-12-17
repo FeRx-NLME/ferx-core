@@ -6422,3 +6422,186 @@ fn modified_release_declines_a_bare_f_on_a_forced_compartment_2() {
         assert!(rel <= 1e-10, "the bare F reached compartment 2: {x} vs {y} (rel {rel:.2e})");
     }
 }
+
+// ---- dose-edge cases: the covariance Hessian and the Laplace gradient --------------------
+//
+// The dose and event shapes in which an adjoint can be silently wrong: an estimated lag under
+// `SS=1` or `ADDL`, a modeled rate or duration, η in `F` (under `SS=1`, on a fixed-rate
+// infusion), η in the lag of an infusion, and an `SS=1` infusion longer than its interval under
+// a lag. Their FOCEI outer gradients against reconverged FD are pinned above and in `tests`
+// (`ode_steady_state_under_a_lag_past_the_interval_matches_reconverged_fd`,
+// `an_addl_implied_dose_lag_from_its_parent_matches_reconverged_fd`, the `ss_window` tables,
+// `bioavailability_on_the_ode_walks_matches_reconverged_fd`, ...); the covariance Hessian was
+// pinned on none of them but the modeled `D1` and the `TAD` lag. Each cell below is served by the
+// adjoint (no FD route, no plan failure), and its exact FOCEI covariance Hessian is checked
+// against the reconverged FD of the adjoint gradient (`hessian_gaps`, whose reference re-solves
+// the EBE at every point).
+
+/// A dose-edge fixture: its label and a builder for `(model, subject)`.
+type DoseEdgeCell = (&'static str, fn() -> (CompiledModel, Subject));
+
+/// An `SS=1` dose at 0 (interval 12) of `cmt`/`rate`, then an ordinary bolus at 12 on its
+/// residual.
+fn ss_then_dose(m: &CompiledModel, cmt: usize, rate: f64, times: &[f64]) -> Subject {
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, cmt, rate, true, 12.0),
+        DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+    ];
+    subject(m, doses, times, &[0.1, -0.05])
+}
+
+fn dose_edge_cells() -> Vec<DoseEdgeCell> {
+    use crate::model_tests::sens::ode_provider::adjoint::tests::{
+        addl_implied_lag_subject, addl_lag_src,
+    };
+    vec![
+        ("SS bolus + η lag, closed form", || {
+            let m = parse_model_string(CF_SS_LAG).unwrap();
+            let s = ss_then_dose(&m, 1, 0.0, &[0.1, 1.0, 2.0, 4.0, 8.0, 13.0, 14.0, 18.0, 24.0]);
+            (m, s)
+        }),
+        ("SS bolus + η lag, ODE", || {
+            let m = tight(parse_model_string(ODE_LAG).unwrap());
+            let s = ss_then_dose(&m, 1, 0.0, &[1.0, 2.0, 4.0, 8.0, 13.0, 14.0, 18.0, 24.0]);
+            (m, s)
+        }),
+        ("ADDL-implied dose, η lag from its parent, closed form", || {
+            let m = parse_model_string(&addl_lag_src(false, false)).unwrap();
+            let s = addl_implied_lag_subject(&m, true);
+            (m, s)
+        }),
+        ("ADDL-implied dose, η lag from its parent, ODE", || {
+            let m = tight(parse_model_string(&addl_lag_src(true, false)).unwrap());
+            let s = addl_implied_lag_subject(&m, true);
+            (m, s)
+        }),
+        ("SS modeled D1 + η lag, ODE", || {
+            let m = ss_window_model("D1", false, false, true, false);
+            let s = ss_window_subject(&m, "D1", true, 12.0);
+            (m, s)
+        }),
+        ("SS modeled D1 + η lag, closed form", || {
+            let m = ss_window_model("D1", false, false, true, true);
+            let s = ss_window_subject(&m, "D1", true, 12.0);
+            (m, s)
+        }),
+        ("modeled R1 (η on R1), ODE", || {
+            let m = ss_window_model("R1", false, false, false, false);
+            let s = ss_window_subject(&m, "R1", false, 12.0);
+            (m, s)
+        }),
+        ("modeled R1 (η on R1), closed form", || {
+            let m = ss_window_model("R1", false, false, false, true);
+            let s = ss_window_subject(&m, "R1", false, 12.0);
+            (m, s)
+        }),
+        ("SS fixed-rate infusion, η in F, ODE", || {
+            let m = ss_window_model("F1", false, false, false, false);
+            let s = ss_window_subject(&m, "F1", true, 12.0);
+            (m, s)
+        }),
+        ("SS fixed-rate infusion, η in F, closed form", || {
+            let m = ss_window_model("F1", false, false, false, true);
+            let s = ss_window_subject(&m, "F1", true, 12.0);
+            (m, s)
+        }),
+        ("fixed-rate infusion, η in F and in its lag, ODE", || {
+            let m = ss_window_model("F1", false, false, true, false);
+            let s = ss_window_subject(&m, "F1", false, 12.0);
+            (m, s)
+        }),
+        ("fixed-rate infusion, η in F and in its lag, closed form", || {
+            let m = ss_window_model("F1", false, false, true, true);
+            let s = ss_window_subject(&m, "F1", false, 12.0);
+            (m, s)
+        }),
+    ]
+}
+
+/// Asserts the adjoint serves `s` with no plan failure, so a parity below is the adjoint's and
+/// not a finite-difference fallback's.
+fn assert_adjoint_serves(m: &CompiledModel, s: &Subject, label: &str) {
+    assert!(served(m, s), "{label}: the adjoint must serve this subject");
+    let failed = crate::parser::model_parser::rhs_regcode::kernel_jit::plan_failures(
+        m,
+        std::slice::from_ref(s),
+    );
+    assert!(failed.is_none(), "{label}: a plan failed: {failed:?}");
+}
+
+/// The exact FOCEI covariance Hessian of every dose-edge cell against reconverged FD of the
+/// adjoint gradient. Measured (Windows x86_64, debug): 1.7e-9 / 1.6e-9 (SS + lag, closed form /
+/// ODE), 1.0e-9 / 1.0e-9 (ADDL lag), 2.5e-11 / 2.5e-11 (SS `D1` + lag), 3.6e-10 / 3.6e-10 (`R1`),
+/// 1.6e-10 / 1.6e-10 (SS, η in `F`), 2.3e-9 / 2.3e-9 (η in `F` and the lag); the bound is ~10×
+/// the worst. Per PR the ODE cells and the closed-form SS lag (0.5–3 s each in a local debug
+/// build); every cell under `slow-tests`. Mutation: `rk4_dual` cut to a second-order step (exact
+/// for the gradient, not for the R-matrix) turns the lagged and windowed cells red.
+#[test]
+fn dose_edge_cov_hessian_matches_profile_fd() {
+    let mut bad = Vec::new();
+    for (label, build) in oracle_cells(dose_edge_cells(), &[0, 1, 3, 4, 6, 8, 10]) {
+        let (m, s) = build();
+        assert_adjoint_serves(&m, &s, label);
+        let (h, _) = hessian_gaps(&m, &s, true);
+        eprintln!("{label}: R-matrix FOCEI vs FD {h:.2e}");
+        if h.is_nan() || h >= 3e-8 {
+            bad.push(format!("{label}: R-matrix vs FD {h:.2e}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// An `SS=1` dose into a first-order input with η in `F` on the ODE walk (the fixture of
+/// `steady_state_into_built_in_absorption_matches_reconverged_fd`), whose FOCEI gradient matches
+/// reconverged FD. Its covariance Hessian matches reconverged FD of the gradient to 8.8e-8, but
+/// the oracle's own exactness checks fail: the Hessian assembled from the plans along a basis,
+/// along every direction, through the recorded kernel, and with one reverse per direction differ
+/// by 4.7e-11 relative to the largest entry, where every other fixture of the oracle agrees to
+/// round-off (≤ 2.1e-14). The same call repeated is bit-identical. One cell costs 45–100 s in a
+/// local debug build.
+#[test]
+#[ignore = "known bug: #3670 (covariance Hessian assembly routes disagree by 4.7e-11 on an SS dose into a first-order input)"]
+fn ss_first_order_input_with_eta_in_f_cov_hessian_matches_profile_fd() {
+    let m = tight(parse_model_string(SS_FIRST_ORDER_F).unwrap());
+    let s = ss_then_dose(&m, 1, 0.0, &[1.0, 3.0, 6.0, 9.0, 11.5, 13.0, 16.0, 20.0, 23.0]);
+    assert_adjoint_serves(&m, &s, "SS first_order + η in F");
+    let (h, _) = hessian_gaps(&m, &s, true);
+    eprintln!("SS first_order + η in F: R-matrix FOCEI vs FD {h:.2e}");
+    assert!(h < 1e-6, "R-matrix vs FD {h:.2e}");
+}
+
+/// An `SS=1` fixed-rate infusion whose window (`F1·amt/rate = 3 h` at the defaults) is longer
+/// than its interval (`II = 2`) under an estimated lag, η on `F1` and on the lag, then an
+/// ordinary infusion on its residual: one earlier pulse runs through the whole cycle, the lagged
+/// seed's phase moves with the lag and the window end with `F1`. On the ODE walk and the closed
+/// form: the FOCEI gradient against reconverged FD of the objective, the covariance Hessian
+/// against reconverged FD of the gradient, and (ODE) the Laplace gradient against reconverged FD
+/// of production's Laplace objective. Measured (Windows x86_64, debug): gradient 2.2e-9 / 2.0e-9
+/// (ODE / closed form), R-matrix 7.9e-11 / 8.1e-11, Laplace 5.0e-12; ~5 s and ~1 s. Mutation:
+/// drop the phase jet of the seed's quiet leg (`ss_state_at_phase_g`'s `dt_quiet`) and the ODE
+/// gradient goes red.
+#[test]
+fn an_ss_infusion_longer_than_its_interval_under_a_lag_matches_reconverged_fd() {
+    let ii = 2.0;
+    for cf in [false, true] {
+        let label = if cf { "closed form" } else { "ODE" };
+        let m = ss_window_model("F1", false, false, true, cf);
+        let s = ss_window_subject(&m, "F1", true, ii);
+        let window = m.default_params.theta[2] * s.doses[0].amt / s.doses[0].rate;
+        assert!(s.doses[0].ss && window > ii, "{label}: window {window} must exceed II {ii}");
+        assert_adjoint_serves(&m, &s, label);
+        let grad = parity(&m, &s);
+        let (h, _) = hessian_gaps(&m, &s, true);
+        eprintln!("{label}: gradient {grad:.2e}, R-matrix {h:.2e}");
+        assert!(grad < 3e-8, "{label}: FOCEI gradient vs reconverged FD {grad:.2e}");
+        assert!(h < 1e-9, "{label}: R-matrix vs FD {h:.2e}");
+        if !cf {
+            let lap = crate::model_tests::sens::ode_provider::adjoint::tests::fd_oracle_agq(
+                &m, &s, 1, true,
+            );
+            eprintln!("{label}: Laplace gradient {lap:.2e}");
+            // ~100×: the Laplace oracle's floor here is far below the FOCEI one.
+            assert!(lap < 5e-10, "{label}: Laplace gradient vs reconverged FD {lap:.2e}");
+        }
+    }
+}
