@@ -3908,6 +3908,11 @@ const IG_IOV: &str = "[parameters]\n  theta TVCL(5.0, 0.1, 100.0)\n  \
 /// served, so a `NaN` partial anywhere in the plan fails the cell. Cells: transit on the tilting
 /// product (`GammaP`, `n` fixed: its order-4 `a`-partial is read times a zero tangent), transit
 /// in flip-flop (`TransitSeries` for `α`, `n` estimated), and IG (`GammaQ(½, ·)`).
+///
+/// Per PR only the flip-flop cell: its `n` is estimated, so it alone reads `GammaP`'s mixed
+/// `a`-partials with a nonzero weight, besides the series'. A wrong table entry
+/// (`gamma_shim_serves_the_partial_it_names`) and a wrong partial (the `special` tests) die at
+/// Tier 1 already. Local debug run (macOS arm64): 3.5 s per PR, 15.8 s for all three cells.
 #[test]
 fn laplace_cov_hessian_of_transit_and_ig_iov_matches_reconverged_fd() {
     let laplace = Objective::Agq { n_agq: 1, exact: true };
@@ -3917,7 +3922,7 @@ fn laplace_cov_hessian_of_transit_and_ig_iov_matches_reconverged_fd() {
         ("IG", IG_IOV.to_string()),
     ];
     let mut worst = (0.0f64, "");
-    for (label, src) in oracle_cells(cases, &[0, 1, 2]) {
+    for (label, src) in oracle_cells(cases, &[1]) {
         let model = parse_model_string(&src).unwrap();
         let s = iov_subject(&model);
         let (fd, _) = hessian_gaps_for(&model, &s, laplace);
@@ -3932,7 +3937,7 @@ fn laplace_cov_hessian_of_transit_and_ig_iov_matches_reconverged_fd() {
 
 /// [`laplace_cov_hessian_of_transit_and_ig_iov_matches_reconverged_fd`]'s bound: measured
 /// 1.2e-10 (tilting product), 4.1e-9 (flip-flop), 1.2e-10 (IG) on macOS arm64, the Richardson
-/// floor; ~10x headroom. A wrong order-4 partial (the old `gamma_shim` fallback, every one read
+/// floor; ~10x headroom on the flip-flop cell, which sets it. A wrong order-4 partial (the old `gamma_shim` fallback, every one read
 /// as `P`'s `∂⁴/∂a⁴`) moved them to 6e-3, 2.4e-1 and 2.5.
 const LAPLACE_TRANSIT_IG_HESSIAN_TOL: f64 = 4e-8;
 

@@ -1238,7 +1238,7 @@ impl Bivariate {
             Self::TransitSeries => a.transit_series(x),
         }
     }
-    /// `∂^(i+j) f / ∂aⁱ ∂xʲ` at `(a, x)` for `i + j ≤ 3`, `NaN` above.
+    /// `∂^(i+j) f / ∂aⁱ ∂xʲ` at `(a, x)` for `i + j ≤ 4`, `NaN` above.
     pub(crate) fn partial(self, a: f64, x: f64, i: u8, j: u8) -> f64 {
         match self {
             Self::GammaP => gamma_pq_partial(a, x, false, i, j),
@@ -1278,9 +1278,9 @@ pub(crate) fn transit_series_g<T: PkNum>(a: T, y: T) -> T {
         return T::from_f64(a.value_read_refused());
     }
     let (a0, y0) = (a.plain(), y.plain());
-    // This lift goes to third order; a jet type of a higher order would get zero jets past it.
-    debug_assert!(T::JET_ORDER <= 3, "transit_series lifts partials to third order only");
-    let ord = T::JET_ORDER.min(3);
+    // The partials go to fourth order; a jet type of a higher order would get zero jets past it.
+    debug_assert!(T::JET_ORDER <= 4, "transit_series lifts partials to fourth order only");
+    let ord = T::JET_ORDER.min(4);
     let p = transit_series_partials(a0, y0, ord);
     let c = |i: u8, j: u8| T::from_f64(p[graded(i, j)]);
     let mut f = c(0, 0);
@@ -1304,6 +1304,16 @@ pub(crate) fn transit_series_g<T: PkNum>(a: T, y: T) -> T {
                 + three * c(2, 1) * da * da * dy
                 + three * c(1, 2) * da * dy * dy
                 + c(0, 3) * dy * dy * dy);
+    }
+    if ord >= 4 {
+        let (four, six) = (T::from_f64(4.0), T::from_f64(6.0));
+        let (da2, dy2) = (da * da, dy * dy);
+        f = f + T::from_f64(1.0 / 24.0)
+            * (c(4, 0) * da2 * da2
+                + four * c(3, 1) * da2 * da * dy
+                + six * c(2, 2) * da2 * dy2
+                + four * c(1, 3) * da * dy2 * dy
+                + c(0, 4) * dy2 * dy2);
     }
     f
 }
@@ -3021,7 +3031,29 @@ pub mod tests {
                 }
             }
         }
+        // Measured worst 1.6e-8 (macOS arm64; 1.1e-9 through order 3): ~6x under the bound.
         eprintln!("gamma_pq_partial closed form vs Taylor: worst relative gap {worst:.2e}");
+        // Past the series range both sides above build the pure-`a` partials from a Taylor
+        // polynomial through `gamma_pq_g`: there `(4, 0)` is checked against a Richardson central
+        // difference of `(3, 0)` instead. Measured worst 1.5e-11 (macOS arm64); 1e-9 leaves
+        // headroom for the difference's platform drift, a wrong order-4 build is off by O(1).
+        let mut worst_fd = 0.0f64;
+        for &a in &[0.3, 2.5, 7.0] {
+            for &x in &[a + 1.5, 8.0 + a, 30.0] {
+                let d3 = |h: f64| {
+                    let f = |a: f64| gamma_pq_partial(a, x, false, 3, 0);
+                    (f(a + h) - f(a - h)) / (2.0 * h)
+                };
+                let h = 1e-3 * a;
+                let fd = (4.0 * d3(0.5 * h) - d3(h)) / 3.0;
+                let got = gamma_pq_partial(a, x, false, 4, 0);
+                assert!(got.is_finite() && fd.is_finite(), "a={a} x={x}");
+                let e = (got - fd).abs() / (1e-12 + got.abs());
+                worst_fd = worst_fd.max(e); // nan-ok: both asserted finite above
+                assert!(e < 1e-9, "a={a} x={x} (4,0): {got:e} vs FD {fd:e}");
+            }
+        }
+        eprintln!("gamma_pq_partial (4,0) past the series range vs FD of (3,0): {worst_fd:.2e}");
         // Outside a, x > 0 the Taylor polynomial answers (zero derivatives where x <= 0).
         assert_eq!(gamma_pq_partial(2.0, -1.0, false, 1, 1), 0.0);
         assert_eq!(gamma_pq_partial(2.0, 1.0, false, 5, 0).is_nan(), true);
@@ -3156,6 +3188,23 @@ pub mod tests {
         }
         eprintln!("transit_series partials vs FD: worst scaled gap {worst:.2e}");
         assert!(transit_series_partial(2.0, 1.0, 5, 0).is_nan());
+        // The lift onto a fourth-order jet type carries every partial through order 4 (#3619):
+        // the polynomial's coefficient `∂^(i+j)S / (i! j!)` at `(i, j)`.
+        type T4 = crate::sens::taylor::Taylor<2, 4, 15>;
+        let (a, y) = (4.3, 5.0);
+        let lifted = transit_series_g(T4::seed(a, 0), T4::seed(y, 1));
+        const FACT: [f64; 5] = [1.0, 1.0, 2.0, 6.0, 24.0];
+        for o in 0..=4u8 {
+            for i in 0..=o {
+                let j = o - i;
+                let want = transit_series_partial(a, y, i, j);
+                let got = lifted.c[graded(i, j)] * FACT[i as usize] * FACT[j as usize];
+                assert!(
+                    (got - want).abs() <= 1e-14 * (1.0 + want.abs()),
+                    "lift ({i},{j}): {got:e} vs {want:e}"
+                );
+            }
+        }
         assert!(transit_series_partial(0.0, 1.0, 0, 0).is_nan(), "a ≤ 0 is outside the domain");
     }
 
