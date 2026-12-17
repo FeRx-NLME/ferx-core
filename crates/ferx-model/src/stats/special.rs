@@ -1029,7 +1029,7 @@ pub fn gamma_pq_partial(a: f64, x: f64, upper: bool, i: u8, j: u8) -> f64 {
                     d[k] = p.c[k + 1] * f;
                 }
             }
-            let want = if same { 4 } else { (i as usize).max(hint) };
+            let want = if same { (i as usize).max(3) } else { (i as usize).max(hint) };
             if x < a + 1.0 {
                 // The power series' own `a`-derivatives, all four at once.
                 d = p_series_a_partials(a, x);
@@ -1060,11 +1060,12 @@ pub fn gamma_pq_partial(a: f64, x: f64, upper: bool, i: u8, j: u8) -> f64 {
             }
             psi[k]
         };
-        // `g = ln h`'s partials: `g_x`, `g_xx`, `g_xxx`; `g_ax = 1/x`, `g_axx = −1/x²`.
+        // `g = ln h`'s partials: `g_x`, `g_xx`, `g_xxx`; `g_ax = 1/x`, `g_axx = −1/x²`. Spelled
+        // as before order 4 was added, so orders 1–3 keep their bits.
         let xi = 1.0 / x;
-        let gx = (a - 1.0) * xi - 1.0;
-        let gxx = -(a - 1.0) * xi * xi;
-        let gxxx = 2.0 * (a - 1.0) * xi * xi * xi;
+        let gx = (a - 1.0) / x - 1.0;
+        let gxx = -((a - 1.0) / (x * x));
+        let gxxx = 2.0 * (a - 1.0) / (x * x * x);
         // `∂_aⁱ ∂_x^(j−1) h`, `h = ∂P/∂x`.
         let v = match (i, j) {
             (0, 1) => h,
