@@ -491,8 +491,9 @@ fn trust_region_exact_hessian_matches_bhhh_with_fewer_subjects_than_parameters()
 }
 
 /// #3638: with full-rank BHHH (all 10 subjects, 7 parameters) `bfgs` reaches the BHHH optimum
-/// in fewer outer iterations (measured FOCEI: BHHH 70, bfgs 31, OFV equal to 1e-6). Two fits to
-/// convergence, so gated; the per-PR check of the update is
+/// in fewer outer iterations (measured FOCEI on Windows: BHHH 70, bfgs 31, OFV gap 3.6e-8; the
+/// `1e-4` bound leaves headroom for platform and inner-solve noise). Two fits to convergence, so
+/// gated; the per-PR check of the update is
 /// `bfgs_mode_seeds_exact_updates_then_reseeds`.
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
@@ -515,7 +516,7 @@ fn trust_region_bfgs_hessian_matches_bhhh_at_full_rank() {
     );
     assert!(bfgs.ofv.is_finite() && bhhh.ofv.is_finite());
     assert!(
-        (bfgs.ofv - bhhh.ofv).abs() < 0.01,
+        (bfgs.ofv - bhhh.ofv).abs() < 1e-4,
         "bfgs OFV {} must match BHHH {}",
         bfgs.ofv,
         bhhh.ofv

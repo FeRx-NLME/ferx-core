@@ -345,54 +345,64 @@ impl FoceiProblem<'_> {
         Some((0..n).map(|i| (0..n).map(|j| m[(i, j)]).collect()).collect())
     }
 
-    /// The `bfgs` model at `p` (#3638). argmin asks for a Hessian only at the start and after an
-    /// accepted step, so consecutive calls are consecutive accepted points: the model from the
-    /// previous call is updated by [`damped_bfgs_update`] with that step and the change in the
-    /// penalised gradient, both zero on held coordinates. On the first call, and after
-    /// [`BFGS_RESEED_EVERY`] updates, it is re-seeded instead: the exact Hessian made positive
-    /// definite where it is in scope, BHHH made positive definite where it declines, plus the
-    /// prior curvature. The NN penalty never reaches here (its fits keep BHHH).
+    /// The `bfgs` model at `p` (#3638). argmin 0.11.0 asks for a Hessian only in `init` and after
+    /// an accepted step (`trustregion_method.rs`, lines 195 and 280), so consecutive calls are
+    /// consecutive accepted points: the model from the previous call is updated by
+    /// [`damped_bfgs_update`] with that step and the change in the penalised gradient. Neither
+    /// needs a mask for held coordinates: the gradient is zero there and so is the seed's row,
+    /// so `B s` and `y` vanish on them and the update leaves the held rows at zero. The first call seeds the model from the exact Hessian made
+    /// positive definite, or from BHHH where the exact route declines ([`bhhh_seed`]), plus the
+    /// prior curvature. After [`BFGS_RESEED_EVERY`] updates it is re-seeded from the exact
+    /// Hessian; where that declines (mixtures, `analytic_cov_hessian = false`, a non-finite
+    /// matrix) the updated model is kept, so a declining fit is plain damped BFGS from one BHHH
+    /// seed rather than BHHH again every fifth step. The NN penalty never reaches here (its fits
+    /// keep BHHH).
     fn quasi_newton_model(
         &self, p: &[f64], etas: &[DVector<f64>], per_subj: &[Vec<f64>],
     ) -> DMatrix<f64> {
         let g = self.total_gradient(p, per_subj);
         let free = free_mask(&self.bounds);
-        let mut qn = self.qn.lock().unwrap();
+        // A poisoned lock means an earlier call panicked, which ends the fit; the state it left
+        // is the previous model or `None`, and `None` only re-seeds.
+        let mut qn = self.qn.lock().unwrap_or_else(|e| e.into_inner());
         let (b, age) = match qn.take() {
-            Some(prev) if prev.age + 1 < BFGS_RESEED_EVERY => {
-                let n = p.len();
-                let s = DVector::from_fn(n, |i, _| if free[i] { p[i] - prev.x[i] } else { 0.0 });
-                let y = DVector::from_fn(n, |i, _| if free[i] { g[i] - prev.g[i] } else { 0.0 });
-                let mut b = prev.b;
-                damped_bfgs_update(&mut b, &s, &y);
-                (b, prev.age + 1)
+            None => {
+                let seed = self.exact_seed(p, etas, &free);
+                (self.with_prior_curvature(seed.unwrap_or_else(|| bhhh_seed(per_subj, &free))), 0)
             }
-            _ => (self.quasi_newton_seed(p, etas, per_subj, &free), 0),
+            Some(prev) => {
+                let reseed = prev.age + 1 >= BFGS_RESEED_EVERY;
+                match reseed.then(|| self.exact_seed(p, etas, &free)).flatten() {
+                    Some(seed) => (self.with_prior_curvature(seed), 0),
+                    None => {
+                        let n = p.len();
+                        let s = DVector::from_fn(n, |i, _| p[i] - prev.x[i]);
+                        let y = DVector::from_fn(n, |i, _| g[i] - prev.g[i]);
+                        let mut b = prev.b;
+                        damped_bfgs_update(&mut b, &s, &y);
+                        (b, if reseed { 0 } else { prev.age + 1 })
+                    }
+                }
+            }
         };
         *qn = Some(QuasiNewton { x: p.to_vec(), g, b: b.clone(), age });
         b
     }
 
-    /// The seed of [`Self::quasi_newton_model`]: the exact likelihood Hessian (BHHH where it
-    /// declines, counted as such), made positive definite on the free block, plus the prior
-    /// curvature.
-    fn quasi_newton_seed(
-        &self, p: &[f64], etas: &[DVector<f64>], per_subj: &[Vec<f64>], free: &[bool],
-    ) -> DMatrix<f64> {
+    /// The exact likelihood Hessian made positive definite on the free block, counted as an
+    /// exact seed; `None`, counted as declined, where the exact route declines.
+    fn exact_seed(&self, p: &[f64], etas: &[DVector<f64>], free: &[bool]) -> Option<DMatrix<f64>> {
         use std::sync::atomic::Ordering::Relaxed;
-        let n = p.len();
-        let likelihood = match self.exact_likelihood_hessian_raw(p, etas) {
-            Some(m) => {
-                self.hess_stats.exact.fetch_add(1, Relaxed);
-                m
-            }
-            None => {
-                self.hess_stats.declined.fetch_add(1, Relaxed);
-                let h = bhhh_matrix(per_subj, n);
-                DMatrix::from_fn(n, n, |i, j| h[i][j])
-            }
+        let Some(m) = self.exact_likelihood_hessian_raw(p, etas) else {
+            self.hess_stats.declined.fetch_add(1, Relaxed);
+            return None;
         };
-        let mut m = positive_definite_surrogate(&likelihood, free);
+        self.hess_stats.exact.fetch_add(1, Relaxed);
+        Some(positive_definite_surrogate(&m, free))
+    }
+
+    /// `m` plus the parameter-prior curvature, as `hessian()` adds it to every model.
+    fn with_prior_curvature(&self, mut m: DMatrix<f64>) -> DMatrix<f64> {
         self.priors.add_hessian(&mut |i, j, v| m[(i, j)] += v);
         m
     }
@@ -431,25 +441,38 @@ impl FoceiProblem<'_> {
 }
 
 /// The `verbose` line for `trust_region_hessian = exact | auto | bfgs` (#3638): how many Hessian
-/// calls (under `bfgs`, model seeds) the exact matrix served and how many declined to BHHH, the iteration count (`None` when argmin
-/// stopped on an error), and the time in gradient and Hessian calls ([`HessStats`]).
+/// calls the exact matrix served and how many declined to BHHH (under `bfgs`, how many model
+/// seeds and re-seeds), the iteration count (`None` when argmin stopped on an error), and the
+/// time in gradient and Hessian calls ([`HessStats`]).
 fn print_hess_summary(options: &FitOptions, st: &HessStats, iters: Option<usize>) {
+    if let Some(line) = hess_summary(options, st, iters) {
+        eprintln!("{line}");
+    }
+}
+
+/// The text of [`print_hess_summary`]; `None` where it prints nothing.
+fn hess_summary(options: &FitOptions, st: &HessStats, iters: Option<usize>) -> Option<String> {
     use std::sync::atomic::Ordering::Relaxed;
     if !options.verbose || options.trust_region_hessian == TrustRegionHessian::Bhhh {
-        return;
+        return None;
     }
     let iters =
         iters.map_or_else(|| "stopped on an error".to_string(), |n| format!("{n} iterations"));
-    eprintln!(
-        "Trust-region Hessian ({:?}): {} exact evaluations, {} declined to BHHH, {}; gradient \
-         calls {:.3}s, Hessian assembly {:.3}s (inner solves of objective calls excluded)",
+    let (exact, declined) = if options.trust_region_hessian == TrustRegionHessian::Bfgs {
+        ("exact seeds", "seeds declined")
+    } else {
+        ("exact evaluations", "declined to BHHH")
+    };
+    Some(format!(
+        "Trust-region Hessian ({:?}): {} {exact}, {} {declined}, {}; gradient calls {:.3}s, \
+         Hessian assembly {:.3}s (inner solves of objective calls excluded)",
         options.trust_region_hessian,
         st.exact.load(Relaxed),
         st.declined.load(Relaxed),
         iters,
         st.grad_ns.load(Relaxed) as f64 * 1e-9,
         st.hess_ns.load(Relaxed) as f64 * 1e-9,
-    );
+    ))
 }
 
 /// BHHH approximation `H ≈ 4 Σ dᵢdᵢᵀ` (factor 4 because OFV = 2·NLL, so grad(OFV) = 2·dᵢ and
@@ -464,6 +487,22 @@ fn bhhh_matrix(per_subj: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
         }
     }
     h
+}
+
+/// The `bfgs` seed where the exact route declines (#3638): BHHH made positive definite on the
+/// free block. A non-finite free entry (a subject whose gradient row is `NaN`) returns BHHH
+/// unchanged, as `bhhh` would serve it, so the matrix never reaches the eigen-solver (see
+/// [`bhhh_is_rank_deficient`]).
+fn bhhh_seed(per_subj: &[Vec<f64>], free: &[bool]) -> DMatrix<f64> {
+    let n = free.len();
+    let h = bhhh_matrix(per_subj, n);
+    let m = DMatrix::from_fn(n, n, |i, j| h[i][j]);
+    let finite = (0..n).all(|i| (0..n).all(|j| !(free[i] && free[j]) || m[(i, j)].is_finite()));
+    if finite {
+        positive_definite_surrogate(&m, free)
+    } else {
+        m
+    }
 }
 
 /// Coordinates the box leaves free (`lower < upper`); a held coordinate has no curvature.
@@ -2152,6 +2191,19 @@ mod tests {
                 );
             }
         }
+        // #3638 review: a covariate-NN fit keeps BHHH (with the penalty curvature) under
+        // `bfgs`, since the exact seed would leave the penalty's curvature out.
+        assert_eq!(options.trust_region_hessian, TrustRegionHessian::Bhhh, "fixture default");
+        let bfgs = FitOptions { trust_region_hessian: TrustRegionHessian::Bfgs, ..options.clone() };
+        let served = fresh(&model, &population, init, &bfgs);
+        let h_bfgs = served.hessian(&x).unwrap();
+        let h_bhhh = fresh(&model, &population, init, &options).hessian(&x).unwrap();
+        for (k, (a, b)) in h_bfgs.iter().zip(&h_bhhh).enumerate() {
+            for (j, (p, q)) in a.iter().zip(b).enumerate() {
+                assert!((p - q).abs() <= 1e-9 * (1.0 + q.abs()), "bfgs ({k}, {j}): {p} vs {q}");
+            }
+        }
+        assert!(served.qn.lock().unwrap().is_none(), "no BFGS model under an NN penalty");
     }
 
     /// The no-progress test that stands in for argmin's missing convergence
@@ -2321,71 +2373,135 @@ mod tests {
         }
     }
 
-    /// #3638: `trust_region_hessian = bfgs` through `hessian()`. The first call serves the exact
-    /// Hessian as `exact` does (counted once); the next calls are the damped BFGS update of the
-    /// previous model with the step between the two points and the change of `gradient()`
-    /// (EBEs re-solved), not new exact matrices; the call after `BFGS_RESEED_EVERY - 1` updates
-    /// re-seeds (a second exact count). With the analytic route off the seed is BHHH made positive
-    /// definite (counted as declined). Swapping `s` or `y`, dropping the update, or re-seeding at
-    /// the wrong age turns this red.
+    /// #3638: `trust_region_hessian = bfgs` through `hessian()`, on a template that holds TVKA.
+    /// The first call serves the exact Hessian as `exact` does (counted once); the next calls are
+    /// the damped BFGS update of the previous model with the step between the two points and the
+    /// change of `gradient()` (EBEs re-solved), not new exact matrices; one step also moves the
+    /// held TVKA, whose gradient and model row stay zero; the call after `BFGS_RESEED_EVERY - 1`
+    /// updates re-seeds (a second exact count), and the call after that updates the new seed.
+    /// With the analytic route off the seed is BHHH made positive definite and every seed
+    /// declines: the re-seed call keeps updating the model instead of resetting it to BHHH.
+    /// Swapping `s` or `y`, dropping the update, re-seeding at the wrong age, or
+    /// resetting a declined re-seed to BHHH turns this red.
     #[test]
     fn bfgs_mode_seeds_exact_updates_then_reseeds() {
         use std::sync::atomic::Ordering::Relaxed;
 
         let (model, pop) = warfarin_first(4);
-        let PackedStart { packed: mut x0, bounds, .. } = pack_with_bounds(&model.default_params);
+        let mut template = model.default_params.clone();
+        template.theta_fixed = vec![false, false, true];
+        let PackedStart { packed: mut x0, bounds, .. } = pack_with_bounds(&template);
         clamp_to_bounds(&mut x0, &bounds);
         let free = free_mask(&bounds);
-        let options_for = |mode: TrustRegionHessian, analytic: bool| FitOptions {
-            verbose: false,
-            trust_region_hessian: mode,
-            analytic_cov_hessian: analytic,
-            ..FitOptions::default()
-        };
+        let held = 2;
+        assert!(!free[held] && free.iter().filter(|f| !**f).count() == 1, "fixture: TVKA held");
+        let free_idx: Vec<usize> = (0..x0.len()).filter(|&i| free[i]).collect();
         let to_mat = |h: &Vec<Vec<f64>>| DMatrix::from_fn(h.len(), h.len(), |i, j| h[i][j]);
+        let diff = |a: &[f64], b: &[f64]| DVector::from_fn(a.len(), |i, _| a[i] - b[i]);
 
-        let exact_opts = options_for(TrustRegionHessian::Exact, true);
-        let exact = tr_problem(&model, &pop, &model.default_params, &exact_opts);
-        let h_exact = to_mat(&exact.hessian(&x0).unwrap());
-
-        let bfgs_opts = options_for(TrustRegionHessian::Bfgs, true);
-        let problem = tr_problem(&model, &pop, &model.default_params, &bfgs_opts);
-        let mut b = to_mat(&problem.hessian(&x0).unwrap());
-        let scale = h_exact.amax();
-        assert!(scale.is_finite() && scale > 0.0);
-        assert!((&b - &h_exact).amax() <= 1e-9 * scale, "the seed is the exact model");
-        assert_eq!(problem.hess_stats.exact.load(Relaxed), 1);
-
-        let mut x = x0.clone();
-        let mut g = problem.gradient(&x).unwrap();
-        for k in 1..=BFGS_RESEED_EVERY {
-            let mut next = x.clone();
-            next[k % x.len()] += 0.05;
-            let g_next = problem.gradient(&next).unwrap();
-            let served = to_mat(&problem.hessian(&next).unwrap());
-            let exact_calls = problem.hess_stats.exact.load(Relaxed);
-            if k < BFGS_RESEED_EVERY {
-                let s = DVector::from_fn(x.len(), |i, _| next[i] - x[i]);
-                let y = DVector::from_fn(x.len(), |i, _| g_next[i] - g[i]);
-                damped_bfgs_update(&mut b, &s, &y);
-                assert!((&served - &b).amax() <= 1e-9 * scale, "update {k} is the damped BFGS");
-                assert!((&served - &h_exact).amax() > 1e-6 * scale, "update {k} moved the model");
-                assert_eq!(exact_calls, 1, "update {k} needs no exact Hessian");
+        for analytic in [true, false] {
+            let options_for = |mode: TrustRegionHessian| FitOptions {
+                verbose: false,
+                trust_region_hessian: mode,
+                analytic_cov_hessian: analytic,
+                ..FitOptions::default()
+            };
+            let exact_opts = options_for(TrustRegionHessian::Exact);
+            let bfgs_opts = options_for(TrustRegionHessian::Bfgs);
+            let problem = tr_problem(&model, &pop, &template, &bfgs_opts);
+            let mut b = to_mat(&problem.hessian(&x0).unwrap());
+            let seed = if analytic {
+                to_mat(&tr_problem(&model, &pop, &template, &exact_opts).hessian(&x0).unwrap())
             } else {
-                assert_eq!(exact_calls, 2, "re-seeded after {} updates", BFGS_RESEED_EVERY - 1);
-            }
-            (x, g) = (next, g_next);
-        }
+                positive_definite_surrogate(
+                    &to_mat(&bhhh_matrix(&problem.compute_ad_grads(&x0).2, x0.len())),
+                    &free,
+                )
+            };
+            let scale = seed.amax();
+            assert!(scale.is_finite() && scale > 0.0);
+            assert!((&b - &seed).amax() <= 1e-9 * scale, "analytic {analytic}: seed");
+            let counts = || {
+                (problem.hess_stats.exact.load(Relaxed), problem.hess_stats.declined.load(Relaxed))
+            };
+            let seeds = |n: usize| if analytic { (n, 0) } else { (0, n) };
+            assert_eq!(counts(), seeds(1));
 
-        let off_opts = options_for(TrustRegionHessian::Bfgs, false);
-        let declined = tr_problem(&model, &pop, &model.default_params, &off_opts);
-        let seed = to_mat(&declined.hessian(&x0).unwrap());
-        let bhhh = to_mat(&bhhh_matrix(&declined.compute_ad_grads(&x0).2, x0.len()));
-        assert_eq!(seed, positive_definite_surrogate(&bhhh, &free), "declined seed is BHHH");
-        assert_eq!(
-            (declined.hess_stats.exact.load(Relaxed), declined.hess_stats.declined.load(Relaxed)),
-            (0, 1)
-        );
+            let mut x = x0.clone();
+            let mut g = problem.gradient(&x).unwrap();
+            let fresh = |c: &(usize, usize)| c.0 + c.1;
+            for k in 1..=BFGS_RESEED_EVERY + 1 {
+                let mut next = x.clone();
+                next[free_idx[k % free_idx.len()]] += 0.05;
+                if k == 2 {
+                    next[held] += 0.05;
+                }
+                let g_next = problem.gradient(&next).unwrap();
+                assert!(g_next.iter().all(|v| v.is_finite()));
+                assert_eq!(g_next[held], 0.0, "the gradient is zero on the held TVKA");
+                let served = to_mat(&problem.hessian(&next).unwrap());
+                for i in 0..x.len() {
+                    assert!(
+                        served[(held, i)] == 0.0 && served[(i, held)] == 0.0,
+                        "analytic {analytic}, call {k}: held row stays zero"
+                    );
+                }
+                let mut updated = b.clone();
+                damped_bfgs_update(&mut updated, &diff(&next, &x), &diff(&g_next, &g));
+                let gap = (&served - &updated).amax();
+                if k == BFGS_RESEED_EVERY && analytic {
+                    assert_eq!(counts(), seeds(2), "re-seeded after {} updates", k - 1);
+                    assert!(gap > 1e-6 * scale, "the re-seed replaces the model");
+                } else {
+                    assert!(gap <= 1e-9 * scale, "analytic {analytic}, call {k}: damped BFGS");
+                    assert!((&served - &seed).amax() > 1e-6 * scale, "call {k} moved the model");
+                    let expect = if k >= BFGS_RESEED_EVERY { 2 } else { 1 };
+                    assert_eq!(fresh(&counts()), expect, "analytic {analytic}, call {k}: seeds");
+                }
+                (x, g, b) = (next, g_next, served);
+            }
+        }
+    }
+
+    /// #3638 review: a `NaN` gradient row makes the declined `bfgs` seed BHHH unchanged, never a
+    /// matrix decomposed by the eigen-solver; a finite one is BHHH made positive definite, and a
+    /// `NaN` confined to a held coordinate does not count.
+    #[test]
+    fn bhhh_seed_keeps_a_non_finite_matrix_out_of_the_eigen_solver() {
+        let rows = vec![vec![1.0, 0.5, 0.0], vec![0.2, f64::NAN, 0.0]];
+        let free = [true, true, false];
+        let raw = DMatrix::from_fn(3, 3, |i, j| bhhh_matrix(&rows, 3)[i][j]);
+        let seed = bhhh_seed(&rows, &free);
+        for (a, b) in seed.iter().zip(raw.iter()) {
+            assert!(a == b || (a.is_nan() && b.is_nan()), "non-finite: BHHH unchanged");
+        }
+        assert!(seed[(1, 1)].is_nan());
+
+        let finite = vec![vec![1.0, 0.5, f64::NAN], vec![0.2, 1.0, 0.0]];
+        let raw = DMatrix::from_fn(3, 3, |i, j| bhhh_matrix(&finite, 3)[i][j]);
+        let seed = bhhh_seed(&finite, &free);
+        assert_eq!(seed, positive_definite_surrogate(&raw, &free), "finite free block: surrogate");
+        assert!(seed.iter().all(|v| v.is_finite()));
+    }
+
+    /// #3638 review: the verbose summary names its counters by what they count, Hessian calls
+    /// under `exact`/`auto` and model seeds under `bfgs`, and is silent for `bhhh` or without
+    /// `verbose`.
+    #[test]
+    fn hess_summary_labels_seeds_under_bfgs() {
+        let st = HessStats::default();
+        let line = |mode: TrustRegionHessian, verbose: bool| {
+            let options =
+                FitOptions { verbose, trust_region_hessian: mode, ..FitOptions::default() };
+            hess_summary(&options, &st, Some(3))
+        };
+        let bfgs = line(TrustRegionHessian::Bfgs, true).expect("bfgs prints");
+        assert!(bfgs.contains("0 exact seeds, 0 seeds declined, 3 iterations"), "{bfgs}");
+        let exact = line(TrustRegionHessian::Exact, true).expect("exact prints");
+        assert!(exact.contains("0 exact evaluations, 0 declined to BHHH"), "{exact}");
+        assert!(!exact.contains("seeds"), "{exact}");
+        assert_eq!(line(TrustRegionHessian::Bhhh, true), None);
+        assert_eq!(line(TrustRegionHessian::Bfgs, false), None);
     }
 
     /// #3638 review: the exact Hessian is in the coordinates `gradient()` differentiates in

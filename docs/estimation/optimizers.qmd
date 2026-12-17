@@ -777,26 +777,32 @@ assembly. The inner solves run by objective evaluations are counted in neither.
 ### Trust-region quasi-Newton model {#trust-region-bfgs}
 
 `trust_region_hessian = bfgs` keeps the exact Hessian's curvature at a fraction of its cost (idea
-from nlmixr2est PR 2008, which replaces an exact Hessian in its trust-region step by damped BFGS).
-The model starts from the exact Hessian made positive definite as above (BHHH made positive
-definite where the exact route declines). After each accepted step it is updated by Powell-damped
-BFGS from the step and the change of the gradient, which keeps it positive definite where the
-objective is not convex along the step. Every fifth accepted step it is re-seeded from the exact
-Hessian. Without the re-seed the model drifted on a weakly identified fit and stopped short of the
-optimum. Covariate-NN penalties keep BHHH.
+from [nlmixr2/nlmixr2est#2008](https://github.com/nlmixr2/nlmixr2est/pull/2008), which replaces an
+exact Hessian in its trust-region step by damped BFGS). The model starts from the exact Hessian
+made positive definite as above (BHHH made positive definite where the exact route declines).
+After each accepted step it is updated by Powell-damped BFGS from the step and the change of the
+gradient, which keeps it positive definite where the objective is not convex along the step.
+Every fifth accepted step it is re-seeded from the exact Hessian. Without the re-seed the model
+drifted on a weakly identified fit and stopped short of the optimum. Where the exact Hessian
+declines at a re-seed (mixtures, `analytic_cov_hessian = false`, a subject outside the adjoint, a
+non-finite matrix) the BFGS model is kept and updated, so such a fit runs damped BFGS from one
+BHHH seed. Covariate-NN penalties keep BHHH.
 
-Measured with `covariance = false`, outer iterations and fit time (median of 3):
+Measured with `covariance = false`: outer iterations and fit time (median of 3, noisy at the 10 %
+level), the final `bfgs` OFV and its difference from the `exact` one:
 
-| Model | `bhhh` | `exact` | `bfgs` |
-|---|---|---|---|
-| warfarin FOCEI, 10 subjects | 70, 0.09 s | 27, 0.09 s | 31, 0.07 s |
-| warfarin FOCEI, 5 subjects | 91, 0.07 s | 31, 0.05 s | 35, 0.05 s |
-| `mm_oral` (ODE, 20 subjects) | 70, 0.82 s | 31, 0.75 s | 32, 0.70 s |
-| `two_cpt_oral_ode` (30 subjects) | 49, 0.68 s | 26, 0.75 s | 30, 0.71 s |
-| 2-cpt oral on warfarin (Q, V2 weakly identified) | 881, 0.49 s, OFV −232.94 | 58, 0.17 s | 81, 0.14 s |
-| `pk2_big` (300 subjects, 26 parameters) | 256, 3.6 s | 173, 13.0 s | 235, 6.5 s |
+| Model | `bhhh` | `exact` | `bfgs` | `bfgs` OFV | − `exact` OFV |
+|---|---|---|---|---|---|
+| warfarin FOCEI, 10 subjects | 70, 0.09 s | 27, 0.09 s | 31, 0.07 s | −286.004220 | 0 |
+| warfarin FOCEI, 5 subjects | 91, 0.07 s | 31, 0.05 s | 35, 0.05 s | −152.414717 | 0 |
+| `mm_oral` (ODE, 20 subjects) | 70, 0.82 s | 31, 0.75 s | 32, 0.70 s | −453.398514 | 0 |
+| `two_cpt_oral_ode` (30 subjects) | 49, 0.68 s | 26, 0.75 s | 30, 0.71 s | −1185.462085 | 0 |
+| 2-cpt oral on warfarin (Q, V2 weakly identified) | 881, 0.49 s, OFV −232.94 | 58, 0.17 s | 81, 0.14 s | −286.562408 | −0.000368 |
+| `pk2_big` (300 subjects, 26 parameters) | 256, 3.6 s | 173, 13.0 s | 235, 6.5 s | −3512.351986 | +0.000054 |
 
-`bfgs` reaches the `exact` optimum on every row. It is cheaper than `exact` wherever one exact
-Hessian costs more than a few gradients (large populations, ODE models). It is slower than `bhhh`
-where BHHH already converges well and the exact Hessian is expensive (`pk2_big`), so the default
-stays `bhhh`.
+OFVs are printed to six decimals; 0 means equal at that precision. `bfgs` ends within 0.0004 OFV
+of `exact` on every row, in somewhat more iterations (up to about 40 % more on `pk2_big`). It is
+clearly cheaper than `exact` where one exact Hessian is expensive (`pk2_big`, the weakly
+identified fit); on the small and ODE models the times are level within the noise. It is slower
+than `bhhh` where BHHH already converges well and the exact Hessian is expensive (`pk2_big`), so
+the default stays `bhhh`.
