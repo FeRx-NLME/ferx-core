@@ -10107,6 +10107,45 @@ pub(crate) fn cov_objective_gradient(
     .0
 }
 
+/// [`cov_objective_gradient`] from the per-subject total gradients the covariance step's
+/// R-matrix pass already formed (#3638): `half_sum` is `Σᵢ dFᵢ/dx` in packed coordinates
+/// (`OFV = 2·Σᵢ Fᵢ`), the sum of the adjoint profile Hessian pass's `∇Ψ_w` over the
+/// subjects, taken at the modes the stationarity gradient would be taken at. The result is
+/// `2·half_sum` plus the covariate-NN penalty's and the priors' gradients, with the held
+/// coordinates zeroed — what [`exact_reporting_gradient`] returns, without its forward solves
+/// and reverse sweeps.
+///
+/// `None`, so the caller takes [`cov_objective_gradient`], wherever that function would not
+/// have served the exact gradient: no analytic outer gradient for the model, the numeric
+/// route forced by `reconverge_gradient_interval`, a mixture (whose objective is not this
+/// per-subject sum), or a non-finite component.
+pub(crate) fn cov_objective_gradient_from_totals(
+    x: &[f64], init_params: &ModelParameters, model: &CompiledModel, options: &FitOptions,
+    nn_reg: Option<&crate::estimation::nn_reg::NnRegularizer>, half_sum: &[f64],
+) -> Option<Vec<f64>> {
+    if half_sum.len() != x.len()
+        || !crate::sens::provider::analytic_outer_gradient_available(model)
+        || reconverge_this_eval(options, 0)
+    {
+        return None;
+    }
+    let params = unpack_params(x, init_params);
+    if params.mixture.is_some() {
+        return None;
+    }
+    let mut g: Vec<f64> = half_sum.iter().map(|v| 2.0 * v).collect();
+    if let Some(reg) = nn_reg {
+        reg.add_packed_gradient(&params.theta, &mut g);
+    }
+    build_prior_set(model, init_params).add_gradient(x, &mut g);
+    for (gk, &fixed) in g.iter_mut().zip(&packed_fixed_mask(init_params)) {
+        if fixed {
+            *gk = 0.0;
+        }
+    }
+    g.iter().all(|v| v.is_finite()).then_some(g)
+}
+
 /// The penalized outer objective's gradient at `x`, and where it came from: exact
 /// ([`exact_reporting_gradient`], `"analytic"`) where it is available, else central
 /// differences ([`reporting_fd_gradient`], `"finite_difference"`). One dispatch for the
