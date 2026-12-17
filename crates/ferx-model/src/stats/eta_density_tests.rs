@@ -323,7 +323,23 @@ fn a_beta_variance_past_its_bound_is_infinite() {
 /// Dies under: a CDF wrong in any covered kind, the mass left out, or a map Jacobian
 /// off.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_truncated_density_is_the_renormalised_kind() {
+    // Measured 3.99e-12 (the 200 000-panel Simpson reference); 25× headroom.
+    truncated_mass_and_mean(400_000, 1e-10);
+}
+
+/// `a_truncated_density_is_the_renormalised_kind` per PR on a twentieth of the panels (the
+/// full grid took 477 s of the coverage run, CI median of 7). A wrong CDF, mass or Jacobian
+/// is an O(1e-2) error, far above this grid's Simpson error.
+#[test]
+fn a_truncated_density_is_the_renormalised_kind_on_a_coarser_grid() {
+    // Measured 1.59e-7; 12× headroom.
+    truncated_mass_and_mean(20_000, 2e-6);
+}
+
+/// Simpson on `panels` panels for the latent and half as many for the η-space oracle.
+fn truncated_mass_and_mean(panels: usize, tol: f64) {
     use super::kinds::eta_log_pdf;
     let omega = 0.12;
     let oi = DMatrix::from_element(1, 1, 1.0 / omega);
@@ -368,8 +384,8 @@ fn a_truncated_density_is_the_renormalised_kind() {
                 0.0
             }
         };
-        let mass = simpson(lat, -40.0, 40.0, 400_000);
-        let mean = simpson(|z| read(z) * lat(z), -40.0, 40.0, 400_000);
+        let mass = simpson(lat, -40.0, 40.0, panels);
+        let mean = simpson(|z| read(z) * lat(z), -40.0, 40.0, panels);
         // The oracle: ∫ x p(x) / ∫ p(x) on (lo, hi), in η, by Simpson.
         let p = |x: f64| eta_log_pdf::<f64>(kind, x, omega, &sh).exp();
         let (xa, xb) = (
@@ -385,15 +401,14 @@ fn a_truncated_density_is_the_renormalised_kind() {
             },
         );
         let (xa, xb) = (xa.max(if kind.map() == DomainMap::Identity { -1e9 } else { 1e-12 }), xb);
-        let den = simpson(p, xa, xb, 200_000);
-        let want = simpson(|x| x * p(x), xa, xb, 200_000) / den;
+        let den = simpson(p, xa, xb, panels / 2);
+        let want = simpson(|x| x * p(x), xa, xb, panels / 2) / den;
         eprintln!("{kind:?}: mass − 1 {:.2e}, mean {mean:.6} vs {want:.6}", mass - 1.0);
         assert!(mass.is_finite() && mean.is_finite() && want.is_finite(), "{kind:?}");
         worst = worst.max((mass - 1.0).abs()).max((mean - want).abs());
     }
-    eprintln!("truncated: worst {worst:.2e}");
-    // Measured 3.99e-12 (the 200 000-panel Simpson reference); 25× headroom.
-    assert!(worst < 1e-10, "worst {worst:.2e}");
+    eprintln!("truncated ({panels} panels): worst {worst:.2e}");
+    assert!(worst < tol, "worst {worst:.2e}");
 }
 
 /// A Gaussian copula whose margins are all `normal` is the multivariate normal, exactly:
@@ -430,7 +445,24 @@ fn a_gaussian_copula_is_the_multivariate_normal() {
 /// margins without changing them.
 /// Dies under: the copula density's Jacobian (`Σ −2 ln pₖ`) or its normaliser wrong.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_copula_integrates_to_one_and_keeps_its_margins() {
+    // Measured: mass − 1 = −1.44e-13, both margins' means at 1e-8 printed precision;
+    // bounds with ≥ 100× headroom on the mass.
+    copula_mass_and_margin_means(800, 1e-11, 1e-8);
+}
+
+/// `a_copula_integrates_to_one_and_keeps_its_margins` per PR on a 200 × 200 grid (the
+/// 800 × 800 one took 94 s of the coverage run, CI median of 7). A wrong Jacobian or
+/// normaliser moves the mass by O(1e-2).
+#[test]
+fn a_copula_integrates_to_one_and_keeps_its_margins_on_a_coarser_grid() {
+    // Measured: mass − 1 = 2.39e-11, means 7.28e-11 (gamma) and 1.35e-11 (beta); ≥ 13×
+    // headroom.
+    copula_mass_and_margin_means(200, 1e-9, 1e-9);
+}
+
+fn copula_mass_and_margin_means(n: usize, mass_tol: f64, mean_tol: f64) {
     let omega = DMatrix::from_row_slice(2, 2, &[0.12, 0.02, 0.02, 0.02]);
     let oi = omega.clone().try_inverse().unwrap();
     let ld = omega.determinant().ln();
@@ -454,7 +486,6 @@ fn a_copula_integrates_to_one_and_keeps_its_margins() {
             0.0
         }
     };
-    let n = 800;
     let (a, b) = (-12.0, 12.0);
     let h = (b - a) / n as f64;
     let wgt = |i: usize| {
@@ -478,10 +509,15 @@ fn a_copula_integrates_to_one_and_keeps_its_margins() {
     }
     let k = h * h / 9.0;
     let (mass, m0, m1) = (mass * k, m0 * k / (mass * k), m1 * k / (mass * k));
-    eprintln!("copula: mass − 1 {:.2e}, gamma mean {m0:.8}, beta mean {m1:.8}", mass - 1.0);
-    // Measured: mass − 1 = −1.44e-13, both margins' means at 1e-8 printed precision;
-    // bounds with ≥ 100× headroom on the mass.
-    assert!((mass - 1.0).abs() < 1e-11 && (m0 - 1.0).abs() < 1e-8 && (m1 - 0.3).abs() < 1e-8);
+    eprintln!(
+        "copula ({n}²): mass − 1 {:.2e}, gamma mean − 1 {:.2e}, beta mean − 0.3 {:.2e}",
+        mass - 1.0,
+        m0 - 1.0,
+        m1 - 0.3
+    );
+    assert!(
+        (mass - 1.0).abs() < mass_tol && (m0 - 1.0).abs() < mean_tol && (m1 - 0.3).abs() < mean_tol
+    );
 }
 
 /// `lognormal_mean` on a block is the multivariate log-normal of mean 1 and covariance Ω:
@@ -989,9 +1025,20 @@ fn ks_stat(xs: &mut [f64], f: impl Fn(f64) -> f64) -> f64 {
 /// draw (t, log-normal) run before the truncation (found by this test: a truncated t was
 /// drawn untruncated).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn truncated_draws_follow_the_truncated_cdf() {
+    truncated_draws_pass_ks(4000);
+}
+
+/// `truncated_draws_follow_the_truncated_cdf` per PR, on 500 draws (`√n·D` has the same
+/// null law at every `n`). 4 000 draws took 341 s of the coverage run (CI, median of 7).
+#[test]
+fn truncated_draws_follow_the_truncated_cdf_on_fewer_draws() {
+    truncated_draws_pass_ks(500);
+}
+
+fn truncated_draws_pass_ks(n: usize) {
     use rand::SeedableRng;
-    let n = 4000;
     for (clause, lo, hi) in [
         ("truncated(gamma, 0.6, 1.8)", Some(0.6), Some(1.8)),
         ("truncated(gamma, -inf, 1.2)", None, Some(1.2)),
@@ -1046,7 +1093,19 @@ fn truncated_draws_follow_the_truncated_cdf() {
 /// the sign of Ω's off-diagonal.
 /// Dies under: a margin's quantile taken in another kind, or `u` read off the unscaled η.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn copula_draws_follow_their_margins() {
+    copula_draws_pass_ks(4000);
+}
+
+/// `copula_draws_follow_their_margins` per PR, on 1 000 draws. 4 000 took 218 s of the
+/// coverage run (CI, median of 7).
+#[test]
+fn copula_draws_follow_their_margins_on_fewer_draws() {
+    copula_draws_pass_ks(1000);
+}
+
+fn copula_draws_pass_ks(n: usize) {
     use rand::SeedableRng;
     let m = crate::parser::model_parser::parse_model_string(
         "[parameters]\n  theta TVCL(1.0, 0.001, 100.0)\n  theta TVV(10.0, 0.1, 1000.0)\n  \
@@ -1063,7 +1122,6 @@ fn copula_draws_follow_their_margins() {
     let l = om.clone().cholesky().unwrap().l();
     let nu = p.theta[2];
     let mut rng = rand::rngs::StdRng::seed_from_u64(2669);
-    let n = 4000;
     let mut draws = Vec::with_capacity(n);
     for _ in 0..n {
         let z = DVector::from_fn(2, |_, _| {

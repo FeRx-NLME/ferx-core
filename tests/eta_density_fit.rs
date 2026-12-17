@@ -157,7 +157,12 @@ fn saem_recovers_a_large_gamma_variance() {
 /// iterations. SAEM's density M-step and Bayes's Metropolis moves shift ν and the
 /// gamma's ω off their initial values (under SAEM the data M-step pins ν, so only the
 /// density step can move it).
+/// Slow tier: 366 s of the coverage run (CI, median of 6). Per PR,
+/// `every_curvature_estimator_scores_a_density` evaluates the FOCE family once, and
+/// `vi_adam_omega_runs_a_density`, `a_kappa_density_fits`, `bayes_omega_priors_run` and
+/// `agq_integrates_a_kink_kind_to_the_is_marginal` run VI, SAEM, Bayes and IMP on a density.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn every_density_estimator_runs() {
     let (model, pop) = model_and_data();
     for (method, interaction) in [
@@ -178,6 +183,27 @@ fn every_density_estimator_runs() {
             assert_ne!(r.omega[(0, 0)], 0.09, "{method:?} moves the gamma's ω");
         }
     }
+}
+
+/// FOCEI, FOCE without interaction and Laplace score the gamma + t(ν) model to a finite
+/// objective at its initial estimates (`outer_maxiter = 0`), and FOCE's differs from
+/// FOCEI's: the per-PR half of `every_density_estimator_runs`.
+#[test]
+fn every_curvature_estimator_scores_a_density() {
+    let (model, pop) = model_and_data();
+    let mut ofvs = Vec::new();
+    for (method, interaction) in [
+        (EstimationMethod::FoceI, true),
+        (EstimationMethod::Foce, false),
+        (EstimationMethod::Laplace, true),
+    ] {
+        let o = FitOptions { outer_maxiter: 0, ..short(method, interaction) };
+        let r = ferx_core::fit(&model, &pop, &model.default_params, &o)
+            .unwrap_or_else(|e| panic!("{method:?}: {e}"));
+        assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "{method:?}: OFV {}", r.ofv);
+        ofvs.push(r.ofv);
+    }
+    assert_ne!(ofvs[0], ofvs[1], "FOCE scores the conditional form, not FOCEI's");
 }
 
 /// VI's Ω step under `vi_omega_update = adam` follows the Gaussian prior's gradient; a
@@ -214,11 +240,42 @@ fn variant(omegas: &str, indiv: &str, extra: &str) -> ferx_core::types::Compiled
 /// multivariate log-normal block, a truncated gamma, and a `[mixture]` class overriding a
 /// density ETA's ω — each fit under FOCEI and SAEM to a finite objective, SAEM moving the
 /// density's ω (only its density M-step can).
+/// Slow tier: 477 s of the coverage run (CI, median of 6); per PR,
+/// `every_omega_line_form_scores_under_focei`.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn every_omega_line_form_fits() {
     let (_, pop) = model_and_data();
+    for (name, model) in &omega_line_forms() {
+        for method in [EstimationMethod::FoceI, EstimationMethod::Saem] {
+            let r = ferx_core::fit(model, &pop, &model.default_params, &short(method, true))
+                .unwrap_or_else(|e| panic!("{name} {method:?}: {e}"));
+            assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "{name} {method:?}: OFV {}", r.ofv);
+            if method == EstimationMethod::Saem {
+                assert_ne!(r.omega[(0, 0)], 0.09, "{name}: SAEM moves the density's ω");
+            }
+        }
+    }
+}
+
+/// Each omega-line form of `every_omega_line_form_fits` compiles and FOCEI scores it to a
+/// finite objective at its initial estimates (`outer_maxiter = 0`): its per-PR half.
+#[test]
+fn every_omega_line_form_scores_under_focei() {
+    let (_, pop) = model_and_data();
+    let once = FitOptions { outer_maxiter: 0, ..short(EstimationMethod::FoceI, true) };
+    for (name, model) in &omega_line_forms() {
+        let r = ferx_core::fit(model, &pop, &model.default_params, &once)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "{name}: OFV {}", r.ofv);
+    }
+}
+
+/// A Gaussian copula of two margins, a multivariate log-normal block, a truncated gamma, and
+/// a `[mixture]` class overriding a density ETA's ω.
+fn omega_line_forms() -> [(&'static str, ferx_core::types::CompiledModel); 4] {
     let plain = "  CL = TVCL * ETA_CL\n  V  = TVV  * exp(ETA_V)\n  KA = TVKA * exp(ETA_KA)\n";
-    let cases = [
+    [
         (
             "copula",
             variant(
@@ -251,17 +308,7 @@ fn every_omega_line_form_fits() {
                 "\n[mixture]\n  nsub = 2\n  logit(1) = 0\n  omega(2) ETA_CL ~ 0.2\n",
             ),
         ),
-    ];
-    for (name, model) in &cases {
-        for method in [EstimationMethod::FoceI, EstimationMethod::Saem] {
-            let r = ferx_core::fit(model, &pop, &model.default_params, &short(method, true))
-                .unwrap_or_else(|e| panic!("{name} {method:?}: {e}"));
-            assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "{name} {method:?}: OFV {}", r.ofv);
-            if method == EstimationMethod::Saem {
-                assert_ne!(r.omega[(0, 0)], 0.09, "{name}: SAEM moves the density's ω");
-            }
-        }
-    }
+    ]
 }
 
 /// An IOV `kappa` with a density: FOCEI and SAEM fit it on warfarin's occasions, and SAEM's
@@ -690,8 +737,22 @@ fn the_covariance_step_gives_density_parameters_an_se() {
 /// `W_PLAN_FD_FALLBACK` (a plan that failed at run time) and no outer FD decline.
 /// Dies under: any density term the plan recorder cannot record (a value read, an unknown
 /// `JetFn`), which sends the subject to FD and raises one of the two warnings.
+/// Slow tier: 316 s of the coverage run (CI, median of 6); per PR, the same routes at the
+/// initial estimates (`density_fits_stay_on_the_exact_adjoint_at_the_initial_estimates`).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn density_fits_stay_on_the_exact_adjoint() {
+    exact_adjoint_routes(3);
+}
+
+/// `density_fits_stay_on_the_exact_adjoint` with `outer_maxiter = 0`: every fixture's inner
+/// solves and FOCEI's covariance step still record their plans and report their routes.
+#[test]
+fn density_fits_stay_on_the_exact_adjoint_at_the_initial_estimates() {
+    exact_adjoint_routes(0);
+}
+
+fn exact_adjoint_routes(outer_maxiter: usize) {
     let ode = DENSITY_WARFARIN.replace(
         "[structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)",
         "[structural_model]\n  ode(obs_cmt=central, states=[depot, central])\n\n\
@@ -719,6 +780,7 @@ fn density_fits_stay_on_the_exact_adjoint() {
         ] {
             let o = FitOptions {
                 n_agq,
+                outer_maxiter,
                 run_covariance_step: method == EstimationMethod::FoceI,
                 ..short(method, interaction)
             };
@@ -750,8 +812,22 @@ fn density_fits_stay_on_the_exact_adjoint() {
 /// arm) and returns a finite objective that the same fit with interaction does not share.
 /// Dies under: the IOV density arm routed to Sheiner–Beal (a Gaussian marginal that does
 /// not carry the density), which makes FOCE and FOCEI read the same prior term.
+/// Slow tier: 110 s of the coverage run (CI, median of 6); per PR at the initial estimates
+/// (`foce_without_interaction_scores_an_iov_density_model_once`).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn foce_without_interaction_scores_an_iov_density_model() {
+    foce_and_focei_differ_on_an_iov_density(2);
+}
+
+/// `foce_without_interaction_scores_an_iov_density_model` at `outer_maxiter = 0`: the two
+/// objectives at the same initial estimates.
+#[test]
+fn foce_without_interaction_scores_an_iov_density_model_once() {
+    foce_and_focei_differ_on_an_iov_density(0);
+}
+
+fn foce_and_focei_differ_on_an_iov_density(outer_maxiter: usize) {
     let prep = ferx_core::prepare_run(
         "examples/warfarin_iov_eta_density.ferx",
         Some("data/warfarin_iov.csv"),
@@ -766,7 +842,7 @@ fn foce_without_interaction_scores_an_iov_density_model() {
                 ferx_core::types::EstimationMethod::Foce
             },
             interaction,
-            outer_maxiter: 2,
+            outer_maxiter,
             run_covariance_step: false,
             ..ferx_core::types::FitOptions::default()
         };
@@ -782,8 +858,22 @@ fn foce_without_interaction_scores_an_iov_density_model() {
 /// the κ group too (the occasion segments of the draws, against Ω_IOV), so the κ variance
 /// leaves its initial value and stays finite and positive.
 /// Dies under: the κ segments left out of the density M-step (Ω_IOV would stay at 0.01).
+/// Slow tier: 134 s of the coverage run (CI, median of 6); per PR on one IMP iteration and
+/// two VI iterations (`imp_and_vi_move_a_kappa_density_block_in_one_step`).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn imp_and_vi_move_a_kappa_density_block() {
+    kappa_density_moves(2, 15);
+}
+
+/// `imp_and_vi_move_a_kappa_density_block` on the fewest iterations that run each density
+/// M-step.
+#[test]
+fn imp_and_vi_move_a_kappa_density_block_in_one_step() {
+    kappa_density_moves(1, 2);
+}
+
+fn kappa_density_moves(imp_iterations: usize, vi_iters: usize) {
     use ferx_core::types::{EstimationMethod as M, FitOptions};
     let prep = ferx_core::prepare_run(
         "examples/warfarin_iov_eta_density.ferx",
@@ -795,17 +885,9 @@ fn imp_and_vi_move_a_kappa_density_block() {
     for (label, o) in [
         (
             "imp",
-            FitOptions {
-                method: M::Imp,
-                imp_iterations: 2,
-                imp_samples: 40,
-                ..FitOptions::default()
-            },
+            FitOptions { method: M::Imp, imp_iterations, imp_samples: 40, ..FitOptions::default() },
         ),
-        (
-            "vi",
-            FitOptions { method: M::Vi, vi_iters: 15, vi_mc_samples: 2, ..FitOptions::default() },
-        ),
+        ("vi", FitOptions { method: M::Vi, vi_iters, vi_mc_samples: 2, ..FitOptions::default() }),
     ] {
         let o = FitOptions { run_covariance_step: false, ..o };
         let t0 = std::time::Instant::now();

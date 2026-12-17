@@ -158,7 +158,13 @@ fn the_lognormal_density_matches_nonmem() {
 /// null under the same IMP** (`eta_density_imp_null.ctl`): two IMP engines differ by ≈ 0.06
 /// on the null already, so only the density's contribution is comparable. NONMEM's side is
 /// the mean over its `EONLY` iterations, ferx's the mean over five seeds.
+/// Slow tier (#1132's measured exception): ten 20 000-sample IMP evaluations, 249 s of the
+/// coverage run (CI, median of 7). Per PR, `eta_density_fit`'s
+/// `agq_integrates_a_kink_kind_to_the_is_marginal` checks a density's IS marginal against an
+/// independent quadrature, and the `stats::eta_density::kinds` unit tests pin the logistic
+/// kind's density, CDF and sampler.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_logistic_density_matches_nonmem_net_of_the_null() {
     let mean_iters = |file: &str| {
         let objs: Vec<f64> = common::nonmem_rows(file)
