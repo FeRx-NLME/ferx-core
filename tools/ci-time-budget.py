@@ -293,8 +293,12 @@ def regression_report(run_id, threshold_min=THRESHOLD_MIN, out_path=None, cache=
         if j["conclusion"] == "cancelled":
             lines += ["", "The job was cancelled, which is how a job killed by its "
                           "`timeout-minutes` reports."]
-        measured, slow = shard.log_timings(
-            job_log(j["id"], tmp).read_text(encoding="utf-8", errors="replace").splitlines())
+        try:
+            log = job_log(j["id"], tmp).read_text(encoding="utf-8", errors="replace")
+        except SystemExit as e:  # a log GitHub no longer serves: report the times alone
+            lines += ["", f"(no log: {e})"]
+            continue
+        measured, slow = shard.log_timings(log.splitlines())
         weights = {shard.binary_key(b): v for b, v in shard.load_weights(s).items()}
         lines += ["", "Slowest binaries (`finished in`, against `tools/ci-test-weights-"
                       f"{s}.txt`):", ""]
