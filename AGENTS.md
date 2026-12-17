@@ -177,7 +177,7 @@ fn every_copula_family_scores_under_focei() { ... }   // per PR
 
 A PR that gates tests also subtracts them from `tools/ci-test-weights-{core,endpoints}.txt`. The weights only balance the shards; when they go stale one shard carries the new slow work:
 
-- **Weekly:** `ci-weights-refresh.yml` regenerates them from three green `main` runs and opens a `no-changelog` PR when an entry moved beyond noise. Review it; a binary that grew because of a new slow test should be gated instead.
+- **Weekly:** `ci-weights-refresh.yml` regenerates them from three green `main` runs and, when an entry moved beyond noise, pushes a `ci/weights-refresh-*` branch and opens a `no-changelog` PR. Close and reopen that PR to start its checks (PRs opened by Actions run none). If the repository setting Settings > Actions > General > Workflow permissions > "Allow GitHub Actions to create and approve pull requests" is off, it instead keeps one `ci-weights-refresh` issue naming the branch and the `gh pr create` command; open the PR from there. Review it; a binary that grew because of a new slow test should be gated instead. Dispatch with `dry_run: true` to see what it would do.
 - **By hand:** `python3 tools/ci-time-budget.py refresh-weights --force` (needs `gh`; writes both files).
 - **After every `main` run:** `ci-time-regression.yml` opens or updates one `ci-time-regression` issue when the slowest shard exceeds 30 min, naming the binaries and tests. Act on it; it closes itself once a run is back under 22 min.
 

@@ -465,6 +465,226 @@ fn the_weights_refresh_averages_three_runs_that_contain_the_last_weights_change(
     }
 }
 
+/// A fake `gh` for `publish-refresh`: logs every call to `calls.log`, keeps each
+/// `--body-file` as `body.md`, answers the reads from `issues.json`, `prs.json`
+/// and `refs.json`, and fails `gh pr create` with `pr_create_err` when that file
+/// exists.
+fn fake_gh_publish(dir: &Path) -> PathBuf {
+    let gh = dir.join("gh");
+    executable(
+        &gh,
+        r#"#!/bin/sh
+echo "$*" >> "$FAKE_GH/calls.log"
+prev=
+for a in "$@"; do [ "$prev" = "--body-file" ] && cp "$a" "$FAKE_GH/body.md"; prev="$a"; done
+case "$1 $2" in
+  "api repos/"*/git/matching-refs/*) cat "$FAKE_GH/refs.json" ;;
+  "api -X") ;;
+  "pr create")
+    if [ -f "$FAKE_GH/pr_create_err" ]; then cat "$FAKE_GH/pr_create_err" >&2; exit 1; fi
+    echo "https://github.com/owner/repo/pull/42" ;;
+  "pr list") cat "$FAKE_GH/prs.json" ;;
+  "issue list") cat "$FAKE_GH/issues.json" ;;
+  "issue create") echo "https://github.com/owner/repo/issues/43" ;;
+  "pr close"|"issue edit"|"issue close"|"label create") ;;
+  *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
+esac
+"#,
+    );
+    gh
+}
+
+const DENIED: &str = "pull request create failed: GraphQL: GitHub Actions is not permitted to create or approve pull requests (createPullRequest)\n";
+const NEW_BRANCH: &str = "ci/weights-refresh-20261222-9";
+
+/// One scenario of `publish-refresh`: the fixture, then the run's output and the
+/// gh calls it made. `issue`: an open tracking issue #5 exists. The refs hold the
+/// new branch, `-old` (open refresh PR #7) and `-orphan` (no PR).
+fn publish(
+    name: &str, err: Option<&str>, issue: bool, changed: bool, dry: bool,
+) -> (Output, String, PathBuf) {
+    let dir = scratch(name);
+    let gh = fake_gh_publish(&dir);
+    if let Some(e) = err {
+        std::fs::write(dir.join("pr_create_err"), e).unwrap();
+    }
+    let issues = if issue {
+        r#"[{"number": 5, "title": "ci: shard weights refresh ready for review"}, {"number": 6, "title": "something else"}]"#
+    } else {
+        r#"[{"number": 6, "title": "something else"}]"#
+    };
+    std::fs::write(dir.join("issues.json"), issues).unwrap();
+    std::fs::write(
+        dir.join("prs.json"),
+        r#"[{"number": 7, "headRefName": "ci/weights-refresh-20261215-8"}, {"number": 8, "headRefName": "feature/other"}]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("refs.json"),
+        format!(
+            r#"[{{"ref": "refs/heads/{NEW_BRANCH}"}}, {{"ref": "refs/heads/ci/weights-refresh-20261215-8"}}, {{"ref": "refs/heads/ci/weights-refresh-20261208-orphan"}}]"#
+        ),
+    )
+    .unwrap();
+    let summary = dir.join("summary.md");
+    std::fs::write(&summary, "## Shard weights refresh\n\n| entry | old (s) | new (s) |\n|---|---|---|\n| `agq` | 32 | 300 |\n").unwrap();
+    let summary = summary.display().to_string();
+    let mut args = vec![
+        "publish-refresh",
+        NEW_BRANCH,
+        "--changed",
+        if changed { "true" } else { "false" },
+        "--run-url",
+        "https://example.invalid/run/9",
+        "--summary",
+        &summary,
+    ];
+    if dry {
+        args.push("--dry-run");
+    }
+    let out = budget_tool(&gh, &dir, &args);
+    let calls = std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
+    (out, calls, dir)
+}
+
+/// Writes: every gh call that changes GitHub.
+fn writes(calls: &str) -> Vec<&str> {
+    calls
+        .lines()
+        .filter(|l| {
+            [
+                "pr create",
+                "pr close",
+                "issue create",
+                "issue edit",
+                "issue close",
+                "label create",
+                "api -X",
+            ]
+            .iter()
+            .any(|w| l.starts_with(w))
+        })
+        .collect()
+}
+
+/// Without the repository setting, `gh pr create` is refused with one specific
+/// error: then, and only then, the refresh is held in ONE tracking issue (opened
+/// once, its body replaced later, never a second one) that names the branch, the
+/// compare link, the moved entries and the command to open the PR, and the run
+/// succeeds. Any other `gh pr create` failure fails it and files nothing.
+#[test]
+fn a_refused_pull_request_falls_back_to_one_tracking_issue() {
+    // No issue yet: label, then one issue; the superseded PR #7 closes, the orphan
+    // branch goes, the new branch stays.
+    let (out, calls, dir) =
+        publish("ci_time_budget_publish_new_issue", Some(DENIED), false, true, false);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("mode=issue"), "{}", text(&out));
+    let w = writes(&calls);
+    assert!(w.iter().any(|l| l.starts_with("label create ci-weights-refresh")), "{calls}");
+    assert!(
+        w.iter().any(|l| l.starts_with("issue create")
+            && l.contains("--title ci: shard weights refresh ready for review")
+            && l.contains("--label ci-weights-refresh")),
+        "{calls}"
+    );
+    assert!(!w.iter().any(|l| l.starts_with("issue edit")), "{calls}");
+    assert!(
+        w.iter().any(|l| l.starts_with("pr close 7 ") && l.contains("--delete-branch")),
+        "{calls}"
+    );
+    assert!(
+        !w.iter().any(|l| l.starts_with("pr close 8")),
+        "a non-refresh PR was closed:\n{calls}"
+    );
+    assert!(w.iter().any(|l| l.ends_with("heads/ci/weights-refresh-20261208-orphan")), "{calls}");
+    assert!(!w.iter().any(|l| l.starts_with("api -X") && l.contains(NEW_BRANCH)), "{calls}");
+    let body = std::fs::read_to_string(dir.join("body.md")).unwrap();
+    for part in [
+        "| `agq` | 32 | 300 |",
+        "Allow GitHub Actions to create and approve pull requests",
+        &format!("`{NEW_BRANCH}`"),
+        &format!("/owner/repo/compare/main...{NEW_BRANCH}"),
+        &format!("gh pr create --repo owner/repo --base main --head {NEW_BRANCH} --label no-changelog --fill"),
+    ] {
+        assert!(body.contains(part), "the issue body lacks `{part}`:\n{body}");
+    }
+    assert!(!body.contains('@'), "the issue tags someone:\n{body}");
+
+    // An open tracking issue: its body is replaced, no second issue.
+    let (out, calls, _) =
+        publish("ci_time_budget_publish_edit_issue", Some(DENIED), true, true, false);
+    assert!(out.status.success(), "{}", text(&out));
+    let w = writes(&calls);
+    assert!(w.iter().any(|l| l.starts_with("issue edit 5 ")), "{calls}");
+    assert!(
+        !w.iter().any(|l| l.starts_with("issue create") || l.starts_with("issue edit 6")),
+        "{calls}"
+    );
+    assert!(!w.iter().any(|l| l.starts_with("issue close")), "{calls}");
+
+    // Any other refusal fails the job and files nothing.
+    let (out, calls, _) = publish(
+        "ci_time_budget_publish_other_error",
+        Some("HTTP 401: Bad credentials\n"),
+        true,
+        true,
+        false,
+    );
+    assert!(!out.status.success(), "a real gh failure left the job green:\n{}", text(&out));
+    assert!(text(&out).contains("Bad credentials"), "{}", text(&out));
+    assert!(
+        writes(&calls).iter().all(|l| l.starts_with("pr create")),
+        "it filed something after a real failure:\n{calls}"
+    );
+}
+
+/// With the setting on, the PR opens and closes the tracking issue and the PR it
+/// supersedes; a run with nothing moved closes the issue but leaves open PRs to
+/// their reviewers; the dry run writes nothing at all and says what it would do.
+#[test]
+fn the_refresh_pull_request_closes_the_tracking_issue_and_the_dry_run_writes_nothing() {
+    let (out, calls, _) = publish("ci_time_budget_publish_pr", None, true, true, false);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("mode=pr"), "{}", text(&out));
+    assert!(text(&out).contains("Opened refresh PR #42"), "{}", text(&out));
+    let w = writes(&calls);
+    assert!(
+        w.iter().any(|l| l.starts_with("pr create") && l.contains("--label no-changelog")),
+        "{calls}"
+    );
+    assert!(w.iter().any(|l| l.starts_with("issue close 5 ")), "{calls}");
+    assert!(w.iter().any(|l| l.starts_with("pr close 7 ") && l.contains("#42")), "{calls}");
+    assert!(
+        !w.iter().any(|l| l.starts_with("issue create") || l.starts_with("issue edit")),
+        "{calls}"
+    );
+
+    let (out, calls, _) = publish("ci_time_budget_publish_unchanged", None, true, false, false);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("mode=none"), "{}", text(&out));
+    let w = writes(&calls);
+    assert!(w.iter().any(|l| l.starts_with("issue close 5 ")), "{calls}");
+    assert!(!w.iter().any(|l| l.starts_with("pr create") || l.starts_with("pr close")), "{calls}");
+
+    for (name, err) in
+        [("ci_time_budget_publish_dry", None), ("ci_time_budget_publish_dry_denied", Some(DENIED))]
+    {
+        let (out, calls, _) = publish(name, err, true, true, true);
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(writes(&calls).is_empty(), "the dry run changed GitHub:\n{calls}");
+        for part in [
+            "mode=dry-run",
+            &format!("Would push `{NEW_BRANCH}`"),
+            "would update tracking issue #5",
+            "Would close superseded refresh PR #7",
+            "Would delete stale branch `ci/weights-refresh-20261208-orphan`",
+        ] {
+            assert!(text(&out).contains(part), "the dry run lacks `{part}`:\n{}", text(&out));
+        }
+    }
+}
+
 /// The two scheduled workflows: triggers, least permissions declared, the issue
 /// found by its label, the refresh never pushing to `main` and labelled
 /// `no-changelog`; and both shard matrices in `ci.yml` carry the job timeout.
@@ -479,10 +699,12 @@ fn the_workflows_are_wired_as_the_budget_needs() {
         "      actions: read",
         "      contents: write",
         "      pull-requests: write",
+        "      issues: write",
         "tools/ci-time-budget.py refresh-weights",
-        "--label no-changelog",
+        "tools/ci-time-budget.py publish-refresh",
         "git switch -c \"$branch\"",
         "Allow GitHub Actions to create and approve pull requests",
+        "      dry_run:\n",
     ] {
         assert!(refresh.contains(part), "ci-weights-refresh.yml lacks `{part}`");
     }
@@ -490,6 +712,11 @@ fn the_workflows_are_wired_as_the_budget_needs() {
         !refresh.contains("push origin main") && !refresh.contains("push origin HEAD:main"),
         "the refresh must never push to main"
     );
+    // The push happens only outside a dry run: the dry-run branch exits first.
+    let push = &refresh[refresh.find("- name: Push the refresh branch").unwrap()..];
+    let dry_exit = push.find("exit 0").expect("the dry run does not stop before the push");
+    assert!(dry_exit < push.find("git push").unwrap(), "the dry run pushes");
+    assert!(!refresh.contains("secrets."), "the refresh reads a secret");
     let regression = read(".github/workflows/ci-time-regression.yml");
     for part in [
         "  workflow_run:\n    workflows: [CI]\n    types: [completed]\n    branches: [main]\n",
