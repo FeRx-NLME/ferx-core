@@ -72,8 +72,14 @@ GH = os.environ.get("CI_TIME_BUDGET_GH", "gh")
 
 
 def gh_api(path, raw=False):
-    r = subprocess.run([GH, "api", path], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace")
+    def call(*extra):
+        return subprocess.run([GH, "api", *extra, path], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace")
+    r = call()
+    # Newer gh refuses to print a response with terminal escapes (a job log's
+    # colours) unless told to; older gh has no such flag, so only retry with it.
+    if r.returncode != 0 and "--allow-escape-sequences" in r.stderr:
+        r = call("--allow-escape-sequences")
     if r.returncode != 0:
         die(f"gh api {path} failed: {r.stderr.strip()}")
     return r.stdout if raw else json.loads(r.stdout)

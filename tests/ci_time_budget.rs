@@ -298,12 +298,17 @@ exit 0
 }
 
 /// A fake `gh` answering `gh api PATH` from files in `$FAKE_GH`: `commits.json`,
-/// `compare.json`, `runs.json`, `run.json`, `jobs.json` and `log.txt`.
+/// `compare.json`, `runs.json`, `run.json`, `jobs.json` and `log.txt`. Like gh
+/// 2.9x on the runners, it refuses a job log without `--allow-escape-sequences`
+/// (the 2026-12-17 dry run of the weekly refresh died on that).
 fn fake_gh(dir: &Path) -> PathBuf {
     let gh = dir.join("gh");
     executable(
         &gh,
         r#"#!/bin/sh
+if [ "$2" = --allow-escape-sequences ]; then shift; else case "$2" in */logs)
+  echo "the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway" >&2
+  exit 1 ;; esac; fi
 case "$2" in
   */commits\?*) cat "$FAKE_GH/commits.json" ;;
   */compare/*) cat "$FAKE_GH/compare.json" ;;
