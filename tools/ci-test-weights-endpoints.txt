@@ -10,7 +10,7 @@
 #      `tools/ci-test-shard.py weights endpoints <that file> --output <run>.txt`;
 #   2. average the 3 outputs per entry (an entry absent from a run counting as 0),
 #      keeping binaries >= 3 s and `lib:` lines >= 1 s;
-#   3. for each test #3665's PR moved to the slow tier, subtract its seconds (the log's
+#   3. for each test #3667 moved to the slow tier, subtract its seconds (the log's
 #      completion-time estimate, `unit_test_seconds`) and add its per-PR twin's, scaled
 #      by the twin/original time ratio measured locally; a binary's time scales
 #      with its summed test seconds but stays at least its longest remaining
