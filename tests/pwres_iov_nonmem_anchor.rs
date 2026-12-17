@@ -96,7 +96,7 @@ fn nonmem_rows(file: &str) -> Vec<(String, f64, f64, f64)> {
 fn anchor_scores() -> (Vec<SubjectNpde>, Population) {
     let model: CompiledModel = parse_model_file(Path::new(MODEL)).expect("the anchor model parses");
     let pop = read_nonmem_csv(Path::new(DATA), None, Some("OCC")).expect("the anchor data loads");
-    let out = compute_npde_npd(&model, &pop, &model.default_params, NSIM, Some(SEED), None)
+    let out = compute_npde_npd(&model, &pop, &model.default_params, NSIM, Some(SEED), None, None)
         .expect("npde");
     (out, pop)
 }

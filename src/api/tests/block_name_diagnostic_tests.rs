@@ -129,7 +129,7 @@ fn disabled_feature_block_maps_to_e_block_feature_disabled() {
 #[test]
 fn covariate_nn_feature_gate_keeps_its_dedicated_code() {
     let err = "[covariate_nn] blocks require building ferx-core with `--features nn`. \
-               See plans/dcm-and-low-dim-node.md for the design and roadmap.";
+               See plans/dcm-and-low-dim-node.md for the design.";
     let d = parse_error_to_diagnostic(err);
     assert_eq!(d.code, "E_NN_FEATURE_DISABLED");
 }
@@ -219,6 +219,10 @@ fn parse_warning_codes_cover_their_arms_and_fall_through() {
     assert_eq!(
         parse_warning_to_code("[derived] `AUC`: step= ignored (W_DERIVED_STEP_IGNORED)"),
         "W_DERIVED_STEP_IGNORED"
+    );
+    assert_eq!(
+        parse_warning_to_code("[derived] `A`: reads `CMT` … (W_DERIVED_GRID_CMT_NAN)"),
+        "W_DERIVED_GRID_CMT_NAN"
     );
     assert_eq!(parse_warning_to_code("some unrelated parse-time note"), "W_PARSE");
 }
@@ -387,4 +391,54 @@ fn check_reports_a_dropped_zero_fix_placeholder() {
     );
     let without = codes("");
     assert!(!without.iter().any(|(c, _)| c == "W_ZERO_FIX_ETA_DROPPED"), "{without:?}");
+}
+
+/// A `0 FIX` placeholder that carries a `prior(...)` is not removed (#3201 review r3): the prior
+/// on a fixed parameter reaches the prior checks and is refused as `E_PRIOR_UNRESOLVED`, for a κ
+/// next to a live one and for an η alike, instead of vanishing with the declaration. The same
+/// placeholders without the prior are dropped. Mutation: drop the prior condition from the pass
+/// and both rows report only `W_ZERO_FIX_ETA_DROPPED`.
+#[test]
+fn check_refuses_a_prior_on_a_zero_fix_placeholder_instead_of_dropping_it() {
+    use std::io::Write;
+    let codes = |placeholder: &str| {
+        let src = format!(
+            "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(12.0, 1.0, 500.0)\n  \
+             omega ETA_CL ~ 0.15\n  kappa KAPPA_CL ~ 0.01\n{placeholder}  sigma PROP ~ 0.1 (sd)\n\
+             [individual_parameters]\n  CL = TVCL * exp(ETA_CL + KAPPA_CL + Z)\n  V = TVV\n\
+             [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\
+             [error_model]\n  DV ~ proportional(PROP)\n[fit_options]\n  iov_column = OCC\n",
+        );
+        let mut f = tempfile::Builder::new().suffix(".ferx").tempfile().unwrap();
+        f.write_all(src.as_bytes()).unwrap();
+        let report = crate::api::validate_model_file(f.path().to_str().unwrap(), None);
+        report.diagnostics.into_iter().map(|d| d.code).collect::<Vec<_>>()
+    };
+    for kind in ["kappa", "omega"] {
+        let with = codes(&format!("  {kind} Z ~ 0.0 FIX prior(0.1, rse = 20%)\n"));
+        assert!(with.iter().any(|c| c == "E_PRIOR_UNRESOLVED"), "{kind}: {with:?}");
+        assert!(!with.iter().any(|c| c == "W_ZERO_FIX_ETA_DROPPED"), "{kind}: {with:?}");
+        let without = codes(&format!("  {kind} Z ~ 0.0 FIX\n"));
+        assert!(without.iter().any(|c| c == "W_ZERO_FIX_ETA_DROPPED"), "{kind}: {without:?}");
+        assert!(!without.iter().any(|c| c == "E_PRIOR_UNRESOLVED"), "{kind}: {without:?}");
+    }
+}
+
+/// #3533: `theta TVCL` beside `theta tvcl` reports `E_PARAMETERS_CASE_TWINS` on block
+/// `parameters`, the code stripped from the message. Dies under: the prefix dropped
+/// from `parse_error_to_diagnostic`'s list (the code reads `E_PARSE`).
+#[test]
+fn parameter_case_twins_map_to_their_code() {
+    let model = "[parameters]\n  theta TVCL(0.2)\n  theta tvcl(0.3)\n  omega ETA_CL ~ 0.09\n  \
+                 sigma PROP_ERR ~ 0.02\n\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  \
+                 V = tvcl\n\n[structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
+                 [error_model]\n  DV ~ proportional(PROP_ERR)\n";
+    let err = match crate::parser::model_parser::parse_full_model(model) {
+        Ok(_) => panic!("case-twin θ names must be refused"),
+        Err(e) => e,
+    };
+    let d = parse_error_to_diagnostic(&err);
+    assert_eq!(d.code, "E_PARAMETERS_CASE_TWINS", "{err}");
+    assert_eq!(d.block.as_deref(), Some("parameters"));
+    assert!(d.message.starts_with("[parameters] declares theta `TVCL`"), "{}", d.message);
 }

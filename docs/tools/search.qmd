@@ -273,7 +273,7 @@ lower-is-better:
 | `aic` | `FitResult::aic` |
 | `bic` / `bic_mixed` | the mixed BIC — Pharmpy's default and the one its structural and IIV searches rank on |
 | `bic_iiv`, `bic_random`, `bic_fixed` | the other three `calculate_bic` conventions (#1177) |
-| `penalized` | pyDarwin's penalized fitness (#1185): OFV + 10 per estimated θ / Ω / σ element + 100 per failure (non-convergence, no covariance step, \|r\| > 0.95, condition number > 1000), `[rank.penalties]` overlaying any charge — see [Global model search](global-search.qmd#penalized-fitness). The default for `globalsearch`; usable by every tool |
+| `penalized` | pyDarwin-style penalized fitness (#1185): OFV + 10 per estimated θ / Ω / σ element + 100 per failure (non-convergence, no covariance step, \|r\| > 0.95, condition number > 1000), `[rank.penalties]` overlaying any charge — see [Global model search](global-search.qmd#penalized-fitness). The default for `globalsearch`; usable by every tool |
 
 A candidate whose fit reports a SAEM objective — a SAEM fit under the default `saem_ofv = saem`,
 whose objective is not a likelihood and has no AIC/BIC — stops the run with an error naming
@@ -311,8 +311,9 @@ single fit), `cache_dir` (the journal a `resume = true` run picks up from,
 relative to the file), `resume` (a journalled candidate is not refitted, but
 its cached fit *is* re-judged under the gate and re-scored under the
 criterion in force, so a gate the engine has since tightened — #1512 — applies
-to a run interrupted before it; only a row whose `fits/<hash>.json` is gone
-keeps the verdict it was written with), and `reuse_from` (a list of *other*
+to a run interrupted before it; a candidate whose `fits/<hash>.json` is gone
+or unreadable is refitted rather than ranked on the criterion its row was
+written with, which an older build may have defined differently — #3421), and `reuse_from` (a list of *other*
 searches' directories, relative to the file, whose cached fits every step
 of this run may reuse — a candidate another tool already fitted to the same
 data with the same settings is re-scored under this file's `[rank]` and

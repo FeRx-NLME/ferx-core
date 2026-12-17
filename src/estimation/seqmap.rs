@@ -28,6 +28,7 @@
 
 use std::borrow::Cow;
 
+use ferx_model::internal::{CompiledModelInternal, EngineErrorInternal};
 use nalgebra::{DMatrix, DVector};
 use rayon::prelude::*;
 
@@ -46,7 +47,7 @@ use crate::stats::likelihood::{
 };
 use crate::types::{
     CompiledModel, FitOptions, ModelParameters, Population, SeqMapAssayError, SeqMapEstimate,
-    SeqMapGroup, SeqMapResult, SeqMapSubject, SeqMapVariance, Subject,
+    SeqMapGroup, SeqMapResult, SeqMapVariance, Subject,
 };
 
 #[cfg(test)]
@@ -133,6 +134,7 @@ pub(crate) fn subject_with_obs(subject: &Subject, keep: &[usize]) -> Subject {
         obs_raw_times: take(&subject.obs_raw_times, keep),
         observations: take(&subject.observations, keep),
         obs_cmts: take(&subject.obs_cmts, keep),
+        obs_rows: take(&subject.obs_rows, keep),
         obs_covariates: take(&subject.obs_covariates, keep),
         cens: take(&subject.cens, keep),
         occasions: take(&subject.occasions, keep),
@@ -635,7 +637,7 @@ pub(crate) fn seqmap_result(
             } else {
                 s.obs_times.clone()
             };
-            SeqMapSubject {
+            ferx_model::construct::seqmap_subject(ferx_model::construct::SeqMapSubjectParts {
                 id: s.id.clone(),
                 obs_time,
                 dv: s.observations.clone(),
@@ -643,10 +645,10 @@ pub(crate) fn seqmap_result(
                 forecast_ipred: e.forecast.clone(),
                 ofv_term: e.terms.clone(),
                 group_etas: e.etas.iter().map(|v| v.iter().copied().collect()).collect(),
-            }
+            })
         })
         .collect();
-    SeqMapResult {
+    ferx_model::construct::seqmap_result(ferx_model::construct::SeqMapResultParts {
         group_rule: options.seqmap_group.clone(),
         censor_covariates: options.seqmap_censor_covariates,
         variance_at: options.seqmap_variance,
@@ -657,7 +659,7 @@ pub(crate) fn seqmap_result(
         score: objective.score,
         neg2ll: objective.neg2ll,
         subjects,
-    }
+    })
 }
 
 /// The FOCEI `−2 ln L` at `params` and the full-data EBEs it was scored at: one inner

@@ -395,6 +395,53 @@ estimates (within 2.1e-8 on the committed anchors), and on fixed effects it equa
 parameterisation `var = μ + αμ²` is `r = 1 / ALPHA`; see [Negative-binomial
 parameterisation](model-file/count.qmd#negative-binomial-parameterisation).
 
+## How do I fit a K-PD model (response data, no concentrations), like in NONMEM, Monolix or Pumas?
+
+Write it with what ferx already has; there is no K-PD keyword. The linear K-PD is a
+closed-form `pk one_cpt_iv(cl=KDE, v=V1)` with `V1 = 1` and a Form C readout on
+`central`, which is what NONMEM's ADVAN1 with `V` fixed to 1 does. A K-PD driving a
+turnover model, or one with Michaelis–Menten elimination, is an `[odes]` model with
+`init(resp) = KIN / KOUT`, NONMEM's ADVAN13 with `A_0(2)`. Both are anchored against
+NONMEM 7.5.1. See [K-PD Models](model-file/kpd.qmd) for the code, the examples and
+the limitations.
+
+The one choice that matters across tools is the potency parameter. The Pumas tutorial
+writes the effect through $EDK_{50}$ and, after González-Sales et al. (2017), says
+K-PD does not hold for nonlinear elimination. Ooi et al. (2020) traced that bias to
+the $EDK_{50}$ parameterisation: driving the effect by amount through $A_{50}$ was
+unbiased. With linear elimination either works; with nonlinear elimination use
+$A_{50}$ and fix $K_M^*$. The identifiability caveats (Monolix's documentation warns
+of them too) apply in every tool: $K_{DE}$ and $k_{out}$ can swap unless the design
+has several dose levels and both the onset and the offset of the effect.
+
+## What does "practically unidentifiable" mean? {#unidentifiable}
+
+A fit can end with a parameter, or a combination of parameters, that the data cannot
+determine. Typical cases are a binding rate `KON` that the fit drives toward infinity, or two
+parameters that only enter the predictions through their ratio. The optimizer stops
+somewhere on a flat ridge of the objective. The estimate is then arbitrary, and its RSE is
+very large.
+
+After the covariance step, ferx examines the covariance of the THETAs it estimates on the
+log scale: those with a lower bound ≥ 0, which the optimizer estimates as `log θ`, and
+log-scale THETAs such as `LCL` in `CL = exp(LCL) * exp(ETA_CL)`. A partner among the other
+parameters (a covariate effect, an Ω or a σ) is not named. A combination with a standard
+error above 1 there (the data do not determine it to within a factor of e, about an RSE of
+100 % or more) gives the `practically_unidentifiable` warning
+([warning codes](warnings.qmd#codes-identifiability)). The warning names the THETAs that make
+up the combination. The remedies are:
+
+- **Fix** the parameter, or one of the named parameters, at a value from the literature or
+  an earlier study.
+- **Reparameterize** so the model estimates what the data determine, for example a ratio.
+- **Replace a fast process by its limit.** When a binding rate runs toward infinity, use a
+  quasi-equilibrium or quasi-steady-state binding model in place of `KON` and `KOFF`.
+- **Change the design or the observed quantity** so that the data inform the parameter.
+
+The warning needs a covariance matrix: with `covariance = false`, or when the covariance step
+fails, it is not given. A parameter at a declared bound also gives `boundary_estimate`, and a
+THETA with an RSE above 50 % gives `inflated_rse`.
+
 ## How do I validate a model file without running a full fit?
 
 Use `ferx check`:
@@ -450,8 +497,8 @@ No outer optimizer is built. What you get back:
 The reported OFV follows ferx's conventions (no `N·log 2π`, natural scale), so
 compare it with NONMEM's `OBJECTIVE FUNCTION VALUE WITHOUT CONSTANT`, or see
 [OFV conventions across tools](model-file/error-model.qmd#ofv-conventions).
-`maxiter` counts objective evaluations rather than outer iterations for some
-optimizers ([#1430](https://github.com/FeRx-NLME/ferx-core/issues/1430)), but `0`
+`maxiter` counts objective evaluations rather than iterations on the NLopt
+optimizers ([what it counts](model-file/fit-options.qmd#maxiter-budget)), but `0`
 means evaluation-only for all of them.
 
 ## How do I exclude records or subjects, like NONMEM's `$DATA IGNORE=`?
@@ -734,7 +781,8 @@ the record" and "equilibrate at the arrival" are genuinely different numbers:
   the same: on the committed anchor the concentration *rises* off the record and
   turns over exactly there.
 * **`ALAG` may exceed `II`.** There is then no phase `II − ALAG`. ferx clamps it
-  to zero rather than wrapping it, matching NONMEM: the pulse lands on the record
+  to zero rather than wrapping it, matching NONMEM's `ADVAN13` (the closed-form
+  `ADVAN1`/`ADVAN2` read it differently; see [Lagtime](model-file/lagtime.qmd#steady-state-lagtime-of-a-full-interval-or-longer)): the pulse lands on the record
   itself, so the record carries the steady-state *peak* and decays from there with
   no intervening pulse before the real arrival. Clamping is also the only choice
   that is continuous in `ALAG`, which matters whenever the lagtime is estimated —

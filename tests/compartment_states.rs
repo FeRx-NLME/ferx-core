@@ -2413,70 +2413,243 @@ fn derived_integral_on_a_model_time_ode_rhs_is_finite() {
     }
 }
 
-/// #1580: a closed-form transit subject its ODE twin serves (an infusion) has no states in
-/// the closed form's `[depot, central]` layout. Its `[derived]` compartment reads, per-obs
-/// and on the integral grid, are NaN with `W_DERIVED_CMT_TWIN_ANALYTICAL` — not the twin's
-/// central amount under the name `depot` — while a closed-form subject keeps finite ones.
-#[test]
-fn twin_served_transit_subject_reads_nan_compartments() {
-    const MODEL: &str = "
+/// A closed-form transit model, 1-cpt or 2-cpt, with `[derived]` reads of every compartment and
+/// grid integrals of `depot` and `central` over `[0, 8]`.
+fn transit_derived_model(two_cpt: bool) -> String {
+    let (thetas, extra, pk) = if two_cpt {
+        (
+            "  theta TVQ(8.0, 0.1, 100.0)\n  theta TVV2(80.0, 5.0, 900.0)\n",
+            "  Q  = TVQ\n  V2 = TVV2\n",
+            "pk two_cpt_transit(cl=CL, v1=V, q=Q, v2=V2, n=NTR, mtt=MTT)",
+        )
+    } else {
+        ("", "", "pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)")
+    };
+    format!(
+        "
 [parameters]
   theta TVCL(5.0, 0.1, 100.0)
   theta TVV(50.0, 5.0, 500.0)
-  omega ETA_CL ~ 0.09
+{thetas}  omega ETA_CL ~ 0.09
   sigma PROP ~ 0.15 (sd)
 
 [individual_parameters]
   CL = TVCL * exp(ETA_CL)
   V  = TVV
-  NTR = 3.0
-  MTT = 1.0
+{extra}  NTR = 2.4
+  MTT = 1.5
 
 [structural_model]
-  pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)
+  {pk}
 
 [error_model]
   DV ~ proportional(PROP)
 
 [derived]
   DEP = depot
-  AUC = integral(central, from=0, to=8, step=0.1)
+  CEN = central
+  AUC_DEP = integral(depot, from=0, to=8, step=0.1)
+  AUC_CEN = integral(central, from=0, to=8, step=0.1)
 
 [fit_options]
   method     = focei
   maxiter    = 0
   covariance = false
-";
-    let parsed =
-        ferx_core::parser::model_parser::parse_full_model(MODEL).expect("model must parse");
-    let model = parsed.model;
-    let times = vec![0.5, 1.0, 2.0, 4.0, 8.0];
-    let dv = vec![0.3, 1.1, 1.6, 1.3, 0.7];
-    let pop = Population {
-        covariate_names: vec![],
-        dv_column: "DV".into(),
-        input_columns: vec![],
-        exclusions: None,
-        warnings: vec![],
-        subjects: [(0.0, "bolus"), (200.0, "infusion")]
-            .map(|(rate, id)| {
-                let dose = DoseEvent::new(0.0, 100.0, 1, rate, false, 0.0);
-                common::subject(id, vec![dose], times.clone(), dv.clone(), vec![2; 5])
+"
+    )
+}
+
+/// #3179: a closed-form transit subject its ODE twin serves (an `SS=1` dose, an infusion)
+/// gets the twin's states in the closed form's `[depot, central(, peripheral)]` layout —
+/// `depot` the undelivered kernel mass, central and peripheral as concentrations — and they
+/// equal the closed form's own states on a subject it can serve with the same input:
+///
+/// * the `SS=1` dose (`II = 2`, short enough that earlier pulses are still absorbing) against
+///   an explicit train of 201 boluses ending at the same record (the dropped tail is
+///   `e^{−0.1·402}` of the central amount);
+/// * the 2 h infusion against 4000 boluses at the window's midpoints (the midpoint rule's
+///   error is `O(h²)`, `h = 5e-4`).
+///
+/// Realised worst relative gap, over every state of both models (macOS arm64): depot 4.3e-8,
+/// central 2.5e-5, peripheral 8.9e-6 (the twin's integrator tolerance on the `SS=1` run-in);
+/// the bounds 1e-6 and 2e-4 keep ≥ 8× headroom. Dropping the `/ V` (or
+/// `/ V2`) is off by the volume; dropping the `SS=1` train's earlier pulses from `depot`, or
+/// reading an infusion's depot as a bolus's, misses by ≥ 10 %.
+#[test]
+fn twin_served_transit_states_match_the_closed_form() {
+    let obs = [0.0, 0.5, 1.0, 2.0, 3.0, 4.0, 8.0, 11.5];
+    // An interval shorter than the kernel's tail, so earlier pulses are still in the depot.
+    let ii = 2.0;
+    let ss_obs = [0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.9];
+    let t0 = 200.0 * ii;
+    let ss_twin = {
+        let dose = DoseEvent::new(t0, 100.0, 1, 0.0, true, ii);
+        common::subject("ss", vec![dose], ss_obs.map(|t| t0 + t).to_vec(), vec![1.0; 8], vec![2; 8])
+    };
+    let ss_oracle = {
+        let doses = (0..=200).map(|k| DoseEvent::new(k as f64 * ii, 100.0, 1, 0.0, false, 0.0));
+        common::subject(
+            "ss_o",
+            doses.collect(),
+            ss_twin.obs_times.clone(),
+            vec![1.0; 8],
+            vec![2; 8],
+        )
+    };
+    let inf_twin = {
+        let dose = DoseEvent::new(0.0, 100.0, 1, 50.0, false, 0.0);
+        common::subject("inf", vec![dose], obs.to_vec(), vec![1.0; 8], vec![2; 8])
+    };
+    let inf_oracle = {
+        let k = 4000;
+        let h = 2.0 / k as f64;
+        let doses = (0..k)
+            .map(|i| DoseEvent::new((i as f64 + 0.5) * h, 100.0 / k as f64, 1, 0.0, false, 0.0));
+        common::subject("inf_o", doses.collect(), obs.to_vec(), vec![1.0; 8], vec![2; 8])
+    };
+    let mut worst = [0.0_f64; 3];
+    for two_cpt in [false, true] {
+        let model = parse_model_string(&transit_derived_model(two_cpt)).expect("model must parse");
+        let theta = &model.default_params.theta;
+        for (twin, oracle) in [(&ss_twin, &ss_oracle), (&inf_twin, &inf_oracle)] {
+            assert!(model.effective_for(twin).ode_spec.is_some(), "{} is twin-served", twin.id);
+            assert!(model.effective_for(oracle).ode_spec.is_none(), "{} is closed-form", oracle.id);
+            let (ipred, got) =
+                ferx_core::pk::compute_predictions_with_states(&model, twin, theta, &[0.0]);
+            let (_, want) =
+                ferx_core::pk::compute_predictions_with_states(&model, oracle, theta, &[0.0]);
+            assert_eq!(got.len(), obs.len(), "{}: one state row per observation", twin.id);
+            for (j, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    g.len(),
+                    if two_cpt { 3 } else { 2 },
+                    "{}: the closed form's layout",
+                    twin.id
+                );
+                assert_eq!(g.len(), w.len());
+                // central is what IPRED reads.
+                assert!(
+                    (g[1] - ipred[j]).abs() <= 1e-12 * ipred[j],
+                    "{}: {g:?} vs {}",
+                    twin.id,
+                    ipred[j]
+                );
+                for (i, (&a, &b)) in g.iter().zip(w).enumerate() {
+                    assert!(a.is_finite() && b >= 0.0, "{} obs {j} state {i}: {a} vs {b}", twin.id);
+                    // Before the infusion starts both are exactly 0.
+                    let rel = if b == 0.0 { a.abs() } else { (a - b).abs() / b };
+                    assert!(rel.is_finite(), "non-finite gap {rel}");
+                    worst[i] = worst[i].max(rel);
+                    let tol = if i == 0 { 1e-6 } else { 2e-4 };
+                    assert!(
+                        rel < tol,
+                        "{} (two_cpt {two_cpt}) obs {j} state {i}: twin {a} vs closed form {b} \
+                         (rel {rel:e})",
+                        twin.id
+                    );
+                }
+            }
+        }
+    }
+    eprintln!("worst relative gap [depot, central, peripheral]: {worst:?}");
+}
+
+/// #3179: the `[derived]` grid integrals of a twin-served transit subject map the twin's
+/// states as the per-observation reads do — for subjects whose observations take one dense
+/// pass (an `SS=1` dose, an infusion) and for ones on the twin's event-driven walk (a `CL`
+/// that reads `TIME`, which before #3179 read `NaN`). The grid always reads the walk, on each
+/// readout's side. With an observation at every grid point, each grid trapezoid equals the
+/// trapezoid of the per-observation column; `CEN` is the sdtab `IPRED`; nothing is warned.
+/// Realised worst relative gap (macOS arm64): 1.8e-7 where the observations took the dense
+/// pass (two integrations at the default tolerances; bound 2e-6) and 0 where they took the
+/// walk too (a readout at a record time reads the walk's own state there; bound 1e-12). A bolus
+/// recorded at the window's end is outside the integral (its right end is the left limit,
+/// review 2), though the observation there counts it; the 100 it adds is 3 % of the depot AUC.
+/// Dropping the grid side's `/ V` or its `depot` misses by the volume, or by the whole depot
+/// AUC.
+#[test]
+fn twin_served_transit_grid_integrals_agree_with_the_per_obs_reads() {
+    let plain = transit_derived_model(false);
+    let time =
+        plain.replace("CL = TVCL * exp(ETA_CL)", "CL = TVCL * exp(ETA_CL) * (1 + 0.05 * TIME)");
+    let times: Vec<f64> = (0..=80).map(|k| k as f64 * 0.1).collect();
+    let dv: Vec<f64> = times.iter().map(|t| 1.0 + 0.1 * t).collect();
+    let n = times.len();
+    let ss = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0)];
+    let infusion = vec![DoseEvent::new(0.0, 100.0, 1, 50.0, false, 0.0)];
+    // A bolus recorded at the window's right end, `to = 8`, where the grid reads the left limit
+    // (review 2): the observation there counts it, the integral must not.
+    let mut at_end = infusion.clone();
+    at_end.push(DoseEvent::new(8.0, 100.0, 1, 0.0, false, 0.0));
+    let mut worst = [0.0_f64; 2];
+    for (src, regimens, slot) in [
+        (&plain, vec![ss, infusion.clone(), at_end.clone()], 0),
+        (&time, vec![infusion, at_end], 1),
+    ] {
+        let parsed =
+            ferx_core::parser::model_parser::parse_full_model(src).expect("model must parse");
+        let model = parsed.model;
+        let subjects: Vec<_> = regimens
+            .into_iter()
+            .enumerate()
+            .map(|(i, doses)| {
+                common::subject(&i.to_string(), doses, times.clone(), dv.clone(), vec![2; n])
             })
-            .into(),
-    };
-    let mut opts = parsed.fit_options;
-    opts.verbose = false;
-    let result = fit(&model, &pop, &model.default_params, &opts).expect("fit must not error");
-    let col = |i: usize, name: &str| {
-        let sr = &result.subjects[i];
-        sr.extra_columns.iter().find(|(n, _)| n == name).expect("column").1.clone()
-    };
-    assert!(col(0, "DEP").iter().chain(&col(0, "AUC")).all(|x| x.is_finite()));
-    assert!(col(1, "DEP").iter().chain(&col(1, "AUC")).all(|x| x.is_nan()));
-    assert!(
-        result.warnings.iter().any(|w| w.starts_with("W_DERIVED_CMT_TWIN_ANALYTICAL")),
-        "{:?}",
-        result.warnings
-    );
+            .collect();
+        let dosed_at_end: Vec<bool> =
+            subjects.iter().map(|s| s.doses.iter().any(|d| d.time == 8.0)).collect();
+        for sub in &subjects {
+            assert!(model.effective_for(sub).ode_spec.is_some(), "the twin serves {}", sub.id);
+        }
+        let pop = Population {
+            covariate_names: vec![],
+            dv_column: "DV".into(),
+            input_columns: vec![],
+            exclusions: None,
+            warnings: vec![],
+            subjects,
+        };
+        let mut opts = parsed.fit_options;
+        opts.verbose = false;
+        let result = fit(&model, &pop, &model.default_params, &opts).expect("fit must not error");
+        assert!(
+            !result.warnings.iter().any(|w| w.starts_with("W_DERIVED_CMT")),
+            "{:?}",
+            result.warnings
+        );
+        for (sr, &end_dose) in result.subjects.iter().zip(&dosed_at_end) {
+            let col = |name: &str| {
+                sr.extra_columns.iter().find(|(c, _)| c == name).expect("column").1.clone()
+            };
+            for (c, ip) in col("CEN").iter().zip(&sr.ipred) {
+                assert!((c - ip).abs() <= 1e-12 * ip.abs(), "{}: CEN {c} vs IPRED {ip}", sr.id);
+            }
+            for (read, auc) in [("DEP", "AUC_DEP"), ("CEN", "AUC_CEN")] {
+                let mut r = col(read);
+                assert!(
+                    r.iter().all(|x| x.is_finite()) && r.iter().any(|&x| x > 0.0),
+                    "{}: {read}",
+                    sr.id
+                );
+                if end_dose && read == "DEP" {
+                    // The observation at 8 holds the new dose (F = 1); the grid's left limit
+                    // there does not.
+                    let jump = r[n - 1] - r[n - 2];
+                    assert!(jump > 90.0, "{}: the dose at 8 must be in DEP there: {jump}", sr.id);
+                    r[n - 1] -= 100.0;
+                }
+                let trapz: f64 = r.windows(2).map(|w| 0.05 * (w[0] + w[1])).sum();
+                let grid = col(auc)[0];
+                let rel = (grid - trapz).abs() / trapz;
+                assert!(rel.is_finite(), "non-finite gap {rel}");
+                worst[slot] = worst[slot].max(rel);
+                assert!(
+                    rel < [2e-6, 1e-12][slot],
+                    "{} {auc}: grid {grid} vs per-obs trapezoid {trapz} (rel {rel:e})",
+                    sr.id
+                );
+            }
+        }
+    }
+    eprintln!("worst grid vs per-obs relative gap [dense pass, walk]: {worst:?}");
 }

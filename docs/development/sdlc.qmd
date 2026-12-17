@@ -265,13 +265,13 @@ after each major feature) and not yet on GitHub — a known gap to formalize.
 
 | Workflow | Trigger | Jobs |
 |----------|---------|------|
-| `ci.yml` | PR, merge queue, push to `main` | `Check` (compile-only, incl. the `survival` / `markov` / `slow-tests` feature combos), `Tests + coverage (core k/6)` (`--tests --features ci` split over six runners by `tools/ci-test-shard.py` — integration binaries whole, the lib unit tests by module, #2167; instrumented on `--profile ci-cov` — runs the Tier-1/2 suite with the `debug_assert!` guards live), `Tests + coverage (core)` (uploads the six shard reports as the one patch-coverage report), `Tests + coverage (TTE/CTMM endpoints k/4)` (`--features ci,markov,nn`: the lib unit tests and only the endpoint test binaries of `tools/ci-endpoint-tests.txt`, split the same way), `Tests + coverage (TTE/CTMM endpoints)` (uploads those four reports as one), `Tests (release semantics)` (`--lib` on the **`ci-fast`** profile, so the guards are compiled out and release overflow semantics are exercised — see below), `Clippy`, `Format`, `Public API baseline` (diffs `api/ferx-core-public-api.txt`), `Changelog` (validates `changelog.d/` fragments); **`Tests + coverage (full, slow-tests)`** on weekly schedule / manual |
-| `changelog.yml` | PR, incl. label changes | `Changelog fragment` — a PR touching user-facing source must add a `changelog.d/` fragment or carry the `no-changelog` label |
+| `ci.yml` | PR, merge queue, push to `main` or `release-*` | `Check` (compile-only, incl. the `survival` / `markov` / `slow-tests` feature combos), `Tests + coverage (core k/6)` (`--tests --features ci` split over six runners by `tools/ci-test-shard.py` — integration binaries whole, the lib unit tests by module, #2167; instrumented on `--profile ci-cov` — runs the Tier-1/2 suite with the `debug_assert!` guards live), `Tests + coverage (core)` (uploads the six shard reports as the one patch-coverage report), `Tests + coverage (TTE/CTMM endpoints k/4)` (`--features ci,markov,nn`: the lib unit tests and only the endpoint test binaries of `tools/ci-endpoint-tests.txt`, split the same way), `Tests + coverage (TTE/CTMM endpoints)` (uploads those four reports as one), `Tests (release semantics)` (`--lib` on the **`ci-fast`** profile, so the guards are compiled out and release overflow semantics are exercised — see below), `Clippy`, `Format`, `Public API baseline` (diffs `api/ferx-core-public-api.txt`), `Changelog` (validates `changelog.d/` fragments); **`Tests + coverage (full, slow-tests)`** on weekly schedule / manual |
+| `changelog.yml` | PR into `main` or `release-*`, incl. label changes | `Changelog fragment` — a PR touching user-facing source must add a `changelog.d/` fragment or carry the `no-changelog` label |
 | `slow-tests.yml` | nightly 06:00 UTC, Sundays 07:00 UTC (`full-nn`), manual, push to `main` touching the suite's inputs | Tier-3 fits to convergence on `--profile ci-test`: `Slow regression tests (core k/4)` (the whole workspace suite split over four runners by `tools/ci-test-shard.py`, #2182), `Slow regression tests (core)` (the one verdict over the four shards), `Slow regression tests (nn)` (the lib unit tests and `tools/slow-nn-tests.txt` with `nn` on), `Slow regression tests (nn test set)`; on Sundays `full-nn k/4` instead — see [Slow tests, sharded](#slow-tests-sharded) |
 | `golden-fits.yml` | nightly 04:30 UTC, manual | `Golden fit set (Linux)`: the reference models of `tools/golden-fits/models.tsv` fitted at the last release and at head, diffed into the job summary; report-only until 2026-12-07, then fails outside the measured band — see [Golden fit set](golden-fits.qmd) |
 | `peak-memory.yml` | nightly 05:00 UTC, manual | `Peak memory (Linux)`: the shipped (`--release`, mimalloc) `ferx` binary's peak RSS on the synthetic 9-state stiff ODE probe `tools/peak-memory/stiff_pkpd.ferx`, for one evaluation and a short fit with the covariance step; fails on growth beyond 25 % over `tools/peak-memory/baseline.json` — see [Peak-memory probe](peak-memory.qmd) |
 | `mutants.yml` | nightly 01:30 UTC, manual | cargo-mutants over the previous UTC day's merges to `main`: `Plan mutants`, `Mutants (k/N)` (N sized from the selection), `Mutants summary` (survivors as `file:line` + mutation in the job summary; an untested tail goes to a follow-up pass on the same commit); report-only — see [Nightly mutants](#nightly-mutants) |
-| `docs.yml` | push to `main` touching `docs/**` | `quarto render` → deploy to `gh-pages` |
+| `docs.yml` | push to `main` or `release-*` touching `docs/**` | `quarto render` → deploy to `gh-pages` (from `main` only) |
 | `release.yml` | tag `v*` or manual | GitHub release with generated notes |
 
 > Note: `RAYON_NUM_THREADS=1` is pinned in CI so cargo owns the test
@@ -704,8 +704,8 @@ Trunk-based, so a release is a **tag on `main`**:
    cargo publish --workspace --exclude docs-lint --dry-run   # then without --dry-run
    ```
 
-   Cargo publishes `ferx-core` → `ferx-tools` → `ferx-search` → `ferx-cli` in
-   dependency order. `ferx-search` is LGPL-3.0-or-later, the others MIT (#3183);
+   Cargo publishes `ferx-model` → `ferx-core` → `ferx-tools` → `ferx-search` → `ferx-cli` in
+   dependency order. `ferx-model` shares `ferx-core`'s version (#3041). `ferx-search` is LGPL-3.0-or-later, the others MIT (#3183);
    `tools/preflight.sh licenses` checks that each tarball carries its texts.
    A published version can be yanked but never replaced, so check the dry-run's
    file list (`cargo package -p <crate> --list`) first.
@@ -731,10 +731,59 @@ form. User-facing breaking changes also carry **migration notes** (PR template).
 
 **Distribution.** Releases are **GitHub releases** built by `release.yml` on
 each `vX.Y.Z` tag. Since `0.4.0`, `ferx-core`, `ferx-tools` and `ferx-cli` are
-also published to **crates.io** (step 5 above), joined by `ferx-search` from
+also published to **crates.io** (step 5 above), joined by `ferx-model` and `ferx-search` from
 0.5.0; `docs-lint` and `patterns-lint` are `publish = false`. ferx-r is installed from source / GitHub (`R CMD INSTALL`, e.g.
 `remotes::install_github`). If we later publish to a CRAN-style channel, add
 that step here.
+
+### 9.1 Release branches {#release-branches}
+
+A release can be stabilised on a `release-X.Y.Z` branch cut from `main` (first
+for 0.5.0, #3402) that takes bug fixes by PR while `main` moves on. The gates
+follow it (#3616; `tests/ci_release_branches.rs` pins the triggers):
+
+- `ci.yml`, `changelog.yml` and `cli-platforms.yml` run on PRs into
+  `release-*` as on `main`, and `ci.yml` on pushes to it. The fragment check
+  diffs against the tip of the PR's own base (`HEAD^1` of the merge commit),
+  so a PR into `release-0.5.0` is compared with `release-0.5.0`, not `main`.
+- `docs.yml` renders the site on a push to `release-*` but deploys from
+  `main` only.
+- The scheduled suites run on the default branch only. On a release branch,
+  dispatch them by hand before tagging and after a fix that can move numbers:
+
+  ```bash
+  gh workflow run slow-tests.yml  --ref release-0.5.0   # -f leg=full-nn for the nn shards
+  gh workflow run golden-fits.yml --ref release-0.5.0
+  gh workflow run peak-memory.yml --ref release-0.5.0
+  ```
+
+- The `release-protection` ruleset gives `release-*` the rules of
+  `main-protection` (no deletion or force push, PR required, the same required
+  checks), except the merge queue, which GitHub refuses on a wildcard branch
+  pattern. A release branch takes few PRs, so it does without the queue. The
+  ruleset was created once (id 29612736) from the live `main-protection`, so
+  the two did not start out different; to recreate it:
+
+  ```bash
+  gh api repos/FeRx-NLME/ferx-core/rulesets/16547557 \
+    | jq '{name: "release-protection", target, enforcement,
+           rules: [.rules[] | select(.type != "merge_queue")],
+           bypass_actors: [(.bypass_actors // [])[] | .actor_id //= 1],
+           conditions: {ref_name: {include: ["refs/heads/release-*"], exclude: []}}}' \
+    | gh api -X POST repos/FeRx-NLME/ferx-core/rulesets --input -
+  ```
+
+  Run it as a repository admin: for anyone else the API returns
+  `bypass_actors: null`, and the copy would drop the admin bypass. A change to
+  `main-protection`'s required checks must be made to both.
+- ferx-r gets a matching `release-X.Y.Z` branch whose `src/rust/Cargo.toml`
+  takes the three crates with `branch = "release-X.Y.Z"`, its lock bumped by
+  `tools/update-ferx-core-lock.sh`. For 0.5.0 this waits for ferx-core's
+  branch to be cut (#3636).
+
+With a release branch, the `vX.Y.Z` tag goes on that branch (`release.yml`
+triggers on the tag from any branch), and the branch is then merged back into
+`main`; fragments assembled on the branch must not be re-added on `main`.
 
 ---
 

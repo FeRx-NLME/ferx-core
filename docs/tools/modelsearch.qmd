@@ -213,6 +213,24 @@ two-compartment lagged candidate and its hand-written twin agree on
 `predict()` bit for bit and on the evaluated objective bit for bit
 (`crates/ferx-search/tests/modelsearch_end_to_end.rs`).
 
+### A candidate's compartment numbers are its own
+
+The same `CMT` names a different compartment in the IV and oral
+families: CMT 2 is central under `one_cpt_oral` and the peripheral under
+`two_cpt_iv`. A search that crosses absorption families
+(`ABSORPTION([INST,FO])`) therefore reports
+[`W_OBS_CMT_NOT_PREDICTED`](../file-formats/check-report.qmd#observation-compartments)
+on the candidates whose numbering puts the data's observation compartment
+somewhere other than central, whichever way the data are labelled. On
+`warfarin.csv` (observations on CMT 2) that is the `INST` candidate with a
+peripheral. The warning is true of that candidate: NONMEM would read
+those rows from its peripheral. ferx fits them as central concentrations,
+like every other candidate, so the objective, the ranking and the
+penalties are unchanged. The search result does not carry candidates' fit
+warnings: a fit or `ferx check --data` of the candidate's model reports it.
+`a_cross_family_search_reports_the_depot_finding_on_the_candidates_it_concerns`
+pins which candidates' models report it.
+
 ## The `[odes]` candidates
 
 Three of the MFL values have no analytic `pk` template at all:
@@ -349,8 +367,7 @@ deduplicated (the same canonical text as an earlier one) is seeded from its
 representative's fit, and carries that fit out if it wins; a candidate that
 produced no fit at all extends with its own initial estimates, and the
 notes say so; and a `--resume` row whose cached `fits/<hash>.json` is
-missing or unreadable is an error naming the row and the fix (refit
-without `--resume`) rather than a search that quietly continues from the
+missing or unreadable is refitted (#3421) rather than continued from the
 file's initials.
 
 The `seconds` column is deliberate. The analytic templates cost about the

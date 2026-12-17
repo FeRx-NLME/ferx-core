@@ -109,8 +109,9 @@ const ODE_IOV: &str = "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  \
     V  = TVV\n[structural_model]\n  ode(obs_cmt=central, states=[central])\n[odes]\n  \
     d/dt(central) = -CL/V * central\n[error_model]\n  DV ~ proportional(PROP)\n";
 
-/// `E_SIMULATE_HORIZON` (the `SimulateOptions` value), `E_PROPENSITY_INPUT` and
-/// `E_PARAM_SHAPE` on a missing Ω~IOV~ — the rows with no endpoint feature.
+/// `E_SIMULATE_HORIZON` (the `SimulateOptions` value), `E_PROPENSITY_INPUT`,
+/// `E_PARAM_SHAPE` on a missing Ω~IOV~ and `E_NPDE_INPUT` — the rows with no endpoint
+/// feature.
 #[test]
 fn simulate_option_and_input_refusals_carry_their_codes() {
     let iv = parse_model_string(ONE_CPT_IV).expect("parse");
@@ -243,6 +244,21 @@ fn simulate_option_and_input_refusals_carry_their_codes() {
              dataset instead",
         ),
         row(
+            "npde, nsim = 0 (#3573)",
+            crate::stats::npde::compute_npde_npd(
+                &iv,
+                &population_of(vec![observed("1", &[1.0])], &[]),
+                p,
+                0,
+                Some(1),
+                None,
+                None,
+            ),
+            "E_NPDE_INPUT",
+            None,
+            "compute_npde_npd: `nsim` must be at least 1.",
+        ),
+        row(
             "Ω_IOV missing (#1019)",
             simulate(&iov, &population_of(vec![observed("1", &[1.0])], &[]), &no_iov, 1),
             "E_PARAM_SHAPE",
@@ -323,7 +339,7 @@ fn tte_simulation_refusals_carry_their_codes() {
             Some("event_model"),
             "RTTE simulation supports one recurrent stream per subject, but subject '4' \
              has RTTE endpoints on multiple CMTs ({2, 3}); multi-cause RTTE simulation is \
-             a later slice",
+             not supported",
         ),
         row(
             "RTTE beside a single-event cause",
@@ -339,7 +355,7 @@ fn tte_simulation_refusals_carry_their_codes() {
             "E_TTE_NOT_SIMULATABLE",
             Some("event_model"),
             "RTTE simulation does not support EVID=3/4 resets (a reset would disturb the \
-             hazard clock mid-stream; selective per-state reset is a later slice); \
+             hazard clock mid-stream); \
              subject '4' has resets",
         ),
         row(
@@ -358,8 +374,7 @@ fn tte_simulation_refusals_carry_their_codes() {
             "E_TTE_NOT_SIMULATABLE",
             Some("event_model"),
             "ODE-accumulated TTE simulation does not support EVID=3/4 resets (a full \
-             reset zeros the cumulative hazard mid-flight; selective per-state reset is a \
-             later slice); subject '4' has resets",
+             reset zeros the cumulative hazard mid-flight); subject '4' has resets",
         ),
         row(
             "ODE-accumulated TTE, left truncated",
@@ -367,8 +382,8 @@ fn tte_simulation_refusals_carry_their_codes() {
             "E_TTE_NOT_SIMULATABLE",
             Some("event_model"),
             "ODE-accumulated TTE simulation does not support left truncation \
-             (entry_time=2 for subject '4'); conditional sampling past entry is a \
-             deferred follow-up",
+             (entry_time=2 for subject '4'); conditional sampling past entry is \
+             not supported for a drug-driven hazard",
         ),
         row(
             "horizon below an entry time",
@@ -425,7 +440,7 @@ fn tte_simulation_refusals_carry_their_codes() {
             Some("event_model"),
             "RTTE simulation supports one recurrent stream per subject, but subject '4' \
              has RTTE endpoints on multiple CMTs ({2, 3}); multi-cause RTTE simulation is \
-             a later slice",
+             not supported",
         ),
     ]);
 }
@@ -444,20 +459,98 @@ fn ctmm_refusals_carry_their_code() {
             predict(&model, &pop, p),
             "E_CTMM_UNSUPPORTED",
             Some("markov_model"),
-            "predict() does not support a [markov_model] (CTMM) endpoint yet, and this \
+            "predict() does not support a [markov_model] (CTMM) endpoint, and this \
              population has no continuous observations either — so the call would return \
-             an empty vec rather than an occupancy π(t). State-occupancy prediction is a \
-             later slice (#820).",
+             an empty vec rather than an occupancy π(t). State-occupancy prediction is not \
+             supported (#820).",
         ),
         row(
             "simulate, CTMM",
             simulate(&model, &pop, p, 1),
             "E_CTMM_UNSUPPORTED",
             Some("markov_model"),
-            "simulate()/predict() does not support a [markov_model] (CTMM) endpoint yet — \
+            "simulate() does not support a [markov_model] (CTMM) endpoint — \
              its discrete-state trajectory has no simulation path, so the Gaussian \
              emitter would produce meaningless all-zero observations. CTMM simulation is \
-             a later slice.",
+             not supported (#820).",
+        ),
+    ]);
+}
+
+/// `E_DTMM_UNSUPPORTED` from the entry points with no DTMM path (#3319): `predict()` with no
+/// continuous row (pinned with its text in `tests/dtmm_nonmem_anchor.rs`), `simulate()` with
+/// IOV, and a `[simulation]` design. And a template record `fit()` refuses is
+/// `E_CTMM_RECORDS` from `simulate()` and `predict_categorical()`, not a dropped chain.
+#[cfg(feature = "markov")]
+#[test]
+fn dtmm_refusals_carry_their_code() {
+    let src = std::fs::read_to_string("examples/dtmm_2state.ferx").expect("example");
+    let model = parse_model_string(&src).expect("parse");
+    let iov = parse_model_string(
+        &src.replace("omega ETA_SA ~ 0.3", "omega ETA_SA ~ 0.3\n  kappa K_AS ~ 0.04"),
+    )
+    .expect("parse");
+    assert_eq!(iov.n_kappa, 1);
+    let pop = population_of(vec![Subject { id: "1".to_string(), ..Default::default() }], &[]);
+    let state = |time: f64, state: usize| crate::types::ObsRecord::DiscreteState {
+        time,
+        raw_time: time,
+        state,
+        cmt: 5,
+    };
+    let bad = population_of(
+        vec![Subject {
+            id: "1".to_string(),
+            obs_records: vec![state(0.0, 0), state(1.0, 7)],
+            covariates: std::collections::HashMap::from([("DOSE".to_string(), 0.0)]),
+            ..Default::default()
+        }],
+        &["DOSE"],
+    );
+    let f = tempfile::Builder::new().suffix(".ferx").tempfile().unwrap();
+    std::fs::write(
+        f.path(),
+        format!(
+            "{src}\n[simulation]\n  n_subjects = 2\n  dose_amt = 0\n  dose_cmt = 1\n  \
+             times = [1, 2]\n"
+        ),
+    )
+    .unwrap();
+    const RECORDS: &str = "[markov_model] cmt = 5: observed DV 7 is not one of the declared \
+                           states [0, 1]. Every DV value on a [markov_model] CMT must match a \
+                           `states` code.";
+    check_rows(vec![
+        row(
+            "simulate, DTMM with IOV",
+            simulate(&iov, &pop, &iov.default_params, 1),
+            "E_DTMM_UNSUPPORTED",
+            Some("markov_model"),
+            "simulate() does not support a [markov_model] `type = dtmm` endpoint together with \
+             inter-occasion variability ([iov] / κ): its transition probabilities are evaluated \
+             with per-subject (BSV) η only, so κ would be ignored.",
+        ),
+        row(
+            "run_model_simulate, DTMM",
+            crate::api::run_model_simulate(f.path().to_str().unwrap()),
+            "E_DTMM_UNSUPPORTED",
+            Some("markov_model"),
+            "[simulation]: a [markov_model] `type = dtmm` endpoint cannot be simulated from a \
+             synthetic design — its chain starts at each subject's first observed state, which \
+             a [simulation] block does not give. Simulate on a dataset (--data) instead.",
+        ),
+        row(
+            "simulate, undeclared DTMM code",
+            simulate(&model, &bad, &model.default_params, 1),
+            "E_CTMM_RECORDS",
+            Some("markov_model"),
+            RECORDS,
+        ),
+        row(
+            "predict_categorical, undeclared DTMM code",
+            crate::api::predict_categorical(&model, &bad, &model.default_params),
+            "E_CTMM_RECORDS",
+            Some("markov_model"),
+            RECORDS,
         ),
     ]);
 }
@@ -593,8 +686,8 @@ fn adaptive_refusals_carry_their_codes() {
             from_spec(&iv, &pop, &none, seeded()),
             "E_ADAPTIVE_UNSUPPORTED",
             None,
-            "simulate_adaptive_from_spec: [adaptive_dosing] requires an ODE model (the \
-             analytical engine is a follow-up)",
+            "simulate_adaptive_from_spec: [adaptive_dosing] requires an ODE model (an \
+             analytical `pk` model is not supported)",
         ),
         row(
             "from_spec, spec invariant (no assay_cmt)",

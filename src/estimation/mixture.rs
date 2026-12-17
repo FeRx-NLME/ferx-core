@@ -20,6 +20,8 @@
 //!
 //! Cost is ≈ K× the inner loop (K EBE searches per subject per outer iteration).
 //! Parallelising across (subject × class) is a later optimisation (#977 risks).
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use nalgebra::{DMatrix, DVector};
 
@@ -318,6 +320,9 @@ pub fn mixture_ofv(
 pub(crate) struct MixtureClassModes {
     /// Per-occasion κ̂ per class per subject (empty inner `Vec` without IOV).
     pub(crate) kappas: Vec<Vec<Vec<DVector<f64>>>>,
+    /// Per class per subject, [`EbeResult::iov_scan_moved`]: which subjects' `κ̂` the outer
+    /// cache hands on as a seed on ODE + IOV (#3386).
+    pub(crate) scan_moved: Vec<Vec<bool>>,
 }
 
 #[cfg(test)]
@@ -378,6 +383,7 @@ fn mixture_ofv_impl(
     // Per-occasion κ̂ per class per subject (#985). Empty inner `Vec` for a
     // non-IOV class; kept so the MIXEST class's κ can be carried into postfit.
     let mut kappas_by_class: Vec<Vec<Vec<DVector<f64>>>> = Vec::with_capacity(k);
+    let mut scan_moved_by_class: Vec<Vec<bool>> = Vec::with_capacity(k);
     let mut converged: Vec<Vec<bool>> = vec![vec![true; n]; k];
     let mut fallback: Vec<Vec<bool>> = vec![vec![false; n]; k];
     let mut nm_polished: Vec<Vec<bool>> = vec![vec![false; n]; k];
@@ -505,6 +511,7 @@ fn mixture_ofv_impl(
         let mut etas_c = Vec::with_capacity(n);
         let mut hmats_c = Vec::with_capacity(n);
         let mut kappas_c = Vec::with_capacity(n);
+        let mut scan_moved_c = Vec::with_capacity(n);
         for (i, (nll_i, ebe)) in solved.into_iter().enumerate() {
             nll[cls][i] = nll_i;
             fd_h_redone[cls][i] = ebe.fd_h_redone;
@@ -515,10 +522,12 @@ fn mixture_ofv_impl(
             etas_c.push(ebe.eta);
             hmats_c.push(ebe.h_matrix);
             kappas_c.push(ebe.kappas);
+            scan_moved_c.push(ebe.iov_scan_moved);
         }
         etas_by_class.push(etas_c);
         hmats_by_class.push(hmats_c);
         kappas_by_class.push(kappas_c);
+        scan_moved_by_class.push(scan_moved_c);
     }
 
     // Combine per subject via log-sum-exp; pick MIXEST for warm-start / postfit.
@@ -581,11 +590,17 @@ fn mixture_ofv_impl(
         pmix,
         mixest,
         etas_by_class,
-        ebe_stats: InnerLoopStats { n_unconverged, n_fallback, n_nm_polished, n_start_rejected },
+        ebe_stats: InnerLoopStats {
+            n_unconverged,
+            n_fallback,
+            n_nm_polished,
+            n_start_rejected,
+            iov_scan_moved: Vec::new(),
+        },
         n_fd_h_redone,
         class_nll,
     };
-    let modes = MixtureClassModes { kappas: kappas_by_class };
+    let modes = MixtureClassModes { kappas: kappas_by_class, scan_moved: scan_moved_by_class };
     (eval, modes)
 }
 
@@ -1476,6 +1491,8 @@ pub(crate) fn mixture_gradient_fd(
 #[cfg(test)]
 mod tests {
     use super::{any_contributing, combine_subject};
+    #[allow(unused_imports)]
+    use ferx_model::internal::*;
 
     mod merged_classes {
         use super::super::{
@@ -2257,7 +2274,10 @@ mod tests {
         // The class with the larger weight for subject 0: its term is live.
         let cls = if eval.pmix[0][0] >= eval.pmix[0][1] { 0 } else { 1 };
         assert!(eval.pmix[0][cls] > 0.1, "fixture: a live term");
-        let mut bad = super::MixtureClassModes { kappas: modes.kappas.clone() };
+        let mut bad = super::MixtureClassModes {
+            kappas: modes.kappas.clone(),
+            scan_moved: modes.scan_moved.clone(),
+        };
         assert!(bad.kappas[cls][0].len() >= 2, "fixture: several occasions");
         bad.kappas[cls][0].pop();
 
@@ -3062,7 +3082,7 @@ mod tests {
             // No recorder serves a model whose individual-parameter program is gone.
             let mut no_recorder =
                 crate::parser::model_parser::parse_model_string(MIX_PARITY_MODEL).unwrap();
-            no_recorder.indiv_param_partials.indiv_param_program = None;
+            *no_recorder.indiv_param_partials.indiv_param_program_mut() = None;
             assert!(!crate::sens::ode_provider::adjoint::recorder_in_scope(&no_recorder));
             assert_eq!(
                 call(&no_recorder, &warm, &opts).err(),
@@ -3535,7 +3555,7 @@ mod tests {
 
     #[test]
     fn mixture_replacement_warning_covers_every_optimizer() {
-        use crate::estimation::outer_optimizer::resolve_outer_optimizer;
+        use crate::estimation::outer_policy::resolve_outer_optimizer;
         use crate::types::Optimizer;
         const ALL_OPTIMIZERS: [Optimizer; 8] = [
             Optimizer::Auto,

@@ -108,6 +108,7 @@ fn derived_columns_use_the_fitted_mixture_class() {
     compute_extra_output_columns(
         &model,
         &population,
+        &population,
         &params.theta,
         &kappas,
         &mut subjects,
@@ -158,7 +159,15 @@ fn output_mixnum_column(
         None,
         false,
     );
-    compute_extra_output_columns(model, population, &params.theta, &kappas, &mut subjects, mixest);
+    compute_extra_output_columns(
+        model,
+        population,
+        population,
+        &params.theta,
+        &kappas,
+        &mut subjects,
+        mixest,
+    );
     let hits: Vec<_> = subjects[0]
         .extra_columns
         .iter()

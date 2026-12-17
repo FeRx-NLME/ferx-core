@@ -43,11 +43,12 @@
 //! `bloq_method = drop` a flagged row was fitted as an ordinary observation at
 //! its `DV`, so it is scored as one and does not void its subject's NPDE
 //! (#1499). M3/BLQ needs the predictive-CDF variant and is out of scope here
-//! (issue #260).
+//! (issue #260; imputation is #3575); [`compute_npde_npd_diag`] counts the subjects
+//! it blanks in `W_NPDE_CENSORED_SUBJECTS` (#3573).
 //!
 //! NPDE also requires `K > n_obs` replicates per subject for a full-rank
 //! simulated covariance; with too few replicates the covariance is singular and
-//! NPDE is `NaN` (NPD is still computed).
+//! NPDE is `NaN` (NPD is still computed), counted in `W_NPDE_RANK_DEFICIENT`.
 //!
 //! ## Inter-occasion variability (IOV)
 //!
@@ -66,7 +67,10 @@
 //! (`FitResult::iov_occasion`) and the labels are derived here, as `fit()` derives
 //! them (#1980). A subject still carrying no label is scored at κ = 0, which
 //! [`compute_npde_npd_diag`] reports as `W_IOV_NO_OCCASIONS`.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
+use crate::propensity_match::MatchMethod;
 use crate::stats::special::normal_inv_cdf;
 use crate::types::{BloqMethod, CompiledModel, IovOccasionRule, ModelParameters, Population};
 use nalgebra::{DMatrix, DVector};
@@ -74,9 +78,7 @@ use rand::SeedableRng;
 use rand_distr::{Distribution, Normal};
 
 #[cfg(feature = "survival")]
-pub(crate) use super::npde_tte::fit_time_warnings;
-#[cfg(feature = "survival")]
-pub use super::npde_tte::{compute_tte_npde, TteNpde};
+pub use super::npde_tte::{compute_tte_npde, compute_tte_npde_for_fit, TteNpde};
 
 /// Seed used when the caller leaves `npde_seed` unset, so the diagnostic is
 /// reproducible across invocations.
@@ -143,7 +145,8 @@ pub struct SubjectNpde {
 /// `E_MISSING_COVARIATE`'s (#1763).
 /// An Ω or σ whose dimension is not the model's, or an Ω_IOV of the wrong
 /// dimension or on a model with no κ, is `E_PARAM_SHAPE`'s (#1764); an absent
-/// Ω_IOV is the κ = 0 fallback above.
+/// Ω_IOV is the κ = 0 fallback above. `nsim = 0` is `E_NPDE_INPUT` (#3573): with no
+/// replicate there is no reference distribution, and every score would be `NaN`.
 ///
 /// # Occasions
 ///
@@ -155,11 +158,24 @@ pub struct SubjectNpde {
 /// at κ = 0. `None`, `Some(Column)` or a model with no κ uses the population's
 /// labels as given. [`compute_npde_npd_diag`] also reports the subjects left
 /// without a label.
+///
+/// # Propensity-score matching
+///
+/// `match_method = Some(m)` matches the reference η to the subjects' posthoc η, as
+/// `SimulateOptions::match_method` does for a VPC (#396, #3388), for adaptively dosed
+/// data whose design carries η. The posthoc η come from one MAP pass at `params`, the
+/// pass the matched simulation runs; per replicate, one η per subject is drawn from
+/// N(0, Ω) on that replicate's own stream and assigned by `m` under the Ω Mahalanobis
+/// metric. Only η is matched: κ and ε are drawn as without matching, from the
+/// subject's stream. A FREM model is matched on its whole η, covariate η included.
+/// `None` is the unmatched reference, unchanged. Matching is refused with
+/// `E_PROPENSITY_INPUT` on a `[mixture]` model, an empty population, a subject with no
+/// observations or a non-finite `DV`; a non-finite posthoc η is an uncoded `Err`.
 pub fn compute_npde_npd(
     model: &CompiledModel, population: &Population, params: &ModelParameters, nsim: usize,
-    seed: Option<u64>, iov_occasion: Option<&IovOccasionRule>,
+    seed: Option<u64>, iov_occasion: Option<&IovOccasionRule>, match_method: Option<MatchMethod>,
 ) -> Result<Vec<SubjectNpde>, crate::diagnostics::EngineError> {
-    compute_npde_npd_diag(model, population, params, nsim, seed, iov_occasion)
+    compute_npde_npd_diag(model, population, params, nsim, seed, iov_occasion, match_method)
         .map(|(scores, _warnings)| scores)
 }
 
@@ -173,14 +189,24 @@ pub fn compute_npde_npd(
 ///   where the closed form clamps the dose-driven concentration to zero, so the reference
 ///   those subjects are scored against carries undosed profiles (#1928). One count per
 ///   call, of the replicates dosed before one of their observations.
+/// - `W_NPDE_CENSORED_SUBJECTS`: some subjects have a row censored under
+///   `bloq_method = m3`, so their NPDE and PWRES are `NaN` on every row (#3573).
+/// - `W_NPDE_RANK_DEFICIENT`: some subjects without a censored row have at least `nsim`
+///   observations, so their replicate covariance is singular and their NPDE and PWRES
+///   are `NaN` on every row (#3573).
 ///
 /// # Errors
 ///
 /// As [`compute_npde_npd`].
 pub fn compute_npde_npd_diag(
     model: &CompiledModel, population: &Population, params: &ModelParameters, nsim: usize,
-    seed: Option<u64>, iov_occasion: Option<&IovOccasionRule>,
+    seed: Option<u64>, iov_occasion: Option<&IovOccasionRule>, match_method: Option<MatchMethod>,
 ) -> Result<(Vec<SubjectNpde>, Vec<String>), crate::diagnostics::EngineError> {
+    if nsim == 0 {
+        return Err(crate::entry_refusals::npde_input(
+            "compute_npde_npd: `nsim` must be at least 1.",
+        ));
+    }
     // A model-side occasion rule's labels first (#1980), so the checks and the κ draw
     // below see them: `fit()` derives them on its own copy (`fitted_population`), and a
     // post-hoc caller re-reading the data has none.
@@ -262,6 +288,13 @@ pub fn compute_npde_npd_diag(
     // each replicate first draws the subject's class, keyed off `base_seed` (#2163), so the
     // reference is the fitted mixture's predictive distribution rather than class 1's.
     let classes = crate::api::SimClasses::new(model, params, base_seed)?;
+    // Propensity-score matching (#3388): replicate k's η are drawn as one pool for the
+    // whole population and assigned to subjects by their posthoc η, so the draws are
+    // made here, per replicate, before the per-subject walk reads them back.
+    let matched = match match_method {
+        Some(method) => Some(matched_etas(model, population, params, nsim, base_seed, method)?),
+        None => None,
+    };
     let scores = crate::pool::install_on_engine_pool(|| {
         crate::par::map(population.subjects.len(), |i| {
             let subject = &population.subjects[i];
@@ -322,15 +355,23 @@ pub fn compute_npde_npd_diag(
                 let params = class.params;
                 let ruv_mult = ruv_mult_by_class[class.index]
                     .get_or_insert_with(|| model.ruv_obs_mult(subject, &params.theta));
-                // η ~ N(0, Ω) via the Cholesky factor; pad zero kappas for IOV.
-                let z: Vec<f64> = (0..n_eta).map(|_| normal.sample(&mut rng)).collect();
-                let eta = class.eta_factor * DVector::from_column_slice(&z);
-                let mut eta_slice: Vec<f64> = eta.iter().copied().collect();
+                // Draw η from the model's prior, or use the replicate's matched draw
+                // (no draw from the subject's stream then); pad zero kappas for IOV.
+                let mut eta_slice = match &matched {
+                    Some(etas) => etas[k][i].as_slice().to_vec(),
+                    None => crate::stats::eta_density::draw_eta_latents(
+                        model,
+                        params,
+                        class.eta_factor,
+                        normal,
+                        &mut rng,
+                    ),
+                };
                 eta_slice.resize(n_eta + model.n_kappa, 0.0);
                 flip_flop.observe(model, subject, &params.theta, &eta_slice);
 
-                // IOV models (#734): one independent κ ~ N(0, Ω_IOV) per
-                // occasion through the occasion-aware `predict_iov`, mirroring
+                // IOV models (#734): κ from the model's prior per occasion or level group
+                // through the occasion-aware `predict_iov`, mirroring
                 // `simulate()`'s `emit_subject_rows` (#723). Holding κ at zero
                 // would leave the reference distribution without its
                 // inter-occasion component and over-disperse every score.
@@ -343,7 +384,14 @@ pub fn compute_npde_npd_diag(
                     Some((_, kappa_draw)) => {
                         let kappa_factor =
                             kappa_factor.as_ref().expect("kappa_factor is Some whenever iov is");
-                        let kappas = kappa_draw.draw(kappa_factor, normal, &mut rng);
+                        let kappas = kappa_draw.draw_effects(
+                            model,
+                            params,
+                            kappa_factor,
+                            normal,
+                            &mut rng,
+                            None,
+                        );
                         crate::pk::predict_iov(
                             model,
                             subject,
@@ -403,24 +451,162 @@ pub fn compute_npde_npd_diag(
                 }
             }
 
-            let npd =
-                npd_scores(&subject.observations, &subject.cens, &sims, model.bloq_in_force());
+            // Read once, on this worker: the `bloq_method` override is per thread, and the
+            // census below must see the value the scores were blanked under (#3573).
+            let bloq = model.bloq_in_force();
+            let npd = npd_scores(&subject.observations, &subject.cens, &sims, bloq);
             let Decorrelated { npde, pwres } =
-                npde_scores(&subject.observations, &subject.cens, &sims, model.bloq_in_force());
+                npde_scores(&subject.observations, &subject.cens, &sims, bloq);
             let epred = epred(&sims);
-            (SubjectNpde { npd, npde, epred, pwres }, flip_flop)
+            // The replicate count `npde_scores` blanked by, so the census cannot drift from it.
+            let voided = voided_reason(n_obs, &subject.cens, sims.ncols(), bloq);
+            (SubjectNpde { npd, npde, epred, pwres }, flip_flop, (n_obs, voided))
         })
     });
     let mut flip_flop = crate::api::SimulatedFlipFlopTally::default();
+    let mut census = Vec::with_capacity(scores.len());
     let scores: Vec<SubjectNpde> = scores
         .into_iter()
-        .map(|(score, tally)| {
+        .map(|(score, tally, subject)| {
             flip_flop.absorb(tally);
+            census.push(subject);
             score
         })
         .collect();
     warnings.extend(flip_flop.npde_reference_warning(model));
+    warnings.extend(voided_subject_warnings(&census, nsim));
     Ok((scores, warnings))
+}
+
+/// Why [`npde_scores`] left a subject with observations no NPDE or PWRES, for the two
+/// reasons a user can act on (#3573). The non-PD-after-jitter case has no remedy and is
+/// not counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Voided {
+    /// A row censored for this fit (`CENS != 0` under `bloq_method = m3`).
+    Censored,
+    /// No censored row, but `nsim <= n_obs`: a singular replicate covariance.
+    TooFewReplicates,
+}
+
+/// The [`Voided`] reason of a subject with `n_obs` observations, read with the same two
+/// predicates [`npde_scores`] blanks it by. A censored subject is `Censored` whatever its
+/// replicate count, since more replicates would not give it an NPDE. `None` when it
+/// keeps its NPDE or has no observations. `nsim = 0` never reaches it:
+/// [`compute_npde_npd_diag`] refuses it first.
+fn voided_reason(n_obs: usize, cens: &[i8], nsim: usize, bloq: BloqMethod) -> Option<Voided> {
+    if n_obs == 0 {
+        None
+    } else if bloq.has_censored_row(cens) {
+        Some(Voided::Censored)
+    } else if too_few_replicates(nsim, n_obs) {
+        Some(Voided::TooFewReplicates)
+    } else {
+        None
+    }
+}
+
+/// `K <= n_obs`: too few replicates for a full-rank within-subject covariance. Shared by
+/// [`npde_scores`] and [`voided_reason`], so the count is of the subjects actually blanked.
+fn too_few_replicates(nsim: usize, n_obs: usize) -> bool {
+    nsim <= n_obs
+}
+
+/// `W_NPDE_CENSORED_SUBJECTS` then `W_NPDE_RANK_DEFICIENT`, each only when at least one
+/// subject has that [`Voided`] reason. `census` has one `(n_obs, reason)` per subject of
+/// the population the scores were computed on.
+fn voided_subject_warnings(census: &[(usize, Option<Voided>)], nsim: usize) -> Vec<String> {
+    let n_subjects = census.len();
+    let n_obs: usize = census.iter().map(|(n, _)| n).sum();
+    let mut warnings = Vec::new();
+    for reason in [Voided::Censored, Voided::TooFewReplicates] {
+        let hit: Vec<usize> =
+            census.iter().filter(|(_, r)| *r == Some(reason)).map(|(n, _)| *n).collect();
+        if hit.is_empty() {
+            continue;
+        }
+        let held: usize = hit.iter().sum();
+        let counts = format!(
+            "NPDE and PWRES are blank (NaN) on every row of {k} of {n_subjects} subjects, \
+             which hold {held} of {n_obs} observations ({share}).",
+            k = hit.len(),
+            share = share(held, n_obs),
+        );
+        warnings.push(match reason {
+            Voided::Censored => format!(
+                "W_NPDE_CENSORED_SUBJECTS: {counts} Each has a row censored under \
+                 `bloq_method = m3` (`CENS != 0`), and the within-subject decorrelation \
+                 cannot use a censored value. Their NPD stays on their uncensored rows and \
+                 their EPRED on every row. Imputing the censored rows, so that these \
+                 subjects get an NPDE, is planned for 0.6.0 (#3575)."
+            ),
+            Voided::TooFewReplicates => format!(
+                "W_NPDE_RANK_DEFICIENT: {counts} Each has at least as many observations as \
+                 there are NPDE replicates ({nsim}), so the replicates' within-subject \
+                 covariance is singular. Their NPD and EPRED are still reported. Raise the \
+                 number of replicates (`npde_nsim` in [fit_options], `nsim` in a post-hoc \
+                 call) above {max}.",
+                max = hit.iter().max().copied().unwrap_or(0),
+            ),
+        });
+    }
+    warnings
+}
+
+/// `part` of `whole` as a percentage with one decimal, never rounded to `0.0%` or
+/// `100.0%` when it is neither: `<0.1%` and `>99.9%` there, `100%` when `part = whole`.
+fn share(part: usize, whole: usize) -> String {
+    if part == whole {
+        return "100%".to_string();
+    }
+    let pct = 100.0 * part as f64 / whole as f64;
+    if pct < 0.05 {
+        "<0.1%".to_string()
+    } else if pct >= 99.95 {
+        ">99.9%".to_string()
+    } else {
+        format!("{pct:.1}%")
+    }
+}
+
+/// The propensity-matched η of every replicate (#3388), `etas[k][i]` for replicate `k`
+/// and subject `i`: the subjects' posthoc η from one MAP pass
+/// (`crate::api::propensity_fitted_etas`, the pass `simulate_with_options` matches
+/// on), then per replicate a pool drawn and assigned by
+/// `crate::propensity_match::draw_matched_etas`. Replicate `k`'s pool comes from
+/// `crate::propensity_match::pool_rng(base_seed, k)`, apart from the subjects' `[i]`
+/// streams, so the replicates are assigned in parallel and reproducibly, and the matched
+/// `simulate_with_options` at the same seed draws the same η per subject and replicate.
+fn matched_etas(
+    model: &CompiledModel, population: &Population, params: &ModelParameters, nsim: usize,
+    base_seed: u64, method: MatchMethod,
+) -> Result<Vec<Vec<DVector<f64>>>, crate::diagnostics::EngineError> {
+    let fitted = crate::api::propensity_fitted_etas(model, population, params, "Score the NPDE")?;
+    let crate::api::SimClasses::Single { eta_factor, .. } =
+        crate::api::SimClasses::new(model, params, base_seed)?
+    else {
+        unreachable!("propensity matching is refused on a [mixture] model")
+    };
+    Ok(crate::pool::install_on_engine_pool(|| {
+        crate::par::map(nsim, |k| {
+            crate::propensity_match::draw_matched_etas(
+                &mut crate::propensity_match::pool_rng(base_seed, k),
+                &eta_factor,
+                &fitted,
+                &params.omega.inv,
+                method,
+                |eta, rng| {
+                    crate::stats::eta_density::redraw_latents(
+                        &model.eta_densities,
+                        &params.omega.matrix,
+                        &params.theta,
+                        eta,
+                        rng,
+                    )
+                },
+            )
+        })
+    }))
 }
 
 /// Per-observation empirical-CDF normal scores, without decorrelation. Rows
@@ -506,7 +692,7 @@ fn npde_scores(
     }
     // Need K > n_obs for a full-rank empirical covariance; censoring invalidates
     // the within-subject decorrelation entirely.
-    if k <= n || bloq_method.has_censored_row(cens) {
+    if too_few_replicates(k, n) || bloq_method.has_censored_row(cens) {
         return Decorrelated::nan(n);
     }
 
@@ -631,6 +817,10 @@ mod block_sigma_tests;
 mod pwres_tests;
 
 #[cfg(test)]
+#[path = "npde_match_tests.rs"]
+mod match_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
@@ -670,13 +860,15 @@ mod tests {
         };
         let params = model.default_params.clone();
 
-        let ok = compute_npde_npd(&model, &pop([1.0, 2.0, 2.0]), &params, 200, Some(1740), None)
-            .expect("listed levels only");
+        let ok =
+            compute_npde_npd(&model, &pop([1.0, 2.0, 2.0]), &params, 200, Some(1740), None, None)
+                .expect("listed levels only");
         assert_eq!(ok.len(), 3);
         assert!(ok.iter().all(|s| s.npd.iter().all(|v| v.is_finite())));
 
-        let e = compute_npde_npd(&model, &pop([1.0, 2.0, 4.0]), &params, 200, Some(1740), None)
-            .expect_err("an unlisted level must be refused");
+        let e =
+            compute_npde_npd(&model, &pop([1.0, 2.0, 4.0]), &params, 200, Some(1740), None, None)
+                .expect_err("an unlisted level must be refused");
         assert!(e.to_string().contains("`GRP` takes [4.0] in this data"), "{e}");
         // #1746: the refusal carries `ferx check`'s code.
         assert_eq!(e.code(), Some("E_COV_LEVEL_UNKNOWN"), "{e}");
@@ -703,8 +895,8 @@ mod tests {
             exclusions: None,
             warnings: Vec::new(),
         };
-        let out =
-            compute_npde_npd(&model, &population, &params, 1000, Some(506), None).expect("npde");
+        let out = compute_npde_npd(&model, &population, &params, 1000, Some(506), None, None)
+            .expect("npde");
         assert_eq!(out.len(), 1);
         for (j, &npd) in out[0].npd.iter().enumerate() {
             assert!(npd.abs() < 0.25, "row {j}: NPD={npd} not ≈0 — TV covariate snapshot ignored?");
@@ -977,6 +1169,37 @@ mod tests {
         IOV_REF_SD / npd
     }
 
+    #[test]
+    fn default_npde_reference_draws_t_densities_for_eta_and_kappa() {
+        let (_, mut population) = iov_npde_model_and_population();
+        let z = 2.0_f64;
+        population.subjects[0].observations[0] = 10.0 * (z * 0.2).exp();
+        // For t(2), F(z) = 1/2 + z / (2 sqrt(2 + z²)). At z=2 the
+        // NPD is about 1.33, far from 2 under a Gaussian draw.
+        let truth = crate::stats::special::normal_inv_cdf(0.5 + z / (2.0 * (2.0 + z * z).sqrt()));
+        for keyword in ["omega", "kappa"] {
+            let text = format!(
+                "[parameters]\n  theta CL0(1.0)\n  theta V0(10.0)\n  theta NU(2.0, 1.0, 10.0, FIX)\n  \
+                 omega GAUSS ~ 0 FIX\n  {keyword} Z ~ 0.04 density t(NU)\n  sigma PROP ~ 0.0001 (sd)\n\n\
+                 [individual_parameters]\n  CL = CL0\n  V = V0 * exp(GAUSS + Z)\n\n\
+                 [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n[error_model]\n  DV ~ proportional(PROP)\n"
+            );
+            let model = crate::parser::model_parser::parse_model_string(&text).unwrap();
+            let out = compute_npde_npd(
+                &model,
+                &population,
+                &model.default_params,
+                8192,
+                Some(2669),
+                None,
+                None,
+            )
+            .unwrap();
+            let got = out[0].npd[0];
+            assert!((got - truth).abs() < 0.07, "{keyword}: {got} vs {truth}");
+        }
+    }
+
     /// **Regression for #734: the NPDE/NPD reference distribution must sample the
     /// occasion κ.**
     ///
@@ -1008,7 +1231,7 @@ mod tests {
         let seed = Some(734);
 
         let with_iov =
-            compute_npde_npd(&model, &population, &params, nsim, seed, None).expect("npde");
+            compute_npde_npd(&model, &population, &params, nsim, seed, None, None).expect("npde");
         let sd_with = implied_reference_sd(&with_iov);
 
         // Control: Ω_IOV forced to zero. The per-occasion κ draws still happen
@@ -1020,7 +1243,7 @@ mod tests {
             om.matrix.fill(0.0);
         }
         let without_iov =
-            compute_npde_npd(&model, &population, &zero_iov, nsim, seed, None).expect("npde");
+            compute_npde_npd(&model, &population, &zero_iov, nsim, seed, None, None).expect("npde");
         let sd_without = implied_reference_sd(&without_iov);
 
         eprintln!(
@@ -1042,6 +1265,31 @@ mod tests {
         );
     }
 
+    /// #3388: matching assigns only η; the occasion κ is still drawn per occasion, from
+    /// the subject's own stream. With one subject the assignment is the identity, so the
+    /// matched reference is the unmatched one in distribution (the degenerate oracle):
+    /// its spread is `sqrt(ω²_V + ω²_κ)`, not the κ-less `ω_V`. Same 3% band as #734.
+    #[test]
+    fn matched_npde_still_draws_the_occasion_kappa() {
+        let (model, population) = iov_npde_model_and_population();
+        let out = compute_npde_npd(
+            &model,
+            &population,
+            &model.default_params,
+            20_000,
+            Some(734),
+            None,
+            Some(MatchMethod::Optimal),
+        )
+        .expect("npde");
+        let sd = implied_reference_sd(&out);
+        assert!(
+            (sd / IOV_REF_SD - 1.0).abs() < 0.03,
+            "matched reference spread {sd:.5} must keep the κ: sqrt(ω²_V + ω²_κ) = \
+             {IOV_REF_SD:.5}, not ω_V = {BSV_ONLY_SD:.5}"
+        );
+    }
+
     /// A caller-rebuilt `ModelParameters` that drops the IOV block (the #1019
     /// failure mode on the R bridge) must not panic the diagnostic: the
     /// reference falls back to κ = 0 — documented on `compute_npde_npd`, and the
@@ -1052,8 +1300,8 @@ mod tests {
         let (model, population) = iov_npde_model_and_population();
         let mut params = model.default_params.clone();
         params.omega_iov = None;
-        let out =
-            compute_npde_npd(&model, &population, &params, 20_000, Some(734), None).expect("npde");
+        let out = compute_npde_npd(&model, &population, &params, 20_000, Some(734), None, None)
+            .expect("npde");
         let sd = implied_reference_sd(&out);
         assert!(
             (sd / BSV_ONLY_SD - 1.0).abs() < 0.03,
@@ -1077,6 +1325,7 @@ mod tests {
             20_000,
             Some(734),
             Some(&IovOccasionRule::PerDose),
+            None,
         )
         .expect("npde");
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -1097,11 +1346,13 @@ mod tests {
         population.subjects[0].dose_occasions.clear();
         let mut params = model.default_params.clone();
         let (_, warnings) =
-            compute_npde_npd_diag(&model, &population, &params, 20, Some(1), None).expect("npde");
+            compute_npde_npd_diag(&model, &population, &params, 20, Some(1), None, None)
+                .expect("npde");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         params.omega_iov = None;
         let (_, warnings) =
-            compute_npde_npd_diag(&model, &population, &params, 20, Some(1), None).expect("npde");
+            compute_npde_npd_diag(&model, &population, &params, 20, Some(1), None, None)
+                .expect("npde");
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
@@ -1118,9 +1369,16 @@ mod tests {
         let (model, mut population) = iov_npde_model_and_population();
         population.subjects[0].occasions.clear();
         population.subjects[0].dose_occasions.clear();
-        let out =
-            compute_npde_npd(&model, &population, &model.default_params, 20_000, Some(734), None)
-                .expect("npde");
+        let out = compute_npde_npd(
+            &model,
+            &population,
+            &model.default_params,
+            20_000,
+            Some(734),
+            None,
+            None,
+        )
+        .expect("npde");
         let sd = implied_reference_sd(&out);
         assert!(
             (sd / BSV_ONLY_SD - 1.0).abs() < 0.03,
@@ -1128,5 +1386,88 @@ mod tests {
              (spread {BSV_ONLY_SD:.5}), got {sd:.5} — a prediction-scale regression on \
              `predict_iov`'s empty-occasion path would land here"
         );
+    }
+
+    /// The warnings for subjects given as `(n_obs, cens)`, each classified by
+    /// `voided_reason` as the per-subject walk classifies it.
+    fn census(subjects: &[(usize, &[i8])], bloq: BloqMethod, nsim: usize) -> Vec<String> {
+        let census: Vec<(usize, Option<Voided>)> =
+            subjects.iter().map(|&(n, cens)| (n, voided_reason(n, cens, nsim, bloq))).collect();
+        voided_subject_warnings(&census, nsim)
+    }
+
+    /// The sentences of `W_NPDE_CENSORED_SUBJECTS` after its counts, verbatim.
+    const CENSORED_TAIL: &str = "Each has a row censored under `bloq_method = m3` \
+        (`CENS != 0`), and the within-subject decorrelation cannot use a censored value. \
+        Their NPD stays on their uncensored rows and their EPRED on every row. Imputing the \
+        censored rows, so that these subjects get an NPDE, is planned for 0.6.0 (#3575).";
+
+    /// #3573 T1: two of three subjects carry a censored row; three distinct numbers (2
+    /// subjects, 7 observations, 3 censored rows), so counting rows for subjects or
+    /// censored rows for observations changes the string. Then each gate from its other
+    /// side: `drop` (no row is censored for the fit) and m3 with no censored row.
+    #[test]
+    fn censored_subjects_are_counted_with_the_observations_they_hold() {
+        let subjects: [(usize, &[i8]); 3] = [(3, &[0, 1, 0]), (2, &[0, 0]), (4, &[1, 1, 0, 0])];
+        assert_eq!(
+            census(&subjects, BloqMethod::M3, 200),
+            vec![format!(
+                "W_NPDE_CENSORED_SUBJECTS: NPDE and PWRES are blank (NaN) on every row of 2 of \
+                 3 subjects, which hold 7 of 9 observations (77.8%). {CENSORED_TAIL}"
+            )]
+        );
+        assert!(census(&subjects, BloqMethod::Drop, 200).is_empty(), "drop censors no row");
+        // m3 with nothing flagged: the gate is a censored row, not the method.
+        let clean: [(usize, &[i8]); 2] = [(3, &[0, 0, 0]), (2, &[])];
+        assert!(census(&clean, BloqMethod::M3, 200).is_empty());
+    }
+
+    /// #3573 T8: the rank-deficient count. `nsim = n_obs` is singular (the `<=`), a
+    /// censored subject is counted only as censored even when it is also singular (more
+    /// replicates would not score it), a subject with no observations is in the total
+    /// only, and the remedy names the largest count among the subjects it lists.
+    #[test]
+    fn rank_deficient_subjects_are_counted_apart_from_censored_ones() {
+        let subjects: [(usize, &[i8]); 5] =
+            [(3, &[]), (4, &[]), (5, &[0; 5]), (6, &[0, 1, 0, 0, 0, 0]), (0, &[])];
+        let rank = |k: usize, held: usize, share: &str, nsim: usize, max: usize| {
+            format!(
+                "W_NPDE_RANK_DEFICIENT: NPDE and PWRES are blank (NaN) on every row of {k} of 5 \
+                 subjects, which hold {held} of 18 observations ({share}). Each has at least as \
+                 many observations as there are NPDE replicates ({nsim}), so the replicates' \
+                 within-subject covariance is singular. Their NPD and EPRED are still reported. \
+                 Raise the number of replicates (`npde_nsim` in [fit_options], `nsim` in a \
+                 post-hoc call) above {max}."
+            )
+        };
+        let censored = format!(
+            "W_NPDE_CENSORED_SUBJECTS: NPDE and PWRES are blank (NaN) on every row of 1 of 5 \
+             subjects, which hold 6 of 18 observations (33.3%). {CENSORED_TAIL}"
+        );
+        // One call, both warnings, censored first.
+        assert_eq!(
+            census(&subjects, BloqMethod::M3, 4),
+            vec![censored.clone(), rank(2, 9, "50.0%", 4, 5)]
+        );
+        assert_eq!(
+            census(&subjects, BloqMethod::M3, 5),
+            vec![censored.clone(), rank(1, 5, "27.8%", 5, 5)]
+        );
+        assert_eq!(census(&subjects, BloqMethod::M3, 6), vec![censored]);
+        // Under `drop` the flagged subject is an ordinary one, and singular at nsim = 6.
+        assert_eq!(census(&subjects, BloqMethod::Drop, 6), vec![rank(1, 6, "33.3%", 6, 6)]);
+        assert!(census(&subjects, BloqMethod::Drop, 7).is_empty());
+    }
+
+    /// #3573 T2: the share never reads `0.0%` or `100.0%` for a part that is neither, and
+    /// each clamp's other side prints the rounded value.
+    #[test]
+    fn share_is_never_rounded_to_none_or_all() {
+        assert_eq!(share(1, 2001), "<0.1%"); // 0.04998 %
+        assert_eq!(share(1, 1999), "0.1%"); // 0.05003 %
+        assert_eq!(share(2000, 2001), ">99.9%"); // 99.95002 %
+        assert_eq!(share(1998, 2000), "99.9%");
+        assert_eq!(share(3, 6), "50.0%");
+        assert_eq!(share(6, 6), "100%");
     }
 }

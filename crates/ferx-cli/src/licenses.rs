@@ -24,6 +24,12 @@ ferx-search notice:
   Parts of this crate follow the behaviour of Pharmpy
   (https://github.com/pharmpy/pharmpy, LGPL-3.0-or-later, (c) the Pharmpy
   authors) and were written with its source as a reference.
+  The global search is modelled on the ideas of pyDarwin
+  (https://github.com/certara/pyDarwin, GPL-3.0, Certara). It is an
+  independent implementation: it takes pyDarwin's option names and default
+  penalty numbers from its published documentation, and contains no code
+  translated from pyDarwin or DEAP. It is not affiliated with or endorsed by
+  Certara.
   Releases of this code inside ferx-tools, up to and including 0.4.0, are MIT.
 
 ferx-search is statically linked into this program. You may rebuild the

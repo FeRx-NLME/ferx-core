@@ -4,11 +4,18 @@ pagetitle: "ferx fit output files and diagnostics"
 
 # Output Files
 
-Each model run produces two output files (plus a third, `{model}-covtab.csv`,
-when the model declares a [`[covariates]`](model-file/covariates.qmd) block).
-The human-readable fit estimates default to YAML; pass
-[`--output-format json` or `both`](#fit-json-modelfitjson) to additionally emit
-a complete, machine-readable JSON result for programmatic or agentic consumers.
+Each model run writes the per-observation diagnostics (`{model}-sdtab.csv`) and
+the fit estimates, by default as `{model}-fit.yaml`. Other files are written when
+asked for or when the model needs them:
+
+| File | Written when |
+|------|--------------|
+| `{model}-covtab.csv` | the model declares a [`[covariates]`](model-file/covariates.qmd) block |
+| `{model}-fit.json` | [`--output-format json` or `both`](#fit-json-modelfitjson) — a complete, machine-readable result for programmatic or agentic consumers (`json` writes it instead of the YAML, `both` writes both) |
+| `{model}-conddist.csv` | `[fit_options] conddist = true` ([conditional distribution](estimation/saem.qmd#conditional-distribution-conditional-mode-vs.-distribution)) |
+| `{model}-conddist-samples.csv` | as above, when the conditional-distribution draws were retained |
+| `run.fitrx` | [`--output run.fitrx`](cli.qmd#portable-fit-bundle---output): the portable fit bundle |
+| `{model}-gam.csv` | `ferx gam`, or a fit run with `--gam` ([GAM covariate screening](cli.qmd#gam-covariate-screening-gam)) |
 
 ## Quick reference: where to find what
 
@@ -36,10 +43,11 @@ A CSV file with per-observation diagnostics, one row per observation per subject
 | Column | Description |
 |--------|-------------|
 | `ID` | Subject identifier, as written in the data (text, verbatim: `001` stays `001`, `S1` stays `S1`) |
+| `ROW` | The record's 1-based row in the data file, header excluded, counted before `[data_selection]`. It is the row in the file, not in the kept set. Join an sdtab row back to its data record on it. It is blank for a record with no data file (an in-memory population), and the column is omitted when no row has one |
 | `TIME` | Observation time |
 | `DV` | Observed value |
 | `CENS` | Censoring flag (`0`, `1`, or `-1`); omitted when no censored observations |
-| `OCC` | Occasion label; omitted when model has no IOV block |
+| `OCC` | Occasion label; omitted when model has no IOV block. On a binary, count or time-to-event row, the label of the record's own data row |
 | `CMT` | Observation compartment; omitted for single-compartment models |
 | `PRED` | Population prediction (eta = 0) |
 | `IPRED` | Individual prediction (eta = EBE) |
@@ -49,9 +57,13 @@ A CSV file with per-observation diagnostics, one row per observation per subject
 | `EPRED` | Monte-Carlo expected prediction `E_sim[y]` from the NPDE simulation; only with `npde_nsim > 0` |
 | `EWRES`, `PWRES` | Monte-Carlo population-weighted residual `Σ_sim^(-1/2)(y − EPRED)`, one value under its NONMEM and its Monolix name; only with `npde_nsim > 0` |
 | `EBE_OFV` | Each subject's contribution to the total OFV; they sum to it for `foce`, `focei`, `laplace` and AGQ, and for other objectives it is the post-hoc FOCE/FOCEI score ([warnings](warnings.qmd#contributions-from-another-objective)). A SAEM fit's contributions sum to `saem_objective.foce_ofv`, which is its `ofv` only under `saem_ofv = focei` |
-| `N_OBS` | Number of observations for the subject |
-| `TAFD` | Time after first dose |
-| `TAD` | Time after most recent dose (SS-aware) |
+| `N_OBS` | Number of Gaussian observations for the subject (blank on a discrete-record row). Binary, count, Markov and time-to-event records are not counted, so for such a fit these do not sum to the fit's `n_obs`, which counts every scored record |
+| `MIXNUM` | The class a subject was *simulated* under (1-based), on a `--simulate` run of a [`[mixture]`](estimation/mixture.qmd#output) model; written before `MIXEST`. An `[output] MIXNUM` replaces it |
+| `MIXEST` | Mixture fits only: the subject's most-probable class (1-based), repeated on each of its Gaussian observation rows; blank on binary, count and time-to-event rows ([Mixture output](estimation/mixture.qmd#output)) |
+| `PMIX_1` … `PMIX_K` | Mixture fits only: the subject's posterior probability of each of the `K` classes; blank, like `MIXEST`, on binary, count and time-to-event rows |
+| *kappa names* | Models with [nested levels](model-file/iov.qmd#nested-levels-output) only: one column per kappa, the estimate for the row's own group at that level |
+| `TAFD` | Time after first dose (of the occasion, after a reset); negative before it, `NaN` when neither the occasion nor the rest of its [restart period](model-file/ode-models.qmd#time-after-reset) has a dose. Filled on binary, count and time-to-event rows too |
+| `TAD` | Time after most recent dose (SS-aware; with a lag time, after its arrival). A dose counts only once it is applied before the row, the same history the row's `PRED` comes from: a dose at the row's `TIME` counts when its record comes first, as in NONMEM. A trough listed before its dose reads the time since the previous dose, not `0`, and an `ADDL` dose whose computed time lands a rounding error after the row counts as after it. `NaN` before the first dose, and after a reset that restarts `TIME` before that period's first dose; never negative. Binary, count and time-to-event rows follow the same rules |
 | *`[derived]` names* | One column per expression in the `[derived]` block |
 | *`[output]` names* | Covariates and individual parameters declared in `[output]` |
 | `COXSNELL` | Time-to-event rows only: Cox–Snell residual `ΔH`; omitted without a TTE endpoint |
@@ -157,15 +169,16 @@ programmatically as `FitResult::covariate_table`.
 | `ID` | Subject identifier |
 | `TIME` | Record time |
 | `EVID` | Event ID of the source row (0=obs, 1=dose, 2=other, 3=reset, 4=reset+dose) |
+| `USED` | `1` if the record reached the fit, `0` if [`[data_selection]`](model-file/data-selection.qmd) removed it (or dropped its whole subject) |
 | *declared covariates* | One column per covariate in the `[covariates]` block, in declaration order |
 
 ### Example — covtab
 
 ```csv
-ID,TIME,EVID,WT,CRCL
-1,0.000000,1,70.600000,73.700000
-1,0.500000,0,70.600000,73.700000
-1,1.000000,0,70.600000,73.700000
+ID,TIME,EVID,USED,WT,CRCL
+1,0.000000,1,1,70.600000,73.700000
+1,0.500000,0,1,70.600000,73.700000
+1,1.000000,0,1,70.600000,73.700000
 ```
 
 ## Fit JSON (`{model}-fit.json`) {#fit-json-modelfitjson}
@@ -192,7 +205,11 @@ per-subject records (`eta`, `ipred`, residuals, …), warnings, and provenance
 **Schema guarantees** (so consumers can pin against it):
 
 - A top-level `schema_version` integer. It is bumped only on a *breaking* change
-  (renamed/removed field, changed nesting); additive fields do not bump it.
+  (renamed/removed field, changed nesting, a new required field); additive
+  optional fields do not bump it. A reader refuses any other version: there is
+  no migration, so an older fit JSON has to be refitted. Version 2
+  ([#3369](https://github.com/FeRx-NLME/ferx-core/issues/3369)) added the
+  required `used` flag to each `covariate_table` row.
 - Matrices (`omega`, `covariance_matrix`, …) serialize as
   `{ "rows": r, "cols": c, "data": [..] }` with `data` in **row-major** order.
   Vectors (a subject's `eta`, …) serialize as flat JSON arrays.
@@ -205,7 +222,7 @@ per-subject records (`eta`, `ipred`, residuals, …), warnings, and provenance
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "converged": true,
   "method": "FoceI",
   "ofv": -280.36,
@@ -262,6 +279,13 @@ is the supported path for code that has to read both formats. In the JSON:
   the YAML's top-level sections, its `estimates:` block and the JSON's
   `estimates` — come from one table, so they cannot list different parameters
   or fields.
+- An `omega` / `omega_iov` off-diagonal (`ETA_V__ETA_CL`) is listed when it is
+  an estimated parameter, the rows `parameter_table` lists: under any layout but
+  a recorded diagonal one, an entry whose estimate or initial value is non-zero
+  or whose SE is positive (a κ entry has neither initial value nor SE, so its
+  estimate decides). A block covariance estimated at 0 is listed when that
+  evidence says so. An `omega` covariance whose two η are both fixed has
+  `fixed: true` and `se: ~`; an `omega_iov` covariance has no SE fields.
 - The JSON values are full `f64` precision, where the YAML rounds to six
   decimals (two for `rse_pct` / `cv_pct`). An estimate below ~1e-4 keeps its
   significant figures only in the JSON.
@@ -308,10 +332,14 @@ theta:
     estimate: 0.132735
     se: 0.014549
     rse_pct: 11.0
+    typical_value_of: CL
+    typical_value_statistic: median
   TVV:
     estimate: 7.694842
     se: 0.293028
     rse_pct: 3.8
+    typical_value_of: V
+    typical_value_statistic: median
 omega:
   omega_11:
     variance: 0.028584
@@ -386,7 +414,10 @@ which is not a likelihood; `objective_function` then carries `ofv_type: saem_obj
 `ofv_mc_standard_error`, `ofv_n_samples` (or `ofv_n_nodes`) and `ofv_foce_laplace`; AIC and BIC
 are built from `ofv`. See [The reported OFV](estimation/saem.qmd#saem-reported-ofv).
 
-On an IMP or IMPMAP fit, `objective_function` also carries `ofv_type: laplace`,
+On an IMP or IMPMAP fit, `objective_function` also carries `ofv_type: laplace`
+(`ofv_type: importance_sampling` when a `density` with a kink or an edge makes the
+importance-sampling `−2 log L` the reported `ofv`; see
+[Random-effect distributions](model-file/random-effect-distributions.qmd#limits)),
 and any fit with an importance-sampling marginal carries
 `marginal_minus2_log_likelihood` and `marginal_mc_standard_error`. See
 [which number matches NONMEM](estimation/importance-sampling.qmd#how-the-estimator-works).
@@ -474,9 +505,9 @@ which the fit JSON and the `.fitrx` bundle carry as `starts`.
   qualify it, always present (`[]` when there are none). See [Fit
   status](#fit-status) (#2799).
 - **ofv**: Objective Function Value (-2 log-likelihood)
-- **aic**: Akaike Information Criterion (OFV + 2p); `null` when the reported objective is not a
+- **aic**: Akaike Information Criterion (`ofv_data` + 2p); `null` when the reported objective is not a
   likelihood (a SAEM fit under the default `saem_ofv = saem`, #2973)
-- **bic**: Bayesian Information Criterion (OFV + p * ln(n), with n the number of
+- **bic**: Bayesian Information Criterion (`ofv_data` + p * ln(n), with n the number of
   observations). The Delattre-style variants a model search ranks on (`mixed`,
   `iiv`, `random`) are computed from the same result by `ferx_core::bic()` — see
   [Ranking candidates](api/fitting.qmd#ranking-candidates-bic-variants-and-strictness).
@@ -486,6 +517,15 @@ which the fit JSON and the `.fitrx` bundle carry as `starts`.
   [Which covariance estimator produced these numbers](#covariance-estimator)
   before comparing one against another tool
 - **rse_pct**: Relative standard error as percentage (SE/estimate * 100)
+- `se` and `rse_pct` are `~` (JSON `null`) when there is none to report: a
+  fixed or held parameter, or an SE the covariance step did not produce or
+  produced non-finite. `rse_pct` is also `~` for an estimate at zero, where it is
+  undefined. The console and the comparison table read the same rule.
+- **typical_value_of** / **typical_value_statistic**: on a θ that is one
+  parameter's typical value, that parameter and which summary of it the θ is:
+  `median` (`TVCL * exp(ETA)`), `mean` (`TVV + ETA`, a mean-1 positive
+  `density`) or `geometric_mean` (an asymmetric `density` on ℝ under `exp`).
+  The console prints it after the row, e.g. `(median of CL)`.
 - **cv_pct** / **sd**: how an `omega` / `omega_iov` variance reads on the scale
   its random effect enters (#1643). A log-normal effect (`TVCL * exp(ETA)`) gets
   `cv_pct` = sqrt(exp(variance) - 1) * 100, the exact CV (#1858; formerly the
@@ -526,6 +566,8 @@ which the fit JSON and the `.fitrx` bundle carry as `starts`.
   unweighted kappa's entry carries none of these.
 - **covariance_method**: which estimator produced the standard errors — `r`, `s`
   or `rsr`. Present only when a covariance matrix was produced; see below.
+
+#### Estimation timing and environment
 
 The `estimation:` block replaces the standalone `{model}-timing.txt` file
 (removed in #704): `wall_time_secs` measures only the estimation step itself
@@ -713,7 +755,7 @@ A series with fewer than 2 finite IWRES values contributes no pair. Both fields 
 
 When `dw_statistic < 1.5`, ferx warns. On a model with compartments the warning suggests a transit absorption model, an additional compartment, or IOV on ka/F; on a compartment-free model it suggests a `correlation` line ([`dw_autocorrelation`](warnings.qmd#codes-residuals)). When `dw_statistic > 2.5`, the warning suggests over-parameterization or a misspecified error model.
 
-The warning used to add "SDE process noise may also help" on ODE models. It no longer does: the Kalman filter behind `[diffusion]` propagates the state covariance but never corrects the state mean with the observed data, so it inflates the observation variance instead of supplying the dynamics the statistic is reporting — see [what the filter does not do](model-file/diffusion.qmd#what-the-filter-does-not-do).
+The warning does not suggest `[diffusion]` process noise: a diffusion term can absorb serial correlation that a missing compartment or absorption model causes, so it is not a fix for the structure the statistic is reporting — see [when to use SDE models](model-file/diffusion.qmd#when-to-use-sde-models).
 
 Under a [`correlation` line](model-file/residual-correlation.qmd#diagnostics) both
 statistics are taken on each subject's residuals **decorrelated by the fitted

@@ -20,6 +20,9 @@ fn write_nonmem_csv(
     // (id, dose_amt, obs_times, observations, dose_times, covariates)
     cov_names: &[&str],
     dose_cmt: usize,
+    // The compartment the observations are recorded on: central, as NONMEM reads them
+    // (CMT 2 on an oral model, whose CMT 1 is the depot; #3621).
+    obs_cmt: usize,
 ) {
     let mut f = std::fs::File::create(path).unwrap();
 
@@ -47,7 +50,7 @@ fn write_nonmem_csv(
             let dv = observations[j];
             let mdv = if dv <= 0.001 { 1 } else { 0 };
             let dv_str = if mdv == 1 { ".".to_string() } else { format!("{:.4}", dv) };
-            let mut line = format!("{},{},{},0,.,{},0,{}", id, t, dv_str, dose_cmt, mdv);
+            let mut line = format!("{},{},{},0,.,{},0,{}", id, t, dv_str, obs_cmt, mdv);
             for cov in cov_names {
                 let v = covariates.get(*cov).copied().unwrap_or(0.0);
                 line.push_str(&format!(",{:.1}", v));
@@ -73,6 +76,8 @@ fn simulate_subjects(
                 doses: vec![DoseEvent::new(0.0, dose_amt, dose_cmt, 0.0, false, 0.0)],
                 obs_times: obs_times.to_vec(),
                 obs_raw_times: Vec::new(),
+                obs_rows: Vec::new(),
+                record_rows: Vec::new(),
                 observations: vec![0.0; obs_times.len()],
                 obs_cmts: vec![1; obs_times.len()],
                 covariates: cov,
@@ -83,6 +88,7 @@ fn simulate_subjects(
                 reset_period_times: Vec::new(),
                 pk_only_covariates: Vec::new(),
                 reset_times: Vec::new(),
+                restart_times: Vec::new(),
                 reset_covariates: Vec::new(),
                 cmt_toggles: Vec::new(),
                 cens: vec![0; obs_times.len()],
@@ -94,6 +100,7 @@ fn simulate_subjects(
                 fremtype: Vec::new(),
                 obs_records: vec![],
                 endpoint_covariates: Vec::new(),
+                endpoint_occasions: Vec::new(),
                 filled_cells: Vec::new(),
                 simulated_mixnum: None,
             }
@@ -131,7 +138,7 @@ fn generate_warfarin() {
     let obs_times = vec![0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0, 48.0, 72.0, 96.0, 120.0];
 
     let subjects = simulate_subjects(&model, &params, 10, 100.0, 1, &obs_times, 42, None);
-    write_nonmem_csv("data/warfarin.csv", &subjects, &[], 1);
+    write_nonmem_csv("data/warfarin.csv", &subjects, &[], 1, 2);
 }
 
 /// The parts every model built here shares — proportional error, analytic, no covariates,
@@ -179,6 +186,7 @@ fn bare_model(default_params: ModelParameters) -> CompiledModel {
         prediction_has_kink: false,
         eta_param_info: Vec::new(),
         kappa_param_types: Vec::new(),
+        kappa_distributions: Vec::new(),
         random_effect_signs: Vec::new(),
         theta_transform: Vec::new(),
         theta_eta_linked: Vec::new(),
@@ -199,6 +207,8 @@ fn bare_model(default_params: ModelParameters) -> CompiledModel {
         residual_error_eta: None,
         analytical_init: Vec::new(),
         analytic_readout: None,
+        eta_densities: Vec::new(),
+        kappa_densities: Vec::new(),
         ruv_magnitude: None,
         absorption_ode_equivalent: None,
         mixture: None,
@@ -339,7 +349,7 @@ fn generate_two_cpt_iv() {
     };
     let obs_times = vec![0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0, 48.0, 72.0];
     let subjects = simulate_subjects(&model, &params, 15, 100.0, 1, &obs_times, 123, None);
-    write_nonmem_csv("data/two_cpt_iv.csv", &subjects, &[], 1);
+    write_nonmem_csv("data/two_cpt_iv.csv", &subjects, &[], 1, 1);
 }
 
 // ─── Two-compartment oral with covariates ───────────────────────────────────
@@ -443,6 +453,8 @@ fn generate_two_cpt_oral_cov() {
             doses: vec![DoseEvent::new(0.0, 250.0, 1, 0.0, false, 0.0)],
             obs_times: obs_times.clone(),
             obs_raw_times: Vec::new(),
+            obs_rows: Vec::new(),
+            record_rows: Vec::new(),
             observations: vec![0.0; obs_times.len()],
             obs_cmts: vec![1; obs_times.len()],
             covariates: covs[i].clone(),
@@ -453,6 +465,7 @@ fn generate_two_cpt_oral_cov() {
             reset_period_times: Vec::new(),
             pk_only_covariates: Vec::new(),
             reset_times: Vec::new(),
+            restart_times: Vec::new(),
             reset_covariates: Vec::new(),
             cmt_toggles: Vec::new(),
             cens: vec![0; obs_times.len()],
@@ -464,6 +477,7 @@ fn generate_two_cpt_oral_cov() {
             fremtype: Vec::new(),
             obs_records: vec![],
             endpoint_covariates: Vec::new(),
+            endpoint_occasions: Vec::new(),
             filled_cells: Vec::new(),
             simulated_mixnum: None,
         })
@@ -496,7 +510,7 @@ fn generate_two_cpt_oral_cov() {
         })
         .collect();
 
-    write_nonmem_csv("data/two_cpt_oral_cov.csv", &result, &["wt", "crcl"], 1);
+    write_nonmem_csv("data/two_cpt_oral_cov.csv", &result, &["wt", "crcl"], 1, 2);
 }
 
 // ─── Michaelis-Menten ODE ───────────────────────────────────────────────────
@@ -579,5 +593,5 @@ fn generate_mm_oral() {
     };
     let obs_times = vec![0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 24.0, 36.0, 48.0];
     let subjects = simulate_subjects(&model, &params, 20, 200.0, 1, &obs_times, 1234, None);
-    write_nonmem_csv("data/mm_oral.csv", &subjects, &[], 1);
+    write_nonmem_csv("data/mm_oral.csv", &subjects, &[], 1, 2);
 }

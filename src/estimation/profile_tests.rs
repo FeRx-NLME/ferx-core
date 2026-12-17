@@ -13,6 +13,8 @@
 //! once on the population objective, with every EBE re-solved cold at each point and
 //! finite differences for both derivatives — the M3 probe of #1065, in Rust. It shares
 //! nothing with the solve but the objective.
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use super::*;
 use crate::estimation::inner_optimizer::{run_inner_loop_warm_seeded, PrevEtas};
@@ -824,6 +826,7 @@ fn the_guarded_resolve_warning_names_the_trigger_that_fired() {
         n_fallback: 0,
         n_nm_polished: 0,
         n_start_rejected,
+        iov_scan_moved: Vec::new(),
     };
     let start = profile_resolve_guarded_msg(&stats(0, 1), 12, 1.0, false);
     assert_eq!(
@@ -1917,8 +1920,13 @@ fn a_global_sum_to_zero_differences_each_subject_over_its_own_levels() {
     let p = global_prep(3);
     let layout = layout_of(&p);
     let model = &p.parsed.model;
-    let decl =
-        model.indiv_param_partials.theta_blocks.decls.iter().find(|d| d.name == "PLACEBO").unwrap();
+    let decl = model
+        .indiv_param_partials
+        .theta_blocks()
+        .decls()
+        .iter()
+        .find(|d| d.name == "PLACEBO")
+        .unwrap();
     let al = crate::levels::active_levels(model, &p.population);
     let per_subject = &al.iter().find(|a| a.block == "PLACEBO").unwrap().per_subject;
     assert_eq!(layout.groups.len(), 1, "the global contrast ties every level");
@@ -3766,6 +3774,7 @@ fn the_bounded_profile_is_the_box_constrained_minimum_on_the_adjoint() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_bounded_profile_is_the_box_constrained_minimum_on_fd() {
     bounded_profile_is_the_box_constrained_minimum(false);
 }
@@ -4389,6 +4398,7 @@ fn level_block_gaps(p: &crate::api::PreparedRun) -> (f64, f64, f64, f64) {
 /// response (the held-EBE Hessian), when the ×2 to the OFV is dropped, and when the
 /// slack's `−1` is dropped from `M` (the global fixture only, so it is required).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_exact_level_blocks_are_the_reconverged_fd_ones() {
     on_fit_pool(|| {
         for (name, p) in g2_fixtures() {
@@ -5494,7 +5504,7 @@ fn the_envelope_gradient_is_the_profile_gradient_under_laplace() {
         assert_eq!(o.agq_nodes(), Some(1));
         assert_eq!(
             profile_gradient_is_analytic(&p.parsed.model),
-            crate::estimation::agq::analytic_score_supported(&p.parsed.model),
+            crate::estimation::gauss_hermite::analytic_score_supported(&p.parsed.model),
             "fd={fd}: one predicate"
         );
         assert_eq!(profile_gradient_is_analytic(&p.parsed.model), !fd);
@@ -5749,7 +5759,7 @@ fn the_envelope_gradient_is_the_profile_gradient_under_quadrature() {
             assert_agq3(name, &p, anchor);
             assert_eq!(
                 profile_gradient_is_analytic(&p.parsed.model),
-                crate::estimation::agq::analytic_score_supported(&p.parsed.model) && !fd,
+                crate::estimation::gauss_hermite::analytic_score_supported(&p.parsed.model) && !fd,
                 "{name} fd={fd}: one predicate"
             );
             envelope_matches_fd(arm, !fd);
@@ -6134,7 +6144,7 @@ fn escape_floor_holds_a_profiled_fit_against_its_start() {
     let p = prep(F2, F2_DATA, Some(2), |t| t);
     let o = FitOptions { run_covariance_step: false, ..options(&p) };
     let run = |shift: Option<f64>| {
-        crate::estimation::floor_escape::escape_floor(
+        crate::estimation::floor_escape::escape_floor_unsettled(
             &p.init_params,
             &o,
             p.population.subjects.len(),

@@ -12,7 +12,13 @@ use crate::stats::likelihood::{
     foce_subject_nll_iov_linearized, iov_linearization, population_variance_preds_iov,
 };
 use crate::stats::residual_error::compute_iwres_with_correlations;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 use nalgebra::{DMatrix, DVector};
+
+pub(crate) use crate::types::is_last_estimating_stage;
+
+pub(crate) use crate::estimation::parameterization::step_held;
 
 /// Rebuild `warnings_structured` from the current `warnings` vec.
 ///
@@ -342,7 +348,7 @@ pub(crate) fn factor_signs(
     // Each slot's parameters, as indices into `indiv_param_names`.
     let slot_params: Vec<Vec<usize>> = (0..n_slots)
         .map(|k| {
-            let names = model.indiv_param_partials.slot_parameters.get(k);
+            let names = model.indiv_param_partials.slot_parameters().get(k);
             (0..model.indiv_param_names.len())
                 .filter(|&i| names.is_some_and(|n| n.contains(&model.indiv_param_names[i])))
                 .collect()
@@ -356,7 +362,7 @@ pub(crate) fn factor_signs(
         .map(|k| {
             model
                 .indiv_param_partials
-                .slot_parameters
+                .slot_parameters()
                 .get(k)
                 .is_some_and(|names| names.iter().any(|n| !model.indiv_param_names.contains(n)))
         })
@@ -607,28 +613,6 @@ pub(crate) fn compute_param_corr(
     Some(corr)
 }
 
-/// Whether `stage_idx` is the last *estimating* stage of `chain` — the single
-/// stage that owns the covariance / SIR step. Running it on every stage is
-/// wasteful and not expected (#615); only the final estimate needs SEs.
-///
-/// An evaluation-only IMP (`imp_eval_only`, NONMEM `IMP EONLY=1`) is a likelihood
-/// evaluation, not an estimator, so trailing eval-only IMP stages cede the
-/// covariance step to the preceding estimator. A default (estimating) IMP is a
-/// real estimator that owns the step itself, so it must not be skipped. Split out
-/// of `fit()` so the per-stage gating is unit-testable.
-pub(crate) fn is_last_estimating_stage(
-    chain: &[EstimationMethod], stage_idx: usize, eval_only: &[EstimationMethod],
-) -> bool {
-    let is_last = stage_idx + 1 == chain.len();
-    // Every remaining stage is a pure evaluator, so *this* one is the last that estimates.
-    // `eval_only` is the set of methods running in evaluation-only mode for this fit —
-    // `imp` under `imp_eval_only`, `laplace` under `agq_eval_only`. An empty slice means
-    // nothing is an evaluator, so only the literal last stage qualifies.
-    let trailing_all_eval_only = !chain[stage_idx + 1..].is_empty()
-        && chain[stage_idx + 1..].iter().all(|m| eval_only.contains(m));
-    is_last || trailing_all_eval_only
-}
-
 /// Whether a Gauss-Newton stage's warning survives into `FitResult.warnings`.
 ///
 /// The #1006 post-fit warning says a fixed-effects-only GN result "may be badly
@@ -837,6 +821,7 @@ pub(crate) fn apply_sir_result(
     out.sir_ess = sir.map(|s| s.effective_sample_size);
     out.sir_resamples_packed = sir.and_then(|s| s.resamples_packed.clone());
     out.sir_resamples_columns = sir.and_then(|s| s.resamples_columns.clone());
+    out.sir_diagnostics = sir.and_then(|s| s.diagnostics.clone());
     out.sir_seed = sir.map(|s| s.settings.seed);
     out.sir_settings = sir.map(|s| s.settings.clone());
 }
@@ -966,7 +951,7 @@ pub(crate) fn compute_subject_results(
                     omega_iov,
                 )
             });
-            let (ipred, compartment_states) = if let Some(lin) = &iov_lin {
+            let (mut ipred, compartment_states) = if let Some(lin) = &iov_lin {
                 (lin.ipreds.clone(), vec![])
             } else if !kappas.is_empty() {
                 // κ shape mismatch (never produced by the EBE pipeline): the OFV below
@@ -1004,6 +989,24 @@ pub(crate) fn compute_subject_results(
             // and CWRES diagnostics so they match the magnitude-aware OFV.
             let ruv_mult = model.ruv_obs_mult(subject, &params.theta);
 
+            // An SDE model's IPRED is its filter's one-step-ahead prediction, the one its
+            // objective scores (#1285); the state readouts stay the ODE's.
+            let sde_p_obs = if model.is_sde() {
+                let (f, p) = crate::stats::likelihood::ekf_rows(
+                    model,
+                    subject,
+                    &params.theta,
+                    eta.as_slice(),
+                    &params.sigma.values,
+                    &params.residual_correlations,
+                    ruv_mult.as_deref(),
+                );
+                ipred = f;
+                p
+            } else {
+                Vec::new()
+            };
+
             // IWRES (NaN on rows censored *for this fit* — see compute_cwres for
             // CWRES handling).
             let mut iwres = compute_iwres_with_correlations(
@@ -1025,6 +1028,14 @@ pub(crate) fn compute_subject_results(
                     if subject.fremtype.get(j).copied().unwrap_or(0) == 0 {
                         *w /= ruv_sd;
                     }
+                }
+            }
+            // An SDE row's innovation is scored against `R + P` (#1285), so its IWRES is too:
+            // `(y − f)/√R` rescaled by `√(R/(R + P))`.
+            for (j, &p) in sde_p_obs.iter().enumerate() {
+                let r = ((subject.observations[j] - ipred[j]) / iwres[j]).powi(2);
+                if r.is_finite() && r > 0.0 {
+                    iwres[j] *= (r / (r + p)).sqrt();
                 }
             }
             // Only a row the *fit* scored as censored is blanked: under the
@@ -1170,6 +1181,9 @@ pub(crate) fn compute_subject_results(
                 mixest: None,
                 extra_columns: vec![],
                 per_obs_tad: vec![],
+                per_discrete_tad: vec![],
+                #[cfg(feature = "survival")]
+                per_tte_tad: vec![],
                 compartment_states,
                 // Discrete-endpoint (binary) per-record diagnostics at this subject's
                 // EBE η (§8.8.5). Empty for every model without a binary endpoint, so
@@ -2439,7 +2453,7 @@ pub(crate) fn nonfinite_objective_warning(
     let details = serde_json::json!({
         "ofv": json_value(ofv),
         "reason": crate::estimation::outer_optimizer::nonfinite_objective_reason(ofv),
-        "divergence_cutoff": crate::estimation::outer_optimizer::DIVERGENCE_OFV,
+        "divergence_cutoff": crate::estimation::outer_policy::DIVERGENCE_OFV,
         "method": method.label(),
     });
     let entry = warning_entry_with_severity(
@@ -2934,7 +2948,7 @@ pub(crate) fn name_nonfinite_subjects(
     model: &CompiledModel, params: &ModelParameters, mixest: Option<&[usize]>,
     source: &ContributionSource, terms: &TermScorer<'_>,
 ) -> String {
-    use crate::estimation::outer_optimizer::ofv_is_valid;
+    use crate::estimation::outer_policy::ofv_is_valid;
     // A term's `nll` is raw; the contribution it sits in is `2·nll`-scaled.
     let term_failed = |t: &ContributionTerm| !ofv_is_valid(2.0 * t.nll);
     let prior_failed = !ofv_is_valid(source.prior);
@@ -3271,14 +3285,6 @@ pub(crate) fn name_nonfinite_subjects(
 /// The opening of the guard warning's text, by which a refresh finds the copy it replaces.
 const RUNAWAY_GUARD_PREFIX: &str = "Internal optimizer parameter guard reached by estimate(s):";
 
-/// Whether the covariance step held packed coordinate `p` (#2797): it produced a matrix
-/// and `p`'s row is the zero row [`crate::estimation::covariance::condition_on_held`]
-/// embeds. Read only for a coordinate [`held_guard_coordinates`] lists: a free coordinate
-/// the step did not hold has the positive diagonal of a positive-definite inverse.
-pub(crate) fn step_held(cov: Option<&DMatrix<f64>>, p: usize) -> bool {
-    cov.is_some_and(|m| p < m.nrows() && m[(p, p)] == 0.0)
-}
-
 /// The guard warning, given the covariance matrix the step produced (`None`: no
 /// matrix). A collapse is a [`HeldReason::CollapsedAtGuard`] coordinate, whose SE is not
 /// reported (#2797); the sentence saying so depends on whether the step held it (a clean
@@ -3455,6 +3461,184 @@ pub(crate) fn inflated_rse_warning(
     )
 }
 
+/// Standard error, on the log scale, above which a combination of log-packed THETAs is
+/// practically unidentifiable (#3657): the data do not determine it to within a factor of `e`.
+///
+/// Measured on the fits that motivated it (Linux, FOCEI, analytic R-matrix): the largest
+/// such standard error of every well-determined fit there was ≤ 0.21; the unidentified
+/// directions were 65 (full TMDD, `KON` running toward infinity) and 307 and 856 (two-target
+/// binding, `KD2` and `S0` both estimated). Of 15 `examples/` fits with a covariance (from the
+/// first 25 alphabetically with a same-named `data/` file), two warn: `bioavailability` (`TVCL`, `TVV` beside `F`;
+/// 2326) and `emax_pkpd` (`TVE0`, `TVGAMMA`; 1.32, `TVE0` at RSE 124 %). An RSE of 100 % is
+/// about 1 on this scale.
+const UNIDENTIFIABLE_LOG_SE: f64 = 1.0;
+
+/// The share of a weak direction (sum of squared loadings) its named THETAs must make up.
+const UNIDENTIFIABLE_LOADING_SHARE: f64 = 0.9;
+
+/// A combination of log-packed THETAs the data do not determine: the eigenvector of the
+/// THETAs' covariance block with a standard error above [`UNIDENTIFIABLE_LOG_SE`].
+struct WeakDirection {
+    log_se: f64,
+    /// `(θ index, loading)`, largest `|loading|` first, until they make up
+    /// [`UNIDENTIFIABLE_LOADING_SHARE`] of the direction.
+    loadings: Vec<(usize, f64)>,
+}
+
+/// The weak directions of `cov`'s block of free, log-scale THETAs, largest standard error
+/// first. Empty without a covariance, or when the block has a non-finite entry.
+///
+/// Only THETAs whose packed coordinate is a log are examined: a log-packed one
+/// (`theta_lower >= 0`, coordinate `log θ`), and an identity-packed one the model uses on the
+/// log scale (`transform[i]` is [`ThetaTransform::Log`], `exp(THETA)`; #3659 review r1). A
+/// standard error there is a relative one in every coordinate alike, so the eigenvalues of
+/// the block compare across THETAs. Any other identity-packed THETA's coordinate carries its
+/// own unit; a partner of the block among those, or among Ω and σ, is not named.
+fn weak_directions(
+    cov: Option<&DMatrix<f64>>, params: &ModelParameters, transform: &[ThetaTransform],
+) -> Vec<WeakDirection> {
+    let Some(cov) = cov else {
+        return Vec::new();
+    };
+    let idx: Vec<usize> = (0..params.theta.len().min(cov.nrows()))
+        .filter(|&i| {
+            !params.theta_fixed.get(i).copied().unwrap_or(false)
+                && (crate::estimation::parameterization::theta_packs_log(params.theta_lower[i])
+                    || transform.get(i) == Some(&ThetaTransform::Log))
+        })
+        .collect();
+    let block = DMatrix::from_fn(idx.len(), idx.len(), |a, b| cov[(idx[a], idx[b])]);
+    if idx.is_empty() || block.iter().any(|v| !v.is_finite()) {
+        return Vec::new();
+    }
+    let eig = block.symmetric_eigen();
+    let mut out: Vec<WeakDirection> = (0..idx.len())
+        .filter(|&k| eig.eigenvalues[k] > UNIDENTIFIABLE_LOG_SE * UNIDENTIFIABLE_LOG_SE)
+        .map(|k| {
+            let v = eig.eigenvectors.column(k);
+            let mut order: Vec<usize> = (0..idx.len()).collect();
+            order.sort_by(|&a, &b| v[b].abs().total_cmp(&v[a].abs()));
+            let mut share = 0.0;
+            let loadings = order
+                .into_iter()
+                .take_while(|&a| {
+                    let more = share < UNIDENTIFIABLE_LOADING_SHARE;
+                    share += v[a] * v[a];
+                    more
+                })
+                .map(|a| (idx[a], v[a]))
+                .collect();
+            WeakDirection { log_se: eig.eigenvalues[k].sqrt(), loadings }
+        })
+        .collect();
+    out.sort_by(|a, b| b.log_se.total_cmp(&a.log_se));
+    out
+}
+
+/// The `practically_unidentifiable` warning (#3657), or `None` when the covariance has no
+/// weak direction ([`weak_directions`]). Names the THETAs that make up the weak directions,
+/// in THETA order, and the remedies.
+pub(crate) fn practically_unidentifiable_warning(
+    cov: Option<&DMatrix<f64>>, params: &ModelParameters, transform: &[ThetaTransform],
+) -> Option<(String, WarningEntry)> {
+    let dirs = weak_directions(cov, params, transform);
+    let worst = dirs.first()?.log_se;
+    let name = |i: usize| params.theta_names[i].clone();
+    let mut named: Vec<usize> = dirs.iter().flat_map(|d| d.loadings.iter().map(|l| l.0)).collect();
+    named.sort_unstable();
+    named.dedup();
+    // A direction that names one THETA is that THETA alone; only a direction naming several
+    // is a combination, and only then is a ratio or product of them determined (#3659 review
+    // r1). Single THETAs first, then each distinct set of several with its count, in THETA
+    // order whatever the eigensolver's order.
+    let mut sets: Vec<Vec<usize>> = dirs
+        .iter()
+        .map(|d| {
+            let mut s: Vec<usize> = d.loadings.iter().map(|l| l.0).collect();
+            s.sort_unstable();
+            s
+        })
+        .collect();
+    sets.sort();
+    let names = |s: &[usize]| s.iter().map(|&i| name(i)).collect::<Vec<_>>().join(", ");
+    let singles: Vec<usize> = sets.iter().filter(|s| s.len() == 1).map(|s| s[0]).collect();
+    let mut items: Vec<String> = Vec::new();
+    if !singles.is_empty() {
+        items.push(names(&singles));
+    }
+    for group in sets.chunk_by(|a, b| a == b).filter(|g| g[0].len() > 1) {
+        items.push(match group.len() {
+            1 => format!("a combination of {}", names(&group[0])),
+            k => format!("{k} combinations of {}", names(&group[0])),
+        });
+    }
+    let fix = if singles.len() < sets.len() {
+        "Fix one of them at a value from the literature or an earlier study; reparameterize so \
+         the model estimates what the data do determine (for example their ratio or product)"
+    } else if singles.len() == 1 {
+        "Fix it at a value from the literature or an earlier study"
+    } else {
+        "Fix them at values from the literature or an earlier study"
+    };
+    let what = format!("the data do not determine {}", items.join("; "));
+    let se = if dirs.len() == 1 { "standard error" } else { "largest standard error" };
+    let msg = format!(
+        "Practically unidentifiable: {what} ({se} {worst:.2} on the log scale; \
+         above {UNIDENTIFIABLE_LOG_SE}, not determined to within a factor of e). {fix}; \
+         replace a process the fit drives toward a limit by that limit (for example a binding \
+         rate running toward infinity by a quasi-equilibrium or quasi-steady-state form); or \
+         change the design or the observed quantity so the data inform it."
+    );
+    let details = serde_json::json!({
+        "log_se_threshold": UNIDENTIFIABLE_LOG_SE,
+        "parameters": named.iter().map(|&i| name(i)).collect::<Vec<_>>(),
+        "directions": dirs
+            .iter()
+            .map(|d| serde_json::json!({
+                "log_se": d.log_se,
+                "loadings": d
+                    .loadings
+                    .iter()
+                    .map(|&(i, l)| serde_json::json!({ "parameter": name(i), "loading": l }))
+                    .collect::<Vec<_>>(),
+            }))
+            .collect::<Vec<_>>(),
+    });
+    let entry = warning_entry(WarningCode::PracticallyUnidentifiable, msg.clone(), Some(details));
+    Some((msg, entry))
+}
+
+/// The codes of the post-fit warnings read off the covariance matrix and the standard errors.
+const SE_DERIVED_CODES: [WarningCode; 3] = [
+    WarningCode::InflatedRse,
+    WarningCode::HighCorrelation,
+    WarningCode::PracticallyUnidentifiable,
+];
+
+/// Replaces `out`'s SE-derived warnings ([`SE_DERIVED_CODES`]) by those of its current
+/// covariance matrix and standard errors, with the helpers `fit_inner` calls: after
+/// `run_covariance` swaps the matrix, the fit's own ones describe a matrix that is gone
+/// (#3659 review r1). Their structured entries follow at the next
+/// [`rebuild_warnings_structured`], which keys the entries by message.
+pub(crate) fn refresh_se_derived_warnings(
+    model: &CompiledModel, params: &ModelParameters, out: &mut FitResult,
+) {
+    out.warnings.retain(|w| !SE_DERIVED_CODES.contains(&classify_warning(w).category));
+    let fresh = [
+        inflated_rse_warning(&out.se_theta, params),
+        high_correlation_warning(out),
+        practically_unidentifiable_warning(
+            out.covariance_matrix.as_ref(),
+            params,
+            &model.theta_transform,
+        ),
+    ];
+    for (msg, entry) in fresh.into_iter().flatten() {
+        out.warnings.push(msg);
+        out.warnings_structured.push(entry);
+    }
+}
+
 /// Absolute correlation above which a parameter pair is flagged as
 /// collinear/non-identified. `0.95` is a common rule of thumb.
 const CORRELATION_WARN_THRESHOLD: f64 = 0.95;
@@ -3627,13 +3811,13 @@ pub(crate) fn stalled_at_init_warning(
     Some((msg, entry))
 }
 
-/// Build the human message + native structured entry for a **twin-less** transit /
-/// IG absorption closed form whose *fitted* per-subject EBE crosses into the
-/// flip-flop regime, or `None`.
+/// Build the human message + native structured entry for a **twin-less** IG absorption
+/// closed form whose *fitted* per-subject EBE crosses into the flip-flop regime, or `None`
+/// (transit's closed form serves every rate, #3258).
 ///
 /// The up-front [`check_absorption_flip_flop_no_twin`] reject only samples η = 0
 /// typical values. The flip-flop boundary is parameter-dependent, so a subject
-/// whose empirical-Bayes CL/V (or MTT/N, MAT/CV²) drives `ke` past the tilting
+/// whose empirical-Bayes CL/V (or MAT/CV²) drives `ke` past the tilting
 /// abscissa passes that check but still hits the closed form's clamp — an
 /// identically-zero profile that silently degenerates *that subject's* likelihood
 /// contribution (#785). A twin-*carrying* model reroutes such subjects to the ODE
@@ -3641,17 +3825,17 @@ pub(crate) fn stalled_at_init_warning(
 /// `f` / user-`[odes]` form declined the desugar).
 ///
 /// Runs at fit end, once the EBEs are known, and *warns* rather than erroring — the
-/// fit already completed — pointing at the ODE `transit()`/`igd()` forcing form,
+/// fit already completed — pointing at the ODE `igd()` forcing form,
 /// which reroutes per-eval at the actual η.
 pub(crate) fn absorption_flip_flop_ebe_warning(
     model: &CompiledModel, population: &Population, theta: &[f64], eta_hats: &[DVector<f64>],
 ) -> Option<(String, WarningEntry)> {
-    // Only a twin-less transit/IG closed form can degenerate this way: a twin-carrying
+    // Only a twin-less IG closed form can degenerate this way: a twin-carrying
     // model reroutes per-eval, a non-absorption model has no flip-flop regime.
     if !crate::api::twinless_absorption_closed_form(model) {
         return None;
     }
-    // Twin-less transit/IG closed forms reject IOV up front, so `eta_hats` carry exactly
+    // Twin-less IG closed forms reject IOV up front, so `eta_hats` carry exactly
     // the `n_eta` BSV etas (`n_kappa == 0`). Guard the length so an unexpected shape
     // skips the subject rather than panicking inside `pk_params_at_time`.
     let expected = model.n_eta + model.n_kappa;
@@ -3668,12 +3852,7 @@ pub(crate) fn absorption_flip_flop_ebe_warning(
     if crossers.is_empty() {
         return None;
     }
-    let is_transit = matches!(model.pk_model, PkModel::OneCptTransit | PkModel::TwoCptTransit);
-    let (abscissa_label, ode_fn, params) = if is_transit {
-        ("transit rate KTR = (n+1)/mtt", "transit()", "MTT / CL")
-    } else {
-        ("IG abscissa 1/(2·MAT·CV²)", "igd()", "MAT / CV² / CL")
-    };
+    let (abscissa_label, ode_fn, params) = ("IG abscissa 1/(2·MAT·CV²)", "igd()", "MAT / CV² / CL");
     let id_list = crossers.join(", ");
     let msg = format!(
         "{} subject(s) [{}] enter the analytic absorption closed form's clamp region — the \
@@ -3965,9 +4144,10 @@ pub(crate) fn integrates_odes(model: &CompiledModel) -> bool {
 /// `FitOptions::default()`'s. Naming the defaults would tell a user running
 /// `ode_method = rodas5p` from their model file that `ode_method = auto` had misbehaved.
 ///
-/// Only two fields are read back out — `ode_method` and `ode_stiff_abort_after` — and that is
-/// asserted, not assumed: `the_solver_warning_reads_only_the_two_options_this_view_carries`
-/// scans the function's source, so a third `options.` read fails the test rather than silently
+/// Only three fields are read back out — `ode_method`, `ode_stiff_abort_after` and `ode_reltol`
+/// (which stiff method `auto` escalates to, #3206) — and that is asserted, not assumed:
+/// `the_solver_warning_reads_only_the_options_this_view_carries` scans the function's source,
+/// so a fourth `options.` read fails the test rather than silently
 /// reporting a default through this view.
 ///
 /// A closed-form model with an [`AbsorptionOdeEquivalent`](crate::types::AbsorptionOdeEquivalent)
@@ -3982,7 +4162,25 @@ pub(crate) fn solver_reporting_options(model: &CompiledModel) -> FitOptions {
     FitOptions {
         ode_method: solver.method,
         ode_stiff_abort_after: solver.stiff_abort_after,
+        ode_reltol: solver.reltol,
         ..Default::default()
+    }
+}
+
+/// The `FitOptions` view [`ode_solver_diagnostics_warning`] reads in `fit()`: each of the
+/// fields it reads is the caller's value where the caller set one, and otherwise the model
+/// file's pin ([`solver_reporting_options`]), the same rule the integrator applies through
+/// `FitOptions::ode_solver_override` (#1212). Reading the caller's options straight through
+/// would name `ode_method = auto` for a model that pins `rk45` and is fitted with default
+/// options (#3273).
+pub(crate) fn fit_reporting_options(model: &CompiledModel, options: &FitOptions) -> FitOptions {
+    let set = options.ode_solver_override();
+    let pinned = solver_reporting_options(model);
+    FitOptions {
+        ode_method: set.method.unwrap_or(pinned.ode_method),
+        ode_stiff_abort_after: set.stiff_abort_after.unwrap_or(pinned.ode_stiff_abort_after),
+        ode_reltol: set.reltol.unwrap_or(pinned.ode_reltol),
+        ..options.clone()
     }
 }
 
@@ -4020,12 +4218,13 @@ pub(crate) fn solver_reporting_options(model: &CompiledModel) -> FitOptions {
 ///    dataset is the expected input on that entry point.
 /// 3. [`crate::api::check_model_data_warnings`] — the `W_STEADY_STATE_*` / `W_SDE_*` /
 ///    `W_MODELED_*` / `W_COMPARTMENT_FREE_DOSES` /
-///    `W_PER_CMT_UNMATCHED` bundle. The last of those is the one whose membership was
-///    argued rather than inherited (#1405 review): a declared per-CMT entry that no
-///    observation matched is a statement about the model and the data the caller handed
-///    in, and `predict()` dispatches through the same map, so the entry is exactly as
-///    inert there as in a fit. `predict_and_simulate_report_it_too` pins it on both
-///    paths.
+///    `W_PER_CMT_UNMATCHED` / `W_OBS_CMT_UNREAD` / `W_OBS_CMT_NOT_PREDICTED` bundle. `W_PER_CMT_UNMATCHED` is the
+///    one whose membership was argued rather than inherited (#1405 review): a declared
+///    per-CMT entry that no observation matched is a statement about the model and the
+///    data the caller handed in, and `predict()` dispatches through the same map, so the
+///    entry is exactly as inert there as in a fit. Its mirror `W_OBS_CMT_UNREAD` and
+///    `W_OBS_CMT_NOT_PREDICTED` (#3621) are the same kind of statement, so they ride along. Each has a
+///    `predict_and_simulate_report_it_too` pinning it on both paths.
 ///    Followed by `W_NEGATIVE_LAGTIME`, the non-fit severity of `fit()`'s
 ///    `E_NEGATIVE_LAGTIME` (#1189): one predicate, an error where data errors run and a
 ///    warning where the lag is served.
@@ -4398,12 +4597,19 @@ pub(crate) fn ode_solver_diagnostics_warning(
              {explicit}, no escalation was rejected, and no step clamped at the minimum step \
              size.{switched_info_clause} {provenance} Informational. The escalated \
              segments are the ones the stiffness probe judged stiff, a verdict that can be wrong \
-             on a model that is not stiff. To skip the probe, name a stiff method (ode_method = \
-             rodas5p or rodas4), which then runs every segment. Pin {explicit} only if those \
-             segments are not stiff: on a stiff system it can exhaust its step budget, \
-             freeze-pad them and return {wrong}, which W_ODE_SOLVER_DIAGNOSTICS reports. \
+             on a model that is not stiff. To skip the probe, name the stiff method \
+             (ode_method = {stiff}, the one auto escalated to), which then runs every segment. \
+             Pin {explicit} only if those segments are not stiff: on a stiff system it can \
+             exhaust its step budget, freeze-pad them and return {wrong}, which \
+             W_ODE_SOLVER_DIAGNOSTICS reports. \
              Compare the results against a stiff method before keeping it.",
             explicit = crate::ode::OdeMethod::EXPLICIT_FALLBACK.as_str(),
+            // #3206: the method `auto` escalates to, not a fixed pair.
+            stiff = crate::ode::stiffness::stiff_method_for(&crate::ode::OdeSolverOptions {
+                reltol: options.ode_reltol,
+                ..Default::default()
+            })
+            .as_str(),
             wrong = phase.wrong_result(),
             at = phase.at_label(),
             provenance = phase.provenance(),

@@ -8,6 +8,9 @@
 //! `.ctl`-backed comparison, and adds the F≠1 interaction (#327/#349/#419) the
 //! transitive check could reach only via self-consistency.
 //!
+//! Since #3620 the ferx model declares the central compartment's `F2`, as the control streams
+//! do: the bare `f=` is compartment 1's and reaches no dose here (pinned by the last test).
+//!
 //! ## Reference values
 //!
 //! `PRED` from **NONMEM 7.6.0**, `$ESTIMATION MAXEVAL=0` (evaluation at fixed
@@ -55,17 +58,25 @@ fn pop_of(csv: &str) -> Population {
     read_nonmem_csv(f.path(), None, None).expect("dataset loads")
 }
 
-/// 1- or 2-cpt oral model with a bound bioavailability `F` (initial value
-/// `tvf`). `F` is bound even when `tvf == 1.0`, so the `F=1` case exercises the
-/// F codepath as an identity rather than skipping it. Structural parameters
-/// match the control streams; `ETA_CL ~ 0` and evaluation at the initial thetas
-/// reproduce `PRED` at `η = 0`.
+/// 1- or 2-cpt oral model with the central compartment's bioavailability `F2`
+/// (initial value `tvf`), read by name (#3620), as the control streams' `F2`.
+/// `F2` is declared even when `tvf == 1.0`, so the `F=1` case exercises the F
+/// codepath as an identity rather than skipping it. Structural parameters match
+/// the control streams; `ETA_CL ~ 0` and evaluation at the initial thetas
+/// reproduce `PRED` at `η = 0`. With `bare`, the value is bound to the bare
+/// `f=` instead, which is compartment 1's and so reaches no dose here.
 fn oral_model(cpt: usize, tvf: f64) -> String {
+    oral_model_with(cpt, tvf, false)
+}
+
+fn oral_model_with(cpt: usize, tvf: f64, bare: bool) -> String {
+    let f_arg = if bare { ", f=F" } else { "" };
+    let f_name = if bare { "F" } else { "F2" };
     let (structural, extra_params, extra_indiv) = if cpt == 1 {
-        ("pk one_cpt_oral(cl=CL, v=V, ka=KA, f=F)".to_string(), String::new(), String::new())
+        (format!("pk one_cpt_oral(cl=CL, v=V, ka=KA{f_arg})"), String::new(), String::new())
     } else {
         (
-            "pk two_cpt_oral(cl=CL, v=V, q=Q, v2=V2, ka=KA, f=F)".to_string(),
+            format!("pk two_cpt_oral(cl=CL, v=V, q=Q, v2=V2, ka=KA{f_arg})"),
             "  theta TVQ(3.0, 0.1, 50.0)\n  theta TVV2(80.0, 5.0, 500.0)".to_string(),
             "  Q  = TVQ\n  V2 = TVV2".to_string(),
         )
@@ -85,7 +96,7 @@ fn oral_model(cpt: usize, tvf: f64) -> String {
   CL = TVCL * exp(ETA_CL)
   V  = TVV
   KA = TVKA
-  F  = TVF
+  {f_name} = TVF
 {extra_indiv}
 
 [structural_model]
@@ -269,5 +280,15 @@ fn one_cpt_central_infusion_matches_closed_form_and_nonmem() {
             &oracle,
             &format!("closed form F={tvf}"),
         );
+    }
+}
+
+// ── 6. The bare `f=` is compartment 1's (#3620): it leaves the CMT=2 infusion alone ──
+
+#[test]
+fn a_bare_f_does_not_reach_the_central_infusion() {
+    for (cpt, nonmem) in [(1, &ADVAN2_F1), (2, &ADVAN4_F1)] {
+        let case = format!("{cpt}-cpt bare f=0.6 on a CMT=2 infusion is F=1");
+        assert_both_paths_match(&oral_model_with(cpt, 0.6, true), 25.0, nonmem, &case);
     }
 }

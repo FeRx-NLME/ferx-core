@@ -72,6 +72,7 @@ fn route_entries(r: &FitResult) -> Vec<&crate::types::WarningEntry> {
 /// reports the route once, as `Info`, with the construct in the message and `details`;
 /// the same fit of the compiled twin reports nothing.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_fit_reports_an_interpreted_rhs_once_and_a_compiled_one_not_at_all() {
     let opts =
         FitOptions { outer_maxiter: 0, run_covariance_step: false, ..Default::default() }.quiet();

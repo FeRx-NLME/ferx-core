@@ -189,7 +189,7 @@ fn run_bootstrap_command(args: &[String], model_path: &str) -> Result<i32, Strin
     eprintln!(
         "Data:  {} subjects, {} observations from {}",
         prepared.population.subjects.len(),
-        prepared.population.n_obs(),
+        prepared.population.n_scored_records(),
         prepared.data_path
     );
     eprintln!(

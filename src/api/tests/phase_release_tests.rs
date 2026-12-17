@@ -5,6 +5,8 @@
 use super::fit_inner;
 use crate::parser::model_parser::rhs_regcode::kernel_jit::thread_cache_count;
 use crate::types::{EstimationMethod, FitOptions};
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 use std::path::Path;
 
 /// A closed-form model, where the settle check does not apply, with SIR as the fit's last plan
@@ -43,8 +45,15 @@ fn a_fit_whose_settle_check_does_not_apply_leaves_its_workers_empty() {
     };
     let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("a pool");
     let after = pool.install(|| {
-        let r = fit_inner(model, &population, &population, &model.default_params, &options)
-            .expect("the fit");
+        let r = fit_inner(
+            model,
+            &population,
+            &population,
+            &population,
+            &model.default_params,
+            &options,
+        )
+        .expect("the fit");
         assert!(r.sir_ess.is_some(), "fixture: SIR ran: {:?}", r.warnings);
         rayon::broadcast(|_| thread_cache_count())
     });

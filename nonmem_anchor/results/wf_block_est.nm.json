@@ -1,0 +1,87 @@
+{
+ "nonmem_version": "7.6.0",
+ "data_file": "warfarin.csv",
+ "data_records": 120,
+ "observations": 110,
+ "individuals": 10,
+ "nmtran_warnings": [2],
+ "markers": [
+  "MINIMIZATION SUCCESSFUL"
+ ],
+ "steps": [
+  {
+   "method": "First Order Conditional Estimation with Interaction",
+   "objv": -286.136,
+   "objv_without_constant": -286.13633875272933,
+   "objv_with_constant": -83.96986144770133,
+   "function_evaluations": 161,
+   "significant_digits": 5.3,
+   "etabar": [
+    [4.2524e-06, -4.064e-05, -0.00013701]
+   ],
+   "etabar_se": [
+    [0.053455, 0.030919, 0.18316]
+   ],
+   "p_val": [
+    [0.99994, 0.99895, 0.9994]
+   ],
+   "etashrinksd": [
+    [0.032073, 0.17608, 0.055506]
+   ],
+   "etashrinkvr": [
+    [0.064136, 0.35185, 0.11098]
+   ],
+   "ebvshrinksd": [
+    [0.028016, 0.17106, 0.03143]
+   ],
+   "ebvshrinkvr": [
+    [0.056024, 0.34183, 0.062851]
+   ],
+   "relativeinf": [
+    [99.949, 99.66, 99.937]
+   ],
+   "epsshrinksd": [
+    [14.688]
+   ],
+   "epsshrinkvr": [
+    [27.219]
+   ],
+   "final": {
+    "theta": [0.133, 7.74, 0.811, 0.0106],
+    "omega": {
+     "ETA1": [0.0286],
+     "ETA2": [0.0019, 0.00959],
+     "ETA3": [0.0, 0.0, 0.336]
+    },
+    "sigma": {
+     "EPS1": [1.0]
+    }
+   },
+   "markers": [
+    "MINIMIZATION SUCCESSFUL"
+   ]
+  }
+ ],
+ "control_stream_as_run": [
+  "$PROBLEM warfarin FOCEI, BLOCK(2) on CL,V, estimate (#3605)",
+  "$INPUT ID TIME DV EVID AMT CMT=DROP RATE MDV",
+  "$DATA warfarin.csv IGNORE=@",
+  "$SUBROUTINES ADVAN2 TRANS2",
+  "$PK",
+  "  CL = THETA(1)*EXP(ETA(1))",
+  "  V  = THETA(2)*EXP(ETA(2))",
+  "  KA = THETA(3)*EXP(ETA(3))",
+  "  S2 = V",
+  "$ERROR",
+  "  IPRED = F",
+  "  Y = IPRED*(1 + THETA(4)*EPS(1))",
+  "$THETA (0.001, 0.13, 10)  ; TVCL",
+  "$THETA (0.1, 7.7, 500)    ; TVV",
+  "$THETA (0.01, 0.8, 50)    ; TVKA",
+  "$THETA (0, 0.01)          ; PROP_ERR (SD)",
+  "$OMEGA BLOCK(2) 0.03 0.005 0.01",
+  "$OMEGA 0.3",
+  "$SIGMA 1 FIX",
+  "$ESTIMATION METHOD=1 INTER MAXEVAL=9999 SIGL=12 NSIG=5 PRINT=10"
+ ]
+}

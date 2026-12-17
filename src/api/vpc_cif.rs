@@ -34,16 +34,16 @@
 
 use super::simulate::simulate_with_options_impl;
 use super::vpc_tte::{
-    build_strata, check_band_options, checked_record, duplicate_id, horizon_and_cut, is_repeated,
-    no_tte_endpoint, refuse, stratum_grid, stratum_value, Entry, ObsRow, ReplicateCensor,
-    TteCensorRule, VpcCensoring, VpcGrid, VpcStratify,
+    build_strata, check_band_options, checked_record, duplicate_id, empty_stratum_warning,
+    horizon_and_cut, is_repeated, no_tte_endpoint, refuse, stratum_grid, stratum_value, Entry,
+    ObsRow, ReplicateCensor, TteCensorRule, VpcCensoring, VpcGrid, VpcStratify,
 };
 use super::{SimulateOptions, SimulationResult};
 use crate::diagnostics::EngineError;
 use crate::stats::cif::{aalen_johansen, vpc_band_cif, CifCurve};
 use crate::stats::km::{band_over, VpcBand};
 use crate::types::{CompiledModel, ModelParameters, ObsRecord, Population, SimOutcome};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const WHO: Entry = Entry::Cif;
 
@@ -129,7 +129,8 @@ pub struct CifVpc {
     pub probs: [f64; 3],
     pub censoring: VpcCensoring,
     pub strata: Vec<CifVpcStratum>,
-    /// The simulator's warnings (a degenerate hazard draw, a failed ODE solve, …).
+    /// The simulator's warnings (a degenerate hazard draw, a failed ODE solve, …), then
+    /// one `W_VPC_EMPTY_STRATUM` per stratum that has no band at any grid time (#3115).
     pub warnings: Vec<String>,
 }
 
@@ -157,9 +158,9 @@ fn observed_cause_rows(
 ) -> Result<(Vec<ObsRow>, Vec<usize>, Vec<Option<f64>>, Vec<String>), EngineError> {
     let list = cmts.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
     let mut picked: Vec<(String, f64, usize, Option<f64>)> = Vec::new();
-    let mut seen: HashMap<&str, ()> = HashMap::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for s in &population.subjects {
-        if seen.insert(s.id.as_str(), ()).is_some() {
+        if !seen.insert(s.id.as_str()) {
             return Err(duplicate_id(WHO, &s.id));
         }
         // Per cause: the (time, is an event) of each of its records.
@@ -337,7 +338,7 @@ pub fn vpc_cif(
     let horizon = horizon_and_cut(&mut rows, opts.sim.horizon);
 
     let n_strata = values.len();
-    let (reps, warnings) = simulate_cause_replicates(
+    let (reps, mut warnings) = simulate_cause_replicates(
         model, population, params, opts, &cmts, &rows, n_strata, horizon,
     )?;
 
@@ -372,6 +373,17 @@ pub fn vpc_cif(
             let obs = grid.iter().map(|&t| observed.at(k, t)).collect();
             cause_bands.push(CifCauseBand { cmt, band: on_grid(band, obs) });
         }
+        // Every cause band shares the survival band's `n_used` (`CifCurve::at` is `None`
+        // exactly where `all_cause.at` is), so one warning per stratum, read from it.
+        warnings.extend(empty_stratum_warning(
+            WHO,
+            &label,
+            &grid,
+            &survival.n_used,
+            probs,
+            curves.iter().map(|c| c.all_cause.time.as_slice()),
+            None,
+        ));
         strata.push(CifVpcStratum {
             label,
             value,

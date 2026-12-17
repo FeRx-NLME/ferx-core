@@ -29,9 +29,11 @@
 //!   interrupted run's journal is never the only copy of its own recovery data.
 //!
 //! The fits themselves live beside the journal as `fits/<hash>.json`. They are
-//! a *cache*: a missing or unreadable one costs the reused candidate its
-//! `FitResult`, never its journalled criterion and verdict, so a corrupt fit
-//! file degrades a resume instead of failing it.
+//! a *cache*: a missing or unreadable one costs a resume that candidate's
+//! refit (#3421), never the run, so a corrupt fit file degrades a resume
+//! instead of failing it. The row's journalled criterion is not read back in
+//! its place, since an older build may have scored it under another
+//! definition.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -262,8 +264,9 @@ fn store_fit(dir: &Path, hash: &str, fit: &FitResult) -> Result<(), String> {
     std::fs::create_dir_all(fits_dir(dir))
         .map_err(|e| format!("cannot create `{}`: {e}", fits_dir(dir).display()))?;
     let temp = part_path(&final_path);
-    let text = serde_json::to_string(fit)
-        .map_err(|e| format!("cannot serialize the fit of `{hash}`: {e}"))?;
+    // `to_json_value`, the writer `from_json_str` pairs with: it stamps `schema_version`,
+    // so a fit cached under an older schema is a miss (a refit), not a misread.
+    let text = fit.to_json_value().to_string();
     std::fs::write(&temp, text).map_err(|e| format!("cannot write `{}`: {e}", temp.display()))?;
     std::fs::rename(&temp, &final_path).map_err(|e| {
         let _ = std::fs::remove_file(&temp);
@@ -622,6 +625,7 @@ fn data_fingerprint(data: &Population) -> String {
             reset_period_times,
             pk_only_covariates,
             reset_times,
+            restart_times,
             reset_covariates,
             cmt_toggles,
             cens,
@@ -635,7 +639,16 @@ fn data_fingerprint(data: &Population) -> String {
             pk_only_occasions,
             fremtype,
             obs_records,
+            // Each record's file row (#3591): reporting only, no fit reads it, and
+            // hashing it would move the digest of every journal already written.
+            obs_rows: _,
+            record_rows: _,
             endpoint_covariates,
+            // Each record's data row is also a pk-only row, whose label
+            // `pk_only_occasions` writes, except in a subject of endpoint rows only
+            // (#3095). No fit reads the labels, only the sdtab, so a resume cannot reuse
+            // a wrong fit for want of them; skipped so no digest moves (#3586).
+            endpoint_occasions: _,
             filled_cells,
             // Set only on a `--simulate` population (#2372), which a search never reads:
             // how the data were generated, not data a fit reads.
@@ -650,6 +663,11 @@ fn data_fingerprint(data: &Population) -> String {
         let _ = writeln!(buf, "obs_cmts={obs_cmts:?}");
         let _ = writeln!(buf, "pk_only_times={pk_only_times:?}");
         let _ = writeln!(buf, "reset_times={reset_times:?}");
+        // The resets that restart TIME (#3612), only when there is one: they move where
+        // TAFD and TAD restart, and data with no restart keeps the digest it had.
+        if !restart_times.is_empty() {
+            let _ = writeln!(buf, "restart_times={restart_times:?}");
+        }
         let _ = writeln!(buf, "cens={cens:?}");
         let _ = writeln!(buf, "occasions={occasions:?}");
         let _ = writeln!(buf, "obs_l2={obs_l2:?}");

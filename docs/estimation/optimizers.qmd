@@ -67,7 +67,7 @@ aliases for `nlopt_lbfgs`. The built-in implementation is slated for removal.
 
 | Key | Algorithm | Notes |
 |-----|-----------|-------|
-| `trust_region` | Newton trust-region with Steihaug CG | Uses the analytic outer gradient and a BHHH approximate Hessian `H ≈ 4 Σ dᵢdᵢᵀ` built from the same per-subject total derivatives `dᵢ` the gradient sums (always positive semi-definite; [#2974](https://github.com/FeRx-NLME/ferx-core/issues/2974)). The CG budget defaults to `ceil(sqrt(n_params)).clamp(5, n_params)`; pin it with `steihaug_max_iters`. Best combined with `inits_from_nca` since it benefits from good starting values. Stops when it can no longer make progress — see [convergence reporting](#trust-region-convergence-reporting). |
+| `trust_region` | Newton trust-region with Steihaug CG | Uses the analytic outer gradient and a BHHH approximate Hessian `H ≈ 4 Σ dᵢdᵢᵀ` built from the same per-subject total derivatives `dᵢ` the gradient sums (always positive semi-definite; [#2974](https://github.com/FeRx-NLME/ferx-core/issues/2974)). The CG budget defaults to `ceil(sqrt(n_params)).clamp(5, n_params)`; pin it with `steihaug_max_iters`. The quadratic model can instead use the exact adjoint Hessian (`trust_region_hessian = exact`, or `auto` where BHHH is rank-deficient; [#3638](https://github.com/FeRx-NLME/ferx-core/issues/3638)), see [exact curvature](#trust-region-exact-hessian). Best combined with `inits_from_nca` since it benefits from good starting values. Stops when it can no longer make progress — see [convergence reporting](#trust-region-convergence-reporting). |
 
 ### Trust-region convergence reporting {#trust-region-convergence-reporting}
 
@@ -346,7 +346,9 @@ Since #3005, after the outer optimizer of a FOCE-family fit stops (and after the
 `[mixture]` overrides, wherever it landed, on its internal guard included. It re-scores the stop and
 evaluates the objective once per such variance with that variance alone raised back to 1/1000 of its
 initial value, at the same one inner budget as the guard check below. Each variance that is lower
-there by more than `1e-6` is re-inflated to its initial value and the fit is resumed once.
+there by more than `1e-6` is re-inflated to its initial value and the fit is resumed once. The
+re-score is cold; a subject it finds on the stop's own EBE but scores worse there, across a kink of
+the prediction, keeps the stop's EBE ([a cold re-solve on the other side of the kink](foce.qmd#inner-loop-kink-cold-side), #3578).
 
 The outcomes are those of the guard check. A resumed run that ends lower is reported with an
 `optimizer_health` warning naming each variance, its value and both objectives; on the C-QTc model
@@ -509,7 +511,7 @@ A leg started at the incumbent can verify a stop that a different start would le
 legs have settled, two more rounds of legs may run (#2645). Each opens from somewhere the legs could
 not reach, and the fit keeps a round only if it ended lower; otherwise the incumbent and its verdict
 stand. Neither start wins everywhere, which is why the warm legs run first: a cold start left a
-subject unconverged on the `transit_flip_flop` ODE twin, and on one simulated dataset the cold
+subject unconverged on the `transit_flip_flop` ODE twin (before #3258 moved transit flip-flop to the closed form), and on one simulated dataset the cold
 round ended several OFV above the incumbent. A `[mixture]` fit runs neither round (#2745).
 
 - **From a cold solve's modes.** A cold solve at the verified point runs, and if any subject's `−2LL`
@@ -640,7 +642,9 @@ kept beside it as `optimizer_stop` (#2785), and the two can disagree in either d
 - a bare `Failure` is converged when the OFV trace has gone flat and a cold re-solve
   reproduces it ([Leaving the initial estimates](#leaving-the-initial-estimates)) — the
   analytic-gradient L-BFGS returns one at a plateaued optimum its line search can no longer
-  improve on;
+  improve on. When the cold re-solve scores materially worse instead, the fit is not converged,
+  and a `convergence` warning beside "Outer optimization did not converge" gives both OFVs and
+  points to `inner_maxiter` / `inner_restarts` (#2194);
 - an `FtolReached`, an `XtolReached`, or that same accepted `Failure` is **not** converged when the
   estimates are not a stationary point of the objective.
 
@@ -755,3 +759,17 @@ Enable `global_search = true` to run a derivative-free CRS2-LM pre-search before
 The pre-search uses NLopt's Controlled Random Search and requires lower/upper bounds on all theta parameters. It hands off to the local optimizer (`optimizer` key) once the budget is exhausted.
 
 See also [`fit-options.md`](../model-file/fit-options.qmd) for the full list of optimizer-related options.
+
+### Trust-region exact Hessian {#trust-region-exact-hessian}
+
+BHHH `4 Σ dᵢdᵢᵀ` has rank at most the number of subjects, so with fewer subjects than free parameters
+the quadratic model is flat in some directions and the step length there is set by the radius alone.
+`trust_region_hessian = exact` replaces it with the exact `∂²OFV/∂x²` assembled per subject from the
+adjoint (the matrix the covariance step uses), symmetrised and passed through
+`max(|λ|, 1e-8 λ_max)` on its eigenvalues so the model stays convex and a Newton step is exact
+wherever the Hessian is already positive definite and well conditioned (no eigenvalue below
+`1e-8 λ_max`). `auto` takes this route only on iterations where the
+BHHH matrix is numerically rank-deficient. Whenever the exact route declines, the iteration uses BHHH.
+Covariate-NN penalties and mixtures always use BHHH. With `verbose = true` the fit reports how many
+Hessian calls used the exact matrix, and the time spent in gradient calls and in the Hessian
+assembly. The inner solves run by objective evaluations are counted in neither.

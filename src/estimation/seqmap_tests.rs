@@ -145,6 +145,7 @@ fn subject_with_obs_slices_every_per_observation_vec_alike() {
     s.obs_rgroup = vec![20, 21, 22, 23, 24];
     s.fremtype = vec![0, 0, 0, 0, 0];
     s.cens = vec![0, 1, 0, -1, 0];
+    s.obs_rows = vec![5, 6, 7, 8, 9];
     let t = subject_with_obs(&s, &[1, 3]);
     // Pinned by an exhaustive destructure: a new `Subject` field fails to compile here
     // until this test says whether it is per-observation.
@@ -163,6 +164,7 @@ fn subject_with_obs_slices_every_per_observation_vec_alike() {
         reset_period_times: _,
         pk_only_covariates: _,
         reset_times: _,
+        restart_times: _,
         reset_covariates: _,
         cmt_toggles: _,
         cens,
@@ -174,7 +176,10 @@ fn subject_with_obs_slices_every_per_observation_vec_alike() {
         pk_only_occasions: _,
         fremtype,
         obs_records: _,
+        obs_rows,
+        record_rows: _,
         endpoint_covariates: _,
+        endpoint_occasions: _,
         filled_cells: _,
         simulated_mixnum: _,
     } = t;
@@ -191,6 +196,7 @@ fn subject_with_obs_slices_every_per_observation_vec_alike() {
     assert_eq!(obs_l2, vec![11, 13]);
     assert_eq!(obs_rgroup, vec![21, 23]);
     assert_eq!(fremtype, vec![0, 0]);
+    assert_eq!(obs_rows, vec![6, 8]);
     // An empty optional stays empty.
     let u = subject_with_obs(&two_dose_subject(), &[0]);
     assert!(u.occasions.is_empty() && u.obs_l2.is_empty() && u.obs_raw_times.is_empty());
@@ -720,7 +726,8 @@ fn seqmap_csv_writes_one_row_per_observation() {
     let (ofv, table) = evaluate_cold(&model, &pop, &params, &opts).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("m-seqmap.csv");
-    crate::io::output::write_seqmap_csv(&table, &model.eta_names, path.to_str().unwrap()).unwrap();
+    ferx_model::internal::write_seqmap_csv(&table, &model.eta_names, path.to_str().unwrap())
+        .unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     let mut lines = text.lines();
     assert_eq!(

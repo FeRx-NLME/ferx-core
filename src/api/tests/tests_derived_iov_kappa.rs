@@ -94,6 +94,9 @@ fn sr_iov(n_obs: usize) -> SubjectResult {
         mixest: None,
         extra_columns: Vec::new(),
         per_obs_tad: Vec::new(),
+        per_discrete_tad: Vec::new(),
+        #[cfg(feature = "survival")]
+        per_tte_tad: Vec::new(),
         compartment_states: Vec::new(),
         discrete_rows: Vec::new(),
         #[cfg(feature = "survival")]
@@ -121,6 +124,7 @@ fn derived_and_indiv_use_per_occasion_kappa() {
                 }),
             },
             uses_compartments: false,
+            dense_prediction: false,
         },
         // K_OUT exercises DerivedContext.eta threading (eta[1] = occasion κ).
         DerivedExprSpec {
@@ -129,6 +133,7 @@ fn derived_and_indiv_use_per_occasion_kappa() {
                 eval: Box::new(|ctx: &DerivedContext| ctx.eta.get(1).copied().unwrap_or(-1.0)),
             },
             uses_compartments: false,
+            dense_prediction: false,
         },
     ];
 
@@ -147,7 +152,15 @@ fn derived_and_indiv_use_per_occasion_kappa() {
         vec![vec![DVector::from_vec(vec![ln2]), DVector::from_vec(vec![ln3])]];
     let mut subjects_results = vec![sr_iov(4)];
 
-    compute_extra_output_columns(&model, &population, &[], &kappas, &mut subjects_results, None);
+    compute_extra_output_columns(
+        &model,
+        &population,
+        &population,
+        &[],
+        &kappas,
+        &mut subjects_results,
+        None,
+    );
 
     let cols = &subjects_results[0].extra_columns;
     let cl = &cols.iter().find(|(n, _)| n == "CL_OUT").unwrap().1;
@@ -183,6 +196,7 @@ fn missing_kappa_falls_back_to_zero() {
             }),
         },
         uses_compartments: false,
+        dense_prediction: false,
     }];
     let model = minimal_iov_model(derived_exprs);
     let population = Population {
@@ -197,7 +211,15 @@ fn missing_kappa_falls_back_to_zero() {
     let kappas: Vec<Vec<DVector<f64>>> = vec![vec![]];
     let mut subjects_results = vec![sr_iov(4)];
 
-    compute_extra_output_columns(&model, &population, &[], &kappas, &mut subjects_results, None);
+    compute_extra_output_columns(
+        &model,
+        &population,
+        &population,
+        &[],
+        &kappas,
+        &mut subjects_results,
+        None,
+    );
 
     let cl = &subjects_results[0].extra_columns[0].1;
     for (j, &v) in cl.iter().enumerate() {
@@ -264,7 +286,15 @@ fn tad_uses_per_dose_occasion_lag() {
         vec![vec![DVector::from_vec(vec![0.0]), DVector::from_vec(vec![0.5])]];
     let mut subjects_results = vec![sr_iov(2)];
 
-    compute_extra_output_columns(&model, &population, &[], &kappas, &mut subjects_results, None);
+    compute_extra_output_columns(
+        &model,
+        &population,
+        &population,
+        &[],
+        &kappas,
+        &mut subjects_results,
+        None,
+    );
 
     let tad = &subjects_results[0].per_obs_tad;
     assert!(
@@ -342,11 +372,79 @@ fn tad_uses_per_compartment_alag_on_ode_models() {
     let kappas: Vec<Vec<DVector<f64>>> = Vec::new(); // no IOV
     let mut subjects_results = vec![sr_iov(1)];
 
-    compute_extra_output_columns(&model, &population, &theta, &kappas, &mut subjects_results, None);
+    compute_extra_output_columns(
+        &model,
+        &population,
+        &population,
+        &theta,
+        &kappas,
+        &mut subjects_results,
+        None,
+    );
 
     let tad = &subjects_results[0].per_obs_tad;
     // 3 − (dose@0 + ALAG2=2) = 1.0; the pre-fix bare-lag path gives 3.0.
     assert!((tad[0] - 1.0).abs() < 1e-9, "tad: {}", tad[0]);
+}
+
+/// #3620: on a `pk` model the bare `lagtime=` is compartment 1's and `ALAG2` (read by name)
+/// compartment 2's, so TAD anchors each dose on its own compartment's lag. A CMT 1 dose at 0
+/// (lag 1.5) and a CMT 2 dose at 10, observed at 3 and 13: TAD 1.5 and then 3.0 with no
+/// `ALAG2` (the CMT 2 dose is undelayed; before #3620 it took the bare 1.5 and gave 1.5), or
+/// 1.0 with `ALAG2 = 2`.
+#[test]
+fn tad_takes_each_dose_compartments_lag_on_pk_models() {
+    for (alag2, want) in [(false, [1.5, 3.0]), (true, [1.5, 1.0])] {
+        let src = format!(
+            "[parameters]\n  theta TVCL(5.0, 0.1, 100.0)\n  theta TVV(50.0, 1.0, 500.0)\n  \
+             theta TVKA(1.0, 0.1, 10.0)\n  theta TVLAG(1.5, 0.01, 10.0)\n  theta TVLAG2(2.0, 0.01, 10.0)\n  \
+             omega ETA_CL ~ 0.09\n  sigma PROP ~ 0.04 (sd)\n[individual_parameters]\n  \
+             CL = TVCL * exp(ETA_CL)\n  V = TVV\n  KA = TVKA\n  LAG = TVLAG\n{}\
+             [structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA, lagtime=LAG)\n\
+             [error_model]\n  DV ~ proportional(PROP)\n",
+            if alag2 { "  ALAG2 = TVLAG2\n" } else { "" }
+        );
+        let model = crate::parser::model_parser::parse_full_model(&src).expect("parse ok").model;
+        let subject = Subject {
+            id: "S1".into(),
+            doses: vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(10.0, 100.0, 2, 0.0, false, 0.0),
+            ],
+            obs_times: vec![3.0, 13.0],
+            obs_raw_times: vec![3.0, 13.0],
+            observations: vec![1.0, 1.0],
+            obs_cmts: vec![2, 2],
+            cens: vec![0, 0],
+            occasions: vec![1, 1],
+            dose_occasions: vec![1, 1],
+            ..Default::default()
+        };
+        let population = Population {
+            subjects: vec![subject],
+            covariate_names: Vec::new(),
+            dv_column: "DV".into(),
+            input_columns: Vec::new(),
+            exclusions: None,
+            warnings: Vec::new(),
+        };
+        let theta = model.default_params.theta.clone();
+        let kappas: Vec<Vec<DVector<f64>>> = Vec::new();
+        let mut subjects_results = vec![sr_iov(2)];
+        compute_extra_output_columns(
+            &model,
+            &population,
+            &population,
+            &theta,
+            &kappas,
+            &mut subjects_results,
+            None,
+        );
+        let tad = &subjects_results[0].per_obs_tad;
+        for (j, w) in want.iter().enumerate() {
+            assert!((tad[j] - w).abs() < 1e-9, "ALAG2={alag2} obs {j}: tad {} want {w}", tad[j]);
+        }
+    }
 }
 
 // ── #1189: a negative lag is a fit-init error, as in NONMEM ──────────────────
@@ -926,7 +1024,15 @@ fn tad_lag_uses_dose_covariate_not_obs() {
     let kappas: Vec<Vec<DVector<f64>>> = vec![vec![DVector::from_vec(vec![0.0])]];
     let mut subjects_results = vec![sr_iov(1)];
 
-    compute_extra_output_columns(&model, &population, &[], &kappas, &mut subjects_results, None);
+    compute_extra_output_columns(
+        &model,
+        &population,
+        &population,
+        &[],
+        &kappas,
+        &mut subjects_results,
+        None,
+    );
 
     let tad = &subjects_results[0].per_obs_tad;
     assert!(
@@ -1056,6 +1162,7 @@ fn unlabelled_observation_reports_kappa_zero_beside_an_occasion_zero_dose() {
             }),
         },
         uses_compartments: false,
+        dense_prediction: false,
     }];
     let model = minimal_iov_model(derived_exprs);
     let mut subject = two_occasion_subject();
@@ -1075,7 +1182,15 @@ fn unlabelled_observation_reports_kappa_zero_beside_an_occasion_zero_dose() {
     let kappas: Vec<Vec<DVector<f64>>> = vec![vec![DVector::from_vec(vec![2.0_f64.ln()])]];
     let mut subjects_results = vec![sr_iov(4)];
 
-    compute_extra_output_columns(&model, &population, &[], &kappas, &mut subjects_results, None);
+    compute_extra_output_columns(
+        &model,
+        &population,
+        &population,
+        &[],
+        &kappas,
+        &mut subjects_results,
+        None,
+    );
 
     let cl = &subjects_results[0].extra_columns[0].1;
     assert_eq!(cl.len(), 4);

@@ -2,6 +2,8 @@ use super::fit;
 use super::simulate_with_seed;
 use super::{simulate_with_options, SimOutcome};
 use crate::types::*;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 
 use std::collections::HashMap;
 
@@ -878,6 +880,35 @@ fn test_apply_iov_occasion_labels_pk_only_rows() {
         super::apply_iov_occasion_rule(&mut pop, &rule, true, &mut Vec::new());
         for s in &pop.subjects {
             assert_eq!(s.pk_only_occasions, want, "{rule:?}");
+        }
+    }
+}
+
+// An endpoint record by the rule its pk-only twin follows (#3586): the same times as
+// `test_apply_iov_occasion_labels_pk_only_rows`, the same labels, stale ones replaced.
+#[test]
+fn test_apply_iov_occasion_labels_endpoint_records() {
+    use crate::types::ObsRecord;
+    let edge = 3.5f64;
+    for (rule, times, want) in [
+        (
+            IovOccasionRule::TimeWindows(vec![edge]),
+            vec![2.0, edge.next_down(), edge, 5.0],
+            vec![0u32, 0, 1, 1],
+        ),
+        (IovOccasionRule::PerDose, vec![5.0, edge.next_down(), -1.0, edge], vec![1, 0, 0, 1]),
+    ] {
+        let mut pop = make_iov_population();
+        for s in &mut pop.subjects {
+            s.endpoint_occasions = vec![9; times.len()];
+            s.obs_records = times
+                .iter()
+                .map(|&t| ObsRecord::DiscreteState { time: t, raw_time: t, state: 0, cmt: 3 })
+                .collect();
+        }
+        super::apply_iov_occasion_rule(&mut pop, &rule, true, &mut Vec::new());
+        for s in &pop.subjects {
+            assert_eq!(s.endpoint_occasions, want, "{rule:?}");
         }
     }
 }
@@ -2083,6 +2114,7 @@ fn iov_with_compartments_derived_emits_unsupported_warning() {
             eval: Box::new(|ctx| ctx.compartments.first().copied().unwrap_or(f64::NAN)),
         },
         uses_compartments: true,
+        dense_prediction: false,
     });
     let pop = make_iov_population();
     let opts = fast_opts(EstimationMethod::Foce, Optimizer::Bobyqa, false);
@@ -2147,6 +2179,7 @@ fn analytical_oral_depot_infusion_with_compartments_derived_emits_warning() {
             eval: Box::new(|ctx| ctx.compartments.first().copied().unwrap_or(f64::NAN)),
         },
         uses_compartments: true,
+        dense_prediction: false,
     });
 
     // One subject with an explicit zero-order infusion into the depot (cmt 1):
@@ -2480,7 +2513,7 @@ fn test_npde_derives_occasions_from_the_iov_occasion_rule() {
     let (nsim, seed) = (50, Some(1980));
 
     let (column, w_column) =
-        compute_npde_npd_diag(&model, &labelled, params, nsim, seed, None).expect("npde");
+        compute_npde_npd_diag(&model, &labelled, params, nsim, seed, None, None).expect("npde");
     let (rule, w_rule) = compute_npde_npd_diag(
         &model,
         &unlabelled,
@@ -2488,10 +2521,11 @@ fn test_npde_derives_occasions_from_the_iov_occasion_rule() {
         nsim,
         seed,
         Some(&IovOccasionRule::PerDose),
+        None,
     )
     .expect("npde");
     let (bare, w_bare) =
-        compute_npde_npd_diag(&model, &unlabelled, params, nsim, seed, None).expect("npde");
+        compute_npde_npd_diag(&model, &unlabelled, params, nsim, seed, None, None).expect("npde");
 
     assert!(column.iter().all(|s| s.npd.iter().all(|v| v.is_finite())));
     assert_eq!(
@@ -2525,6 +2559,7 @@ fn test_npde_derives_occasions_from_the_iov_occasion_rule() {
         nsim,
         seed,
         Some(&IovOccasionRule::Column),
+        None,
     )
     .expect("npde");
     assert_eq!(npde_bits(&col_rule), npde_bits(&column));
@@ -2552,6 +2587,7 @@ fn test_npde_post_hoc_matches_the_fit_under_a_derived_rule() {
         opts.npde_nsim,
         opts.npde_seed,
         res.iov_occasion.as_ref(),
+        None,
     )
     .expect("npde");
     let at_fit: Vec<(Vec<u64>, Vec<u64>)> = res

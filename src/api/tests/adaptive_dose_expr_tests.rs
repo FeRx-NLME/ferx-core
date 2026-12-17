@@ -656,3 +656,44 @@ fn the_reported_dose_expression_read_is_the_value_used() {
     }
     assert_eq!(exprs.resolve(spec, &p.model, theta, &present, None).plan.start_dose, 1200.0);
 }
+
+/// A reset tied with the record before it (#3470) at 6 runs 1e-10 h after it, with every
+/// later row, so the WT-80 row written at 12 runs at 12 + δ, and so does the first
+/// decision. The plan has to read WT there, and the decision audit has to check the log
+/// against that engine-clock grid. With `tied = false` the observation is written at 5,
+/// the reset follows every record and nothing moves: the control.
+///
+/// Regressions (#3510 review r2, N1): the plan evaluated at the written `at[0]` (dose 750,
+/// from WT 50); the audit comparing the log with the written `at` (the default run refused
+/// with "is logged off the schedule").
+#[test]
+fn a_tied_reset_before_the_first_decision_doses_from_the_row_written_there() {
+    let p = parsed(
+        "  observe = CENT / V
+  at = every 12 from 12 to 48
+  start_dose = 15 * WT
+  route = infuse(cmt=1, over=1)
+  dose_bounds = [0, 4000]
+  when signal > 1000000 : decrease 25%",
+    );
+    for tied in [true, false] {
+        let obs = if tied { 6 } else { 5 };
+        let population = pop(&format!(
+            "ID,TIME,DV,AMT,EVID,CMT,MDV,WT
+1,0,0,0,0,1,0,50
+1,{obs},0,0,0,1,0,50
+1,6,0,0,3,1,1,50
+1,12,0,0,0,1,0,80
+1,24,0,0,0,1,0,80
+1,48,0,0,0,1,0,80
+"
+        ));
+        let reset = population.subjects[0].reset_times[0];
+        assert_eq!(reset > 6.0, tied, "premise: only the tie moves the reset ({reset})");
+        let r = run(&p, &population)
+            .unwrap_or_else(|e| panic!("tied = {tied}: the verified run passes the audit: {e}"));
+        assert_eq!(first_dose(&r, "1"), 1200.0, "tied = {tied}: 15 × WT 80");
+        let times: Vec<f64> = r.ledger.iter().filter(|e| e.sim == 1).map(|e| e.time).collect();
+        assert_eq!(times, vec![12.0, 24.0, 36.0, 48.0], "tied = {tied}: written times");
+    }
+}

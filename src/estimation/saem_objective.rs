@@ -26,8 +26,9 @@
 //!
 //! ferx keeps, per subject, a running log-sum-exp of `−nll_i` over the convergence phase, one
 //! draw per iteration: the chain state after the E-step, scored under the parameters the
-//! iteration ends with. With step `γ_k = 1/(k − K₁)` the stochastic-approximation average *is*
-//! this plain mean. The accumulator reads the NLL cache the iteration refreshes anyway, so the
+//! iteration ends with. It is this plain mean whatever `saem_step_exponent` is; under the
+//! classical step `γ_k = 1/(k − K₁)` the stochastic-approximation average coincides with it.
+//! The accumulator reads the NLL cache the iteration refreshes anyway, so the
 //! objective is free.
 
 use crate::types::CompiledModel;

@@ -24,7 +24,7 @@
 //!    redundant. The winner and the candidates are ranked; the best is the
 //!    final model.
 //!
-//! The criterion defaults to the **BIC(random)** — `OFV + n_parameters ·
+//! The criterion defaults to the **BIC(random)** — `ofv_data + n_parameters ·
 //! ln(n_subjects)`, Pharmpy's `bic_random`, which is what `type = "bic"`
 //! means for this tool; the `[strictness]` gate and `[rank] cutoff` apply
 //! as in every search here.

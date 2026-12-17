@@ -161,6 +161,19 @@ fn omega_distance_is_the_prior_metric() {
     assert!((omega_distance(&[0.0, 0.0], &[0.0, 3.0], &omega) - 3.0).abs() < 1e-12);
 }
 
+/// The starts [`screen_walk`] descends from over [`screen_pool`] when every descent ends where
+/// it starts, so each start is a distinct end point and the walk stops at `SCREEN_TOP_K`.
+fn screen_starts(
+    obj: &dyn Fn(&[f64]) -> f64, omega: &crate::types::OmegaMatrix, n_eta: usize, n: usize,
+    id: &str,
+) -> Vec<Vec<f64>> {
+    let pool = screen_pool(obj, omega, n_eta, n, id);
+    screen_walk(pool, omega, |e| Some((e, InnerExit::Converged, 0.0)))
+        .into_iter()
+        .map(|d| d.expect("the identity descent is finite").0)
+        .collect()
+}
+
 /// The starts the screen keeps from `sorted` (a stable sort of the draws by objective): of the
 /// pool's lowest, lowest first, each farther than `SCREEN_MIN_OMEGA_DIST` from those before.
 fn spread(sorted: &[Vec<f64>], omega: &crate::types::OmegaMatrix) -> Vec<Vec<f64>> {
@@ -779,7 +792,10 @@ fn final_ebe_check_reports_both_directions_and_the_screen() {
 /// fixture bisects to Δ: the population totals tie. The scaled `H` is what stands in for
 /// #2646's measured case, an EBE that loses on the inner objective and wins on `log|H|`,
 /// and it is also what keeps the seeded re-solve from holding S2's best, so no whole
-/// candidate holds both subjects'.
+/// candidate holds both subjects'. S2's incumbent η̂ is also moved off the mode by
+/// `S2_OFF_MODE` (+0.291 in the individual objective, measured): at the cold η̂ itself the
+/// final check would give the cold solve back the held EBE (#3588), S2 would no longer
+/// mask S1, and the fixture would test a 15.6 basin shift instead.
 ///
 /// Mutations: the per-subject trigger dropped (the totals tie, so the cold solve is kept),
 /// the merged candidate dropped (a whole candidate is reported, Δ too high), and
@@ -788,6 +804,7 @@ fn final_ebe_check_reports_both_directions_and_the_screen() {
 /// nobody, and the cold solve stands.
 #[test]
 fn final_ebe_check_takes_each_subjects_lowest_when_the_totals_tie() {
+    const S2_OFF_MODE: f64 = 0.01;
     use crate::estimation::outer_optimizer::{
         final_ebe_check, final_inner_solve, score_final_ebes, EbeCandidate,
     };
@@ -820,8 +837,20 @@ fn final_ebe_check_takes_each_subjects_lowest_when_the_totals_tie() {
         etas[0] = trapped.0[0].clone();
         h_mats[0] = trapped.1[0].clone();
         h_mats[1] *= scale;
+        etas[1][0] += S2_OFF_MODE;
         score_final_ebes(&m, &population, params, (etas, h_mats, kappas), &opts)
     };
+    let s2_objective = |eta: &DVector<f64>| {
+        let s2 = &population.subjects[1];
+        let (theta, omega, sigma) = (&params.theta, &params.omega, &params.sigma.values);
+        2.0 * crate::stats::likelihood::individual_nll(&m, s2, theta, eta.as_slice(), omega, sigma)
+    };
+    let s2_off = s2_objective(&incumbent_at(1.0).0[1]) - s2_objective(&cold.0[1]);
+    assert!(
+        s2_off > 0.1,
+        "premise: S2's incumbent η̂ is off its mode in the individual objective, past the \
+         1e-3 bound under which #3588 gives the cold solve back the held EBE ({s2_off:.3e})"
+    );
     let gap = |scale: f64| incumbent_at(scale).3 - cold.3;
     assert!(gap(1.0) > 5.0, "premise: S1's modes differ ({})", gap(1.0));
     let (mut lo, mut hi) = (1e-3, 1.0);
@@ -888,6 +917,178 @@ fn final_ebe_check_takes_each_subjects_lowest_when_the_totals_tie() {
         w.iter().any(|w| w.contains("of 2 subjects (S1, S2)")),
         "both reported EBEs are the ones the screen moved: {w:?}"
     );
+}
+
+/// #3588: a final EBE check on the flip-flop pair whose incumbent is its own cold solve with
+/// S1's `H` scaled by `scale`: the same η̂, a lower term, the stand-in for a kink of a clipped
+/// prediction (as in `focei_pipeline_tests.rs`). Returns the reported and incumbent OFVs, the
+/// cold solve's, the warnings and `converged`.
+fn final_check_on_a_kink(scale: f64, adopt: bool) -> (f64, f64, f64, Vec<String>, bool) {
+    use crate::estimation::outer_optimizer::{
+        final_ebe_check, final_inner_solve, score_final_ebes,
+    };
+    use crate::estimation::parameterization::compute_mu_k;
+
+    let (m, opts) = model(CONFIGS[0].omega);
+    let population = flip_flop_population();
+    let params = &m.default_params;
+    let at = FitOptions { inner_screen: 100, inner_twin_seed: false, threads: Some(1), ..opts };
+    let mu_k = compute_mu_k(&m, &params.theta, at.mu_referencing);
+    let s = final_inner_solve(&m, &population, params, &mu_k, None, &at);
+    assert_eq!(s.screen_moved_ids, ["S1"], "premise: the screen moves S1");
+    let cold = score_final_ebes(
+        &m,
+        &population,
+        params,
+        (s.etas.clone(), s.h_mats.clone(), s.kappas.clone()),
+        &at,
+    );
+    let mut h_mats = s.h_mats;
+    h_mats[0] *= scale;
+    let incumbent = score_final_ebes(&m, &population, params, (s.etas, h_mats, s.kappas), &at);
+    let mut converged = true;
+    let (reported, w) =
+        final_ebe_check(&m, &population, params, incumbent.clone(), adopt, &at, &mut converged);
+    (reported.3, incumbent.3, cold.3, w, converged)
+}
+
+/// #3588: a cold solve on the incumbent's own mode, 7.67 worse only through the FOCE
+/// linearisation, is read as the incumbent: no `units worse`, the incumbent reported, under
+/// both Gauss–Newton (`adopt = false`) and the trust region. S1 keeps its screen flag: the
+/// held EBE is at the mode the screen found, which the descent from η = 0 does not reach.
+///
+/// Mutations: the `keep_held_in_solve` call in `final_ebe_check` deleted reddens it on the
+/// `units worse` warning; the screen ID taken off a kept subject reddens it on the screen
+/// assertion. S1 has no stall here, so the stall ID's removal is pinned by
+/// `the_verified_stop_keeps_the_held_modes_only_where_certified_and_its_flags_follow`, through
+/// the shared `keep_held_in_solve`.
+#[test]
+fn final_ebe_check_keeps_the_incumbents_mode_the_cold_solve_found() {
+    for adopt in [false, true] {
+        let (reported, incumbent, cold, w, converged) = final_check_on_a_kink(0.25, adopt);
+        assert!(cold - incumbent > 5.0, "premise: a material gap ({cold} vs {incumbent})");
+        assert!(!w.iter().any(|w| w.contains("units worse")), "adopt {adopt}: {w:?}");
+        assert_eq!(w.len(), 1, "adopt {adopt}: {w:?}");
+        assert!(
+            w[0].contains("Sobol screen") && w[0].contains("of 1 subject (S1)"),
+            "adopt {adopt}: S1 keeps its screen flag: {}",
+            w[0]
+        );
+        assert!(converged, "adopt {adopt}: {w:?}");
+        assert_eq!(reported, incumbent, "adopt {adopt}");
+    }
+}
+
+/// #3588 in the value reported: a same-mode cold solve 0.0295 worse, above
+/// `PLATEAU_OFV_THRESHOLD` and below `BASIN_SHIFT_ABS_TOL`, fires neither of the trust
+/// region's recovery triggers, so before #3588 it reported the cold term.
+///
+/// Mutation: the `keep_held_in_solve` call in `final_ebe_check` deleted reddens it on the
+/// reported value (the first assertion).
+#[test]
+fn the_trust_region_reports_the_incumbents_term_on_a_small_kink_gap() {
+    let (reported, incumbent, cold, w, converged) = final_check_on_a_kink(0.995, true);
+    assert_eq!(reported, incumbent, "the trust region reports the incumbent's term (cold {cold})");
+    let gap = cold - incumbent;
+    assert!(gap > 1e-3 && gap < 0.05, "premise: a gap no trigger sees ({gap})");
+    assert!(converged, "{w:?}");
+    assert!(w.len() == 1 && w[0].contains("Sobol screen"), "only S1's screen flag: {w:?}");
+}
+
+/// #3588, the mirror of the two tests above: the incumbent's S1 `H` scaled *up*, so the cold
+/// solve scores 0.0586 / 1.0772 / 8.2658 lower on the same mode, the other side of the kink.
+/// Before the rule was two-sided, each demoted `converged` with the #1565 basin-shift warning
+/// ("1 subject's EBEs stayed in a higher individual mode") under both `adopt` arms, and the
+/// trust region reported the lower term. Now: converged, no basin shift, the incumbent reported.
+///
+/// Mutation: the one-sided gate back reddens every scale on `converged`.
+#[test]
+fn final_ebe_check_reads_a_lower_cold_term_on_the_incumbents_mode_as_the_incumbent() {
+    for scale in [1.01, 1.2, 4.0] {
+        for adopt in [false, true] {
+            let (reported, incumbent, cold, w, converged) = final_check_on_a_kink(scale, adopt);
+            assert!(incumbent - cold > 0.05, "premise ×{scale}: {incumbent} vs {cold}");
+            assert!(converged, "×{scale} adopt {adopt}: {w:?}");
+            assert!(!w.iter().any(|w| w.contains("*lower*")), "×{scale} adopt {adopt}: {w:?}");
+            assert_eq!(reported, incumbent, "×{scale} adopt {adopt}");
+        }
+    }
+}
+
+/// #3588: a subject given back its held EBE and one the cold solve still loses, in one check.
+/// S1 is T1's kink stand-in (`H` ×0.25 at the cold η̂); S2's incumbent is off its mode
+/// (η̂ +0.01, past the 1e-3 bound) with `H` ×0.25, so it wins S2 on `log|H|` and is not given
+/// back. The start-dependence warning names S2 alone, and says that its cold objective holds
+/// S1's held EBE. Then the other direction, the unmasking of plan §4: S1's incumbent in the
+/// trapped mode and S2 the kink stand-in. S2 is given back, so it no longer offsets S1's lower
+/// cold mode, and the basin shift is reported, saying the same of S2.
+///
+/// Mutations: `final_ebe_check` passing 0 for the count to either warning reddens its arm.
+#[test]
+fn final_ebe_check_says_which_cold_objective_it_prints() {
+    use crate::estimation::outer_optimizer::{
+        final_ebe_check, final_inner_solve, score_final_ebes,
+    };
+    use crate::estimation::parameterization::compute_mu_k;
+
+    let (m, opts) = model(CONFIGS[0].omega);
+    let mut population = flip_flop_population();
+    population.subjects.insert(1, flip_flop_subject("S2", &CONFIGS[0]));
+    let params = &m.default_params;
+    let at = FitOptions { inner_screen: 100, inner_twin_seed: false, threads: Some(1), ..opts };
+    let mu_k = compute_mu_k(&m, &params.theta, at.mu_referencing);
+    let s = final_inner_solve(&m, &population, params, &mu_k, None, &at);
+    assert_eq!(s.screen_moved_ids, ["S1", "S2"], "premise: the screen moves both");
+    let trapped = final_inner_solve(
+        &m,
+        &population,
+        params,
+        &mu_k,
+        None,
+        &FitOptions { inner_screen: 0, ..at.clone() },
+    );
+    let mut unmasking = (s.etas.clone(), s.h_mats.clone(), s.kappas.clone());
+    unmasking.0[0] = trapped.etas[0].clone();
+    unmasking.1[0] = trapped.h_mats[0].clone();
+    unmasking.1[1] *= 0.25;
+    let unmasking = score_final_ebes(&m, &population, params, unmasking, &at);
+    let (mut etas, mut h_mats) = (s.etas, s.h_mats);
+    h_mats[0] *= 0.25;
+    h_mats[1] *= 0.25;
+    etas[1][0] += 0.01;
+    let incumbent = score_final_ebes(&m, &population, params, (etas, h_mats, s.kappas), &at);
+    for adopt in [false, true] {
+        let mut converged = true;
+        let (_, w) =
+            final_ebe_check(&m, &population, params, incumbent.clone(), adopt, &at, &mut converged);
+        let worse = w.iter().find(|w| w.contains("units worse"));
+        let worse = worse.unwrap_or_else(|| panic!("adopt {adopt}: S2 is lost: {w:?}"));
+        assert!(
+            worse.contains("on 1 subject (S2)") && !worse.contains("(S1)"),
+            "adopt {adopt}: {worse}"
+        );
+        assert!(
+            worse.contains(
+                "re-solving them cold (after giving 1 subject back the optimizer's EBE on the \
+                 same mode) scores"
+            ),
+            "adopt {adopt}: {worse}"
+        );
+
+        let mut converged = true;
+        let (_, w) =
+            final_ebe_check(&m, &population, params, unmasking.clone(), adopt, &at, &mut converged);
+        assert!(!converged, "adopt {adopt}: S1's lower cold mode is a basin shift: {w:?}");
+        let shift = w.iter().find(|w| w.contains("*lower*"));
+        let shift = shift.unwrap_or_else(|| panic!("adopt {adopt}: no basin shift: {w:?}"));
+        assert!(
+            shift.contains(
+                "cold at the final parameters (after giving 1 subject back the optimizer's EBE \
+                 on the same mode) scores"
+            ) && shift.contains("1 subject's EBEs stayed"),
+            "adopt {adopt}: {shift}"
+        );
+    }
 }
 
 /// #2646 under AGQ: the objective has no per-subject term to compare, so the whole
@@ -1583,7 +1784,17 @@ fn candidate_nm_stops(
             let base = solve(m, o, subj, 0, 0, None);
             flip_flop_twin_start(m, subj, &p.theta, base.eta.as_slice()).into_iter().collect()
         }
-        Swap::Screen => screen_starts(&obj, &p.omega, m.n_eta, 100, &subj.id),
+        // Every start the walk may descend from: a walk whose descents never end finitely
+        // runs `SCREEN_MAX_DESCENTS` spread starts, a superset of any real walk's.
+        Swap::Screen => {
+            let mut starts = Vec::new();
+            let pool = screen_pool(&obj, &p.omega, m.n_eta, 100, &subj.id);
+            screen_walk(pool, &p.omega, |e| {
+                starts.push(e);
+                None
+            });
+            starts
+        }
         // `off` is the `inner_restarts = 0` solve; one restart seeds `±2·sd` on every
         // coordinate of a scan-all subject.
         Swap::Axis => (0..m.n_eta)
@@ -1784,3 +1995,140 @@ fn a_large_screen_spreads_its_starts_out_of_one_mode() {
     assert!(omega_distance(&all[0], &all[1], &omega) <= SCREEN_MIN_OMEGA_DIST);
     assert_eq!(got, spread(&all, &omega));
 }
+
+/// Runs [`screen_walk`] over a 1-D pool `0, 0.6, 1.2, …` (32 points, each farther than
+/// `SCREEN_MIN_OMEGA_DIST` from every other under Ω = 1, so every point is a start) with
+/// `end` as the descent, and returns `(start, end)` of every descent run.
+fn walk_1d(end: impl Fn(f64) -> Option<f64>) -> Vec<(f64, Option<f64>)> {
+    let omega = diag_omega(&[1.0]);
+    let pool: Vec<Vec<f64>> = (0..SCREEN_POOL).map(|i| vec![0.6 * i as f64]).collect();
+    let mut starts = Vec::new();
+    let ends = screen_walk(pool, &omega, |e| {
+        starts.push(e[0]);
+        end(e[0]).map(|x| (vec![x], InnerExit::Converged, 0.0))
+    });
+    assert_eq!(starts.len(), ends.len(), "one descent per start");
+    starts.into_iter().zip(ends.into_iter().map(|d| d.map(|(e, _, _)| e[0]))).collect()
+}
+
+/// #3178: one mode's basin is wider than the start spacing, so the first three starts all
+/// reconverge to it. The walk keeps descending until three end points lie apart, and so
+/// reaches the modes at 5 and 10 that the plain top three never would. Dies when the walk
+/// stops after `SCREEN_TOP_K` descents (the #3024 rule).
+#[test]
+fn the_screen_walk_descends_past_starts_that_reconverge_to_one_mode() {
+    let got = walk_1d(|x| {
+        Some(if x < 1.5 {
+            0.0
+        } else if x < 2.5 {
+            5.0
+        } else {
+            10.0
+        })
+    });
+    let ends: Vec<f64> = got.iter().map(|(_, e)| e.unwrap()).collect();
+    // The straddle: the first `SCREEN_TOP_K` descents find only the one mode.
+    assert!(ends[..SCREEN_TOP_K].iter().all(|&e| e == 0.0), "{got:?}");
+    assert_eq!(ends, [0.0, 0.0, 0.0, 5.0, 5.0, 10.0], "{got:?}");
+}
+
+/// An end point counts as new only when it is far from *every* earlier one: 0.2 is far from
+/// 5 but within `SCREEN_MIN_OMEGA_DIST` of 0, so the walk runs a fourth descent.
+#[test]
+fn a_screen_end_point_is_new_only_when_far_from_every_earlier_one() {
+    let modes = [0.0, 5.0, 0.2, 10.0, 20.0];
+    let got = walk_1d(|x| Some(modes[(x / 0.6).round() as usize % modes.len()]));
+    let ends: Vec<f64> = got.iter().map(|(_, e)| e.unwrap()).collect();
+    assert_eq!(ends, [0.0, 5.0, 0.2, 10.0], "{got:?}");
+}
+
+/// A unimodal subject, or one whose descents all fail, pays the cap and no more: the first
+/// `SCREEN_MAX_DESCENTS` starts of a pool that has more. A descent that is not finite counts
+/// toward the cap but is no end point.
+#[test]
+fn the_screen_walk_stops_at_the_descent_cap() {
+    let want: Vec<f64> = (0..SCREEN_MAX_DESCENTS).map(|i| 0.6 * i as f64).collect();
+    assert!(SCREEN_MAX_DESCENTS < SCREEN_POOL, "the pool must hold more starts than the cap");
+    for (name, got) in [("unimodal", walk_1d(|_| Some(0.0))), ("not finite", walk_1d(|_| None))] {
+        let starts: Vec<f64> = got.iter().map(|(s, _)| *s).collect();
+        assert_eq!(starts, want, "{name}");
+    }
+    // A non-finite descent is no end point: two finite modes among failures are not three.
+    let got = walk_1d(|x| {
+        if x == 0.0 {
+            Some(0.0)
+        } else if x == 0.6 {
+            Some(5.0)
+        } else {
+            None
+        }
+    });
+    assert_eq!(got.len(), SCREEN_MAX_DESCENTS);
+}
+
+/// #3178, on the subject that showed it: ID 5 of `data/two_cpt_oral_cov.csv` under the #2863
+/// model, at the parameters where that fit with `inner_screen = 4000` stopped (`RUN8_AT_4000`).
+/// The subject has two modes, objective −12.3491 at `η ≈ (−0.18, −0.09, 0.00)`, which a cold
+/// solve without the screen reaches, and −12.6475 at `η ≈ (−0.16, −1.46, −1.36)`. Every screen
+/// size reaches the lower one. Measured (macOS arm64): with the walk cut at three descents,
+/// `inner_screen` 100, 4000 and 8000 stay at −12.3491; at eight, none does. The two modes'
+/// objectives at the four sizes that reach them agree to 3e-14.
+#[test]
+fn every_screen_size_reaches_the_lower_mode_of_the_2863_subject() {
+    const UPPER: f64 = -12.349077976731653;
+    const LOWER: f64 = -12.647459797255657;
+    let parsed = parse_full_model(RUN8_AT_4000).expect("the #2863 model parses");
+    let (m, opts) = (parsed.model, parsed.fit_options);
+    let pop = crate::io::datareader::read_nonmem_csv(
+        std::path::Path::new("data/two_cpt_oral_cov.csv"),
+        None,
+        None,
+    )
+    .expect("the #2863 data reads");
+    let subj = pop.subjects.iter().find(|s| s.id == "5").expect("subject 5");
+    // The straddle: without the screen the cold solve stays in the upper mode.
+    let off = solve(&m, &opts, subj, 0, 20, None);
+    assert!((off.nll - UPPER).abs() < 1e-9, "inner_screen = 0: nll {}", off.nll);
+    for n in [100, 400, 1000, 2000, 4000, 8000, 16000] {
+        let on = solve(&m, &opts, subj, n, 20, None);
+        assert!(
+            (on.nll - LOWER).abs() < 1e-9,
+            "inner_screen = {n}: nll {} is not the lower mode {LOWER} (upper {UPPER})",
+            on.nll
+        );
+        assert!(on.screen_moved, "inner_screen = {n}: the screen moved the EBE");
+    }
+}
+
+/// The #2863 model (`run8.ferx`) at the estimates its fit with `inner_restarts = 20`,
+/// `inner_screen = 4000` ended at, the covariate medians resolved and their exponents fixed.
+const RUN8_AT_4000: &str = "[parameters]
+  theta TVCL(4.519038, 0.1, 100.0)
+  theta TVV(48.100578, 1.0, 500.0)
+  theta TVKA(1.274929, 0.01, 10.0)
+  omega ETA_CL ~ 0.114054
+  omega ETA_V  ~ 0.169999
+  omega ETA_KA ~ 0.324062
+  sigma PROP_ERR ~ 0.059464 (sd)
+  theta TVQ(9.137990, 0.0, 1000000.0)
+  theta TVV2(91.621721, 0.0, 1000000.0)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV  * exp(ETA_V)
+  KA = TVKA * exp(ETA_KA)
+  Q = TVQ
+  V2 = TVV2
+[structural_model]
+  pk two_cpt_oral(cl=CL, v1=V, q=Q, v2=V2, ka=KA)
+[covariates]
+  WT   continuous
+  CRCL continuous
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[fit_options]
+  method     = focei
+  inner_restarts = 20
+[covariate_model]
+  CL ~ WT power(center = 70.85, fix = 0.821439)
+  CL ~ CRCL power(center = 82.9, fix = 0.571117)
+";

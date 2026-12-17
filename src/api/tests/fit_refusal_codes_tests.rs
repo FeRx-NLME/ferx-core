@@ -606,6 +606,87 @@ fn rtte_records_out_of_order_are_coded() {
     assert!(check.iter().any(|d| d.code == "E_RTTE_RECORDS"), "{check:?}");
 }
 
+/// #3152: on an ODE-accumulated clock-forward RTTE endpoint, an EVID=3/4 reset inside the
+/// risk window zeroes `H` and scored the subject at the silent 1e20 sentinel. It is
+/// `E_RTTE_RECORDS`; a reset at TIME 0 or after the last record is not. Under `clock = reset`
+/// the model is scored (#3507) and the risk-window reset is still refused.
+#[cfg(feature = "survival")]
+#[test]
+fn an_ode_rtte_reset_inside_the_risk_window_is_coded() {
+    use crate::types::{EndpointLikelihood, EventType, ObsRecord, RtteClock, TteRecurrence};
+    let src = crate::test_models::ODE_9.replace("  cmt    = 2\n", "  cmt    = 2\n  type = rtte\n");
+    let mut model = parse_model_string(&src).expect("parse");
+    let pop_entering_at = |entry_time: f64, reset_times: Vec<f64>| {
+        let rec = |time, event_type| ObsRecord::Event { time, event_type, entry_time, cmt: 2 };
+        population_of(vec![Subject {
+            id: "1".to_string(),
+            doses: [0.0, 12.0, 24.0]
+                .map(|t| crate::types::DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0))
+                .to_vec(),
+            obs_records: vec![
+                rec(8.0, EventType::Exact),
+                rec(20.0, EventType::Exact),
+                rec(30.0, EventType::RightCensored),
+            ],
+            reset_times,
+            ..Default::default()
+        }])
+    };
+    let pop = |reset_times: Vec<f64>| pop_entering_at(0.0, reset_times);
+    let coded = |model: &CompiledModel, pop: &Population| {
+        crate::api::check_model_data(model, pop).into_iter().find(|d| d.code == "E_RTTE_RECORDS")
+    };
+    let want = "Subject '1': RTTE endpoint CMT=2 has an ODE-accumulated `hazard = ...` and an \
+                EVID=3/4 reset at TIME=14, inside its risk window. The reset zeroes the \
+                cumulative hazard, so the gaps across it cannot be scored. Drop the reset, or \
+                end the subject's records before it.";
+    let err = fit_refusal(&model, &pop(vec![14.0]), &model.default_params, &FitOptions::default());
+    assert_coded(&err, "reset", "E_RTTE_RECORDS", Some("event_model"), want);
+    assert_eq!(coded(&model, &pop(vec![14.0])).expect("check").message, want);
+    for t in [0.0, 31.0] {
+        assert!(coded(&model, &pop(vec![t])).is_none(), "a reset at {t} is outside the window");
+    }
+    // A reset at a window end counts (#3204 review round 2, mutant A): at an interior
+    // record (8), at the last record (30), and at a first record's entry (4).
+    for (entry, t) in [(0.0, 8.0), (0.0, 30.0), (4.0, 4.0)] {
+        let d = coded(&model, &pop_entering_at(entry, vec![t])).expect("a window end is inside");
+        assert!(d.message.contains(&format!("reset at TIME={t},")), "{}", d.message);
+    }
+    // The window starts at the first record's entry: a reset at 2 on a subject entering at 4
+    // precedes both reads of `H`, so it is not refused (#3600 review round 1, row 1).
+    assert!(coded(&model, &pop_entering_at(4.0, vec![2.0])).is_none(), "a reset before entry");
+    for ep in model.endpoints.values_mut() {
+        if let EndpointLikelihood::Tte { recurrence, .. } = ep {
+            *recurrence = TteRecurrence::Repeated { clock: RtteClock::Reset };
+        }
+    }
+    assert!(coded(&model, &pop(Vec::new())).is_none(), "clock = reset is scored (#3507)");
+    assert_eq!(coded(&model, &pop(vec![14.0])).expect("reset in the window").message, want);
+}
+
+/// The risk-window reset refusal is scoped to ODE-accumulated hazards: on an analytic-family
+/// RTTE endpoint the same reset at TIME=14 is not refused (#3204 review round 2, mutant B).
+#[cfg(feature = "survival")]
+#[test]
+fn an_analytic_rtte_reset_inside_the_risk_window_is_not_refused() {
+    use crate::types::{EventType, ObsRecord};
+    let src = std::fs::read_to_string("examples/rtte_exponential.ferx").expect("example");
+    let model = parse_model_string(&src).expect("parse");
+    let rec = |time, event_type| ObsRecord::Event { time, event_type, entry_time: 0.0, cmt: 2 };
+    let pop = population_of(vec![Subject {
+        id: "1".to_string(),
+        obs_records: vec![
+            rec(8.0, EventType::Exact),
+            rec(20.0, EventType::Exact),
+            rec(30.0, EventType::RightCensored),
+        ],
+        reset_times: vec![14.0],
+        ..Default::default()
+    }]);
+    let check = crate::api::check_model_data(&model, &pop);
+    assert!(check.iter().all(|d| d.code != "E_RTTE_RECORDS"), "{check:?}");
+}
+
 /// With two repeated-event endpoints both out of time order, `E_RTTE_RECORDS` names the
 /// **lower** CMT, and not the higher one, on every compile (#2531): the check returns
 /// the first bad endpoint it walks, so the walk order is the message.
@@ -615,7 +696,7 @@ fn rtte_records_out_of_order_are_coded() {
 #[cfg(feature = "survival")]
 #[test]
 fn rtte_records_refusal_names_the_lowest_bad_cmt_on_every_compile() {
-    use crate::survival::endpoint_order_test_helpers::COMPILES;
+    use crate::model_tests::survival::endpoint_order_test_helpers::COMPILES;
     use crate::types::{EventType, ObsRecord};
     let src = "[parameters]\n  theta TVA(0.15, 0.001, 10.0)\n  theta TVB(0.10, 0.001, 10.0)\n\
                [event_model a]\n  cmt = 2\n  type = rtte\n  family = exponential\n  scale = TVA\n\

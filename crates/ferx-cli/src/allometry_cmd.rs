@@ -190,7 +190,7 @@ fn run_allometry_command(args: &[String]) -> Result<i32, String> {
     eprintln!(
         "Data: {} subjects, {} observations",
         base.prepared.population.subjects.len(),
-        base.prepared.population.n_obs()
+        base.prepared.population.n_scored_records()
     );
     let result = run_allometry(
         &base,

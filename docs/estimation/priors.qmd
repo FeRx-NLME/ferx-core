@@ -52,9 +52,10 @@ Two consequences worth knowing before you read a result:
   for. Normalisation constants are dropped on both halves (ferx's −2 log L
   already omits $N\log 2\pi$), so a priored ferx OFV is not absolutely comparable
   to a priored NONMEM objective — compare a **ΔOFV against a null twin** instead.
-- **AIC and BIC are computed from `ofv_data`.** A penalized objective is not a
-  log-likelihood, and an information criterion built from one would silently
-  reward a tighter prior.
+- **AIC and BIC are computed from `ofv_data`**, including every
+  [BIC variant](../api/fitting.qmd#bic-variants-bic) a model search ranks on. A
+  penalized objective is not a log-likelihood, and an information criterion built
+  from one would silently reward a tighter prior.
 
 ## Which scale the prior lives on
 

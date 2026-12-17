@@ -6,12 +6,16 @@ use crate::io::data_source::DataSource;
 use crate::io::datareader::{
     read_nonmem_csv_routed, read_nonmem_csv_routed_from, CsvInput, MissingDvPolicy, SelectionFilter,
 };
+#[allow(unused_imports)]
+use ferx_model::internal::*;
 use std::collections::HashMap;
 use std::path::Path;
 
 pub(crate) use crate::model_checks::{
     model_routes_rows_by_cmt, obs_routing_for, referenced_columns,
 };
+
+pub use ferx_model::types::ReaderSettings;
 
 /// Log-transform every observation (including M3 LLOQ values carried on CENS
 /// rows — they live in the same `observations` vector) in place, for LTBS case 2
@@ -156,8 +160,7 @@ pub fn prepare_run(model_path: &str, data_path: Option<&str>) -> Result<Prepared
 /// [`prepare_run`] with the CLI's `--inits-from-nca` override, which has to be
 /// applied before `build_init_params` reads the parsed model.
 pub fn prepare_run_with_inits(
-    model_path: &str, data_path: Option<&str>,
-    inits_override: Option<crate::suggest_start::NcaInit>,
+    model_path: &str, data_path: Option<&str>, inits_override: Option<crate::types::NcaInit>,
 ) -> Result<PreparedRun, EngineError> {
     // One read of the model file (#1752): the parse, the binders, `model_hash` and
     // the stored `model_text` are all this read, never a later version of the file.
@@ -235,7 +238,7 @@ pub fn prepare_run_with_inits(
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RunOverrides {
     /// Overrides `[fit_options] inits_from_nca` (the CLI's `--inits-from-nca`).
-    pub inits_from_nca: Option<crate::suggest_start::NcaInit>,
+    pub inits_from_nca: Option<crate::types::NcaInit>,
     /// Overrides `[fit_options] threads` (the CLI's `--threads`). `Some(0)` means
     /// the engine default was asked for by name; see [`FitOptions::threads`].
     pub threads: Option<usize>,
@@ -274,8 +277,7 @@ pub(crate) fn apply_threads_override(
 /// option. When `inits_override` is `None` the model-file value is used as-is;
 /// when `Some(method)` it forces that NCA strategy regardless of the file.
 pub fn run_model_with_data_inits(
-    model_path: &str, data_path: Option<&str>,
-    inits_override: Option<crate::suggest_start::NcaInit>,
+    model_path: &str, data_path: Option<&str>, inits_override: Option<crate::types::NcaInit>,
 ) -> Result<(FitResult, Population), EngineError> {
     run_model_with_overrides(
         model_path,
@@ -312,7 +314,7 @@ pub fn run_model_with_overrides(
     eprintln!(
         "Data:  {} subjects, {} observations from {}",
         population.subjects.len(),
-        population.n_obs(),
+        population.n_scored_records(),
         data_path
     );
 
@@ -532,24 +534,26 @@ pub fn run_model_simulate_with_overrides(
     // observations": it is the only thing that allocates sigma, and every model
     // otherwise carries a default `pk_model`, so the structural model alone can't
     // distinguish intent.
-    // CTMM (#759) cannot be simulated yet — sampling a discrete-state trajectory from
-    // the generator is a later slice. Return a clear Err here rather than fall through
+    // CTMM (#759) cannot be simulated — there is no sampling of a discrete-state trajectory
+    // from the generator (#820). Return a clear Err here rather than fall through
     // to the "nothing to simulate" message (CTMM-only) or the all-zero Gaussian emitter
     // (with `times`); the library `simulate()` chokepoint panics on the same case.
+    // A DTMM (#3319) is simulated from data, never from a synthetic design: its chain
+    // starts at each subject's first observed state.
     #[cfg(feature = "markov")]
     if parsed.model.has_dtmm() {
-        return Err(crate::entry_refusals::ctmm_unsupported(
-            "[simulation]: a [markov_model] `type = dtmm` endpoint cannot be simulated yet — \
-             sampling a discrete-time state chain is a later slice. fit() supports DTMM; \
-             --simulate does not.",
+        return Err(crate::entry_refusals::dtmm_unsupported(
+            "[simulation]: a [markov_model] `type = dtmm` endpoint cannot be simulated from a \
+             synthetic design — its chain starts at each subject's first observed state, which \
+             a [simulation] block does not give. Simulate on a dataset (--data) instead.",
         ));
     }
     #[cfg(feature = "markov")]
     if parsed.model.has_ctmm() {
         // `E_CTMM_UNSUPPORTED`, the code `simulate*` gives it (#2062 review N2).
         return Err(crate::entry_refusals::ctmm_unsupported(
-            "[simulation]: a [markov_model] (CTMM) endpoint cannot be simulated yet — \
-             sampling a discrete-state trajectory from the generator is a later slice. \
+            "[simulation]: a [markov_model] (CTMM) endpoint cannot be simulated — \
+             sampling a discrete-state trajectory from the generator is not supported (#820). \
              fit() supports CTMM; --simulate does not.",
         ));
     }
@@ -622,6 +626,9 @@ pub fn run_model_simulate_with_overrides(
             doses: vec![DoseEvent::new(0.0, sim_spec.dose_amt, sim_spec.dose_cmt, 0.0, false, 0.0)],
             obs_times: if model_has_continuous { sim_spec.obs_times.clone() } else { Vec::new() },
             obs_raw_times: Vec::new(),
+            // A `[simulation]` design has no data file, so no row to report (#3591).
+            obs_rows: Vec::new(),
+            record_rows: Vec::new(),
             observations: vec![0.0; n_gauss],
             obs_cmts: vec![1; n_gauss],
             covariates: subject_covariates(i),
@@ -632,6 +639,7 @@ pub fn run_model_simulate_with_overrides(
             reset_period_times: Vec::new(),
             pk_only_covariates: Vec::new(),
             reset_times: Vec::new(),
+            restart_times: Vec::new(),
             reset_covariates: Vec::new(),
             cmt_toggles: Vec::new(),
             cens: vec![0; n_gauss],
@@ -692,6 +700,7 @@ pub fn run_model_simulate_with_overrides(
             #[cfg(not(feature = "survival"))]
             obs_records: Vec::new(),
             endpoint_covariates: Vec::new(),
+            endpoint_occasions: Vec::new(),
             filled_cells: Vec::new(),
             simulated_mixnum: None,
         })
@@ -955,15 +964,13 @@ pub fn run_model_simulate_with_overrides(
         }
     }
 
-    // `n_obs()` counts only Gaussian observations; add the simulated TTE event
-    // rows so a TTE-only `--simulate` run doesn't misleadingly report "0
-    // observations" (#522 review).
-    #[cfg(feature = "survival")]
-    let n_records =
-        population.n_obs() + population.subjects.iter().map(|s| s.obs_records.len()).sum::<usize>();
-    #[cfg(not(feature = "survival"))]
-    let n_records = population.n_obs();
-    eprintln!("Loaded {} subjects, {} observations", population.subjects.len(), n_records);
+    // Every record, not only the Gaussian ones, so a TTE-only `--simulate` run doesn't
+    // misleadingly report "0 observations" (#522 review, #3232).
+    eprintln!(
+        "Loaded {} subjects, {} observations",
+        population.subjects.len(),
+        population.n_scored_records()
+    );
 
     let init_params = build_init_params(&parsed);
     // Same `--threads` precedence as the data path (#1416).
@@ -1016,7 +1023,7 @@ pub fn run_model_simulate_with_overrides(
 pub(crate) fn read_model_source(
     model_path: &str,
 ) -> Result<crate::io::model_source::ModelSource, EngineError> {
-    crate::io::model_source::ModelSource::load(Path::new(model_path), None, "", "")
+    crate::io::model_source::ModelSource::load(Path::new(model_path), None, "")
         .map_err(crate::api::model_source_refusal)
 }
 
@@ -1121,94 +1128,6 @@ pub(crate) fn read_population_as_fitted(
     read_population_with_diag(&parsed.model, &ReaderSettings::from_parsed(parsed), data_path)
 }
 
-/// Everything the dataset reader reads a file with besides the model's endpoint
-/// routing: the `[data]` column renames, the covariate declarations (or, without
-/// them, the explicit covariate columns), the IOV column and the `[data_selection]`
-/// clauses, the model file's merged with any a caller added (#1685).
-///
-/// A file entry point builds one, reads with it through [`read_population_with`],
-/// and records it on [`FitResult::reader_settings`], so the recorded settings are
-/// the ones the data were read with by construction. `run_sir`, `run_covariance`
-/// and `load_fit` re-read `fit.data_path` with them: a row filter the model file
-/// does not state (a `fit_from_files` option, `ferx_fit(settings = list(ignore =
-/// ...))` in R) is then applied again, where re-reading with the model file's
-/// settings dropped it.
-///
-/// Build one with [`ReaderSettings::from_parsed`] and adjust its fields; it is
-/// `#[non_exhaustive]`, so a struct literal outside ferx-core does not compile.
-#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
-#[non_exhaustive]
-pub struct ReaderSettings {
-    /// `[data]` renames, `(model name, CSV column)`.
-    #[serde(default)]
-    pub column_map: Vec<(String, String)>,
-    /// The `[covariates]` block. When `Some`, it decides which columns are read as
-    /// covariates and `fallback_columns` is not read.
-    #[serde(default)]
-    pub covariate_decls: Option<Vec<CovariateDecl>>,
-    /// Covariate columns for a model with no `[covariates]` block (the
-    /// `covariate_columns` argument of [`fit_from_files`](crate::fit_from_files));
-    /// `None` auto-detects.
-    #[serde(default)]
-    pub fallback_columns: Option<Vec<String>>,
-    /// The occasion column for an IOV model.
-    #[serde(default)]
-    pub iov_column: Option<String>,
-    /// `[data_selection] ignore` clauses, OR'd.
-    #[serde(default)]
-    pub ignore_exprs: Vec<String>,
-    /// `[data_selection] accept` clauses, AND'd.
-    #[serde(default)]
-    pub accept_exprs: Vec<String>,
-    /// `[data_selection] ignore_subjects`.
-    #[serde(default)]
-    pub ignore_subjects: Vec<String>,
-}
-
-impl ReaderSettings {
-    /// The settings a fit of the model file reads its data with: its `[data]`
-    /// renames, `[covariates]`, `[fit_options] iov_column` and `[data_selection]`.
-    pub fn from_parsed(parsed: &ParsedModel) -> Self {
-        ReaderSettings {
-            column_map: parsed.column_map.clone(),
-            covariate_decls: parsed.covariate_decls.clone(),
-            fallback_columns: None,
-            iov_column: parsed.fit_options.iov_column.clone(),
-            ignore_exprs: parsed.fit_options.ignore_exprs.clone(),
-            accept_exprs: parsed.fit_options.accept_exprs.clone(),
-            ignore_subjects: parsed.fit_options.ignore_subjects.clone(),
-        }
-    }
-
-    /// These settings with the caller's `[data_selection]` clauses merged in, the
-    /// way [`fit_from_files`](crate::fit_from_files) merges its options with the
-    /// model file's: de-duplicated, ignore OR'd and accept AND'd.
-    pub(crate) fn with_call_selection(mut self, call: &FitOptions) -> Self {
-        let own = FitOptions {
-            ignore_exprs: std::mem::take(&mut self.ignore_exprs),
-            accept_exprs: std::mem::take(&mut self.accept_exprs),
-            ignore_subjects: std::mem::take(&mut self.ignore_subjects),
-            ..FitOptions::default()
-        };
-        let (ignore, accept, subjects) = merge_selection_exprs(&own, call);
-        self.ignore_exprs = ignore;
-        self.accept_exprs = accept;
-        self.ignore_subjects = subjects;
-        self
-    }
-
-    fn selection_filter(&self) -> Result<Option<SelectionFilter>, String> {
-        if self.ignore_exprs.is_empty()
-            && self.accept_exprs.is_empty()
-            && self.ignore_subjects.is_empty()
-        {
-            return Ok(None);
-        }
-        SelectionFilter::from_opts(&self.ignore_exprs, &self.accept_exprs, &self.ignore_subjects)
-            .map(Some)
-    }
-}
-
 /// Read `data_path` for `model` with `settings`: [`read_population_for`] with every
 /// argument taken from one [`ReaderSettings`] (#1685). The file entry points read
 /// through this, so the settings they record on the fit are the ones they used.
@@ -1277,7 +1196,7 @@ pub(crate) fn read_population_hashed_diag(
 /// The `[data_selection]` filter `settings` read with, coded as `ferx check` codes
 /// a clause that does not compile.
 fn reader_filter(settings: &ReaderSettings) -> Result<Option<SelectionFilter>, crate::Diagnostic> {
-    settings.selection_filter().map_err(super::validation::selection_filter_diagnostic)
+    reader_selection_filter(settings).map_err(super::validation::selection_filter_diagnostic)
 }
 
 /// The one body behind every [`ReaderSettings`] read: [`read_population_for`] with
@@ -1419,4 +1338,39 @@ fn read_population_for_policy(
         &routing,
         column_map,
     )
+}
+
+/// `settings` with the caller's `[data_selection]` clauses merged in, the
+/// way [`fit_from_files`](crate::fit_from_files) merges its options with the
+/// model file's: de-duplicated, ignore OR'd and accept AND'd.
+pub(crate) fn with_call_selection(
+    mut settings: ReaderSettings, call: &FitOptions,
+) -> ReaderSettings {
+    let own = FitOptions {
+        ignore_exprs: std::mem::take(&mut settings.ignore_exprs),
+        accept_exprs: std::mem::take(&mut settings.accept_exprs),
+        ignore_subjects: std::mem::take(&mut settings.ignore_subjects),
+        ..FitOptions::default()
+    };
+    let (ignore, accept, subjects) = merge_selection_exprs(&own, call);
+    settings.ignore_exprs = ignore;
+    settings.accept_exprs = accept;
+    settings.ignore_subjects = subjects;
+    settings
+}
+
+/// The `[data_selection]` filter `settings` describe, if any.
+fn reader_selection_filter(settings: &ReaderSettings) -> Result<Option<SelectionFilter>, String> {
+    if settings.ignore_exprs.is_empty()
+        && settings.accept_exprs.is_empty()
+        && settings.ignore_subjects.is_empty()
+    {
+        return Ok(None);
+    }
+    SelectionFilter::from_opts(
+        &settings.ignore_exprs,
+        &settings.accept_exprs,
+        &settings.ignore_subjects,
+    )
+    .map(Some)
 }

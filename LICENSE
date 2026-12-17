@@ -23,7 +23,8 @@ SOFTWARE.
 -----------------------------------------------------------------------
 
 Everything in this repository is MIT-licensed as above, EXCEPT
-`crates/ferx-search` and `data/mbma_naproxen.csv`, described below.
+`crates/ferx-search`, `data/mbma_naproxen.csv` and
+`tests/data/mbma_canakinumab/mbma_canakinumab.csv`, described below.
 
 -----------------------------------------------------------------------
 
@@ -68,3 +69,20 @@ the MIT grant above, and `data/mbma_naproxen.LICENSE` reproduces Creative
 Commons' own licence text, which CC does not license under itself. They are
 excluded from the crate because they are meaningless without the data file,
 not because of their licence.
+
+-----------------------------------------------------------------------
+
+Per-file exception: `tests/data/mbma_canakinumab/mbma_canakinumab.csv`
+
+`tests/data/mbma_canakinumab/mbma_canakinumab.csv` is not MIT-licensed either.
+That test fixture is derived from an open access publication licensed CC BY-NC-ND
+4.0 (Bracis C et al., CPT:PSP 2026;15:e70158, doi:10.1002/psp4.70158) and is
+included by the authors' written permission; apart from that permission it
+carries the article's licence, not this one -- so commercial use of that file
+is not granted. The permission covers ferx-core and the ferx R package only;
+redistributing that file anywhere else (a fork or mirror of this repository
+included) is not covered by it. See `tests/data/mbma_canakinumab/NOTICE.md` for
+the terms, the permission and the provenance. It is test data only: it is never
+linked into the `ferx` binary, and `Cargo.toml` excludes `tests/` from the
+packaged crate.
+The `NOTICE.md` beside it is repo-authored prose under the MIT grant above.

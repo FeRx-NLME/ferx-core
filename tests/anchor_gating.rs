@@ -49,9 +49,13 @@ fn tests_dir() -> PathBuf {
 /// 26.2 s without; reintroducing #1060 also reddens the control D and 17 `sens::` unit
 /// tests), `ss_lagtime_edge`'s two objective anchors (45 s in CI; the `lag >= II`
 /// derivative they guard is pinned per-PR by the adjoint's
-/// `ode_steady_state_under_a_lag_past_the_interval_matches_reconverged_fd`), and
+/// `ode_steady_state_under_a_lag_past_the_interval_matches_reconverged_fd`),
 /// `absorption_iov_carryover`'s objective check (~205 s in CI; every mutation that kills it
-/// in the #1569 sweep also kills its IPRED sibling above or 15 `sens::` unit tests, #1573).
+/// in the #1569 sweep also kills its IPRED sibling above or 15 `sens::` unit tests, #1573),
+/// and `eta_density_nonmem_anchor`'s logistic IMP anchor (249 s in CI, ten 20 000-sample IMP
+/// evaluations; a density's IS marginal is pinned per PR by `eta_density_fit`'s
+/// `agq_integrates_a_kink_kind_to_the_is_marginal`, the logistic kind by the
+/// `stats::eta_density::kinds` unit tests).
 /// Add a test here only with its measured CI time. A NONMEM anchor that runs real fits
 /// (`dose_form_lag_nonmem_anchor`, ~15 min) stays gated.
 const PER_PR_NONMEM_ANCHOR_TESTS: [(&str, &str); 6] = [

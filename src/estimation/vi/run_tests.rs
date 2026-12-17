@@ -1536,3 +1536,60 @@ fn declares_fix_reads_every_fix_flag_and_no_structural_zero() {
     p.kappa_fixed = vec![true];
     assert!(declares_fix(&p), "kappa");
 }
+
+/// VI's density M-step writes only the slots it owns (#2669 review r2, row 8): called on a
+/// packed `x` whose every coordinate is off its round-trip value, it leaves each coordinate
+/// outside `density_owned_slots` bit for bit, and it moves the owned ones. The fit-level test
+/// in `tests/eta_density_fit.rs` cannot see this, since `restore_fixed` rewrites every
+/// FIXed θ before VI reports.
+/// Dies under: the M-step writing the whole repacked `x` (every θ and σ through
+/// `exp(ln(·))`), or `density_owned_slots` claiming a slot outside a density group.
+#[test]
+fn the_vi_density_mstep_writes_only_its_own_slots() {
+    let model = crate::parser::model_parser::parse_model_string(
+        "[parameters]\n  theta TVCL(0.2, 0.001, 10.0)\n  theta TVV(10.0, 0.1, 500.0)\n  \
+         theta TVKA(1.5, 0.01, 50.0)\n  theta NU(10.0, 2.5, 100.0)\n  \
+         omega ETA_CL ~ 0.09 density gamma\n  omega ETA_V ~ 0.04 density t(NU)\n  \
+         block_omega (ETA_KA, ETA_Q) = [0.3, 0.05, 0.2]\n  theta TVQ(2.0, 0.01, 50.0)\n  \
+         sigma PROP_ERR ~ 0.02 (sd)\n\n\
+         [individual_parameters]\n  CL = TVCL * ETA_CL\n  V = TVV * exp(ETA_V)\n  \
+         KA = TVKA * exp(ETA_KA)\n  Q = TVQ * exp(ETA_Q)\n  V2 = 20.0\n\n\
+         [structural_model]\n  pk two_cpt_oral(cl=CL, v1=V, q=Q, v2=V2, ka=KA)\n\n\
+         [error_model]\n  DV ~ proportional(PROP_ERR)\n",
+    )
+    .expect("density model parses");
+    let template = model.default_params.clone();
+    let mut x = pack_params(&template);
+    // Off every value `pack(unpack(·))` maps to itself: an irrational nudge per coordinate.
+    for (i, v) in x.iter_mut().enumerate() {
+        *v += 0.01 * ((i as f64 + 1.0) * std::f64::consts::SQRT_2).sin();
+    }
+    let owned = density_owned_slots(&model, &template);
+    let layout = PackedLayout::new(&template);
+    let nu = model.theta_names.iter().position(|n| n == "NU").unwrap();
+    assert!(owned.contains(&nu), "ν is the density's: {owned:?}");
+    assert!(owned.iter().all(|&i| i == nu || i >= layout.omega_start()), "{owned:?}");
+    let family = FullRank::new(model.n_eta);
+    let phis: Vec<Vec<f64>> = (0..6)
+        .map(|s| {
+            let mut p = family.init(&template.omega);
+            for (i, v) in p.iter_mut().enumerate() {
+                *v += 0.2 * (((i + s * 3) * 7 + 1) as f64).sin();
+            }
+            p
+        })
+        .collect();
+    let before = x.clone();
+    density_vi_mstep(&model, Families::Uniform(&family), &phis, &mut x, &template, 7, 3, 4);
+    // Fixture: a full repack would move these (else the test could not tell).
+    let repacked = pack_params(&unpack_params(&before, &template));
+    let drifting = (0..x.len()).filter(|i| !owned.contains(i) && repacked[*i] != before[*i]);
+    assert!(drifting.count() > 0, "fixture: no coordinate drifts under a repack");
+    for i in 0..x.len() {
+        if owned.contains(&i) {
+            continue;
+        }
+        assert_eq!(x[i].to_bits(), before[i].to_bits(), "slot {i} moved: {} → {}", before[i], x[i]);
+    }
+    assert!(owned.iter().any(|&i| x[i] != before[i]), "the M-step moved none of its slots");
+}

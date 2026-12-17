@@ -90,12 +90,14 @@ PK and the event model share the same random effects (a common frailty). Notes:
   names (e.g. `central`) and `[individual_parameters]` (e.g. `V`, `H0`), but **not** raw
   thetas or covariates directly, so declare hazard parameters and any between-subject
   variability in `[individual_parameters]`.
-- **IOV is not yet supported** with an ODE hazard (rejected at parse time).
+- **IOV is not supported** with an ODE hazard (rejected at parse time).
 - An `SS=1` dose equilibrates the PK compartments only; the accumulator keeps its value
   at the dose record, so `H` starts at `0` for a first dose and is preserved across a
   later one — see
   [SS with an ODE-accumulated hazard](steady-state.qmd#ss-with-an-ode-accumulated-hazard).
-- `fit()`, `predict_survival()` and `simulate()` all work. Drug-driven event times are drawn
+- `fit()`, `predict_survival()` and `simulate()` all work for a single-event endpoint.
+  `simulate()` refuses EVID=3/4 resets and left truncation with this hazard
+  (`E_TTE_NOT_SIMULATABLE`). Drug-driven event times are drawn
   by root-finding the augmented ODE for the first time the cumulative hazard reaches
   `-log U`, so `simulate()` needs a finite `horizon` — a drug-driven hazard can vanish, so
   there is no implicit window and one is not guessed.
@@ -146,15 +148,19 @@ Notes:
   are rejected at the fit boundary (the clock-forward likelihood telescopes the
   cumulative hazard across a subject's records).
 - `clock` is only valid with `type = rtte`.
-- A **drug-driven ODE hazard** (`hazard =`) with `type = rtte` is a later slice and is
-  rejected for now — use an analytic `family` for repeated events.
+- A **drug-driven ODE hazard** (`hazard =`) with `type = rtte` fits and simulates under
+  `clock = forward` (#3152, #3224), so `vpc_rtte()` runs on it too. Under `clock = reset` it
+  fits, reading the gap clock `TSLE` (the time since the previous record on its `cmt`; see
+  [Repeated events](../estimation/tte.qmd#rtte)) and simulates, the clock restarting at each
+  drawn event (#3507).
+  `TSLE` is reserved in `[odes]` and readable only in such a hazard.
 - Left truncation (`TENTRY`) applies to the subject's first record.
 - **`simulate()` draws a recurrent stream** per subject to the administrative
-  `[simulation] horizon` (both clocks; analytic families). See
+  `[simulation] horizon` (both clocks, analytic family or ODE hazard). See
   [Simulating repeated events](../estimation/tte.qmd#simulating-repeated-events) for the
-  method and validation. A finite horizon is required; left truncation, multiple RTTE
-  causes, an RTTE cause mixed with a competing single-event cause, and EVID=3/4 resets
-  are rejected rather than silently mis-sampled. The stream is **regenerated from
+  method and validation. A finite horizon is required. Left truncation is supported.
+  Multiple RTTE causes, an RTTE cause mixed with a competing single-event cause, and
+  EVID=3/4 resets are refused (`E_TTE_NOT_SIMULATABLE`). The stream is **regenerated from
   `t = 0`**, so — unlike fitting — `simulate()` does not read the input event rows: the
   fit-boundary input-shape checks above (sort order, interval censoring, finite times) do
   not apply to it.

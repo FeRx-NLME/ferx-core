@@ -82,6 +82,7 @@ fn log_scale_sigma_prints_the_exact_log_normal_cv() {
             value: r.sigma[0],
             sigma_type: r.sigma_types.first().copied(),
             log_scale: r.sigma_log_scale[0],
+            magnitude: r.sigma_magnitude[0],
             fixed: false,
             se: None,
             init_as_sd: r.sigma_init_as_sd[0],
@@ -114,4 +115,61 @@ fn log_scale_sigma_prints_the_exact_log_normal_cv() {
     assert!(prop.contains("= 0.300000  (CV% = 30.7)  SE ="), "{prop}");
     let add = sigma_row(&combined, "ADD");
     assert!(add.contains("= 0.100000  SE =") && !add.contains("CV%"), "{add}");
+}
+
+/// #3251: a σ scaled per observation — `weight =`, a magnitude expression, a
+/// `power(...)` exponent — has SD `σ·m_i`, so
+/// σ alone gives the CV only where `m_i = 1`, which the data may never reach. It
+/// prints no CV%, in the console row, the wrapper's row and the YAML. Each twin
+/// differs from a bare-σ line that does print one, and `combined` straddles the
+/// gate: its unscaled PROP keeps `σ·100` while the scaled ADD would get none anyway.
+///
+/// Mutations: drop the `magnitude` arm of `sigma_cv_pct` (every row regains its
+/// CV%); drop the exponent leg of `scales_slot` (`power`'s flag reads `false`; the
+/// `CMT=N:` leg is pinned in `cmt_line_magnitude_follows_the_rows_endpoint`); flag
+/// every slot of an active magnitude (`combined`'s PROP loses its CV%).
+#[test]
+fn a_sigma_scaled_per_observation_prints_no_cv() {
+    const LATE: &str = "(if (TIME > 24.0) 2.0 else 1.0)";
+    let cases = [
+        ("log(DV) ~ additive(S) weight = 1.0 + TIME / 100.0".to_string(), ""),
+        (format!("log(DV) ~ additive(S * {LATE})"), ""),
+        (format!("DV ~ proportional(S * {LATE})"), ""),
+        ("DV ~ power(S, RUV_POW)".to_string(), "  theta RUV_POW(1.0, 0.1, 3.0)\n"),
+    ];
+    for (line, extra) in &cases {
+        let r = eval_only(line, &format!("  sigma S ~ 0.09\n{extra}"));
+        assert_eq!(r.sigma_magnitude, vec![true], "{line}");
+        let row = sigma_row(&r, "S");
+        assert!(row.contains("= 0.300000  SE =") && !row.contains("CV%"), "{line}: {row}");
+        let wrapper = SigmaRow {
+            name: "S",
+            value: r.sigma[0],
+            sigma_type: r.sigma_types.first().copied(),
+            log_scale: r.sigma_log_scale[0],
+            magnitude: r.sigma_magnitude[0],
+            fixed: false,
+            se: None,
+            init_as_sd: false,
+        };
+        let wrapper = format_sigma_row(&wrapper, SigmaRowsOptions::default());
+        assert!(!wrapper.contains("CV%"), "{line}: {wrapper}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fit.yaml");
+        ferx_core::io::output::write_estimates_yaml(&r, path.to_str().unwrap()).unwrap();
+        let yaml = std::fs::read_to_string(&path).unwrap();
+        let sigma = yaml.split("\nsigma:").nth(1).and_then(|t| t.split("\n\n").next());
+        let sigma = sigma.unwrap_or_else(|| panic!("{line}: no sigma section in\n{yaml}"));
+        assert!(sigma.contains("estimate: 0.3") && !sigma.contains("cv_pct"), "{line}:\n{sigma}");
+    }
+    // The bare twins print the CV% the scaled lines withhold.
+    for line in ["log(DV) ~ additive(S)", "DV ~ proportional(S)"] {
+        let r = eval_only(line, "  sigma S ~ 0.09\n");
+        assert_eq!(r.sigma_magnitude, vec![false], "{line}");
+        assert!(sigma_row(&r, "S").contains("(CV% = "), "{line}");
+    }
+    let combined =
+        eval_only(&format!("DV ~ combined(P, A * {LATE})"), "  sigma P ~ 0.09\n  sigma A ~ 0.01\n");
+    assert_eq!(combined.sigma_magnitude, vec![false, true]);
+    assert!(sigma_row(&combined, "P").contains("= 0.300000  (CV% = 30.0)  SE ="));
 }

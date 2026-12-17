@@ -325,9 +325,9 @@ fn a_pair_that_does_not_share_its_random_numbers_is_refused_naming_what_differs(
     let e = cell(&|_, r| r.metrics.sort_by(|x, y| y.subject.cmp(&x.subject)));
     assert!(
         e.ends_with(&format!(
-        "{pre}subject 1 is '1' in the adaptive arm and '2' in the reference arm; η is drawn in \
-         population order, so both arms need the same population"
-    )),
+            "{pre}subject 1 is '1' in the adaptive arm and '2' in the reference arm; subjects are \
+         paired by position, so both arms need the same population in the same order"
+        )),
         "{e}"
     );
 

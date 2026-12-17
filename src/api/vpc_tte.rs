@@ -30,14 +30,14 @@
 //! data cut at `H` first. At every time up to `H` the curve and its band are the same
 //! either way. What changes: the raw `observed` curve now ends at `H` instead of running
 //! past the band; `obs_on_grid` at a [`VpcGrid::Times`] point past `H` is now `None`;
-//! and [`VpcGrid::Auto`] or [`VpcGrid::AllSteps`] can gain the point `H` itself, since
-//! the observed curve now steps there (the last even point is not always `H` to the
-//! bit). With `sim.horizon` unset `H` is the latest record and nothing is cut.
+//! and [`VpcGrid::AllSteps`] can gain the point `H` itself, since the observed curve now
+//! steps there. [`VpcGrid::Auto`] always ends at `H` exactly (#2957). With `sim.horizon` unset `H` is the latest record and nothing is cut.
 
 use super::simulate::simulate_with_options_impl;
 use super::{SimulateOptions, SimulationResult};
 use crate::diagnostics::EngineError;
 use crate::stats::km::{kaplan_meier, min_curves_for, probs_valid, vpc_band, KmCurve};
+use crate::tte_records::single_event_records;
 use crate::types::{
     CompiledModel, EndpointLikelihood, EventType, ModelParameters, ObsRecord, Population,
     SimOutcome, TteRecurrence,
@@ -246,25 +246,11 @@ pub(super) fn horizon_and_cut(rows: &mut [ObsRow], sim_horizon: Option<f64>) -> 
 /// record, strata and grid helpers below, and [`vpc_kmmc`](super::vpc_kmmc) also the
 /// observed rows, the horizon and its cut ([`horizon_and_cut`]) and the replicate loop.
 /// [`vpc_cif`](super::vpc_cif) shares the record, strata, grid and censoring helpers and
-/// the cut, but resolves its causes and reads its rows itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Entry {
-    Tte,
-    Rtte,
-    Kmmc,
-    Cif,
-}
-
-impl std::fmt::Display for Entry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Entry::Tte => "vpc_tte",
-            Entry::Rtte => "vpc_rtte",
-            Entry::Kmmc => "vpc_kmmc",
-            Entry::Cif => "vpc_cif",
-        })
-    }
-}
+/// the cut, but resolves its causes and reads its rows itself. The record checks are
+/// `crate::tte_records`', shared with `compute_tte_npde` (#2935).
+pub(super) use crate::tte_records::{
+    checked_record, duplicate_id, no_record, no_tte_endpoint, Entry,
+};
 
 /// How a replicate subject's censoring time is chosen under [`VpcCensoring::Observed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -446,8 +432,9 @@ pub(super) fn resolve_cmt(
                      free of every cause, so the other causes act as censorings. `vpc_cif` \
                      draws the cumulative incidence of every cause."
                 }
-                // `vpc_cif` takes every TTE endpoint and never resolves one `cmt`.
-                Entry::Rtte | Entry::Cif => "",
+                // `vpc_cif` takes every TTE endpoint and never resolves one `cmt`;
+                // `compute_tte_npde` resolves its own.
+                Entry::Rtte | Entry::Cif | Entry::Npde => "",
             };
             return Err(refuse(format!(
                 "{who}: the model has TTE endpoints on cmt {list}; set `cmt` to the one to \
@@ -479,60 +466,6 @@ pub(super) fn is_repeated(model: &CompiledModel, cmt: usize) -> bool {
         model.endpoints.get(&cmt),
         Some(EndpointLikelihood::Tte { recurrence: TteRecurrence::Repeated { .. }, .. })
     )
-}
-
-/// The refusal for a model with no TTE endpoint.
-pub(super) fn no_tte_endpoint(who: Entry) -> EngineError {
-    refuse(format!("{who}: the model declares no TTE endpoint ([event_model])."))
-}
-
-/// The refusal for a subject id that is in the population twice.
-pub(super) fn duplicate_id(who: Entry, id: &str) -> EngineError {
-    refuse(format!(
-        "{who}: subject id {id} appears more than once in the population. Simulated rows are \
-         matched to subjects by id."
-    ))
-}
-
-/// The refusal for a population with no record on the checked endpoint.
-pub(super) fn no_record(who: Entry, cmt: usize) -> EngineError {
-    refuse(format!("{who}: no subject has a record on cmt {cmt}."))
-}
-
-/// One record on the checked endpoint as `(time, is an event)`, after the checks both
-/// entry points make: a finite, non-negative time, no left truncation, and no interval
-/// censoring.
-pub(super) fn checked_record(
-    who: Entry, id: &str, cmt: usize, time: f64, entry_time: f64, event_type: &EventType,
-) -> Result<(f64, bool), EngineError> {
-    if !(time.is_finite() && time >= 0.0) {
-        return Err(refuse(format!(
-            "{who}: subject {id} has time {time} on cmt {cmt}, which is not a finite, \
-             non-negative number."
-        )));
-    }
-    if entry_time > 0.0 {
-        return Err(refuse(format!(
-            "{who}: subject {id} has entry time {entry_time} on cmt {cmt}. Left \
-             truncation (delayed entry) is not supported yet."
-        )));
-    }
-    match event_type {
-        EventType::Exact => Ok((time, true)),
-        EventType::RightCensored => Ok((time, false)),
-        EventType::IntervalCensored { .. } => {
-            let needs = match who {
-                Entry::Tte => "A Kaplan–Meier curve needs",
-                Entry::Kmmc => "A Kaplan–Meier mean covariate needs",
-                Entry::Rtte => "The repeated-events curves need",
-                Entry::Cif => "A cumulative incidence curve needs",
-            };
-            Err(refuse(format!(
-                "{who}: subject {id} has an interval-censored record on cmt {cmt}. {needs} \
-                 exact or right-censored times."
-            )))
-        }
-    }
 }
 
 /// Each subject's stratum value, or `None` for [`VpcStratify::None`].
@@ -599,45 +532,23 @@ pub(super) fn build_strata(
 pub(super) fn observed_rows(
     who: Entry, population: &Population, cmt: usize, stratify: &VpcStratify,
 ) -> Result<(Vec<ObsRow>, Vec<Option<f64>>, Vec<String>), EngineError> {
+    let records = single_event_records(who, population, cmt)?;
     let mut picked: Vec<(String, f64, bool, Option<f64>, Option<f64>)> = Vec::new();
-    let mut seen: HashMap<&str, ()> = HashMap::new();
-    for s in &population.subjects {
-        if seen.insert(s.id.as_str(), ()).is_some() {
-            return Err(duplicate_id(who, &s.id));
-        }
-        let mut on_cmt = Vec::new();
-        let mut all_censored = true;
-        for r in &s.obs_records {
-            let ObsRecord::Event { time, event_type, entry_time, cmt: rc } = r else {
-                continue;
-            };
-            all_censored &= matches!(event_type, EventType::RightCensored);
-            if *rc != cmt {
-                continue;
-            }
-            on_cmt.push(checked_record(who, &s.id, cmt, *time, *entry_time, event_type)?);
-        }
-        match on_cmt.as_slice() {
-            [] => {}
-            [(time, event)] => picked.push((
-                s.id.clone(),
-                *time,
-                *event,
-                all_censored.then_some(*time),
-                stratum_value(who, s, stratify)?,
-            )),
-            more => {
-                return Err(refuse(format!(
-                    "{who}: subject {} has {} records on cmt {cmt}. A single-event \
-                     Kaplan–Meier curve takes one per subject.",
-                    s.id,
-                    more.len()
-                )))
-            }
-        }
-    }
-    if picked.is_empty() {
-        return Err(no_record(who, cmt));
+    for (s, r) in population.subjects.iter().zip(records) {
+        let Some((time, event)) = r else {
+            continue;
+        };
+        let all_censored = s.obs_records.iter().all(|r| match r {
+            ObsRecord::Event { event_type, .. } => matches!(event_type, EventType::RightCensored),
+            _ => true,
+        });
+        picked.push((
+            s.id.clone(),
+            time,
+            event,
+            all_censored.then_some(time),
+            stratum_value(who, s, stratify)?,
+        ));
     }
     let per_subject: Vec<Option<f64>> = picked.iter().map(|p| p.4).collect();
     let (values, labels, index) = build_strata(who, &per_subject, stratify)?;
@@ -668,7 +579,11 @@ pub(super) fn stratum_grid<'a>(
             g.extend(observed_times.iter().copied().filter(|&t| t <= horizon));
             if *grid == VpcGrid::Auto {
                 let n = AUTO_GRID_POINTS - 1;
-                g.extend((0..=n).map(|k| horizon * k as f64 / n as f64));
+                // The last point is H itself: `H * n / n` can round 1 ULP off H, and an
+                // observed step at H would then sit beside it as a second point (#2957).
+                g.extend(
+                    (0..=n).map(|k| if k == n { horizon } else { horizon * k as f64 / n as f64 }),
+                );
             } else {
                 for times in rep_times {
                     g.extend(times.iter().copied().filter(|&t| t <= horizon));
@@ -703,11 +618,16 @@ pub(super) fn empty_stratum_warning<'a>(
     }
     let (n_sim, latest) = rep_times
         .fold((0, f64::NEG_INFINITY), |(n, l), t| (n + 1, t.last().map_or(l, |&x| l.max(x))));
-    // #3107: only a Kaplan–Meier curve ends on reaching 0.
-    let zero = if who == Entry::Tte {
-        " A Kaplan–Meier curve ends at its last time, also where it has reached 0."
-    } else {
-        ""
+    // #3107: a Kaplan–Meier curve ends on reaching 0; a cumulative incidence curve
+    // follows its all-cause curve (`CifCurve::at`, #3115). The MCF and `vpc_kmmc`'s
+    // risk-set curves do not end that way.
+    let zero = match who {
+        Entry::Tte => " A Kaplan–Meier curve ends at its last time, also where it has reached 0.",
+        Entry::Cif => {
+            " A cumulative incidence curve ends where its all-cause curve does: at its last \
+             time, also where every subject still at risk has had an event."
+        }
+        _ => "",
     };
     let why = match at_risk {
         Some((n, m)) if n < m => format!(
@@ -736,7 +656,7 @@ pub(super) fn empty_stratum_warning<'a>(
     Some(format!("W_VPC_EMPTY_STRATUM: stratum `{label}` has no band at any grid time.{why}"))
 }
 
-/// The `W_VPC_EMPTY_STRATUM` entries of a result's warnings, for the three drivers'
+/// The `W_VPC_EMPTY_STRATUM` entries of a result's warnings, for the four drivers'
 /// tests. The simulator drains a process-wide sink, so a test asserts on its own code,
 /// never on `is_empty()`.
 #[cfg(test)]

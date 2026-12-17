@@ -105,7 +105,8 @@ fn endpoint_test_files(tests_dir: &Path) -> BTreeSet<String> {
 /// itself is pinned too: it must still hand the selection to the planner's
 /// `endpoints` suite, or the list below would be a file nothing reads.
 fn workflow_test_selection(workflow: &str, list: &str) -> BTreeSet<String> {
-    const STEP: &str = "- name: Generate TTE/CTMM endpoint coverage report";
+    const STEP: &str =
+        "- name: Build, test and write the coverage report (TTE/CTMM endpoint shard)";
     let step_start = workflow.find(STEP).expect("ci.yml still has the endpoint coverage step");
     let rest = &workflow[step_start + STEP.len()..];
     // The step's `run:` block ends at the next step in the same job.

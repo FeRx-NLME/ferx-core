@@ -280,13 +280,13 @@ fn draws_at_the_point_estimate_reproduce_the_run_without_uncertainty() {
     assert_eq!(got, want);
 }
 
-/// C4: under L1 the η stream runs on into the next draw, so two draws at the same
+/// C4: under L1 the draw is part of η's key (#947), so two draws at the same
 /// parameters simulate different patients. No κ and no assay, so η is the only thing
 /// that can tell the draws apart.
 ///
-/// Mutation: re-seeding the η stream per draw (draw 2 = draw 1).
+/// Mutation: the draw dropped from η's key (`replicate_key(sim, 1, 1)`; draw 2 = draw 1).
 #[test]
-fn eta_stream_continues_across_draws() {
+fn each_draw_keys_its_own_eta() {
     let model = iiv();
     let p = &model.default_params;
     let draws = [p.clone(), p.clone()];
@@ -849,8 +849,10 @@ fn a_theta_only_dose_expression_stays_at_the_point_estimate_in_every_draw() {
 // ── round 1 (#2965 review) ─────────────────────────────────────────────────────────────
 
 /// An `[adaptive_dosing]` model whose dose plan reads `CL` (a random effect reaches it, Ω
-/// FIX 0 keeps it at TVCL), with `extra` block lines.
+/// FIX 0 keeps it at TVCL), with `extra` block lines. Its only η is that placeholder, which the
+/// parser would remove (#3381), so it is kept for the dose plan to read.
 fn oracle_spec(extra: &str) -> crate::ParsedModel {
+    let _keep = crate::parser::model_parser::KeepZeroFixEtas::on();
     crate::parser::model_parser::parse_full_model(&format!(
         r#"
 [parameters]

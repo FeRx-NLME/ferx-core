@@ -368,7 +368,7 @@ fn run_gam(args: &[String]) -> Result<i32, String> {
             "Model: {}  ({} subjects, {} observations)",
             prepared.parsed.model.name,
             prepared.population.subjects.len(),
-            prepared.population.n_obs(),
+            prepared.population.n_scored_records(),
         );
         eprintln!("Covariates: {:?}", prepared.population.covariate_names);
 

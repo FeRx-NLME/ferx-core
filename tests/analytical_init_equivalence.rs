@@ -450,3 +450,69 @@ fn analytical_init_is_reseeded_at_a_reset_as_the_ode_twin() {
         assert!((pa[n + j].pred - pa[2 * n + j].pred).abs() < 1e-12, "t = {}", obs[j]);
     }
 }
+
+/// #3304: the re-seed at a reset reads the reset row's own `$PK` inputs, for the amount and
+/// its decay kernel alike, as NONMEM re-evaluates `A_0` there and the `[odes]` twin re-seeds
+/// `init(...)` from the reset row (#1133). `WT` steps 70 → 140 at the reset at 5, read by the
+/// amount (`V ~ WT`, `init(central) = 30·V`) in one case and only by the decay (`CL ~ WT`) in
+/// the other; a dose after the reset keeps the dose path live on the new weight too. Before
+/// #3304 the closed form re-seeded from the subject's `t = 0` snapshot (`WT = 70`): at
+/// `t = 6.5` it read 24.73 against the twin's 27.58 (`V ~ WT`) and 25.43 against 22.02
+/// (`CL ~ WT`); each case reddens alone. Measured worst |diff| 5.6e-12 of the tolerance
+/// (macOS arm64; the linear twin is solved exactly).
+#[test]
+fn analytical_init_reseed_reads_the_reset_row_as_the_ode_twin() {
+    use std::collections::HashMap;
+    let obs = vec![0.0, 1.0, 5.0, 6.5, 8.0, 12.0];
+    let n = obs.len();
+    let wt = |t: f64| if t >= 5.0 { 140.0 } else { 70.0 };
+    let cov = |t: f64| HashMap::from([("WT".to_string(), wt(t))]);
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(6.0, 80.0, 1, 0.0, false, 0.0),
+    ];
+    let mut s = common::subject("1", doses.clone(), obs.clone(), vec![0.0; n], vec![2; n]);
+    s.covariates = cov(0.0);
+    s.obs_covariates = obs.iter().map(|&t| cov(t)).collect();
+    s.dose_covariates = doses.iter().map(|d| cov(d.time)).collect();
+    s.reset_times = vec![5.0];
+    s.reset_covariates = vec![cov(5.0)];
+    let pop = Population {
+        covariate_names: vec!["WT".into()],
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+        subjects: vec![s],
+    };
+    for (case, from, to) in [
+        ("V ~ WT", "  V  = TVV\n", "  V  = TVV * (WT / 70.0)\n"),
+        (
+            "CL ~ WT",
+            "  CL = TVCL * exp(ETA_CL)\n",
+            "  CL = TVCL * (WT / 70.0)^0.75 * exp(ETA_CL)\n",
+        ),
+    ] {
+        let an_src = analytical_src().replace(from, to);
+        let ode_src = ode_src().replace(from, to);
+        assert!(an_src.contains("WT") && ode_src.contains("WT"), "{case}: the edit applied");
+        let with_wt = |src: String| {
+            src.replace("[structural_model]", "[covariates]\n  WT continuous\n\n[structural_model]")
+        };
+        let an = parse_full_model(&with_wt(an_src)).expect("analytical model parses").model;
+        let ode = parse_full_model(&with_wt(ode_src)).expect("ODE model parses").model;
+        let pa = predict(&an, &pop, &an.default_params).unwrap();
+        let po = predict(&ode, &pop, &ode.default_params).unwrap();
+        assert_eq!(pa.len(), n);
+        let mut worst = 0.0_f64;
+        for (x, y) in pa.iter().zip(&po) {
+            assert!(x.pred.is_finite() && y.pred.is_finite(), "{case}: {x:?} vs {y:?}");
+            let tol = ATOL + RTOL * x.pred.abs();
+            worst = worst.max((x.pred - y.pred).abs() / tol); // nan-ok: both preds asserted finite above
+            assert!((x.pred - y.pred).abs() <= tol, "{case}: {x:?} vs ODE {y:?}");
+        }
+        eprintln!("{case}: worst |diff|/tol {worst:.2e}; t=8 analytical {:.6}", pa[4].pred);
+        // At the reset the baseline restarts at 30 whatever `V` is (30·V / V).
+        assert!((pa[2].pred - 30.0).abs() < 1e-9, "{case}: re-seeded baseline {}", pa[2].pred);
+    }
+}

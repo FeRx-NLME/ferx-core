@@ -17,7 +17,7 @@
 //! is a [`Criterion`](super::Criterion) like `bic`, usable by the stepwise
 //! tools as well as by the global search the issue asked for.
 //!
-//! The defaults are pyDarwin's, verbatim:
+//! The defaults are the same numbers as pyDarwin's documented defaults:
 //!
 //! | penalty | default |
 //! |---|---|
@@ -31,8 +31,7 @@
 //! | per non-influential gene | 0.00001 |
 //! | crash value (no fit at all) | 99 999 999 |
 //!
-//! and one that is ferx's, because ferx has a strictness *gate* where
-//! pyDarwin has only penalties:
+//! and one that is ferx's own, for its strictness *gate*:
 //!
 //! | penalty | default |
 //! |---|---|
@@ -43,12 +42,21 @@
 //! a gene changed nothing in the rendered model, that a candidate produced
 //! no fit, or that the gate refused it, applies them itself — see
 //! `globalsearch`.
+//!
+//! Provenance: only the default numbers in the first table come from
+//! pyDarwin (its published documentation); the scoring code is independent. Each charge
+//! here has its own condition (see [`Penalties::terms`]): a failed
+//! covariance step adds the covariance charge and does not by itself add
+//! the correlation or condition-number charge, which read their own
+//! diagnostic when the fit reports it. pyDarwin (checked against 3.2.0)
+//! combines these charges differently.
 
 use ferx_core::{max_abs_correlation, CovarianceStatus, FitResult};
 use serde::{Deserialize, Serialize};
 
-/// The penalty schedule. Every field has pyDarwin's default, so a
-/// `[rank.penalties]` table states only what it changes.
+/// The penalty schedule. Every field but `gate` (ferx's own) defaults to
+/// pyDarwin's documented value, so a `[rank.penalties]` table states only
+/// what it changes.
 ///
 /// `Copy`, because it travels inside [`Criterion`](super::Criterion), which
 /// the runner copies into every result and the manifest.
