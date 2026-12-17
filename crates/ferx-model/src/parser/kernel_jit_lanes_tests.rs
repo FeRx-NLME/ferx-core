@@ -125,18 +125,12 @@ fn every_op_chunk() -> ChunkProgram {
         Deriv { state: 7, a: 48 },
     ];
     let two = DirMask::eta(0) | &DirMask::eta(2);
-    ChunkProgram {
+    ChunkProgram::new(
         code,
-        n_regs: 49,
-        spec: vec![
-            (DirMask::ALL, u16::MAX),
-            (two, u16::MAX),
-            (DirMask::eta(1), 1),
-            (DirMask::eta(3), 3),
-        ],
-        n_in: 4,
-        compiled: Mutex::new(HashMap::new()),
-    }
+        49,
+        vec![(DirMask::ALL, u16::MAX), (two, u16::MAX), (DirMask::eta(1), 1), (DirMask::eta(3), 3)],
+        4,
+    )
 }
 
 /// The prototype is the production kernel bit for bit on every instruction it covers, at the

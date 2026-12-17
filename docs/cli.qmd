@@ -567,6 +567,18 @@ the allocator prints nothing. If you parse `ferx`'s stderr in a script, make sur
 these variables are not set in its environment. The R package and other programs
 that embed `ferx-core` keep their own allocator.
 
+### Compiled kernel cache
+
+A fit compiles parts of each subject's computation to machine code. These
+kernels depend only on the code they run, not on the fit, so ferx keeps them
+for the rest of the process. A later fit that needs the same kernel reuses it
+without compiling it again: a bootstrap replicate, a covariate-search
+candidate, or a refit in the same R session. Results are the same bits with or
+without the cache. At the end of each fit, the kernels not used for the longest
+time are released until the rest hold at most `FERX_KJIT_CACHE_MB` MiB (default
+256). `FERX_KJIT_CACHE_MB=0` keeps none, as before
+([#3638](https://github.com/FeRx-NLME/ferx-core/issues/3638)).
+
 ## Exit Codes
 
 | Code | Meaning |

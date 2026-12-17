@@ -13,6 +13,11 @@
 //! (`Plan::reverse_from`) gives the θ-gradients and the contractions of the η-jets the outer
 //! gradient, `H` and the covariance R-matrix need — no second copy of any formula.
 //!
+//! **Lifetime.** A plan lives for its fit's scope ([`drop_scope`], [`drop_model`]). Its chunk
+//! programs and their compiled kernels are shared by text across plans and outlive the fit in
+//! the [`ChunkCache`], up to [`kept_cap`] bytes, so a later fit of the process compiles only the
+//! chunks no earlier fit had (#3638).
+//!
 //! **Soundness.** A plan is valid only where every branch the recorder took still goes the same
 //! way. Reading an input-dependent value (`PkNum::val`) aborts the recording unless it is a
 //! guard; a guard (`Tr::guard_cmp`) is compiled as a check, whose verdict is the plan's last
@@ -2149,7 +2154,7 @@ pub fn fold_with(src: &Func, known: impl Fn(u8, u32) -> Option<f64>) -> Func {
 
 // ── The cache: compiled recordings per subject, shared by program text ────────────────
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// The exact content behind a key's hash (#2786): the bytes a value's `Hash` writes
@@ -2930,10 +2935,17 @@ pub fn prune_caches(gone: impl Fn(u64, u64) -> bool) {
             !v.is_empty()
         });
     }
-    chunk_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|_, v| {
-        v.retain(|w| w.strong_count() > 0);
-        !v.is_empty()
-    });
+    // The kept programs past the cap go first, freed outside the lock, so the weak entries of
+    // what only they held are dead by the sweep below.
+    let evicted =
+        chunk_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).trim(kept_cap());
+    drop(evicted);
+    chunk_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).by_hash.retain(
+        |_, v| {
+            v.retain(|w| w.strong_count() > 0);
+            !v.is_empty()
+        },
+    );
 }
 
 /// How many plans, bad marks and failure sets the model `id` holds, whatever their scope (test
@@ -3529,7 +3541,12 @@ pub fn report() {
             s.compile_us.load(Relaxed) as f64 / 1e3,
         );
         let c = chunk_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        eprintln!("kjit: {} distinct chunk kernels", c.values().map(Vec::len).sum::<usize>());
+        let (kept, bytes) = c.kept_bytes();
+        eprintln!(
+            "kjit: {} distinct chunk kernels, {kept} kept across fits ({:.1} MiB)",
+            c.by_hash.values().map(Vec::len).sum::<usize>(),
+            bytes as f64 / (1 << 20) as f64
+        );
         let (sets, bytes) = ode_loop::table_stats();
         eprintln!(
             "kjit: {sets} distinct ODE loop slot-table sets ({:.1} KiB)",
@@ -3563,6 +3580,9 @@ pub struct ChunkKernel {
     #[allow(dead_code)]
     segs: Option<Box<[*const u8]>>,
     module: Option<cranelift_jit::JITModule>,
+    /// The module's machine code, each function rounded up to a 4 KiB page: what the kept
+    /// programs' cap (`kept_cap`) counts.
+    bytes: usize,
 }
 
 impl Drop for ChunkKernel {
@@ -3905,6 +3925,21 @@ impl Tiered {
         f(base, adj, idx, lits, seeds, stride);
     }
 
+    /// The memory the kernel holds: its folded function until the final tier drops it, and the
+    /// machine code of every tier compiled.
+    fn bytes(&self) -> usize {
+        let held = self.f.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
+        let ir = if held { self.n_insts * std::mem::size_of::<Inst>() } else { 0 };
+        let code: usize = self
+            .modules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|k| k.bytes)
+            .sum();
+        ir + code
+    }
+
     /// The function, while the kernel still holds it (until its final tier is compiled).
     fn ir(&self) -> Option<Arc<Func>> {
         self.f.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
@@ -4029,6 +4064,11 @@ pub struct ChunkProgram {
     spec: Vec<(DirMask, u16)>,
     n_in: usize,
     compiled: Mutex<HashMap<(Layout, Sweep), Option<Arc<Tiered>>>>,
+    /// The `ChunkCache` request that last asked for this program: its place in the kept
+    /// programs' eviction order.
+    last: AtomicU64,
+    /// Whether `ChunkCache::kept` holds it.
+    kept: AtomicBool,
 }
 
 /// The gate orders a variant can have: a second-order payload, a tangent block and a reverse.
@@ -4068,6 +4108,34 @@ pub fn resolve_gates(code: &[Flat], n_regs: usize, g: usize) -> Option<Vec<Flat>
 }
 
 impl ChunkProgram {
+    /// The program of `code` over `n_regs` registers, its first `n_in` inputs of structure `spec`.
+    pub(super) fn new(
+        code: Vec<Flat>, n_regs: usize, spec: Vec<(DirMask, u16)>, n_in: usize,
+    ) -> Self {
+        ChunkProgram {
+            code,
+            n_regs,
+            spec,
+            n_in,
+            compiled: Mutex::new(HashMap::new()),
+            last: AtomicU64::new(0),
+            kept: AtomicBool::new(false),
+        }
+    }
+
+    /// The memory the program holds: its code and every kernel built from it.
+    fn bytes(&self) -> usize {
+        let kernels: usize = self
+            .compiled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .flatten()
+            .map(|k| k.bytes())
+            .sum();
+        std::mem::size_of::<Self>() + self.code.capacity() * std::mem::size_of::<Flat>() + kernels
+    }
+
     /// The kernel over `layout` for `sweep` (built on first use).
     fn get(&self, layout: Layout, sweep: Sweep) -> Option<Arc<Tiered>> {
         let sweep = sweep.at(layout);
@@ -4388,10 +4456,95 @@ pub fn next_serial() -> u64 {
     N.fetch_add(1, Relaxed)
 }
 
-/// Distinct chunk programs, by structure (layout-independent): per hash, the programs with it.
-/// The cache does not own them — a program lives as long as a plan (or a template's plan) runs
-/// it, and its native code ([`Tiered`]) is freed with it.
-pub type ChunkCache = HashMap<u64, Vec<std::sync::Weak<ChunkProgram>>, FxBuild>;
+/// Distinct chunk programs, by structure (layout-independent), and those kept across fits.
+///
+/// A program is a pure function of its text: its code holds no literal (`LoadSeed` indexes the
+/// calling plan's pool) and no per-fit or per-model state, its host calls are process-wide
+/// functions, and the target its tiers compile for is the host's, fixed for the process. So a
+/// kernel compiled for one fit serves any later fit that records the same text — a bootstrap
+/// replicate, a search candidate, a refit in the same R session — at whatever tier it reached,
+/// and every tier computes the same bits ([`Tiered`]). Its `kept` list holds the programs asked
+/// for most recently, so the next fit skips their lowering and compiles (#3638).
+#[derive(Default)]
+pub struct ChunkCache {
+    /// Per hash, the programs with it, held weakly: a program lives while a plan (or a
+    /// template's plan) runs it or `kept` holds it, and its native code is freed with
+    /// it.
+    by_hash: HashMap<u64, Vec<std::sync::Weak<ChunkProgram>>, FxBuild>,
+    /// The programs held past their plans, trimmed to [`kept_cap`] at each scope or model end
+    /// ([`prune_caches`]), least recently asked for first.
+    kept: Vec<Arc<ChunkProgram>>,
+    /// Requests so far: the stamp of the next (`ChunkProgram::last`).
+    tick: u64,
+}
+
+/// The default [`kept_cap`], in MiB.
+pub const KEPT_CAP_MB: usize = 256;
+
+/// The memory the kept chunk programs may hold at a scope's end: `FERX_KJIT_CACHE_MB` MiB
+/// ([`KEPT_CAP_MB`] when unset or not a whole number); `0` keeps none.
+pub fn kept_cap() -> usize {
+    static C: OnceLock<usize> = OnceLock::new();
+    *C.get_or_init(|| kept_cap_from(std::env::var("FERX_KJIT_CACHE_MB").ok().as_deref()))
+}
+
+/// [`kept_cap`] from the variable's value.
+fn kept_cap_from(v: Option<&str>) -> usize {
+    v.and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(KEPT_CAP_MB).saturating_mul(1 << 20)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread's requests keep their programs: off by default in this crate's unit
+    /// tests, where a kept program would carry one test's tier state into another's.
+    pub(crate) static KEEPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl ChunkCache {
+    /// Count a request for `p`: kept if it was not, and now the most recent.
+    fn keep(&mut self, p: &Arc<ChunkProgram>) {
+        #[cfg(test)]
+        if !KEEPS.with(std::cell::Cell::get) {
+            return;
+        }
+        if kept_cap() == 0 {
+            return;
+        }
+        self.tick += 1;
+        p.last.store(self.tick, Relaxed);
+        if !p.kept.swap(true, Relaxed) {
+            self.kept.push(p.clone());
+        }
+    }
+
+    /// Release the least recently asked-for kept programs until the rest hold at most `cap`
+    /// bytes; returned, so that what only they held is freed outside the cache's lock. A plan
+    /// still running one keeps it alive (its `Arc`), and a later request keeps it again.
+    fn trim(&mut self, cap: usize) -> Vec<Arc<ChunkProgram>> {
+        let mut sized: Vec<(u64, usize, Arc<ChunkProgram>)> = std::mem::take(&mut self.kept)
+            .into_iter()
+            .map(|p| (p.last.load(Relaxed), p.bytes(), p))
+            .collect();
+        let mut total: usize = sized.iter().map(|s| s.1).sum();
+        sized.sort_unstable_by_key(|s| s.0);
+        let mut out = Vec::new();
+        for (_, bytes, p) in sized {
+            if total > cap {
+                total -= bytes;
+                p.kept.store(false, Relaxed);
+                out.push(p);
+            } else {
+                self.kept.push(p);
+            }
+        }
+        out
+    }
+
+    /// The kept programs and the memory they hold.
+    fn kept_bytes(&self) -> (usize, usize) {
+        (self.kept.len(), self.kept.iter().map(|p| p.bytes()).sum())
+    }
+}
 
 /// Distinct chunk programs, by structure (layout-independent).
 pub fn chunk_cache() -> &'static Mutex<ChunkCache> {
@@ -4440,7 +4593,7 @@ pub fn build_chunk(
         code.hash(&mut h);
         h.finish()
     };
-    let hit = cache.get(&key).and_then(|v| {
+    let hit = cache.by_hash.get(&key).and_then(|v| {
         v.iter().filter_map(std::sync::Weak::upgrade).find(|p| {
             p.spec == spec
                 && p.code.len() == code.len()
@@ -4453,23 +4606,16 @@ pub fn build_chunk(
             p.clone()
         }
         None => {
-            let p = Arc::new(ChunkProgram {
-                code: {
-                    let mut code = code;
-                    code.shrink_to_fit();
-                    code
-                },
-                n_regs: next as usize,
-                spec,
-                n_in: ins.len(),
-                compiled: Mutex::new(HashMap::new()),
-            });
-            let bucket = cache.entry(key).or_default();
+            let mut code = code;
+            code.shrink_to_fit();
+            let p = Arc::new(ChunkProgram::new(code, next as usize, spec, ins.len()));
+            let bucket = cache.by_hash.entry(key).or_default();
             bucket.retain(|w| w.strong_count() > 0);
             bucket.push(Arc::downgrade(&p));
             p
         }
     };
+    cache.keep(&prog);
     (prog, lits)
 }
 
@@ -6747,6 +6893,7 @@ pub fn lower_chunk_opt(
     let mut reloaded: Vec<usize> = Vec::new();
     let mut ctx = module.make_context();
     let mut fctx = FunctionBuilderContext::new();
+    let mut bytes = 0;
     for (si, &(lo, hi)) in ranges.iter().enumerate() {
         let mut sig = module.make_signature();
         for _ in 0..if seg {
@@ -7120,11 +7267,10 @@ pub fn lower_chunk_opt(
         #[cfg(test)]
         NATIVE_CLIF.with(|c| c.set(c.get() + ctx.func.dfg.num_insts()));
         module.define_function(id, &mut ctx).ok()?;
+        let size = ctx.compiled_code().map_or(0, |cc| cc.code_info().total_size as usize);
+        bytes += size.next_multiple_of(4096);
         #[cfg(test)]
-        NATIVE_BYTES.with(|c| {
-            let size = ctx.compiled_code().map_or(0, |cc| cc.code_info().total_size as usize);
-            c.set(c.get() + size)
-        });
+        NATIVE_BYTES.with(|c| c.set(c.get() + size));
         module.clear_context(&mut ctx);
         ids.push(id);
     }
@@ -7137,7 +7283,7 @@ pub fn lower_chunk_opt(
     } else {
         (module.get_finalized_function(ids[0]), None)
     };
-    Some(ChunkKernel { f: p, segs, module: Some(module) })
+    Some(ChunkKernel { f: p, segs, module: Some(module), bytes })
 }
 
 #[cfg(test)]

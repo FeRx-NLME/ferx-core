@@ -828,7 +828,7 @@ fn zero_tangent_chunk(live: bool) -> (ChunkProgram, Layout) {
         (if live { DirMask::ALL } else { DirMask::NONE }, u16::MAX),
     ];
     let layout = Layout { n: 3, m: 0, th: false, wide: false, tan: 0 };
-    let cp = ChunkProgram { code, n_regs: 8, spec, n_in: 4, compiled: Mutex::new(HashMap::new()) };
+    let cp = ChunkProgram::new(code, 8, spec, 4);
     (cp, layout)
 }
 
@@ -970,13 +970,7 @@ fn simd_chunk() -> (ChunkProgram, Layout) {
         Flat::Deriv { state: 1, a: 7 },
     ];
     let layout = Layout { n: 3, m: 6, th: false, wide: false, tan: 0 };
-    let cp = ChunkProgram {
-        code,
-        n_regs: 10,
-        spec: vec![(DirMask::ALL, u16::MAX); 3],
-        n_in: 3,
-        compiled: Mutex::new(HashMap::new()),
-    };
+    let cp = ChunkProgram::new(code, 10, vec![(DirMask::ALL, u16::MAX); 3], 3);
     (cp, layout)
 }
 
@@ -1515,7 +1509,7 @@ fn the_caches_shrink_when_a_model_drops() {
         .expect("a chunk call");
     let mine = Arc::downgrade(&prog);
     let held_by_cache = |w: &std::sync::Weak<ChunkProgram>| {
-        chunk_cache().lock().unwrap().values().flatten().any(|o| o.ptr_eq(w))
+        chunk_cache().lock().unwrap().by_hash.values().flatten().any(|o| o.ptr_eq(w))
     };
     assert!(held_by_cache(&mine), "the program is shared by structure");
     // Compile it, so there is native code to free.
@@ -1531,6 +1525,232 @@ fn the_caches_shrink_when_a_model_drops() {
     assert!(mine.upgrade().is_none(), "the program is freed");
     assert!(!held_by_cache(&mine), "no dead entry stays in the cache");
     assert!(KERNELS_FREED.with(std::cell::Cell::get) > freed0, "its native code is freed with it");
+}
+
+/// This thread's chunk requests keep their programs ([`KEEPS`]) until it drops.
+struct Keeping;
+
+impl Keeping {
+    fn on() -> Self {
+        KEEPS.with(|k| k.set(true));
+        Keeping
+    }
+}
+
+impl Drop for Keeping {
+    fn drop(&mut self) {
+        KEEPS.with(|k| k.set(false));
+    }
+}
+
+/// `x ← x·y + x` `n` times over the inputs `x`, `y`: one chunk program per `n`, built in `cache`.
+fn chain_program(n: u32, spec: DirMask, cache: &mut ChunkCache) -> Arc<ChunkProgram> {
+    let (mut body, mut x) = (Vec::new(), 0u32);
+    for k in 0..n {
+        let r = 2 + 2 * k;
+        body.push(Flat::Mul { d: r, a: x, b: 1 });
+        body.push(Flat::Add { d: r + 1, a: r, b: 0 });
+        x = r + 1;
+    }
+    build_chunk(&body, &[0, 1], &[x], vec![(DirMask::ALL, u16::MAX), (spec, u16::MAX)], cache).0
+}
+
+/// A [`chain_program`]'s forward over [`l2`] on fixed inputs: its output's lanes.
+fn run_chain(t: &Tiered) -> Vec<f64> {
+    let l = l2().lanes();
+    let mut b: Vec<f64> =
+        (0..3 * l).map(|i| if i < 2 * l { 0.3 + 0.01 * i as f64 } else { 0.0 }).collect();
+    let idx = [0u32, 1, 2];
+    unsafe { t.call(b.as_mut_ptr(), std::ptr::null_mut(), idx.as_ptr(), [0.0f64].as_ptr()) };
+    b.split_off(2 * l)
+}
+
+fn bits(v: &[f64]) -> Vec<u64> {
+    assert!(v.iter().all(|x| x.is_finite()), "{v:?}");
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// The kept programs' cap (#3638): past it, the least recently asked-for program goes first and
+/// its native code is freed; asked for again, it is built and compiled afresh and computes the
+/// same bits. Dies when `trim` evicts the most recent one (the re-asked `a` goes), when a request
+/// does not refresh a program's stamp, when `trim` keeps what is over the cap, or when an
+/// evicted program is not freed (`wb` upgrades).
+#[test]
+fn kept_programs_trim_least_recent_first_and_a_trimmed_one_recompiles() {
+    let _keep = Keeping::on();
+    let mut c = ChunkCache::default();
+    let (a, b, d) = (
+        chain_program(3, DirMask::ALL, &mut c),
+        chain_program(4, DirMask::ALL, &mut c),
+        chain_program(5, DirMask::ALL, &mut c),
+    );
+    let want = run_chain(&b.get(l2(), Sweep::Forward).expect("a kernel"));
+    for p in [&a, &b, &d] {
+        assert!(p.get(l2(), Sweep::Forward).expect("a kernel").promote(true, "none"));
+    }
+    // `a` asked for again: now the most recent, so `b` is the least.
+    assert!(Arc::ptr_eq(&chain_program(3, DirMask::ALL, &mut c), &a));
+    assert_eq!(c.kept.len(), 3, "each program kept once");
+    let (wa, wb, wd) = (Arc::downgrade(&a), Arc::downgrade(&b), Arc::downgrade(&d));
+    drop((a, b, d));
+    assert!(wb.upgrade().is_some(), "kept past its last user");
+    let total: usize = c.kept.iter().map(|p| p.bytes()).sum();
+    assert!(total > 3 * 4096, "each holds a page of code at least: {total}");
+    let freed0 = KERNELS_FREED.with(std::cell::Cell::get);
+    let out = c.trim(total - 1);
+    assert_eq!(out.len(), 1, "one program over the cap");
+    assert!(out[0].bytes() > 0 && !out[0].kept.load(Relaxed));
+    assert!(wb.upgrade().is_some_and(|b| Arc::ptr_eq(&b, &out[0])), "the least recent goes");
+    drop(out);
+    assert!(wb.upgrade().is_none(), "and is freed");
+    assert!(KERNELS_FREED.with(std::cell::Cell::get) > freed0, "with its native code");
+    assert!(wa.upgrade().is_some() && wd.upgrade().is_some(), "the rest stay");
+    let b = chain_program(4, DirMask::ALL, &mut c);
+    let k = b.get(l2(), Sweep::Forward).expect("a kernel");
+    assert_eq!(k.native.load(std::sync::atomic::Ordering::Acquire), 0, "built afresh");
+    assert_eq!(bits(&run_chain(&k)), bits(&want), "interpreted");
+    assert!(k.promote(true, "none"));
+    assert_eq!(bits(&run_chain(&k)), bits(&want), "compiled again");
+    drop((b, k));
+    assert_eq!(c.trim(0).len(), 3, "a zero cap keeps nothing");
+    assert!(c.kept.is_empty());
+}
+
+/// A kept program is keyed by its whole text: the same code over inputs of another structure is
+/// another program, and one program's kernels per (layout, sweep) are distinct. The compile
+/// options are a tier's, inside one kernel, and the target is the process's host. Dies when the
+/// cache matches on the code alone, or when `get` serves one kernel for every key.
+#[test]
+fn a_kept_program_is_keyed_by_its_inputs_and_its_kernels_by_layout() {
+    let _keep = Keeping::on();
+    let mut c = ChunkCache::default();
+    let a = chain_program(3, DirMask::ALL, &mut c);
+    let b = chain_program(3, DirMask::NONE, &mut c);
+    assert!(!Arc::ptr_eq(&a, &b), "another input structure, another program");
+    assert_eq!(c.kept.len(), 2);
+    let fwd = a.get(l2(), Sweep::Forward).expect("a forward");
+    let rev = a.get(l2(), Sweep::Reverse).expect("a reverse");
+    let l1 = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+    let first = a.get(l1, Sweep::Forward).expect("a first-order forward");
+    assert!(!Arc::ptr_eq(&fwd, &rev) && !Arc::ptr_eq(&fwd, &first));
+    assert!(Arc::ptr_eq(&fwd, &a.get(l2(), Sweep::Forward).expect("again")));
+}
+
+/// `FERX_KJIT_CACHE_MB`: whole MiB, `0` keeps nothing, anything else is the default.
+#[test]
+fn the_kept_cap_reads_whole_mib() {
+    assert_eq!(kept_cap_from(None), KEPT_CAP_MB << 20);
+    assert_eq!(kept_cap_from(Some("0")), 0);
+    assert_eq!(kept_cap_from(Some(" 64 ")), 64 << 20);
+    assert_eq!(kept_cap_from(Some("-1")), KEPT_CAP_MB << 20);
+    assert_eq!(kept_cap_from(Some("1.5")), KEPT_CAP_MB << 20);
+}
+
+/// Record `x ← x·η₁ + η₀` `n` times for `m`'s subject, plan it over [`l2`]: the plan and its
+/// chunk program.
+fn chain_plan(m: &crate::types::CompiledModel, n: usize) -> (Plan, Arc<ChunkProgram>) {
+    let subject = crate::types::Subject::default();
+    let family =
+        SubjectKey::new(m, &subject, 1, 2).with_variant(Desc::of_value(&0x3638_0016_u64)).family();
+    let rec = recorded(&family, || {
+        let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, 1.0)).collect();
+        let mut x = et[0];
+        for _ in 0..n {
+            x = x * et[1] + et[0];
+        }
+        Some(vec![x.reg()])
+    })
+    .expect("records");
+    let plan = rec.plan(l2(), 2, 0).expect("plans");
+    let prog = plan
+        .calls
+        .iter()
+        .find_map(|c| match c {
+            Call::Chunk { prog, .. } => Some(prog.clone()),
+            _ => None,
+        })
+        .expect("a chunk call");
+    (plan, prog)
+}
+
+/// A fit's compiled chunk kernel serves the next fit of the process (#3638): once the first
+/// model drops (its plans, templates and scope state go, `drop_model`), the second records the
+/// same text, gets the same program and runs its native code at once, with no second compile,
+/// bit for bit what the first computed on the interpreter. Dies when the cache holds its
+/// programs only weakly (`w` is dead after the drop), or when a kept program loses its kernels.
+#[test]
+fn a_kept_chunk_kernel_serves_the_next_fit_without_a_compile() {
+    let _resets = resets_shared();
+    let _keep = Keeping::on();
+    let ad = crate::types::GradientMethod::default();
+    let eta = [0.3, -0.2];
+    let m1 = crate::types::test_helpers::analytical_model(ad);
+    let (plan, prog) = chain_plan(&m1, 41);
+    let mut first = vec![0.0; l2().lanes()];
+    assert!(plan.run(&[], &eta, &mut first));
+    let k = prog.get(l2(), Sweep::Forward).expect("a kernel");
+    assert!(k.promote(true, "none"));
+    let native = k.native.load(std::sync::atomic::Ordering::Acquire);
+    let w = Arc::downgrade(&prog);
+    drop((k, prog, plan));
+    drop(m1);
+    assert!(w.upgrade().is_some(), "kept past its model");
+    let m2 = crate::types::test_helpers::analytical_model(ad);
+    let (plan, prog) = chain_plan(&m2, 41);
+    assert!(w.upgrade().is_some_and(|p| Arc::ptr_eq(&p, &prog)), "the first fit's program");
+    let k = prog.get(l2(), Sweep::Forward).expect("a kernel");
+    assert_eq!(k.native.load(std::sync::atomic::Ordering::Acquire), native, "its native code");
+    assert_eq!(k.modules.lock().unwrap().len(), 1, "no second compile");
+    let mut second = vec![0.0; l2().lanes()];
+    assert!(plan.run(&[], &eta, &mut second));
+    assert_eq!(bits(&second), bits(&first));
+}
+
+/// Two fits on two threads share one kept program while both run it, past the first tier's
+/// promotion (one of them compiles it under the other), and one fit's model dropping mid-run
+/// leaves the other's kernel valid. Dies when a program is freed while a plan still holds it,
+/// or when the two threads build two programs for one text.
+#[test]
+fn two_fits_on_two_threads_share_a_kept_program() {
+    let _resets = resets_shared();
+    let eta = [0.25, -0.4];
+    let go = std::sync::Barrier::new(2);
+    let dropped = std::sync::Barrier::new(2);
+    let fit = |drop_mid: bool| {
+        let _keep = Keeping::on();
+        let m = crate::types::test_helpers::analytical_model(Default::default());
+        let (plan, prog) = chain_plan(&m, 43);
+        let ptr = Arc::as_ptr(&prog) as usize;
+        let mut held = Some((m, plan, prog));
+        go.wait();
+        let mut out = vec![0.0; l2().lanes()];
+        let mut last: Option<Vec<u64>> = None;
+        for i in 0..2 * TIER1_CALLS {
+            if i == TIER1_CALLS / 2 {
+                dropped.wait();
+                if drop_mid {
+                    // This fit ends: its model, plan and program handle go (`drop_model`
+                    // prunes the caches), the other runs on.
+                    held = None;
+                    break;
+                }
+            }
+            let (_, plan, _) = held.as_ref().expect("held");
+            assert!(plan.run(&[], &eta, &mut out));
+            let b = bits(&out);
+            assert!(last.as_ref().is_none_or(|l| *l == b), "every call the same bits");
+            last = Some(b);
+        }
+        drop(held);
+        (last.expect("ran"), ptr)
+    };
+    let fit = &fit;
+    let runs: Vec<(Vec<u64>, usize)> = std::thread::scope(|s| {
+        let a = s.spawn(move || fit(true));
+        let b = s.spawn(move || fit(false));
+        vec![a.join().expect("fit a"), b.join().expect("fit b")]
+    });
+    assert_eq!(runs[0], runs[1], "one program, the same bits");
 }
 
 /// A bad mark is the subject's for every thread and every later caller, not for whichever
