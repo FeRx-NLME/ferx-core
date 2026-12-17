@@ -1,7 +1,7 @@
 # Per-PR tests allowed over the CI time budget (#3665; AGENTS.md, "CI time budget").
 #
 # `tools/ci-test-shard.py run` fails a coverage shard when one of its tests takes
-# over 300 s of its own time (BUDGET_LIMIT, after allowing for a slow runner). A
+# over 600 s of its own time (BUDGET_LIMIT, after allowing for a slow runner). A
 # test listed here is reported but does not fail the shard. One entry per line:
 #
 #     TEST_NAME  # why it must run on every PR, and the issue that tracks it

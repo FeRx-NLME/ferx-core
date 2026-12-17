@@ -4,7 +4,7 @@
 //! 50-131 min, and nothing said so: the shard weights were stale and no check read
 //! a test's time. Three pieces now do, and each is pinned here:
 //!
-//! * `tools/ci-test-shard.py` fails a shard when a test takes over 300 s of its own
+//! * `tools/ci-test-shard.py` fails a shard when a test takes over 600 s of its own
 //!   time, allowing for a slow runner and for tests that only wait on a sibling
 //!   (`budget` applies the same rule to a log, and `CI_TEST_BUDGET=dry-run` only
 //!   reports);
@@ -95,23 +95,23 @@ fn weighted_binaries() -> Vec<(String, f64)> {
     out
 }
 
-/// A shard log with, in order: `alone_heavy`, 400 s on its own; four
-/// `queued_*` tests of one binary that each read 360 s on the wall clock but run
-/// side by side (90 s each of their own: the #3665 `eta_density_fit` shape, where
-/// tests that take seconds alone waited on one another); and `listed_heavy`, 350 s
+/// A shard log with, in order: `alone_heavy`, 800 s on its own; four
+/// `queued_*` tests of one binary that each read 1000 s on the wall clock but run
+/// side by side (250 s each of their own: the #3665 `eta_density_fit` shape, where
+/// tests that take seconds alone waited on one another); and `listed_heavy`, 700 s
 /// on its own. `slow_runner` adds two weighted binaries measured at 4x their weight.
 fn shard_log(slow_runner: bool) -> String {
-    let mut lines = lone_test("alpha", "alone_heavy", 0, 400);
-    lines.push(running("beta", 400));
+    let mut lines = lone_test("alpha", "alone_heavy", 0, 800);
+    lines.push(running("beta", 800));
     for i in 0..4 {
-        lines.push(at(460, &format!("test queued_{i} has been running for over 60 seconds")));
+        lines.push(at(860, &format!("test queued_{i} has been running for over 60 seconds")));
     }
     for i in 0..4 {
-        lines.push(at(760, &format!("test queued_{i} ... ok")));
+        lines.push(at(1800, &format!("test queued_{i} ... ok")));
     }
-    lines.push(result(760, 360));
-    lines.extend(lone_test("gamma", "listed_heavy", 760, 350));
-    let mut t = 1110;
+    lines.push(result(1800, 1000));
+    lines.extend(lone_test("gamma", "listed_heavy", 1800, 700));
+    let mut t = 2500;
     if slow_runner {
         for (bin, w) in weighted_binaries() {
             let secs = (4.0 * w) as u32;
@@ -144,24 +144,24 @@ fn errors(out: &Output) -> Vec<String> {
 /// time and the fix, and spares the four that only waited on one another and the
 /// allowlisted one. Each spared case dies on its own mutation: charging wall time
 /// instead of own time fails the `queued_*` four; ignoring the allowlist fails
-/// `listed_heavy`; a limit at or above 400 s spares `alone_heavy`.
+/// `listed_heavy`; a limit at or above 800 s spares `alone_heavy`.
 #[test]
 fn the_budget_fails_only_a_test_slow_on_its_own() {
     let dir = scratch("ci_time_budget_verdict");
     let log = dir.join("shard.log");
     std::fs::write(&log, shard_log(false)).unwrap();
     let allow = dir.join("allow.txt");
-    std::fs::write(&allow, "# header\nlisted_heavy  # measured at 350 s; needed per PR, see #0\n")
+    std::fs::write(&allow, "# header\nlisted_heavy  # measured at 700 s; needed per PR, see #0\n")
         .unwrap();
     let log = log.display().to_string();
 
     let out = budget(&log, &allow, false);
-    assert!(!out.status.success(), "a 400 s test left the budget green:\n{}", text(&out));
+    assert!(!out.status.success(), "an 800 s test left the budget green:\n{}", text(&out));
     let errs = errors(&out);
     assert_eq!(errs.len(), 1, "{errs:#?}");
     for part in [
-        "::error::alone_heavy (alpha) took 400 s of its own",
-        "over the 300 s limit",
+        "::error::alone_heavy (alpha) took 800 s of its own",
+        "over the 600 s limit",
         r#"#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]"#,
         "per-PR copy",
         "tools/ci-test-budget-allow.txt",
@@ -170,10 +170,10 @@ fn the_budget_fails_only_a_test_slow_on_its_own() {
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("- 90 s own, 360 s wall: `queued_0` (beta)"),
+        stdout.contains("- 250 s own, 1000 s wall: `queued_0` (beta)"),
         "the side-by-side tests were not charged a quarter each:\n{stdout}"
     );
-    assert!(stdout.contains("listed_heavy took 350 s, allowlisted"), "{stdout}");
+    assert!(stdout.contains("listed_heavy took 700 s, allowlisted"), "{stdout}");
 
     // Without the allowlist entry, `listed_heavy` fails too.
     let empty = dir.join("empty.txt");
@@ -186,14 +186,14 @@ fn the_budget_fails_only_a_test_slow_on_its_own() {
     assert!(errors(&dry).is_empty(), "{}", text(&dry));
     assert!(
         String::from_utf8_lossy(&dry.stdout)
-            .contains("::warning::(dry run, would fail) alone_heavy (alpha) took 400 s"),
+            .contains("::warning::(dry run, would fail) alone_heavy (alpha) took 800 s"),
         "{}",
         text(&dry)
     );
 }
 
 /// A runner that ran its weighted binaries at 4x their weights (clamped to the
-/// measured 3.6x spread) carries the same 400 s test under the limit: one slow
+/// measured 3.6x spread) carries the same 800 s test under the limit: one slow
 /// reading on a slow machine must not block a PR.
 #[test]
 fn a_slow_runner_is_allowed_for() {
@@ -237,7 +237,7 @@ fn the_committed_allowlist_parses() {
 }
 
 /// `run` applies the budget to what it streams: a fake cargo reports one test at
-/// 400 s (`--report-time` form). The shard fails, naming it; under
+/// 800 s (`--report-time` form). The shard fails, naming it; under
 /// `CI_TEST_BUDGET=dry-run` it passes with the same test as a warning.
 #[test]
 fn run_fails_a_shard_over_the_budget_unless_dry() {
@@ -252,8 +252,8 @@ prev=; t=
 for a in "$@"; do [ "$prev" = "--test" ] && { t="$a"; break; }; prev="$a"; done
 if [ -n "$t" ]; then
   echo "     Running tests/$t.rs (target/ci-cov/deps/$t-0123456789abcdef)"
-  echo 'test heavy_on_its_own ... ok <400.000s>'
-  echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 400.00s'
+  echo 'test heavy_on_its_own ... ok <800.000s>'
+  echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 800.00s'
 fi
 exit 0
 "#,
@@ -277,7 +277,7 @@ exit 0
         cmd.output().unwrap()
     };
     let out = shard(false);
-    assert!(!out.status.success(), "a 400 s test left the shard green:\n{}", text(&out));
+    assert!(!out.status.success(), "an 800 s test left the shard green:\n{}", text(&out));
     let errs = errors(&out);
     assert!(
         !errs.is_empty() && errs.iter().all(|e| e.starts_with("::error::heavy_on_its_own (")),
@@ -286,7 +286,7 @@ exit 0
     assert!(text(&out).contains("time budget:"), "{}", text(&out));
     assert!(
         String::from_utf8_lossy(&out.stdout)
-            .contains("- 400 s own, 400 s wall: `heavy_on_its_own`"),
+            .contains("- 800 s own, 800 s wall: `heavy_on_its_own`"),
         "the job summary does not list the slow test:\n{}",
         text(&out)
     );
@@ -376,8 +376,8 @@ fn a_main_run_over_thirty_minutes_is_reported() {
         "took up to **45 min**, over the 30 min budget",
         "| core 1/2 | 45.0 | cancelled |",
         "killed by its `timeout-minutes`",
-        "- 400 s `alpha`",
-        "- 400 s own, 400 s wall: `alone_heavy` (alpha)",
+        "- 800 s `alpha`",
+        "- 800 s own, 800 s wall: `alone_heavy` (alpha)",
         r#"cfg_attr(not(feature = "slow-tests")"#,
         "refresh-weights --force",
     ] {
@@ -470,9 +470,8 @@ fn the_weights_refresh_averages_three_runs_that_contain_the_last_weights_change(
 /// `no-changelog`; and both shard matrices in `ci.yml` carry the job timeout.
 #[test]
 fn the_workflows_are_wired_as_the_budget_needs() {
-    let read =
-        |f: &str| std::fs::read_to_string(repo_root().join(".github/workflows").join(f)).unwrap();
-    let refresh = read("ci-weights-refresh.yml");
+    let read = |f: &str| std::fs::read_to_string(repo_root().join(f)).unwrap();
+    let refresh = read(".github/workflows/ci-weights-refresh.yml");
     for part in [
         "  schedule:\n",
         "  workflow_dispatch:\n",
@@ -491,7 +490,7 @@ fn the_workflows_are_wired_as_the_budget_needs() {
         !refresh.contains("push origin main") && !refresh.contains("push origin HEAD:main"),
         "the refresh must never push to main"
     );
-    let regression = read("ci-time-regression.yml");
+    let regression = read(".github/workflows/ci-time-regression.yml");
     for part in [
         "  workflow_run:\n    workflows: [CI]\n    types: [completed]\n    branches: [main]\n",
         "permissions:\n  contents: read\n",
@@ -503,7 +502,7 @@ fn the_workflows_are_wired_as_the_budget_needs() {
     ] {
         assert!(regression.contains(part), "ci-time-regression.yml lacks `{part}`");
     }
-    let ci = read("ci.yml");
+    let ci = read(".github/workflows/ci.yml");
     for job in ["\n  coverage-pr:\n", "\n  endpoints:\n"] {
         let body = &ci[ci.find(job).unwrap() + job.len()..];
         let body = &body[..body.find("    steps:").expect("the job has steps")];

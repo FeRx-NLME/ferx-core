@@ -162,7 +162,7 @@ A test that calls `fit()` and expects an immediate `Err` needs no gate.
 Every PR waits for the slowest `Tests + coverage` shard, normally 10–20 min. One PR's slow tests once made it 50–130 min for everyone (#3665), so the budget is enforced:
 
 - **60 s: warning.** libtest prints `has been running for over 60 seconds`; the shard's job summary lists every such test with its time. Treat it as a reason to slim the test or gate it.
-- **300 s: failure.** `tools/ci-test-shard.py run` fails the shard when a test takes over 300 s of its *own* time: the wall time shared with the other slow tests of its binary running alongside it, then divided by the runner's slowdown against the weights (runners differ up to 3.6×). The error names the test and the fix. `tools/ci-test-budget-allow.txt` lists exceptions, each with a reason; prefer the fix.
+- **600 s: failure.** `tools/ci-test-shard.py run` fails the shard when a test takes over 600 s of its *own* time: the wall time shared with the other slow tests of its binary running alongside it, then divided by the runner's slowdown against the weights (runners differ up to 3.6×). The error names the test and the fix. `tools/ci-test-budget-allow.txt` lists exceptions, each with a reason; prefer the fix.
 - **45 min: the shard job is killed** (`timeout-minutes`) and the required check goes red.
 
 The fix is the Tier-3 gate plus a cheap per-PR copy that dies on the same mutation (fewer draws, a coarser grid, `outer_maxiter = 0`, `oracle_cells`), with the CI seconds in the comment:

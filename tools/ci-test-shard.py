@@ -101,11 +101,15 @@ TEST_SUITES = ("slow", "slow-nn")  # `run` is plain `cargo test` + a manifest
 # The cargo that `run` invokes; overridable so the guard test can record the calls.
 CARGO = os.environ.get("CI_TEST_SHARD_CARGO", "cargo")
 # The per-test time budget of the fast tier (#3665). libtest itself flags a test at
-# BUDGET_WARN; one over BUDGET_LIMIT wall seconds, after allowing for the runner's
-# own slowdown, fails its shard. The same tests have run 3.6x apart on two runners,
-# hence the slowdown allowance rather than a lower limit.
+# BUDGET_WARN; one over BUDGET_LIMIT seconds of its own time (`SlowTests.alone`),
+# after allowing for the runner's own slowdown, fails its shard. The same tests have
+# run 3.6x apart on two runners, hence the slowdown allowance; and the same test on
+# the same commit read 135 s and 318 s of its own time on two equally fast runners
+# (`a_kink_kind_is_refused_where_curvature_is_read`, waiting with three siblings of
+# `eta_density_fit` on one pool), hence a limit about twice the worst per-PR test.
+# The tests the #3665 regression added read 2542-6094 s (`every_copula_family_fits`).
 BUDGET_WARN = 60.0
-BUDGET_LIMIT = 300.0
+BUDGET_LIMIT = 600.0
 BUDGET_ALLOW = Path(os.environ.get("CI_TEST_BUDGET_ALLOW",
                                    ROOT / "tools" / "ci-test-budget-allow.txt"))
 # A binary weighed at less than this says little about the runner's speed.
