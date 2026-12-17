@@ -14334,6 +14334,19 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
             };
         }
         "steihaug_max_iters" => opts.steihaug_max_iters = Some(parse_usize("steihaug_max_iters")?),
+        "trust_region_hessian" => {
+            opts.trust_region_hessian = match value.to_lowercase().as_str() {
+                "bhhh" => crate::types::TrustRegionHessian::Bhhh,
+                "exact" => crate::types::TrustRegionHessian::Exact,
+                "auto" => crate::types::TrustRegionHessian::Auto,
+                other => {
+                    return Err(format!(
+                        "fit option `trust_region_hessian`: unknown value `{other}` — \
+                         expected bhhh/exact/auto"
+                    ));
+                }
+            };
+        }
         "global_search" => opts.global_search = parse_bool("global_search")?,
         "global_maxeval" => opts.global_maxeval = parse_usize("global_maxeval")?,
         "n_exploration" => opts.saem_n_exploration = parse_usize("n_exploration")?,

@@ -39,7 +39,7 @@ default) is the Laplace approximation.
 From R:
 
 ```r
-fit <- ferx_fit(model, data, method = "agq", settings = list(n_agq = 5))
+fit <- ferx_fit(model, data, method = "laplace", settings = list(n_agq = 5))
 ```
 
 `n_agq` is the number of nodes **per random effect**. Odd values are
@@ -89,9 +89,10 @@ objective — same analytic gradient, same covariance step, same code — into a
 Gauss–Hermite quadrature. Prefer `n_agq = 1` when you want a
 NONMEM-`LAPLACIAN`-comparable fit or a baseline to raise `n_agq` from.
 
-It is the cheapest configuration — one node, no grid — and on warfarin it converges
-*faster than FOCEI* (0.23 s vs 0.60 s), because the analytic gradient needs fewer
-outer iterations.
+It is the cheapest quadrature configuration — one node, no grid. It still costs more
+per iteration than FOCEI, which needs no second derivatives of the prediction: on
+warfarin it takes fewer objective evaluations than FOCEI (27 against 30) but about 1.5× its
+wall time ([Speed](#speed)).
 
 The **Hessian anchor** is what the method name selects: `method = laplace` anchors
 the grid on the exact conditional Hessian, `method = focei` on the Gauss-Newton
@@ -202,27 +203,32 @@ point, the same `5e-8` measured on the issue. The NONMEM run is the issue's (the
 about `1.6e-4` short of either optimum on this fixture: a relative tolerance on an OFV
 near 100, not the objective.
 
-### Speed
+### Speed {#speed}
 
-Same fit, wall-clock:
+Same model and data (10 subjects), covariance step off, measured 2026-12-15 on an
+Apple M5 Pro with the release `ferx` binary. Wall is the engine's `wall_time_secs`,
+median of 5 runs. Evaluations are the outer optimizer's objective evaluations, as
+the fit reports them in `n_iterations`.
 
-| | evaluations | wall |
-|---|---|---|
-| ferx FOCEI (analytic gradient) | 42 | 0.60 s |
-| **ferx AGQ `n_agq = 1`** | 31 | **0.23 s** |
-| **ferx AGQ `n_agq = 3`** | 32 | **0.30 s** |
-| NONMEM `LAPLACIAN INTER` | 220 | 1.21 s |
-| ferx AGQ, naive finite-difference gradient | 38 | 6.5 s |
+| | evaluations | wall, 1 thread | wall, 8 threads |
+|---|---|---|---|
+| ferx FOCEI (analytic gradient) | 30 | 0.012 s | 0.008 s |
+| **ferx `laplace`, `n_agq = 1`** | 27 | **0.019 s** | **0.012 s** |
+| **ferx `laplace`, `n_agq = 3`** | 27 | **0.052 s** | **0.031 s** |
+| ferx `laplace`, `n_agq = 1`, `gradient = fd` (L-BFGS) | 27 | 0.062 s | 0.031 s |
 
-AGQ is **faster than ferx's own FOCEI** and ~4–5× faster than NONMEM's LAPLACIAN,
-while integrating a strictly better marginal. The last row is what the analytic
-gradient bought: a ~20× speedup over differencing the objective numerically, because
-that route re-solves every subject's inner loop at every perturbed parameter and
-this one never does.
+One node costs about 1.5× FOCEI here and three nodes about 4×, for a strictly better
+marginal. The last row is what the analytic gradient buys: about 3× on one thread,
+because the finite-difference route re-solves every subject's inner loop at every
+perturbed parameter and the analytic one never does.
 
-(NONMEM's 1.21 s is its reported *estimation* time and excludes the gfortran
-compile of the control stream, which dominates a real NONMEM run. Different
-hardware, so read the ratio, not the absolute.)
+This page makes no speed claim against NONMEM. An earlier version reported AGQ as
+4–5× faster than `LAPLACIAN INTER`, from runs on different machines. Re-measured on
+one machine with one thread each (ferx-r 0.3.0 against NONMEM 7.6.0,
+[#1439](https://github.com/FeRx-NLME/ferx-core/issues/1439)), NONMEM was level with
+ferx on this fit's FOCEI and slightly ahead on Laplace. Where ferx finishes a whole
+run sooner, the lead came from fitting subjects in parallel and from having no
+control-stream compile step, not from a faster single-thread fit.
 
 ### Against ferx's importance sampler
 

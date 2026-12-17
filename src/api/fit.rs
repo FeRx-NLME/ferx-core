@@ -3662,6 +3662,16 @@ fn fit_inner(
         warnings.push(msg);
         native_warnings.push(entry);
     }
+    // Combinations of THETAs the covariance says the data do not determine, with the
+    // remedies (#3657).
+    if let Some((msg, entry)) = practically_unidentifiable_warning(
+        result.covariance_matrix.as_ref(),
+        &result.params,
+        &model.theta_transform,
+    ) {
+        warnings.push(msg);
+        native_warnings.push(entry);
+    }
     // The marginal is published beside `ofv`, and under IMP / IMPMAP it is the objective
     // that shows a collapse: the gate above read the Laplace `ofv` (#2652).
     if let Some((msg, entry)) = mcem_marginal_warning(

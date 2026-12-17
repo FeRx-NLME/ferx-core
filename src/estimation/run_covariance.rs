@@ -371,9 +371,8 @@ fn run_covariance_resolved(
     //
     // Scoped to the four covariance-step codes — exactly what `new_warnings`
     // replaces. The SE-derived post-fit diagnostics (`inflated_rse`,
-    // `high_correlation`) are also stale after a re-run, but `run_covariance` does
-    // not re-derive them at all; refreshing those is `fit_inner`'s postfit pass and
-    // a separate change.
+    // `high_correlation`, `practically_unidentifiable`) are also stale after a re-run;
+    // `refresh_se_derived_warnings` below re-derives them from this step's matrix.
     //
     // #2785: `W_NON_STATIONARY_OPTIMUM` is filed under `convergence`, not as a
     // covariance-step code, but it is a finding of the replaced step all the same, so it
@@ -414,6 +413,8 @@ fn run_covariance_resolved(
         "the covariance step",
         &mut out,
     );
+    // The SE-derived warnings, from this step's matrix and SEs (#3659 review r1).
+    crate::api::refresh_se_derived_warnings(model_ref, &params, &mut out);
     // Rebuild so the machine-readable payloads agree with the fields above: the
     // entries are keyed by message, so the surviving native ones are preserved and
     // the new covariance warnings get `details` sourced from the *refreshed*
@@ -760,7 +761,7 @@ mod tests {
 
         // Fit B: identical settings but no inline covariance step.
         let opts_no_cov = FitOptions { run_covariance_step: false, ..opts.clone() };
-        let fit_b = fit_from_files(
+        let mut fit_b = fit_from_files(
             model_path.to_str().unwrap(),
             Some(data_path.to_str().unwrap()),
             None,
@@ -771,8 +772,29 @@ mod tests {
             fit_b.covariance_matrix.is_none(),
             "fit B should carry no covariance (run_covariance_step = false)"
         );
+        // A warning read off a covariance matrix that this call replaces (#3659 review r1).
+        let stale = "Practically unidentifiable: the data do not determine TVKA (stale).";
+        fit_b.warnings.push(stale.to_string());
 
         let out = run_covariance(&fit_b, None, None, &opts).expect("run_covariance succeeds");
+        assert!(!out.warnings.iter().any(|w| w == stale), "{:?}", out.warnings);
+        // The SE-derived warnings are the ones the inline step derived from the same matrix.
+        let se_derived = |f: &FitResult| {
+            let codes = [
+                crate::types::WarningCode::InflatedRse,
+                crate::types::WarningCode::HighCorrelation,
+                crate::types::WarningCode::PracticallyUnidentifiable,
+            ];
+            let mut w: Vec<String> = f
+                .warnings_structured
+                .iter()
+                .filter(|e| codes.contains(&e.category))
+                .map(|e| e.message.clone())
+                .collect();
+            w.sort();
+            w
+        };
+        assert_eq!(se_derived(&out), se_derived(&fit_a));
 
         assert_eq!(out.covariance_status, CovarianceStatus::Computed);
         let cov_ref = fit_a.covariance_matrix.as_ref().unwrap();

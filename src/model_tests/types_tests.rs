@@ -1216,6 +1216,7 @@ fn warning_code_tokens_are_stable() {
         (OdeRhsRoute, "ode_rhs_route"),
         (LowerOptimumProbe, "lower_optimum_probe"),
         (EbeNotStationary, "ebe_not_stationary"),
+        (PracticallyUnidentifiable, "practically_unidentifiable"),
     ];
     // The list is hand-maintained, and had silently fallen four variants behind
     // when `StalledAtInit` was added (#997) — `FlipFlop`, `AbsorptionTwinDeclined`,
@@ -1269,11 +1270,12 @@ fn warning_code_tokens_are_stable() {
             OdeRhsRoute => 39,
             LowerOptimumProbe => 40,
             EbeNotStationary => 41,
+            PracticallyUnidentifiable => 42,
         }
     }
     assert_eq!(
         expected.len(),
-        42,
+        43,
         "every arm of `_every_variant_is_listed_above` needs a row in `expected`"
     );
     for (i, (code, _)) in expected.iter().enumerate() {
