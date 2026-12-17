@@ -981,9 +981,10 @@ fn gamma_pq_body<T: PkNum>(a: T, x: T, series: bool, upper: bool) -> T {
 }
 
 /// `∂^(i+j) P / ∂aⁱ ∂xʲ` at `(a, x)` — of `Q` when `upper`, which is `1 − P`, so every
-/// partial but the value is the negated one of `P` — for `i + j ≤ 3`; `NaN` above, where no
+/// partial but the value is the negated one of `P` — for `i + j ≤ 4`; `NaN` above, where no
 /// layout differentiates (a misuse shows as a non-finite derivative, which the checks
-/// reject). The primitive's local derivatives (#2786).
+/// reject). The primitive's local derivatives (#2786). Order 4 is the Laplace / AGQ
+/// covariance step's: the forward over reverse of a second-order layout (#3619).
 ///
 /// Every partial with an `x` derivative is closed form: `∂P/∂x = h = x^(a−1) e^(−x) / Γ(a)`,
 /// so with `g = ln h` (`g_a = ln x − ψ(a)`, `g_x = (a−1)/x − 1`) the others are polynomials in
@@ -993,8 +994,8 @@ fn gamma_pq_body<T: PkNum>(a: T, x: T, series: bool, upper: bool) -> T {
 /// A point outside `a, x > 0` takes the two-variable polynomial
 /// ([`gamma_pq_partial_taylor`]). The last point's results are kept per thread, as a recorded
 /// program asks for several partials at one point in a row, and the pure-`a` polynomial is
-/// taken to the highest order the previous point needed, so a program asking order 1, 2 then 3
-/// at each point builds it once.
+/// taken to the highest order the previous point needed, so a program asking order 1, 2, 3
+/// then 4 at each point builds it once.
 pub fn gamma_pq_partial(a: f64, x: f64, upper: bool, i: u8, j: u8) -> f64 {
     use crate::sens::taylor::Taylor;
     use std::cell::Cell;
@@ -1002,18 +1003,18 @@ pub fn gamma_pq_partial(a: f64, x: f64, upper: bool, i: u8, j: u8) -> f64 {
     if ord == 0 {
         return gamma_pq_g(a, x, upper);
     }
-    if ord > 3 {
+    if ord > 4 {
         return f64::NAN;
     }
     if !(a > 0.0 && x > 0.0 && a.is_finite() && x.is_finite()) {
         return gamma_pq_partial_taylor(a, x, upper, i, j);
     }
     thread_local! {
-        /// `(a, x)` bits, `h`, `ψ(a)`, `ψ′(a)` (`NaN` until asked).
-        static ANA: Cell<(u64, u64, f64, f64, f64)> = const { Cell::new((0, 0, 0.0, f64::NAN, f64::NAN)) };
-        /// `(a, x)` bits, the order built, `[∂a, ∂aa, ∂aaa]` of `P`, and the order the previous
-        /// point ended at.
-        static PURE: Cell<(u64, u64, usize, [f64; 3], usize)> = const { Cell::new((0, 0, 0, [0.0; 3], 1)) };
+        /// `(a, x)` bits, `h`, `ψ(a)`, `ψ′(a)`, `ψ″(a)` (`NaN` until asked).
+        static ANA: Cell<(u64, u64, f64, [f64; 3])> = const { Cell::new((0, 0, 0.0, [f64::NAN; 3])) };
+        /// `(a, x)` bits, the order built, `[∂a, ∂aa, ∂aaa, ∂aaaa]` of `P`, and the order the
+        /// previous point ended at.
+        static PURE: Cell<(u64, u64, usize, [f64; 4], usize)> = const { Cell::new((0, 0, 0, [0.0; 4], 1)) };
     }
     let (ka, kx) = (a.to_bits(), x.to_bits());
     let p = if j == 0 {
@@ -1021,63 +1022,77 @@ pub fn gamma_pq_partial(a: f64, x: f64, upper: bool, i: u8, j: u8) -> f64 {
         let (same, mut hint) = (la == ka && lx == kx, hint);
         if !same || lord < i as usize {
             // `c_k = ∂ᵏ P / k!`.
-            fn fill<const O: usize, const L: usize>(a: f64, x: f64, d: &mut [f64; 3]) {
+            fn fill<const O: usize, const L: usize>(a: f64, x: f64, d: &mut [f64; 4]) {
                 let p = gamma_pq_g(Taylor::<1, O, L>::seed(a, 0), Taylor::constant(x), false);
-                const FACT: [f64; 3] = [1.0, 2.0, 6.0];
+                const FACT: [f64; 4] = [1.0, 2.0, 6.0, 24.0];
                 for (k, f) in FACT.iter().enumerate().take(L - 1) {
                     d[k] = p.c[k + 1] * f;
                 }
             }
-            let want = if same { 3 } else { (i as usize).max(hint) };
+            let want = if same { 4 } else { (i as usize).max(hint) };
             if x < a + 1.0 {
-                // The power series' own `a`-derivatives, all three at once.
+                // The power series' own `a`-derivatives, all four at once.
                 d = p_series_a_partials(a, x);
             } else {
                 match want {
                     1 => fill::<1, 2>(a, x, &mut d),
                     2 => fill::<2, 3>(a, x, &mut d),
-                    _ => fill::<3, 4>(a, x, &mut d),
+                    3 => fill::<3, 4>(a, x, &mut d),
+                    _ => fill::<4, 5>(a, x, &mut d),
                 }
             }
             if !same {
                 hint = lord.max(1);
             }
-            PURE.set((ka, kx, want.min(3), d, hint));
+            PURE.set((ka, kx, want.min(4), d, hint));
         }
         d[i as usize - 1]
     } else {
-        let (la, lx, mut h, mut psi, mut psi1) = ANA.get();
+        let (la, lx, mut h, mut psi) = ANA.get();
         if la != ka || lx != kx {
             h = (x.ln() * (a - 1.0) - x - ln_gamma(a)).exp();
-            (psi, psi1) = (f64::NAN, f64::NAN);
+            psi = [f64::NAN; 3];
         }
-        let lnx = x.ln();
-        let gx = (a - 1.0) / x - 1.0;
-        let ga = |psi: &mut f64| {
-            if psi.is_nan() {
-                *psi = digamma(a);
+        // `ψ⁽ᵏ⁾(a)`, computed once per point.
+        let mut poly = |k: usize| {
+            if psi[k].is_nan() {
+                psi[k] = [digamma, trigamma, tetragamma][k](a);
             }
-            lnx - *psi
+            psi[k]
         };
+        // `g = ln h`'s partials: `g_x`, `g_xx`, `g_xxx`; `g_ax = 1/x`, `g_axx = −1/x²`.
+        let xi = 1.0 / x;
+        let gx = (a - 1.0) * xi - 1.0;
+        let gxx = -(a - 1.0) * xi * xi;
+        let gxxx = 2.0 * (a - 1.0) * xi * xi * xi;
+        // `∂_aⁱ ∂_x^(j−1) h`, `h = ∂P/∂x`.
         let v = match (i, j) {
             (0, 1) => h,
             (0, 2) => h * gx,
-            (0, 3) => h * (gx * gx - (a - 1.0) / (x * x)),
-            (1, 1) => h * ga(&mut psi),
-            (1, 2) => {
-                let g = ga(&mut psi);
-                h * (g * gx + 1.0 / x)
+            (0, 3) => h * (gx * gx + gxx),
+            (0, 4) => h * (gx * gx * gx + 3.0 * gx * gxx + gxxx),
+            (1, 1) => h * (x.ln() - poly(0)),
+            (1, 2) => h * ((x.ln() - poly(0)) * gx + xi),
+            (1, 3) => {
+                let ga = x.ln() - poly(0);
+                h * (ga * (gx * gx + gxx) + 2.0 * gx * xi - xi * xi)
+            }
+            (2, 1) => {
+                // `h (g_a² + g_aa)`, `g_aa = −ψ′(a)`.
+                let ga = x.ln() - poly(0);
+                h * (ga * ga - poly(1))
+            }
+            (2, 2) => {
+                let ga = x.ln() - poly(0);
+                h * (gx * (ga * ga - poly(1)) + 2.0 * ga * xi)
             }
             _ => {
-                // (2, 1): `h (g_a² + g_aa)`, `g_aa = −ψ′(a)`.
-                let g = ga(&mut psi);
-                if psi1.is_nan() {
-                    psi1 = trigamma(a);
-                }
-                h * (g * g - psi1)
+                // (3, 1): `h (g_a³ + 3 g_a g_aa + g_aaa)`, `g_aaa = −ψ″(a)`.
+                let ga = x.ln() - poly(0);
+                h * (ga * ga * ga - 3.0 * ga * poly(1) - poly(2))
             }
         };
-        ANA.set((ka, kx, h, psi, psi1));
+        ANA.set((ka, kx, h, psi));
         v
     };
     if upper {
@@ -1087,32 +1102,34 @@ pub fn gamma_pq_partial(a: f64, x: f64, upper: bool, i: u8, j: u8) -> f64 {
     }
 }
 
-/// `[∂P/∂a, ∂²P/∂a², ∂³P/∂a³]` of the power series [`gamma_p_series`] (`x < a + 1`), by the
-/// series' own recurrences instead of a Taylor polynomial through its loop: with
-/// `tₙ = xⁿ / ∏ₖ₌₀ⁿ (a+k)` the derivatives of `tₙ` are `tₙ` times polynomials in the running
-/// sums `Hₘ = Σₖ (a+k)⁻ᵐ` (`t′ = −t H₁`, `t″ = t (H₁² + H₂)`, `t‴ = −t (H₁³ + 3 H₁H₂ + 2 H₃)`),
-/// and the prefactor `u = e^(a ln x − x − ln Γ(a))` has `ln u` derivatives `ln x − ψ(a)`,
-/// `−ψ′(a)`, `−ψ″(a)`. The loop stops on the same value-part test as [`gamma_p_series`].
-fn p_series_a_partials(a: f64, x: f64) -> [f64; 3] {
+/// `[∂P/∂a, ∂²P/∂a², ∂³P/∂a³, ∂⁴P/∂a⁴]` of the power series [`gamma_p_series`] (`x < a + 1`),
+/// by the series' own recurrences instead of a Taylor polynomial through its loop: with
+/// `tₙ = xⁿ / ∏ₖ₌₀ⁿ (a+k)`, `ln tₙ` has `a`-derivatives `−H₁, H₂, −2H₃, 6H₄` in the running
+/// sums `Hₘ = Σₖ (a+k)⁻ᵐ`, so those of `tₙ` are `tₙ` times [`log_derivative_polys`] of them;
+/// the prefactor `u = e^(a ln x − x − ln Γ(a))` has `ln u` derivatives `ln x − ψ(a)`, `−ψ′(a)`,
+/// `−ψ″(a)`, `−ψ‴(a)`. The loop stops on the same value-part test as [`gamma_p_series`].
+fn p_series_a_partials(a: f64, x: f64) -> [f64; 4] {
     const EPS: f64 = 1e-15;
     const MAX_ITER: usize = 300;
-    let terms = |t: f64, h1: f64, h2: f64, h3: f64| {
-        [t, -t * h1, t * (h1 * h1 + h2), -t * (h1 * h1 * h1 + 3.0 * h1 * h2 + 2.0 * h3)]
+    let terms = |t: f64, h: [f64; 4]| {
+        log_derivative_polys(-h[0], h[1], -2.0 * h[2], 6.0 * h[3]).map(|p| t * p)
     };
     let r = 1.0 / a;
-    let (mut h1, mut h2, mut h3) = (r, r * r, r * r * r);
+    let mut h = [r, r * r, r * r * r, r * r * r * r];
     let mut del = r;
-    let mut s = terms(del, h1, h2, h3);
+    let mut s = terms(del, h);
     let mut ap = a;
     for _ in 0..MAX_ITER {
         ap += 1.0;
         del = del * x / ap;
         let r = 1.0 / ap;
-        h1 += r;
-        h2 += r * r;
-        h3 += r * r * r;
-        let t = terms(del, h1, h2, h3);
-        for k in 0..4 {
+        let mut rk = 1.0;
+        for hk in h.iter_mut() {
+            rk *= r;
+            *hk += rk;
+        }
+        let t = terms(del, h);
+        for k in 0..5 {
             s[k] += t[k];
         }
         if del.abs() < s[0].abs() * EPS {
@@ -1120,14 +1137,15 @@ fn p_series_a_partials(a: f64, x: f64) -> [f64; 3] {
         }
     }
     let u = gamma_pref(a, x);
-    let (l1, l2, l3) = (x.ln() - digamma(a), -trigamma(a), -tetragamma(a));
-    let u1 = u * l1;
-    let u2 = u * (l1 * l1 + l2);
-    let u3 = u * (l1 * l1 * l1 + 3.0 * l1 * l2 + l3);
+    let un =
+        log_derivative_polys(x.ln() - digamma(a), -trigamma(a), -tetragamma(a), -pentagamma(a))
+            .map(|p| u * p);
+    // Leibniz: `∂ᵏ(u·s) = Σ C(k, m) ∂ᵐu ∂^(k−m)s`.
     [
-        u1 * s[0] + u * s[1],
-        u2 * s[0] + 2.0 * u1 * s[1] + u * s[2],
-        u3 * s[0] + 3.0 * u2 * s[1] + 3.0 * u1 * s[2] + u * s[3],
+        un[1] * s[0] + un[0] * s[1],
+        un[2] * s[0] + 2.0 * un[1] * s[1] + un[0] * s[2],
+        un[3] * s[0] + 3.0 * un[2] * s[1] + 3.0 * un[1] * s[2] + un[0] * s[3],
+        un[4] * s[0] + 4.0 * un[3] * s[1] + 6.0 * un[2] * s[2] + 4.0 * un[1] * s[3] + un[0] * s[4],
     ]
 }
 
@@ -1141,21 +1159,22 @@ pub fn gamma_pq_partial_taylor(a: f64, x: f64, upper: bool, i: u8, j: u8) -> f64
     if ord == 0 {
         return gamma_pq_g(a, x, upper);
     }
-    if ord > 3 {
+    if ord > 4 {
         return f64::NAN;
     }
     thread_local! {
-        /// `(a, x, order)` and the partials `[∂a, ∂x, ∂aa, ∂ax, ∂xx, ∂aaa, ∂aax, ∂axx, ∂xxx]`
-        /// of `P` (unset past the order).
-        static LAST: Cell<(u64, u64, usize, [f64; 9])> = const { Cell::new((0, 0, 0, [0.0; 9])) };
+        /// `(a, x, order)` and the partials of `P` in graded order (`[∂a, ∂x, ∂aa, ∂ax, ∂xx,
+        /// ∂aaa, …, ∂xxxx]`, unset past the order).
+        static LAST: Cell<(u64, u64, usize, [f64; 14])> = const { Cell::new((0, 0, 0, [0.0; 14])) };
     }
     let (ka, kx) = (a.to_bits(), x.to_bits());
     let (la, lx, lord, mut d) = LAST.get();
     if la != ka || lx != kx || lord < ord {
-        // `c_α = ∂^α f / α!` in graded order: `1, a, x, a², ax, x², a³, a²x, ax², x³`.
-        fn fill<const O: usize, const L: usize>(a: f64, x: f64, d: &mut [f64; 9]) {
+        // `c_α = ∂^α f / α!` in graded order: `1, a, x, a², ax, x², a³, a²x, ax², x³, a⁴, …`.
+        fn fill<const O: usize, const L: usize>(a: f64, x: f64, d: &mut [f64; 14]) {
             let p = gamma_pq_g(Taylor::<2, O, L>::seed(a, 0), Taylor::seed(x, 1), false);
-            const FACT: [f64; 9] = [1.0, 1.0, 2.0, 1.0, 2.0, 6.0, 2.0, 2.0, 6.0];
+            const FACT: [f64; 14] =
+                [1.0, 1.0, 2.0, 1.0, 2.0, 6.0, 2.0, 2.0, 6.0, 24.0, 6.0, 4.0, 6.0, 24.0];
             for (k, f) in FACT.iter().enumerate().take(L - 1) {
                 d[k] = p.c[k + 1] * f;
             }
@@ -1163,21 +1182,12 @@ pub fn gamma_pq_partial_taylor(a: f64, x: f64, upper: bool, i: u8, j: u8) -> f64
         match ord {
             1 => fill::<1, 3>(a, x, &mut d),
             2 => fill::<2, 6>(a, x, &mut d),
-            _ => fill::<3, 10>(a, x, &mut d),
+            3 => fill::<3, 10>(a, x, &mut d),
+            _ => fill::<4, 15>(a, x, &mut d),
         }
         LAST.set((ka, kx, ord, d));
     }
-    let k = match (i, j) {
-        (1, 0) => 0,
-        (0, 1) => 1,
-        (2, 0) => 2,
-        (1, 1) => 3,
-        (0, 2) => 4,
-        (3, 0) => 5,
-        (2, 1) => 6,
-        (1, 2) => 7,
-        _ => 8,
-    };
+    let k = graded(i, j) - 1;
     if upper {
         -d[k]
     } else {
@@ -1237,7 +1247,8 @@ impl Bivariate {
     }
 }
 
-/// Index of `∂^(i+j)/∂aⁱ∂yʲ` in a graded partials array `[1, a, y, a², ay, y², a³, a²y, ay², y³]`.
+/// Index of `∂^(i+j)/∂aⁱ∂yʲ` in a graded partials array `[1, a, y, a², ay, y², a³, a²y, ay², y³,
+/// a⁴, …, y⁴]`.
 const fn graded(i: u8, j: u8) -> usize {
     let o = (i + j) as usize;
     o * (o + 1) / 2 + j as usize
@@ -1266,7 +1277,7 @@ pub(crate) fn transit_series_g<T: PkNum>(a: T, y: T) -> T {
         return T::from_f64(a.value_read_refused());
     }
     let (a0, y0) = (a.plain(), y.plain());
-    // The partials go to third order; a jet type of a higher order would get zero jets past it.
+    // This lift goes to third order; a jet type of a higher order would get zero jets past it.
     debug_assert!(T::JET_ORDER <= 3, "transit_series lifts partials to third order only");
     let ord = T::JET_ORDER.min(3);
     let p = transit_series_partials(a0, y0, ord);
@@ -1296,10 +1307,10 @@ pub(crate) fn transit_series_g<T: PkNum>(a: T, y: T) -> T {
     f
 }
 
-/// `∂^(i+j) S / ∂aⁱ ∂yʲ` of [`transit_series_g`] at `(a, y)` for `i + j ≤ 3`, `NaN` above: the
-/// recorded primitive's local derivatives.
+/// `∂^(i+j) S / ∂aⁱ ∂yʲ` of [`transit_series_g`] at `(a, y)` for `i + j ≤ 4`, `NaN` above: the
+/// recorded primitive's local derivatives (order 4: the Laplace / AGQ covariance step, #3619).
 pub(crate) fn transit_series_partial(a: f64, y: f64, i: u8, j: u8) -> f64 {
-    if i + j > 3 {
+    if i + j > 4 {
         return f64::NAN;
     }
     transit_series_partials(a, y, (i + j) as usize)[graded(i, j)]
@@ -1308,11 +1319,11 @@ pub(crate) fn transit_series_partial(a: f64, y: f64, i: u8, j: u8) -> f64 {
 /// The graded partials of `S` through order `ord`, `[S, Sₐ, S_y, Sₐₐ, Sₐ_y, S_yy, …]` (zero past
 /// `ord`). The last point's are kept per thread: a recorded program asks for several partials
 /// at one point in a row.
-fn transit_series_partials(a: f64, y: f64, ord: usize) -> [f64; 10] {
+fn transit_series_partials(a: f64, y: f64, ord: usize) -> [f64; 15] {
     use std::cell::Cell;
     thread_local! {
         /// `(a, y)` bits, the order built plus one (`0`: none) and the partials.
-        static LAST: Cell<(u64, u64, usize, [f64; 10])> = const { Cell::new((0, 0, 0, [0.0; 10])) };
+        static LAST: Cell<(u64, u64, usize, [f64; 15])> = const { Cell::new((0, 0, 0, [0.0; 15])) };
     }
     let (ka, ky) = (a.to_bits(), y.to_bits());
     let (la, ly, lord, d) = LAST.get();
@@ -1320,7 +1331,7 @@ fn transit_series_partials(a: f64, y: f64, ord: usize) -> [f64; 10] {
         return d;
     }
     let d = if !(a > 0.0 && a.is_finite() && y.is_finite()) {
-        [f64::NAN; 10]
+        [f64::NAN; 15]
     } else if y >= 0.0 {
         (y >= TRANSIT_ASYMPTOTIC_Y + a)
             .then(|| transit_series_asymptotic(a, y, ord))
@@ -1333,10 +1344,17 @@ fn transit_series_partials(a: f64, y: f64, ord: usize) -> [f64; 10] {
     d
 }
 
-/// `[1, L₁, L₁² + L₂, L₁³ + 3L₁L₂ + L₃]`: the `a`-derivatives of `g = e^{ln g}` divided by `g`,
-/// from the derivatives `L₁, L₂, L₃` of `ln g`.
-fn log_derivative_polys(l1: f64, l2: f64, l3: f64) -> [f64; 4] {
-    [1.0, l1, l1 * l1 + l2, l1 * l1 * l1 + 3.0 * l1 * l2 + l3]
+/// `[1, L₁, L₁² + L₂, L₁³ + 3L₁L₂ + L₃, L₁⁴ + 6L₁²L₂ + 4L₁L₃ + 3L₂² + L₄]`: the
+/// `a`-derivatives of `g = e^{ln g}` divided by `g`, from the derivatives `L₁ … L₄` of `ln g`.
+fn log_derivative_polys(l1: f64, l2: f64, l3: f64, l4: f64) -> [f64; 5] {
+    let l11 = l1 * l1;
+    [
+        1.0,
+        l1,
+        l11 + l2,
+        l11 * l1 + 3.0 * l1 * l2 + l3,
+        l11 * l11 + 6.0 * l11 * l2 + 4.0 * l1 * l3 + 3.0 * l2 * l2 + l4,
+    ]
 }
 
 /// Relative size below which a term no longer changes a sum: the series stop when every
@@ -1350,10 +1368,10 @@ const SERIES_EPS: f64 = 1e-17;
 /// row 2). The `a`-derivatives of each term come from those of its logarithm. Summed outward
 /// from the Poisson mode with the weights carried multiplicatively, so the count is `O(√y)`
 /// and `e^{−y}` never underflows on its own.
-fn transit_series_poisson(a: f64, y: f64, ord: usize) -> [f64; 10] {
+fn transit_series_poisson(a: f64, y: f64, ord: usize) -> [f64; 15] {
     #[cfg(test)]
     TRANSIT_POISSON_SUMS.with(|c| c.set(c.get() + 1));
-    let mut acc = [0.0; 10];
+    let mut acc = [0.0; 15];
     let mode = y.floor();
     let ln_w_mode = if mode == 0.0 { -y } else { -y + mode * y.ln() - ln_gamma(mode + 1.0) };
     let w_mode = ln_w_mode.exp();
@@ -1361,7 +1379,7 @@ fn transit_series_poisson(a: f64, y: f64, ord: usize) -> [f64; 10] {
     let mut add = |j: f64, w: f64| -> f64 {
         let mut worst: f64 = 0.0;
         // `∏ (a+j+i)` and the power sums of `1/(a+j+i)` over `i = 0..=m`, grown with `m`.
-        let (mut prod, mut h1, mut h2, mut h3) = (1.0, 0.0, 0.0, 0.0);
+        let (mut prod, mut h1, mut h2, mut h3, mut h4) = (1.0, 0.0, 0.0, 0.0, 0.0);
         let mut fact = 1.0;
         for m in 0..=ord {
             let r = 1.0 / (a + j + m as f64);
@@ -1369,12 +1387,18 @@ fn transit_series_poisson(a: f64, y: f64, ord: usize) -> [f64; 10] {
             h1 += r;
             h2 += r * r;
             h3 += r * r * r;
+            h4 += r * r * r * r;
             if m > 0 {
                 fact *= -(m as f64);
             }
             let g = fact * a * prod;
             let (ra, ra2) = (1.0 / a, 1.0 / (a * a));
-            let polys = log_derivative_polys(ra - h1, h2 - ra2, 2.0 * ra2 * ra - 2.0 * h3);
+            let polys = log_derivative_polys(
+                ra - h1,
+                h2 - ra2,
+                2.0 * ra2 * ra - 2.0 * h3,
+                6.0 * h4 - 6.0 * ra2 * ra2,
+            );
             for (p, poly) in polys.iter().enumerate().take(ord - m + 1) {
                 acc[graded(p as u8, m as u8)] += w * g * poly;
             }
@@ -1422,15 +1446,15 @@ const TRANSIT_ASYMPTOTIC_Y: f64 = 50.0;
 /// [`transit_series_partials`] for large `y`: the asymptotic expansion
 /// `S ~ Σₛ a·(1−a)ₛ·y^{−s−1}` (Kummer's `M(1, a+1, −y)`, DLMF 13.7.2, whose second, `e^{−y}`
 /// series is below `e^{−50}` relative from `y ≥ 50 + a`). For integer `a` the value's series
-/// terminates. Each coefficient `a·(1−a)ₛ` is carried as a Taylor polynomial in `a` to third
+/// terminates. Each coefficient `a·(1−a)ₛ` is carried as a Taylor polynomial in `a` to fourth
 /// order — the product's zero factor at integer `a` has nonzero `a`-derivatives, which a
 /// logarithmic derivative would lose — and `y^{−s−1}` is differentiated exactly. `None` when
 /// the terms are not negligible within 400 (a diverging tail; the caller sums the Poisson form).
-fn transit_series_asymptotic(a: f64, y: f64, ord: usize) -> Option<[f64; 10]> {
-    const FACT: [f64; 4] = [1.0, 1.0, 2.0, 6.0];
-    let mut acc = [0.0; 10];
+fn transit_series_asymptotic(a: f64, y: f64, ord: usize) -> Option<[f64; 15]> {
+    const FACT: [f64; 5] = [1.0, 1.0, 2.0, 6.0, 24.0];
+    let mut acc = [0.0; 15];
     // `a·(1−a)ₛ` as `Σₖ p[k]·δaᵏ`, starting from `a = a₀ + δa`.
-    let mut p = [a, 1.0, 0.0, 0.0];
+    let mut p = [a, 1.0, 0.0, 0.0, 0.0];
     // `y^{−s−1}`.
     let mut ypow = 1.0 / y;
     for s in 0..400_usize {
@@ -1453,7 +1477,7 @@ fn transit_series_asymptotic(a: f64, y: f64, ord: usize) -> Option<[f64; 10]> {
             return Some(acc);
         }
         let u = 1.0 - a + sf;
-        for k in (1..4).rev() {
+        for k in (1..5).rev() {
             p[k] = p[k] * u - p[k - 1];
         }
         p[0] *= u;
@@ -1467,11 +1491,11 @@ fn transit_series_asymptotic(a: f64, y: f64, ord: usize) -> Option<[f64; 10]> {
 /// Poisson form alternates there). `∂_y = −∂_z`, and `∂_zᵐ S = Σ_{n≥m} Tₙ · n!/(n−m)! · z^{n−m}`;
 /// the `a`-derivatives of `Tₙ` come from its logarithm, `−Σ ln(a+i)`. Reached only inside the
 /// seam band below `KTR` (`pk::analytical_absorption`), where `z ≤ δ·KTR·t`.
-fn transit_series_kummer(a: f64, z: f64, ord: usize) -> [f64; 10] {
-    let mut acc = [0.0; 10];
+fn transit_series_kummer(a: f64, z: f64, ord: usize) -> [f64; 15] {
+    let mut acc = [0.0; 15];
     // `q[m] = Tₙ z^{n−m}` once `n ≥ m`.
-    let mut q = [0.0; 4];
-    let (mut t, mut h1, mut h2, mut h3) = (1.0, 0.0, 0.0, 0.0);
+    let mut q = [0.0; 5];
+    let (mut t, mut h1, mut h2, mut h3, mut h4) = (1.0, 0.0, 0.0, 0.0, 0.0);
     for n in 0..1_000_000_usize {
         let nf = n as f64;
         if n > 0 {
@@ -1480,8 +1504,9 @@ fn transit_series_kummer(a: f64, z: f64, ord: usize) -> [f64; 10] {
             h1 += r;
             h2 += r * r;
             h3 += r * r * r;
+            h4 += r * r * r * r;
         }
-        let polys = log_derivative_polys(-h1, h2, -2.0 * h3);
+        let polys = log_derivative_polys(-h1, h2, -2.0 * h3, 6.0 * h4);
         let mut worst: f64 = 0.0;
         // `n!/(n−m)!`, grown with `m`.
         let mut falling = 1.0;
@@ -2949,13 +2974,28 @@ pub mod tests {
 
     /// The closed-form partials of `P` / `Q` against the two-variable Taylor polynomial they
     /// replaced, on both sides of the series / continued-fraction switch `x = a + 1`, in every
-    /// call order a program uses (ascending per point, a new point mid-order, order 3 first).
+    /// call order a program uses (ascending per point, a new point mid-order, order 4 first).
     /// Mutation: a wrong `g_a` / `g_x` combination in any one arm (e.g. `(1, 2)` without the
-    /// `1/x`) moves that partial by O(1).
+    /// `1/x`) moves that partial by O(1). Order 4 is what the Laplace covariance step's forward
+    /// over reverse reads (#3619): a `NaN` there failed the analytic R-matrix for every subject.
     #[test]
     fn gamma_pq_partials_match_the_taylor_polynomial() {
-        const ALL: [(u8, u8); 9] =
-            [(1, 0), (0, 1), (2, 0), (1, 1), (0, 2), (3, 0), (2, 1), (1, 2), (0, 3)];
+        const ALL: [(u8, u8); 14] = [
+            (1, 0),
+            (0, 1),
+            (2, 0),
+            (1, 1),
+            (0, 2),
+            (3, 0),
+            (2, 1),
+            (1, 2),
+            (0, 3),
+            (4, 0),
+            (3, 1),
+            (2, 2),
+            (1, 3),
+            (0, 4),
+        ];
         let mut worst = 0.0f64;
         for &a in &[0.3, 1.0, 2.5, 7.0, 25.0] {
             for &x in &[0.05, 0.9, 2.4, 3.5, 8.0, 30.0] {
@@ -2983,7 +3023,7 @@ pub mod tests {
         eprintln!("gamma_pq_partial closed form vs Taylor: worst relative gap {worst:.2e}");
         // Outside a, x > 0 the Taylor polynomial answers (zero derivatives where x <= 0).
         assert_eq!(gamma_pq_partial(2.0, -1.0, false, 1, 1), 0.0);
-        assert_eq!(gamma_pq_partial(2.0, 1.0, false, 4, 0).is_nan(), true);
+        assert_eq!(gamma_pq_partial(2.0, 1.0, false, 5, 0).is_nan(), true);
     }
 
     /// The density kernels' jets (#1716): each derivative of `ln1p`, `atan`, `lnrel`,
@@ -3061,15 +3101,29 @@ pub mod tests {
         assert!((lnrel_jet(0.3)[0] - 0.3f64.ln_1p() / 0.3).abs() < 1e-15);
     }
 
-    /// T3 (#3258): every partial of the transit series through order 3 is the central finite
+    /// T3 (#3258): every partial of the transit series through order 4 (#3619) is the central finite
     /// difference of the partial one order below, on both series forms (`y < 0` Kummer,
     /// `y ≥ 0` Poisson, and across `y = 0` where they meet), at `n` on its floor
     /// (`a = 1 + 1e-10`) and at `y` up to 1270. Dies on a wrong sign in a `y`-difference, a
     /// wrong `a`-derivative of a term's logarithm, or a lost term of either form.
     #[test]
     fn transit_series_partials_are_the_finite_differences_of_the_order_below() {
-        const ALL: [(u8, u8); 9] =
-            [(1, 0), (0, 1), (2, 0), (1, 1), (0, 2), (3, 0), (2, 1), (1, 2), (0, 3)];
+        const ALL: [(u8, u8); 14] = [
+            (1, 0),
+            (0, 1),
+            (2, 0),
+            (1, 1),
+            (0, 2),
+            (3, 0),
+            (2, 1),
+            (1, 2),
+            (0, 3),
+            (4, 0),
+            (3, 1),
+            (2, 2),
+            (1, 3),
+            (0, 4),
+        ];
         let mut worst = 0.0_f64;
         for &a in &[1.0 + 1e-10, 1.0, 4.3, 5.0, 21.0] {
             for &y in
@@ -3100,7 +3154,7 @@ pub mod tests {
             }
         }
         eprintln!("transit_series partials vs FD: worst scaled gap {worst:.2e}");
-        assert!(transit_series_partial(2.0, 1.0, 4, 0).is_nan());
+        assert!(transit_series_partial(2.0, 1.0, 5, 0).is_nan());
         assert!(transit_series_partial(0.0, 1.0, 0, 0).is_nan(), "a ≤ 0 is outside the domain");
     }
 
@@ -3134,7 +3188,8 @@ pub mod tests {
     }
 
     /// [`transit_series_partials_are_the_finite_differences_of_the_order_below`]'s bound:
-    /// measured worst 5.6e-6 (macOS arm64), the central difference's own error at
-    /// `h = 1e-4`. 2e-5 leaves ~4× headroom; the defects it guards are off by order one.
-    const TRANSIT_SERIES_FD_TOL: f64 = 2e-5;
+    /// measured worst 5.6e-6 through order 3, 1.1e-5 with order 4 (#3619; macOS arm64), the
+    /// central difference's own error at `h = 1e-4`. 4e-5 leaves ~4× headroom; the defects it
+    /// guards are off by order one.
+    const TRANSIT_SERIES_FD_TOL: f64 = 4e-5;
 }
