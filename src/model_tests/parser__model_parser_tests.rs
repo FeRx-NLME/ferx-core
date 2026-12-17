@@ -36986,6 +36986,40 @@ fn the_mu_fold_takes_only_theta_whose_every_route_ends_at_an_exclusive_mu_line()
     assert_eq!(names(&m), ["TVCL", "TVV"], "an additive line");
 }
 
+/// Under IOV a κ written on a mu line folds with it (#3638), while one that reaches a line
+/// through a local is refused at parse time, so the runtime check never has to find a
+/// κ-dependence that vanishes at the κ it probes: a step in κ (`K` is `1` at every probe and
+/// κ̂ below `0.5`) must keep its θ out, as must a smooth κ-only local.
+#[test]
+fn the_mu_fold_takes_a_kappa_only_when_written_on_the_line() {
+    let model = |indiv: &str| -> CompiledModel {
+        let src = format!(
+            "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(40.0, 1.0, 500.0)\n\
+             \n  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.04\n  kappa KAPPA_CL ~ 0.01\n\
+             \n  sigma PROP_ERR ~ 0.02 (sd)\n[individual_parameters]\n{indiv}\n\
+             [structural_model]\n  ode(states=[central])\n[odes]\n  d/dt(central) = -(CL/V) * central\n\
+             [scaling]\n  y = central / V\n[error_model]\n  DV ~ proportional(PROP_ERR)\n\
+             [fit_options]\n  iov_column = OCC\n"
+        );
+        parse_model_string(&src).unwrap_or_else(|e| panic!("{e}\n{src}"))
+    };
+    let names = |m: &CompiledModel| -> Vec<String> {
+        let f = &m.indiv_param_partials.mu_fold();
+        f.thetas.iter().map(|&i| m.theta_names[i].clone()).collect()
+    };
+    let v = "  V  = TVV  * exp(ETA_V)";
+    let m = model(&format!("  CL = TVCL * exp(ETA_CL + KAPPA_CL)\n{v}"));
+    assert_eq!(names(&m), ["TVCL", "TVV"], "a κ added on the line");
+    assert_eq!(m.indiv_param_partials.mu_fold().lines.len(), 2);
+    for (local, what) in [
+        ("  K = if (KAPPA_CL > 0.5) 2 else 1", "a step in κ"),
+        ("  K = exp(KAPPA_CL)", "a smooth κ-only local"),
+    ] {
+        let m = model(&format!("{local}\n  CL = TVCL * exp(ETA_CL) * K\n{v}"));
+        assert_eq!(names(&m), ["TVV"], "{what} through a local");
+    }
+}
+
 /// A `[covariate_model]` relation is read by every exclusivity check exactly as the expression it
 /// desugars to (#2980, #3014): the block's text declares its θ, it does not read them. The mu
 /// fold, the plain and covariate mu-refs and the covariate groups' outside reads (SAEM's joint

@@ -1814,7 +1814,8 @@ pub fn thetas_read_outside_the_group(
 /// θ read only through them. `P = g⁻¹(A(θ, cov) + η)` with η read nowhere else makes
 /// `P` a function of `φ = A + η`, so such a θ moves predictions as `∂A/∂θ` does
 /// (`sens::ode_adjoint_hessian`). Conservative: no fold under a conditional or a
-/// computed θ gather; one η per line, assigned once, no other η reaching it.
+/// computed θ gather; one BSV η per line (a κ may add to it, #3638), assigned once, no other
+/// η reaching it.
 #[derive(Debug, Clone, Default)]
 pub struct MuFoldSpec {
     /// Per line: its BSV η, the variable slot it assigns (its `indiv_var_names` index), and
@@ -1841,6 +1842,7 @@ pub fn mu_fold_spec(
     if gathered || stmts.iter().any(|s| !matches!(s, Statement::Assign(..))) {
         return MuFoldSpec::default();
     }
+    // The effects an expression reads, κ included.
     let etas_of = |expr: &Expression| {
         let mut set = std::collections::BTreeSet::new();
         visit_expr_nodes(expr, &mut |n| {
@@ -1850,7 +1852,8 @@ pub fn mu_fold_spec(
         });
         set
     };
-    // Names whose value depends on some η (through any chain of locals).
+    // Names whose value depends on some η or κ (through any chain of locals): a line reading
+    // one is refused, so a κ reaches a mu line only written on it.
     let mut eta_tainted: HashSet<String> = HashSet::new();
     for s in stmts {
         if let Statement::Assign(name, expr) = s {
@@ -1900,7 +1903,11 @@ pub fn mu_fold_spec(
         let Some(slot) = indiv_var_names.iter().position(|n| n.eq_ignore_ascii_case(var)) else {
             continue;
         };
-        if etas_of(expr).len() != 1 || local_eta || assigned != 1 {
+        // One BSV η per line. A κ (index `>= n_bsv`) written on the line may add on `P`'s
+        // link scale, the same way for every occasion, and so moves no θ-direction: the fold's
+        // runtime check verifies the `η`-additivity and the θ-derivatives at each occasion's
+        // κ (#3638).
+        if etas_of(expr).iter().filter(|&&i| i < n_bsv).count() != 1 || local_eta || assigned != 1 {
             continue;
         }
         lines.push((e, slot, transform));
@@ -35507,7 +35514,7 @@ pub struct IndivParamProgram {
 }
 
 impl IndivParamProgram {
-    #[cfg(any(test, feature = "test-support"))]
+    /// Whether a statement reads the `TIME` built-in (the mu fold declines then, #3638).
     pub(crate) fn reads_time_builtin(&self) -> bool {
         self.reads_time_builtin
     }
@@ -35602,6 +35609,12 @@ impl IndivParamProgram {
             );
             out
         })
+    }
+
+    /// The values of the covariates this program reads, as bit patterns: two maps with one key
+    /// give the program the same inputs (#3638).
+    pub(crate) fn cov_key(&self, covariates: &HashMap<String, f64>) -> Vec<u64> {
+        self.cov_names.iter().map(|n| covariates.get(n).copied().unwrap_or(0.0).to_bits()).collect()
     }
 
     /// Variables `slots` (top-level `[individual_parameters]` names' slots) at `(θ, η)` on any

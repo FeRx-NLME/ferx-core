@@ -743,8 +743,9 @@ pub(super) struct CovPlan<'a> {
     d2: Vec<f64>,
     second: bool,
     variant: kj::Desc,
-    /// The θ the prediction plans carry on their η axes ([`MuFold`], #2982).
-    fold: Option<MuFold>,
+    /// The θ the prediction plans carry on their η axes ([`MuFold`], #2982), checked on the
+    /// first plan that can use it ([`Self::mu_fold`]).
+    fold: std::cell::OnceCell<Option<MuFold>>,
     /// The axes the Hessian's directions move ([`Self::prepare`]); `None`: every plan along
     /// the passes' directions.
     moved: std::cell::RefCell<Option<Moved>>,
@@ -954,6 +955,25 @@ impl CovRun {
 }
 
 impl<'a> CovPlan<'a> {
+    /// The mu fold of this subject at `θ`, formed on first use: its check costs program runs
+    /// per covariate state and occasion, which a subject whose plans never run on a basis
+    /// does not pay (#3638).
+    fn mu_fold(&self) -> Option<&MuFold> {
+        self.fold
+            .get_or_init(|| {
+                if basis::mu_fold_off() {
+                    return None;
+                }
+                let sc = self.sc;
+                let kappas: Vec<Vec<f64>> = sc
+                    .layout
+                    .as_ref()
+                    .map(|l| l.kappa_chunks(&sc.eta).iter().map(|k| k.to_vec()).collect())
+                    .unwrap_or_default();
+                MuFold::at(sc.model, self.subject, &self.th, &sc.eta, &kappas)
+            })
+            .as_ref()
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         ctx: &'a LikCtx<'a>, sc: &'a Scoped<'a>, subject: &'a Subject,
@@ -978,8 +998,6 @@ impl<'a> CovPlan<'a> {
             sc.width,
             &so.placed.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
         ));
-        let fold =
-            if basis::mu_fold_off() { None } else { MuFold::at(sc.model, subject, &th, &sc.eta) };
         CovPlan {
             ctx,
             sc,
@@ -996,7 +1014,7 @@ impl<'a> CovPlan<'a> {
             d2,
             second,
             variant,
-            fold,
+            fold: std::cell::OnceCell::new(),
             moved: std::cell::RefCell::new(None),
             bases: std::cell::RefCell::new(std::collections::HashMap::new()),
             st_rows: std::cell::RefCell::new(None),
