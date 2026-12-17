@@ -211,7 +211,12 @@ const MASS_TOL: f64 = 1e-4;
 /// one (an Archimedean copula's 2-margins are its own family).
 /// Dies under: a conditional CDF read off the wrong coefficient, or a bisection on the
 /// wrong side.
+/// Slow tier: 472 s of the core coverage run (CI, median of 5), and 500 draws still took a
+/// sixth of it, the conditional-CDF bisection being the cost. Per PR the samplers are drawn
+/// by `composite_samplers_have_their_kendall_tau`, `family_copula_draws_keep_their_margins_
+/// and_dependence` (Clayton) and the t copula's sampler test.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn each_sampler_has_its_kendall_tau() {
     use rand::SeedableRng;
     let mut rng = rand::rngs::StdRng::seed_from_u64(1716);
