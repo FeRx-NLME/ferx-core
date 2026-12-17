@@ -3876,6 +3876,66 @@ fn transit_flip_flop_outer_gradient_matches_reconverged_fd() {
 /// static, 3.1e-10 on the walk (macOS arm64), the Richardson FD floor; ~10x headroom.
 const TRANSIT_FLIP_FLOP_FD_TOL: f64 = 3e-8;
 
+/// The #3619 model: 2-cpt transit with `n` fixed and `MTT` estimated, κ on `CL` (the absorption
+/// walk). `KTR = 4/MTT ≈ 3.6` at [`moved_params`] is far above both macro-rates, so each takes
+/// the tilting product, whose `P(n+1, (KTR − k)t)` is a recorded `GammaP` primitive.
+const TRANSIT_IOV_GAMMA: &str = "[parameters]\n  theta TVCL(5.0, 0.1, 100.0)\n  \
+    theta TVV1(50.0, 5.0, 500.0)\n  theta TVQ(10.0, 0.5, 200.0)\n  \
+    theta TVV2(100.0, 5.0, 1000.0)\n  theta TVMTT(1.0, 0.05, 24.0)\n  theta TVN(3) FIX\n  \
+    omega ETA_CL ~ 0.09\n  omega ETA_V1 ~ 0.09\n  kappa KAPPA_CL ~ 0.04\n  \
+    sigma PROP_ERR ~ 0.15 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL + KAPPA_CL)\n  \
+    V1 = TVV1 * exp(ETA_V1)\n  Q = TVQ\n  V2 = TVV2\n  MTT = TVMTT\n  NTR = TVN\n\
+    [structural_model]\n  pk two_cpt_transit(cl=CL, v1=V1, q=Q, v2=V2, n=NTR, mtt=MTT)\n\
+    [error_model]\n  DV ~ proportional(PROP_ERR)\n[fit_options]\n  iov_column = OCC\n";
+
+/// [`TRANSIT_IOV_GAMMA`]'s absorption as an inverse Gaussian (`MAT`, `CV²` estimated), whose
+/// closed form reads `Φ` through `Q(½, ·)`: the same `GammaPq` primitive.
+const IG_IOV: &str = "[parameters]\n  theta TVCL(5.0, 0.1, 100.0)\n  \
+    theta TVV1(50.0, 5.0, 500.0)\n  theta TVQ(10.0, 0.5, 200.0)\n  \
+    theta TVV2(100.0, 5.0, 1000.0)\n  theta TVMTT(1.0, 0.05, 24.0)\n  \
+    theta TVCV2(0.25, 0.01, 2.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_V1 ~ 0.09\n  \
+    kappa KAPPA_CL ~ 0.04\n  sigma PROP_ERR ~ 0.15 (sd)\n[individual_parameters]\n  \
+    CL = TVCL * exp(ETA_CL + KAPPA_CL)\n  V1 = TVV1 * exp(ETA_V1)\n  Q = TVQ\n  V2 = TVV2\n  \
+    MTT = TVMTT\n  CV2 = TVCV2\n[structural_model]\n  \
+    pk two_cpt_ig(cl=CL, v1=V1, q=Q, v2=V2, mat=MTT, cv2=CV2)\n[error_model]\n  \
+    DV ~ proportional(PROP_ERR)\n[fit_options]\n  iov_column = OCC\n";
+
+/// #3619 step 0: the Laplace covariance Hessian of an IOV subject whose closed form records the
+/// `GammaPq` / `TransitSeries` primitives, against the reconverged FD of the exact gradient.
+/// Laplace's forward over reverse at its second-order layout reads those primitives' partials of
+/// order 4, which were `NaN` past order 3: the analytic R-matrix failed for every subject, and
+/// the covariance step fell back to the FD stencil. `hessian_gaps_for` expects the Hessian
+/// served, so a `NaN` partial anywhere in the plan fails the cell. Cells: transit on the tilting
+/// product (`GammaP`, `n` fixed: its order-4 `a`-partial is read times a zero tangent), transit
+/// in flip-flop (`TransitSeries` for `α`, `n` estimated), and IG (`GammaQ(½, ·)`).
+#[test]
+fn laplace_cov_hessian_of_transit_and_ig_iov_matches_reconverged_fd() {
+    let laplace = Objective::Agq { n_agq: 1, exact: true };
+    let cases = vec![
+        ("transit, tilting product", TRANSIT_IOV_GAMMA.to_string()),
+        ("transit, flip-flop", transit_flip_flop_src(true)),
+        ("IG", IG_IOV.to_string()),
+    ];
+    let mut worst = (0.0f64, "");
+    for (label, src) in oracle_cells(cases, &[0, 1, 2]) {
+        let model = parse_model_string(&src).unwrap();
+        let s = iov_subject(&model);
+        let (fd, _) = hessian_gaps_for(&model, &s, laplace);
+        eprintln!("#3619 {label}: Laplace R-matrix vs reconverged FD {fd:.2e}");
+        assert!(fd.is_finite(), "{label}: {fd}");
+        if fd > worst.0 {
+            worst = (fd, label);
+        }
+    }
+    assert!(worst.0 < LAPLACE_TRANSIT_IG_HESSIAN_TOL, "worst {:.2e} on {}", worst.0, worst.1);
+}
+
+/// [`laplace_cov_hessian_of_transit_and_ig_iov_matches_reconverged_fd`]'s bound: measured
+/// 1.2e-10 (tilting product), 4.1e-9 (flip-flop), 1.2e-10 (IG) on macOS arm64, the Richardson
+/// floor; ~10x headroom. A wrong order-4 partial (the old `gamma_shim` fallback, every one read
+/// as `P`'s `∂⁴/∂a⁴`) moved them to 6e-3, 2.4e-1 and 2.5.
+const LAPLACE_TRANSIT_IG_HESSIAN_TOL: f64 = 4e-8;
+
 #[test]
 fn iov_focei_adjoint_matches_reconverged_fd() {
     let model = tight(parse_model_string(ODE_IOV).unwrap());
