@@ -5,16 +5,20 @@ name: CI weights refresh
 # slow tests and every PR waits for it (core shards of 8 to 117 min on the same
 # commit). `tools/ci-time-budget.py refresh-weights` regenerates them from the
 # shard logs of the last three green `main` runs, and only when an entry moved
-# beyond the noise margin does this open a pull request for review. It never
-# pushes to `main`. `tests/ci_time_budget.rs` pins the triggers and permissions.
+# beyond the noise margin does this push a `ci/weights-refresh-*` branch and open a
+# pull request for review. When the repository does not let GitHub Actions open
+# pull requests, it keeps ONE `ci-weights-refresh` issue instead that names the
+# branch and the `gh pr create` command, and succeeds. It never pushes to `main`.
+# `tests/ci_time_budget.rs` pins the triggers and permissions.
 
 on:
   schedule:
     - cron: '41 5 * * 2'   # Tuesdays 05:41 UTC
+    - cron: '41 3 18 12 *'   # one-off: 2026-12-18 03:41 UTC, first live run; remove after it has been verified
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Only print the refreshed weights; open no pull request'
+        description: 'Print what would be pushed and opened; push, open and close nothing'
         type: boolean
         default: false
 
@@ -38,6 +42,7 @@ jobs:
       actions: read          # the CI runs' job logs
       contents: write        # push the refresh branch
       pull-requests: write   # open the pull request
+      issues: write          # or, without the setting, the tracking issue
     steps:
       - uses: actions/checkout@v7
 
@@ -52,49 +57,54 @@ jobs:
         run: |
           if [ -f summary.md ]; then cat summary.md >> "$GITHUB_STEP_SUMMARY"; fi
 
-      # A pull request opened with the workflow token starts no workflows, so its
-      # checks wait for a person to close and reopen it; the body says so. Opening
-      # it at all needs the repository setting "Allow GitHub Actions to create and
-      # approve pull requests"; without it the step names the setting and the
-      # pushed branch, and fails.
-      - name: Open the refresh pull request
-        if: steps.refresh.outputs.changed == 'true' && !inputs.dry_run
+      # Pushing needs no repository setting. Opening the pull request needs
+      # "Allow GitHub Actions to create and approve pull requests" (Settings >
+      # Actions > General). `publish-refresh` opens it, or, on exactly that
+      # refusal, keeps the tracking issue and succeeds; any
+      # other failure (push, auth, script) fails the job. A pull request opened with
+      # the workflow token starts no workflows: close and reopen it to run checks.
+      - name: Push the refresh branch
+        id: push
+        if: steps.refresh.outputs.result == 'changed' || inputs.dry_run
         env:
-          GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          COMPARE: ${{ github.server_url }}/${{ github.repository }}/compare/main...
+          DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+          RESULT: ${{ steps.refresh.outputs.result }}
         run: |
-          set -u
+          set -eu
           branch="ci/weights-refresh-$(date -u +%Y%m%d)-${GITHUB_RUN_ID}"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          if [ "$DRY_RUN" = true ] && [ "$RESULT" != changed ]; then
+            echo "Dry run: nothing to push (refresh result: $RESULT)." | tee -a dry.md
+            exit 0
+          fi
+          if [ "$DRY_RUN" = true ]; then
+            echo "Dry run: would push \`$branch\` with:" | tee -a dry.md
+            { echo '```'; git diff --stat -- tools/ci-test-weights-core.txt tools/ci-test-weights-endpoints.txt; echo '```'; } | tee -a dry.md
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$branch"
           git add tools/ci-test-weights-core.txt tools/ci-test-weights-endpoints.txt
           git commit -q -m "ci: refresh the test-shard weights from green main runs" -m "$RUN_URL"
           git push -q origin "$branch"
-          {
-            cat summary.md
-            printf '\nOpened by `ci-weights-refresh.yml` (%s). Review the moved entries: a\n' "$RUN_URL"
-            printf 'binary that grew because of a new slow test should be gated instead\n'
-            printf '(AGENTS.md, "CI time budget"). Checks do not start on a pull request\n'
-            printf 'opened by GitHub Actions: close and reopen it to run them.\n'
-          } > body.md
-          if ! gh pr create --base main --head "$branch" --label no-changelog \
-              --title "ci: refresh the test-shard weights" --body-file body.md 2> err.txt; then
-            cat err.txt
-            if grep -qi "not permitted to create or approve pull requests" err.txt; then
-              echo "::error::GitHub Actions may not open pull requests in this repository. An admin can enable Settings > Actions > General > Workflow permissions > 'Allow GitHub Actions to create and approve pull requests'. Until then open it by hand: ${COMPARE}${branch}"
-            else
-              echo "::error::gh pr create failed (above); open the pull request by hand: ${COMPARE}${branch}"
-            fi
-            exit 1
-          fi
-          new=$(gh pr view "$branch" --json number --jq .number)
-          # One open refresh at a time: close the ones this supersedes.
-          gh pr list --state open --search "in:title \"ci: refresh the test-shard weights\"" \
-            --json number,headRefName --jq '.[] | select(.headRefName | startswith("ci/weights-refresh-")) | .number' |
-          while read -r old; do
-            if [ "$old" != "$new" ]; then
-              gh pr close "$old" --delete-branch --comment "Superseded by #$new."
-            fi
+
+      - name: Open the pull request, or keep the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULT: ${{ steps.refresh.outputs.result }}
+          BRANCH: ${{ steps.push.outputs.branch }}
+          DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: |
+          python3 -I tools/ci-time-budget.py publish-refresh "${BRANCH:-none}" \
+            --result "$RESULT" --run-url "$RUN_URL" --summary summary.md \
+            --report publish.md $DRY_RUN
+
+      - name: Publishing summary
+        if: always()
+        run: |
+          for f in dry.md publish.md; do
+            if [ -f "$f" ]; then { echo; cat "$f"; } >> "$GITHUB_STEP_SUMMARY"; fi
           done
