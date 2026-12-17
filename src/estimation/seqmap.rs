@@ -788,7 +788,7 @@ pub(crate) fn unsupported_model_reasons(
     if model.is_sde() {
         refuse("a [diffusion] block", "the EKF likelihood is not a point-forecast score");
     }
-    if !model.residual_correlations.is_empty() || model.residual_serial.is_some() {
+    if model.residual_is_dense() {
         refuse(
             "correlated residual errors (block_sigma / correlation)",
             "the forecast score is evaluated row by row",
