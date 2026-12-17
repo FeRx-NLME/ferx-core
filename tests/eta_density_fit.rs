@@ -904,8 +904,8 @@ fn kappa_density_moves(imp_iterations: usize, vi_iters: usize) {
 /// and of two parameters, an extreme-value family, an Archimax, FGM, Plackett, a survival
 /// copula, Khoudraji, and a nested tree over all three ETAs — and the Clayton under SAEM
 /// and Bayes, whose density M-step / Metropolis moves its θ. The non-elliptical group's Ω
-/// block stays diagonal through every update; the block t copula fits under FOCEI and
-/// SAEM.
+/// block stays diagonal through every update; the block t copula fits under SAEM (FOCEI on
+/// it is `a_block_t_copula_fits_under_focei`, slow-gated).
 #[test]
 fn every_copula_family_fits() {
     let (_, pop) = model_and_data();
@@ -952,16 +952,78 @@ fn every_copula_family_fits() {
         assert_eq!(r.omega[(0, 1)], 0.0, "{method:?}: the copula block stays diagonal");
         assert_ne!(r.theta[th], clayton.default_params.theta[th], "{method:?} moves the copula θ");
     }
-    let t_block = variant(
-        "  block_omega (ETA_CL, ETA_V) = [0.09, 0.01, 0.04] density copula(ETA_CL = gamma, ETA_V = normal, family = t())\n  omega ETA_KA ~ 0.30\n",
-        indiv,
+    let t_block = block_copula(", family = t()");
+    let r = ferx_core::fit(
+        &t_block,
+        &pop,
+        &t_block.default_params,
+        &short(EstimationMethod::Saem, true),
+    )
+    .unwrap_or_else(|e| panic!("t copula SAEM: {e}"));
+    assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "t copula SAEM: OFV {}", r.ofv);
+}
+
+/// FOCEI accepts the block t copula and scores it, per PR (#3665): one objective at the
+/// initial estimates (`outer_maxiter = 0`) at ν = 4 and ν = 100, against the same block
+/// under the default Gaussian copula, which the t approaches as ν grows. The full FOCEI
+/// fit is `a_block_t_copula_fits_under_focei`, slow-gated.
+/// Dies under: FOCEI refusing the t block, scoring it as Gaussian (ν = 4 equal to it), or
+/// dropping or mis-scaling the t term (ν = 100 not near it).
+#[test]
+fn focei_scores_a_block_t_copula() {
+    let (_, pop) = model_and_data();
+    let once = FitOptions { outer_maxiter: 0, ..short(EstimationMethod::FoceI, true) };
+    let ofv = |model: &ferx_core::types::CompiledModel,
+               params: &ferx_core::types::ModelParameters| {
+        let r = ferx_core::fit(model, &pop, params, &once).unwrap_or_else(|e| panic!("{e}"));
+        assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "OFV {}", r.ofv);
+        r.ofv
+    };
+    let gauss_block = block_copula("");
+    let gauss = ofv(&gauss_block, &gauss_block.default_params);
+    let t_block = block_copula(", family = t()");
+    let nu = t_block.theta_names.iter().position(|n| n == "NU_COP_ETA_CL").expect("ν");
+    let at = |v: f64| {
+        let mut p = t_block.default_params.clone();
+        p.theta[nu] = v;
+        ofv(&t_block, &p)
+    };
+    let (t4, t100) = (at(4.0), at(100.0));
+    eprintln!("block copula at the initial estimates: Gaussian {gauss}, t(4) {t4}, t(100) {t100}");
+    assert_ne!(t4, gauss, "FOCEI scores the t copula as Gaussian");
+    // Measured (macOS, ci-cov): Gaussian −190.3098, t(4) −191.1029, t(100) −190.3499, so
+    // |t(100) − G| / |t(4) − G| = 0.051; the bound is 2× that. With the t term dropped
+    // both t OFVs sit at −185.84, a ratio of 1.
+    let ratio = (t100 - gauss).abs() / (t4 - gauss).abs();
+    assert!(ratio < 0.1, "t(100) {t100} not near Gaussian {gauss} (ratio {ratio})");
+}
+
+/// The block t copula of `every_copula_family_fits` under FOCEI. Slow-gated (#3665): every
+/// subject's compiled plan fails on this model (#3664), so both gradients run on finite
+/// differences. The fit alone measured 127 s on Linux (`ci-cov`), against 2–4 s for each
+/// other copula family; in the instrumented per-PR core shard it also starved the tests
+/// beside it, and the whole `eta_density_fit` binary took 5444 s (94 s before #2703).
+/// Move it back into `every_copula_family_fits` once #3664 keeps it on the plan.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn a_block_t_copula_fits_under_focei() {
+    let (_, pop) = model_and_data();
+    let m = block_copula(", family = t()");
+    let r = ferx_core::fit(&m, &pop, &m.default_params, &short(EstimationMethod::FoceI, true))
+        .unwrap_or_else(|e| panic!("t copula FOCEI: {e}"));
+    assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "t copula FOCEI: OFV {}", r.ofv);
+}
+
+/// A gamma CL and normal V joined by a copula on one `block_omega`; `family` is appended
+/// to its `copula(...)` (empty for the default Gaussian).
+fn block_copula(family: &str) -> ferx_core::types::CompiledModel {
+    variant(
+        &format!(
+            "  block_omega (ETA_CL, ETA_V) = [0.09, 0.01, 0.04] density copula(ETA_CL = gamma, ETA_V = normal{family})\n  omega ETA_KA ~ 0.30\n"
+        ),
+        "  CL = TVCL * ETA_CL\n  V  = TVV  * exp(ETA_V)\n  KA = TVKA * exp(ETA_KA)\n",
         "",
-    );
-    for method in [EstimationMethod::FoceI, EstimationMethod::Saem] {
-        let r = ferx_core::fit(&t_block, &pop, &t_block.default_params, &short(method, true))
-            .unwrap_or_else(|e| panic!("t copula {method:?}: {e}"));
-        assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "t copula {method:?}: OFV {}", r.ofv);
-    }
+    )
 }
 
 /// Simulate 1000 subjects with a Clayton copula (θ = 3, Kendall's τ = 0.6) between a Gamma
