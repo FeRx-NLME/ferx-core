@@ -767,6 +767,56 @@ fn maxiter_zero_reports_the_objective_at_the_initial_estimates() {
     assert_eq!(r.eta_hats.len(), pop.subjects.len(), "posthoc EBEs reported");
 }
 
+/// A value that comes back after the column moved on would put its later row in the earlier
+/// group, so the group that ran between them is forecast from a row recorded after it
+/// (values 1,1,2,2,1). Refused, naming the subject and column; the same column without the
+/// return (1,1,2,2,2) is fine, so the refusal is the return and not the value count.
+#[test]
+fn a_column_value_that_returns_is_refused_and_one_that_does_not_is_grouped() {
+    let with_groups = |vals: [f64; 5]| {
+        let mut s = two_dose_subject();
+        for (c, g) in s.obs_covariates.iter_mut().zip(vals) {
+            c.insert("GRP".into(), g);
+        }
+        seqmap_groups(&s, &SeqMapGroup::Column("GRP".into()))
+    };
+    let err = with_groups([1.0, 1.0, 2.0, 2.0, 1.0]).unwrap_err();
+    assert!(err.contains("seqmap_group = GRP") && err.contains("subject S"), "{err}");
+    assert!(err.contains("`GRP` = 1 again at TIME 23"), "{err}");
+    assert_eq!(with_groups([1.0, 1.0, 2.0, 2.0, 2.0]).unwrap(), vec![vec![0, 1], vec![2, 3, 4]]);
+}
+
+/// Two samples at one TIME (a parent and its metabolite, a duplicate assay) are one
+/// group under `obs`: each is forecast from the MAP on the earlier instants only, so the two
+/// forecasts coincide. Split into singletons the second would be forecast from a fit
+/// that already contained the first, and the two forecasts would differ.
+#[test]
+fn obs_grouping_keeps_co_timed_samples_together() {
+    let mut s = two_dose_subject();
+    s.obs_times = vec![2.0, 11.9, 11.9, 14.0, 23.0];
+    s.observations = vec![6.0, 3.0, 5.0, 9.0, 4.0];
+    let g = seqmap_groups(&s, &SeqMapGroup::Obs).unwrap();
+    assert_eq!(g, vec![vec![0], vec![1, 2], vec![3], vec![4]]);
+
+    let (model, opts) = wt_model();
+    let ev = eval_subject(&model, &s, &SeqMapGroup::Obs, &model.default_params, &opts);
+    assert_eq!(ev.forecast[1].to_bits(), ev.forecast[2].to_bits(), "{:?}", ev.forecast);
+    assert_ne!(ev.forecast[0].to_bits(), ev.forecast[1].to_bits());
+}
+
+/// `FitResult::ebe_convergence_warnings` counts outer iterations with an unconverged EBE; a
+/// SEQMAP fit has no such iterations to count, and its unconverged (subject, group) MAP fits —
+/// which can outnumber the subjects — are reported in a warning instead.
+#[test]
+fn unconverged_map_fits_are_a_warning_not_the_ebe_iteration_counter() {
+    let (model, pop, opts) = warfarin(2);
+    let o = FitOptions { outer_maxiter: 0, inner_maxiter: 1, inner_restarts: 0, ..opts };
+    let r = run_seqmap(&model, &pop, &model.default_params, &o).unwrap();
+    let w = r.warnings.iter().find(|w| w.contains("did not report convergence"));
+    assert!(w.is_some(), "one inner iteration cannot converge: {:?}", r.warnings);
+    assert_eq!(r.ebe_convergence_warnings, 0);
+}
+
 // ── scope and options ────────────────────────────────────────────────────────────
 
 #[test]
@@ -839,6 +889,79 @@ fn scope_refusals_name_the_feature_and_only_apply_to_a_seqmap_chain() {
         ..iov_opts
     };
     assert!(unsupported_model_reasons(&iov, &iov_seqmap).is_empty());
+}
+
+/// `seqmap_variance = transform` rebuilds `R = A + B·x²` from three evaluations, so a residual
+/// model of another shape is refused up front instead of scoring every row `NaN`. Both sides:
+/// the power exponent is refused under `transform` and in scope under every other mode, and
+/// the plain proportional twin is in scope under `transform`.
+#[test]
+fn transform_is_refused_for_a_residual_variance_that_is_not_quadratic() {
+    let power = WT_MODEL
+        .replace(
+            "  sigma PROP_ERR ~ 0.1 (sd)\n",
+            "  sigma PROP_ERR ~ 0.1 (sd)\n  theta RUV_POW(1.3, 0.01, 10.0)\n",
+        )
+        .replace("DV ~ proportional(PROP_ERR)", "DV ~ power(PROP_ERR, RUV_POW)");
+    let power = crate::parser::model_parser::parse_full_model(&power).expect("parses").model;
+    let (prop, opts) = wt_model();
+    let transform = FitOptions { seqmap_variance: SeqMapVariance::Transform, ..opts.clone() };
+
+    let reasons = unsupported_model_reasons(&power, &transform);
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(reasons[0].contains("seqmap_variance = transform with this residual error model"));
+    assert!(reasons[0].contains("Use observation, forecast, midpoint or average"), "{reasons:?}");
+    assert!(unsupported_model_reasons(&prop, &transform).is_empty());
+    for v in [SeqMapVariance::Observation, SeqMapVariance::Forecast, SeqMapVariance::Average] {
+        let o = FitOptions { seqmap_variance: v, ..opts.clone() };
+        assert!(unsupported_model_reasons(&power, &o).is_empty(), "{v:?}");
+    }
+}
+
+/// A proportional-error row at DV = 0 has `R(y) = 0`, so every variance that reads `R` at
+/// the observation gives it no finite score and the objective never moves (FOCEI, scoring
+/// `R(f)`, fits it). Refused before the fit, naming the row; `forecast` and a positive DV are
+/// fine, and `transform` also refuses a negative DV under pure proportional error, where its
+/// distance is a log ratio.
+#[test]
+fn a_row_with_no_finite_score_is_refused_before_the_fit() {
+    let (model, opts) = wt_model();
+    let params = model.default_params.clone();
+    let pop = |dv: f64| {
+        let mut s = two_dose_subject();
+        s.observations[2] = dv;
+        Population {
+            subjects: vec![s],
+            covariate_names: vec!["WT".into()],
+            dv_column: "DV".into(),
+            input_columns: Vec::new(),
+            exclusions: None,
+            warnings: Vec::new(),
+        }
+    };
+    let with = |v: SeqMapVariance| FitOptions { seqmap_variance: v, ..opts.clone() };
+    let refusal = |dv: f64, v: SeqMapVariance| {
+        let d = check_seqmap_data(&model, &pop(dv), &with(v), &params);
+        assert!(d.len() <= 1);
+        d.into_iter().next().map(|d| d.message.clone())
+    };
+    for v in [
+        SeqMapVariance::Observation,
+        SeqMapVariance::Midpoint,
+        SeqMapVariance::Average,
+        SeqMapVariance::Transform,
+    ] {
+        let m = refusal(0.0, v).unwrap_or_else(|| panic!("{v:?} scores DV = 0"));
+        assert!(m.contains("subject S") && m.contains("TIME 12") && m.contains("DV = 0"), "{m}");
+        assert!(m.contains("seqmap_variance = forecast"), "{m}");
+        assert!(refusal(2.9, v).is_none(), "{v:?} scores a positive DV");
+    }
+    assert!(refusal(0.0, SeqMapVariance::Forecast).is_none());
+    assert!(refusal(-1.0, SeqMapVariance::Transform).is_some(), "a log distance needs y > 0");
+    assert!(refusal(-1.0, SeqMapVariance::Observation).is_none(), "R(y) = (yσ)² > 0");
+    // Not a SEQMAP chain: nothing to refuse.
+    let focei = FitOptions { method: EstimationMethod::FoceI, ..opts.clone() };
+    assert!(check_seqmap_data(&model, &pop(0.0), &focei, &params).is_empty());
 }
 
 #[test]

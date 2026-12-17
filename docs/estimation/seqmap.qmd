@@ -273,7 +273,7 @@ warning, since its estimate is arbitrary.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `seqmap_group` | `obs` | `obs`: every sample is its own group. `dose`: one group per dosing interval that contains a sample — a peak and trough from one interval are forecast together, as they are used together at the bedside. A trough drawn at the time of the next dose belongs to the interval it closes. Any other value names a data column; samples with equal values share a group. |
+| `seqmap_group` | `obs` | `obs`: every sample is its own group, except that samples at one TIME (a parent and its metabolite, a duplicate assay) share one, since neither can be forecast from the other. `dose`: one group per dosing interval that contains a sample — a peak and trough from one interval are forecast together, as they are used together at the bedside. A trough drawn at the time of the next dose belongs to the interval it closes. Any other value names a data column; samples with equal values share a group, and a value that comes back after the column has moved to another one is refused (`1,1,2,2,1`), because the earlier group would take a row recorded after a later one. |
 | `seqmap_censor_covariates` | `false` | `true` hides covariate values recorded after each forecast's cut-off — the last sample its MAP fit used — and carries the value at the cut-off forward instead, so a forecast sees only what a clinician would have known. Use it for strict prospective realism (as mipdeval does by default); leave it off to use covariates as recorded, as FOCEI and PsN `proseval` do. |
 | `seqmap_variance` | `observation` | Where the variance scoring each forecast is evaluated: `observation` (`R(y)`), `forecast` (`R(f)`), `midpoint` (`R((y + f)/2)`), `average` (`(R(y) + R(f))/2`) or `transform` (the miss integrated over `1/√R`). See [why the default is the observation](#why-the-variance-is-evaluated-at-the-observation) and [symmetric scores](#symmetric-scores). The MAP fits use `R(f)` whichever is chosen. |
 | `seqmap_assay_error` | `none` | A fixed residual error (standard deviations; `PROP` a fraction, `ADD` in `DV` units) that scores the forecasts instead of the model's σ. The MAP fits keep the model's σ. Refused for a model with more than one residual error model. See [assay error](#assay-error-and-hybrid-objective). |
@@ -313,7 +313,8 @@ From R or Rust the same table is `FitResult$seqmap`, which also carries the fore
 ## Limitations
 
 - **Not a likelihood.** Likelihood-ratio tests do not apply to the OFV, AIC and BIC are
-  not reported (`null` in the fit YAML), and no covariance step or SIR is run, so there
+  not reported (`null` in the fit YAML, unless a trailing `agq_eval_only` stage replaces the
+  OFV with its quadrature `−2 ln L`), and no covariance step or SIR is run, so there
   are no standard errors yet.
 - **Cost.** Each evaluation solves one MAP per group per subject — about `K` times a
   FOCEI inner loop for `K` groups — with BOBYQA as the outer optimizer. Chain
@@ -322,8 +323,13 @@ From R or Rust the same table is `FitResult$seqmap`, which also carries the fore
   levels, mixtures, non-Gaussian endpoints, `[diffusion]`, correlated residual errors
   (`block_sigma` / `correlation`), FREM, `bloq_method = m3`, `nn_l2` / `nn_smooth`,
   any optimizer other than `auto` / `bobyqa`, `seqmap_assay_error` on a model with
-  more than one residual error model, and `seqmap_predictive_variance` with
-  `seqmap_variance = transform`.
+  more than one residual error model, `seqmap_predictive_variance` with
+  `seqmap_variance = transform`, and `transform` with a residual variance that is not
+  `A + B·x²` (a `power(...)` exponent, an `IPRED`-reading magnitude, `log_combined`).
+  Also refused before the fit: a `seqmap_group` column whose value returns after another
+  value, and (for every `seqmap_variance` but `forecast`) an observation whose `R(y)` is zero or
+  not finite — a proportional error at `DV = 0` — since its score would swamp the objective.
+  Use `seqmap_variance = forecast` or drop the row.
 
 ## Validation
 

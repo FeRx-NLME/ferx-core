@@ -92,3 +92,33 @@ fn hybrid_at_weight_one_is_the_focei_objective() {
     let sum: f64 = t.subjects.iter().flat_map(|s| &s.ofv_term).sum();
     assert!((sum - t.score).abs() <= 1e-9 * t.score.abs());
 }
+
+/// A trailing AGQ readout owns the published objective: under `method = [seqmap, laplace]` +
+/// `agq_eval_only` the OFV is the adaptive-quadrature −2 log L, a likelihood, so AIC and BIC
+/// exist; a SEQMAP stage that owns its OFV has none. `FitResult::method` stays SeqMap (the last
+/// *estimating* stage), so a gate keyed on it alone reads both chains as "forecast score". An
+/// `imp_eval_only` stage keeps SEQMAP's score in `ofv` (its −2 log L goes to
+/// `importance_sampling`), so that chain still has none.
+#[test]
+fn an_agq_readout_after_seqmap_restores_the_information_criteria() {
+    let seqmap = fit_with("  method  = seqmap\n  maxiter = 0\n  covariance = false\n");
+    assert!(seqmap.aic.is_none() && seqmap.bic.is_none());
+
+    let imp = fit_with(
+        "  method  = [seqmap, imp]\n  maxiter = 0\n  covariance = false\n  \
+         imp_eval_only = true\n  imp_samples = 200\n  imp_seed = 7\n",
+    );
+    assert_eq!(imp.ofv.to_bits(), seqmap.ofv.to_bits(), "the OFV is still SEQMAP's score");
+    assert!(imp.aic.is_none() && imp.bic.is_none());
+
+    let agq = fit_with(
+        "  method  = [seqmap, laplace]\n  maxiter = 0\n  covariance = false\n  \
+         agq_eval_only = true\n  n_agq = 3\n",
+    );
+    assert_eq!(agq.method, ferx_core::EstimationMethod::SeqMap);
+    let (aic, bic) = (agq.aic.expect("the AGQ −2 log L has an AIC"), agq.bic.expect("and a BIC"));
+    assert!(aic.is_finite() && bic.is_finite());
+    assert_ne!(agq.ofv.to_bits(), seqmap.ofv.to_bits(), "the OFV is the AGQ marginal");
+    let two_k = aic - agq.ofv_data;
+    assert!(two_k >= 2.0 && (two_k - two_k.round()).abs() < 1e-9, "AIC = OFV + 2k, got {two_k}");
+}

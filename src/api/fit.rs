@@ -1142,7 +1142,12 @@ fn fit_unstamped(
     first_error(&check_analytic_readout_support(model, population))?;
     // SEQMAP's grouping column must exist on every observation (`E_SEQMAP_UNSUPPORTED`);
     // its model-side scope is refused with the other option checks.
-    first_error(&crate::estimation::seqmap::check_seqmap_data(population, options))?;
+    first_error(&crate::estimation::seqmap::check_seqmap_data(
+        model,
+        population,
+        options,
+        &init_params,
+    ))?;
     // RTTE (repeated-event) likelihoods — clock-forward telescoping and clock-reset
     // gap-time — require time-sorted records and do not support interval-censored /
     // non-finite times, all of which would otherwise fold into a silent 1e20 sentinel.
@@ -3259,7 +3264,9 @@ fn fit_inner(
     let ic_ofv: Option<f64> = match &saem_objective {
         Some(o) if o.kind == SaemOfv::Saem => None,
         // SEQMAP's objective is a sum of forecast scores, not −2 log L: no criterion either.
-        _ if final_method == EstimationMethod::SeqMap => None,
+        // The stage that owns `ofv`, not the last estimating one: a trailing `imp_eval_only`
+        // or `agq_eval_only` publishes its own −2 log L after SEQMAP.
+        _ if objective_stage.unwrap_or(final_method) == EstimationMethod::SeqMap => None,
         _ => Some(ofv_data),
     };
     // A non-finite value (a VI fit with no objective, a record-free BIC) is `None` too: one

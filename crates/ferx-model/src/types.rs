@@ -10546,7 +10546,9 @@ pub enum IovOccasionRule {
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SeqMapGroup {
-    /// Default: every observation is its own group (`seqmap_group = obs`).
+    /// Default: every observation is its own group (`seqmap_group = obs`), except that
+    /// observations at one instant ([`same_instant`]) share a group: a sample is never
+    /// forecast from its simultaneous twin.
     #[default]
     Obs,
     /// One group per dosing interval that contains a sample (`seqmap_group = dose`).
@@ -10556,7 +10558,8 @@ pub enum SeqMapGroup {
     Dose,
     /// Groups by the value of a dataset column (`seqmap_group = NAME`): observations
     /// with equal values share a group, and groups are ordered by their earliest
-    /// observation time.
+    /// observation time. A value that reappears after another value began is refused:
+    /// its earlier group would contain a row from a later group's future.
     Column(String),
 }
 

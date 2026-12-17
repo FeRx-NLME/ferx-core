@@ -29,6 +29,7 @@
 use std::borrow::Cow;
 
 use ferx_model::internal::{CompiledModelInternal, EngineErrorInternal};
+use ferx_model::types::same_instant;
 use nalgebra::{DMatrix, DVector};
 use rayon::prelude::*;
 
@@ -45,6 +46,7 @@ use crate::estimation::parameterization::{
 use crate::stats::likelihood::{
     conditional_obs_neg2ll_terms, iov_linearization, iov_occasion_groups, SUBJECT_SENTINEL_NLL,
 };
+use crate::stats::residual_error::MIN_VARIANCE;
 use crate::types::{
     CompiledModel, FitOptions, ModelParameters, Population, SeqMapAssayError, SeqMapEstimate,
     SeqMapGroup, SeqMapResult, SeqMapVariance, Subject,
@@ -66,8 +68,11 @@ const DOSE_KEY_REL_TOL: f64 = 1e-9;
 /// Split `subject`'s observations into the ordered groups SEQMAP forecasts one at a time.
 ///
 /// Each group holds observation indices in ascending order; groups are ordered by their
-/// earliest observation time (ties by index). `Err` names what is missing when a
-/// [`SeqMapGroup::Column`] is not in the data.
+/// earliest observation time (ties by index). Observations at one instant share a group
+/// under every rule ([`same_instant`]): a sample cannot be forecast from its simultaneous
+/// twin. `Err` names what is missing when a [`SeqMapGroup::Column`] is not in the data, and
+/// refuses one whose value comes back after the column moved on: groups are keyed by
+/// value, so the earlier group would grow a row from the later group's future.
 pub(crate) fn seqmap_groups(
     subject: &Subject, rule: &SeqMapGroup,
 ) -> Result<Vec<Vec<usize>>, String> {
@@ -75,7 +80,18 @@ pub(crate) fn seqmap_groups(
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| subject.obs_times[a].total_cmp(&subject.obs_times[b]));
     let keys: Vec<f64> = match rule {
-        SeqMapGroup::Obs => return Ok(order.into_iter().map(|j| vec![j]).collect()),
+        SeqMapGroup::Obs => {
+            // One key per instant: the running count of instants in time order.
+            let mut keys = vec![0.0; n];
+            let mut instant = 0.0;
+            for (i, &j) in order.iter().enumerate() {
+                if i > 0 && !same_instant(&subject.obs_times, order[i - 1], j) {
+                    instant += 1.0;
+                }
+                keys[j] = instant;
+            }
+            keys
+        }
         SeqMapGroup::Dose => {
             (0..n).map(|j| subject.obs_times[j] - subject.time_after_dose(j)).collect()
         }
@@ -103,8 +119,20 @@ pub(crate) fn seqmap_groups(
     };
     let mut groups: Vec<(f64, Vec<usize>)> = Vec::new();
     for j in order {
-        match groups.iter_mut().find(|(k, _)| same(*k, keys[j])) {
-            Some((_, g)) => g.push(j),
+        let at = groups.iter().position(|(k, _)| same(*k, keys[j]));
+        if let (SeqMapGroup::Column(name), Some(i)) = (rule, at) {
+            if i + 1 != groups.len() {
+                return Err(format!(
+                    "seqmap_group = {name}: subject {} has `{name}` = {} again at TIME {} after \
+                     the column moved to another value, so the earlier group would be \
+                     forecast from a row recorded after a later group. Give each run of \
+                     samples its own value, or use seqmap_group = dose or obs",
+                    subject.id, keys[j], subject.obs_times[j]
+                ));
+            }
+        }
+        match at {
+            Some(i) => groups[i].1.push(j),
             None => groups.push((keys[j], vec![j])),
         }
     }
@@ -276,10 +304,7 @@ pub(crate) fn forecast_terms(
     // `R(x)` per row: the assay error's or the model's own, plus the forecast's predictive
     // variance when one is given.
     let r = |at: &[f64]| -> Vec<f64> {
-        let base = match assay {
-            Some(a) => at.iter().map(|&x| a.variance(x)).collect(),
-            None => r_at(model, subject, theta, at, eta, sigma, residual_cov),
-        };
+        let base = row_variance(model, subject, theta, at, eta, sigma, residual_cov, assay);
         match predictive {
             None => base,
             Some(p) => base.iter().zip(p).map(|(b, v)| b + v).collect(),
@@ -313,6 +338,20 @@ pub(crate) fn forecast_terms(
         }
     };
     r_log.iter().zip(sq).map(|(r, q)| r.ln() + q).collect()
+}
+
+/// `R(x)` per row at the points `at`: the fixed assay error's when one is given, else the
+/// model's own ([`r_at`]).
+#[allow(clippy::too_many_arguments)]
+fn row_variance(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], at: &[f64], eta: &[f64],
+    sigma: &[f64], residual_cov: crate::stats::residual_error::ResidualCov<'_>,
+    assay: Option<SeqMapAssayError>,
+) -> Vec<f64> {
+    match assay {
+        Some(a) => at.iter().map(|&x| a.variance(x)).collect(),
+        None => r_at(model, subject, theta, at, eta, sigma, residual_cov),
+    }
 }
 
 /// `R(x)` per row, with `x` the per-row point `at`, from the FOCEI per-row scorer: on a
@@ -824,11 +863,40 @@ pub(crate) fn unsupported_model_reasons(
              observation, forecast, midpoint or average",
         );
     }
+    if options.seqmap_variance == SeqMapVariance::Transform && !variance_is_quadratic(model) {
+        refuse(
+            "seqmap_variance = transform with this residual error model",
+            "the transformed distance needs R(x) = A + B·x² (additive, proportional or \
+             combined error); a power(...) exponent, an IPRED-reading magnitude or log_combined \
+             has another shape. Use observation, forecast, midpoint or average",
+        );
+    }
     if !matches!(options.optimizer, crate::types::Optimizer::Auto | crate::types::Optimizer::Bobyqa)
     {
         refuse("the requested optimizer", "SEQMAP runs BOBYQA (optimizer = auto or bobyqa)");
     }
     out
+}
+
+/// The error models `model` scores observations with, one per endpoint.
+fn error_models(model: &CompiledModel) -> Vec<crate::types::ErrorModel> {
+    use crate::types::ErrorSpec;
+    match &model.error_spec {
+        ErrorSpec::Single(m) => vec![*m],
+        ErrorSpec::PerCmt(e) | ErrorSpec::Selected { endpoints: e, .. } => {
+            e.values().map(|ep| ep.error_model).collect()
+        }
+    }
+}
+
+/// Whether every row's residual variance is `A + B·x²` in the point `x` it is evaluated at
+/// — what [`transform_distance`] reconstructs. Additive, proportional and combined error
+/// are, whatever per-row factor scales them; `log_combined`, a `power(...)` exponent and a
+/// magnitude that reads `IPRED` are not.
+fn variance_is_quadratic(model: &CompiledModel) -> bool {
+    error_models(model).iter().all(|m| *m != crate::types::ErrorModel::LogCombined)
+        && !model.has_ruv_exponent()
+        && !model.ruv_reads_prediction()
 }
 
 /// [`unsupported_model_reasons`] as `E_SEQMAP_UNSUPPORTED` diagnostics, for
@@ -845,17 +913,73 @@ pub(crate) fn check_seqmap_model(
         .collect()
 }
 
-/// The data side of the scope check: a `seqmap_group` column that some subject lacks.
+/// The data side of the scope check: a `seqmap_group` column that some subject lacks or
+/// reuses out of order, and an observation whose variance cannot score it at the
+/// starting estimates ([`unscorable_row`]).
 pub(crate) fn check_seqmap_data(
-    population: &Population, options: &FitOptions,
+    model: &CompiledModel, population: &Population, options: &FitOptions, params: &ModelParameters,
 ) -> Vec<crate::diagnostics::Diagnostic> {
     if !options.method_chain().contains(&crate::types::EstimationMethod::SeqMap) {
         return Vec::new();
     }
-    match population_groups(population, options) {
-        Ok(_) => Vec::new(),
-        Err(e) => vec![grouping_refusal(e)],
+    population_groups(population, options)
+        .err()
+        .or_else(|| unscorable_row(model, population, options, params))
+        .map(grouping_refusal)
+        .into_iter()
+        .collect()
+}
+
+/// The first observation whose variance cannot score it, as a refusal message.
+///
+/// Every `seqmap_variance` but `forecast` evaluates `R` at the observation `y`. A row whose
+/// `R(y)` is zero (a proportional error at `y = 0`) is scored at the scorer's variance floor,
+/// [`MIN_VARIANCE`], so a miss of one `DV` unit costs ~10¹² and that row alone sets its
+/// subject's score at every θ; a non-finite `R(y)` takes the subject to the sentinel. Either
+/// way the fit cannot move, though FOCEI, which scores `R(f)`, fits the same data. `R` is
+/// read at η = 0 and the starting σ, the way the objective will first read it. With
+/// `transform` and only proportional error the distance is a log ratio, undefined at `y ≤ 0`.
+fn unscorable_row(
+    model: &CompiledModel, population: &Population, options: &FitOptions, params: &ModelParameters,
+) -> Option<String> {
+    let mode = options.seqmap_variance;
+    if mode == SeqMapVariance::Forecast {
+        return None;
     }
+    let log_distance = mode == SeqMapVariance::Transform
+        && error_models(model).iter().all(|m| *m == crate::types::ErrorModel::Proportional);
+    let residual_cov = model.residual_cov_at(params);
+    let eta = vec![0.0; model.n_eta];
+    population.subjects.iter().find_map(|s| {
+        let r = row_variance(
+            model,
+            s,
+            &params.theta,
+            &s.observations,
+            &eta,
+            &params.sigma.values,
+            residual_cov,
+            options.seqmap_assay_error,
+        );
+        // `r_at` recovers R as exp(ln R), so the floor comes back a few ULPs off.
+        let floored = |v: f64| (v - MIN_VARIANCE).abs() <= 1e-9 * MIN_VARIANCE;
+        let j = (0..r.len()).find(|&j| {
+            !(r[j].is_finite() && r[j] > 0.0)
+                || floored(r[j])
+                || (log_distance && s.observations[j] <= 0.0)
+        })?;
+        Some(format!(
+            "seqmap_variance = {} scores subject {}'s observation at TIME {} (DV = {}) at \
+             a residual variance of {} (zero and non-finite variances are not scorable), so the \
+             objective cannot be minimised. Drop the row, or use seqmap_variance = forecast, \
+             which scores R(f) as FOCEI does",
+            format!("{mode:?}").to_lowercase(),
+            s.id,
+            s.obs_times[j],
+            s.observations[j],
+            r[j]
+        ))
+    })
 }
 
 /// A subject [`seqmap_groups`] cannot group, as an `E_SEQMAP_UNSUPPORTED` diagnostic.
@@ -1211,7 +1335,6 @@ pub(crate) fn run_seqmap(
         h_matrices: posthoc.h_mats,
         kappas: posthoc.kappas,
         warnings,
-        ebe_convergence_warnings: unconverged,
         ..OuterResult::from_params(params)
     })
 }
