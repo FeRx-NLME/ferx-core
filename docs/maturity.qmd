@@ -64,6 +64,7 @@ on their reference page:
 | Simulation | **stable** | [Simulation](model-file/simulation.qmd) |
 | Individual parameters DSL | **beta** | [Individual Parameters](model-file/individual-parameters.qmd) |
 | Random-effect shape transforms (`boxcox` / `tdist` / `johndraper`, `[eta_shape]`) | **experimental** | [Random-Effect Shapes](model-file/eta-shape.qmd) |
+| Random-effect distributions and copulas (`density` on an `omega` line, copula blocks) | **experimental** | [Random-Effect Distributions](model-file/random-effect-distributions.qmd) |
 | BLOQ / censored observations (M3) | **beta** | [BLOQ](model-file/bloq.qmd) |
 | ODE models (Dormand-Prince RK45) | **beta** | [ODE Models](model-file/ode-models.qmd) |
 | Stiff ODE steppers (`ode_method` = Rosenbrock23 / Rodas4 / Rodas5P) | **beta** | [Stiff systems](model-file/ode-models.qmd#stiff-systems) |
@@ -91,6 +92,8 @@ on their reference page:
 | Importance sampling (IMP) | **beta** | [Importance Sampling](estimation/importance-sampling.qmd) |
 | Outer optimizers (BOBYQA, SLSQP, L-BFGS, MMA, trust-region) | **beta** | [Outer Optimizers](estimation/optimizers.qmd) |
 | Time-to-event estimation (TTE) | **beta** | [Time-to-Event](estimation/tte.qmd) |
+| Repeated events with a drug-driven hazard (joint PK-RTTE) | **experimental** | [Joint PK-RTTE](estimation/tte.qmd#rtte-drug-driven) |
+| Parameter-expanded SAEM (`saem_px`) | **experimental** | [Parameter expansion](estimation/saem.qmd#saem-px) |
 | Bayesian estimation (MCMC) | **experimental** | [Bayesian estimation](estimation/bayes.qmd) |
 | Variational inference (VI) | **experimental** | [Variational Inference](estimation/vi.qmd) |
 | FREM | **experimental** | [FREM](estimation/frem.qmd) |
