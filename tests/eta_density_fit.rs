@@ -784,8 +784,10 @@ fn exact_adjoint_routes(outer_maxiter: usize) {
                 run_covariance_step: method == EstimationMethod::FoceI,
                 ..short(method, interaction)
             };
+            let t0 = std::time::Instant::now();
             let r = ferx_core::fit(m, &pop, &m.default_params, &o)
                 .unwrap_or_else(|e| panic!("{label} {method:?}: {e}"));
+            eprintln!("{label} {method:?}: {:.1} s", t0.elapsed().as_secs_f64());
             assert_eq!(r.uses_ode_solver, label == "ode", "{label}: fixture route");
             let fd: Vec<&String> = r
                 .warnings
@@ -906,8 +908,23 @@ fn kappa_density_moves(imp_iterations: usize, vi_iters: usize) {
 /// and Bayes, whose density M-step / Metropolis moves its θ. The non-elliptical group's Ω
 /// block stays diagonal through every update; the block t copula fits under SAEM (FOCEI on
 /// it is `a_block_t_copula_fits_under_focei`, slow-gated).
+/// Slow tier (#3665): 1139 s of the core coverage run, 66 s locally; per PR
+/// `every_copula_family_scores_under_focei`.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn every_copula_family_fits() {
+    copula_family_fits(3);
+}
+
+/// `every_copula_family_fits` with each family's FOCEI fit at its initial estimates
+/// (`outer_maxiter = 0`): every family compiles, scores to a finite objective and keeps its
+/// Ω block diagonal; SAEM and Bayes still move the Clayton's θ.
+#[test]
+fn every_copula_family_scores_under_focei() {
+    copula_family_fits(0);
+}
+
+fn copula_family_fits(focei_iters: usize) {
     let (_, pop) = model_and_data();
     let indiv = "  CL = TVCL * ETA_CL\n  V  = TVV  * exp(ETA_V)\n  KA = TVKA * exp(ETA_KA)\n";
     let line = |copula: &str| {
@@ -933,26 +950,27 @@ fn every_copula_family_fits() {
         "copula (ETA_CL, ETA_V, ETA_KA) ~ nested(clayton(CA), ETA_KA, clayton(CC)(ETA_CL, ETA_V))",
     ] {
         let model = line(c);
-        let r = ferx_core::fit(
-            &model,
-            &pop,
-            &model.default_params,
-            &short(EstimationMethod::FoceI, true),
-        )
-        .unwrap_or_else(|e| panic!("{c} FOCEI: {e}"));
+        let t0 = std::time::Instant::now();
+        let o = FitOptions { outer_maxiter: focei_iters, ..short(EstimationMethod::FoceI, true) };
+        let r = ferx_core::fit(&model, &pop, &model.default_params, &o)
+            .unwrap_or_else(|e| panic!("{c} FOCEI: {e}"));
+        eprintln!("{c} FOCEI ({focei_iters} iterations): {:.1} s", t0.elapsed().as_secs_f64());
         assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "{c}: OFV {}", r.ofv);
         assert_eq!(r.omega[(0, 1)], 0.0, "{c}: the copula block stays diagonal");
     }
     let clayton = line("copula (ETA_CL, ETA_V) ~ clayton(CA)");
     let th = clayton.theta_names.iter().position(|n| n == "CA").expect("θ");
     for method in [EstimationMethod::Saem, EstimationMethod::Bayes] {
+        let t0 = std::time::Instant::now();
         let r = ferx_core::fit(&clayton, &pop, &clayton.default_params, &short(method, true))
             .unwrap_or_else(|e| panic!("clayton {method:?}: {e}"));
+        eprintln!("clayton {method:?}: {:.1} s", t0.elapsed().as_secs_f64());
         assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "{method:?}: OFV {}", r.ofv);
         assert_eq!(r.omega[(0, 1)], 0.0, "{method:?}: the copula block stays diagonal");
         assert_ne!(r.theta[th], clayton.default_params.theta[th], "{method:?} moves the copula θ");
     }
     let t_block = block_copula(", family = t()");
+    let t0 = std::time::Instant::now();
     let r = ferx_core::fit(
         &t_block,
         &pop,
@@ -960,6 +978,7 @@ fn every_copula_family_fits() {
         &short(EstimationMethod::Saem, true),
     )
     .unwrap_or_else(|e| panic!("t copula SAEM: {e}"));
+    eprintln!("t copula SAEM: {:.1} s", t0.elapsed().as_secs_f64());
     assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "t copula SAEM: OFV {}", r.ofv);
 }
 

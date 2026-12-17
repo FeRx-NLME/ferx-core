@@ -718,7 +718,10 @@ fn steady_state_into_built_in_absorption_matches_reconverged_fd() {
         // Measured worst 3.8e-7 (Weibull; 8.3e-9 / 7.9e-8 / 3.2e-9 / 9.3e-9 for first_order
         // + F / 2-cpt / transit / igd) on Linux; ~10× headroom.
         assert!(jac < 4e-6, "{label} ∂f/∂η: {jac:.2e}");
-        if label.contains("first_order") {
+        // Per PR (#3665: 110 s of the core coverage run) the reconverged-FD gradient of the
+        // `+ F` kernel only; the 2-cpt one under `slow-tests`. ∂f/∂η runs on every kernel.
+        let per_pr = cfg!(feature = "slow-tests") || label == "SS first_order + F";
+        if label.contains("first_order") && per_pr {
             let grad = parity(&m, &s);
             eprintln!("{label}: FOCEI gradient vs reconverged FD {grad:.2e}");
             // Measured 3.3e-7 (+ F) / 1.3e-8 (2-cpt) on Linux; ~10× headroom.
@@ -3030,10 +3033,15 @@ fn ss_window_gaps(
 /// (`R1`'s saturable lag cell is left out: its FOCEI EBE has two modes 0.07 apart in `η_R1`,
 /// between which the reconverged oracle jumps under a 1e-3 step; its ∂f/∂η at the moved
 /// parameters' EBE is 5.6e-11 and its values match production to 8e-13.)
+///
+/// Per PR (#3665: 163 s of the core coverage run) only the cells that caught a named defect
+/// run, on every case: SS linear (the window's jet twice), SS under `TAD`, SS lagged (the
+/// seed's quiet leg) and the `II = 2` overlap. The saturable and control cells run under
+/// `slow-tests` ([`oracle_cells`]).
 #[test]
 fn steady_state_over_a_moving_infusion_window_on_the_ode_walk_matches_reconverged_fd() {
     for case in ["D1", "R1", "F1"] {
-        for (mm, tad, lag, ss, ii) in [
+        let cells = vec![
             (false, false, false, false, 12.0),
             (false, false, false, true, 12.0),
             (false, true, false, true, 12.0),
@@ -3045,7 +3053,8 @@ fn steady_state_over_a_moving_infusion_window_on_the_ode_walk_matches_reconverge
             (false, false, false, true, 2.0),
             (true, false, false, true, 4.0),
             (false, false, true, true, 4.0),
-        ] {
+        ];
+        for (mm, tad, lag, ss, ii) in oracle_cells(cells, &[1, 2, 5, 8]) {
             if case == "R1" && mm && lag {
                 continue;
             }
@@ -3273,7 +3282,9 @@ fn ss_into_absorption_with_a_lag_matches_reconverged_fd() {
     ];
     let mut worst = (0.0f64, 0.0f64);
     let mut bad = Vec::new();
-    for (label, src, live) in ss_lag_cases() {
+    // Per PR (#3665: 136 s of the core coverage run) one cell of each shape: a compartment and
+    // a route lag on each kernel, and the zero-order lag past II; the rest under `slow-tests`.
+    for (label, src, live) in oracle_cells(ss_lag_cases(), &[0, 1, 3, 6, 9]) {
         let times: &[f64] = if label.contains(">= II") { &clamp_times } else { &times };
         let m = tight(parse_model_string(&src).unwrap());
         let s = subject(&m, doses.clone(), times, &[0.1, -0.05]);
@@ -5171,7 +5182,11 @@ const LAGGED_KERNEL_CASES: &[(&str, f64, f64, f64)] = &[
 /// either are the next two tests.
 #[test]
 fn lagged_weibull_and_transit_forcing_is_served_and_matches_reconverged_fd() {
-    for &(kernel, shape, jac_bound, grad_bound) in LAGGED_KERNEL_CASES {
+    // Per PR (#3665: 115 s of the core coverage run) the singular onsets, whose anchoring the
+    // mutations below remove (Weibull β = 0.5, transit n = 0.5); every shape under `slow-tests`.
+    for (kernel, shape, jac_bound, grad_bound) in
+        oracle_cells(LAGGED_KERNEL_CASES.to_vec(), &[0, 4])
+    {
         for lag in ["alag", "route"] {
             let label = format!("{kernel} {shape} {lag}");
             let m = tight(parse_model_string(&lagged_kernel_model(kernel, shape, lag)).unwrap());
@@ -5663,12 +5678,15 @@ fn the_individual_parameter_scope_clause_is_only_reachable_by_a_hand_built_spec(
 fn ss_into_absorption_with_a_lag_on_a_tad_rhs_matches_reconverged_fd() {
     let times = [0.4, 4.0, 6.5, 10.5, 13.5, 16.0, 19.0, 22.5, 26.5, 28.0, 31.0, 36.5];
     let doses = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0)];
-    for (label, kernel, lag, lag_value, p) in [
+    // Per PR (#3665: 70 s of the core coverage run) the zero-order compartment-lag row the
+    // anchor fixed and its route-lag control; the first-order rows under `slow-tests`.
+    let cells = vec![
         ("ZO ALAG1 2 (dur 3)", "zero_order", "alag", 2.0, 3.0),
         ("ZO route lag 2 (dur 3)", "zero_order", "route", 2.0, 3.0),
         ("FO ALAG1 2", "first_order", "alag", 2.0, 0.4),
         ("FO route lag 2", "first_order", "route", 2.0, 0.4),
-    ] {
+    ];
+    for (label, kernel, lag, lag_value, p) in oracle_cells(cells, &[0, 1]) {
         let src = ss_lag_model(kernel, lag, lag_value, p)
             .replace("- CL/V*central\n", "- CL/V*central*(1 + 0.3*exp(-0.5*TAD))\n");
         assert!(src.contains("TAD"), "{label}: premise");

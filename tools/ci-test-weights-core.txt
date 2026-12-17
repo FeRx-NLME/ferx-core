@@ -18,9 +18,13 @@
 #   4. `eta_density_fit` is set by hand to its longest remaining test,
 #      `every_copula_family_fits` after #3666 (578 s of the binary's 591 s in run
 #      49987418700): the three main runs predate #3666.
-1702 <unit>
-580 eta_density_fit
-99 saem_objective_2973
+#   5. #3665 follow-up: the cells and tests it moved to the slow tier are subtracted
+#      the same way, and `eta_density_fit` (now without `every_copula_family_fits`,
+#      23 s serially on a laptop) is set by hand. Every entry here was measured at
+#      RAYON_NUM_THREADS=1; refresh from a run with the coverage steps' `0`.
+1528 <unit>
+250 eta_density_fit
+60 saem_objective_2973
 61 eta_density_nonmem_anchor
 52 saem_covariate_mu_ref
 45 trailing_doses_transit
@@ -66,15 +70,15 @@
 4 simulate_supplied_etas
 4 tad_lag_nonmem_anchor
 3 imp_estimator_api
-1455 lib:model_tests::sens::ode_provider::adjoint
-943 lib:model_tests::parser::model_parser::rhs_regcode::kernel_jit
+1140 lib:model_tests::sens::ode_provider::adjoint
+800 lib:model_tests::parser::model_parser::rhs_regcode::kernel_jit
 554 lib:estimation::outer_optimizer
-384 lib:stats::eta_density
+214 lib:stats::eta_density
 293 lib:api
 281 lib:model_tests::ode::predictions
 256 lib:estimation::profile
 220 lib:estimation::inner_optimizer
-195 lib:stats::eta_density::copula
+25 lib:stats::eta_density::copula
 187 lib:api::fit
 183 lib:api::iov_integration
 174 lib:estimation::impmap

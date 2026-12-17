@@ -15,7 +15,7 @@
 #      by the twin/original time ratio measured locally; a binary's time scales
 #      with its summed test seconds but stays at least its longest remaining
 #      test, and `<unit>` scales with the summed `lib:` seconds.
-1119 <unit>
+1066 <unit>
 51 binary_probit_nonmem_anchor
 47 agq
 31 binary_logit_levels
@@ -33,15 +33,15 @@
 7 vpc_cif_self_consistency
 6 markov_smoke
 5 tte_residuals_nonmem_anchor
-1074 lib:model_tests::sens::ode_provider::adjoint
+984 lib:model_tests::sens::ode_provider::adjoint
 454 lib:estimation::outer_optimizer
-323 lib:model_tests::parser::model_parser::rhs_regcode::kernel_jit
+248 lib:model_tests::parser::model_parser::rhs_regcode::kernel_jit
 291 lib:api
 233 lib:estimation::profile
 171 lib:estimation::impmap
 163 lib:api::fit
 159 lib:api::iov_integration
-156 lib:stats::eta_density
+124 lib:stats::eta_density
 122 lib:model_tests::ode::predictions
 119 lib:estimation::inner_optimizer
 94 lib:estimation::trust_region
@@ -52,7 +52,7 @@
 59 lib:estimation::bayes
 56 lib:model_tests::levels
 54 lib:estimation::fit_inputs
-42 lib:stats::eta_density::copula
+10 lib:stats::eta_density::copula
 37 lib:estimation::run_sir
 34 lib:estimation::ode_tolerance_check
 26 lib:estimation::saem_imh
