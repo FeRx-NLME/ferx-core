@@ -1227,11 +1227,11 @@ iterations in. Each warm inner solve there starts from the exact inner Hessian t
 gradient pass formed at its mode, and the objective's exact anchor reuses that pass's
 Hessian too, so the Hessian is formed once per subject and evaluation.
 
-It does not serve AGQ with more than one node. Each response row is one more sweep of a tape
-that grows with the node grid, while the inner work the prediction saves does not: on
-`pk2_big` at three nodes per effect (243 nodes) it cost 1.5× the work under the exact anchor
-and 1.2× under the Gauss–Newton anchor, for 0.026 and 0.013 OFV, and on the `pk1` AGQ-3 fits
-0.88–1.02× for none.
+AGQ with more nodes is served under the exact anchor (`laplace`, `n_agq > 1`;
+[#3638](https://github.com/FeRx-NLME/ferx-core/issues/3638)): at three nodes per effect
+`pk2_big` takes 156 outer evaluations instead of 209, though some fits take more (103 → 131
+on one dataset). The Gauss–Newton anchor (`focei`, `n_agq > 1`) is not served: there it took
+more evaluations on three of four fits.
 
 ### Predicted line-search probes {#predicted-line-search-probes}
 

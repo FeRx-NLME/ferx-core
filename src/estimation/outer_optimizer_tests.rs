@@ -18199,3 +18199,112 @@ fn line_search_returns_the_accepted_probes_solved_modes() {
         });
     assert_eq!((alpha, solved.is_none()), (0.0, true));
 }
+
+/// #3638 gap 4: the predictor serves the quadrature under the exact anchor at every node
+/// count, and not under the Gauss–Newton anchor, IOV or `[mixture]`. Each pair differs in
+/// one input, so a gate that drops either half of the anchor test reddens its row.
+#[test]
+fn warm_predictor_serves_the_exact_anchor_at_every_node_count() {
+    use crate::parser::model_parser::{parse_model_file, parse_model_string};
+    use std::path::Path;
+    let opts = |method, n_agq| FitOptions { method, n_agq, ..FitOptions::default() };
+    let serves = |model: &CompiledModel, o: &FitOptions| {
+        warm_predictor_serves(model, &model.default_params, o)
+    };
+    let closed = parse_model_file(Path::new("examples/warfarin.ferx")).expect("parses");
+    let ode = parse_model_file(Path::new("examples/warfarin_ode.ferx")).expect("parses");
+    for (label, model) in [("closed form", &closed), ("ODE", &ode)] {
+        for n in [1, 3] {
+            assert!(serves(model, &opts(EstimationMethod::Laplace, n)), "{label}: laplace {n}");
+        }
+        assert!(serves(model, &opts(EstimationMethod::FoceI, 1)), "{label}: focei");
+        assert!(!serves(model, &opts(EstimationMethod::FoceI, 3)), "{label}: focei, n_agq 3");
+    }
+    // IOV and `[mixture]` stay excluded at three nodes under the exact anchor too.
+    let laplace3 = opts(EstimationMethod::Laplace, 3);
+    let iov = parse_model_file(Path::new("examples/warfarin_iov.ferx")).expect("parses");
+    assert!(iov.n_kappa > 0 && !serves(&iov, &laplace3), "IOV");
+    let mix = parse_model_string(
+        "[parameters]
+  theta TVCL1(1.2, 0.01, 100.0)
+  theta TVCL2(2.5, 0.01, 100.0)
+  theta TVV(10.0, 0.1, 1000.0)
+  theta MIXL(0.3, -10.0, 10.0)
+  omega ETA_CL ~ 0.09
+  sigma EPS ~ 0.04
+[mixture]
+  nsub = 2
+  logit(1) = MIXL
+[individual_parameters]
+  CL = if (MIXNUM == 1) TVCL1 * exp(ETA_CL) else TVCL2 * exp(ETA_CL)
+  V  = TVV
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[error_model]
+  DV ~ proportional(EPS)
+",
+    )
+    .expect("parses");
+    assert!(mix.default_params.mixture.is_some() && !serves(&mix, &laplace3), "mixture");
+}
+
+/// #3638 gap 4, end to end: an AGQ-3 fit under the exact anchor predicts its warm starts and
+/// reaches the optimum of the same fit without the predictor; under the Gauss–Newton anchor
+/// it predicts none. Warfarin, 3 effects (27 nodes), NLopt L-BFGS (the CLI's default path).
+#[test]
+fn agq_exact_anchor_fit_predicts_and_matches_the_unpredicted_fit() {
+    use crate::estimation::inner_optimizer::record_inner_solves;
+    use crate::parser::model_parser::parse_model_file;
+    use crate::read_nonmem_csv;
+    use std::path::Path;
+    let model = parse_model_file(Path::new("examples/warfarin.ferx")).expect("parses");
+    let pop = read_nonmem_csv(Path::new("data/warfarin.csv"), None, None).expect("data loads");
+    let fit = |method| {
+        let opts = FitOptions {
+            method,
+            n_agq: 3,
+            optimizer: Optimizer::NloptLbfgs,
+            run_covariance_step: false,
+            report_final_gradient: false,
+            verbose: false,
+            ..FitOptions::default()
+        };
+        record_inner_solves(|| {
+            optimize_nlopt(
+                &model,
+                &pop,
+                &model.default_params,
+                &opts,
+                &OuterFdDeclineLog::new(pop.subjects.len()),
+                None,
+                &[],
+            )
+        })
+    };
+    let (on, rec_on) = fit(EstimationMethod::Laplace);
+    let (off, rec_off) = {
+        let _off = WarmPredictorOff::new();
+        fit(EstimationMethod::Laplace)
+    };
+    let (_, rec_gn) = fit(EstimationMethod::FoceI);
+    eprintln!(
+        "predictions on/off/GN: {} / {} / {}",
+        rec_on.predictions.len(),
+        rec_off.predictions.len(),
+        rec_gn.predictions.len()
+    );
+    assert!(!rec_on.predictions.is_empty(), "the exact anchor predicts at three nodes");
+    assert!(rec_off.predictions.is_empty(), "the switch turns it off");
+    assert!(rec_gn.predictions.is_empty(), "the Gauss–Newton anchor never predicts");
+    eprintln!(
+        "on: OFV {} in {} evals; off: OFV {} in {} evals",
+        on.ofv, on.n_iterations, off.ofv, off.n_iterations
+    );
+    assert!(on.ofv.is_finite() && off.ofv.is_finite());
+    // Measured (Windows x86_64): both reach OFV -285.973855 in 38 evaluations, equal to the
+    // last bit, with 37 predicted passes; the bounds leave room for a platform's other path.
+    assert!((on.ofv - off.ofv).abs() < 1e-4, "OFV {} vs {}", on.ofv, off.ofv);
+    for (k, (a, b)) in on.params.theta.iter().zip(&off.params.theta).enumerate() {
+        assert!((a - b).abs() <= 1e-4 * b.abs(), "theta {k}: {a} vs {b}");
+    }
+}

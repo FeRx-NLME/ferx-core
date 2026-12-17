@@ -6660,8 +6660,8 @@ fn optimize_nlopt_attempt_probed(
     let scale =
         nlopt_scale_vector(&x0, init_params, &bounds, options, auto_scale_iov, identity_scales);
     // The EBE warm-start predictor (`NloptState::pred_jac`) where the adjoint forms the mode
-    // response: FOCE/FOCEI, and Laplace (AGQ with one node), on a BSV-only, non-mixture
-    // model the outer gradient serves; not AGQ with more than one node. An IOV
+    // response: FOCE/FOCEI, and Laplace/AGQ under the exact anchor, on a BSV-only,
+    // non-mixture model the outer gradient serves; not the Gauss–Newton-anchored AGQ. An IOV
     // subject's κ̂ is not predicted, and its seeded warm solve already starts near the mode.
     //
     // Not on a `[covariate_nn]` model: there it costs time and saves none. Measured on the
@@ -10892,14 +10892,21 @@ thread_local! {
 /// tape (`the_quadrature_mode_response_is_the_focei_one`). It decides a hard Laplace fit:
 /// on `pk2_big` it reaches −3485.11 in 59 G instructions, against −3458.81 in 90 G without.
 ///
-/// Not AGQ with more than one node. Each response row is one more sweep of a tape that grows
-/// with the node grid, while the inner work it saves does not: on `pk2_big` at three nodes
-/// per effect (243) the predictor cost 1.5× (exact anchor) and 1.2× (Gauss–Newton) for
-/// 0.026 and 0.013 OFV, and on the `pk1` AGQ-3 fits 0.88–1.02× for none (#2549).
+/// AGQ with more nodes too, under the exact anchor (`laplace`, `n_agq > 1`; #3638 gap 4):
+/// the response rows are combinations of the base reverse, so they cost 0–3 % of the
+/// gradient pass at any node count. Measured at three nodes per effect (outer evaluations,
+/// on / off): `pk2_big` 156 / 209 (0.71× wall), its 60-subject subset 111 / 130 and its
+/// linear-ODE twin 106 / 61 (the run without it stops unconverged, 0.37× wall); a
+/// heterogeneous `pk2` dataset 131 / 103 and the M3 variant 141 / 136 lose; `pk1`, `mm_oral`,
+/// TTE and PK-TTE keep the same evaluations with 15–33 % fewer inner steps.
+///
+/// Not the Gauss–Newton-anchored quadrature (`focei`, `n_agq > 1`): there it took more
+/// evaluations on three of four fits (`pk2_big` 224 / 220, the subset 148 / 130, M3 142 /
+/// 131, the linear-ODE twin 155 / 130).
 fn warm_predictor_serves(
     model: &CompiledModel, init_params: &ModelParameters, options: &FitOptions,
 ) -> bool {
-    options.agq_nodes().is_none_or(|n| n == 1)
+    (options.agq_nodes().is_none() || options.hessian_anchor() == HessianAnchor::Exact)
         && model.n_eta > 0
         && model.n_kappa == 0
         && init_params.mixture.is_none()
