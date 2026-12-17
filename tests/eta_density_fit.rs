@@ -822,8 +822,8 @@ fn imp_and_vi_move_a_kappa_density_block() {
 /// and of two parameters, an extreme-value family, an Archimax, FGM, Plackett, a survival
 /// copula, Khoudraji, and a nested tree over all three ETAs — and the Clayton under SAEM
 /// and Bayes, whose density M-step / Metropolis moves its θ. The non-elliptical group's Ω
-/// block stays diagonal through every update; the block t copula fits under FOCEI and
-/// SAEM.
+/// block stays diagonal through every update; the block t copula fits under SAEM (FOCEI on
+/// it is `a_block_t_copula_fits_under_focei`, slow-gated).
 #[test]
 fn every_copula_family_fits() {
     let (_, pop) = model_and_data();
@@ -870,16 +870,32 @@ fn every_copula_family_fits() {
         assert_eq!(r.omega[(0, 1)], 0.0, "{method:?}: the copula block stays diagonal");
         assert_ne!(r.theta[th], clayton.default_params.theta[th], "{method:?} moves the copula θ");
     }
-    let t_block = variant(
+    let r = fit_t_block(&pop, EstimationMethod::Saem);
+    assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "t copula SAEM: OFV {}", r.ofv);
+}
+
+/// The block t copula of `every_copula_family_fits` under FOCEI. Slow-gated (#3665): every
+/// subject's compiled plan fails on this model (#3664), so both gradients run on finite
+/// differences — measured 127 s on Linux and ~90 min in the instrumented per-PR core
+/// shard, against 2–4 s for each other copula family. Move it back into
+/// `every_copula_family_fits` once #3664 keeps it on the plan.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn a_block_t_copula_fits_under_focei() {
+    let (_, pop) = model_and_data();
+    let r = fit_t_block(&pop, EstimationMethod::FoceI);
+    assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "t copula FOCEI: OFV {}", r.ofv);
+}
+
+/// A gamma CL and normal V joined by a t copula on one `block_omega`, fitted by `method`.
+fn fit_t_block(pop: &Population, method: EstimationMethod) -> ferx_core::types::FitResult {
+    let model = variant(
         "  block_omega (ETA_CL, ETA_V) = [0.09, 0.01, 0.04] density copula(ETA_CL = gamma, ETA_V = normal, family = t())\n  omega ETA_KA ~ 0.30\n",
-        indiv,
+        "  CL = TVCL * ETA_CL\n  V  = TVV  * exp(ETA_V)\n  KA = TVKA * exp(ETA_KA)\n",
         "",
     );
-    for method in [EstimationMethod::FoceI, EstimationMethod::Saem] {
-        let r = ferx_core::fit(&t_block, &pop, &t_block.default_params, &short(method, true))
-            .unwrap_or_else(|e| panic!("t copula {method:?}: {e}"));
-        assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "t copula {method:?}: OFV {}", r.ofv);
-    }
+    ferx_core::fit(&model, pop, &model.default_params, &short(method, true))
+        .unwrap_or_else(|e| panic!("t copula {method:?}: {e}"))
 }
 
 /// Simulate 1000 subjects with a Clayton copula (θ = 3, Kendall's τ = 0.6) between a Gamma
