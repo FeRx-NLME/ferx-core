@@ -157,6 +157,32 @@ A test that calls `fit()` and expects an immediate `Err` needs no gate.
 - *Survival terms with no NONMEM/survreg estimator* (e.g. recurrent left truncation under gap-time RTTE, #740): use exact hand-computed closed forms and reduction to an already-anchored term. On the simulate side, `entry = 0` must be bit-identical to the non-truncated draw, and a simulated left-truncated stream must refit under the convention it was drawn from.
 - *Hazard times at or before a subject's first record* (#1223): use exact hand-computed values, agreement across every production caller (asserted per caller), and a differential pair straddling the boundary. Callers routed to the same engine are not independent geometries; the PR says which is which. A merely awkward anchor is still required (`ss_chz_r5_drug_lag`, #1220).
 
+### CI time budget
+
+Every PR waits for the slowest `Tests + coverage` shard, normally 10–20 min. One PR's slow tests once made it 50–130 min for everyone (#3665), so the budget is enforced:
+
+- **60 s: warning.** libtest prints `has been running for over 60 seconds`; the shard's job summary lists every such test with its time. Treat it as a reason to slim the test or gate it.
+- **300 s: failure.** `tools/ci-test-shard.py run` fails the shard when a test takes over 300 s of its *own* time: the wall time shared with the other slow tests of its binary running alongside it, then divided by the runner's slowdown against the weights (runners differ up to 3.6×). The error names the test and the fix. `tools/ci-test-budget-allow.txt` lists exceptions, each with a reason; prefer the fix.
+- **45 min: the shard job is killed** (`timeout-minutes`) and the required check goes red.
+
+The fix is the Tier-3 gate plus a cheap per-PR copy that dies on the same mutation (fewer draws, a coarser grid, `outer_maxiter = 0`, `oracle_cells`), with the CI seconds in the comment:
+
+```rust
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn every_copula_family_fits() { ... }   // nightly
+#[test]
+fn every_copula_family_scores_under_focei() { ... }   // per PR
+```
+
+A PR that gates tests also subtracts them from `tools/ci-test-weights-{core,endpoints}.txt`. The weights only balance the shards; when they go stale one shard carries the new slow work:
+
+- **Weekly:** `ci-weights-refresh.yml` regenerates them from three green `main` runs and opens a `no-changelog` PR when an entry moved beyond noise. Review it; a binary that grew because of a new slow test should be gated instead.
+- **By hand:** `python3 tools/ci-time-budget.py refresh-weights --force` (needs `gh`; writes both files).
+- **After every `main` run:** `ci-time-regression.yml` opens or updates one `ci-time-regression` issue when the slowest shard exceeds 30 min, naming the binaries and tests. Act on it; it closes itself once a run is back under 22 min.
+
+To check a downloaded shard log against the limit: `python3 tools/ci-test-shard.py budget core LOG --dry-run`.
+
 ### Oracle and assertion rules
 
 - **Keep every side of the object under test non-degenerate.** A single-dose dataset cannot test a dose event's incoming side (state is zero before the first dose; #1060, #1073). Pair dose-event anchors with a multi-dose case, and make sure the quantity under test actually varies across the boundary: put a covariate on the compartment the dose *lands in*, and use an `init(...)` baseline where a first dose would start from zero. A fixture asserted against ferx's own predictor, or two ferx engines sharing upstream code, can agree on a wrong answer (#1079), so the *external* reference must see both sides.

@@ -1,0 +1,100 @@
+name: CI weights refresh
+
+# Weekly refresh of the test-shard weights (#3665). `tools/ci-test-weights-*.txt`
+# balance the per-PR coverage shards; when they go stale one shard carries the new
+# slow tests and every PR waits for it (core shards of 8 to 117 min on the same
+# commit). `tools/ci-time-budget.py refresh-weights` regenerates them from the
+# shard logs of the last three green `main` runs, and only when an entry moved
+# beyond the noise margin does this open a pull request for review. It never
+# pushes to `main`. `tests/ci_time_budget.rs` pins the triggers and permissions.
+
+on:
+  schedule:
+    - cron: '41 5 * * 2'   # Tuesdays 05:41 UTC
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Only print the refreshed weights; open no pull request'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  # The script's planner summary runs `cargo metadata`; the channel is named so the
+  # toolchain file's component list is never read (`tests/ci_toolchain_override.rs`).
+  RUSTUP_TOOLCHAIN: stable
+
+concurrency:
+  group: ci-weights-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read          # the CI runs' job logs
+      contents: write        # push the refresh branch
+      pull-requests: write   # open the pull request
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Regenerate the weights from green main runs
+        id: refresh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I tools/ci-time-budget.py refresh-weights --runs 3 --summary summary.md
+
+      - name: Job summary
+        if: always()
+        run: |
+          if [ -f summary.md ]; then cat summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      # A pull request opened with the workflow token starts no workflows, so its
+      # checks wait for a person to close and reopen it; the body says so. Opening
+      # it at all needs the repository setting "Allow GitHub Actions to create and
+      # approve pull requests"; without it the step names the setting and the
+      # pushed branch, and fails.
+      - name: Open the refresh pull request
+        if: steps.refresh.outputs.changed == 'true' && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMPARE: ${{ github.server_url }}/${{ github.repository }}/compare/main...
+        run: |
+          set -u
+          branch="ci/weights-refresh-$(date -u +%Y%m%d)-${GITHUB_RUN_ID}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add tools/ci-test-weights-core.txt tools/ci-test-weights-endpoints.txt
+          git commit -q -m "ci: refresh the test-shard weights from green main runs" -m "$RUN_URL"
+          git push -q origin "$branch"
+          {
+            cat summary.md
+            printf '\nOpened by `ci-weights-refresh.yml` (%s). Review the moved entries: a\n' "$RUN_URL"
+            printf 'binary that grew because of a new slow test should be gated instead\n'
+            printf '(AGENTS.md, "CI time budget"). Checks do not start on a pull request\n'
+            printf 'opened by GitHub Actions: close and reopen it to run them.\n'
+          } > body.md
+          if ! gh pr create --base main --head "$branch" --label no-changelog \
+              --title "ci: refresh the test-shard weights" --body-file body.md 2> err.txt; then
+            cat err.txt
+            if grep -qi "not permitted to create or approve pull requests" err.txt; then
+              echo "::error::GitHub Actions may not open pull requests in this repository. An admin can enable Settings > Actions > General > Workflow permissions > 'Allow GitHub Actions to create and approve pull requests'. Until then open it by hand: ${COMPARE}${branch}"
+            else
+              echo "::error::gh pr create failed (above); open the pull request by hand: ${COMPARE}${branch}"
+            fi
+            exit 1
+          fi
+          new=$(gh pr view "$branch" --json number --jq .number)
+          # One open refresh at a time: close the ones this supersedes.
+          gh pr list --state open --search "in:title \"ci: refresh the test-shard weights\"" \
+            --json number,headRefName --jq '.[] | select(.headRefName | startswith("ci/weights-refresh-")) | .number' |
+          while read -r old; do
+            if [ "$old" != "$new" ]; then
+              gh pr close "$old" --delete-branch --comment "Superseded by #$new."
+            fi
+          done

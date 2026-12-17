@@ -1,0 +1,82 @@
+name: CI time regression
+
+# After every CI run on `main` (#3665): if its slowest per-PR coverage shard took
+# over 30 min, open (or update) ONE issue labelled `ci-time-regression` that names
+# the slow shards, their slowest binaries and the tests libtest flagged at 60 s,
+# with the fix. The issue closes itself once a run's slowest shard is back under
+# 22 min. Nothing here gates a PR. `tests/ci_time_budget.rs` pins the triggers
+# and permissions.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'CI run to report on (prints the report; files nothing)'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-time-regression
+  cancel-in-progress: false
+
+jobs:
+  report:
+    # The `push` runs are the ones that run the coverage shards on `main`.
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read   # the CI run's jobs and logs
+      contents: read
+      issues: write   # the one tracking issue
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read the run's shard times
+        id: report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
+        run: python3 -I tools/ci-time-budget.py regression-report "$RUN_ID" --output report.md
+
+      - name: Job summary
+        if: always()
+        run: |
+          if [ -f report.md ]; then cat report.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      # One issue, found by its label: opened once (a notification), then its body
+      # is replaced with the latest report on each later slow run (no notification
+      # per merge). Only the `workflow_run` trigger files anything.
+      - name: Open or update the tracking issue
+        if: steps.report.outputs.state == 'regressed' && github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          label=ci-time-regression
+          gh label create "$label" --color B60205 \
+            --description "A main CI coverage shard is over its time budget (ci-time-regression.yml)" 2>/dev/null || true
+          num=$(gh issue list --label "$label" --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue edit "$num" --body-file report.md
+          else
+            gh issue create --title "ci: per-PR test shards over their time budget" \
+              --label "$label" --body-file report.md
+          fi
+
+      - name: Close the tracking issue when back under budget
+        if: steps.report.outputs.state == 'clear' && github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          WORST: ${{ steps.report.outputs.worst }}
+        run: |
+          num=$(gh issue list --label ci-time-regression --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue close "$num" --comment "The slowest coverage shard of $RUN_URL took $WORST min, back under budget."
+          fi
