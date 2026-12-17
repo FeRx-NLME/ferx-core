@@ -14,6 +14,7 @@ name: CI weights refresh
 on:
   schedule:
     - cron: '41 5 * * 2'   # Tuesdays 05:41 UTC
+    - cron: '41 3 18 12 *'   # one-off: 2026-12-18 03:41 UTC, first live run; remove after it has been verified
   workflow_dispatch:
     inputs:
       dry_run:
@@ -64,14 +65,19 @@ jobs:
       # the workflow token starts no workflows: close and reopen it to run checks.
       - name: Push the refresh branch
         id: push
-        if: steps.refresh.outputs.changed == 'true' || inputs.dry_run
+        if: steps.refresh.outputs.result == 'changed' || inputs.dry_run
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+          RESULT: ${{ steps.refresh.outputs.result }}
         run: |
           set -eu
           branch="ci/weights-refresh-$(date -u +%Y%m%d)-${GITHUB_RUN_ID}"
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          if [ "$DRY_RUN" = true ] && [ "$RESULT" != changed ]; then
+            echo "Dry run: nothing to push (refresh result: $RESULT)." | tee -a dry.md
+            exit 0
+          fi
           if [ "$DRY_RUN" = true ]; then
             echo "Dry run: would push \`$branch\` with:" | tee -a dry.md
             { echo '```'; git diff --stat -- tools/ci-test-weights-core.txt tools/ci-test-weights-endpoints.txt; echo '```'; } | tee -a dry.md
@@ -88,12 +94,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          CHANGED: ${{ steps.refresh.outputs.changed }}
+          RESULT: ${{ steps.refresh.outputs.result }}
           BRANCH: ${{ steps.push.outputs.branch }}
           DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
         run: |
           python3 -I tools/ci-time-budget.py publish-refresh "${BRANCH:-none}" \
-            --changed "$CHANGED" --run-url "$RUN_URL" --summary summary.md \
+            --result "$RESULT" --run-url "$RUN_URL" --summary summary.md \
             --report publish.md $DRY_RUN
 
       - name: Publishing summary

@@ -3,7 +3,8 @@
 
     tools/ci-time-budget.py refresh-weights [--runs N] [--summary PATH] [--force]
                                             [--output-dir DIR]
-    tools/ci-time-budget.py publish-refresh BRANCH --changed true|false --run-url URL
+    tools/ci-time-budget.py publish-refresh BRANCH --result changed|unchanged|skipped
+                                            --run-url URL
                                             [--summary PATH] [--report PATH] [--dry-run]
     tools/ci-time-budget.py regression-report RUN_ID [--threshold-min M] [--output PATH]
 
@@ -13,15 +14,21 @@ shards' logs are concatenated and read by `tools/ci-test-shard.py weights`, and
 the N results are averaged (an entry absent from a run counts as 0). The files
 are only rewritten when an entry moved by more than a noise margin, and only
 from runs that contain the last commit to change the weights (a PR that gates a
-slow test refreshes them). `--force` drops both conditions, for a refresh by hand. `ci-weights-refresh.yml` runs it weekly and opens a PR.
+slow test refreshes them). `--force` drops both conditions, for a refresh by hand.
+It prints `result=changed`, `result=unchanged` (every entry within the margin) or
+`result=skipped` (too few runs contain that commit; nothing was compared), and
+`changed=true|false`. `ci-weights-refresh.yml` runs it weekly and opens a PR.
 
 `publish-refresh` runs after the workflow pushed BRANCH. It opens the refresh
 PR; when GitHub Actions may not open pull requests in the repository (that exact
 `gh pr create` error, nothing else), it opens or updates ONE tracking issue
 (label `ci-weights-refresh`) that names the branch and the command to open the
 PR, and succeeds. Either way it closes the refresh PRs it supersedes and deletes
-refresh branches no open PR uses; a run with nothing moved closes the issue.
-`--dry-run` only prints what it would do.
+refresh branches no open PR uses (found by head branch, never by title; only
+`ci/weights-refresh-YYYYMMDD-N` names over a day old). That clean-up is best
+effort: once the PR or issue exists, a failure there warns and the run succeeds.
+An `unchanged` run closes the issue and deletes stale branches; a `skipped` run
+touches nothing. `--dry-run` only prints what it would do.
 
 `regression-report` reads one CI run's shard jobs. If its slowest coverage shard
 took over the threshold (default 30 min), it writes a markdown report of the slow
@@ -40,7 +47,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -225,7 +232,7 @@ def refresh_weights(count=3, summary=None, force=False, out_dir=None):
         print(msg)
         if summary:
             Path(summary).write_text(f"## Shard weights refresh\n\n{msg}\n", encoding="utf-8")
-        output(changed="false")
+        output(changed="false", result="skipped")
         return
     shard_plan = {"core": (6, 3), "endpoints": (4, 4)}  # ci.yml's `plan` arguments
     lines = ["## Shard weights refresh", "",
@@ -271,13 +278,19 @@ def refresh_weights(count=3, summary=None, force=False, out_dir=None):
     print(report)
     if summary:
         Path(summary).write_text(report, encoding="utf-8")
-    output(changed="true" if changed else "false")
+    output(changed="true" if changed else "false",
+           result="changed" if changed else "unchanged")
 
 
 # --- publish-refresh ---------------------------------------------------------
 
 PR_TITLE = "ci: refresh the test-shard weights"
 BRANCH_PREFIX = "ci/weights-refresh-"
+# The only branch names clean-up may delete: what the workflow pushes, dated.
+REFRESH_BRANCH = re.compile(r"^ci/weights-refresh-(\d{8})-\d+$")
+# A branch without an open PR is deleted only once its name's date is this many
+# days back, so one opened by hand from the tracking issue minutes ago survives.
+STALE_DAYS = 2
 ISSUE_LABEL = "ci-weights-refresh"
 ISSUE_TITLE = "ci: shard weights refresh ready for review"
 # `gh pr create`'s error when the repository setting "Allow GitHub Actions to
@@ -305,23 +318,50 @@ def pr_denied(stderr):
 def tracking_issues():
     """The numbers of the open tracking issues, found by label and title."""
     r = gh("issue", "list", "--repo", REPO, "--label", ISSUE_LABEL, "--state", "open",
-           "--json", "number,title")
+           "--limit", "200", "--json", "number,title")
     return [i["number"] for i in json.loads(r.stdout or "[]") if i["title"] == ISSUE_TITLE]
 
 
 def open_refresh_prs():
-    """`{number: head}` of the open refresh pull requests."""
-    r = gh("pr", "list", "--repo", REPO, "--state", "open", "--search",
-           f"in:title \"{PR_TITLE}\"", "--json", "number,headRefName")
-    return {p["number"]: p["headRefName"] for p in json.loads(r.stdout or "[]")
-            if p["headRefName"].startswith(BRANCH_PREFIX)}
+    """`{number: (head, title)}` of the open pull requests from a refresh branch,
+    found by head branch alone: a PR retitled by its reviewer or opened by hand
+    still protects its branch."""
+    r = gh("pr", "list", "--repo", REPO, "--state", "open", "--limit", "1000",
+           "--json", "number,headRefName,title")
+    return {p["number"]: (p["headRefName"], p.get("title", ""))
+            for p in json.loads(r.stdout or "[]") if p["headRefName"].startswith(BRANCH_PREFIX)}
 
 
-def stale_branches(keep, open_heads):
-    """Refresh branches other than `keep` that no open pull request uses."""
-    refs = gh_api(f"repos/{REPO}/git/matching-refs/heads/{BRANCH_PREFIX}")
-    names = [r["ref"].removeprefix("refs/heads/") for r in refs]
-    return [b for b in names if b != keep and b not in open_heads]
+def json_pages(text):
+    """The items of `gh api --paginate`'s output: one JSON array per page."""
+    dec, i, out = json.JSONDecoder(), 0, []
+    while i < len(text):
+        if text[i].isspace():
+            i += 1
+            continue
+        page, i = dec.raw_decode(text, i)
+        out += page
+    return out
+
+
+def stale_branches(keep, open_heads, today=None):
+    """Refresh branches other than `keep` that no open pull request uses, named
+    exactly as the workflow names them and dated `STALE_DAYS` or more back."""
+    r = gh("api", "--paginate", f"repos/{REPO}/git/matching-refs/heads/{BRANCH_PREFIX}")
+    names = [x["ref"].removeprefix("refs/heads/") for x in json_pages(r.stdout)]
+    today = today or datetime.now(timezone.utc).date()
+    out = []
+    for b in names:
+        m = REFRESH_BRANCH.match(b)
+        if not m or b == keep or b in open_heads:
+            continue
+        try:
+            day = datetime.strptime(m.group(1), "%Y%m%d").date()
+        except ValueError:
+            continue
+        if (today - day).days >= STALE_DAYS:
+            out.append(b)
+    return out
 
 
 def pr_command(branch):
@@ -340,7 +380,9 @@ def issue_body(branch, summary, run_url):
         f"Compare: {compare}\n\n"
         "To open the pull request (any clone, `gh` signed in):\n\n"
         f"```sh\n{pr_command(branch)}\n```\n\n"
-        "A pull request opened this way runs its checks as usual. Review the moved "
+        "`--fill` takes the commit message as the description: paste the \"Measured "
+        "changes\" section below into the pull request's description. A pull request "
+        "opened this way runs its checks as usual. Review the moved "
         "entries: a binary that grew because of a new slow test should be gated "
         "instead (AGENTS.md, \"CI time budget\").\n\n"
         f"{table}\n"
@@ -351,10 +393,12 @@ def issue_body(branch, summary, run_url):
     )
 
 
-def publish_refresh(branch, summary_path, changed, run_url, dry=False, report=None):
-    """After `refresh-weights` (and, unless `dry`, the push of `branch`): open the
-    refresh PR, or, when Actions may not open PRs, keep one tracking issue that
-    names the branch. Prints `mode=pr|issue|none|dry-run`."""
+def publish_refresh(branch, summary_path, result, run_url, dry=False, report=None):
+    """After `refresh-weights` printed `result` (and, unless `dry`, the push of
+    `branch`): open the refresh PR, or, when Actions may not open PRs, keep one
+    tracking issue that names the branch. Prints `mode=pr|issue|none|skipped|dry-run`."""
+    if result not in ("changed", "unchanged", "skipped"):
+        die(f"--result must be changed, unchanged or skipped, not {result!r}")
     summary = (Path(summary_path).read_text(encoding="utf-8")
                if summary_path and Path(summary_path).exists() else "")
     notes = ["## Publishing the refresh", ""]
@@ -362,6 +406,11 @@ def publish_refresh(branch, summary_path, changed, run_url, dry=False, report=No
     def say(line):
         notes.append(line)
         print(line)
+
+    def warn(line):
+        """A `::warning::` annotation on the run, and the line in the report."""
+        notes.append(f"**Warning:** {line}")
+        print(f"::warning::{line}")
 
     def finish(mode):
         if report:
@@ -376,11 +425,12 @@ def publish_refresh(branch, summary_path, changed, run_url, dry=False, report=No
         return f"Would {verb}" if dry else past
 
     def clean_up(keep, why, close_prs=True):
-        """One refresh at a time: close the PRs `keep` supersedes, and delete the
-        refresh branches no open PR uses."""
-        heads = set(open_prs.values())
-        for num, head in sorted(open_prs.items()):
-            if close_prs and head != keep:
+        """One refresh at a time: close the refresh PRs `keep` supersedes (those
+        still titled as this workflow or `--fill` titles them; a retitled one is
+        left to its reviewer), and delete the refresh branches no open PR uses."""
+        heads = {head for head, _ in open_prs.values()}
+        for num, (head, title) in sorted(open_prs.items()):
+            if close_prs and head != keep and title.startswith(PR_TITLE):
                 say(f"{did('close', 'Closed')} superseded refresh PR #{num} ({head}).")
                 if not dry:
                     gh("pr", "close", str(num), "--repo", REPO, "--delete-branch",
@@ -396,10 +446,22 @@ def publish_refresh(branch, summary_path, changed, run_url, dry=False, report=No
             if not dry:
                 gh("issue", "close", str(num), "--repo", REPO, "--comment", f"{why} ({run_url}).")
 
-    if not changed:
+    def best_effort(step):
+        """`step` after the PR or issue exists: a failure warns, never fails the
+        run, so a rerun does not open the refresh a second time."""
+        try:
+            step()
+        except SystemExit as e:
+            warn(f"Clean-up after publishing failed, left as it is: {e}")
+
+    if result == "skipped":
+        say("The refresh was skipped (too few green runs to compare); the tracking "
+            "issue and the refresh branches are left as they are.")
+        return finish("skipped")
+    if result == "unchanged":
         say("No entry moved beyond the noise margin; nothing to open.")
         close_issues("the weights are within the noise margin again")
-        clean_up(None, "", close_prs=False)
+        best_effort(lambda: clean_up(None, "", close_prs=False))
         return finish("none")
 
     body = (f"{summary}\nOpened by `ci-weights-refresh.yml` ({run_url}). Review the "
@@ -425,15 +487,17 @@ def publish_refresh(branch, summary_path, changed, run_url, dry=False, report=No
         m = re.search(r"/pull/(\d+)", r.stdout)
         new = m.group(1) if m else r.stdout.strip()
         say(f"Opened refresh PR #{new}. Close and reopen it to start its checks.")
-        clean_up(branch, f"replaced by #{new}")
-        close_issues(f"the refresh is pull request #{new}")
+        best_effort(lambda: clean_up(branch, f"replaced by #{new}"))
+        best_effort(lambda: close_issues(f"the refresh is pull request #{new}"))
         return finish("pr")
     if not pr_denied(r.stderr):
         print(r.stderr, file=sys.stderr)
         die(f"gh pr create failed (above); the branch `{branch}` is pushed")
 
-    say(f"GitHub Actions may not open pull requests here ({SETTING} is off), so the "
-        f"refresh is held in a tracking issue. Branch: `{branch}`.")
+    warn(f"Needs action: GitHub Actions may not open pull requests here "
+        f"({SETTING} is off), so the refresh is held in a tracking issue. Open the pull "
+        f"request with `{pr_command(branch)}` and paste the moved-entries table into "
+        f"its description. Branch: `{branch}`.")
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as f:
         f.write(issue_body(branch, summary, run_url))
     try:
@@ -449,10 +513,12 @@ def publish_refresh(branch, summary_path, changed, run_url, dry=False, report=No
             say(f"Opened tracking issue {r.stdout.strip()}.")
     finally:
         os.unlink(f.name)
-    for extra in issues[1:]:
-        gh("issue", "close", str(extra), "--repo", REPO, "--comment",
-           f"Duplicate of #{issues[0]}.")
-    clean_up(branch, f"the refresh moved to `{branch}`")
+    def close_duplicates():
+        for extra in issues[1:]:
+            gh("issue", "close", str(extra), "--repo", REPO, "--comment",
+               f"Duplicate of #{issues[0]}.")
+    best_effort(close_duplicates)
+    best_effort(lambda: clean_up(branch, f"the refresh moved to `{branch}`"))
     return finish("issue")
 
 
@@ -537,7 +603,7 @@ def main(argv):
     while i < len(args):
         a = args[i]
         if a in ("--runs", "--summary", "--threshold-min", "--output", "--cache",
-                 "--output-dir", "--changed", "--run-url", "--report"):
+                 "--output-dir", "--result", "--run-url", "--report"):
             opts[a[2:]] = args[i + 1]
             i += 2
         elif a in ("--force", "--dry-run"):
@@ -550,7 +616,7 @@ def main(argv):
         refresh_weights(int(opts.get("runs", 3)), opts.get("summary"), opts.get("force", False),
                         opts.get("output-dir"))
     elif pos[:1] == ["publish-refresh"] and len(pos) == 2:
-        publish_refresh(pos[1], opts.get("summary"), opts.get("changed") == "true",
+        publish_refresh(pos[1], opts.get("summary"), opts.get("result", ""),
                         opts.get("run-url", ""), opts.get("dry-run", False), opts.get("report"))
     elif pos[:1] == ["regression-report"] and len(pos) == 2:
         regression_report(pos[1], float(opts.get("threshold-min", THRESHOLD_MIN)),
