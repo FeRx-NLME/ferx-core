@@ -10,16 +10,18 @@
 #      `tools/ci-test-shard.py weights core <that file> --output <run>.txt`;
 #   2. average the 3 outputs per entry (an entry absent from a run counting as 0),
 #      keeping binaries >= 3 s and `lib:` lines >= 1 s;
-#   3. for each test #3667 moved to the slow tier, subtract its seconds (the log's
+#   3. for each test #3665's PR moved to the slow tier, subtract its seconds (the log's
 #      completion-time estimate, `unit_test_seconds`) and add its per-PR twin's, scaled
-#      by the twin/original time ratio measured locally; a binary loses a quarter of
-#      that difference (four test threads) but no less than its longest remaining
-#      test, and `<unit>` scales with the summed `lib:` seconds.
-3857 eta_density_fit
+#      by the twin/original time ratio measured locally; a binary's time scales
+#      with its summed test seconds but stays at least its longest remaining
+#      test, and `<unit>` scales with the summed `lib:` seconds;
+#   4. `eta_density_fit` is set by hand to its longest remaining test,
+#      `every_copula_family_fits` after #3666 (578 s of the binary's 591 s in run
+#      49987418700): the three main runs predate #3666.
 1702 <unit>
-198 eta_density_nonmem_anchor
+580 eta_density_fit
 99 saem_objective_2973
-77 inner_kink_nonsmooth
+61 eta_density_nonmem_anchor
 52 saem_covariate_mu_ref
 45 trailing_doses_transit
 44 cold_start_iov_scoring
@@ -29,6 +31,7 @@
 33 run_covariance_per_engine
 31 compartment_states
 31 sde_residual_row
+30 inner_kink_nonsmooth
 26 guard_hold
 26 model_edit_equivalence
 26 run_covariance_inner_scope
@@ -42,26 +45,26 @@
 15 reset_clock_nonmem_anchor
 12 dw_advice_sequential_occasions
 11 weighted_error_all_methods
-9 patterns_corpus
 9 mixture_override_se_nonmem_anchor
 9 ode_abstol_data_scale
+9 patterns_corpus
 7 impmap_api
 7 ode_hill_zero_base
 6 globalsearch_end_to_end
 5 block_plus_diagonal_omega_structural_zeros
-5 nested_levels_nonmem_anchor
-5 nested_levels_output
-5 derived_output
-5 ode_inner_past_axis_cap
 5 block_sigma_iov_nonmem_anchor
 5 bootstrap_end_to_end
+5 derived_output
+5 nested_levels_nonmem_anchor
+5 nested_levels_output
+5 ode_inner_past_axis_cap
 4 ci_test_shards
 4 kpd_models
-4 ode_method_auto
 4 new_optimizers
+4 ode_method_auto
 4 residual_correlation_nonmem_anchor
-4 tad_lag_nonmem_anchor
 4 simulate_supplied_etas
+4 tad_lag_nonmem_anchor
 3 imp_estimator_api
 1455 lib:model_tests::sens::ode_provider::adjoint
 943 lib:model_tests::parser::model_parser::rhs_regcode::kernel_jit
