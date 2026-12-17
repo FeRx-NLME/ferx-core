@@ -435,3 +435,48 @@ fn trust_region_reports_converged_when_it_settles() {
         reference.ofv
     );
 }
+
+/// #3638: with fewer subjects (5) than free parameters (7), the BHHH outer product has rank at
+/// most 5. The exact adjoint Hessian (`exact`, and `auto`, which switches to it because BHHH is
+/// rank-deficient) must reach the same optimum as BHHH in clearly fewer outer iterations
+/// (measured: BHHH 91, exact 31, auto 31). The iteration bound is what fails if the exact route
+/// silently falls back to BHHH, since the runs would then be identical. Runs three fits to
+/// convergence, so it is gated; `hessian_modes_serve_exact_or_decline_to_bhhh` is the per-PR
+/// check that the exact matrix is served.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn trust_region_exact_hessian_matches_bhhh_with_fewer_subjects_than_parameters() {
+    use ferx_core::types::TrustRegionHessian;
+    let (model, mut population) = data_and_model();
+    population.subjects.truncate(5);
+    let run = |mode: TrustRegionHessian| {
+        let mut opts = base_options();
+        opts.optimizer = Optimizer::TrustRegion;
+        opts.outer_maxiter = 300;
+        opts.trust_region_hessian = mode;
+        fit(&model, &population, &model.default_params, &opts)
+            .unwrap_or_else(|e| panic!("{mode:?} fit must succeed: {e:?}"))
+    };
+    let bhhh = run(TrustRegionHessian::Bhhh);
+    let exact = run(TrustRegionHessian::Exact);
+    let auto = run(TrustRegionHessian::Auto);
+    eprintln!(
+        "bhhh {} ({} it), exact {} ({} it), auto {} ({} it)",
+        bhhh.ofv, bhhh.n_iterations, exact.ofv, exact.n_iterations, auto.ofv, auto.n_iterations
+    );
+    for (name, r) in [("exact", &exact), ("auto", &auto)] {
+        assert!(r.ofv.is_finite(), "{name} OFV must be finite");
+        assert!(
+            r.ofv <= bhhh.ofv + 0.1,
+            "{name} OFV {} must not be worse than BHHH {}",
+            r.ofv,
+            bhhh.ofv
+        );
+        assert!(
+            3 * r.n_iterations < 2 * bhhh.n_iterations,
+            "{name} used {} outer iterations, BHHH {}: the exact Hessian was not served",
+            r.n_iterations,
+            bhhh.n_iterations
+        );
+    }
+}

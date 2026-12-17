@@ -564,6 +564,8 @@ When `covariance = true`, ferx-core computes the variance-covariance matrix of t
 - **Relative standard errors (%RSE)** for assessing estimation precision
 - **Omega SEs** via delta method from the Cholesky parameterization
 
+The analytic R-matrix shares one row-by-row pass across all of its directions on the Gaussian diagonal-error rows of FOCE, FOCEI, Laplace and AGQ, and, since [#3638](https://github.com/FeRx-NLME/ferx-core/issues/3638), on M3-censored rows under every one of these except plain FOCE (whose censored rows read the marginal variance, not a row-local term). IIV on residual error (`iiv_on_ruv`) takes it under FOCEI and the Gauss-Newton-anchor Laplace, without censored rows: the rows gain a lane for the residual random effect. The standard errors agree, to rounding, with those of the general path, which covers the remaining residual-error classes.
+
 ### Which stage runs it, and when it does not run at all {#which-stage-runs-the-covariance-step}
 
 In a method chain the covariance step runs **once**, on the last stage that estimates — a trailing evaluation-only stage (`imp_eval_only`, `agq_eval_only`) reads out a likelihood at fixed parameters and does not take ownership of it. Recomputing the step after every stage would pay for it several times over for one reported result ([#615](https://github.com/FeRx-NLME/ferx-core/issues/615)).
@@ -1230,6 +1232,16 @@ that grows with the node grid, while the inner work the prediction saves does no
 `pk2_big` at three nodes per effect (243 nodes) it cost 1.5× the work under the exact anchor
 and 1.2× under the Gauss–Newton anchor, for 0.026 and 0.013 OFV, and on the `pk1` AGQ-3 fits
 0.88–1.02× for none.
+
+### Predicted line-search probes {#predicted-line-search-probes}
+
+The built-in BFGS and L-BFGS loops (`Optimizer::Bfgs` and `Optimizer::Lbfgs`, reachable from the
+Rust API only: the model-file keywords `bfgs` and `lbfgs` select NLopt L-BFGS, which this does not
+change) predict the starts of their line-search probes the same way, from the incumbent's
+mode response ([#3638](https://github.com/FeRx-NLME/ferx-core/issues/3638)). The accepted probe's
+modes then start the gradient pass at that step, which adds only the gradient instead of solving
+the same point a second time. A model outside the predictor's scope keeps the previous-mode
+probes, and `FERX_PROBE_PREDICT=0` restores them everywhere.
 
 ### The final inner loop {#final-inner-loop}
 

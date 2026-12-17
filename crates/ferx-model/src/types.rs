@@ -8134,6 +8134,23 @@ pub enum CovarianceStatus {
     SirFallback,
 }
 
+/// Which curvature the `trust_region` outer optimizer builds its quadratic model from
+/// (`[fit_options] trust_region_hessian`, #3638).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrustRegionHessian {
+    /// BHHH `4 Σ dᵢdᵢᵀ` from the per-subject total derivatives (default). Always positive
+    /// semi-definite, free, but rank at most the number of subjects.
+    #[default]
+    Bhhh,
+    /// The exact observed-information Hessian of the objective the covariance step builds
+    /// from the adjoint; falls back to BHHH at any point where it is out of scope or not
+    /// finite.
+    Exact,
+    /// The exact Hessian where BHHH is rank-deficient (fewer subjects than free parameters,
+    /// or an ill-conditioned outer product), BHHH elsewhere.
+    Auto,
+}
+
 /// What to do when the covariance step produces a non-positive-definite Hessian.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CovarianceFallback {
@@ -8353,6 +8370,12 @@ pub enum WarningCode {
     /// One or more parameter pairs are highly correlated in the covariance —
     /// over-parameterization / non-identifiability.
     HighCorrelation,
+    /// One or more combinations of log-scaled THETAs have a standard error above 1 on the
+    /// log scale in the covariance: the data do not determine them to within a factor of
+    /// `e` (#3657). Names the THETAs that make up each such combination and the remedies
+    /// (fix, reparameterize, replace a fast process by its limit, or change the design).
+    /// Distinct from [`WarningCode::InflatedRse`], which grades each THETA alone.
+    PracticallyUnidentifiable,
     /// Dataset-quality issue (missing DV, ADDL/II, non-positive DV, …).
     DataQuality,
     /// Omega structure caveat (a block pairing ETAs with no closed-form
@@ -8467,6 +8490,7 @@ impl WarningCode {
             WarningCode::EbeNotStationary => "ebe_not_stationary",
             WarningCode::InflatedRse => "inflated_rse",
             WarningCode::HighCorrelation => "high_correlation",
+            WarningCode::PracticallyUnidentifiable => "practically_unidentifiable",
             WarningCode::DataQuality => "data_quality",
             WarningCode::OmegaStructure => "omega_structure",
             WarningCode::GradientFallback => "gradient_fallback",
@@ -9008,6 +9032,8 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // claims it first, by arm order. Anchoring this one at the start is not what keeps
         // it out (#2402 review r2).
         (WarningSeverity::Warning, WarningCode::BoundaryEstimate)
+    } else if lower.starts_with("practically unidentifiable") {
+        (WarningSeverity::Warning, WarningCode::PracticallyUnidentifiable)
     } else if lower.contains("relative standard error") {
         (WarningSeverity::Warning, WarningCode::InflatedRse)
     } else if lower.contains("highly correlated") {
@@ -11348,6 +11374,9 @@ pub struct FitOptions {
     /// Maximum Steihaug CG iterations (trust-region only). `None` (default):
     /// `ceil(sqrt(n_params)).clamp(5, n_params)`; `Some(50)` recovers the old fixed budget.
     pub steihaug_max_iters: Option<usize>,
+    /// Curvature of the trust-region quadratic model (trust-region only, #3638). Default
+    /// [`TrustRegionHessian::Bhhh`].
+    pub trust_region_hessian: TrustRegionHessian,
     /// Use detected mu-referencing to centre ETA starting points (default `true`).
     pub mu_referencing: bool,
     /// Rayon worker threads for the per-subject parallel loops. `None` / `Some(0)`: the
@@ -11580,6 +11609,7 @@ impl Default for FitOptions {
             npde_seed: None,
             npde_match: None,
             steihaug_max_iters: None,
+            trust_region_hessian: TrustRegionHessian::Bhhh,
             mu_referencing: true,
             threads: None,
             n_starts: 1,
@@ -12776,6 +12806,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "outer_xtol",
             "outer_ftol",
             "steihaug_max_iters",
+            "trust_region_hessian",
             "global_search",
             "global_maxeval",
             "stagnation_guard",
@@ -12798,6 +12829,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "outer_xtol",
             "outer_ftol",
             "steihaug_max_iters",
+            "trust_region_hessian",
             "global_search",
             "global_maxeval",
             "stagnation_guard",
@@ -12821,6 +12853,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "outer_xtol",
             "outer_ftol",
             "steihaug_max_iters",
+            "trust_region_hessian",
             "global_search",
             "global_maxeval",
             "stagnation_guard",
@@ -12853,6 +12886,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "outer_xtol",
             "outer_ftol",
             "steihaug_max_iters",
+            "trust_region_hessian",
             "global_search",
             "global_maxeval",
             "stagnation_guard",

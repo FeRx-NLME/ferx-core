@@ -121,9 +121,10 @@ pub(crate) use postfit::{
     held_guard_coordinates, high_correlation_warning, inflated_rse_warning, integrates_odes,
     is_last_estimating_stage, kappa_shrinkages, kappa_weight_typicals, keep_gn_zero_eta_warning,
     mcem_marginal_warning, mcem_settling_warning, name_nonfinite_subjects, non_fit_diagnostics,
-    nonfinite_objective_warning, ode_solver_diagnostics_warning, probe_nlopt_algorithms,
-    profiled_bound_report, rebuild_warnings_structured, refresh_held_at_bound_report,
-    refresh_profiled_bound_report, report_resolved_levels, resolve_covariance_status,
+    nonfinite_objective_warning, ode_solver_diagnostics_warning,
+    practically_unidentifiable_warning, probe_nlopt_algorithms, profiled_bound_report,
+    rebuild_warnings_structured, refresh_held_at_bound_report, refresh_profiled_bound_report,
+    refresh_se_derived_warnings, report_resolved_levels, resolve_covariance_status,
     resolve_sir_fallback, runaway_guard_warning_for, sir_unavailable_warning, solver_stats_scope,
     stalled_at_init_warning, with_solver_stats, ContributionSource, SolverStatsPhase,
 };
@@ -307,6 +308,10 @@ mod bloq_scope_tests;
 #[cfg(test)]
 #[path = "tests/no_scored_observations_tests.rs"]
 mod no_scored_observations_tests;
+
+#[cfg(test)]
+#[path = "tests/practically_unidentifiable_tests.rs"]
+mod practically_unidentifiable_tests;
 
 #[cfg(test)]
 #[path = "tests/tests.rs"]
