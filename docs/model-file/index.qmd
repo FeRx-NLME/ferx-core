@@ -22,15 +22,18 @@ Response data without drug concentrations? See [K-PD Models](kpd.qmd).
 | `[odes]` | If ODE | ODE right-hand-side equations |
 | `[adaptive_dosing]` | No | Feedback / TDM dose controller for `simulate()` |
 | `[covariates]` | No | Declare which data columns are covariates (and how they interpolate) |
+| `[covariate_model]` | No | Declarative covariate–parameter relationships ([Covariate model](covariate-model.qmd)) |
 | `[covariate_nn NAME]` | No | Neural-network covariate model (needs `--features nn`) |
 | `[data]` | No | Point at the dataset CSV (`$DATA` equivalent); overridden by an explicit CLI/R path |
 | `[data_selection]` | No | Row/subject filters applied to the dataset |
 | `[derived]` | No | Post-hoc derived quantities written to sdtab |
 | `[diffusion]` | No | SDE diffusion terms |
+| `[eta_shape]` | No | Box-Cox / heavy-tailed / John-Draper transforms of an ETA ([Random-effect shapes](eta-shape.qmd)) |
 | `[fit_options]` | No | Configure estimation method and optimizer |
 | `[initial_conditions]` | No | Non-zero compartment initial amounts |
 | `[mixture]` | No | Mixture (subpopulation) model |
 | `[output]` | No | Extra sdtab output columns |
+| `[priors]` | No | Priors imported from a previous fit (`from_fit = <path>`); per-parameter priors go on the `[parameters]` line ([Parameter priors](../estimation/priors.qmd#model-updating-a-prior-from-a-previous-fit)) |
 | `[scaling]` | No | Compartment scaling / observation readouts |
 | `[simulation]` | No | Define a simulation trial design |
 | `[binary_model]` | No | Binary / logistic endpoint (needs `--features survival`) |

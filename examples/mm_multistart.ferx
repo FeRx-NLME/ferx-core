@@ -7,9 +7,9 @@
 # will often land on a local minimum with Vmax and Km both inflated relative to
 # the true values (Vmax ≈ 3.5 mg/h, Km ≈ 5.5 mg/L).
 #
-# n_starts = 8 runs 8 parallel fits from perturbed starting points (the same
-# wall-clock time as one run on an 8-core machine) and returns the converged
-# result with the lowest OFV.  Set multi_start_seed to reproduce a specific
+# n_starts = 8 runs 8 parallel fits from perturbed starting points and returns
+# the converged result with the lowest OFV. The starts share one thread pool, so
+# on 8 threads this takes about 5x the wall time of a single start.  Set multi_start_seed to reproduce a specific
 # set of perturbations.
 #
 # Data: data/mm_sparse.csv  (simulate with --simulate, or use the [simulation]

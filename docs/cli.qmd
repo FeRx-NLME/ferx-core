@@ -15,10 +15,15 @@ ferx <model.ferx> --simulate          [--output <run.fitrx>]
 ferx check <model.ferx> [--data <data.csv>] [--json]
 ferx summary <run.fitrx> [<run2.fitrx> ...]
 ferx bootstrap <model.ferx> [--data <data.csv>] [--samples N] [--seed N] [--stratify-on COL]
+ferx gam <model.ferx> --data <data.csv> [--no-fit]   # or: ferx gam --from-fit <run.fitrx>
+ferx export-dcm <run.fitrx> [-o <out.ferx>]          # or: <model.ferx> --fit <run.fitrx|run.json>
 ferx covsearch <search.ferxsearch> [--directory DIR] [--threads N] [--resume]
 ferx modelsearch <search.ferxsearch> [--directory DIR] [--threads N] [--resume]
 ferx globalsearch <search.ferxsearch> [--directory DIR] [--threads N] [--resume] [--reuse-from DIR]
 ferx ruvsearch <search.ferxsearch> [--directory DIR] [--threads N] [--resume]
+ferx iivsearch <search.ferxsearch> [--directory DIR] [--threads N] [--resume]
+ferx iovsearch <search.ferxsearch> [--directory DIR] [--threads N] [--resume]
+ferx amd <search.ferxsearch> [--directory DIR] [--threads N] [--resume]
 ferx allometry <model.ferx> --data <data.csv> [--covariate WT] [--reference 70] [--estimate]
 ferx --help                    # or -h; also: ferx check --help, ferx summary --help,
                                # ferx bootstrap --help, ferx covsearch --help
@@ -208,6 +213,48 @@ every model under `models/`, plus one journalled runner directory per step,
 so `--resume` picks an interrupted search up where it stopped. See
 [Residual-error search](tools/ruvsearch.qmd).
 
+### Variability-Structure Search (`iivsearch`)
+
+```bash
+ferx iivsearch warfarin.ferxsearch --directory warfarin-iivsearch --threads 8
+```
+
+Pharmpy's `iivsearch`: a search over which individual parameters carry an η
+and how their omegas are blocked, driven by a [`.ferxsearch` file](tools/search.qmd)
+whose `IIV?` and `COVARIANCE?` statements are the space and whose `[iivsearch]`
+section picks the algorithm for each of its two stages (the number of η, then
+the block structure). Candidates are ranked on the BIC(iiv) by default; the
+input is returned when it ranks better than the final model. Writes
+`models.csv`, `final.ferx`, `final-fit.yaml` and every candidate under
+`models/`, plus one journalled runner directory per step, so `--resume` picks an
+interrupted search up where it stopped. See
+[Variability-structure search](tools/iivsearch.qmd).
+
+### Inter-Occasion Variability Search (`iovsearch`)
+
+```bash
+ferx iovsearch warfarin.ferxsearch --directory warfarin-iovsearch --threads 8
+```
+
+Pharmpy's `iovsearch`: tries a κ on every candidate parameter, then removes
+every proper subset of those κ, then every subset of the η beside a κ, ranked on
+the BIC(random) by default. The base model must declare `iov_column` in
+`[fit_options]`. Output and `--resume` as for `iivsearch`. See
+[Inter-occasion variability search](tools/iovsearch.qmd).
+
+### Automatic Model Development (`amd`)
+
+```bash
+ferx amd warfarin.ferxsearch --directory warfarin-amd --threads 8
+```
+
+Pharmpy's `amd`: runs the structural, IIV, residual, IOV, allometry and
+covariate searches one after another from one `.ferxsearch` file, each step
+starting from the model the previous one selected. An `[amd]` section sets the
+order (`strategy`), the retries and the steps to `skip`. Writes `steps.csv`,
+`candidates.csv`, `final.ferx`, `final-fit.yaml` and one directory per step. See
+[Automatic model development](tools/amd.qmd).
+
 ### Allometric Scaling (`allometry`)
 
 ```bash
@@ -219,6 +266,20 @@ ferx allometry search.ferxsearch                         # ALLOMETRY(WT, 70) in 
 Adds the allometric convention to the base model as `[covariate_model]` lines
 and fits the base and the scaled model side by side. Options on the
 [covariate search page](tools/covsearch.qmd#allometry).
+
+### Export a Deep Compartment Model (`export-dcm`)
+
+```bash
+ferx export-dcm run.fitrx -o run-analytic.ferx
+ferx export-dcm warfarin_dcm.ferx --fit run.json
+```
+
+Writes a fitted model with `[covariate_nn]` blocks out as an ordinary model:
+each network becomes plain `[individual_parameters]` equations at the fitted
+weights, and every other parameter is written at the fit's estimate. The fit
+must be a `.fitrx` bundle or a `--output-format json` fit file (the YAML report
+rounds the weights). See
+[Exporting a fitted DCM](model-file/covariate-nn.qmd#exporting-a-fitted-dcm).
 
 ### Validate without Fitting (`check`)
 
@@ -524,7 +585,7 @@ same text to stderr and exit `1`/`2`).
 The first argument is either a tool (`covsearch`, `bootstrap`, …) or the model
 to fit, decided in this order:
 
-1. a tool name (`check`, `summary`, `bootstrap`, `gam`, `covsearch`,
+1. a tool name (`check`, `summary`, `bootstrap`, `gam`, `export-dcm`, `covsearch`,
    `allometry`, `modelsearch`, `ruvsearch`, `iivsearch`, `iovsearch`, `amd`,
    `globalsearch`) runs that tool — these names are reserved, so a *file*
    called `check` in the working directory is not reachable as a model under
