@@ -1833,6 +1833,10 @@ fn a_pathway_fraction_out_of_range_only_at_a_dose_into_another_compartment_is_no
 /// **#1574 row 4.** `WT = −0.1` at a dose 2 into `central`: each fraction is in range
 /// (`FR1 = 0.5`, `FR2 = 0.4`) but they sum to 0.9. Never read, so not rejected, and
 /// bit-identical to the control. Dies if the Σ is accumulated over unfiltered forcings.
+///
+/// Row 3 dominates this row: every mutation that reddens it reddens row 3 too (M2, M3
+/// measured), because any `FR1` outside `(0, 1]` beside `FR2 = 0.4` also misses Σ = 1.
+/// No fixture separates them. This row is kept to pin the Σ path on in-range fractions.
 #[test]
 fn pathway_fractions_not_summing_to_one_only_at_a_dose_into_another_compartment_are_not_rejected() {
     let model = parse_full_model(TV_COV_PARALLEL_DEPOT_MODEL)
