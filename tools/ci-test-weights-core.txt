@@ -10,7 +10,7 @@
 # runs averaged (an entry absent from a run counting as 0). Binaries under 3 s
 # and `lib:` lines under 1 s are omitted. `ci-weights-refresh.yml` runs it weekly.
 1111 <unit>
-596 eta_density_fit
+250 eta_density_fit
 108 wide_ode_nonmem_anchor
 74 saem_covariate_mu_ref
 71 ode_switch_unobserved_state

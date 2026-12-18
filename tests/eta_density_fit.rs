@@ -988,7 +988,12 @@ fn copula_family_fits(focei_iters: usize) {
 /// fit is `a_block_t_copula_fits_under_focei`, slow-gated.
 /// Dies under: FOCEI refusing the t block, scoring it as Gaussian (ν = 4 equal to it), or
 /// dropping or mis-scaling the t term (ν = 100 not near it).
+/// Slow-gated (#3665): every subject's compiled plan fails on this model (#3664), so the
+/// three objectives run on finite differences. CI measured 906 s of its own time on one
+/// per-PR shard and under 290 s on another, over the 600 s per-test limit. Move it back
+/// to the per-PR tier once #3664 keeps the model on the plan.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn focei_scores_a_block_t_copula() {
     let (_, pop) = model_and_data();
     let once = FitOptions { outer_maxiter: 0, ..short(EstimationMethod::FoceI, true) };
