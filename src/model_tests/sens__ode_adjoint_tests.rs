@@ -15938,3 +15938,77 @@ fn dose_clocks_after_a_restart_match_reconverged_fd() {
         assert!(worst < 5e-7, "{label}: {worst:.2e}");
     }
 }
+
+// ---- the directional layout with dense seeds (Laplace contracted second order) ------------
+
+/// At the directional layout `th` over `n` directions, η seeded along the columns of `v`
+/// (tangent `r` of η_k is `v[r][k]`): each row's value, `G·v_r` and `v_rᵀ Q v_r` lanes must equal
+/// the packed second-order layout's, contracted with `v`. Returns the worst relative gap, over
+/// the value, tangent and curvature lanes.
+fn dense_th_gap(model: &CompiledModel, s: &Subject, eta: &[f64]) -> f64 {
+    use crate::sens::num::vm::Layout;
+    let n = eta.len();
+    let theta = &model.default_params.theta;
+    let l2 = Layout { n: n as u16, m: (n * (n + 1) / 2) as u16, th: false, wide: false, tan: 0 };
+    let th = Layout { n: n as u16, m: n as u16, th: true, wide: false, tan: 0 };
+    let (plan, du2, _) = plan_forward(model, s, None, theta, eta, l2).expect("layout2 served");
+    // Dense, non-orthogonal directions with every entry live.
+    let v: Vec<Vec<f64>> = (0..n)
+        .map(|r| (0..n).map(|k| ((3 * r + 2 * k + 1) as f64).sin() + 0.3).collect())
+        .collect();
+    let l = th.lanes();
+    let mut u = vec![0.0; n * l];
+    for k in 0..n {
+        u[k * l] = eta[k];
+        for r in 0..n {
+            u[k * l + 1 + r] = v[r][k];
+        }
+    }
+    let mut p = vec![0.0; theta.len() * l];
+    for (j, &t) in theta.iter().enumerate() {
+        p[j * l] = t;
+    }
+    let n_obs = s.observations.len();
+    let mut du = vec![0.0; (n_obs + 1) * l];
+    assert!(plan.forward_layout(th, &u, &p, &mut du).is_some(), "th forward served");
+    let (lw, tri) = (l2.lanes(), |a: usize, b: usize| a.max(b) * (a.max(b) + 1) / 2 + a.min(b));
+    let mut worst = 0.0f64;
+    for j in 0..n_obs {
+        let row2 = &du2[j * lw..(j + 1) * lw];
+        let rowt = &du[j * l..(j + 1) * l];
+        let mut gap = |got: f64, want: f64| {
+            assert!(got.is_finite() && want.is_finite());
+            worst = worst.max((got - want).abs() / (1.0 + want.abs()));
+        };
+        gap(rowt[0], row2[0]);
+        for r in 0..n {
+            let g: f64 = (0..n).map(|a| row2[1 + a] * v[r][a]).sum();
+            let h: f64 = (0..n)
+                .flat_map(|a| (0..n).map(move |b| (a, b)))
+                .map(|(a, b)| v[r][a] * v[r][b] * row2[1 + n + tri(a, b)])
+                .sum();
+            gap(rowt[1 + r], g);
+            gap(rowt[1 + n + r], h);
+        }
+    }
+    worst
+}
+
+#[test]
+fn th_layout_with_dense_seeds_matches_the_packed_second_order_lanes() {
+    let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let closed = tight(parse_model_string(ONE_CPT_ORAL).unwrap());
+    let sc = subject(&closed, doses(), &TIMES, &[0.1, -0.05, 0.03]);
+    let ode = tight(parse_model_string(ADDITIVE_FOUR_ETA).unwrap());
+    let so = subject(&ode, doses(), &TIMES, &[0.1, -0.05, 0.03, 0.02]);
+    let iov = tight(parse_model_string(ODE_IOV).unwrap());
+    let si = iov_subject(&iov);
+    for (label, m, s, n) in
+        [("closed form", &closed, &sc, 3), ("ODE", &ode, &so, 4), ("IOV ODE", &iov, &si, 8)]
+    {
+        let eta: Vec<f64> = (0..n).map(|k| 0.04 * (k as f64 + 1.0) - 0.07).collect();
+        let worst = dense_th_gap(m, s, &eta);
+        eprintln!("th dense seeds, {label}: worst gap {worst:.2e}");
+        assert!(worst < 1e-9, "{label}: {worst:.2e}");
+    }
+}
