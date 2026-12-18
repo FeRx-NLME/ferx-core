@@ -116,6 +116,15 @@ fn laplace_mode_nll_reuse_enabled() -> bool {
     })
 }
 
+/// Escape hatch for A/B timing and parity: `FERX_NO_AGQ_PLANNED_NLL_REUSE=1` makes the value
+/// path re-predict every node instead of taking the score pass's objective.
+fn planned_nll_reuse_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("FERX_NO_AGQ_PLANNED_NLL_REUSE").map(|v| v != "1").unwrap_or(true)
+    })
+}
+
 /// Hard cap on the tensor-grid size `n_agq^n_eta`, enforced at model-check time by
 /// [`crate::api::check_model_options`]. The tensor rule costs one full likelihood
 /// evaluation per node per subject per outer iteration, so the grid — not the node count —
@@ -513,6 +522,7 @@ pub(crate) fn agq_subject_nll(
         schedule,
         None,
         None,
+        None,
     )
 }
 
@@ -541,7 +551,7 @@ fn agq_subject_evaluate(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, stack: &Stack,
     b_hat: &[f64], nodes: &[f64], log_weights: &[f64], anchor: HessianAnchor,
     schedule: Option<&pk::event_driven::EventSchedule>, terminal_hessian: Option<&DMatrix<f64>>,
-    terminal_mode_nll: Option<f64>,
+    terminal_mode_nll: Option<f64>, planned_nll: Option<f64>,
 ) -> f64 {
     let d = stack.d();
     let mut scratch = pk::EventPkParams::with_capacity_for(subject);
@@ -553,6 +563,12 @@ fn agq_subject_evaluate(
     // product is the single empty node — but there is no Σ to factor, so short-circuit.)
     if d == 0 {
         return stack.nll_at(model, subject, params, b_hat, &mut scratch, schedule);
+    }
+
+    // The score pass's plan scored this very grid (anchor, nodes, weights): its objective is
+    // the value, with no second prediction of every node. One node keeps its own fast path.
+    if let Some(nll) = planned_nll.filter(|_| nodes.len() > 1 && planned_nll_reuse_enabled()) {
+        return nll;
     }
 
     let h = matches!(anchor, HessianAnchor::Exact)
@@ -734,6 +750,7 @@ pub(crate) fn agq_subject_term_with_work(
         schedule,
         terminal.and_then(|t| t.0.as_ref()),
         terminal.map(|t| t.1),
+        None,
     )
 }
 
@@ -818,6 +835,7 @@ fn agq_population_nll_impl(
             schedule,
             terminal_work.and_then(|all| all[i].0.as_ref()),
             terminal_work.map(|all| all[i].1),
+            None,
         )
     });
     per_subject.iter().sum()
@@ -952,6 +970,8 @@ fn agq_population_evaluate_impl(
                 schedule,
                 mode.hessian.as_ref(),
                 terminal_work.map(|all| all[i].1),
+                // The score pass scored the grid at this mode already.
+                score.is_some().then_some(mode.objective).flatten(),
             );
             (nll, score, mode)
         });

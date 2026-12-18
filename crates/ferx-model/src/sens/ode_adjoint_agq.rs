@@ -518,6 +518,9 @@ fn agq_planned_over(
     let out =
         packed_gradient(model, template, params, x.len(), &theta_adj, &psi_of, &pr, &om, so, pv);
     if let Some(o) = eta_dx {
+        // The objective the plan scored at this pass's `η̂`, over the nodes it kept: the value
+        // `agq_subject_evaluate` would otherwise re-predict every node for.
+        o.objective = Some(kr.value(0)).filter(|a| a.is_finite());
         o.eta_dx = None;
         o.hessian = (o.want_hessian && at_mode)
             .then(|| h_inner.clone())

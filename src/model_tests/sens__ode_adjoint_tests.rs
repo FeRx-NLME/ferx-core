@@ -4804,6 +4804,67 @@ fn runtime_declined_subject_is_served_exactly(n_agq: usize) {
 
 const SERVED_TOL: f64 = 1e-2;
 
+/// The fused outer-loop evaluation takes each subject's value from the score pass's plan (its
+/// nodes are predicted once), not from `agq_terms`' second walk of the grid. At the EBE, under
+/// both anchors and on both engines, that value is production's standalone objective
+/// (`agq_subject_objective_anchored`, which re-predicts every node) to round-off.
+#[test]
+fn the_fused_agq_value_is_the_plans_objective() {
+    use crate::types::{EstimationMethod, FitOptions, HessianAnchor, Population};
+    let mut worst = 0.0f64;
+    for src in [ONE_CPT_ORAL, ONE_CPT_ORAL_ODE] {
+        let one = parse_model_string(src).unwrap();
+        let s = subject(
+            &one,
+            vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+            ],
+            &TIMES,
+            &[0.1, -0.05, 0.2],
+        );
+        let params = &one.default_params;
+        let x = pack_params(params);
+        let population = Population {
+            subjects: vec![s.clone()],
+            covariate_names: Vec::new(),
+            dv_column: "DV".into(),
+            input_columns: Vec::new(),
+            exclusions: None,
+            warnings: Vec::new(),
+        };
+        let eta = ebe_for(&one, &s, params, 1e-12, true);
+        let bounds = crate::estimation::parameterization::compute_bounds(params);
+        for (anchor, exact) in [(HessianAnchor::GaussNewton, false), (HessianAnchor::Exact, true)] {
+            // The score pass's anchor is the options' (`hessian_anchor`): FOCEI's is Gauss-Newton.
+            let method = if exact { EstimationMethod::Laplace } else { EstimationMethod::FoceI };
+            let options = FitOptions { method, n_agq: 3, ..FitOptions::default() };
+            assert_eq!(options.hessian_anchor(), anchor);
+            let fused = crate::estimation::agq::agq_population_evaluate(
+                &one,
+                &population,
+                params,
+                params,
+                &x,
+                &[eta.clone()],
+                &[Vec::new()],
+                &bounds,
+                &options,
+                3,
+                anchor,
+                false,
+                None,
+            );
+            let standalone = agq_prod(&one, &s, params, eta.as_slice(), 3, exact);
+            assert!(standalone.is_finite() && standalone < 1e19);
+            let rel = (fused.nll - standalone).abs() / (1.0 + standalone.abs());
+            worst = worst.max(rel);
+            assert!(rel < 1e-9, "exact = {exact}: {} vs {standalone}: {rel:.2e}", fused.nll);
+        }
+    }
+    eprintln!("fused vs standalone AGQ value, worst rel {worst:.3e}");
+}
+
 /// #2713: a FOCEI gradient declined at its mode system says so. Off the mode, on a grid
 /// point where the exact `H` is indefinite (`laplace_serves_the_prior_precision_anchor_fallback`'s
 /// search), `mode_solve` declines and the pass sets `mode_system_declined`, with the mode
