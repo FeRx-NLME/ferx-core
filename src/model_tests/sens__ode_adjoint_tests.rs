@@ -4892,6 +4892,7 @@ fn the_fused_agq_value_is_the_plans_objective() {
             let standalone = agq_prod(&one, &s, params, eta.as_slice(), 3, exact);
             assert!(standalone.is_finite() && standalone < 1e19);
             let rel = (fused.nll - standalone).abs() / (1.0 + standalone.abs());
+            assert!(rel.is_finite());
             worst = worst.max(rel);
             assert!(rel < 1e-9, "exact = {exact}: {} vs {standalone}: {rel:.2e}", fused.nll);
         }
