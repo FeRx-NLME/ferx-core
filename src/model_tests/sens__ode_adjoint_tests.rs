@@ -4804,6 +4804,40 @@ fn runtime_declined_subject_is_served_exactly(n_agq: usize) {
 
 const SERVED_TOL: f64 = 1e-2;
 
+/// A node forward past the memory budget is run again at its reverse instead of kept: the
+/// gradient is the one the all-kept run gives, bit for bit (the forward is deterministic), under
+/// both anchors on both engines. With the budget at 0 every node reruns; the default keeps all
+/// of this grid's.
+#[test]
+fn agq_node_forwards_past_the_budget_rerun_to_the_same_gradient() {
+    for src in [ONE_CPT_ORAL, ONE_CPT_ORAL_ODE] {
+        let one = parse_model_string(src).unwrap();
+        let s = subject(
+            &one,
+            vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+            ],
+            &TIMES,
+            &[0.1, -0.05, 0.2],
+        );
+        let params = &one.default_params;
+        let x = pack_params(params);
+        let eta = ebe_for(&one, &s, params, 1e-12, true);
+        for exact in [false, true] {
+            let obj = Objective::Agq { n_agq: 3, exact };
+            let kept = subject_adjoint_gradient(&one, &s, params, &x, eta.as_slice(), obj)
+                .expect("served");
+            let rerun = {
+                let _b = ferx_model::sens::ode_provider::adjoint::NodeLogBudget::new(0);
+                subject_adjoint_gradient(&one, &s, params, &x, eta.as_slice(), obj).expect("served")
+            };
+            assert!(kept.iter().all(|v| v.is_finite()) && kept.iter().any(|v| *v != 0.0));
+            assert_eq!(kept, rerun, "exact = {exact}");
+        }
+    }
+}
+
 /// The fused outer-loop evaluation takes each subject's value from the score pass's plan (its
 /// nodes are predicted once), not from `agq_terms`' second walk of the grid. At the EBE, under
 /// both anchors and on both engines, that value is production's standalone objective

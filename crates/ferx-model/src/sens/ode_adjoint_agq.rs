@@ -22,8 +22,33 @@ use crate::sens::num::{log_sum_exp, wsum3};
 /// A quadrature node's plan forward, kept for its one reverse.
 type Fwd = (PlanArc, std::sync::Arc<kj_fwd::Fwd>);
 /// Per node: its rows (the predictions, or an SDE's filter rows: predictions then variances)
-/// and the plan forward that produced them.
-type Node = (Vec<f64>, Fwd);
+/// and the plan forward that produced them, `None` once the subject's forwards outgrew
+/// [`NODE_LOG_BUDGET`] (the reverse then runs the node's forward again, [`node_forward`]).
+type Node = (Vec<f64>, Option<Fwd>);
+
+/// The bytes of node forwards one subject keeps for their reverses. The kernel reverse needs
+/// every node's value before any node's adjoint is known (the log-sum-exp weights), so the
+/// forwards cannot be reversed as they are made; those past this budget are run again at their
+/// reverse instead, which bounds the memory by the budget, not the grid (up to
+/// `MAX_AGQ_GRID` nodes). A closed-form node forward holds about 0.4 KB (4 effects), so such
+/// grids keep every one; the budget bites on ODE subjects with long solves.
+pub(super) const NODE_LOG_BUDGET: usize = 32 << 20;
+
+/// A node's plan forward at `b`: its rows, the plan, and the forward. An SDE subject's rows are
+/// its filter's (predictions, then variances), one plan over θ then σ (#1285).
+#[allow(clippy::too_many_arguments)]
+fn node_forward(
+    model: &CompiledModel, subject: &Subject,
+    lay: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64], sigma: &[f64],
+    sde: bool, mode_plan: Option<&PlanArc>, b: &[f64],
+) -> Option<(Vec<f64>, Fwd)> {
+    let (plan, du, f) = if sde {
+        plan_forward_in(model, subject, lay, theta, Some(sigma), b, Layout::F64)?
+    } else {
+        plan_forward_f64(mode_plan, model, subject, lay, theta, b)?
+    };
+    Some((du, (plan, std::sync::Arc::new(f))))
+}
 
 /// The quadrature (AGQ, Laplace) gradient of a subject through its plans; `None` where a
 /// plan cannot be recorded.
@@ -51,21 +76,16 @@ pub(super) fn agq_planned(
     // `G` itself is never formed.
     let mut nodes: Vec<Node> = Vec::with_capacity(grid.len());
     let mode_plan = mode_fwd.map(|m| &m.0);
+    let mut held_bytes = 0usize;
     for (_, _, b) in grid {
         if n_obs == 0 {
             break;
         }
-        // An SDE subject's node rows are its filter's (predictions, then variances), one
-        // plan over θ then σ (#1285).
-        let rec = || -> Option<Node> {
-            let (plan, du, f) = if var_fwd.is_some() {
-                plan_forward_in(model, subject, lay, theta, Some(sigma), &b[..], Layout::F64)?
-            } else {
-                plan_forward_f64(mode_plan, model, subject, lay, theta, &b[..])?
-            };
-            Some((du, (plan, std::sync::Arc::new(f))))
-        };
-        nodes.push(rec()?);
+        let (du, fwd) =
+            node_forward(model, subject, lay, theta, sigma, var_fwd.is_some(), mode_plan, &b[..])?;
+        held_bytes += fwd.1.bytes();
+        let keep = held_bytes <= super::node_log_budget();
+        nodes.push((du, keep.then_some(fwd)));
     }
     let kept: Vec<usize> = (0..grid.len()).collect();
     let mut run = |keep: &[usize]| {
@@ -303,11 +323,30 @@ fn agq_planned_over(
     let mut theta_nodes = vec![0.0; n_cols];
     if n_nodes_b > 0 {
         let mut seed = vec![0.0; n_out];
-        for (j, (_, (plan, ff))) in nodes.iter().enumerate() {
+        for (j, (_, held_fwd)) in nodes.iter().enumerate() {
             let du: Vec<f64> = node_f[j].iter().map(|&l| l.adj(&base[0])).collect();
             if du.iter().all(|&x| x == 0.0) {
                 continue;
             }
+            // A forward past the budget is run again here and dropped with its reverse.
+            let rerun;
+            let (plan, ff) = match held_fwd {
+                Some((plan, ff)) => (plan, ff),
+                None => {
+                    rerun = node_forward(
+                        model,
+                        subject,
+                        lay,
+                        theta,
+                        sigma,
+                        sde,
+                        mode_fwd.map(|m| &m.0),
+                        &grid[j].2,
+                    )?
+                    .1;
+                    (&rerun.0, &rerun.1)
+                }
+            };
             let (mut ub, mut pb) = (vec![0.0; n], vec![0.0; plan.n_theta()]);
             if !plan.reverse_from(ff, Layout::F64, 1, &mut ub, &mut pb, &du) {
                 return None;
