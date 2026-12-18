@@ -247,12 +247,37 @@ pub(super) fn gamma_shim(
                     (1, $i, $j) => sh::<1, $i, $j>,
                     (2, $i, $j) => sh::<2, $i, $j>,
                 )*
-                // Past third order: `NaN` (`Bivariate::partial`).
-                _ => sh::<0, 4, 0>,
+                // Past fourth order: `NaN` (`Bivariate::partial`).
+                _ => sh::<0, 5, 0>,
             }
         };
     }
-    table!(0 0, 1 0, 0 1, 2 0, 1 1, 0 2, 3 0, 2 1, 1 2, 0 3)
+    // Through fourth order, the Laplace / AGQ covariance step's forward over reverse (#3619).
+    table!(0 0, 1 0, 0 1, 2 0, 1 1, 0 2, 3 0, 2 1, 1 2, 0 3, 4 0, 3 1, 2 2, 1 3, 0 4)
+}
+
+#[cfg(test)]
+mod gamma_shim_tests {
+    use crate::stats::special::Bivariate;
+
+    /// Every native partial is the one it names, through fourth order (#3619): the table sent
+    /// each order-4 partial, of any kind, to `P`'s `∂⁴/∂a⁴`, so the Laplace R-matrix of a transit
+    /// or IG model read a wrong partial once that one was finite. Past fourth order, `NaN`.
+    #[test]
+    fn gamma_shim_serves_the_partial_it_names() {
+        let (a, x) = (2.5, 1.7);
+        for kind in [Bivariate::GammaP, Bivariate::GammaQ, Bivariate::TransitSeries] {
+            for o in 0..=4u8 {
+                for i in 0..=o {
+                    let (got, want) =
+                        (super::gamma_shim(kind, i, o - i)(a, x), kind.partial(a, x, i, o - i));
+                    assert!(want.is_finite(), "{kind:?} ({i}, {})", o - i);
+                    assert_eq!(got.to_bits(), want.to_bits(), "{kind:?} ({i}, {})", o - i);
+                }
+            }
+            assert!(super::gamma_shim(kind, 0, 5)(a, x).is_nan(), "{kind:?}: order 5");
+        }
+    }
 }
 
 /// A comparison, producing a condition for [`Inst::Select`]: Rust's (and IEEE's) ordered
