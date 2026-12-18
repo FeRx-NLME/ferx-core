@@ -1345,81 +1345,95 @@ fn per_subject_adjoint<R: Send>(
     }))
 }
 
-/// The slope and the curvature of the OFV along each packed axis in `axes`, exact: `∂OFV/∂x_a`
-/// (the adjoint gradient) and `∂²OFV/∂x_a²` (the R-matrix's diagonal along `axes`, at
-/// `axes.len()` directions per subject), both of [`cov_objective`]'s objective at the **same**
-/// modes, so the pair is one function's first and second derivative. What the #2159
-/// identity-scale pre-flight reads its candidates' Newton step and curvature from.
+/// The step of [`exact_candidate_derivatives`]' gradient difference, as a fraction of the
+/// candidate's own size. Smaller steps lose digits to the inner solve's tolerance, larger ones
+/// to truncation (measured in `identity_exact_derivatives_match_fd_of_the_probed_objective`).
+const CANDIDATE_CURVATURE_STEP: f64 = 0.005;
+
+/// The slope and the curvature of the OFV along each packed axis in `axes` (free θ packed as
+/// themselves): `∂OFV/∂x_a`, the adjoint gradient of [`cov_objective`]'s objective, and
+/// `∂²OFV/∂x_a²`, a central difference of that gradient with the modes re-solved at both
+/// points ([`CANDIDATE_CURVATURE_STEP`]). What the #2159 identity-scale pre-flight reads its
+/// candidates' Newton step and curvature from.
+///
+/// The R-matrix's diagonal would give the curvature without a step, but it compiles every
+/// subject's covariance kernels at the start of the fit, and no later step reuses them: they
+/// set the peak memory of a Laplace fit with IOV and multiple dosing (#3619). The difference
+/// runs the gradient kernels the fit needs anyway. Its re-solves are warm, and it was the
+/// faster of the two at every size tried, up to 344 candidates of a covariate network.
 ///
 /// The modes are re-solved warm from `warm` at `cov_inner_tol`, as the covariance step does
-/// before its own R-matrix: both derivatives assume `∂lᵢ/∂η = 0` at the mode, which a fit's
-/// `inner_tol` only approximates (#2291 review). `None` — and the caller probes instead —
-/// unless every subject converges there and is served exactly, when the exact R-matrix is
-/// switched off (`analytic_cov_hessian = false`), under `gradient = fd`, or on cancel. A
-/// partial sum would be a different objective's derivatives.
+/// before its own R-matrix: the adjoint gradient assumes `∂lᵢ/∂η = 0` at the mode, which a
+/// fit's `inner_tol` only approximates (#2291 review). `None` — and the caller probes instead —
+/// unless every subject converges there and is served exactly, when the analytic covariance
+/// derivatives are switched off (`analytic_cov_hessian = false`), under `gradient = fd`, or on
+/// cancel. A partial sum would be a different objective's derivatives.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exact_candidate_derivatives(
     model: &CompiledModel, population: &Population, template: &ModelParameters, x: &[f64],
     warm: &[DVector<f64>], options: &FitOptions, axes: &[usize],
 ) -> Option<Vec<(f64, f64)>> {
-    use crate::sens::ode_provider::adjoint::{
-        subject_adjoint_cov_diag_with_gradient_at, subject_adjoint_gradient_at,
-    };
+    use crate::sens::ode_provider::adjoint::subject_adjoint_gradient_at;
     if !options.analytic_cov_hessian || warm.len() != population.subjects.len() {
         return None;
     }
     let cov_inner_tol = options.effective_cov_inner_tol(model.uses_closed_form_ltbs_inner());
-    let (_, ehs, _, kaps, all_converged, _) = reconverge_population_checked(
-        x,
-        model,
-        population,
-        template,
-        warm,
-        options,
-        cov_inner_tol,
-        true,
-    );
-    if !all_converged {
-        return None;
-    }
-    let per_subject = per_subject_adjoint(
-        model,
-        population,
-        template,
-        x,
-        &ehs,
-        &kaps,
-        options,
-        |subject, pt, b, objective| {
-            // The diagonal pass forms the total gradient along `axes` itself (#3638); only a
-            // pass that does not (a covariate network's reduced basis) needs the adjoint
-            // gradient's own sweep.
-            let (d, g_axes) =
-                subject_adjoint_cov_diag_with_gradient_at(model, subject, pt, b, objective, axes)?;
-            let g_axes = match g_axes {
-                Some(g) => g,
-                None => {
-                    let g = subject_adjoint_gradient_at(model, subject, pt, b, objective)?;
-                    axes.iter().map(|&a| g.get(a).copied().unwrap_or(f64::NAN)).collect()
-                }
-            };
-            let pairs: Vec<(f64, f64)> = g_axes.into_iter().zip(d).collect();
-            pairs.iter().all(|(g, h)| g.is_finite() && h.is_finite()).then_some(pairs)
-        },
-    )?;
-    if crate::cancel::is_cancelled(&options.cancel) {
-        return None;
-    }
-    // In subject order, so the sum does not depend on the thread count.
-    let mut acc = vec![(0.0, 0.0); axes.len()];
-    for pairs in per_subject {
-        for (a, (g, h)) in acc.iter_mut().zip(pairs?) {
-            // ×2: the per-subject NLL to the OFV (see `analytic_cov_assembly`).
-            a.0 += 2.0 * g;
-            a.1 += 2.0 * h;
+    // The OFV's gradient along `axes` at `x`, and the modes it was taken at.
+    let gradient = |x: &[f64], warm: &[DVector<f64>]| {
+        let (_, ehs, _, kaps, all_converged, _) = reconverge_population_checked(
+            x,
+            model,
+            population,
+            template,
+            warm,
+            options,
+            cov_inner_tol,
+            true,
+        );
+        if !all_converged {
+            return None;
         }
-    }
-    Some(acc)
+        let per_subject = per_subject_adjoint(
+            model,
+            population,
+            template,
+            x,
+            &ehs,
+            &kaps,
+            options,
+            |subject, pt, b, objective| {
+                let g = subject_adjoint_gradient_at(model, subject, pt, b, objective)?;
+                axes.iter().map(|&a| g.get(a).copied()).collect::<Option<Vec<f64>>>()
+            },
+        )?;
+        if crate::cancel::is_cancelled(&options.cancel) {
+            return None;
+        }
+        // In subject order, so the sum does not depend on the thread count.
+        let mut sum = vec![0.0; axes.len()];
+        for g in per_subject {
+            // ×2: the per-subject NLL to the OFV (see `analytic_cov_assembly`).
+            sum.iter_mut().zip(g?).for_each(|(s, g)| *s += 2.0 * g);
+        }
+        sum.iter().all(|g| g.is_finite()).then_some((sum, ehs))
+    };
+    let (slope, modes) = gradient(x, warm)?;
+    axes.iter()
+        .zip(&slope)
+        .enumerate()
+        .map(|(c, (&a, &g))| {
+            // Inside the θ's box: the coordinate is the θ itself.
+            let h = CANDIDATE_CURVATURE_STEP * x[a].abs();
+            let lo = (x[a] - h).max(template.theta_lower[a]);
+            let hi = (x[a] + h).min(template.theta_upper[a]);
+            let at = |v: f64| {
+                let mut moved = x.to_vec();
+                moved[a] = v;
+                gradient(&moved, &modes).map(|(g, _)| g[c])
+            };
+            Some((g, (at(hi)? - at(lo)?) / (hi - lo)))
+        })
+        .collect()
 }
 
 /// The packed axes [`analytic_cov_assembly`] differentiates along, when that is fewer than all

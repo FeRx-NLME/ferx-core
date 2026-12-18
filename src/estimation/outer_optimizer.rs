@@ -584,8 +584,8 @@ fn freeze_flat_thetas(
             )
         };
         // The slope and curvature of the penalized objective along each candidate, from the
-        // gradient above and the exact R-matrix's candidate block; `None` (and the probes)
-        // when a subject is outside the recorders' scope.
+        // exact gradient; `None` (and the probes) when a subject is outside the recorders'
+        // scope.
         let exact = |candidates: &[usize]| {
             identity_exact_derivatives(
                 model,
@@ -700,9 +700,9 @@ pub(crate) fn flat_theta_warning(name: &str, val: f64) -> String {
 }
 
 /// Slope and curvature `(∂f/∂x_i, ∂²f/∂x_i²)` of the penalized objective along each
-/// candidate at the start (#2159): exact −2LL derivatives
-/// ([`crate::estimation::covariance::exact_candidate_derivatives`]) plus the penalties'.
-/// `None` when not exactly available (subject out of recorder scope or unconverged, exact
+/// candidate at the start (#2159): the −2LL's, from the exact gradient
+/// ([`crate::estimation::covariance::exact_candidate_derivatives`]), plus the penalties'.
+/// `None` when not available (subject out of recorder scope or unconverged, exact
 /// R-matrix off, or an active NN smoothness penalty — Gauss–Newton Hessian only).
 #[allow(clippy::too_many_arguments)]
 fn identity_exact_derivatives(
@@ -833,7 +833,7 @@ fn identity_theta_scales(
     if !ofv_is_valid(base) {
         return Vec::new();
     }
-    // The same quadratic from exact derivatives at θ₀, when every subject has them: its
+    // The same quadratic from the derivatives at θ₀, when every subject has them: its
     // second difference over the probe spacing is `f″·δ²` and its minimizer is the Newton
     // step `−f′/f″` (#2159 follow-up).
     let exact = exact(&candidates).filter(|d| {
