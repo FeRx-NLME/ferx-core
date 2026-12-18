@@ -11800,6 +11800,22 @@ fn identity_theta_scales_exact_arm() {
         (vec![(0, 1e-3)], 0),
         "scaled by the derivatives: no check"
     );
+    // A free θ whose bounds coincide is no candidate: its neighbour is still decided by the
+    // exact arm, which is asked about the neighbour alone (#3689 review).
+    let pinned = identity_theta_scales(
+        &[-0.01, 1e-3],
+        &[-0.01, -1.0],
+        &[-0.01, 1.0],
+        |_| false,
+        || 50.0,
+        |c: &[usize]| {
+            assert_eq!(c, [1]);
+            Some(vec![(0.0, 205.0)])
+        },
+        |_, _| true,
+        never,
+    );
+    assert_eq!(pinned, vec![(1, 1e-3)]);
     // Falls back to the probes: a quadratic with its minimizer at θ₀ is scaled.
     let f = quadratic_probe(&[1e-3], &[1e-3], 1e6, 1.0, 50.0);
     for (label, answer) in [
@@ -12218,7 +12234,8 @@ fn preflight_decides_identity_scales_from_exact_derivatives_without_probe_solves
 /// difference of the penalized objective with the EBEs re-solved (tight, warm from the
 /// start's modes) at every point. On the issue's warfarin volume, and on
 /// `two_cpt_oral_cov` with one exponent under a tight prior (the penalties' gradient and
-/// curvature both enter) and one without.
+/// curvature both enter) and one without, under FOCEI; and on the volume again under Laplace
+/// with inter-occasion variability, the fit #3619 is about.
 #[test]
 fn identity_exact_derivatives_match_fd_of_the_probed_objective() {
     use crate::parser::model_parser::parse_model_string;
@@ -12232,29 +12249,45 @@ fn identity_exact_derivatives_match_fd_of_the_probed_objective() {
             "theta THETA_WT(0.001, -5.0, 5.0) prior(0.0012, rse = 10%)",
         )
         .replace("theta THETA_CRCL(0.3, 0.01, 5.0)", "theta THETA_CRCL(0.001, -5.0, 5.0)");
-    let opts = FitOptions {
-        method: EstimationMethod::FoceI,
-        interaction: true,
-        optimizer: Optimizer::Bobyqa,
-        threads: Some(1),
-        ..FitOptions::default()
-    };
+    let iov_src = std::fs::read_to_string("examples/warfarin_iov.ferx")
+        .expect("example reads")
+        .replace("theta TVV(10.0, 0.1, 500.0)", "theta TVV(1e-05, -0.0005, 0.0005)")
+        .replace("V  = TVV  * exp", "V  = TVV / 1e-6 * exp");
     let mut worst = (0.0f64, 0.0f64);
     // The FD step per fixture: small against the volume's own size (2% of 1e-5), and for
     // the O(1) exponents large enough that the second difference (f″·h² ≈ 4e-5 for
     // THETA_CRCL) clears the inner solve's 1e-10 tolerance by orders of magnitude.
-    for (label, src, data, candidates, h) in [
-        ("warfarin TVV_S", NEAR_ZERO_V_WARFARIN.to_string(), "data/warfarin.csv", vec![1], 2e-7),
+    let (focei, laplace) = (EstimationMethod::FoceI, EstimationMethod::Laplace);
+    let warfarin = NEAR_ZERO_V_WARFARIN.to_string();
+    for (label, src, (data, occ), method, candidates, h) in [
+        ("warfarin TVV_S", warfarin, ("data/warfarin.csv", None), focei, vec![1], 2e-7),
         (
             "two_cpt_oral_cov, prior on THETA_WT",
             cov_src,
-            "data/two_cpt_oral_cov.csv",
+            ("data/two_cpt_oral_cov.csv", None),
+            focei,
             vec![5, 6],
             1e-3,
         ),
+        (
+            "warfarin_iov TVV, Laplace",
+            iov_src,
+            ("data/warfarin_iov.csv", Some("OCC")),
+            laplace,
+            vec![1],
+            2e-7,
+        ),
     ] {
+        let opts = FitOptions {
+            method,
+            interaction: true,
+            optimizer: Optimizer::Bobyqa,
+            threads: Some(1),
+            ..FitOptions::default()
+        };
         let model = parse_model_string(&src).expect("model parses");
-        let pop = read_nonmem_csv(Path::new(data), None, None).expect("data loads");
+        assert_eq!(model.n_kappa > 0, occ.is_some(), "{label}: the occasions are live");
+        let pop = read_nonmem_csv(Path::new(data), None, occ).expect("data loads");
         let n = pop.subjects.len();
         let params = model.default_params.clone();
         let PackedStart { packed: x, .. } = pack_with_bounds(&params);
@@ -12323,12 +12356,12 @@ fn identity_exact_derivatives_match_fd_of_the_probed_objective() {
         }
     }
     eprintln!("worst relative error: slope {:.2e}, curvature {:.2e}", worst.0, worst.1);
-    // Measured worst on Linux: slope 9.2e-7 (TVV_S) and curvature 1.2e-4 (THETA_CRCL). The
+    // Measured worst on Linux: slope 1.7e-6 (TVV, IOV) and curvature 1.2e-4 (THETA_CRCL). The
     // curvature is a difference of gradients at modes the route reconverges itself, at the
     // covariance tolerance (`cov_inner_tol`, the fit's `inner_tol` = 1e-5 here), against FD
     // re-solved at 1e-10. Its step of 0.5% of θ sits between that tolerance (2.2e-4 on
     // THETA_CRCL at 0.1%) and truncation (8.5e-4 on TVV_S at 2%; both macOS). The decision it
-    // feeds is a factor of 10 on |f′/f″|. ~10× / ~4× headroom. THETA_WT's curvature is the
+    // feeds is a factor of 10 on |f′/f″|. ~6× / ~4× headroom. THETA_WT's curvature is the
     // prior's 2/sd² = 1.39e8, so a dropped penalty Hessian misses by ~100%.
     assert!(worst.0 < 1e-5 && worst.1 < 5e-4, "{worst:?}");
 }
