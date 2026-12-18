@@ -272,9 +272,9 @@ fn warfarin_iov_foce_carries_no_sir_warning() {
 
 /// S4 + S10 on the MBMA BTAV shape, both halves in one test.
 ///
-/// Packed (default): ESS 159.03323565195842 since #3153 (159.03340958544695 from #2549's warm verification legs; 159.03342968405167 from #2549 with #2544; 159.0334071602698 from #2549 alone; 159.03319612992476 from #2544 alone; 159.03323734232006 from #2462; 159.0331768009516 from #2261 PR 2; 159.03317704270248 from #2261 PR 1; 159.03342053931178 from #2093; 143.22 before it), 1.59× the threshold, and no SIR
+/// Packed (default): ESS 159.0333024598569 since #3100 (159.03323565195842 from #3153; 159.03340958544695 from #2549's warm verification legs; 159.03342968405167 from #2549 with #2544; 159.0334071602698 from #2549 alone; 159.03319612992476 from #2544 alone; 159.03323734232006 from #2462; 159.0331768009516 from #2261 PR 2; 159.03317704270248 from #2261 PR 1; 159.03342053931178 from #2093; 143.22 before it), 1.59× the threshold, and no SIR
 /// warning — the closest healthy fixture to the threshold, so moving it to
-/// `sir_resamples` (250) reddens this half. Natural: ESS 43.099372142114724 since #3153 (43.099436650396704 from #2786's last wave; 43.099436598567785 from #2549's warm verification legs; 43.09944471640555 from #2549 with #2544; 43.099435640565254 from #2549 alone; 43.099283326146214 from #2544 alone; 43.09929454157046 from #2462; 43.09925605709212 from #2261; 43.09944242607953 from #2093; 35.19 before it),
+/// `sir_resamples` (250) reddens this half. Natural: ESS 43.099407013202985 since #3100 (43.099372142114724 from #3153; 43.099436650396704 from #2786's last wave; 43.099436598567785 from #2549's warm verification legs; 43.09944471640555 from #2549 with #2544; 43.099435640565254 from #2549 alone; 43.099283326146214 from #2544 alone; 43.09929454157046 from #2462; 43.09925605709212 from #2261; 43.09944242607953 from #2093; 35.19 before it),
 /// **with** the warning, which points back to `packed` and carries no box
 /// sentence. Flipping the default to natural reddens the packed half.
 #[test]
@@ -326,10 +326,15 @@ fn mbma_placebo_is_healthy_under_packed_and_warns_under_natural() {
     // 43.099_436_650_396_704 → 43.099_372_142_114_724, −1.5e-6; Linux x86_64, see the FOCEI
     // note): the same optimum (OFV 97.070036151 on both, worst θ 3.0e-6 relative, 77 → 62
     // iterations) on another first-leg path.
-    assert_ess(f.sir_ess, 159.033_235_651_958_42, "MBMA packed");
+    // #3100 moved both (159.033_235_651_958_42 → 159.033_302_459_856_9, +4.2e-7;
+    // 43.099_372_142_114_724 → 43.099_407_013_202_985, +8.1e-7; x86_64 CI slow-tests run
+    // 50158814718, and Linux aarch64 at 20bd1785 in every digit, whose parent cbd7d1eb
+    // reproduces the old pins): a #2462 verification leg predicted to gain nothing now ends
+    // at its first point, so the fit stops at a slightly different point.
+    assert_ess(f.sir_ess, 159.033_302_459_856_9, "MBMA packed");
     assert!(sir_warnings(&f).is_empty(), "{:?}", f.warnings);
 
-    assert_ess(nat.sir_ess, 43.099_372_142_114_724, "MBMA natural");
+    assert_ess(nat.sir_ess, 43.099_407_013_202_985, "MBMA natural");
     let w = low_ess(&nat).unwrap_or_else(|| panic!("no low-ESS warning: {:?}", nat.warnings));
     assert!(w.contains("`sir_scale = packed` may sample it better"), "{w}");
     assert!(!w.contains("parameter box"), "{w}");
