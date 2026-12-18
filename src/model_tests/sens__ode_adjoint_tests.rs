@@ -16012,3 +16012,58 @@ fn th_layout_with_dense_seeds_matches_the_packed_second_order_lanes() {
         assert!(worst < 1e-9, "{label}: {worst:.2e}");
     }
 }
+
+/// The exact-anchor gradient through the contracted second-order route against the full
+/// second-order layout it replaces (`ExactRoute::Layout2`): the same quantity by two routes, so
+/// they agree to round-off. Returns the worst relative gap over the packed coordinates.
+fn contracted_vs_layout2_gap(model: &CompiledModel, s: &Subject, n_agq: usize) -> f64 {
+    let params = moved_params(model);
+    let x = pack_params(&params);
+    let eta = ebe_for(model, s, &params, 1e-12, true);
+    let run = || {
+        subject_adjoint_gradient(
+            model,
+            s,
+            &params,
+            &x,
+            eta.as_slice(),
+            Objective::Agq { n_agq, exact: true },
+        )
+        .expect("in adjoint scope")
+    };
+    set_exact_route(ExactRoute::Contracted);
+    let contracted = run();
+    set_exact_route(ExactRoute::Layout2);
+    let oracle = run();
+    set_exact_route(ExactRoute::Auto);
+    assert_eq!(contracted.len(), oracle.len());
+    let mut worst = 0.0f64;
+    for (c, o) in contracted.iter().zip(&oracle) {
+        assert!(c.is_finite() && o.is_finite());
+        worst = worst.max((c - o).abs() / (1.0 + o.abs()));
+    }
+    worst
+}
+
+#[test]
+fn contracted_exact_anchor_gradient_matches_the_layout2_route() {
+    let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let closed = tight(parse_model_string(ONE_CPT_ORAL).unwrap());
+    let sc = subject(&closed, doses(), &TIMES, &[0.1, -0.05, 0.03]);
+    let ode = tight(parse_model_string(ADDITIVE_FOUR_ETA).unwrap());
+    let so = subject(&ode, doses(), &TIMES, &[0.1, -0.05, 0.03, 0.02]);
+    let iov = tight(parse_model_string(ODE_IOV).unwrap());
+    let si = iov_subject(&iov);
+    for (label, m, s) in [("closed form", &closed, &sc), ("ODE", &ode, &so), ("IOV ODE", &iov, &si)]
+    {
+        for n_agq in [1, 3] {
+            // 3 nodes over q = 8 is 6561 nodes: the IOV model runs Laplace only.
+            if n_agq > 1 && m.n_kappa > 0 {
+                continue;
+            }
+            let worst = contracted_vs_layout2_gap(m, s, n_agq);
+            eprintln!("contracted vs layout2, {label}, n_agq {n_agq}: {worst:.2e}");
+            assert!(worst < 1e-9, "{label} n_agq {n_agq}: {worst:.2e}");
+        }
+    }
+}
