@@ -817,7 +817,9 @@ fn identity_theta_scales(
     mut feasible: impl FnMut(usize, f64) -> bool, mut probe_ofv: impl FnMut(usize, f64) -> f64,
 ) -> Vec<(usize, f64)> {
     let n = theta.len().min(theta_lower.len()).min(theta_upper.len());
-    let candidates: Vec<usize> = (0..n)
+    // A θ whose box leaves no room to probe keeps the unit scale and is not a candidate: a
+    // zero-width box has no curvature to difference, and one `NaN` would decline them all.
+    let (candidates, probe_points): (Vec<usize>, Vec<[f64; 3]>) = (0..n)
         .filter(|&i| {
             let magnitude = theta[i].abs();
             !held(i)
@@ -825,7 +827,8 @@ fn identity_theta_scales(
                 && magnitude > 0.0
                 && magnitude < NEAR_ZERO_IDENTITY_THETA
         })
-        .collect();
+        .filter_map(|i| Some((i, identity_probe_points(theta[i], theta_lower[i], theta_upper[i])?)))
+        .unzip();
     if candidates.is_empty() {
         return Vec::new();
     }
@@ -840,12 +843,9 @@ fn identity_theta_scales(
         d.len() == candidates.len() && d.iter().all(|(g, h)| g.is_finite() && h.is_finite())
     });
     let mut scales = Vec::new();
-    for (c, i) in candidates.into_iter().enumerate() {
+    for (c, (i, points)) in candidates.into_iter().zip(probe_points).enumerate() {
         let t = theta[i];
         let magnitude = t.abs();
-        let Some(points) = identity_probe_points(t, theta_lower[i], theta_upper[i]) else {
-            continue;
-        };
         if let Some(d) = &exact {
             let (g, h) = d[c];
             let delta = points[1] - points[0];

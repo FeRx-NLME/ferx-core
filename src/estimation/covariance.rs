@@ -1348,6 +1348,9 @@ fn per_subject_adjoint<R: Send>(
 /// The step of [`exact_candidate_derivatives`]' gradient difference, as a fraction of the
 /// candidate's own size. Smaller steps lose digits to the inner solve's tolerance, larger ones
 /// to truncation (measured in `identity_exact_derivatives_match_fd_of_the_probed_objective`).
+/// The error grows as the start shrinks: for an O(1) covariate exponent started at 1e-5 the
+/// curvature was 2% off under FOCEI and 11% under Laplace, against a decision cut of a factor
+/// of 10 that such a θ misses by three orders of magnitude.
 const CANDIDATE_CURVATURE_STEP: f64 = 0.005;
 
 /// The slope and the curvature of the OFV along each packed axis in `axes` (free θ packed as
@@ -1359,13 +1362,15 @@ const CANDIDATE_CURVATURE_STEP: f64 = 0.005;
 /// The R-matrix's diagonal would give the curvature without a step, but it compiles every
 /// subject's covariance kernels at the start of the fit, and no later step reuses them: they
 /// set the peak memory of a Laplace fit with IOV and multiple dosing (#3619). The difference
-/// runs the gradient kernels the fit needs anyway. Its re-solves are warm, and it was the
-/// faster of the two at every size tried, up to 344 candidates of a covariate network.
+/// runs the gradient kernels the fit needs anyway, and pays for that in time: two warm
+/// re-solves and gradients of the whole population per axis, where the diagonal took one pass.
+/// Measured at 18 threads, closed form: 0.11 → 2.2 s for 10 axes and 6000 subjects.
 ///
 /// The modes are re-solved warm from `warm` at `cov_inner_tol`, as the covariance step does
 /// before its own R-matrix: the adjoint gradient assumes `∂lᵢ/∂η = 0` at the mode, which a
 /// fit's `inner_tol` only approximates (#2291 review). `None` — and the caller probes instead —
-/// unless every subject converges there and is served exactly, when the analytic covariance
+/// unless every subject converges and is served at `x` and at both points of every axis (one
+/// failure declines all axes), when the analytic covariance
 /// derivatives are switched off (`analytic_cov_hessian = false`), under `gradient = fd`, or on
 /// cancel. A partial sum would be a different objective's derivatives.
 #[allow(clippy::too_many_arguments)]
