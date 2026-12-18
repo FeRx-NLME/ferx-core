@@ -584,8 +584,8 @@ fn freeze_flat_thetas(
             )
         };
         // The slope and curvature of the penalized objective along each candidate, from the
-        // gradient above and the exact R-matrix's candidate block; `None` (and the probes)
-        // when a subject is outside the recorders' scope.
+        // exact gradient; `None` (and the probes) when a subject is outside the recorders'
+        // scope.
         let exact = |candidates: &[usize]| {
             identity_exact_derivatives(
                 model,
@@ -700,9 +700,9 @@ pub(crate) fn flat_theta_warning(name: &str, val: f64) -> String {
 }
 
 /// Slope and curvature `(∂f/∂x_i, ∂²f/∂x_i²)` of the penalized objective along each
-/// candidate at the start (#2159): exact −2LL derivatives
-/// ([`crate::estimation::covariance::exact_candidate_derivatives`]) plus the penalties'.
-/// `None` when not exactly available (subject out of recorder scope or unconverged, exact
+/// candidate at the start (#2159): the −2LL's, from the exact gradient
+/// ([`crate::estimation::covariance::exact_candidate_derivatives`]), plus the penalties'.
+/// `None` when not available (subject out of recorder scope or unconverged, exact
 /// R-matrix off, or an active NN smoothness penalty — Gauss–Newton Hessian only).
 #[allow(clippy::too_many_arguments)]
 fn identity_exact_derivatives(
@@ -817,7 +817,9 @@ fn identity_theta_scales(
     mut feasible: impl FnMut(usize, f64) -> bool, mut probe_ofv: impl FnMut(usize, f64) -> f64,
 ) -> Vec<(usize, f64)> {
     let n = theta.len().min(theta_lower.len()).min(theta_upper.len());
-    let candidates: Vec<usize> = (0..n)
+    // A θ whose box leaves no room to probe keeps the unit scale and is not a candidate: a
+    // zero-width box has no curvature to difference, and one `NaN` would decline them all.
+    let (candidates, probe_points): (Vec<usize>, Vec<[f64; 3]>) = (0..n)
         .filter(|&i| {
             let magnitude = theta[i].abs();
             !held(i)
@@ -825,7 +827,8 @@ fn identity_theta_scales(
                 && magnitude > 0.0
                 && magnitude < NEAR_ZERO_IDENTITY_THETA
         })
-        .collect();
+        .filter_map(|i| Some((i, identity_probe_points(theta[i], theta_lower[i], theta_upper[i])?)))
+        .unzip();
     if candidates.is_empty() {
         return Vec::new();
     }
@@ -833,19 +836,16 @@ fn identity_theta_scales(
     if !ofv_is_valid(base) {
         return Vec::new();
     }
-    // The same quadratic from exact derivatives at θ₀, when every subject has them: its
+    // The same quadratic from the derivatives at θ₀, when every subject has them: its
     // second difference over the probe spacing is `f″·δ²` and its minimizer is the Newton
     // step `−f′/f″` (#2159 follow-up).
     let exact = exact(&candidates).filter(|d| {
         d.len() == candidates.len() && d.iter().all(|(g, h)| g.is_finite() && h.is_finite())
     });
     let mut scales = Vec::new();
-    for (c, i) in candidates.into_iter().enumerate() {
+    for (c, (i, points)) in candidates.into_iter().zip(probe_points).enumerate() {
         let t = theta[i];
         let magnitude = t.abs();
-        let Some(points) = identity_probe_points(t, theta_lower[i], theta_upper[i]) else {
-            continue;
-        };
         if let Some(d) = &exact {
             let (g, h) = d[c];
             let delta = points[1] - points[0];

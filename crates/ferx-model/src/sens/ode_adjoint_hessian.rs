@@ -112,8 +112,7 @@ pub fn subject_adjoint_cov_hessian_with_gradient_at(
 
 /// The diagonal of [`subject_adjoint_cov_hessian_at`] along the packed `axes` (in `axes`
 /// order): `∂²Fᵢ/∂x_a²` for each `a`, at `axes.len()` directions instead of `x.len()` and
-/// without the dense block — what the #2159 identity-scale pre-flight reads its candidates'
-/// curvature from. `None` outside the adjoint's scope or for an axis past `x`.
+/// without the dense block. `None` outside the adjoint's scope or for an axis past `x`.
 pub fn subject_adjoint_cov_diag_at(
     model: &CompiledModel, subject: &Subject, pt: &PackedPoint<'_>, eta_hat: &[f64],
     objective: Objective, axes: &[usize],

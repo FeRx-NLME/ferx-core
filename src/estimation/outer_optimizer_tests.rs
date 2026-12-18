@@ -11800,6 +11800,22 @@ fn identity_theta_scales_exact_arm() {
         (vec![(0, 1e-3)], 0),
         "scaled by the derivatives: no check"
     );
+    // A free θ whose bounds coincide is no candidate: its neighbour is still decided by the
+    // exact arm, which is asked about the neighbour alone (#3689 review).
+    let pinned = identity_theta_scales(
+        &[-0.01, 1e-3],
+        &[-0.01, -1.0],
+        &[-0.01, 1.0],
+        |_| false,
+        || 50.0,
+        |c: &[usize]| {
+            assert_eq!(c, [1]);
+            Some(vec![(0.0, 205.0)])
+        },
+        |_, _| true,
+        never,
+    );
+    assert_eq!(pinned, vec![(1, 1e-3)]);
     // Falls back to the probes: a quadratic with its minimizer at θ₀ is scaled.
     let f = quadratic_probe(&[1e-3], &[1e-3], 1e6, 1.0, 50.0);
     for (label, answer) in [
@@ -12143,11 +12159,16 @@ fn preflight_scales_a_near_zero_volume_theta_but_not_a_near_zero_slope() {
     );
 }
 
-/// The pre-flight reads the #2159 decision off exact derivatives — the adjoint gradient
-/// and the R-matrix's candidate block — and runs no probe re-solve when every subject is
-/// served; the probes, switched on alone, reach the same decisions on both of the issue's
-/// fixtures. The count is the regression guard: two population inner solves per candidate
-/// made the pre-flight grow with the θ count (a 1317-θ network spent 78% of its fit there).
+/// The pre-flight reads the #2159 decision off the exact gradient and its difference, and runs
+/// no probe re-solve when every subject is served; the probes, switched on alone, reach the same
+/// decisions on both of the issue's fixtures. The count is the regression guard: two cold
+/// population inner solves per candidate made the pre-flight grow with the θ count (a 1317-θ
+/// network spent 78% of its fit there).
+///
+/// `TVV_S` started at 2e-5 tells the two routes apart (#3619): the curvature at θ₀ is small
+/// enough that the Newton step exceeds 10·|θ₀|, while the probes' quadratic over ±½|θ₀| still
+/// has its minimizer inside. A curvature differenced over the probes' spacing, or the probes
+/// themselves, would scale it.
 #[test]
 fn preflight_decides_identity_scales_from_exact_derivatives_without_probe_solves() {
     use crate::estimation::outer_optimizer::{IDENTITY_EXACT_OFF, IDENTITY_PROBE_SOLVES};
@@ -12155,21 +12176,21 @@ fn preflight_decides_identity_scales_from_exact_derivatives_without_probe_solves
     use crate::read_nonmem_csv;
     use std::path::Path;
 
-    let opts = FitOptions {
-        method: EstimationMethod::FoceI,
+    let opts = |method| FitOptions {
+        method,
         interaction: true,
         optimizer: Optimizer::Bobyqa,
         threads: Some(1),
         ..FitOptions::default()
     };
-    let preflight = |model: &CompiledModel, pop: &Population, exact_off: bool| {
+    let preflight = |model: &CompiledModel, pop: &Population, method, exact_off: bool| {
         IDENTITY_EXACT_OFF.with(|c| c.set(exact_off));
         IDENTITY_PROBE_SOLVES.with(|c| c.set(0));
         let scales = freeze_flat_thetas(
             model,
             pop,
             &model.default_params,
-            &opts,
+            &opts(method),
             &OuterFdDeclineLog::new(pop.subjects.len()),
             true,
         )
@@ -12189,14 +12210,20 @@ fn preflight_decides_identity_scales_from_exact_derivatives_without_probe_solves
     }
     let cov_pop = read_nonmem_csv(Path::new("data/two_cpt_oral_cov.csv"), None, None)
         .expect("two_cpt_oral_cov data loads");
-    for (label, model, pop, want, candidates) in [
-        ("warfarin TVV_S", &warfarin, &warfarin_pop, vec![(1, 1e-5)], 1),
-        ("two_cpt_oral_cov slopes", &cov, &cov_pop, vec![], 2),
+    let mut far = parse_model_string(NEAR_ZERO_V_WARFARIN).expect("model parses");
+    far.default_params.theta[1] = 2e-5;
+    let (focei, laplace) = (EstimationMethod::FoceI, EstimationMethod::Laplace);
+    let scaled = vec![(1, 1e-5)];
+    for (label, model, pop, method, want, want_probed, candidates) in [
+        ("warfarin TVV_S", &warfarin, &warfarin_pop, focei, scaled.clone(), scaled, 1),
+        ("two_cpt_oral_cov slopes", &cov, &cov_pop, focei, vec![], vec![], 2),
+        ("TVV_S at 2e-5, FOCEI", &far, &warfarin_pop, focei, vec![], vec![(1, 2e-5)], 1),
+        ("TVV_S at 2e-5, Laplace", &far, &warfarin_pop, laplace, vec![], vec![(1, 2e-5)], 1),
     ] {
-        let (exact, exact_solves) = preflight(model, pop, false);
-        let (probed, probe_solves) = preflight(model, pop, true);
+        let (exact, exact_solves) = preflight(model, pop, method, false);
+        let (probed, probe_solves) = preflight(model, pop, method, true);
         assert_eq!(exact, want, "{label}: exact rule");
-        assert_eq!(probed, want, "{label}: probes");
+        assert_eq!(probed, want_probed, "{label}: probes");
         assert_eq!(exact_solves, 0, "{label}: the exact rule re-solved");
         assert_eq!(probe_solves, 2 * candidates, "{label}: two probes per candidate");
     }
@@ -12207,7 +12234,8 @@ fn preflight_decides_identity_scales_from_exact_derivatives_without_probe_solves
 /// difference of the penalized objective with the EBEs re-solved (tight, warm from the
 /// start's modes) at every point. On the issue's warfarin volume, and on
 /// `two_cpt_oral_cov` with one exponent under a tight prior (the penalties' gradient and
-/// curvature both enter) and one without.
+/// curvature both enter) and one without, under FOCEI; and on the volume again under Laplace
+/// with inter-occasion variability, the fit #3619 is about.
 #[test]
 fn identity_exact_derivatives_match_fd_of_the_probed_objective() {
     use crate::parser::model_parser::parse_model_string;
@@ -12221,29 +12249,45 @@ fn identity_exact_derivatives_match_fd_of_the_probed_objective() {
             "theta THETA_WT(0.001, -5.0, 5.0) prior(0.0012, rse = 10%)",
         )
         .replace("theta THETA_CRCL(0.3, 0.01, 5.0)", "theta THETA_CRCL(0.001, -5.0, 5.0)");
-    let opts = FitOptions {
-        method: EstimationMethod::FoceI,
-        interaction: true,
-        optimizer: Optimizer::Bobyqa,
-        threads: Some(1),
-        ..FitOptions::default()
-    };
+    let iov_src = std::fs::read_to_string("examples/warfarin_iov.ferx")
+        .expect("example reads")
+        .replace("theta TVV(10.0, 0.1, 500.0)", "theta TVV(1e-05, -0.0005, 0.0005)")
+        .replace("V  = TVV  * exp", "V  = TVV / 1e-6 * exp");
     let mut worst = (0.0f64, 0.0f64);
     // The FD step per fixture: small against the volume's own size (2% of 1e-5), and for
     // the O(1) exponents large enough that the second difference (f″·h² ≈ 4e-5 for
     // THETA_CRCL) clears the inner solve's 1e-10 tolerance by orders of magnitude.
-    for (label, src, data, candidates, h) in [
-        ("warfarin TVV_S", NEAR_ZERO_V_WARFARIN.to_string(), "data/warfarin.csv", vec![1], 2e-7),
+    let (focei, laplace) = (EstimationMethod::FoceI, EstimationMethod::Laplace);
+    let warfarin = NEAR_ZERO_V_WARFARIN.to_string();
+    for (label, src, (data, occ), method, candidates, h) in [
+        ("warfarin TVV_S", warfarin, ("data/warfarin.csv", None), focei, vec![1], 2e-7),
         (
             "two_cpt_oral_cov, prior on THETA_WT",
             cov_src,
-            "data/two_cpt_oral_cov.csv",
+            ("data/two_cpt_oral_cov.csv", None),
+            focei,
             vec![5, 6],
             1e-3,
         ),
+        (
+            "warfarin_iov TVV, Laplace",
+            iov_src,
+            ("data/warfarin_iov.csv", Some("OCC")),
+            laplace,
+            vec![1],
+            2e-7,
+        ),
     ] {
+        let opts = FitOptions {
+            method,
+            interaction: true,
+            optimizer: Optimizer::Bobyqa,
+            threads: Some(1),
+            ..FitOptions::default()
+        };
         let model = parse_model_string(&src).expect("model parses");
-        let pop = read_nonmem_csv(Path::new(data), None, None).expect("data loads");
+        assert_eq!(model.n_kappa > 0, occ.is_some(), "{label}: the occasions are live");
+        let pop = read_nonmem_csv(Path::new(data), None, occ).expect("data loads");
         let n = pop.subjects.len();
         let params = model.default_params.clone();
         let PackedStart { packed: x, .. } = pack_with_bounds(&params);
@@ -12312,13 +12356,14 @@ fn identity_exact_derivatives_match_fd_of_the_probed_objective() {
         }
     }
     eprintln!("worst relative error: slope {:.2e}, curvature {:.2e}", worst.0, worst.1);
-    // Measured worst on Linux: slope 9.2e-7 (TVV_S) and curvature 1.6e-5 (THETA_CRCL). The
-    // exact side now sits at the modes it reconverges itself, at the covariance tolerance
-    // (`cov_inner_tol`, the fit's `inner_tol` = 1e-5 here), against FD re-solved at 1e-10;
-    // at modes solved to 1e-10 the curvature agreed to 2.8e-6. ~10× / ~6× headroom.
-    // THETA_WT's curvature is the prior's 2/sd² = 1.39e8 to 6e-12, so a dropped penalty
-    // Hessian misses by ~100%.
-    assert!(worst.0 < 1e-5 && worst.1 < 1e-4, "{worst:?}");
+    // Measured worst on Linux: slope 1.7e-6 (TVV, IOV) and curvature 1.2e-4 (THETA_CRCL). The
+    // curvature is a difference of gradients at modes the route reconverges itself, at the
+    // covariance tolerance (`cov_inner_tol`, the fit's `inner_tol` = 1e-5 here), against FD
+    // re-solved at 1e-10. Its step of 0.5% of θ sits between that tolerance (2.2e-4 on
+    // THETA_CRCL at 0.1%) and truncation (8.5e-4 on TVV_S at 2%; both macOS). The decision it
+    // feeds is a factor of 10 on |f′/f″|. ~6× / ~4× headroom. THETA_WT's curvature is the
+    // prior's 2/sd² = 1.39e8, so a dropped penalty Hessian misses by ~100%.
+    assert!(worst.0 < 1e-5 && worst.1 < 5e-4, "{worst:?}");
 }
 
 /// The exact route declines, and the pre-flight probes instead, wherever its two
@@ -12332,7 +12377,9 @@ fn identity_exact_derivatives_match_fd_of_the_probed_objective() {
 /// - a cancelled fit, before any subject is recorded (counted).
 ///
 /// The default fit, warm-started at the converged modes, is served, so each decline is its
-/// gate, not the fixture.
+/// gate, not the fixture. It sweeps every subject three times, at θ₀ and on either side: the
+/// gradient kernels the fit needs anyway. One sweep would be the R-matrix's, whose kernels set
+/// the peak memory of a Laplace fit with IOV (#3619).
 #[test]
 fn exact_candidate_derivatives_decline_off_the_mode_and_when_switched_off() {
     use crate::estimation::covariance::{exact_candidate_derivatives, SUBJECT_SWEEP_WATCH};
@@ -12370,7 +12417,15 @@ fn exact_candidate_derivatives_decline_off_the_mode_and_when_switched_off() {
     let at = |opts: &FitOptions, warm: &[DVector<f64>]| {
         exact_candidate_derivatives(&model, &pop, &params, &x, warm, opts, &[1])
     };
-    assert!(at(&base, &modes).is_some(), "the default fit is served");
+    let key = &params as *const ModelParameters as usize;
+    let swept = |opts: &FitOptions| {
+        *SUBJECT_SWEEP_WATCH.lock().unwrap() = Some((key, 0));
+        let got = at(opts, &modes);
+        (got, SUBJECT_SWEEP_WATCH.lock().unwrap().take().map_or(0, |(_, n)| n))
+    };
+    let (served, n) = swept(&base);
+    assert!(served.is_some(), "the default fit is served");
+    assert_eq!(n, 3 * pop.subjects.len(), "one gradient sweep at θ₀ and one on either side");
     let starved = FitOptions { inner_maxiter: 1, ..base.clone() };
     assert!(at(&starved, &off_mode).is_none(), "unconverged modes decline");
     let off = FitOptions { analytic_cov_hessian: false, ..base.clone() };
@@ -12378,12 +12433,58 @@ fn exact_candidate_derivatives_decline_off_the_mode_and_when_switched_off() {
     let flag = crate::cancel::CancelFlag::new();
     flag.cancel();
     let cancelled = FitOptions { cancel: Some(flag), ..base.clone() };
-    let key = &params as *const ModelParameters as usize;
-    *SUBJECT_SWEEP_WATCH.lock().unwrap() = Some((key, 0));
-    let got = at(&cancelled, &modes);
-    let swept = SUBJECT_SWEEP_WATCH.lock().unwrap().take().map_or(0, |(_, n)| n);
+    let (got, n) = swept(&cancelled);
     assert!(got.is_none(), "a cancelled fit declines");
-    assert_eq!(swept, 0, "a cancelled fit records no subject");
+    assert_eq!(n, 0, "a cancelled fit records no subject");
+}
+
+/// The curvature's difference stays inside the θ's box (#3619): `TVV_S` starts 0.1% from its
+/// outward bound, under the step of 0.5%, and the model doubles the volume from 0.15% past the
+/// start. Cut at the bound, the step reads the plain model's curvature; with the bound out of
+/// the way the same step crosses the jump and does not. Once per bound: the lower one on the
+/// mirrored model, `V = −TVV_S / 1e-6` (a positive lower bound would pack the θ as a log).
+#[test]
+fn the_candidate_curvature_step_stays_inside_the_box() {
+    use crate::estimation::covariance::exact_candidate_derivatives;
+    use crate::parser::model_parser::parse_model_string;
+    use crate::read_nonmem_csv;
+    use std::path::Path;
+
+    const VOLUME: &str = "  V  = TVV_S / 1e-6 * exp(ETA_V)";
+    assert!(NEAR_ZERO_V_WARFARIN.contains(VOLUME));
+    let pop =
+        read_nonmem_csv(Path::new("data/warfarin.csv"), None, None).expect("warfarin data loads");
+    let opts = FitOptions {
+        method: EstimationMethod::FoceI,
+        interaction: true,
+        threads: Some(1),
+        ..FitOptions::default()
+    };
+    let curvature = |volume: &str, start: f64, (lower, upper): (f64, f64)| {
+        let mut model = parse_model_string(&NEAR_ZERO_V_WARFARIN.replace(VOLUME, volume))
+            .expect("model parses");
+        let params = &mut model.default_params;
+        (params.theta[1], params.theta_lower[1], params.theta_upper[1]) = (start, lower, upper);
+        let (params, n) = (&model.default_params, pop.subjects.len());
+        let (x, warm) = (pack_params(params), vec![DVector::zeros(model.n_eta); n]);
+        let d = exact_candidate_derivatives(&model, &pop, params, &x, &warm, &opts, &[1]);
+        d.expect("every subject is served")[0].1
+    };
+    let open = (-5e-4, 5e-4);
+    for (side, v, past, start, cut_box) in [
+        ("upper", "TVV_S", "TVV_S > 1.0015e-05", 1e-5, (-5e-4, 1.001e-5)),
+        ("lower", "(0 - TVV_S)", "TVV_S < -1.0015e-05", -1e-5, (-1.001e-5, 5e-4)),
+    ] {
+        let volume = format!("V = {v} / 1e-6 * exp(ETA_V)");
+        let jump = format!("  if ({past}) {{\n    V = 2 * {v} / 1e-6 * exp(ETA_V)\n  }} else {{\n    {volume}\n  }}");
+        let plain = curvature(&format!("  {volume}"), start, open);
+        let rel = |c: f64| (c - plain).abs() / plain.abs();
+        let cut = rel(curvature(&jump, start, cut_box));
+        let crossed = rel(curvature(&jump, start, open));
+        eprintln!("{side}: curvature off the plain model's: cut {cut:.2e}, crossed {crossed:.2e}");
+        assert!(cut < 0.05, "{side}: cut at the bound: {cut}");
+        assert!(crossed > 1.0, "{side}: the fixture can fail: {crossed}");
+    }
 }
 
 /// Under an NN smoothness penalty the exact route declines to the probes: that penalty's
