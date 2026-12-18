@@ -696,6 +696,13 @@ time) restarts the hazard clock at each event (`Σ_k log h(Δ_k) − Σ_k H(Δ_k
 inter-event gaps). For a time-homogeneous hazard the two coincide. See
 [Repeated events](../model-file/event-model.qmd#rtte) for the DSL details.
 
+### Drug-driven hazard (joint PK-RTTE) {#rtte-drug-driven}
+
+> **Maturity: experimental** — repeated events with a drug-driven hazard (joint PK-RTTE, both
+> clocks) are new in 0.5.0. They are tested on a small number of examples, the syntax may
+> change, and results should be validated carefully. A single event with a drug-driven hazard
+> (above) keeps the page's **beta** label. See [Feature Maturity](../maturity.qmd).
+
 A drug-driven [ODE-accumulated hazard](#joint-pk-tte) (`hazard = H0 * exp(BETA * (central / V))`,
 joint PK-RTTE) fits under `clock = forward`: each gap scores `H(tₖ) − H(tₖ₋₁)` off the one
 integrated cumulative hazard ([#3152](https://github.com/FeRx-NLME/ferx-core/issues/3152)).
@@ -724,6 +731,8 @@ threshold walk, restarting `TSLE` at each drawn event, so `vpc_rtte()` runs on i
 `family = weibull, clock = reset` in the fit and, event for event, in `simulate()`
 (`tests/pkrtte_ode_smoke.rs`), and a drug-driven one
 matches a hand quadrature on multi-dose data.
+
+### Resets and left truncation {#rtte-resets-truncation}
 
 An EVID=3/4 reset inside a subject's risk window is refused under either clock
 (after TIME 0, from its entry to its last record): the reset zeroes the cumulative hazard, so

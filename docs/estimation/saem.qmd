@@ -350,6 +350,10 @@ with structurally-zero entries (cross-block off-diagonals, standalone-vs-block o
 
 #### Parameter expansion (`saem_px`) {#saem-px}
 
+> **Maturity: experimental** — `saem_px` is new in 0.5.0, off by default, and checked on a
+> small number of anchors only. It roughly doubles fit time. The option and its behaviour may
+> change. SAEM itself stays **beta**. See [Feature Maturity](../maturity.qmd).
+
 When the data say little about each η (high shrinkage), Ω converges slowly: each
 iteration the draws move only a fraction $1-r$ of the way toward the data's answer,
 where $r$ is the fraction of missing information. On the `rtte_exponential` frailty
