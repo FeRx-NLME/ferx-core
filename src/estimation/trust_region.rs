@@ -2028,10 +2028,14 @@ mod tests {
         )
         .expect("the exact gradient is in scope on warfarin");
         let reported = res.final_gradient.expect("trust_region reports final_gradient");
-        let scale = fresh.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        assert!(fresh.iter().chain(&reported).all(|v| v.is_finite()));
+        let scale = fresh.iter().fold(0.0_f64, |m, v| m.max(v.abs())); // nan-ok: asserted finite above
         assert!(scale.is_finite() && scale > 0.0);
-        let gap =
-            fresh.iter().zip(&reported).fold(0.0_f64, |m, (a, b)| m.max((a - b).abs())) / scale;
+        let gap = fresh
+            .iter()
+            .zip(&reported)
+            .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs())) // nan-ok: both asserted finite above
+            / scale;
         eprintln!("final gradient vs fresh gradient at the returned point: relative gap {gap:.3e}");
         assert!(
             gap < 1e-3,
@@ -2109,11 +2113,13 @@ mod tests {
         )
         .expect("warfarin is in the exact scope");
         assert_eq!(diag.len(), axes.len());
-        let scale = (0..axes.len()).fold(0.0_f64, |m, i| m.max(h[(i, i)].abs()));
+        assert!(h.iter().chain(g.iter()).all(|v| v.is_finite()));
+        let scale = (0..axes.len()).fold(0.0_f64, |m, i| m.max(h[(i, i)].abs())); // nan-ok: asserted finite above
         assert!(scale.is_finite() && scale > 0.0);
         let mut worst = 0.0_f64;
         for (i, &(gd, hd)) in diag.iter().enumerate() {
             assert!(gd.is_finite() && hd.is_finite(), "axis {i}");
+            // nan-ok: gd and hd asserted finite above, h and g before the loop
             worst = worst.max((hd - h[(i, i)]).abs() / scale).max((gd - g[i]).abs() / scale);
         }
         eprintln!("axis diagonal vs dense block: worst relative gap {worst:.3e}");

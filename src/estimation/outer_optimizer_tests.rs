@@ -12599,6 +12599,7 @@ fn the_exact_identity_route_declines_under_nn_smoothing() {
             &opts,
             (&nn_reg, &priors),
             &[w],
+            false,
         )
     };
     assert!(at(1e-2, 0.0).is_some(), "L2 alone: exact penalty Hessian, served");

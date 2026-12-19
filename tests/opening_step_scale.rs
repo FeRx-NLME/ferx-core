@@ -142,6 +142,7 @@ fn opening_move(trace_path: &str) -> (f64, f64) {
         let (a, b) = (rows[0][c].abs(), rows[1][c].abs());
         assert!(a.is_finite() && b.is_finite(), "{name}: {a} -> {b}");
         if a > 0.0 && b > 0.0 {
+            // nan-ok: a and b asserted finite above
             factor = factor.max(a / b).max(b / a);
         }
     }
