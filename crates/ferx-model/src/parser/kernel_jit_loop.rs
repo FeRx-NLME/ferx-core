@@ -428,6 +428,14 @@ struct Pending {
     keep_deps: bool,
 }
 
+/// The directions of captured register `r`. A register past `masks` was made while the segment
+/// was recorded, outside every body: a literal, which the steppers' workspaces start from (a
+/// Jacobian entry no tangent reached). It carries none; read as unknown it would make every
+/// state dense.
+fn capture_mask(masks: &[DirMask], r: u32) -> DirMask {
+    masks.get(r as usize).cloned().unwrap_or(DirMask::NONE)
+}
+
 impl Pending {
     /// The directions of each output, given those of the body's inputs, variables then
     /// captures: an output carries what any input it depends on does.
@@ -442,11 +450,9 @@ impl Pending {
     }
 
     /// The body's inputs' directions: `vars` for its variables, then its captures'.
-    fn in_masks(&self, vars: Vec<DirMask>, masks: &[DirMask], dense: &DirMask) -> Vec<DirMask> {
+    fn in_masks(&self, vars: Vec<DirMask>, masks: &[DirMask]) -> Vec<DirMask> {
         let mut m = vars;
-        m.extend(
-            self.ins[self.n_vars..].iter().map(|&r| masks.get(r as usize).unwrap_or(dense).clone()),
-        );
+        m.extend(self.ins[self.n_vars..].iter().map(|&r| capture_mask(masks, r)));
         m
     }
 
@@ -462,7 +468,7 @@ impl Pending {
                 if i < self.n_vars {
                     (&var_mask(i) & dense, u16::MAX)
                 } else {
-                    (masks.get(r as usize).unwrap_or(dense).clone(), u16::MAX)
+                    (capture_mask(masks, r), u16::MAX)
                 }
             })
             .collect();
@@ -523,7 +529,6 @@ impl StateLanes {
     /// own inputs to the states it moves.
     fn reach(
         rhs: &Pending, jumps: &[Pending], staged: &[Staged], u_in: Vec<DirMask>, masks: &[DirMask],
-        dense: &DirMask,
     ) -> StateLanes {
         let n = u_in.len();
         let mut u = u_in;
@@ -544,10 +549,10 @@ impl StateLanes {
             let mut grown = false;
             let mut vars = u.clone();
             vars.push(DirMask::NONE);
-            let du = rhs.out_masks(&rhs.in_masks(vars.clone(), masks, dense));
+            let du = rhs.out_masks(&rhs.in_masks(vars.clone(), masks));
             grown |= grow(&mut u, &du);
             for j in jumps {
-                let moved = j.out_masks(&j.in_masks(vars.clone(), masks, dense));
+                let moved = j.out_masks(&j.in_masks(vars.clone(), masks));
                 grown |= grow(&mut u, &moved);
             }
             for (s, cm) in staged.iter().zip(&mut carried) {
@@ -555,13 +560,13 @@ impl StateLanes {
                 let mut vars = u.clone();
                 vars.extend_from_slice(cm);
                 vars.extend([DirMask::NONE, DirMask::NONE]);
-                let started = s.start.out_masks(&s.start.in_masks(vars.clone(), masks, dense));
-                let mut stepped = s.step.out_masks(&s.step.in_masks(vars.clone(), masks, dense));
+                let started = s.start.out_masks(&s.start.in_masks(vars.clone(), masks));
+                let mut stepped = s.step.out_masks(&s.step.in_masks(vars.clone(), masks));
                 for f in &s.forced {
-                    let forced = f.out_masks(&f.in_masks(vars.clone(), masks, dense));
+                    let forced = f.out_masks(&f.in_masks(vars.clone(), masks));
                     grow(&mut stepped, &forced);
                 }
-                let accepted = s.accept.out_masks(&s.accept.in_masks(stepped, masks, dense));
+                let accepted = s.accept.out_masks(&s.accept.in_masks(stepped, masks));
                 grown |= grow(cm, &started);
                 grown |= grow(cm, &accepted[..c]);
                 grown |= grow(&mut u, &accepted[c..c + n]);
@@ -590,10 +595,9 @@ impl StateLanes {
         let mut sv = self.u.clone();
         sv.extend_from_slice(cm);
         sv.extend([DirMask::NONE, DirMask::NONE]);
-        let mut stepped = s.step.out_masks(&s.step.in_masks(sv.clone(), masks, dense));
+        let mut stepped = s.step.out_masks(&s.step.in_masks(sv.clone(), masks));
         for f in &s.forced {
-            for (m, x) in stepped.iter_mut().zip(f.out_masks(&f.in_masks(sv.clone(), masks, dense)))
-            {
+            for (m, x) in stepped.iter_mut().zip(f.out_masks(&f.in_masks(sv.clone(), masks))) {
                 *m |= &x;
             }
         }
@@ -649,11 +653,11 @@ pub(super) fn record_segment(
     let (t0, tf) = t_span;
     let dt0 = opts.initial_dt.min((tf - t0) / 10.0).max(opts.min_dt);
     // Inside a sub-plan region every input lane may be live (its parameters are dense).
-    let (masks, in_sub) = rec(|r| {
+    let masks = rec(|r| {
         if r.sub_depth > 0 {
-            (Rc::new(vec![DirMask::ALL; r.n_regs as usize]), true)
+            Rc::new(vec![DirMask::ALL; r.n_regs as usize])
         } else {
-            (r.masks(), false)
+            r.masks()
         }
     });
     // Every lane the state can carry: what its inputs do.
@@ -768,10 +772,6 @@ pub(super) fn record_segment(
     if rec(|r| r.failed.is_some()) {
         return entry_state(u0, saveat, interp_at);
     }
-    // The recording made registers since: the literals the steppers' workspaces start from (a
-    // zero Jacobian entry no tangent reached, say), which the bodies read as captures. They
-    // carry no direction; read as unknown they would make every state dense.
-    let masks = if in_sub { masks } else { rec(|r| r.masks()) };
     // A moving end is one more capture: no body reads it, the driver does.
     let mut span_caps = [None, None];
     if let Some((a, b)) = span {
@@ -794,7 +794,7 @@ pub(super) fn record_segment(
         .fold(DirMask::NONE, |m, x| m | masks.get(x.r as usize).unwrap_or(&DirMask::NONE));
     let u_in: Vec<DirMask> =
         u0.iter().map(|x| masks.get(x.r as usize).unwrap_or(&dense).clone() | &span_dirs).collect();
-    let reached = StateLanes::reach(&rhs_p, &jumps_p, &staged, u_in, &masks, &dense);
+    let reached = StateLanes::reach(&rhs_p, &jumps_p, &staged, u_in, &masks);
     // `FERX_NO_REACH=1` builds every body over every lane.
     let lanes = if super::reach::pruning() { reached } else { StateLanes::dense(n, &staged) };
     let state_lanes = |i: usize| lanes.u.get(i).cloned().unwrap_or(DirMask::NONE);
