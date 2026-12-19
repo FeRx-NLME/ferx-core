@@ -491,6 +491,61 @@ thread_local! {
     pub static FOLD_CHECK_WORST: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Test switch: the exact anchor's prediction basis takes its curvature on the dense `Q`
+    /// lanes (the full second-order layout's forward over reverse) — the contraction's oracle.
+    pub static COV_CONTRACT_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Curvatures this thread formed along `W`'s eigen-directions ([`CovPlan::contracted_curvature`]).
+    pub static COV_CONTRACTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn cov_contract_off() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    return COV_CONTRACT_OFF.with(std::cell::Cell::get);
+    #[cfg(not(any(test, feature = "test-support")))]
+    false
+}
+
+/// The exact anchor's `Q` adjoints `ū_Qj` (packed, `nq` per row) as `c_j·P` for one packed `P`
+/// common to every row: the kernel reads `Q` only through `H = H₀ + Σ_j c_j Q_j`, so every
+/// row's `Q` adjoint is its weight times `∂Ψ/∂H`. Returns `(c, W)` with `W` the symmetric
+/// matrix of `P` (`Σ_t P_t Q_t = ⟨W, Q⟩`), or `None` where the rows are not of that form to
+/// rounding (a kernel that reads `Q` another way).
+pub(super) fn q_adjoint_factor(
+    uq: &[f64], n_rows: usize, pn: usize,
+) -> Option<(Vec<f64>, DMatrix<f64>)> {
+    let nq = pn * (pn + 1) / 2;
+    let row = |j: usize| &uq[j * nq..(j + 1) * nq];
+    let norm2 = |r: &[f64]| r.iter().map(|v| v * v).sum::<f64>();
+    let mut best = (0, 0.0);
+    for j in 0..n_rows {
+        let n2 = norm2(row(j));
+        if !n2.is_finite() {
+            return None;
+        }
+        if n2 > best.1 {
+            best = (j, n2);
+        }
+    }
+    if best.1 == 0.0 {
+        return Some((vec![0.0; n_rows], DMatrix::zeros(pn, pn)));
+    }
+    let p = row(best.0);
+    let pmax = p.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let mut c = vec![0.0; n_rows];
+    for (j, cj) in c.iter_mut().enumerate() {
+        let r = row(j);
+        *cj = r.iter().zip(p).map(|(a, b)| a * b).sum::<f64>() / best.1;
+        // Rounding of one product chain per entry: far below 1e-9 of the row's scale.
+        let scale = cj.abs() * pmax + r.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        if r.iter().zip(p).any(|(a, b)| !((a - *cj * b).abs() <= 1e-9 * scale)) {
+            return None;
+        }
+    }
+    Some((c, super::agq::packed_adjoint_matrix(p, pn)))
+}
+
 fn plan_per_direction() -> bool {
     #[cfg(any(test, feature = "test-support"))]
     return PLAN_PER_DIRECTION.with(std::cell::Cell::get);
@@ -590,7 +645,11 @@ impl CovPlan<'_> {
         let cands = &self.sc.model.indiv_param_partials.mu_fold.thetas;
         let floor = if eta_up { n_eta } else { 0 }
             + (0..n_par).filter(|&i| self.moved_param(m, i) && !cands.contains(&i)).count();
-        if floor >= m.n_dirs {
+        // The exact anchor's predictions take their basis even where it is not narrower than the
+        // directions: only a basis contracts their `Q` ([`Self::contracted_curvature`]), and a
+        // direct run would carry the dense second-order lanes through every pass's reverse.
+        let contract = key == PlanKey::Pred && self.second && !cov_contract_off();
+        if floor >= m.n_dirs && !contract {
             return direct();
         }
         let fold = self.mu_fold().filter(|_| key.folds(pop_is_model));
@@ -618,7 +677,7 @@ impl CovPlan<'_> {
                     .map(Input::Param),
             )
             .collect();
-        if axes.is_empty() || axes.len() >= m.n_dirs {
+        if axes.is_empty() || (axes.len() >= m.n_dirs && !contract) {
             return direct();
         }
         // Per direction of the pass, its tangent on every input, a folded θ's moved onto η.
@@ -726,6 +785,154 @@ impl CovPlan<'_> {
         }
     }
 
+    /// The exact anchor's prediction basis's curvature `(g, t)` ([`BasisAdj`]) along `W`'s
+    /// eigen-directions instead of on the dense `Q` lanes (van de Beek et al. 2026, Eq. 22 and
+    /// A9–A12: the contracted state σ and its adjoints ρ).
+    ///
+    /// The seed `ū` puts `c_j·W` on row `j`'s `Q` lanes ([`q_adjoint_factor`]). With
+    /// `W = Σ_r λ_r v_r v_rᵀ`, `Σ_j c_j⟨W, Q_j⟩ = Σ_j Σ_r c_j λ_r v_rᵀQ_j v_r`: the directional
+    /// layout (`Layout::th`, η seeded along the `v_r`, `1 + 2q` lanes) carries each `v_rᵀQ_j v_r`
+    /// and `v_rᵀG_j`, so `ūᵀP = Σ_j ū_fj f_j + (Vᵀū_Gj)·(VᵀG_j) + Σ_r c_jλ_r v_rᵀQ_j v_r` is one
+    /// functional of its lanes, and its forward over reverse along the basis axes is
+    /// `∇²(ūᵀP)·B` — the same derivatives as the dense layout's, at `1 + 2q` lanes instead of
+    /// `1 + q + q(q+1)/2`. `W` is held at its value here, which is all the curvature term asks:
+    /// how `W` moves (the paper's "not held fixed") reaches the Hessian through the kernel's
+    /// adjoint tangents `u̇̄`, paired with the basis's forward tangents in the Gauss–Newton term
+    /// of [`Self::basis_reverse`].
+    ///
+    /// `None` (the dense layout then serves) outside the exact anchor's prediction plan, under
+    /// the oracle switch, or where a plan has no directional kernel or its guard fails there.
+    fn contracted_curvature(
+        &self, b: &Basis, seed: &[f64], n_out: usize, nl: usize,
+    ) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
+        let pn = b.n_eta;
+        let nq = pn * (pn + 1) / 2;
+        if !self.second || cov_contract_off() || pn == 0 || nl != 1 + pn + nq {
+            return None;
+        }
+        let kept = b.runs.first()?;
+        let plan = &kept.plan;
+        let (ne, np) = (plan.n_eta(), plan.n_theta());
+        if ne != pn || np < b.n_par.min(np) || plan.n_out() != n_out {
+            return None;
+        }
+        let uq: Vec<f64> =
+            (0..n_out).flat_map(|j| seed[j * nl + 1 + pn..(j + 1) * nl].iter().copied()).collect();
+        let (c, w) = q_adjoint_factor(&uq, n_out, pn)?;
+        let eig = nalgebra::SymmetricEigen::new(w);
+        let (lam, v) = (eig.eigenvalues, eig.eigenvectors);
+        let layout = Layout { n: pn as u16, m: pn as u16, th: true, wide: false, tan: 0 };
+        let l = layout.lanes();
+        let eta = &self.sc.eta[..pn];
+        let mut uin = vec![0.0; ne * l];
+        for k in 0..ne {
+            uin[k * l] = eta[k];
+            for r in 0..pn {
+                uin[k * l + 1 + r] = v[(k, r)];
+            }
+        }
+        let params = self.pred_values();
+        let mut pin = vec![0.0; np * l];
+        for i in 0..np.min(params.len()) {
+            pin[i * l] = params[i];
+        }
+        let mut du_bar = vec![0.0; n_out * l];
+        for j in 0..n_out {
+            let s = &seed[j * nl..(j + 1) * nl];
+            du_bar[j * l] = s[0];
+            for r in 0..pn {
+                du_bar[j * l + 1 + r] = (0..pn).map(|k| s[1 + k] * v[(k, r)]).sum::<f64>();
+                du_bar[j * l + 1 + pn + r] = c[j] * lam[r];
+            }
+        }
+        let n_ax = b.axes.len();
+        let n_in = b.n_eta + b.n_par;
+        let mut g = vec![0.0; n_in];
+        let mut t = vec![vec![0.0; n_ax]; n_in];
+        // The axis's input on its value lane (the seeds `V` do not move).
+        let lane_of = |ax: usize| match b.axes[ax] {
+            Input::Eta(k) => k * l,
+            Input::Param(i) => (ne + i) * l,
+        };
+        if plan.rows_serve(layout) {
+            let w_in = (ne + np) * l;
+            let mut tu = vec![0.0; n_ax * w_in];
+            for ax in 0..n_ax {
+                tu[ax * w_in + lane_of(ax)] = 1.0;
+            }
+            let rf = plan.forward_rows(layout, &uin, &pin, &tu, n_ax)?;
+            if !plan.rows_guard(&rf) {
+                return None;
+            }
+            let (mut ub, mut pb) = (vec![0.0; ne * l], vec![0.0; np * l]);
+            let (mut ut, mut pt) = (vec![0.0; n_ax * ne * l], vec![0.0; n_ax * np * l]);
+            if !plan.reverse_rows(&rf, &du_bar, None, &mut ub, &mut pb, &mut ut, &mut pt) {
+                return None;
+            }
+            for k in 0..ne.min(b.n_eta) {
+                g[k] = ub[k * l];
+                for ax in 0..n_ax {
+                    t[k][ax] = ut[(ax * ne + k) * l];
+                }
+            }
+            for i in 0..np.min(b.n_par) {
+                g[b.n_eta + i] = pb[i * l];
+                for ax in 0..n_ax {
+                    t[b.n_eta + i][ax] = pt[(ax * np + i) * l];
+                }
+            }
+        } else {
+            // One forward over reverse per axis at one tangent.
+            let lt = Layout { tan: 1, ..layout };
+            let w = lt.lanes();
+            let widen = |src: &[f64], n: usize| -> Vec<f64> {
+                let mut o = vec![0.0; n * w];
+                for s in 0..n {
+                    o[s * w..s * w + l].copy_from_slice(&src[s * l..(s + 1) * l]);
+                }
+                o
+            };
+            let mut dub = vec![0.0; n_out * w];
+            for j in 0..n_out {
+                dub[j * w..j * w + l].copy_from_slice(&du_bar[j * l..(j + 1) * l]);
+            }
+            for ax in 0..n_ax {
+                let (mut u1, mut p1) = (widen(&uin, ne), widen(&pin, np));
+                match b.axes[ax] {
+                    Input::Eta(k) => u1[k * w + l] = 1.0,
+                    Input::Param(i) => p1[i * w + l] = 1.0,
+                }
+                let mut du = vec![0.0; (n_out + 1) * w];
+                let fwd = plan.forward_layout(lt, &u1, &p1, &mut du)?;
+                if du[n_out * w] != 1.0 {
+                    return None;
+                }
+                let (mut ub, mut pb) = (kj::Buf::new(ne * w), kj::Buf::new(np * w));
+                if !plan.reverse_tangent_from(&fwd, 1, &mut ub, &mut pb, &dub) {
+                    return None;
+                }
+                for k in 0..ne.min(b.n_eta) {
+                    t[k][ax] = ub[k * w + l];
+                    if ax == 0 {
+                        g[k] = ub[k * w];
+                    }
+                }
+                for i in 0..np.min(b.n_par) {
+                    t[b.n_eta + i][ax] = pb[i * w + l];
+                    if ax == 0 {
+                        g[b.n_eta + i] = pb[i * w];
+                    }
+                }
+            }
+        }
+        if !(g.iter().all(|v| v.is_finite()) && t.iter().flatten().all(|v| v.is_finite())) {
+            return None;
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        COV_CONTRACTED.with(|k| k.set(k.get() + 1));
+        Some((g, t))
+    }
+
     /// [`Self::plan_reverse_lanes`] of a plan assembled from its basis, under forward over
     /// reverse: the inputs' adjoint tangents along each of the pass's directions, `M·c_a`
     /// (the basis's forward over reverse, formed with `ū` on the first pass) plus the
@@ -755,6 +962,14 @@ impl CovPlan<'_> {
             .collect();
         if b.adj.as_ref().is_some_and(|a| a.seed != seed) {
             b.adj = None;
+        }
+        let contracted = if b.adj.is_none() && u.key == PlanKey::Pred {
+            self.contracted_curvature(b, &seed, n_out, nl)
+        } else {
+            None
+        };
+        if let Some((g, t)) = contracted {
+            b.adj = Some(BasisAdj { g, t, seed: seed.clone() });
         }
         if b.adj.is_none() {
             // `∇²(ūᵀP)·B`: the basis's forward over reverse, `ū` on the value lanes.

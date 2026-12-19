@@ -5437,6 +5437,22 @@ pub fn note_rows(i: usize) {
     });
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Test switch: a rows forward or reverse runs each matrix call once per seed at one
+    /// tangent (the previous arrangement) instead of once at every seed's tangent block.
+    pub static MAT_ROWS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Matrix calls this thread ran once for every seed of a rows forward or reverse.
+    pub static MAT_ROWS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn mat_rows_off() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    return MAT_ROWS_OFF.with(std::cell::Cell::get);
+    #[cfg(not(any(test, feature = "test-support")))]
+    false
+}
+
 /// A plan's forward along several directions at once, kept for its reverse
 /// ([`Plan::forward_rows`], [`Plan::reverse_rows`]): every slot's values, per seed every slot's
 /// tangents, per seed every loop call's log (#2980).
@@ -6039,6 +6055,51 @@ impl Plan {
                         }
                     }
                 }
+                (Call::Loop { spec: CallKind::Mat(_), args, outs }, Kern::Mat(m))
+                    if li > 0 && seeds <= usize::from(u8::MAX) && !mat_rows_off() =>
+                {
+                    li -= 1;
+                    // Every seed in one forward over reverse at `seeds` tangent blocks: the
+                    // shared adjoint's reverse once, each seed's tangent of it (as the forward).
+                    let lt = Layout { tan: seeds as u8, ..layout };
+                    let w = lt.lanes();
+                    let mut inputs = Vec::with_capacity(args.len() * w);
+                    for &a in args {
+                        let a = a as usize;
+                        inputs.extend_from_slice(&sh[a * l..(a + 1) * l]);
+                        for x in 0..l {
+                            for sd in 0..seeds {
+                                inputs.push(ts[sd * 2 * need + a * l + x]);
+                            }
+                        }
+                    }
+                    let mut out_adj = Vec::with_capacity(outs.len() * w);
+                    for &o in outs {
+                        let o = o as usize;
+                        out_adj.extend_from_slice(&sh[need + o * l..need + (o + 1) * l]);
+                        for x in 0..l {
+                            for sd in 0..seeds {
+                                out_adj.push(ts[sd * 2 * need + need + o * l + x]);
+                            }
+                        }
+                    }
+                    let mut in_adj = vec![0.0; args.len() * w];
+                    if !m.run_rev(lt, Sweep::TangentReverse, &inputs, 1, &out_adj, &mut in_adj) {
+                        return false;
+                    }
+                    #[cfg(any(test, feature = "test-support"))]
+                    MAT_ROWS_CALLS.with(|c| c.set(c.get() + 1));
+                    for (j, &a) in args.iter().enumerate() {
+                        let a = a as usize;
+                        for x in 0..l {
+                            sh[need + a * l + x] += in_adj[j * w + x];
+                            for sd in 0..seeds {
+                                ts[sd * 2 * need + need + a * l + x] +=
+                                    in_adj[j * w + l + x * seeds + sd];
+                            }
+                        }
+                    }
+                }
                 (Call::Loop { spec, args, outs }, k) if li > 0 => {
                     li -= 1;
                     for sd in 0..seeds {
@@ -6250,6 +6311,48 @@ impl Plan {
                             );
                         }
                     }
+                }
+                (Call::Loop { spec: CallKind::Mat(_), args, outs }, Kern::Mat(m))
+                    if seeds <= usize::from(u8::MAX) && !mat_rows_off() =>
+                {
+                    // Every seed in one call at `seeds` tangent blocks: the product (or solve)
+                    // of the values once, each seed's tangent by the product rule, where a call
+                    // per seed at one tangent recomputed the values' every time.
+                    let lt = Layout { tan: seeds as u8, ..layout };
+                    let w = lt.lanes();
+                    let mut inputs = take(0);
+                    for &a in args {
+                        let a = a as usize;
+                        inputs.extend_from_slice(&buf[a * l..(a + 1) * l]);
+                        // Each base lane's tangents together, seed by seed (`tl`).
+                        for x in 0..l {
+                            for sd in 0..seeds {
+                                inputs.push(tb[sd * stride + a * l + x]);
+                            }
+                        }
+                    }
+                    let mut out = take(outs.len() * w);
+                    let ok = m.run(lt, &inputs, &mut out);
+                    #[cfg(any(test, feature = "test-support"))]
+                    MAT_ROWS_CALLS.with(|c| c.set(c.get() + 1));
+                    for lg in logs.iter_mut() {
+                        lg.push(CallLog::Fixed(None));
+                    }
+                    give(inputs);
+                    if !ok {
+                        give(out);
+                        return None;
+                    }
+                    for (j, &o) in outs.iter().enumerate() {
+                        let o = o as usize;
+                        buf[o * l..(o + 1) * l].copy_from_slice(&out[j * w..j * w + l]);
+                        for x in 0..l {
+                            for sd in 0..seeds {
+                                tb[sd * stride + o * l + x] = out[j * w + l + x * seeds + sd];
+                            }
+                        }
+                    }
+                    give(out);
                 }
                 (Call::Loop { spec, args, outs }, k) => {
                     // Per seed at one tangent: the packed lanes are the values, then the tangents.
