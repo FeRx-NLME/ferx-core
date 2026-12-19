@@ -2949,7 +2949,8 @@ fn a_recorded_jacobian_of_a_power_at_a_zero_base_is_the_duals_slope() {
 #[test]
 fn extended_masks_match_a_fresh_walk() {
     let _rec = begin();
-    let fresh = || rec(|r| direction_masks(&r.code, r.n_regs as usize, &r.eta_regs, false));
+    let fresh =
+        || rec(|r| direction_masks(&r.code, r.n_regs as usize, &r.eta_regs, &r.loops, false));
     let check = |what: &str| assert_eq!(*rec(|r| r.masks()), fresh(), "{what}");
     let (e0, e1) = (Tr::eta(0, 1.5), Tr::eta(1, 2.5));
     let a = e0 * e0;

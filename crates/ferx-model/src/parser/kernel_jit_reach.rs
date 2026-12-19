@@ -451,7 +451,7 @@ pub(super) fn counts(
     code: &[Flat], n_regs: usize, eta_regs: &[(u32, usize)], loops: &[CallKind], outs: &[u32],
     q: usize,
 ) -> Plans {
-    let real = direction_masks(code, n_regs, eta_regs, false);
+    let real = direction_masks(code, n_regs, eta_regs, loops, false);
     let sites = call_sites(code);
     let needed = adjoint_needed(code, n_regs, loops, outs, &sites);
     let mut m = vec![DirMask::NONE; n_regs];
@@ -958,6 +958,159 @@ mod tests {
             );
             let lay = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
             assert_eq!(lanes_and_grads(run(false), lay, 2), lanes_and_grads(rec, lay, 2), "{m:?}");
+        }
+    }
+
+    /// A moving switch moves only the states its arms differ on, and those downstream of them:
+    /// `u3` (a state of its own, no η in its start or its rate) is not touched by the crossing,
+    /// so it carries no direction although the crossing time carries both; `u4` reads `u1`, so
+    /// the crossing moves it. The lanes match the unpruned kernels bit for bit, the gradients to round-off, and the state
+    /// outside the switch's reach is an exact zero (the unpruned jump's `u3` lanes are zero too).
+    #[test]
+    fn a_switch_moves_only_the_states_its_arms_differ_on() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        use crate::sens::num::BranchCmp;
+        for m in METHODS {
+            let run = |prune: bool| {
+                NO_PRUNE.with(|f| f.set(!prune));
+                FORCE.with(|f| f.set(true));
+                let _rec = begin();
+                let (e0, e1) = (Tr::eta(0, 0.1), Tr::eta(1, 0.1));
+                let k = |c: f64| Tr::from_f64(c);
+                let thr = k(0.6) * e1.exp();
+                let u0 = vec![k(1.0) + k(0.2) * e0, k(0.0), k(0.0), k(2.0), k(0.0)];
+                let rhs = move |u: &[Tr], _p: &[Tr], _t: Tr, du: &mut [Tr]| {
+                    let n = 5;
+                    let (g, bias) =
+                        if u.len() > n { (u[0] - thr, u[n]) } else { (u[0] - thr, k(0.0)) };
+                    if u.len() == n {
+                        crate::ode::solver::note_switches(1);
+                    }
+                    let rate = Tr::select_if(BranchCmp::Gt, g + bias, k(0.0), k(0.2), k(0.8));
+                    du[0] = -(rate * u[0]);
+                    du[1] = k(0.5) * u[0] - k(0.5) * u[1];
+                    du[2] = k(0.5) * u[1] - k(0.3) * u[2];
+                    du[3] = -(k(0.4) * u[3]);
+                    du[4] = k(0.5) * u[1] + k(0.1) * u[3] - k(0.3) * u[4];
+                    if u.len() > n {
+                        du[n] = g;
+                    }
+                };
+                let opts = OdeSolverOptions {
+                    reltol: 1e-6,
+                    abstol: 1e-9,
+                    method: m,
+                    ..Default::default()
+                };
+                let mut auto = OdeAutoSwitchState::default();
+                let (hard, _) =
+                    Tr::ode_segment(&rhs, &u0, (0.0, 4.0), &[], &[4.0], &[], &opts, &mut auto)
+                        .expect("records as a loop call");
+                let y: Vec<u32> = hard[0].u.iter().map(|x| x.reg()).collect();
+                let rec = end(Some(y)).expect("records");
+                NO_PRUNE.with(|f| f.set(false));
+                rec
+            };
+            let rec = run(true);
+            let both = vec![0, 1];
+            assert_eq!(
+                dirs_of(&rec, 2),
+                vec![both.clone(), both.clone(), both.clone(), vec![], both],
+                "{m:?}: the crossing moves the chain, not the state of its own"
+            );
+            let lay = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+            let (pruned, dense) =
+                (lanes_and_grads(rec, lay, 2), lanes_and_grads(run(false), lay, 2));
+            // The lanes are equal; the unpruned jump's `u3` is the state plus terms that cancel
+            // to round-off, which the reverse sweep carries (a last-bit difference at most).
+            assert_eq!(pruned.0, dense.0, "{m:?}");
+            for (a, b) in pruned.1.iter().flatten().zip(dense.1.iter().flatten()) {
+                assert!((a - b).abs() <= 1e-14 * a.abs().max(1e-3), "{m:?}: {a:e} {b:e}");
+            }
+            assert!(dense.0[3][1..].iter().all(|&x| x == 0.0), "{m:?}: u3 has no lane");
+            assert!(dense.0[2][1] != 0.0 && dense.0[4][1] != 0.0);
+        }
+    }
+
+    /// Two independent compartments with a dose between two segments: `a` decays at a rate
+    /// carrying η0 and is dosed by an amount carrying `dose_eta`, `b` decays at a rate carrying
+    /// η1. The second segment's states carry what reaches them: `b` η1 alone whatever the dose,
+    /// `a` η0 and the dose's.
+    fn dosed(method: crate::ode::solver::OdeMethod, dose_eta: bool) -> Recording {
+        FORCE.with(|f| f.set(true));
+        let _rec = begin();
+        let (e0, e1) = (Tr::eta(0, 0.1), Tr::eta(1, 0.1));
+        let k = |c: f64| Tr::from_f64(c);
+        let p = [k(0.5) * e0.exp(), k(0.3) * e1.exp()];
+        let mut u = vec![k(1.0), k(2.0)];
+        let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
+            du[0] = -(p[0] * u[0]);
+            du[1] = -(p[1] * u[1]);
+        };
+        let opts = OdeSolverOptions { reltol: 1e-6, abstol: 1e-9, method, ..Default::default() };
+        let mut auto = OdeAutoSwitchState::default();
+        for s in 0..3 {
+            let span = (4.0 * s as f64, 4.0 * (s + 1) as f64);
+            let (hard, _) = Tr::ode_segment(&rhs, &u, span, &p, &[span.1], &[], &opts, &mut auto)
+                .expect("records as a loop call");
+            u = hard[0].u.clone();
+            if s == 0 {
+                // A dose into `a` (its amount carries η1 when asked).
+                u[0] = u[0] + if dose_eta { k(1.0) * e1.exp() } else { k(1.0) };
+            }
+        }
+        end(Some(u.iter().map(|x| x.reg()).collect())).expect("records")
+    }
+
+    fn dirs_of_call(rec: &Recording, call: usize, n_eta: usize) -> Vec<Vec<usize>> {
+        let Some(CallKind::Ode(spec)) = rec.loops.get(call) else { panic!("an ODE call") };
+        spec.state_dirs().iter().map(|m| (0..n_eta).filter(|&k| m.has(k)).collect()).collect()
+    }
+
+    /// A dose adds the directions of its own compartment and amount, and the states it does not
+    /// touch stay pruned across the dose boundary (each segment's masks follow the actual reach,
+    /// not the union of the earlier segments'). Mutation: the loop outputs taking the union of
+    /// the call's inputs (the old walk) makes every later state carry both directions.
+    #[test]
+    fn a_dose_adds_only_its_compartments_directions_to_later_segments() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        for m in METHODS {
+            let plain = dosed(m, false);
+            for call in 0..3 {
+                assert_eq!(
+                    dirs_of_call(&plain, call, 2),
+                    vec![vec![0], vec![1]],
+                    "{m:?} segment {call}"
+                );
+            }
+            let with_eta = dosed(m, true);
+            assert_eq!(dirs_of_call(&with_eta, 0, 2), vec![vec![0], vec![1]], "{m:?}");
+            for call in 1..3 {
+                assert_eq!(
+                    dirs_of_call(&with_eta, call, 2),
+                    vec![vec![0, 1], vec![1]],
+                    "{m:?} segment {call}"
+                );
+            }
+        }
+    }
+
+    /// The per-segment masks give the unpruned kernels' lanes and gradients bit for bit.
+    #[test]
+    fn a_dosed_subject_matches_the_unpruned_kernels() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let packed = Layout { m: 3, ..first };
+        for m in METHODS {
+            for lay in [first, packed] {
+                let run = |prune: bool| {
+                    NO_PRUNE.with(|f| f.set(!prune));
+                    let rec = dosed(m, true);
+                    NO_PRUNE.with(|f| f.set(false));
+                    lanes_and_grads(rec, lay, 2)
+                };
+                assert_eq!(run(false), run(true), "{m:?} {lay:?}");
+            }
         }
     }
 

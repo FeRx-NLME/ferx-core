@@ -364,11 +364,11 @@ impl Rec {
     /// Each register's live directions over the code recorded so far ([`direction_masks`],
     /// not dense), walking only what was recorded since the last call.
     fn masks(&mut self) -> std::rc::Rc<Vec<DirMask>> {
-        self.mask_walk.extend(&self.code, self.n_regs as usize, &self.eta_regs, false);
+        self.mask_walk.extend(&self.code, self.n_regs as usize, &self.eta_regs, &self.loops, false);
         #[cfg(test)]
         assert_eq!(
             *self.mask_walk.m,
-            direction_masks(&self.code, self.n_regs as usize, &self.eta_regs, false),
+            direction_masks(&self.code, self.n_regs as usize, &self.eta_regs, &self.loops, false),
             "the extended masks are the whole recording's"
         );
         self.mask_walk.m.clone()
@@ -4721,10 +4721,10 @@ impl std::ops::BitAnd<&DirMask> for &DirMask {
 /// `DirMask::FREE` when it depends on any input. A lane outside it is an exact zero, whatever the
 /// inputs' values.
 pub fn direction_masks(
-    code: &[Flat], n_regs: usize, eta_regs: &[(u32, usize)], dense: bool,
+    code: &[Flat], n_regs: usize, eta_regs: &[(u32, usize)], loops: &[CallKind], dense: bool,
 ) -> Vec<DirMask> {
     let mut w = MaskWalk::default();
-    w.extend(code, n_regs, eta_regs, dense);
+    w.extend(code, n_regs, eta_regs, loops, dense);
     std::rc::Rc::unwrap_or_clone(w.m)
 }
 
@@ -4740,18 +4740,26 @@ struct MaskWalk {
     etas: usize,
     loop_acc: DirMask,
     in_args: bool,
+    /// The loop call the walk is past, whose outputs it is reading.
+    call: Option<usize>,
 }
 
 impl MaskWalk {
     /// Walk `code` and `eta_regs` past where the walk stood.
-    fn extend(&mut self, code: &[Flat], n_regs: usize, eta_regs: &[(u32, usize)], dense: bool) {
+    fn extend(
+        &mut self, code: &[Flat], n_regs: usize, eta_regs: &[(u32, usize)], loops: &[CallKind],
+        dense: bool,
+    ) {
         let m = std::rc::Rc::make_mut(&mut self.m);
         m.resize(n_regs, DirMask::NONE);
         for &(r, k) in &eta_regs[self.etas..] {
             m[r as usize] = DirMask::eta(k);
         }
-        // A loop call's outputs depend on every input of the call (its `LoopArg`s, which start
-        // afresh at each call's first).
+        // A loop call's outputs depend on what its inputs do (its `LoopArg`s, which start
+        // afresh at each call's first); an ODE call's output is one state at one time, which
+        // carries what that state does over the segment (`LoopSpec::state_dirs`), so a state no
+        // direction reaches stays free of it across the call (a dose into one compartment
+        // leaves the others' lanes out). A dense plan keeps the union.
         for f in &code[self.code..] {
             if let Flat::LoopArg { a } = *f {
                 if !self.in_args {
@@ -4762,9 +4770,17 @@ impl MaskWalk {
                 continue;
             }
             self.in_args = false;
+            if let Flat::Loop { id } = *f {
+                self.call = Some(id as usize);
+            }
             let Some(d) = def(f) else { continue };
             let v = match *f {
-                Flat::LoopOut { .. } => self.loop_acc.clone(),
+                Flat::LoopOut { k, .. } => match self.call.and_then(|c| loops.get(c)) {
+                    Some(CallKind::Ode(spec)) if !dense => {
+                        &self.loop_acc & &spec.out_dirs(k as usize)
+                    }
+                    _ => self.loop_acc.clone(),
+                },
                 Flat::LoadState { .. } => m[d as usize].clone(),
                 Flat::LoadParam { .. } => {
                     if dense {
@@ -4998,7 +5014,7 @@ impl Recording {
     ) -> Option<(Plan, Vec<Box<[u32]>>)> {
         let lanes = layout.lanes();
         let n_regs = self.n_regs as usize;
-        let masks = direction_masks(&self.code, n_regs, &self.eta_regs, self.dense);
+        let masks = direction_masks(&self.code, n_regs, &self.eta_regs, &self.loops, self.dense);
         // A plan with no η slot (a steady-state sub-plan, a θ-input kernel) or a dense one
         // carries no η lanes the analysis could remove.
         if reach::enabled() && self.ode && !self.dense && !self.eta_regs.is_empty() {

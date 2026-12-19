@@ -125,6 +125,10 @@ impl LoopSpec {
     pub(super) fn state_dirs(&self) -> &[DirMask] {
         &self.state_dirs
     }
+    /// The directions of output `k`: its state's, over the span.
+    pub(super) fn out_dirs(&self, k: usize) -> DirMask {
+        self.state_dirs.get(k % self.n).cloned().unwrap_or(DirMask::ALL)
+    }
     /// The states the call carries.
     pub(super) fn n_state(&self) -> usize {
         self.n
@@ -211,7 +215,7 @@ fn forced_field(
 #[allow(clippy::too_many_arguments)]
 fn jump_tr(
     rhs: &dyn Fn(&[Tr], &[Tr], Tr, &mut [Tr]), u: &[Tr], params: &[Tr], t: Tr, k: usize,
-    n_sw: usize, pos: bool,
+    n_sw: usize, pos: bool, moved: &[bool],
 ) -> Vec<Tr> {
     let n = u.len();
     let zero = Tr::k(0.0);
@@ -252,7 +256,54 @@ fn jump_tr(
         d = jet(d - g / c);
     }
     let y = flow(u, zero, d, before);
-    flow(&y, d, zero - d, after)
+    let mut past = flow(&y, d, zero - d, after);
+    // A state the switch does not reach is the same on both arms (the two flows of it are
+    // the same flow, run forward and back): it passes through.
+    for (p, (&m, &x)) in past.iter_mut().zip(moved.iter().zip(u)) {
+        if !m {
+            *p = x;
+        }
+    }
+    past
+}
+
+/// The states whose crossing of switch `k` moves them: those whose right-hand side differs
+/// between the arms, and every state that depends on one of them through `rhs_deps` (row `i`
+/// the states `i`'s derivative reads, `reach::out_deps`). The arms are recorded in one body,
+/// where a state whose expression is the same on both arms is one register; a state outside
+/// the set has the same flow on both arms, so the saltation leaves it where it was.
+fn moved_by_switch(
+    rhs: &dyn Fn(&[Tr], &[Tr], Tr, &mut [Tr]), vals: &[f64], caps: &mut Vec<u32>, params: &[Tr],
+    k: usize, n_sw: usize, rhs_deps: &[Box<[u64]>],
+) -> Vec<bool> {
+    let n = vals.len() - 1;
+    let (arms, _) = record_body(vals, caps, |v| {
+        let mut out = Vec::with_capacity(2 * n);
+        for pos in [false, true] {
+            let mut du = vec![Tr::k(0.0); n];
+            forced_field(rhs, &v[..n], params, v[n], k, n_sw, pos, &mut du);
+            out.extend(du);
+        }
+        out
+    });
+    let mut moved: Vec<bool> = (0..n).map(|i| arms.outs_r[i] != arms.outs_r[n + i]).collect();
+    // Close it under the dependency.
+    loop {
+        let mut grown = false;
+        for i in 0..n {
+            if !moved[i]
+                && rhs_deps
+                    .get(i)
+                    .is_some_and(|d| (0..n).any(|j| moved[j] && d[j / 64] >> (j % 64) & 1 == 1))
+            {
+                moved[i] = true;
+                grown = true;
+            }
+        }
+        if !grown {
+            return moved;
+        }
+    }
 }
 
 /// Record `f` over fresh variables (their record-time values `vals`) as a body, cut out of the
@@ -599,11 +650,11 @@ pub(super) fn record_segment(
     let (t0, tf) = t_span;
     let dt0 = opts.initial_dt.min((tf - t0) / 10.0).max(opts.min_dt);
     // Inside a sub-plan region every input lane may be live (its parameters are dense).
-    let masks = rec(|r| {
+    let (masks, in_sub) = rec(|r| {
         if r.sub_depth > 0 {
-            Rc::new(vec![DirMask::ALL; r.n_regs as usize])
+            (Rc::new(vec![DirMask::ALL; r.n_regs as usize]), true)
         } else {
-            r.masks()
+            (r.masks(), false)
         }
     });
     // Every lane the state can carry: what its inputs do.
@@ -641,11 +692,22 @@ pub(super) fn record_segment(
             rhs(&ue, params, v[n], &mut du);
             du.split_off(n)
         });
+        let moved: Vec<Vec<bool>> = (0..n_sw)
+            .map(|k| {
+                if super::reach::pruning() {
+                    moved_by_switch(rhs, &vals, &mut caps, params, k, n_sw, &rhs_p.reach)
+                } else {
+                    vec![true; n]
+                }
+            })
+            .collect();
         let jumps = (0..2 * n_sw)
             .map(|m| {
                 let (k, pos) = (m / 2, m % 2 == 1);
-                record_body(&vals, &mut caps, |v| jump_tr(rhs, &v[..n], params, v[n], k, n_sw, pos))
-                    .0
+                record_body(&vals, &mut caps, |v| {
+                    jump_tr(rhs, &v[..n], params, v[n], k, n_sw, pos, &moved[k])
+                })
+                .0
             })
             .collect();
         (Some(g), jumps)
@@ -713,6 +775,10 @@ pub(super) fn record_segment(
     if rec(|r| r.failed.is_some()) {
         return entry_state(u0, saveat, interp_at);
     }
+    // The recording made registers since: the literals the steppers' workspaces start from (a
+    // zero Jacobian entry no tangent reached, say), which the bodies read as captures. They
+    // carry no direction; read as unknown they would make every state dense.
+    let masks = if in_sub { masks } else { rec(|r| r.masks()) };
     // A moving end is one more capture: no body reads it, the driver does.
     let mut span_caps = [None, None];
     if let Some((a, b)) = span {
@@ -760,7 +826,6 @@ pub(super) fn record_segment(
         sw_g,
         jumps,
         tables: OnceLock::new(),
-        #[cfg(test)]
         state_dirs: lanes.u.clone(),
     });
     // The record-time values: a run at the value-only layout.
