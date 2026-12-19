@@ -258,7 +258,7 @@ fn lu_factor_body<T: PkNum>(m: &mut [T], piv: &mut [T], n: usize) -> bool {
 /// The pivot storage [`lu_factor_in_place_g`] needs for `T`: the pivot rows, and for a
 /// recording type (#2786) also the values' LU and the matrix itself
 /// (`[pivots (n) | LU (n²) | A (n²) | block LUs (n²) | block pivots (n)]`,
-/// `lu_factor_recorded`; the last two are the structure-preserving solve's, [`scc_blocks`]).
+/// `lu_factor_recorded`; the last two are the structure-preserving solve's, `scc_blocks`).
 pub fn lu_piv_len<T: PkNum>(n: usize) -> usize {
     if T::RECORDS_BRANCHES {
         2 * n + 3 * n * n
@@ -322,7 +322,7 @@ thread_local! {
     pub static DENSE_SOLVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Holds a Jacobian pattern ([`JAC_PATTERN`], row-major `n × n`) for the recorded solves of its
+/// Holds a Jacobian pattern (`JAC_PATTERN`, row-major `n × n`) for the recorded solves of its
 /// scope.
 pub struct JacPattern(Option<Vec<bool>>);
 
@@ -444,7 +444,7 @@ fn store_block<T: PkNum>(piv: &mut [T], n: usize, b: &[usize], out: &[T]) {
     }
 }
 
-/// `x` solved against `a` by its block structure ([`scc_blocks`]) and the block factorizations
+/// `x` solved against `a` by its block structure (`scc_blocks`) and the block factorizations
 /// in `piv`: each block, in dependency order, takes the blocks before it off its right-hand side
 /// (by the matrix's values: the factorization is a constant of the computation, as in
 /// [`lu_solve_recorded`]) and is solved against its own LU. The solve reads only what the
