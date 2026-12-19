@@ -3670,6 +3670,8 @@ pub fn compile_guarded(queued: &std::sync::atomic::AtomicBool, compile: impl FnO
 /// instructions at 512, 23.9G at 128 and 16 alike, against 23.4G before the cold tier changed.
 pub const TIER1_CALLS: usize = 128;
 pub const TIER2_CALLS: usize = 4096;
+/// Each this many instructions of a kernel add [`TIER1_CALLS`] to its first promotion point.
+pub const TIER1_SCALE_INSTS: usize = 8192;
 
 pub const TIER3_CALLS: usize = 1 << 16;
 /// The largest kernel the backtracking allocator compiles in linear time (measured: 3 µs per
@@ -3768,6 +3770,25 @@ impl Tiered {
         }
     }
 
+    /// The call count that promotes this kernel to the first compiled tier: [`TIER1_CALLS`] for
+    /// a small kernel, more as it grows by [`TIER1_SCALE_INSTS`]. The break-even above is
+    /// size-free, but a kernel of tens of thousands of instructions is compiled once per subject
+    /// and run a few hundred times in a whole fit, so the compile is never repaid: measured on
+    /// AGQ fits (4 effects, 15 subjects, 4 threads, user time), with the tier off against 128
+    /// calls, closed-form n_agq=5 (kernels to 617k instructions) 7.5 s -> 4.5 s, ODE n_agq=5
+    /// 22.3 s -> 17.5 s, ODE n_agq=3 4.1 s -> 3.7 s, and no change on FOCEI (kernels under 5k).
+    #[inline]
+    fn tier1_calls(&self) -> usize {
+        TIER1_CALLS * (1 + self.n_insts / TIER1_SCALE_INSTS)
+    }
+
+    /// [`Self::tier1_calls`]' scaling applied to the second tier's point, so a large kernel
+    /// does not skip to the optimizing compile.
+    #[inline]
+    fn tier2_calls(&self) -> usize {
+        TIER2_CALLS * (1 + self.n_insts / TIER1_SCALE_INSTS)
+    }
+
     /// Count `k` calls, promoting at each tier's point crossed. The count is a plain load
     /// and store, not a locked add — a lost update between threads only delays a promotion
     /// — and each tier is compiled once (`Self::tier`).
@@ -3781,7 +3802,8 @@ impl Tiered {
         self.calls.store(n1, Relaxed);
         // Only a call that crosses a tier's point promotes: between them nothing changes, and
         // the shared `want` stays untouched.
-        if [TIER1_CALLS, TIER2_CALLS, TIER3_CALLS].iter().any(|&t| n0 < t && n1 >= t) {
+        if [self.tier1_calls(), self.tier2_calls(), TIER3_CALLS].iter().any(|&t| n0 < t && n1 >= t)
+        {
             self.promote_to(n1);
         }
     }
@@ -3791,10 +3813,12 @@ impl Tiered {
     fn promote_to(&self, n: usize) {
         let want = if n >= TIER3_CALLS && self.n_insts <= TIER3_MAX_INSTS {
             3
-        } else if n >= TIER2_CALLS {
+        } else if n >= self.tier2_calls() {
             2
-        } else {
+        } else if n >= self.tier1_calls() {
             1
+        } else {
+            return;
         };
         if want <= self.want.fetch_max(want, Relaxed) {
             return;
@@ -7270,6 +7294,27 @@ mod seg_tests {
         let mut small = sum_func(l);
         small.insts.truncate(SEG_MIN_INSTS);
         assert!(SegPlan::new(&small, false, 0).is_none());
+    }
+
+    /// A kernel's first compiled tier is reached later the larger it is, the second with it
+    /// (a large kernel is not compiled for the optimizer's tier before its first): a small one
+    /// keeps the calibrated points, bit for bit. Mutation: drop the scaling in either point and
+    /// the large kernel's assertions fail; scale the small one and the first does.
+    #[test]
+    fn a_large_kernels_tier_points_scale_with_its_size() {
+        let l = layout().lanes();
+        let small = Tiered::new(sum_func_n(8, l), layout(), 8, false, 0);
+        assert!(small.n_insts < TIER1_SCALE_INSTS);
+        assert_eq!((small.tier1_calls(), small.tier2_calls()), (TIER1_CALLS, TIER2_CALLS));
+        let big = Tiered::new(sum_func_n(M, l), layout(), M, false, 0);
+        let k = 1 + big.n_insts / TIER1_SCALE_INSTS;
+        assert!(k > 1, "fixture: {} instructions", big.n_insts);
+        assert_eq!((big.tier1_calls(), big.tier2_calls()), (TIER1_CALLS * k, TIER2_CALLS * k));
+        // The calls: none promote below the point, the first tier at it.
+        big.count(TIER1_CALLS * k - 1);
+        assert_eq!(big.want.load(Relaxed), 0);
+        big.count(1);
+        assert_eq!(big.want.load(Relaxed), 1);
     }
 
     #[test]
