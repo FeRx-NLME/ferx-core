@@ -5242,7 +5242,7 @@ impl MultistartProfile {
 /// `FERX_PROFILE=1` line-search trial histogram: slot `k < 11` counts searches that accepted at
 /// trial `k`, slot 11 those that accepted at trial 11 or later, slot 12 those that found no step;
 /// `PROFILE_LS_OBJ_EVALS` counts the objective evaluations they spent. Slot 13 counts searches
-/// accepted below the solver noise (`INNER_FTOL_REL`).
+/// that stopped at the solver's noise floor with no step taken (`INNER_FTOL_REL`).
 pub(crate) static PROFILE_LS_HIST: [std::sync::atomic::AtomicU64; 14] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 14];
 pub(crate) static PROFILE_LS_OBJ_EVALS: std::sync::atomic::AtomicU64 =
@@ -5306,7 +5306,7 @@ fn profile_report_lines() -> Vec<String> {
     if hist.iter().any(|&c| c > 0) {
         lines.push(format!(
             "[profile] inner line search: accept-trial histogram (0..10, 11+) {:?}; no step {}; \
-             noise-floor accepts {}; {} objective evals",
+             stopped at the noise floor {}; {} objective evals",
             &hist[..12],
             hist[12],
             hist[13],
@@ -8048,8 +8048,11 @@ fn choose_step(
         None => None,
     };
     let floor = step_below_noise_floor(enable_stall && !gnorm_improving, d, g, f_cur);
-    let mut noise_stop = false;
-    let (alpha, f_new) = backtracking_line_search(
+    // A noise stop declares convergence like the single-trial floor, so the same guard arms it:
+    // while the gradient norm is still falling, the backtrack runs on. (Letting the stop fire
+    // there and calling it a failure sent every such solve to Nelder–Mead: 4.6k of them, the
+    // fit never converged.)
+    let search = backtracking_line_search(
         obj,
         prime,
         x,
@@ -8059,10 +8062,13 @@ fn choose_step(
         line_search_point,
         short_line_search,
         floor,
-        enable_stall,
-        &mut noise_stop,
+        enable_stall && !gnorm_improving,
     );
-    let floor = floor || noise_stop;
+    let (alpha, f_new, floor) = match search {
+        LineSearch::Accepted(alpha, f_new) => (alpha, f_new, floor),
+        LineSearch::NoStep => (0.0, f_cur, floor),
+        LineSearch::NoiseStop => (0.0, f_cur, true),
+    };
     if alpha == 0.0 && floor && tried {
         return StepChoice::ConvergedAtFloor;
     }
@@ -8265,10 +8271,10 @@ const NOISE_FLOOR_MIN_TRIAL: usize = 3;
 /// `f0` is the objective at `x`, supplied by the caller (the inner BFGS already
 /// tracks it), so the line search no longer recomputes `obj(x)` on every call.
 ///
-/// Returns `(alpha, f_at_x_plus_alpha_d)`. `alpha == 0.0` signals that no
-/// sufficient-decrease step exists along `d` (non-descent direction, or the
-/// directional decrease is below numerical resolution); the caller treats that
-/// as a stationary point.
+/// Returns the accepted `(alpha, f_at_x_plus_alpha_d)`, [`LineSearch::NoStep`] when no
+/// sufficient-decrease step exists along `d` (non-descent direction, or the directional
+/// decrease is below numerical resolution), or [`LineSearch::NoiseStop`] when it stopped at
+/// an ODE objective's noise floor.
 fn backtracking_line_search(
     obj: &dyn Fn(&[f64]) -> f64,
     prime: Option<&PrimeFn<'_>>,
@@ -8284,10 +8290,7 @@ fn backtracking_line_search(
     // The objective is an adaptive ODE solve (`enable_stall`): its noise floor sits above
     // the flat-step threshold, so a trial that moves neither way by more than it says nothing.
     noise_floor: bool,
-    // Set when `0.0` is returned because the search reached the noise floor, rather than
-    // because no step exists: the solve has converged to the resolution of the objective.
-    noise_stop: &mut bool,
-) -> (f64, f64) {
+) -> LineSearch {
     let c1 = 1e-4;
     let dg: f64 = d.iter().zip(g.iter()).map(|(di, gi)| di * gi).sum();
     // Not a *finite* descent direction: nothing to do (caller falls back / stops).
@@ -8296,7 +8299,7 @@ fn backtracking_line_search(
     // below evaluates to `inf/inf = NaN`, which poisons `alpha` and makes the
     // `clamp` on the *next* trial panic (its bounds `0.1·α`/`0.5·α` become NaN).
     if !(dg < 0.0) || !dg.is_finite() {
-        return (0.0, f0);
+        return LineSearch::NoStep;
     }
 
     let mut alpha = 1.0;
@@ -8315,13 +8318,16 @@ fn backtracking_line_search(
         };
         if f_new.is_finite() && f_new <= f0 + c1 * alpha * dg {
             profile_line_search(trial.min(11), trial + 1);
-            return (alpha, f_new);
+            return LineSearch::Accepted(alpha, f_new);
         }
         // A rejected trial whose predicted gain is below the flat-step threshold and whose
-        // objective rose by no more than it: on an ODE objective that is solver noise, not
-        // information. Measured on a nonlinear 2-cpt ODE FOCEI (N=60, `ode_reltol` 1e-4), the
-        // rise at trials 5-40 is a median 2.5e3 and a 90th percentile 1e5 times `ε·(1 + |f|)`
-        // whatever the step length, so the backtrack kept re-rolling that noise down to
+        // objective rose by no more than that threshold: on an ODE objective that is solver
+        // noise, not information. Measured on a nonlinear 2-cpt ODE FOCEI (N=60, `ode_reltol`
+        // 1e-4), 2.5k searches stop here, all with `f_new > f0` (a rise of 0.11 of the threshold
+        // at the median, 0.98 at the maximum), 59% at the first eligible trial. Rises past the
+        // threshold are not stopped: at trials 5-40 they are a median 2.5e3 and a 90th
+        // percentile 1e5 times `ε·(1 + |f|)` whatever the step length, and the search backtracks
+        // through them. Without the stop, the backtrack kept re-rolling that noise down to
         // α ≈ 1e-11 at 20-30 solves a trial (4.6k searches, 48% of the fit's solves) before
         // `f_new <= f0` happened to hold.
         if trial >= NOISE_FLOOR_MIN_TRIAL
@@ -8330,8 +8336,7 @@ fn backtracking_line_search(
             && f_new <= f0 + noise_tol
         {
             profile_line_search(13, trial + 1);
-            *noise_stop = true;
-            return (0.0, f0);
+            return LineSearch::NoiseStop;
         }
         // Minimiser of the quadratic matching f0, dg (slope at 0) and f_new at
         // the current alpha. Safeguard into [0.1·α, 0.5·α] so a flat/non-convex
@@ -8353,7 +8358,18 @@ fn backtracking_line_search(
         }
     }
     profile_line_search(12, trials);
-    (0.0, f0)
+    LineSearch::NoStep
+}
+
+/// [`backtracking_line_search`]'s outcome.
+enum LineSearch {
+    /// A sufficient-decrease step `alpha`, where the objective is `f_new`.
+    Accepted(f64, f64),
+    /// No sufficient-decrease step along the direction.
+    NoStep,
+    /// No step was accepted, but the search stopped because the rejected trials sit at the
+    /// solver's noise: the solve has converged to the resolution of the objective.
+    NoiseStop,
 }
 
 /// Central-difference step of the FD inner gradient on an objective that never integrates,

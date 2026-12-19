@@ -1054,9 +1054,11 @@ fn line_search_finds_armijo_step_quickly() {
         obj(xx)
     };
     let mut trial = [0.0];
-    let (alpha, f_new) = backtracking_line_search(
-        &counting, None, &x, &d, &g, f0, &mut trial, false, false, false, &mut false,
-    );
+    let LineSearch::Accepted(alpha, f_new) =
+        backtracking_line_search(&counting, None, &x, &d, &g, f0, &mut trial, false, false, false)
+    else {
+        panic!("a descent step must be found");
+    };
     let evals = evals.get();
     assert!(alpha > 0.0, "a descent step must be found");
     let c1 = 1e-4;
@@ -1088,8 +1090,7 @@ fn line_search_stops_at_the_ode_noise_floor() {
             }
         };
         let mut trial = [0.0];
-        let mut stop = false;
-        let (alpha, f_new) = backtracking_line_search(
+        let r = backtracking_line_search(
             &obj,
             None,
             &x,
@@ -1100,15 +1101,14 @@ fn line_search_stops_at_the_ode_noise_floor() {
             false,
             false,
             noise_floor,
-            &mut stop,
         );
-        (alpha, f_new, stop, evals.get())
+        (r, evals.get())
     };
-    let (alpha, f_new, stop, evals) = run(true);
-    assert_eq!((alpha, f_new, stop), (0.0, f0, true), "the ODE search stops at the floor");
+    let (r, evals) = run(true);
+    assert!(matches!(r, LineSearch::NoiseStop), "the ODE search stops at the floor");
     assert_eq!(evals, NOISE_FLOOR_MIN_TRIAL + 1, "after three rejected trials");
-    let (alpha, _, stop, evals) = run(false);
-    assert_eq!((alpha, stop), (0.0, false), "the exact search finds no step and says so");
+    let (r, evals) = run(false);
+    assert!(matches!(r, LineSearch::NoStep), "the exact search finds no step and says so");
     assert!(evals > 10, "and backtracks deep: {evals}");
 }
 
@@ -1129,11 +1129,8 @@ fn line_search_rejects_non_descent_direction() {
     let d = [g[0]]; // SAME sign as g → dg = +36 ≥ 0 (ascent)
     let f0 = obj(&x);
     let mut trial = [0.0];
-    let (alpha, f_new) = backtracking_line_search(
-        &obj, None, &x, &d, &g, f0, &mut trial, false, false, false, &mut false,
-    );
-    assert_eq!(alpha, 0.0);
-    assert_eq!(f_new, f0);
+    let r = backtracking_line_search(&obj, None, &x, &d, &g, f0, &mut trial, false, false, false);
+    assert!(matches!(r, LineSearch::NoStep));
 }
 
 /// A trial point where the objective goes **non-finite** — an out-of-domain η
@@ -1153,18 +1150,14 @@ fn line_search_survives_non_finite_objective() {
     // Every trial step returns NaN — must not panic, must report no step.
     let nan_obj = |_: &[f64]| -> f64 { f64::NAN };
     let mut trial = [0.0];
-    let (alpha, f_new) = backtracking_line_search(
-        &nan_obj, None, &x, &d, &g, f0, &mut trial, false, false, false, &mut false,
-    );
-    assert_eq!(alpha, 0.0, "a never-finite objective yields no step");
-    assert_eq!(f_new, f0, "baseline objective is returned unchanged");
+    let r =
+        backtracking_line_search(&nan_obj, None, &x, &d, &g, f0, &mut trial, false, false, false);
+    assert!(matches!(r, LineSearch::NoStep), "a never-finite objective yields no step");
     // +inf trials behave identically (never accepted, never a panic).
     let inf_obj = |_: &[f64]| -> f64 { f64::INFINITY };
-    let (alpha, f_new) = backtracking_line_search(
-        &inf_obj, None, &x, &d, &g, f0, &mut trial, false, false, false, &mut false,
-    );
-    assert_eq!(alpha, 0.0);
-    assert_eq!(f_new, f0);
+    let r =
+        backtracking_line_search(&inf_obj, None, &x, &d, &g, f0, &mut trial, false, false, false);
+    assert!(matches!(r, LineSearch::NoStep));
 }
 
 /// A **non-finite search direction** (`dg = ±inf`, from a blown-up BFGS
@@ -1178,11 +1171,8 @@ fn line_search_rejects_non_finite_direction() {
     let d = [f64::INFINITY]; // dg = −inf: a non-finite "descent" direction
     let f0 = obj(&x);
     let mut trial = [0.0];
-    let (alpha, f_new) = backtracking_line_search(
-        &obj, None, &x, &d, &g, f0, &mut trial, false, false, false, &mut false,
-    );
-    assert_eq!(alpha, 0.0);
-    assert_eq!(f_new, f0);
+    let r = backtracking_line_search(&obj, None, &x, &d, &g, f0, &mut trial, false, false, false);
+    assert!(matches!(r, LineSearch::NoStep));
 }
 
 /// The refactored dense BFGS (objective-tracked line search) still drives a
@@ -4702,6 +4692,48 @@ fn a_step_onto_an_ode_objective_has_its_pair_judged_as_ode() {
             "{label}: the pair of a step onto an ODE objective was judged as an exact one"
         );
     }
+}
+
+/// The line search's noise stop declares convergence like the single-trial floor, so it obeys
+/// the same guard: with the gradient norm still falling it must not (#3697 review). A flat
+/// objective whose every off-start point sits a noise-sized 5e-11 above `f0` and whose gradient
+/// stays `-1e-8` (never halved, so the full step's verification rejects it): at a plateaued
+/// gradient the deep backtrack stops at the noise floor and, the full step already tried on the
+/// gradient, converges; while the gradient is improving there is no noise stop and the search
+/// fails instead.
+#[test]
+fn choose_step_noise_stop_obeys_the_gradient_improving_guard() {
+    let x0 = [0.0];
+    let g0 = [-1e-8];
+    let f0 = 10.0;
+    let obj = |x: &[f64]| if x[0] == 0.0 { f0 } else { f0 + 5e-11 };
+    let grad = |_: &[f64]| vec![-1e-8];
+    let run = |improving: bool| {
+        let mut buf = [0.0];
+        choose_step(
+            &obj,
+            None,
+            &grad,
+            &x0,
+            &[1.0],
+            &g0,
+            f0,
+            None,
+            true,
+            &|| true,
+            improving,
+            &mut buf,
+            false,
+        )
+    };
+    assert!(
+        matches!(run(false), StepChoice::ConvergedAtFloor),
+        "gradient plateaued: the noise stop converges"
+    );
+    assert!(
+        matches!(run(true), StepChoice::Failed),
+        "gradient still improving: no noise stop, hence no convergence"
+    );
 }
 
 /// Every arm of [`choose_step`], the one step rule of both BFGS drivers and the dense
