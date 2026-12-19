@@ -964,8 +964,11 @@ mod tests {
     /// A moving switch moves only the states its arms differ on, and those downstream of them:
     /// `u3` (a state of its own, no η in its start or its rate) is not touched by the crossing,
     /// so it carries no direction although the crossing time carries both; `u4` reads `u1`, so
-    /// the crossing moves it. The lanes match the unpruned kernels bit for bit, the gradients to round-off, and the state
-    /// outside the switch's reach is an exact zero (the unpruned jump's `u3` lanes are zero too).
+    /// the crossing moves it. The lanes and gradients match the unpruned kernels bit for bit
+    /// (`FERX_NO_REACH` keeps the pass-through: it is the recorded jump's structure, not a lane
+    /// mask), and the state outside the switch's reach has no lane (the unpruned `u3` lanes are
+    /// zero too). Mutation: every state moved (the arms' registers not compared, or the
+    /// closure over the right-hand side's dependencies taking all) leaves `u3` carrying both.
     #[test]
     fn a_switch_moves_only_the_states_its_arms_differ_on() {
         let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1021,12 +1024,7 @@ mod tests {
             let lay = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
             let (pruned, dense) =
                 (lanes_and_grads(rec, lay, 2), lanes_and_grads(run(false), lay, 2));
-            // The lanes are equal; the unpruned jump's `u3` is the state plus terms that cancel
-            // to round-off, which the reverse sweep carries (a last-bit difference at most).
-            assert_eq!(pruned.0, dense.0, "{m:?}");
-            for (a, b) in pruned.1.iter().flatten().zip(dense.1.iter().flatten()) {
-                assert!((a - b).abs() <= 1e-14 * a.abs().max(1e-3), "{m:?}: {a:e} {b:e}");
-            }
+            assert_eq!(pruned, dense, "{m:?}");
             assert!(dense.0[3][1..].iter().all(|&x| x == 0.0), "{m:?}: u3 has no lane");
             assert!(dense.0[2][1] != 0.0 && dense.0[4][1] != 0.0);
         }

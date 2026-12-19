@@ -692,13 +692,7 @@ pub(super) fn record_segment(
             du.split_off(n)
         });
         let moved: Vec<Vec<bool>> = (0..n_sw)
-            .map(|k| {
-                if super::reach::pruning() {
-                    moved_by_switch(rhs, &vals, &mut caps, params, k, n_sw, &rhs_p.reach)
-                } else {
-                    vec![true; n]
-                }
-            })
+            .map(|k| moved_by_switch(rhs, &vals, &mut caps, params, k, n_sw, &rhs_p.reach))
             .collect();
         let jumps = (0..2 * n_sw)
             .map(|m| {
@@ -912,7 +906,8 @@ pub struct LoopKernels {
 
 /// The live lanes of every body's variables, laid out as the bodies are (`LoopKernels::body`).
 struct Live {
-    /// The lane count they are for (the layout's).
+    /// The lane count they are for (the layout's); `0` at a tangent layout, whose blocks beyond
+    /// the base lanes are not the directions' (every lane is kept).
     lanes: usize,
     methods: Vec<[Vec<Box<[u32]>>; 3]>,
     forced: Vec<Vec<Vec<Box<[u32]>>>>,
@@ -922,6 +917,9 @@ struct Live {
 /// Per variable of `b` the lanes of its slot that can be nonzero at `layout`: the value lane,
 /// and every other lane its directions reach ([`chunk_known`], the lanes its kernel reads).
 fn live_lanes(b: &LoopBody, layout: Layout) -> Vec<Box<[u32]>> {
+    if layout.tan > 0 {
+        return Vec::new();
+    }
     let known = super::chunk_known(layout, &b.prog.spec);
     let lanes = layout.lanes();
     (0..b.n_vars)
@@ -1111,7 +1109,7 @@ impl LoopKernels {
         let t = spec.tables.get_or_init(|| interned(LoopTables::of(spec, sl))).clone();
         let lv = |b: &LoopBody| live_lanes(b, layout);
         let live = Live {
-            lanes: layout.lanes(),
+            lanes: if layout.tan == 0 { layout.lanes() } else { 0 },
             methods: spec
                 .methods
                 .iter()
