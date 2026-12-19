@@ -4997,9 +4997,13 @@ pub fn set_exact_route(r: ExactRoute) {
 /// Whether the contracted route is the faster one for a model of `n` random effects. Measured
 /// per subject (ci-fast profile, Laplace gradient, `Q`-forming route → contracted): a dense ODE
 /// at `q = 4` 503 → 430 µs, `q = 6` 7.5 → 6.4 ms, `q = 8` 57 → 14 ms (peak RSS 114 → 79 MB);
-/// but a closed form at `q = 3` 124 → 198 µs and the IOV ODE at `q = 8` 942 → 1130 µs. The
-/// directional layout's η seeds are dense, which defeats the reach pruning that keeps `Q`
-/// sparse across IOV occasions, and a closed form has too little to save.
+/// but a closed form at `q = 3` 124 → 198 µs (a re-run read 134 → 143; both are noise-bound
+/// at ~130 µs) and the IOV ODE at `q = 8` 942 → 1130 µs, `q = 12` 1828 → 1846 µs, `q = 14`
+/// 2852 → 2854 µs (peak RSS −15 %). The directional layout's η seeds are dense, which defeats
+/// the reach pruning that keeps `Q` sparse across IOV occasions (block-supported directions do
+/// not restore it: every direction keeps the BSV block, so every register still sees every
+/// direction), and the extra first-order multi-seed reverse for `H` (272 of 1846 µs at `q = 12`)
+/// grows with `q`; IOV breaks even near `q = 14`, so it stays out.
 fn contracted_pays(model: &CompiledModel, n: usize) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     match EXACT_ROUTE.with(std::cell::Cell::get) {
