@@ -1440,6 +1440,88 @@ pub(crate) fn exact_candidate_derivatives(
         .collect()
 }
 
+/// The slope and the curvature of the OFV along each packed axis in `axes`, exact: `∂OFV/∂x_a`
+/// (the adjoint gradient) and `∂²OFV/∂x_a²` (the R-matrix's diagonal along `axes`, at
+/// `axes.len()` directions per subject), both of [`cov_objective`]'s objective at the **same**
+/// modes, so the pair is one function's first and second derivative. What the #2975
+/// curvature scaling reads every free axis's scale from (θ, Ω and σ coordinates alike), in one
+/// pass.
+///
+/// [`exact_candidate_derivatives`] answers for θ axes only, by a gradient difference that runs
+/// the kernels the fit builds anyway (#3619); this one forms the R-matrix's diagonal and so
+/// compiles the covariance kernels the fit does not otherwise need before its covariance step.
+///
+/// The modes are re-solved warm from `warm` at `cov_inner_tol`, as the covariance step does
+/// before its own R-matrix: both derivatives assume `∂lᵢ/∂η = 0` at the mode, which a fit's
+/// `inner_tol` only approximates (#2291 review). `None` — and the caller probes instead —
+/// unless every subject converges there and is served exactly, when the exact R-matrix is
+/// switched off (`analytic_cov_hessian = false`), under `gradient = fd`, or on cancel. A
+/// partial sum would be a different objective's derivatives.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exact_axis_derivatives(
+    model: &CompiledModel, population: &Population, template: &ModelParameters, x: &[f64],
+    warm: &[DVector<f64>], options: &FitOptions, axes: &[usize],
+) -> Option<Vec<(f64, f64)>> {
+    use crate::sens::ode_provider::adjoint::{
+        subject_adjoint_cov_diag_with_gradient_at, subject_adjoint_gradient_at,
+    };
+    if !options.analytic_cov_hessian || warm.len() != population.subjects.len() {
+        return None;
+    }
+    let cov_inner_tol = options.effective_cov_inner_tol(model.uses_closed_form_ltbs_inner());
+    let (_, ehs, _, kaps, all_converged, _) = reconverge_population_checked(
+        x,
+        model,
+        population,
+        template,
+        warm,
+        options,
+        cov_inner_tol,
+        true,
+    );
+    if !all_converged {
+        return None;
+    }
+    let per_subject = per_subject_adjoint(
+        model,
+        population,
+        template,
+        x,
+        &ehs,
+        &kaps,
+        options,
+        |subject, pt, b, objective| {
+            // The diagonal pass forms the total gradient along `axes` itself (#3638); only a
+            // pass that does not (a covariate network's reduced basis) needs the adjoint
+            // gradient's own sweep.
+            let (d, g_axes) =
+                subject_adjoint_cov_diag_with_gradient_at(model, subject, pt, b, objective, axes)?;
+            let g_axes = match g_axes {
+                Some(g) => g,
+                None => {
+                    let g = subject_adjoint_gradient_at(model, subject, pt, b, objective)?;
+                    axes.iter().map(|&a| g.get(a).copied().unwrap_or(f64::NAN)).collect()
+                }
+            };
+            let pairs: Vec<(f64, f64)> = g_axes.into_iter().zip(d).collect();
+            pairs.iter().all(|(g, h)| g.is_finite() && h.is_finite()).then_some(pairs)
+        },
+    )?;
+    if crate::cancel::is_cancelled(&options.cancel) {
+        return None;
+    }
+    // In subject order, so the sum does not depend on the thread count.
+    let mut acc = vec![(0.0, 0.0); axes.len()];
+    for pairs in per_subject {
+        for (a, (g, h)) in acc.iter_mut().zip(pairs?) {
+            // ×2: the per-subject NLL to the OFV (see `analytic_cov_assembly`).
+            a.0 += 2.0 * g;
+            a.1 += 2.0 * h;
+        }
+    }
+    Some(acc)
+}
+
 /// Why [`exact_candidate_hessian`] gave no Hessian.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExactDecline {

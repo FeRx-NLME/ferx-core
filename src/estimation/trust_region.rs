@@ -2072,6 +2072,54 @@ mod tests {
         assert!(!warned(&run(Optimizer::NloptLbfgs)), "nor does an explicit nlopt_lbfgs");
     }
 
+    /// The curvature scaling reads the R-matrix diagonal along every packed axis, Ω and σ
+    /// included ([`crate::estimation::covariance::exact_axis_derivatives`]); after #3689 made the
+    /// θ-candidate route a gradient difference over θ axes only, an Ω axis indexed past the θ
+    /// vector and panicked (found on a PD turnover model). The diagonal must be the dense
+    /// block's, which the trust region models with, on every axis. Measured: agreement to
+    /// rounding (printed).
+    #[test]
+    fn the_axis_curvatures_are_the_diagonal_of_the_exact_hessian_on_every_packed_axis() {
+        let (model, population) = warfarin_first(3);
+        let PackedStart { packed: mut x, bounds, .. } = pack_with_bounds(&model.default_params);
+        clamp_to_bounds(&mut x, &bounds);
+        let axes: Vec<usize> =
+            (0..x.len()).filter(|&k| bounds.lower[k] < bounds.upper[k]).collect();
+        assert!(axes.len() > model.default_params.theta.len(), "fixture: Ω and σ axes are free");
+        let warm = vec![DVector::zeros(model.n_eta); population.subjects.len()];
+        let opts = FitOptions { threads: Some(1), verbose: false, ..FitOptions::default() };
+        let diag = crate::estimation::covariance::exact_axis_derivatives(
+            &model,
+            &population,
+            &model.default_params,
+            &x,
+            &warm,
+            &opts,
+            &axes,
+        )
+        .expect("warfarin is in the exact scope");
+        let (g, h) = crate::estimation::covariance::exact_candidate_hessian(
+            &model,
+            &population,
+            &model.default_params,
+            &x,
+            &warm,
+            &opts,
+            &axes,
+        )
+        .expect("warfarin is in the exact scope");
+        assert_eq!(diag.len(), axes.len());
+        let scale = (0..axes.len()).fold(0.0_f64, |m, i| m.max(h[(i, i)].abs()));
+        assert!(scale.is_finite() && scale > 0.0);
+        let mut worst = 0.0_f64;
+        for (i, &(gd, hd)) in diag.iter().enumerate() {
+            assert!(gd.is_finite() && hd.is_finite(), "axis {i}");
+            worst = worst.max((hd - h[(i, i)]).abs() / scale).max((gd - g[i]).abs() / scale);
+        }
+        eprintln!("axis diagonal vs dense block: worst relative gap {worst:.3e}");
+        assert!(worst < 1e-8, "worst relative gap {worst:.3e}");
+    }
+
     fn warfarin_model() -> crate::types::CompiledModel {
         crate::parser::model_parser::parse_model_file(std::path::Path::new(
             "examples/warfarin.ferx",

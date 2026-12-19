@@ -710,7 +710,7 @@ fn freeze_flat_thetas(
         // The slope and curvature of the penalized objective along each candidate, from the
         // exact gradient; `None` (and the probes) when a subject is outside the recorders'
         // scope.
-        let exact = |candidates: &[usize]| {
+        let exact_with = |candidates: &[usize], every_axis: bool| {
             identity_exact_derivatives(
                 model,
                 population,
@@ -721,8 +721,10 @@ fn freeze_flat_thetas(
                 options,
                 (&nn_reg, &priors),
                 candidates,
+                every_axis,
             )
         };
+        let exact = |candidates: &[usize]| exact_with(candidates, false);
         // Whether the optimizer could take a move of the θ's own size, without re-solving:
         // the penalized objective at the start's EBEs is finite and below the `1e20` wall.
         // The exact rule's stand-in for the probes' "an infeasible probe scales the θ" arm
@@ -743,7 +745,7 @@ fn freeze_flat_thetas(
                 if IDENTITY_EXACT_OFF.with(std::cell::Cell::get) {
                     return None;
                 }
-                exact(&free_axes)
+                exact_with(&free_axes, true)
             })
             .flatten();
         // The same curvature from either source: the exact R-matrix diagonal, or — when a
@@ -907,14 +909,22 @@ fn identity_exact_derivatives(
         &crate::estimation::nn_reg::NnRegularizer,
         &crate::estimation::priors::PriorSet,
     ),
-    candidates: &[usize],
+    candidates: &[usize], every_axis: bool,
 ) -> Option<Vec<(f64, f64)>> {
     if !nn_reg.hessian_is_exact() {
         return None;
     }
-    let clean = crate::estimation::covariance::exact_candidate_derivatives(
-        model, population, template, x, warm, options, candidates,
-    )?;
+    // `every_axis`: the packed axes of any kind, from the R-matrix's diagonal (#2975); else the
+    // identity candidates, θ axes, from a gradient difference (#3619).
+    let clean = if every_axis {
+        crate::estimation::covariance::exact_axis_derivatives(
+            model, population, template, x, warm, options, candidates,
+        )?
+    } else {
+        crate::estimation::covariance::exact_candidate_derivatives(
+            model, population, template, x, warm, options, candidates,
+        )?
+    };
     let mut g = vec![0.0; x.len()];
     nn_reg.penalty_and_gradient(theta, &mut g);
     priors.penalty_and_gradient(x, &mut g);

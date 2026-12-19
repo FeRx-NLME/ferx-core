@@ -12358,6 +12358,7 @@ fn identity_exact_derivatives_match_fd_of_the_probed_objective() {
             &opts,
             (&nn_reg, &priors),
             &candidates,
+            false,
         )
         .expect("every subject is served");
         let f = |i: usize, v: f64| {

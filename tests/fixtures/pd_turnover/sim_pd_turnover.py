@@ -8,7 +8,7 @@ indirect response; residual SDs landing on their lower bounds). Fitted by pd_tur
     R' = KIN (1 - IMAX C / (IC50 + C)) - KOUT R,   R(0) = KIN / KOUT
 
 IIV (log-normal) on CL, V, KIN and KOUT; proportional PK error, additive PD error.
-40 subjects, 100 mg at 0, 24 and 48 h, PK at 0.5-96 h (CMT 2), PD at 0-120 h (CMT 3).
+40 subjects, 100 mg at 0, 24 and 48 h, PK at 0.5-72 h (CMT 2), PD at 0-120 h (CMT 3).
 Plain Python (RK4), never runs ferx, deterministic given SEED.
 Writes pd_turnover.csv next to this script; `sim_pd_turnover.py OUT.csv SEED N` writes another draw.
 """
@@ -18,7 +18,7 @@ TRUE = dict(CL=5.0, V=50.0, KA=1.0, KIN=10.0, KOUT=0.1, IMAX=0.8, IC50=1.0)
 OMEGA_SD = dict(CL=0.3, V=0.3, KIN=0.25, KOUT=0.25)
 PK_PROP_SD, PD_ADD_SD = 0.10, 2.0
 DOSES = [(0.0, 100.0), (24.0, 100.0), (48.0, 100.0)]
-PK_T = [0.5, 1, 2, 4, 8, 12, 24.5, 26, 48.5, 50, 72, 96]
+PK_T = [0.5, 1, 2, 4, 8, 12, 24.5, 26, 48.5, 50, 72]
 PD_T = [0, 4, 8, 12, 24, 36, 48, 60, 72, 96, 120]
 SEED, N_SUBJECTS = 2976, 40
 DT = 0.02
@@ -62,8 +62,8 @@ def main(out, seed, n):
                 y[0] += amt
                 rows.append(dict(ID=i, TIME=t, DV=".", EVID=1, AMT=amt, CMT=1, MDV=1))
             elif kind == 1:
-                dv = y[1] / p["V"] * (1 + rnd.gauss(0, PK_PROP_SD))
-                rows.append(dict(ID=i, TIME=t, DV=round(dv, 4), EVID=0, AMT=".", CMT=2, MDV=0))
+                dv = max(y[1] / p["V"] * (1 + rnd.gauss(0, PK_PROP_SD)), 1e-3)
+                rows.append(dict(ID=i, TIME=t, DV=float(f"{dv:.5g}"), EVID=0, AMT=".", CMT=2, MDV=0))
             else:
                 dv = y[2] + rnd.gauss(0, PD_ADD_SD)
                 rows.append(dict(ID=i, TIME=t, DV=round(dv, 4), EVID=0, AMT=".", CMT=3, MDV=0))
