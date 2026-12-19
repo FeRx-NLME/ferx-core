@@ -5239,6 +5239,23 @@ impl MultistartProfile {
     }
 }
 
+/// `FERX_PROFILE=1` line-search trial histogram: slot `k < 11` counts searches that accepted at
+/// trial `k`, slot 11 those that accepted at trial 11 or later, slot 12 those that found no step;
+/// `PROFILE_LS_OBJ_EVALS` counts the objective evaluations they spent. Slot 13 counts searches
+/// accepted below the solver noise (`INNER_FTOL_REL`).
+pub(crate) static PROFILE_LS_HIST: [std::sync::atomic::AtomicU64; 14] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 14];
+pub(crate) static PROFILE_LS_OBJ_EVALS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn profile_line_search(slot: usize, evals: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if inner_profile_enabled() {
+        PROFILE_LS_HIST[slot.min(13)].fetch_add(1, Relaxed);
+        PROFILE_LS_OBJ_EVALS.fetch_add(evals as u64, Relaxed);
+    }
+}
+
 pub static PROFILE_INNER_SOLVES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 pub static PROFILE_INNER_ANALYTIC_GRAD: std::sync::atomic::AtomicU64 =
@@ -5283,6 +5300,17 @@ fn profile_report_lines() -> Vec<String> {
             ana,
             fd,
             100.0 * fd as f64 / tot as f64
+        ));
+    }
+    let hist: Vec<u64> = PROFILE_LS_HIST.iter().map(|c| c.load(Relaxed)).collect();
+    if hist.iter().any(|&c| c > 0) {
+        lines.push(format!(
+            "[profile] inner line search: accept-trial histogram (0..10, 11+) {:?}; no step {}; \
+             noise-floor accepts {}; {} objective evals",
+            &hist[..12],
+            hist[12],
+            hist[13],
+            PROFILE_LS_OBJ_EVALS.load(Relaxed),
         ));
     }
     lines.extend(MULTISTART_PROFILE.report_line());
@@ -8020,6 +8048,7 @@ fn choose_step(
         None => None,
     };
     let floor = step_below_noise_floor(enable_stall && !gnorm_improving, d, g, f_cur);
+    let mut noise_stop = false;
     let (alpha, f_new) = backtracking_line_search(
         obj,
         prime,
@@ -8030,7 +8059,10 @@ fn choose_step(
         line_search_point,
         short_line_search,
         floor,
+        enable_stall,
+        &mut noise_stop,
     );
+    let floor = floor || noise_stop;
     if alpha == 0.0 && floor && tried {
         return StepChoice::ConvergedAtFloor;
     }
@@ -8218,6 +8250,11 @@ fn objective_stalled(f_old: f64, f_new: f64, stall: &mut u32) -> bool {
     *stall >= INNER_STALL_LIMIT
 }
 
+/// The first trial index at which [`backtracking_line_search`] may stop at the noise floor: three
+/// rejected steps, so a short rejected step an exact quadratic model would have shortened to an
+/// accepted one (the first two shortenings) is still tried.
+const NOISE_FLOOR_MIN_TRIAL: usize = 3;
+
 /// Backtracking line search with an Armijo sufficient-decrease test, choosing
 /// each successive trial step by **safeguarded quadratic interpolation** rather
 /// than fixed halving. Fitting a quadratic through the known `f0`, the slope
@@ -8244,6 +8281,12 @@ fn backtracking_line_search(
     // `step_below_noise_floor`: try the full step only; there is nothing a backtrack
     // could verify.
     single_trial: bool,
+    // The objective is an adaptive ODE solve (`enable_stall`): its noise floor sits above
+    // the flat-step threshold, so a trial that moves neither way by more than it says nothing.
+    noise_floor: bool,
+    // Set when `0.0` is returned because the search reached the noise floor, rather than
+    // because no step exists: the solve has converged to the resolution of the objective.
+    noise_stop: &mut bool,
 ) -> (f64, f64) {
     let c1 = 1e-4;
     let dg: f64 = d.iter().zip(g.iter()).map(|(di, gi)| di * gi).sum();
@@ -8258,6 +8301,7 @@ fn backtracking_line_search(
 
     let mut alpha = 1.0;
     let trials = if single_trial { 1 } else { inner_line_search_trials(short_line_search) };
+    let noise_tol = if noise_floor { INNER_FTOL_REL * (1.0 + f0.abs()) } else { 0.0 };
     for trial in 0..trials {
         for i in 0..x.len() {
             x_new[i] = x[i] + alpha * d[i];
@@ -8270,7 +8314,24 @@ fn backtracking_line_search(
             None => obj(&x_new),
         };
         if f_new.is_finite() && f_new <= f0 + c1 * alpha * dg {
+            profile_line_search(trial.min(11), trial + 1);
             return (alpha, f_new);
+        }
+        // A rejected trial whose predicted gain is below the flat-step threshold and whose
+        // objective rose by no more than it: on an ODE objective that is solver noise, not
+        // information. Measured on a nonlinear 2-cpt ODE FOCEI (N=60, `ode_reltol` 1e-4), the
+        // rise at trials 5-40 is a median 2.5e3 and a 90th percentile 1e5 times `ε·(1 + |f|)`
+        // whatever the step length, so the backtrack kept re-rolling that noise down to
+        // α ≈ 1e-11 at 20-30 solves a trial (4.6k searches, 48% of the fit's solves) before
+        // `f_new <= f0` happened to hold.
+        if trial >= NOISE_FLOOR_MIN_TRIAL
+            && f_new.is_finite()
+            && -alpha * dg <= noise_tol
+            && f_new <= f0 + noise_tol
+        {
+            profile_line_search(13, trial + 1);
+            *noise_stop = true;
+            return (0.0, f0);
         }
         // Minimiser of the quadratic matching f0, dg (slope at 0) and f_new at
         // the current alpha. Safeguard into [0.1·α, 0.5·α] so a flat/non-convex
@@ -8291,6 +8352,7 @@ fn backtracking_line_search(
             break;
         }
     }
+    profile_line_search(12, trials);
     (0.0, f0)
 }
 

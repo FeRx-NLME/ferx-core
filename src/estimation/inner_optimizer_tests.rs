@@ -1054,8 +1054,9 @@ fn line_search_finds_armijo_step_quickly() {
         obj(xx)
     };
     let mut trial = [0.0];
-    let (alpha, f_new) =
-        backtracking_line_search(&counting, None, &x, &d, &g, f0, &mut trial, false, false);
+    let (alpha, f_new) = backtracking_line_search(
+        &counting, None, &x, &d, &g, f0, &mut trial, false, false, false, &mut false,
+    );
     let evals = evals.get();
     assert!(alpha > 0.0, "a descent step must be found");
     let c1 = 1e-4;
@@ -1063,6 +1064,52 @@ fn line_search_finds_armijo_step_quickly() {
     assert!(f_new <= f0 + c1 * alpha * dg, "returned step must satisfy Armijo");
     assert!(f_new < f0, "objective must strictly decrease");
     assert!(evals <= 5, "interpolation should converge in a few evals, got {evals}");
+}
+
+/// On an ODE objective (`noise_floor`) a backtrack whose predicted gain is below the flat-step
+/// threshold and whose trials all land a noise-sized rise above `f0` (5e-11 against the
+/// threshold `1e-11·(1 + |f|)` = 1.1e-10) stops at the first trial past
+/// `NOISE_FLOOR_MIN_TRIAL` and says so; the exact objective, which cannot have noise, spends
+/// all 30 trials and says nothing. Before, the ODE search spent those 30 trials too.
+#[test]
+fn line_search_stops_at_the_ode_noise_floor() {
+    let x = [0.0];
+    let g = [-1e-9];
+    let d = [1.0]; // dg = −1e-9: a gain far below the threshold
+    let f0 = 10.0;
+    let run = |noise_floor: bool| {
+        let evals = std::cell::Cell::new(0usize);
+        let obj = |xx: &[f64]| {
+            evals.set(evals.get() + 1);
+            if xx[0] == 0.0 {
+                f0
+            } else {
+                f0 + 5e-11
+            }
+        };
+        let mut trial = [0.0];
+        let mut stop = false;
+        let (alpha, f_new) = backtracking_line_search(
+            &obj,
+            None,
+            &x,
+            &d,
+            &g,
+            f0,
+            &mut trial,
+            false,
+            false,
+            noise_floor,
+            &mut stop,
+        );
+        (alpha, f_new, stop, evals.get())
+    };
+    let (alpha, f_new, stop, evals) = run(true);
+    assert_eq!((alpha, f_new, stop), (0.0, f0, true), "the ODE search stops at the floor");
+    assert_eq!(evals, NOISE_FLOOR_MIN_TRIAL + 1, "after three rejected trials");
+    let (alpha, _, stop, evals) = run(false);
+    assert_eq!((alpha, stop), (0.0, false), "the exact search finds no step and says so");
+    assert!(evals > 10, "and backtracks deep: {evals}");
 }
 
 #[test]
@@ -1082,8 +1129,9 @@ fn line_search_rejects_non_descent_direction() {
     let d = [g[0]]; // SAME sign as g → dg = +36 ≥ 0 (ascent)
     let f0 = obj(&x);
     let mut trial = [0.0];
-    let (alpha, f_new) =
-        backtracking_line_search(&obj, None, &x, &d, &g, f0, &mut trial, false, false);
+    let (alpha, f_new) = backtracking_line_search(
+        &obj, None, &x, &d, &g, f0, &mut trial, false, false, false, &mut false,
+    );
     assert_eq!(alpha, 0.0);
     assert_eq!(f_new, f0);
 }
@@ -1105,14 +1153,16 @@ fn line_search_survives_non_finite_objective() {
     // Every trial step returns NaN — must not panic, must report no step.
     let nan_obj = |_: &[f64]| -> f64 { f64::NAN };
     let mut trial = [0.0];
-    let (alpha, f_new) =
-        backtracking_line_search(&nan_obj, None, &x, &d, &g, f0, &mut trial, false, false);
+    let (alpha, f_new) = backtracking_line_search(
+        &nan_obj, None, &x, &d, &g, f0, &mut trial, false, false, false, &mut false,
+    );
     assert_eq!(alpha, 0.0, "a never-finite objective yields no step");
     assert_eq!(f_new, f0, "baseline objective is returned unchanged");
     // +inf trials behave identically (never accepted, never a panic).
     let inf_obj = |_: &[f64]| -> f64 { f64::INFINITY };
-    let (alpha, f_new) =
-        backtracking_line_search(&inf_obj, None, &x, &d, &g, f0, &mut trial, false, false);
+    let (alpha, f_new) = backtracking_line_search(
+        &inf_obj, None, &x, &d, &g, f0, &mut trial, false, false, false, &mut false,
+    );
     assert_eq!(alpha, 0.0);
     assert_eq!(f_new, f0);
 }
@@ -1128,8 +1178,9 @@ fn line_search_rejects_non_finite_direction() {
     let d = [f64::INFINITY]; // dg = −inf: a non-finite "descent" direction
     let f0 = obj(&x);
     let mut trial = [0.0];
-    let (alpha, f_new) =
-        backtracking_line_search(&obj, None, &x, &d, &g, f0, &mut trial, false, false);
+    let (alpha, f_new) = backtracking_line_search(
+        &obj, None, &x, &d, &g, f0, &mut trial, false, false, false, &mut false,
+    );
     assert_eq!(alpha, 0.0);
     assert_eq!(f_new, f0);
 }
@@ -4618,8 +4669,12 @@ fn a_step_below_the_objective_resolution_is_verified_by_the_gradient() {
 /// path left A's.
 #[test]
 fn a_step_onto_an_ode_objective_has_its_pair_judged_as_ode() {
-    let lambda = [1e6, 1.0];
-    let tol = 1e-5;
+    // The quadratic of `bfgs_started_next_to_the_mode_learns_its_curvature` scaled by `K`, so
+    // its gains stay above the noise floor (`INNER_FTOL_REL·(1 + |f|)`) at which an ODE line
+    // search stops: the premise here is the pair test, not that stop.
+    const K: f64 = 1e4;
+    let lambda = [1e6 * K, K];
+    let tol = 1e-5 * K;
     let obj = |x: &[f64]| 0.5 * x.iter().zip(&lambda).map(|(v, l)| l * v * v).sum::<f64>();
     let grad = |x: &[f64]| x.iter().zip(&lambda).map(|(v, l)| l * v).collect::<Vec<_>>();
     let start: Vec<f64> = lambda.iter().map(|l| 25.0 * tol / 2f64.sqrt() / l).collect();
