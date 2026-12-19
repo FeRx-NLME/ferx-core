@@ -5060,8 +5060,13 @@ pub fn set_exact_route(r: ExactRoute) {
 }
 
 /// Whether the exact anchor takes the contracted second-order route: always, but for the test
-/// oracle that pins the full layout. Measured against it (module docs of `ode_adjoint_agq.rs`,
-/// the PR's table): faster from `q = 4` on, ODE and IOV alike, and within a few µs of it below.
+/// oracle that pins the full layout. Per subject, layout2 → contracted (`bench_contracted_routes`,
+/// interleaved, min of 400, Laplace, `ci-fast`): ODE `q = 6` 4.6 → 3.5 ms, `q = 8` 16–18 → 10–11 ms
+/// (peak RSS 90 → 70 MB); IOV `q = 12` 308–322 → 296–302 µs, `q = 14` 766–970 → 678–815 µs,
+/// dense `q = 14` 1.8–2.5 → 1.3–2.0 ms; level (±2 µs) at ODE `q = 4`, IOV `q = 6–8`, closed form
+/// `q = 4`. Closed form at `q = 2` and `3` pays 3–5 µs per gradient (23 → 28 µs, 31 → 36 µs):
+/// the Hessian's reverse is `q` seeds wide where layout2's `Q` lanes number only `q(q+1)/2`, so
+/// below `q ≈ 4` the contraction saves nothing.
 fn contracted_route() -> bool {
     #[cfg(any(test, feature = "test-support"))]
     if EXACT_ROUTE.with(std::cell::Cell::get) == ExactRoute::Layout2 {
