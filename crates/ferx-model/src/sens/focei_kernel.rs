@@ -1473,11 +1473,42 @@ pub fn exact_inner_hessian_kernel<T: PkNum>(
 ) -> Option<Vec<Vec<T>>> {
     // A density's prior curvature depends on η, which the through-predictions form does not
     // read: the generic route differentiates the prior, density included (#1716).
-    if reads_eta_directly(ctx) || !ctx.densities.is_empty() {
-        inner_hessian_generic(ctx, f, g, q, eta, p)
-    } else {
+    if hessian_through_predictions(ctx) {
         inner_hessian_through_predictions(ctx, f, g, q, p)
+    } else {
+        inner_hessian_generic(ctx, f, g, q, eta, p)
     }
+}
+
+/// `(½ℓⱼ′, ½ℓⱼ″)`: row `j`'s term in its prediction `fj`, the weights of `Qⱼ` and of
+/// `GⱼGⱼᵀ` in [`inner_hessian_through_predictions`].
+fn half_row_derivs<T: PkNum>(
+    ctx: &LikCtx, j: usize, fj: T, pl: &ParT<D2<T>>, el: &[D2<T>], ruv: D2<T>,
+) -> Option<(T, T)> {
+    let half = T::from_f64(0.5);
+    let fj = d2_seed(fj);
+    let l = row_l(ctx, j, fj, fj, d2_const(T::from_f64(0.0)), ruv, el, pl)?;
+    Some((half * l.v.g[0], half * l.g[0].g[0]))
+}
+
+/// Whether [`exact_inner_hessian_kernel`] takes the chain rule through the predictions (linear
+/// in `Q`, see [`q_weights`]) rather than the generic route.
+pub fn hessian_through_predictions(ctx: &LikCtx) -> bool {
+    !(reads_eta_directly(ctx) || !ctx.densities.is_empty())
+}
+
+/// `½ℓⱼ′` per row: the coefficient of the row's η-Hessian `Qⱼ` in the exact inner Hessian by
+/// the chain rule through the predictions, which is linear in `Q` with these weights. `None`
+/// where a row reads η directly or a density is present (the other route of
+/// [`exact_inner_hessian_kernel`]), or the objective is undefined at a row.
+pub fn q_weights<T: PkNum>(ctx: &LikCtx, f: &[T], p: &ParT<T>) -> Option<Vec<T>> {
+    if !hessian_through_predictions(ctx) {
+        return None;
+    }
+    let pl = p.map_rows(d2_const);
+    let el: [D2<T>; 1] = [d2_const(T::from_f64(0.0))];
+    let ruv = d2_const(T::from_f64(1.0));
+    (0..f.len()).map(|j| half_row_derivs(ctx, j, f[j], &pl, &el, ruv).map(|d| d.0)).collect()
 }
 
 /// The exact inner Hessian by the chain rule through each row's prediction:
@@ -1510,10 +1541,8 @@ pub fn inner_hessian_through_predictions<T: PkNum>(
     let mut h: Vec<Vec<T>> =
         (0..n).map(|a| (0..n).map(|b| half * (oi[a][b] + oi[b][a])).collect()).collect();
     for j in 0..f.len() {
-        let fj = d2_seed(f[j]);
-        let l = row_l(ctx, j, fj, fj, d2_const(T::from_f64(0.0)), ruv, &el, &pl)?;
         // Row invariants hoisted: `½ℓ″`, `½ℓ′`, and `½ℓ″·G_a` per `a`.
-        let (hd1, hd2) = (half * l.v.g[0], half * l.g[0].g[0]);
+        let (hd1, hd2) = half_row_derivs(ctx, j, f[j], &pl, &el, ruv)?;
         let (gj, qj) = (&g[j], &q[j]);
         for a in 0..n {
             let ga = hd2 * gj[a];

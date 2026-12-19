@@ -15,9 +15,85 @@
 //! - A node's predictions are a value forward at `b_j` (of the plan whose guard holds
 //!   there), kept for that value-only reverse.
 //! - An endpoint-only subject (no prediction rows) has no plan: its term alone.
+//!
+//! # The contracted second-order route (exact anchor)
+//!
+//! The exact anchor differentiates `A` through `H_a`, which holds the η-Hessians `Q_j` of the
+//! predictions only as `C = Σ_j ½ℓ_j′·Q_j` (`focei_kernel::q_weights`). Forming `Q` costs
+//! `q(q+1)/2` second-order lanes forward and back. `A` reads `Q` through `C` alone, so with
+//! `W = ∂A/∂C` (the matrix the kernel reverse returns, `-½H⁻¹` at one node, plus the grid's
+//! response under AGQ), `Σ_t ā_t·Q_j,t = Σ_r s_r·v_rᵀ Q_j v_r` for `W = Σ_r s_r v_r v_rᵀ`. That
+//! is the directional layout (`Layout::th`, η seeded along the `v_r`, chunks folded dense,
+//! `kernel_jit::dense_spec`): `1 + 2q` lanes, whose reverse seeded `½ℓ_j′·s_r` gives the `∂Q/∂η`
+//! contraction (the paper's ρ, van de Beek et al. 2026, Eq. 21, A8–A12). Steps:
+//!
+//! 1. first-order forward at `η̂` (the inner solve's own, adopted);
+//! 2. `H` from one multi-seed first-order reverse ([`exact_hessian_by_reverse`]; as FOCE does);
+//! 3. the kernel with `C = H − H₀` a leaf (`H₀` the Hessian with `Q = 0`); its reverse gives
+//!    `W` and every other adjoint of `A` (`f`, `G`, θ, nodes);
+//! 4. `W`'s eigenpairs; the directional forward gives `κ_j = Σ_r s_r h_jr = ⟨W, Q_j⟩`;
+//! 5. the kernel rerun at `κ` leaves adds the adjoint of `B = Σ_j ½ℓ_j′κ_j` (how `A` moves with
+//!    `ℓ_j′`, i.e. with `f` and σ, through the `Q` term);
+//! 6. reverse 1 at the directional layout, seeded `(ā_f, Vᵀā_G, ½ℓ′s_r)`.
+//!
+//! The full second-order route stays for rows that read η directly, SDE filters and a test
+//! oracle (`ExactRoute::Layout2`). The first-order lanes (reverse 2, the mode response) read the
+//! step 1 forward either way.
 use super::*;
 use crate::sens::num::vm::Layout;
 use crate::sens::num::{log_sum_exp, wsum3};
+
+/// The exact inner Hessian `∂(∇_η l)/∂η` at the first-order forward `fwd` of the subject's
+/// plan, with no `Q`: the kernel of `∇_η l` over the predictions and their η-gradients, one
+/// multi-seed reverse of its outputs, and one multi-seed reverse of the plan seeded with those
+/// outputs' adjoints of `f` and `G` (`∂G/∂η` enters only as the reverse's η lanes).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn exact_hessian_by_reverse(
+    model: &CompiledModel, subject: &Subject, ctx: &LikCtx, pv: &ParT<f64>, so: &StackedOmega,
+    fwd: &(PlanArc, Vec<f64>, kj_fwd::Fwd), p1: &PredLanes<&[f64]>, eta: &[f64],
+) -> Option<DMatrix<f64>> {
+    use kernel::Leaf;
+    let n = eta.len();
+    let n_rows = p1.rows();
+    let mut inp = kernel::Inputs::default();
+    let fr: Vec<Leaf> = (0..n_rows).map(|j| inp.leaf(p1.v(j))).collect();
+    let gr: Vec<Vec<Leaf>> =
+        (0..n_rows).map(|j| (0..n).map(|k| inp.leaf(p1.g(j, k))).collect()).collect();
+    let er: Vec<Leaf> = eta.iter().map(|&v| inp.leaf(v)).collect();
+    let (pr, _) = param_leaves(pv, so, &mut inp);
+    let variant =
+        kernel::variant_of(&(5u8, n, &so.placed.iter().map(|p| p.1.clone()).collect::<Vec<_>>()));
+    type T = kj_tr::Tr;
+    let kr = kernel::kernel_run(model, subject, variant, Layout::F64, &inp.vals, n, &|lv| {
+        let t = |l: Leaf| l.tr(lv);
+        let fr: Vec<T> = fr.iter().map(|&l| t(l)).collect();
+        let gr: Vec<Vec<T>> = gr.iter().map(|r| r.iter().map(|&l| t(l)).collect()).collect();
+        let er: Vec<T> = er.iter().map(|&l| t(l)).collect();
+        let pr = param_tr(model, subject, &pr, lv)?;
+        inner_grad(ctx, &fr, &gr, &er, &pr, None)
+    })?;
+    let unit = |o: usize| -> Vec<f64> { (0..n).map(|c| if c == o { 1.0 } else { 0.0 }).collect() };
+    let base = kr.reverse_values(&(0..n).map(unit).collect::<Vec<_>>())?;
+    let fl = terms::layout1(n);
+    let l = fl.lanes();
+    let w = n_rows * l;
+    let mut du_bar = vec![0.0; n * w];
+    for o in 0..n {
+        for j in 0..n_rows {
+            du_bar[o * w + j * l] = fr[j].adj(&base[o]);
+            for k in 0..n {
+                du_bar[o * w + j * l + 1 + k] = gr[j][k].adj(&base[o]);
+            }
+        }
+    }
+    let np = fwd.0.n_theta();
+    let (mut u_bar, mut p_bar) = (vec![0.0; n * n * l], vec![0.0; n * np * l]);
+    if !fwd.0.reverse_from(&fwd.2, fl, n, &mut u_bar, &mut p_bar, &du_bar) {
+        return None;
+    }
+    let h = DMatrix::from_fn(n, n, |o, k| er[k].adj(&base[o]) + u_bar[(o * n + k) * l]);
+    Some((h.clone() + h.transpose()) * 0.5)
+}
 
 /// A quadrature node's plan forward, kept for its one reverse.
 type Fwd = (PlanArc, std::sync::Arc<kj_fwd::Fwd>);
@@ -41,7 +117,7 @@ pub(super) fn agq_planned(
     pv: &ParT<f64>, grid: &[(Vec<f64>, f64, Vec<f64>)], h_exact: Option<&DMatrix<f64>>,
     exact: bool, held: bool, ng: Option<&AgqNg>, mut eta_dx: Option<&mut ModeOut>,
     mode_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>,
-    var_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>, p1: &PredLanes<&[f64]>,
+    var_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>, p1: &PredLanes<&[f64]>, contracted: bool,
 ) -> Option<Vec<f64>> {
     let theta = &params.theta;
     let n_obs = subject.observations.len();
@@ -91,6 +167,7 @@ pub(super) fn agq_planned(
             mode_fwd,
             var_fwd,
             p1,
+            contracted,
         )
         .filter(|g| g.iter().all(|v| v.is_finite()))
     };
@@ -139,11 +216,12 @@ fn agq_planned_over(
     pv: &ParT<f64>, grid: &[(Vec<f64>, f64, Vec<f64>)], nodes: &[Node], keep: &[usize],
     h_exact: Option<&DMatrix<f64>>, exact: bool, held: bool, ng: Option<&AgqNg>,
     mut eta_dx: Option<&mut ModeOut>, mode_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>,
-    var_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>, p1: &PredLanes<&[f64]>,
+    var_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>, p1: &PredLanes<&[f64]>, contracted: bool,
 ) -> Option<Vec<f64>> {
     let theta = &params.theta;
     let n_bsv = model.n_eta;
     let n = eta.len();
+    // The full second-order layout, formed only where `Q` is (the exact anchor, not contracted).
     let full = terms::layout2(n);
     // A reverse that seeds no `Q` lane runs at the first-order layout, the kept forward's
     // leading lanes.
@@ -179,10 +257,33 @@ fn agq_planned_over(
     let qr: Vec<Vec<Leaf>> = (0..n_rows)
         .map(|j| {
             (0..n * (n + 1) / 2)
-                .map(|t| if exact { inp.leaf(p1.q(j, t)) } else { Leaf::c(0.0) })
+                .map(|t| if exact && !contracted { inp.leaf(p1.q(j, t)) } else { Leaf::c(0.0) })
                 .collect()
         })
         .collect();
+    // The contracted route's `C = H − H₀` (packed, `H₀` the exact Hessian with `Q = 0`) and the
+    // row weights' `κ_j = ⟨W, Q_j⟩`, a leaf each so the kernel's reverse gives `W` and, at the
+    // true `κ`, the adjoint of `B = Σ_j ½ℓ_j′κ_j`.
+    let c_leaves: Vec<Leaf> = if contracted {
+        let h_full = h_exact?;
+        let q0: Vec<Vec<f64>> = vec![vec![0.0; n * (n + 1) / 2]; n_rows];
+        let f_v: Vec<f64> = (0..n_rows).map(|j| p1.v(j)).collect();
+        let g_v: Vec<Vec<f64>> =
+            (0..n_rows).map(|j| (0..n).map(|k| p1.g(j, k)).collect()).collect();
+        let h0 =
+            crate::sens::focei_kernel::exact_inner_hessian_kernel(ctx, &f_v, &g_v, &q0, eta, pv)?;
+        let ngh = |a: usize, b: usize| {
+            ng.filter(|_| a < n_bsv && b < n_bsv).map_or(0.0, |ng| ng.jets.h[a][b])
+        };
+        (0..n)
+            .flat_map(|a| (0..=a).map(move |b| (a, b)))
+            .map(|(a, b)| inp.leaf(h_full[(a, b)] - h0[a][b] - ngh(a, b)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let kap: Vec<Leaf> =
+        if contracted { (0..n_rows).map(|_| inp.leaf(0.0)).collect() } else { Vec::new() };
     let er: Vec<Leaf> = eta.iter().map(|&v| inp.leaf(v)).collect();
     let (pr, om) = param_leaves(pv, so, &mut inp);
     let ng_r = ng.map(|ng| ng_leaves(n, &ng.jets, &mut inp));
@@ -210,10 +311,11 @@ fn agq_planned_over(
     let node_f: Vec<Vec<Leaf>> =
         nodes.iter().map(|(fv, _)| fv.iter().map(|&v| inp.leaf(v)).collect()).collect();
     let n_nodes_b = nodes.len();
-    let n_out = 1 + n + n_nodes_b * n;
+    let n_out = 1 + n + n_nodes_b * n + contracted as usize;
     let variant = kernel::variant_of(&(
         4u8,
         exact,
+        contracted,
         grid.len(),
         n_nodes_b,
         ng.map(|n| n.jets.g.len()),
@@ -232,7 +334,19 @@ fn agq_planned_over(
         let pr = param_tr(model, subject, &pr, lv)?;
         let ngr = ng_r.as_ref().map(|n| ng_tr(n, lv));
         let mut h_a: Vec<Vec<T>> = if exact {
-            crate::sens::focei_kernel::exact_inner_hessian_kernel(ctx, &fr, &gr, &qr, &er, &pr)?
+            let mut h = crate::sens::focei_kernel::exact_inner_hessian_kernel(
+                ctx, &fr, &gr, &qr, &er, &pr,
+            )?;
+            for a in (0..n).filter(|_| contracted) {
+                for b in 0..=a {
+                    let c = t(c_leaves[crate::sens::jet::tri(a, b)]);
+                    h[a][b] = h[a][b] + c;
+                    if a != b {
+                        h[b][a] = h[b][a] + c;
+                    }
+                }
+            }
+            h
         } else {
             crate::sens::focei_kernel::focei_htilde(ctx, &fr, &gr, &er, &pr)?
         };
@@ -292,6 +406,11 @@ fn agq_planned_over(
         let mut outs = vec![a];
         outs.extend(lg);
         outs.extend(bs);
+        if contracted {
+            // `B = Σ_j ½ℓ_j′·κ_j`, the one place `ℓ′` (so `f` and σ) meets `Q` once `C` is a leaf.
+            let w = crate::sens::focei_kernel::q_weights(ctx, &fr, &pr)?;
+            outs.push(w.iter().zip(&kap).fold(c(0.0), |acc, (&w, &k)| acc + w * t(k)));
+        }
         Some(outs)
     })?;
     // The adjoint rows of `A` and of each `∇_η l` component.
@@ -324,6 +443,53 @@ fn agq_planned_over(
             }
         }
     }
+    // The contracted route's second-order step (module docs, steps 4-5): `W` from the adjoints of
+    // `C`, its eigenpairs, the directional forward's `κ`, and `B`'s adjoint folded into `A`'s.
+    let th = if contracted {
+        let (plan, _, _) = mode_fwd?;
+        let adj: Vec<f64> = c_leaves.iter().map(|&l| l.adj(&base[0])).collect();
+        // `W` symmetric with `Σ_t adj_t·Q_t = Σ_ab W_ab·Q_ab`: an off-diagonal leaf feeds both entries.
+        let w = DMatrix::from_fn(n, n, |a, b| {
+            let v = adj[crate::sens::jet::tri(a, b)];
+            if a == b {
+                v
+            } else {
+                0.5 * v
+            }
+        });
+        let eig = nalgebra::SymmetricEigen::new(w);
+        let (sv, vm) = (eig.eigenvalues, eig.eigenvectors);
+        let layout = Layout { n: n as u16, m: n as u16, th: true, wide: false, tan: 0 };
+        let l = layout.lanes();
+        let mut u = kj_fwd::Buf::new(n * l);
+        for k in 0..n {
+            u[k * l] = eta[k];
+            for r in 0..n {
+                u[k * l + 1 + r] = vm[(k, r)];
+            }
+        }
+        let mut pp = kj_fwd::Buf::new(plan.n_theta() * l);
+        for (j, &t) in theta.iter().enumerate() {
+            pp[j * l] = t;
+        }
+        let (_, du, fwd) = serve_forward(plan, layout, &u, &pp, n_rows)?;
+        let kappa: Vec<f64> =
+            (0..n_rows).map(|j| (0..n).map(|r| sv[r] * du[j * l + 1 + n + r]).sum()).collect();
+        let mut vals = inp.vals.clone();
+        for (k, &v) in kap.iter().zip(&kappa) {
+            vals[k.i? as usize] = v;
+        }
+        let kr2 = kernel::KernelRun::of_plan(kr.plan(), Layout::F64, &vals, n_out)?;
+        let bb = kr2.reverse_one(&unit(n_out - 1))?;
+        for (a, c) in base[0].iter_mut().zip(bb.iter()) {
+            *a += c;
+        }
+        let f_v: Vec<f64> = (0..n_rows).map(|j| p1.v(j)).collect();
+        let hw = crate::sens::focei_kernel::q_weights(ctx, &f_v, pv)?;
+        Some((layout, fwd, sv, vm, hw, plan))
+    } else {
+        None
+    };
     let ba = |o: usize, v: Leaf| v.adj(&base[o]);
 
     // ---- reverse 1: A through the predictions at η̂ ------------------------------------
@@ -383,10 +549,27 @@ fn agq_planned_over(
     // components of `∇_η l` (seeds `0..=n`): `A`'s η lanes, the exact inner Hessian's
     // contraction through the plans, and (linearly) every later `-wᵀ∇_η l` / mode-response
     // θ adjoint, with no second-order lane and no separate pass.
-    let r1 = if exact { full } else { first };
+    let r1 = match &th {
+        Some(t) => t.0,
+        None if exact => full,
+        None => first,
+    };
     let lf = r1.lanes();
     let mut du_bar = vec![0.0; n_rows * lf];
-    seed_preds(&a_seed, &mut du_bar, lf);
+    match &th {
+        // `ā_f`, the rotated `ā_G` (`V` orthonormal) and `½ℓ′·s_r` on the curvature lanes.
+        Some((_, _, sv, vm, hw, _)) => {
+            for j in 0..n_rows {
+                du_bar[j * lf] = ba(0, fr[j]);
+                for r in 0..n {
+                    du_bar[j * lf + 1 + r] =
+                        (0..n).map(|k| ba(0, gr[j][k]) * vm[(k, r)]).sum::<f64>();
+                    du_bar[j * lf + 1 + n + r] = hw[j] * sv[r];
+                }
+            }
+        }
+        None => seed_preds(&a_seed, &mut du_bar, lf),
+    }
     let combined = if exact {
         None
     } else {
@@ -399,9 +582,16 @@ fn agq_planned_over(
         }
         Some(reverse_at_mode(1 + n, &du, first)?)
     };
-    let (ub, pb) = match &combined {
-        Some((u, p)) => (u[..n * lf].to_vec(), p[..n_cols].to_vec()),
-        None => reverse_at_mode(1, &du_bar, r1)?,
+    let (ub, pb) = match (&combined, &th) {
+        (Some((u, p)), _) => (u[..n * lf].to_vec(), p[..n_cols].to_vec()),
+        (None, Some((layout, fwd, _, _, _, plan))) => {
+            let (mut u, mut p) = (vec![0.0; n * lf], vec![0.0; plan.n_theta() * lf]);
+            if !plan.reverse_from(fwd, *layout, 1, &mut u, &mut p, &du_bar) {
+                return None;
+            }
+            (u, (0..n_cols).map(|j| p[j * lf]).collect())
+        }
+        (None, None) => reverse_at_mode(1, &du_bar, r1)?,
     };
     let mut grad_eta: Vec<f64> = (0..n).map(|k| ba(0, er[k]) + ub[k * lf]).collect();
     if let (Some(ngr), Some(ng)) = (ng_r.as_ref(), ng) {

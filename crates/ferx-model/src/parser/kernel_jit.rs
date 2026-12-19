@@ -4095,7 +4095,11 @@ impl ChunkProgram {
         // directions (`ir::tangent_packed`).
         let base = layout.base();
         let f = ir::forward(code, self.n_regs, base);
-        let f = fold_chunk(&f, base, &self.spec);
+        let f = if base.th {
+            fold_chunk(&f, base, &dense_spec(&self.spec))
+        } else {
+            fold_chunk(&f, base, &self.spec)
+        };
         if sweep == Sweep::TangentReverseRows {
             let built = (layout.tan == 0)
                 .then(|| ir::tangent_reverse_rows(&f, self.n_in, layout.lanes()))
@@ -6523,6 +6527,16 @@ impl Plan {
         give(buf);
         ok
     }
+}
+
+/// A chunk's input structure at the directional layout (`Layout::th`), whose η seeds are dense:
+/// tangent `r` of every η is the `r`-th direction's component, not a unit vector. No input is a
+/// one-hot seed then, and an input that depends on any η depends on every direction. One that
+/// depends on none (a θ-only value) keeps its exact zero tangents.
+fn dense_spec(spec: &[(DirMask, u16)]) -> Vec<(DirMask, u16)> {
+    spec.iter()
+        .map(|(m, _)| (if m.no_dirs() { m.clone() } else { DirMask::ALL }, u16::MAX))
+        .collect()
 }
 
 /// `fold` for a chunk: input `i`'s lanes outside its directions are zero, a seed's own
