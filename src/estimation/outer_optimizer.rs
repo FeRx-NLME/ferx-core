@@ -267,6 +267,7 @@ pub fn optimize_population(
         exact_hessian_serves(model, options),
     );
     let optimizer_downgrade_warning: Vec<String> = downgrade.into_iter().collect();
+    let requested_auto = options.optimizer == Optimizer::Auto;
     let owned_opts;
     let options = if resolved == options.optimizer {
         options
@@ -410,13 +411,40 @@ pub fn optimize_population(
                 None => (init_params.clone(), first_eval_etas, false),
             };
             let init_params = &init_params;
-            let mut result = crate::estimation::trust_region::optimize_trust_region_seeded(
-                model,
-                population,
-                init_params,
-                options,
-                first_eval_etas.map(|m| m.etas.as_slice()),
-            );
+            let first_etas = first_eval_etas.map(|m| m.etas.as_slice());
+            let trust_region = if requested_auto {
+                crate::estimation::trust_region::optimize_trust_region_or_decline(
+                    model,
+                    population,
+                    init_params,
+                    options,
+                    first_etas,
+                )
+            } else {
+                Some(crate::estimation::trust_region::optimize_trust_region_seeded(
+                    model,
+                    population,
+                    init_params,
+                    options,
+                    first_etas,
+                ))
+            };
+            let mut result = match trust_region {
+                Some(r) => r,
+                // #2976: `auto` chose the trust region on the model-level scope test, and the
+                // exact Hessian is out of scope for a subject: run L-BFGS from the (pre-searched)
+                // start instead of the finite-difference Hessian's ~2n² re-solves per iteration.
+                None => {
+                    let fallback = FitOptions {
+                        optimizer: Optimizer::NloptLbfgs,
+                        global_search: false,
+                        ..options.clone()
+                    };
+                    let mut r = optimize_population(model, population, init_params, &fallback);
+                    r.warnings.insert(0, AUTO_TRUST_REGION_FALLBACK_WARNING.to_string());
+                    r
+                }
+            };
             if let Some(w) = presearch_warning {
                 result.warnings.insert(0, w);
             }
@@ -2849,6 +2877,15 @@ pub(crate) fn nonfinite_objective_message(ofv: f64, reason: &str) -> String {
 /// [`crate::types::classify_warning`] routes it on the token rather than on prose a
 /// later edit could change out from under it.
 pub(crate) const NO_FEASIBLE_EVAL_TOKEN: &str = "W_NO_FEASIBLE_EVAL";
+
+/// The warning of an `optimizer = auto` fit that chose `trust_region` and then ran `nlopt_lbfgs`
+/// because the exact Hessian was out of scope at its first iteration (#2976). `fit()` reads it to
+/// report the optimizer that ran.
+pub(crate) const AUTO_TRUST_REGION_FALLBACK_TOKEN: &str = "W_AUTO_TRUST_REGION_FALLBACK";
+pub(crate) const AUTO_TRUST_REGION_FALLBACK_WARNING: &str =
+    "W_AUTO_TRUST_REGION_FALLBACK: optimizer = auto chose trust_region, but the exact Hessian is \
+     out of scope for this model and data, so nlopt_lbfgs ran instead (the trust region would \
+     use a finite-difference Hessian, ~2n² re-solves per iteration).";
 
 /// What an outer run's evaluation trace says about whether it ever stood on
 /// feasible ground — the input to [`no_feasible_eval_warning`].

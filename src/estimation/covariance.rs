@@ -1624,9 +1624,9 @@ fn analytic_cov_axes(
 /// Parallel subject assembly with a fixed-subject-order reduction, preserving deterministic
 /// results while distributing the quadrature node sweeps across workers.
 ///
-/// The Hessian alone: the trust-region outer optimizer's exact-Hessian model
-/// (`trust_region::exact_likelihood_hessian_raw`) and the tests call it. The covariance step
-/// uses [`analytic_cov_assembly_with_gradient`], which also keeps the gradient sum.
+/// The Hessian alone, for the tests. The covariance step uses
+/// [`analytic_cov_assembly_with_gradient`], which also keeps the gradient sum.
+#[cfg(test)]
 pub(super) fn analytic_cov_assembly(
     model: &CompiledModel, population: &Population, template: &ModelParameters, x_hat: &[f64],
     eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], options: &FitOptions,

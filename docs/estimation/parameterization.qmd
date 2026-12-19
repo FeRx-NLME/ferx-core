@@ -70,9 +70,8 @@ the parameterization.
 
 #### An identity-packed θ started near zero {#identity-theta-near-zero}
 
-> Under `parameter_scaling = auto` the gradient optimizers (`nlopt_lbfgs`, `slsqp`) scale
-> every coordinate by its curvature instead ([below](#outer-curvature-scaling), #2975); this
-> rule serves `bobyqa`, `mma` and an explicit `abs`.
+> `nlopt_lbfgs` and `slsqp` under `auto` use [curvature scaling](#outer-curvature-scaling)
+> instead (#2975).
 
 An identity-packed θ reaches the NLopt outer optimizers on its natural scale, so
 one started at, say, `1e-5` is a coordinate whose useful moves sit five orders of

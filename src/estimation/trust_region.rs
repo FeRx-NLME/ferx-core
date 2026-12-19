@@ -89,11 +89,12 @@ struct TrFeasibility {
 ///   fresh exact Hessian: the fit stops only on the exact decrement.
 ///
 /// Where the exact Hessian is out of scope (a model or subject the exact derivatives do not
-/// cover), the same rule runs on the finite-difference Hessian of the same objective and the
+/// cover), `declined` (set by the first leg under `auto`) stops at the first iteration instead
+/// and reports it there; otherwise the same rule runs on the finite-difference Hessian of the same objective and the
 /// #2974 rows' gradient (non-IOV models): one rule, two precisions.
 fn exact_trust_region(
     problem: &FoceiProblem<'_>, x0: &[f64], bounds: &PackedBounds, options: &FitOptions,
-    budget_spent: &mut bool,
+    budget_spent: &mut bool, mut declined: Option<&mut bool>,
 ) -> (bool, Vec<f64>, usize, Option<Vec<f64>>, HeldEbes, f64, f64) {
     use crate::estimation::covariance::{
         exact_candidate_hessian, exact_gradient_at_modes, fd_candidate_hessian, ExactDecline,
@@ -331,6 +332,12 @@ fn exact_trust_region(
                     // Out of the exact scope: the same model from the finite-difference
                     // Hessian of the same objective, and the #2974 rows' gradient.
                     Err(ExactDecline::OutOfScope) => {
+                        // `auto` asked to hand a model the exact Hessian does not serve to
+                        // L-BFGS rather than pay the FD Hessian (~2n² population re-solves).
+                        if let Some(d) = declined.take().filter(|_| model_b.is_none() && it == 0) {
+                            *d = true;
+                            break;
+                        }
                         let Some(h) = fd_candidate_hessian(
                             model,
                             population,
@@ -542,6 +549,9 @@ fn exact_trust_region(
             last_step = Some(l2_norm(&xn.iter().zip(&x).map(|(a, b)| a - b).collect::<Vec<f64>>()));
             x = xn;
             f = fnew;
+            // `last_g` was formed at the previous iterate: a loop that ends on this accepted
+            // step (budget) has no gradient at the point it returns.
+            last_g = None;
             etas = en;
             hms = hn;
             kappas = kn;
@@ -583,6 +593,34 @@ fn exact_trust_region(
             }
             break;
         }
+    }
+    // The loop ended on an accepted step (the budget): `last_g` is the previous iterate's, so the
+    // gradient at the point returned is formed here, as the next iteration would form it.
+    if last_g.is_none() && iters > 0 && !crate::cancel::is_cancelled(&options.cancel) {
+        let g_ax = (!hessian_out_of_scope.get())
+            .then(|| {
+                exact_gradient_at_modes(
+                    model,
+                    population,
+                    problem.init_params,
+                    &x,
+                    &etas,
+                    &kappas,
+                    options,
+                    &axes,
+                )
+            })
+            .flatten()
+            .unwrap_or_else(|| rows_gradient(&x, &etas, &hms, &kappas));
+        let params = unpack_params(&x, problem.init_params);
+        let mut pg = vec![0.0; n];
+        problem.nn_reg.add_packed_gradient(&params.theta, &mut pg);
+        problem.priors.add_gradient(&x, &mut pg);
+        last_g = Some(
+            (0..n)
+                .map(|k| axes.iter().position(|&a| a == k).map_or(0.0, |i| g_ax[i]) + pg[k])
+                .collect(),
+        );
     }
     *problem.cached_etas.lock().unwrap() = etas.clone();
     if options.verbose {
@@ -938,6 +976,25 @@ pub(crate) fn optimize_trust_region_seeded(
     model: &CompiledModel, population: &Population, init_params: &ModelParameters,
     options: &FitOptions, first_eval_etas: Option<&[DVector<f64>]>,
 ) -> OuterResult {
+    trust_region_fit(model, population, init_params, options, first_eval_etas, false)
+        .expect("a fit that was not asked to decline does not")
+}
+
+/// [`optimize_trust_region_seeded`] for `optimizer = auto` (#2976): `None` when the exact
+/// Hessian is out of scope at the first iteration, before anything else has run. The caller
+/// then runs `nlopt_lbfgs`, which costs O(n) gradients where the finite-difference Hessian
+/// the trust region would fall back to costs ~2n² population re-solves per iteration.
+pub(crate) fn optimize_trust_region_or_decline(
+    model: &CompiledModel, population: &Population, init_params: &ModelParameters,
+    options: &FitOptions, first_eval_etas: Option<&[DVector<f64>]>,
+) -> Option<OuterResult> {
+    trust_region_fit(model, population, init_params, options, first_eval_etas, true)
+}
+
+fn trust_region_fit(
+    model: &CompiledModel, population: &Population, init_params: &ModelParameters,
+    options: &FitOptions, first_eval_etas: Option<&[DVector<f64>]>, declines_out_of_scope: bool,
+) -> Option<OuterResult> {
     let PackedStart { packed: mut x0, bounds, fixed, .. } = pack_with_bounds(init_params);
     clamp_to_bounds(&mut x0, &bounds);
 
@@ -988,8 +1045,19 @@ pub(crate) fn optimize_trust_region_seeded(
     }
 
     let mut tr_budget_spent = false;
+    let mut out_of_scope = false;
     let (mut converged, mut best_x, mut n_iterations, mut final_gradient, mut held, _, _) =
-        exact_trust_region(&problem, &x0, &post_run_bounds, options, &mut tr_budget_spent);
+        exact_trust_region(
+            &problem,
+            &x0,
+            &post_run_bounds,
+            options,
+            &mut tr_budget_spent,
+            declines_out_of_scope.then_some(&mut out_of_scope),
+        );
+    if out_of_scope {
+        return None;
+    }
     // The NLopt leg's basin-shift restart (#1565, #2093), on its rules: a converged leg whose
     // cold EBE re-solve scores more than `BASIN_SHIFT_ABS_TOL` below the objective it minimised
     // held some subjects in a higher individual mode; resume from the same point with the cold
@@ -1055,6 +1123,7 @@ pub(crate) fn optimize_trust_region_seeded(
             &post_run_bounds,
             &leg_options,
             &mut tr_budget_spent,
+            None,
         );
         n_iterations += it;
         if f0 >= 1e20 {
@@ -1103,6 +1172,7 @@ pub(crate) fn optimize_trust_region_seeded(
             &post_run_bounds,
             &leg_options,
             &mut tr_budget_spent,
+            None,
         );
         // A leg that never scored a feasible start, or stopped before its first iteration,
         // verified nothing: its zero gain is not a measurement.
@@ -1236,7 +1306,7 @@ pub(crate) fn optimize_trust_region_seeded(
         &mut warnings,
     );
 
-    OuterResult {
+    Some(OuterResult {
         ofv: final_ofv,
         converged,
         // Outer trust-region iterations actually run. This is the number the
@@ -1287,7 +1357,7 @@ pub(crate) fn optimize_trust_region_seeded(
         newton_decrement,
         eval_budget_spent: tr_budget_spent,
         ..OuterResult::from_params(final_params)
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1916,6 +1986,90 @@ mod tests {
         );
         assert!(res.n_iterations <= 1, "ran {} iterations", res.n_iterations);
         assert!(res.final_gradient.is_none(), "a cancelled run paid a gradient pass");
+    }
+
+    fn warfarin_first(n: usize) -> (CompiledModel, Population) {
+        use crate::io::datareader::read_nonmem_csv;
+        use std::path::Path;
+        let model = warfarin_model();
+        let mut population = read_nonmem_csv(Path::new("data/warfarin.csv"), None, None)
+            .expect("warfarin data must load");
+        population.subjects.truncate(n);
+        (model, population)
+    }
+
+    /// #2976 review: a run that ends on an accepted step (the iteration budget) reports the
+    /// gradient at the point it returns, not at the iterate before it. Reverting the
+    /// post-loop refresh leaves the previous iterate's gradient, far from this one at the
+    /// first iterations (measured on warfarin, 3 subjects: the gaps are printed).
+    #[test]
+    fn the_final_gradient_is_the_gradient_at_the_returned_point() {
+        let (model, population) = warfarin_first(3);
+        let opts = FitOptions {
+            outer_maxiter: 2,
+            run_covariance_step: false,
+            verbose: false,
+            threads: Some(1),
+            ..FitOptions::default()
+        };
+        let res = optimize_trust_region(&model, &population, &model.default_params, &opts);
+        assert!(res.eval_budget_spent, "fixture: the budget ended the run");
+        let x = crate::estimation::parameterization::pack_params(&res.params);
+        let axes: Vec<usize> = (0..x.len()).collect();
+        let fresh = crate::estimation::covariance::exact_gradient_at_modes(
+            &model,
+            &population,
+            &res.params,
+            &x,
+            &res.eta_hats,
+            &res.kappas,
+            &opts,
+            &axes,
+        )
+        .expect("the exact gradient is in scope on warfarin");
+        let reported = res.final_gradient.expect("trust_region reports final_gradient");
+        let scale = fresh.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        assert!(scale.is_finite() && scale > 0.0);
+        let gap =
+            fresh.iter().zip(&reported).fold(0.0_f64, |m, (a, b)| m.max((a - b).abs())) / scale;
+        eprintln!("final gradient vs fresh gradient at the returned point: relative gap {gap:.3e}");
+        assert!(
+            gap < 1e-3,
+            "the reported gradient is not the one at the returned point: {gap:.3e}"
+        );
+    }
+
+    /// #2976 review: under `auto`, a model the exact Hessian declines as out of scope for a
+    /// subject (forced here through the covariance step's test seam) runs `nlopt_lbfgs`, with
+    /// the warning, instead of the trust region's ~2n² re-solve FD Hessian; an explicit
+    /// `trust_region` keeps the FD Hessian and carries no such warning.
+    #[test]
+    fn auto_runs_lbfgs_where_the_exact_hessian_declines_at_the_first_iteration() {
+        use crate::estimation::outer_optimizer::{
+            optimize_population, AUTO_TRUST_REGION_FALLBACK_TOKEN,
+        };
+        use crate::types::Optimizer;
+        let (model, mut population) = warfarin_first(3);
+        population.subjects[0].id = "tr_fallback_declined".to_string();
+        crate::estimation::covariance::forced_cov_decline::decline(&population.subjects[0].id);
+        let run = |optimizer| {
+            let opts = FitOptions {
+                optimizer,
+                outer_maxiter: 2,
+                run_covariance_step: false,
+                verbose: false,
+                threads: Some(1),
+                ..FitOptions::default()
+            };
+            optimize_population(&model, &population, &model.default_params, &opts)
+        };
+        let warned = |r: &OuterResult| {
+            r.warnings.iter().any(|w| w.starts_with(AUTO_TRUST_REGION_FALLBACK_TOKEN))
+        };
+        let auto = run(Optimizer::Auto);
+        assert!(warned(&auto), "auto must report the fallback: {:?}", auto.warnings);
+        assert!(!warned(&run(Optimizer::TrustRegion)), "an explicit trust_region has no fallback");
+        assert!(!warned(&run(Optimizer::NloptLbfgs)), "nor does an explicit nlopt_lbfgs");
     }
 
     fn warfarin_model() -> crate::types::CompiledModel {
