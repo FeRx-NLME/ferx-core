@@ -28,12 +28,13 @@
 //! contraction (the paper's ρ, van de Beek et al. 2026, Eq. 21, A8–A12). Steps:
 //!
 //! 1. first-order forward at `η̂` (the inner solve's own, adopted);
-//! 2. `H` from one multi-seed first-order reverse ([`exact_hessian_by_reverse`]; as FOCE does);
-//! 3. the kernel with `C = H − H₀` a leaf (`H₀` the Hessian with `Q = 0`); its reverse gives
+//! 2. `C = Σ_j ½ℓ_j′Q_j` from one multi-seed first-order reverse ([`exact_hessian_by_reverse`]: seed
+//!    `o` puts `½ℓ_j′` on row `j`'s `G_jo`), `H = H₀ + C` with `H₀` the closed form at `Q = 0`;
+//! 3. the kernel with `C` a leaf; its reverse gives
 //!    `W` and every other adjoint of `A` (`f`, `G`, θ, nodes);
 //! 4. `W`'s eigenpairs; the directional forward gives `κ_j = Σ_r s_r h_jr = ⟨W, Q_j⟩`;
-//! 5. the kernel rerun at `κ` leaves adds the adjoint of `B = Σ_j ½ℓ_j′κ_j` (how `A` moves with
-//!    `ℓ_j′`, i.e. with `f` and σ, through the `Q` term);
+//! 5. a small kernel of the row weights `½ℓ_j′` alone, its reverse seeded `κ`, adds the adjoint of
+//!    `B = Σ_j ½ℓ_j′κ_j` (how `A` moves with `ℓ_j′`, i.e. with `f` and σ, through the `Q` term);
 //! 6. reverse 1 at the directional layout, seeded `(ā_f, Vᵀā_G, ½ℓ′s_r)`.
 //!
 //! The full second-order route stays for rows that read η directly, SDE filters and a test
@@ -41,49 +42,33 @@
 //! step 1 forward either way.
 use super::*;
 use crate::sens::num::vm::Layout;
+
 use crate::sens::num::{log_sum_exp, wsum3};
 
-/// The exact inner Hessian `∂(∇_η l)/∂η` at the first-order forward `fwd` of the subject's
-/// plan, with no `Q`: the kernel of `∇_η l` over the predictions and their η-gradients, one
-/// multi-seed reverse of its outputs, and one multi-seed reverse of the plan seeded with those
-/// outputs' adjoints of `f` and `G` (`∂G/∂η` enters only as the reverse's η lanes).
-#[allow(clippy::too_many_arguments)]
+/// The exact inner Hessian's second-order part `C = Σ_j w_j·Q_j` (`w_j = ½ℓ_j′`,
+/// [`focei_kernel::q_weights`]) at the first-order forward `fwd` of the subject's plan, with no
+/// `Q`: the exact Hessian is linear in `Q` with exactly these weights
+/// (`focei_kernel::inner_hessian_through_predictions`), so `C_om = Σ_j w_j ∂G_jo/∂η_m` is one
+/// multi-seed reverse of the plan, seed `o` putting `w_j` on row `j`'s `G_jo` lane. The rest of
+/// the Hessian, `H₀` (`Q = 0`), is a closed form of `f`, `G`, `Ω`; both are returned (`H = H₀ + C`).
 pub(super) fn exact_hessian_by_reverse(
-    model: &CompiledModel, subject: &Subject, ctx: &LikCtx, pv: &ParT<f64>, so: &StackedOmega,
-    fwd: &(PlanArc, Vec<f64>, kj_fwd::Fwd), p1: &PredLanes<&[f64]>, eta: &[f64],
-) -> Option<DMatrix<f64>> {
-    use kernel::Leaf;
+    ctx: &LikCtx, pv: &ParT<f64>, fwd: &(PlanArc, Vec<f64>, kj_fwd::Fwd), p1: &PredLanes<&[f64]>,
+    eta: &[f64],
+) -> Option<(DMatrix<f64>, DMatrix<f64>)> {
     let n = eta.len();
     let n_rows = p1.rows();
-    let mut inp = kernel::Inputs::default();
-    let fr: Vec<Leaf> = (0..n_rows).map(|j| inp.leaf(p1.v(j))).collect();
-    let gr: Vec<Vec<Leaf>> =
-        (0..n_rows).map(|j| (0..n).map(|k| inp.leaf(p1.g(j, k))).collect()).collect();
-    let er: Vec<Leaf> = eta.iter().map(|&v| inp.leaf(v)).collect();
-    let (pr, _) = param_leaves(pv, so, &mut inp);
-    let variant =
-        kernel::variant_of(&(5u8, n, &so.placed.iter().map(|p| p.1.clone()).collect::<Vec<_>>()));
-    type T = kj_tr::Tr;
-    let kr = kernel::kernel_run(model, subject, variant, Layout::F64, &inp.vals, n, &|lv| {
-        let t = |l: Leaf| l.tr(lv);
-        let fr: Vec<T> = fr.iter().map(|&l| t(l)).collect();
-        let gr: Vec<Vec<T>> = gr.iter().map(|r| r.iter().map(|&l| t(l)).collect()).collect();
-        let er: Vec<T> = er.iter().map(|&l| t(l)).collect();
-        let pr = param_tr(model, subject, &pr, lv)?;
-        inner_grad(ctx, &fr, &gr, &er, &pr, None)
-    })?;
-    let unit = |o: usize| -> Vec<f64> { (0..n).map(|c| if c == o { 1.0 } else { 0.0 }).collect() };
-    let base = kr.reverse_values(&(0..n).map(unit).collect::<Vec<_>>())?;
+    let f_v: Vec<f64> = (0..n_rows).map(|j| p1.v(j)).collect();
+    let g_v: Vec<Vec<f64>> = (0..n_rows).map(|j| (0..n).map(|k| p1.g(j, k)).collect()).collect();
+    let q0: Vec<Vec<f64>> = vec![vec![0.0; n * (n + 1) / 2]; n_rows];
+    let h0 = crate::sens::focei_kernel::exact_inner_hessian_kernel(ctx, &f_v, &g_v, &q0, eta, pv)?;
+    let w = crate::sens::focei_kernel::q_weights(ctx, &f_v, pv)?;
     let fl = terms::layout1(n);
     let l = fl.lanes();
-    let w = n_rows * l;
-    let mut du_bar = vec![0.0; n * w];
+    let width = n_rows * l;
+    let mut du_bar = vec![0.0; n * width];
     for o in 0..n {
         for j in 0..n_rows {
-            du_bar[o * w + j * l] = fr[j].adj(&base[o]);
-            for k in 0..n {
-                du_bar[o * w + j * l + 1 + k] = gr[j][k].adj(&base[o]);
-            }
+            du_bar[o * width + j * l + 1 + o] = w[j];
         }
     }
     let np = fwd.0.n_theta();
@@ -91,8 +76,10 @@ pub(super) fn exact_hessian_by_reverse(
     if !fwd.0.reverse_from(&fwd.2, fl, n, &mut u_bar, &mut p_bar, &du_bar) {
         return None;
     }
-    let h = DMatrix::from_fn(n, n, |o, k| er[k].adj(&base[o]) + u_bar[(o * n + k) * l]);
-    Some((h.clone() + h.transpose()) * 0.5)
+    let c = DMatrix::from_fn(n, n, |o, k| u_bar[(o * n + k) * l]);
+    let c = (c.clone() + c.transpose()) * 0.5;
+    let h0 = DMatrix::from_fn(n, n, |a, b| h0[a][b]);
+    Some((h0, c))
 }
 
 /// A quadrature node's plan forward, kept for its one reverse.
@@ -117,7 +104,8 @@ pub(super) fn agq_planned(
     pv: &ParT<f64>, grid: &[(Vec<f64>, f64, Vec<f64>)], h_exact: Option<&DMatrix<f64>>,
     exact: bool, held: bool, ng: Option<&AgqNg>, mut eta_dx: Option<&mut ModeOut>,
     mode_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>,
-    var_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>, p1: &PredLanes<&[f64]>, contracted: bool,
+    var_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>, p1: &PredLanes<&[f64]>,
+    c_hess: Option<&DMatrix<f64>>,
 ) -> Option<Vec<f64>> {
     let theta = &params.theta;
     let n_obs = subject.observations.len();
@@ -167,7 +155,7 @@ pub(super) fn agq_planned(
             mode_fwd,
             var_fwd,
             p1,
-            contracted,
+            c_hess,
         )
         .filter(|g| g.iter().all(|v| v.is_finite()))
     };
@@ -216,8 +204,10 @@ fn agq_planned_over(
     pv: &ParT<f64>, grid: &[(Vec<f64>, f64, Vec<f64>)], nodes: &[Node], keep: &[usize],
     h_exact: Option<&DMatrix<f64>>, exact: bool, held: bool, ng: Option<&AgqNg>,
     mut eta_dx: Option<&mut ModeOut>, mode_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>,
-    var_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>, p1: &PredLanes<&[f64]>, contracted: bool,
+    var_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>, p1: &PredLanes<&[f64]>,
+    c_hess: Option<&DMatrix<f64>>,
 ) -> Option<Vec<f64>> {
+    let contracted = c_hess.is_some();
     let theta = &params.theta;
     let n_bsv = model.n_eta;
     let n = eta.len();
@@ -261,29 +251,17 @@ fn agq_planned_over(
                 .collect()
         })
         .collect();
-    // The contracted route's `C = H − H₀` (packed, `H₀` the exact Hessian with `Q = 0`) and the
+    // The contracted route's `C = Σ_j w_j Q_j` (packed) and the
     // row weights' `κ_j = ⟨W, Q_j⟩`, a leaf each so the kernel's reverse gives `W` and, at the
     // true `κ`, the adjoint of `B = Σ_j ½ℓ_j′κ_j`.
-    let c_leaves: Vec<Leaf> = if contracted {
-        let h_full = h_exact?;
-        let q0: Vec<Vec<f64>> = vec![vec![0.0; n * (n + 1) / 2]; n_rows];
-        let f_v: Vec<f64> = (0..n_rows).map(|j| p1.v(j)).collect();
-        let g_v: Vec<Vec<f64>> =
-            (0..n_rows).map(|j| (0..n).map(|k| p1.g(j, k)).collect()).collect();
-        let h0 =
-            crate::sens::focei_kernel::exact_inner_hessian_kernel(ctx, &f_v, &g_v, &q0, eta, pv)?;
-        let ngh = |a: usize, b: usize| {
-            ng.filter(|_| a < n_bsv && b < n_bsv).map_or(0.0, |ng| ng.jets.h[a][b])
-        };
+    let c_leaves: Vec<Leaf> = if let Some(c) = c_hess {
         (0..n)
             .flat_map(|a| (0..=a).map(move |b| (a, b)))
-            .map(|(a, b)| inp.leaf(h_full[(a, b)] - h0[a][b] - ngh(a, b)))
+            .map(|(a, b)| inp.leaf(c[(a, b)]))
             .collect()
     } else {
         Vec::new()
     };
-    let kap: Vec<Leaf> =
-        if contracted { (0..n_rows).map(|_| inp.leaf(0.0)).collect() } else { Vec::new() };
     let er: Vec<Leaf> = eta.iter().map(|&v| inp.leaf(v)).collect();
     let (pr, om) = param_leaves(pv, so, &mut inp);
     let ng_r = ng.map(|ng| ng_leaves(n, &ng.jets, &mut inp));
@@ -311,7 +289,7 @@ fn agq_planned_over(
     let node_f: Vec<Vec<Leaf>> =
         nodes.iter().map(|(fv, _)| fv.iter().map(|&v| inp.leaf(v)).collect()).collect();
     let n_nodes_b = nodes.len();
-    let n_out = 1 + n + n_nodes_b * n + contracted as usize;
+    let n_out = 1 + n + n_nodes_b * n;
     let variant = kernel::variant_of(&(
         4u8,
         exact,
@@ -406,11 +384,6 @@ fn agq_planned_over(
         let mut outs = vec![a];
         outs.extend(lg);
         outs.extend(bs);
-        if contracted {
-            // `B = Σ_j ½ℓ_j′·κ_j`, the one place `ℓ′` (so `f` and σ) meets `Q` once `C` is a leaf.
-            let w = crate::sens::focei_kernel::q_weights(ctx, &fr, &pr)?;
-            outs.push(w.iter().zip(&kap).fold(c(0.0), |acc, (&w, &k)| acc + w * t(k)));
-        }
         Some(outs)
     })?;
     // The adjoint rows of `A` and of each `∇_η l` component.
@@ -475,17 +448,32 @@ fn agq_planned_over(
         let (_, du, fwd) = serve_forward(plan, layout, &u, &pp, n_rows)?;
         let kappa: Vec<f64> =
             (0..n_rows).map(|j| (0..n).map(|r| sv[r] * du[j * l + 1 + n + r]).sum()).collect();
-        let mut vals = inp.vals.clone();
-        for (k, &v) in kap.iter().zip(&kappa) {
-            vals[k.i? as usize] = v;
-        }
-        let kr2 = kernel::KernelRun::of_plan(kr.plan(), Layout::F64, &vals, n_out)?;
-        let bb = kr2.reverse_one(&unit(n_out - 1))?;
+        // `B = Σ_j w_j·κ_j`'s adjoint, `w_j = ½ℓ_j′`: the one place `ℓ′` (so `f` and σ) meets `Q`
+        // once `C` is a leaf. A kernel of the weights alone over the same inputs, its reverse
+        // seeded with `κ`: a few rows' work, where the main kernel's reverse runs every node.
+        let kernel_w = kernel::kernel_run(
+            model,
+            subject,
+            kernel::variant_of(&(
+                8u8,
+                n_rows,
+                n,
+                &so.placed.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
+            )),
+            Layout::F64,
+            &inp.vals,
+            n_rows,
+            &|lv| {
+                let fr: Vec<T> = fr.iter().map(|&l| l.tr(lv)).collect();
+                let pr = param_tr(model, subject, &pr, lv)?;
+                crate::sens::focei_kernel::q_weights(ctx, &fr, &pr)
+            },
+        )?;
+        let hw: Vec<f64> = (0..n_rows).map(|j| kernel_w.value(j)).collect();
+        let bb = kernel_w.reverse_one(&kappa)?;
         for (a, c) in base[0].iter_mut().zip(bb.iter()) {
             *a += c;
         }
-        let f_v: Vec<f64> = (0..n_rows).map(|j| p1.v(j)).collect();
-        let hw = crate::sens::focei_kernel::q_weights(ctx, &f_v, pv)?;
         Some((layout, fwd, sv, vm, hw, plan))
     } else {
         None

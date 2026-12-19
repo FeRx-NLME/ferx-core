@@ -4810,7 +4810,48 @@ pub fn run_agq(
     model: &CompiledModel, subject: &Subject,
     lay: Option<&crate::stats::stacked_layout::StackedLayout>, template: &ModelParameters,
     params: &ModelParameters, x: &[f64], eta: &[f64], n_agq: usize, exact: bool, held: bool,
-    eta_dx: Option<&mut ModeOut>,
+    mut eta_dx: Option<&mut ModeOut>,
+) -> Option<Vec<f64>> {
+    let mut used = false;
+    let r = run_agq_via(
+        model,
+        subject,
+        lay,
+        template,
+        params,
+        x,
+        eta,
+        n_agq,
+        exact,
+        held,
+        eta_dx.as_deref_mut(),
+        contracted_route(),
+        &mut used,
+    );
+    // The contracted route declined (the Hessian's reverse, the row weights or the directional
+    // forward not served) where the full second-order layout may still serve: take it once,
+    // rather than lose the exact gradient. Not a cost gate: the contracted route is the route.
+    #[cfg(any(test, feature = "test-support"))]
+    if r.is_some() && used {
+        CONTRACTED_RUNS.with(|c| c.set(c.get() + 1));
+    }
+    if r.is_none() && used {
+        return run_agq_via(
+            model, subject, lay, template, params, x, eta, n_agq, exact, held, eta_dx, false,
+            &mut used,
+        );
+    }
+    r
+}
+
+/// [`run_agq`] over one second-order route: with `contracted_ok` the exact anchor takes the
+/// contracted route wherever it applies (`used` records that it did), else the full layout.
+#[allow(clippy::too_many_arguments)]
+fn run_agq_via(
+    model: &CompiledModel, subject: &Subject,
+    lay: Option<&crate::stats::stacked_layout::StackedLayout>, template: &ModelParameters,
+    params: &ModelParameters, x: &[f64], eta: &[f64], n_agq: usize, exact: bool, held: bool,
+    eta_dx: Option<&mut ModeOut>, contracted_ok: bool, used: &mut bool,
 ) -> Option<Vec<f64>> {
     let theta = &params.theta;
     let ctx = LikCtx::new(model, subject, params);
@@ -4834,10 +4875,15 @@ pub fn run_agq(
     // oracle, `ExactRoute::Layout2`) and `Q` is formed. The Gauss-Newton anchor never reads
     // `Q`: it runs first order and `agq_planned` contracts the exact inner Hessian by reverse.
     let contracted = exact
-        && contracted_pays(model, n)
+        && contracted_ok
         && n_obs > 0
         && !model.is_sde()
         && crate::sens::focei_kernel::hessian_through_predictions(&ctx);
+    *used = contracted;
+    #[cfg(any(test, feature = "test-support"))]
+    if contracted && EXACT_ROUTE.with(std::cell::Cell::get) == ExactRoute::Declines {
+        return None;
+    }
     let lay_mode = if exact && !contracted { terms::layout2(n) } else { terms::layout1(n) };
     let p1 = if n_obs == 0 || model.is_sde() {
         None
@@ -4873,10 +4919,14 @@ pub fn run_agq(
     } else {
         Some(ng_jets3(model, subject, theta, &eta[..n_bsv])?)
     };
+    let mut c_hess = None;
     let h_exact = if exact {
         let mut h = if contracted {
             let fwd = p1.as_ref()?;
-            agq::exact_hessian_by_reverse(model, subject, &ctx, &pv, &so, fwd, &pl, eta)?
+            let (h0, c) = agq::exact_hessian_by_reverse(&ctx, &pv, fwd, &pl, eta)?;
+            let h = &h0 + &c;
+            c_hess = Some(c);
+            h
         } else {
             let q1: Vec<Vec<f64>> = (0..n_rows).map(|j| pl.row_q(j).to_vec()).collect();
             let h = crate::sens::focei_kernel::exact_inner_hessian_kernel(
@@ -4967,7 +5017,7 @@ pub fn run_agq(
         p1.as_ref(),
         p_var.as_ref(),
         &pl,
-        contracted,
+        c_hess.as_ref(),
     )
 }
 
@@ -4975,12 +5025,27 @@ pub fn run_agq(
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExactRoute {
-    /// [`contracted_pays`] decides.
+    /// The contracted route wherever it applies: production.
     Auto,
     /// Always the full second-order layout, forming `Q`: the oracle.
     Layout2,
-    /// The contracted route wherever it applies, whatever it costs.
+    /// As [`ExactRoute::Auto`] (kept for tests that name the route they pin).
     Contracted,
+    /// The contracted route is taken and declines (`None`), whatever the subject: pins the
+    /// fallback to the full layout.
+    Declines,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static CONTRACTED_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Exact-anchor gradients this thread completed through the contracted route (test seam): a
+/// comparison with the full layout says nothing if the contracted route silently fell back.
+#[cfg(any(test, feature = "test-support"))]
+pub fn contracted_runs() -> usize {
+    CONTRACTED_RUNS.with(std::cell::Cell::get)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -4994,24 +5059,15 @@ pub fn set_exact_route(r: ExactRoute) {
     EXACT_ROUTE.with(|c| c.set(r));
 }
 
-/// Whether the contracted route is the faster one for a model of `n` random effects. Measured
-/// per subject (ci-fast profile, Laplace gradient, `Q`-forming route → contracted): a dense ODE
-/// at `q = 4` 503 → 430 µs, `q = 6` 7.5 → 6.4 ms, `q = 8` 57 → 14 ms (peak RSS 114 → 79 MB);
-/// but a closed form at `q = 3` 124 → 198 µs (a re-run read 134 → 143; both are noise-bound
-/// at ~130 µs) and the IOV ODE at `q = 8` 942 → 1130 µs, `q = 12` 1828 → 1846 µs, `q = 14`
-/// 2852 → 2854 µs (peak RSS −15 %). The directional layout's η seeds are dense, which defeats
-/// the reach pruning that keeps `Q` sparse across IOV occasions (block-supported directions do
-/// not restore it: every direction keeps the BSV block, so every register still sees every
-/// direction), and the extra first-order multi-seed reverse for `H` (272 of 1846 µs at `q = 12`)
-/// grows with `q`; IOV breaks even near `q = 14`, so it stays out.
-fn contracted_pays(model: &CompiledModel, n: usize) -> bool {
+/// Whether the exact anchor takes the contracted second-order route: always, but for the test
+/// oracle that pins the full layout. Measured against it (module docs of `ode_adjoint_agq.rs`,
+/// the PR's table): faster from `q = 4` on, ODE and IOV alike, and within a few µs of it below.
+fn contracted_route() -> bool {
     #[cfg(any(test, feature = "test-support"))]
-    match EXACT_ROUTE.with(std::cell::Cell::get) {
-        ExactRoute::Layout2 => return false,
-        ExactRoute::Contracted => return true,
-        ExactRoute::Auto => {}
+    if EXACT_ROUTE.with(std::cell::Cell::get) == ExactRoute::Layout2 {
+        return false;
     }
-    model.ode_spec.is_some() && model.n_kappa == 0 && n >= 4
+    true
 }
 
 /// The tensor Gauss–Hermite grid over `n` dimensions: per node its `z` and

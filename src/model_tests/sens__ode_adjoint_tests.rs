@@ -16015,7 +16015,9 @@ fn th_layout_with_dense_seeds_matches_the_packed_second_order_lanes() {
 
 /// The exact-anchor gradient through the contracted second-order route against the full
 /// second-order layout it replaces (`ExactRoute::Layout2`): the same quantity by two routes, so
-/// they agree to round-off. Returns the worst relative gap over the packed coordinates.
+/// they agree to round-off. Returns the worst relative gap over the packed coordinates, having
+/// checked that the contracted run really took the contracted route (`contracted_runs`): the
+/// fallback to the full layout would otherwise make the comparison vacuous.
 fn contracted_vs_layout2_gap(model: &CompiledModel, s: &Subject, n_agq: usize) -> f64 {
     let params = moved_params(model);
     let x = pack_params(&params);
@@ -16031,10 +16033,13 @@ fn contracted_vs_layout2_gap(model: &CompiledModel, s: &Subject, n_agq: usize) -
         )
         .expect("in adjoint scope")
     };
-    set_exact_route(ExactRoute::Contracted);
+    set_exact_route(ExactRoute::Auto);
+    let before = contracted_runs();
     let contracted = run();
+    assert_eq!(contracted_runs(), before + 1, "the contracted route served it");
     set_exact_route(ExactRoute::Layout2);
     let oracle = run();
+    assert_eq!(contracted_runs(), before + 1, "the oracle is the full layout");
     set_exact_route(ExactRoute::Auto);
     assert_eq!(contracted.len(), oracle.len());
     let mut worst = 0.0f64;
@@ -16045,6 +16050,10 @@ fn contracted_vs_layout2_gap(model: &CompiledModel, s: &Subject, n_agq: usize) -
     worst
 }
 
+/// Contracted against layout2 on closed form, ODE and IOV ODE (up to `q = 12`: 3 BSV + 3 κ over
+/// 3 occasions), Laplace everywhere and AGQ(3) while the grid is small (`q ≤ 4`: 81 nodes).
+/// Measured worst gaps (printed): closed form 1.6e-15 / 2.0e-16 (Laplace / AGQ 3), 4-η ODE
+/// 7.3e-14 / 4.1e-12, IOV ODE q = 8 4.8e-15; bound 1e-9 leaves ≥ 200× headroom over the worst.
 #[test]
 fn contracted_exact_anchor_gradient_matches_the_layout2_route() {
     let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
@@ -16054,16 +16063,324 @@ fn contracted_exact_anchor_gradient_matches_the_layout2_route() {
     let so = subject(&ode, doses(), &TIMES, &[0.1, -0.05, 0.03, 0.02]);
     let iov = tight(parse_model_string(ODE_IOV).unwrap());
     let si = iov_subject(&iov);
-    for (label, m, s) in [("closed form", &closed, &sc), ("ODE", &ode, &so), ("IOV ODE", &iov, &si)]
-    {
+    let iov3 = tight(parse_model_string(&iov_q(1, 1)).unwrap());
+    let s3 = iov_subject_occ(&iov3, 2, 3);
+    let iov11 = tight(parse_model_string(&iov_q(2, 3)).unwrap());
+    let s11 = iov_subject_occ(&iov11, 3, 4);
+    let iov12 = tight(parse_model_string(&iov_q(3, 3)).unwrap());
+    let s12 = iov_subject_occ(&iov12, 3, 4);
+    for (label, m, s) in [
+        ("closed form", &closed, &sc),
+        ("ODE", &ode, &so),
+        ("IOV ODE q8", &iov, &si),
+        ("IOV q3", &iov3, &s3),
+        ("IOV q11", &iov11, &s11),
+        ("IOV q12", &iov12, &s12),
+    ] {
         for n_agq in [1, 3] {
-            // 3 nodes over q = 8 is 6561 nodes: the IOV model runs Laplace only.
-            if n_agq > 1 && m.n_kappa > 0 {
+            // 3 nodes over q = 8 is 6561 nodes: only the small models run AGQ.
+            if n_agq > 1 && m.n_eta + m.n_kappa * s.dose_occasions.len().max(1) > 4 {
                 continue;
             }
             let worst = contracted_vs_layout2_gap(m, s, n_agq);
             eprintln!("contracted vs layout2, {label}, n_agq {n_agq}: {worst:.2e}");
             assert!(worst < 1e-9, "{label} n_agq {n_agq}: {worst:.2e}");
+        }
+    }
+}
+
+/// An SDE filter reads `η` through its rows' variances: it keeps the full second-order layout
+/// (the contracted route does not apply), bit-identical to the oracle.
+#[test]
+fn an_sde_subject_keeps_the_full_second_order_layout() {
+    let (model, s) = sde_fixture();
+    let params = moved_params(&model);
+    let x = pack_params(&params);
+    let eta = ebe_for(&model, &s, &params, 1e-11, true);
+    let run = || {
+        subject_adjoint_gradient(
+            &model,
+            &s,
+            &params,
+            &x,
+            eta.as_slice(),
+            Objective::Agq { n_agq: 1, exact: true },
+        )
+        .expect("in adjoint scope")
+    };
+    let before = contracted_runs();
+    let auto = run();
+    assert_eq!(contracted_runs(), before, "an SDE subject is not contracted");
+    set_exact_route(ExactRoute::Layout2);
+    let oracle = run();
+    set_exact_route(ExactRoute::Auto);
+    assert_eq!(auto, oracle);
+}
+
+/// Where the contracted attempt declines (the Hessian's reverse, the row weights or the
+/// directional forward not served), the exact gradient is the full layout's, not lost: forced
+/// by `ExactRoute::Declines`, bit-identical to `ExactRoute::Layout2` and not counted as a
+/// contracted run; the same call under `Auto` is counted.
+#[test]
+fn a_declined_contracted_route_falls_back_to_the_full_layout() {
+    let iov = tight(parse_model_string(&iov_q(1, 1)).unwrap());
+    let s = iov_subject_occ(&iov, 2, 3);
+    let params = moved_params(&iov);
+    let x = pack_params(&params);
+    let eta = ebe_for(&iov, &s, &params, 1e-12, true);
+    let run = || {
+        subject_adjoint_gradient(
+            &iov,
+            &s,
+            &params,
+            &x,
+            eta.as_slice(),
+            Objective::Agq { n_agq: 1, exact: true },
+        )
+    };
+    let before = contracted_runs();
+    set_exact_route(ExactRoute::Declines);
+    let fell_back = run().expect("the full layout serves it");
+    assert_eq!(contracted_runs(), before, "a declined contracted run is not counted");
+    set_exact_route(ExactRoute::Layout2);
+    let oracle = run().expect("in scope");
+    set_exact_route(ExactRoute::Auto);
+    assert_eq!(fell_back, oracle);
+    let contracted = run().expect("in scope");
+    assert_eq!(contracted_runs(), before + 1);
+    assert_ne!(contracted, oracle, "the two routes differ in the last bits, or this pins nothing");
+}
+
+// ---- contracted-route fixtures and timing ------------------------------------------------
+
+/// A closed-form two-compartment oral model with the first `q` of `[CL, V1, Q, KA]` on η.
+fn closed_form_q(q: usize) -> String {
+    let names = ["CL", "V1", "Q", "KA"];
+    let mut s = String::from(
+        "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV1(30.0, 1.0, 500.0)\n  \
+         theta TVQ(5.0, 0.1, 100.0)\n  theta TVV2(60.0, 1.0, 900.0)\n  theta TVKA(1.2, 0.05, 20.0)\n",
+    );
+    for n in &names[..q] {
+        s += &format!("  omega ETA_{n} ~ 0.08\n");
+    }
+    s += "  sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n";
+    let eta = |i: usize, n: &str| if i < q { format!(" * exp(ETA_{n})") } else { String::new() };
+    s += &format!(
+        "  CL = TVCL{}\n  V1 = TVV1{}\n  Q = TVQ{}\n  V2 = TVV2\n  KA = TVKA{}\n",
+        eta(0, "CL"),
+        eta(1, "V1"),
+        eta(2, "Q"),
+        eta(3, "KA")
+    );
+    s += "[structural_model]\n  pk two_cpt_oral(cl=CL, v1=V1, q=Q, v2=V2, ka=KA)\n[error_model]\n  DV ~ proportional(PROP_ERR)\n";
+    s
+}
+
+/// A transit chain of `q − 2` rates with every individual parameter on η: `q` η in all.
+fn chain_q(q: usize) -> String {
+    let k = q - 2;
+    let mut s = String::from(
+        "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n",
+    );
+    for i in 1..=k {
+        s += &format!("  theta TVK{i}({:.2}, 0.01, 50.0)\n", 1.0 + 0.4 * i as f64);
+    }
+    s += "  omega ETA_CL ~ 0.1\n  omega ETA_V ~ 0.1\n";
+    for i in 1..=k {
+        s += &format!("  omega ETA_K{i} ~ 0.1\n");
+    }
+    s += "  sigma PROP ~ 0.1 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)\n";
+    for i in 1..=k {
+        s += &format!("  K{i} = TVK{i} * exp(ETA_K{i})\n");
+    }
+    let states: Vec<String> =
+        (1..=k).map(|i| format!("a{i}")).chain(std::iter::once("central".into())).collect();
+    s += &format!(
+        "[structural_model]\n  ode(states=[{}])\n[odes]\n  d/dt(a1) = -K1 * a1\n",
+        states.join(", ")
+    );
+    for i in 2..=k {
+        s += &format!("  d/dt(a{i}) = K{} * a{} - K{i} * a{i}\n", i - 1, i - 1);
+    }
+    s += &format!("  d/dt(central) = K{k} * a{k} - (CL/V) * central\n[scaling]\n  y = central / V\n[error_model]\n  DV ~ proportional(PROP)\n");
+    s
+}
+
+/// A one-compartment-with-absorption ODE with `n_bsv` η on `[CL, V, KA]` (then `KE0`'s effect
+/// compartment) and `n_kappa` κ on the first of the same, over `occ` occasions: `q = n_bsv +
+/// n_kappa·occ`.
+fn iov_q(n_bsv: usize, n_kappa: usize) -> String {
+    let names = ["CL", "V", "KA"];
+    let mut s = String::from(
+        "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  theta TVKA(1.2, 0.05, 20.0)\n",
+    );
+    for n in &names[..n_bsv] {
+        s += &format!("  omega ETA_{n} ~ 0.08\n");
+    }
+    for n in &names[..n_kappa] {
+        s += &format!("  kappa KAPPA_{n} ~ 0.03\n");
+    }
+    s += "  sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n";
+    for (i, n) in names.iter().enumerate() {
+        let mut e = String::new();
+        if i < n_bsv {
+            e += &format!(" + ETA_{n}");
+        }
+        if i < n_kappa {
+            e += &format!(" + KAPPA_{n}");
+        }
+        s += &if e.is_empty() {
+            format!("  {n} = TV{n}\n")
+        } else {
+            format!("  {n} = TV{n} * exp({})\n", &e[3..])
+        };
+    }
+    s += "[structural_model]\n  ode(states=[depot, central])\n[odes]\n  d/dt(depot) = -KA * depot\n  \
+          d/dt(central) = KA * depot - (CL/V) * central\n[scaling]\n  y = central / V\n\
+          [error_model]\n  DV ~ proportional(PROP_ERR)\n[fit_options]\n  iov_column = OCC\n";
+    s
+}
+
+/// `occ` occasions of 12 h, a dose at the start of each and three observations in each.
+fn iov_subject_occ(model: &CompiledModel, occ: usize, per: usize) -> Subject {
+    let (mut times, mut doses, mut occs) = (Vec::new(), Vec::new(), Vec::new());
+    for o in 0..occ {
+        let t0 = 12.0 * o as f64;
+        doses.push(DoseEvent::new(t0, 100.0, 1, 0.0, false, 0.0));
+        for i in 0..per {
+            let dt = 11.0 * ((i + 1) as f64 / per as f64).powi(2);
+            times.push(t0 + dt);
+            occs.push(o as u32 + 1);
+        }
+    }
+    let mut s = subject_shell(doses, &times);
+    s.occasions = occs.iter().map(|&o| o as _).collect();
+    s.dose_occasions = (1..=occ as u32).map(|o| o as _).collect();
+    let bsv: Vec<f64> = (0..model.n_eta).map(|k| 0.1 - 0.05 * k as f64).collect();
+    let kappas: Vec<Vec<f64>> = (0..occ)
+        .map(|o| (0..model.n_kappa).map(|k| 0.06 * ((o + 2 * k) as f64).sin()).collect())
+        .collect();
+    let preds = crate::pk::predict_iov(model, &s, &model.default_params.theta, &bsv, &kappas);
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.12 * (1.7 * j as f64).sin())).collect();
+    s
+}
+
+/// The fixtures of the contracted route: `(label, model, subject, q)`, closed form, ODE and IOV
+/// from `q = 2` to `q = 14`.
+fn contracted_fixtures() -> Vec<(String, CompiledModel, Subject, usize)> {
+    let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let mut out = Vec::new();
+    for q in [2, 3, 4] {
+        let m = tight(parse_model_string(&closed_form_q(q)).unwrap());
+        let s = subject(&m, doses(), &TIMES, &vec![0.05; q]);
+        out.push((format!("CF q{q}"), m, s, q));
+    }
+    for q in [4, 6, 8] {
+        let m = tight(parse_model_string(&chain_q(q)).unwrap());
+        let s = subject(&m, doses(), &TIMES, &vec![0.05; q]);
+        out.push((format!("ODE q{q}"), m, s, q));
+    }
+    // (n_bsv, n_kappa, occasions): q = n_bsv + n_kappa·occasions.
+    for (b, k, o) in [(2, 2, 2), (2, 2, 3), (3, 3, 3), (2, 3, 4)] {
+        let m = tight(parse_model_string(&iov_q(b, k)).unwrap());
+        let s = iov_subject_occ(&m, o, 3);
+        out.push((format!("IOV q{}", b + k * o), m, s, b + k * o));
+    }
+    // The 9-observation fixture of the earlier measurements, and a denser one.
+    let m = tight(parse_model_string(ODE_IOV).unwrap());
+    let s = iov_subject(&m);
+    out.push(("IOV q8 o9".to_string(), m, s, 8));
+    let m = tight(parse_model_string(&iov_q(2, 3)).unwrap());
+    let s = iov_subject_occ(&m, 4, 8);
+    out.push(("IOV q14 d8".to_string(), m, s, 14));
+    out
+}
+
+/// Per-subject Laplace / AGQ gradient wall time, layout2 against contracted (opt in:
+/// `cargo test --profile ci-fast --lib -p ferx-core --features ci bench_contracted -- --ignored
+/// --nocapture`).
+#[test]
+#[ignore = "timing harness"]
+fn bench_contracted_routes() {
+    let reps: usize = std::env::var("BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    let only = std::env::var("BENCH_ONLY").ok();
+    for (label, m, s, q) in contracted_fixtures() {
+        if only.as_ref().is_some_and(|o| !label.contains(o.as_str())) {
+            continue;
+        }
+        let params = moved_params(&m);
+        let x = pack_params(&params);
+        let eta = ebe_for(&m, &s, &params, 1e-12, true);
+        for n_agq in [1usize, 3] {
+            if n_agq > 1 && q > 4 {
+                continue;
+            }
+            let run = || {
+                subject_adjoint_gradient(
+                    &m,
+                    &s,
+                    &params,
+                    &x,
+                    eta.as_slice(),
+                    Objective::Agq { n_agq, exact: true },
+                )
+                .expect("in scope")
+            };
+            // Alternate the routes so that load from other processes hits both alike; with
+            // `BENCH_ROUTE=0|1` run one only, `2` the untimed prelude alone (for `perf stat` instruction counts).
+            let routes = [ExactRoute::Layout2, ExactRoute::Contracted];
+            let only_route: Option<usize> =
+                std::env::var("BENCH_ROUTE").ok().and_then(|v| v.parse().ok());
+            let mut ts: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+            let mut once = |i: usize, timed: bool| {
+                set_exact_route(routes[i]);
+                // What the fit's inner solve leaves behind: its last forward at `η̂`, first
+                // order (a closed-form plan adopts it; untimed, as in a fit it is the solve's).
+                let th = &unpack_params(&x, &params).theta;
+                let _ = plan_forward(&m, &s, None, th, eta.as_slice(), terms::layout1(q));
+                keep_forward(&m, &s, th, eta.as_slice());
+                let t = std::time::Instant::now();
+                if only_route != Some(2) {
+                    std::hint::black_box(run());
+                }
+                if timed {
+                    ts[i].push(t.elapsed().as_secs_f64() * 1e6);
+                }
+            };
+            for _ in 0..3 {
+                for i in 0..2 {
+                    if only_route.is_none_or(|o| o == i || (o == 2 && i == 0)) {
+                        once(i, false);
+                    }
+                }
+            }
+            for _ in 0..reps {
+                for i in 0..2 {
+                    if only_route.is_none_or(|o| o == i || (o == 2 && i == 0)) {
+                        once(i, true);
+                    }
+                }
+            }
+            let res: Vec<(f64, f64, f64)> = ts
+                .iter_mut()
+                .map(|t| {
+                    t.push(f64::NAN);
+                    t.sort_by(|a, b| a.total_cmp(b));
+                    t.pop();
+                    let n = t.len();
+                    if n == 0 {
+                        (0.0, 0.0, 0.0)
+                    } else {
+                        (t[0], t[n / 4], t[n / 2])
+                    }
+                })
+                .collect();
+            set_exact_route(ExactRoute::Auto);
+            eprintln!(
+                "BENCH {label:8} agq{n_agq} layout2 min {:9.1} p25 {:9.1} med {:9.1} | contracted min {:9.1} p25 {:9.1} med {:9.1} us",
+                res[0].0, res[0].1, res[0].2, res[1].0, res[1].1, res[1].2
+            );
         }
     }
 }
