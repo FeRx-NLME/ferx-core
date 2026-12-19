@@ -63,3 +63,80 @@ fn a_theta_only_in_an_odes_condition_is_estimated() {
         result.warnings
     );
 }
+
+/// The #3562 fixture: a response that relaxes at `KE1` below its Emax steady state and at
+/// `KE2` above it, written as an `if` on an intermediate in `[odes]`.
+const NO_CROSS_MODEL: &str = "
+[parameters]
+  theta TVBASE(1.0, 0.01, 20)
+  theta TVEMAX(30, 1, 100)
+  theta TVEC50(1.0, 0.01, 100)
+  theta TVKE1(0.5, 0.001, 10)
+  theta TVKE2(0.015, 0.0001, 10)
+  omega ETA_EC50 ~ 0.09
+  sigma SIG ~ 1.0 (sd)
+[individual_parameters]
+  KA = 0.02
+  V = 1.0
+  CL = 0.0041
+  BASE = TVBASE
+  EMAX = TVEMAX
+  EC50 = TVEC50 * exp(ETA_EC50)
+  KE1 = TVKE1
+  KE2 = TVKE2
+[structural_model]
+  ode(states=[depot, central, resp])
+[odes]
+  CP = central / V
+  SS = BASE + EMAX * CP^2 / (EC50^2 + CP^2)
+  KE = if (resp > SS) KE2 else KE1
+  d/dt(depot) = -KA * depot
+  d/dt(central) = KA * depot - CL / V * central
+  d/dt(resp) = -KE * (resp - SS)
+[scaling]
+  y = resp
+[error_model]
+  DV ~ additive((if (TIME > 168) 3 else 1) * SIG)
+[fit_options]
+  method = focei
+  maxiter = 0
+  covariance = false
+  ode_method = rk45
+";
+
+/// Subject 9's first 700 h of the #3562 data: unit doses weekly from 0, DV daily from 12 h.
+const NO_CROSS_DV: [f64; 29] = [
+    2.6445, 6.2626, 12.2484, 13.6247, 13.0354, 13.0847, 14.2995, 11.4659, 16.0639, 16.8645,
+    19.0921, 17.2670, 20.1778, 17.6774, 15.4261, 17.5019, 26.4658, 22.6522, 22.0677, 22.5536,
+    21.7638, 23.9477, 25.0843, 22.0887, 21.3769, 20.4618, 19.6827, 27.1798, 19.7940,
+];
+
+/// #3562: a step whose unforced attempt crosses the switch only because its later stages take
+/// the other arm, while the old arm's flow stays on the near side, ends on no switch. Before,
+/// the jump was applied off the switch there and undone on a zero-length step, and the exact
+/// η-sensitivities were wrong from that step on. Measured (Linux): the default-tolerance OFV is
+/// 0.334 above the converged one without the fix and 0.026 with it, the same at every start
+/// scaled by `1 + k·1e-13` (|k| ≤ 6).
+#[test]
+fn a_step_whose_forced_flow_does_not_cross_ends_on_no_switch() {
+    let mut csv = String::from("ID,TIME,AMT,DV,EVID,CMT,MDV\n");
+    let mut dose = 0;
+    for (i, dv) in NO_CROSS_DV.iter().enumerate() {
+        let t = 12 + 24 * i;
+        while dose < t {
+            csv.push_str(&format!("9,{dose},1,.,1,1,1\n"));
+            dose += 168;
+        }
+        csv.push_str(&format!("9,{t},0,{dv},0,2,0\n"));
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (model, data) = (dir.path().join("m.ferx"), dir.path().join("d.csv"));
+    std::fs::write(&data, csv).expect("write data");
+    let ofv = |reltol: f64, abstol: f64| {
+        let src = format!("{NO_CROSS_MODEL}  ode_reltol = {reltol:e}\n  ode_abstol = {abstol:e}\n");
+        std::fs::write(&model, src).expect("write model");
+        ferx_core::run_model_with_data(model.to_str().unwrap(), data.to_str()).expect("runs").0.ofv
+    };
+    let (loose, tight) = (ofv(1e-4, 1e-6), ofv(1e-10, 1e-12));
+    assert!((loose - tight).abs() < 0.1, "default tolerance {loose} against converged {tight}");
+}

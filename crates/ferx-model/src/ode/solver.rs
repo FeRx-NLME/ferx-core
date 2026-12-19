@@ -1198,12 +1198,14 @@ pub const SWITCH_LOCATE_MAX: usize = 100;
 /// left. Every attempt forces the located switch's arm before the crossing in all its stages
 /// (`Switches::forced_attempt`), so the step that ends there is a flow of that arm alone.
 /// Returns `θ`, the switch, its functions at the end, and the error of the attempt the stepper
-/// now holds, which is the forced attempt to `θ·h`.
+/// now holds, which is the forced attempt to `θ·h`. `θ` is `None` when the forced flow over the
+/// whole step crosses no switch: the unforced attempt crossed only because its later stages took
+/// the other arm, so the step ends on no switch, with that flow's functions (#3562).
 #[allow(clippy::too_many_arguments)]
 pub fn locate_switch<T: PkNum>(
     stepper: &mut dyn Stepper<T>, sw: &mut Switches<'_, '_, T>, (u, t, h): (&[T], f64, f64),
     g_old: &[f64], mut g_hi: Vec<f64>, mut k: usize, opts: &OdeSolverOptions,
-) -> (f64, usize, Vec<f64>, Option<f64>) {
+) -> (Option<f64>, usize, Vec<f64>, f64) {
     let tol = SWITCH_LOCATE_ULPS * f64::EPSILON * (t.abs() + h);
     let mut hi = 1.0_f64;
     let mut err = None;
@@ -1241,15 +1243,39 @@ pub fn locate_switch<T: PkNum>(
                 g_hi = g;
             }
         }
-        match crossed(g_old, &g_hi, Some(k)) {
-            Some(j) => k = j,
-            None => break,
+        if let Some(j) = crossed(g_old, &g_hi, Some(k)) {
+            k = j;
+            continue;
+        }
+        if err.is_some() {
+            break;
+        }
+        // No forced attempt reached the far side (#3562): the full step's decides. If its flow
+        // crosses another switch instead, that one is located in it.
+        let e = sw.forced_attempt(stepper, u, t, h, (k, switch_side(g_old[k])), opts);
+        let g = sw.g(stepper.u_new(), t + h);
+        if flips(g_old[k], g[k]) {
+            return (Some(1.0), k, g, e);
+        }
+        match crossed(g_old, &g, Some(k)) {
+            Some(j) => (k, g_hi) = (j, g),
+            None => return (None, k, g, e),
         }
     }
-    if !at_hi || err.is_none() {
-        err = Some(sw.forced_attempt(stepper, u, t, hi * h, (k, switch_side(g_old[k])), opts));
+    if let (Some(e), true) = (err, at_hi) {
+        return (Some(hi), k, g_hi, e);
     }
-    (hi, k, g_hi, err)
+    let e = sw.forced_attempt(stepper, u, t, hi * h, (k, switch_side(g_old[k])), opts);
+    if err.is_some() {
+        return (Some(hi), k, g_hi, e);
+    }
+    let g = sw.g(stepper.u_new(), t + h);
+    (flips(g_old[k], g[k]).then_some(1.0), k, g, e)
+}
+
+/// Whether a switch function went from `a` to the other side at `b`, both finite.
+fn flips(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && switch_side(a) != switch_side(b)
 }
 
 /// Most points inside a step [`graze_switch`] looks for its turning point at.
@@ -1356,12 +1382,7 @@ impl<T: PkNum> Switches<'_, '_, T> {
 
 /// The first switch other than `skip` whose side differs between `a` and `b`, both finite.
 pub fn crossed(a: &[f64], b: &[f64], skip: Option<usize>) -> Option<usize> {
-    (0..a.len()).find(|&j| {
-        Some(j) != skip
-            && a[j].is_finite()
-            && b[j].is_finite()
-            && switch_side(a[j]) != switch_side(b[j])
-    })
+    (0..a.len()).find(|&j| Some(j) != skip && flips(a[j], b[j]))
 }
 
 thread_local! {
@@ -2490,7 +2511,9 @@ pub fn integrate_dense_g<T: PkNum>(
             stepper.on_reject();
         }
         // A moving switch the step crossed: end the step at the crossing instead, on the far
-        // side of it, so the field changes arms there and the jump is applied there.
+        // side of it, so the field changes arms there and the jump is applied there. A step whose
+        // old arm's flow does not cross ends on no switch, as that flow (#3562). Either way the
+        // forced attempt is kept on the error it reports: rejecting it measured worse there.
         let mut event: Option<(usize, bool)> = None;
         let mut g_end: Option<Vec<f64>> = None;
         if accepted && watch {
@@ -2530,12 +2553,11 @@ pub fn integrate_dense_g<T: PkNum>(
                         k,
                         opts,
                     );
-                    dt_eff *= theta;
-                    if let Some(e) = e {
-                        err_norm = e;
+                    if let Some(theta) = theta {
+                        dt_eff *= theta;
+                        event = Some((k, switch_side(g_old[k])));
                     }
-                    event = Some((k, switch_side(g_old[k])));
-                    g_end = Some(g);
+                    (err_norm, g_end) = (e, Some(g));
                 } else {
                     g_end = Some(g_new);
                 }
