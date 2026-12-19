@@ -452,8 +452,7 @@ struct StateLanes {
 }
 
 impl StateLanes {
-    /// Every direction, for every variable (a segment with moving switches: a jump couples
-    /// any states).
+    /// Every direction, for every variable (the unpruned kernels, `FERX_NO_REACH=1`).
     fn dense(n: usize, staged: &[Staged]) -> StateLanes {
         StateLanes {
             u: vec![DirMask::ALL; n],
@@ -461,63 +460,66 @@ impl StateLanes {
         }
     }
 
-    /// The states' directions: the least fixed point of the right-hand side's structure. A
-    /// state carries the directions of its initial value (`u_in`) and of whatever its
-    /// derivative reads, the states and the captures: the exact solution's sensitivity in a
-    /// direction vanishes unless a path of nonzero Jacobian entries leads to the state. A
-    /// stiff stepper's solve couples every state in the code it runs (a dense elimination), so
-    /// the states' lanes are taken from the right-hand side and not from the steppers: the
-    /// lanes they compute beyond it are exact zeros (a zero entry times a lane), or round-off
-    /// from a pivot the exact solution does not have. The carried states' directions then
-    /// follow from the bodies over those: what a body's inputs carry, its outputs may.
+    /// The directions of the states and of the carried states: the least fixed point of the
+    /// segment's bodies over the directions of their inputs. A state carries the directions of
+    /// its initial value (`u_in`) and of what its derivative reads, what a crossing's jump of
+    /// the state reads, and what a step leaves in the state (`u_new` of the accept): a body's
+    /// output carries what the inputs it structurally depends on do (`reach::out_deps`). The
+    /// carried states follow from the start, step, forced steps and accept over the states'.
+    /// A direction no path of nonzero entries of the right-hand side's Jacobian leads to is an
+    /// exact zero on every lane the bodies read or write: a stiff stepper's solve is recorded
+    /// over the Jacobian's structure (`linsolve::scc_blocks`), so it does not couple states the
+    /// Jacobian does not, and a moving switch's saltation (the jump) adds the directions of its
+    /// own inputs to the states it moves.
     fn reach(
-        rhs: &Pending, staged: &[Staged], u_in: Vec<DirMask>, masks: &[DirMask], dense: &DirMask,
+        rhs: &Pending, jumps: &[Pending], staged: &[Staged], u_in: Vec<DirMask>, masks: &[DirMask],
+        dense: &DirMask,
     ) -> StateLanes {
         let n = u_in.len();
         let mut u = u_in;
-        loop {
-            let mut vars = u.clone();
-            vars.push(DirMask::NONE);
-            let du = rhs.out_masks(&rhs.in_masks(vars, masks, dense));
+        let mut carried: Vec<Vec<DirMask>> =
+            staged.iter().map(|s| vec![DirMask::NONE; s.c]).collect();
+        let grow = |dst: &mut [DirMask], src: &[DirMask]| {
             let mut grown = false;
-            for (m, x) in u.iter_mut().zip(&du) {
+            for (m, x) in dst.iter_mut().zip(src) {
                 let y = m.clone() | x;
                 if y != *m {
                     *m = y;
                     grown = true;
                 }
             }
-            if !grown {
-                break;
-            }
-        }
-        let mut carried: Vec<Vec<DirMask>> =
-            staged.iter().map(|s| vec![DirMask::NONE; s.c]).collect();
+            grown
+        };
         loop {
             let mut grown = false;
+            let mut vars = u.clone();
+            vars.push(DirMask::NONE);
+            let du = rhs.out_masks(&rhs.in_masks(vars.clone(), masks, dense));
+            grown |= grow(&mut u, &du);
+            for j in jumps {
+                let moved = j.out_masks(&j.in_masks(vars.clone(), masks, dense));
+                grown |= grow(&mut u, &moved);
+            }
             for (s, cm) in staged.iter().zip(&mut carried) {
                 let c = s.c;
                 let mut vars = u.clone();
                 vars.extend_from_slice(cm);
                 vars.extend([DirMask::NONE, DirMask::NONE]);
                 let started = s.start.out_masks(&s.start.in_masks(vars.clone(), masks, dense));
-                let stepped = s.step.out_masks(&s.step.in_masks(vars, masks, dense));
-                let accepted = s.accept.out_masks(&s.accept.in_masks(stepped, masks, dense));
-                for src in [&started[..], &accepted[..c]] {
-                    for (m, x) in cm.iter_mut().zip(src) {
-                        let y = m.clone() | x;
-                        if y != *m {
-                            *m = y;
-                            grown = true;
-                        }
-                    }
+                let mut stepped = s.step.out_masks(&s.step.in_masks(vars.clone(), masks, dense));
+                for f in &s.forced {
+                    let forced = f.out_masks(&f.in_masks(vars.clone(), masks, dense));
+                    grow(&mut stepped, &forced);
                 }
+                let accepted = s.accept.out_masks(&s.accept.in_masks(stepped, masks, dense));
+                grown |= grow(cm, &started);
+                grown |= grow(cm, &accepted[..c]);
+                grown |= grow(&mut u, &accepted[c..c + n]);
             }
             if !grown {
                 break;
             }
         }
-        debug_assert_eq!(u.len(), n);
         StateLanes { u, carried }
     }
 
@@ -534,11 +536,17 @@ impl StateLanes {
                 DirMask::NONE
             }
         };
-        // The accept's inputs are what the step wrote.
+        // The accept's inputs are what a step wrote, the forced ones too.
         let mut sv = self.u.clone();
         sv.extend_from_slice(cm);
         sv.extend([DirMask::NONE, DirMask::NONE]);
-        let stepped = s.step.out_masks(&s.step.in_masks(sv, masks, dense));
+        let mut stepped = s.step.out_masks(&s.step.in_masks(sv.clone(), masks, dense));
+        for f in &s.forced {
+            for (m, x) in stepped.iter_mut().zip(f.out_masks(&f.in_masks(sv.clone(), masks, dense)))
+            {
+                *m |= &x;
+            }
+        }
         MethodBodies {
             method: s.method,
             c,
@@ -549,7 +557,7 @@ impl StateLanes {
             forced: s
                 .forced
                 .into_iter()
-                .map(|b| b.finish(masks, dense, |_| DirMask::ALL))
+                .map(|b| b.finish(masks, dense, state_and_carried))
                 .collect(),
         }
     }
@@ -623,10 +631,9 @@ pub(super) fn record_segment(
     );
     let n_sw = sol::take_switches();
     // The switch functions and the jumps (#2649).
-    let (sw_g, jumps) = if n_sw == 0 {
+    let (g_p, jumps_p) = if n_sw == 0 {
         (None, Vec::new())
     } else {
-        let state_lanes = |i: usize| if i < n { DirMask::ALL } else { DirMask::NONE };
         let (g, _) = record_body(&vals, &mut caps, |v| {
             let mut ue = v[..n].to_vec();
             ue.resize(n + n_sw, Tr::k(0.0));
@@ -634,17 +641,25 @@ pub(super) fn record_segment(
             rhs(&ue, params, v[n], &mut du);
             du.split_off(n)
         });
-        let g = g.finish(&masks, &dense, state_lanes);
         let jumps = (0..2 * n_sw)
             .map(|m| {
                 let (k, pos) = (m / 2, m % 2 == 1);
                 record_body(&vals, &mut caps, |v| jump_tr(rhs, &v[..n], params, v[n], k, n_sw, pos))
                     .0
-                    .finish(&masks, &dense, state_lanes)
             })
             .collect();
         (Some(g), jumps)
     };
+    // The steppers' solves are recorded over the right-hand side's structure: a stepper that
+    // carries its Jacobian reads it back as variables (`linsolve::JacPattern`).
+    let _pattern = crate::sens::linsolve::JacPattern::set(
+        (0..n * n)
+            .map(|k| {
+                let (i, j) = (k / n, k % n);
+                rhs_p.reach.get(i).is_some_and(|d| d[j / 64] >> (j % 64) & 1 == 1)
+            })
+            .collect(),
+    );
     let mut staged = Vec::new();
     for m in methods_for(&opts) {
         let mut sb = sol::make_step_body::<Tr>(n, m);
@@ -720,16 +735,14 @@ pub(super) fn record_segment(
         .fold(DirMask::NONE, |m, x| m | masks.get(x.r as usize).unwrap_or(&DirMask::NONE));
     let u_in: Vec<DirMask> =
         u0.iter().map(|x| masks.get(x.r as usize).unwrap_or(&dense).clone() | &span_dirs).collect();
-    // A stiff stepper's elimination couples every state in the code, and its lanes beyond the
-    // exact reach are not exact zeros: a segment that may run one keeps every lane (measured:
-    // an auto-switching chain moved the objective at the 10th digit, an RK45 one did not).
-    let stiff = staged.iter().any(|s| matches!(s.cl, sol::CarriedLayout::Ros { .. }));
-    let lanes = if n_sw == 0 && !stiff {
-        StateLanes::reach(&rhs_p, &staged, u_in, &masks, &dense)
-    } else {
-        StateLanes::dense(n, &staged)
-    };
-    let rhs_body = rhs_p.finish(&masks, &dense, |i| lanes.u.get(i).cloned().unwrap_or_default());
+    let reached = StateLanes::reach(&rhs_p, &jumps_p, &staged, u_in, &masks, &dense);
+    // `FERX_NO_REACH=1` builds every body over every lane.
+    let lanes = if super::reach::pruning() { reached } else { StateLanes::dense(n, &staged) };
+    let state_lanes = |i: usize| lanes.u.get(i).cloned().unwrap_or(DirMask::NONE);
+    let sw_g = g_p.map(|g| g.finish(&masks, &dense, state_lanes));
+    let jumps: Vec<LoopBody> =
+        jumps_p.into_iter().map(|j| j.finish(&masks, &dense, state_lanes)).collect();
+    let rhs_body = rhs_p.finish(&masks, &dense, state_lanes);
     let methods: Vec<MethodBodies> =
         staged.into_iter().enumerate().map(|(mi, s)| lanes.build(mi, s, &masks, &dense)).collect();
     let spec = Arc::new(LoopSpec {
@@ -1787,6 +1800,19 @@ impl sol::LaneHook for Hook {
         let m = 2 * k + usize::from(pos);
         let (n, l, sl) = (run.spec.n, run.l, run.sl);
         run.buf.borrow_mut()[sl.t * l] = t;
+        {
+            // The jump writes only the lanes its states can carry; the rest of the slots it
+            // writes into are what the state is copied from, so they start as zeros.
+            let at = sl.carried[0] * l;
+            run.buf.borrow_mut()[at..at + n * l].fill(0.0);
+            if let Some(r) = run.rows.as_ref() {
+                let stride = sl.total * l;
+                let mut tb = r.tb.borrow_mut();
+                for sd in 0..r.seeds {
+                    tb[sd * stride + at..sd * stride + at + n * l].fill(0.0);
+                }
+            }
+        }
         let (kern, table) = (&run.kern.jumps[m], &run.kern.t.jumps[m]);
         if !run.run(&run.spec.jumps[m], kern, table, m, 3, 0) {
             run.fail();
@@ -2250,6 +2276,14 @@ impl Regen {
                     }
                     if i == hi {
                         continue;
+                    }
+                    if kind == 3 {
+                        // As the forward's jump: its destination starts as zeros.
+                        let at = sl.carried[0] * l;
+                        buf[at..at + n * l].fill(0.0);
+                        for sd in 0..seeds {
+                            tb[sd * stride + at..sd * stride + at + n * l].fill(0.0);
+                        }
                     }
                     // SAFETY: as `LoopRun::run`: the forward's kernel through its own table over
                     // a buffer laid out as the forward's (and each seed's block of `tb`).
