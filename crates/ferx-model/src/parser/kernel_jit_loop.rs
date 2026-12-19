@@ -93,7 +93,6 @@ pub struct LoopSpec {
     /// The bodies' index tables, built at the first layout resolved ([`LoopKernels::resolve`]).
     tables: OnceLock<Arc<LoopTables>>,
     /// Per state the η directions it can carry, at any time of the span (`StateLanes`).
-    #[cfg(test)]
     state_dirs: Vec<DirMask>,
 }
 
@@ -2335,7 +2334,7 @@ impl Regen {
     /// inputs; the last body's kernel need not run.
     fn replay(&mut self, spec: &LoopSpec, log: &Log, lo: usize, hi: usize) {
         let kern = log.kern.as_ref().expect("a log keeps its kernels");
-        let (l, seeds, w) = (log.l, log.seeds, log.w());
+        let (l, seeds) = (log.l, log.seeds);
         let (sl, n, nc) = (kern.sl, spec.n, spec.n_caps);
         let stride = sl.total * l;
         let (buf, tb) = (&mut self.buf, &mut self.tb);
@@ -2370,7 +2369,7 @@ impl Regen {
                         let var = (0..b.n_vars).find(|&j| b.reads[j] && table[j] as usize == s);
                         let lanes =
                             live.map(|x| &*x[var.expect("a saved slot is read by its body")]);
-                        let mut put = |dst: &mut [f64], v: &[f64]| match lanes {
+                        let put = |dst: &mut [f64], v: &[f64]| match lanes {
                             Some(lanes) => {
                                 dst.fill(0.0);
                                 for (&k, &x) in lanes.iter().zip(v) {
@@ -2404,6 +2403,7 @@ impl Regen {
                     #[cfg(any(test, feature = "test-support"))]
                     {
                         REPLAYED.with(|c| c.set(c.get() + 1));
+                        let w = log.w();
                         let fa = log.full_at[i];
                         let full = &log.full[fa..fa + b.n_vars * w];
                         let got = &mut self.vars[at..];
