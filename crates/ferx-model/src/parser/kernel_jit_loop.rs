@@ -909,28 +909,50 @@ struct Live {
     /// The lane count they are for (the layout's); `0` at a tangent layout, whose blocks beyond
     /// the base lanes are not the directions' (every lane is kept).
     lanes: usize,
-    methods: Vec<[Vec<Arc<[u32]>>; 3]>,
-    forced: Vec<Vec<Vec<Arc<[u32]>>>>,
-    jumps: Vec<Vec<Arc<[u32]>>>,
+    methods: Vec<[BodyLive; 3]>,
+    forced: Vec<Vec<BodyLive>>,
+    jumps: Vec<BodyLive>,
+}
+
+/// One body's live lanes: the distinct lists (shared, see [`interned_lanes`]) and per variable
+/// the one it has.
+#[derive(Default)]
+struct BodyLive {
+    lists: Vec<Arc<[u32]>>,
+    ix: Box<[u16]>,
+}
+
+impl BodyLive {
+    /// Variable `v`'s live lanes.
+    fn of(&self, v: usize) -> &[u32] {
+        &self.lists[self.ix[v] as usize]
+    }
 }
 
 /// Per variable of `b` the lanes of its slot that can be nonzero at `layout`: the value lane,
 /// and every other lane its directions reach ([`chunk_known`], the lanes its kernel reads).
-fn live_lanes(b: &LoopBody, layout: Layout) -> Vec<Arc<[u32]>> {
+fn live_lanes(b: &LoopBody, layout: Layout) -> BodyLive {
     if layout.tan > 0 {
-        return Vec::new();
+        return BodyLive::default();
     }
     let known = super::chunk_known(layout, &b.prog.spec);
     let lanes = layout.lanes();
-    (0..b.n_vars)
-        .map(|v| {
-            let live: Vec<u32> = (0..lanes)
-                .filter(|&k| k == 0 || known(0, (v * lanes + k) as u32).is_none())
-                .map(|k| k as u32)
-                .collect();
-            interned_lanes(live)
-        })
-        .collect()
+    let mut out = BodyLive::default();
+    let mut ix = Vec::with_capacity(b.n_vars);
+    for v in 0..b.n_vars {
+        let live: Vec<u32> = (0..lanes)
+            .filter(|&k| k == 0 || known(0, (v * lanes + k) as u32).is_none())
+            .map(|k| k as u32)
+            .collect();
+        let list = interned_lanes(live);
+        let at = out.lists.iter().position(|x| Arc::ptr_eq(x, &list)).unwrap_or_else(|| {
+            out.lists.push(list);
+            out.lists.len() - 1
+        });
+        ix.push(at as u16);
+    }
+    out.ix = ix.into();
+    out
 }
 
 /// The one shared copy of a lane list: a call's variables share a few distinct lists (one per
@@ -1089,7 +1111,7 @@ impl LoopKernels {
 
     /// The live lanes of body `kind`'s variables (see [`LoopKernels::body`]), `None` for a run
     /// whose lanes are not the layout's (every lane is kept).
-    fn live(&self, l: usize, m: usize, kind: u8) -> Option<&[Arc<[u32]>]> {
+    fn live(&self, l: usize, m: usize, kind: u8) -> Option<&BodyLive> {
         if self.live.lanes != l {
             return None;
         }
@@ -1627,7 +1649,7 @@ impl LoopRun {
                     let s = s as usize;
                     // The clock rides in the entry.
                     if read && s != ts && s != ts + 1 && !st.known[s] {
-                        self.save(log, &buf, s, live.map(|x| &*x[v]));
+                        self.save(log, &buf, s, live.map(|x| x.of(v)));
                         st.known[s] = true;
                     }
                 }
@@ -2381,7 +2403,7 @@ impl Regen {
                         // The variable the forward saved it at: the first of its reads.
                         let var = (0..b.n_vars).find(|&j| b.reads[j] && table[j] as usize == s);
                         let lanes =
-                            live.map(|x| &*x[var.expect("a saved slot is read by its body")]);
+                            live.map(|x| x.of(var.expect("a saved slot is read by its body")));
                         let put = |dst: &mut [f64], v: &[f64]| match lanes {
                             Some(lanes) => {
                                 dst.fill(0.0);
