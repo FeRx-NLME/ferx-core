@@ -914,36 +914,11 @@ impl Drop for PolishOff {
     }
 }
 
+/// Test hook: how many AGQ node reverses this thread's streaming loop has run, a proof that a
+/// grid went through it.
 #[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    /// Test hook: the AGQ node-forward budget in place of [`agq::NODE_LOG_BUDGET`].
-    pub static NODE_LOG_BUDGET_BYTES: std::cell::Cell<usize> =
-        const { std::cell::Cell::new(agq::NODE_LOG_BUDGET) };
-}
-
-/// Test guard: AGQ node forwards kept to `bytes` for its lifetime (0 reruns every one).
-#[cfg(any(test, feature = "test-support"))]
-pub struct NodeLogBudget(usize);
-
-#[cfg(any(test, feature = "test-support"))]
-impl NodeLogBudget {
-    pub fn new(bytes: usize) -> Self {
-        NodeLogBudget(NODE_LOG_BUDGET_BYTES.with(|c| c.replace(bytes)))
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl Drop for NodeLogBudget {
-    fn drop(&mut self) {
-        NODE_LOG_BUDGET_BYTES.with(|c| c.set(self.0));
-    }
-}
-
-pub(super) fn node_log_budget() -> usize {
-    #[cfg(any(test, feature = "test-support"))]
-    return NODE_LOG_BUDGET_BYTES.with(|c| c.get());
-    #[cfg(not(any(test, feature = "test-support")))]
-    agq::NODE_LOG_BUDGET
+pub fn agq_node_reverses() -> usize {
+    agq::NODE_REVERSES.with(|c| c.get())
 }
 
 pub fn polish_steps() -> usize {

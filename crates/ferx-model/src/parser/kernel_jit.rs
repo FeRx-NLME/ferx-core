@@ -5488,18 +5488,6 @@ pub struct Fwd {
 }
 
 impl Fwd {
-    /// The heap this forward holds, in bytes: its slot lanes and every call's run log.
-    pub(crate) fn bytes(&self) -> usize {
-        self.buf.len() * 8
-            + self
-                .logs
-                .iter()
-                .map(|l| match l {
-                    CallLog::Ode(lg) => lg.bytes(),
-                    CallLog::Fixed(f) => f.as_ref().map_or(0, |f| f.bytes()),
-                })
-                .sum::<usize>()
-    }
     #[cfg(feature = "survival")]
     pub fn layout(&self) -> Layout {
         self.layout

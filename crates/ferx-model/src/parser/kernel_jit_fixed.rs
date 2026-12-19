@@ -57,13 +57,6 @@ pub struct FixedLog {
     m: Vec<f64>,
 }
 
-impl FixedLog {
-    /// The heap this log holds, in bytes.
-    pub(crate) fn bytes(&self) -> usize {
-        self.m.len() * 8 + self.steps.iter().map(Fwd::bytes).sum::<usize>()
-    }
-}
-
 impl FixedSpec {
     /// Map `k` at `layout` from `u`'s and the captures' lanes; `None` when it fails or a
     /// guard of its own does not hold.
