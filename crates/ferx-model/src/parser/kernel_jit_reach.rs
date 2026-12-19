@@ -1114,6 +1114,46 @@ mod tests {
         }
     }
 
+    /// The bytes of the saved lanes a logged forward of `rec` keeps at `lay`.
+    fn log_lane_bytes(rec: Recording, lay: Layout) -> usize {
+        use super::super::CallLog;
+        let plan = rec.plan(lay, 2, 0).expect("plans");
+        let l = lay.lanes();
+        let mut u = vec![0.0; 2 * l];
+        for k in 0..2 {
+            u[k * l] = 0.1;
+            u[k * l + 1 + k] = 1.0;
+        }
+        let fwd = plan.forward_kept(lay, &u, &[]).expect("runs");
+        fwd.logs.iter().map(|c| if let CallLog::Ode(lg) = c { lg.lane_bytes() } else { 0 }).sum()
+    }
+
+    /// A log keeps the lanes its readers can read: where a state carries one direction of two,
+    /// the saved slots hold that lane and the value, not every lane. The same fixture's reverse
+    /// replays them bit for bit against the full log (asserted in every replay of a test
+    /// build), and the pruned log is smaller than the unpruned one at the first-order and the
+    /// packed second-order layout. Mutation: a log keeping every lane gives equal bytes.
+    #[test]
+    fn a_pruned_run_keeps_only_the_live_lanes_in_its_log() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        for m in METHODS {
+            for lay in [first, Layout { m: 3, ..first }] {
+                let run = |prune: bool| {
+                    NO_PRUNE.with(|f| f.set(!prune));
+                    let rec = chain_full(&[0, 1, 2], false, false, 1, m);
+                    let again = chain_full(&[0, 1, 2], false, false, 1, m);
+                    NO_PRUNE.with(|f| f.set(false));
+                    (log_lane_bytes(again, lay), lanes_and_grads(rec, lay, 2))
+                };
+                let (dense, pruned) = (run(false), run(true));
+                assert_eq!(dense.1, pruned.1, "{m:?} {lay:?}");
+                assert!(pruned.0 < dense.0, "{m:?} {lay:?}: {} vs {}", pruned.0, dense.0);
+                eprintln!("log lanes {m:?} {lay:?}: {} -> {} bytes", dense.0, pruned.0);
+            }
+        }
+    }
+
     #[test]
     fn out_deps_follow_operands() {
         // out0 = in0 * in1, out1 = in2 + 1, out2 = in1, out3 = a register no input reaches.

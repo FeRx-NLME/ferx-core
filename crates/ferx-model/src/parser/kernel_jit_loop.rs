@@ -906,6 +906,33 @@ pub struct LoopKernels {
     sl: Slots,
     /// The bodies' index tables, shared by every call of the same shape (#3079).
     t: Arc<LoopTables>,
+    /// Per body, per variable, the lanes that can be nonzero (`live_lanes`): a log keeps only
+    /// those.
+    live: Live,
+}
+
+/// The live lanes of every body's variables, laid out as the bodies are (`LoopKernels::body`).
+struct Live {
+    /// The lane count they are for (the layout's).
+    lanes: usize,
+    methods: Vec<[Vec<Box<[u32]>>; 3]>,
+    forced: Vec<Vec<Vec<Box<[u32]>>>>,
+    jumps: Vec<Vec<Box<[u32]>>>,
+}
+
+/// Per variable of `b` the lanes of its slot that can be nonzero at `layout`: the value lane,
+/// and every other lane its directions reach ([`chunk_known`], the lanes its kernel reads).
+fn live_lanes(b: &LoopBody, layout: Layout) -> Vec<Box<[u32]>> {
+    let known = super::chunk_known(layout, &b.prog.spec);
+    let lanes = layout.lanes();
+    (0..b.n_vars)
+        .map(|v| {
+            (0..lanes)
+                .filter(|&k| k == 0 || known(0, (v * lanes + k) as u32).is_none())
+                .map(|k| k as u32)
+                .collect()
+        })
+        .collect()
 }
 
 /// A loop call's index tables: where each body reads and writes in the run's slots
@@ -1048,6 +1075,19 @@ impl LoopKernels {
         }
     }
 
+    /// The live lanes of body `kind`'s variables (see [`LoopKernels::body`]), `None` for a run
+    /// whose lanes are not the layout's (every lane is kept).
+    fn live(&self, l: usize, m: usize, kind: u8) -> Option<&[Box<[u32]>]> {
+        if self.live.lanes != l {
+            return None;
+        }
+        Some(match kind {
+            0..=2 => &self.live.methods[m][kind as usize],
+            3 => &self.live.jumps[m],
+            j => &self.live.forced[m][j as usize - 4],
+        })
+    }
+
     /// The kernels at `layout` for `sweep` (the bodies' passes; the right-hand side and the
     /// switch functions are always the value forward).
     pub fn resolve(spec: &LoopSpec, layout: Layout, sweep: Sweep) -> Option<Arc<LoopKernels>> {
@@ -1070,7 +1110,18 @@ impl LoopKernels {
         let jumps = spec.jumps.iter().map(get).collect::<Option<Vec<_>>>()?;
         let sl = Slots::of(spec);
         let t = spec.tables.get_or_init(|| interned(LoopTables::of(spec, sl))).clone();
-        Some(Arc::new(LoopKernels { rhs_f64, methods, forced, sw_f64, jumps, sl, t }))
+        let lv = |b: &LoopBody| live_lanes(b, layout);
+        let live = Live {
+            lanes: layout.lanes(),
+            methods: spec
+                .methods
+                .iter()
+                .map(|m| [lv(&m.start), lv(&m.step), lv(&m.accept)])
+                .collect(),
+            forced: spec.methods.iter().map(|m| m.forced.iter().map(lv).collect()).collect(),
+            jumps: spec.jumps.iter().map(lv).collect(),
+        };
+        Some(Arc::new(LoopKernels { rhs_f64, methods, forced, sw_f64, jumps, sl, t, live }))
     }
 }
 
@@ -1209,9 +1260,12 @@ const CKPT_EVERY: usize = 1;
 #[derive(Clone, Default)]
 pub struct Log {
     pub entries: Vec<Entry>,
-    /// The saved slots, in order; each one's lanes in `vals`: its values, then per seed of a
-    /// rows run its tangents (`l × (1 + seeds)` each).
+    /// The saved slots, in order; each one's lanes in `vals`.
     saves: Vec<u32>,
+    /// Where each save's lanes start in `vals`: a save keeps the lanes its reader can read
+    /// ([`LoopKernels::live`]), values first, then per seed of a rows run its tangents of the
+    /// same lanes.
+    at: Vec<usize>,
     vals: Vec<f64>,
     /// The forward's kernels, its lanes and seeds (0 for a run along one layout), and its
     /// captures' lanes (values, then per seed tangents): what a replay runs.
@@ -1269,6 +1323,7 @@ impl Log {
     fn restart(&mut self) {
         self.entries.clear();
         self.saves.clear();
+        self.at.clear();
         self.vals.clear();
         #[cfg(any(test, feature = "test-support"))]
         {
@@ -1434,9 +1489,11 @@ impl LoopRun {
             }
         }
         log.entries.truncate(m.entries);
-        let w = log.w();
+        if let Some(&o) = log.at.get(m.saves) {
+            log.vals.truncate(o);
+        }
         log.saves.truncate(m.saves);
-        log.vals.truncate(m.saves * w);
+        log.at.truncate(m.saves);
         #[cfg(any(test, feature = "test-support"))]
         {
             log.full.truncate(m.full);
@@ -1445,15 +1502,20 @@ impl LoopRun {
     }
 
     /// Save slot `s`'s lanes into the log: its values, and each seed's tangents.
-    fn save(&self, log: &mut Log, buf: &[f64], s: usize) {
+    fn save(&self, log: &mut Log, buf: &[f64], s: usize, live: Option<&[u32]>) {
         let l = self.l;
         log.saves.push(s as u32);
-        log.vals.extend_from_slice(&buf[s * l..(s + 1) * l]);
+        log.at.push(log.vals.len());
+        let mut keep = |lanes: &[f64]| match live {
+            Some(live) => log.vals.extend(live.iter().map(|&k| lanes[k as usize])),
+            None => log.vals.extend_from_slice(lanes),
+        };
+        keep(&buf[s * l..(s + 1) * l]);
         if let Some(r) = self.rows.as_ref() {
             let tb = r.tb.borrow();
             let stride = self.sl.total * l;
             for sd in 0..r.seeds {
-                log.vals.extend_from_slice(&tb[sd * stride + s * l..sd * stride + (s + 1) * l]);
+                keep(&tb[sd * stride + s * l..sd * stride + (s + 1) * l]);
             }
         }
     }
@@ -1548,11 +1610,12 @@ impl LoopRun {
             if let Some(log) = st.log.as_mut() {
                 let save = log.saves.len();
                 let ts = self.sl.t;
-                for (&s, &read) in table[..b.n_vars].iter().zip(b.reads.iter()) {
+                let live = self.kern.live(l, m, kind);
+                for (v, (&s, &read)) in table[..b.n_vars].iter().zip(b.reads.iter()).enumerate() {
                     let s = s as usize;
                     // The clock rides in the entry.
                     if read && s != ts && s != ts + 1 && !st.known[s] {
-                        self.save(log, &buf, s);
+                        self.save(log, &buf, s, live.map(|x| &*x[v]));
                         st.known[s] = true;
                     }
                 }
@@ -2298,18 +2361,35 @@ impl Regen {
                     self.offs.push(usize::MAX);
                 }
                 Entry::Body { m, kind, r, t, dt, save, n_save } => {
+                    let (b, k, table) = kern.body(spec, m, kind, r as usize);
+                    let live = kern.live(l, m, kind);
                     for q in save as usize..(save + n_save) as usize {
                         let s = log.saves[q] as usize;
-                        let v = &log.vals[q * w..(q + 1) * w];
-                        buf[s * l..(s + 1) * l].copy_from_slice(&v[..l]);
+                        let v = &log.vals[log.at[q]..];
+                        // The variable the forward saved it at: the first of its reads.
+                        let var = (0..b.n_vars).find(|&j| b.reads[j] && table[j] as usize == s);
+                        let lanes =
+                            live.map(|x| &*x[var.expect("a saved slot is read by its body")]);
+                        let mut put = |dst: &mut [f64], v: &[f64]| match lanes {
+                            Some(lanes) => {
+                                dst.fill(0.0);
+                                for (&k, &x) in lanes.iter().zip(v) {
+                                    dst[k as usize] = x;
+                                }
+                            }
+                            None => dst.copy_from_slice(&v[..l]),
+                        };
+                        let per = lanes.map_or(l, <[u32]>::len);
+                        put(&mut buf[s * l..(s + 1) * l], v);
                         for sd in 0..seeds {
-                            tb[sd * stride + s * l..sd * stride + (s + 1) * l]
-                                .copy_from_slice(&v[(1 + sd) * l..(2 + sd) * l]);
+                            put(
+                                &mut tb[sd * stride + s * l..sd * stride + (s + 1) * l],
+                                &v[(1 + sd) * per..],
+                            );
                         }
                     }
                     buf[sl.t * l] = t;
                     buf[(sl.t + 1) * l] = dt;
-                    let (b, k, table) = kern.body(spec, m, kind, r as usize);
                     let at = self.vars.len();
                     self.offs.push(at);
                     for &s in &table[..b.n_vars] {
