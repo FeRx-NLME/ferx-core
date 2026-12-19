@@ -108,3 +108,142 @@ fn the_default_lbfgs_reaches_the_turnover_optimum() {
 fn slsqp_reaches_the_turnover_optimum() {
     assert_converges_to_the_optimum(Optimizer::Slsqp);
 }
+
+// ---- #2976: the first probe, on the turnover fixture and a PD indirect-response analogue ----
+//
+// A collaborator's PD turnover ODE model (FOCEI, 1-cpt PK + indirect response) ended 0.075 OFV
+// above its reference at the default ODE tolerance and 0.302 above at 1e-9 / 1e-12, "converged"
+// at a wrong stationary point, and put the cause in L-BFGS's first line-search probe, which stepped
+// 1e3-1e4x in log-packed coordinates. The model is not available; `tests/fixtures/pd_turnover/`
+// is the nearest analogue (generator beside it), and on it every optimizer ends at one optimum,
+// so what discriminates is the opening move, read from the optimizer trace: row 1 is the start,
+// row 2 the next point evaluated. Measured on Linux x86_64 (largest factor any value moved by,
+// and the change of the objective, start to row 2; `main` is the commit before #2976):
+//
+// | fixture     | `main` L-BFGS | this branch, L-BFGS |
+// |-------------|---------------|---------------------|
+// | turnover    | 12.05x, +59202 | 1.01x, -78          |
+// | pd_turnover | 12.16x, -16875 | 1.01x, -1123        |
+
+/// The largest factor any traced value moved by, and the objective's change, from the trace's
+/// first row to its second.
+fn opening_move(trace_path: &str) -> (f64, f64) {
+    let text = std::fs::read_to_string(trace_path).expect("the trace is written");
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().expect("a header").split(',').collect();
+    let rows: Vec<Vec<f64>> = lines
+        .take(2)
+        .map(|l| l.split(',').map(|v| v.parse::<f64>().unwrap_or(f64::NAN)).collect())
+        .collect();
+    assert_eq!(rows.len(), 2, "the trace has a start row and a next point");
+    let ofv = header.iter().position(|h| *h == "ofv").expect("an ofv column");
+    let mut factor = 1.0_f64;
+    for (c, name) in header.iter().enumerate().filter(|(_, n)| n.starts_with("val:")) {
+        let (a, b) = (rows[0][c].abs(), rows[1][c].abs());
+        assert!(a.is_finite() && b.is_finite(), "{name}: {a} -> {b}");
+        if a > 0.0 && b > 0.0 {
+            factor = factor.max(a / b).max(b / a);
+        }
+    }
+    (factor, rows[1][ofv] - rows[0][ofv])
+}
+
+fn first_probe(ferx: &str, csv: &str, optimizer: Optimizer, outer_maxiter: usize) -> (f64, f64) {
+    let p = ferx_core::prepare_run(ferx, Some(csv)).expect("the fixture loads");
+    let options = FitOptions {
+        method: EstimationMethod::FoceI,
+        optimizer,
+        outer_maxiter,
+        run_covariance_step: false,
+        optimizer_trace: true,
+        threads: Some(1),
+        verbose: false,
+        ..p.parsed.fit_options.clone()
+    };
+    let r = ferx_core::fit(&p.parsed.model, &p.population, &p.init_params, &options)
+        .expect("the fit returns a result");
+    opening_move(r.trace_path.as_deref().expect("optimizer_trace writes a trace"))
+}
+
+const TURNOVER: (&str, &str) = (
+    "tests/fixtures/turnover_collapse/turnover.ferx",
+    "tests/fixtures/turnover_collapse/turnover.csv",
+);
+const PD_TURNOVER: (&str, &str) =
+    ("tests/fixtures/pd_turnover/pd_turnover.ferx", "tests/fixtures/pd_turnover/pd_turnover.csv");
+
+/// L-BFGS's opening move stays within a factor of 3 of the start: curvature scaling (#2975)
+/// divides each packed coordinate by `1/sqrt|d2 OFV/dx2|`, so the identity-Hessian first step is
+/// the diagonal Newton step. Under the magnitude rules it was 12x, and on the turnover fixture it
+/// raised the objective by 59202. `parameter_scaling = abs` (the old rule) reddens it. Per-PR on
+/// the one-state fixture (0.2 s in release); the PD analogue's copy is below.
+fn assert_first_lbfgs_probe_stays_near_the_start((ferx, csv): (&str, &str), name: &str) {
+    let (factor, d_ofv) = first_probe(ferx, csv, Optimizer::NloptLbfgs, 1);
+    assert!(factor < 3.0, "{name}: the first probe moved a value {factor}x (measured 1.01x)");
+    assert!(d_ofv < 0.0, "{name}: the first probe raised the objective by {d_ofv}");
+}
+
+#[test]
+fn the_first_lbfgs_probe_stays_near_the_start_on_the_turnover_fixture() {
+    assert_first_lbfgs_probe_stays_near_the_start(TURNOVER, "turnover");
+}
+
+/// The PD analogue's copy: an ODE with four random effects, about two minutes in a debug build.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn the_first_lbfgs_probe_stays_near_the_start_on_the_pd_turnover_analogue() {
+    assert_first_lbfgs_probe_stays_near_the_start(PD_TURNOVER, "pd_turnover");
+}
+
+/// The trust region's second iterate is bounded by its radius on the turnover fixture
+/// (measured 1.55x, objective -1586). Not asserted on the PD analogue: its first step moves the
+/// additive PD σ 59x (1.0 → 58.7) because the start leaves a residual that large, a move that
+/// takes the objective down by 16354.
+#[test]
+fn the_trust_regions_opening_step_is_bounded_on_the_turnover_fixture() {
+    let (factor, d_ofv) = first_probe(TURNOVER.0, TURNOVER.1, Optimizer::TrustRegion, 2);
+    assert!(factor < 4.0, "turnover: the opening step moved a value {factor}x");
+    assert!(d_ofv < 0.0, "turnover: the opening step raised the objective by {d_ofv}");
+}
+
+/// Tier 3: on the PD analogue `auto` (the trust region), `trust_region` and `nlopt_lbfgs`
+/// all end at one optimum, at the default ODE tolerance and at 1e-9 / 1e-12 (the matched
+/// tolerances of the collaborator's report), converged and without a stationarity warning.
+/// Measured on Linux x86_64: OFV 254.6264 at the default tolerance and 254.6271 at the tight
+/// one under all three.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn every_optimizer_reaches_one_optimum_on_the_pd_turnover_analogue() {
+    for (reltol, abstol, optimum) in [(None, None, 254.6264), (Some(1e-9), Some(1e-12), 254.6271)] {
+        for optimizer in [Optimizer::Auto, Optimizer::TrustRegion, Optimizer::NloptLbfgs] {
+            let p = ferx_core::prepare_run(PD_TURNOVER.0, Some(PD_TURNOVER.1))
+                .expect("the fixture loads");
+            let mut options = FitOptions {
+                method: EstimationMethod::FoceI,
+                optimizer,
+                run_covariance_step: false,
+                threads: Some(1),
+                verbose: false,
+                ..p.parsed.fit_options.clone()
+            };
+            if let (Some(r), Some(a)) = (reltol, abstol) {
+                options.ode_reltol = r;
+                options.ode_abstol = a;
+            }
+            let r = ferx_core::fit(&p.parsed.model, &p.population, &p.init_params, &options)
+                .expect("the fit returns a result");
+            assert!(
+                (r.ofv - optimum).abs() < 2e-3 && r.converged,
+                "{optimizer:?} at ode_reltol {reltol:?}: OFV {} (expected {optimum}), converged {}, warnings {:?}",
+                r.ofv,
+                r.converged,
+                r.warnings
+            );
+            assert!(
+                !r.warnings.iter().any(|w| w.contains("W_NON_STATIONARY_OPTIMUM")),
+                "{optimizer:?}: {:?}",
+                r.warnings
+            );
+        }
+    }
+}
