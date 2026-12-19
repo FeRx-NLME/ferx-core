@@ -15938,3 +15938,110 @@ fn dose_clocks_after_a_restart_match_reconverged_fd() {
         assert!(worst < 5e-7, "{label}: {worst:.2e}");
     }
 }
+
+const CF_IOV12: &str = r#"
+[parameters]
+  theta TVCL(4.0, 0.1, 100.0)
+  theta TVV(30.0, 1.0, 500.0)
+  theta TVKA(1.2, 0.05, 20.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.06
+  omega ETA_KA ~ 0.2
+  kappa KAPPA_CL ~ 0.03
+  kappa KAPPA_V ~ 0.02
+  kappa KAPPA_KA ~ 0.04
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL + KAPPA_CL)
+  V = TVV * exp(ETA_V + KAPPA_V)
+  KA = TVKA * exp(ETA_KA + KAPPA_KA)
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[fit_options]
+  iov_column = OCC
+"#;
+
+/// [`iov_subject`] for three kappas: stacked `N = 3 + 3·3 = 12`.
+fn iov_subject12(model: &CompiledModel) -> Subject {
+    let times = [1.0, 4.0, 10.0, 13.0, 16.0, 22.0, 25.0, 28.0, 34.0];
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(24.0, 100.0, 1, 0.0, false, 0.0),
+    ];
+    let mut s = subject_shell(doses, &times);
+    s.occasions = vec![1, 1, 1, 2, 2, 2, 3, 3, 3];
+    s.dose_occasions = vec![1, 2, 3];
+    let kappas = vec![vec![0.1, -0.05, 0.07], vec![-0.08, 0.04, -0.06], vec![0.05, 0.06, 0.03]];
+    let preds = crate::pk::predict_iov(
+        model,
+        &s,
+        &model.default_params.theta,
+        &[0.1, -0.05, 0.08],
+        &kappas,
+    );
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.12 * (1.7 * j as f64).sin())).collect();
+    s
+}
+
+/// The objective's kernel recorded as two plans (`F` with one seed, `∇_η l` with `N`) against
+/// the one plan it replaced (`COMBINED_KERNEL`): the same packed gradient bit for bit, FOCE and
+/// FOCEI, on an ODE model at `N = 4`, an ODE IOV and a closed-form IOV model at stacked `N = 8`
+/// and `N = 12`. A seed's reverse runs the whole program it is handed, so the split keeps
+/// `∇_η l`'s seeds off `F`'s log-determinant; the products are the same operations.
+#[test]
+fn split_kernel_gradient_is_bit_identical_to_the_combined_kernel() {
+    use ferx_model::sens::ode_provider::adjoint::{
+        subject_adjoint_gradient_at, Objective, PackedPoint, COMBINED_KERNEL,
+    };
+    let four = tight(parse_model_string(ADDITIVE_FOUR_ETA).unwrap());
+    let s4 = subject(
+        &four,
+        vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+        &TIMES,
+        &[0.1, -0.05, 0.2, -0.1],
+    );
+    let ode_iov = tight(parse_model_string(ODE_IOV).unwrap());
+    let cf_iov = parse_model_string(CF_IOV).unwrap();
+    let cf12 = parse_model_string(CF_IOV12).unwrap();
+    let ode12_src = CF_IOV12.replace(
+        "  pk one_cpt_oral(cl=CL, v=V, ka=KA)",
+        "  ode(states=[depot, central])\n[odes]\n  d/dt(depot) = -KA * depot\n  \
+         d/dt(central) = KA * depot - (CL/V) * central\n[scaling]\n  y = central / V",
+    );
+    let ode12 = tight(parse_model_string(&ode12_src).unwrap());
+    let (ode_s, cf_s) = (iov_subject(&ode_iov), iov_subject(&cf_iov));
+    let (cf12_s, ode12_s) = (iov_subject12(&cf12), iov_subject12(&ode12));
+    let cases = [
+        ("ode N=4", four, s4),
+        ("ode iov N=8", ode_iov, ode_s),
+        ("cf iov N=8", cf_iov, cf_s),
+        ("cf iov N=12", cf12, cf12_s),
+        ("ode iov N=12", ode12, ode12_s),
+    ];
+    for (label, model, s) in cases {
+        let params = moved_params(&model);
+        let x = pack_params(&params);
+        let pt = PackedPoint::new(&params, &x).unwrap();
+        for objective in [Objective::Focei, Objective::Foce] {
+            let eta = ebe_for(&model, &s, &params, 1e-12, objective == Objective::Focei);
+            let go = |combined: bool| {
+                COMBINED_KERNEL.with(|c| c.set(combined));
+                let g = subject_adjoint_gradient_at(&model, &s, &pt, eta.as_slice(), objective);
+                COMBINED_KERNEL.with(|c| c.set(false));
+                g.expect("in adjoint scope")
+            };
+            let (old, new) = (go(true), go(false));
+            assert_eq!(old.len(), new.len());
+            for (k, (a, b)) in old.iter().zip(&new).enumerate() {
+                assert!(
+                    a.is_finite() && a.to_bits() == b.to_bits(),
+                    "{label} {objective:?} x[{k}]: {a:e} vs {b:e}"
+                );
+            }
+        }
+    }
+}
