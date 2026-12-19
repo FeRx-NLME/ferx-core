@@ -9105,8 +9105,8 @@ fn hessian_route(s: &Subject, f: &dyn Fn()) -> (usize, usize) {
 /// where a row reads η directly. Both routes give the same Hessian, so without this the
 /// route is invisible: a site that silently fell back (a wrong width, a widened decline)
 /// would lose the speedup with every value test green. Sites: `exact_inner_hessian` (the inner
-/// loop's terminal Hessian and the quadrature objective), the Laplace gradient (its untaped
-/// and taped anchors), and the Laplace covariance step.
+/// loop's terminal Hessian and the quadrature objective), the Laplace gradient (its taped anchor;
+/// its untaped `H` is the contracted route's reverse), and the Laplace covariance step.
 /// Mutation, run: declining every subject (`reads_eta_directly` → `true`) reddens each site.
 #[test]
 fn production_sites_take_the_closed_form_inner_hessian() {
@@ -9131,7 +9131,10 @@ fn production_sites_take_the_closed_form_inner_hessian() {
     let r = hessian_route(&s, &|| {
         subject_adjoint_gradient(&one, &s, &params, &x, eta.as_slice(), laplace).expect("served");
     });
-    assert!(r.0 >= 2 && r.1 == 0, "Laplace gradient (untaped + taped anchor): {r:?}");
+    // The taped anchor; the untaped `H` comes from the contracted route's reverse
+    // (`exact_hessian_by_reverse`), which the closed form's own scope gates
+    // (`hessian_through_predictions`): a subject out of it takes layout2's generic Hessian.
+    assert!(r.0 >= 1 && r.1 == 0, "Laplace gradient (taped anchor): {r:?}");
     // The covariance step's structured kernel forms the exact anchor from its row aggregates
     // (#2980) and calls neither routine; with it off, the recorded kernel takes the closed form.
     // Never the generic route: the straddle shows the count is the route's, not a constant.
@@ -16015,45 +16018,51 @@ fn th_layout_with_dense_seeds_matches_the_packed_second_order_lanes() {
 
 /// The exact-anchor gradient through the contracted second-order route against the full
 /// second-order layout it replaces (`ExactRoute::Layout2`): the same quantity by two routes, so
-/// they agree to round-off. Returns the worst relative gap over the packed coordinates, having
-/// checked that the contracted run really took the contracted route (`contracted_runs`): the
-/// fallback to the full layout would otherwise make the comparison vacuous.
+/// they agree to round-off. Returns the worst relative gap over the packed coordinates and over
+/// the mode response `dη̂/dx` formed in the same pass (the contracted route mixes its rows from
+/// the Hessian reverse's θ lanes, layout2 reverses them), having checked that the contracted run
+/// really took the contracted route (`contracted_runs`): the fallback to the full layout would
+/// otherwise make the comparison vacuous.
 fn contracted_vs_layout2_gap(model: &CompiledModel, s: &Subject, n_agq: usize) -> f64 {
     let params = moved_params(model);
     let x = pack_params(&params);
     let eta = ebe_for(model, s, &params, 1e-12, true);
+    let pt = PackedPoint::new(&params, &x).expect("packed point");
+    let objective = Objective::Agq { n_agq, exact: true };
     let run = || {
-        subject_adjoint_gradient(
-            model,
-            s,
-            &params,
-            &x,
-            eta.as_slice(),
-            Objective::Agq { n_agq, exact: true },
-        )
-        .expect("in adjoint scope")
+        let g = subject_adjoint_gradient(model, s, &params, &x, eta.as_slice(), objective)
+            .expect("in adjoint scope");
+        let (g2, dx) =
+            subject_adjoint_gradient_and_eta_dx_at(model, s, &pt, eta.as_slice(), objective);
+        assert_eq!(g2.as_ref(), Some(&g), "the gradient with the mode response is the same");
+        let dx: Vec<f64> =
+            dx.expect("a mode response").iter().flat_map(|c| c.iter().copied()).collect();
+        (g, dx)
     };
     set_exact_route(ExactRoute::Contracted);
     let before = contracted_runs();
     let contracted = run();
-    assert_eq!(contracted_runs(), before + 1, "the contracted route served it");
+    assert_eq!(contracted_runs(), before + 2, "the contracted route served both");
     set_exact_route(ExactRoute::Layout2);
     let oracle = run();
-    assert_eq!(contracted_runs(), before + 1, "the oracle is the full layout");
+    assert_eq!(contracted_runs(), before + 2, "the oracle is the full layout");
     set_exact_route(ExactRoute::Auto);
-    assert_eq!(contracted.len(), oracle.len());
     let mut worst = 0.0f64;
-    for (c, o) in contracted.iter().zip(&oracle) {
-        assert!(c.is_finite() && o.is_finite());
-        worst = worst.max((c - o).abs() / (1.0 + o.abs()));
+    for (c, o) in [(&contracted.0, &oracle.0), (&contracted.1, &oracle.1)] {
+        assert!(c.len() == o.len() && !o.is_empty());
+        for (c, o) in c.iter().zip(o) {
+            assert!(c.is_finite() && o.is_finite());
+            worst = worst.max((c - o).abs() / (1.0 + o.abs()));
+        }
     }
     worst
 }
 
 /// Contracted against layout2 on closed form, ODE and IOV ODE (up to `q = 12`: 3 BSV + 3 κ over
 /// 3 occasions), Laplace everywhere and AGQ(3) while the grid is small (`q ≤ 4`: 81 nodes).
-/// Measured worst gaps (printed): closed form 1.6e-15 / 2.0e-16 (Laplace / AGQ 3), 4-η ODE
-/// 7.3e-14 / 4.1e-12, IOV ODE q = 8 4.8e-15; bound 1e-9 leaves ≥ 200× headroom over the worst.
+/// Measured worst gaps over the gradient and the mode response (printed): closed form 2.5e-15 /
+/// 7.5e-16 (Laplace / AGQ 3), 4-η ODE 1.2e-13 / 1.8e-11, IOV ODE q = 8 3.2e-15, IOV q = 11
+/// 1.3e-14; bound 1e-9 leaves ≥ 50× headroom over the worst.
 #[test]
 fn contracted_exact_anchor_gradient_matches_the_layout2_route() {
     let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
@@ -16153,14 +16162,14 @@ fn a_declined_contracted_route_falls_back_to_the_full_layout() {
     assert_ne!(contracted, oracle, "the two routes differ in the last bits, or this pins nothing");
 }
 
-/// Production (`ExactRoute::Auto`) picks how to evaluate the `Q` contraction by the dense
-/// layout's lane count: `q = 2` and `q = 4` stay on the dense lanes (bit-identical to the
-/// oracle, not a contracted run), `q = 5` and `q = 6` take the directional route (counted, and
-/// agreeing with the oracle to round-off but not bit for bit).
+/// Production (`ExactRoute::Auto`) takes the contracted route at every `q`, the small ones a
+/// lane threshold once kept on the dense `Q` lanes (`q = 2`, `4`) included: each run is counted,
+/// and agrees with the full layout (the oracle) to round-off but not bit for bit — a route
+/// that fell back to the dense lanes would be bit-identical and not counted.
 #[test]
-fn the_exact_anchor_picks_its_contraction_by_lane_count() {
+fn the_exact_anchor_contracts_at_every_q() {
     let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
-    for (q, directional) in [(2, false), (4, false), (5, true), (6, true)] {
+    for q in [2, 4, 5, 6] {
         let src = if q < 5 { closed_form_q(q) } else { chain_q(q) };
         let m = tight(parse_model_string(&src).unwrap());
         let s = subject(&m, doses(), &TIMES, &vec![0.05; q]);
@@ -16181,11 +16190,12 @@ fn the_exact_anchor_picks_its_contraction_by_lane_count() {
         set_exact_route(ExactRoute::Auto);
         let before = contracted_runs();
         let auto = run();
-        assert_eq!(contracted_runs(), before + usize::from(directional), "q = {q}");
+        assert_eq!(contracted_runs(), before + 1, "q = {q}: contracted");
         set_exact_route(ExactRoute::Layout2);
         let oracle = run();
         set_exact_route(ExactRoute::Auto);
-        assert_eq!(auto == oracle, !directional, "q = {q}: bit-identical to the oracle iff dense");
+        assert_ne!(auto, oracle, "q = {q}: not the dense lanes' bits");
+        assert!(auto.iter().all(|v| v.is_finite()), "q = {q}");
         for (a, o) in auto.iter().zip(&oracle) {
             assert!((a - o).abs() <= 1e-9 * (1.0 + o.abs()), "q = {q}: {a} vs {o}");
         }
@@ -16353,7 +16363,13 @@ fn bench_contracted_routes() {
         }
         let params = moved_params(&m);
         let x = pack_params(&params);
-        let eta = ebe_for(&m, &s, &params, 1e-12, true);
+        // Registered as a fit registers its model and subjects: their fingerprints are taken once,
+        // not hashed on every plan lookup.
+        let _fit = kj_fwd::register(&m, std::slice::from_ref(&s));
+        // The point the gradient unpacks, which is the one a fit's inner solve ran at (its kept
+        // forward is adopted only there).
+        let at = unpack_params(&x, &params);
+        let eta = ebe_for(&m, &s, &at, 1e-12, true);
         for n_agq in [1usize, 3] {
             if n_agq > 1 && q > 4 {
                 continue;
@@ -16375,19 +16391,22 @@ fn bench_contracted_routes() {
             let only_route: Option<usize> =
                 std::env::var("BENCH_ROUTE").ok().and_then(|v| v.parse().ok());
             let mut ts: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+            let mut adopted = [0usize; 2];
             let mut once = |i: usize, timed: bool| {
                 set_exact_route(routes[i]);
                 // What the fit's inner solve leaves behind: its last forward at `η̂`, first
-                // order (a closed-form plan adopts it; untimed, as in a fit it is the solve's).
-                let th = &unpack_params(&x, &params).theta;
-                let _ = plan_forward(&m, &s, None, th, eta.as_slice(), terms::layout1(q));
-                keep_forward(&m, &s, th, eta.as_slice());
+                // order, kept (a chunky plan's gradient adopts it; the solve is untimed, as in a
+                // fit it is the solve's). The same `η̂` bits every time.
+                let e = ebe_for(&m, &s, &at, 1e-12, true);
+                assert_eq!(e, eta, "the inner solve is deterministic");
+                let a0 = kj_fwd::adopts();
                 let t = std::time::Instant::now();
                 if only_route != Some(2) {
                     std::hint::black_box(run());
                 }
                 if timed {
                     ts[i].push(t.elapsed().as_secs_f64() * 1e6);
+                    adopted[i] += kj_fwd::adopts() - a0;
                 }
             };
             for _ in 0..3 {
@@ -16420,8 +16439,8 @@ fn bench_contracted_routes() {
                 .collect();
             set_exact_route(ExactRoute::Auto);
             eprintln!(
-                "BENCH {label:8} agq{n_agq} layout2 min {:9.1} p25 {:9.1} med {:9.1} | contracted min {:9.1} p25 {:9.1} med {:9.1} us",
-                res[0].0, res[0].1, res[0].2, res[1].0, res[1].1, res[1].2
+                "BENCH {label:8} agq{n_agq} layout2 min {:9.1} p25 {:9.1} med {:9.1} | contracted min {:9.1} p25 {:9.1} med {:9.1} us | adopted {}/{}",
+                res[0].0, res[0].1, res[0].2, res[1].0, res[1].1, res[1].2, adopted[0], adopted[1]
             );
         }
     }

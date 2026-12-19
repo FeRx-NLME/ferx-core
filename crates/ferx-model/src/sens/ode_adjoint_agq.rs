@@ -11,7 +11,8 @@
 //!   η lanes are the exact `∂A/∂η` through the predictions (the third-order `∂Q/∂η`
 //!   contraction included, no eigen-directions), and its θ lanes are `∂A/∂θ` there.
 //! - Reverse 2 seeds `−wᵀ∇_η l` and the mode-response rows, all fixed combinations of
-//!   the `∇_η l` lanes.
+//!   the `∇_η l` lanes; where a reverse already seeded each `(∇_η l)_o` (the Gauss–Newton
+//!   anchor's, the contracted route's step 2) they are mixed from its θ lanes instead.
 //! - A node's predictions are a value forward at `b_j` (of the plan whose guard holds
 //!   there), kept for that value-only reverse.
 //! - An endpoint-only subject (no prediction rows) has no plan: its term alone.
@@ -28,8 +29,9 @@
 //! contraction (the paper's ρ, van de Beek et al. 2026, Eq. 21, A8–A12). Steps:
 //!
 //! 1. first-order forward at `η̂` (the inner solve's own, adopted);
-//! 2. `C = Σ_j ½ℓ_j′Q_j` from one multi-seed first-order reverse ([`exact_hessian_by_reverse`]: seed
-//!    `o` puts `½ℓ_j′` on row `j`'s `G_jo`), `H = H₀ + C` with `H₀` the closed form at `Q = 0`;
+//! 2. `H` and `C = Σ_j ½ℓ_j′Q_j` from one multi-seed first-order reverse
+//!    ([`exact_hessian_by_reverse`]: seed `o` is `(∇_η l)_o`'s adjoint in the predictions), whose
+//!    θ lanes also stand in for reverse 2 below (its seeds are combinations of those);
 //! 3. the kernel with `C` a leaf; its reverse gives
 //!    `W` and every other adjoint of `A` (`f`, `G`, θ, nodes);
 //! 4. `W`'s eigenpairs; the directional forward gives `κ_j = Σ_r s_r h_jr = ⟨W, Q_j⟩`;
@@ -38,39 +40,53 @@
 //! 6. reverse 1 at the directional layout, seeded `(ā_f, Vᵀā_G, ½ℓ′s_r)`.
 //!
 //! The full second-order layout evaluates the same contraction on the dense `Q` lanes: it stays for
-//! rows that read η directly, SDE filters, small `q` (`1 + q + q(q+1)/2 ≤ DENSE_Q_LANES`, where
-//! its two passes cost less than the contracted route's four, `contracted_route`) and as the test
-//! oracle (`ExactRoute::Layout2`). The first-order lanes (reverse 2, the mode response) read the
-//! step 1 forward either way.
+//! rows that read η directly, SDE filters, and as the test oracle (`ExactRoute::Layout2`); at
+//! every `q` the contracted route costs no more (`contracted_route`).
 use super::*;
 use crate::sens::num::vm::Layout;
 
 use crate::sens::num::{log_sum_exp, wsum3};
 
-/// The exact inner Hessian's second-order part `C = Σ_j w_j·Q_j` (`w_j = ½ℓ_j′`,
-/// [`focei_kernel::q_weights`]) at the first-order forward `fwd` of the subject's plan, with no
-/// `Q`: the exact Hessian is linear in `Q` with exactly these weights
-/// (`focei_kernel::inner_hessian_through_predictions`), so `C_om = Σ_j w_j ∂G_jo/∂η_m` is one
-/// multi-seed reverse of the plan, seed `o` putting `w_j` on row `j`'s `G_jo` lane. The rest of
-/// the Hessian, `H₀` (`Q = 0`), is a closed form of `f`, `G`, `Ω`; both are returned (`H = H₀ + C`).
+/// The contracted route's first-order reverse ([`exact_hessian_by_reverse`]): the exact inner
+/// Hessian `H`, its second-order part `C = Σ_j w_j·Q_j`, and per `∇_η l` component `o` the
+/// plan's θ adjoint `theta[o·np + i]`.
+pub(super) struct ExactRev {
+    pub h: DMatrix<f64>,
+    pub c: DMatrix<f64>,
+    theta: Vec<f64>,
+    np: usize,
+}
+
+/// [`ExactRev`] at the first-order forward `fwd` of the subject's plan, with no `Q`: one reverse
+/// of the plan with `q` seeds, seed `o` the adjoint of `(∇_η l)_o = Σ_j ½ℓ_j′·G_jo + (Ω⁻¹η)_o` in
+/// the predictions (`½ℓ_j″·G_jo` on row `j`'s value, `½ℓ_j′` on its `G_jo`;
+/// `focei_kernel::q_weights_and_slopes`, one row pass for both). Its η lanes are `∂(∇_η l)/∂η`
+/// through the predictions, `Σ_j ½ℓ_j″·G_jGⱼᵀ + C`, so `H = ½(Ω⁻¹ + Ω⁻ᵀ)` plus them
+/// (`focei_kernel::inner_hessian_through_predictions`) and `C` is them less the Gauss–Newton
+/// sum; its θ lanes are every later seed's — the gradient's `−wᵀ∇_η l` and the mode-response rows
+/// are fixed combinations of the `(∇_η l)_o`, so they are mixed from these rows with no reverse
+/// of their own (as the Gauss–Newton anchor's `combined`).
 pub(super) fn exact_hessian_by_reverse(
     ctx: &LikCtx, pv: &ParT<f64>, fwd: &(PlanArc, Vec<f64>, kj_fwd::Fwd), p1: &PredLanes<&[f64]>,
     eta: &[f64],
-) -> Option<(DMatrix<f64>, DMatrix<f64>)> {
+) -> Option<ExactRev> {
     let n = eta.len();
     let n_rows = p1.rows();
     let f_v: Vec<f64> = (0..n_rows).map(|j| p1.v(j)).collect();
-    let g_v: Vec<Vec<f64>> = (0..n_rows).map(|j| (0..n).map(|k| p1.g(j, k)).collect()).collect();
-    let q0: Vec<Vec<f64>> = vec![vec![0.0; n * (n + 1) / 2]; n_rows];
-    let h0 = crate::sens::focei_kernel::exact_inner_hessian_kernel(ctx, &f_v, &g_v, &q0, eta, pv)?;
-    let w = crate::sens::focei_kernel::q_weights(ctx, &f_v, pv)?;
+    let wd = crate::sens::focei_kernel::q_weights_and_slopes(ctx, &f_v, pv)?;
     let fl = terms::layout1(n);
     let l = fl.lanes();
     let width = n_rows * l;
     let mut du_bar = vec![0.0; n * width];
-    for o in 0..n {
-        for j in 0..n_rows {
-            du_bar[o * width + j * l + 1 + o] = w[j];
+    let mut gn = DMatrix::<f64>::zeros(n, n);
+    for (j, &(w, d)) in wd.iter().enumerate() {
+        for o in 0..n {
+            let dg = d * p1.g(j, o);
+            du_bar[o * width + j * l] = dg;
+            du_bar[o * width + j * l + 1 + o] = w;
+            for k in 0..n {
+                gn[(o, k)] += dg * p1.g(j, k);
+            }
         }
     }
     let np = fwd.0.n_theta();
@@ -78,10 +94,26 @@ pub(super) fn exact_hessian_by_reverse(
     if !fwd.0.reverse_from(&fwd.2, fl, n, &mut u_bar, &mut p_bar, &du_bar) {
         return None;
     }
-    let c = DMatrix::from_fn(n, n, |o, k| u_bar[(o * n + k) * l]);
-    let c = (c.clone() + c.transpose()) * 0.5;
-    let h0 = DMatrix::from_fn(n, n, |a, b| h0[a][b]);
-    Some((h0, c))
+    let u = DMatrix::from_fn(n, n, |o, k| u_bar[(o * n + k) * l]);
+    let u = (u.clone() + u.transpose()) * 0.5;
+    let oi = &pv.omega.inv;
+    let h = DMatrix::from_fn(n, n, |a, b| 0.5 * (oi[a][b] + oi[b][a])) + &u;
+    let theta = (0..n * np).map(|i| p_bar[i * l]).collect();
+    Some(ExactRev { h, c: u - gn, theta, np })
+}
+
+/// The symmetric `W` of a packed adjoint `adj` of a symmetric matrix's lower triangle, with
+/// `Σ_t adj_t·Q_t = Σ_ab W_ab·Q_ab` for every packed symmetric `Q`: an off-diagonal entry
+/// feeds both `W_ab` and `W_ba`, so each takes half of it.
+pub(super) fn packed_adjoint_matrix(adj: &[f64], n: usize) -> DMatrix<f64> {
+    DMatrix::from_fn(n, n, |a, b| {
+        let v = adj[crate::sens::jet::tri(a, b)];
+        if a == b {
+            v
+        } else {
+            0.5 * v
+        }
+    })
 }
 
 /// A quadrature node's plan forward, kept for its one reverse.
@@ -107,7 +139,7 @@ pub(super) fn agq_planned(
     exact: bool, held: bool, ng: Option<&AgqNg>, mut eta_dx: Option<&mut ModeOut>,
     mode_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>,
     var_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>, p1: &PredLanes<&[f64]>,
-    c_hess: Option<&DMatrix<f64>>,
+    rev: Option<&ExactRev>,
 ) -> Option<Vec<f64>> {
     let theta = &params.theta;
     let n_obs = subject.observations.len();
@@ -157,7 +189,7 @@ pub(super) fn agq_planned(
             mode_fwd,
             var_fwd,
             p1,
-            c_hess,
+            rev,
         )
         .filter(|g| g.iter().all(|v| v.is_finite()))
     };
@@ -207,9 +239,10 @@ fn agq_planned_over(
     h_exact: Option<&DMatrix<f64>>, exact: bool, held: bool, ng: Option<&AgqNg>,
     mut eta_dx: Option<&mut ModeOut>, mode_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>,
     var_fwd: Option<&(PlanArc, Vec<f64>, kj_fwd::Fwd)>, p1: &PredLanes<&[f64]>,
-    c_hess: Option<&DMatrix<f64>>,
+    rev: Option<&ExactRev>,
 ) -> Option<Vec<f64>> {
-    let contracted = c_hess.is_some();
+    let contracted = rev.is_some();
+    let c_hess = rev.map(|r| &r.c);
     let theta = &params.theta;
     let n_bsv = model.n_eta;
     let n = eta.len();
@@ -299,7 +332,7 @@ fn agq_planned_over(
         grid.len(),
         n_nodes_b,
         ng.map(|n| n.jets.g.len()),
-        &so.placed.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
+        &so.placed.iter().map(|p| &p.1).collect::<Vec<_>>(),
     ));
     type T = kj_tr::Tr;
     let kr = kernel::kernel_run(model, subject, variant, Layout::F64, &inp.vals, n_out, &|lv| {
@@ -423,15 +456,7 @@ fn agq_planned_over(
     let th = if contracted {
         let (plan, _, _) = mode_fwd?;
         let adj: Vec<f64> = c_leaves.iter().map(|&l| l.adj(&base[0])).collect();
-        // `W` symmetric with `Σ_t adj_t·Q_t = Σ_ab W_ab·Q_ab`: an off-diagonal leaf feeds both entries.
-        let w = DMatrix::from_fn(n, n, |a, b| {
-            let v = adj[crate::sens::jet::tri(a, b)];
-            if a == b {
-                v
-            } else {
-                0.5 * v
-            }
-        });
+        let w = packed_adjoint_matrix(&adj, n);
         let eig = nalgebra::SymmetricEigen::new(w);
         let (sv, vm) = (eig.eigenvalues, eig.eigenvectors);
         let layout = Layout { n: n as u16, m: n as u16, th: true, wide: false, tan: 0 };
@@ -460,7 +485,7 @@ fn agq_planned_over(
                 8u8,
                 n_rows,
                 n,
-                &so.placed.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
+                &so.placed.iter().map(|p| &p.1).collect::<Vec<_>>(),
             )),
             Layout::F64,
             &inp.vals,
@@ -655,25 +680,30 @@ fn agq_planned_over(
     }
     // `∇_η l` reads `f` and `G` only: no `Q` seed, the first-order layout.
     let seeds = coefs.len();
-    let (l1, w_out) = (first.lanes(), n_rows * first.lanes());
-    let mut du_bar = vec![0.0; seeds * w_out];
-    for (s, c) in coefs.iter().enumerate() {
-        seed_preds(c, &mut du_bar[s * w_out..(s + 1) * w_out], l1);
-    }
-    let pb2 = match &combined {
-        // Linear in the seeds: each combination's theta adjoint is its mix of the unit seeds'.
-        Some((_, pbc)) => {
-            let mut out = vec![0.0; seeds * n_cols];
-            for (s, c) in coefs.iter().enumerate() {
-                for o in 0..n {
-                    for j in 0..n_cols {
-                        out[s * n_cols + j] += c[1 + o] * pbc[(1 + o) * n_cols + j];
-                    }
+    // Linear in the seeds: each combination's θ adjoint is its mix of the `(∇_η l)_o` seeds'
+    // (row `o` of `unit`, stride `st`), where a reverse already gave those.
+    let mix = |unit: &[f64], st: usize| {
+        let mut out = vec![0.0; seeds * n_cols];
+        for (s, c) in coefs.iter().enumerate() {
+            for o in 0..n {
+                for j in 0..n_cols {
+                    out[s * n_cols + j] += c[1 + o] * unit[o * st + j];
                 }
             }
-            out
         }
-        None => reverse_at_mode(seeds, &du_bar, first)?.1,
+        out
+    };
+    let pb2 = match (&combined, rev) {
+        (Some((_, pbc)), _) => mix(&pbc[n_cols..], n_cols),
+        (None, Some(r)) => mix(&r.theta, r.np),
+        _ => {
+            let (l1, w_out) = (first.lanes(), n_rows * first.lanes());
+            let mut du_bar = vec![0.0; seeds * w_out];
+            for (s, c) in coefs.iter().enumerate() {
+                seed_preds(c, &mut du_bar[s * w_out..(s + 1) * w_out], l1);
+            }
+            reverse_at_mode(seeds, &du_bar, first)?.1
+        }
     };
     let theta_of = |s: usize| -> Vec<f64> { pb2[s * n_cols..(s + 1) * n_cols].to_vec() };
     let comb_adj = |c: &[f64], v: Leaf| -> f64 {
