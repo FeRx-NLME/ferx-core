@@ -655,10 +655,6 @@ mod tests {
         chain_full(used, theta, post, segments, crate::ode::solver::OdeMethod::Rk45)
     }
 
-    fn chain_with_method(method: crate::ode::solver::OdeMethod) -> Recording {
-        chain_full(&[0, 1, 2], false, false, 1, method)
-    }
-
     fn chain_full(
         used: &[usize], theta: bool, post: bool, segments: usize,
         method: crate::ode::solver::OdeMethod,
@@ -875,6 +871,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The block solve's lanes are the dense elimination's to round-off, under every stepper,
+    /// stiff or not (measured worst relative difference over these 20 cases: 0, bit-identical; the bound
+    /// leaves a few ulp of headroom for another libm). Mutation:
+    /// a block solve that drops a coupling (a wrong block order) moves a lane by O(1).
+    #[test]
+    fn the_block_solve_matches_the_dense_elimination_to_round_off() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let mut worst = 0.0f64;
+        for m in METHODS {
+            for fast in [1.0, 300.0] {
+                for lay in [first, Layout { m: 3, ..first }] {
+                    let run = |dense: bool| {
+                        crate::sens::linsolve::DENSE_SOLVE.with(|c| c.set(dense));
+                        let rec = coupled(m, fast);
+                        let r = lanes_and_grads(rec, lay, 2);
+                        crate::sens::linsolve::DENSE_SOLVE.with(|c| c.set(false));
+                        r
+                    };
+                    let (d, b) = (run(true), run(false));
+                    for (x, y) in d.0.iter().flatten().zip(b.0.iter().flatten()) {
+                        assert!(x.is_finite() && y.is_finite());
+                        worst = worst.max((x - y).abs() / x.abs().max(1e-3));
+                    }
+                }
+            }
+        }
+        eprintln!("block vs dense worst relative lane difference {worst:e}");
+        assert!(worst < 1e-12, "{worst:e}");
     }
 
     /// A moving switch (`u0`'s rate changes where `u0` crosses a threshold that depends on η1):

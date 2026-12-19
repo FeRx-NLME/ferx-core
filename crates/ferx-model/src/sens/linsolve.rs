@@ -315,6 +315,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Test switch: the recorded solves are the dense elimination (one block), as before the
+    /// structure-preserving solve.
+    pub static DENSE_SOLVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Holds a Jacobian pattern ([`JAC_PATTERN`], row-major `n × n`) for the recorded solves of its
 /// scope.
 pub struct JacPattern(Option<Vec<bool>>);
@@ -335,6 +342,10 @@ impl Drop for JacPattern {
 /// zero, or an off-diagonal entry of the held Jacobian pattern ([`JacPattern`]) the right-hand
 /// side has no path for.
 fn zero_entry<T: PkNum>(a: &[T], n: usize, i: usize, j: usize) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if DENSE_SOLVE.with(|c| c.get()) {
+        return false;
+    }
     structural_zero(a[i * n + j])
         || (i != j
             && JAC_PATTERN
@@ -347,6 +358,10 @@ fn zero_entry<T: PkNum>(a: &[T], n: usize, i: usize, j: usize) -> bool {
 /// whose structure is one component (a dense one, or a recording that keeps its zeros) gives
 /// one block.
 fn scc_blocks<T: PkNum>(a: &[T], n: usize) -> Vec<Vec<usize>> {
+    #[cfg(any(test, feature = "test-support"))]
+    if DENSE_SOLVE.with(|c| c.get()) {
+        return vec![(0..n).collect()];
+    }
     struct Tarjan<'a> {
         adj: &'a [Vec<usize>],
         index: Vec<usize>,
