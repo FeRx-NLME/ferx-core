@@ -49,7 +49,8 @@ thread_local! {
 }
 
 /// Per output of a body its structural dependence on the body's inputs `ins`, as a bitset: an
-/// instruction reads its operands, so a value depends on whatever its operands do. Branch-free:
+/// instruction reads its operands, so a value depends on whatever its operands do (a flag, the
+/// result of a comparison, depends on none). Branch-free:
 /// a recorded body selects with `Select` and `Gate`, whose condition counts as an operand. A
 /// body's registers are single-assignment (each instruction defines a fresh one, and the inputs
 /// are defined outside it), so no instruction overwrites an input's entry.
@@ -64,7 +65,18 @@ pub(super) fn out_deps(body: &[Flat], ins: &[u32], outs: &[u32]) -> Box<[Box<[u6
     for f in body {
         let Some(d) = def(f) else { continue };
         let mut v = vec![0u64; words];
-        for u in uses(f).into_iter().flatten() {
+        // A comparison, a logical value or a host result has no derivative (`MaskWalk`): a
+        // step's accept test, which reads every state's error, does not couple them.
+        let flag = matches!(
+            f,
+            Flat::Cmp { .. }
+                | Flat::And { .. }
+                | Flat::Or { .. }
+                | Flat::Not { .. }
+                | Flat::Present { .. }
+                | Flat::HostOut { .. }
+        );
+        for u in uses(f).into_iter().flatten().filter(|_| !flag) {
             if let Some(x) = dep.get(&u) {
                 for (a, b) in v.iter_mut().zip(x) {
                     *a |= b;
@@ -611,6 +623,17 @@ mod tests {
     /// over `segments` consecutive spans, each starting from the state the previous one ended at
     /// (the outputs read at the last).
     fn chain_with(used: &[usize], theta: bool, post: bool, segments: usize) -> Recording {
+        chain_full(used, theta, post, segments, crate::ode::solver::OdeMethod::Rk45)
+    }
+
+    fn chain_with_method(method: crate::ode::solver::OdeMethod) -> Recording {
+        chain_full(&[0, 1, 2], false, false, 1, method)
+    }
+
+    fn chain_full(
+        used: &[usize], theta: bool, post: bool, segments: usize,
+        method: crate::ode::solver::OdeMethod,
+    ) -> Recording {
         FORCE.with(|f| f.set(true));
         let _rec = begin();
         let (e0, e1) = (Tr::eta(0, 0.1), Tr::eta(1, 0.1));
@@ -622,7 +645,7 @@ mod tests {
             du[1] = k(0.5) * u[0] - k(0.5) * u[1];
             du[2] = k(0.5) * u[1] - p[0] * u[2];
         };
-        let opts = OdeSolverOptions { reltol: 1e-3, abstol: 1e-5, ..Default::default() };
+        let opts = OdeSolverOptions { reltol: 1e-3, abstol: 1e-5, method, ..Default::default() };
         let mut auto = OdeAutoSwitchState::default();
         for s in 0..segments {
             let span = (4.0 * s as f64, 4.0 * (s + 1) as f64);
@@ -679,6 +702,27 @@ mod tests {
         // Every state observed: every adjoint is needed on both segments.
         let p = count(&chain_with(&[0, 1, 2], false, false, 2));
         assert_eq!((p.adj_states, p.adj_needed), (6, 6));
+    }
+
+    /// The lanes a call's kernels are built for are the ones the counts name: η0 reaches all
+    /// three states of the chain, η1 only the last.
+    #[test]
+    fn a_calls_states_carry_the_directions_that_reach_them() {
+        let rec = chain(&[0, 1, 2]);
+        let Some(CallKind::Ode(spec)) = rec.loops.first() else { panic!("an ODE call") };
+        let dirs: Vec<Vec<usize>> =
+            spec.state_dirs().iter().map(|m| (0..2).filter(|&k| m.has(k)).collect()).collect();
+        assert_eq!(dirs, vec![vec![0], vec![0], vec![0, 1]]);
+    }
+
+    /// A segment that may run a stiff stepper keeps every direction on every state: its
+    /// elimination couples the states in the code it runs.
+    #[test]
+    fn a_segment_that_may_run_a_stiff_stepper_keeps_every_lane() {
+        // The default options auto-switch to Rosenbrock.
+        let rec = chain_with_method(crate::ode::solver::OdeMethod::Auto);
+        let Some(CallKind::Ode(spec)) = rec.loops.first() else { panic!("an ODE call") };
+        assert!(spec.state_dirs().iter().all(|m| m.has(0) && m.has(1)));
     }
 
     #[test]
