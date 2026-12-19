@@ -4825,7 +4825,7 @@ pub fn run_agq(
         exact,
         held,
         eta_dx.as_deref_mut(),
-        contracted_route(),
+        contracted_route(eta.len()),
         &mut used,
     );
     // The contracted route declined (the Hessian's reverse, the row weights or the directional
@@ -5025,11 +5025,12 @@ fn run_agq_via(
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExactRoute {
-    /// The contracted route wherever it applies: production.
+    /// The contraction the lanes pick ([`contracted_route`]): production.
     Auto,
     /// Always the full second-order layout, forming `Q`: the oracle.
     Layout2,
-    /// As [`ExactRoute::Auto`] (kept for tests that name the route they pin).
+    /// The directional contraction at any `q`, whatever the lanes decide (tests and the
+    /// benchmark pin the route they measure).
     Contracted,
     /// The contracted route is taken and declines (`None`), whatever the subject: pins the
     /// fallback to the full layout.
@@ -5059,21 +5060,31 @@ pub fn set_exact_route(r: ExactRoute) {
     EXACT_ROUTE.with(|c| c.set(r));
 }
 
-/// Whether the exact anchor takes the contracted second-order route: always, but for the test
-/// oracle that pins the full layout. Per subject, layout2 → contracted (`bench_contracted_routes`,
-/// interleaved, min of 400, Laplace, `ci-fast`): ODE `q = 6` 4.6 → 3.5 ms, `q = 8` 16–18 → 10–11 ms
-/// (peak RSS 90 → 70 MB); IOV `q = 12` 308–322 → 296–302 µs, `q = 14` 766–970 → 678–815 µs,
-/// dense `q = 14` 1.8–2.5 → 1.3–2.0 ms; level (±2 µs) at ODE `q = 4`, IOV `q = 6–8`, closed form
-/// `q = 4`. Closed form at `q = 2` and `3` pays 3–5 µs per gradient (23 → 28 µs, 31 → 36 µs):
-/// the Hessian's reverse is `q` seeds wide where layout2's `Q` lanes number only `q(q+1)/2`, so
-/// below `q ≈ 4` the contraction saves nothing.
-fn contracted_route() -> bool {
+/// How the exact anchor evaluates `Σ_ab W_ab Q_ab`, the contraction of the predictions' η-Hessians
+/// with the adjoint `W` of `C`: along `W`'s eigen-directions (the contracted route) or on the
+/// dense `Q` lanes (the full second-order layout, the test oracle `ExactRoute::Layout2`). The
+/// same quantity either way; the lanes decide. Dense costs one second-order forward and one
+/// reverse over `1 + q + q(q+1)/2` lanes; directional costs the Hessian's `q`-seed reverse, the
+/// directional forward and reverse over `1 + 2q` lanes, and the row-weight kernel, so four
+/// passes where dense has two, and the dense lanes grow as `q²/2` where the directions' grow as `q`.
+/// Measured (`bench_contracted_routes`, interleaved, min of 400, Laplace, `ci-fast`, µs
+/// dense → directional): closed form `q = 2`, `3`, `4`: 21.6 → 27.8, 30.1 → 35.4, 42.7 → 44.9
+/// (AGQ3 `q = 2`: 52.7 → 58.3); ODE `q = 4` level, `q = 6` 4.6 → 3.5 ms, `q = 8` 16–18 → 10–11 ms
+/// (peak RSS 90 → 70 MB); IOV `q = 12` 308–322 → 296–302, `q = 14` 766–970 → 678–815,
+/// dense `q = 14` 1.8–2.5 → 1.3–2.0 ms. Dense up to [`DENSE_Q_LANES`] lanes, directional beyond.
+fn contracted_route(q: usize) -> bool {
     #[cfg(any(test, feature = "test-support"))]
-    if EXACT_ROUTE.with(std::cell::Cell::get) == ExactRoute::Layout2 {
-        return false;
+    match EXACT_ROUTE.with(std::cell::Cell::get) {
+        ExactRoute::Layout2 => return false,
+        ExactRoute::Contracted | ExactRoute::Declines => return true,
+        ExactRoute::Auto => {}
     }
-    true
+    terms::layout2(q).lanes() > DENSE_Q_LANES
 }
+
+/// The largest dense second-order layout (`1 + q + q(q+1)/2` lanes; `q = 4` is 15) whose `Q`
+/// contraction stays on the dense lanes ([`contracted_route`]).
+const DENSE_Q_LANES: usize = 15;
 
 /// The tensor Gauss–Hermite grid over `n` dimensions: per node its `z` and
 /// `c = Σ log w + ‖z‖²`.

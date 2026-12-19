@@ -37,7 +37,9 @@
 //!    `B = Σ_j ½ℓ_j′κ_j` (how `A` moves with `ℓ_j′`, i.e. with `f` and σ, through the `Q` term);
 //! 6. reverse 1 at the directional layout, seeded `(ā_f, Vᵀā_G, ½ℓ′s_r)`.
 //!
-//! The full second-order route stays for rows that read η directly, SDE filters and a test
+//! The full second-order layout evaluates the same contraction on the dense `Q` lanes: it stays for
+//! rows that read η directly, SDE filters, small `q` (`1 + q + q(q+1)/2 ≤ DENSE_Q_LANES`, where
+//! its two passes cost less than the contracted route's four, `contracted_route`) and as the test
 //! oracle (`ExactRoute::Layout2`). The first-order lanes (reverse 2, the mode response) read the
 //! step 1 forward either way.
 use super::*;

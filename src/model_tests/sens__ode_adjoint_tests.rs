@@ -16033,7 +16033,7 @@ fn contracted_vs_layout2_gap(model: &CompiledModel, s: &Subject, n_agq: usize) -
         )
         .expect("in adjoint scope")
     };
-    set_exact_route(ExactRoute::Auto);
+    set_exact_route(ExactRoute::Contracted);
     let before = contracted_runs();
     let contracted = run();
     assert_eq!(contracted_runs(), before + 1, "the contracted route served it");
@@ -16146,16 +16146,57 @@ fn a_declined_contracted_route_falls_back_to_the_full_layout() {
     let oracle = run().expect("in scope");
     set_exact_route(ExactRoute::Auto);
     assert_eq!(fell_back, oracle);
+    set_exact_route(ExactRoute::Contracted);
     let contracted = run().expect("in scope");
+    set_exact_route(ExactRoute::Auto);
     assert_eq!(contracted_runs(), before + 1);
     assert_ne!(contracted, oracle, "the two routes differ in the last bits, or this pins nothing");
+}
+
+/// Production (`ExactRoute::Auto`) picks how to evaluate the `Q` contraction by the dense
+/// layout's lane count: `q = 2` and `q = 4` stay on the dense lanes (bit-identical to the
+/// oracle, not a contracted run), `q = 5` and `q = 6` take the directional route (counted, and
+/// agreeing with the oracle to round-off but not bit for bit).
+#[test]
+fn the_exact_anchor_picks_its_contraction_by_lane_count() {
+    let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    for (q, directional) in [(2, false), (4, false), (5, true), (6, true)] {
+        let src = if q < 5 { closed_form_q(q) } else { chain_q(q) };
+        let m = tight(parse_model_string(&src).unwrap());
+        let s = subject(&m, doses(), &TIMES, &vec![0.05; q]);
+        let params = moved_params(&m);
+        let x = pack_params(&params);
+        let eta = ebe_for(&m, &s, &params, 1e-12, true);
+        let run = || {
+            subject_adjoint_gradient(
+                &m,
+                &s,
+                &params,
+                &x,
+                eta.as_slice(),
+                Objective::Agq { n_agq: 1, exact: true },
+            )
+            .expect("in adjoint scope")
+        };
+        set_exact_route(ExactRoute::Auto);
+        let before = contracted_runs();
+        let auto = run();
+        assert_eq!(contracted_runs(), before + usize::from(directional), "q = {q}");
+        set_exact_route(ExactRoute::Layout2);
+        let oracle = run();
+        set_exact_route(ExactRoute::Auto);
+        assert_eq!(auto == oracle, !directional, "q = {q}: bit-identical to the oracle iff dense");
+        for (a, o) in auto.iter().zip(&oracle) {
+            assert!((a - o).abs() <= 1e-9 * (1.0 + o.abs()), "q = {q}: {a} vs {o}");
+        }
+    }
 }
 
 // ---- contracted-route fixtures and timing ------------------------------------------------
 
 /// A closed-form two-compartment oral model with the first `q` of `[CL, V1, Q, KA]` on η.
 fn closed_form_q(q: usize) -> String {
-    let names = ["CL", "V1", "Q", "KA"];
+    let names = ["CL", "V1", "Q", "KA", "V2"];
     let mut s = String::from(
         "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV1(30.0, 1.0, 500.0)\n  \
          theta TVQ(5.0, 0.1, 100.0)\n  theta TVV2(60.0, 1.0, 900.0)\n  theta TVKA(1.2, 0.05, 20.0)\n",
@@ -16166,10 +16207,11 @@ fn closed_form_q(q: usize) -> String {
     s += "  sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n";
     let eta = |i: usize, n: &str| if i < q { format!(" * exp(ETA_{n})") } else { String::new() };
     s += &format!(
-        "  CL = TVCL{}\n  V1 = TVV1{}\n  Q = TVQ{}\n  V2 = TVV2\n  KA = TVKA{}\n",
+        "  CL = TVCL{}\n  V1 = TVV1{}\n  Q = TVQ{}\n  V2 = TVV2{}\n  KA = TVKA{}\n",
         eta(0, "CL"),
         eta(1, "V1"),
         eta(2, "Q"),
+        eta(4, "V2"),
         eta(3, "KA")
     );
     s += "[structural_model]\n  pk two_cpt_oral(cl=CL, v1=V1, q=Q, v2=V2, ka=KA)\n[error_model]\n  DV ~ proportional(PROP_ERR)\n";
@@ -16271,12 +16313,12 @@ fn iov_subject_occ(model: &CompiledModel, occ: usize, per: usize) -> Subject {
 fn contracted_fixtures() -> Vec<(String, CompiledModel, Subject, usize)> {
     let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
     let mut out = Vec::new();
-    for q in [2, 3, 4] {
+    for q in [2, 3, 4, 5] {
         let m = tight(parse_model_string(&closed_form_q(q)).unwrap());
         let s = subject(&m, doses(), &TIMES, &vec![0.05; q]);
         out.push((format!("CF q{q}"), m, s, q));
     }
-    for q in [4, 6, 8] {
+    for q in [3, 4, 5, 6, 8] {
         let m = tight(parse_model_string(&chain_q(q)).unwrap());
         let s = subject(&m, doses(), &TIMES, &vec![0.05; q]);
         out.push((format!("ODE q{q}"), m, s, q));
@@ -16382,5 +16424,44 @@ fn bench_contracted_routes() {
                 res[0].0, res[0].1, res[0].2, res[1].0, res[1].1, res[1].2
             );
         }
+    }
+}
+
+/// Per-subject covariance Hessian wall time under the exact anchor (Q formed) against the
+/// Gauss-Newton anchor (no Q): what the Q lanes cost the covariance step, an upper bound for any
+/// contraction of them. Opt in as `bench_contracted_routes`; `BENCH_ONLY` filters the fixtures.
+#[test]
+#[ignore = "timing harness"]
+fn bench_cov_hessian_q_share() {
+    let reps: usize = std::env::var("BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    let only = std::env::var("BENCH_ONLY").ok();
+    for (label, m, s, q) in contracted_fixtures() {
+        if only.as_ref().is_some_and(|o| !label.contains(o.as_str())) {
+            continue;
+        }
+        let params = moved_params(&m);
+        let x = pack_params(&params);
+        let eta = ebe_for(&m, &s, &params, 1e-12, true);
+        let mut res = Vec::new();
+        for exact in [true, false] {
+            let mut ts = Vec::new();
+            let objective = Objective::Agq { n_agq: 1, exact };
+            let run = || {
+                subject_adjoint_cov_hessian(&m, &s, &params, &x, eta.as_slice(), objective)
+                    .expect("in scope")
+            };
+            std::hint::black_box(run());
+            for _ in 0..reps {
+                let t = std::time::Instant::now();
+                std::hint::black_box(run());
+                ts.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            ts.sort_by(|a, b| a.total_cmp(b));
+            res.push((ts[0], ts[ts.len() / 2]));
+        }
+        eprintln!(
+            "COVBENCH {label:10} q{q:2} exact(Q) min {:8.2} med {:8.2} ms | no-Q min {:8.2} med {:8.2} ms",
+            res[0].0, res[0].1, res[1].0, res[1].1
+        );
     }
 }
