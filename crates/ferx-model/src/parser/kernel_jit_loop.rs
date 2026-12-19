@@ -92,6 +92,9 @@ pub struct LoopSpec {
     jumps: Vec<LoopBody>,
     /// The bodies' index tables, built at the first layout resolved ([`LoopKernels::resolve`]).
     tables: OnceLock<Arc<LoopTables>>,
+    /// Per state the η directions it can carry, at any time of the span (`StateLanes`).
+    #[cfg(test)]
+    state_dirs: Vec<DirMask>,
 }
 
 /// A right-hand side's structure: per state the states, and the captures, its derivative reads.
@@ -116,6 +119,11 @@ impl LoopSpec {
                 .collect()
         });
         Some((states.collect(), caps.collect()))
+    }
+    /// Per state the η directions it can carry over the span.
+    #[cfg(test)]
+    pub(super) fn state_dirs(&self) -> &[DirMask] {
+        &self.state_dirs
     }
     /// The states the call carries.
     pub(super) fn n_state(&self) -> usize {
@@ -251,18 +259,16 @@ fn jump_tr(
 /// open recording. Outer values the body reads become captures, added to `caps`. Returns the
 /// body and its outputs' record-time values.
 fn record_body(
-    vals: &[f64], caps: &mut Vec<u32>, masks: &[DirMask], dense: &DirMask,
-    var_mask: impl Fn(usize) -> DirMask, f: impl FnOnce(&[Tr]) -> Vec<Tr>,
-) -> (LoopBody, Vec<f64>) {
-    record_body_g(vals, caps, masks, dense, var_mask, f, false)
+    vals: &[f64], caps: &mut Vec<u32>, f: impl FnOnce(&[Tr]) -> Vec<Tr>,
+) -> (Pending, Vec<f64>) {
+    record_body_g(vals, caps, f, false)
 }
 
 /// `record_body`, keeping the body's structure (`LoopBody::deps`) when `deps` and the
 /// counts diagnostic is on.
 fn record_body_g(
-    vals: &[f64], caps: &mut Vec<u32>, masks: &[DirMask], dense: &DirMask,
-    var_mask: impl Fn(usize) -> DirMask, f: impl FnOnce(&[Tr]) -> Vec<Tr>, deps: bool,
-) -> (LoopBody, Vec<f64>) {
+    vals: &[f64], caps: &mut Vec<u32>, f: impl FnOnce(&[Tr]) -> Vec<Tr>, deps: bool,
+) -> (Pending, Vec<f64>) {
     let (start_code, start_reg, outer_guard, outer_guarded) =
         rec(|r| (r.code.len(), r.n_regs, r.guard.take(), std::mem::take(&mut r.guarded)));
     let vars: Vec<Tr> =
@@ -332,38 +338,221 @@ fn record_body_g(
         .iter()
         .map(|o| var_regs.iter().position(|v| v == o).map(|j| j as u32))
         .collect();
-    let deps: Box<[Box<[u64]>]> = if deps && super::reach::enabled() {
-        super::reach::out_deps(&body, &ins, &outs_r[..n_out])
-    } else {
-        Box::default()
-    };
-    let spec: Vec<(DirMask, u16)> = ins
-        .iter()
-        .enumerate()
-        .map(|(i, &r)| {
-            if i < var_regs.len() {
-                (&var_mask(i) & dense, u16::MAX)
-            } else {
-                (masks.get(r as usize).unwrap_or(dense).clone(), u16::MAX)
-            }
-        })
-        .collect();
-    let mut cache = chunk_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (prog, lits) = build_chunk(&body, &ins, &outs_r, spec, &mut cache);
+    let reach = super::reach::out_deps(&body, &ins, &outs_r[..n_out]);
+    let keep_deps = deps && super::reach::enabled();
     (
-        LoopBody {
-            prog,
-            lits: lits.iter().map(|&k| pool[k as usize]).collect(),
+        Pending {
+            body,
+            ins,
+            outs_r,
+            pool,
             n_vars: var_regs.len(),
             caps: cap_idx,
             n_out,
             guarded: guard.is_some(),
             reads,
             copy_of,
-            deps,
+            reach,
+            keep_deps,
         },
         out_vals,
     )
+}
+
+/// A recorded body whose chunk program is not yet built: building it takes the lanes its input
+/// variables can carry, which follow from every body of the segment ([`Pending::finish`]).
+struct Pending {
+    body: Vec<Flat>,
+    ins: Vec<u32>,
+    outs_r: Vec<u32>,
+    pool: Vec<f64>,
+    n_vars: usize,
+    caps: Vec<usize>,
+    n_out: usize,
+    guarded: bool,
+    reads: Box<[bool]>,
+    copy_of: Box<[Option<u32>]>,
+    /// Per output the inputs it structurally depends on (`reach::out_deps`).
+    reach: Box<[Box<[u64]>]>,
+    /// Keep `reach` in the built body (the counts diagnostic).
+    keep_deps: bool,
+}
+
+impl Pending {
+    /// The directions of each output, given those of the body's inputs, variables then
+    /// captures: an output carries what any input it depends on does.
+    fn out_masks(&self, ins: &[DirMask]) -> Vec<DirMask> {
+        self.reach
+            .iter()
+            .map(|d| {
+                let bits = (0..self.ins.len()).filter(|&j| d[j / 64] >> (j % 64) & 1 == 1);
+                bits.fold(DirMask::NONE, |m, j| m | &ins[j])
+            })
+            .collect()
+    }
+
+    /// The body's inputs' directions: `vars` for its variables, then its captures'.
+    fn in_masks(&self, vars: Vec<DirMask>, masks: &[DirMask], dense: &DirMask) -> Vec<DirMask> {
+        let mut m = vars;
+        m.extend(
+            self.ins[self.n_vars..].iter().map(|&r| masks.get(r as usize).unwrap_or(dense).clone()),
+        );
+        m
+    }
+
+    /// Build the chunk program; `var_mask(i)` is variable `i`'s directions.
+    fn finish(
+        self, masks: &[DirMask], dense: &DirMask, var_mask: impl Fn(usize) -> DirMask,
+    ) -> LoopBody {
+        let spec: Vec<(DirMask, u16)> = self
+            .ins
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| {
+                if i < self.n_vars {
+                    (&var_mask(i) & dense, u16::MAX)
+                } else {
+                    (masks.get(r as usize).unwrap_or(dense).clone(), u16::MAX)
+                }
+            })
+            .collect();
+        let mut cache = chunk_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (prog, lits) = build_chunk(&self.body, &self.ins, &self.outs_r, spec, &mut cache);
+        LoopBody {
+            prog,
+            lits: lits.iter().map(|&k| self.pool[k as usize]).collect(),
+            n_vars: self.n_vars,
+            caps: self.caps,
+            n_out: self.n_out,
+            guarded: self.guarded,
+            reads: self.reads,
+            copy_of: self.copy_of,
+            deps: if self.keep_deps { self.reach } else { Box::default() },
+        }
+    }
+}
+
+/// A method's bodies, recorded and not yet built ([`Pending`]).
+struct Staged {
+    method: OdeMethod,
+    c: usize,
+    cl: sol::CarriedLayout,
+    start: Pending,
+    step: Pending,
+    accept: Pending,
+    forced: Vec<Pending>,
+}
+
+/// The directions each variable of a segment's bodies can carry: per state of `u`, and per
+/// method per element of its carried state. A direction outside it is an exact zero on every
+/// lane the bodies read or write, so a kernel built for it drops that lane's work (#3638).
+struct StateLanes {
+    u: Vec<DirMask>,
+    carried: Vec<Vec<DirMask>>,
+}
+
+impl StateLanes {
+    /// Every direction, for every variable (a segment with moving switches: a jump couples
+    /// any states).
+    fn dense(n: usize, staged: &[Staged]) -> StateLanes {
+        StateLanes {
+            u: vec![DirMask::ALL; n],
+            carried: staged.iter().map(|s| vec![DirMask::ALL; s.c]).collect(),
+        }
+    }
+
+    /// The states' directions: the least fixed point of the right-hand side's structure. A
+    /// state carries the directions of its initial value (`u_in`) and of whatever its
+    /// derivative reads, the states and the captures: the exact solution's sensitivity in a
+    /// direction vanishes unless a path of nonzero Jacobian entries leads to the state. A
+    /// stiff stepper's solve couples every state in the code it runs (a dense elimination), so
+    /// the states' lanes are taken from the right-hand side and not from the steppers: the
+    /// lanes they compute beyond it are exact zeros (a zero entry times a lane), or round-off
+    /// from a pivot the exact solution does not have. The carried states' directions then
+    /// follow from the bodies over those: what a body's inputs carry, its outputs may.
+    fn reach(
+        rhs: &Pending, staged: &[Staged], u_in: Vec<DirMask>, masks: &[DirMask], dense: &DirMask,
+    ) -> StateLanes {
+        let n = u_in.len();
+        let mut u = u_in;
+        loop {
+            let mut vars = u.clone();
+            vars.push(DirMask::NONE);
+            let du = rhs.out_masks(&rhs.in_masks(vars, masks, dense));
+            let mut grown = false;
+            for (m, x) in u.iter_mut().zip(&du) {
+                let y = m.clone() | x;
+                if y != *m {
+                    *m = y;
+                    grown = true;
+                }
+            }
+            if !grown {
+                break;
+            }
+        }
+        let mut carried: Vec<Vec<DirMask>> =
+            staged.iter().map(|s| vec![DirMask::NONE; s.c]).collect();
+        loop {
+            let mut grown = false;
+            for (s, cm) in staged.iter().zip(&mut carried) {
+                let c = s.c;
+                let mut vars = u.clone();
+                vars.extend_from_slice(cm);
+                vars.extend([DirMask::NONE, DirMask::NONE]);
+                let started = s.start.out_masks(&s.start.in_masks(vars.clone(), masks, dense));
+                let stepped = s.step.out_masks(&s.step.in_masks(vars, masks, dense));
+                let accepted = s.accept.out_masks(&s.accept.in_masks(stepped, masks, dense));
+                for src in [&started[..], &accepted[..c]] {
+                    for (m, x) in cm.iter_mut().zip(src) {
+                        let y = m.clone() | x;
+                        if y != *m {
+                            *m = y;
+                            grown = true;
+                        }
+                    }
+                }
+            }
+            if !grown {
+                break;
+            }
+        }
+        debug_assert_eq!(u.len(), n);
+        StateLanes { u, carried }
+    }
+
+    /// Method `mi`'s bodies, built over these lanes.
+    fn build(&self, mi: usize, s: Staged, masks: &[DirMask], dense: &DirMask) -> MethodBodies {
+        let (n, c) = (self.u.len(), s.c);
+        let cm = &self.carried[mi];
+        let state_and_carried = |i: usize| {
+            if i < n {
+                self.u[i].clone()
+            } else if i < n + c {
+                cm[i - n].clone()
+            } else {
+                DirMask::NONE
+            }
+        };
+        // The accept's inputs are what the step wrote.
+        let mut sv = self.u.clone();
+        sv.extend_from_slice(cm);
+        sv.extend([DirMask::NONE, DirMask::NONE]);
+        let stepped = s.step.out_masks(&s.step.in_masks(sv, masks, dense));
+        MethodBodies {
+            method: s.method,
+            c,
+            cl: s.cl,
+            start: s.start.finish(masks, dense, state_and_carried),
+            step: s.step.finish(masks, dense, state_and_carried),
+            accept: s.accept.finish(masks, dense, |i| stepped[i].clone()),
+            forced: s
+                .forced
+                .into_iter()
+                .map(|b| b.finish(masks, dense, |_| DirMask::ALL))
+                .collect(),
+        }
+    }
 }
 
 /// The saved and interpolated points of a segment whose recording has failed: the entry state at
@@ -422,12 +611,9 @@ pub(super) fn record_segment(
     let mut vals = u0v.clone();
     vals.push(t0);
     sol::take_switches();
-    let (rhs_body, _) = record_body_g(
+    let (rhs_p, _) = record_body_g(
         &vals,
         &mut caps,
-        &masks,
-        &dense,
-        |i| if i < n { DirMask::ALL } else { DirMask::NONE },
         |v| {
             let mut du = vec![Tr::k(0.0); n];
             rhs(&v[..n], params, v[n], &mut du);
@@ -441,25 +627,25 @@ pub(super) fn record_segment(
         (None, Vec::new())
     } else {
         let state_lanes = |i: usize| if i < n { DirMask::ALL } else { DirMask::NONE };
-        let (g, _) = record_body(&vals, &mut caps, &masks, &dense, state_lanes, |v| {
+        let (g, _) = record_body(&vals, &mut caps, |v| {
             let mut ue = v[..n].to_vec();
             ue.resize(n + n_sw, Tr::k(0.0));
             let mut du = vec![Tr::k(0.0); n + n_sw];
             rhs(&ue, params, v[n], &mut du);
             du.split_off(n)
         });
+        let g = g.finish(&masks, &dense, state_lanes);
         let jumps = (0..2 * n_sw)
             .map(|m| {
                 let (k, pos) = (m / 2, m % 2 == 1);
-                record_body(&vals, &mut caps, &masks, &dense, state_lanes, |v| {
-                    jump_tr(rhs, &v[..n], params, v[n], k, n_sw, pos)
-                })
-                .0
+                record_body(&vals, &mut caps, |v| jump_tr(rhs, &v[..n], params, v[n], k, n_sw, pos))
+                    .0
+                    .finish(&masks, &dense, state_lanes)
             })
             .collect();
         (Some(g), jumps)
     };
-    let mut methods = Vec::new();
+    let mut staged = Vec::new();
     for m in methods_for(&opts) {
         let mut sb = sol::make_step_body::<Tr>(n, m);
         sb.set_dense_required(!interp_at.is_empty());
@@ -472,62 +658,42 @@ pub(super) fn record_segment(
             vals.extend_from_slice(carried);
             vals.push(t0);
             vals.push(dt0);
-            record_body(
-                &vals,
-                caps,
-                &masks,
-                &dense,
-                |i| {
-                    if i < n + c {
-                        DirMask::ALL
-                    } else {
-                        DirMask::NONE
-                    }
-                },
-                |v| {
-                    let mut sb = sol::make_step_body::<Tr>(n, m);
-                    sb.set_dense_required(!interp_at.is_empty());
-                    sb.set_carried(&v[n..n + c]);
-                    let clock = StepClock { t: t0, dt: dt0, ts: v[n + c], dts: v[n + c + 1] };
-                    if start {
-                        sb.start(rhs, &v[..n], params, &clock);
-                    } else if let Some(jm) = force {
-                        let forced = |u: &[Tr], p: &[Tr], t: Tr, du: &mut [Tr]| {
-                            forced_field(rhs, u, p, t, jm / 2, n_sw, jm % 2 == 1, du);
-                        };
-                        sb.step(&forced, &v[..n], params, &clock);
-                    } else {
-                        sb.step(rhs, &v[..n], params, &clock);
-                    }
-                    let mut out = Vec::new();
-                    sb.carried_into(&mut out);
-                    out
-                },
-            )
+            record_body(&vals, caps, |v| {
+                let mut sb = sol::make_step_body::<Tr>(n, m);
+                sb.set_dense_required(!interp_at.is_empty());
+                sb.set_carried(&v[n..n + c]);
+                let clock = StepClock { t: t0, dt: dt0, ts: v[n + c], dts: v[n + c + 1] };
+                if start {
+                    sb.start(rhs, &v[..n], params, &clock);
+                } else if let Some(jm) = force {
+                    let forced = |u: &[Tr], p: &[Tr], t: Tr, du: &mut [Tr]| {
+                        forced_field(rhs, u, p, t, jm / 2, n_sw, jm % 2 == 1, du);
+                    };
+                    sb.step(&forced, &v[..n], params, &clock);
+                } else {
+                    sb.step(rhs, &v[..n], params, &clock);
+                }
+                let mut out = Vec::new();
+                sb.carried_into(&mut out);
+                out
+            })
         };
         let (start, after) = body(&vec![0.0; c], true, None, &mut caps);
         let (step, stepped) = body(&after, false, None, &mut caps);
         let forced = (0..2 * n_sw).map(|jm| body(&after, false, Some(jm), &mut caps).0).collect();
-        let (accept, _) = record_body(
-            &stepped,
-            &mut caps,
-            &masks,
-            &dense,
-            |_| DirMask::ALL,
-            |v| {
-                let mut sb = sol::make_step_body::<Tr>(n, m);
-                sb.set_dense_required(!interp_at.is_empty());
-                sb.set_carried(v);
-                sb.on_accept();
-                let mut out = Vec::new();
-                sb.carried_into(&mut out);
-                out.extend_from_slice(&sb.u_new()[..n]);
-                out
-            },
-        );
+        let (accept, _) = record_body(&stepped, &mut caps, |v| {
+            let mut sb = sol::make_step_body::<Tr>(n, m);
+            sb.set_dense_required(!interp_at.is_empty());
+            sb.set_carried(v);
+            sb.on_accept();
+            let mut out = Vec::new();
+            sb.carried_into(&mut out);
+            out.extend_from_slice(&sb.u_new()[..n]);
+            out
+        });
         let cl = sol::CarriedLayout::of(n, m, !interp_at.is_empty());
         debug_assert!(cl.u_new_at() + n <= c);
-        methods.push(MethodBodies { method: m, c, cl, start, step, accept, forced });
+        staged.push(Staged { method: m, c, cl, start, step, accept, forced });
     }
     if rec(|r| r.failed.is_some()) {
         return entry_state(u0, saveat, interp_at);
@@ -546,6 +712,26 @@ pub(super) fn record_segment(
         }
     }
     let end_save = span_caps[1].is_some() && saveat.last() == Some(&t_span.1);
+    // A moving end shifts every state, by the directions it carries.
+    let span_dirs = span
+        .iter()
+        .flat_map(|(a, b)| [a, b])
+        .filter(|x| x.dep)
+        .fold(DirMask::NONE, |m, x| m | masks.get(x.r as usize).unwrap_or(&DirMask::NONE));
+    let u_in: Vec<DirMask> =
+        u0.iter().map(|x| masks.get(x.r as usize).unwrap_or(&dense).clone() | &span_dirs).collect();
+    // A stiff stepper's elimination couples every state in the code, and its lanes beyond the
+    // exact reach are not exact zeros: a segment that may run one keeps every lane (measured:
+    // an auto-switching chain moved the objective at the 10th digit, an RK45 one did not).
+    let stiff = staged.iter().any(|s| matches!(s.cl, sol::CarriedLayout::Ros { .. }));
+    let lanes = if n_sw == 0 && !stiff {
+        StateLanes::reach(&rhs_p, &staged, u_in, &masks, &dense)
+    } else {
+        StateLanes::dense(n, &staged)
+    };
+    let rhs_body = rhs_p.finish(&masks, &dense, |i| lanes.u.get(i).cloned().unwrap_or_default());
+    let methods: Vec<MethodBodies> =
+        staged.into_iter().enumerate().map(|(mi, s)| lanes.build(mi, s, &masks, &dense)).collect();
     let spec = Arc::new(LoopSpec {
         n,
         n_caps: caps.len(),
@@ -561,6 +747,8 @@ pub(super) fn record_segment(
         sw_g,
         jumps,
         tables: OnceLock::new(),
+        #[cfg(test)]
+        state_dirs: lanes.u.clone(),
     });
     // The record-time values: a run at the value-only layout.
     let vals = rec(|r| r.vals.clone());
