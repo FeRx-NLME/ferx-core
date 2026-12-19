@@ -36,7 +36,7 @@ pub mod ode_loop;
 #[path = "kernel_jit_reach.rs"]
 pub mod reach;
 #[cfg(any(test, feature = "test-support"))]
-pub use ode_loop::{REPLAYED, REPLAY_FROM_FULL};
+pub use ode_loop::{REPLAYED, REPLAY_FROM_FULL, SWITCH_SEGMENTS};
 #[cfg(test)]
 #[path = "kernel_jit_lanes.rs"]
 mod lanes;
