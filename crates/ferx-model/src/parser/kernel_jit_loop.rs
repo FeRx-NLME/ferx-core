@@ -909,14 +909,14 @@ struct Live {
     /// The lane count they are for (the layout's); `0` at a tangent layout, whose blocks beyond
     /// the base lanes are not the directions' (every lane is kept).
     lanes: usize,
-    methods: Vec<[Vec<Box<[u32]>>; 3]>,
-    forced: Vec<Vec<Vec<Box<[u32]>>>>,
-    jumps: Vec<Vec<Box<[u32]>>>,
+    methods: Vec<[Vec<Arc<[u32]>>; 3]>,
+    forced: Vec<Vec<Vec<Arc<[u32]>>>>,
+    jumps: Vec<Vec<Arc<[u32]>>>,
 }
 
 /// Per variable of `b` the lanes of its slot that can be nonzero at `layout`: the value lane,
 /// and every other lane its directions reach ([`chunk_known`], the lanes its kernel reads).
-fn live_lanes(b: &LoopBody, layout: Layout) -> Vec<Box<[u32]>> {
+fn live_lanes(b: &LoopBody, layout: Layout) -> Vec<Arc<[u32]>> {
     if layout.tan > 0 {
         return Vec::new();
     }
@@ -924,12 +924,27 @@ fn live_lanes(b: &LoopBody, layout: Layout) -> Vec<Box<[u32]>> {
     let lanes = layout.lanes();
     (0..b.n_vars)
         .map(|v| {
-            (0..lanes)
+            let live: Vec<u32> = (0..lanes)
                 .filter(|&k| k == 0 || known(0, (v * lanes + k) as u32).is_none())
                 .map(|k| k as u32)
-                .collect()
+                .collect();
+            interned_lanes(live)
         })
         .collect()
+}
+
+/// The one shared copy of a lane list: a call's variables share a few distinct lists (one per
+/// distinct set of directions), and so do every call's and layout's.
+fn interned_lanes(v: Vec<u32>) -> Arc<[u32]> {
+    static SET: OnceLock<Mutex<std::collections::HashSet<Arc<[u32]>>>> = OnceLock::new();
+    let mut g =
+        SET.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(a) = g.get(&v[..]) {
+        return a.clone();
+    }
+    let a: Arc<[u32]> = v.into();
+    g.insert(a.clone());
+    a
 }
 
 /// A loop call's index tables: where each body reads and writes in the run's slots
@@ -1074,7 +1089,7 @@ impl LoopKernels {
 
     /// The live lanes of body `kind`'s variables (see [`LoopKernels::body`]), `None` for a run
     /// whose lanes are not the layout's (every lane is kept).
-    fn live(&self, l: usize, m: usize, kind: u8) -> Option<&[Box<[u32]>]> {
+    fn live(&self, l: usize, m: usize, kind: u8) -> Option<&[Arc<[u32]>]> {
         if self.live.lanes != l {
             return None;
         }
