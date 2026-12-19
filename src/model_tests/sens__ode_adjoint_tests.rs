@@ -15987,13 +15987,14 @@ fn iov_subject12(model: &CompiledModel) -> Subject {
     s
 }
 
-/// The objective's kernel recorded as two plans (`F` with one seed, `∇_η l` with `N`) against
-/// the one plan it replaced (`COMBINED_KERNEL`): the same packed gradient bit for bit, FOCE and
-/// FOCEI, on an ODE model at `N = 4`, an ODE IOV and a closed-form IOV model at stacked `N = 8`
-/// and `N = 12`. A seed's reverse runs the whole program it is handed, so the split keeps
-/// `∇_η l`'s seeds off `F`'s log-determinant; the products are the same operations.
+/// The objective's kernel reversed on cuts of its plan (`F` alone, then `∇_η l`'s `N` seeds, each
+/// cut holding only its outputs' backward cone) against the whole plan reversed once per seed
+/// (`COMBINED_KERNEL`, the reverse before the cuts): the same packed gradient bit for bit, FOCE
+/// and FOCEI, on an ODE model at `N = 4`, an ODE IOV and a closed-form IOV model at stacked
+/// `N = 8` and `N = 12`. The cuts run the same instructions in the same order, only fewer of them.
+/// Mutation: drop a live operand in `ChunkProgram::cut` -> the gradients differ.
 #[test]
-fn split_kernel_gradient_is_bit_identical_to_the_combined_kernel() {
+fn cut_kernel_reverse_gradient_is_bit_identical_to_the_whole_plan_reverse() {
     use ferx_model::sens::ode_provider::adjoint::{
         subject_adjoint_gradient_at, Objective, PackedPoint, COMBINED_KERNEL,
     };
