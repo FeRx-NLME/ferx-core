@@ -1,0 +1,51 @@
+{
+ "nonmem_version": "7.5.1",
+ "data_file": "warfarin.csv",
+ "data_records": 120,
+ "observations": 110,
+ "individuals": 10,
+ "nmtran_warnings": [2],
+ "markers": [],
+ "steps": [
+  {
+   "method": "Laplacian Conditional Estimation (Evaluation)",
+   "objv": 88.179,
+   "final": {
+    "theta": [0.2, 10.0, 1.5],
+    "omega": {
+     "ETA1": [0.09],
+     "ETA2": [0.0, 0.04],
+     "ETA3": [0.0, 0.0, 0.3]
+    },
+    "sigma": {
+     "EPS1": [0.0225],
+     "EPS2": [0.0, 0.04]
+    }
+   },
+   "markers": []
+  }
+ ],
+ "control_stream_as_run": [
+  "$PROBLEM    warfarin combined error,lap_nointer",
+  "$INPUT      ID TIME DV EVID AMT CMT=DROP RATE MDV",
+  "$DATA      warfarin.csv IGNORE=@",
+  "$SUBROUTINE ADVAN2 TRANS2",
+  "$PK",
+  "  CL = THETA(1)*EXP(ETA(1))",
+  "  V  = THETA(2)*EXP(ETA(2))",
+  "  KA = THETA(3)*EXP(ETA(3))",
+  "  S2 = V",
+  "$ERROR",
+  "  IPRED = F",
+  "  Y = IPRED + IPRED*EPS(1) + EPS(2)",
+  "$THETA  (0.001,0.2,10)",
+  " (0.1,10,500)",
+  " (0.01,1.5,50)",
+  "$OMEGA  0.09",
+  " 0.04",
+  " 0.30",
+  "$SIGMA  0.0225",
+  " 0.04",
+  "$ESTIMATION METHOD=1 LAPLACE MAXEVAL=0 PRINT=1 NOABORT"
+ ]
+}

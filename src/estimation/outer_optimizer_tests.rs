@@ -3325,7 +3325,7 @@ fn traced_methods(
     let opts = crate::types::FitOptions {
         method,
         n_agq,
-        interaction: crate::types::interaction_for(method, true),
+        interaction: crate::types::interaction_for(method, true, true),
         optimizer,
         outer_maxiter: 2,
         run_covariance_step: false,
