@@ -666,8 +666,7 @@ fn check_per_cmt_unmatched(model: &CompiledModel, population: &Population) -> Ve
     // residual: the reader also raises `W_CMT_DEFAULTED` when only *dose* rows were
     // defaulted (`cmt_defaults.record_dose`), so this is slightly broader than
     // "observations were defaulted"; splitting that is a reader-side change.
-    let cmt_defaulted = population.warnings.iter().any(|w| w.starts_with("W_CMT_DEFAULTED"));
-    let advice = if cmt_defaulted {
+    let advice = if cmt_defaulted(population) {
         "The usual cause is on the data side: a missing or mis-mapped CMT column keys \
          every observation to compartment 1. Check the CMT column, or delete the unused \
          entries."
@@ -749,6 +748,275 @@ fn check_per_cmt_unmatched(model: &CompiledModel, population: &Population) -> Ve
 /// without `Vec`'s `Debug` brackets.
 fn join_cmts(cmts: &[usize]) -> String {
     cmts.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ")
+}
+
+/// Whether the reader defaulted some `CMT` cell to compartment 1 (`W_CMT_DEFAULTED`,
+/// #1009). Matched on the code prefix because `Population::warnings` is `Vec<String>`.
+/// Shared by the two per-CMT data warnings, whose advice both depend on it.
+fn cmt_defaulted(population: &Population) -> bool {
+    population.warnings.iter().any(|w| w.starts_with("W_CMT_DEFAULTED"))
+}
+
+/// The mirror of [`check_per_cmt_unmatched`] (#3621): Gaussian observations recorded
+/// on two or more compartments, and a model with nothing that tells them apart, so
+/// every one of those rows is predicted by the same output. The common trigger is a
+/// PK+PD or parent+metabolite dataset fitted with a PK-only model, whose PD rows are
+/// then fitted as concentrations. Measured at `55f8ba5e4`: `pk one_cpt_oral` on
+/// `data/emax_pkpd.csv` (CMT 2 and 3) and `data/pkpd_nonmem.csv` (CMT 1 and 2) fitted
+/// and checked with no diagnostic.
+///
+/// Silent when any of these holds:
+/// - fewer than two non-zero compartments carry a Gaussian observation. `CMT = 0` is
+///   NONMEM's default compartment, not a second quantity, and `obs_cmts` holds Gaussian
+///   rows only: an endpoint row has its own prediction;
+/// - a per-CMT `[scaling]`, `[error_model]` or `y[CMT=N]` channel declares a map.
+///   [`CmtConsumer::declared_cmts`] is `Some` when such a channel is live on a parsed
+///   model: the parser builds `ScalingSpec::PerCmt` and `OdeReadout::PerCmt` only from
+///   a non-empty map, and the one empty per-CMT map it builds, the endpoint-only
+///   `ErrorSpec::PerCmt`, has no Gaussian rows to reach this check
+///   (`declared_cmts_is_some_only_when_the_channel_is_live` pins both directions);
+/// - [`output_selected_by_column`]: the model reads a data column that separates the
+///   compartments (`CMT` itself, or a `DVID` / `FLAG` aligned with it).
+fn check_obs_cmt_unread(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
+    use std::collections::BTreeMap;
+    let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+    for subj in &population.subjects {
+        for &c in subj.obs_cmts.iter().filter(|&&c| c != 0) {
+            *counts.entry(c).or_default() += 1;
+        }
+    }
+    // A model whose Gaussian side reads `CMT` itself chooses its prediction by compartment
+    // (`y = if (CMT == 1) depot else central / V`), on one compartment as on several
+    // (#3621 review round 7).
+    if gaussian_columns(model).any(|c| c.eq_ignore_ascii_case("CMT")) {
+        return Vec::new();
+    }
+    // Another column that separates two or more compartments silences both findings
+    // (maintainer decision a). Not on a single compartment, where any constant column
+    // would trivially "separate" it.
+    let cmts: Vec<usize> = counts.keys().copied().collect();
+    if cmts.len() >= 2 && output_selected_by_column(model, population, &cmts) {
+        return Vec::new();
+    }
+    // The more specific cause first: on `{1, 2}` of an oral `pk` model both findings are
+    // true, and the depot is the one to fix, so it replaces the shared-output finding. Only
+    // when every observed compartment is one of the model's, though: on `{1, 3}` of
+    // `one_cpt_oral` the CMT-3 rows (a PD endpoint past the model's two compartments) still
+    // share the output, and that is reported too (#3621 review round 2).
+    let mut diags: Vec<Diagnostic> =
+        obs_cmt_not_predicted(model, population, &counts).into_iter().collect();
+    let n_cmts = default_readout_layout(model).map_or(0, |l| l.names.len());
+    if !diags.is_empty() && cmts.iter().all(|&c| c <= n_cmts) {
+        return diags;
+    }
+    if counts.len() < 2 || CmtConsumer::iter().any(|c| c.declared_cmts(model).is_some()) {
+        return diags;
+    }
+    let listed = counts.iter().map(|(c, n)| format!("{c} ({n} rows)")).collect::<Vec<_>>();
+    // `CMT=N:` error models parse on `[odes]` models only ("Per-CMT error models …
+    // require an ODE-based [structural_model]"), so the advice depends on the engine.
+    let how = if model.is_ode_based() {
+        "give each compartment its own output with `y[CMT=N]` entries in `[scaling]` and \
+         `CMT=N:` entries in `[error_model]`"
+    } else {
+        "give each compartment its own output with `y[CMT=N]` entries, select the error \
+         model with `if (CMT == N)` in `[error_model]`, or write the model in `[odes]`"
+    };
+    let defaulted = if cmt_defaulted(population) {
+        " Some `CMT` cells were blank or missing and were read as compartment 1 \
+         (`W_CMT_DEFAULTED`), so check the `CMT` column first."
+    } else {
+        ""
+    };
+    diags.push(Diagnostic::warning(
+        "W_OBS_CMT_UNREAD",
+        format!(
+            "W_OBS_CMT_UNREAD: observations are recorded on compartments {}, but the model \
+             has one output for all of them, so every one of these rows is predicted by the \
+             same output.{defaulted} If the compartments hold different quantities (PK and \
+             PD, parent and metabolite), {how}; if they do not, select one compartment with \
+             `[data_selection]`.",
+            listed.join(", "),
+        ),
+    ));
+    diags
+}
+
+/// `W_OBS_CMT_NOT_PREDICTED` (#3621, folded in from #3622): Gaussian observations on a
+/// compartment of a closed-form model (`pk` or `ode_template`, [`default_readout_layout`])
+/// other than central, typically CMT 1 of an oral model, the depot. The closed form predicts the central concentration for every
+/// observation whatever its `CMT`, while NONMEM reads an observation from the compartment
+/// its `CMT` names: ADVAN2 at t = 1 after 100 into CMT 1 gives 36.787944 (the depot
+/// amount) on a CMT-1 observation and 1.1932399 (the central concentration) on CMT 0 or
+/// 2, so one dataset means two different fits. Fires on a single observed compartment.
+///
+/// Silent when:
+/// - the model is not a closed form, or reads each compartment with its own `y[CMT=N]`: a
+///   hand-written `[odes]` or algebraic model numbers its own compartments. A uniform
+///   `y = …` readout still gives every row one prediction, so it warns, worded for it
+///   (#3621 review round 6);
+/// - the compartment is central, `0`, or not a compartment of the model at all (a PD
+///   compartment past the end of the state vector is [`check_obs_cmt_unread`]'s case);
+/// - a data column the model reads separates two or more observed compartments (the
+///   gate in [`check_obs_cmt_unread`]).
+///
+/// A per-CMT `obs_scale[CMT=N]` does not silence it: scaling divides the central
+/// prediction and does not make the model predict the depot.
+///
+/// CMT-1 rows the reader defaulted (a blank cell, or no `CMT` column) are not counted:
+/// NONMEM reads those from the default observation compartment, which is central, as
+/// ferx does. The reader stores them as 1 without a per-row flag, so their number is
+/// taken from its `W_CMT_DEFAULTED` count ([`defaulted_obs_rows`]) and subtracted.
+fn obs_cmt_not_predicted(
+    model: &CompiledModel, population: &Population,
+    counts: &std::collections::BTreeMap<usize, usize>,
+) -> Option<Diagnostic> {
+    let ReadoutLayout { spelling, names, central, uniform } = default_readout_layout(model)?;
+    let defaulted = defaulted_obs_rows(population);
+    let off: Vec<String> = counts
+        .iter()
+        .map(|(&c, &n)| (c, if c == 1 { n.saturating_sub(defaulted) } else { n }))
+        .filter(|&(c, n)| n > 0 && c != central && c <= names.len())
+        .map(|(c, n)| format!("{c} ({}, {n} rows)", names[c - 1]))
+        .collect();
+    if off.is_empty() {
+        return None;
+    }
+    let (predicts, what) = if uniform {
+        ("whose `y = …` readout gives one prediction", "what that readout predicts")
+    } else {
+        (
+            &*format!("which predicts the central concentration (compartment {central})"),
+            "central concentrations",
+        )
+    };
+    Some(Diagnostic::warning(
+        "W_OBS_CMT_NOT_PREDICTED",
+        format!(
+            "W_OBS_CMT_NOT_PREDICTED: observations are recorded on compartment(s) {} of \
+             `{spelling}`, {predicts} for every observation, whatever its CMT. NONMEM reads \
+             an observation from the compartment its CMT names, so it would fit these rows \
+             to that compartment's amount instead. If they are {what}, record them on CMT \
+             {central} (or 0); if they measure that compartment, write a `y[CMT=N]` \
+             readout or an `[odes]` model.",
+            off.join(", "),
+        ),
+    ))
+}
+
+/// The compartments of a closed-form model, as [`obs_cmt_not_predicted`] reports them.
+struct ReadoutLayout<'a> {
+    /// How the model was written: `pk one_cpt_oral`, `ode_template one_cpt_oral`.
+    spelling: String,
+    /// Compartment names in CMT order.
+    names: Vec<&'a str>,
+    /// The central compartment's CMT.
+    central: usize,
+    /// Whether a uniform `y = …` readout, not the central concentration, is the prediction.
+    uniform: bool,
+}
+
+/// For a model that gives every observation one prediction whatever its `CMT`, on a
+/// compartment numbering it did not choose: a closed-form `pk` model, and an
+/// `ode_template` model (#3621 review: the same closed form, same numbering, same
+/// prediction). Either reads central by default or a uniform `y = …` readout. `None` for
+/// an `[odes]` or algebraic model, which numbers its own compartments, and for a per-CMT
+/// `y[CMT=N]` readout, which gives each compartment its own prediction.
+fn default_readout_layout(model: &CompiledModel) -> Option<ReadoutLayout<'_>> {
+    use crate::ode::OdeReadout;
+    let central_of = |names: &[&str]| names.iter().position(|n| *n == "central").map(|i| i + 1);
+    if let Some(name) = model.ode_template_name() {
+        let spec = model.ode_spec.as_ref()?;
+        let names: Vec<&str> = spec.state_names.iter().map(String::as_str).collect();
+        let (central, uniform) = match &spec.readout {
+            OdeReadout::ObsCmt(i) => (i + 1, false),
+            OdeReadout::Single(_) => (central_of(&names)?, true),
+            OdeReadout::PerCmt(_) => return None,
+        };
+        let spelling = format!("ode_template {name}");
+        return Some(ReadoutLayout { spelling, names, central, uniform });
+    }
+    if !model.has_structural_model() || model.is_ode_based() || model.is_algebraic() {
+        return None;
+    }
+    let uniform = match model.analytic_readout.as_ref().map(|r| &r.readout) {
+        None | Some(OdeReadout::ObsCmt(_)) => false,
+        Some(OdeReadout::Single(_)) => true,
+        Some(OdeReadout::PerCmt(_)) => return None,
+    };
+    let topo = model.pk_model.topology();
+    let spelling = format!("pk {}", model.pk_model.canonical_name());
+    let names = topo.compartment_names.to_vec();
+    Some(ReadoutLayout { spelling, names, central: topo.central_slot + 1, uniform })
+}
+
+/// How many observation rows the reader assigned to compartment 1 because their `CMT`
+/// cell was blank, unreadable or absent: the observation count of its
+/// `W_CMT_DEFAULTED` warning (`… and N observation row(s) were assigned compartment 1`).
+/// Read off the message because `Population::warnings` is `Vec<String>`;
+/// `the_reader_count_of_defaulted_observations_is_read_back` pins the format. 0 when the
+/// reader defaulted nothing, or only dose rows.
+pub(crate) fn defaulted_obs_rows(population: &Population) -> usize {
+    const TAIL: &str = " observation row(s) were assigned compartment 1";
+    population
+        .warnings
+        .iter()
+        .filter(|w| w.starts_with("W_CMT_DEFAULTED"))
+        .filter_map(|w| w[..w.find(TAIL)?].rsplit(' ').next()?.parse::<usize>().ok())
+        .sum()
+}
+
+/// Whether some data column the model reads separates the observed compartments: on
+/// every observation row it has one value per compartment, and the values differ
+/// between compartments (#3621, maintainer decision a). This is how a model that
+/// selects its output with `CMT` itself, or with a `DVID` / `TYPE` / `FLAG` column, gives
+/// each compartment its own prediction without a per-CMT map. A time-varying `WT` is
+/// not constant within a compartment and does not count.
+///
+/// A column whose every read cannot reach the Gaussian prediction does not count: one only
+/// an endpoint block reads, or one read by an assignment a later one overwrites
+/// (`V = CMT` before `V = TVV`).
+///
+/// A name `[data]` renames to `CMT` (`CMT = COMP`) is the compartment itself: the reader
+/// keeps that column under its role only, so no row snapshot carries it.
+fn output_selected_by_column(
+    model: &CompiledModel, population: &Population, cmts: &[usize],
+) -> bool {
+    gaussian_columns(model).any(|name| {
+        let is_cmt = name.eq_ignore_ascii_case("CMT");
+        // One value per compartment, `None` once two rows disagree or a row lacks it. A
+        // missing cell reads as NaN, which no comparison matches: dropped here, so a column
+        // missing on every row of two compartments does not pass as separating them.
+        let mut per_cmt: std::collections::BTreeMap<usize, Option<f64>> = Default::default();
+        for subj in &population.subjects {
+            for (k, &c) in subj.obs_cmts.iter().enumerate() {
+                if c == 0 {
+                    continue;
+                }
+                let snapshot = subj.obs_covariates.get(k).unwrap_or(&subj.covariates);
+                let v = if is_cmt { Some(c as f64) } else { snapshot.get(name).copied() }
+                    .filter(|x| x.is_finite());
+                per_cmt.entry(c).and_modify(|e| *e = e.filter(|&x| Some(x) == v)).or_insert(v);
+            }
+        }
+        let values: Vec<f64> =
+            cmts.iter().filter_map(|c| per_cmt.get(c).copied().flatten()).collect();
+        values.len() == cmts.len()
+            && values.iter().enumerate().all(|(i, a)| values[..i].iter().all(|b| a != b))
+    })
+}
+
+/// The data columns a live Gaussian read reaches, under their `[data]` names: only such a
+/// column can give the Gaussian rows separate outputs (#3621 review rounds 3, 6 and 7).
+fn gaussian_columns(model: &CompiledModel) -> impl Iterator<Item = &str> {
+    let renames = model.indiv_param_partials.data_renames();
+    let non_gaussian = model.non_gaussian_covariates();
+    model.referenced_covariates.iter().filter(|c| !non_gaussian.contains(c)).map(|name| {
+        renames
+            .iter()
+            .find(|(_, header)| header.eq_ignore_ascii_case(name))
+            .map_or(name.as_str(), |(new, _)| new.as_str())
+    })
 }
 
 /// Per-CMT (multi-endpoint) error models: every observed CMT must have a
@@ -1429,7 +1697,7 @@ impl CmtConsumer {
     /// (widening that `pub` signature would be an API change). The two agree by
     /// construction (each arm reads the field its `is_live` arm matches; an empty map
     /// gives an empty difference), pinned by
-    /// `declared_cmts_is_some_exactly_when_the_channel_is_live`.
+    /// `declared_cmts_is_some_only_when_the_channel_is_live`.
     pub(crate) fn declared_cmts(
         self, model: &CompiledModel,
     ) -> Option<(&'static str, &'static str, std::collections::BTreeSet<usize>)> {
@@ -2440,17 +2708,17 @@ pub(crate) fn check_absorption_dosing(
     // Parameter-domain validation (data-level): an out-of-domain or non-finite input-rate
     // parameter (transit `mtt ≤ 0` / `n < 0`, igd `mat`/`cv2 ≤ 0`) would propagate as a NaN
     // through the ODE RHS and surface only as an opaque fit failure. Evaluated at typical
-    // values (η = κ = 0) at every dose record's own snapshot (#1235, #1569), so a
-    // covariate or `TIME`-reading expression that pushes a typical parameter out of range
-    // at *any* dose is caught. Reported once (a fatal error halts the fit).
+    // values (η = κ = 0) at the snapshot of each dose record into the forcing's
+    // compartment (#1235, #1569, #1574), so a covariate or `TIME`-reading expression that
+    // pushes a typical parameter out of range at *any* such dose is caught. Reported once (a
+    // fatal error halts the fit).
     //
     // Pathway-fraction **value** checks (below): each fraction in (0, 1] and the fractions
     // on a compartment sum to ≈ 1. The **structural** rules (every term on a ≥2-pathway
     // compartment carries a fraction; a *lone* fractioned term is rejected) are enforced
     // earlier in the parser's `build_ode_spec` (#505, #388, #588), also guarding the
     // `simulate()` / `predict()` paths, so the Σ ≈ 1 check runs unconditionally on any
-    // compartment that carries a fraction.
-    use std::collections::BTreeMap;
+    // dosed compartment that carries a fraction.
 
     let mut scratch = TypicalSnapshotScratch::default();
     'subjects: for subject in &population.subjects {
@@ -2458,11 +2726,14 @@ pub(crate) fn check_absorption_dosing(
         // read at the dose's own record (`ode::predictions::PreparedForcings`, #1569), by
         // every pass that integrates it (#1575), so a value out of domain only at an
         // observation, an EVID=2 row or a reset is never applied, and rejecting it is a
-        // false positive.
+        // false positive. Likewise a forcing is applied only to doses into its own
+        // compartment (`d.cmt_idx() == forcing.cmt`, the engine's predicate), so a dose into
+        // another compartment never reads it (#1574).
         for snap in
             typical_dose_snapshots(model, subject, &model.default_params.theta, &mut scratch)
         {
-            for forcing in &ode.input_rate {
+            let fed = subject.doses[snap.index].cmt_idx();
+            for forcing in ode.input_rate.iter().filter(|f| f.cmt == fed) {
                 if let Err(msg) = forcing.validate(snap.values) {
                     diags.push(
                         Diagnostic::error(
@@ -2483,10 +2754,10 @@ pub(crate) fn check_absorption_dosing(
             }
 
             // Pathway-fraction value checks (#388, η = 0, per dose so a covariate on a
-            // fraction is caught too): each fraction in (0, 1], and the fractions on a
-            // compartment sum to ≈ 1. Reported once — a single fatal error halts the fit.
-            let mut frac_sum: BTreeMap<usize, f64> = BTreeMap::new();
-            for forcing in &ode.input_rate {
+            // fraction is caught too): each fraction in (0, 1], and the fractions on the
+            // dosed compartment sum to ≈ 1. Reported once — a single fatal error halts the fit.
+            let mut frac_sum: Option<f64> = None;
+            for forcing in ode.input_rate.iter().filter(|f| f.cmt == fed) {
                 let Some(slot) = forcing.frac_slot else {
                     continue;
                 };
@@ -2508,9 +2779,9 @@ pub(crate) fn check_absorption_dosing(
                     );
                     break 'subjects;
                 }
-                *frac_sum.entry(forcing.cmt).or_insert(0.0) += fr;
+                *frac_sum.get_or_insert(0.0) += fr;
             }
-            for (&cmt, &sum) in &frac_sum {
+            if let Some(sum) = frac_sum {
                 // A lone fractioned term is rejected at parse (`build_ode_spec`), so every
                 // compartment reaching `frac_sum` has ≥2 partitioning terms — the Σ ≈ 1
                 // check needs no ≥2-pathway gate here (avoids the misleading "sum to <FR>,
@@ -2524,7 +2795,7 @@ pub(crate) fn check_absorption_dosing(
                                  values (subject {}, {}), not 1. Declare fractions that \
                                  partition the dose — e.g. a parameter `FR` and a \
                                  complementary `FR2 = 1 - FR`.",
-                                cmt + 1,
+                                fed + 1,
                                 subject.id,
                                 snap.record_label(),
                             ),
@@ -3175,15 +3446,7 @@ fn check_rtte_records(model: &CompiledModel, population: &Population) -> Option<
         } = ep
         {
             rtte_cmts.push(*cmt);
-            let ode = matches!(hazard, crate::types::HazardSpec::OdeAccumulated { .. });
-            // The parser refuses this pairing; a hand-built model reaches it here (#3152).
-            if ode && matches!(clock, RtteClock::Reset) {
-                return Some(format!(
-                    "RTTE endpoint CMT={cmt}: `clock = reset` with an ODE-accumulated \
-                     `hazard = ...` is not supported (#3224). Use `clock = forward`."
-                ));
-            }
-            if ode {
+            if matches!(hazard, crate::types::HazardSpec::OdeAccumulated { .. }) {
                 ode_cmts.insert(*cmt);
             }
             if matches!(clock, RtteClock::Reset) {
@@ -7604,6 +7867,9 @@ pub(crate) fn check_model_data_warnings_rule(
     // keeps errors and drops warnings, so a finding added there reaches `ferx check`
     // and is silently lost by `fit()`.
     diags.extend(check_per_cmt_unmatched(model, population));
+    // Its mirror (#3621): observations on several compartments that the model predicts
+    // with one output. Same bundle, for the same reason.
+    diags.extend(check_obs_cmt_unread(model, population));
 
     // A bare `F` / `lagtime` that no dose takes (#3620): it is compartment 1's, and every
     // dose enters another compartment.

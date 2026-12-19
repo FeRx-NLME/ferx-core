@@ -407,8 +407,20 @@ fn the_score_identities_hold_for_every_smooth_kind() {
 /// Dies under: a sampler of another distribution (a scale and a rate swapped, the
 /// wrong implied shape).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn every_sampler_draws_its_density() {
-    let n = 20_000;
+    samplers_pass_ks_and_moments(20_000);
+}
+
+/// `every_sampler_draws_its_density` per PR on 1 000 draws a kind (20 000 took 142 s of the
+/// coverage run, CI median of 7). `√n·D` has the same null law at every `n`, so the bound
+/// is the same; a sampler of another distribution still fails it.
+#[test]
+fn every_sampler_draws_its_density_on_fewer_draws() {
+    samplers_pass_ks_and_moments(1000);
+}
+
+fn samplers_pass_ks_and_moments(n: usize) {
     let mut worst_ks = (0.0f64, "");
     let mut worst_mom = (0.0f64, "");
     for (kind, s) in cases() {

@@ -608,8 +608,8 @@ fn rtte_records_out_of_order_are_coded() {
 
 /// #3152: on an ODE-accumulated clock-forward RTTE endpoint, an EVID=3/4 reset inside the
 /// risk window zeroes `H` and scored the subject at the silent 1e20 sentinel. It is
-/// `E_RTTE_RECORDS`; a reset at TIME 0 or after the last record is not. A hand-built
-/// `clock = reset` model, which the parser refuses, is refused here too.
+/// `E_RTTE_RECORDS`; a reset at TIME 0 or after the last record is not. Under `clock = reset`
+/// the model is scored (#3507) and the risk-window reset is still refused.
 #[cfg(feature = "survival")]
 #[test]
 fn an_ode_rtte_reset_inside_the_risk_window_is_coded() {
@@ -660,8 +660,8 @@ fn an_ode_rtte_reset_inside_the_risk_window_is_coded() {
             *recurrence = TteRecurrence::Repeated { clock: RtteClock::Reset };
         }
     }
-    let d = coded(&model, &pop(Vec::new())).expect("a hand-built clock = reset is refused");
-    assert!(d.message.contains("`clock = reset`"), "{}", d.message);
+    assert!(coded(&model, &pop(Vec::new())).is_none(), "clock = reset is scored (#3507)");
+    assert_eq!(coded(&model, &pop(vec![14.0])).expect("reset in the window").message, want);
 }
 
 /// The risk-window reset refusal is scoped to ODE-accumulated hazards: on an analytic-family

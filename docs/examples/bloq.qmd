@@ -20,10 +20,10 @@ marked `CENS=1` and their `DV` cell set to the LLOQ value:
 ```csv
 ID,TIME,DV,EVID,AMT,CMT,RATE,MDV,CENS
 1,0,.,1,100,1,0,1,0
-1,0.5,5.3653,0,.,1,0,0,0
+1,0.5,5.3653,0,.,2,0,0,0
 ...
-1,96,2.5019,0,.,1,0,0,0
-1,120,2,0,.,1,0,0,1
+1,96,2.5019,0,.,2,0,0,0
+1,120,2,0,.,2,0,0,1
 ```
 
 **CENS convention**: when `CENS=1`, the row is left-censored and `DV`

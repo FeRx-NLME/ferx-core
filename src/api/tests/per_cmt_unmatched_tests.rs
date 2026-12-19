@@ -837,6 +837,21 @@ fn declared_cmts_is_some_only_when_the_channel_is_live() {
     ];
     let mut any_some = false;
     for m in &fixtures {
+        // The converse on *parsed* models, which `check_obs_cmt_unread` (#3621) relies
+        // on to read "no per-CMT channel" off `declared_cmts` alone: the parser builds a
+        // per-CMT scaling or readout map only when it is non-empty, so a live
+        // observation channel always declares its set. The hand-cleared error-model
+        // map above is not live, so it does not reach this.
+        for c in
+            [CmtConsumer::PerCmtScaling, CmtConsumer::PerCmtReadout, CmtConsumer::PerCmtErrorModel]
+        {
+            if c.is_live(m, &opts) {
+                assert!(
+                    c.declared_cmts(m).is_some(),
+                    "{c:?} is live on a parsed model but declares no set"
+                );
+            }
+        }
         for c in CmtConsumer::iter() {
             if let Some((syntax, block, declared)) = c.declared_cmts(m) {
                 any_some = true;

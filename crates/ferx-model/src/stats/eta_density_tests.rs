@@ -15,6 +15,7 @@ fn group(kind: DensityKind, etas: Vec<usize>, shape: Vec<usize>) -> EtaDensity {
         trunc: None,
         margins: vec![],
         log_anchors: Vec::new(),
+        family: None,
     }
 }
 
@@ -322,7 +323,23 @@ fn a_beta_variance_past_its_bound_is_infinite() {
 /// Dies under: a CDF wrong in any covered kind, the mass left out, or a map Jacobian
 /// off.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_truncated_density_is_the_renormalised_kind() {
+    // Measured 3.99e-12 (the 200 000-panel Simpson reference); 25× headroom.
+    truncated_mass_and_mean(400_000, 1e-10);
+}
+
+/// `a_truncated_density_is_the_renormalised_kind` per PR on a twentieth of the panels (the
+/// full grid took 477 s of the coverage run, CI median of 7). A wrong CDF, mass or Jacobian
+/// is an O(1e-2) error, far above this grid's Simpson error.
+#[test]
+fn a_truncated_density_is_the_renormalised_kind_on_a_coarser_grid() {
+    // Measured 1.59e-7; 12× headroom.
+    truncated_mass_and_mean(20_000, 2e-6);
+}
+
+/// Simpson on `panels` panels for the latent and half as many for the η-space oracle.
+fn truncated_mass_and_mean(panels: usize, tol: f64) {
     use super::kinds::eta_log_pdf;
     let omega = 0.12;
     let oi = DMatrix::from_element(1, 1, 1.0 / omega);
@@ -343,6 +360,7 @@ fn a_truncated_density_is_the_renormalised_kind() {
             trunc: Some(Truncation { lo, hi }),
             margins: vec![],
             log_anchors: Vec::new(),
+            family: None,
         };
         let val = |b: Bound, open: f64| match b {
             Bound::Value(v) => v,
@@ -366,8 +384,8 @@ fn a_truncated_density_is_the_renormalised_kind() {
                 0.0
             }
         };
-        let mass = simpson(lat, -40.0, 40.0, 400_000);
-        let mean = simpson(|z| read(z) * lat(z), -40.0, 40.0, 400_000);
+        let mass = simpson(lat, -40.0, 40.0, panels);
+        let mean = simpson(|z| read(z) * lat(z), -40.0, 40.0, panels);
         // The oracle: ∫ x p(x) / ∫ p(x) on (lo, hi), in η, by Simpson.
         let p = |x: f64| eta_log_pdf::<f64>(kind, x, omega, &sh).exp();
         let (xa, xb) = (
@@ -383,15 +401,14 @@ fn a_truncated_density_is_the_renormalised_kind() {
             },
         );
         let (xa, xb) = (xa.max(if kind.map() == DomainMap::Identity { -1e9 } else { 1e-12 }), xb);
-        let den = simpson(p, xa, xb, 200_000);
-        let want = simpson(|x| x * p(x), xa, xb, 200_000) / den;
+        let den = simpson(p, xa, xb, panels / 2);
+        let want = simpson(|x| x * p(x), xa, xb, panels / 2) / den;
         eprintln!("{kind:?}: mass − 1 {:.2e}, mean {mean:.6} vs {want:.6}", mass - 1.0);
         assert!(mass.is_finite() && mean.is_finite() && want.is_finite(), "{kind:?}");
         worst = worst.max((mass - 1.0).abs()).max((mean - want).abs());
     }
-    eprintln!("truncated: worst {worst:.2e}");
-    // Measured 3.99e-12 (the 200 000-panel Simpson reference); 25× headroom.
-    assert!(worst < 1e-10, "worst {worst:.2e}");
+    eprintln!("truncated ({panels} panels): worst {worst:.2e}");
+    assert!(worst < tol, "worst {worst:.2e}");
 }
 
 /// A Gaussian copula whose margins are all `normal` is the multivariate normal, exactly:
@@ -410,6 +427,7 @@ fn a_gaussian_copula_is_the_multivariate_normal() {
         trunc: None,
         margins: vec![DensityKind::Normal; 3],
         log_anchors: Vec::new(),
+        family: None,
     };
     let mut worst = 0.0f64;
     for z in [[0.1, -0.2, 0.3], [-0.5, 0.4, 0.05], [0.0, 0.0, 0.0]] {
@@ -427,7 +445,24 @@ fn a_gaussian_copula_is_the_multivariate_normal() {
 /// margins without changing them.
 /// Dies under: the copula density's Jacobian (`Σ −2 ln pₖ`) or its normaliser wrong.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_copula_integrates_to_one_and_keeps_its_margins() {
+    // Measured: mass − 1 = −1.44e-13, both margins' means at 1e-8 printed precision;
+    // bounds with ≥ 100× headroom on the mass.
+    copula_mass_and_margin_means(800, 1e-11, 1e-8);
+}
+
+/// `a_copula_integrates_to_one_and_keeps_its_margins` per PR on a 200 × 200 grid (the
+/// 800 × 800 one took 94 s of the coverage run, CI median of 7). A wrong Jacobian or
+/// normaliser moves the mass by O(1e-2).
+#[test]
+fn a_copula_integrates_to_one_and_keeps_its_margins_on_a_coarser_grid() {
+    // Measured: mass − 1 = 2.39e-11, means 7.28e-11 (gamma) and 1.35e-11 (beta); ≥ 13×
+    // headroom.
+    copula_mass_and_margin_means(200, 1e-9, 1e-9);
+}
+
+fn copula_mass_and_margin_means(n: usize, mass_tol: f64, mean_tol: f64) {
     let omega = DMatrix::from_row_slice(2, 2, &[0.12, 0.02, 0.02, 0.02]);
     let oi = omega.clone().try_inverse().unwrap();
     let ld = omega.determinant().ln();
@@ -438,6 +473,7 @@ fn a_copula_integrates_to_one_and_keeps_its_margins() {
         trunc: None,
         margins: vec![DensityKind::Gamma, DensityKind::Beta],
         log_anchors: Vec::new(),
+        family: None,
     };
     let theta = [0.3];
     let p = |z0: f64, z1: f64| {
@@ -450,7 +486,6 @@ fn a_copula_integrates_to_one_and_keeps_its_margins() {
             0.0
         }
     };
-    let n = 800;
     let (a, b) = (-12.0, 12.0);
     let h = (b - a) / n as f64;
     let wgt = |i: usize| {
@@ -474,10 +509,15 @@ fn a_copula_integrates_to_one_and_keeps_its_margins() {
     }
     let k = h * h / 9.0;
     let (mass, m0, m1) = (mass * k, m0 * k / (mass * k), m1 * k / (mass * k));
-    eprintln!("copula: mass − 1 {:.2e}, gamma mean {m0:.8}, beta mean {m1:.8}", mass - 1.0);
-    // Measured: mass − 1 = −1.44e-13, both margins' means at 1e-8 printed precision;
-    // bounds with ≥ 100× headroom on the mass.
-    assert!((mass - 1.0).abs() < 1e-11 && (m0 - 1.0).abs() < 1e-8 && (m1 - 0.3).abs() < 1e-8);
+    eprintln!(
+        "copula ({n}²): mass − 1 {:.2e}, gamma mean − 1 {:.2e}, beta mean − 0.3 {:.2e}",
+        mass - 1.0,
+        m0 - 1.0,
+        m1 - 0.3
+    );
+    assert!(
+        (mass - 1.0).abs() < mass_tol && (m0 - 1.0).abs() < mean_tol && (m1 - 0.3).abs() < mean_tol
+    );
 }
 
 /// `lognormal_mean` on a block is the multivariate log-normal of mean 1 and covariance Ω:
@@ -496,6 +536,7 @@ fn the_block_lognormal_is_the_multivariate_lognormal() {
         trunc: None,
         margins: vec![],
         log_anchors: Vec::new(),
+        family: None,
     };
     let s = DMatrix::from_fn(2, 2, |i, j| f64::ln_1p(omega[(i, j)]));
     let si = s.clone().try_inverse().unwrap();
@@ -704,6 +745,7 @@ fn measure_copula_correction_jets_cost() {
             trunc: None,
             margins: margins[..p].to_vec(),
             log_anchors: Vec::new(),
+            family: None,
         };
         let omega = DMatrix::from_fn(p, p, |i, j| if i == j { 0.09 } else { 0.01 });
         let oi = omega.clone().try_inverse().unwrap();
@@ -918,6 +960,7 @@ fn the_separable_copula_jets_are_the_generic_ones() {
             trunc: None,
             margins: mk.clone(),
             log_anchors: Vec::new(),
+            family: None,
         };
         let omega = DMatrix::from_fn(p, p, |i, j| {
             let w = |k: usize| if mk[k] == DensityKind::Beta { 0.02 } else { 0.09 };
@@ -982,9 +1025,20 @@ fn ks_stat(xs: &mut [f64], f: impl Fn(f64) -> f64) -> f64 {
 /// draw (t, log-normal) run before the truncation (found by this test: a truncated t was
 /// drawn untruncated).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn truncated_draws_follow_the_truncated_cdf() {
+    truncated_draws_pass_ks(4000);
+}
+
+/// `truncated_draws_follow_the_truncated_cdf` per PR, on 500 draws (`√n·D` has the same
+/// null law at every `n`). 4 000 draws took 341 s of the coverage run (CI, median of 7).
+#[test]
+fn truncated_draws_follow_the_truncated_cdf_on_fewer_draws() {
+    truncated_draws_pass_ks(500);
+}
+
+fn truncated_draws_pass_ks(n: usize) {
     use rand::SeedableRng;
-    let n = 4000;
     for (clause, lo, hi) in [
         ("truncated(gamma, 0.6, 1.8)", Some(0.6), Some(1.8)),
         ("truncated(gamma, -inf, 1.2)", None, Some(1.2)),
@@ -1039,7 +1093,19 @@ fn truncated_draws_follow_the_truncated_cdf() {
 /// the sign of Ω's off-diagonal.
 /// Dies under: a margin's quantile taken in another kind, or `u` read off the unscaled η.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn copula_draws_follow_their_margins() {
+    copula_draws_pass_ks(4000);
+}
+
+/// `copula_draws_follow_their_margins` per PR, on 1 000 draws. 4 000 took 218 s of the
+/// coverage run (CI, median of 7).
+#[test]
+fn copula_draws_follow_their_margins_on_fewer_draws() {
+    copula_draws_pass_ks(1000);
+}
+
+fn copula_draws_pass_ks(n: usize) {
     use rand::SeedableRng;
     let m = crate::parser::model_parser::parse_model_string(
         "[parameters]\n  theta TVCL(1.0, 0.001, 100.0)\n  theta TVV(10.0, 0.1, 1000.0)\n  \
@@ -1056,7 +1122,6 @@ fn copula_draws_follow_their_margins() {
     let l = om.clone().cholesky().unwrap().l();
     let nu = p.theta[2];
     let mut rng = rand::rngs::StdRng::seed_from_u64(2669);
-    let n = 4000;
     let mut draws = Vec::with_capacity(n);
     for _ in 0..n {
         let z = DVector::from_fn(2, |_, _| {
@@ -1080,4 +1145,146 @@ fn copula_draws_follow_their_margins() {
     eprintln!("copula: √n·D gamma {ks_cl:.3}, t {ks_v:.3}, cov {cov:.4}");
     assert!(ks_cl < 1.95 && ks_v < 1.95, "{ks_cl} {ks_v}");
     assert!(cov > 0.0, "positive Ω off-diagonal, positive dependence: {cov}");
+}
+
+/// Simulation of a non-Gaussian-family copula group (#1716): a Clayton group's draws keep
+/// the Normal margin's own N(0, ω) law and are strongly positively dependent at θ = 6, and
+/// a Student-t-copula group (the ν read from the family's θ slot, the correlation from Ω)
+/// keeps its margins and follows the sign of Ω's off-diagonal.
+/// Dies under: the family θ read from the wrong slot, the t branch not using `R`, or the
+/// family sampler not reaching the margin quantiles.
+#[test]
+fn family_copula_draws_keep_their_margins_and_dependence() {
+    use copula::{CopulaFamily, CopulaSpec};
+    use rand::SeedableRng;
+    let mk = |fam: CopulaFamily| EtaDensity {
+        kind: DensityKind::Copula,
+        etas: vec![0, 1],
+        shape_thetas: vec![0],
+        trunc: None,
+        margins: vec![DensityKind::Normal, DensityKind::Normal],
+        log_anchors: Vec::new(),
+        family: Some(CopulaSpec::Family(fam)),
+    };
+    let om = DMatrix::from_row_slice(2, 2, &[0.09, 0.04, 0.04, 0.09]);
+    let n = 4000;
+    for (fam, th) in [(CopulaFamily::Clayton, 6.0), (CopulaFamily::StudentT, 8.0)] {
+        let d = mk(fam);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1716);
+        let mut e0 = Vec::with_capacity(n);
+        let mut e1 = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut eta = vec![0.0, 0.0];
+            redraw_latents(std::slice::from_ref(&d), &om, &[th], &mut eta, &mut rng);
+            e0.push(eta[0]);
+            e1.push(eta[1]);
+        }
+        let m0 = e0.iter().sum::<f64>() / n as f64;
+        let m1 = e1.iter().sum::<f64>() / n as f64;
+        let cov = e0.iter().zip(&e1).map(|(a, b)| (a - m0) * (b - m1)).sum::<f64>() / n as f64;
+        let mut s0 = e0.clone();
+        let ks = ks_stat(&mut s0, |x| {
+            kinds::eta_cdf::<f64>(DensityKind::Normal, x, om[(0, 0)], &[]).unwrap()
+        });
+        assert!(ks < 1.95, "{fam:?}: √n·D = {ks}");
+        assert!(cov > 0.003, "{fam:?}: covariance {cov} not positive");
+    }
+}
+
+/// A Clayton copula group (#1716) with a gamma and a Gaussian margin: the correction is
+/// its definition, `−2[ln p_γ(z₁) + ln p_N(z₂) + ln c(u₁, u₂)] − (zᵀΩ⁻¹z + ln|Ω| + 2 ln 2π)`
+/// with `uₖ = Fₖ(m(zₖ))`, assembled here from the margins' own kernels and Copulas.jl-pinned
+/// `log_density`. With the family's θ at its independence point it is the two univariate
+/// corrections' sum. The separable and generic paths also agree on θ and Ω derivatives
+/// of the value, η gradient, and η Hessian.
+/// Dies under: the family's density not added, the Gaussian copula's term left in, or the
+/// family θ read from a margin's slot.
+#[test]
+fn a_clayton_group_is_its_margins_and_its_copula() {
+    use copula::CopulaFamily;
+    let omega = DMatrix::from_row_slice(2, 2, &[0.09, 0.0, 0.0, 0.04]);
+    let oi = omega.clone().try_inverse().unwrap();
+    let d = EtaDensity {
+        kind: DensityKind::Copula,
+        etas: vec![0, 1],
+        shape_thetas: vec![0],
+        trunc: None,
+        margins: vec![DensityKind::Gamma, DensityKind::Normal],
+        log_anchors: Vec::new(),
+        family: Some(copula::CopulaSpec::Family(CopulaFamily::Clayton)),
+    };
+    let mut worst = 0.0f64;
+    for (z, th) in [([0.1, -0.2], 1.7), ([-0.4, 0.15], 0.6), ([0.05, 0.3], 4.0)] {
+        let got = correction(std::slice::from_ref(&d), &z, &oi, &[th]);
+        // Seed the copula θ and the two variances. d(1/ω)/dω = −1/ω².
+        let eta = z.map(DualT::<3, f64>::from_f64);
+        let jets = |structured| {
+            correction_jets_impl(
+                std::slice::from_ref(&d),
+                &eta,
+                |i, j| {
+                    let v = oi[(i, j)];
+                    let mut g = [0.0; 3];
+                    if i == j {
+                        g[i + 1] = -v * v;
+                    }
+                    DualT { v, g }
+                },
+                |_| DualT { v: th, g: [1.0, 0.0, 0.0] },
+                true,
+                structured,
+            )
+        };
+        let (value, grad, hess) = jets(true);
+        let (want_value, want_grad, want_hess) = jets(false);
+        let hess = hess.unwrap();
+        let want_hess = want_hess.unwrap();
+        let agrees = |got: DualT<3, f64>, want: DualT<3, f64>| {
+            assert!(got.v.is_finite() && want.v.is_finite());
+            assert!((got.v - want.v).abs() <= 1e-10 * (1.0 + want.v.abs()));
+            for (lane, (got, want)) in got.g.into_iter().zip(want.g).enumerate() {
+                assert!(
+                    got.is_finite()
+                        && want.is_finite()
+                        && (got - want).abs() <= 1e-9 * (1.0 + want.abs()),
+                    "parameter derivative {lane}: {got} vs {want}"
+                );
+            }
+        };
+        agrees(value, want_value);
+        for i in 0..2 {
+            agrees(grad[i], want_grad[i]);
+            for j in 0..2 {
+                agrees(hess[i][j], want_hess[i][j]);
+            }
+        }
+        let u1 = kinds::eta_cdf::<f64>(DensityKind::Gamma, z[0].exp(), 0.09, &[]).unwrap();
+        let u2 = kinds::eta_cdf::<f64>(DensityKind::Normal, z[1], 0.04, &[]).unwrap();
+        let lc = CopulaFamily::Clayton.log_density::<f64>(&[u1, u2], &[th]);
+        let neg2 = kinds::latent_neg2_logpdf::<f64>(DensityKind::Gamma, z[0], 0.09, &[])
+            + kinds::latent_neg2_logpdf::<f64>(DensityKind::Normal, z[1], 0.04, &[]);
+        let gauss = z[0] * z[0] / 0.09
+            + z[1] * z[1] / 0.04
+            + (0.09f64 * 0.04).ln()
+            + 2.0 * std::f64::consts::TAU.ln();
+        let want = neg2 - 2.0 * lc - gauss;
+        assert!(got.is_finite() && want.is_finite(), "{got} vs {want}");
+        worst = worst.max((got - want).abs() / want.abs().max(1.0));
+    }
+    // θ = 0: independence, so the group is its two univariate corrections.
+    let z = [0.1, -0.2];
+    let indep = correction(std::slice::from_ref(&d), &z, &oi, &[0.0]);
+    let gamma = EtaDensity {
+        kind: DensityKind::Gamma,
+        etas: vec![0],
+        shape_thetas: vec![],
+        margins: vec![],
+        family: None,
+        ..d.clone()
+    };
+    let sum = correction(std::slice::from_ref(&gamma), &z, &oi, &[]);
+    assert!(indep.is_finite() && sum.is_finite());
+    worst = worst.max((indep - sum).abs() / sum.abs().max(1.0));
+    eprintln!("Clayton group correction: worst relative {worst:.2e}");
+    assert!(worst < 1e-12, "{worst:e}");
 }

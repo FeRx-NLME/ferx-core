@@ -942,6 +942,13 @@ pub(crate) fn optimize_trust_region_seeded(
     clamp_to_bounds(&mut x0, &bounds);
 
     let mut warnings = Vec::new();
+    if options.trust_region_hessian == crate::types::TrustRegionHessian::Bhhh {
+        warnings.push(
+            "trust_region_hessian = bhhh is retired (#2975): the trust region's model is the exact \
+             Hessian (finite-difference where that is out of scope), as under `auto`."
+                .to_string(),
+        );
+    }
 
     let n_subj = population.subjects.len();
     let n_eta = model.n_eta;

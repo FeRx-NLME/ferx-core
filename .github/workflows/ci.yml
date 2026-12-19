@@ -1,10 +1,12 @@
 name: CI
 
 on:
+  # `release-*` (#3616): a release branch takes fixes by PR, so it needs the same gates
+  # as `main`; the `release-protection` ruleset requires them there.
   push:
-    branches: [main]
+    branches: [main, 'release-*']
   pull_request:
-    branches: [main]
+    branches: [main, 'release-*']
   # The merge queue on `main` (#2042). Two PRs, each green against the `main` it was
   # opened on and with no textual conflict, broke `main` together twice (#1768 × #1746,
   # #1957 × #1925): the `main-protection` ruleset does not require a PR to be up to date,
@@ -92,6 +94,11 @@ jobs:
   endpoints:
     name: Tests + coverage (TTE/CTMM endpoints ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
+    # The time budget (#3665, AGENTS.md "CI time budget"): an endpoints shard takes
+    # 10-20 min, so one still running at 45 min carries a test that belongs in the
+    # slow tier. It is killed and reports `cancelled`, which reddens the required
+    # check below, rather than holding every PR for 100 min.
+    timeout-minutes: 45
     strategy:
       # Every shard reports, like `--no-fail-fast` within one.
       fail-fast: false
@@ -144,9 +151,13 @@ jobs:
       # `ci,markov,nn` — that the retired `Tests (debug-assertions)` job's second
       # command existed for, so the guards in `src/survival`, `src/markov`,
       # `src/categorical` and `src/nn` are live exactly here (#1248, folding #344).
-      - name: Generate TTE/CTMM endpoint coverage report
+      - name: Runner
+        run: nproc; lscpu | sed -n 1,20p; free -g
+
+      - name: Build, test and write the coverage report (TTE/CTMM endpoint shard)
         env:
           FERX_REQUIRE_DEBUG_ASSERTIONS: "1"
+          RAYON_NUM_THREADS: "0"  # see the same line on `coverage-pr`
         run: python3 tools/ci-test-shard.py run endpoints ${{ matrix.shard }} ${{ strategy.job-total }} --lib-parts 4 --output lcov.info -- --no-default-features --features ci,markov,nn --profile ci-cov
 
       - uses: actions/upload-artifact@v7
@@ -177,7 +188,7 @@ jobs:
       - name: Every test shard passed
         if: needs.endpoints.result != 'success'
         run: |
-          echo "::error::a \`Tests + coverage (TTE/CTMM endpoints k/N)\` shard ended '${{ needs.endpoints.result }}' — see that job's log"
+          echo "::error::a \`Tests + coverage (TTE/CTMM endpoints k/N)\` shard ended '${{ needs.endpoints.result }}' — see that job's log (a shard killed at its timeout-minutes reports 'cancelled'; AGENTS.md, CI time budget)"
           exit 1
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -511,6 +522,11 @@ jobs:
   coverage-pr:
     name: Tests + coverage (core ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
+    # The time budget (#3665, AGENTS.md "CI time budget"): a core shard takes
+    # 10-20 min, so one still running at 45 min carries a test that belongs in the
+    # slow tier. It is killed and reports `cancelled`, which reddens the required
+    # check below, rather than holding every PR for 100 min.
+    timeout-minutes: 45
     strategy:
       # Every shard reports, like `--no-fail-fast` within one.
       fail-fast: false
@@ -540,7 +556,15 @@ jobs:
         with:
           tool: cargo-llvm-cov
 
-      - name: Generate fast coverage report
+      - name: Runner
+        # The runner's width, CPU and memory, for reading the shard's times: the same
+        # tests have run up to 3.6x apart on two runners (#3665).
+        run: nproc; lscpu | sed -n 1,20p; free -g
+
+      # Builds the instrumented workspace, runs this shard's tests and writes its lcov
+      # file. The log folds into `build` / `tests` / `report` groups and the job summary
+      # gets the phase times and any binary that outgrew its weight (`run`'s docstring).
+      - name: Build, test and write the coverage report (core shard)
         # Fast tier only: `--features ci` (no `slow-tests`, no `survival`). This
         # both RUNS the base suite and is the per-PR patch gate; the full
         # `ci,slow-tests` run is nightly (the `coverage` job above) and the
@@ -582,8 +606,17 @@ jobs:
         # every guard dead, which is the shape of #344 all over again. Set it on the
         # jobs that build `ci-cov` and nowhere else: every other job legitimately runs
         # with the guards off, and arming it there fails them for doing the right thing.
+        #
+        # `RAYON_NUM_THREADS: "0"` overrides the workflow's `1` here (#3665). Since #2800 an
+        # unpinned `fit()` runs on ONE process-wide pool sized by that variable, so at `1`
+        # every fit of a test binary queued on a single worker while libtest's other threads
+        # waited: `eta_density_fit` used one core of four for 1150 s. `0` is the engine
+        # default (cores minus one) for the fit pool and the core count for Rayon's own pool.
+        # One pool per process still holds, so this adds no N x N oversubscription. The
+        # nightly and slow jobs keep `1`.
         env:
           FERX_REQUIRE_DEBUG_ASSERTIONS: "1"
+          RAYON_NUM_THREADS: "0"
         # The planner IS the step's command, so its exit status is the step's. Inlined
         # as `cargo … $(planner)` a planner error was swallowed and cargo ran with no
         # target arguments, i.e. its default targets — green, wrong suite (#2168).
@@ -616,7 +649,7 @@ jobs:
       - name: Every test shard passed
         if: needs.coverage-pr.result != 'success'
         run: |
-          echo "::error::a \`Tests + coverage (core k/N)\` shard ended '${{ needs.coverage-pr.result }}' — see that job's log"
+          echo "::error::a \`Tests + coverage (core k/N)\` shard ended '${{ needs.coverage-pr.result }}' — see that job's log (a shard killed at its timeout-minutes reports 'cancelled'; AGENTS.md, CI time budget)"
           exit 1
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8

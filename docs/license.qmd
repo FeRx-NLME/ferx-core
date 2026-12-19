@@ -15,7 +15,7 @@ LGPL-3.0-or-later; and the `ferx` binary links both, plus third-party code.
 | `ferx-search` (modelsearch, covsearch, iivsearch, iovsearch, ruvsearch, allometry, amd, globalsearch) | LGPL-3.0-or-later | `crates/ferx-search/COPYING.LESSER`, `COPYING`, `NOTICE` |
 | The `ferx` binary | MIT and LGPL parts, plus third-party notices | `ferx --licenses` |
 | `data/mbma_naproxen.csv` (test data only) | CC BY-NC 4.0 | `data/mbma_naproxen.LICENSE` |
-| `tests/data/mbma_canakinumab/mbma_canakinumab.csv` (test data only) | CC BY-NC-ND 4.0, included by the authors' permission | `tests/data/mbma_canakinumab/NOTICE.md` |
+| `tests/data/mbma_canakinumab/mbma_canakinumab.csv` (test data only) | CC BY-NC-ND 4.0, included by the authors' permission, which covers ferx-core and the ferx R package only (not forks or mirrors) | `tests/data/mbma_canakinumab/NOTICE.md` |
 
 The root `LICENSE` file states the same split. Everything under
 `crates/ferx-search` is LGPL, including its tests and test fixtures. The

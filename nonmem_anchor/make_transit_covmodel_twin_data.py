@@ -6,7 +6,8 @@ predictions, so DV is a placeholder. Writes two copies of the same records:
 
   transit_covmodel_twin.csv       NONMEM keying: dose CMT 1 (first transit compartment),
                                   observations CMT 5 (central of the explicit chain)
-  transit_covmodel_twin_ferx.csv  ferx keying: dose CMT 1, observations CMT 1
+  transit_covmodel_twin_ferx.csv  ferx keying: dose CMT 1, observations CMT 2 (central of
+                                  `two_cpt_transit`, whose CMT 1 is the depot; #3621)
 
 Eight subjects, WT in {45, 62, 85, 110} x FORM in {0, 1}, SEX alternating. FORM = 1 is a
 slow formulation (MTT x 20, KTR = 0.1 h^-1), which puts every FORM = 1 subject in the
@@ -48,4 +49,4 @@ if __name__ == "__main__":
     with open("transit_covmodel_twin.csv", "w") as f:
         f.write(rows(5))
     with open("transit_covmodel_twin_ferx.csv", "w") as f:
-        f.write(rows(1))
+        f.write(rows(2))

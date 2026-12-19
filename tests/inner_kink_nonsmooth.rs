@@ -234,7 +234,10 @@ fn the_non_iov_solve_runs_the_stall_escape_by_default_for_a_kinked_model() {
 /// two arms stop at different θ, so the sign of the gap followed the outer step (−3.96 on
 /// Linux, +0.271 on macOS). The kicked fit carries #833's warning on subject 17 (cold re-solve
 /// 8.51 worse on Linux, 10.01 on macOS); it is expected and not asserted.
+/// Slow tier: three fits, 80 s of the coverage run (CI, median of 7). The default kicks are
+/// pinned per PR by `the_stall_escape_and_the_kicks_are_on_by_default_for_a_kinked_model`.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn an_estimating_fit_reports_the_kicked_ebes() {
     let est = fit_with("bfgs", "  inner_kick = true\n  maxiter = 1\n");
     let at_est = |m: String| at(m, &est);
@@ -283,9 +286,15 @@ fn not_stationary(fit: &ferx_core::FitResult) -> Option<String> {
 /// analytic gradient clears the same stalls and warns of nothing. Each driver has its own copy of
 /// the stall exit (`dense_bfgs_run`, `lbfgs_run`), so both run; this fixture takes the IOV solve
 /// (`find_ebe_iov_seeded`). Measured: both drivers name exactly `(14, 17)` under FD.
+/// Per PR only the dense driver runs (the pair took 103 s of the coverage run, CI median of
+/// 7); L-BFGS's copy is named per PR on the non-IOV solve
+/// (`a_non_iov_stall_the_escape_did_not_clear_is_named_in_a_warning`), and both run under
+/// `slow-tests`.
 #[test]
 fn a_stall_the_escape_did_not_clear_is_named_in_a_warning() {
-    for driver in ["bfgs", "lbfgs"] {
+    let drivers: &[&str] =
+        if cfg!(feature = "slow-tests") { &["bfgs", "lbfgs"] } else { &["bfgs"] };
+    for &driver in drivers {
         let named = |extra: &str| {
             not_stationary(&fit_with(driver, &format!("  inner_kick = true\n{extra}")))
         };
@@ -313,7 +322,10 @@ fn a_non_iov_stall_the_escape_did_not_clear_is_named_in_a_warning() {
 /// Of the 18 IOV cells probed (`bfgs`/`lbfgs` inner × SLSQP/L-BFGS/MMA × `maxiter` 1–3), this
 /// is the one where both platforms name the same subjects; SLSQP at `maxiter = 1` names `(17)`
 /// on macOS and no one on Linux.
+/// Slow tier: 247 s of the coverage run (CI, median of 7). The final re-solve's warning is
+/// named per PR by `a_trust_region_fit_names_the_stall_at_its_final_re_solve`.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn an_estimating_fit_names_the_stall_at_its_final_re_solve() {
     let extra = "  inner_kick = true\n  gradient = fd\n  maxiter = 1\n  optimizer = mma\n";
     let fit = fit_with("lbfgs", extra);

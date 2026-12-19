@@ -7276,6 +7276,19 @@ impl CompiledModel {
         &self.indiv_param_partials.derived_reads
     }
 
+    /// The covariates the model reads that cannot reach a Gaussian prediction or error
+    /// model: read only by endpoint blocks or by `[individual_parameters]` statements no
+    /// live Gaussian read reaches (#3621 review rounds 3 to 6).
+    pub(crate) fn non_gaussian_covariates(&self) -> &[String] {
+        &self.indiv_param_partials.non_gaussian_covariates
+    }
+
+    /// The `ode_template` the model was written with (`one_cpt_oral`), `None` for a model
+    /// written as `pk`, `[odes]` or an algebraic prediction (#3621).
+    pub(crate) fn ode_template_name(&self) -> Option<&str> {
+        self.indiv_param_partials.ode_template_name.as_deref()
+    }
+
     /// `(derived column, name)` for each `[derived]` read only the data can resolve
     /// (#3445): the names `check_derived_names` looks up in the population.
     pub(crate) fn derived_data_names(&self) -> &[(String, String)] {
@@ -8121,6 +8134,22 @@ pub enum CovarianceStatus {
     SirFallback,
 }
 
+/// `[fit_options] trust_region_hessian` (#3638). Since #2975 the `trust_region` outer optimizer
+/// has one model: the exact adjoint Hessian where it is served, the finite-difference Hessian of
+/// the same objective where it is not. `Auto` and `Exact` select that solver; `Bhhh` is retired
+/// (it is accepted, selects the same solver and adds a warning). Kept so existing model files and
+/// callers still parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrustRegionHessian {
+    /// Retired by #2975: the BHHH outer-product model no longer exists.
+    Bhhh,
+    /// The exact Hessian (finite-difference where out of scope): what every value now selects.
+    Exact,
+    /// The same as [`TrustRegionHessian::Exact`] (default).
+    #[default]
+    Auto,
+}
+
 /// What to do when the covariance step produces a non-positive-definite Hessian.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CovarianceFallback {
@@ -8340,6 +8369,12 @@ pub enum WarningCode {
     /// One or more parameter pairs are highly correlated in the covariance —
     /// over-parameterization / non-identifiability.
     HighCorrelation,
+    /// One or more combinations of log-scaled THETAs have a standard error above 1 on the
+    /// log scale in the covariance: the data do not determine them to within a factor of
+    /// `e` (#3657). Names the THETAs that make up each such combination and the remedies
+    /// (fix, reparameterize, replace a fast process by its limit, or change the design).
+    /// Distinct from [`WarningCode::InflatedRse`], which grades each THETA alone.
+    PracticallyUnidentifiable,
     /// Dataset-quality issue (missing DV, ADDL/II, non-positive DV, …).
     DataQuality,
     /// Omega structure caveat (a block pairing ETAs with no closed-form
@@ -8454,6 +8489,7 @@ impl WarningCode {
             WarningCode::EbeNotStationary => "ebe_not_stationary",
             WarningCode::InflatedRse => "inflated_rse",
             WarningCode::HighCorrelation => "high_correlation",
+            WarningCode::PracticallyUnidentifiable => "practically_unidentifiable",
             WarningCode::DataQuality => "data_quality",
             WarningCode::OmegaStructure => "omega_structure",
             WarningCode::GradientFallback => "gradient_fallback",
@@ -8845,6 +8881,12 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // on `data_quality`. That arm serves several unrelated inputs, so a test
         // asserting only the category asserts almost nothing — assert the token.
         (WarningSeverity::Warning, WarningCode::DataQuality)
+    } else if lower.contains("w_obs_cmt_unread") || lower.contains("w_obs_cmt_not_predicted") {
+        // #3621: the mirror of `w_per_cmt_unmatched` — observations on several
+        // compartments predicted by one output, or on a `pk` compartment the closed form
+        // does not predict. A token arm for the same reason, and
+        // `DataQuality` for the same reason: the advice is about what the dataset holds.
+        (WarningSeverity::Warning, WarningCode::DataQuality)
     } else if lower.starts_with("w_covariate_missing") {
         // #2041: a covariate column with no value for some subjects. A token arm
         // ahead of every prose arm, because the message interpolates the
@@ -8989,6 +9031,8 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // claims it first, by arm order. Anchoring this one at the start is not what keeps
         // it out (#2402 review r2).
         (WarningSeverity::Warning, WarningCode::BoundaryEstimate)
+    } else if lower.starts_with("practically unidentifiable") {
+        (WarningSeverity::Warning, WarningCode::PracticallyUnidentifiable)
     } else if lower.contains("relative standard error") {
         (WarningSeverity::Warning, WarningCode::InflatedRse)
     } else if lower.contains("highly correlated") {
@@ -11329,6 +11373,8 @@ pub struct FitOptions {
     /// No effect since #2975: `optimizer = trust_region` solves its subproblem exactly on the
     /// exact Hessian's eigenbasis. Kept so existing model files and callers still parse.
     pub steihaug_max_iters: Option<usize>,
+    /// Retained #3638 option; see [`TrustRegionHessian`]. Default [`TrustRegionHessian::Auto`].
+    pub trust_region_hessian: TrustRegionHessian,
     /// Use detected mu-referencing to centre ETA starting points (default `true`).
     pub mu_referencing: bool,
     /// Rayon worker threads for the per-subject parallel loops. `None` / `Some(0)`: the
@@ -11561,6 +11607,7 @@ impl Default for FitOptions {
             npde_seed: None,
             npde_match: None,
             steihaug_max_iters: None,
+            trust_region_hessian: TrustRegionHessian::Auto,
             mu_referencing: true,
             threads: None,
             n_starts: 1,
@@ -12762,6 +12809,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "outer_xtol",
             "outer_ftol",
             "steihaug_max_iters",
+            "trust_region_hessian",
             "global_search",
             "global_maxeval",
             "stagnation_guard",
@@ -12784,6 +12832,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "outer_xtol",
             "outer_ftol",
             "steihaug_max_iters",
+            "trust_region_hessian",
             "global_search",
             "global_maxeval",
             "stagnation_guard",
@@ -12807,6 +12856,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "outer_xtol",
             "outer_ftol",
             "steihaug_max_iters",
+            "trust_region_hessian",
             "global_search",
             "global_maxeval",
             "stagnation_guard",
@@ -12839,6 +12889,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "outer_xtol",
             "outer_ftol",
             "steihaug_max_iters",
+            "trust_region_hessian",
             "global_search",
             "global_maxeval",
             "stagnation_guard",

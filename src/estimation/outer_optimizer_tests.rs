@@ -3126,7 +3126,7 @@ fn test_slsqp_moves_on_mu_referenced_two_cpt_oral_cov() {
 
 /// Drives the `Optimizer::Bfgs` branch of `optimize_population` for a few
 /// outer iterations. Exercises `optimize_bfgs`, `bfgs_update`, and
-/// `backtracking_line_search_warm` end-to-end on a tiny 1-cpt IV problem
+/// `backtracking_line_search_probing` end-to-end on a tiny 1-cpt IV problem
 /// without running to convergence (fast, Tier-1).
 #[test]
 fn bfgs_optimizer_runs_and_improves_ofv() {
@@ -11833,6 +11833,22 @@ fn identity_theta_scales_exact_arm() {
         (vec![(0, 1e-3)], 0),
         "scaled by the derivatives: no check"
     );
+    // A free θ whose bounds coincide is no candidate: its neighbour is still decided by the
+    // exact arm, which is asked about the neighbour alone (#3689 review).
+    let pinned = identity_theta_scales(
+        &[-0.01, 1e-3],
+        &[-0.01, -1.0],
+        &[-0.01, 1.0],
+        |_| false,
+        || 50.0,
+        |c: &[usize]| {
+            assert_eq!(c, [1]);
+            Some(vec![(0.0, 205.0)])
+        },
+        |_, _| true,
+        never,
+    );
+    assert_eq!(pinned, vec![(1, 1e-3)]);
     // Falls back to the probes: a quadratic with its minimizer at θ₀ is scaled.
     let f = quadratic_probe(&[1e-3], &[1e-3], 1e6, 1.0, 50.0);
     for (label, answer) in [
@@ -12177,11 +12193,16 @@ fn preflight_scales_a_near_zero_volume_theta_but_not_a_near_zero_slope() {
     );
 }
 
-/// The pre-flight reads the #2159 decision off exact derivatives — the adjoint gradient
-/// and the R-matrix's candidate block — and runs no probe re-solve when every subject is
-/// served; the probes, switched on alone, reach the same decisions on both of the issue's
-/// fixtures. The count is the regression guard: two population inner solves per candidate
-/// made the pre-flight grow with the θ count (a 1317-θ network spent 78% of its fit there).
+/// The pre-flight reads the #2159 decision off the exact gradient and its difference, and runs
+/// no probe re-solve when every subject is served; the probes, switched on alone, reach the same
+/// decisions on both of the issue's fixtures. The count is the regression guard: two cold
+/// population inner solves per candidate made the pre-flight grow with the θ count (a 1317-θ
+/// network spent 78% of its fit there).
+///
+/// `TVV_S` started at 2e-5 tells the two routes apart (#3619): the curvature at θ₀ is small
+/// enough that the Newton step exceeds 10·|θ₀|, while the probes' quadratic over ±½|θ₀| still
+/// has its minimizer inside. A curvature differenced over the probes' spacing, or the probes
+/// themselves, would scale it.
 #[test]
 fn preflight_decides_identity_scales_from_exact_derivatives_without_probe_solves() {
     use crate::estimation::outer_optimizer::{IDENTITY_EXACT_OFF, IDENTITY_PROBE_SOLVES};
@@ -12189,21 +12210,21 @@ fn preflight_decides_identity_scales_from_exact_derivatives_without_probe_solves
     use crate::read_nonmem_csv;
     use std::path::Path;
 
-    let opts = FitOptions {
-        method: EstimationMethod::FoceI,
+    let opts = |method| FitOptions {
+        method,
         interaction: true,
         optimizer: Optimizer::Bobyqa,
         threads: Some(1),
         ..FitOptions::default()
     };
-    let preflight = |model: &CompiledModel, pop: &Population, exact_off: bool| {
+    let preflight = |model: &CompiledModel, pop: &Population, method, exact_off: bool| {
         IDENTITY_EXACT_OFF.with(|c| c.set(exact_off));
         IDENTITY_PROBE_SOLVES.with(|c| c.set(0));
         let scales = freeze_flat_thetas(
             model,
             pop,
             &model.default_params,
-            &opts,
+            &opts(method),
             &OuterFdDeclineLog::new(pop.subjects.len()),
             true,
             false,
@@ -12224,14 +12245,20 @@ fn preflight_decides_identity_scales_from_exact_derivatives_without_probe_solves
     }
     let cov_pop = read_nonmem_csv(Path::new("data/two_cpt_oral_cov.csv"), None, None)
         .expect("two_cpt_oral_cov data loads");
-    for (label, model, pop, want, candidates) in [
-        ("warfarin TVV_S", &warfarin, &warfarin_pop, vec![(1, 1e-5)], 1),
-        ("two_cpt_oral_cov slopes", &cov, &cov_pop, vec![], 2),
+    let mut far = parse_model_string(NEAR_ZERO_V_WARFARIN).expect("model parses");
+    far.default_params.theta[1] = 2e-5;
+    let (focei, laplace) = (EstimationMethod::FoceI, EstimationMethod::Laplace);
+    let scaled = vec![(1, 1e-5)];
+    for (label, model, pop, method, want, want_probed, candidates) in [
+        ("warfarin TVV_S", &warfarin, &warfarin_pop, focei, scaled.clone(), scaled, 1),
+        ("two_cpt_oral_cov slopes", &cov, &cov_pop, focei, vec![], vec![], 2),
+        ("TVV_S at 2e-5, FOCEI", &far, &warfarin_pop, focei, vec![], vec![(1, 2e-5)], 1),
+        ("TVV_S at 2e-5, Laplace", &far, &warfarin_pop, laplace, vec![], vec![(1, 2e-5)], 1),
     ] {
-        let (exact, exact_solves) = preflight(model, pop, false);
-        let (probed, probe_solves) = preflight(model, pop, true);
+        let (exact, exact_solves) = preflight(model, pop, method, false);
+        let (probed, probe_solves) = preflight(model, pop, method, true);
         assert_eq!(exact, want, "{label}: exact rule");
-        assert_eq!(probed, want, "{label}: probes");
+        assert_eq!(probed, want_probed, "{label}: probes");
         assert_eq!(exact_solves, 0, "{label}: the exact rule re-solved");
         assert_eq!(probe_solves, 2 * candidates, "{label}: two probes per candidate");
     }
@@ -12242,7 +12269,8 @@ fn preflight_decides_identity_scales_from_exact_derivatives_without_probe_solves
 /// difference of the penalized objective with the EBEs re-solved (tight, warm from the
 /// start's modes) at every point. On the issue's warfarin volume, and on
 /// `two_cpt_oral_cov` with one exponent under a tight prior (the penalties' gradient and
-/// curvature both enter) and one without.
+/// curvature both enter) and one without, under FOCEI; and on the volume again under Laplace
+/// with inter-occasion variability, the fit #3619 is about.
 #[test]
 fn identity_exact_derivatives_match_fd_of_the_probed_objective() {
     use crate::parser::model_parser::parse_model_string;
@@ -12256,29 +12284,45 @@ fn identity_exact_derivatives_match_fd_of_the_probed_objective() {
             "theta THETA_WT(0.001, -5.0, 5.0) prior(0.0012, rse = 10%)",
         )
         .replace("theta THETA_CRCL(0.3, 0.01, 5.0)", "theta THETA_CRCL(0.001, -5.0, 5.0)");
-    let opts = FitOptions {
-        method: EstimationMethod::FoceI,
-        interaction: true,
-        optimizer: Optimizer::Bobyqa,
-        threads: Some(1),
-        ..FitOptions::default()
-    };
+    let iov_src = std::fs::read_to_string("examples/warfarin_iov.ferx")
+        .expect("example reads")
+        .replace("theta TVV(10.0, 0.1, 500.0)", "theta TVV(1e-05, -0.0005, 0.0005)")
+        .replace("V  = TVV  * exp", "V  = TVV / 1e-6 * exp");
     let mut worst = (0.0f64, 0.0f64);
     // The FD step per fixture: small against the volume's own size (2% of 1e-5), and for
     // the O(1) exponents large enough that the second difference (f″·h² ≈ 4e-5 for
     // THETA_CRCL) clears the inner solve's 1e-10 tolerance by orders of magnitude.
-    for (label, src, data, candidates, h) in [
-        ("warfarin TVV_S", NEAR_ZERO_V_WARFARIN.to_string(), "data/warfarin.csv", vec![1], 2e-7),
+    let (focei, laplace) = (EstimationMethod::FoceI, EstimationMethod::Laplace);
+    let warfarin = NEAR_ZERO_V_WARFARIN.to_string();
+    for (label, src, (data, occ), method, candidates, h) in [
+        ("warfarin TVV_S", warfarin, ("data/warfarin.csv", None), focei, vec![1], 2e-7),
         (
             "two_cpt_oral_cov, prior on THETA_WT",
             cov_src,
-            "data/two_cpt_oral_cov.csv",
+            ("data/two_cpt_oral_cov.csv", None),
+            focei,
             vec![5, 6],
             1e-3,
         ),
+        (
+            "warfarin_iov TVV, Laplace",
+            iov_src,
+            ("data/warfarin_iov.csv", Some("OCC")),
+            laplace,
+            vec![1],
+            2e-7,
+        ),
     ] {
+        let opts = FitOptions {
+            method,
+            interaction: true,
+            optimizer: Optimizer::Bobyqa,
+            threads: Some(1),
+            ..FitOptions::default()
+        };
         let model = parse_model_string(&src).expect("model parses");
-        let pop = read_nonmem_csv(Path::new(data), None, None).expect("data loads");
+        assert_eq!(model.n_kappa > 0, occ.is_some(), "{label}: the occasions are live");
+        let pop = read_nonmem_csv(Path::new(data), None, occ).expect("data loads");
         let n = pop.subjects.len();
         let params = model.default_params.clone();
         let PackedStart { packed: x, .. } = pack_with_bounds(&params);
@@ -12347,13 +12391,14 @@ fn identity_exact_derivatives_match_fd_of_the_probed_objective() {
         }
     }
     eprintln!("worst relative error: slope {:.2e}, curvature {:.2e}", worst.0, worst.1);
-    // Measured worst on Linux: slope 9.2e-7 (TVV_S) and curvature 1.6e-5 (THETA_CRCL). The
-    // exact side now sits at the modes it reconverges itself, at the covariance tolerance
-    // (`cov_inner_tol`, the fit's `inner_tol` = 1e-5 here), against FD re-solved at 1e-10;
-    // at modes solved to 1e-10 the curvature agreed to 2.8e-6. ~10× / ~6× headroom.
-    // THETA_WT's curvature is the prior's 2/sd² = 1.39e8 to 6e-12, so a dropped penalty
-    // Hessian misses by ~100%.
-    assert!(worst.0 < 1e-5 && worst.1 < 1e-4, "{worst:?}");
+    // Measured worst on Linux: slope 1.7e-6 (TVV, IOV) and curvature 1.2e-4 (THETA_CRCL). The
+    // curvature is a difference of gradients at modes the route reconverges itself, at the
+    // covariance tolerance (`cov_inner_tol`, the fit's `inner_tol` = 1e-5 here), against FD
+    // re-solved at 1e-10. Its step of 0.5% of θ sits between that tolerance (2.2e-4 on
+    // THETA_CRCL at 0.1%) and truncation (8.5e-4 on TVV_S at 2%; both macOS). The decision it
+    // feeds is a factor of 10 on |f′/f″|. ~6× / ~4× headroom. THETA_WT's curvature is the
+    // prior's 2/sd² = 1.39e8, so a dropped penalty Hessian misses by ~100%.
+    assert!(worst.0 < 1e-5 && worst.1 < 5e-4, "{worst:?}");
 }
 
 /// The exact route declines, and the pre-flight probes instead, wherever its two
@@ -12367,7 +12412,9 @@ fn identity_exact_derivatives_match_fd_of_the_probed_objective() {
 /// - a cancelled fit, before any subject is recorded (counted).
 ///
 /// The default fit, warm-started at the converged modes, is served, so each decline is its
-/// gate, not the fixture.
+/// gate, not the fixture. It sweeps every subject three times, at θ₀ and on either side: the
+/// gradient kernels the fit needs anyway. One sweep would be the R-matrix's, whose kernels set
+/// the peak memory of a Laplace fit with IOV (#3619).
 #[test]
 fn exact_candidate_derivatives_decline_off_the_mode_and_when_switched_off() {
     use crate::estimation::covariance::{exact_candidate_derivatives, SUBJECT_SWEEP_WATCH};
@@ -12405,7 +12452,15 @@ fn exact_candidate_derivatives_decline_off_the_mode_and_when_switched_off() {
     let at = |opts: &FitOptions, warm: &[DVector<f64>]| {
         exact_candidate_derivatives(&model, &pop, &params, &x, warm, opts, &[1])
     };
-    assert!(at(&base, &modes).is_some(), "the default fit is served");
+    let key = &params as *const ModelParameters as usize;
+    let swept = |opts: &FitOptions| {
+        *SUBJECT_SWEEP_WATCH.lock().unwrap() = Some((key, 0));
+        let got = at(opts, &modes);
+        (got, SUBJECT_SWEEP_WATCH.lock().unwrap().take().map_or(0, |(_, n)| n))
+    };
+    let (served, n) = swept(&base);
+    assert!(served.is_some(), "the default fit is served");
+    assert_eq!(n, 3 * pop.subjects.len(), "one gradient sweep at θ₀ and one on either side");
     let starved = FitOptions { inner_maxiter: 1, ..base.clone() };
     assert!(at(&starved, &off_mode).is_none(), "unconverged modes decline");
     let off = FitOptions { analytic_cov_hessian: false, ..base.clone() };
@@ -12413,12 +12468,58 @@ fn exact_candidate_derivatives_decline_off_the_mode_and_when_switched_off() {
     let flag = crate::cancel::CancelFlag::new();
     flag.cancel();
     let cancelled = FitOptions { cancel: Some(flag), ..base.clone() };
-    let key = &params as *const ModelParameters as usize;
-    *SUBJECT_SWEEP_WATCH.lock().unwrap() = Some((key, 0));
-    let got = at(&cancelled, &modes);
-    let swept = SUBJECT_SWEEP_WATCH.lock().unwrap().take().map_or(0, |(_, n)| n);
+    let (got, n) = swept(&cancelled);
     assert!(got.is_none(), "a cancelled fit declines");
-    assert_eq!(swept, 0, "a cancelled fit records no subject");
+    assert_eq!(n, 0, "a cancelled fit records no subject");
+}
+
+/// The curvature's difference stays inside the θ's box (#3619): `TVV_S` starts 0.1% from its
+/// outward bound, under the step of 0.5%, and the model doubles the volume from 0.15% past the
+/// start. Cut at the bound, the step reads the plain model's curvature; with the bound out of
+/// the way the same step crosses the jump and does not. Once per bound: the lower one on the
+/// mirrored model, `V = −TVV_S / 1e-6` (a positive lower bound would pack the θ as a log).
+#[test]
+fn the_candidate_curvature_step_stays_inside_the_box() {
+    use crate::estimation::covariance::exact_candidate_derivatives;
+    use crate::parser::model_parser::parse_model_string;
+    use crate::read_nonmem_csv;
+    use std::path::Path;
+
+    const VOLUME: &str = "  V  = TVV_S / 1e-6 * exp(ETA_V)";
+    assert!(NEAR_ZERO_V_WARFARIN.contains(VOLUME));
+    let pop =
+        read_nonmem_csv(Path::new("data/warfarin.csv"), None, None).expect("warfarin data loads");
+    let opts = FitOptions {
+        method: EstimationMethod::FoceI,
+        interaction: true,
+        threads: Some(1),
+        ..FitOptions::default()
+    };
+    let curvature = |volume: &str, start: f64, (lower, upper): (f64, f64)| {
+        let mut model = parse_model_string(&NEAR_ZERO_V_WARFARIN.replace(VOLUME, volume))
+            .expect("model parses");
+        let params = &mut model.default_params;
+        (params.theta[1], params.theta_lower[1], params.theta_upper[1]) = (start, lower, upper);
+        let (params, n) = (&model.default_params, pop.subjects.len());
+        let (x, warm) = (pack_params(params), vec![DVector::zeros(model.n_eta); n]);
+        let d = exact_candidate_derivatives(&model, &pop, params, &x, &warm, &opts, &[1]);
+        d.expect("every subject is served")[0].1
+    };
+    let open = (-5e-4, 5e-4);
+    for (side, v, past, start, cut_box) in [
+        ("upper", "TVV_S", "TVV_S > 1.0015e-05", 1e-5, (-5e-4, 1.001e-5)),
+        ("lower", "(0 - TVV_S)", "TVV_S < -1.0015e-05", -1e-5, (-1.001e-5, 5e-4)),
+    ] {
+        let volume = format!("V = {v} / 1e-6 * exp(ETA_V)");
+        let jump = format!("  if ({past}) {{\n    V = 2 * {v} / 1e-6 * exp(ETA_V)\n  }} else {{\n    {volume}\n  }}");
+        let plain = curvature(&format!("  {volume}"), start, open);
+        let rel = |c: f64| (c - plain).abs() / plain.abs();
+        let cut = rel(curvature(&jump, start, cut_box));
+        let crossed = rel(curvature(&jump, start, open));
+        eprintln!("{side}: curvature off the plain model's: cut {cut:.2e}, crossed {crossed:.2e}");
+        assert!(cut < 0.05, "{side}: cut at the bound: {cut}");
+        assert!(crossed > 1.0, "{side}: the fixture can fail: {crossed}");
+    }
 }
 
 /// Under an NN smoothness penalty the exact route declines to the probes: that penalty's
@@ -13183,13 +13284,14 @@ fn non_iov_model_is_handed_eta_hat_alone() {
         ("gn", WarmAnchor::FirstPass, gn_first_trial),
     ];
     for (label, anchor, run) in runs {
-        // NLopt predicts a BSV-only model's next start (#2549); the other two do not.
+        // NLopt and the built-in BFGS (its line-search probes, #3638) predict a BSV-only model's
+        // next start (#2549); Gauss-Newton does not.
         let counts = assert_next_pass_starts_at_previous_mode_or_prediction(
             label,
             fixture(),
             anchor,
             run,
-            label == "nlopt",
+            label != "gn",
         );
         assert_eq!(counts, WarmCounts { iov: 0, plain: 3 }, "warfarin {label}");
     }
@@ -14458,6 +14560,60 @@ fn a_genuine_unprofiled_plateau_stays_converged_after_one_leg() {
     assert_eq!(legs.len(), 1, "one leg settles a genuine stop: {legs:?}");
     assert!(legs[0].gain <= UNPROFILED_VERIFY_GAIN, "{legs:?}");
     assert!((with.ofv - without.ofv).abs() < 1e-6, "{} vs {}", with.ofv, without.ofv);
+}
+
+/// A leg from a genuine optimum ends at its first point: warfarin FOCEI / L-BFGS, the
+/// fixture above, whose leg gains nothing. The BHHH prediction there is far below
+/// [`UNPROFILED_LEG_SETTLED_PREDICTION`], so the leg scores one point instead of running
+/// its line searches at `UNPROFILED_VERIFY_INNER_TOL`, and the fit reports the same
+/// objective. Mutation (`LEG_SETTLE_OFF`): the leg runs to its own stop.
+#[test]
+fn a_leg_predicted_to_gain_nothing_ends_at_its_first_point() {
+    use crate::parser::model_parser::parse_model_file;
+    let model = parse_model_file(std::path::Path::new("examples/warfarin.ferx")).expect("model");
+    let pop = crate::read_nonmem_csv(std::path::Path::new("data/warfarin.csv"), None, None)
+        .expect("data");
+    let opts = FitOptions {
+        method: EstimationMethod::FoceI,
+        interaction: true,
+        optimizer: Optimizer::NloptLbfgs,
+        run_covariance_step: false,
+        verbose: false,
+        ..FitOptions::default()
+    };
+    let fit = |settle: bool| {
+        LEG_SETTLE_OFF.with(|o| o.set(!settle));
+        LEG_FEASIBLE_EVALS.with(|c| c.set(0));
+        let (r, legs) = with_verify_leg(true, || {
+            optimize_population(&model, &pop, &model.default_params, &opts)
+        });
+        LEG_SETTLE_OFF.with(|o| o.set(false));
+        (r, legs, LEG_FEASIBLE_EVALS.with(|c| c.get()))
+    };
+    let (settled, legs, evals) = fit(true);
+    let (ran, ran_legs, ran_evals) = fit(false);
+    eprintln!(
+        "warfarin: settled {:.10} in {evals} leg evaluation(s) {legs:?}; ran {:.10} in \
+         {ran_evals} {ran_legs:?}",
+        settled.ofv, ran.ofv
+    );
+    assert!(settled.converged, "{:?}", settled.warnings);
+    assert_eq!(legs.len(), 1, "{legs:?}");
+    assert_eq!(evals, 1, "the leg scores its first point only");
+    assert!(ran_evals > 1, "the fixture's leg must search when not settled: {ran_evals}");
+    // The leg the rule cuts short gains nothing: the two fits report one objective.
+    assert!((settled.ofv - ran.ofv).abs() < 1e-9, "{} vs {}", settled.ofv, ran.ofv);
+}
+
+/// [`leg_settles_on_prediction`]: at or below the threshold, never without a prediction or
+/// on a `NaN` one, and not at A2's worst-predicted leg (1.6e-9 predicted, 1.2e-6 gained).
+#[test]
+fn a_leg_settles_only_on_a_small_finite_prediction() {
+    assert!(leg_settles_on_prediction(Some(0.0)));
+    assert!(leg_settles_on_prediction(Some(UNPROFILED_LEG_SETTLED_PREDICTION)));
+    assert!(!leg_settles_on_prediction(Some(1.6e-9)));
+    assert!(!leg_settles_on_prediction(Some(f64::NAN)));
+    assert!(!leg_settles_on_prediction(None));
 }
 
 /// #1564: an NLopt fit runs its covariance step once, on the attempt it reports, not once per
@@ -18134,4 +18290,172 @@ fn a_mixture_takes_no_leg_pass() {
         );
         assert_eq!(*ran.borrow(), want, "mixture = {mixture}");
     }
+}
+
+// ── predicted line-search probes in the built-in BFGS loop (#3638) ───────
+
+/// `optimize_bfgs` on a fixture to convergence, with the probes' predicted starts on or off:
+/// the result and `(probes, predicted probes, reused accepted probes)`.
+fn bfgs_probe_run(
+    model: &CompiledModel, pop: &Population, opts: &FitOptions, predict: bool,
+) -> (OuterResult, (usize, usize, usize)) {
+    let opts = FitOptions { outer_maxiter: 60, ..opts.clone() };
+    let _off = (!predict).then(ProbePredictOff::new);
+    BFGS_PROBE_STATS.with(|c| c.set((0, 0, 0)));
+    let declines = OuterFdDeclineLog::new(pop.subjects.len());
+    let result = optimize_bfgs(model, pop, &model.default_params, &opts, &declines, None);
+    (result, BFGS_PROBE_STATS.with(|c| c.get()))
+}
+
+/// Where the warm-start predictor serves, the probes start from a prediction and the
+/// gradient pass reuses the accepted probe's modes; the `Optimizer::Bfgs` fit lands where the
+/// old path does. (`bfgs_gradient_pass_starts_at_the_accepted_probes_modes` covers L-BFGS.)
+#[test]
+fn bfgs_line_search_predicts_probes_and_reuses_the_accepted_one() {
+    for (src, label) in [
+        (include_str!("../../examples/warfarin.ferx"), "closed form"),
+        (include_str!("../../examples/warfarin_ode.ferx"), "ode"),
+    ] {
+        let (model, pop, opts) = load_iov_fixture(src, "data/warfarin.csv", 12);
+        let opts = FitOptions { method: EstimationMethod::FoceI, interaction: true, ..opts };
+        assert_eq!(model.n_kappa, 0, "{label}: fixture precondition");
+        let (old, old_stats) = bfgs_probe_run(&model, &pop, &opts, false);
+        let (new, (probes, predicted, reused)) = bfgs_probe_run(&model, &pop, &opts, true);
+        assert_eq!(old_stats.1 + old_stats.2, 0, "{label}: the switch off predicts nothing");
+        assert!(old.converged && new.converged, "{label}: {:?} {:?}", old.warnings, new.warnings);
+        // A converging last iteration stops before its line search, so it runs no probe; and
+        // a probe has no prediction while the incumbent has no mode response.
+        assert!(probes + 1 >= new.n_iterations, "{label}: a probe per accepted step at least");
+        assert!(predicted > 0 && predicted <= probes, "{label}: predicted {predicted} of {probes}");
+        assert!(reused > 0 && reused <= new.n_iterations, "{label}: reused {reused}");
+        assert!(
+            (old.ofv - new.ofv).abs() < 1e-5 * (1.0 + old.ofv.abs()),
+            "{label}: OFV {} vs {}",
+            old.ofv,
+            new.ofv
+        );
+        for (a, b) in old.params.theta.iter().zip(&new.params.theta) {
+            assert!((a - b).abs() < 1e-3 * (1.0 + a.abs()), "{label}: theta {a} vs {b}");
+        }
+    }
+}
+
+/// The mechanism behind the reuse counter: after an accepted predicted probe, the gradient
+/// pass at that step starts at the probe's own returned modes, bit for bit, for every subject,
+/// once per reuse, under both `Optimizer::Bfgs` and `Optimizer::Lbfgs`. A gradient pass started
+/// from a fresh prediction or from the incumbent's modes fails it.
+#[test]
+fn bfgs_gradient_pass_starts_at_the_accepted_probes_modes() {
+    use crate::estimation::inner_optimizer::record_inner_solves;
+    use std::collections::BTreeSet;
+    let (model, pop, opts) =
+        load_iov_fixture(include_str!("../../examples/warfarin.ferx"), "data/warfarin.csv", 8);
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    for optimizer in [Optimizer::Bfgs, Optimizer::Lbfgs] {
+        let opts = FitOptions {
+            optimizer,
+            method: EstimationMethod::FoceI,
+            interaction: true,
+            outer_maxiter: 6,
+            ..opts.clone()
+        };
+        let ((_, (_, predicted, reused)), rec) = on_one_thread(|| {
+            record_inner_solves(|| {
+                BFGS_PROBE_STATS.with(|c| c.set((0, 0, 0)));
+                let declines = OuterFdDeclineLog::new(pop.subjects.len());
+                let r = optimize_bfgs(&model, &pop, &model.default_params, &opts, &declines, None);
+                (r, BFGS_PROBE_STATS.with(|c| c.get()))
+            })
+        });
+        assert!(
+            predicted > 0 && reused > 0,
+            "{optimizer:?}: predicted {predicted}, reused {reused}"
+        );
+        let probe_passes: BTreeSet<usize> = rec.predictions.iter().map(|p| p.pass).collect();
+        let pass = |k: usize| -> Vec<_> { rec.passes.iter().filter(|p| p.pass == k).collect() };
+        let mut started_at_probe = 0;
+        for &p in &probe_passes {
+            let q = p + 1;
+            if probe_passes.contains(&q) {
+                continue; // the probe was rejected: the next pass is the next probe
+            }
+            let (probe, next) = (pass(p), pass(q));
+            if next.len() != pop.subjects.len() {
+                continue;
+            }
+            assert_eq!(probe.len(), pop.subjects.len(), "{optimizer:?}: probe pass {p}");
+            if probe
+                .iter()
+                .zip(&next)
+                .all(|(a, b)| b.init.as_deref().map(bits) == Some(bits(&a.eta)))
+            {
+                started_at_probe += 1;
+            }
+        }
+        assert_eq!(
+            started_at_probe, reused,
+            "{optimizer:?}: gradient passes started at the accepted probe's modes"
+        );
+    }
+}
+
+/// Outside the predictor's scope (IOV) the probes start from the previous mode and nothing is
+/// reused, exactly as before: the same fit bit for bit with the switch on or off.
+#[test]
+fn bfgs_line_search_is_unchanged_where_the_predictor_does_not_serve() {
+    let src = include_str!("../../examples/warfarin_iov.ferx");
+    let (model, pop, opts) = load_iov_fixture(src, "data/warfarin_iov.csv", 6);
+    assert!(model.n_kappa > 0, "fixture precondition: IOV");
+    let opts = FitOptions { outer_maxiter: 8, ..opts };
+    let (off, off_stats) = bfgs_probe_run(&model, &pop, &opts, false);
+    let (on, on_stats) = bfgs_probe_run(&model, &pop, &opts, true);
+    assert!(on_stats.0 > 0, "probes ran");
+    assert_eq!((on_stats.1, on_stats.2), (0, 0), "no prediction, no reuse");
+    assert_eq!(on_stats, off_stats);
+    assert_eq!(on.ofv.to_bits(), off.ofv.to_bits());
+}
+
+/// The NLopt path never reaches the BFGS loop's probes: its counters stay untouched.
+#[test]
+fn nlopt_does_not_touch_the_bfgs_probe_counters() {
+    let (model, pop, opts) =
+        load_iov_fixture(include_str!("../../examples/warfarin.ferx"), "data/warfarin.csv", 6);
+    let opts = FitOptions { optimizer: Optimizer::NloptLbfgs, outer_maxiter: 5, ..opts };
+    BFGS_PROBE_STATS.with(|c| c.set((7, 7, 7)));
+    let off = {
+        let _off = ProbePredictOff::new();
+        optimize_population(&model, &pop, &model.default_params, &opts)
+    };
+    let on = optimize_population(&model, &pop, &model.default_params, &opts);
+    assert_eq!(BFGS_PROBE_STATS.with(|c| c.get()), (7, 7, 7));
+    assert_eq!(on.ofv.to_bits(), off.ofv.to_bits());
+}
+
+/// The accepted probe's own EBEs come back with its step, and a rejected probe's do not.
+#[test]
+fn line_search_returns_the_accepted_probes_solved_modes() {
+    let bounds = PackedBounds { lower: vec![-10.0], upper: vec![10.0] };
+    // f(x) = x², from x = 1 along d = -4: α = 1 lands at -3 and α = 0.5 at -1 (both rejected),
+    // α = 0.25 at 0 (accepted).
+    let mut seen = Vec::new();
+    let (alpha, solved) = backtracking_line_search_probing(
+        &[1.0],
+        &[-4.0],
+        &[2.0],
+        1.0,
+        &bounds,
+        &mut |x: &[f64]| {
+            seen.push(x[0]);
+            (x[0] * x[0], Some(vec![DVector::from_element(1, x[0])]))
+        },
+    );
+    assert_eq!(alpha, 0.25);
+    assert_eq!(seen, vec![-3.0, -1.0, 0.0]);
+    assert_eq!(solved.expect("kept")[0][0], 0.0);
+    // No descent: no probe runs.
+    let (alpha, solved) =
+        backtracking_line_search_probing(&[1.0], &[4.0], &[2.0], 1.0, &bounds, &mut |_| {
+            panic!("no probe at a non-descent direction")
+        });
+    assert_eq!((alpha, solved.is_none()), (0.0, true));
 }

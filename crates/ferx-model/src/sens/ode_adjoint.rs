@@ -5005,7 +5005,8 @@ pub mod hessian;
 pub use hessian::{
     cov_non_gaussian_served, subject_adjoint_cov_block_at,
     subject_adjoint_cov_block_with_gradient_at, subject_adjoint_cov_diag_at,
-    subject_adjoint_cov_hessian_at,
+    subject_adjoint_cov_diag_with_gradient_at, subject_adjoint_cov_hessian_at,
+    subject_adjoint_cov_hessian_with_gradient_at,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use hessian::{subject_adjoint_cov_hessian, subject_adjoint_eta_dx};

@@ -114,6 +114,29 @@ impl SelectionFilter {
         })
     }
 
+    /// Refuses an ordered comparison on `ID` (`ID > 1200`, NONMEM's
+    /// `IGNORE=(ID.GT.1200)`, #3641) unless every ID in `ids` is a number, since it
+    /// compares IDs numerically. The message names the clause and the first
+    /// non-numeric ID.
+    pub(crate) fn check_numeric_ids<'a>(
+        &self, mut ids: impl Iterator<Item = &'a str>,
+    ) -> Result<(), String> {
+        let clause = [("ignore", &self.ignore), ("accept", &self.accept)].into_iter().find_map(
+            |(key, cs)| cs.iter().find(|c| c.compares_id_numerically()).map(|c| (key, c)),
+        );
+        let Some((key, clause)) = clause else { return Ok(()) };
+        match ids.find(|id| !id.parse::<f64>().is_ok_and(f64::is_finite)) {
+            None => Ok(()),
+            Some(id) => Err(format!(
+                "E_FILTER_ID_NOT_NUMERIC: [data_selection] {key} condition \"{}\" compares \
+                 ID as a number, but ID '{id}' in the data is not a number. Ordered comparisons \
+                 (<, <=, >, >=) on ID need every ID to be numeric; use == / != or \
+                 ignore_subjects.",
+                clause.source
+            )),
+        }
+    }
+
     /// True when any ignore/accept clause compares a covariate column as a raw
     /// string, so the reader must build the per-row `str_covariates` map. Lets a
     /// purely numeric filter (the common case) skip that per-row allocation.
@@ -1154,6 +1177,10 @@ fn read_nonmem_csv_impl(
             rows_by_id.push((id, Vec::new()));
         }
         rows_by_id.last_mut().unwrap().1.push(fields);
+    }
+
+    if let Some(f) = filter {
+        f.check_numeric_ids(rows_by_id.iter().map(|(id, _)| id.as_str()))?;
     }
 
     // Build subjects, applying selection filter if present.

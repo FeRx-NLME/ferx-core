@@ -205,5 +205,6 @@ licence companions, so the published crate carries no CC BY-NC file. See
 [`data/mbma_naproxen.LICENSE`](data/mbma_naproxen.LICENSE). Likewise the test
 fixture `tests/data/mbma_canakinumab/mbma_canakinumab.csv` comes from a
 CC BY-NC-ND 4.0 publication and is included by the authors' permission, not
-under MIT; see
+under MIT. That permission covers ferx-core and the ferx R package only, not a
+fork or mirror; see
 [`tests/data/mbma_canakinumab/NOTICE.md`](tests/data/mbma_canakinumab/NOTICE.md).

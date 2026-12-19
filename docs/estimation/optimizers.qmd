@@ -757,3 +757,4 @@ Enable `global_search = true` to run a derivative-free CRS2-LM pre-search before
 The pre-search uses NLopt's Controlled Random Search and requires lower/upper bounds on all theta parameters. It hands off to the local optimizer (`optimizer` key) once the budget is exhausted.
 
 See also [`fit-options.md`](../model-file/fit-options.qmd) for the full list of optimizer-related options.
+

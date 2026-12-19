@@ -36,6 +36,11 @@ thread_local! {
     /// no lock is involved. It is what pins that `covariance_method = s` builds no `R` (#1803).
     pub(crate) static FD_OBJECTIVE_EVALS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// Test-only (#3638): the stationarity tests that took their gradient from the R-matrix
+    /// pass (`.0`) rather than a fresh outer gradient, on the thread that called the step; and
+    /// (`.1`) a switch that forces the fresh gradient, so a test can compare the two routes.
+    pub(crate) static GRADIENT_REUSE: std::cell::Cell<(usize, bool)> =
+        const { std::cell::Cell::new((0, false)) };
 }
 
 /// Outcome of the FD covariance step. `matrix` is the n×n covariance with FIX
@@ -1339,75 +1344,100 @@ fn per_subject_adjoint<R: Send>(
     }))
 }
 
-/// The slope and the curvature of the OFV along each packed axis in `axes`, exact: `∂OFV/∂x_a`
-/// (the adjoint gradient) and `∂²OFV/∂x_a²` (the R-matrix's diagonal along `axes`, at
-/// `axes.len()` directions per subject), both of [`cov_objective`]'s objective at the **same**
-/// modes, so the pair is one function's first and second derivative. What the #2159
-/// identity-scale pre-flight reads its candidates' Newton step and curvature from.
+/// The step of [`exact_candidate_derivatives`]' gradient difference, as a fraction of the
+/// candidate's own size. Smaller steps lose digits to the inner solve's tolerance, larger ones
+/// to truncation (measured in `identity_exact_derivatives_match_fd_of_the_probed_objective`).
+/// The error grows as the start shrinks: for an O(1) covariate exponent started at 1e-5 the
+/// curvature was 2% off under FOCEI and 11% under Laplace, against a decision cut of a factor
+/// of 10 that such a θ misses by three orders of magnitude.
+const CANDIDATE_CURVATURE_STEP: f64 = 0.005;
+
+/// The slope and the curvature of the OFV along each packed axis in `axes` (free θ packed as
+/// themselves): `∂OFV/∂x_a`, the adjoint gradient of [`cov_objective`]'s objective, and
+/// `∂²OFV/∂x_a²`, a central difference of that gradient with the modes re-solved at both
+/// points ([`CANDIDATE_CURVATURE_STEP`]). What the #2159 identity-scale pre-flight reads its
+/// candidates' Newton step and curvature from.
+///
+/// The R-matrix's diagonal would give the curvature without a step, but it compiles every
+/// subject's covariance kernels at the start of the fit, and no later step reuses them: they
+/// set the peak memory of a Laplace fit with IOV and multiple dosing (#3619). The difference
+/// runs the gradient kernels the fit needs anyway, and pays for that in time: two warm
+/// re-solves and gradients of the whole population per axis, where the diagonal took one pass.
+/// Measured at 18 threads, closed form: 0.11 → 2.2 s for 10 axes and 6000 subjects.
 ///
 /// The modes are re-solved warm from `warm` at `cov_inner_tol`, as the covariance step does
-/// before its own R-matrix: both derivatives assume `∂lᵢ/∂η = 0` at the mode, which a fit's
-/// `inner_tol` only approximates (#2291 review). `None` — and the caller probes instead —
-/// unless every subject converges there and is served exactly, when the exact R-matrix is
-/// switched off (`analytic_cov_hessian = false`), under `gradient = fd`, or on cancel. A
-/// partial sum would be a different objective's derivatives.
+/// before its own R-matrix: the adjoint gradient assumes `∂lᵢ/∂η = 0` at the mode, which a
+/// fit's `inner_tol` only approximates (#2291 review). `None` — and the caller probes instead —
+/// unless every subject converges and is served at `x` and at both points of every axis (one
+/// failure declines all axes), when the analytic covariance
+/// derivatives are switched off (`analytic_cov_hessian = false`), under `gradient = fd`, or on
+/// cancel. A partial sum would be a different objective's derivatives.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exact_candidate_derivatives(
     model: &CompiledModel, population: &Population, template: &ModelParameters, x: &[f64],
     warm: &[DVector<f64>], options: &FitOptions, axes: &[usize],
 ) -> Option<Vec<(f64, f64)>> {
-    use crate::sens::ode_provider::adjoint::{
-        subject_adjoint_cov_diag_at, subject_adjoint_gradient_at,
-    };
+    use crate::sens::ode_provider::adjoint::subject_adjoint_gradient_at;
     if !options.analytic_cov_hessian || warm.len() != population.subjects.len() {
         return None;
     }
     let cov_inner_tol = options.effective_cov_inner_tol(model.uses_closed_form_ltbs_inner());
-    let (_, ehs, _, kaps, all_converged, _) = reconverge_population_checked(
-        x,
-        model,
-        population,
-        template,
-        warm,
-        options,
-        cov_inner_tol,
-        true,
-    );
-    if !all_converged {
-        return None;
-    }
-    let per_subject = per_subject_adjoint(
-        model,
-        population,
-        template,
-        x,
-        &ehs,
-        &kaps,
-        options,
-        |subject, pt, b, objective| {
-            let g = subject_adjoint_gradient_at(model, subject, pt, b, objective)?;
-            let d = subject_adjoint_cov_diag_at(model, subject, pt, b, objective, axes)?;
-            let pairs: Vec<(f64, f64)> = axes
-                .iter()
-                .zip(d)
-                .map(|(&a, h)| (g.get(a).copied().unwrap_or(f64::NAN), h))
-                .collect();
-            pairs.iter().all(|(g, h)| g.is_finite() && h.is_finite()).then_some(pairs)
-        },
-    )?;
-    if crate::cancel::is_cancelled(&options.cancel) {
-        return None;
-    }
-    // In subject order, so the sum does not depend on the thread count.
-    let mut acc = vec![(0.0, 0.0); axes.len()];
-    for pairs in per_subject {
-        for (a, (g, h)) in acc.iter_mut().zip(pairs?) {
-            // ×2: the per-subject NLL to the OFV (see `analytic_cov_assembly`).
-            a.0 += 2.0 * g;
-            a.1 += 2.0 * h;
+    // The OFV's gradient along `axes` at `x`, and the modes it was taken at.
+    let gradient = |x: &[f64], warm: &[DVector<f64>]| {
+        let (_, ehs, _, kaps, all_converged, _) = reconverge_population_checked(
+            x,
+            model,
+            population,
+            template,
+            warm,
+            options,
+            cov_inner_tol,
+            true,
+        );
+        if !all_converged {
+            return None;
         }
-    }
-    Some(acc)
+        let per_subject = per_subject_adjoint(
+            model,
+            population,
+            template,
+            x,
+            &ehs,
+            &kaps,
+            options,
+            |subject, pt, b, objective| {
+                let g = subject_adjoint_gradient_at(model, subject, pt, b, objective)?;
+                axes.iter().map(|&a| g.get(a).copied()).collect::<Option<Vec<f64>>>()
+            },
+        )?;
+        if crate::cancel::is_cancelled(&options.cancel) {
+            return None;
+        }
+        // In subject order, so the sum does not depend on the thread count.
+        let mut sum = vec![0.0; axes.len()];
+        for g in per_subject {
+            // ×2: the per-subject NLL to the OFV (see `analytic_cov_assembly`).
+            sum.iter_mut().zip(g?).for_each(|(s, g)| *s += 2.0 * g);
+        }
+        sum.iter().all(|g| g.is_finite()).then_some((sum, ehs))
+    };
+    let (slope, modes) = gradient(x, warm)?;
+    axes.iter()
+        .zip(&slope)
+        .enumerate()
+        .map(|(c, (&a, &g))| {
+            // Inside the θ's box: the coordinate is the θ itself.
+            let h = CANDIDATE_CURVATURE_STEP * x[a].abs();
+            let lo = (x[a] - h).max(template.theta_lower[a]);
+            let hi = (x[a] + h).min(template.theta_upper[a]);
+            let at = |v: f64| {
+                let mut moved = x.to_vec();
+                moved[a] = v;
+                gradient(&moved, &modes).map(|(g, _)| g[c])
+            };
+            Some((g, (at(hi)? - at(lo)?) / (hi - lo)))
+        })
+        .collect()
 }
 
 /// Why [`exact_candidate_hessian`] gave no Hessian.
@@ -1593,12 +1623,31 @@ fn analytic_cov_axes(
 ///
 /// Parallel subject assembly with a fixed-subject-order reduction, preserving deterministic
 /// results while distributing the quadrature node sweeps across workers.
+///
+/// The Hessian alone: the trust-region outer optimizer's exact-Hessian model
+/// (`trust_region::exact_likelihood_hessian_raw`) and the tests call it. The covariance step
+/// uses [`analytic_cov_assembly_with_gradient`], which also keeps the gradient sum.
 pub(super) fn analytic_cov_assembly(
     model: &CompiledModel, population: &Population, template: &ModelParameters, x_hat: &[f64],
     eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], options: &FitOptions,
 ) -> AnalyticCovAssembly {
+    analytic_cov_assembly_with_gradient(
+        model, population, template, x_hat, eta_hats, kappas, options,
+    )
+    .0
+}
+
+/// [`analytic_cov_assembly`] and, from the same per-subject passes, `Σᵢ dFᵢ/dx` (#3638): the
+/// total packed gradient of the per-subject NLL the Hessian pass's `∇Ψ_w` forms anyway. `Some`
+/// only for a [`AnalyticCovAssembly::Full`] assembly in which every subject's pass formed it
+/// (so it is the whole population's sum, never a partial one); the covariance step takes its
+/// stationarity gradient from it instead of a second sweep.
+pub(super) fn analytic_cov_assembly_with_gradient(
+    model: &CompiledModel, population: &Population, template: &ModelParameters, x_hat: &[f64],
+    eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], options: &FitOptions,
+) -> (AnalyticCovAssembly, Option<Vec<f64>>) {
     use crate::sens::ode_provider::adjoint::{
-        subject_adjoint_cov_block_at, subject_adjoint_cov_hessian_at,
+        subject_adjoint_cov_block_with_gradient_at, subject_adjoint_cov_hessian_with_gradient_at,
     };
     let n = x_hat.len();
     let free_axes = analytic_cov_axes(model, template, n);
@@ -1612,16 +1661,25 @@ pub(super) fn analytic_cov_assembly(
         options,
         |subject, pt, b, objective| {
             // The adjoint's profile Hessian (`Uᵀ∇²Ψ U`): every objective, either anchor.
-            let h = match &free_axes {
+            let (h, g) = match &free_axes {
                 Some(axes) => {
-                    let block =
-                        subject_adjoint_cov_block_at(model, subject, pt, b, objective, axes)?;
+                    let (g, block) = subject_adjoint_cov_block_with_gradient_at(
+                        model, subject, pt, b, objective, axes,
+                    )?;
                     if block.nrows() != axes.len() || block.ncols() != axes.len() {
                         return None;
                     }
-                    embed_free(&block, axes, n)
+                    // The held axes' components are not differentiated; the stationarity test
+                    // reads the free ones only (the held are zeroed there as on the fresh route).
+                    let mut full = vec![0.0; n];
+                    for (&a, &v) in axes.iter().zip(&g) {
+                        full[a] = v;
+                    }
+                    (embed_free(&block, axes, n), Some(full))
                 }
-                None => subject_adjoint_cov_hessian_at(model, subject, pt, b, objective)?,
+                None => {
+                    subject_adjoint_cov_hessian_with_gradient_at(model, subject, pt, b, objective)?
+                }
             };
             if h.nrows() != n || h.ncols() != n || h.iter().any(|v| !v.is_finite()) {
                 return None;
@@ -1635,16 +1693,25 @@ pub(super) fn analytic_cov_assembly(
             // Summing the per-subject Hessians unscaled yields exactly half of that, which inflates
             // every standard error by √2 — with no other symptom, since the matrix stays symmetric,
             // positive-definite and plausibly sized.
-            Some(2.0 * h)
+            Some((2.0 * h, g.filter(|g| g.len() == n)))
         },
     ) else {
-        return AnalyticCovAssembly::Unavailable;
+        return (AnalyticCovAssembly::Unavailable, None);
     };
     let mut acc = DMatrix::<f64>::zeros(n, n);
     let mut declined: Vec<usize> = Vec::new();
+    // `Σᵢ dFᵢ/dx`, in subject order so the sum does not depend on the thread count; `None`
+    // once any subject's pass did not form its gradient.
+    let mut grad: Option<Vec<f64>> = Some(vec![0.0; n]);
     for (i, h) in per_subject.into_iter().enumerate() {
         match h {
-            Some(h) => acc += h,
+            Some((h, g)) => {
+                acc += h;
+                match (grad.as_mut(), g) {
+                    (Some(sum), Some(g)) => sum.iter_mut().zip(&g).for_each(|(s, v)| *s += v),
+                    _ => grad = None,
+                }
+            }
             None => declined.push(i),
         }
     }
@@ -1652,15 +1719,15 @@ pub(super) fn analytic_cov_assembly(
     // the FD stencil would be precisely the work the cancel asked to stop, and the caller
     // reads `Unavailable` + the flag as "cancelled" (PR #953 review finding 10).
     if crate::cancel::is_cancelled(&options.cancel) {
-        return AnalyticCovAssembly::Unavailable;
+        return (AnalyticCovAssembly::Unavailable, None);
     }
     if declined.is_empty() {
-        return AnalyticCovAssembly::Full(acc);
+        return (AnalyticCovAssembly::Full(acc), grad);
     }
     if !salvages_declined(declined.len(), population.subjects.len()) {
-        return AnalyticCovAssembly::Unavailable;
+        return (AnalyticCovAssembly::Unavailable, None);
     }
-    AnalyticCovAssembly::Partial { hess: acc, declined }
+    (AnalyticCovAssembly::Partial { hess: acc, declined }, None)
 }
 
 /// The subjects at `idx`, in `idx` order, as their own `Population`, together with the matching
@@ -2681,7 +2748,7 @@ fn covariance_step(
     // most of the cost it exists to remove, and a claim of "no inner re-solve" that the code
     // did not honour. On the salvage route the probe still runs, but over the declined subjects
     // only, which is the same reduction the stencil itself gets.
-    let assembly = if options.analytic_cov_hessian && is_mixture {
+    let (assembly, assembly_gradient) = if options.analytic_cov_hessian && is_mixture {
         // The mixture objective is not a per-subject sum of single-population marginals, so
         // it has its own exact assembly, all or nothing (`mixture_cov_hessian`).
         if crate::sens::ode_provider::adjoint::recorder_in_scope(model)
@@ -2695,16 +2762,16 @@ fn covariance_step(
                 options,
                 mixture_schedules.as_deref(),
             ) {
-                Some(h) => AnalyticCovAssembly::Full(h),
-                None => AnalyticCovAssembly::Unavailable,
+                Some(h) => (AnalyticCovAssembly::Full(h), None),
+                None => (AnalyticCovAssembly::Unavailable, None),
             }
         } else {
-            AnalyticCovAssembly::Unavailable
+            (AnalyticCovAssembly::Unavailable, None)
         }
     } else if options.analytic_cov_hessian {
         // `base_eta_hats`, not `eta_hats` — the modes reconverged at `cov_inner_tol`, which
         // is what the stationarity assumption in the assembly needs (see above).
-        analytic_cov_assembly(
+        analytic_cov_assembly_with_gradient(
             model,
             population,
             template,
@@ -2714,7 +2781,7 @@ fn covariance_step(
             options,
         )
     } else {
-        AnalyticCovAssembly::Unavailable
+        (AnalyticCovAssembly::Unavailable, None)
     };
     // A cancel during the analytic loop surfaces as `Unavailable`; without this the fallback
     // would start the *more* expensive FD stencil instead of stopping.
@@ -3274,18 +3341,46 @@ fn covariance_step(
                 fit_method.label()
             );
             }
-            crate::estimation::outer_optimizer::cov_objective_gradient(
-                x_hat,
-                template,
-                model,
-                population,
-                ehs,
-                hms,
-                kaps,
-                &bounds,
-                options,
-                nn_reg.as_ref(),
-            )
+            // #3638: the analytic R-matrix pass formed `Σᵢ dFᵢ/dx` at these very modes, the
+            // `∇Ψ_w` its sweeps read anyway, so the exact gradient costs no second forward
+            // and reverse sweep over the population; only the penalties' terms are added.
+            // A fit that took the stencil (or salvaged subjects), a mixture, or a model whose
+            // outer gradient is not exact, has no such sum and takes the fresh gradient.
+            #[cfg(test)]
+            let reuse_allowed = !GRADIENT_REUSE.with(|c| c.get().1);
+            #[cfg(not(test))]
+            let reuse_allowed = true;
+            let reused = assembly_gradient
+                .as_deref()
+                .filter(|_| reuse_allowed && !is_mixture)
+                .and_then(|half_sum| {
+                    crate::estimation::outer_optimizer::cov_objective_gradient_from_totals(
+                        x_hat,
+                        template,
+                        model,
+                        options,
+                        nn_reg.as_ref(),
+                        half_sum,
+                    )
+                });
+            #[cfg(test)]
+            if reused.is_some() {
+                GRADIENT_REUSE.with(|c| c.set((c.get().0 + 1, c.get().1)));
+            }
+            reused.unwrap_or_else(|| {
+                crate::estimation::outer_optimizer::cov_objective_gradient(
+                    x_hat,
+                    template,
+                    model,
+                    population,
+                    ehs,
+                    hms,
+                    kaps,
+                    &bounds,
+                    options,
+                    nn_reg.as_ref(),
+                )
+            })
         })
         .filter(|_| !crate::cancel::is_cancelled(&options.cancel));
     if let Some(g) = stationarity_gradient {
@@ -4277,6 +4372,10 @@ mod salvage_tests;
 #[cfg(test)]
 #[path = "covariance_stationarity_tests.rs"]
 mod stationarity_tests;
+
+#[cfg(test)]
+#[path = "covariance_gradient_reuse_tests.rs"]
+mod gradient_reuse_tests;
 
 #[cfg(test)]
 #[path = "covariance_score_tests.rs"]

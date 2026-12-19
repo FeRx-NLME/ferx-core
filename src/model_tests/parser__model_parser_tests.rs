@@ -10635,6 +10635,26 @@ fn test_steihaug_max_iters_default() {
 }
 
 #[test]
+fn test_parse_trust_region_hessian() {
+    use crate::types::TrustRegionHessian;
+    let content = minimal_model_with_fit_options("  optimizer = trust_region");
+    assert_eq!(
+        parse_full_model(&content).unwrap().fit_options.trust_region_hessian,
+        TrustRegionHessian::Auto
+    );
+    let mut opts = FitOptions::default();
+    for (v, want) in [
+        ("bhhh", TrustRegionHessian::Bhhh),
+        ("EXACT", TrustRegionHessian::Exact),
+        ("auto", TrustRegionHessian::Auto),
+    ] {
+        assert_eq!(apply_fit_option(&mut opts, "trust_region_hessian", v), Ok(true));
+        assert_eq!(opts.trust_region_hessian, want);
+    }
+    assert!(apply_fit_option(&mut opts, "trust_region_hessian", "newton").is_err());
+}
+
+#[test]
 fn test_parse_inner_maxiter_and_tol() {
     let content = minimal_model_with_fit_options("  inner_maxiter = 75\n  inner_tol = 1e-5");
     let parsed = parse_full_model(&content).unwrap();
@@ -26274,9 +26294,8 @@ fn no_priors_block_leaves_from_fit_unset() {
 
 /// A misspelled key is an error, not a skip.
 ///
-/// `[data_selection]` skips unknown keys and `[fit_options]` is lenient in
-/// places, so "unknown key is ignored" is the house style this deliberately
-/// departs from: a typo'd `from_fit_file =` would parse cleanly, import nothing,
+/// `[fit_options]` is lenient in places, so "unknown key is ignored" is a
+/// house style this deliberately departs from: a typo'd `from_fit_file =` would parse cleanly, import nothing,
 /// and produce an unpenalized fit indistinguishable from a penalized one.
 #[test]
 fn an_unknown_priors_key_is_an_error() {
@@ -26299,6 +26318,74 @@ fn a_malformed_priors_line_is_an_error() {
         .map(|_| ())
         .unwrap_err();
     assert!(err.contains("more than once"), "{err}");
+}
+
+fn data_selection_model(block: &str) -> String {
+    format!("{}\n[data_selection]\n{block}\n", priored_model(PRIOR_BASE_PARAMS))
+}
+
+/// A wrapped `ignore_subjects` list is joined up to its `]` (#3640). Before the
+/// fix the continuation line had no `=` and was skipped, so subjects 4 and 5
+/// stayed in the fit with nothing said.
+#[test]
+fn a_wrapped_ignore_subjects_list_keeps_every_line() {
+    let one_line = data_selection_model("  ignore_subjects = [2, 3, 4, 5]");
+    let wrapped = data_selection_model("  ignore_subjects = [2, 3,\n                     4, 5]");
+    for src in [one_line, wrapped] {
+        let parsed = parse_full_model(&src).unwrap_or_else(|e| panic!("should parse: {e}"));
+        assert_eq!(parsed.fit_options.ignore_subjects, ["2", "3", "4", "5"], "{src}");
+    }
+}
+
+/// A `[data_selection]` line that is not `key = value` is an error quoting the
+/// line, not a skip (#3640): a mistyped `ignore DV < 0.001` filtered nothing.
+#[test]
+fn a_data_selection_line_without_equals_is_an_error() {
+    let err =
+        parse_full_model(&data_selection_model("  ignore DV < 0.001")).map(|_| ()).unwrap_err();
+    assert!(err.contains("`ignore DV < 0.001` is not a `key = value` line"), "{err}");
+}
+
+/// An `ignore_subjects` list whose `[` is never closed is an error quoting its
+/// opening line (#3640): at the end of the block, and before a later `key = value`
+/// line, even another bracketed `ignore_subjects` whose `]` would otherwise close
+/// the joined value (subject 4 once parsed as the ID `ignore_subjects = [4`).
+#[test]
+fn an_unclosed_ignore_subjects_list_is_an_error() {
+    for block in [
+        "  ignore_subjects = [2, 3,",
+        "  ignore_subjects = [2, 3,\n  4, 5",
+        "  ignore_subjects = [2, 3,\n  ignore_subjects = [4, 5]",
+        "  ignore_subjects = [2, 3,\n  ignore = DV < 0",
+    ] {
+        let err = parse_full_model(&data_selection_model(block))
+            .map(|_| ())
+            .expect_err(&format!("`{block}` must be rejected"));
+        assert!(err.contains("`ignore_subjects = [2, 3,` is never closed"), "{block}: {err}");
+    }
+}
+
+/// A stray or nested bracket in a one-line `ignore_subjects` value is an error,
+/// not part of an ID.
+#[test]
+fn an_unbalanced_one_line_ignore_subjects_value_is_an_error() {
+    for block in ["  ignore_subjects = 2, 3]", "  ignore_subjects = [2, [3]"] {
+        let err = parse_full_model(&data_selection_model(block))
+            .map(|_| ())
+            .expect_err(&format!("`{block}` must be rejected"));
+        assert!(err.contains("unbalanced brackets"), "{block}: {err}");
+    }
+}
+
+/// A `[` inside an `ignore`/`accept` filter is not a list opener (#3640 review):
+/// counting it joined the next rule into the filter's quoted string, so the
+/// `accept` below was silently dropped.
+#[test]
+fn a_bracket_in_a_filter_does_not_swallow_the_next_rule() {
+    let src = data_selection_model("  ignore = FLAG == \"[\"\n  accept = DV >= 0");
+    let parsed = parse_full_model(&src).unwrap_or_else(|e| panic!("should parse: {e}"));
+    assert_eq!(parsed.fit_options.ignore_exprs, ["FLAG == \"[\""]);
+    assert_eq!(parsed.fit_options.accept_exprs, ["DV >= 0"]);
 }
 
 /// A `[priors]` block that declares nothing is an error.
@@ -36899,6 +36986,40 @@ fn the_mu_fold_takes_only_theta_whose_every_route_ends_at_an_exclusive_mu_line()
     assert_eq!(names(&m), ["TVCL", "TVV"], "an additive line");
 }
 
+/// Under IOV a κ written on a mu line folds with it (#3638), while one that reaches a line
+/// through a local is refused at parse time, so the runtime check never has to find a
+/// κ-dependence that vanishes at the κ it probes: a step in κ (`K` is `1` at every probe and
+/// κ̂ below `0.5`) must keep its θ out, as must a smooth κ-only local.
+#[test]
+fn the_mu_fold_takes_a_kappa_only_when_written_on_the_line() {
+    let model = |indiv: &str| -> CompiledModel {
+        let src = format!(
+            "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(40.0, 1.0, 500.0)\n\
+             \n  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.04\n  kappa KAPPA_CL ~ 0.01\n\
+             \n  sigma PROP_ERR ~ 0.02 (sd)\n[individual_parameters]\n{indiv}\n\
+             [structural_model]\n  ode(states=[central])\n[odes]\n  d/dt(central) = -(CL/V) * central\n\
+             [scaling]\n  y = central / V\n[error_model]\n  DV ~ proportional(PROP_ERR)\n\
+             [fit_options]\n  iov_column = OCC\n"
+        );
+        parse_model_string(&src).unwrap_or_else(|e| panic!("{e}\n{src}"))
+    };
+    let names = |m: &CompiledModel| -> Vec<String> {
+        let f = &m.indiv_param_partials.mu_fold();
+        f.thetas.iter().map(|&i| m.theta_names[i].clone()).collect()
+    };
+    let v = "  V  = TVV  * exp(ETA_V)";
+    let m = model(&format!("  CL = TVCL * exp(ETA_CL + KAPPA_CL)\n{v}"));
+    assert_eq!(names(&m), ["TVCL", "TVV"], "a κ added on the line");
+    assert_eq!(m.indiv_param_partials.mu_fold().lines.len(), 2);
+    for (local, what) in [
+        ("  K = if (KAPPA_CL > 0.5) 2 else 1", "a step in κ"),
+        ("  K = exp(KAPPA_CL)", "a smooth κ-only local"),
+    ] {
+        let m = model(&format!("{local}\n  CL = TVCL * exp(ETA_CL) * K\n{v}"));
+        assert_eq!(names(&m), ["TVV"], "{what} through a local");
+    }
+}
+
 /// A `[covariate_model]` relation is read by every exclusivity check exactly as the expression it
 /// desugars to (#2980, #3014): the block's text declares its θ, it does not read them. The mu
 /// fold, the plain and covariate mu-refs and the covariate groups' outside reads (SAEM's joint
@@ -39058,4 +39179,64 @@ fn ode_hazard_mu_ref_comes_from_individual_parameters() {
         .err()
         .expect("direct θ/η in an ODE hazard is refused");
     assert!(err.contains("ETA_H") && err.contains("TVH"), "{err}");
+}
+
+/// #3507: the gap clock `TSLE`. A `type = rtte, clock = reset` ODE hazard reading it (either
+/// case) gets one gap clock on its CMT, held on a hidden synthetic parameter; a hazard that
+/// does not read it gets none. `TSLE` in a clock-forward or single-event hazard, in another
+/// `[odes]` line, or as a declared name is refused, each with its own message; a longer name
+/// that starts with `TSLE` is not a read of it.
+#[cfg(feature = "survival")]
+#[test]
+fn the_gap_clock_tsle_is_read_only_by_a_clock_reset_hazard() {
+    let model = |head: &str, hazard: &str, odes_extra: &str, indiv_extra: &str| {
+        crate::test_models::ODE_9
+            .replace("  cmt    = 2\n", &format!("  cmt    = 2\n{head}"))
+            .replace("H0 * exp(BETA * (central / V))", hazard)
+            .replace(
+                "  d/dt(depot)   = -KA * depot\n",
+                &format!("{odes_extra}  d/dt(depot)   = -KA * depot\n"),
+            )
+            .replace("  BETA = TVBETA\n", &format!("  BETA = TVBETA\n{indiv_extra}"))
+    };
+    let reset = "  type = rtte\n  clock = reset\n";
+    let gap_clocks = |src: &str| {
+        let m = parse_model_string(src).unwrap_or_else(|e| panic!("parses: {e}"));
+        ferx_model::internal::gap_clock_cmts(&m.ode_spec.expect("ODE"))
+    };
+    for hazard in ["H0 * TSLE * exp(BETA * (central / V))", "H0 * tsle"] {
+        assert_eq!(gap_clocks(&model(reset, hazard, "", "")), vec![2], "{hazard}");
+    }
+    assert!(gap_clocks(&model(reset, "H0 * TIME", "", "")).is_empty(), "no TSLE, no gap clock");
+    assert!(is_synthetic_readout_param("__ferx_tlast_2"), "hidden from output");
+    // `TSLEX` is a parameter, not the gap clock, so a clock-forward hazard may read it.
+    let tslex = model("  type = rtte\n", "H0 * TSLEX", "", "  TSLEX = TVH0\n");
+    assert!(gap_clocks(&tslex).is_empty());
+
+    for head in ["  type = rtte\n", "  type = rtte\n  clock = forward\n", ""] {
+        let err = parse_model_string(&model(head, "H0 * TSLE", "", "")).expect_err(head);
+        assert!(
+            err.contains("reads `TSLE`") && err.contains("only a `type = rtte, clock = reset`"),
+            "{head}: {err}"
+        );
+    }
+    let err = parse_model_string(&model(reset, "H0 * TSLE", "  G = TSLE\n", "")).unwrap_err();
+    assert!(err.contains("`TSLE` (the time since the previous event) is readable only"), "{err}");
+    assert!(!err.contains("reads `TSLE`"), "{err}");
+    let err = parse_model_string(&model(reset, "H0", "", "  TSLE = TVH0\n")).unwrap_err();
+    assert!(err.contains("the name `TSLE` is reserved"), "{err}");
+    // The anchor's prefix is reserved under its own name, not as a readout's.
+    let err = parse_model_string(&model(
+        reset,
+        "H0",
+        "",
+        "  __ferx_tlast_9 = TVH0
+",
+    ))
+    .unwrap_err();
+    assert!(
+        err.contains("reserved `__ferx_tlast_` prefix") && err.contains("gap-clock anchor"),
+        "{err}"
+    );
+    assert!(!err.contains("__ferx_ro_") && !err.contains("Form-C"), "{err}");
 }

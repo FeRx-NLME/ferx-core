@@ -1285,7 +1285,12 @@ fn floor_ceil_round_of_a_dependent_value_do_not_fall_back() {
         &parsed.column_map,
     )
     .expect("read data");
-    let o = opts(EstimationMethod::FoceI);
+    // Per PR at the initial estimates (#3665: 83-216 s of the coverage runs, the forced fit's
+    // finite differences at three iterations): the inner solves and the covariance step still
+    // record every subject's plan, and the straddle below shows the fallback is reachable at
+    // that point. Three iterations, which also record the outer gradient, under `slow-tests`.
+    let iters = if cfg!(feature = "slow-tests") { 3 } else { 0 };
+    let o = FitOptions { outer_maxiter: iters, ..opts(EstimationMethod::FoceI) };
     let fit = crate::api::fit(&parsed.model, &pop, &parsed.model.default_params, &o).expect("fit");
     assert!(!fit.warnings.iter().any(|w| w.contains(TOKEN)), "{:?}", fit.warnings);
     assert!(fit.ofv.is_finite());
