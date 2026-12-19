@@ -6482,7 +6482,7 @@ impl Plan {
         Some(sub.sweep_back_of(self, f, layout, Sweep::Reverse, seeds, u_bar, p_bar, du_bar))
     }
 
-    /// This plan cut to the outputs `keep` ([`ChunkProgram::restrict`] per chunk, the calls
+    /// This plan cut to the outputs `keep` (`ChunkProgram::restrict` per chunk, the calls
     /// that reach none of them dropped): the same slots, so a forward of this plan is its
     /// forward too, but a reverse runs only the cone. Reverse-only: no guard, no loop calls.
     /// Built once per subset.
