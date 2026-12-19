@@ -4451,42 +4451,71 @@ pub fn run(
     // step 4.
     let ng_r = ng.as_ref().map(|j| ng_leaves(n, j, &mut inp));
     // The kernel's code: everything but its leaves that shapes it.
-    let variant = kernel::variant_of(&(
-        0u8,
-        interaction,
-        n,
-        pr0.is_some(),
-        ng.as_ref().map(|j| j.g.len()),
-        &so.placed.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
-    ));
-    let kr = kernel::kernel_run(
-        model,
-        subject,
-        variant,
-        crate::sens::num::vm::Layout::F64,
-        &inp.vals,
-        1 + n,
-        &|lv| {
-            let t = |l: kernel::Leaf| l.tr(lv);
-            let f: Vec<kj_tr::Tr> = fr.iter().map(|&l| t(l)).collect();
-            let g: Vec<Vec<kj_tr::Tr>> =
-                gr.iter().map(|r| r.iter().map(|&l| t(l)).collect()).collect();
-            let p0: Option<Vec<kj_tr::Tr>> =
-                pr0.as_ref().map(|v| v.iter().map(|&l| t(l)).collect());
-            let e: Vec<kj_tr::Tr> = er.iter().map(|&l| t(l)).collect();
-            let p = param_tr(model, subject, &pr, lv)?;
-            let (fv, lg) = match ng_r.as_ref() {
-                Some(n) => {
-                    objective_ng(&ctx, interaction, &f, &g, &e, p0.as_deref(), &ng_tr(n, lv), &p)?
-                }
-                None => objective(&ctx, interaction, &f, &g, &e, p0.as_deref(), &p)?,
-            };
-            Some(std::iter::once(fv).chain(lg).collect())
-        },
-    )?;
-    // Every output's adjoint at every leaf: one reverse seeded with each output.
-    let unit = |o: usize| -> Vec<f64> { (0..=n).map(|c| if c == o { 1.0 } else { 0.0 }).collect() };
-    let base = kr.reverse_values(&(0..=n).map(unit).collect::<Vec<_>>())?;
+    let variant = |part: u8| {
+        kernel::variant_of(&(
+            0u8,
+            interaction,
+            n,
+            pr0.is_some(),
+            ng.as_ref().map(|j| j.g.len()),
+            &so.placed.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
+            part,
+        ))
+    };
+    let outputs = |lv: &[kj_tr::Tr]| -> Option<(kj_tr::Tr, Vec<kj_tr::Tr>)> {
+        let t = |l: kernel::Leaf| l.tr(lv);
+        let f: Vec<kj_tr::Tr> = fr.iter().map(|&l| t(l)).collect();
+        let g: Vec<Vec<kj_tr::Tr>> = gr.iter().map(|r| r.iter().map(|&l| t(l)).collect()).collect();
+        let p0: Option<Vec<kj_tr::Tr>> = pr0.as_ref().map(|v| v.iter().map(|&l| t(l)).collect());
+        let e: Vec<kj_tr::Tr> = er.iter().map(|&l| t(l)).collect();
+        let p = param_tr(model, subject, &pr, lv)?;
+        match ng_r.as_ref() {
+            Some(n) => {
+                objective_ng(&ctx, interaction, &f, &g, &e, p0.as_deref(), &ng_tr(n, lv), &p)
+            }
+            None => objective(&ctx, interaction, &f, &g, &e, p0.as_deref(), &p),
+        }
+    };
+    let f64l = crate::sens::num::vm::Layout::F64;
+    // `F` and `∇_η l` are two plans over the same leaves: a reverse runs its whole program for
+    // every seed, and `∇_η l`'s program is a small part of `F`'s (no log-determinant).
+    #[cfg(any(test, feature = "test-support"))]
+    let combined = COMBINED_KERNEL.with(|c| c.get());
+    #[cfg(not(any(test, feature = "test-support")))]
+    let combined = false;
+    let (kr_f, kr_g) = if combined {
+        let kr = kernel::kernel_run(model, subject, variant(0), f64l, &inp.vals, 1 + n, &|lv| {
+            outputs(lv).map(|(fv, lg)| std::iter::once(fv).chain(lg).collect())
+        })?;
+        (kr, None)
+    } else {
+        let kr_f = kernel::kernel_run(model, subject, variant(1), f64l, &inp.vals, 1, &|lv| {
+            outputs(lv).map(|(fv, _)| vec![fv])
+        })?;
+        let kr_g = if n == 0 {
+            None
+        } else {
+            Some(kernel::kernel_run(model, subject, variant(2), f64l, &inp.vals, n, &|lv| {
+                outputs(lv).map(|(_, lg)| lg)
+            })?)
+        };
+        (kr_f, kr_g)
+    };
+    // `(∇_η l)_k`.
+    let grad_val = |k: usize| kr_g.as_ref().map_or_else(|| kr_f.value(1 + k), |g| g.value(k));
+    // Every output's adjoint at every leaf: one reverse per plan, seeded with each output.
+    let unit = |o: usize, w: usize| -> Vec<f64> {
+        (0..w).map(|c| if c == o { 1.0 } else { 0.0 }).collect()
+    };
+    let mut base = match &kr_g {
+        None if combined => {
+            kr_f.reverse_values(&(0..=n).map(|o| unit(o, 1 + n)).collect::<Vec<_>>())?
+        }
+        _ => kr_f.reverse_values(&[unit(0, 1)])?,
+    };
+    if let Some(kr_g) = &kr_g {
+        base.extend(kr_g.reverse_values(&(0..n).map(|o| unit(o, n)).collect::<Vec<_>>())?);
+    }
     let ba = |o: usize, x: kernel::Leaf| x.adj(&base[o]);
     // Every lane's adjoints of the predictions through their plans, one reverse each seeded
     // with all `1 + N` lanes: per lane its η-derivative (value lanes of η's slots) and its θ
@@ -4541,7 +4570,7 @@ pub fn run(
     let grad_f = DVector::from_column_slice(&d_eta(0)?);
     let rows: Vec<Vec<f64>> = (0..n).map(|k| d_eta(1 + k)).collect::<Option<_>>()?;
     let h = DMatrix::from_fn(n, n, |k, m| 0.5 * (rows[k][m] + rows[m][k]));
-    let grad_l: Vec<f64> = (0..n).map(|k| kr.value(1 + k)).collect();
+    let grad_l: Vec<f64> = (0..n).map(grad_val).collect();
     let fz = if interaction { None } else { planned_pop.as_ref().map(|(_, v, _)| v.clone()) };
     let Some(w) = mode_solve(&h, &grad_f, &grad_l, || {
         let mut g =
@@ -4561,7 +4590,7 @@ pub fn run(
     };
     if let Some(o) = eta_dx.as_deref_mut().filter(|o| o.polishing) {
         o.polish = polish_proposal(&h, &grad_l).filter(|p| !(p.gn <= POLISH_TARGET_TOL));
-        o.objective = Some(kr.value(0));
+        o.objective = Some(kr_f.value(0));
     }
 
     // ---- 3. Ψ = F − wᵀ∇_η l and (with the mode response) its rows, from the lanes -----
@@ -4726,6 +4755,13 @@ impl ModeOut {
         self.hessian = None;
         self.eta_polished = None;
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Test switch: record `F` and `∇_η l` as one kernel plan and reverse it with `1 + N` seeds,
+    /// as before they were split into two plans.
+    pub static COMBINED_KERNEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(any(test, feature = "test-support"))]
