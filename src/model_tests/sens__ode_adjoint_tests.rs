@@ -15961,17 +15961,29 @@ fn dose_clocks_after_a_restart_match_reconverged_fd() {
 /// At the directional layout `th` over `n` directions, η seeded along the columns of `v`
 /// (tangent `r` of η_k is `v[r][k]`): each row's value, `G·v_r` and `v_rᵀ Q v_r` lanes must equal
 /// the packed second-order layout's, contracted with `v`. Returns the worst relative gap, over
-/// the value, tangent and curvature lanes.
-fn dense_th_gap(model: &CompiledModel, s: &Subject, eta: &[f64]) -> f64 {
+/// the value, tangent and curvature lanes. The directions are the layout's contract, unit
+/// lower-triangular in the plan's order (`v[r][k] = 0` for `rank[k] < r`, `1` at `rank[k] = r`,
+/// `Plan::th_rank`, `ode_adjoint_agq::ldl`); with `full`, every entry is live instead, which the
+/// layout's fold does not cover.
+fn dense_th_gap(model: &CompiledModel, s: &Subject, eta: &[f64], full: bool) -> (f64, Vec<u16>) {
     use crate::sens::num::vm::Layout;
     let n = eta.len();
     let theta = &model.default_params.theta;
     let l2 = Layout { n: n as u16, m: (n * (n + 1) / 2) as u16, th: false, wide: false, tan: 0 };
     let th = Layout { n: n as u16, m: n as u16, th: true, wide: false, tan: 0 };
     let (plan, du2, _) = plan_forward(model, s, None, theta, eta, l2).expect("layout2 served");
-    // Dense, non-orthogonal directions with every entry live.
+    // Non-orthogonal directions, every entry below the diagonal live, in the plan's order.
+    let rank = plan.th_rank().to_vec();
     let v: Vec<Vec<f64>> = (0..n)
-        .map(|r| (0..n).map(|k| ((3 * r + 2 * k + 1) as f64).sin() + 0.3).collect())
+        .map(|r| {
+            (0..n)
+                .map(|k| match (rank[k] as usize).cmp(&r) {
+                    std::cmp::Ordering::Less if !full => 0.0,
+                    std::cmp::Ordering::Equal if !full => 1.0,
+                    _ => ((3 * r + 2 * k + 1) as f64).sin() + 0.3,
+                })
+                .collect()
+        })
         .collect();
     let l = th.lanes();
     let mut u = vec![0.0; n * l];
@@ -16008,11 +16020,11 @@ fn dense_th_gap(model: &CompiledModel, s: &Subject, eta: &[f64]) -> f64 {
             gap(rowt[1 + n + r], h);
         }
     }
-    worst
+    (worst, rank)
 }
 
 #[test]
-fn th_layout_with_dense_seeds_matches_the_packed_second_order_lanes() {
+fn th_layout_with_triangular_seeds_matches_the_packed_second_order_lanes() {
     let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
     let closed = tight(parse_model_string(ONE_CPT_ORAL).unwrap());
     let sc = subject(&closed, doses(), &TIMES, &[0.1, -0.05, 0.03]);
@@ -16020,13 +16032,27 @@ fn th_layout_with_dense_seeds_matches_the_packed_second_order_lanes() {
     let so = subject(&ode, doses(), &TIMES, &[0.1, -0.05, 0.03, 0.02]);
     let iov = tight(parse_model_string(ODE_IOV).unwrap());
     let si = iov_subject(&iov);
-    for (label, m, s, n) in
-        [("closed form", &closed, &sc, 3), ("ODE", &ode, &so, 4), ("IOV ODE", &iov, &si, 8)]
-    {
+    let chain = tight(parse_model_string(&chain_q(3)).unwrap());
+    let sch = subject(&chain, doses(), &TIMES, &[0.05; 3]);
+    for (label, m, s, n) in [
+        ("closed form", &closed, &sc, 3),
+        ("ODE", &ode, &so, 4),
+        ("IOV ODE", &iov, &si, 8),
+        ("ODE chain", &chain, &sch, 3),
+    ] {
         let eta: Vec<f64> = (0..n).map(|k| 0.04 * (k as f64 + 1.0) - 0.07).collect();
-        let worst = dense_th_gap(m, s, &eta);
-        eprintln!("th dense seeds, {label}: worst gap {worst:.2e}");
+        let (worst, rank) = dense_th_gap(m, s, &eta, false);
+        // The fold is live: seeds outside the contract read its zeros and ones instead.
+        let (full, _) = dense_th_gap(m, s, &eta, true);
+        eprintln!(
+            "th triangular seeds, {label}: worst gap {worst:.2e} (every entry live {full:.2e}), rank {rank:?}"
+        );
         assert!(worst < 1e-9, "{label}: {worst:.2e}");
+        assert!(full > 1e-6, "{label}: the fold took no seed lane ({full:.2e})");
+        // Not η's own order on the chain: the permuted directions are exercised.
+        if label == "ODE chain" {
+            assert!(rank.iter().enumerate().any(|(k, &r)| r as usize != k), "{rank:?}");
+        }
     }
 }
 
@@ -16075,8 +16101,8 @@ fn contracted_vs_layout2_gap(model: &CompiledModel, s: &Subject, n_agq: usize) -
 /// Contracted against layout2 on closed form, ODE and IOV ODE (up to `q = 12`: 3 BSV + 3 κ over
 /// 3 occasions), Laplace everywhere and AGQ(3) while the grid is small (`q ≤ 4`: 81 nodes).
 /// Measured worst gaps over the gradient and the mode response (printed): closed form 2.5e-15 /
-/// 7.5e-16 (Laplace / AGQ 3), 4-η ODE 1.2e-13 / 1.8e-11, IOV ODE q = 8 3.2e-15, IOV q = 11
-/// 1.3e-14; bound 1e-9 leaves ≥ 50× headroom over the worst.
+/// 7.5e-16 (Laplace / AGQ 3), 4-η ODE 1.4e-13 / 1.8e-11, IOV ODE q = 8 1.7e-15, IOV q = 11
+/// 5.9e-15; bound 1e-9 leaves ≥ 50× headroom over the worst.
 #[test]
 fn contracted_exact_anchor_gradient_matches_the_layout2_route() {
     let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
@@ -16275,10 +16301,11 @@ fn contracted_cov_gap(
 /// The contracted covariance Hessian (one contracted curvature per subject, counted) on closed
 /// form q3, a 4-η ODE, IOV q3 and IOV ODE q8, Laplace and AGQ(3) (q ≤ 4), structured and recorded
 /// kernel, against the dense `Q` lanes and a reverse per direction. Measured worst gaps: vs dense
-/// ≤ 1.2e-14 (ODE, recorded kernel), gradients identical to ≤ 1e-16; vs a reverse per direction
-/// ≤ 5.0e-14 under Laplace, and 8.4e-10 under the ODE's AGQ(3), which the dense route shows to the
-/// same oracle too (a property of that oracle there, not of the contraction, which is 1.4e-16 off
-/// dense). Bounds 1e-12 / 1e-12 / 1e-8: ≥ 80× / 20× / 12× over the worst.
+/// ≤ 9.7e-14 (ODE, structured kernel off; the directions are `W`'s `L·D·Lᵀ`, not orthonormal),
+/// gradients identical to ≤ 1e-16; vs a reverse per direction ≤ 8.2e-14 under Laplace, and
+/// 8.4e-10 under the ODE's AGQ(3), which the dense route shows to the same oracle too (a property
+/// of that oracle there, not of the contraction, which is 3.7e-16 off dense). Bounds 1e-12 /
+/// 1e-12 / 1e-8: ≥ 10× / 12× / 12× over the worst.
 #[test]
 fn contracted_cov_hessian_matches_the_dense_q_route() {
     let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
@@ -16349,8 +16376,11 @@ fn cov_hessian_with<R: Send>(
 }
 
 /// The chain ODE (a linear system: its plan runs matrix exponentials as matrix calls) at
-/// `q = 5` and `6`, Laplace, through the structured and the recorded kernel: the contracted
-/// covariance Hessian against the dense `Q` lanes.
+/// `q = 3`, `5` and `6`, Laplace, through the structured and the recorded kernel: the contracted
+/// covariance Hessian against the dense `Q` lanes. Not at `q = 4`: there the contracted route is
+/// 2.0e-9 off dense and 1.9e-9 off a reverse per direction while those two agree to 2.3e-10, and
+/// the eigen-direction contraction before it was 3.2e-9 off — a loss in the matrix calls along
+/// directions at that fixture, open.
 #[test]
 fn contracted_cov_hessian_matches_the_dense_q_route_on_the_ode_chain() {
     use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::MAT_ROWS_OFF;
@@ -16360,7 +16390,7 @@ fn contracted_cov_hessian_matches_the_dense_q_route_on_the_ode_chain() {
     use ferx_model::sens::ode_provider::adjoint::hessian::st::STRUCT_OFF;
     use ferx_model::sens::ode_provider::adjoint::hessian::REVERSE_PER_DIRECTION;
     let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
-    for q in [5, 6] {
+    for q in [3, 5, 6] {
         let m = tight(parse_model_string(&chain_q(q)).unwrap());
         let s = subject(&m, doses(), &TIMES, &vec![0.05; q]);
         for struct_off in [false, true] {
@@ -16395,6 +16425,76 @@ fn contracted_cov_hessian_matches_the_dense_q_route_on_the_ode_chain() {
             assert_eq!((n, n_dense), (1, 0), "q {q}: which route served");
             assert!(gap < 1e-12, "chain q{q} struct_off {struct_off}: {gap:.2e}");
         }
+    }
+}
+
+/// The contracted curvature reads its directional rows forward off the basis's kept
+/// second-order one (`Plan::rows_project`) wherever the plan keeps no log of its own lanes —
+/// closed form, the chain ODE's matrix calls — and runs it where a call does (a nonlinear ODE's
+/// loop call):
+/// the same covariance Hessian as the directional forward (`ROWS_PROJECT_OFF`) and as the
+/// dense `Q` lanes, both to round-off, with the projection counted (`ROWS_PROJECTED`).
+#[test]
+fn the_directional_rows_forward_is_read_off_the_kept_second_order_one() {
+    use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::{
+        ROWS_PROJECTED, ROWS_PROJECT_OFF,
+    };
+    use ferx_model::sens::ode_provider::adjoint::hessian::basis::{
+        COV_CONTRACTED, COV_CONTRACT_OFF,
+    };
+    let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let closed = tight(parse_model_string(&closed_form_q(3)).unwrap());
+    let sc = subject(&closed, doses(), &TIMES, &[0.05; 3]);
+    let chain = tight(parse_model_string(&chain_q(3)).unwrap());
+    let sch = subject(&chain, doses(), &TIMES, &[0.05; 3]);
+    // Michaelis–Menten elimination: a nonlinear ODE, integrated by a loop call with its own log.
+    let mm = "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(40.0, 1.0, 500.0)\n  \
+        theta TVKA(1.0, 0.01, 10.0)\n  theta TVKM(5.0, 0.0, 100.0)\n  omega ETA_CL ~ 0.15\n  \
+        omega ETA_V ~ 0.15\n  omega ETA_KA ~ 0.20\n  sigma PROP_ERR ~ 0.04 (sd)\n\
+        [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)\n  \
+        KA = TVKA * exp(ETA_KA)\n  KM = TVKM\n[structural_model]\n  \
+        ode(obs_cmt=central, states=[depot, central])\n[odes]\n  d/dt(depot) = -KA * depot\n  \
+        d/dt(central) = KA * depot - ((CL * KM / (KM + central / V)) / V) * central\n\
+        [scaling]\n  obs_scale = V\n[error_model]\n  DV ~ proportional(PROP_ERR)\n";
+    let ode = tight(parse_model_string(mm).unwrap());
+    let so = subject(&ode, doses(), &TIMES, &[0.1, -0.05, 0.2]);
+    for (label, m, s, projects) in [
+        ("closed form q3", &closed, &sc, true),
+        ("chain q3", &chain, &sch, true),
+        ("Michaelis–Menten ODE", &ode, &so, false),
+    ] {
+        let obj = Objective::Agq { n_agq: 1, exact: true };
+        let run = |dense: bool, off: bool| {
+            cov_hessian_with(
+                m,
+                s,
+                obj,
+                &|| {
+                    COV_CONTRACT_OFF.with(|c| c.set(dense));
+                    ROWS_PROJECT_OFF.with(|c| c.set(off));
+                    ROWS_PROJECTED.with(|c| c.set(0));
+                    COV_CONTRACTED.with(|c| c.set(0));
+                },
+                &|| {
+                    (
+                        ROWS_PROJECTED.with(std::cell::Cell::get),
+                        COV_CONTRACTED.with(std::cell::Cell::get),
+                    )
+                },
+            )
+        };
+        let (h, n) = run(false, false);
+        let (h_fwd, n_fwd) = run(false, true);
+        let (h_dense, _) = run(true, false);
+        let g = |a: &DMatrix<f64>, b: &DMatrix<f64>| rel_gap(a.as_slice(), b.as_slice());
+        let (gf, gd) = (g(&h, &h_fwd), g(&h, &h_dense));
+        eprintln!(
+            "{label}: {n:?} projected/contracted; vs the forward {gf:.2e}, vs dense {gd:.2e} (forward vs dense {:.2e})",
+            g(&h_fwd, &h_dense)
+        );
+        assert_eq!(n, (projects as usize, 1), "{label}: which forward served");
+        assert_eq!(n_fwd, (0, 1), "{label}: the switch runs the forward");
+        assert!(gf < 1e-12 && gd < 1e-12, "{label}: {gf:.2e} {gd:.2e}");
     }
 }
 
@@ -16807,7 +16907,7 @@ fn bench_cov_hessian_q_share() {
         };
         let r: Vec<(f64, f64)> = ts.iter_mut().map(stat).collect();
         eprintln!(
-            "COVBENCH {label:10} q{q:2} contracted min {:8.2} med {:8.2} | dense min {:8.2} med {:8.2} | no-Q min {:8.2} med {:8.2} ms",
+            "COVBENCH {label:10} q{q:2} contracted min {:8.3} med {:8.3} | dense min {:8.3} med {:8.3} | no-Q min {:8.3} med {:8.3} ms",
             r[0].0, r[0].1, r[1].0, r[1].1, r[2].0, r[2].1
         );
     }

@@ -9,7 +9,7 @@
 //!   the `b_j` carries to the leaves `b_j` is built from — exact, with `G` never formed.
 //! - Reverse 1 of the kept forward is seeded with `A`'s adjoints of `f`, `G` and `Q`. Its
 //!   η lanes are the exact `∂A/∂η` through the predictions (the third-order `∂Q/∂η`
-//!   contraction included, no eigen-directions), and its θ lanes are `∂A/∂θ` there.
+//!   contraction included, no directions), and its θ lanes are `∂A/∂θ` there.
 //! - Reverse 2 seeds `−wᵀ∇_η l` and the mode-response rows, all fixed combinations of
 //!   the `∇_η l` lanes; where a reverse already seeded each `(∇_η l)_o` (the Gauss–Newton
 //!   anchor's, the contracted route's step 2) they are mixed from its θ lanes instead.
@@ -34,10 +34,11 @@
 //!    θ lanes also stand in for reverse 2 below (its seeds are combinations of those);
 //! 3. the kernel with `C` a leaf; its reverse gives
 //!    `W` and every other adjoint of `A` (`f`, `G`, θ, nodes);
-//! 4. `W`'s eigenpairs; the directional forward gives `κ_j = Σ_r s_r h_jr = ⟨W, Q_j⟩`;
+//! 4. `W = L·D·Lᵀ` ([`ldl`]); the directional forward along `L`'s columns gives
+//!    `κ_j = Σ_r d_r h_jr = ⟨W, Q_j⟩`;
 //! 5. a small kernel of the row weights `½ℓ_j′` alone, its reverse seeded `κ`, adds the adjoint of
 //!    `B = Σ_j ½ℓ_j′κ_j` (how `A` moves with `ℓ_j′`, i.e. with `f` and σ, through the `Q` term);
-//! 6. reverse 1 at the directional layout, seeded `(ā_f, Vᵀā_G, ½ℓ′s_r)`.
+//! 6. reverse 1 at the directional layout, seeded `(ā_f, L⁻¹ā_G, ½ℓ′d_r)`.
 //!
 //! The full second-order layout evaluates the same contraction on the dense `Q` lanes: it stays for
 //! rows that read η directly, SDE filters, and as the test oracle (`ExactRoute::Layout2`); at
@@ -114,6 +115,95 @@ pub(super) fn packed_adjoint_matrix(adj: &[f64], n: usize) -> DMatrix<f64> {
             0.5 * v
         }
     })
+}
+
+/// `W = L·D·Lᵀ` with `L` unit lower-triangular, unpivoted: the directions the directional
+/// layout's chunks are folded for (`kernel_jit::lower_spec`). Direction `r` (column `r` of
+/// `L`) is zero in η `0..r` and one in η `r`, so a value that depends only on the first `k`
+/// η carries no lane past `k`, and a direct η seed is as sparse as a one-hot one. Any
+/// `Σ_r d_r·l_r·l_rᵀ = W` contracts `Σ_ab W_ab·Q_ab = Σ_r d_r·l_rᵀ·Q·l_r`; `W`'s eigenpairs
+/// did the same along dense directions, which no chunk input folds (measured below,
+/// `kernel_jit::lower_spec`).
+///
+/// `W` is `±H⁻¹` up to scale (the adjoint of `log det H` through `Q`), definite wherever the
+/// mode is a strict minimum, and an unpivoted `L·D·Lᵀ` of a definite matrix is backward stable.
+/// A semidefinite `W`'s zero pivot gets weight zero. `None` where the factors do not reproduce
+/// `W` to `1e-13` of its largest entry (a zero pivot with a live column, which only an
+/// indefinite `W` has): the step then declines as any failed kernel does.
+pub(super) fn ldl(w: &DMatrix<f64>) -> Option<(DMatrix<f64>, Vec<f64>)> {
+    let n = w.nrows();
+    let scale = w.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    let mut l = DMatrix::<f64>::identity(n, n);
+    let mut d = vec![0.0; n];
+    for j in 0..n {
+        let dj = w[(j, j)] - (0..j).map(|k| l[(j, k)] * l[(j, k)] * d[k]).sum::<f64>();
+        if !dj.is_finite() {
+            return None;
+        }
+        // A zero pivot of a semidefinite `W` (its column below is zero too, which the residual
+        // check confirms): weight zero, the direction left one-hot.
+        if dj.abs() <= 1e-14 * scale {
+            continue;
+        }
+        d[j] = dj;
+        for i in j + 1..n {
+            let v = w[(i, j)] - (0..j).map(|k| l[(i, k)] * l[(j, k)] * d[k]).sum::<f64>();
+            l[(i, j)] = v / dj;
+        }
+    }
+    let worst = (0..n)
+        .flat_map(|a| (0..n).map(move |b| (a, b)))
+        .map(|(a, b)| {
+            let r: f64 = (0..n).map(|k| l[(a, k)] * d[k] * l[(b, k)]).sum();
+            (r - w[(a, b)]).abs()
+        })
+        .fold(0.0f64, f64::max);
+    (worst <= 1e-13 * scale && l.iter().all(|v| v.is_finite())).then_some((l, d))
+}
+
+/// The directional layout's directions for `W` under the plan's order `rank` (η `k` on
+/// direction `rank[k]`, `kernel_jit::Plan::th_rank`): [`ldl`] of `W` with η permuted into that
+/// order, its columns `v` back in η's coordinates and their weights `d`
+/// (`W = Σ_r d_r·v_r·v_rᵀ`).
+pub(super) struct Dirs {
+    pub v: DMatrix<f64>,
+    pub d: Vec<f64>,
+    l: DMatrix<f64>,
+    /// `order[i]` is the η ranked `i`.
+    order: Vec<usize>,
+}
+
+impl Dirs {
+    pub(super) fn new(w: &DMatrix<f64>, rank: &[u16]) -> Option<Dirs> {
+        let n = w.nrows();
+        let mut order = vec![usize::MAX; n];
+        for (k, &r) in rank.iter().enumerate().take(n) {
+            *order.get_mut(r as usize)? = k;
+        }
+        if order.contains(&usize::MAX) {
+            return None;
+        }
+        let wp = DMatrix::from_fn(n, n, |i, j| w[(order[i], order[j])]);
+        let (l, d) = ldl(&wp)?;
+        let v = DMatrix::from_fn(n, n, |k, r| l[(rank[k] as usize, r)]);
+        Some(Dirs { v, d, l, order })
+    }
+
+    /// `β` with `Σ_r β_r·v_r = a`: an adjoint `a` of `G` in the directions' coordinates
+    /// (`Σ_r β_r·v_rᵀG = aᵀG`).
+    pub(super) fn coords(&self, a: &[f64]) -> Vec<f64> {
+        let ap: Vec<f64> = self.order.iter().map(|&k| a[k]).collect();
+        unit_lower_solve(&self.l, &ap)
+    }
+}
+
+/// `β` with `L·β = a`, `L` unit lower-triangular ([`ldl`]'s): forward substitution.
+pub(super) fn unit_lower_solve(l: &DMatrix<f64>, a: &[f64]) -> Vec<f64> {
+    let mut b = a.to_vec();
+    for r in 0..b.len() {
+        b[r] -= (0..r).map(|k| l[(r, k)] * b[k]).sum::<f64>();
+    }
+    b
 }
 
 /// A quadrature node's plan forward, kept for its one reverse.
@@ -452,13 +542,14 @@ fn agq_planned_over(
         }
     }
     // The contracted route's second-order step (module docs, steps 4-5): `W` from the adjoints of
-    // `C`, its eigenpairs, the directional forward's `κ`, and `B`'s adjoint folded into `A`'s.
+    // `C`, its `L·D·Lᵀ`, the directional forward's `κ`, and `B`'s adjoint folded into `A`'s.
     let th = if contracted {
         let (plan, _, _) = mode_fwd?;
         let adj: Vec<f64> = c_leaves.iter().map(|&l| l.adj(&base[0])).collect();
         let w = packed_adjoint_matrix(&adj, n);
-        let eig = nalgebra::SymmetricEigen::new(w);
-        let (sv, vm) = (eig.eigenvalues, eig.eigenvectors);
+        let dirs = Dirs::new(&w, plan.th_rank())?;
+        let sv = dirs.d.clone();
+        let vm = &dirs.v;
         let layout = Layout { n: n as u16, m: n as u16, th: true, wide: false, tan: 0 };
         let l = layout.lanes();
         let mut u = kj_fwd::Buf::new(n * l);
@@ -501,7 +592,7 @@ fn agq_planned_over(
         for (a, c) in base[0].iter_mut().zip(bb.iter()) {
             *a += c;
         }
-        Some((layout, fwd, sv, vm, hw, plan))
+        Some((layout, fwd, sv, dirs, hw, plan))
     } else {
         None
     };
@@ -572,13 +663,14 @@ fn agq_planned_over(
     let lf = r1.lanes();
     let mut du_bar = vec![0.0; n_rows * lf];
     match &th {
-        // `ā_f`, the rotated `ā_G` (`V` orthonormal) and `½ℓ′·s_r` on the curvature lanes.
-        Some((_, _, sv, vm, hw, _)) => {
+        // `ā_f`, `ā_G` in the directions' coordinates (`L·β = ā_G`, so `Σ_r β_r·l_rᵀG = ā_Gᵀ·G`)
+        // and `½ℓ′·d_r` on the curvature lanes.
+        Some((_, _, sv, dirs, hw, _)) => {
             for j in 0..n_rows {
                 du_bar[j * lf] = ba(0, fr[j]);
-                for r in 0..n {
-                    du_bar[j * lf + 1 + r] =
-                        (0..n).map(|k| ba(0, gr[j][k]) * vm[(k, r)]).sum::<f64>();
+                let a: Vec<f64> = (0..n).map(|k| ba(0, gr[j][k])).collect();
+                for (r, b) in dirs.coords(&a).into_iter().enumerate() {
+                    du_bar[j * lf + 1 + r] = b;
                     du_bar[j * lf + 1 + n + r] = hw[j] * sv[r];
                 }
             }
@@ -761,4 +853,61 @@ fn agq_planned_over(
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod ldl_tests {
+    use super::{ldl, unit_lower_solve};
+    use nalgebra::DMatrix;
+
+    /// `A·Aᵀ` (positive definite) from a fixed non-symmetric `A`, scaled by `sign`.
+    fn definite(n: usize, sign: f64) -> DMatrix<f64> {
+        let a = DMatrix::from_fn(n, n, |i, j| {
+            ((3 * i + 7 * j + 1) as f64).sin() + if i == j { 2.0 } else { 0.0 }
+        });
+        (&a * a.transpose()) * sign
+    }
+
+    /// `L·D·Lᵀ` reproduces a definite `W` of either sign to round-off, `L` is unit lower-triangular
+    /// (the directional layout's fold reads exactly that: `kernel_jit::lower_spec`), and
+    /// `unit_lower_solve` inverts it. A semidefinite `W` (a zero row and column) keeps a zero
+    /// weight on a one-hot direction; an indefinite one with a zero leading pivot declines.
+    #[test]
+    fn ldl_reproduces_definite_and_semidefinite_w_and_declines_a_zero_pivot() {
+        for (n, sign) in [(1, 1.0), (3, 1.0), (6, -1.0), (14, 1.0)] {
+            let w = definite(n, sign);
+            let (l, d) = ldl(&w).expect("a definite W factors");
+            let back = &l
+                * DMatrix::from_diagonal(&nalgebra::DVector::from_vec(d.clone()))
+                * l.transpose();
+            let scale = w.amax();
+            assert!((back - &w).amax() <= 1e-14 * scale * n as f64, "n {n}");
+            for r in 0..n {
+                assert_eq!(l[(r, r)], 1.0);
+                for k in 0..r {
+                    assert_eq!(l[(k, r)], 0.0, "zero above the diagonal");
+                }
+                assert!(d[r] * sign > 0.0, "every weight has W's sign");
+            }
+            let a: Vec<f64> = (0..n).map(|k| (k as f64 * 0.7).cos()).collect();
+            let b = unit_lower_solve(&l, &a);
+            for k in 0..n {
+                let lb: f64 = (0..n).map(|r| l[(k, r)] * b[r]).sum();
+                assert!((lb - a[k]).abs() <= 1e-12 * (1.0 + a[k].abs()), "L·β = a at {k}");
+            }
+        }
+        let mut w = definite(4, 1.0);
+        for k in 0..4 {
+            w[(1, k)] = 0.0;
+            w[(k, 1)] = 0.0;
+        }
+        let (l, d) = ldl(&w).expect("a semidefinite W factors");
+        assert_eq!(d[1], 0.0);
+        assert!(
+            (0..4).all(|k| l[(k, 1)] == if k == 1 { 1.0 } else { 0.0 }),
+            "direction 1 stays one-hot"
+        );
+        let swap = DMatrix::from_row_slice(2, 2, &[0.0, 1.0, 1.0, 0.0]);
+        assert!(ldl(&swap).is_none(), "an indefinite W with a zero leading pivot declines");
+    }
 }

@@ -496,7 +496,7 @@ thread_local! {
     /// Test switch: the exact anchor's prediction basis takes its curvature on the dense `Q`
     /// lanes (the full second-order layout's forward over reverse) — the contraction's oracle.
     pub static COV_CONTRACT_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Curvatures this thread formed along `W`'s eigen-directions ([`CovPlan::contracted_curvature`]).
+    /// Curvatures this thread formed along `W`'s `L·D·Lᵀ` directions ([`CovPlan::contracted_curvature`]).
     pub static COV_CONTRACTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -785,14 +785,14 @@ impl CovPlan<'_> {
         }
     }
 
-    /// The exact anchor's prediction basis's curvature `(g, t)` ([`BasisAdj`]) along `W`'s
-    /// eigen-directions instead of on the dense `Q` lanes (van de Beek et al. 2026, Eq. 22 and
+    /// The exact anchor's prediction basis's curvature `(g, t)` ([`BasisAdj`]) along the columns
+    /// of `W = L·D·Lᵀ` (`agq::ldl`) instead of on the dense `Q` lanes (van de Beek et al. 2026, Eq. 22 and
     /// A9–A12: the contracted state σ and its adjoints ρ).
     ///
     /// The seed `ū` puts `c_j·W` on row `j`'s `Q` lanes ([`q_adjoint_factor`]). With
-    /// `W = Σ_r λ_r v_r v_rᵀ`, `Σ_j c_j⟨W, Q_j⟩ = Σ_j Σ_r c_j λ_r v_rᵀQ_j v_r`: the directional
-    /// layout (`Layout::th`, η seeded along the `v_r`, `1 + 2q` lanes) carries each `v_rᵀQ_j v_r`
-    /// and `v_rᵀG_j`, so `ūᵀP = Σ_j ū_fj f_j + (Vᵀū_Gj)·(VᵀG_j) + Σ_r c_jλ_r v_rᵀQ_j v_r` is one
+    /// `W = Σ_r d_r l_r l_rᵀ`, `Σ_j c_j⟨W, Q_j⟩ = Σ_j Σ_r c_j d_r l_rᵀQ_j l_r`: the directional
+    /// layout (`Layout::th`, η seeded along the `l_r`, `1 + 2q` lanes) carries each `l_rᵀQ_j l_r`
+    /// and `l_rᵀG_j`, so `ūᵀP = Σ_j ū_fj f_j + (L⁻¹ū_Gj)·(LᵀG_j) + Σ_r c_jd_r l_rᵀQ_j l_r` is one
     /// functional of its lanes, and its forward over reverse along the basis axes is
     /// `∇²(ūᵀP)·B` — the same derivatives as the dense layout's, at `1 + 2q` lanes instead of
     /// `1 + q + q(q+1)/2`. `W` is held at its value here, which is all the curvature term asks:
@@ -801,7 +801,9 @@ impl CovPlan<'_> {
     /// of [`Self::basis_reverse`].
     ///
     /// `None` (the dense layout then serves) outside the exact anchor's prediction plan, under
-    /// the oracle switch, or where a plan has no directional kernel or its guard fails there.
+    /// the oracle switch, where a plan has no directional kernel or its guard fails there, or
+    /// where `W` has no `L·D·Lᵀ` that reproduces it (an indefinite `W`, which a strict mode's
+    /// `±H⁻¹` never is).
     fn contracted_curvature(
         &self, b: &Basis, seed: &[f64], n_out: usize, nl: usize,
     ) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
@@ -819,8 +821,8 @@ impl CovPlan<'_> {
         let uq: Vec<f64> =
             (0..n_out).flat_map(|j| seed[j * nl + 1 + pn..(j + 1) * nl].iter().copied()).collect();
         let (c, w) = q_adjoint_factor(&uq, n_out, pn)?;
-        let eig = nalgebra::SymmetricEigen::new(w);
-        let (lam, v) = (eig.eigenvalues, eig.eigenvectors);
+        let dirs = super::agq::Dirs::new(&w, plan.th_rank())?;
+        let (v, lam) = (&dirs.v, &dirs.d);
         let layout = Layout { n: pn as u16, m: pn as u16, th: true, wide: false, tan: 0 };
         let l = layout.lanes();
         let eta = &self.sc.eta[..pn];
@@ -840,8 +842,9 @@ impl CovPlan<'_> {
         for j in 0..n_out {
             let s = &seed[j * nl..(j + 1) * nl];
             du_bar[j * l] = s[0];
-            for r in 0..pn {
-                du_bar[j * l + 1 + r] = (0..pn).map(|k| s[1 + k] * v[(k, r)]).sum::<f64>();
+            // `ū_G` in the directions' coordinates: `L·β = ū_G`, so `Σ_r β_r·l_rᵀG = ū_Gᵀ·G`.
+            for (r, bt) in dirs.coords(&s[1..1 + pn]).into_iter().enumerate() {
+                du_bar[j * l + 1 + r] = bt;
                 du_bar[j * l + 1 + pn + r] = c[j] * lam[r];
             }
         }
@@ -860,7 +863,19 @@ impl CovPlan<'_> {
             for ax in 0..n_ax {
                 tu[ax * w_in + lane_of(ax)] = 1.0;
             }
-            let rf = plan.forward_rows(layout, &uin, &pin, &tu, n_ax)?;
+            // The basis's second-order rows forward read along the directions, where the plan
+            // keeps no log of its own lanes; else the directional rows forward.
+            let vk: Vec<f64> = (0..ne).flat_map(|k| (0..pn).map(move |r| v[(k, r)])).collect();
+            let projected = match &kept.fwd {
+                super::KeptFwd::Rows(r2) if r2.seeds() == n_ax => {
+                    plan.rows_project(r2, layout, &vk)
+                }
+                _ => None,
+            };
+            let rf = match projected {
+                Some(rf) => rf,
+                None => plan.forward_rows(layout, &uin, &pin, &tu, n_ax)?,
+            };
             if !plan.rows_guard(&rf) {
                 return None;
             }

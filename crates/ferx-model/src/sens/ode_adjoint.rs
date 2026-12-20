@@ -5060,8 +5060,8 @@ pub fn set_exact_route(r: ExactRoute) {
 }
 
 /// Whether the exact anchor takes the contracted route (the full second-order layout, forming
-/// `Q`, is the test oracle `ExactRoute::Layout2`). It always does: `Σ_ab W_ab Q_ab` along `W`'s
-/// eigen-directions costs no more than on the dense `Q` lanes at any `q`, so there is no lane
+/// `Q`, is the test oracle `ExactRoute::Layout2`). It always does: `Σ_ab W_ab Q_ab` along the
+/// columns of `W = L·D·Lᵀ` (`agq::ldl`) costs no more than on the dense `Q` lanes at any `q`, so there is no lane
 /// threshold. Dense runs a second-order forward and reverse over `1 + q + q(q+1)/2` lanes and a
 /// first-order reverse 2; directional runs the Hessian's `q`-seed first-order reverse (whose θ
 /// lanes stand in for reverse 2), the directional forward and reverse over `1 + 2q` lanes, and
