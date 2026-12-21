@@ -8051,7 +8051,12 @@ fn choose_step(
     // A noise stop declares convergence like the single-trial floor, so the same guard arms it:
     // while the gradient norm is still falling, the backtrack runs on. (Letting the stop fire
     // there and calling it a failure sent every such solve to Nelder–Mead: 4.6k of them, the
-    // fit never converged.)
+    // fit never converged.) Nor does it fire at a gradient only a kink holds a stalled search at
+    // ([`kink::STALL_GNORM`]): there a short enough step moves the objective by less than its
+    // resolution whatever the gradient, so the trials say nothing about noise. Without this, two
+    // clipped subjects converged 5.4e-2 and 4.8e-3 from their minima
+    // (`tests/inner_kink_nonsmooth.rs`).
+    let noise_stop = enable_stall && !gnorm_improving && l2_norm(g) < kink::STALL_GNORM;
     let search = backtracking_line_search(
         obj,
         prime,
@@ -8062,7 +8067,7 @@ fn choose_step(
         line_search_point,
         short_line_search,
         floor,
-        enable_stall && !gnorm_improving,
+        noise_stop,
     );
     let (alpha, f_new, floor) = match search {
         LineSearch::Accepted(alpha, f_new) => (alpha, f_new, floor),

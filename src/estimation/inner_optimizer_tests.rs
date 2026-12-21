@@ -4700,23 +4700,23 @@ fn a_step_onto_an_ode_objective_has_its_pair_judged_as_ode() {
 /// stays `-1e-8` (never halved, so the full step's verification rejects it): at a plateaued
 /// gradient the deep backtrack stops at the noise floor and, the full step already tried on the
 /// gradient, converges; while the gradient is improving there is no noise stop and the search
-/// fails instead.
+/// fails instead. Nor may it stop at a gradient above `kink::STALL_GNORM`, where the same tiny
+/// rises come from a kink. Mutation: drop either condition of `noise_stop` and its case fails.
 #[test]
-fn choose_step_noise_stop_obeys_the_gradient_improving_guard() {
+fn choose_step_noise_stop_obeys_its_guards() {
     let x0 = [0.0];
-    let g0 = [-1e-8];
     let f0 = 10.0;
     let obj = |x: &[f64]| if x[0] == 0.0 { f0 } else { f0 + 5e-11 };
-    let grad = |_: &[f64]| vec![-1e-8];
-    let run = |improving: bool| {
+    let run = |g: f64, d: f64, improving: bool| {
+        let grad = |_: &[f64]| vec![g];
         let mut buf = [0.0];
         choose_step(
             &obj,
             None,
             &grad,
             &x0,
-            &[1.0],
-            &g0,
+            &[d],
+            &[g],
             f0,
             None,
             true,
@@ -4727,12 +4727,21 @@ fn choose_step_noise_stop_obeys_the_gradient_improving_guard() {
         )
     };
     assert!(
-        matches!(run(false), StepChoice::ConvergedAtFloor),
+        matches!(run(-1e-8, 1.0, false), StepChoice::ConvergedAtFloor),
         "gradient plateaued: the noise stop converges"
     );
     assert!(
-        matches!(run(true), StepChoice::Failed),
+        matches!(run(-1e-8, 1.0, true), StepChoice::Failed),
         "gradient still improving: no noise stop, hence no convergence"
+    );
+    // The same predicted gain (1e-8) from a gradient on either side of the threshold.
+    assert!(
+        matches!(run(-0.5, 2e-8, false), StepChoice::ConvergedAtFloor),
+        "below the kink threshold: the noise stop converges"
+    );
+    assert!(
+        matches!(run(-2.0, 5e-9, false), StepChoice::Failed),
+        "a kink's gradient: no noise stop, hence no convergence"
     );
 }
 
