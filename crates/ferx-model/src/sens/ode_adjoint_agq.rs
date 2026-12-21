@@ -233,7 +233,6 @@ pub(super) fn agq_planned(
             } else {
                 Some(node_forward(model, subject, lay, theta, sigma, sde, mode_plan, &b0[..])?)
             };
-            // The node's location, a plan run on `[L, η̂, z]`.
             // The term the value path scores at this node, in plain arithmetic: whether the
             // node is one the objective drops (its predictions `NaN`, a variance out of range).
             let unusable = || {
@@ -247,6 +246,7 @@ pub(super) fn agq_planned(
             if fwd.as_ref().is_some_and(|(du, ..)| du.iter().any(|v| !v.is_finite())) {
                 continue;
             }
+            // The node's location, a plan run on `[L, η̂, z]`.
             let loc_in: Vec<f64> = lh_vals.iter().chain(eta).chain(z.iter()).copied().collect();
             let loc = match loc_plan
                 .as_ref()

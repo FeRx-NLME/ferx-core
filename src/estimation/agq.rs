@@ -116,15 +116,6 @@ fn laplace_mode_nll_reuse_enabled() -> bool {
     })
 }
 
-/// Escape hatch for A/B timing and parity: `FERX_NO_AGQ_PLANNED_NLL_REUSE=1` makes the value
-/// path re-predict every node instead of taking the score pass's objective.
-fn planned_nll_reuse_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("FERX_NO_AGQ_PLANNED_NLL_REUSE").map(|v| v != "1").unwrap_or(true)
-    })
-}
-
 /// Hard cap on the tensor-grid size `n_agq^n_eta`, enforced at model-check time by
 /// [`crate::api::check_model_options`]. The tensor rule costs one full likelihood
 /// evaluation per node per subject per outer iteration, so the grid — not the node count —
@@ -567,7 +558,7 @@ fn agq_subject_evaluate(
 
     // The score pass's plan scored this very grid (anchor, nodes, weights): its objective is
     // the value, with no second prediction of every node. One node keeps its own fast path.
-    if let Some(nll) = planned_nll.filter(|_| nodes.len() > 1 && planned_nll_reuse_enabled()) {
+    if let Some(nll) = planned_nll.filter(|_| nodes.len() > 1) {
         return nll;
     }
 
