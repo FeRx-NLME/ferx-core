@@ -914,6 +914,13 @@ impl Drop for PolishOff {
     }
 }
 
+/// Test hook: how many AGQ node reverses this thread's streaming loop has run, a proof that a
+/// grid went through it.
+#[cfg(any(test, feature = "test-support"))]
+pub fn agq_node_reverses() -> usize {
+    agq::NODE_REVERSES.with(|c| c.get())
+}
+
 pub fn polish_steps() -> usize {
     #[cfg(any(test, feature = "test-support"))]
     return POLISH_BUDGET.with(|c| c.get());

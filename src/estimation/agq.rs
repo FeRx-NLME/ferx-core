@@ -513,6 +513,7 @@ pub(crate) fn agq_subject_nll(
         schedule,
         None,
         None,
+        None,
     )
 }
 
@@ -541,7 +542,7 @@ fn agq_subject_evaluate(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, stack: &Stack,
     b_hat: &[f64], nodes: &[f64], log_weights: &[f64], anchor: HessianAnchor,
     schedule: Option<&pk::event_driven::EventSchedule>, terminal_hessian: Option<&DMatrix<f64>>,
-    terminal_mode_nll: Option<f64>,
+    terminal_mode_nll: Option<f64>, planned_nll: Option<f64>,
 ) -> f64 {
     let d = stack.d();
     let mut scratch = pk::EventPkParams::with_capacity_for(subject);
@@ -553,6 +554,12 @@ fn agq_subject_evaluate(
     // product is the single empty node — but there is no Σ to factor, so short-circuit.)
     if d == 0 {
         return stack.nll_at(model, subject, params, b_hat, &mut scratch, schedule);
+    }
+
+    // The score pass's plan scored this very grid (anchor, nodes, weights): its objective is
+    // the value, with no second prediction of every node. One node keeps its own fast path.
+    if let Some(nll) = planned_nll.filter(|_| nodes.len() > 1) {
+        return nll;
     }
 
     let h = matches!(anchor, HessianAnchor::Exact)
@@ -734,6 +741,7 @@ pub(crate) fn agq_subject_term_with_work(
         schedule,
         terminal.and_then(|t| t.0.as_ref()),
         terminal.map(|t| t.1),
+        None,
     )
 }
 
@@ -818,6 +826,7 @@ fn agq_population_nll_impl(
             schedule,
             terminal_work.and_then(|all| all[i].0.as_ref()),
             terminal_work.map(|all| all[i].1),
+            None,
         )
     });
     per_subject.iter().sum()
@@ -952,6 +961,8 @@ fn agq_population_evaluate_impl(
                 schedule,
                 mode.hessian.as_ref(),
                 terminal_work.map(|all| all[i].1),
+                // The score pass scored the grid at this mode already.
+                score.is_some().then_some(mode.objective).flatten(),
             );
             (nll, score, mode)
         });
