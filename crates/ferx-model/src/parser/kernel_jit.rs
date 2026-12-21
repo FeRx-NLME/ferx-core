@@ -4053,6 +4053,16 @@ pub struct ChunkProgram {
     spec: Vec<(DirMask, u16)>,
     n_in: usize,
     compiled: Mutex<HashMap<(Layout, Sweep), Option<Arc<Tiered>>>>,
+    /// This program cut to a subset of its outputs ([`Self::restrict`]), per subset.
+    restricted: Mutex<HashMap<Vec<usize>, Option<Arc<Restricted>>>>,
+}
+
+/// A chunk program cut to the outputs one seed set reads: only the instructions in those
+/// outputs' backward cone (every other input and temporary is never loaded or computed), and
+/// which of the chunk's inputs the cut still reads.
+pub struct Restricted {
+    prog: Arc<ChunkProgram>,
+    used: Vec<bool>,
 }
 
 /// The gate orders a variant can have: a second-order payload, a tangent block and a reverse.
@@ -4092,6 +4102,84 @@ pub fn resolve_gates(code: &[Flat], n_regs: usize, g: usize) -> Option<Vec<Flat>
 }
 
 impl ChunkProgram {
+    /// This program keeping only the outputs `keep` (positions in its output list, ascending),
+    /// renumbered in that order, and the instructions in their backward cone: a reverse of the
+    /// cut seeded on those outputs is the full reverse's with every other output's seed zero,
+    /// bit for bit (every kept instruction runs as it did), minus the work that seed set never
+    /// reaches. `None` where the program has an effect the cone would not see (a host call or
+    /// a loop). Built once per subset.
+    fn restrict(&self, keep: &[usize]) -> Option<Arc<Restricted>> {
+        let mut m = self.restricted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(r) = m.get(keep) {
+            return r.clone();
+        }
+        let r = self.cut(keep).map(Arc::new);
+        m.insert(keep.to_vec(), r.clone());
+        r
+    }
+
+    fn cut(&self, keep: &[usize]) -> Option<Restricted> {
+        let rank = |state: u32| keep.binary_search(&(state as usize)).ok();
+        let mut live = vec![false; self.n_regs];
+        let mut kept = vec![false; self.code.len()];
+        for (i, f) in self.code.iter().enumerate().rev() {
+            match *f {
+                Flat::Host { .. }
+                | Flat::HostArg { .. }
+                | Flat::HostOut { .. }
+                | Flat::Loop { .. }
+                | Flat::LoopArg { .. }
+                | Flat::LoopOut { .. }
+                | Flat::Branch { .. }
+                | Flat::Jump { .. }
+                | Flat::Move { .. } => return None,
+                Flat::Deriv { state, a } => {
+                    if rank(state).is_some() {
+                        kept[i] = true;
+                        live[a as usize] = true;
+                    }
+                }
+                _ => {
+                    if def(f).is_some_and(|d| live[d as usize]) {
+                        kept[i] = true;
+                        for a in uses(f).into_iter().flatten() {
+                            live[a as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+        let mut used = vec![false; self.n_in];
+        let mut code = Vec::with_capacity(self.code.len());
+        for (f, k) in self.code.iter().zip(kept) {
+            if !k {
+                continue;
+            }
+            match *f {
+                Flat::LoadState { i, .. } => {
+                    used[i as usize] = true;
+                    code.push(*f);
+                }
+                Flat::Deriv { state, a } => {
+                    code.push(Flat::Deriv { state: rank(state)? as u32, a });
+                }
+                _ => code.push(*f),
+            }
+        }
+        code.shrink_to_fit();
+        Some(Restricted {
+            prog: Arc::new(ChunkProgram {
+                code,
+                n_regs: self.n_regs,
+                spec: self.spec.clone(),
+                n_in: self.n_in,
+                compiled: Mutex::new(HashMap::new()),
+                restricted: Mutex::new(HashMap::new()),
+            }),
+            used,
+        })
+    }
+
     /// The kernel over `layout` for `sweep` (built on first use).
     fn get(&self, layout: Layout, sweep: Sweep) -> Option<Arc<Tiered>> {
         let sweep = sweep.at(layout);
@@ -4404,6 +4492,10 @@ pub struct Plan {
     /// does not: a freed plan's address is reused, so a kept forward ([`Kept`]) keyed by it could
     /// be adopted by an unrelated plan whose inputs happen to match (ABA, #2786 review #7).
     serial: u64,
+    /// The plan restricted to a subset of its outputs ([`Plan::restrict`]), per subset.
+    subs: Mutex<Vec<(Vec<usize>, Option<Arc<Plan>>)>>,
+    /// The plan this one was cut from, by serial: a forward of that plan serves its reverse.
+    sub_of: Option<u64>,
 }
 
 /// A fresh `Plan::serial`.
@@ -4487,6 +4579,7 @@ pub fn build_chunk(
                 spec,
                 n_in: ins.len(),
                 compiled: Mutex::new(HashMap::new()),
+                restricted: Mutex::new(HashMap::new()),
             });
             let bucket = cache.entry(key).or_default();
             bucket.retain(|w| w.strong_count() > 0);
@@ -4919,6 +5012,8 @@ impl Recording {
             ode_override: self.ode.then(crate::ode::solver::current_ode_override),
             declined: self.declined,
             serial: next_serial(),
+            subs: Mutex::new(Vec::new()),
+            sub_of: None,
         }
     }
 
@@ -5193,6 +5288,8 @@ impl Recording {
             ode_override: None,
             declined: 0,
             serial: next_serial(),
+            subs: Mutex::new(Vec::new()),
+            sub_of: None,
         };
         Some((plan, src))
     }
@@ -6394,6 +6491,109 @@ impl Plan {
         self.sweep_back(f, layout, Sweep::Reverse, seeds, u_bar, p_bar, du_bar)
     }
 
+    /// [`Self::reverse_from`] for the outputs `keep` (positions in the plan's output list,
+    /// ascending) alone: `du_bar` holds one block of `keep.len() × lanes` per seed. Each seed
+    /// is the full reverse's with every other output's adjoint zero, bit for bit, but runs only
+    /// the instructions in `keep`'s backward cone ([`Self::restrict`]), and the forward prefix
+    /// it recomputes is the cone's. `None`, running nothing, where the plan has no such cut (a
+    /// loop call, a host call): the caller reverses the whole plan.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reverse_subset_from(
+        &self, keep: &[usize], f: &Fwd, layout: Layout, seeds: usize, u_bar: &mut [f64],
+        p_bar: &mut [f64], du_bar: &[f64],
+    ) -> Option<bool> {
+        let sub = self.restrict(keep)?;
+        Some(sub.sweep_back_of(self, f, layout, Sweep::Reverse, seeds, u_bar, p_bar, du_bar))
+    }
+
+    /// This plan cut to the outputs `keep` (`ChunkProgram::restrict` per chunk, the calls
+    /// that reach none of them dropped): the same slots, so a forward of this plan is its
+    /// forward too, but a reverse runs only the cone. Reverse-only: no guard, no loop calls.
+    /// Built once per subset.
+    pub fn restrict(&self, keep: &[usize]) -> Option<Arc<Plan>> {
+        if let Some((_, p)) = self
+            .subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(k, _)| k == keep)
+        {
+            return p.clone();
+        }
+        let p = self.cut(keep).map(Arc::new);
+        self.subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((keep.to_vec(), p.clone()));
+        p
+    }
+
+    /// The instructions this plan's chunks hold (a test counts what a cut drops).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn n_insts(&self) -> usize {
+        self.calls
+            .iter()
+            .map(|c| match c {
+                Call::Chunk { prog, .. } => prog.code.len(),
+                Call::Loop { .. } => 0,
+            })
+            .sum()
+    }
+
+    fn cut(&self, keep: &[usize]) -> Option<Plan> {
+        if !self.chunky || self.sub_of.is_some() || keep.windows(2).any(|w| w[0] >= w[1]) {
+            return None;
+        }
+        let mut need = vec![false; self.n_slots];
+        for &k in keep {
+            need[*self.outs.get(k)? as usize] = true;
+        }
+        let mut calls: Vec<Call> = Vec::new();
+        for c in self.calls.iter().rev() {
+            let Call::Chunk { prog, idx, lits, .. } = c else {
+                return None;
+            };
+            let n_in = prog.n_in;
+            let reads: Vec<usize> =
+                (0..idx.len() - n_in).filter(|&j| need[idx[n_in + j] as usize]).collect();
+            if reads.is_empty() {
+                continue;
+            }
+            let r = prog.restrict(&reads)?;
+            let mut nidx: Vec<u32> = idx[..n_in].to_vec();
+            nidx.extend(reads.iter().map(|&j| idx[n_in + j]));
+            for (i, &u) in r.used.iter().enumerate() {
+                if u {
+                    need[idx[i] as usize] = true;
+                }
+            }
+            calls.push(Call::Chunk {
+                prog: r.prog.clone(),
+                idx: nidx.into_boxed_slice(),
+                lits: lits.clone(),
+                guard: None,
+            });
+        }
+        calls.reverse();
+        Some(Plan {
+            calls,
+            n_slots: self.n_slots,
+            layout: self.layout,
+            lanes: self.lanes,
+            n_eta: self.n_eta,
+            n_theta: self.n_theta,
+            outs: keep.iter().map(|&k| self.outs[k]).collect(),
+            guard: None,
+            chunky: true,
+            resolved: Default::default(),
+            ode_override: None,
+            declined: 0,
+            serial: next_serial(),
+            subs: Mutex::new(Vec::new()),
+            sub_of: Some(self.serial),
+        })
+    }
+
     /// Forward over reverse (#2980): one reverse sweep of a kept forward at the tangent layout
     /// `f.layout`, carrying the tangents of every adjoint along the layout's directions. `du_bar`,
     /// `u_bar` and `p_bar` are laid out as the forward's lanes: per location the base lanes'
@@ -6410,6 +6610,18 @@ impl Plan {
         self.sweep_back(f, f.layout, sweep, seeds, u_bar, p_bar, du_bar)
     }
 
+    /// [`Self::sweep_back`] of a cut ([`Self::restrict`]) over `owner`'s kept forward.
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_back_of(
+        &self, owner: &Plan, f: &Fwd, layout: Layout, sweep: Sweep, seeds: usize,
+        u_bar: &mut [f64], p_bar: &mut [f64], du_bar: &[f64],
+    ) -> bool {
+        if self.sub_of != Some(owner.serial) || f.plan != owner as *const Plan as usize {
+            return false;
+        }
+        self.sweep_back_from(f, layout, sweep, seeds, u_bar, p_bar, du_bar)
+    }
+
     /// [`Self::reverse_from`] and [`Self::reverse_tangent_from`]: the same buffers and the same
     /// walk back through the calls, the chunks' kernels and the loops' bodies those of `sweep`.
     #[allow(clippy::too_many_arguments)]
@@ -6417,7 +6629,18 @@ impl Plan {
         &self, f: &Fwd, layout: Layout, sweep: Sweep, seeds: usize, u_bar: &mut [f64],
         p_bar: &mut [f64], du_bar: &[f64],
     ) -> bool {
-        if f.plan != self as *const Plan as usize || !prefix_layout(layout, f.layout) {
+        if f.plan != self as *const Plan as usize {
+            return false;
+        }
+        self.sweep_back_from(f, layout, sweep, seeds, u_bar, p_bar, du_bar)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_back_from(
+        &self, f: &Fwd, layout: Layout, sweep: Sweep, seeds: usize, u_bar: &mut [f64],
+        p_bar: &mut [f64], du_bar: &[f64],
+    ) -> bool {
+        if !prefix_layout(layout, f.layout) {
             return false;
         }
         let Some(rev) = self.fns(layout, sweep) else {

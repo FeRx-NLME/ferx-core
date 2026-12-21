@@ -136,6 +136,7 @@ fn every_op_chunk() -> ChunkProgram {
         ],
         n_in: 4,
         compiled: Mutex::new(HashMap::new()),
+        restricted: Mutex::new(HashMap::new()),
     }
 }
 
