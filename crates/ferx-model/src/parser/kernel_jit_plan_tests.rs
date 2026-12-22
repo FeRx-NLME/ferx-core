@@ -828,7 +828,14 @@ fn zero_tangent_chunk(live: bool) -> (ChunkProgram, Layout) {
         (if live { DirMask::ALL } else { DirMask::NONE }, u16::MAX),
     ];
     let layout = Layout { n: 3, m: 0, th: false, wide: false, tan: 0 };
-    let cp = ChunkProgram { code, n_regs: 8, spec, n_in: 4, compiled: Mutex::new(HashMap::new()) };
+    let cp = ChunkProgram {
+        code,
+        n_regs: 8,
+        spec,
+        n_in: 4,
+        compiled: Mutex::new(HashMap::new()),
+        restricted: Mutex::new(HashMap::new()),
+    };
     (cp, layout)
 }
 
@@ -976,6 +983,7 @@ fn simd_chunk() -> (ChunkProgram, Layout) {
         spec: vec![(DirMask::ALL, u16::MAX); 3],
         n_in: 3,
         compiled: Mutex::new(HashMap::new()),
+        restricted: Mutex::new(HashMap::new()),
     };
     (cp, layout)
 }

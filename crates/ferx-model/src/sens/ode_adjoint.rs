@@ -914,6 +914,13 @@ impl Drop for PolishOff {
     }
 }
 
+/// Test hook: how many AGQ node reverses this thread's streaming loop has run, a proof that a
+/// grid went through it.
+#[cfg(any(test, feature = "test-support"))]
+pub fn agq_node_reverses() -> usize {
+    agq::NODE_REVERSES.with(|c| c.get())
+}
+
 pub fn polish_steps() -> usize {
     #[cfg(any(test, feature = "test-support"))]
     return POLISH_BUDGET.with(|c| c.get());
@@ -4459,34 +4466,48 @@ pub fn run(
         ng.as_ref().map(|j| j.g.len()),
         &so.placed.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
     ));
-    let kr = kernel::kernel_run(
-        model,
-        subject,
-        variant,
-        crate::sens::num::vm::Layout::F64,
-        &inp.vals,
-        1 + n,
-        &|lv| {
-            let t = |l: kernel::Leaf| l.tr(lv);
-            let f: Vec<kj_tr::Tr> = fr.iter().map(|&l| t(l)).collect();
-            let g: Vec<Vec<kj_tr::Tr>> =
-                gr.iter().map(|r| r.iter().map(|&l| t(l)).collect()).collect();
-            let p0: Option<Vec<kj_tr::Tr>> =
-                pr0.as_ref().map(|v| v.iter().map(|&l| t(l)).collect());
-            let e: Vec<kj_tr::Tr> = er.iter().map(|&l| t(l)).collect();
-            let p = param_tr(model, subject, &pr, lv)?;
-            let (fv, lg) = match ng_r.as_ref() {
-                Some(n) => {
-                    objective_ng(&ctx, interaction, &f, &g, &e, p0.as_deref(), &ng_tr(n, lv), &p)?
-                }
-                None => objective(&ctx, interaction, &f, &g, &e, p0.as_deref(), &p)?,
-            };
-            Some(std::iter::once(fv).chain(lg).collect())
-        },
-    )?;
-    // Every output's adjoint at every leaf: one reverse seeded with each output.
-    let unit = |o: usize| -> Vec<f64> { (0..=n).map(|c| if c == o { 1.0 } else { 0.0 }).collect() };
-    let base = kr.reverse_values(&(0..=n).map(unit).collect::<Vec<_>>())?;
+    let f64l = crate::sens::num::vm::Layout::F64;
+    // `F` and `∇_η l` are the outputs of one plan, recorded once and run forward once.
+    let kr = kernel::kernel_run(model, subject, variant, f64l, &inp.vals, 1 + n, &|lv| {
+        let t = |l: kernel::Leaf| l.tr(lv);
+        let f: Vec<kj_tr::Tr> = fr.iter().map(|&l| t(l)).collect();
+        let g: Vec<Vec<kj_tr::Tr>> = gr.iter().map(|r| r.iter().map(|&l| t(l)).collect()).collect();
+        let p0: Option<Vec<kj_tr::Tr>> = pr0.as_ref().map(|v| v.iter().map(|&l| t(l)).collect());
+        let e: Vec<kj_tr::Tr> = er.iter().map(|&l| t(l)).collect();
+        let p = param_tr(model, subject, &pr, lv)?;
+        let (fv, lg) = match ng_r.as_ref() {
+            Some(n) => {
+                objective_ng(&ctx, interaction, &f, &g, &e, p0.as_deref(), &ng_tr(n, lv), &p)?
+            }
+            None => objective(&ctx, interaction, &f, &g, &e, p0.as_deref(), &p)?,
+        };
+        Some(std::iter::once(fv).chain(lg).collect())
+    })?;
+    // `(∇_η l)_k`.
+    let grad_val = |k: usize| kr.value(1 + k);
+    // Every output's adjoint at every leaf. A reverse runs its whole program for every seed, so
+    // each group of outputs is reversed on its own cut of the plan: only the instructions in
+    // its outputs' backward cone run (`F` alone reaches the log-determinant; `∇_η l`'s seeds
+    // do not).
+    #[cfg(any(test, feature = "test-support"))]
+    let whole = COMBINED_KERNEL.with(|c| c.get());
+    #[cfg(not(any(test, feature = "test-support")))]
+    let whole = false;
+    let unit = |o: usize, w: usize| -> Vec<f64> {
+        (0..w).map(|c| if c == o { 1.0 } else { 0.0 }).collect()
+    };
+    let base = if whole {
+        kr.reverse_values(&(0..=n).map(|o| unit(o, 1 + n)).collect::<Vec<_>>())?
+    } else {
+        let mut base = kr.reverse_values_of(&[0], &[vec![1.0]])?;
+        if n > 0 {
+            let keep: Vec<usize> = (1..=n).collect();
+            base.extend(
+                kr.reverse_values_of(&keep, &(0..n).map(|o| unit(o, n)).collect::<Vec<_>>())?,
+            );
+        }
+        base
+    };
     let ba = |o: usize, x: kernel::Leaf| x.adj(&base[o]);
     // Every lane's adjoints of the predictions through their plans, one reverse each seeded
     // with all `1 + N` lanes: per lane its η-derivative (value lanes of η's slots) and its θ
@@ -4541,7 +4562,7 @@ pub fn run(
     let grad_f = DVector::from_column_slice(&d_eta(0)?);
     let rows: Vec<Vec<f64>> = (0..n).map(|k| d_eta(1 + k)).collect::<Option<_>>()?;
     let h = DMatrix::from_fn(n, n, |k, m| 0.5 * (rows[k][m] + rows[m][k]));
-    let grad_l: Vec<f64> = (0..n).map(|k| kr.value(1 + k)).collect();
+    let grad_l: Vec<f64> = (0..n).map(grad_val).collect();
     let fz = if interaction { None } else { planned_pop.as_ref().map(|(_, v, _)| v.clone()) };
     let Some(w) = mode_solve(&h, &grad_f, &grad_l, || {
         let mut g =
@@ -4726,6 +4747,13 @@ impl ModeOut {
         self.hessian = None;
         self.eta_polished = None;
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Test switch: reverse the whole kernel plan once per seed (`1 + N` seeds), as before its
+    /// outputs were reversed on cuts of it ([`kernel::KernelRun::reverse_values_of`]).
+    pub static COMBINED_KERNEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(any(test, feature = "test-support"))]

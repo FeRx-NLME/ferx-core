@@ -4804,6 +4804,185 @@ fn runtime_declined_subject_is_served_exactly(n_agq: usize) {
 
 const SERVED_TOL: f64 = 1e-2;
 
+/// The grid runs through the streaming loop, every node's forward and reverse in turn with the
+/// running log-sum-exp maximum moving under the accumulated adjoints: one reverse per node (the
+/// counter proves the loop ran, so the gradient test below cannot pass through another path),
+/// and the gradient is the reconverged-FD oracle's, under both anchors on both engines.
+/// Mutations: skipping the rescale of the accumulators when the maximum moves, or weighting a
+/// node by its `e^{t}` without the running maximum, fail the FD bound.
+#[test]
+fn agq_grid_streams_through_the_node_loop_to_the_fd_gradient() {
+    use ferx_model::sens::ode_provider::adjoint::agq_node_reverses;
+    for src in [ONE_CPT_ORAL, ONE_CPT_ORAL_ODE] {
+        let one = parse_model_string(src).unwrap();
+        let s = subject(
+            &one,
+            vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+            ],
+            &TIMES,
+            &[0.1, -0.05, 0.2],
+        );
+        let params = &one.default_params;
+        let x = pack_params(params);
+        let eta = ebe_for(&one, &s, params, 1e-12, true);
+        for exact in [false, true] {
+            let before = agq_node_reverses();
+            let obj = Objective::Agq { n_agq: 3, exact };
+            let g = subject_adjoint_gradient(&one, &s, params, &x, eta.as_slice(), obj)
+                .expect("served");
+            let nodes = 3usize.pow(eta.len() as u32);
+            assert_eq!(agq_node_reverses() - before, nodes, "exact = {exact}: one reverse a node");
+            assert!(g.iter().all(|v| v.is_finite()) && g.iter().any(|v| *v != 0.0));
+            let worst = fd_oracle_agq(&one, &s, 3, exact);
+            assert!(worst < 6e-7, "exact = {exact}: {worst:.2e}");
+        }
+    }
+}
+
+/// The objective the score pass's plan scores (`ModeOut::objective`, which `agq_subject_evaluate`
+/// takes in place of re-walking the grid) is production's standalone objective at the `η` the pass
+/// scored: at the mode, off it (the gradient served at a mode-response-free `held` pass or not),
+/// and where the exact `H` is indefinite, so the anchor falls back (jitter, then `Ω⁻¹`) the same
+/// way in the kernel and in `agq_proposal`. The fixture proves each regime was reached.
+/// Mutation: taking the plan's `A` without `½ log|H_a|` of the fallback factor, or over only the
+/// nodes the value path keeps, moves a case by far more than the bound.
+#[test]
+fn the_plans_objective_is_the_repredicted_one_off_the_mode_held_and_with_an_indefinite_h() {
+    let (mut off_mode, mut indefinite, mut held_served, mut worst) = (0, 0, 0, 0.0f64);
+    for src in [ONE_CPT_ORAL, ONE_CPT_ORAL_ODE] {
+        let one = parse_model_string(src).unwrap();
+        let s = subject(
+            &one,
+            vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+            ],
+            &TIMES,
+            &[0.1, -0.05, 0.2],
+        );
+        let params = &one.default_params;
+        let x = pack_params(params);
+        let pt = PackedPoint::new(params, &x).expect("packed point");
+        let ebe = ebe_for(&one, &s, params, 1e-12, true);
+        let shifts: [[f64; 3]; 5] =
+            [[0.0; 3], [0.3, -0.2, 0.25], [1.5, -1.2, 1.0], [-2.0, 1.8, -1.5], [3.0, 3.0, -3.0]];
+        for shift in shifts {
+            let eta: Vec<f64> = ebe.iter().zip(shift).map(|(e, d)| e + d).collect();
+            // Whether the exact inner Hessian here is positive definite.
+            let jets = canonical_jets(&one, &s, None, &params.theta, None, &eta).expect("jets");
+            let (f, g) = jets.f_g();
+            let q: Vec<Vec<f64>> = (0..jets.rows()).map(|j| jets.row_q(j).to_vec()).collect();
+            let ctx = crate::sens::focei_kernel::LikCtx::new(&one, &s, params);
+            let p = crate::sens::focei_kernel::ParT::of(&one, &s, params);
+            let Some(h) =
+                crate::sens::focei_kernel::inner_hessian_generic(&ctx, &f, &g, &q, &eta, &p)
+            else {
+                continue;
+            };
+            let h = DMatrix::from_fn(eta.len(), eta.len(), |a, b| h[a][b]);
+            let indef = h.clone().cholesky().is_none();
+            for exact in [false, true] {
+                for held in [false, true] {
+                    let mut out = ModeOut { want_hessian: exact, ..ModeOut::default() };
+                    let obj = Objective::Agq { n_agq: 3, exact };
+                    let Some(_) = adjoint_gradient(&one, &s, &pt, &eta, obj, held, Some(&mut out))
+                    else {
+                        continue;
+                    };
+                    let Some(plan) = out.objective else { continue };
+                    let at = out.eta_polished.clone().unwrap_or_else(|| eta.clone());
+                    let want = agq_prod(&one, &s, params, &at, 3, exact);
+                    if !(want.is_finite() && want < 1e19) {
+                        continue;
+                    }
+                    let rel = (plan - want).abs() / (1.0 + want.abs());
+                    assert!(
+                        rel < 1e-9,
+                        "{shift:?} exact={exact} held={held} indef={indef}: {plan} vs {want}"
+                    );
+                    assert!(rel.is_finite());
+                    worst = worst.max(rel);
+                    if shift != [0.0; 3] {
+                        off_mode += 1;
+                    }
+                    if indef && exact {
+                        indefinite += 1;
+                    }
+                    if held && at == eta {
+                        held_served += 1;
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("plan vs re-predicted: worst rel {worst:.3e}; off-mode {off_mode}, indefinite-H {indefinite}, held {held_served}");
+    assert!(off_mode > 0 && indefinite > 0 && held_served > 0, "a regime was never reached");
+}
+
+/// The fused outer-loop evaluation takes each subject's value from the score pass's plan (its
+/// nodes are predicted once), not from `agq_terms`' second walk of the grid. At the EBE, under
+/// both anchors and on both engines, that value is production's standalone objective
+/// (`agq_subject_objective_anchored`, which re-predicts every node) to round-off.
+#[test]
+fn the_fused_agq_value_is_the_plans_objective() {
+    use crate::types::{EstimationMethod, FitOptions, HessianAnchor, Population};
+    let mut worst = 0.0f64;
+    for src in [ONE_CPT_ORAL, ONE_CPT_ORAL_ODE] {
+        let one = parse_model_string(src).unwrap();
+        let s = subject(
+            &one,
+            vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+            ],
+            &TIMES,
+            &[0.1, -0.05, 0.2],
+        );
+        let params = &one.default_params;
+        let x = pack_params(params);
+        let population = Population {
+            subjects: vec![s.clone()],
+            covariate_names: Vec::new(),
+            dv_column: "DV".into(),
+            input_columns: Vec::new(),
+            exclusions: None,
+            warnings: Vec::new(),
+        };
+        let eta = ebe_for(&one, &s, params, 1e-12, true);
+        let bounds = crate::estimation::parameterization::compute_bounds(params);
+        for (anchor, exact) in [(HessianAnchor::GaussNewton, false), (HessianAnchor::Exact, true)] {
+            // The score pass's anchor is the options' (`hessian_anchor`): FOCEI's is Gauss-Newton.
+            let method = if exact { EstimationMethod::Laplace } else { EstimationMethod::FoceI };
+            let options = FitOptions { method, n_agq: 3, ..FitOptions::default() };
+            assert_eq!(options.hessian_anchor(), anchor);
+            let fused = crate::estimation::agq::agq_population_evaluate(
+                &one,
+                &population,
+                params,
+                params,
+                &x,
+                &[eta.clone()],
+                &[Vec::new()],
+                &bounds,
+                &options,
+                3,
+                anchor,
+                false,
+                None,
+            );
+            let standalone = agq_prod(&one, &s, params, eta.as_slice(), 3, exact);
+            assert!(standalone.is_finite() && standalone < 1e19);
+            let rel = (fused.nll - standalone).abs() / (1.0 + standalone.abs());
+            assert!(rel.is_finite());
+            worst = worst.max(rel);
+            assert!(rel < 1e-9, "exact = {exact}: {} vs {standalone}: {rel:.2e}", fused.nll);
+        }
+    }
+    eprintln!("fused vs standalone AGQ value, worst rel {worst:.3e}");
+}
+
 /// #2713: a FOCEI gradient declined at its mode system says so. Off the mode, on a grid
 /// point where the exact `H` is indefinite (`laplace_serves_the_prior_precision_anchor_fallback`'s
 /// search), `mode_solve` declines and the pass sets `mode_system_declined`, with the mode
@@ -4978,10 +5157,10 @@ fn dropped_node_parity(model: &CompiledModel, etas: &[f64]) -> f64 {
 /// subject is served exactly, not declined to finite differences. `CL = 16*TVCL*e^eta*(c -
 /// eta^3)^(1/2)` (the parser's `sqrt` clamps at 0; `^` does not) is `NaN` for `eta_CL^3 > c`,
 /// `c = 0.008`: the mode `eta_CL ~ 0.01` and the lower nodes are finite, and 9 of the 27 nodes
-/// (the upper `eta_CL` third) are not. Those nodes' forwards record, with `NaN` predictions,
-/// so the first gradient does not form and the retry over the 18 live nodes serves it.
-/// Mutations: never retrying (`return None` after the first run), or keeping every node in
-/// the retry, each kill it.
+/// (the upper `eta_CL` third) are not. Those nodes' predictions are `NaN`, so the node
+/// loop leaves them out and the 18 live nodes serve it.
+/// Mutations: declining the subject at a node whose term cannot be formed, or running such a
+/// node's reverse, each kill it.
 #[test]
 fn a_quadrature_node_with_nan_predictions_is_dropped_not_declined() {
     let src = ONE_CPT_ORAL.replace(
@@ -15936,5 +16115,113 @@ fn dose_clocks_after_a_restart_match_reconverged_fd() {
         // Measured on macOS arm64: worst 1.1e-7 over the 16 cells. The bound is the sibling
         // #1978 test's, 4.5× over.
         assert!(worst < 5e-7, "{label}: {worst:.2e}");
+    }
+}
+
+const CF_IOV12: &str = r#"
+[parameters]
+  theta TVCL(4.0, 0.1, 100.0)
+  theta TVV(30.0, 1.0, 500.0)
+  theta TVKA(1.2, 0.05, 20.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.06
+  omega ETA_KA ~ 0.2
+  kappa KAPPA_CL ~ 0.03
+  kappa KAPPA_V ~ 0.02
+  kappa KAPPA_KA ~ 0.04
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL + KAPPA_CL)
+  V = TVV * exp(ETA_V + KAPPA_V)
+  KA = TVKA * exp(ETA_KA + KAPPA_KA)
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[fit_options]
+  iov_column = OCC
+"#;
+
+/// [`iov_subject`] for three kappas: stacked `N = 3 + 3·3 = 12`.
+fn iov_subject12(model: &CompiledModel) -> Subject {
+    let times = [1.0, 4.0, 10.0, 13.0, 16.0, 22.0, 25.0, 28.0, 34.0];
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(24.0, 100.0, 1, 0.0, false, 0.0),
+    ];
+    let mut s = subject_shell(doses, &times);
+    s.occasions = vec![1, 1, 1, 2, 2, 2, 3, 3, 3];
+    s.dose_occasions = vec![1, 2, 3];
+    let kappas = vec![vec![0.1, -0.05, 0.07], vec![-0.08, 0.04, -0.06], vec![0.05, 0.06, 0.03]];
+    let preds = crate::pk::predict_iov(
+        model,
+        &s,
+        &model.default_params.theta,
+        &[0.1, -0.05, 0.08],
+        &kappas,
+    );
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.12 * (1.7 * j as f64).sin())).collect();
+    s
+}
+
+/// The objective's kernel reversed on cuts of its plan (`F` alone, then `∇_η l`'s `N` seeds, each
+/// cut holding only its outputs' backward cone) against the whole plan reversed once per seed
+/// (`COMBINED_KERNEL`, the reverse before the cuts): the same packed gradient bit for bit, FOCE
+/// and FOCEI, on an ODE model at `N = 4`, an ODE IOV and a closed-form IOV model at stacked
+/// `N = 8` and `N = 12`. The cuts run the same instructions in the same order, only fewer of them.
+/// Mutation: drop a live operand in `ChunkProgram::cut` -> the gradients differ.
+#[test]
+fn cut_kernel_reverse_gradient_is_bit_identical_to_the_whole_plan_reverse() {
+    use ferx_model::sens::ode_provider::adjoint::{
+        subject_adjoint_gradient_at, Objective, PackedPoint, COMBINED_KERNEL,
+    };
+    let four = tight(parse_model_string(ADDITIVE_FOUR_ETA).unwrap());
+    let s4 = subject(
+        &four,
+        vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+        &TIMES,
+        &[0.1, -0.05, 0.2, -0.1],
+    );
+    let ode_iov = tight(parse_model_string(ODE_IOV).unwrap());
+    let cf_iov = parse_model_string(CF_IOV).unwrap();
+    let cf12 = parse_model_string(CF_IOV12).unwrap();
+    let ode12_src = CF_IOV12.replace(
+        "  pk one_cpt_oral(cl=CL, v=V, ka=KA)",
+        "  ode(states=[depot, central])\n[odes]\n  d/dt(depot) = -KA * depot\n  \
+         d/dt(central) = KA * depot - (CL/V) * central\n[scaling]\n  y = central / V",
+    );
+    let ode12 = tight(parse_model_string(&ode12_src).unwrap());
+    let (ode_s, cf_s) = (iov_subject(&ode_iov), iov_subject(&cf_iov));
+    let (cf12_s, ode12_s) = (iov_subject12(&cf12), iov_subject12(&ode12));
+    let cases = [
+        ("ode N=4", four, s4),
+        ("ode iov N=8", ode_iov, ode_s),
+        ("cf iov N=8", cf_iov, cf_s),
+        ("cf iov N=12", cf12, cf12_s),
+        ("ode iov N=12", ode12, ode12_s),
+    ];
+    for (label, model, s) in cases {
+        let params = moved_params(&model);
+        let x = pack_params(&params);
+        let pt = PackedPoint::new(&params, &x).unwrap();
+        for objective in [Objective::Focei, Objective::Foce] {
+            let eta = ebe_for(&model, &s, &params, 1e-12, objective == Objective::Focei);
+            let go = |combined: bool| {
+                COMBINED_KERNEL.with(|c| c.set(combined));
+                let g = subject_adjoint_gradient_at(&model, &s, &pt, eta.as_slice(), objective);
+                COMBINED_KERNEL.with(|c| c.set(false));
+                g.expect("in adjoint scope")
+            };
+            let (old, new) = (go(true), go(false));
+            assert_eq!(old.len(), new.len());
+            for (k, (a, b)) in old.iter().zip(&new).enumerate() {
+                assert!(
+                    a.is_finite() && a.to_bits() == b.to_bits(),
+                    "{label} {objective:?} x[{k}]: {a:e} vs {b:e}"
+                );
+            }
+        }
     }
 }
