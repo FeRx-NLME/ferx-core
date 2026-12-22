@@ -469,6 +469,8 @@ fn layouts() -> Vec<Layout> {
         Layout::F64,
         lay(2, 0, false, 0),
         lay(4, 0, false, 0),
+        // Past the literal lane counts.
+        lay(11, 0, false, 0),
         lay(2, 3, false, 0),
         lay(2, 2, true, 0),
         lay(2, 3, false, 1),
@@ -514,8 +516,13 @@ fn matrix_calls_are_the_dense_kernels_bit_for_bit() {
                             old.run(layout, &inputs, &mut o_old),
                         );
                         cases += 1;
-                        if r_new != r_old || !same_bits(&o_new, &o_old) {
+                        // (A failed call's result is never read.)
+                        if r_new != r_old || r_new && !same_bits(&o_new, &o_old) {
                             bad.push(format!("forward {tag}: {r_new} vs {r_old}"));
+                        }
+                        // A plan reverses only a call whose forward ran.
+                        if !r_new {
+                            continue;
                         }
                         let sweeps: &[(Sweep, usize)] = if layout.tan > 0 {
                             &[(Sweep::Reverse, 2), (Sweep::TangentReverse, 1)]
@@ -529,8 +536,9 @@ fn matrix_calls_are_the_dense_kernels_bit_for_bit() {
                             }
                             let (mut i_new, mut i_old) =
                                 (vec![0.0; seeds * 2 * nn * l], vec![0.0; seeds * 2 * nn * l]);
-                            let r_new =
-                                new.run_rev(layout, sweep, &inputs, seeds, &out_adj, &mut i_new);
+                            let r_new = new.run_rev(
+                                layout, sweep, &inputs, &o_new, seeds, &out_adj, &mut i_new,
+                            );
                             let r_old =
                                 old.run_rev(layout, sweep, &inputs, seeds, &out_adj, &mut i_old);
                             cases += 1;
@@ -546,6 +554,23 @@ fn matrix_calls_are_the_dense_kernels_bit_for_bit() {
     assert!(bad.is_empty(), "{} of {cases} cases differ:\n{}", bad.len(), bad.join("\n"));
 }
 
+/// A forward product meets the zeros it would skip when a factor is not finite: `A`'s `∞`
+/// against an all-zero row of `B` is `NaN` and fails the call, as the dense kernel's does.
+#[test]
+fn a_nonfinite_factor_reaches_the_zeros_a_product_skips() {
+    let (new, old) = (MatSpec { op: MatOp::Mul, n: 2 }, RefSpec { op: MatOp::Mul, n: 2 });
+    let inputs = [f64::INFINITY, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0];
+    for swapped in [false, true] {
+        let (a, b) = inputs.split_at(4);
+        // The transposed product, whose `B` holds the `∞`.
+        let t = |m: &[f64]| [m[0], m[2], m[1], m[3]];
+        let inputs = if swapped { [t(b), t(a)].concat() } else { inputs.to_vec() };
+        let (mut o_new, mut o_old) = ([0.0; 4], [0.0; 4]);
+        assert!(!old.run(Layout::F64, &inputs, &mut o_old), "the dense kernel meets ∞·0");
+        assert!(!new.run(Layout::F64, &inputs, &mut o_new), "swapped {swapped}: {o_new:?}");
+    }
+}
+
 /// A non-finite adjoint reaches the entries a product's supports leave out: `∞·0` is `NaN`,
 /// so with `C̄₀₁ = ∞`, `B`'s column 1 and `A`'s row 0 all zero, the reverse fails as the dense
 /// kernel does. Skipping those zeros under a non-finite factor would return finite adjoints.
@@ -556,7 +581,7 @@ fn a_nonfinite_adjoint_reaches_the_zeros_a_product_skips() {
     let out_adj = [0.0, f64::INFINITY, 0.0, 0.0];
     let (mut i_new, mut i_old) = ([0.0; 8], [0.0; 8]);
     let r_old = old.run_rev(Layout::F64, Sweep::Reverse, &inputs, 1, &out_adj, &mut i_old);
-    let r_new = new.run_rev(Layout::F64, Sweep::Reverse, &inputs, 1, &out_adj, &mut i_new);
+    let r_new = new.run_rev(Layout::F64, Sweep::Reverse, &inputs, &[], 1, &out_adj, &mut i_new);
     assert!(!r_old, "the dense kernel meets ∞·0");
     assert_eq!(r_new, r_old);
 }

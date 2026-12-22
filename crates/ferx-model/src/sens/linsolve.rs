@@ -420,6 +420,59 @@ fn lu_solve_f64(m: &[f64], piv: &[f64], n: usize, b: &mut [f64]) {
     at_literal_n!(n, |k| lu_solve_body(m, piv, k, b))
 }
 
+/// [`lu_solve_in_place_g`] at `f64` for `n` right-hand sides at once: `b` is `n×n` row-major, a
+/// column per system. Each column sees that solve's operations in its order, zeros skipped where
+/// it skips them, so a finite solution has the same bits; a non-finite one is non-finite here too.
+pub fn lu_solve_rows(m: &[f64], piv: &[f64], n: usize, b: &mut [f64]) {
+    debug_assert!(m.len() == n * n && b.len() == n * n, "n×n row-major");
+    for col in 0..n {
+        let p = piv[col] as usize;
+        if p != col {
+            let (lo, hi) = b.split_at_mut(p.max(col) * n);
+            lo[p.min(col) * n..][..n].swap_with_slice(&mut hi[..n]);
+        }
+    }
+    let finite = m.iter().all(|v| v.is_finite());
+    for col in 0..n {
+        let (done, below) = b.split_at_mut((col + 1) * n);
+        let x = &done[col * n..];
+        // Subtracting a zero could still turn a `−0` into `+0`.
+        let skip = finite && x.contains(&0.0);
+        for (r, y) in below.chunks_exact_mut(n).enumerate() {
+            let k = m[(col + 1 + r) * n + col];
+            if k == 0.0 {
+                continue;
+            }
+            if skip {
+                for j in (0..n).filter(|&j| x[j] != 0.0) {
+                    y[j] -= k * x[j];
+                }
+            } else {
+                for j in 0..n {
+                    y[j] -= k * x[j];
+                }
+            }
+        }
+    }
+    for i in (0..n).rev() {
+        let (up, solved) = b.split_at_mut((i + 1) * n);
+        let y = &mut up[i * n..];
+        for (c, x) in solved.chunks_exact(n).enumerate() {
+            let k = m[i * n + i + 1 + c];
+            if k == 0.0 {
+                continue;
+            }
+            for j in 0..n {
+                y[j] -= k * x[j];
+            }
+        }
+        let d = m[i * n + i];
+        for y in y {
+            *y /= d;
+        }
+    }
+}
+
 #[inline(always)]
 #[allow(clippy::needless_range_loop)]
 fn lu_solve_body<T: PkNum>(m: &[T], piv: &[T], n: usize, b: &mut [T]) {
@@ -781,6 +834,28 @@ pub mod tests {
     /// interleaved (rather than up-front) permutation gets wrong, and it cannot be caught at
     /// `n = 2` — hence the residual check against `A` itself rather than only cross-checking
     /// the two entry points, which share an implementation.
+    /// Every column of a solve by rows has the bits of its own solve: a pivoting system, a
+    /// triangular one, zeros of either sign in the right-hand sides.
+    #[test]
+    fn a_solve_by_rows_is_the_column_solves_bit_for_bit() {
+        let pivoting = [0.0, 2.0, 1.0, 3.0, -1.0, 4.0, 2.0, 5.0, -3.0];
+        let chain = [2.0, 0.0, 0.0, -1.5, 2.5, 0.0, 0.0, -0.7, 3.0];
+        let b = [1.0, -0.0, 0.0, -4.0, -0.0, 7.0, 0.3, 0.0, -0.0];
+        for a in [pivoting, chain] {
+            let (mut lu, mut piv) = (a.to_vec(), vec![0.0; 3]);
+            assert!(lu_factor_in_place_g::<f64>(&mut lu, &mut piv, 3));
+            let mut rows = b;
+            lu_solve_rows(&lu, &piv, 3, &mut rows);
+            for j in 0..3 {
+                let mut x = [b[j], b[3 + j], b[6 + j]];
+                lu_solve_in_place_g::<f64>(&lu, &piv, 3, &mut x);
+                for i in 0..3 {
+                    assert_eq!(rows[i * 3 + j].to_bits(), x[i].to_bits(), "({i}, {j}) of {a:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn lu_reuse_matches_per_rhs_elimination() {
         let a = [0.0, 2.0, 1.0, 3.0, -1.0, 4.0, 2.0, 5.0, -3.0];
