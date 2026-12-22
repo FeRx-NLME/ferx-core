@@ -2257,7 +2257,8 @@ fn cached_schedule_inner_loop_matches_uncached() {
         id: "reset".into(),
         doses: vec![
             DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
-            DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+            // Steady state at the reset: that pair takes the event walk, so a schedule.
+            DoseEvent::new(12.0, 100.0, 1, 0.0, true, 12.0),
         ],
         obs_times: vec![1.0, 4.0, 8.0, 13.0, 16.0, 20.0],
         observations: vec![8.0, 5.0, 3.0, 8.0, 5.0, 3.0],

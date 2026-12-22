@@ -1846,9 +1846,6 @@ struct EvalRoute {
     /// The fused gradient pass's value is bit-equal to the native objective there: closed form
     /// and one the plan scores bit-equal (`plan_value_bit_equal`).
     fused_native: bool,
-    /// The model carries a lag time (a test counts the memo puts that are not native).
-    #[cfg(test)]
-    lagged: bool,
 }
 
 #[cfg(test)]
@@ -1870,12 +1867,7 @@ impl EvalRoute {
         EVAL_ROUTE_LOG.with(|l| l.borrow_mut().push(eta.iter().map(|v| v.to_bits()).collect()));
         let eff = crate::pk::effective_model_for_eval(model, subject, theta, eta);
         let ode = eff.ode_spec.is_some();
-        EvalRoute {
-            ode,
-            fused_native: !ode && crate::stats::likelihood::plan_value_bit_equal(eff),
-            #[cfg(test)]
-            lagged: eff.has_lagtime(),
-        }
+        EvalRoute { ode, fused_native: !ode && crate::stats::likelihood::plan_value_bit_equal(eff) }
     }
 }
 
@@ -1957,8 +1949,8 @@ fn iov_eval_route(
 pub(crate) fn cacheable_schedule(
     model: &CompiledModel, subject: &Subject,
 ) -> Option<pk::event_driven::EventSchedule> {
-    ((subject.has_tv_covariates() || subject.has_resets() || pk::model_uses_time_anywhere(model))
-        && schedule_stays_fresh(model, subject))
+    (schedule_stays_fresh(model, subject)
+        && crate::sens::provider::closed_form_walks(model, subject))
     .then(|| subject_schedule(model, subject))
 }
 
@@ -2321,7 +2313,7 @@ pub(crate) fn find_ebe_cached_from(
 thread_local! {
     /// Plan values `find_ebe_solve` has put in an objective memo.
     pub(crate) static MEMO_PLAN_PUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// The subset of [`MEMO_PLAN_PUTS`] whose evaluated model was an ODE twin or lagged — plan
+    /// The subset of [`MEMO_PLAN_PUTS`] whose evaluated model was an ODE twin — plan
     /// values the memo must never hold next to native ones. Always 0 by construction.
     pub(crate) static MEMO_PLAN_PUTS_NON_NATIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static EBE_SOLVES_STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -3146,7 +3138,8 @@ fn find_ebe_solve(
     let enable_stall = stall_at(&eta);
     // Whether the gradient pass's fused value at `e` is bit-equal to the native objective there:
     // the model *actually evaluated* at `e` is closed form (not a transit/IG twin the search has
-    // crossed into) and one the plan scores bit-equal (`plan_value_bit_equal`). The memo must hold one engine's values for the line search to compare.
+    // crossed into) and one the plan scores bit-equal (`plan_value_bit_equal`). The memo must
+    // hold one engine's values for the line search to compare.
     let fused_value_native_at = |e: &[f64]| -> bool { route_at(e).fused_native };
     // Single gradient closure used by *both* the optimizer and the fallback's stationarity
     // check, so the two agree on convergence: the exact analytic η-gradient (Almquist 2015,
@@ -3239,8 +3232,7 @@ fn find_ebe_solve(
                     #[cfg(test)]
                     {
                         MEMO_PLAN_PUTS.with(|c| c.set(c.get() + 1));
-                        let r = route_at(e);
-                        if r.ode || r.lagged {
+                        if route_at(e).ode {
                             MEMO_PLAN_PUTS_NON_NATIVE.with(|c| c.set(c.get() + 1));
                         }
                     }

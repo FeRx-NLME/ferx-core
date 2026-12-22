@@ -49,8 +49,20 @@ fn fit_fixture(start: Option<&dyn Fn(&ModelParameters) -> ModelParameters>) -> F
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_fit_next_to_a_singular_omega_runs_the_probe() {
-    let result = fit_fixture(None);
-    assert!(result.converged, "{:?}", result.warnings);
+    // The probe reads a converged fit only, and whether a start converges here or runs into
+    // the evaluation cap turns on its last bits: over 90 starts with TVCL moved by k·1e-9
+    // relative, 67 converged before #3700 and 61 after, every one of them with the probe's
+    // note. So the claim is made on the first of a few such starts that converges.
+    let result = (0..10)
+        .map(|k| {
+            fit_fixture(Some(&move |p: &ModelParameters| {
+                let mut p = p.clone();
+                p.theta[0] *= 1.0 + f64::from(k) * 1e-9;
+                p
+            }))
+        })
+        .find(|r| r.converged)
+        .expect("one of ten starts converges");
     let notes: Vec<_> = result
         .warnings_structured
         .iter()

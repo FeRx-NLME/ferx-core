@@ -16566,8 +16566,16 @@ fn a_cold_mode_leg_below_the_verified_incumbent_is_kept() {
     ignore = "slow: two fits to convergence; opt in with --features slow-tests"
 )]
 fn a_newton_leg_leaves_a_verified_stop_that_is_no_minimum() {
+    // A start whose warm fit stops short of the lower optimum: many reach it on their
+    // own (10 of 24 starts moved by k·1e-9, before #3700 and after), leaving the pass nothing to
+    // gain.
+    let best = |legs: &[UnprofiledLeg]| {
+        legs.iter().filter_map(|l| l.best).fold(f64::INFINITY, f64::min) // nan-ok: `filter_map` keeps only a feasible leg's best
+    };
     let ((off, off_legs), (on, on_legs)) =
-        cold_mode_pair("newton_wins.csv", BOTH_PASSES, &[LegStart::ColdModes], |_, _| true);
+        cold_mode_pair("newton_wins.csv", BOTH_PASSES, &[LegStart::ColdModes], |off, on| {
+            best(on) < best(off) - 0.4
+        });
     eprintln!("off {} on {}", off.ofv, on.ofv);
     assert!(on.ofv.is_finite() && off.ofv.is_finite());
     assert!(on_legs.len() > off_legs.len(), "the pass must run legs of its own: {on_legs:?}");

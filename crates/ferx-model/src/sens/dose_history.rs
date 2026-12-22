@@ -25,6 +25,9 @@ pub(crate) struct Disposition<T> {
     pub ka: Option<T>,
     /// `(c, λ)`; empty where the closed forms read 0 (a repeated root).
     pub modes: Vec<(T, T)>,
+    /// Whether a steady state exists (not under a two-compartment `V2 ≤ 0` or `Q < 0`); a
+    /// steady-state record counts for nothing otherwise.
+    pub settles: bool,
     /// The concentration any dose has instead under a degenerate `CL` or `V` (#2104).
     pub fixed: Option<T>,
 }
@@ -45,7 +48,8 @@ enum Kind {
     End,
 }
 
-/// `when`: its time before the history's lag; `at`: its time.
+/// `when`: its time before the history's lag; `at`: its time, summed as a recording's guard
+/// sums it (`when + lag`), so that the two never round to opposite sides of an observation.
 struct Event {
     when: f64,
     at: f64,
@@ -64,7 +68,7 @@ struct State<T> {
 /// What an observation reads ([`DoseHistory::seek`]).
 pub(crate) struct Reading<T> {
     state: Option<(State<T>, T)>,
-    tail: Option<(usize, T)>,
+    tails: Vec<(usize, T)>,
 }
 
 pub(crate) struct DoseHistory<'a, T> {
@@ -76,6 +80,8 @@ pub(crate) struct DoseHistory<'a, T> {
     /// The reset floor and `SS=1` cutoff the events below are live at.
     live: Option<(f64, Option<usize>)>,
     events: Vec<Event>,
+    /// The live steady-state infusions that arrive as a train, by arrival.
+    trains: Vec<usize>,
     /// After each event, as far as an observation has read.
     states: Vec<State<T>>,
     /// The infusions running after the last of `states`: dose and rate.
@@ -92,8 +98,18 @@ impl<'a, T: PkNum> DoseHistory<'a, T> {
         input: impl Fn(&DoseEvent) -> DoseInput<T>,
     ) -> Self {
         let inputs = doses.iter().map(input).collect();
-        let (events, states, running) = (Vec::new(), Vec::new(), Vec::new());
-        Self { doses, inputs, disposition, lag_val, lag, live: None, events, states, running }
+        Self {
+            doses,
+            inputs,
+            disposition,
+            lag_val,
+            lag,
+            live: None,
+            events: Vec::new(),
+            trains: Vec::new(),
+            states: Vec::new(),
+            running: Vec::new(),
+        }
     }
 
     /// Dose `k`'s lag less the history's.
@@ -125,34 +141,50 @@ impl<'a, T: PkNum> DoseHistory<'a, T> {
         self.doses[k].is_infusion() && self.inputs[k].duration > 0.0
     }
 
+    /// Whether dose `k` counts for nothing: an infusion whose window `F ≤ 0` closed.
+    fn is_void(&self, k: usize) -> bool {
+        let d = &self.doses[k];
+        d.is_infusion() && d.duration > 0.0 && !self.infuses(k)
+    }
+
+    /// The absorption rate dose `k` goes through; an infusion enters the central compartment.
+    fn ka_of(&self, k: usize) -> Option<T> {
+        self.disposition.ka.filter(|_| !self.doses[k].is_infusion())
+    }
+
     /// List the events of the doses live at `live`.
     fn restart(&mut self, live: (f64, Option<usize>)) {
         let mut events = std::mem::take(&mut self.events);
         events.clear();
+        self.trains.clear();
         for (k, d) in self.doses.iter().enumerate() {
             if !crate::dosing::evid_reset_live(d.time, live.0)
                 || !crate::dosing::ss_reset_live(self.doses, live.1, k)
             {
                 continue;
             }
-            let (when, at) = (d.time + self.lag_shift(k), d.time + self.inputs[k].lag);
-            if self.infuses(k) {
+            let train = self.arrives_as_train(k);
+            if self.is_void(k) || train && !self.disposition.settles {
+                continue;
+            }
+            let (shift, lag) = (self.lag_shift(k), self.inputs[k].lag);
+            let mut push = |runs: f64, kind| {
+                let time = d.time + runs;
+                events.push(Event { when: time + shift, at: time + lag, kind, dose: k });
+            };
+            if !self.infuses(k) {
+                push(0.0, Kind::Bolus);
+            } else if !train {
+                push(0.0, Kind::Start);
+                push(self.inputs[k].duration, Kind::End);
+            } else {
                 // A steady-state infusion is read as its train (`seek`): its pulses may overlap
                 // any number of times, each with an end of its own.
-                if !self.arrives_as_train(k) {
-                    let runs = self.inputs[k].duration;
-                    events.push(Event { when, at, kind: Kind::Start, dose: k });
-                    events.push(Event {
-                        when: when + runs,
-                        at: at + runs,
-                        kind: Kind::End,
-                        dose: k,
-                    });
-                }
-            } else {
-                events.push(Event { when, at, kind: Kind::Bolus, dose: k });
+                self.trains.push(k);
             }
         }
+        let arrival = |k: usize| self.doses[k].time + self.inputs[k].lag;
+        self.trains.sort_by(|&a, &b| arrival(a).total_cmp(&arrival(b)));
         // At one time the ends are last: only past it have they happened (`reached`).
         events.sort_by(|a, b| {
             a.at.total_cmp(&b.at).then((a.kind == Kind::End).cmp(&(b.kind == Kind::End)))
@@ -212,7 +244,7 @@ impl<'a, T: PkNum> DoseHistory<'a, T> {
         match kind {
             Kind::Bolus => {
                 let amt = inp.f * T::from_f64(d.amt);
-                match self.disposition.ka {
+                match self.ka_of(k) {
                     // A depot that releases nothing (`KA ≤ 0`) counts for nothing.
                     Some(ka) if ka.br_cmp_c(BranchCmp::Le, 0.0) => {}
                     Some(ka) if train => {
@@ -238,9 +270,10 @@ impl<'a, T: PkNum> DoseHistory<'a, T> {
     }
 
     /// The state an observation at `t` in the segment from `reset_floor` reads, with the time
-    /// since; and the `SS=1` record whose train is not in that state (an infusion's, one
+    /// since; and the `SS=1` records whose train is not in that state (an infusion's, one
     /// yet to arrive, or one that runs on from the record past `lag = II`), with the time since
-    /// its newest pulse. There is at most one: such a record resets what precedes it.
+    /// their newest pulse. At most one of them has its record by `t`, since it resets what
+    /// precedes it; under a negative lag others arrive ahead of theirs.
     pub fn seek(&mut self, t: f64, reset_floor: f64) -> Reading<T> {
         let cutoff = crate::dosing::ss_reset_cutoff(self.doses, t);
         if self.live != Some((reset_floor, cutoff)) {
@@ -269,7 +302,10 @@ impl<'a, T: PkNum> DoseHistory<'a, T> {
             .map(|i| (self.states[i], T::from_f64(t - self.events[i].when) - self.lag));
         let tail = cutoff.and_then(|k| {
             let d = &self.doses[k];
-            if !crate::dosing::evid_reset_live(d.time, reset_floor) {
+            if !crate::dosing::evid_reset_live(d.time, reset_floor)
+                || self.is_void(k)
+                || !self.disposition.settles
+            {
                 return None;
             }
             let (lag, since) = (self.lag_of(k), T::from_f64(t - d.time));
@@ -286,12 +322,24 @@ impl<'a, T: PkNum> DoseHistory<'a, T> {
             }
             self.infuses(k).then(|| (k, since - lag))
         });
-        Reading { state, tail }
+        let mut tails = Vec::from_iter(tail);
+        let ahead = || self.trains.iter().copied().filter(|&k| self.doses[k].time > t);
+        let n = ahead().take_while(|&k| self.doses[k].time + self.inputs[k].lag <= t).count();
+        if T::RECORDS_BRANCHES {
+            // The last to have arrived and the first not to have.
+            for k in ahead().skip(n.saturating_sub(1)).take(2) {
+                self.lag.br_shift_cmp(self.doses[k].time + self.lag_shift(k), BranchCmp::Le, t);
+            }
+        }
+        tails.extend(
+            ahead().take(n).map(|k| (k, T::from_f64(t - self.doses[k].time) - self.lag_of(k))),
+        );
+        Reading { state, tails }
     }
 
     /// What every compartment reads under a degenerate disposition.
     pub fn fixed(&self, r: &Reading<T>) -> Option<T> {
-        let dosed = r.state.is_some() || r.tail.is_some();
+        let dosed = r.state.is_some() || !r.tails.is_empty();
         self.disposition.fixed.map(|c| if dosed { c } else { T::from_f64(0.0) })
     }
 
@@ -300,7 +348,7 @@ impl<'a, T: PkNum> DoseHistory<'a, T> {
         let mut amounts = [None; 3];
         for (m, amount) in amounts.iter_mut().enumerate().take(self.disposition.modes.len()) {
             let mut y = r.state.as_ref().and_then(|(s, tau)| self.mode_after(s, m, *tau));
-            if let Some((k, tau)) = r.tail {
+            for &(k, tau) in &r.tails {
                 if let Some(x) = self.train(k, self.disposition.modes[m].1, tau) {
                     y = plus(y, x);
                 }
@@ -313,9 +361,9 @@ impl<'a, T: PkNum> DoseHistory<'a, T> {
     /// The depot's amount.
     pub fn depot(&self, r: &Reading<T>) -> T {
         let mut depot = r.state.as_ref().and_then(|(s, tau)| self.depot_after(s, *tau));
-        if let (Some((k, tau)), Some(ka)) = (r.tail, self.disposition.ka) {
+        for &(k, tau) in &r.tails {
             let d = &self.doses[k];
-            if !d.is_infusion() && !ka.br_cmp_c(BranchCmp::Le, 0.0) {
+            if let Some(ka) = self.ka_of(k).filter(|ka| !ka.br_cmp_c(BranchCmp::Le, 0.0)) {
                 let amt = self.inputs[k].f * T::from_f64(d.amt);
                 depot = plus(depot, amt * (-(ka * tau)).exp() * ss_factor(ka, d.ii));
             }
@@ -350,7 +398,7 @@ impl<'a, T: PkNum> DoseHistory<'a, T> {
             return Some(mode_infusion_ss(lam, rate, inp.duration, d.ii, t));
         }
         let amt = inp.f * T::from_f64(d.amt);
-        match self.disposition.ka {
+        match self.ka_of(k) {
             Some(ka) if ka.br_cmp_c(BranchCmp::Le, 0.0) => None,
             Some(ka) => Some(ka * amt * bateman_ss(lam, ka, t, d.ii)),
             None => Some(amt * (-(lam * t)).exp() * ss_factor(lam, d.ii)),

@@ -209,17 +209,22 @@ impl<T: PkNum> SeededPkDuals<T> {
 
     /// What a [`DoseHistory`] of the class runs in.
     fn disposition(&self, flags: PkClassFlags) -> Disposition<T> {
+        use crate::sens::num::BranchCmp::{Le, Lt};
         let fixed = self.dose_override(flags);
+        let mut settles = true;
         let modes = if fixed.is_some() {
             Vec::new()
         } else if flags.three_cpt {
-            self.three.as_ref().and_then(|d| d.modes()).map_or(Vec::new(), |m| m.to_vec())
+            let served = !self.v2_d.br_cmp_c(Le, 0.0) && !self.v3_d.br_cmp_c(Le, 0.0);
+            let modes = self.three.as_ref().filter(|_| served).and_then(|d| d.modes());
+            modes.map_or(Vec::new(), |m| m.to_vec())
         } else if flags.two_cpt {
+            settles = !self.v2_d.br_cmp_c(Le, 0.0) && !self.q_d.br_cmp_c(Lt, 0.0);
             self.two.as_ref().and_then(|d| d.modes()).map_or(Vec::new(), |m| m.to_vec())
         } else {
             vec![(T::from_f64(1.0), self.cl_d / self.v1_d)]
         };
-        Disposition { v: self.v1_d, ka: flags.oral.then_some(self.ka_d), modes, fixed }
+        Disposition { v: self.v1_d, ka: flags.oral.then_some(self.ka_d), modes, settles, fixed }
     }
 
     /// The doses at one bioavailability and lag, as a recording reads them.
@@ -252,7 +257,12 @@ impl<T: PkNum> SeededPkDuals<T> {
 /// walker's `event_reset_floor`.
 #[inline]
 pub(crate) fn reset_floor_at(subject: &Subject, t_obs: f64) -> f64 {
-    subject.reset_times.iter().copied().filter(|&r| r <= t_obs).fold(f64::NEG_INFINITY, f64::max)
+    reset_floor(&subject.reset_times, t_obs)
+}
+
+/// [`reset_floor_at`] over the reset times.
+pub(crate) fn reset_floor(resets: &[f64], t_obs: f64) -> f64 {
+    resets.iter().copied().filter(|&r| r <= t_obs).fold(f64::NEG_INFINITY, f64::max)
 }
 
 /// When, and at which record, the closed-form `init(...)` baseline an observation at `t_obs`
@@ -380,14 +390,14 @@ fn floored(x: f64) -> f64 {
     }
 }
 
-/// The production concentrations at `times` of doses with finite arrivals and no reset among
-/// them ([`value_history`]).
+/// The production concentrations at `times`, each in the reset segment from `floor(t)`, of doses
+/// with finite arrivals ([`value_history`]).
 pub(crate) fn static_concentrations(
     pk_model: PkModel, map: &crate::types::DoseAttrMap, doses: &[DoseEvent],
-    pk: &crate::types::PkParams, times: &[f64], out: &mut Vec<f64>,
+    pk: &crate::types::PkParams, times: &[f64], floor: impl Fn(f64) -> f64, out: &mut Vec<f64>,
 ) -> Option<()> {
     let (mut h, _) = value_history(pk_model, map, doses, pk)?;
-    out.extend(times.iter().map(|&t| floored(h.concentration(t, f64::NEG_INFINITY))));
+    out.extend(times.iter().map(|&t| floored(h.concentration(t, floor(t)))));
     Some(())
 }
 
@@ -602,7 +612,8 @@ pub fn closed_form_depot_amounts_g<T: PkNum>(
         return vec![T::from_f64(f64::NAN); subject.obs_times.len()];
     }
     let d = SeededPkDuals::<T>::seed_with(pk, dual_of);
-    let depot = Disposition { v: d.v1_d, ka: Some(d.ka_d), modes: Vec::new(), fixed: None };
+    let depot =
+        Disposition { v: d.v1_d, ka: Some(d.ka_d), modes: Vec::new(), settles: true, fixed: None };
     let mut history = d.history(&subject.doses, depot);
     let floored = |a: T| {
         if a.br_cmp_c(crate::sens::num::BranchCmp::Lt, 0.0) {
@@ -1567,6 +1578,16 @@ pub fn analytic_param_program(
 pub fn subject_has_oral_infusion(model: &CompiledModel, subject: &Subject) -> bool {
     matches!(model.pk_model, PkModel::OneCptOral | PkModel::TwoCptOral | PkModel::ThreeCptOral)
         && subject.doses.iter().any(|d| d.is_infusion())
+}
+
+/// Whether the event walk, not the static closed form, predicts this subject: the one predicate
+/// for the native predictor and for the recordings, so that a plan's value is the native one's
+/// bits.
+pub fn closed_form_walks(model: &CompiledModel, subject: &Subject) -> bool {
+    subject_routes_to_event_walk(model, subject)
+        || crate::pk::event_driven::supports_event_driven(model.pk_model)
+            && (super::ode_provider::adjoint::closed_form_reshapes_f_window(model, subject)
+                || super::ode_provider::adjoint::closed_form_init_reseeds_per_row(model, subject))
 }
 
 /// True when a subject must be served by the event-driven per-event walk rather than

@@ -878,7 +878,7 @@ pub fn plan_value_route(model: &CompiledModel) -> bool {
 }
 
 /// The one predicate for "the plan's value is bit-equal to the native objective": a closed-form
-/// model, or an `[odes]` model on the exact linear path without lagtime (whose onset
+/// model (both sides pick the engine by [`crate::sens::provider::closed_form_walks`]), or an `[odes]` model on the exact linear path without lagtime (whose onset
 /// arithmetic is up to 5 ulp off the native walk's, measured). Shared by
 /// [`plan_value_route`] and `find_ebe_solve`'s memo and fused line search.
 pub fn plan_value_bit_equal(model: &CompiledModel) -> bool {

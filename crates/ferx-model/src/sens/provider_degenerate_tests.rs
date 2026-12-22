@@ -586,7 +586,8 @@ fn a_dose_recurrence_is_the_superposition_of_its_doses() {
                 ));
             }
         }
-        for lag in [0.0, 0.5, 15.0] {
+        // A negative lag brings a steady-state train in ahead of its record.
+        for lag in [0.0, 0.5, 15.0, -5.0] {
             let mut pk = crate::types::PkParams::default();
             for (s, v) in SLOTS.into_iter().zip([5.0, 80.0, 3.0, 40.0, 2.0, 60.0, 1.2, 0.7, lag]) {
                 pk.values[s] = v;
@@ -689,7 +690,7 @@ fn every_compartment_of_a_dose_recurrence_is_the_sum_of_its_doses() {
         (PkModel::ThreeCptIv, false),
         (PkModel::ThreeCptOral, true),
     ] {
-        for lag in [0.0, 0.5, 15.0] {
+        for lag in [0.0, 0.5, 15.0, -5.0] {
             let mut pk = crate::types::PkParams::default();
             for (s, v) in [
                 (PK_IDX_CL, 5.0),
@@ -710,7 +711,15 @@ fn every_compartment_of_a_dose_recurrence_is_the_sum_of_its_doses() {
                 }
                 let got = static_states(pk_model, &map, doses, &pk, &times).expect("closed form");
                 let mut central = Vec::new();
-                static_concentrations(pk_model, &map, doses, &pk, &times, &mut central);
+                static_concentrations(
+                    pk_model,
+                    &map,
+                    doses,
+                    &pk,
+                    &times,
+                    |_| f64::NEG_INFINITY,
+                    &mut central,
+                );
                 let n = pk_model.topology().n_states;
                 let want: Vec<Vec<f64>> = times
                     .iter()
@@ -793,7 +802,9 @@ fn a_dose_recurrence_reads_out_of_domain_inputs_as_the_closed_form_does() {
                 let doses = std::slice::from_ref(&dose);
                 let got = crate::pk::predict_concentration(pk_model, doses, t, &pk);
                 let own = crate::pk::single_dose_concentration(pk_model, &dose, t, &pk, f);
-                let want = if own < 0.0 { 0.0 } else { own };
+                // `F ≤ 0` closes an infusion's window, which the kernel reads as a bolus.
+                let closed = rate > 0.0 && f <= 0.0;
+                let want = if own < 0.0 || closed { 0.0 } else { own };
                 let same = got == want
                     || got.is_nan() && want.is_nan()
                     || (got - want).abs() <= 1e-12 * want.abs();
@@ -803,4 +814,82 @@ fn a_dose_recurrence_reads_out_of_domain_inputs_as_the_closed_form_does() {
         }
     }
     assert!(undefined > 0, "an undefined F reached no prediction");
+}
+
+/// Peripheral parameters outside the domain read 0 wherever their closed form does: every
+/// three-compartment dose under `V2 ≤ 0` or `V3 ≤ 0`, and a two-compartment steady state under
+/// `V2 ≤ 0` or `Q < 0`. Without the guard the modes read up to 1.1e4 there, or `NaN`.
+#[test]
+fn out_of_domain_peripherals_read_zero() {
+    let slots = [PK_IDX_CL, PK_IDX_V, PK_IDX_Q, PK_IDX_V2, PK_IDX_Q3, PK_IDX_V3, PK_IDX_KA];
+    let base = [1.2, 12.0, 3.0, 30.0, 2.0, 60.0, 1.0];
+    let read = |model: PkModel, ss: bool, rate: f64, moved: Option<(usize, f64)>| {
+        let mut pk = crate::types::PkParams::default();
+        for (s, v) in slots.into_iter().zip(base).chain(moved) {
+            pk.values[s] = v;
+        }
+        let dose = DoseEvent::new(0.0, 100.0, 1, rate, ss, if ss { 12.0 } else { 0.0 });
+        crate::pk::predict_concentration(model, &[dose], 2.0, &pk)
+    };
+    use PkModel::{ThreeCptIv, ThreeCptOral, TwoCptIv, TwoCptOral};
+    let two = [(PK_IDX_Q, -0.5), (PK_IDX_Q, -40.0), (PK_IDX_V2, -40.0), (PK_IDX_V2, 0.0)];
+    let three = [(PK_IDX_V2, -40.0), (PK_IDX_V2, 0.0), (PK_IDX_V3, -40.0), (PK_IDX_V3, 0.0)];
+    for (model, ss, rate, moves) in [
+        (TwoCptIv, true, 0.0, two),
+        (TwoCptIv, true, 25.0, two),
+        (TwoCptOral, true, 0.0, two),
+        (ThreeCptIv, false, 0.0, three),
+        (ThreeCptIv, false, 25.0, three),
+        (ThreeCptIv, true, 0.0, three),
+        (ThreeCptOral, false, 0.0, three),
+        (ThreeCptOral, true, 0.0, three),
+    ] {
+        assert!(read(model, ss, rate, None) > 0.1, "{model:?} ss {ss} rate {rate}: no drug");
+        for moved in moves {
+            let c = read(model, ss, rate, Some(moved));
+            assert_eq!(c, 0.0, "{model:?} ss {ss} rate {rate} slot {} = {}", moved.0, moved.1);
+        }
+    }
+}
+
+/// An infusion never reaches the depot, whether its window is resolved, still modeled
+/// (`RATE=-2`, whose duration reads 0 until then) or closed by `F2 ≤ 0`; and a closed one
+/// delivers nothing anywhere.
+#[test]
+fn an_infusion_into_the_central_compartment_never_enters_the_depot() {
+    let oral = || DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
+    let central = |rate: f64| DoseEvent::new(12.0, 100.0, 2, rate, false, 0.0);
+    let modeled = DoseEvent { rate_mode: crate::types::RateMode::ModeledDuration, ..central(0.0) };
+    assert!(modeled.is_infusion() && modeled.duration == 0.0, "an unresolved window");
+    let mut pk = crate::types::PkParams::default();
+    for (s, v) in [(PK_IDX_CL, 1.0), (PK_IDX_V, 10.0), (PK_IDX_KA, 0.3)] {
+        pk.values[s] = v;
+    }
+    let depot = |doses: Vec<DoseEvent>| {
+        let s = Subject { doses, obs_times: vec![6.0, 13.0, 20.0], ..Default::default() };
+        closed_form_depot_amounts_g::<f64>(&s, &pk, &|_, v| v)
+    };
+    let alone = depot(vec![oral()]);
+    assert!(alone[2] > 0.1, "the oral dose is still absorbing");
+    for (label, d) in [("fixed", central(25.0)), ("modeled", modeled)] {
+        for (got, want) in depot(vec![oral(), d]).iter().zip(&alone) {
+            // The infusion's own events split the decay's exponential: 3e-15 measured.
+            assert!((got - want).abs() < 1e-13 * want, "{label}: {got} vs {want}");
+        }
+    }
+
+    // `F` of the infusion's own compartment closes its window.
+    let mut closed = pk;
+    closed.values[crate::types::PK_IDX_F] = 0.0;
+    let d = DoseEvent::new(0.0, 100.0, 1, 25.0, false, 0.0);
+    let read = |f: f64, d: &DoseEvent| {
+        closed.values[crate::types::PK_IDX_F] = f;
+        crate::pk::predict_concentration(PkModel::OneCptIv, std::slice::from_ref(d), 3.0, &closed)
+    };
+    let mut read = read;
+    assert!(read(1.0, &d) > 1.0);
+    let steady = DoseEvent::new(0.0, 100.0, 1, 25.0, true, 12.0);
+    for f in [0.0, -0.5] {
+        assert_eq!((read(f, &d), read(f, &steady)), (0.0, 0.0), "F = {f}");
+    }
 }
