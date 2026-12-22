@@ -1,4 +1,4 @@
-//! Which η directions can reach each state of a recorded ODE segment (#3638): [`out_deps`], the
+//! Which η directions can reach each state of a recorded ODE segment (#3638): `out_deps`, the
 //! structure the segment's kernels are pruned by (`ode_loop::StateLanes`), and, under
 //! `FERX_PROFILE=1`, counts of the sensitivity lanes that removes ([`report`]). The counting
 //! changes no plan, kernel or result.
