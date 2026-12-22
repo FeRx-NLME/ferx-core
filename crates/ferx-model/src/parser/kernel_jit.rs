@@ -4892,7 +4892,7 @@ impl std::ops::BitAnd<&DirMask> for &DirMask {
 
 /// Each register's live directions: the η a value can depend on (bit `k` = η `k`), and
 /// `DirMask::FREE` when it depends on any input. A lane outside it is an exact zero, whatever the
-/// inputs' values. `slot_dirs` are the θ slots' ([`Recording::slot_dirs`]).
+/// inputs' values. `slot_dirs` are the θ slots' (`Recording::slot_dirs`).
 pub fn direction_masks(
     code: &[Flat], n_regs: usize, eta_regs: &[(u32, usize)], loops: &[CallKind],
     slot_dirs: &[DirMask],
