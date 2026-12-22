@@ -70,7 +70,9 @@ Expressions can reference:
   its slope does, and the FOCEI gradient reads that (#2713). A kink written with `abs`
   is not located, so its gradient is inexact: write it with `if`, `min` or `max`.
   A step that comes near a switch and turns back is searched for a crossing inside it, since
-  its end points lie on one side (#3558).
+  its end points lie on one side (#3558). A step whose end lies past the switch only because
+  its later stages took the other arm, while the old arm's flow over the whole step stays on
+  its side, has no crossing in it: it ends on no switch (#3562).
   Switch location honors the comparison’s equality rule, so a step restarted
   at a crossing uses the outgoing arm even at floating-point equality.
 
