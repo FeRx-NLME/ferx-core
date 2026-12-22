@@ -2561,6 +2561,7 @@ pub fn run_loop_rev(
     let (mut cbar, mut base, mut adj) = (take_buf(), take_buf(), take_buf());
     let (mut probe, mut a_c) = (take_buf(), take_buf());
     let mut rg = Regen::new();
+    let mut table = Vec::new();
     for (i, e) in log.entries.iter().enumerate().rev() {
         match e {
             Entry::Point { .. } | Entry::Interp { .. } => rev_linear_entry(
@@ -2594,13 +2595,15 @@ pub fn run_loop_rev(
                 }
                 // SAFETY: as the method bodies' reverse below.
                 unsafe {
-                    k.call_seeds(
-                        base.as_mut_ptr(),
-                        adj.as_mut_ptr(),
+                    rev_body(
+                        k,
+                        &mut base,
+                        &mut adj,
                         w,
                         seeds,
-                        rev.t.iota.as_ptr(),
-                        b.lits.as_ptr(),
+                        &rev.t.iota[..n_slots],
+                        &b.lits,
+                        &mut table,
                     )
                 };
                 for sd in 0..seeds {
@@ -2668,13 +2671,15 @@ pub fn run_loop_rev(
                 // SAFETY: as `LoopRun::call`; each seed's `adj` block is laid out like `base`,
                 // whose slots in order `rev.iota` names.
                 unsafe {
-                    k.call_seeds(
-                        base.as_mut_ptr(),
-                        adj.as_mut_ptr(),
+                    rev_body(
+                        k,
+                        &mut base,
+                        &mut adj,
                         w,
                         seeds,
-                        rev.t.iota.as_ptr(),
-                        b.lits.as_ptr(),
+                        &rev.t.iota[..n_slots],
+                        &b.lits,
+                        &mut table,
                     )
                 };
                 for sd in 0..seeds {
@@ -2714,6 +2719,25 @@ pub fn run_loop_rev(
         give_buf(b);
     }
     true
+}
+
+/// A body's reverse over `seeds` adjoint blocks of `w` lanes; [`super::Sweep::Gradient`]'s
+/// kernel takes its two through a doubled slot table.
+///
+/// # Safety
+/// As [`Tiered::call_seeds`], `iota` the body's slots in order.
+#[allow(clippy::too_many_arguments)]
+unsafe fn rev_body(
+    k: &Tiered, base: &mut [f64], adj: &mut [f64], w: usize, seeds: usize, iota: &[u32],
+    lits: &[f64], table: &mut Vec<u32>,
+) {
+    let (b, a) = (base.as_mut_ptr(), adj.as_mut_ptr());
+    if k.rows {
+        k.doubled(iota, iota.len() as u32, table);
+        k.call_seeds(b, a, 2 * w, 1, table.as_ptr(), lits.as_ptr());
+    } else {
+        k.call_seeds(b, a, w, seeds, iota.as_ptr(), lits.as_ptr());
+    }
 }
 
 /// [`run_loop_rev`] for a rows forward (#2980, `super::Sweep::TangentReverseRows` kernels at

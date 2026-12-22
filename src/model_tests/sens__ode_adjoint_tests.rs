@@ -16704,9 +16704,11 @@ fn every_kind_of_row_is_contracted() {
 
 /// The curvature sweep gives the rows one first-order reverse each gives (`CURVATURE_BY_SEEDS`),
 /// through the packed gradient and the mode response, for every kind of row under every objective
-/// that takes it, and on the pruned ODE chain, whose steady state runs a cycle's sub-plan.
+/// that takes it, on the pruned ODE chain, whose steady state runs a cycle's sub-plan, and with
+/// one random effect.
 /// Measured worst: 9.2e-14.
-/// Mutations: drop the tangent seeds in `curvature_rows`, or the fold's spec in the `Curvature`
+/// Mutations: drop the tangent seeds in `curvature_seeds`, the second half's offset in
+/// `join_reverses` (both reverses on one adjoint buffer), or the fold's spec in the `Curvature`
 /// kernel (every lane of a direct η seed read as zero) -> the rows differ.
 #[test]
 fn the_curvature_sweep_matches_a_reverse_per_row() {
@@ -16716,6 +16718,24 @@ fn the_curvature_sweep_matches_a_reverse_per_row() {
     };
     let mut cases = contracted_row_kinds();
     cases.extend(pruned_chain_cases());
+    let one_eta_ode = ["ETA_V", "ETA_K1"].iter().fold(chain_q(3), |s, e| {
+        s.replace(&format!("  omega {e} ~ 0.1\n"), "").replace(&format!(" * exp({e})"), "")
+    });
+    for (name, src) in [("closed form, one η", closed_form_q(1)), ("ODE, one η", one_eta_ode)] {
+        let m = tight(parse_model_string(&src).unwrap());
+        let doses = [0.0, 12.0].map(|t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0)).to_vec();
+        assert_eq!(m.n_eta, 1);
+        let s = subject(&m, doses, &TIMES, &[0.1]);
+        cases.push((name, m, s));
+    }
+    let branch = MM_ODE.replace(
+        "((CL * KM / (KM + central / V)) / V) * central",
+        "(if (central > 30.0) CL * central / V else 0.5 * CL * sqrt(central))",
+    );
+    assert_ne!(branch, MM_ODE);
+    let m = tight(parse_model_string(&branch).unwrap());
+    let s = subject(&m, vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)], &TIMES, &[0.05; 3]);
+    cases.push(("ODE, a branch on a state", m, s));
     let mut worst = 0.0f64;
     for (name, m, s) in cases {
         let q = m.n_eta + m.n_kappa * s.dose_occasions.len();

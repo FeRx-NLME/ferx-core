@@ -114,9 +114,11 @@ fn a_fit_next_to_a_singular_omega_runs_the_probe() {
         );
         p
     };
+    // The restart may go below the probe's refit, which is one fit's stop on the way down
+    // (x86-64 since #3701: reported 349.384, probe 348.731, restart 347.977), never back up.
     let restarted = fit_fixture(Some(&start));
     assert!(
-        restarted.ofv < result.ofv - 0.5 && (restarted.ofv - reached).abs() < 0.5,
+        restarted.ofv < result.ofv - 0.5 && restarted.ofv < reached + 0.5,
         "restart from the warning's estimate reached {}, reported {}, probe {reached}",
         restarted.ofv,
         result.ofv

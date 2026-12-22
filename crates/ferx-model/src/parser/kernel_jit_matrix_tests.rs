@@ -143,9 +143,12 @@ impl RefSpec {
         let kap = match sweep {
             Sweep::Reverse | Sweep::TangentReverse => ref_kappa(layout),
             // Forwards (a tangent-rows forward runs a matrix call at one tangent per seed).
-            Sweep::Forward | Sweep::TangentRows | Sweep::TangentReverseRows | Sweep::Curvature => {
-                return false
-            }
+            // `Gradient` calls a matrix once per half, never as itself.
+            Sweep::Forward
+            | Sweep::TangentRows
+            | Sweep::TangentReverseRows
+            | Sweep::Curvature
+            | Sweep::Gradient => return false,
         };
         let lb = layout.base_lanes();
         for sd in 0..seeds {

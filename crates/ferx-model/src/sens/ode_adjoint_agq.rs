@@ -33,8 +33,8 @@
 //! contraction (the paper's ρ, van de Beek et al. 2026, Eq. 21, A8–A12). Steps:
 //!
 //! 1. first-order forward at `η̂` (the inner solve's own where the plan is chunks alone);
-//! 2. `H` and `C = Σ_j ½ℓ_j′Q_j` from one multi-seed first-order reverse
-//!    ([`exact_hessian_by_reverse`]: seed `o` is `(∇_η l)_o`'s adjoint in the predictions), whose
+//! 2. `H` and `C = Σ_j ½ℓ_j′Q_j` from one curvature sweep
+//!    ([`exact_hessian_by_reverse`]: tangent `o` is `(∇_η l)_o`'s adjoint in the predictions), whose
 //!    θ lanes also stand in for reverse 2 below (its seeds are combinations of those);
 //! 3. the kernel with `C` a leaf; its reverse gives `W` and every other adjoint of `A` (`f`,
 //!    `G`, θ). Under AGQ the grid depends on `C` only through the anchor factor `L`, so `W` is
@@ -793,8 +793,8 @@ pub(super) fn agq_planned(
     let mut a_seed = vec![0.0; 1 + n];
     a_seed[0] = 1.0;
     // Only the exact anchor reads `Q`, so only its reverse 1 seeds it. The Gauss-Newton anchor
-    // ran the mode forward first order, so one first-order reverse carries `A` and the `n`
-    // components of `∇_η l` (seeds `0..=n`): `A`'s η lanes, the exact inner Hessian's
+    // ran the mode forward first order, so one walk back carries `A` and the `n` components of
+    // `∇_η l` (`gradient_and_curvature_rows`): `A`'s η lanes, the exact inner Hessian's
     // contraction through the plans, and (linearly) every later `-wᵀ∇_η l` / mode-response
     // θ adjoint, with no second-order lane and no separate pass.
     let r1 = match &th {
@@ -822,17 +822,24 @@ pub(super) fn agq_planned(
     let combined = if exact {
         None
     } else {
-        // `A`'s lanes by the reverse, `∇_η l`'s `n` rows by one curvature sweep per plan.
+        // `A`'s lanes by its reverse and `∇_η l`'s `n` rows by the curvature sweep, one walk
+        // back per plan.
         let nu = n * lf;
-        let (mut ub, mut pb) = reverse_at_mode(1, &du_bar, first)?;
-        ub.resize((1 + n) * nu, 0.0);
-        pb.resize((1 + n) * n_cols, 0.0);
+        let (mut ub, mut pb) = (vec![0.0; (1 + n) * nu], vec![0.0; (1 + n) * n_cols]);
         let mut off = 0;
-        for (plan, _, fwd) in [mode_fwd, var_fwd].into_iter().flatten().filter(|_| n > 0) {
-            let rev = curvature_rows(plan, fwd, n, |o, j| {
+        for (plan, _, fwd) in [mode_fwd, var_fwd].into_iter().flatten() {
+            let rows = plan.n_out();
+            let du = du_bar[off * lf..(off + rows) * lf].to_vec();
+            let (u, p, rev) = gradient_and_curvature_rows(plan, fwd, n, du, |o, j| {
                 (ba(1 + o, fr[off + j]), ba(1 + o, gr[off + j][o]))
             })?;
-            off += plan.n_out();
+            off += rows;
+            for (a, b) in ub.iter_mut().zip(&u) {
+                *a += b;
+            }
+            for j in 0..plan.n_theta() {
+                pb[j] += p[j * lf];
+            }
             for o in 0..n {
                 for k in 0..n {
                     ub[(1 + o) * nu + k * lf] += rev.eta(o, k);

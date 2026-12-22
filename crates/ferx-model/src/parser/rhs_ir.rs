@@ -36,7 +36,7 @@ use super::{Arith, Flat, Unary};
 pub(super) type V = u32;
 
 /// A call the native code makes into Rust, so the value is the interpreter's own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Shim1 {
     Exp,
     Ln,
@@ -322,7 +322,7 @@ impl Cc {
 
 /// One scalar instruction. `f64`-valued unless it is a condition ([`Inst::Cmp`],
 /// [`Inst::And`], [`Inst::Or`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Inst {
     /// `arg[off]`.
     Load {
@@ -1888,6 +1888,56 @@ fn split_per_seed(g: &Func, per_seed: impl Fn(u8) -> bool) -> (Func, usize) {
     }
     out.live = vec![None; out.insts.len()];
     let prefix = dep.iter().filter(|d| !**d).count();
+    (out, prefix)
+}
+
+/// Two reverses of one chunk as one function: `a` on the call's adjoint buffer, `b` on a second
+/// one, reached through the second half of a doubled slot table (`up`: the table's first half,
+/// in lanes; [`super::kernel_jit`]). An instruction of either that repeats an earlier one is that
+/// one, so the forward both recompute is there once. `pa` and `pb` count their leading forward
+/// instructions; the returned count is the joined forward's.
+pub(super) fn join_reverses(a: &Func, pa: usize, b: &Func, pb: usize, up: u32) -> (Func, usize) {
+    let mut out = Func::new(a.n_args);
+    let mut seen = std::collections::HashMap::<Inst, V>::new();
+    let mut maps = [vec![V::MAX; a.insts.len()], vec![V::MAX; b.insts.len()]];
+    let mut prefix = 0;
+    for (f, range) in [(0, 0..pa), (1, 0..pb), (0, pa..a.insts.len()), (1, pb..b.insts.len())] {
+        if f == 0 && range.start == pa && pa > 0 {
+            prefix = out.insts.len();
+        }
+        for i in range {
+            let inst = remap([a, b][f].insts[i], |x| maps[f][x as usize]);
+            let inst = match inst {
+                Inst::Load { arg, off } if arg >= 4 && f == 1 => Inst::Load { arg, off: off + up },
+                Inst::Store { arg, off, v } if f == 1 => Inst::Store { arg, off: off + up, v },
+                // Commutative to the bit.
+                Inst::Add(x, y) => Inst::Add(x.min(y), x.max(y)),
+                Inst::Mul(x, y) => Inst::Mul(x.min(y), x.max(y)),
+                i => i,
+            };
+            // A store writes, an adjoint's load reads what one may have written, and a host
+            // call has a state; every other instruction is a function of its operands.
+            let pure = !matches!(
+                inst,
+                Inst::Store { .. }
+                    | Inst::Load { arg: 4.., .. }
+                    | Inst::HostArg(_)
+                    | Inst::Host(_)
+                    | Inst::HostOut(_)
+            );
+            let v = match seen.get(&inst).filter(|_| pure) {
+                Some(&v) => v,
+                None => {
+                    let v = out.push(inst);
+                    if pure {
+                        seen.insert(inst, v);
+                    }
+                    v
+                }
+            };
+            maps[f][i] = v;
+        }
+    }
     (out, prefix)
 }
 
