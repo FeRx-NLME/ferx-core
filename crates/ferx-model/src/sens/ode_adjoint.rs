@@ -1593,8 +1593,7 @@ pub fn record_analytic<T: VmNum>(
     et: &[T],
 ) -> Option<Vec<T>> {
     if !closed_form_serves(model, subject)
-        || closed_form_reshapes_f_window(model, subject)
-        || closed_form_init_reseeds_per_row(model, subject)
+        || crate::sens::provider::closed_form_walks(model, subject)
     {
         return None;
     }
@@ -1706,7 +1705,7 @@ pub fn closed_form_reshapes_f_window(model: &CompiledModel, subject: &Subject) -
 /// `t = 0` ones: the row carries its own covariates, or the model reads `TIME`. Production
 /// evaluates the re-seed's amount and decay at that row (#3304), which the static
 /// superposition's one snapshot cannot, so these subjects take the closed-form event walk.
-fn closed_form_init_reseeds_per_row(model: &CompiledModel, subject: &Subject) -> bool {
+pub fn closed_form_init_reseeds_per_row(model: &CompiledModel, subject: &Subject) -> bool {
     !model.analytical_init.is_empty()
         && subject.has_resets()
         && (!subject.reset_covariates.is_empty()
@@ -2111,11 +2110,7 @@ pub fn record_cells<T: VmNum>(
         (false, true) => record_analytic_events(model, subject, lay, theta, eta, th, et),
         // Production's own route: the event walk for TV covariates / `TIME` / oral
         // infusion, the `t = 0` static superposition otherwise.
-        (false, false)
-            if crate::sens::provider::subject_routes_to_event_walk(model, subject)
-                || closed_form_reshapes_f_window(model, subject)
-                || closed_form_init_reseeds_per_row(model, subject) =>
-        {
+        (false, false) if crate::sens::provider::closed_form_walks(model, subject) => {
             record_analytic_events(model, subject, None, theta, eta, th, et)
         }
         (false, false) => record_analytic(model, subject, theta, eta, th, et),

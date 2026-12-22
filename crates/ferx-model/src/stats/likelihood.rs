@@ -867,9 +867,8 @@ pub fn population_variance_preds_iov(
 }
 
 /// Whether value-only predictions may come from the compiled plan
-/// ([`crate::sens::ode_provider::adjoint::plan_values`]): a closed-form model or an
-/// `[odes]` model on the exact linear path, without lagtime (onset arithmetic measured
-/// up to 5 ulp off the native walk), where the plan is bit-equal and cheaper.
+/// ([`crate::sens::ode_provider::adjoint::plan_values`]): where the plan is bit-equal and
+/// cheaper ([`plan_value_bit_equal`]).
 pub fn plan_value_route(model: &CompiledModel) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     if PLAN_VALUES_OFF.with(|c| c.get()) {
@@ -878,15 +877,14 @@ pub fn plan_value_route(model: &CompiledModel) -> bool {
     plan_value_bit_equal(model)
 }
 
-/// The one predicate for "the plan's value is bit-equal to the native objective": not
-/// lagged (5 ulp off, measured) and not a nonlinear / RK45 `[odes]` model. Shared by
+/// The one predicate for "the plan's value is bit-equal to the native objective": a closed-form
+/// model (both sides pick the engine by [`crate::sens::provider::closed_form_walks`]), or an `[odes]` model on the exact linear path without lagtime (whose onset
+/// arithmetic is up to 5 ulp off the native walk's, measured). Shared by
 /// [`plan_value_route`] and `find_ebe_solve`'s memo and fused line search.
 pub fn plan_value_bit_equal(model: &CompiledModel) -> bool {
-    !model.has_lagtime()
-        && model
-            .ode_spec
-            .as_ref()
-            .is_none_or(|o| o.effective_solver_opts().method == crate::ode::OdeMethod::Linear)
+    model.ode_spec.as_ref().is_none_or(|o| {
+        !model.has_lagtime() && o.effective_solver_opts().method == crate::ode::OdeMethod::Linear
+    })
 }
 
 #[cfg(any(test, feature = "test-support"))]

@@ -2094,8 +2094,8 @@ mod tests {
     /// bit-identical to the uncached `agq_population_nll` / `agq_population_evaluate` they
     /// wrap — with the schedule cache alone, and with the terminal Hessians the inner solve
     /// actually retains (`analytic_terminal_work`, the production producer; not
-    /// `anchor_hessian` fed back into itself, which would only assert `f(x) == f(x)`). Mixes a subject with an `EVID 3/4` reset (`cacheable_schedule` returns `Some`)
-    /// and one with neither a reset nor a time-varying covariate (`None`) in the same
+    /// `anchor_hessian` fed back into itself, which would only assert `f(x) == f(x)`). Mixes a subject with an `EVID 3/4` reset and a steady-state dose (`cacheable_schedule`
+    /// returns `Some`) and one the static closed form serves (`None`) in the same
     /// population, since that mix is what would expose the cache's per-subject index ever
     /// drifting out of alignment with `population.subjects`.
     #[test]
@@ -2113,7 +2113,8 @@ mod tests {
         assert!(!no_reset.has_resets());
 
         let mut reset_subject = score_subject(&model, &params.theta, &[0.5, 1.0, 2.0, 4.0, 8.0]);
-        reset_subject.doses.push(DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0));
+        // A steady-state dose at the reset: that pair takes the event walk, so a schedule.
+        reset_subject.doses.push(DoseEvent::new(12.0, 100.0, 1, 0.0, true, 12.0));
         reset_subject.reset_times = vec![12.0];
         let preds = crate::pk::compute_predictions_with_tv(
             &model,
