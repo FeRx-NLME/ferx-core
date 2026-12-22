@@ -16702,6 +16702,96 @@ fn every_kind_of_row_is_contracted() {
     }
 }
 
+/// The curvature sweep gives the rows one first-order reverse each gives (`CURVATURE_BY_SEEDS`),
+/// through the packed gradient and the mode response, for every kind of row under every objective
+/// that takes it, on the pruned ODE chain, whose steady state runs a cycle's sub-plan, and with
+/// one random effect.
+/// Measured worst: 9.2e-14.
+/// Mutations: drop the tangent seeds in `curvature_seeds`, the second half's offset in
+/// `join_reverses` (both reverses on one adjoint buffer), or the fold's spec in the `Curvature`
+/// kernel (every lane of a direct η seed read as zero) -> the rows differ.
+#[test]
+fn the_curvature_sweep_matches_a_reverse_per_row() {
+    use ferx_model::sens::ode_provider::adjoint::{
+        subject_adjoint_gradient_and_mode_at, ModeOut, Objective, PackedPoint, CURVATURE_BY_SEEDS,
+        CURVATURE_SWEEPS,
+    };
+    let mut cases = contracted_row_kinds();
+    cases.extend(pruned_chain_cases());
+    let one_eta_ode = ["ETA_V", "ETA_K1"].iter().fold(chain_q(3), |s, e| {
+        s.replace(&format!("  omega {e} ~ 0.1\n"), "").replace(&format!(" * exp({e})"), "")
+    });
+    for (name, src) in [("closed form, one η", closed_form_q(1)), ("ODE, one η", one_eta_ode)] {
+        let m = tight(parse_model_string(&src).unwrap());
+        let doses = [0.0, 12.0].map(|t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0)).to_vec();
+        assert_eq!(m.n_eta, 1);
+        let s = subject(&m, doses, &TIMES, &[0.1]);
+        cases.push((name, m, s));
+    }
+    let branch = MM_ODE.replace(
+        "((CL * KM / (KM + central / V)) / V) * central",
+        "(if (central > 30.0) CL * central / V else 0.5 * CL * sqrt(central))",
+    );
+    assert_ne!(branch, MM_ODE);
+    let m = tight(parse_model_string(&branch).unwrap());
+    let s = subject(&m, vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)], &TIMES, &[0.05; 3]);
+    cases.push(("ODE, a branch on a state", m, s));
+    let mut worst = 0.0f64;
+    for (name, m, s) in cases {
+        let q = m.n_eta + m.n_kappa * s.dose_occasions.len();
+        let params = moved_params(&m);
+        let x = pack_params(&params);
+        let eta = ebe_for(&m, &s, &params, 1e-12, true);
+        let pt = PackedPoint::new(&params, &x).unwrap();
+        let mut objectives = vec![
+            Objective::Foce,
+            Objective::Focei,
+            Objective::Agq { n_agq: 1, exact: false },
+            Objective::Agq { n_agq: 1, exact: true },
+        ];
+        if q <= 4 {
+            objectives.push(Objective::Agq { n_agq: 3, exact: false });
+        }
+        for obj in objectives {
+            let run = |by_seeds: bool| {
+                CURVATURE_BY_SEEDS.with(|c| c.set(by_seeds));
+                let before = CURVATURE_SWEEPS.with(|c| c.get());
+                let mut out = ModeOut { want_dx: true, ..ModeOut::default() };
+                let g = subject_adjoint_gradient_and_mode_at(
+                    &m,
+                    &s,
+                    &pt,
+                    eta.as_slice(),
+                    obj,
+                    &mut out,
+                );
+                CURVATURE_BY_SEEDS.with(|c| c.set(false));
+                let sweeps = CURVATURE_SWEEPS.with(|c| c.get()) - before;
+                (g, out.eta_dx, sweeps)
+            };
+            let ((g, dx, n), (g1, dx1, _)) = (run(false), run(true));
+            let (Some(g), Some(g1)) = (g, g1) else { panic!("{name} {obj:?}: declined") };
+            assert!(n > 0, "{name} {obj:?}: the sweep ran");
+            let gap = |a: &[f64], b: &[f64]| {
+                assert_eq!(a.len(), b.len(), "{name} {obj:?}");
+                assert!(a.iter().chain(b).all(|v| v.is_finite()), "{name} {obj:?}: finite");
+                let size = b.iter().fold(1e-300, |z: f64, v| z.max(v.abs())); // nan-ok: asserted finite above
+                let d = a.iter().zip(b).map(|(x, y)| (x - y).abs() / size);
+                d.fold(0.0, f64::max) // nan-ok: asserted finite above
+            };
+            let flat = |d: Vec<nalgebra::DVector<f64>>| -> Vec<f64> {
+                d.iter().flat_map(|c| c.iter().copied()).collect()
+            };
+            let (dx, dx1) = (flat(dx.expect("response")), flat(dx1.expect("response")));
+            let w = gap(&g, &g1).max(gap(&dx, &dx1));
+            eprintln!("{name} {obj:?}: {w:.2e}");
+            assert!(w.is_finite() && w < 1e-12, "{name} {obj:?}: {w:.2e}");
+            worst = worst.max(w);
+        }
+    }
+    eprintln!("curvature sweep, worst: {worst:.2e}");
+}
+
 /// The contraction does not depend on the units: an additive η on a volume beside a log-scale one
 /// on clearance, the volume in L, mL, µL and 0.1 µL. `W`'s entries go up to 1e14 apart, where a
 /// pivot read against the largest dropped the volume's direction (gradient off in the second

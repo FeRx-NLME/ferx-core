@@ -339,9 +339,14 @@ fn record_body_g(
     let mut seen: std::collections::HashSet<u32, super::FxBuild> =
         var_regs.iter().copied().collect();
     let mut cap_idx: Vec<usize> = Vec::new();
+    // A variable is read when an instruction reads it or it is the guard. Their registers
+    // ascend (made one after another above).
+    let mut reads = vec![false; var_regs.len()].into_boxed_slice();
     for g in &body {
         for u in uses(g).into_iter().flatten() {
-            if seen.insert(u) {
+            if let Ok(j) = var_regs.binary_search(&u) {
+                reads[j] = true;
+            } else if seen.insert(u) {
                 ins.push(u);
             }
         }
@@ -371,14 +376,10 @@ fn record_body_g(
     if let Some(g) = guard {
         outs_r.push(g as u32);
     }
-    // A variable is read when an instruction reads it or it is the guard; an output that is a
-    // variable passes it through.
-    let reads: Box<[bool]> = var_regs
-        .iter()
-        .map(|&v| {
-            guard.is_some_and(|g| g as u32 == v) || body.iter().any(|g| uses(g).contains(&Some(v)))
-        })
-        .collect();
+    if let Some(Ok(j)) = guard.map(|g| var_regs.binary_search(&(g as u32))) {
+        reads[j] = true;
+    }
+    // An output that is a variable passes it through.
     let copy_of: Box<[Option<u32>]> = outs_r[..n_out]
         .iter()
         .map(|o| var_regs.iter().position(|v| v == o).map(|j| j as u32))
@@ -438,8 +439,15 @@ impl Pending {
         self.reach
             .iter()
             .map(|d| {
-                let bits = (0..self.ins.len()).filter(|&j| d[j / 64] >> (j % 64) & 1 == 1);
-                bits.fold(DirMask::NONE, |m, j| m | &ins[j])
+                let mut m = DirMask::NONE;
+                for (w, &word) in d.iter().enumerate() {
+                    let mut bits = word;
+                    while bits != 0 {
+                        m |= &ins[w * 64 + bits.trailing_zeros() as usize];
+                        bits &= bits - 1;
+                    }
+                }
+                m
             })
             .collect()
     }
@@ -2553,6 +2561,7 @@ pub fn run_loop_rev(
     let (mut cbar, mut base, mut adj) = (take_buf(), take_buf(), take_buf());
     let (mut probe, mut a_c) = (take_buf(), take_buf());
     let mut rg = Regen::new();
+    let mut table = Vec::new();
     for (i, e) in log.entries.iter().enumerate().rev() {
         match e {
             Entry::Point { .. } | Entry::Interp { .. } => rev_linear_entry(
@@ -2586,13 +2595,15 @@ pub fn run_loop_rev(
                 }
                 // SAFETY: as the method bodies' reverse below.
                 unsafe {
-                    k.call_seeds(
-                        base.as_mut_ptr(),
-                        adj.as_mut_ptr(),
+                    rev_body(
+                        k,
+                        &mut base,
+                        &mut adj,
                         w,
                         seeds,
-                        rev.t.iota.as_ptr(),
-                        b.lits.as_ptr(),
+                        &rev.t.iota[..n_slots],
+                        &b.lits,
+                        &mut table,
                     )
                 };
                 for sd in 0..seeds {
@@ -2660,13 +2671,15 @@ pub fn run_loop_rev(
                 // SAFETY: as `LoopRun::call`; each seed's `adj` block is laid out like `base`,
                 // whose slots in order `rev.iota` names.
                 unsafe {
-                    k.call_seeds(
-                        base.as_mut_ptr(),
-                        adj.as_mut_ptr(),
+                    rev_body(
+                        k,
+                        &mut base,
+                        &mut adj,
                         w,
                         seeds,
-                        rev.t.iota.as_ptr(),
-                        b.lits.as_ptr(),
+                        &rev.t.iota[..n_slots],
+                        &b.lits,
+                        &mut table,
                     )
                 };
                 for sd in 0..seeds {
@@ -2706,6 +2719,25 @@ pub fn run_loop_rev(
         give_buf(b);
     }
     true
+}
+
+/// A body's reverse over `seeds` adjoint blocks of `w` lanes; [`super::Sweep::Gradient`]'s
+/// kernel takes its two through a doubled slot table.
+///
+/// # Safety
+/// As [`Tiered::call_seeds`], `iota` the body's slots in order.
+#[allow(clippy::too_many_arguments)]
+unsafe fn rev_body(
+    k: &Tiered, base: &mut [f64], adj: &mut [f64], w: usize, seeds: usize, iota: &[u32],
+    lits: &[f64], table: &mut Vec<u32>,
+) {
+    let (b, a) = (base.as_mut_ptr(), adj.as_mut_ptr());
+    if k.rows {
+        k.doubled(iota, iota.len() as u32, table);
+        k.call_seeds(b, a, 2 * w, 1, table.as_ptr(), lits.as_ptr());
+    } else {
+        k.call_seeds(b, a, w, seeds, iota.as_ptr(), lits.as_ptr());
+    }
 }
 
 /// [`run_loop_rev`] for a rows forward (#2980, `super::Sweep::TangentReverseRows` kernels at

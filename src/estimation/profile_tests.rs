@@ -1424,6 +1424,8 @@ const LOOSE_FTOL: f64 = 1e-3;
 /// Measured (macOS arm64): the first stop 6.45e-2 above L-BFGS's 22.139638204; four
 /// legs gaining 6.4e-2, 1.5e-4, 4.6e-5, 4.3e-6 end 3.5e-8 above it on the leg cap — the
 /// last gain is over the threshold, so the fit says not converged, which #2336 accepts.
+/// Rounding moves the first stop, and the legs with it: on x86-64 since #3701 it is 0.125 above,
+/// and four legs gaining 0.125, 6.9e-4, 2.2e-4, 6.8e-5 end 1.44e-5 above, also on the cap.
 #[test]
 fn a_profiled_bobyqa_fit_polishes_its_tolerance_stop() {
     let p = prep(F2, F2_DATA, Some(2), |t| t);
@@ -1471,8 +1473,9 @@ fn a_profiled_bobyqa_fit_polishes_its_tolerance_stop() {
 
 /// The first stop is 6.45e-2 above the optimum (macOS arm64): 645× this.
 const BOBYQA_FIRST_STOP_SHORT: f64 = 1e-4;
-/// The polished fit ends 3.5e-8 above it (macOS arm64); `A2_FIT_OFV`'s band.
-const BOBYQA_POLISHED_OFV: f64 = 1e-5;
+/// The polished fit ends 1.44e-5 above it at worst (x86-64; 3.5e-8 on macOS arm64), 3.5 times
+/// under this.
+const BOBYQA_POLISHED_OFV: f64 = 5e-5;
 
 // ── #2136: the unprofiled loop's machinery, in the profiled loop ───────────────────
 

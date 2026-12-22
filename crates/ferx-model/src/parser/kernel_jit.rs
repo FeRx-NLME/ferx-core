@@ -2062,6 +2062,14 @@ impl Recording {
 
 /// The folding pass, with `known(arg, off)` saying which loaded lanes are fixed constants.
 pub fn fold_with(src: &Func, known: impl Fn(u8, u32) -> Option<f64>) -> Func {
+    fold_with_prefix(src, 0, known).0
+}
+
+/// [`fold_with`], and how many instructions `src`'s first `prefix` became.
+fn fold_with_prefix(
+    src: &Func, prefix: usize, known: impl Fn(u8, u32) -> Option<f64>,
+) -> (Func, usize) {
+    let mut kept = 0;
     let mut out = Func::new(src.n_args);
     let mut map: Vec<ir::V> = Vec::with_capacity(src.insts.len());
     let mut konst: Vec<Option<f64>> = Vec::new();
@@ -2170,8 +2178,11 @@ pub fn fold_with(src: &Func, known: impl Fn(u8, u32) -> Option<f64>) -> Func {
             Inst::Const(_) => push(&mut out, &mut konst, i),
         };
         map.push(v);
+        if map.len() == prefix {
+            kept = out.insts.len();
+        }
     }
-    out
+    (out, kept)
 }
 
 // ── The cache: compiled recordings per subject, shared by program text ────────────────
@@ -4043,6 +4054,17 @@ pub enum Sweep {
     /// second derivative of `ū·f` along direction `j`, so one sweep gives every direction's
     /// Hessian column that [`Sweep::Reverse`] needs one seed per direction for.
     TangentReverse,
+    /// Forward over reverse read off a first-order forward (`[value, n tangents]`): the plain
+    /// reverse of the values, differentiated along the forward's own tangents. One seed gives
+    /// what [`Sweep::Reverse`] needs one seed per direction for ([`Plan::reverse_curvature_from`]).
+    /// The adjoint buffer has the forward's lanes, and the kernels fold the lanes the forward's
+    /// do.
+    Curvature,
+    /// [`Sweep::Reverse`] and [`Sweep::Curvature`] of one first-order forward in one walk, as
+    /// two seeds: the kernels run both reverses on one recomputed forward
+    /// (`ir::join_reverses`), and an ODE run's log is regenerated once
+    /// ([`Plan::reverse_gradient_from`]).
+    Gradient,
     /// The forward at a base layout and, per seed, its tangent along that seed's input
     /// tangents (#2980): the kernel runs its primal once per call and its tangent once per
     /// seed (`ir::tangent_rows`), each seed's tangents in its own buffer laid out like the
@@ -4293,6 +4315,35 @@ impl ChunkProgram {
             let k = (layout.tan == 0).then(|| ir::tangent_rows(&f)).flatten().map(|(g, prefix)| {
                 let (g, prefix) = ir::dedup_calls(&g, prefix);
                 Tiered::new(g, layout, self.n_in, true, prefix)
+            });
+            c.insert(key.clone(), k.clone());
+            return k;
+        }
+        if matches!(sweep, Sweep::Curvature | Sweep::Gradient) {
+            // [`Sweep::TangentReverse`] of the value layout, the tangent lanes a value's load
+            // finds at zero (or a seed's one) those of the first-order forward.
+            let n = layout.n as usize;
+            let k = (n > 0 && layout.lanes() == 1 + n).then(|| {
+                let first = f;
+                let f = ir::forward(code, self.n_regs, Layout::F64);
+                let prefix = f.insts.iter().filter(|i| !matches!(i, Inst::Store { .. })).count();
+                let (f, prefix) = ir::tangent_packed_prefix(&ir::reverse(&f), n, 1, false, prefix);
+                let spec = self.spec_at(layout, None);
+                let (f, prefix) = fold_with_prefix(&f, prefix, chunk_known(layout, &spec));
+                if sweep == Sweep::Gradient {
+                    let stored = |i: &Inst| match *i {
+                        Inst::Store { arg: 3, off, .. } => Some(off as usize / (1 + n) + 1),
+                        _ => None,
+                    };
+                    let entries =
+                        self.n_in + first.insts.iter().filter_map(stored).max().unwrap_or(0);
+                    let p = first.insts.iter().filter(|i| !matches!(i, Inst::Store { .. })).count();
+                    let up = (entries * (1 + n)) as u32;
+                    let (f, prefix) = ir::join_reverses(&ir::reverse(&first), p, &f, prefix, up);
+                    return Tiered::new_rows(f, layout, self.n_in, prefix, entries);
+                }
+                let (f, prefix) = ir::dedup_calls(&f, prefix);
+                Tiered::new(f, layout, self.n_in, true, prefix)
             });
             c.insert(key.clone(), k.clone());
             return k;
@@ -6936,6 +6987,30 @@ impl Plan {
         self.sweep_back(f, f.layout, sweep, seeds, u_bar, p_bar, du_bar)
     }
 
+    /// The curvature sweep of a first-order forward ([`Sweep::Curvature`]), the adjoint
+    /// construction's block-triangular system (van de Beek et al., 10.64898/2026.12.17.774778,
+    /// Eq. 21, 24): `du_bar` seeds each output's value lane with `w` and its tangent lane `k`
+    /// with `dw/dη_k`. Into the value lanes of `u_bar` and `p_bar` go the adjoints of
+    /// `S = Σ w·f`, into their tangent lane `k` those adjoints' derivatives along η `k`: every
+    /// row of `∂(∇_η l)/∂(η, θ)` through the predictions in one sweep, where
+    /// [`Self::reverse_from`] takes a seed per row.
+    pub fn reverse_curvature_from(
+        &self, f: &Fwd, u_bar: &mut [f64], p_bar: &mut [f64], du_bar: &[f64],
+    ) -> bool {
+        let first = Layout { m: 0, th: false, tan: 0, ..f.layout };
+        self.sweep_back(f, first, Sweep::Curvature, 1, u_bar, p_bar, du_bar)
+    }
+
+    /// [`Self::reverse_from`] of one seed at the first-order layout and
+    /// [`Self::reverse_curvature_from`] in one walk: every buffer holds the first's block, then
+    /// the second's.
+    pub fn reverse_gradient_from(
+        &self, f: &Fwd, u_bar: &mut [f64], p_bar: &mut [f64], du_bar: &[f64],
+    ) -> bool {
+        let first = Layout { m: 0, th: false, tan: 0, ..f.layout };
+        self.sweep_back(f, first, Sweep::Gradient, 2, u_bar, p_bar, du_bar)
+    }
+
     /// [`Self::sweep_back`] of a cut ([`Self::restrict`]) over `owner`'s kept forward.
     #[allow(clippy::too_many_arguments)]
     fn sweep_back_of(
@@ -6999,8 +7074,24 @@ impl Plan {
                 }
             }
             let mut li = f.logs.len();
+            let mut table = Vec::new();
             for (c, k) in self.calls.iter().zip(rev.iter()).rev() {
                 match (c, k) {
+                    (Call::Chunk { idx, lits, .. }, Kern::Chunk(k)) if sweep == Sweep::Gradient => {
+                        k.doubled(idx, self.n_slots as u32, &mut table);
+                        // SAFETY: as below, the second block's slots `n_slots` on: `adj` holds
+                        // both.
+                        unsafe {
+                            k.call_seeds(
+                                buf.as_mut_ptr(),
+                                adj.as_mut_ptr(),
+                                2 * need,
+                                1,
+                                table.as_ptr(),
+                                lits.as_ptr(),
+                            )
+                        };
+                    }
                     (Call::Chunk { idx, lits, .. }, Kern::Chunk(k)) => {
                         debug_assert!(
                             buf.len() >= need
@@ -7036,6 +7127,32 @@ impl Plan {
                             gather_slots(&adj[sd * need..(sd + 1) * need], outs, l, &mut out_adj);
                         }
                         let mut in_adj = take(seeds * args.len() * l);
+                        // One sweep of a call that is not an ODE run.
+                        let sub = |sweep: Sweep,
+                                   seeds: usize,
+                                   out_adj: &[f64],
+                                   in_adj: &mut [f64]| {
+                            match (spec, k, &f.logs[li]) {
+                                (CallKind::Fixed(_), Kern::Fixed(fx), CallLog::Fixed(Some(fl))) => {
+                                    fx.run_rev(layout, sweep, fl, seeds, out_adj, in_adj)
+                                }
+                                (
+                                    CallKind::Repeat(_),
+                                    Kern::Repeat(rp),
+                                    CallLog::Fixed(Some(fl)),
+                                ) => rp.run_rev(layout, sweep, fl, seeds, out_adj, in_adj),
+                                (CallKind::Mat(_), Kern::Mat(m), CallLog::Fixed(_)) => {
+                                    let mut x = take(0);
+                                    gather_slots(&buf, outs, l, &mut x);
+                                    let ok = m.run_rev(
+                                        layout, sweep, &inputs, &x, seeds, out_adj, in_adj,
+                                    );
+                                    give(x);
+                                    ok
+                                }
+                                _ => false,
+                            }
+                        };
                         let ok = match (spec, k, &f.logs[li]) {
                             (CallKind::Ode(spec), Kern::Loop(rk), CallLog::Ode(lg)) => {
                                 ode_loop::run_loop_rev(
@@ -7050,28 +7167,12 @@ impl Plan {
                                     &mut in_adj,
                                 )
                             }
-                            (CallKind::Fixed(_), Kern::Fixed(fx), CallLog::Fixed(Some(fl))) => {
-                                fx.run_rev(layout, sweep, fl, seeds, &out_adj, &mut in_adj)
+                            _ if sweep == Sweep::Gradient => {
+                                let (o1, o2) = out_adj.split_at(out_adj.len() / 2);
+                                let (i1, i2) = in_adj.split_at_mut(args.len() * l);
+                                sub(Sweep::Reverse, 1, o1, i1) && sub(Sweep::Curvature, 1, o2, i2)
                             }
-                            (CallKind::Repeat(_), Kern::Repeat(rp), CallLog::Fixed(Some(fl))) => {
-                                rp.run_rev(layout, sweep, fl, seeds, &out_adj, &mut in_adj)
-                            }
-                            (CallKind::Mat(_), Kern::Mat(m), CallLog::Fixed(_)) => {
-                                let mut x = take(0);
-                                gather_slots(&buf, outs, l, &mut x);
-                                let ok = m.run_rev(
-                                    layout,
-                                    sweep,
-                                    &inputs,
-                                    &x,
-                                    seeds,
-                                    &out_adj,
-                                    &mut in_adj,
-                                );
-                                give(x);
-                                ok
-                            }
-                            _ => false,
+                            _ => sub(sweep, seeds, &out_adj, &mut in_adj),
                         };
                         give(inputs);
                         give(out_adj);

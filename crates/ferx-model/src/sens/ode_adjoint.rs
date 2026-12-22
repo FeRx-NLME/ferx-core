@@ -852,6 +852,124 @@ pub fn adjoint_gradient(
     go(model, &sc, subject, template, x, objective, held, eta_dx)
 }
 
+/// Every row of `∂(∇_η l)/∂(η, θ)` through a plan's predictions ([`curvature_rows`]).
+pub(super) struct CurvatureRows {
+    n: usize,
+    u: Vec<f64>,
+    p: Vec<f64>,
+}
+
+impl CurvatureRows {
+    /// `∂(∇_η l)_o/∂η_k`, through the predictions.
+    pub(super) fn eta(&self, o: usize, k: usize) -> f64 {
+        self.u[k * (1 + self.n) + 1 + o]
+    }
+    /// `∂(∇_η l)_o/∂θ_j`, through the predictions.
+    pub(super) fn theta(&self, o: usize, j: usize) -> f64 {
+        self.p[j * (1 + self.n) + 1 + o]
+    }
+}
+
+/// The derivatives of `∇_η l` through the first-order forward `fwd` of `plan` in one sweep
+/// ([`kj_fwd::Plan::reverse_curvature_from`]). `seed(o, j)` is `(∂(∇_η l)_o/∂f_j,
+/// ∂(∇_η l)_o/∂G_jo)`: `l` meets η through row `j` only as `f_j`, so by the chain rule
+/// `(∇_η l)_o` reads `G_j` as `w_j·G_jo`, `w_j = ∂l/∂f_j` the same for every `o`, whatever
+/// couples the rows. `None` where the plan's reverse does not run; no rows without an η.
+pub(super) fn curvature_rows(
+    plan: &kj_fwd::Plan, fwd: &kj_fwd::Fwd, n: usize, seed: impl Fn(usize, usize) -> (f64, f64),
+) -> Option<CurvatureRows> {
+    if n == 0 {
+        return Some(CurvatureRows { n, u: Vec::new(), p: Vec::new() });
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if CURVATURE_BY_SEEDS.with(|c| c.get()) {
+        return curvature_rows_by_seeds(plan, fwd, n, seed);
+    }
+    let l = 1 + n;
+    let mut du_bar = vec![0.0; plan.n_out() * l];
+    curvature_seeds(n, seed, &mut du_bar);
+    let (mut u, mut p) = (vec![0.0; n * l], vec![0.0; plan.n_theta() * l]);
+    if !plan.reverse_curvature_from(fwd, &mut u, &mut p, &du_bar) {
+        return None;
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    CURVATURE_SWEEPS.with(|c| c.set(c.get() + 1));
+    Some(CurvatureRows { n, u, p })
+}
+
+/// [`curvature_rows`]' output adjoints: row `j`'s `w_j` on its value lane, `d_oj` on lane `1 + o`.
+fn curvature_seeds(n: usize, seed: impl Fn(usize, usize) -> (f64, f64), du_bar: &mut [f64]) {
+    for (j, row) in du_bar.chunks_exact_mut(1 + n).enumerate() {
+        for o in 0..n {
+            (row[1 + o], row[0]) = seed(o, j);
+        }
+    }
+}
+
+/// An objective's own first-order reverse of `plan`, seeded with `du_bar`, and
+/// [`curvature_rows`], in one walk back through the plan
+/// ([`kj_fwd::Plan::reverse_gradient_from`]): the η and θ adjoints (`1 + n` lanes each), and the
+/// rows.
+pub(super) fn gradient_and_curvature_rows(
+    plan: &kj_fwd::Plan, fwd: &kj_fwd::Fwd, n: usize, mut du_bar: Vec<f64>,
+    seed: impl Fn(usize, usize) -> (f64, f64),
+) -> Option<(Vec<f64>, Vec<f64>, CurvatureRows)> {
+    let l = 1 + n;
+    let (nu, np) = (n * l, plan.n_theta() * l);
+    #[cfg(any(test, feature = "test-support"))]
+    let by_seeds = CURVATURE_BY_SEEDS.with(|c| c.get());
+    #[cfg(not(any(test, feature = "test-support")))]
+    let by_seeds = false;
+    if n == 0 || by_seeds {
+        let (mut u, mut p) = (vec![0.0; nu], vec![0.0; np]);
+        if !plan.reverse_from(fwd, terms::layout1(n), 1, &mut u, &mut p, &du_bar) {
+            return None;
+        }
+        return Some((u, p, curvature_rows(plan, fwd, n, seed)?));
+    }
+    let w = du_bar.len();
+    du_bar.resize(2 * w, 0.0);
+    curvature_seeds(n, seed, &mut du_bar[w..]);
+    let (mut u, mut p) = (vec![0.0; 2 * nu], vec![0.0; 2 * np]);
+    if !plan.reverse_gradient_from(fwd, &mut u, &mut p, &du_bar) {
+        return None;
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    CURVATURE_SWEEPS.with(|c| c.set(c.get() + 1));
+    let rows = CurvatureRows { n, u: u.split_off(nu), p: p.split_off(np) };
+    Some((u, p, rows))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Test switch: [`curvature_rows`] by one first-order reverse per row.
+    pub static CURVATURE_BY_SEEDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The curvature sweeps that served on this thread, alone or with the objective's reverse.
+    pub static CURVATURE_SWEEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`curvature_rows`]' oracle: row `o` from its own seed of the first-order reverse.
+#[cfg(any(test, feature = "test-support"))]
+fn curvature_rows_by_seeds(
+    plan: &kj_fwd::Plan, fwd: &kj_fwd::Fwd, n: usize, seed: impl Fn(usize, usize) -> (f64, f64),
+) -> Option<CurvatureRows> {
+    let (l, np) = (1 + n, plan.n_theta());
+    let mut out = CurvatureRows { n, u: vec![0.0; n * l], p: vec![0.0; np * l] };
+    for o in 0..n {
+        let mut du = vec![0.0; plan.n_out() * l];
+        for j in 0..plan.n_out() {
+            (du[j * l], du[j * l + 1 + o]) = seed(o, j);
+        }
+        let (mut u, mut p) = (vec![0.0; n * l], vec![0.0; np * l]);
+        if !plan.reverse_from(fwd, terms::layout1(n), 1, &mut u, &mut p, &du) {
+            return None;
+        }
+        (0..n).for_each(|k| out.u[k * l + 1 + o] = u[k * l]);
+        (0..np).for_each(|j| out.p[j * l + 1 + o] = p[j * l]);
+    }
+    Some(out)
+}
+
 /// The gradient [`polish_mode`] walks `‖∇_η l‖∞` down to.
 pub const POLISH_TARGET_TOL: f64 = MODE_STATIONARY_TOL * 0.1;
 
@@ -4429,8 +4547,8 @@ pub fn run(
 
     // ---- 2. F and ∇_η l from the kernel plan, one (1 + N)-lane reverse ---------------------
     // Every derivative below is a combination of this sweep's input adjoints: `∇_η F` and
-    // `H = ∂(∇_η l)/∂η` through the predictions (one multi-seed reverse of their plans,
-    // seeded with each output's adjoints of `f` and `G`; f_pop does not depend on η), and
+    // `H = ∂(∇_η l)/∂η` through the predictions (one walk back through their plans, which runs
+    // `F`'s reverse and the curvature sweep of every `(∇_η l)_o`; f_pop does not depend on η), and
     // Ψ = F − wᵀ∇_η l and the mode-response rows as fixed linear combinations of the lanes.
     let ctx = LikCtx::new(model, subject, params);
     let so = stacked_omega(model, subject, template, params, n);
@@ -4504,8 +4622,8 @@ pub fn run(
         base
     };
     let ba = |o: usize, x: kernel::Leaf| x.adj(&base[o]);
-    // Every lane's adjoints of the predictions through their plans, one reverse each seeded
-    // with all `1 + N` lanes: per lane its η-derivative (value lanes of η's slots) and its θ
+    // Every lane's adjoints of the predictions through their plans
+    // (`gradient_and_curvature_rows`): per lane its η-derivative (value lanes of η's slots) and its θ
     // (then an SDE's σ) derivative, which step 4 combines per output.
     let n_sigma = if planned_p.is_some() { params.sigma.values.len() } else { 0 };
     let n_lanes = 1 + n;
@@ -4516,27 +4634,47 @@ pub fn run(
         let rows = plan.n_out();
         let l = fl.lanes();
         let w = rows * l;
-        let mut du_bar = vec![0.0; n_lanes * w];
-        for o in 0..n_lanes {
-            for j in 0..rows {
-                du_bar[o * w + j * l] = ba(o, fr[row0 + j]);
-                for k in 0..n {
-                    du_bar[o * w + j * l + 1 + k] = ba(o, gr[row0 + j][k]);
-                }
+        let mut du_bar = vec![0.0; w];
+        for j in 0..rows {
+            du_bar[j * l] = ba(0, fr[row0 + j]);
+            for k in 0..n {
+                du_bar[j * l + 1 + k] = ba(0, gr[row0 + j][k]);
             }
         }
         let np = plan.n_theta();
-        let mut u_bar = vec![0.0; n_lanes * n * l];
-        let mut p_bar = vec![0.0; n_lanes * np * l];
-        if !plan.reverse_from(fwd, fl, n_lanes, &mut u_bar, &mut p_bar, &du_bar) {
-            return None;
+        let at = |o: usize, j: usize| {
+            (ba(1 + o, fr[row0 + j]), ba(1 + o, gr[row0 + j][o]), &gr[row0 + j])
+        };
+        debug_assert!(
+            (0..n).all(|o| (0..rows).all(|j| {
+                let (w0, g) = (ba(1, gr[row0 + j][0]), at(o, j).2);
+                (0..n).all(|k| {
+                    let a = ba(1 + o, g[k]);
+                    if k == o {
+                        (a - w0).abs() <= 1e-9 * w0.abs().max(a.abs())
+                    } else {
+                        a == 0.0
+                    }
+                })
+            })),
+            "`(∇_η l)_o` reads a row's `G` as `w·G_o`"
+        );
+        let (u_bar, p_bar, rev) = gradient_and_curvature_rows(plan, fwd, n, du_bar, |o, j| {
+            let (d, w, _) = at(o, j);
+            (d, w)
+        })?;
+        for (k, d) in pred_eta[0].iter_mut().enumerate() {
+            *d += u_bar[k * l];
         }
-        for o in 0..n_lanes {
-            for (k, d) in pred_eta[o].iter_mut().enumerate() {
-                *d += u_bar[(o * n + k) * l];
+        for (j, t) in pred_theta[0].iter_mut().take(np).enumerate() {
+            *t += p_bar[j * l];
+        }
+        for o in 0..n {
+            for (k, d) in pred_eta[1 + o].iter_mut().enumerate() {
+                *d += rev.eta(o, k);
             }
-            for (j, t) in pred_theta[o].iter_mut().take(np).enumerate() {
-                *t += p_bar[(o * np + j) * l];
+            for (j, t) in pred_theta[1 + o].iter_mut().take(np).enumerate() {
+                *t += rev.theta(o, j);
             }
         }
         row0 += rows;
@@ -4907,7 +5045,7 @@ fn run_agq_via(
     let n_obs = subject.observations.len();
     // The exact anchor differentiates through `H`, whose second-order content `Σⱼ ½ℓⱼ′·Qⱼ`
     // the contracted route never forms as `Q` (design: `ode_adjoint_agq.rs`): it runs first
-    // order, takes `H` from one multi-seed reverse and contracts `Q` with `W` in one
+    // order, takes `H` from one curvature sweep and contracts `Q` with `W` in one
     // directional forward. The full second-order layout, which forms `Q`, is the test oracle
     // (`ExactRoute::Layout2`) and the fallback of a kernel that did not serve; a subject with no
     // prediction rows has no `Q`. The Gauss-Newton anchor never reads
@@ -5061,7 +5199,7 @@ pub fn set_exact_route(r: ExactRoute) {
 /// `Q`, is the test oracle `ExactRoute::Layout2`). It always does: `Σ_ab W_ab Q_ab` along the
 /// columns of `W = L·D·Lᵀ` (`agq::ldl`) costs no more than on the dense `Q` lanes at any `q`, so there is no lane
 /// threshold. Dense runs a second-order forward and reverse over `1 + q + q(q+1)/2` lanes and a
-/// first-order reverse 2; directional runs the Hessian's `q`-seed first-order reverse (whose θ
+/// first-order reverse 2; directional ran the Hessian's `q`-seed first-order reverse, now one curvature sweep (whose θ
 /// lanes stand in for reverse 2), the directional forward and reverse over `1 + 2q` lanes, and
 /// the row-weight kernel, adopting the inner solve's first-order forward. Measured
 /// (`bench_contracted_routes`: interleaved, min of 600, Laplace, `ci-fast`, the fixture

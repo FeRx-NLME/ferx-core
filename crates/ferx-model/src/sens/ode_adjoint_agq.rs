@@ -33,8 +33,8 @@
 //! contraction (the paper's ρ, van de Beek et al. 2026, Eq. 21, A8–A12). Steps:
 //!
 //! 1. first-order forward at `η̂` (the inner solve's own where the plan is chunks alone);
-//! 2. `H` and `C = Σ_j ½ℓ_j′Q_j` from one multi-seed first-order reverse
-//!    ([`exact_hessian_by_reverse`]: seed `o` is `(∇_η l)_o`'s adjoint in the predictions), whose
+//! 2. `H` and `C = Σ_j ½ℓ_j′Q_j` from one curvature sweep
+//!    ([`exact_hessian_by_reverse`]: tangent `o` is `(∇_η l)_o`'s adjoint in the predictions), whose
 //!    θ lanes also stand in for reverse 2 below (its seeds are combinations of those);
 //! 3. the kernel with `C` a leaf; its reverse gives `W` and every other adjoint of `A` (`f`,
 //!    `G`, θ). Under AGQ the grid depends on `C` only through the anchor factor `L`, so `W` is
@@ -67,9 +67,10 @@ pub(super) struct ExactRev {
     np: usize,
 }
 
-/// [`ExactRev`] at the first-order forward `fwd` of the subject's plan, with no `Q`: one reverse
-/// of the plan with `q` seeds, seed `o` the adjoint of `(∇_η l)_o` in the predictions (`d_oj` on
-/// row `j`'s value, `w_j = ∂l/∂f_j` on its `G_jo`). Its η lanes are `Σ_j d_oj·G_j + (Σ_j w_j·Q_j)_o`,
+/// [`ExactRev`] at the first-order forward `fwd` of the subject's plan, with no `Q`: one
+/// curvature sweep of the plan ([`curvature_rows`]), its tangent `o` seeded with the adjoint of
+/// `(∇_η l)_o` in the predictions (`d_oj` on row `j`'s value, `w_j = ∂l/∂f_j` on its `G_jo`).
+/// Its η lanes are `Σ_j d_oj·G_j + (Σ_j w_j·Q_j)_o`,
 /// so `C` is them less the first sum and `H` them plus `∇_η l`'s own η-derivative; its θ lanes
 /// are every later seed's — the gradient's `−wᵀ∇_η l` and the mode-response rows are fixed
 /// combinations of the `(∇_η l)_o`, so they are mixed from these rows with no reverse of their
@@ -90,18 +91,15 @@ pub(super) fn exact_hessian_by_reverse(
 ) -> Option<ExactRev> {
     let n = eta.len();
     let n_rows = p1.rows();
-    let fl = terms::layout1(n);
-    let l = fl.lanes();
-    let width = n_rows * l;
-    let mut du_bar = vec![0.0; n * width];
+    // Per component `o` and row `j`, `(d_oj, w_j)`.
+    let mut seeds = vec![(0.0, 0.0); n * n_rows];
     // `∇_η l`'s derivative in η itself, its predictions held.
     let own = if crate::sens::focei_kernel::hessian_through_predictions(ctx) {
         let f_v: Vec<f64> = (0..n_rows).map(|j| p1.v(j)).collect();
         let wd = crate::sens::focei_kernel::q_weights_and_slopes(ctx, &f_v, pv)?;
         for (j, &(w, d)) in wd.iter().enumerate() {
             for o in 0..n {
-                du_bar[o * width + j * l] = d * p1.g(j, o);
-                du_bar[o * width + j * l + 1 + o] = w;
+                seeds[o * n_rows + j] = (d * p1.g(j, o), w);
             }
         }
         let oi = &pv.omega.inv;
@@ -136,27 +134,22 @@ pub(super) fn exact_hessian_by_reverse(
         let adj = kr.reverse_values(&units)?;
         for (o, a) in adj.iter().enumerate() {
             for j in 0..n_rows {
-                let at = o * width + j * l;
-                du_bar[at] = fr[j].adj(a);
-                for k in 0..n {
-                    du_bar[at + 1 + k] = gr[j][k].adj(a);
-                }
+                seeds[o * n_rows + j] = (fr[j].adj(a), gr[j][o].adj(a));
             }
         }
         DMatrix::from_fn(n, n, |o, k| er[k].adj(&adj[o]))
     };
     let np = fwd.0.n_theta();
-    let (mut u_bar, mut p_bar) = (vec![0.0; n * n * l], vec![0.0; n * np * l]);
-    if !fwd.0.reverse_from(&fwd.2, fl, n, &mut u_bar, &mut p_bar, &du_bar) {
+    let Some(rev) = curvature_rows(&fwd.0, &fwd.2, n, |o, j| seeds[o * n_rows + j]) else {
         not_served.set(true);
         return None;
-    }
-    let u = DMatrix::from_fn(n, n, |o, k| u_bar[(o * n + k) * l]);
+    };
+    let u = DMatrix::from_fn(n, n, |o, k| rev.eta(o, k));
     let c = DMatrix::from_fn(n, n, |o, k| {
-        u[(o, k)] - (0..n_rows).map(|j| du_bar[o * width + j * l] * p1.g(j, k)).sum::<f64>()
+        u[(o, k)] - (0..n_rows).map(|j| seeds[o * n_rows + j].0 * p1.g(j, k)).sum::<f64>()
     });
     let sym = |m: DMatrix<f64>| (m.clone() + m.transpose()) * 0.5;
-    let theta = (0..n * np).map(|i| p_bar[i * l]).collect();
+    let theta = (0..n * np).map(|i| rev.theta(i / np, i % np)).collect();
     Some(ExactRev { h: sym(own + u), c: sym(c), theta, np })
 }
 
@@ -800,8 +793,8 @@ pub(super) fn agq_planned(
     let mut a_seed = vec![0.0; 1 + n];
     a_seed[0] = 1.0;
     // Only the exact anchor reads `Q`, so only its reverse 1 seeds it. The Gauss-Newton anchor
-    // ran the mode forward first order, so one first-order reverse carries `A` and the `n`
-    // components of `∇_η l` (seeds `0..=n`): `A`'s η lanes, the exact inner Hessian's
+    // ran the mode forward first order, so one walk back carries `A` and the `n` components of
+    // `∇_η l` (`gradient_and_curvature_rows`): `A`'s η lanes, the exact inner Hessian's
     // contraction through the plans, and (linearly) every later `-wᵀ∇_η l` / mode-response
     // θ adjoint, with no second-order lane and no separate pass.
     let r1 = match &th {
@@ -829,14 +822,34 @@ pub(super) fn agq_planned(
     let combined = if exact {
         None
     } else {
-        let w_out = n_rows * lf;
-        let mut du = vec![0.0; (1 + n) * w_out];
-        du[..w_out].copy_from_slice(&du_bar);
-        for o in 0..n {
-            let c: Vec<f64> = (0..=n).map(|i| if i == 1 + o { 1.0 } else { 0.0 }).collect();
-            seed_preds(&c, &mut du[(1 + o) * w_out..(2 + o) * w_out], lf);
+        // `A`'s lanes by its reverse and `∇_η l`'s `n` rows by the curvature sweep, one walk
+        // back per plan.
+        let nu = n * lf;
+        let (mut ub, mut pb) = (vec![0.0; (1 + n) * nu], vec![0.0; (1 + n) * n_cols]);
+        let mut off = 0;
+        for (plan, _, fwd) in [mode_fwd, var_fwd].into_iter().flatten() {
+            let rows = plan.n_out();
+            let du = du_bar[off * lf..(off + rows) * lf].to_vec();
+            let (u, p, rev) = gradient_and_curvature_rows(plan, fwd, n, du, |o, j| {
+                (ba(1 + o, fr[off + j]), ba(1 + o, gr[off + j][o]))
+            })?;
+            off += rows;
+            for (a, b) in ub.iter_mut().zip(&u) {
+                *a += b;
+            }
+            for j in 0..plan.n_theta() {
+                pb[j] += p[j * lf];
+            }
+            for o in 0..n {
+                for k in 0..n {
+                    ub[(1 + o) * nu + k * lf] += rev.eta(o, k);
+                }
+                for j in 0..plan.n_theta() {
+                    pb[(1 + o) * n_cols + j] += rev.theta(o, j);
+                }
+            }
         }
-        Some(reverse_at_mode(1 + n, &du, first)?)
+        Some((ub, pb))
     };
     let (ub, pb) = match (&combined, &th) {
         (Some((u, p)), _) => (u[..n * lf].to_vec(), p[..n_cols].to_vec()),

@@ -179,7 +179,7 @@ fn warfarin_iov_focei_warns_and_names_the_shelf_variance_and_natural_does_not() 
     assert!(low_ess(&nat).is_none(), "{:?}", nat.warnings);
 }
 
-/// S4: the healthy `warfarin_iov` FOCE fit (ESS 402.3883440281194 since #3153; 402.3820622609698 from #3019; 402.3820667781389 from #2786's last wave; 402.3883345788064 from #2706; 402.38098512621974 from #2549; 402.38186322963156 from #2462; 402.38245815217266 from #2443; 402.34727326791347 from #2261 PR 2; 402.3472759966188 from #2261 PR 1; 402.3856724693695 from #2280; 402.38107815756786 from #2210; 402.3820222439373 from #2217; 402.38567292526295 from #2202; 402.3856723316291 from #2093; 404.59 from #1722's frozen-variance FOCE EBEs; 396.21 before)
+/// S4: the healthy `warfarin_iov` FOCE fit (ESS 402.39355312601725 since #3701; 402.3883440281194 from #3153; 402.3820622609698 from #3019; 402.3820667781389 from #2786's last wave; 402.3883345788064 from #2706; 402.38098512621974 from #2549; 402.38186322963156 from #2462; 402.38245815217266 from #2443; 402.34727326791347 from #2261 PR 2; 402.3472759966188 from #2261 PR 1; 402.3856724693695 from #2280; 402.38107815756786 from #2210; 402.3820222439373 from #2217; 402.38567292526295 from #2202; 402.3856723316291 from #2093; 404.59 from #1722's frozen-variance FOCE EBEs; 396.21 before)
 /// carries no SIR warning at all.
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
@@ -266,7 +266,11 @@ fn warfarin_iov_foce_carries_no_sir_warning() {
     // worst θ 1.1e-6 relative, 66 → 86 iterations) on another first-leg path. A Linux x86_64
     // host whose four #3167 tests fail reads 402.384_543_284_375_8 here; the other four pins
     // in this file match CI there.
-    assert_ess(f.sir_ess, 402.388_344_028_119_4, "FOCE packed");
+    // #3701 moved it by +1.3e-5 relative (402.388_344_028_119_4 → 402.393_553_126_017_25; CI's
+    // x86_64 `slow-tests.yml` run 51157059081 and a Linux x86_64 host agree to every printed
+    // digit): the same optimum (OFV 205.090330, worst estimate 2.5e-5 relative, 76 → 64 iterations) on another L-BFGS path, the outer gradient's mode-response
+    // rows rounding differently (1e-13 relative) in one curvature sweep. The other four pins hold.
+    assert_ess(f.sir_ess, 402.393_553_126_017_25, "FOCE packed");
     assert!(sir_warnings(&f).is_empty(), "{:?}", f.warnings);
 }
 
