@@ -75,6 +75,17 @@ impl CallKind {
             CallKind::Mat(m) => m.n_out(),
         }
     }
+    /// What of the call a plan is laid out by: its inputs, its outputs, and the directions its
+    /// outputs carry, which the chunks after it are folded over ([`MaskWalk`]). Two calls of one
+    /// shape plan alike; two that differ only in the directions (a dose into another
+    /// compartment) do not, or one subject would run on kernels with the other's lanes dropped.
+    fn shape(&self) -> (usize, usize, &[DirMask]) {
+        let dirs = match self {
+            CallKind::Ode(s) => s.state_dirs(),
+            _ => &[],
+        };
+        (self.n_in(), self.n_out(), dirs)
+    }
 }
 
 /// A call's forward, kept for its reverse.
@@ -1438,12 +1449,11 @@ pub fn end(outs: Option<Vec<u32>>) -> Result<Recording, (String, FailScope)> {
         // Every decision the template's, and every instruction, output, guard and mark as its:
         // the recording a fresh run would make, its literals and loop calls aside.
         let p = &t.rec;
-        let shape = |c: &CallKind| (c.n_in(), c.n_out());
         let same = r.at == t.trace.len()
             && (r.n_regs, &outs, r.guard, &r.marks) == (p.n_regs, &p.outs, p.guard, &t.raw_marks)
             && (&r.eta_regs, &r.theta_regs) == (&p.eta_regs, &p.theta_regs)
             && (r.ode, r.declined, p.dense) == (p.ode, p.declined, false)
-            && r.loops.iter().map(shape).eq(p.loops.iter().map(shape))
+            && r.loops.iter().map(CallKind::shape).eq(p.loops.iter().map(CallKind::shape))
             && r.code.len() == t.raw.len()
             && r.code.iter().zip(&t.raw).all(|(a, b)| a.same(b));
         if !same {
@@ -4972,6 +4982,7 @@ impl Recording {
         (&self.code, self.n_regs, &self.outs, self.guard, &self.marks).hash(&mut h);
         (&self.eta_regs, &self.theta_regs, self.dense).hash(&mut h);
         (layout, n_eta, n_theta).hash(&mut h);
+        self.loops.iter().for_each(|c| c.shape().hash(&mut h));
         #[cfg(any(test, feature = "test-support"))]
         if COLLIDE.with(std::cell::Cell::get) {
             return 0;
@@ -4982,7 +4993,6 @@ impl Recording {
     /// Whether `t` planned this recording's structure.
     fn fits(&self, t: &Template, layout: Layout, n_eta: usize, n_theta: usize) -> bool {
         let r = &t.rec;
-        let shape = |c: &CallKind| (c.n_in(), c.n_out());
         (t.layout, t.n_eta, t.n_theta) == (layout, n_eta, n_theta)
             && (r.n_regs, &r.outs, r.guard, &r.marks)
                 == (self.n_regs, &self.outs, self.guard, &self.marks)
@@ -4990,7 +5000,7 @@ impl Recording {
                 == (&self.eta_regs, &self.theta_regs, self.dense)
             && r.code.len() == self.code.len()
             && r.code.iter().zip(&self.code).all(|(a, b)| a.same(b))
-            && r.loops.iter().map(shape).eq(self.loops.iter().map(shape))
+            && r.loops.iter().map(CallKind::shape).eq(self.loops.iter().map(CallKind::shape))
     }
 
     /// A template's plan `p` with this recording's literals and loop calls (`src`: per call,

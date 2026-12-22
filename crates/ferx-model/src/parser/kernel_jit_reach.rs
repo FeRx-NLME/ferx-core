@@ -1,16 +1,15 @@
-//! Counts of ODE sensitivity lanes and what a per-state reachability analysis would remove
-//! (#3638), printed under `FERX_PROFILE=1` by [`report`]. Measurement only: nothing here
-//! changes a plan, a kernel or a result.
+//! Which η directions can reach each state of a recorded ODE segment (#3638): [`out_deps`], the
+//! structure the segment's kernels are pruned by (`ode_loop::StateLanes`), and, under
+//! `FERX_PROFILE=1`, counts of the sensitivity lanes that removes ([`report`]). The counting
+//! changes no plan, kernel or result.
 //!
-//! The recorded ODE plan carries every state of a segment on the same lanes: the η directions
-//! live anywhere in the segment's inputs (`DirMask`), for every state. The sensitivity of a
+//! The sensitivity of a
 //! state in a direction vanishes identically when no path through the state Jacobian's
 //! structurally nonzero entries leads to that state from the states whose right-hand side or
 //! initial value depends on that direction; and the adjoint of a state vanishes when no
-//! output of the recording can be reached from it. The analysis here follows both over the
+//! output of the recording can be reached from it. The counts here follow both over the
 //! recording: each loop call's outputs get the directions their *state* can carry, which the
-//! next call then reads as its initial state's directions, where the production masks
-//! (`direction_masks`) give every output the union of all the call's inputs; and a backward
+//! next call then reads as its initial state's directions; and a backward
 //! pass carries what the recording's outputs need through every call to the ones before it.
 //!
 //! Each distinct recording structure is counted once, however often and at whatever layouts it
@@ -51,22 +50,13 @@ thread_local! {
     pub(super) static NO_PRUNE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether segments are built with per-state lane masks (`StateLanes::reach`); `false` under
-/// `FERX_NO_REACH=1`, which restores the unpruned kernels (every state on every lane).
+/// Whether segments are built with per-state lane masks (`StateLanes::reach`): always, but for a
+/// test that compares them with the unpruned kernels.
 pub(super) fn pruning() -> bool {
     #[cfg(test)]
-    if NO_PRUNE.with(|f| f.get()) {
-        return false;
-    }
-    static E: AtomicU8 = AtomicU8::new(0);
-    match E.load(Relaxed) {
-        0 => {
-            let off = std::env::var("FERX_NO_REACH").map(|v| v == "1").unwrap_or(false);
-            E.store(if off { 2 } else { 1 }, Relaxed);
-            !off
-        }
-        v => v == 1,
-    }
+    return !NO_PRUNE.with(|f| f.get());
+    #[cfg(not(test))]
+    true
 }
 
 /// Per output of a body its structural dependence on the body's inputs `ins`, as a bitset: an
@@ -750,9 +740,9 @@ mod tests {
         spec.state_dirs().iter().map(|m| (0..n_eta).filter(|&k| m.has(k)).collect()).collect()
     }
 
-    const METHODS: [crate::ode::solver::OdeMethod; 5] = {
+    const METHODS: [crate::ode::solver::OdeMethod; 6] = {
         use crate::ode::solver::OdeMethod as M;
-        [M::Rk45, M::Rosenbrock23, M::Rodas4, M::Rodas5P, M::Auto]
+        [M::Rk45, M::Vern7, M::Rosenbrock23, M::Rodas4, M::Rodas5P, M::Auto]
     };
 
     /// The reachability holds under every stepper, `auto` (the default, which may run a stiff
@@ -770,9 +760,9 @@ mod tests {
         }
     }
 
-    /// `FERX_NO_REACH=1` builds every state over every direction.
+    /// The oracle the tests compare with builds every state over every direction.
     #[test]
-    fn the_kill_switch_restores_every_lane() {
+    fn the_unpruned_oracle_keeps_every_lane() {
         let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
         NO_PRUNE.with(|f| f.set(true));
         let rec = chain_full(&[0, 1, 2], false, false, 1, crate::ode::solver::OdeMethod::Rk45);
@@ -874,7 +864,7 @@ mod tests {
     }
 
     /// The block solve's lanes are the dense elimination's to round-off, under every stepper,
-    /// stiff or not (measured worst relative difference over these 20 cases: 0, bit-identical; the bound
+    /// stiff or not (measured worst relative difference over these 24 cases: 0, bit-identical; the bound
     /// leaves a few ulp of headroom for another libm). Mutation:
     /// a block solve that drops a coupling (a wrong block order) moves a lane by O(1).
     #[test]
@@ -965,7 +955,7 @@ mod tests {
     /// `u3` (a state of its own, no η in its start or its rate) is not touched by the crossing,
     /// so it carries no direction although the crossing time carries both; `u4` reads `u1`, so
     /// the crossing moves it. The lanes and gradients match the unpruned kernels bit for bit
-    /// (`FERX_NO_REACH` keeps the pass-through: it is the recorded jump's structure, not a lane
+    /// (they keep the pass-through too: it is the recorded jump's structure, not a lane
     /// mask), and the state outside the switch's reach has no lane (the unpruned `u3` lanes are
     /// zero too). Mutation: every state moved (the arms' registers not compared, or the
     /// closure over the right-hand side's dependencies taking all) leaves `u3` carrying both.

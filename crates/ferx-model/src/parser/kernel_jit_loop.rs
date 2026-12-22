@@ -120,7 +120,6 @@ impl LoopSpec {
         Some((states.collect(), caps.collect()))
     }
     /// Per state the η directions it can carry over the span.
-    #[cfg(test)]
     pub(super) fn state_dirs(&self) -> &[DirMask] {
         &self.state_dirs
     }
@@ -508,7 +507,7 @@ struct StateLanes {
 }
 
 impl StateLanes {
-    /// Every direction, for every variable (the unpruned kernels, `FERX_NO_REACH=1`).
+    /// Every direction, for every variable (the unpruned kernels, a test's oracle).
     fn dense(n: usize, staged: &[Staged]) -> StateLanes {
         StateLanes {
             u: vec![DirMask::ALL; n],
@@ -795,7 +794,6 @@ pub(super) fn record_segment(
     let u_in: Vec<DirMask> =
         u0.iter().map(|x| masks.get(x.r as usize).unwrap_or(&dense).clone() | &span_dirs).collect();
     let reached = StateLanes::reach(&rhs_p, &jumps_p, &staged, u_in, &masks);
-    // `FERX_NO_REACH=1` builds every body over every lane.
     let lanes = if super::reach::pruning() { reached } else { StateLanes::dense(n, &staged) };
     let state_lanes = |i: usize| lanes.u.get(i).cloned().unwrap_or(DirMask::NONE);
     let sw_g = g_p.map(|g| g.finish(&masks, &dense, state_lanes));
@@ -1146,7 +1144,8 @@ impl LoopKernels {
         let t = spec.tables.get_or_init(|| interned(LoopTables::of(spec, sl))).clone();
         let lv = |b: &LoopBody| live_lanes(b, layout);
         let live = Live {
-            lanes: if layout.tan == 0 { layout.lanes() } else { 0 },
+            // One lane is every lane: nothing to pick out of a slot.
+            lanes: if layout.tan == 0 && layout.lanes() > 1 { layout.lanes() } else { 0 },
             methods: spec
                 .methods
                 .iter()
