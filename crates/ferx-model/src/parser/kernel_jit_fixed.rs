@@ -16,7 +16,7 @@
 //!
 //! 1. the value search runs on the sub-plans' value layout: the very code the value path runs
 //!    (`solve`), so the value lane agrees with it bit for bit;
-//! 2. `J` from the defining map's forward with `u`'s tangents one-hot;
+//! 2. `J` from the defining map's forward with a tangent per coordinate of `u`;
 //! 3. steps `Φ` over the call's layout — its derivative order, one more before a reverse —
 //!    the value lane then set to the search's `u*`.
 use super::*;
@@ -45,6 +45,8 @@ pub struct FixedSpec {
     /// The coordinates the search holds at their start value (see [`record_fixed`]).
     pub(super) held: Vec<usize>,
     pub(super) n_caps: usize,
+    /// Per coordinate the directions it can carry: closed under every map ([`record_maps`]).
+    pub(super) dirs: Vec<DirMask>,
     pub(super) maps: Vec<Arc<Plan>>,
     pub(super) solve: Box<SolveFn>,
 }
@@ -91,8 +93,10 @@ impl FixedSpec {
         let maps: Vec<Box<dyn Fn(&[f64]) -> Option<Vec<f64>>>> = (0..self.maps.len())
             .map(|k| {
                 let caps0 = caps0.clone();
-                Box::new(move |u: &[f64]| self.eval(k, Layout::F64, u, &caps0).map(|(y, _)| y))
-                    as Box<dyn Fn(&[f64]) -> Option<Vec<f64>>>
+                Box::new(move |u: &[f64]| {
+                    let (p, mut y) = ([u, &caps0].concat(), vec![0.0; n]);
+                    self.maps[k].run_values(&p, &[], &mut y).then_some(y)
+                }) as Box<dyn Fn(&[f64]) -> Option<Vec<f64>>>
             })
             .collect();
         let refs: Vec<F64Map<'_>> = maps.iter().map(|b| b.as_ref() as F64Map<'_>).collect();
@@ -130,27 +134,26 @@ impl FixedSpec {
             out[..n].copy_from_slice(&u_star);
             return Some(());
         }
-        // 2. `M = (I − J)⁻¹` through the defining map, `u`'s tangents one-hot.
-        let lj = Layout { n: n as u16, m: 0, th: false, wide: false, tan: 0 };
-        let w = lj.lanes();
-        let mut uj = vec![0.0; n * w];
-        for i in 0..n {
-            uj[i * w] = u_star[i];
-            uj[i * w + 1 + i] = 1.0;
-        }
-        let capsj: Vec<f64> = caps0
-            .iter()
-            .flat_map(|&c| {
-                let mut v = vec![0.0; w];
-                v[0] = c;
-                v
-            })
-            .collect();
-        let (pj, _) = self.eval(k, lj, &uj, &capsj)?;
+        // 2. `M = (I − J)⁻¹` through the defining map, `u`'s tangents one-hot. They are tangent
+        // blocks, not directions: the maps' kernels leave out the η directions a value cannot
+        // carry, and these are the state's own coordinates.
         let mut a = vec![0.0; n * n];
-        for r in 0..n {
-            for c in 0..n {
-                a[r * n + c] = if r == c { 1.0 } else { 0.0 } - pj[r * w + 1 + c];
+        let cols: Vec<usize> = (0..n).collect();
+        for cols in cols.chunks(u8::MAX as usize) {
+            let lj = Layout { tan: cols.len() as u8, ..Layout::F64 };
+            let w = lj.lanes();
+            let on_value = |v: &[f64]| -> Vec<f64> {
+                v.iter().flat_map(|&x| std::iter::once(x).chain((1..w).map(|_| 0.0))).collect()
+            };
+            let mut uj = on_value(&u_star);
+            for (k, &c) in cols.iter().enumerate() {
+                uj[c * w + 1 + k] = 1.0;
+            }
+            let (pj, _) = self.eval(k, lj, &uj, &on_value(&caps0))?;
+            for r in 0..n {
+                for (k, &c) in cols.iter().enumerate() {
+                    a[r * n + c] = if r == c { 1.0 } else { 0.0 } - pj[r * w + 1 + k];
+                }
             }
         }
         // `M` over the coordinates the search solves for; a held one (a hazard accumulator
@@ -285,18 +288,9 @@ pub fn record_fixed(
     n: usize, held: &[usize], u0: &[f64], maps: &[&dyn Fn(&[Tr]) -> Option<Vec<Tr>>],
     solve: Box<SolveFn>,
 ) -> Option<Vec<Tr>> {
-    let mut caps: Vec<u32> = Vec::new();
-    let mut subs: Vec<Recording> = Vec::with_capacity(maps.len());
-    for f in maps {
-        subs.push(record_sub(n, u0, &mut caps, f)?);
-    }
-    // Every map reads every capture (an unread one is an input it ignores).
+    let Maps { plans, caps, dirs } = record_maps(u0, vec![DirMask::NONE; n], maps)?;
     let n_caps = caps.len();
-    let plans: Vec<Arc<Plan>> = subs
-        .into_iter()
-        .map(|r| r.with_caps(n, &caps).plan(Layout::F64, 0, n + n_caps).map(Arc::new))
-        .collect::<Option<_>>()?;
-    let spec = Arc::new(FixedSpec { n, held: held.to_vec(), n_caps, maps: plans, solve });
+    let spec = Arc::new(FixedSpec { n, held: held.to_vec(), n_caps, dirs, maps: plans, solve });
     let cap_vals: Vec<f64> = rec(|r| caps.iter().map(|&c| r.vals[c as usize]).collect());
     let mut out = vec![0.0; n];
     if !spec.run(Layout::F64, &cap_vals, &mut out, None) {
@@ -323,28 +317,95 @@ pub fn record_fixed(
     )
 }
 
-/// Record `f` over fresh variables (values `u0`) cut out of the open recording as a recording
-/// of its own: its inputs the variables, then the outer registers it reads (added to `caps`).
+/// The maps of a call planned as sub-plans over `[u, caps]`, the outer registers they read
+/// (`caps`), and the directions each coordinate of `u` can carry.
+struct Maps {
+    plans: Vec<Arc<Plan>>,
+    caps: Vec<u32>,
+    dirs: Vec<DirMask>,
+}
+
+/// Record each of `maps` over fresh variables (values `u0`) as a sub-plan. The variables carry
+/// the directions the state can have at the start of any application of any map: `start`'s and
+/// whatever a map gives them. What a map gives follows from what it is given, so the maps are
+/// recorded over `start`, and again over the grown set until none adds a direction. The first
+/// recording already carries a direction to every state it reaches within a cycle, so the
+/// second normally confirms it, and each repeat adds at least one direction to one state.
+fn record_maps(
+    u0: &[f64], start: Vec<DirMask>, maps: &[&dyn Fn(&[Tr]) -> Option<Vec<Tr>>],
+) -> Option<Maps> {
+    let mut dirs = if reach::pruning() { start } else { vec![DirMask::ALL; u0.len()] };
+    loop {
+        let before = rec(|r| r.snapshot());
+        let mut caps: Vec<u32> = Vec::new();
+        let mut subs: Vec<Recording> = Vec::with_capacity(maps.len());
+        let mut grown = dirs.clone();
+        for f in maps {
+            let (sub, out) = record_sub(u0, &dirs, &mut caps, f)?;
+            subs.push(sub);
+            grown.iter_mut().zip(&out).for_each(|(g, o)| *g |= o);
+        }
+        if grown == dirs {
+            // Every map reads every capture (an unread one is an input it ignores).
+            let masks = rec(|r| r.masks());
+            let of = |&c: &u32| {
+                if reach::pruning() {
+                    masks[c as usize].clone()
+                } else {
+                    DirMask::ALL
+                }
+            };
+            let slots: Vec<DirMask> = dirs.iter().cloned().chain(caps.iter().map(of)).collect();
+            let plans = subs
+                .into_iter()
+                .map(|r| {
+                    let n_slots = slots.len();
+                    r.with_caps(&caps, &slots).plan(Layout::F64, 0, n_slots).map(Arc::new)
+                })
+                .collect::<Option<_>>()?;
+            return Some(Maps { plans, caps, dirs });
+        }
+        rec(|r| r.restore(before));
+        dirs = grown;
+    }
+}
+
+/// Record `f` over fresh variables (values `u0`, directions `dirs`) cut out of the open
+/// recording as a recording of its own: its inputs the variables, then the outer registers it
+/// reads (added to `caps`). Returns it and its outputs' directions.
 fn record_sub(
-    n: usize, u0: &[f64], caps: &mut Vec<u32>, f: &dyn Fn(&[Tr]) -> Option<Vec<Tr>>,
-) -> Option<Recording> {
+    u0: &[f64], dirs: &[DirMask], caps: &mut Vec<u32>, f: &dyn Fn(&[Tr]) -> Option<Vec<Tr>>,
+) -> Option<(Recording, Vec<DirMask>)> {
+    let n = u0.len();
+    // The masks as walked so far, to go on from once the region is cut out again.
+    let (walk, n_vars) = rec(|r| {
+        r.masks();
+        (r.mask_walk.clone(), r.sub_vars.len())
+    });
     let (start_code, start_reg, outer_guard, outer_guarded, outer_marks) = rec(|r| {
-        r.sub_depth += 1;
         (r.code.len(), r.n_regs, r.guard.take(), std::mem::take(&mut r.guarded), r.marks.len())
     });
-    let vars: Vec<Tr> =
-        u0.iter().map(|&v| Tr::mk(v, node(None, |d| Flat::LoadK { d, c: v }), true)).collect();
+    let vars: Vec<Tr> = u0
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| Tr::mk(v, node(None, |d| Flat::LoadState { d, i: i as u32 }), true))
+        .collect();
+    rec(|r| r.sub_vars.extend(vars.iter().zip(dirs).map(|(v, m)| (v.r, m.clone()))));
     let y = f(&vars);
-    let (region, guard, marks) = rec(|r| {
-        r.sub_depth -= 1;
+    let (region, guard, marks, out_dirs) = rec(|r| {
+        let masks = r.masks();
+        let out_dirs: Vec<DirMask> =
+            y.iter().flatten().map(|o| masks[o.r as usize].clone()).collect();
+        r.sub_vars.truncate(n_vars);
         let region = r.cut(start_code);
+        r.mask_walk = walk;
         let g = r.guard.take();
         r.guard = outer_guard;
         r.guarded = outer_guarded;
         let marks: Vec<usize> =
             r.marks.split_off(outer_marks).into_iter().map(|m| m - start_code).collect();
         r.cse.retain(|_, v| *v < start_reg);
-        (region, g, marks)
+        (region, g, marks, out_dirs)
     });
     let y = y?;
     if y.len() != n {
@@ -354,7 +415,7 @@ fn record_sub(
     let mut seen: std::collections::HashSet<u32, FxBuild> = var_regs.iter().copied().collect();
     let body: Vec<Flat> = region
         .into_iter()
-        .filter(|f| !matches!(f, Flat::LoadK { d, .. } if var_regs.contains(&(*d as u32))))
+        .filter(|f| !matches!(f, Flat::LoadState { d, .. } if var_regs.contains(&(*d as u32))))
         .collect();
     let mut outer: Vec<u32> = Vec::new();
     for g in &body {
@@ -385,7 +446,7 @@ fn record_sub(
     let (n_regs, pool, vals, loops) =
         rec(|r| (r.n_regs, r.pool.clone(), r.vals.clone(), r.loops.clone()));
     let _ = &mut outs;
-    Some(Recording {
+    let sub = Recording {
         code: body,
         n_regs,
         outs,
@@ -397,16 +458,20 @@ fn record_sub(
         theta_regs: var_regs.iter().enumerate().map(|(i, &r)| (r, i)).collect(),
         loops,
         ode: true,
-        dense: true,
+        slot_dirs: Vec::new(),
         declined: 0,
         finite: true,
         tie: Default::default(),
-    })
+    };
+    Some((sub, out_dirs))
 }
 
 impl Recording {
-    /// The sub-recording's inputs laid down: the variables, then every capture, as θ slots.
-    fn with_caps(mut self, n: usize, caps: &[u32]) -> Recording {
+    /// The sub-recording's inputs laid down: the variables, then every capture, as θ slots
+    /// carrying `slots`' directions.
+    fn with_caps(mut self, caps: &[u32], slots: &[DirMask]) -> Recording {
+        let n = slots.len() - caps.len();
+        self.slot_dirs = slots.to_vec();
         let mut code: Vec<Flat> = Vec::with_capacity(n + caps.len() + self.code.len());
         for &(r, i) in &self.theta_regs {
             code.push(Flat::LoadParam { d: r as u32, slot: i as u32 });
@@ -430,6 +495,8 @@ impl Recording {
 pub struct RepeatSpec {
     pub(super) n: usize,
     pub(super) n_caps: usize,
+    /// As [`FixedSpec::dirs`].
+    pub(super) dirs: Vec<DirMask>,
     pub(super) body: Arc<Plan>,
 }
 
@@ -505,13 +572,15 @@ impl RepeatSpec {
 /// sub-plan over fresh variables and the outer values it reads, then the call.
 pub fn record_repeat(x0: &[Tr], count: Tr, body: &dyn Fn(&[Tr]) -> Vec<Tr>) -> Option<Vec<Tr>> {
     let n = x0.len();
-    let mut caps: Vec<u32> = Vec::new();
     let vals: Vec<f64> = x0.iter().map(|v| v.v).collect();
+    let start = rec(|r| {
+        let m = r.masks();
+        x0.iter().map(|v| m[v.r as usize].clone()).collect()
+    });
     let f = |v: &[Tr]| Some(body(v));
-    let sub = record_sub(n, &vals, &mut caps, &f)?;
+    let Maps { mut plans, caps, dirs } = record_maps(&vals, start, &[&f])?;
     let n_caps = caps.len();
-    let plan = Arc::new(sub.with_caps(n, &caps).plan(Layout::F64, 0, n + n_caps)?);
-    let spec = Arc::new(RepeatSpec { n, n_caps, body: plan });
+    let spec = Arc::new(RepeatSpec { n, n_caps, dirs, body: plans.pop()? });
     let mut inputs = vals.clone();
     inputs.push(count.v);
     inputs.extend(rec(|r| caps.iter().map(|&c| r.vals[c as usize]).collect::<Vec<f64>>()));

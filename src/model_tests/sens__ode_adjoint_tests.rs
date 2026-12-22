@@ -3794,6 +3794,63 @@ pub(super) fn iov_subject(model: &CompiledModel) -> Subject {
     s
 }
 
+/// An infusion recorded in occasion 1 that starts, through its lag, in occasion 2, its modelled
+/// duration carrying a κ: the segment it runs in takes occasion 2's parameters, and only the
+/// infusion's rate and end carry occasion 1's κ on the duration. Measured 3.0e-10
+/// against reconverged differences.
+#[test]
+fn an_infusion_from_an_earlier_occasion_keeps_that_occasions_direction() {
+    let model = tight(
+        parse_model_string(
+            r#"
+[parameters]
+  theta TVVM(20.0, 0.1, 500.0)
+  theta TVD(3.0, 0.1, 50.0)
+  theta TVLAG(1.5, 0.1, 5.0)
+  omega ETA_VM ~ 0.09
+  kappa KAPPA_D ~ 0.04
+  sigma ADD ~ 0.5 (sd)
+[individual_parameters]
+  VM = TVVM * exp(ETA_VM)
+  D1 = TVD * exp(KAPPA_D)
+  LAGTIME = TVLAG
+[structural_model]
+  ode(states=[central])
+[odes]
+  init(central) = 40
+  d/dt(central) = -VM * central / (50 + central)
+[scaling]
+  y = central / 10
+[error_model]
+  DV ~ additive(ADD)
+[fit_options]
+  iov_column = OCC
+"#,
+        )
+        .unwrap(),
+    );
+    let doses = vec![DoseEvent::modeled(
+        11.5,
+        100.0,
+        1,
+        false,
+        0.0,
+        crate::types::RateMode::ModeledDuration,
+    )];
+    let mut s = subject_shell(doses, &[1.0, 4.0, 9.0, 12.2, 14.0, 15.5, 17.0, 20.0]);
+    s.occasions = vec![1, 1, 1, 2, 2, 2, 2, 2];
+    s.dose_occasions = vec![1];
+    let kappas = [vec![0.1], vec![-0.08]];
+    let preds = crate::pk::predict_iov(&model, &s, &model.default_params.theta, &[0.1], &kappas);
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p + 0.3 * (1.7 * j as f64).sin()).collect();
+    for interaction in [true, false] {
+        let worst = iov_parity(&model, &s, interaction);
+        eprintln!("infusion from an earlier occasion, interaction={interaction}: {worst:.2e}");
+        assert!(worst < 1e-8, "interaction={interaction}: {worst:.2e}");
+    }
+}
+
 pub(super) fn iov_parity(model: &CompiledModel, s: &Subject, interaction: bool) -> f64 {
     assert!(model.n_kappa > 0 && s.occasions.iter().any(|&o| o > 0), "an IOV fixture");
     fd_oracle(model, s, interaction)
@@ -11927,6 +11984,75 @@ fn a_subject_served_from_anothers_template_matches_its_fresh_plan_bitwise() {
     replayed("IOV");
 }
 
+/// Two saturable compartments that never meet, each with its own η.
+const TWO_POOLS: &str = r#"
+[parameters]
+  theta TVCLA(1.0, 0.05, 20.0)
+  theta TVCLB(1.5, 0.1, 100.0)
+  theta TVF(0.8, 0.01, 2.0)
+  omega ETA_CLA ~ 0.09
+  omega ETA_CLB ~ 0.09
+  omega ETA_F ~ 0.2
+  sigma ADD ~ 0.5 (sd)
+[individual_parameters]
+  CLA = TVCLA*exp(ETA_CLA)
+  CLB = TVCLB*exp(ETA_CLB)
+  F1 = TVF*exp(ETA_F)
+  F2 = TVF*exp(ETA_F)
+  D1 = 10
+  D2 = 10
+  B1 = 5
+  B2 = 4
+[structural_model]
+  ode(states=[pa, pb])
+[odes]
+  init(pa) = B1
+  init(pb) = B2
+  d/dt(pa) = -CLA*pa/(1 + pa/20)
+  d/dt(pb) = -CLB*pb/(1 + pb/20)
+[scaling]
+  y = pa + pb
+[error_model]
+  DV ~ additive(ADD)
+[fit_options]
+  ode_method = rk45
+"#;
+
+/// Two subjects whose recordings are the same instructions and differ only in the directions
+/// their ODE calls' states carry — one is infused into `pa`, the other into `pb`, so only that
+/// compartment gains the bioavailability's η (an infusion enters through the right-hand side; a
+/// bolus would change the instructions too) — are planned apart, in either order:
+/// the kernels are folded over those directions, and one subject on the other's would lose a
+/// live lane (an OFV of 2183.6 for 2120.2 on the reviewer's pair, #3695). Mutation: the
+/// directions left out of `CallKind::shape`.
+#[test]
+fn a_dose_into_another_compartment_is_planned_apart() {
+    let at = |model: &CompiledModel, cmt: usize| {
+        let dose = DoseEvent::modeled(
+            0.0,
+            200.0,
+            cmt,
+            false,
+            0.0,
+            crate::types::RateMode::ModeledDuration,
+        );
+        subject(model, vec![dose], &[0.5, 1.0, 2.0, 3.0, 4.0, 6.0], &[0.1, -0.1, 0.2])
+    };
+    for (first, second) in [(1, 2), (2, 1)] {
+        // A model of its own: no template of the second subject's from the other order.
+        let model = tight(parse_model_string(TWO_POOLS).unwrap());
+        let (n, k) = templated_twin(&model, &at(&model, first), &at(&model, second));
+        assert!(k < n, "dose {second} after {first}: {k} of {n} plans from the other's template");
+    }
+    // The same dose with other data still shares.
+    let model = tight(parse_model_string(TWO_POOLS).unwrap());
+    let a = at(&model, 1);
+    let mut b = a.clone();
+    b.observations.iter_mut().for_each(|y| *y *= 1.2);
+    let (n, k) = templated_twin(&model, &a, &b);
+    assert!(k > 0 && k == n, "{k} of {n} plans from a template");
+}
+
 /// [`a_subject_served_from_anothers_template_matches_its_fresh_plan_bitwise`] with every key
 /// descriptor and template shape hashed to `0` (`kj::COLLIDE`): the subjects and both
 /// structures share one bucket, and the exact comparison alone serves the twin from the
@@ -16330,7 +16456,10 @@ fn th_layout_with_triangular_seeds_matches_the_packed_second_order_lanes() {
     let si = iov_subject(&iov);
     let chain = tight(parse_model_string(&chain_q(3)).unwrap());
     let sch = subject(&chain, doses(), &TIMES, &[0.05; 3]);
+    let [(p0, mp, sp), (p1, ms, ss)] = pruned_chain_cases();
     for (label, m, s, n) in [
+        (p0, &mp, &sp, 3),
+        (p1, &ms, &ss, 3),
         ("closed form", &closed, &sc, 3),
         ("ODE", &ode, &so, 4),
         ("IOV ODE", &iov, &si, 8),
@@ -16346,10 +16475,50 @@ fn th_layout_with_triangular_seeds_matches_the_packed_second_order_lanes() {
         assert!(worst < 1e-9, "{label}: {worst:.2e}");
         assert!(full > 1e-6, "{label}: the fold took no seed lane ({full:.2e})");
         // Not η's own order on the chain: the permuted directions are exercised.
-        if label == "ODE chain" {
+        if label.contains("chain") || label.contains("pruned") {
             assert!(rank.iter().enumerate().any(|(k, &r)| r as usize != k), "{rank:?}");
         }
     }
+}
+
+/// A saturable chain whose η sit downstream first (`ETA_KE` on the last state only, `ETA_KA` on
+/// all of them), so the states carry different directions and the directional layout's order is
+/// not η's own.
+const PRUNED_CHAIN: &str = r#"
+[parameters]
+  theta TVKE(0.4, 0.01, 10.0)
+  theta TVVM(20.0, 0.1, 500.0)
+  theta TVKA(1.0, 0.01, 10.0)
+  omega ETA_KE ~ 0.09
+  omega ETA_VM ~ 0.09
+  omega ETA_KA ~ 0.09
+  sigma PROP ~ 0.1 (sd)
+[individual_parameters]
+  KE = TVKE*exp(ETA_KE)
+  VM = TVVM*exp(ETA_VM)
+  KA = TVKA*exp(ETA_KA)
+[structural_model]
+  ode(states=[depot, central, effect])
+[odes]
+  d/dt(depot) = -KA*depot
+  d/dt(central) = KA*depot - VM*central/(50 + central)
+  d/dt(effect) = KE*(central - effect)
+[scaling]
+  y = effect/10
+[error_model]
+  DV ~ proportional(PROP)
+"#;
+
+/// [`PRUNED_CHAIN`] after a plain dose, and at steady state.
+fn pruned_chain_cases() -> [(&'static str, CompiledModel, Subject); 2] {
+    [("ODE, pruned states", false), ("ODE, pruned states, steady state", true)].map(
+        |(label, ss)| {
+            let m = tight(parse_model_string(PRUNED_CHAIN).unwrap());
+            let doses = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, ss, if ss { 24.0 } else { 0.0 })];
+            let s = subject(&m, doses, &TIMES, &[0.1, -0.05, 0.03]);
+            (label, m, s)
+        },
+    )
 }
 
 /// The exact-anchor gradient through the contracted second-order route against the full
@@ -16414,7 +16583,10 @@ fn contracted_exact_anchor_gradient_matches_the_layout2_route() {
     let s11 = iov_subject_occ(&iov11, 3, 4);
     let iov12 = tight(parse_model_string(&iov_q(3, 3)).unwrap());
     let s12 = iov_subject_occ(&iov12, 3, 4);
+    let [(p0, mp, sp), (p1, ms, ss)] = pruned_chain_cases();
     for (label, m, s) in [
+        (p0, &mp, &sp),
+        (p1, &ms, &ss),
         ("closed form", &closed, &sc),
         ("ODE", &ode, &so),
         ("IOV ODE q8", &iov, &si),
@@ -16803,7 +16975,10 @@ fn contracted_cov_hessian_matches_the_dense_q_route() {
     let s3 = iov_subject_occ(&iov3, 2, 3);
     let iov = tight(parse_model_string(ODE_IOV).unwrap());
     let si = iov_subject(&iov);
+    let [(p0, mp, sp), (p1, ms, ss)] = pruned_chain_cases();
     for (label, m, s) in [
+        (p0, &mp, &sp),
+        (p1, &ms, &ss),
         ("closed form", &closed, &sc),
         ("ODE", &ode, &so),
         ("IOV q3", &iov3, &s3),

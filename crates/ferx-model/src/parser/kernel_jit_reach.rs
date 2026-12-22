@@ -1,16 +1,15 @@
-//! Counts of ODE sensitivity lanes and what a per-state reachability analysis would remove
-//! (#3638), printed under `FERX_PROFILE=1` by [`report`]. Measurement only: nothing here
-//! changes a plan, a kernel or a result.
+//! Which η directions can reach each state of a recorded ODE segment (#3638): `out_deps`, the
+//! structure the segment's kernels are pruned by (`ode_loop::StateLanes`), and, under
+//! `FERX_PROFILE=1`, counts of the sensitivity lanes that removes ([`report`]). The counting
+//! changes no plan, kernel or result.
 //!
-//! The recorded ODE plan carries every state of a segment on the same lanes: the η directions
-//! live anywhere in the segment's inputs (`DirMask`), for every state. The sensitivity of a
+//! The sensitivity of a
 //! state in a direction vanishes identically when no path through the state Jacobian's
 //! structurally nonzero entries leads to that state from the states whose right-hand side or
 //! initial value depends on that direction; and the adjoint of a state vanishes when no
-//! output of the recording can be reached from it. The analysis here follows both over the
+//! output of the recording can be reached from it. The counts here follow both over the
 //! recording: each loop call's outputs get the directions their *state* can carry, which the
-//! next call then reads as its initial state's directions, where the production masks
-//! (`direction_masks`) give every output the union of all the call's inputs; and a backward
+//! next call then reads as its initial state's directions; and a backward
 //! pass carries what the recording's outputs need through every call to the ones before it.
 //!
 //! Each distinct recording structure is counted once, however often and at whatever layouts it
@@ -46,12 +45,25 @@ pub(super) fn enabled() -> bool {
 thread_local! {
     /// A test that reads the counts turns them on for its own thread.
     pub(super) static FORCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A test that compares the pruned kernels with the unpruned ones turns pruning off for its
+    /// own thread.
+    pub(super) static NO_PRUNE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether segments are built with per-state lane masks (`StateLanes::reach`): always, but for a
+/// test that compares them with the unpruned kernels.
+pub(super) fn pruning() -> bool {
+    #[cfg(test)]
+    return !NO_PRUNE.with(|f| f.get());
+    #[cfg(not(test))]
+    true
 }
 
 /// Per output of a body its structural dependence on the body's inputs `ins`, as a bitset: an
-/// instruction reads its operands, so a value depends on whatever its operands do. Branch-free:
-/// a recorded body selects with `Select` and `Gate`, whose condition counts as an operand. A
-/// body's registers are single-assignment (each instruction defines a fresh one, and the inputs
+/// instruction reads its operands, so a value depends on whatever its operands do (a flag, the
+/// result of a comparison, depends on none). Branch-free:
+/// a recorded body selects with `Select` and `Gate`, whose condition is a flag (it adds no
+/// dependence; the selected arms do). A body's registers are single-assignment (each instruction defines a fresh one, and the inputs
 /// are defined outside it), so no instruction overwrites an input's entry.
 pub(super) fn out_deps(body: &[Flat], ins: &[u32], outs: &[u32]) -> Box<[Box<[u64]>]> {
     let words = ins.len().div_ceil(64).max(1);
@@ -64,7 +76,26 @@ pub(super) fn out_deps(body: &[Flat], ins: &[u32], outs: &[u32]) -> Box<[Box<[u6
     for f in body {
         let Some(d) = def(f) else { continue };
         let mut v = vec![0u64; words];
-        for u in uses(f).into_iter().flatten() {
+        // A comparison, a logical value, a host result or a stopped gradient has no derivative: a
+        // step's accept test, which reads every state's error, does not couple them.
+        let flag = matches!(
+            f,
+            Flat::Cmp { .. }
+                | Flat::And { .. }
+                | Flat::Or { .. }
+                | Flat::Not { .. }
+                | Flat::Present { .. }
+                | Flat::HostOut { .. }
+                // A value without its derivatives, as the recorded tangent has them.
+                | Flat::Unary {
+                    op: super::Unary::StopGrad
+                        | super::Unary::Floor
+                        | super::Unary::Ceil
+                        | super::Unary::Round,
+                    ..
+                }
+        );
+        for u in uses(f).into_iter().flatten().filter(|_| !flag) {
             if let Some(x) = dep.get(&u) {
                 for (a, b) in v.iter_mut().zip(x) {
                     *a |= b;
@@ -410,7 +441,7 @@ pub(super) fn counts(
     code: &[Flat], n_regs: usize, eta_regs: &[(u32, usize)], loops: &[CallKind], outs: &[u32],
     q: usize,
 ) -> Plans {
-    let real = direction_masks(code, n_regs, eta_regs, false);
+    let real = direction_masks(code, n_regs, eta_regs, loops, &[]);
     let sites = call_sites(code);
     let needed = adjoint_needed(code, n_regs, loops, outs, &sites);
     let mut m = vec![DirMask::NONE; n_regs];
@@ -611,6 +642,13 @@ mod tests {
     /// over `segments` consecutive spans, each starting from the state the previous one ended at
     /// (the outputs read at the last).
     fn chain_with(used: &[usize], theta: bool, post: bool, segments: usize) -> Recording {
+        chain_full(used, theta, post, segments, crate::ode::solver::OdeMethod::Rk45)
+    }
+
+    fn chain_full(
+        used: &[usize], theta: bool, post: bool, segments: usize,
+        method: crate::ode::solver::OdeMethod,
+    ) -> Recording {
         FORCE.with(|f| f.set(true));
         let _rec = begin();
         let (e0, e1) = (Tr::eta(0, 0.1), Tr::eta(1, 0.1));
@@ -622,7 +660,7 @@ mod tests {
             du[1] = k(0.5) * u[0] - k(0.5) * u[1];
             du[2] = k(0.5) * u[1] - p[0] * u[2];
         };
-        let opts = OdeSolverOptions { reltol: 1e-3, abstol: 1e-5, ..Default::default() };
+        let opts = OdeSolverOptions { reltol: 1e-3, abstol: 1e-5, method, ..Default::default() };
         let mut auto = OdeAutoSwitchState::default();
         for s in 0..segments {
             let span = (4.0 * s as f64, 4.0 * (s + 1) as f64);
@@ -679,6 +717,595 @@ mod tests {
         // Every state observed: every adjoint is needed on both segments.
         let p = count(&chain_with(&[0, 1, 2], false, false, 2));
         assert_eq!((p.adj_states, p.adj_needed), (6, 6));
+        // The same under the default method, which may run a stiff stepper.
+        let auto = chain_full(&[0, 1, 2], false, false, 2, crate::ode::solver::OdeMethod::Auto);
+        let p = count(&auto);
+        assert_eq!((p.adj_states, p.adj_needed), (6, 6));
+    }
+
+    /// The lanes a call's kernels are built for are the ones the counts name: η0 reaches all
+    /// three states of the chain, η1 only the last.
+    #[test]
+    fn a_calls_states_carry_the_directions_that_reach_them() {
+        let rec = chain(&[0, 1, 2]);
+        let Some(CallKind::Ode(spec)) = rec.loops.first() else { panic!("an ODE call") };
+        let dirs: Vec<Vec<usize>> =
+            spec.state_dirs().iter().map(|m| (0..2).filter(|&k| m.has(k)).collect()).collect();
+        assert_eq!(dirs, vec![vec![0], vec![0], vec![0, 1]]);
+    }
+
+    /// The directions of each state of a call, as the η indices.
+    fn dirs_of(rec: &Recording, n_eta: usize) -> Vec<Vec<usize>> {
+        let Some(CallKind::Ode(spec)) = rec.loops.first() else { panic!("an ODE call") };
+        spec.state_dirs().iter().map(|m| (0..n_eta).filter(|&k| m.has(k)).collect()).collect()
+    }
+
+    const METHODS: [crate::ode::solver::OdeMethod; 6] = {
+        use crate::ode::solver::OdeMethod as M;
+        [M::Rk45, M::Vern7, M::Rosenbrock23, M::Rodas4, M::Rodas5P, M::Auto]
+    };
+
+    /// The reachability holds under every stepper, `auto` (the default, which may run a stiff
+    /// one) included: η0 reaches the chain's three states, η1 only the last. A stiff stepper's
+    /// solve is recorded over the Jacobian's structure, and its `u_new` is folded into the
+    /// states' directions; recorded as a dense elimination, its states would all carry both.
+    /// Mutations: a gate keeping every lane under a stiff stepper, the dense elimination
+    /// (`scc_blocks` returning one block) — each leaves the Rosenbrock rows dense.
+    #[test]
+    fn every_stepper_prunes_a_feed_forward_chain() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        for m in METHODS {
+            let rec = chain_full(&[0, 1, 2], false, false, 1, m);
+            assert_eq!(dirs_of(&rec, 2), vec![vec![0], vec![0], vec![0, 1]], "{m:?}");
+        }
+    }
+
+    /// The oracle the tests compare with builds every state over every direction.
+    #[test]
+    fn the_unpruned_oracle_keeps_every_lane() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        NO_PRUNE.with(|f| f.set(true));
+        let rec = chain_full(&[0, 1, 2], false, false, 1, crate::ode::solver::OdeMethod::Rk45);
+        NO_PRUNE.with(|f| f.set(false));
+        assert!(dirs_of(&rec, 2).iter().all(|d| d == &vec![0, 1]));
+    }
+
+    /// A nonlinear four-state system, `u0 → u1 → u2 ⇄ u3`: η0 moves `u0`'s initial value, η1
+    /// only `u2`'s elimination rate (saturable), so `u0` and `u1` carry η0 alone. `fast` scales
+    /// the exchange between `u2` and `u3` (a stiff system at 300).
+    fn coupled(method: crate::ode::solver::OdeMethod, fast: f64) -> Recording {
+        FORCE.with(|f| f.set(true));
+        let _rec = begin();
+        let (e0, e1) = (Tr::eta(0, 0.1), Tr::eta(1, 0.1));
+        let k = |c: f64| Tr::from_f64(c);
+        let p = [k(0.5) * e1.exp()];
+        let mut u = vec![k(1.0) + k(0.2) * e0, k(0.0), k(0.0), k(0.0)];
+        let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
+            du[0] = -(k(0.5) * u[0]);
+            du[1] = k(0.5) * u[0] - k(0.5) * u[1];
+            du[2] = k(0.5) * u[1] - p[0] * u[2] / (k(1.0) + u[2]) - k(0.3 * fast) * u[2]
+                + k(0.2) * u[3];
+            du[3] = k(0.3 * fast) * u[2] - k(0.2) * u[3];
+        };
+        let opts = OdeSolverOptions { reltol: 1e-6, abstol: 1e-9, method, ..Default::default() };
+        let mut auto = OdeAutoSwitchState::default();
+        for s in 0..2 {
+            let span = (4.0 * s as f64, 4.0 * (s + 1) as f64);
+            let (hard, _) = Tr::ode_segment(&rhs, &u, span, &p, &[span.1], &[], &opts, &mut auto)
+                .expect("records as a loop call");
+            u = hard[0].u.clone();
+        }
+        end(Some(u.iter().map(|x| x.reg()).collect())).expect("records")
+    }
+
+    /// The outputs' lanes of a recording at `lay` (η seeded one-hot at the recorded point), and
+    /// the η-gradient each output's reverse gives at the first-order layout.
+    fn lanes_and_grads(
+        rec: Recording, lay: Layout, n_eta: usize,
+    ) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+        let n_out = rec.outs.len();
+        let plan = rec.plan(lay, n_eta, 0).expect("plans");
+        let l = lay.lanes();
+        let mut u = vec![0.0; n_eta * l];
+        for k in 0..n_eta {
+            u[k * l] = 0.1;
+            u[k * l + 1 + k] = 1.0;
+        }
+        let fwd = plan.forward_kept(lay, &u, &[]).expect("runs");
+        let lanes = (0..n_out).map(|i| plan.kept_out(&fwd, i).to_vec()).collect();
+        let grads = if lay.m > 0 {
+            Vec::new()
+        } else {
+            (0..n_out)
+                .map(|j| {
+                    let mut du_bar = vec![0.0; n_out * l];
+                    du_bar[j * l] = 1.0;
+                    let mut ub = vec![0.0; n_eta * l];
+                    assert!(plan.reverse_from(&fwd, lay, 1, &mut ub, &mut [], &du_bar), "reverses");
+                    (0..n_eta).map(|k| ub[k * l]).collect()
+                })
+                .collect()
+        };
+        (lanes, grads)
+    }
+    /// The pruned kernels give the unpruned ones' lanes and gradients bit for bit, under every
+    /// stepper, on a system whose states carry different directions (`u0`, `u1` η0 alone) and
+    /// a stiff one (`fast = 300`), at the first-order and the packed second-order layout; and
+    /// the lanes of a state outside its directions are exact zeros in the unpruned run too (the
+    /// zeros the pruning drops). Mutation: a pruned lane that is not an exact zero (a solve
+    /// coupling the states) shows as a difference; a `u_new` left out of the states' directions
+    /// loses a lane and shows the same way.
+    #[test]
+    fn pruned_kernels_match_the_unpruned_ones_under_every_stepper() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let packed = Layout { m: 3, ..first };
+        for m in METHODS {
+            for fast in [1.0, 300.0] {
+                for lay in [first, packed] {
+                    let run = |prune: bool| {
+                        NO_PRUNE.with(|f| f.set(!prune));
+                        let rec = coupled(m, fast);
+                        NO_PRUNE.with(|f| f.set(false));
+                        lanes_and_grads(rec, lay, 2)
+                    };
+                    let (dense, pruned) = (run(false), run(true));
+                    assert_eq!(dense, pruned, "{m:?} fast {fast} {lay:?}");
+                    let l = lay.lanes();
+                    for state in 0..2 {
+                        // η1 (lane 2) is outside `u0`'s and `u1`'s directions.
+                        assert_eq!(dense.0[state][2], 0.0, "{m:?} fast {fast} state {state}");
+                        assert!(dense.0[state][1] != 0.0 && dense.0[state].len() == l);
+                    }
+                    assert!(dense.0[2][2] != 0.0, "the last states carry η1");
+                }
+            }
+        }
+    }
+
+    /// The block solve's lanes are the dense elimination's to round-off, under every stepper,
+    /// stiff or not (measured worst relative difference over these 24 cases: 0, bit-identical; the bound
+    /// leaves a few ulp of headroom for another libm). Mutation:
+    /// a block solve that drops a coupling (a wrong block order) moves a lane by O(1).
+    #[test]
+    fn the_block_solve_matches_the_dense_elimination_to_round_off() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let mut worst = 0.0f64;
+        for m in METHODS {
+            for fast in [1.0, 300.0] {
+                for lay in [first, Layout { m: 3, ..first }] {
+                    let run = |dense: bool| {
+                        crate::sens::linsolve::DENSE_SOLVE.with(|c| c.set(dense));
+                        let rec = coupled(m, fast);
+                        let r = lanes_and_grads(rec, lay, 2);
+                        crate::sens::linsolve::DENSE_SOLVE.with(|c| c.set(false));
+                        r
+                    };
+                    let (d, b) = (run(true), run(false));
+                    for (x, y) in d.0.iter().flatten().zip(b.0.iter().flatten()) {
+                        assert!(x.is_finite() && y.is_finite());
+                        worst = worst.max((x - y).abs() / x.abs().max(1e-3));
+                    }
+                }
+            }
+        }
+        eprintln!("block vs dense worst relative lane difference {worst:e}");
+        assert!(worst < 1e-12, "{worst:e}");
+    }
+
+    /// A moving switch (`u0`'s rate changes where `u0` crosses a threshold that depends on η1):
+    /// the crossing time carries η1, the jump moves every state it reads by it, so every state of
+    /// the chain carries η1 and the lanes still match the unpruned kernels bit for bit.
+    #[test]
+    fn a_moving_switch_adds_its_jump_to_the_directions() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        use crate::sens::num::BranchCmp;
+        for m in METHODS {
+            let run = |prune: bool| {
+                NO_PRUNE.with(|f| f.set(!prune));
+                FORCE.with(|f| f.set(true));
+                let _rec = begin();
+                let (e0, e1) = (Tr::eta(0, 0.1), Tr::eta(1, 0.1));
+                let k = |c: f64| Tr::from_f64(c);
+                let thr = k(0.6) * e1.exp();
+                let u0 = vec![k(1.0) + k(0.2) * e0, k(0.0), k(0.0)];
+                let rhs = move |u: &[Tr], _p: &[Tr], _t: Tr, du: &mut [Tr]| {
+                    let n = 3;
+                    let (g, bias) =
+                        if u.len() > n { (u[0] - thr, u[n]) } else { (u[0] - thr, k(0.0)) };
+                    if u.len() == n {
+                        crate::ode::solver::note_switches(1);
+                    }
+                    let rate = Tr::select_if(BranchCmp::Gt, g + bias, k(0.0), k(0.2), k(0.8));
+                    du[0] = -(rate * u[0]);
+                    du[1] = k(0.5) * u[0] - k(0.5) * u[1];
+                    du[2] = k(0.5) * u[1] - k(0.3) * u[2];
+                    if u.len() > n {
+                        du[n] = g;
+                    }
+                };
+                let opts = OdeSolverOptions {
+                    reltol: 1e-6,
+                    abstol: 1e-9,
+                    method: m,
+                    ..Default::default()
+                };
+                let mut auto = OdeAutoSwitchState::default();
+                let (hard, _) =
+                    Tr::ode_segment(&rhs, &u0, (0.0, 4.0), &[], &[4.0], &[], &opts, &mut auto)
+                        .expect("records as a loop call");
+                let y: Vec<u32> = hard[0].u.iter().map(|x| x.reg()).collect();
+                let rec = end(Some(y)).expect("records");
+                NO_PRUNE.with(|f| f.set(false));
+                rec
+            };
+            let rec = run(true);
+            assert_eq!(
+                dirs_of(&rec, 2),
+                vec![vec![0, 1], vec![0, 1], vec![0, 1]],
+                "{m:?}: the crossing time moves every state"
+            );
+            let lay = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+            assert_eq!(lanes_and_grads(run(false), lay, 2), lanes_and_grads(rec, lay, 2), "{m:?}");
+        }
+    }
+
+    /// A moving switch moves only the states its arms differ on, and those downstream of them:
+    /// `u3` (a state of its own, no η in its start or its rate) is not touched by the crossing,
+    /// so it carries no direction although the crossing time carries both; `u4` reads `u1`, so
+    /// the crossing moves it. The lanes and gradients match the unpruned kernels bit for bit
+    /// (they keep the pass-through too: it is the recorded jump's structure, not a lane
+    /// mask), and the state outside the switch's reach has no lane (the unpruned `u3` lanes are
+    /// zero too). Mutation: every state moved (the arms' registers not compared, or the
+    /// closure over the right-hand side's dependencies taking all) leaves `u3` carrying both.
+    #[test]
+    fn a_switch_moves_only_the_states_its_arms_differ_on() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        use crate::sens::num::BranchCmp;
+        for m in METHODS {
+            let run = |prune: bool| {
+                NO_PRUNE.with(|f| f.set(!prune));
+                FORCE.with(|f| f.set(true));
+                let _rec = begin();
+                let (e0, e1) = (Tr::eta(0, 0.1), Tr::eta(1, 0.1));
+                let k = |c: f64| Tr::from_f64(c);
+                let thr = k(0.6) * e1.exp();
+                let u0 = vec![k(1.0) + k(0.2) * e0, k(0.0), k(0.0), k(2.0), k(0.0)];
+                let rhs = move |u: &[Tr], _p: &[Tr], _t: Tr, du: &mut [Tr]| {
+                    let n = 5;
+                    let (g, bias) =
+                        if u.len() > n { (u[0] - thr, u[n]) } else { (u[0] - thr, k(0.0)) };
+                    if u.len() == n {
+                        crate::ode::solver::note_switches(1);
+                    }
+                    let rate = Tr::select_if(BranchCmp::Gt, g + bias, k(0.0), k(0.2), k(0.8));
+                    du[0] = -(rate * u[0]);
+                    du[1] = k(0.5) * u[0] - k(0.5) * u[1];
+                    du[2] = k(0.5) * u[1] - k(0.3) * u[2];
+                    du[3] = -(k(0.4) * u[3]);
+                    du[4] = k(0.5) * u[1] + k(0.1) * u[3] - k(0.3) * u[4];
+                    if u.len() > n {
+                        du[n] = g;
+                    }
+                };
+                let opts = OdeSolverOptions {
+                    reltol: 1e-6,
+                    abstol: 1e-9,
+                    method: m,
+                    ..Default::default()
+                };
+                let mut auto = OdeAutoSwitchState::default();
+                let (hard, _) =
+                    Tr::ode_segment(&rhs, &u0, (0.0, 4.0), &[], &[4.0], &[], &opts, &mut auto)
+                        .expect("records as a loop call");
+                let y: Vec<u32> = hard[0].u.iter().map(|x| x.reg()).collect();
+                let rec = end(Some(y)).expect("records");
+                NO_PRUNE.with(|f| f.set(false));
+                rec
+            };
+            let rec = run(true);
+            let both = vec![0, 1];
+            assert_eq!(
+                dirs_of(&rec, 2),
+                vec![both.clone(), both.clone(), both.clone(), vec![], both],
+                "{m:?}: the crossing moves the chain, not the state of its own"
+            );
+            let lay = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+            let (pruned, dense) =
+                (lanes_and_grads(rec, lay, 2), lanes_and_grads(run(false), lay, 2));
+            assert_eq!(pruned, dense, "{m:?}");
+            assert!(dense.0[3][1..].iter().all(|&x| x == 0.0), "{m:?}: u3 has no lane");
+            assert!(dense.0[2][1] != 0.0 && dense.0[4][1] != 0.0);
+        }
+    }
+
+    /// The dose cycle of `coupled`'s system at steady state: `u0` dosed by an amount carrying η0,
+    /// `u2`'s elimination carrying η1. `None` as the call kind would be a failed recording.
+    fn steady(method: crate::ode::solver::OdeMethod) -> Recording {
+        FORCE.with(|f| f.set(true));
+        let _rec = begin();
+        let (e0, e1) = (Tr::eta(0, 0.1), Tr::eta(1, 0.1));
+        let k = |c: f64| Tr::from_f64(c);
+        let (dose, p) = (k(2.0) * e0.exp(), [k(0.5) * e1.exp()]);
+        let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
+            du[0] = -(k(0.5) * u[0]);
+            du[1] = k(0.5) * u[0] - k(0.5) * u[1];
+            du[2] = k(0.5) * u[1] - p[0] * u[2] / (k(1.0) + u[2]) - k(0.3) * u[2];
+        };
+        let opts = OdeSolverOptions { reltol: 1e-8, abstol: 1e-10, method, ..Default::default() };
+        let cycle = |u: &[Tr]| -> Option<Vec<Tr>> {
+            let mut u = u.to_vec();
+            u[0] = u[0] + dose;
+            let mut auto = OdeAutoSwitchState::default();
+            let (hard, _) =
+                Tr::ode_segment(&rhs, &u, (0.0, 6.0), &p, &[6.0], &[], &opts, &mut auto)?;
+            Some(hard[0].u.clone())
+        };
+        let solve: Box<super::super::SolveFn> = Box::new(|maps| {
+            let mut u = vec![0.0; 3];
+            for _ in 0..200 {
+                u = maps[0](&u)?;
+            }
+            Some((u, super::super::Found::Fixed(0)))
+        });
+        let maps: [&dyn Fn(&[Tr]) -> Option<Vec<Tr>>; 1] = [&cycle];
+        let y = super::super::record_fixed(3, &[], &[0.0; 3], &maps, solve).expect("records");
+        end(Some(y.iter().map(|x| x.reg()).collect())).expect("records")
+    }
+
+    /// A steady-state dose prunes as any other: the state the cycle repeats carries the
+    /// directions the cycle gives it (`u0` and `u1` η0 alone, `u2` both), in the call's outputs
+    /// and in the segment inside the cycle, and the lanes and gradients are the unpruned
+    /// kernels', every stepper, to second order. Measured worst relative difference 0 (bit for
+    /// bit) on Linux; the bound leaves round-off for another libm. Mutations: every coordinate
+    /// starting over all directions leaves the segment dense; stopping after the first recording
+    /// drops `u2`'s η0 lane, which only reaches it through the state the cycle starts from.
+    #[test]
+    fn a_steady_state_dose_prunes_its_cycle() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        for m in METHODS {
+            let rec = steady(m);
+            let want = vec![vec![0], vec![0], vec![0, 1]];
+            let as_ix = |d: &[super::super::DirMask]| -> Vec<Vec<usize>> {
+                d.iter().map(|m| (0..2).filter(|&k| m.has(k)).collect()).collect()
+            };
+            let mut seen = (0, 0);
+            for c in &rec.loops {
+                match c {
+                    CallKind::Ode(s) => {
+                        seen.0 += 1;
+                        assert_eq!(as_ix(s.state_dirs()), want, "{m:?}: the cycle's segment");
+                    }
+                    CallKind::Fixed(_) => {
+                        seen.1 += 1;
+                        assert_eq!(as_ix(c.state_dirs()), want, "{m:?}: the call");
+                    }
+                    _ => panic!("no other call"),
+                }
+            }
+            assert_eq!(seen, (1, 1), "{m:?}: one cycle, recorded once in the end");
+            let mut worst = 0.0f64;
+            for lay in [first, Layout { m: 3, ..first }] {
+                let run = |prune: bool| {
+                    NO_PRUNE.with(|f| f.set(!prune));
+                    let rec = steady(m);
+                    NO_PRUNE.with(|f| f.set(false));
+                    lanes_and_grads(rec, lay, 2)
+                };
+                let (dense, pruned) = (run(false), run(true));
+                assert!(dense.0[2][1] != 0.0 && dense.0[2][2] != 0.0, "both reach the last");
+                assert!(dense.0[0][2] == 0.0 && dense.0[1][2] == 0.0, "η1 reaches neither");
+                let flat = |r: &(Vec<Vec<f64>>, Vec<Vec<f64>>)| -> Vec<f64> {
+                    r.0.iter().chain(&r.1).flatten().copied().collect()
+                };
+                for (x, y) in flat(&dense).iter().zip(&flat(&pruned)) {
+                    assert!(x.is_finite() && y.is_finite());
+                    worst = worst.max((x - y).abs() / (1.0 + x.abs()));
+                }
+            }
+            eprintln!("steady state, pruned vs unpruned, {m:?}: {worst:e}");
+            assert!(worst < 1e-13, "{m:?}: {worst:e}");
+        }
+    }
+
+    /// The jump at a moving switch reaches the states downstream of the one whose rate changes,
+    /// although their own rates are the same on both arms: to second order the crossing moves
+    /// them, so a jump that leaves them where they were (`moved_by_switch` without its closure)
+    /// gives a wrong second derivative and an exact first one. The packed second-order lanes of
+    /// `u1` (which reads the switched `u0`) and `u2` (which reads `u1` only) against central
+    /// differences of the first-order lanes.
+    #[test]
+    fn a_switch_moves_the_states_downstream_of_it_to_second_order() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        use crate::sens::num::BranchCmp;
+        let lanes = |lay: Layout, eta: [f64; 2]| -> Vec<Vec<f64>> {
+            let _rec = begin();
+            let (e0, e1) = (Tr::eta(0, eta[0]), Tr::eta(1, eta[1]));
+            let k = |c: f64| Tr::from_f64(c);
+            let thr = k(0.6) * e1.exp();
+            let u0 = vec![k(1.0) + k(0.2) * e0, k(0.0), k(0.0)];
+            let rhs = move |u: &[Tr], _p: &[Tr], _t: Tr, du: &mut [Tr]| {
+                let n = 3;
+                let (g, bias) = (u[0] - thr, if u.len() > n { u[n] } else { k(0.0) });
+                if u.len() == n {
+                    crate::ode::solver::note_switches(1);
+                }
+                let rate = Tr::select_if(BranchCmp::Gt, g + bias, k(0.0), k(0.2), k(0.8));
+                du[0] = -(rate * u[0]);
+                du[1] = k(0.5) * u[0] - k(0.5) * u[1];
+                du[2] = k(0.5) * u[1] - k(0.3) * u[2];
+                if u.len() > n {
+                    du[n] = g;
+                }
+            };
+            let opts = OdeSolverOptions {
+                reltol: 1e-11,
+                abstol: 1e-13,
+                method: crate::ode::solver::OdeMethod::Rk45,
+                ..Default::default()
+            };
+            let mut auto = OdeAutoSwitchState::default();
+            let (hard, _) =
+                Tr::ode_segment(&rhs, &u0, (0.0, 6.0), &[], &[6.0], &[], &opts, &mut auto)
+                    .expect("records as a loop call");
+            let y: Vec<u32> = hard[0].u.iter().map(|x| x.reg()).collect();
+            let plan = end(Some(y)).expect("records").plan(lay, 2, 0).expect("plans");
+            let l = lay.lanes();
+            let mut u = vec![0.0; 2 * l];
+            for k in 0..2 {
+                u[k * l] = eta[k];
+                u[k * l + 1 + k] = 1.0;
+            }
+            let fwd = plan.forward_kept(lay, &u, &[]).expect("runs");
+            (0..3).map(|i| plan.kept_out(&fwd, i).to_vec()).collect()
+        };
+        let first = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let (at, h) = ([0.1, 0.1], 1e-4);
+        let exact = lanes(Layout { m: 3, ..first }, at);
+        let mut worst = 0.0f64;
+        for l in 0..2 {
+            let shifted = |s: f64| {
+                lanes(first, std::array::from_fn(|k| at[k] + if k == l { s } else { 0.0 }))
+            };
+            let (hi, lo) = (shifted(h), shifted(-h));
+            for i in 0..3 {
+                for k in l..2 {
+                    // The packed payload: (0,0), (1,0), (1,1).
+                    let got = exact[i][3 + k * (k + 1) / 2 + l];
+                    let fd = (hi[i][1 + k] - lo[i][1 + k]) / (2.0 * h);
+                    eprintln!("∂²u{i}/∂η{k}∂η{l}: {got:.6e} vs {fd:.6e}");
+                    assert!(got.is_finite() && fd.is_finite());
+                    worst = worst.max((got - fd).abs());
+                }
+            }
+        }
+        eprintln!("second derivatives past a moving switch vs differences: {worst:e}");
+        assert!(exact[2][5].abs() > 1e-3, "the crossing bends the last state: {}", exact[2][5]);
+        assert!(worst < 1e-5, "{worst:e}");
+    }
+
+    /// Two independent compartments with a dose between two segments: `a` decays at a rate
+    /// carrying η0 and is dosed by an amount carrying `dose_eta`, `b` decays at a rate carrying
+    /// η1. The second segment's states carry what reaches them: `b` η1 alone whatever the dose,
+    /// `a` η0 and the dose's.
+    fn dosed(method: crate::ode::solver::OdeMethod, dose_eta: bool) -> Recording {
+        FORCE.with(|f| f.set(true));
+        let _rec = begin();
+        let (e0, e1) = (Tr::eta(0, 0.1), Tr::eta(1, 0.1));
+        let k = |c: f64| Tr::from_f64(c);
+        let p = [k(0.5) * e0.exp(), k(0.3) * e1.exp()];
+        let mut u = vec![k(1.0), k(2.0)];
+        let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
+            du[0] = -(p[0] * u[0]);
+            du[1] = -(p[1] * u[1]);
+        };
+        let opts = OdeSolverOptions { reltol: 1e-6, abstol: 1e-9, method, ..Default::default() };
+        let mut auto = OdeAutoSwitchState::default();
+        for s in 0..3 {
+            let span = (4.0 * s as f64, 4.0 * (s + 1) as f64);
+            let (hard, _) = Tr::ode_segment(&rhs, &u, span, &p, &[span.1], &[], &opts, &mut auto)
+                .expect("records as a loop call");
+            u = hard[0].u.clone();
+            if s == 0 {
+                // A dose into `a` (its amount carries η1 when asked).
+                u[0] = u[0] + if dose_eta { k(1.0) * e1.exp() } else { k(1.0) };
+            }
+        }
+        end(Some(u.iter().map(|x| x.reg()).collect())).expect("records")
+    }
+
+    fn dirs_of_call(rec: &Recording, call: usize, n_eta: usize) -> Vec<Vec<usize>> {
+        let Some(CallKind::Ode(spec)) = rec.loops.get(call) else { panic!("an ODE call") };
+        spec.state_dirs().iter().map(|m| (0..n_eta).filter(|&k| m.has(k)).collect()).collect()
+    }
+
+    /// A dose adds the directions of its own compartment and amount, and the states it does not
+    /// touch stay pruned across the dose boundary (each segment's masks follow the actual reach,
+    /// not the union of the earlier segments'). Mutation: the loop outputs taking the union of
+    /// the call's inputs (the old walk) makes every later state carry both directions.
+    #[test]
+    fn a_dose_adds_only_its_compartments_directions_to_later_segments() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        for m in METHODS {
+            let plain = dosed(m, false);
+            for call in 0..3 {
+                assert_eq!(
+                    dirs_of_call(&plain, call, 2),
+                    vec![vec![0], vec![1]],
+                    "{m:?} segment {call}"
+                );
+            }
+            let with_eta = dosed(m, true);
+            assert_eq!(dirs_of_call(&with_eta, 0, 2), vec![vec![0], vec![1]], "{m:?}");
+            for call in 1..3 {
+                assert_eq!(
+                    dirs_of_call(&with_eta, call, 2),
+                    vec![vec![0, 1], vec![1]],
+                    "{m:?} segment {call}"
+                );
+            }
+        }
+    }
+
+    /// The per-segment masks give the unpruned kernels' lanes and gradients bit for bit.
+    #[test]
+    fn a_dosed_subject_matches_the_unpruned_kernels() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let packed = Layout { m: 3, ..first };
+        for m in METHODS {
+            for lay in [first, packed] {
+                let run = |prune: bool| {
+                    NO_PRUNE.with(|f| f.set(!prune));
+                    let rec = dosed(m, true);
+                    NO_PRUNE.with(|f| f.set(false));
+                    lanes_and_grads(rec, lay, 2)
+                };
+                assert_eq!(run(false), run(true), "{m:?} {lay:?}");
+            }
+        }
+    }
+
+    /// The bytes of the saved lanes a logged forward of `rec` keeps at `lay`.
+    fn log_lane_bytes(rec: Recording, lay: Layout) -> usize {
+        use super::super::CallLog;
+        let plan = rec.plan(lay, 2, 0).expect("plans");
+        let l = lay.lanes();
+        let mut u = vec![0.0; 2 * l];
+        for k in 0..2 {
+            u[k * l] = 0.1;
+            u[k * l + 1 + k] = 1.0;
+        }
+        let fwd = plan.forward_kept(lay, &u, &[]).expect("runs");
+        fwd.logs.iter().map(|c| if let CallLog::Ode(lg) = c { lg.lane_bytes() } else { 0 }).sum()
+    }
+
+    /// A log keeps the lanes its readers can read: where a state carries one direction of two,
+    /// the saved slots hold that lane and the value, not every lane. The same fixture's reverse
+    /// replays them bit for bit against the full log (asserted in every replay of a test
+    /// build), and the pruned log is smaller than the unpruned one at the first-order and the
+    /// packed second-order layout. Mutation: a log keeping every lane gives equal bytes.
+    #[test]
+    fn a_pruned_run_keeps_only_the_live_lanes_in_its_log() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        for m in METHODS {
+            for lay in [first, Layout { m: 3, ..first }] {
+                let run = |prune: bool| {
+                    NO_PRUNE.with(|f| f.set(!prune));
+                    let rec = chain_full(&[0, 1, 2], false, false, 1, m);
+                    let again = chain_full(&[0, 1, 2], false, false, 1, m);
+                    NO_PRUNE.with(|f| f.set(false));
+                    (log_lane_bytes(again, lay), lanes_and_grads(rec, lay, 2))
+                };
+                let (dense, pruned) = (run(false), run(true));
+                assert_eq!(dense.1, pruned.1, "{m:?} {lay:?}");
+                assert!(pruned.0 < dense.0, "{m:?} {lay:?}: {} vs {}", pruned.0, dense.0);
+                eprintln!("log lanes {m:?} {lay:?}: {} -> {} bytes", dense.0, pruned.0);
+            }
+        }
     }
 
     #[test]
