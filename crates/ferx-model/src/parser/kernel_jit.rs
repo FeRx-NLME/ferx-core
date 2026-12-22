@@ -3670,6 +3670,8 @@ pub fn compile_guarded(queued: &std::sync::atomic::AtomicBool, compile: impl FnO
 /// instructions at 512, 23.9G at 128 and 16 alike, against 23.4G before the cold tier changed.
 pub const TIER1_CALLS: usize = 128;
 pub const TIER2_CALLS: usize = 4096;
+/// Each this many instructions of a kernel add [`TIER1_CALLS`] to its first promotion point.
+pub const TIER1_SCALE_INSTS: usize = 8192;
 
 pub const TIER3_CALLS: usize = 1 << 16;
 /// The largest kernel the backtracking allocator compiles in linear time (measured: 3 µs per
@@ -3768,6 +3770,25 @@ impl Tiered {
         }
     }
 
+    /// The call count that promotes this kernel to the first compiled tier: [`TIER1_CALLS`] for
+    /// a small kernel, more as it grows by [`TIER1_SCALE_INSTS`]. The break-even above is
+    /// size-free, but a kernel of tens of thousands of instructions is compiled once per subject
+    /// and run a few hundred times in a whole fit, so the compile is never repaid: measured on
+    /// AGQ fits (4 effects, 15 subjects, 4 threads, user time), with the tier off against 128
+    /// calls, closed-form n_agq=5 (kernels to 617k instructions) 7.5 s -> 4.5 s, ODE n_agq=5
+    /// 22.3 s -> 17.5 s, ODE n_agq=3 4.1 s -> 3.7 s, and no change on FOCEI (kernels under 5k).
+    #[inline]
+    fn tier1_calls(&self) -> usize {
+        TIER1_CALLS * (1 + self.n_insts / TIER1_SCALE_INSTS)
+    }
+
+    /// [`Self::tier1_calls`]' scaling applied to the second tier's point, so a large kernel
+    /// does not skip to the optimizing compile.
+    #[inline]
+    fn tier2_calls(&self) -> usize {
+        TIER2_CALLS * (1 + self.n_insts / TIER1_SCALE_INSTS)
+    }
+
     /// Count `k` calls, promoting at each tier's point crossed. The count is a plain load
     /// and store, not a locked add — a lost update between threads only delays a promotion
     /// — and each tier is compiled once (`Self::tier`).
@@ -3781,7 +3802,8 @@ impl Tiered {
         self.calls.store(n1, Relaxed);
         // Only a call that crosses a tier's point promotes: between them nothing changes, and
         // the shared `want` stays untouched.
-        if [TIER1_CALLS, TIER2_CALLS, TIER3_CALLS].iter().any(|&t| n0 < t && n1 >= t) {
+        if [self.tier1_calls(), self.tier2_calls(), TIER3_CALLS].iter().any(|&t| n0 < t && n1 >= t)
+        {
             self.promote_to(n1);
         }
     }
@@ -3791,10 +3813,12 @@ impl Tiered {
     fn promote_to(&self, n: usize) {
         let want = if n >= TIER3_CALLS && self.n_insts <= TIER3_MAX_INSTS {
             3
-        } else if n >= TIER2_CALLS {
+        } else if n >= self.tier2_calls() {
             2
-        } else {
+        } else if n >= self.tier1_calls() {
             1
+        } else {
+            return;
         };
         if want <= self.want.fetch_max(want, Relaxed) {
             return;
@@ -4030,6 +4054,16 @@ pub struct ChunkProgram {
     n_in: usize,
     /// Per layout, sweep and — at the directional layout — direction order ([`Plan::th_rank`]).
     compiled: Mutex<HashMap<(Layout, Sweep, Option<Rank>), Option<Arc<Tiered>>>>,
+    /// This program cut to a subset of its outputs ([`Self::restrict`]), per subset.
+    restricted: Mutex<HashMap<Vec<usize>, Option<Arc<Restricted>>>>,
+}
+
+/// A chunk program cut to the outputs one seed set reads: only the instructions in those
+/// outputs' backward cone (every other input and temporary is never loaded or computed), and
+/// which of the chunk's inputs the cut still reads.
+pub struct Restricted {
+    prog: Arc<ChunkProgram>,
+    used: Vec<bool>,
 }
 
 /// The directional layout's direction order: `rank[k]` is η `k`'s direction ([`Plan::th_rank`]).
@@ -4072,6 +4106,84 @@ pub fn resolve_gates(code: &[Flat], n_regs: usize, g: usize) -> Option<Vec<Flat>
 }
 
 impl ChunkProgram {
+    /// This program keeping only the outputs `keep` (positions in its output list, ascending),
+    /// renumbered in that order, and the instructions in their backward cone: a reverse of the
+    /// cut seeded on those outputs is the full reverse's with every other output's seed zero,
+    /// bit for bit (every kept instruction runs as it did), minus the work that seed set never
+    /// reaches. `None` where the program has an effect the cone would not see (a host call or
+    /// a loop). Built once per subset.
+    fn restrict(&self, keep: &[usize]) -> Option<Arc<Restricted>> {
+        let mut m = self.restricted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(r) = m.get(keep) {
+            return r.clone();
+        }
+        let r = self.cut(keep).map(Arc::new);
+        m.insert(keep.to_vec(), r.clone());
+        r
+    }
+
+    fn cut(&self, keep: &[usize]) -> Option<Restricted> {
+        let rank = |state: u32| keep.binary_search(&(state as usize)).ok();
+        let mut live = vec![false; self.n_regs];
+        let mut kept = vec![false; self.code.len()];
+        for (i, f) in self.code.iter().enumerate().rev() {
+            match *f {
+                Flat::Host { .. }
+                | Flat::HostArg { .. }
+                | Flat::HostOut { .. }
+                | Flat::Loop { .. }
+                | Flat::LoopArg { .. }
+                | Flat::LoopOut { .. }
+                | Flat::Branch { .. }
+                | Flat::Jump { .. }
+                | Flat::Move { .. } => return None,
+                Flat::Deriv { state, a } => {
+                    if rank(state).is_some() {
+                        kept[i] = true;
+                        live[a as usize] = true;
+                    }
+                }
+                _ => {
+                    if def(f).is_some_and(|d| live[d as usize]) {
+                        kept[i] = true;
+                        for a in uses(f).into_iter().flatten() {
+                            live[a as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+        let mut used = vec![false; self.n_in];
+        let mut code = Vec::with_capacity(self.code.len());
+        for (f, k) in self.code.iter().zip(kept) {
+            if !k {
+                continue;
+            }
+            match *f {
+                Flat::LoadState { i, .. } => {
+                    used[i as usize] = true;
+                    code.push(*f);
+                }
+                Flat::Deriv { state, a } => {
+                    code.push(Flat::Deriv { state: rank(state)? as u32, a });
+                }
+                _ => code.push(*f),
+            }
+        }
+        code.shrink_to_fit();
+        Some(Restricted {
+            prog: Arc::new(ChunkProgram {
+                code,
+                n_regs: self.n_regs,
+                spec: self.spec.clone(),
+                n_in: self.n_in,
+                compiled: Mutex::new(HashMap::new()),
+                restricted: Mutex::new(HashMap::new()),
+            }),
+            used,
+        })
+    }
+
     /// The kernel over `layout` for `sweep` (built on first use); at the directional layout in
     /// η's own order.
     fn get(&self, layout: Layout, sweep: Sweep) -> Option<Arc<Tiered>> {
@@ -4401,6 +4513,10 @@ pub struct Plan {
     /// does not: a freed plan's address is reused, so a kept forward ([`Kept`]) keyed by it could
     /// be adopted by an unrelated plan whose inputs happen to match (ABA, #2786 review #7).
     serial: u64,
+    /// The plan restricted to a subset of its outputs ([`Plan::restrict`]), per subset.
+    subs: Mutex<Vec<(Vec<usize>, Option<Arc<Plan>>)>>,
+    /// The plan this one was cut from, by serial: a forward of that plan serves its reverse.
+    sub_of: Option<u64>,
 }
 
 /// A fresh `Plan::serial`.
@@ -4484,6 +4600,7 @@ pub fn build_chunk(
                 spec,
                 n_in: ins.len(),
                 compiled: Mutex::new(HashMap::new()),
+                restricted: Mutex::new(HashMap::new()),
             });
             let bucket = cache.entry(key).or_default();
             bucket.retain(|w| w.strong_count() > 0);
@@ -4917,6 +5034,8 @@ impl Recording {
             ode_override: self.ode.then(crate::ode::solver::current_ode_override),
             declined: self.declined,
             serial: next_serial(),
+            subs: Mutex::new(Vec::new()),
+            sub_of: None,
         }
     }
 
@@ -5192,6 +5311,8 @@ impl Recording {
             ode_override: None,
             declined: 0,
             serial: next_serial(),
+            subs: Mutex::new(Vec::new()),
+            sub_of: None,
         };
         Some((plan, src))
     }
@@ -6599,6 +6720,112 @@ impl Plan {
         self.sweep_back(f, layout, Sweep::Reverse, seeds, u_bar, p_bar, du_bar)
     }
 
+    /// [`Self::reverse_from`] for the outputs `keep` (positions in the plan's output list,
+    /// ascending) alone: `du_bar` holds one block of `keep.len() × lanes` per seed. Each seed
+    /// is the full reverse's with every other output's adjoint zero, bit for bit, but runs only
+    /// the instructions in `keep`'s backward cone ([`Self::restrict`]), and the forward prefix
+    /// it recomputes is the cone's. `None`, running nothing, where the plan has no such cut (a
+    /// loop call, a host call): the caller reverses the whole plan.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reverse_subset_from(
+        &self, keep: &[usize], f: &Fwd, layout: Layout, seeds: usize, u_bar: &mut [f64],
+        p_bar: &mut [f64], du_bar: &[f64],
+    ) -> Option<bool> {
+        // A cut would rank its own directions, not the forward's: no directional cuts.
+        debug_assert!(!layout.th, "a cut reverse at the directional layout");
+        let sub = self.restrict(keep)?;
+        Some(sub.sweep_back_of(self, f, layout, Sweep::Reverse, seeds, u_bar, p_bar, du_bar))
+    }
+
+    /// This plan cut to the outputs `keep` (`ChunkProgram::restrict` per chunk, the calls
+    /// that reach none of them dropped): the same slots, so a forward of this plan is its
+    /// forward too, but a reverse runs only the cone. Reverse-only: no guard, no loop calls.
+    /// Built once per subset.
+    pub fn restrict(&self, keep: &[usize]) -> Option<Arc<Plan>> {
+        if let Some((_, p)) = self
+            .subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(k, _)| k == keep)
+        {
+            return p.clone();
+        }
+        let p = self.cut(keep).map(Arc::new);
+        self.subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((keep.to_vec(), p.clone()));
+        p
+    }
+
+    /// The instructions this plan's chunks hold (a test counts what a cut drops).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn n_insts(&self) -> usize {
+        self.calls
+            .iter()
+            .map(|c| match c {
+                Call::Chunk { prog, .. } => prog.code.len(),
+                Call::Loop { .. } => 0,
+            })
+            .sum()
+    }
+
+    fn cut(&self, keep: &[usize]) -> Option<Plan> {
+        if !self.chunky || self.sub_of.is_some() || keep.windows(2).any(|w| w[0] >= w[1]) {
+            return None;
+        }
+        let mut need = vec![false; self.n_slots];
+        for &k in keep {
+            need[*self.outs.get(k)? as usize] = true;
+        }
+        let mut calls: Vec<Call> = Vec::new();
+        for c in self.calls.iter().rev() {
+            let Call::Chunk { prog, idx, lits, .. } = c else {
+                return None;
+            };
+            let n_in = prog.n_in;
+            let reads: Vec<usize> =
+                (0..idx.len() - n_in).filter(|&j| need[idx[n_in + j] as usize]).collect();
+            if reads.is_empty() {
+                continue;
+            }
+            let r = prog.restrict(&reads)?;
+            let mut nidx: Vec<u32> = idx[..n_in].to_vec();
+            nidx.extend(reads.iter().map(|&j| idx[n_in + j]));
+            for (i, &u) in r.used.iter().enumerate() {
+                if u {
+                    need[idx[i] as usize] = true;
+                }
+            }
+            calls.push(Call::Chunk {
+                prog: r.prog.clone(),
+                idx: nidx.into_boxed_slice(),
+                lits: lits.clone(),
+                guard: None,
+            });
+        }
+        calls.reverse();
+        Some(Plan {
+            calls,
+            n_slots: self.n_slots,
+            layout: self.layout,
+            lanes: self.lanes,
+            n_eta: self.n_eta,
+            n_theta: self.n_theta,
+            outs: keep.iter().map(|&k| self.outs[k]).collect(),
+            guard: None,
+            chunky: true,
+            resolved: Default::default(),
+            ode_override: None,
+            declined: 0,
+            serial: next_serial(),
+            th_rank: OnceLock::new(),
+            subs: Mutex::new(Vec::new()),
+            sub_of: Some(self.serial),
+        })
+    }
+
     /// Forward over reverse (#2980): one reverse sweep of a kept forward at the tangent layout
     /// `f.layout`, carrying the tangents of every adjoint along the layout's directions. `du_bar`,
     /// `u_bar` and `p_bar` are laid out as the forward's lanes: per location the base lanes'
@@ -6615,6 +6842,18 @@ impl Plan {
         self.sweep_back(f, f.layout, sweep, seeds, u_bar, p_bar, du_bar)
     }
 
+    /// [`Self::sweep_back`] of a cut ([`Self::restrict`]) over `owner`'s kept forward.
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_back_of(
+        &self, owner: &Plan, f: &Fwd, layout: Layout, sweep: Sweep, seeds: usize,
+        u_bar: &mut [f64], p_bar: &mut [f64], du_bar: &[f64],
+    ) -> bool {
+        if self.sub_of != Some(owner.serial) || f.plan != owner as *const Plan as usize {
+            return false;
+        }
+        self.sweep_back_from(f, layout, sweep, seeds, u_bar, p_bar, du_bar)
+    }
+
     /// [`Self::reverse_from`] and [`Self::reverse_tangent_from`]: the same buffers and the same
     /// walk back through the calls, the chunks' kernels and the loops' bodies those of `sweep`.
     #[allow(clippy::too_many_arguments)]
@@ -6622,7 +6861,18 @@ impl Plan {
         &self, f: &Fwd, layout: Layout, sweep: Sweep, seeds: usize, u_bar: &mut [f64],
         p_bar: &mut [f64], du_bar: &[f64],
     ) -> bool {
-        if f.plan != self as *const Plan as usize || !prefix_layout(layout, f.layout) {
+        if f.plan != self as *const Plan as usize {
+            return false;
+        }
+        self.sweep_back_from(f, layout, sweep, seeds, u_bar, p_bar, du_bar)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_back_from(
+        &self, f: &Fwd, layout: Layout, sweep: Sweep, seeds: usize, u_bar: &mut [f64],
+        p_bar: &mut [f64], du_bar: &[f64],
+    ) -> bool {
+        if !prefix_layout(layout, f.layout) {
             return false;
         }
         let Some(rev) = self.fns(layout, sweep) else {
@@ -7578,6 +7828,27 @@ mod seg_tests {
         let mut small = sum_func(l);
         small.insts.truncate(SEG_MIN_INSTS);
         assert!(SegPlan::new(&small, false, 0).is_none());
+    }
+
+    /// A kernel's first compiled tier is reached later the larger it is, the second with it
+    /// (a large kernel is not compiled for the optimizer's tier before its first): a small one
+    /// keeps the calibrated points, bit for bit. Mutation: drop the scaling in either point and
+    /// the large kernel's assertions fail; scale the small one and the first does.
+    #[test]
+    fn a_large_kernels_tier_points_scale_with_its_size() {
+        let l = layout().lanes();
+        let small = Tiered::new(sum_func_n(8, l), layout(), 8, false, 0);
+        assert!(small.n_insts < TIER1_SCALE_INSTS);
+        assert_eq!((small.tier1_calls(), small.tier2_calls()), (TIER1_CALLS, TIER2_CALLS));
+        let big = Tiered::new(sum_func_n(M, l), layout(), M, false, 0);
+        let k = 1 + big.n_insts / TIER1_SCALE_INSTS;
+        assert!(k > 1, "fixture: {} instructions", big.n_insts);
+        assert_eq!((big.tier1_calls(), big.tier2_calls()), (TIER1_CALLS * k, TIER2_CALLS * k));
+        // The calls: none promote below the point, the first tier at it.
+        big.count(TIER1_CALLS * k - 1);
+        assert_eq!(big.want.load(Relaxed), 0);
+        big.count(1);
+        assert_eq!(big.want.load(Relaxed), 1);
     }
 
     #[test]

@@ -105,6 +105,49 @@ impl KernelRun {
         Some(p.chunks_exact(nt).take(seeds.len()).map(<[f64]>::to_vec).collect())
     }
 
+    /// [`Self::reverse_values`] over the outputs `keep` alone (ascending; each row of `coefs`
+    /// one coefficient per kept output): bit for bit the full reverse with every other
+    /// output's coefficient zero, but each seed runs only the kept outputs' backward cone
+    /// ([`kj::Plan::restrict`]). A plan with no such cut reverses whole.
+    pub(super) fn reverse_values_of(
+        &self, keep: &[usize], coefs: &[Vec<f64>],
+    ) -> Option<Vec<Vec<f64>>> {
+        debug_assert_eq!(self.layout.lanes(), 1);
+        if coefs.iter().any(|c| c.len() != keep.len()) {
+            return None;
+        }
+        let rows = coefs.len();
+        let flat: Vec<f64> = coefs.concat();
+        let mut p_bar = kj::Buf::new(rows * self.n_in);
+        match self.plan.reverse_subset_from(
+            keep,
+            &self.fwd,
+            self.layout,
+            rows,
+            &mut [],
+            &mut p_bar,
+            &flat,
+        ) {
+            Some(true) => {}
+            Some(false) => return None,
+            None => {
+                let full: Vec<Vec<f64>> = coefs
+                    .iter()
+                    .map(|c| {
+                        let mut v = vec![0.0; self.n_out];
+                        for (&k, &x) in keep.iter().zip(c) {
+                            v[k] = x;
+                        }
+                        v
+                    })
+                    .collect();
+                return self.reverse_values(&full);
+            }
+        }
+        p_bar.iter().all(|v| v.is_finite()).then_some(())?;
+        Some(p_bar.chunks_exact(self.n_in.max(1)).take(rows).map(<[f64]>::to_vec).collect())
+    }
+
     /// [`Self::reverse`] at the value layout with one seed per output combination: per row
     /// `c`, `Σ_o c[o]·∂out_o/∂leaf` for every leaf.
     pub(super) fn reverse_values(&self, coefs: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
@@ -318,6 +361,86 @@ pub mod tests {
             assert_eq!(g, vec![x[1], x[0], x[2].exp()], "gradient at {x:?}");
         }
     }
+    /// A reverse of a cut of the plan is the whole reverse with the other outputs' seeds zero,
+    /// bit for bit, and the cut holds fewer instructions: `o₀ = x₀·x₁ + exp(x₂)`, `o₁ = sin(x₁)·x₃`,
+    /// `o₂ = x₀·x₃` share leaves but not their cones. Mutation: drop an instruction of the
+    /// cone in `ChunkProgram::cut` (e.g. skip a live `uses` operand) -> a gradient differs; keep
+    /// every instruction -> the cut is no smaller.
+    #[test]
+    fn a_cut_reverse_is_the_whole_reverse_with_zero_seeds() {
+        use crate::sens::num::PkNum;
+        let (model, subject) = (test_model(), Subject::default());
+        let f = |lv: &[kj::Tr]| {
+            Some(vec![lv[0] * lv[1] + lv[2].exp(), lv[1].sin() * lv[3], lv[0] * lv[3]])
+        };
+        let x = [0.7, -1.3, 0.4, 2.1];
+        let r = kernel_run(&model, &subject, variant_of(&0x4e_0010u32), Layout::F64, &x, 3, &f)
+            .expect("runs");
+        let whole = r.plan().n_insts();
+        for keep in [vec![0], vec![1], vec![2], vec![1, 2], vec![0, 2], vec![0, 1, 2]] {
+            let coefs: Vec<Vec<f64>> = (0..keep.len())
+                .map(|row| (0..keep.len()).map(|c| if c == row { 1.0 } else { 0.5 }).collect())
+                .collect();
+            let padded: Vec<Vec<f64>> = coefs
+                .iter()
+                .map(|c| {
+                    let mut v = vec![0.0; 3];
+                    for (&k, &w) in keep.iter().zip(c) {
+                        v[k] = w;
+                    }
+                    v
+                })
+                .collect();
+            let want = r.reverse_values(&padded).expect("whole reverse");
+            let got = r.reverse_values_of(&keep, &coefs).expect("cut reverse");
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(&want) {
+                assert!(
+                    g.iter().zip(w).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "keep {keep:?}: {g:?} vs {w:?}"
+                );
+            }
+            let cut = r.plan().restrict(&keep).expect("a straight-line plan has a cut");
+            // Beside the other outputs' `Deriv`s, which any cut drops, it drops their cones.
+            if keep.len() < 3 {
+                assert!(
+                    cut.n_insts() + (3 - keep.len()) < whole,
+                    "keep {keep:?}: {} of {whole} instructions, the cones of the others stay",
+                    cut.n_insts()
+                );
+            }
+        }
+        // A cut that is not ascending has none: the whole plan reverses, to the same bits.
+        let got = r.reverse_values_of(&[2, 0], &[vec![1.0, 0.5]]).expect("falls back");
+        let want = r.reverse_values(&[vec![0.5, 0.0, 1.0]]).expect("whole reverse");
+        assert_eq!(got, want);
+    }
+
+    /// A reverse that fails (a non-finite adjoint) leaves the plan and its cuts usable: the next
+    /// reverse of the same cut, of another, and of the whole plan give the whole reverse's
+    /// bits. `o₁ = x₁·x₂` at `x₂ = 10³⁰⁸` overflows to an infinite adjoint under a seed of
+    /// `10¹⁰`, and not under a seed of one. Mutation: cache the failed cut's result (or poison
+    /// the plan) in `reverse_values_of` -> the later calls return `None`.
+    #[test]
+    fn a_failed_cut_reverse_leaves_the_plan_usable() {
+        let (model, subject) = (test_model(), Subject::default());
+        let f = |lv: &[kj::Tr]| Some(vec![lv[0] * lv[0], lv[1] * lv[2]]);
+        let x = [3.0, 1.0, 1e308];
+        let r = kernel_run(&model, &subject, variant_of(&0x4e_0011u32), Layout::F64, &x, 2, &f)
+            .expect("runs");
+        assert!(r.reverse_values_of(&[1], &[vec![1e10]]).is_none(), "non-finite adjoint");
+        assert!(r.reverse_values(&[vec![0.0, 1e10]]).is_none(), "the whole plan fails alike");
+        let good = r.reverse_values_of(&[0], &[vec![1.0]]).expect("the other cut reverses");
+        assert_eq!(good, vec![vec![6.0, 0.0, 0.0]]);
+        assert!(
+            r.reverse_values_of(&[1], &[vec![1e10]]).is_none(),
+            "and the failing one fails again"
+        );
+        let one = r.reverse_values_of(&[1], &[vec![1.0]]).expect("a finite seed reverses");
+        assert_eq!(one, r.reverse_values(&[vec![0.0, 1.0]]).expect("whole reverse"));
+        assert_eq!(one, vec![vec![0.0, 1e308, 1.0]]);
+    }
+
     fn test_model() -> CompiledModel {
         crate::parser::model_parser::parse_model_string(
             "[parameters]\n  theta TCL(1.0, 0.01, 10.0)\n  theta TV(10.0, 1.0, 100.0)\n  \
