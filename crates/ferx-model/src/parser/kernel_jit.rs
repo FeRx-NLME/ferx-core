@@ -5352,6 +5352,20 @@ fn gather_slots(buf: &[f64], slots: &[u32], l: usize, dst: &mut Vec<f64>) {
     }
 }
 
+/// Add `src` (the lanes of `slots`, `l` each, in order) to the slots in `buf`, run by run
+/// ([`gather_slots`]).
+fn add_slots(src: &[f64], slots: &[u32], l: usize, buf: &mut [f64]) {
+    let mut k = 0;
+    while k < slots.len() {
+        let (s, e) = (slots[k] as usize, run_end(slots, k));
+        let (y, x) = (&mut buf[s * l..(s + e - k) * l], &src[k * l..e * l]);
+        for i in 0..y.len() {
+            y[i] += x[i];
+        }
+        k = e;
+    }
+}
+
 /// Write `src` (the lanes of `slots`, `l` each, in order) to the slots in `buf`: a run of
 /// consecutive slots as one copy ([`gather_slots`]'s inverse).
 fn scatter_slots(src: &[f64], slots: &[u32], l: usize, buf: &mut [f64]) {
@@ -6365,14 +6379,16 @@ impl Plan {
                             (CallKind::Repeat(_), Kern::Repeat(rp), CallLog::Fixed(Some(fl))) => {
                                 rp.run_rev(lt, Sweep::TangentReverse, fl, 1, &out_adj, &mut in_adj)
                             }
-                            (CallKind::Mat(_), Kern::Mat(m), CallLog::Fixed(_)) => m.run_rev(
-                                lt,
-                                Sweep::TangentReverse,
-                                &inputs,
-                                1,
-                                &out_adj,
-                                &mut in_adj,
-                            ),
+                            (CallKind::Mat(_), Kern::Mat(m), CallLog::Fixed(_)) => {
+                                let mut x = Vec::with_capacity(outs.len() * w);
+                                for &o in outs {
+                                    let o = o as usize;
+                                    x.extend_from_slice(&sh[o * l..(o + 1) * l]);
+                                    x.extend_from_slice(&tsd[o * l..(o + 1) * l]);
+                                }
+                                let sweep = Sweep::TangentReverse;
+                                m.run_rev(lt, sweep, &inputs, &x, 1, &out_adj, &mut in_adj)
+                            }
                             _ => false,
                         };
                         if !ok {
@@ -6963,7 +6979,19 @@ impl Plan {
                                 rp.run_rev(layout, sweep, fl, seeds, &out_adj, &mut in_adj)
                             }
                             (CallKind::Mat(_), Kern::Mat(m), CallLog::Fixed(_)) => {
-                                m.run_rev(layout, sweep, &inputs, seeds, &out_adj, &mut in_adj)
+                                let mut x = take(0);
+                                gather_slots(&buf, outs, l, &mut x);
+                                let ok = m.run_rev(
+                                    layout,
+                                    sweep,
+                                    &inputs,
+                                    &x,
+                                    seeds,
+                                    &out_adj,
+                                    &mut in_adj,
+                                );
+                                give(x);
+                                ok
                             }
                             _ => false,
                         };
@@ -6974,12 +7002,8 @@ impl Plan {
                             return false;
                         }
                         for sd in 0..seeds {
-                            for (j, &a) in args.iter().enumerate() {
-                                for x in 0..l {
-                                    adj[sd * need + a as usize * l + x] +=
-                                        in_adj[(sd * args.len() + j) * l + x];
-                                }
-                            }
+                            let w = args.len() * l;
+                            add_slots(&in_adj[sd * w..][..w], args, l, &mut adj[sd * need..]);
                         }
                         give(in_adj);
                     }
