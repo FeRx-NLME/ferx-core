@@ -4062,7 +4062,7 @@ pub enum Sweep {
     Curvature,
     /// [`Sweep::Reverse`] and [`Sweep::Curvature`] of one first-order forward in one walk, as
     /// two seeds: the kernels run both reverses on one recomputed forward
-    /// ([`ir::join_reverses`]), and an ODE run's log is regenerated once
+    /// (`ir::join_reverses`), and an ODE run's log is regenerated once
     /// ([`Plan::reverse_gradient_from`]).
     Gradient,
     /// The forward at a base layout and, per seed, its tangent along that seed's input
