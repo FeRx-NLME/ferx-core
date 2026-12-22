@@ -12151,8 +12151,10 @@ fn the_outer_gradient_adopts_the_inner_solves_last_forward_bitwise() {
 /// Every closed-form class the objective's plan route serves is the native predictor's bits:
 /// multi-dose, LTBS, a bolus and an infusion on a two-compartment model with a correlated block,
 /// a time-varying covariate, an estimated bioavailability under a rate-defined dose, and a
-/// steady-state dose, each at η = 0 and at two moved points. The lagged models are the straddle:
-/// the plan serves them but a few ulp off the native walk, so they are not routed.
+/// steady-state dose, a reset, and an infusion past an oral model's depot, each at η = 0 and at
+/// two moved points; and with an estimated lag on those, on transit and inverse-Gaussian
+/// absorption and along a time-varying covariate. Both sides pick their engine by
+/// `closed_form_walks`; with their own rules they were up to 74 ulp apart.
 #[test]
 fn plan_values_are_bit_equal_across_the_closed_form_classes() {
     let dose = |t, amt, cmt, rate, ss, ii| DoseEvent::new(t, amt, cmt, rate, ss, ii);
@@ -12165,37 +12167,152 @@ fn plan_values_are_bit_equal_across_the_closed_form_classes() {
         ONE_CPT_ORAL_LAG_LTBS.replace("log(DV) ~ additive(ADD_ERR)", "DV ~ additive(ADD_ERR)");
     let ltbs_only =
         ONE_CPT_ORAL.replace("DV ~ proportional(PROP_ERR)", "log(DV) ~ additive(PROP_ERR)");
-    let cases: Vec<(&str, &str, Option<Vec<DoseEvent>>, bool)> = vec![
-        ("oral", ONE_CPT_ORAL, Some(two.clone()), true),
-        ("lag+ltbs", ONE_CPT_ORAL_LAG_LTBS, Some(two.clone()), false),
-        ("lag", &lag_only, Some(two.clone()), false),
-        ("ltbs", &ltbs_only, Some(two.clone()), true),
-        ("2cpt bolus", TWO_CPT_IV_COMBINED, Some(two.clone()), true),
-        ("2cpt infusion", TWO_CPT_IV_COMBINED, Some(infusion.clone()), true),
-        ("tv covariate", CF_TVCOV, None, true),
-        ("F + rate", CF_ORAL_F, Some(infusion), true),
-        ("steady state", ONE_CPT_ORAL, Some(steady), true),
+    let lagged = |src: &str| {
+        src.replace(
+            "[individual_parameters]",
+            "  theta TVLAG(0.4, 0.01, 5.0)\n[individual_parameters]\n  ALAG = TVLAG",
+        )
+        .replace("cl=CL,", "lagtime=ALAG, cl=CL,")
+    };
+    let (lag_tv, lag_inf) = (lagged(CF_TVCOV), lagged(TWO_CPT_IV_COMBINED));
+    let lag_f =
+        lag_inf.replace("cl=CL,", "f=FB, cl=CL,").replace("  Q = TVQ", "  FB = 0.7\n  Q = TVQ");
+    let absorbing = |pk: &str, slots: &str| {
+        lagged(ONE_CPT_ORAL)
+            .replace("pk one_cpt_oral(lagtime=ALAG, cl=CL, v=V, ka=KA", pk)
+            .replace("[structural_model]", &format!("{slots}\n[structural_model]"))
+    };
+    let transit = absorbing(
+        "pk one_cpt_transit(lagtime=ALAG, cl=CL, v=V, n=NTR, mtt=MTT",
+        "  NTR = 3.0\n  MTT = 1.5",
+    );
+    let ig = absorbing(
+        "pk one_cpt_ig(lagtime=ALAG, cl=CL, v=V, mat=MAT, cv2=CV2",
+        "  MAT = 1.5\n  CV2 = 0.4",
+    );
+    // An infusion into an oral model's central compartment, which takes neither `F` nor the lag.
+    let mixed = vec![dose(0.0, 100.0, 1, 0.0, false, 0.0), dose(8.0, 100.0, 2, 20.0, false, 0.0)];
+    let cases: Vec<(&str, &str, Option<Vec<DoseEvent>>)> = vec![
+        ("oral", ONE_CPT_ORAL, Some(two.clone())),
+        ("lag+ltbs", ONE_CPT_ORAL_LAG_LTBS, Some(two.clone())),
+        ("lag", &lag_only, Some(two.clone())),
+        ("lag, steady state", &lag_only, Some(steady.clone())),
+        ("lag, infusion", &lag_inf, Some(infusion.clone())),
+        ("lag, tv covariate", &lag_tv, None),
+        ("lag, central infusion", &lag_only, Some(mixed.clone())),
+        ("lag, F + rate", &lag_f, Some(infusion.clone())),
+        ("lag, transit", &transit, Some(two.clone())),
+        ("lag, inverse Gaussian", &ig, Some(two.clone())),
+        ("lag, reset", &lag_only, Some(two.clone())),
+        ("reset", ONE_CPT_ORAL, Some(two.clone())),
+        ("reset, infusion", TWO_CPT_IV_COMBINED, Some(infusion.clone())),
+        ("reset, steady state", ONE_CPT_ORAL, Some(steady.clone())),
+        ("central infusion", ONE_CPT_ORAL, Some(mixed)),
+        ("ltbs", &ltbs_only, Some(two.clone())),
+        ("2cpt bolus", TWO_CPT_IV_COMBINED, Some(two.clone())),
+        ("2cpt infusion", TWO_CPT_IV_COMBINED, Some(infusion.clone())),
+        ("tv covariate", CF_TVCOV, None),
+        ("F + rate", CF_ORAL_F, Some(infusion)),
+        ("steady state", ONE_CPT_ORAL, Some(steady)),
     ];
-    for (label, src, doses, routed) in cases {
+    let mut off = Vec::new();
+    for (label, src, doses) in cases {
         let m = parse_model_string(src).unwrap();
         let n = m.n_eta;
-        let s = match doses {
+        let mut s = match doses {
             Some(d) => subject(&m, d, &times, &vec![0.05; n]),
             None => cf_tvcov_subject(&m),
         };
+        if label.contains("reset") {
+            s.reset_times = vec![10.0];
+        }
         let theta = moved_params(&m).theta;
         let native = |e: &[f64]| crate::pk::compute_predictions_with_tv(&m, &s, &theta, e);
         let etas =
             vec![vec![0.0; n], vec![0.1; n], (0..n).map(|k| 0.15 - 0.1 * k as f64).collect()];
-        let (served, worst) = plan_values_ulps(&m, &s, None, &etas, &native);
-        if routed {
-            assert!(served && worst == 0, "{label}: served {served}, {worst} ulp");
-        } else {
-            // The straddle: the lagged models are served by the plan but not bit-equal, so the
-            // route must keep them native.
-            assert!(worst > 0, "{label}: {worst} ulp; route it if it is equal");
-            assert!(!crate::stats::likelihood::plan_value_route(&m));
+        // The last point crosses a series boundary of the inverse-Gaussian kernel: its guard
+        // leaves that one to the native predictor.
+        let n_served = if label.contains("inverse Gaussian") { 2 } else { 3 };
+        let (served, worst) = plan_values_ulps(&m, &s, None, &etas[..n_served], &native);
+        if !(served && worst == 0 && crate::stats::likelihood::plan_value_route(&m)) {
+            off.push(format!("{label}: served {served}, {worst} ulp"));
         }
+    }
+    assert!(off.is_empty(), "{off:?}");
+}
+
+/// A plan recorded with an observation exactly at a lagged infusion's end is right at every lag
+/// it serves. The end was summed one way to pick the segment and another way in its guard, which could
+/// round to opposite sides of the observation: the plan then read a running infusion past its
+/// end (4.869 for 3.835 here), and the objective depended on the order of evaluation.
+#[test]
+fn a_plan_recorded_at_an_infusions_end_serves_no_wrong_segment() {
+    let src = TWO_CPT_IV_COMBINED
+        .replace(
+            "  sigma PROP_ERR",
+            "  theta TVLAG(0.2, 0.01, 5.0)\n  omega ETA_LAG ~ 0.09\n  sigma PROP_ERR",
+        )
+        .replace("  Q = TVQ", "  ALAG = TVLAG * exp(ETA_LAG)\n  Q = TVQ")
+        .replace("cl=CL,", "lagtime=ALAG, cl=CL,");
+    let m = parse_model_string(&src).unwrap();
+    let mut both_sums = 0;
+    // `(start, duration, lag, observation)`: the observation at the end by either grouping.
+    for (start, dur, lag, t) in [(0.6, 0.1, 0.2, 0.9), (0.6, 0.1, 0.7, 1.4)] {
+        let doses = vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(start, 100.0, 1, 100.0 / dur, false, 0.0),
+        ];
+        let runs = doses[1].duration;
+        both_sums += usize::from((start + runs) + lag != (start + lag) + runs);
+        let s = subject(&m, doses, &[t], &[0.0; 3]);
+        let mut theta = m.default_params.theta.clone();
+        *theta.last_mut().unwrap() = lag;
+        for eta_lag in [0.0, -0.3, -0.6] {
+            let eta = [0.0, 0.0, eta_lag];
+            let mut plan = Vec::new();
+            let served = plan_values(&m, &s, None, &theta, &eta, &mut plan);
+            assert!(served || eta_lag != 0.0, "the recording's own point is served");
+            if !served {
+                continue; // Its guard leaves the point to the native predictor.
+            }
+            let native = crate::pk::compute_predictions_with_tv(&m, &s, &theta, &eta);
+            assert_eq!(
+                plan[0].to_bits(),
+                native[0].to_bits(),
+                "lag {lag} η {eta_lag}: {plan:?} vs {native:?}"
+            );
+        }
+    }
+    assert!(both_sums > 0, "the two sums agree on every case: nothing to round apart");
+}
+
+/// A plan recorded while a steady-state infusion has yet to arrive serves no negative lag under
+/// which it has arrived ahead of its record (and the reverse).
+#[test]
+fn a_plan_guards_a_steady_state_infusion_ahead_of_its_record() {
+    let src = TWO_CPT_IV_COMBINED
+        .replace("  sigma PROP_ERR", "  omega ETA_LAG ~ 0.09\n  sigma PROP_ERR")
+        .replace("  Q = TVQ", "  ALAG = 0.2 + ETA_LAG\n  Q = TVQ")
+        .replace("cl=CL,", "lagtime=ALAG, cl=CL,");
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(12.0, 100.0, 1, 25.0, true, 12.0),
+    ];
+    for order in [[0.0, -2.0], [-2.0, 0.0]] {
+        let m = parse_model_string(&src).unwrap();
+        let s = subject(&m, doses.clone(), &[11.0], &[0.0; 3]);
+        let theta = &m.default_params.theta;
+        let mut read = Vec::new();
+        for eta_lag in order {
+            let eta = [0.0, 0.0, eta_lag];
+            let native = crate::pk::compute_predictions_with_tv(&m, &s, theta, &eta);
+            let mut plan = Vec::new();
+            if plan_values(&m, &s, None, theta, &eta, &mut plan) {
+                assert_eq!(plan[0].to_bits(), native[0].to_bits(), "{order:?} at {eta_lag}");
+            }
+            read.push(native[0]);
+        }
+        assert!((read[0] - read[1]).abs() > 0.5, "the train arrives between the two: {read:?}");
     }
 }
 

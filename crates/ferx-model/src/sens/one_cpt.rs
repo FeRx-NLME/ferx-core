@@ -316,6 +316,10 @@ pub fn mode_dose<T: PkNum>(dose: &DoseEvent, lam: T, t: T) -> T {
 /// (`N` depends on `t` only through its value, a locally-constant integer seeded as a
 /// constant) and the ended train decays geometrically.
 pub fn mode_infusion_ss<T: PkNum>(lam: T, r_v: T, dur: f64, ii: f64, t: T) -> T {
+    if dur == f64::INFINITY {
+        // Endless pulses reach no steady state (and would be summed one by one below).
+        return T::from_f64(f64::NAN);
+    }
     let (s, dd) = (ss_factor(lam, ii), T::from_f64(dur));
     let infused = r_v * dd * one_minus_exp_rel(lam * dd);
     if dur > ii {
