@@ -569,7 +569,7 @@ pub(super) fn record_segment(
     let mut out = vec![0.0; spec.n_out()];
     // No kernel for this segment is structural (the subject's); a run that fails on its values
     // is this point's.
-    let Some(kernels) = LoopKernels::resolve(&spec, Layout::F64, Sweep::Forward) else {
+    let Some(kernels) = LoopKernels::resolve(&spec, Layout::F64, Sweep::Forward, None) else {
         fail_subject("an ODE segment has no kernels");
         return entry_state(u0, saveat, interp_at);
     };
@@ -759,6 +759,18 @@ fn out_slots<'a>(b: &LoopBody, table: &'a [u32]) -> &'a [u32] {
     &table[at..at + b.n_out]
 }
 
+impl LoopSpec {
+    /// Every body's input structure (the bodies a directional layout's kernels fold:
+    /// [`super::Plan::th_rank`]).
+    pub(super) fn body_specs(&self) -> impl Iterator<Item = &[(DirMask, u16)]> {
+        self.methods
+            .iter()
+            .flat_map(|m| [&m.start, &m.step, &m.accept].into_iter().chain(&m.forced))
+            .chain(&self.jumps)
+            .map(|b| b.prog.spec.as_slice())
+    }
+}
+
 impl LoopKernels {
     /// Body `kind` of method `m` (0 start, 1 step, 2 accept, `4 + j` forced step `j`; 3 jump
     /// `m`) with carried region `r` current: the body, its kernel, its index table.
@@ -784,8 +796,10 @@ impl LoopKernels {
 
     /// The kernels at `layout` for `sweep` (the bodies' passes; the right-hand side and the
     /// switch functions are always the value forward).
-    pub fn resolve(spec: &LoopSpec, layout: Layout, sweep: Sweep) -> Option<Arc<LoopKernels>> {
-        let get = |b: &LoopBody| b.prog.get(layout, sweep);
+    pub fn resolve(
+        spec: &LoopSpec, layout: Layout, sweep: Sweep, rank: Option<&super::Rank>,
+    ) -> Option<Arc<LoopKernels>> {
+        let get = |b: &LoopBody| b.prog.get_ranked(layout, sweep, rank);
         let rhs_f64 = spec.rhs.prog.get(Layout::F64, Sweep::Forward)?;
         let methods = spec
             .methods
@@ -2627,8 +2641,9 @@ mod tests {
         let b = segment(2, 0.3, 5.0, &[1.0, 4.0]);
         let c = segment(3, 0.8, 3.0, &[0.7, 1.3]);
         let tan = Layout { n: 1, m: 0, th: false, wide: false, tan: 0 };
-        let r =
-            |s: &LoopSpec, l: Layout, sw: Sweep| LoopKernels::resolve(s, l, sw).expect("resolves");
+        let r = |s: &LoopSpec, l: Layout, sw: Sweep| {
+            LoopKernels::resolve(s, l, sw, None).expect("resolves")
+        };
         let a_val = r(&a, Layout::F64, Sweep::Forward);
         let a_tan = r(&a, tan, Sweep::Forward);
         let a_rev = r(&a, tan, Sweep::Reverse);
