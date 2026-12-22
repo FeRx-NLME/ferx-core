@@ -62,6 +62,13 @@
 //! -24.8866 and the `maxiter = 3` gap 16.40, so the two tests assert bands (±0.5 and ±0.2) that hold on
 //! both. A macOS intersection is still to be measured.
 //!
+//! **#3701: the tests assert the trap, not its digits.** The path to the trapped point follows the
+//! rounding of the first gradient: with `TVVMAX`'s start moved by at most 2e-15 relative, 8 fits each
+//! before and after #3701 put the probe's cold objective at -25.0 to -25.3, one of each 8 outside
+//! that (-27.2 before, -19.1 after), and the evaluation-27 objective with it. Every one of the 16
+//! trapped, restarted and ended at -43.186. So the tests bound how far the trapped point is from
+//! what the cold solve or the restart reaches, which no rounding closes, and quote no digits of it.
+//!
 //! **#2549: the two Tier-2 tests run with the warm-start predictor off.** #2549 starts every
 //! FOCE(I) inner solve at the mode predicted for the new point,
 //! `η̂ + (dη̂/dx)·Δx`, so a subject's start tracks the branch its mode is on instead of the
@@ -159,9 +166,8 @@ fn a_trapped_fit_is_restarted_to_the_lower_objective() {
             )
         });
     assert_eq!(notice.category, WarningCode::OptimizerHealth);
-    // The trapped basin, not a digit string: the cold objective moves in its sixth decimal
-    // with any rounding-level change to the gradient (-25.18 here, -24.89 on CI), while the basin it
-    // identifies sits 17.99 above the optimum (-43.1858) — over 30× the band.
+    // How far the trapped leg's cold objective is above the optimum, not its digits (#3701, module
+    // docs): 18.0 at -25.2, and 15.9 to 24.0 over the sixteen perturbed fits.
     let cold = notice
         .message
         .split("cold OFV = ")
@@ -170,8 +176,9 @@ fn a_trapped_fit_is_restarted_to_the_lower_objective() {
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or_else(|| panic!("the notice quotes the cold objective: {}", notice.message));
     assert!(
-        (cold + 25.1).abs() < 0.5,
-        "the notice names the trapped leg's cold objective (≈ -25.1, ±0.5): {}",
+        cold - result.ofv > 10.0,
+        "the restart leaves the trapped point far behind (got {}): {}",
+        result.ofv,
         notice.message
     );
 
@@ -226,11 +233,10 @@ fn a_basin_shift_with_no_budget_left_is_not_reported_converged() {
         result.ofv
     );
     assert!(
-        // Measured 16.3189 (best-seen -8.8642, cold -25.1831); a band, since the digits follow the
-        // CPU's libm: 16.37 with AVX2/FMA masked, 16.40 on CI's runners (best-seen -8.9538,
-        // cold -25.3486).
-        (best - cold - 16.35).abs() < 0.2,
-        "measured gap ≈ 16.35 (best-seen ≈ -8.9, cold ≈ -25.3): got {best} vs {cold}"
+        // Measured 16.3189 (best-seen -8.8642, cold -25.1831) and, after #3701, 19.6757 (2.3565,
+        // -17.3192): the path's digits (module docs). A fit that is not trapped has no gap.
+        best - cold > 10.0,
+        "the surviving gap is the trapped mode's: got {best} vs {cold}"
     );
     assert!(!result.converged, "a fit optimized under trapped EBEs must not report converged");
 }
