@@ -422,7 +422,8 @@ fn lu_solve_f64(m: &[f64], piv: &[f64], n: usize, b: &mut [f64]) {
 
 /// [`lu_solve_in_place_g`] at `f64` for `n` right-hand sides at once: `b` is `n×n` row-major, a
 /// column per system. Each column sees that solve's operations in its order, zeros skipped where
-/// it skips them, so a finite solution has the same bits; a non-finite one is non-finite here too.
+/// it skips them, so under a finite factorization a finite solution has the same bits (one that
+/// overflowed can differ in the sign of a zero); a non-finite one is non-finite here too.
 pub fn lu_solve_rows(m: &[f64], piv: &[f64], n: usize, b: &mut [f64]) {
     debug_assert!(m.len() == n * n && b.len() == n * n, "n×n row-major");
     for col in 0..n {
@@ -825,15 +826,6 @@ pub mod tests {
         assert_eq!(x, vec![3.5, -2.0]);
     }
 
-    /// One factorization reused across several right-hand sides must be **bit-identical** to
-    /// re-eliminating per right-hand side — that equality is what lets the Rosenbrock
-    /// steppers pay for the `O(n³)` elimination once per step and back-solve it per stage.
-    ///
-    /// The matrix is chosen to pivot **twice**: a zero leading entry swaps at column 0 and
-    /// the growth in column 1 swaps again at column 1. That second swap is the case an
-    /// interleaved (rather than up-front) permutation gets wrong, and it cannot be caught at
-    /// `n = 2` — hence the residual check against `A` itself rather than only cross-checking
-    /// the two entry points, which share an implementation.
     /// Every column of a solve by rows has the bits of its own solve: a pivoting system, a
     /// triangular one, zeros of either sign in the right-hand sides.
     #[test]
@@ -856,6 +848,15 @@ pub mod tests {
         }
     }
 
+    /// One factorization reused across several right-hand sides must be **bit-identical** to
+    /// re-eliminating per right-hand side — that equality is what lets the Rosenbrock
+    /// steppers pay for the `O(n³)` elimination once per step and back-solve it per stage.
+    ///
+    /// The matrix is chosen to pivot **twice**: a zero leading entry swaps at column 0 and
+    /// the growth in column 1 swaps again at column 1. That second swap is the case an
+    /// interleaved (rather than up-front) permutation gets wrong, and it cannot be caught at
+    /// `n = 2` — hence the residual check against `A` itself rather than only cross-checking
+    /// the two entry points, which share an implementation.
     #[test]
     fn lu_reuse_matches_per_rhs_elimination() {
         let a = [0.0, 2.0, 1.0, 3.0, -1.0, 4.0, 2.0, 5.0, -3.0];

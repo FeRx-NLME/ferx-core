@@ -1,6 +1,8 @@
-//! The matrix calls against the dense entry-by-entry kernels they replaced (#3003): the
-//! supports' skips, the column solves run together and the cached lane tables must change no
-//! bit of any result, at any layout, sweep or special value.
+//! The matrix calls against the dense entry-by-entry kernels they replaced (#3003), on those
+//! kernels' own lane table: the supports' skips, the lanes and column solves run together and
+//! the cached tables must change no bit of any result, at any layout, sweep or special value.
+//! The one exception is a layout with both derivative lanes and tangent blocks, whose tangent
+//! lanes sum the same terms in another order: those agree to round-off.
 
 use super::*;
 
@@ -8,6 +10,21 @@ use super::*;
 struct RefSpec {
     op: MatOp,
     n: usize,
+}
+
+/// The lane table of those kernels, in the order they summed it: the base layout's, then per
+/// tangent block every base entry's `(t, 0)` and `(0, t)` halves.
+fn ref_kappa(layout: Layout) -> Vec<(usize, usize, usize, f64)> {
+    let base = kappa_base(layout);
+    let (lb, tan) = (layout.base_lanes(), layout.tan as usize);
+    let mut out = base.clone();
+    for t in 1..=tan {
+        for &(l, p, q, c) in &base {
+            out.push((tl(lb, tan, t, l), tl(lb, tan, t, p), q, c));
+            out.push((tl(lb, tan, t, l), p, tl(lb, tan, t, q), c));
+        }
+    }
+    out
 }
 
 /// Lane `p` of entry `(i, j)` of a matrix stored entry by entry, `l` lanes each.
@@ -54,7 +71,7 @@ impl RefSpec {
         let nn = n * n;
         let (a, b) = inputs.split_at(nn * l);
         out[..nn * l].fill(0.0);
-        let kap = kappa(layout);
+        let kap = ref_kappa(layout);
         match self.op {
             MatOp::Mul => ref_mul_lanes(n, l, &kap, a, b, out),
             MatOp::Solve => {
@@ -117,7 +134,7 @@ impl RefSpec {
         // is its tangent `t`, so `Ā_{t,p}` gains `κ·(C̄_{t,L}·B_{0,q} + C̄_{0,L}·B_{t,q})`,
         // exactly `kappa(layout)` read with the adjoint in the tangent's place).
         let kap = match sweep {
-            Sweep::Reverse | Sweep::TangentReverse => kappa(layout),
+            Sweep::Reverse | Sweep::TangentReverse => ref_kappa(layout),
             // Forwards (a tangent-rows forward runs a matrix call at one tangent per seed).
             Sweep::Forward | Sweep::TangentRows | Sweep::TangentReverseRows => return false,
         };
@@ -483,15 +500,36 @@ fn same_bits(a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
+/// The largest difference of two finite results over their largest entry.
+fn gap(a: &[f64], b: &[f64]) -> f64 {
+    assert!(a.iter().chain(b).all(|v| v.is_finite()));
+    let scale = b.iter().fold(0.0, |m: f64, v| m.max(v.abs())); // nan-ok: asserted finite above
+    let diff = a.iter().zip(b).fold(0.0, |m: f64, (x, y)| m.max((x - y).abs())); // nan-ok: as above
+    diff / scale.max(f64::MIN_POSITIVE)
+}
+
+/// Success and result of every call against the reference: the same bits, except that a layout
+/// with both derivative lanes and tangent blocks agrees to round-off (worst measured
+/// 3.3e-16 of the largest entry; the bound is 1e-13).
 #[test]
 fn matrix_calls_are_the_dense_kernels_bit_for_bit() {
     let mut rng = Lcg(3003);
     let (mut cases, mut bad) = (0, Vec::new());
+    let (mut worst, mut reordered) = (0.0_f64, 0);
     for layout in layouts() {
         let l = layout.lanes();
+        let exact = layout.tan == 0 || layout.n == 0;
+        let mut same = |new: &[f64], old: &[f64]| {
+            if exact || same_bits(new, old) {
+                return same_bits(new, old);
+            }
+            reordered += 1;
+            worst = worst.max(gap(new, old)); // nan-ok: `gap` asserts finite
+            gap(new, old) < 1e-13
+        };
         for n in [1, 3, 7, 65] {
-            // Past `SUPPORT_MAX` only the plainest layouts (the dense path; the cost is `n³`).
-            if n > SUPPORT_MAX && l > 3 {
+            // Past one mask word only the plainest layouts (the cost is `n³`).
+            if n > 64 && l > 3 {
                 continue;
             }
             let nn = n * n;
@@ -517,7 +555,7 @@ fn matrix_calls_are_the_dense_kernels_bit_for_bit() {
                         );
                         cases += 1;
                         // (A failed call's result is never read.)
-                        if r_new != r_old || r_new && !same_bits(&o_new, &o_old) {
+                        if r_new != r_old || r_new && !same(&o_new, &o_old) {
                             bad.push(format!("forward {tag}: {r_new} vs {r_old}"));
                         }
                         // A plan reverses only a call whose forward ran.
@@ -542,7 +580,7 @@ fn matrix_calls_are_the_dense_kernels_bit_for_bit() {
                             let r_old =
                                 old.run_rev(layout, sweep, &inputs, seeds, &out_adj, &mut i_old);
                             cases += 1;
-                            if r_new != r_old || r_new && !same_bits(&i_new, &i_old) {
+                            if r_new != r_old || r_new && !same(&i_new, &i_old) {
                                 bad.push(format!("{sweep:?} {tag}: {r_new} vs {r_old}"));
                             }
                         }
@@ -551,7 +589,30 @@ fn matrix_calls_are_the_dense_kernels_bit_for_bit() {
             }
         }
     }
+    eprintln!("{reordered} reordered results, worst relative gap {worst:e}");
+    assert!(reordered > 0, "no layout with derivative lanes and tangents was reached");
     assert!(bad.is_empty(), "{} of {cases} cases differ:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// Zero entries are skipped at any size: a bidiagonal 65-state product and its reverse run the
+/// multiply-adds of their supports, not the dense kernels'.
+#[test]
+fn a_matrix_past_one_mask_word_skips_its_zeros() {
+    let n = 65;
+    let chain: Vec<f64> =
+        (0..n * n).map(|k| if k / n == k % n || k / n == k % n + 1 { 0.5 } else { 0.0 }).collect();
+    let spec = MatSpec { op: MatOp::Mul, n };
+    let inputs = [chain.clone(), chain.clone()].concat();
+    let (mut out, mut adj) = (vec![0.0; n * n], vec![0.0; 2 * n * n]);
+    MAT_TERMS.with(|c| c.set((0, 0)));
+    assert!(spec.run(Layout::F64, &inputs, &mut out));
+    assert!(spec.run_rev(Layout::F64, Sweep::Reverse, &inputs, &out, 1, &chain, &mut adj));
+    let (run, dense) = MAT_TERMS.with(|c| c.get());
+    // Rows and columns hold two entries, but the first row and the last column one. Forward,
+    // column `m` of `A` meets row `m` of `B`: 2·1 + 63·2·2 + 1·2. Reverse, an adjoint entry
+    // `(i, j)` meets column `j` and row `i`: 64·2² + 1² each.
+    assert_eq!(run, 256 + 2 * 257, "of {dense}");
+    assert_eq!(dense, 3 * (2 * n as u64 - 1) * n as u64);
 }
 
 /// A forward product meets the zeros it would skip when a factor is not finite: `A`'s `∞`
