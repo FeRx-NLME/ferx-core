@@ -493,7 +493,7 @@ pub fn fixed_ebe_score(
             sc.width,
             pr0.is_some(),
             ng.as_ref().map(|j| j.1.len()),
-            &so.placed.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
+            &so.placed.iter().map(|p| &p.1).collect::<Vec<_>>(),
         ));
         let kr = kernel::kernel_run(
             model,
@@ -672,7 +672,7 @@ pub fn fixed_ebe_score_iov(
         sc.width,
         pr0.is_some(),
         ng.as_ref().map(|j| j.1.len()),
-        &so.placed.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
+        &so.placed.iter().map(|p| &p.1).collect::<Vec<_>>(),
     ));
     let kr = kernel::kernel_run(
         model,
@@ -4464,7 +4464,7 @@ pub fn run(
         n,
         pr0.is_some(),
         ng.as_ref().map(|j| j.g.len()),
-        &so.placed.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
+        &so.placed.iter().map(|p| &p.1).collect::<Vec<_>>(),
     ));
     let f64l = crate::sens::num::vm::Layout::F64;
     // `F` and `∇_η l` are the outputs of one plan, recorded once and run forward once.
@@ -4838,7 +4838,63 @@ pub fn run_agq(
     model: &CompiledModel, subject: &Subject,
     lay: Option<&crate::stats::stacked_layout::StackedLayout>, template: &ModelParameters,
     params: &ModelParameters, x: &[f64], eta: &[f64], n_agq: usize, exact: bool, held: bool,
-    eta_dx: Option<&mut ModeOut>,
+    mut eta_dx: Option<&mut ModeOut>,
+) -> Option<Vec<f64>> {
+    let not_served = std::cell::Cell::new(false);
+    let r = run_agq_via(
+        model,
+        subject,
+        lay,
+        template,
+        params,
+        x,
+        eta,
+        n_agq,
+        exact,
+        held,
+        eta_dx.as_deref_mut(),
+        contracted_route(),
+        &not_served,
+    );
+    // A contracted kernel (the Hessian's reverse, the row weights, the directional forward or
+    // reverse) did not serve, where the full second-order layout may: take it once, rather than
+    // lose the exact gradient. Not a cost gate: the contracted route is the route.
+    #[cfg(any(test, feature = "test-support"))]
+    if r.is_some() && exact && contracted_route() && !subject.observations.is_empty() {
+        CONTRACTED_RUNS.with(|c| c.set(c.get() + 1));
+    }
+    if r.is_none() && not_served.get() {
+        #[cfg(any(test, feature = "test-support"))]
+        CONTRACTED_RETRIES.with(|c| c.set(c.get() + 1));
+        return run_agq_via(
+            model,
+            subject,
+            lay,
+            template,
+            params,
+            x,
+            eta,
+            n_agq,
+            exact,
+            held,
+            eta_dx,
+            false,
+            &not_served,
+        );
+    }
+    r
+}
+
+/// [`run_agq`] over one second-order route: with `contracted_ok` the exact anchor takes the
+/// contracted route, else the full layout. `not_served` records that a contracted kernel did not
+/// serve, the one failure the full layout may not share (any other — no mode, an undefined
+/// objective — is the subject's own).
+#[allow(clippy::too_many_arguments)]
+fn run_agq_via(
+    model: &CompiledModel, subject: &Subject,
+    lay: Option<&crate::stats::stacked_layout::StackedLayout>, template: &ModelParameters,
+    params: &ModelParameters, x: &[f64], eta: &[f64], n_agq: usize, exact: bool, held: bool,
+    eta_dx: Option<&mut ModeOut>, contracted_ok: bool, not_served: &std::cell::Cell<bool>,
 ) -> Option<Vec<f64>> {
     let theta = &params.theta;
     let ctx = LikCtx::new(model, subject, params);
@@ -4854,9 +4910,20 @@ pub fn run_agq(
     // ---- 1. values at η̂ (the plan's second-order forward): f, G, Q; the exact H and the
     // anchor. An endpoint-only subject has no Gaussian rows to record.
     let n_obs = subject.observations.len();
-    // Only the exact anchor (which differentiates through `H`) reads `Q`; the Gauss-Newton
-    // anchor runs first order and `agq_planned` contracts the exact inner Hessian by reverse.
-    let lay_mode = if exact { terms::layout2(n) } else { terms::layout1(n) };
+    // The exact anchor differentiates through `H`, whose second-order content `Σⱼ ½ℓⱼ′·Qⱼ`
+    // the contracted route never forms as `Q` (design: `ode_adjoint_agq.rs`): it runs first
+    // order, takes `H` from one multi-seed reverse and contracts `Q` with `W` in one
+    // directional forward. The full second-order layout, which forms `Q`, is the test oracle
+    // (`ExactRoute::Layout2`) and the fallback of a kernel that did not serve; a subject with no
+    // prediction rows has no `Q`. The Gauss-Newton anchor never reads
+    // `Q`: it runs first order and `agq_planned` contracts the exact inner Hessian by reverse.
+    let contracted = exact && contracted_ok && n_obs > 0;
+    #[cfg(any(test, feature = "test-support"))]
+    if contracted && EXACT_ROUTE.with(std::cell::Cell::get) == ExactRoute::Declines {
+        not_served.set(true);
+        return None;
+    }
+    let lay_mode = if exact && !contracted { terms::layout2(n) } else { terms::layout1(n) };
     let p1 = if n_obs == 0 || model.is_sde() {
         None
     } else {
@@ -4878,7 +4945,7 @@ pub fn run_agq(
         None
     };
     let lanes_all: Vec<f64> = p1.iter().chain(&p_var).flat_map(|p| p.1.iter().copied()).collect();
-    let pl = PredLanes::new(lanes_all.as_slice(), n, exact);
+    let pl = PredLanes::new(lanes_all.as_slice(), n, exact && !contracted);
     let n_rows = pl.rows();
     let f1: Vec<f64> = (0..n_rows).map(|j| pl.v(j)).collect();
     let g1: Vec<Vec<f64>> = (0..n_rows).map(|j| pl.row_g(j).to_vec()).collect();
@@ -4891,11 +4958,30 @@ pub fn run_agq(
     } else {
         Some(ng_jets3(model, subject, theta, &eta[..n_bsv])?)
     };
+    let mut rev = None;
     let h_exact = if exact {
-        let q1: Vec<Vec<f64>> = (0..n_rows).map(|j| pl.row_q(j).to_vec()).collect();
-        let h =
-            crate::sens::focei_kernel::exact_inner_hessian_kernel(&ctx, &f1, &g1, &q1, eta, &pv)?;
-        let mut h = DMatrix::from_fn(n, n, |a, b| h[a][b]);
+        let mut h = if contracted {
+            let r = agq::exact_hessian_by_reverse(
+                model,
+                subject,
+                &ctx,
+                &so,
+                &pv,
+                p1.as_ref().or(p_var.as_ref())?,
+                &pl,
+                eta,
+                not_served,
+            )?;
+            let h = r.h.clone();
+            rev = Some(r);
+            h
+        } else {
+            let q1: Vec<Vec<f64>> = (0..n_rows).map(|j| pl.row_q(j).to_vec()).collect();
+            let h = crate::sens::focei_kernel::exact_inner_hessian_kernel(
+                &ctx, &f1, &g1, &q1, eta, &pv,
+            )?;
+            DMatrix::from_fn(n, n, |a, b| h[a][b])
+        };
         if let Some(j) = ng.as_ref() {
             for a in 0..n_bsv {
                 for b in 0..n_bsv {
@@ -4907,58 +4993,9 @@ pub fn run_agq(
     } else {
         None
     };
-    let mut h_a: Vec<Vec<f64>> = if let Some(h_exact) = h_exact.as_ref() {
-        (0..n).map(|a| (0..n).map(|b| h_exact[(a, b)]).collect()).collect()
-    } else {
-        let mut h = crate::sens::focei_kernel::focei_htilde(&ctx, &f1, &g1, eta, &pv)?;
-        if let Some(j) = ng.as_ref() {
-            for a in 0..n_bsv {
-                for b in 0..n_bsv {
-                    h[a][b] += j.h[a][b];
-                }
-            }
-        }
-        h
-    };
-    // Production's fallbacks when the anchor is not positive-definite (a mode the inner
-    // search left loosely converged, a flat direction): the jittered anchor, then the prior
-    // precision `Ω⁻¹`. Each is part of the objective, so the gradient follows it rather
-    // than declining.
-    let nh = h_a.len();
-    let lh = factor_anchor(&mut h_a, pv.omega_inv(nh))?;
-    // The tensor grid: per node its `z`, `c_j = Σ log w + ‖z‖²`, and `b_j` (f64).
-    let one_point = n_agq == 1;
-    let grid: Vec<(Vec<f64>, f64, Vec<f64>)> = if one_point {
-        Vec::new()
-    } else {
-        agq_grid(n_agq, n)
-            .into_iter()
-            .map(|(z, c)| {
-                // b = η̂ + √2·L⁻ᵀz
-                let mut step = vec![0.0; n];
-                for i in (0..n).rev() {
-                    let mut acc = z[i];
-                    for j in (i + 1)..n {
-                        acc -= lh[j][i] * step[j];
-                    }
-                    step[i] = acc / lh[i][i];
-                }
-                let b = (0..n).map(|k| eta[k] + std::f64::consts::SQRT_2 * step[k]).collect();
-                (z, c, b)
-            })
-            .collect()
-    };
-    // The term's value and η-gradient at every node, for its linearisation in `b` there.
-    let ng = match ng {
-        Some(jets) => {
-            let nodes = grid
-                .iter()
-                .map(|(_, _, b)| ng_value_grad(model, subject, theta, &b[..n_bsv]))
-                .collect::<Option<Vec<_>>>()?;
-            Some(AgqNg { jets, nodes })
-        }
-        None => None,
-    };
+    // Each node's `z` and `c = Σ log w + ‖z‖²`; its location follows from the kernel's own anchor
+    // factor (`agq_planned`), production's fallbacks where `H_a` is not positive-definite included.
+    let grid = if n_agq == 1 { Vec::new() } else { agq_grid(n_agq, n) };
     agq::agq_planned(
         model,
         subject,
@@ -4979,7 +5016,71 @@ pub fn run_agq(
         p1.as_ref(),
         p_var.as_ref(),
         &pl,
+        rev.as_ref(),
+        not_served,
     )
+}
+
+/// Which second-order route the exact anchor's gradient takes (test seam, [`set_exact_route`]).
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExactRoute {
+    /// Production: the contracted route ([`contracted_route`]).
+    Auto,
+    /// Always the full second-order layout, forming `Q`: the oracle.
+    Layout2,
+    /// The contracted route, named: what `Auto` takes, pinned by the parity tests and the
+    /// benchmark so they keep measuring it whatever production does.
+    Contracted,
+    /// The contracted route is taken and declines (`None`), whatever the subject: pins the
+    /// fallback to the full layout.
+    Declines,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static CONTRACTED_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Times this thread took the full layout after a contracted kernel did not serve.
+    pub static CONTRACTED_RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Exact-anchor gradients this thread completed through the contracted route (test seam): a
+/// comparison with the full layout says nothing if the contracted route silently fell back.
+#[cfg(any(test, feature = "test-support"))]
+pub fn contracted_runs() -> usize {
+    CONTRACTED_RUNS.with(std::cell::Cell::get)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static EXACT_ROUTE: std::cell::Cell<ExactRoute> = const { std::cell::Cell::new(ExactRoute::Auto) };
+}
+
+/// Pin this thread's exact-anchor gradients (Laplace, exact AGQ) to one route.
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_exact_route(r: ExactRoute) {
+    EXACT_ROUTE.with(|c| c.set(r));
+}
+
+/// Whether the exact anchor takes the contracted route (the full second-order layout, forming
+/// `Q`, is the test oracle `ExactRoute::Layout2`). It always does: `Σ_ab W_ab Q_ab` along the
+/// columns of `W = L·D·Lᵀ` (`agq::ldl`) costs no more than on the dense `Q` lanes at any `q`, so there is no lane
+/// threshold. Dense runs a second-order forward and reverse over `1 + q + q(q+1)/2` lanes and a
+/// first-order reverse 2; directional runs the Hessian's `q`-seed first-order reverse (whose θ
+/// lanes stand in for reverse 2), the directional forward and reverse over `1 + 2q` lanes, and
+/// the row-weight kernel, adopting the inner solve's first-order forward. Measured
+/// (`bench_contracted_routes`: interleaved, min of 600, Laplace, `ci-fast`, the fixture
+/// registered and the inner solve's forward kept as in a fit; µs dense → directional, two runs):
+/// closed form `q = 2` 21.5 → 21.6 and 21.6 → 21.4 (AGQ3 52.8 → 52.6, 53.4 → 52.0), `q = 3`
+/// 32.2 → 29.5, `q = 4` 43.0 → 36.6 (AGQ3 432.7 → 432.0, 452.9 → 455.9); ODE `q = 3` 39.2 → 37.6,
+/// `q = 4` 86.6 → 73.8, `q = 6` 4.6 → 3.5 ms, `q = 8` 16–18 → 10–11 ms (peak RSS 90 → 70 MB);
+/// IOV `q = 12` 308–322 → 296–302, `q = 14` 766–970 → 678–815.
+fn contracted_route() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if EXACT_ROUTE.with(std::cell::Cell::get) == ExactRoute::Layout2 {
+        return false;
+    }
+    true
 }
 
 /// The tensor Gauss–Hermite grid over `n` dimensions: per node its `z` and
@@ -5004,13 +5105,6 @@ pub fn agq_grid(n_agq: usize, n: usize) -> Vec<(Vec<f64>, f64)> {
             return out;
         }
     }
-}
-
-/// A subject's non-Gaussian term on the AGQ grid: its third-order η-jets at `η̂` and its
-/// value and η-gradient at each node.
-pub struct AgqNg {
-    jets: NgJets,
-    nodes: Vec<(f64, Vec<f64>)>,
 }
 
 /// The non-Gaussian term's value and η-gradient at `eta` (θ fixed).
