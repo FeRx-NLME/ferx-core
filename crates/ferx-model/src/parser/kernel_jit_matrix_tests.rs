@@ -122,6 +122,13 @@ impl RefSpec {
         &self, layout: Layout, sweep: Sweep, inputs: &[f64], seeds: usize, out_adj: &[f64],
         in_adj: &mut [f64],
     ) -> bool {
+        // The curvature sweep of a first-order layout is the value layout's forward over reverse
+        // along as many tangents: the same lanes.
+        let (layout, sweep) = if sweep == Sweep::Curvature {
+            (Layout { tan: layout.n as u8, ..Layout::F64 }, Sweep::TangentReverse)
+        } else {
+            (layout, sweep)
+        };
         let (n, l) = (self.n, layout.lanes());
         let nn = n * n;
         let mut fwd = vec![0.0; nn * l];
@@ -136,7 +143,9 @@ impl RefSpec {
         let kap = match sweep {
             Sweep::Reverse | Sweep::TangentReverse => ref_kappa(layout),
             // Forwards (a tangent-rows forward runs a matrix call at one tangent per seed).
-            Sweep::Forward | Sweep::TangentRows | Sweep::TangentReverseRows => return false,
+            Sweep::Forward | Sweep::TangentRows | Sweep::TangentReverseRows | Sweep::Curvature => {
+                return false
+            }
         };
         let lb = layout.base_lanes();
         for sd in 0..seeds {
@@ -564,6 +573,8 @@ fn matrix_calls_are_the_dense_kernels_bit_for_bit() {
                         }
                         let sweeps: &[(Sweep, usize)] = if layout.tan > 0 {
                             &[(Sweep::Reverse, 2), (Sweep::TangentReverse, 1)]
+                        } else if layout.n > 0 && layout.m == 0 {
+                            &[(Sweep::Reverse, 2), (Sweep::Curvature, 1)]
                         } else {
                             &[(Sweep::Reverse, 2)]
                         };

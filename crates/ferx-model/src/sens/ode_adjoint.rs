@@ -852,6 +852,82 @@ pub fn adjoint_gradient(
     go(model, &sc, subject, template, x, objective, held, eta_dx)
 }
 
+/// Every row of `∂(∇_η l)/∂(η, θ)` through a plan's predictions ([`curvature_rows`]).
+pub(super) struct CurvatureRows {
+    n: usize,
+    u: Vec<f64>,
+    p: Vec<f64>,
+}
+
+impl CurvatureRows {
+    /// `∂(∇_η l)_o/∂η_k`, through the predictions.
+    pub(super) fn eta(&self, o: usize, k: usize) -> f64 {
+        self.u[k * (1 + self.n) + 1 + o]
+    }
+    /// `∂(∇_η l)_o/∂θ_j`, through the predictions.
+    pub(super) fn theta(&self, o: usize, j: usize) -> f64 {
+        self.p[j * (1 + self.n) + 1 + o]
+    }
+}
+
+/// The derivatives of `∇_η l` through the first-order forward `fwd` of `plan` in one sweep
+/// ([`kj_fwd::Plan::reverse_curvature_from`]). `seed(o, j)` is `(∂(∇_η l)_o/∂f_j,
+/// ∂(∇_η l)_o/∂G_jo)`: `l` meets η through row `j` only as `f_j`, so by the chain rule
+/// `(∇_η l)_o` reads `G_j` as `w_j·G_jo`, `w_j = ∂l/∂f_j` the same for every `o`, whatever
+/// couples the rows. `None` where the plan's reverse does not run.
+pub(super) fn curvature_rows(
+    plan: &kj_fwd::Plan, fwd: &kj_fwd::Fwd, n: usize, seed: impl Fn(usize, usize) -> (f64, f64),
+) -> Option<CurvatureRows> {
+    let (l, rows) = (1 + n, plan.n_out());
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        CURVATURE_SWEEPS.with(|c| c.set(c.get() + 1));
+        if CURVATURE_BY_SEEDS.with(|c| c.get()) {
+            return curvature_rows_by_seeds(plan, fwd, n, seed);
+        }
+    }
+    let mut du_bar = vec![0.0; rows * l];
+    for j in 0..rows {
+        for o in 0..n {
+            let (d, w) = seed(o, j);
+            du_bar[j * l] = w;
+            du_bar[j * l + 1 + o] = d;
+        }
+    }
+    let (mut u, mut p) = (vec![0.0; n * l], vec![0.0; plan.n_theta() * l]);
+    plan.reverse_curvature_from(fwd, &mut u, &mut p, &du_bar).then_some(CurvatureRows { n, u, p })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Test switch: [`curvature_rows`] by one first-order reverse per row.
+    pub static CURVATURE_BY_SEEDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The [`curvature_rows`] this thread ran.
+    pub static CURVATURE_SWEEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`curvature_rows`]' oracle: row `o` from its own seed of the first-order reverse.
+#[cfg(any(test, feature = "test-support"))]
+fn curvature_rows_by_seeds(
+    plan: &kj_fwd::Plan, fwd: &kj_fwd::Fwd, n: usize, seed: impl Fn(usize, usize) -> (f64, f64),
+) -> Option<CurvatureRows> {
+    let (l, np) = (1 + n, plan.n_theta());
+    let mut out = CurvatureRows { n, u: vec![0.0; n * l], p: vec![0.0; np * l] };
+    for o in 0..n {
+        let mut du = vec![0.0; plan.n_out() * l];
+        for j in 0..plan.n_out() {
+            (du[j * l], du[j * l + 1 + o]) = seed(o, j);
+        }
+        let (mut u, mut p) = (vec![0.0; n * l], vec![0.0; np * l]);
+        if !plan.reverse_from(fwd, terms::layout1(n), 1, &mut u, &mut p, &du) {
+            return None;
+        }
+        (0..n).for_each(|k| out.u[k * l + 1 + o] = u[k * l]);
+        (0..np).for_each(|j| out.p[j * l + 1 + o] = p[j * l]);
+    }
+    Some(out)
+}
+
 /// The gradient [`polish_mode`] walks `‖∇_η l‖∞` down to.
 pub const POLISH_TARGET_TOL: f64 = MODE_STATIONARY_TOL * 0.1;
 
@@ -4516,27 +4592,53 @@ pub fn run(
         let rows = plan.n_out();
         let l = fl.lanes();
         let w = rows * l;
-        let mut du_bar = vec![0.0; n_lanes * w];
-        for o in 0..n_lanes {
-            for j in 0..rows {
-                du_bar[o * w + j * l] = ba(o, fr[row0 + j]);
-                for k in 0..n {
-                    du_bar[o * w + j * l + 1 + k] = ba(o, gr[row0 + j][k]);
-                }
+        let mut du_bar = vec![0.0; w];
+        for j in 0..rows {
+            du_bar[j * l] = ba(0, fr[row0 + j]);
+            for k in 0..n {
+                du_bar[j * l + 1 + k] = ba(0, gr[row0 + j][k]);
             }
         }
         let np = plan.n_theta();
-        let mut u_bar = vec![0.0; n_lanes * n * l];
-        let mut p_bar = vec![0.0; n_lanes * np * l];
-        if !plan.reverse_from(fwd, fl, n_lanes, &mut u_bar, &mut p_bar, &du_bar) {
+        let (mut u_bar, mut p_bar) = (vec![0.0; n * l], vec![0.0; np * l]);
+        if !plan.reverse_from(fwd, fl, 1, &mut u_bar, &mut p_bar, &du_bar) {
             return None;
         }
-        for o in 0..n_lanes {
-            for (k, d) in pred_eta[o].iter_mut().enumerate() {
-                *d += u_bar[(o * n + k) * l];
-            }
-            for (j, t) in pred_theta[o].iter_mut().take(np).enumerate() {
-                *t += p_bar[(o * np + j) * l];
+        for (k, d) in pred_eta[0].iter_mut().enumerate() {
+            *d += u_bar[k * l];
+        }
+        for (j, t) in pred_theta[0].iter_mut().take(np).enumerate() {
+            *t += p_bar[j * l];
+        }
+        let at = |o: usize, j: usize| {
+            (ba(1 + o, fr[row0 + j]), ba(1 + o, gr[row0 + j][o]), &gr[row0 + j])
+        };
+        debug_assert!(
+            (0..n).all(|o| (0..rows).all(|j| {
+                let (w0, g) = (ba(1, gr[row0 + j][0]), at(o, j).2);
+                (0..n).all(|k| {
+                    let a = ba(1 + o, g[k]);
+                    if k == o {
+                        (a - w0).abs() <= 1e-9 * w0.abs().max(a.abs())
+                    } else {
+                        a == 0.0
+                    }
+                })
+            })),
+            "`(∇_η l)_o` reads a row's `G` as `w·G_o`"
+        );
+        if n > 0 {
+            let rev = curvature_rows(plan, fwd, n, |o, j| {
+                let (d, w, _) = at(o, j);
+                (d, w)
+            })?;
+            for o in 0..n {
+                for (k, d) in pred_eta[1 + o].iter_mut().enumerate() {
+                    *d += rev.eta(o, k);
+                }
+                for (j, t) in pred_theta[1 + o].iter_mut().take(np).enumerate() {
+                    *t += rev.theta(o, j);
+                }
             }
         }
         row0 += rows;

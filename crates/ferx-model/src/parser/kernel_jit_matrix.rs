@@ -505,11 +505,13 @@ impl MatSpec {
         // exactly `kappa(layout)` read with the adjoint in the tangent's place).
         let tb = match sweep {
             Sweep::Reverse | Sweep::TangentReverse => tables(layout),
+            // The value layout's reverse with a tangent per lane past the value.
+            Sweep::Curvature => tables(Layout::F64),
             // Forwards (a tangent-rows forward runs a matrix call at one tangent per seed).
             Sweep::Forward | Sweep::TangentRows | Sweep::TangentReverseRows => return false,
         };
         debug_assert!(in_adj.iter().all(|v| v.to_bits() == 0), "accumulates from +0");
-        let lb = layout.base_lanes();
+        let lb = if sweep == Sweep::Curvature { 1 } else { layout.base_lanes() };
         // The factors' supports, for the skips: `A` and `B` of a product, `Q` and `X` of a solve.
         // The factors are finite, or the forward would have failed.
         let sa = Support::of(a, n, l);
@@ -527,7 +529,7 @@ impl MatSpec {
                 (&sa, &sb)
             };
             let ok = match (self.op, sweep) {
-                (MatOp::Mul, Sweep::TangentReverse) => {
+                (MatOp::Mul, Sweep::TangentReverse | Sweep::Curvature) => {
                     mul_rev_tangent(n, l, lb, &tb.base, a, b, sa, sb, cb, abar, bbar);
                     true
                 }
@@ -535,7 +537,7 @@ impl MatSpec {
                     at_lanes!(l, |l| mul_rev(n, l, &tb.kap, a, b, sa, sb, cb, abar, bbar));
                     true
                 }
-                (MatOp::Solve, Sweep::TangentReverse) => {
+                (MatOp::Solve, Sweep::TangentReverse | Sweep::Curvature) => {
                     solve_rev_tangent(n, l, lb, &tb.base, a, x, sa, sb, cb, abar, bbar)
                 }
                 (MatOp::Solve, _) => solve_rev(n, l, &tb, a, x, sa, sb, cb, abar, bbar),
