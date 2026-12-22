@@ -6317,16 +6317,20 @@ impl Plan {
                     // shared adjoint's reverse once, each seed's tangent of it (as the forward).
                     let lt = Layout { tan: seeds as u8, ..layout };
                     let w = lt.lanes();
-                    let mut inputs = Vec::with_capacity(args.len() * w);
-                    for &a in args {
-                        let a = a as usize;
-                        inputs.extend_from_slice(&sh[a * l..(a + 1) * l]);
-                        for x in 0..l {
-                            for sd in 0..seeds {
-                                inputs.push(ts[sd * 2 * need + a * l + x]);
+                    let lanes_of = |slots: &[u32]| {
+                        let mut v = Vec::with_capacity(slots.len() * w);
+                        for &a in slots {
+                            let a = a as usize;
+                            v.extend_from_slice(&sh[a * l..(a + 1) * l]);
+                            for x in 0..l {
+                                for sd in 0..seeds {
+                                    v.push(ts[sd * 2 * need + a * l + x]);
+                                }
                             }
                         }
-                    }
+                        v
+                    };
+                    let (inputs, result) = (lanes_of(args), lanes_of(outs));
                     let mut out_adj = Vec::with_capacity(outs.len() * w);
                     for &o in outs {
                         let o = o as usize;
@@ -6338,7 +6342,8 @@ impl Plan {
                         }
                     }
                     let mut in_adj = vec![0.0; args.len() * w];
-                    if !m.run_rev(lt, Sweep::TangentReverse, &inputs, 1, &out_adj, &mut in_adj) {
+                    let sweep = Sweep::TangentReverse;
+                    if !m.run_rev(lt, sweep, &inputs, &result, 1, &out_adj, &mut in_adj) {
                         return false;
                     }
                     #[cfg(any(test, feature = "test-support"))]
