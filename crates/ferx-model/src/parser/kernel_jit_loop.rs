@@ -339,9 +339,14 @@ fn record_body_g(
     let mut seen: std::collections::HashSet<u32, super::FxBuild> =
         var_regs.iter().copied().collect();
     let mut cap_idx: Vec<usize> = Vec::new();
+    // A variable is read when an instruction reads it or it is the guard. Their registers
+    // ascend (made one after another above).
+    let mut reads = vec![false; var_regs.len()].into_boxed_slice();
     for g in &body {
         for u in uses(g).into_iter().flatten() {
-            if seen.insert(u) {
+            if let Ok(j) = var_regs.binary_search(&u) {
+                reads[j] = true;
+            } else if seen.insert(u) {
                 ins.push(u);
             }
         }
@@ -371,14 +376,10 @@ fn record_body_g(
     if let Some(g) = guard {
         outs_r.push(g as u32);
     }
-    // A variable is read when an instruction reads it or it is the guard; an output that is a
-    // variable passes it through.
-    let reads: Box<[bool]> = var_regs
-        .iter()
-        .map(|&v| {
-            guard.is_some_and(|g| g as u32 == v) || body.iter().any(|g| uses(g).contains(&Some(v)))
-        })
-        .collect();
+    if let Some(Ok(j)) = guard.map(|g| var_regs.binary_search(&(g as u32))) {
+        reads[j] = true;
+    }
+    // An output that is a variable passes it through.
     let copy_of: Box<[Option<u32>]> = outs_r[..n_out]
         .iter()
         .map(|o| var_regs.iter().position(|v| v == o).map(|j| j as u32))
@@ -438,8 +439,15 @@ impl Pending {
         self.reach
             .iter()
             .map(|d| {
-                let bits = (0..self.ins.len()).filter(|&j| d[j / 64] >> (j % 64) & 1 == 1);
-                bits.fold(DirMask::NONE, |m, j| m | &ins[j])
+                let mut m = DirMask::NONE;
+                for (w, &word) in d.iter().enumerate() {
+                    let mut bits = word;
+                    while bits != 0 {
+                        m |= &ins[w * 64 + bits.trailing_zeros() as usize];
+                        bits &= bits - 1;
+                    }
+                }
+                m
             })
             .collect()
     }
