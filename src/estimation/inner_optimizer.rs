@@ -1844,7 +1844,7 @@ struct EvalRoute {
     /// The objective is numerical (an ODE, or a twin the search has crossed into).
     ode: bool,
     /// The fused gradient pass's value is bit-equal to the native objective there: closed form
-    /// and one the plan scores bit-equal (`plan_value_bit_equal`, which excludes a lagged model).
+    /// and one the plan scores bit-equal (`plan_value_bit_equal`).
     fused_native: bool,
     /// The model carries a lag time (a test counts the memo puts that are not native).
     #[cfg(test)]
@@ -3146,8 +3146,7 @@ fn find_ebe_solve(
     let enable_stall = stall_at(&eta);
     // Whether the gradient pass's fused value at `e` is bit-equal to the native objective there:
     // the model *actually evaluated* at `e` is closed form (not a transit/IG twin the search has
-    // crossed into) and one the plan scores bit-equal (`plan_value_bit_equal`, which excludes a
-    // lagged model). The memo must hold one engine's values for the line search to compare.
+    // crossed into) and one the plan scores bit-equal (`plan_value_bit_equal`). The memo must hold one engine's values for the line search to compare.
     let fused_value_native_at = |e: &[f64]| -> bool { route_at(e).fused_native };
     // Single gradient closure used by *both* the optimizer and the fallback's stationarity
     // check, so the two agree on convergence: the exact analytic η-gradient (Almquist 2015,

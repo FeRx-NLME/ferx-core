@@ -13501,36 +13501,40 @@ fn reporting_fd_gradient_probes_start_at_iov_mode_kappa_correlation() {
 /// evaluation is adopted, so the warm trajectory improves across evaluations while the
 /// cold re-solve, one BFGS step from 0, cannot follow (measured on macOS arm64: the cold
 /// re-solve 0.13 OFV above the incumbent on `warfarin_iov`, 3752 on `nested_levels_3`).
-/// The test asserts the arm ran — the readout's two passes are cold, then seeded —
-/// before it checks the seed, so a fixture that stops reaching it fails as such.
+/// Which evaluation budget ends on such an incumbent is a matter of the objective's last bits,
+/// so the fixture takes the first of a range that does: the readout's two passes are cold, then
+/// seeded. None doing so fails as a fixture.
 fn assert_seeded_readout_starts_at_incumbent(
     label: &str, (model, pop, opts): (CompiledModel, Population, FitOptions),
 ) {
     use crate::estimation::inner_optimizer::record_inner_solves;
     use crate::estimation::inner_optimizer::test_helpers::assert_starts_at_modes;
-    let opts = FitOptions {
-        optimizer: Optimizer::NloptLbfgs,
-        outer_maxiter: 30,
-        inner_maxiter: 1,
-        max_unconverged_frac: 1.0,
-        ..opts
+    let run = |outer_maxiter: usize| {
+        let opts = FitOptions {
+            optimizer: Optimizer::NloptLbfgs,
+            outer_maxiter,
+            inner_maxiter: 1,
+            max_unconverged_frac: 1.0,
+            ..opts.clone()
+        };
+        let (fit, rec) = on_one_thread(|| {
+            record_inner_solves(|| optimize_population(&model, &pop, &model.default_params, &opts))
+        });
+        assert!(fit.ofv.is_finite(), "{label}: OFV {}", fit.ofv);
+        // The objective-jump report on a failed line search (#2713) runs two passes after the
+        // readout.
+        let after = 2 * usize::from(fit.warnings.iter().any(|w| w.contains("line search failed")));
+        let seeded = rec.passes.iter().map(|p| p.pass).max().expect("passes ran") - after;
+        let handed = |k: usize, init: bool| {
+            rec.passes.iter().filter(|p| p.pass == k).all(|p| p.init.is_some() == init)
+        };
+        (handed(seeded - 1, false) && handed(seeded, true)).then_some((rec, seeded))
     };
-    let (fit, rec) = on_one_thread(|| {
-        record_inner_solves(|| optimize_population(&model, &pop, &model.default_params, &opts))
+    let (rec, seeded) = (3..=30).rev().find_map(run).unwrap_or_else(|| {
+        panic!("{label}: fixture: no readout ran cold and then seeded (the #833 arm)")
     });
-    assert!(fit.ofv.is_finite(), "{label}: OFV {}", fit.ofv);
     let pass = |k: usize| -> Vec<_> { rec.passes.iter().filter(|p| p.pass == k).collect() };
-    // The objective-jump report on a failed line search (#2713) runs two passes after the readout.
-    let after = 2 * usize::from(fit.warnings.iter().any(|w| w.contains("line search failed")));
-    let seeded = rec.passes.iter().map(|p| p.pass).max().expect("passes ran") - after;
-    let (cold, warm) = (pass(seeded - 1), pass(seeded));
-    assert!(
-        cold.iter().all(|p| p.init.is_none()) && warm.iter().all(|p| p.init.is_some()),
-        "{label}: fixture: the readout must run cold and then seeded (the #833 arm); its \
-         two passes were handed {:?} / {:?}",
-        cold.iter().map(|p| p.init.is_some()).collect::<Vec<_>>(),
-        warm.iter().map(|p| p.init.is_some()).collect::<Vec<_>>(),
-    );
+    let warm = pass(seeded);
     // The incumbent: the evaluation whose η̂ the seed carries.
     let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     let n_eta = model.n_eta;

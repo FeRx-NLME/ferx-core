@@ -7,9 +7,8 @@
 #![allow(clippy::needless_range_loop)]
 
 use super::num::PkNum;
-use super::one_cpt::{one_cpt_conc_g, one_cpt_ig_conc_g, one_cpt_transit_conc_g};
-use super::three_cpt::three_cpt_conc_d;
-use super::two_cpt::{two_cpt_conc_d, two_cpt_ig_conc_g, two_cpt_transit_conc_g};
+use super::one_cpt::{one_cpt_ig_conc_g, one_cpt_transit_conc_g};
+use super::two_cpt::{two_cpt_ig_conc_g, two_cpt_transit_conc_g};
 use crate::types::{
     CompiledModel, DoseEvent, GradientMethod, PkModel, ScalingSpec, Subject, PK_IDX_CL, PK_IDX_CV2,
     PK_IDX_F, PK_IDX_KA, PK_IDX_LAGTIME, PK_IDX_MAT, PK_IDX_MTT, PK_IDX_N, PK_IDX_Q, PK_IDX_Q3,
@@ -81,60 +80,6 @@ fn prog_covers_required_pk_slots(
     })
 }
 
-/// Elapsed time since a dose's *lagged* arrival, as a dual carrying the lagtime
-/// sensitivity (`∂elapsed/∂lagtime = −1`). Mirrors `crate::pk::predict_concentration`:
-/// the dose contributes from `dose.time + lagtime` onward, and a steady-state
-/// dose additionally shows its pre-arrival tail, the previous interval's pulse at
-/// `t_eff − II`. Returns `None` when the dose does not contribute at `t_obs`. `lag_d` is the
-/// seeded lagtime dual; `lag_val` its value (kept separate to branch on `.val()` without a
-/// borrow).
-///
-/// An `SS=1` dose whose lag is past `II` is not served here: its callers take
-/// [`ss_lag_past_ii`] there, so a pre-arrival tail is at most one interval old and its
-/// elapsed time `t_obs − dose.time + II − lag` is in `[0, II)`.
-#[inline]
-fn lagged_elapsed<T: PkNum>(dose: &DoseEvent, t_obs: f64, lag_val: f64, lag_d: T) -> Option<T> {
-    if arrived(dose, t_obs, lag_val, lag_d) {
-        // `elapsed = (t_obs − dose.time) − lagtime`.
-        Some(T::from_f64(t_obs - dose.time) - lag_d)
-    } else if dose.ss && dose.ii > 0.0 && t_obs >= dose.time {
-        Some(T::from_f64(t_obs - dose.time + dose.ii) - lag_d)
-    } else {
-        None
-    }
-}
-
-/// An `SS=1` dose whose lag is past `II`, as `crate::pk::predict_concentration` and
-/// `crate::pk::analytical_state_at_times` read it (#1121, #3028): the train from its pulse on
-/// the record (`crate::dosing::ss_seed_phase` is `0`), plus the one real dose arriving at
-/// `t_eff` once it has — `(ss_elapsed, arrival_elapsed)`. `None` for every other dose, which
-/// [`lagged_elapsed`] serves (#1353: its wrap and collapsed arrival put the jets ~19 % from
-/// these predictions, the outer gradient 100 % off).
-#[inline]
-fn ss_lag_past_ii<T: PkNum>(
-    dose: &DoseEvent, t_obs: f64, lag_val: f64, lag_d: T,
-) -> Option<(T, Option<T>)> {
-    if !(dose.ss
-        && dose.ii > 0.0
-        && t_obs >= dose.time
-        && !crate::dosing::ss_arrival_is_trough_g(dose, lag_d))
-    {
-        return None;
-    }
-    let since = T::from_f64(t_obs - dose.time);
-    Some((since, arrived(dose, t_obs, lag_val, lag_d).then(|| since - lag_d)))
-}
-
-/// The elapsed times `dose` is superposed at by `t_obs`: [`ss_lag_past_ii`]'s pair past
-/// `lag = II`, else [`lagged_elapsed`]'s one term (the only route to it). `None`: no term.
-#[inline]
-fn lagged_terms<T: PkNum>(
-    dose: &DoseEvent, t_obs: f64, lag_val: f64, lag_d: T,
-) -> Option<(T, Option<T>)> {
-    ss_lag_past_ii(dose, t_obs, lag_val, lag_d)
-        .or_else(|| lagged_elapsed(dose, t_obs, lag_val, lag_d).map(|e| (e, None)))
-}
-
 /// Whether `dose` has arrived by `t_obs` (`dose.time + lag ≤ t_obs`); a recording decides on its
 /// own lag, through the branch API (#2786): the same sum.
 #[inline]
@@ -160,6 +105,31 @@ struct PkClassFlags {
     ig: bool,
     two_cpt_ig: bool,
 }
+
+impl PkClassFlags {
+    fn of(pk_model: PkModel) -> Self {
+        Self {
+            oral: matches!(
+                pk_model,
+                PkModel::OneCptOral | PkModel::TwoCptOral | PkModel::ThreeCptOral
+            ),
+            two_cpt: matches!(pk_model, PkModel::TwoCptIv | PkModel::TwoCptOral),
+            three_cpt: matches!(pk_model, PkModel::ThreeCptIv | PkModel::ThreeCptOral),
+            transit: matches!(pk_model, PkModel::OneCptTransit),
+            two_cpt_transit: matches!(pk_model, PkModel::TwoCptTransit),
+            ig: matches!(pk_model, PkModel::OneCptIg),
+            two_cpt_ig: matches!(pk_model, PkModel::TwoCptIg),
+        }
+    }
+
+    /// Whether the class's absorption leaves no finite state to carry between doses, so that
+    /// each is superposed on its own.
+    fn superposes(self) -> bool {
+        self.transit || self.two_cpt_transit || self.ig || self.two_cpt_ig
+    }
+}
+
+use super::dose_history::{Disposition, DoseHistory, DoseInput};
 
 /// The 14 PK-parameter duals a dose superposition reads, seeded once from `seed_dim`
 /// (which slot maps to which compact dual axis; `None` = constant). Generic over the
@@ -237,6 +207,33 @@ impl<T: PkNum> SeededPkDuals<T> {
         crate::sens::propagate::cl_or_v_degenerate_g(self.cl_d, self.v1_d)
     }
 
+    /// What a [`DoseHistory`] of the class runs in.
+    fn disposition(&self, flags: PkClassFlags) -> Disposition<T> {
+        let fixed = self.dose_override(flags);
+        let modes = if fixed.is_some() {
+            Vec::new()
+        } else if flags.three_cpt {
+            self.three.as_ref().and_then(|d| d.modes()).map_or(Vec::new(), |m| m.to_vec())
+        } else if flags.two_cpt {
+            self.two.as_ref().and_then(|d| d.modes()).map_or(Vec::new(), |m| m.to_vec())
+        } else {
+            vec![(T::from_f64(1.0), self.cl_d / self.v1_d)]
+        };
+        Disposition { v: self.v1_d, ka: flags.oral.then_some(self.ka_d), modes, fixed }
+    }
+
+    /// The doses at one bioavailability and lag, as a recording reads them.
+    fn history<'a>(
+        &self, doses: &'a [DoseEvent], disposition: Disposition<T>,
+    ) -> DoseHistory<'a, T> {
+        DoseHistory::new(doses, disposition, self.lag_val, self.lag_d, |d| DoseInput {
+            rate: d.rate,
+            duration: d.duration,
+            f: self.f_d,
+            lag: self.lag_val,
+        })
+    }
+
     /// `crate::sens::propagate::dose_override_g` on the seeded values, for the
     /// six IV / oral classes only — `None` for transit / IG, as the value path's
     /// `cl_v_rule_governs` gate gives (#2104).
@@ -308,73 +305,139 @@ pub(crate) fn init_origin_inputs(
     }
 }
 
-/// Superpose one observation's dose contributions through the closed-form PK kernel the
-/// `flags` select: `f = Σ conc(dose, elapsed)`, restricted to the current reset segment
-/// (a dose **recorded** before `reset_floor` is excluded, even one whose lagged arrival
-/// comes after the reset: NONMEM cancels it, and so does the event-driven walk, #1587 —
-/// before which both kept it, PR #381 #2). `elapsed`
-/// carries the lagtime shift and the SS pre-arrival tail ([`lagged_elapsed`], or
-/// [`ss_lag_past_ii`] with its arrival as a term of its own).
-/// Generic over the seeded number type, so every recording the adjoint makes through
-/// `analytic_static_predictions` shares the one dispatch ladder.
+/// Superpose one observation's transit or inverse-Gaussian doses (no steady state, no infusion):
+/// `f = Σ conc(dose, elapsed)` over the doses recorded since `reset_floor` (one recorded before
+/// is cancelled even when its lagged arrival comes after the reset: #1587).
 #[inline]
 fn superpose_doses<T: PkNum>(
     d: &SeededPkDuals<T>, flags: PkClassFlags, subject: &Subject, t_obs: f64, reset_floor: f64,
 ) -> T {
     let mut fd = T::from_f64(0.0);
-    // The value path's `SS=1` reset (#1576): `crate::pk::predict_concentration`.
-    let ss_cutoff = crate::dosing::ss_reset_cutoff(&subject.doses, t_obs);
-    for (k, dose) in subject.doses.iter().enumerate() {
-        if !crate::dosing::evid_reset_live(dose.time, reset_floor)
-            || !crate::dosing::ss_reset_live(&subject.doses, ss_cutoff, k)
-        {
+    for dose in &subject.doses {
+        if !crate::dosing::evid_reset_live(dose.time, reset_floor) {
             continue;
         }
-        let Some((elapsed, arrival)) = lagged_terms(dose, t_obs, d.lag_val, d.lag_d) else {
+        if !arrived(dose, t_obs, d.lag_val, d.lag_d) {
             continue;
-        };
-        // Each dose's term its own chunk (an arrival past `lag = II` one more): its code depends
-        // on the dose's kind and the model, not on how many doses came before, so subjects with
-        // different designs share it (their times and amounts are the chunk's literals) and it is
-        // compiled once per model (#2980).
+        }
+        let t = T::from_f64(t_obs - dose.time) - d.lag_d;
+        // Each dose's term its own chunk: its code depends on the model, not on how many doses
+        // came before, so subjects with different designs share it (their times and amounts are
+        // the chunk's literals) and it is compiled once per model (#2980).
         T::chunk_mark();
-        // A degenerate `CL` or `V` drops the dose and a `NaN` one makes it `NaN`: the value
-        // path's own override in `pk::single_dose_concentration`, from the same helper, so
-        // this recording and the prediction it differentiates serve the same constant
-        // (#2104). First in the ladder, so a disposition `with_disposition` declined to
-        // build is never asked for.
-        let conc = |dose: &DoseEvent, elapsed: T| {
-            if let Some(v) = d.dose_override(flags) {
-                v
-            } else if flags.transit {
-                one_cpt_transit_conc_g(dose, elapsed, d.cl_d, d.v1_d, d.n_d, d.mtt_d, d.f_d)
+        fd = fd
+            + if flags.transit {
+                one_cpt_transit_conc_g(dose, t, d.cl_d, d.v1_d, d.n_d, d.mtt_d, d.f_d)
             } else if flags.two_cpt_transit {
                 two_cpt_transit_conc_g(
-                    dose, elapsed, d.cl_d, d.v1_d, d.q_d, d.v2_d, d.n_d, d.mtt_d, d.f_d,
+                    dose, t, d.cl_d, d.v1_d, d.q_d, d.v2_d, d.n_d, d.mtt_d, d.f_d,
                 )
             } else if flags.ig {
-                one_cpt_ig_conc_g(dose, elapsed, d.cl_d, d.v1_d, d.mat_d, d.cv2_d, d.f_d)
-            } else if flags.two_cpt_ig {
-                two_cpt_ig_conc_g(
-                    dose, elapsed, d.cl_d, d.v1_d, d.q_d, d.v2_d, d.mat_d, d.cv2_d, d.f_d,
-                )
-            } else if let Some(disp) = d.three.as_ref().filter(|_| flags.three_cpt) {
-                three_cpt_conc_d(dose, elapsed, disp, d.ka_d, d.f_d, flags.oral)
-            } else if let Some(disp) = d.two.as_ref().filter(|_| flags.two_cpt) {
-                two_cpt_conc_d(dose, elapsed, disp, d.ka_d, d.f_d, flags.oral)
+                one_cpt_ig_conc_g(dose, t, d.cl_d, d.v1_d, d.mat_d, d.cv2_d, d.f_d)
             } else {
-                one_cpt_conc_g(dose, elapsed, d.cl_d, d.v1_d, d.ka_d, d.f_d, flags.oral)
-            }
-        };
-        fd = fd + conc(dose, elapsed);
-        if let Some(a) = arrival {
-            T::chunk_mark();
-            let mut single = dose.clone();
-            single.ss = false;
-            fd = fd + conc(&single, a);
-        }
+                two_cpt_ig_conc_g(dose, t, d.cl_d, d.v1_d, d.q_d, d.v2_d, d.mat_d, d.cv2_d, d.f_d)
+            };
     }
     fd
+}
+
+/// The doses of a 1–3 compartment closed form at `f64`, each at its compartment's
+/// bioavailability and lag (`map`), with its disposition: the recording's own recurrence, for
+/// every production value. `None` for transit and inverse-Gaussian absorption, whose doses
+/// have no finite state to carry ([`PkClassFlags::superposes`]).
+fn value_history<'a>(
+    pk_model: PkModel, map: &crate::types::DoseAttrMap, doses: &'a [DoseEvent],
+    pk: &crate::types::PkParams,
+) -> Option<(DoseHistory<'a, f64>, SeededPkDuals<f64>)> {
+    let flags = PkClassFlags::of(pk_model);
+    if flags.superposes() {
+        return None;
+    }
+    let d = SeededPkDuals::seed_with(pk, |_, v| v).with_disposition(flags);
+    let h = DoseHistory::new(doses, d.disposition(flags), d.lag_val, d.lag_d, |x| {
+        let (f, lag) = (map.f_bio_for_dose(x, &pk.values), map.lagtime_for_dose(x, &pk.values));
+        if x.is_infusion() {
+            // `F` reshapes an infusion's window (#419); an undefined window infuses nothing
+            // defined.
+            let (rate, duration) = match x.bioavailable_infusion(f) {
+                (_, duration) if duration.is_nan() => (f64::NAN, x.duration),
+                window => window,
+            };
+            DoseInput { rate, duration, f: 1.0, lag }
+        } else {
+            DoseInput { rate: 0.0, duration: 0.0, f, lag }
+        }
+    });
+    Some((h, d))
+}
+
+/// `x` floored at 0, a `NaN` kept (#1284).
+fn floored(x: f64) -> f64 {
+    if x < 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
+/// The production concentrations at `times` of doses with finite arrivals and no reset among
+/// them ([`value_history`]).
+pub(crate) fn static_concentrations(
+    pk_model: PkModel, map: &crate::types::DoseAttrMap, doses: &[DoseEvent],
+    pk: &crate::types::PkParams, times: &[f64], out: &mut Vec<f64>,
+) -> Option<()> {
+    let (mut h, _) = value_history(pk_model, map, doses, pk)?;
+    out.extend(times.iter().map(|&t| floored(h.concentration(t, f64::NEG_INFINITY))));
+    Some(())
+}
+
+/// [`static_concentrations`]' twin for every compartment, in `pk::single_dose_states`' layout.
+/// A peripheral reads the modes' amounts through the residues of `1/(s + k21)` (and `k31`) on
+/// the central response.
+pub(crate) fn static_states(
+    pk_model: PkModel, map: &crate::types::DoseAttrMap, doses: &[DoseEvent],
+    pk: &crate::types::PkParams, times: &[f64],
+) -> Option<Vec<Vec<f64>>> {
+    let (mut h, d) = value_history(pk_model, map, doses, pk)?;
+    let flags = PkClassFlags::of(pk_model);
+    let n_states = pk_model.topology().n_states;
+    // Per peripheral, its weight on each of the disposition's modes; zero at a repeated root.
+    let served = |q: f64, v: f64| !(v <= 0.0 || q < 0.0);
+    let mut peripherals: Vec<[f64; 3]> = Vec::new();
+    if let Some(d3) = &d.three {
+        let (q2, q3) = (pk.q(), pk.q3());
+        let (a, b, g) = (d3.alpha, d3.beta, d3.gamma);
+        let served = served(q2, d3.v2) && served(q3, d3.v3) && d3.modes().is_some();
+        for (q, v, k) in [(q2, d3.v2, d3.k31), (q3, d3.v3, d3.k21)] {
+            let w = |l: f64, m: f64, n: f64| q / (d.v1_d * v) * (k - l) / ((l - m) * (l - n));
+            peripherals.push(if served { [w(a, b, g), w(b, a, g), w(g, a, b)] } else { [0.0; 3] });
+        }
+    } else if let Some(d2) = &d.two {
+        let w = d2.q / (d2.v1 * d2.v2) / (d2.alpha - d2.beta);
+        let served = served(d2.q, d2.v2) && d2.modes().is_some();
+        peripherals.push(if served { [-w, w, 0.0] } else { [0.0; 3] });
+    }
+    Some(
+        times
+            .iter()
+            .map(|&t| {
+                let r = h.seek(t, f64::NEG_INFINITY);
+                if let Some(c) = h.fixed(&r) {
+                    return vec![floored(c); n_states];
+                }
+                let amounts = h.amounts(&r);
+                let mut state = Vec::with_capacity(n_states);
+                if flags.oral {
+                    state.push(floored(h.depot(&r)));
+                }
+                state.push(floored(h.central(&amounts)));
+                state.extend(peripherals.iter().map(|w| {
+                    floored(amounts.iter().zip(w).map(|(y, w)| w * y.unwrap_or(0.0)).sum())
+                }));
+                state
+            })
+            .collect(),
+    )
 }
 
 /// The model-level closed-form scope check behind `tvcov_analytical_supported` (and,
@@ -533,48 +596,27 @@ pub fn apply_closed_form_readout_g<'p, T: crate::sens::num::vm::VmNum>(
 pub fn closed_form_depot_amounts_g<T: PkNum>(
     subject: &Subject, pk: &crate::types::PkParams, dual_of: &dyn Fn(usize, f64) -> T,
 ) -> Vec<T> {
+    // Every dose here is into compartment 1 (see above), which takes the bare lag.
+    let map = crate::types::DoseAttrMap::default();
+    if crate::pk::superposition_arrival_non_finite(&map, &subject.doses, pk) {
+        return vec![T::from_f64(f64::NAN); subject.obs_times.len()];
+    }
     let d = SeededPkDuals::<T>::seed_with(pk, dual_of);
+    let depot = Disposition { v: d.v1_d, ka: Some(d.ka_d), modes: Vec::new(), fixed: None };
+    let mut history = d.history(&subject.doses, depot);
+    let floored = |a: T| {
+        if a.br_cmp_c(crate::sens::num::BranchCmp::Lt, 0.0) {
+            T::from_f64(0.0)
+        } else {
+            a
+        }
+    };
     subject
         .obs_times
         .iter()
-        .map(|&t_obs| {
-            // Every dose here is into compartment 1 (see above), which takes the bare lag.
-            let map = crate::types::DoseAttrMap::default();
-            if crate::pk::superposition_arrival_non_finite(&map, &subject.doses, pk) {
-                return T::from_f64(f64::NAN);
-            }
-            let ss_cutoff = crate::dosing::ss_reset_cutoff(&subject.doses, t_obs);
-            let mut acc = T::from_f64(0.0);
-            for (k, dose) in subject.doses.iter().enumerate() {
-                if dose.is_infusion() || !crate::dosing::ss_reset_live(&subject.doses, ss_cutoff, k)
-                {
-                    continue;
-                }
-                let Some((tau, arrival)) = lagged_terms(dose, t_obs, d.lag_val, d.lag_d) else {
-                    continue;
-                };
-                if d.ka_d.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0)
-                    || tau.br_cmp_c(crate::sens::num::BranchCmp::Lt, 0.0)
-                {
-                    continue;
-                }
-                let depot = |tau: T| d.f_d * T::from_f64(dose.amt) * (-(d.ka_d * tau)).exp();
-                let a = depot(tau);
-                acc = acc
-                    + if dose.ss && dose.ii > 0.0 {
-                        a * crate::sens::num::ss_factor(d.ka_d, dose.ii)
-                    } else {
-                        a
-                    };
-                if let Some(t) = arrival {
-                    acc = acc + depot(t);
-                }
-            }
-            if acc.br_cmp_c(crate::sens::num::BranchCmp::Lt, 0.0) {
-                T::from_f64(0.0)
-            } else {
-                acc
-            }
+        .map(|&t| {
+            let r = history.seek(t, f64::NEG_INFINITY);
+            floored(history.depot(&r))
         })
         .collect()
 }
@@ -1454,26 +1496,21 @@ pub fn analytic_static_predictions<T: crate::sens::num::vm::VmNum>(
     {
         return None;
     }
-    let flags = PkClassFlags {
-        oral: matches!(
-            model.pk_model,
-            PkModel::OneCptOral | PkModel::TwoCptOral | PkModel::ThreeCptOral
-        ),
-        two_cpt: matches!(model.pk_model, PkModel::TwoCptIv | PkModel::TwoCptOral),
-        three_cpt: matches!(model.pk_model, PkModel::ThreeCptIv | PkModel::ThreeCptOral),
-        transit: matches!(model.pk_model, PkModel::OneCptTransit),
-        two_cpt_transit: matches!(model.pk_model, PkModel::TwoCptTransit),
-        ig: matches!(model.pk_model, PkModel::OneCptIg),
-        two_cpt_ig: matches!(model.pk_model, PkModel::TwoCptIg),
-    };
+    let flags = PkClassFlags::of(model.pk_model);
     let dual_of = |slot: usize, value: f64| slot_dual(slot).unwrap_or_else(|| T::from_f64(value));
     let seeded = SeededPkDuals::<T>::seed_with(pk, &dual_of).with_disposition(flags);
     // The clamped concentrations, then the analytic `init(...)` impulses on top, then the readout
     // (production's order).
     let mut conc: Vec<T> = crate::scratch::take_for(subject.obs_times.len());
+    let mut history =
+        (!flags.superposes()).then(|| seeded.history(&subject.doses, seeded.disposition(flags)));
     conc.extend(subject.obs_times.iter().map(|&t_obs| {
         T::chunk_mark();
-        let fd = superpose_doses(&seeded, flags, subject, t_obs, reset_floor_at(subject, t_obs));
+        let floor = reset_floor_at(subject, t_obs);
+        let fd = match &mut history {
+            Some(h) => h.concentration(t_obs, floor),
+            None => superpose_doses(&seeded, flags, subject, t_obs, floor),
+        };
         // Mirror production's `conc.max(0.0)`.
         if fd.br_cmp_c(crate::sens::num::BranchCmp::Lt, 0.0) {
             T::from_f64(0.0)

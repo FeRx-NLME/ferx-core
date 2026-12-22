@@ -12151,8 +12151,8 @@ fn the_outer_gradient_adopts_the_inner_solves_last_forward_bitwise() {
 /// Every closed-form class the objective's plan route serves is the native predictor's bits:
 /// multi-dose, LTBS, a bolus and an infusion on a two-compartment model with a correlated block,
 /// a time-varying covariate, an estimated bioavailability under a rate-defined dose, and a
-/// steady-state dose, each at η = 0 and at two moved points. The lagged models are the straddle:
-/// the plan serves them but a few ulp off the native walk, so they are not routed.
+/// steady-state dose, each at η = 0 and at two moved points; and with an estimated lag on
+/// boluses, infusions, a steady-state dose and along a time-varying covariate.
 #[test]
 fn plan_values_are_bit_equal_across_the_closed_form_classes() {
     let dose = |t, amt, cmt, rate, ss, ii| DoseEvent::new(t, amt, cmt, rate, ss, ii);
@@ -12165,18 +12165,30 @@ fn plan_values_are_bit_equal_across_the_closed_form_classes() {
         ONE_CPT_ORAL_LAG_LTBS.replace("log(DV) ~ additive(ADD_ERR)", "DV ~ additive(ADD_ERR)");
     let ltbs_only =
         ONE_CPT_ORAL.replace("DV ~ proportional(PROP_ERR)", "log(DV) ~ additive(PROP_ERR)");
-    let cases: Vec<(&str, &str, Option<Vec<DoseEvent>>, bool)> = vec![
-        ("oral", ONE_CPT_ORAL, Some(two.clone()), true),
-        ("lag+ltbs", ONE_CPT_ORAL_LAG_LTBS, Some(two.clone()), false),
-        ("lag", &lag_only, Some(two.clone()), false),
-        ("ltbs", &ltbs_only, Some(two.clone()), true),
-        ("2cpt bolus", TWO_CPT_IV_COMBINED, Some(two.clone()), true),
-        ("2cpt infusion", TWO_CPT_IV_COMBINED, Some(infusion.clone()), true),
-        ("tv covariate", CF_TVCOV, None, true),
-        ("F + rate", CF_ORAL_F, Some(infusion), true),
-        ("steady state", ONE_CPT_ORAL, Some(steady), true),
+    let lagged = |src: &str| {
+        src.replace(
+            "[individual_parameters]",
+            "  theta TVLAG(0.4, 0.01, 5.0)\n[individual_parameters]\n  ALAG = TVLAG",
+        )
+        .replace("cl=CL,", "lagtime=ALAG, cl=CL,")
+    };
+    let (lag_tv, lag_inf) = (lagged(CF_TVCOV), lagged(TWO_CPT_IV_COMBINED));
+    let cases: Vec<(&str, &str, Option<Vec<DoseEvent>>)> = vec![
+        ("oral", ONE_CPT_ORAL, Some(two.clone())),
+        ("lag+ltbs", ONE_CPT_ORAL_LAG_LTBS, Some(two.clone())),
+        ("lag", &lag_only, Some(two.clone())),
+        ("lag, steady state", &lag_only, Some(steady.clone())),
+        ("lag, infusion", &lag_inf, Some(infusion.clone())),
+        ("lag, tv covariate", &lag_tv, None),
+        ("ltbs", &ltbs_only, Some(two.clone())),
+        ("2cpt bolus", TWO_CPT_IV_COMBINED, Some(two.clone())),
+        ("2cpt infusion", TWO_CPT_IV_COMBINED, Some(infusion.clone())),
+        ("tv covariate", CF_TVCOV, None),
+        ("F + rate", CF_ORAL_F, Some(infusion)),
+        ("steady state", ONE_CPT_ORAL, Some(steady)),
     ];
-    for (label, src, doses, routed) in cases {
+    let mut off = Vec::new();
+    for (label, src, doses) in cases {
         let m = parse_model_string(src).unwrap();
         let n = m.n_eta;
         let s = match doses {
@@ -12188,15 +12200,11 @@ fn plan_values_are_bit_equal_across_the_closed_form_classes() {
         let etas =
             vec![vec![0.0; n], vec![0.1; n], (0..n).map(|k| 0.15 - 0.1 * k as f64).collect()];
         let (served, worst) = plan_values_ulps(&m, &s, None, &etas, &native);
-        if routed {
-            assert!(served && worst == 0, "{label}: served {served}, {worst} ulp");
-        } else {
-            // The straddle: the lagged models are served by the plan but not bit-equal, so the
-            // route must keep them native.
-            assert!(worst > 0, "{label}: {worst} ulp; route it if it is equal");
-            assert!(!crate::stats::likelihood::plan_value_route(&m));
+        if !(served && worst == 0 && crate::stats::likelihood::plan_value_route(&m)) {
+            off.push(format!("{label}: served {served}, {worst} ulp"));
         }
     }
+    assert!(off.is_empty(), "{off:?}");
 }
 
 // ---- linear `[odes]` plan values are the native path's bits (#2786) -----------------------

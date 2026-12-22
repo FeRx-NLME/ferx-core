@@ -6365,33 +6365,34 @@ fn non_iov_solve_at_a_tight_tolerance_certifies_a_partial_at_its_mode() {
 
 /// #2497: a FREM solve stuck at its mode still takes the Nelder–Mead restart — the FREM arm's
 /// restart is what re-centres the proposal (#1349), so `find_ebe` leaves FREM out of
-/// `certified_stuck_partial`. Fixture: `frem_model_and_subject` with `TV_WT = 72` (so the
-/// covariate η sits 18 from zero), solved at `1e-5` and re-solved from that mode at `1e-10`, the
-/// verification leg's shape, where its search ends `Stuck` (measured: one stuck exit). Since
-/// #2549 the cold `1e-10` solve this used to take converges without getting stuck at this
-/// `TV_WT` (measured: 0 stuck exits), so the fixture is warm. Asserts the premise (a stuck exit happened), that the FREM
-/// Nelder–Mead recovery actually ran (counted, not read off `used_fallback`), and that the solve
-/// reports it; dies when the FREM exclusion is dropped or the restart is skipped.
+/// `certified_stuck_partial`. Fixture: `frem_model_and_subject` with `TV_WT` from 60 to 84,
+/// each solved at `1e-5` and re-solved from that mode at `1e-10`, the verification leg's shape.
+/// Whether a search ends `Stuck` there is a matter of the objective's last bits, so the premise
+/// is that some of the 25 do (asserted), and every one that does must have run the Nelder–Mead
+/// recovery (counted, not read off `used_fallback`), converged and reported it; dies when the
+/// FREM exclusion is dropped or the restart is skipped.
 #[test]
 fn frem_solve_stuck_at_its_mode_keeps_the_nelder_mead_restart() {
     use crate::estimation::inner_optimizer::{NM_FALLBACKS, STUCK_EXITS};
     let (model, subject) = frem_model_and_subject();
-    let mut params = model.default_params.clone();
-    params.theta[2] = 72.0;
-    let start: Vec<f64> =
-        find_ebe(&model, &subject, &params, 200, 1e-5, None, None, 0).eta.iter().copied().collect();
-    STUCK_EXITS.with(|c| c.set(0));
-    let nm0 = NM_FALLBACKS.with(|c| c.get());
-    let r = find_ebe(&model, &subject, &params, 200, 1e-10, Some(&start), None, 0);
-    let stuck = STUCK_EXITS.with(|c| c.get());
-    let restarts = NM_FALLBACKS.with(|c| c.get()) - nm0;
-    assert!(restarts >= 1, "the FREM re-centring restart did not run ({restarts} restarts)");
-    assert!(stuck >= 1, "fixture premise: the FREM search must end Stuck, got {stuck} stuck exits");
-    assert!(r.converged, "the restart's certificate converges it");
-    assert!(
-        r.used_fallback,
-        "a stuck FREM solve skipped the Nelder–Mead restart that re-centres it"
-    );
+    let mut stuck_solves = 0;
+    for tv_wt in 60..=84 {
+        let mut params = model.default_params.clone();
+        params.theta[2] = f64::from(tv_wt);
+        let start = find_ebe(&model, &subject, &params, 200, 1e-5, None, None, 0).eta;
+        STUCK_EXITS.with(|c| c.set(0));
+        let nm0 = NM_FALLBACKS.with(|c| c.get());
+        let r = find_ebe(&model, &subject, &params, 200, 1e-10, Some(start.as_slice()), None, 0);
+        if STUCK_EXITS.with(|c| c.get()) == 0 {
+            continue;
+        }
+        stuck_solves += 1;
+        let restarts = NM_FALLBACKS.with(|c| c.get()) - nm0;
+        assert!(restarts >= 1, "TV_WT {tv_wt}: the FREM re-centring restart did not run");
+        assert!(r.converged, "TV_WT {tv_wt}: the restart's certificate converges it");
+        assert!(r.used_fallback, "TV_WT {tv_wt}: the restart that ran was not reported");
+    }
+    assert!(stuck_solves >= 1, "fixture premise: no FREM search ended Stuck");
 }
 
 /// #1564: the terminal η-Jacobian `find_ebe` builds `H` from reuses the last analytic
@@ -7155,28 +7156,25 @@ fn ode_objective_memo_holds_native_values_only_at_stiff_points() {
     assert!(closed > 0, "the closed-form route stopped memoising the fused value");
 }
 
-/// A lagged closed-form model's plan value is up to 5 ulp off the native walk
-/// (`plan_value_bit_equal`), so the memo must not hold it: no fused value of an ALAG model is put
-/// in the objective memo, and the lag-free control of the same shape still is (both sides of the
-/// one predicate in one test).
+/// A lagged closed-form model's plan value is the native walk's bits (`plan_value_bit_equal`),
+/// so its solves memoise the fused value as the lag-free control of the same shape does; a
+/// lagged `[odes]` model is numerical, so its memo holds none.
 #[test]
-fn lagged_closed_form_memo_holds_native_values_only() {
+fn a_lagged_closed_form_memoises_the_fused_value_and_a_lagged_ode_does_not() {
     use std::path::Path;
     let puts = |mf: &str| {
         let model = crate::parser::model_parser::parse_model_file(Path::new(mf)).expect("model");
         let pop = crate::read_nonmem_csv(Path::new("data/one_cpt_oral_lagtime.csv"), None, None)
             .expect("data");
-        let (b0, b1) =
-            (MEMO_PLAN_PUTS.with(|c| c.get()), MEMO_PLAN_PUTS_NON_NATIVE.with(|c| c.get()));
+        let b = MEMO_PLAN_PUTS.with(|c| c.get());
         for subj in pop.subjects.iter().take(8) {
             let _ = find_ebe(&model, subj, &model.default_params, 500, 1e-8, None, None, 0);
         }
-        (MEMO_PLAN_PUTS.with(|c| c.get()) - b0, MEMO_PLAN_PUTS_NON_NATIVE.with(|c| c.get()) - b1)
+        MEMO_PLAN_PUTS.with(|c| c.get()) - b
     };
-    let lagged = puts("examples/oral_with_lagtime.ferx");
-    assert_eq!(lagged, (0, 0), "a lagged model's memo took a plan value");
-    let control = puts("examples/warfarin.ferx");
-    assert!(control.0 > 0, "the lag-free closed form stopped memoising");
+    assert!(puts("examples/oral_with_lagtime.ferx") > 0, "a lagged closed form");
+    assert!(puts("examples/warfarin.ferx") > 0, "the lag-free control");
+    assert_eq!(puts("examples/warfarin_ode_lagtime.ferx"), 0, "a lagged ODE");
 }
 
 /// The effective model is decided at each evaluation, not once per solve: an IG solve that
