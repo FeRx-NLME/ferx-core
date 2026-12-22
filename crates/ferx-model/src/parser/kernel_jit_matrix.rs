@@ -54,7 +54,9 @@ fn tl(lb: usize, tan: usize, t: usize, i: usize) -> usize {
 }
 
 /// The bilinear lane table of `layout`: `(L, p, q, κ)` with lane `L` of a product
-/// `Σ κ·a_p·b_q`.
+/// `Σ κ·a_p·b_q`. First every lane's `(L, L, 0)`, then every `(L, 0, L)` past the value's, both
+/// with `κ = 1` and in lane order, then the terms of two derivative lanes ([`cross`]). A lane
+/// sums its terms in this order.
 pub(super) fn kappa(layout: Layout) -> Vec<(usize, usize, usize, f64)> {
     let base = kappa_base(layout);
     let lb = layout.base_lanes();
@@ -66,7 +68,17 @@ pub(super) fn kappa(layout: Layout) -> Vec<(usize, usize, usize, f64)> {
             out.push((tl(lb, tan, t, l), p, tl(lb, tan, t, q), c));
         }
     }
+    out.sort_by_key(|&(l, p, q, _)| match (p, q) {
+        (_, 0) => (0, l),
+        (0, _) => (1, l),
+        _ => (2, 0),
+    });
     out
+}
+
+/// The entries of a [`kappa`] table over `l` lanes that multiply two derivative lanes.
+fn cross(l: usize, kap: &[(usize, usize, usize, f64)]) -> &[(usize, usize, usize, f64)] {
+    &kap[2 * l - 1..]
 }
 
 /// [`kappa`] of the base layout (no tangent blocks).
@@ -107,10 +119,10 @@ thread_local! {
 
 /// Count `run` multiply-adds against `dense` ([`MAT_TERMS`]).
 #[cfg(test)]
-fn count_terms(run: u64, dense: u64) {
+fn count_terms(run: usize, dense: usize) {
     MAT_TERMS.with(|c| {
         let (r, d) = c.get();
-        c.set((r + run, d + dense));
+        c.set((r + run as u64, d + dense as u64));
     });
 }
 
@@ -174,132 +186,204 @@ pub(super) fn cache_tables(layout: Layout) {
 /// are triangular), so on a parent–metabolite model most of a Padé product's terms are such
 /// zeros.
 struct Support {
-    /// Bit `j` of `rows[i]`: entry `(i, j)` has a nonzero lane.
-    rows: [u64; SUPPORT_MAX],
-    /// Bit `i` of `cols[j]`: entry `(i, j)` has a nonzero lane.
-    cols: [u64; SUPPORT_MAX],
-    /// Bit `i`: row `i` has a non-finite entry in some lane.
-    nonfinite: u64,
+    /// The words of a row's or column's mask.
+    words: usize,
+    /// The masks: of the rows (bit `j` of row `i`: entry `(i, j)` has a nonzero lane), then of
+    /// the columns. In `large` past 64 states.
+    small: [u64; 128],
+    large: Vec<u64>,
+    /// Whether every lane of every entry is finite.
+    finite: bool,
+    n: usize,
 }
 
-/// The largest matrix [`Support`] describes; past it a call skips only what the value path
-/// does.
-const SUPPORT_MAX: usize = 64;
-
 impl Support {
-    /// The supports of `m` (`n×n`, `l` lanes per entry), in one pass; empty past
-    /// [`SUPPORT_MAX`] (see [`Self::known`]).
-    fn of(m: &[f64], n: usize, l: usize) -> Self {
-        let mut s = Support { rows: [0; SUPPORT_MAX], cols: [0; SUPPORT_MAX], nonfinite: 0 };
-        if !Self::known(n) {
-            return s;
-        }
-        // Branch-free on the bits: a value is nonzero when any bit but the sign is set, and
-        // non-finite when its exponent is all ones.
-        const EXP: u64 = 0x7ff << 52;
-        let mut lanes = m[..n * n * l].chunks_exact(l);
-        for i in 0..n {
-            for j in 0..n {
-                let (mut nonzero, mut nonfinite) = (0u64, 0u64);
-                for &v in lanes.next().expect("n·n entries") {
-                    let b = v.to_bits();
-                    nonzero |= b << 1;
-                    nonfinite |= ((b & EXP) == EXP) as u64;
-                }
-                let nonzero = (nonzero != 0) as u64;
-                s.rows[i] |= nonzero << j;
-                s.cols[j] |= nonzero << i;
-                s.nonfinite |= nonfinite << i;
-            }
+    /// No entry of an `n×n` matrix.
+    fn none(n: usize) -> Self {
+        let words = n.div_ceil(64);
+        let large = if words > 1 { vec![0; 2 * n * words] } else { Vec::new() };
+        Support { words, small: [0; 128], large, finite: true, n }
+    }
+    /// Every entry of an `n×n` matrix that is not finite: nothing is skipped.
+    fn full(n: usize) -> Self {
+        let mut s = Self::none(n);
+        s.finite = false;
+        for k in 0..2 * n * n {
+            let (r, b) = (k / n, k % n);
+            let w = r * s.words + b / 64;
+            s.masks()[w] |= 1 << (b % 64);
         }
         s
     }
-    /// Whether an `n×n` matrix's supports are described (`n ≤ SUPPORT_MAX`).
-    fn known(n: usize) -> bool {
-        n <= SUPPORT_MAX
+    fn masks(&mut self) -> &mut [u64] {
+        if self.words > 1 {
+            &mut self.large
+        } else {
+            &mut self.small
+        }
     }
-    /// Row `i`'s mask ([`each`] reads none past `SUPPORT_MAX`).
-    #[inline(always)]
-    fn row(&self, i: usize) -> u64 {
-        self.rows.get(i).copied().unwrap_or(0)
+    /// The supports of `m` (`n×n`, `l` lanes per entry), in one pass.
+    fn of(m: &[f64], n: usize, l: usize) -> Self {
+        let mut s = Self::none(n);
+        let words = s.words;
+        // Branch-free on the bits: a value is nonzero when any bit but the sign is set, and
+        // non-finite when its exponent is all ones, so that one more carries into the sign.
+        const EXP: u64 = 0x7ff << 52;
+        let mut carry = 0;
+        let masks = s.masks();
+        for (i, row) in m[..n * n * l].chunks_exact(n * l).enumerate() {
+            carry |= row.iter().fold(0, |o, v| o | ((v.to_bits() & EXP) + (1 << 52)));
+            for (j, lanes) in row.chunks_exact(l).enumerate() {
+                let any = lanes.iter().fold(0, |o, v| o | v.to_bits());
+                let nonzero = (any << 1 != 0) as u64;
+                masks[i * words + j / 64] |= nonzero << (j % 64);
+                masks[(n + j) * words + i / 64] |= nonzero << (i % 64);
+            }
+        }
+        s.finite = carry >> 63 == 0;
+        s
     }
-    /// Column `j`'s mask ([`each`] reads none past `SUPPORT_MAX`).
+    /// The supports of a call's two matrices, full when either is not finite: `∞·0` has to
+    /// fail the call.
+    fn of_pair(a: &[f64], b: &[f64], n: usize, l: usize) -> (Self, Self) {
+        let (sa, sb) = (Self::of(a, n, l), Self::of(b, n, l));
+        if sa.finite && sb.finite {
+            (sa, sb)
+        } else {
+            (Self::full(n), Self::full(n))
+        }
+    }
     #[inline(always)]
-    fn col(&self, j: usize) -> u64 {
-        self.cols.get(j).copied().unwrap_or(0)
+    fn mask(&self, r: usize) -> &[u64] {
+        let masks: &[u64] = if self.words > 1 { &self.large } else { &self.small };
+        &masks[r * self.words..][..self.words]
+    }
+    /// The columns of row `i`'s entries, in increasing order.
+    #[inline(always)]
+    fn row(&self, i: usize) -> Bits<'_> {
+        Bits::of(self.mask(i))
+    }
+    /// The rows of column `j`'s entries, in increasing order.
+    #[inline(always)]
+    fn col(&self, j: usize) -> Bits<'_> {
+        Bits::of(self.mask(self.n + j))
     }
 }
 
-/// The set bits of `mask`, in increasing order.
-#[inline(always)]
-fn bits(mut mask: u64) -> impl Iterator<Item = usize> {
-    std::iter::from_fn(move || {
-        (mask != 0).then(|| {
-            let b = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            b
+/// The set bits of a mask, in increasing order. An iterator, so that a loop's body stays in the
+/// loop: through a closure taken by reference the lane counts were not folded in.
+struct Bits<'a> {
+    word: u64,
+    base: usize,
+    rest: &'a [u64],
+}
+
+impl<'a> Bits<'a> {
+    #[inline(always)]
+    fn of(mask: &'a [u64]) -> Self {
+        mask.split_first().map_or(Bits { word: 0, base: 0, rest: mask }, |(w, rest)| Bits {
+            word: *w,
+            base: 0,
+            rest,
         })
-    })
+    }
 }
 
-/// `f` over the set bits of `mask` below `n` in increasing order — or over `0..n` when an
-/// `n×n` matrix's supports are unknown ([`Support::known`]).
-#[inline(always)]
-fn each(n: usize, mask: u64, mut f: impl FnMut(usize)) {
-    if Support::known(n) {
-        let below = if n == SUPPORT_MAX { u64::MAX } else { (1 << n) - 1 };
-        bits(mask & below).for_each(&mut f);
-    } else {
-        (0..n).for_each(f);
+impl Iterator for Bits<'_> {
+    type Item = usize;
+    #[inline(always)]
+    fn next(&mut self) -> Option<usize> {
+        while self.word == 0 {
+            let (w, rest) = self.rest.split_first()?;
+            (self.word, self.rest) = (*w, rest);
+            self.base += 64;
+        }
+        let b = self.base + self.word.trailing_zeros() as usize;
+        self.word &= self.word - 1;
+        Some(b)
     }
+}
+
+/// How many of an entry's lanes are nonzero.
+#[cfg(test)]
+fn nonzero(lanes: &[f64]) -> usize {
+    lanes.iter().filter(|v| **v != 0.0).count()
+}
+
+/// `$body` at a literal lane count `$k` up to 9 (the lane loops unrolled), at run-time past.
+macro_rules! at_lanes {
+    ($l:expr, |$k:ident| $body:expr) => {
+        at_lanes!(@ $l, $k, $body, 1 2 3 4 5 6 7 8 9)
+    };
+    (@ $l:expr, $k:ident, $body:expr, $($n:literal)*) => {
+        match $l {
+            $($n => { let $k = $n; $body })*
+            $k => $body,
+        }
+    };
+}
+
+/// Entry `(i, j)`'s `l` lanes.
+#[inline(always)]
+fn ent(m: &[f64], n: usize, l: usize, i: usize, j: usize) -> &[f64] {
+    &m[(i * n + j) * l..][..l]
+}
+#[inline(always)]
+fn ent_mut(m: &mut [f64], n: usize, l: usize, i: usize, j: usize) -> &mut [f64] {
+    &mut m[(i * n + j) * l..][..l]
 }
 
 /// `C[L] += κ·A[p]·B[q]` for every table entry: a product of lane-stacked matrices, `c`
-/// starting at `+0`. The value lane (`(0, 0, 0)`, first) accumulates in the value path's order
-/// (`ode::linear`'s `accumulate`: `i`, then `k`, then `j`), and skips a zero factor only where
-/// it does — when the row of `B` it multiplies is finite, so `0·∞ = NaN` reaches the result as
-/// it does there. The terms of entries zero in every lane are skipped too ([`Support`]: the
-/// same bits) — an `A` entry's where that row of `B` is finite, a `B` entry's under a finite
-/// factor.
+/// starting at `+0`. An entry's lanes run together: every lane's `a_L·b_0`, the derivative
+/// lanes' `a_0·b_L`, then the table's [`cross`] terms, so each lane accumulates in the table's
+/// order and the value lane in the value path's (`ode::linear`'s `accumulate`: `i`, `k`, `j`).
+/// The terms of entries zero in every lane are skipped ([`Support`]: the same bits), none when
+/// a factor is not finite, whose `∞·0` has to fail the call.
+#[inline(always)]
 fn mul_lanes(
     n: usize, l: usize, kap: &[(usize, usize, usize, f64)], a: &[f64], b: &[f64], c: &mut [f64],
 ) {
     debug_assert!(c[..n * n * l].iter().all(|v| v.to_bits() == 0), "accumulates from +0");
-    let sparse = Support::known(n);
-    let (sa, sb) = (Support::of(a, n, l), Support::of(b, n, l));
-    // Per lane `q` and row `m` of `B`: whether every entry is finite — every row, unless a
-    // row has a non-finite lane (or the supports are unknown).
-    let row_finite = (!sparse || sb.nonfinite != 0).then(|| {
-        let mut f = Buf::new(l * n);
-        for (e, f) in f.iter_mut().enumerate() {
-            let (q, m) = (e / n, e % n);
-            *f = if (0..n).all(|j| b[at(n, l, m, j, q)].is_finite()) { 1.0 } else { 0.0 };
-        }
-        f
-    });
-    let row_finite = |q: usize, m: usize| row_finite.as_ref().is_none_or(|f| f[q * n + m] == 1.0);
-    for &(ll, p, q, k) in kap {
-        for i in 0..n {
-            let mut term = |m: usize| {
-                let aik = a[at(n, l, i, m, p)];
-                if aik == 0.0 && row_finite(q, m) {
-                    return;
+    let (sa, sb) = Support::of_pair(a, b, n, l);
+    for i in 0..n {
+        for m in sa.row(i) {
+            let x = ent(a, n, l, i, m);
+            #[cfg(test)]
+            count_terms(nonzero(x) * sb.row(m).count(), nonzero(x) * n);
+            for j in sb.row(m) {
+                let y = ent(b, n, l, m, j)[0];
+                let z = ent_mut(c, n, l, i, j);
+                for e in 0..l {
+                    z[e] += x[e] * y;
                 }
-                // `k·aik` is `aik` itself at `k = 1`, so one form serves every entry.
-                let s = k * aik;
-                // The dense kernel ran the whole row here.
+            }
+        }
+        if l == 1 {
+            continue;
+        }
+        for m in sa.row(i) {
+            let x = ent(a, n, l, i, m)[0];
+            #[cfg(test)]
+            count_terms((l - 1) * nonzero(&[x]) * sb.row(m).count(), (l - 1) * nonzero(&[x]) * n);
+            for j in sb.row(m) {
+                let (y, z) = (ent(b, n, l, m, j), ent_mut(c, n, l, i, j));
+                for e in 1..l {
+                    z[e] += x * y[e];
+                }
+            }
+        }
+        for &(ll, p, q, k) in cross(l, kap) {
+            for m in sa.row(i) {
+                let x = k * a[at(n, l, i, m, p)];
+                if x == 0.0 && sb.finite {
+                    continue;
+                }
                 #[cfg(test)]
-                count_terms(0, n as u64);
-                // A non-finite factor meets every entry of its row (`∞·0` is a `NaN` term).
-                let row = if s.is_finite() { sb.row(m) } else { u64::MAX };
-                each(n, row, |j| {
-                    #[cfg(test)]
-                    count_terms(1, 0);
-                    c[at(n, l, i, j, ll)] += s * b[at(n, l, m, j, q)];
-                });
-            };
-            // An all-zero `A` entry is a term only on a non-finite row of `B`.
-            each(n, sa.row(i) | sb.nonfinite, &mut term);
+                count_terms(sb.row(m).count(), n);
+                for j in sb.row(m) {
+                    c[at(n, l, i, j, ll)] += x * b[at(n, l, m, j, q)];
+                }
+            }
         }
     }
 }
@@ -328,7 +412,7 @@ impl MatSpec {
         let nn = n * n;
         let kap = &tables(layout).kap;
         match self.op {
-            MatOp::Mul => mul_lanes(n, l, kap, a, b, out),
+            MatOp::Mul => at_lanes!(l, |l| mul_lanes(n, l, kap, a, b, out)),
             MatOp::Solve => {
                 let Some(lu) = Lu::of(a, n, l, false) else {
                     return false;
@@ -369,20 +453,17 @@ impl MatSpec {
         true
     }
 
-    /// The reverse: `out_adj` the result's adjoints per seed, into `in_adj` per seed the two
+    /// The reverse, at the inputs' lanes and the forward's result `x` (which a product does not
+    /// read): `out_adj` the result's adjoints per seed, into `in_adj` per seed the two
     /// inputs' (zeroed by the caller). Under [`Sweep::Reverse`] the adjoint of every lane of
     /// `layout`; under [`Sweep::TangentReverse`] (one seed) the base layout's reverse with its
     /// tangents along `layout`'s blocks.
     pub(super) fn run_rev(
-        &self, layout: Layout, sweep: Sweep, inputs: &[f64], seeds: usize, out_adj: &[f64],
-        in_adj: &mut [f64],
+        &self, layout: Layout, sweep: Sweep, inputs: &[f64], x: &[f64], seeds: usize,
+        out_adj: &[f64], in_adj: &mut [f64],
     ) -> bool {
         let (n, l) = (self.n, layout.lanes());
         let nn = n * n;
-        let mut fwd = Buf::new(if self.op == MatOp::Solve { nn * l } else { 0 });
-        if self.op == MatOp::Solve && !self.run(layout, inputs, &mut fwd) {
-            return false;
-        }
         let (a, b) = inputs.split_at(nn * l);
         // The table the reverse transposes: every lane's (`Reverse`), or the base layout's with
         // the product rule over the tangent blocks (`TangentReverse`: the adjoint's block `t`
@@ -395,29 +476,38 @@ impl MatSpec {
         };
         debug_assert!(in_adj.iter().all(|v| v.to_bits() == 0), "accumulates from +0");
         let lb = layout.base_lanes();
-        // A product's supports, for the reverse's skips (as [`mul_lanes`]'s).
-        let supports = (self.op == MatOp::Mul && sweep == Sweep::Reverse)
-            .then(|| (Support::of(a, n, l), Support::of(b, n, l)));
+        // The factors' supports, for the skips: `A` and `B` of a product, `Q` and `X` of a solve.
+        // The factors are finite, or the forward would have failed.
+        let sa = Support::of(a, n, l);
+        let sb = Support::of(if self.op == MatOp::Mul { b } else { x }, n, l);
         for sd in 0..seeds {
             let cb = &out_adj[sd * nn * l..(sd + 1) * nn * l];
             let ia = &mut in_adj[sd * 2 * nn * l..(sd + 1) * 2 * nn * l];
             let (abar, bbar) = ia.split_at_mut(nn * l);
-            match self.op {
-                MatOp::Mul => match &supports {
-                    Some((sa, sb)) => mul_rev(n, l, &tb.kap, a, b, sa, sb, cb, abar, bbar),
-                    None => mul_rev_tangent(n, l, lb, &tb.base, a, b, cb, abar, bbar),
-                },
-                MatOp::Solve => {
-                    let ok = match sweep {
-                        Sweep::TangentReverse => {
-                            solve_rev_tangent(n, l, lb, &tb.base, a, &fwd, cb, abar, bbar)
-                        }
-                        _ => solve_rev(n, l, &tb.kap, a, &fwd, cb, abar, bbar),
-                    };
-                    if !ok {
-                        return false;
-                    }
+            // A product under an adjoint that is not finite skips nothing either.
+            let full;
+            let (sa, sb) = if self.op == MatOp::Mul && !cb.iter().all(|v| v.is_finite()) {
+                full = Support::full(n);
+                (&full, &full)
+            } else {
+                (&sa, &sb)
+            };
+            let ok = match (self.op, sweep) {
+                (MatOp::Mul, Sweep::TangentReverse) => {
+                    mul_rev_tangent(n, l, lb, &tb.base, a, b, sa, sb, cb, abar, bbar);
+                    true
                 }
+                (MatOp::Mul, _) => {
+                    at_lanes!(l, |l| mul_rev(n, l, &tb.kap, a, b, sa, sb, cb, abar, bbar));
+                    true
+                }
+                (MatOp::Solve, Sweep::TangentReverse) => {
+                    solve_rev_tangent(n, l, lb, &tb.base, a, x, sa, sb, cb, abar, bbar)
+                }
+                (MatOp::Solve, _) => solve_rev(n, l, &tb.kap, a, x, sa, sb, cb, abar, bbar),
+            };
+            if !ok {
+                return false;
             }
         }
         in_adj.iter().all(|v| v.is_finite())
@@ -438,36 +528,69 @@ fn finite_or_noted(out: &[f64]) -> bool {
 }
 
 /// `Ā_p += κ·C̄_L·B_qᵀ`, `B̄_q += κ·A_pᵀ·C̄_L` over `kap`: the reverse of [`mul_lanes`],
-/// `abar` and `bbar` starting at `+0`. A finite `κ·C̄` skips the entries of `B`'s column and
-/// `A`'s row that are zero in every lane (`sa`, `sb`: the same bits, see [`Support`]).
+/// `abar` and `bbar` starting at `+0`, an entry's lanes together as there. The entries of `B`'s
+/// column and `A`'s row that are zero in every lane are skipped (`sa`, `sb`: the same bits, see
+/// [`Support`]), and so are zero adjoints (the factors are finite: their forward ran). Under an adjoint that
+/// is not finite the caller passes full supports.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn mul_rev(
     n: usize, l: usize, kap: &[(usize, usize, usize, f64)], a: &[f64], b: &[f64], sa: &Support,
     sb: &Support, cb: &[f64], abar: &mut [f64], bbar: &mut [f64],
 ) {
-    for &(ll, p, q, k) in kap {
-        for i in 0..n {
-            for j in 0..n {
-                let c = k * cb[at(n, l, i, j, ll)];
-                if c == 0.0 {
-                    continue;
+    for i in 0..n {
+        for j in 0..n {
+            let c = ent(cb, n, l, i, j);
+            if c.iter().all(|v| *v == 0.0) {
+                continue;
+            }
+            #[cfg(test)]
+            count_terms(nonzero(c) * (sb.col(j).count() + sa.row(i).count()), nonzero(c) * 2 * n);
+            for m in sb.col(j) {
+                let y = ent(b, n, l, m, j)[0];
+                let z = ent_mut(abar, n, l, i, m);
+                for e in 0..l {
+                    z[e] += c[e] * y;
                 }
-                // The dense kernel ran the whole column and row here.
-                #[cfg(test)]
-                count_terms(0, 2 * n as u64);
-                // A non-finite `κ·C̄` meets every entry (`∞·0` is a `NaN` term).
-                let (col, row) =
-                    if c.is_finite() { (sb.col(j), sa.row(i)) } else { (u64::MAX, u64::MAX) };
-                each(n, col, |m| {
-                    #[cfg(test)]
-                    count_terms(1, 0);
-                    abar[at(n, l, i, m, p)] += c * b[at(n, l, m, j, q)];
-                });
-                each(n, row, |m| {
-                    #[cfg(test)]
-                    count_terms(1, 0);
-                    bbar[at(n, l, m, j, q)] += c * a[at(n, l, i, m, p)];
-                });
+            }
+            for m in sa.row(i) {
+                let x = ent(a, n, l, i, m)[0];
+                let z = ent_mut(bbar, n, l, m, j);
+                for e in 0..l {
+                    z[e] += c[e] * x;
+                }
+            }
+        }
+    }
+    // `(L, L, 0)`'s `B̄_0` and `(L, 0, L)`'s `Ā_0`; the other half of each ran above.
+    for ll in 1..l {
+        rev_term(n, l, (ll, ll, ll, 1.0), (0, 0), a, b, sa, sb, cb, abar, bbar);
+    }
+    for &(ll, p, q, k) in cross(l, kap) {
+        rev_term(n, l, (ll, p, q, k), (p, q), a, b, sa, sb, cb, abar, bbar);
+    }
+}
+
+/// One term of [`mul_rev`]: `Ā_{to.0} += κ·C̄_L·B_qᵀ`, `B̄_{to.1} += κ·A_pᵀ·C̄_L`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn rev_term(
+    n: usize, l: usize, (ll, p, q, k): (usize, usize, usize, f64), to: (usize, usize), a: &[f64],
+    b: &[f64], sa: &Support, sb: &Support, cb: &[f64], abar: &mut [f64], bbar: &mut [f64],
+) {
+    for i in 0..n {
+        for j in 0..n {
+            let c = k * cb[at(n, l, i, j, ll)];
+            if c == 0.0 {
+                continue;
+            }
+            #[cfg(test)]
+            count_terms(sb.col(j).count() + sa.row(i).count(), 2 * n);
+            for m in sb.col(j) {
+                abar[at(n, l, i, m, to.0)] += c * b[at(n, l, m, j, q)];
+            }
+            for m in sa.row(i) {
+                bbar[at(n, l, m, j, to.1)] += c * a[at(n, l, i, m, p)];
             }
         }
     }
@@ -479,25 +602,27 @@ fn mul_rev(
 #[allow(clippy::too_many_arguments)]
 fn mul_rev_tangent(
     n: usize, l: usize, lb: usize, base: &[(usize, usize, usize, f64)], a: &[f64], b: &[f64],
-    cb: &[f64], abar: &mut [f64], bbar: &mut [f64],
+    sa: &Support, sb: &Support, cb: &[f64], abar: &mut [f64], bbar: &mut [f64],
 ) {
     let tan = l / lb - 1;
+    // `z_x += κ·c_L·y_o`, and its tangents, which sit side by side (`tl`).
+    let add = |z: &mut [f64], x: usize, c: &[f64], ll: usize, y: &[f64], o: usize, k: f64| {
+        let (cv, yv) = (c[ll], y[o]);
+        z[x] += k * cv * yv;
+        for t in 1..=tan {
+            let at = |i: usize| tl(lb, tan, t, i);
+            z[at(x)] += k * (c[at(ll)] * yv + cv * y[at(o)]);
+        }
+    };
     for &(ll, p, q, k) in base {
         for i in 0..n {
             for j in 0..n {
-                for m in 0..n {
-                    let (cv, av, bv) =
-                        (cb[at(n, l, i, j, ll)], a[at(n, l, i, m, p)], b[at(n, l, m, j, q)]);
-                    abar[at(n, l, i, m, p)] += k * cv * bv;
-                    bbar[at(n, l, m, j, q)] += k * av * cv;
-                    for t in 1..=tan {
-                        let (tll, tp, tq) =
-                            (tl(lb, tan, t, ll), tl(lb, tan, t, p), tl(lb, tan, t, q));
-                        let (ct, at_, bt) =
-                            (cb[at(n, l, i, j, tll)], a[at(n, l, i, m, tp)], b[at(n, l, m, j, tq)]);
-                        abar[at(n, l, i, m, tp)] += k * (ct * bv + cv * bt);
-                        bbar[at(n, l, m, j, tq)] += k * (at_ * cv + av * ct);
-                    }
+                let c = ent(cb, n, l, i, j);
+                for m in sb.col(j) {
+                    add(ent_mut(abar, n, l, i, m), p, c, ll, ent(b, n, l, m, j), q, k)
+                }
+                for m in sa.row(i) {
+                    add(ent_mut(bbar, n, l, m, j), q, c, ll, ent(a, n, l, i, m), p, k)
                 }
             }
         }
@@ -527,20 +652,9 @@ impl Lu {
         crate::sens::linsolve::lu_factor_in_place_g(&mut f, &mut piv, n).then_some(Lu { n, f, piv })
     }
 
-    /// `R ← Q⁻¹·R` in place for an `n×n` row-major `R`, column by column through the value
-    /// path's own solve (its order, so the value lane is its bits).
+    /// `R ← Q⁻¹·R` in place for an `n×n` row-major `R`, every column at once.
     fn solve_cols(&self, x: &mut [f64]) {
-        let n = self.n;
-        let mut col = Buf::new(n);
-        for j in 0..n {
-            for i in 0..n {
-                col[i] = x[i * n + j];
-            }
-            crate::sens::linsolve::lu_solve_in_place_g(&self.f, &self.piv, n, &mut col);
-            for i in 0..n {
-                x[i * n + j] = col[i];
-            }
-        }
+        crate::sens::linsolve::lu_solve_rows(&self.f, &self.piv, self.n, x);
     }
 }
 
@@ -553,8 +667,8 @@ impl Lu {
 /// `P̄ = Λ` and fails the call either way, so every call that succeeds has the same bits.
 #[allow(clippy::too_many_arguments)]
 fn solve_rev(
-    n: usize, l: usize, kap: &[(usize, usize, usize, f64)], q: &[f64], x: &[f64], xb: &[f64],
-    qbar: &mut [f64], pbar: &mut [f64],
+    n: usize, l: usize, kap: &[(usize, usize, usize, f64)], q: &[f64], x: &[f64], sq: &Support,
+    sx: &Support, xb: &[f64], qbar: &mut [f64], pbar: &mut [f64],
 ) -> bool {
     let nn = n * n;
     let Some(lu) = Lu::of(q, n, l, true) else {
@@ -562,7 +676,6 @@ fn solve_rev(
     };
     let mut lam = Buf::new(nn * l);
     let mut rhs = Buf::new(nn);
-    let (sq, sx) = (Support::of(q, n, l), Support::of(x, n, l));
     for ll in (0..l).rev() {
         for i in 0..n {
             for j in 0..n {
@@ -577,7 +690,9 @@ fn solve_rev(
             for i in 0..n {
                 for j in 0..n {
                     let mut s = 0.0;
-                    each(n, sq.col(i), |m| s += q[at(n, l, m, i, p)] * lam[at(n, l, m, j, lt)]);
+                    for m in sq.col(i) {
+                        s += q[at(n, l, m, i, p)] * lam[at(n, l, m, j, lt)];
+                    }
                     rhs[i * n + j] -= k * s;
                 }
             }
@@ -596,7 +711,9 @@ fn solve_rev(
         for i in 0..n {
             for m in 0..n {
                 let mut s = 0.0;
-                each(n, sx.row(m), |j| s += lam[at(n, l, i, j, lt)] * x[at(n, l, m, j, qq)]);
+                for j in sx.row(m) {
+                    s += lam[at(n, l, i, j, lt)] * x[at(n, l, m, j, qq)];
+                }
                 qbar[at(n, l, i, m, p)] -= k * s;
             }
         }
@@ -611,7 +728,7 @@ fn solve_rev(
 #[allow(clippy::too_many_arguments)]
 fn solve_rev_tangent(
     n: usize, l: usize, lb: usize, base: &[(usize, usize, usize, f64)], q: &[f64], x: &[f64],
-    xb: &[f64], qbar: &mut [f64], pbar: &mut [f64],
+    sq: &Support, sx: &Support, xb: &[f64], qbar: &mut [f64], pbar: &mut [f64],
 ) -> bool {
     let nn = n * n;
     let tan = l / lb - 1;
@@ -622,7 +739,11 @@ fn solve_rev_tangent(
     let mut rhs = Buf::new(nn);
     // `Σ_m Q[m][i]·Λ[m][j]` of two lanes.
     let qt_lam = |qo: usize, lo: usize, lam: &[f64], i: usize, j: usize| -> f64 {
-        (0..n).map(|m| q[at(n, l, m, i, qo)] * lam[at(n, l, m, j, lo)]).sum()
+        let mut s = 0.0;
+        for m in sq.col(i) {
+            s += q[at(n, l, m, i, qo)] * lam[at(n, l, m, j, lo)];
+        }
+        s
     };
     let lt_ = |blk: usize, i: usize| tl(lb, tan, blk, i);
     for blk in 0..=tan {
@@ -671,15 +792,15 @@ fn solve_rev_tangent(
         for i in 0..n {
             for m in 0..n {
                 let mut s0 = 0.0;
-                for j in 0..n {
+                for j in sx.row(m) {
                     s0 += lam[at(n, l, i, j, lt)] * x[at(n, l, m, j, qq)];
                 }
                 qbar[at(n, l, i, m, p)] -= k * s0;
                 for t in 1..=tan {
                     let mut st = 0.0;
-                    for j in 0..n {
+                    for j in sx.row(m) {
                         st += lam[at(n, l, i, j, lt_(t, lt))] * x[at(n, l, m, j, qq)]
-                            + lam[at(n, l, i, j, lt)] * x[at(n, l, m, j, lt_(t, qq))];
+                            + lam[at(n, l, i, j, lt)] * x[at(n, l, m, j, lt_(t, qq))]
                     }
                     qbar[at(n, l, i, m, lt_(t, p))] -= k * st;
                 }
