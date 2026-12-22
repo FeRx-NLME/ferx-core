@@ -1492,20 +1492,13 @@ fn half_row_derivs<T: PkNum>(
 }
 
 /// Whether [`exact_inner_hessian_kernel`] takes the chain rule through the predictions (linear
-/// in `Q`, see [`q_weights`]) rather than the generic route.
+/// in `Q`, see [`q_weights_and_slopes`]) rather than the generic route.
 pub fn hessian_through_predictions(ctx: &LikCtx) -> bool {
     !(reads_eta_directly(ctx) || !ctx.densities.is_empty())
 }
 
-/// `½ℓⱼ′` per row: the coefficient of the row's η-Hessian `Qⱼ` in the exact inner Hessian by
-/// the chain rule through the predictions, which is linear in `Q` with these weights. `None`
-/// where a row reads η directly or a density is present (the other route of
-/// [`exact_inner_hessian_kernel`]), or the objective is undefined at a row.
-pub fn q_weights<T: PkNum>(ctx: &LikCtx, f: &[T], p: &ParT<T>) -> Option<Vec<T>> {
-    Some(q_weights_and_slopes(ctx, f, p)?.into_iter().map(|d| d.0).collect())
-}
-
-/// Per row `(½ℓ_j′, ½ℓ_j″)`: [`q_weights`] and each weight's slope in its prediction, the
+/// Per row `(½ℓ_j′, ½ℓ_j″)`: the coefficient of the row's η-Hessian `Q_j` in the exact inner
+/// Hessian by the chain rule through the predictions, and its slope in the prediction, the
 /// Gauss–Newton coefficient of [`inner_hessian_through_predictions`] — from one pass of `row_l`
 /// per row. `None` where the Hessian does not run through the predictions.
 pub fn q_weights_and_slopes<T: PkNum>(ctx: &LikCtx, f: &[T], p: &ParT<T>) -> Option<Vec<(T, T)>> {

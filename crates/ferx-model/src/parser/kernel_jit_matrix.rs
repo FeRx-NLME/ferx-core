@@ -133,6 +133,34 @@ struct Tables {
     kap: Vec<(usize, usize, usize, f64)>,
     /// [`kappa_base`]: the base layout's.
     base: Vec<(usize, usize, usize, f64)>,
+    /// `kap` by its result lane, and by its right factor's: a solve runs lane by lane, and
+    /// scanning the whole table at each made it quadratic in the lanes.
+    by_out: ByLane,
+    by_right: ByLane,
+}
+
+/// The entries of a [`kappa`] table grouped by one of their lanes, each group in the table's
+/// order.
+struct ByLane {
+    terms: Vec<(usize, usize, usize, f64)>,
+    /// Lane `l`'s group is `terms[starts[l]..starts[l + 1]]`.
+    starts: Vec<usize>,
+}
+
+impl ByLane {
+    fn new(
+        l: usize, kap: &[(usize, usize, usize, f64)],
+        lane: impl Fn(&(usize, usize, usize, f64)) -> usize,
+    ) -> ByLane {
+        let mut terms = kap.to_vec();
+        terms.sort_by_key(&lane); // stable: the table's order within a lane
+        let starts = (0..=l).map(|x| terms.partition_point(|t| lane(t) < x)).collect();
+        ByLane { terms, starts }
+    }
+
+    fn of(&self, l: usize) -> &[(usize, usize, usize, f64)] {
+        &self.terms[self.starts[l]..self.starts[l + 1]]
+    }
 }
 
 thread_local! {
@@ -149,7 +177,13 @@ fn tables(layout: Layout) -> std::rc::Rc<Tables> {
         }
         #[cfg(test)]
         TABLE_BUILDS.with(|c| c.set(c.get() + 1));
-        let x = std::rc::Rc::new(Tables { kap: kappa(layout), base: kappa_base(layout) });
+        let (l, kap) = (layout.lanes(), kappa(layout));
+        let x = std::rc::Rc::new(Tables {
+            by_out: ByLane::new(l, &kap, |t| t.0),
+            by_right: ByLane::new(l, &kap, |t| t.2),
+            kap,
+            base: kappa_base(layout),
+        });
         t.push((layout, x.clone()));
         x
     })
@@ -410,9 +444,9 @@ impl MatSpec {
     fn forward(&self, layout: Layout, a: &[f64], b: &[f64], out: &mut [f64]) -> bool {
         let (n, l) = (self.n, layout.lanes());
         let nn = n * n;
-        let kap = &tables(layout).kap;
+        let tb = tables(layout);
         match self.op {
-            MatOp::Mul => at_lanes!(l, |l| mul_lanes(n, l, kap, a, b, out)),
+            MatOp::Mul => at_lanes!(l, |l| mul_lanes(n, l, &tb.kap, a, b, out)),
             MatOp::Solve => {
                 let Some(lu) = Lu::of(a, n, l, false) else {
                     return false;
@@ -425,8 +459,8 @@ impl MatSpec {
                             rhs[i * n + j] = b[at(n, l, i, j, ll)];
                         }
                     }
-                    for &(lt, p, q, k) in kap {
-                        if lt != ll || (p == 0 && q == ll) {
+                    for &(_, p, q, k) in tb.by_out.of(ll) {
+                        if p == 0 && q == ll {
                             continue;
                         }
                         for i in 0..n {
@@ -504,7 +538,7 @@ impl MatSpec {
                 (MatOp::Solve, Sweep::TangentReverse) => {
                     solve_rev_tangent(n, l, lb, &tb.base, a, x, sa, sb, cb, abar, bbar)
                 }
-                (MatOp::Solve, _) => solve_rev(n, l, &tb.kap, a, x, sa, sb, cb, abar, bbar),
+                (MatOp::Solve, _) => solve_rev(n, l, &tb, a, x, sa, sb, cb, abar, bbar),
             };
             if !ok {
                 return false;
@@ -667,8 +701,8 @@ impl Lu {
 /// `P̄ = Λ` and fails the call either way, so every call that succeeds has the same bits.
 #[allow(clippy::too_many_arguments)]
 fn solve_rev(
-    n: usize, l: usize, kap: &[(usize, usize, usize, f64)], q: &[f64], x: &[f64], sq: &Support,
-    sx: &Support, xb: &[f64], qbar: &mut [f64], pbar: &mut [f64],
+    n: usize, l: usize, tb: &Tables, q: &[f64], x: &[f64], sq: &Support, sx: &Support, xb: &[f64],
+    qbar: &mut [f64], pbar: &mut [f64],
 ) -> bool {
     let nn = n * n;
     let Some(lu) = Lu::of(q, n, l, true) else {
@@ -682,8 +716,8 @@ fn solve_rev(
                 rhs[i * n + j] = xb[at(n, l, i, j, ll)];
             }
         }
-        for &(lt, p, qq, k) in kap {
-            if qq != ll || (p == 0 && lt == ll) {
+        for &(lt, p, _, k) in tb.by_right.of(ll) {
+            if p == 0 && lt == ll {
                 continue;
             }
             // `X_ll` read by equation `lt` through `Q_p`: subtract `κ·Q_pᵀ·Λ_lt`.
@@ -707,7 +741,7 @@ fn solve_rev(
     for e in 0..nn * l {
         pbar[e] += lam[e];
     }
-    for &(lt, p, qq, k) in kap {
+    for &(lt, p, qq, k) in &tb.kap {
         for i in 0..n {
             for m in 0..n {
                 let mut s = 0.0;

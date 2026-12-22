@@ -6753,7 +6753,9 @@ impl Plan {
         p_bar: &mut [f64], du_bar: &[f64],
     ) -> Option<bool> {
         // A cut would rank its own directions, not the forward's: no directional cuts.
-        debug_assert!(!layout.th, "a cut reverse at the directional layout");
+        if layout.th {
+            return None;
+        }
         let sub = self.restrict(keep)?;
         Some(sub.sweep_back_of(self, f, layout, Sweep::Reverse, seeds, u_bar, p_bar, du_bar))
     }
