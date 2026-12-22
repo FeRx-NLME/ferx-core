@@ -441,7 +441,7 @@ pub(super) fn counts(
     code: &[Flat], n_regs: usize, eta_regs: &[(u32, usize)], loops: &[CallKind], outs: &[u32],
     q: usize,
 ) -> Plans {
-    let real = direction_masks(code, n_regs, eta_regs, loops, false);
+    let real = direction_masks(code, n_regs, eta_regs, loops, &[]);
     let sites = call_sites(code);
     let needed = adjoint_needed(code, n_regs, loops, outs, &sites);
     let mut m = vec![DirMask::NONE; n_regs];
@@ -1018,6 +1018,172 @@ mod tests {
             assert!(dense.0[3][1..].iter().all(|&x| x == 0.0), "{m:?}: u3 has no lane");
             assert!(dense.0[2][1] != 0.0 && dense.0[4][1] != 0.0);
         }
+    }
+
+    /// The dose cycle of `coupled`'s system at steady state: `u0` dosed by an amount carrying η0,
+    /// `u2`'s elimination carrying η1. `None` as the call kind would be a failed recording.
+    fn steady(method: crate::ode::solver::OdeMethod) -> Recording {
+        FORCE.with(|f| f.set(true));
+        let _rec = begin();
+        let (e0, e1) = (Tr::eta(0, 0.1), Tr::eta(1, 0.1));
+        let k = |c: f64| Tr::from_f64(c);
+        let (dose, p) = (k(2.0) * e0.exp(), [k(0.5) * e1.exp()]);
+        let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
+            du[0] = -(k(0.5) * u[0]);
+            du[1] = k(0.5) * u[0] - k(0.5) * u[1];
+            du[2] = k(0.5) * u[1] - p[0] * u[2] / (k(1.0) + u[2]) - k(0.3) * u[2];
+        };
+        let opts = OdeSolverOptions { reltol: 1e-8, abstol: 1e-10, method, ..Default::default() };
+        let cycle = |u: &[Tr]| -> Option<Vec<Tr>> {
+            let mut u = u.to_vec();
+            u[0] = u[0] + dose;
+            let mut auto = OdeAutoSwitchState::default();
+            let (hard, _) =
+                Tr::ode_segment(&rhs, &u, (0.0, 6.0), &p, &[6.0], &[], &opts, &mut auto)?;
+            Some(hard[0].u.clone())
+        };
+        let solve: Box<super::super::SolveFn> = Box::new(|maps| {
+            let mut u = vec![0.0; 3];
+            for _ in 0..200 {
+                u = maps[0](&u)?;
+            }
+            Some((u, super::super::Found::Fixed(0)))
+        });
+        let maps: [&dyn Fn(&[Tr]) -> Option<Vec<Tr>>; 1] = [&cycle];
+        let y = super::super::record_fixed(3, &[], &[0.0; 3], &maps, solve).expect("records");
+        end(Some(y.iter().map(|x| x.reg()).collect())).expect("records")
+    }
+
+    /// A steady-state dose prunes as any other: the state the cycle repeats carries the
+    /// directions the cycle gives it (`u0` and `u1` η0 alone, `u2` both), in the call's outputs
+    /// and in the segment inside the cycle, and the lanes and gradients are the unpruned
+    /// kernels', every stepper, to second order. Measured worst relative difference 0 (bit for
+    /// bit) on Linux; the bound leaves round-off for another libm. Mutations: every coordinate
+    /// starting over all directions leaves the segment dense; stopping after the first recording
+    /// drops `u2`'s η0 lane, which only reaches it through the state the cycle starts from.
+    #[test]
+    fn a_steady_state_dose_prunes_its_cycle() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        for m in METHODS {
+            let rec = steady(m);
+            let want = vec![vec![0], vec![0], vec![0, 1]];
+            let as_ix = |d: &[super::super::DirMask]| -> Vec<Vec<usize>> {
+                d.iter().map(|m| (0..2).filter(|&k| m.has(k)).collect()).collect()
+            };
+            let mut seen = (0, 0);
+            for c in &rec.loops {
+                match c {
+                    CallKind::Ode(s) => {
+                        seen.0 += 1;
+                        assert_eq!(as_ix(s.state_dirs()), want, "{m:?}: the cycle's segment");
+                    }
+                    CallKind::Fixed(_) => {
+                        seen.1 += 1;
+                        assert_eq!(as_ix(c.state_dirs()), want, "{m:?}: the call");
+                    }
+                    _ => panic!("no other call"),
+                }
+            }
+            assert_eq!(seen, (1, 1), "{m:?}: one cycle, recorded once in the end");
+            let mut worst = 0.0f64;
+            for lay in [first, Layout { m: 3, ..first }] {
+                let run = |prune: bool| {
+                    NO_PRUNE.with(|f| f.set(!prune));
+                    let rec = steady(m);
+                    NO_PRUNE.with(|f| f.set(false));
+                    lanes_and_grads(rec, lay, 2)
+                };
+                let (dense, pruned) = (run(false), run(true));
+                assert!(dense.0[2][1] != 0.0 && dense.0[2][2] != 0.0, "both reach the last");
+                assert!(dense.0[0][2] == 0.0 && dense.0[1][2] == 0.0, "η1 reaches neither");
+                let flat = |r: &(Vec<Vec<f64>>, Vec<Vec<f64>>)| -> Vec<f64> {
+                    r.0.iter().chain(&r.1).flatten().copied().collect()
+                };
+                for (x, y) in flat(&dense).iter().zip(&flat(&pruned)) {
+                    assert!(x.is_finite() && y.is_finite());
+                    worst = worst.max((x - y).abs() / (1.0 + x.abs()));
+                }
+            }
+            eprintln!("steady state, pruned vs unpruned, {m:?}: {worst:e}");
+            assert!(worst < 1e-13, "{m:?}: {worst:e}");
+        }
+    }
+
+    /// The jump at a moving switch reaches the states downstream of the one whose rate changes,
+    /// although their own rates are the same on both arms: to second order the crossing moves
+    /// them, so a jump that leaves them where they were (`moved_by_switch` without its closure)
+    /// gives a wrong second derivative and an exact first one. The packed second-order lanes of
+    /// `u1` (which reads the switched `u0`) and `u2` (which reads `u1` only) against central
+    /// differences of the first-order lanes.
+    #[test]
+    fn a_switch_moves_the_states_downstream_of_it_to_second_order() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        use crate::sens::num::BranchCmp;
+        let lanes = |lay: Layout, eta: [f64; 2]| -> Vec<Vec<f64>> {
+            let _rec = begin();
+            let (e0, e1) = (Tr::eta(0, eta[0]), Tr::eta(1, eta[1]));
+            let k = |c: f64| Tr::from_f64(c);
+            let thr = k(0.6) * e1.exp();
+            let u0 = vec![k(1.0) + k(0.2) * e0, k(0.0), k(0.0)];
+            let rhs = move |u: &[Tr], _p: &[Tr], _t: Tr, du: &mut [Tr]| {
+                let n = 3;
+                let (g, bias) = (u[0] - thr, if u.len() > n { u[n] } else { k(0.0) });
+                if u.len() == n {
+                    crate::ode::solver::note_switches(1);
+                }
+                let rate = Tr::select_if(BranchCmp::Gt, g + bias, k(0.0), k(0.2), k(0.8));
+                du[0] = -(rate * u[0]);
+                du[1] = k(0.5) * u[0] - k(0.5) * u[1];
+                du[2] = k(0.5) * u[1] - k(0.3) * u[2];
+                if u.len() > n {
+                    du[n] = g;
+                }
+            };
+            let opts = OdeSolverOptions {
+                reltol: 1e-11,
+                abstol: 1e-13,
+                method: crate::ode::solver::OdeMethod::Rk45,
+                ..Default::default()
+            };
+            let mut auto = OdeAutoSwitchState::default();
+            let (hard, _) =
+                Tr::ode_segment(&rhs, &u0, (0.0, 6.0), &[], &[6.0], &[], &opts, &mut auto)
+                    .expect("records as a loop call");
+            let y: Vec<u32> = hard[0].u.iter().map(|x| x.reg()).collect();
+            let plan = end(Some(y)).expect("records").plan(lay, 2, 0).expect("plans");
+            let l = lay.lanes();
+            let mut u = vec![0.0; 2 * l];
+            for k in 0..2 {
+                u[k * l] = eta[k];
+                u[k * l + 1 + k] = 1.0;
+            }
+            let fwd = plan.forward_kept(lay, &u, &[]).expect("runs");
+            (0..3).map(|i| plan.kept_out(&fwd, i).to_vec()).collect()
+        };
+        let first = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let (at, h) = ([0.1, 0.1], 1e-4);
+        let exact = lanes(Layout { m: 3, ..first }, at);
+        let mut worst = 0.0f64;
+        for l in 0..2 {
+            let shifted = |s: f64| {
+                lanes(first, std::array::from_fn(|k| at[k] + if k == l { s } else { 0.0 }))
+            };
+            let (hi, lo) = (shifted(h), shifted(-h));
+            for i in 0..3 {
+                for k in l..2 {
+                    // The packed payload: (0,0), (1,0), (1,1).
+                    let got = exact[i][3 + k * (k + 1) / 2 + l];
+                    let fd = (hi[i][1 + k] - lo[i][1 + k]) / (2.0 * h);
+                    eprintln!("∂²u{i}/∂η{k}∂η{l}: {got:.6e} vs {fd:.6e}");
+                    assert!(got.is_finite() && fd.is_finite());
+                    worst = worst.max((got - fd).abs());
+                }
+            }
+        }
+        eprintln!("second derivatives past a moving switch vs differences: {worst:e}");
+        assert!(exact[2][5].abs() > 1e-3, "the crossing bends the last state: {}", exact[2][5]);
+        assert!(worst < 1e-5, "{worst:e}");
     }
 
     /// Two independent compartments with a dose between two segments: `a` decays at a rate

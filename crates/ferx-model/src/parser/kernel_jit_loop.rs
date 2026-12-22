@@ -123,10 +123,6 @@ impl LoopSpec {
     pub(super) fn state_dirs(&self) -> &[DirMask] {
         &self.state_dirs
     }
-    /// The directions of output `k`: its state's, over the span.
-    pub(super) fn out_dirs(&self, k: usize) -> DirMask {
-        self.state_dirs.get(k % self.n).cloned().unwrap_or(DirMask::ALL)
-    }
     /// The states the call carries.
     pub(super) fn n_state(&self) -> usize {
         self.n
@@ -456,16 +452,14 @@ impl Pending {
     }
 
     /// Build the chunk program; `var_mask(i)` is variable `i`'s directions.
-    fn finish(
-        self, masks: &[DirMask], dense: &DirMask, var_mask: impl Fn(usize) -> DirMask,
-    ) -> LoopBody {
+    fn finish(self, masks: &[DirMask], var_mask: impl Fn(usize) -> DirMask) -> LoopBody {
         let spec: Vec<(DirMask, u16)> = self
             .ins
             .iter()
             .enumerate()
             .map(|(i, &r)| {
                 if i < self.n_vars {
-                    (&var_mask(i) & dense, u16::MAX)
+                    (var_mask(i), u16::MAX)
                 } else {
                     (capture_mask(masks, r), u16::MAX)
                 }
@@ -578,7 +572,7 @@ impl StateLanes {
     }
 
     /// Method `mi`'s bodies, built over these lanes.
-    fn build(&self, mi: usize, s: Staged, masks: &[DirMask], dense: &DirMask) -> MethodBodies {
+    fn build(&self, mi: usize, s: Staged, masks: &[DirMask]) -> MethodBodies {
         let (n, c) = (self.u.len(), s.c);
         let cm = &self.carried[mi];
         let state_and_carried = |i: usize| {
@@ -604,14 +598,10 @@ impl StateLanes {
             method: s.method,
             c,
             cl: s.cl,
-            start: s.start.finish(masks, dense, state_and_carried),
-            step: s.step.finish(masks, dense, state_and_carried),
-            accept: s.accept.finish(masks, dense, |i| stepped[i].clone()),
-            forced: s
-                .forced
-                .into_iter()
-                .map(|b| b.finish(masks, dense, state_and_carried))
-                .collect(),
+            start: s.start.finish(masks, state_and_carried),
+            step: s.step.finish(masks, state_and_carried),
+            accept: s.accept.finish(masks, |i| stepped[i].clone()),
+            forced: s.forced.into_iter().map(|b| b.finish(masks, state_and_carried)).collect(),
         }
     }
 }
@@ -651,20 +641,7 @@ pub(super) fn record_segment(
     let opts = if opts.method == OdeMethod::Linear { opts.for_integration() } else { *opts };
     let (t0, tf) = t_span;
     let dt0 = opts.initial_dt.min((tf - t0) / 10.0).max(opts.min_dt);
-    // Inside a sub-plan region every input lane may be live (its parameters are dense).
-    let masks = rec(|r| {
-        if r.sub_depth > 0 {
-            Rc::new(vec![DirMask::ALL; r.n_regs as usize])
-        } else {
-            r.masks()
-        }
-    });
-    // Every lane the state can carry: what its inputs do.
-    let dense = u0
-        .iter()
-        .chain(params)
-        .fold(DirMask::NONE, |m, x| m | masks.get(x.r as usize).unwrap_or(&DirMask::NONE));
-    let dense = if dense.no_dirs() { DirMask::ALL } else { dense };
+    let masks = rec(|r| r.masks());
     let mut caps: Vec<u32> = Vec::new();
     let u0v: Vec<f64> = u0.iter().map(|x| x.v).collect();
 
@@ -791,17 +768,15 @@ pub(super) fn record_segment(
         .flat_map(|(a, b)| [a, b])
         .filter(|x| x.dep)
         .fold(DirMask::NONE, |m, x| m | masks.get(x.r as usize).unwrap_or(&DirMask::NONE));
-    let u_in: Vec<DirMask> =
-        u0.iter().map(|x| masks.get(x.r as usize).unwrap_or(&dense).clone() | &span_dirs).collect();
+    let u_in: Vec<DirMask> = u0.iter().map(|x| masks[x.r as usize].clone() | &span_dirs).collect();
     let reached = StateLanes::reach(&rhs_p, &jumps_p, &staged, u_in, &masks);
     let lanes = if super::reach::pruning() { reached } else { StateLanes::dense(n, &staged) };
     let state_lanes = |i: usize| lanes.u.get(i).cloned().unwrap_or(DirMask::NONE);
-    let sw_g = g_p.map(|g| g.finish(&masks, &dense, state_lanes));
-    let jumps: Vec<LoopBody> =
-        jumps_p.into_iter().map(|j| j.finish(&masks, &dense, state_lanes)).collect();
-    let rhs_body = rhs_p.finish(&masks, &dense, state_lanes);
+    let sw_g = g_p.map(|g| g.finish(&masks, state_lanes));
+    let jumps: Vec<LoopBody> = jumps_p.into_iter().map(|j| j.finish(&masks, state_lanes)).collect();
+    let rhs_body = rhs_p.finish(&masks, state_lanes);
     let methods: Vec<MethodBodies> =
-        staged.into_iter().enumerate().map(|(mi, s)| lanes.build(mi, s, &masks, &dense)).collect();
+        staged.into_iter().enumerate().map(|(mi, s)| lanes.build(mi, s, &masks)).collect();
     let spec = Arc::new(LoopSpec {
         n,
         n_caps: caps.len(),
@@ -904,8 +879,10 @@ pub struct LoopKernels {
 
 /// The live lanes of every body's variables, laid out as the bodies are (`LoopKernels::body`).
 struct Live {
-    /// The lane count they are for (the layout's); `0` at a tangent layout, whose blocks beyond
-    /// the base lanes are not the directions' (every lane is kept).
+    /// The lane count they are for (the layout's); `0` where every lane is kept: with one lane,
+    /// and at a tangent layout. A tangent block's lane is not zero wherever the base block's is
+    /// (a state past a lagged arrival has a zero first-order lane whose tangent along the lag is
+    /// not), so the base lanes' directions say nothing of it.
     lanes: usize,
     methods: Vec<[BodyLive; 3]>,
     forced: Vec<Vec<BodyLive>>,
@@ -916,24 +893,25 @@ struct Live {
 /// the one it has.
 #[derive(Default)]
 struct BodyLive {
-    lists: Vec<Arc<[u32]>>,
+    lists: Vec<Option<Arc<[u32]>>>,
     ix: Box<[u16]>,
 }
 
 impl BodyLive {
-    /// Variable `v`'s live lanes.
-    fn of(&self, v: usize) -> &[u32] {
-        &self.lists[self.ix[v] as usize]
+    /// Variable `v`'s live lanes; `None` where that is all of them.
+    fn of(&self, v: usize) -> Option<&[u32]> {
+        self.lists[self.ix[v] as usize].as_deref()
     }
 }
 
 /// Per variable of `b` the lanes of its slot that can be nonzero at `layout`: the value lane,
 /// and every other lane its directions reach ([`chunk_known`], the lanes its kernel reads).
-fn live_lanes(b: &LoopBody, layout: Layout) -> BodyLive {
+fn live_lanes(b: &LoopBody, layout: Layout, rank: Option<&super::Rank>) -> BodyLive {
     if layout.tan > 0 {
         return BodyLive::default();
     }
-    let known = super::chunk_known(layout, &b.prog.spec);
+    let spec = b.prog.spec_at(layout, rank);
+    let known = super::chunk_known(layout, &spec);
     let lanes = layout.lanes();
     let mut out = BodyLive::default();
     let mut ix = Vec::with_capacity(b.n_vars);
@@ -942,8 +920,8 @@ fn live_lanes(b: &LoopBody, layout: Layout) -> BodyLive {
             .filter(|&k| k == 0 || known(0, (v * lanes + k) as u32).is_none())
             .map(|k| k as u32)
             .collect();
-        let list = interned_lanes(live);
-        let at = out.lists.iter().position(|x| Arc::ptr_eq(x, &list)).unwrap_or_else(|| {
+        let list = (live.len() < lanes).then(|| interned_lanes(live));
+        let at = out.lists.iter().position(|x| *x == list).unwrap_or_else(|| {
             out.lists.push(list);
             out.lists.len() - 1
         });
@@ -1156,9 +1134,8 @@ impl LoopKernels {
         let jumps = spec.jumps.iter().map(get).collect::<Option<Vec<_>>>()?;
         let sl = Slots::of(spec);
         let t = spec.tables.get_or_init(|| interned(LoopTables::of(spec, sl))).clone();
-        let lv = |b: &LoopBody| live_lanes(b, layout);
+        let lv = |b: &LoopBody| live_lanes(b, layout, rank);
         let live = Live {
-            // One lane is every lane: nothing to pick out of a slot.
             lanes: if layout.tan == 0 && layout.lanes() > 1 { layout.lanes() } else { 0 },
             methods: spec
                 .methods
@@ -1662,7 +1639,7 @@ impl LoopRun {
                     let s = s as usize;
                     // The clock rides in the entry.
                     if read && s != ts && s != ts + 1 && !st.known[s] {
-                        self.save(log, &buf, s, live.map(|x| x.of(v)));
+                        self.save(log, &buf, s, live.and_then(|x| x.of(v)));
                         st.known[s] = true;
                     }
                 }
@@ -2416,7 +2393,7 @@ impl Regen {
                         // The variable the forward saved it at: the first of its reads.
                         let var = (0..b.n_vars).find(|&j| b.reads[j] && table[j] as usize == s);
                         let lanes =
-                            live.map(|x| x.of(var.expect("a saved slot is read by its body")));
+                            live.and_then(|x| x.of(var.expect("a saved slot is read by its body")));
                         let put = |dst: &mut [f64], v: &[f64]| match lanes {
                             Some(lanes) => {
                                 dst.fill(0.0);

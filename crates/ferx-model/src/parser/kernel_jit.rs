@@ -80,11 +80,25 @@ impl CallKind {
     /// shape plan alike; two that differ only in the directions (a dose into another
     /// compartment) do not, or one subject would run on kernels with the other's lanes dropped.
     fn shape(&self) -> (usize, usize, &[DirMask]) {
-        let dirs = match self {
+        (self.n_in(), self.n_out(), self.state_dirs())
+    }
+    /// The plans the call runs over the outer plan's lanes.
+    fn sub_plans(&self) -> &[Arc<Plan>] {
+        match self {
+            CallKind::Fixed(f) => &f.maps,
+            CallKind::Repeat(r) => std::slice::from_ref(&r.body),
+            CallKind::Ode(_) | CallKind::Mat(_) => &[],
+        }
+    }
+    /// The directions of the call's state, where the call follows them per state: output `k` is
+    /// state `k % n` at some time. Empty for a call whose every output reads every input.
+    fn state_dirs(&self) -> &[DirMask] {
+        match self {
             CallKind::Ode(s) => s.state_dirs(),
-            _ => &[],
-        };
-        (self.n_in(), self.n_out(), dirs)
+            CallKind::Fixed(f) => &f.dirs,
+            CallKind::Repeat(r) => &r.dirs,
+            CallKind::Mat(_) => &[],
+        }
     }
 }
 
@@ -224,10 +238,9 @@ pub struct Rec {
     /// The exact linear path's segments this recording integrated instead
     /// ([`RecHooks::note_linear_decline`]): the plan reports them on every run.
     declined: usize,
-    /// How many sub-plan regions ([`fixed::record_sub`]) enclose the code being recorded: a
-    /// sub-plan's inputs are dense (any lane may be live), so a loop call recorded inside
-    /// one cannot read its inputs' live directions off the open recording.
-    sub_depth: u32,
+    /// The variables of the sub-plan regions ([`fixed::record_sub`]) being recorded, with the
+    /// directions each can carry: what a call recorded inside one reads its masks from.
+    sub_vars: Vec<(u32, DirMask)>,
     /// The plans this recording serves ([`recorded`]): it keeps its hash-consing decisions
     /// (`trace`), from which a template of it can replay another subject's recording.
     family: Option<SubjectKey>,
@@ -375,13 +388,17 @@ impl Rec {
     /// Each register's live directions over the code recorded so far ([`direction_masks`],
     /// not dense), walking only what was recorded since the last call.
     fn masks(&mut self) -> std::rc::Rc<Vec<DirMask>> {
-        self.mask_walk.extend(&self.code, self.n_regs as usize, &self.eta_regs, &self.loops, false);
+        let n = self.n_regs as usize;
+        let walk = |w: &mut MaskWalk| {
+            w.extend(&self.code, n, &self.eta_regs, &self.sub_vars, &self.loops, &[]);
+        };
+        walk(&mut self.mask_walk);
         #[cfg(test)]
-        assert_eq!(
-            *self.mask_walk.m,
-            direction_masks(&self.code, self.n_regs as usize, &self.eta_regs, &self.loops, false),
-            "the extended masks are the whole recording's"
-        );
+        {
+            let mut whole = MaskWalk::default();
+            walk(&mut whole);
+            assert_eq!(self.mask_walk.m, whole.m, "the extended masks are the whole recording's");
+        }
         self.mask_walk.m.clone()
     }
     /// Register `r`'s recorded value.
@@ -1396,9 +1413,9 @@ pub struct Recording {
     theta_regs: Vec<(u32, usize)>,
     loops: Vec<CallKind>,
     ode: bool,
-    /// The θ slots carry every η lane (a steady-state call's sub-plan, whose inputs are the
-    /// outer recording's values): no lane of theirs is known to be zero.
-    dense: bool,
+    /// The directions of each θ slot of a sub-plan ([`fixed`]), whose slots are the call's state
+    /// and the outer recording's values. Empty: the model's θ, which carry none.
+    slot_dirs: Vec<DirMask>,
     /// The linear segments it integrated instead (`Rec::declined`).
     declined: usize,
     /// Every register's recorded value was finite ([`Rec::nonfinite`]).
@@ -1452,7 +1469,7 @@ pub fn end(outs: Option<Vec<u32>>) -> Result<Recording, (String, FailScope)> {
         let same = r.at == t.trace.len()
             && (r.n_regs, &outs, r.guard, &r.marks) == (p.n_regs, &p.outs, p.guard, &t.raw_marks)
             && (&r.eta_regs, &r.theta_regs) == (&p.eta_regs, &p.theta_regs)
-            && (r.ode, r.declined, p.dense) == (p.ode, p.declined, false)
+            && (r.ode, r.declined, p.slot_dirs.is_empty()) == (p.ode, p.declined, true)
             && r.loops.iter().map(CallKind::shape).eq(p.loops.iter().map(CallKind::shape))
             && r.code.len() == t.raw.len()
             && r.code.iter().zip(&t.raw).all(|(a, b)| a.same(b));
@@ -1471,7 +1488,7 @@ pub fn end(outs: Option<Vec<u32>>) -> Result<Recording, (String, FailScope)> {
             theta_regs: r.theta_regs,
             loops: r.loops,
             ode: r.ode,
-            dense: false,
+            slot_dirs: Vec::new(),
             declined: r.declined,
             finite: !r.nonfinite,
             tie: Tie { family: r.family, replayed: Some(t), ..Tie::default() },
@@ -1502,7 +1519,7 @@ pub fn end(outs: Option<Vec<u32>>) -> Result<Recording, (String, FailScope)> {
         theta_regs: r.theta_regs,
         loops: r.loops,
         ode: r.ode,
-        dense: false,
+        slot_dirs: Vec::new(),
         declined: r.declined,
         finite: !r.nonfinite,
         tie,
@@ -4194,6 +4211,18 @@ impl ChunkProgram {
         })
     }
 
+    /// The input structure the kernels over `layout` are folded by: at the directional layout
+    /// `lower_spec`'s in the order `rank`.
+    fn spec_at(
+        &self, layout: Layout, rank: Option<&Rank>,
+    ) -> std::borrow::Cow<'_, [(DirMask, u16)]> {
+        if layout.th {
+            lower_spec(&self.spec, layout.n as usize, rank.map(|r| &r[..])).into()
+        } else {
+            self.spec.as_slice().into()
+        }
+    }
+
     /// The kernel over `layout` for `sweep` (built on first use); at the directional layout in
     /// η's own order.
     fn get(&self, layout: Layout, sweep: Sweep) -> Option<Arc<Tiered>> {
@@ -4232,11 +4261,7 @@ impl ChunkProgram {
         // directions (`ir::tangent_packed`).
         let base = layout.base();
         let f = ir::forward(code, self.n_regs, base);
-        let f = if base.th {
-            fold_chunk(&f, base, &lower_spec(&self.spec, base.n as usize, rank.as_deref()))
-        } else {
-            fold_chunk(&f, base, &self.spec)
-        };
+        let f = fold_chunk(&f, base, &self.spec_at(base, rank.as_ref()));
         if sweep == Sweep::TangentReverseRows {
             let built = (layout.tan == 0)
                 .then(|| ir::tangent_reverse_rows(&f, self.n_in, layout.lanes()))
@@ -4867,17 +4892,18 @@ impl std::ops::BitAnd<&DirMask> for &DirMask {
 
 /// Each register's live directions: the η a value can depend on (bit `k` = η `k`), and
 /// `DirMask::FREE` when it depends on any input. A lane outside it is an exact zero, whatever the
-/// inputs' values.
+/// inputs' values. `slot_dirs` are the θ slots' ([`Recording::slot_dirs`]).
 pub fn direction_masks(
-    code: &[Flat], n_regs: usize, eta_regs: &[(u32, usize)], loops: &[CallKind], dense: bool,
+    code: &[Flat], n_regs: usize, eta_regs: &[(u32, usize)], loops: &[CallKind],
+    slot_dirs: &[DirMask],
 ) -> Vec<DirMask> {
     let mut w = MaskWalk::default();
-    w.extend(code, n_regs, eta_regs, loops, dense);
+    w.extend(code, n_regs, eta_regs, &[], loops, slot_dirs);
     std::rc::Rc::unwrap_or_clone(w.m)
 }
 
 /// [`direction_masks`] of a prefix of a recording, extended as the recording grows (#3356):
-/// the masks, how far into `code` and `eta_regs` they were computed, and the loop-argument state
+/// the masks, how far into `code`, `eta_regs` and `sub_vars` they were computed, and the loop-argument state
 /// at that point. An ODE segment reads the open recording's masks ([`Rec::masks`]); walking it
 /// whole per segment was quadratic in a time-varying subject's records.
 #[derive(Clone, Default)]
@@ -4886,6 +4912,7 @@ struct MaskWalk {
     m: std::rc::Rc<Vec<DirMask>>,
     code: usize,
     etas: usize,
+    vars: usize,
     loop_acc: DirMask,
     in_args: bool,
     /// The loop call the walk is past, whose outputs it is reading.
@@ -4893,21 +4920,24 @@ struct MaskWalk {
 }
 
 impl MaskWalk {
-    /// Walk `code` and `eta_regs` past where the walk stood.
+    /// Walk `code`, `eta_regs` and `sub_vars` past where the walk stood.
     fn extend(
-        &mut self, code: &[Flat], n_regs: usize, eta_regs: &[(u32, usize)], loops: &[CallKind],
-        dense: bool,
+        &mut self, code: &[Flat], n_regs: usize, eta_regs: &[(u32, usize)],
+        sub_vars: &[(u32, DirMask)], loops: &[CallKind], slot_dirs: &[DirMask],
     ) {
         let m = std::rc::Rc::make_mut(&mut self.m);
         m.resize(n_regs, DirMask::NONE);
         for &(r, k) in &eta_regs[self.etas..] {
             m[r as usize] = DirMask::eta(k);
         }
+        for (r, v) in &sub_vars[self.vars..] {
+            m[*r as usize] = v.clone();
+        }
         // A loop call's outputs depend on what its inputs do (its `LoopArg`s, which start
-        // afresh at each call's first); an ODE call's output is one state at one time, which
-        // carries what that state does over the segment (`LoopSpec::state_dirs`), so a state no
-        // direction reaches stays free of it across the call (a dose into one compartment
-        // leaves the others' lanes out). A dense plan keeps the union.
+        // afresh at each call's first); a call that follows its states one by one
+        // (`CallKind::state_dirs`) gives each output its own state's, so a state no direction
+        // reaches stays free of it across the call (a dose into one compartment leaves the
+        // others' lanes out).
         for f in &code[self.code..] {
             if let Flat::LoopArg { a } = *f {
                 if !self.in_args {
@@ -4923,19 +4953,16 @@ impl MaskWalk {
             }
             let Some(d) = def(f) else { continue };
             let v = match *f {
-                Flat::LoopOut { k, .. } => match self.call.and_then(|c| loops.get(c)) {
-                    Some(CallKind::Ode(spec)) if !dense => {
-                        &self.loop_acc & &spec.out_dirs(k as usize)
+                Flat::LoopOut { k, .. } => {
+                    match self.call.and_then(|c| loops.get(c)).map_or(&[][..], CallKind::state_dirs)
+                    {
+                        [] => self.loop_acc.clone(),
+                        dirs => &self.loop_acc & &dirs[k as usize % dirs.len()],
                     }
-                    _ => self.loop_acc.clone(),
-                },
+                }
                 Flat::LoadState { .. } => m[d as usize].clone(),
-                Flat::LoadParam { .. } => {
-                    if dense {
-                        DirMask::ALL
-                    } else {
-                        DirMask::FREE
-                    }
+                Flat::LoadParam { slot, .. } => {
+                    slot_dirs.get(slot as usize).cloned().unwrap_or(DirMask::FREE)
                 }
                 Flat::LoadSeed { .. } | Flat::LoadK { .. } => DirMask::NONE,
                 Flat::Cmp { .. }
@@ -4948,7 +4975,7 @@ impl MaskWalk {
             };
             m[d as usize] = v;
         }
-        (self.code, self.etas) = (code.len(), eta_regs.len());
+        (self.code, self.etas, self.vars) = (code.len(), eta_regs.len(), sub_vars.len());
     }
 }
 
@@ -5001,7 +5028,7 @@ impl Recording {
         use std::hash::{Hash, Hasher};
         let mut h = Fx::default();
         (&self.code, self.n_regs, &self.outs, self.guard, &self.marks).hash(&mut h);
-        (&self.eta_regs, &self.theta_regs, self.dense).hash(&mut h);
+        (&self.eta_regs, &self.theta_regs, &self.slot_dirs).hash(&mut h);
         (layout, n_eta, n_theta).hash(&mut h);
         self.loops.iter().for_each(|c| c.shape().hash(&mut h));
         #[cfg(any(test, feature = "test-support"))]
@@ -5017,8 +5044,8 @@ impl Recording {
         (t.layout, t.n_eta, t.n_theta) == (layout, n_eta, n_theta)
             && (r.n_regs, &r.outs, r.guard, &r.marks)
                 == (self.n_regs, &self.outs, self.guard, &self.marks)
-            && (&r.eta_regs, &r.theta_regs, r.dense)
-                == (&self.eta_regs, &self.theta_regs, self.dense)
+            && (&r.eta_regs, &r.theta_regs, &r.slot_dirs)
+                == (&self.eta_regs, &self.theta_regs, &self.slot_dirs)
             && r.code.len() == self.code.len()
             && r.code.iter().zip(&self.code).all(|(a, b)| a.same(b))
             && r.loops.iter().map(CallKind::shape).eq(self.loops.iter().map(CallKind::shape))
@@ -5165,10 +5192,10 @@ impl Recording {
     ) -> Option<(Plan, Vec<Box<[u32]>>)> {
         let lanes = layout.lanes();
         let n_regs = self.n_regs as usize;
-        let masks = direction_masks(&self.code, n_regs, &self.eta_regs, &self.loops, self.dense);
-        // A plan with no η slot (a steady-state sub-plan, a θ-input kernel) or a dense one
-        // carries no η lanes the analysis could remove.
-        if reach::enabled() && self.ode && !self.dense && !self.eta_regs.is_empty() {
+        let masks =
+            direction_masks(&self.code, n_regs, &self.eta_regs, &self.loops, &self.slot_dirs);
+        // A plan with no η slot (a steady-state sub-plan, a θ-input kernel) is not counted.
+        if reach::enabled() && self.ode && !self.eta_regs.is_empty() {
             reach::analyse(&self.code, n_regs, &self.eta_regs, &self.loops, &self.outs, n_eta);
         }
         let is_input = |f: &Flat| matches!(f, Flat::LoadState { .. } | Flat::LoadParam { .. });
@@ -5732,17 +5759,31 @@ impl Plan {
     }
 
     fn rank_now(&self) -> Rank {
-        type Specs<'a> = Box<dyn Iterator<Item = (&'a [(DirMask, u16)], usize)> + 'a>;
-        let specs = self.calls.iter().flat_map(|c| -> Specs<'_> {
+        let mut specs = Vec::new();
+        self.input_specs(1, &mut specs);
+        th_rank_of(self.n_eta, specs.into_iter()).into()
+    }
+
+    /// Every chunk's input structure, `weight` each, and every loop body's at the loops' own —
+    /// a steady-state or repeated call's sub-plans included.
+    fn input_specs<'a>(&'a self, weight: usize, out: &mut Vec<(&'a [(DirMask, u16)], usize)>) {
+        for c in &self.calls {
             match c {
-                Call::Chunk { prog, .. } => Box::new(std::iter::once((prog.spec.as_slice(), 1))),
+                Call::Chunk { prog, .. } => out.push((prog.spec.as_slice(), weight)),
                 Call::Loop { spec: CallKind::Ode(s), .. } => {
-                    Box::new(s.body_specs().map(|b| (b, LOOP_INPUT_WEIGHT)))
+                    out.extend(s.body_specs().map(|b| (b, LOOP_INPUT_WEIGHT)));
                 }
-                Call::Loop { .. } => Box::new(std::iter::empty()),
+                Call::Loop { spec, .. } => {
+                    spec.sub_plans().iter().for_each(|p| p.input_specs(weight, out));
+                }
             }
-        });
-        th_rank_of(self.n_eta, specs).into()
+        }
+    }
+
+    /// Run the directional layout in the order `rank` of the plan this one is a sub-plan of:
+    /// the lanes are that plan's. Whether it does (it takes one order for good).
+    fn take_rank(&self, rank: &Rank) -> bool {
+        self.th_rank.get_or_init(|| rank.clone()) == rank
     }
 
     fn resolve(&self, layout: Layout, sweep: Sweep) -> Option<Vec<Kern>> {
@@ -5758,6 +5799,11 @@ impl Plan {
                     })
                     .map(Kern::Chunk),
                 Call::Chunk { prog, .. } => prog.get_ranked(layout, sweep, rank).map(Kern::Chunk),
+                Call::Loop { spec, .. }
+                    if !rank.is_none_or(|r| spec.sub_plans().iter().all(|p| p.take_rank(r))) =>
+                {
+                    None
+                }
                 Call::Loop { spec, .. } => match spec {
                     // A tangent-rows forward runs an ODE loop's bodies as rows kernels too
                     // (`ode_loop::run_loop_rows`); its reverse per seed at one tangent.
@@ -5964,27 +6010,26 @@ impl Plan {
         let Some(fns) = self.fns(Layout::F64, Sweep::Forward) else {
             return false;
         };
-        VBUF.with(|b| {
-            let mut b = b.borrow_mut();
-            if b.len() < self.n_slots {
-                b.resize(self.n_slots, 0.0);
-            }
-            let buf = &mut b[..self.n_slots];
-            buf[..self.n_eta].copy_from_slice(&eta[..self.n_eta]);
-            buf[self.n_eta..self.n_eta + self.n_theta].copy_from_slice(&theta[..self.n_theta]);
-            if self.forward_into(&fns, buf, Layout::F64) != Some(true) {
-                return false;
-            }
-            if self.guard.is_some_and(|g| buf[g as usize] != 1.0) {
-                return false;
-            }
+        // The buffer, out of its thread-local for the run: a steady-state call's value search runs
+        // its own sub-plans through here inside this one.
+        let mut b = VBUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        if b.len() < self.n_slots {
+            b.resize(self.n_slots, 0.0);
+        }
+        let buf = &mut b[..self.n_slots];
+        buf[..self.n_eta].copy_from_slice(&eta[..self.n_eta]);
+        buf[self.n_eta..self.n_eta + self.n_theta].copy_from_slice(&theta[..self.n_theta]);
+        let ok = self.forward_into(&fns, buf, Layout::F64) == Some(true)
+            && self.guard.is_none_or(|g| buf[g as usize] == 1.0);
+        if ok {
             for (o, &s) in out.iter_mut().zip(&self.outs) {
                 *o = buf[s as usize];
             }
             #[cfg(any(test, feature = "test-support"))]
             VALUE_RUNS.with(|c| c.set(c.get() + 1));
-            true
-        })
+        }
+        VBUF.with(|c| *c.borrow_mut() = b);
+        ok
     }
 
     /// `owner`'s forward kept at the end of its inner solve ([`keep_last_run`]) as a [`Fwd`] at

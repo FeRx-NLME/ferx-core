@@ -311,6 +311,49 @@ fn case_solve(e: &[Tr]) -> Vec<Tr> {
     crate::sens::linsolve::solve_linear_system_g(&a, &b, 2).expect("nonsingular")
 }
 
+/// The flagged factorization of a matrix with two blocks, `[c0]` and the 2×2 `[c1, 1; 1, 2]`
+/// coupled below it, where one is singular at the evaluation point and not at the recording's
+/// (and the other way round): the verdict is the matrix's own, the regular solve is exact, and
+/// a singular one leaves finite values — a Rosenbrock attempt rejected on the flag reads them.
+#[test]
+fn a_singular_block_is_flagged_and_leaves_finite_values() {
+    use crate::sens::linsolve::{lu_factor_flag_g, lu_piv_len, lu_solve_in_place_g};
+    let _resets = resets_shared();
+    let f = |e: &[Tr]| -> Vec<Tr> {
+        let k = |c: f64| Tr::from_f64(c);
+        let mut m = [e[0], k(0.0), k(0.0), k(3.0), e[1], k(1.0), k(4.0), k(1.0), k(2.0)];
+        let mut piv = vec![k(0.0); lu_piv_len::<Tr>(3)];
+        let ok = lu_factor_flag_g(&mut m, &mut piv, 3);
+        let mut x = [k(1.0), k(2.0), k(3.0)];
+        lu_solve_in_place_g(&m, &piv, 3, &mut x);
+        vec![ok, x[0], x[1], x[2]]
+    };
+    let regular = [0.5, 3.0];
+    for (at, eta, ok) in [
+        (regular, [0.25, 2.0], 1.0),
+        (regular, [0.0, 3.0], 0.0),
+        (regular, [0.5, 0.5], 0.0),
+        ([0.0, 3.0], regular, 1.0),
+        ([0.5, 0.5], regular, 1.0),
+    ] {
+        let got = run2(f, at, eta);
+        assert_eq!(got[0][0], ok, "recorded at {at:?}, run at {eta:?}");
+        assert!(got.iter().flatten().all(|x| x.is_finite()), "at {eta:?}: {got:?}");
+        if ok == 1.0 {
+            let a = nalgebra::Matrix3::new(eta[0], 0.0, 0.0, 3.0, eta[1], 1.0, 4.0, 1.0, 2.0);
+            let inv = a.try_inverse().expect("regular");
+            let x = inv * nalgebra::Vector3::new(1.0, 2.0, 3.0);
+            for i in 0..3 {
+                close(got[1 + i][0], x[i], &format!("x[{i}] at {eta:?}"));
+                // ∂x/∂a_kk = −A⁻¹e_k·x_k.
+                for k in 0..2 {
+                    close(got[1 + i][1 + k], -inv[(i, k)] * x[k], &format!("∂{k} x[{i}]"));
+                }
+            }
+        }
+    }
+}
+
 type Case = (&'static str, fn(&[Tr]) -> Vec<Tr>);
 const CASES: [Case; 3] = [("expm", case_expm), ("fixed point", case_fixed), ("solve", case_solve)];
 
@@ -2957,8 +3000,7 @@ fn a_recorded_jacobian_of_a_power_at_a_zero_base_is_the_duals_slope() {
 #[test]
 fn extended_masks_match_a_fresh_walk() {
     let _rec = begin();
-    let fresh =
-        || rec(|r| direction_masks(&r.code, r.n_regs as usize, &r.eta_regs, &r.loops, false));
+    let fresh = || rec(|r| direction_masks(&r.code, r.n_regs as usize, &r.eta_regs, &r.loops, &[]));
     let check = |what: &str| assert_eq!(*rec(|r| r.masks()), fresh(), "{what}");
     let (e0, e1) = (Tr::eta(0, 1.5), Tr::eta(1, 2.5));
     let a = e0 * e0;

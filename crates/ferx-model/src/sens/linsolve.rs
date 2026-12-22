@@ -420,9 +420,17 @@ fn scc_blocks<T: PkNum>(a: &[T], n: usize) -> Vec<Vec<usize>> {
     t.out
 }
 
-/// The host factorization of block `b` of `a`: `[ok, pivots (k), LU (k·k)]`.
+/// The factorization of block `b` of `a`, as values: `[ok, pivots (k), LU (k·k)]`. A block of one
+/// entry is its own (every block of a feed-forward system), regular where the host's would be:
+/// past its tolerance, `1e-12·max(|a|, 1)`.
 fn block_host<T: PkNum>(a: &[T], n: usize, b: &[usize]) -> Vec<T> {
     let k = b.len();
+    if let [i] = *b {
+        let (d, one, zero) = (a[i * n + i].value_only(), T::from_f64(1.0), T::from_f64(0.0));
+        let tol = T::from_f64(1e-12);
+        let ok = T::select_if(crate::sens::num::BranchCmp::Gt, d.abs(), tol, one, zero);
+        return vec![ok.value_only(), zero, d];
+    }
     let mut args: Vec<T> = Vec::with_capacity(k * k + 1);
     for &i in b {
         args.extend(b.iter().map(|&j| a[i * n + j]));
