@@ -19303,6 +19303,7 @@ pub fn build_ode_spec_with(
         pk_reads_solver_time,
         affine_in_states,
         switch: switch.clone(),
+        condition_params: condition_reads.iter().flat_map(|c| c.params.iter().cloned()).collect(),
         #[cfg(feature = "survival")]
         init_indiv_reads,
         init_program,
@@ -34030,6 +34031,9 @@ pub struct OdeRhsProgram {
     /// The switch program of a model with moving switches (#2649), `None` without one: an
     /// evaluation whose `u` is longer than [`Self::state_count`] runs it instead.
     switch: Option<std::sync::Arc<SwitchRhs>>,
+    /// The individual parameters that reach an `[odes]` condition, directly or through a state
+    /// (`ode_switch::conditions_reading_params`).
+    condition_params: Vec<String>,
     /// The parameter-only subexpressions lifted out of the RK stages, and the
     /// statements evaluation runs instead of [`Self::stmts`]; `None` when the RHS
     /// has none worth lifting. See [`RhsHoist`].
@@ -34272,6 +34276,11 @@ impl OdeRhsProgram {
     #[cfg(test)]
     pub fn direct_f64_native(&self) -> bool {
         self.reg.as_ref().and_then(|r| r.native_f64()).is_some()
+    }
+
+    /// The individual parameters that reach an `[odes]` condition, directly or through a state.
+    pub(crate) fn condition_params(&self) -> &[String] {
+        &self.condition_params
     }
 
     /// How many moving switches the integration of this program watches (#2649).
