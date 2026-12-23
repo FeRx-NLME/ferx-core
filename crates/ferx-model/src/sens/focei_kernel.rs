@@ -24,12 +24,12 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::sens::jet::DualT;
+use crate::sens::linsolve::structural_zero;
 #[cfg(test)]
 use crate::sens::num::NonRecording;
 use crate::sens::num::{wsum3, BranchCmp, PkNum};
 use crate::stats::residual_error::{eval_fmag, slot_fmag, LoadingForm, RBlocks, ResidualCov};
 use crate::types::{CompiledModel, ModelParameters, Subject};
-use std::borrow::Cow;
 
 /// The population parameters the likelihood reads directly, as kernel values: Ω (by
 /// its Cholesky factor, with the `Ω⁻¹` and `log|Ω|` built from it), σ, the
@@ -104,6 +104,12 @@ impl OmegaT<f64> {
     }
 }
 
+/// `Σ a·x·y` over the terms with no structurally zero factor: across the blocks of Ω (every
+/// occasion's κ, under IOV) most have one, and a recording would carry them all.
+fn live_sum<T: PkNum>(terms: impl Iterator<Item = (T, T, T)>) -> T {
+    wsum3(0.0, terms.filter(|&(a, x, y)| ![a, x, y].into_iter().any(structural_zero)))
+}
+
 impl<T: PkNum> OmegaT<T> {
     pub fn from_chol(chol: Vec<Vec<T>>) -> Option<Self> {
         let n = chol.len();
@@ -116,14 +122,16 @@ impl<T: PkNum> OmegaT<T> {
             }
             li[i][i] = c(1.0) / chol[i][i];
             for j in 0..i {
-                let s = wsum3(0.0, (j..i).map(|k| (c(1.0), chol[i][k], li[k][j])));
-                li[i][j] = -s / chol[i][i];
+                let s = live_sum((j..i).map(|k| (c(1.0), chol[i][k], li[k][j])));
+                if !structural_zero(s) {
+                    li[i][j] = -s / chol[i][i];
+                }
             }
         }
         let mut inv = vec![vec![c(0.0); n]; n];
         for a in 0..n {
             for b in 0..=a {
-                let e = wsum3(0.0, (a..n).map(|k| (c(1.0), li[k][a], li[k][b])));
+                let e = live_sum((a..n).map(|k| (c(1.0), li[k][a], li[k][b])));
                 inv[a][b] = e;
                 inv[b][a] = e;
             }
@@ -367,7 +375,7 @@ impl<'a> LikCtx<'a> {
     /// A FREM row is any `FREMTYPE > 0`, mapped by `[frem]` or not: production's own test
     /// (`subject.fremtype.iter().any(|&ft| ft > 0)`, `stats::likelihood`), so an unmapped
     /// non-zero `FREMTYPE` is scored row by row here too (#2093 review).
-    fn dense(&self) -> bool {
+    pub fn dense(&self) -> bool {
         self.cov.is_dense()
             && !self.subject.fremtype.iter().any(|&ft| ft > 0)
             && !(0..self.subject.observations.len()).any(|j| self.censored(j).is_some())
@@ -376,13 +384,31 @@ impl<'a> LikCtx<'a> {
     /// A FREM covariate pseudo-observation row: `(θ index, η index, covariate σ index)`
     /// of its prediction `θ_i + η_e` and fixed variance `σ_c²`.
     #[inline]
-    fn frem_row(&self, j: usize) -> Option<(usize, usize, usize)> {
+    pub fn frem_row(&self, j: usize) -> Option<(usize, usize, usize)> {
         let fc = self.model.frem_config.as_ref()?;
         let ft = self.subject.fremtype.get(j).copied().unwrap_or(0);
         if ft == 0 {
             return None;
         }
         fc.fremtype_to_indices.get(&ft).map(|&(ti, ei)| (ti, ei, fc.covariate_sigma_index))
+    }
+
+    /// Row `j`'s η-sensitivity in FOCE's marginal: its `G_j`, a FREM row's unit `η_e` column.
+    pub fn marginal_g<'g, T: Copy>(
+        &self, j: usize, g: &'g [Vec<T>], c: impl Fn(f64) -> T,
+    ) -> std::borrow::Cow<'g, [T]> {
+        match self.frem_row(j) {
+            Some((_, e, _)) => (0..g[j].len())
+                .map(|l| c(if l == e { 1.0 } else { 0.0 }))
+                .collect::<Vec<T>>()
+                .into(),
+            None => g[j].as_slice().into(),
+        }
+    }
+
+    /// The rows FOCE's marginal scores at their own marginal variance (M3-censored, not FREM).
+    pub fn marginal_censored(&self, j: usize) -> bool {
+        self.frem_row(j).is_none() && self.censored(j).is_some()
     }
 
     /// A FREM row's `(prediction, variance)`: `θ_i + η_e` and `max(σ_c², 1e-12)`
@@ -452,8 +478,7 @@ impl<'a> LikCtx<'a> {
     fn prior<T: PkNum>(&self, eta: &[T], p: &ParT<T>) -> T {
         let n = eta.len();
         let oi = p.omega_inv(n);
-        let gauss = wsum3(
-            0.0,
+        let gauss = live_sum(
             (0..n)
                 .flat_map(|k| (0..n).map(move |l| (k, l)))
                 .map(|(k, l)| (oi[k][l], eta[k], eta[l])),
@@ -839,17 +864,98 @@ pub fn prior_of<T: PkNum>(ctx: &LikCtx, eta: &[T], p: &ParT<T>) -> T {
     ctx.prior(eta, p)
 }
 
-/// [`focei_rows`] at the dual width the subject needs: direction 0 is the prediction, then
-/// `η_r` under RUV IIV, then the row's `p_obs` under an SDE.
+/// `(F, ∇_η l, H̃)` of the diagonal conditional objective.
 fn focei_rows_k<T: PkNum>(
     ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>, ng: Option<&NonGauss<T>>,
     interaction: bool,
 ) -> Option<(T, Vec<T>, Vec<Vec<T>>)> {
+    focei_row_parts(ctx, f, eta, p, ng, interaction)?.reduce(g, ctx.model.residual_error_eta)
+}
+
+/// [`focei_rows`] at the dual width the subject needs: direction 0 is the prediction, then
+/// `η_r` under RUV IIV, then the row's `p_obs` under an SDE.
+pub fn focei_row_parts<T: PkNum>(
+    ctx: &LikCtx, f: &[T], eta: &[T], p: &ParT<T>, ng: Option<&NonGauss<T>>, interaction: bool,
+) -> Option<RowParts<T>> {
     let rr = ctx.model.residual_error_eta;
     match (rr.is_some(), ctx.sde) {
-        (false, false) => focei_rows::<T, 1>(ctx, f, g, eta, p, rr, ng, interaction),
-        (true, false) | (false, true) => focei_rows::<T, 2>(ctx, f, g, eta, p, rr, ng, interaction),
-        (true, true) => focei_rows::<T, 3>(ctx, f, g, eta, p, rr, ng, interaction),
+        (false, false) => focei_rows::<T, 1>(ctx, f, eta, p, rr, ng, interaction),
+        (true, false) | (false, true) => focei_rows::<T, 2>(ctx, f, eta, p, rr, ng, interaction),
+        (true, true) => focei_rows::<T, 3>(ctx, f, eta, p, rr, ng, interaction),
+    }
+}
+
+/// The diagonal conditional objective with its matrix algebra left out: what the rows, the prior
+/// and a non-Gaussian term give, each a scalar function of its own row's predictions and the
+/// parameters. [`Self::reduce`] finishes it over any `T`; a compiled gradient records only these
+/// and takes the matrix part in closed form (`ode_adjoint_objective`).
+pub struct RowParts<T> {
+    /// `F` without its `½·log|H̃|`.
+    pub f0: T,
+    /// `H̃ = base + Σ_j α_j·G_jG_jᵀ + Σ_j β_j·(e_r·G_jᵀ + G_j·e_rᵀ)`, `r` the RUV random effect
+    /// (whose `G` column is zero: it moves no prediction). Lower triangle read.
+    pub base: Vec<Vec<T>>,
+    pub alpha: Vec<T>,
+    /// Empty without RUV IIV.
+    pub beta: Vec<T>,
+    pub grad: GradParts<T>,
+}
+
+/// `∇_η l = q + Σ_j s_j·G_j`, over the prediction rows (then an SDE's variance rows).
+pub struct GradParts<T> {
+    pub s: Vec<T>,
+    pub q: Vec<T>,
+}
+
+impl<T: PkNum> GradParts<T> {
+    /// `s` from `½·∂ℓ_j/∂f_j`, `q_k = Σ_l Ω⁻¹_kl·η_l + ½·explicit_k`, plus a density group's
+    /// `½·∂c/∂η_k` (#1716).
+    fn new(oi: &[Vec<T>], eta: &[T], dl: &[T], explicit: &[T], density: Option<&[T]>) -> Self {
+        let (one, half) = (T::from_f64(1.0), T::from_f64(0.5));
+        let q = (0..eta.len())
+            .map(|k| {
+                let prior = (0..eta.len()).map(|l| (oi[k][l], eta[l], one));
+                let v = live_sum(prior) + half * explicit[k];
+                density.map_or(v, |d| v + d[k])
+            })
+            .collect();
+        GradParts { s: dl.iter().map(|&d| half * d).collect(), q }
+    }
+
+    pub fn assemble(&self, g: &[Vec<T>]) -> Vec<T> {
+        let one = T::from_f64(1.0);
+        (0..self.q.len())
+            .map(|k| self.q[k] + wsum3(0.0, (0..self.s.len()).map(|j| (one, self.s[j], g[j][k]))))
+            .collect()
+    }
+}
+
+impl<T: PkNum> RowParts<T> {
+    /// `(F, ∇_η l, H̃)`; `None` where `H̃` is not positive definite.
+    fn reduce(self, g: &[Vec<T>], rr: Option<usize>) -> Option<(T, Vec<T>, Vec<Vec<T>>)> {
+        let (one, nn) = (T::from_f64(1.0), self.base.len());
+        let mut ht = self.base;
+        for a in 0..nn {
+            for b in 0..=a {
+                let mut e = wsum3(
+                    0.0,
+                    std::iter::once((ht[a][b], one, one))
+                        .chain(self.alpha.iter().zip(g).map(|(&al, gj)| (al, gj[a], gj[b]))),
+                );
+                for (at, other) in [(a, b), (b, a)] {
+                    if Some(at) == rr && !self.beta.is_empty() {
+                        e = e + wsum3(
+                            0.0,
+                            self.beta.iter().zip(g).map(|(&be, gj)| (be, gj[other], one)),
+                        );
+                    }
+                }
+                ht[a][b] = e;
+                ht[b][a] = e;
+            }
+        }
+        let ld = chol(&ht).map(|l| chol_logdet(&l))?;
+        Some((self.f0 + T::from_f64(0.5) * ld, self.grad.assemble(g), ht))
     }
 }
 
@@ -861,14 +967,12 @@ fn focei_rows_k<T: PkNum>(
 /// beside a non-Gaussian term), and `ng` adds that term (see [`NonGauss`]).
 #[allow(clippy::too_many_arguments)]
 fn focei_rows<T: PkNum, const K: usize>(
-    ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>, rr: Option<usize>,
-    ng: Option<&NonGauss<T>>, interaction: bool,
-) -> Option<(T, Vec<T>, Vec<Vec<T>>)> {
+    ctx: &LikCtx, f: &[T], eta: &[T], p: &ParT<T>, rr: Option<usize>, ng: Option<&NonGauss<T>>,
+    interaction: bool,
+) -> Option<RowParts<T>> {
     let c = |x: f64| T::from_f64(x);
-    let one = c(1.0);
+    let (one, half) = (c(1.0), c(0.5));
     let nn = eta.len();
-    let unit =
-        |k: usize| -> Vec<T> { (0..nn).map(|l| c(if l == k { 1.0 } else { 0.0 })).collect() };
     let lift = |x: T| DualT::<K, T> { v: x, g: [c(0.0); K] };
     let pk = p.wrap_rows::<K>();
     let ed: Vec<DualT<K, T>> = (0..nn)
@@ -886,10 +990,12 @@ fn focei_rows<T: PkNum, const K: usize>(
     let ip = K - 1;
     let mut data = c(0.0);
     let mut bloq = c(0.0);
-    let mut dl = vec![c(0.0); n];
+    let mut dl = vec![c(0.0); f.len()];
     let mut explicit = vec![c(0.0); nn];
-    // H̃ = Ω⁻¹ + Σ_t α_t·u_t·v_tᵀ; the terms come in symmetric pairs, so H̃ stays symmetric.
-    let mut terms: Vec<(T, Cow<[T]>, Cow<[T]>)> = Vec::with_capacity(n + 1);
+    let mut alpha = vec![c(0.0); n];
+    let mut beta = vec![c(0.0); if interaction && rr.is_some() { n } else { 0 }];
+    // What the rows add to `H̃`'s diagonal: a FREM row's `1/V` at its `η_e`, `η_r`'s own terms.
+    let mut diag = vec![c(0.0); nn];
     for j in 0..n {
         let y = ctx.subject.observations[j];
         if let Some(row) = ctx.frem_row(j) {
@@ -901,17 +1007,12 @@ fn focei_rows<T: PkNum, const K: usize>(
             let d = row_l(ctx, j, lift(f[j]), lift(f[j]), lift(c(0.0)), lift(one), &el, &pk)?;
             data = data + d.v;
             explicit[e] = explicit[e] + d.g[0];
-            terms.push((
-                one / ctx.frem_pred_var(row, eta, p).1,
-                Cow::Owned(unit(e)),
-                Cow::Owned(unit(e)),
-            ));
+            diag[e] = diag[e] + one / ctx.frem_pred_var(row, eta, p).1;
             continue;
         }
         let mut fd = lift(f[j]);
         fd.g[0] = one;
-        let gj = &g[j];
-        match ctx.censored(j) {
+        let lj = match ctx.censored(j) {
             None => {
                 let mut vd = ctx.variance_v(j, fd, ruv, &pk);
                 if ctx.sde {
@@ -926,32 +1027,13 @@ fn focei_rows<T: PkNum, const K: usize>(
                 }
                 let lj = gauss_l(y, fd, vd);
                 data = data + lj.v;
-                dl[j] = lj.g[0];
-                if let Some(r) = rr {
-                    explicit[r] = explicit[r] + lj.g[1];
-                }
-                if ctx.sde {
-                    for k in 0..nn {
-                        explicit[k] = explicit[k] + lj.g[ip] * g[n + j][k];
-                    }
-                }
-                let iv = one / vd.v;
-                let cs = vd.g[0] / vd.v;
                 // g·gᵀ/V + ½·c̃c̃ᵀ with c̃ = (∂V/∂f / V)·g, whose η_r entry is 2 under RUV IIV.
-                match (rr, interaction) {
-                    (_, false) => terms.push((iv, Cow::Borrowed(gj), Cow::Borrowed(gj))),
-                    (None, true) => terms.push((
-                        focei_alpha(vd.v, vd.g[0]),
-                        Cow::Borrowed(gj),
-                        Cow::Borrowed(gj),
-                    )),
-                    (Some(r), true) => {
-                        let ck: Vec<T> =
-                            (0..nn).map(|k| if k == r { c(2.0) } else { cs * gj[k] }).collect();
-                        terms.push((iv, Cow::Borrowed(gj), Cow::Borrowed(gj)));
-                        terms.push((c(0.5), Cow::Owned(ck.clone()), Cow::Owned(ck)));
-                    }
+                alpha[j] = if interaction { focei_alpha(vd.v, vd.g[0]) } else { one / vd.v };
+                if let (Some(r), true) = (rr, interaction) {
+                    beta[j] = vd.g[0] / vd.v;
+                    diag[r] = diag[r] + c(2.0);
                 }
+                lj
             }
             Some(cens) => {
                 let (v0, d, d2) = ctx.variance(j, f[j], ruv.v, p);
@@ -971,66 +1053,47 @@ fn focei_rows<T: PkNum, const K: usize>(
                 if ctx.sde {
                     vk.g[ip] = one;
                 }
-                let lj = m3_l(y, cens, fd, vk);
-                dl[j] = lj.g[0];
-                if let Some(r) = rr {
-                    explicit[r] = explicit[r] + lj.g[1];
-                }
-                if ctx.sde {
-                    for k in 0..nn {
-                        explicit[k] = explicit[k] + lj.g[ip] * g[n + j][k];
-                    }
-                }
                 if interaction {
-                    terms.push((g2, Cow::Borrowed(gj), Cow::Borrowed(gj)));
+                    alpha[j] = g2;
                     if let Some(r) = rr {
-                        let mut go = gj.clone();
-                        go[r] = c(0.0);
-                        terms.push((cz, Cow::Owned(unit(r)), Cow::Owned(unit(r))));
-                        terms.push((cm, Cow::Owned(unit(r)), Cow::Owned(go.clone())));
-                        terms.push((cm, Cow::Owned(go), Cow::Owned(unit(r))));
+                        diag[r] = diag[r] + cz;
+                        beta[j] = cm;
                     }
                 }
+                m3_l(y, cens, fd, vk)
             }
+        };
+        dl[j] = lj.g[0];
+        if let Some(r) = rr {
+            explicit[r] = explicit[r] + lj.g[1];
+        }
+        if ctx.sde {
+            dl[n + j] = lj.g[ip];
         }
     }
     let oi = p.omega_inv(nn);
-    let mut ht: Vec<Vec<T>> = vec![vec![c(0.0); nn]; nn];
-    for a in 0..nn {
-        for b in 0..=a {
-            let e = wsum3(
-                0.0,
-                std::iter::once((oi[a][b], one, one))
-                    .chain(terms.iter().map(|(al, u, v)| (*al, u[a], v[b]))),
-            );
-            ht[a][b] = e;
-            ht[b][a] = e;
-        }
+    let mut base: Vec<Vec<T>> = oi.clone();
+    for (k, &d) in diag.iter().enumerate() {
+        base[k][k] = base[k][k] + d;
     }
     // The non-Gaussian term: `2q` in the data, `∇²q` in `H̃`, `∇q` in `∇l` (`l = ½·data`).
     if let Some(ng) = ng {
         data = data + c(2.0) * ng.q;
-        for a in 0..nn {
-            for b in 0..nn {
-                ht[a][b] = ht[a][b] + ng.h[a][b];
-            }
-        }
+        add_into(&mut base, &ng.h);
     }
     // A density group's prior curvature `½∇²c` beside `Ω⁻¹`, and its `½∇c` (#1716).
     let density = ctx.density_half_jets(eta, p, true);
     if let Some((_, dh)) = &density {
-        add_into(&mut ht, dh);
+        add_into(&mut base, dh);
     }
-    let ld = chol(&ht).map(|l| chol_logdet(&l))?;
-    let fv = c(0.5) * (data + ctx.prior(eta, p) + ld + bloq);
     let mut grad =
-        assemble_grad(oi, eta, g, &dl, &explicit, density.as_ref().map(|d| d.0.as_slice()));
+        GradParts::new(oi, eta, &dl, &explicit, density.as_ref().map(|d| d.0.as_slice()));
     if let Some(ng) = ng {
-        for k in 0..nn {
-            grad[k] = grad[k] + ng.g[k];
+        for (q, &x) in grad.q.iter_mut().zip(&ng.g) {
+            *q = *q + x;
         }
     }
-    Some((fv, grad, ht))
+    Some(RowParts { f0: half * (data + ctx.prior(eta, p) + bloq), base, alpha, beta, grad })
 }
 
 /// `a += b`, entry by entry: a density's `½∇²c` added to `H̃` (#1716).
@@ -1040,23 +1103,6 @@ fn add_into<T: PkNum>(a: &mut [Vec<T>], b: &[Vec<T>]) {
             *x = *x + y;
         }
     }
-}
-
-/// `∇_k l = Σ_l Ω⁻¹_kl η_l + ½·Σ_j (∂ℓ_j/∂f)·G_jk + ½·explicit_k`, plus a density group's
-/// `½∂c/∂η_k` (#1716).
-fn assemble_grad<T: PkNum>(
-    oi: &[Vec<T>], eta: &[T], g: &[Vec<T>], dl: &[T], explicit: &[T], density: Option<&[T]>,
-) -> Vec<T> {
-    let one = T::from_f64(1.0);
-    let half = T::from_f64(0.5);
-    (0..eta.len())
-        .map(|k| {
-            let prior = (0..eta.len()).map(|l| (oi[k][l], eta[l], one));
-            let rows = (0..dl.len()).map(|j| (half, dl[j], g[j][k]));
-            let v = wsum3(0.0, prior.chain(rows)) + half * explicit[k];
-            density.map_or(v, |d| v + d[k])
-        })
-        .collect()
 }
 
 /// The FOCE (no interaction) subject objective: the Sheiner–Beal linearised marginal
@@ -1078,58 +1124,20 @@ pub fn foce_f<T: PkNum>(
     let one = c(1.0);
     let n = ctx.n();
     let nn = eta.len();
-    let unit =
-        |k: usize| -> Vec<T> { (0..nn).map(|l| c(if l == k { 1.0 } else { 0.0 })).collect() };
-    // Per row: prediction, η-sensitivity, linearised mean f₀ and LᵀG (for GΩGᵀ = (LᵀG)ᵀ(LᵀG)).
+    // Per row: linearised mean f₀ and LᵀG (for GΩGᵀ = (LᵀG)ᵀ(LᵀG)).
     let lch = p.omega_chol(nn);
     let mut f0: Vec<T> = Vec::with_capacity(n);
     let mut lg: Vec<Vec<T>> = Vec::with_capacity(n);
     for j in 0..n {
-        let (fj, gj) = match ctx.frem_row(j) {
-            Some(row) => (ctx.frem_pred_var(row, eta, p).0, unit(row.1)),
-            None => (f[j], g[j].clone()),
-        };
-        f0.push(fj - wsum3(0.0, (0..nn).map(|k| (one, gj[k], eta[k]))));
+        let gj = ctx.marginal_g(j, g, |x| c(x));
+        f0.push(f[j] - wsum3(0.0, (0..nn).map(|k| (one, gj[k], eta[k]))));
         lg.push((0..nn).map(|cc| wsum3(0.0, (cc..nn).map(|r| (one, lch[r][cc], gj[r])))).collect());
     }
-    let r_eval: Vec<T> = match fpop {
-        Some(fp) => fp.to_vec(),
-        None => f0.clone(),
-    };
-    // R⁰'s diagonal (FREM rows overridden), and the censored rows' `−2·log Φ`.
-    // An SDE row adds its EKF `p_obs` (at the mode, held: the marginal linearises η out).
-    let r0_diag = |j: usize, rd: T| -> T {
-        match ctx.frem_row(j) {
-            Some(row) => ctx.frem_pred_var(row, eta, p).1,
-            None => rd + ctx.extra(f, j),
-        }
-    };
     let dense = ctx.cov.is_dense();
-    let rm: Option<Vec<Vec<T>>> = dense.then(|| ctx.r_matrix(&r_eval, p).0);
-    let mut bloq = c(0.0);
-    let mut quant: Vec<usize> = Vec::with_capacity(n);
-    let mut rdiag: Vec<T> = Vec::with_capacity(n);
-    for j in 0..n {
-        let rd = r0_diag(
-            j,
-            match &rm {
-                Some(m) => m[j][j],
-                None => ctx.variance_v(j, r_eval[j], one, p),
-            },
-        );
-        if !positive_finite(rd) {
-            return None;
-        }
-        rdiag.push(rd);
-        match ctx.censored(j) {
-            Some(cens) if ctx.frem_row(j).is_none() => {
-                let rt = wsum3(0.0, (0..nn).map(|k| (one, lg[j][k], lg[j][k]))) + rd;
-                bloq = bloq + m3_l(ctx.subject.observations[j], cens, f0[j], rt);
-            }
-            _ => quant.push(j),
-        }
-    }
-    let res: Vec<T> = quant.iter().map(|&j| c(ctx.subject.observations[j]) - f0[j]).collect();
+    let rm: Option<Vec<Vec<T>>> = dense.then(|| ctx.r_matrix(fpop.unwrap_or(&f0), p).0);
+    let var = |j: usize| wsum3(0.0, (0..nn).map(|k| (one, lg[j][k], lg[j][k])));
+    let MarginalRows { half_logs, rdiag, res, quant } =
+        foce_rows(ctx, f, &f0, &var, fpop, rm.as_deref(), eta, p)?;
     let nq = quant.len();
     // Woodbury on a diagonal `R⁰` is a subtractive identity, accurate to `≈ eps·(1 + tr S)`
     // with `S = LᵀGᵀD⁻¹GL` (`Ω = LLᵀ`, `GL` = `lg`). A row whose `R⁰` is tiny next to its
@@ -1139,9 +1147,9 @@ pub fn foce_f<T: PkNum>(
     // `WOODBURY_MAX_INFO_TRACE`, or when it is not finite, the rows are rotated into
     // `I + S` instead. A dense `R⁰` factors `R̃` at observation size.
     let woodbury = rm.is_none() && {
-        let tr = quant.iter().fold(c(0.0), |acc, &j| {
+        let tr = quant.iter().zip(&rdiag).fold(c(0.0), |acc, (&j, &rd)| {
             let s = (0..nn).fold(c(0.0), |a, k| a + lg[j][k] * lg[j][k]);
-            acc + s / rdiag[j]
+            acc + s / rd
         });
         (one + tr).br_cmp_c(BranchCmp::Le, WOODBURY_MAX_INFO_TRACE) || woodbury_forced()
     };
@@ -1153,7 +1161,7 @@ pub fn foce_f<T: PkNum>(
                     .map(|b| {
                         let (ja, jb) = (quant[a], quant[b]);
                         let r0 = if ja == jb {
-                            rdiag[ja]
+                            rdiag[a]
                         } else if ctx.frem_row(ja).is_some() || ctx.frem_row(jb).is_some() {
                             c(0.0)
                         } else {
@@ -1167,11 +1175,7 @@ pub fn foce_f<T: PkNum>(
         let l = chol(&rt)?;
         let z = chol_solve(&l, &res);
         let quad = wsum3(0.0, (0..nq).map(|i| (one, res[i], z[i])));
-        return Some(c(0.5) * (quad + chol_logdet(&l) + bloq));
-    }
-    let mut log_r = c(0.0);
-    for &j in &quant {
-        log_r = log_r + rdiag[j].ln();
+        return Some(half_logs + c(0.5) * (quad + chol_logdet(&l)));
     }
     if !woodbury {
         // `min_w ‖w‖² + ‖D^-½(res − GL·w)‖²` (the same quadratic form) by Givens rotations of
@@ -1183,7 +1187,7 @@ pub fn foce_f<T: PkNum>(
         let mut z = vec![c(0.0); nn];
         let mut quad = c(0.0);
         for (i, &j) in quant.iter().enumerate() {
-            let w = one / rdiag[j].sqrt();
+            let w = one / rdiag[i].sqrt();
             let mut v: Vec<T> = lg[j].iter().map(|&x| x * w).collect();
             let mut t = res[i] * w;
             for k in 0..nn {
@@ -1199,13 +1203,13 @@ pub fn foce_f<T: PkNum>(
         }
         let ld = (0..nn).fold(c(0.0), |a, k| a + c(2.0) * r[k][k].ln());
         // A non-finite `S` declines, as the dense factor it replaces did.
-        return positive_finite(one + quad + ld).then(|| c(0.5) * (quad + log_r + ld + bloq));
+        return positive_finite(one + quad + ld).then(|| half_logs + c(0.5) * (quad + ld));
     }
     // Woodbury / determinant lemma on the diagonal R⁰, Ω-normalised: with `B = D⁻¹GL`,
     // `R̃⁻¹ = D⁻¹ − B(I + S)⁻¹Bᵀ` and `|R̃| = |D|·|I + S|`. Factoring `I + S` rather than
     // `Ω⁻¹ + GᵀD⁻¹G` keeps `cond(Ω)` (a near-rail `block_omega`) out of the subtraction,
     // which the trace gate above does not see.
-    let iv: Vec<T> = quant.iter().map(|&j| one / rdiag[j]).collect();
+    let iv: Vec<T> = rdiag.iter().map(|&rd| one / rd).collect();
     let mut a: Vec<Vec<T>> = vec![vec![c(0.0); nn]; nn];
     for k in 0..nn {
         for l in 0..=k {
@@ -1223,7 +1227,67 @@ pub fn foce_f<T: PkNum>(
     let ab = chol_solve(&la, &b);
     let quad = wsum3(0.0, (0..nq).map(|i| (iv[i], res[i], res[i])))
         - wsum3(0.0, (0..nn).map(|k| (one, b[k], ab[k])));
-    Some(c(0.5) * (quad + log_r + chol_logdet(&la) + bloq))
+    Some(half_logs + c(0.5) * (quad + chol_logdet(&la)))
+}
+
+/// What the rows of FOCE's marginal give, each a scalar function of its own row: everything of
+/// [`foce_f`] but its matrix algebra.
+pub struct MarginalRows<T> {
+    /// `½·(log|R⁰| + M3)`: `R⁰` over the quantified rows (left out where it couples them).
+    pub half_logs: T,
+    /// Per quantified row, `R⁰_jj` and `y_j − f₀_j`.
+    pub rdiag: Vec<T>,
+    pub res: Vec<T>,
+    /// The quantified rows.
+    pub quant: Vec<usize>,
+}
+
+/// [`MarginalRows`] at the linearised means `f0` and the rows' `G_jΩG_jᵀ` (`var`, read for a
+/// censored row only). A FREM row's linearised mean is its `θ_i` (`θ_i + η_e` less `η_e`).
+#[allow(clippy::too_many_arguments)]
+pub fn foce_rows<T: PkNum>(
+    ctx: &LikCtx, f: &[T], f0: &[T], var: &dyn Fn(usize) -> T, fpop: Option<&[T]>,
+    rm: Option<&[Vec<T>]>, eta: &[T], p: &ParT<T>,
+) -> Option<MarginalRows<T>> {
+    let c = |x: f64| T::from_f64(x);
+    let n = ctx.n();
+    let r_eval = fpop.unwrap_or(f0);
+    let (mut logs, mut bloq) = (c(0.0), c(0.0));
+    let mut out =
+        MarginalRows { half_logs: c(0.0), rdiag: Vec::new(), res: Vec::new(), quant: Vec::new() };
+    for j in 0..n {
+        let y = ctx.subject.observations[j];
+        let frem = ctx.frem_row(j);
+        // R⁰'s diagonal (a FREM row's own). An SDE row adds its EKF `p_obs` (at the mode, held:
+        // the marginal linearises η out).
+        let rd = match frem {
+            Some(row) => ctx.frem_pred_var(row, eta, p).1,
+            None => {
+                let v = match rm {
+                    Some(m) => m[j][j],
+                    None => ctx.variance_v(j, r_eval[j], c(1.0), p),
+                };
+                v + ctx.extra(f, j)
+            }
+        };
+        if !positive_finite(rd) {
+            return None;
+        }
+        match ctx.censored(j) {
+            Some(cens) if frem.is_none() => bloq = bloq + m3_l(y, cens, f0[j], var(j) + rd),
+            _ => {
+                let mean = frem.map_or(f0[j], |(ti, ..)| p.theta[ti]);
+                out.res.push(c(y) - mean);
+                out.rdiag.push(rd);
+                out.quant.push(j);
+                if rm.is_none() {
+                    logs = logs + rd.ln();
+                }
+            }
+        }
+    }
+    out.half_logs = c(0.5) * (logs + bloq);
+    Some(out)
 }
 
 /// The largest `1 + tr(S)` the FOCE kernel's Woodbury branch is trusted under, `S` the
@@ -1618,11 +1682,19 @@ pub fn inner_grad<T: PkNum>(
     let Some(fz) = frozen else {
         return Some(focei_f_grad(ctx, f, g, eta, p)?.1);
     };
-    // FOCE's frozen variance: a row reads η only through f (FREM rows through η_e).
+    Some(frozen_grad_parts(ctx, f, eta, p, fz)?.assemble(g))
+}
+
+/// `∇_η l` under FOCE's frozen variance (the diagonal path): a row reads η only through `f`
+/// (a FREM row through `η_e`).
+pub fn frozen_grad_parts<T: PkNum>(
+    ctx: &LikCtx, f: &[T], eta: &[T], p: &ParT<T>, fz: &[T],
+) -> Option<GradParts<T>> {
+    let c = |x: f64| T::from_f64(x);
     let p1 = p.wrap_rows::<1>();
     let lift = |x: T| DualT { v: x, g: [c(0.0)] };
     let n = ctx.n();
-    let mut dl = vec![c(0.0); n];
+    let mut dl = vec![c(0.0); f.len()];
     let mut explicit = vec![c(0.0); eta.len()];
     for j in 0..n {
         let mut el: Vec<DualT<1, T>> = eta.iter().map(|&x| lift(x)).collect();
@@ -1637,8 +1709,8 @@ pub fn inner_grad<T: PkNum>(
             row_l(ctx, j, DualT { v: f[j], g: [c(1.0)] }, lift(fz[j]), px, lift(c(1.0)), &el, &p1)?
                 .g[0];
         if ctx.sde {
-            // ∂ℓ/∂p_obs times the row's η-jet of `p_obs`.
-            let dp = row_l(
+            // ∂ℓ/∂p_obs, the weight of the row's η-jet of `p_obs`.
+            dl[n + j] = row_l(
                 ctx,
                 j,
                 lift(f[j]),
@@ -1649,21 +1721,16 @@ pub fn inner_grad<T: PkNum>(
                 &p1,
             )?
             .g[0];
-            for k in 0..eta.len() {
-                explicit[k] = explicit[k] + dp * g[n + j][k];
-            }
         }
     }
     let density = ctx.density_half_jets(eta, p, false);
-    let grad = assemble_grad(
+    Some(GradParts::new(
         p.omega_inv(eta.len()),
         eta,
-        g,
         &dl,
         &explicit,
         density.as_ref().map(|d| d.0.as_slice()),
-    );
-    Some(grad)
+    ))
 }
 
 /// Cholesky factor `L` (`A = LLᵀ`), generic; `None` unless positive definite at the value.

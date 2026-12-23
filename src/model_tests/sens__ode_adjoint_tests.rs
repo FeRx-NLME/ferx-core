@@ -707,7 +707,29 @@ fn fd_oracle_at(
     let eta = ebe_for(model, s, params, ORACLE_EBE_TOL.get(), interaction);
     let adj = subject_adjoint_packed_gradient(model, s, params, &x, eta.as_slice(), interaction)
         .expect("subject must be in adjoint scope");
+    let worst = whole_kernel_gap(&adj, || {
+        subject_adjoint_packed_gradient(model, s, params, &x, eta.as_slice(), interaction)
+    });
+    eprintln!("closed-form against recorded matrix algebra: {worst:.2e}");
+    assert!(worst < WHOLE_KERNEL_TOL, "closed form against the recorded kernel: {worst:.2e}");
     (fd_gap(oracle, s, params, &adj, interaction, 1e-3), eta)
+}
+
+const WHOLE_KERNEL_TOL: f64 = 1e-9;
+
+/// Worst gap, relative to the gradient's largest entry, between `closed` and the gradient `g`
+/// computes with the objective recorded whole (`WHOLE_KERNEL`: the matrix algebra on the plan
+/// too, its reverse the oracle of `ode_adjoint_objective`'s closed forms).
+fn whole_kernel_gap(closed: &[f64], g: impl Fn() -> Option<Vec<f64>>) -> f64 {
+    use ferx_model::sens::ode_provider::adjoint::objective_plan::WHOLE_KERNEL;
+    WHOLE_KERNEL.with(|c| c.set(true));
+    let whole = g();
+    WHOLE_KERNEL.with(|c| c.set(false));
+    let whole = whole.expect("the recorded kernel serves what the closed form does");
+    assert_eq!(closed.len(), whole.len());
+    assert!(closed.iter().chain(&whole).all(|v| v.is_finite()));
+    let scale = whole.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    closed.iter().zip(&whole).fold(0.0f64, |m, (a, b)| m.max((a - b).abs())) / scale
 }
 
 /// Worst relative gap `|adj − FD|/(1 + |FD|)` between `adj` and the reconverged-FD gradient at
@@ -17756,16 +17778,17 @@ fn iov_subject12(model: &CompiledModel) -> Subject {
     s
 }
 
-/// The objective's kernel reversed on cuts of its plan (`F` alone, then `∇_η l`'s `N` seeds, each
-/// cut holding only its outputs' backward cone) against the whole plan reversed once per seed
-/// (`COMBINED_KERNEL`, the reverse before the cuts): the same packed gradient bit for bit, FOCE
-/// and FOCEI, on an ODE model at `N = 4`, an ODE IOV and a closed-form IOV model at stacked
-/// `N = 8` and `N = 12`. The cuts run the same instructions in the same order, only fewer of them.
-/// Mutation: drop a live operand in `ChunkProgram::cut` -> the gradients differ.
+/// The objective's matrix algebra in closed form against the same objective recorded whole and
+/// reversed instruction by instruction, FOCE and FOCEI, on an ODE model at `N = 4`, an ODE IOV
+/// and a closed-form IOV model at stacked `N = 8` and `N = 12`. (Every row type — censored, FREM,
+/// RUV, SDE, density, an endpoint — is compared by [`fd_oracle`].) The recorded program holds no
+/// matrix step: at `N = 12` it is under a third of the whole one's instructions.
+/// Mutation: drop a term of `conditional_step`'s or `marginal_step`'s seeds -> the gradients differ;
+/// route every subject to `recorded_whole` -> the instruction count.
 #[test]
-fn cut_kernel_reverse_gradient_is_bit_identical_to_the_whole_plan_reverse() {
+fn closed_form_matrix_algebra_matches_the_recorded_kernel() {
     use ferx_model::sens::ode_provider::adjoint::{
-        subject_adjoint_gradient_at, Objective, PackedPoint, COMBINED_KERNEL,
+        objective_plan::PLAN_INSTRUCTIONS, subject_adjoint_gradient_at, Objective, PackedPoint,
     };
     let four = tight(parse_model_string(ADDITIVE_FOUR_ETA).unwrap());
     let s4 = subject(
@@ -17798,19 +17821,16 @@ fn cut_kernel_reverse_gradient_is_bit_identical_to_the_whole_plan_reverse() {
         let pt = PackedPoint::new(&params, &x).unwrap();
         for objective in [Objective::Focei, Objective::Foce] {
             let eta = ebe_for(&model, &s, &params, 1e-12, objective == Objective::Focei);
-            let go = |combined: bool| {
-                COMBINED_KERNEL.with(|c| c.set(combined));
-                let g = subject_adjoint_gradient_at(&model, &s, &pt, eta.as_slice(), objective);
-                COMBINED_KERNEL.with(|c| c.set(false));
-                g.expect("in adjoint scope")
-            };
-            let (old, new) = (go(true), go(false));
-            assert_eq!(old.len(), new.len());
-            for (k, (a, b)) in old.iter().zip(&new).enumerate() {
-                assert!(
-                    a.is_finite() && a.to_bits() == b.to_bits(),
-                    "{label} {objective:?} x[{k}]: {a:e} vs {b:e}"
-                );
+            let go = || subject_adjoint_gradient_at(&model, &s, &pt, eta.as_slice(), objective);
+            let closed = go().expect("in adjoint scope");
+            let kept = PLAN_INSTRUCTIONS.with(|c| c.get());
+            let worst = whole_kernel_gap(&closed, go);
+            let whole = PLAN_INSTRUCTIONS.with(|c| c.get());
+            eprintln!("{label} {objective:?}: {worst:.1e}, {kept} of {whole} instructions");
+            assert!(worst < WHOLE_KERNEL_TOL, "{label} {objective:?}: {worst:.1e}");
+            assert!(kept < whole, "{label} {objective:?}: {kept} of {whole} instructions");
+            if label.ends_with("N=12") {
+                assert!(3 * kept < whole, "{label} {objective:?}: {kept} of {whole} instructions");
             }
         }
     }
