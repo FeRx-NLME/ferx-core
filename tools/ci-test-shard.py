@@ -128,7 +128,7 @@ BUDGET_LIMIT = 600.0
 BUDGET_ALLOW = Path(os.environ.get("CI_TEST_BUDGET_ALLOW",
                                    ROOT / "tools" / "ci-test-budget-allow.txt"))
 # A binary weighed at less than this says little about the runner's speed.
-SLOWDOWN_MIN_WEIGHT = 20.0
+SLOWDOWN_MIN_WEIGHT = 5.0
 # The largest runner slowdown allowed for: the widest spread measured (#3665).
 SLOWDOWN_MAX = 3.6
 GATE_RECIPE = ('add #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with '

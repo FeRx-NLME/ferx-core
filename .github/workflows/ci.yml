@@ -95,7 +95,7 @@ jobs:
     name: Tests + coverage (TTE/CTMM endpoints ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
     # The time budget (#3665, AGENTS.md "CI time budget"): an endpoints shard takes
-    # 10-20 min, so one still running at 45 min carries a test that belongs in the
+    # 3-10 min, so one still running at 45 min carries a test that belongs in the
     # slow tier. It is killed and reports `cancelled`, which reddens the required
     # check below, rather than holding every PR for 100 min.
     timeout-minutes: 45
@@ -103,7 +103,7 @@ jobs:
       # Every shard reports, like `--no-fail-fast` within one.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     # Not in the merge queue: the tests already ran on the PR (#2042, see `on:`).
     if: github.event_name != 'merge_group'
     steps:
@@ -158,7 +158,7 @@ jobs:
         env:
           FERX_REQUIRE_DEBUG_ASSERTIONS: "1"
           RAYON_NUM_THREADS: "0"  # see the same line on `coverage-pr`
-        run: python3 tools/ci-test-shard.py run endpoints ${{ matrix.shard }} ${{ strategy.job-total }} --lib-parts 5 --output lcov.info -- --no-default-features --features ci,markov,nn --profile ci-cov
+        run: python3 tools/ci-test-shard.py run endpoints ${{ matrix.shard }} ${{ strategy.job-total }} --lib-parts 6 --output lcov.info -- --no-default-features --features ci,markov,nn --profile ci-cov
 
       - uses: actions/upload-artifact@v7
         with:
@@ -524,7 +524,7 @@ jobs:
     name: Tests + coverage (core ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
     # The time budget (#3665, AGENTS.md "CI time budget"): a core shard takes
-    # 10-20 min, so one still running at 45 min carries a test that belongs in the
+    # 3-10 min, so one still running at 45 min carries a test that belongs in the
     # slow tier. It is killed and reports `cancelled`, which reddens the required
     # check below, rather than holding every PR for 100 min.
     timeout-minutes: 45
@@ -532,7 +532,7 @@ jobs:
       # Every shard reports, like `--no-fail-fast` within one.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5]
     # PRs *and* pushes to `main`. The `push` half matters: the removed `Test` job
     # had no `if:` and so ran on main pushes, and this is now the only job that
     # executes the base suite — without `push` a merge commit would run no tests

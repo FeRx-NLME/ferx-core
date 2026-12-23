@@ -251,6 +251,7 @@ echo '    Finished `ci-cov` profile [optimized] target(s) in 1s'
 prev=; t=
 for a in "$@"; do [ "$prev" = "--test" ] && { t="$a"; break; }; prev="$a"; done
 if [ -n "$t" ]; then
+  for d in crates/*; do [ -f "$d/tests/$t.rs" ] && cd "$d" && break; done # as cargo does
   bin="DIR/$t-0123456789abcdef"
   printf '#!/bin/sh\necho "test heavy_on_its_own ... ok <800.000s>"\necho "test result: ok. 1 passed; finished in 800.00s"\n' > "$bin"
   chmod +x "$bin"

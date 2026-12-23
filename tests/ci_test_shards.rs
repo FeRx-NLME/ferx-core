@@ -345,6 +345,7 @@ esac
 prev=; t=
 for a in "$@"; do [ "$prev" = "--test" ] && { t="$a"; break; }; prev="$a"; done
 if [ -n "$t" ]; then
+  for d in crates/*; do [ -f "$d/tests/$t.rs" ] && cd "$d" && break; done # as cargo does
   start "tests/$t.rs" "$t" 99999.00
 fi
 exit 0
