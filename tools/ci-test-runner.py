@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
-"""Run a unit-test binary as one process per CPU. Cargo's `runner` in the CI test jobs:
+"""Run a coverage shard's test binaries on one queue, one process per CPU.
 
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="python3 .../tools/ci-test-runner.py"
+    ci-test-runner.py BINARY ARGS...    as cargo's `runner` (`ci-test-shard.py` sets it):
+                                        append the call to $CI_TEST_QUEUE and return
+    ci-test-runner.py drain QUEUE       run every call in QUEUE
 
 rustc makes every coverage counter a locked increment, and a binary's threads share
 them: 439 of the ~2,800 instructions of the ODE step. One such fit took 43-53 s on four
-CPUs and 42 s on one; four processes ran four of it in 41 s. A process has its own
-counters, so each CPU gets a process that runs one test at a time on one Rayon thread.
+CPUs and 42 s on one; four processes ran four of it in 41 s. So a process gets one CPU
+(`--test-threads 1`, one Rayon thread) and the shard keeps its CPUs busy with processes.
 
-Only the engine crates' unit tests are split (`SPLIT`); any other binary, and `--list`,
-is run as cargo would. The tests come from the binary's own `--list` under the caller's
-filters, go out in small batches to whichever process slot is free, slowest known tests
-first (`test:` lines of the weights files), and every listed test must report an outcome:
-a missing one (a crash, a dropped batch) fails the run. Each outcome line carries the
-test's own seconds (`<1.234s>`), which `ci-test-shard.py` reads.
+A process runs one whole integration binary, whose tests may share a fixture, or a batch
+of an engine crate's unit tests (`SPLIT`), named by the binary's own `--list` under the
+caller's filters. The queue starts with what the weights files know to be slowest.
+
+A binary's output is printed when the last of its processes is done, under the `Running`
+line cargo gives it: each test with its own seconds (`<1.234s>`), then one `test result:`
+whose `finished in` is the binary's share of the shard's time, its seconds over the
+number of processes. A call fails on an exit status, on a unit test without an outcome,
+or on an integration binary without a `test result:` of its own.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -24,99 +30,148 @@ import threading
 import time
 from pathlib import Path
 
-SPLIT = re.compile(r"^(ferx_core|ferx_model)-[0-9a-f]{16}$")
-OUTCOME = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. .*?\b(ok|FAILED|ignored)\b")
-RESULT = re.compile(r"^test result: ")
-BATCH = 8  # tests per process: 20 ms of start-up each, and a short tail at the end
 TOOLS = Path(__file__).resolve().parent
+SPLIT = re.compile(r"^(ferx_core|ferx_model)$")
+HASH = re.compile(r"-[0-9a-f]{16}$")
+OUTCOME = re.compile(r"^test (.+?)(?: - should panic)? \.\.\. .*?\b(ok|FAILED|ignored)\b(?:.*<([\d.]+)s>)?")
+RESULT = re.compile(r"^test result: .* finished in ([\d.]+)s")
+BATCH = 8  # unit tests per process: 20 ms of start-up each, and a short tail at the end
 
 
 def known_seconds():
-    """The `test:<path>` weights: seconds of the tests worth a batch of their own."""
+    """The weights files: seconds of the integration binaries and of the slow unit tests."""
     out = {}
     for f in TOOLS.glob("ci-test-weights-*.txt"):
         for line in f.read_text().splitlines():
             secs, _, name = line.partition(" ")
-            if name.startswith("test:"):
-                out[name[len("test:"):]] = max(float(secs), out.get(name[len("test:"):], 0.0))
+            if name and secs.isdigit():
+                name = name.removeprefix("test:")
+                out[name] = max(float(secs), out.get(name, 0.0))
     return out
 
 
-def batches(tests, known):
-    """Known slow tests alone, slowest first; the rest dealt out so that neighbours,
-    which tend to be equally heavy, land in different batches."""
-    slow = sorted((t for t in tests if t in known), key=lambda t: (-known[t], t))
-    rest = [t for t in tests if t not in known]
-    n = -(-len(rest) // BATCH)
-    return [[t] for t in slow] + [rest[i::n] for i in range(n)]
+class Binary:
+    """One queued call: its processes still to finish and what they reported."""
 
+    def __init__(self, call, known):
+        self.path, self.args = call["argv"][0], call["argv"][1:]
+        self.cwd, self.env = call["cwd"], call["env"]
+        name = HASH.sub("", Path(self.path).name)
+        self.whole = not SPLIT.match(name)
+        src = f"tests/{name}.rs"
+        integration = (Path(self.cwd) / src).exists()
+        self.title = src if integration else "unittests src/lib.rs"
+        self.lines, self.outcome, self.reports, self.secs = [], {}, [], []
+        if self.whole:
+            self.tests = None
+            self.tasks = [(known.get(name, 0.0), None)]
+            return
+        listed = subprocess.run([self.path, *self.args, "--list", "--format", "terse"],
+                                cwd=self.cwd, env=self.env, stdout=subprocess.PIPE,
+                                text=True, check=True).stdout
+        self.tests = [x[:-len(": test")] for x in listed.splitlines() if x.endswith(": test")]
+        # The rest is dealt out: neighbours tend to be equally heavy.
+        rest = [t for t in self.tests if t not in known]
+        n = -(-len(rest) // BATCH)
+        self.tasks = [(known[t], [t]) for t in self.tests if t in known]
+        self.tasks += [(0.0, rest[i::n]) for i in range(n)]
 
-def split(binary, args):
-    workers = int(os.environ.get("CI_TEST_WORKERS") or os.cpu_count() or 1)
-    listed = subprocess.run([binary, *args, "--list", "--format", "terse"],
-                            stdout=subprocess.PIPE, text=True, check=True).stdout
-    tests = [line[:-len(": test")] for line in listed.splitlines() if line.endswith(": test")]
-    queue = batches(tests, known_seconds())
-    print(f"\nrunning {len(tests)} tests in {len(queue)} batches on {workers} processes", flush=True)
-    outcome, reports, lock, t0 = {}, [], threading.Lock(), time.monotonic()
-
-    def work(slot):
-        env = dict(os.environ, RAYON_NUM_THREADS="1")
+    def run(self, batch, slot):
+        """One process, on the calling thread. Returns nothing; `lines` and the rest are
+        appended to in one step each, so two slots may run one binary."""
+        env = dict(self.env, RAYON_NUM_THREADS="1")
         # One profile per slot, merged into by each of its processes (`%m`), not one per
         # process: a profile is 14 MB.
         if "LLVM_PROFILE_FILE" in env:
             env["LLVM_PROFILE_FILE"] = env["LLVM_PROFILE_FILE"].replace(
                 "%p", f"{os.getpid()}-{slot}")
+        args = self.args if batch is None else ["--exact", *batch]
+        if "--" in args or "--test-threads" in args:
+            raise SystemExit(f"unexpected harness arguments: {args}")
+        start = last = time.monotonic()
+        p = subprocess.Popen([self.path, *args, "--test-threads", "1"], cwd=self.cwd, env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, errors="replace")
+        seen, other, result = {}, [], None
+        for line in p.stdout:
+            m = OUTCOME.match(line)
+            if m:
+                now = time.monotonic()
+                seen[m[1]] = m[2]
+                self.lines.append(f"test {m[1]} ... {m[2]} <{float(m[3] or now - last):.3f}s>")
+                last = now
+            elif RESULT.match(line):
+                result = float(RESULT.match(line)[1])
+            elif line.strip():
+                other.append(line)
+        code = p.wait()
+        self.secs.append(result if batch is None and result else time.monotonic() - start)
+        lost = [t for t in batch or [] if t not in seen]
+        for t in lost:
+            seen[t] = "FAILED"
+            self.lines.append(f"test {t} ... FAILED")
+        self.outcome.update(seen)
+        if code != 0 or lost or (batch is None and result is None):
+            self.reports.append(f"---- exit status {code}, no outcome from {lost}, "
+                                f"own time {result}\n" + "".join(other))
+
+    def finish(self, workers):
+        """Print the binary's block; True if everything in it passed."""
+        n = {k: sum(v == k for v in self.outcome.values()) for k in ("ok", "FAILED", "ignored")}
+        good = not self.reports and not n["FAILED"]
+        good &= self.tests is None or set(self.outcome) == set(self.tests)
+        print(f"     Running {self.title} ({self.path})\n\nrunning {len(self.outcome)} tests")
+        print("\n".join(self.lines + self.reports))
+        print(f"\ntest result: {'ok' if good else 'FAILED'}. {n['ok']} passed; {n['FAILED']} "
+              f"failed; {n['ignored']} ignored; 0 measured; 0 filtered out; "
+              f"finished in {sum(self.secs) / workers:.2f}s\n", flush=True)
+        return good
+
+
+def drain(queue):
+    workers = int(os.environ.get("CI_TEST_WORKERS") or os.cpu_count() or 1)
+    known = known_seconds()
+    binaries = [Binary(json.loads(x), known) for x in Path(queue).read_text().splitlines()]
+    tasks = [(secs, i, batch) for i, b in enumerate(binaries) for secs, batch in b.tasks]
+    tasks.sort(key=lambda t: -t[0])
+    left = [len(b.tasks) for b in binaries]
+    print(f"{len(binaries)} binaries, {len(tasks)} processes, {workers} at a time", flush=True)
+    lock, good = threading.Lock(), []
+
+    def work(slot):
         while True:
             with lock:
-                if not queue:
+                if not tasks:
                     return
-                batch = queue.pop(0)
-            p = subprocess.Popen([binary, "--exact", *batch, "--test-threads", "1"], env=env,
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 text=True, errors="replace")
-            last, other = time.monotonic(), []
-            for line in p.stdout:
-                m = OUTCOME.match(line)
-                if not m:
-                    if not RESULT.match(line) and line.strip():
-                        other.append(line)
-                    continue
-                now = time.monotonic()
-                with lock:
-                    outcome[m[1]] = m[2]
-                    print(f"test {m[1]} ... {m[2]} <{now - last:.3f}s>", flush=True)
-                last = now
-            code = p.wait()
+                _, i, batch = tasks.pop(0)
+            try:
+                binaries[i].run(batch, slot)
+            except BaseException as e:  # a slot must not die with its task unreported
+                binaries[i].reports.append(f"---- the runner failed: {e!r}\n")
             with lock:
-                lost = [t for t in batch if t not in outcome]
-                for t in lost:
-                    outcome[t] = "FAILED"
-                    print(f"test {t} ... FAILED", flush=True)
-                if code != 0 or lost:
-                    reports.append(f"---- exit status {code}, no outcome from {lost}\n"
-                                   + "".join(other))
+                left[i] -= 1
+                if left[i] == 0:
+                    good.append(binaries[i].finish(workers))
 
     threads = [threading.Thread(target=work, args=(i,)) for i in range(workers)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    for r in reports:
-        print(r)
-    n = {k: sum(v == k for v in outcome.values()) for k in ("ok", "FAILED", "ignored")}
-    bad = bool(reports) or n["FAILED"] > 0 or set(outcome) != set(tests)
-    print(f"\ntest result: {'FAILED' if bad else 'ok'}. {n['ok']} passed; {n['FAILED']} failed; "
-          f"{n['ignored']} ignored; 0 measured; 0 filtered out; "
-          f"finished in {time.monotonic() - t0:.2f}s\n", flush=True)
-    return 101 if bad else 0
+    for b in (b for b in binaries if not b.tasks):  # a filter that names no test
+        good.append(b.finish(workers))
+    return 0 if len(good) == len(binaries) and all(good) else 101
 
 
 def main():
-    binary, args = sys.argv[1], sys.argv[2:]
-    if not SPLIT.match(Path(binary).name) or "--list" in args:
-        os.execv(binary, [binary, *args])
-    sys.exit(split(binary, args))
+    if sys.argv[1] == "drain":
+        sys.exit(drain(sys.argv[2]))
+    if "--list" in sys.argv:
+        os.execv(sys.argv[1], sys.argv[1:])
+    env = {k: v for k, v in os.environ.items()  # a test may run cargo or the shard tool
+           if k != "CI_TEST_QUEUE" and not re.match(r"CARGO_TARGET_.*_RUNNER$", k)}
+    with open(os.environ["CI_TEST_QUEUE"], "a") as f:
+        f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "env": env}) + "\n")
 
 
 if __name__ == "__main__":

@@ -236,7 +236,7 @@ fn the_committed_allowlist_parses() {
     assert!(out.status.success(), "{}", text(&out));
 }
 
-/// `run` applies the budget to what it streams: a fake cargo reports one test at
+/// `run` applies the budget to what it streams: a fake cargo starts a binary that reports one test at
 /// 800 s (`--report-time` form). The shard fails, naming it; under
 /// `CI_TEST_BUDGET=dry-run` it passes with the same test as a warning.
 #[test]
@@ -245,18 +245,21 @@ fn run_fails_a_shard_over_the_budget_unless_dry() {
     let fake = dir.join("cargo");
     executable(
         &fake,
-        r#"#!/bin/sh
+        &r#"#!/bin/sh
 case "$*" in *--no-report*) ;; *) exit 0 ;; esac
 echo '    Finished `ci-cov` profile [optimized] target(s) in 1s'
 prev=; t=
 for a in "$@"; do [ "$prev" = "--test" ] && { t="$a"; break; }; prev="$a"; done
 if [ -n "$t" ]; then
-  echo "     Running tests/$t.rs (target/ci-cov/deps/$t-0123456789abcdef)"
-  echo 'test heavy_on_its_own ... ok <800.000s>'
-  echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 800.00s'
+  bin="DIR/$t-0123456789abcdef"
+  printf '#!/bin/sh\necho "test heavy_on_its_own ... ok <800.000s>"\necho "test result: ok. 1 passed; finished in 800.00s"\n' > "$bin"
+  chmod +x "$bin"
+  echo "     Running tests/$t.rs ($bin)"
+  $(env | sed -n 's/^CARGO_TARGET_.*_RUNNER=//p') "$bin"
 fi
 exit 0
-"#,
+"#
+        .replace("DIR", &dir.display().to_string()),
     );
     let empty = dir.join("empty.txt");
     std::fs::write(&empty, "").unwrap();

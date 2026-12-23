@@ -330,19 +330,26 @@ fn run_groups_its_phases_and_warns_on_a_binary_that_outgrew_its_weight() {
         &fake,
         r#"#!/bin/sh
 case "$*" in *--no-report*) ;; *) exit 0 ;; esac
+runner=$(env | sed -n 's/^CARGO_TARGET_.*_RUNNER=//p')
+start() { # title, binary, its seconds: started as cargo does, through the runner
+  bin="DIR/$2-0123456789abcdef"
+  printf '#!/bin/sh\necho "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in %ss"\n' "$3" > "$bin"
+  chmod +x "$bin"
+  echo "     Running $1 ($bin)"
+  $runner "$bin"
+}
 echo '    Finished `ci-cov` profile [optimized] target(s) in 1s'
 case "$*" in *" --lib "*)
-  echo '     Running unittests src/lib.rs (target/ci-cov/deps/ferx_core-0123456789abcdef)'
-  echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s' ;;
+  start 'unittests src/lib.rs' ferx_tools 1.00 ;;
 esac
 prev=; t=
 for a in "$@"; do [ "$prev" = "--test" ] && { t="$a"; break; }; prev="$a"; done
 if [ -n "$t" ]; then
-  echo "     Running tests/$t.rs (target/ci-cov/deps/$t-0123456789abcdef)"
-  echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 99999.00s'
+  start "tests/$t.rs" "$t" 99999.00
 fi
 exit 0
-"#,
+"#
+        .replace("DIR", &dir.display().to_string()),
     )
     .unwrap();
     #[cfg(unix)]
@@ -360,13 +367,14 @@ exit 0
         .args(["run", "core", &k.to_string(), &n.to_string(), "--lib-parts", &p.to_string()])
         .args(["--output", "out.info", "--", "--workspace", "--profile", "ci-cov"])
         .env("CI_TEST_SHARD_CARGO", &fake)
+        .env("CI_TEST_WORKERS", "1")
         .env_remove("GITHUB_STEP_SUMMARY")
         .current_dir(repo_root())
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
-    for group in ["::group::build: invocation 1/", "::group::tests: invocation 1/"] {
+    for group in ["::group::build: invocation 1/", "::group::tests: 2 binaries"] {
         assert!(stdout.contains(group), "no `{group}` in:\n{stdout}");
     }
     let warnings: Vec<&str> = stdout.lines().filter(|l| l.starts_with("::warning::")).collect();
@@ -1534,15 +1542,16 @@ fn unselected_build_args_run_both_engine_crates() {
     assert!(calls.last().unwrap().contains(both), "the report covers both: {calls:#?}");
 }
 
-/// A stand-in for a unit-test binary, run by `tools/ci-test-runner.py` on three slots. It
-/// lists 30 tests, logs each one it is asked to run, and misbehaves on `t::t07` as `mode`
-/// says. Returns the runner's exit status, its output, and the tests that ran.
-fn run_split(mode: &str) -> (bool, String, Vec<String>) {
+/// Two stand-in test binaries on one queue of `tools/ci-test-runner.py`, three processes at
+/// a time: `ferx_core`, which lists 30 tests and is split into batches, and the integration
+/// binary `agq` of two tests, run whole. `t::t07` or `agq` misbehaves as `mode` says. Returns
+/// the exit status, the output, and the tests that ran.
+fn drain(mode: &str) -> (bool, String, Vec<String>) {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("ci_test_runner_{mode}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let log = dir.join("ran.txt");
-    let fake = dir.join("ferx_core-0123456789abcdef");
+    let (log, queue) = (dir.join("ran.txt"), dir.join("queue"));
+    let runner = repo_root().join("tools/ci-test-runner.py");
     let script = r#"#!/usr/bin/env python3
 import os, sys
 args = sys.argv[1:]
@@ -1550,8 +1559,10 @@ if "--list" in args:
     for i in range(30):
         print(f"t::t{i:02}: test")
     sys.exit(0)
-names = args[args.index("--exact") + 1 : args.index("--test-threads")]
-assert os.environ["RAYON_NUM_THREADS"] == "1"
+whole = "--exact" not in args
+names = ["w1", "w2"] if whole else args[args.index("--exact") + 1 : args.index("--test-threads")]
+assert os.environ["RAYON_NUM_THREADS"] == "1" and args[-2:] == ["--test-threads", "1"]
+assert "CI_TEST_QUEUE" not in os.environ
 bad = False
 for n in names:
     open("LOG", "a").write(n + "\n")
@@ -1564,18 +1575,36 @@ for n in names:
     print(f"test {n} ... {'FAILED' if failed else 'ok'}", flush=True)
 if bad:
     print("the panic message of t07")
+if whole and "MODE" == "whole_exit":
+    sys.exit(3)
+if not (whole and "MODE" == "whole_cut"):
+    print("test result: ok. finished in 0.30s")
 sys.exit(101 if bad else 0)
-"#;
-    std::fs::write(&fake, script.replace("LOG", &log.display().to_string()).replace("MODE", mode))
-        .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+"#
+    .replace("LOG", &log.display().to_string())
+    .replace("MODE", mode);
+    for name in ["ferx_core", "agq"] {
+        let bin = dir.join(format!("{name}-0123456789abcdef"));
+        std::fs::write(&bin, &script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let queued = Command::new("python3")
+            .arg(&runner)
+            .arg(&bin)
+            .env("CI_TEST_QUEUE", &queue)
+            .current_dir(repo_root())
+            .output()
+            .unwrap();
+        assert!(queued.status.success(), "{}", String::from_utf8_lossy(&queued.stderr));
     }
+    assert!(!log.exists(), "cargo's call ran the binary instead of queueing it");
     let out = Command::new("python3")
-        .arg(repo_root().join("tools/ci-test-runner.py"))
-        .arg(&fake)
+        .arg(&runner)
+        .arg("drain")
+        .arg(&queue)
         .env("CI_TEST_WORKERS", "3")
         .output()
         .unwrap();
@@ -1585,33 +1614,106 @@ sys.exit(101 if bad else 0)
     (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), ran)
 }
 
-/// The coverage shards run the engine's unit tests through `tools/ci-test-runner.py`, one
-/// process per CPU. Every listed test runs exactly once and is reported with its own
-/// seconds, under one `test result:` line that the shard tool and the weights read.
+/// The coverage shards run their test binaries through `tools/ci-test-runner.py`, one process
+/// per CPU. Every test runs exactly once and is reported with its own seconds, and each
+/// binary keeps one `Running` and one `test result:` line, which the shard tool, the weights
+/// and the time budget read.
 #[test]
-fn the_runner_runs_every_listed_test_exactly_once() {
-    let (ok, out, ran) = run_split("pass");
-    let every: Vec<String> = (0..30).map(|i| format!("t::t{i:02}")).collect();
+fn the_runner_runs_every_test_exactly_once() {
+    let (ok, out, ran) = drain("pass");
+    let mut every: Vec<String> = (0..30).map(|i| format!("t::t{i:02}")).collect();
+    every.extend(["w1".to_string(), "w2".to_string()]);
     assert!(ok, "{out}");
     assert_eq!(ran, every);
     for t in &every {
         let lines = out.lines().filter(|l| l.starts_with(&format!("test {t} ... ok <"))).count();
         assert_eq!(lines, 1, "`{t}` is not reported once with its seconds:\n{out}");
     }
-    let results: Vec<&str> = out.lines().filter(|l| l.starts_with("test result:")).collect();
-    assert_eq!(results.len(), 1, "{out}");
-    assert!(results[0].starts_with("test result: ok. 30 passed; 0 failed;"), "{out}");
+    let count = |start: &str| out.lines().filter(|l| l.starts_with(start)).count();
+    assert_eq!(count("     Running unittests src/lib.rs ("), 1, "{out}");
+    assert_eq!(count("     Running tests/agq.rs ("), 1, "{out}");
+    assert_eq!(count("test result: ok. 30 passed; 0 failed;"), 1, "{out}");
+    // `agq` says 0.30 s; on three processes it cost the shard a third of that.
+    let agq = out.split("test result:").find(|b| b.contains("Running tests/agq.rs"));
+    assert!(agq.is_some(), "{out}");
+    assert!(
+        out.contains(
+            "2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s"
+        ),
+        "{out}"
+    );
 }
 
-/// A failed test, a process that dies, and a test that never reports each turn the run red
-/// and name the test; the other tests still run, but for the rest of a dead process's batch.
+/// Each way a test can go wrong turns the run red and says where: a failed test, a process
+/// that dies, a unit test that never reports, an integration binary that exits non-zero and
+/// one that ends without its `test result:` line.
 #[test]
-fn the_runner_fails_on_a_failure_a_crash_and_a_missing_test() {
+fn the_runner_fails_whatever_goes_wrong() {
     for mode in ["fail", "crash", "silent"] {
-        let (ok, out, _) = run_split(mode);
+        let (ok, out, _) = drain(mode);
         assert!(!ok, "{mode}: the run stayed green:\n{out}");
         assert!(out.contains("test t::t07 ... FAILED"), "{mode}: t07 is not named:\n{out}");
-        assert!(out.contains("test result: FAILED."), "{mode}:\n{out}");
+        assert!(out.contains("test result: ok. 2 passed"), "{mode}: agq did not run:\n{out}");
     }
-    assert!(run_split("fail").1.contains("the panic message of t07"), "the failure text is lost");
+    assert!(drain("fail").1.contains("the panic message of t07"), "the failure text is lost");
+    for mode in ["whole_exit", "whole_cut"] {
+        let (ok, out, _) = drain(mode);
+        assert!(!ok, "{mode}: the run stayed green:\n{out}");
+        assert!(out.contains("test result: FAILED. 2 passed"), "{mode}:\n{out}");
+    }
+}
+
+/// Cargo only queues the binaries, so its exit status says nothing about their tests: a
+/// shard is green only if the queue passed and ran each binary cargo started. The fake cargo
+/// starts one passing binary, one that fails, or one it never hands to the runner.
+#[test]
+fn a_shard_is_red_when_a_queued_binary_fails_or_was_never_queued() {
+    for (mode, ok, why) in [
+        ("pass", true, ""),
+        ("fail", false, "failed: ['tests']"),
+        ("unqueued", false, "cargo started 1 binaries, the queue ran 0"),
+    ] {
+        let dir =
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("ci_test_shards_queue_{mode}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (fake, bin) = (dir.join("cargo"), dir.join("agq-0123456789abcdef"));
+        let status = if mode == "fail" { 101 } else { 0 };
+        let start = if mode == "unqueued" { "true" } else { "$runner" };
+        for (path, body) in [
+            (&bin, format!("echo 'test result: ok. finished in 1.00s'\nexit {status}\n")),
+            (
+                &fake,
+                format!(
+                    "case \"$*\" in *--no-report*--test*) ;; *) exit 0 ;; esac\n\
+                     runner=$(env | sed -n 's/^CARGO_TARGET_.*_RUNNER=//p')\n\
+                     echo '     Running tests/agq.rs ({0})'\n{start} '{0}'\nexit 0\n",
+                    bin.display()
+                ),
+            ),
+        ] {
+            std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let out = Command::new("python3")
+            .arg(repo_root().join("tools/ci-test-shard.py"))
+            .args(["run", "core", "2", "3", "--lib-parts", "1", "--output", "out.info"])
+            .args(["--", "--workspace", "--profile", "ci-cov"])
+            .env("CI_TEST_SHARD_CARGO", &fake)
+            .env_remove("GITHUB_STEP_SUMMARY")
+            .current_dir(repo_root())
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.success(), ok, "{mode}:\n{text}");
+        assert!(text.contains(why), "{mode}: no `{why}` in:\n{text}");
+    }
 }

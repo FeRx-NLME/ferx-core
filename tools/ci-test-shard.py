@@ -50,8 +50,9 @@ list (checked against `cargo metadata`), never from the weights file, so a new
 test file is always run: with no weight it is scheduled at DEFAULT_WEIGHT. Stale
 weights only unbalance the shards; they can never drop a test.
 
-`run` executes every cargo-llvm-cov invocation of the shard with `--no-report`,
-then writes the lcov file with `--no-run`. Both halves of that matter, and both
+`run` executes every cargo-llvm-cov invocation of the shard with `--no-report`, which
+builds the binaries and queues them; `ci-test-runner.py` then runs the queue, one process
+per CPU, and a last call writes the lcov file with `--no-run`. Both halves of that matter, and both
 were measured (cargo-llvm-cov 0.8): an invocation WITHOUT `--no-report` deletes
 the profiles of the invocations before it, and the `report` subcommand takes no
 `--workspace`, so it silently drops every `crates/*` source from the report.
@@ -70,6 +71,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import date
 from pathlib import Path
@@ -395,7 +397,10 @@ def run(suite, k, n, p, output, build):
     phases = {"build": 0.0, "tests": 0.0, "report": 0.0}
     failed = []
     invs = invocations(suite, k, n, p)
-    env = runner_env()
+    tmp = tempfile.TemporaryDirectory()
+    queue = Path(tmp.name) / "queue"
+    queue.touch()
+    env, queued, ran = runner_env(queue), [], []
     for i, inv in enumerate(invs, 1):
         if "--" in inv:
             j = inv.index("--")
@@ -405,8 +410,15 @@ def run(suite, k, n, p, output, build):
         # An invocation that names its crate builds that one only.
         sel = own_build if "-p" in targets else build
         cmd = [CARGO, "llvm-cov", "--no-report", "--no-fail-fast", *sel, *targets, *harness]
-        if timed_phases(cmd, f"invocation {i}/{len(invs)}", phases, measured, slow, env) != 0:
+        if timed_phases(cmd, f"invocation {i}/{len(invs)}", phases, measured, slow, env,
+                        started=queued) != 0:
             failed.append(" ".join(targets))
+    if timed_phases([sys.executable, str(RUNNER), "drain", str(queue)],
+                    f"{len(queued)} binaries", phases, measured, slow, first="tests",
+                    started=ran) != 0:
+        failed.append("tests")
+    if sorted(ran) != sorted(queued):
+        failed.append(f"cargo started {len(queued)} binaries, the queue ran {len(ran)}")
     cmd = [CARGO, "llvm-cov", "--no-run", *build, "--lcov", "--output-path", output]
     print("::group::report: lcov export", flush=True)
     t0 = time.monotonic()
@@ -445,6 +457,7 @@ class SlowTests:
         self.notice = {}
         self.secs = {}
         self.spans = {}
+        self.exact = set()  # tests that reported their own seconds: alone on their CPU
 
     def feed(self, t, binary, line):
         m = SLOW_NOTICE.match(line)
@@ -458,6 +471,7 @@ class SlowTests:
         notice = self.notice.pop(key, None)
         if m.group(2) is not None:
             secs = float(m.group(2))
+            self.exact.add(key)
         elif notice is not None:
             secs = BUDGET_WARN + max(t - notice, 0.0)
         else:
@@ -475,6 +489,9 @@ class SlowTests:
         over a binary is the time any of them was running."""
         out = {}
         for key, (a, b) in self.spans.items():
+            if key in self.exact:
+                out[key] = b - a
+                continue
             cuts = sorted({x for (bin_, _), span in self.spans.items() if bin_ == key[0]
                            for x in span if a <= x <= b})
             share = 0.0
@@ -554,14 +571,14 @@ def budget_verdict(slow, slowdown, allow, dry=False):
     return over
 
 
-def timed_phases(cmd, label, phases, measured, slow=None, env=None):
+def timed_phases(cmd, label, phases, measured, slow=None, env=None, first="build", started=None):
     """`cmd` streamed into a `build` group up to cargo's `Finished` line and a
-    `tests` group after it, adding each phase's seconds to `phases`, each
+    `tests` group after it (from the start, with `first="tests"`), adding each phase's seconds to `phases`, each
     binary's `finished in` seconds to `measured` and each test over a minute to
-    `slow`. Returns the exit status."""
+    `slow`, and each binary started to `started`. Returns the exit status."""
     cur = [None]
-    t = [time.monotonic(), "build"]
-    print(f"::group::build: {label}", flush=True)
+    t = [time.monotonic(), first]
+    print(f"::group::{first}: {label}", flush=True)
 
     def on_line(line):
         if t[1] == "build" and FINISHED.match(line):
@@ -573,6 +590,8 @@ def timed_phases(cmd, label, phases, measured, slow=None, env=None):
         b = binary_of(line)
         if b is not None:
             cur[0] = b
+            if started is not None:
+                started.append(b)
             return
         if slow is not None:
             slow.feed(time.monotonic(), cur[0], line)
@@ -710,14 +729,14 @@ def read_manifest(path):
     return rows
 
 
-def runner_env():
-    """The environment of a coverage run: cargo starts each test binary through
-    `ci-test-runner.py`, which gives the engine's unit tests one process per CPU."""
+def runner_env(queue):
+    """The environment of a coverage run: cargo hands each test binary to
+    `ci-test-runner.py`, which only appends it to `queue` for `run` to drain."""
     host = next(line.split()[1] for line in subprocess.run(
         ["rustc", "-vV"], stdout=subprocess.PIPE, text=True, check=True
     ).stdout.splitlines() if line.startswith("host:"))
     var = f"CARGO_TARGET_{host.upper().replace('-', '_')}_RUNNER"
-    return dict(os.environ, **{var: f"{sys.executable} {RUNNER}"})
+    return dict(os.environ, CI_TEST_QUEUE=str(queue), **{var: f"{sys.executable} {RUNNER}"})
 
 
 def stream(cmd, on_line, env=None):
