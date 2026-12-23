@@ -728,8 +728,9 @@ fn whole_kernel_gap(closed: &[f64], g: impl Fn() -> Option<Vec<f64>>) -> f64 {
     let whole = whole.expect("the recorded kernel serves what the closed form does");
     assert_eq!(closed.len(), whole.len());
     assert!(closed.iter().chain(&whole).all(|v| v.is_finite()));
-    let scale = whole.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-    closed.iter().zip(&whole).fold(0.0f64, |m, (a, b)| m.max((a - b).abs())) / scale
+    let scale = whole.iter().fold(0.0f64, |m, v| m.max(v.abs())); // nan-ok: asserted finite above
+    let gaps = closed.iter().zip(&whole).map(|(a, b)| (a - b).abs());
+    gaps.fold(0.0f64, f64::max) / scale // nan-ok: both sides asserted finite above
 }
 
 /// Worst relative gap `|adj − FD|/(1 + |FD|)` between `adj` and the reconverged-FD gradient at
@@ -1153,6 +1154,38 @@ fn kernel_iiv_on_ruv_matches_reconverged_fd() {
     let worst = parity(&model, &s);
     // Measured 1.4e-7 vs reconverged FD (Richardson, EBE re-solved per point); 5× headroom.
     assert!(worst < 7e-7, "worst relative difference {worst:.2e}");
+}
+
+/// `iiv_on_ruv` on the effect that also drives CL: its `G` column is live, and FOCEI's `c̃` keeps
+/// its 2 there (`foce_subject_nll_interaction`) whatever the effect does to the prediction, so
+/// neither `(∂V/∂f / V)·G_r` in `H̃`'s own-variance terms. The closed-form/recorded gap cannot see
+/// this (both read `focei_row_parts`): the reconverged FD of production does.
+#[test]
+fn a_ruv_effect_that_moves_the_prediction_matches_reconverged_fd() {
+    let src = TWO_CPT_ODE_RUV
+        .replace("  omega ETA_RUV ~ 0.10\n", "")
+        .replace("iiv_on_ruv = ETA_RUV", "iiv_on_ruv = ETA_CL");
+    let mut model = tight(parse_model_string(&src).unwrap());
+    assert_eq!(model.residual_error_eta, Some(0));
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+    ];
+    let mut s = subject(&model, doses, &TIMES, &[0.1, -0.05]);
+    for censored in [false, true] {
+        if censored {
+            model.bloq_method = crate::types::BloqMethod::M3;
+            s = censor(s, &[0, 8]);
+        }
+        let focei = parity(&model, &s);
+        let laplace = fd_oracle_agq(&model, &s, 1, true);
+        let agq = fd_oracle_agq(&model, &s, 3, false);
+        eprintln!("shared effect, censored {censored}: {focei:.1e} {laplace:.1e} {agq:.1e}");
+        for worst in [focei, laplace, agq] {
+            // Measured worst 2.4e-9 (FOCEI, censored), 1.1e-11 on the quadrature anchors.
+            assert!(worst < 2.5e-8, "censored {censored}: {worst:.2e}");
+        }
+    }
 }
 
 #[test]
@@ -4046,6 +4079,7 @@ fn iov_foce_adjoint_matches_reconverged_fd() {
 #[cfg(feature = "survival")]
 #[test]
 fn the_iov_outer_gradient_is_exact_with_a_non_gaussian_term() {
+    // The hazard reads two effects no Ω block joins: `∇²q` alone fills their entry of `H̃`.
     use crate::types::{EventType, ObsRecord};
     let src = ODE_IOV
         .replace(
@@ -4055,7 +4089,7 @@ fn the_iov_outer_gradient_is_exact_with_a_non_gaussian_term() {
         .replace(
             "[fit_options]",
             "[event_model]\n  cmt    = 3\n  family = exponential\n  \
-             scale  = TVLAM * exp(0.5 * ETA_CL)\n[fit_options]",
+             scale  = TVLAM * exp(0.5 * ETA_CL + 0.3 * ETA_V)\n[fit_options]",
         );
     let model = tight(parse_model_string(&src).unwrap());
     assert!(model.n_kappa > 0 && model.has_tte());
@@ -5153,15 +5187,12 @@ pub(super) fn fd_oracle_agq(model: &CompiledModel, s: &Subject, n_agq: usize, ex
     let params = moved_params(model);
     let x = pack_params(&params);
     let eta = ebe_for(model, s, &params, 1e-12, true);
-    let adj = subject_adjoint_gradient(
-        model,
-        s,
-        &params,
-        &x,
-        eta.as_slice(),
-        Objective::Agq { n_agq, exact },
-    )
-    .expect("subject must be in adjoint scope");
+    let objective = Objective::Agq { n_agq, exact };
+    let go = || subject_adjoint_gradient(model, s, &params, &x, eta.as_slice(), objective);
+    let adj = go().expect("subject must be in adjoint scope");
+    let gap = whole_kernel_gap(&adj, go);
+    eprintln!("closed-form against recorded matrix algebra: {gap:.2e}");
+    assert!(gap < WHOLE_KERNEL_TOL, "closed form against the recorded kernel: {gap:.2e}");
     let f_at = |xv: &[f64]| {
         let p = crate::estimation::parameterization::unpack_params(xv, &params);
         let e = ebe_for(model, s, &p, 1e-12, true);
@@ -9403,10 +9434,17 @@ fn production_sites_take_the_closed_form_inner_hessian() {
     let r = hessian_route(&s, &|| {
         subject_adjoint_gradient(&one, &s, &params, &x, eta.as_slice(), laplace).expect("served");
     });
-    // The taped anchor; the untaped `H` comes from the contracted route's reverse
-    // (`exact_hessian_by_reverse`), which the closed form's own scope gates
-    // (`hessian_through_predictions`): a subject out of it takes layout2's generic Hessian.
-    assert!(r.0 >= 1 && r.1 == 0, "Laplace gradient (taped anchor): {r:?}");
+    // Neither routine: `anchor_run` takes the anchor's matrix algebra in closed form from
+    // `exact_row_parts`, and the untaped `H` is the contracted route's reverse
+    // (`exact_hessian_by_reverse`). Recorded whole, the taped anchor calls the closed form.
+    assert_eq!(r, (0, 0), "Laplace gradient");
+    use ferx_model::sens::ode_provider::adjoint::objective_plan::WHOLE_KERNEL;
+    WHOLE_KERNEL.with(|c| c.set(true));
+    let r = hessian_route(&s, &|| {
+        subject_adjoint_gradient(&one, &s, &params, &x, eta.as_slice(), laplace).expect("served");
+    });
+    WHOLE_KERNEL.with(|c| c.set(false));
+    assert!(r.0 >= 1 && r.1 == 0, "Laplace gradient, recorded whole: {r:?}");
     // The covariance step's structured kernel forms the exact anchor from its row aggregates
     // (#2980) and calls neither routine; with it off, the recorded kernel takes the closed form.
     // Never the generic route: the straddle shows the count is the route's, not a constant.
@@ -15505,6 +15543,8 @@ fn every_smooth_density_kind_matches_reconverged_fd_through_the_plans() {
         ("gamma", format!("{CL}  omega ETA_D ~ 0.06 density gamma"), pos, 0.1),
         ("t block", "  theta NU(6.0, 3.0, 100.0)\n  block_omega (ETA_CL, ETA_D) = [0.09, 0.02, 0.06] density t(NU)".into(), real, 0.1),
         ("copula", "  theta MU(0.4, 0.01, 0.99)\n  block_omega (ETA_CL, ETA_D) = [0.09, 0.01, 0.03] density copula(ETA_CL = normal, ETA_D = beta(MU))".into(), unit, 0.2),
+        // Its two ETAs share no Ω block: only the density joins them in `H̃`.
+        ("clayton", format!("  theta COP(1.5, 0.05, 20.0)\n{CL}  omega ETA_D ~ 0.06\n  copula (ETA_CL, ETA_D) ~ clayton(COP)"), real, 0.1),
         ("truncated beta", format!("  theta MU(0.4, 0.01, 0.99)\n{CL}  omega ETA_D ~ 0.03 density truncated(beta(MU), 0.1, 0.9)"), unit, 0.2),
         // ζ = 200: the Bessel argument αq ≈ 2.6e3, where a fixed trapezoid step loses K₁.
         ("nig near-Gaussian", format!("  theta ZETA(200.0, 0.01, 1000.0)\n  theta RHO(0.3, -0.95, 0.95)\n{CL}  omega ETA_D ~ 0.06 density nig(ZETA, RHO)"), real, 0.1),
@@ -15544,7 +15584,7 @@ fn every_smooth_density_kind_matches_reconverged_fd_through_the_plans() {
         ("truncated cauchy", format!("{CL}  omega ETA_D ~ 0.02 density truncated(cauchy, -2, 2)"), real, 0.1),
     ];
     let mut worst = (0.0f64, "");
-    for (label, params, read, z) in oracle_cells(cases, &[0, 1, 2, 3, 4]) {
+    for (label, params, read, z) in oracle_cells(cases, &[0, 1, 2, 3, 4, 5]) {
         let model = density_kind_model(&params, read);
         assert!(model.has_densities(), "{label}: no density group");
         assert!(outer_model_in_scope(&model), "{label}: not in adjoint scope");
@@ -15566,8 +15606,8 @@ fn every_smooth_density_kind_matches_reconverged_fd_through_the_plans() {
             }
         }
     }
-    // Measured worst 5.0e-9 (truncated gamma, FOCEI) over the 39 cells × FOCEI/FOCE, the
-    // Richardson FD noise floor at EBE tolerance 1e-12; the per-PR five 2.6e-9. 10× headroom.
+    // Measured worst 5.0e-9 (truncated gamma, FOCEI) over the 40 cells × FOCEI/FOCE, the
+    // Richardson FD noise floor at EBE tolerance 1e-12; the per-PR six 2.6e-9. 10× headroom.
     assert!(worst.0 < 5e-8, "worst relative gap {:.2e} on {}", worst.0, worst.1);
 }
 
@@ -16589,7 +16629,9 @@ fn contracted_vs_layout2_gap(model: &CompiledModel, s: &Subject, n_agq: usize) -
 /// 3 occasions), Laplace everywhere and AGQ(3) while the grid is small (`q ≤ 4`: 81 nodes).
 /// Measured worst gaps over the gradient and the mode response (printed): closed form 2.2e-15 /
 /// 7.5e-16 (Laplace / AGQ 3), 4-η ODE 1.2e-13 / 7.4e-13, IOV ODE q = 8 1.4e-15, IOV q = 11
-/// 5.9e-15; bound 1e-11, 13× over the worst.
+/// 5.9e-15; bound 1e-11. On a grid the two routes' anchors differ in the last bit, which moves an
+/// ODE node's adaptive steps: 4-η ODE / AGQ 3 is 1.7e-11, and nudging the layout2 route's own
+/// factor by one ulp moves its gradient by 3.5e-12. Bound 1e-10 there, 6× over the worst.
 #[test]
 fn contracted_exact_anchor_gradient_matches_the_layout2_route() {
     let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
@@ -16623,7 +16665,8 @@ fn contracted_exact_anchor_gradient_matches_the_layout2_route() {
             }
             let worst = contracted_vs_layout2_gap(m, s, n_agq);
             eprintln!("contracted vs layout2, {label}, n_agq {n_agq}: {worst:.2e}");
-            assert!(worst < 1e-11, "{label} n_agq {n_agq}: {worst:.2e}");
+            let bound = if n_agq == 1 { 1e-11 } else { 1e-10 };
+            assert!(worst < bound, "{label} n_agq {n_agq}: {worst:.2e}");
         }
     }
 }

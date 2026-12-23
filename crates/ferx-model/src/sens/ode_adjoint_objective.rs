@@ -10,7 +10,7 @@
 //! ∂(½·log|H̃|)/∂H̃ = ½·H̃⁻¹  ⇒  α_j: ½·G_jᵀH̃⁻¹G_j,  G_j: α_j·H̃⁻¹G_j,  B: ½·H̃⁻¹
 //! ```
 //!
-//! So the plan ([`kernel::kernel_run`]) holds only the scalars the rows, the prior and a
+//! So the plan (`kernel::kernel_run`) holds only the scalars the rows, the prior and a
 //! non-Gaussian term give (`α`, `B`, …: [`RowParts`], [`MarginalRows`]), the matrix step runs
 //! once natively, and its derivatives seed the plan's reverse. `(∇_η l)_o = q_o + Σ_j s_j·G_jo`
 //! needs no matrix at all: `s` and `q` are the plan's outputs, `G_jo` their seeds.
@@ -21,7 +21,8 @@
 use super::*;
 use crate::parser::model_parser::rhs_regcode::kernel_jit::Tr;
 use crate::sens::focei_kernel::{
-    foce_rows, focei_row_parts, frozen_grad_parts, GradParts, MarginalRows, NonGauss, RowParts,
+    exact_row_parts, foce_rows, focei_row_parts, frozen_grad_parts, GradParts, MarginalRows,
+    NonGauss, RowParts,
 };
 use kernel::Leaf;
 
@@ -60,20 +61,21 @@ pub(super) struct ObjectiveRun {
 
 /// The lower-triangle entries of `H̃` that `B` can fill: pairs of random effects one Ω block, one
 /// density group or the non-Gaussian term joins.
-fn base_entries(at: &ObjectiveAt<'_>) -> Vec<(usize, usize)> {
-    let n = at.eta.len();
+fn base_entries(
+    ctx: &LikCtx, so: &StackedOmega, n: usize, ng: Option<&NgJets>,
+) -> Vec<(usize, usize)> {
     let mut root: Vec<usize> = (0..n).collect();
     let mut join = |a: usize, b: usize| {
         let (ra, rb) = (root[a], root[b]);
         root.iter_mut().filter(|r| **r == rb).for_each(|r| *r = ra);
     };
-    for &(i, j) in at.so.placed.iter().flat_map(|p| &p.1) {
+    for &(i, j) in so.placed.iter().flat_map(|p| &p.1) {
         join(i, j);
     }
-    for d in at.ctx.densities.iter() {
+    for d in ctx.densities.iter() {
         d.etas.windows(2).for_each(|w| join(w[0], w[1]));
     }
-    (1..at.ng.map_or(0, |j| j.g.len())).for_each(|k| join(0, k));
+    (1..ng.map_or(0, |j| j.g.len())).for_each(|k| join(0, k));
     (0..n).flat_map(|a| (0..=a).map(move |b| (a, b))).filter(|&(a, b)| root[a] == root[b]).collect()
 }
 
@@ -89,53 +91,125 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-/// `½·log|H̃|` from the outputs `[α, β, B's entries]` ([`RowParts`]).
+/// `H` of [`RowParts`] factored, from its outputs `[α, β, γ, B's entries]`.
+struct Factored<'a> {
+    x: &'a [f64],
+    g: &'a [f64],
+    n: usize,
+    n_obs: usize,
+    /// The RUV random effect, where `β` is given.
+    rr: Option<usize>,
+    entries: &'a [(usize, usize)],
+    chol: nalgebra::Cholesky<f64, nalgebra::Dyn>,
+}
+
+/// `h += w·v·vᵀ`, the lower triangle, column by column (`DMatrix` is column-major).
+fn add_outer(h: &mut DMatrix<f64>, w: f64, v: &[f64]) {
+    let n = v.len();
+    if w == 0.0 {
+        return;
+    }
+    for (b, &vb) in v.iter().enumerate().filter(|(_, &vb)| vb != 0.0) {
+        let wb = w * vb;
+        let col = &mut h.as_mut_slice()[b * n..(b + 1) * n];
+        col[b..].iter_mut().zip(&v[b..]).for_each(|(c, &va)| *c += wb * va);
+    }
+}
+
+impl<'a> Factored<'a> {
+    /// `extra` is added to `B`. `None` where `H` is not positive definite.
+    fn new(
+        x: &'a [f64], g: &'a [f64], n: usize, n_obs: usize, rr: Option<usize>,
+        entries: &'a [(usize, usize)], extra: Option<&DMatrix<f64>>,
+    ) -> Option<Self> {
+        let (rows, base) = x.split_at(x.len() - entries.len());
+        let rr = rr.filter(|_| rows.len() > n_obs);
+        let mut h = extra.cloned().unwrap_or_else(|| DMatrix::zeros(n, n));
+        for (&(a, b), &v) in entries.iter().zip(base) {
+            h[(a, b)] += v;
+        }
+        for (j, &al) in rows[..n_obs].iter().enumerate() {
+            add_outer(&mut h, al, &g[j * n..(j + 1) * n]);
+        }
+        if let Some(r) = rr {
+            let gamma = rows.get(2 * n_obs..).unwrap_or(&[]);
+            let mut own = vec![0.0; n];
+            for (j, &be) in rows[n_obs..2 * n_obs].iter().enumerate() {
+                own.copy_from_slice(&g[j * n..(j + 1) * n]);
+                if let Some(&ga) = gamma.get(j) {
+                    own[r] = 0.0;
+                    add_outer(&mut h, ga, &own);
+                }
+                for (k, &gk) in own.iter().enumerate() {
+                    h[(r.max(k), r.min(k))] += be * gk * if k == r { 2.0 } else { 1.0 };
+                }
+            }
+        }
+        Some(Factored { x, g, n, n_obs, rr, entries, chol: h.cholesky()? })
+    }
+
+    fn half_log_det(&self) -> f64 {
+        (0..self.n).map(|k| self.chol.l_dirty()[(k, k)].ln()).sum()
+    }
+
+    /// `∂(½·log|H|)/∂H`.
+    fn log_det_bar(&self) -> DMatrix<f64> {
+        self.chol.inverse() * 0.5
+    }
+
+    /// The symmetric adjoint of `H` for the adjoint `l_bar` of its factor `L` (lower triangle):
+    /// `½·L⁻ᵀ(P + Pᵀ)L⁻¹`, `P` the lower triangle of `LᵀL̄` with its diagonal halved.
+    fn factor_bar(&self, l_bar: &DMatrix<f64>) -> Option<DMatrix<f64>> {
+        let l = self.chol.l();
+        let m = l.tr_mul(l_bar);
+        let s = DMatrix::from_fn(self.n, self.n, |a, b| 0.5 * m[(a.max(b), a.min(b))]);
+        let left = l.tr_solve_lower_triangular(&s)?;
+        Some(l.tr_solve_lower_triangular(&left.transpose())?)
+    }
+
+    /// The symmetric adjoint `h_bar` of `H` at the outputs `x` and at `G`.
+    fn pull_back(&self, h_bar: &DMatrix<f64>) -> (Vec<f64>, Vec<f64>) {
+        let n = self.n;
+        let col = |k: usize| &h_bar.as_slice()[k * n..(k + 1) * n];
+        let (n_obs, n_rows) = (self.n_obs, self.x.len() - self.entries.len());
+        let mut seeds = vec![0.0; n_rows];
+        let mut g_bar = vec![0.0; self.g.len()];
+        for j in 0..n_obs {
+            let gj = &self.g[j * n..(j + 1) * n];
+            let mut p: Vec<f64> = (0..n).map(|k| dot(col(k), gj)).collect();
+            seeds[j] = dot(&p, gj);
+            let bar = &mut g_bar[j * n..(j + 1) * n];
+            bar.iter_mut().zip(&p).for_each(|(b, &pk)| *b = 2.0 * self.x[j] * pk);
+            let Some(r) = self.rr else { continue };
+            // `p = H̄·G°`, and `G°`'s adjoint, whose entry `r` is dropped where `G°` has none.
+            let gamma = (n_rows > 2 * n_obs).then(|| self.x[2 * n_obs + j]);
+            if gamma.is_some() {
+                p.iter_mut().zip(col(r)).for_each(|(pk, &hk)| *pk -= hk * gj[r]);
+                seeds[2 * n_obs + j] = dot(&p, gj) - p[r] * gj[r];
+            }
+            seeds[n_obs + j] = 2.0 * p[r];
+            let (be, ga) = (self.x[n_obs + j], gamma.unwrap_or(0.0));
+            for k in (0..n).filter(|&k| gamma.is_none() || k != r) {
+                bar[k] += 2.0 * (be * col(r)[k] + ga * p[k]);
+            }
+        }
+        seeds.extend(self.entries.iter().map(|&e| lower_bar(h_bar, e)));
+        (seeds, g_bar)
+    }
+}
+
+/// The adjoint of one lower-triangle entry of a symmetric matrix that also fills its mirror.
+fn lower_bar(h_bar: &DMatrix<f64>, (a, b): (usize, usize)) -> f64 {
+    h_bar[(a, b)] * if a == b { 1.0 } else { 2.0 }
+}
+
+/// `½·log|H̃|` from the outputs `[α, β, γ, B's entries]`.
 fn conditional_step(
     x: &[f64], g: &[f64], n: usize, n_obs: usize, rr: Option<usize>, entries: &[(usize, usize)],
 ) -> Option<MatrixStep> {
-    let n_beta = x.len() - n_obs - entries.len();
-    let (alpha, rest) = x.split_at(n_obs);
-    let (beta, base) = rest.split_at(n_beta);
-    let mut h = DMatrix::<f64>::zeros(n, n);
-    for (&(a, b), &v) in entries.iter().zip(base) {
-        h[(a, b)] = v;
-    }
-    let row = |j: usize| &g[j * n..(j + 1) * n];
-    // The lower triangle, column by column (`DMatrix` is column-major).
-    for (j, &al) in alpha.iter().enumerate().filter(|(_, &al)| al != 0.0) {
-        for (b, &gb) in row(j).iter().enumerate().filter(|(_, &gb)| gb != 0.0) {
-            let w = al * gb;
-            let col = &mut h.as_mut_slice()[b * n..(b + 1) * n];
-            col[b..].iter_mut().zip(&row(j)[b..]).for_each(|(c, &ga)| *c += w * ga);
-        }
-    }
-    if let Some(r) = rr {
-        for (j, &be) in beta.iter().enumerate() {
-            for (k, &gk) in row(j).iter().enumerate() {
-                h[(r.max(k), r.min(k))] += be * gk * if k == r { 2.0 } else { 1.0 };
-            }
-        }
-    }
-    let chol = h.cholesky()?;
-    let value = (0..n).map(|k| chol.l_dirty()[(k, k)].ln()).sum::<f64>();
-    let inv = chol.inverse();
-    let col = |k: usize| &inv.as_slice()[k * n..(k + 1) * n];
-    let mut seeds = Vec::with_capacity(x.len());
-    let mut g_bar = vec![0.0; g.len()];
-    let mut beta_bar = Vec::with_capacity(n_beta);
-    for j in 0..n_obs {
-        let p: Vec<f64> = (0..n).map(|k| dot(col(k), row(j))).collect();
-        seeds.push(0.5 * dot(&p, row(j)));
-        let bar = &mut g_bar[j * n..(j + 1) * n];
-        bar.iter_mut().zip(&p).for_each(|(b, &pk)| *b = alpha[j] * pk);
-        if let (Some(r), Some(&be)) = (rr, beta.get(j)) {
-            beta_bar.push(p[r]);
-            bar.iter_mut().zip(col(r)).for_each(|(b, &hk)| *b += be * hk);
-        }
-    }
-    seeds.extend(beta_bar);
-    seeds.extend(entries.iter().map(|&(a, b)| inv[(a, b)] * if a == b { 0.5 } else { 1.0 }));
-    Some(MatrixStep { value, seeds, g_bar })
+    let h = Factored::new(x, g, n, n_obs, rr, entries, None)?;
+    let (seeds, g_bar) = h.pull_back(&h.log_det_bar());
+    Some(MatrixStep { value: h.half_log_det(), seeds, g_bar })
 }
 
 /// `½·(min_w ‖w‖² + ‖D^-½(res − lg·w)‖² + log|I + S|)` from the outputs `[R⁰_jj, res_j]` of the
@@ -302,11 +376,11 @@ pub(super) fn objective_run(
             .collect();
         (f0, var)
     });
-    let entries = if marginal { Vec::new() } else { base_entries(at) };
+    let entries = if marginal { Vec::new() } else { base_entries(ctx, at.so, n, at.ng) };
     let quant: Vec<usize> = (0..n_obs).filter(|&j| !ctx.marginal_censored(j)).collect();
-    let n_beta = if at.interaction && model.residual_error_eta.is_some() { n_obs } else { 0 };
+    let n_ruv = if at.interaction && model.residual_error_eta.is_some() { 2 * n_obs } else { 0 };
     // The outputs: `F`'s scalar part, the matrix step's inputs, then `s` and `q`.
-    let n_step = if marginal { 2 * quant.len() } else { n_obs + n_beta + entries.len() };
+    let n_step = if marginal { 2 * quant.len() } else { n_obs + n_ruv + entries.len() };
     let n_out = 1 + n_step + if grad_l { n_rows + n } else { 0 };
     let variant = kernel::variant_of(&(
         kind,
@@ -335,19 +409,12 @@ pub(super) fn objective_run(
                 None
             }
             None => {
-                let RowParts { f0, base, alpha, beta, grad } =
+                let RowParts { f0, base, alpha, beta, gamma, grad } =
                     focei_row_parts(ctx, &f, &e, &p, ng.as_ref(), at.interaction)?;
-                // An entry outside `entries` would be lost: there is none.
-                let listed = |a, b| entries.binary_search(&(a, b)).is_ok();
-                let lost =
-                    (0..n).any(|a| (0..=a).any(|b| base[a][b].recorded() != 0.0 && !listed(a, b)));
-                debug_assert!(!lost, "`base_entries` misses an entry of `B`");
-                if lost {
-                    return None;
-                }
+                let base = listed(&base, &entries)?;
                 out.push(f0);
-                out.extend(alpha.into_iter().chain(beta));
-                out.extend(entries.iter().map(|&(a, b)| base[a][b]));
+                out.extend(alpha.into_iter().chain(beta).chain(gamma));
+                out.extend(base);
                 Some(grad)
             }
         };
@@ -436,16 +503,233 @@ pub(super) fn objective_run(
         run.grad_l = (0..n)
             .map(|o| q(o) + (0..n_rows).map(|j| run.s[j] * g[j * n + o]).sum::<f64>())
             .collect();
-        let keep: Vec<usize> = (first..n_out).collect();
-        let seeds: Vec<Vec<f64>> = (0..n)
-            .map(|o| {
-                let q = (0..n).map(|k| if k == o { 1.0 } else { 0.0 });
-                (0..n_rows).map(|j| g[j * n + o]).chain(q).collect()
-            })
-            .collect();
-        run.base.extend(kr.reverse_values_of(&keep, &seeds)?);
+        run.base.extend(grad_l_rows(&kr, first, &g, n_rows, n)?);
     }
     Some(run)
+}
+
+/// `B`'s listed entries; `None` where another one is nonzero, which would be lost.
+fn listed(base: &[Vec<Tr>], entries: &[(usize, usize)]) -> Option<Vec<Tr>> {
+    let lost = (0..base.len()).any(|a| {
+        (0..=a).any(|b| base[a][b].recorded() != 0.0 && entries.binary_search(&(a, b)).is_err())
+    });
+    debug_assert!(!lost, "`base_entries` misses an entry of `B`");
+    (!lost).then(|| entries.iter().map(|&(a, b)| base[a][b]).collect())
+}
+
+/// Every `(∇_η l)_o`'s adjoint at the leaves, from the outputs `s`, `q` at `first..` of `kr`.
+fn grad_l_rows(
+    kr: &kernel::KernelRun, first: usize, g: &[f64], n_rows: usize, n: usize,
+) -> Option<Vec<Vec<f64>>> {
+    let keep: Vec<usize> = (first..first + n_rows + n).collect();
+    let seeds: Vec<Vec<f64>> = (0..n)
+        .map(|o| {
+            let q = (0..n).map(|k| if k == o { 1.0 } else { 0.0 });
+            (0..n_rows).map(|j| g[j * n + o]).chain(q).collect()
+        })
+        .collect();
+    kr.reverse_values_of(&keep, &seeds)
+}
+
+/// `∇_η l`'s adjoints at the predictions and η (no non-Gaussian term), a row at a time.
+pub(super) struct RowGradient {
+    pub f: Vec<Leaf>,
+    pub eta: Vec<Leaf>,
+    /// Per component `o`, the adjoint of every leaf at fixed `G`.
+    pub base: Vec<Vec<f64>>,
+    /// Per row, its weight on `G_o`.
+    pub s: Vec<f64>,
+}
+
+/// [`RowGradient`] at the predictions `p1`; `None` for a residual covariance that couples rows.
+pub(super) fn row_gradient_adjoints(
+    model: &CompiledModel, subject: &Subject, ctx: &LikCtx, so: &StackedOmega, pv: &ParT<f64>,
+    p1: &PredLanes<&[f64]>, eta: &[f64],
+) -> Option<RowGradient> {
+    #[cfg(any(test, feature = "test-support"))]
+    if WHOLE_KERNEL.with(|c| c.get()) {
+        return None;
+    }
+    if ctx.dense() {
+        return None;
+    }
+    let (n, n_rows) = (eta.len(), p1.rows());
+    let mut inp = kernel::Inputs::default();
+    let (pr, _) = param_leaves(pv, so, &mut inp);
+    let f: Vec<Leaf> = (0..n_rows).map(|j| inp.leaf(p1.v(j))).collect();
+    let eta: Vec<Leaf> = eta.iter().map(|&v| inp.leaf(v)).collect();
+    let placed = so.placed.iter().map(|p| &p.1).collect::<Vec<_>>();
+    let variant = kernel::variant_of(&(11u8, n_rows, n, &placed));
+    let f64l = crate::sens::num::vm::Layout::F64;
+    let kr = kernel::kernel_run(model, subject, variant, f64l, &inp.vals, n_rows + n, &|lv| {
+        let trs = |v: &[Leaf]| -> Vec<Tr> { v.iter().map(|l| l.tr(lv)).collect() };
+        let p = param_tr(model, subject, &pr, lv)?;
+        let grad = focei_row_parts(ctx, &trs(&f), &trs(&eta), &p, None, true)?.grad;
+        Some(grad.s.into_iter().chain(grad.q).collect())
+    })?;
+    let g: Vec<f64> = (0..n_rows * n).map(|i| p1.g(i / n, i % n)).collect();
+    let base = grad_l_rows(&kr, 0, &g, n_rows, n)?;
+    let s = (0..n_rows).map(|j| kr.value(j)).collect();
+    Some(RowGradient { f, eta, base, s })
+}
+
+/// The quadrature anchor's `H_a`, `A`'s part off the grid and `∇_η l`, with the matrix algebra in
+/// closed form as [`objective_run`]'s.
+pub(super) struct AnchorRun<'a> {
+    kr: kernel::KernelRun,
+    h: Factored<'a>,
+    c_leaves: &'a [Leaf],
+    /// `A`'s part off the grid, and `∇_η l`.
+    pub value: f64,
+    pub grad_l: Vec<f64>,
+    /// `(∇_η l)_o`'s weight of each row's `G_o`.
+    pub s: Vec<f64>,
+    /// Per lane (`A`'s part off the grid, then each `(∇_η l)_o`) the adjoint of every leaf.
+    pub base: Vec<Vec<f64>>,
+    /// `A`'s adjoint of `G`, row after row.
+    pub g_bar: Vec<f64>,
+}
+
+/// What [`anchor_run`] records: the leaves (`inp`'s) and the subject.
+pub(super) struct AnchorAt<'a> {
+    pub ctx: &'a LikCtx<'a>,
+    pub so: &'a StackedOmega,
+    pub inp: &'a kernel::Inputs,
+    pub pr: &'a ParT<Leaf>,
+    pub f: &'a [Leaf],
+    pub eta: &'a [Leaf],
+    pub ng: Option<(&'a NgJets, &'a NonGauss<Leaf>)>,
+    /// The exact Hessian (its `Q` part `C` given, its lower triangle the leaves `c_leaves`), else
+    /// FOCEI's `H̃`.
+    pub c: Option<(&'a DMatrix<f64>, &'a [Leaf])>,
+    pub on_grid: bool,
+}
+
+/// The step's borrowed storage, the caller's.
+#[derive(Default)]
+pub(super) struct AnchorStore {
+    x: Vec<f64>,
+    entries: Vec<(usize, usize)>,
+}
+
+/// `None` where the recorded kernel must serve ([`crate::sens::focei_kernel::exact_row_parts`]'s
+/// scope), or where `H_a` is not positive definite: the anchor's fallbacks (`factor_anchor`) are
+/// the recorded kernel's.
+pub(super) fn anchor_run<'a>(
+    model: &CompiledModel, subject: &Subject, at: &AnchorAt<'a>, g: &'a [f64],
+    store: &'a mut AnchorStore,
+) -> Option<AnchorRun<'a>> {
+    let ctx = at.ctx;
+    #[cfg(any(test, feature = "test-support"))]
+    if WHOLE_KERNEL.with(|c| c.get()) {
+        return None;
+    }
+    let (n, n_rows, n_obs) = (at.eta.len(), at.f.len(), subject.observations.len());
+    if n == 0 || ctx.dense() || (at.c.is_some() && ctx.sde) {
+        return None;
+    }
+    let rr = model.residual_error_eta;
+    store.entries = base_entries(ctx, at.so, n, at.ng.map(|j| j.0));
+    let entries = &store.entries;
+    let n_step = n_obs * rr.map_or(1, |_| if at.c.is_some() { 2 } else { 3 }) + entries.len();
+    let n_out = 1 + n_step + n_rows + n;
+    let variant = kernel::variant_of(&(
+        10u8,
+        at.c.is_some(),
+        at.on_grid,
+        n,
+        at.ng.map(|j| j.0.g.len()),
+        &at.so.placed.iter().map(|p| &p.1).collect::<Vec<_>>(),
+    ));
+    let f64l = crate::sens::num::vm::Layout::F64;
+    let kr = kernel::kernel_run(model, subject, variant, f64l, &at.inp.vals, n_out, &|lv| {
+        use crate::sens::num::PkNum;
+        let trs = |v: &[Leaf]| -> Vec<Tr> { v.iter().map(|l| l.tr(lv)).collect() };
+        let (f, e) = (trs(at.f), trs(at.eta));
+        let p = param_tr(model, subject, at.pr, lv)?;
+        let ng = at.ng.map(|j| ng_tr(j.1, lv));
+        let RowParts { f0, base, alpha, beta, gamma, grad } = match at.c {
+            Some(_) => exact_row_parts(ctx, &f, &e, &p, ng.as_ref())?,
+            None => focei_row_parts(ctx, &f, &e, &p, ng.as_ref(), true)?,
+        };
+        // On a grid the nodes score `l`; the part off it is `A`'s constant and `½·log|H_a|`.
+        let mut out = vec![if at.on_grid {
+            Tr::from_f64(0.5 * n as f64 * std::f64::consts::PI.ln())
+        } else {
+            f0
+        }];
+        out.extend(alpha.into_iter().chain(beta).chain(gamma));
+        out.extend(listed(&base, entries)?);
+        out.extend(grad.s.into_iter().chain(grad.q));
+        Some(out)
+    })?;
+    #[cfg(any(test, feature = "test-support"))]
+    PLAN_INSTRUCTIONS.with(|c| c.set(kr.plan().n_insts()));
+    store.x = (1..=n_step).map(|o| kr.value(o)).collect();
+    let store = &*store;
+    let h = Factored::new(&store.x, g, n, n_obs, rr, &store.entries, at.c.map(|c| c.0))?;
+    let first = 1 + n_step;
+    let s: Vec<f64> = (0..n_rows).map(|j| kr.value(first + j)).collect();
+    let grad_l = (0..n)
+        .map(|o| {
+            kr.value(first + n_rows + o) + (0..n_rows).map(|j| s[j] * g[j * n + o]).sum::<f64>()
+        })
+        .collect();
+    let mut run = AnchorRun {
+        value: kr.value(0) + h.half_log_det(),
+        grad_l,
+        s,
+        base: vec![vec![0.0; at.inp.vals.len()]],
+        g_bar: vec![0.0; n_rows * n],
+        c_leaves: at.c.map_or(&[], |c| c.1),
+        kr,
+        h,
+    };
+    run.add(1.0, &run.h.log_det_bar())?;
+    run.base.extend(grad_l_rows(&run.kr, first, g, n_rows, n)?);
+    Some(run)
+}
+
+impl AnchorRun<'_> {
+    /// The anchor's Cholesky factor, its lower triangle row by row.
+    pub fn factor(&self) -> Vec<f64> {
+        let l = self.h.chol.l_dirty();
+        (0..self.h.n).flat_map(|i| (0..=i).map(move |j| l[(i, j)])).collect()
+    }
+
+    /// Adds `A`'s adjoint `l_bar` of [`Self::factor`] to its adjoints.
+    pub fn add_factor_adjoint(&mut self, l_bar: &[f64]) -> Option<()> {
+        let n = self.h.n;
+        let m =
+            DMatrix::from_fn(
+                n,
+                n,
+                |i, j| {
+                    if j <= i {
+                        l_bar[crate::sens::jet::tri(i, j)]
+                    } else {
+                        0.0
+                    }
+                },
+            );
+        let h_bar = self.h.factor_bar(&m)?;
+        self.add(0.0, &h_bar)
+    }
+
+    /// Adds the adjoints of `value0·(output 0) + ⟨h_bar, H_a⟩` to `A`'s.
+    fn add(&mut self, value0: f64, h_bar: &DMatrix<f64>) -> Option<()> {
+        let (seeds, g_bar) = self.h.pull_back(h_bar);
+        let keep: Vec<usize> = (0..=seeds.len()).collect();
+        let seed: Vec<f64> = std::iter::once(value0).chain(seeds).collect();
+        let row = self.kr.reverse_values_of(&keep, &[seed])?.pop()?;
+        self.base[0].iter_mut().zip(&row).for_each(|(b, d)| *b += d);
+        self.g_bar.iter_mut().zip(&g_bar).for_each(|(b, d)| *b += d);
+        let pairs = (0..self.h.n).flat_map(|a| (0..=a).map(move |b| (a, b)));
+        for (&leaf, e) in self.c_leaves.iter().zip(pairs) {
+            add_adj(&mut self.base[0], leaf, lower_bar(h_bar, e));
+        }
+        Some(())
+    }
 }
 
 fn add_adj(bar: &mut [f64], leaf: Leaf, d: f64) {

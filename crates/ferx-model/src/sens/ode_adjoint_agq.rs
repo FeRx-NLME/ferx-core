@@ -53,6 +53,7 @@
 //! The full second-order layout evaluates the same contraction on the dense `Q` lanes: it is the
 //! test oracle (`ExactRoute::Layout2`), and serves where a directional kernel did not or `W` has
 //! no `L·D·Lᵀ` (an indefinite one with a zero pivot).
+use super::objective_plan::{anchor_run, row_gradient_adjoints, AnchorAt, AnchorStore};
 use super::*;
 use crate::sens::num::vm::Layout;
 use crate::sens::num::{wsum3, PkNum};
@@ -104,6 +105,13 @@ pub(super) fn exact_hessian_by_reverse(
         }
         let oi = &pv.omega.inv;
         DMatrix::from_fn(n, n, |a, b| 0.5 * (oi[a][b] + oi[b][a]))
+    } else if let Some(rows) = row_gradient_adjoints(model, subject, ctx, so, pv, p1, eta) {
+        for (o, a) in rows.base.iter().enumerate() {
+            for j in 0..n_rows {
+                seeds[o * n_rows + j] = (rows.f[j].adj(a), rows.s[j]);
+            }
+        }
+        DMatrix::from_fn(n, n, |o, k| rows.eta[k].adj(&rows.base[o]))
     } else {
         use kernel::Leaf;
         let mut inp = kernel::Inputs::default();
@@ -364,15 +372,6 @@ pub(super) fn agq_planned(
     let (pr, om) = param_leaves(pv, so, &mut inp);
     let n_prefix = inp.vals.len();
     let fr: Vec<Leaf> = (0..n_rows).map(|j| inp.leaf(p1.v(j))).collect();
-    let gr: Vec<Vec<Leaf>> =
-        (0..n_rows).map(|j| (0..n).map(|k| inp.leaf(p1.g(j, k))).collect()).collect();
-    let qr: Vec<Vec<Leaf>> = (0..n_rows)
-        .map(|j| {
-            (0..n * (n + 1) / 2)
-                .map(|t| if exact && !contracted { inp.leaf(p1.q(j, t)) } else { Leaf::c(0.0) })
-                .collect()
-        })
-        .collect();
     // The contracted route's `C = Σ_j w_j Q_j` (packed), a leaf each so the kernel's reverse
     // gives `W`.
     let c_leaves: Vec<Leaf> = if let Some(c) = c_hess {
@@ -387,74 +386,133 @@ pub(super) fn agq_planned(
     let ng_r = ng.map(|jets| ng_leaves(n, jets, &mut inp));
     let n_l = n * (n + 1) / 2;
     let on_grid = !grid.is_empty();
-    // Outputs: `A`'s part off the grid, `∇_η l`, and (with a grid) the anchor factor's lower
-    // triangle, row by row, which the nodes' locations are built on.
-    let n_out = 1 + n + if on_grid { n_l } else { 0 };
     let placed = so.placed.iter().map(|p| &p.1).collect::<Vec<_>>();
-    let variant =
-        kernel::variant_of(&(5u8, exact, contracted, on_grid, ng.map(|j| j.g.len()), &placed));
     type T = kj_tr::Tr;
-    let kr = kernel::kernel_run(model, subject, variant, Layout::F64, &inp.vals, n_out, &|lv| {
-        let t = |l: Leaf| l.tr(lv);
-        let c = T::from_f64;
-        let fr: Vec<T> = fr.iter().map(|&l| t(l)).collect();
-        let gr: Vec<Vec<T>> = gr.iter().map(|r| r.iter().map(|&l| t(l)).collect()).collect();
-        let qr: Vec<Vec<T>> = qr.iter().map(|r| r.iter().map(|&l| t(l)).collect()).collect();
-        let er: Vec<T> = er.iter().map(|&l| t(l)).collect();
-        let pr = param_tr(model, subject, &pr, lv)?;
-        let ngr = ng_r.as_ref().map(|n| ng_tr(n, lv));
-        let mut h_a: Vec<Vec<T>> = if exact {
-            let mut h = crate::sens::focei_kernel::exact_inner_hessian_kernel(
-                ctx, &fr, &gr, &qr, &er, &pr,
-            )?;
-            for a in (0..n).filter(|_| contracted) {
-                for b in 0..=a {
-                    let c = t(c_leaves[crate::sens::jet::tri(a, b)]);
-                    h[a][b] = h[a][b] + c;
-                    if a != b {
-                        h[b][a] = h[b][a] + c;
+    // The matrix algebra in closed form (`ode_adjoint_objective`), or, outside its scope, `G`
+    // and `Q` as leaves too and all of it on the plan.
+    let g_vals: Vec<f64> =
+        (0..n_rows).flat_map(|j| (0..n).map(move |k| (j, k))).map(|(j, k)| p1.g(j, k)).collect();
+    let mut store = AnchorStore::default();
+    let split_inp = kernel::Inputs { vals: inp.vals.clone() };
+    let at = AnchorAt {
+        ctx,
+        so,
+        inp: &split_inp,
+        pr: &pr,
+        f: &fr,
+        eta: &er,
+        ng: ng.zip(ng_r.as_ref()),
+        c: c_hess.map(|c| (c, c_leaves.as_slice())),
+        on_grid,
+    };
+    let mut split = if exact && !contracted {
+        None
+    } else {
+        anchor_run(model, subject, &at, &g_vals, &mut store)
+    };
+    let (gr, qr): (Vec<Vec<Leaf>>, Vec<Vec<Leaf>>) = if split.is_some() {
+        Default::default()
+    } else {
+        let gr = (0..n_rows).map(|j| (0..n).map(|k| inp.leaf(p1.g(j, k))).collect()).collect();
+        let q = |inp: &mut kernel::Inputs, j: usize, t: usize| {
+            if exact && !contracted {
+                inp.leaf(p1.q(j, t))
+            } else {
+                Leaf::c(0.0)
+            }
+        };
+        let qr = (0..n_rows).map(|j| (0..n_l).map(|t| q(&mut inp, j, t)).collect()).collect();
+        (gr, qr)
+    };
+    let recorded = if split.is_some() {
+        None
+    } else {
+        // Outputs: `A`'s part off the grid, `∇_η l`, and (with a grid) the anchor factor's lower
+        // triangle, row by row, which the nodes' locations are built on.
+        let n_out = 1 + n + if on_grid { n_l } else { 0 };
+        let variant =
+            kernel::variant_of(&(5u8, exact, contracted, on_grid, ng.map(|j| j.g.len()), &placed));
+        let kr =
+            kernel::kernel_run(model, subject, variant, Layout::F64, &inp.vals, n_out, &|lv| {
+                let t = |l: Leaf| l.tr(lv);
+                let c = T::from_f64;
+                let fr: Vec<T> = fr.iter().map(|&l| t(l)).collect();
+                let gr: Vec<Vec<T>> =
+                    gr.iter().map(|r| r.iter().map(|&l| t(l)).collect()).collect();
+                let qr: Vec<Vec<T>> =
+                    qr.iter().map(|r| r.iter().map(|&l| t(l)).collect()).collect();
+                let er: Vec<T> = er.iter().map(|&l| t(l)).collect();
+                let pr = param_tr(model, subject, &pr, lv)?;
+                let ngr = ng_r.as_ref().map(|n| ng_tr(n, lv));
+                let mut h_a: Vec<Vec<T>> = if exact {
+                    let mut h = crate::sens::focei_kernel::exact_inner_hessian_kernel(
+                        ctx, &fr, &gr, &qr, &er, &pr,
+                    )?;
+                    for a in (0..n).filter(|_| contracted) {
+                        for b in 0..=a {
+                            let c = t(c_leaves[crate::sens::jet::tri(a, b)]);
+                            h[a][b] = h[a][b] + c;
+                            if a != b {
+                                h[b][a] = h[b][a] + c;
+                            }
+                        }
+                    }
+                    h
+                } else {
+                    crate::sens::focei_kernel::focei_htilde(ctx, &fr, &gr, &er, &pr)?
+                };
+                if let Some(ngr) = ngr.as_ref() {
+                    for k in 0..n_bsv {
+                        for l in 0..n_bsv {
+                            h_a[k][l] = h_a[k][l] + ngr.h[k][l];
+                        }
                     }
                 }
-            }
-            h
-        } else {
-            crate::sens::focei_kernel::focei_htilde(ctx, &fr, &gr, &er, &pr)?
-        };
-        if let Some(ngr) = ngr.as_ref() {
-            for k in 0..n_bsv {
-                for l in 0..n_bsv {
-                    h_a[k][l] = h_a[k][l] + ngr.h[k][l];
+                let nh = h_a.len();
+                let lh = factor_anchor(&mut h_a, pr.omega_inv(nh))?;
+                let half_logdet = c(0.5) * crate::sens::focei_kernel::chol_logdet(&lh);
+                let ng_q = ngr.as_ref().map_or(c(0.0), |n| n.q);
+                let a = if on_grid {
+                    c(0.5 * n as f64 * std::f64::consts::PI.ln()) + half_logdet
+                } else {
+                    inner_l(ctx, &fr, &er, &pr, None)? + ng_q + half_logdet
+                };
+                let mut lg = inner_grad(ctx, &fr, &gr, &er, &pr, None)?;
+                if let Some(ngr) = ngr.as_ref() {
+                    for k in 0..n {
+                        lg[k] = lg[k] + ngr.g[k];
+                    }
                 }
-            }
-        }
-        let nh = h_a.len();
-        let lh = factor_anchor(&mut h_a, pr.omega_inv(nh))?;
-        let half_logdet = c(0.5) * crate::sens::focei_kernel::chol_logdet(&lh);
-        let ng_q = ngr.as_ref().map_or(c(0.0), |n| n.q);
-        let a = if on_grid {
-            c(0.5 * n as f64 * std::f64::consts::PI.ln()) + half_logdet
-        } else {
-            inner_l(ctx, &fr, &er, &pr, None)? + ng_q + half_logdet
-        };
-        let mut lg = inner_grad(ctx, &fr, &gr, &er, &pr, None)?;
-        if let Some(ngr) = ngr.as_ref() {
-            for k in 0..n {
-                lg[k] = lg[k] + ngr.g[k];
-            }
-        }
-        let mut outs = vec![a];
-        outs.extend(lg);
-        if on_grid {
-            for i in 0..n {
-                outs.extend(lh[i][..=i].iter().copied());
-            }
-        }
-        Some(outs)
-    })?;
-    // The adjoint rows of `A`'s part off the grid and of each `∇_η l` component.
-    let unit =
-        |o: usize| -> Vec<f64> { (0..n_out).map(|c| if c == o { 1.0 } else { 0.0 }).collect() };
-    let mut base = kr.reverse_values(&(0..=n).map(unit).collect::<Vec<_>>())?;
+                let mut outs = vec![a];
+                outs.extend(lg);
+                if on_grid {
+                    for i in 0..n {
+                        outs.extend(lh[i][..=i].iter().copied());
+                    }
+                }
+                Some(outs)
+            })?;
+        // The adjoint rows of `A`'s part off the grid and of each `∇_η l` component.
+        let unit =
+            |o: usize| -> Vec<f64> { (0..n_out).map(|c| if c == o { 1.0 } else { 0.0 }).collect() };
+        let base = kr.reverse_values(&(0..=n).map(unit).collect::<Vec<_>>())?;
+        Some((kr, base))
+    };
+    let value = |o: usize| match (&split, &recorded) {
+        (Some(r), _) if o == 0 => r.value,
+        (Some(r), _) => r.grad_l[o - 1],
+        (None, Some((kr, _))) => kr.value(o),
+        (None, None) => f64::NAN,
+    };
+    let value0 = value(0);
+    let grad_l: Vec<f64> = (0..n).map(|k| value(1 + k)).collect();
+    // The anchor factor's lower triangle, and its adjoint folded back once the nodes gave it.
+    let lh_vals: Vec<f64> = match (&split, &recorded) {
+        (_, _) if !on_grid => Vec::new(),
+        (Some(r), _) => r.factor(),
+        (None, Some((kr, _))) => (0..n_l).map(|t| kr.value(1 + n + t)).collect(),
+        (None, None) => Vec::new(),
+    };
 
     // ---- the grid: every node's term and its reverse, one node at a time -----------------
     let mut theta_nodes = vec![0.0; n_cols];
@@ -464,9 +522,9 @@ pub(super) fn agq_planned(
     // Where each node sits. Built on the kernel's own factor `L`, so a node and its derivative
     // belong to the same branch of the anchor (`factor_anchor`) however close `H` is to singular.
     let mut node_b: Vec<Vec<f64>> = Vec::with_capacity(grid.len());
-    let mut objective = kr.value(0);
+    let mut objective = value0;
+    let mut minus_nodes = None;
     if on_grid {
-        let lh_vals: Vec<f64> = (1 + n..n_out).map(|o| kr.value(o)).collect();
         let mode_plan = mode_fwd.map(|m| &m.0);
         let mut sum = NodeSum {
             max: f64::NEG_INFINITY,
@@ -645,28 +703,13 @@ pub(super) fn agq_planned(
             return None;
         }
         // `A = (part off the grid) − (M + ln S)`; its adjoints are `−Σ/S`.
-        objective = kr.value(0) - (sum.max + sum.s.ln());
+        objective = value0 - (sum.max + sum.s.ln());
         let neg = |v: &f64| -v / sum.s;
-        for (a, v) in base[0].iter_mut().zip(&sum.prefix) {
-            *a += neg(v);
-        }
-        for (k, v) in sum.er.iter().enumerate() {
-            if let Some(i) = er[k].i {
-                base[0][i as usize] += neg(v);
-            }
-        }
         for (t, d) in theta_nodes.iter_mut().zip(&sum.theta) {
             *t += neg(d);
         }
-        // The factor's adjoint, one more kernel reverse seeded on its outputs.
-        let mut seed = vec![0.0; n_out];
-        for (s, v) in seed[1 + n..].iter_mut().zip(&sum.lh) {
-            *s = neg(v);
-        }
-        let corr = kr.reverse_one(&seed)?;
-        for (a, c) in base[0].iter_mut().zip(corr.iter()) {
-            *a += c;
-        }
+        let all = |v: &[f64]| -> Vec<f64> { v.iter().map(neg).collect() };
+        minus_nodes = Some((all(&sum.prefix), all(&sum.er), all(&sum.lh)));
         // Each node's weight, which `A`'s adjoint of its `q_j` is.
         let lse = sum.max + sum.s.ln();
         for t in node_t.iter_mut().flatten() {
@@ -674,6 +717,35 @@ pub(super) fn agq_planned(
         }
     }
     let node_w = node_t;
+    // The nodes' adjoints of the factor, folded back through `H_a`, then of the leaves.
+    if let (Some(r), Some((_, _, lh))) = (split.as_mut(), &minus_nodes) {
+        r.add_factor_adjoint(lh)?;
+    }
+    let (mut base, g_bar, s_row) = match (split, recorded) {
+        (Some(r), _) => (r.base, r.g_bar, r.s),
+        (None, Some((kr, mut base))) => {
+            if let Some((_, _, lh)) = &minus_nodes {
+                let mut seed = vec![0.0; 1 + n];
+                seed.extend(lh);
+                for (a, c) in base[0].iter_mut().zip(kr.reverse_one(&seed)?.iter()) {
+                    *a += c;
+                }
+            }
+            let g_bar = gr.iter().flatten().map(|l| l.adj(&base[0])).collect();
+            let weight = |r: &Vec<Leaf>| r.first().map_or(0.0, |l| l.adj(&base[1]));
+            let s_row = gr.iter().map(weight).collect();
+            (base, g_bar, s_row)
+        }
+        (None, None) => return None,
+    };
+    if let Some((prefix, at_eta, _)) = &minus_nodes {
+        base[0].iter_mut().zip(prefix).for_each(|(a, v)| *a += v);
+        for (l, v) in er.iter().zip(at_eta) {
+            if let Some(i) = l.i {
+                base[0][i as usize] += v;
+            }
+        }
+    }
     // The contracted route's second-order step (module docs, steps 4-5): `W` from the adjoints of
     // `C`, its `L·D·Lᵀ`, the directional forward's `κ`, and `B`'s adjoint folded into `A`'s.
     let mut contract = || {
@@ -750,10 +822,11 @@ pub(super) fn agq_planned(
         for j in 0..n_rows {
             du[j * lf] = comb(fr[j]);
             for k in 0..n {
-                du[j * lf + 1 + k] = comb(gr[j][k]);
+                // `(∇_η l)_o` reads a row's `G` as `s·G_o`.
+                du[j * lf + 1 + k] = c[0] * g_bar[j * n + k] + c[1 + k] * s_row[j];
             }
             if lf > 1 + n {
-                for t in 0..qr[j].len() {
+                for t in 0..qr.get(j).map_or(0, Vec::len) {
                     du[j * lf + 1 + n + t] = comb(qr[j][t]);
                 }
             }
@@ -810,7 +883,7 @@ pub(super) fn agq_planned(
         Some((_, _, dirs, hw, _)) => {
             for j in 0..n_rows {
                 du_bar[j * lf] = ba(0, fr[j]);
-                let a: Vec<f64> = (0..n).map(|k| ba(0, gr[j][k])).collect();
+                let a: Vec<f64> = g_bar[j * n..(j + 1) * n].to_vec();
                 for (r, b) in dirs.coords(&a).into_iter().enumerate() {
                     du_bar[j * lf + 1 + r] = b;
                     du_bar[j * lf + 1 + n + r] = hw[j] * dirs.d[r];
@@ -831,7 +904,7 @@ pub(super) fn agq_planned(
             let rows = plan.n_out();
             let du = du_bar[off * lf..(off + rows) * lf].to_vec();
             let (u, p, rev) = gradient_and_curvature_rows(plan, fwd, n, du, |o, j| {
-                (ba(1 + o, fr[off + j]), ba(1 + o, gr[off + j][o]))
+                (ba(1 + o, fr[off + j]), s_row[off + j])
             })?;
             off += rows;
             for (a, b) in ub.iter_mut().zip(&u) {
@@ -897,7 +970,6 @@ pub(super) fn agq_planned(
     }
 
     // ---- the mode solve ----------------------------------------------------------------
-    let grad_l: Vec<f64> = (0..n).map(|k| kr.value(1 + k)).collect();
     let bvec = DVector::from_column_slice(&grad_eta);
     let mut at_mode = true;
     let w = match mode_solve(h_inner, &bvec, &grad_l, || {

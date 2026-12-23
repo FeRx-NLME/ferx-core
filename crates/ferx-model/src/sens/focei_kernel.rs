@@ -872,7 +872,7 @@ fn focei_rows_k<T: PkNum>(
     focei_row_parts(ctx, f, eta, p, ng, interaction)?.reduce(g, ctx.model.residual_error_eta)
 }
 
-/// [`focei_rows`] at the dual width the subject needs: direction 0 is the prediction, then
+/// `focei_rows` at the dual width the subject needs: direction 0 is the prediction, then
 /// `η_r` under RUV IIV, then the row's `p_obs` under an SDE.
 pub fn focei_row_parts<T: PkNum>(
     ctx: &LikCtx, f: &[T], eta: &[T], p: &ParT<T>, ng: Option<&NonGauss<T>>, interaction: bool,
@@ -887,17 +887,22 @@ pub fn focei_row_parts<T: PkNum>(
 
 /// The diagonal conditional objective with its matrix algebra left out: what the rows, the prior
 /// and a non-Gaussian term give, each a scalar function of its own row's predictions and the
-/// parameters. [`Self::reduce`] finishes it over any `T`; a compiled gradient records only these
+/// parameters. `Self::reduce` finishes it over any `T`; a compiled gradient records only these
 /// and takes the matrix part in closed form (`ode_adjoint_objective`).
 pub struct RowParts<T> {
     /// `F` without its `½·log|H̃|`.
     pub f0: T,
-    /// `H̃ = base + Σ_j α_j·G_jG_jᵀ + Σ_j β_j·(e_r·G_jᵀ + G_j·e_rᵀ)`, `r` the RUV random effect
-    /// (whose `G` column is zero: it moves no prediction). Lower triangle read.
+    /// `H̃ = base + Σ_j α_j·G_jG_jᵀ + Σ_j β_j·(e_r·G°_jᵀ + G°_j·e_rᵀ) + Σ_j γ_j·G°_jG°_jᵀ`, `r`
+    /// the RUV random effect. `G°` is `G` with column `r` zero where `γ` is given: FOCEI's
+    /// `c̃` has 2 there whatever `η_r` does to the prediction (it moves it under an SDE, whose
+    /// filter reads `R`, and where a structural parameter shares the effect). Without `γ`
+    /// (the exact Hessian) `G° = G`. Lower triangle read.
     pub base: Vec<Vec<T>>,
     pub alpha: Vec<T>,
     /// Empty without RUV IIV.
     pub beta: Vec<T>,
+    /// Empty without RUV IIV, and for the exact Hessian.
+    pub gamma: Vec<T>,
     pub grad: GradParts<T>,
 }
 
@@ -931,10 +936,56 @@ impl<T: PkNum> GradParts<T> {
 }
 
 impl<T: PkNum> RowParts<T> {
+    /// The rows' parts with the prior's, a density group's and a non-Gaussian term's: `f0` lacks
+    /// only the latter's `q`, `diag` is what the rows add to the diagonal of `base`, and
+    /// `(dl, explicit)` are `∂ℓ_j/∂f_j` and the rows' own η-gradient.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        ctx: &LikCtx, f0: T, diag: &[T], alpha: Vec<T>, [beta, gamma]: [Vec<T>; 2],
+        (dl, explicit): (&[T], &[T]), eta: &[T], p: &ParT<T>, ng: Option<&NonGauss<T>>,
+    ) -> Self {
+        let oi = p.omega_inv(eta.len());
+        let mut base: Vec<Vec<T>> = oi.clone();
+        for (k, &d) in diag.iter().enumerate() {
+            base[k][k] = base[k][k] + d;
+        }
+        // A density group's prior curvature `½∇²c` beside `Ω⁻¹`, and its `½∇c` (#1716).
+        let density = ctx.density_half_jets(eta, p, true);
+        if let Some((_, dh)) = &density {
+            add_into(&mut base, dh);
+        }
+        let density = density.as_ref().map(|d| d.0.as_slice());
+        let mut parts = RowParts {
+            f0,
+            base,
+            alpha,
+            beta,
+            gamma,
+            grad: GradParts::new(oi, eta, dl, explicit, density),
+        };
+        // The non-Gaussian term: `q` in the objective, `∇²q` in `H̃`, `∇q` in `∇l`.
+        if let Some(ng) = ng {
+            parts.f0 = parts.f0 + ng.q;
+            add_into(&mut parts.base, &ng.h);
+            for (q, &x) in parts.grad.q.iter_mut().zip(&ng.g) {
+                *q = *q + x;
+            }
+        }
+        parts
+    }
+
     /// `(F, ∇_η l, H̃)`; `None` where `H̃` is not positive definite.
     fn reduce(self, g: &[Vec<T>], rr: Option<usize>) -> Option<(T, Vec<T>, Vec<Vec<T>>)> {
         let (one, nn) = (T::from_f64(1.0), self.base.len());
         let mut ht = self.base;
+        let zero = T::from_f64(0.0);
+        let own = |j: usize, k: usize| {
+            if Some(k) == rr && !self.gamma.is_empty() {
+                zero
+            } else {
+                g[j][k]
+            }
+        };
         for a in 0..nn {
             for b in 0..=a {
                 let mut e = wsum3(
@@ -946,9 +997,13 @@ impl<T: PkNum> RowParts<T> {
                     if Some(at) == rr && !self.beta.is_empty() {
                         e = e + wsum3(
                             0.0,
-                            self.beta.iter().zip(g).map(|(&be, gj)| (be, gj[other], one)),
+                            self.beta.iter().enumerate().map(|(j, &be)| (be, own(j, other), one)),
                         );
                     }
+                }
+                if !self.gamma.is_empty() && Some(a) != rr && Some(b) != rr {
+                    let rows = self.gamma.iter().zip(g).map(|(&ga, gj)| (ga, gj[a], gj[b]));
+                    e = e + wsum3(0.0, rows);
                 }
                 ht[a][b] = e;
                 ht[b][a] = e;
@@ -994,6 +1049,7 @@ fn focei_rows<T: PkNum, const K: usize>(
     let mut explicit = vec![c(0.0); nn];
     let mut alpha = vec![c(0.0); n];
     let mut beta = vec![c(0.0); if interaction && rr.is_some() { n } else { 0 }];
+    let mut gamma = beta.clone();
     // What the rows add to `H̃`'s diagonal: a FREM row's `1/V` at its `η_e`, `η_r`'s own terms.
     let mut diag = vec![c(0.0); nn];
     for j in 0..n {
@@ -1028,9 +1084,13 @@ fn focei_rows<T: PkNum, const K: usize>(
                 let lj = gauss_l(y, fd, vd);
                 data = data + lj.v;
                 // g·gᵀ/V + ½·c̃c̃ᵀ with c̃ = (∂V/∂f / V)·g, whose η_r entry is 2 under RUV IIV.
-                alpha[j] = if interaction { focei_alpha(vd.v, vd.g[0]) } else { one / vd.v };
+                alpha[j] = match rr {
+                    None if interaction => focei_alpha(vd.v, vd.g[0]),
+                    _ => one / vd.v,
+                };
                 if let (Some(r), true) = (rr, interaction) {
                     beta[j] = vd.g[0] / vd.v;
+                    gamma[j] = half * beta[j] * beta[j];
                     diag[r] = diag[r] + c(2.0);
                 }
                 lj
@@ -1071,29 +1131,8 @@ fn focei_rows<T: PkNum, const K: usize>(
             dl[n + j] = lj.g[ip];
         }
     }
-    let oi = p.omega_inv(nn);
-    let mut base: Vec<Vec<T>> = oi.clone();
-    for (k, &d) in diag.iter().enumerate() {
-        base[k][k] = base[k][k] + d;
-    }
-    // The non-Gaussian term: `2q` in the data, `∇²q` in `H̃`, `∇q` in `∇l` (`l = ½·data`).
-    if let Some(ng) = ng {
-        data = data + c(2.0) * ng.q;
-        add_into(&mut base, &ng.h);
-    }
-    // A density group's prior curvature `½∇²c` beside `Ω⁻¹`, and its `½∇c` (#1716).
-    let density = ctx.density_half_jets(eta, p, true);
-    if let Some((_, dh)) = &density {
-        add_into(&mut base, dh);
-    }
-    let mut grad =
-        GradParts::new(oi, eta, &dl, &explicit, density.as_ref().map(|d| d.0.as_slice()));
-    if let Some(ng) = ng {
-        for (q, &x) in grad.q.iter_mut().zip(&ng.g) {
-            *q = *q + x;
-        }
-    }
-    Some(RowParts { f0: half * (data + ctx.prior(eta, p) + bloq), base, alpha, beta, grad })
+    let f0 = half * (data + ctx.prior(eta, p) + bloq);
+    Some(RowParts::new(ctx, f0, &diag, alpha, [beta, gamma], (&dl, &explicit), eta, p, ng))
 }
 
 /// `a += b`, entry by entry: a density's `½∇²c` added to `H̃` (#1716).
@@ -1553,6 +1592,70 @@ fn half_row_derivs<T: PkNum>(
     let fj = d2_seed(fj);
     let l = row_l(ctx, j, fj, fj, d2_const(T::from_f64(0.0)), ruv, el, pl)?;
     Some((half * l.v.g[0], half * l.g[0].g[0]))
+}
+
+/// [`RowParts`] with the exact inner Hessian's rows in place of `H̃`'s, less its `Σ_j ½ℓ_j′·Q_j`:
+/// `f0 = l(η)`, `α_j = ½·∂²ℓ_j/∂f²`, `β_j = ½·∂²ℓ_j/∂f∂η_r`, and the η-curvature a row or the
+/// prior has of its own on `base`. For a diagonal residual without an SDE, whose rows read a
+/// second η-dependent input.
+pub fn exact_row_parts<T: PkNum>(
+    ctx: &LikCtx, f: &[T], eta: &[T], p: &ParT<T>, ng: Option<&NonGauss<T>>,
+) -> Option<RowParts<T>> {
+    if ctx.dense() || ctx.sde {
+        return None;
+    }
+    match ctx.model.residual_error_eta {
+        None => exact_rows::<T, 1>(ctx, f, eta, p, None, ng),
+        rr => exact_rows::<T, 2>(ctx, f, eta, p, rr, ng),
+    }
+}
+
+/// [`exact_row_parts`] over a `K`-direction second-order dual: the row's prediction (a FREM
+/// row's `η_e`), then `η_r`.
+fn exact_rows<T: PkNum, const K: usize>(
+    ctx: &LikCtx, f: &[T], eta: &[T], p: &ParT<T>, rr: Option<usize>, ng: Option<&NonGauss<T>>,
+) -> Option<RowParts<T>> {
+    let c = |x: f64| T::from_f64(x);
+    let half = c(0.5);
+    let nn = eta.len();
+    let lift = |x: T, dir: Option<usize>| -> DualT<K, DualT<K, T>> {
+        let one = |k: usize| c(if Some(k) == dir { 1.0 } else { 0.0 });
+        let inner = DualT { v: x, g: std::array::from_fn(one) };
+        DualT { v: inner, g: std::array::from_fn(|k| DualT { v: one(k), g: [c(0.0); K] }) }
+    };
+    let pl = p.wrap_rows::<K>().wrap_rows::<K>();
+    let e0: Vec<_> = (0..nn).map(|k| lift(eta[k], (K > 1 && Some(k) == rr).then_some(1))).collect();
+    let ruv = ctx.ruv_scale(&e0);
+    let n = ctx.n();
+    let mut data = c(0.0);
+    let (mut dl, mut alpha) = (vec![c(0.0); n], vec![c(0.0); n]);
+    let mut beta = vec![c(0.0); if rr.is_some() { n } else { 0 }];
+    let (mut explicit, mut diag) = (vec![c(0.0); nn], vec![c(0.0); nn]);
+    for j in 0..n {
+        let zero = lift(c(0.0), None);
+        if let Some((_, e, _)) = ctx.frem_row(j) {
+            let mut el: Vec<_> = eta.iter().map(|&x| lift(x, None)).collect();
+            el[e] = lift(eta[e], Some(0));
+            let fj = lift(f[j], None);
+            let l = row_l(ctx, j, fj, fj, zero, lift(c(1.0), None), &el, &pl)?;
+            data = data + l.v.v;
+            explicit[e] = explicit[e] + l.v.g[0];
+            diag[e] = diag[e] + half * l.g[0].g[0];
+            continue;
+        }
+        let fj = lift(f[j], Some(0));
+        let l = row_l(ctx, j, fj, fj, zero, ruv, &e0, &pl)?;
+        data = data + l.v.v;
+        dl[j] = l.v.g[0];
+        alpha[j] = half * l.g[0].g[0];
+        if let Some(r) = rr {
+            explicit[r] = explicit[r] + l.v.g[1];
+            beta[j] = half * l.g[1].g[0];
+            diag[r] = diag[r] + half * l.g[1].g[1];
+        }
+    }
+    let f0 = half * (data + ctx.prior(eta, p));
+    Some(RowParts::new(ctx, f0, &diag, alpha, [beta, Vec::new()], (&dl, &explicit), eta, p, ng))
 }
 
 /// Whether [`exact_inner_hessian_kernel`] takes the chain rule through the predictions (linear
