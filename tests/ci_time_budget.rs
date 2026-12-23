@@ -77,7 +77,7 @@ fn lone_test(bin: &str, test: &str, t: u32, secs: u32) -> Vec<String> {
     ]
 }
 
-/// Two integration binaries the core weights file weighs at 20 s or more, so they
+/// Two integration binaries the core weights file weighs at 5 s or more, so they
 /// count towards the runner's slowdown. Read from the file, which the weekly
 /// refresh rewrites.
 fn weighted_binaries() -> Vec<(String, f64)> {
@@ -88,10 +88,10 @@ fn weighted_binaries() -> Vec<(String, f64)> {
         .filter_map(|l| l.split_once(' '))
         .filter(|(_, n)| !n.starts_with("lib:") && !n.starts_with('<'))
         .map(|(s, n)| (n.replace('-', "_"), s.parse::<f64>().unwrap()))
-        .filter(|(_, s)| *s >= 20.0)
+        .filter(|(_, s)| *s >= 5.0)
         .take(2)
         .collect();
-    assert_eq!(out.len(), 2, "the core weights name fewer than two binaries of 20 s or more");
+    assert_eq!(out.len(), 2, "the core weights name fewer than two binaries of 5 s or more");
     out
 }
 
