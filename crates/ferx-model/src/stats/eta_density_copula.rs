@@ -14,7 +14,7 @@
 //! coefficient of the subset `{1..k−1}` of `C(u₁..u_k, 1, …, 1)` is
 //! `∂^{k−1}C/∂u₁⋯∂u_{k−1}`.
 
-use crate::sens::num::PkNum;
+use crate::sens::num::{BranchCmp, PkNum};
 
 /// The largest group a non-elliptical copula takes: its density has `2^d` coefficients
 /// and the product is a subset convolution (`3^d`), so `d = 8` is 6 561 terms per product.
@@ -271,7 +271,7 @@ impl<T: PkNum> Mlin<T> {
 
 /// `exp(x) − 1` over `T`, by its series below `|x| = 1e-3` (where `exp(x) − 1` cancels).
 pub(crate) fn expm1_t<T: PkNum>(x: T) -> T {
-    if x.abs().br_cmp_c(crate::sens::num::BranchCmp::Lt, 1e-3) {
+    if x.abs().br_cmp_c(BranchCmp::Lt, 1e-3) {
         let mut term = x;
         let mut sum = x;
         for j in 2..8 {
@@ -556,12 +556,14 @@ impl CopulaFamily {
 
     /// Whether a parameter value sits exactly on the independence point, where the
     /// generator's own formula is `0/0` (Clayton and Frank at θ = 0, Gumbel and Joe at 1).
-    fn independent_at(self, p: &[f64]) -> bool {
+    /// By recorded comparisons, not values: a plan then serves every θ that decides alike.
+    fn independent_at<T: PkNum>(self, p: &[T]) -> bool {
+        let at = |x: T, c: f64| x.br_cmp_c(BranchCmp::Eq, c);
         match self {
             CopulaFamily::Independent => true,
-            CopulaFamily::Clayton | CopulaFamily::Frank | CopulaFamily::Amh => p[0] == 0.0,
-            CopulaFamily::Gumbel | CopulaFamily::Joe => p[0] == 1.0,
-            CopulaFamily::InvGaussian | CopulaFamily::GumbelBarnett => p[0] == 0.0,
+            CopulaFamily::Clayton | CopulaFamily::Frank | CopulaFamily::Amh => at(p[0], 0.0),
+            CopulaFamily::Gumbel | CopulaFamily::Joe => at(p[0], 1.0),
+            CopulaFamily::InvGaussian | CopulaFamily::GumbelBarnett => at(p[0], 0.0),
             CopulaFamily::StudentT
             | CopulaFamily::Bb1
             | CopulaFamily::Bb2
@@ -578,40 +580,36 @@ impl CopulaFamily {
             | CopulaFamily::AsymGalambos
             | CopulaFamily::Bb4
             | CopulaFamily::Bb5 => false,
-            CopulaFamily::Mixed => p[0] == 0.0,
-            CopulaFamily::AsymMixed => p[0] == 0.0 && p[1] == 0.0,
-            CopulaFamily::Fgm => p.iter().all(|&x| x == 0.0),
-            CopulaFamily::Plackett => p[0] == 1.0,
+            CopulaFamily::Mixed => at(p[0], 0.0),
+            CopulaFamily::AsymMixed => at(p[0], 0.0) && at(p[1], 0.0),
+            CopulaFamily::Fgm => p.iter().all(|&x| at(x, 0.0)),
+            CopulaFamily::Plackett => at(p[0], 1.0),
         }
     }
 
     /// The joint constraints a box of θ bounds cannot state: AsymMixed's
     /// `θ₁ + θ₂ ≤ 1`, `θ₁ + 2θ₂ ≤ 1`, `θ₁ + 3θ₂ ≥ 0` (Copulas.jl's, its `A` convex and
     /// between `max(t, 1 − t)` and 1).
-    pub(crate) fn valid(self, p: &[f64]) -> bool {
+    pub(crate) fn valid<T: PkNum>(self, p: &[T]) -> bool {
+        let ge0 = |x: T| x.br_cmp_c(BranchCmp::Ge, 0.0);
+        let le1 = |x: T| x.br_cmp_c(BranchCmp::Le, 1.0);
         match self {
             CopulaFamily::AsymMixed => {
                 let (a, b) = (p[0], p[1]);
-                a >= 0.0 && a + b <= 1.0 && a + 2.0 * b <= 1.0 && a + 3.0 * b >= 0.0
+                ge0(a) && le1(a + b) && le1(a + k::<T>(2.0) * b) && ge0(a + k::<T>(3.0) * b)
             }
             // The density's value at every hypercube corner, `1 + Σ θ_S Π_{i∈S} εᵢ ≥ 0`.
             CopulaFamily::Fgm => {
                 let subsets = fgm_subsets(fgm_dim(p.len()));
                 let d = fgm_dim(p.len());
                 (0..(1usize << d)).all(|corner| {
-                    1.0 + subsets
-                        .iter()
-                        .zip(p)
-                        .map(|(&sm, &th)| {
-                            let neg = (sm & corner).count_ones() % 2 == 1;
-                            if neg {
-                                -th
-                            } else {
-                                th
-                            }
-                        })
-                        .sum::<f64>()
-                        >= 0.0
+                    ge0(subsets.iter().zip(p).fold(k(1.0), |sum, (&sm, &th)| {
+                        if (sm & corner).count_ones() % 2 == 1 {
+                            sum - th
+                        } else {
+                            sum + th
+                        }
+                    }))
                 })
             }
             _ => true,
@@ -769,19 +767,15 @@ impl CopulaFamily {
         // (the Pickands form's `t = x/(x + y)`). One left is its own CDF; the rest of a
         // family is its own (d − 1)-variate copula, the families here being closed under
         // margins.
-        let kept: Vec<Mlin<T>> = u
-            .iter()
-            .filter(|x| x.live || !x.val().br_cmp_c(crate::sens::num::BranchCmp::Eq, 1.0))
-            .cloned()
-            .collect();
+        let kept: Vec<Mlin<T>> =
+            u.iter().filter(|x| x.live || !x.val().br_cmp_c(BranchCmp::Eq, 1.0)).cloned().collect();
         if kept.len() < u.len() {
             if kept.len() <= 1 {
                 return kept.into_iter().next().unwrap_or_else(|| Mlin::cst(u[0].d, k(1.0)));
             }
             return self.cdf(&kept, p);
         }
-        let pv: Vec<f64> = p.iter().map(|x| x.br_value()).collect();
-        if self.independent_at(&pv) {
+        if self.independent_at(p) {
             let mut c = u[0].clone();
             for x in &u[1..] {
                 c = c.mul(x);
@@ -988,21 +982,19 @@ mod ev {
 
 /// BB2's CDF in log space: `C = (1 + ln1p(s)/δ)^{−1/θ}` with `s = Σ (e^{aᵢ} − 1)`,
 /// `aᵢ = δ(u^{−θ} − 1)`. `e^{aᵢ}` overflows deep in a tail (`a = 750` at `u = 0.02`,
-/// θ = 2), but `ln1p(s) = a_m + ln(Σ e^{aᵢ − a_m} − (d − 1)e^{−a_m})` at the largest `a_m`
-/// does not.
+/// θ = 2), but `ln1p(s) = m + ln(Σ e^{aᵢ − m} − (d − 1)e^{−m})` at `m = max aᵢ` does
+/// not. The identity holds at any `m`, so `m` is a value, selected and not branched on.
 fn bb2_cdf<T: PkNum>(u: &[Mlin<T>], p: &[T]) -> Mlin<T> {
     let (th, de) = (p[0], p[1]);
     let one = k::<T>(1.0);
     let a: Vec<Mlin<T>> = u.iter().map(|x| x.ln().scale(-th).expm1().scale(de)).collect();
-    let m = (0..a.len())
-        .max_by(|&i, &j| a[i].val().br_value().total_cmp(&a[j].val().br_value()))
-        .unwrap_or(0);
-    let mut sum = a[0].sub(&a[m]).exp();
+    let m =
+        a[1..].iter().fold(a[0].val(), |m, x| T::select_if(BranchCmp::Gt, x.val(), m, x.val(), m));
+    let mut sum = a[0].addc(-m).exp();
     for x in &a[1..] {
-        sum = sum.add(&x.sub(&a[m]).exp());
+        sum = sum.add(&x.addc(-m).exp());
     }
-    let tail = a[m].neg().exp().scale(k(-((a.len() - 1) as f64)));
-    let ln1p_s = a[m].add(&sum.add(&tail).ln());
+    let ln1p_s = sum.addc(-k::<T>((a.len() - 1) as f64) * (-m).exp()).ln().addc(m);
     ln1p_s.scale(one / de).addc(one).powf(-one / th)
 }
 
@@ -1096,13 +1088,14 @@ impl NestNode {
     }
 
     /// Whether every child node's θ is at least this one's.
-    fn nests(&self, p: &[f64], at: &mut usize, parent: f64) -> bool {
+    fn nests<T: PkNum>(&self, p: &[T], at: &mut usize, parent: Option<T>) -> bool {
         match self {
             NestNode::Leaf(_) => true,
             NestNode::Node(ch) => {
                 let th = p[*at];
                 *at += 1;
-                th >= parent && ch.iter().all(|c| c.nests(p, at, th))
+                parent.is_none_or(|q| th.br_cmp(BranchCmp::Ge, q))
+                    && ch.iter().all(|c| c.nests(p, at, Some(th)))
             }
         }
     }
@@ -1132,7 +1125,7 @@ impl CopulaSpec {
     }
 
     /// The parameters' joint constraints (beyond each θ's own bounds).
-    pub(crate) fn valid(&self, p: &[f64], d: usize) -> bool {
+    pub(crate) fn valid<T: PkNum>(&self, p: &[T], d: usize) -> bool {
         match self {
             CopulaSpec::Family(f) => f.valid(p),
             CopulaSpec::Reflect { base, .. } => base.valid(p, d),
@@ -1147,11 +1140,12 @@ impl CopulaSpec {
                 }
                 let w = &p[at..];
                 (0..d).all(|j| {
-                    let col: f64 = (0..parts.len() - 1).map(|r| w[r * d + j]).sum();
-                    (0..parts.len() - 1).all(|r| w[r * d + j] >= 0.0) && col <= 1.0
+                    let col = (0..parts.len() - 1).fold(k::<T>(0.0), |c, r| c + w[r * d + j]);
+                    (0..parts.len() - 1).all(|r| w[r * d + j].br_cmp_c(BranchCmp::Ge, 0.0))
+                        && col.br_cmp_c(BranchCmp::Le, 1.0)
                 })
             }
-            CopulaSpec::Nested { root, .. } => root.nests(p, &mut 0, f64::NEG_INFINITY),
+            CopulaSpec::Nested { root, .. } => root.nests(p, &mut 0, None),
         }
     }
 
@@ -1200,7 +1194,7 @@ impl CopulaSpec {
                     let ua: Vec<Mlin<T>> = (0..d)
                         .map(|j| {
                             let a = weight(r, j);
-                            if a.br_cmp_c(crate::sens::num::BranchCmp::Eq, 0.0) {
+                            if a.br_cmp_c(BranchCmp::Eq, 0.0) {
                                 Mlin::cst(u[0].d, k(1.0))
                             } else {
                                 u[j].powf(a)
@@ -1221,14 +1215,16 @@ impl CopulaSpec {
     /// parameters break a joint constraint.
     pub(crate) fn log_density<T: PkNum>(&self, u: &[T], p: &[T]) -> T {
         let d = u.len();
-        if !self.valid(&p.iter().map(|x| x.br_value()).collect::<Vec<_>>(), d) {
+        if !self.valid(p, d) {
             return k(f64::NEG_INFINITY);
         }
         let xs: Vec<Mlin<T>> = u.iter().enumerate().map(|(i, &v)| Mlin::var(d, i, v)).collect();
         let c = self.cdf(&xs, p).top();
-        if c.br_cmp_c(crate::sens::num::BranchCmp::Gt, 0.0) && c.jets_finite() {
+        // A recording has no jets to test: its replay's are, where the gradient is taken.
+        let finite = |x: T| T::RECORDS_BRANCHES || x.jets_finite();
+        if c.br_cmp_c(BranchCmp::Gt, 0.0) && finite(c) {
             let lc = c.ln();
-            if lc.jets_finite() {
+            if finite(lc) {
                 return lc;
             }
         }
