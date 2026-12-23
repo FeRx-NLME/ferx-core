@@ -25,7 +25,7 @@
 use super::objective_plan::marginal_step;
 use super::*;
 use crate::sens::focei_kernel::LikCtx;
-use crate::stats::residual_error::{cross_terms, Coupling, RBlocks};
+use crate::stats::residual_error::{coupling_terms, Coupling, RBlocks};
 
 /// One product `w·λ·λ'` of `R_jk`: the positions of `j`, `k` in their block, of the loadings
 /// among the row values, the correlation parameter `rho` and `w = w(ρ)`, `dw = w'(ρ)`.
@@ -83,21 +83,13 @@ impl Coupled {
         }
         for (j, k, coupling) in entries {
             let ((b, jj), (_, kk)) = (of[j], of[k]);
-            let mut push = |a: usize, c: usize, rho: usize, w: f64, dw: f64| {
+            for (a, c, rho) in coupling_terms(coupling, &slots[j], &slots[k], ctx.cov.pairs) {
+                let (w, dw) = match coupling {
+                    Coupling::Sigma => (pv.rho[rho], 1.0),
+                    Coupling::Serial(shape) => shape.coefficient_d1(pv.serial_rho?),
+                };
                 let load = [at[j] + 1 + a, at[k] + 1 + c];
                 blocks[b].terms.push(Term { at: [jj, kk], load, rho, w, dw });
-            };
-            match coupling {
-                Coupling::Sigma => cross_terms(&slots[j], &slots[k], ctx.cov.pairs)
-                    .for_each(|(a, c, i)| push(a, c, i, pv.rho[i], 1.0)),
-                Coupling::Serial(shape) => {
-                    let (w, dw) = shape.coefficient_d1(pv.serial_rho?);
-                    for (a, s) in slots[j].iter().enumerate() {
-                        if let Some(c) = slots[k].iter().position(|t| t.0 == s.0) {
-                            push(a, c, n_pairs, w, dw);
-                        }
-                    }
-                }
             }
         }
         Some(Coupled { blocks, at, n_rho: n_pairs + 1 })
