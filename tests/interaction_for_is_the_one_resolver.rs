@@ -40,6 +40,13 @@ use std::path::{Path, PathBuf};
 /// `tests/` as a repo-relative input, so an `api/…` entry would name a top-level `api/`.
 const ALLOWED: &[(&str, usize, &str)] = &[
     (
+        "crates/ferx-model/src/sens/ode_adjoint_objective.rs",
+        7,
+        "`ObjectiveAt::interaction` is the kernel's own field, the flag the adjoint entries are \
+         called with (`Objective::{Focei, Foce}`, resolved by the caller); no `FitOptions` reaches \
+         it (#3704)",
+    ),
+    (
         "src/api/fit.rs",
         10,
         "the stage loop resolves `stage_opts.interaction` through `interaction_for` (the \

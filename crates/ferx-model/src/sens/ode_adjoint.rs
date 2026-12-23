@@ -461,74 +461,32 @@ pub fn fixed_ebe_score(
     let scored: std::cell::RefCell<Option<(f64, Vec<f64>, Vec<f64>)>> = Default::default();
     let ng_adj: std::cell::RefCell<Option<(f64, Vec<f64>, Vec<Vec<f64>>)>> = Default::default();
     let score = |f: &[f64]| -> Option<Vec<Vec<f64>>> {
-        // The kernel plan's inputs: `H` and `η̂` held, so leaves the plan replays at new
-        // values, their adjoints unread.
-        let mut inp = kernel::Inputs::default();
-        let fr: Vec<kernel::Leaf> = f.iter().map(|&v| inp.leaf(v)).collect();
+        let jets = ng.as_ref().map(|(q, g, hq)| NgJets::to_second(*q, g, hq));
         // An SDE subject's variance rows (`f` holds `2n`) carry no η-jets here: `η̂` is held.
-        let gr: Vec<Vec<kernel::Leaf>> = (0..f.len())
-            .map(|j| {
-                (0..sc.width).map(|k| inp.leaf(if j < n_obs { h[(j, k)] } else { 0.0 })).collect()
-            })
-            .collect();
-        let er: Vec<kernel::Leaf> = sc.eta.iter().map(|&v| inp.leaf(v)).collect();
-        let pr0: Option<Vec<kernel::Leaf>> =
-            fpop.as_ref().map(|p| p.iter().map(|&v| inp.leaf(v)).collect());
-        let (pr, om) = param_leaves(&pv, &so, &mut inp);
-        let ngr = ng.as_ref().map(|(q, g, hq)| {
-            ng_leaves(
-                sc.width,
-                &NgJets {
-                    q: *q,
-                    g: g.clone(),
-                    h: (0..g.len()).map(|k| (0..g.len()).map(|l| hq[(k, l)]).collect()).collect(),
-                    t: NgThird::Full(Vec::new()),
-                },
-                &mut inp,
-            )
-        });
-        let variant = kernel::variant_of(&(
-            1u8,
+        let g = |j: usize, k: usize| if j < n_obs { h[(j, k)] } else { 0.0 };
+        let at = ObjectiveAt {
+            ctx: &ctx,
+            so: &so,
+            pv: &pv,
             interaction,
-            sc.width,
-            pr0.is_some(),
-            ng.as_ref().map(|j| j.1.len()),
-            &so.placed.iter().map(|p| &p.1).collect::<Vec<_>>(),
-        ));
-        let kr = kernel::kernel_run(
-            model,
-            subject,
-            variant,
-            crate::sens::num::vm::Layout::F64,
-            &inp.vals,
-            1,
-            &|lv| {
-                let t = |l: kernel::Leaf| l.tr(lv);
-                let f: Vec<kj_tr::Tr> = fr.iter().map(|&l| t(l)).collect();
-                let g: Vec<Vec<kj_tr::Tr>> =
-                    gr.iter().map(|r| r.iter().map(|&l| t(l)).collect()).collect();
-                let e: Vec<kj_tr::Tr> = er.iter().map(|&l| t(l)).collect();
-                let p0: Option<Vec<kj_tr::Tr>> =
-                    pr0.as_ref().map(|v| v.iter().map(|&l| t(l)).collect());
-                let p = param_tr(model, subject, &pr, lv)?;
-                let fv = match ngr.as_ref() {
-                    Some(n) => ng_f_grad(&ctx, &f, &g, &e, &p, &ng_tr(n, lv), interaction)?.0,
-                    None => objective(&ctx, interaction, &f, &g, &e, p0.as_deref(), &p)?.0,
-                };
-                Some(vec![fv])
-            },
-        )?;
-        let sadj = kr.reverse_one(&[1.0])?;
-        let psi_of = |x: kernel::Leaf| -> f64 { x.adj(&sadj) };
-        if let Some(ngr) = ngr.as_ref() {
+            f,
+            g: &g,
+            eta: &sc.eta,
+            fpop: fpop.as_deref(),
+            ng: jets.as_ref(),
+        };
+        let kr = objective_plan::objective_run(1, model, subject, &at, false)?;
+        let psi_of = |x: kernel::Leaf| -> f64 { x.adj(&kr.base[0]) };
+        if let Some(ngr) = kr.ng.as_ref() {
             *ng_adj.borrow_mut() = Some(ng_adjoints(ngr, n_bsv, psi_of));
         }
-        let wf: Vec<f64> = fr.iter().map(|&x| psi_of(x)).collect();
+        let wf: Vec<f64> = kr.f.iter().map(|&x| psi_of(x)).collect();
         let wp: Vec<f64> =
-            pr0.as_ref().map(|p0| p0.iter().map(|&x| psi_of(x)).collect()).unwrap_or_default();
+            kr.fpop.as_ref().map(|p0| p0.iter().map(|&x| psi_of(x)).collect()).unwrap_or_default();
+        let (pr, om) = (&kr.pr, &kr.om);
         let base =
-            packed_gradient(model, template, params, pt.x.len(), &[], &psi_of, &pr, &om, &so, &pv);
-        *scored.borrow_mut() = Some((kr.value(0), base, wp));
+            packed_gradient(model, template, params, pt.x.len(), &[], &psi_of, pr, om, &so, &pv);
+        *scored.borrow_mut() = Some((kr.value, base, wp));
         Some(vec![wf])
     };
     // An endpoint-only subject has no prediction to record: its θ enter through the term.
@@ -634,72 +592,24 @@ pub fn fixed_ebe_score_iov(
         crate::sens::focei_kernel::OmegaT::from_chol_cached(so.chol.clone())?,
     );
 
-    let mut inp = kernel::Inputs::default();
-    let fr: Vec<kernel::Leaf> = (0..n_obs).map(|j| inp.leaf(lanes[j * lw])).collect();
-    let gr: Vec<Vec<kernel::Leaf>> =
-        (0..fr.len())
-            .map(|j| {
-                (0..sc.width)
-                    .map(|k| {
-                        if k < n_bsv {
-                            inp.leaf(h[(j, k)])
-                        } else {
-                            inp.leaf(lanes[j * lw + 1 + k])
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-    let pr0: Option<Vec<kernel::Leaf>> =
-        pop.as_ref().map(|(_, v, _)| v.iter().map(|&x| inp.leaf(x)).collect());
-    let er: Vec<kernel::Leaf> = eta.iter().map(|&v| inp.leaf(v)).collect();
-    let (pr, om) = param_leaves(&pv, &so, &mut inp);
-    let ngr = ng.as_ref().map(|(q, g, hq)| {
-        ng_leaves(
-            sc.width,
-            &NgJets {
-                q: *q,
-                g: g.clone(),
-                h: (0..g.len()).map(|k| (0..g.len()).map(|l| hq[(k, l)]).collect()).collect(),
-                t: NgThird::Full(Vec::new()),
-            },
-            &mut inp,
-        )
-    });
-    let variant = kernel::variant_of(&(
-        2u8,
+    let f: Vec<f64> = (0..n_obs).map(|j| lanes[j * lw]).collect();
+    // The BSV columns held at `h`, the κ columns the plan's own.
+    let g = |j: usize, k: usize| if k < n_bsv { h[(j, k)] } else { lanes[j * lw + 1 + k] };
+    let jets = ng.as_ref().map(|(q, g, hq)| NgJets::to_second(*q, g, hq));
+    let at = ObjectiveAt {
+        ctx: &ctx,
+        so: &so,
+        pv: &pv,
         interaction,
-        sc.width,
-        pr0.is_some(),
-        ng.as_ref().map(|j| j.1.len()),
-        &so.placed.iter().map(|p| &p.1).collect::<Vec<_>>(),
-    ));
-    let kr = kernel::kernel_run(
-        model,
-        subject,
-        variant,
-        crate::sens::num::vm::Layout::F64,
-        &inp.vals,
-        1,
-        &|lv| {
-            let t = |l: kernel::Leaf| l.tr(lv);
-            let f: Vec<kj_tr::Tr> = fr.iter().map(|&l| t(l)).collect();
-            let g: Vec<Vec<kj_tr::Tr>> =
-                gr.iter().map(|r| r.iter().map(|&l| t(l)).collect()).collect();
-            let e: Vec<kj_tr::Tr> = er.iter().map(|&l| t(l)).collect();
-            let p0: Option<Vec<kj_tr::Tr>> =
-                pr0.as_ref().map(|v| v.iter().map(|&l| t(l)).collect());
-            let p = param_tr(model, subject, &pr, lv)?;
-            let fv = match ngr.as_ref() {
-                Some(n) => ng_f_grad(&ctx, &f, &g, &e, &p, &ng_tr(n, lv), interaction)?.0,
-                None => objective(&ctx, interaction, &f, &g, &e, p0.as_deref(), &p)?.0,
-            };
-            Some(vec![fv])
-        },
-    )?;
-    let sadj = kr.reverse_one(&[1.0])?;
-    let psi_of = |x: kernel::Leaf| -> f64 { x.adj(&sadj) };
-    let ng_adj = ngr.as_ref().map(|ngr| ng_adjoints(ngr, n_bsv, psi_of));
+        f: &f,
+        g: &g,
+        eta,
+        fpop: pop.as_ref().map(|(_, v, _)| v.as_slice()),
+        ng: jets.as_ref(),
+    };
+    let kr = objective_plan::objective_run(2, model, subject, &at, false)?;
+    let psi_of = |x: kernel::Leaf| -> f64 { x.adj(&kr.base[0]) };
+    let ng_adj = kr.ng.as_ref().map(|ngr| ng_adjoints(ngr, n_bsv, psi_of));
 
     // θ's adjoint: the predictions' (their value and κ-column seeds) through the plan's
     // reverse, and FOCE's population predictions' through theirs.
@@ -708,9 +618,9 @@ pub fn fixed_ebe_score_iov(
     if let Some((plan, _, fwd)) = planned.as_ref() {
         let mut du_bar = vec![0.0; n_obs * lw];
         for j in 0..n_obs {
-            du_bar[j * lw] = psi_of(fr[j]);
+            du_bar[j * lw] = psi_of(kr.f[j]);
             for k in n_bsv..sc.width {
-                du_bar[j * lw + 1 + k] = psi_of(gr[j][k]);
+                du_bar[j * lw + 1 + k] = kr.g_bar[j * sc.width + k];
             }
         }
         let (mut ub, mut pb) = (vec![0.0; sc.width * lw], vec![0.0; n_th * lw]);
@@ -721,7 +631,7 @@ pub fn fixed_ebe_score_iov(
             *t += pb[m * lw];
         }
     }
-    if let (Some((pp, _, pf)), Some(r0)) = (pop.as_ref(), pr0.as_ref()) {
+    if let (Some((pp, _, pf)), Some(r0)) = (pop.as_ref(), kr.fpop.as_ref()) {
         let du_bar: Vec<f64> = r0.iter().map(|&x| psi_of(x)).collect();
         let (mut ub, mut pb) = (vec![0.0; sc.width], vec![0.0; n_th]);
         if !pp.reverse_from(pf, crate::sens::num::vm::Layout::F64, 1, &mut ub, &mut pb, &du_bar) {
@@ -745,12 +655,12 @@ pub fn fixed_ebe_score_iov(
         pt.x.len(),
         &theta_adj,
         &psi_of,
-        &pr,
-        &om,
+        &kr.pr,
+        &kr.om,
         &so,
         &pv,
     );
-    let nll = kr.value(0);
+    let nll = kr.value;
     (nll.is_finite() && grad.iter().all(|g| g.is_finite())).then_some((nll, grad))
 }
 
@@ -2842,6 +2752,9 @@ impl<D: AsRef<[f64]>> PredLanes<D> {
 
 #[path = "ode_adjoint_kernel.rs"]
 pub mod kernel;
+#[path = "ode_adjoint_objective.rs"]
+pub mod objective_plan;
+use objective_plan::{ObjectiveAt, ObjectiveRun};
 #[path = "ode_adjoint_terms.rs"]
 pub mod terms;
 use crate::parser::model_parser::rhs_regcode::kernel_jit as kj_tr;
@@ -4344,6 +4257,17 @@ pub(super) enum NgThird {
 }
 
 impl NgJets {
+    /// The term to second order, its third never read (`η̂` held).
+    fn to_second(q: f64, g: &[f64], h: &DMatrix<f64>) -> Self {
+        let n = g.len();
+        NgJets {
+            q,
+            g: g.to_vec(),
+            h: (0..n).map(|k| (0..n).map(|l| h[(k, l)]).collect()).collect(),
+            t: NgThird::Full(Vec::new()),
+        }
+    }
+
     /// `Σ_{k≥l} a_h[k][l]·∂³q/∂η_k∂η_l∂η_m` for every `m`.
     fn contract_t(&self, a_h: &[Vec<f64>]) -> Option<Vec<f64>> {
         let n = self.g.len();
@@ -4558,69 +4482,23 @@ pub fn run(
         params,
         crate::sens::focei_kernel::OmegaT::from_chol_cached(so.chol.clone())?,
     );
-    let mut inp = kernel::Inputs::default();
-    let fr: Vec<kernel::Leaf> = (0..n_rows).map(|j| inp.leaf(preds.v(j))).collect();
-    let gr: Vec<Vec<kernel::Leaf>> =
-        (0..n_rows).map(|j| (0..n).map(|k| inp.leaf(preds.g(j, k))).collect()).collect();
-    let pr0: Option<Vec<kernel::Leaf>> =
-        planned_pop.as_ref().map(|(_, v, _)| v.iter().map(|&x| inp.leaf(x)).collect());
-    let er: Vec<kernel::Leaf> = eta.iter().map(|&v| inp.leaf(v)).collect();
-    let (pr, om) = param_leaves(&pv, &so, &mut inp);
-    // The non-Gaussian term's value, η-gradient and (symmetric, one input per k ≥ l)
-    // η-Hessian as kernel inputs; their θ-derivatives are contracted with the adjoints in
-    // step 4.
-    let ng_r = ng.as_ref().map(|j| ng_leaves(n, j, &mut inp));
-    // The kernel's code: everything but its leaves that shapes it.
-    let variant = kernel::variant_of(&(
-        0u8,
+    let f: Vec<f64> = (0..n_rows).map(|j| preds.v(j)).collect();
+    let g = |j: usize, k: usize| preds.g(j, k);
+    let at = ObjectiveAt {
+        ctx: &ctx,
+        so: &so,
+        pv: &pv,
         interaction,
-        n,
-        pr0.is_some(),
-        ng.as_ref().map(|j| j.g.len()),
-        &so.placed.iter().map(|p| &p.1).collect::<Vec<_>>(),
-    ));
-    let f64l = crate::sens::num::vm::Layout::F64;
-    // `F` and `∇_η l` are the outputs of one plan, recorded once and run forward once.
-    let kr = kernel::kernel_run(model, subject, variant, f64l, &inp.vals, 1 + n, &|lv| {
-        let t = |l: kernel::Leaf| l.tr(lv);
-        let f: Vec<kj_tr::Tr> = fr.iter().map(|&l| t(l)).collect();
-        let g: Vec<Vec<kj_tr::Tr>> = gr.iter().map(|r| r.iter().map(|&l| t(l)).collect()).collect();
-        let p0: Option<Vec<kj_tr::Tr>> = pr0.as_ref().map(|v| v.iter().map(|&l| t(l)).collect());
-        let e: Vec<kj_tr::Tr> = er.iter().map(|&l| t(l)).collect();
-        let p = param_tr(model, subject, &pr, lv)?;
-        let (fv, lg) = match ng_r.as_ref() {
-            Some(n) => {
-                objective_ng(&ctx, interaction, &f, &g, &e, p0.as_deref(), &ng_tr(n, lv), &p)?
-            }
-            None => objective(&ctx, interaction, &f, &g, &e, p0.as_deref(), &p)?,
-        };
-        Some(std::iter::once(fv).chain(lg).collect())
-    })?;
+        f: &f,
+        g: &g,
+        eta,
+        fpop: planned_pop.as_ref().map(|(_, v, _)| v.as_slice()),
+        ng: ng.as_ref(),
+    };
+    let kr = objective_plan::objective_run(0, model, subject, &at, true)?;
+    let ObjectiveRun { f: fr, fpop: pr0, eta: er, pr, om, ng: ng_r, base, .. } = &kr;
     // `(∇_η l)_k`.
-    let grad_val = |k: usize| kr.value(1 + k);
-    // Every output's adjoint at every leaf. A reverse runs its whole program for every seed, so
-    // each group of outputs is reversed on its own cut of the plan: only the instructions in
-    // its outputs' backward cone run (`F` alone reaches the log-determinant; `∇_η l`'s seeds
-    // do not).
-    #[cfg(any(test, feature = "test-support"))]
-    let whole = COMBINED_KERNEL.with(|c| c.get());
-    #[cfg(not(any(test, feature = "test-support")))]
-    let whole = false;
-    let unit = |o: usize, w: usize| -> Vec<f64> {
-        (0..w).map(|c| if c == o { 1.0 } else { 0.0 }).collect()
-    };
-    let base = if whole {
-        kr.reverse_values(&(0..=n).map(|o| unit(o, 1 + n)).collect::<Vec<_>>())?
-    } else {
-        let mut base = kr.reverse_values_of(&[0], &[vec![1.0]])?;
-        if n > 0 {
-            let keep: Vec<usize> = (1..=n).collect();
-            base.extend(
-                kr.reverse_values_of(&keep, &(0..n).map(|o| unit(o, n)).collect::<Vec<_>>())?,
-            );
-        }
-        base
-    };
+    let grad_val = |k: usize| kr.grad_l[k];
     let ba = |o: usize, x: kernel::Leaf| x.adj(&base[o]);
     // Every lane's adjoints of the predictions through their plans
     // (`gradient_and_curvature_rows`): per lane its η-derivative (value lanes of η's slots) and its θ
@@ -4638,30 +4516,12 @@ pub fn run(
         for j in 0..rows {
             du_bar[j * l] = ba(0, fr[row0 + j]);
             for k in 0..n {
-                du_bar[j * l + 1 + k] = ba(0, gr[row0 + j][k]);
+                du_bar[j * l + 1 + k] = kr.g_bar[(row0 + j) * n + k];
             }
         }
         let np = plan.n_theta();
-        let at = |o: usize, j: usize| {
-            (ba(1 + o, fr[row0 + j]), ba(1 + o, gr[row0 + j][o]), &gr[row0 + j])
-        };
-        debug_assert!(
-            (0..n).all(|o| (0..rows).all(|j| {
-                let (w0, g) = (ba(1, gr[row0 + j][0]), at(o, j).2);
-                (0..n).all(|k| {
-                    let a = ba(1 + o, g[k]);
-                    if k == o {
-                        (a - w0).abs() <= 1e-9 * w0.abs().max(a.abs())
-                    } else {
-                        a == 0.0
-                    }
-                })
-            })),
-            "`(∇_η l)_o` reads a row's `G` as `w·G_o`"
-        );
         let (u_bar, p_bar, rev) = gradient_and_curvature_rows(plan, fwd, n, du_bar, |o, j| {
-            let (d, w, _) = at(o, j);
-            (d, w)
+            (ba(1 + o, fr[row0 + j]), kr.s[row0 + j])
         })?;
         for (k, d) in pred_eta[0].iter_mut().enumerate() {
             *d += u_bar[k * l];
@@ -4715,7 +4575,7 @@ pub fn run(
     };
     if let Some(o) = eta_dx.as_deref_mut().filter(|o| o.polishing) {
         o.polish = polish_proposal(&h, &grad_l).filter(|p| !(p.gn <= POLISH_TARGET_TOL));
-        o.objective = Some(kr.value(0));
+        o.objective = Some(kr.value);
     }
 
     // ---- 3. Ψ = F − wᵀ∇_η l and (with the mode response) its rows, from the lanes -----
@@ -4730,7 +4590,7 @@ pub fn run(
     // Each output's adjoint row: its combination of the kernel outputs' rows.
     // Combined per leaf, at the leaves that are read: most of a recording's inputs are not.
     let row_at =
-        |o: usize, i: usize| -> f64 { coefs[o].iter().zip(&base).map(|(a, r)| a * r[i]).sum() };
+        |o: usize, i: usize| -> f64 { coefs[o].iter().zip(base).map(|(a, r)| a * r[i]).sum() };
     #[cfg(any(test, feature = "test-support"))]
     if n_outs > 1 && FAIL_RESPONSE_LANES.with(|f| f.get()) {
         return None;
@@ -4796,8 +4656,8 @@ pub fn run(
         x.len(),
         &lane_theta[0],
         &psi_of,
-        &pr,
-        &om,
+        pr,
+        om,
         &so,
         &pv,
     );
@@ -4814,8 +4674,8 @@ pub fn run(
                 x.len(),
                 &lane_theta[r + 1],
                 &of,
-                &pr,
-                &om,
+                pr,
+                om,
                 &so,
                 &pv,
             );
@@ -4880,13 +4740,6 @@ impl ModeOut {
         self.hessian = None;
         self.eta_polished = None;
     }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    /// Test switch: reverse the whole kernel plan once per seed (`1 + N` seeds), as before its
-    /// outputs were reversed on cuts of it ([`kernel::KernelRun::reverse_values_of`]).
-    pub static COMBINED_KERNEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(any(test, feature = "test-support"))]
