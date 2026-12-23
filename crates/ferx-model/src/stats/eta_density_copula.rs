@@ -1226,9 +1226,11 @@ impl CopulaSpec {
         }
         let xs: Vec<Mlin<T>> = u.iter().enumerate().map(|(i, &v)| Mlin::var(d, i, v)).collect();
         let c = self.cdf(&xs, p).top();
-        if c.br_cmp_c(crate::sens::num::BranchCmp::Gt, 0.0) && c.jets_finite() {
+        // A recording has no jets to test: its replay's are, where the gradient is taken.
+        let finite = |x: T| T::RECORDS_BRANCHES || x.jets_finite();
+        if c.br_cmp_c(crate::sens::num::BranchCmp::Gt, 0.0) && finite(c) {
             let lc = c.ln();
-            if lc.jets_finite() {
+            if finite(lc) {
                 return lc;
             }
         }
