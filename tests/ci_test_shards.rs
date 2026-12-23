@@ -220,10 +220,11 @@ fn the_core_shards_run_every_test_exactly_once() {
         "found only {} test targets — is the discovery looking in the right place?",
         all.len()
     );
+    // The engine crates' unit tests run in `endpoints`, so core has one lib part: the
+    // members' own.
+    let unit = ["--exclude", "ferx-core", "--exclude", "ferx-model", "--lib", "--bins"];
     for n in 1..=6 {
-        for p in 1..=n.min(3) {
-            check_plan("core", &["--lib", "--bins"], &all, n, p);
-        }
+        check_plan("core", &unit, &all, n, 1);
     }
 }
 
@@ -231,7 +232,7 @@ fn the_core_shards_run_every_test_exactly_once() {
 fn the_endpoint_shards_run_every_listed_test_exactly_once() {
     let listed = endpoint_list();
     assert!(listed.len() > 10, "tools/ci-endpoint-tests.txt lists only {listed:?}");
-    for n in 1..=4 {
+    for n in 1..=6 {
         for p in 1..=n {
             check_plan("endpoints", &["--lib"], &listed, n, p);
         }
@@ -265,7 +266,7 @@ fn run_reports_once_over_every_invocation_and_fails_if_any_did() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let (k, n, p) = (2, 3, 2);
+    let (k, n, p) = (1, 3, 1);
     let out = Command::new("python3")
         .arg(repo_root().join("tools/ci-test-shard.py"))
         .args(["run", "core", &k.to_string(), &n.to_string(), "--lib-parts", &p.to_string()])
@@ -337,7 +338,7 @@ exit 0
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let (k, n, p) = (1, 3, 2);
+    let (k, n, p) = (1, 3, 1);
     let first = invocations("core", k, n, p)
         .into_iter()
         .find_map(|inv| inv.iter().position(|a| a == "--test").map(|i| inv[i + 1].clone()))

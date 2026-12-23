@@ -103,7 +103,7 @@ jobs:
       # Every shard reports, like `--no-fail-fast` within one.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
     # Not in the merge queue: the tests already ran on the PR (#2042, see `on:`).
     if: github.event_name != 'merge_group'
     steps:
@@ -158,7 +158,7 @@ jobs:
         env:
           FERX_REQUIRE_DEBUG_ASSERTIONS: "1"
           RAYON_NUM_THREADS: "0"  # see the same line on `coverage-pr`
-        run: python3 tools/ci-test-shard.py run endpoints ${{ matrix.shard }} ${{ strategy.job-total }} --lib-parts 4 --output lcov.info -- --no-default-features --features ci,markov,nn --profile ci-cov
+        run: python3 tools/ci-test-shard.py run endpoints ${{ matrix.shard }} ${{ strategy.job-total }} --lib-parts 5 --output lcov.info -- --no-default-features --features ci,markov,nn --profile ci-cov
 
       - uses: actions/upload-artifact@v7
         with:
@@ -512,12 +512,11 @@ jobs:
   # of a ~56 min job. Each matrix runner builds the same instrumented workspace
   # and runs its share — `tools/ci-test-shard.py` balances them from
   # `tools/ci-test-weights-core.txt` and reads the target list from `cargo
-  # metadata`, so a new test file is always scheduled. The lib unit tests, one
-  # ~900 s binary that was the floor of shard 1, are split by module over the first
-  # `--lib-parts` shards; the last part runs `--skip` over the other parts'
-  # filters, so the parts together run every unit test. `coverage-pr-upload` then sends the N
+  # metadata`, so a new test file is always scheduled. The engine crates' lib unit
+  # tests are not run here: the `endpoints` job runs them on a superset of these
+  # features, and `Tests (release semantics)` on these. `coverage-pr-upload` then sends the N
   # lcov files to Codecov as ONE `fast` upload, so Codecov sees exactly what the
-  # unsharded job sent (no partial-upload patch status). The ~10 min compile is
+  # unsharded job sent (no partial-upload patch status). The compile is
   # paid per shard: rust-cache holds dependencies only, never ferx-core itself.
   coverage-pr:
     name: Tests + coverage (core ${{ matrix.shard }}/${{ strategy.job-total }})
@@ -531,7 +530,7 @@ jobs:
       # Every shard reports, like `--no-fail-fast` within one.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5]
     # PRs *and* pushes to `main`. The `push` half matters: the removed `Test` job
     # had no `if:` and so ran on main pushes, and this is now the only job that
     # executes the base suite — without `push` a merge commit would run no tests
@@ -620,7 +619,7 @@ jobs:
         # The planner IS the step's command, so its exit status is the step's. Inlined
         # as `cargo … $(planner)` a planner error was swallowed and cargo ran with no
         # target arguments, i.e. its default targets — green, wrong suite (#2168).
-        run: python3 tools/ci-test-shard.py run core ${{ matrix.shard }} ${{ strategy.job-total }} --lib-parts 3 --output lcov.info -- --workspace --no-default-features --features ferx-core/ci,ferx-cli/search --profile ci-cov
+        run: python3 tools/ci-test-shard.py run core ${{ matrix.shard }} ${{ strategy.job-total }} --lib-parts 1 --output lcov.info -- --workspace --no-default-features --features ferx-core/ci,ferx-cli/search --profile ci-cov
 
       - uses: actions/upload-artifact@v7
         with:

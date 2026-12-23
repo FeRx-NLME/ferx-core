@@ -234,7 +234,7 @@ def refresh_weights(count=3, summary=None, force=False, out_dir=None):
             Path(summary).write_text(f"## Shard weights refresh\n\n{msg}\n", encoding="utf-8")
         output(changed="false", result="skipped")
         return
-    shard_plan = {"core": (6, 3), "endpoints": (4, 4)}  # ci.yml's `plan` arguments
+    shard_plan = {"core": (5, 1), "endpoints": (5, 5)}  # ci.yml's `plan` arguments
     lines = ["## Shard weights refresh", "",
              "Runs: " + ", ".join(f"[{r['id']}]({r['html_url']})" for r, _ in runs), ""]
     changed = []

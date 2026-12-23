@@ -226,6 +226,13 @@ inherits = "ci-fast"
 debug-assertions = true
 overflow-checks = true
 
+# The numerics live in `ferx-model`, which stays at opt-level 3; `ferx-core` is mostly the
+# engine's control flow and 300k lines of tests. Measured on one GitHub runner, both ways:
+# the lib-test build 450 s -> 102 s, 2,681 of its tests 475 s -> 504 s (opt-level 1: 423 s
+# -> 244 s on another runner, tests unchanged).
+[profile.ci-cov.package.ferx-core]
+opt-level = 0
+
 # Used by the nightly cargo-mutants job only (`.github/workflows/mutants.yml`, #2633).
 # `ci-cov` — so a mutant a `debug_assert!` kills reads as caught, as it would be in
 # the per-PR coverage jobs that run the same `--lib` tests — plus `incremental`.

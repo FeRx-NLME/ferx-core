@@ -88,7 +88,11 @@ UNIT = "<unit>"  # the whole unit-test bundle's wall time
 LIB = "lib:"  # prefix of a per-module unit-test weight (summed test seconds)
 SLOW_NN_TESTS = ROOT / "tools" / "slow-nn-tests.txt"
 SUITES = {
-    "core": {"unit": ["--lib", "--bins"]},
+    # The engine crates' unit tests run in `endpoints` only: its features are a superset,
+    # and all but five of them ran in both suites (41-68 of its 46-73 min of test time).
+    # `harness`: the members' unit tests compile in seconds, not in the engine's minutes.
+    "core": {"unit": ["--exclude", "ferx-core", "--exclude", "ferx-model", "--lib", "--bins"],
+             "harness": 30.0},
     "endpoints": {"unit": ["--lib"]},
     # `doc`: a bare `cargo test` also runs the doc tests, and `--doc` cannot share
     # an invocation with `--lib`. `exclude`: the packages the workflow's build args
@@ -298,7 +302,7 @@ def plan(suite, n, p):
     secs = part_seconds(w, filters)
     load = [0.0] * n
     for i in range(p):
-        load[i] = secs[i] + LIB_HARNESS_COMPILE
+        load[i] = secs[i] + SUITES[suite].get("harness", LIB_HARNESS_COMPILE)
     targets = [(t, w.get(t, DEFAULT_WEIGHT)) for t in test_targets(suite)]
     binaries = lpt(targets, n, load)
     return filters, binaries, load
@@ -602,7 +606,7 @@ def shard_summary(suite, k, n, p, phases, drift, slow=None, slowdown=1.0):
     """The shard's phase times, its planned test seconds, its runner and its
     tests over BUDGET_WARN, printed and appended to the job summary."""
     _, _, load = plan(suite, n, p)
-    planned = load[k - 1] - (LIB_HARNESS_COMPILE if k <= p else 0.0)
+    planned = load[k - 1] - (SUITES[suite].get("harness", LIB_HARNESS_COMPILE) if k <= p else 0.0)
     lines = [
         f"### {suite} shard {k}/{n}",
         "",

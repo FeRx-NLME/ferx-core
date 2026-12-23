@@ -633,9 +633,11 @@ group_release_semantics() {
   # guard, NaN fallback without one — and the NaN arm is the documented user
   # behaviour. Under `ci-cov` only the panic arm runs.
   #
-  # `--lib` on `ci,markov,nn`: the union of the production cfgs, the same set
-  # `clippy` and `rustdoc` take and for the same non-nesting reason. That covers
-  # every `src/` unit test, which is where a `cfg!(debug_assertions)` split lives.
+  # `--lib` on the DEFAULT features (`ci` is a no-op): the endpoints coverage job runs
+  # the same unit tests on `ci,markov,nn` with the guards on, so between them each PR
+  # covers both feature sets and both guard states with two runs, not three (`core` ran
+  # them a third time). The tests that exist only without a feature run here. Guards off
+  # WITH the features is nightly (`slow-tests.yml`, `ci-test`).
   # It does NOT restore guards-off `tests/` binaries — those cost the 120-odd
   # binary compile this lane is shaped to avoid, and `slow-tests.yml` plus the
   # nightly coverage job still run them on `ci-test` with the guards off.
@@ -647,8 +649,10 @@ group_release_semantics() {
   # (`src/lib_tests.rs`). Without it the lane's value rests on `ci-fast` never
   # acquiring `debug-assertions`, and if it did this job would quietly become a
   # second copy of the coverage jobs with every test still green.
+  # `ferx-core` itself at opt-level 0, as `ci-cov` builds it (see `Cargo.toml`); by
+  # `--config`, because `ci-fast` also builds the numerical anchors.
   run env FERX_REQUIRE_NO_DEBUG_ASSERTIONS=1 cargo test --lib -p ferx-core -p ferx-model --profile ci-fast \
-    --no-default-features --features ci,markov,nn
+    --config profile.ci-fast.package.ferx-core.opt-level=0 --no-default-features --features ci
 }
 
 group_no_search() {

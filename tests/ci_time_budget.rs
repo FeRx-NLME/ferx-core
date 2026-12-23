@@ -263,7 +263,7 @@ exit 0
     let shard = |dry: bool| {
         let mut cmd = Command::new("python3");
         cmd.arg(repo_root().join("tools/ci-test-shard.py"))
-            .args(["run", "core", "1", "3", "--lib-parts", "2", "--output", "out.info"])
+            .args(["run", "core", "1", "3", "--lib-parts", "1", "--output", "out.info"])
             .args(["--", "--workspace", "--profile", "ci-cov"])
             .env("CI_TEST_SHARD_CARGO", &fake)
             .env("CI_TEST_BUDGET_ALLOW", &empty)
