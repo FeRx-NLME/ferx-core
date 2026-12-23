@@ -10442,9 +10442,9 @@ fn an_absorbed_cold_incumbent_is_not_displaced_by_a_point_between_the_two() {
 
 /// The basin probe's absorb arm on a real fit, fast enough for every PR (#2674): the
 /// 10-subject Michaelis–Menten trap `tests/fixtures/mm_basin_shift/mm_basin10.csv` with the
-/// warm-start predictor off, once at the shipped share and once at 20 %. The
-/// probe at the 32nd evaluation finds 1 of 10 subjects in a lower cold mode: at the shipped
-/// 1 % it restarts (a second attempt), at 20 % it absorbs and the leg runs on. This is the
+/// warm-start predictor off, once at the shipped share and once at 30 %. The
+/// probe at the 32nd evaluation finds 2 of 10 subjects in a lower cold mode: at the shipped
+/// 1 % it restarts (a second attempt), at 30 % it absorbs and the leg runs on. This is the
 /// fast per-PR twin of the 200-subject A/B below: it pins that the absorb arm is wired into
 /// the probe (making the arm a no-op re-traps the leg, a second probe fires and the end-of-leg
 /// check files a restart: red on the no-restart assertion). What the arm does to the cache and
@@ -10452,17 +10452,18 @@ fn an_absorbed_cold_incumbent_is_not_displaced_by_a_point_between_the_two() {
 /// dropping the cache hand-off or the best-point update leaves this test green (measured on
 /// Linux).
 ///
-/// Measured on Linux aarch64 (`tools/linux-test.sh`), identical under `ci-test` and `ci-cov`
-/// (the coverage job's profile): probe gap 7.0741 from 1 subject; restart 63.287990 in 82
-/// evaluations over 2 attempts, absorb 63.287839 in 142 over 1; 3.7 s. Mutation, same setup:
-/// the absorb arm a no-op → absorb arm 2 attempts, a second probe at 7.0723, red.
+/// Measured on Linux x86-64 (#3702): probe gap 16.0896 from 2 subjects; restart -43.185832 in
+/// 125 evaluations over 2 attempts, absorb -43.185844 in 73 over 1. Mutation, on an earlier
+/// subset of the data: the absorb arm a no-op → absorb arm 2 attempts, a second probe, red.
 ///
 /// It fits to convergence yet is ungated: it is seconds, `tests/ebe_basin_shift.rs` already
 /// fits this fixture ungated, and it has to be a lib test because the share override and
 /// the probe's decision log are `cfg(test)` thread-locals. It is the only per-PR test that
 /// reaches the absorb arm; without it the arm is covered only by the slow A/B below.
 #[test]
-fn the_basin_probe_absorbs_one_switched_subject_of_ten() {
+fn the_basin_probe_absorbs_two_switched_subjects_of_ten() {
+    // The fixture's premise is a plain BFGS search's trajectory.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     use crate::parser::model_parser::parse_full_model;
     use crate::read_nonmem_csv;
     use std::path::Path;
@@ -10484,7 +10485,7 @@ fn the_basin_probe_absorbs_one_switched_subject_of_ten() {
         (r, decisions, NLOPT_ATTEMPTS.with(|c| c.get()))
     };
     let (restart, restart_probes, restart_attempts) = run(None);
-    let (absorb, absorb_probes, absorb_attempts) = run(Some(0.2));
+    let (absorb, absorb_probes, absorb_attempts) = run(Some(0.3));
     eprintln!(
         "restart arm: OFV {:.6} converged {} evals {} attempts {restart_attempts} probes \
          {restart_probes:?}\nabsorb arm: OFV {:.6} converged {} evals {} attempts \
@@ -10498,22 +10499,23 @@ fn the_basin_probe_absorbs_one_switched_subject_of_ten() {
     );
     let restarted =
         |r: &OuterResult| r.warnings.iter().any(|w| w.contains("resumed from the best point seen"));
-    // The straddle: both arms' first probe sees the same single switched subject, 10 % of
-    // the population: over the shipped 1 %, under the raised 20 %.
+    // The straddle: both arms' first probe sees the same two switched subjects, 20 % of
+    // the population: over the shipped 1 %, under the raised 30 %.
     let first = |p: &[(f64, Option<usize>)]| p.first().and_then(|d| d.1);
     assert_eq!(
         first(&restart_probes),
-        Some(1),
-        "the probe must see one subject switch: {restart_probes:?}"
+        Some(2),
+        "the probe must see two subjects switch: {restart_probes:?}"
     );
-    assert_eq!(first(&absorb_probes), Some(1), "{absorb_probes:?}");
+    assert_eq!(first(&absorb_probes), Some(2), "{absorb_probes:?}");
     assert!(restarted(&restart), "at 1 % the probe restarts");
     assert_eq!(restart_attempts, 2, "the restart is a second attempt");
-    assert!(!restarted(&absorb), "at 20 % the probe absorbs: {:?}", absorb.warnings);
+    assert!(!restarted(&absorb), "at 30 % the probe absorbs: {:?}", absorb.warnings);
     assert_eq!(absorb_attempts, 1, "absorbing keeps the one leg");
     assert!(absorb.converged, "the absorbing leg reaches its own stop");
     assert!(absorb.ofv.is_finite() && restart.ofv.is_finite());
-    // Measured −1.51e-4 on Linux (−1.43e-4 macOS); 2e-3 is ~13× that, far below the 7.07 gap.
+    // Measured −1.2e-5 on Linux x86-64; −1.5e-4 on an earlier subset, on Linux and macOS both.
+    // 2e-3 is ~13× that, far below the 16.09 gap.
     assert!(
         (absorb.ofv - restart.ofv).abs() < 2e-3,
         "absorbing must reach the restart's optimum: {} vs {}",
@@ -14365,6 +14367,8 @@ fn with_verify_leg<R>(on: bool, f: impl FnOnce() -> R) -> (R, Vec<UnprofiledLeg>
 /// (below NONMEM's value: the loose-tolerance objective is not NONMEM's to 1e-5), Linux x86_64.
 #[test]
 fn a_stuck_unprofiled_stop_is_verified_into_the_band() {
+    // The fixture's premise is a plain BFGS search's trajectory.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     let (prep, nm) = a2_unprofiled();
     let mut init = prep.init_params.clone();
     init.theta[..3].copy_from_slice(&[60.0, 6.0, 3.2]);
@@ -14429,6 +14433,8 @@ fn a_stuck_unprofiled_stop_is_verified_into_the_band() {
 /// leg and +3.430e-6 without.
 #[test]
 fn an_unprofiled_leg_ranks_its_own_incumbent() {
+    // The fixture's premise is a plain BFGS search's trajectory.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     let (prep, nm) = a2_unprofiled();
     let opts = FitOptions {
         verbose: false,
@@ -14883,6 +14889,8 @@ mod above_start {
     /// `start_eval: None` publishes `None`; with the leg's own start, its converged OFV.
     #[test]
     fn an_adopted_restart_in_optimize_nlopt_publishes_the_first_legs_start() {
+        // The fixture's premise is a plain BFGS search's trajectory.
+        let _plain = crate::estimation::inner_optimizer::plain_metric();
         let (model, pop, opts) = one_cpt_iv();
         let first = run_once(&model, &pop, &opts, None, None);
         let fits_start = first.start_eval.expect("the first evaluation is recorded");
@@ -16692,6 +16700,8 @@ fn the_reported_covariance_step_reproduces_the_inline_one() {
 /// any fit runs.
 #[test]
 fn a_restarted_fit_runs_one_covariance_step() {
+    // The fixture's premise is a plain BFGS search's trajectory.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     use crate::parser::model_parser::parse_full_model;
     use crate::read_nonmem_csv;
     use std::path::Path;
@@ -17203,6 +17213,8 @@ mod start_warm_rescore {
     /// `n_unconverged` reads 6.
     #[test]
     fn a_start_still_rejected_warm_keeps_its_cold_solve() {
+        // The fixture's premise is a plain BFGS search's trajectory.
+        let _plain = crate::estimation::inner_optimizer::plain_metric();
         let (start, _) = run(2);
         assert!(start.guard_rejected, "{start:?}");
         assert_eq!(start.warm_rescored_from, None, "{start:?}");

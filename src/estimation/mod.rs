@@ -17,6 +17,7 @@ pub mod gauss_newton;
 pub(crate) mod hmc;
 pub mod impmap;
 pub mod importance_sampling;
+pub(crate) mod inner_metric;
 pub mod inner_optimizer;
 pub(crate) use ferx_model::estimation::inner_settings;
 pub mod mixture;

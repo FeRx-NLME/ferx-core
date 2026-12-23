@@ -228,6 +228,15 @@ impl FitScope {
                 f()
             }
         };
+        // And the inner search's.
+        #[cfg(test)]
+        let f = {
+            let plain = ferx_model::par::PLAIN_METRIC.get();
+            move || {
+                let _plain = ferx_model::par::PlainMetric::set(plain);
+                f()
+            }
+        };
         // The fit the caller runs (#2786): its plans, bad marks and failures key under it on
         // whichever worker runs `f`.
         let fit = crate::parser::model_parser::rhs_regcode::kernel_jit::current_fit();

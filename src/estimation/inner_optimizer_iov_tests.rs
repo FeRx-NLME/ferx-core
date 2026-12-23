@@ -3019,6 +3019,8 @@ fn the_nested_ebe_search_takes_the_analytic_gradient_at_every_step() {
 /// alone: its gradient is FD of that objective.
 #[test]
 fn an_ebe_search_builds_the_subject_layout_a_fixed_number_of_times() {
+    // The fixture's premise is a plain BFGS search's trajectory.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     use crate::stats::nested_levels::test_helpers as fx;
     use crate::stats::stacked_layout::LAYOUT_BUILDS;
     const MAX_BUILDS: usize = 5;
@@ -5312,6 +5314,8 @@ fn block_sigma_iov_outer_subject_objective_scores_the_live_rho() {
 /// also dies when `exact_search_stuck` never fires (those solves then exhaust `max_iter`).
 #[test]
 fn iov_solve_at_a_tight_tolerance_certifies_a_partial_at_its_mode() {
+    // The fixture's premise is a plain BFGS search's trajectory.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     use crate::estimation::inner_optimizer::{NM_FALLBACKS, STUCK_PARTIAL_CERT_OFF};
     const TOL: f64 = 1e-10;
     let _cold = arm_inner_settings(InnerSettings::default());

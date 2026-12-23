@@ -544,6 +544,8 @@ fn packed_fixture_digest() -> (f64, u64) {
 /// move the hash.
 #[test]
 fn packed_sir_is_unchanged_from_before_1723() {
+    // The fixture's premise is a plain BFGS search's trajectory.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     assert_eq!(FitOptions::default().sir_scale, SirScale::Packed);
     let (ess, hash) = packed_fixture_digest();
     let want = f64::from_bits(PACKED_ESS_BITS);

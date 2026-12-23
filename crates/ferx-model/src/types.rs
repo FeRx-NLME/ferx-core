@@ -11991,8 +11991,9 @@ impl<'de> serde::Deserialize<'de> for InnerKick {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InnerOptimizer {
-    /// Dense BFGS below `crate::estimation::inner_optimizer::INNER_LBFGS_MIN_DIM`,
-    /// L-BFGS at/above it. Nelder–Mead remains the on-failure fallback in every mode.
+    /// Dense BFGS, on the structured metric where the subject has exact gradients and no kink;
+    /// without that metric, L-BFGS at/above
+    /// `crate::estimation::inner_optimizer::INNER_LBFGS_MIN_DIM`. Nelder–Mead remains the on-failure fallback in every mode.
     #[default]
     Auto,
     /// Always dense BFGS, regardless of inner dimension.

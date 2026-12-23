@@ -1745,6 +1745,8 @@ fn warfarin_with_constant_dv(dv: f64) -> Population {
 /// term only when it is not finite → the ODE at 1e6 and both at 200 fire.
 #[test]
 fn a_runaway_ebe_names_the_record_with_the_unusable_term_on_both_engines() {
+    // The fixture's premise is a plain BFGS search's trajectory.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     let expected_predictions = |dv: f64, ode: bool| match (dv == 200.0, ode) {
         (true, _) => "every IPRED and PRED finite",
         (false, false) => "the first at TIME 0, failed term",

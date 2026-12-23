@@ -1589,6 +1589,8 @@ fn hessian_seed_applies_only_to_genuinely_warm_started_solves() {
 /// reddens exactly one of them.
 #[test]
 fn cold_seeded_solve_keeps_the_lower_of_both_metrics() {
+    // The fixture's premise is a plain BFGS search's trajectory.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     use std::path::Path;
     let model =
         crate::parser::model_parser::parse_model_file(Path::new("examples/warfarin_if.ferx"))
@@ -6063,6 +6065,7 @@ fn inner_drivers_stop_on_repeated_exact_non_moves() {
                 false,
                 &|| false,
                 false,
+                None,
             )
         } else {
             lbfgs_run(
@@ -6132,6 +6135,7 @@ fn inner_drivers_do_not_call_a_moving_gradient_stuck() {
                     false,
                     &|| false,
                     false,
+                    None,
                 )
             } else {
                 lbfgs_run(
@@ -6186,6 +6190,7 @@ fn inner_drivers_do_not_call_a_moving_iterate_stuck() {
                 false,
                 &|| false,
                 false,
+                None,
             )
         } else {
             lbfgs_run(
@@ -6239,6 +6244,7 @@ fn inner_drivers_do_not_call_a_cumulative_drift_stuck() {
                 false,
                 &|| false,
                 false,
+                None,
             )
         } else {
             lbfgs_run(
@@ -6309,6 +6315,8 @@ fn certified_stuck_partial_takes_only_the_stuck_exit() {
 /// with it on none does, all converge, and each returns the fallback's NLL and η̂.
 #[test]
 fn non_iov_solve_at_a_tight_tolerance_certifies_a_partial_at_its_mode() {
+    // The fixture's premise is a plain BFGS search's trajectory.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     use crate::estimation::inner_optimizer::{NM_FALLBACKS, STUCK_PARTIAL_CERT_OFF};
     const TOL: f64 = 1e-10;
     let prep = crate::prepare_run("examples/three_cpt_iv.ferx", Some("data/three_cpt_iv.csv"))
@@ -7413,6 +7421,8 @@ fn gradient_timing_follows_each_fits_reading_of_the_variable() {
 /// read-back at the end of the solve -> `ipreds` is `None` for the solves counted below.
 #[test]
 fn the_kept_walk_returns_the_modes_predictions_bit_for_bit() {
+    // The fixture's premise is a plain BFGS search's trajectory.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     use std::path::Path;
     let model = crate::parser::model_parser::parse_model_file(Path::new("examples/mm_oral.ferx"))
         .expect("model");

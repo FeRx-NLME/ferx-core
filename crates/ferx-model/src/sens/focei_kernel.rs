@@ -328,17 +328,7 @@ impl<'a> LikCtx<'a> {
     ) -> Self {
         let keys = model.error_spec.obs_keys(subject);
         let cov = model.residual_cov_with(&params.residual_correlations, &params.theta);
-        // The κ groups over this subject's stacked (or, under nested levels, compact) axes.
-        let layout = (!model.kappa_densities.is_empty())
-            .then(|| crate::stats::stacked_layout::StackedLayout::sens_of(model, subject))
-            .flatten();
-        let densities = match layout {
-            Some(l) => std::borrow::Cow::Owned(crate::stats::eta_density::layout_groups(
-                model,
-                &l.kappa_blocks(),
-            )),
-            None => std::borrow::Cow::Borrowed(model.eta_densities.as_slice()),
-        };
+        let densities = crate::stats::eta_density::subject_groups(model, subject);
         LikCtx { model, subject, params, cov, keys, sde: model.is_sde(), densities }
     }
 

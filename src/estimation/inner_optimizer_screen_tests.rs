@@ -441,6 +441,8 @@ fn the_stage_policy_carries_the_screen_size() {
 /// fit reports its EBEs from.
 #[test]
 fn a_fit_names_the_subjects_the_screen_moved() {
+    // The fixture's premise is a plain BFGS search's trajectory.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     let cfg = &CONFIGS[0];
     let (m, opts) = model(cfg.omega);
     let mut subjects = vec![flip_flop_subject("S1", cfg)];
@@ -500,6 +502,8 @@ fn a_fit_names_the_subjects_the_screen_moved() {
 /// is why `the_screen_leaves_a_unimodal_subject_bit_identical` cannot see this gate.
 #[test]
 fn the_distance_gate_keeps_a_loosely_converged_unimodal_subject() {
+    // The fixture's premise is a plain BFGS search's trajectory.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     for cfg in &CONFIGS {
         let (m, opts) = model(cfg.omega);
         let loose = FitOptions { inner_tol: 1e-2, ..opts.clone() };
@@ -1190,6 +1194,8 @@ fn only_agq_replaces_the_cold_solve_wholesale() {
 /// its `retain_cold_reported` call the second.
 #[test]
 fn the_nlopt_leg_names_the_subject_it_kept_off_the_cold_solve() {
+    // The fixture's premise is a plain BFGS search's trajectory.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     use crate::estimation::outer_optimizer::{
         optimize_nlopt, OuterFdDeclineLog, HELD_FIRST_H_SCALE, HELD_SOLVE_AT_RESTORED,
     };

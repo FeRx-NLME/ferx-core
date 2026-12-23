@@ -13,6 +13,9 @@
 //! | macOS arm64 | 349.3871 | 346.2391 | `W_LOWER_OPTIMUM_FOUND` (3.15 lower) |
 //! | Linux arm64 (`tools/linux-test.sh`) | 349.3777 | 349.2962 | `W_LOWER_OPTIMUM_NOT_FOUND` |
 //!
+//! Since #3702 the default search reaches 346.2381 on Linux x86-64, so the fits here use
+//! `inner_optimizer = lbfgs`, which stops at 349.4418 (`W_LOWER_OPTIMUM_NOT_FOUND`).
+//!
 //! In 800 seeded synthetic draws scanned on both platforms, no dataset made the probe warn on both platforms by much
 //! more than its 0.5 threshold, so the test checks whichever outcome the platform gives on its
 //! own terms. Full fits to convergence, so it is Tier 3.
@@ -35,6 +38,10 @@ fn fit_fixture(start: Option<&dyn Fn(&ModelParameters) -> ModelParameters>) -> F
         read_nonmem_csv(Path::new(&format!("{DIR}/data.csv")), None, None).expect("fixture data");
     let mut opts = parsed.fit_options.clone();
     opts.verbose = false;
+    // The default search now fits this fixture to 346.2381, the lower optimum itself (#3702), so
+    // there is nothing left to probe. A search without the metric still stops next to the
+    // singular Ω, at 349.44.
+    opts.inner_optimizer = ferx_core::types::InnerOptimizer::Lbfgs;
     let init = start
         .map_or_else(|| parsed.model.default_params.clone(), |f| f(&parsed.model.default_params));
     fit(&parsed.model, &population, &init, &opts).expect("the fixture fit returns a result")
