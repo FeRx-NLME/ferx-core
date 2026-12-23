@@ -98,6 +98,7 @@ pub fn bare_model(default_params: ModelParameters) -> CompiledModel {
         parse_warnings: Vec::new(),
         has_conditional_eta_params: false,
         prediction_has_kink: false,
+        eta_params: Vec::new(),
         eta_param_info: Vec::new(),
         kappa_param_types: Vec::new(),
         kappa_distributions: Vec::new(),

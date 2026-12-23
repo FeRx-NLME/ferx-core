@@ -1087,6 +1087,20 @@ pub fn stacked_groups(
     std::borrow::Cow::Owned(out)
 }
 
+/// Every density group over the vector `subject`'s search and sensitivities run on: the BSV
+/// groups, and the κ groups over its stacked (or, under nested levels, compact) axes.
+pub fn subject_groups<'a>(
+    model: &'a crate::types::CompiledModel, subject: &crate::types::Subject,
+) -> std::borrow::Cow<'a, [EtaDensity]> {
+    let layout = (!model.kappa_densities.is_empty())
+        .then(|| crate::stats::stacked_layout::StackedLayout::sens_of_cached(model, subject))
+        .flatten();
+    match layout {
+        Some(l) => std::borrow::Cow::Owned(layout_groups(model, &l.kappa_blocks())),
+        None => std::borrow::Cow::Borrowed(model.eta_densities.as_slice()),
+    }
+}
+
 /// Every density group over a layout's vector (#1716): the BSV groups as declared, and
 /// each κ group placed in every block `(κ indices, base)` of the layout that holds all its
 /// κs (one per occasion for one level, one per group of the κs' level under nested

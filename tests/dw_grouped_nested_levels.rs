@@ -15,16 +15,16 @@
 //!
 //! ## The oracle
 //!
-//! A Python computation on the 240 IWRES this fit exports, outside ferx. It first
+//! A Python computation on the 240 IWRES of this evaluation (`inner_tol = 1e-9`), outside ferx. It first
 //! reproduces ferx's **classic** statistic (whole sponsor, `÷ Σ e²`, the kernel before
-//! this PR) to 10 decimals — 2.1218650325 both — and then gives, pair-normalised:
+//! this PR) to 10 decimals — 2.1218650839 both — and then gives, pair-normalised:
 //!
 //! | series | DW |
 //! |---|---|
-//! | per cell `(ID, STUDY, ARM)` — what this PR computes | 2.2683323360085725 |
-//! | whole sponsor (the public, ungrouped `iwres_autocorrelation`) | 2.2008166400092444 |
-//! | raw `ARM` within `ID` (studies merged) | 2.2208639616 |
-//! | outer level only `(ID, STUDY)` | 2.1888425710 |
+//! | per cell `(ID, STUDY, ARM)` — what this PR computes | 2.2683323861925886 |
+//! | whole sponsor (the public, ungrouped `iwres_autocorrelation`) | 2.2008166947042667 |
+//! | raw `ARM` within `ID` (studies merged) | 2.2208639924 |
+//! | outer level only `(ID, STUDY)` | 2.1888426228 |
 //!
 //! The IWRES were identical, bit for bit, under the old and the new kernel (the
 //! statistic is post-fit). Realised `|ferx − oracle|` is printed below; see
@@ -36,15 +36,14 @@ use ferx_core::stats::residual_error::iwres_autocorrelation;
 use ferx_core::{fit, EstimationMethod, FitOptions};
 
 /// Pair-normalised DW over the 48 innermost cells, from the Python oracle.
-const ORACLE_CELLS: f64 = 2.268_332_336_008_572_5;
+const ORACLE_CELLS: f64 = 2.268_332_386_192_588_6;
 /// The same IWRES, whole sponsor (no split), pair-normalised.
-const ORACLE_WHOLE: f64 = 2.200_816_640_009_244_4;
-/// Realised `|ferx − oracle|`: 0 for the cells on native macOS arm64 and on Linux
-/// aarch64 (`tools/linux-test.sh`); for the whole series 0 on macOS and 8.9e-16 on
-/// Linux (the oracle was computed from the macOS IWRES, printed to 17 significant
-/// figures). The inner optimizer's η̂ is the one platform-dependent input, and a
-/// bound of `1e-8` leaves it room while sitting 4.7e6× below the nearest wrong answer
-/// (raw `ARM` within `ID`, 0.047 away).
+const ORACLE_WHOLE: f64 = 2.200_816_694_704_266_7;
+/// Realised `|ferx − oracle|`: 1.3e-15 for the cells and 8.9e-16 for the whole series (Linux
+/// x86_64). The inner optimizer's η̂ is the one platform-dependent input: `inner_tol` 1e-6 in place
+/// of 1e-9 moves the two by 2.5e-9 and 2.8e-9. The bound
+/// leaves that room while sitting 4.7e6× below the nearest wrong answer (raw `ARM` within `ID`,
+/// 0.047 away).
 const ORACLE_TOL: f64 = 1e-8;
 
 /// B6. Mutation that must redden this: the post-fit statistic reading the caller's
@@ -73,6 +72,8 @@ fn dw_of_a_nested_level_fit_is_taken_within_the_innermost_cells() {
         method: EstimationMethod::FoceI,
         outer_maxiter: 0,
         run_covariance_step: false,
+        // The oracle's residuals are at the converged modes.
+        inner_tol: 1e-9,
         ..parsed.fit_options.clone()
     };
     let r = fit(&parsed.model, &pop, &parsed.model.default_params, &opts).expect("evaluation");

@@ -4152,7 +4152,7 @@ pub fn stacked_parts(
         // the compact axes; a pair across two levels is a structural zero, with no leaf.
         let nested = model
             .has_nested_levels()
-            .then(|| crate::stats::stacked_layout::StackedLayout::sens_of(model, subject))
+            .then(|| crate::stats::stacked_layout::StackedLayout::sens_of_cached(model, subject))
             .flatten();
         for (e, &(r, c)) in lower_tri_entries(nk, oi.diagonal).iter().enumerate() {
             let at: Vec<(usize, usize)> = match &nested {

@@ -11511,7 +11511,7 @@ fn sde_per_row_inner_gradients_match_fd_of_the_production_objective() {
         assert!(w.is_finite(), "{name}: {w}");
         worst = worst.max(w);
         if name == "diagonal" {
-            let mut value = None;
+            let mut extras = crate::estimation::inner_optimizer::PassExtras::default();
             let keys = model.error_spec.obs_keys(&s);
             analytic_eta_nll_value_gradient_with_schedule(
                 &model,
@@ -11528,10 +11528,10 @@ fn sde_per_row_inner_gradients_match_fd_of_the_production_objective() {
                 &mut nalgebra::DVector::zeros(3),
                 &mut nalgebra::DVector::zeros(3),
                 None,
-                Some(&mut value),
+                Some(&mut extras),
             )
             .expect("served");
-            let (v, want) = (value.expect("the value is fused"), l(&eta));
+            let (v, want) = (extras.value.expect("the value is fused"), l(&eta));
             eprintln!("sde fused value {v} vs {want}");
             // Measured equal to the last bit.
             assert!((v - want).abs() < 1e-12 * want.abs().max(1.0), "{v} vs {want}");

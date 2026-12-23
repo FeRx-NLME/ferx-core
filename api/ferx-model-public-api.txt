@@ -2513,6 +2513,7 @@ pub ferx_model::types::CompiledModel::eta_densities: alloc::vec::Vec<ferx_model:
 pub ferx_model::types::CompiledModel::eta_map: alloc::vec::Vec<i32>
 pub ferx_model::types::CompiledModel::eta_names: alloc::vec::Vec<alloc::string::String>
 pub ferx_model::types::CompiledModel::eta_param_info: alloc::vec::Vec<ferx_model::types::EtaParamInfo>
+pub ferx_model::types::CompiledModel::eta_params: alloc::vec::Vec<usize>
 pub ferx_model::types::CompiledModel::frem_config: core::option::Option<ferx_model::types::FremConfig>
 pub ferx_model::types::CompiledModel::gradient_method: ferx_model::types::GradientMethod
 pub ferx_model::types::CompiledModel::has_conditional_eta_params: bool
@@ -2589,6 +2590,8 @@ pub fn ferx_model::types::CompiledModel::indiv_param_values(&self, theta: &[f64]
 pub fn ferx_model::types::CompiledModel::is_algebraic(&self) -> bool
 pub fn ferx_model::types::CompiledModel::is_ode_based(&self) -> bool
 pub fn ferx_model::types::CompiledModel::is_sde(&self) -> bool
+pub fn ferx_model::types::CompiledModel::random_effect_moves_a_dose_time(&self, subject: &ferx_model::types::Subject) -> bool
+pub fn ferx_model::types::CompiledModel::random_effect_moves_an_ode_switch(&self) -> bool
 pub fn ferx_model::types::CompiledModel::residual_var_scale(&self, eta: &[f64]) -> f64
 pub fn ferx_model::types::CompiledModel::residual_variance_at(&self, cmt: usize, f_pred: f64, sigma: &[f64]) -> f64
 pub fn ferx_model::types::CompiledModel::residual_variance_at_scaled(&self, cmt: usize, f_pred: f64, sigma: &[f64], mult: core::option::Option<&[f64]>) -> f64

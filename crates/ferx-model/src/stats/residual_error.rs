@@ -2242,7 +2242,7 @@ pub fn compute_dr_df_matrices_cov(
 /// builders then fill NaN). The single home of the formulas
 /// [`compute_dr_df_matrices_cov`] stores.
 #[allow(clippy::too_many_arguments)]
-fn visit_dr_df_cov(
+pub fn visit_dr_df_cov(
     error_spec: &ErrorSpec, ipreds: &[f64], obs_cmts: &[usize], obs_times: &[f64],
     obs_raw_times: &[f64], occasions: &[u32], obs_l2: &[i64], obs_rgroup: &[u32],
     sigma_values: &[f64], cov: ResidualCov<'_>, mult: Option<&[Vec<f64>]>,

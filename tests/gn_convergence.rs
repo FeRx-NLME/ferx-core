@@ -378,9 +378,9 @@ fn gn_hybrid_discards_a_polish_that_scores_above_the_gn_result() {
         .expect("two_cpt_oral_cov model must parse");
     let population = read_nonmem_csv(Path::new("data/two_cpt_oral_cov.csv"), None, None)
         .expect("two_cpt_oral_cov data must load");
-    let start = gn_fit(&model, &population, EstimationMethod::FoceGn, 0, 2, 1.0).ofv;
-    let gn = gn_fit(&model, &population, EstimationMethod::FoceGn, 200, 2, 1.0).ofv;
-    let hybrid = gn_fit(&model, &population, EstimationMethod::FoceGnHybrid, 200, 2, 1.0);
+    let start = gn_fit(&model, &population, EstimationMethod::FoceGn, 0, 1, 1.0).ofv;
+    let gn = gn_fit(&model, &population, EstimationMethod::FoceGn, 200, 1, 1.0).ofv;
+    let hybrid = gn_fit(&model, &population, EstimationMethod::FoceGnHybrid, 200, 1, 1.0);
     eprintln!("[#2519 T1] start {start:.6}, gn {gn:.6}, gn_hybrid {:.6}", hybrid.ofv);
     assert!(
         start.is_finite() && gn.is_finite() && hybrid.ofv.is_finite(),
