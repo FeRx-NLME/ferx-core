@@ -21,6 +21,27 @@ use nalgebra::DMatrix;
 /// `None` where the gradient pass at `x` left no rows for it.
 pub(super) type MetricFn<'a> = dyn Fn(&[f64], &mut [f64]) -> Option<&'a [f64]> + 'a;
 
+/// The metric a search takes, and the modes of its objective already found.
+#[derive(Clone, Copy)]
+pub(super) struct Metric<'m, 'k> {
+    pub(super) at: &'m MetricFn<'m>,
+    /// A search on its way to one of these returns it ([`StructuredMetric::leads_to`]).
+    pub(super) known: &'k [Vec<f64>],
+}
+
+impl<'m> Metric<'m, '_> {
+    pub(super) fn of(at: &'m MetricFn<'m>) -> Self {
+        Self { at, known: &[] }
+    }
+
+    /// The same metric for a descent after `known` were found.
+    pub(super) fn after<'k>(self, known: &'k [Vec<f64>]) -> Metric<'m, 'k> {
+        #[cfg(test)]
+        let known = if FORGET.get() { &[] } else { known };
+        Metric { at: self.at, known }
+    }
+}
+
 /// `B = M + S` of one search, in buffers held for it.
 pub(super) struct StructuredMetric {
     n: usize,
@@ -32,12 +53,23 @@ pub(super) struct StructuredMetric {
     bs: Vec<f64>,
     /// The next direction's length in Newton steps ([`Self::direction`]).
     stretch: f64,
+    /// `λ² = gᵀB⁻¹g`, the squared Newton decrement at the last direction's point.
+    decrement: f64,
 }
 
 impl StructuredMetric {
     pub(super) fn new(n: usize) -> Self {
         let z = || vec![0.0; n * n];
-        Self { n, m: z(), s: z(), b: z(), chol: z(), bs: vec![0.0; n], stretch: 1.0 }
+        Self {
+            n,
+            m: z(),
+            s: z(),
+            b: z(),
+            chol: z(),
+            bs: vec![0.0; n],
+            stretch: 1.0,
+            decrement: f64::INFINITY,
+        }
     }
 
     /// `d = −B⁻¹·g` at `x`, which the step `step` reached with the gradient change `y`; `pair`:
@@ -93,6 +125,7 @@ impl StructuredMetric {
             let r = (i + 1..n).fold(d[i], |r, k| r - l[i * n + k] * d[k]);
             d[i] = r / l[i * n + i];
         }
+        self.decrement = -dot(g, d);
         // `B` is positive definite whatever the objective does. A full step that measured no
         // positive curvature went down ever faster: it was too short, and `B` overstates the
         // curvature there without bound (where a prediction nears zero, `M`'s variance term does:
@@ -107,6 +140,16 @@ impl StructuredMetric {
             d.iter_mut().for_each(|v| *v *= c);
         }
         far.is_finite()
+    }
+
+    /// Whether the search, at `x` with gradient `g`, is on its way to `mode`. With
+    /// `r = ‖mode − x‖` in the metric there, Newton's step from `x` ends within `r²/(1 − r)` of a
+    /// minimiser (for a self-concordant function; Nesterov & Nemirovskii 1994), so `r < ½` is where
+    /// it is bound to come nearer, and it must: `‖mode − x − d‖ < r`, which is
+    /// `2·gᵀ(x − mode) > λ²`. A mode beyond a barrier fails that: the gradient points away from it.
+    pub(super) fn leads_to(&mut self, x: &[f64], g: &[f64], mode: &[f64]) -> bool {
+        self.bs.iter_mut().zip(mode.iter().zip(x)).for_each(|(b, (m, x))| *b = m - x);
+        quad(&self.b, &self.bs) < 0.25 && -2.0 * dot(g, &self.bs) > self.decrement
     }
 
     /// `B = M + S`, BFGS-updated on `(step, y)`, and its Cholesky factor.
@@ -306,6 +349,8 @@ thread_local! {
     /// `(x, M(x))` of every direction taken while `Some`.
     static RECORDED: std::cell::RefCell<Option<Vec<(Vec<f64>, Vec<f64>)>>> =
         const { std::cell::RefCell::new(None) };
+    /// On: every descent runs to its own end ([`Metric::known`] stays empty).
+    static FORGET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Steps of the dense inner search on this thread, whichever metric they took.
     pub(super) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

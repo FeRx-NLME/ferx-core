@@ -1,8 +1,8 @@
 use super::*;
 use crate::estimation::inner_optimizer::{
     analytic_eta_nll_gradient, analytic_eta_nll_gradient_iov,
-    analytic_eta_nll_value_gradient_with_schedule, find_ebe, inner_minimize_with_grad,
-    plain_metric, serves_metric, PassExtras,
+    analytic_eta_nll_value_gradient_with_schedule, find_ebe, find_ebe_for_stage,
+    inner_minimize_with_grad, note_mode, plain_metric, serves_metric, InnerExit, PassExtras,
 };
 use crate::sens::focei_kernel::LikCtx;
 use crate::stats::likelihood::{individual_nll, individual_nll_iov};
@@ -490,7 +490,7 @@ fn a_plain_search_scores_its_steps_by_value() {
         h.copy_from_slice(&[1.0, 0.0, 0.0, 9.0]);
         Some(&prior[..])
     };
-    let primed = |metric: Option<&MetricFn<'_>>| {
+    let primed = |metric: Option<Metric<'_, '_>>| {
         let calls = std::cell::Cell::new(0);
         let prime = |x: &[f64]| {
             calls.set(calls.get() + 1);
@@ -518,7 +518,7 @@ fn a_plain_search_scores_its_steps_by_value() {
         calls.get()
     };
     assert_eq!(primed(None), 0);
-    assert!(primed(Some(&metric)) > 0);
+    assert!(primed(Some(Metric::of(&metric))) > 0);
 }
 
 /// The worst entry of the lower triangle of `m` (column-major) off `want`, over the largest of `m`.
@@ -738,4 +738,135 @@ fn a_large_stack_takes_the_structured_search_too() {
     let (plain, steps) = run();
     assert_eq!(steps, 0, "premise: without the metric this size goes to L-BFGS");
     assert!((structured - plain).abs() < 1e-8 * (1.0 + plain.abs()), "{structured} vs {plain}");
+}
+
+/// The rule itself at `B = I`, for a mode at a distance `r` along an axis and a Newton step of
+/// `t·r` towards it: `r < ½`, and the step ends nearer the mode than it began, `0 < t < 2`.
+/// Mutations: either condition dropped -> red.
+#[test]
+fn a_search_leads_to_a_mode_its_newton_step_is_bound_to_approach() {
+    let prior = [1.0, 0.0, 0.0, 1.0];
+    let metric = |_: &[f64], h: &mut [f64]| {
+        h.copy_from_slice(&prior);
+        Some(&prior[..])
+    };
+    let leads = |r: f64, t: f64| {
+        let (mut sm, zero, x) = (StructuredMetric::new(2), [0.0; 2], [1.0, 2.0]);
+        let (g, mut d) = ([-t * r, 0.0], [0.0; 2]);
+        assert!(sm.direction(&metric, &x, &zero, &zero, false, false, &g, &mut d));
+        sm.leads_to(&x, &g, &[1.0 + r, 2.0])
+    };
+    assert!(leads(0.49, 1.0) && !leads(0.51, 1.0));
+    assert!(leads(0.1, 1.9) && !leads(0.1, 2.1));
+    assert!(leads(0.1, 0.1) && !leads(0.1, -0.1));
+}
+
+/// `f = (x² − 1)²/4 + 2y²`, modes at `x = ±1`: a descent into a known mode's basin returns that
+/// mode's own bits in fewer steps, and one into the other basin runs to its own mode.
+/// A rule on the Newton decrement alone, `λ/(1 − λ)`, handed the descent the mode at `−1`: that
+/// bound is vacuous as `λ` nears 1.
+/// Mutation: drop the rule's gradient condition and its `½` -> red.
+#[test]
+fn a_descent_stops_at_a_known_mode_and_only_there() {
+    let f = |x: &[f64]| 0.25 * (x[0] * x[0] - 1.0).powi(2) + 2.0 * x[1] * x[1];
+    let grad = |x: &[f64]| vec![x[0] * (x[0] * x[0] - 1.0), 4.0 * x[1]];
+    let prior = [0.1, 0.0, 0.0, 0.1];
+    let metric = |x: &[f64], h: &mut [f64]| {
+        h.copy_from_slice(&[2.0 * x[0] * x[0] + 0.1, 0.0, 0.0, 4.0]);
+        Some(&prior[..])
+    };
+    let run = |known: &[Vec<f64>]| {
+        let mut x = [0.4, 0.6];
+        let before = STEPS.get();
+        let exit = inner_minimize_with_grad(
+            &f,
+            None,
+            &grad,
+            &mut x,
+            2,
+            100,
+            1e-10,
+            None,
+            None,
+            None,
+            &|_| false,
+            false,
+            false,
+            Some(Metric::of(&metric).after(known)),
+        );
+        assert_eq!(exit, InnerExit::Converged);
+        (x, STEPS.get() - before)
+    };
+    let (own, steps) = run(&[]);
+    assert!((own[0] - 1.0).abs() < 1e-9 && own[1].abs() < 1e-9, "{own:?}");
+    let near = vec![1.0 + 1e-11, 0.0];
+    let (end, short) = run(&[vec![-1.0, 0.0], near.clone()]);
+    assert_eq!(end[..], near[..]);
+    assert!(short < steps, "{short} of {steps} steps");
+    assert_eq!(run(&[vec![-1.0, 0.0]]), (own, steps));
+}
+
+/// Only a certified end is a mode to stop at, and one is kept once.
+#[test]
+fn an_uncertified_end_is_no_known_mode() {
+    let mut known = Vec::new();
+    for exit in [InnerExit::Failed, InnerExit::Stuck] {
+        note_mode(&mut known, exit, &[0.5]);
+    }
+    assert!(known.is_empty());
+    note_mode(&mut known, InnerExit::Converged, &[0.5]);
+    note_mode(&mut known, InnerExit::Converged, &[0.5]);
+    assert_eq!(known, [vec![0.5]]);
+}
+
+/// The whole multi-start gives every subject the mode it gives when each descent runs to its own
+/// end, on fewer steps: the screen and the axis scan, with and without occasions.
+/// Mutations: leave `known` out of the screen's or either axis scan's descents, or the primary's mode out of `known` -> a count.
+#[test]
+fn the_multi_start_finds_the_same_modes_on_fewer_steps() {
+    // Steps measured with the rule; the slack is for another platform's rounding.
+    let mut out = Vec::new();
+    for (name, data, scan_all, measured) in [
+        ("warfarin", "warfarin", false, 539),
+        ("warfarin", "warfarin", true, 1152),
+        ("mm_oral", "mm_oral", false, 627),
+        ("two_cpt_oral_cov", "two_cpt_oral_cov", true, 2106),
+        ("kpd_nonlinear_a50", "kpd_nonlinear_a50", false, 261),
+        ("warfarin_iov", "warfarin_iov", true, 1130),
+    ] {
+        let mut prep = load(name, data);
+        prep.population.subjects.truncate(8);
+        if scan_all {
+            // Records with covariates of their own put every coordinate in the axis scan.
+            for s in &mut prep.population.subjects {
+                s.obs_covariates = vec![s.covariates.clone(); s.obs_times.len()];
+            }
+        }
+        let (model, params) = (&prep.parsed.model, &prep.init_params);
+        let options = crate::types::FitOptions::default();
+        let solve = |forget: bool| {
+            FORGET.set(forget);
+            let before = STEPS.get();
+            let ends: Vec<_> = prep
+                .population
+                .subjects
+                .iter()
+                .map(|s| find_ebe_for_stage(model, s, params, 200, 1e-8, None, None, 2, &options))
+                .map(|e| (e.nll, e.eta))
+                .collect();
+            FORGET.set(false);
+            (ends, STEPS.get() - before)
+        };
+        let ((full, all), (short, fewer)) = (solve(true), solve(false));
+        let mut worst = 0.0_f64;
+        for ((l0, e0), (l1, e1)) in full.iter().zip(&short) {
+            let d = (l0 - l1).abs().max((e0 - e1).amax());
+            assert!(l0.is_finite() && l1.is_finite() && d.is_finite());
+            worst = worst.max(d);
+        }
+        eprintln!("{name} {scan_all}: {fewer} of {all} steps, worst {worst:.1e}");
+        assert!(worst < 1e-6, "{name}: {worst:e}");
+        out.push((name, fewer, measured, all));
+    }
+    assert!(out.iter().all(|(_, n, m, all)| *n <= m + m / 50 && 4 * n < 3 * all), "{out:?}");
 }

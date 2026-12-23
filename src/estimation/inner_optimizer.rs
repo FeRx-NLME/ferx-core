@@ -5,7 +5,7 @@ pub(crate) use crate::estimation::inner_settings::{
 use ferx_model::internal::*;
 
 use crate::estimation::inner_metric::{
-    stacked_prior_inverse, GaussNewton, MetricFn, StructuredMetric,
+    stacked_prior_inverse, GaussNewton, Metric, StructuredMetric,
 };
 #[cfg(test)]
 pub(crate) use crate::estimation::inner_settings::analytic_inner_grad_supported_model;
@@ -3306,8 +3306,8 @@ fn find_ebe_solve(
         (held && gauss_newton.metric(e, &obs_grad_recycle.borrow(), &extras.borrow().dense_m, h))
             .then_some(gauss_newton.prior_inv)
     };
-    let metric: Option<&MetricFn<'_>> = serves_metric(model, subject, use_analytic, policy.kick)
-        .then_some(&metric_fn as &MetricFn<'_>);
+    let metric: Option<Metric<'_, '_>> =
+        serves_metric(model, subject, use_analytic, policy.kick).then(|| Metric::of(&metric_fn));
     // nlmixr2est's `warm="calc"` idea: seed dense BFGS from the conditional
     // Gauss–Newton metric at the current warm EBE and population parameters.
     // The common path obtains that metric and the first gradient in one light
@@ -3570,6 +3570,10 @@ fn find_ebe_solve(
                 r.multistart_passes.push(p);
             });
         }
+        // The modes found so far: a descent on its way to one of them stops ([`Metric::known`]).
+        // A twin seed's is not asked: it is built to end at another mode.
+        let mut known: Vec<Vec<f64>> =
+            ebe_exit.converged().then(|| eta.clone()).into_iter().collect();
         // ── Flip-flop twin seed (`[fit_options] inner_twin_seed`, #2095) ────────
         // The commonest off-axis mode the screen below exists for has a closed form: on a
         // one-compartment oral model, `(CL, V, ka)` and `(CL, V·k/ka, k)` with `k = CL/V`
@@ -3649,6 +3653,7 @@ fn find_ebe_solve(
                         &stall_at,
                         prime,
                         metric,
+                        &mut known,
                     );
                     if let Some(c) = screen_share {
                         *c.borrow_mut() = Some(d.clone());
@@ -3710,8 +3715,9 @@ fn find_ebe_solve(
                 &stall_at,
                 false,
                 false,
-                metric,
+                metric.map(|m| m.after(&known)),
             );
+            note_mode(&mut known, ok, &cand);
             if cand.iter().all(|v| v.is_finite()) {
                 let cand_nll = obj(&cand);
                 if cand_nll + 1e-9 < nll {
@@ -4627,8 +4633,8 @@ fn find_ebe_iov_seeded(
             .metric(&eta, &obs_grad_recycle.borrow(), &extras.borrow().dense_m, h)
             .then_some(gauss_newton.prior_inv)
     };
-    let metric: Option<&MetricFn<'_>> = serves_metric(model, subject, analytic_iov_inner, kick)
-        .then_some(&metric_fn as &MetricFn<'_>);
+    let metric: Option<Metric<'_, '_>> =
+        serves_metric(model, subject, analytic_iov_inner, kick).then(|| Metric::of(&metric_fn));
     let primary = inner_minimize_with_prime(
         &obj,
         prime,
@@ -4738,6 +4744,8 @@ fn find_ebe_iov_seeded(
         EBE_MULTISTARTS_STARTED.with(|n| n.set(n.get() + 1));
         let descent = x.clone();
         let mut axis_moved = false;
+        let mut known: Vec<Vec<f64>> =
+            ebe_exit.converged().then(|| x.clone()).into_iter().collect();
         let mut nll = obj(&x);
         let prior = iov_prior_diag(n_eta, n_kappa, k_occasions, nested, params);
         // An inert first-record reset does not count, as in `find_ebe_solve` (#2081, #3094).
@@ -4778,9 +4786,22 @@ fn find_ebe_iov_seeded(
             // No kink escape on this probe (#3159 review): a restart seed already starts at a
             // sizeable step, not on the search's own mode.
             let ok = inner_minimize_with_grad(
-                &obj, prime, &agrad, &mut cand, n_flat, max_iter, tol, None, None, None, &stall_at,
-                false, false, metric,
+                &obj,
+                prime,
+                &agrad,
+                &mut cand,
+                n_flat,
+                max_iter,
+                tol,
+                None,
+                None,
+                None,
+                &stall_at,
+                false,
+                false,
+                metric.map(|m| m.after(&known)),
             );
+            note_mode(&mut known, ok, &cand);
             if cand.iter().all(|v| v.is_finite()) {
                 let cand_nll = obj(&cand);
                 // The difference, re-centred on `μ` because the metric takes a point in ψ.
@@ -6739,7 +6760,7 @@ pub(super) fn inner_minimize_with_grad(
     x: &mut [f64], n: usize, max_iter: usize, tol: f64, precond: Option<&[f64]>,
     hessian_seed: Option<&DMatrix<f64>>, stop_precond: Option<&[f64]>,
     stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool, allow_kink_escape: bool,
-    metric: Option<&MetricFn<'_>>,
+    metric: Option<Metric<'_, '_>>,
 ) -> InnerExit {
     inner_minimize_with_prime(
         obj,
@@ -6777,7 +6798,7 @@ fn inner_minimize_with_prime(
     x: &mut [f64], n: usize, max_iter: usize, tol: f64, precond: Option<&[f64]>,
     hessian_seed: Option<&DMatrix<f64>>, stop_precond: Option<&[f64]>,
     stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool, exact_grad: &GradExact<'_>,
-    allow_kink_escape: bool, metric: Option<&MetricFn<'_>>,
+    allow_kink_escape: bool, metric: Option<Metric<'_, '_>>,
 ) -> InnerExit {
     if matches!(inner_optimizer_mode(), crate::types::InnerOptimizer::NelderMead) {
         // NM's simplex-spread exit is its stopping rule, not a certificate (#1527): measured
@@ -7270,7 +7291,7 @@ fn dense_bfgs_run(
     x: &mut [f64], n: usize, max_iter: usize, tol: f64, precond: Option<&[f64]>,
     hessian_seed: Option<&DMatrix<f64>>, stop_precond: Option<&[f64]>,
     stall_at: &dyn Fn(&[f64]) -> bool, short_line_search: bool, exact_grad: &GradExact<'_>,
-    allow_kink_escape: bool, metric: Option<&MetricFn<'_>>,
+    allow_kink_escape: bool, metric: Option<Metric<'_, '_>>,
 ) -> InnerExit {
     let seed_inv = seed_h_inv(n, hessian_seed);
     let mut h_inv = init_h_inv(n, precond, seed_inv.as_ref());
@@ -7363,7 +7384,11 @@ fn dense_bfgs_run(
         let mut served = false;
         if let Some((pair, full)) = pending.take() {
             if let Some((m, sm)) = structured.as_mut() {
-                served = sm.direction(*m, x, &s, &y, pair, full, &g, &mut d);
+                served = sm.direction(m.at, x, &s, &y, pair, full, &g, &mut d);
+                if let Some(mode) = m.known.iter().find(|k| served && sm.leads_to(x, &g, k)) {
+                    x.copy_from_slice(mode);
+                    return InnerExit::Converged;
+                }
             }
             if !served {
                 structured = None;
@@ -7695,15 +7720,24 @@ const SCREEN_SD_MULT: f64 = 2.0;
 /// as a different mode.
 const SCREEN_MIN_OMEGA_DIST: f64 = 0.5;
 
+/// Add the end point of a converged descent to the modes a multi-start knows.
+pub(super) fn note_mode(known: &mut Vec<Vec<f64>>, exit: InnerExit, end: &[f64]) {
+    if exit.converged() && !known.iter().any(|k| k == end) {
+        known.push(end.to_vec());
+    }
+}
+
 /// The #2013 screen's descents: [`screen_walk`] over [`screen_pool`], each descent one inner
-/// minimisation. Reads neither the solve's incumbent nor its metric, so the two cold
-/// solves of `find_ebe_impl` share them (`find_ebe_solve`'s `screen_share`).
+/// minimisation, which returns a mode of `known` it is on its way to and adds a new one. Each ends
+/// at a mode whatever the solve's incumbent and its metric are, so the two cold solves of
+/// `find_ebe_impl` share them (`find_ebe_solve`'s `screen_share`).
 #[allow(clippy::too_many_arguments)]
 fn screen_descents(
     obj: &dyn Fn(&[f64]) -> f64, agrad: &dyn Fn(&[f64]) -> Vec<f64>,
     omega: &crate::types::OmegaMatrix, n_eta: usize, n: usize, subject_id: &str, max_iter: usize,
     tol: f64, precond: Option<&[f64]>, stop_precond: Option<&[f64]>,
-    stall_at: &dyn Fn(&[f64]) -> bool, prime: Option<&PrimeFn<'_>>, metric: Option<&MetricFn<'_>>,
+    stall_at: &dyn Fn(&[f64]) -> bool, prime: Option<&PrimeFn<'_>>, metric: Option<Metric<'_, '_>>,
+    known: &mut Vec<Vec<f64>>,
 ) -> Vec<ScreenDescent> {
     screen_walk(screen_pool(obj, omega, n_eta, n, subject_id), omega, |mut cand| {
         // No kink escape on this probe (#3159 review): one of many Sobol-screen points,
@@ -7722,8 +7756,9 @@ fn screen_descents(
             stall_at,
             false,
             false,
-            metric,
+            metric.map(|m| m.after(known)),
         );
+        note_mode(known, ok, &cand);
         cand.iter().all(|v| v.is_finite()).then(|| {
             let v = obj(&cand);
             (cand, ok, v)
@@ -7738,8 +7773,9 @@ fn screen_descents(
 /// larger screen, whose lowest points crowd that basin, would otherwise spend every descent
 /// re-finding the one mode and miss a second that a smaller screen reached (#2863, #3178).
 /// Deduplicating by end points needs no basin radius; the price is that a unimodal subject
-/// runs every start the cap allows. A descent that is not finite counts toward the cap
-/// only. Returns every descent, in order.
+/// runs every start the cap allows, each until it is known to lead to that mode
+/// ([`super::inner_metric::StructuredMetric::leads_to`]). A descent that is not finite counts
+/// toward the cap only. Returns every descent, in order.
 fn screen_walk(
     pool: Vec<Vec<f64>>, omega: &crate::types::OmegaMatrix,
     mut descend: impl FnMut(Vec<f64>) -> ScreenDescent,
