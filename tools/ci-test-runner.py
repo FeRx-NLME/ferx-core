@@ -19,11 +19,16 @@ line cargo gives it: each test with its own seconds (`<1.234s>`), then one `test
 whose `finished in` is the binary's share of the shard's time, its seconds over the
 number of processes. A call fails on an exit status, on a unit test without an outcome,
 or on an integration binary without a `test result:` of its own.
+
+At LIMIT the processes still running are killed, the test each was in fails by name and
+everything is printed: a job that GitHub kills at `timeout-minutes` would show none of it.
+Until then a line a minute names the tests that have run for over 60 s.
 """
 
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -35,6 +40,9 @@ SPLIT = re.compile(r"^(ferx_core|ferx_model)$")
 HASH = re.compile(r"-[0-9a-f]{16}$")
 OUTCOME = re.compile(r"^test (.+?)(?: - should panic)? \.\.\. .*?\b(ok|FAILED|ignored)\b(?:.*<([\d.]+)s>)?")
 RESULT = re.compile(r"^test result: .* finished in ([\d.]+)s")
+STARTED = re.compile(r"^test (.+?)(?: - should panic)? \.\.\. ")  # flushed before the test runs
+LIMIT = float(os.environ.get("CI_TEST_LIMIT") or 1800)  # with the build, under the job's 45 min
+TICK = 60.0
 BATCH = 8  # unit tests per process: 20 ms of start-up each, and a short tail at the end
 
 
@@ -76,9 +84,10 @@ class Binary:
         self.tasks = [(known[t], [t]) for t in self.tests if t in known]
         self.tasks += [(0.0, rest[i::n]) for i in range(n)]
 
-    def run(self, batch, slot):
-        """One process, on the calling thread. Returns nothing; `lines` and the rest are
-        appended to in one step each, so two slots may run one binary."""
+    def run(self, batch, slot, deadline, now_in):
+        """One process, on the calling thread; `now_in[slot]` is the test it is in and that
+        test's start. `lines` and the rest are appended to in one step each, so two slots
+        may run one binary."""
         env = dict(self.env, RAYON_NUM_THREADS="1")
         # One profile per slot, merged into by each of its processes (`%m`), not one per
         # process: a profile is 14 MB.
@@ -91,20 +100,40 @@ class Binary:
         start = last = time.monotonic()
         p = subprocess.Popen([self.path, *args, "--test-threads", "1"], cwd=self.cwd, env=env,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             text=True, errors="replace")
-        seen, other, result = {}, [], None
-        for line in p.stdout:
-            m = OUTCOME.match(line)
-            if m:
-                now = time.monotonic()
-                seen[m[1]] = m[2]
-                self.lines.append(f"test {m[1]} ... {m[2]} <{float(m[3] or now - last):.3f}s>")
-                last = now
-            elif RESULT.match(line):
-                result = float(RESULT.match(line)[1])
-            elif line.strip():
-                other.append(line)
+                             start_new_session=True)
+        killed = threading.Event()
+
+        def kill():
+            killed.set()
+            os.killpg(p.pid, signal.SIGKILL)
+
+        timer = threading.Timer(max(deadline - start, 0.0), kill)
+        timer.start()
+        seen, other, result, tail = {}, [], None, ""
+        for chunk in iter(lambda: os.read(p.stdout.fileno(), 1 << 16), b""):
+            *lines, tail = (tail + chunk.decode(errors="replace")).split("\n")
+            for line in lines:
+                m = OUTCOME.match(line)
+                if m:
+                    now = time.monotonic()
+                    seen[m[1]] = m[2]
+                    self.lines.append(f"test {m[1]} ... {m[2]} <{float(m[3] or now - last):.3f}s>")
+                    last = now
+                elif RESULT.match(line):
+                    result = float(RESULT.match(line)[1])
+                elif line.strip():
+                    other.append(line + "\n")
+            m = STARTED.match(tail)
+            now_in[slot] = (m[1], last) if m else None
+        timer.cancel()
+        other.append(tail)
         code = p.wait()
+        if killed.is_set() and now_in[slot]:
+            name = now_in[slot][0]
+            seen[name] = "FAILED"
+            self.lines.append(f"test {name} ... FAILED <{time.monotonic() - last:.3f}s>")
+            other.append(f"\n{name} was still running at the shard's {LIMIT:.0f} s limit\n")
+        now_in[slot] = None
         self.secs.append(result if batch is None and result else time.monotonic() - start)
         lost = [t for t in batch or [] if t not in seen]
         for t in lost:
@@ -136,7 +165,17 @@ def drain(queue):
     tasks.sort(key=lambda t: -t[0])
     left = [len(b.tasks) for b in binaries]
     print(f"{len(binaries)} binaries, {len(tasks)} processes, {workers} at a time", flush=True)
-    lock, good = threading.Lock(), []
+    lock, good, now_in, t0 = threading.Lock(), [], [None] * workers, time.monotonic()
+    done = threading.Event()
+
+    def tick():
+        while not done.wait(TICK):
+            t = time.monotonic()
+            slow = [f"{x[0]} ({t - x[1]:.0f} s)" for x in list(now_in) if x and t - x[1] > 60]
+            print(f"  [{t - t0:.0f} s] {len(tasks)} processes waiting; over 60 s: "
+                  f"{', '.join(slow) or 'none'}", flush=True)
+
+    threading.Thread(target=tick, daemon=True).start()
 
     def work(slot):
         while True:
@@ -145,7 +184,7 @@ def drain(queue):
                     return
                 _, i, batch = tasks.pop(0)
             try:
-                binaries[i].run(batch, slot)
+                binaries[i].run(batch, slot, t0 + LIMIT, now_in)
             except BaseException as e:  # a slot must not die with its task unreported
                 binaries[i].reports.append(f"---- the runner failed: {e!r}\n")
             with lock:
@@ -158,6 +197,7 @@ def drain(queue):
         t.start()
     for t in threads:
         t.join()
+    done.set()
     for b in (b for b in binaries if not b.tasks):  # a filter that names no test
         good.append(b.finish(workers))
     return 0 if len(good) == len(binaries) and all(good) else 101

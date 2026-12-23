@@ -637,7 +637,8 @@ group_release_semantics() {
   # the same unit tests on `ci,markov,nn` with the guards on, so between them each PR
   # covers both feature sets and both guard states with two runs, not three (`core` ran
   # them a third time). The tests that exist only without a feature run here. Guards off
-  # WITH the features is nightly (`slow-tests.yml`, `ci-test`).
+  # WITH the features is nightly (`slow-tests.yml`, `ci-test`): `markov` daily, all of
+  # `nn` on Sundays.
   # It does NOT restore guards-off `tests/` binaries — those cost the 120-odd
   # binary compile this lane is shaped to avoid, and `slow-tests.yml` plus the
   # nightly coverage job still run them on `ci-test` with the guards off.

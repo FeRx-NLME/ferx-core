@@ -495,7 +495,7 @@ scheduled, manual or post-merge, so a release-only regression could merge green.
 `Tests (release semantics)` is the counterweight: `--lib` on the default features
 under `ci-fast`. The endpoints job runs the same unit tests on `ci,markov,nn` with
 the guards on, so each PR covers both feature sets and both guard states in two
-runs. Guards off with the features on is nightly (`slow-tests.yml`). It does not restore guards-off `tests/` binaries — those still run
+runs. Guards off with the features on is nightly (`slow-tests.yml`): `markov` daily, all of `nn` on Sundays. It does not restore guards-off `tests/` binaries — those still run
 guards-off in `slow-tests.yml` and the nightly coverage job.
 
 Each lane arms a canary in the direction it cares about:

@@ -1554,7 +1554,7 @@ fn drain(mode: &str) -> (bool, String, Vec<String>) {
     let (log, queue) = (dir.join("ran.txt"), dir.join("queue"));
     let runner = repo_root().join("tools/ci-test-runner.py");
     let script = r#"#!/usr/bin/env python3
-import os, sys
+import os, sys, time
 args = sys.argv[1:]
 if "--list" in args:
     for i in range(30):
@@ -1571,6 +1571,9 @@ for n in names:
         os.abort()
     if n == "t::t07" and "MODE" == "silent":
         continue
+    if n == "t::t07" and "MODE" == "hang":
+        print(f"test {n} ... ", end="", flush=True)
+        time.sleep(60)
     failed = n == "t::t07" and "MODE" == "fail"
     bad |= failed
     print(f"test {n} ... {'FAILED' if failed else 'ok'}", flush=True)
@@ -1607,6 +1610,7 @@ sys.exit(101 if bad else 0)
         .arg("drain")
         .arg(&queue)
         .env("CI_TEST_WORKERS", "3")
+        .env("CI_TEST_LIMIT", if mode == "hang" { "3" } else { "600" })
         .output()
         .unwrap();
     let mut ran: Vec<String> =
@@ -1646,17 +1650,19 @@ fn the_runner_runs_every_test_exactly_once() {
 }
 
 /// Each way a test can go wrong turns the run red and says where: a failed test, a process
-/// that dies, a unit test that never reports, an integration binary that exits non-zero and
+/// that dies, a unit test that never reports or hangs, an integration binary that exits non-zero and
 /// one that ends without its `test result:` line.
 #[test]
 fn the_runner_fails_whatever_goes_wrong() {
-    for mode in ["fail", "crash", "silent"] {
+    for mode in ["fail", "crash", "silent", "hang"] {
         let (ok, out, _) = drain(mode);
         assert!(!ok, "{mode}: the run stayed green:\n{out}");
         assert!(out.contains("test t::t07 ... FAILED"), "{mode}: t07 is not named:\n{out}");
         assert!(out.contains("test result: ok. 2 passed"), "{mode}: agq did not run:\n{out}");
     }
     assert!(drain("fail").1.contains("the panic message of t07"), "the failure text is lost");
+    let hung = drain("hang").1;
+    assert!(hung.contains("t::t07 was still running at the shard's 3 s limit"), "{hung}");
     for mode in ["whole_exit", "whole_cut"] {
         let (ok, out, _) = drain(mode);
         assert!(!ok, "{mode}: the run stayed green:\n{out}");
