@@ -14541,6 +14541,64 @@ fn d1_subject(model: &CompiledModel, doses: &[f64], times: &[f64]) -> Subject {
     subject(model, doses.iter().map(|&t| d(t)).collect(), times, &[0.0; 2])
 }
 
+/// A non-elliptical copula's likelihood kernel is recorded once and serves every θ and η̂ of a
+/// fit: its validity and independence checks are guards on their outcome, and BB2's overflow
+/// shift is selected, not branched on. A guard on a parameter's exact value fails at every outer
+/// step, and one on BB2's `aᵢ` at every η̂ too, which records the subject again each time.
+/// Mutations: `br_value()` reads in `CopulaFamily::cdf`'s independence check or in
+/// `CopulaSpec::log_density`'s validity check redden every row; an index picked by `br_value()`
+/// in `bb2_cdf` reddens the bb2 rows.
+#[test]
+fn a_copula_kernel_is_recorded_once_across_a_fit() {
+    use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
+    let one = "  theta COP(1.5, 1.05, 20.0)\n";
+    let two = "  theta COP(1.5, 1.05, 20.0)\n  theta COQ(1.4, 1.05, 20.0)\n";
+    for (copula, thetas) in [
+        ("clayton(COP)", one),
+        ("gumbel(COP)", one),
+        ("plackett(COP)", one),
+        ("bb2(COP, COQ)", two),
+        ("asymmixed(COP, COQ)", "  theta COP(0.4, 0.0, 1.0)\n  theta COQ(0.1, -0.3, 0.5)\n"),
+        ("fgm(COP)", "  theta COP(0.4, -1.0, 1.0)\n"),
+        (
+            "khoudraji(clayton(COP), WA, WB)",
+            "  theta COP(1.5, 0.05, 20.0)\n  theta WA(0.3, 0.01, 0.99)\n  theta WB(0.4, 0.01, 0.99)\n",
+        ),
+    ] {
+        let model = density_kind_model(
+            &format!(
+                "{thetas}  omega ETA_CL ~ 0.09\n  omega ETA_D ~ 0.06\n  \
+                 copula (ETA_CL, ETA_D) ~ {copula}"
+            ),
+            "exp(ETA_D)",
+        );
+        let s = subject(
+            &model,
+            vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+            &[0.5, 1.0, 2.0, 4.0, 8.0, 11.0],
+            &[0.15, 0.1],
+        );
+        for objective in [Objective::Focei, Objective::Agq { n_agq: 1, exact: true }] {
+            let mut recorded = Vec::new();
+            for k in 0..5 {
+                let step = k as f64;
+                let mut params = model.default_params.clone();
+                for t in params.theta.iter_mut() {
+                    *t *= 1.0 + 0.01 * step;
+                }
+                let eta = [0.05 * step - 0.1, 0.12 - 0.05 * step];
+                let x = pack_params(&params);
+                kj::TEMPLATE_PROBE.with(|p| p.replace((false, 0, 0)));
+                let g = subject_adjoint_gradient(&model, &s, &params, &x, &eta, objective);
+                assert!(g.is_some(), "{copula}: not served at step {k}");
+                recorded.push(kj::TEMPLATE_PROBE.with(|p| p.replace((false, 0, 0)).1));
+            }
+            assert!(recorded[0] > 0, "{copula}: the premise, a first recording: {recorded:?}");
+            assert_eq!(recorded[1..], [0; 4], "{copula}: recorded again: {recorded:?}");
+        }
+    }
+}
+
 /// The served plan's `[f, ∂f/∂η…]` per observation at `eta`, and how many plans the call
 /// recorded.
 fn served_and_recorded(
