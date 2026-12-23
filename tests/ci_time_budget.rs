@@ -470,7 +470,7 @@ fn the_weights_refresh_averages_three_runs_that_contain_the_last_weights_change(
         // The bundle is `ferx_core`'s, whose unit tests only `endpoints` runs.
         let unit = suite == "endpoints";
         assert_eq!(body.contains(&"693 <unit>"), unit, "{w}");
-        assert_eq!(body.iter().any(|l| l.ends_with(" lib:estimation::agq")), unit, "{w}");
+        assert_eq!(body.iter().any(|l| l.ends_with(" lib:estimation::agq::tests")), unit, "{w}");
     }
 }
 

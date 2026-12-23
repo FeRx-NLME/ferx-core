@@ -1490,7 +1490,7 @@ fn weights_parse_a_gh_log() {
     assert!(body.contains(&"693 <unit>"), "no unit-bundle weight:\n{text}");
     assert!(body.contains(&"32 agq"), "no integration-binary weight:\n{text}");
     assert!(
-        body.iter().any(|l| l.ends_with(" lib:estimation::agq")),
+        body.iter().any(|l| l.contains(" lib:estimation::agq::")),
         "no per-module unit-test weight — the timestamps were not read:\n{text}"
     );
 }
@@ -1532,4 +1532,86 @@ fn unselected_build_args_run_both_engine_crates() {
         assert_eq!(call.contains(both), !unit, "`{call}` selects the wrong engine crates");
     }
     assert!(calls.last().unwrap().contains(both), "the report covers both: {calls:#?}");
+}
+
+/// A stand-in for a unit-test binary, run by `tools/ci-test-runner.py` on three slots. It
+/// lists 30 tests, logs each one it is asked to run, and misbehaves on `t::t07` as `mode`
+/// says. Returns the runner's exit status, its output, and the tests that ran.
+fn run_split(mode: &str) -> (bool, String, Vec<String>) {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("ci_test_runner_{mode}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("ran.txt");
+    let fake = dir.join("ferx_core-0123456789abcdef");
+    let script = r#"#!/usr/bin/env python3
+import os, sys
+args = sys.argv[1:]
+if "--list" in args:
+    for i in range(30):
+        print(f"t::t{i:02}: test")
+    sys.exit(0)
+names = args[args.index("--exact") + 1 : args.index("--test-threads")]
+assert os.environ["RAYON_NUM_THREADS"] == "1"
+bad = False
+for n in names:
+    open("LOG", "a").write(n + "\n")
+    if n == "t::t07" and "MODE" == "crash":
+        os.abort()
+    if n == "t::t07" and "MODE" == "silent":
+        continue
+    failed = n == "t::t07" and "MODE" == "fail"
+    bad |= failed
+    print(f"test {n} ... {'FAILED' if failed else 'ok'}", flush=True)
+if bad:
+    print("the panic message of t07")
+sys.exit(101 if bad else 0)
+"#;
+    std::fs::write(&fake, script.replace("LOG", &log.display().to_string()).replace("MODE", mode))
+        .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = Command::new("python3")
+        .arg(repo_root().join("tools/ci-test-runner.py"))
+        .arg(&fake)
+        .env("CI_TEST_WORKERS", "3")
+        .output()
+        .unwrap();
+    let mut ran: Vec<String> =
+        std::fs::read_to_string(&log).unwrap().lines().map(str::to_owned).collect();
+    ran.sort();
+    (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), ran)
+}
+
+/// The coverage shards run the engine's unit tests through `tools/ci-test-runner.py`, one
+/// process per CPU. Every listed test runs exactly once and is reported with its own
+/// seconds, under one `test result:` line that the shard tool and the weights read.
+#[test]
+fn the_runner_runs_every_listed_test_exactly_once() {
+    let (ok, out, ran) = run_split("pass");
+    let every: Vec<String> = (0..30).map(|i| format!("t::t{i:02}")).collect();
+    assert!(ok, "{out}");
+    assert_eq!(ran, every);
+    for t in &every {
+        let lines = out.lines().filter(|l| l.starts_with(&format!("test {t} ... ok <"))).count();
+        assert_eq!(lines, 1, "`{t}` is not reported once with its seconds:\n{out}");
+    }
+    let results: Vec<&str> = out.lines().filter(|l| l.starts_with("test result:")).collect();
+    assert_eq!(results.len(), 1, "{out}");
+    assert!(results[0].starts_with("test result: ok. 30 passed; 0 failed;"), "{out}");
+}
+
+/// A failed test, a process that dies, and a test that never reports each turn the run red
+/// and name the test; the other tests still run, but for the rest of a dead process's batch.
+#[test]
+fn the_runner_fails_on_a_failure_a_crash_and_a_missing_test() {
+    for mode in ["fail", "crash", "silent"] {
+        let (ok, out, _) = run_split(mode);
+        assert!(!ok, "{mode}: the run stayed green:\n{out}");
+        assert!(out.contains("test t::t07 ... FAILED"), "{mode}: t07 is not named:\n{out}");
+        assert!(out.contains("test result: FAILED."), "{mode}:\n{out}");
+    }
+    assert!(run_split("fail").1.contains("the panic message of t07"), "the failure text is lost");
 }

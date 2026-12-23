@@ -253,6 +253,8 @@ jobs:
           shared-key: ci-release-semantics
 
       - name: cargo test --lib with debug-assertions OFF (via tools/preflight.sh)
+        env:
+          RAYON_NUM_THREADS: "0"  # see the same line on `coverage-pr`
         run: tools/preflight.sh release-semantics
 
   # `ferx-cli` without its default-on `search` feature (#3187). Every other job that

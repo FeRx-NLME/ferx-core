@@ -87,6 +87,9 @@ LIB_HARNESS_COMPILE = 300.0
 UNIT = "<unit>"  # the whole unit-test bundle's wall time
 OWN_UNIT = "ferx_model[unit]"  # the bundle of a suite's `own` shard, kept out of UNIT
 LIB = "lib:"  # prefix of a per-module unit-test weight (summed test seconds)
+TEST = "test:"  # prefix of one unit test's seconds, which order `ci-test-runner.py`'s queue
+TEST_WEIGHT_MIN = 10.0
+RUNNER = ROOT / "tools" / "ci-test-runner.py"
 SLOW_NN_TESTS = ROOT / "tools" / "slow-nn-tests.txt"
 SUITES = {
     # The engine crates' unit tests run in `endpoints` only: its features are a superset,
@@ -392,6 +395,7 @@ def run(suite, k, n, p, output, build):
     phases = {"build": 0.0, "tests": 0.0, "report": 0.0}
     failed = []
     invs = invocations(suite, k, n, p)
+    env = runner_env()
     for i, inv in enumerate(invs, 1):
         if "--" in inv:
             j = inv.index("--")
@@ -401,7 +405,7 @@ def run(suite, k, n, p, output, build):
         # An invocation that names its crate builds that one only.
         sel = own_build if "-p" in targets else build
         cmd = [CARGO, "llvm-cov", "--no-report", "--no-fail-fast", *sel, *targets, *harness]
-        if timed_phases(cmd, f"invocation {i}/{len(invs)}", phases, measured, slow) != 0:
+        if timed_phases(cmd, f"invocation {i}/{len(invs)}", phases, measured, slow, env) != 0:
             failed.append(" ".join(targets))
     cmd = [CARGO, "llvm-cov", "--no-run", *build, "--lcov", "--output-path", output]
     print("::group::report: lcov export", flush=True)
@@ -550,7 +554,7 @@ def budget_verdict(slow, slowdown, allow, dry=False):
     return over
 
 
-def timed_phases(cmd, label, phases, measured, slow=None):
+def timed_phases(cmd, label, phases, measured, slow=None, env=None):
     """`cmd` streamed into a `build` group up to cargo's `Finished` line and a
     `tests` group after it, adding each phase's seconds to `phases`, each
     binary's `finished in` seconds to `measured` and each test over a minute to
@@ -577,7 +581,7 @@ def timed_phases(cmd, label, phases, measured, slow=None):
             measured[cur[0]] = measured.get(cur[0], 0.0) + float(m.group(1))
             cur[0] = None
 
-    status = stream(cmd, on_line)
+    status = stream(cmd, on_line, env)
     phases[t[1]] += time.monotonic() - t[0]
     print("::endgroup::", flush=True)
     return status
@@ -706,14 +710,24 @@ def read_manifest(path):
     return rows
 
 
-def stream(cmd, on_line):
+def runner_env():
+    """The environment of a coverage run: cargo starts each test binary through
+    `ci-test-runner.py`, which gives the engine's unit tests one process per CPU."""
+    host = next(line.split()[1] for line in subprocess.run(
+        ["rustc", "-vV"], stdout=subprocess.PIPE, text=True, check=True
+    ).stdout.splitlines() if line.startswith("host:"))
+    var = f"CARGO_TARGET_{host.upper().replace('-', '_')}_RUNNER"
+    return dict(os.environ, **{var: f"{sys.executable} {RUNNER}"})
+
+
+def stream(cmd, on_line, env=None):
     """Run `cmd` with stderr merged into stdout — one pipe, so cargo's `Running`
     line always precedes the output of the binary it starts — echoing every line
     to the log. Returns the exit status."""
     print("+ " + " ".join(cmd), flush=True)
     proc = subprocess.Popen(
         cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, errors="replace", bufsize=1,
+        text=True, errors="replace", bufsize=1, env=env,
     )
     for raw in proc.stdout:
         sys.stdout.write(raw)
@@ -1102,9 +1116,10 @@ def check_nn(core_dir, nn_dir, list_path=SLOW_NN_TESTS):
 
 
 def module_of(test):
-    """File-level module of a unit test: the path before its first `tests` /
-    `*_tests` segment (`estimation::profile::tests::x` -> `estimation::profile`),
-    `lib_tests::x` -> `lib_tests`; ROOT_TESTS for a test at the crate root."""
+    """Test module of a unit test: the path up to and including its first `tests` /
+    `*_tests` segment (`estimation::profile::tests::x` -> `estimation::profile::tests`),
+    ROOT_TESTS for a test at the crate root. The segment stays in, so two test files of
+    one source file (`adjoint::tests`, `adjoint::phenomena_tests`) can run in two parts."""
     segs = test.split("::")
     if len(segs) == 1 or segs[0] == "tests":
         # A crate-root `tests::x` is no module worth a filter: `tests::` is a
@@ -1118,7 +1133,7 @@ def module_of(test):
     first = 1 if segs[0] == "model_tests" else 0
     for i, s in enumerate(segs):
         if i >= first and (s == "tests" or s.endswith("_tests")):
-            return "::".join(segs[: max(i, 1)])
+            return "::".join(segs[: i + 1])
     return "::".join(segs[:-1])
 
 
@@ -1157,6 +1172,7 @@ def weights_from_log(suite, log, threads=4, output=None):
     """`finished in Xs` per `Running` binary, plus per-module unit-test seconds."""
     w = {}
     mods = {}
+    tests = {}
     cur = None
     seen_unit = False
     unit_lines = None
@@ -1190,6 +1206,7 @@ def weights_from_log(suite, log, threads=4, output=None):
                 for name, secs in unit_test_seconds(unit_lines, t0, threads).items():
                     key = module_of(name)
                     mods[key] = mods.get(key, 0.0) + secs
+                    tests[name] = tests.get(name, 0.0) + secs
             cur = None
             unit_lines = None
     if not seen_unit:
@@ -1208,6 +1225,11 @@ def weights_from_log(suite, log, threads=4, output=None):
         f"{s:.0f} {LIB}{n}\n"
         for n, s in sorted(mods.items(), key=lambda kv: (-kv[1], kv[0]))
         if s >= 1.0
+    )
+    body += "".join(
+        f"{s:.0f} {TEST}{n}\n"
+        for n, s in sorted(tests.items(), key=lambda kv: (-kv[1], kv[0]))
+        if s >= TEST_WEIGHT_MIN
     )
     Path(output or weights_path(suite)).write_text(head + body)
 

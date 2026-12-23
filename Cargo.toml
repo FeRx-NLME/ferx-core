@@ -233,6 +233,13 @@ overflow-checks = true
 [profile.ci-cov.package.ferx-core]
 opt-level = 0
 
+# Our guards, not the libraries': Cranelift re-validates its own register allocator under
+# `debug-assertions`, on every kernel the tests compile. Measured on three adjoint tests:
+# 100 -> 65, 145 -> 80 and 50 -> 22 CPU-seconds.
+[profile.ci-cov.package."*"]
+debug-assertions = false
+overflow-checks = false
+
 # Used by the nightly cargo-mutants job only (`.github/workflows/mutants.yml`, #2633).
 # `ci-cov` — so a mutant a `debug_assert!` kills reads as caught, as it would be in
 # the per-PR coverage jobs that run the same `--lib` tests — plus `incremental`.
