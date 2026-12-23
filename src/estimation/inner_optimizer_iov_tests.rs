@@ -3011,19 +3011,17 @@ fn the_nested_ebe_search_takes_the_analytic_gradient_at_every_step() {
 /// rebuild per call is invisible in every number the search returns; only the count
 /// (`LAYOUT_BUILDS`: every `StackedLayout::new` and `NestedLayout::of`) can see it.
 ///
-/// Measured: 2–5 builds per whole `find_ebe_for_stage` call against 40–72 analytic
-/// gradient steps and their line-search objectives (56–208 steps before #2270's BFGS
-/// pair gate shortened the searches). Before #2037 every objective built two layouts and every
+/// Measured: 2–7 builds per whole `find_ebe_for_stage` call against 13 or more analytic
+/// gradient steps and their line-search objectives (40–208 steps before the
+/// structured metric shortened the searches). Before #2037 every objective built two layouts and every
 /// analytic gradient three or four, so the same searches built hundreds. The bound is
-/// the measured worst plus two. The FD-inner case pins the objective's prediction path
+/// the measured worst. The FD-inner case pins the objective's prediction path
 /// alone: its gradient is FD of that objective.
 #[test]
 fn an_ebe_search_builds_the_subject_layout_a_fixed_number_of_times() {
-    // The fixture's premise is a plain BFGS search's trajectory.
-    let _plain = crate::estimation::inner_optimizer::plain_metric();
     use crate::stats::nested_levels::test_helpers as fx;
     use crate::stats::stacked_layout::LAYOUT_BUILDS;
-    const MAX_BUILDS: usize = 5;
+    const MAX_BUILDS: usize = 7;
     let stage = FitOptions {
         method: crate::types::EstimationMethod::FoceI,
         interaction: true,
@@ -3061,7 +3059,7 @@ fn an_ebe_search_builds_the_subject_layout_a_fixed_number_of_times() {
         assert!(ebe.nll.is_finite() && ebe.nll < 1e19, "{label}: EBE objective {}", ebe.nll);
         if *analytic_route {
             // The bound must be far below the work, or it could not tell the two apart.
-            assert!(analytic >= 30 && fd == 0, "{label}: {analytic} analytic / {fd} FD steps");
+            assert!(analytic >= 10 && fd == 0, "{label}: {analytic} analytic / {fd} FD steps");
         }
         assert!(
             builds <= MAX_BUILDS,
@@ -5314,7 +5312,7 @@ fn block_sigma_iov_outer_subject_objective_scores_the_live_rho() {
 /// also dies when `exact_search_stuck` never fires (those solves then exhaust `max_iter`).
 #[test]
 fn iov_solve_at_a_tight_tolerance_certifies_a_partial_at_its_mode() {
-    // The fixture's premise is a plain BFGS search's trajectory.
+    // Only a plain search restarts here: the structured one reaches 1e-10 without the certificate.
     let _plain = crate::estimation::inner_optimizer::plain_metric();
     use crate::estimation::inner_optimizer::{NM_FALLBACKS, STUCK_PARTIAL_CERT_OFF};
     const TOL: f64 = 1e-10;
@@ -6495,7 +6493,7 @@ fn iov_fused_value_case(mf: &str) {
                 (0..layout.n_stacked()).map(|c| scale * (1.0 + 0.1 * c as f64)).collect();
             assert!(iov_eval_route(m, s, &p.theta, &b).1, "closed form: the value is native");
             for frozen in [None, Some(f0.as_slice())] {
-                let mut v = None;
+                let mut v = PassExtras::default();
                 let g = analytic_eta_nll_value_gradient_iov_frozen(
                     m,
                     s,
@@ -6508,6 +6506,7 @@ fn iov_fused_value_case(mf: &str) {
                     mult.as_deref(),
                     frozen,
                     &mut Vec::new(),
+                    m.residual_cov_at(p),
                     Some(&mut v),
                 )
                 .expect("in scope");
@@ -6547,7 +6546,7 @@ fn iov_fused_value_case(mf: &str) {
                     None,
                     frozen,
                 );
-                let v = v.expect("a plain Gaussian IOV subject is scored");
+                let v = v.value.expect("a plain Gaussian IOV subject is scored");
                 assert_eq!(
                     v.to_bits(),
                     want.to_bits(),

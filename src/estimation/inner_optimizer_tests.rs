@@ -1589,7 +1589,7 @@ fn hessian_seed_applies_only_to_genuinely_warm_started_solves() {
 /// reddens exactly one of them.
 #[test]
 fn cold_seeded_solve_keeps_the_lower_of_both_metrics() {
-    // The fixture's premise is a plain BFGS search's trajectory.
+    // Two plain searches end apart here; the structured one ends at one mode from either seed.
     let _plain = crate::estimation::inner_optimizer::plain_metric();
     use std::path::Path;
     let model =
@@ -6315,7 +6315,7 @@ fn certified_stuck_partial_takes_only_the_stuck_exit() {
 /// with it on none does, all converge, and each returns the fallback's NLL and η̂.
 #[test]
 fn non_iov_solve_at_a_tight_tolerance_certifies_a_partial_at_its_mode() {
-    // The fixture's premise is a plain BFGS search's trajectory.
+    // Only a plain search restarts here: the structured one reaches 1e-10 without the certificate.
     let _plain = crate::estimation::inner_optimizer::plain_metric();
     use crate::estimation::inner_optimizer::{NM_FALLBACKS, STUCK_PARTIAL_CERT_OFF};
     const TOL: f64 = 1e-10;
@@ -7064,7 +7064,7 @@ fn fused_value_is_the_native_objective_value() {
                     (0..model.n_eta).map(|k| scale * (1.0 + 0.1 * k as f64)).collect();
                 let keys = model.error_spec.obs_keys(subj);
                 let mult = model.ruv_obs_mult(subj, &params.theta);
-                let mut v = None;
+                let mut v = PassExtras::default();
                 let g = analytic_eta_nll_value_gradient_with_schedule(
                     &model,
                     subj,
@@ -7097,7 +7097,7 @@ fn fused_value_is_the_native_objective_value() {
                     g0.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                     "the fused pass must return the plain gradient bit for bit"
                 );
-                let v = v.expect("a plain Gaussian subject is scored");
+                let v = v.value.expect("a plain Gaussian subject is scored");
                 n_fused += 1;
                 let want = individual_nll_into_prepared_with_schedule_frozen(
                     &model,
@@ -7229,7 +7229,7 @@ fn fused_value_gap_to_native_at_stiff_points_is_last_bits() {
                     (0..model.n_eta).map(|k| scale * (1.0 + 0.1 * k as f64)).collect();
                 let keys = model.error_spec.obs_keys(subj);
                 let mult = model.ruv_obs_mult(subj, &params.theta);
-                let mut v = None;
+                let mut v = PassExtras::default();
                 analytic_eta_nll_value_gradient_with_schedule(
                     &model,
                     subj,
@@ -7248,7 +7248,7 @@ fn fused_value_gap_to_native_at_stiff_points_is_last_bits() {
                     Some(&mut v),
                 )
                 .expect("in scope");
-                let Some(v) = v else { continue };
+                let Some(v) = v.value else { continue };
                 let want = individual_nll_into_prepared_with_schedule_frozen(
                     &model,
                     subj,
@@ -7421,7 +7421,7 @@ fn gradient_timing_follows_each_fits_reading_of_the_variable() {
 /// read-back at the end of the solve -> `ipreds` is `None` for the solves counted below.
 #[test]
 fn the_kept_walk_returns_the_modes_predictions_bit_for_bit() {
-    // The fixture's premise is a plain BFGS search's trajectory.
+    // Of the solves here only a plain search's has its last walk at a point other than its end.
     let _plain = crate::estimation::inner_optimizer::plain_metric();
     use std::path::Path;
     let model = crate::parser::model_parser::parse_model_file(Path::new("examples/mm_oral.ferx"))

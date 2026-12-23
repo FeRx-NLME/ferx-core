@@ -1,7 +1,10 @@
 use super::*;
 use crate::estimation::inner_optimizer::{
-    analytic_eta_nll_gradient, analytic_eta_nll_gradient_iov, find_ebe, plain_metric,
+    analytic_eta_nll_gradient, analytic_eta_nll_gradient_iov,
+    analytic_eta_nll_value_gradient_with_schedule, find_ebe, inner_minimize_with_grad,
+    plain_metric, serves_metric, PassExtras,
 };
+use crate::sens::focei_kernel::LikCtx;
 use crate::stats::likelihood::{individual_nll, individual_nll_iov};
 
 fn load(name: &str, data: &str) -> crate::api::PreparedRun {
@@ -229,7 +232,7 @@ fn an_sde_subjects_metric_is_the_expected_hessian() {
             densities: &model.eta_densities,
         };
         let mut m = vec![0.0; n * n];
-        assert!(gauss_newton.metric(&x, &rows_of(&t), &mut m));
+        assert!(gauss_newton.metric(&x, &rows_of(&t), &[], &mut m));
         let h = l.hessian(&t, &x);
         for j in 0..n {
             for i in j..n {
@@ -243,6 +246,356 @@ fn an_sde_subjects_metric_is_the_expected_hessian() {
     let gaps: Vec<f64> = hess.iter().zip(&metric).map(|(h, m)| (h - m).abs() / scale).collect();
     eprintln!("SDE: M vs the expected Hessian {gaps:?}");
     assert!(gaps.iter().all(|g| *g < METRIC_BOUND), "{gaps:?}");
+}
+
+/// Under a cross-row residual covariance `M` comes from the gradient pass. With the variance held at
+/// `f(η = 0)` it is the expected Hessian, which `∇²l` itself is at `y = f`; with a live one it is
+/// `H̃`, which the kernel builds over an η-dual of `R`. The cases: an η on the residual, and
+/// occasions whose rows couple within one and across them.
+/// The frozen case also runs without the correlation, on the per-row sum.
+/// Mutations: build it at the live `f` under `frozen`, or give the residual η a row there -> the
+/// FOCE case; drop either term of the variance's part, or the residual η's row -> the live ones.
+#[test]
+fn a_dense_residuals_metric_is_the_expected_hessian() {
+    use crate::sens::focei_kernel::{focei_htilde, ParT};
+    let root = env!("CARGO_MANIFEST_DIR");
+    let src = std::fs::read_to_string(format!("{root}/examples/correlated_residual_combined.ferx"))
+        .unwrap()
+        .replace(
+            "omega ETA_CL ~ 0.04 FIX",
+            "omega ETA_CL ~ 0.04\n  omega ETA_V ~ 0.04\n  omega ETA_RUV ~ 0.05",
+        )
+        .replace("V  = TVV", "V  = TVV * exp(ETA_V)")
+        .replace("[fit_options]", "  iiv_on_ruv = ETA_RUV\n\n[fit_options]");
+    let model = crate::parser::model_parser::parse_model_string(&src).expect("parse");
+    let params = &model.default_params;
+    let mut s = load("warfarin", "warfarin").population.subjects.swap_remove(0);
+    let (n, x) = (model.n_eta, [0.2, -0.15, 0.1]);
+    let pass =
+        |s: &Subject, x: &[f64], frozen: Option<&[f64]>| rows_and_metric(&model, s, x, frozen);
+    let f_at = |s: &Subject, x: &[f64]| pass(s, x, None).1.iter().map(|r| r.f).collect::<Vec<_>>();
+    let frozen = f_at(&s, &[0.0; 3]);
+    s.observations = f_at(&s, &x);
+    let diagonal = src.replace(
+        "block_sigma (PROP_ERR, ADD_ERR) = [0.04, 0.10, 1.00] FIX",
+        "sigma PROP_ERR ~ 0.04\n  sigma ADD_ERR ~ 1.0",
+    );
+    assert_ne!(diagonal, src);
+    let diagonal = crate::parser::model_parser::parse_model_string(&diagonal).expect("parse");
+    let h = 1e-5;
+    let mut gap = 0.0_f64;
+    for model in [&model, &diagonal] {
+        let (_, _, m) = rows_and_metric(model, &s, &x, Some(&frozen));
+        for j in 0..n {
+            let at = |d: f64| {
+                let mut p = x;
+                p[j] += d;
+                rows_and_metric(model, &s, &p, Some(&frozen)).0
+            };
+            // The per-row sum fills the lower triangle only.
+            for (i, (up, down)) in at(h).iter().zip(at(-h)).enumerate().skip(j) {
+                let d = ((up - down) / (2.0 * h) - m[(i, j)]).abs() / m.amax();
+                assert!(d.is_finite());
+                gap = gap.max(d);
+            }
+        }
+    }
+    // Without observations only the prior is left.
+    let mut none = s.clone();
+    none.observations.clear();
+    none.obs_times.clear();
+    none.obs_raw_times.clear();
+    none.obs_cmts.clear();
+    none.obs_l2.clear();
+    none.occasions.clear();
+    none.cens.clear();
+    let (g, _, m) = pass(&none, &x, None);
+    assert_eq!(m, model.default_params.omega.inv);
+    assert_eq!(g, (&m * nalgebra::DVector::from_row_slice(&x)).as_slice());
+    let (_, rows, m) = pass(&s, &x, None);
+    let (f, g): (Vec<f64>, Vec<Vec<f64>>) = rows.into_iter().map(|r| (r.f, r.df_deta)).unzip();
+    let chol = crate::sens::ode_provider::adjoint::stacked_chol(&model, &s, params, n);
+    let p = ParT::of_with_omega(&model, &s, params, OmegaT::from_chol_cached(chol).unwrap());
+    let ht = focei_htilde(&LikCtx::new(&model, &s, params), &f, &g, &x, &p).expect("H̃");
+    let live = worst_gap(&ht, m.as_slice());
+    let mut iov = 0.0_f64;
+    for kind in ["by OCC", "by ID"] {
+        let src = std::fs::read_to_string(format!("{root}/examples/warfarin_iov.ferx"))
+            .unwrap()
+            .replace("[parameters]", "[parameters]\n  theta RHO(0.4, -0.95, 0.95)")
+            .replace("[fit_options]", &format!("  correlation ar1(RHO) {kind}\n\n[fit_options]"));
+        let file = tempfile::NamedTempFile::with_suffix(".ferx").unwrap();
+        std::fs::write(file.path(), src).unwrap();
+        let data = format!("{root}/data/warfarin_iov.csv");
+        let prep = crate::api::prepare_run(file.path().to_str().unwrap(), Some(&data));
+        let mut prep = prep.expect("prepare");
+        crate::stats::residual_error::assign_residual_groups(
+            &prep.parsed.model,
+            &mut prep.population,
+        );
+        let (model, params) = (&prep.parsed.model, &prep.init_params);
+        let s = &prep.population.subjects[0];
+        RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+        let _ = find_ebe(model, s, params, 200, 1e-8, None, None, 0);
+        let steps = RECORDED.with(|r| r.borrow_mut().take()).unwrap();
+        assert!(steps.len() >= 4, "{kind}: {} structured steps", steps.len());
+        for (x, m) in &steps {
+            let layout = crate::stats::stacked_layout::StackedLayout::sens_of(model, s);
+            let rows = crate::sens::ode_provider::adjoint::exact_obs_grads_in(
+                model,
+                s,
+                layout.as_ref(),
+                &params.theta,
+                None,
+                x,
+            )
+            .expect("rows");
+            let (f, g): (Vec<_>, Vec<_>) = rows.into_iter().map(|r| (r.f, r.df_deta)).unzip();
+            let chol = crate::sens::ode_provider::adjoint::stacked_chol(model, s, params, x.len());
+            let omega = OmegaT::from_chol_cached(chol).unwrap();
+            let p = ParT::of_with_omega(model, s, params, omega);
+            let ht = focei_htilde(&LikCtx::new(model, s, params), &f, &g, x, &p).expect("H̃");
+            iov = iov.max(worst_gap(&ht, m)); // nan-ok: worst_gap asserts each entry finite
+        }
+    }
+    eprintln!("dense: frozen {gap:.1e}, live {live:.1e}, occasions {iov:.1e}");
+    assert!(gap < 1e-8 && live < 1e-10 && iov < 1e-10);
+}
+
+/// The gradient, prediction rows and metric of one gradient pass.
+fn rows_and_metric(
+    model: &CompiledModel, s: &Subject, x: &[f64], frozen: Option<&[f64]>,
+) -> (Vec<f64>, Vec<ObsGrad>, DMatrix<f64>) {
+    let (params, n) = (&model.default_params, x.len());
+    let keys = model.error_spec.obs_keys(s);
+    let (mut rows, mut extras) = (Vec::new(), PassExtras::default());
+    let g = analytic_eta_nll_value_gradient_with_schedule(
+        model,
+        s,
+        &params.theta,
+        x,
+        &params.omega,
+        &params.sigma.values,
+        model.residual_cov_at(params),
+        None,
+        None,
+        &keys,
+        &mut rows,
+        &mut nalgebra::DVector::zeros(n),
+        &mut nalgebra::DVector::zeros(n),
+        frozen,
+        Some(&mut extras),
+    )
+    .expect("an exact gradient");
+    let gauss_newton = GaussNewton {
+        model,
+        subject: s,
+        params,
+        mult: None,
+        err_keys: &keys,
+        frozen,
+        prior_inv: params.omega.inv.as_slice(),
+        densities: &[],
+    };
+    let mut m = vec![0.0; n * n];
+    assert!(gauss_newton.metric(x, &rows, &extras.dense_m, &mut m));
+    (g, rows, DMatrix::from_vec(n, n, m))
+}
+
+/// Correlated rows whose variances a filter adds to: `M` against its definition,
+/// `gᵀR⁻¹g + ½tr(R⁻¹R'ₖR⁻¹R'ₗ) + Ω⁻¹`, on the whole residual matrix `e^{2ηᵣ}R₀(f) + diag(P)`
+/// differenced in each random effect, the residual one included.
+/// Mutations: drop the filter's cross term or its square, or its part of the residual η's row.
+#[test]
+fn a_dense_residuals_metric_carries_the_filters_variance() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let src = std::fs::read_to_string(format!("{root}/examples/warfarin_sde.ferx"))
+        .unwrap()
+        .replace("central ~ 0.01", "central ~ 0.05")
+        .replace("[parameters]", "[parameters]\n  theta RHO(0.4, -0.95, 0.95)")
+        .replace("  sigma PROP_ERR", "  omega ETA_RUV ~ 0.05\n  sigma PROP_ERR")
+        .replace("PROP_ERR ~ 0.01 (sd)", "PROP_ERR ~ 0.08 (sd)")
+        .replace(
+            "[fit_options]",
+            "  correlation ar1(RHO) by ID\n  iiv_on_ruv = ETA_RUV\n\n[fit_options]",
+        );
+    let file = tempfile::NamedTempFile::with_suffix(".ferx").unwrap();
+    std::fs::write(file.path(), src).unwrap();
+    let data = format!("{root}/data/warfarin.csv");
+    let prep = crate::api::prepare_run(file.path().to_str().unwrap(), Some(&data));
+    let mut prep = prep.expect("prepare");
+    let model = &prep.parsed.model;
+    crate::stats::residual_error::assign_residual_groups(model, &mut prep.population);
+    let (params, s) = (&model.default_params, &prep.population.subjects[0]);
+    let (x, n_obs) = ([0.2, -0.15, 0.1, 0.3], s.observations.len());
+    let keys = model.error_spec.obs_keys(s);
+    let r_at = |x: &[f64]| {
+        let (_, rows, _) = rows_and_metric(model, s, x, None);
+        assert_eq!(rows.len(), 2 * n_obs, "the filter's variance rows");
+        let f: Vec<f64> = rows[..n_obs].iter().map(|r| r.f).collect();
+        let mut r = crate::stats::residual_error::compute_r_matrix_with_correlations_cov(
+            &model.error_spec,
+            &f,
+            &keys,
+            &s.obs_times,
+            &s.obs_raw_times,
+            &s.occasions,
+            &s.obs_l2,
+            &s.obs_rgroup,
+            &params.sigma.values,
+            model.residual_cov_at(params),
+        ) * (2.0 * x[3]).exp();
+        for j in 0..n_obs {
+            r[(j, j)] += rows[n_obs + j].f;
+        }
+        r
+    };
+    let (_, rows, m) = rows_and_metric(model, s, &x, None);
+    let r = r_at(&x);
+    let corr = |i: usize, j: usize| r[(i, j)] / (r[(i, i)] * r[(j, j)]).sqrt();
+    assert!((1..n_obs).any(|j| corr(j - 1, j) > 0.1), "the rows are correlated");
+    let p_share = rows[n_obs + 3].f / r[(3, 3)];
+    assert!((0.05..0.95).contains(&p_share), "the filter's share of the variance: {p_share}");
+    let r_inv = r.try_inverse().unwrap();
+    let h = 1e-5;
+    let dr: Vec<DMatrix<f64>> = (0..4)
+        .map(|k| {
+            let at = |d: f64| {
+                let mut p = x;
+                p[k] += d;
+                r_at(&p)
+            };
+            &r_inv * (at(h) - at(-h)) / (2.0 * h)
+        })
+        .collect();
+    let g = DMatrix::from_fn(n_obs, 4, |j, k| rows[j].df_deta[k]);
+    let mean = g.tr_mul(&(&r_inv * &g)) + &params.omega.inv;
+    let want: Vec<Vec<f64>> = (0..4)
+        .map(|k| (0..4).map(|l| mean[(k, l)] + 0.5 * (&dr[k] * &dr[l]).trace()).collect())
+        .collect();
+    let gap = worst_gap(&want, m.as_slice());
+    eprintln!("dense with a filter: {gap:.1e}, its share {p_share:.2}");
+    assert!(gap < 1e-6);
+}
+
+/// Only a search with the metric scores its full steps with the pass that also yields the
+/// gradient: a plain one rejects many of them, and those gradients would be thrown away.
+/// Mutation: pass `prime` on unconditionally -> red.
+#[test]
+fn a_plain_search_scores_its_steps_by_value() {
+    let f = |x: &[f64]| 0.5 * (x[0] * x[0] + 9.0 * x[1] * x[1]);
+    let grad = |x: &[f64]| vec![x[0], 9.0 * x[1]];
+    let prior = [1.0, 0.0, 0.0, 1.0];
+    let metric = |_: &[f64], h: &mut [f64]| {
+        h.copy_from_slice(&[1.0, 0.0, 0.0, 9.0]);
+        Some(&prior[..])
+    };
+    let primed = |metric: Option<&MetricFn<'_>>| {
+        let calls = std::cell::Cell::new(0);
+        let prime = |x: &[f64]| {
+            calls.set(calls.get() + 1);
+            Some(f(x))
+        };
+        let mut x = [1.0, 1.0];
+        let never = |_: &[f64]| false;
+        inner_minimize_with_grad(
+            &f,
+            Some(&prime),
+            &grad,
+            &mut x,
+            2,
+            50,
+            1e-8,
+            None,
+            None,
+            None,
+            &never,
+            false,
+            false,
+            metric,
+        );
+        assert!(x.iter().all(|v| v.abs() < 1e-6), "{x:?}");
+        calls.get()
+    };
+    assert_eq!(primed(None), 0);
+    assert!(primed(Some(&metric)) > 0);
+}
+
+/// The worst entry of the lower triangle of `m` (column-major) off `want`, over the largest of `m`.
+fn worst_gap(want: &[Vec<f64>], m: &[f64]) -> f64 {
+    let n = want.len();
+    // nan-ok: a NaN entry of `m` fails its own gap below
+    let scale = m.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
+    let mut worst = 0.0_f64;
+    for j in 0..n {
+        for i in j..n {
+            let d = (want[i][j] - m[j * n + i]).abs() / scale;
+            assert!(d.is_finite(), "entry ({i}, {j})");
+            worst = worst.max(d);
+        }
+    }
+    worst
+}
+
+/// The metric is not served where a random effect moves a dose time, whose crossing of an
+/// observation is a kink of the objective, and is where it moves only what the dose carries.
+/// Mutation: each clause of `random_effect_moves_a_dose_time` -> its row.
+#[test]
+fn a_dose_time_with_a_random_effect_takes_no_metric() {
+    let cf = |p: &str, bind: &str| {
+        format!(
+            "[parameters]\n  theta TVX(0.8, 0.01, 10.0)\n  omega ETA_X ~ 0.09\n  sigma PROP ~ 0.1 (sd)\n\
+             [individual_parameters]\n  CL = 1.0\n  V = 10.0\n  KA = 1.0\n  {p}\n\
+             [structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA{bind})\n\
+             [error_model]\n  DV ~ proportional(PROP)\n"
+        )
+    };
+    let ode = |p: &str, input: &str| {
+        format!(
+            "[parameters]\n  theta TVX(0.8, 0.01, 10.0)\n  omega ETA_X ~ 0.09\n  sigma PROP ~ 0.1 (sd)\n\
+             [individual_parameters]\n  CL = 1.0\n  V = 10.0\n  CV = 0.3\n  {p}\n\
+             [structural_model]\n  ode(states=[central])\n\
+             [odes]\n  d/dt(central) = {input} - CL/V*central\n[scaling]\n  y = central/V\n\
+             [error_model]\n  DV ~ proportional(PROP)\n"
+        )
+    };
+    let x = "TVX * exp(ETA_X)";
+    let bolus = crate::types::DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
+    let infusion = crate::types::DoseEvent::new(0.0, 100.0, 1, 50.0, false, 0.0);
+    let mut coded = bolus.clone();
+    coded.rate_mode = crate::types::RateMode::ModeledDuration;
+    let mut s = load("warfarin", "warfarin").population.subjects.swap_remove(0);
+    for (what, src, dose, moved) in [
+        ("a lag", cf(&format!("LAGTIME = {x}"), ", lagtime=LAGTIME"), &bolus, true),
+        (
+            "a lag through another",
+            cf(&format!("Z = {x}\n  L = Z + 0.1"), ", lagtime=L"),
+            &bolus,
+            true,
+        ),
+        ("a lag without one", cf(&format!("L = TVX\n  Z = {x}"), ", lagtime=L"), &bolus, false),
+        ("an indexed lag", ode(&format!("ALAG1 = {x}"), "0"), &bolus, true),
+        ("a modeled duration", ode(&format!("D1 = {x}"), "0"), &coded, true),
+        ("its parameter on a bolus", ode(&format!("D1 = {x}"), "0"), &bolus, false),
+        ("the F of an infusion", ode(&format!("F1 = {x}"), "0"), &infusion, true),
+        ("the F of a bolus", ode(&format!("F1 = {x}"), "0"), &bolus, false),
+        ("the bare F of an infusion", cf(&format!("F = {x}"), ", f=F"), &infusion, true),
+        ("a zero-order window", ode(&format!("DUR = {x}"), "zero_order(dur=DUR)"), &bolus, true),
+        (
+            "a route's lag",
+            ode(&format!("L = {x}\n  MAT = 1.0"), "igd(mat=MAT, cv2=CV, lag=L)"),
+            &bolus,
+            true,
+        ),
+        ("a density's shape", ode(&format!("MAT = {x}"), "igd(mat=MAT, cv2=CV)"), &bolus, false),
+    ] {
+        let model = crate::parser::model_parser::parse_model_string(&src)
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        s.doses = vec![dose.clone()];
+        assert_eq!(model.random_effect_moves_a_dose_time(&s), moved, "{what}");
+        let kick = crate::types::InnerKick::default();
+        assert_eq!(serves_metric(&model, &s, true, kick), !moved, "{what}");
+    }
 }
 
 /// The two searches end at the same mode, the structured one on fewer gradients.

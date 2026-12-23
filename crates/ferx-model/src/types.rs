@@ -5883,6 +5883,8 @@ pub struct CompiledModel {
     /// closed-form model has no stall stop; [`FitOptions::inner_kick`] turns it on everywhere). `[odes]` switches and η-moved event
     /// times are kinks it does not detect.
     pub prediction_has_kink: bool,
+    /// The individual parameters ([`Self::indiv_param_names`]) that read a random effect.
+    pub eta_params: Vec<usize>,
     /// Per-ETA transformation metadata derived from the `[individual_parameters]`
     /// expressions at parse time. Length ≤ n_eta (only ETAs whose expression was
     /// classified are present). Forwarded into `FitResult`.
@@ -6976,6 +6978,36 @@ impl CompiledModel {
     /// `a_conditional_lag_separates_records_like_a_plain_one`).
     pub fn has_lagtime(&self) -> bool {
         self.routes_lag_slot() || self.has_indexed_dose_attr(DoseAttr::Lag, None)
+    }
+
+    /// Whether a random effect moves a dose time of `subject`: an absorption lag (a route's
+    /// included), a zero-order window, or an infusion's end (a modeled duration or rate, or the
+    /// bioavailability of a given rate). The prediction has a kink where such a time crosses an
+    /// observation, so the subject's objective has one in `η`.
+    pub fn random_effect_moves_a_dose_time(&self, subject: &Subject) -> bool {
+        let reads = |slot: usize| {
+            self.eta_params.iter().any(|&i| self.pk_indices.get(i).copied().unwrap_or(i) == slot)
+        };
+        let infused =
+            subject.doses.iter().any(|d| d.rate > 0.0 || !matches!(d.rate_mode, RateMode::Fixed));
+        // By name: on an analytical model `D{n}` has no slot of its own.
+        let named = self.eta_params.iter().any(|&i| {
+            match DoseAttr::from_indexed_name(&self.indiv_param_names[i]) {
+                Some((DoseAttr::Lag, _)) => true,
+                Some(_) => infused,
+                None => false,
+            }
+        });
+        named
+            || (self.routes_lag_slot() && reads(PK_IDX_LAGTIME))
+            || (infused && self.routes_slot(PK_IDX_F) && reads(PK_IDX_F))
+            || self.ode_spec.as_ref().is_some_and(|o| {
+                o.input_rate.iter().any(|f| {
+                    let window = matches!(f.kind, crate::pk::absorption::InputRateKind::ZeroOrder);
+                    f.lag_slot.is_some_and(reads)
+                        || (window && f.arg_slots.iter().any(|&s| reads(s)))
+                })
+            })
     }
 
     /// [`Self::has_lagtime`], or a per-route `lag=` that `SS=1` doses into a pure zero-order

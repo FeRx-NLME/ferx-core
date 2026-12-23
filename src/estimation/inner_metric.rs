@@ -10,7 +10,7 @@
 //! positive definite whenever `sᵀy > 0`.
 
 use super::inner_optimizer::RUNAWAY_EBE_MAHA_PER_ETA;
-use crate::sens::focei_kernel::{focei_htilde, LikCtx, OmegaT, ParT};
+use crate::sens::focei_kernel::OmegaT;
 use crate::sens::provider::ObsGrad;
 use crate::stats::eta_density::EtaDensity;
 use crate::types::{CompiledModel, ModelParameters, Subject};
@@ -179,7 +179,10 @@ pub(super) struct GaussNewton<'a> {
 impl GaussNewton<'_> {
     /// `M(eta)` into the lower triangle of `h`, from the gradient pass's rows there (an SDE
     /// filter's variance rows after the predictions'). `false` where a row is not usable.
-    pub(super) fn metric(&self, eta: &[f64], rows: &[ObsGrad], h: &mut [f64]) -> bool {
+    /// `dense_m`: the pass's data part under a cross-row residual covariance.
+    pub(super) fn metric(
+        &self, eta: &[f64], rows: &[ObsGrad], dense_m: &[f64], h: &mut [f64],
+    ) -> bool {
         let (n, n_obs) = (eta.len(), self.subject.observations.len());
         if h.len() != n * n || self.prior_inv.len() != n * n || rows.len() < n_obs {
             return false;
@@ -187,13 +190,15 @@ impl GaussNewton<'_> {
         if rows.iter().any(|r| r.df_deta.len() != n) {
             return false;
         }
-        if self.model.residual_cov_at(self.params).is_dense() {
-            return self.dense(eta, rows, h);
+        if !dense_m.is_empty() {
+            h.copy_from_slice(self.prior_inv);
+            h.iter_mut().zip(dense_m).for_each(|(h, m)| *h += m);
+            return dense_m.len() == h.len() && self.densities(eta, h);
         }
         let sigma = &self.params.sigma.values;
         let (preds, p_rows) = rows.split_at(n_obs);
         let m3 = matches!(self.model.bloq_in_force(), crate::types::BloqMethod::M3);
-        let ruv = self.model.residual_error_eta;
+        let ruv = self.model.residual_error_eta.filter(|_| self.frozen.is_none());
         let scale = if ruv.is_some() { self.model.residual_var_scale(eta) } else { 1.0 };
         let frem = crate::stats::likelihood::build_frem_r_override(
             self.model.frem_config.as_ref(),
@@ -254,26 +259,6 @@ impl GaussNewton<'_> {
         }
         crate::scratch::give(dv);
         ok && self.densities(eta, h)
-    }
-
-    /// `M` under a cross-row residual covariance: FOCEI's own `H̃`, prior and densities included.
-    fn dense(&self, eta: &[f64], rows: &[ObsGrad], h: &mut [f64]) -> bool {
-        let n = eta.len();
-        let (model, subject, params) = (self.model, self.subject, self.params);
-        let chol = crate::sens::ode_provider::adjoint::stacked_chol(model, subject, params, n);
-        let Some(omega) = OmegaT::from_chol_cached(chol) else { return false };
-        let f: Vec<f64> = rows.iter().map(|r| r.f).collect();
-        let g: Vec<Vec<f64>> = rows.iter().map(|r| r.df_deta.clone()).collect();
-        let p = ParT::of_with_omega(model, subject, params, omega);
-        let Some(ht) = focei_htilde(&LikCtx::new(model, subject, params), &f, &g, eta, &p) else {
-            return false;
-        };
-        for j in 0..n {
-            for i in j..n {
-                h[j * n + i] = ht[i][j];
-            }
-        }
-        true
     }
 
     /// The curvature of the random effects' densities, where they are not normal. It is no

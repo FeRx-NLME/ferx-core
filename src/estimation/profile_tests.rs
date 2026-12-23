@@ -1428,7 +1428,8 @@ const LOOSE_FTOL: f64 = 1e-3;
 /// and four legs gaining 0.125, 6.9e-4, 2.2e-4, 6.8e-5 end 1.44e-5 above, also on the cap.
 #[test]
 fn a_profiled_bobyqa_fit_polishes_its_tolerance_stop() {
-    // The fixture's premise is a plain BFGS search's trajectory.
+    // BOBYQA meets its leg cap at a point that moves with every last bit (the figures above); on the
+    // structured search it is 1.6e-4 above, over the bound measured for a plain one.
     let _plain = crate::estimation::inner_optimizer::plain_metric();
     let p = prep(F2, F2_DATA, Some(2), |t| t);
     let base = FitOptions { run_covariance_step: false, ..options(&p) };
@@ -3212,7 +3213,7 @@ fn a_level_that_log_packs_gets_the_exact_adjoint_gradient_and_matrix() {
 /// too but the solve itself cannot converge.
 #[test]
 fn a_subject_off_its_mode_takes_the_resolved_level_gradient() {
-    // The fixture's premise is a plain BFGS search's trajectory.
+    // The subjects off their mode are a plain search's: the structured one leaves none.
     let _plain = crate::estimation::inner_optimizer::plain_metric();
     let p = prep(F2, F2_DATA, Some(3), |t| t);
     let layout = layout_of(&p);
@@ -4532,7 +4533,7 @@ fn cov_step(p: &crate::api::PreparedRun, o: &FitOptions) -> (CovStepOutcome, usi
 #[test]
 fn a_subject_off_its_mode_takes_the_resolved_level_blocks() {
     on_fit_pool(|| {
-        // The fixture's premise is a plain BFGS search's trajectory.
+        // The subject off its mode is a plain search's: the structured one leaves none.
         let _plain = crate::estimation::inner_optimizer::plain_metric();
         let p = prep(F2, F2_DATA, Some(2), |t| t);
         let layout = layout_of(&p);
@@ -4565,7 +4566,7 @@ fn a_subject_off_its_mode_takes_the_resolved_level_blocks() {
 #[test]
 fn an_off_mode_subject_below_min_obs_is_not_reported() {
     on_fit_pool(|| {
-        // The fixture's premise is a plain BFGS search's trajectory.
+        // The subject off its mode is a plain search's: the structured one leaves none.
         let _plain = crate::estimation::inner_optimizer::plain_metric();
         let p = prep(F2, F2_DATA, Some(2), |t| t);
         let layout = layout_of(&p);
@@ -5081,6 +5082,8 @@ fn certified_and_short_gaps(p: &crate::api::PreparedRun, short_maxiter: usize) -
 /// declines.
 #[test]
 fn a_certified_fallback_takes_the_adjoint_level_gradient() {
+    // The straddle's solve stops short on a plain search; three structured steps end 4e-5 SE off.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     let (f2, f2_short) = certified_and_short_gaps(&prep(F2, F2_DATA, Some(3), |t| t), 2);
     let (nested, nested_short) =
         certified_and_short_gaps(&scored(prep(NESTED, NESTED_DATA, None, nested_corr)), 3);
@@ -6207,7 +6210,7 @@ fn escape_floor_holds_a_profiled_fit_against_its_start() {
 /// `inner_maxiter = 3` the cold start is accepted with no re-solve.
 #[test]
 fn a_profiled_fit_pushed_off_a_rejected_start_is_not_converged() {
-    // The fixture's premise is a plain BFGS search's trajectory.
+    // The rejected start is a plain search's: the structured one converges both subjects there.
     let _plain = crate::estimation::inner_optimizer::plain_metric();
     let p = prep(F2, F2_DATA, Some(2), |t| t);
     let opts_at = |inner_maxiter: usize| {

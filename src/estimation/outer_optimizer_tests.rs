@@ -10462,7 +10462,7 @@ fn an_absorbed_cold_incumbent_is_not_displaced_by_a_point_between_the_two() {
 /// reaches the absorb arm; without it the arm is covered only by the slow A/B below.
 #[test]
 fn the_basin_probe_absorbs_two_switched_subjects_of_ten() {
-    // The fixture's premise is a plain BFGS search's trajectory.
+    // The two trapped subjects are a plain search's: the structured one traps none here.
     let _plain = crate::estimation::inner_optimizer::plain_metric();
     use crate::parser::model_parser::parse_full_model;
     use crate::read_nonmem_csv;
@@ -10526,10 +10526,11 @@ fn the_basin_probe_absorbs_two_switched_subjects_of_ten() {
 
 /// The absorb arm end to end (#2600), as an A/B on one fit: the full 200-subject
 /// Michaelis–Menten population of `tests/ebe_basin_shift.rs`, warm-start predictor off (the
-/// trap is the unpredicted start's), once at the shipped share and once with the share
+/// trap is the unpredicted start's), once at a share one
+/// subject exceeds and once with the share
 /// raised so the same probe absorbs.
 ///
-/// At the shipped 1 % the probe at the 32nd evaluation finds a few of 200 subjects in a lower
+/// At 0.1 % the probe at the 32nd evaluation finds a few of 200 subjects in a lower
 /// cold mode and restarts, as under #2093. Raised to 5 %, the same probe absorbs those modes
 /// and the leg continues on its own L-BFGS memory. The arm under test must reach the restart
 /// arm's optimum with no basin-shift restart filed, and pass its own end-of-leg check
@@ -10574,7 +10575,7 @@ fn a_handful_of_switched_subjects_is_absorbed_into_the_running_leg() {
         let decisions = BASIN_PROBE_DECISIONS.with(|d| d.borrow_mut().split_off(0));
         (r, decisions, NLOPT_ATTEMPTS.with(|c| c.get()))
     };
-    let (restart, restart_probes, restart_attempts) = run(None);
+    let (restart, restart_probes, restart_attempts) = run(Some(0.001));
     let (absorb, absorb_probes, absorb_attempts) = run(Some(0.05));
     eprintln!(
         "restart arm: OFV {:.6} converged {} evals {} attempts {restart_attempts} probes \
@@ -10589,14 +10590,14 @@ fn a_handful_of_switched_subjects_is_absorbed_into_the_running_leg() {
     );
     let restarted =
         |r: &OuterResult| r.warnings.iter().any(|w| w.contains("resumed from the best point seen"));
-    // The straddle: both arms see the same probe, a switched share between 1 % and 5 %.
+    // The straddle: both arms see the same probe, a switched share between 0.1 % and 5 %.
     let first = |p: &[(f64, Option<usize>)]| p.first().and_then(|d| d.1);
     assert!(
-        first(&restart_probes).is_some_and(|k| (2..10).contains(&k)),
-        "the shipped arm's probe must see 1–5 % of 200 switch: {restart_probes:?}"
+        first(&restart_probes).is_some_and(|k| (1..10).contains(&k)),
+        "the restart arm's probe must see 0.1–5 % of 200 switch: {restart_probes:?}"
     );
     assert_eq!(first(&restart_probes), first(&absorb_probes));
-    assert!(restarted(&restart), "at 1 % the probe restarts");
+    assert!(restarted(&restart), "at 0.1 % the probe restarts");
     assert!(!restarted(&absorb), "at 5 % the probe absorbs: {:?}", absorb.warnings);
     assert!(absorb.converged, "the absorbing leg reaches its own stop");
     assert!(absorb.ofv.is_finite() && restart.ofv.is_finite());
@@ -14367,7 +14368,7 @@ fn with_verify_leg<R>(on: bool, f: impl FnOnce() -> R) -> (R, Vec<UnprofiledLeg>
 /// (below NONMEM's value: the loose-tolerance objective is not NONMEM's to 1e-5), Linux x86_64.
 #[test]
 fn a_stuck_unprofiled_stop_is_verified_into_the_band() {
-    // The fixture's premise is a plain BFGS search's trajectory.
+    // The stuck first stop is a plain search's: on the structured one the leg gains 2.7e-7 only.
     let _plain = crate::estimation::inner_optimizer::plain_metric();
     let (prep, nm) = a2_unprofiled();
     let mut init = prep.init_params.clone();
@@ -14433,7 +14434,8 @@ fn a_stuck_unprofiled_stop_is_verified_into_the_band() {
 /// leg and +3.430e-6 without.
 #[test]
 fn an_unprofiled_leg_ranks_its_own_incumbent() {
-    // The fixture's premise is a plain BFGS search's trajectory.
+    // The grid holds a start that stops short under a plain search; under the structured one
+    // every fit ends 2.0e-6 to 2.3e-6 above NONMEM, with the leg or without.
     let _plain = crate::estimation::inner_optimizer::plain_metric();
     let (prep, nm) = a2_unprofiled();
     let opts = FitOptions {
@@ -14889,7 +14891,7 @@ mod above_start {
     /// `start_eval: None` publishes `None`; with the leg's own start, its converged OFV.
     #[test]
     fn an_adopted_restart_in_optimize_nlopt_publishes_the_first_legs_start() {
-        // The fixture's premise is a plain BFGS search's trajectory.
+        // The adopted restart follows a plain search's trap; the structured one restarts nothing here.
         let _plain = crate::estimation::inner_optimizer::plain_metric();
         let (model, pop, opts) = one_cpt_iv();
         let first = run_once(&model, &pop, &opts, None, None);
@@ -16700,7 +16702,7 @@ fn the_reported_covariance_step_reproduces_the_inline_one() {
 /// any fit runs.
 #[test]
 fn a_restarted_fit_runs_one_covariance_step() {
-    // The fixture's premise is a plain BFGS search's trajectory.
+    // The trap that restarts the fit is a plain search's; the structured one falls in none here.
     let _plain = crate::estimation::inner_optimizer::plain_metric();
     use crate::parser::model_parser::parse_full_model;
     use crate::read_nonmem_csv;
@@ -17213,7 +17215,7 @@ mod start_warm_rescore {
     /// `n_unconverged` reads 6.
     #[test]
     fn a_start_still_rejected_warm_keeps_its_cold_solve() {
-        // The fixture's premise is a plain BFGS search's trajectory.
+        // The unconverged count pinned below is a plain search's (28 on the structured one).
         let _plain = crate::estimation::inner_optimizer::plain_metric();
         let (start, _) = run(2);
         assert!(start.guard_rejected, "{start:?}");
@@ -17975,7 +17977,8 @@ const MIXTURE_FIXTURES: &[(&str, &str, Option<&str>)] = &[
 /// the fit; the straddle is two tests down. Since #3153 a mixture's first leg takes the
 /// opening-step cap too (it never did: the mixture gradient does not count in `n_grad_evals`),
 /// and on `mixture_iv` (Linux x86_64) the leg gains 1.9e-8 and the two fits differ by 1.7e-8, at
-/// 31 against 22 evaluations; the fit bound is 1e-7. It does not pin the per-class seed: clearing
+/// 31 against 22 evaluations. On the structured inner search the leg on `mixture_iv_iov` gains
+/// 2.1e-7; the fit bound is 1e-6. It does not pin the per-class seed: clearing
 /// `cached_etas_by_class` at the leg's start leaves it green, because a cold class solve
 /// reaches the same modes here.
 #[test]
@@ -18006,7 +18009,7 @@ fn a_mixture_stop_gets_one_verification_leg() {
             on.n_iterations,
             off.n_iterations
         );
-        assert!((on.ofv - off.ofv).abs() < 1e-7, "{csv}: {} vs {}", on.ofv, off.ofv);
+        assert!((on.ofv - off.ofv).abs() < 1e-6, "{csv}: {} vs {}", on.ofv, off.ofv);
     }
 }
 

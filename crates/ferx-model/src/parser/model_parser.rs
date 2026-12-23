@@ -6395,6 +6395,12 @@ pub fn parse_full_model_with(
         })
         .collect();
 
+    let eta_params: Vec<usize> = {
+        let mut assigns = Vec::new();
+        assignments(&indiv_stmts, &mut assigns);
+        let eta = eta_tainted_names(&assigns, None);
+        (0..indiv_var_names.len()).filter(|&i| eta.contains(&indiv_var_names[i].as_str())).collect()
+    };
     let pk_idx_f64: Vec<f64> = pk_indices.iter().map(|&i| i as f64).collect();
     // sel_flat is n_tv × n_eta (BSV etas only). Kappa columns are intentionally
     // absent — the AD path reads BSV gradients only; when n_kappa > 0 the inner
@@ -6719,6 +6725,7 @@ pub fn parse_full_model_with(
             .collect(), // more pushed below
         has_conditional_eta_params: false,
         prediction_has_kink,
+        eta_params,
         eta_param_info,
         kappa_param_types,
         kappa_distributions,

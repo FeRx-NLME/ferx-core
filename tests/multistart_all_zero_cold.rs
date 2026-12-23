@@ -89,6 +89,8 @@ fn run(inner_restarts: usize) -> FitResult {
     .expect("the fixture model parses");
     let mut opts = parsed.fit_options;
     opts.verbose = false;
+    // The default search leaves the twin by itself; the fixture is about the multi-start.
+    opts.inner_optimizer = ferx_core::InnerOptimizer::Lbfgs;
     fit(&parsed.model, &pop, &parsed.model.default_params, &opts).expect("the fit runs")
 }
 

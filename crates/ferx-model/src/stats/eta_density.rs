@@ -1093,7 +1093,7 @@ pub fn subject_groups<'a>(
     model: &'a crate::types::CompiledModel, subject: &crate::types::Subject,
 ) -> std::borrow::Cow<'a, [EtaDensity]> {
     let layout = (!model.kappa_densities.is_empty())
-        .then(|| crate::stats::stacked_layout::StackedLayout::sens_of(model, subject))
+        .then(|| crate::stats::stacked_layout::StackedLayout::sens_of_cached(model, subject))
         .flatten();
     match layout {
         Some(l) => std::borrow::Cow::Owned(layout_groups(model, &l.kappa_blocks())),
