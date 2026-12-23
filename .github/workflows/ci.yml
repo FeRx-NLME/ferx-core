@@ -103,7 +103,7 @@ jobs:
       # Every shard reports, like `--no-fail-fast` within one.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4, 5, 6]
     # Not in the merge queue: the tests already ran on the PR (#2042, see `on:`).
     if: github.event_name != 'merge_group'
     steps:
@@ -530,7 +530,7 @@ jobs:
       # Every shard reports, like `--no-fail-fast` within one.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4, 5, 6]
     # PRs *and* pushes to `main`. The `push` half matters: the removed `Test` job
     # had no `if:` and so ran on main pushes, and this is now the only job that
     # executes the base suite — without `push` a merge commit would run no tests

@@ -112,8 +112,13 @@ fn check_plan(suite: &str, unit: &[&str], expected: &[String], n: usize, p: usiz
     let mut seen: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut parts = Vec::new();
     let mut docs = Vec::new();
+    let mut own = Vec::new();
     for k in 1..=n {
         for inv in invocations(suite, k, n, p) {
+            if inv == ["-p", "ferx-model", "--lib"] {
+                own.push(k);
+                continue;
+            }
             if inv == ["--doc"] {
                 docs.push(k);
                 continue;
@@ -151,6 +156,13 @@ fn check_plan(suite: &str, unit: &[&str], expected: &[String], n: usize, p: usiz
         if suite == "slow" { vec![1] } else { vec![] },
         "{tag}: the doc tests must run exactly once in `slow`, and never elsewhere"
     );
+
+    // ferx-model's unit tests: once, unfiltered, on the last shard, and nothing else there
+    // (its own compile is what that shard is for).
+    assert_eq!(own, if suite == "endpoints" { vec![n] } else { vec![] }, "{tag}: ferx-model");
+    if suite == "endpoints" && n > 1 {
+        assert_eq!(invocations(suite, n, n, p).len(), 1, "{tag}: the ferx-model shard is shared");
+    }
 
     let missing: Vec<_> = expected.iter().filter(|t| !seen.contains_key(*t)).collect();
     assert!(missing.is_empty(), "{tag}: test binaries no shard runs: {missing:?}");
@@ -233,8 +245,8 @@ fn the_endpoint_shards_run_every_listed_test_exactly_once() {
     let listed = endpoint_list();
     assert!(listed.len() > 10, "tools/ci-endpoint-tests.txt lists only {listed:?}");
     for n in 1..=6 {
-        for p in 1..=n {
-            check_plan("endpoints", &["--lib"], &listed, n, p);
+        for p in 1..=(n - 1).max(1) {
+            check_plan("endpoints", &["-p", "ferx-core", "--lib"], &listed, n, p);
         }
     }
 }
@@ -1513,10 +1525,11 @@ fn unselected_build_args_run_both_engine_crates() {
     let calls: Vec<String> =
         std::fs::read_to_string(&log).unwrap().lines().map(str::to_owned).collect();
     assert!(calls.len() >= 2, "a unit invocation and the report: {calls:#?}");
+    let both = " -p ferx-core -p ferx-model --no-default-features ";
     for call in &calls {
-        assert!(
-            call.contains(" -p ferx-core -p ferx-model --no-default-features "),
-            "`{call}` does not select both engine crates"
-        );
+        // A unit invocation names one crate and builds only that one.
+        let unit = call.ends_with(" -p ferx-core --lib") || call.ends_with(" -p ferx-model --lib");
+        assert_eq!(call.contains(both), !unit, "`{call}` selects the wrong engine crates");
     }
+    assert!(calls.last().unwrap().contains(both), "the report covers both: {calls:#?}");
 }

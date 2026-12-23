@@ -466,9 +466,11 @@ fn the_weights_refresh_averages_three_runs_that_contain_the_last_weights_change(
             std::fs::read_to_string(out_dir.join(format!("ci-test-weights-{suite}.txt"))).unwrap();
         assert!(w.contains("green `main` runs 1, 2, 3"), "{w}");
         let body: Vec<&str> = w.lines().filter(|l| !l.starts_with('#')).collect();
-        assert!(body.contains(&"693 <unit>"), "{w}");
         assert!(body.contains(&"32 agq"), "{w}");
-        assert!(body.iter().any(|l| l.ends_with(" lib:estimation::agq")), "{w}");
+        // The bundle is `ferx_core`'s, whose unit tests only `endpoints` runs.
+        let unit = suite == "endpoints";
+        assert_eq!(body.contains(&"693 <unit>"), unit, "{w}");
+        assert_eq!(body.iter().any(|l| l.ends_with(" lib:estimation::agq")), unit, "{w}");
     }
 }
 
