@@ -1186,11 +1186,8 @@ fn preflight_is_executable_and_lists_every_group() {
         // dropping it would leave those guards exactly as dead as they are in
         // every release-profile job.
         ("debug-assertions", 2),
-        // #1293: one line, `--lib` on the `ci,markov,nn` union. Deliberately not a
-        // matrix like its guards-on twin above — this lane exists to exercise
-        // release semantics, and the union of the production cfgs is enough for
-        // that, where the twin needs both sets because it is chasing guards that
-        // live inside feature-gated modules.
+        // #1293: one line, `--lib` on the default features. Deliberately not a matrix
+        // like its guards-on twin above: the endpoints job runs `ci,markov,nn`.
         ("release-semantics", 1),
         // #3187: tools/no-search-tree.sh · cargo test -p ferx-cli without search.
         ("no-search", 2),

@@ -50,8 +50,9 @@ list (checked against `cargo metadata`), never from the weights file, so a new
 test file is always run: with no weight it is scheduled at DEFAULT_WEIGHT. Stale
 weights only unbalance the shards; they can never drop a test.
 
-`run` executes every cargo-llvm-cov invocation of the shard with `--no-report`,
-then writes the lcov file with `--no-run`. Both halves of that matter, and both
+`run` executes every cargo-llvm-cov invocation of the shard with `--no-report`, which
+builds the binaries and queues them; `ci-test-runner.py` then runs the queue, one process
+per CPU, and a last call writes the lcov file with `--no-run`. Both halves of that matter, and both
 were measured (cargo-llvm-cov 0.8): an invocation WITHOUT `--no-report` deletes
 the profiles of the invocations before it, and the `report` subcommand takes no
 `--workspace`, so it silently drops every `crates/*` source from the report.
@@ -70,6 +71,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import date
 from pathlib import Path
@@ -85,11 +87,24 @@ DEFAULT_WEIGHT = 3.0
 # integration-only shards in 3m34s-5m13s.
 LIB_HARNESS_COMPILE = 300.0
 UNIT = "<unit>"  # the whole unit-test bundle's wall time
+OWN_UNIT = "ferx_model[unit]"  # the bundle of a suite's `own` shard, kept out of UNIT
 LIB = "lib:"  # prefix of a per-module unit-test weight (summed test seconds)
+TEST = "test:"  # prefix of one unit test's seconds, which order `ci-test-runner.py`'s queue
+TEST_WEIGHT_MIN = 10.0
+RUNNER = ROOT / "tools" / "ci-test-runner.py"
 SLOW_NN_TESTS = ROOT / "tools" / "slow-nn-tests.txt"
 SUITES = {
-    "core": {"unit": ["--lib", "--bins"]},
-    "endpoints": {"unit": ["--lib"]},
+    # The engine crates' unit tests run in `endpoints` only: its features are a superset,
+    # and all but five of them ran in both suites (41-68 of its 46-73 min of test time).
+    # `harness`: leaving ferx-core out drops its dev-dependency features, so cargo builds the
+    # engine a second time for the shard's integration binaries (150 s).
+    "core": {"unit": ["--exclude", "ferx-core", "--exclude", "ferx-model", "--lib", "--bins"],
+             "harness": 150.0},
+    # `own`: ferx-model's unit tests get the last shard to themselves. Their harness is the
+    # longest compile of the build (206 of 325 s) for 2 min of tests, and that shard
+    # needs no ferx-core at all.
+    "endpoints": {"unit": ["-p", "ferx-core", "--lib"], "own": ["-p", "ferx-model", "--lib"],
+                  "harness": 120.0},
     # `doc`: a bare `cargo test` also runs the doc tests, and `--doc` cannot share
     # an invocation with `--lib`. `exclude`: the packages the workflow's build args
     # `--exclude`; `run` refuses build args that disagree, so the target set the
@@ -113,7 +128,7 @@ BUDGET_LIMIT = 600.0
 BUDGET_ALLOW = Path(os.environ.get("CI_TEST_BUDGET_ALLOW",
                                    ROOT / "tools" / "ci-test-budget-allow.txt"))
 # A binary weighed at less than this says little about the runner's speed.
-SLOWDOWN_MIN_WEIGHT = 20.0
+SLOWDOWN_MIN_WEIGHT = 5.0
 # The largest runner slowdown allowed for: the widest spread measured (#3665).
 SLOWDOWN_MAX = 3.6
 GATE_RECIPE = ('add #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with '
@@ -290,17 +305,27 @@ def part_seconds(w, filters_by_part):
     return [unit * s / total for s in shares]
 
 
+def shared_shards(suite, n):
+    """How many shards the lib parts and binaries share: all but an `own` one."""
+    return n - 1 if "own" in SUITES[suite] and n > 1 else n
+
+
 def plan(suite, n, p):
-    if not 1 <= p <= n:
-        die(f"--lib-parts {p} is outside 1..{n}")
+    if not 1 <= p <= shared_shards(suite, n):
+        die(f"--lib-parts {p} is outside 1..{shared_shards(suite, n)}")
     w = load_weights(suite)
     filters = lib_parts(w, p)
     secs = part_seconds(w, filters)
     load = [0.0] * n
     for i in range(p):
-        load[i] = secs[i] + LIB_HARNESS_COMPILE
+        load[i] = secs[i] + SUITES[suite].get("harness", LIB_HARNESS_COMPILE)
     targets = [(t, w.get(t, DEFAULT_WEIGHT)) for t in test_targets(suite)]
-    binaries = lpt(targets, n, load)
+    shared = load[:shared_shards(suite, n)]
+    binaries = lpt(targets, len(shared), shared)
+    load[:len(shared)] = shared
+    if "own" in SUITES[suite]:
+        load[n - 1] += w.get(OWN_UNIT, DEFAULT_WEIGHT) + SUITES[suite]["harness"]
+        binaries += [[]] * (n - len(shared))
     return filters, binaries, load
 
 
@@ -319,6 +344,8 @@ def invocations(suite, k, n, p):
         else:
             rest = sorted(f for fs in filters[:-1] for f in fs)
             out.append(unit + ["--"] + [a for f in rest for a in ("--skip", f)])
+    if k == n and "own" in SUITES[suite]:
+        out.append(list(SUITES[suite]["own"]))
     if k == 1 and SUITES[suite].get("doc"):
         out.append(["--doc"])
     tests = [a for t in binaries[k - 1] for a in ("--test", t)]
@@ -338,6 +365,7 @@ def split_build(rest):
 
 
 ENGINE_CRATES = ["-p", "ferx-core", "-p", "ferx-model"]
+ENGINE_UNITS = ("ferx_core[unit]", OWN_UNIT)
 
 
 def with_engine_crates(build):
@@ -363,21 +391,34 @@ def run(suite, k, n, p, output, build):
     holds every binary's `finished in` against its weight. The phase times and
     the runner's CPUs go to the job summary, so a slow shard says whether it was
     the build, the tests, or the machine."""
-    build = with_engine_crates(build)
+    own_build, build = build, with_engine_crates(build)
     measured = {}  # binary key -> seconds, from its `test result:` line
     slow = SlowTests()
     phases = {"build": 0.0, "tests": 0.0, "report": 0.0}
     failed = []
     invs = invocations(suite, k, n, p)
+    tmp = tempfile.TemporaryDirectory()
+    queue = Path(tmp.name) / "queue"
+    queue.touch()
+    env, queued, ran = runner_env(queue), [], []
     for i, inv in enumerate(invs, 1):
         if "--" in inv:
             j = inv.index("--")
             targets, harness = inv[:j], inv[j:]
         else:
             targets, harness = inv, []
-        cmd = [CARGO, "llvm-cov", "--no-report", "--no-fail-fast", *build, *targets, *harness]
-        if timed_phases(cmd, f"invocation {i}/{len(invs)}", phases, measured, slow) != 0:
+        # An invocation that names its crate builds that one only.
+        sel = own_build if "-p" in targets else build
+        cmd = [CARGO, "llvm-cov", "--no-report", "--no-fail-fast", *sel, *targets, *harness]
+        if timed_phases(cmd, f"invocation {i}/{len(invs)}", phases, measured, slow, env,
+                        started=queued) != 0:
             failed.append(" ".join(targets))
+    if timed_phases([sys.executable, str(RUNNER), "drain", str(queue)],
+                    f"{len(queued)} binaries", phases, measured, slow, first="tests",
+                    started=ran) != 0:
+        failed.append("tests")
+    if sorted(ran) != sorted(queued):
+        failed.append(f"cargo started {len(queued)} binaries, the queue ran {len(ran)}")
     cmd = [CARGO, "llvm-cov", "--no-run", *build, "--lcov", "--output-path", output]
     print("::group::report: lcov export", flush=True)
     t0 = time.monotonic()
@@ -416,6 +457,7 @@ class SlowTests:
         self.notice = {}
         self.secs = {}
         self.spans = {}
+        self.exact = set()  # tests that reported their own seconds: alone on their CPU
 
     def feed(self, t, binary, line):
         m = SLOW_NOTICE.match(line)
@@ -429,6 +471,7 @@ class SlowTests:
         notice = self.notice.pop(key, None)
         if m.group(2) is not None:
             secs = float(m.group(2))
+            self.exact.add(key)
         elif notice is not None:
             secs = BUDGET_WARN + max(t - notice, 0.0)
         else:
@@ -446,6 +489,9 @@ class SlowTests:
         over a binary is the time any of them was running."""
         out = {}
         for key, (a, b) in self.spans.items():
+            if key in self.exact:
+                out[key] = b - a
+                continue
             cuts = sorted({x for (bin_, _), span in self.spans.items() if bin_ == key[0]
                            for x in span if a <= x <= b})
             share = 0.0
@@ -525,14 +571,14 @@ def budget_verdict(slow, slowdown, allow, dry=False):
     return over
 
 
-def timed_phases(cmd, label, phases, measured, slow=None):
+def timed_phases(cmd, label, phases, measured, slow=None, env=None, first="build", started=None):
     """`cmd` streamed into a `build` group up to cargo's `Finished` line and a
-    `tests` group after it, adding each phase's seconds to `phases`, each
+    `tests` group after it (from the start, with `first="tests"`), adding each phase's seconds to `phases`, each
     binary's `finished in` seconds to `measured` and each test over a minute to
-    `slow`. Returns the exit status."""
+    `slow`, and each binary started to `started`. Returns the exit status."""
     cur = [None]
-    t = [time.monotonic(), "build"]
-    print(f"::group::build: {label}", flush=True)
+    t = [time.monotonic(), first]
+    print(f"::group::{first}: {label}", flush=True)
 
     def on_line(line):
         if t[1] == "build" and FINISHED.match(line):
@@ -544,6 +590,8 @@ def timed_phases(cmd, label, phases, measured, slow=None):
         b = binary_of(line)
         if b is not None:
             cur[0] = b
+            if started is not None:
+                started.append(b)
             return
         if slow is not None:
             slow.feed(time.monotonic(), cur[0], line)
@@ -552,7 +600,7 @@ def timed_phases(cmd, label, phases, measured, slow=None):
             measured[cur[0]] = measured.get(cur[0], 0.0) + float(m.group(1))
             cur[0] = None
 
-    status = stream(cmd, on_line)
+    status = stream(cmd, on_line, env)
     phases[t[1]] += time.monotonic() - t[0]
     print("::endgroup::", flush=True)
     return status
@@ -577,7 +625,7 @@ def drift_warnings(suite, k, n, p, measured):
         if secs is not None and outgrew(secs, ref):
             out.append(f"{t} took {secs:.0f} s, over 3x its {ref:.0f} s weight + 120 s")
     if k <= p:
-        unit = sum(s for b, s in measured.items() if b.endswith("[unit]"))
+        unit = sum(s for b, s in measured.items() if b.endswith("[unit]") and b != OWN_UNIT)
         ref = part_seconds(w, filters)[k - 1]
         if outgrew(unit, ref):
             out.append(f"the unit tests (lib part {k}/{p}) took {unit:.0f} s, over 3x "
@@ -602,7 +650,7 @@ def shard_summary(suite, k, n, p, phases, drift, slow=None, slowdown=1.0):
     """The shard's phase times, its planned test seconds, its runner and its
     tests over BUDGET_WARN, printed and appended to the job summary."""
     _, _, load = plan(suite, n, p)
-    planned = load[k - 1] - (LIB_HARNESS_COMPILE if k <= p else 0.0)
+    planned = load[k - 1] - (SUITES[suite].get("harness", LIB_HARNESS_COMPILE) if k <= p else 0.0)
     lines = [
         f"### {suite} shard {k}/{n}",
         "",
@@ -681,14 +729,24 @@ def read_manifest(path):
     return rows
 
 
-def stream(cmd, on_line):
+def runner_env(queue):
+    """The environment of a coverage run: cargo hands each test binary to
+    `ci-test-runner.py`, which only appends it to `queue` for `run` to drain."""
+    host = next(line.split()[1] for line in subprocess.run(
+        ["rustc", "-vV"], stdout=subprocess.PIPE, text=True, check=True
+    ).stdout.splitlines() if line.startswith("host:"))
+    var = f"CARGO_TARGET_{host.upper().replace('-', '_')}_RUNNER"
+    return dict(os.environ, CI_TEST_QUEUE=str(queue), **{var: f"{sys.executable} {RUNNER}"})
+
+
+def stream(cmd, on_line, env=None):
     """Run `cmd` with stderr merged into stdout — one pipe, so cargo's `Running`
     line always precedes the output of the binary it starts — echoing every line
     to the log. Returns the exit status."""
     print("+ " + " ".join(cmd), flush=True)
     proc = subprocess.Popen(
         cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, errors="replace", bufsize=1,
+        text=True, errors="replace", bufsize=1, env=env,
     )
     for raw in proc.stdout:
         sys.stdout.write(raw)
@@ -1077,9 +1135,10 @@ def check_nn(core_dir, nn_dir, list_path=SLOW_NN_TESTS):
 
 
 def module_of(test):
-    """File-level module of a unit test: the path before its first `tests` /
-    `*_tests` segment (`estimation::profile::tests::x` -> `estimation::profile`),
-    `lib_tests::x` -> `lib_tests`; ROOT_TESTS for a test at the crate root."""
+    """Test module of a unit test: the path up to and including its first `tests` /
+    `*_tests` segment (`estimation::profile::tests::x` -> `estimation::profile::tests`),
+    ROOT_TESTS for a test at the crate root. The segment stays in, so two test files of
+    one source file (`adjoint::tests`, `adjoint::phenomena_tests`) can run in two parts."""
     segs = test.split("::")
     if len(segs) == 1 or segs[0] == "tests":
         # A crate-root `tests::x` is no module worth a filter: `tests::` is a
@@ -1093,7 +1152,7 @@ def module_of(test):
     first = 1 if segs[0] == "model_tests" else 0
     for i, s in enumerate(segs):
         if i >= first and (s == "tests" or s.endswith("_tests")):
-            return "::".join(segs[: max(i, 1)])
+            return "::".join(segs[: i + 1])
     return "::".join(segs[:-1])
 
 
@@ -1132,7 +1191,9 @@ def weights_from_log(suite, log, threads=4, output=None):
     """`finished in Xs` per `Running` binary, plus per-module unit-test seconds."""
     w = {}
     mods = {}
+    tests = {}
     cur = None
+    seen_unit = False
     unit_lines = None
     t0 = None
     for line in Path(log).read_text(errors="replace").splitlines():
@@ -1142,6 +1203,13 @@ def weights_from_log(suite, log, threads=4, output=None):
         m = re.search(r"Running (unittests )?(\S+)", line)
         if m:
             cur = UNIT if m.group(1) else Path(m.group(2)).stem
+            if cur == UNIT:
+                bundle = binary_of(line[line.index("Running"):])
+                if "own" in SUITES[suite] and bundle == OWN_UNIT:
+                    cur = OWN_UNIT
+                elif "--exclude" in SUITES[suite]["unit"] and bundle in ENGINE_UNITS:
+                    cur = None  # a log from before the engine's unit tests left this suite
+                seen_unit = True
             unit_lines = [] if cur == UNIT else None
             t0 = stamp(line)
             continue
@@ -1157,9 +1225,10 @@ def weights_from_log(suite, log, threads=4, output=None):
                 for name, secs in unit_test_seconds(unit_lines, t0, threads).items():
                     key = module_of(name)
                     mods[key] = mods.get(key, 0.0) + secs
+                    tests[name] = tests.get(name, 0.0) + secs
             cur = None
             unit_lines = None
-    if UNIT not in w:
+    if not seen_unit:
         die(f"no unit-test timings in {log}; wrong log?")
     rows = sorted(w.items(), key=lambda kv: (-kv[1], kv[0]))
     head = (
@@ -1175,6 +1244,11 @@ def weights_from_log(suite, log, threads=4, output=None):
         f"{s:.0f} {LIB}{n}\n"
         for n, s in sorted(mods.items(), key=lambda kv: (-kv[1], kv[0]))
         if s >= 1.0
+    )
+    body += "".join(
+        f"{s:.0f} {TEST}{n}\n"
+        for n, s in sorted(tests.items(), key=lambda kv: (-kv[1], kv[0]))
+        if s >= TEST_WEIGHT_MIN
     )
     Path(output or weights_path(suite)).write_text(head + body)
 

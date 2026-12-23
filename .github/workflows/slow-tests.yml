@@ -179,7 +179,8 @@ jobs:
         # `survival` is included so the Phase 1 TTE Tier-3 tests
         # (`tests/tte_convergence.rs`, gated on BOTH `survival` and `slow-tests`)
         # actually execute here — the ci.yml `survival` job runs the TTE *smoke*
-        # tests but not the slow convergence/SSE fits.
+        # tests but not the slow convergence/SSE fits. `markov` turns it on, and is named
+        # because this is the only run of the CTMM tests with debug assertions off.
         #
         # `--workspace` with PACKAGE-QUALIFIED features (#1114): without
         # `--workspace` this builds the root `ferx-core` package only, so a
@@ -209,7 +210,7 @@ jobs:
           timeout --signal=INT --kill-after=2m ${{ matrix.leg == 'core' && '60m' || '95m' }} \
             python3 tools/ci-test-shard.py run slow ${{ matrix.shard }} ${{ strategy.job-total }} --lib-parts 1 --manifest manifest -- \
               --workspace --exclude docs-lint --exclude patterns-lint --no-default-features \
-              --features ${{ matrix.leg == 'core' && 'ferx-core/ci,ferx-core/survival,ferx-core/slow-tests,ferx-tools/slow-tests,ferx-search/slow-tests,ferx-cli/search' || 'ferx-core/ci,ferx-core/survival,ferx-core/nn,ferx-core/slow-tests,ferx-tools/slow-tests,ferx-search/slow-tests,ferx-cli/search' }} \
+              --features ${{ matrix.leg == 'core' && 'ferx-core/ci,ferx-core/markov,ferx-core/slow-tests,ferx-tools/slow-tests,ferx-search/slow-tests,ferx-cli/search' || 'ferx-core/ci,ferx-core/markov,ferx-core/nn,ferx-core/slow-tests,ferx-tools/slow-tests,ferx-search/slow-tests,ferx-cli/search' }} \
               --profile ci-test --no-fail-fast ${{ inputs.nocapture && '-- --nocapture' || '' }} \
             || { code=$?; \
                  if [ "$code" -eq 124 ]; then \
@@ -279,7 +280,7 @@ jobs:
           timeout --signal=INT --kill-after=2m 70m \
             python3 tools/ci-test-shard.py run slow-nn 1 1 --lib-parts 1 --list-all --manifest manifest -- \
               --workspace --exclude docs-lint --exclude patterns-lint --no-default-features \
-              --features ferx-core/ci,ferx-core/survival,ferx-core/nn,ferx-core/slow-tests,ferx-tools/slow-tests,ferx-search/slow-tests,ferx-cli/search \
+              --features ferx-core/ci,ferx-core/markov,ferx-core/nn,ferx-core/slow-tests,ferx-tools/slow-tests,ferx-search/slow-tests,ferx-cli/search \
               --profile ci-test --no-fail-fast ${{ inputs.nocapture && '-- --nocapture' || '' }} \
             || { code=$?; \
                  if [ "$code" -eq 124 ]; then \

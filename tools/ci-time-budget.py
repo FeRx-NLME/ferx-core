@@ -62,7 +62,8 @@ SUITES = ("core", "endpoints")
 # A weights entry is news when it moves by more than this many seconds AND this
 # fraction of its old value: one runner differs from the next by up to 3.6x (#3665)
 # on single binaries, and averaging three runs takes most, not all, of that out.
-NOISE_SECS = 60.0
+# Seconds of the shard's wall time: a process's own over the runner's four CPUs.
+NOISE_SECS = 15.0
 NOISE_FRAC = 0.5
 THRESHOLD_MIN = 30.0
 # The open issue is closed once a run's slowest shard is under this share of the
@@ -234,7 +235,7 @@ def refresh_weights(count=3, summary=None, force=False, out_dir=None):
             Path(summary).write_text(f"## Shard weights refresh\n\n{msg}\n", encoding="utf-8")
         output(changed="false", result="skipped")
         return
-    shard_plan = {"core": (6, 3), "endpoints": (4, 4)}  # ci.yml's `plan` arguments
+    shard_plan = {"core": (5, 1), "endpoints": (7, 6)}  # ci.yml's `plan` arguments
     lines = ["## Shard weights refresh", "",
              "Runs: " + ", ".join(f"[{r['id']}]({r['html_url']})" for r, _ in runs), ""]
     changed = []
