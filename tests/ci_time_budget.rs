@@ -77,7 +77,7 @@ fn lone_test(bin: &str, test: &str, t: u32, secs: u32) -> Vec<String> {
     ]
 }
 
-/// Two integration binaries the core weights file weighs at 20 s or more, so they
+/// Two integration binaries the core weights file weighs at 5 s or more, so they
 /// count towards the runner's slowdown. Read from the file, which the weekly
 /// refresh rewrites.
 fn weighted_binaries() -> Vec<(String, f64)> {
@@ -88,10 +88,10 @@ fn weighted_binaries() -> Vec<(String, f64)> {
         .filter_map(|l| l.split_once(' '))
         .filter(|(_, n)| !n.starts_with("lib:") && !n.starts_with('<'))
         .map(|(s, n)| (n.replace('-', "_"), s.parse::<f64>().unwrap()))
-        .filter(|(_, s)| *s >= 20.0)
+        .filter(|(_, s)| *s >= 5.0)
         .take(2)
         .collect();
-    assert_eq!(out.len(), 2, "the core weights name fewer than two binaries of 20 s or more");
+    assert_eq!(out.len(), 2, "the core weights name fewer than two binaries of 5 s or more");
     out
 }
 
@@ -236,7 +236,7 @@ fn the_committed_allowlist_parses() {
     assert!(out.status.success(), "{}", text(&out));
 }
 
-/// `run` applies the budget to what it streams: a fake cargo reports one test at
+/// `run` applies the budget to what it streams: a fake cargo starts a binary that reports one test at
 /// 800 s (`--report-time` form). The shard fails, naming it; under
 /// `CI_TEST_BUDGET=dry-run` it passes with the same test as a warning.
 #[test]
@@ -245,25 +245,29 @@ fn run_fails_a_shard_over_the_budget_unless_dry() {
     let fake = dir.join("cargo");
     executable(
         &fake,
-        r#"#!/bin/sh
+        &r#"#!/bin/sh
 case "$*" in *--no-report*) ;; *) exit 0 ;; esac
 echo '    Finished `ci-cov` profile [optimized] target(s) in 1s'
 prev=; t=
 for a in "$@"; do [ "$prev" = "--test" ] && { t="$a"; break; }; prev="$a"; done
 if [ -n "$t" ]; then
-  echo "     Running tests/$t.rs (target/ci-cov/deps/$t-0123456789abcdef)"
-  echo 'test heavy_on_its_own ... ok <800.000s>'
-  echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 800.00s'
+  for d in crates/*; do [ -f "$d/tests/$t.rs" ] && cd "$d" && break; done # as cargo does
+  bin="DIR/$t-0123456789abcdef"
+  printf '#!/bin/sh\necho "test heavy_on_its_own ... ok <800.000s>"\necho "test result: ok. 1 passed; finished in 800.00s"\n' > "$bin"
+  chmod +x "$bin"
+  echo "     Running tests/$t.rs ($bin)"
+  $(env | sed -n 's/^CARGO_TARGET_.*_RUNNER=//p') "$bin"
 fi
 exit 0
-"#,
+"#
+        .replace("DIR", &dir.display().to_string()),
     );
     let empty = dir.join("empty.txt");
     std::fs::write(&empty, "").unwrap();
     let shard = |dry: bool| {
         let mut cmd = Command::new("python3");
         cmd.arg(repo_root().join("tools/ci-test-shard.py"))
-            .args(["run", "core", "1", "3", "--lib-parts", "2", "--output", "out.info"])
+            .args(["run", "core", "1", "3", "--lib-parts", "1", "--output", "out.info"])
             .args(["--", "--workspace", "--profile", "ci-cov"])
             .env("CI_TEST_SHARD_CARGO", &fake)
             .env("CI_TEST_BUDGET_ALLOW", &empty)
@@ -466,9 +470,11 @@ fn the_weights_refresh_averages_three_runs_that_contain_the_last_weights_change(
             std::fs::read_to_string(out_dir.join(format!("ci-test-weights-{suite}.txt"))).unwrap();
         assert!(w.contains("green `main` runs 1, 2, 3"), "{w}");
         let body: Vec<&str> = w.lines().filter(|l| !l.starts_with('#')).collect();
-        assert!(body.contains(&"693 <unit>"), "{w}");
         assert!(body.contains(&"32 agq"), "{w}");
-        assert!(body.iter().any(|l| l.ends_with(" lib:estimation::agq")), "{w}");
+        // The bundle is `ferx_core`'s, whose unit tests only `endpoints` runs.
+        let unit = suite == "endpoints";
+        assert_eq!(body.contains(&"693 <unit>"), unit, "{w}");
+        assert_eq!(body.iter().any(|l| l.ends_with(" lib:estimation::agq::tests")), unit, "{w}");
     }
 }
 
