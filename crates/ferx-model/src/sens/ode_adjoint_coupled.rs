@@ -59,19 +59,18 @@ pub(super) struct CoupledBar {
 }
 
 impl Coupled {
-    /// The coupling of the rows `keep` holds; a FREM row keeps its own variance alone.
+    /// The coupling of the rows `keep` holds. None is a FREM row: a model with those is refused a
+    /// covariance that couples rows (`E_BLOCK_SIGMA_FREM_UNSUPPORTED`, `E_RESIDUAL_CORRELATION_SCOPE`).
     pub fn new(ctx: &LikCtx, pv: &ParT<f64>, keep: impl Fn(usize) -> bool) -> Option<Self> {
         let n = ctx.n();
         let slots: Vec<Vec<(usize, f64)>> = (0..n).map(|j| ctx.loading_slots(j)).collect();
-        let couples = |j: usize| keep(j) && ctx.frem_row(j).is_none();
         let mut at = vec![0];
         for (j, s) in slots.iter().enumerate() {
-            let len = if couples(j) { 1 + s.len() } else { usize::from(keep(j)) };
-            at.push(at[j] + len);
+            at.push(at[j] + if keep(j) { 1 + s.len() } else { 0 });
         }
         let n_pairs = ctx.cov.pairs.len();
         let mut entries = ctx.coupled_entries()?.to_vec();
-        entries.retain(|&(j, k, _)| couples(j) && couples(k));
+        entries.retain(|&(j, k, _)| keep(j) && keep(k));
         let mut rb = RBlocks::singletons(n);
         entries.iter().for_each(|&(j, k, _)| rb.join(j, k));
         let rb = rb.finish();

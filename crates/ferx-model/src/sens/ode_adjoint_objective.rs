@@ -15,7 +15,7 @@
 //! once natively, and its derivatives seed the plan's reverse. `(∇_η l)_o = q_o + Σ_j s_j·G_jo`
 //! needs no matrix at all: `s` and `q` are the plan's outputs, `G_jo` their seeds.
 //!
-//! A residual covariance `R` that couples rows adds matrix steps of its own ([`coupled`]): the plan
+//! A residual covariance `R` that couples rows adds matrix steps of its own (`coupled`): the plan
 //! then gives its rows' variances and loadings. A model without random effects has no matrix step
 //! and is recorded whole ([`objective`]).
 use super::*;
@@ -378,10 +378,6 @@ impl CoupledRows {
         let mut out = Vec::new();
         let mut slopes = Vec::new();
         for &j in rows {
-            if let Some((.., s)) = ctx.frem_row(j) {
-                out.push(ctx.frem_variance(s, p));
-                continue;
-            }
             for d in ctx.covariance_row(j, f[j], self.live.then_some(eta), p) {
                 out.push(d.v);
                 slopes.push(d.g[0]);

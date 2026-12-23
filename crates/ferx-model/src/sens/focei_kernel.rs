@@ -446,11 +446,8 @@ impl<'a> LikCtx<'a> {
     fn frem_pred_var<T: PkNum>(
         &self, (ti, ei, ci): (usize, usize, usize), eta: &[T], p: &ParT<T>,
     ) -> (T, T) {
-        (p.theta[ti] + eta[ei], self.frem_variance(ci, p))
-    }
-
-    pub(crate) fn frem_variance<T: PkNum>(&self, ci: usize, p: &ParT<T>) -> T {
-        (p.sigma[ci] * p.sigma[ci]).guard_floor(1e-12)
+        let s = p.sigma[ci];
+        (p.theta[ti] + eta[ei], (s * s).guard_floor(1e-12))
     }
 
     #[inline]
@@ -950,7 +947,7 @@ pub fn focei_row_parts<T: PkNum>(
 
 /// [`RowParts`] without any row's own part: the prior's (and a density group's) `f0`, `base` and
 /// `q`, for a residual covariance that couples rows.
-pub fn prior_parts<T: PkNum>(ctx: &LikCtx, eta: &[T], p: &ParT<T>) -> RowParts<T> {
+pub(crate) fn prior_parts<T: PkNum>(ctx: &LikCtx, eta: &[T], p: &ParT<T>) -> RowParts<T> {
     let f0 = T::from_f64(0.5) * ctx.prior(eta, p);
     let zeros = vec![T::from_f64(0.0); eta.len()];
     RowParts::new(ctx, f0, &[], Vec::new(), Default::default(), (&[], &zeros), eta, p, None)

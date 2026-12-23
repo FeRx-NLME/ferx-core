@@ -1538,10 +1538,10 @@ pub(crate) fn couples_rows(
     })
 }
 
-/// How a residual covariance couples two rows ([`coupled_entries`]).
+/// How a residual covariance couples two rows (`coupled_entries`).
 #[derive(Clone, Copy, Debug)]
-pub enum Coupling {
-    /// A `block_sigma` pair: [`cross_terms`].
+pub(crate) enum Coupling {
+    /// A `block_sigma` pair: `cross_terms`.
     Sigma,
     /// A `correlation` line: `C(ρ)·Σ_s (a_s·σ_s)(b_s·σ_s)`.
     Serial(SerialShape),
@@ -1864,7 +1864,7 @@ impl SerialShape {
     }
 
     /// `C(ρ)` and `C'(ρ)`.
-    pub fn coefficient_d1(self, rho: f64) -> (f64, f64) {
+    pub(crate) fn coefficient_d1(self, rho: f64) -> (f64, f64) {
         match self {
             SerialShape::Power(e) if rho != 0.0 => {
                 let c = rho.powf(e);
