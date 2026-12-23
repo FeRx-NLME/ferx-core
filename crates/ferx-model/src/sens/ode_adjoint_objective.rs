@@ -15,15 +15,16 @@
 //! once natively, and its derivatives seed the plan's reverse. `(∇_η l)_o = q_o + Σ_j s_j·G_jo`
 //! needs no matrix at all: `s` and `q` are the plan's outputs, `G_jo` their seeds.
 //!
-//! A residual covariance that couples rows is recorded whole ([`objective`]): its rows are not
-//! scalar functions of their own predictions. So is a model without random effects, which has no
-//! matrix.
+//! A residual covariance `R` that couples rows adds matrix steps of its own ([`coupled`]): the plan
+//! then gives its rows' variances and loadings. A model without random effects has no matrix step
+//! and is recorded whole ([`objective`]).
 use super::*;
 use crate::parser::model_parser::rhs_regcode::kernel_jit::Tr;
 use crate::sens::focei_kernel::{
-    exact_row_parts, foce_rows, focei_row_parts, frozen_grad_parts, GradParts, MarginalRows,
-    NonGauss, RowParts,
+    exact_row_parts, foce_rows, focei_row_parts, frozen_grad_parts, prior_parts, GradParts,
+    MarginalRows, NonGauss, RowParts,
 };
+use coupled::{Coupled, CoupledBar};
 use kernel::Leaf;
 
 /// The objective's inputs at one point.
@@ -81,10 +82,10 @@ fn base_entries(
 
 /// The matrix step: its value, its derivatives at the plan's outputs that feed it (in their
 /// order) and at `G`.
-struct MatrixStep {
-    value: f64,
-    seeds: Vec<f64>,
-    g_bar: Vec<f64>,
+pub(super) struct MatrixStep {
+    pub(super) value: f64,
+    pub(super) seeds: Vec<f64>,
+    pub(super) g_bar: Vec<f64>,
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -217,7 +218,7 @@ fn conditional_step(
 /// into the triangular factor of `I + S` (#2988), so nothing large is subtracted at any `S`, and
 /// the derivatives are those of the least-squares form: `w` is its minimiser, so it contributes
 /// none of its own.
-fn marginal_step(x: &[f64], lg: &[f64], n: usize) -> Option<MatrixStep> {
+pub(super) fn marginal_step(x: &[f64], lg: &[f64], n: usize) -> Option<MatrixStep> {
     let nq = x.len() / 2;
     let (rdiag, res) = x.split_at(nq);
     let row = |i: usize| &lg[i * n..(i + 1) * n];
@@ -309,6 +310,94 @@ impl Linearised {
         let f0 = (0..n_obs).map(|j| at.f[j] - dot(&g[j * n..(j + 1) * n], at.eta)).collect();
         Linearised { f0, lg, l }
     }
+
+    /// Takes `run.g_bar`, the adjoint of `lg` over the quantified rows, and the plan's at the
+    /// leaves `f₀` and `G_jΩG_jᵀ` back to `f`, `η`, `G` and `L`.
+    fn pull_back(
+        &self, at: &ObjectiveAt<'_>, g: &[f64], quant: &[usize],
+        (f0, var): &(Vec<Leaf>, Vec<Leaf>), run: &mut ObjectiveRun,
+    ) {
+        let (n, n_obs) = (at.eta.len(), f0.len());
+        let bar = &mut run.base[0];
+        let mut lg_bar = vec![0.0; n_obs * n];
+        for (i, &j) in quant.iter().enumerate() {
+            lg_bar[j * n..(j + 1) * n].copy_from_slice(&run.g_bar[i * n..(i + 1) * n]);
+        }
+        run.g_bar.fill(0.0);
+        let chol = &at.pv.omega.chol;
+        let mut l_bar = vec![0.0; n * n];
+        for j in 0..n_obs {
+            let (gj, lb) = (&g[j * n..(j + 1) * n], &mut lg_bar[j * n..(j + 1) * n]);
+            let v = var[j].adj(bar);
+            lb.iter_mut().zip(&self.lg[j * n..(j + 1) * n]).for_each(|(b, x)| *b += 2.0 * v * x);
+            let gb = &mut run.g_bar[j * n..(j + 1) * n];
+            for &(r, c) in &self.l {
+                gb[r] += chol[r][c] * lb[c];
+                l_bar[r * n + c] += gj[r] * lb[c];
+            }
+            let fb = f0[j].adj(bar);
+            for k in 0..n {
+                gb[k] -= fb * at.eta[k];
+                add_adj(bar, run.eta[k], -fb * gj[k]);
+            }
+            add_adj(bar, run.f[j], fb);
+            if at.ctx.frem_row(j).is_some() {
+                gb.fill(0.0);
+            }
+        }
+        // `L`'s zeros too: an entry at zero still has a derivative.
+        for ((_, at_l, _), &leaf) in at.so.placed.iter().zip(&run.om) {
+            for &(r, c) in at_l {
+                let d = if chol[r][c] != 0.0 {
+                    l_bar[r * n + c]
+                } else {
+                    (0..n_obs).map(|j| g[j * n + r] * lg_bar[j * n + c]).sum()
+                };
+                add_adj(bar, leaf, d);
+            }
+        }
+    }
+}
+
+/// Where a coupling `R` is taken: the predictions, the random effect on the residual scale (or
+/// FOCE's `R⁰`, which has none), and the slopes of its rows.
+#[derive(Clone, Copy, PartialEq)]
+struct CoupledRows {
+    /// At `η`'s own predictions and residual scale, else at FOCE's population point.
+    live: bool,
+    slopes: bool,
+}
+
+impl CoupledRows {
+    fn len(self, c: &Coupled) -> usize {
+        c.len() * if self.slopes { 2 } else { 1 }
+    }
+
+    /// The rows' values (then slopes) at the predictions `f`.
+    fn record(self, ctx: &LikCtx, rows: &[usize], f: &[Tr], eta: &[Tr], p: &ParT<Tr>) -> Vec<Tr> {
+        let mut out = Vec::new();
+        let mut slopes = Vec::new();
+        for &j in rows {
+            if let Some((.., s)) = ctx.frem_row(j) {
+                out.push(ctx.frem_variance(s, p));
+                continue;
+            }
+            for d in ctx.covariance_row(j, f[j], self.live.then_some(eta), p) {
+                out.push(d.v);
+                slopes.push(d.g[0]);
+            }
+        }
+        if self.slopes {
+            out.extend(slopes);
+        }
+        out
+    }
+}
+
+/// Adds a coupling `R`'s adjoints at the residuals and the correlation parameters to a lane.
+fn add_coupled(bar: &mut [f64], f: &[Leaf], pr: &ParT<Leaf>, c: &CoupledBar) {
+    f.iter().zip(&c.res).for_each(|(&l, &d)| add_adj(bar, l, -d));
+    pr.rho.iter().chain(&pr.serial_rho).zip(&c.rho).for_each(|(&l, &d)| add_adj(bar, l, d));
 }
 
 /// Runs the objective's plan at `at` and reverses it: `F` alone, and with `grad_l` every
@@ -348,10 +437,13 @@ pub(super) fn objective_run(
     // FOCE integrates η out of the linearised model; beside a non-Gaussian term or a density
     // production scores the conditional form under either interaction setting.
     let marginal = !at.interaction && at.ng.is_none() && ctx.densities.is_empty();
-    // The marginal keeps a coupling covariance also beside censored rows. Without random effects
-    // there is no matrix step to take out.
-    if whole || n == 0 || ctx.dense() || (marginal && ctx.cov.is_dense()) {
+    // Without random effects there is no matrix step to take out.
+    if whole || n == 0 {
         return recorded_whole(kind, model, subject, at, grad_l, inp, run);
+    }
+    // A non-Gaussian subject's rows are scored one by one only.
+    if ctx.dense() && at.ng.is_some() {
+        return None;
     }
     let mut g = vec![0.0; n_rows * n];
     for (j, row) in g.chunks_exact_mut(n.max(1)).enumerate() {
@@ -378,10 +470,30 @@ pub(super) fn objective_run(
     });
     let entries = if marginal { Vec::new() } else { base_entries(ctx, at.so, n, at.ng) };
     let quant: Vec<usize> = (0..n_obs).filter(|&j| !ctx.marginal_censored(j)).collect();
-    let n_ruv = if at.interaction && model.residual_error_eta.is_some() { 2 * n_obs } else { 0 };
-    // The outputs: `F`'s scalar part, the matrix step's inputs, then `s` and `q`.
-    let n_step = if marginal { 2 * quant.len() } else { n_obs + n_ruv + entries.len() };
-    let n_out = 1 + n_step + if grad_l { n_rows + n } else { 0 };
+    let rr = model.residual_error_eta;
+    // The marginal keeps a coupling covariance also beside censored rows; `∇_η l` does not.
+    let couples = if marginal { ctx.couples() } else { ctx.dense() };
+    let coupled = match couples {
+        true => Some(Coupled::new(ctx, at.pv, |j| !ctx.marginal_censored(j))?),
+        false => None,
+    };
+    let rows_f = CoupledRows { live: !marginal, slopes: at.interaction };
+    let rows_l = CoupledRows { live: at.fpop.is_none(), slopes: at.fpop.is_none() };
+    let n_ruv = if at.interaction && rr.is_some() { 2 * n_obs } else { 0 };
+    // The outputs: `F`'s scalar part, the matrix step's inputs, then `s` (or the rows it is
+    // computed from, where they are not `F`'s) and `q`.
+    let n_step = match &coupled {
+        Some(c) => rows_f.len(c) + if marginal { quant.len() } else { entries.len() },
+        None if marginal => 2 * quant.len(),
+        None => n_obs + n_ruv + entries.len(),
+    };
+    let coupled_l = coupled.as_ref().filter(|_| ctx.dense());
+    let n_s = match coupled_l {
+        Some(_) if rows_l == rows_f => 0,
+        Some(c) => rows_l.len(c),
+        None => n_rows,
+    };
+    let n_out = 1 + n_step + if grad_l { n_s + n } else { 0 };
     let variant = kernel::variant_of(&(
         kind,
         at.interaction,
@@ -390,6 +502,7 @@ pub(super) fn objective_run(
         at.ng.map(|j| j.g.len()),
         &at.so.placed.iter().map(|p| &p.1).collect::<Vec<_>>(),
         grad_l,
+        (couples, coupled_l.is_some()),
     ));
     let f64l = crate::sens::num::vm::Layout::F64;
     let kr = kernel::kernel_run(model, subject, variant, f64l, &inp.vals, n_out, &|lv| {
@@ -403,10 +516,21 @@ pub(super) fn objective_run(
             Some((f0, var)) => {
                 let (f0, var) = (trs(f0), trs(var));
                 let MarginalRows { half_logs, rdiag, res, .. } =
-                    foce_rows(ctx, &f, &f0, &|j| var[j], p0.as_deref(), None, &e, &p)?;
+                    foce_rows(ctx, &f, &f0, &|j| var[j], p0.as_deref(), couples, &e, &p)?;
                 out.push(half_logs);
-                out.extend(rdiag.into_iter().chain(res));
+                out.extend(match couples {
+                    true => rows_f.record(ctx, &quant, p0.as_ref().unwrap_or(&f0), &e, &p),
+                    false => rdiag,
+                });
+                out.extend(res);
                 None
+            }
+            None if couples => {
+                let RowParts { f0, base, grad, .. } = prior_parts(ctx, &e, &p);
+                out.push(f0);
+                out.extend(rows_f.record(ctx, &quant, &f, &e, &p));
+                out.extend(listed(&base, &entries)?);
+                Some(grad)
             }
             None => {
                 let RowParts { f0, base, alpha, beta, gamma, grad } =
@@ -418,7 +542,12 @@ pub(super) fn objective_run(
                 Some(grad)
             }
         };
-        if grad_l {
+        if grad_l && coupled_l.is_some() {
+            if rows_l != rows_f {
+                out.extend(rows_l.record(ctx, &quant, p0.as_ref().unwrap_or(&f), &e, &p));
+            }
+            out.extend(conditional.unwrap_or_else(|| prior_parts(ctx, &e, &p).grad).q);
+        } else if grad_l {
             let GradParts { s, q } = match (&p0, conditional) {
                 // FOCE's EBE is the frozen-variance objective's stationary point (#1722).
                 (Some(fz), _) => {
@@ -438,13 +567,52 @@ pub(super) fn objective_run(
     #[cfg(any(test, feature = "test-support"))]
     PLAN_INSTRUCTIONS.with(|c| c.set(kr.plan().n_insts()));
     let vals: Vec<f64> = (1..=n_step).map(|o| kr.value(o)).collect();
-    let step = match &lin {
-        Some(l) => {
+    // The residuals a coupling `R` reads: the marginal's for `F`, the predictions' for `∇_η l`.
+    let y = &subject.observations;
+    let res: Vec<f64> = (0..n_obs).map(|j| y[j] - at.f[j]).collect();
+    let mut marginal_res = Vec::new();
+    if let (Some(c), true) = (&coupled, marginal) {
+        marginal_res = vec![0.0; n_obs];
+        quant.iter().zip(&vals[c.len()..]).for_each(|(&j, &r)| marginal_res[j] = r);
+    }
+    let coupled_at = match &coupled {
+        Some(c) => Some(c.at(&vals[..rows_f.len(c)], if marginal { &marginal_res } else { &res })?),
+        None => None,
+    };
+    let mut coupled_bar = None;
+    let step = match (&lin, &coupled_at) {
+        (Some(l), Some(r)) => {
+            let (value, mut bar, lg_bar) = r.marginal(&l.lg, n)?;
+            let mut seeds = std::mem::take(&mut bar.x);
+            seeds.extend(quant.iter().map(|&j| bar.res[j]));
+            bar.res.clear();
+            coupled_bar = Some(bar);
+            let g_bar = quant.iter().flat_map(|&j| &lg_bar[j * n..(j + 1) * n]).copied().collect();
+            MatrixStep { value, seeds, g_bar }
+        }
+        (None, Some(r)) => {
+            let h = Factored::new(
+                &vals[vals.len() - entries.len()..],
+                &g,
+                n,
+                0,
+                None,
+                &entries,
+                Some(&r.curvature(&g, n, rr)),
+            )?;
+            let h_bar = h.log_det_bar();
+            let (mut bar, g_bar) = r.curvature_bar(&h_bar, 1.0, &g, rr);
+            let mut seeds = std::mem::take(&mut bar.x);
+            seeds.extend(h.pull_back(&h_bar).0);
+            coupled_bar = Some(bar);
+            MatrixStep { value: r.data() + h.half_log_det(), seeds, g_bar }
+        }
+        (Some(l), None) => {
             let rows: Vec<f64> =
                 quant.iter().flat_map(|&j| l.lg[j * n..(j + 1) * n].iter().copied()).collect();
             marginal_step(&vals, &rows, n)?
         }
-        None => conditional_step(&vals, &g, n, n_obs, model.residual_error_eta, &entries)?,
+        (None, None) => conditional_step(&vals, &g, n, n_obs, rr, &entries)?,
     };
     run.value = kr.value(0) + step.value;
     let keep: Vec<usize> = (0..=n_step).collect();
@@ -452,51 +620,45 @@ pub(super) fn objective_run(
     // With no other outputs the plan is its own cut.
     run.base =
         if grad_l { kr.reverse_values_of(&keep, &[seed])? } else { kr.reverse_values(&[seed])? };
+    if let Some(bar) = &coupled_bar {
+        add_coupled(&mut run.base[0], &run.f, &run.pr, bar);
+    }
     run.g_bar = step.g_bar;
     run.g_bar.resize(n_rows * n, 0.0);
-    if let (Some(l), Some((f0, var))) = (&lin, &lin_leaves) {
-        // Back through `f₀`, `G_jΩG_jᵀ` and `lg` to `f`, `η`, `G` and `L`.
-        let bar = &mut run.base[0];
-        let mut lg_bar = vec![0.0; n_obs * n];
-        for (i, &j) in quant.iter().enumerate() {
-            lg_bar[j * n..(j + 1) * n].copy_from_slice(&run.g_bar[i * n..(i + 1) * n]);
-        }
-        run.g_bar.fill(0.0);
-        let chol = &at.pv.omega.chol;
-        let mut l_bar = vec![0.0; n * n];
-        for j in 0..n_obs {
-            let (gj, lb) = (&g[j * n..(j + 1) * n], &mut lg_bar[j * n..(j + 1) * n]);
-            let v = var[j].adj(bar);
-            lb.iter_mut().zip(&l.lg[j * n..(j + 1) * n]).for_each(|(b, x)| *b += 2.0 * v * x);
-            let gb = &mut run.g_bar[j * n..(j + 1) * n];
-            for &(r, c) in &l.l {
-                gb[r] += chol[r][c] * lb[c];
-                l_bar[r * n + c] += gj[r] * lb[c];
-            }
-            let fb = f0[j].adj(bar);
-            for k in 0..n {
-                gb[k] -= fb * at.eta[k];
-                add_adj(bar, run.eta[k], -fb * gj[k]);
-            }
-            add_adj(bar, run.f[j], fb);
-            if ctx.frem_row(j).is_some() {
-                gb.fill(0.0);
-            }
-        }
-        // `L`'s zeros too: an entry at zero still has a derivative.
-        for ((_, at_l, _), &leaf) in at.so.placed.iter().zip(&run.om) {
-            for &(r, c) in at_l {
-                let d = if chol[r][c] != 0.0 {
-                    l_bar[r * n + c]
-                } else {
-                    (0..n_obs).map(|j| g[j * n + r] * lg_bar[j * n + c]).sum()
-                };
-                add_adj(bar, leaf, d);
-            }
-        }
+    if let (Some(l), Some(leaves)) = (&lin, &lin_leaves) {
+        l.pull_back(at, &g, &quant, leaves, &mut run);
     }
-    if grad_l {
-        let first = 1 + n_step;
+    let first = 1 + n_step;
+    if let (true, Some(c)) = (grad_l, coupled_l) {
+        let own: Vec<f64> = (first..first + n_s).map(|o| kr.value(o)).collect();
+        let (r, first_x) = match coupled_at {
+            Some(r) if n_s == 0 => (r.with_residuals(&res), 1),
+            _ => (c.at(&own, &res)?, first),
+        };
+        let on_scale = |o: usize| if rr == Some(o) { 1.0 } else { 0.0 };
+        let (s, scale) = r.grad_l();
+        run.grad_l = (0..n)
+            .map(|o| {
+                let rows: f64 = (0..n_obs).map(|j| s[j] * g[j * n + o]).sum();
+                kr.value(first + n_s + o) + rows + on_scale(o) * scale
+            })
+            .collect();
+        run.s = s;
+        let live = if rows_l.live { 1.0 } else { 0.0 };
+        let bars: Vec<CoupledBar> =
+            (0..n).map(|o| r.grad_l_bar(|j| g[j * n + o], live * on_scale(o))).collect();
+        let keep: Vec<usize> =
+            (first_x..first_x + rows_l.len(c)).chain(first + n_s..n_out).collect();
+        let seeds: Vec<Vec<f64>> = (bars.iter().enumerate())
+            .map(|(o, b)| {
+                let q = (0..n).map(|k| if k == o { 1.0 } else { 0.0 });
+                b.x.iter().copied().chain(q).collect()
+            })
+            .collect();
+        let mut lanes = kr.reverse_values_of(&keep, &seeds)?;
+        lanes.iter_mut().zip(&bars).for_each(|(l, b)| add_coupled(l, &run.f, &run.pr, b));
+        run.base.extend(lanes);
+    } else if grad_l {
         run.s = (0..n_rows).map(|j| kr.value(first + j)).collect();
         let q = |o: usize| kr.value(first + n_rows + o);
         // A FREM row's `s` is zero, so its unit column adds nothing.
@@ -738,8 +900,8 @@ fn add_adj(bar: &mut [f64], leaf: Leaf, d: f64) {
     }
 }
 
-/// [`objective_run`] with everything on the plan, `G` its inputs: a residual covariance that
-/// couples rows, and the tests' oracle.
+/// [`objective_run`] with everything on the plan, `G` its inputs: a model without random effects,
+/// and the tests' oracle.
 fn recorded_whole(
     kind: u8, model: &CompiledModel, subject: &Subject, at: &ObjectiveAt<'_>, grad_l: bool,
     mut inp: kernel::Inputs, mut run: ObjectiveRun,
