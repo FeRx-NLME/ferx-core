@@ -159,7 +159,7 @@ A test that calls `fit()` and expects an immediate `Err` needs no gate.
 
 ### CI time budget
 
-Every PR waits for the slowest `Tests + coverage` shard, normally 10–20 min. One PR's slow tests once made it 50–130 min for everyone (#3665), so the budget is enforced:
+Every PR waits for the slowest `Tests + coverage` shard, normally under 10 min. `tools/ci-test-runner.py` runs a shard's binaries side by side, one process per CPU with one fit thread each, so a test of the thread pool must set its own width. One PR's slow tests once made it 50–130 min for everyone (#3665), so the budget is enforced:
 
 - **60 s: warning.** libtest prints `has been running for over 60 seconds`; the shard's job summary lists every such test with its time. Treat it as a reason to slim the test or gate it.
 - **600 s: failure.** `tools/ci-test-shard.py run` fails the shard when a test takes over 600 s of its *own* time: the wall time shared with the other slow tests of its binary running alongside it, then divided by the runner's slowdown against the weights (runners differ up to 3.6×). The error names the test and the fix. `tools/ci-test-budget-allow.txt` lists exceptions, each with a reason; prefer the fix.

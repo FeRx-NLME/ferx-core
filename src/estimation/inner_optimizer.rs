@@ -6765,8 +6765,8 @@ pub(super) fn inner_minimize_with_grad(
     inner_minimize_with_prime(
         obj,
         // A plain secondary descent starts far off and rejects many full steps, whose gradients the
-        // fused trial would have taken for nothing.
-        prime.filter(|_| metric.is_some()),
+        // fused trial would have taken for nothing. L-BFGS is plain whatever metric is served.
+        prime.filter(|_| metric.is_some() && !inner_use_lbfgs(n, true)),
         grad,
         x,
         n,
@@ -7228,10 +7228,11 @@ fn bfgs_update_small(h: &mut DMatrix<f64>, s: &[f64], y: &[f64], rho: f64) {
 
 /// Whether a solve's search takes the structured metric ([`super::inner_metric`]): its rows come
 /// from the analytic gradient pass, and its objective has a Hessian to split. A kinked one
-/// ([`kink::kink_suspected`], or a dose time a random effect moves across an observation) has none
-/// at the kink: there BFGS gets on only because its metric
+/// ([`kink::kink_suspected`], or a dose time or `[odes]` switch a random effect moves across an
+/// observation) has none at the kink: there BFGS gets on only because its metric
 /// accumulates the kink as a steep curvature across it and so learns to move along it (Lewis &
-/// Overton 2013), which a metric rebuilt at every iterate cannot.
+/// Overton 2013), which a metric rebuilt at every iterate cannot. A covariate-NN model is served:
+/// only the fixed seed misled it ([`inner_seed_declined`]).
 pub(super) fn serves_metric(
     model: &CompiledModel, subject: &Subject, analytic: bool, kick: InnerKick,
 ) -> bool {
@@ -7242,6 +7243,7 @@ pub(super) fn serves_metric(
     analytic
         && !kink::kink_suspected(model, kink::everywhere(kick))
         && !model.random_effect_moves_a_dose_time(subject)
+        && !model.random_effect_moves_an_ode_switch()
 }
 
 /// Test switch, on while alive: the searches learn their whole metric from the steps, as they do

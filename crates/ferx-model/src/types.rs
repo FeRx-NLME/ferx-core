@@ -7010,6 +7010,18 @@ impl CompiledModel {
             })
     }
 
+    /// Whether a random effect reaches an `[odes]` condition, directly or through a state: the
+    /// prediction has a kink where the switch crosses an observation, or, without a state or
+    /// clock in the condition, where the random effect flips it.
+    pub fn random_effect_moves_an_ode_switch(&self) -> bool {
+        let program = self.ode_spec.as_ref().and_then(|o| o.rhs_program.as_ref());
+        program.is_some_and(|p| {
+            p.condition_params()
+                .iter()
+                .any(|c| self.eta_params.iter().any(|&i| self.indiv_param_names[i] == *c))
+        })
+    }
+
     /// [`Self::has_lagtime`], or a per-route `lag=` that `SS=1` doses into a pure zero-order
     /// compartment carry as their own lag once lowered to infusions (#2786). Only the sites
     /// that read a *lowered* dose's lag ask this; everywhere else a route lag stays on the

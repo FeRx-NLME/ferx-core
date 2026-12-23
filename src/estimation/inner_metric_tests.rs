@@ -519,6 +519,15 @@ fn a_plain_search_scores_its_steps_by_value() {
     };
     assert_eq!(primed(None), 0);
     assert!(primed(Some(Metric::of(&metric))) > 0);
+    // `inner_optimizer = lbfgs` runs without the metric it is offered. Mutation: ask only whether
+    // one is offered -> red.
+    let _lbfgs = crate::estimation::inner_optimizer::arm_inner_settings(
+        crate::estimation::inner_optimizer::InnerSettings {
+            mode: crate::types::InnerOptimizer::Lbfgs,
+            warm: true,
+        },
+    );
+    assert_eq!(primed(Some(Metric::of(&metric))), 0);
 }
 
 /// The worst entry of the lower triangle of `m` (column-major) off `want`, over the largest of `m`.
@@ -535,6 +544,41 @@ fn worst_gap(want: &[Vec<f64>], m: &[f64]) -> f64 {
         }
     }
     worst
+}
+
+/// Nor is it where a random effect reaches an `[odes]` condition, directly or through a state,
+/// which is the same kink by another spelling; a switch at a fixed time, or one only a θ moves,
+/// keeps it. Mutations: `random_effect_moves_an_ode_switch` false -> the first four rows; every
+/// condition counted -> the last two.
+#[test]
+fn an_ode_switch_with_a_random_effect_takes_no_metric() {
+    let s = load("warfarin", "warfarin").population.subjects.swap_remove(0);
+    for (what, cl, x, rhs, moved) in [
+        (
+            "a hand-written lag",
+            "1.0",
+            "TVX * exp(ETA_X)",
+            "if (TIME > X) -CL/V*central else 0",
+            true,
+        ),
+        ("a threshold", "1.0", "TVX * exp(ETA_X)", "if (central > X) -CL/V*central else 0", true),
+        ("a state's", "TVX * exp(ETA_X)", "2.0", "if (central > X) -CL/V*central else 0", true),
+        ("a parameter's", "1.0", "TVX * exp(ETA_X)", "if (X > 1) -CL/V*central else 0", true),
+        ("a fixed time", "TVX * exp(ETA_X)", "2.0", "if (TIME > 5) -CL/V*central else 0", false),
+        ("a population lag", "1.0", "TVX", "if (TIME > X) -CL*exp(0*X)/V*central else 0", false),
+    ] {
+        let eta_elsewhere = if what == "a population lag" { " * exp(ETA_X)" } else { "" };
+        let model = crate::parser::model_parser::parse_model_string(&format!(
+            "[parameters]\n  theta TVX(0.8, 0.01, 10.0)\n  omega ETA_X ~ 0.09\n  sigma PROP ~ 0.1 (sd)\n\
+             [individual_parameters]\n  CL = {cl}\n  X = {x}\n  V = 10.0{eta_elsewhere}\n\
+             [structural_model]\n  ode(states=[central])\n[odes]\n  d/dt(central) = {rhs}\n\
+             [scaling]\n  y = central/V\n[error_model]\n  DV ~ proportional(PROP)\n"
+        ))
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(model.random_effect_moves_an_ode_switch(), moved, "{what}");
+        let kick = crate::types::InnerKick::default();
+        assert_eq!(serves_metric(&model, &s, true, kick), !moved, "{what}");
+    }
 }
 
 /// The metric is not served where a random effect moves a dose time, whose crossing of an
@@ -869,4 +913,35 @@ fn the_multi_start_finds_the_same_modes_on_fewer_steps() {
         out.push((name, fewer, measured, all));
     }
     assert!(out.iter().all(|(_, n, m, all)| *n <= m + m / 50 && 4 * n < 3 * all), "{out:?}");
+}
+
+/// A `[covariate_nn]` model takes the metric, though the Gauss-Newton *seed* is declined there
+/// (`inner_seed_declined`, #1474): seeded, this fit put 23 of 30 subjects in prior-unlikely modes
+/// and stalled about 950 OFV above its optimum. The metric is rebuilt at every step and learns
+/// the remainder `S`. From three starts it ends where the plain search does; measured
+/// -1173.5597 in all six fits, no |eta| over 1.5, 81-133 outer iterations against 114-166.
+#[cfg(feature = "nn")]
+#[test]
+fn a_covariate_nn_fit_reaches_the_same_optimum_with_the_metric() {
+    let file = std::fs::read_to_string("tests/nn_fit_convergence.rs").unwrap();
+    let src = file.split("r#\"").nth(1).and_then(|t| t.split("\"#").next()).expect("the model");
+    let data = std::path::Path::new("data/two_cpt_oral_cov.csv");
+    let pop = crate::read_nonmem_csv(data, Some(&["WT", "CRCL"]), None).unwrap();
+    for scale in [1.0, 0.8, 1.2] {
+        let ofv = |plain: bool| {
+            let parsed = crate::parser::model_parser::parse_full_model(src).unwrap();
+            let kick = crate::types::InnerKick::default();
+            assert!(serves_metric(&parsed.model, &pop.subjects[0], true, kick), "the premise");
+            let mut start = parsed.model.default_params.clone();
+            start.theta.iter_mut().for_each(|t| *t *= scale);
+            let _plain = plain.then(plain_metric);
+            let fit = crate::fit(&parsed.model, &pop, &start, &parsed.fit_options).unwrap();
+            for s in &fit.subjects {
+                assert!(s.eta.iter().all(|e| e.abs() < 1.5), "{}: {:?}", s.id, s.eta);
+            }
+            fit.ofv
+        };
+        let (metric, plain) = (ofv(false), ofv(true));
+        assert!((metric - plain).abs() < 1e-3, "start x{scale}: {metric} against {plain}");
+    }
 }
