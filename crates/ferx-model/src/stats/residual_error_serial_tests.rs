@@ -1072,3 +1072,124 @@ fn r_matrix_g_blocks_are_the_serial_groups() {
     assert!(r.iter().flatten().all(|v| v.is_nan()));
     assert!((0..6).all(|j| blk.rows(j) == [0, 1, 2, 3, 4, 5]));
 }
+
+/// The FOCEI marginal's `H̃` reads `½·tr(P·∂_kR·P·∂_lR)` for every pair of random effects off one
+/// quadratic form in `G` (`row_slopes_cov`). Against the traces themselves, from the dense
+/// `∂R/∂f_m` of `compute_dr_df_matrices_cov`: serial lines and `block_sigma` across rows, a
+/// `weight`, the residual scale `η_r` (also where a prediction reads it) and an η-independent
+/// process-noise diagonal. Worst relative gap 2.5e-16 on x86_64 Linux.
+#[test]
+fn focei_marginal_trace_is_one_quadratic_form() {
+    use crate::types::{EndpointError, ErrorModel, OmegaMatrix, ResidualCorrelation};
+    use nalgebra::DVector;
+    let subject = Subject {
+        obs_times: times(),
+        obs_raw_times: times(),
+        obs_rgroup: rgroup(),
+        // For `block_sigma`: rows 0/3 and 1/4 are the two endpoints of one sample.
+        obs_l2: vec![1, 2, 3, 1, 2, 4],
+        observations: IPREDS.iter().map(|f| 1.1 * f - 2.0).collect(),
+        obs_cmts: vec![1, 1, 1, 2, 2, 2],
+        ..Default::default()
+    };
+    let g = DMatrix::from_fn(6, 3, |m, k| {
+        IPREDS[m] * (0.3 + 0.17 * m as f64 - 0.4 * k as f64) + (m * k) as f64
+    });
+    let eta = DVector::from_vec(vec![0.2, -0.1, 0.15]);
+    let names = ["A", "B", "C"].map(String::from).to_vec();
+    let omega = OmegaMatrix::from_diagonal(&[0.09, 0.2, 0.05], names);
+    let pair = |i, j, rho| ResidualCorrelation { sigma_i: i, sigma_j: j, rho };
+    let pairs = [pair(0, 2, 0.35), pair(1, 3, -0.5)];
+    let combined =
+        |i| EndpointError { error_model: ErrorModel::Combined, sigma_idx: vec![i, i + 1] };
+    let two = ErrorSpec::PerCmt(HashMap::from([(1, combined(0)), (2, combined(2))]));
+    let (one, weights) = (spec(), mult());
+    let p_obs = [0.4, 0.0, 1.3, 0.2, 0.7, 0.9];
+    let sigma4 = [0.2, 1.5, 0.15, 2.0];
+    let serial = |kind, rho| (cov(kind, rho), &one, &SIGMA[..], Some(&weights[..]));
+    let covs = [
+        serial(ResidualSerialKind::Cs, 0.4),
+        serial(ResidualSerialKind::Ar1, -0.6),
+        serial(ResidualSerialKind::Car1, 0.7),
+        (ResidualCov::block_sigma(&pairs), &two, &sigma4[..], None),
+    ];
+    let mut worst = 0.0f64;
+    for ((c, spec, sigma, weights), r_eta, noise) in covs
+        .into_iter()
+        .flat_map(|c| [None, Some(2)].map(|r| (c, r)))
+        .flat_map(|(c, r)| [&[][..], &p_obs[..]].map(|p| (c, r, p)))
+    {
+        let scale = r_eta.map_or(1.0, |e: usize| f64::exp(2.0 * eta[e]));
+        let keys = &subject.obs_cmts;
+        let r0 = r_matrix_maybe_scaled(spec, &IPREDS, keys, &subject, sigma, c, weights) * scale;
+        assert!((0..6).any(|j| (0..j).any(|k| r0[(j, k)] != 0.0)), "couples no rows");
+        let mut r = r0.clone();
+        noise.iter().enumerate().for_each(|(j, v)| r[(j, j)] += v);
+        let p = r.clone().try_inverse().unwrap();
+        let dr = compute_dr_df_matrices_cov(
+            spec,
+            &IPREDS,
+            keys,
+            &times(),
+            &times(),
+            &[],
+            &subject.obs_l2,
+            &rgroup(),
+            sigma,
+            c,
+            weights,
+        );
+        let by_eta: Vec<DMatrix<f64>> = (0..3)
+            .map(|k| {
+                let mut d = DMatrix::zeros(6, 6);
+                (0..6).for_each(|m| d += &dr[m] * (scale * g[(m, k)]));
+                if r_eta == Some(k) {
+                    d += &r0 * 2.0;
+                }
+                &p * d
+            })
+            .collect();
+        let half_trace = DMatrix::from_fn(3, 3, |k, l| 0.5 * (&by_eta[k] * &by_eta[l]).trace());
+        let h = g.transpose() * &p * &g + &omega.inv + half_trace;
+        let res = DVector::from_fn(6, |j, _| subject.observations[j] - IPREDS[j]);
+        let want = 0.5
+            * (res.dot(&(&p * &res))
+                + r.determinant().ln()
+                + eta.dot(&(&omega.inv * &eta))
+                + omega.log_det
+                + h.determinant().ln());
+        let got = crate::stats::likelihood::foce_subject_nll_interaction_dense_cov(
+            &subject, &IPREDS, &eta, &g, &omega, sigma, spec, c, noise, weights, r_eta,
+        );
+        assert!(got.is_finite() && want.is_finite(), "{c:?} {r_eta:?}");
+        let gap = ((got - want) / want).abs();
+        assert!(gap < 1e-12, "{c:?} {r_eta:?} noise {noise:?}: {got} vs {want}");
+        worst = worst.max(gap);
+    }
+    println!("worst relative gap {worst:.1e}");
+}
+
+/// The value path multiplies the correlations of neighbouring rows along a block; the
+/// derivative paths raise `ρ` to each pair's own lag. Same pairs, same numbers (to rounding).
+#[test]
+fn serial_pairs_agree_with_their_shapes() {
+    use ResidualSerialKind::{Ar1, Car1, Cs};
+    for (kind, rho) in [(Cs, 0.4), (Cs, 0.0), (Ar1, -0.6), (Ar1, 0.0), (Car1, 0.7), (Car1, 0.0)] {
+        let serial = SerialCov { kind, rho };
+        let mut got = serial_pairs(serial, &rgroup(), &times(), &[], 6).unwrap();
+        got.sort_by_key(|p| (p.0, p.1));
+        let mut want: Vec<_> = serial_pairs_shape(kind, &rgroup(), &times(), &[], 6)
+            .unwrap()
+            .into_iter()
+            .map(|(j, k, s)| (j, k, s.coefficient(rho)))
+            .filter(|p| p.2 != 0.0)
+            .collect();
+        want.sort_by_key(|p| (p.0, p.1));
+        assert_eq!(got.len(), if rho == 0.0 { 0 } else { 6 }, "{kind:?} {rho}");
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!((g.0, g.1), (w.0, w.1));
+            assert_relative_eq!(g.2, w.2, max_relative = 1e-15);
+        }
+    }
+}
