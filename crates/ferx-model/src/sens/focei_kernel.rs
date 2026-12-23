@@ -29,7 +29,8 @@ use crate::sens::linsolve::structural_zero;
 use crate::sens::num::NonRecording;
 use crate::sens::num::{wsum3, BranchCmp, PkNum};
 use crate::stats::residual_error::{
-    coupled_entries, eval_fmag, slot_fmag, Coupling, LoadingForm, RBlocks, ResidualCov,
+    coupled_entries, couples_rows, eval_fmag, slot_fmag, Coupling, LoadingForm, RBlocks,
+    ResidualCov,
 };
 use crate::types::{CompiledModel, ModelParameters, Subject};
 
@@ -280,6 +281,7 @@ pub struct LikCtx<'a> {
     pub(crate) densities: std::borrow::Cow<'a, [crate::stats::eta_density::EtaDensity]>,
     /// [`Self::coupled_entries`], found on first use.
     entries: std::cell::OnceCell<Option<Vec<(usize, usize, Coupling)>>>,
+    couples: std::cell::OnceCell<bool>,
 }
 
 /// The most σ loadings one row has: the residual-error owner's bound.
@@ -350,6 +352,7 @@ impl<'a> LikCtx<'a> {
             sde: model.is_sde(),
             densities,
             entries: Default::default(),
+            couples: Default::default(),
         }
     }
 
@@ -367,9 +370,14 @@ impl<'a> LikCtx<'a> {
     /// variance alone, so the row-by-row forms serve it; not under IIV on the residual, where a
     /// random effect it shares with the prediction enters `H̃` differently in the two.
     pub(crate) fn couples(&self) -> bool {
-        self.cov.is_dense()
-            && (self.model.residual_error_eta.is_some()
-                || self.coupled_entries().is_none_or(|e| !e.is_empty()))
+        *self.couples.get_or_init(|| {
+            self.cov.serial.is_some()
+                || (self.cov.is_dense()
+                    && (self.model.residual_error_eta.is_some() || {
+                        let slots: Vec<_> = (0..self.n()).map(|j| self.loading_slots(j)).collect();
+                        couples_rows(&slots, self.subject, self.cov.pairs)
+                    }))
+        })
     }
 
     /// The subject's observation rows (the kernel's `f` holds `2n` under an SDE).

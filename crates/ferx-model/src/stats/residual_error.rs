@@ -1525,6 +1525,19 @@ pub(crate) fn cross_terms<'a, T>(
     })
 }
 
+/// Whether `block_sigma`'s `correlations` pair any two rows (the first `match_partners` finds).
+pub(crate) fn couples_rows(
+    loadings: &[Vec<(usize, f64)>], subject: &Subject, correlations: &[ResidualCorrelation],
+) -> bool {
+    let (times, raw) = (&subject.obs_times, &subject.obs_raw_times);
+    (0..loadings.len()).any(|j| {
+        (j + 1..loadings.len()).any(|k| {
+            loadings_share_correlation(&loadings[j], &loadings[k], correlations)
+                && same_residual_block(times, raw, &subject.occasions, &subject.obs_l2, j, k)
+        })
+    })
+}
+
 /// How a residual covariance couples two rows ([`coupled_entries`]).
 #[derive(Clone, Copy, Debug)]
 pub enum Coupling {
