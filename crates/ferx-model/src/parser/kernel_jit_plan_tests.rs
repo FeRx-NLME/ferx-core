@@ -2871,6 +2871,7 @@ fn every_reverse_a_tape_serves_is_the_forward_derivative() {
             let mut check = |what: &str, got: f64, want: f64| {
                 assert!(got.is_finite() && want.is_finite(), "{name} {what}: {got} vs {want}");
                 let gap = (got - want).abs() / (1.0 + want.abs());
+                assert!(gap.is_finite());
                 worst = worst.max(gap);
                 assert!(gap < 1e-11, "{name} at {eta:?}, {what}: {got} vs {want}, {gap:.1e}");
             };
