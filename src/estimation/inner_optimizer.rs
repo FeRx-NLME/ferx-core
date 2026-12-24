@@ -5,7 +5,7 @@ pub(crate) use crate::estimation::inner_settings::{
 use ferx_model::internal::*;
 
 use crate::estimation::inner_metric::{
-    stacked_prior_inverse, GaussNewton, Metric, StructuredMetric,
+    stacked_prior_inverse, GaussNewton, Metric, Mode, StructuredMetric, MODE_SLACK,
 };
 #[cfg(test)]
 pub(crate) use crate::estimation::inner_settings::analytic_inner_grad_supported_model;
@@ -3546,7 +3546,7 @@ fn find_ebe_solve(
     // so it is re-scanned each evaluation; its seeds solve the prior's quadratic and
     // reconverge to zero.
     // An alternate seed replaces the warm-start mode only when it reaches a
-    // meaningfully lower objective (`cand_nll + 1e-9 < nll`); a seed that merely
+    // meaningfully lower objective (`cand_nll + MODE_SLACK < nll`); a seed that merely
     // reconverges to the same basin is rejected by that guard. So a scanned
     // coordinate's EBE is unchanged from `inner_restarts = 0` unless a seed finds a
     // strictly better mode.
@@ -3572,8 +3572,8 @@ fn find_ebe_solve(
         }
         // The modes found so far: a descent on its way to one of them stops ([`Metric::known`]).
         // A twin seed's is not asked: it is built to end at another mode.
-        let mut known: Vec<Vec<f64>> =
-            ebe_exit.converged().then(|| eta.clone()).into_iter().collect();
+        let mut known = Vec::new();
+        note_mode(&mut known, ebe_exit, &eta, nll);
         // ── Flip-flop twin seed (`[fit_options] inner_twin_seed`, #2095) ────────
         // The commonest off-axis mode the screen below exists for has a closed form: on a
         // one-compartment oral model, `(CL, V, ka)` and `(CL, V·k/ka, k)` with `k = CL/V`
@@ -3608,7 +3608,7 @@ fn find_ebe_solve(
                 );
                 if cand.iter().all(|v| v.is_finite()) {
                     let cand_nll = obj(&cand);
-                    if cand_nll + 1e-9 < nll
+                    if cand_nll + MODE_SLACK < nll
                         && omega_distance(&cand, &eta, &params.omega) > SCREEN_MIN_OMEGA_DIST
                     {
                         nll = cand_nll;
@@ -3662,7 +3662,7 @@ fn find_ebe_solve(
                 }
             };
             for (cand, ok, cand_nll) in descents.into_iter().flatten() {
-                if cand_nll + 1e-9 < nll {
+                if cand_nll + MODE_SLACK < nll {
                     if omega_distance(&cand, &eta, &params.omega) > SCREEN_MIN_OMEGA_DIST {
                         nll = cand_nll;
                         eta = cand;
@@ -3717,10 +3717,10 @@ fn find_ebe_solve(
                 false,
                 metric.map(|m| m.after(&known)),
             );
-            note_mode(&mut known, ok, &cand);
             if cand.iter().all(|v| v.is_finite()) {
                 let cand_nll = obj(&cand);
-                if cand_nll + 1e-9 < nll {
+                note_mode(&mut known, ok, &cand, cand_nll);
+                if cand_nll + MODE_SLACK < nll {
                     nll = cand_nll;
                     eta = cand;
                     ebe_exit = ok;
@@ -4744,9 +4744,9 @@ fn find_ebe_iov_seeded(
         EBE_MULTISTARTS_STARTED.with(|n| n.set(n.get() + 1));
         let descent = x.clone();
         let mut axis_moved = false;
-        let mut known: Vec<Vec<f64>> =
-            ebe_exit.converged().then(|| x.clone()).into_iter().collect();
         let mut nll = obj(&x);
+        let mut known = Vec::new();
+        note_mode(&mut known, ebe_exit, &x, nll);
         let prior = iov_prior_diag(n_eta, n_kappa, k_occasions, nested, params);
         // An inert first-record reset does not count, as in `find_ebe_solve` (#2081, #3094).
         let scan_all = subject.has_effective_resets() || subject.has_tv_covariates();
@@ -4801,15 +4801,15 @@ fn find_ebe_iov_seeded(
                 false,
                 metric.map(|m| m.after(&known)),
             );
-            note_mode(&mut known, ok, &cand);
             if cand.iter().all(|v| v.is_finite()) {
                 let cand_nll = obj(&cand);
+                note_mode(&mut known, ok, &cand, cand_nll);
                 // The difference, re-centred on `μ` because the metric takes a point in ψ.
                 let gap: Vec<f64> =
                     cand.iter().zip(&x).zip(&centre).map(|((c, i), m)| c - i + m).collect();
                 let dist =
                     iov_prior_maha(&gap, &mu, n_eta, n_kappa, k_occasions, nested, params).sqrt();
-                if cand_nll + 1e-9 < nll && dist > SCREEN_MIN_OMEGA_DIST {
+                if cand_nll + MODE_SLACK < nll && dist > SCREEN_MIN_OMEGA_DIST {
                     nll = cand_nll;
                     x = cand;
                     ebe_exit = ok;
@@ -7387,8 +7387,9 @@ fn dense_bfgs_run(
         if let Some((pair, full)) = pending.take() {
             if let Some((m, sm)) = structured.as_mut() {
                 served = sm.direction(m.at, x, &s, &y, pair, full, &g, &mut d);
-                if let Some(mode) = m.known.iter().find(|k| served && sm.leads_to(x, &g, k)) {
-                    x.copy_from_slice(mode);
+                if let Some(mode) = m.known.iter().find(|k| served && sm.leads_to(x, f_cur, &g, k))
+                {
+                    x.copy_from_slice(&mode.at);
                     return InnerExit::Converged;
                 }
             }
@@ -7722,10 +7723,12 @@ const SCREEN_SD_MULT: f64 = 2.0;
 /// as a different mode.
 const SCREEN_MIN_OMEGA_DIST: f64 = 0.5;
 
-/// Add the end point of a converged descent to the modes a multi-start knows.
-pub(super) fn note_mode(known: &mut Vec<Vec<f64>>, exit: InnerExit, end: &[f64]) {
-    if exit.converged() && !known.iter().any(|k| k == end) {
-        known.push(end.to_vec());
+/// Add the end point of a descent, objective `nll`, to the modes a multi-start knows. A stall at a
+/// large gradient ([`InnerExit::KinkStall`]) is no mode to stop at.
+pub(super) fn note_mode(known: &mut Vec<Mode>, exit: InnerExit, end: &[f64], nll: f64) {
+    let certified = matches!(exit, InnerExit::Converged | InnerExit::NmMoved);
+    if certified && !known.iter().any(|k| k.at == end) {
+        known.push(Mode { at: end.to_vec(), nll });
     }
 }
 
@@ -7739,7 +7742,7 @@ fn screen_descents(
     omega: &crate::types::OmegaMatrix, n_eta: usize, n: usize, subject_id: &str, max_iter: usize,
     tol: f64, precond: Option<&[f64]>, stop_precond: Option<&[f64]>,
     stall_at: &dyn Fn(&[f64]) -> bool, prime: Option<&PrimeFn<'_>>, metric: Option<Metric<'_, '_>>,
-    known: &mut Vec<Vec<f64>>,
+    known: &mut Vec<Mode>,
 ) -> Vec<ScreenDescent> {
     screen_walk(screen_pool(obj, omega, n_eta, n, subject_id), omega, |mut cand| {
         // No kink escape on this probe (#3159 review): one of many Sobol-screen points,
@@ -7760,9 +7763,9 @@ fn screen_descents(
             false,
             metric.map(|m| m.after(known)),
         );
-        note_mode(known, ok, &cand);
         cand.iter().all(|v| v.is_finite()).then(|| {
             let v = obj(&cand);
+            note_mode(known, ok, &cand, v);
             (cand, ok, v)
         })
     })

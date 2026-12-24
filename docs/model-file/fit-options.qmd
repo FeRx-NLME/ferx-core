@@ -320,7 +320,7 @@ When the screen moves any subject's EBE at the final re-solve, the fit reports `
 
 #### Descents to a known mode {#known-mode}
 
-Most of the screen's descents, and most of the per-coordinate seeds', lead back to a mode the search already has. Each stops once that is certain: with $r$ the distance to the known mode in the metric of the [search's curvature](../estimation/foce.qmd#inner-loop-metric), Newton's method is bound to approach the mode from $r < \tfrac12$, and the step must point to it, $2 g^\top(\eta - \hat\eta) > g^\top B^{-1} g$. A mode behind a barrier fails the second test, since the gradient points away from it. The search then takes the known mode. On 118 fits this left every OFV unchanged to $10^{-6}$ and cost 12% less. A search on the plain metric runs each descent to its end.
+Most of the screen's descents, and most of the per-coordinate seeds', lead back to a mode the search already has. Each stops once that is certain: with $r$ the distance to the known mode in the metric of the [search's curvature](../estimation/foce.qmd#inner-loop-metric), Newton's method is bound to approach the mode from $r < \tfrac12$, and the step must point to it, $2 g^\top(\eta - \hat\eta) > g^\top B^{-1} g$. A mode behind a barrier fails the second test, since the gradient points away from it. The search then takes the known mode. A descent already lower than that mode goes on, and an end point where the gradient is still large does not count as a mode. On 118 fits this left every OFV unchanged to $10^{-6}$ and cost 12% less. A search on the plain metric runs each descent to its end.
 
 #### The flip-flop twin seed {#inner-twin-seed}
 

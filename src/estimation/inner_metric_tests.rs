@@ -786,7 +786,7 @@ fn a_large_stack_takes_the_structured_search_too() {
 
 /// The rule itself at `B = I`, for a mode at a distance `r` along an axis and a Newton step of
 /// `t·r` towards it: `r < ½`, and the step ends nearer the mode than it began, `0 < t < 2`.
-/// Mutations: either condition dropped -> red.
+/// Never from below the mode. Mutations: any of the three conditions dropped -> red.
 #[test]
 fn a_search_leads_to_a_mode_its_newton_step_is_bound_to_approach() {
     let prior = [1.0, 0.0, 0.0, 1.0];
@@ -798,7 +798,9 @@ fn a_search_leads_to_a_mode_its_newton_step_is_bound_to_approach() {
         let (mut sm, zero, x) = (StructuredMetric::new(2), [0.0; 2], [1.0, 2.0]);
         let (g, mut d) = ([-t * r, 0.0], [0.0; 2]);
         assert!(sm.direction(&metric, &x, &zero, &zero, false, false, &g, &mut d));
-        sm.leads_to(&x, &g, &[1.0 + r, 2.0])
+        let mode = |nll: f64| Mode { at: vec![1.0 + r, 2.0], nll };
+        assert!(!sm.leads_to(&x, 3.0, &g, &mode(3.0 + 1e-8)), "from below the mode");
+        sm.leads_to(&x, 3.0, &g, &mode(3.0))
     };
     assert!(leads(0.49, 1.0) && !leads(0.51, 1.0));
     assert!(leads(0.1, 1.9) && !leads(0.1, 2.1));
@@ -819,8 +821,8 @@ fn a_descent_stops_at_a_known_mode_and_only_there() {
         h.copy_from_slice(&[2.0 * x[0] * x[0] + 0.1, 0.0, 0.0, 4.0]);
         Some(&prior[..])
     };
-    let run = |known: &[Vec<f64>]| {
-        let mut x = [0.4, 0.6];
+    let from = |start: [f64; 2], known: &[Mode]| {
+        let mut x = start;
         let before = STEPS.get();
         let exit = inner_minimize_with_grad(
             &f,
@@ -841,26 +843,33 @@ fn a_descent_stops_at_a_known_mode_and_only_there() {
         assert_eq!(exit, InnerExit::Converged);
         (x, STEPS.get() - before)
     };
+    let run = |known: &[Mode]| from([0.4, 0.6], known);
     let (own, steps) = run(&[]);
     assert!((own[0] - 1.0).abs() < 1e-9 && own[1].abs() < 1e-9, "{own:?}");
-    let near = vec![1.0 + 1e-11, 0.0];
-    let (end, short) = run(&[vec![-1.0, 0.0], near.clone()]);
-    assert_eq!(end[..], near[..]);
+    let mode = |at: [f64; 2]| Mode { nll: f(&at), at: at.to_vec() };
+    let (other, near) = (mode([-1.0, 0.0]), mode([1.0 + 1e-11, 0.0]));
+    let (end, short) = run(&[other.clone(), near.clone()]);
+    assert_eq!(end[..], near.at[..]);
     assert!(short < steps, "{short} of {steps} steps");
-    assert_eq!(run(&[vec![-1.0, 0.0]]), (own, steps));
+    assert_eq!(run(&[other]), (own, steps));
+    // An earlier descent stopped short, at `x = 0.9`. One that is already lower, on the far side of
+    // the bottom, heads towards that point and must not be put back on it.
+    // Mutation: drop the rule's comparison of the objectives -> 0.9.
+    let (end, _) = from([1.06, 0.0], &[mode([0.9, 0.0])]);
+    assert!((end[0] - 1.0).abs() < 1e-9, "{end:?}");
 }
 
 /// Only a certified end is a mode to stop at, and one is kept once.
 #[test]
 fn an_uncertified_end_is_no_known_mode() {
     let mut known = Vec::new();
-    for exit in [InnerExit::Failed, InnerExit::Stuck] {
-        note_mode(&mut known, exit, &[0.5]);
+    for exit in [InnerExit::Failed, InnerExit::Stuck, InnerExit::KinkStall] {
+        note_mode(&mut known, exit, &[0.5], 2.0);
     }
     assert!(known.is_empty());
-    note_mode(&mut known, InnerExit::Converged, &[0.5]);
-    note_mode(&mut known, InnerExit::Converged, &[0.5]);
-    assert_eq!(known, [vec![0.5]]);
+    note_mode(&mut known, InnerExit::Converged, &[0.5], 2.0);
+    note_mode(&mut known, InnerExit::Converged, &[0.5], 2.0);
+    assert_eq!(known, [Mode { at: vec![0.5], nll: 2.0 }]);
 }
 
 /// The whole multi-start gives every subject the mode it gives when each descent runs to its own

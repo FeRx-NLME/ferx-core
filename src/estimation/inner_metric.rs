@@ -21,12 +21,23 @@ use nalgebra::DMatrix;
 /// `None` where the gradient pass at `x` left no rows for it.
 pub(super) type MetricFn<'a> = dyn Fn(&[f64], &mut [f64]) -> Option<&'a [f64]> + 'a;
 
+/// The slack of a multi-start's comparisons: a candidate replaces the incumbent when it is lower
+/// by more than this.
+pub(super) const MODE_SLACK: f64 = 1e-9;
+
+/// A mode an earlier descent found: where it is, and the objective there.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Mode {
+    pub(super) at: Vec<f64>,
+    pub(super) nll: f64,
+}
+
 /// The metric a search takes, and the modes of its objective already found.
 #[derive(Clone, Copy)]
 pub(super) struct Metric<'m, 'k> {
     pub(super) at: &'m MetricFn<'m>,
     /// A search on its way to one of these returns it ([`StructuredMetric::leads_to`]).
-    pub(super) known: &'k [Vec<f64>],
+    pub(super) known: &'k [Mode],
 }
 
 impl<'m> Metric<'m, '_> {
@@ -35,7 +46,7 @@ impl<'m> Metric<'m, '_> {
     }
 
     /// The same metric for a descent after `known` were found.
-    pub(super) fn after<'k>(self, known: &'k [Vec<f64>]) -> Metric<'m, 'k> {
+    pub(super) fn after<'k>(self, known: &'k [Mode]) -> Metric<'m, 'k> {
         #[cfg(test)]
         let known = if FORGET.get() { &[] } else { known };
         Metric { at: self.at, known }
@@ -147,8 +158,13 @@ impl StructuredMetric {
     /// minimiser (for a self-concordant function; Nesterov & Nemirovskii 1994), so `r < ½` is where
     /// it is bound to come nearer, and it must: `‖mode − x − d‖ < r`, which is
     /// `2·gᵀ(x − mode) > λ²`. A mode beyond a barrier fails that: the gradient points away from it.
-    pub(super) fn leads_to(&mut self, x: &[f64], g: &[f64], mode: &[f64]) -> bool {
-        self.bs.iter_mut().zip(mode.iter().zip(x)).for_each(|(b, (m, x))| *b = m - x);
+    /// A search only goes down, so from below the mode's objective `f` cannot end there: the mode
+    /// was a stop short of the bottom, or another one is near.
+    pub(super) fn leads_to(&mut self, x: &[f64], f: f64, g: &[f64], mode: &Mode) -> bool {
+        if f + MODE_SLACK < mode.nll {
+            return false;
+        }
+        self.bs.iter_mut().zip(mode.at.iter().zip(x)).for_each(|(b, (m, x))| *b = m - x);
         quad(&self.b, &self.bs) < 0.25 && -2.0 * dot(g, &self.bs) > self.decrement
     }
 
