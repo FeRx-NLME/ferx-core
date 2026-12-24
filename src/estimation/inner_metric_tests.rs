@@ -511,6 +511,7 @@ fn a_plain_search_scores_its_steps_by_value() {
             None,
             &never,
             false,
+            &|| None,
             false,
             metric,
         );
@@ -837,6 +838,7 @@ fn a_descent_stops_at_a_known_mode_and_only_there() {
             None,
             &|_| false,
             false,
+            &|| None,
             false,
             Some(Metric::of(&metric).after(known)),
         );

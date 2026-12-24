@@ -793,7 +793,7 @@ fn legacy_step(
     obj: &dyn Fn(&[f64]) -> f64, grad: &dyn Fn(&[f64]) -> Vec<f64>, x: &[f64], d: &[f64],
     g: &[f64], n: usize, f0: f64,
 ) -> (f64, f64, Option<Vec<f64>>) {
-    match exact_step_verified_by_gradient(obj, None, grad, x, d, f0, g, None, false, &|| false) {
+    match exact_step_verified_by_gradient(obj, None, grad, x, d, f0, g, None, false) {
         Some(Verdict::Verified(fc, gc)) => (1.0, fc, Some(gc)),
         verdict => {
             let g_full = match verdict {
@@ -1054,8 +1054,8 @@ fn line_search_finds_armijo_step_quickly() {
         obj(xx)
     };
     let mut trial = [0.0];
-    let (alpha, f_new) =
-        backtracking_line_search(&counting, None, &x, &d, &g, f0, &mut trial, false, false);
+    let (alpha, f_new, _) =
+        backtracking_line_search(&counting, None, &x, &d, &g, f0, &mut trial, false, false, None);
     let evals = evals.get();
     assert!(alpha > 0.0, "a descent step must be found");
     let c1 = 1e-4;
@@ -1082,8 +1082,8 @@ fn line_search_rejects_non_descent_direction() {
     let d = [g[0]]; // SAME sign as g → dg = +36 ≥ 0 (ascent)
     let f0 = obj(&x);
     let mut trial = [0.0];
-    let (alpha, f_new) =
-        backtracking_line_search(&obj, None, &x, &d, &g, f0, &mut trial, false, false);
+    let (alpha, f_new, _) =
+        backtracking_line_search(&obj, None, &x, &d, &g, f0, &mut trial, false, false, None);
     assert_eq!(alpha, 0.0);
     assert_eq!(f_new, f0);
 }
@@ -1105,14 +1105,14 @@ fn line_search_survives_non_finite_objective() {
     // Every trial step returns NaN — must not panic, must report no step.
     let nan_obj = |_: &[f64]| -> f64 { f64::NAN };
     let mut trial = [0.0];
-    let (alpha, f_new) =
-        backtracking_line_search(&nan_obj, None, &x, &d, &g, f0, &mut trial, false, false);
+    let (alpha, f_new, _) =
+        backtracking_line_search(&nan_obj, None, &x, &d, &g, f0, &mut trial, false, false, None);
     assert_eq!(alpha, 0.0, "a never-finite objective yields no step");
     assert_eq!(f_new, f0, "baseline objective is returned unchanged");
     // +inf trials behave identically (never accepted, never a panic).
     let inf_obj = |_: &[f64]| -> f64 { f64::INFINITY };
-    let (alpha, f_new) =
-        backtracking_line_search(&inf_obj, None, &x, &d, &g, f0, &mut trial, false, false);
+    let (alpha, f_new, _) =
+        backtracking_line_search(&inf_obj, None, &x, &d, &g, f0, &mut trial, false, false, None);
     assert_eq!(alpha, 0.0);
     assert_eq!(f_new, f0);
 }
@@ -1128,10 +1128,25 @@ fn line_search_rejects_non_finite_direction() {
     let d = [f64::INFINITY]; // dg = −inf: a non-finite "descent" direction
     let f0 = obj(&x);
     let mut trial = [0.0];
-    let (alpha, f_new) =
-        backtracking_line_search(&obj, None, &x, &d, &g, f0, &mut trial, false, false);
+    let (alpha, f_new, _) =
+        backtracking_line_search(&obj, None, &x, &d, &g, f0, &mut trial, false, false, None);
     assert_eq!(alpha, 0.0);
     assert_eq!(f_new, f0);
+}
+
+/// The slopes accept a step the values cannot resolve, and the values refute one they can: a step
+/// that ends level with its start although its slopes promise a decrease far above the solver's
+/// tolerance has crossed something the quadratic does not see, another basin or a corner
+/// (`moving_infusion_end_nonmem_anchor`, whose subject 34 ended 3.4 above its mode). Mutation: drop
+/// the comparison of the two decreases -> the second case is accepted.
+#[test]
+fn the_values_refute_a_decrease_the_slopes_only_claim() {
+    let verify = |dg: f64, slope: f64, alpha: f64, rise: f64| {
+        slope_verifies(&|_| vec![slope], &|| Some(1e-6), &[0.0], &[1.0], alpha, dg, 0.0, rise)
+    };
+    assert_eq!(verify(-1e-7, 0.0, 1.0, 3e-7), Some(vec![0.0]), "a rise within the tolerance");
+    assert_eq!(verify(-1.0, -0.9, 1.0, 3e-7), None, "level ends, a claimed decrease of 0.95");
+    assert_eq!(verify(-1.0, -0.9, 1e-7, 3e-7), Some(vec![-0.9]), "the same slopes, a short step");
 }
 
 /// The refactored dense BFGS (objective-tracked line search) still drives a
@@ -4665,13 +4680,16 @@ fn a_step_onto_an_ode_objective_has_its_pair_judged_as_ode() {
 /// | ODE at its noise floor (not improving) | 0 | noise-floor verified step, its gradient reused |
 /// | ODE, gradient still improving | 0 | ordinary line search, shorter step, nothing reused |
 /// | ODE at its noise floor | ¾ of the start's | converged at the floor |
-/// | ODE, exact gradient, still improving | 0 | gradient-verified step, its gradient reused |
-/// | ODE, exact gradient, at its noise floor | ¾ of the start's | converged at the floor, one gradient |
-/// | ODE, exact gradient here, FD at the end point | 0 | ordinary line search, shorter step |
+/// | ODE, exact slopes | 0 | the full step, on its slope, its gradient reused |
+/// | ODE, exact slopes, the short step | ¾ of the start's | the same: `φ` still falls at its end |
+/// | ODE, exact slopes, the bump above the solver's tolerance | 0 | the values decide, shorter step |
+/// | ODE, exact slopes, a step of `−2.5x₀` past the mode | −1.5 × the start's | refused: at the floor, converged; else shortened |
+/// | ODE, exact slopes here, FD at the end point | 0 | ordinary line search, shorter step |
 /// | exact, ascent direction | — | failed |
 ///
-/// The exact-gradient ODE rows are #3282's: without them the improving row's shorter step is
-/// the one the warm re-solve took, and the floor row asks the gradient twice at one point.
+/// Without the exact-slope rows the improving row's shorter step is the one the warm re-solve of
+/// #3282 took. Mutations: drop the tolerance test, or accept any slope, and a row of its own
+/// reddens.
 #[test]
 fn choose_step_takes_each_arm() {
     let lambda = 256.0;
@@ -4684,7 +4702,7 @@ fn choose_step_takes_each_arm() {
         vec![lambda * x[0]]
     };
     let run_with =
-        |end: f64, d: f64, stall: bool, exact_grad: &dyn Fn() -> bool, improving: bool| {
+        |end: f64, d: f64, stall: bool, slopes: &dyn Fn() -> Option<f64>, improving: bool| {
             let obj = move |x: &[f64]| {
                 10.0 + 0.5 * lambda * x[0] * x[0] + if x[0] == end { 5e-11 } else { 0.0 }
             };
@@ -4700,14 +4718,14 @@ fn choose_step_takes_each_arm() {
                 f0,
                 None,
                 stall,
-                exact_grad,
+                slopes,
                 improving,
                 &mut buf,
                 false,
             )
         };
     let run = |end: f64, d: f64, stall: bool, improving: bool| {
-        run_with(end, d, stall, &|| false, improving)
+        run_with(end, d, stall, &|| None, improving)
     };
     let newton = -x0;
     match run(0.0, newton, false, false) {
@@ -4741,30 +4759,43 @@ fn choose_step_takes_each_arm() {
         "ODE floor, ∇ not halved: converged at the floor"
     );
     assert_eq!(grads.get(), 1, "ODE floor: the full step's gradient, once");
-    match run_with(0.0, newton, true, &|| true, true) {
-        StepChoice::Step { alpha, g_new, .. } => {
-            assert_eq!(alpha, 1.0, "ODE, exact gradient, improving: the verified full step");
-            assert_eq!(
-                g_new,
-                Some(vec![0.0]),
-                "ODE, exact gradient, improving: the end point's gradient is handed back"
-            );
+    // Exact slopes, of an objective known to 1e-10 relative: the bump is within it.
+    let known = || Some(1e-10);
+    for (end, d) in [(0.0, newton), (0.75 * x0, short)] {
+        for improving in [true, false] {
+            match run_with(end, d, true, &known, improving) {
+                StepChoice::Step { alpha, g_new, .. } => {
+                    assert_eq!(alpha, 1.0, "ODE, exact slopes: the full step to {end:e}");
+                    assert_eq!(g_new, Some(vec![lambda * end]), "its gradient is handed back");
+                }
+                _ => panic!("ODE, exact slopes: the step to {end:e} must be taken"),
+            }
+            assert_eq!(grads.get(), 1, "one gradient");
         }
-        _ => panic!("ODE, exact gradient, improving: the verified step must be taken"),
     }
+    let shorter = |choice: StepChoice, label: &str| match choice {
+        StepChoice::Step { alpha, .. } => {
+            assert!(alpha > 0.0 && alpha < 1.0, "{label}: a shorter step, α = {alpha}");
+        }
+        _ => panic!("{label}: the line search must take a step"),
+    };
+    // The bump is above what the solver leaves open: the values decide.
+    shorter(run_with(0.0, newton, true, &|| Some(1e-12), true), "a tighter solver");
+    assert_eq!(grads.get(), 0, "a tighter solver: the slope is not asked");
+    // Past the mode by more than the start was short of it: φ rises, and so says the slope.
+    let past = -2.5 * x0;
+    shorter(run_with(f64::NAN, past, true, &known, true), "past the mode");
     assert!(
-        matches!(run_with(0.75 * x0, short, true, &|| true, false), StepChoice::ConvergedAtFloor),
-        "ODE floor, exact gradient, ∇ not halved: converged at the floor"
+        matches!(run_with(f64::NAN, past, true, &known, false), StepChoice::ConvergedAtFloor),
+        "past the mode, at the floor: converged"
     );
-    assert_eq!(grads.get(), 1, "ODE floor, exact gradient: the full step's gradient, once");
+    assert_eq!(grads.get(), 1, "past the mode, at the floor: one gradient");
     // Provenance (#3282 review): exact at the start, finite differences at the end point (the
     // first gradient this call takes). Not a verification: the line search's shorter step.
-    match run_with(0.0, newton, true, &|| grads.get() == 0, true) {
-        StepChoice::Step { alpha, .. } => {
-            assert!(alpha < 1.0, "ODE, FD at the end point: not verified, α = {alpha}");
-        }
-        _ => panic!("ODE, FD at the end point: the line search must take a step"),
-    }
+    shorter(
+        run_with(0.0, newton, true, &|| (grads.get() == 0).then_some(1e-10), true),
+        "FD at the end point",
+    );
     assert!(
         matches!(run(0.0, x0, false, false), StepChoice::Failed),
         "an ascent direction: failed"
@@ -6063,7 +6094,7 @@ fn inner_drivers_stop_on_repeated_exact_non_moves() {
                 None,
                 &never_stall,
                 false,
-                &|| false,
+                &|| None,
                 false,
                 None,
             )
@@ -6080,7 +6111,7 @@ fn inner_drivers_stop_on_repeated_exact_non_moves() {
                 None,
                 &never_stall,
                 false,
-                &|| false,
+                &|| None,
                 false,
             )
         };
@@ -6133,7 +6164,7 @@ fn inner_drivers_do_not_call_a_moving_gradient_stuck() {
                     None,
                     &never_stall,
                     false,
-                    &|| false,
+                    &|| None,
                     false,
                     None,
                 )
@@ -6150,7 +6181,7 @@ fn inner_drivers_do_not_call_a_moving_gradient_stuck() {
                     None,
                     &never_stall,
                     false,
-                    &|| false,
+                    &|| None,
                     false,
                 )
             };
@@ -6188,7 +6219,7 @@ fn inner_drivers_do_not_call_a_moving_iterate_stuck() {
                 None,
                 &never_stall,
                 false,
-                &|| false,
+                &|| None,
                 false,
                 None,
             )
@@ -6205,7 +6236,7 @@ fn inner_drivers_do_not_call_a_moving_iterate_stuck() {
                 None,
                 &never_stall,
                 false,
-                &|| false,
+                &|| None,
                 false,
             )
         };
@@ -6242,7 +6273,7 @@ fn inner_drivers_do_not_call_a_cumulative_drift_stuck() {
                 None,
                 &never_stall,
                 false,
-                &|| false,
+                &|| None,
                 false,
                 None,
             )
@@ -6259,7 +6290,7 @@ fn inner_drivers_do_not_call_a_cumulative_drift_stuck() {
                 None,
                 &never_stall,
                 false,
-                &|| false,
+                &|| None,
                 false,
             )
         };
@@ -7421,11 +7452,14 @@ fn gradient_timing_follows_each_fits_reading_of_the_variable() {
 /// read-back at the end of the solve -> `ipreds` is `None` for the solves counted below.
 #[test]
 fn the_kept_walk_returns_the_modes_predictions_bit_for_bit() {
-    // Of the solves here only a plain search's has its last walk at a point other than its end.
+    // Of the solves here only a plain search's has its last walk at a point other than its end,
+    // and only on finite differences: on the exact gradient the slopes accept the full step.
     let _plain = crate::estimation::inner_optimizer::plain_metric();
     use std::path::Path;
-    let model = crate::parser::model_parser::parse_model_file(Path::new("examples/mm_oral.ferx"))
-        .expect("model");
+    let mut model =
+        crate::parser::model_parser::parse_model_file(Path::new("examples/mm_oral.ferx"))
+            .expect("model");
+    model.gradient_method = crate::types::GradientMethod::Fd;
     let pop = crate::read_nonmem_csv(Path::new("data/mm_oral.csv"), None, None).expect("data");
     let params = model.default_params.clone();
     let before = BEST_WALK_RESTORES.with(|c| c.get());

@@ -470,7 +470,7 @@ fn an_unclean_tight_pass_names_the_counters_that_were_not_clean() {
 /// compared. `min_dt = 0.5` is where the fit's own tolerance (1e-6) integrates cleanly — the
 /// post-fit solver pass carries no `W_ODE_SOLVER_DIAGNOSTICS`, and the fit-side re-solve, EBE
 /// search included, is clean (the reason names the tighter side) — while 1e-7 force-accepts
-/// 144 steps there (measured: macOS arm64). At 1e-8 the fit-side re-solve clamps too (#2994
+/// 144 steps there (measured: macOS arm64). At 1e-9 the fit-side re-solve clamps too (#2994
 /// review r7), which is why the fixture sits lower. The straddle is asserted, so the fixture
 /// cannot quietly turn into one where the fit side is unclean.
 #[test]
@@ -496,9 +496,9 @@ fn a_tight_pass_that_clamped_is_reported_unchecked_not_compared() {
     assert!(msg.contains("The fit and its OFV are unaffected"), "{msg}");
     assert!(!msg.contains("not reliable"), "{msg}");
 
-    // The other side of the pair: at 1e-8 the fit-side re-solve clamps too, so the published
+    // The other side of the pair: at 1e-9 the fit-side re-solve clamps too, so the published
     // objective rests on freeze-padded trajectories and must not be called unaffected (#3154).
-    let r = evaluate(&prep, 1e-8);
+    let r = evaluate(&prep, 1e-9);
     let msg = r
         .warnings
         .iter()

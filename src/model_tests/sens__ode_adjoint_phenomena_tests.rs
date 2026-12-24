@@ -5249,7 +5249,13 @@ fn an_unanchored_onset_loses_the_second_derivative() {
     assert!(grad > 1e-3, "gradient gap with the onset unanchored: {grad:.2e}");
     // The transit `n = 0.5` kernel has no Taylor series at its onset: unanchored, the recorder
     // meets the `NaN` of `rate_onset_continued` and the subject leaves the adjoint (the pre-fix
-    // scope decline), instead of being served with the wrong second derivative.
+    // scope decline), instead of being served with the wrong second derivative. At a point where a
+    // stage lands on the onset: that depends on η (it does not at the mode, nor at `probe_eta`).
+    let served = |m: &CompiledModel, s: &Subject| {
+        let p = m.default_params.clone();
+        let eta: Vec<f64> = probe_eta(m.n_eta).iter().map(|v| 4.0 * v).collect();
+        subject_adjoint_packed_gradient(m, s, &p, &pack_params(&p), &eta, true).is_some()
+    };
     let m = tight(parse_model_string(&lagged_kernel_model("transit", 0.5, "route")).unwrap());
     let s = lagged_kernel_subject(&m);
     // (As its ODE twin: a route-lagged `transit` is a modified-release model, whose plan is
