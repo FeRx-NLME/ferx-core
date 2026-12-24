@@ -2788,7 +2788,7 @@ pub fn run_loop_from_tape(
     };
     let out_w = out_adj.len() / seeds;
     let n_hard = spec.saveat.len();
-    let (mut probe, mut coef) = (take_buf(), take_buf());
+    let (mut probe, mut coef, mut twice) = (take_buf(), take_buf(), Vec::new());
     for e in log.entries.iter().rev() {
         match *e {
             Entry::Point { soft, idx, diverged } => {
@@ -2829,18 +2829,17 @@ pub fn run_loop_from_tape(
                     fill(&mut adj, sl.carried[r as usize], spec.methods[m].c);
                 }
                 let tape = log.tape[save as usize..][..k.tape].as_ptr() as *mut f64;
+                // A gradient's two adjoints are one call's, through a doubled table.
+                let (table, stride, seeds) = if k.rows {
+                    k.doubled(table, sl.total as u32, &mut twice);
+                    (&twice[..], 2 * stride, 1)
+                } else {
+                    (table, stride, seeds)
+                };
+                let at = adj.as_mut_ptr();
                 // SAFETY: `table` names slots below `sl.total`, each seed's block of `adj` holds
                 // as many, and the kernel reads `k.tape` doubles of its tape.
-                unsafe {
-                    k.call_seeds(
-                        tape,
-                        adj.as_mut_ptr(),
-                        stride,
-                        seeds,
-                        table.as_ptr(),
-                        b.lits.as_ptr(),
-                    )
-                };
+                unsafe { k.call_seeds(tape, at, stride, seeds, table.as_ptr(), b.lits.as_ptr()) };
                 match kind {
                     // An accept writes the state without reading it.
                     2 => fill(&mut adj, sl.u, spec.n),

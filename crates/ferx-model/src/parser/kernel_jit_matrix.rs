@@ -513,7 +513,9 @@ impl MatSpec {
             | Sweep::TangentReverseRows
             | Sweep::Gradient
             | Sweep::Taped
-            | Sweep::FromTape => return false,
+            | Sweep::TapeReverse
+            | Sweep::TapeCurvature
+            | Sweep::TapeGradient => return false,
         };
         debug_assert!(in_adj.iter().all(|v| v.to_bits() == 0), "accumulates from +0");
         let lb = if sweep == Sweep::Curvature { 1 } else { layout.base_lanes() };
