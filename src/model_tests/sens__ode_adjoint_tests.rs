@@ -9473,8 +9473,8 @@ fn production_sites_take_the_closed_form_inner_hessian() {
 }
 
 /// Rows that read η other than through their prediction decline the closed form — a FREM
-/// row (`θ_i + η_e`), the RUV-IIV scale `exp(2η_r)`, a dense residual covariance (a
-/// `block_sigma` pair) — and the kernel then returns the generic Hessian. Each fixture is
+/// row (`θ_i + η_e`), the RUV-IIV scale `exp(2η_r)`, a residual covariance that couples
+/// rows (a `correlation` line) — and the kernel then returns the generic Hessian. Each fixture is
 /// otherwise one the closed form serves. Mutations, each run: dropping the dense, RUV-IIV or
 /// FREM condition from `reads_eta_directly` reddens exactly its case.
 #[test]
@@ -9506,8 +9506,8 @@ fn rows_that_read_eta_directly_decline_the_closed_form_hessian() {
         &subject(&ruv, dose(), &TIMES, &[0.1, -0.05, 0.1]),
         &[0.1, -0.05, 0.1],
     );
-    let dense = parse_model_string(&dense_src("", true)).unwrap();
-    check("a dense residual covariance", &dense, &dense_subject(&dense), &[0.1, -0.15]);
+    let dense = parse_model_string(&dense_src("  correlation ar1(RHO) by ARM\n", false)).unwrap();
+    check("a residual covariance that couples rows", &dense, &dense_subject(&dense), &[0.1, -0.15]);
 }
 
 /// A row whose objective is undefined at these jets (an infinite prediction, so no finite variance) makes
@@ -17933,6 +17933,81 @@ fn closed_form_matrix_algebra_matches_the_recorded_kernel() {
             if label.ends_with("N=12") {
                 assert!(3 * kept < whole, "{label} {objective:?}: {kept} of {whole} instructions");
             }
+        }
+    }
+}
+
+/// A residual covariance that couples rows, in closed form (`ode_adjoint_coupled`) against the
+/// same objective recorded whole, FOCE and FOCEI: each serial kind and `block_sigma`, one block
+/// and several, with IIV on the residual, κ, an η density (FOCE's conditional form, its variance
+/// frozen for `∇_η l` alone), a variance without `f` (`R⁰` at `f₀`), and M3 rows beside it (FOCE's
+/// marginal keeps the coupling). The recorded program grows with the rows, not with their pairs.
+/// Mutation: drop any one term of `curvature_bar`, `grad_l_bar`, `marginal` or `pull` -> the
+/// gradients differ; route a coupling covariance to `recorded_whole` -> the instruction count.
+#[test]
+fn closed_form_coupled_covariance_matches_the_recorded_kernel() {
+    use ferx_model::sens::ode_provider::adjoint::{
+        objective_plan::PLAN_INSTRUCTIONS, subject_adjoint_gradient_at, Objective, PackedPoint,
+    };
+    let serial = |kind: &str| dense_src(&format!("  correlation {kind}(RHO) by ARM\n"), false);
+    let plain = |src: &str| {
+        let m = parse_model_string(src).unwrap();
+        let s = dense_subject(&m);
+        (m, s)
+    };
+    let one_block = |(m, mut s): (CompiledModel, Subject)| {
+        s.obs_rgroup.fill(1);
+        (m, s)
+    };
+    let mut cases: Vec<(String, (CompiledModel, Subject))> = Vec::new();
+    for kind in ["cs", "ar1", "car1"] {
+        cases.push((kind.into(), plain(&serial(kind))));
+        cases.push((format!("{kind}, one block"), one_block(plain(&serial(kind)))));
+    }
+    cases.push(("block_sigma within a row".into(), plain(&dense_src("", true))));
+    for (name, m, s) in ruv_dense_fixtures() {
+        cases.push((format!("{name}, iiv_on_ruv"), (m, s)));
+    }
+    let additive = |src: String| {
+        src.replace("  sigma PROP_ERR ~ 0.15 (sd)\n", "")
+            .replace("combined(PROP_ERR, ADD_ERR)", "additive(ADD_ERR)")
+    };
+    cases.push(("additive".into(), plain(&additive(serial("ar1")))));
+    let density = |src: String| src.replace("omega ETA_V ~ 0.04", "omega ETA_V ~ 0.04 density t()");
+    cases.push(("density".into(), plain(&density(serial("ar1")))));
+    cases.push(("density, additive".into(), plain(&density(additive(serial("cs"))))));
+    let (mut m3, s) = plain(&serial("ar1"));
+    m3.bloq_method = crate::types::BloqMethod::M3;
+    cases.push(("M3".into(), (m3, censor(s, &[0, 7]))));
+    let iov = tight(parse_model_string(ODE_IOV_BLOCK_SIGMA).unwrap());
+    let s = iov_two_endpoint_subject(&iov);
+    cases.push(("block_sigma across rows, iov".into(), (iov, s)));
+    // `car1` scored at ρ = 0 with rows half a time unit apart: the slope of `ρ^0.5` is infinite
+    // there. The parser drops a line whose ρ is fixed at 0, so a caller's start or a profile
+    // brings it here. Mutation: `coefficient_d1` returns that slope -> not finite.
+    let mut held = parse_model_string(&serial("car1")).unwrap();
+    held.default_params.theta[2] = 0.0;
+    let dose = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let mut s = subject(&held, dose, &[0.5, 1.0, 3.0, 6.5], &[0.1, -0.15]);
+    s.obs_rgroup = vec![1; 4];
+    cases.push(("car1 at ρ = 0".into(), (held, s)));
+
+    for (label, (model, s)) in cases {
+        assert!(model.residual_cov_at(&model.default_params).is_dense(), "{label}");
+        let params = moved_params(&model);
+        let x = pack_params(&params);
+        let pt = PackedPoint::new(&params, &x).unwrap();
+        for objective in [Objective::Focei, Objective::Foce] {
+            // FOCEI under M3 scores the rows one by one.
+            let eta = ebe_for(&model, &s, &params, 1e-12, objective == Objective::Focei);
+            let go = || subject_adjoint_gradient_at(&model, &s, &pt, eta.as_slice(), objective);
+            let closed = go().unwrap_or_else(|| panic!("{label} {objective:?}: in adjoint scope"));
+            let kept = PLAN_INSTRUCTIONS.with(|c| c.get());
+            let worst = whole_kernel_gap(&closed, go);
+            let whole = PLAN_INSTRUCTIONS.with(|c| c.get());
+            eprintln!("{label} {objective:?}: {worst:.1e}, {kept} of {whole} instructions");
+            assert!(worst < WHOLE_KERNEL_TOL, "{label} {objective:?}: {worst:.1e}");
+            assert!(kept < whole, "{label} {objective:?}: {kept} of {whole} instructions");
         }
     }
 }

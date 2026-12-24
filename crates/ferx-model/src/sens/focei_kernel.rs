@@ -28,7 +28,10 @@ use crate::sens::linsolve::structural_zero;
 #[cfg(test)]
 use crate::sens::num::NonRecording;
 use crate::sens::num::{wsum3, BranchCmp, PkNum};
-use crate::stats::residual_error::{eval_fmag, slot_fmag, LoadingForm, RBlocks, ResidualCov};
+use crate::stats::residual_error::{
+    coupled_entries, couples_rows, eval_fmag, slot_fmag, Coupling, LoadingForm, RBlocks,
+    ResidualCov,
+};
 use crate::types::{CompiledModel, ModelParameters, Subject};
 
 /// The population parameters the likelihood reads directly, as kernel values: Ω (by
@@ -276,6 +279,9 @@ pub struct LikCtx<'a> {
     /// The density groups over the vector the kernel's prior reads (#1716): the BSV groups,
     /// and under IOV each κ group per occasion of this subject (`stacked_groups`).
     pub(crate) densities: std::borrow::Cow<'a, [crate::stats::eta_density::EtaDensity]>,
+    /// [`Self::coupled_entries`], found on first use.
+    entries: std::cell::OnceCell<Option<Vec<(usize, usize, Coupling)>>>,
+    couples: std::cell::OnceCell<bool>,
 }
 
 /// The most σ loadings one row has: the residual-error owner's bound.
@@ -337,12 +343,44 @@ impl<'a> LikCtx<'a> {
         let keys = model.error_spec.obs_keys(subject);
         let cov = model.residual_cov_with(&params.residual_correlations, &params.theta);
         let densities = crate::stats::eta_density::subject_groups(model, subject);
-        LikCtx { model, subject, params, cov, keys, sde: model.is_sde(), densities }
+        LikCtx {
+            model,
+            subject,
+            params,
+            cov,
+            keys,
+            sde: model.is_sde(),
+            densities,
+            entries: Default::default(),
+            couples: Default::default(),
+        }
+    }
+
+    /// The entries `R` couples two rows at, `None` where the subject's residual blocks are
+    /// missing.
+    pub(crate) fn coupled_entries(&self) -> Option<&[(usize, usize, Coupling)]> {
+        let entries = self.entries.get_or_init(|| {
+            let slots: Vec<_> = (0..self.n()).map(|j| self.loading_slots(j)).collect();
+            coupled_entries(&slots, self.subject, self.params.sigma.values.len(), self.cov)
+        });
+        entries.as_deref()
+    }
+
+    /// Whether `R` couples rows. A `block_sigma` between the two σ of one row is that row's
+    /// variance alone, so the row-by-row forms serve it; not under IIV on the residual, where a
+    /// random effect it shares with the prediction enters `H̃` differently in the two.
+    pub(crate) fn couples(&self) -> bool {
+        *self.couples.get_or_init(|| {
+            self.cov.serial.is_some()
+                || (self.cov.is_dense()
+                    && (self.model.residual_error_eta.is_some()
+                        || couples_rows(|j| self.loading_slots(j), self.subject, self.cov.pairs)))
+        })
     }
 
     /// The subject's observation rows (the kernel's `f` holds `2n` under an SDE).
     #[inline]
-    fn n(&self) -> usize {
+    pub(crate) fn n(&self) -> usize {
         self.subject.observations.len()
     }
 
@@ -366,7 +404,7 @@ impl<'a> LikCtx<'a> {
     /// (`subject.fremtype.iter().any(|&ft| ft > 0)`, `stats::likelihood`), so an unmapped
     /// non-zero `FREMTYPE` is scored row by row here too (#2093 review).
     pub fn dense(&self) -> bool {
-        self.cov.is_dense()
+        self.couples()
             && !self.subject.fremtype.iter().any(|&ft| ft > 0)
             && !(0..self.subject.observations.len()).any(|j| self.censored(j).is_some())
     }
@@ -449,6 +487,36 @@ impl<'a> LikCtx<'a> {
     fn variance<T: PkNum>(&self, j: usize, f: T, ruv: T, p: &ParT<T>) -> (T, T, T) {
         let v = self.loadings_variance(j, d2_seed(f), &p.map_rows(d2_const));
         (v.v.v * ruv, v.v.g[0] * ruv, v.g[0].g[0] * ruv)
+    }
+
+    /// Row `j`'s σ slots, in the order of its loadings (the values are not set).
+    pub(crate) fn loading_slots(&self, j: usize) -> Vec<(usize, f64)> {
+        let shape =
+            self.model.error_spec.loading_shape(self.keys[j], self.params.sigma.values.len());
+        shape.iter().map(|&(i, _)| (i, 0.0)).collect()
+    }
+
+    /// Row `j`'s `V` and then its loadings `c_s·σ_s` at `f`, each with its derivative in `f`:
+    /// what every entry of a coupling `R`'s row is made of. With `eta`, `V` is times the RUV
+    /// scale and the loadings times its root.
+    pub(crate) fn covariance_row<T: PkNum>(
+        &self, j: usize, f: T, eta: Option<&[T]>, p: &ParT<T>,
+    ) -> Vec<DualT<1, T>> {
+        let lift = |x: T| DualT { v: x, g: [T::from_f64(0.0)] };
+        let pk = p.map_rows(lift);
+        let fd = DualT { v: f, g: [T::from_f64(1.0)] };
+        let root = match (eta, self.model.residual_error_eta) {
+            (Some(eta), Some(r)) => Some(eta[r].exp()),
+            _ => None,
+        };
+        let ruv = eta.map_or(T::from_f64(1.0), |eta| self.ruv_scale(eta));
+        let (l, n) = self.loadings(j, fd, &pk);
+        std::iter::once(self.variance_v(j, fd, lift(ruv), &pk))
+            .chain(l[..n].iter().map(|&(i, c)| {
+                let x = c * pk.sigma.get(i).copied().unwrap_or(lift(T::from_f64(f64::NAN)));
+                root.map_or(x, |s| x * lift(s))
+            }))
+            .collect()
     }
 
     /// `V` of row `j` at `f` (times the RUV scale).
@@ -875,6 +943,14 @@ pub fn focei_row_parts<T: PkNum>(
     }
 }
 
+/// [`RowParts`] without any row's own part: the prior's (and a density group's) `f0`, `base` and
+/// `q`, for a residual covariance that couples rows.
+pub(crate) fn prior_parts<T: PkNum>(ctx: &LikCtx, eta: &[T], p: &ParT<T>) -> RowParts<T> {
+    let f0 = T::from_f64(0.5) * ctx.prior(eta, p);
+    let zeros = vec![T::from_f64(0.0); eta.len()];
+    RowParts::new(ctx, f0, &[], Vec::new(), Default::default(), (&[], &zeros), eta, p, None)
+}
+
 /// The diagonal conditional objective with its matrix algebra left out: what the rows, the prior
 /// and a non-Gaussian term give, each a scalar function of its own row's predictions and the
 /// parameters. `Self::reduce` finishes it over any `T`; a compiled gradient records only these
@@ -1162,11 +1238,11 @@ pub fn foce_f<T: PkNum>(
         f0.push(f[j] - wsum3(0.0, (0..nn).map(|k| (one, gj[k], eta[k]))));
         lg.push((0..nn).map(|cc| wsum3(0.0, (cc..nn).map(|r| (one, lch[r][cc], gj[r])))).collect());
     }
-    let dense = ctx.cov.is_dense();
+    let dense = ctx.couples();
     let rm: Option<Vec<Vec<T>>> = dense.then(|| ctx.r_matrix(fpop.unwrap_or(&f0), p).0);
     let var = |j: usize| wsum3(0.0, (0..nn).map(|k| (one, lg[j][k], lg[j][k])));
     let MarginalRows { half_logs, rdiag, res, quant } =
-        foce_rows(ctx, f, &f0, &var, fpop, rm.as_deref(), eta, p)?;
+        foce_rows(ctx, f, &f0, &var, fpop, dense, eta, p)?;
     let nq = quant.len();
     // Woodbury on a diagonal `R⁰` is a subtractive identity, accurate to `≈ eps·(1 + tr S)`
     // with `S = LᵀGᵀD⁻¹GL` (`Ω = LLᵀ`, `GL` = `lg`). A row whose `R⁰` is tiny next to its
@@ -1275,8 +1351,8 @@ pub struct MarginalRows<T> {
 /// censored row only). A FREM row's linearised mean is its `θ_i` (`θ_i + η_e` less `η_e`).
 #[allow(clippy::too_many_arguments)]
 pub fn foce_rows<T: PkNum>(
-    ctx: &LikCtx, f: &[T], f0: &[T], var: &dyn Fn(usize) -> T, fpop: Option<&[T]>,
-    rm: Option<&[Vec<T>]>, eta: &[T], p: &ParT<T>,
+    ctx: &LikCtx, f: &[T], f0: &[T], var: &dyn Fn(usize) -> T, fpop: Option<&[T]>, coupled: bool,
+    eta: &[T], p: &ParT<T>,
 ) -> Option<MarginalRows<T>> {
     let c = |x: f64| T::from_f64(x);
     let n = ctx.n();
@@ -1291,13 +1367,7 @@ pub fn foce_rows<T: PkNum>(
         // the marginal linearises η out).
         let rd = match frem {
             Some(row) => ctx.frem_pred_var(row, eta, p).1,
-            None => {
-                let v = match rm {
-                    Some(m) => m[j][j],
-                    None => ctx.variance_v(j, r_eval[j], c(1.0), p),
-                };
-                v + ctx.extra(f, j)
-            }
+            None => ctx.variance_v(j, r_eval[j], c(1.0), p) + ctx.extra(f, j),
         };
         if !positive_finite(rd) {
             return None;
@@ -1309,7 +1379,7 @@ pub fn foce_rows<T: PkNum>(
                 out.res.push(c(y) - mean);
                 out.rdiag.push(rd);
                 out.quant.push(j);
-                if rm.is_none() {
+                if !coupled {
                     logs = logs + rd.ln();
                 }
             }

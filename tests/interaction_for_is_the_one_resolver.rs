@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 const ALLOWED: &[(&str, usize, &str)] = &[
     (
         "crates/ferx-model/src/sens/ode_adjoint_objective.rs",
-        7,
+        8,
         "`ObjectiveAt::interaction` is the kernel's own field, the flag the adjoint entries are \
          called with (`Objective::{Focei, Foce}`, resolved by the caller); no `FitOptions` reaches \
          it (#3704)",
