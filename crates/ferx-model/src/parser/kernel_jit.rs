@@ -6299,8 +6299,8 @@ impl Plan {
     /// The forward at the base layout `layout` and its tangent along each of `seeds` directions
     /// (#2980): `u` and `params` as [`Self::forward_kept`]'s at `layout`, `tu` per seed every
     /// input's tangents (η's then θ's, `layout`'s lanes each). Each chunk runs its primal once
-    /// and each seed's tangent ([`Sweep::TangentRows`]); a loop call runs per seed at one
-    /// tangent. Kept for [`Self::reverse_rows`] and read through [`Self::rows_out`]. `None`
+    /// and each seed's tangent ([`Sweep::TangentRows`]), and so does each body of a loop call's
+    /// one run. Kept for [`Self::reverse_rows`] and read through [`Self::rows_out`]. `None`
     /// where a chunk has no such kernel or a loop call fails.
     pub fn forward_rows(
         &self, layout: Layout, u: &[f64], params: &[f64], tu: &[f64], seeds: usize,
@@ -6420,7 +6420,8 @@ impl Plan {
     /// η's then θ's lanes at the forward's layout) and, per seed, their tangents along that
     /// seed's direction (`ut_bar`, `pt_bar`, seed-major). Each chunk runs the shared reverse once
     /// and each seed's tangent of it, as an ODE call's bodies do; another loop call runs per
-    /// seed (forward over reverse at one tangent, its own log). `false` where a chunk has no such kernel or a loop call fails.
+    /// seed (forward over reverse at one tangent, its own log). `false` where a chunk has no such
+    /// kernel or a loop call fails.
     #[allow(clippy::too_many_arguments)]
     pub fn reverse_rows(
         &self, r: &RowsFwd, du_bar: &[f64], dut_bar: Option<&[f64]>, u_bar: &mut [f64],

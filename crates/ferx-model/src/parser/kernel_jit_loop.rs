@@ -1300,7 +1300,8 @@ impl Log {
 }
 
 /// Free this thread's pooled slot buffers and run logs
-/// (`kernel_jit::release_thread_caches`, #3077): each keeps the largest run it ever served. A pool borrowed right now is left.
+/// (`kernel_jit::release_thread_caches`, #3077): each keeps the largest run it ever served. A
+/// pool borrowed right now is left.
 pub(super) fn release_thread_buffers() {
     let _ = BUFS.try_with(|p| p.try_borrow_mut().map(|mut p| *p = Vec::new()));
     let _ = LOGS.try_with(|p| p.try_borrow_mut().map(|mut p| *p = Vec::new()));
@@ -1394,7 +1395,8 @@ struct LoopRun {
 }
 
 /// A rows run's tangents ([`run_loop_rows`]): per seed its slots' tangent lanes (`stride` doubles
-/// each, the slots' and room for the next seed's tape), its inputs' tangents, and what the run takes per seed — points and the pending
+/// each, the slots' and room for the next seed's tape), its inputs' tangents, and what the run
+/// takes per seed — points and the pending
 /// continuous extension.
 struct Rows {
     seeds: usize,
