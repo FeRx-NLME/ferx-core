@@ -3018,7 +3018,7 @@ fn a_run_of_many_legs_reverses_bit_for_bit_like_one_of_one() {
             let (mut g, mut t) = ([0.0; 2], [0.0; 4]);
             assert!(plan.reverse_rows(&rf, &du, None, &mut g, &mut [], &mut t, &mut []));
             bits.extend(g.iter().chain(&t).map(|x| x.to_bits()));
-            ode_loop::LEG_AT.with(|c| c.set(usize::MAX));
+            ode_loop::LEG_AT.with(|c| c.set(1 << 20));
             (bits, steps, tape)
         };
         let ((one, steps, whole), (many, _, kept)) = (run(usize::MAX), run(1));
