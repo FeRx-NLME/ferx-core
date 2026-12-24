@@ -513,7 +513,9 @@ esac
 }
 
 const DENIED: &str = "pull request create failed: GraphQL: GitHub Actions is not permitted to create or approve pull requests (createPullRequest)\n";
-const NEW_BRANCH: &str = "ci/weights-refresh-20261222-9";
+/// Dated far ahead: the clean-up compares a branch's date with the clock, so a real date would
+/// turn stale two days later and fail this test from then on.
+const NEW_BRANCH: &str = "ci/weights-refresh-20991222-9";
 const ORPHAN: &str = "ci/weights-refresh-20261208-5";
 
 /// The branches deleted by `api -X DELETE`.

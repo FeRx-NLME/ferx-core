@@ -17982,6 +17982,15 @@ fn closed_form_coupled_covariance_matches_the_recorded_kernel() {
     let iov = tight(parse_model_string(ODE_IOV_BLOCK_SIGMA).unwrap());
     let s = iov_two_endpoint_subject(&iov);
     cases.push(("block_sigma across rows, iov".into(), (iov, s)));
+    // `car1` scored at ρ = 0 with rows half a time unit apart: the slope of `ρ^0.5` is infinite
+    // there. The parser drops a line whose ρ is fixed at 0, so a caller's start or a profile
+    // brings it here. Mutation: `coefficient_d1` returns that slope -> not finite.
+    let mut held = parse_model_string(&serial("car1")).unwrap();
+    held.default_params.theta[2] = 0.0;
+    let dose = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let mut s = subject(&held, dose, &[0.5, 1.0, 3.0, 6.5], &[0.1, -0.15]);
+    s.obs_rgroup = vec![1; 4];
+    cases.push(("car1 at ρ = 0".into(), (held, s)));
 
     for (label, (model, s)) in cases {
         assert!(model.residual_cov_at(&model.default_params).is_dense(), "{label}");
