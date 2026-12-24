@@ -616,3 +616,47 @@ fn the_step_size_settles_at_the_target_acceptance() {
         assert!((got / at).ln().abs() < 0.15, "settled at {got}, target step {at}");
     }
 }
+
+/// Whether a subject runs the gradient kernels is decided once, at `η = 0`. Two subjects'
+/// model is undefined exactly there and smooth everywhere else, so a rule that asked at the
+/// chain's current state would serve them from their first move on: they run the stand-in
+/// kernels throughout and are counted as declined; the others run gradients throughout.
+///
+/// Mutations: asking at the chain's state, or not counting the unserved chains.
+#[test]
+fn a_subject_without_a_gradient_at_zero_is_declined_for_the_whole_run() {
+    let text = MODEL.replace(
+        "V  = TVV * exp(ETA_V)",
+        "V  = if (WT > 80 && abs(ETA_V) < 1e-9) TVV * 1e308 * 1e308 - TVV * 1e308 * 1e308 else TVV * exp(ETA_V)",
+    ) + "\n[covariates]\n  WT continuous\n";
+    let model = parse_model_string(&text).unwrap();
+    let subjects: Vec<Subject> = (0..6)
+        .map(|i| {
+            let mut s = subject();
+            s.id = format!("{i}");
+            s.covariates.insert("WT".into(), if i < 2 { 90.0 } else { 70.0 });
+            s
+        })
+        .collect();
+    let pop = Population {
+        subjects,
+        covariate_names: vec!["WT".into()],
+        dv_column: "DV".into(),
+        input_columns: Vec::new(),
+        exclusions: None,
+        warnings: Vec::new(),
+    };
+    let opts = FitOptions {
+        method: EstimationMethod::Saem,
+        saem_kernel: SaemKernel::Hmc,
+        saem_n_exploration: Some(12),
+        saem_n_convergence: 8,
+        saem_n_chains: 1,
+        saem_seed: Some(3),
+        run_covariance_step: false,
+        ..Default::default()
+    };
+    let r = super::run_saem(&model, &pop, &model.default_params, &opts).expect("SAEM runs");
+    let g = r.saem_gradient_kernel.expect("a gradient schedule reports its kernels");
+    assert_eq!((g.declined, g.transitions), (2 * 20, 4 * 20));
+}

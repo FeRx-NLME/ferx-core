@@ -6904,7 +6904,6 @@ pub fn run_saem(
                                     subject,
                                     theta_ref,
                                     eta,
-                                    nll,
                                     kappas_i,
                                     mix,
                                     omega_iov_for_eta_mh,
@@ -6947,20 +6946,8 @@ pub fn run_saem(
                             };
 
                         // ---- Kernel 1: primary block move ----
-                        // Baseline for the first MH acceptance ratio is the cached
-                        // NLL (as in the non-mixture path). For a mixture that value
-                        // was computed under the previous iteration's drawn class, so
-                        // on a class flip the very first proposal is scored against a
-                        // slightly mismatched baseline — but the sweep recomputes the
-                        // NLL under the current class from the next step on, so the
-                        // effect is a single self-correcting proposal. Re-deriving the
-                        // baseline at the drawn class each iteration was tried and
-                        // measurably *worsened* the fit (it lets a wrong class draw
-                        // drag η, inflating Monte-Carlo variance), so the cached
-                        // baseline is deliberate (#987 review). The exception is the
-                        // orbit move above: it *moves* η, so the cached value would be
-                        // scored at the wrong point, and the orbit member's own
-                        // objective is the baseline instead (#2458).
+                        // Baseline for the first MH acceptance ratio: the cached NLL, or for a
+                        // mixture the one the class draw scored under the class it drew.
                         let mut nll_cur = nll;
                         let mut n_acc_primary = 0_usize;
                         let mut n_prop_primary = 0_usize;
@@ -7012,13 +6999,15 @@ pub fn run_saem(
                         let mut hmc_served = false;
                         // The engine serves this subject no gradient: M2 and M3 stand in.
                         let grad_unserved = hmc_in_scope && !gradient_serves_ref[i];
+                        if grad_unserved {
+                            gradient_declined_ref
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         let mut kappas_new: Option<Vec<Vec<f64>>> = None;
                         if hmc_in_scope && !grad_unserved {
                             // The chain's moments once it has ten draws; Ω's own factor before.
-                            // (A metric fitted to the posterior from the start — the Fisher
-                            // information at η = 0 — measured worse: the chains settle at once,
-                            // the exploration stop fires early, and the V1–KA trap of
-                            // `two_cpt_oral_cov` returns on 4 of 20 seeds.)
+                            // (The curvature at the f-SAEM mode instead of Ω's factor measured
+                            // no better: 2 % less work on `two_cpt_oral_cov`.)
                             let l_eta = m1b_chol.unwrap_or(&omega_ref.chol);
                             // Under IOV the move is joint over `[η, κ₁..κ_K]` (#2986), its
                             // metric block-diagonal: η's, then Ω_IOV's factor per occasion.
