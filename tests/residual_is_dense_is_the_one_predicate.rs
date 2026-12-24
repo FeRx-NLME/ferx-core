@@ -193,14 +193,15 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "crates/ferx-model/src/stats/residual_error.rs",
         "if correlations.is_empty() {",
         "variance_at_with_correlations (and its unguarded `_raw` twin, #2441) / \
-         compute_r_diag_with_correlations / compute_iwres_with_correlations: diagonal only",
+         compute_r_diag_with_correlations / compute_iwres_with_correlations: diagonal only; \
+         match_partners: lists the block_sigma pairs (a serial line adds its own, #3708)",
     ),
 ];
 
 /// How many times each allowed `(file, line)` may occur.
 fn allowed_count(file: &str, line: &str) -> usize {
     match (file, line) {
-        ("crates/ferx-model/src/stats/residual_error.rs", "if correlations.is_empty() {") => 4,
+        ("crates/ferx-model/src/stats/residual_error.rs", "if correlations.is_empty() {") => 5,
         _ => 1,
     }
 }

@@ -1353,7 +1353,7 @@ pub fn residual_rd2_corr(
 /// `block_sigma` cross-observation pairs and the serial `correlation` terms. Built from
 /// the same formulas as [`compute_r_matrix_with_correlations_scaled_cov`]
 /// (`loadings_variance_g`, `cross_observation_covariance`, `same_slot_covariance`, and
-/// the `serial_pairs_jet` coefficients), with the pair structure taken from the value
+/// the [`SerialShape`] coefficients), with the pair structure taken from the value
 /// loadings.
 ///
 /// `loadings(j)` gives row `j`'s σ loadings as generic values of its prediction (and of
@@ -1383,49 +1383,25 @@ pub fn r_matrix_g<T: crate::sens::num::PkNum>(
     // recomputed below on `T`): no value of a generic number is read.
     let lf: Vec<Vec<(usize, f64)>> =
         lt.iter().map(|l| l.iter().map(|&(i, _)| (i, 0.0)).collect()).collect();
-    let sigma_v = vec![0.0; sigma.len()];
-    for (j, k, _) in match_partners(
-        &lf,
-        &subject.obs_times,
-        &subject.obs_raw_times,
-        &subject.occasions,
-        &subject.obs_l2,
-        &sigma_v,
-        cov.pairs,
-    ) {
-        let c = cross_observation_covariance(&lt[j], &lt[k], sigma, cov.pairs, &rho);
-        r[j][k] = c;
-        r[k][j] = c;
+    let Some(entries) = coupled_entries(&lf, subject, sigma.len(), cov) else {
+        // Every entry is written: one block.
+        return (vec![vec![T::from_f64(f64::NAN); n]; n], RBlocks::one(n));
+    };
+    for (j, k, coupling) in entries {
+        let v = match (coupling, serial_rho) {
+            (Coupling::Sigma, _) => {
+                cross_observation_covariance(&lt[j], &lt[k], sigma, cov.pairs, &rho)
+            }
+            // C_jk(ρ) on `T`, so the serial ρ is differentiated exactly to every
+            // order (#2786: a recording takes the power, not a jet at ρ's value).
+            (Coupling::Serial(shape), Some(rho)) => {
+                shape.coefficient(rho) * same_slot_covariance(&lt[j], &lt[k], sigma)
+            }
+            (Coupling::Serial(_), None) => continue,
+        };
+        r[j][k] = r[j][k] + v;
+        r[k][j] = r[k][j] + v;
         blocks.join(j, k);
-    }
-    if let (Some(serial), Some(rho_t)) = (cov.serial, serial_rho) {
-        match serial_pairs_shape(
-            serial.kind,
-            &subject.obs_rgroup,
-            &subject.obs_times,
-            &subject.obs_raw_times,
-            n,
-        ) {
-            Some(pairs) => {
-                for (j, k, shape) in pairs {
-                    // C_jk(ρ) on `T`, so the serial ρ is differentiated exactly to every
-                    // order (#2786: a recording takes the power, not a jet at ρ's value).
-                    let v = shape.coefficient(rho_t) * same_slot_covariance(&lt[j], &lt[k], sigma);
-                    r[j][k] = r[j][k] + v;
-                    r[k][j] = r[k][j] + v;
-                    blocks.join(j, k);
-                }
-            }
-            None => {
-                for rowv in r.iter_mut() {
-                    for x in rowv.iter_mut() {
-                        *x = T::from_f64(f64::NAN);
-                    }
-                }
-                // Every entry is written: one block.
-                blocks = RBlocks::one(n);
-            }
-        }
     }
     (r, blocks.finish())
 }
@@ -1465,14 +1441,14 @@ impl RBlocks {
         j
     }
 
-    fn join(&mut self, j: usize, k: usize) {
+    pub(crate) fn join(&mut self, j: usize, k: usize) {
         let (a, b) = (self.root(j), self.root(k));
         // The smaller row is the root, so a finished block's representative is its first row.
         let (lo, hi) = (a.min(b), a.max(b));
         self.of[hi] = lo;
     }
 
-    fn finish(mut self) -> Self {
+    pub(crate) fn finish(mut self) -> Self {
         let n = self.of.len();
         for j in 0..n {
             let r = self.root(j);
@@ -1522,34 +1498,100 @@ fn cross_observation_covariance<T: crate::sens::num::PkNum>(
     correlations: &[ResidualCorrelation], rho: impl Fn(usize) -> T,
 ) -> T {
     let mut cov = T::from_f64(0.0);
-    for (ck, corr) in correlations.iter().enumerate() {
-        let j_has_i = load_j.iter().any(|(idx, _)| *idx == corr.sigma_i);
-        let j_has_j = load_j.iter().any(|(idx, _)| *idx == corr.sigma_j);
-        let k_has_i = load_k.iter().any(|(idx, _)| *idx == corr.sigma_i);
-        let k_has_j = load_k.iter().any(|(idx, _)| *idx == corr.sigma_j);
-        if (j_has_i && j_has_j) || (k_has_i && k_has_j) {
-            continue;
-        }
-        let Some(&si) = sigma_values.get(corr.sigma_i) else {
+    for (a, b, c) in cross_terms(load_j, load_k, correlations) {
+        let at = |i: usize| sigma_values.get(i).copied();
+        let (Some(si), Some(sj)) = (at(correlations[c].sigma_i), at(correlations[c].sigma_j))
+        else {
             return T::from_f64(f64::NAN);
         };
-        let Some(&sj) = sigma_values.get(corr.sigma_j) else {
-            return T::from_f64(f64::NAN);
-        };
-        let cov_ij = rho(ck) * si * sj;
-        let ci_j = load_j.iter().find(|(idx, _)| *idx == corr.sigma_i).map(|(_, coeff)| *coeff);
-        let cj_k = load_k.iter().find(|(idx, _)| *idx == corr.sigma_j).map(|(_, coeff)| *coeff);
-        if let (Some(ci), Some(cj)) = (ci_j, cj_k) {
-            cov = cov + ci * cj * cov_ij;
-        }
-
-        let cj_j = load_j.iter().find(|(idx, _)| *idx == corr.sigma_j).map(|(_, coeff)| *coeff);
-        let ci_k = load_k.iter().find(|(idx, _)| *idx == corr.sigma_i).map(|(_, coeff)| *coeff);
-        if let (Some(cj), Some(ci)) = (cj_j, ci_k) {
-            cov = cov + cj * ci * cov_ij;
-        }
+        cov = cov + load_j[a].1 * load_k[b].1 * (rho(c) * si * sj);
     }
     cov
+}
+
+/// The terms of [`cross_observation_covariance`], each `ρ_c·(a·σ)(b·σ)`: the positions of `a`
+/// among row `j`'s loadings and of `b` among row `k`'s, and the correlation `c`. A row holding
+/// both of a correlation's slots owns it as a within-observation term.
+pub(crate) fn cross_terms<'a, T>(
+    load_j: &'a [(usize, T)], load_k: &'a [(usize, T)], correlations: &'a [ResidualCorrelation],
+) -> impl Iterator<Item = (usize, usize, usize)> + 'a {
+    let at = |l: &[(usize, T)], slot: usize| l.iter().position(|(i, _)| *i == slot);
+    correlations.iter().enumerate().flat_map(move |(c, corr)| {
+        let (ji, jj) = (at(load_j, corr.sigma_i), at(load_j, corr.sigma_j));
+        let (ki, kj) = (at(load_k, corr.sigma_i), at(load_k, corr.sigma_j));
+        let own = (ji.is_some() && jj.is_some()) || (ki.is_some() && kj.is_some());
+        let terms = if own { [None, None] } else { [ji.zip(kj), jj.zip(ki)] };
+        terms.into_iter().flatten().map(move |(a, b)| (a, b, c))
+    })
+}
+
+/// Whether `block_sigma`'s `correlations` pair any two rows (the first `match_partners` finds).
+pub(crate) fn couples_rows(
+    loadings: impl Fn(usize) -> Vec<(usize, f64)>, subject: &Subject,
+    correlations: &[ResidualCorrelation],
+) -> bool {
+    let (times, raw) = (&subject.obs_times, &subject.obs_raw_times);
+    let n = subject.observations.len();
+    (0..n).any(|j| {
+        (j + 1..n).any(|k| {
+            same_residual_block(times, raw, &subject.occasions, &subject.obs_l2, j, k)
+                && loadings_share_correlation(&loadings(j), &loadings(k), correlations)
+        })
+    })
+}
+
+/// How a residual covariance couples two rows (`coupled_entries`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Coupling {
+    /// A `block_sigma` pair: `cross_terms`.
+    Sigma,
+    /// A `correlation` line: `C(ρ)·Σ_s (a_s·σ_s)(b_s·σ_s)`.
+    Serial(SerialShape),
+}
+
+/// The products `λ_ja·λ_kb` of a coupled entry `R_jk`: their loadings' positions and the
+/// correlation whose `ρ` weights a `block_sigma` one (past the pairs' for a `correlation` line).
+pub(crate) fn coupling_terms(
+    coupling: Coupling, slots_j: &[(usize, f64)], slots_k: &[(usize, f64)],
+    pairs: &[ResidualCorrelation],
+) -> Vec<(usize, usize, usize)> {
+    match coupling {
+        Coupling::Sigma => cross_terms(slots_j, slots_k, pairs).collect(),
+        Coupling::Serial(_) => (slots_j.iter().enumerate())
+            .filter_map(|(a, s)| Some((a, slots_k.iter().position(|t| t.0 == s.0)?, pairs.len())))
+            .collect(),
+    }
+}
+
+/// Every entry `R_jk`, `j < k`, that `cov` can write for `subject`, whose rows load the σ slots
+/// `loadings` names (their values are not read). A pair both kinds couple is listed twice, its
+/// entry their sum. `None` for a population without its residual blocks.
+pub(crate) fn coupled_entries(
+    loadings: &[Vec<(usize, f64)>], subject: &Subject, n_sigma: usize, cov: ResidualCov<'_>,
+) -> Option<Vec<(usize, usize, Coupling)>> {
+    let mut out: Vec<(usize, usize, Coupling)> = match_partners(
+        loadings,
+        &subject.obs_times,
+        &subject.obs_raw_times,
+        &subject.occasions,
+        &subject.obs_l2,
+        &vec![0.0; n_sigma],
+        cov.pairs,
+    )
+    .into_iter()
+    .map(|(j, k, _)| (j, k, Coupling::Sigma))
+    .collect();
+    if let Some(serial) = cov.serial {
+        let pairs = serial_pairs_shape(
+            serial.kind,
+            &subject.obs_rgroup,
+            &subject.obs_times,
+            &subject.obs_raw_times,
+            loadings.len(),
+        )?;
+        out.extend(pairs.into_iter().map(|(j, k, shape)| (j, k, Coupling::Serial(shape))));
+    }
+    Some(out)
 }
 
 /// Do observations `j` and `k` share at least one `block_sigma` cross
@@ -1602,6 +1644,9 @@ fn match_partners(
 ) -> Vec<(usize, usize, f64)> {
     let n = loadings.len();
     let mut pairs = Vec::new();
+    if correlations.is_empty() {
+        return pairs;
+    }
     // Fallback (no L2) pairing is one-to-one: once a row is matched it is
     // consumed and starts no further pairs. Explicit L2 rows are never consumed,
     // so each pairs with every complementary row in its group (all-to-all).
@@ -1773,33 +1818,41 @@ pub fn assign_residual_groups(
 fn serial_pairs(
     serial: SerialCov, obs_rgroup: &[u32], obs_times: &[f64], obs_raw_times: &[f64], n: usize,
 ) -> Option<Vec<(usize, usize, f64)>> {
-    Some(
-        serial_pairs_jet(serial, obs_rgroup, obs_times, obs_raw_times, n)?
-            .into_iter()
-            .filter(|&(_, _, c)| c[0] != 0.0)
-            .map(|(j, k, c)| (j, k, c[0]))
-            .collect(),
-    )
+    use crate::types::ResidualSerialKind::{Ar1, Car1, Cs};
+    if n > 0 && obs_rgroup.len() != n {
+        return None;
+    }
+    let time = |j: usize| crate::types::written_time(obs_times, obs_raw_times, j);
+    let order = serial_order(obs_rgroup, &time);
+    let mut out = Vec::new();
+    for rows in order.chunk_by(|&a, &b| obs_rgroup[a] == obs_rgroup[b]) {
+        // The correlation of each row with the one before it.
+        let step: Vec<f64> = std::iter::once(1.0)
+            .chain(rows.windows(2).map(|w| match serial.kind {
+                Cs | Ar1 => serial.rho,
+                Car1 => serial.rho.powf(time(w[1]) - time(w[0])),
+            }))
+            .collect();
+        for (a, &j) in rows.iter().enumerate() {
+            let mut c = 1.0;
+            for (&k, &s) in rows[a + 1..].iter().zip(&step[a + 1..]) {
+                c = if serial.kind == Cs { s } else { c * s };
+                if c != 0.0 {
+                    out.push((j.min(k), j.max(k), c));
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
-/// Each serial pair's coefficient `C_jk(ρ)` with its first four ρ-derivatives
-/// (`[C, ∂C/∂ρ, …, ∂⁴C/∂ρ⁴]`): `[ρ, 1, 0, 0, 0]` under `cs`, the power rule
-/// `n(n−1)…(n−k+1)·ρⁿ⁻ᵏ` under `ar1` (`n = |p_j − p_k| ≥ 1`) and the same in
-/// `Δ = |t_j − t_k|` under `car1` (#1960). All three
-/// come from one pass over one pairing, so a derivative can never be paired with another
-/// pair's value, and a pair is kept when any of the three is non-zero — at `ρ = 0` the
-/// value vanishes but its derivative does not.
-fn serial_pairs_jet(
-    serial: SerialCov, obs_rgroup: &[u32], obs_times: &[f64], obs_raw_times: &[f64], n: usize,
-) -> Option<Vec<(usize, usize, [f64; 5])>> {
-    let rho = serial.rho;
-    Some(
-        serial_pairs_shape(serial.kind, obs_rgroup, obs_times, obs_raw_times, n)?
-            .into_iter()
-            .map(|(j, k, shape)| (j, k, shape.jet(rho)))
-            .filter(|(_, _, c)| c.iter().any(|&x| x != 0.0))
-            .collect(),
-    )
+/// The rows of a residual block, block by block, each in time order (ties by row).
+fn serial_order(obs_rgroup: &[u32], time: &impl Fn(usize) -> f64) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..obs_rgroup.len()).filter(|&j| obs_rgroup[j] != 0).collect();
+    order.cold_sort_by(&|&a, &b| {
+        obs_rgroup[a].cmp(&obs_rgroup[b]).then(time(a).total_cmp(&time(b))).then(a.cmp(&b))
+    });
+    order
 }
 
 /// How a serial pair's coefficient depends on `ρ`: `ρ` itself (`cs`), or `ρᵉ` with
@@ -1812,31 +1865,6 @@ pub enum SerialShape {
 }
 
 impl SerialShape {
-    /// `[C, ∂C/∂ρ, …, ∂⁴C/∂ρ⁴]` at `rho`, each term written so a zero falling-factorial
-    /// coefficient never multiplies a pole at `ρ = 0`.
-    fn jet(self, rho: f64) -> [f64; 5] {
-        match self {
-            SerialShape::Linear => [rho, 1.0, 0.0, 0.0, 0.0],
-            SerialShape::IntPower(lag) => std::array::from_fn(|order| {
-                let order = order as i32;
-                if lag < order {
-                    0.0
-                } else {
-                    let coef: i32 = (0..order).map(|i| lag - i).product();
-                    coef as f64 * rho.powi(lag - order)
-                }
-            }),
-            SerialShape::Power(e) => std::array::from_fn(|order| {
-                let coef: f64 = (0..order).map(|i| e - i as f64).product();
-                if coef == 0.0 {
-                    0.0
-                } else {
-                    coef * rho.powf(e - order as f64)
-                }
-            }),
-        }
-    }
-
     /// `C(ρ)` on `T`: `ρ`, `ρ` multiplied by itself `lag` times, or `ρᵉ` (`1` at `e = 0`).
     pub fn coefficient<T: crate::sens::num::PkNum>(self, rho: T) -> T {
         match self {
@@ -1846,6 +1874,26 @@ impl SerialShape {
             }
             SerialShape::Power(e) if e == 0.0 => T::from_f64(1.0),
             SerialShape::Power(e) => rho.pow(T::from_f64(e)),
+        }
+    }
+
+    /// `C(ρ)` and `C'(ρ)`. The slope of `ρᵉ`, `0 < e < 1`, is infinite at `ρ = 0`, which a
+    /// caller's start or a profile can hold: it reads 0, as a recorded power's does, so that the
+    /// subject's other derivatives stay exact.
+    pub(crate) fn coefficient_d1(self, rho: f64) -> (f64, f64) {
+        match self {
+            SerialShape::Linear => (rho, 1.0),
+            SerialShape::IntPower(0) => (1.0, 0.0),
+            SerialShape::IntPower(lag) => {
+                let below = rho.powi(lag - 1);
+                (below * rho, lag as f64 * below)
+            }
+            SerialShape::Power(e) if e == 0.0 => (1.0, 0.0),
+            SerialShape::Power(e) if rho == 0.0 => (0.0, if e == 1.0 { 1.0 } else { 0.0 }),
+            SerialShape::Power(e) => {
+                let c = rho.powf(e);
+                (c, e * c / rho)
+            }
         }
     }
 }
@@ -1866,10 +1914,7 @@ fn serial_pairs_shape(
     let time = |j: usize| crate::types::written_time(obs_times, obs_raw_times, j);
     let mut pos = vec![0usize; n];
     if kind == crate::types::ResidualSerialKind::Ar1 {
-        let mut order: Vec<usize> = (0..n).filter(|&j| obs_rgroup[j] != 0).collect();
-        order.cold_sort_by(&|&a, &b| {
-            obs_rgroup[a].cmp(&obs_rgroup[b]).then(time(a).total_cmp(&time(b))).then(a.cmp(&b))
-        });
+        let order = serial_order(obs_rgroup, &time);
         let mut prev = None;
         let mut p = 0usize;
         for &j in &order {
@@ -2236,8 +2281,40 @@ pub fn compute_dr_df_matrices_cov(
     out
 }
 
+/// `U`, the `∂R/∂f_m` family in one matrix: `∂R/∂f_m = e_m·u_mᵀ + u_m·e_mᵀ`, `u_m` its row `m`.
+/// `f_m` moves only row and column `m` of `R`, so `U_mj = ∂R_mj/∂f_m`, half of it at `j = m`.
+/// NaN when the residual blocks of a `correlation` line are missing.
+pub(crate) fn row_slopes_cov(
+    error_spec: &ErrorSpec, ipreds: &[f64], err_keys: &[usize], subject: &Subject,
+    sigma_values: &[f64], cov: ResidualCov<'_>, mult: Option<&[Vec<f64>]>,
+) -> DMatrix<f64> {
+    let n = ipreds.len();
+    let mut u = DMatrix::<f64>::zeros(n, n);
+    let ok = visit_dr_df_cov(
+        error_spec,
+        ipreds,
+        err_keys,
+        &subject.obs_times,
+        &subject.obs_raw_times,
+        &subject.occasions,
+        &subject.obs_l2,
+        &subject.obs_rgroup,
+        sigma_values,
+        cov,
+        mult,
+        &mut |m, i, j, v| {
+            debug_assert_eq!(m, i);
+            u[(m, j)] += if i == j { 0.5 * v } else { v };
+        },
+    );
+    if !ok {
+        u.fill(f64::NAN);
+    }
+    u
+}
+
 /// Every nonzero entry of the `∂R/∂f_m` family, as `sink(m, i, j, v)`: add `v` at
-/// `(i, j)` and, when `i ≠ j`, at `(j, i)` of `∂R/∂f_m`. One of `i`, `j` is always `m`.
+/// `(i, j)` and, when `i ≠ j`, at `(j, i)` of `∂R/∂f_m`. `i` is always `m`.
 /// Returns `false` when the residual blocks of a `correlation` line are missing (the
 /// builders then fill NaN). The single home of the formulas
 /// [`compute_dr_df_matrices_cov`] stores.

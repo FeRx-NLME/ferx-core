@@ -2750,6 +2750,8 @@ impl<D: AsRef<[f64]>> PredLanes<D> {
     }
 }
 
+#[path = "ode_adjoint_coupled.rs"]
+mod coupled;
 #[path = "ode_adjoint_kernel.rs"]
 pub mod kernel;
 #[path = "ode_adjoint_objective.rs"]
