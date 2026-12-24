@@ -1156,7 +1156,8 @@ fn give_buf(b: Vec<f64>) {
     });
 }
 
-/// The doubles of tape (8 MB) at which a run's next attempted step starts another leg ([`Log`]).
+/// The doubles of tape (8 MB) at which a run's next attempted step starts another leg ([`Log`]),
+/// and the most a thread's logs keep between them.
 const LEG: usize = 1 << 20;
 
 #[cfg(test)]
@@ -1175,16 +1176,18 @@ fn leg_len() -> usize {
 /// A loop call's run, kept for its reverse ([`run_loop_rev`]): its events in order, and what each
 /// body kept of its own evaluation ([`super::Sweep::Taped`]).
 ///
-/// A run of one leg keeps its tape. One that filled it ([`LEG`]: a stiff run along many
-/// directions keeps megabytes a step, #3078) keeps the state each leg started from instead, and
-/// the reverse makes a leg's tape when it gets there by running its bodies again
-/// ([`Log::retake`]).
-#[derive(Clone, Default)]
+/// A run of one leg keeps its tape, while its thread's logs have room for it ([`LEG`]: a stiff
+/// run along many directions keeps megabytes a step, and a subject has a run per dose, #3078).
+/// Another keeps only the state each leg started from, and the reverse makes a leg's tape when it
+/// gets there by running its bodies again ([`Log::retake`]).
+#[derive(Default)]
 pub struct Log {
     pub entries: Vec<Entry>,
     /// The tape, `len` doubles in use: the buffer is reused uncleared.
     tape: Vec<f64>,
     len: usize,
+    /// The doubles of `tape` counted in [`HELD`].
+    held: usize,
     /// Per leg its first entry and the carried region current there.
     legs: Vec<(usize, u8)>,
     /// Per leg the state and that region it started from, the values' then each seed's tangents.
@@ -1199,6 +1202,29 @@ pub struct Log {
 thread_local! {
     /// Logs of dropped forwards, for the next forward on this thread.
     static LOGS: RefCell<Vec<Log>> = const { RefCell::new(Vec::new()) };
+    /// The doubles the tapes of this thread's logs hold, the pooled ones' too.
+    static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The tape no log kept, for the next run or retake.
+    static SPARE: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_spare() -> Vec<f64> {
+    SPARE.with(|s| std::mem::take(&mut *s.borrow_mut()))
+}
+
+fn give_spare(tape: Vec<f64>) {
+    SPARE.with(|s| {
+        let mut s = s.borrow_mut();
+        if tape.len() > s.len() {
+            *s = tape;
+        }
+    });
+}
+
+impl Drop for Log {
+    fn drop(&mut self) {
+        let _ = HELD.try_with(|h| h.set(h.get().saturating_sub(self.held)));
+    }
 }
 
 impl Log {
@@ -1273,6 +1299,18 @@ impl Log {
         give_buf(buf.v);
         give_buf(tb.v);
     }
+    /// The run is over: keep its tape if it is the whole run's and the thread's logs have room.
+    fn settle(&mut self) {
+        HELD.with(|h| {
+            let others = h.get().saturating_sub(self.held);
+            if self.legs.len() > 1 || others + self.tape.len() > leg_len() {
+                self.len = 0;
+                give_spare(std::mem::take(&mut self.tape));
+            }
+            self.held = self.tape.len();
+            h.set(others + self.held);
+        });
+    }
     /// Room for `n` more doubles, and where they start.
     fn grow(&mut self, n: usize) -> usize {
         let at = self.len;
@@ -1305,6 +1343,13 @@ impl Log {
 pub(super) fn release_thread_buffers() {
     let _ = BUFS.try_with(|p| p.try_borrow_mut().map(|mut p| *p = Vec::new()));
     let _ = LOGS.try_with(|p| p.try_borrow_mut().map(|mut p| *p = Vec::new()));
+    let _ = SPARE.try_with(|p| p.try_borrow_mut().map(|mut p| *p = Vec::new()));
+}
+
+/// The doubles of tape this thread's logs hold.
+#[cfg(test)]
+pub(super) fn held() -> usize {
+    HELD.with(std::cell::Cell::get)
 }
 
 /// How many slot buffers and run logs this thread's pools hold (test seam).
@@ -1500,8 +1545,8 @@ impl LoopRun {
         let mut log = log;
         if let Some(log) = log.as_mut() {
             log.clear();
-            if log.tape.capacity() == 0 {
-                log.tape = take_buf();
+            if log.tape.is_empty() {
+                log.tape = take_spare();
             }
             log.kern = Some(kern.clone());
             log.seeds = rows.as_ref().map_or(0, |r| r.seeds);
@@ -2053,11 +2098,7 @@ fn run_loop_g(
         return false;
     }
     if let (Some(dst), Some(mut src)) = (log, st.log.take()) {
-        if src.legs.len() > 1 {
-            // Every leg is made again: the buffer is the next run's.
-            src.len = 0;
-            give_buf(std::mem::take(&mut src.tape));
-        }
+        src.settle();
         *dst = src;
     }
     let nh = st.hard.len();
@@ -2125,7 +2166,7 @@ pub fn run_loop_rev(
     let n_hard = spec.saveat.len();
     let (mut probe, mut coef, mut twice) = (take_buf(), take_buf(), Vec::new());
     // The leg whose tape is at hand, where the log has none of its own.
-    let (one, mut leg, mut again) = (log.legs.len() == 1, log.legs.len(), take_buf());
+    let (whole, mut leg, mut again) = (log.len > 0, log.legs.len(), take_spare());
     for (at, e) in log.entries.iter().enumerate().rev() {
         match *e {
             Entry::Point { soft, idx, diverged } => {
@@ -2152,7 +2193,7 @@ pub fn run_loop_rev(
             Entry::NewStepper => fill(&mut adj, sl.carried[0], sl.t - sl.carried[0]),
             Entry::Begin => break,
             Entry::Body { m, kind, r, tape, .. } => {
-                if !one && (leg == log.legs.len() || at < log.legs[leg].0) {
+                if !whole && (leg == log.legs.len() || at < log.legs[leg].0) {
                     leg -= 1;
                     log.retake(spec, leg, &mut again);
                 }
@@ -2167,7 +2208,7 @@ pub fn run_loop_rev(
                     // The region the body read is dead after it: its adjoints start here.
                     fill(&mut adj, sl.carried[r as usize], spec.methods[m].c);
                 }
-                let kept = &if one { &log.tape } else { &again }[tape..];
+                let kept = &if whole { &log.tape } else { &again }[tape..];
                 // A gradient's two adjoints are one call's, through a doubled table; a rows
                 // reverse reads adjoints alone, both halves' slots the same.
                 let (table, stride, seeds, base) = if k.tape[1] > 0 || rev.pad[1] > 0 {
@@ -2215,7 +2256,8 @@ pub fn run_loop_rev(
             *x += g;
         }
     }
-    for b in [adj.v, probe, coef, again] {
+    give_spare(again);
+    for b in [adj.v, probe, coef] {
         give_buf(b);
     }
     true

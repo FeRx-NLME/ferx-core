@@ -2973,7 +2973,7 @@ fn every_reverse_a_tape_serves_is_the_forward_derivative() {
 /// A run whose tape fills goes on in another leg, and the reverse makes an earlier leg's tape by
 /// running it again (#3078): the adjoints of a run of one leg **bit for bit**, on every stepper
 /// family with rejected steps and in-step read-outs, along one layout and along rows, while the
-/// log holds no more than one step's tape.
+/// log holds no tape.
 ///
 /// Mutations: `Log::retake` not setting a body's clock, or starting from another leg's slots.
 #[test]
@@ -3025,8 +3025,40 @@ fn a_run_of_many_legs_reverses_bit_for_bit_like_one_of_one() {
         assert!(steps > 8, "{m:?}: {steps} steps");
         assert!(one.iter().all(|&b| f64::from_bits(b).is_finite()), "{m:?}");
         assert_eq!(one, many, "{m:?}");
-        assert!(4 * kept < whole, "{m:?}: {kept} B of {whole} B");
+        assert!(whole > 0 && kept == 0, "{m:?}: {kept} B of {whole} B");
     }
+}
+
+/// The tapes a thread's logs keep have one budget between them (#3078): of forwards held at once
+/// those past it keep none, and a dropped one makes room again.
+///
+/// Mutations: `Log::settle` judging its own tape alone, or a dropped log not uncounted.
+#[test]
+fn a_threads_logs_share_one_budget_of_tape() {
+    let _resets = resets_shared();
+    let _rec = begin();
+    let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
+    let y = case_ode_interp(crate::ode::solver::OdeMethod::Rk45)(&et);
+    let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
+    let plan = rec.plan(l2(), 2, 0).expect("plans");
+    ode_loop::release_thread_buffers();
+    let l = l2().lanes();
+    let mut u = vec![0.0; 2 * l];
+    (u[0], u[l], u[1], u[l + 2]) = (0.9, 0.6, 1.0, 1.0);
+    let fwd = || plan.forward_kept(l2(), &u, &[]).expect("runs");
+    let kept =
+        |f: &Fwd| f.logs.iter().any(|c| matches!(c, CallLog::Ode(lg) if lg.tape_bytes() > 0));
+    let first = fwd();
+    assert!(kept(&first));
+    // A budget the first run's tape fills.
+    ode_loop::LEG_AT.with(|c| c.set(ode_loop::held()));
+    let second = fwd();
+    assert!(kept(&first) && !kept(&second));
+    drop(first);
+    ode_loop::release_thread_buffers();
+    let third = fwd();
+    ode_loop::LEG_AT.with(|c| c.set(1 << 20));
+    assert!(kept(&third));
 }
 
 /// [`release_pool_thread_caches`] run on a pool leaves every one of its workers holding no plan
