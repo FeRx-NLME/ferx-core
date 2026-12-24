@@ -373,10 +373,8 @@ impl<'a> LikCtx<'a> {
         *self.couples.get_or_init(|| {
             self.cov.serial.is_some()
                 || (self.cov.is_dense()
-                    && (self.model.residual_error_eta.is_some() || {
-                        let slots: Vec<_> = (0..self.n()).map(|j| self.loading_slots(j)).collect();
-                        couples_rows(&slots, self.subject, self.cov.pairs)
-                    }))
+                    && (self.model.residual_error_eta.is_some()
+                        || couples_rows(|j| self.loading_slots(j), self.subject, self.cov.pairs)))
         })
     }
 
