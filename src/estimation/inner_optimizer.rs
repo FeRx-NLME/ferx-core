@@ -5804,18 +5804,11 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
     let _ = cached_schedule;
     let mut sens = std::mem::take(obs_grad_recycle);
     // An SDE subject's EKF variance rows follow its predictions (`p_rows` below).
-    if !crate::sens::ode_provider::adjoint::exact_obs_grads_into(
-        model,
-        subject,
-        None,
-        theta,
-        model.is_sde().then_some(sigma),
-        eta,
-        &mut sens,
-    ) {
+    let reverse = extras.as_ref().is_some_and(|e| e.reverse);
+    let Some(pull) = obs_rows(model, subject, None, theta, sigma, eta, reverse, &mut sens) else {
         *obs_grad_recycle = sens;
         return None;
-    }
+    };
     let (f_rows, p_rows) = sens.split_at(subject.observations.len());
     // Fold the non-Gaussian block into whichever Gaussian branch runs below.
     #[cfg(feature = "survival")]
@@ -5847,6 +5840,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
             residual_cov,
             f_rows,
             p_rows,
+            pull.as_ref(),
             mult,
             err_keys,
             model.n_eta,
@@ -5900,12 +5894,11 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
         value_ok &= model.endpoints.is_empty();
     }
     let mut data_ll = 0.0_f64;
+    // The rows' weights in the gradient, the predictions' then the EKF variances'.
+    let mut w = vec![0.0; sens.len()];
     for (j, obs) in f_rows.iter().enumerate() {
         if let Some(v) = frem_ov.as_ref().and_then(|o| o.get(j)).and_then(|x| *x) {
-            let coef = -(subject.observations[j] - obs.f) / v;
-            for k in 0..n_eta {
-                grad[k] += coef * obs.df_deta[k];
-            }
+            w[j] = -(subject.observations[j] - obs.f) / v;
             continue;
         }
         let cens = if m3 { subject.cens.get(j).copied().unwrap_or(0) } else { 0 };
@@ -5923,13 +5916,9 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
             frozen_var_preds.map(|f0| f0[j]),
             p.map_or(0.0, |p| p.f),
         )?;
-        for k in 0..n_eta {
-            grad[k] += coef * obs.df_deta[k];
-        }
-        if let Some(p) = p {
-            for k in 0..n_eta {
-                grad[k] += coef_p * p.df_deta[k];
-            }
+        w[j] = coef;
+        if p.is_some() {
+            w[f_rows.len() + j] = coef_p;
         }
         ruv_grad += ruv_term; // 0 unless `iiv_on_ruv`
         if value_ok {
@@ -5956,6 +5945,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
             data_ll += resid * resid / v + v.ln();
         }
     }
+    add_rows(&sens, pull.as_ref(), &w, &mut grad)?;
     if let Some(r) = ruv_idx {
         grad[r] += ruv_grad;
     }
@@ -5994,6 +5984,41 @@ pub(crate) struct PassExtras {
     /// Under a cross-row residual covariance, the data part of the structured metric's `M`
     /// ([`super::inner_metric`]), column-major.
     pub(super) dense_m: Vec<f64>,
+    /// The caller needs the gradient alone, not the rows' `∂f/∂η` (nor `dense_m`): the data
+    /// term is one reverse from its weights on the predictions ([`add_rows`]).
+    pub(crate) reverse: bool,
+}
+
+/// Fill `rows` with the subject's predictions — with their `∂f/∂η`, or for a `reverse` pass
+/// without, and what pulls weights on them back. `None` where the engine serves no gradient.
+#[allow(clippy::type_complexity)]
+fn obs_rows(
+    model: &CompiledModel, subject: &Subject,
+    layout: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64], sigma: &[f64],
+    eta: &[f64], reverse: bool, rows: &mut Vec<crate::sens::provider::ObsGrad>,
+) -> Option<Option<crate::sens::ode_provider::adjoint::ObsPull>> {
+    use crate::sens::ode_provider::adjoint::{exact_obs_grads_into, exact_obs_values_kept};
+    let sigma = model.is_sde().then_some(sigma);
+    if reverse {
+        return exact_obs_values_kept(model, subject, layout, theta, sigma, eta, rows).map(Some);
+    }
+    exact_obs_grads_into(model, subject, layout, theta, sigma, eta, rows).then_some(None)
+}
+
+/// Add `Σ_j w_j ∂row_j/∂η` to `grad`: over the rows' own `∂f/∂η`, or by one reverse.
+fn add_rows(
+    rows: &[crate::sens::provider::ObsGrad],
+    pull: Option<&crate::sens::ode_provider::adjoint::ObsPull>, w: &[f64], grad: &mut [f64],
+) -> Option<()> {
+    if let Some(p) = pull {
+        return p.pull(w, grad).then_some(());
+    }
+    for (row, w) in rows.iter().zip(w) {
+        for (g, d) in grad.iter_mut().zip(&row.df_deta) {
+            *g += w * d;
+        }
+    }
+    Some(())
 }
 
 /// The data term's η-gradient under a cross-row residual covariance `R` (`block_sigma` #627, a
@@ -6015,8 +6040,8 @@ fn dense_residual_data_gradient(
     model: &CompiledModel, subject: &Subject, eta: &[f64], sigma: &[f64],
     residual_cov: crate::stats::residual_error::ResidualCov<'_>,
     sens: &[crate::sens::provider::ObsGrad], p_rows: &[crate::sens::provider::ObsGrad],
-    mult: Option<&[Vec<f64>]>, err_keys: &[usize], n: usize, frozen_var_preds: Option<&[f64]>,
-    m_out: Option<&mut Vec<f64>>,
+    pull: Option<&crate::sens::ode_provider::adjoint::ObsPull>, mult: Option<&[Vec<f64>]>,
+    err_keys: &[usize], n: usize, frozen_var_preds: Option<&[f64]>, m_out: Option<&mut Vec<f64>>,
 ) -> Option<Vec<f64>> {
     use crate::stats::residual_error::{
         compute_r_matrix_with_correlations_cov, compute_r_matrix_with_correlations_scaled_cov,
@@ -6103,20 +6128,24 @@ fn dense_residual_data_gradient(
     }
     // The EKF variances' term `½(tr(R⁻¹∂P) − sᵀ∂P s)`, moved by η under a frozen variance too.
     let w_p: Vec<f64> = (0..p_rows.len()).map(|m| r_inv[(m, m)] - s[m] * s[m]).collect();
-    let mut grad: Vec<f64> = (0..n)
-        .map(|k| {
+    let mut grad = vec![0.0; n];
+    if pull.is_some() {
+        w.extend(w_p.iter().map(|w| 0.5 * w));
+        add_rows(sens, pull, &w, &mut grad)?;
+    } else {
+        for (k, g) in grad.iter_mut().enumerate() {
             let f_part: f64 = sens.iter().zip(&w).map(|(o, w)| w * o.df_deta[k]).sum();
             let p_part: f64 = p_rows.iter().zip(&w_p).map(|(p, w)| w * p.df_deta[k]).sum();
-            f_part + 0.5 * p_part
-        })
-        .collect();
+            *g = f_part + 0.5 * p_part;
+        }
+    }
     // `η_r` moves no prediction and enters `R` directly: `R'_r = 2(R − P)`, so its traces are
     // `2n_obs − 2tr(R⁻¹P)` and `2rᵀs − 2sᵀPs` (#2656).
     if let Some(k) = ruv_idx {
         let p_part: f64 = p_rows.iter().zip(&w_p).map(|(p, w)| w * p.f).sum();
         grad[k] += n_obs as f64 - residuals.dot(&s) - p_part;
     }
-    let Some(m_out) = m_out else { return Some(grad) };
+    let Some(m_out) = m_out.filter(|_| pull.is_none()) else { return Some(grad) };
     let g = DMatrix::from_fn(n_obs, n, |m, k| sens[m].df_deta[k]);
     let mut m = g.tr_mul(&(&r_inv * &g));
     if let Some((v, b)) = vb {
@@ -6304,25 +6333,26 @@ fn analytic_eta_nll_value_gradient_iov_frozen(
     // subject: its inner gradient is the prior plus the non-Gaussian terms below).
     // Otherwise the recording fills the caller's buffer in place, handed back on every exit.
     let mut rows = std::mem::take(obs_grad_recycle);
+    let mut pull = None;
     if subject.obs_times.is_empty() {
         rows.clear();
-    } else if !crate::sens::ode_provider::adjoint::exact_obs_grads_into(
-        model,
-        subject,
-        Some(layout),
-        theta,
-        model.is_sde().then_some(sigma),
-        stacked_true,
-        &mut rows,
-    ) {
-        *obs_grad_recycle = rows;
-        return None;
+    } else {
+        let reverse = extras.as_ref().is_some_and(|e| e.reverse);
+        let lay = Some(layout);
+        match obs_rows(model, subject, lay, theta, sigma, stacked_true, reverse, &mut rows) {
+            Some(p) => pull = p,
+            None => {
+                *obs_grad_recycle = rows;
+                return None;
+            }
+        }
     }
     let grad = iov_gradient_from_rows(
         model,
         subject,
         layout,
         &rows,
+        pull.as_ref(),
         theta,
         stacked_true,
         &axes,
@@ -6346,15 +6376,16 @@ fn analytic_eta_nll_value_gradient_iov_frozen(
 #[allow(clippy::too_many_arguments)]
 fn iov_gradient_from_rows(
     model: &CompiledModel, subject: &Subject, layout: &crate::stats::stacked_layout::StackedLayout,
-    sens: &[crate::sens::provider::ObsGrad], theta: &[f64], stacked_true: &[f64], axes: &[f64],
-    omega_bsv: &crate::types::OmegaMatrix, omega_iov: &crate::types::OmegaMatrix, sigma: &[f64],
-    mult: Option<&[Vec<f64>]>, frozen_var_preds: Option<&[f64]>,
-    residual_cov: crate::stats::residual_error::ResidualCov<'_>,
+    rows: &[crate::sens::provider::ObsGrad],
+    pull: Option<&crate::sens::ode_provider::adjoint::ObsPull>, theta: &[f64],
+    stacked_true: &[f64], axes: &[f64], omega_bsv: &crate::types::OmegaMatrix,
+    omega_iov: &crate::types::OmegaMatrix, sigma: &[f64], mult: Option<&[Vec<f64>]>,
+    frozen_var_preds: Option<&[f64]>, residual_cov: crate::stats::residual_error::ResidualCov<'_>,
     mut extras: Option<&mut PassExtras>,
 ) -> Option<Vec<f64>> {
     let n_eta = layout.n_eta();
     // An SDE subject's EKF variance rows (BSV-only filter: their κ columns are zero).
-    let (sens, p_rows) = sens.split_at(sens.len().min(subject.observations.len()));
+    let (sens, p_rows) = rows.split_at(rows.len().min(subject.observations.len()));
     let n_stacked = layout.n_axes();
     // IIV on residual error (`iiv_on_ruv`, #474) for IOV models: every residual variance
     // scales by `s = exp(2·η_ruv)` (η_ruv lives in the BSV block of the stacked vector),
@@ -6394,6 +6425,7 @@ fn iov_gradient_from_rows(
             residual_cov,
             sens,
             p_rows,
+            pull,
             mult,
             err_keys.as_ref(),
             n_stacked,
@@ -6418,6 +6450,7 @@ fn iov_gradient_from_rows(
         && omega_bsv.log_det.is_finite()
         && omega_iov.log_det.is_finite();
     let mut data_ll = 0.0_f64;
+    let mut w = vec![0.0; if coupled { 0 } else { rows.len() }];
     for (j, obs) in sens.iter().enumerate().filter(|_| !coupled) {
         let cens = if m3 { subject.cens.get(j).copied().unwrap_or(0) } else { 0 };
         // The residual logic is shared with the non-IOV inner via `residual_inner_obs`
@@ -6437,8 +6470,9 @@ fn iov_gradient_from_rows(
             frozen_var_preds.map(|f0| f0[j]),
             p.map_or(0.0, |p| p.f),
         )?;
-        for (k, g) in grad.iter_mut().enumerate() {
-            *g += coef * obs.df_deta[k] + p.map_or(0.0, |p| coef_p * p.df_deta[k]);
+        w[j] = coef;
+        if p.is_some() {
+            w[sens.len() + j] = coef_p;
         }
         ruv_grad += ruv_term; // 0 unless `iiv_on_ruv`
         if value_ok {
@@ -6453,6 +6487,9 @@ fn iov_gradient_from_rows(
             let resid = subject.observations[j] - obs.f;
             data_ll += resid * resid / v + v.ln();
         }
+    }
+    if !w.is_empty() {
+        add_rows(rows, pull, &w, &mut grad)?;
     }
     if let Some(r) = ruv_idx {
         grad[r] += ruv_grad;

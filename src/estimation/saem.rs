@@ -2529,7 +2529,10 @@ impl<'a> EtaPotential<'a> {
                         self.stacked.extend_from_slice(k);
                     }
                 }
-                let mut fused = crate::estimation::inner_optimizer::PassExtras::default();
+                let mut fused = crate::estimation::inner_optimizer::PassExtras {
+                    reverse: true,
+                    ..Default::default()
+                };
                 let g = crate::estimation::inner_optimizer::analytic_eta_nll_value_gradient_iov(
                     self.model,
                     self.subject,
@@ -2540,7 +2543,7 @@ impl<'a> EtaPotential<'a> {
                     self.sigma,
                     self.prep.ruv_mult(),
                     self.recycle,
-                    want_value.then_some(&mut fused),
+                    Some(&mut fused),
                 )?;
                 // The η block leads the stacked vector unless the layout compacts it (nested
                 // levels); then the engine's axes are not ours, and we take no gradient.
@@ -2551,7 +2554,10 @@ impl<'a> EtaPotential<'a> {
                 (if self.joint { g } else { g[..n].to_vec() }, fused.value)
             }
             None => {
-                let mut fused = crate::estimation::inner_optimizer::PassExtras::default();
+                let mut fused = crate::estimation::inner_optimizer::PassExtras {
+                    reverse: true,
+                    ..Default::default()
+                };
                 let g = crate::estimation::inner_optimizer::analytic_eta_nll_value_gradient_with_schedule(
                     self.model,
                     self.subject,
@@ -2567,7 +2573,7 @@ impl<'a> EtaPotential<'a> {
                     &mut self.eta_work,
                     &mut self.prior_work,
                     None,
-                    want_value.then_some(&mut fused),
+                    Some(&mut fused),
                 )?;
                 (g, fused.value)
             }

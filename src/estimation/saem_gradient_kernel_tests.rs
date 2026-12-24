@@ -20,6 +20,7 @@ use super::{
 };
 use crate::parser::model_parser::parse_model_string;
 use crate::types::*;
+use ferx_model::internal::CompiledModelInternal as _;
 use nalgebra::DMatrix;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
@@ -495,4 +496,104 @@ fn the_banner_names_the_schedule() {
     assert!(banner(&o).starts_with("mala 3, "), "{}", banner(&o));
     o.saem_kernel = crate::types::SaemKernel::RandomWalk;
     assert!(banner(&o).starts_with("Metropolis-Hastings"), "{}", banner(&o));
+}
+
+/// The sampler's gradient is one reverse from the rows' weights (`PassExtras::reverse`); the
+/// mode search's sums the rows' own `∂f/∂η`. The two are the same function: over closed forms,
+/// explicit and stiff ODEs, a lag, an SDE, κ, censored rows, a residual random effect and a
+/// cross-row residual covariance they agree to round-off, value included.
+///
+/// Mutations: `ObsPull::pull` without its weights, the EKF variances' weights left out, or the
+/// dense path's.
+#[test]
+fn the_reverse_gradient_is_the_forward_one() {
+    let ode = |extra: &str, opts: &str| {
+        MODEL.replace("  pk one_cpt_iv(cl=CL, v=V)\n", "  ode(states=[central])\n").replace(
+            "[error_model]",
+            &format!(
+                "[odes]\n  d/dt(central) = -CL/V * central / (1 + 0.02 * central)\n{extra}\
+                     [scaling]\n  y = central / V\n[error_model]"
+            ),
+        ) + opts
+    };
+    let ruv = MODEL.replace("  sigma PROP", "  omega ETA_RUV ~ 0.03\n  sigma PROP")
+        + "  iiv_on_ruv = ETA_RUV\n";
+    let cases: Vec<(&str, String, bool)> = vec![
+        ("closed form", MODEL.into(), false),
+        ("kappa", IOV_MODEL.into(), false),
+        ("ode", ode("", ""), false),
+        ("stiff ode", ode("", "\n[fit_options]\n  ode_method = rodas5p\n"), false),
+        (
+            "sde",
+            ode("[diffusion]\n  central ~ 0.5\n", "")
+                .replace("states=", "obs_cmt=central, states=")
+                .replace("[scaling]\n  y = central / V\n", "")
+                .replace("CL/V * central / (1", "(CL/V + V/400) * central / (1"),
+            false,
+        ),
+        ("censored", MODEL.to_string() + "\n[fit_options]\n  bloq_method = m3\n", true),
+        ("residual effect", ruv, false),
+        (
+            "correlated rows",
+            MODEL
+                .replace("  omega ETA_CL", "  theta RHO(0.5, 0.01, 0.95)\n  omega ETA_CL")
+                .replace(
+                    "DV ~ proportional(PROP)",
+                    "DV ~ proportional(PROP)\n  correlation ar1(RHO) by ID",
+                ),
+            false,
+        ),
+    ];
+    for (name, text, cens) in cases {
+        let model = parse_model_string(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let iov = model.n_kappa > 0;
+        let mut s = if iov { iov_subject() } else { subject() };
+        if cens {
+            s.cens[0] = 1;
+        }
+        s.obs_rgroup = crate::stats::residual_error::residual_groups(&model, &s);
+        let p = &model.default_params;
+        let n = model.n_eta + if iov { 2 * model.n_kappa } else { 0 };
+        let prep_mult = model.ruv_obs_mult(&s, &p.theta);
+        let keys = model.error_spec.obs_keys(&s);
+        for eta in [[0.0; 4], [0.3, -0.2, 0.1, 0.0], [-0.5, 0.4, -0.3, 0.0]] {
+            let eta = &eta[..n];
+            let at = |reverse: bool| {
+                let mut x = crate::estimation::inner_optimizer::PassExtras {
+                    reverse,
+                    ..Default::default()
+                };
+                let sigma = &p.sigma.values;
+                let g = if let Some(iov) = p.omega_iov.as_ref() {
+                    crate::estimation::inner_optimizer::analytic_eta_nll_value_gradient_iov(
+                        &model,
+                        &s,
+                        &p.theta,
+                        eta,
+                        &p.omega,
+                        iov,
+                        sigma,
+                        prep_mult.as_deref(),
+                        &mut Vec::new(),
+                        Some(&mut x),
+                    )
+                } else {
+                    let zeros = || nalgebra::DVector::zeros(n);
+                    crate::estimation::inner_optimizer::analytic_eta_nll_value_gradient_with_schedule(
+                        &model, &s, &p.theta, eta, &p.omega, sigma,
+                        model.residual_cov_theta(&p.theta), None, prep_mult.as_deref(), &keys,
+                        &mut Vec::new(), &mut zeros(), &mut zeros(), None, Some(&mut x),
+                    )
+                };
+                (g.unwrap_or_else(|| panic!("{name} at {eta:?}: no gradient")), x.value)
+            };
+            let ((rev, v_rev), (fwd, v_fwd)) = (at(true), at(false));
+            assert_eq!(v_rev.is_some(), v_fwd.is_some(), "{name}");
+            let scale = fwd.iter().fold(1.0, |m: f64, g| m + g.abs());
+            for (a, b) in rev.iter().zip(&fwd).chain(v_rev.iter().zip(&v_fwd)) {
+                assert!((a - b).abs() < 1e-10 * scale, "{name} at {eta:?}: {a} vs {b}");
+            }
+            assert!(rev.iter().any(|g| g.abs() > 1e-3), "{name}: a gradient that is live");
+        }
+    }
 }
