@@ -2803,6 +2803,43 @@ fn dense_subject(model: &CompiledModel) -> Subject {
     s
 }
 
+/// A row no random effect moves, where the magnitude's slope is infinite (`sqrt(IPRED)` at a
+/// pre-dose 0), leaves the FOCEI marginal of correlated rows finite, and equal to its limit as
+/// that prediction goes to 0. Mutation: keep the row's slopes -> the `1e20` sentinel.
+#[test]
+fn a_pre_dose_row_with_an_infinite_magnitude_slope_keeps_the_marginal() {
+    let src = dense_src("  correlation ar1(RHO) by ARM\n", false)
+        .replace("  sigma PROP_ERR ~ 0.15 (sd)\n", "")
+        .replace("combined(PROP_ERR, ADD_ERR)", "additive(ADD_ERR * (1 + 0.3*sqrt(IPRED)))");
+    let model = parse_model_string(&src).unwrap();
+    let s = dense_subject(&model);
+    let p = &model.default_params;
+    let eta = nalgebra::DVector::from_vec(vec![0.1, -0.05]);
+    let mut f = crate::pk::compute_predictions_with_tv(&model, &s, &p.theta, eta.as_slice());
+    let mut g = DMatrix::from_fn(f.len(), 2, |j, k| f[j] * (0.1 * j as f64 - 0.7 * k as f64));
+    g.row_mut(0).fill(0.0);
+    let mut at = |f0: f64| {
+        f[0] = f0;
+        crate::stats::likelihood::foce_subject_nll_cov_at(
+            &model,
+            &s,
+            &p.theta,
+            &eta,
+            &g,
+            &p.omega,
+            &p.sigma.values,
+            model.residual_cov_at(p),
+            true,
+            Some(&f),
+        )
+    };
+    // The magnitude is `1 + 0.3·√f₀`, so the gap falls with `√f₀`: measured 4.7e-5 at 1e-14 and
+    // 4.7e-8 at 1e-20.
+    let (zero, limit) = (at(0.0), at(1e-20));
+    assert!(zero.is_finite() && limit.is_finite() && limit.abs() < 1e6);
+    assert!((zero - limit).abs() < 5e-7, "{zero} against {limit}");
+}
+
 #[test]
 fn kernel_serial_residual_correlation_matches_reconverged_fd() {
     for kind in ["cs", "ar1", "car1"] {
