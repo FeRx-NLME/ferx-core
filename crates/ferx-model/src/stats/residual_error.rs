@@ -1549,6 +1549,20 @@ pub(crate) enum Coupling {
     Serial(SerialShape),
 }
 
+/// The products `λ_ja·λ_kb` of a coupled entry `R_jk`: their loadings' positions and the
+/// correlation whose `ρ` weights a `block_sigma` one (past the pairs' for a `correlation` line).
+pub(crate) fn coupling_terms(
+    coupling: Coupling, slots_j: &[(usize, f64)], slots_k: &[(usize, f64)],
+    pairs: &[ResidualCorrelation],
+) -> Vec<(usize, usize, usize)> {
+    match coupling {
+        Coupling::Sigma => cross_terms(slots_j, slots_k, pairs).collect(),
+        Coupling::Serial(_) => (slots_j.iter().enumerate())
+            .filter_map(|(a, s)| Some((a, slots_k.iter().position(|t| t.0 == s.0)?, pairs.len())))
+            .collect(),
+    }
+}
+
 /// Every entry `R_jk`, `j < k`, that `cov` can write for `subject`, whose rows load the σ slots
 /// `loadings` names (their values are not read). A pair both kinds couple is listed twice, its
 /// entry their sum. `None` for a population without its residual blocks.

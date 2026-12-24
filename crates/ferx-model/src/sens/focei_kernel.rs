@@ -29,8 +29,8 @@ use crate::sens::linsolve::structural_zero;
 use crate::sens::num::NonRecording;
 use crate::sens::num::{wsum3, BranchCmp, PkNum};
 use crate::stats::residual_error::{
-    coupled_entries, couples_rows, eval_fmag, slot_fmag, Coupling, LoadingForm, RBlocks,
-    ResidualCov,
+    coupled_entries, couples_rows, coupling_terms, eval_fmag, slot_fmag, Coupling, LoadingForm,
+    RBlocks, ResidualCov,
 };
 use crate::types::{CompiledModel, ModelParameters, Subject};
 
@@ -672,12 +672,6 @@ fn m3_terms<T: PkNum>(y: f64, f: T, v: T, d: T, d2: T, cens: i8) -> (T, T, T, T)
 pub fn focei_f_grad<T: PkNum>(
     ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>,
 ) -> Option<(T, Vec<T>)> {
-    if ctx.dense() {
-        return Some((
-            focei_f_dense(ctx, f, g, eta, p, true)?.0,
-            inner_grad(ctx, f, g, eta, p, None)?,
-        ));
-    }
     let (fv, grad, _) = focei_parts(ctx, f, g, eta, p)?;
     Some((fv, grad))
 }
@@ -718,8 +712,8 @@ pub fn foce_f_grad_density<T: PkNum>(
     ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>,
 ) -> Option<(T, Vec<T>)> {
     if ctx.dense() {
-        let fv = focei_f_dense(ctx, f, g, eta, p, false)?.0;
-        return Some((fv, inner_grad(ctx, f, g, eta, p, None)?));
+        let (fv, grad, _) = focei_coupled(ctx, f, g, eta, p, false)?;
+        return Some((fv, grad));
     }
     let (fv, grad, _) = focei_rows_k(ctx, f, g, eta, p, None, false)?;
     Some((fv, grad))
@@ -732,14 +726,12 @@ pub fn focei_htilde<T: PkNum>(
     Some(focei_parts(ctx, f, g, eta, p)?.2)
 }
 
-/// `(F, ∇_η l, H̃)` — `∇l` is left zero on the dense path, whose callers take it from
-/// [`inner_grad`].
+/// `(F, ∇_η l, H̃)`.
 fn focei_parts<T: PkNum>(
     ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>,
 ) -> Option<(T, Vec<T>, Vec<Vec<T>>)> {
     if ctx.dense() {
-        let (fv, ht) = focei_f_dense(ctx, f, g, eta, p, true)?;
-        return Some((fv, vec![T::from_f64(0.0); eta.len()], ht));
+        return focei_coupled(ctx, f, g, eta, p, true);
     }
     focei_rows_k(ctx, f, g, eta, p, None, true)
 }
@@ -1411,88 +1403,176 @@ fn woodbury_forced() -> bool {
     false
 }
 
-/// The predictions and η as one-direction duals along `η_k`: prediction `j` carries
-/// `G_jk` and `η_m` the unit vector `e_k`, so a quantity built from them has `∂/∂η_k` in its
-/// tangent. One pass per `k` replaces a dual wide in every η, so no width is baked into a type.
-fn direction_duals<T: PkNum>(
-    f: &[T], g: &[Vec<T>], eta: &[T], k: usize,
-) -> (Vec<DualT<1, T>>, Vec<DualT<1, T>>) {
-    let c = |x: f64| T::from_f64(x);
-    let fd = (0..f.len()).map(|j| DualT { v: f[j], g: [g[j][k]] }).collect();
-    let ed = (0..eta.len())
-        .map(|m| DualT { v: eta[m], g: [c(if m == k { 1.0 } else { 0.0 })] })
-        .collect();
-    (fd, ed)
+/// A residual covariance `R` that couples rows, with what its derivatives read: `P = R⁻¹`,
+/// `z = P·r` and, at a live variance, `U` (row `m` holds `∂R_mk/∂f_m`, half of it on the diagonal)
+/// and `W = U·P`. `∂R/∂f_m = e_m·u_mᵀ + u_m·e_mᵀ`, so the trace of every pair of random effects is
+/// one quadratic form in `G` (`ode_adjoint_coupled` derives it and holds the native adjoints).
+/// Entries outside `R`'s blocks are structural zeros throughout.
+struct CoupledR<T> {
+    blk: RBlocks,
+    p: Vec<Vec<T>>,
+    slopes: Option<[Vec<Vec<T>>; 2]>,
+    res: Vec<T>,
+    z: Vec<T>,
+    log_det: T,
 }
 
-/// Dense-`R` FOCEI `F`: `½(rᵀR⁻¹r + log|R| + ηᵀΩ⁻¹η + log|Ω| + log|H̃|)`.
-fn focei_f_dense<T: PkNum>(
-    ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>, interaction: bool,
-) -> Option<(T, Vec<Vec<T>>)> {
-    let c = |x: f64| T::from_f64(x);
-    let n = ctx.n();
-    let nn = eta.len();
-    let ruv = ctx.ruv_scale(eta);
-    let (mut rv, blk) = ctx.r_matrix(f, p);
-    scale_blocks(&mut rv, &blk, ruv);
-    for j in 0..n {
-        rv[j][j] = rv[j][j] + ctx.extra(f, j);
-    }
-    let l = chol_blocks(&rv, &blk)?;
-    let res: Vec<T> = (0..n).map(|j| c(ctx.subject.observations[j]) - f[j]).collect();
-    let z = chol_solve_blocks(&l, &res, &blk);
-    let mut data = chol_logdet(&l);
-    for j in 0..n {
-        data = data + res[j] * z[j];
-    }
-    // R⁻¹G (n × N) and R⁻¹·∂_kR (n × n per k). `∂_kR` comes from `R` over a one-direction
-    // dual per `k` ([`direction_duals`]): its tangent is exactly `Σ_m G_mk ∂R/∂f_m`, plus
-    // `∂R/∂η_r` through the `exp(2η_r)` scale. `∂_kR` has `R`'s block pattern, so column
-    // `col` of `Y_k` is solved over `col`'s block alone and is zero outside it.
-    let rg: Vec<Vec<T>> = (0..nn)
-        .map(|k| chol_solve_blocks(&l, &(0..n).map(|j| g[j][k]).collect::<Vec<T>>(), &blk))
-        .collect();
-    let rd_k: Vec<Vec<Vec<T>>> = (0..nn)
-        .map(|k| {
-            let (fd, ed) = direction_duals(f, g, eta, k);
-            let ruv = ctx.ruv_scale(&ed);
-            let (rd, _) = ctx.r_matrix(&fd, &p.wrap_rows::<1>());
-            (0..n)
-                .map(|col| {
-                    let mut b = vec![c(0.0); n];
-                    for &i in blk.rows(col) {
-                        let x = rd[i][col] * ruv;
-                        b[i] = (if i == col { x + ctx.extra(&fd, i) } else { x }).g[0];
-                    }
-                    chol_solve_within(&l, &b, blk.rows(col))
-                })
-                .collect()
-        })
-        .collect();
-    let mut ht: Vec<Vec<T>> = p.omega_inv(nn).clone();
-    for a in 0..nn {
-        for b in 0..nn {
-            let mut hrh = c(0.0);
-            for j in 0..n {
-                hrh = hrh + g[j][a] * rg[b][j];
+impl<T: PkNum> CoupledR<T> {
+    /// At the live variance, or at FOCE's `frozen` predictions without the residual scale.
+    /// `None` under an SDE (its filter's variances are not `R`'s).
+    fn new(ctx: &LikCtx, f: &[T], eta: &[T], p: &ParT<T>, frozen: Option<&[T]>) -> Option<Self> {
+        if ctx.sde {
+            return None;
+        }
+        let zero = T::from_f64(0.0);
+        let n = ctx.n();
+        let vf = frozen.unwrap_or(f);
+        let scale = frozen.is_none().then_some(eta);
+        let rows: Vec<_> = (0..n).map(|j| ctx.covariance_row(j, vf[j], scale, p)).collect();
+        let mut r = vec![vec![zero; n]; n];
+        let mut u = r.clone();
+        for j in 0..n {
+            r[j][j] = rows[j][0].v;
+            u[j][j] = T::from_f64(0.5) * rows[j][0].g[0];
+        }
+        let slots: Vec<_> = (0..n).map(|j| ctx.loading_slots(j)).collect();
+        let mut blk = RBlocks::singletons(n);
+        for &(j, k, coupling) in ctx.coupled_entries()? {
+            blk.join(j, k);
+            for (a, b, rho) in coupling_terms(coupling, &slots[j], &slots[k], ctx.cov.pairs) {
+                let w = match coupling {
+                    Coupling::Sigma => p.rho[rho],
+                    Coupling::Serial(shape) => shape.coefficient(p.serial_rho?),
+                };
+                let (x, y) = (rows[j][1 + a], rows[k][1 + b]);
+                r[j][k] = r[j][k] + w * x.v * y.v;
+                u[j][k] = u[j][k] + w * x.g[0] * y.v;
+                u[k][j] = u[k][j] + w * x.v * y.g[0];
             }
-            // B_ab = tr(Y_a Y_b), Y_k = R⁻¹∂_kR, stored by columns: rd_k[k][col][row]. `Y_k`
-            // is block diagonal, so only a block's own entries contribute.
-            let mut bab = c(0.0);
-            for i in 0..n {
-                for &jj in blk.rows(i) {
-                    bab = bab + rd_k[a][jj][i] * rd_k[b][i][jj];
+            r[k][j] = r[j][k];
+        }
+        let blk = blk.finish();
+        let l = chol_blocks(&r, &blk)?;
+        let res: Vec<T> = (0..n).map(|j| T::from_f64(ctx.subject.observations[j]) - f[j]).collect();
+        let z = chol_solve_blocks(&l, &res, &blk);
+        let log_det = chol_logdet(&l);
+        // `P = L⁻ᵀL⁻¹`.
+        let one = T::from_f64(1.0);
+        let mut li = vec![vec![zero; n]; n];
+        for i in 0..n {
+            li[i][i] = one / l[i][i];
+            for &j in blk.rows(i).iter().take_while(|&&j| j < i) {
+                let inner = blk.rows(i).iter().filter(|&&k| k >= j && k < i);
+                li[i][j] = -wsum3(0.0, inner.map(|&k| (one, l[i][k], li[k][j]))) / l[i][i];
+            }
+        }
+        let mut pm = vec![vec![zero; n]; n];
+        for i in 0..n {
+            for &j in blk.rows(i).iter().take_while(|&&j| j <= i) {
+                let below = blk.rows(i).iter().filter(|&&k| k >= i);
+                pm[i][j] = wsum3(0.0, below.map(|&k| (one, li[k][i], li[k][j])));
+                pm[j][i] = pm[i][j];
+            }
+        }
+        let slopes = frozen.is_none().then(|| {
+            let w = in_blocks(&blk, |i, j| {
+                wsum3(0.0, blk.rows(i).iter().map(|&k| (one, u[i][k], pm[k][j])))
+            });
+            [u, w]
+        });
+        Some(CoupledR { blk, p: pm, slopes, res, z, log_det })
+    }
+
+    fn quad(&self) -> T {
+        wsum3(0.0, self.res.iter().zip(&self.z).map(|(&r, &z)| (T::from_f64(1.0), r, z)))
+    }
+
+    /// `H̃` beside `base` (`Ω⁻¹` and a density's curvature): `GᵀPG`, and with `interaction`
+    /// `½·tr(P·∂_aR·P·∂_bR) = [Gᵀ(W∘Wᵀ + P∘(WUᵀ))G]_ab`. The residual scale's `∂R/∂η_r = 2R`
+    /// adds `2n` at `rr` and `2·Σ_m W_mm·G_m` to its row and column.
+    fn curvature(&self, base: &mut [Vec<T>], g: &[Vec<T>], rr: Option<usize>, interaction: bool) {
+        let (one, two) = (T::from_f64(1.0), T::from_f64(2.0));
+        let blk = &self.blk;
+        let (n, nn) = (g.len(), base.len());
+        let slopes = self.slopes.as_ref().filter(|_| interaction);
+        let half = in_blocks(blk, |i, j| {
+            let p = self.p[i][j];
+            // The upper triangle doubled: `G` meets `Q` symmetrically.
+            match (j > i, slopes) {
+                (true, _) => T::from_f64(0.0),
+                (_, None) => p,
+                (_, Some([u, w])) => {
+                    let k = wsum3(0.0, blk.rows(i).iter().map(|&k| (one, w[i][k], u[j][k])));
+                    p + w[i][j] * w[j][i] + p * k
                 }
             }
-            // FOCE's conditional form under a density (#1716) leaves `½·B` out.
-            ht[a][b] = ht[a][b] + hrh + if interaction { c(0.5) * bab } else { c(0.0) };
+        });
+        for b in 0..nn {
+            // `Q·G_b`, `Q` read from its lower triangle.
+            let qg: Vec<T> = (0..n)
+                .map(|i| {
+                    let at = |j: usize| if j <= i { half[i][j] } else { half[j][i] };
+                    wsum3(0.0, blk.rows(i).iter().map(|&j| (one, at(j), g[j][b])))
+                })
+                .collect();
+            for a in b..nn {
+                let e = wsum3(0.0, (0..n).map(|i| (one, g[i][a], qg[i])));
+                base[a][b] = base[a][b] + e;
+                if a != b {
+                    base[b][a] = base[b][a] + e;
+                }
+            }
+        }
+        if let (Some(r), Some([_, w])) = (rr, slopes) {
+            base[r][r] = base[r][r] + T::from_f64(2.0 * n as f64);
+            for k in 0..nn {
+                let e = wsum3(0.0, (0..n).map(|m| (two, w[m][m], g[m][k])));
+                base[r][k] = base[r][k] + e;
+                base[k][r] = base[k][r] + e;
+            }
         }
     }
-    if let Some((_, dh)) = ctx.density_half_jets(eta, p, true) {
-        add_into(&mut ht, &dh);
+
+    /// `∇_η l`: `∂l/∂f = −z − z∘(Uz) + diag W` on `G`, the prior's, and `n − rᵀz` at `η_r`.
+    fn grad(&self, ctx: &LikCtx, g: &[Vec<T>], eta: &[T], p: &ParT<T>) -> Vec<T> {
+        let one = T::from_f64(1.0);
+        let mut parts = prior_parts(ctx, eta, p).grad;
+        parts.s = self.z.iter().map(|&z| -z).collect();
+        if let Some([u, w]) = &self.slopes {
+            for (m, s) in parts.s.iter_mut().enumerate() {
+                let uz = self.blk.rows(m).iter().map(|&k| (one, u[m][k], self.z[k]));
+                *s = *s - self.z[m] * wsum3(0.0, uz) + w[m][m];
+            }
+            if let Some(r) = ctx.model.residual_error_eta {
+                parts.q[r] = parts.q[r] + T::from_f64(self.z.len() as f64) - self.quad();
+            }
+        }
+        parts.assemble(g)
     }
+}
+
+/// The matrix with `f`'s entries inside `blk`'s blocks and structural zeros between them.
+fn in_blocks<T: PkNum>(blk: &RBlocks, f: impl Fn(usize, usize) -> T) -> Vec<Vec<T>> {
+    let n = blk.len();
+    let mut m = vec![vec![T::from_f64(0.0); n]; n];
+    for (i, row) in m.iter_mut().enumerate() {
+        blk.rows(i).iter().for_each(|&j| row[j] = f(i, j));
+    }
+    m
+}
+
+/// Coupled-row FOCEI: `(F, ∇_η l, H̃)`, `F = ½(rᵀR⁻¹r + log|R| + ηᵀΩ⁻¹η + log|Ω| + log|H̃|)`.
+/// FOCE's conditional form under a density (#1716) leaves the `½·tr` out of `H̃`
+/// (`interaction = false`).
+fn focei_coupled<T: PkNum>(
+    ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>, interaction: bool,
+) -> Option<(T, Vec<T>, Vec<Vec<T>>)> {
+    let r = CoupledR::new(ctx, f, eta, p, None)?;
+    let RowParts { f0, base: mut ht, .. } = prior_parts(ctx, eta, p);
+    r.curvature(&mut ht, g, ctx.model.residual_error_eta, interaction);
     let ld = chol(&ht).map(|l| chol_logdet(&l))?;
-    Some((c(0.5) * (data + ctx.prior(eta, p) + ld), ht))
+    let fv = f0 + T::from_f64(0.5) * (r.quad() + r.log_det + ld);
+    Some((fv, r.grad(ctx, g, eta, p), ht))
 }
 
 /// One row's inner data term: `r²/V + ln V` (Gaussian), `−2·log Φ(z)` (M3-censored,
@@ -1825,22 +1905,13 @@ pub fn inner_hessian_generic<T: PkNum>(
 /// [`inner_l`]). Row-separable on the diagonal path: each row contributes
 /// `½·(∂ℓ_j/∂f)·G_j` plus its explicit η-dependence (the RUV-IIV scale, or a FREM row's
 /// `θ_i + η_e`), from a small dual over the row term `row_l` (the conditional case is
-/// [`focei_f_grad`]'s row pass); the prior adds `Ω⁻¹η`. The dense path couples rows, so
-/// there `l` itself is evaluated over an η-dual whose predictions carry `G`.
+/// [`focei_f_grad`]'s row pass); the prior adds `Ω⁻¹η`. Coupled rows
+/// take theirs from `CoupledR`.
 pub fn inner_grad<T: PkNum>(
     ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>, frozen: Option<&[T]>,
 ) -> Option<Vec<T>> {
-    let c = |x: f64| T::from_f64(x);
     if ctx.dense() {
-        let p1 = p.wrap::<1>();
-        return (0..eta.len())
-            .map(|k| {
-                let (fd, ed) = direction_duals(f, g, eta, k);
-                let fz: Option<Vec<DualT<1, T>>> =
-                    frozen.map(|fz| fz.iter().map(|&x| DualT { v: x, g: [c(0.0)] }).collect());
-                Some(inner_l(ctx, &fd, &ed, &p1, fz.as_deref())?.g[0])
-            })
-            .collect();
+        return Some(CoupledR::new(ctx, f, eta, p, frozen)?.grad(ctx, g, eta, p));
     }
     let Some(fz) = frozen else {
         return Some(focei_f_grad(ctx, f, g, eta, p)?.1);
@@ -1994,27 +2065,6 @@ pub(crate) fn chol_solve_blocks<T: PkNum>(l: &[Vec<T>], b: &[T], blk: &RBlocks) 
     y
 }
 
-/// [`chol_solve_blocks`] of a `b` that is zero outside one block, `rows` (ascending): the
-/// solution is zero outside it too, so only `rows` are substituted.
-fn chol_solve_within<T: PkNum>(l: &[Vec<T>], b: &[T], rows: &[usize]) -> Vec<T> {
-    let mut y = b.to_vec();
-    for (p, &i) in rows.iter().enumerate() {
-        let mut s = y[i];
-        for &k in &rows[..p] {
-            s = s - l[i][k] * y[k];
-        }
-        y[i] = s / l[i][i];
-    }
-    for (p, &i) in rows.iter().enumerate().rev() {
-        let mut s = y[i];
-        for &k in &rows[p + 1..] {
-            s = s - l[k][i] * y[k];
-        }
-        y[i] = s / l[i][i];
-    }
-    y
-}
-
 /// `A⁻¹b` from `A = LLᵀ`.
 pub fn chol_solve<T: PkNum>(l: &[Vec<T>], b: &[T]) -> Vec<T> {
     let n = l.len();
@@ -2063,8 +2113,7 @@ pub mod tests {
     /// path onto them changes no objective. And a matrix that is not positive definite in its
     /// second block is refused, as the dense factorisation refuses it. Dies on: a row's
     /// substitution reading only its contiguous neighbours, a back substitution reading the
-    /// rows before the pivot, a block's off-diagonal factor left zero, a solve within a block
-    /// that leaves rows of another block nonzero.
+    /// rows before the pivot, a block's off-diagonal factor left zero.
     #[test]
     fn blocked_cholesky_is_the_dense_one_bit_for_bit() {
         let group = [0, 1, 0, 2, 1, 3, 2, 1, 0];
@@ -2084,17 +2133,6 @@ pub mod tests {
         let got = chol_solve_blocks(&blocked, &b, &blk);
         for j in 0..n {
             assert_eq!(got[j].to_bits(), want[j].to_bits(), "R⁻¹b[{j}]");
-        }
-        // A right-hand side living in one block (column 7 of a matrix with R's pattern).
-        for col in 0..n {
-            let rows = blk.rows(col);
-            let bc: Vec<f64> =
-                (0..n).map(|i| if rows.contains(&i) { a[i][col] + 0.5 } else { 0.0 }).collect();
-            let want = chol_solve(&dense, &bc);
-            let got = chol_solve_within(&blocked, &bc, rows);
-            for j in 0..n {
-                assert_eq!(got[j].to_bits(), want[j].to_bits(), "column {col}, row {j}");
-            }
         }
         // Not positive definite inside block 1 (rows 1, 4, 7).
         let mut bad = a.clone();
