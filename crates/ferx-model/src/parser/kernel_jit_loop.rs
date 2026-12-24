@@ -1053,7 +1053,7 @@ pub enum Entry {
     NewStepper,
     /// Method `m`'s body `kind` (0 start, 1 step, 2 accept, `4 + j` forced step `j`) ran with
     /// carried region `r` current and the clock at `(t, dt)`; or, `kind` 3, jump `m` (#2649). It
-    /// kept its values from `tape` on ([`Log::tape`]).
+    /// kept its values from `tape` on (`Log::tape`).
     Body { m: usize, kind: u8, r: u8, t: f64, dt: f64, tape: usize },
     /// The current state became output point `idx` of the hard (`saveat`) or soft list.
     Point { soft: bool, idx: usize, diverged: bool },
@@ -1176,10 +1176,10 @@ fn leg_len() -> usize {
 /// A loop call's run, kept for its reverse ([`run_loop_rev`]): its events in order, and what each
 /// body kept of its own evaluation ([`super::Sweep::Taped`]).
 ///
-/// A run of one leg keeps its tape, while its thread's logs have room for it ([`LEG`]: a stiff
+/// A run of one leg keeps its tape, while its thread's logs have room for it (`LEG`: a stiff
 /// run along many directions keeps megabytes a step, and a subject has a run per dose, #3078).
 /// Another keeps only the state each leg started from, and the reverse makes a leg's tape when it
-/// gets there by running its bodies again ([`Log::retake`]).
+/// gets there by running its bodies again (`Log::retake`).
 #[derive(Default)]
 pub struct Log {
     pub entries: Vec<Entry>,
@@ -2142,10 +2142,10 @@ fn interp_coefs(
 /// were taken, each body's at the values its forward kept, so the run is integrated once. `rev`'s
 /// lanes are the forward's or its leading ones.
 ///
-/// The adjoints live in the run's own slots ([`Slots`]), one block a seed, and each body reads and
+/// The adjoints live in the run's own slots (`Slots`), one block a seed, and each body reads and
 /// adds to them in place through the forward's index table: its outputs' in, its inputs' and
 /// captures' out. An in-step read-out is linear in the step's carried state and its start state,
-/// at its constant `(theta, dt)`: its reverse is the transpose of that map ([`interp_coefs`]).
+/// at its constant `(theta, dt)`: its reverse is the transpose of that map (`interp_coefs`).
 ///
 /// Of a rows run ([`run_loop_rows`], [`super::Sweep::FromTapeRows`]) block 0 is the adjoints'
 /// values, which every seed shares, and block `1 + s` seed `s`'s tangents of them.

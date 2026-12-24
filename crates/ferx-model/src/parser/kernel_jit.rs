@@ -4064,7 +4064,7 @@ pub enum Sweep {
     /// ([`Plan::reverse_rows`]).
     TangentReverseRows,
     /// [`Sweep::Forward`] keeping what its reverse reads of it, in the reverse kernels' calling
-    /// convention with the tape as the adjoint buffer ([`ir::taped`]).
+    /// convention with the tape as the adjoint buffer (`ir::taped`).
     Taped,
     /// The reverse from the tape of a forward at the given layout, whose leading lanes the
     /// kernel's own are; the tape is passed as the value buffer.
