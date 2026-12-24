@@ -1003,7 +1003,7 @@ pub(super) fn agq_planned(
     let mut coefs: Vec<Vec<f64>> = vec![std::iter::once(0.0).chain(w.iter().map(|v| -v)).collect()];
     let want_rows = matches!(&eta_dx, Some(o) if o.want_dx) && at_mode;
     if want_rows {
-        coefs.extend(eta_dx_coefs(h_inner, n_bsv));
+        coefs.extend(eta_dx_coefs(h_inner));
     }
     // `∇_η l` reads `f` and `G` only: no `Q` seed, the first-order layout.
     let seeds = coefs.len();

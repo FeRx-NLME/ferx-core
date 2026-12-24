@@ -4556,20 +4556,6 @@ fn find_ebe_iov_seeded(
         && !model.has_covariate_nn()
         && !matches!(inner_optimizer_mode(), crate::types::InnerOptimizer::NelderMead)
         && !inner_use_lbfgs(n_flat, serves_metric(model, subject, analytic_iov_inner, kick));
-    let iov_seed = (seeded && warm_start)
-        .then(|| {
-            let mut st: Vec<f64> = x[..n_eta].iter().zip(mu.iter()).map(|(p, m)| p - m).collect();
-            for k in to_kappas(&x) {
-                st.extend_from_slice(&k);
-            }
-            // The positive Gauss–Newton metric `H̃` (first-order duals only), the seed the
-            // non-IOV FOCE/FOCEI solve already takes (#1389, #2287).
-            crate::sens::ode_provider::adjoint::exact_htilde(model, subject, params, &st)
-        })
-        .flatten()
-        .filter(|h| h.nrows() == n_flat && h.ncols() == n_flat);
-    #[cfg(test)]
-    LAST_INITIAL_HESSIAN.with(|h| *h.borrow_mut() = iov_seed.clone());
     // Value/gradient fusion on the line search's full-step trial, as in `find_ebe_solve`:
     // where the gradient pass also scores the value bit-equal to the native objective, the
     // trial runs that one pass — value for the Armijo test, gradient parked in `primed` for the
@@ -4587,18 +4573,20 @@ fn find_ebe_iov_seeded(
         && !matches!(model.bloq_in_force(), crate::types::BloqMethod::M3)
         && subject.obs_records.is_empty()
         && subject.fremtype.iter().all(|&ft| ft == 0);
+    // The gradient at `p`, taken now and handed to the driver's `grad(p)`.
+    let park_gradient = |p: &[f64]| {
+        let g = agrad(p);
+        let mut held = primed.borrow_mut();
+        let key = held.get_or_insert_with(|| (Vec::new(), Vec::new()));
+        key.0.clear();
+        key.0.extend(p.iter().map(|v| v.to_bits()));
+        key.1 = g;
+    };
     let prime_fn = |p: &[f64]| -> Option<f64> {
         if !route_at(p).1 {
             return None;
         }
-        let g = agrad(p);
-        {
-            let mut held = primed.borrow_mut();
-            let key = held.get_or_insert_with(|| (Vec::new(), Vec::new()));
-            key.0.clear();
-            key.0.extend(p.iter().map(|v| v.to_bits()));
-            key.1 = g;
-        }
+        park_gradient(p);
         // The value `agrad` just memoised (absent when its pass could not score `p`: the
         // gradient stays parked for the `grad(p)` the driver takes anyway).
         memo_get(p)
@@ -4635,6 +4623,28 @@ fn find_ebe_iov_seeded(
     };
     let metric: Option<Metric<'_, '_>> =
         serves_metric(model, subject, analytic_iov_inner, kick).then(|| Metric::of(&metric_fn));
+    // The seed is the positive Gauss–Newton metric `H̃` (first-order duals only), as the non-IOV
+    // FOCE/FOCEI solve takes (#1389, #2287): from the rows of the search's own first gradient,
+    // parked for the driver, where the structured metric serves; else from a recording of its own.
+    let iov_seed = (seeded && warm_start)
+        .then(|| {
+            if metric.is_some() {
+                park_gradient(&x);
+                let mut h = DMatrix::zeros(n_flat, n_flat);
+                // Its lower triangle, all the seed's Cholesky factor reads.
+                metric_fn(&x, h.as_mut_slice())?;
+                return Some(h);
+            }
+            let mut st: Vec<f64> = x[..n_eta].iter().zip(mu.iter()).map(|(p, m)| p - m).collect();
+            for k in to_kappas(&x) {
+                st.extend_from_slice(&k);
+            }
+            crate::sens::ode_provider::adjoint::exact_htilde(model, subject, params, &st)
+        })
+        .flatten()
+        .filter(|h| h.nrows() == n_flat && h.ncols() == n_flat);
+    #[cfg(test)]
+    LAST_INITIAL_HESSIAN.with(|h| *h.borrow_mut() = iov_seed.clone());
     let primary = inner_minimize_with_prime(
         &obj,
         prime,

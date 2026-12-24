@@ -1394,7 +1394,7 @@ pub(crate) fn population_gradient_mixed(
         }
         if let Some(slot) = eta_dx {
             if let Some(per) = evaluation.eta_dx {
-                slot.eta_dx = Some(assemble_eta_dx(per, eta_hats, x.len()));
+                slot.eta_dx = Some(per.into_iter().map(Option::unwrap_or_default).collect());
                 slot.hessians = evaluation.mode_hessians;
             }
             slot.scores = evaluation.scores;
@@ -1439,28 +1439,13 @@ pub(crate) fn population_gradient_mixed(
     }
     if let Some(slot) = eta_dx {
         if want_eta_dx {
-            slot.eta_dx = Some(assemble_eta_dx(per, eta_hats, x.len()));
+            slot.eta_dx = Some(per.into_iter().map(Option::unwrap_or_default).collect());
             slot.hessians = want_hessian.then_some(hessians);
         }
         slot.scores = Some(rows);
         slot.polished = polished;
     }
     result.iter().all(|v| v.is_finite()).then_some(result)
-}
-
-/// The population's mode response from each subject's: a subject the response does not
-/// reach (declined, a held or finite-difference score, a singular inner Hessian) is
-/// predicted not to move, as under FOCE(I).
-fn assemble_eta_dx(
-    per: Vec<Option<Vec<nalgebra::DVector<f64>>>>, eta_hats: &[nalgebra::DVector<f64>], np: usize,
-) -> Vec<Vec<nalgebra::DVector<f64>>> {
-    per.into_iter()
-        .zip(eta_hats)
-        .map(|(dx, e)| {
-            dx.filter(|c| c.len() == np && c.iter().all(|v| v.len() == e.len()))
-                .unwrap_or_else(|| vec![nalgebra::DVector::zeros(e.len()); np])
-        })
-        .collect()
 }
 
 /// Packed gradient of the AGQ **OFV** (`2 · Σᵢ Fᵢ`), or `None` if a complete finite gradient

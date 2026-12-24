@@ -1207,6 +1207,16 @@ choosing per evaluation between the predicted start and the previous mode, which
 start's smooth dependence on the parameters, the smoothness the predictor exists to give the
 outer optimizer.
 
+Under inter-occasion variability the mode is the joint one, $z = [\hat\eta, \hat\kappa_1,
+\dots, \hat\kappa_K]$, and all of it is predicted ([#3711](https://github.com/FeRx-NLME/ferx-core/pull/3711)):
+$dz/dx = -H^{-1}\,\partial(\nabla_z l)/\partial x$ with $H$ the Hessian over $\eta$ and every
+occasion's $\kappa$. Predicting $\hat\eta$ alone would not do: when a population parameter moves,
+$\hat\eta$ and the $\hat\kappa_k$ share the change between them, and a start with one moved and
+the other left behind is off the mode by the whole of that share. The price is one more sweep
+of the gradient's recording per occasion effect. On simulated FOCEI fits with 100 subjects and
+eight occasions the work fell by 26% (closed form) and 28% (ODE), and by 20% with 63 random effects per subject, at
+the same objective.
+
 A long line-search trial can extrapolate a subject's start far from its mode; the inner
 search walks back on its own (from $\eta = \pm 1000$ on a warfarin subject it returns the
 solve from the mode to $10^{-13}$). Only a start at which the objective is undefined (not
@@ -1219,7 +1229,9 @@ On the FOCE/FOCEI benchmark fits the outer iterations fell by up to 60% at the s
 (`mm` 166 → 67, `ctmm_pd_2state` 173 → 77, `pktte_joint` 110 → 46, `pk1` 51 → 31, `pk2_big`
 98 → 71).
 
-The predictor serves models without IOV, `[mixture]` or `[covariate_nn]` whose outer gradient
+#### Which fits are predicted {#predicted-warm-starts-scope}
+
+The predictor serves models without `[mixture]` or `[covariate_nn]` whose outer gradient
 is the analytic one, under the NLopt optimizers and the built-in `bfgs`/`lbfgs` alike. A covariate network is left out because there it costs time and saves
 none: on the DCM with normalised inputs, from ten perturbed starts each way, it reached
 optima of the same quality (median OFV −1452 against −1483 without it, better on five of
@@ -1227,8 +1239,9 @@ the ten starts), but the fits ran to the iteration cap with or without it, so th
 through the network's weights only added cost: 1.4× the wall time. Those fits are limited
 by the multimodal weight landscape, not by how closely the inner modes track the outer
 step, which is the error the predictor removes. On saturating units the path also decides which
-optimum a fit reaches, which is why a network's inner solves are not seeded either. Under IOV a subject's κ̂ is not predicted; its warm inner solve is instead seeded with
-the stacked Gauss–Newton metric, as a BSV solve is; a cold start stays unseeded, because
+optimum a fit reaches, which is why a network's inner solves are not seeded either. A warm
+inner solve is seeded with the Gauss–Newton metric, stacked over $[\eta, \kappa]$ under IOV and
+read off the recording of its own first gradient where that has one; a cold start stays unseeded, because
 the metric's full first step [selects the basin](../model-file/fit-options.qmd#escaping-a-multimodal-individual-objective).
 The predictor serves Laplace too. The quadrature is centred on the same conditional mode, so
 its mode response is FOCEI's: the exact inner Hessian $\nabla^2_\eta l$, not the

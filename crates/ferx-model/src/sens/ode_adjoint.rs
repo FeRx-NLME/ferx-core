@@ -754,10 +754,21 @@ pub fn adjoint_gradient(
         let mut own = ModeOut::default();
         let o = eta_dx.unwrap_or(&mut own);
         let first = attempt(&sc.eta, Some(&mut *o));
-        if first.is_some() || held {
-            return first;
+        let g = if first.is_some() || held {
+            first
+        } else {
+            polish_mode(&sc.eta, o, polish_steps(), |eta, o| attempt(eta, Some(o)))
+        };
+        // The caller's modes hold one κ block per occasion cell; under nested levels the pass
+        // ran over one axis per group.
+        for c in o.eta_dx.iter_mut().flatten() {
+            if let Some((v, _)) =
+                expand_nested(model, sc.layout.as_deref(), c.as_slice(), c.as_slice())?
+            {
+                *c = DVector::from_vec(v);
+            }
         }
-        polish_mode(&sc.eta, o, polish_steps(), |eta, o| attempt(eta, Some(o)))
+        g
     }
     go(model, &sc, subject, template, x, objective, held, eta_dx)
 }
@@ -4581,12 +4592,12 @@ pub fn run(
     }
 
     // ---- 3. Ψ = F − wᵀ∇_η l and (with the mode response) its rows, from the lanes -----
-    // Row `r` is `y_r = Σ_k Z_rk (∇_η l)_k`, `Z` the BSV rows of `H⁻¹`, so
-    // `dη̂_r/dx = −∂y_r/∂x` (`Z` held constant: `H` is the derivative of `∇_η l` at the
-    // mode): one lane per BSV effect, however wide the stacked `[η, κ]` system. Ψ in lane 0.
+    // Row `r` is `y_r = Σ_k Z_rk (∇_η l)_k`, `Z = H⁻¹`, so `dη̂_r/dx = −∂y_r/∂x` (`Z` held
+    // constant: `H` is the derivative of `∇_η l` at the mode): one lane per random effect of
+    // the stacked `[η, κ]` system. Ψ in lane 0.
     let mut coefs: Vec<Vec<f64>> = vec![std::iter::once(1.0).chain(w.iter().map(|x| -x)).collect()];
     if eta_dx.as_ref().is_some_and(|o| o.want_dx) {
-        coefs.extend(eta_dx_coefs(&h, n_bsv));
+        coefs.extend(eta_dx_coefs(&h));
     }
     let n_outs = coefs.len();
     // Each output's adjoint row: its combination of the kernel outputs' rows.
@@ -4752,12 +4763,12 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// The mode response's rows (step 3 of [`run`]): `y_r = Σ_k Z_rk g_k` for `r < n_rows`,
-/// `Z = (H⁻¹)_{r,:}`, as coefficients over the lanes `[F, g_0, …, g_{n−1}]`. Empty when `H`
-/// is singular.
-pub fn eta_dx_coefs(h: &DMatrix<f64>, n_rows: usize) -> Vec<Vec<f64>> {
+/// The mode response's rows (step 3 of [`run`]): `y_r = Σ_k Z_rk g_k`, `Z = H⁻¹`, one per
+/// random effect, as coefficients over the lanes `[F, g_0, …, g_{n−1}]`. Empty when `H` is
+/// singular.
+pub fn eta_dx_coefs(h: &DMatrix<f64>) -> Vec<Vec<f64>> {
     let n_act = h.nrows();
-    let rhs = DMatrix::<f64>::identity(n_act, n_rows);
+    let rhs = DMatrix::<f64>::identity(n_act, n_act);
     let z = match h.clone().cholesky() {
         Some(c) => Some(c.solve(&rhs)),
         None => h.clone().lu().solve(&rhs),
@@ -4767,7 +4778,7 @@ pub fn eta_dx_coefs(h: &DMatrix<f64>, n_rows: usize) -> Vec<Vec<f64>> {
         return Vec::new();
     };
     // Over [`run`]'s base lanes `[F, (∇_η l)_0, …]`.
-    (0..n_rows)
+    (0..n_act)
         .map(|r| {
             let mut c = vec![0.0; 1 + n_act];
             for k in 0..n_act {

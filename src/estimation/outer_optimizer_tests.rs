@@ -12885,12 +12885,12 @@ fn assert_next_pass_starts_at_previous_mode(
     )
 }
 
-/// [`assert_next_pass_starts_at_previous_mode`], where with `predicted` (the NLopt objective on
-/// a BSV-only model, #2549) a κ-free subject is handed the mode *predicted* for the new point,
-/// `η̂ + (dη̂/dx)(x − x₀)`, not `η̂` itself: still `n_eta` values and no κ, the search started
-/// exactly there — bit for bit the first-order expansion of the recorded response about the
-/// previous pass's `η̂` — and moved for some subject (else the prediction is not live and the
-/// check is the plain one in disguise).
+/// [`assert_next_pass_starts_at_previous_mode`], where with `predicted` (the optimizers that
+/// predict, #2549) every subject is handed the whole mode *predicted* for the new point,
+/// `[η̂, κ̂] + (d[η̂, κ̂]/dx)(x − x₀)`, not the mode itself: in the same layout, bit for bit the
+/// first-order expansion of the recorded response about the previous pass's mode, its `η̂` and
+/// its `κ̂` both moved for some subject that has them (else the prediction is not live and the
+/// check is the plain one in disguise), and the search started exactly there.
 fn assert_next_pass_starts_at_previous_mode_or_prediction(
     label: &str, (model, pop, opts): (CompiledModel, Population, FitOptions), anchor: WarmAnchor,
     run: impl FnOnce(&CompiledModel, &Population, &FitOptions) + Send, predicted: bool,
@@ -12915,101 +12915,77 @@ fn assert_next_pass_starts_at_previous_mode_or_prediction(
     assert_eq!(next.len(), pop.subjects.len(), "{label}: no pass after pass {a}");
     assert!(!next[0].certified, "{label}: pass {b} is certified");
     let mut counts = WarmCounts { iov: 0, plain: 0 };
-    let mut moved = false;
+    // Whether a prediction moved some `η̂`, and some `κ̂`.
+    let mut moved = [false; 2];
+    let predictions = predicted.then(|| {
+        let pred = rec.predictions.iter().find(|r| r.pass == b);
+        let pred = pred.unwrap_or_else(|| panic!("{label}: pass {b} was handed no prediction"));
+        let starts = crate::estimation::sens_outer_gradient::predict_warm_etas(
+            &pred.modes,
+            &pred.jac,
+            &pred.anchor,
+            &pred.x,
+        );
+        (&pred.modes, starts)
+    });
     for (i, subject) in pop.subjects.iter().enumerate() {
         let (p, n) = (prev[i], next[i]);
         assert_eq!((&p.subject, &n.subject), (&subject.id, &subject.id), "{label}: pass order");
-        if p.kappas.is_empty() {
-            counts.plain += 1;
-        } else {
-            counts.iov += 1;
-            // The fixture must make a dropped κ̂ visible: κ = 0 has to differ from the mode.
-            assert!(
-                p.kappas.iter().flatten().any(|&v| v != 0.0),
-                "{label}: subject {}: fixture: every κ̂ is 0, so a dropped κ block cannot show",
-                subject.id
-            );
-            let starts: Vec<_> = rec
-                .starts
-                .iter()
-                .filter(|s| s.pass == Some(b) && s.subject == subject.id)
-                .collect();
-            assert_eq!(starts.len(), 1, "{label}: subject {}", subject.id);
-            let s = starts[0];
-            let want_psi: Vec<u64> =
-                p.eta.iter().zip(&s.mu).map(|(e, m)| (e + m).to_bits()).collect();
-            assert_eq!(
-                bits(&s.psi),
-                want_psi,
-                "{label}: subject {}: η block of pass {b}'s start {:?} is not pass {a}'s η̂ \
-                 {:?} + μ {:?}",
-                subject.id,
-                s.psi,
-                p.eta,
-                s.mu
-            );
-            let got: Vec<Vec<u64>> = s.kappas.iter().map(|c| bits(c)).collect();
-            let want: Vec<Vec<u64>> = p.kappas.iter().map(|c| bits(c)).collect();
-            assert_eq!(
-                got, want,
-                "{label}: subject {}: κ block of pass {b}'s start {:?} is not pass {a}'s κ̂ {:?}",
-                subject.id, s.kappas, p.kappas
-            );
-        }
-        let want_init: Vec<u64> =
-            p.eta.iter().chain(p.kappas.iter().flatten()).map(|x| x.to_bits()).collect();
-        let got_init = n
+        let mode: Vec<f64> = p.eta.iter().chain(p.kappas.iter().flatten()).copied().collect();
+        let want = match &predictions {
+            Some((modes, starts)) => {
+                assert_eq!(
+                    bits(modes[i].as_slice()),
+                    bits(&mode),
+                    "{label}: subject {}: the prediction is not about pass {a}'s mode",
+                    subject.id
+                );
+                starts[i].as_slice().to_vec()
+            }
+            None => mode.clone(),
+        };
+        let got = n
             .init
             .as_deref()
             .unwrap_or_else(|| panic!("{label}: subject {}: pass {b} is cold", subject.id));
-        if predicted && p.kappas.is_empty() {
-            assert_eq!(got_init.len(), p.eta.len(), "{label}: subject {}", subject.id);
-            let pred = rec
-                .predictions
-                .iter()
-                .find(|r| r.pass == b)
-                .unwrap_or_else(|| panic!("{label}: pass {b} was handed no prediction"));
-            assert_eq!(
-                bits(pred.modes[i].as_slice()),
-                bits(&p.eta),
-                "{label}: subject {}: the prediction is not about pass {a}'s η̂",
-                subject.id
-            );
-            let want = crate::estimation::sens_outer_gradient::predict_warm_etas(
-                &pred.modes,
-                &pred.jac,
-                &pred.anchor,
-                &pred.x,
-            );
-            assert!(
-                got_init.iter().all(|v| v.is_finite()),
-                "{label}: subject {}: predicted start {got_init:?}",
-                subject.id
-            );
-            assert_eq!(
-                bits(got_init),
-                bits(want[i].as_slice()),
-                "{label}: subject {}: pass {b} started at {got_init:?}, not η̂ + J·Δx {:?}",
-                subject.id,
-                want[i]
-            );
-            moved |= bits(got_init) != bits(&p.eta);
+        assert!(got.iter().all(|v| v.is_finite()), "{label}: subject {}: {got:?}", subject.id);
+        assert_eq!(
+            bits(got),
+            bits(&want),
+            "{label}: subject {}: pass {b} was handed {got:?}, not {want:?} (pass {a}'s mode \
+             {mode:?}, predicted: {predicted})",
+            subject.id
+        );
+        for (k, (g, m)) in got.iter().zip(&mode).enumerate() {
+            moved[usize::from(k >= p.eta.len())] |= g != m;
+        }
+        if p.kappas.is_empty() {
+            counts.plain += 1;
             continue;
         }
+        counts.iov += 1;
+        // The fixture must make a dropped κ̂ visible: κ = 0 has to differ from the mode.
+        assert!(
+            p.kappas.iter().flatten().any(|&v| v != 0.0),
+            "{label}: subject {}: fixture: every κ̂ is 0, so a dropped κ block cannot show",
+            subject.id
+        );
+        let mut starts = rec.starts.iter().filter(|s| s.pass == Some(b) && s.subject == subject.id);
+        let (start, more) = (starts.next().expect("a recorded IOV start"), starts.next());
+        // A predicted solve that ends where the objective is undefined is retried from the mode.
+        assert!(more.is_none() || predicted, "{label}: subject {}: one start", subject.id);
+        let (eta, kappas) = want.split_at(p.eta.len());
+        let psi: Vec<f64> = eta.iter().zip(&start.mu).map(|(e, m)| e + m).collect();
+        assert_eq!(bits(&start.psi), bits(&psi), "{label}: subject {}: the η block", subject.id);
         assert_eq!(
-            bits(got_init),
-            want_init,
-            "{label}: subject {}: pass {b} was handed {got_init:?}, not pass {a}'s η̂ {:?} \
-             then κ̂ {:?}",
-            subject.id,
-            p.eta,
-            p.kappas
+            bits(&start.kappas.concat()),
+            bits(kappas),
+            "{label}: subject {}: the κ block",
+            subject.id
         );
     }
-    assert!(
-        !predicted || moved,
-        "{label}: no subject's start moved off η̂, so the prediction is not live"
-    );
+    let live = [predicted, predicted && counts.iov > 0];
+    assert_eq!(moved, live, "{label}: whether a prediction moved some start's [η̂, κ̂]");
     counts
 }
 
@@ -13037,12 +13013,13 @@ fn gn_first_trial(model: &CompiledModel, pop: &Population, opts: &FitOptions) {
 }
 
 #[test]
-fn nlopt_eval_starts_at_previous_iov_mode_one_level() {
-    let counts = assert_next_pass_starts_at_previous_mode(
+fn nlopt_eval_starts_at_the_predicted_iov_mode_one_level() {
+    let counts = assert_next_pass_starts_at_previous_mode_or_prediction(
         "warfarin_iov nlopt",
         warfarin_iov_fixture(),
         WarmAnchor::FirstCertified,
         nlopt_second_eval,
+        true,
     );
     // Both sides of the "subject has κ cells" gate: the `NO_OCC` subject is handed `η̂`
     // alone.
@@ -13050,36 +13027,81 @@ fn nlopt_eval_starts_at_previous_iov_mode_one_level() {
 }
 
 #[test]
-fn nlopt_eval_starts_at_previous_iov_mode_nested_levels() {
-    let counts = assert_next_pass_starts_at_previous_mode(
+fn nlopt_eval_starts_at_the_predicted_iov_mode_nested_levels() {
+    let counts = assert_next_pass_starts_at_previous_mode_or_prediction(
         "nested_levels_3 nlopt",
         nested_levels_fixture(),
         WarmAnchor::FirstCertified,
         nlopt_second_eval,
+        true,
     );
     assert_eq!(counts.plain, 0, "nested_levels_3 nlopt: {counts:?}");
 }
 
 #[test]
-fn nlopt_eval_starts_at_previous_iov_mode_kappa_correlation() {
-    let counts = assert_next_pass_starts_at_previous_mode(
+fn nlopt_eval_starts_at_the_predicted_iov_mode_kappa_correlation() {
+    let counts = assert_next_pass_starts_at_previous_mode_or_prediction(
         "warfarin_iov ar1 nlopt",
         kappa_correlation_fixture(),
         WarmAnchor::FirstCertified,
         nlopt_second_eval,
+        true,
     );
     assert_eq!(counts.plain, 0, "warfarin_iov ar1 nlopt: {counts:?}");
 }
 
 #[test]
-fn bfgs_probe_starts_at_previous_iov_mode() {
-    let counts = assert_next_pass_starts_at_previous_mode(
+fn bfgs_probe_starts_at_the_predicted_iov_mode() {
+    let counts = assert_next_pass_starts_at_previous_mode_or_prediction(
         "warfarin_iov bfgs",
         warfarin_iov_fixture(),
         WarmAnchor::FirstCertified,
         bfgs_first_probe,
+        true,
     );
     assert_eq!(counts, WarmCounts { iov: 2, plain: 1 }, "warfarin_iov bfgs");
+}
+
+/// Where no response predicts them (here switched off, as for an optimizer that asks for no
+/// gradient), both outer caches still hand on the whole mode.
+#[test]
+fn unpredicted_evals_start_at_previous_iov_mode() {
+    let runs: [(&str, fn(&CompiledModel, &Population, &FitOptions)); 2] =
+        [("nlopt", nlopt_second_eval), ("bfgs", bfgs_first_probe)];
+    for (label, run) in runs {
+        let counts = assert_next_pass_starts_at_previous_mode(
+            label,
+            warfarin_iov_fixture(),
+            WarmAnchor::FirstCertified,
+            |m, p, o| {
+                let _off = WarmPredictorOff::new();
+                run(m, p, o)
+            },
+        );
+        assert_eq!(counts, WarmCounts { iov: 2, plain: 1 }, "warfarin_iov {label}");
+    }
+}
+
+/// On `[odes]` too the next start is the predicted whole mode: the κ seed below is held only
+/// where nothing predicts κ̂.
+#[test]
+fn an_ode_iov_model_starts_at_the_predicted_mode() {
+    let runs: [(&str, fn(&CompiledModel, &Population, &FitOptions)); 2] =
+        [("nlopt", nlopt_second_eval), ("bfgs", bfgs_first_probe)];
+    for (label, run) in runs {
+        let counts = assert_next_pass_starts_at_previous_mode_or_prediction(
+            label,
+            warfarin_iov_ode_fixture(),
+            WarmAnchor::FirstCertified,
+            |m, p, o| {
+                GUARD_STOP_DISABLED.with(|c| c.set(true));
+                run(m, p, o);
+                GUARD_STOP_DISABLED.with(|c| c.set(false));
+            },
+            true,
+        );
+        assert_eq!(counts, WarmCounts { iov: 2, plain: 1 }, "warfarin_iov_ode {label}");
+    }
 }
 
 #[test]
@@ -13101,7 +13123,7 @@ fn gauss_newton_trial_starts_at_previous_iov_mode() {
 /// joint modes, whose κ̂ is the seed; the pre-flight's own pass says which subjects its scan
 /// moved. A moved subject's seed must be non-zero, or a held seed would read as a restart
 /// at 0 (the pre-#3176 behaviour); every other IOV subject starts `b` at η̂ alone, κ at 0
-/// (#3386). Returns `(seeded, unseeded)` IOV subjects, so a caller can pin both sides.
+/// (#3386). Run without the mode response, which predicts κ̂ where it is formed. Returns `(seeded, unseeded)` IOV subjects, so a caller can pin both sides.
 fn assert_next_pass_holds_the_kappa_seed(
     label: &str, (model, pop, opts): (CompiledModel, Population, FitOptions),
     run: impl FnOnce(&CompiledModel, &Population, &FitOptions) + Send,
@@ -13113,6 +13135,7 @@ fn assert_next_pass_holds_the_kappa_seed(
     // the pool, where the objective runs).
     let rec = on_one_thread(|| {
         GUARD_STOP_DISABLED.with(|c| c.set(true));
+        let _off = WarmPredictorOff::new();
         let rec = record_inner_solves(|| run(&model, &pop, &opts)).1;
         GUARD_STOP_DISABLED.with(|c| c.set(false));
         rec
@@ -14375,7 +14398,9 @@ fn with_verify_leg<R>(on: bool, f: impl FnOnce() -> R) -> (R, Vec<UnprofiledLeg>
 #[test]
 fn a_stuck_unprofiled_stop_is_verified_into_the_band() {
     // The stuck first stop is a plain search's: on the structured one the leg gains 2.7e-7 only.
+    // And an unpredicted one's: with κ̂ predicted the leg-less fit reaches the optimum.
     let _plain = crate::estimation::inner_optimizer::plain_metric();
+    let _unpredicted = WarmPredictorOff::new();
     let (prep, nm) = a2_unprofiled();
     let mut init = prep.init_params.clone();
     init.theta[..3].copy_from_slice(&[60.0, 6.0, 3.2]);
@@ -14441,8 +14466,10 @@ fn a_stuck_unprofiled_stop_is_verified_into_the_band() {
 #[test]
 fn an_unprofiled_leg_ranks_its_own_incumbent() {
     // The grid holds a start that stops short under a plain search; under the structured one
-    // every fit ends 2.0e-6 to 2.3e-6 above NONMEM, with the leg or without.
+    // every fit ends 2.0e-6 to 2.3e-6 above NONMEM, with the leg or without. Nor under a
+    // predicted joint mode: there all 60 starts reach +2.7e-7 without the leg.
     let _plain = crate::estimation::inner_optimizer::plain_metric();
+    let _unpredicted = WarmPredictorOff::new();
     let (prep, nm) = a2_unprofiled();
     let opts = FitOptions {
         verbose: false,
@@ -18185,13 +18212,14 @@ fn bfgs_probe_run(
 /// old path does. (`bfgs_gradient_pass_starts_at_the_accepted_probes_modes` covers L-BFGS.)
 #[test]
 fn bfgs_line_search_predicts_probes_and_reuses_the_accepted_one() {
-    for (src, label) in [
-        (include_str!("../../examples/warfarin.ferx"), "closed form"),
-        (include_str!("../../examples/warfarin_ode.ferx"), "ode"),
+    for (src, data, label) in [
+        (include_str!("../../examples/warfarin.ferx"), "data/warfarin.csv", "closed form"),
+        (include_str!("../../examples/warfarin_ode.ferx"), "data/warfarin.csv", "ode"),
+        (include_str!("../../examples/warfarin_iov.ferx"), "data/warfarin_iov.csv", "IOV"),
     ] {
-        let (model, pop, opts) = load_iov_fixture(src, "data/warfarin.csv", 12);
+        let (model, pop, opts) = load_iov_fixture(src, data, 12);
         let opts = FitOptions { method: EstimationMethod::FoceI, interaction: true, ..opts };
-        assert_eq!(model.n_kappa, 0, "{label}: fixture precondition");
+        assert_eq!(model.n_kappa > 0, label == "IOV", "{label}: fixture precondition");
         let (old, old_stats) = bfgs_probe_run(&model, &pop, &opts, false);
         let (new, (probes, predicted, reused)) = bfgs_probe_run(&model, &pop, &opts, true);
         assert_eq!(old_stats.1 + old_stats.2, 0, "{label}: the switch off predicts nothing");
@@ -18216,15 +18244,19 @@ fn bfgs_line_search_predicts_probes_and_reuses_the_accepted_one() {
 /// The mechanism behind the reuse counter: after an accepted predicted probe, the gradient
 /// pass at that step starts at the probe's own returned modes, bit for bit, for every subject,
 /// once per reuse, under both `Optimizer::Bfgs` and `Optimizer::Lbfgs`. A gradient pass started
-/// from a fresh prediction or from the incumbent's modes fails it.
+/// from a fresh prediction or from the incumbent's modes fails it. Under IOV the modes are the
+/// joint `[η̂, κ̂]`.
 #[test]
 fn bfgs_gradient_pass_starts_at_the_accepted_probes_modes() {
     use crate::estimation::inner_optimizer::record_inner_solves;
     use std::collections::BTreeSet;
-    let (model, pop, opts) =
-        load_iov_fixture(include_str!("../../examples/warfarin.ferx"), "data/warfarin.csv", 8);
     let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-    for optimizer in [Optimizer::Bfgs, Optimizer::Lbfgs] {
+    let bsv = (include_str!("../../examples/warfarin.ferx"), "data/warfarin.csv");
+    let iov = (include_str!("../../examples/warfarin_iov.ferx"), "data/warfarin_iov.csv");
+    for (optimizer, (src, data)) in
+        [(Optimizer::Bfgs, bsv), (Optimizer::Lbfgs, bsv), (Optimizer::Bfgs, iov)]
+    {
+        let (model, pop, opts) = load_iov_fixture(src, data, 8);
         let opts = FitOptions {
             optimizer,
             method: EstimationMethod::FoceI,
@@ -18257,11 +18289,10 @@ fn bfgs_gradient_pass_starts_at_the_accepted_probes_modes() {
                 continue;
             }
             assert_eq!(probe.len(), pop.subjects.len(), "{optimizer:?}: probe pass {p}");
-            if probe
-                .iter()
-                .zip(&next)
-                .all(|(a, b)| b.init.as_deref().map(bits) == Some(bits(&a.eta)))
-            {
+            if probe.iter().zip(&next).all(|(a, b)| {
+                let mode = [a.eta.as_slice(), a.kappas.concat().as_slice()].concat();
+                b.init.as_deref().map(bits) == Some(bits(&mode))
+            }) {
                 started_at_probe += 1;
             }
         }
@@ -18272,14 +18303,14 @@ fn bfgs_gradient_pass_starts_at_the_accepted_probes_modes() {
     }
 }
 
-/// Outside the predictor's scope (IOV) the probes start from the previous mode and nothing is
-/// reused, exactly as before: the same fit bit for bit with the switch on or off.
+/// Outside the predictor's scope (AGQ with more than one node) the probes start from the
+/// previous mode and nothing is reused: the same fit bit for bit with the switch on or off.
 #[test]
 fn bfgs_line_search_is_unchanged_where_the_predictor_does_not_serve() {
-    let src = include_str!("../../examples/warfarin_iov.ferx");
-    let (model, pop, opts) = load_iov_fixture(src, "data/warfarin_iov.csv", 6);
-    assert!(model.n_kappa > 0, "fixture precondition: IOV");
-    let opts = FitOptions { outer_maxiter: 8, ..opts };
+    let src = include_str!("../../examples/warfarin.ferx");
+    let (model, pop, opts) = load_iov_fixture(src, "data/warfarin.csv", 6);
+    let opts = FitOptions { outer_maxiter: 8, method: EstimationMethod::Laplace, n_agq: 3, ..opts };
+    assert_eq!(opts.agq_nodes(), Some(3), "fixture precondition");
     let (off, off_stats) = bfgs_probe_run(&model, &pop, &opts, false);
     let (on, on_stats) = bfgs_probe_run(&model, &pop, &opts, true);
     assert!(on_stats.0 > 0, "probes ran");

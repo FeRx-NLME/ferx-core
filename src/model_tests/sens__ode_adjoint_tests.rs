@@ -8881,6 +8881,61 @@ fn eta_dx_serves_a_five_effect_subject_and_matches_the_re_solved_ebe() {
     }
 }
 
+/// Under IOV the gradient pass's mode response is the joint `d[η̂, κ̂]/dx`, one κ block per
+/// occasion cell, which is what the next evaluation's joint warm start is predicted with:
+/// closed form, `[odes]`, and nested levels (whose cells of one group share an axis of the
+/// pass). Against the central difference of the re-solved joint mode, per block, so a response
+/// that leaves κ̂ out, or puts a group's κ̂ in the wrong cell, names the block.
+#[test]
+fn the_gradients_mode_response_is_the_joint_one_under_iov() {
+    use crate::estimation::parameterization::unpack_params;
+    use crate::stats::nested_levels::test_helpers as fx;
+    let (cf, ode) = (parse_model_string(CF_IOV).unwrap(), parse_model_string(ODE_IOV).unwrap());
+    let (cf, ode) = (tight(cf), tight(ode));
+    let (sc, so) = (iov_subject(&cf), iov_subject(&ode));
+    let (nested, pop) = fx::prepared(&fx::algebraic(), 1);
+    let cases = [("CF", cf, sc), ("ODE", ode, so), ("nested", nested, pop.subjects[0].clone())];
+    let objectives = [Objective::Focei, Objective::Foce, Objective::Agq { n_agq: 1, exact: true }];
+    for (name, model, s) in &cases {
+        let params = moved_params(model);
+        let x = pack_params(&params);
+        let pt = PackedPoint::new(&params, &x).unwrap();
+        for objective in objectives {
+            let mode =
+                |p: &ModelParameters| ebe_for(model, s, p, 1e-12, objective != Objective::Foce);
+            let eta = mode(&params);
+            let (_, dx) =
+                subject_adjoint_gradient_and_eta_dx_at(model, s, &pt, eta.as_slice(), objective);
+            let dx = dx.unwrap_or_else(|| panic!("{name} {objective:?}: no response"));
+            // [gap, size] of the η̂ block and of the κ̂ cells.
+            let mut worst = [[0.0f64; 2]; 2];
+            for k in 0..x.len() {
+                assert_eq!(dx[k].len(), eta.len(), "{name}: the joint layout");
+                let h = 1e-4 * (1.0 + x[k].abs());
+                let at = |d: f64| {
+                    let mut xp = x.clone();
+                    xp[k] += d;
+                    mode(&unpack_params(&xp, &params))
+                };
+                let (ep, em) = (at(h), at(-h));
+                for j in 0..eta.len() {
+                    let fd = (ep[j] - em[j]) / (2.0 * h);
+                    assert!(fd.is_finite() && dx[k][j].is_finite(), "{name} x[{k}] axis {j}");
+                    let w = &mut worst[usize::from(j >= model.n_eta)];
+                    w[0] = w[0].max((dx[k][j] - fd).abs() / (1.0 + fd.abs()));
+                    w[1] = w[1].max(fd.abs());
+                }
+            }
+            eprintln!("{name} {objective:?}: [gap, size] of η̂, κ̂: {worst:?}");
+            for (block, [gap, size]) in ["η̂", "κ̂"].iter().zip(worst) {
+                assert!(size > 1e-2, "{name}: {block} does not move, the test sees nothing");
+                // Measured at most 1.2e-8 (nested κ̂, Linux x86_64).
+                assert!(gap < 1e-7, "{name} {objective:?}: {block} gap {gap:.2e}");
+            }
+        }
+    }
+}
+
 /// The EBE warm-start predictor `dη̂/dx` on subjects carrying non-Gaussian records (the
 /// outer optimizer now engages it on every model the outer gradient serves): the term's
 /// `∇q`/`∇²q` enter the pass's `g`, so the mode response is the full inner problem's.
