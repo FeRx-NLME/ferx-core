@@ -1906,7 +1906,7 @@ pub fn inner_hessian_generic<T: PkNum>(
 /// `½·(∂ℓ_j/∂f)·G_j` plus its explicit η-dependence (the RUV-IIV scale, or a FREM row's
 /// `θ_i + η_e`), from a small dual over the row term `row_l` (the conditional case is
 /// [`focei_f_grad`]'s row pass); the prior adds `Ω⁻¹η`. Coupled rows
-/// take theirs from [`CoupledR`].
+/// take theirs from `CoupledR`.
 pub fn inner_grad<T: PkNum>(
     ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>, frozen: Option<&[T]>,
 ) -> Option<Vec<T>> {
