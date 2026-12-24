@@ -2803,41 +2803,55 @@ fn dense_subject(model: &CompiledModel) -> Subject {
     s
 }
 
-/// A row no random effect moves, where the magnitude's slope is infinite (`sqrt(IPRED)` at a
-/// pre-dose 0), leaves the FOCEI marginal of correlated rows finite, and equal to its limit as
-/// that prediction goes to 0. Mutation: keep the row's slopes -> the `1e20` sentinel.
+/// A magnitude reading `sqrt(IPRED)` at a pre-dose prediction of 0, residuals independent and
+/// correlated: the slope reads 0 there (`DualT::sqrt`, the rule of every type, #2892), so the
+/// objective is finite, equal to its limit as that prediction goes to 0, and the exact gradient is
+/// served. Mutation: the literal `0.5/√0` -> the `1e20` sentinel, and no gradient.
 #[test]
-fn a_pre_dose_row_with_an_infinite_magnitude_slope_keeps_the_marginal() {
-    let src = dense_src("  correlation ar1(RHO) by ARM\n", false)
-        .replace("  sigma PROP_ERR ~ 0.15 (sd)\n", "")
-        .replace("combined(PROP_ERR, ADD_ERR)", "additive(ADD_ERR * (1 + 0.3*sqrt(IPRED)))");
-    let model = parse_model_string(&src).unwrap();
-    let s = dense_subject(&model);
-    let p = &model.default_params;
-    let eta = nalgebra::DVector::from_vec(vec![0.1, -0.05]);
-    let mut f = crate::pk::compute_predictions_with_tv(&model, &s, &p.theta, eta.as_slice());
-    let mut g = DMatrix::from_fn(f.len(), 2, |j, k| f[j] * (0.1 * j as f64 - 0.7 * k as f64));
-    g.row_mut(0).fill(0.0);
-    let mut at = |f0: f64| {
-        f[0] = f0;
-        crate::stats::likelihood::foce_subject_nll_cov_at(
-            &model,
-            &s,
-            &p.theta,
-            &eta,
-            &g,
-            &p.omega,
-            &p.sigma.values,
-            model.residual_cov_at(p),
-            true,
-            Some(&f),
-        )
-    };
-    // The magnitude is `1 + 0.3·√f₀`, so the gap falls with `√f₀`: measured 4.7e-5 at 1e-14 and
-    // 4.7e-8 at 1e-20.
-    let (zero, limit) = (at(0.0), at(1e-20));
-    assert!(zero.is_finite() && limit.is_finite() && limit.abs() < 1e6);
-    assert!((zero - limit).abs() < 5e-7, "{zero} against {limit}");
+fn a_sqrt_magnitude_at_a_zero_prediction_keeps_the_objective_and_its_gradient() {
+    for corr in ["", "  correlation ar1(RHO) by ARM\n"] {
+        let src = dense_src(corr, false)
+            .replace("  sigma PROP_ERR ~ 0.15 (sd)\n", "")
+            .replace("combined(PROP_ERR, ADD_ERR)", "additive(ADD_ERR * (1 + 0.3*sqrt(IPRED)))");
+        let m = parse_model_string(&src).unwrap();
+        let dose = vec![DoseEvent::new(1.0, 100.0, 1, 0.0, false, 0.0)];
+        let mut s = subject(&m, dose, &[0.5, 1.5, 3.0, 6.5], &[0.1, -0.15]);
+        s.obs_rgroup = vec![1; 4];
+        s.observations[0] = 0.1;
+        let p = moved_params(&m);
+        let eta = nalgebra::DVector::from_vec(vec![0.1, -0.05]);
+        let mut f = crate::pk::compute_predictions_with_tv(&m, &s, &p.theta, eta.as_slice());
+        assert_eq!(f[0], 0.0, "premise: a pre-dose row");
+        let mut g = DMatrix::from_fn(4, 2, |j, k| f[j] * (0.1 * j as f64 - 0.7 * k as f64));
+        g.row_mut(0).fill(0.0);
+        let mut at = |f0: f64| {
+            f[0] = f0;
+            crate::stats::likelihood::foce_subject_nll_cov_at(
+                &m,
+                &s,
+                &p.theta,
+                &eta,
+                &g,
+                &p.omega,
+                &p.sigma.values,
+                m.residual_cov_at(&p),
+                true,
+                Some(&f),
+            )
+        };
+        // The magnitude is `1 + 0.3·√f₀`, so the gap falls with `√f₀`: 4.5e-11 at worst here.
+        let (zero, limit) = (at(0.0), at(1e-20));
+        assert!(limit.abs() < 1e6 && (zero - limit).abs() < 1e-9, "{corr:?}: {zero} vs {limit}");
+        let x = pack_params(&p);
+        for interaction in [true, false] {
+            let eta = ebe_for(&m, &s, &p, 1e-12, interaction);
+            let g = subject_adjoint_packed_gradient(&m, &s, &p, &x, eta.as_slice(), interaction)
+                .unwrap_or_else(|| panic!("{corr:?} interaction={interaction}: not served"));
+            let gap = fd_gap(&m, &s, &p, &g, interaction, 1e-3);
+            // Worst measured 4.1e-9.
+            assert!(gap < 1e-7, "{corr:?} interaction={interaction}: {gap:e}");
+        }
+    }
 }
 
 #[test]
