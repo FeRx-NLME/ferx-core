@@ -2478,7 +2478,7 @@ pub fn foce_subject_nll_interaction_dense_split(
         );
         u *= ruv_scale;
         // A prediction no random effect moves (a pre-dose row) has no share in the form, and its
-        // slope can be infinite (`sqrt(IPRED)` at 0): `∞·0` must not reach the sum.
+        // slope can be undefined (`exp(-K/IPRED)` at 0): `NaN·0` must not reach the sum.
         for m in (0..n_obs).filter(|&m| h_matrix.row(m).iter().all(|&g| g == 0.0)) {
             u.row_mut(m).fill(0.0);
         }
