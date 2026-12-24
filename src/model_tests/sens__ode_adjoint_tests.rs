@@ -2806,13 +2806,17 @@ fn dense_subject(model: &CompiledModel) -> Subject {
 /// A magnitude reading `sqrt(IPRED)` at a pre-dose prediction of 0, residuals independent and
 /// correlated: the slope reads 0 there (`DualT::sqrt`, the rule of every type, #2892), so the
 /// objective is finite, equal to its limit as that prediction goes to 0, and the exact gradient is
-/// served. Mutation: the literal `0.5/√0` -> the `1e20` sentinel, and no gradient.
+/// served. The marginal of correlated rows leaves out a row no random effect moves, whatever its
+/// magnitude's slope. Mutations: the literal `0.5/√0` -> no gradient; keep that row -> the `1e20`
+/// sentinel at `exp(-2/IPRED)`.
 #[test]
 fn a_sqrt_magnitude_at_a_zero_prediction_keeps_the_objective_and_its_gradient() {
-    for corr in ["", "  correlation ar1(RHO) by ARM\n"] {
+    let ar1 = "  correlation ar1(RHO) by ARM\n";
+    let sqrt = "1 + 0.3*sqrt(IPRED)";
+    for (corr, magnitude) in [("", sqrt), (ar1, sqrt), (ar1, "1 + exp(-2/IPRED)")] {
         let src = dense_src(corr, false)
             .replace("  sigma PROP_ERR ~ 0.15 (sd)\n", "")
-            .replace("combined(PROP_ERR, ADD_ERR)", "additive(ADD_ERR * (1 + 0.3*sqrt(IPRED)))");
+            .replace("combined(PROP_ERR, ADD_ERR)", &format!("additive(ADD_ERR * ({magnitude}))"));
         let m = parse_model_string(&src).unwrap();
         let dose = vec![DoseEvent::new(1.0, 100.0, 1, 0.0, false, 0.0)];
         let mut s = subject(&m, dose, &[0.5, 1.5, 3.0, 6.5], &[0.1, -0.15]);
@@ -2842,6 +2846,10 @@ fn a_sqrt_magnitude_at_a_zero_prediction_keeps_the_objective_and_its_gradient() 
         // The magnitude is `1 + 0.3·√f₀`, so the gap falls with `√f₀`: 4.5e-11 at worst here.
         let (zero, limit) = (at(0.0), at(1e-20));
         assert!(limit.abs() < 1e6 && (zero - limit).abs() < 1e-9, "{corr:?}: {zero} vs {limit}");
+        // `exp(-2/IPRED)` has no defined slope at 0: no exact FOCEI gradient.
+        if magnitude != sqrt {
+            continue;
+        }
         let x = pack_params(&p);
         for interaction in [true, false] {
             let eta = ebe_for(&m, &s, &p, 1e-12, interaction);

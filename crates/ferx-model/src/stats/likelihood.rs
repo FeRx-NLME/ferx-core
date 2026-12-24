@@ -2477,6 +2477,11 @@ pub fn foce_subject_nll_interaction_dense_split(
             ruv_mult,
         );
         u *= ruv_scale;
+        // A prediction no random effect moves (a pre-dose row) has no share in the form, and its
+        // slope can be undefined (`exp(-K/IPRED)` at 0): `NaN·0` must not reach the sum.
+        for m in (0..n_obs).filter(|&m| h_matrix.row(m).iter().all(|&g| g == 0.0)) {
+            u.row_mut(m).fill(0.0);
+        }
         let w = &u * &r_inv;
         q += w.component_mul(&w.transpose()) + r_inv.component_mul(&(&w * u.transpose()));
         // `R = exp(2η_r)·R₀ (+ P_obs)` ⇒ `∂R/∂η_r = 2(R − P_obs)`: the SDE process-noise diagonal
