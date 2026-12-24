@@ -544,12 +544,47 @@ fn the_reverse_gradient_is_the_forward_one() {
             false,
         ),
     ];
+    let sde = cases.iter().find(|c| c.0 == "sde").unwrap().1.clone();
+    let ar1 = |m: &str| {
+        m.replace("  omega ETA_CL", "  theta RHO(0.5, 0.01, 0.95)\n  omega ETA_CL").replace(
+            "DV ~ proportional(PROP)",
+            "DV ~ proportional(PROP)\n  correlation ar1(RHO) by ID",
+        )
+    };
+    let sde_kappa = IOV_MODEL.replace(
+        "  pk one_cpt_iv(cl=CL, v=V)\n",
+        "  ode(obs_cmt=central, states=[central])\n[odes]\n  d/dt(central) = -CL/V * central\n\
+         [diffusion]\n  central ~ 0.5\n",
+    );
+    let frem = MODEL
+        .replace("  omega ETA_CL", "  theta TVWT(90.0, 1.0, 200.0)\n  omega ETA_CL")
+        .replace("  sigma PROP", "  omega ETA_WT ~ 100.0\n  sigma PROP")
+        .replace("[structural_model]", "  WTI = TVWT + ETA_WT\n[structural_model]");
+    let cases = cases.into_iter().chain([
+        ("sde, correlated rows", ar1(&sde), false),
+        ("sde, kappa", sde_kappa, false),
+        ("frem", frem, false),
+    ]);
     for (name, text, cens) in cases {
-        let model = parse_model_string(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut model = parse_model_string(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let frem = name == "frem";
+        if frem {
+            model.frem_config = Some(FremConfig {
+                fremtype_to_indices: [(100u16, (2usize, 2usize))].into(),
+                covariate_sigma_index: 0,
+            });
+        }
         let iov = model.n_kappa > 0;
         let mut s = if iov { iov_subject() } else { subject() };
         if cens {
             s.cens[0] = 1;
+        }
+        if frem {
+            s.obs_times.push(8.0);
+            s.observations.push(95.0);
+            s.obs_cmts.push(1);
+            s.cens.push(0);
+            s.fremtype = vec![0, 0, 100];
         }
         s.obs_rgroup = crate::stats::residual_error::residual_groups(&model, &s);
         let p = &model.default_params;
@@ -659,4 +694,60 @@ fn a_subject_without_a_gradient_at_zero_is_declined_for_the_whole_run() {
     let r = super::run_saem(&model, &pop, &model.default_params, &opts).expect("SAEM runs");
     let g = r.saem_gradient_kernel.expect("a gradient schedule reports its kernels");
     assert_eq!((g.declined, g.transitions), (2 * 20, 4 * 20));
+}
+
+/// The two-component independence move (the population density and the chain's own moments)
+/// samples the exact conditional posterior: its moments against quadrature.
+///
+/// Mutations: a component's normaliser left out of `log_q`, or one component never drawn.
+#[test]
+fn the_two_component_independence_move_samples_the_exact_posterior() {
+    let model = parse_model_string(MODEL).unwrap();
+    let s = subject();
+    let p = &model.default_params;
+    let zero = vec![0.0; 2];
+    let mut scratch = MhScratch::default();
+    scratch.begin_subject(&model, &s, &p.theta, 2);
+    let mut eta = vec![0.0; 2];
+    let mut pot = EtaPotential::new(
+        &model,
+        &s,
+        &p.theta,
+        &p.omega,
+        &p.sigma.values,
+        None,
+        None,
+        &mut scratch,
+        2,
+        false,
+    );
+    let (mean, cov) = grid_moments(2, &[0.3, 0.05f64.sqrt()], &mut |x| pot.value(x));
+    let mut nll = pot.value(&eta);
+    // Moments a short chain could have: off-centre and too narrow, so neither component is the
+    // posterior and each must be weighed right.
+    let m: Vec<f64> = mean.iter().map(|v| v + 0.1).collect();
+    let l = lower_chol(&(&cov * 0.5));
+    let mut rng = StdRng::seed_from_u64(4);
+    let draws: Vec<Vec<f64>> = (0..60_000)
+        .map(|_| {
+            nll = super::independence_steps(
+                &mut eta,
+                nll,
+                &[(&zero, &p.omega.chol), (&m, &l)],
+                &s,
+                &model,
+                &p.theta,
+                &p.omega,
+                &p.sigma.values,
+                &mut rng,
+                1,
+                &mut scratch,
+                None,
+                None,
+            )
+            .1;
+            eta.clone()
+        })
+        .collect();
+    assert_moments("two-component independence", &draws, &mean, &cov);
 }

@@ -413,7 +413,7 @@ fn quad_form(a: &DMatrix<f64>, x: &[f64]) -> f64 {
 }
 
 /// `log(e^a + e^b)`, overflow-safe. Both arms may be `-inf`.
-fn log_sum_exp2(a: f64, b: f64) -> f64 {
+pub(crate) fn log_sum_exp2(a: f64, b: f64) -> f64 {
     let m = a.max(b);
     if !m.is_finite() {
         // Both `-inf` (η impossible under either component) or a poisoned value;

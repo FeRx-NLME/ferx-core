@@ -2292,28 +2292,30 @@ pub(crate) fn mh_steps_with_proposal(
     (n_accepted, nll)
 }
 
-/// Independence Metropolis–Hastings from a Gaussian proposal `N(mean, L·Lᵀ)` — NONMEM's
-/// SAEM kernels 1 (`mean = 0`, `L = chol(Ω)`: the population density) and 1B (the subject's
-/// running conditional mean and covariance), #2986. The proposal does not depend on the
-/// current η, so the acceptance carries its density: `log α = (nll − nll′) + (log q(η) −
-/// log q(η′))`, with `nll` the individual NLL including the η prior. Under kernel 1 the
-/// proposal is the prior, which cancels and leaves the data likelihood ratio. A factor with a
-/// non-positive diagonal (a degenerate covariance) runs no proposals. Returns
-/// `(n_accepted, updated_nll)`.
+/// Independence Metropolis–Hastings from an equal mixture of Gaussians `N(mean, L·Lᵀ)` —
+/// NONMEM's SAEM kernels 1 (`mean = 0`, `L = chol(Ω)`: the population density) and 1B (the
+/// subject's running conditional mean and covariance) are its one-component cases, #2986. The
+/// proposal does not depend on the current η, so the acceptance carries its density:
+/// `log α = (nll − nll′) + (log q(η) − log q(η′))`, with `nll` the individual NLL including
+/// the η prior. Both together let a chain in a minor posterior mode leave it (see
+/// `ImhProposal`'s `chain`). A factor with a non-positive diagonal (a degenerate covariance)
+/// is left out. Returns `(n_accepted, updated_nll)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn independence_steps(
-    eta: &mut [f64], nll_current: f64, mean: &[f64], l: &DMatrix<f64>, subject: &Subject,
+    eta: &mut [f64], nll_current: f64, proposals: &[(&[f64], &DMatrix<f64>)], subject: &Subject,
     model: &CompiledModel, theta: &[f64], omega: &OmegaMatrix, sigma_values: &[f64],
     rng: &mut impl Rng, n_steps: usize, scratch: &mut MhScratch,
     schedule: Option<&crate::pk::event_driven::EventSchedule>,
     kappas_opt: Option<(&[Vec<f64>], &OmegaMatrix)>,
 ) -> (usize, f64) {
     let n_eta = eta.len();
-    if n_steps == 0 || (0..n_eta).any(|j| !(l[(j, j)] > 0.0)) {
+    let mut proposals = proposals.to_vec();
+    proposals.retain(|(_, l)| (0..n_eta).all(|j| l[(j, j)] > 0.0));
+    if n_steps == 0 || proposals.is_empty() {
         return (0, nll_current);
     }
-    // −½‖L⁻¹(x − mean)‖², by forward substitution (the shared −½log|LLᵀ| cancels).
-    let log_q = |x: &[f64]| -> f64 {
+    // −log|L| − ½‖L⁻¹(x − mean)‖², by forward substitution.
+    let log_n = |x: &[f64], (mean, l): (&[f64], &DMatrix<f64>)| -> f64 {
         let mut w = [0.0_f64; 16];
         let mut heap;
         let w: &mut [f64] = if n_eta <= w.len() {
@@ -2331,7 +2333,14 @@ pub(crate) fn independence_steps(
             w[i] = v / l[(i, i)];
             ss += w[i] * w[i];
         }
-        -0.5 * ss
+        -0.5 * ss - (0..n_eta).map(|j| l[(j, j)].ln()).sum::<f64>()
+    };
+    let log_q = |x: &[f64]| -> f64 {
+        proposals
+            .iter()
+            .map(|&p| log_n(x, p))
+            .reduce(crate::estimation::saem_imh::log_sum_exp2)
+            .unwrap_or(f64::NEG_INFINITY)
     };
     let MhScratch { nll: nll_scratch, prep, z, perturbation, eta_prop, .. } = scratch;
     let mut nll = nll_current;
@@ -2341,6 +2350,8 @@ pub(crate) fn independence_steps(
         for slot in z.iter_mut() {
             *slot = rng.sample(StandardNormal);
         }
+        let pick = if proposals.len() > 1 { rng.random_range(0..proposals.len()) } else { 0 };
+        let (mean, l) = proposals[pick];
         cholesky_perturbation_into(l, z, perturbation);
         for j in 0..n_eta {
             eta_prop[j] = mean[j] + perturbation[j];
@@ -7150,11 +7161,17 @@ pub fn run_saem(
                         };
                         if nonmem_kernel {
                             let zero = vec![0.0_f64; eta_work.len()];
+                            // The population density, and the chain's own moments beside it
+                            // where kernel 1B does not propose from them itself.
+                            let mut m1_props: Vec<(&[f64], &DMatrix<f64>)> =
+                                vec![(&zero, &omega_ref.chol)];
+                            if let Some((m, l)) = m1b_prop.as_ref().filter(|_| isample_m1b == 0) {
+                                m1_props.push((m, l));
+                            }
                             let (_, nll_m1) = independence_steps(
                                 &mut eta_work,
                                 nll_cur,
-                                &zero,
-                                &omega_ref.chol,
+                                &m1_props,
                                 subject,
                                 model,
                                 theta_ref,
@@ -7196,8 +7213,7 @@ pub fn run_saem(
                                         independence_steps(
                                             &mut eta_work,
                                             nll_cur,
-                                            &zero,
-                                            &omega_ref.chol,
+                                            &m1_props,
                                             subject,
                                             model,
                                             theta_ref,
@@ -7217,8 +7233,7 @@ pub fn run_saem(
                                 let (_, nll_m1b) = independence_steps(
                                     &mut eta_work,
                                     nll_cur,
-                                    mean,
-                                    l,
+                                    &[(mean, l)],
                                     subject,
                                     model,
                                     theta_ref,
