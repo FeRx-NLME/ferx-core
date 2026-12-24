@@ -394,6 +394,7 @@ fn serial_coefficient_and_slope_are_the_power_rule() {
         (Power(2.5), 0.25, (0.03125, 0.3125)),
         (Power(1.0), 0.0, (0.0, 1.0)),
         (Power(2.0), 0.0, (0.0, 0.0)),
+        (Power(0.5), 0.0, (0.0, 0.0)),
         (Power(0.0), 0.0, (1.0, 0.0)),
     ] {
         assert_eq!(shape.coefficient_d1(rho), want, "{shape:?} at {rho}");

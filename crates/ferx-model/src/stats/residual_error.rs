@@ -1877,7 +1877,9 @@ impl SerialShape {
         }
     }
 
-    /// `C(ρ)` and `C'(ρ)`.
+    /// `C(ρ)` and `C'(ρ)`. The slope of `ρᵉ`, `0 < e < 1`, is infinite at `ρ = 0`, which a
+    /// caller's start or a profile can hold: it reads 0, as a recorded power's does, so that the
+    /// subject's other derivatives stay exact.
     pub(crate) fn coefficient_d1(self, rho: f64) -> (f64, f64) {
         match self {
             SerialShape::Linear => (rho, 1.0),
@@ -1887,7 +1889,7 @@ impl SerialShape {
                 (below * rho, lag as f64 * below)
             }
             SerialShape::Power(e) if e == 0.0 => (1.0, 0.0),
-            SerialShape::Power(e) if rho == 0.0 => (0.0, e * rho.powf(e - 1.0)),
+            SerialShape::Power(e) if rho == 0.0 => (0.0, if e == 1.0 { 1.0 } else { 0.0 }),
             SerialShape::Power(e) => {
                 let c = rho.powf(e);
                 (c, e * c / rho)
