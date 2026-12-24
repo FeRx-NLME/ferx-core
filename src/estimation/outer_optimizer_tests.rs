@@ -10443,8 +10443,8 @@ fn an_absorbed_cold_incumbent_is_not_displaced_by_a_point_between_the_two() {
 /// The basin probe's absorb arm on a real fit, fast enough for every PR (#2674): the
 /// 10-subject Michaelis–Menten trap `tests/fixtures/mm_basin_shift/mm_basin10.csv` with the
 /// warm-start predictor off, once at the shipped share and once at 30 %. The
-/// probe at the 32nd evaluation finds 2 of 10 subjects in a lower cold mode: at the shipped
-/// 1 % it restarts (a second attempt), at 30 % it absorbs and the leg runs on. This is the
+/// probe at the 32nd evaluation finds 1 or 2 of 10 subjects in a lower cold mode (which, the
+/// trajectory's last bits decide): at the shipped 1 % it restarts (a second attempt), at 30 % it absorbs and the leg runs on. This is the
 /// fast per-PR twin of the 200-subject A/B below: it pins that the absorb arm is wired into
 /// the probe (making the arm a no-op re-traps the leg, a second probe fires and the end-of-leg
 /// check files a restart: red on the no-restart assertion). What the arm does to the cache and
@@ -10453,7 +10453,9 @@ fn an_absorbed_cold_incumbent_is_not_displaced_by_a_point_between_the_two() {
 /// Linux).
 ///
 /// Measured on Linux x86-64 (#3702): probe gap 16.0896 from 2 subjects; restart -43.185832 in
-/// 125 evaluations over 2 attempts, absorb -43.185844 in 73 over 1. Mutation, on an earlier
+/// 125 evaluations over 2 attempts, absorb -43.185844 in 73 over 1. With #3704 as well: gap
+/// 17.0912 from 1 subject; restart
+/// -43.185974 in 85 evaluations over 2 attempts, absorb -43.185850 in 89 over 1. Mutation, on an earlier
 /// subset of the data: the absorb arm a no-op → absorb arm 2 attempts, a second probe, red.
 ///
 /// It fits to convergence yet is ungated: it is seconds, `tests/ebe_basin_shift.rs` already
@@ -10461,8 +10463,8 @@ fn an_absorbed_cold_incumbent_is_not_displaced_by_a_point_between_the_two() {
 /// the probe's decision log are `cfg(test)` thread-locals. It is the only per-PR test that
 /// reaches the absorb arm; without it the arm is covered only by the slow A/B below.
 #[test]
-fn the_basin_probe_absorbs_two_switched_subjects_of_ten() {
-    // The two trapped subjects are a plain search's: the structured one traps none here.
+fn the_basin_probe_absorbs_a_small_share_of_switched_subjects() {
+    // The trapped subjects are a plain search's: the structured one traps none here.
     let _plain = crate::estimation::inner_optimizer::plain_metric();
     use crate::parser::model_parser::parse_full_model;
     use crate::read_nonmem_csv;
@@ -10499,22 +10501,21 @@ fn the_basin_probe_absorbs_two_switched_subjects_of_ten() {
     );
     let restarted =
         |r: &OuterResult| r.warnings.iter().any(|w| w.contains("resumed from the best point seen"));
-    // The straddle: both arms' first probe sees the same two switched subjects, 20 % of
-    // the population: over the shipped 1 %, under the raised 30 %.
+    // The straddle: both arms' first probe sees the same switched subjects, 10 or 20 % of the
+    // population: over the shipped 1 %, under the raised 30 %.
     let first = |p: &[(f64, Option<usize>)]| p.first().and_then(|d| d.1);
-    assert_eq!(
-        first(&restart_probes),
-        Some(2),
-        "the probe must see two subjects switch: {restart_probes:?}"
+    assert!(
+        matches!(first(&restart_probes), Some(1 | 2)),
+        "the probe must see one or two subjects switch: {restart_probes:?}"
     );
-    assert_eq!(first(&absorb_probes), Some(2), "{absorb_probes:?}");
+    assert_eq!(first(&absorb_probes), first(&restart_probes), "{absorb_probes:?}");
     assert!(restarted(&restart), "at 1 % the probe restarts");
     assert_eq!(restart_attempts, 2, "the restart is a second attempt");
     assert!(!restarted(&absorb), "at 30 % the probe absorbs: {:?}", absorb.warnings);
     assert_eq!(absorb_attempts, 1, "absorbing keeps the one leg");
     assert!(absorb.converged, "the absorbing leg reaches its own stop");
     assert!(absorb.ofv.is_finite() && restart.ofv.is_finite());
-    // Measured −1.2e-5 on Linux x86-64; −1.5e-4 on an earlier subset, on Linux and macOS both.
+    // Measured 1.2e-4 on Linux x86-64; −1.5e-4 on an earlier subset, on Linux and macOS both.
     // 2e-3 is ~13× that, far below the 16.09 gap.
     assert!(
         (absorb.ofv - restart.ofv).abs() < 2e-3,
@@ -10537,7 +10538,9 @@ fn the_basin_probe_absorbs_two_switched_subjects_of_ten() {
 /// (`converged`). The JV fit the issue reports is private; this is the closest committed
 /// fixture whose probe sees a switch at all.
 ///
-/// Measured on Linux (`ci-test`, aarch64 via `tools/linux-test.sh` and x86_64 in
+/// Measured on Linux x86_64 with #3702 and #3704: both probes at a 61.682 gap from 3 subjects;
+/// restart arm 775.394183 in 96 evaluations over 2 attempts, absorb arm 775.394072 in 140 over 1.
+/// Before them, on Linux (`ci-test`, aarch64 via `tools/linux-test.sh` and x86_64 in
 /// `slow-tests.yml`, identical digits): both probes at an 18.654 gap from 2 subjects (1 %);
 /// restart arm 775.394696 converged in 137 evaluations over 2 attempts; absorb arm
 /// 775.394591 converged in 193 evaluations over 1 attempt. Native macOS arm64 takes another
@@ -10556,6 +10559,9 @@ fn the_basin_probe_absorbs_two_switched_subjects_of_ten() {
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_handful_of_switched_subjects_is_absorbed_into_the_running_leg() {
+    // The trapped subjects are a plain search's: with #3702 and #3704 the structured one traps
+    // none, and the fit ends at 775.394354 in 51 evaluations with no probe finding a gap.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     use crate::parser::model_parser::parse_full_model;
     use crate::read_nonmem_csv;
     use std::path::Path;
@@ -16348,25 +16354,24 @@ fn cold_mode_pair(
 /// evaluation cap near OFV 198.8 with no verified stop (and so no rounds) and the rest stop
 /// at 196.72 — on unchanged code; 4 of 10 under #2706's round-off-level gradient change,
 /// which moved the start itself onto a trajectory whose warm leg exhausts the cap at 198.12.
-/// So the claim is asserted on the first of a few fixed starts that does not grind (all
-/// five grinding at that rate: ~0.5%), not on whichever trajectory the start's last bits
-/// pick.
+/// A stop can also settle so well that no Newton step is due: with #3702 and #3704 together the
+/// start itself ends at 196.724711 with two legs, on either alone with three.
+/// So the claim is that one of twelve fixed starts opens both rounds, not that whichever
+/// trajectory the start's last bits pick does. Mutation: either round never opens -> red.
 #[test]
 fn a_verified_stop_runs_both_rounds() {
     let mut tried = Vec::new();
-    for jitter in 0..5 {
+    for jitter in 0..12 {
+        LEG_ROUNDS_RUN.with(|r| r.borrow_mut().clear());
         let (fit, legs) = cold_mode_fit("both_rounds.csv", &[], jitter);
         assert!(fit.ofv.is_finite(), "{}", fit.ofv);
-        if !ground(&legs) {
-            assert!(legs.len() >= 3, "start {jitter}: warm, cold and Newton legs: {legs:?}");
+        let rounds = LEG_ROUNDS_RUN.with(|r| r.borrow_mut().split_off(0));
+        if !ground(&legs) && rounds == [LegStart::ColdModes, LegStart::NewtonStep] {
             return;
         }
-        tried.push((fit.ofv, legs.len()));
+        tried.push((fit.ofv, legs.len(), rounds));
     }
-    panic!(
-        "every start ground to the evaluation cap ((OFV, legs): {tried:?}): the fixture no \
-         longer tests the rounds"
-    );
+    panic!("no start ran both rounds ((OFV, legs, rounds): {tried:?})");
 }
 
 /// A [`drive_leg_passes`] pass of the test below: which starts ran, and what each one does.

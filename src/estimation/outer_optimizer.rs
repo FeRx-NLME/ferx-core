@@ -6394,7 +6394,13 @@ pub(crate) fn drive_leg_passes<V>(
         }
         let verified_best = state.kept_best.get();
         let verified_latched = state.stagnation_latched.load(Ordering::Relaxed);
+        #[cfg(test)]
+        let legs_before = UNPROFILED_VERIFY_LEGS.with(|v| v.borrow().len());
         let round = pass(start, &verdict);
+        #[cfg(test)]
+        if UNPROFILED_VERIFY_LEGS.with(|v| v.borrow().len()) > legs_before {
+            LEG_ROUNDS_RUN.with(|r| r.borrow_mut().push(start));
+        }
         if state.kept_best.get() == verified_best {
             state.stagnation_latched.store(verified_latched, Ordering::Relaxed);
             state.basin_probe_fired.set(probe_fired);
@@ -6472,6 +6478,9 @@ thread_local! {
     /// dropped leg is followed by another whatever the last digits of the objective do.
     pub(crate) static UNPROFILED_VERIFY_DROP_LATER_LEGS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// The passes that ran a leg of their own, in order ([`drive_leg_passes`]).
+    pub(crate) static LEG_ROUNDS_RUN: std::cell::RefCell<Vec<LegStart>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// The #2462 legs `optimize_nlopt_attempt` ran on this thread, for the tests.
     pub(crate) static UNPROFILED_VERIFY_LEGS: std::cell::RefCell<Vec<UnprofiledLeg>> =
         const { std::cell::RefCell::new(Vec::new()) };
