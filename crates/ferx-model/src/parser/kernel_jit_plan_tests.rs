@@ -766,6 +766,19 @@ fn case_ode_interp(method: crate::ode::solver::OdeMethod) -> impl Fn(&[Tr]) -> V
 fn case_ode_switched(
     method: crate::ode::solver::OdeMethod, switched: bool,
 ) -> impl Fn(&[Tr]) -> Vec<Tr> {
+    case_ode(method, switched, 10_000)
+}
+
+/// [`case_ode_interp`], given up after `max_steps` attempted steps.
+fn case_ode_steps(
+    method: crate::ode::solver::OdeMethod, max_steps: usize,
+) -> impl Fn(&[Tr]) -> Vec<Tr> {
+    case_ode(method, false, max_steps)
+}
+
+fn case_ode(
+    method: crate::ode::solver::OdeMethod, switched: bool, max_steps: usize,
+) -> impl Fn(&[Tr]) -> Vec<Tr> {
     move |e: &[Tr]| {
         let k = |c: f64| Tr::from_f64(c);
         let p = [k(0.8) * e[0].exp(), k(0.5) * e[1].exp()];
@@ -790,6 +803,7 @@ fn case_ode_switched(
             abstol: 1e-5,
             method,
             auto_switch: false,
+            max_steps,
             ..Default::default()
         };
         let mut auto = crate::ode::solver::OdeAutoSwitchState::default();
@@ -3185,6 +3199,75 @@ fn a_run_of_many_legs_reverses_bit_for_bit_like_one_of_one() {
         assert!(whole > 0 && kept == 0, "{m:?}: {kept} B of {whole} B");
         assert!(lean >= 2, "{m:?}: {lean} legs of two runs without a carried region");
     }
+}
+
+/// A run given up on a rejected attempt can end in a leg that holds no body, and its reverse
+/// reads the leg before it: at every length of the run, the adjoints of a run of many legs are
+/// those of a run of one, bit for bit.
+///
+/// Mutation: `run_loop_rev` stepping back one leg at a time.
+#[test]
+fn a_run_given_up_in_an_empty_leg_reverses_like_one_of_one() {
+    let _resets = resets_shared();
+    use crate::ode::solver::OdeMethod;
+    let mut empty = 0;
+    for m in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rodas5P] {
+        for max_steps in 1..12 {
+            let _rec = begin();
+            let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
+            let y = case_ode_steps(m, max_steps)(&et);
+            let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
+            let plan = rec.plan(l2(), 2, 0).expect("plans");
+            let du: Vec<f64> = (0..plan.n_out()).map(|i| (1.0 + 0.7 * i as f64).sin()).collect();
+            let mut run = |leg: usize| {
+                ode_loop::LEG_AT.with(|c| c.set(leg));
+                let fwd = plan.forward_kept(Layout::F64, &[1.6, 1.2], &[]).expect("runs");
+                for lg in &fwd.logs {
+                    if let CallLog::Ode(lg) = lg {
+                        empty += usize::from(lg.ends_in_an_empty_leg());
+                    }
+                }
+                // Nothing of this run's own tape is left in the thread's spare buffer.
+                ode_loop::release_thread_buffers();
+                let mut g = [0.0; 2];
+                assert!(plan.reverse_from(&fwd, Layout::F64, 1, &mut g, &mut [], &du));
+                ode_loop::LEG_AT.with(|c| c.set(1 << 20));
+                g.map(f64::to_bits)
+            };
+            let one = run(usize::MAX);
+            assert!(one.iter().all(|&b| f64::from_bits(b).is_finite()), "{m:?} {max_steps}");
+            assert_eq!(one, run(1), "{m:?}, {max_steps} steps");
+        }
+    }
+    assert!(empty > 0, "no run ended in an empty leg");
+}
+
+/// A small run handed a large run's buffer keeps its own tape and holds no more than that needs,
+/// so the thread's other runs keep theirs.
+///
+/// Mutation: `Log::settle` keeping the buffer it was handed.
+#[test]
+fn a_small_run_after_a_large_one_keeps_its_tape() {
+    let _resets = resets_shared();
+    let _rec = begin();
+    let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
+    let y = case_ode_interp(crate::ode::solver::OdeMethod::Rk45)(&et);
+    let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
+    let plan = rec.plan(l2(), 2, 0).expect("plans");
+    ode_loop::release_thread_buffers();
+    ode_loop::give_spare(vec![0.0; 1 << 20]);
+    let fwds: Vec<Fwd> =
+        (0..3).map(|_| plan.forward_kept(Layout::F64, &[0.9, 0.6], &[]).expect("runs")).collect();
+    let mut used = 0;
+    for f in &fwds {
+        for lg in &f.logs {
+            if let CallLog::Ode(lg) = lg {
+                assert!(lg.tape_bytes() > 0, "a small run lost its tape");
+                used += lg.tape_bytes() / 8;
+            }
+        }
+    }
+    assert!(used > 0 && ode_loop::held() <= 2 * used, "{} held for {used}", ode_loop::held());
 }
 
 /// The tapes a thread's logs keep have one budget between them (#3078): of forwards held at once

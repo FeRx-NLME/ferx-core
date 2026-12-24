@@ -1215,7 +1215,7 @@ fn take_spare() -> Vec<f64> {
     SPARE.with(|s| std::mem::take(&mut *s.borrow_mut()))
 }
 
-fn give_spare(tape: Vec<f64>) {
+pub(super) fn give_spare(tape: Vec<f64>) {
     SPARE.with(|s| {
         let mut s = s.borrow_mut();
         if tape.len() > s.len() {
@@ -1310,9 +1310,14 @@ impl Log {
     fn settle(&mut self) {
         HELD.with(|h| {
             let others = h.get().saturating_sub(self.held);
-            if self.legs.len() > 1 || others + self.tape.len() > leg_len() {
+            if self.legs.len() > 1 || others + self.len > leg_len() {
                 self.len = 0;
-                give_spare(std::mem::take(&mut self.tape));
+            }
+            // A buffer a larger run grew goes back: held here, it would leave the thread's other
+            // logs no room.
+            if self.tape.len() > 2 * self.len {
+                let own = self.tape[..self.len].to_vec();
+                give_spare(std::mem::replace(&mut self.tape, own));
             }
             self.held = self.tape.len();
             h.set(others + self.held);
@@ -1330,6 +1335,14 @@ impl Log {
     /// Accepted steps the log holds.
     pub(super) fn steps(&self) -> usize {
         self.entries.iter().filter(|e| matches!(e, Entry::Body { kind: 2, .. })).count()
+    }
+    /// Whether the last of several legs holds no body.
+    #[cfg(test)]
+    pub(super) fn ends_in_an_empty_leg(&self) -> bool {
+        self.legs.len() > 1
+            && !self.entries[self.legs[self.legs.len() - 1].0..]
+                .iter()
+                .any(|e| matches!(e, Entry::Body { .. }))
     }
     /// The bytes of the bodies' tapes, the part of [`Self::bytes`] that grows with the lanes per
     /// state.
@@ -2214,7 +2227,9 @@ pub fn run_loop_rev(
             Entry::Begin => break,
             Entry::Body { m, kind, r, tape, .. } => {
                 if !whole && (leg == log.legs.len() || at < log.legs[leg].0) {
-                    leg -= 1;
+                    // Not always the one before: a run given up on a rejected attempt can end in
+                    // a leg that holds no body.
+                    leg = log.legs.partition_point(|x| x.0 <= at) - 1;
                     log.retake(spec, leg, &mut again);
                 }
                 let (b, k, table) = rev.body(spec, m, kind, r as usize);
