@@ -15,8 +15,7 @@
 
 use super::{
     nuts_step, preconditioned_hmc_step, saem_sampler_summary_for, EtaPotential, GradStep,
-    MhScratch, HMC_EPS_GAIN, HMC_EPS_HI, HMC_EPS_INIT, HMC_EPS_LO, HMC_MAX_LEAPFROG,
-    HMC_TARGET_ACCEPT, MALA_TARGET_ACCEPT,
+    MhScratch, StepAdapt, HMC_MAX_LEAPFROG, HMC_TARGET_ACCEPT, MALA_TARGET_ACCEPT,
 };
 use crate::parser::model_parser::parse_model_string;
 use crate::types::*;
@@ -148,14 +147,15 @@ fn chain(
 ) -> Vec<Vec<f64>> {
     let mut x = x0.to_vec();
     let mut nll = pot.value(&x);
-    let mut eps = HMC_EPS_INIT;
+    let mut eps = StepAdapt::new();
     let mut out = Vec::with_capacity(n);
     for t in 0..warmup + n {
-        let g = step(&mut x, nll, eps, pot).expect("the AD engine serves the fixture");
+        let g =
+            step(&mut x, nll, eps.eps(t < warmup), pot).expect("the AD engine serves the fixture");
         let (alpha, nll_new) = (g.alpha, g.nll);
         nll = nll_new;
         if t < warmup {
-            eps = (eps * (HMC_EPS_GAIN * (alpha - target)).exp()).clamp(HMC_EPS_LO, HMC_EPS_HI);
+            eps.update(alpha, target);
         } else {
             out.push(x.clone());
         }
@@ -595,5 +595,24 @@ fn the_reverse_gradient_is_the_forward_one() {
             }
             assert!(rev.iter().any(|g| g.abs() > 1e-3), "{name}: a gradient that is live");
         }
+    }
+}
+
+/// Dual averaging settles at the step whose acceptance is the target, from a start on either
+/// side of it and within an exploration phase's iterations.
+///
+/// Mutation: the sign of the acceptance error, or `eps(false)` answering the last iterate.
+#[test]
+fn the_step_size_settles_at_the_target_acceptance() {
+    // Acceptance falling in ε, 0.8 at `at`.
+    for at in [0.1, 0.5, 1.2] {
+        let mut e = StepAdapt::new();
+        for k in 0..150 {
+            let noise = if k % 2 == 0 { 0.1 } else { -0.1 };
+            let accept = (-(0.8f64.ln().abs()) * (e.eps(true) / at).powi(3)).exp() + noise;
+            e.update(accept, 0.8);
+        }
+        let got = e.eps(false);
+        assert!((got / at).ln().abs() < 0.15, "settled at {got}, target step {at}");
     }
 }

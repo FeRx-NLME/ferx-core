@@ -2405,7 +2405,39 @@ const HMC_TARGET_ACCEPT: f64 = 0.8;
 /// it (0.574, Roberts & Rosenthal 1998) — one leapfrog step accepts more often than a
 /// trajectory at the same step size, so it gets a step size of its own.
 const MALA_TARGET_ACCEPT: f64 = 0.574;
-const HMC_EPS_GAIN: f64 = 0.1;
+
+/// A chain's step size, adapted by dual averaging (Hoffman & Gelman 2014, §3.2, with their
+/// constants): the iterates of `ln ε` move against the mean acceptance error, and their
+/// weighted average is the step a frozen kernel runs at.
+#[derive(Debug, Clone, Copy)]
+struct StepAdapt {
+    ln_eps: f64,
+    ln_avg: f64,
+    err: f64,
+    t: f64,
+}
+
+impl StepAdapt {
+    fn new() -> Self {
+        StepAdapt { ln_eps: HMC_EPS_INIT.ln(), ln_avg: 0.0, err: 0.0, t: 0.0 }
+    }
+    /// The step to run at: the iterate while it adapts, then the average.
+    fn eps(&self, adapting: bool) -> f64 {
+        if adapting || self.t == 0.0 { self.ln_eps } else { self.ln_avg }.exp()
+    }
+    fn update(&mut self, alpha: f64, target: f64) {
+        const GAMMA: f64 = 0.05;
+        const T0: f64 = 10.0;
+        const KAPPA: f64 = 0.75;
+        self.t += 1.0;
+        let w = 1.0 / (self.t + T0);
+        self.err += w * (target - alpha - self.err);
+        let (lo, hi) = (HMC_EPS_LO.ln(), HMC_EPS_HI.ln());
+        self.ln_eps = ((10.0 * HMC_EPS_INIT).ln() - self.t.sqrt() / GAMMA * self.err).clamp(lo, hi);
+        let eta = self.t.powf(-KAPPA);
+        self.ln_avg += eta * (self.ln_eps - self.ln_avg);
+    }
+}
 
 /// A subject's η potential `U(η) = NLL(η)` (κ held at the chain's draw) and its gradient from
 /// the AD engine, for the gradient kernels (`saem_kernel = hmc | nuts`, #2986). Built once per
@@ -5519,8 +5551,8 @@ pub fn run_saem(
     // probability (`NaN` where no transition ran), read after the parallel E-step.
     // Two per chain: `[0]` for the trajectory kernels (hmc, nuts), `[1]` for MALA, which
     // adapts towards its own target.
-    let mut hmc_eps: Vec<[f64; 2]> =
-        vec![[HMC_EPS_INIT; 2]; if hmc_in_scope { n_subjects } else { 0 }];
+    let mut hmc_eps: Vec<[StepAdapt; 2]> =
+        vec![[StepAdapt::new(); 2]; if hmc_in_scope { n_subjects } else { 0 }];
     let hmc_alpha: Vec<[std::sync::atomic::AtomicU64; 2]> = (0..hmc_eps.len())
         .map(|_| std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(f64::NAN.to_bits())))
         .collect();
@@ -7040,7 +7072,7 @@ pub fn run_saem(
                                 .filter(|m| memo_valid && m.x == x)
                                 .map(|m| m.g.clone());
                             for t in 0..sched.hmc + sched.nuts + sched.mala {
-                                let [eps, eps_mala] = hmc_eps_ref[i];
+                                let [eps, eps_mala] = hmc_eps_ref[i].map(|e| e.eps(k <= k1));
                                 let (g, which) = if t < sched.hmc {
                                     let g = preconditioned_hmc_step(
                                         &mut x,
@@ -8657,8 +8689,9 @@ pub fn run_saem(
         }
 
         // ---- `saem_kernel = hmc`: each chain's step size (#2986) ----
-        // A Robbins-Monro step on `log ε` toward the acceptance probability target, during
-        // exploration only: the averaging phase runs a fixed kernel.
+        // Dual averaging toward the acceptance probability target, during exploration only: the
+        // averaging phase runs at the step it settled on. A step size is in the metric's units,
+        // so it starts over where the chain's own moments replace Ω's factor.
         for (i, slots) in hmc_alpha.iter().enumerate() {
             for (w, (a, target)) in
                 slots.iter().zip([HMC_TARGET_ACCEPT, MALA_TARGET_ACCEPT]).enumerate()
@@ -8667,8 +8700,11 @@ pub fn run_saem(
                     a.swap(f64::NAN.to_bits(), std::sync::atomic::Ordering::Relaxed),
                 );
                 if k <= k1 && alpha.is_finite() {
-                    hmc_eps[i][w] = (hmc_eps[i][w] * (HMC_EPS_GAIN * (alpha - target)).exp())
-                        .clamp(HMC_EPS_LO, HMC_EPS_HI);
+                    if k > omega_burnin && m1b_moments[i].2 == NONMEM_M1B_MIN_DRAWS {
+                        hmc_eps[i][w] = StepAdapt::new();
+                    } else {
+                        hmc_eps[i][w].update(alpha, target);
+                    }
                 } else if alpha.is_finite() {
                     gradient_accept[w].0 += alpha;
                     gradient_accept[w].1 += 1;
@@ -8842,7 +8878,7 @@ pub fn run_saem(
         use std::sync::atomic::Ordering::Relaxed;
         let transitions = gradient_served.load(Relaxed) as u64;
         let gradient_accept = gradient_accept[w_report];
-        let mut eps: Vec<f64> = hmc_eps.iter().map(|e| e[w_report]).collect();
+        let mut eps: Vec<f64> = hmc_eps.iter().map(|e| e[w_report].eps(false)).collect();
         eps.sort_by(f64::total_cmp);
         crate::types::SaemGradientKernelStats {
             transitions,
