@@ -5027,7 +5027,7 @@ impl DirMask {
     pub(super) const ALL: DirMask = DirMask { lo: !0, hi: Vec::new(), all_hi: true };
 
     /// Direction `k` alone, and FREE.
-    fn eta(k: usize) -> DirMask {
+    pub(super) fn eta(k: usize) -> DirMask {
         let mut m = DirMask::FREE;
         if k < 63 {
             m.lo |= 1 << k;
