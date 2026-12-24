@@ -537,6 +537,7 @@ dependencies = [
  "ferx-search",
  "ferx-tools",
  "indicatif",
+ "libc",
  "mimalloc",
  "serde_json",
  "tempfile",

@@ -758,6 +758,14 @@ fn add_returns_the_stored_variants_not_a_second_lookup() {
 /// An ODE segment sampled strictly inside accepted steps (`interp_at`), as a hazard read-out
 /// does: every state component at the hard point, then at each soft time.
 fn case_ode_interp(method: crate::ode::solver::OdeMethod) -> impl Fn(&[Tr]) -> Vec<Tr> {
+    case_ode_switched(method, false)
+}
+
+/// [`case_ode_interp`], its first state slowing once it falls to a level that moves with the
+/// second η when `switched` (#2649): the integration stops at the crossing and jumps.
+fn case_ode_switched(
+    method: crate::ode::solver::OdeMethod, switched: bool,
+) -> impl Fn(&[Tr]) -> Vec<Tr> {
     move |e: &[Tr]| {
         let k = |c: f64| Tr::from_f64(c);
         let p = [k(0.8) * e[0].exp(), k(0.5) * e[1].exp()];
@@ -765,6 +773,17 @@ fn case_ode_interp(method: crate::ode::solver::OdeMethod) -> impl Fn(&[Tr]) -> V
         let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
             du[0] = -p[0] * u[0] - p[1] * u[0] * u[1];
             du[1] = p[0] * u[0] - k(0.3) * u[1];
+            if switched {
+                crate::ode::solver::note_switches(1);
+                // As `ode_switch::instrument` writes it: the guard out, its forcing in.
+                let mut g = u[0] - p[1];
+                if u.len() > 2 {
+                    du[2] = g;
+                    g = g + u[2];
+                }
+                let gt = crate::sens::num::BranchCmp::Gt;
+                du[0] = Tr::select_if(gt, g, k(0.0), du[0], du[0] * k(0.3));
+            }
         };
         let opts = crate::ode::solver::OdeSolverOptions {
             reltol: 1e-3,
@@ -2006,6 +2025,136 @@ fn restoring_a_recording_undoes_everything_recorded_since() {
     end(Some(vec![second.reg()])).expect("records");
 }
 
+/// A cut loop body gives its registers back: the next instruction takes the body's first one, and
+/// an expression the body had made is made again outside it. How many there were is a decision
+/// of the template trace, so a subject whose body took another number does not replay it, though
+/// every instruction outside the body is the same. Mutations: `Rec::free_regs` not dropping the
+/// body's hash-consing entries -> the outer `x·x` is the body's dead register; not recording its
+/// decision -> the longer body replays.
+#[test]
+fn a_cut_bodys_registers_are_free_again_and_part_of_the_structure() {
+    let _resets = resets_shared();
+    let subject = crate::types::Subject::default();
+    let m = crate::types::test_helpers::analytical_model(crate::types::GradientMethod::default());
+    let family =
+        SubjectKey::new(&m, &subject, 1, 2).with_variant(Desc::of_value(&0x7e_4413u64)).family();
+    let with_body = |vars: usize| {
+        move || {
+            let x = Tr::eta(0, 0.7) * Tr::eta(1, 1.1);
+            let (code, reg) = rec(|r| (r.code.len(), r.n_regs));
+            for _ in 0..vars {
+                node(None, |d| Flat::LoadK { d, c: 1.0 });
+            }
+            let inside = x * x;
+            assert_eq!(inside.reg(), reg + vars as u32);
+            rec(|r| {
+                r.cut(code);
+                r.free_regs(reg);
+            });
+            let outside = x * x;
+            assert_eq!(outside.reg(), reg, "the body's first register");
+            assert_eq!(rec(|r| r.code.len()), code + 1, "made again");
+            Some(vec![outside.reg()])
+        }
+    };
+    let replays = || REPLAYS.with(std::cell::Cell::get);
+    recorded(&family, with_body(1)).expect("records").plan(l2(), 2, 0).expect("plans");
+    let before = replays();
+    recorded(&family, with_body(1)).expect("records").plan(l2(), 2, 0).expect("plans");
+    assert_eq!(replays(), before + 1, "the same body replays");
+    recorded(&family, with_body(2)).expect("records afresh").plan(l2(), 2, 0).expect("plans");
+    assert_eq!(replays(), before + 1, "another body is another structure");
+}
+
+/// A template trace gives back what was pushed, wherever its registers lie, and cutting it back
+/// to a place leaves what a trace of the decisions before it is. Mutations: `Trace::push` taking
+/// an immediate for zero, or a difference past its bits for one that fits; `Trace::truncate`
+/// keeping `reg` -> the decision pushed after it reads back another register.
+#[test]
+fn a_trace_reads_back_its_decisions() {
+    let far = u32::MAX;
+    let steps: Vec<Step> = vec![
+        ((1, 0, 0, 0), 0, true),
+        ((T_CMP + 5, 3, 0, 0), 4, true),
+        ((T_BODY, 4, 90_000, 0), 4, false),
+        ((255, 4 + (1 << 17) - 1, 4, 0), 200, true),
+        ((255, 200 + (1 << 17), 200, 0), 200, true),
+        ((7, 200, 0, 0), 1 << 20, false),
+        ((7, 1 << 20, 0, 0), 1 << 20, false),
+        ((7, 1 << 20, (1 << 20) - (1 << 17), 0), 1 << 20, false),
+        ((7, 0, far - 1, 0), 1, true),
+        ((7, 0, 1, 2.5f64.to_bits()), 2, true),
+        ((7, 0, 1, 0), 3, false),
+    ];
+    let of = |s: &[Step]| {
+        let mut t = Trace::default();
+        s.iter().for_each(|&s| t.push(s));
+        t
+    };
+    let read = |t: &Trace| {
+        let (mut at, mut out) = (TraceAt::default(), Vec::new());
+        while let Some((s, next)) = t.get(at) {
+            out.push(s);
+            at = next;
+        }
+        assert_eq!(at, t.end());
+        out
+    };
+    let mut t = of(&steps);
+    assert_eq!(read(&t), steps);
+    // One past the bits, two with a far register, one whose operand reads as a word's mark of
+    // none, and the immediate; not the one among them that has no second operand.
+    assert_eq!(t.wide.len(), 5);
+    let short = of(&steps[..5]);
+    assert!(t.agrees(&short, short.end()) && !short.agrees(&t, t.end()));
+    assert!(!of(&steps[1..]).agrees(&t, short.end()));
+    let mut other = steps.clone();
+    other[9].0 .3 = 3.5f64.to_bits();
+    assert!(!of(&other).agrees(&t, t.end()), "another immediate");
+    t.truncate(short.end());
+    t.push(steps[10]);
+    assert_eq!(read(&t), [&steps[..5], &steps[10..]].concat());
+}
+
+/// A packed function is the function: every kind of operand list, offsets that go back and wrap
+/// (a rows kernel's lie below its buffers), equal instructions apart in their operands only. And
+/// it is small: a sum of products packs to under a quarter. Mutations: `Packed::new` not zeroing
+/// a kind's offset (the kinds grow past the bound), or taking an offset's difference from zero
+/// where `unpack` takes it from the last.
+#[test]
+fn a_packed_function_unpacks_to_itself() {
+    use ir::{Inst, Shim1};
+    let mut f = ir::Func::new(4);
+    f.insts = vec![
+        Inst::Load { arg: 0, off: 7 },
+        Inst::Load { arg: 12, off: 0u32.wrapping_sub(40) },
+        Inst::Load { arg: 0, off: 3 },
+        Inst::Const(2.5f64.to_bits()),
+        Inst::Sub(0, 2),
+        Inst::Sub(2, 0),
+        Inst::Cmp(ir::Cc::Lt, 4, 3),
+        Inst::Select(6, 0, 5),
+        Inst::Call1(Shim1::ExpRel(2), 7),
+        Inst::Gamma { kind: crate::stats::special::Bivariate::GammaQ, i: 1, j: 2, a: 0, x: 8 },
+        Inst::HostArg(9),
+        Inst::HostOut(3),
+        Inst::Store { arg: 3, off: u32::MAX, v: 11 },
+        Inst::Store { arg: 3, off: 0, v: 0 },
+    ];
+    let p = ir::Packed::new(&f).unpack();
+    assert_eq!((p.n_args, &p.insts), (4, &f.insts));
+    let mut g = ir::Func::new(4);
+    for i in 0..1000u32 {
+        g.insts.push(Inst::Load { arg: 0, off: 4 * i });
+        g.insts.push(Inst::Mul(3 * i, (3 * i).saturating_sub(1)));
+        g.insts.push(Inst::Add(3 * i + 1, 3 * i));
+    }
+    let p = ir::Packed::new(&g);
+    assert_eq!(p.unpack().insts, g.insts);
+    let whole = g.insts.len() * std::mem::size_of::<Inst>();
+    assert!(p.bytes() * 4 < whole, "{} B of {whole}", p.bytes());
+}
+
 /// A right-hand side that is not affine in the state is a decline of the exact linear path, not a
 /// failure of the recording: `affine_parts` says so (`false`), leaves no guard behind (its call on
 /// the state's placeholder would have required `u > 0.5` of the variable), and the recording
@@ -2976,22 +3125,27 @@ fn every_reverse_a_tape_serves_is_the_forward_derivative() {
 /// family with rejected steps and in-step read-outs, along one layout and along rows, while the
 /// log holds no tape.
 ///
-/// Mutations: `Log::retake` not setting a body's clock, or starting from another leg's slots.
+/// A leg that begins with its stepper's start body keeps no carried region: nothing reads it
+/// (here a `NaN` where it would be), and at least the first leg is such a one.
+///
+/// Mutations: `Log::retake` not setting a body's clock, or starting from another leg's slots;
+/// `Lanes::attempt` keeping the region never (the bits differ) or always (no lean leg).
 #[test]
 fn a_run_of_many_legs_reverses_bit_for_bit_like_one_of_one() {
     let _resets = resets_shared();
     use crate::ode::solver::OdeMethod;
-    for m in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P] {
+    let methods = [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P];
+    for (m, switched) in methods.into_iter().flat_map(|m| [(m, false), (m, true)]) {
         let _rec = begin();
         let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
-        let y = case_ode_interp(m)(&et);
+        let y = case_ode_switched(m, switched)(&et);
         let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
         let plan = rec.plan(l2(), 2, 0).expect("plans");
         let no = plan.n_out();
         let run = |leg: usize| {
             ode_loop::LEG_AT.with(|c| c.set(leg));
             let mut bits = Vec::new();
-            let (mut steps, mut tape) = (0, 0);
+            let (mut steps, mut tape, mut lean) = (0, 0, 0);
             for lay in [Layout::F64, l2()] {
                 let l = lay.lanes();
                 let mut u = vec![0.0; 2 * l];
@@ -3006,6 +3160,8 @@ fn a_run_of_many_legs_reverses_bit_for_bit_like_one_of_one() {
                     if let CallLog::Ode(lg) = lg {
                         steps += lg.steps();
                         tape += lg.tape_bytes();
+                        lean += lg.lean_legs(2 * l);
+                        assert_eq!(lg.jumps(), usize::from(switched), "{m:?}");
                     }
                 }
                 let du: Vec<f64> = (0..no * l).map(|i| (1.0 + 0.7 * i as f64).sin()).collect();
@@ -3019,14 +3175,15 @@ fn a_run_of_many_legs_reverses_bit_for_bit_like_one_of_one() {
             let (mut g, mut t) = ([0.0; 2], [0.0; 4]);
             assert!(plan.reverse_rows(&rf, &du, None, &mut g, &mut [], &mut t, &mut []));
             bits.extend(g.iter().chain(&t).map(|x| x.to_bits()));
-            ode_loop::LEG_AT.with(|c| c.set(1 << 20));
-            (bits, steps, tape)
+            ode_loop::LEG_AT.with(|c| c.set(ode_loop::LEG));
+            (bits, steps, tape, lean)
         };
-        let ((one, steps, whole), (many, _, kept)) = (run(usize::MAX), run(1));
+        let ((one, steps, whole, _), (many, _, kept, lean)) = (run(usize::MAX), run(1));
         assert!(steps > 8, "{m:?}: {steps} steps");
         assert!(one.iter().all(|&b| f64::from_bits(b).is_finite()), "{m:?}");
         assert_eq!(one, many, "{m:?}");
         assert!(whole > 0 && kept == 0, "{m:?}: {kept} B of {whole} B");
+        assert!(lean >= 2, "{m:?}: {lean} legs of two runs without a carried region");
     }
 }
 
@@ -3058,7 +3215,7 @@ fn a_threads_logs_share_one_budget_of_tape() {
     drop(first);
     ode_loop::release_thread_buffers();
     let third = fwd();
-    ode_loop::LEG_AT.with(|c| c.set(1 << 20));
+    ode_loop::LEG_AT.with(|c| c.set(ode_loop::LEG));
     assert!(kept(&third));
 }
 

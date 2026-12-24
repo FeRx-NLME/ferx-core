@@ -319,8 +319,7 @@ fn record_body_g(
         r.guard = outer_guard;
         r.guarded = outer_guarded;
         r.marks.retain(|&m| m <= start_code);
-        // A body's registers exist only inside it: nothing outside may share them.
-        r.cse.retain(|_, v| *v < start_reg);
+        r.free_regs(start_reg);
         (region, g, r.pool.clone())
     });
     let var_regs: Vec<u32> = vars.iter().map(|v| v.r as u32).collect();
@@ -1156,9 +1155,11 @@ fn give_buf(b: Vec<f64>) {
     });
 }
 
-/// The doubles of tape (8 MB) at which a run's next attempted step starts another leg ([`Log`]),
-/// and the most a thread's logs keep between them.
-const LEG: usize = 1 << 20;
+/// The doubles of tape (2 MB) at which a run's next attempted step starts another leg ([`Log`]),
+/// and the most a thread's logs keep between them. Every thread holds up to three of these: a
+/// run's tape, a spare, and the leg a reverse makes again. At four times
+/// this a stiff population's fit took 0.5 % fewer instructions and 21 MB more on one thread.
+pub(super) const LEG: usize = 1 << 18;
 
 #[cfg(test)]
 thread_local! {
@@ -1188,9 +1189,11 @@ pub struct Log {
     len: usize,
     /// The doubles of `tape` counted in [`HELD`].
     held: usize,
-    /// Per leg its first entry and the carried region current there.
-    legs: Vec<(usize, u8)>,
-    /// Per leg the state and that region it started from, the values' then each seed's tangents.
+    /// Per leg its first entry, the carried region current there and where its start is in
+    /// `starts`.
+    legs: Vec<(usize, u8, usize)>,
+    /// Per leg the state it started from, with that region where its first attempt reads it: the
+    /// values' then each seed's tangents.
     starts: Vec<f64>,
     /// The captures' lanes, the values' then each seed's tangents.
     caps: Vec<f64>,
@@ -1259,14 +1262,18 @@ impl Log {
         let seeds = self.seeds;
         let (mut buf, mut tb) =
             (Padded::new(kern.pad[0], w), Padded::new(kern.pad[1], seeds * stride));
-        let (from, r) = self.legs[i];
-        let n_start = self.starts.len() / self.legs.len();
+        let (from, r, start) = self.legs[i];
+        let starts = &self.starts[start..self.legs.get(i + 1).map_or(self.starts.len(), |x| x.2)];
         let (c, cw) = (sl.carried[r as usize] * l, (sl.carried[1] - sl.carried[0]) * l);
-        let starts = self.starts[i * n_start..].chunks_exact(nl + cw);
+        let starts = starts.chunks_exact(starts.len() / (1 + seeds));
         let mut caps = self.caps.chunks_exact((self.caps.len() / (1 + seeds)).max(1));
         for (a, s) in std::iter::once(&mut buf[..]).chain(tb.chunks_exact_mut(stride)).zip(starts) {
             a[sl.u * l..][..nl].copy_from_slice(&s[..nl]);
-            a[c..c + cw].copy_from_slice(&s[nl..]);
+            match &s[nl..] {
+                // Written before it is read: a test's `NaN` would reach the tape.
+                [] => a[c..c + cw].fill(if cfg!(test) { f64::NAN } else { 0.0 }),
+                s => a[c..c + cw].copy_from_slice(s),
+            }
             let k = caps.next().unwrap_or(&[]);
             a[sl.caps * l..][..k.len()].copy_from_slice(k);
         }
@@ -1328,6 +1335,16 @@ impl Log {
     /// state.
     pub(super) fn tape_bytes(&self) -> usize {
         self.tape.len().min(self.len) * 8
+    }
+    #[cfg(test)]
+    pub(super) fn jumps(&self) -> usize {
+        self.entries.iter().filter(|e| matches!(e, Entry::Body { kind: 3, .. })).count()
+    }
+    /// The legs that keep their state, of `n` lanes, and no carried region.
+    #[cfg(test)]
+    pub(super) fn lean_legs(&self, n: usize) -> usize {
+        let ends = self.legs.iter().skip(1).map(|x| x.2).chain([self.starts.len()]);
+        self.legs.iter().zip(ends).filter(|(x, e)| e - x.2 == n * (1 + self.seeds)).count()
     }
     /// The bytes the log holds.
     pub(crate) fn bytes(&self) -> usize {
@@ -1485,18 +1502,21 @@ impl LoopRun {
     }
 
     /// Before an attempted step or a jump, carried region `r` current: a new leg of the log where
-    /// its tape is full.
-    fn leg(&self, r: usize) {
+    /// its tape is full. `carried`: what follows reads that region (a step that begins with its
+    /// start body does not, as the start makes the region it reads, nor does a jump).
+    fn leg(&self, r: usize, carried: bool) {
         let mut st = self.st.borrow_mut();
         let Some(log) = st.log.as_mut() else { return };
         if log.legs.is_empty() || log.len >= leg_len() {
-            log.legs.push((log.entries.len(), r as u8));
+            log.legs.push((log.entries.len(), r as u8, log.starts.len()));
             log.len = 0;
             let (sl, l) = (self.sl, self.l);
             let mut keep = |a: &[f64]| {
                 log.starts.extend_from_slice(&a[sl.u * l..][..self.spec.n * l]);
                 let c = sl.carried[r] * l;
-                log.starts.extend_from_slice(&a[c..c + (sl.carried[1] - sl.carried[0]) * l]);
+                if carried {
+                    log.starts.extend_from_slice(&a[c..c + (sl.carried[1] - sl.carried[0]) * l]);
+                }
             };
             keep(&self.buf.borrow());
             if let Some(r) = self.rows.as_ref() {
@@ -1829,7 +1849,7 @@ impl sol::LaneHook for Hook {
         let run = &self.0;
         let m = 2 * k + usize::from(pos);
         let (n, l, sl) = (run.spec.n, run.l, run.sl);
-        run.leg(0);
+        run.leg(0, false);
         run.buf.borrow_mut()[sl.t * l] = t;
         {
             // The jump writes only the lanes its states can carry; the rest of the slots it
@@ -1909,7 +1929,7 @@ impl sol::Stepper<f64> for Lanes {
             buf[ts * l] = t;
             buf[(ts + 1) * l] = dt;
         }
-        self.run.leg(self.cur);
+        self.run.leg(self.cur, self.started);
         if !self.started {
             self.body(0);
         }
