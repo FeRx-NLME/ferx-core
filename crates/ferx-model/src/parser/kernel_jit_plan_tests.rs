@@ -758,6 +758,13 @@ fn add_returns_the_stored_variants_not_a_second_lookup() {
 /// An ODE segment sampled strictly inside accepted steps (`interp_at`), as a hazard read-out
 /// does: every state component at the hard point, then at each soft time.
 fn case_ode_interp(method: crate::ode::solver::OdeMethod) -> impl Fn(&[Tr]) -> Vec<Tr> {
+    case_ode_steps(method, 10_000)
+}
+
+/// [`case_ode_interp`], given up after `max_steps` attempted steps.
+fn case_ode_steps(
+    method: crate::ode::solver::OdeMethod, max_steps: usize,
+) -> impl Fn(&[Tr]) -> Vec<Tr> {
     move |e: &[Tr]| {
         let k = |c: f64| Tr::from_f64(c);
         let p = [k(0.8) * e[0].exp(), k(0.5) * e[1].exp()];
@@ -771,6 +778,7 @@ fn case_ode_interp(method: crate::ode::solver::OdeMethod) -> impl Fn(&[Tr]) -> V
             abstol: 1e-5,
             method,
             auto_switch: false,
+            max_steps,
             ..Default::default()
         };
         let mut auto = crate::ode::solver::OdeAutoSwitchState::default();
@@ -2773,7 +2781,7 @@ fn a_phase_boundary_releases_only_the_running_fits_plans_and_keeps_its_bad_marks
 /// A phase boundary frees every pool worker's thread-local buffers, not only the calling
 /// thread's (#3077): each keeps the largest a pass ever needed. Mutations: release only the
 /// calling thread (drop the `rayon::broadcast`) -> the other worker still holds its buffers;
-/// leave one pool out of `ode_loop::release_thread_buffers` (`IDX`) -> its table stays; leave
+/// leave one pool out of `ode_loop::release_thread_buffers` (`LOGS`) -> its log stays; leave
 /// `matrix::release_thread_tables` out -> each worker keeps its matrix calls' lane tables
 /// (#3003).
 #[test]
@@ -2798,7 +2806,6 @@ fn a_phase_boundary_frees_every_workers_pooled_buffers() {
             give(vec![0.0; 1 << 12]);
             super::in_fit(fit, || assert!(matches!(lookup(&key), Lookup::Found(_))));
             super::ode_loop::Log::default().give();
-            super::ode_loop::pool_an_offset_table();
             super::matrix::cache_tables(Layout { n: 3, m: 0, th: false, wide: false, tan: 0 });
         });
         let before = rayon::broadcast(|_| pooled());
@@ -2807,115 +2814,329 @@ fn a_phase_boundary_frees_every_workers_pooled_buffers() {
         drop(guard);
         (before, after)
     });
-    assert!(counts.0.iter().all(|&n| n >= 5), "fixture: each worker holds some: {:?}", counts.0);
+    assert!(counts.0.iter().all(|&n| n >= 4), "fixture: each worker holds some: {:?}", counts.0);
     assert_eq!(counts.1, vec![0, 0], "each worker's are freed");
     drop(m);
 }
 
-/// `f`'s plan's reverses at `eta`, as their adjoints' bits: per output, the first-order reverse
-/// from a first-order forward and from a second-order one (a prefix layout: the reverse reads
-/// the leading lanes of a wider log), then the rows forward-over-reverse along both η
-/// (`run_loop_rows`/`run_loop_rev_rows`) where the plan serves it. Also the loop logs' bytes,
-/// kept and as the full log would have held them.
-fn reverse_bits(plan: &Plan, n_out: usize, eta: [f64; 2]) -> (Vec<u64>, usize, usize, bool) {
-    let mut bits = Vec::new();
-    let mut bytes = (0, 0);
-    for lay in [Layout { n: 2, m: 0, th: false, wide: false, tan: 0 }, l2()] {
-        let l = lay.lanes();
-        let mut u = vec![0.0; 2 * l];
-        for k in 0..2 {
-            u[k * l] = eta[k];
-            u[k * l + 1 + k] = 1.0;
-        }
-        let fwd = plan.forward_kept(lay, &u, &[]).expect("runs");
-        for lg in &fwd.logs {
-            if let CallLog::Ode(lg) = lg {
-                bytes.0 += lg.bytes();
-                bytes.1 += lg.full_bytes();
-            }
-        }
-        let l1 = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
-        let lr = l1.lanes();
-        for j in 0..n_out {
-            let mut du_bar = vec![0.0; n_out * lr];
-            du_bar[j * lr] = 1.0;
-            du_bar[j * lr + 1] = 0.5;
-            let mut ub = vec![0.0; 2 * lr];
-            assert!(plan.reverse_from(&fwd, l1, 1, &mut ub, &mut [], &du_bar), "reverses");
-            assert!(ub.iter().all(|x| x.is_finite()), "finite adjoints");
-            bits.extend(ub.iter().map(|x| x.to_bits()));
-        }
-    }
-    let rows = plan.rows_serve(Layout::F64);
-    if rows {
-        let tu = [1.0, 0.0, 0.0, 1.0];
-        let rf = plan.forward_rows(Layout::F64, &eta, &[], &tu, 2).expect("rows run");
-        let du: Vec<f64> = (0..n_out).map(|j| 1.0 - 0.1 * j as f64).collect();
-        let dut: Vec<f64> = (0..2 * n_out).map(|j| 0.3 + 0.05 * j as f64).collect();
-        let (mut ub, mut ut) = (vec![0.0; 2], vec![0.0; 4]);
-        assert!(plan.reverse_rows(&rf, &du, Some(&dut), &mut ub, &mut [], &mut ut, &mut []));
-        assert!(ub.iter().chain(&ut).all(|x| x.is_finite()), "finite rows adjoints");
-        bits.extend(ub.iter().chain(&ut).map(|x| x.to_bits()));
-    }
-    (bits, bytes.0, bytes.1, rows)
-}
-
-/// #3078: a loop call's log keeps a checkpoint — the lanes a step's bodies read that no body of
-/// the step wrote — instead of every body's inputs, and the reverse regenerates the inputs by
-/// running the step forward again. The reverse must be the full log's **bit for bit**: on every
-/// stepper family (explicit RK45 and Vern7, the Rosenbrock pair carrying a Jacobian), from a
-/// first-order forward, from a second-order one whose leading lanes the reverse reads, and
-/// through the rows forward-over-reverse; and each replayed body input a body reads equals the
-/// forward's, bit for bit (asserted inside every replay of a test build, so the whole suite
-/// checks it). The memory it buys, measured on this two-state fixture, is printed and bounded.
+/// Every reverse a forward's tape serves (`ir::taped`), against the forward tangents: the
+/// Jacobian and Hessian of the outputs off a second-order forward, which no reverse has a part
+/// in. From each forward — at the value, the first-order, the packed second-order and two
+/// tangent layouts — its own reverse, the value layout's, the curvature sweep, the joined
+/// gradient and forward over reverse, and the rows forward's; on every stepper family with
+/// in-step read-outs, at a loose tolerance whose trial steps are rejected and at two points, and
+/// on straight-line, linear-solve and fixed-point plans.
 ///
-/// Mutations: the rewind of a rejected step keeping `known` (a slot it wrote is then never
-/// saved), and the clock not restored before a replayed body — each fails the replay's bitwise
-/// check here. (A jump's state copy left out of the replay fails the switch fixture of
-/// `checkpointed_loop_logs_give_the_full_logs_derivatives_bit_for_bit`; this fixture has no
-/// switch.)
+/// Mutations: `LoopRun::rewind` keeping a rejected step's entry; the carried region not cleared
+/// before a body's reverse; a read-out's adjoint put in the other region; a rows body's tape
+/// copied from the wrong seed; a narrower reader left out of `ChunkProgram::taped`'s list.
 #[test]
-fn a_checkpointed_ode_log_reverses_bit_for_bit_like_the_full_log() {
+fn every_reverse_a_tape_serves_is_the_forward_derivative() {
     let _resets = resets_shared();
     use crate::ode::solver::OdeMethod;
-    use ode_loop::{REPLAYED, REPLAY_FROM_FULL};
-    for method in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P] {
-        let f = case_ode_interp(method);
+    type Case = Box<dyn Fn(&[Tr]) -> Vec<Tr>>;
+    let mut cases: Vec<(String, Case)> = vec![
+        ("expm".into(), Box::new(case_expm)),
+        ("solve".into(), Box::new(case_solve)),
+        ("fixed".into(), Box::new(case_fixed)),
+    ];
+    for m in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P] {
+        cases.push((format!("{m:?}"), Box::new(case_ode_interp(m))));
+    }
+    let l1 = Layout { n: 2, ..Layout::F64 };
+    let mut worst = 0.0f64;
+    for (name, f) in &cases {
         let _rec = begin();
         let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
         let y = f(&et);
         let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
         let plan = rec.plan(l2(), 2, 0).expect("plans");
+        let no = plan.n_out();
+        // Two weights an output and, per direction, those weights' tangents.
+        let w = |i: usize| (1.0 + 0.7 * i as f64).sin();
         for eta in [[0.15, -0.1], [0.9, 0.6]] {
-            REPLAYED.with(|c| c.set(0));
-            let (got, kept, full, rows) = reverse_bits(&plan, y.len(), eta);
-            let replayed = REPLAYED.with(std::cell::Cell::get);
-            REPLAY_FROM_FULL.with(|c| c.set(true));
-            let (want, ..) = reverse_bits(&plan, y.len(), eta);
-            REPLAY_FROM_FULL.with(|c| c.set(false));
-            eprintln!(
-                "{method:?} at {eta:?}: log {kept} B vs {full} B full ({:.1}×), {replayed} \
-                 bodies replayed, rows {rows}",
-                full as f64 / kept as f64
-            );
-            assert!(replayed > 0, "{method:?}: the reverse replayed no body");
-            assert!(rows, "{method:?}: the rows path must be exercised");
-            assert_eq!(got.len(), want.len());
-            for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-                assert_eq!(
-                    a,
-                    b,
-                    "{method:?} at {eta:?}: adjoint {i}: {} vs {} from the full log",
-                    f64::from_bits(*a),
-                    f64::from_bits(*b)
-                );
+            // `η`'s lanes at `lay`: its own direction's tangent one, at either kind of layout.
+            let seeded = |lay: Layout| {
+                let l = lay.lanes();
+                let mut u = vec![0.0; 2 * l];
+                for k in 0..2 {
+                    u[k * l] = eta[k];
+                    if lay.n > 0 {
+                        u[k * l + 1 + k] = 1.0;
+                    }
+                    if lay.tan > 0 {
+                        u[k * l + lay.base_lanes() + k] = 1.0;
+                    }
+                }
+                u
+            };
+            let two = plan.forward_kept(l2(), &seeded(l2()), &[]).expect("runs");
+            let jac = |o: usize, k: usize| plan.kept_out(&two, o)[1 + k];
+            let hes = |o: usize, a: usize, b: usize| {
+                plan.kept_out(&two, o)[3 + a.max(b) * (a.max(b) + 1) / 2 + a.min(b)]
+            };
+            let sum = |t: &dyn Fn(usize) -> f64| (0..no).map(t).sum::<f64>();
+            let mut check = |what: &str, got: f64, want: f64| {
+                assert!(got.is_finite() && want.is_finite(), "{name} {what}: {got} vs {want}");
+                let gap = (got - want).abs() / (1.0 + want.abs());
+                assert!(gap.is_finite());
+                worst = worst.max(gap);
+                assert!(gap < 1e-11, "{name} at {eta:?}, {what}: {got} vs {want}, {gap:.1e}");
+            };
+            // One seed's own layout: `w` on the outputs' values and tangents.
+            let tan = Layout { tan: 2, ..Layout::F64 };
+            for lay in [Layout::F64, l1, l2(), tan, Layout { tan: 2, ..l1 }] {
+                let l = lay.lanes();
+                let fwd = plan.forward_kept(lay, &seeded(lay), &[]).expect("runs");
+                // The value layout's reverse, two seeds at once.
+                let du: Vec<f64> = (0..2 * no).map(w).collect();
+                let mut g = [0.0; 4];
+                assert!(plan.reverse_from(&fwd, Layout::F64, 2, &mut g, &mut [], &du));
+                for (i, &g) in g.iter().enumerate() {
+                    let want = sum(&|o| w(i / 2 * no + o) * jac(o, i % 2));
+                    check(&format!("{lay:?} value reverse {i}"), g, want);
+                }
+                // Its own reverse: the first-order lanes' weights reach `η` through the Hessian.
+                let mut du = vec![0.0; no * l];
+                let first = if lay.tan > 0 { lay.base_lanes() } else { 1 };
+                for o in 0..no {
+                    du[o * l] = w(o);
+                    for j in (0..2).filter(|_| l > 1) {
+                        du[o * l + first + j] = w((1 + j) * no + o);
+                    }
+                }
+                let mut g = vec![0.0; 2 * l];
+                assert!(plan.reverse_from(&fwd, lay, 1, &mut g, &mut [], &du));
+                for k in 0..2 {
+                    let want = sum(&|o| {
+                        let up: f64 = (0..2)
+                            .filter(|_| l > 1)
+                            .map(|j| w((1 + j) * no + o) * hes(o, j, k))
+                            .sum();
+                        w(o) * jac(o, k) + up
+                    });
+                    check(&format!("{lay:?} own reverse {k}"), g[k * l], want);
+                }
+                // `∇(Σ w·f)` and its derivative along each direction, `w` moving too.
+                let along = |k: usize, j: usize, at: usize| {
+                    sum(&|o| w(at + o) * hes(o, k, j) + w(at + (1 + j) * no + o) * jac(o, k))
+                };
+                if lay.tan > 0 {
+                    let mut g = vec![0.0; 2 * l];
+                    assert!(plan.reverse_tangent_from(&fwd, 1, &mut g, &mut [], &du));
+                    for (k, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                        let what = format!("{lay:?} forward over reverse {k}{j}");
+                        check(&what, g[k * l + first + j], along(k, j, 0));
+                    }
+                }
+                if lay.n > 0 && lay.tan == 0 {
+                    let seed = |at: usize| -> Vec<f64> {
+                        (0..no).flat_map(|o| (0..3).map(move |x| w(at + x * no + o))).collect()
+                    };
+                    let mut c = [0.0; 6];
+                    assert!(plan.reverse_curvature_from(&fwd, &mut c, &mut [], &seed(0)));
+                    let mut both = [0.0; 12];
+                    let du = [seed(3 * no), seed(0)].concat();
+                    assert!(plan.reverse_gradient_from(&fwd, &mut both, &mut [], &du));
+                    for k in 0..2 {
+                        let want = sum(&|o| w(o) * jac(o, k));
+                        check(&format!("{lay:?} curvature value {k}"), c[k * 3], want);
+                        check(&format!("{lay:?} joined value {k}"), both[6 + k * 3], want);
+                        for j in 0..2 {
+                            let (x, want) = (k * 3 + 1 + j, along(k, j, 0));
+                            check(&format!("{lay:?} curvature {k}{j}"), c[x], want);
+                            check(&format!("{lay:?} joined {k}{j}"), both[6 + x], want);
+                        }
+                        let at = 3 * no;
+                        let want = sum(&|o| {
+                            let up: f64 =
+                                (0..2).map(|j| w(at + (1 + j) * no + o) * hes(o, j, k)).sum();
+                            w(at + o) * jac(o, k) + up
+                        });
+                        check(&format!("{lay:?} joined gradient {k}"), both[k * 3], want);
+                    }
+                }
             }
-            assert!(
-                kept < full,
-                "{method:?}: the checkpoint ({kept} B) is no smaller than {full} B"
-            );
+            if !plan.rows_serve(Layout::F64) {
+                assert!(!name.contains(|c: char| c.is_ascii_digit()), "{name}: an ODE's rows");
+                continue;
+            }
+            let tu = [1.0, 0.0, 0.0, 1.0];
+            let rf = plan.forward_rows(Layout::F64, &eta, &[], &tu, 2).expect("rows run");
+            let du: Vec<f64> = (0..3 * no).map(w).collect();
+            let (mut g, mut t) = ([0.0; 2], [0.0; 4]);
+            let (v, dv) = du.split_at(no);
+            assert!(plan.reverse_rows(&rf, v, Some(dv), &mut g, &mut [], &mut t, &mut []));
+            for k in 0..2 {
+                check(&format!("rows value {k}"), g[k], sum(&|o| w(o) * jac(o, k)));
+                for j in 0..2 {
+                    let want = sum(&|o| w(o) * hes(o, k, j) + w((1 + j) * no + o) * jac(o, k));
+                    check(&format!("rows {k}{j}"), t[j * 2 + k], want);
+                }
+            }
         }
     }
+    eprintln!("worst reverse vs forward: {worst:.2e}");
+}
+
+/// A run whose tape fills goes on in another leg, and the reverse makes an earlier leg's tape by
+/// running it again (#3078): the adjoints of a run of one leg **bit for bit**, on every stepper
+/// family with rejected steps and in-step read-outs, along one layout and along rows, while the
+/// log holds no tape.
+///
+/// Mutations: `Log::retake` not setting a body's clock, or starting from another leg's slots.
+#[test]
+fn a_run_of_many_legs_reverses_bit_for_bit_like_one_of_one() {
+    let _resets = resets_shared();
+    use crate::ode::solver::OdeMethod;
+    for m in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P] {
+        let _rec = begin();
+        let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
+        let y = case_ode_interp(m)(&et);
+        let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
+        let plan = rec.plan(l2(), 2, 0).expect("plans");
+        let no = plan.n_out();
+        let run = |leg: usize| {
+            ode_loop::LEG_AT.with(|c| c.set(leg));
+            let mut bits = Vec::new();
+            let (mut steps, mut tape) = (0, 0);
+            for lay in [Layout::F64, l2()] {
+                let l = lay.lanes();
+                let mut u = vec![0.0; 2 * l];
+                for k in 0..2 {
+                    u[k * l] = [0.9, 0.6][k];
+                    if l > 1 {
+                        u[k * l + 1 + k] = 1.0;
+                    }
+                }
+                let fwd = plan.forward_kept(lay, &u, &[]).expect("runs");
+                for lg in &fwd.logs {
+                    if let CallLog::Ode(lg) = lg {
+                        steps += lg.steps();
+                        tape += lg.tape_bytes();
+                    }
+                }
+                let du: Vec<f64> = (0..no * l).map(|i| (1.0 + 0.7 * i as f64).sin()).collect();
+                let mut g = vec![0.0; 2 * l];
+                assert!(plan.reverse_from(&fwd, lay, 1, &mut g, &mut [], &du));
+                bits.extend(g.iter().map(|x| x.to_bits()));
+            }
+            let tu = [1.0, 0.0, 0.0, 1.0];
+            let rf = plan.forward_rows(Layout::F64, &[0.9, 0.6], &[], &tu, 2).expect("rows run");
+            let du: Vec<f64> = (0..no).map(|i| (1.0 + 0.7 * i as f64).sin()).collect();
+            let (mut g, mut t) = ([0.0; 2], [0.0; 4]);
+            assert!(plan.reverse_rows(&rf, &du, None, &mut g, &mut [], &mut t, &mut []));
+            bits.extend(g.iter().chain(&t).map(|x| x.to_bits()));
+            ode_loop::LEG_AT.with(|c| c.set(1 << 20));
+            (bits, steps, tape)
+        };
+        let ((one, steps, whole), (many, _, kept)) = (run(usize::MAX), run(1));
+        assert!(steps > 8, "{m:?}: {steps} steps");
+        assert!(one.iter().all(|&b| f64::from_bits(b).is_finite()), "{m:?}");
+        assert_eq!(one, many, "{m:?}");
+        assert!(whole > 0 && kept == 0, "{m:?}: {kept} B of {whole} B");
+    }
+}
+
+/// A run given up on a rejected attempt can end in a leg that holds no body, and its reverse
+/// reads the leg before it: at every length of the run, the adjoints of a run of many legs are
+/// those of a run of one, bit for bit.
+///
+/// Mutation: `run_loop_rev` stepping back one leg at a time.
+#[test]
+fn a_run_given_up_in_an_empty_leg_reverses_like_one_of_one() {
+    let _resets = resets_shared();
+    use crate::ode::solver::OdeMethod;
+    let mut empty = 0;
+    for m in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rodas5P] {
+        for max_steps in 1..12 {
+            let _rec = begin();
+            let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
+            let y = case_ode_steps(m, max_steps)(&et);
+            let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
+            let plan = rec.plan(l2(), 2, 0).expect("plans");
+            let du: Vec<f64> = (0..plan.n_out()).map(|i| (1.0 + 0.7 * i as f64).sin()).collect();
+            let mut run = |leg: usize| {
+                ode_loop::LEG_AT.with(|c| c.set(leg));
+                let fwd = plan.forward_kept(Layout::F64, &[1.6, 1.2], &[]).expect("runs");
+                for lg in &fwd.logs {
+                    if let CallLog::Ode(lg) = lg {
+                        empty += usize::from(lg.ends_in_an_empty_leg());
+                    }
+                }
+                // Nothing of this run's own tape is left in the thread's spare buffer.
+                ode_loop::release_thread_buffers();
+                let mut g = [0.0; 2];
+                assert!(plan.reverse_from(&fwd, Layout::F64, 1, &mut g, &mut [], &du));
+                ode_loop::LEG_AT.with(|c| c.set(1 << 20));
+                g.map(f64::to_bits)
+            };
+            let one = run(usize::MAX);
+            assert!(one.iter().all(|&b| f64::from_bits(b).is_finite()), "{m:?} {max_steps}");
+            assert_eq!(one, run(1), "{m:?}, {max_steps} steps");
+        }
+    }
+    assert!(empty > 0, "no run ended in an empty leg");
+}
+
+/// A small run handed a large run's buffer keeps its own tape and holds no more than that needs,
+/// so the thread's other runs keep theirs.
+///
+/// Mutation: `Log::settle` keeping the buffer it was handed.
+#[test]
+fn a_small_run_after_a_large_one_keeps_its_tape() {
+    let _resets = resets_shared();
+    let _rec = begin();
+    let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
+    let y = case_ode_interp(crate::ode::solver::OdeMethod::Rk45)(&et);
+    let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
+    let plan = rec.plan(l2(), 2, 0).expect("plans");
+    ode_loop::release_thread_buffers();
+    ode_loop::give_spare(vec![0.0; 1 << 20]);
+    let fwds: Vec<Fwd> =
+        (0..3).map(|_| plan.forward_kept(Layout::F64, &[0.9, 0.6], &[]).expect("runs")).collect();
+    let mut used = 0;
+    for f in &fwds {
+        for lg in &f.logs {
+            if let CallLog::Ode(lg) = lg {
+                assert!(lg.tape_bytes() > 0, "a small run lost its tape");
+                used += lg.tape_bytes() / 8;
+            }
+        }
+    }
+    assert!(used > 0 && ode_loop::held() <= 2 * used, "{} held for {used}", ode_loop::held());
+}
+
+/// The tapes a thread's logs keep have one budget between them (#3078): of forwards held at once
+/// those past it keep none, and a dropped one makes room again.
+///
+/// Mutations: `Log::settle` judging its own tape alone, or a dropped log not uncounted.
+#[test]
+fn a_threads_logs_share_one_budget_of_tape() {
+    let _resets = resets_shared();
+    let _rec = begin();
+    let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
+    let y = case_ode_interp(crate::ode::solver::OdeMethod::Rk45)(&et);
+    let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
+    let plan = rec.plan(l2(), 2, 0).expect("plans");
+    ode_loop::release_thread_buffers();
+    let l = l2().lanes();
+    let mut u = vec![0.0; 2 * l];
+    (u[0], u[l], u[1], u[l + 2]) = (0.9, 0.6, 1.0, 1.0);
+    let fwd = || plan.forward_kept(l2(), &u, &[]).expect("runs");
+    let kept =
+        |f: &Fwd| f.logs.iter().any(|c| matches!(c, CallLog::Ode(lg) if lg.tape_bytes() > 0));
+    let first = fwd();
+    assert!(kept(&first));
+    // A budget the first run's tape fills.
+    ode_loop::LEG_AT.with(|c| c.set(ode_loop::held()));
+    let second = fwd();
+    assert!(kept(&first) && !kept(&second));
+    drop(first);
+    ode_loop::release_thread_buffers();
+    let third = fwd();
+    ode_loop::LEG_AT.with(|c| c.set(1 << 20));
+    assert!(kept(&third));
 }
 
 /// [`release_pool_thread_caches`] run on a pool leaves every one of its workers holding no plan
@@ -2947,12 +3168,11 @@ fn releasing_on_a_pool_leaves_every_worker_empty() {
             give(vec![0.0; 1 << 12]);
             super::in_fit(fit, || assert!(matches!(lookup(&key), Lookup::Found(_))));
             super::ode_loop::Log::default().give();
-            super::ode_loop::pool_an_offset_table();
             super::matrix::cache_tables(Layout { n: 3, m: 0, th: false, wide: false, tan: 0 });
         });
         rayon::broadcast(|_| pooled())
     });
-    assert!(filled.iter().all(|&n| n >= 4), "fixture: each worker holds some: {filled:?}");
+    assert!(filled.iter().all(|&n| n >= 3), "fixture: each worker holds some: {filled:?}");
     pool.install(release_pool_thread_caches);
     let after = pool.install(|| rayon::broadcast(|_| pooled()));
     assert_eq!(after, vec![0, 0], "every worker was left empty");

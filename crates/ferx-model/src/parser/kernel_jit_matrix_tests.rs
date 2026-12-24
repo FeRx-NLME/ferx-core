@@ -148,7 +148,11 @@ impl RefSpec {
             | Sweep::TangentRows
             | Sweep::TangentReverseRows
             | Sweep::Curvature
-            | Sweep::Gradient => return false,
+            | Sweep::Gradient
+            | Sweep::Taped
+            | Sweep::FromTape(..)
+            | Sweep::TapedRows
+            | Sweep::FromTapeRows => return false,
         };
         let lb = layout.base_lanes();
         for sd in 0..seeds {
