@@ -23,7 +23,7 @@
 //!
 //! Since #2544 the inline spelling (`BASE = TVE0 + PLAFIX + ETA_E0`,
 //! `saem_additive_mu_inline.ferx`) is the same mu-reference, and gives the split
-//! spelling's fit bit for bit. The control is `saem_additive_mu_shared.ferx`: the
+//! spelling's fit bit for bit under the kernels that take no gradient. The control is `saem_additive_mu_shared.ferx`: the
 //! inline line with TVE0 also read in `[structural_model]` (`+ 0 * TVE0`), the same
 //! likelihood, which is not a mu-reference and must stay off the MLE. Before #2544 the
 //! inline spelling sat where the control does (168.54–172.76 over the five seeds).
@@ -157,27 +157,28 @@ fn saem_additive_mu_reference_reaches_the_mle_like_nonmem_mu() {
         nm_mu["OMEGA(1,1)"]
     );
 
-    // #2544: the inline spelling is the split one's mu-reference, so SAEM takes the same
-    // path, and the bounds above then hold for the inline spelling against both NONMEM
-    // streams, which are bit-identical. The two spellings compile to plans that sum the
-    // same terms in a different association, so the OFV — and, since the default E-step
-    // moves along the AD gradient (#2986), the estimates — may differ in the last bit
-    // (measured: OFV 1 ULP, 165.82613916088266 vs …263; TVE0 1 ULP on Linux x86_64). They
-    // are held to 1e-12 relative, which a different chain path would exceed by many
-    // orders.
-    for (what, a, b) in [
-        ("TVE0", inline.theta[0], split.theta[0]),
-        ("omega2", inline.omega[(0, 0)], split.omega[(0, 0)]),
-    ] {
-        let rel = (a - b).abs() / b.abs();
-        assert!(rel < 1e-12, "inline vs split {what}: {a} vs {b} (relative {rel:e})");
+    // #2544: the inline spelling is the split one's mu-reference, so SAEM takes the same path.
+    // Asserted on the kernels that read the likelihood alone, where it holds bit for bit
+    // (seeds 1..=10 too); the OFV sums the same terms in a different association for the two
+    // spellings and is held to 1e-12 relative (measured: 3.4e-16). The default's gradient
+    // kernel moves along those sums, and a chain amplifies a difference in the last bit: from
+    // 1e-15 it grows smoothly to at most 1.1e-5 (TVE0) and 5.0e-4 (ω²) relative over seeds
+    // 1..=10, under a twentieth of the five-seed ranges above. There each is held to NONMEM.
+    let path = |m: &str| fit_with(m, |o| o.saem_kernel = ferx_core::types::SaemKernel::Nonmem);
+    let (a, b) = (path("saem_additive_mu_inline.ferx"), path("saem_additive_mu.ferx"));
+    for (what, a, b) in
+        [("TVE0", a.theta[0], b.theta[0]), ("omega2", a.omega[(0, 0)], b.omega[(0, 0)])]
+    {
+        assert_eq!(a.to_bits(), b.to_bits(), "inline vs split {what}: {a} vs {b}");
     }
-    let ofv_rel = (inline.ofv - split.ofv).abs() / split.ofv.abs();
+    let ofv_rel = (a.ofv - b.ofv).abs() / b.ofv.abs();
+    assert!(ofv_rel < 1e-12, "inline vs split OFV: {} vs {} ({ofv_rel:e})", a.ofv, b.ofv);
+    assert!((inline.ofv - mle).abs() < 5e-3, "inline: OFV {} vs MLE {mle}", inline.ofv);
     assert!(
-        ofv_rel < 1e-12,
-        "inline vs split OFV: {} vs {} (relative {ofv_rel:e})",
-        inline.ofv,
-        split.ofv
+        (inline.omega[(0, 0)] - nm_inline["OMEGA(1,1)"]).abs() < 0.15,
+        "omega2: ferx inline {} vs NONMEM inline MU {}",
+        inline.omega[(0, 0)],
+        nm_inline["OMEGA(1,1)"]
     );
     assert!(
         (inline.theta[0] - nm_inline["THETA1"]).abs() < 0.05,
