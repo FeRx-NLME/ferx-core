@@ -1113,7 +1113,6 @@ fn focei_marginal_trace_is_one_quadratic_form() {
         serial(ResidualSerialKind::Car1, 0.7),
         (ResidualCov::block_sigma(&pairs), &two, &sigma4[..], None),
     ];
-    let mut worst = 0.0f64;
     for ((c, spec, sigma, weights), r_eta, noise) in covs
         .into_iter()
         .flat_map(|c| [None, Some(2)].map(|r| (c, r)))
@@ -1164,9 +1163,7 @@ fn focei_marginal_trace_is_one_quadratic_form() {
         assert!(got.is_finite() && want.is_finite(), "{c:?} {r_eta:?}");
         let gap = ((got - want) / want).abs();
         assert!(gap < 1e-12, "{c:?} {r_eta:?} noise {noise:?}: {got} vs {want}");
-        worst = worst.max(gap);
     }
-    println!("worst relative gap {worst:.1e}");
 }
 
 /// The value path multiplies the correlations of neighbouring rows along a block; the
