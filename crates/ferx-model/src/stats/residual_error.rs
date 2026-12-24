@@ -1865,20 +1865,6 @@ impl SerialShape {
         }
     }
 
-    /// `C(ρ)` and `C'(ρ)`.
-    pub(crate) fn coefficient_d1(self, rho: f64) -> (f64, f64) {
-        match self {
-            SerialShape::Power(e) if rho != 0.0 => {
-                let c = rho.powf(e);
-                (c, e * c / rho)
-            }
-            _ => {
-                let j = self.jet(rho);
-                (j[0], j[1])
-            }
-        }
-    }
-
     /// `C(ρ)` on `T`: `ρ`, `ρ` multiplied by itself `lag` times, or `ρᵉ` (`1` at `e = 0`).
     pub fn coefficient<T: crate::sens::num::PkNum>(self, rho: T) -> T {
         match self {
@@ -1888,6 +1874,24 @@ impl SerialShape {
             }
             SerialShape::Power(e) if e == 0.0 => T::from_f64(1.0),
             SerialShape::Power(e) => rho.pow(T::from_f64(e)),
+        }
+    }
+
+    /// `C(ρ)` and `C'(ρ)`.
+    pub(crate) fn coefficient_d1(self, rho: f64) -> (f64, f64) {
+        match self {
+            SerialShape::Linear => (rho, 1.0),
+            SerialShape::IntPower(0) => (1.0, 0.0),
+            SerialShape::IntPower(lag) => {
+                let below = rho.powi(lag - 1);
+                (below * rho, lag as f64 * below)
+            }
+            SerialShape::Power(e) if e == 0.0 => (1.0, 0.0),
+            SerialShape::Power(e) if rho == 0.0 => (0.0, e * rho.powf(e - 1.0)),
+            SerialShape::Power(e) => {
+                let c = rho.powf(e);
+                (c, e * c / rho)
+            }
         }
     }
 }

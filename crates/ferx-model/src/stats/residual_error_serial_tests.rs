@@ -380,6 +380,27 @@ fn serial_d2r_carries_the_power_curvature() {
     assert!(d2r[0][0][(0, 2)].abs() > 1e-6);
 }
 
+/// `C(ρ)` and `C'(ρ)` by hand, `ρ = 0` included (where `e·C/ρ` is `0/0`), and `C` against
+/// [`SerialShape::coefficient`].
+#[test]
+fn serial_coefficient_and_slope_are_the_power_rule() {
+    use SerialShape::{IntPower, Linear, Power};
+    for (shape, rho, want) in [
+        (Linear, 0.3, (0.3, 1.0)),
+        (IntPower(3), -0.5, (-0.125, 0.75)),
+        (IntPower(1), 0.0, (0.0, 1.0)),
+        (IntPower(2), 0.0, (0.0, 0.0)),
+        (IntPower(0), 0.0, (1.0, 0.0)),
+        (Power(2.5), 0.25, (0.03125, 0.3125)),
+        (Power(1.0), 0.0, (0.0, 1.0)),
+        (Power(2.0), 0.0, (0.0, 0.0)),
+        (Power(0.0), 0.0, (1.0, 0.0)),
+    ] {
+        assert_eq!(shape.coefficient_d1(rho), want, "{shape:?} at {rho}");
+        assert_eq!(shape.coefficient(rho), want.0, "{shape:?} at {rho}");
+    }
+}
+
 /// A population whose rows were never given their blocks has a NaN `R` (and NaN
 /// derivatives), which fails the factorisation, rather than an independent `R`.
 #[test]
