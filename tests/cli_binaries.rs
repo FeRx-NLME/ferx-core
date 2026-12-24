@@ -26,7 +26,14 @@ fn generate_data_writes_all_datasets() {
         .expect("run generate_data");
     assert!(status.success(), "generate_data exited with {status:?}");
 
-    for name in ["warfarin.csv", "two_cpt_iv.csv", "two_cpt_oral_cov.csv", "mm_oral.csv"] {
+    // (file, compartment its observations are recorded on): central, as NONMEM reads them,
+    // so CMT 2 on the oral models, whose CMT 1 is the depot (#3621).
+    for (name, obs_cmt) in [
+        ("warfarin.csv", "2"),
+        ("two_cpt_iv.csv", "1"),
+        ("two_cpt_oral_cov.csv", "2"),
+        ("mm_oral.csv", "2"),
+    ] {
         let p = tmp.path().join("data").join(name);
         let meta = std::fs::metadata(&p)
             .unwrap_or_else(|e| panic!("expected {} to exist: {e}", p.display()));
@@ -39,5 +46,13 @@ fn generate_data_writes_all_datasets() {
             "unexpected header in {}: {header}",
             p.display()
         );
+        let obs: Vec<&str> = contents
+            .lines()
+            .skip(1)
+            .map(|l| l.split(',').collect::<Vec<_>>())
+            .filter(|f| f[3] == "0")
+            .map(|f| f[5])
+            .collect();
+        assert!(!obs.is_empty() && obs.iter().all(|&c| c == obs_cmt), "{name}: {obs:?}");
     }
 }

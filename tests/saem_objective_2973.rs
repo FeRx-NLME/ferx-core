@@ -591,7 +591,12 @@ fn is_objective_matches_nonmem_eonly_at_nonmem_estimates() {
         let nm_obj = imp.last["OBJ"];
         let nm_se = sd(&imp.iter_obj[1..]);
         // Full-size pilots (NONMEM's own K per iteration) and the SAEM readout's default pilots.
-        for pilot in [0, FitOptions::default().saem_ofv_pilot_samples] {
+        // Per PR the default pilots only, the readout users get (#3665: the test took 73-143 s
+        // of the core coverage run, 9.9 s locally, half of it the full-size pilots); both under
+        // `slow-tests`. Every anchor still runs per PR, so this stays a Tier-2 anchor (#1132).
+        let default = FitOptions::default().saem_ofv_pilot_samples;
+        let pilots = if cfg!(feature = "slow-tests") { vec![0, default] } else { vec![default] };
+        for pilot in pilots {
             let (ferx, ferx_se) = ferx_is_at(model, data, &saem.last, 3000, pilot);
             let z = (ferx - nm_obj) / (nm_se * nm_se + ferx_se * ferx_se).sqrt();
             eprintln!(

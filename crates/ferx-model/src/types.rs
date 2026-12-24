@@ -5894,6 +5894,8 @@ pub struct CompiledModel {
     /// closed-form model has no stall stop; [`FitOptions::inner_kick`] turns it on everywhere). `[odes]` switches and η-moved event
     /// times are kinks it does not detect.
     pub prediction_has_kink: bool,
+    /// The individual parameters ([`Self::indiv_param_names`]) that read a random effect.
+    pub eta_params: Vec<usize>,
     /// Per-ETA transformation metadata derived from the `[individual_parameters]`
     /// expressions at parse time. Length ≤ n_eta (only ETAs whose expression was
     /// classified are present). Forwarded into `FitResult`.
@@ -6989,6 +6991,48 @@ impl CompiledModel {
         self.routes_lag_slot() || self.has_indexed_dose_attr(DoseAttr::Lag, None)
     }
 
+    /// Whether a random effect moves a dose time of `subject`: an absorption lag (a route's
+    /// included), a zero-order window, or an infusion's end (a modeled duration or rate, or the
+    /// bioavailability of a given rate). The prediction has a kink where such a time crosses an
+    /// observation, so the subject's objective has one in `η`.
+    pub fn random_effect_moves_a_dose_time(&self, subject: &Subject) -> bool {
+        let reads = |slot: usize| {
+            self.eta_params.iter().any(|&i| self.pk_indices.get(i).copied().unwrap_or(i) == slot)
+        };
+        let infused =
+            subject.doses.iter().any(|d| d.rate > 0.0 || !matches!(d.rate_mode, RateMode::Fixed));
+        // By name: on an analytical model `D{n}` has no slot of its own.
+        let named = self.eta_params.iter().any(|&i| {
+            match DoseAttr::from_indexed_name(&self.indiv_param_names[i]) {
+                Some((DoseAttr::Lag, _)) => true,
+                Some(_) => infused,
+                None => false,
+            }
+        });
+        named
+            || (self.routes_lag_slot() && reads(PK_IDX_LAGTIME))
+            || (infused && self.routes_slot(PK_IDX_F) && reads(PK_IDX_F))
+            || self.ode_spec.as_ref().is_some_and(|o| {
+                o.input_rate.iter().any(|f| {
+                    let window = matches!(f.kind, crate::pk::absorption::InputRateKind::ZeroOrder);
+                    f.lag_slot.is_some_and(reads)
+                        || (window && f.arg_slots.iter().any(|&s| reads(s)))
+                })
+            })
+    }
+
+    /// Whether a random effect reaches an `[odes]` condition, directly or through a state: the
+    /// prediction has a kink where the switch crosses an observation, or, without a state or
+    /// clock in the condition, where the random effect flips it.
+    pub fn random_effect_moves_an_ode_switch(&self) -> bool {
+        let program = self.ode_spec.as_ref().and_then(|o| o.rhs_program.as_ref());
+        program.is_some_and(|p| {
+            p.condition_params()
+                .iter()
+                .any(|c| self.eta_params.iter().any(|&i| self.indiv_param_names[i] == *c))
+        })
+    }
+
     /// [`Self::has_lagtime`], or a per-route `lag=` that `SS=1` doses into a pure zero-order
     /// compartment carry as their own lag once lowered to infusions (#2786). Only the sites
     /// that read a *lowered* dose's lag ask this; everywhere else a route lag stays on the
@@ -7285,6 +7329,19 @@ impl CompiledModel {
     /// `[derived]`-only name is not a required column.
     pub(crate) fn derived_reads(&self) -> &[String] {
         &self.indiv_param_partials.derived_reads
+    }
+
+    /// The covariates the model reads that cannot reach a Gaussian prediction or error
+    /// model: read only by endpoint blocks or by `[individual_parameters]` statements no
+    /// live Gaussian read reaches (#3621 review rounds 3 to 6).
+    pub(crate) fn non_gaussian_covariates(&self) -> &[String] {
+        &self.indiv_param_partials.non_gaussian_covariates
+    }
+
+    /// The `ode_template` the model was written with (`one_cpt_oral`), `None` for a model
+    /// written as `pk`, `[odes]` or an algebraic prediction (#3621).
+    pub(crate) fn ode_template_name(&self) -> Option<&str> {
+        self.indiv_param_partials.ode_template_name.as_deref()
     }
 
     /// `(derived column, name)` for each `[derived]` read only the data can resolve
@@ -8132,6 +8189,23 @@ pub enum CovarianceStatus {
     SirFallback,
 }
 
+/// Which curvature the `trust_region` outer optimizer builds its quadratic model from
+/// (`[fit_options] trust_region_hessian`, #3638).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrustRegionHessian {
+    /// BHHH `4 Σ dᵢdᵢᵀ` from the per-subject total derivatives (default). Always positive
+    /// semi-definite, free, but rank at most the number of subjects.
+    #[default]
+    Bhhh,
+    /// The exact observed-information Hessian of the objective the covariance step builds
+    /// from the adjoint; falls back to BHHH at any point where it is out of scope or not
+    /// finite.
+    Exact,
+    /// The exact Hessian where BHHH is rank-deficient (fewer subjects than free parameters,
+    /// or an ill-conditioned outer product), BHHH elsewhere.
+    Auto,
+}
+
 /// What to do when the covariance step produces a non-positive-definite Hessian.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CovarianceFallback {
@@ -8351,6 +8425,12 @@ pub enum WarningCode {
     /// One or more parameter pairs are highly correlated in the covariance —
     /// over-parameterization / non-identifiability.
     HighCorrelation,
+    /// One or more combinations of log-scaled THETAs have a standard error above 1 on the
+    /// log scale in the covariance: the data do not determine them to within a factor of
+    /// `e` (#3657). Names the THETAs that make up each such combination and the remedies
+    /// (fix, reparameterize, replace a fast process by its limit, or change the design).
+    /// Distinct from [`WarningCode::InflatedRse`], which grades each THETA alone.
+    PracticallyUnidentifiable,
     /// Dataset-quality issue (missing DV, ADDL/II, non-positive DV, …).
     DataQuality,
     /// Omega structure caveat (a block pairing ETAs with no closed-form
@@ -8465,6 +8545,7 @@ impl WarningCode {
             WarningCode::EbeNotStationary => "ebe_not_stationary",
             WarningCode::InflatedRse => "inflated_rse",
             WarningCode::HighCorrelation => "high_correlation",
+            WarningCode::PracticallyUnidentifiable => "practically_unidentifiable",
             WarningCode::DataQuality => "data_quality",
             WarningCode::OmegaStructure => "omega_structure",
             WarningCode::GradientFallback => "gradient_fallback",
@@ -8856,6 +8937,12 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // on `data_quality`. That arm serves several unrelated inputs, so a test
         // asserting only the category asserts almost nothing — assert the token.
         (WarningSeverity::Warning, WarningCode::DataQuality)
+    } else if lower.contains("w_obs_cmt_unread") || lower.contains("w_obs_cmt_not_predicted") {
+        // #3621: the mirror of `w_per_cmt_unmatched` — observations on several
+        // compartments predicted by one output, or on a `pk` compartment the closed form
+        // does not predict. A token arm for the same reason, and
+        // `DataQuality` for the same reason: the advice is about what the dataset holds.
+        (WarningSeverity::Warning, WarningCode::DataQuality)
     } else if lower.starts_with("w_covariate_missing") {
         // #2041: a covariate column with no value for some subjects. A token arm
         // ahead of every prose arm, because the message interpolates the
@@ -9000,6 +9087,8 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // claims it first, by arm order. Anchoring this one at the start is not what keeps
         // it out (#2402 review r2).
         (WarningSeverity::Warning, WarningCode::BoundaryEstimate)
+    } else if lower.starts_with("practically unidentifiable") {
+        (WarningSeverity::Warning, WarningCode::PracticallyUnidentifiable)
     } else if lower.contains("relative standard error") {
         (WarningSeverity::Warning, WarningCode::InflatedRse)
     } else if lower.contains("highly correlated") {
@@ -11416,6 +11505,9 @@ pub struct FitOptions {
     /// Maximum Steihaug CG iterations (trust-region only). `None` (default):
     /// `ceil(sqrt(n_params)).clamp(5, n_params)`; `Some(50)` recovers the old fixed budget.
     pub steihaug_max_iters: Option<usize>,
+    /// Curvature of the trust-region quadratic model (trust-region only, #3638). Default
+    /// [`TrustRegionHessian::Bhhh`].
+    pub trust_region_hessian: TrustRegionHessian,
     /// Use detected mu-referencing to centre ETA starting points (default `true`).
     pub mu_referencing: bool,
     /// Rayon worker threads for the per-subject parallel loops. `None` / `Some(0)`: the
@@ -11662,6 +11754,7 @@ impl Default for FitOptions {
             npde_seed: None,
             npde_match: None,
             steihaug_max_iters: None,
+            trust_region_hessian: TrustRegionHessian::Bhhh,
             mu_referencing: true,
             threads: None,
             n_starts: 1,
@@ -12104,8 +12197,9 @@ impl<'de> serde::Deserialize<'de> for InnerKick {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InnerOptimizer {
-    /// Dense BFGS below `crate::estimation::inner_optimizer::INNER_LBFGS_MIN_DIM`,
-    /// L-BFGS at/above it. Nelder–Mead remains the on-failure fallback in every mode.
+    /// Dense BFGS, on the structured metric where the subject has exact gradients and no kink;
+    /// without that metric, L-BFGS at/above
+    /// `crate::estimation::inner_optimizer::INNER_LBFGS_MIN_DIM`. Nelder–Mead remains the on-failure fallback in every mode.
     #[default]
     Auto,
     /// Always dense BFGS, regardless of inner dimension.
@@ -12944,6 +13038,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "outer_xtol",
             "outer_ftol",
             "steihaug_max_iters",
+            "trust_region_hessian",
             "global_search",
             "global_maxeval",
             "stagnation_guard",
@@ -12966,6 +13061,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "outer_xtol",
             "outer_ftol",
             "steihaug_max_iters",
+            "trust_region_hessian",
             "global_search",
             "global_maxeval",
             "stagnation_guard",
@@ -12989,6 +13085,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "outer_xtol",
             "outer_ftol",
             "steihaug_max_iters",
+            "trust_region_hessian",
             "global_search",
             "global_maxeval",
             "stagnation_guard",
@@ -13021,6 +13118,7 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
             "outer_xtol",
             "outer_ftol",
             "steihaug_max_iters",
+            "trust_region_hessian",
             "global_search",
             "global_maxeval",
             "stagnation_guard",

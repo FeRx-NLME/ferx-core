@@ -257,10 +257,11 @@ fn lu_factor_body<T: PkNum>(m: &mut [T], piv: &mut [T], n: usize) -> bool {
 
 /// The pivot storage [`lu_factor_in_place_g`] needs for `T`: the pivot rows, and for a
 /// recording type (#2786) also the values' LU and the matrix itself
-/// (`[pivots (n) | LU (n²) | A (n²)]`, `lu_factor_recorded`).
+/// (`[pivots (n) | LU (n²) | A (n²) | block LUs (n²) | block pivots (n)]`,
+/// `lu_factor_recorded`; the last two are the structure-preserving solve's, `scc_blocks`).
 pub fn lu_piv_len<T: PkNum>(n: usize) -> usize {
     if T::RECORDS_BRANCHES {
-        n + 2 * n * n
+        2 * n + 3 * n * n
     } else {
         n
     }
@@ -292,7 +293,200 @@ fn lu_factor_recorded<T: PkNum>(m: &[T], piv: &mut [T], n: usize) -> bool {
     piv[..n].copy_from_slice(&out[1..=n]);
     piv[n..n + n * n].copy_from_slice(&out[1 + n..1 + n + n * n]);
     piv[n + n * n..n + 2 * n * n].copy_from_slice(&m[..n * n]);
+    let blocks = scc_blocks(&m[..n * n], n);
+    if blocks.len() > 1 {
+        for b in &blocks {
+            let out = block_host(&m[..n * n], n, b);
+            if !out[0].br_cmp_c(crate::sens::num::BranchCmp::Eq, 1.0) {
+                return false;
+            }
+            store_block(piv, n, b, &out);
+        }
+    }
     true
+}
+
+thread_local! {
+    /// The structure of the matrix a recorded stepper factors (`W = I/(γh) − J`): which of its
+    /// entries the right-hand side's Jacobian can make nonzero, as read off the recorded
+    /// right-hand side. A stepper that carries its Jacobian between bodies reads it back as
+    /// variables, which no longer say which entries are literal zeros; this does.
+    static JAC_PATTERN: std::cell::RefCell<Option<Vec<bool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Test switch: the recorded solves are the dense elimination (one block), as before the
+    /// structure-preserving solve.
+    pub static DENSE_SOLVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Holds a Jacobian pattern (`JAC_PATTERN`, row-major `n × n`) for the recorded solves of its
+/// scope.
+pub struct JacPattern(Option<Vec<bool>>);
+
+impl JacPattern {
+    pub fn set(pattern: Vec<bool>) -> JacPattern {
+        JacPattern(JAC_PATTERN.with(|p| p.replace(Some(pattern))))
+    }
+}
+
+impl Drop for JacPattern {
+    fn drop(&mut self) {
+        JAC_PATTERN.with(|p| *p.borrow_mut() = self.0.take());
+    }
+}
+
+/// Whether entry `(i, j)` of the recorded matrix `a` is an exact zero in every lane: a literal
+/// zero, or an off-diagonal entry of the held Jacobian pattern ([`JacPattern`]) the right-hand
+/// side has no path for.
+fn zero_entry<T: PkNum>(a: &[T], n: usize, i: usize, j: usize) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if DENSE_SOLVE.with(|c| c.get()) {
+        return false;
+    }
+    structural_zero(a[i * n + j])
+        || (i != j
+            && JAC_PATTERN
+                .with(|p| p.borrow().as_ref().is_some_and(|p| p.len() == n * n && !p[i * n + j])))
+}
+
+/// The strongly connected components of the matrix's structure — row `i` depends on column
+/// `j` unless `a[i][j]` is a literal zero (a Jacobian entry the recording found no path for) —
+/// in dependency order: a component comes after every component its rows read. A matrix
+/// whose structure is one component (a dense one, or a recording that keeps its zeros) gives
+/// one block.
+fn scc_blocks<T: PkNum>(a: &[T], n: usize) -> Vec<Vec<usize>> {
+    #[cfg(any(test, feature = "test-support"))]
+    if DENSE_SOLVE.with(|c| c.get()) {
+        return vec![(0..n).collect()];
+    }
+    struct Tarjan<'a> {
+        adj: &'a [Vec<usize>],
+        index: Vec<usize>,
+        low: Vec<usize>,
+        on: Vec<bool>,
+        stack: Vec<usize>,
+        next: usize,
+        out: Vec<Vec<usize>>,
+    }
+    impl Tarjan<'_> {
+        fn visit(&mut self, v: usize) {
+            self.index[v] = self.next;
+            self.low[v] = self.next;
+            self.next += 1;
+            self.stack.push(v);
+            self.on[v] = true;
+            for k in 0..self.adj[v].len() {
+                let w = self.adj[v][k];
+                if self.index[w] == usize::MAX {
+                    self.visit(w);
+                    self.low[v] = self.low[v].min(self.low[w]);
+                } else if self.on[w] {
+                    self.low[v] = self.low[v].min(self.index[w]);
+                }
+            }
+            if self.low[v] == self.index[v] {
+                let mut comp = Vec::new();
+                while let Some(w) = self.stack.pop() {
+                    self.on[w] = false;
+                    comp.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                comp.sort_unstable();
+                self.out.push(comp);
+            }
+        }
+    }
+    let adj: Vec<Vec<usize>> =
+        (0..n).map(|i| (0..n).filter(|&j| j != i && !zero_entry(a, n, i, j)).collect()).collect();
+    let mut t = Tarjan {
+        adj: &adj,
+        index: vec![usize::MAX; n],
+        low: vec![0; n],
+        on: vec![false; n],
+        stack: Vec::new(),
+        next: 0,
+        out: Vec::new(),
+    };
+    for v in 0..n {
+        if t.index[v] == usize::MAX {
+            t.visit(v);
+        }
+    }
+    t.out
+}
+
+/// The factorization of block `b` of `a`, as values: `[ok, pivots (k), LU (k·k)]`. A block of one
+/// entry is its own (every block of a feed-forward system), regular where the host's would be:
+/// past its tolerance, `1e-12·max(|a|, 1)`.
+fn block_host<T: PkNum>(a: &[T], n: usize, b: &[usize]) -> Vec<T> {
+    let k = b.len();
+    if let [i] = *b {
+        let (d, one, zero) = (a[i * n + i].value_only(), T::from_f64(1.0), T::from_f64(0.0));
+        let tol = T::from_f64(1e-12);
+        let ok = T::select_if(crate::sens::num::BranchCmp::Gt, d.abs(), tol, one, zero);
+        return vec![ok.value_only(), zero, d];
+    }
+    let mut args: Vec<T> = Vec::with_capacity(k * k + 1);
+    for &i in b {
+        args.extend(b.iter().map(|&j| a[i * n + j]));
+    }
+    args.push(T::from_f64(k as f64));
+    T::host(crate::sens::num::HostFn::LuFactor, &args)
+}
+
+/// Keep block `b`'s factorization `out` ([`block_host`]) in `piv`'s block region: its LU at the
+/// block's own entries, its pivots (rows within the block) at its own columns.
+fn store_block<T: PkNum>(piv: &mut [T], n: usize, b: &[usize], out: &[T]) {
+    let k = b.len();
+    let (lu, pv) = (n + 2 * n * n, n + 3 * n * n);
+    for (c, &j) in b.iter().enumerate() {
+        piv[pv + j] = out[1 + c];
+        for (r, &i) in b.iter().enumerate() {
+            piv[lu + i * n + j] = out[1 + k + r * k + c];
+        }
+    }
+}
+
+/// `x` solved against `a` by its block structure (`scc_blocks`) and the block factorizations
+/// in `piv`: each block, in dependency order, takes the blocks before it off its right-hand side
+/// (by the matrix's values: the factorization is a constant of the computation, as in
+/// [`lu_solve_recorded`]) and is solved against its own LU. The solve reads only what the
+/// matrix's structure lets it, so a lane that no path of nonzero entries reaches stays an exact
+/// zero. One block is the dense solve.
+fn structured_substitute<T: PkNum>(piv: &[T], n: usize, blocks: &[Vec<usize>], x: &mut [T]) {
+    let (pv, lu, a) = (&piv[..n], &piv[n..n + n * n], &piv[n + n * n..n + 2 * n * n]);
+    if blocks.len() <= 1 {
+        return lu_substitute(lu, pv, n, x);
+    }
+    let (blu, bpv) = (&piv[n + 2 * n * n..n + 3 * n * n], &piv[n + 3 * n * n..2 * n + 3 * n * n]);
+    let mut done = vec![false; n];
+    for b in blocks {
+        for &i in b {
+            for j in (0..n).filter(|&j| done[j] && !zero_entry(a, n, i, j)) {
+                let sub = a[i * n + j].value_only() * x[j];
+                x[i] = x[i] - sub;
+            }
+        }
+        let k = b.len();
+        let mut lb = Vec::with_capacity(k * k);
+        for &i in b {
+            lb.extend(b.iter().map(|&j| blu[i * n + j]));
+        }
+        let pb: Vec<T> = b.iter().map(|&j| bpv[j]).collect();
+        let mut xb: Vec<T> = b.iter().map(|&i| x[i]).collect();
+        lu_substitute(&lb, &pb, k, &mut xb);
+        for (&i, v) in b.iter().zip(xb) {
+            x[i] = v;
+        }
+        for &i in b {
+            done[i] = true;
+        }
+    }
 }
 
 /// [`lu_factor_in_place_g`] whose verdict is a value: `1` when `m` factors, `0` when it is
@@ -318,6 +512,30 @@ pub fn lu_factor_flag_g<T: PkNum>(m: &mut [T], piv: &mut [T], n: usize) -> T {
         piv[n + i] = T::select_if(Eq, ok, one, out[1 + n + i], id);
     }
     piv[n + n * n..n + 2 * n * n].copy_from_slice(&m[..n * n]);
+    let blocks = scc_blocks(&m[..n * n], n);
+    if blocks.len() <= 1 {
+        return ok;
+    }
+    // Each block's factorization, the identity where `m` or the block is singular; the verdict
+    // is the matrix's and every block's.
+    let mut ok = ok;
+    for b in &blocks {
+        let k = b.len();
+        let out = block_host(&m[..n * n], n, b);
+        let bok = out[0];
+        ok = T::select_if(Eq, bok, one, ok, T::from_f64(0.0));
+        let mut sel = vec![T::from_f64(0.0); 1 + k + k * k];
+        for c in 0..k {
+            sel[1 + c] = T::from_f64(c as f64);
+            for r in 0..k {
+                sel[1 + k + r * k + c] = T::from_f64(if r == c { 1.0 } else { 0.0 });
+            }
+        }
+        for i in 1..sel.len() {
+            sel[i] = T::select_if(Eq, bok, one, out[i], sel[i]);
+        }
+        store_block(piv, n, b, &sel);
+    }
     ok
 }
 
@@ -358,6 +576,7 @@ const REFINE_STEPS: usize = 4;
 /// step makes one more derivative order exact; the value stays `x₀`'s.
 fn lu_solve_recorded<T: PkNum>(piv: &[T], n: usize, b: &mut [T]) {
     let (pv, lu, a) = (&piv[..n], &piv[n..n + n * n], &piv[n + n * n..n + 2 * n * n]);
+    let blocks = scc_blocks(a, n);
     let mut x0: Vec<T> = b.iter().map(|v| v.value_only()).collect();
     lu_substitute(lu, pv, n, &mut x0);
     // Refinement against the value factorization makes one more derivative order exact per
@@ -369,13 +588,13 @@ fn lu_solve_recorded<T: PkNum>(piv: &[T], n: usize, b: &mut [T]) {
         let mut r: Vec<T> = (0..n)
             .map(|i| {
                 let mut s = b[i];
-                for j in 0..n {
+                for j in (0..n).filter(|&j| !zero_entry(a, n, i, j)) {
                     s = s - a[i * n + j] * x[j];
                 }
                 s
             })
             .collect();
-        lu_substitute(lu, pv, n, &mut r);
+        structured_substitute(piv, n, &blocks, &mut r);
         for (xi, ri) in x.iter_mut().zip(&r) {
             *xi = T::order_gate(k as u8, *xi, *xi + *ri);
         }
@@ -418,6 +637,60 @@ pub fn lu_solve_in_place_g<T: PkNum>(m: &[T], piv: &[T], n: usize, b: &mut [T]) 
 #[inline]
 fn lu_solve_f64(m: &[f64], piv: &[f64], n: usize, b: &mut [f64]) {
     at_literal_n!(n, |k| lu_solve_body(m, piv, k, b))
+}
+
+/// [`lu_solve_in_place_g`] at `f64` for `n` right-hand sides at once: `b` is `n×n` row-major, a
+/// column per system. Each column sees that solve's operations in its order, zeros skipped where
+/// it skips them, so under a finite factorization a finite solution has the same bits (one that
+/// overflowed can differ in the sign of a zero); a non-finite one is non-finite here too.
+pub fn lu_solve_rows(m: &[f64], piv: &[f64], n: usize, b: &mut [f64]) {
+    debug_assert!(m.len() == n * n && b.len() == n * n, "n×n row-major");
+    for col in 0..n {
+        let p = piv[col] as usize;
+        if p != col {
+            let (lo, hi) = b.split_at_mut(p.max(col) * n);
+            lo[p.min(col) * n..][..n].swap_with_slice(&mut hi[..n]);
+        }
+    }
+    let finite = m.iter().all(|v| v.is_finite());
+    for col in 0..n {
+        let (done, below) = b.split_at_mut((col + 1) * n);
+        let x = &done[col * n..];
+        // Subtracting a zero could still turn a `−0` into `+0`.
+        let skip = finite && x.contains(&0.0);
+        for (r, y) in below.chunks_exact_mut(n).enumerate() {
+            let k = m[(col + 1 + r) * n + col];
+            if k == 0.0 {
+                continue;
+            }
+            if skip {
+                for j in (0..n).filter(|&j| x[j] != 0.0) {
+                    y[j] -= k * x[j];
+                }
+            } else {
+                for j in 0..n {
+                    y[j] -= k * x[j];
+                }
+            }
+        }
+    }
+    for i in (0..n).rev() {
+        let (up, solved) = b.split_at_mut((i + 1) * n);
+        let y = &mut up[i * n..];
+        for (c, x) in solved.chunks_exact(n).enumerate() {
+            let k = m[i * n + i + 1 + c];
+            if k == 0.0 {
+                continue;
+            }
+            for j in 0..n {
+                y[j] -= k * x[j];
+            }
+        }
+        let d = m[i * n + i];
+        for y in y {
+            *y /= d;
+        }
+    }
 }
 
 #[inline(always)]
@@ -770,6 +1043,28 @@ pub mod tests {
         let b = [3.5, -2.0];
         let x = solve_linear_system_g::<f64>(&a, &b, 2).expect("nonsingular");
         assert_eq!(x, vec![3.5, -2.0]);
+    }
+
+    /// Every column of a solve by rows has the bits of its own solve: a pivoting system, a
+    /// triangular one, zeros of either sign in the right-hand sides.
+    #[test]
+    fn a_solve_by_rows_is_the_column_solves_bit_for_bit() {
+        let pivoting = [0.0, 2.0, 1.0, 3.0, -1.0, 4.0, 2.0, 5.0, -3.0];
+        let chain = [2.0, 0.0, 0.0, -1.5, 2.5, 0.0, 0.0, -0.7, 3.0];
+        let b = [1.0, -0.0, 0.0, -4.0, -0.0, 7.0, 0.3, 0.0, -0.0];
+        for a in [pivoting, chain] {
+            let (mut lu, mut piv) = (a.to_vec(), vec![0.0; 3]);
+            assert!(lu_factor_in_place_g::<f64>(&mut lu, &mut piv, 3));
+            let mut rows = b;
+            lu_solve_rows(&lu, &piv, 3, &mut rows);
+            for j in 0..3 {
+                let mut x = [b[j], b[3 + j], b[6 + j]];
+                lu_solve_in_place_g::<f64>(&lu, &piv, 3, &mut x);
+                for i in 0..3 {
+                    assert_eq!(rows[i * 3 + j].to_bits(), x[i].to_bits(), "({i}, {j}) of {a:?}");
+                }
+            }
+        }
     }
 
     /// One factorization reused across several right-hand sides must be **bit-identical** to

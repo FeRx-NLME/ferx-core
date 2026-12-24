@@ -327,10 +327,13 @@ impl<const N: usize, B: PkNum> PkNum for DualT<N, B> {
         let d = B::from_f64(1.0) / self.v;
         self.chain(self.v.ln(), d)
     }
+    /// Flat at a non-positive argument, as on every other type (#2892), the divisor read as `1`
+    /// there. A selection, not a branch: on a recording base a branch would be a guard (#3002).
     fn sqrt(self) -> Self {
+        let zero = B::from_f64(0.0);
+        let pos = |p: B, q: B| B::select_if(crate::sens::num::BranchCmp::Gt, self.v, zero, p, q);
         let s = self.v.sqrt();
-        let d = B::from_f64(0.5) / s;
-        self.chain(s, d)
+        self.chain(s, pos(B::from_f64(0.5) / pos(s, B::from_f64(1.0)), zero))
     }
     fn pow(self, e: Self) -> Self {
         // A constant exponent (`(AGE − 40)^2`, `C^2` in `[odes]`) is the power rule in `B`,

@@ -20,8 +20,9 @@ The generator is plain Python and never runs ferx, so the data do not depend on 
 engine they test. It is deterministic given SEED, so the committed CSV is reproducible.
 
 Writes flip_flop_pop.csv next to this script (columns ID,TIME,DV,EVID,AMT,CMT,MDV): one
-dose row per subject (EVID=1, CMT=1) plus its 12 observations (EVID=0, CMT=1, the readout of
-the closed form; the ODE twin reads `central`). Prints the number of flip-flop subjects to stderr.
+dose row per subject (EVID=1, CMT=1, the depot) plus its 12 observations (EVID=0, CMT=2,
+central, as NONMEM's ADVAN2 reads them; the closed form and the ODE twin both predict
+`central`, #3621). Prints the number of flip-flop subjects to stderr.
 """
 import math
 import os
@@ -64,7 +65,7 @@ def main():
             ipred = bateman(t, cl, v, ka)
             dv = ipred * (1.0 + SIGMA_PROP * rng.gauss(0.0, 1.0))
             assert dv > 0.0, f"subject {sid}, t = {t}: non-positive DV {dv}"
-            rows.append(f"{sid},{t:g},{dv:.6g},0,.,1,0")
+            rows.append(f"{sid},{t:g},{dv:.6g},0,.,2,0")
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flip_flop_pop.csv")
     with open(out, "w") as f:
         f.write("\n".join(rows) + "\n")

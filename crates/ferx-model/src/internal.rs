@@ -8,6 +8,33 @@
 #![allow(clippy::too_many_arguments, clippy::wrong_self_convention, missing_docs)]
 #![allow(unused_imports)]
 pub use crate::column_rule::{case_twin, column_read_resolves};
+
+/// `ode::predictions::ode_walk_chz_thresholds`, the threshold walk behind the drug-driven RTTE
+/// stream (#3224), for ferx-core's tests of it.
+#[cfg(feature = "survival")]
+pub fn ode_walk_chz_thresholds(
+    ode: &OdeSpec, disposition: crate::ode::predictions::DispositionReads<'_>,
+    init_reads: crate::ode::predictions::InitReads<'_>,
+    dose_reads: crate::ode::predictions::DoseReads<'_>, subject: &crate::types::Subject,
+    chz_state: usize, threshold: f64, horizon: f64, on_cross: &mut dyn FnMut(f64) -> Option<f64>,
+) -> Result<(), String> {
+    crate::ode::predictions::ode_walk_chz_thresholds(
+        ode,
+        disposition,
+        init_reads,
+        dose_reads,
+        subject,
+        chz_state,
+        threshold,
+        horizon,
+        on_cross,
+    )
+}
+/// The CMTs of `ode`'s gap clocks (#3507), for ferx-core's tests of the `TSLE` parse.
+#[cfg(any(test, feature = "test-support"))]
+pub fn gap_clock_cmts(ode: &OdeSpec) -> Vec<usize> {
+    ode.gap_clocks().iter().map(|g| g.cmt).collect()
+}
 use crate::diagnostics::Diagnostic;
 use crate::diagnostics::EngineError;
 use crate::estimation::population_check::OutOfDomain;
@@ -433,6 +460,8 @@ pub trait CompiledModelInternal: sealed::Sealed + Sized {
     fn has_nested_levels(&self) -> bool;
     fn nested_levels(&self) -> Option<&NestedLevels>;
     fn derived_reads(&self) -> &[String];
+    fn non_gaussian_covariates(&self) -> &[String];
+    fn ode_template_name(&self) -> Option<&str>;
     fn residual_variance_for_key(
         &self, key: usize, f_pred: f64, sigma: &[f64], correlations: &[ResidualCorrelation],
         ruv_scale: f64, mult: Option<&[f64]>,
@@ -511,6 +540,12 @@ impl CompiledModelInternal for CompiledModel {
     }
     fn derived_reads(&self) -> &[String] {
         CompiledModel::derived_reads(self)
+    }
+    fn non_gaussian_covariates(&self) -> &[String] {
+        CompiledModel::non_gaussian_covariates(self)
+    }
+    fn ode_template_name(&self) -> Option<&str> {
+        CompiledModel::ode_template_name(self)
     }
     fn residual_variance_for_key(
         &self, key: usize, f_pred: f64, sigma: &[f64], correlations: &[ResidualCorrelation],
@@ -1460,6 +1495,7 @@ pub trait EtaDensityInternal: sealed::Sealed + Sized {
     fn kind(&self) -> DensityKind;
     fn is_truncated(&self) -> bool;
     fn has_margins(&self) -> bool;
+    fn diagonal_omega(&self) -> bool;
     fn local_mstep_group(&self) -> Self;
     fn normal_copula_group(etas: Vec<usize>) -> Self;
     #[cfg(any(test, feature = "test-support"))]
@@ -1485,6 +1521,9 @@ impl EtaDensityInternal for EtaDensity {
     fn has_margins(&self) -> bool {
         !self.margins.is_empty()
     }
+    fn diagonal_omega(&self) -> bool {
+        self.diagonal_omega()
+    }
     /// A density group with local η and shape indices for the M-step score.
     fn local_mstep_group(&self) -> Self {
         Self {
@@ -1494,6 +1533,7 @@ impl EtaDensityInternal for EtaDensity {
             trunc: self.trunc,
             margins: self.margins.clone(),
             log_anchors: Vec::new(),
+            family: self.family.clone(),
         }
     }
     fn normal_copula_group(etas: Vec<usize>) -> Self {
@@ -1504,11 +1544,20 @@ impl EtaDensityInternal for EtaDensity {
             shape_thetas: Vec::new(),
             trunc: None,
             log_anchors: Vec::new(),
+            family: None,
         }
     }
     #[cfg(any(test, feature = "test-support"))]
     fn test_group(kind: DensityKind, etas: Vec<usize>, shape_thetas: Vec<usize>) -> Self {
-        Self { kind, etas, shape_thetas, trunc: None, margins: Vec::new(), log_anchors: Vec::new() }
+        Self {
+            kind,
+            etas,
+            shape_thetas,
+            trunc: None,
+            margins: Vec::new(),
+            log_anchors: Vec::new(),
+            family: None,
+        }
     }
 }
 

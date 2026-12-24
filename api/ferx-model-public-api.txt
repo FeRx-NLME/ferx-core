@@ -2378,6 +2378,10 @@ pub ferx_model::types::ThetaTransform::Identity
 pub ferx_model::types::ThetaTransform::Log
 pub ferx_model::types::ThetaTransform::Logit
 pub ferx_model::types::ThetaTransform::LogitProbability
+pub enum ferx_model::types::TrustRegionHessian
+pub ferx_model::types::TrustRegionHessian::Auto
+pub ferx_model::types::TrustRegionHessian::Bhhh
+pub ferx_model::types::TrustRegionHessian::Exact
 pub enum ferx_model::types::TteRecurrence
 pub ferx_model::types::TteRecurrence::Repeated
 pub ferx_model::types::TteRecurrence::Repeated::clock: ferx_model::types::RtteClock
@@ -2444,6 +2448,7 @@ pub ferx_model::types::WarningCode::OmegaStructure
 pub ferx_model::types::WarningCode::OptimizerConfig
 pub ferx_model::types::WarningCode::OptimizerHealth
 pub ferx_model::types::WarningCode::ParameterAtRunawayGuard
+pub ferx_model::types::WarningCode::PracticallyUnidentifiable
 pub ferx_model::types::WarningCode::Simulation
 pub ferx_model::types::WarningCode::Sir
 pub ferx_model::types::WarningCode::StalledAtInit
@@ -2512,6 +2517,7 @@ pub ferx_model::types::CompiledModel::eta_densities: alloc::vec::Vec<ferx_model:
 pub ferx_model::types::CompiledModel::eta_map: alloc::vec::Vec<i32>
 pub ferx_model::types::CompiledModel::eta_names: alloc::vec::Vec<alloc::string::String>
 pub ferx_model::types::CompiledModel::eta_param_info: alloc::vec::Vec<ferx_model::types::EtaParamInfo>
+pub ferx_model::types::CompiledModel::eta_params: alloc::vec::Vec<usize>
 pub ferx_model::types::CompiledModel::frem_config: core::option::Option<ferx_model::types::FremConfig>
 pub ferx_model::types::CompiledModel::gradient_method: ferx_model::types::GradientMethod
 pub ferx_model::types::CompiledModel::has_conditional_eta_params: bool
@@ -2588,6 +2594,8 @@ pub fn ferx_model::types::CompiledModel::indiv_param_values(&self, theta: &[f64]
 pub fn ferx_model::types::CompiledModel::is_algebraic(&self) -> bool
 pub fn ferx_model::types::CompiledModel::is_ode_based(&self) -> bool
 pub fn ferx_model::types::CompiledModel::is_sde(&self) -> bool
+pub fn ferx_model::types::CompiledModel::random_effect_moves_a_dose_time(&self, subject: &ferx_model::types::Subject) -> bool
+pub fn ferx_model::types::CompiledModel::random_effect_moves_an_ode_switch(&self) -> bool
 pub fn ferx_model::types::CompiledModel::residual_var_scale(&self, eta: &[f64]) -> f64
 pub fn ferx_model::types::CompiledModel::residual_variance_at(&self, cmt: usize, f_pred: f64, sigma: &[f64]) -> f64
 pub fn ferx_model::types::CompiledModel::residual_variance_at_scaled(&self, cmt: usize, f_pred: f64, sigma: &[f64], mult: core::option::Option<&[f64]>) -> f64
@@ -2926,6 +2934,7 @@ pub ferx_model::types::FitOptions::stagnation_guard: bool
 pub ferx_model::types::FitOptions::start_sigma: f64
 pub ferx_model::types::FitOptions::steihaug_max_iters: core::option::Option<usize>
 pub ferx_model::types::FitOptions::threads: core::option::Option<usize>
+pub ferx_model::types::FitOptions::trust_region_hessian: ferx_model::types::TrustRegionHessian
 pub ferx_model::types::FitOptions::user_set_keys: alloc::vec::Vec<alloc::string::String>
 pub ferx_model::types::FitOptions::verbose: bool
 pub ferx_model::types::FitOptions::vi_avg_last: core::option::Option<usize>

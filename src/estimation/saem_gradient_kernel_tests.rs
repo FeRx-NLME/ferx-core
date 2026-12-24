@@ -14,8 +14,9 @@
 //! depend on its metric.
 
 use super::{
-    nuts_step, preconditioned_hmc_step, EtaPotential, GradStep, MhScratch, HMC_EPS_GAIN,
-    HMC_EPS_HI, HMC_EPS_INIT, HMC_EPS_LO, HMC_MAX_LEAPFROG, HMC_TARGET_ACCEPT, MALA_TARGET_ACCEPT,
+    nuts_step, preconditioned_hmc_step, saem_sampler_summary_for, EtaPotential, GradStep,
+    MhScratch, HMC_EPS_GAIN, HMC_EPS_HI, HMC_EPS_INIT, HMC_EPS_LO, HMC_MAX_LEAPFROG,
+    HMC_TARGET_ACCEPT, MALA_TARGET_ACCEPT,
 };
 use crate::parser::model_parser::parse_model_string;
 use crate::types::*;
@@ -407,7 +408,7 @@ fn the_fused_iov_value_is_the_native_iov_nll() {
         let native = pot.value(&x);
         let (_, fused) = pot.grad(&x, true).expect("served");
         // The AD pass itself scores it (no silent fallback to the native objective).
-        let mut direct = None;
+        let mut direct = crate::estimation::inner_optimizer::PassExtras::default();
         crate::estimation::inner_optimizer::analytic_eta_nll_value_gradient_iov(
             &model,
             &s,
@@ -421,10 +422,77 @@ fn the_fused_iov_value_is_the_native_iov_nll() {
             Some(&mut direct),
         )
         .expect("served");
-        assert_eq!(direct, Some(fused), "at {x:?}: the potential reads the fused value");
+        assert_eq!(direct.value, Some(fused), "at {x:?}: the potential reads the fused value");
         assert!(
             (fused - native).abs() <= 1e-12 * native.abs().max(1.0),
             "at {x:?}: fused {fused} vs native {native}"
         );
     }
+}
+
+/// Where the leapfrog cap binds, HMC steps at the adapted size and stops short of its time; it
+/// does not stretch the step to `T / max_leapfrog` (#2986 review).
+///
+/// Mutation: `eps_eff = t / n`.
+#[test]
+fn a_capped_trajectory_keeps_the_adapted_step() {
+    let model = parse_model_string(MODEL).expect("parses");
+    let s = subject();
+    let p = &model.default_params;
+    let mut scratch = MhScratch::default();
+    scratch.begin_subject(&model, &s, &p.theta, model.n_eta);
+    let sigma = &p.sigma.values;
+    let n = model.n_eta;
+    let mut pot = EtaPotential::new(
+        &model,
+        &s,
+        &p.theta,
+        &p.omega,
+        sigma,
+        None,
+        None,
+        &mut scratch,
+        n,
+        false,
+    );
+    let mut rng = StdRng::seed_from_u64(7);
+    let (eps, cap) = (1e-6, 8);
+    let start = vec![0.1; n];
+    let mut moved = 0;
+    for _ in 0..20 {
+        let mut x = start.clone();
+        let nll = pot.value(&x);
+        let l = &p.omega.chol;
+        let g =
+            preconditioned_hmc_step(&mut x, nll, l, eps, cap, None, &mut None, &mut pot, &mut rng)
+                .expect("served");
+        assert_eq!(g.n_leapfrog, cap);
+        let far = x.iter().zip(&start).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max); // nan-ok: asserted finite below
+        assert!(x.iter().all(|v| v.is_finite()));
+        // `cap · eps` of whitened time at a standard-normal momentum; a stretched step moves ~0.1.
+        assert!(far < 1e-3, "moved {far:e}");
+        moved += usize::from(far > 0.0);
+    }
+    assert!(moved > 0, "no transition was accepted");
+}
+
+/// The startup banner names the kernels that run, not the random walk (#2986 review).
+#[test]
+fn the_banner_names_the_schedule() {
+    let model = parse_model_string(MODEL).expect("parses");
+    let pop = Population {
+        subjects: vec![subject()],
+        covariate_names: Vec::new(),
+        dv_column: "DV".into(),
+        input_columns: Vec::new(),
+        exclusions: None,
+        warnings: Vec::new(),
+    };
+    let mut o = FitOptions::default();
+    let banner = |o: &FitOptions| saem_sampler_summary_for(&model, &pop, o);
+    assert!(banner(&o).starts_with("hmc 1, "), "{}", banner(&o));
+    o.saem_kernel = crate::types::SaemKernel::Mala;
+    assert!(banner(&o).starts_with("mala 3, "), "{}", banner(&o));
+    o.saem_kernel = crate::types::SaemKernel::RandomWalk;
+    assert!(banner(&o).starts_with("Metropolis-Hastings"), "{}", banner(&o));
 }

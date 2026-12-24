@@ -62,6 +62,7 @@ fn profile_enabled() -> bool {
 
 /// Print the accumulated f64-prediction profile (no-op unless `FERX_PROFILE=1`).
 pub fn profile_report() {
+    crate::parser::model_parser::rhs_regcode::kernel_jit::reach::report();
     if !profile_enabled() {
         return;
     }

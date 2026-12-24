@@ -463,11 +463,11 @@ pub mod types {
         SaemGradientKernelStats, SaemKernel, SaemMstepSolver, SaemObjective, SaemOfv,
         ScaleAdaptation, ScaleFn, ScalingSpec, SigmaType, SigmaVector, SimOutcome, SimulationSpec,
         SirScale, StartRecord, StatusReason, Subject, SubjectResult, ThetaBlocks, ThetaTransform,
-        TvFn, TypicalStatistic, TypicalValue, ViEtaGrad, ViFamily, ViFinalOfv, ViKl, ViOmegaUpdate,
-        ViResult, ViSigmaUpdate, WarningCode, WarningEntry, WarningSeverity, BOBYQA_MAX_DIM,
-        COV_HESSIAN_MAX_DIM, MAX_PK_PARAMS, PK_IDX_CL, PK_IDX_CV2, PK_IDX_F, PK_IDX_KA,
-        PK_IDX_LAGTIME, PK_IDX_MAT, PK_IDX_MTT, PK_IDX_N, PK_IDX_Q, PK_IDX_Q3, PK_IDX_V, PK_IDX_V2,
-        PK_IDX_V3,
+        TrustRegionHessian, TvFn, TypicalStatistic, TypicalValue, ViEtaGrad, ViFamily, ViFinalOfv,
+        ViKl, ViOmegaUpdate, ViResult, ViSigmaUpdate, WarningCode, WarningEntry, WarningSeverity,
+        BOBYQA_MAX_DIM, COV_HESSIAN_MAX_DIM, MAX_PK_PARAMS, PK_IDX_CL, PK_IDX_CV2, PK_IDX_F,
+        PK_IDX_KA, PK_IDX_LAGTIME, PK_IDX_MAT, PK_IDX_MTT, PK_IDX_N, PK_IDX_Q, PK_IDX_Q3, PK_IDX_V,
+        PK_IDX_V2, PK_IDX_V3,
     };
     #[cfg(feature = "survival")]
     pub use ferx_model::types::{

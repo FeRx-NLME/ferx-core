@@ -1,16 +1,19 @@
 name: Deploy Docs
 
+# A push to `release-*` renders the site, so a broken page on a release branch fails
+# here, but only `main` deploys (#3616): the published site is `main`'s.
 on:
   push:
-    branches: [main]
+    branches: [main, 'release-*']
     paths:
       - 'docs/**'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 
-# Allow one concurrent deployment
+# One run per branch at a time. Per ref, so a release-branch build cannot cancel a
+# deploy from `main`.
 concurrency:
-  group: pages
+  group: pages-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -28,6 +31,7 @@ jobs:
         run: quarto render docs
 
       - name: Deploy to gh-pages
+        if: github.ref == 'refs/heads/main'
         uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}

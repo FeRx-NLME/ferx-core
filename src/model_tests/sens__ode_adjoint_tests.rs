@@ -707,7 +707,30 @@ fn fd_oracle_at(
     let eta = ebe_for(model, s, params, ORACLE_EBE_TOL.get(), interaction);
     let adj = subject_adjoint_packed_gradient(model, s, params, &x, eta.as_slice(), interaction)
         .expect("subject must be in adjoint scope");
+    let worst = whole_kernel_gap(&adj, || {
+        subject_adjoint_packed_gradient(model, s, params, &x, eta.as_slice(), interaction)
+    });
+    eprintln!("closed-form against recorded matrix algebra: {worst:.2e}");
+    assert!(worst < WHOLE_KERNEL_TOL, "closed form against the recorded kernel: {worst:.2e}");
     (fd_gap(oracle, s, params, &adj, interaction, 1e-3), eta)
+}
+
+const WHOLE_KERNEL_TOL: f64 = 1e-9;
+
+/// Worst gap, relative to the gradient's largest entry, between `closed` and the gradient `g`
+/// computes with the objective recorded whole (`WHOLE_KERNEL`: the matrix algebra on the plan
+/// too, its reverse the oracle of `ode_adjoint_objective`'s closed forms).
+fn whole_kernel_gap(closed: &[f64], g: impl Fn() -> Option<Vec<f64>>) -> f64 {
+    use ferx_model::sens::ode_provider::adjoint::objective_plan::WHOLE_KERNEL;
+    WHOLE_KERNEL.with(|c| c.set(true));
+    let whole = g();
+    WHOLE_KERNEL.with(|c| c.set(false));
+    let whole = whole.expect("the recorded kernel serves what the closed form does");
+    assert_eq!(closed.len(), whole.len());
+    assert!(closed.iter().chain(&whole).all(|v| v.is_finite()));
+    let scale = whole.iter().fold(0.0f64, |m, v| m.max(v.abs())); // nan-ok: asserted finite above
+    let gaps = closed.iter().zip(&whole).map(|(a, b)| (a - b).abs());
+    gaps.fold(0.0f64, f64::max) / scale // nan-ok: both sides asserted finite above
 }
 
 /// Worst relative gap `|adj − FD|/(1 + |FD|)` between `adj` and the reconverged-FD gradient at
@@ -1131,6 +1154,38 @@ fn kernel_iiv_on_ruv_matches_reconverged_fd() {
     let worst = parity(&model, &s);
     // Measured 1.4e-7 vs reconverged FD (Richardson, EBE re-solved per point); 5× headroom.
     assert!(worst < 7e-7, "worst relative difference {worst:.2e}");
+}
+
+/// `iiv_on_ruv` on the effect that also drives CL: its `G` column is live, and FOCEI's `c̃` keeps
+/// its 2 there (`foce_subject_nll_interaction`) whatever the effect does to the prediction, so
+/// neither `(∂V/∂f / V)·G_r` in `H̃`'s own-variance terms. The closed-form/recorded gap cannot see
+/// this (both read `focei_row_parts`): the reconverged FD of production does.
+#[test]
+fn a_ruv_effect_that_moves_the_prediction_matches_reconverged_fd() {
+    let src = TWO_CPT_ODE_RUV
+        .replace("  omega ETA_RUV ~ 0.10\n", "")
+        .replace("iiv_on_ruv = ETA_RUV", "iiv_on_ruv = ETA_CL");
+    let mut model = tight(parse_model_string(&src).unwrap());
+    assert_eq!(model.residual_error_eta, Some(0));
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+    ];
+    let mut s = subject(&model, doses, &TIMES, &[0.1, -0.05]);
+    for censored in [false, true] {
+        if censored {
+            model.bloq_method = crate::types::BloqMethod::M3;
+            s = censor(s, &[0, 8]);
+        }
+        let focei = parity(&model, &s);
+        let laplace = fd_oracle_agq(&model, &s, 1, true);
+        let agq = fd_oracle_agq(&model, &s, 3, false);
+        eprintln!("shared effect, censored {censored}: {focei:.1e} {laplace:.1e} {agq:.1e}");
+        for worst in [focei, laplace, agq] {
+            // Measured worst 2.4e-9 (FOCEI, censored), 1.1e-11 on the quadrature anchors.
+            assert!(worst < 2.5e-8, "censored {censored}: {worst:.2e}");
+        }
+    }
 }
 
 #[test]
@@ -1798,7 +1853,7 @@ fn ode_dose_diary_on_the_event_walk_matches_reconverged_fd() {
 
 /// An estimated lag and a clearance that both read `X`, on the ODE and closed-form walks;
 /// under `iov` the lag also carries a κ.
-fn addl_lag_src(ode: bool, iov: bool) -> String {
+pub(super) fn addl_lag_src(ode: bool, iov: bool) -> String {
     let structural = if ode {
         "  ode(states=[depot, central])\n[odes]\n  d/dt(depot) = -KA * depot\n  \
          d/dt(central) = KA * depot - (CL/V) * central\n[scaling]\n  y = central / V\n"
@@ -1828,7 +1883,7 @@ fn addl_lag_src(ode: bool, iov: bool) -> String {
 /// so that only an occasion separates the two records (the IOV walk's static branch);
 /// under IOV the dose rows sit on occasions 1 and 2, the implied one on its governing
 /// record's.
-fn addl_implied_lag_subject(model: &CompiledModel, tv: bool) -> Subject {
+pub(super) fn addl_implied_lag_subject(model: &CompiledModel, tv: bool) -> Subject {
     let mut implied = DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0);
     *implied.implied_mut() =
         Some(crate::types::ImpliedDose { parent: 0, param_time: 13.0, gov_time: 13.0 });
@@ -2746,6 +2801,65 @@ fn dense_subject(model: &CompiledModel) -> Subject {
     let mut s = subject(model, doses, &times, &[0.1, -0.15]);
     s.obs_rgroup = vec![1, 1, 1, 1, 2, 2, 2, 2];
     s
+}
+
+/// A magnitude reading `sqrt(IPRED)` at a pre-dose prediction of 0, residuals independent and
+/// correlated: the slope reads 0 there (`DualT::sqrt`, the rule of every type, #2892), so the
+/// objective is finite, equal to its limit as that prediction goes to 0, and the exact gradient is
+/// served. The marginal of correlated rows leaves out a row no random effect moves, whatever its
+/// magnitude's slope. Mutations: the literal `0.5/√0` -> no gradient; keep that row -> the `1e20`
+/// sentinel at `exp(-2/IPRED)`.
+#[test]
+fn a_sqrt_magnitude_at_a_zero_prediction_keeps_the_objective_and_its_gradient() {
+    let ar1 = "  correlation ar1(RHO) by ARM\n";
+    let sqrt = "1 + 0.3*sqrt(IPRED)";
+    for (corr, magnitude) in [("", sqrt), (ar1, sqrt), (ar1, "1 + exp(-2/IPRED)")] {
+        let src = dense_src(corr, false)
+            .replace("  sigma PROP_ERR ~ 0.15 (sd)\n", "")
+            .replace("combined(PROP_ERR, ADD_ERR)", &format!("additive(ADD_ERR * ({magnitude}))"));
+        let m = parse_model_string(&src).unwrap();
+        let dose = vec![DoseEvent::new(1.0, 100.0, 1, 0.0, false, 0.0)];
+        let mut s = subject(&m, dose, &[0.5, 1.5, 3.0, 6.5], &[0.1, -0.15]);
+        s.obs_rgroup = vec![1; 4];
+        s.observations[0] = 0.1;
+        let p = moved_params(&m);
+        let eta = nalgebra::DVector::from_vec(vec![0.1, -0.05]);
+        let mut f = crate::pk::compute_predictions_with_tv(&m, &s, &p.theta, eta.as_slice());
+        assert_eq!(f[0], 0.0, "premise: a pre-dose row");
+        let mut g = DMatrix::from_fn(4, 2, |j, k| f[j] * (0.1 * j as f64 - 0.7 * k as f64));
+        g.row_mut(0).fill(0.0);
+        let mut at = |f0: f64| {
+            f[0] = f0;
+            crate::stats::likelihood::foce_subject_nll_cov_at(
+                &m,
+                &s,
+                &p.theta,
+                &eta,
+                &g,
+                &p.omega,
+                &p.sigma.values,
+                m.residual_cov_at(&p),
+                true,
+                Some(&f),
+            )
+        };
+        // The magnitude is `1 + 0.3·√f₀`, so the gap falls with `√f₀`: 4.5e-11 at worst here.
+        let (zero, limit) = (at(0.0), at(1e-20));
+        assert!(limit.abs() < 1e6 && (zero - limit).abs() < 1e-9, "{corr:?}: {zero} vs {limit}");
+        // `exp(-2/IPRED)` has no defined slope at 0: no exact FOCEI gradient.
+        if magnitude != sqrt {
+            continue;
+        }
+        let x = pack_params(&p);
+        for interaction in [true, false] {
+            let eta = ebe_for(&m, &s, &p, 1e-12, interaction);
+            let g = subject_adjoint_packed_gradient(&m, &s, &p, &x, eta.as_slice(), interaction)
+                .unwrap_or_else(|| panic!("{corr:?} interaction={interaction}: not served"));
+            let gap = fd_gap(&m, &s, &p, &g, interaction, 1e-3);
+            // Worst measured 4.1e-9.
+            assert!(gap < 1e-7, "{corr:?} interaction={interaction}: {gap:e}");
+        }
+    }
 }
 
 #[test]
@@ -3794,6 +3908,63 @@ pub(super) fn iov_subject(model: &CompiledModel) -> Subject {
     s
 }
 
+/// An infusion recorded in occasion 1 that starts, through its lag, in occasion 2, its modelled
+/// duration carrying a κ: the segment it runs in takes occasion 2's parameters, and only the
+/// infusion's rate and end carry occasion 1's κ on the duration. Measured 3.0e-10
+/// against reconverged differences.
+#[test]
+fn an_infusion_from_an_earlier_occasion_keeps_that_occasions_direction() {
+    let model = tight(
+        parse_model_string(
+            r#"
+[parameters]
+  theta TVVM(20.0, 0.1, 500.0)
+  theta TVD(3.0, 0.1, 50.0)
+  theta TVLAG(1.5, 0.1, 5.0)
+  omega ETA_VM ~ 0.09
+  kappa KAPPA_D ~ 0.04
+  sigma ADD ~ 0.5 (sd)
+[individual_parameters]
+  VM = TVVM * exp(ETA_VM)
+  D1 = TVD * exp(KAPPA_D)
+  LAGTIME = TVLAG
+[structural_model]
+  ode(states=[central])
+[odes]
+  init(central) = 40
+  d/dt(central) = -VM * central / (50 + central)
+[scaling]
+  y = central / 10
+[error_model]
+  DV ~ additive(ADD)
+[fit_options]
+  iov_column = OCC
+"#,
+        )
+        .unwrap(),
+    );
+    let doses = vec![DoseEvent::modeled(
+        11.5,
+        100.0,
+        1,
+        false,
+        0.0,
+        crate::types::RateMode::ModeledDuration,
+    )];
+    let mut s = subject_shell(doses, &[1.0, 4.0, 9.0, 12.2, 14.0, 15.5, 17.0, 20.0]);
+    s.occasions = vec![1, 1, 1, 2, 2, 2, 2, 2];
+    s.dose_occasions = vec![1];
+    let kappas = [vec![0.1], vec![-0.08]];
+    let preds = crate::pk::predict_iov(&model, &s, &model.default_params.theta, &[0.1], &kappas);
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p + 0.3 * (1.7 * j as f64).sin()).collect();
+    for interaction in [true, false] {
+        let worst = iov_parity(&model, &s, interaction);
+        eprintln!("infusion from an earlier occasion, interaction={interaction}: {worst:.2e}");
+        assert!(worst < 1e-8, "interaction={interaction}: {worst:.2e}");
+    }
+}
+
 pub(super) fn iov_parity(model: &CompiledModel, s: &Subject, interaction: bool) -> f64 {
     assert!(model.n_kappa > 0 && s.occasions.iter().any(|&o| o > 0), "an IOV fixture");
     fd_oracle(model, s, interaction)
@@ -3876,6 +4047,72 @@ fn transit_flip_flop_outer_gradient_matches_reconverged_fd() {
 /// static, 3.1e-10 on the walk (macOS arm64), the Richardson FD floor; ~10x headroom.
 const TRANSIT_FLIP_FLOP_FD_TOL: f64 = 3e-8;
 
+/// The #3619 model: 2-cpt transit with `n` fixed and `MTT` estimated, κ on `CL` (the absorption
+/// walk). `KTR = 4/MTT ≈ 3.6` at [`moved_params`] is far above both macro-rates, so each takes
+/// the tilting product, whose `P(n+1, (KTR − k)t)` is a recorded `GammaP` primitive.
+const TRANSIT_IOV_GAMMA: &str = "[parameters]\n  theta TVCL(5.0, 0.1, 100.0)\n  \
+    theta TVV1(50.0, 5.0, 500.0)\n  theta TVQ(10.0, 0.5, 200.0)\n  \
+    theta TVV2(100.0, 5.0, 1000.0)\n  theta TVMTT(1.0, 0.05, 24.0)\n  theta TVN(3) FIX\n  \
+    omega ETA_CL ~ 0.09\n  omega ETA_V1 ~ 0.09\n  kappa KAPPA_CL ~ 0.04\n  \
+    sigma PROP_ERR ~ 0.15 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL + KAPPA_CL)\n  \
+    V1 = TVV1 * exp(ETA_V1)\n  Q = TVQ\n  V2 = TVV2\n  MTT = TVMTT\n  NTR = TVN\n\
+    [structural_model]\n  pk two_cpt_transit(cl=CL, v1=V1, q=Q, v2=V2, n=NTR, mtt=MTT)\n\
+    [error_model]\n  DV ~ proportional(PROP_ERR)\n[fit_options]\n  iov_column = OCC\n";
+
+/// [`TRANSIT_IOV_GAMMA`]'s absorption as an inverse Gaussian (`MAT`, `CV²` estimated), whose
+/// closed form reads `Φ` through `Q(½, ·)`: the same `GammaPq` primitive.
+const IG_IOV: &str = "[parameters]\n  theta TVCL(5.0, 0.1, 100.0)\n  \
+    theta TVV1(50.0, 5.0, 500.0)\n  theta TVQ(10.0, 0.5, 200.0)\n  \
+    theta TVV2(100.0, 5.0, 1000.0)\n  theta TVMTT(1.0, 0.05, 24.0)\n  \
+    theta TVCV2(0.25, 0.01, 2.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_V1 ~ 0.09\n  \
+    kappa KAPPA_CL ~ 0.04\n  sigma PROP_ERR ~ 0.15 (sd)\n[individual_parameters]\n  \
+    CL = TVCL * exp(ETA_CL + KAPPA_CL)\n  V1 = TVV1 * exp(ETA_V1)\n  Q = TVQ\n  V2 = TVV2\n  \
+    MTT = TVMTT\n  CV2 = TVCV2\n[structural_model]\n  \
+    pk two_cpt_ig(cl=CL, v1=V1, q=Q, v2=V2, mat=MTT, cv2=CV2)\n[error_model]\n  \
+    DV ~ proportional(PROP_ERR)\n[fit_options]\n  iov_column = OCC\n";
+
+/// #3619 step 0: the Laplace covariance Hessian of an IOV subject whose closed form records the
+/// `GammaPq` / `TransitSeries` primitives, against the reconverged FD of the exact gradient.
+/// Laplace's forward over reverse at its second-order layout reads those primitives' partials of
+/// order 4, which were `NaN` past order 3: the analytic R-matrix failed for every subject, and
+/// the covariance step fell back to the FD stencil. `hessian_gaps_for` expects the Hessian
+/// served, so a `NaN` partial anywhere in the plan fails the cell. Cells: transit on the tilting
+/// product (`GammaP`, `n` fixed: its order-4 `a`-partial is read times a zero tangent), transit
+/// in flip-flop (`TransitSeries` for `α`, `n` estimated), and IG (`GammaQ(½, ·)`).
+///
+/// Per PR only the flip-flop cell: its `n` is estimated, so it alone reads `GammaP`'s `(2,2)`
+/// and `(1,3)` partials with a nonzero weight. No cell reads `(3,1)` or `(4,0)` with weight, of
+/// `GammaP` or of the series: that needs an η on `n`. Only the `special` tests guard those two,
+/// and `gamma_shim_serves_the_partial_it_names` the table's entries for them. Local debug run
+/// (macOS arm64): 3.5 s per PR, 15.8 s for all three cells.
+#[test]
+fn laplace_cov_hessian_of_transit_and_ig_iov_matches_reconverged_fd() {
+    let laplace = Objective::Agq { n_agq: 1, exact: true };
+    let cases = vec![
+        ("transit, tilting product", TRANSIT_IOV_GAMMA.to_string()),
+        ("transit, flip-flop", transit_flip_flop_src(true)),
+        ("IG", IG_IOV.to_string()),
+    ];
+    let mut worst = (0.0f64, "");
+    for (label, src) in oracle_cells(cases, &[1]) {
+        let model = parse_model_string(&src).unwrap();
+        let s = iov_subject(&model);
+        let (fd, _) = hessian_gaps_for(&model, &s, laplace);
+        eprintln!("#3619 {label}: Laplace R-matrix vs reconverged FD {fd:.2e}");
+        assert!(fd.is_finite(), "{label}: {fd}");
+        if fd > worst.0 {
+            worst = (fd, label);
+        }
+    }
+    assert!(worst.0 < LAPLACE_TRANSIT_IG_HESSIAN_TOL, "worst {:.2e} on {}", worst.0, worst.1);
+}
+
+/// [`laplace_cov_hessian_of_transit_and_ig_iov_matches_reconverged_fd`]'s bound: measured
+/// 1.2e-10 (tilting product), 4.1e-9 (flip-flop), 1.2e-10 (IG) on macOS arm64, the Richardson
+/// floor; ~10x headroom on the flip-flop cell, which sets it. A wrong order-4 partial (the old
+/// `gamma_shim` fallback, every one read as `P`'s `∂⁴/∂a⁴`) moved them to 6e-3, 2.4e-1 and 2.5.
+const LAPLACE_TRANSIT_IG_HESSIAN_TOL: f64 = 4e-8;
+
 #[test]
 fn iov_focei_adjoint_matches_reconverged_fd() {
     let model = tight(parse_model_string(ODE_IOV).unwrap());
@@ -3901,6 +4138,7 @@ fn iov_foce_adjoint_matches_reconverged_fd() {
 #[cfg(feature = "survival")]
 #[test]
 fn the_iov_outer_gradient_is_exact_with_a_non_gaussian_term() {
+    // The hazard reads two effects no Ω block joins: `∇²q` alone fills their entry of `H̃`.
     use crate::types::{EventType, ObsRecord};
     let src = ODE_IOV
         .replace(
@@ -3910,7 +4148,7 @@ fn the_iov_outer_gradient_is_exact_with_a_non_gaussian_term() {
         .replace(
             "[fit_options]",
             "[event_model]\n  cmt    = 3\n  family = exponential\n  \
-             scale  = TVLAM * exp(0.5 * ETA_CL)\n[fit_options]",
+             scale  = TVLAM * exp(0.5 * ETA_CL + 0.3 * ETA_V)\n[fit_options]",
         );
     let model = tight(parse_model_string(&src).unwrap());
     assert!(model.n_kappa > 0 && model.has_tte());
@@ -4738,6 +4976,185 @@ fn runtime_declined_subject_is_served_exactly(n_agq: usize) {
 
 const SERVED_TOL: f64 = 1e-2;
 
+/// The grid runs through the streaming loop, every node's forward and reverse in turn with the
+/// running log-sum-exp maximum moving under the accumulated adjoints: one reverse per node (the
+/// counter proves the loop ran, so the gradient test below cannot pass through another path),
+/// and the gradient is the reconverged-FD oracle's, under both anchors on both engines.
+/// Mutations: skipping the rescale of the accumulators when the maximum moves, or weighting a
+/// node by its `e^{t}` without the running maximum, fail the FD bound.
+#[test]
+fn agq_grid_streams_through_the_node_loop_to_the_fd_gradient() {
+    use ferx_model::sens::ode_provider::adjoint::agq_node_reverses;
+    for src in [ONE_CPT_ORAL, ONE_CPT_ORAL_ODE] {
+        let one = parse_model_string(src).unwrap();
+        let s = subject(
+            &one,
+            vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+            ],
+            &TIMES,
+            &[0.1, -0.05, 0.2],
+        );
+        let params = &one.default_params;
+        let x = pack_params(params);
+        let eta = ebe_for(&one, &s, params, 1e-12, true);
+        for exact in [false, true] {
+            let before = agq_node_reverses();
+            let obj = Objective::Agq { n_agq: 3, exact };
+            let g = subject_adjoint_gradient(&one, &s, params, &x, eta.as_slice(), obj)
+                .expect("served");
+            let nodes = 3usize.pow(eta.len() as u32);
+            assert_eq!(agq_node_reverses() - before, nodes, "exact = {exact}: one reverse a node");
+            assert!(g.iter().all(|v| v.is_finite()) && g.iter().any(|v| *v != 0.0));
+            let worst = fd_oracle_agq(&one, &s, 3, exact);
+            assert!(worst < 6e-7, "exact = {exact}: {worst:.2e}");
+        }
+    }
+}
+
+/// The objective the score pass's plan scores (`ModeOut::objective`, which `agq_subject_evaluate`
+/// takes in place of re-walking the grid) is production's standalone objective at the `η` the pass
+/// scored: at the mode, off it (the gradient served at a mode-response-free `held` pass or not),
+/// and where the exact `H` is indefinite, so the anchor falls back (jitter, then `Ω⁻¹`) the same
+/// way in the kernel and in `agq_proposal`. The fixture proves each regime was reached.
+/// Mutation: taking the plan's `A` without `½ log|H_a|` of the fallback factor, or over only the
+/// nodes the value path keeps, moves a case by far more than the bound.
+#[test]
+fn the_plans_objective_is_the_repredicted_one_off_the_mode_held_and_with_an_indefinite_h() {
+    let (mut off_mode, mut indefinite, mut held_served, mut worst) = (0, 0, 0, 0.0f64);
+    for src in [ONE_CPT_ORAL, ONE_CPT_ORAL_ODE] {
+        let one = parse_model_string(src).unwrap();
+        let s = subject(
+            &one,
+            vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+            ],
+            &TIMES,
+            &[0.1, -0.05, 0.2],
+        );
+        let params = &one.default_params;
+        let x = pack_params(params);
+        let pt = PackedPoint::new(params, &x).expect("packed point");
+        let ebe = ebe_for(&one, &s, params, 1e-12, true);
+        let shifts: [[f64; 3]; 5] =
+            [[0.0; 3], [0.3, -0.2, 0.25], [1.5, -1.2, 1.0], [-2.0, 1.8, -1.5], [3.0, 3.0, -3.0]];
+        for shift in shifts {
+            let eta: Vec<f64> = ebe.iter().zip(shift).map(|(e, d)| e + d).collect();
+            // Whether the exact inner Hessian here is positive definite.
+            let jets = canonical_jets(&one, &s, None, &params.theta, None, &eta).expect("jets");
+            let (f, g) = jets.f_g();
+            let q: Vec<Vec<f64>> = (0..jets.rows()).map(|j| jets.row_q(j).to_vec()).collect();
+            let ctx = crate::sens::focei_kernel::LikCtx::new(&one, &s, params);
+            let p = crate::sens::focei_kernel::ParT::of(&one, &s, params);
+            let Some(h) =
+                crate::sens::focei_kernel::inner_hessian_generic(&ctx, &f, &g, &q, &eta, &p)
+            else {
+                continue;
+            };
+            let h = DMatrix::from_fn(eta.len(), eta.len(), |a, b| h[a][b]);
+            let indef = h.clone().cholesky().is_none();
+            for exact in [false, true] {
+                for held in [false, true] {
+                    let mut out = ModeOut { want_hessian: exact, ..ModeOut::default() };
+                    let obj = Objective::Agq { n_agq: 3, exact };
+                    let Some(_) = adjoint_gradient(&one, &s, &pt, &eta, obj, held, Some(&mut out))
+                    else {
+                        continue;
+                    };
+                    let Some(plan) = out.objective else { continue };
+                    let at = out.eta_polished.clone().unwrap_or_else(|| eta.clone());
+                    let want = agq_prod(&one, &s, params, &at, 3, exact);
+                    if !(want.is_finite() && want < 1e19) {
+                        continue;
+                    }
+                    let rel = (plan - want).abs() / (1.0 + want.abs());
+                    assert!(
+                        rel < 1e-9,
+                        "{shift:?} exact={exact} held={held} indef={indef}: {plan} vs {want}"
+                    );
+                    assert!(rel.is_finite());
+                    worst = worst.max(rel);
+                    if shift != [0.0; 3] {
+                        off_mode += 1;
+                    }
+                    if indef && exact {
+                        indefinite += 1;
+                    }
+                    if held && at == eta {
+                        held_served += 1;
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("plan vs re-predicted: worst rel {worst:.3e}; off-mode {off_mode}, indefinite-H {indefinite}, held {held_served}");
+    assert!(off_mode > 0 && indefinite > 0 && held_served > 0, "a regime was never reached");
+}
+
+/// The fused outer-loop evaluation takes each subject's value from the score pass's plan (its
+/// nodes are predicted once), not from `agq_terms`' second walk of the grid. At the EBE, under
+/// both anchors and on both engines, that value is production's standalone objective
+/// (`agq_subject_objective_anchored`, which re-predicts every node) to round-off.
+#[test]
+fn the_fused_agq_value_is_the_plans_objective() {
+    use crate::types::{EstimationMethod, FitOptions, HessianAnchor, Population};
+    let mut worst = 0.0f64;
+    for src in [ONE_CPT_ORAL, ONE_CPT_ORAL_ODE] {
+        let one = parse_model_string(src).unwrap();
+        let s = subject(
+            &one,
+            vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+            ],
+            &TIMES,
+            &[0.1, -0.05, 0.2],
+        );
+        let params = &one.default_params;
+        let x = pack_params(params);
+        let population = Population {
+            subjects: vec![s.clone()],
+            covariate_names: Vec::new(),
+            dv_column: "DV".into(),
+            input_columns: Vec::new(),
+            exclusions: None,
+            warnings: Vec::new(),
+        };
+        let eta = ebe_for(&one, &s, params, 1e-12, true);
+        let bounds = crate::estimation::parameterization::compute_bounds(params);
+        for (anchor, exact) in [(HessianAnchor::GaussNewton, false), (HessianAnchor::Exact, true)] {
+            // The score pass's anchor is the options' (`hessian_anchor`): FOCEI's is Gauss-Newton.
+            let method = if exact { EstimationMethod::Laplace } else { EstimationMethod::FoceI };
+            let options = FitOptions { method, n_agq: 3, ..FitOptions::default() };
+            assert_eq!(options.hessian_anchor(), anchor);
+            let fused = crate::estimation::agq::agq_population_evaluate(
+                &one,
+                &population,
+                params,
+                params,
+                &x,
+                &[eta.clone()],
+                &[Vec::new()],
+                &bounds,
+                &options,
+                3,
+                anchor,
+                false,
+                None,
+            );
+            let standalone = agq_prod(&one, &s, params, eta.as_slice(), 3, exact);
+            assert!(standalone.is_finite() && standalone < 1e19);
+            let rel = (fused.nll - standalone).abs() / (1.0 + standalone.abs());
+            assert!(rel.is_finite());
+            worst = worst.max(rel);
+            assert!(rel < 1e-9, "exact = {exact}: {} vs {standalone}: {rel:.2e}", fused.nll);
+        }
+    }
+    eprintln!("fused vs standalone AGQ value, worst rel {worst:.3e}");
+}
+
 /// #2713: a FOCEI gradient declined at its mode system says so. Off the mode, on a grid
 /// point where the exact `H` is indefinite (`laplace_serves_the_prior_precision_anchor_fallback`'s
 /// search), `mode_solve` declines and the pass sets `mode_system_declined`, with the mode
@@ -4829,15 +5246,12 @@ pub(super) fn fd_oracle_agq(model: &CompiledModel, s: &Subject, n_agq: usize, ex
     let params = moved_params(model);
     let x = pack_params(&params);
     let eta = ebe_for(model, s, &params, 1e-12, true);
-    let adj = subject_adjoint_gradient(
-        model,
-        s,
-        &params,
-        &x,
-        eta.as_slice(),
-        Objective::Agq { n_agq, exact },
-    )
-    .expect("subject must be in adjoint scope");
+    let objective = Objective::Agq { n_agq, exact };
+    let go = || subject_adjoint_gradient(model, s, &params, &x, eta.as_slice(), objective);
+    let adj = go().expect("subject must be in adjoint scope");
+    let gap = whole_kernel_gap(&adj, go);
+    eprintln!("closed-form against recorded matrix algebra: {gap:.2e}");
+    assert!(gap < WHOLE_KERNEL_TOL, "closed form against the recorded kernel: {gap:.2e}");
     let f_at = |xv: &[f64]| {
         let p = crate::estimation::parameterization::unpack_params(xv, &params);
         let e = ebe_for(model, s, &p, 1e-12, true);
@@ -4912,10 +5326,10 @@ fn dropped_node_parity(model: &CompiledModel, etas: &[f64]) -> f64 {
 /// subject is served exactly, not declined to finite differences. `CL = 16*TVCL*e^eta*(c -
 /// eta^3)^(1/2)` (the parser's `sqrt` clamps at 0; `^` does not) is `NaN` for `eta_CL^3 > c`,
 /// `c = 0.008`: the mode `eta_CL ~ 0.01` and the lower nodes are finite, and 9 of the 27 nodes
-/// (the upper `eta_CL` third) are not. Those nodes' forwards record, with `NaN` predictions,
-/// so the first gradient does not form and the retry over the 18 live nodes serves it.
-/// Mutations: never retrying (`return None` after the first run), or keeping every node in
-/// the retry, each kill it.
+/// (the upper `eta_CL` third) are not. Those nodes' predictions are `NaN`, so the node
+/// loop leaves them out and the 18 live nodes serve it.
+/// Mutations: declining the subject at a node whose term cannot be formed, or running such a
+/// node's reverse, each kill it.
 #[test]
 fn a_quadrature_node_with_nan_predictions_is_dropped_not_declined() {
     let src = ONE_CPT_ORAL.replace(
@@ -6269,6 +6683,394 @@ fn hessian_gaps_vs(
     let vs_fd = gap(&h, &fd);
     eprintln!("hessian: vs reconverged FD of the gradient {vs_fd:.2e}");
     (vs_fd, f64::NAN)
+}
+
+/// The covariance Hessian of one subject at the moved parameters: `(Hessian, plans assembled
+/// from a basis, plan axes run in total)` with the mu fold on or off.
+fn cov_hessian_axes(
+    model: &CompiledModel, s: &Subject, objective: Objective, fold_off: bool,
+) -> (Option<DMatrix<f64>>, usize, usize) {
+    let params = moved_params(model);
+    let x = pack_params(&params);
+    let eta = ebe_for(model, s, &params, 1e-10, objective != Objective::Foce);
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(crate::FIT_RAYON_STACK_SIZE)
+            .spawn_scoped(scope, || {
+                use ferx_model::sens::ode_provider::adjoint::hessian::basis::{
+                    BASIS_AXES, BASIS_PLANS, MU_FOLD_OFF,
+                };
+                MU_FOLD_OFF.with(|c| c.set(fold_off));
+                BASIS_PLANS.with(|c| c.set(0));
+                BASIS_AXES.with(|c| c.set(0));
+                let h =
+                    subject_adjoint_cov_hessian(model, s, &params, &x, eta.as_slice(), objective);
+                (h, BASIS_PLANS.with(std::cell::Cell::get), BASIS_AXES.with(std::cell::Cell::get))
+            })
+            .expect("spawn")
+            .join()
+            .expect("join")
+    })
+}
+
+/// `ODE_TVCOV` with a subject whose `WT` drifts over its records.
+fn tvcov_fixture() -> (CompiledModel, Subject) {
+    let model = tight(parse_model_string(ODE_TVCOV).unwrap());
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+    ];
+    let times = [1.0, 2.0, 4.0, 8.0, 13.0, 14.0, 18.0, 24.0];
+    let wt_at = |t: f64| 60.0 + 1.5 * t;
+    let mut s = subject_shell(doses.clone(), &times);
+    s.covariates.insert("WT".into(), 70.0);
+    s.obs_covariates =
+        times.iter().map(|&t| HashMap::from([("WT".to_string(), wt_at(t))])).collect();
+    s.dose_covariates =
+        doses.iter().map(|d| HashMap::from([("WT".to_string(), wt_at(d.time))])).collect();
+    let preds = crate::pk::compute_predictions_with_tv(
+        &model,
+        &s,
+        &model.default_params.theta,
+        &[0.1, -0.05],
+    );
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.15 * (1.3 * j as f64).sin())).collect();
+    assert!(s.has_tv_covariates());
+    (model, s)
+}
+
+/// A closed-form one-compartment model with a κ on `CL` (`src` replaces its `CL` line) and a
+/// subject over three occasions.
+fn cf_iov_fixture(src: &str) -> (CompiledModel, Subject) {
+    let model = parse_model_string(src).unwrap();
+    let times = [1.0, 4.0, 10.0, 13.0, 16.0, 22.0, 25.0, 28.0, 34.0];
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(24.0, 100.0, 1, 0.0, false, 0.0),
+    ];
+    let mut s = subject_shell(doses, &times);
+    s.occasions = vec![1, 1, 1, 2, 2, 2, 3, 3, 3];
+    s.dose_occasions = vec![1, 2, 3];
+    let kappas = vec![vec![0.1], vec![-0.08], vec![0.05]];
+    let preds = crate::pk::predict_iov(
+        &model,
+        &s,
+        &model.default_params.theta,
+        &[0.1, -0.05, 0.2],
+        &kappas,
+    );
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.12 * (1.7 * j as f64).sin())).collect();
+    (model, s)
+}
+
+const FOLD_CF_IOV: &str = r#"
+[parameters]
+  theta TVCL(0.2, 0.001, 10.0)
+  theta TVV(10.0, 0.1, 500.0)
+  theta TVKA(1.5, 0.01, 50.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V  ~ 0.04
+  omega ETA_KA ~ 0.30
+  kappa KAPPA_CL ~ 0.01
+  sigma PROP_ERR ~ 0.2 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL + KAPPA_CL)
+  V  = TVV  * exp(ETA_V)
+  KA = TVKA * exp(ETA_KA)
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[fit_options]
+  iov_column = OCC
+"#;
+
+/// The covariance Hessian with the mu fold on and off at one subject: `(plans from a basis,
+/// plan axes)` each way, and their relative gap.
+fn fold_vs_none(
+    m: &CompiledModel, s: &Subject, objective: Objective,
+) -> ((usize, usize), (usize, usize), f64) {
+    let (h_on, plans_on, axes_on) = cov_hessian_axes(m, s, objective, false);
+    let (h_off, plans_off, axes_off) = cov_hessian_axes(m, s, objective, true);
+    let (h_on, h_off) = (h_on.expect("fold on: in scope"), h_off.expect("fold off: in scope"));
+    ((plans_on, axes_on), (plans_off, axes_off), rel_gap(h_on.as_slice(), h_off.as_slice()))
+}
+
+/// The mu fold now carries θ under IOV and time-varying covariates (#3638 gap 3): the same
+/// covariance Hessian as with no fold, on fewer plan axes; a θ whose direction is no single
+/// η-direction keeps its axis, and a κ that enters θ's own term drops the fold.
+#[test]
+fn the_mu_fold_covers_iov_and_time_varying_covariates() {
+    for objective in [Objective::Focei, Objective::Foce, Objective::Agq { n_agq: 1, exact: true }] {
+        // IOV: κ on CL adds to its link scale, so all three θ fold onto the η axes and the
+        // prediction plan, whose 9 axes (3 η, 3 κ, 3 θ) were no narrower than its 8
+        // directions, runs along a basis of 6.
+        let (m, s) = cf_iov_fixture(FOLD_CF_IOV);
+        let (on, off, gap) = fold_vs_none(&m, &s, objective);
+        assert!(gap < 1e-12, "IOV {objective:?}: fold vs none {gap:.2e}");
+        // The exact anchor's prediction plan takes a basis with the fold or without (only a basis
+        // contracts its `Q`, `CovPlan::contracted_curvature`): there the fold narrows it, 9 axes
+        // to 6; elsewhere it is what lets the plan run from a basis at all.
+        let exact = matches!(objective, Objective::Agq { exact: true, .. });
+        let narrower = |on: (usize, usize), off: (usize, usize)| {
+            if exact {
+                on.0 == off.0 && on.1 < off.1
+            } else {
+                on.0 > off.0
+            }
+        };
+        assert!(
+            narrower(on, off),
+            "IOV {objective:?}: (plans from a basis, axes) {on:?} vs {off:?}"
+        );
+        // Time-varying WT: TVCL and TVV fold (their `∂μ/∂θ = 1/θ` is the same at every
+        // record), `CL_WT` (`∂μ/∂θ = ln(WT/70)`, per record) and TVKA keep their axes.
+        let (m, s) = tvcov_fixture();
+        let (on, off, gap) = fold_vs_none(&m, &s, objective);
+        assert!(gap < 1e-12, "tv-cov {objective:?}: fold vs none {gap:.2e}");
+        assert!(on.1 + 2 <= off.1, "tv-cov {objective:?}: axes {on:?} vs {off:?}");
+        // κ inside TVCL's own term: TVCL is no mu line's θ, keeps its axis, and V and KA
+        // still fold.
+        let src =
+            FOLD_CF_IOV.replace("TVCL * exp(ETA_CL + KAPPA_CL)", "(TVCL + KAPPA_CL) * exp(ETA_CL)");
+        let (m, s) = cf_iov_fixture(&src);
+        let (on, off, gap) = fold_vs_none(&m, &s, objective);
+        assert!(gap < 1e-12, "κ in the typical value {objective:?}: fold vs none {gap:.2e}");
+        assert!(narrower(on, off), "κ in the typical value {objective:?}: {on:?} vs {off:?}");
+    }
+}
+
+/// An IOV line whose κ does not add on the link scale (`CL = TVCL·exp(η) + κ`) is not a mu
+/// line: its θ keeps its axis, and the Hessian is the unfolded one.
+#[test]
+fn the_mu_fold_declines_a_kappa_that_is_not_additive() {
+    let src = FOLD_CF_IOV.replace("TVCL * exp(ETA_CL + KAPPA_CL)", "TVCL * exp(ETA_CL) + KAPPA_CL");
+    let (m, s) = cf_iov_fixture(&src);
+    assert!(!m.indiv_param_partials.mu_fold().thetas.contains(&0), "TVCL is not folded");
+    let (_, _, gap) = fold_vs_none(&m, &s, Objective::Focei);
+    assert!(gap < 1e-12, "{gap:.2e}");
+}
+
+/// The covariance Hessian with the mu fold on and off, and the fold check's program runs and
+/// milliseconds with it on: `(on, off, gap, runs, check ms)`, `on`/`off` as [`fold_vs_none`].
+fn fold_check_cost(
+    m: &CompiledModel, s: &Subject, objective: Objective,
+) -> ((usize, usize), (usize, usize), f64, usize, f64) {
+    use ferx_model::sens::ode_provider::adjoint::hessian::basis::{
+        FOLD_CHECK_NANOS, FOLD_CHECK_RUNS,
+    };
+    let (h_off, plans_off, axes_off) = cov_hessian_axes(m, s, objective, true);
+    let params = moved_params(m);
+    let x = pack_params(&params);
+    let eta = ebe_for(m, s, &params, 1e-10, objective != Objective::Foce);
+    let (h_on, plans_on, axes_on, runs, ns) = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(crate::FIT_RAYON_STACK_SIZE)
+            .spawn_scoped(scope, || {
+                use ferx_model::sens::ode_provider::adjoint::hessian::basis::{
+                    BASIS_AXES, BASIS_PLANS,
+                };
+                BASIS_PLANS.with(|c| c.set(0));
+                BASIS_AXES.with(|c| c.set(0));
+                FOLD_CHECK_RUNS.with(|c| c.set(0));
+                FOLD_CHECK_NANOS.with(|c| c.set(0));
+                let h = subject_adjoint_cov_hessian(m, s, &params, &x, eta.as_slice(), objective);
+                (
+                    h,
+                    BASIS_PLANS.with(std::cell::Cell::get),
+                    BASIS_AXES.with(std::cell::Cell::get),
+                    FOLD_CHECK_RUNS.with(std::cell::Cell::get),
+                    FOLD_CHECK_NANOS.with(std::cell::Cell::get),
+                )
+            })
+            .expect("spawn")
+            .join()
+            .expect("join")
+    });
+    let (h_on, h_off) = (h_on.expect("fold on: in scope"), h_off.expect("fold off: in scope"));
+    let gap = rel_gap(h_on.as_slice(), h_off.as_slice());
+    ((plans_on, axes_on), (plans_off, axes_off), gap, runs, ns as f64 / 1e6)
+}
+
+/// `ODE_TVCOV` with a κ on `CL` under IOV.
+fn ode_tvcov_iov() -> String {
+    format!(
+        "{}[fit_options]\n  iov_column = OCC\n",
+        ODE_TVCOV
+            .replace("omega ETA_V ~ 0.06", "omega ETA_V ~ 0.06\n  kappa KAPPA_CL ~ 0.01")
+            .replace("exp(ETA_CL)", "exp(ETA_CL + KAPPA_CL)")
+    )
+}
+
+/// `src` (an `ODE_TVCOV` variant) with a subject of `n` observations whose `WT` differs at
+/// every record, over `occ` occasions of one dose each.
+fn tvcov_records(src: &str, n: usize, occ: usize) -> (CompiledModel, Subject) {
+    let model = tight(parse_model_string(src).unwrap());
+    let span = 24.0 * occ as f64;
+    let doses: Vec<DoseEvent> =
+        (0..occ).map(|o| DoseEvent::new(24.0 * o as f64, 100.0, 1, 0.0, false, 0.0)).collect();
+    let times: Vec<f64> = (0..n).map(|j| 0.5 + (span - 1.0) * j as f64 / n as f64).collect();
+    let wt_at = |t: f64| 60.0 + 0.37 * t;
+    let mut s = subject_shell(doses.clone(), &times);
+    s.covariates.insert("WT".into(), 70.0);
+    s.obs_covariates =
+        times.iter().map(|&t| HashMap::from([("WT".to_string(), wt_at(t))])).collect();
+    s.dose_covariates =
+        doses.iter().map(|d| HashMap::from([("WT".to_string(), wt_at(d.time))])).collect();
+    s.occasions = times.iter().map(|&t| (1.0 + (t / 24.0).floor()) as _).collect();
+    s.dose_occasions = (1..=occ).map(|o| o as _).collect();
+    let plain = tight(parse_model_string(ODE_TVCOV).unwrap());
+    let preds = crate::pk::compute_predictions_with_tv(
+        &plain,
+        &s,
+        &plain.default_params.theta,
+        &[0.1, -0.05],
+    );
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.15 * (1.3 * j as f64).sin())).collect();
+    (model, s)
+}
+
+/// The fold check's own κ and covariate paths (#3638): a line that passes the parser but whose
+/// `∂μ/∂θ` moves with κ (`κ·TVV` on CL's line) leaves TVV on its own axis while TVCL and TVKA
+/// fold; a κ that scales the BSV η (`exp(η + κ·η)`) fails the structure check at the probe κ
+/// and the subject declines the fold; a mu line reading the `TIME` built-in declines, since the
+/// check cannot vary it. In every case the Hessian is the unfolded one.
+#[test]
+fn the_mu_fold_check_runs_at_every_kappa_and_record() {
+    let objective = Objective::Focei;
+    let (m, s) = cf_iov_fixture(FOLD_CF_IOV);
+    let (full, _, gap) = fold_vs_none(&m, &s, objective);
+    assert!(gap < 1e-12, "full fold {gap:.2e}");
+
+    let src =
+        FOLD_CF_IOV.replace("TVCL * exp(ETA_CL + KAPPA_CL)", "TVCL * exp(ETA_CL + KAPPA_CL * TVV)");
+    let (m, s) = cf_iov_fixture(&src);
+    let f = m.indiv_param_partials.mu_fold();
+    assert!(f.thetas.contains(&0) && f.thetas.contains(&1), "the parser takes both: {f:?}");
+    let (on, off, gap) = fold_vs_none(&m, &s, objective);
+    assert!(gap < 1e-12, "κ·TVV: fold vs none {gap:.2e}");
+    assert!(on.0 > off.0, "κ·TVV: TVCL and TVKA still fold: {on:?} vs {off:?}");
+    assert_eq!(on.1, full.1 + 1, "κ·TVV: TVV keeps one axis ({on:?} vs full {full:?})");
+
+    let src = FOLD_CF_IOV
+        .replace("TVCL * exp(ETA_CL + KAPPA_CL)", "TVCL * exp(ETA_CL + KAPPA_CL * ETA_CL)");
+    let (m, s) = cf_iov_fixture(&src);
+    assert!(m.indiv_param_partials.mu_fold().thetas.contains(&0), "the parser takes TVCL");
+    let (on, off, gap) = fold_vs_none(&m, &s, objective);
+    assert!(gap < 1e-12, "κ scaling η: fold vs none {gap:.2e}");
+    assert_eq!(on, off, "κ scaling η: the subject declines");
+
+    let src = ODE_TVCOV.replace("TVV * exp(ETA_V)", "TVV * exp(ETA_V + 0.001 * TIME)");
+    let (m, s) = tvcov_records(&src, 8, 1);
+    assert!(m.indiv_param_partials.mu_fold().thetas.contains(&1), "the parser takes TVV");
+    let (on, off, gap) = fold_vs_none(&m, &s, objective);
+    assert!(gap < 1e-12, "TIME: fold vs none {gap:.2e}");
+    assert_eq!(on, off, "TIME: the subject declines");
+}
+
+/// The fold check's cost is bounded (#3638): each `(covariates, κ)` point costs a few program
+/// runs, a θ dropped at one point is not run again, and a subject with more points than
+/// `MAX_FOLD_POINTS` (here 91 covariate states × 6 κ vectors) keeps its θ axes.
+#[test]
+fn the_mu_fold_check_cost_is_bounded() {
+    let objective = Objective::Focei;
+    // 41 covariate states × (κ = 0, 3 occasions, 2 probes): 246 points.
+    let (m, s) = tvcov_records(&ode_tvcov_iov(), 40, 3);
+    let (on, off, gap, runs, _) = fold_check_cost(&m, &s, objective);
+    assert!(gap < 1e-12, "fold vs none {gap:.2e}");
+    // Without the fold the plan's axes are no narrower than its directions: no basis.
+    assert!(on.0 > off.0, "TVCL and TVV fold: {on:?} vs {off:?}");
+    // 44 covariate states (the static map, 40 records, 3 doses) × 6 κ vectors = 264 points.
+    // Each point: 2 structure runs, and one run per candidate still kept — TVCL, TVV and CL_WT
+    // over the static map's 6 points and the point where WT first moves, TVCL and TVV after:
+    // 7 · 3 + 257 · 2 = 535. Curvature: TVCL·TVCL, TVCL·CL_WT and TVV·TVV, each a reference
+    // run and 263 others, 3 · 264 = 792 (CL_WT·CL_WT is skipped, CL_WT dropped).
+    assert_eq!(runs, 2 * 264 + 535 + 792, "program runs of the check");
+    let (m, s) = tvcov_records(&ode_tvcov_iov(), 90, 3);
+    let (on, off, gap, runs, _) = fold_check_cost(&m, &s, objective);
+    assert!(gap < 1e-12, "past the cap {gap:.2e}");
+    assert_eq!((on, runs), (off, 0), "past the cap: no fold, no check runs");
+}
+
+/// Measurement (#3638): plan axes and wall time of the covariance Hessian with the mu fold on
+/// and off. `cargo test --release measure_mu_fold_axes -- --ignored --nocapture`.
+#[test]
+#[ignore = "measurement, prints a table"]
+fn measure_mu_fold_axes() {
+    let (tvcov, tv_subject) = tvcov_fixture();
+    let iov = tight(parse_model_string(ODE_IOV).unwrap());
+    let iov_s = iov_subject(&iov);
+    let (cf_iov, cf_iov_s) = cf_iov_fixture(FOLD_CF_IOV);
+    let plain = parse_model_string(ONE_CPT_ORAL).unwrap();
+    let plain_s = subject(
+        &plain,
+        vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+        ],
+        &TIMES,
+        &[0.1, -0.05, 0.2],
+    );
+    for (name, src, n, occ) in [
+        ("ode_tvcov, 200 records", ODE_TVCOV.to_string(), 200, 1),
+        ("ode_tvcov_iov, 50 records, 6 occasions", ode_tvcov_iov(), 50, 6),
+        ("ode_tvcov_iov, 200 records, 6 occasions", ode_tvcov_iov(), 200, 6),
+    ] {
+        let (m, s) = tvcov_records(&src, n, occ);
+        let mut best = [f64::INFINITY; 3];
+        let mut last = ((0, 0), (0, 0), 0.0, 0);
+        for _ in 0..5 {
+            let mut t = [0.0; 2];
+            for (k, off) in [true, false].into_iter().enumerate() {
+                let t0 = std::time::Instant::now();
+                let _ = cov_hessian_axes(&m, &s, Objective::Focei, off);
+                t[k] = t0.elapsed().as_secs_f64() * 1e3;
+            }
+            let (on, off, gap, runs, check) = fold_check_cost(&m, &s, Objective::Focei);
+            last = (on, off, gap, runs);
+            // nan-ok: durations
+            best = [best[0].min(t[0]), best[1].min(t[1]), best[2].min(check)];
+        }
+        eprintln!(
+            "{name} | FOCEI | axes off {} on {} | check runs {} | ms off {:.1} on {:.1} check {:.2} | gap {:.1e}",
+            last.1 .1, last.0 .1, last.3, best[0], best[1], best[2], last.2
+        );
+    }
+    eprintln!("model | objective | fold | plans | axes | ms (best of 5)");
+    for (name, m, s) in [
+        ("one_cpt_oral", &plain, &plain_s),
+        ("warfarin_iov", &cf_iov, &cf_iov_s),
+        ("ode_iov", &iov, &iov_s),
+        ("ode_tvcov", &tvcov, &tv_subject),
+    ] {
+        for (oname, objective) in
+            [("FOCEI", Objective::Focei), ("Laplace", Objective::Agq { n_agq: 1, exact: true })]
+        {
+            let mut first: Option<DMatrix<f64>> = None;
+            for fold_off in [true, false] {
+                let mut best = f64::INFINITY;
+                let mut last = (None, 0, 0);
+                for _ in 0..5 {
+                    let t0 = std::time::Instant::now();
+                    last = cov_hessian_axes(m, s, objective, fold_off);
+                    best = best.min(t0.elapsed().as_secs_f64() * 1e3); // nan-ok: a duration
+                }
+                let h = last.0.clone().expect("in scope");
+                let gap = first.as_ref().map_or(0.0, |f| rel_gap(h.as_slice(), f.as_slice()));
+                first.get_or_insert(h);
+                eprintln!(
+                    "{name} | {oname} | {} | {} | {} | {best:.1} | gap {gap:.1e}",
+                    if fold_off { "off" } else { "on" },
+                    last.1,
+                    last.2
+                );
+            }
+        }
+    }
 }
 
 /// [`ONE_CPT_ORAL`] with `n` random effects (`n ≥ 3`): the extra ones add to CL, V and KA's
@@ -8665,8 +9467,8 @@ fn hessian_route(s: &Subject, f: &dyn Fn()) -> (usize, usize) {
 /// where a row reads η directly. Both routes give the same Hessian, so without this the
 /// route is invisible: a site that silently fell back (a wrong width, a widened decline)
 /// would lose the speedup with every value test green. Sites: `exact_inner_hessian` (the inner
-/// loop's terminal Hessian and the quadrature objective), the Laplace gradient (its untaped
-/// and taped anchors), and the Laplace covariance step.
+/// loop's terminal Hessian and the quadrature objective), the Laplace gradient (its taped anchor;
+/// its untaped `H` is the contracted route's reverse), and the Laplace covariance step.
 /// Mutation, run: declining every subject (`reads_eta_directly` → `true`) reddens each site.
 #[test]
 fn production_sites_take_the_closed_form_inner_hessian() {
@@ -8691,7 +9493,17 @@ fn production_sites_take_the_closed_form_inner_hessian() {
     let r = hessian_route(&s, &|| {
         subject_adjoint_gradient(&one, &s, &params, &x, eta.as_slice(), laplace).expect("served");
     });
-    assert!(r.0 >= 2 && r.1 == 0, "Laplace gradient (untaped + taped anchor): {r:?}");
+    // Neither routine: `anchor_run` takes the anchor's matrix algebra in closed form from
+    // `exact_row_parts`, and the untaped `H` is the contracted route's reverse
+    // (`exact_hessian_by_reverse`). Recorded whole, the taped anchor calls the closed form.
+    assert_eq!(r, (0, 0), "Laplace gradient");
+    use ferx_model::sens::ode_provider::adjoint::objective_plan::WHOLE_KERNEL;
+    WHOLE_KERNEL.with(|c| c.set(true));
+    let r = hessian_route(&s, &|| {
+        subject_adjoint_gradient(&one, &s, &params, &x, eta.as_slice(), laplace).expect("served");
+    });
+    WHOLE_KERNEL.with(|c| c.set(false));
+    assert!(r.0 >= 1 && r.1 == 0, "Laplace gradient, recorded whole: {r:?}");
     // The covariance step's structured kernel forms the exact anchor from its row aggregates
     // (#2980) and calls neither routine; with it off, the recorded kernel takes the closed form.
     // Never the generic route: the straddle shows the count is the route's, not a constant.
@@ -8720,8 +9532,8 @@ fn production_sites_take_the_closed_form_inner_hessian() {
 }
 
 /// Rows that read η other than through their prediction decline the closed form — a FREM
-/// row (`θ_i + η_e`), the RUV-IIV scale `exp(2η_r)`, a dense residual covariance (a
-/// `block_sigma` pair) — and the kernel then returns the generic Hessian. Each fixture is
+/// row (`θ_i + η_e`), the RUV-IIV scale `exp(2η_r)`, a residual covariance that couples
+/// rows (a `correlation` line) — and the kernel then returns the generic Hessian. Each fixture is
 /// otherwise one the closed form serves. Mutations, each run: dropping the dense, RUV-IIV or
 /// FREM condition from `reads_eta_directly` reddens exactly its case.
 #[test]
@@ -8753,8 +9565,8 @@ fn rows_that_read_eta_directly_decline_the_closed_form_hessian() {
         &subject(&ruv, dose(), &TIMES, &[0.1, -0.05, 0.1]),
         &[0.1, -0.05, 0.1],
     );
-    let dense = parse_model_string(&dense_src("", true)).unwrap();
-    check("a dense residual covariance", &dense, &dense_subject(&dense), &[0.1, -0.15]);
+    let dense = parse_model_string(&dense_src("  correlation ar1(RHO) by ARM\n", false)).unwrap();
+    check("a residual covariance that couples rows", &dense, &dense_subject(&dense), &[0.1, -0.15]);
 }
 
 /// A row whose objective is undefined at these jets (an infinite prediction, so no finite variance) makes
@@ -10818,7 +11630,7 @@ fn sde_per_row_inner_gradients_match_fd_of_the_production_objective() {
         assert!(w.is_finite(), "{name}: {w}");
         worst = worst.max(w);
         if name == "diagonal" {
-            let mut value = None;
+            let mut extras = crate::estimation::inner_optimizer::PassExtras::default();
             let keys = model.error_spec.obs_keys(&s);
             analytic_eta_nll_value_gradient_with_schedule(
                 &model,
@@ -10835,10 +11647,10 @@ fn sde_per_row_inner_gradients_match_fd_of_the_production_objective() {
                 &mut nalgebra::DVector::zeros(3),
                 &mut nalgebra::DVector::zeros(3),
                 None,
-                Some(&mut value),
+                Some(&mut extras),
             )
             .expect("served");
-            let (v, want) = (value.expect("the value is fused"), l(&eta));
+            let (v, want) = (extras.value.expect("the value is fused"), l(&eta));
             eprintln!("sde fused value {v} vs {want}");
             // Measured equal to the last bit.
             assert!((v - want).abs() < 1e-12 * want.abs().max(1.0), "{v} vs {want}");
@@ -11291,6 +12103,75 @@ fn a_subject_served_from_anothers_template_matches_its_fresh_plan_bitwise() {
     replayed("IOV");
 }
 
+/// Two saturable compartments that never meet, each with its own η.
+const TWO_POOLS: &str = r#"
+[parameters]
+  theta TVCLA(1.0, 0.05, 20.0)
+  theta TVCLB(1.5, 0.1, 100.0)
+  theta TVF(0.8, 0.01, 2.0)
+  omega ETA_CLA ~ 0.09
+  omega ETA_CLB ~ 0.09
+  omega ETA_F ~ 0.2
+  sigma ADD ~ 0.5 (sd)
+[individual_parameters]
+  CLA = TVCLA*exp(ETA_CLA)
+  CLB = TVCLB*exp(ETA_CLB)
+  F1 = TVF*exp(ETA_F)
+  F2 = TVF*exp(ETA_F)
+  D1 = 10
+  D2 = 10
+  B1 = 5
+  B2 = 4
+[structural_model]
+  ode(states=[pa, pb])
+[odes]
+  init(pa) = B1
+  init(pb) = B2
+  d/dt(pa) = -CLA*pa/(1 + pa/20)
+  d/dt(pb) = -CLB*pb/(1 + pb/20)
+[scaling]
+  y = pa + pb
+[error_model]
+  DV ~ additive(ADD)
+[fit_options]
+  ode_method = rk45
+"#;
+
+/// Two subjects whose recordings are the same instructions and differ only in the directions
+/// their ODE calls' states carry — one is infused into `pa`, the other into `pb`, so only that
+/// compartment gains the bioavailability's η (an infusion enters through the right-hand side; a
+/// bolus would change the instructions too) — are planned apart, in either order:
+/// the kernels are folded over those directions, and one subject on the other's would lose a
+/// live lane (an OFV of 2183.6 for 2120.2 on the reviewer's pair, #3695). Mutation: the
+/// directions left out of `CallKind::shape`.
+#[test]
+fn a_dose_into_another_compartment_is_planned_apart() {
+    let at = |model: &CompiledModel, cmt: usize| {
+        let dose = DoseEvent::modeled(
+            0.0,
+            200.0,
+            cmt,
+            false,
+            0.0,
+            crate::types::RateMode::ModeledDuration,
+        );
+        subject(model, vec![dose], &[0.5, 1.0, 2.0, 3.0, 4.0, 6.0], &[0.1, -0.1, 0.2])
+    };
+    for (first, second) in [(1, 2), (2, 1)] {
+        // A model of its own: no template of the second subject's from the other order.
+        let model = tight(parse_model_string(TWO_POOLS).unwrap());
+        let (n, k) = templated_twin(&model, &at(&model, first), &at(&model, second));
+        assert!(k < n, "dose {second} after {first}: {k} of {n} plans from the other's template");
+    }
+    // The same dose with other data still shares.
+    let model = tight(parse_model_string(TWO_POOLS).unwrap());
+    let a = at(&model, 1);
+    let mut b = a.clone();
+    b.observations.iter_mut().for_each(|y| *y *= 1.2);
+    let (n, k) = templated_twin(&model, &a, &b);
+    assert!(k > 0 && k == n, "{k} of {n} plans from a template");
+}
+
 /// [`a_subject_served_from_anothers_template_matches_its_fresh_plan_bitwise`] with every key
 /// descriptor and template shape hashed to `0` (`kj::COLLIDE`): the subjects and both
 /// structures share one bucket, and the exact comparison alone serves the twin from the
@@ -11532,8 +12413,10 @@ fn the_outer_gradient_adopts_the_inner_solves_last_forward_bitwise() {
 /// Every closed-form class the objective's plan route serves is the native predictor's bits:
 /// multi-dose, LTBS, a bolus and an infusion on a two-compartment model with a correlated block,
 /// a time-varying covariate, an estimated bioavailability under a rate-defined dose, and a
-/// steady-state dose, each at η = 0 and at two moved points. The lagged models are the straddle:
-/// the plan serves them but a few ulp off the native walk, so they are not routed.
+/// steady-state dose, a reset, and an infusion past an oral model's depot, each at η = 0 and at
+/// two moved points; and with an estimated lag on those, on transit and inverse-Gaussian
+/// absorption and along a time-varying covariate. Both sides pick their engine by
+/// `closed_form_walks`; with their own rules they were up to 74 ulp apart.
 #[test]
 fn plan_values_are_bit_equal_across_the_closed_form_classes() {
     let dose = |t, amt, cmt, rate, ss, ii| DoseEvent::new(t, amt, cmt, rate, ss, ii);
@@ -11546,37 +12429,152 @@ fn plan_values_are_bit_equal_across_the_closed_form_classes() {
         ONE_CPT_ORAL_LAG_LTBS.replace("log(DV) ~ additive(ADD_ERR)", "DV ~ additive(ADD_ERR)");
     let ltbs_only =
         ONE_CPT_ORAL.replace("DV ~ proportional(PROP_ERR)", "log(DV) ~ additive(PROP_ERR)");
-    let cases: Vec<(&str, &str, Option<Vec<DoseEvent>>, bool)> = vec![
-        ("oral", ONE_CPT_ORAL, Some(two.clone()), true),
-        ("lag+ltbs", ONE_CPT_ORAL_LAG_LTBS, Some(two.clone()), false),
-        ("lag", &lag_only, Some(two.clone()), false),
-        ("ltbs", &ltbs_only, Some(two.clone()), true),
-        ("2cpt bolus", TWO_CPT_IV_COMBINED, Some(two.clone()), true),
-        ("2cpt infusion", TWO_CPT_IV_COMBINED, Some(infusion.clone()), true),
-        ("tv covariate", CF_TVCOV, None, true),
-        ("F + rate", CF_ORAL_F, Some(infusion), true),
-        ("steady state", ONE_CPT_ORAL, Some(steady), true),
+    let lagged = |src: &str| {
+        src.replace(
+            "[individual_parameters]",
+            "  theta TVLAG(0.4, 0.01, 5.0)\n[individual_parameters]\n  ALAG = TVLAG",
+        )
+        .replace("cl=CL,", "lagtime=ALAG, cl=CL,")
+    };
+    let (lag_tv, lag_inf) = (lagged(CF_TVCOV), lagged(TWO_CPT_IV_COMBINED));
+    let lag_f =
+        lag_inf.replace("cl=CL,", "f=FB, cl=CL,").replace("  Q = TVQ", "  FB = 0.7\n  Q = TVQ");
+    let absorbing = |pk: &str, slots: &str| {
+        lagged(ONE_CPT_ORAL)
+            .replace("pk one_cpt_oral(lagtime=ALAG, cl=CL, v=V, ka=KA", pk)
+            .replace("[structural_model]", &format!("{slots}\n[structural_model]"))
+    };
+    let transit = absorbing(
+        "pk one_cpt_transit(lagtime=ALAG, cl=CL, v=V, n=NTR, mtt=MTT",
+        "  NTR = 3.0\n  MTT = 1.5",
+    );
+    let ig = absorbing(
+        "pk one_cpt_ig(lagtime=ALAG, cl=CL, v=V, mat=MAT, cv2=CV2",
+        "  MAT = 1.5\n  CV2 = 0.4",
+    );
+    // An infusion into an oral model's central compartment, which takes neither `F` nor the lag.
+    let mixed = vec![dose(0.0, 100.0, 1, 0.0, false, 0.0), dose(8.0, 100.0, 2, 20.0, false, 0.0)];
+    let cases: Vec<(&str, &str, Option<Vec<DoseEvent>>)> = vec![
+        ("oral", ONE_CPT_ORAL, Some(two.clone())),
+        ("lag+ltbs", ONE_CPT_ORAL_LAG_LTBS, Some(two.clone())),
+        ("lag", &lag_only, Some(two.clone())),
+        ("lag, steady state", &lag_only, Some(steady.clone())),
+        ("lag, infusion", &lag_inf, Some(infusion.clone())),
+        ("lag, tv covariate", &lag_tv, None),
+        ("lag, central infusion", &lag_only, Some(mixed.clone())),
+        ("lag, F + rate", &lag_f, Some(infusion.clone())),
+        ("lag, transit", &transit, Some(two.clone())),
+        ("lag, inverse Gaussian", &ig, Some(two.clone())),
+        ("lag, reset", &lag_only, Some(two.clone())),
+        ("reset", ONE_CPT_ORAL, Some(two.clone())),
+        ("reset, infusion", TWO_CPT_IV_COMBINED, Some(infusion.clone())),
+        ("reset, steady state", ONE_CPT_ORAL, Some(steady.clone())),
+        ("central infusion", ONE_CPT_ORAL, Some(mixed)),
+        ("ltbs", &ltbs_only, Some(two.clone())),
+        ("2cpt bolus", TWO_CPT_IV_COMBINED, Some(two.clone())),
+        ("2cpt infusion", TWO_CPT_IV_COMBINED, Some(infusion.clone())),
+        ("tv covariate", CF_TVCOV, None),
+        ("F + rate", CF_ORAL_F, Some(infusion)),
+        ("steady state", ONE_CPT_ORAL, Some(steady)),
     ];
-    for (label, src, doses, routed) in cases {
+    let mut off = Vec::new();
+    for (label, src, doses) in cases {
         let m = parse_model_string(src).unwrap();
         let n = m.n_eta;
-        let s = match doses {
+        let mut s = match doses {
             Some(d) => subject(&m, d, &times, &vec![0.05; n]),
             None => cf_tvcov_subject(&m),
         };
+        if label.contains("reset") {
+            s.reset_times = vec![10.0];
+        }
         let theta = moved_params(&m).theta;
         let native = |e: &[f64]| crate::pk::compute_predictions_with_tv(&m, &s, &theta, e);
         let etas =
             vec![vec![0.0; n], vec![0.1; n], (0..n).map(|k| 0.15 - 0.1 * k as f64).collect()];
-        let (served, worst) = plan_values_ulps(&m, &s, None, &etas, &native);
-        if routed {
-            assert!(served && worst == 0, "{label}: served {served}, {worst} ulp");
-        } else {
-            // The straddle: the lagged models are served by the plan but not bit-equal, so the
-            // route must keep them native.
-            assert!(worst > 0, "{label}: {worst} ulp; route it if it is equal");
-            assert!(!crate::stats::likelihood::plan_value_route(&m));
+        // The last point crosses a series boundary of the inverse-Gaussian kernel: its guard
+        // leaves that one to the native predictor.
+        let n_served = if label.contains("inverse Gaussian") { 2 } else { 3 };
+        let (served, worst) = plan_values_ulps(&m, &s, None, &etas[..n_served], &native);
+        if !(served && worst == 0 && crate::stats::likelihood::plan_value_route(&m)) {
+            off.push(format!("{label}: served {served}, {worst} ulp"));
         }
+    }
+    assert!(off.is_empty(), "{off:?}");
+}
+
+/// A plan recorded with an observation exactly at a lagged infusion's end is right at every lag
+/// it serves. The end was summed one way to pick the segment and another way in its guard, which could
+/// round to opposite sides of the observation: the plan then read a running infusion past its
+/// end (4.869 for 3.835 here), and the objective depended on the order of evaluation.
+#[test]
+fn a_plan_recorded_at_an_infusions_end_serves_no_wrong_segment() {
+    let src = TWO_CPT_IV_COMBINED
+        .replace(
+            "  sigma PROP_ERR",
+            "  theta TVLAG(0.2, 0.01, 5.0)\n  omega ETA_LAG ~ 0.09\n  sigma PROP_ERR",
+        )
+        .replace("  Q = TVQ", "  ALAG = TVLAG * exp(ETA_LAG)\n  Q = TVQ")
+        .replace("cl=CL,", "lagtime=ALAG, cl=CL,");
+    let m = parse_model_string(&src).unwrap();
+    let mut both_sums = 0;
+    // `(start, duration, lag, observation)`: the observation at the end by either grouping.
+    for (start, dur, lag, t) in [(0.6, 0.1, 0.2, 0.9), (0.6, 0.1, 0.7, 1.4)] {
+        let doses = vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(start, 100.0, 1, 100.0 / dur, false, 0.0),
+        ];
+        let runs = doses[1].duration;
+        both_sums += usize::from((start + runs) + lag != (start + lag) + runs);
+        let s = subject(&m, doses, &[t], &[0.0; 3]);
+        let mut theta = m.default_params.theta.clone();
+        *theta.last_mut().unwrap() = lag;
+        for eta_lag in [0.0, -0.3, -0.6] {
+            let eta = [0.0, 0.0, eta_lag];
+            let mut plan = Vec::new();
+            let served = plan_values(&m, &s, None, &theta, &eta, &mut plan);
+            assert!(served || eta_lag != 0.0, "the recording's own point is served");
+            if !served {
+                continue; // Its guard leaves the point to the native predictor.
+            }
+            let native = crate::pk::compute_predictions_with_tv(&m, &s, &theta, &eta);
+            assert_eq!(
+                plan[0].to_bits(),
+                native[0].to_bits(),
+                "lag {lag} η {eta_lag}: {plan:?} vs {native:?}"
+            );
+        }
+    }
+    assert!(both_sums > 0, "the two sums agree on every case: nothing to round apart");
+}
+
+/// A plan recorded while a steady-state infusion has yet to arrive serves no negative lag under
+/// which it has arrived ahead of its record (and the reverse).
+#[test]
+fn a_plan_guards_a_steady_state_infusion_ahead_of_its_record() {
+    let src = TWO_CPT_IV_COMBINED
+        .replace("  sigma PROP_ERR", "  omega ETA_LAG ~ 0.09\n  sigma PROP_ERR")
+        .replace("  Q = TVQ", "  ALAG = 0.2 + ETA_LAG\n  Q = TVQ")
+        .replace("cl=CL,", "lagtime=ALAG, cl=CL,");
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(12.0, 100.0, 1, 25.0, true, 12.0),
+    ];
+    for order in [[0.0, -2.0], [-2.0, 0.0]] {
+        let m = parse_model_string(&src).unwrap();
+        let s = subject(&m, doses.clone(), &[11.0], &[0.0; 3]);
+        let theta = &m.default_params.theta;
+        let mut read = Vec::new();
+        for eta_lag in order {
+            let eta = [0.0, 0.0, eta_lag];
+            let native = crate::pk::compute_predictions_with_tv(&m, &s, theta, &eta);
+            let mut plan = Vec::new();
+            if plan_values(&m, &s, None, theta, &eta, &mut plan) {
+                assert_eq!(plan[0].to_bits(), native[0].to_bits(), "{order:?} at {eta_lag}");
+            }
+            read.push(native[0]);
+        }
+        assert!((read[0] - read[1]).abs() > 0.5, "the train arrives between the two: {read:?}");
     }
 }
 
@@ -13146,6 +14144,217 @@ fn foce_past_the_woodbury_gate_takes_the_recorded_kernel() {
     });
 }
 
+/// M3-censored rows are row-local on every FOCEI-anchored and Laplace-family objective, so the
+/// covariance Hessian takes the structured kernel on them (#3638): FOCEI, the exact-anchor
+/// Laplace, the Gauss-Newton anchor's one node and both anchors' quadrature each match the
+/// recorded kernel's Hessian. The fixtures reach every arm of the censored row: both sides
+/// (`cens = 1` and `cens = -1`), a limit on either side of the prediction (`z` of both signs),
+/// a proportional and a combined error model (`∂V/∂f ≠ 0`, the seed of `dl/df`'s variance lane,
+/// and two σ lanes), and an additive model with a small σ, whose limits below the prediction
+/// sit deep in the tail (`z` about `-200`). FOCE scores a censored row at the marginal variance
+/// `R̃_jj = G_jΩG_jᵀ + R⁰`, which no row-local scalar holds, so its passes stay on the recorded
+/// kernel (asserted by the pass counter; with both sides recorded there is no gap to check).
+/// Mutations, each run by hand: drop the censored arm of `focei_gauss_row` (the Gaussian `ℓ` on
+/// a censored row), drop `focei_censored_row`'s `vk.g[0] = d` seed, or flip the side it passes
+/// to `m3_l` → the FOCEI and Gauss-Newton gaps leave rounding.
+#[test]
+fn m3_censored_rows_take_the_structured_kernel_exactly() {
+    use ferx_model::sens::ode_provider::adjoint::hessian::st::{STRUCT_OFF, STRUCT_PASSES};
+    let combined = ONE_CPT_ORAL
+        .replace("sigma PROP_ERR ~ 0.04", "sigma PROP_ERR ~ 0.04\n  sigma ADD_ERR ~ 0.01")
+        .replace("DV ~ proportional(PROP_ERR)", "DV ~ combined(PROP_ERR, ADD_ERR)");
+    let additive = ONE_CPT_ORAL
+        .replace("sigma PROP_ERR ~ 0.04", "sigma ADD_ERR ~ 0.0004")
+        .replace("DV ~ proportional(PROP_ERR)", "DV ~ additive(ADD_ERR)");
+    // (row, side, limit / observation): above and below the prediction on either side.
+    let rows: [(usize, i8, f64); 5] =
+        [(0, 1, 1.6), (4, 1, 0.6), (6, -1, 0.6), (7, -1, 1.6), (8, 1, 1.6)];
+    // The bound per model, from the realised worst gap: 2.4e-15 (proportional), 2.5e-15
+    // (combined), and 5.7e-9 on the additive model's deep tail. There `m3_terms`' `g2` holds
+    // `h + z ≈ 1/|z|` and its `f`-derivatives `1 − h(z + h) ≈ 1/z²`, …, each a cancellation the
+    // two kernels round in a different order, so their Hessians agree to about `eps·|z|³`
+    // (`z ≈ −217`); at `z ≈ −87` (σ² = 0.0025) the gap measured 2.5e-16.
+    for (name, src, bound) in [
+        ("proportional", ONE_CPT_ORAL, 1e-12),
+        ("combined", &combined, 1e-12),
+        ("additive", &additive, 1e-7),
+    ] {
+        let mut model = parse_model_string(src).unwrap();
+        model.bloq_method = crate::types::BloqMethod::M3;
+        let mut s = subject(
+            &model,
+            vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+            &TIMES,
+            &[0.1, -0.05, 0.2],
+        );
+        for &(j, side, scale) in &rows {
+            s.cens[j] = side;
+            s.observations[j] *= scale;
+        }
+        let params = moved_params(&model);
+        let x = pack_params(&params);
+        with_fit_stack(|| {
+            for (label, objective, want_structured) in [
+                ("FOCEI", Objective::Focei, true),
+                ("Laplace, exact anchor", Objective::Agq { n_agq: 1, exact: true }, true),
+                ("Laplace, Gauss-Newton anchor", Objective::Agq { n_agq: 1, exact: false }, true),
+                ("AGQ 3, exact anchor", Objective::Agq { n_agq: 3, exact: true }, true),
+                ("AGQ 3, Gauss-Newton anchor", Objective::Agq { n_agq: 3, exact: false }, true),
+                ("FOCE", Objective::Foce, false),
+            ] {
+                let eta = ebe_for(&model, &s, &params, 1e-12, objective != Objective::Foce);
+                if name == "additive" && objective == Objective::Focei {
+                    // The deep tail is reached: some censored row at `z < -50` (σ = 0.02).
+                    let f = crate::pk::compute_predictions_with_tv(
+                        &model,
+                        &s,
+                        &params.theta,
+                        eta.as_slice(),
+                    );
+                    let z: Vec<f64> = rows
+                        .iter()
+                        .map(|&(j, side, _)| f64::from(side) * (s.observations[j] - f[j]) / 0.02)
+                        .collect();
+                    assert!(z.iter().all(|z| z.is_finite()), "{z:?}");
+                    assert!(z.iter().any(|&z| z < -50.0), "no deep-tail row: {z:?}");
+                }
+                let h = |off: bool| {
+                    STRUCT_OFF.with(|c| c.set(off));
+                    STRUCT_PASSES.with(|c| c.set(0));
+                    let h = subject_adjoint_cov_hessian(
+                        &model,
+                        &s,
+                        &params,
+                        &x,
+                        eta.as_slice(),
+                        objective,
+                    );
+                    STRUCT_OFF.with(|c| c.set(false));
+                    h
+                };
+                let got = h(false).expect("the exact Hessian");
+                let structured = STRUCT_PASSES.with(std::cell::Cell::get) > 0;
+                assert_eq!(structured, want_structured, "{name}, {label}: structured {structured}");
+                if !want_structured {
+                    continue;
+                }
+                let want = h(true).expect("the recorded kernel's Hessian");
+                let gap = rel_gap(got.as_slice(), want.as_slice());
+                eprintln!("M3 rows, {name}, {label}: gap {gap:.2e}");
+                assert!(gap < bound, "{name}, {label}: {gap:.2e}");
+            }
+        });
+    }
+}
+
+/// RUV IIV (`iiv_on_ruv`) rows take the structured kernel on the FOCEI-anchored objectives
+/// (#3638): FOCEI and the Gauss-Newton anchor's one node match the recorded kernel's Hessian,
+/// the rows gaining an `η_r` lane, `B`'s explicit `∂ℓ/∂η_r`, `H̃`'s `e_r G'ᵀ` cross term and its
+/// `e_r e_rᵀ` count. `iiv_on_ruv` scales the whole residual variance by `exp(2η_r)` on every
+/// error model (`LikCtx::ruv_scale` times `variance_v`, in `focei_rows` as in
+/// `focei_gauss_row_r`), so `c̃_r = 2` holds on each; the table checks it numerically on the
+/// additive, proportional and combined models, and moves the `η_r` lane: two σ, three σ (the
+/// lane count `n_σ + 2 = NL`), `η_r` first or between two structural η, and `η_r` inside an
+/// Ω block. A power model (a custom magnitude), an `η_r` that also enters the prediction
+/// (`G_r ≠ 0`, declined once per point), the exact anchor, quadrature and an M3-censored row
+/// under RUV IIV stay on the recorded kernel (asserted by the pass counter), with the same
+/// Hessian either way.
+/// Mutation: drop the `e_r e_rᵀ` count (`2·ag(at[5])`) or the explicit `∂ℓ/∂η_r` from the
+/// reduce → the FOCEI and Gauss-Newton gaps leave rounding; restore the lane gate's
+/// `+ usize::from(ruv)` → the three-σ rows stop taking the structured kernel.
+#[test]
+fn iiv_on_ruv_rows_take_the_structured_kernel_exactly() {
+    use ferx_model::sens::ode_provider::adjoint::hessian::st::{STRUCT_OFF, STRUCT_PASSES};
+    const PROP: &str = "DV ~ proportional(PROP_ERR)";
+    const SIG: &str = "sigma PROP_ERR ~ 0.04";
+    const OM: &str = "omega ETA_CL ~ 0.09\n  omega ETA_V1 ~ 0.04\n  omega ETA_RUV ~ 0.10";
+    assert!(TWO_CPT_ODE_RUV.contains(PROP) && TWO_CPT_ODE_RUV.contains(SIG));
+    assert!(TWO_CPT_ODE_RUV.contains(OM));
+    let combined = |src: &str| {
+        src.replace(SIG, "sigma PROP_ERR ~ 0.04\n  sigma ADD_ERR ~ 0.01")
+            .replace(PROP, "DV ~ combined(PROP_ERR, ADD_ERR)")
+    };
+    let additive = TWO_CPT_ODE_RUV
+        .replace(SIG, "sigma ADD_ERR ~ 0.04")
+        .replace(PROP, "DV ~ additive(ADD_ERR)");
+    let combined_first = combined(
+        &TWO_CPT_ODE_RUV
+            .replace(OM, "omega ETA_RUV ~ 0.10\n  omega ETA_CL ~ 0.09\n  omega ETA_V1 ~ 0.04"),
+    );
+    // Three σ (the third read by no row) and `η_r` between the structural η, in a block.
+    let combined_block =
+        combined(&TWO_CPT_ODE_RUV.replace(
+            OM,
+            "block_omega (ETA_CL, ETA_RUV) = [0.09, 0.02, 0.10]\n  omega ETA_V1 ~ 0.04",
+        ))
+        .replace("sigma ADD_ERR ~ 0.01", "sigma ADD_ERR ~ 0.01\n  sigma SPARE_ERR ~ 0.01");
+    let power = TWO_CPT_ODE_RUV.replace(PROP, "DV ~ power(PROP_ERR, 0.8)");
+    let in_pred = TWO_CPT_ODE_RUV.replace("V2 = TVV2", "V2 = TVV2 * exp(ETA_RUV)");
+    let gn = Objective::Agq { n_agq: 1, exact: false };
+    let mut cases: Vec<(&str, String, Objective, bool, bool)> = Vec::new();
+    for (name, src, structured) in [
+        ("proportional", TWO_CPT_ODE_RUV.to_string(), true),
+        ("additive", additive, true),
+        ("combined, eta_r first", combined_first, true),
+        ("combined, three sigma, eta_r in a block", combined_block, true),
+        ("power", power, false),
+        ("eta_r in the prediction", in_pred, false),
+    ] {
+        cases.push((name, src.clone(), Objective::Focei, structured, false));
+        cases.push((name, src, gn, structured, false));
+    }
+    let p = TWO_CPT_ODE_RUV.to_string();
+    cases.push(("proportional", p.clone(), Objective::Agq { n_agq: 1, exact: true }, false, false));
+    cases.push((
+        "proportional",
+        p.clone(),
+        Objective::Agq { n_agq: 3, exact: false },
+        false,
+        false,
+    ));
+    cases.push(("proportional, M3 rows", p, Objective::Focei, false, true));
+    with_fit_stack(|| {
+        for (name, src, objective, want_structured, m3) in &cases {
+            let mut m = parse_model_string(src).unwrap();
+            assert!(m.residual_error_eta.is_some(), "{name}");
+            if *m3 {
+                m.bloq_method = crate::types::BloqMethod::M3;
+            }
+            let mut s = subject(
+                &m,
+                vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+                &TIMES,
+                &[0.1, -0.05, 0.12],
+            );
+            if *m3 {
+                s = censor(s, &[0, 7, 8]);
+            }
+            let params = moved_params(&m);
+            let x = pack_params(&params);
+            let eta = ebe_for(&m, &s, &params, 1e-12, true);
+            let h = |off: bool| {
+                STRUCT_OFF.with(|c| c.set(off));
+                STRUCT_PASSES.with(|c| c.set(0));
+                let h =
+                    subject_adjoint_cov_hessian(&m, &s, &params, &x, eta.as_slice(), *objective);
+                STRUCT_OFF.with(|c| c.set(false));
+                h
+            };
+            let label = format!("{name}, {objective:?}");
+            let got = h(false).expect("the exact Hessian");
+            let structured = STRUCT_PASSES.with(std::cell::Cell::get) > 0;
+            assert_eq!(structured, *want_structured, "{label}: structured passes {structured}");
+            if !want_structured {
+                continue;
+            }
+            let want = h(true).expect("the recorded kernel's Hessian");
+            let gap = rel_gap(got.as_slice(), want.as_slice());
+            eprintln!("RUV IIV, {label}: gap {gap:.2e}");
+            assert!(gap < 1e-10, "{label}: {gap:.2e}");
+        }
+    });
+}
+
 /// `foce_f`'s inputs for `s` at `eta` (`f`, `G`, FOCE's `f(η = 0)`, the parameters) and the
 /// gate's `1 + tr S`.
 fn foce_inputs(
@@ -13389,6 +14598,64 @@ fn d1_subject(model: &CompiledModel, doses: &[f64], times: &[f64]) -> Subject {
     use crate::types::RateMode::ModeledDuration;
     let d = |t| DoseEvent::modeled(t, 100.0, 1, false, 0.0, ModeledDuration);
     subject(model, doses.iter().map(|&t| d(t)).collect(), times, &[0.0; 2])
+}
+
+/// A non-elliptical copula's likelihood kernel is recorded once and serves every θ and η̂ of a
+/// fit: its validity and independence checks are guards on their outcome, and BB2's overflow
+/// shift is selected, not branched on. A guard on a parameter's exact value fails at every outer
+/// step, and one on BB2's `aᵢ` at every η̂ too, which records the subject again each time.
+/// Mutations: `br_value()` reads in `CopulaFamily::cdf`'s independence check or in
+/// `CopulaSpec::log_density`'s validity check redden every row; an index picked by `br_value()`
+/// in `bb2_cdf` reddens the bb2 rows.
+#[test]
+fn a_copula_kernel_is_recorded_once_across_a_fit() {
+    use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
+    let one = "  theta COP(1.5, 1.05, 20.0)\n";
+    let two = "  theta COP(1.5, 1.05, 20.0)\n  theta COQ(1.4, 1.05, 20.0)\n";
+    for (copula, thetas) in [
+        ("clayton(COP)", one),
+        ("gumbel(COP)", one),
+        ("plackett(COP)", one),
+        ("bb2(COP, COQ)", two),
+        ("asymmixed(COP, COQ)", "  theta COP(0.4, 0.0, 1.0)\n  theta COQ(0.1, -0.3, 0.5)\n"),
+        ("fgm(COP)", "  theta COP(0.4, -1.0, 1.0)\n"),
+        (
+            "khoudraji(clayton(COP), WA, WB)",
+            "  theta COP(1.5, 0.05, 20.0)\n  theta WA(0.3, 0.01, 0.99)\n  theta WB(0.4, 0.01, 0.99)\n",
+        ),
+    ] {
+        let model = density_kind_model(
+            &format!(
+                "{thetas}  omega ETA_CL ~ 0.09\n  omega ETA_D ~ 0.06\n  \
+                 copula (ETA_CL, ETA_D) ~ {copula}"
+            ),
+            "exp(ETA_D)",
+        );
+        let s = subject(
+            &model,
+            vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+            &[0.5, 1.0, 2.0, 4.0, 8.0, 11.0],
+            &[0.15, 0.1],
+        );
+        for objective in [Objective::Focei, Objective::Agq { n_agq: 1, exact: true }] {
+            let mut recorded = Vec::new();
+            for k in 0..5 {
+                let step = k as f64;
+                let mut params = model.default_params.clone();
+                for t in params.theta.iter_mut() {
+                    *t *= 1.0 + 0.01 * step;
+                }
+                let eta = [0.05 * step - 0.1, 0.12 - 0.05 * step];
+                let x = pack_params(&params);
+                kj::TEMPLATE_PROBE.with(|p| p.replace((false, 0, 0)));
+                let g = subject_adjoint_gradient(&model, &s, &params, &x, &eta, objective);
+                assert!(g.is_some(), "{copula}: not served at step {k}");
+                recorded.push(kj::TEMPLATE_PROBE.with(|p| p.replace((false, 0, 0)).1));
+            }
+            assert!(recorded[0] > 0, "{copula}: the premise, a first recording: {recorded:?}");
+            assert_eq!(recorded[1..], [0; 4], "{copula}: recorded again: {recorded:?}");
+        }
+    }
 }
 
 /// The served plan's `[f, ∂f/∂η…]` per observation at `eta`, and how many plans the call
@@ -13741,91 +15008,6 @@ fn a_rejected_step_with_non_finite_stages_matches_reconverged_fd() {
     // With the rejected attempt kept in the log every adjoint component is `NaN` and the
     // oracle's finiteness assert fails first.
     assert!(worst < 1e-7, "worst relative difference {worst:.2e}");
-}
-
-/// #3078: the step loop's log is a checkpoint its reverse runs forward again from, and the exact
-/// derivatives must be those of the full log **bit for bit** — the outer gradient (one-seed
-/// reverses) and the covariance Hessian (its bases through the rows loop, every seed's tangents
-/// in one checkpoint) — on a non-stiff and a stiff integration of a nonlinear system, and
-/// across a moving switch whose arms jump (#2649: located crossings, forced steps, recorded
-/// jumps, rejected trial steps). `REPLAY_FROM_FULL` reverses from the full log test builds keep
-/// beside the checkpoint; every replay in a test build also checks each body input it
-/// regenerates that the body reads against that log.
-///
-/// Regression caught: a replay that regenerates a read input wrongly (a save skipped, the
-/// clock or a jump's state copy not replayed) — the replay's own bitwise check fails, and an
-/// input it only passes through but that some later body reads would part the adjoints here.
-#[test]
-fn checkpointed_loop_logs_give_the_full_logs_derivatives_bit_for_bit() {
-    use crate::ode::solver::OdeMethod;
-    use crate::parser::model_parser::rhs_regcode::kernel_jit::{
-        REPLAYED, REPLAY_FROM_FULL, ROWS_RUNS,
-    };
-    let mm = |method: OdeMethod| {
-        let mut model = parse_model_string(MM_ODE).unwrap();
-        model.ode_spec.as_mut().unwrap().solver_opts.method = method;
-        let s = subject(
-            &model,
-            vec![
-                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
-                DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
-            ],
-            &TIMES,
-            &[0.1, -0.05, 0.2],
-        );
-        (model, s)
-    };
-    let (rk, rk_s) = mm(OdeMethod::Rk45);
-    let (ro, ro_s) = mm(OdeMethod::Rodas5P);
-    let (sw, sw_s) = moving_jump_fixture(3.0);
-    for (name, model, s) in
-        [("mm rk45", &rk, &rk_s), ("mm rodas5p", &ro, &ro_s), ("jump", &sw, &sw_s)]
-    {
-        assert!(in_scope(model, s), "{name}: the exact derivatives must serve it");
-        let params = moved_params(model);
-        let x = pack_params(&params);
-        let eta = ebe_for(model, s, &params, 1e-10, true);
-        let run = |from_full: bool| {
-            with_fit_stack(|| {
-                REPLAY_FROM_FULL.with(|c| c.set(from_full));
-                REPLAYED.with(|c| c.set(0));
-                ROWS_RUNS.with(|c| c.set([0; 3]));
-                let g =
-                    subject_adjoint_packed_gradient(model, s, &params, &x, eta.as_slice(), true)
-                        .expect("in scope");
-                let h = subject_adjoint_cov_hessian(
-                    model,
-                    s,
-                    &params,
-                    &x,
-                    eta.as_slice(),
-                    Objective::Focei,
-                )
-                .expect("in scope");
-                REPLAY_FROM_FULL.with(|c| c.set(false));
-                let counts =
-                    (REPLAYED.with(std::cell::Cell::get), ROWS_RUNS.with(std::cell::Cell::get)[2]);
-                let bits: Vec<u64> = g.iter().chain(h.iter()).map(|v| v.to_bits()).collect();
-                (bits, counts)
-            })
-        };
-        let (got, (replayed, rows)) = run(false);
-        let (want, _) = run(true);
-        eprintln!("{name}: {replayed} bodies replayed, {rows} rows loop runs");
-        assert!(replayed > 0, "{name}: no body was replayed");
-        assert!(rows > 0, "{name}: the covariance bases must take the rows loop");
-        assert!(got.iter().all(|&b| f64::from_bits(b).is_finite()), "{name}: finite");
-        assert_eq!(got.len(), want.len());
-        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-            assert_eq!(
-                a,
-                b,
-                "{name}: entry {i}: {} vs {} from the full log",
-                f64::from_bits(*a),
-                f64::from_bits(*b)
-            );
-        }
-    }
 }
 
 // ---- #1716: random-effect shape transforms ---------------------------------------------
@@ -14393,6 +15575,8 @@ fn every_smooth_density_kind_matches_reconverged_fd_through_the_plans() {
         ("gamma", format!("{CL}  omega ETA_D ~ 0.06 density gamma"), pos, 0.1),
         ("t block", "  theta NU(6.0, 3.0, 100.0)\n  block_omega (ETA_CL, ETA_D) = [0.09, 0.02, 0.06] density t(NU)".into(), real, 0.1),
         ("copula", "  theta MU(0.4, 0.01, 0.99)\n  block_omega (ETA_CL, ETA_D) = [0.09, 0.01, 0.03] density copula(ETA_CL = normal, ETA_D = beta(MU))".into(), unit, 0.2),
+        // Its two ETAs share no Ω block: only the density joins them in `H̃`.
+        ("clayton", format!("  theta COP(1.5, 0.05, 20.0)\n{CL}  omega ETA_D ~ 0.06\n  copula (ETA_CL, ETA_D) ~ clayton(COP)"), real, 0.1),
         ("truncated beta", format!("  theta MU(0.4, 0.01, 0.99)\n{CL}  omega ETA_D ~ 0.03 density truncated(beta(MU), 0.1, 0.9)"), unit, 0.2),
         // ζ = 200: the Bessel argument αq ≈ 2.6e3, where a fixed trapezoid step loses K₁.
         ("nig near-Gaussian", format!("  theta ZETA(200.0, 0.01, 1000.0)\n  theta RHO(0.3, -0.95, 0.95)\n{CL}  omega ETA_D ~ 0.06 density nig(ZETA, RHO)"), real, 0.1),
@@ -14432,7 +15616,7 @@ fn every_smooth_density_kind_matches_reconverged_fd_through_the_plans() {
         ("truncated cauchy", format!("{CL}  omega ETA_D ~ 0.02 density truncated(cauchy, -2, 2)"), real, 0.1),
     ];
     let mut worst = (0.0f64, "");
-    for (label, params, read, z) in oracle_cells(cases, &[0, 1, 2, 3, 4]) {
+    for (label, params, read, z) in oracle_cells(cases, &[0, 1, 2, 3, 4, 5]) {
         let model = density_kind_model(&params, read);
         assert!(model.has_densities(), "{label}: no density group");
         assert!(outer_model_in_scope(&model), "{label}: not in adjoint scope");
@@ -14454,8 +15638,8 @@ fn every_smooth_density_kind_matches_reconverged_fd_through_the_plans() {
             }
         }
     }
-    // Measured worst 5.0e-9 (truncated gamma, FOCEI) over the 39 cells × FOCEI/FOCE, the
-    // Richardson FD noise floor at EBE tolerance 1e-12; the per-PR five 2.6e-9. 10× headroom.
+    // Measured worst 5.0e-9 (truncated gamma, FOCEI) over the 40 cells × FOCEI/FOCE, the
+    // Richardson FD noise floor at EBE tolerance 1e-12; the per-PR six 2.6e-9. 10× headroom.
     assert!(worst.0 < 5e-8, "worst relative gap {:.2e} on {}", worst.0, worst.1);
 }
 
@@ -15285,5 +16469,1519 @@ fn dose_clocks_after_a_restart_match_reconverged_fd() {
         // Measured on macOS arm64: worst 1.1e-7 over the 16 cells. The bound is the sibling
         // #1978 test's, 4.5× over.
         assert!(worst < 5e-7, "{label}: {worst:.2e}");
+    }
+}
+
+// ---- the directional layout with dense seeds (Laplace contracted second order) ------------
+
+/// At the directional layout `th` over `n` directions, η seeded along the columns of `v`
+/// (tangent `r` of η_k is `v[r][k]`): each row's value, `G·v_r` and `v_rᵀ Q v_r` lanes must equal
+/// the packed second-order layout's, contracted with `v`. Returns the worst relative gap, over
+/// the value, tangent and curvature lanes. The directions are the layout's contract, unit
+/// lower-triangular in the plan's order (`v[r][k] = 0` for `rank[k] < r`, `1` at `rank[k] = r`,
+/// `Plan::th_rank`, `ode_adjoint_agq::ldl`); with `full`, every entry is live instead, which the
+/// layout's fold does not cover.
+fn dense_th_gap(model: &CompiledModel, s: &Subject, eta: &[f64], full: bool) -> (f64, Vec<u16>) {
+    use crate::sens::num::vm::Layout;
+    let n = eta.len();
+    let theta = &model.default_params.theta;
+    let l2 = Layout { n: n as u16, m: (n * (n + 1) / 2) as u16, th: false, wide: false, tan: 0 };
+    let th = Layout { n: n as u16, m: n as u16, th: true, wide: false, tan: 0 };
+    let (plan, du2, _) = plan_forward(model, s, None, theta, eta, l2).expect("layout2 served");
+    // Non-orthogonal directions, every entry below the diagonal live, in the plan's order.
+    let rank = plan.th_rank().to_vec();
+    let v: Vec<Vec<f64>> = (0..n)
+        .map(|r| {
+            (0..n)
+                .map(|k| match (rank[k] as usize).cmp(&r) {
+                    std::cmp::Ordering::Less if !full => 0.0,
+                    std::cmp::Ordering::Equal if !full => 1.0,
+                    _ => ((3 * r + 2 * k + 1) as f64).sin() + 0.3,
+                })
+                .collect()
+        })
+        .collect();
+    let l = th.lanes();
+    let mut u = vec![0.0; n * l];
+    for k in 0..n {
+        u[k * l] = eta[k];
+        for r in 0..n {
+            u[k * l + 1 + r] = v[r][k];
+        }
+    }
+    let mut p = vec![0.0; theta.len() * l];
+    for (j, &t) in theta.iter().enumerate() {
+        p[j * l] = t;
+    }
+    let n_obs = s.observations.len();
+    let mut du = vec![0.0; (n_obs + 1) * l];
+    assert!(plan.forward_layout(th, &u, &p, &mut du).is_some(), "th forward served");
+    let (lw, tri) = (l2.lanes(), |a: usize, b: usize| a.max(b) * (a.max(b) + 1) / 2 + a.min(b));
+    let mut worst = 0.0f64;
+    for j in 0..n_obs {
+        let row2 = &du2[j * lw..(j + 1) * lw];
+        let rowt = &du[j * l..(j + 1) * l];
+        let mut gap = |got: f64, want: f64| {
+            assert!(got.is_finite() && want.is_finite());
+            worst = worst.max((got - want).abs() / (1.0 + want.abs()));
+        };
+        gap(rowt[0], row2[0]);
+        for r in 0..n {
+            let g: f64 = (0..n).map(|a| row2[1 + a] * v[r][a]).sum();
+            let h: f64 = (0..n)
+                .flat_map(|a| (0..n).map(move |b| (a, b)))
+                .map(|(a, b)| v[r][a] * v[r][b] * row2[1 + n + tri(a, b)])
+                .sum();
+            gap(rowt[1 + r], g);
+            gap(rowt[1 + n + r], h);
+        }
+    }
+    (worst, rank)
+}
+
+#[test]
+fn th_layout_with_triangular_seeds_matches_the_packed_second_order_lanes() {
+    let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let closed = tight(parse_model_string(ONE_CPT_ORAL).unwrap());
+    let sc = subject(&closed, doses(), &TIMES, &[0.1, -0.05, 0.03]);
+    let ode = tight(parse_model_string(ADDITIVE_FOUR_ETA).unwrap());
+    let so = subject(&ode, doses(), &TIMES, &[0.1, -0.05, 0.03, 0.02]);
+    let iov = tight(parse_model_string(ODE_IOV).unwrap());
+    let si = iov_subject(&iov);
+    let chain = tight(parse_model_string(&chain_q(3)).unwrap());
+    let sch = subject(&chain, doses(), &TIMES, &[0.05; 3]);
+    let [(p0, mp, sp), (p1, ms, ss)] = pruned_chain_cases();
+    for (label, m, s, n) in [
+        (p0, &mp, &sp, 3),
+        (p1, &ms, &ss, 3),
+        ("closed form", &closed, &sc, 3),
+        ("ODE", &ode, &so, 4),
+        ("IOV ODE", &iov, &si, 8),
+        ("ODE chain", &chain, &sch, 3),
+    ] {
+        let eta: Vec<f64> = (0..n).map(|k| 0.04 * (k as f64 + 1.0) - 0.07).collect();
+        let (worst, rank) = dense_th_gap(m, s, &eta, false);
+        // The fold is live: seeds outside the contract read its zeros and ones instead.
+        let (full, _) = dense_th_gap(m, s, &eta, true);
+        eprintln!(
+            "th triangular seeds, {label}: worst gap {worst:.2e} (every entry live {full:.2e}), rank {rank:?}"
+        );
+        assert!(worst < 1e-9, "{label}: {worst:.2e}");
+        assert!(full > 1e-6, "{label}: the fold took no seed lane ({full:.2e})");
+        // Not η's own order on the chain: the permuted directions are exercised.
+        if label.contains("chain") || label.contains("pruned") {
+            assert!(rank.iter().enumerate().any(|(k, &r)| r as usize != k), "{rank:?}");
+        }
+    }
+}
+
+/// A saturable chain whose η sit downstream first (`ETA_KE` on the last state only, `ETA_KA` on
+/// all of them), so the states carry different directions and the directional layout's order is
+/// not η's own.
+const PRUNED_CHAIN: &str = r#"
+[parameters]
+  theta TVKE(0.4, 0.01, 10.0)
+  theta TVVM(20.0, 0.1, 500.0)
+  theta TVKA(1.0, 0.01, 10.0)
+  omega ETA_KE ~ 0.09
+  omega ETA_VM ~ 0.09
+  omega ETA_KA ~ 0.09
+  sigma PROP ~ 0.1 (sd)
+[individual_parameters]
+  KE = TVKE*exp(ETA_KE)
+  VM = TVVM*exp(ETA_VM)
+  KA = TVKA*exp(ETA_KA)
+[structural_model]
+  ode(states=[depot, central, effect])
+[odes]
+  d/dt(depot) = -KA*depot
+  d/dt(central) = KA*depot - VM*central/(50 + central)
+  d/dt(effect) = KE*(central - effect)
+[scaling]
+  y = effect/10
+[error_model]
+  DV ~ proportional(PROP)
+"#;
+
+/// [`PRUNED_CHAIN`] after a plain dose, and at steady state.
+fn pruned_chain_cases() -> [(&'static str, CompiledModel, Subject); 2] {
+    [("ODE, pruned states", false), ("ODE, pruned states, steady state", true)].map(
+        |(label, ss)| {
+            let m = tight(parse_model_string(PRUNED_CHAIN).unwrap());
+            let doses = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, ss, if ss { 24.0 } else { 0.0 })];
+            let s = subject(&m, doses, &TIMES, &[0.1, -0.05, 0.03]);
+            (label, m, s)
+        },
+    )
+}
+
+/// The exact-anchor gradient through the contracted second-order route against the full
+/// second-order layout it replaces (`ExactRoute::Layout2`): the same quantity by two routes, so
+/// they agree to round-off. Returns the worst relative gap over the packed coordinates and over
+/// the mode response `dη̂/dx` formed in the same pass (the contracted route mixes its rows from
+/// the Hessian reverse's θ lanes, layout2 reverses them), having checked that the contracted run
+/// really took the contracted route (`contracted_runs`): the fallback to the full layout would
+/// otherwise make the comparison vacuous.
+fn contracted_vs_layout2_gap(model: &CompiledModel, s: &Subject, n_agq: usize) -> f64 {
+    let params = moved_params(model);
+    let x = pack_params(&params);
+    let eta = ebe_for(model, s, &params, 1e-12, true);
+    let pt = PackedPoint::new(&params, &x).expect("packed point");
+    let objective = Objective::Agq { n_agq, exact: true };
+    let run = || {
+        let g = subject_adjoint_gradient(model, s, &params, &x, eta.as_slice(), objective)
+            .expect("in adjoint scope");
+        let (g2, dx) =
+            subject_adjoint_gradient_and_eta_dx_at(model, s, &pt, eta.as_slice(), objective);
+        assert_eq!(g2.as_ref(), Some(&g), "the gradient with the mode response is the same");
+        let dx: Vec<f64> =
+            dx.expect("a mode response").iter().flat_map(|c| c.iter().copied()).collect();
+        (g, dx)
+    };
+    set_exact_route(ExactRoute::Contracted);
+    let before = contracted_runs();
+    let contracted = run();
+    assert_eq!(contracted_runs(), before + 2, "the contracted route served both");
+    set_exact_route(ExactRoute::Layout2);
+    let oracle = run();
+    assert_eq!(contracted_runs(), before + 2, "the oracle is the full layout");
+    set_exact_route(ExactRoute::Auto);
+    let mut worst = 0.0f64;
+    for (c, o) in [(&contracted.0, &oracle.0), (&contracted.1, &oracle.1)] {
+        assert!(c.len() == o.len() && !o.is_empty());
+        for (c, o) in c.iter().zip(o) {
+            assert!(c.is_finite() && o.is_finite());
+            worst = worst.max((c - o).abs() / (1.0 + o.abs()));
+        }
+    }
+    worst
+}
+
+/// Contracted against layout2 on closed form, ODE and IOV ODE (up to `q = 12`: 3 BSV + 3 κ over
+/// 3 occasions), Laplace everywhere and AGQ(3) while the grid is small (`q ≤ 4`: 81 nodes).
+/// Measured worst gaps over the gradient and the mode response (printed): closed form 2.2e-15 /
+/// 7.5e-16 (Laplace / AGQ 3), 4-η ODE 1.2e-13 / 7.4e-13, IOV ODE q = 8 1.4e-15, IOV q = 11
+/// 5.9e-15; bound 1e-11. On a grid the two routes' anchors differ in the last bit, which moves an
+/// ODE node's adaptive steps: 4-η ODE / AGQ 3 is 1.7e-11, and nudging the layout2 route's own
+/// factor by one ulp moves its gradient by 3.5e-12. Bound 1e-10 there, 6× over the worst.
+#[test]
+fn contracted_exact_anchor_gradient_matches_the_layout2_route() {
+    let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let closed = tight(parse_model_string(ONE_CPT_ORAL).unwrap());
+    let sc = subject(&closed, doses(), &TIMES, &[0.1, -0.05, 0.03]);
+    let ode = tight(parse_model_string(ADDITIVE_FOUR_ETA).unwrap());
+    let so = subject(&ode, doses(), &TIMES, &[0.1, -0.05, 0.03, 0.02]);
+    let iov = tight(parse_model_string(ODE_IOV).unwrap());
+    let si = iov_subject(&iov);
+    let iov3 = tight(parse_model_string(&iov_q(1, 1)).unwrap());
+    let s3 = iov_subject_occ(&iov3, 2, 3);
+    let iov11 = tight(parse_model_string(&iov_q(2, 3)).unwrap());
+    let s11 = iov_subject_occ(&iov11, 3, 4);
+    let iov12 = tight(parse_model_string(&iov_q(3, 3)).unwrap());
+    let s12 = iov_subject_occ(&iov12, 3, 4);
+    let [(p0, mp, sp), (p1, ms, ss)] = pruned_chain_cases();
+    for (label, m, s) in [
+        (p0, &mp, &sp),
+        (p1, &ms, &ss),
+        ("closed form", &closed, &sc),
+        ("ODE", &ode, &so),
+        ("IOV ODE q8", &iov, &si),
+        ("IOV q3", &iov3, &s3),
+        ("IOV q11", &iov11, &s11),
+        ("IOV q12", &iov12, &s12),
+    ] {
+        for n_agq in [1, 3] {
+            // 3 nodes over q = 8 is 6561 nodes: only the small models run AGQ.
+            if n_agq > 1 && m.n_eta + m.n_kappa * s.dose_occasions.len().max(1) > 4 {
+                continue;
+            }
+            let worst = contracted_vs_layout2_gap(m, s, n_agq);
+            eprintln!("contracted vs layout2, {label}, n_agq {n_agq}: {worst:.2e}");
+            let bound = if n_agq == 1 { 1e-11 } else { 1e-10 };
+            assert!(worst < bound, "{label} n_agq {n_agq}: {worst:.2e}");
+        }
+    }
+}
+
+/// Every kind of row the exact anchor scores, by name: more than one dose, transformed and
+/// combined errors, a block Ω, M3, a nonlinear ODE, and the rows that meet η other than through
+/// their own prediction (FREM, IIV on the residual error, a dense `R`, η densities, an SDE
+/// filter), plus a non-Gaussian endpoint beside IOV.
+fn contracted_row_kinds() -> Vec<(&'static str, CompiledModel, Subject)> {
+    let dose = |t: f64| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0);
+    let times = [0.5, 1.0, 2.0, 4.0, 8.0, 12.5, 14.0, 18.0, 24.0];
+    let two = || vec![dose(0.0), dose(12.0)];
+    let mut v = Vec::new();
+    let mut plain = |name, src: &str, shift: f64, eta: &[f64]| {
+        let m = tight(parse_model_string(src).unwrap());
+        let s = subject(&m, two(), &times.map(|t| t + shift), eta);
+        v.push((name, m, s));
+    };
+    plain("closed form, two doses", ONE_CPT_ORAL, 0.0, &[0.1, -0.05, 0.2]);
+    plain("ODE chain, two doses", &chain_q(4), 0.0, &[0.05; 4]);
+    plain("log-transformed, lag", ONE_CPT_ORAL_LAG_LTBS, 1.0, &[0.1, -0.05, 0.2]);
+    plain("combined error, block omega", TWO_CPT_INF_COMBINED_BLOCK, 0.0, &[0.1, -0.05, 0.08]);
+    for (name, src) in [("M3, closed form", ONE_CPT_ORAL.to_string()), ("M3, ODE", chain_q(3))] {
+        let mut m = tight(parse_model_string(&src).unwrap());
+        m.bloq_method = crate::types::BloqMethod::M3;
+        let s = censor(subject(&m, two(), &times, &[0.05; 3]), &[0, 7, 8]);
+        v.push((name, m, s));
+    }
+    let (m, s) = ltbs_combined_fixture("");
+    v.push(("log-transformed, combined", m, s));
+    let m = tight(parse_model_string(MM_ODE).unwrap());
+    let s = subject(&m, two(), &times, &vec![0.05; m.n_eta]);
+    v.push(("Michaelis-Menten", m, s));
+    let m = parse_model_string(FREM_MODEL).unwrap();
+    let mut s = subject_shell(vec![dose(0.0)], &[1.0, 6.0, 24.0, 0.0]);
+    s.fremtype = vec![0, 0, 0, 100];
+    let theta = &m.default_params.theta;
+    let pr = crate::pk::compute_predictions_with_tv(&m, &s, theta, &[0.1, -0.05, 0.15, 0.0]);
+    for j in 0..3 {
+        s.observations[j] = pr[j] * 0.85;
+    }
+    s.observations[3] = 79.0;
+    v.push(("FREM", m, s));
+    let m = tight(parse_model_string(TWO_CPT_ODE_RUV).unwrap());
+    let s = subject(&m, vec![dose(0.0)], &TIMES, &[0.1, -0.05, 0.0]);
+    v.push(("IIV on the residual error", m, s));
+    for (name, src) in [
+        ("block_sigma", dense_src("", true)),
+        ("AR(1)", dense_src("  correlation ar1(RHO) by ARM\n", false)),
+    ] {
+        let m = parse_model_string(&src).unwrap();
+        let s = dense_subject(&m);
+        v.push((name, m, s));
+    }
+    let m = parse_model_string(DENSITY_1CPT).unwrap();
+    let s = density_subject(&m);
+    v.push(("eta densities", m, s));
+    let (m, s) = sde_fixture();
+    v.push(("SDE", m, s));
+    #[cfg(feature = "survival")]
+    {
+        use crate::types::{EventType, ObsRecord};
+        let ka = "  theta TVKA(1.2, 0.05, 20.0)\n";
+        let src = ODE_IOV.replace(ka, &format!("{ka}  theta TVLAM(0.05, 0.001, 10.0)\n")).replace(
+            "[fit_options]",
+            "[event_model]\n  cmt    = 3\n  family = exponential\n  \
+                 scale  = TVLAM * exp(0.5 * ETA_CL)\n[fit_options]",
+        );
+        let m = tight(parse_model_string(&src).unwrap());
+        let mut s = iov_subject(&m);
+        s.obs_records = vec![ObsRecord::Event {
+            time: 15.0,
+            event_type: EventType::Exact,
+            entry_time: 0.0,
+            cmt: 3,
+        }];
+        v.push(("IOV and an event", m, s));
+    }
+    v
+}
+
+/// No kind of row is left on the full second-order layout: gradient, mode response and covariance
+/// Hessian of each contract `Q` (both counted) and equal the full layout's. Measured worst: gradient
+/// and mode response 9.6e-15, covariance 5.2e-15, both on the SDE filter.
+#[test]
+fn every_kind_of_row_is_contracted() {
+    for (name, m, s) in contracted_row_kinds() {
+        let q = m.n_eta + m.n_kappa * s.dose_occasions.len();
+        for n_agq in if q <= 4 { vec![1, 3] } else { vec![1] } {
+            let grad = contracted_vs_layout2_gap(&m, &s, n_agq);
+            let obj = Objective::Agq { n_agq, exact: true };
+            let (cov, _, n) = contracted_cov_gap(&m, &s, obj, false);
+            eprintln!("{name}, n_agq {n_agq}: gradient {grad:.2e}, covariance {cov:.2e}");
+            assert_eq!(n, 1, "{name} n_agq {n_agq}: the covariance basis was contracted");
+            assert!(grad < 1e-13, "{name} n_agq {n_agq}: gradient {grad:.2e}");
+            assert!(cov < 1e-13, "{name} n_agq {n_agq}: covariance {cov:.2e}");
+        }
+    }
+}
+
+/// The curvature sweep gives the rows one first-order reverse each gives (`CURVATURE_BY_SEEDS`),
+/// through the packed gradient and the mode response, for every kind of row under every objective
+/// that takes it, on the pruned ODE chain, whose steady state runs a cycle's sub-plan, and with
+/// one random effect.
+/// Measured worst: 9.2e-14.
+/// Mutations: drop the tangent seeds in `curvature_seeds`, the second half's offset in
+/// `join_reverses` (both reverses on one adjoint buffer), or the fold's spec in the `Curvature`
+/// kernel (every lane of a direct η seed read as zero) -> the rows differ.
+#[test]
+fn the_curvature_sweep_matches_a_reverse_per_row() {
+    use ferx_model::sens::ode_provider::adjoint::{
+        subject_adjoint_gradient_and_mode_at, ModeOut, Objective, PackedPoint, CURVATURE_BY_SEEDS,
+        CURVATURE_SWEEPS,
+    };
+    let mut cases = contracted_row_kinds();
+    cases.extend(pruned_chain_cases());
+    let one_eta_ode = ["ETA_V", "ETA_K1"].iter().fold(chain_q(3), |s, e| {
+        s.replace(&format!("  omega {e} ~ 0.1\n"), "").replace(&format!(" * exp({e})"), "")
+    });
+    for (name, src) in [("closed form, one η", closed_form_q(1)), ("ODE, one η", one_eta_ode)] {
+        let m = tight(parse_model_string(&src).unwrap());
+        let doses = [0.0, 12.0].map(|t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0)).to_vec();
+        assert_eq!(m.n_eta, 1);
+        let s = subject(&m, doses, &TIMES, &[0.1]);
+        cases.push((name, m, s));
+    }
+    let branch = MM_ODE.replace(
+        "((CL * KM / (KM + central / V)) / V) * central",
+        "(if (central > 30.0) CL * central / V else 0.5 * CL * sqrt(central))",
+    );
+    assert_ne!(branch, MM_ODE);
+    let m = tight(parse_model_string(&branch).unwrap());
+    let s = subject(&m, vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)], &TIMES, &[0.05; 3]);
+    cases.push(("ODE, a branch on a state", m, s));
+    let mut worst = 0.0f64;
+    for (name, m, s) in cases {
+        let q = m.n_eta + m.n_kappa * s.dose_occasions.len();
+        let params = moved_params(&m);
+        let x = pack_params(&params);
+        let eta = ebe_for(&m, &s, &params, 1e-12, true);
+        let pt = PackedPoint::new(&params, &x).unwrap();
+        let mut objectives = vec![
+            Objective::Foce,
+            Objective::Focei,
+            Objective::Agq { n_agq: 1, exact: false },
+            Objective::Agq { n_agq: 1, exact: true },
+        ];
+        if q <= 4 {
+            objectives.push(Objective::Agq { n_agq: 3, exact: false });
+        }
+        for obj in objectives {
+            let run = |by_seeds: bool| {
+                CURVATURE_BY_SEEDS.with(|c| c.set(by_seeds));
+                let before = CURVATURE_SWEEPS.with(|c| c.get());
+                let mut out = ModeOut { want_dx: true, ..ModeOut::default() };
+                let g = subject_adjoint_gradient_and_mode_at(
+                    &m,
+                    &s,
+                    &pt,
+                    eta.as_slice(),
+                    obj,
+                    &mut out,
+                );
+                CURVATURE_BY_SEEDS.with(|c| c.set(false));
+                let sweeps = CURVATURE_SWEEPS.with(|c| c.get()) - before;
+                (g, out.eta_dx, sweeps)
+            };
+            let ((g, dx, n), (g1, dx1, _)) = (run(false), run(true));
+            let (Some(g), Some(g1)) = (g, g1) else { panic!("{name} {obj:?}: declined") };
+            assert!(n > 0, "{name} {obj:?}: the sweep ran");
+            let gap = |a: &[f64], b: &[f64]| {
+                assert_eq!(a.len(), b.len(), "{name} {obj:?}");
+                assert!(a.iter().chain(b).all(|v| v.is_finite()), "{name} {obj:?}: finite");
+                let size = b.iter().fold(1e-300, |z: f64, v| z.max(v.abs())); // nan-ok: asserted finite above
+                let d = a.iter().zip(b).map(|(x, y)| (x - y).abs() / size);
+                d.fold(0.0, f64::max) // nan-ok: asserted finite above
+            };
+            let flat = |d: Vec<nalgebra::DVector<f64>>| -> Vec<f64> {
+                d.iter().flat_map(|c| c.iter().copied()).collect()
+            };
+            let (dx, dx1) = (flat(dx.expect("response")), flat(dx1.expect("response")));
+            let w = gap(&g, &g1).max(gap(&dx, &dx1));
+            eprintln!("{name} {obj:?}: {w:.2e}");
+            assert!(w.is_finite() && w < 1e-12, "{name} {obj:?}: {w:.2e}");
+            worst = worst.max(w);
+        }
+    }
+    eprintln!("curvature sweep, worst: {worst:.2e}");
+}
+
+/// The contraction does not depend on the units: an additive η on a volume beside a log-scale one
+/// on clearance, the volume in L, mL, µL and 0.1 µL. `W`'s entries go up to 1e14 apart, where a
+/// pivot read against the largest dropped the volume's direction (gradient off in the second
+/// digit, covariance by 2e-4, both routes counted as served). Measured worst: 6.6e-14 and 2.2e-16.
+#[test]
+fn the_contraction_is_unit_free() {
+    for volume_first in [true, false] {
+        for unit in [1.0, 1e3, 1e6, 1e7] {
+            let v = 30.0 * unit;
+            let om_v = format!("  omega ETA_V ~ {}\n", (0.2 * v) * (0.2 * v));
+            let om_cl = "  omega ETA_CL ~ 0.09\n".to_string();
+            let (omegas, eta) = if volume_first {
+                (om_v + &om_cl, [0.05 * v, 0.1])
+            } else {
+                (om_cl + &om_v, [0.1, 0.05 * v])
+            };
+            let src = format!(
+                "[parameters]\n  theta TVCL({}, {}, {})\n  theta TVV({v}, {}, {})\n  \
+                 theta TVKA(1.2, 0.05, 20.0)\n{omegas}  sigma PROP_ERR ~ 0.1 (sd)\n\
+                 [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV + ETA_V\n  KA = TVKA\n\
+                 [structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n\
+                 [error_model]\n  DV ~ proportional(PROP_ERR)\n",
+                4.0 * unit,
+                0.1 * unit,
+                100.0 * unit,
+                v / 30.0,
+                v * 20.0,
+            );
+            let m = parse_model_string(&src).unwrap();
+            let doses = vec![DoseEvent::new(0.0, 100.0 * unit, 1, 0.0, false, 0.0)];
+            let s = subject(&m, doses, &TIMES, &eta);
+            let label = format!("volume first {volume_first}, unit {unit:.0e}");
+            let grad = contracted_vs_layout2_gap(&m, &s, 1);
+            let obj = Objective::Agq { n_agq: 1, exact: true };
+            let (cov, _, n) = contracted_cov_gap(&m, &s, obj, false);
+            eprintln!("{label}: gradient {grad:.2e}, covariance {cov:.2e}");
+            assert_eq!(n, 1, "{label}: contracted");
+            assert!(grad < 1e-12, "{label}: gradient {grad:.2e}");
+            assert!(cov < 1e-14, "{label}: covariance {cov:.2e}");
+        }
+    }
+}
+
+/// The mu fold's own check guards the contracted curvature as it does the dense one: a θ wrongly
+/// marked as folded (`TVCL`, which also scales `V2`) is seen on either route, and the subject
+/// declines instead of returning a Hessian without that θ's other route (29% off when the
+/// contracted route skipped the check). The honest spec passes the check at round-off.
+#[test]
+fn a_wrong_mu_fold_declines_on_the_contracted_route() {
+    use ferx_model::sens::ode_provider::adjoint::hessian::basis::{
+        COV_CONTRACTED, COV_CONTRACT_OFF, FOLD_CHECK_WORST,
+    };
+    let src = closed_form_q(3).replace("  V2 = TVV2\n", "  V2 = TVV2 * (TVCL / 4.0)\n");
+    let honest = tight(parse_model_string(&src).unwrap());
+    let mut wrong = tight(parse_model_string(&src).unwrap());
+    wrong.indiv_param_partials.mu_fold_mut().thetas.push(0);
+    let s =
+        subject(&honest, vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)], &TIMES, &[0.05; 3]);
+    let params = moved_params(&honest);
+    let x = pack_params(&params);
+    let eta = ebe_for(&honest, &s, &params, 1e-12, true);
+    let run = |m: &CompiledModel, off: bool| {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(crate::FIT_RAYON_STACK_SIZE)
+                .spawn_scoped(scope, || {
+                    COV_CONTRACT_OFF.with(|c| c.set(off));
+                    let obj = Objective::Agq { n_agq: 1, exact: true };
+                    let h = subject_adjoint_cov_hessian(m, &s, &params, &x, eta.as_slice(), obj);
+                    let worst = FOLD_CHECK_WORST.with(std::cell::Cell::get);
+                    (h.is_some(), COV_CONTRACTED.with(std::cell::Cell::get), worst)
+                })
+                .expect("spawn")
+                .join()
+                .expect("join")
+        })
+    };
+    for off in [false, true] {
+        let (served, n, worst) = run(&wrong, off);
+        eprintln!("wrong fold, dense {off}: served {served}, contracted {n}, check {worst:.2e}");
+        assert!(n > 0 || off, "the contracted route was the one checked");
+        assert!(!served && worst > 0.1, "dense {off}: served {served}, check {worst:.2e}");
+        let (served, _, worst) = run(&honest, off);
+        assert!(served && worst < 1e-12, "dense {off}: served {served}, check {worst:.2e}");
+    }
+}
+
+/// A pass the subject itself refuses (an indefinite `H` away from the mode, no step to a mode
+/// allowed) is not run again at the full layout, which refuses it too: only a contracted kernel
+/// that did not serve is.
+#[test]
+fn a_pass_without_a_mode_is_not_retried_at_the_full_layout() {
+    use ferx_model::sens::ode_provider::adjoint::CONTRACTED_RETRIES;
+    let m = tight(parse_model_string(&closed_form_q(4)).unwrap());
+    let s = subject(&m, vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)], &TIMES, &[0.05; 4]);
+    let params = moved_params(&m);
+    let x = pack_params(&params);
+    let mode = ebe_for(&m, &s, &params, 1e-12, true);
+    let away = (0..4)
+        .flat_map(|k| [0.5, 1.0, 1.5, 2.0, 2.5, 3.0].map(|d| (k, d)))
+        .flat_map(|(k, d)| [(k, d), (k, -d)])
+        .map(|(k, d)| {
+            let mut e = mode.as_slice().to_vec();
+            e[k] += d;
+            e
+        })
+        .find(|e| exact_inner_hessian(&m, &s, &params, e).is_some_and(|h| h.cholesky().is_none()))
+        .expect("a point with an indefinite H");
+    let _off = PolishOff::new();
+    let run = |route| {
+        set_exact_route(route);
+        let before = CONTRACTED_RETRIES.with(std::cell::Cell::get);
+        let obj = Objective::Agq { n_agq: 1, exact: true };
+        let g = subject_adjoint_gradient(&m, &s, &params, &x, &away, obj);
+        set_exact_route(ExactRoute::Auto);
+        (g.is_some(), CONTRACTED_RETRIES.with(std::cell::Cell::get) - before)
+    };
+    assert_eq!(run(ExactRoute::Layout2), (false, 0), "the full layout refuses the point too");
+    assert_eq!(run(ExactRoute::Auto), (false, 0), "refused once, not twice");
+    assert!(run(ExactRoute::Declines).1 > 0, "a kernel that did not serve is retried");
+}
+
+/// Where the contracted attempt declines (the Hessian's reverse, the row weights or the
+/// directional forward not served), the exact gradient is the full layout's, not lost: forced
+/// by `ExactRoute::Declines`, bit-identical to `ExactRoute::Layout2` and not counted as a
+/// contracted run; the same call under `Auto` is counted.
+#[test]
+fn a_declined_contracted_route_falls_back_to_the_full_layout() {
+    let iov = tight(parse_model_string(&iov_q(1, 1)).unwrap());
+    let s = iov_subject_occ(&iov, 2, 3);
+    let params = moved_params(&iov);
+    let x = pack_params(&params);
+    let eta = ebe_for(&iov, &s, &params, 1e-12, true);
+    let run = || {
+        subject_adjoint_gradient(
+            &iov,
+            &s,
+            &params,
+            &x,
+            eta.as_slice(),
+            Objective::Agq { n_agq: 1, exact: true },
+        )
+    };
+    let before = contracted_runs();
+    set_exact_route(ExactRoute::Declines);
+    let fell_back = run().expect("the full layout serves it");
+    assert_eq!(contracted_runs(), before, "a declined contracted run is not counted");
+    set_exact_route(ExactRoute::Layout2);
+    let oracle = run().expect("in scope");
+    set_exact_route(ExactRoute::Auto);
+    assert_eq!(fell_back, oracle);
+    set_exact_route(ExactRoute::Contracted);
+    let contracted = run().expect("in scope");
+    set_exact_route(ExactRoute::Auto);
+    assert_eq!(contracted_runs(), before + 1);
+    assert_ne!(contracted, oracle, "the two routes differ in the last bits, or this pins nothing");
+}
+
+/// Production (`ExactRoute::Auto`) takes the contracted route at every `q`, the small ones a
+/// lane threshold once kept on the dense `Q` lanes (`q = 2`, `4`) included: each run is counted,
+/// and agrees with the full layout (the oracle) to round-off but not bit for bit — a route
+/// that fell back to the dense lanes would be bit-identical and not counted.
+#[test]
+fn the_exact_anchor_contracts_at_every_q() {
+    let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    for q in [2, 4, 5, 6] {
+        let src = if q < 5 { closed_form_q(q) } else { chain_q(q) };
+        let m = tight(parse_model_string(&src).unwrap());
+        let s = subject(&m, doses(), &TIMES, &vec![0.05; q]);
+        let params = moved_params(&m);
+        let x = pack_params(&params);
+        let eta = ebe_for(&m, &s, &params, 1e-12, true);
+        let run = || {
+            subject_adjoint_gradient(
+                &m,
+                &s,
+                &params,
+                &x,
+                eta.as_slice(),
+                Objective::Agq { n_agq: 1, exact: true },
+            )
+            .expect("in adjoint scope")
+        };
+        set_exact_route(ExactRoute::Auto);
+        let before = contracted_runs();
+        let auto = run();
+        assert_eq!(contracted_runs(), before + 1, "q = {q}: contracted");
+        set_exact_route(ExactRoute::Layout2);
+        let oracle = run();
+        set_exact_route(ExactRoute::Auto);
+        assert_ne!(auto, oracle, "q = {q}: not the dense lanes' bits");
+        assert!(auto.iter().all(|v| v.is_finite()), "q = {q}");
+        for (a, o) in auto.iter().zip(&oracle) {
+            assert!((a - o).abs() <= 1e-9 * (1.0 + o.abs()), "q = {q}: {a} vs {o}");
+        }
+    }
+}
+
+/// The exact anchor's covariance Hessian with its `Q` contracted along `W`'s directions
+/// (`COV_CONTRACTED` counts each) against the same Hessian on the dense `Q` lanes
+/// (`COV_CONTRACT_OFF`) and against a reverse per direction (`REVERSE_PER_DIRECTION`, the
+/// forward-over-reverse sweep's own oracle, which never contracts). `(structured, recorded)`:
+/// the structured kernel's pass and the recorded kernel's. Returns the worst relative gap of
+/// the contracted Hessian to either oracle and the contracted runs seen.
+fn contracted_cov_gap(
+    model: &CompiledModel, s: &Subject, objective: Objective, struct_off: bool,
+) -> (f64, f64, usize) {
+    let params = moved_params(model);
+    let x = pack_params(&params);
+    let eta = ebe_for(model, s, &params, 1e-12, true);
+    let run = |off: bool, per_dir: bool| {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(crate::FIT_RAYON_STACK_SIZE)
+                .spawn_scoped(scope, || {
+                    use ferx_model::sens::ode_provider::adjoint::hessian::basis::{
+                        COV_CONTRACTED, COV_CONTRACT_OFF,
+                    };
+                    use ferx_model::sens::ode_provider::adjoint::hessian::st::STRUCT_OFF;
+                    COV_CONTRACT_OFF.with(|c| c.set(off));
+                    STRUCT_OFF.with(|c| c.set(struct_off));
+                    ferx_model::sens::ode_provider::adjoint::hessian::REVERSE_PER_DIRECTION
+                        .with(|c| c.set(per_dir));
+                    COV_CONTRACTED.with(|c| c.set(0));
+                    let h = ferx_model::sens::ode_provider::adjoint::subject_adjoint_cov_hessian_with_gradient_at(
+                        model,
+                        s,
+                        &PackedPoint::new(&params, &x)
+                            .expect("packed point"),
+                        eta.as_slice(),
+                        objective,
+                    )
+                    .expect("in adjoint scope");
+                    (h, COV_CONTRACTED.with(std::cell::Cell::get))
+                })
+                .expect("spawn")
+                .join()
+                .expect("join")
+        })
+    };
+    let ((h, g), n) = run(false, false);
+    let ((h_dense, g_dense), n_dense) = run(true, false);
+    let ((h_rpd, _), _) = run(false, true);
+    assert_eq!(n_dense, 0, "the switch keeps every curvature on the dense lanes");
+    let g = g.expect("gradient");
+    let g_dense = g_dense.expect("gradient");
+    let (a, b, c) = (
+        rel_gap(h.as_slice(), h_dense.as_slice()),
+        rel_gap(h.as_slice(), h_rpd.as_slice()),
+        rel_gap(&g, &g_dense),
+    );
+    (a.max(c), b, n)
+}
+
+/// The contracted covariance Hessian (one contracted curvature per subject, counted) on closed
+/// form q3, a 4-η ODE, IOV q3 and IOV ODE q8, Laplace and AGQ(3) (q ≤ 4), structured and recorded
+/// kernel, against the dense `Q` lanes and a reverse per direction. Measured worst gaps: vs dense
+/// ≤ 9.7e-14 (ODE, structured kernel off; the directions are `W`'s `L·D·Lᵀ`, not orthonormal),
+/// gradients identical to ≤ 1e-16; vs a reverse per direction ≤ 8.2e-14 under Laplace, and
+/// 8.4e-10 under the ODE's AGQ(3), which the dense route shows to the same oracle too (a property
+/// of that oracle there, not of the contraction, which is 3.7e-16 off dense). Bounds 1e-12 /
+/// 1e-12 / 1e-8: ≥ 10× / 12× / 12× over the worst.
+#[test]
+fn contracted_cov_hessian_matches_the_dense_q_route() {
+    let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let closed = tight(parse_model_string(ONE_CPT_ORAL).unwrap());
+    let sc = subject(&closed, doses(), &TIMES, &[0.1, -0.05, 0.03]);
+    let ode = tight(parse_model_string(ADDITIVE_FOUR_ETA).unwrap());
+    let so = subject(&ode, doses(), &TIMES, &[0.1, -0.05, 0.03, 0.02]);
+    let iov3 = tight(parse_model_string(&iov_q(1, 1)).unwrap());
+    let s3 = iov_subject_occ(&iov3, 2, 3);
+    let iov = tight(parse_model_string(ODE_IOV).unwrap());
+    let si = iov_subject(&iov);
+    let [(p0, mp, sp), (p1, ms, ss)] = pruned_chain_cases();
+    for (label, m, s) in [
+        (p0, &mp, &sp),
+        (p1, &ms, &ss),
+        ("closed form", &closed, &sc),
+        ("ODE", &ode, &so),
+        ("IOV q3", &iov3, &s3),
+        ("IOV ODE q8", &iov, &si),
+    ] {
+        for n_agq in [1, 3] {
+            if n_agq > 1 && m.n_eta + m.n_kappa * s.dose_occasions.len().max(1) > 4 {
+                continue;
+            }
+            for struct_off in [false, true] {
+                let obj = Objective::Agq { n_agq, exact: true };
+                let (dense, rpd, n) = contracted_cov_gap(m, s, obj, struct_off);
+                eprintln!(
+                    "contracted cov Hessian, {label}, n_agq {n_agq}, struct_off {struct_off}: \
+                     {n} contracted, vs dense {dense:.2e}, vs reverse per direction {rpd:.2e}"
+                );
+                assert_eq!(n, 1, "{label}: the prediction basis's curvature was contracted");
+                assert!(
+                    dense < 1e-12,
+                    "{label} n_agq {n_agq} struct_off {struct_off}: {dense:.2e}"
+                );
+                // The reverse per direction runs every plan along the directions and the recorded
+                // quadrature: on the ODE AGQ fixture it sits 8.4e-10 from the dense route too
+                // (an ODE solve at other lanes), so it bounds only the one-node cases tightly.
+                let bound = if n_agq == 1 { 1e-12 } else { 1e-8 };
+                assert!(rpd < bound, "{label} n_agq {n_agq} struct_off {struct_off}: {rpd:.2e}");
+            }
+        }
+    }
+}
+
+/// A covariance Hessian (with its gradient) of `s` at the moved parameters on a thread with the
+/// fit pool's stack, `set` run first on that thread (the test switches) and `read` after (the
+/// counters).
+fn cov_hessian_with<R: Send>(
+    model: &CompiledModel, s: &Subject, objective: Objective, set: &(dyn Fn() + Sync),
+    read: &(dyn Fn() -> R + Sync),
+) -> (DMatrix<f64>, R) {
+    let params = moved_params(model);
+    let x = pack_params(&params);
+    let eta = ebe_for(model, s, &params, 1e-12, true);
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(crate::FIT_RAYON_STACK_SIZE)
+            .spawn_scoped(scope, || {
+                set();
+                let h =
+                    subject_adjoint_cov_hessian(model, s, &params, &x, eta.as_slice(), objective)
+                        .expect("in adjoint scope");
+                (h, read())
+            })
+            .expect("spawn")
+            .join()
+            .expect("join")
+    })
+}
+
+/// The chain ODE (a linear system: its plan runs matrix exponentials as matrix calls) at
+/// `q = 3`, `5` and `6`, Laplace, through the structured and the recorded kernel: the contracted
+/// covariance Hessian against the dense `Q` lanes. Not at `q = 4`: that fixture is ill-conditioned
+/// at its one dose (the test below).
+#[test]
+fn contracted_cov_hessian_matches_the_dense_q_route_on_the_ode_chain() {
+    use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::MAT_ROWS_OFF;
+    use ferx_model::sens::ode_provider::adjoint::hessian::basis::{
+        COV_CONTRACTED, COV_CONTRACT_OFF,
+    };
+    use ferx_model::sens::ode_provider::adjoint::hessian::st::STRUCT_OFF;
+    use ferx_model::sens::ode_provider::adjoint::hessian::REVERSE_PER_DIRECTION;
+    let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    for q in [3, 5, 6] {
+        let m = tight(parse_model_string(&chain_q(q)).unwrap());
+        let s = subject(&m, doses(), &TIMES, &vec![0.05; q]);
+        for struct_off in [false, true] {
+            let obj = Objective::Agq { n_agq: 1, exact: true };
+            let run = |off: bool, mat_off: bool, rpd: bool| {
+                cov_hessian_with(
+                    &m,
+                    &s,
+                    obj,
+                    &|| {
+                        COV_CONTRACT_OFF.with(|c| c.set(off));
+                        MAT_ROWS_OFF.with(|c| c.set(mat_off));
+                        REVERSE_PER_DIRECTION.with(|c| c.set(rpd));
+                        STRUCT_OFF.with(|c| c.set(struct_off));
+                        COV_CONTRACTED.with(|c| c.set(0));
+                    },
+                    &|| COV_CONTRACTED.with(std::cell::Cell::get),
+                )
+            };
+            let (h, n) = run(false, false, false);
+            let (h_dense, n_dense) = run(true, false, false);
+            let (h_m, _) = run(false, true, false);
+            let (h_dm, _) = run(true, true, false);
+            let (h_rpd, _) = run(false, false, true);
+            let g = |a: &DMatrix<f64>, b: &DMatrix<f64>| rel_gap(a.as_slice(), b.as_slice());
+            eprintln!(
+                "chain q{q} struct_off {struct_off}: {n} contracted; c/d {:.2e} c/cm {:.2e} d/dm {:.2e} cm/dm {:.2e} rpd: c {:.2e} d {:.2e} cm {:.2e} dm {:.2e}",
+                g(&h, &h_dense), g(&h, &h_m), g(&h_dense, &h_dm), g(&h_m, &h_dm),
+                g(&h, &h_rpd), g(&h_dense, &h_rpd), g(&h_m, &h_rpd), g(&h_dm, &h_rpd)
+            );
+            let gap = g(&h, &h_dense).max(g(&h, &h_rpd));
+            assert_eq!((n, n_dense), (1, 0), "q {q}: which route served");
+            assert!(gap < 1e-12, "chain q{q} struct_off {struct_off}: {gap:.2e}");
+        }
+    }
+}
+
+/// The one-dose chain at `q = 4` is ill-conditioned: moving one θ by its last bit moves every
+/// route's Hessian by 2e-9 to 4e-9, the dense one's included, so the routes agree to that and no
+/// closer (2.0e-9). Two doses of the same model agree to round-off (`every_kind_of_row_is_contracted`).
+#[test]
+fn the_contracted_cov_hessian_is_within_the_chains_own_last_bit_sensitivity() {
+    use ferx_model::sens::ode_provider::adjoint::hessian::basis::COV_CONTRACT_OFF;
+    let m = tight(parse_model_string(&chain_q(4)).unwrap());
+    let s = subject(&m, vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)], &TIMES, &[0.05; 4]);
+    let params = moved_params(&m);
+    let eta = ebe_for(&m, &s, &params, 1e-12, true);
+    let run = |p: &ModelParameters, off: bool| {
+        let x = pack_params(p);
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(crate::FIT_RAYON_STACK_SIZE)
+                .spawn_scoped(scope, || {
+                    COV_CONTRACT_OFF.with(|c| c.set(off));
+                    let obj = Objective::Agq { n_agq: 1, exact: true };
+                    subject_adjoint_cov_hessian(&m, &s, p, &x, eta.as_slice(), obj)
+                        .expect("in scope")
+                })
+                .expect("spawn")
+                .join()
+                .expect("join")
+        })
+    };
+    let dense = run(&params, true);
+    let gap = rel_gap(run(&params, false).as_slice(), dense.as_slice());
+    let mut own = 0.0f64;
+    for k in 0..params.theta.len() {
+        for f in [1.0 + f64::EPSILON, 1.0 - f64::EPSILON] {
+            let mut p = params.clone();
+            p.theta[k] *= f;
+            let g = rel_gap(run(&p, true).as_slice(), dense.as_slice());
+            assert!(g.is_finite());
+            own = own.max(g);
+        }
+    }
+    eprintln!("chain q4: contracted vs dense {gap:.2e}, dense under a last-bit θ {own:.2e}");
+    assert!(gap <= 4.0 * own, "{gap:.2e} against {own:.2e}");
+}
+
+/// The contracted curvature reads its directional rows forward off the basis's kept
+/// second-order one (`Plan::rows_project`) wherever the plan keeps no log of its own lanes —
+/// closed form, the chain ODE's matrix calls — and runs it where a call does (a nonlinear ODE's
+/// loop call):
+/// the same covariance Hessian as the directional forward (`ROWS_PROJECT_OFF`) and as the
+/// dense `Q` lanes, both to round-off, with the projection counted (`ROWS_PROJECTED`).
+#[test]
+fn the_directional_rows_forward_is_read_off_the_kept_second_order_one() {
+    use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::{
+        ROWS_PROJECTED, ROWS_PROJECT_OFF,
+    };
+    use ferx_model::sens::ode_provider::adjoint::hessian::basis::{
+        COV_CONTRACTED, COV_CONTRACT_OFF,
+    };
+    let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let closed = tight(parse_model_string(&closed_form_q(3)).unwrap());
+    let sc = subject(&closed, doses(), &TIMES, &[0.05; 3]);
+    let chain = tight(parse_model_string(&chain_q(3)).unwrap());
+    let sch = subject(&chain, doses(), &TIMES, &[0.05; 3]);
+    // Michaelis–Menten elimination: a nonlinear ODE, integrated by a loop call with its own log.
+    let mm = "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(40.0, 1.0, 500.0)\n  \
+        theta TVKA(1.0, 0.01, 10.0)\n  theta TVKM(5.0, 0.0, 100.0)\n  omega ETA_CL ~ 0.15\n  \
+        omega ETA_V ~ 0.15\n  omega ETA_KA ~ 0.20\n  sigma PROP_ERR ~ 0.04 (sd)\n\
+        [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)\n  \
+        KA = TVKA * exp(ETA_KA)\n  KM = TVKM\n[structural_model]\n  \
+        ode(obs_cmt=central, states=[depot, central])\n[odes]\n  d/dt(depot) = -KA * depot\n  \
+        d/dt(central) = KA * depot - ((CL * KM / (KM + central / V)) / V) * central\n\
+        [scaling]\n  obs_scale = V\n[error_model]\n  DV ~ proportional(PROP_ERR)\n";
+    let ode = tight(parse_model_string(mm).unwrap());
+    let so = subject(&ode, doses(), &TIMES, &[0.1, -0.05, 0.2]);
+    for (label, m, s, projects) in [
+        ("closed form q3", &closed, &sc, true),
+        ("chain q3", &chain, &sch, true),
+        ("Michaelis–Menten ODE", &ode, &so, false),
+    ] {
+        let obj = Objective::Agq { n_agq: 1, exact: true };
+        let run = |dense: bool, off: bool| {
+            cov_hessian_with(
+                m,
+                s,
+                obj,
+                &|| {
+                    COV_CONTRACT_OFF.with(|c| c.set(dense));
+                    ROWS_PROJECT_OFF.with(|c| c.set(off));
+                    ROWS_PROJECTED.with(|c| c.set(0));
+                    COV_CONTRACTED.with(|c| c.set(0));
+                },
+                &|| {
+                    (
+                        ROWS_PROJECTED.with(std::cell::Cell::get),
+                        COV_CONTRACTED.with(std::cell::Cell::get),
+                    )
+                },
+            )
+        };
+        let (h, n) = run(false, false);
+        let (h_fwd, n_fwd) = run(false, true);
+        let (h_dense, _) = run(true, false);
+        let g = |a: &DMatrix<f64>, b: &DMatrix<f64>| rel_gap(a.as_slice(), b.as_slice());
+        let (gf, gd) = (g(&h, &h_fwd), g(&h, &h_dense));
+        eprintln!(
+            "{label}: {n:?} projected/contracted; vs the forward {gf:.2e}, vs dense {gd:.2e} (forward vs dense {:.2e})",
+            g(&h_fwd, &h_dense)
+        );
+        assert_eq!(n, (projects as usize, 1), "{label}: which forward served");
+        assert_eq!(n_fwd, (0, 1), "{label}: the switch runs the forward");
+        assert!(gf < 1e-12 && gd < 1e-12, "{label}: {gf:.2e} {gd:.2e}");
+    }
+}
+
+/// A rows forward and reverse run each matrix call once at every seed's tangent block
+/// (`MAT_ROWS_CALLS`) instead of once per seed at one tangent (`MAT_ROWS_OFF`): the same
+/// covariance Hessian (Gauss–Newton anchor and exact anchor on the chain ODE, whose plan is
+/// matrix calls) to rounding.
+#[test]
+fn matrix_calls_carry_every_seed_of_a_rows_pass_at_once() {
+    use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::{MAT_ROWS_CALLS, MAT_ROWS_OFF};
+    let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let m = tight(parse_model_string(&chain_q(5)).unwrap());
+    let s = subject(&m, doses(), &TIMES, &vec![0.05; 5]);
+    for exact in [false, true] {
+        let obj = Objective::Agq { n_agq: 1, exact };
+        let run = |off: bool| {
+            cov_hessian_with(
+                &m,
+                &s,
+                obj,
+                &|| {
+                    MAT_ROWS_OFF.with(|c| c.set(off));
+                    MAT_ROWS_CALLS.with(|c| c.set(0));
+                },
+                &|| MAT_ROWS_CALLS.with(std::cell::Cell::get),
+            )
+        };
+        let ((h, n), (h_off, n_off)) = (run(false), run(true));
+        let gap = rel_gap(h.as_slice(), h_off.as_slice());
+        eprintln!("matrix rows, exact {exact}: {n} calls at once, gap {gap:.2e}");
+        assert!(n > 0 && n_off == 0, "exact {exact}: {n} / {n_off} matrix calls at once");
+        assert!(gap < 1e-12, "exact {exact}: {gap:.2e}");
+    }
+}
+
+/// The recorded kernel's mode response reverses the inner gradient's seeds, which put nothing on
+/// the `Q` lanes, at the first-order prefix of the kept second-order forward
+/// (`COV_SPLIT_SEEDS`): the same Hessian as every seed at the full layout (`COV_SPLIT_OFF`).
+#[test]
+fn the_mode_response_reverses_q_free_seeds_at_the_first_order_prefix() {
+    use ferx_model::sens::ode_provider::adjoint::hessian::st::STRUCT_OFF;
+    use ferx_model::sens::ode_provider::adjoint::hessian::{COV_SPLIT_OFF, COV_SPLIT_SEEDS};
+    let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let m = tight(parse_model_string(ADDITIVE_FOUR_ETA).unwrap());
+    let s = subject(&m, doses(), &TIMES, &[0.1, -0.05, 0.03, 0.02]);
+    let obj = Objective::Agq { n_agq: 1, exact: true };
+    let run = |off: bool| {
+        cov_hessian_with(
+            &m,
+            &s,
+            obj,
+            &|| {
+                STRUCT_OFF.with(|c| c.set(true));
+                COV_SPLIT_OFF.with(|c| c.set(off));
+                COV_SPLIT_SEEDS.with(|c| c.set(0));
+            },
+            &|| COV_SPLIT_SEEDS.with(std::cell::Cell::get),
+        )
+    };
+    let ((h, n), (h_off, n_off)) = (run(false), run(true));
+    let gap = rel_gap(h.as_slice(), h_off.as_slice());
+    eprintln!("split mode response: {n} seeds at the prefix, gap {gap:.2e}");
+    // The q = 4 inner gradient's four seeds; `F`'s stays at the full layout.
+    assert_eq!((n, n_off), (4, 0));
+    assert!(gap < 1e-12, "{gap:.2e}");
+}
+
+/// A block of the covariance Hessian over a few coordinates runs whichever way carries fewer
+/// lanes: along the block's own directions when they are few (one of an IOV model's, against a
+/// basis of all its η), contracted from the basis otherwise. Either equals the dense route's, and
+/// the whole Hessian's block.
+#[test]
+fn a_small_cov_block_takes_the_route_with_fewer_lanes() {
+    use ferx_model::sens::ode_provider::adjoint::hessian::basis::{
+        COV_CONTRACTED, COV_CONTRACT_OFF,
+    };
+    let m = tight(parse_model_string(&iov_q(3, 3)).unwrap());
+    let s = iov_subject_occ(&m, 3, 4);
+    let params = moved_params(&m);
+    let x = pack_params(&params);
+    let eta = ebe_for(&m, &s, &params, 1e-12, true);
+    let obj = Objective::Agq { n_agq: 1, exact: true };
+    let run = |axes: &[usize], off: bool| {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(crate::FIT_RAYON_STACK_SIZE)
+                .spawn_scoped(scope, || {
+                    COV_CONTRACT_OFF.with(|c| c.set(off));
+                    let pt = PackedPoint::new(&params, &x).expect("packed point");
+                    let h = subject_adjoint_cov_block_at(&m, &s, &pt, eta.as_slice(), obj, axes)
+                        .expect("in scope");
+                    (h, COV_CONTRACTED.with(std::cell::Cell::get))
+                })
+                .expect("spawn")
+                .join()
+                .expect("join")
+        })
+    };
+    let all: Vec<usize> = (0..x.len()).collect();
+    let (whole, n) = run(&all, false);
+    assert_eq!(n, 1, "the whole Hessian is contracted");
+    let few = [0usize, 1];
+    let (h, n) = run(&few, false);
+    let (h_dense, _) = run(&few, true);
+    assert_eq!(n, 0, "two directions against a basis of twelve η run directly");
+    let sub = DMatrix::from_fn(2, 2, |a, b| whole[(few[a], few[b])]);
+    let gaps = [rel_gap(h.as_slice(), h_dense.as_slice()), rel_gap(h.as_slice(), sub.as_slice())];
+    eprintln!("cov block over {few:?}: vs dense {:.2e}, vs the whole {:.2e}", gaps[0], gaps[1]);
+    assert!(gaps.iter().all(|g| *g < 1e-12), "{gaps:?}");
+}
+
+// ---- contracted-route fixtures and timing ------------------------------------------------
+
+/// A closed-form two-compartment oral model with the first `q` of `[CL, V1, Q, KA]` on η.
+fn closed_form_q(q: usize) -> String {
+    let names = ["CL", "V1", "Q", "KA", "V2"];
+    let mut s = String::from(
+        "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV1(30.0, 1.0, 500.0)\n  \
+         theta TVQ(5.0, 0.1, 100.0)\n  theta TVV2(60.0, 1.0, 900.0)\n  theta TVKA(1.2, 0.05, 20.0)\n",
+    );
+    for n in &names[..q] {
+        s += &format!("  omega ETA_{n} ~ 0.08\n");
+    }
+    s += "  sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n";
+    let eta = |i: usize, n: &str| if i < q { format!(" * exp(ETA_{n})") } else { String::new() };
+    s += &format!(
+        "  CL = TVCL{}\n  V1 = TVV1{}\n  Q = TVQ{}\n  V2 = TVV2{}\n  KA = TVKA{}\n",
+        eta(0, "CL"),
+        eta(1, "V1"),
+        eta(2, "Q"),
+        eta(4, "V2"),
+        eta(3, "KA")
+    );
+    s += "[structural_model]\n  pk two_cpt_oral(cl=CL, v1=V1, q=Q, v2=V2, ka=KA)\n[error_model]\n  DV ~ proportional(PROP_ERR)\n";
+    s
+}
+
+/// A transit chain of `q − 2` rates with every individual parameter on η: `q` η in all.
+fn chain_q(q: usize) -> String {
+    let k = q - 2;
+    let mut s = String::from(
+        "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n",
+    );
+    for i in 1..=k {
+        s += &format!("  theta TVK{i}({:.2}, 0.01, 50.0)\n", 1.0 + 0.4 * i as f64);
+    }
+    s += "  omega ETA_CL ~ 0.1\n  omega ETA_V ~ 0.1\n";
+    for i in 1..=k {
+        s += &format!("  omega ETA_K{i} ~ 0.1\n");
+    }
+    s += "  sigma PROP ~ 0.1 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)\n";
+    for i in 1..=k {
+        s += &format!("  K{i} = TVK{i} * exp(ETA_K{i})\n");
+    }
+    let states: Vec<String> =
+        (1..=k).map(|i| format!("a{i}")).chain(std::iter::once("central".into())).collect();
+    s += &format!(
+        "[structural_model]\n  ode(states=[{}])\n[odes]\n  d/dt(a1) = -K1 * a1\n",
+        states.join(", ")
+    );
+    for i in 2..=k {
+        s += &format!("  d/dt(a{i}) = K{} * a{} - K{i} * a{i}\n", i - 1, i - 1);
+    }
+    s += &format!("  d/dt(central) = K{k} * a{k} - (CL/V) * central\n[scaling]\n  y = central / V\n[error_model]\n  DV ~ proportional(PROP)\n");
+    s
+}
+
+/// A one-compartment-with-absorption ODE with `n_bsv` η on `[CL, V, KA]` (then `KE0`'s effect
+/// compartment) and `n_kappa` κ on the first of the same, over `occ` occasions: `q = n_bsv +
+/// n_kappa·occ`.
+fn iov_q(n_bsv: usize, n_kappa: usize) -> String {
+    let names = ["CL", "V", "KA"];
+    let mut s = String::from(
+        "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  theta TVKA(1.2, 0.05, 20.0)\n",
+    );
+    for n in &names[..n_bsv] {
+        s += &format!("  omega ETA_{n} ~ 0.08\n");
+    }
+    for n in &names[..n_kappa] {
+        s += &format!("  kappa KAPPA_{n} ~ 0.03\n");
+    }
+    s += "  sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n";
+    for (i, n) in names.iter().enumerate() {
+        let mut e = String::new();
+        if i < n_bsv {
+            e += &format!(" + ETA_{n}");
+        }
+        if i < n_kappa {
+            e += &format!(" + KAPPA_{n}");
+        }
+        s += &if e.is_empty() {
+            format!("  {n} = TV{n}\n")
+        } else {
+            format!("  {n} = TV{n} * exp({})\n", &e[3..])
+        };
+    }
+    s += "[structural_model]\n  ode(states=[depot, central])\n[odes]\n  d/dt(depot) = -KA * depot\n  \
+          d/dt(central) = KA * depot - (CL/V) * central\n[scaling]\n  y = central / V\n\
+          [error_model]\n  DV ~ proportional(PROP_ERR)\n[fit_options]\n  iov_column = OCC\n";
+    s
+}
+
+/// `occ` occasions of 12 h, a dose at the start of each and three observations in each.
+fn iov_subject_occ(model: &CompiledModel, occ: usize, per: usize) -> Subject {
+    let (mut times, mut doses, mut occs) = (Vec::new(), Vec::new(), Vec::new());
+    for o in 0..occ {
+        let t0 = 12.0 * o as f64;
+        doses.push(DoseEvent::new(t0, 100.0, 1, 0.0, false, 0.0));
+        for i in 0..per {
+            let dt = 11.0 * ((i + 1) as f64 / per as f64).powi(2);
+            times.push(t0 + dt);
+            occs.push(o as u32 + 1);
+        }
+    }
+    let mut s = subject_shell(doses, &times);
+    s.occasions = occs.iter().map(|&o| o as _).collect();
+    s.dose_occasions = (1..=occ as u32).map(|o| o as _).collect();
+    let bsv: Vec<f64> = (0..model.n_eta).map(|k| 0.1 - 0.05 * k as f64).collect();
+    let kappas: Vec<Vec<f64>> = (0..occ)
+        .map(|o| (0..model.n_kappa).map(|k| 0.06 * ((o + 2 * k) as f64).sin()).collect())
+        .collect();
+    let preds = crate::pk::predict_iov(model, &s, &model.default_params.theta, &bsv, &kappas);
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.12 * (1.7 * j as f64).sin())).collect();
+    s
+}
+
+/// The fixtures of the contracted route: `(label, model, subject, q)`, closed form, ODE and IOV
+/// from `q = 2` to `q = 14`.
+fn contracted_fixtures() -> Vec<(String, CompiledModel, Subject, usize)> {
+    let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let mut out = Vec::new();
+    for q in [2, 3, 4, 5] {
+        let m = tight(parse_model_string(&closed_form_q(q)).unwrap());
+        let s = subject(&m, doses(), &TIMES, &vec![0.05; q]);
+        out.push((format!("CF q{q}"), m, s, q));
+    }
+    for q in [3, 4, 5, 6, 8] {
+        let m = tight(parse_model_string(&chain_q(q)).unwrap());
+        let s = subject(&m, doses(), &TIMES, &vec![0.05; q]);
+        out.push((format!("ODE q{q}"), m, s, q));
+    }
+    // (n_bsv, n_kappa, occasions): q = n_bsv + n_kappa·occasions.
+    for (b, k, o) in [(2, 2, 2), (2, 2, 3), (3, 3, 3), (2, 3, 4)] {
+        let m = tight(parse_model_string(&iov_q(b, k)).unwrap());
+        let s = iov_subject_occ(&m, o, 3);
+        out.push((format!("IOV q{}", b + k * o), m, s, b + k * o));
+    }
+    // The 9-observation fixture of the earlier measurements, and a denser one.
+    let m = tight(parse_model_string(ODE_IOV).unwrap());
+    let s = iov_subject(&m);
+    out.push(("IOV q8 o9".to_string(), m, s, 8));
+    let m = tight(parse_model_string(&iov_q(2, 3)).unwrap());
+    let s = iov_subject_occ(&m, 4, 8);
+    out.push(("IOV q14 d8".to_string(), m, s, 14));
+    out
+}
+
+/// Per-subject Laplace / AGQ gradient wall time, layout2 against contracted (opt in:
+/// `cargo test --profile ci-fast --lib -p ferx-core --features ci bench_contracted -- --ignored
+/// --nocapture`).
+#[test]
+#[ignore = "timing harness"]
+fn bench_contracted_routes() {
+    let reps: usize = std::env::var("BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    let only = std::env::var("BENCH_ONLY").ok();
+    for (label, m, s, q) in contracted_fixtures() {
+        if only.as_ref().is_some_and(|o| !label.contains(o.as_str())) {
+            continue;
+        }
+        let params = moved_params(&m);
+        let x = pack_params(&params);
+        // Registered as a fit registers its model and subjects: their fingerprints are taken once,
+        // not hashed on every plan lookup.
+        let _fit = kj_fwd::register(&m, std::slice::from_ref(&s));
+        // The point the gradient unpacks, which is the one a fit's inner solve ran at (its kept
+        // forward is adopted only there).
+        let at = unpack_params(&x, &params);
+        let eta = ebe_for(&m, &s, &at, 1e-12, true);
+        for n_agq in [1usize, 3] {
+            if n_agq > 1 && q > 4 {
+                continue;
+            }
+            let run = || {
+                subject_adjoint_gradient(
+                    &m,
+                    &s,
+                    &params,
+                    &x,
+                    eta.as_slice(),
+                    Objective::Agq { n_agq, exact: true },
+                )
+                .expect("in scope")
+            };
+            // Alternate the routes so that load from other processes hits both alike; with
+            // `BENCH_ROUTE=0|1` run one only, `2` the untimed prelude alone (for `perf stat` instruction counts).
+            let routes = [ExactRoute::Layout2, ExactRoute::Contracted];
+            let only_route: Option<usize> =
+                std::env::var("BENCH_ROUTE").ok().and_then(|v| v.parse().ok());
+            let mut ts: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+            let mut adopted = [0usize; 2];
+            let mut once = |i: usize, timed: bool| {
+                set_exact_route(routes[i]);
+                // What the fit's inner solve leaves behind: its last forward at `η̂`, first
+                // order, kept (a chunky plan's gradient adopts it; the solve is untimed, as in a
+                // fit it is the solve's). The same `η̂` bits every time.
+                let e = ebe_for(&m, &s, &at, 1e-12, true);
+                assert_eq!(e, eta, "the inner solve is deterministic");
+                let a0 = kj_fwd::adopts();
+                let t = std::time::Instant::now();
+                if only_route != Some(2) {
+                    std::hint::black_box(run());
+                }
+                if timed {
+                    ts[i].push(t.elapsed().as_secs_f64() * 1e6);
+                    adopted[i] += kj_fwd::adopts() - a0;
+                }
+            };
+            for _ in 0..3 {
+                for i in 0..2 {
+                    if only_route.is_none_or(|o| o == i || (o == 2 && i == 0)) {
+                        once(i, false);
+                    }
+                }
+            }
+            for _ in 0..reps {
+                for i in 0..2 {
+                    if only_route.is_none_or(|o| o == i || (o == 2 && i == 0)) {
+                        once(i, true);
+                    }
+                }
+            }
+            let res: Vec<(f64, f64, f64)> = ts
+                .iter_mut()
+                .map(|t| {
+                    t.push(f64::NAN);
+                    t.sort_by(|a, b| a.total_cmp(b));
+                    t.pop();
+                    let n = t.len();
+                    if n == 0 {
+                        (0.0, 0.0, 0.0)
+                    } else {
+                        (t[0], t[n / 4], t[n / 2])
+                    }
+                })
+                .collect();
+            set_exact_route(ExactRoute::Auto);
+            eprintln!(
+                "BENCH {label:8} agq{n_agq} layout2 min {:9.1} p25 {:9.1} med {:9.1} | contracted min {:9.1} p25 {:9.1} med {:9.1} us | adopted {}/{}",
+                res[0].0, res[0].1, res[0].2, res[1].0, res[1].1, res[1].2, adopted[0], adopted[1]
+            );
+        }
+    }
+}
+
+/// Per-subject covariance Hessian wall time, three ways called in turn so load hits each alike:
+/// the exact anchor with its `Q` contracted (production), the exact anchor on the dense `Q`
+/// lanes as before the contraction (`COV_CONTRACT_OFF`, `COV_SPLIT_OFF`, `MAT_ROWS_OFF`), and
+/// the Gauss-Newton anchor, which forms no `Q` (a floor for any contraction). Opt in as
+/// `bench_contracted_routes`; `BENCH_ONLY` filters the fixtures, `BENCH_VARIANT=0|1|2` runs one
+/// way only (for a process's peak RSS).
+#[test]
+#[ignore = "timing harness"]
+fn bench_cov_hessian_q_share() {
+    use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::MAT_ROWS_OFF;
+    use ferx_model::sens::ode_provider::adjoint::hessian::basis::COV_CONTRACT_OFF;
+    use ferx_model::sens::ode_provider::adjoint::hessian::COV_SPLIT_OFF;
+    let reps: usize = std::env::var("BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    let only = std::env::var("BENCH_ONLY").ok();
+    let variant: Option<usize> = std::env::var("BENCH_VARIANT").ok().and_then(|v| v.parse().ok());
+    for (label, m, s, q) in contracted_fixtures() {
+        if only.as_ref().is_some_and(|o| !label.contains(o.as_str())) {
+            continue;
+        }
+        // Registered as a fit registers its model and subjects (fingerprints taken once).
+        let _fit = kj_fwd::register(&m, std::slice::from_ref(&s));
+        let params = moved_params(&m);
+        let x = pack_params(&params);
+        let eta = ebe_for(&m, &s, &params, 1e-12, true);
+        let run = |v: usize| {
+            let dense = v == 1;
+            COV_CONTRACT_OFF.with(|c| c.set(dense));
+            COV_SPLIT_OFF.with(|c| c.set(dense));
+            MAT_ROWS_OFF.with(|c| c.set(dense));
+            let objective = Objective::Agq { n_agq: 1, exact: v < 2 };
+            let h = subject_adjoint_cov_hessian(&m, &s, &params, &x, eta.as_slice(), objective)
+                .expect("in scope");
+            COV_CONTRACT_OFF.with(|c| c.set(false));
+            COV_SPLIT_OFF.with(|c| c.set(false));
+            MAT_ROWS_OFF.with(|c| c.set(false));
+            h
+        };
+        let vs: Vec<usize> = match variant {
+            Some(v) => vec![v],
+            None => vec![0, 1, 2],
+        };
+        let mut ts: Vec<Vec<f64>> = vec![Vec::new(); 3];
+        for &v in &vs {
+            std::hint::black_box(run(v));
+        }
+        for _ in 0..reps {
+            for &v in &vs {
+                let t = std::time::Instant::now();
+                std::hint::black_box(run(v));
+                ts[v].push(t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        let stat = |t: &mut Vec<f64>| {
+            if t.is_empty() {
+                return (f64::NAN, f64::NAN);
+            }
+            t.sort_by(|a, b| a.total_cmp(b));
+            (t[0], t[t.len() / 2])
+        };
+        let r: Vec<(f64, f64)> = ts.iter_mut().map(stat).collect();
+        eprintln!(
+            "COVBENCH {label:10} q{q:2} contracted min {:8.3} med {:8.3} | dense min {:8.3} med {:8.3} | no-Q min {:8.3} med {:8.3} ms",
+            r[0].0, r[0].1, r[1].0, r[1].1, r[2].0, r[2].1
+        );
+    }
+}
+
+const CF_IOV12: &str = r#"
+[parameters]
+  theta TVCL(4.0, 0.1, 100.0)
+  theta TVV(30.0, 1.0, 500.0)
+  theta TVKA(1.2, 0.05, 20.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.06
+  omega ETA_KA ~ 0.2
+  kappa KAPPA_CL ~ 0.03
+  kappa KAPPA_V ~ 0.02
+  kappa KAPPA_KA ~ 0.04
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL + KAPPA_CL)
+  V = TVV * exp(ETA_V + KAPPA_V)
+  KA = TVKA * exp(ETA_KA + KAPPA_KA)
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[fit_options]
+  iov_column = OCC
+"#;
+
+/// [`iov_subject`] for three kappas: stacked `N = 3 + 3·3 = 12`.
+fn iov_subject12(model: &CompiledModel) -> Subject {
+    let times = [1.0, 4.0, 10.0, 13.0, 16.0, 22.0, 25.0, 28.0, 34.0];
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(24.0, 100.0, 1, 0.0, false, 0.0),
+    ];
+    let mut s = subject_shell(doses, &times);
+    s.occasions = vec![1, 1, 1, 2, 2, 2, 3, 3, 3];
+    s.dose_occasions = vec![1, 2, 3];
+    let kappas = vec![vec![0.1, -0.05, 0.07], vec![-0.08, 0.04, -0.06], vec![0.05, 0.06, 0.03]];
+    let preds = crate::pk::predict_iov(
+        model,
+        &s,
+        &model.default_params.theta,
+        &[0.1, -0.05, 0.08],
+        &kappas,
+    );
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.12 * (1.7 * j as f64).sin())).collect();
+    s
+}
+
+/// The objective's matrix algebra in closed form against the same objective recorded whole and
+/// reversed instruction by instruction, FOCE and FOCEI, on an ODE model at `N = 4`, an ODE IOV
+/// and a closed-form IOV model at stacked `N = 8` and `N = 12`. (Every row type — censored, FREM,
+/// RUV, SDE, density, an endpoint — is compared by [`fd_oracle`].) The recorded program holds no
+/// matrix step: at `N = 12` it is under a third of the whole one's instructions.
+/// Mutation: drop a term of `conditional_step`'s or `marginal_step`'s seeds -> the gradients differ;
+/// route every subject to `recorded_whole` -> the instruction count.
+#[test]
+fn closed_form_matrix_algebra_matches_the_recorded_kernel() {
+    use ferx_model::sens::ode_provider::adjoint::{
+        objective_plan::PLAN_INSTRUCTIONS, subject_adjoint_gradient_at, Objective, PackedPoint,
+    };
+    let four = tight(parse_model_string(ADDITIVE_FOUR_ETA).unwrap());
+    let s4 = subject(
+        &four,
+        vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+        &TIMES,
+        &[0.1, -0.05, 0.2, -0.1],
+    );
+    let ode_iov = tight(parse_model_string(ODE_IOV).unwrap());
+    let cf_iov = parse_model_string(CF_IOV).unwrap();
+    let cf12 = parse_model_string(CF_IOV12).unwrap();
+    let ode12_src = CF_IOV12.replace(
+        "  pk one_cpt_oral(cl=CL, v=V, ka=KA)",
+        "  ode(states=[depot, central])\n[odes]\n  d/dt(depot) = -KA * depot\n  \
+         d/dt(central) = KA * depot - (CL/V) * central\n[scaling]\n  y = central / V",
+    );
+    let ode12 = tight(parse_model_string(&ode12_src).unwrap());
+    let (ode_s, cf_s) = (iov_subject(&ode_iov), iov_subject(&cf_iov));
+    let (cf12_s, ode12_s) = (iov_subject12(&cf12), iov_subject12(&ode12));
+    let cases = [
+        ("ode N=4", four, s4),
+        ("ode iov N=8", ode_iov, ode_s),
+        ("cf iov N=8", cf_iov, cf_s),
+        ("cf iov N=12", cf12, cf12_s),
+        ("ode iov N=12", ode12, ode12_s),
+    ];
+    for (label, model, s) in cases {
+        let params = moved_params(&model);
+        let x = pack_params(&params);
+        let pt = PackedPoint::new(&params, &x).unwrap();
+        for objective in [Objective::Focei, Objective::Foce] {
+            let eta = ebe_for(&model, &s, &params, 1e-12, objective == Objective::Focei);
+            let go = || subject_adjoint_gradient_at(&model, &s, &pt, eta.as_slice(), objective);
+            let closed = go().expect("in adjoint scope");
+            let kept = PLAN_INSTRUCTIONS.with(|c| c.get());
+            let worst = whole_kernel_gap(&closed, go);
+            let whole = PLAN_INSTRUCTIONS.with(|c| c.get());
+            eprintln!("{label} {objective:?}: {worst:.1e}, {kept} of {whole} instructions");
+            assert!(worst < WHOLE_KERNEL_TOL, "{label} {objective:?}: {worst:.1e}");
+            assert!(kept < whole, "{label} {objective:?}: {kept} of {whole} instructions");
+            if label.ends_with("N=12") {
+                assert!(3 * kept < whole, "{label} {objective:?}: {kept} of {whole} instructions");
+            }
+        }
+    }
+}
+
+/// A residual covariance that couples rows, in closed form (`ode_adjoint_coupled`) against the
+/// same objective recorded whole, FOCE and FOCEI: each serial kind and `block_sigma`, one block
+/// and several, with IIV on the residual, κ, an η density (FOCE's conditional form, its variance
+/// frozen for `∇_η l` alone), a variance without `f` (`R⁰` at `f₀`), and M3 rows beside it (FOCE's
+/// marginal keeps the coupling). The recorded program grows with the rows, not with their pairs.
+/// Mutation: drop any one term of `curvature_bar`, `grad_l_bar`, `marginal` or `pull` -> the
+/// gradients differ; route a coupling covariance to `recorded_whole` -> the instruction count.
+#[test]
+fn closed_form_coupled_covariance_matches_the_recorded_kernel() {
+    use ferx_model::sens::ode_provider::adjoint::{
+        objective_plan::PLAN_INSTRUCTIONS, subject_adjoint_gradient_at, Objective, PackedPoint,
+    };
+    let serial = |kind: &str| dense_src(&format!("  correlation {kind}(RHO) by ARM\n"), false);
+    let plain = |src: &str| {
+        let m = parse_model_string(src).unwrap();
+        let s = dense_subject(&m);
+        (m, s)
+    };
+    let one_block = |(m, mut s): (CompiledModel, Subject)| {
+        s.obs_rgroup.fill(1);
+        (m, s)
+    };
+    let mut cases: Vec<(String, (CompiledModel, Subject))> = Vec::new();
+    for kind in ["cs", "ar1", "car1"] {
+        cases.push((kind.into(), plain(&serial(kind))));
+        cases.push((format!("{kind}, one block"), one_block(plain(&serial(kind)))));
+    }
+    cases.push(("block_sigma within a row".into(), plain(&dense_src("", true))));
+    for (name, m, s) in ruv_dense_fixtures() {
+        cases.push((format!("{name}, iiv_on_ruv"), (m, s)));
+    }
+    let additive = |src: String| {
+        src.replace("  sigma PROP_ERR ~ 0.15 (sd)\n", "")
+            .replace("combined(PROP_ERR, ADD_ERR)", "additive(ADD_ERR)")
+    };
+    cases.push(("additive".into(), plain(&additive(serial("ar1")))));
+    let density = |src: String| src.replace("omega ETA_V ~ 0.04", "omega ETA_V ~ 0.04 density t()");
+    cases.push(("density".into(), plain(&density(serial("ar1")))));
+    cases.push(("density, additive".into(), plain(&density(additive(serial("cs"))))));
+    let (mut m3, s) = plain(&serial("ar1"));
+    m3.bloq_method = crate::types::BloqMethod::M3;
+    cases.push(("M3".into(), (m3, censor(s, &[0, 7]))));
+    let iov = tight(parse_model_string(ODE_IOV_BLOCK_SIGMA).unwrap());
+    let s = iov_two_endpoint_subject(&iov);
+    cases.push(("block_sigma across rows, iov".into(), (iov, s)));
+    // `car1` scored at ρ = 0 with rows half a time unit apart: the slope of `ρ^0.5` is infinite
+    // there. The parser drops a line whose ρ is fixed at 0, so a caller's start or a profile
+    // brings it here. Mutation: `coefficient_d1` returns that slope -> not finite.
+    let mut held = parse_model_string(&serial("car1")).unwrap();
+    held.default_params.theta[2] = 0.0;
+    let dose = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let mut s = subject(&held, dose, &[0.5, 1.0, 3.0, 6.5], &[0.1, -0.15]);
+    s.obs_rgroup = vec![1; 4];
+    cases.push(("car1 at ρ = 0".into(), (held, s)));
+
+    for (label, (model, s)) in cases {
+        assert!(model.residual_cov_at(&model.default_params).is_dense(), "{label}");
+        let params = moved_params(&model);
+        let x = pack_params(&params);
+        let pt = PackedPoint::new(&params, &x).unwrap();
+        for objective in [Objective::Focei, Objective::Foce] {
+            // FOCEI under M3 scores the rows one by one.
+            let eta = ebe_for(&model, &s, &params, 1e-12, objective == Objective::Focei);
+            let go = || subject_adjoint_gradient_at(&model, &s, &pt, eta.as_slice(), objective);
+            let closed = go().unwrap_or_else(|| panic!("{label} {objective:?}: in adjoint scope"));
+            let kept = PLAN_INSTRUCTIONS.with(|c| c.get());
+            let worst = whole_kernel_gap(&closed, go);
+            let whole = PLAN_INSTRUCTIONS.with(|c| c.get());
+            eprintln!("{label} {objective:?}: {worst:.1e}, {kept} of {whole} instructions");
+            assert!(worst < WHOLE_KERNEL_TOL, "{label} {objective:?}: {worst:.1e}");
+            assert!(kept < whole, "{label} {objective:?}: {kept} of {whole} instructions");
+        }
     }
 }

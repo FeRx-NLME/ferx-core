@@ -429,3 +429,467 @@ fn transit_and_ig_agree_with_the_rule_through_their_own_kernels() {
         }
     }
 }
+
+/// Elapsed time since a dose's *lagged* arrival, as a dual carrying the lagtime
+/// sensitivity (`∂elapsed/∂lagtime = −1`). Mirrors `crate::pk::predict_concentration`:
+/// the dose contributes from `dose.time + lagtime` onward, and a steady-state
+/// dose additionally shows its pre-arrival tail, the previous interval's pulse at
+/// `t_eff − II`. Returns `None` when the dose does not contribute at `t_obs`. `lag_d` is the
+/// seeded lagtime dual; `lag_val` its value (kept separate to branch on `.val()` without a
+/// borrow).
+///
+/// An `SS=1` dose whose lag is past `II` is not served here: its callers take
+/// [`ss_lag_past_ii`] there, so a pre-arrival tail is at most one interval old and its
+/// elapsed time `t_obs − dose.time + II − lag` is in `[0, II)`.
+#[inline]
+fn lagged_elapsed<T: PkNum>(dose: &DoseEvent, t_obs: f64, lag_val: f64, lag_d: T) -> Option<T> {
+    if arrived(dose, t_obs, lag_val, lag_d) {
+        // `elapsed = (t_obs − dose.time) − lagtime`.
+        Some(T::from_f64(t_obs - dose.time) - lag_d)
+    } else if dose.ss && dose.ii > 0.0 && t_obs >= dose.time {
+        Some(T::from_f64(t_obs - dose.time + dose.ii) - lag_d)
+    } else {
+        None
+    }
+}
+
+/// An `SS=1` dose whose lag is past `II`, as `crate::pk::predict_concentration` and
+/// `crate::pk::analytical_state_at_times` read it (#1121, #3028): the train from its pulse on
+/// the record (`crate::dosing::ss_seed_phase` is `0`), plus the one real dose arriving at
+/// `t_eff` once it has — `(ss_elapsed, arrival_elapsed)`. `None` for every other dose, which
+/// [`lagged_elapsed`] serves (#1353: its wrap and collapsed arrival put the jets ~19 % from
+/// these predictions, the outer gradient 100 % off).
+#[inline]
+fn ss_lag_past_ii<T: PkNum>(
+    dose: &DoseEvent, t_obs: f64, lag_val: f64, lag_d: T,
+) -> Option<(T, Option<T>)> {
+    if !(dose.ss
+        && dose.ii > 0.0
+        && t_obs >= dose.time
+        && !crate::dosing::ss_arrival_is_trough_g(dose, lag_d))
+    {
+        return None;
+    }
+    let since = T::from_f64(t_obs - dose.time);
+    Some((since, arrived(dose, t_obs, lag_val, lag_d).then(|| since - lag_d)))
+}
+
+/// The elapsed times `dose` is superposed at by `t_obs`: [`ss_lag_past_ii`]'s pair past
+/// `lag = II`, else [`lagged_elapsed`]'s one term (the only route to it). `None`: no term.
+#[inline]
+fn lagged_terms<T: PkNum>(
+    dose: &DoseEvent, t_obs: f64, lag_val: f64, lag_d: T,
+) -> Option<(T, Option<T>)> {
+    ss_lag_past_ii(dose, t_obs, lag_val, lag_d)
+        .or_else(|| lagged_elapsed(dose, t_obs, lag_val, lag_d).map(|e| (e, None)))
+}
+
+/// The sum over every live dose of its own closed form, each at its own elapsed time: what the
+/// recurrence replaced, kept as its reference.
+fn superposed<T: PkNum>(
+    d: &SeededPkDuals<T>, flags: PkClassFlags, doses: &[DoseEvent], t_obs: f64, reset_floor: f64,
+) -> T {
+    let mut fd = T::from_f64(0.0);
+    let cutoff = crate::dosing::ss_reset_cutoff(doses, t_obs);
+    for (k, dose) in doses.iter().enumerate() {
+        if !crate::dosing::evid_reset_live(dose.time, reset_floor)
+            || !crate::dosing::ss_reset_live(doses, cutoff, k)
+        {
+            continue;
+        }
+        let Some((elapsed, arrival)) = lagged_terms(dose, t_obs, d.lag_val, d.lag_d) else {
+            continue;
+        };
+        let conc = |dose: &DoseEvent, t: T| {
+            if let Some(disp) = &d.three {
+                crate::sens::three_cpt::three_cpt_conc_d(dose, t, disp, d.ka_d, d.f_d, flags.oral)
+            } else if let Some(disp) = &d.two {
+                crate::sens::two_cpt::two_cpt_conc_d(dose, t, disp, d.ka_d, d.f_d, flags.oral)
+            } else {
+                crate::sens::one_cpt::one_cpt_conc_g(
+                    dose, t, d.cl_d, d.v1_d, d.ka_d, d.f_d, flags.oral,
+                )
+            }
+        };
+        fd = fd + conc(dose, elapsed);
+        if let Some(a) = arrival {
+            let mut single = dose.clone();
+            single.ss = false;
+            fd = fd + conc(&single, a);
+        }
+    }
+    fd
+}
+
+/// The recurrence over the doses ([`DoseHistory`]) is their superposition ([`superposed`]):
+/// value, gradient and Hessian in every PK slot, the lag included. Each regimen has residual
+/// drug at its later doses. Between them: boluses, two at one time; overlapping infusions read
+/// before, at and after their ends; a reset with a lagged dose pending; an `SS=1` record (bolus,
+/// infusion, infusions overlapping their interval) between other doses, read before its arrival,
+/// with a lag inside its interval and past it; observations out of time order.
+///
+/// Worst relative error measured: printed; the bound is stated at the assertion.
+#[test]
+fn a_dose_recurrence_is_the_superposition_of_its_doses() {
+    const SLOTS: [usize; 9] = [
+        PK_IDX_CL,
+        PK_IDX_V,
+        PK_IDX_Q,
+        PK_IDX_V2,
+        PK_IDX_Q3,
+        PK_IDX_V3,
+        PK_IDX_KA,
+        crate::types::PK_IDX_F,
+        crate::types::PK_IDX_LAGTIME,
+    ];
+    let bolus = |t: f64, amt: f64| DoseEvent::new(t, amt, 1, 0.0, false, 0.0);
+    let inf = |t: f64, amt: f64, rate: f64| DoseEvent::new(t, amt, 1, rate, false, 0.0);
+    let ss = |t: f64, amt: f64, rate: f64| DoseEvent::new(t, amt, 1, rate, true, 12.0);
+    let none = f64::NEG_INFINITY;
+    let (mut worst, mut at) = (0.0_f64, String::new());
+    for (pk_model, oral) in [
+        (PkModel::OneCptIv, false),
+        (PkModel::OneCptOral, true),
+        (PkModel::TwoCptIv, false),
+        (PkModel::TwoCptOral, true),
+        (PkModel::ThreeCptIv, false),
+        (PkModel::ThreeCptOral, true),
+    ] {
+        let mut regimens = vec![
+            (
+                vec![bolus(0.0, 500.0), bolus(12.0, 300.0), bolus(12.0, 50.0), bolus(31.0, 400.0)],
+                none,
+            ),
+            (
+                vec![bolus(0.0, 500.0), bolus(12.0, 300.0), bolus(23.8, 90.0), bolus(31.0, 400.0)],
+                24.0,
+            ),
+            (
+                vec![
+                    bolus(0.0, 500.0),
+                    ss(12.0, 200.0, 0.0),
+                    bolus(24.0, 200.0),
+                    bolus(31.0, 100.0),
+                ],
+                none,
+            ),
+        ];
+        if !oral {
+            // The first infusion ends (t = 10) after the second (t = 7) and the bolus.
+            let first = vec![inf(0.0, 500.0, 50.0), inf(2.0, 100.0, 20.0), bolus(5.0, 80.0)];
+            regimens.push(([first.clone(), vec![inf(20.0, 90.0, 9.0)]].concat(), none));
+            // Steady-state infusions of 4 h, and of 30 h: three pulses at once at `II = 12`.
+            for rate in [50.0, 20.0 / 3.0] {
+                regimens.push((
+                    [first.clone(), vec![ss(12.0, 200.0, rate), bolus(24.0, 200.0)]].concat(),
+                    none,
+                ));
+            }
+        }
+        // A negative lag brings a steady-state train in ahead of its record.
+        for lag in [0.0, 0.5, 15.0, -5.0] {
+            let mut pk = crate::types::PkParams::default();
+            for (s, v) in SLOTS.into_iter().zip([5.0, 80.0, 3.0, 40.0, 2.0, 60.0, 1.2, 0.7, lag]) {
+                pk.values[s] = v;
+            }
+            let flags = PkClassFlags::of(pk_model);
+            let d = SeededPkDuals::seed_with(&pk, |slot, v| {
+                match SLOTS.iter().position(|&s| s == slot) {
+                    Some(k) => Dual2::<9>::var(v, k),
+                    None => Dual2::constant(v),
+                }
+            })
+            .with_disposition(flags);
+            for (r, (doses, reset)) in regimens.iter().enumerate() {
+                let mut history = d.history(doses, d.disposition(flags));
+                for t in [
+                    0.0,
+                    40.0,
+                    1.0,
+                    3.0,
+                    6.0,
+                    7.0 + lag,
+                    10.0 + lag,
+                    11.0,
+                    12.0,
+                    12.2,
+                    12.0 + lag,
+                    13.0,
+                    16.0 + lag,
+                    18.0 + lag,
+                    24.2,
+                    25.0,
+                    30.0 + lag,
+                    31.0 + lag,
+                    42.0 + lag,
+                    60.0,
+                ] {
+                    let floor = if t >= *reset { *reset } else { none };
+                    let flat = |x: Dual2<9>| {
+                        let mut v = vec![x.value];
+                        v.extend(x.grad);
+                        v.extend(x.hess.iter().flatten());
+                        v
+                    };
+                    let got = flat(history.concentration(t, floor));
+                    let want = flat(superposed(&d, flags, doses, t, floor));
+                    for (c, (g, w)) in got.iter().zip(&want).enumerate() {
+                        let err = (g - w).abs() / w.abs().max(1e-3);
+                        assert!(
+                            err.is_finite(),
+                            "{pk_model:?} lag {lag} regimen {r} t={t} {c}: {g} vs {w}"
+                        );
+                        if err > worst {
+                            worst = err;
+                            at =
+                                format!("{pk_model:?} lag {lag} regimen {r} t={t} {c}: {g} vs {w}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("worst relative error {worst:e} at {at}");
+    assert!(worst < 1e-11, "{worst:e} at {at}");
+}
+
+/// Every compartment of the recurrence ([`static_states`], [`static_concentrations`]) is the sum
+/// over the doses of `pk::single_dose_states`, the same doses at the same elapsed times: each
+/// closed form with residual drug at a later dose, two boluses at one time, overlapping
+/// infusions, bioavailability 0.7, and a lag inside and past the interval of an `SS=1` record.
+///
+/// Worst error relative to the compartment's largest value measured: printed; the bound is
+/// stated at the assertion.
+#[test]
+fn every_compartment_of_a_dose_recurrence_is_the_sum_of_its_doses() {
+    use crate::pk::single_dose_states;
+    use crate::types::{DoseAttrMap, PK_IDX_F, PK_IDX_LAGTIME};
+    let dose = |t: f64, amt: f64, rate: f64, ss: bool| {
+        DoseEvent::new(t, amt, 1, rate, ss, if ss { 12.0 } else { 0.0 })
+    };
+    let bolus = vec![
+        dose(0.0, 500.0, 0.0, false),
+        dose(12.0, 300.0, 0.0, false),
+        dose(12.0, 50.0, 0.0, false),
+    ];
+    let steady = [bolus.clone(), vec![dose(24.0, 200.0, 0.0, true)]].concat();
+    let infused = vec![
+        dose(0.0, 500.0, 50.0, false),
+        dose(2.0, 100.0, 20.0, false),
+        dose(5.0, 80.0, 0.0, false),
+        dose(24.0, 200.0, 20.0 / 3.0, true),
+    ];
+    let times = [0.0, 1.0, 5.5, 9.0, 12.0, 14.0, 20.0, 24.0, 25.0, 40.0, 60.0];
+    let map = DoseAttrMap::default();
+    let mut worst = 0.0_f64;
+    for (pk_model, oral) in [
+        (PkModel::OneCptIv, false),
+        (PkModel::OneCptOral, true),
+        (PkModel::TwoCptIv, false),
+        (PkModel::TwoCptOral, true),
+        (PkModel::ThreeCptIv, false),
+        (PkModel::ThreeCptOral, true),
+    ] {
+        for lag in [0.0, 0.5, 15.0, -5.0] {
+            let mut pk = crate::types::PkParams::default();
+            for (s, v) in [
+                (PK_IDX_CL, 5.0),
+                (PK_IDX_V, 80.0),
+                (PK_IDX_Q, 3.0),
+                (PK_IDX_V2, 40.0),
+                (PK_IDX_Q3, 2.0),
+                (PK_IDX_V3, 60.0),
+                (PK_IDX_KA, 1.2),
+                (PK_IDX_F, 0.7),
+                (PK_IDX_LAGTIME, lag),
+            ] {
+                pk.values[s] = v;
+            }
+            for doses in [&bolus, &steady, &infused] {
+                if oral && doses.iter().any(|d| d.is_infusion()) {
+                    continue;
+                }
+                let got = static_states(pk_model, &map, doses, &pk, &times).expect("closed form");
+                let mut central = Vec::new();
+                static_concentrations(
+                    pk_model,
+                    &map,
+                    doses,
+                    &pk,
+                    &times,
+                    |_| f64::NEG_INFINITY,
+                    &mut central,
+                );
+                let n = pk_model.topology().n_states;
+                let want: Vec<Vec<f64>> = times
+                    .iter()
+                    .map(|&t| {
+                        let mut sum = vec![0.0; n];
+                        let mut add = |d: &DoseEvent, tau: f64| {
+                            for (s, x) in
+                                sum.iter_mut().zip(single_dose_states(pk_model, d, tau, &pk, 0.7))
+                            {
+                                *s += x;
+                            }
+                        };
+                        let cutoff = crate::dosing::ss_reset_cutoff(doses, t);
+                        for (k, d) in doses.iter().enumerate() {
+                            if !crate::dosing::ss_reset_live(doses, cutoff, k) {
+                                continue;
+                            }
+                            let arrived = d.time + lag <= t;
+                            let past = d.ss && lag > d.ii;
+                            if d.ss && t >= d.time && (past || !arrived) {
+                                add(d, t - d.time + crate::dosing::ss_seed_phase(d, lag));
+                            }
+                            if arrived {
+                                let mut own = d.clone();
+                                own.ss = d.ss && !past;
+                                add(&own, t - d.time - lag);
+                            }
+                        }
+                        sum
+                    })
+                    .collect();
+                for c in 0..n {
+                    let scale = want.iter().map(|s| s[c]).fold(0.0, f64::max); // nan-ok: `got` and `want` are checked finite below
+                    assert!(scale > 0.0, "{pk_model:?} lag {lag}: compartment {c} is empty");
+                    for (j, (g, w)) in got.iter().zip(&want).enumerate() {
+                        assert!(g[c].is_finite() && w[c].is_finite());
+                        let err = (g[c] - w[c]).abs() / scale;
+                        worst = worst.max(err); // nan-ok: both finite, scale > 0
+                        assert!(
+                            err < 1e-13,
+                            "{pk_model:?} lag {lag} compartment {c} at t={}: {} vs {}",
+                            times[j],
+                            g[c],
+                            w[c]
+                        );
+                    }
+                }
+                let slot = usize::from(oral);
+                for (g, c) in got.iter().zip(&central) {
+                    assert_eq!(g[slot].to_bits(), c.to_bits(), "{pk_model:?}: the prediction");
+                }
+            }
+        }
+    }
+    eprintln!("worst relative error {worst:e}");
+}
+
+/// Out-of-domain bioavailabilities and infusion windows a line search can reach read what the
+/// dose's own closed form reads: `F` undefined, infinite, zero, negative and so large that a
+/// steady-state infusion's pulses overlap a million times, on every dose kind and route.
+#[test]
+fn a_dose_recurrence_reads_out_of_domain_inputs_as_the_closed_form_does() {
+    let mut pk = crate::types::PkParams::default();
+    for (s, v) in [(PK_IDX_CL, 5.0), (PK_IDX_V, 80.0), (PK_IDX_KA, 1.2)] {
+        pk.values[s] = v;
+    }
+    let mut undefined = 0;
+    for f in [f64::NAN, f64::INFINITY, 0.0, -1.0, 2.4e6] {
+        pk.values[crate::types::PK_IDX_F] = f;
+        for (pk_model, rate, ss) in [
+            (PkModel::OneCptIv, 0.0, false),
+            (PkModel::OneCptIv, 0.0, true),
+            (PkModel::OneCptIv, 100.0, false),
+            (PkModel::OneCptIv, 100.0, true),
+            (PkModel::OneCptOral, 0.0, false),
+            (PkModel::OneCptOral, 0.0, true),
+        ] {
+            let dose = DoseEvent::new(0.0, 500.0, 1, rate, ss, if ss { 12.0 } else { 0.0 });
+            for t in [0.5, 4.0, 11.0] {
+                let doses = std::slice::from_ref(&dose);
+                let got = crate::pk::predict_concentration(pk_model, doses, t, &pk);
+                let own = crate::pk::single_dose_concentration(pk_model, &dose, t, &pk, f);
+                // `F ≤ 0` closes an infusion's window, which the kernel reads as a bolus.
+                let closed = rate > 0.0 && f <= 0.0;
+                let want = if own < 0.0 || closed { 0.0 } else { own };
+                let same = got == want
+                    || got.is_nan() && want.is_nan()
+                    || (got - want).abs() <= 1e-12 * want.abs();
+                assert!(same, "{pk_model:?} rate {rate} ss {ss} F {f} t {t}: {got} vs {want}");
+                undefined += usize::from(got.is_nan());
+            }
+        }
+    }
+    assert!(undefined > 0, "an undefined F reached no prediction");
+}
+
+/// Peripheral parameters outside the domain read 0 wherever their closed form does: every
+/// three-compartment dose under `V2 ≤ 0` or `V3 ≤ 0`, and a two-compartment steady state under
+/// `V2 ≤ 0` or `Q < 0`. Without the guard the modes read up to 1.1e4 there, or `NaN`.
+#[test]
+fn out_of_domain_peripherals_read_zero() {
+    let slots = [PK_IDX_CL, PK_IDX_V, PK_IDX_Q, PK_IDX_V2, PK_IDX_Q3, PK_IDX_V3, PK_IDX_KA];
+    let base = [1.2, 12.0, 3.0, 30.0, 2.0, 60.0, 1.0];
+    let read = |model: PkModel, ss: bool, rate: f64, moved: Option<(usize, f64)>| {
+        let mut pk = crate::types::PkParams::default();
+        for (s, v) in slots.into_iter().zip(base).chain(moved) {
+            pk.values[s] = v;
+        }
+        let dose = DoseEvent::new(0.0, 100.0, 1, rate, ss, if ss { 12.0 } else { 0.0 });
+        crate::pk::predict_concentration(model, &[dose], 2.0, &pk)
+    };
+    use PkModel::{ThreeCptIv, ThreeCptOral, TwoCptIv, TwoCptOral};
+    let two = [(PK_IDX_Q, -0.5), (PK_IDX_Q, -40.0), (PK_IDX_V2, -40.0), (PK_IDX_V2, 0.0)];
+    let three = [(PK_IDX_V2, -40.0), (PK_IDX_V2, 0.0), (PK_IDX_V3, -40.0), (PK_IDX_V3, 0.0)];
+    for (model, ss, rate, moves) in [
+        (TwoCptIv, true, 0.0, two),
+        (TwoCptIv, true, 25.0, two),
+        (TwoCptOral, true, 0.0, two),
+        (ThreeCptIv, false, 0.0, three),
+        (ThreeCptIv, false, 25.0, three),
+        (ThreeCptIv, true, 0.0, three),
+        (ThreeCptOral, false, 0.0, three),
+        (ThreeCptOral, true, 0.0, three),
+    ] {
+        assert!(read(model, ss, rate, None) > 0.1, "{model:?} ss {ss} rate {rate}: no drug");
+        for moved in moves {
+            let c = read(model, ss, rate, Some(moved));
+            assert_eq!(c, 0.0, "{model:?} ss {ss} rate {rate} slot {} = {}", moved.0, moved.1);
+        }
+    }
+}
+
+/// An infusion never reaches the depot, whether its window is resolved, still modeled
+/// (`RATE=-2`, whose duration reads 0 until then) or closed by `F2 ≤ 0`; and a closed one
+/// delivers nothing anywhere.
+#[test]
+fn an_infusion_into_the_central_compartment_never_enters_the_depot() {
+    let oral = || DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
+    let central = |rate: f64| DoseEvent::new(12.0, 100.0, 2, rate, false, 0.0);
+    let modeled = DoseEvent { rate_mode: crate::types::RateMode::ModeledDuration, ..central(0.0) };
+    assert!(modeled.is_infusion() && modeled.duration == 0.0, "an unresolved window");
+    let mut pk = crate::types::PkParams::default();
+    for (s, v) in [(PK_IDX_CL, 1.0), (PK_IDX_V, 10.0), (PK_IDX_KA, 0.3)] {
+        pk.values[s] = v;
+    }
+    let depot = |doses: Vec<DoseEvent>| {
+        let s = Subject { doses, obs_times: vec![6.0, 13.0, 20.0], ..Default::default() };
+        closed_form_depot_amounts_g::<f64>(&s, &pk, &|_, v| v)
+    };
+    let alone = depot(vec![oral()]);
+    assert!(alone[2] > 0.1, "the oral dose is still absorbing");
+    for (label, d) in [("fixed", central(25.0)), ("modeled", modeled)] {
+        for (got, want) in depot(vec![oral(), d]).iter().zip(&alone) {
+            // The infusion's own events split the decay's exponential: 3e-15 measured.
+            assert!((got - want).abs() < 1e-13 * want, "{label}: {got} vs {want}");
+        }
+    }
+
+    // `F` of the infusion's own compartment closes its window.
+    let mut closed = pk;
+    closed.values[crate::types::PK_IDX_F] = 0.0;
+    let d = DoseEvent::new(0.0, 100.0, 1, 25.0, false, 0.0);
+    let read = |f: f64, d: &DoseEvent| {
+        closed.values[crate::types::PK_IDX_F] = f;
+        crate::pk::predict_concentration(PkModel::OneCptIv, std::slice::from_ref(d), 3.0, &closed)
+    };
+    let mut read = read;
+    assert!(read(1.0, &d) > 1.0);
+    let steady = DoseEvent::new(0.0, 100.0, 1, 25.0, true, 12.0);
+    for f in [0.0, -0.5] {
+        assert_eq!((read(f, &d), read(f, &steady)), (0.0, 0.0), "F = {f}");
+    }
+}

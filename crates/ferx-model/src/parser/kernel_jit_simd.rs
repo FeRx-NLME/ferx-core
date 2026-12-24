@@ -26,11 +26,11 @@ pub(super) enum Node {
 }
 
 /// A function's packs and the order its nodes are emitted in.
-pub(super) struct Packs {
+pub(in super::super) struct Packs {
     /// Per instruction: its pack and lane, when packed.
     pub(super) of: Vec<Option<(u32, u8)>>,
     /// Each pack's members, lane 0 then lane 1.
-    pub(super) members: Vec<[V; 2]>,
+    pub(in super::super) members: Vec<[V; 2]>,
     /// Every node, in an order that respects each node's operands and memory order; the
     /// nodes of a reverse's forward prefix all come before its seed loop's.
     pub(super) order: Vec<Node>,
@@ -95,13 +95,17 @@ fn mem_class(arg: u8) -> Option<u8> {
     match arg {
         0 | 3 => Some(0),
         4 | 7 => Some(1),
+        // Written by a forward alone and read by a reverse alone: never both in one function.
+        a if ir::tape_pair(a) => Some(2),
         _ => None,
     }
 }
 
 /// The packs of `f` (`lanes` lanes per slot; with `rev`, its first `prefix` instructions are
 /// the reverse's forward, the rest its seed loop's body). `None` when nothing packs.
-pub(super) fn packs(f: &ir::Func, lanes: usize, rev: bool, prefix: usize) -> Option<Packs> {
+pub(in super::super) fn packs(
+    f: &ir::Func, lanes: usize, rev: bool, prefix: usize,
+) -> Option<Packs> {
     let insts = &f.insts;
     let n = insts.len();
     // A host call runs on a queue its instructions fill in program order: left scalar.
@@ -120,9 +124,9 @@ pub(super) fn packs(f: &ir::Func, lanes: usize, rev: bool, prefix: usize) -> Opt
     }
     // The last store into each buffer before an instruction, to keep a pair of loads from
     // straddling one.
-    let mut last_store: Vec<[Option<u32>; 2]> = Vec::with_capacity(n);
+    let mut last_store: Vec<[Option<u32>; 3]> = Vec::with_capacity(n);
     {
-        let mut cur = [None, None];
+        let mut cur = [None; 3];
         for (at, i) in insts.iter().enumerate() {
             last_store.push(cur);
             if let Inst::Store { arg, .. } = *i {
@@ -158,7 +162,9 @@ pub(super) fn packs(f: &ir::Func, lanes: usize, rev: bool, prefix: usize) -> Opt
     keys.sort_unstable();
     for (arg, off) in keys {
         let lane = off as usize % lanes;
-        if lane % 2 != 1 || lane + 1 >= lanes {
+        let first =
+            if ir::tape_pair(arg) { off % 2 == 0 } else { lane % 2 == 1 && lane + 1 < lanes };
+        if !first {
             continue;
         }
         let (Some(&a), Some(&b)) = (loads.get(&(arg, off)), loads.get(&(arg, off + 1))) else {
@@ -229,7 +235,7 @@ pub(super) fn packs(f: &ir::Func, lanes: usize, rev: bool, prefix: usize) -> Opt
     let mut stores: HashMap<(u8, u32), V> = HashMap::new();
     for (at, i) in insts.iter().enumerate() {
         if let Inst::Store { arg, off, .. } = *i {
-            if (arg == 3 && !rev) || (arg == 4 && rev) {
+            if ir::tape_pair(arg) || (arg == 3 && (!rev || prefix == 0)) || (arg == 4 && rev) {
                 stores.insert((arg, off), at as V);
             }
         }
@@ -237,7 +243,9 @@ pub(super) fn packs(f: &ir::Func, lanes: usize, rev: bool, prefix: usize) -> Opt
     let mut keys: Vec<(u8, u32)> = stores.keys().copied().collect();
     keys.sort_unstable();
     for (arg, off) in keys {
-        if (off as usize % lanes) + 1 >= lanes {
+        let straddles =
+            if ir::tape_pair(arg) { off % 2 == 1 } else { off as usize % lanes + 1 >= lanes };
+        if straddles {
             continue;
         }
         let (Some(&a), Some(&b)) = (stores.get(&(arg, off)), stores.get(&(arg, off + 1))) else {
@@ -257,7 +265,7 @@ pub(super) fn packs(f: &ir::Func, lanes: usize, rev: bool, prefix: usize) -> Opt
         }
         // Nothing of the same buffer between them (an adjoint store reads back its slot).
         let (lo, hi) = (a.min(b) as usize, a.max(b) as usize);
-        let c = if arg == 3 { 0 } else { 1 };
+        let c = mem_class(arg).expect("a buffer");
         if insts[lo + 1..hi].iter().any(|i| match *i {
             Inst::Load { arg, .. } | Inst::Store { arg, .. } => mem_class(arg) == Some(c),
             _ => false,
@@ -303,8 +311,8 @@ fn schedule(
         anchor[n + p] = m[0].max(m[1]) as usize;
     }
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); total];
-    let mut last_store: [Option<usize>; 2] = [None, None];
-    let mut loads_since: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    let mut last_store: [Option<usize>; 3] = [None; 3];
+    let mut loads_since: [Vec<usize>; 3] = Default::default();
     for (at, i) in insts.iter().enumerate() {
         let d = node(at);
         let (ops, k) = operands(i);

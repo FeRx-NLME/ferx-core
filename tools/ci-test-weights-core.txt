@@ -1,119 +1,59 @@
 # Per-binary test seconds for tools/ci-test-shard.py, suite `core` (#2167).
-# Binaries under DEFAULT_WEIGHT are omitted. `<unit>` is the unit-test
-# bundle's wall time (summed over the lib parts) and `lib:<module>` the summed
-# seconds of that module's unit tests, which place the lib-part filters. Only
-# balances the shards — a stale or missing entry never drops a test.
+# `<unit>` is the unit-test bundle's wall time (summed over the lib parts) and
+# `lib:<module>` the summed seconds of that module's unit tests, which place the
+# lib-part filters. Only balances the shards — a stale or missing entry never
+# drops a test.
 #
-# How this file was made (refresh the same way; one run swings up to ~2x):
-#   1. for each of 2 green main CI runs (48427416184, 48493924494), concatenate the
-#      logs of every `core` shard into one file and run
-#      `tools/ci-test-shard.py weights core <that file> --output <run>.txt`;
-#   2. average the 2 outputs per entry (an entry absent from a run counting as 0),
-#      keeping binaries >= 3 s and `lib:` lines >= 1 s;
-#   3. subtract the seconds of the tests #3600 moved to the slow tier (the per-test
-#      seconds are the log's completion-time estimate, `unit_test_seconds`).
-789 <unit>
-67 saem_objective_2973
-56 trailing_doses_transit
-50 wide_ode_nonmem_anchor
-47 saem_covariate_mu_ref
-44 sde_residual_row
-38 cold_start_iov_scoring
-38 compartment_states
-35 guard_hold
-34 run_covariance_scoring_record
-32 agq
-26 run_covariance_inner_scope
-24 ode_switch_unobserved_state
-24 run_covariance_fitrx_roundtrip
-24 sir_scores_fitted_marginal
-24 ebe_basin_shift
-20 weighted_error_all_methods
-18 profiled_levels
-18 inner_kink_nonsmooth
-16 dw_advice_sequential_occasions
-14 iiv_ruv_dense_nonmem_anchor
-12 impmap_api
-11 nested_levels_correlation_nonmem_anchor
-10 mixture_override_se_nonmem_anchor
-10 ode_hill_zero_base
-9 derived_output
-8 new_optimizers
-8 kpd_models
-8 patterns_corpus
-7 block_plus_diagonal_omega_structural_zeros
-7 reset_clock_nonmem_anchor
-6 ode_inner_past_axis_cap
-5 ci_test_shards
+# Written by `tools/ci-time-budget.py refresh-weights` from the coverage-shard
+# logs of PR run 51422713760: per run, the shards'
+# logs concatenated and read by `tools/ci-test-shard.py weights core`, then the
+# runs averaged (an entry absent from a run counting as 0). Binaries under 3 s
+# and `lib:` lines under 1 s are omitted. `ci-weights-refresh.yml` runs it weekly.
+39 sde_residual_row
+36 cold_start_iov_scoring
+27 eta_density_fit
+27 wide_ode_nonmem_anchor
+24 iiv_ruv_dense_nonmem_anchor
+23 run_covariance_scoring_record
+22 guard_hold
+21 ebe_basin_shift
+19 run_covariance_per_engine
+17 trailing_doses_transit
+15 saem_covariate_mu_ref
+14 sir_scores_fitted_marginal
+13 compartment_states
+13 dw_advice_sequential_occasions
+13 model_edit_equivalence
+12 agq
+9 bootstrap_end_to_end
+8 <unit>
+8 run_covariance_fitrx_roundtrip
+8 run_covariance_inner_scope
+7 ode_hill_zero_base
+7 ode_switch_unobserved_state
+7 profiled_levels
+6 inner_kink_nonsmooth
+6 mixture_override_se_nonmem_anchor
+5 impmap_api
 5 nested_levels_correlation
-5 nested_levels_output
-5 ode_method_auto
+5 nested_levels_correlation_nonmem_anchor
+5 patterns_corpus
 5 residual_correlation_nonmem_anchor
-4 block_sigma_iov_nonmem_anchor
-4 globalsearch_end_to_end
-4 bootstrap_end_to_end
-4 fd_step_identity_theta
-4 imp_estimator_api
-4 iov_pk_only_nonmem_anchor
-4 nested_levels_nonmem_anchor
-3 iov_ode_algebraic_past_axis_cap
-3 iovsearch_end_to_end
-3 npde_iov_nonmem_anchor
-514 lib:model_tests::sens::ode_provider::adjoint
-362 lib:estimation::outer_optimizer
-271 lib:api
-196 lib:estimation::profile
-163 lib:model_tests::parser::model_parser::rhs_regcode::kernel_jit
-154 lib:api::iov_integration
-132 lib:estimation::impmap
-129 lib:api::fit
-110 lib:model_tests::ode::predictions
-86 lib:estimation::inner_optimizer
-85 lib:estimation::fit_inputs
-68 lib:api::sde_integration
-64 lib:estimation::bayes
-54 lib:estimation::mixture
-50 lib:estimation::saem
-44 lib:model_tests::levels
-38 lib:estimation::covariance
-32 lib:estimation::run_covariance::from_fit_bindings
-26 lib:estimation::run_sir
-24 lib:api::sde_integration::sde_steady_state_scores_like_the_explicit_train
-22 lib:estimation::ode_tolerance_check
-18 lib:estimation::gauss_newton
-14 lib:pk::absorption
-14 lib:estimation::sir
-12 lib:api::scoring_horizon
-12 lib:estimation::vi::elbo
-10 lib:sens
-9 lib:amd_cmd
-9 lib:parser::model_parser::rhs_regcode::kernel_jit
-8 lib:estimation::saem_imh
-8 lib:estimation::run_covariance
-5 lib:ode::ekf
-5 lib:parser::model_parser::rhs_regcode::kernel_jit::lanes
-4 lib:estimation::run_covariance::packed_estimate_guard_per_engine
-4 lib:estimation::saem_objective
-4 lib:lanes
-4 lib:parser::model_parser::rhs_regcode
-4 lib:parser::model_parser::rhs_regcode::kernel_jit::matrix
-4 lib:summary_json
-4 lib:-
-4 lib:gam_cmd
-3 lib:bootstrap_cmd
-2 lib:api::tests_derived_iov_kappa
-2 lib:estimation::trust_region
-2 lib:io::fitrx
-2 lib:pk::three_compartment
-2 lib:amd
-2 lib:estimation::importance_sampling
-2 lib:estimation::vi::run
-2 lib:iovsearch_cmd
-2 lib:pk::analytical_absorption
-2 lib:api::tests_derived_session_clock
-2 lib:bootstrap
-2 lib:model_tests::parser::model_parser
-2 lib:stats::npde
-1 lib:estimation::bayes_mu_design
-1 lib:pool
-1 lib:rng
+5 saem_objective_2973
+4 block_plus_diagonal_omega_structural_zeros
+4 derived_output
+4 npde_block_sigma_nonmem_anchor
+4 weighted_error_all_methods
+3 ci_test_shards
+3 nested_levels_nonmem_anchor
+3 reset_clock_nonmem_anchor
+3 ruv_magnitude
+9 lib:amd_cmd::tests
+5 lib:lanes::tests
+3 lib:amd::tests
+2 lib:-
+2 lib:bootstrap::tests
+2 lib:bootstrap_cmd::tests
+2 lib:gam_cmd::tests
+2 lib:iovsearch_cmd::tests
+2 lib:summary_json::tests

@@ -1490,6 +1490,13 @@ pub mod tests {
 
         check("Dual2", |x| Dual2::<1>::var(x, 0));
         check("Taylor", |x| Taylor::<1, 2, 3>::seed(x, 0));
+        type D1 = crate::sens::jet::DualT<1, f64>;
+        check("DualT", |x| D1 { v: x, g: [1.0] });
+        let one = D1::constant(1.0);
+        check("DualT over DualT", |x| crate::sens::jet::DualT {
+            v: D1 { v: x, g: [1.0] },
+            g: [one],
+        });
     }
 
     /// `guard_floor(NaN)` must floor (return `lo`) on the duals exactly as it does on

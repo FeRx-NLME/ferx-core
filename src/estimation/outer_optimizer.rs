@@ -82,6 +82,7 @@ pub struct OuterResult {
     /// post-burn-in iterations the acceptance diagnostic reads. `None` for
     /// non-SAEM methods and when no post-burn-in proposal was made.
     pub saem_mh_accept_tail: Option<f64>,
+    /// The exploration iterations SAEM ran before averaging; `None` for other methods.
     pub saem_n_exploration_used: Option<usize>,
     /// How the gradient E-step kernel ran (`saem_kernel = hmc | nuts`).
     pub saem_gradient_kernel: Option<crate::types::SaemGradientKernelStats>,
@@ -592,8 +593,8 @@ fn freeze_flat_thetas(
             )
         };
         // The slope and curvature of the penalized objective along each candidate, from the
-        // gradient above and the exact R-matrix's candidate block; `None` (and the probes)
-        // when a subject is outside the recorders' scope.
+        // exact gradient; `None` (and the probes) when a subject is outside the recorders'
+        // scope.
         let exact = |candidates: &[usize]| {
             identity_exact_derivatives(
                 model,
@@ -708,9 +709,9 @@ pub(crate) fn flat_theta_warning(name: &str, val: f64) -> String {
 }
 
 /// Slope and curvature `(∂f/∂x_i, ∂²f/∂x_i²)` of the penalized objective along each
-/// candidate at the start (#2159): exact −2LL derivatives
-/// ([`crate::estimation::covariance::exact_candidate_derivatives`]) plus the penalties'.
-/// `None` when not exactly available (subject out of recorder scope or unconverged, exact
+/// candidate at the start (#2159): the −2LL's, from the exact gradient
+/// ([`crate::estimation::covariance::exact_candidate_derivatives`]), plus the penalties'.
+/// `None` when not available (subject out of recorder scope or unconverged, exact
 /// R-matrix off, or an active NN smoothness penalty — Gauss–Newton Hessian only).
 #[allow(clippy::too_many_arguments)]
 fn identity_exact_derivatives(
@@ -825,7 +826,9 @@ fn identity_theta_scales(
     mut feasible: impl FnMut(usize, f64) -> bool, mut probe_ofv: impl FnMut(usize, f64) -> f64,
 ) -> Vec<(usize, f64)> {
     let n = theta.len().min(theta_lower.len()).min(theta_upper.len());
-    let candidates: Vec<usize> = (0..n)
+    // A θ whose box leaves no room to probe keeps the unit scale and is not a candidate: a
+    // zero-width box has no curvature to difference, and one `NaN` would decline them all.
+    let (candidates, probe_points): (Vec<usize>, Vec<[f64; 3]>) = (0..n)
         .filter(|&i| {
             let magnitude = theta[i].abs();
             !held(i)
@@ -833,7 +836,8 @@ fn identity_theta_scales(
                 && magnitude > 0.0
                 && magnitude < NEAR_ZERO_IDENTITY_THETA
         })
-        .collect();
+        .filter_map(|i| Some((i, identity_probe_points(theta[i], theta_lower[i], theta_upper[i])?)))
+        .unzip();
     if candidates.is_empty() {
         return Vec::new();
     }
@@ -841,19 +845,16 @@ fn identity_theta_scales(
     if !ofv_is_valid(base) {
         return Vec::new();
     }
-    // The same quadratic from exact derivatives at θ₀, when every subject has them: its
+    // The same quadratic from the derivatives at θ₀, when every subject has them: its
     // second difference over the probe spacing is `f″·δ²` and its minimizer is the Newton
     // step `−f′/f″` (#2159 follow-up).
     let exact = exact(&candidates).filter(|d| {
         d.len() == candidates.len() && d.iter().all(|(g, h)| g.is_finite() && h.is_finite())
     });
     let mut scales = Vec::new();
-    for (c, i) in candidates.into_iter().enumerate() {
+    for (c, (i, points)) in candidates.into_iter().zip(probe_points).enumerate() {
         let t = theta[i];
         let magnitude = t.abs();
-        let Some(points) = identity_probe_points(t, theta_lower[i], theta_upper[i]) else {
-            continue;
-        };
         if let Some(d) = &exact {
             let (g, h) = d[c];
             let delta = points[1] - points[0];
@@ -6167,6 +6168,37 @@ pub(crate) fn unprofiled_leg_settles(
 /// leg may still be descending.
 pub(crate) const UNPROFILED_FIRST_LEG_GAIN: f64 = POLISH_MIN_GAIN;
 
+/// The BHHH-predicted gain ([`predicted_remaining_gain`]) at or below which a #2462 leg ends
+/// at its first point instead of running to its own stop. Such a leg spent five or more
+/// evaluations at `UNPROFILED_VERIFY_INNER_TOL` to gain nothing: on the six FOCE/FOCEI
+/// examples at the default `inner_tol` every leg gained at most 5.3e-9 and ran 5 to 14
+/// evaluations, 5% to 40% of the fit.
+///
+/// The prediction is not a bound. BHHH's outer-product curvature can exceed the Hessian,
+/// and a leg then gains far more than predicted. On A2 (`profile_mbma`), unprofiled from 48
+/// starts on the 4 × 4 × 3 grid around (42, 8, 3.2), the legs gained a median 13× and at
+/// most 735× their prediction (1.6e-9 predicted, 1.2e-6 gained), and a threshold of 1e-7
+/// left fits up to 2.9e-6 above NONMEM. The threshold therefore sits below every A2
+/// prediction (the smallest 1.4e-10) and keeps a 735× miss under 7.4e-8. Measured at the
+/// legs' first points (macOS arm64):
+///
+/// | leg | predicted | gained |
+/// |---|---|---|
+/// | `warfarin`, `two_cpt_oral_cov`, `three_cpt_iv`, `transit_2cpt`, default `inner_tol` | 1.1e-15 to 2.6e-11 | 0 |
+/// | `warfarin_ode_lagtime`, default `inner_tol` | 1.5e-8 | 5.3e-9 |
+/// | `mm_oral`, default `inner_tol` | 1.2e-4 | 2.8e-9 |
+/// | A2, 48 starts around (42, 8, 3.2) | 1.4e-10 to 1.68 | up to 7.1e-6 |
+///
+/// The first four end their legs at their first point; `warfarin_ode_lagtime` and `mm_oral`
+/// run theirs as before.
+pub(crate) const UNPROFILED_LEG_SETTLED_PREDICTION: f64 = 1e-10;
+
+/// Does a leg end at its first point ([`UNPROFILED_LEG_SETTLED_PREDICTION`])? Not without a
+/// prediction: a model the decrement is not formed for runs its leg as before.
+pub(crate) fn leg_settles_on_prediction(predicted_gain: Option<f64>) -> bool {
+    predicted_gain.is_some_and(|g| g <= UNPROFILED_LEG_SETTLED_PREDICTION)
+}
+
 /// One unprofiled verification leg as the loop judges it (#2462).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct UnprofiledLeg {
@@ -6371,7 +6403,13 @@ pub(crate) fn drive_leg_passes<V>(
         }
         let verified_best = state.kept_best.get();
         let verified_latched = state.stagnation_latched.load(Ordering::Relaxed);
+        #[cfg(test)]
+        let legs_before = UNPROFILED_VERIFY_LEGS.with(|v| v.borrow().len());
         let round = pass(start, &verdict);
+        #[cfg(test)]
+        if UNPROFILED_VERIFY_LEGS.with(|v| v.borrow().len()) > legs_before {
+            LEG_ROUNDS_RUN.with(|r| r.borrow_mut().push(start));
+        }
         if state.kept_best.get() == verified_best {
             state.stagnation_latched.store(verified_latched, Ordering::Relaxed);
             state.basin_probe_fired.set(probe_fired);
@@ -6427,6 +6465,11 @@ const UNPROFILED_VERIFY_LEG: bool = true;
 thread_local! {
     /// `optimize_nlopt_attempt` calls on this thread, for the tests.
     pub(crate) static NLOPT_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Turns [`leg_settles_on_prediction`] off on this thread: every leg runs to its own stop.
+    pub(crate) static LEG_SETTLE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Feasible evaluations the #2462 legs ran on this thread, for the tests.
+    pub(crate) static LEG_FEASIBLE_EVALS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     /// Turns the #2462 leg off on this thread, for the tests' mutation checks.
     pub(crate) static UNPROFILED_VERIFY_OFF: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
@@ -6444,6 +6487,9 @@ thread_local! {
     /// dropped leg is followed by another whatever the last digits of the objective do.
     pub(crate) static UNPROFILED_VERIFY_DROP_LATER_LEGS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// The passes that ran a leg of their own, in order ([`drive_leg_passes`]).
+    pub(crate) static LEG_ROUNDS_RUN: std::cell::RefCell<Vec<LegStart>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// The #2462 legs `optimize_nlopt_attempt` ran on this thread, for the tests.
     pub(crate) static UNPROFILED_VERIFY_LEGS: std::cell::RefCell<Vec<UnprofiledLeg>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -7483,11 +7529,44 @@ fn optimize_nlopt_attempt_probed(
         // at its own tolerance; the leg copies it into `best_seen` when it ends. Mixing the
         // two tolerances in one tracker would keep a loose objective that is lower only by
         // its noise, and the next leg would restart from it.
+        // Set when this is a leg's first point and the leg ends on its prediction; applied
+        // after the basin probe below, which a latch would otherwise skip.
+        let mut leg_settled: Option<f64> = None;
         if in_verify_leg {
             if !guarded {
+                #[cfg(test)]
+                LEG_FEASIBLE_EVALS.with(|c| c.set(c.get() + 1));
                 leg_best.borrow_mut().observe(state.n_evals, xs, ofv, ofv_clean);
                 if leg_first.get().is_none() {
                     leg_first.set(Some(ofv));
+                    // A leg whose first point is predicted to gain at most
+                    // `UNPROFILED_LEG_SETTLED_PREDICTION` ends here: latched below, the
+                    // optimizer is answered with this point and a zero gradient and
+                    // stops within a couple of free evaluations, and the leg settles
+                    // on its zero gain as it would have after its own stop.
+                    let predicted = best_solve_cl.lock().unwrap().as_ref().and_then(|inc| {
+                        (inc.xs.as_slice() == xs).then(|| {
+                            let x_inc: Vec<f64> =
+                                inc.xs.iter().zip(&scale).map(|(v, s)| v * s).collect();
+                            predicted_remaining_gain(
+                                model,
+                                population,
+                                init_params,
+                                &x_inc,
+                                &inc.etas,
+                                &inc.kappas,
+                                &bounds,
+                                options,
+                                &nn_reg,
+                                &priors,
+                            )
+                        })?
+                    });
+                    #[cfg(test)]
+                    let predicted = predicted.filter(|_| !LEG_SETTLE_OFF.with(|o| o.get()));
+                    if leg_settles_on_prediction(predicted) {
+                        leg_settled = predicted;
+                    }
                 }
             }
         } else {
@@ -7535,8 +7614,9 @@ fn optimize_nlopt_attempt_probed(
             }
             descending
         };
-        // A #2462 leg does not latch: its gains sit far below the guard's 1e-3 window, and
-        // its own stop and the gain test are what end it.
+        // A #2462 leg does not latch on the guard's window: its gains sit far below 1e-3, and
+        // its own stop and the gain test are what end it (or its first point's prediction,
+        // `leg_settled`).
         if !in_verify_leg
             && stagnation_after_eval(
                 state,
@@ -7700,8 +7780,18 @@ fn optimize_nlopt_attempt_probed(
                 }
             }
         }
-        // The basin probe prints its own reason; this one would misstate it.
-        if state.stagnation_stopped && verbose && !basin_probe_stopped {
+        if let Some(gain) = leg_settled.filter(|_| !state.stagnation_stopped) {
+            state.stagnation_stopped = true;
+            if verbose {
+                eprintln!(
+                    "Eval {:>4}: verification leg ends at its first point — a Newton step \
+                     from it is predicted to gain {gain:.2e} (BHHH Newton decrement, max \
+                     {UNPROFILED_LEG_SETTLED_PREDICTION:e}).",
+                    state.n_evals,
+                );
+            }
+        } else if state.stagnation_stopped && verbose && !basin_probe_stopped {
+            // The basin probe prints its own reason; this one would misstate it.
             eprintln!(
                 "Eval {:>4}: stopping early — no OFV improvement above 1e-3 in the \
                  last window. Whether this is convergence is decided after the \
@@ -9337,29 +9427,34 @@ fn optimize_bfgs(
         2.0 * pop_nll_opts(model, population, &params, eta_hats, h_matrices, kappas, options)
     };
 
-    let f_only = |x: &[f64], prev_etas: &[DVector<f64>]| -> f64 {
-        let params = unpack_params(x, init_params);
-        let mu_k = compute_mu_k(model, &params.theta, options.mu_referencing);
-        let (_, _, _, _, nll) = run_inner_loop_and_nll(
-            model,
-            population,
-            &params,
-            options,
-            Some(prev_etas),
-            // A line-search probe is never at the point the cache's modes were solved at.
-            cached_etas_kind.get().after_pass(false),
-            Some(&mu_k),
-            None,
-            None, // the built-in BFGS loop polls between iterations (#574)
-        );
-        // Penalized objective fed to the optimizer (unregularized fits unchanged).
-        let ofv = 2.0 * nll + nn_reg.penalty_value(&params.theta) + priors.penalty(x);
-        if ofv.is_finite() {
-            ofv
-        } else {
-            1e20
-        }
-    };
+    // One objective-only pass at a line-search probe, returning the value and the EBEs it
+    // solved. `predicted_from` carries the mode the start was predicted from, as in `fdfg`.
+    let f_only =
+        |x: &[f64],
+         prev_etas: &[DVector<f64>],
+         predicted_from: Option<crate::estimation::inner_optimizer::PredictedFromAll<'_>>|
+         -> (f64, Vec<DVector<f64>>) {
+            let params = unpack_params(x, init_params);
+            let mu_k = compute_mu_k(model, &params.theta, options.mu_referencing);
+            let (ehs, _, _, _, nll, _, _) = run_inner_loop_and_nll_prepared(
+                model,
+                population,
+                &params,
+                options,
+                Some(prev_etas),
+                predicted_from,
+                Some(&mu_k),
+                None,
+                None,
+                // A line-search probe is never at the point the cache's modes were solved at.
+                cached_etas_kind.get().after_pass(false),
+                None, // the built-in BFGS loop polls between iterations (#574)
+                None,
+            );
+            // Penalized objective fed to the optimizer (unregularized fits unchanged).
+            let ofv = 2.0 * nll + nn_reg.penalty_value(&params.theta) + priors.penalty(x);
+            (if ofv.is_finite() { ofv } else { 1e20 }, ehs)
+        };
 
     // `incumbent` is the #1520 salvage guard's reference: the optimizer-facing objective
     // and per-subject `2·nllᵢ` of the last accepted iterate. Returns this point's
@@ -9478,10 +9573,14 @@ fn optimize_bfgs(
             (f, g_s, ehs, hms, contribs)
         };
 
-    let f_only_s = |xs: &[f64], prev_etas: &[DVector<f64>]| -> f64 {
-        let x_r: Vec<f64> = (0..n).map(|i| xs[i] * scale[i]).collect();
-        f_only(&x_r, prev_etas)
-    };
+    let f_only_s =
+        |xs: &[f64],
+         prev_etas: &[DVector<f64>],
+         predicted_from: Option<crate::estimation::inner_optimizer::PredictedFromAll<'_>>|
+         -> (f64, Vec<DVector<f64>>) {
+            let x_r: Vec<f64> = (0..n).map(|i| xs[i] * scale[i]).collect();
+            f_only(&x_r, prev_etas, predicted_from)
+        };
 
     // Scale initial x into optimizer space.
     let mut xs: Vec<f64> = (0..n).map(|i| x[i] / scale[i]).collect();
@@ -9540,6 +9639,14 @@ fn optimize_bfgs(
     // #2799: as in pure Gauss–Newton, every `break` below sets this, so a loop that runs off
     // the end of `outer_maxiter` spent its budget.
     let mut exited_early = false;
+    // Line-search probes run, those started from a prediction, and accepted probes the
+    // gradient pass reused (#3638).
+    let (mut probe_count, mut predicted_probe_count, mut reused_probe_count) =
+        (0usize, 0usize, 0usize);
+    // Each probe starts at the first-order prediction from the accepted point's mode response
+    // and the accepted probe's EBEs are kept, where the predictor serves and the
+    // `FERX_PROBE_PREDICT=0` A/B switch (read once per fit) is not set.
+    let probe_reuse = use_predictor && probe_predict_enabled();
     for iter in 1..=options.outer_maxiter {
         n_iterations = iter;
 
@@ -9581,8 +9688,50 @@ fn optimize_bfgs(
             h_inv = DMatrix::identity(n, n);
         }
 
-        let alpha =
-            backtracking_line_search_warm(&xs, &d, &g, f_val, &bounds_s, &cached_etas, &f_only_s);
+        // Each probe starts at the first-order prediction from the accepted point's mode
+        // response (as the accepted step does below), and the accepted probe's EBEs are kept:
+        // the gradient pass at that step then starts at its mode instead of solving the
+        // same point again from a prediction (#3638). With no predictor, or with the
+        // `FERX_PROBE_PREDICT=0` A/B switch, a probe starts from the previous mode and
+        // nothing is kept.
+        let (alpha, accepted_probe) = backtracking_line_search_probing(
+            &xs,
+            &d,
+            &g,
+            f_val,
+            &bounds_s,
+            &mut |xs_try: &[f64]| {
+                probe_count += 1;
+                let jac = last.eta_dx.as_ref().filter(|_| probe_reuse);
+                let Some(jac) = jac else {
+                    return (f_only_s(xs_try, &cached_etas, None).0, None);
+                };
+                let x_try_real: Vec<f64> = (0..n).map(|i| xs_try[i] * scale[i]).collect();
+                #[cfg(test)]
+                crate::estimation::inner_optimizer::record_prediction(
+                    &cached_etas,
+                    jac,
+                    &x_anchor_real,
+                    &x_try_real,
+                );
+                let start = crate::estimation::sens_outer_gradient::predict_warm_etas(
+                    &cached_etas,
+                    jac,
+                    &x_anchor_real,
+                    &x_try_real,
+                );
+                predicted_probe_count += 1;
+                let (f_try, solved) = f_only_s(
+                    xs_try,
+                    &start,
+                    Some(crate::estimation::inner_optimizer::PredictedFromAll {
+                        modes: &cached_etas,
+                        seeds: last.hessians.as_deref(),
+                    }),
+                );
+                (f_try, Some(solved))
+            },
+        );
 
         if alpha < 1e-18 {
             stall_count += 1;
@@ -9609,14 +9758,22 @@ fn optimize_bfgs(
         // falling back per subject to its mode where the solve fails from the prediction;
         // the plain warm start when there is no response.
         let x_new_real: Vec<f64> = (0..n).map(|i| xs[i] * scale[i]).collect();
-        let warm: Option<Vec<DVector<f64>>> = last.eta_dx.as_ref().map(|jac| {
-            crate::estimation::sens_outer_gradient::predict_warm_etas(
-                &cached_etas,
-                jac,
-                &x_anchor_real,
-                &x_new_real,
-            )
-        });
+        let warm: Option<Vec<DVector<f64>>> = match accepted_probe {
+            // The accepted probe already solved this very point: the gradient pass starts at
+            // its modes and only adds the gradient.
+            Some(solved) => {
+                reused_probe_count += 1;
+                Some(solved)
+            }
+            None => last.eta_dx.as_ref().map(|jac| {
+                crate::estimation::sens_outer_gradient::predict_warm_etas(
+                    &cached_etas,
+                    jac,
+                    &x_anchor_real,
+                    &x_new_real,
+                )
+            }),
+        };
         let mut new_last = crate::estimation::sens_outer_gradient::ModeResponses {
             want_dx: true,
             ..Default::default()
@@ -9724,6 +9881,15 @@ fn optimize_bfgs(
             exited_early = true;
             break;
         }
+    }
+
+    #[cfg(test)]
+    BFGS_PROBE_STATS.with(|c| c.set((probe_count, predicted_probe_count, reused_probe_count)));
+    if options.verbose && probe_reuse {
+        eprintln!(
+            "Line search: {probe_count} probes, {predicted_probe_count} predicted, \
+             {reused_probe_count} accepted probes reused"
+        );
     }
 
     // Unscale xs back to real (log/Cholesky) space for unpacking and covariance.
@@ -9957,6 +10123,45 @@ pub(crate) fn cov_objective_gradient(
         &priors,
     )
     .0
+}
+
+/// [`cov_objective_gradient`] from the per-subject total gradients the covariance step's
+/// R-matrix pass already formed (#3638): `half_sum` is `Σᵢ dFᵢ/dx` in packed coordinates
+/// (`OFV = 2·Σᵢ Fᵢ`), the sum of the adjoint profile Hessian pass's `∇Ψ_w` over the
+/// subjects, taken at the modes the stationarity gradient would be taken at. The result is
+/// `2·half_sum` plus the covariate-NN penalty's and the priors' gradients, with the held
+/// coordinates zeroed — what [`exact_reporting_gradient`] returns, without its forward solves
+/// and reverse sweeps.
+///
+/// `None`, so the caller takes [`cov_objective_gradient`], wherever that function would not
+/// have served the exact gradient: no analytic outer gradient for the model, the numeric
+/// route forced by `reconverge_gradient_interval`, a mixture (whose objective is not this
+/// per-subject sum), or a non-finite component.
+pub(crate) fn cov_objective_gradient_from_totals(
+    x: &[f64], init_params: &ModelParameters, model: &CompiledModel, options: &FitOptions,
+    nn_reg: Option<&crate::estimation::nn_reg::NnRegularizer>, half_sum: &[f64],
+) -> Option<Vec<f64>> {
+    if half_sum.len() != x.len()
+        || !crate::sens::provider::analytic_outer_gradient_available(model)
+        || reconverge_this_eval(options, 0)
+    {
+        return None;
+    }
+    let params = unpack_params(x, init_params);
+    if params.mixture.is_some() {
+        return None;
+    }
+    let mut g: Vec<f64> = half_sum.iter().map(|v| 2.0 * v).collect();
+    if let Some(reg) = nn_reg {
+        reg.add_packed_gradient(&params.theta, &mut g);
+    }
+    build_prior_set(model, init_params).add_gradient(x, &mut g);
+    for (gk, &fixed) in g.iter_mut().zip(&packed_fixed_mask(init_params)) {
+        if fixed {
+            *gk = 0.0;
+        }
+    }
+    g.iter().all(|v| v.is_finite()).then_some(g)
 }
 
 /// The penalized outer objective's gradient at `x`, and where it came from: exact
@@ -10730,6 +10935,45 @@ pub(crate) fn warm_predictor_off() -> bool {
     return WARM_PREDICTOR_OFF.with(|c| c.get());
     #[cfg(not(test))]
     false
+}
+
+/// Whether the built-in BFGS/L-BFGS line search predicts its probes' EBE starts and hands the
+/// accepted probe's EBEs to the gradient pass (#3638). `FERX_PROBE_PREDICT=0` is the A/B
+/// switch; a test turns it off on its own thread with [`ProbePredictOff`].
+fn probe_predict_enabled() -> bool {
+    #[cfg(test)]
+    if PROBE_PREDICT_OFF.with(|c| c.get()) {
+        return false;
+    }
+    std::env::var("FERX_PROBE_PREDICT").map_or(true, |v| v != "0")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test switch: the built-in BFGS line search probes from the previous mode, as before #3638.
+    static PROBE_PREDICT_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `(line-search probes, probes started from a prediction, accepted probes reused by
+    /// the gradient pass)` of the last [`optimize_bfgs`] run on this thread.
+    static BFGS_PROBE_STATS: std::cell::Cell<(usize, usize, usize)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// RAII for [`PROBE_PREDICT_OFF`].
+#[cfg(test)]
+pub(crate) struct ProbePredictOff(bool);
+
+#[cfg(test)]
+impl ProbePredictOff {
+    pub(crate) fn new() -> Self {
+        Self(PROBE_PREDICT_OFF.with(|c| c.replace(true)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for ProbePredictOff {
+    fn drop(&mut self) {
+        PROBE_PREDICT_OFF.with(|c| c.set(self.0));
+    }
 }
 
 /// RAII for [`WARM_PREDICTOR_OFF`]: set while alive, the previous value restored on drop (so
@@ -12073,15 +12317,18 @@ fn lbfgs_two_loop(g: &[f64], s_hist: &[DVector<f64>], y_hist: &[DVector<f64>]) -
     (-r).iter().copied().collect()
 }
 
-fn backtracking_line_search_warm(
-    x: &[f64], d: &[f64], g: &[f64], f0: f64, bounds: &PackedBounds, prev_etas: &[DVector<f64>],
-    f_only: &dyn Fn(&[f64], &[DVector<f64>]) -> f64,
-) -> f64 {
+/// Armijo backtracking over `probe`, which evaluates the objective at a trial point and may
+/// hand back the EBEs it solved there. Returns the accepted step and the accepted probe's
+/// EBEs (`None` when it kept none, or no step was accepted).
+fn backtracking_line_search_probing(
+    x: &[f64], d: &[f64], g: &[f64], f0: f64, bounds: &PackedBounds,
+    probe: &mut dyn FnMut(&[f64]) -> (f64, Option<Vec<DVector<f64>>>),
+) -> (f64, Option<Vec<DVector<f64>>>) {
     let c1 = 1e-4;
     let n = x.len();
     let dg: f64 = d.iter().zip(g.iter()).map(|(di, gi)| di * gi).sum();
     if dg >= 0.0 {
-        return 0.0;
+        return (0.0, None);
     }
 
     let mut alpha = 1.0;
@@ -12090,16 +12337,16 @@ fn backtracking_line_search_warm(
         for i in 0..n {
             x_new[i] = (x[i] + alpha * d[i]).clamp(bounds.lower[i], bounds.upper[i]);
         }
-        let f_new = f_only(&x_new, prev_etas);
+        let (f_new, solved) = probe(&x_new);
         if f_new <= f0 + c1 * alpha * dg {
-            return alpha;
+            return (alpha, solved);
         }
         alpha *= 0.5;
         if alpha < 1e-18 {
-            return 0.0;
+            return (0.0, None);
         }
     }
-    0.0
+    (0.0, None)
 }
 
 /// Analytic covariance-step gradient with ETAs/H fixed: `2·pop_nll` with no

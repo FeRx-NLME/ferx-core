@@ -11,7 +11,8 @@ time-varying CL is not this anchor's question). Writes:
   and one after it (`After`). Away from a reset the two are equal (an oral dose lands in the
   depot); at the t = 36 reset the first reads the residue plus the old `A_0` decayed over 36 h,
   the second the fresh `A_0`.
-* `derived_dense_init_ferx.csv` - ferx: the records only (CMT 1 on observations, ferx keying).
+* `derived_dense_init_ferx.csv` - ferx: the records only (CMT 2 on observations, central, as
+  in the NONMEM file; #3621).
 
 Run from `nonmem_anchor/`: `python3 derived_dense_init_gen.py`.
 """
@@ -51,4 +52,4 @@ def write(path, grid, obs_cmt):
 
 
 write("derived_dense_init.csv", grid=True, obs_cmt=2)
-write("derived_dense_init_ferx.csv", grid=False, obs_cmt=1)
+write("derived_dense_init_ferx.csv", grid=False, obs_cmt=2)

@@ -204,7 +204,8 @@ pub struct JointPkTteSolve {
 
 /// Build the shared joint PK-TTE solve only when provably equivalent to the separate
 /// Gaussian + `ode_cumhaz_hazard` solves: a plain ODE model with an OdeAccumulated
-/// hazard and no TV covariates, EVID-3/4 resets, SDE diffusion or FREM. `None`
+/// hazard and no TV covariates, EVID-3/4 resets, SDE diffusion, FREM or gap clock (whose
+/// records the share's soft sampling does not break at, #3507). `None`
 /// otherwise (caller keeps the two-solve path).
 #[cfg(feature = "survival")]
 pub fn try_joint_pktte_shared_solve(
@@ -223,6 +224,7 @@ pub fn try_joint_pktte_shared_solve(
         || crate::pk::model_uses_time_anywhere(model)
         || model.is_sde()
         || subject.fremtype.iter().any(|&f| f > 0)
+        || !ode.gap_clocks().is_empty()
     {
         return None;
     }
@@ -273,7 +275,7 @@ pub fn try_joint_pktte_shared_solve(
     let rhs_params = times
         .iter()
         .map(|&t| {
-            crate::ode::predictions::rhs_ext_params_at(subject, &dose_lagtimes, &pk.values, t)
+            crate::ode::predictions::rhs_ext_params_at(ode, subject, &dose_lagtimes, &pk.values, t)
         })
         .collect();
     // Apply exactly the post-processing the standalone no-TV ODE prediction path does
@@ -365,7 +367,7 @@ pub fn tte_endpoint_nll(
 /// (objective, FD perturbations, [`non_gaussian_terms`], residuals via
 /// [`tte_endpoint_record_terms`]) goes through here, so residuals and objective share
 /// one engine. Every arm scores `recurrence` through `survival::curves_nll_visit_g`; the ODE
-/// arms take single events and clock-forward RTTE (#3152; clock-reset is refused at parse).
+/// arms take single events and either RTTE clock (#3152, #3507).
 #[cfg(feature = "survival")]
 #[allow(clippy::too_many_arguments)]
 pub fn tte_endpoint_nll_visit(
@@ -875,9 +877,8 @@ pub fn population_variance_preds_iov(
 }
 
 /// Whether value-only predictions may come from the compiled plan
-/// ([`crate::sens::ode_provider::adjoint::plan_values`]): a closed-form model or an
-/// `[odes]` model on the exact linear path, without lagtime (onset arithmetic measured
-/// up to 5 ulp off the native walk), where the plan is bit-equal and cheaper.
+/// ([`crate::sens::ode_provider::adjoint::plan_values`]): where the plan is bit-equal and
+/// cheaper ([`plan_value_bit_equal`]).
 pub fn plan_value_route(model: &CompiledModel) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     if PLAN_VALUES_OFF.with(|c| c.get()) {
@@ -886,15 +887,14 @@ pub fn plan_value_route(model: &CompiledModel) -> bool {
     plan_value_bit_equal(model)
 }
 
-/// The one predicate for "the plan's value is bit-equal to the native objective": not
-/// lagged (5 ulp off, measured) and not a nonlinear / RK45 `[odes]` model. Shared by
+/// The one predicate for "the plan's value is bit-equal to the native objective": a closed-form
+/// model (both sides pick the engine by [`crate::sens::provider::closed_form_walks`]), or an `[odes]` model on the exact linear path without lagtime (whose onset
+/// arithmetic is up to 5 ulp off the native walk's, measured). Shared by
 /// [`plan_value_route`] and `find_ebe_solve`'s memo and fused line search.
 pub fn plan_value_bit_equal(model: &CompiledModel) -> bool {
-    !model.has_lagtime()
-        && model
-            .ode_spec
-            .as_ref()
-            .is_none_or(|o| o.effective_solver_opts().method == crate::ode::OdeMethod::Linear)
+    model.ode_spec.as_ref().is_none_or(|o| {
+        !model.has_lagtime() && o.effective_solver_opts().method == crate::ode::OdeMethod::Linear
+    })
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2471,64 +2471,49 @@ pub fn foce_subject_nll_interaction_dense_split(
     let solved = chol.solve(&residuals);
     let data_ll = residuals.dot(&solved) + chol_log_det(&chol.l());
 
-    // First-order conditional Hessian terms.
-    // term1 = Hᵀ R⁻¹ H.
-    let term1 = h_matrix.transpose() * &r_inv * h_matrix;
-
-    // B_{kl} = tr(R⁻¹ ∂R/∂η_k R⁻¹ ∂R/∂η_l). Build M_k = R⁻¹ ∂R/∂η_k once per η,
-    // then B_{kl} = tr(M_k M_l) = Σ_{p,q} M_k[p,q]·M_l[q,p].
-    let dr = crate::stats::residual_error::compute_dr_df_matrices_cov(
-        error_spec,
-        ipreds,
-        err_keys.as_ref(),
-        &subject.obs_times,
-        &subject.obs_raw_times,
-        &subject.occasions,
-        &subject.obs_l2,
-        &subject.obs_rgroup,
-        sigma_values,
-        residual_cov,
-        ruv_mult,
-    );
-    let mut m_mats: Vec<DMatrix<f64>> = Vec::with_capacity(n_eta);
-    for k in 0..n_eta {
-        let mut dr_k = DMatrix::<f64>::zeros(n_obs, n_obs);
-        for (m, dr_m) in dr.iter().enumerate() {
-            let h_mk = h_matrix[(m, k)];
-            if h_mk != 0.0 {
-                dr_k += h_mk * dr_m;
+    // `Gᵀ R⁻¹ G + ½B`, `B_kl = tr(P·∂_kR·P·∂_lR)`, `P = R⁻¹`. `∂R/∂f_m = e_m·u_mᵀ + u_m·e_mᵀ`
+    // (`row_slopes_cov`), so with `W = U·P` the trace is a quadratic form in `G`:
+    // `½B = Gᵀ(W∘Wᵀ + P∘(W·Uᵀ))G`.
+    let mut q = r_inv.clone();
+    let mut scale_terms = None;
+    if interaction {
+        let mut u = crate::stats::residual_error::row_slopes_cov(
+            error_spec,
+            ipreds,
+            err_keys.as_ref(),
+            subject,
+            sigma_values,
+            residual_cov,
+            ruv_mult,
+        );
+        u *= ruv_scale;
+        // A prediction no random effect moves (a pre-dose row) has no share in the form, and its
+        // slope can be undefined (`exp(-K/IPRED)` at 0): `NaN·0` must not reach the sum.
+        for m in (0..n_obs).filter(|&m| h_matrix.row(m).iter().all(|&g| g == 0.0)) {
+            u.row_mut(m).fill(0.0);
+        }
+        let w = &u * &r_inv;
+        q += w.component_mul(&w.transpose()) + r_inv.component_mul(&(&w * u.transpose()));
+        // `R = exp(2η_r)·R₀ (+ P_obs)` ⇒ `∂R/∂η_r = 2(R − P_obs)`: the SDE process-noise diagonal
+        // is η-independent, as on the diagonal path. With `V = P(R − P_obs)P` it adds
+        // `2·tr(V(R − P_obs))` at `H̃_rr` and `2·Σ_m (UV)_mm·G_m` to its row and column.
+        scale_terms = residual_error_eta.map(|e| {
+            for (j, v) in p_obs.iter().enumerate().take(n_obs) {
+                r[(j, j)] -= *v;
             }
-        }
-        if ruv_scale != 1.0 {
-            dr_k *= ruv_scale;
-        }
-        if Some(k) == residual_error_eta {
-            // `R = exp(2η_r)·R₀ (+ P)` ⇒ `∂R/∂η_r = 2(R − P)`: the SDE process-noise
-            // diagonal is η-independent, as on the diagonal path.
-            let mut r_ruv = r.clone();
-            for (j, v) in p_obs.iter().enumerate() {
-                if j < r_ruv.nrows() {
-                    r_ruv[(j, j)] -= *v;
-                }
-            }
-            dr_k += 2.0 * r_ruv;
-        }
-        m_mats.push(&r_inv * dr_k);
+            let v = &r_inv * &r * &r_inv;
+            let c = DVector::from_fn(n_obs, |m, _| 2.0 * u.row(m).tr_dot(&v.column(m)));
+            (e, h_matrix.tr_mul(&c), 2.0 * v.dot(&r))
+        });
     }
-    let mut b = DMatrix::<f64>::zeros(n_eta, n_eta);
-    for k in 0..n_eta {
-        for l in 0..n_eta {
-            let mut t = 0.0;
-            for p in 0..n_obs {
-                for q in 0..n_obs {
-                    t += m_mats[k][(p, q)] * m_mats[l][(q, p)];
-                }
-            }
-            b[(k, l)] = t;
+    let mut htilde = h_matrix.tr_mul(&(q * h_matrix)) + &*prior_curv;
+    if let Some((e, c, own)) = scale_terms {
+        for k in 0..n_eta {
+            htilde[(e, k)] += c[k];
+            htilde[(k, e)] += c[k];
         }
+        htilde[(e, e)] += own;
     }
-
-    let htilde = if interaction { term1 + 0.5 * b + &*prior_curv } else { term1 + &*prior_curv };
     let eta_prior = eta_hat.dot(&(&omega.inv * eta_hat)) + density.map_or(0.0, |d| d.c);
     note(&mut parts, "Gaussian residual term", 0.5 * data_ll);
     note(&mut parts, "random-effect prior", 0.5 * (eta_prior + omega.log_det));

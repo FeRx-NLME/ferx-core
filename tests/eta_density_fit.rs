@@ -157,7 +157,12 @@ fn saem_recovers_a_large_gamma_variance() {
 /// iterations. SAEM's density M-step and Bayes's Metropolis moves shift ν and the
 /// gamma's ω off their initial values (under SAEM the data M-step pins ν, so only the
 /// density step can move it).
+/// Slow tier: 366 s of the coverage run (CI, median of 6). Per PR,
+/// `every_curvature_estimator_scores_a_density` evaluates the FOCE family once, and
+/// `vi_adam_omega_runs_a_density`, `a_kappa_density_fits`, `bayes_omega_priors_run` and
+/// `agq_integrates_a_kink_kind_to_the_is_marginal` run VI, SAEM, Bayes and IMP on a density.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn every_density_estimator_runs() {
     let (model, pop) = model_and_data();
     for (method, interaction) in [
@@ -178,6 +183,27 @@ fn every_density_estimator_runs() {
             assert_ne!(r.omega[(0, 0)], 0.09, "{method:?} moves the gamma's ω");
         }
     }
+}
+
+/// FOCEI, FOCE without interaction and Laplace score the gamma + t(ν) model to a finite
+/// objective at its initial estimates (`outer_maxiter = 0`), and FOCE's differs from
+/// FOCEI's: the per-PR half of `every_density_estimator_runs`.
+#[test]
+fn every_curvature_estimator_scores_a_density() {
+    let (model, pop) = model_and_data();
+    let mut ofvs = Vec::new();
+    for (method, interaction) in [
+        (EstimationMethod::FoceI, true),
+        (EstimationMethod::Foce, false),
+        (EstimationMethod::Laplace, true),
+    ] {
+        let o = FitOptions { outer_maxiter: 0, ..short(method, interaction) };
+        let r = ferx_core::fit(&model, &pop, &model.default_params, &o)
+            .unwrap_or_else(|e| panic!("{method:?}: {e}"));
+        assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "{method:?}: OFV {}", r.ofv);
+        ofvs.push(r.ofv);
+    }
+    assert_ne!(ofvs[0], ofvs[1], "FOCE scores the conditional form, not FOCEI's");
 }
 
 /// VI's Ω step under `vi_omega_update = adam` follows the Gaussian prior's gradient; a
@@ -214,11 +240,42 @@ fn variant(omegas: &str, indiv: &str, extra: &str) -> ferx_core::types::Compiled
 /// multivariate log-normal block, a truncated gamma, and a `[mixture]` class overriding a
 /// density ETA's ω — each fit under FOCEI and SAEM to a finite objective, SAEM moving the
 /// density's ω (only its density M-step can).
+/// Slow tier: 477 s of the coverage run (CI, median of 6); per PR,
+/// `every_omega_line_form_scores_under_focei`.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn every_omega_line_form_fits() {
     let (_, pop) = model_and_data();
+    for (name, model) in &omega_line_forms() {
+        for method in [EstimationMethod::FoceI, EstimationMethod::Saem] {
+            let r = ferx_core::fit(model, &pop, &model.default_params, &short(method, true))
+                .unwrap_or_else(|e| panic!("{name} {method:?}: {e}"));
+            assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "{name} {method:?}: OFV {}", r.ofv);
+            if method == EstimationMethod::Saem {
+                assert_ne!(r.omega[(0, 0)], 0.09, "{name}: SAEM moves the density's ω");
+            }
+        }
+    }
+}
+
+/// Each omega-line form of `every_omega_line_form_fits` compiles and FOCEI scores it to a
+/// finite objective at its initial estimates (`outer_maxiter = 0`): its per-PR half.
+#[test]
+fn every_omega_line_form_scores_under_focei() {
+    let (_, pop) = model_and_data();
+    let once = FitOptions { outer_maxiter: 0, ..short(EstimationMethod::FoceI, true) };
+    for (name, model) in &omega_line_forms() {
+        let r = ferx_core::fit(model, &pop, &model.default_params, &once)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "{name}: OFV {}", r.ofv);
+    }
+}
+
+/// A Gaussian copula of two margins, a multivariate log-normal block, a truncated gamma, and
+/// a `[mixture]` class overriding a density ETA's ω.
+fn omega_line_forms() -> [(&'static str, ferx_core::types::CompiledModel); 4] {
     let plain = "  CL = TVCL * ETA_CL\n  V  = TVV  * exp(ETA_V)\n  KA = TVKA * exp(ETA_KA)\n";
-    let cases = [
+    [
         (
             "copula",
             variant(
@@ -251,17 +308,7 @@ fn every_omega_line_form_fits() {
                 "\n[mixture]\n  nsub = 2\n  logit(1) = 0\n  omega(2) ETA_CL ~ 0.2\n",
             ),
         ),
-    ];
-    for (name, model) in &cases {
-        for method in [EstimationMethod::FoceI, EstimationMethod::Saem] {
-            let r = ferx_core::fit(model, &pop, &model.default_params, &short(method, true))
-                .unwrap_or_else(|e| panic!("{name} {method:?}: {e}"));
-            assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "{name} {method:?}: OFV {}", r.ofv);
-            if method == EstimationMethod::Saem {
-                assert_ne!(r.omega[(0, 0)], 0.09, "{name}: SAEM moves the density's ω");
-            }
-        }
-    }
+    ]
 }
 
 /// An IOV `kappa` with a density: FOCEI and SAEM fit it on warfarin's occasions, and SAEM's
@@ -690,8 +737,22 @@ fn the_covariance_step_gives_density_parameters_an_se() {
 /// `W_PLAN_FD_FALLBACK` (a plan that failed at run time) and no outer FD decline.
 /// Dies under: any density term the plan recorder cannot record (a value read, an unknown
 /// `JetFn`), which sends the subject to FD and raises one of the two warnings.
+/// Slow tier: 316 s of the coverage run (CI, median of 6); per PR, the same routes at the
+/// initial estimates (`density_fits_stay_on_the_exact_adjoint_at_the_initial_estimates`).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn density_fits_stay_on_the_exact_adjoint() {
+    exact_adjoint_routes(3);
+}
+
+/// `density_fits_stay_on_the_exact_adjoint` with `outer_maxiter = 0`: every fixture's inner
+/// solves and FOCEI's covariance step still record their plans and report their routes.
+#[test]
+fn density_fits_stay_on_the_exact_adjoint_at_the_initial_estimates() {
+    exact_adjoint_routes(0);
+}
+
+fn exact_adjoint_routes(outer_maxiter: usize) {
     let ode = DENSITY_WARFARIN.replace(
         "[structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)",
         "[structural_model]\n  ode(obs_cmt=central, states=[depot, central])\n\n\
@@ -719,11 +780,14 @@ fn density_fits_stay_on_the_exact_adjoint() {
         ] {
             let o = FitOptions {
                 n_agq,
+                outer_maxiter,
                 run_covariance_step: method == EstimationMethod::FoceI,
                 ..short(method, interaction)
             };
+            let t0 = std::time::Instant::now();
             let r = ferx_core::fit(m, &pop, &m.default_params, &o)
                 .unwrap_or_else(|e| panic!("{label} {method:?}: {e}"));
+            eprintln!("{label} {method:?}: {:.1} s", t0.elapsed().as_secs_f64());
             assert_eq!(r.uses_ode_solver, label == "ode", "{label}: fixture route");
             let fd: Vec<&String> = r
                 .warnings
@@ -750,8 +814,22 @@ fn density_fits_stay_on_the_exact_adjoint() {
 /// arm) and returns a finite objective that the same fit with interaction does not share.
 /// Dies under: the IOV density arm routed to Sheiner–Beal (a Gaussian marginal that does
 /// not carry the density), which makes FOCE and FOCEI read the same prior term.
+/// Slow tier: 110 s of the coverage run (CI, median of 6); per PR at the initial estimates
+/// (`foce_without_interaction_scores_an_iov_density_model_once`).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn foce_without_interaction_scores_an_iov_density_model() {
+    foce_and_focei_differ_on_an_iov_density(2);
+}
+
+/// `foce_without_interaction_scores_an_iov_density_model` at `outer_maxiter = 0`: the two
+/// objectives at the same initial estimates.
+#[test]
+fn foce_without_interaction_scores_an_iov_density_model_once() {
+    foce_and_focei_differ_on_an_iov_density(0);
+}
+
+fn foce_and_focei_differ_on_an_iov_density(outer_maxiter: usize) {
     let prep = ferx_core::prepare_run(
         "examples/warfarin_iov_eta_density.ferx",
         Some("data/warfarin_iov.csv"),
@@ -766,7 +844,7 @@ fn foce_without_interaction_scores_an_iov_density_model() {
                 ferx_core::types::EstimationMethod::Foce
             },
             interaction,
-            outer_maxiter: 2,
+            outer_maxiter,
             run_covariance_step: false,
             ..ferx_core::types::FitOptions::default()
         };
@@ -782,8 +860,22 @@ fn foce_without_interaction_scores_an_iov_density_model() {
 /// the κ group too (the occasion segments of the draws, against Ω_IOV), so the κ variance
 /// leaves its initial value and stays finite and positive.
 /// Dies under: the κ segments left out of the density M-step (Ω_IOV would stay at 0.01).
+/// Slow tier: 134 s of the coverage run (CI, median of 6); per PR on one IMP iteration and
+/// two VI iterations (`imp_and_vi_move_a_kappa_density_block_in_one_step`).
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn imp_and_vi_move_a_kappa_density_block() {
+    kappa_density_moves(2, 15);
+}
+
+/// `imp_and_vi_move_a_kappa_density_block` on the fewest iterations that run each density
+/// M-step.
+#[test]
+fn imp_and_vi_move_a_kappa_density_block_in_one_step() {
+    kappa_density_moves(1, 2);
+}
+
+fn kappa_density_moves(imp_iterations: usize, vi_iters: usize) {
     use ferx_core::types::{EstimationMethod as M, FitOptions};
     let prep = ferx_core::prepare_run(
         "examples/warfarin_iov_eta_density.ferx",
@@ -795,17 +887,9 @@ fn imp_and_vi_move_a_kappa_density_block() {
     for (label, o) in [
         (
             "imp",
-            FitOptions {
-                method: M::Imp,
-                imp_iterations: 2,
-                imp_samples: 40,
-                ..FitOptions::default()
-            },
+            FitOptions { method: M::Imp, imp_iterations, imp_samples: 40, ..FitOptions::default() },
         ),
-        (
-            "vi",
-            FitOptions { method: M::Vi, vi_iters: 15, vi_mc_samples: 2, ..FitOptions::default() },
-        ),
+        ("vi", FitOptions { method: M::Vi, vi_iters, vi_mc_samples: 2, ..FitOptions::default() }),
     ] {
         let o = FitOptions { run_covariance_step: false, ..o };
         let t0 = std::time::Instant::now();
@@ -814,5 +898,223 @@ fn imp_and_vi_move_a_kappa_density_block() {
         let k = r.omega_iov.as_ref().expect("Ω_IOV")[(0, 0)];
         eprintln!("{label}: κ variance {init} → {k} ({:.1} s)", t0.elapsed().as_secs_f64());
         assert!(k.is_finite() && k > 0.0 && k != init, "{label}: {k}");
+    }
+}
+
+/// Every kind of copula (#1716) fits: one representative of each class on a `copula`
+/// line over a gamma clearance and a t volume under FOCEI — an Archimedean family of one
+/// and of two parameters, an extreme-value family, an Archimax, FGM, Plackett, a survival
+/// copula, Khoudraji, and a nested tree over all three ETAs — and the Clayton under SAEM
+/// and Bayes, whose density M-step / Metropolis moves its θ. The non-elliptical group's Ω
+/// block stays diagonal through every update; the block t copula fits under SAEM (FOCEI on
+/// it is `a_block_t_copula_fits_under_focei`, slow-gated).
+/// Slow tier (#3665): 1139 s of the core coverage run, 66 s locally; per PR
+/// `every_copula_family_scores_under_focei`.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn every_copula_family_fits() {
+    copula_family_fits(3);
+}
+
+/// `every_copula_family_fits` with each family's FOCEI fit at its initial estimates
+/// (`outer_maxiter = 0`): every family compiles, scores to a finite objective and keeps its
+/// Ω block diagonal; SAEM and Bayes still move the Clayton's θ.
+#[test]
+fn every_copula_family_scores_under_focei() {
+    copula_family_fits(0);
+}
+
+fn copula_family_fits(focei_iters: usize) {
+    let (_, pop) = model_and_data();
+    let indiv = "  CL = TVCL * ETA_CL\n  V  = TVV  * exp(ETA_V)\n  KA = TVKA * exp(ETA_KA)\n";
+    let line = |copula: &str| {
+        variant(
+            &format!(
+                "  theta CA(1.0, 0.01, 20.0)\n  theta CB(1.5, 1.0, 20.0)\n  theta WA(0.4, 0.0, 1.0)\n  \
+                 theta WB(0.6, 0.0, 1.0)\n  theta CC(2.0, 0.01, 20.0)\n  \
+                 omega ETA_CL ~ 0.09 density gamma\n  omega ETA_V  ~ 0.04 density t(NU)\n  omega ETA_KA ~ 0.30\n  {copula}\n"
+            ),
+            indiv,
+            "",
+        )
+    };
+    for c in [
+        "copula (ETA_CL, ETA_V) ~ clayton(CA)",
+        "copula (ETA_CL, ETA_V) ~ bb1(CA, CB)",
+        "copula (ETA_CL, ETA_V) ~ galambos(CA)",
+        "copula (ETA_CL, ETA_V) ~ bb4(CA, CB)",
+        "copula (ETA_CL, ETA_V) ~ fgm(WA)",
+        "copula (ETA_CL, ETA_V) ~ plackett(CC)",
+        "copula (ETA_CL, ETA_V) ~ survival(gumbel(CB))",
+        "copula (ETA_CL, ETA_V) ~ khoudraji(gumbel(CB), WA, WB)",
+        "copula (ETA_CL, ETA_V, ETA_KA) ~ nested(clayton(CA), ETA_KA, clayton(CC)(ETA_CL, ETA_V))",
+    ] {
+        let model = line(c);
+        let t0 = std::time::Instant::now();
+        let o = FitOptions { outer_maxiter: focei_iters, ..short(EstimationMethod::FoceI, true) };
+        let r = ferx_core::fit(&model, &pop, &model.default_params, &o)
+            .unwrap_or_else(|e| panic!("{c} FOCEI: {e}"));
+        eprintln!("{c} FOCEI ({focei_iters} iterations): {:.1} s", t0.elapsed().as_secs_f64());
+        assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "{c}: OFV {}", r.ofv);
+        assert_eq!(r.omega[(0, 1)], 0.0, "{c}: the copula block stays diagonal");
+    }
+    let clayton = line("copula (ETA_CL, ETA_V) ~ clayton(CA)");
+    let th = clayton.theta_names.iter().position(|n| n == "CA").expect("θ");
+    for method in [EstimationMethod::Saem, EstimationMethod::Bayes] {
+        let t0 = std::time::Instant::now();
+        let r = ferx_core::fit(&clayton, &pop, &clayton.default_params, &short(method, true))
+            .unwrap_or_else(|e| panic!("clayton {method:?}: {e}"));
+        eprintln!("clayton {method:?}: {:.1} s", t0.elapsed().as_secs_f64());
+        assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "{method:?}: OFV {}", r.ofv);
+        assert_eq!(r.omega[(0, 1)], 0.0, "{method:?}: the copula block stays diagonal");
+        assert_ne!(r.theta[th], clayton.default_params.theta[th], "{method:?} moves the copula θ");
+    }
+    let t_block = block_copula(", family = t()");
+    let t0 = std::time::Instant::now();
+    let r = ferx_core::fit(
+        &t_block,
+        &pop,
+        &t_block.default_params,
+        &short(EstimationMethod::Saem, true),
+    )
+    .unwrap_or_else(|e| panic!("t copula SAEM: {e}"));
+    eprintln!("t copula SAEM: {:.1} s", t0.elapsed().as_secs_f64());
+    assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "t copula SAEM: OFV {}", r.ofv);
+}
+
+/// FOCEI accepts the block t copula and scores it, per PR (#3665): one objective at the
+/// initial estimates (`outer_maxiter = 0`) at ν = 4 and ν = 100, against the same block
+/// under the default Gaussian copula, which the t approaches as ν grows. The full FOCEI
+/// fit is `a_block_t_copula_fits_under_focei`, slow-gated.
+/// Dies under: FOCEI refusing the t block, scoring it as Gaussian (ν = 4 equal to it), or
+/// dropping or mis-scaling the t term (ν = 100 not near it).
+/// Slow-gated (#3665): every subject's compiled plan fails on this model (#3664), so the
+/// three objectives run on finite differences. CI measured 906 s of its own time on one
+/// per-PR shard and under 290 s on another, over the 600 s per-test limit. Move it back
+/// to the per-PR tier once #3664 keeps the model on the plan.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn focei_scores_a_block_t_copula() {
+    let (_, pop) = model_and_data();
+    let once = FitOptions { outer_maxiter: 0, ..short(EstimationMethod::FoceI, true) };
+    let ofv = |model: &ferx_core::types::CompiledModel,
+               params: &ferx_core::types::ModelParameters| {
+        let r = ferx_core::fit(model, &pop, params, &once).unwrap_or_else(|e| panic!("{e}"));
+        assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "OFV {}", r.ofv);
+        r.ofv
+    };
+    let gauss_block = block_copula("");
+    let gauss = ofv(&gauss_block, &gauss_block.default_params);
+    let t_block = block_copula(", family = t()");
+    let nu = t_block.theta_names.iter().position(|n| n == "NU_COP_ETA_CL").expect("ν");
+    let at = |v: f64| {
+        let mut p = t_block.default_params.clone();
+        p.theta[nu] = v;
+        ofv(&t_block, &p)
+    };
+    let (t4, t100) = (at(4.0), at(100.0));
+    eprintln!("block copula at the initial estimates: Gaussian {gauss}, t(4) {t4}, t(100) {t100}");
+    assert_ne!(t4, gauss, "FOCEI scores the t copula as Gaussian");
+    // Measured (macOS, ci-cov): Gaussian −190.3098, t(4) −191.1029, t(100) −190.3499, so
+    // |t(100) − G| / |t(4) − G| = 0.051; the bound is 2× that. With the t term dropped
+    // both t OFVs sit at −185.84, a ratio of 1.
+    let ratio = (t100 - gauss).abs() / (t4 - gauss).abs();
+    assert!(ratio < 0.1, "t(100) {t100} not near Gaussian {gauss} (ratio {ratio})");
+}
+
+/// The block t copula of `every_copula_family_fits` under FOCEI. Slow-gated (#3665): every
+/// subject's compiled plan fails on this model (#3664), so both gradients run on finite
+/// differences. The fit alone measured 127 s on Linux (`ci-cov`), against 2–4 s for each
+/// other copula family; in the instrumented per-PR core shard it also starved the tests
+/// beside it, and the whole `eta_density_fit` binary took 5444 s (94 s before #2703).
+/// Move it back into `every_copula_family_fits` once #3664 keeps it on the plan.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn a_block_t_copula_fits_under_focei() {
+    let (_, pop) = model_and_data();
+    let m = block_copula(", family = t()");
+    let r = ferx_core::fit(&m, &pop, &m.default_params, &short(EstimationMethod::FoceI, true))
+        .unwrap_or_else(|e| panic!("t copula FOCEI: {e}"));
+    assert!(r.ofv.is_finite() && r.ofv.abs() < 1e10, "t copula FOCEI: OFV {}", r.ofv);
+}
+
+/// A gamma CL and normal V joined by a copula on one `block_omega`; `family` is appended
+/// to its `copula(...)` (empty for the default Gaussian).
+fn block_copula(family: &str) -> ferx_core::types::CompiledModel {
+    variant(
+        &format!(
+            "  block_omega (ETA_CL, ETA_V) = [0.09, 0.01, 0.04] density copula(ETA_CL = gamma, ETA_V = normal{family})\n  omega ETA_KA ~ 0.30\n"
+        ),
+        "  CL = TVCL * ETA_CL\n  V  = TVV  * exp(ETA_V)\n  KA = TVKA * exp(ETA_KA)\n",
+        "",
+    )
+}
+
+/// Simulate 1000 subjects with a Clayton copula (θ = 3, Kendall's τ = 0.6) between a Gamma
+/// clearance and a Gaussian volume, and refit with FOCEI: θ, ω_CL and TVCL come back. The
+/// sampler (conditional inversion, then each margin's quantile) and the likelihood (the
+/// copula's density off its CDF) are separate code, so only a round trip sees them
+/// describe different copulas.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn a_simulated_clayton_copula_is_recovered() {
+    let (base, template) = model_and_data();
+    let _ = base;
+    let model = variant(
+        "  omega ETA_CL ~ 0.09 density gamma\n  omega ETA_V  ~ 0.04\n  omega ETA_KA ~ 0.30\n  theta THC(1.0, 0.01, 20.0)\n  copula (ETA_CL, ETA_V) ~ clayton(THC)\n",
+        "  CL = TVCL * ETA_CL\n  V  = TVV  * exp(ETA_V)\n  KA = TVKA * exp(ETA_KA)\n",
+        "",
+    );
+    let th = model.theta_names.iter().position(|n| n == "THC").unwrap();
+    let mut truth = model.default_params.clone();
+    truth.theta[0] = 0.15;
+    truth.theta[1] = 9.0;
+    truth.theta[2] = 1.2;
+    truth.theta[th] = 3.0;
+    truth.omega = ferx_core::types::OmegaMatrix::from_matrix(
+        nalgebra::DMatrix::from_diagonal(&nalgebra::DVector::from_vec(vec![0.16, 0.06, 0.2])),
+        truth.omega.eta_names.clone(),
+        true,
+    );
+    let n_rep = 100;
+    let sims = ferx_core::simulate_with_seed(&model, &template, &truth, n_rep, 1716).unwrap();
+    let mut pop = template.clone();
+    pop.subjects.clear();
+    for k in 0..n_rep {
+        let mut rows = sims.iter().filter(|r| r.sim == k + 1);
+        for subj in &template.subjects {
+            let mut s = subj.clone();
+            s.id = format!("{}_{}", subj.id, k + 1);
+            for y in s.observations.iter_mut() {
+                match rows.next().expect("one row per observation").outcome {
+                    SimOutcome::Continuous { value } => *y = value,
+                    ref o => panic!("expected a continuous outcome, got {o:?}"),
+                }
+            }
+            pop.subjects.push(s);
+        }
+    }
+    let opts = FitOptions {
+        method: EstimationMethod::FoceI,
+        interaction: true,
+        run_covariance_step: false,
+        ..FitOptions::default()
+    };
+    let r = ferx_core::fit(&model, &pop, &model.default_params, &opts).expect("FOCEI fit");
+    let rel = |got: f64, want: f64| (got - want).abs() / want;
+    let gaps = [
+        ("TVCL", rel(r.theta[0], 0.15)),
+        ("ω_CL", rel(r.omega[(0, 0)], 0.16)),
+        ("θ_Clayton", rel(r.theta[th], 3.0)),
+    ];
+    eprintln!("copula recovery: {gaps:?}, θ = {}", r.theta[th]);
+    // Measured (seed 1716): TVCL 0.0072, ω_CL 0.040, θ 0.061 (θ̂ = 2.82), each about 1 SE
+    // by the asymptotic SEs: TVCL √(ω/n) ≈ 1.3%, ω_CL √(2/n) ≈ 4.5%, and θ through
+    // Kendall's τ = 0.6 (SE(τ) ≈ 0.015 over 1000 pairs, dθ/dτ = 2/(1 − τ)² = 12.5, so
+    // ≈ 6%). The bounds are 3 SE. A sampler and a likelihood describing different
+    // copulas move θ̂ on the scale of θ itself (independence is θ = 0, a gap of 1).
+    let bounds = [0.04, 0.15, 0.2];
+    for ((name, g), b) in gaps.into_iter().zip(bounds) {
+        assert!(g.is_finite() && g < b, "{name}: {g}");
     }
 }

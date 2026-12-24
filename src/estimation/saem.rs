@@ -2529,7 +2529,7 @@ impl<'a> EtaPotential<'a> {
                         self.stacked.extend_from_slice(k);
                     }
                 }
-                let mut fused: Option<f64> = None;
+                let mut fused = crate::estimation::inner_optimizer::PassExtras::default();
                 let g = crate::estimation::inner_optimizer::analytic_eta_nll_value_gradient_iov(
                     self.model,
                     self.subject,
@@ -2548,10 +2548,10 @@ impl<'a> EtaPotential<'a> {
                     return None;
                 }
                 // A joint move takes the whole stacked gradient.
-                (if self.joint { g } else { g[..n].to_vec() }, fused)
+                (if self.joint { g } else { g[..n].to_vec() }, fused.value)
             }
             None => {
-                let mut fused: Option<f64> = None;
+                let mut fused = crate::estimation::inner_optimizer::PassExtras::default();
                 let g = crate::estimation::inner_optimizer::analytic_eta_nll_value_gradient_with_schedule(
                     self.model,
                     self.subject,
@@ -2569,7 +2569,7 @@ impl<'a> EtaPotential<'a> {
                     None,
                     want_value.then_some(&mut fused),
                 )?;
-                (g, fused)
+                (g, fused.value)
             }
         };
         if !g.iter().all(|v| v.is_finite()) {
@@ -2620,8 +2620,10 @@ pub(crate) struct KernelSchedule {
     pub(crate) m3: usize,
 }
 
-/// `m2` and `m3` moves a chain runs in place of a gradient kernel the AD engine gives it no
-/// gradient for (NONMEM's own counts).
+/// `m2` and `m3` moves a chain runs in place of its gradient kernels where the AD engine serves
+/// its subject no gradient (NONMEM's own counts). Decided once per run, at `η = 0`: a choice
+/// of kernel that reads the current state would not leave the posterior invariant, so a served
+/// chain whose gradient is not finite at one state keeps that state instead.
 const GRADIENT_FALLBACK_M2: usize = 2;
 const GRADIENT_FALLBACK_M3: usize = 2;
 
@@ -2720,11 +2722,11 @@ fn lower_t_mul(l: &DMatrix<f64>, g: &[f64], out: &mut [f64]) {
 /// Hamiltonian `U(η) + ½‖p‖²` in the coordinates `z = L⁻¹η` (mass matrix `(LLᵀ)⁻¹`), so
 /// `ż = p`, `ṗ = −Lᵀ∇_η U`. `L` is the lower Cholesky factor of the chain's conditional
 /// covariance. `ceil(T/eps)` leapfrog steps with `T = HMC_TIME·U(0.8, 1.2)` (the jitter keeps a
-/// fixed path length from resonating with a period), capped at `max_leapfrog`; `L + 1`
+/// fixed path length from resonating with a period), at most `max_leapfrog` of them (then short
+/// of `T`, never longer than `eps`); `L + 1`
 /// gradients, the last of which also scores the endpoint. Returns `(α, nll)` — the Metropolis
 /// acceptance probability `min(1, e^{−ΔH})` the caller adapts `eps` on, and the chain's NLL
-/// after the transition — or `None` when the engine gives no gradient at the start (the caller
-/// then runs kernels 2 and 3). A gradient declined mid-trajectory rejects with `α = 0`.
+/// after the transition — or `None` when the engine gives no gradient at the start. A gradient declined mid-trajectory rejects with `α = 0`.
 ///
 /// `fixed_steps = Some(1)` is MALA (`isample_mala`): one leapfrog step from a fresh momentum is
 /// the Langevin proposal `η' = η − ½ε²·LLᵀ∇U(η) + ε·Lξ`, and the HMC acceptance
@@ -2756,11 +2758,9 @@ fn preconditioned_hmc_step(
         None => {
             let t = HMC_TIME * (0.8 + 0.4 * rng.random::<f64>());
             let n = ((t / eps).ceil() as usize).clamp(1, max_leapfrog.max(1));
-            // Integrate for exactly `t`: `ε = t/n`, no more than the adapted step. Measured
-            // (pk2_big stand-in, 10 seeds): the same −2LL, 1.97 against 2.18 leapfrog steps
-            // per transition and ~7 % less CPU than `n` steps of the adapted `ε` (which
-            // overshoot `t` by up to one step).
-            eps_eff = t / n as f64;
+            // Integrate for exactly `t`: `ε = t/n`, no more than the adapted step. Where the
+            // cap binds, `n` steps of the adapted `ε`, short of `t`.
+            eps_eff = eps.min(t / n as f64);
             n
         }
     };
@@ -2853,8 +2853,8 @@ fn nuts_turning(rho: &[f64], p_minus: &[f64], p_plus: &[f64]) -> bool {
     d(p_minus) <= 0.0 || d(p_plus) <= 0.0
 }
 
-/// A NUTS subtree of `2^depth` leapfrog steps from `edge` in direction `dir` (Stan's
-/// multinomial NUTS, Betancourt 2017): uniform-progressive sampling inside, the U-turn
+/// A NUTS subtree of `2^depth` leapfrog steps from `edge` in direction `dir` (multinomial
+/// NUTS, Betancourt 2017, without Stan's extra checks across subtrees): uniform-progressive sampling inside, the U-turn
 /// criterion at every merge, divergence at `ΔH > NUTS_MAX_DELTA_H`.
 #[allow(clippy::too_many_arguments)]
 fn nuts_build(
@@ -5150,6 +5150,9 @@ pub(crate) fn saem_sampler_summary(model: &CompiledModel, options: &FitOptions) 
 pub(crate) fn saem_sampler_summary_for(
     model: &CompiledModel, population: &Population, options: &FitOptions,
 ) -> String {
+    if let Some(schedule) = KernelSchedule::resolve(options, imh_supported_model(model)) {
+        return format!("{} (transitions per chain per iteration)", schedule.describe());
+    }
     let base = saem_sampler_summary(model, options);
     let using_hmc = saem_uses_hmc(model, options);
     match imh_kernel_decision(model, population, options, using_hmc) {
@@ -5662,7 +5665,7 @@ pub fn run_saem(
         if !set.is_empty() {
             warnings.push(format!(
                 "{} ignored: saem_kernel = {} keeps its own kernels; the isample_* counts \
-                 apply under saem_kernel = nonmem, hmc or nuts",
+                 apply under saem_kernel = nonmem, hmc, nuts or mala",
                 set.join(", "),
                 if options.saem_kernel == crate::types::SaemKernel::Imh { "imh" } else { "rw" }
             ));
@@ -6550,6 +6553,42 @@ pub fn run_saem(
     // returns `None` per subject wherever reuse is unsound, which is then the
     // established rebuild-per-call behaviour.
     let schedules = saem_schedule_cache(model, population);
+    // Which subjects the gradient kernels serve (`GRADIENT_FALLBACK_M2`).
+    let gradient_serves: Vec<bool> = if hmc_in_scope {
+        crate::par::map_init(n_subjects, MhScratch::default, |scratch, i| {
+            let _class = model
+                .mixture
+                .as_ref()
+                .map(|_| crate::parser::model_parser::MixtureClassGuard::enter(1));
+            let subject = &population.subjects[i];
+            scratch.begin_subject(model, subject, &state.theta, n_eta);
+            let kappas: Vec<Vec<f64>> =
+                state.kappas[i].iter().map(|k| vec![0.0; k.len()]).collect();
+            let kap_opt = init_params
+                .omega_iov
+                .as_ref()
+                .filter(|_| n_kappa > 0)
+                .map(|iov| (kappas.as_slice(), iov));
+            let joint = kap_opt.is_some_and(|(k, _)| !k.is_empty());
+            let dim = n_eta + if joint { kappas.iter().map(Vec::len).sum() } else { 0 };
+            EtaPotential::new(
+                model,
+                subject,
+                &state.theta,
+                &init_params.omega,
+                &state.sigma_vals,
+                schedules.get(i).and_then(|s| s.as_ref()),
+                kap_opt,
+                scratch,
+                n_eta,
+                joint,
+            )
+            .grad(&vec![0.0; dim], false)
+            .is_some()
+        })
+    } else {
+        Vec::new()
+    };
 
     // NONMEM's SAEMOBJ: per subject the log of the mean joint density over the convergence
     // phase's draws (`saem_objective`). Free: it reads the NLL cache the iteration refreshes.
@@ -6745,6 +6784,7 @@ pub fn run_saem(
                         omega_iov_cur_opt.as_ref().map(|o| &o.matrix),
                     );
             let grad_memo_ref = &grad_memo;
+            let gradient_serves_ref = &gradient_serves;
             let gradient_served_ref = &gradient_served;
             let gradient_declined_ref = &gradient_declined;
             let gradient_divergent_ref = &gradient_divergent;
@@ -6932,10 +6972,10 @@ pub fn run_saem(
                         // Preconditioned by the chain's conditional covariance (kernel 1B's
                         // moments), or by Ω before it has them.
                         let mut hmc_served = false;
-                        // The engine gave this chain no gradient: M2 and M3 stand in.
-                        let mut grad_declined = false;
+                        // The engine serves this subject no gradient: M2 and M3 stand in.
+                        let grad_unserved = hmc_in_scope && !gradient_serves_ref[i];
                         let mut kappas_new: Option<Vec<Vec<f64>>> = None;
-                        if hmc_in_scope {
+                        if hmc_in_scope && !grad_unserved {
                             // The chain's moments once it has ten draws; Ω's own factor before.
                             // (A metric fitted to the posterior from the start — the Fisher
                             // information at η = 0 — measured worse: the chains settle at once,
@@ -7041,7 +7081,6 @@ pub fn run_saem(
                                 });
                             }
                             if step.is_none() {
-                                grad_declined = true;
                                 gradient_declined_ref
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
@@ -7223,11 +7262,11 @@ pub fn run_saem(
                         };
 
                         // M2 and M3 at their own counts — beside a gradient move too — plus
-                        // NONMEM's two of each where the gradient move was declined.
+                        // NONMEM's two of each where the subject has no gradient.
                         let m2_now =
-                            n_mh_steps + if grad_declined { GRADIENT_FALLBACK_M2 } else { 0 };
+                            n_mh_steps + if grad_unserved { GRADIENT_FALLBACK_M2 } else { 0 };
                         let m3_now =
-                            n_cw_sweeps + if grad_declined { GRADIENT_FALLBACK_M3 } else { 0 };
+                            n_cw_sweeps + if grad_unserved { GRADIENT_FALLBACK_M3 } else { 0 };
                         if !did_hmc && !did_imh && (!nonmem_kernel || m2_now > 0) {
                             #[cfg(test)]
                             rw_block_calls_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -8674,7 +8713,7 @@ pub fn run_saem(
                 // reach their optimal step size.  The floor is 1e-6 (not
                 // 0.01) to accommodate near-deterministic etas whose
                 // posterior SD may be orders of magnitude below √Ω_jj.
-                if n_cw_sweeps > 0 {
+                if n_cw_sweeps > 0 || hmc_in_scope {
                     for j in 0..n_eta {
                         if hmc_in_scope && state.cw_proposal_counts[i][j] == 0 {
                             continue;

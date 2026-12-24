@@ -36,13 +36,11 @@ pub struct LoopBody {
     n_out: usize,
     /// Whether the body took a branch, so its last output is the guard.
     guarded: bool,
-    /// Per variable whether an instruction of the body reads it (#3078). A variable it does
-    /// not read cannot move what it computes, so a log need not keep it; one it only passes
-    /// through to an output ([`Self::copy_of`]) moves that output alone, its reverse carrying
-    /// the output's adjoint back unchanged.
-    reads: Box<[bool]>,
-    /// Per output the variable it is, when the body passes that variable through unchanged.
-    copy_of: Box<[Option<u32>]>,
+    /// Per output the inputs (variables, then captures, as a bitset over the body's inputs) its
+    /// value can depend on: the body's structural Jacobian, for the counts diagnostic
+    /// (`reach::out_deps`). Recorded for the right-hand side alone, and only while the
+    /// diagnostic is on; empty otherwise.
+    deps: Box<[Box<[u64]>]>,
 }
 
 /// A method's step as bodies: `start` and `step`, `[u, carried, t, dt] → carried`, and
@@ -87,9 +85,49 @@ pub struct LoopSpec {
     jumps: Vec<LoopBody>,
     /// The bodies' index tables, built at the first layout resolved ([`LoopKernels::resolve`]).
     tables: OnceLock<Arc<LoopTables>>,
+    /// Per state the η directions it can carry, at any time of the span (`StateLanes`).
+    state_dirs: Vec<DirMask>,
 }
 
+/// A right-hand side's structure: per state the states, and the captures, its derivative reads.
+pub(super) type RhsStructure = (Vec<Vec<usize>>, Vec<Vec<usize>>);
+
 impl LoopSpec {
+    /// The right-hand side's structure for the counts diagnostic: the states each state's
+    /// derivative depends on, and the captures it depends on (indices into the call's captures).
+    /// `None` unless the diagnostic is on.
+    pub(super) fn rhs_structure(&self) -> Option<RhsStructure> {
+        let b = &self.rhs;
+        if b.deps.len() < self.n {
+            return None;
+        }
+        let bit = |d: &[u64], j: usize| d[j / 64] >> (j % 64) & 1 == 1;
+        let states = (0..self.n).map(|i| (0..self.n).filter(|&j| bit(&b.deps[i], j)).collect());
+        let caps = (0..self.n).map(|i| {
+            // Inputs are the variables (`n` states, then the clock), then the captures.
+            (0..b.caps.len())
+                .filter(|&c| bit(&b.deps[i], b.n_vars + c))
+                .map(|c| b.caps[c])
+                .collect()
+        });
+        Some((states.collect(), caps.collect()))
+    }
+    /// Per state the η directions it can carry over the span.
+    pub(super) fn state_dirs(&self) -> &[DirMask] {
+        &self.state_dirs
+    }
+    /// The states the call carries.
+    pub(super) fn n_state(&self) -> usize {
+        self.n
+    }
+    /// Whether the call has moving switches, whose jumps the diagnostic does not follow.
+    pub(super) fn has_switches(&self) -> bool {
+        self.sw_g.is_some()
+    }
+    /// The captures the span's ends depend on.
+    pub(super) fn span_captures(&self) -> impl Iterator<Item = usize> + '_ {
+        self.span_caps.iter().flatten().copied()
+    }
     /// Outputs: every state component at each `saveat` time, then at each `interp_at` time.
     pub fn n_out(&self) -> usize {
         self.n * (self.saveat.len() + self.interp_at.len())
@@ -164,7 +202,7 @@ fn forced_field(
 #[allow(clippy::too_many_arguments)]
 fn jump_tr(
     rhs: &dyn Fn(&[Tr], &[Tr], Tr, &mut [Tr]), u: &[Tr], params: &[Tr], t: Tr, k: usize,
-    n_sw: usize, pos: bool,
+    n_sw: usize, pos: bool, moved: &[bool],
 ) -> Vec<Tr> {
     let n = u.len();
     let zero = Tr::k(0.0);
@@ -205,16 +243,70 @@ fn jump_tr(
         d = jet(d - g / c);
     }
     let y = flow(u, zero, d, before);
-    flow(&y, d, zero - d, after)
+    let mut past = flow(&y, d, zero - d, after);
+    // A state the switch does not reach is the same on both arms (the two flows of it are
+    // the same flow, run forward and back): it passes through.
+    for (p, (&m, &x)) in past.iter_mut().zip(moved.iter().zip(u)) {
+        if !m {
+            *p = x;
+        }
+    }
+    past
+}
+
+/// The states whose crossing of switch `k` moves them: those whose right-hand side differs
+/// between the arms, and every state that depends on one of them through `rhs_deps` (row `i`
+/// the states `i`'s derivative reads, `reach::out_deps`). The arms are recorded in one body,
+/// where a state whose expression is the same on both arms is one register; a state outside
+/// the set has the same flow on both arms, so the saltation leaves it where it was.
+fn moved_by_switch(
+    rhs: &dyn Fn(&[Tr], &[Tr], Tr, &mut [Tr]), vals: &[f64], caps: &mut Vec<u32>, params: &[Tr],
+    k: usize, n_sw: usize, rhs_deps: &[Box<[u64]>],
+) -> Vec<bool> {
+    let n = vals.len() - 1;
+    let (arms, _) = record_body(vals, caps, |v| {
+        let mut out = Vec::with_capacity(2 * n);
+        for pos in [false, true] {
+            let mut du = vec![Tr::k(0.0); n];
+            forced_field(rhs, &v[..n], params, v[n], k, n_sw, pos, &mut du);
+            out.extend(du);
+        }
+        out
+    });
+    let mut moved: Vec<bool> = (0..n).map(|i| arms.outs_r[i] != arms.outs_r[n + i]).collect();
+    // Close it under the dependency.
+    loop {
+        let mut grown = false;
+        for i in 0..n {
+            if !moved[i]
+                && rhs_deps
+                    .get(i)
+                    .is_some_and(|d| (0..n).any(|j| moved[j] && d[j / 64] >> (j % 64) & 1 == 1))
+            {
+                moved[i] = true;
+                grown = true;
+            }
+        }
+        if !grown {
+            return moved;
+        }
+    }
 }
 
 /// Record `f` over fresh variables (their record-time values `vals`) as a body, cut out of the
 /// open recording. Outer values the body reads become captures, added to `caps`. Returns the
 /// body and its outputs' record-time values.
 fn record_body(
-    vals: &[f64], caps: &mut Vec<u32>, masks: &[DirMask], dense: &DirMask,
-    var_mask: impl Fn(usize) -> DirMask, f: impl FnOnce(&[Tr]) -> Vec<Tr>,
-) -> (LoopBody, Vec<f64>) {
+    vals: &[f64], caps: &mut Vec<u32>, f: impl FnOnce(&[Tr]) -> Vec<Tr>,
+) -> (Pending, Vec<f64>) {
+    record_body_g(vals, caps, f, false)
+}
+
+/// `record_body`, keeping the body's structure (`LoopBody::deps`) when `deps` and the
+/// counts diagnostic is on.
+fn record_body_g(
+    vals: &[f64], caps: &mut Vec<u32>, f: impl FnOnce(&[Tr]) -> Vec<Tr>, deps: bool,
+) -> (Pending, Vec<f64>) {
     let (start_code, start_reg, outer_guard, outer_guarded) =
         rec(|r| (r.code.len(), r.n_regs, r.guard.take(), std::mem::take(&mut r.guarded)));
     let vars: Vec<Tr> =
@@ -272,44 +364,228 @@ fn record_body(
     if let Some(g) = guard {
         outs_r.push(g as u32);
     }
-    // A variable is read when an instruction reads it or it is the guard; an output that is a
-    // variable passes it through.
-    let reads: Box<[bool]> = var_regs
-        .iter()
-        .map(|&v| {
-            guard.is_some_and(|g| g as u32 == v) || body.iter().any(|g| uses(g).contains(&Some(v)))
-        })
-        .collect();
-    let copy_of: Box<[Option<u32>]> = outs_r[..n_out]
-        .iter()
-        .map(|o| var_regs.iter().position(|v| v == o).map(|j| j as u32))
-        .collect();
-    let spec: Vec<(DirMask, u16)> = ins
-        .iter()
-        .enumerate()
-        .map(|(i, &r)| {
-            if i < var_regs.len() {
-                (&var_mask(i) & dense, u16::MAX)
-            } else {
-                (masks.get(r as usize).unwrap_or(dense).clone(), u16::MAX)
-            }
-        })
-        .collect();
-    let mut cache = chunk_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (prog, lits) = build_chunk(&body, &ins, &outs_r, spec, &mut cache);
+    let reach = super::reach::out_deps(&body, &ins, &outs_r[..n_out]);
+    let keep_deps = deps && super::reach::enabled();
     (
-        LoopBody {
-            prog,
-            lits: lits.iter().map(|&k| pool[k as usize]).collect(),
+        Pending {
+            body,
+            ins,
+            outs_r,
+            pool,
             n_vars: var_regs.len(),
             caps: cap_idx,
             n_out,
             guarded: guard.is_some(),
-            reads,
-            copy_of,
+            reach,
+            keep_deps,
         },
         out_vals,
     )
+}
+
+/// A recorded body whose chunk program is not yet built: building it takes the lanes its input
+/// variables can carry, which follow from every body of the segment ([`Pending::finish`]).
+struct Pending {
+    body: Vec<Flat>,
+    ins: Vec<u32>,
+    outs_r: Vec<u32>,
+    pool: Vec<f64>,
+    n_vars: usize,
+    caps: Vec<usize>,
+    n_out: usize,
+    guarded: bool,
+    /// Per output the inputs it structurally depends on (`reach::out_deps`).
+    reach: Box<[Box<[u64]>]>,
+    /// Keep `reach` in the built body (the counts diagnostic).
+    keep_deps: bool,
+}
+
+/// The directions of captured register `r`. A register past `masks` was made while the segment
+/// was recorded, outside every body: a literal, which the steppers' workspaces start from (a
+/// Jacobian entry no tangent reached). It carries none; read as unknown it would make every
+/// state dense.
+fn capture_mask(masks: &[DirMask], r: u32) -> DirMask {
+    masks.get(r as usize).cloned().unwrap_or(DirMask::NONE)
+}
+
+impl Pending {
+    /// The directions of each output, given those of the body's inputs, variables then
+    /// captures: an output carries what any input it depends on does.
+    fn out_masks(&self, ins: &[DirMask]) -> Vec<DirMask> {
+        self.reach
+            .iter()
+            .map(|d| {
+                let mut m = DirMask::NONE;
+                for (w, &word) in d.iter().enumerate() {
+                    let mut bits = word;
+                    while bits != 0 {
+                        m |= &ins[w * 64 + bits.trailing_zeros() as usize];
+                        bits &= bits - 1;
+                    }
+                }
+                m
+            })
+            .collect()
+    }
+
+    /// The body's inputs' directions: `vars` for its variables, then its captures'.
+    fn in_masks(&self, vars: Vec<DirMask>, masks: &[DirMask]) -> Vec<DirMask> {
+        let mut m = vars;
+        m.extend(self.ins[self.n_vars..].iter().map(|&r| capture_mask(masks, r)));
+        m
+    }
+
+    /// Build the chunk program; `var_mask(i)` is variable `i`'s directions.
+    fn finish(self, masks: &[DirMask], var_mask: impl Fn(usize) -> DirMask) -> LoopBody {
+        let spec: Vec<(DirMask, u16)> = self
+            .ins
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| {
+                if i < self.n_vars {
+                    (var_mask(i), u16::MAX)
+                } else {
+                    (capture_mask(masks, r), u16::MAX)
+                }
+            })
+            .collect();
+        let mut cache = chunk_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (prog, lits) = build_chunk(&self.body, &self.ins, &self.outs_r, spec, &mut cache);
+        LoopBody {
+            prog,
+            lits: lits.iter().map(|&k| self.pool[k as usize]).collect(),
+            n_vars: self.n_vars,
+            caps: self.caps,
+            n_out: self.n_out,
+            guarded: self.guarded,
+            deps: if self.keep_deps { self.reach } else { Box::default() },
+        }
+    }
+}
+
+/// A method's bodies, recorded and not yet built ([`Pending`]).
+struct Staged {
+    method: OdeMethod,
+    c: usize,
+    cl: sol::CarriedLayout,
+    start: Pending,
+    step: Pending,
+    accept: Pending,
+    forced: Vec<Pending>,
+}
+
+/// The directions each variable of a segment's bodies can carry: per state of `u`, and per
+/// method per element of its carried state. A direction outside it is an exact zero on every
+/// lane the bodies read or write, so a kernel built for it drops that lane's work (#3638).
+struct StateLanes {
+    u: Vec<DirMask>,
+    carried: Vec<Vec<DirMask>>,
+}
+
+impl StateLanes {
+    /// Every direction, for every variable (the unpruned kernels, a test's oracle).
+    fn dense(n: usize, staged: &[Staged]) -> StateLanes {
+        StateLanes {
+            u: vec![DirMask::ALL; n],
+            carried: staged.iter().map(|s| vec![DirMask::ALL; s.c]).collect(),
+        }
+    }
+
+    /// The directions of the states and of the carried states: the least fixed point of the
+    /// segment's bodies over the directions of their inputs. A state carries the directions of
+    /// its initial value (`u_in`) and of what its derivative reads, what a crossing's jump of
+    /// the state reads, and what a step leaves in the state (`u_new` of the accept): a body's
+    /// output carries what the inputs it structurally depends on do (`reach::out_deps`). The
+    /// carried states follow from the start, step, forced steps and accept over the states'.
+    /// A direction no path of nonzero entries of the right-hand side's Jacobian leads to is an
+    /// exact zero on every lane the bodies read or write: a stiff stepper's solve is recorded
+    /// over the Jacobian's structure (`linsolve::scc_blocks`), so it does not couple states the
+    /// Jacobian does not, and a moving switch's saltation (the jump) adds the directions of its
+    /// own inputs to the states it moves.
+    fn reach(
+        rhs: &Pending, jumps: &[Pending], staged: &[Staged], u_in: Vec<DirMask>, masks: &[DirMask],
+    ) -> StateLanes {
+        let n = u_in.len();
+        let mut u = u_in;
+        let mut carried: Vec<Vec<DirMask>> =
+            staged.iter().map(|s| vec![DirMask::NONE; s.c]).collect();
+        let grow = |dst: &mut [DirMask], src: &[DirMask]| {
+            let mut grown = false;
+            for (m, x) in dst.iter_mut().zip(src) {
+                let y = m.clone() | x;
+                if y != *m {
+                    *m = y;
+                    grown = true;
+                }
+            }
+            grown
+        };
+        loop {
+            let mut grown = false;
+            let mut vars = u.clone();
+            vars.push(DirMask::NONE);
+            let du = rhs.out_masks(&rhs.in_masks(vars.clone(), masks));
+            grown |= grow(&mut u, &du);
+            for j in jumps {
+                let moved = j.out_masks(&j.in_masks(vars.clone(), masks));
+                grown |= grow(&mut u, &moved);
+            }
+            for (s, cm) in staged.iter().zip(&mut carried) {
+                let c = s.c;
+                let mut vars = u.clone();
+                vars.extend_from_slice(cm);
+                vars.extend([DirMask::NONE, DirMask::NONE]);
+                let started = s.start.out_masks(&s.start.in_masks(vars.clone(), masks));
+                let mut stepped = s.step.out_masks(&s.step.in_masks(vars.clone(), masks));
+                for f in &s.forced {
+                    let forced = f.out_masks(&f.in_masks(vars.clone(), masks));
+                    grow(&mut stepped, &forced);
+                }
+                let accepted = s.accept.out_masks(&s.accept.in_masks(stepped, masks));
+                grown |= grow(cm, &started);
+                grown |= grow(cm, &accepted[..c]);
+                grown |= grow(&mut u, &accepted[c..c + n]);
+            }
+            if !grown {
+                break;
+            }
+        }
+        StateLanes { u, carried }
+    }
+
+    /// Method `mi`'s bodies, built over these lanes.
+    fn build(&self, mi: usize, s: Staged, masks: &[DirMask]) -> MethodBodies {
+        let (n, c) = (self.u.len(), s.c);
+        let cm = &self.carried[mi];
+        let state_and_carried = |i: usize| {
+            if i < n {
+                self.u[i].clone()
+            } else if i < n + c {
+                cm[i - n].clone()
+            } else {
+                DirMask::NONE
+            }
+        };
+        // The accept's inputs are what a step wrote, the forced ones too.
+        let mut sv = self.u.clone();
+        sv.extend_from_slice(cm);
+        sv.extend([DirMask::NONE, DirMask::NONE]);
+        let mut stepped = s.step.out_masks(&s.step.in_masks(sv.clone(), masks));
+        for f in &s.forced {
+            for (m, x) in stepped.iter_mut().zip(f.out_masks(&f.in_masks(sv.clone(), masks))) {
+                *m |= &x;
+            }
+        }
+        MethodBodies {
+            method: s.method,
+            c,
+            cl: s.cl,
+            start: s.start.finish(masks, state_and_carried),
+            step: s.step.finish(masks, state_and_carried),
+            accept: s.accept.finish(masks, |i| stepped[i].clone()),
+            forced: s.forced.into_iter().map(|b| b.finish(masks, state_and_carried)).collect(),
+        }
+    }
 }
 
 /// The saved and interpolated points of a segment whose recording has failed: the entry state at
@@ -347,20 +623,7 @@ pub(super) fn record_segment(
     let opts = if opts.method == OdeMethod::Linear { opts.for_integration() } else { *opts };
     let (t0, tf) = t_span;
     let dt0 = opts.initial_dt.min((tf - t0) / 10.0).max(opts.min_dt);
-    // Inside a sub-plan region every input lane may be live (its parameters are dense).
-    let masks = rec(|r| {
-        if r.sub_depth > 0 {
-            Rc::new(vec![DirMask::ALL; r.n_regs as usize])
-        } else {
-            r.masks()
-        }
-    });
-    // Every lane the state can carry: what its inputs do.
-    let dense = u0
-        .iter()
-        .chain(params)
-        .fold(DirMask::NONE, |m, x| m | masks.get(x.r as usize).unwrap_or(&DirMask::NONE));
-    let dense = if dense.no_dirs() { DirMask::ALL } else { dense };
+    let masks = rec(|r| r.masks());
     let mut caps: Vec<u32> = Vec::new();
     let u0v: Vec<f64> = u0.iter().map(|x| x.v).collect();
 
@@ -368,43 +631,53 @@ pub(super) fn record_segment(
     let mut vals = u0v.clone();
     vals.push(t0);
     sol::take_switches();
-    let (rhs_body, _) = record_body(
+    let (rhs_p, _) = record_body_g(
         &vals,
         &mut caps,
-        &masks,
-        &dense,
-        |i| if i < n { DirMask::ALL } else { DirMask::NONE },
         |v| {
             let mut du = vec![Tr::k(0.0); n];
             rhs(&v[..n], params, v[n], &mut du);
             du
         },
+        true,
     );
     let n_sw = sol::take_switches();
     // The switch functions and the jumps (#2649).
-    let (sw_g, jumps) = if n_sw == 0 {
+    let (g_p, jumps_p) = if n_sw == 0 {
         (None, Vec::new())
     } else {
-        let state_lanes = |i: usize| if i < n { DirMask::ALL } else { DirMask::NONE };
-        let (g, _) = record_body(&vals, &mut caps, &masks, &dense, state_lanes, |v| {
+        let (g, _) = record_body(&vals, &mut caps, |v| {
             let mut ue = v[..n].to_vec();
             ue.resize(n + n_sw, Tr::k(0.0));
             let mut du = vec![Tr::k(0.0); n + n_sw];
             rhs(&ue, params, v[n], &mut du);
             du.split_off(n)
         });
+        let moved: Vec<Vec<bool>> = (0..n_sw)
+            .map(|k| moved_by_switch(rhs, &vals, &mut caps, params, k, n_sw, &rhs_p.reach))
+            .collect();
         let jumps = (0..2 * n_sw)
             .map(|m| {
                 let (k, pos) = (m / 2, m % 2 == 1);
-                record_body(&vals, &mut caps, &masks, &dense, state_lanes, |v| {
-                    jump_tr(rhs, &v[..n], params, v[n], k, n_sw, pos)
+                record_body(&vals, &mut caps, |v| {
+                    jump_tr(rhs, &v[..n], params, v[n], k, n_sw, pos, &moved[k])
                 })
                 .0
             })
             .collect();
         (Some(g), jumps)
     };
-    let mut methods = Vec::new();
+    // The steppers' solves are recorded over the right-hand side's structure: a stepper that
+    // carries its Jacobian reads it back as variables (`linsolve::JacPattern`).
+    let _pattern = crate::sens::linsolve::JacPattern::set(
+        (0..n * n)
+            .map(|k| {
+                let (i, j) = (k / n, k % n);
+                rhs_p.reach.get(i).is_some_and(|d| d[j / 64] >> (j % 64) & 1 == 1)
+            })
+            .collect(),
+    );
+    let mut staged = Vec::new();
     for m in methods_for(&opts) {
         let mut sb = sol::make_step_body::<Tr>(n, m);
         sb.set_dense_required(!interp_at.is_empty());
@@ -417,62 +690,42 @@ pub(super) fn record_segment(
             vals.extend_from_slice(carried);
             vals.push(t0);
             vals.push(dt0);
-            record_body(
-                &vals,
-                caps,
-                &masks,
-                &dense,
-                |i| {
-                    if i < n + c {
-                        DirMask::ALL
-                    } else {
-                        DirMask::NONE
-                    }
-                },
-                |v| {
-                    let mut sb = sol::make_step_body::<Tr>(n, m);
-                    sb.set_dense_required(!interp_at.is_empty());
-                    sb.set_carried(&v[n..n + c]);
-                    let clock = StepClock { t: t0, dt: dt0, ts: v[n + c], dts: v[n + c + 1] };
-                    if start {
-                        sb.start(rhs, &v[..n], params, &clock);
-                    } else if let Some(jm) = force {
-                        let forced = |u: &[Tr], p: &[Tr], t: Tr, du: &mut [Tr]| {
-                            forced_field(rhs, u, p, t, jm / 2, n_sw, jm % 2 == 1, du);
-                        };
-                        sb.step(&forced, &v[..n], params, &clock);
-                    } else {
-                        sb.step(rhs, &v[..n], params, &clock);
-                    }
-                    let mut out = Vec::new();
-                    sb.carried_into(&mut out);
-                    out
-                },
-            )
+            record_body(&vals, caps, |v| {
+                let mut sb = sol::make_step_body::<Tr>(n, m);
+                sb.set_dense_required(!interp_at.is_empty());
+                sb.set_carried(&v[n..n + c]);
+                let clock = StepClock { t: t0, dt: dt0, ts: v[n + c], dts: v[n + c + 1] };
+                if start {
+                    sb.start(rhs, &v[..n], params, &clock);
+                } else if let Some(jm) = force {
+                    let forced = |u: &[Tr], p: &[Tr], t: Tr, du: &mut [Tr]| {
+                        forced_field(rhs, u, p, t, jm / 2, n_sw, jm % 2 == 1, du);
+                    };
+                    sb.step(&forced, &v[..n], params, &clock);
+                } else {
+                    sb.step(rhs, &v[..n], params, &clock);
+                }
+                let mut out = Vec::new();
+                sb.carried_into(&mut out);
+                out
+            })
         };
         let (start, after) = body(&vec![0.0; c], true, None, &mut caps);
         let (step, stepped) = body(&after, false, None, &mut caps);
         let forced = (0..2 * n_sw).map(|jm| body(&after, false, Some(jm), &mut caps).0).collect();
-        let (accept, _) = record_body(
-            &stepped,
-            &mut caps,
-            &masks,
-            &dense,
-            |_| DirMask::ALL,
-            |v| {
-                let mut sb = sol::make_step_body::<Tr>(n, m);
-                sb.set_dense_required(!interp_at.is_empty());
-                sb.set_carried(v);
-                sb.on_accept();
-                let mut out = Vec::new();
-                sb.carried_into(&mut out);
-                out.extend_from_slice(&sb.u_new()[..n]);
-                out
-            },
-        );
+        let (accept, _) = record_body(&stepped, &mut caps, |v| {
+            let mut sb = sol::make_step_body::<Tr>(n, m);
+            sb.set_dense_required(!interp_at.is_empty());
+            sb.set_carried(v);
+            sb.on_accept();
+            let mut out = Vec::new();
+            sb.carried_into(&mut out);
+            out.extend_from_slice(&sb.u_new()[..n]);
+            out
+        });
         let cl = sol::CarriedLayout::of(n, m, !interp_at.is_empty());
         debug_assert!(cl.u_new_at() + n <= c);
-        methods.push(MethodBodies { method: m, c, cl, start, step, accept, forced });
+        staged.push(Staged { method: m, c, cl, start, step, accept, forced });
     }
     if rec(|r| r.failed.is_some()) {
         return entry_state(u0, saveat, interp_at);
@@ -491,6 +744,21 @@ pub(super) fn record_segment(
         }
     }
     let end_save = span_caps[1].is_some() && saveat.last() == Some(&t_span.1);
+    // A moving end shifts every state, by the directions it carries.
+    let span_dirs = span
+        .iter()
+        .flat_map(|(a, b)| [a, b])
+        .filter(|x| x.dep)
+        .fold(DirMask::NONE, |m, x| m | masks.get(x.r as usize).unwrap_or(&DirMask::NONE));
+    let u_in: Vec<DirMask> = u0.iter().map(|x| masks[x.r as usize].clone() | &span_dirs).collect();
+    let reached = StateLanes::reach(&rhs_p, &jumps_p, &staged, u_in, &masks);
+    let lanes = if super::reach::pruning() { reached } else { StateLanes::dense(n, &staged) };
+    let state_lanes = |i: usize| lanes.u.get(i).cloned().unwrap_or(DirMask::NONE);
+    let sw_g = g_p.map(|g| g.finish(&masks, state_lanes));
+    let jumps: Vec<LoopBody> = jumps_p.into_iter().map(|j| j.finish(&masks, state_lanes)).collect();
+    let rhs_body = rhs_p.finish(&masks, state_lanes);
+    let methods: Vec<MethodBodies> =
+        staged.into_iter().enumerate().map(|(mi, s)| lanes.build(mi, s, &masks)).collect();
     let spec = Arc::new(LoopSpec {
         n,
         n_caps: caps.len(),
@@ -506,6 +774,7 @@ pub(super) fn record_segment(
         sw_g,
         jumps,
         tables: OnceLock::new(),
+        state_dirs: lanes.u.clone(),
     });
     // The record-time values: a run at the value-only layout.
     let vals = rec(|r| r.vals.clone());
@@ -514,7 +783,7 @@ pub(super) fn record_segment(
     let mut out = vec![0.0; spec.n_out()];
     // No kernel for this segment is structural (the subject's); a run that fails on its values
     // is this point's.
-    let Some(kernels) = LoopKernels::resolve(&spec, Layout::F64, Sweep::Forward) else {
+    let Some(kernels) = LoopKernels::resolve(&spec, Layout::F64, Sweep::Forward, None) else {
         fail_subject("an ODE segment has no kernels");
         return entry_state(u0, saveat, interp_at);
     };
@@ -585,6 +854,13 @@ pub struct LoopKernels {
     sl: Slots,
     /// The bodies' index tables, shared by every call of the same shape (#3079).
     t: Arc<LoopTables>,
+    /// The kernels' lanes per slot.
+    l: usize,
+    /// The bodies are taped forwards ([`super::Sweep::Taped`], [`super::Sweep::TapedRows`]).
+    taped: bool,
+    /// The most a body keeps just below the run's slots and each seed's
+    /// ([`super::Sweep::TapedRows`]).
+    pad: [usize; 2],
 }
 
 /// A loop call's index tables: where each body reads and writes in the run's slots
@@ -595,8 +871,6 @@ pub struct LoopKernels {
 struct LoopTables {
     /// The right-hand side's index table: its slots in order.
     rhs_idx: Vec<u32>,
-    /// `0, 1, …` over the widest body's slots: a reverse body's index table.
-    iota: Vec<u32>,
     /// Per method, per current carried region: the start's, step's and accept's index tables.
     methods: Vec<[[Vec<u32>; 3]; 2]>,
     /// Per method, per forced step, its index tables per current carried region.
@@ -610,14 +884,6 @@ struct LoopTables {
 impl LoopTables {
     fn of(spec: &LoopSpec, sl: Slots) -> LoopTables {
         let slots = |b: &LoopBody| b.n_vars + b.caps.len() + b.n_out + b.guarded as usize;
-        let widest = spec
-            .methods
-            .iter()
-            .flat_map(|m| [&m.start, &m.step, &m.accept].into_iter().chain(&m.forced))
-            .chain(&spec.jumps)
-            .map(slots)
-            .max()
-            .unwrap_or(0);
         // A jump reads the state and the clock, and writes the new state into the first
         // carried region, dead until the fresh stepper that follows it.
         let mut vars: Vec<usize> = (0..spec.n).map(|j| sl.u + j).collect();
@@ -625,7 +891,6 @@ impl LoopTables {
         let outs: Vec<usize> = (0..spec.n).map(|j| sl.carried[0] + j).collect();
         LoopTables {
             rhs_idx: (0..slots(&spec.rhs) as u32).collect(),
-            iota: (0..widest as u32).collect(),
             methods: spec.methods.iter().map(|mb| tables(spec, mb, sl)).collect(),
             forced: spec
                 .methods
@@ -688,7 +953,6 @@ fn stats_of(set: &std::collections::HashSet<Arc<LoopTables>>) -> (usize, usize) 
         .iter()
         .map(|t| {
             v(&t.rhs_idx)
-                + v(&t.iota)
                 + t.methods.iter().flatten().flatten().map(v).sum::<usize>()
                 + t.forced.iter().flatten().flatten().map(v).sum::<usize>()
                 + t.sw.as_ref().map_or(0, v)
@@ -698,10 +962,16 @@ fn stats_of(set: &std::collections::HashSet<Arc<LoopTables>>) -> (usize, usize) 
     (set.len(), bytes)
 }
 
-/// A body's output slots in its index table.
-fn out_slots<'a>(b: &LoopBody, table: &'a [u32]) -> &'a [u32] {
-    let at = b.n_vars + b.caps.len();
-    &table[at..at + b.n_out]
+impl LoopSpec {
+    /// Every body's input structure (the bodies a directional layout's kernels fold:
+    /// [`super::Plan::th_rank`]).
+    pub(super) fn body_specs(&self) -> impl Iterator<Item = &[(DirMask, u16)]> {
+        self.methods
+            .iter()
+            .flat_map(|m| [&m.start, &m.step, &m.accept].into_iter().chain(&m.forced))
+            .chain(&self.jumps)
+            .map(|b| b.prog.spec.as_slice())
+    }
 }
 
 impl LoopKernels {
@@ -729,8 +999,10 @@ impl LoopKernels {
 
     /// The kernels at `layout` for `sweep` (the bodies' passes; the right-hand side and the
     /// switch functions are always the value forward).
-    pub fn resolve(spec: &LoopSpec, layout: Layout, sweep: Sweep) -> Option<Arc<LoopKernels>> {
-        let get = |b: &LoopBody| b.prog.get(layout, sweep);
+    pub fn resolve(
+        spec: &LoopSpec, layout: Layout, sweep: Sweep, rank: Option<&super::Rank>,
+    ) -> Option<Arc<LoopKernels>> {
+        let get = |b: &LoopBody| b.prog.get_ranked(layout, sweep, rank);
         let rhs_f64 = spec.rhs.prog.get(Layout::F64, Sweep::Forward)?;
         let methods = spec
             .methods
@@ -749,30 +1021,46 @@ impl LoopKernels {
         let jumps = spec.jumps.iter().map(get).collect::<Option<Vec<_>>>()?;
         let sl = Slots::of(spec);
         let t = spec.tables.get_or_init(|| interned(LoopTables::of(spec, sl))).clone();
-        Some(Arc::new(LoopKernels { rhs_f64, methods, forced, sw_f64, jumps, sl, t }))
+        let taped = matches!(sweep, Sweep::Taped | Sweep::TapedRows);
+        let mut pad = [0; 2];
+        if matches!(sweep, Sweep::TapedRows | Sweep::FromTapeRows) {
+            for k in methods.iter().flatten().chain(forced.iter().flatten()).chain(&jumps) {
+                pad = [0, 1].map(|i| k.tape[i].max(pad[i]));
+            }
+        }
+        let l = layout.lanes();
+        Some(Arc::new(LoopKernels {
+            rhs_f64,
+            methods,
+            forced,
+            sw_f64,
+            jumps,
+            sl,
+            t,
+            l,
+            taped,
+            pad,
+        }))
     }
 }
 
 /// One event of a loop call's run, in order: what its reverse replays.
 #[derive(Clone)]
 pub enum Entry {
-    /// A solve (re)starts from the initial state. A checkpoint ([`Entry::Ckpt`]) too.
+    /// A solve (re)starts from the initial state.
     Begin,
-    /// A stepper starts, its carried state fresh: the slots from the first carried region up to
-    /// `zero` are zeroed.
-    NewStepper { zero: usize },
-    /// A checkpoint (#3078): no slot is known here, so a replay of the bodies after it starts
-    /// from nothing but the saves they name ([`Log`]).
-    Ckpt,
+    /// A stepper starts, its carried state fresh.
+    NewStepper,
     /// Method `m`'s body `kind` (0 start, 1 step, 2 accept, `4 + j` forced step `j`) ran with
-    /// carried region `r` current and the clock at `(t, dt)`; or, `kind` 3, jump `m` (#2649).
-    /// Before it, the slots of saves `save..save + n_save` took the lanes logged with them.
-    Body { m: usize, kind: u8, r: u8, t: f64, dt: f64, save: u32, n_save: u32 },
+    /// carried region `r` current and the clock at `(t, dt)`; or, `kind` 3, jump `m` (#2649). It
+    /// kept its values from `tape` on (`Log::tape`).
+    Body { m: usize, kind: u8, r: u8, t: f64, dt: f64, tape: usize },
     /// The current state became output point `idx` of the hard (`saveat`) or soft list.
     Point { soft: bool, idx: usize, diverged: bool },
     /// An in-step read-out of method `m`'s continuous extension: component `i` of soft sample
-    /// `idx`, at abscissa `theta` of a step of size `dt` (both constants of the reverse).
-    Interp { m: usize, idx: usize, i: usize, theta: f64, dt: f64 },
+    /// `idx`, at abscissa `theta` of a step of size `dt` (both constants of the reverse), off
+    /// carried region `r`.
+    Interp { m: usize, idx: usize, i: usize, theta: f64, dt: f64, r: u8 },
 }
 
 /// Where a loop run's lanes live: one buffer of slots,
@@ -868,56 +1156,75 @@ fn give_buf(b: Vec<f64>) {
     });
 }
 
-/// Accepted steps between two checkpoints of a logged run (#3078): a reverse replays at most
-/// this many steps' bodies from a checkpoint, at once.
-const CKPT_EVERY: usize = 1;
+/// The doubles of tape (8 MB) at which a run's next attempted step starts another leg ([`Log`]),
+/// and the most a thread's logs keep between them.
+const LEG: usize = 1 << 20;
 
-/// A loop call's run log (#3078): its events in order, and a **checkpoint** of the lanes its
-/// bodies read rather than every body's inputs. A slot's lanes are saved the first time a body
-/// reads them since the last [`Entry::Ckpt`] without a body (or a fresh stepper's zeroing)
-/// having written them since; the clock rides in the body's entry and the captures once in the
-/// log. So the reverse regenerates every body's inputs by running the forward again from the
-/// checkpoint — the bodies' own kernels at the forward's layout, on the same inputs, so the
-/// same lanes bit for bit (`Regen`) — one span between checkpoints at a time.
-///
-/// A body's input that no instruction of it reads (`LoopBody::reads`) is not saved: nothing
-/// it computes depends on it, nor its reverse. One it passes through to an output leaves that
-/// output unknown when it was unknown itself, so the copy is saved only where a body really
-/// reads it — a Rosenbrock start passes the last step's stages through, which the step
-/// overwrites unread.
-#[derive(Clone, Default)]
-pub struct Log {
-    pub entries: Vec<Entry>,
-    /// The saved slots, in order; each one's lanes in `vals`: its values, then per seed of a
-    /// rows run its tangents (`l × (1 + seeds)` each).
-    saves: Vec<u32>,
-    vals: Vec<f64>,
-    /// The forward's kernels, its lanes and seeds (0 for a run along one layout), and its
-    /// captures' lanes (values, then per seed tangents): what a replay runs.
-    kern: Option<Arc<LoopKernels>>,
-    l: usize,
-    seeds: usize,
-    caps: Vec<f64>,
-    /// Test builds keep every body's inputs as the log did before #3078, laid out as a replay
-    /// regenerates them, and per entry where its block starts: each replay is checked against
-    /// it, and [`REPLAY_FROM_FULL`] reverses from it instead.
-    #[cfg(any(test, feature = "test-support"))]
-    full: Vec<f64>,
-    #[cfg(any(test, feature = "test-support"))]
-    full_at: Vec<usize>,
+#[cfg(test)]
+thread_local! {
+    /// Test switch: another [`LEG`].
+    pub(super) static LEG_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(LEG) };
 }
 
-#[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    /// Reverse from the full test log instead of a replay: the reference a replay must match.
-    pub static REPLAY_FROM_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Bodies replayed so far on this thread.
-    pub static REPLAYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+fn leg_len() -> usize {
+    #[cfg(test)]
+    return LEG_AT.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    LEG
+}
+
+/// A loop call's run, kept for its reverse ([`run_loop_rev`]): its events in order, and what each
+/// body kept of its own evaluation ([`super::Sweep::Taped`]).
+///
+/// A run of one leg keeps its tape, while its thread's logs have room for it (`LEG`: a stiff
+/// run along many directions keeps megabytes a step, and a subject has a run per dose, #3078).
+/// Another keeps only the state each leg started from, and the reverse makes a leg's tape when it
+/// gets there by running its bodies again (`Log::retake`).
+#[derive(Default)]
+pub struct Log {
+    pub entries: Vec<Entry>,
+    /// The tape, `len` doubles in use: the buffer is reused uncleared.
+    tape: Vec<f64>,
+    len: usize,
+    /// The doubles of `tape` counted in [`HELD`].
+    held: usize,
+    /// Per leg its first entry and the carried region current there.
+    legs: Vec<(usize, u8)>,
+    /// Per leg the state and that region it started from, the values' then each seed's tangents.
+    starts: Vec<f64>,
+    /// The captures' lanes, the values' then each seed's tangents.
+    caps: Vec<f64>,
+    seeds: usize,
+    /// The kernels that ran.
+    kern: Option<Arc<LoopKernels>>,
 }
 
 thread_local! {
     /// Logs of dropped forwards, for the next forward on this thread.
     static LOGS: RefCell<Vec<Log>> = const { RefCell::new(Vec::new()) };
+    /// The doubles the tapes of this thread's logs hold, the pooled ones' too.
+    static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The tape no log kept, for the next run or retake.
+    static SPARE: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_spare() -> Vec<f64> {
+    SPARE.with(|s| std::mem::take(&mut *s.borrow_mut()))
+}
+
+fn give_spare(tape: Vec<f64>) {
+    SPARE.with(|s| {
+        let mut s = s.borrow_mut();
+        if tape.len() > s.len() {
+            *s = tape;
+        }
+    });
+}
+
+impl Drop for Log {
+    fn drop(&mut self) {
+        let _ = HELD.try_with(|h| h.set(h.get().saturating_sub(self.held)));
+    }
 }
 
 impl Log {
@@ -938,69 +1245,182 @@ impl Log {
         });
     }
     fn clear(&mut self) {
-        self.restart();
-        self.kern = None;
-        self.caps.clear();
-        self.l = 0;
-        self.seeds = 0;
-    }
-    /// Drop the events and the checkpoint: a solve starting again.
-    fn restart(&mut self) {
         self.entries.clear();
-        self.saves.clear();
-        self.vals.clear();
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            self.full.clear();
-            self.full_at.clear();
+        self.legs.clear();
+        self.starts.clear();
+        self.len = 0;
+    }
+    /// Leg `i`'s tape into `tape`: its bodies run again from where it started, the same kernels
+    /// on the same slots, so the same values.
+    fn retake(&self, spec: &LoopSpec, i: usize, tape: &mut Vec<f64>) {
+        let kern = self.kern.as_ref().expect("a log keeps its kernels");
+        let (sl, l, nl) = (kern.sl, kern.l, spec.n * kern.l);
+        let (w, stride) = (sl.total * l, sl.total * l + kern.pad[1]);
+        let seeds = self.seeds;
+        let (mut buf, mut tb) =
+            (Padded::new(kern.pad[0], w), Padded::new(kern.pad[1], seeds * stride));
+        let (from, r) = self.legs[i];
+        let n_start = self.starts.len() / self.legs.len();
+        let (c, cw) = (sl.carried[r as usize] * l, (sl.carried[1] - sl.carried[0]) * l);
+        let starts = self.starts[i * n_start..].chunks_exact(nl + cw);
+        let mut caps = self.caps.chunks_exact((self.caps.len() / (1 + seeds)).max(1));
+        for (a, s) in std::iter::once(&mut buf[..]).chain(tb.chunks_exact_mut(stride)).zip(starts) {
+            a[sl.u * l..][..nl].copy_from_slice(&s[..nl]);
+            a[c..c + cw].copy_from_slice(&s[nl..]);
+            let k = caps.next().unwrap_or(&[]);
+            a[sl.caps * l..][..k.len()].copy_from_slice(k);
         }
+        let end = self.legs.get(i + 1).map_or(self.entries.len(), |x| x.0);
+        for e in &self.entries[from..end] {
+            let blocks = std::iter::once(&mut buf[..]).chain(tb.chunks_exact_mut(stride));
+            match *e {
+                Entry::NewStepper => {
+                    blocks.for_each(|a| a[sl.carried[0] * l..sl.t * l].fill(0.0));
+                }
+                Entry::Body { m, kind, r, t, dt, tape: at } => {
+                    let (b, k, table) = kern.body(spec, m, kind, r as usize);
+                    if kind == 3 {
+                        blocks.for_each(|a| a[sl.carried[0] * l..][..nl].fill(0.0));
+                    }
+                    buf[sl.t * l] = t;
+                    buf[(sl.t + 1) * l] = dt;
+                    tape.resize(tape.len().max(at + k.tape[0] + seeds * k.tape[1]), 0.0);
+                    call_body(b, k, table, &mut buf, &mut tb, stride, seeds, &mut tape[at..]);
+                    if kind == 3 {
+                        let c = sl.carried[0] * l;
+                        for a in std::iter::once(&mut buf[..]).chain(tb.chunks_exact_mut(stride)) {
+                            a.copy_within(c..c + nl, sl.u * l);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        give_buf(buf.v);
+        give_buf(tb.v);
     }
-    /// Log an event that is not a body.
-    fn push(&mut self, e: Entry) {
-        debug_assert!(!matches!(e, Entry::Body { .. }));
-        self.entries.push(e);
-        #[cfg(any(test, feature = "test-support"))]
-        self.full_at.push(usize::MAX);
+    /// The run is over: keep its tape if it is the whole run's and the thread's logs have room.
+    fn settle(&mut self) {
+        HELD.with(|h| {
+            let others = h.get().saturating_sub(self.held);
+            if self.legs.len() > 1 || others + self.tape.len() > leg_len() {
+                self.len = 0;
+                give_spare(std::mem::take(&mut self.tape));
+            }
+            self.held = self.tape.len();
+            h.set(others + self.held);
+        });
     }
-    /// The lanes a slot carries in this log: its values and each seed's tangents.
-    fn w(&self) -> usize {
-        self.l * (1 + self.seeds)
+    /// Room for `n` more doubles, and where they start.
+    fn grow(&mut self, n: usize) -> usize {
+        let at = self.len;
+        self.len += n;
+        if self.tape.len() < self.len {
+            self.tape.resize((2 * self.len).min(leg_len().max(self.len)), 0.0);
+        }
+        at
     }
-    /// Heap the log holds, in bytes (test builds leave their full copy out).
-    #[cfg(test)]
+    /// Accepted steps the log holds.
+    pub(super) fn steps(&self) -> usize {
+        self.entries.iter().filter(|e| matches!(e, Entry::Body { kind: 2, .. })).count()
+    }
+    /// The bytes of the bodies' tapes, the part of [`Self::bytes`] that grows with the lanes per
+    /// state.
+    pub(super) fn tape_bytes(&self) -> usize {
+        self.tape.len().min(self.len) * 8
+    }
+    /// The bytes the log holds.
     pub(crate) fn bytes(&self) -> usize {
         self.entries.len() * std::mem::size_of::<Entry>()
-            + self.saves.len() * 4
-            + (self.vals.len() + self.caps.len()) * 8
-    }
-    /// The bytes the log held before #3078: every body's inputs.
-    #[cfg(test)]
-    pub(crate) fn full_bytes(&self) -> usize {
-        self.entries.len() * std::mem::size_of::<Entry>() + self.full.len() * 8
+            + (self.starts.len() + self.caps.len()) * 8
+            + self.tape_bytes()
     }
 }
 
-/// Free this thread's pooled slot buffers, run logs and reverse offset tables
-/// (`kernel_jit::release_thread_caches`, #3077): each keeps the largest run it ever served. A pool borrowed right now is left.
+/// Free this thread's pooled slot buffers and run logs
+/// (`kernel_jit::release_thread_caches`, #3077): each keeps the largest run it ever served. A
+/// pool borrowed right now is left.
 pub(super) fn release_thread_buffers() {
     let _ = BUFS.try_with(|p| p.try_borrow_mut().map(|mut p| *p = Vec::new()));
     let _ = LOGS.try_with(|p| p.try_borrow_mut().map(|mut p| *p = Vec::new()));
-    let _ = IDX.try_with(|p| p.try_borrow_mut().map(|mut p| *p = Vec::new()));
+    let _ = SPARE.try_with(|p| p.try_borrow_mut().map(|mut p| *p = Vec::new()));
 }
 
-/// How many slot buffers, run logs and reverse offset tables this thread's pools hold (test
-/// seam).
+/// The doubles of tape this thread's logs hold.
+#[cfg(test)]
+pub(super) fn held() -> usize {
+    HELD.with(std::cell::Cell::get)
+}
+
+/// How many slot buffers and run logs this thread's pools hold (test seam).
 #[cfg(any(test, feature = "test-support"))]
 pub(super) fn pooled_buffers() -> usize {
-    BUFS.with(|p| p.borrow().len())
-        + LOGS.with(|p| p.borrow().len())
-        + IDX.with(|p| p.borrow().len())
+    BUFS.with(|p| p.borrow().len()) + LOGS.with(|p| p.borrow().len())
 }
 
-/// Pool one reverse offset table on this thread (test seam).
-#[cfg(test)]
-pub(super) fn pool_an_offset_table() {
-    give_idx(vec![0; 64]);
+/// Lanes with `front` doubles before them, a rows kernel's own ([`LoopKernels::pad`]).
+struct Padded {
+    v: Vec<f64>,
+    front: usize,
+}
+
+impl Padded {
+    fn new(front: usize, len: usize) -> Padded {
+        let mut v = take_buf();
+        v.resize(front + len, 0.0);
+        Padded { v, front }
+    }
+    /// The lanes, `front` doubles before which are the buffer's too.
+    fn ptr(&mut self) -> *mut f64 {
+        // SAFETY: the buffer holds at least `front` doubles.
+        unsafe { self.v.as_mut_ptr().add(self.front) }
+    }
+    /// The `n` doubles that end where the lanes' offset `at` starts.
+    fn below(&mut self, at: usize, n: usize) -> &mut [f64] {
+        &mut self.v[self.front + at - n..self.front + at]
+    }
+}
+
+impl std::ops::Deref for Padded {
+    type Target = [f64];
+    fn deref(&self) -> &[f64] {
+        &self.v[self.front..]
+    }
+}
+
+impl std::ops::DerefMut for Padded {
+    fn deref_mut(&mut self) -> &mut [f64] {
+        &mut self.v[self.front..]
+    }
+}
+
+/// Run `b`'s kernel `k` in place through `table` over the slots `buf` and, of a rows run, each of
+/// `seeds` blocks of `tb`, `stride` apart, writing what it keeps to `tape`.
+#[allow(clippy::too_many_arguments)]
+fn call_body(
+    b: &LoopBody, k: &Tiered, table: &[u32], buf: &mut Padded, tb: &mut Padded, stride: usize,
+    seeds: usize, mut tape: &mut [f64],
+) {
+    let (idx, lits) = (table.as_ptr(), b.lits.as_ptr());
+    if seeds == 0 {
+        // SAFETY: every slot in `table` is one of the run's, whose lanes `buf` holds, laid out as
+        // the kernel's layout reads them; a taped kernel's tape, in the argument a forward does
+        // not read, has room for what it keeps.
+        unsafe { k.call(buf.ptr(), tape.as_mut_ptr(), idx, lits) };
+        return;
+    }
+    // SAFETY: as above, for each seed's block of `tb` too, with room for the kernel's tape
+    // before each.
+    unsafe { k.call_seeds(buf.ptr(), tb.ptr(), stride, seeds, idx, lits) };
+    for sd in 0..=seeds {
+        let from = match sd {
+            0 => buf.below(0, k.tape[0]),
+            _ => tb.below((sd - 1) * stride, k.tape[1]),
+        };
+        let (to, rest) = tape.split_at_mut(from.len());
+        to.copy_from_slice(from);
+        tape = rest;
+    }
 }
 
 /// A loop call running over one layout's kernels.
@@ -1010,7 +1430,7 @@ struct LoopRun {
     l: usize,
     sl: Slots,
     /// The slots' lanes.
-    buf: RefCell<Vec<f64>>,
+    buf: RefCell<Padded>,
     /// `[u0 (n), captures]`, `l` lanes each.
     inputs: Vec<f64>,
     st: RefCell<RunState>,
@@ -1019,12 +1439,14 @@ struct LoopRun {
     rows: Option<Rows>,
 }
 
-/// A rows run's tangents ([`run_loop_rows`]): per seed its slots' tangent lanes (`sl.total ×
-/// l` each), its inputs' tangents, and what the run takes per seed — points and the pending
+/// A rows run's tangents ([`run_loop_rows`]): per seed its slots' tangent lanes (`stride` doubles
+/// each, the slots' and room for the next seed's tape), its inputs' tangents, and what the run
+/// takes per seed — points and the pending
 /// continuous extension.
 struct Rows {
     seeds: usize,
-    tb: RefCell<Vec<f64>>,
+    stride: usize,
+    tb: RefCell<Padded>,
     tin: Vec<f64>,
     hard: RefCell<Vec<Vec<f64>>>,
     soft: RefCell<Vec<Vec<f64>>>,
@@ -1046,98 +1468,48 @@ struct RunState {
     active_cur: usize,
     /// The forced step steps take instead of the step, while a crossing is located (#2649).
     force: Option<usize>,
-    /// Per slot, while logging, whether a replay from the last checkpoint reproduces its lanes
-    /// here ([`Log`]): a body wrote them, or a save holds them.
-    known: Vec<bool>,
-    /// `known` at the last [`LoopRun::mark`].
-    known_mark: Vec<bool>,
-    /// A body's outputs' knownness, scratch.
-    known_out: Vec<bool>,
-    /// Accepted steps since the last checkpoint.
-    since_ckpt: usize,
 }
 
-/// How far a run's log reached at one point ([`LoopRun::mark`]): its entries and saves (and
-/// the run's `known` slots, kept beside it).
+/// How far a run's log reached at one point ([`LoopRun::mark`]): its entries and tape.
 struct LogMark {
     entries: usize,
-    saves: usize,
-    #[cfg(any(test, feature = "test-support"))]
-    full: usize,
+    tape: usize,
 }
 
 impl LoopRun {
     /// Where the log stands now.
     fn mark(&self) -> LogMark {
+        let st = self.st.borrow();
+        let (entries, tape) = st.log.as_ref().map_or((0, 0), |l| (l.entries.len(), l.len));
+        LogMark { entries, tape }
+    }
+
+    /// Before an attempted step or a jump, carried region `r` current: a new leg of the log where
+    /// its tape is full.
+    fn leg(&self, r: usize) {
         let mut st = self.st.borrow_mut();
-        let st = &mut *st;
-        let Some(log) = st.log.as_ref() else {
-            return LogMark {
-                entries: 0,
-                saves: 0,
-                #[cfg(any(test, feature = "test-support"))]
-                full: 0,
+        let Some(log) = st.log.as_mut() else { return };
+        if log.legs.is_empty() || log.len >= leg_len() {
+            log.legs.push((log.entries.len(), r as u8));
+            log.len = 0;
+            let (sl, l) = (self.sl, self.l);
+            let mut keep = |a: &[f64]| {
+                log.starts.extend_from_slice(&a[sl.u * l..][..self.spec.n * l]);
+                let c = sl.carried[r] * l;
+                log.starts.extend_from_slice(&a[c..c + (sl.carried[1] - sl.carried[0]) * l]);
             };
-        };
-        st.known_mark.clone_from(&st.known);
-        LogMark {
-            entries: log.entries.len(),
-            saves: log.saves.len(),
-            #[cfg(any(test, feature = "test-support"))]
-            full: log.full.len(),
+            keep(&self.buf.borrow());
+            if let Some(r) = self.rows.as_ref() {
+                r.tb.borrow().chunks_exact(r.stride).for_each(keep);
+            }
         }
     }
 
-    /// Drop what the log took since `m`. The slots the dropped bodies wrote hold lanes no
-    /// replay makes, so they are unknown again: a later read saves what they hold.
+    /// Drop what the log took since `m`.
     fn rewind(&self, m: &LogMark) {
-        let mut st = self.st.borrow_mut();
-        let st = &mut *st;
-        let Some(log) = st.log.as_mut() else { return };
-        st.known.clone_from(&st.known_mark);
-        for e in &log.entries[m.entries..] {
-            if let Entry::Body { m: bm, kind, r, .. } = *e {
-                let (b, _, table) = self.kern.body(&self.spec, bm, kind, r as usize);
-                for &o in out_slots(b, table) {
-                    st.known[o as usize] = false;
-                }
-            }
-        }
-        log.entries.truncate(m.entries);
-        let w = log.w();
-        log.saves.truncate(m.saves);
-        log.vals.truncate(m.saves * w);
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            log.full.truncate(m.full);
-            log.full_at.truncate(m.entries);
-        }
-    }
-
-    /// Save slot `s`'s lanes into the log: its values, and each seed's tangents.
-    fn save(&self, log: &mut Log, buf: &[f64], s: usize) {
-        let l = self.l;
-        log.saves.push(s as u32);
-        log.vals.extend_from_slice(&buf[s * l..(s + 1) * l]);
-        if let Some(r) = self.rows.as_ref() {
-            let tb = r.tb.borrow();
-            let stride = self.sl.total * l;
-            for sd in 0..r.seeds {
-                log.vals.extend_from_slice(&tb[sd * stride + s * l..sd * stride + (s + 1) * l]);
-            }
-        }
-    }
-
-    /// An accepted step ended: every [`CKPT_EVERY`] of them, a checkpoint.
-    fn accepted(&self) {
-        let mut st = self.st.borrow_mut();
-        let st = &mut *st;
-        let Some(log) = st.log.as_mut() else { return };
-        st.since_ckpt += 1;
-        if st.since_ckpt >= CKPT_EVERY {
-            st.since_ckpt = 0;
-            log.push(Entry::Ckpt);
-            st.known.fill(false);
+        if let Some(log) = self.st.borrow_mut().log.as_mut() {
+            log.entries.truncate(m.entries);
+            log.len = m.tape;
         }
     }
 
@@ -1148,14 +1520,13 @@ impl LoopRun {
         let (n, nc) = (spec.n, spec.n_caps);
         let sl = kern.sl;
         let caps = sl.caps;
-        let mut buf = take_buf();
-        buf.resize(sl.total * l, 0.0);
+        let mut buf = Padded::new(kern.pad[0], sl.total * l);
         buf[caps * l..(caps + nc) * l].copy_from_slice(&inputs[n * l..(n + nc) * l]);
         let mut ins = take_buf();
         ins.extend_from_slice(inputs);
         let rows = rows.map(|(tin, seeds)| {
-            let (stride, w_in) = (sl.total * l, (n + nc) * l);
-            let mut tb = vec![0.0; seeds * stride];
+            let (stride, w_in) = (sl.total * l + kern.pad[1], (n + nc) * l);
+            let mut tb = Padded::new(kern.pad[1], seeds * stride);
             for sd in 0..seeds {
                 tb[sd * stride + caps * l..sd * stride + (caps + nc) * l]
                     .copy_from_slice(&tin[sd * w_in + n * l..(sd + 1) * w_in]);
@@ -1163,6 +1534,7 @@ impl LoopRun {
             let per = || RefCell::new(vec![Vec::new(); seeds]);
             Rows {
                 seeds,
+                stride,
                 tb: RefCell::new(tb),
                 tin: tin.to_vec(),
                 hard: per(),
@@ -1171,22 +1543,19 @@ impl LoopRun {
             }
         });
         let mut log = log;
-        let known = if let Some(lg) = log.as_mut() {
-            lg.clear();
-            lg.kern = Some(kern.clone());
-            lg.l = l;
-            lg.caps.extend_from_slice(&inputs[n * l..(n + nc) * l]);
-            if let Some(r) = rows.as_ref() {
-                lg.seeds = r.seeds;
-                let w_in = (n + nc) * l;
-                for sd in 0..r.seeds {
-                    lg.caps.extend_from_slice(&r.tin[sd * w_in + n * l..(sd + 1) * w_in]);
-                }
+        if let Some(log) = log.as_mut() {
+            log.clear();
+            if log.tape.is_empty() {
+                log.tape = take_spare();
             }
-            vec![false; sl.total]
-        } else {
-            Vec::new()
-        };
+            log.kern = Some(kern.clone());
+            log.seeds = rows.as_ref().map_or(0, |r| r.seeds);
+            log.caps.clear();
+            log.caps.extend_from_slice(&inputs[n * l..(n + nc) * l]);
+            for tin in rows.iter().flat_map(|r| r.tin.chunks_exact((n + nc) * l)) {
+                log.caps.extend_from_slice(&tin[n * l..]);
+            }
+        }
         LoopRun {
             rows,
             spec: spec.clone(),
@@ -1200,69 +1569,26 @@ impl LoopRun {
                 log,
                 hard: take_buf(),
                 soft: take_buf(),
-                known,
                 ..Default::default()
             }),
         }
     }
 
     /// Run `b`'s kernel `k` in place through `table` (carried region `r` current); `false` when
-    /// its guard fails. When the run keeps a log, saves the slots the body reads that a replay
-    /// would not reproduce ([`Log`]) and logs the body.
+    /// its guard fails. A run that keeps a log logs the body and what it kept.
     fn run(&self, b: &LoopBody, k: &Tiered, table: &[u32], m: usize, kind: u8, r: usize) -> bool {
         let l = self.l;
         let mut buf = self.buf.borrow_mut();
-        let logging = {
-            let mut st = self.st.borrow_mut();
-            let st = &mut *st;
-            if let Some(log) = st.log.as_mut() {
-                let save = log.saves.len();
-                let ts = self.sl.t;
-                for (&s, &read) in table[..b.n_vars].iter().zip(b.reads.iter()) {
-                    let s = s as usize;
-                    // The clock rides in the entry.
-                    if read && s != ts && s != ts + 1 && !st.known[s] {
-                        self.save(log, &buf, s);
-                        st.known[s] = true;
-                    }
-                }
-                debug_assert!(
-                    buf[ts * l + 1..(ts + 2) * l]
-                        .iter()
-                        .enumerate()
-                        .all(|(i, &x)| { i + 1 == l || x == 0.0 }),
-                    "the clock's lanes past its value are zero, as a replay sets them"
-                );
-                #[cfg(any(test, feature = "test-support"))]
-                {
-                    let at = log.full.len();
-                    let stride = self.sl.total * l;
-                    let tb = self.rows.as_ref().map(|r| r.tb.borrow());
-                    for &s in &table[..b.n_vars] {
-                        let s = s as usize;
-                        log.full.extend_from_slice(&buf[s * l..(s + 1) * l]);
-                        for sd in 0..log.seeds {
-                            let tb = tb.as_ref().expect("a rows run");
-                            log.full.extend_from_slice(
-                                &tb[sd * stride + s * l..sd * stride + (s + 1) * l],
-                            );
-                        }
-                    }
-                    log.full_at.push(at);
-                }
-                log.entries.push(Entry::Body {
-                    m,
-                    kind,
-                    r: r as u8,
-                    t: buf[ts * l],
-                    dt: buf[(ts + 1) * l],
-                    save: save as u32,
-                    n_save: (log.saves.len() - save) as u32,
-                });
-                true
-            } else {
-                false
+        let mut st = self.st.borrow_mut();
+        let seeds = self.rows.as_ref().map_or(0, |r| r.seeds);
+        let tape = match st.log.as_mut() {
+            Some(log) if self.kern.taped => {
+                let at = log.grow(k.tape[0] + seeds * k.tape[1]);
+                let (t, dt) = (buf[self.sl.t * l], buf[(self.sl.t + 1) * l]);
+                log.entries.push(Entry::Body { m, kind, r: r as u8, t, dt, tape: at });
+                &mut log.tape[at..]
             }
+            _ => &mut [],
         };
         debug_assert!(
             buf.len() >= self.sl.total * l && table.iter().all(|&s| (s as usize) < self.sl.total),
@@ -1270,42 +1596,14 @@ impl LoopRun {
             buf.len(),
             self.sl.total
         );
-        // SAFETY: every slot in `table` is below `sl.total`, whose `l` lanes each `buf` holds,
-        // laid out as the kernel's layout reads them.
         match self.rows.as_ref() {
-            // SAFETY: as above, each seed's block of `tb` laid out like `buf`.
-            Some(r) => unsafe {
-                k.call_seeds(
-                    buf.as_mut_ptr(),
-                    r.tb.borrow_mut().as_mut_ptr(),
-                    self.sl.total * l,
-                    r.seeds,
-                    table.as_ptr(),
-                    b.lits.as_ptr(),
-                )
-            },
-            None => unsafe {
-                k.call(buf.as_mut_ptr(), std::ptr::null_mut(), table.as_ptr(), b.lits.as_ptr())
-            },
-        }
-        if logging {
-            // An output is known unless it is a copy of a variable a replay does not hold
-            // (one passed through, never read): then it holds whatever the replay has there,
-            // and a body that reads it later saves it.
-            let mut st = self.st.borrow_mut();
-            let st = &mut *st;
-            let mut known = std::mem::take(&mut st.known_out);
-            known.clear();
-            known.extend(b.copy_of.iter().map(|c| {
-                c.is_none_or(|j| {
-                    let s = table[j as usize] as usize;
-                    s == self.sl.t || s == self.sl.t + 1 || st.known[s]
-                })
-            }));
-            for (&o, &k) in out_slots(b, table).iter().zip(&known) {
-                st.known[o as usize] = k;
+            Some(r) => {
+                let tb = &mut r.tb.borrow_mut();
+                call_body(b, k, table, &mut buf, tb, r.stride, seeds, tape)
             }
-            st.known_out = known;
+            None => {
+                call_body(b, k, table, &mut buf, &mut Padded { v: vec![], front: 0 }, 0, 0, tape)
+            }
         }
         let ok = !b.guarded || buf[self.sl.guard * l] == 1.0;
         if !ok && super::debug() {
@@ -1330,7 +1628,7 @@ impl LoopRun {
         }
         if let Some(r) = self.rows.as_ref() {
             let tb = r.tb.borrow();
-            let stride = self.sl.total * l;
+            let stride = r.stride;
             let mut pts = if soft { r.soft.borrow_mut() } else { r.hard.borrow_mut() };
             for (sd, d) in pts.iter_mut().enumerate() {
                 let tu = &tb[sd * stride + self.sl.u * l..sd * stride + (self.sl.u + n) * l];
@@ -1342,7 +1640,7 @@ impl LoopRun {
             }
         }
         if let Some(log) = st.log.as_mut() {
-            log.push(Entry::Point { soft, idx, diverged });
+            log.entries.push(Entry::Point { soft, idx, diverged });
         }
     }
 
@@ -1353,7 +1651,10 @@ impl LoopRun {
 
 impl Drop for LoopRun {
     fn drop(&mut self) {
-        give_buf(std::mem::take(self.buf.get_mut()));
+        give_buf(std::mem::take(&mut self.buf.get_mut().v));
+        if let Some(r) = self.rows.as_mut() {
+            give_buf(std::mem::take(&mut r.tb.get_mut().v));
+        }
         give_buf(std::mem::take(&mut self.inputs));
         let st = self.st.get_mut();
         give_buf(std::mem::take(&mut st.hard));
@@ -1382,10 +1683,7 @@ impl sol::LaneHook for Hook {
             let st = &mut *st;
             st.active_m = m;
             if let Some(log) = st.log.as_mut() {
-                // A replay zeroes the same slots.
-                let zero = run.sl.carried[1] + c;
-                log.push(Entry::NewStepper { zero });
-                st.known[run.sl.carried[0]..zero].fill(true);
+                log.entries.push(Entry::NewStepper);
             }
         }
         // A fresh stepper's carried state is zero.
@@ -1395,7 +1693,7 @@ impl sol::LaneHook for Hook {
             let mut buf = run.buf.borrow_mut();
             buf[sl.carried[0] * l..(sl.carried[1] + c) * l].fill(0.0);
             if let Some(r) = run.rows.as_ref() {
-                let stride = sl.total * l;
+                let stride = r.stride;
                 let mut tb = r.tb.borrow_mut();
                 for sd in 0..r.seeds {
                     tb[sd * stride + sl.carried[0] * l..sd * stride + (sl.carried[1] + c) * l]
@@ -1419,7 +1717,7 @@ impl sol::LaneHook for Hook {
         run.buf.borrow_mut()[run.sl.u * l..(run.sl.u + n) * l]
             .copy_from_slice(&run.inputs[..n * l]);
         if let Some(r) = run.rows.as_ref() {
-            let (stride, w_in) = (run.sl.total * l, (n + run.spec.n_caps) * l);
+            let (stride, w_in) = (r.stride, (n + run.spec.n_caps) * l);
             let mut tb = r.tb.borrow_mut();
             for sd in 0..r.seeds {
                 tb[sd * stride + run.sl.u * l..sd * stride + (run.sl.u + n) * l]
@@ -1434,11 +1732,8 @@ impl sol::LaneHook for Hook {
         st.hard.clear();
         st.soft.clear();
         if let Some(log) = st.log.as_mut() {
-            // A checkpoint: the state's lanes are saved where a body first reads them.
-            log.restart();
-            log.push(Entry::Begin);
-            st.known.fill(false);
-            st.since_ckpt = 0;
+            log.clear();
+            log.entries.push(Entry::Begin);
         }
     }
     fn point(&self, soft: bool) {
@@ -1452,7 +1747,7 @@ impl sol::LaneHook for Hook {
         let st = &mut *st;
         let (m, idx) = (st.active_m, st.soft.len() / (n * l));
         if let Some(log) = st.log.as_mut() {
-            log.push(Entry::Interp { m, idx, i, theta, dt });
+            log.entries.push(Entry::Interp { m, idx, i, theta, dt, r: st.active_cur as u8 });
         }
         if st.pend.len() != n * l {
             st.pend.clear();
@@ -1471,7 +1766,7 @@ impl sol::LaneHook for Hook {
         // The extension is linear in the lanes, so each seed's tangent is the same map of its
         // carried state's tangents.
         if let Some(r) = run.rows.as_ref() {
-            let stride = sl.total * l;
+            let stride = r.stride;
             let tb = r.tb.borrow();
             for (sd, p) in r.pend.borrow_mut().iter_mut().enumerate() {
                 if p.len() != n * l {
@@ -1534,24 +1829,29 @@ impl sol::LaneHook for Hook {
         let run = &self.0;
         let m = 2 * k + usize::from(pos);
         let (n, l, sl) = (run.spec.n, run.l, run.sl);
+        run.leg(0);
         run.buf.borrow_mut()[sl.t * l] = t;
+        {
+            // The jump writes only the lanes its states can carry; the rest of the slots it
+            // writes into are what the state is copied from, so they start as zeros.
+            let at = sl.carried[0] * l;
+            run.buf.borrow_mut()[at..at + n * l].fill(0.0);
+            if let Some(r) = run.rows.as_ref() {
+                let stride = r.stride;
+                let mut tb = r.tb.borrow_mut();
+                for sd in 0..r.seeds {
+                    tb[sd * stride + at..sd * stride + at + n * l].fill(0.0);
+                }
+            }
+        }
         let (kern, table) = (&run.kern.jumps[m], &run.kern.t.jumps[m]);
         if !run.run(&run.spec.jumps[m], kern, table, m, 3, 0) {
             run.fail();
         }
         let src = sl.carried[0] * l;
         run.buf.borrow_mut().copy_within(src..src + n * l, sl.u * l);
-        {
-            // A replay copies the same lanes.
-            let mut st = run.st.borrow_mut();
-            if st.log.is_some() {
-                for i in 0..n {
-                    st.known[sl.u + i] = st.known[sl.carried[0] + i];
-                }
-            }
-        }
         if let Some(r) = run.rows.as_ref() {
-            let stride = sl.total * l;
+            let stride = r.stride;
             let mut tb = r.tb.borrow_mut();
             for sd in 0..r.seeds {
                 let o = sd * stride;
@@ -1609,6 +1909,7 @@ impl sol::Stepper<f64> for Lanes {
             buf[ts * l] = t;
             buf[(ts + 1) * l] = dt;
         }
+        self.run.leg(self.cur);
         if !self.started {
             self.body(0);
         }
@@ -1635,7 +1936,6 @@ impl sol::Stepper<f64> for Lanes {
         self.attempt_mark = None;
         self.body(2);
         self.started = self.cl.start_kept_on_accept();
-        self.run.accepted();
     }
     /// A rejected attempt leaves no trace (#3065): its step body leaves the logs, and the
     /// carried region it read is current again. The trial may have produced non-finite stages
@@ -1681,32 +1981,18 @@ pub fn run_loop(
 }
 
 /// A loop call along `seeds` directions at once (#2980): `kern` the kernels at the base layout
-/// for [`super::Sweep::TangentRows`], `tin` per seed its inputs' tangents (laid out as
+/// for [`super::Sweep::TapedRows`], `tin` per seed its inputs' tangents (laid out as
 /// `inputs`), `tout` per seed its outputs' tangents (as `out`). The step decisions read the
 /// values alone, so every seed takes the run's steps; each body runs its primal once and each
-/// seed's tangent. `logs`, when given, receive the run's log in the first (its checkpoint
-/// carrying every seed's tangents, [`Log`]); the others are left empty. [`run_loop_rev_rows`]
-/// reverses every seed from it.
+/// seed's tangent. `log` receives the run, every seed's in one, for [`run_loop_rev`].
 #[allow(clippy::too_many_arguments)]
 pub fn run_loop_rows(
     spec: &Arc<LoopSpec>, kern: &Arc<LoopKernels>, l: usize, inputs: &[f64], tin: &[f64],
     seeds: usize, out: &mut [f64], tout: &mut [f64], auto: &mut sol::OdeAutoSwitchState,
-    logs: Option<&mut [Log]>,
+    log: &mut Log,
 ) -> bool {
-    let mut main = logs.as_ref().map(|_| Log::take());
-    let rows = RowsIo { tin, seeds, tout };
-    let mut io = Some(rows);
-    let ok = run_loop_g(spec, kern, l, inputs, out, auto, main.as_mut(), io.as_mut());
-    if let (true, Some(logs), Some(mut main)) = (ok, logs, main) {
-        for lg in logs.iter_mut() {
-            lg.clear();
-        }
-        if let Some(first) = logs.first_mut() {
-            std::mem::swap(first, &mut main);
-        }
-        main.give();
-    }
-    ok
+    let mut rows = RowsIo { tin, seeds, tout };
+    run_loop_g(spec, kern, l, inputs, out, auto, Some(log), Some(&mut rows))
 }
 
 /// A rows run's inputs and outputs ([`run_loop_rows`]).
@@ -1811,7 +2097,8 @@ fn run_loop_g(
         }
         return false;
     }
-    if let (Some(dst), Some(src)) = (log, st.log.take()) {
+    if let (Some(dst), Some(mut src)) = (log, st.log.take()) {
+        src.settle();
         *dst = src;
     }
     let nh = st.hard.len();
@@ -1832,648 +2119,148 @@ fn run_loop_g(
     true
 }
 
-/// The reverse of the log entries that are linear in the outputs' adjoints — a saved point
-/// and an in-step read-out — over `nb` adjoint blocks of `out_adj` (a seed each in
-/// [`run_loop_rev`], a value or tangent block in [`run_loop_rev_rows`]). A read-out is
-/// linear in the step's carried state and its start state at its constant `(theta, dt)`;
-/// its reverse is the transpose of that map, the coefficients read off the method's
-/// [`sol::CarriedLayout`] by unit probes.
-#[allow(clippy::too_many_arguments)]
-fn rev_linear_entry(
-    e: &Entry, spec: &LoopSpec, l: usize, nb: usize, out_adj: &[f64], ubar: &mut [f64],
-    cbar: &mut Vec<f64>, probe: &mut Vec<f64>, a_c: &mut Vec<f64>,
-) {
-    let n_hard = spec.saveat.len();
-    let nl = spec.n * l;
-    let out_w = out_adj.len() / nb;
-    match e {
-        Entry::Point { soft, idx: k, diverged } => {
-            let at = (if *soft { n_hard + k } else { *k }) * nl;
-            for b in 0..nb {
-                let src = &out_adj[b * out_w + at..b * out_w + at + nl];
-                for (x, &g) in ubar[b * nl..(b + 1) * nl].iter_mut().zip(src) {
-                    *x += if *diverged { g * f64::NAN } else { g };
-                }
-            }
-        }
-        Entry::Interp { m, idx: k, i, theta, dt } => {
-            let mb = &spec.methods[*m];
-            let cl = mb.c * l;
-            if cbar.len() != nb * cl {
-                cbar.clear();
-                cbar.resize(nb * cl, 0.0);
-            }
-            // The sample is `a_u·u_old[i] + Σ_j a_j·carried[j]`: probe each coefficient.
-            probe.clear();
-            probe.resize(mb.c, 0.0);
-            let a_u = mb.cl.interp(sol::Carried::new(probe, 1), *theta, 1.0, *dt, *i);
-            a_c.clear();
-            for j in 0..mb.c {
-                probe[j] = 1.0;
-                a_c.push(mb.cl.interp(sol::Carried::new(probe, 1), *theta, 0.0, *dt, *i));
-                probe[j] = 0.0;
-            }
-            let at = (n_hard + k) * nl + i * l;
-            for b in 0..nb {
-                for x in 0..l {
-                    let g = out_adj[b * out_w + at + x];
-                    ubar[b * nl + i * l + x] += g * a_u;
-                    for (j, &a) in a_c.iter().enumerate() {
-                        cbar[b * cl + j * l + x] += g * a;
-                    }
-                }
-            }
-        }
-        _ => unreachable!("only the linear entries"),
+/// The coefficients of component `i` of method `mb`'s continuous extension, by unit probes: the
+/// sample is `a_u·u_old[i] + Σ_j coef[j]·carried[j]`. Returns `a_u`.
+fn interp_coefs(
+    mb: &MethodBodies, theta: f64, dt: f64, i: usize, probe: &mut Vec<f64>, coef: &mut Vec<f64>,
+) -> f64 {
+    probe.clear();
+    probe.resize(mb.c, 0.0);
+    let a_u = mb.cl.interp(sol::Carried::new(probe, 1), theta, 1.0, dt, i);
+    coef.clear();
+    for j in 0..mb.c {
+        probe[j] = 1.0;
+        coef.push(mb.cl.interp(sol::Carried::new(probe, 1), theta, 0.0, dt, i));
+        probe[j] = 0.0;
     }
+    a_u
 }
 
-/// A reverse's view of its log's body inputs (#3078): the span between two checkpoints that
-/// holds the body asked for, run forward again from its checkpoint — the saves restored where
-/// the forward took them, the clock and captures set, each body's kernel at the forward's
-/// layout through the forward's own index table — its bodies' inputs gathered as they go, laid
-/// out as the log kept them before: per body its variables, `w` lanes each (values, then per
-/// seed of a rows run its tangents). The forward is deterministic and every tier of a kernel
-/// computes the same bits, so every input a body reads is the forward's own; one it does not
-/// read, or only passes through, is whatever the replay holds there, which neither its
-/// outputs that are read later nor its reverse's adjoints look at.
-struct Regen {
-    /// The entries regenerated, `lo..=hi`; `hi < lo` before the first.
-    lo: usize,
-    hi: usize,
-    /// Per entry of the span, where its body's inputs start in `vars`.
-    offs: Vec<usize>,
-    vars: Vec<f64>,
-    buf: Vec<f64>,
-    tb: Vec<f64>,
-}
-
-impl Regen {
-    fn new() -> Regen {
-        Regen { lo: 1, hi: 0, offs: take_idx(), vars: take_buf(), buf: take_buf(), tb: take_buf() }
-    }
-
-    /// Where body entry `i`'s inputs start in `self.vars`.
-    fn at(&mut self, spec: &LoopSpec, log: &Log, i: usize) -> usize {
-        if !(self.lo..=self.hi).contains(&i) {
-            let lo = log.entries[..=i]
-                .iter()
-                .rposition(|e| matches!(e, Entry::Begin | Entry::Ckpt))
-                .unwrap_or(0);
-            self.replay(spec, log, lo, i);
-        }
-        self.offs[i - self.lo]
-    }
-
-    /// Run the forward of entries `lo..=hi` again (`lo` a checkpoint), gathering every body's
-    /// inputs; the last body's kernel need not run.
-    fn replay(&mut self, spec: &LoopSpec, log: &Log, lo: usize, hi: usize) {
-        let kern = log.kern.as_ref().expect("a log keeps its kernels");
-        let (l, seeds, w) = (log.l, log.seeds, log.w());
-        let (sl, n, nc) = (kern.sl, spec.n, spec.n_caps);
-        let stride = sl.total * l;
-        let (buf, tb) = (&mut self.buf, &mut self.tb);
-        buf.clear();
-        buf.resize(stride, 0.0);
-        tb.clear();
-        tb.resize(seeds * stride, 0.0);
-        buf[sl.caps * l..(sl.caps + nc) * l].copy_from_slice(&log.caps[..nc * l]);
-        for sd in 0..seeds {
-            let o = sd * stride + sl.caps * l;
-            tb[o..o + nc * l].copy_from_slice(&log.caps[(1 + sd) * nc * l..(2 + sd) * nc * l]);
-        }
-        self.offs.clear();
-        self.vars.clear();
-        for i in lo..=hi {
-            match log.entries[i] {
-                Entry::NewStepper { zero } => {
-                    let z = sl.carried[0] * l..zero * l;
-                    buf[z.clone()].fill(0.0);
-                    for sd in 0..seeds {
-                        tb[sd * stride + z.start..sd * stride + z.end].fill(0.0);
-                    }
-                    self.offs.push(usize::MAX);
-                }
-                Entry::Body { m, kind, r, t, dt, save, n_save } => {
-                    for q in save as usize..(save + n_save) as usize {
-                        let s = log.saves[q] as usize;
-                        let v = &log.vals[q * w..(q + 1) * w];
-                        buf[s * l..(s + 1) * l].copy_from_slice(&v[..l]);
-                        for sd in 0..seeds {
-                            tb[sd * stride + s * l..sd * stride + (s + 1) * l]
-                                .copy_from_slice(&v[(1 + sd) * l..(2 + sd) * l]);
-                        }
-                    }
-                    buf[sl.t * l] = t;
-                    buf[(sl.t + 1) * l] = dt;
-                    let (b, k, table) = kern.body(spec, m, kind, r as usize);
-                    let at = self.vars.len();
-                    self.offs.push(at);
-                    for &s in &table[..b.n_vars] {
-                        let s = s as usize;
-                        self.vars.extend_from_slice(&buf[s * l..(s + 1) * l]);
-                        for sd in 0..seeds {
-                            self.vars.extend_from_slice(
-                                &tb[sd * stride + s * l..sd * stride + (s + 1) * l],
-                            );
-                        }
-                    }
-                    #[cfg(any(test, feature = "test-support"))]
-                    {
-                        REPLAYED.with(|c| c.set(c.get() + 1));
-                        let fa = log.full_at[i];
-                        let full = &log.full[fa..fa + b.n_vars * w];
-                        let got = &mut self.vars[at..];
-                        for (j, &read) in b.reads.iter().enumerate() {
-                            let (x, y) = (&got[j * w..(j + 1) * w], &full[j * w..(j + 1) * w]);
-                            assert!(
-                                !read || x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits()),
-                                "a replayed body input differs from the forward's: entry {i}, \
-                                 method {m} kind {kind} variable {j}: {x:?} vs {y:?}"
-                            );
-                        }
-                        if REPLAY_FROM_FULL.with(std::cell::Cell::get) {
-                            got[..full.len()].copy_from_slice(full);
-                        }
-                    }
-                    if i == hi {
-                        continue;
-                    }
-                    // SAFETY: as `LoopRun::run`: the forward's kernel through its own table over
-                    // a buffer laid out as the forward's (and each seed's block of `tb`).
-                    if seeds > 0 {
-                        unsafe {
-                            k.call_seeds(
-                                buf.as_mut_ptr(),
-                                tb.as_mut_ptr(),
-                                stride,
-                                seeds,
-                                table.as_ptr(),
-                                b.lits.as_ptr(),
-                            )
-                        }
-                    } else {
-                        unsafe {
-                            k.call(
-                                buf.as_mut_ptr(),
-                                std::ptr::null_mut(),
-                                table.as_ptr(),
-                                b.lits.as_ptr(),
-                            )
-                        }
-                    }
-                    if kind == 3 {
-                        let src = sl.carried[0] * l;
-                        buf.copy_within(src..src + n * l, sl.u * l);
-                        for sd in 0..seeds {
-                            let o = sd * stride;
-                            tb.copy_within(o + src..o + src + n * l, o + sl.u * l);
-                        }
-                    }
-                }
-                _ => self.offs.push(usize::MAX),
-            }
-        }
-        self.lo = lo;
-        self.hi = hi;
-    }
-}
-
-impl Drop for Regen {
-    fn drop(&mut self) {
-        give_idx(std::mem::take(&mut self.offs));
-        for b in [&mut self.vars, &mut self.buf, &mut self.tb] {
-            give_buf(std::mem::take(b));
-        }
-    }
-}
-
-thread_local! {
-    /// Offset tables of finished reverses, for the next on this thread.
-    static IDX: RefCell<Vec<Vec<usize>>> = const { RefCell::new(Vec::new()) };
-}
-
-fn take_idx() -> Vec<usize> {
-    let mut v = IDX.with(|b| b.borrow_mut().pop()).unwrap_or_default();
-    v.clear();
-    v
-}
-
-fn give_idx(v: Vec<usize>) {
-    IDX.with(|p| {
-        let mut p = p.borrow_mut();
-        if p.len() < 16 {
-            p.push(v);
-        }
-    });
-}
-
-/// The reverse of a loop call over `rev`'s reverse kernels at `l` lanes: from the adjoints of its
-/// outputs `out_adj`, add those of its inputs into `in_adj` (both laid out as `run_loop`'s,
-/// one block per seed of `seeds`). `log` is the forward run's, at `hl ≥ l` lanes: a reverse at
-/// a layout whose lanes are a prefix of the forward's reads each body input's leading `l`
-/// lanes, regenerated from the log's checkpoints (`Regen`). A discrete adjoint: every lane
-/// operation of the run was a recorded body, so the log replayed backward through the bodies'
-/// reverse passes is exact; each body's recomputed forward is shared by the seeds. An in-step
-/// read-out is linear in the step's carried state and its start state, at its constant
-/// `(theta, dt)`: its reverse is the transpose of that map, the coefficients read off the
-/// method's [`sol::CarriedLayout`] by unit probes.
-#[allow(clippy::too_many_arguments)]
+/// The reverse of a loop call over `rev`, its bodies' reverses from their tapes: from the adjoints
+/// of its outputs `out_adj`, add those of its inputs into `in_adj` (both laid out as
+/// [`run_loop`]'s, one of `blocks` after another). The discrete adjoint of the steps as they
+/// were taken, each body's at the values its forward kept, so the run is integrated once. `rev`'s
+/// lanes are the forward's or its leading ones.
+///
+/// The adjoints live in the run's own slots (`Slots`), one block a seed, and each body reads and
+/// adds to them in place through the forward's index table: its outputs' in, its inputs' and
+/// captures' out. An in-step read-out is linear in the step's carried state and its start state,
+/// at its constant `(theta, dt)`: its reverse is the transpose of that map (`interp_coefs`).
+///
+/// Of a rows run ([`run_loop_rows`], [`super::Sweep::FromTapeRows`]) block 0 is the adjoints'
+/// values, which every seed shares, and block `1 + s` seed `s`'s tangents of them.
 pub fn run_loop_rev(
-    spec: &LoopSpec, rev: &LoopKernels, l: usize, inputs: &[f64], log: &Log, hl: usize,
-    seeds: usize, out_adj: &[f64], in_adj: &mut [f64],
+    spec: &LoopSpec, rev: &LoopKernels, log: &Log, blocks: usize, out_adj: &[f64],
+    in_adj: &mut [f64],
 ) -> bool {
-    let n = spec.n;
-    let in_w = in_adj.len() / seeds;
-    let nl = n * l;
-    let cap_w = spec.n_caps * l;
-    let mut ubar = take_buf();
-    ubar.resize(seeds * nl, 0.0);
-    let mut capbar = take_buf();
-    capbar.resize(seeds * cap_w, 0.0);
-    if log.l != hl || log.seeds != 0 {
-        return false;
-    }
-    let (mut cbar, mut base, mut adj) = (take_buf(), take_buf(), take_buf());
-    let (mut probe, mut a_c) = (take_buf(), take_buf());
-    let mut rg = Regen::new();
-    for (i, e) in log.entries.iter().enumerate().rev() {
-        match e {
-            Entry::Point { .. } | Entry::Interp { .. } => rev_linear_entry(
-                e, spec, l, seeds, out_adj, &mut ubar, &mut cbar, &mut probe, &mut a_c,
-            ),
-            Entry::NewStepper { .. } => cbar.clear(),
-            Entry::Ckpt => {}
-            // A jump (#2649): its new state's adjoint is the state's; its inputs' come back.
-            Entry::Body { m, kind: 3, .. } => {
-                let b = &spec.jumps[*m];
-                let k = &rev.jumps[*m];
-                let n_in = b.n_vars + b.caps.len();
-                let n_slots = n_in + b.n_out + b.guarded as usize;
-                let w = n_slots * l;
-                base.clear();
-                base.resize(w, 0.0);
-                let at = rg.at(spec, log, i);
-                for j in 0..b.n_vars {
-                    base[j * l..(j + 1) * l]
-                        .copy_from_slice(&rg.vars[at + j * hl..at + j * hl + l]);
+    let (sl, l, nl) = (rev.sl, rev.l, spec.n * rev.l);
+    // A block's slots, then room for the next one's tape.
+    let (w, stride) = (sl.total * l, sl.total * l + rev.pad[1]);
+    let mut adj = Padded::new(rev.pad[0].max(rev.pad[1]), blocks * stride);
+    let fill = |adj: &mut [f64], at: usize, slots: usize| {
+        for a in adj.chunks_exact_mut(stride) {
+            a[at * l..(at + slots) * l].fill(0.0);
+        }
+    };
+    let out_w = out_adj.len() / blocks;
+    let n_hard = spec.saveat.len();
+    let (mut probe, mut coef, mut twice) = (take_buf(), take_buf(), Vec::new());
+    // The leg whose tape is at hand, where the log has none of its own.
+    let (whole, mut leg, mut again) = (log.len > 0, log.legs.len(), take_spare());
+    for (at, e) in log.entries.iter().enumerate().rev() {
+        match *e {
+            Entry::Point { soft, idx, diverged } => {
+                let at = (if soft { n_hard + idx } else { idx }) * nl;
+                for (a, g) in adj.chunks_exact_mut(stride).zip(out_adj.chunks_exact(out_w)) {
+                    for (x, &g) in a[sl.u * l..][..nl].iter_mut().zip(&g[at..at + nl]) {
+                        *x += if diverged { g * f64::NAN } else { g };
+                    }
                 }
-                for (j, &cp) in b.caps.iter().enumerate() {
-                    base[(b.n_vars + j) * l..(b.n_vars + j + 1) * l]
-                        .copy_from_slice(&inputs[(n + cp) * l..(n + cp + 1) * l]);
+            }
+            Entry::Interp { m, idx, i, theta, dt, r } => {
+                let a_u = interp_coefs(&spec.methods[m], theta, dt, i, &mut probe, &mut coef);
+                let (at, c0) = ((n_hard + idx) * nl + i * l, sl.carried[r as usize]);
+                for (a, g) in adj.chunks_exact_mut(stride).zip(out_adj.chunks_exact(out_w)) {
+                    for (x, &g) in g[at..at + l].iter().enumerate() {
+                        a[(sl.u + i) * l + x] += g * a_u;
+                        for (j, &c) in coef.iter().enumerate() {
+                            a[(c0 + j) * l + x] += g * c;
+                        }
+                    }
                 }
-                adj.clear();
-                adj.resize(seeds * w, 0.0);
-                for sd in 0..seeds {
-                    adj[sd * w + n_in * l..sd * w + n_in * l + nl]
-                        .copy_from_slice(&ubar[sd * nl..(sd + 1) * nl]);
+            }
+            // The carried state starts fresh: nothing before it is read through it.
+            Entry::NewStepper => fill(&mut adj, sl.carried[0], sl.t - sl.carried[0]),
+            Entry::Begin => break,
+            Entry::Body { m, kind, r, tape, .. } => {
+                if !whole && (leg == log.legs.len() || at < log.legs[leg].0) {
+                    leg -= 1;
+                    log.retake(spec, leg, &mut again);
                 }
-                // SAFETY: as the method bodies' reverse below.
+                let (b, k, table) = rev.body(spec, m, kind, r as usize);
+                if kind == 3 {
+                    // The state after a jump is the copy of what the jump wrote.
+                    for a in adj.chunks_exact_mut(stride) {
+                        a.copy_within(sl.u * l..sl.u * l + nl, sl.carried[0] * l);
+                    }
+                    fill(&mut adj, sl.u, spec.n);
+                } else {
+                    // The region the body read is dead after it: its adjoints start here.
+                    fill(&mut adj, sl.carried[r as usize], spec.methods[m].c);
+                }
+                let kept = &if whole { &log.tape } else { &again }[tape..];
+                // A gradient's two adjoints are one call's, through a doubled table; a rows
+                // reverse reads adjoints alone, both halves' slots the same.
+                let (table, stride, seeds, base) = if k.tape[1] > 0 || rev.pad[1] > 0 {
+                    k.doubled(table, 0, &mut twice);
+                    let mut at = 0;
+                    for bk in 0..blocks {
+                        let n = k.tape[bk.min(1)];
+                        adj.below(bk * stride, n).copy_from_slice(&kept[at..at + n]);
+                        at += n;
+                    }
+                    (&twice[..], stride, blocks - 1, adj.ptr())
+                } else if k.rows {
+                    k.doubled(table, sl.total as u32, &mut twice);
+                    (&twice[..], 2 * stride, 1, kept[..k.tape[0]].as_ptr() as *mut f64)
+                } else {
+                    (table, stride, blocks, kept[..k.tape[0]].as_ptr() as *mut f64)
+                };
+                let first = blocks - seeds * (stride / (w + rev.pad[1]));
+                // SAFETY: `table` names slots below `sl.total` (a doubled one's below twice it),
+                // each seed's block of `adj` holds as many, and the kernel reads `k.tape` doubles
+                // of its tape: at `base`, or before it and each seed's block.
                 unsafe {
                     k.call_seeds(
-                        base.as_mut_ptr(),
-                        adj.as_mut_ptr(),
-                        w,
+                        base,
+                        adj.ptr().add(first * (w + rev.pad[1])),
+                        stride,
                         seeds,
-                        rev.t.iota.as_ptr(),
+                        table.as_ptr(),
                         b.lits.as_ptr(),
                     )
                 };
-                for sd in 0..seeds {
-                    let a = &adj[sd * w..(sd + 1) * w];
-                    let cap = &mut capbar[sd * cap_w..(sd + 1) * cap_w];
-                    for (j, &cp) in b.caps.iter().enumerate() {
-                        for x in 0..l {
-                            cap[cp * l + x] += a[(b.n_vars + j) * l + x];
-                        }
-                    }
-                    ubar[sd * nl..(sd + 1) * nl].copy_from_slice(&a[..nl]);
-                }
-            }
-            Entry::Begin => {
-                for sd in 0..seeds {
-                    for (x, &g) in in_adj[sd * in_w..sd * in_w + nl]
-                        .iter_mut()
-                        .zip(&ubar[sd * nl..(sd + 1) * nl])
-                    {
-                        *x += g;
-                    }
-                }
-                break;
-            }
-            Entry::Body { m, kind, .. } => {
-                let mb = &spec.methods[*m];
-                let c = mb.c;
-                let cl = c * l;
-                if cbar.len() != seeds * cl {
-                    cbar.clear();
-                    cbar.resize(seeds * cl, 0.0);
-                }
-                let (b, k) = match kind {
-                    0 => (&mb.start, &rev.methods[*m][0]),
-                    1 => (&mb.step, &rev.methods[*m][1]),
-                    2 => (&mb.accept, &rev.methods[*m][2]),
-                    // A forced step (#2649) is a step.
-                    j => (&mb.forced[*j as usize - 4], &rev.forced[*m][*j as usize - 4]),
-                };
-                let n_in = b.n_vars + b.caps.len();
-                let n_slots = n_in + b.n_out + b.guarded as usize;
-                let w = n_slots * l;
-                base.clear();
-                base.resize(w, 0.0);
-                let at = rg.at(spec, log, i);
-                for j in 0..b.n_vars {
-                    base[j * l..(j + 1) * l]
-                        .copy_from_slice(&rg.vars[at + j * hl..at + j * hl + l]);
-                }
-                for (j, &cp) in b.caps.iter().enumerate() {
-                    base[(b.n_vars + j) * l..(b.n_vars + j + 1) * l]
-                        .copy_from_slice(&inputs[(n + cp) * l..(n + cp + 1) * l]);
-                }
-                adj.clear();
-                adj.resize(seeds * w, 0.0);
-                // The outputs' adjoints: the carried state's, and an accept's new state's.
-                for sd in 0..seeds {
-                    let a = &mut adj[sd * w..(sd + 1) * w];
-                    a[n_in * l..n_in * l + cl].copy_from_slice(&cbar[sd * cl..(sd + 1) * cl]);
-                    if *kind == 2 {
-                        a[n_in * l + cl..n_in * l + cl + nl]
-                            .copy_from_slice(&ubar[sd * nl..(sd + 1) * nl]);
-                    }
-                }
-                // SAFETY: as `LoopRun::call`; each seed's `adj` block is laid out like `base`,
-                // whose slots in order `rev.iota` names.
-                unsafe {
-                    k.call_seeds(
-                        base.as_mut_ptr(),
-                        adj.as_mut_ptr(),
-                        w,
-                        seeds,
-                        rev.t.iota.as_ptr(),
-                        b.lits.as_ptr(),
-                    )
-                };
-                for sd in 0..seeds {
-                    let a = &adj[sd * w..(sd + 1) * w];
-                    let cap = &mut capbar[sd * cap_w..(sd + 1) * cap_w];
-                    for (j, &cp) in b.caps.iter().enumerate() {
-                        for x in 0..l {
-                            cap[cp * l + x] += a[(b.n_vars + j) * l + x];
-                        }
-                    }
-                    let (ub, cb) =
-                        (&mut ubar[sd * nl..(sd + 1) * nl], &mut cbar[sd * cl..(sd + 1) * cl]);
-                    if *kind == 2 {
-                        // An accept reads the carried state only; the state it replaced is
-                        // read by the bodies before it.
-                        cb.copy_from_slice(&a[..cl]);
-                        ub.fill(0.0);
-                    } else {
-                        for (x, &g) in ub.iter_mut().zip(&a[..nl]) {
-                            *x += g;
-                        }
-                        cb.copy_from_slice(&a[nl..nl + cl]);
-                    }
+                match kind {
+                    // An accept writes the state without reading it.
+                    2 => fill(&mut adj, sl.u, spec.n),
+                    3 => fill(&mut adj, sl.carried[0], spec.n),
+                    _ => {}
                 }
             }
         }
     }
-    for sd in 0..seeds {
-        for (x, &g) in in_adj[sd * in_w + nl..(sd + 1) * in_w]
-            .iter_mut()
-            .zip(&capbar[sd * cap_w..(sd + 1) * cap_w])
-        {
+    let in_w = in_adj.len() / blocks;
+    for (a, g) in adj.chunks_exact(stride).zip(in_adj.chunks_exact_mut(in_w)) {
+        let (u, caps) = (&a[sl.u * l..][..nl], &a[sl.caps * l..][..spec.n_caps * l]);
+        for (x, &g) in g.iter_mut().zip(u.iter().chain(caps)) {
             *x += g;
         }
     }
-    for b in [ubar, capbar, cbar, base, adj, probe, a_c] {
+    give_spare(again);
+    for b in [adj.v, probe, coef] {
         give_buf(b);
     }
     true
-}
-
-/// [`run_loop_rev`] for a rows forward (#2980, `super::Sweep::TangentReverseRows` kernels at
-/// the base layout, `l` lanes): forward over reverse with the adjoint seed every seed shares.
-/// The adjoints are blocks — block 0 their values, block `1 + s` seed `s`'s tangents of them —
-/// and every step of the reverse that is linear in them (points, the continuous extension, a
-/// fresh stepper, the inputs at the start) applies to each block as `run_loop_rev`'s seeds;
-/// a body runs its reverse once and each seed's tangent of it, on the shared `[values |
-/// adjoint values]` and each seed's `[tangents | adjoint tangents]` through a doubled slot
-/// table. `inputs`/`tin` the values and per-seed tangents of the call's inputs, `logs` the
-/// seeds' logs ([`run_loop_rows`]: the first holds the run's, every seed's tangents in its
-/// checkpoint), `out_adj`/`in_adj` laid out by block.
-#[allow(clippy::too_many_arguments)]
-pub fn run_loop_rev_rows(
-    spec: &LoopSpec, rev: &LoopKernels, l: usize, inputs: &[f64], tin: &[f64], logs: &[&Log],
-    out_adj: &[f64], in_adj: &mut [f64],
-) -> bool {
-    let seeds = logs.len();
-    let Some(log) = logs.first() else {
-        return false;
-    };
-    if log.seeds != seeds || log.l != l {
-        return false;
-    }
-    let blocks = 1 + seeds;
-    let n = spec.n;
-    let in_w = in_adj.len() / blocks;
-    let nl = n * l;
-    let cap_w = spec.n_caps * l;
-    let w_in = (n + spec.n_caps) * l;
-    let mut ubar = vec![0.0; blocks * nl];
-    let mut capbar = vec![0.0; blocks * cap_w];
-    let (mut cbar, mut probe, mut a_c) = (Vec::new(), Vec::new(), Vec::new());
-    // A body's reverse: the shared buffer and each seed's, through the doubled table — buffers
-    // reused across the run's bodies.
-    let (mut sh, mut ts, mut tbl) = (Vec::new(), Vec::new(), Vec::new());
-    let mut rg = Regen::new();
-    for (i, e) in log.entries.iter().enumerate().rev() {
-        match e {
-            Entry::Point { .. } | Entry::Interp { .. } => rev_linear_entry(
-                e, spec, l, blocks, out_adj, &mut ubar, &mut cbar, &mut probe, &mut a_c,
-            ),
-            Entry::NewStepper { .. } => cbar.clear(),
-            Entry::Ckpt => {}
-            Entry::Body { m, kind: 3, .. } => {
-                let b = &spec.jumps[*m];
-                let k = &rev.jumps[*m];
-                let n_in = b.n_vars + b.caps.len();
-                let at = rg.at(spec, log, i);
-                let w = rows_body_inputs(
-                    b,
-                    l,
-                    n,
-                    w_in,
-                    seeds,
-                    &rg.vars[at..],
-                    inputs,
-                    tin,
-                    &mut sh,
-                    &mut ts,
-                );
-                for bk in 0..blocks {
-                    let a = rows_block(&mut sh, &mut ts, w, bk);
-                    a[n_in * l..n_in * l + nl].copy_from_slice(&ubar[bk * nl..(bk + 1) * nl]);
-                }
-                rows_body_call(k, b, l, seeds, &mut sh, &mut ts, &mut tbl);
-                for bk in 0..blocks {
-                    let a = rows_block(&mut sh, &mut ts, w, bk);
-                    for (j, &cp) in b.caps.iter().enumerate() {
-                        for x in 0..l {
-                            capbar[bk * cap_w + cp * l + x] += a[(b.n_vars + j) * l + x];
-                        }
-                    }
-                    ubar[bk * nl..(bk + 1) * nl].copy_from_slice(&a[..nl]);
-                }
-            }
-            Entry::Begin => {
-                for bk in 0..blocks {
-                    for (x, &g) in in_adj[bk * in_w..bk * in_w + nl]
-                        .iter_mut()
-                        .zip(&ubar[bk * nl..(bk + 1) * nl])
-                    {
-                        *x += g;
-                    }
-                }
-                break;
-            }
-            Entry::Body { m, kind, .. } => {
-                let mb = &spec.methods[*m];
-                let c = mb.c;
-                let cl = c * l;
-                if cbar.len() != blocks * cl {
-                    cbar.clear();
-                    cbar.resize(blocks * cl, 0.0);
-                }
-                let (b, k) = match kind {
-                    0 => (&mb.start, &rev.methods[*m][0]),
-                    1 => (&mb.step, &rev.methods[*m][1]),
-                    2 => (&mb.accept, &rev.methods[*m][2]),
-                    j => (&mb.forced[*j as usize - 4], &rev.forced[*m][*j as usize - 4]),
-                };
-                let n_in = b.n_vars + b.caps.len();
-                let accept = *kind == 2;
-                let at = rg.at(spec, log, i);
-                let w = rows_body_inputs(
-                    b,
-                    l,
-                    n,
-                    w_in,
-                    seeds,
-                    &rg.vars[at..],
-                    inputs,
-                    tin,
-                    &mut sh,
-                    &mut ts,
-                );
-                for bk in 0..blocks {
-                    let a = rows_block(&mut sh, &mut ts, w, bk);
-                    a[n_in * l..n_in * l + cl].copy_from_slice(&cbar[bk * cl..(bk + 1) * cl]);
-                    if accept {
-                        a[n_in * l + cl..n_in * l + cl + nl]
-                            .copy_from_slice(&ubar[bk * nl..(bk + 1) * nl]);
-                    }
-                }
-                rows_body_call(k, b, l, seeds, &mut sh, &mut ts, &mut tbl);
-                for bk in 0..blocks {
-                    let a = rows_block(&mut sh, &mut ts, w, bk);
-                    for (j, &cp) in b.caps.iter().enumerate() {
-                        for x in 0..l {
-                            capbar[bk * cap_w + cp * l + x] += a[(b.n_vars + j) * l + x];
-                        }
-                    }
-                    let (u, c) =
-                        (&mut ubar[bk * nl..(bk + 1) * nl], &mut cbar[bk * cl..(bk + 1) * cl]);
-                    if accept {
-                        c.copy_from_slice(&a[..cl]);
-                        u.fill(0.0);
-                    } else {
-                        for (x, &g) in u.iter_mut().zip(&a[..nl]) {
-                            *x += g;
-                        }
-                        c.copy_from_slice(&a[nl..nl + cl]);
-                    }
-                }
-            }
-        }
-    }
-    for bk in 0..blocks {
-        for (x, &g) in in_adj[bk * in_w + nl..(bk + 1) * in_w]
-            .iter_mut()
-            .zip(&capbar[bk * cap_w..(bk + 1) * cap_w])
-        {
-            *x += g;
-        }
-    }
-    true
-}
-
-/// A rows reverse body's inputs (#2980): the shared `[values | ·]` and each seed's `[tangents |
-/// ·]` from `vars` (per variable its values, then each seed's tangents: [`Regen`]), the
-/// captures from the call's inputs; the adjoint halves zeroed. Returns the half width `w`
-/// (`n_slots × l`).
-#[allow(clippy::too_many_arguments)]
-fn rows_body_inputs(
-    b: &LoopBody, l: usize, n: usize, w_in: usize, seeds: usize, vars: &[f64], inputs: &[f64],
-    tin: &[f64], sh: &mut Vec<f64>, ts: &mut Vec<f64>,
-) -> usize {
-    let hl = (1 + seeds) * l;
-    let n_slots = b.n_vars + b.caps.len() + b.n_out + b.guarded as usize;
-    let w = n_slots * l;
-    sh.clear();
-    sh.resize(2 * w, 0.0);
-    ts.clear();
-    ts.resize(seeds * 2 * w, 0.0);
-    for j in 0..b.n_vars {
-        sh[j * l..(j + 1) * l].copy_from_slice(&vars[j * hl..j * hl + l]);
-        for sd in 0..seeds {
-            let o = j * hl + (1 + sd) * l;
-            ts[sd * 2 * w + j * l..sd * 2 * w + (j + 1) * l].copy_from_slice(&vars[o..o + l]);
-        }
-    }
-    for (j, &cp) in b.caps.iter().enumerate() {
-        let o = (b.n_vars + j) * l;
-        sh[o..o + l].copy_from_slice(&inputs[(n + cp) * l..(n + cp + 1) * l]);
-        for sd in 0..seeds {
-            ts[sd * 2 * w + o..sd * 2 * w + o + l]
-                .copy_from_slice(&tin[sd * w_in + (n + cp) * l..sd * w_in + (n + cp + 1) * l]);
-        }
-    }
-    w
-}
-
-/// Block `bk`'s adjoint half: the shared buffer's for block 0, seed `bk − 1`'s after.
-fn rows_block<'a>(sh: &'a mut [f64], ts: &'a mut [f64], w: usize, bk: usize) -> &'a mut [f64] {
-    if bk == 0 {
-        &mut sh[w..2 * w]
-    } else {
-        let o = (bk - 1) * 2 * w;
-        &mut ts[o + w..o + 2 * w]
-    }
-}
-
-/// A rows reverse body's kernel over the shared buffer and every seed's, through its doubled
-/// table (built into `tbl`).
-fn rows_body_call(
-    k: &Tiered, b: &LoopBody, l: usize, seeds: usize, sh: &mut [f64], ts: &mut [f64],
-    tbl: &mut Vec<u32>,
-) {
-    let n_slots = b.n_vars + b.caps.len() + b.n_out + b.guarded as usize;
-    let iota: Vec<u32> = (0..n_slots as u32).collect();
-    k.doubled(&iota, n_slots as u32, tbl);
-    let t2 = &tbl[..];
-    // SAFETY: `t2` names slots below `2·n_slots`, whose `l` lanes `sh` and each seed's block of
-    // `ts` hold.
-    unsafe {
-        k.call_seeds(
-            sh.as_mut_ptr(),
-            ts.as_mut_ptr(),
-            2 * n_slots * l,
-            seeds,
-            t2.as_ptr(),
-            b.lits.as_ptr(),
-        )
-    };
 }
 
 #[cfg(test)]
@@ -2563,8 +2350,9 @@ mod tests {
         let b = segment(2, 0.3, 5.0, &[1.0, 4.0]);
         let c = segment(3, 0.8, 3.0, &[0.7, 1.3]);
         let tan = Layout { n: 1, m: 0, th: false, wide: false, tan: 0 };
-        let r =
-            |s: &LoopSpec, l: Layout, sw: Sweep| LoopKernels::resolve(s, l, sw).expect("resolves");
+        let r = |s: &LoopSpec, l: Layout, sw: Sweep| {
+            LoopKernels::resolve(s, l, sw, None).expect("resolves")
+        };
         let a_val = r(&a, Layout::F64, Sweep::Forward);
         let a_tan = r(&a, tan, Sweep::Forward);
         let a_rev = r(&a, tan, Sweep::Reverse);
@@ -2606,7 +2394,6 @@ mod tests {
         let words = |t: &LoopTables| {
             let n = |v: &Vec<u32>| v.len();
             n(&t.rhs_idx)
-                + n(&t.iota)
                 + t.methods.iter().flatten().flatten().map(n).sum::<usize>()
                 + t.forced.iter().flatten().flatten().map(n).sum::<usize>()
                 + t.sw.as_ref().map_or(0, n)

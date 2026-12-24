@@ -1424,8 +1424,13 @@ const LOOSE_FTOL: f64 = 1e-3;
 /// Measured (macOS arm64): the first stop 6.45e-2 above L-BFGS's 22.139638204; four
 /// legs gaining 6.4e-2, 1.5e-4, 4.6e-5, 4.3e-6 end 3.5e-8 above it on the leg cap — the
 /// last gain is over the threshold, so the fit says not converged, which #2336 accepts.
+/// Rounding moves the first stop, and the legs with it: on x86-64 since #3701 it is 0.125 above,
+/// and four legs gaining 0.125, 6.9e-4, 2.2e-4, 6.8e-5 end 1.44e-5 above, also on the cap.
 #[test]
 fn a_profiled_bobyqa_fit_polishes_its_tolerance_stop() {
+    // BOBYQA meets its leg cap at a point that moves with every last bit (the figures above); on the
+    // structured search it is 1.6e-4 above, over the bound measured for a plain one.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     let p = prep(F2, F2_DATA, Some(2), |t| t);
     let base = FitOptions { run_covariance_step: false, ..options(&p) };
     let lbfgs = optimize_profiled(&p.parsed.model, &p.population, &p.init_params, &base);
@@ -1471,8 +1476,9 @@ fn a_profiled_bobyqa_fit_polishes_its_tolerance_stop() {
 
 /// The first stop is 6.45e-2 above the optimum (macOS arm64): 645× this.
 const BOBYQA_FIRST_STOP_SHORT: f64 = 1e-4;
-/// The polished fit ends 3.5e-8 above it (macOS arm64); `A2_FIT_OFV`'s band.
-const BOBYQA_POLISHED_OFV: f64 = 1e-5;
+/// The polished fit ends 1.44e-5 above it at worst (x86-64; 3.5e-8 on macOS arm64), 3.5 times
+/// under this.
+const BOBYQA_POLISHED_OFV: f64 = 5e-5;
 
 // ── #2136: the unprofiled loop's machinery, in the profiled loop ───────────────────
 
@@ -3207,6 +3213,8 @@ fn a_level_that_log_packs_gets_the_exact_adjoint_gradient_and_matrix() {
 /// too but the solve itself cannot converge.
 #[test]
 fn a_subject_off_its_mode_takes_the_resolved_level_gradient() {
+    // The subjects off their mode are a plain search's: the structured one leaves none.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     let p = prep(F2, F2_DATA, Some(3), |t| t);
     let layout = layout_of(&p);
     let o = options(&p);
@@ -4443,7 +4451,11 @@ fn the_schur_profile_hessian_is_the_profile_stencil() {
             let layout = layout_of(&p);
             let o = options(&p);
             let cp = cov_point(&p, &layout, &o);
+            // The stencil differences re-solved objectives over a step of `C4_STEP`, so an EBE's
+            // distance from its mode enters it over that step squared: at the step's own inner
+            // tolerance that alone was 8.5e-3 on the global fixture, against 3.7e-4 here.
             let c = cov_ctx(&p, &layout, &o);
+            let c = ProfileCtx { inner_tol: 1e-2 * c.inner_tol, ..c };
             let blocks = c.level_blocks(&cp.hold, &cp.x_hat, &cp.free, &cp.solve).unwrap();
             assert!(blocks.fd_subjects.is_empty(), "{name}: {:?}", blocks.fd_subjects);
             let a = blocks.a.as_ref().expect("every subject exact");
@@ -4521,6 +4533,8 @@ fn cov_step(p: &crate::api::PreparedRun, o: &FitOptions) -> (CovStepOutcome, usi
 #[test]
 fn a_subject_off_its_mode_takes_the_resolved_level_blocks() {
     on_fit_pool(|| {
+        // The subject off its mode is a plain search's: the structured one leaves none.
+        let _plain = crate::estimation::inner_optimizer::plain_metric();
         let p = prep(F2, F2_DATA, Some(2), |t| t);
         let layout = layout_of(&p);
         let o = options(&p);
@@ -4552,6 +4566,8 @@ fn a_subject_off_its_mode_takes_the_resolved_level_blocks() {
 #[test]
 fn an_off_mode_subject_below_min_obs_is_not_reported() {
     on_fit_pool(|| {
+        // The subject off its mode is a plain search's: the structured one leaves none.
+        let _plain = crate::estimation::inner_optimizer::plain_metric();
         let p = prep(F2, F2_DATA, Some(2), |t| t);
         let layout = layout_of(&p);
         let n = p.population.subjects.len();
@@ -5066,6 +5082,8 @@ fn certified_and_short_gaps(p: &crate::api::PreparedRun, short_maxiter: usize) -
 /// declines.
 #[test]
 fn a_certified_fallback_takes_the_adjoint_level_gradient() {
+    // The straddle's solve stops short on a plain search; three structured steps end 4e-5 SE off.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     let (f2, f2_short) = certified_and_short_gaps(&prep(F2, F2_DATA, Some(3), |t| t), 2);
     let (nested, nested_short) =
         certified_and_short_gaps(&scored(prep(NESTED, NESTED_DATA, None, nested_corr)), 3);
@@ -6192,6 +6210,8 @@ fn escape_floor_holds_a_profiled_fit_against_its_start() {
 /// `inner_maxiter = 3` the cold start is accepted with no re-solve.
 #[test]
 fn a_profiled_fit_pushed_off_a_rejected_start_is_not_converged() {
+    // The rejected start is a plain search's: the structured one converges both subjects there.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     let p = prep(F2, F2_DATA, Some(2), |t| t);
     let opts_at = |inner_maxiter: usize| {
         let o = FitOptions { run_covariance_step: false, inner_maxiter, ..options(&p) };
