@@ -2777,7 +2777,11 @@ pub fn kjit_run(
     if plan.n_out() != n_obs {
         return None;
     }
-    let mut out = PredLanes::new(vec![0.0; n_obs * (1 + eta.len())], eta.len(), false);
+    // From this thread's pool: the consumers hand `du` back (`scratch::give`), so a steady
+    // state allocates nothing per gradient (#2986).
+    let mut du: Vec<f64> = crate::scratch::take();
+    du.resize(n_obs * (1 + eta.len()), 0.0);
+    let mut out = PredLanes::new(du, eta.len(), false);
     if !plan.run(theta, eta, &mut out.du) {
         return None;
     }
@@ -3781,6 +3785,77 @@ pub fn exact_obs_grads_into(
         }
     }
     true
+}
+
+/// A subject's predictions with the forward that made them, whose reverse is `Jᵀw` for any
+/// weights `w` on them: the gradient of a function of the predictions at the cost of one
+/// reverse, whatever the number of effects ([`exact_obs_values_kept`]).
+pub struct ObsPull {
+    plan: PlanArc,
+    fwd: kj_fwd::Fwd,
+    /// Per row the effect a FREM covariate pseudo-observation predicts.
+    frem: Vec<Option<usize>>,
+}
+
+impl ObsPull {
+    /// Add `Jᵀw` to `g`; `false` on a non-finite adjoint. `w` has one weight per row
+    /// [`exact_obs_values_kept`] filled.
+    pub fn pull(&self, w: &[f64], g: &mut [f64]) -> bool {
+        let mut du_bar = w.to_vec();
+        for (d, _) in du_bar.iter_mut().zip(&self.frem).filter(|(_, e)| e.is_some()) {
+            *d = 0.0;
+        }
+        let (mut u, mut p) = (vec![0.0; self.plan.n_eta()], vec![0.0; self.plan.n_theta()]);
+        let l = crate::sens::num::vm::Layout::F64;
+        if u.len() != g.len()
+            || !self.plan.reverse_from(&self.fwd, l, 1, &mut u, &mut p, &du_bar)
+            || !u.iter().all(|v| v.is_finite())
+        {
+            return false;
+        }
+        for (g, u) in g.iter_mut().zip(&u) {
+            *g += u;
+        }
+        for (e, w) in self.frem.iter().zip(w) {
+            if let Some(g) = e.and_then(|e| g.get_mut(e)) {
+                *g += w;
+            }
+        }
+        true
+    }
+}
+
+/// [`exact_obs_grads_into`]'s values alone (`df_deta` left empty) and what pulls weights on
+/// them back to the effects ([`ObsPull`]). `None` where that has no gradient.
+pub fn exact_obs_values_kept(
+    model: &CompiledModel, subject: &Subject,
+    layout: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64],
+    sigma: Option<&[f64]>, eta: &[f64], rows: &mut Vec<crate::sens::provider::ObsGrad>,
+) -> Option<ObsPull> {
+    let (eff, _, eta_p, lay) = resolve(model, subject, theta, eta, layout)?;
+    let l = crate::sens::num::vm::Layout::F64;
+    let sigma = sde_sigma(eff, sigma)?;
+    let (plan, vals, fwd) = plan_forward_in(eff, subject, lay.as_deref(), theta, sigma, &eta_p, l)?;
+    crate::scratch::give(eta_p);
+    let n = subject.observations.len() * if sigma.is_some() { 2 } else { 1 };
+    rows.resize_with(n, || crate::sens::provider::ObsGrad { f: 0.0, df_deta: Vec::new() });
+    let mut frem = Vec::new();
+    for (j, row) in rows.iter_mut().enumerate() {
+        row.df_deta.clear();
+        row.f = vals[j];
+        if let Some(fc) = eff.frem_config.as_ref() {
+            let at = subject.fremtype.get(j).filter(|&&ft| ft != 0);
+            let at = at.and_then(|ft| fc.fremtype_to_indices.get(ft));
+            if let Some(&(ti, ei)) = at {
+                row.f = theta.get(ti).copied().unwrap_or(0.0) + eta.get(ei).copied().unwrap_or(0.0);
+            }
+            frem.push(at.map(|&(_, ei)| ei));
+        }
+        if !row.f.is_finite() {
+            return None;
+        }
+    }
+    Some(ObsPull { plan, fwd, frem })
 }
 
 /// The IOV FOCE-family marginal scores FREM rows by a sentinel, not the kernel's `l`, so the

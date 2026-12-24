@@ -147,6 +147,8 @@ pub(crate) struct ImhCounters {
     /// and Jacobian costs are priced — all measured on the same subjects, in
     /// the same run, under the same machine contention.
     imh_nll_ns: AtomicU64,
+    /// `imh_steps` calls, for the sampled timing of `imh_nll_ns`.
+    timing_calls: AtomicU64,
 }
 
 /// A snapshot of [`ImhCounters`], for differencing.
@@ -162,6 +164,9 @@ pub(crate) struct ImhSnapshot {
     pub map_jac_ns: u64,
     pub imh_nll_ns: u64,
 }
+
+/// One IMH call in this many has its NLL time measured (see `imh_steps`).
+const IMH_TIMING_STRIDE: u64 = 16;
 
 fn bump(c: &AtomicU64, by: u64) {
     c.fetch_add(by, Ordering::Relaxed);
@@ -235,6 +240,12 @@ pub(crate) struct ImhProposal {
     log_norm_main: f64,
     /// The same for the prior component.
     log_norm_prior: f64,
+    /// A third component, `N(m, c·LLᵀ)` from the chain's own past draws, sharing the main
+    /// one's weight equally. A chain in a posterior mode other than `eta_hat`'s sits where
+    /// neither other component has mass, so `p/q` there is huge and every proposal is
+    /// refused; with its own mode covered, `p/q` is each mode's posterior mass and the chain
+    /// moves between them at the rate those give.
+    chain: Option<(Vec<f64>, DMatrix<f64>)>,
 }
 
 impl ImhProposal {
@@ -256,6 +267,31 @@ impl ImhProposal {
             omega_chol: omega.chol.clone(),
             omega_inv: omega.inv.clone(),
             log_norm_prior: -0.5 * omega.log_det,
+            chain: None,
+        }
+    }
+
+    /// Set the component made of the chain's past draws (mean, lower covariance factor).
+    pub(crate) fn set_chain(&mut self, moments: Option<(Vec<f64>, DMatrix<f64>)>) {
+        self.chain = moments.filter(|(m, l)| {
+            m.len() == self.n() && (0..self.n()).all(|j| l[(j, j)] > 0.0 && l[(j, j)].is_finite())
+        });
+    }
+
+    /// `log` of the past-draws component's density at `eta`, same convention as the others.
+    fn log_chain(&self, m: &[f64], l: &DMatrix<f64>, eta: &[f64]) -> f64 {
+        let (mut w, mut maha, mut log_det) = (vec![0.0; m.len()], 0.0, 0.0);
+        for i in 0..m.len() {
+            let s: f64 = (0..i).map(|j| l[(i, j)] * w[j]).sum();
+            w[i] = (eta[i] - m[i] - s) / l[(i, i)];
+            maha += w[i] * w[i];
+            log_det += l[(i, i)].ln();
+        }
+        let q = -log_det - 0.5 * (m.len() as f64 * self.inflate.ln() + maha / self.inflate);
+        if q.is_finite() {
+            q
+        } else {
+            f64::NEG_INFINITY
         }
     }
 
@@ -304,10 +340,16 @@ impl ImhProposal {
     /// `log q(η)` for the mixture, up to the `−(p/2)·log(2π)` both components
     /// share (and which therefore cancels in the acceptance ratio).
     fn log_q(&self, eta: &[f64]) -> f64 {
+        let main = match &self.chain {
+            Some((m, l)) => {
+                log_sum_exp2(self.log_main(eta), self.log_chain(m, l, eta)) - std::f64::consts::LN_2
+            }
+            None => self.log_main(eta),
+        };
         if self.defensive <= 0.0 {
-            return self.log_main(eta);
+            return main;
         }
-        let a = self.log_main(eta) + (1.0 - self.defensive).ln();
+        let a = main + (1.0 - self.defensive).ln();
         let b = self.log_prior(eta) + self.defensive.ln();
         log_sum_exp2(a, b)
     }
@@ -332,6 +374,13 @@ impl ImhProposal {
                     s += self.omega_chol[(i, j)] * zj;
                 }
                 out[i] = s;
+            }
+            return;
+        }
+        if let Some((m, l)) = self.chain.as_ref().filter(|_| u < 0.5 * (1.0 + self.defensive)) {
+            let scale = self.inflate.sqrt();
+            for i in 0..n {
+                out[i] = m[i] + scale * (0..=i).map(|j| l[(i, j)] * z[j]).sum::<f64>();
             }
             return;
         }
@@ -364,7 +413,7 @@ fn quad_form(a: &DMatrix<f64>, x: &[f64]) -> f64 {
 }
 
 /// `log(e^a + e^b)`, overflow-safe. Both arms may be `-inf`.
-fn log_sum_exp2(a: f64, b: f64) -> f64 {
+pub(crate) fn log_sum_exp2(a: f64, b: f64) -> f64 {
     let m = a.max(b);
     if !m.is_finite() {
         // Both `-inf` (η impossible under either component) or a poisoned value;
@@ -808,13 +857,19 @@ pub(crate) fn imh_steps(
     // Accumulated locally and folded into the shared counters once per call, so
     // the rayon workers do not contend on the atomics per proposal.
     let mut nll_ns: u64 = 0;
+    // The NLL time is sampled — one call in `IMH_TIMING_STRIDE` timed, its time counted that
+    // many times — so `imh_nll_ns / proposals` stays an unbiased per-NLL cost without two
+    // clock reads per proposal (#2986: ~1.7 % of a pk2_big stand-in fit).
+    let timed = counters.timing_calls.fetch_add(1, Ordering::Relaxed) % IMH_TIMING_STRIDE == 0;
 
     for _ in 0..n_steps {
         prop.draw_into(rng, &mut z, &mut eta_prop);
-        let t0 = std::time::Instant::now();
+        let t0 = timed.then(std::time::Instant::now);
         let nll_prop =
             scratch.score(model, subject, theta, &eta_prop, omega, sigma_values, schedule);
-        nll_ns += t0.elapsed().as_nanos() as u64;
+        if let Some(t0) = t0 {
+            nll_ns += IMH_TIMING_STRIDE * t0.elapsed().as_nanos() as u64;
+        }
         let log_q_prop = prop.log_q(&eta_prop);
         let log_alpha = (nll - nll_prop) + (log_q_cur - log_q_prop);
         let log_u: f64 = rng.random::<f64>().ln();

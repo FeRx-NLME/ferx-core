@@ -56,7 +56,7 @@ fn short(method: EstimationMethod, interaction: bool) -> FitOptions {
         method,
         interaction,
         outer_maxiter: 3,
-        saem_n_exploration: 5,
+        saem_n_exploration: Some(5),
         saem_n_convergence: 5,
         imp_iterations: 2,
         bayes_warmup: 40,
@@ -144,7 +144,7 @@ fn saem_recovers_a_large_gamma_variance() {
         .collect();
     assert_eq!(population.subjects.len(), 300);
     let options = FitOptions {
-        saem_n_exploration: 100,
+        saem_n_exploration: Some(100),
         saem_n_convergence: 200,
         ..short(EstimationMethod::Saem, true)
     };

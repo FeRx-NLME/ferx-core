@@ -331,7 +331,7 @@ impl SaemMixture {
 /// individual objective at the subject's *current* η (and κ, for IOV) evaluated
 /// under class `k`'s parameters. The final per-subject posterior is recomputed at
 /// the converged parameters after the loop (via `mixture_ofv`), so only the
-/// sampled class is returned here.
+/// sampled class is returned here, with its `nll_ik`: the baseline of the moves within it.
 ///
 /// Must run on the same thread that owns the `MixtureClassGuard` — the caller
 /// (the rayon E-step closure) enters this per subject, so the guard set inside
@@ -341,19 +341,20 @@ pub(crate) fn draw_class(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], kappas: &[Vec<f64>],
     mix: &SaemMixture, omega_iov: Option<&OmegaMatrix>, scratch: &mut EventPkParams,
     rng: &mut StdRng,
-) -> usize {
-    let pmix = class_posterior(model, subject, theta, eta, kappas, mix, omega_iov, scratch);
-    sample_categorical(&pmix, rng)
+) -> (usize, f64) {
+    let (pmix, nll) = class_posterior(model, subject, theta, eta, kappas, mix, omega_iov, scratch);
+    let k = sample_categorical(&pmix, rng);
+    (k, nll[k])
 }
 
 /// The class posterior `PMIX_i ∝ p_ik · exp(−nll_ik)` at a fixed η (and κ) —
 /// the distribution [`draw_class`] samples from, exposed so a test can read the
-/// exact probabilities instead of sampling them.
+/// exact probabilities instead of sampling them — and each class's `nll_ik`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn class_posterior(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], kappas: &[Vec<f64>],
     mix: &SaemMixture, omega_iov: Option<&OmegaMatrix>, scratch: &mut EventPkParams,
-) -> Vec<f64> {
+) -> (Vec<f64>, Vec<f64>) {
     use crate::parser::model_parser::MixtureClassGuard;
     let spec = model.mixture.as_ref().expect("draw_class non-mixture");
     let k = mix.n_classes;
@@ -386,7 +387,7 @@ pub(crate) fn class_posterior(
     }
     // combine_subject gives PMIX_ik ∝ exp(logp − nll), softmax-normalised.
     let (_contrib, pmix, _mixest) = combine_subject(&logp, &nll);
-    pmix
+    (pmix, nll)
 }
 
 /// Sample `z ~ Categorical(pmix)` with one uniform draw.
@@ -490,7 +491,7 @@ pub(crate) fn draw_class_orbit(
 /// the orbit, alone from SAEM's all-class-1 start, sees only the prior (every
 /// member predicts the same), keeps the subjects in class 1 and collapses the
 /// classes. Returns the class and, when the orbit moved η, the new η and its
-/// objective; `None` means η and the cached objective stand (no switched pair,
+/// objective; `None` means η stands, at the drawn class's objective (no switched pair,
 /// or `pairs` empty under IOV), and then exactly one RNG draw was spent, as
 /// before #2458.
 #[allow(clippy::too_many_arguments)]
@@ -498,32 +499,31 @@ pub(crate) fn draw_class_mobile(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], kappas: &[Vec<f64>],
     mix: &SaemMixture, omega_iov: Option<&OmegaMatrix>, pairs: &[MixtureMuRefPair],
     scratch: &mut EventPkParams, rng: &mut StdRng,
-) -> (usize, Option<(Vec<f64>, f64)>) {
-    let c0 = draw_class(model, subject, theta, eta, kappas, mix, omega_iov, scratch, rng);
+) -> (usize, f64, Option<(Vec<f64>, f64)>) {
+    let (c0, nll0) = draw_class(model, subject, theta, eta, kappas, mix, omega_iov, scratch, rng);
     match draw_class_orbit(model, subject, theta, eta, c0, mix, pairs, scratch, rng) {
-        Some((k, eta_k, nll_k)) => (k, Some((eta_k, nll_k))),
-        None => (c0, None),
+        Some((k, eta_k, nll_k)) => (k, nll0, Some((eta_k, nll_k))),
+        None => (c0, nll0, None),
     }
 }
 
 /// One subject's mixture E-step start state (#2458): the class
 /// [`draw_class_mobile`] draws, the η the MH moves start from, and the MH
-/// baseline objective. When the orbit moved η, both are the orbit member's: the
-/// cached `cached_nll` was scored at the old η, so keeping either half would
-/// start the chain from a point whose individual parameters changed with the
-/// class. Otherwise they are the subject's current η and its cached objective.
+/// baseline objective. When the orbit moved η, both are the orbit member's;
+/// otherwise they are the subject's current η and its objective under the drawn class —
+/// not the cached one, which was scored under the class of the iteration before.
 /// `run_saem` takes all three from here, so the E-step has no wiring of its own.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mixture_estep_start(
-    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], cached_nll: f64,
-    kappas: &[Vec<f64>], mix: &SaemMixture, omega_iov: Option<&OmegaMatrix>,
-    pairs: &[MixtureMuRefPair], scratch: &mut EventPkParams, rng: &mut StdRng,
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], kappas: &[Vec<f64>],
+    mix: &SaemMixture, omega_iov: Option<&OmegaMatrix>, pairs: &[MixtureMuRefPair],
+    scratch: &mut EventPkParams, rng: &mut StdRng,
 ) -> (usize, Vec<f64>, f64) {
-    let (class, moved) =
+    let (class, nll, moved) =
         draw_class_mobile(model, subject, theta, eta, kappas, mix, omega_iov, pairs, scratch, rng);
     match moved {
         Some((eta_k, nll_k)) => (class, eta_k, nll_k),
-        None => (class, eta.to_vec(), cached_nll),
+        None => (class, eta.to_vec(), nll),
     }
 }
 
@@ -865,7 +865,7 @@ mod tests {
         let eta = vec![0.0_f64];
         // Every draw must be a valid class index (0 or 1).
         for _ in 0..50 {
-            let z = draw_class(
+            let (z, _) = draw_class(
                 &model,
                 &pop.subjects[0],
                 &model.default_params.theta,
@@ -1220,7 +1220,7 @@ mod tests {
 
         let opts = crate::types::FitOptions {
             method: crate::types::EstimationMethod::Saem,
-            saem_n_exploration: 20,
+            saem_n_exploration: Some(20),
             saem_n_convergence: 20,
             saem_omega_burnin: 2,
             saem_seed: Some(7),
@@ -1427,7 +1427,7 @@ mod tests {
 
         let (orbit_only, _, _) =
             orbit_class_probs(&model, s, theta, &eta, 0, &mix, &pairs, &mut scratch);
-        let gibbs = class_posterior(&model, s, theta, &eta, &[], &mix, None, &mut scratch);
+        let (gibbs, _) = class_posterior(&model, s, theta, &eta, &[], &mix, None, &mut scratch);
         let composed: f64 = (0..2)
             .map(|c0| {
                 let (po, _, _) =
@@ -1448,7 +1448,7 @@ mod tests {
         let in_class_2 = (0..n)
             .filter(|&seed| {
                 let mut rng = StdRng::seed_from_u64(seed);
-                let (c, _) = draw_class_mobile(
+                let (c, ..) = draw_class_mobile(
                     &model,
                     s,
                     theta,
@@ -1486,7 +1486,6 @@ mod tests {
         let mix = SaemMixture::build(&model, &model.default_params, &pop);
         let theta = &model.default_params.theta;
         let eta = vec![-(3.0f64).ln() / 2.0];
-        let cached = 12_345.0; // sentinel: no real objective is this value
         let mut scratch = EventPkParams::default();
         let (mut moved, mut stayed) = (0, 0);
         for seed in 0..200 {
@@ -1496,7 +1495,6 @@ mod tests {
                 s,
                 theta,
                 &eta,
-                cached,
                 &[],
                 &mix,
                 None,
@@ -1518,12 +1516,11 @@ mod tests {
                 )
             };
             if e == eta {
-                // The orbit drew the class it started from (a zero shift), so the
-                // baseline is either still the cached one or rescored at the same
-                // point — never another point's objective.
+                // The orbit drew the class it started from (a zero shift): the baseline is
+                // that class's objective, whatever class the chain held before.
                 assert!(
-                    n == cached || n == want,
-                    "seed {seed}: an unmoved η's baseline is {n}, not {cached} or {want}"
+                    (n - want).abs() < 1e-12 * want.abs().max(1.0),
+                    "seed {seed}: {n} vs {want}"
                 );
                 stayed += 1;
                 continue;
@@ -1590,7 +1587,7 @@ mod tests {
             for seed in 0..20 {
                 let (mut a, mut b) = (StdRng::seed_from_u64(seed), StdRng::seed_from_u64(seed));
                 let s = &pop.subjects[seed as usize % 2];
-                let (c, moved) = draw_class_mobile(
+                let (c, _, moved) = draw_class_mobile(
                     &model,
                     s,
                     theta,
@@ -1602,7 +1599,7 @@ mod tests {
                     &mut scratch,
                     &mut a,
                 );
-                let old =
+                let (old, _) =
                     draw_class(&model, s, theta, &[0.3], &[], &mix, None, &mut scratch, &mut b);
                 assert!(moved.is_none());
                 assert_eq!(c, old, "seed {seed}");

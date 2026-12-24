@@ -1835,14 +1835,14 @@ fn remap(inst: Inst, m: impl Fn(V) -> V) -> Inst {
     }
 }
 
-/// `g` with every instruction that reads no per-seed argument (`per_seed(arg)`) first, in
+/// `g` with every instruction that reads no per-seed argument (`per_seed` of a load or store) first, in
 /// order, then the rest: the prefix a multi-seed call runs once, and the suffix it runs per
 /// seed. Exact: a shared instruction never reads a per-seed one, so every value keeps its
 /// operands before it; a host call's arguments, call and outputs are tied by order rather than
 /// by operand, so a call any of whose arguments is per seed moves whole. The result carries no
 /// dead-arm conditions: they mask a reverse transform's derivatives, and these functions are
 /// only run, never transformed again.
-fn split_per_seed(g: &Func, per_seed: impl Fn(u8) -> bool) -> (Func, usize) {
+fn split_per_seed(g: &Func, per_seed: impl Fn(Inst) -> bool) -> (Func, usize) {
     let mut dep = vec![false; g.insts.len()];
     let mut call_dep = false;
     let mut after_host = false;
@@ -1850,8 +1850,8 @@ fn split_per_seed(g: &Func, per_seed: impl Fn(u8) -> bool) -> (Func, usize) {
         let (ops, k) = operands(inst);
         let reads = ops[..k].iter().any(|&x| dep[x as usize]);
         dep[i] = match *inst {
-            Inst::Load { arg, .. } => per_seed(arg),
-            Inst::Store { arg, .. } => reads || per_seed(arg),
+            Inst::Load { .. } => per_seed(*inst),
+            Inst::Store { .. } => reads || per_seed(*inst),
             Inst::HostArg(_) => {
                 if after_host {
                     call_dep = false;
@@ -1941,6 +1941,262 @@ pub(super) fn join_reverses(a: &Func, pa: usize, b: &Func, pb: usize, up: u32) -
     (out, prefix)
 }
 
+/// Whether a multi-seed kernel's load or store is of a seed's own buffer.
+fn of_seed(i: Inst) -> bool {
+    matches!(i, Inst::Load { arg, .. } | Inst::Store { arg, .. }
+        if matches!(arg, 4 | 7) || arg & !1 == TAPE_SEED)
+}
+
+/// The arguments a taped forward ([`taped`]) keeps its values in. [`TAPE`] is a buffer of its own:
+/// the forward's `adj` and the reverse's `base`. A rows kernel has neither to spare, so it keeps
+/// what its seeds share just below `base` and each seed's own just below that seed's block
+/// (negative offsets, the kernel's lengths known when it is built). The odd code after each is
+/// the same place, holding at an even offset two values the reverse's vector operations read
+/// together.
+pub(super) const TAPE: u8 = 8;
+const TAPE_SHARED: u8 = 10;
+const TAPE_SEED: u8 = 12;
+
+/// Whether a tape argument's buffer is the adjoint one; `None` for any other argument.
+pub(super) fn tape_in_adj(arg: u8, store: bool) -> Option<bool> {
+    match arg & !1 {
+        TAPE => Some(store),
+        TAPE_SHARED => Some(false),
+        TAPE_SEED => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether a tape argument holds pairs.
+pub(super) fn tape_pair(arg: u8) -> bool {
+    arg > TAPE && arg % 2 == 1
+}
+
+/// A reverse that reads a tape: its instructions that read no adjoint first (`prefix` of them),
+/// over slots of `lanes` lanes.
+pub(super) struct Reader {
+    g: Func,
+    prefix: usize,
+    lanes: u32,
+}
+
+impl Reader {
+    /// `rows`: a rows reverse ([`tangent_reverse_rows`]), whose adjoints are the offsets from
+    /// there on of the arguments its values are in.
+    pub(super) fn new(g: &Func, lanes: usize, rows: Option<usize>) -> Self {
+        let (g, prefix) = split_per_seed(g, |i| match i {
+            Inst::Load { arg, off } => match rows {
+                Some(from) => matches!(arg, 0 | 4) && off as usize >= from,
+                None => arg >= 4,
+            },
+            _ => true,
+        });
+        Reader { g, prefix, lanes: lanes as u32 }
+    }
+}
+
+/// A forward and its reverses that share one evaluation ([`taped`]), each with the count of its
+/// leading instructions a call's seeds share.
+pub(super) struct Taped {
+    pub fwd: (Func, usize),
+    /// Per reader; `None` where it reads what the forward does not keep.
+    pub rev: Vec<Option<(Func, usize)>>,
+    /// The doubles one call keeps: its own, and per seed of a rows call.
+    pub len: [usize; 2],
+}
+
+/// The reverses `readers` of `f` cut where their forward ends: `f` (over `lanes` lanes a
+/// slot) with every forward value the adjoints read stored to the tape, and the adjoints alone,
+/// those values loaded back: a step's reverse is `X̄ᵢ = f_x(Xᵢ)ᵀ k̄ᵢ` at the forward's own stage
+/// values, so nothing of the forward is evaluated a second time. A constant, a literal and a
+/// condition are made again instead of kept.
+///
+/// The tape holds what any of the first `keep` `readers` reads, so one forward serves them all:
+/// the narrower sweeps of a wide layout, whose lanes are the leading ones of its slots, as well.
+/// `rows`: `f` is a rows forward ([`tangent_rows`]) and its one reader a rows reverse.
+pub(super) fn taped(f: &Func, lanes: usize, readers: &[Reader], keep: usize, rows: bool) -> Taped {
+    let lanes = lanes as u32;
+    // The keeping readers' forwards, then `f`, then a further reader's: a value more than one
+    // holds is there once. A host call is its arguments' values, and is made again where an
+    // output of it is first read after another call.
+    let mut fwd = Func::new(f.n_args);
+    let mut seen =
+        std::collections::HashMap::<(Inst, usize), V, super::kernel_jit::FxBuild>::default();
+    let mut calls: Vec<(Vec<V>, Inst)> = Vec::new();
+    let mut last = usize::MAX;
+    let mut stores = Vec::new();
+    let mut number = |insts: &[Inst], lo: u32, fwd: &mut Func| {
+        let mut map = vec![V::MAX; insts.len()];
+        let (mut args, mut call) = (Vec::new(), 0);
+        for (i, &inst) in insts.iter().enumerate() {
+            let inst = match remap(inst, |x| map[x as usize]) {
+                store @ Inst::Store { .. } => {
+                    stores.push(store);
+                    continue;
+                }
+                Inst::HostArg(x) => {
+                    args.push(x);
+                    continue;
+                }
+                host @ Inst::Host(_) => {
+                    let c = (std::mem::take(&mut args), host);
+                    call = calls.iter().position(|x| *x == c).unwrap_or(calls.len());
+                    if call == calls.len() {
+                        calls.push(c);
+                    }
+                    continue;
+                }
+                Inst::Load { arg, off } if lo != lanes => {
+                    Inst::Load { arg, off: off / lo * lanes + off % lo }
+                }
+                // A literal has no tangent.
+                Inst::Load { arg: 6, .. } => Inst::Const(0),
+                // Commutative to the bit.
+                Inst::Add(x, y) => Inst::Add(x.min(y), x.max(y)),
+                Inst::Mul(x, y) => Inst::Mul(x.min(y), x.max(y)),
+                i => i,
+            };
+            let of = if matches!(inst, Inst::HostOut(_)) { call } else { 0 };
+            map[i] = *seen.entry((inst, of)).or_insert_with(|| {
+                if matches!(inst, Inst::HostOut(_)) && last != call {
+                    let (args, host) = &calls[call];
+                    args.iter().for_each(|&x| {
+                        fwd.push(Inst::HostArg(x));
+                    });
+                    fwd.push(*host);
+                    last = call;
+                }
+                fwd.push(inst)
+            });
+        }
+        map
+    };
+    let mut maps: Vec<Vec<V>> = Vec::new();
+    for (j, r) in readers.iter().enumerate() {
+        if j == keep {
+            number(&f.insts, lanes, &mut fwd);
+        }
+        maps.push(number(&r.g.insts[..r.prefix], r.lanes, &mut fwd));
+    }
+    if readers.len() == keep {
+        number(&f.insts, lanes, &mut fwd);
+    }
+    let n = fwd.insts.len();
+    // Which values are conditions, and which are a seed's own.
+    let (mut cond, mut own) = (vec![false; n], vec![false; n]);
+    let (mut arg_own, mut call_own) = (false, false);
+    for (i, inst) in fwd.insts.iter().enumerate() {
+        cond[i] = match *inst {
+            Inst::Cmp(..) | Inst::And(..) | Inst::Or(..) => true,
+            Inst::Select(_, a, _) | Inst::StopGrad(a) => cond[a as usize],
+            _ => false,
+        };
+        let (ops, k) = operands(inst);
+        own[i] = matches!(*inst, Inst::Load { arg: 4, .. })
+            || ops[..k].iter().any(|&o| own[o as usize])
+            || (call_own && matches!(*inst, Inst::HostOut(_)));
+        match *inst {
+            Inst::HostArg(_) => arg_own |= own[i],
+            Inst::Host(_) => call_own = std::mem::take(&mut arg_own),
+            _ => {}
+        }
+    }
+    let again =
+        |i: usize| cond[i] || matches!(fwd.insts[i], Inst::Const(_) | Inst::Load { arg: 2, .. });
+    // The forward values a reverse's adjoints read, through the ones made again.
+    let reads = |r: &Reader, map: &[V]| {
+        let mut need = vec![false; n];
+        for inst in &r.g.insts[r.prefix..] {
+            let (ops, k) = operands(inst);
+            for &o in ops[..k].iter().filter(|&&o| (o as usize) < r.prefix) {
+                need[map[o as usize] as usize] = true;
+            }
+        }
+        for i in (0..n).rev().filter(|&i| again(i)) {
+            if need[i] {
+                let (ops, k) = operands(&fwd.insts[i]);
+                ops[..k].iter().for_each(|&o| need[o as usize] = true);
+            }
+        }
+        need
+    };
+    let mut kept = vec![false; n];
+    for (r, map) in readers[..keep].iter().zip(&maps) {
+        reads(r, map).iter().zip(&mut kept).for_each(|(&x, k)| *k |= x);
+    }
+    let code = |i: usize| match (rows, own[i]) {
+        (false, _) => TAPE,
+        (true, false) => TAPE_SHARED,
+        (true, true) => TAPE_SEED,
+    };
+    let mut at: Vec<Option<(u8, u32)>> = vec![None; n];
+    let mut len = [0u32; 2];
+    let of = |i: usize| usize::from(rows && own[i]);
+    // The pairs the first reader's vector operations take.
+    let packs = super::kernel_jit::simd::packs(&readers[0].g, readers[0].lanes as usize, true, 0);
+    for &[a, b] in packs.iter().flat_map(|p| &p.members) {
+        if a.max(b) as usize >= readers[0].prefix {
+            continue;
+        }
+        let (a, b) = (maps[0][a as usize] as usize, maps[0][b as usize] as usize);
+        let free = |i: usize| kept[i] && !again(i) && at[i].is_none();
+        if a != b && of(a) == of(b) && free(a) && free(b) {
+            let l = &mut len[of(a)];
+            at[a] = Some((code(a) + 1, *l));
+            at[b] = Some((code(b) + 1, *l + 1));
+            *l += 2;
+        }
+    }
+    for i in (0..n).filter(|&i| kept[i] && !again(i)) {
+        at[i].get_or_insert_with(|| {
+            len[of(i)] += 1;
+            (code(i), len[of(i)] - 1)
+        });
+    }
+    if rows {
+        // Below their buffers, a pair still at an even offset.
+        len = len.map(|l| l.next_multiple_of(2));
+        for (i, a) in at.iter_mut().enumerate() {
+            if let Some((_, off)) = a {
+                *off = off.wrapping_sub(len[of(i)]);
+            }
+        }
+    }
+    let reverse = |r: &Reader, of: &[V]| {
+        let need = reads(r, of);
+        let mut rev = Func::new(r.g.n_args);
+        let mut back = vec![V::MAX; n];
+        for i in (0..n).filter(|&i| need[i]) {
+            back[i] = rev.push(match fwd.insts[i] {
+                Inst::Load { arg: 2, off } => Inst::Load { arg: 2, off: off / lanes * r.lanes },
+                inst if again(i) => remap(inst, |x| back[x as usize]),
+                _ => {
+                    let (arg, off) = at[i]?;
+                    Inst::Load { arg, off }
+                }
+            });
+        }
+        let shared = rev.insts.len();
+        let mut map: Vec<V> =
+            of.iter().map(|&v| back.get(v as usize).copied().unwrap_or(V::MAX)).collect();
+        for &inst in &r.g.insts[r.prefix..] {
+            map.push(rev.push(remap(inst, |x| map[x as usize])));
+        }
+        Some(if rows { split_per_seed(&rev, of_seed) } else { (rev, shared) })
+    };
+    let rev = readers.iter().zip(&maps).map(|(r, of)| reverse(r, of)).collect();
+    for (i, a) in at.iter().enumerate() {
+        if let Some((arg, off)) = *a {
+            stores.push(Inst::Store { arg, off, v: i as V });
+        }
+    }
+    for s in stores {
+        fwd.push(s);
+    }
+    let fwd = if rows { split_per_seed(&fwd, of_seed) } else { (fwd, 0) };
+    Taped { fwd, rev, len: len.map(|l| l as usize) }
+}
+
 /// The forward `f` differentiated along one direction, laid out for a multi-seed call
 /// (#2980): the tangent of argument `a` is argument `n + a` at the same offsets ([`tangent`]
 /// at `k = 1`), which the reverse kernels' calling convention binds to a per-seed buffer; and
@@ -1951,7 +2207,10 @@ pub(super) fn tangent_rows(f: &Func) -> Option<(Func, usize)> {
     let (g, _) = tangent(f, 1, 0);
     let n = f.n_args;
     // The literals' tangents (argument `n + 2`) are zeros, so reading them reads no tangent.
-    Some(split_per_seed(&g, |a| a >= n && a != n + 2))
+    Some(split_per_seed(
+        &g,
+        |i| matches!(i, Inst::Load { arg, .. } | Inst::Store { arg, .. } if arg >= n && arg != n + 2),
+    ))
 }
 
 /// The reverse of the forward `f` differentiated along one direction, for a multi-seed call
@@ -2015,7 +2274,7 @@ pub(super) fn tangent_reverse_rows(
         h.insts.push(inst);
         h.live.push(None);
     }
-    let (g, prefix) = split_per_seed(&h, |a| a == 4 || a == 7);
+    let (g, prefix) = split_per_seed(&h, of_seed);
     Some((g, prefix, n_in + n_out))
 }
 

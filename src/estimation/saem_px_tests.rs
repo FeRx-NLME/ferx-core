@@ -239,7 +239,7 @@ fn saem_px_changes_the_omega_trajectory_of_a_fit() {
     let fit = |px: bool| {
         let mut opts = crate::types::FitOptions::default();
         opts.method = crate::types::EstimationMethod::Saem;
-        opts.saem_n_exploration = 30;
+        opts.saem_n_exploration = Some(30);
         opts.saem_n_convergence = 5;
         opts.saem_omega_burnin = 5;
         opts.saem_seed = Some(11);
