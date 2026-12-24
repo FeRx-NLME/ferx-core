@@ -240,6 +240,12 @@ pub(crate) struct ImhProposal {
     log_norm_main: f64,
     /// The same for the prior component.
     log_norm_prior: f64,
+    /// A third component, `N(m, c·LLᵀ)` from the chain's own past draws, sharing the main
+    /// one's weight equally. A chain in a posterior mode other than `eta_hat`'s sits where
+    /// neither other component has mass, so `p/q` there is huge and every proposal is
+    /// refused; with its own mode covered, `p/q` is each mode's posterior mass and the chain
+    /// moves between them at the rate those give.
+    chain: Option<(Vec<f64>, DMatrix<f64>)>,
 }
 
 impl ImhProposal {
@@ -261,6 +267,31 @@ impl ImhProposal {
             omega_chol: omega.chol.clone(),
             omega_inv: omega.inv.clone(),
             log_norm_prior: -0.5 * omega.log_det,
+            chain: None,
+        }
+    }
+
+    /// Set the component made of the chain's past draws (mean, lower covariance factor).
+    pub(crate) fn set_chain(&mut self, moments: Option<(Vec<f64>, DMatrix<f64>)>) {
+        self.chain = moments.filter(|(m, l)| {
+            m.len() == self.n() && (0..self.n()).all(|j| l[(j, j)] > 0.0 && l[(j, j)].is_finite())
+        });
+    }
+
+    /// `log` of the past-draws component's density at `eta`, same convention as the others.
+    fn log_chain(&self, m: &[f64], l: &DMatrix<f64>, eta: &[f64]) -> f64 {
+        let (mut w, mut maha, mut log_det) = (vec![0.0; m.len()], 0.0, 0.0);
+        for i in 0..m.len() {
+            let s: f64 = (0..i).map(|j| l[(i, j)] * w[j]).sum();
+            w[i] = (eta[i] - m[i] - s) / l[(i, i)];
+            maha += w[i] * w[i];
+            log_det += l[(i, i)].ln();
+        }
+        let q = -log_det - 0.5 * (m.len() as f64 * self.inflate.ln() + maha / self.inflate);
+        if q.is_finite() {
+            q
+        } else {
+            f64::NEG_INFINITY
         }
     }
 
@@ -309,10 +340,16 @@ impl ImhProposal {
     /// `log q(η)` for the mixture, up to the `−(p/2)·log(2π)` both components
     /// share (and which therefore cancels in the acceptance ratio).
     fn log_q(&self, eta: &[f64]) -> f64 {
+        let main = match &self.chain {
+            Some((m, l)) => {
+                log_sum_exp2(self.log_main(eta), self.log_chain(m, l, eta)) - std::f64::consts::LN_2
+            }
+            None => self.log_main(eta),
+        };
         if self.defensive <= 0.0 {
-            return self.log_main(eta);
+            return main;
         }
-        let a = self.log_main(eta) + (1.0 - self.defensive).ln();
+        let a = main + (1.0 - self.defensive).ln();
         let b = self.log_prior(eta) + self.defensive.ln();
         log_sum_exp2(a, b)
     }
@@ -337,6 +374,13 @@ impl ImhProposal {
                     s += self.omega_chol[(i, j)] * zj;
                 }
                 out[i] = s;
+            }
+            return;
+        }
+        if let Some((m, l)) = self.chain.as_ref().filter(|_| u < 0.5 * (1.0 + self.defensive)) {
+            let scale = self.inflate.sqrt();
+            for i in 0..n {
+                out[i] = m[i] + scale * (0..=i).map(|j| l[(i, j)] * z[j]).sum::<f64>();
             }
             return;
         }

@@ -275,6 +275,79 @@ fn defensive_mixture_density_is_normalised() {
     );
 }
 
+/// The past-draws component is a normalised density and is drawn as often as `log_q` says:
+/// `E_q[p_ref/q] = 1` with that component's own density, written out here, as the reference.
+///
+/// Mutations: its normaliser, its inflation on either side, or the share `draw_into` gives it.
+#[test]
+fn the_past_draws_component_is_drawn_from_the_density_it_reports() {
+    let p = DMatrix::from_row_slice(2, 2, &[40.0, 6.0, 6.0, 11.0]);
+    let omega = OmegaMatrix::from_diagonal(&[0.2, 0.5], vec!["A".into(), "B".into()]);
+    let (m, l) = (vec![-0.9, 0.8], DMatrix::from_row_slice(2, 2, &[0.3, 0.0, 0.1, 0.2]));
+    for defensive in [0.0, 0.3] {
+        let mut mix =
+            ImhProposal::from_precision(vec![0.1, -0.2], &p, IMH_INFLATE, defensive, Some(&omega))
+                .unwrap();
+        mix.set_chain(Some((m.clone(), l.clone())));
+        let cov = &l * l.transpose() * IMH_INFLATE;
+        let (inv, det) = (cov.clone().try_inverse().unwrap(), cov.determinant());
+        let mut rng = StdRng::seed_from_u64(5);
+        let mut acc = Moments::default();
+        for _ in 0..300_000 {
+            let x = mix.draw_for_test(&mut rng);
+            let d = [x[0] - m[0], x[1] - m[1]];
+            let log_ref = -0.5 * det.ln() - 0.5 * quad_form(&inv, &d);
+            let w = (log_ref - mix.log_q_for_test(&x)).exp();
+            assert!(w.is_finite(), "non-finite importance weight");
+            acc.push(w);
+        }
+        assert!((acc.mean - 1.0).abs() < 0.01, "α = {defensive}: E_q[p/q] = {}", acc.mean);
+    }
+}
+
+/// A chain started in a minor posterior mode the Laplace component does not cover leaves it,
+/// and then visits each mode in proportion to its mass. Without the past-draws component it
+/// never moves: the state's `p/q` is out of reach of any proposal.
+#[test]
+fn a_chain_in_another_mode_leaves_it_at_the_rate_of_the_masses() {
+    const MINOR: f64 = 0.2;
+    let sd = 0.1;
+    let p = DMatrix::from_diagonal_element(2, 2, 1.0 / (sd * sd));
+    let omega = OmegaMatrix::from_diagonal(&[0.1, 0.1], vec!["A".into(), "B".into()]);
+    let minor = [-1.5, -1.5];
+    // Both modes are Gaussians of the same width, so their weights are their masses.
+    let log_p = |x: &[f64]| {
+        let at =
+            |c: &[f64]| -0.5 * x.iter().zip(c).map(|(x, c)| ((x - c) / sd).powi(2)).sum::<f64>();
+        log_sum_exp2((1.0 - MINOR).ln() + at(&[0.0, 0.0]), MINOR.ln() + at(&minor))
+    };
+    let run = |chain: bool| {
+        let mut q =
+            ImhProposal::from_precision(vec![0.0, 0.0], &p, IMH_INFLATE, 0.05, Some(&omega))
+                .unwrap();
+        if chain {
+            q.set_chain(Some((minor.to_vec(), DMatrix::from_diagonal_element(2, 2, sd))));
+        }
+        let mut rng = StdRng::seed_from_u64(9);
+        let mut x = minor.to_vec();
+        let mut in_minor = 0usize;
+        const N: usize = 100_000;
+        for _ in 0..N {
+            let y = q.draw_for_test(&mut rng);
+            let log_a = log_p(&y) - log_p(&x) + q.log_q_for_test(&x) - q.log_q_for_test(&y);
+            if rng.random::<f64>().ln() < log_a {
+                x = y;
+            }
+            in_minor += usize::from(x[0] < -0.75);
+        }
+        in_minor as f64 / N as f64
+    };
+    let share = run(true);
+    println!("share of the minor mode {share}");
+    assert!((share - MINOR).abs() < 0.015, "share of the minor mode {share}, mass {MINOR}");
+    assert!(run(false) > 0.9, "the fixture must trap the two-component proposal");
+}
+
 /// A precision the Cholesky rejects must be repaired, not dropped: `H̃ ⪰ Ω⁻¹` in
 /// exact arithmetic, so an indefinite matrix here is numerical, and `None` would
 /// silently demote the subject to the random walk forever.

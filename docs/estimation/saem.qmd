@@ -60,7 +60,7 @@ Each SAEM iteration moves every chain's random effects with a sequence of kernel
 | `isample_nuts` | No-U-Turn transition, otherwise as `hmc` | ~4–30 gradients | an adaptive trajectory length |
 | `isample_mala` | Metropolis-adjusted Langevin: one leapfrog step, otherwise as `hmc`, with its own step size | 1 gradient | cheap gradient-guided local moves |
 | `isample_m1` | independence draw from N(0, Ω) (NONMEM M1) | 1 evaluation | jumps out of a wrong mode |
-| `isample_imh` | independence draw from the subject's Laplace approximation, refreshed every `saem_imh_refresh` iterations, during exploration only (f-SAEM, [below](#saem-imh)) | 1 evaluation | near-independent draws on data-rich subjects; outside its scope it runs as `m1` |
+| `isample_imh` | independence draw from the subject's Laplace approximation, refreshed every `saem_imh_refresh` iterations, during exploration only (f-SAEM, [below](#saem-imh)); half the draws come from the chain's own running moments once it has ten, so a chain caught in a minor posterior mode can leave it | 1 evaluation | near-independent draws on data-rich subjects; outside its scope it runs as `m1` |
 | `isample_m1b` | independence draw from the chain's running conditional moments (NONMEM M1B) | 1 evaluation | the same, from the chain's own history |
 | `isample_m2` | block random walk η + s·chol(Ω)·z (NONMEM M2) | 1 evaluation | NONMEM's local move |
 | `isample_m3` | componentwise sweeps, one η at a time (NONMEM M3) | n_η evaluations | coordinates the other moves neglect |

@@ -7181,6 +7181,9 @@ pub fn run_saem(
                             // Counted f-SAEM moves; before a chain's first proposal (or where
                             // it declines) they run as M1.
                             if imh_count > 0 {
+                                if let Some(p) = imh_slot.prop.as_mut() {
+                                    p.set_chain(m1b_prop.clone());
+                                }
                                 nll_cur = match imh_slot.prop.as_ref() {
                                     Some(prop) => {
                                         crate::estimation::saem_imh::imh_steps(
