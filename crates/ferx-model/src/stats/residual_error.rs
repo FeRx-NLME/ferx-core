@@ -1383,49 +1383,25 @@ pub fn r_matrix_g<T: crate::sens::num::PkNum>(
     // recomputed below on `T`): no value of a generic number is read.
     let lf: Vec<Vec<(usize, f64)>> =
         lt.iter().map(|l| l.iter().map(|&(i, _)| (i, 0.0)).collect()).collect();
-    let sigma_v = vec![0.0; sigma.len()];
-    for (j, k, _) in match_partners(
-        &lf,
-        &subject.obs_times,
-        &subject.obs_raw_times,
-        &subject.occasions,
-        &subject.obs_l2,
-        &sigma_v,
-        cov.pairs,
-    ) {
-        let c = cross_observation_covariance(&lt[j], &lt[k], sigma, cov.pairs, &rho);
-        r[j][k] = c;
-        r[k][j] = c;
+    let Some(entries) = coupled_entries(&lf, subject, sigma.len(), cov) else {
+        // Every entry is written: one block.
+        return (vec![vec![T::from_f64(f64::NAN); n]; n], RBlocks::one(n));
+    };
+    for (j, k, coupling) in entries {
+        let v = match (coupling, serial_rho) {
+            (Coupling::Sigma, _) => {
+                cross_observation_covariance(&lt[j], &lt[k], sigma, cov.pairs, &rho)
+            }
+            // C_jk(ρ) on `T`, so the serial ρ is differentiated exactly to every
+            // order (#2786: a recording takes the power, not a jet at ρ's value).
+            (Coupling::Serial(shape), Some(rho)) => {
+                shape.coefficient(rho) * same_slot_covariance(&lt[j], &lt[k], sigma)
+            }
+            (Coupling::Serial(_), None) => continue,
+        };
+        r[j][k] = r[j][k] + v;
+        r[k][j] = r[k][j] + v;
         blocks.join(j, k);
-    }
-    if let (Some(serial), Some(rho_t)) = (cov.serial, serial_rho) {
-        match serial_pairs_shape(
-            serial.kind,
-            &subject.obs_rgroup,
-            &subject.obs_times,
-            &subject.obs_raw_times,
-            n,
-        ) {
-            Some(pairs) => {
-                for (j, k, shape) in pairs {
-                    // C_jk(ρ) on `T`, so the serial ρ is differentiated exactly to every
-                    // order (#2786: a recording takes the power, not a jet at ρ's value).
-                    let v = shape.coefficient(rho_t) * same_slot_covariance(&lt[j], &lt[k], sigma);
-                    r[j][k] = r[j][k] + v;
-                    r[k][j] = r[k][j] + v;
-                    blocks.join(j, k);
-                }
-            }
-            None => {
-                for rowv in r.iter_mut() {
-                    for x in rowv.iter_mut() {
-                        *x = T::from_f64(f64::NAN);
-                    }
-                }
-                // Every entry is written: one block.
-                blocks = RBlocks::one(n);
-            }
-        }
     }
     (r, blocks.finish())
 }
@@ -1465,14 +1441,14 @@ impl RBlocks {
         j
     }
 
-    fn join(&mut self, j: usize, k: usize) {
+    pub(crate) fn join(&mut self, j: usize, k: usize) {
         let (a, b) = (self.root(j), self.root(k));
         // The smaller row is the root, so a finished block's representative is its first row.
         let (lo, hi) = (a.min(b), a.max(b));
         self.of[hi] = lo;
     }
 
-    fn finish(mut self) -> Self {
+    pub(crate) fn finish(mut self) -> Self {
         let n = self.of.len();
         for j in 0..n {
             let r = self.root(j);
@@ -1522,34 +1498,86 @@ fn cross_observation_covariance<T: crate::sens::num::PkNum>(
     correlations: &[ResidualCorrelation], rho: impl Fn(usize) -> T,
 ) -> T {
     let mut cov = T::from_f64(0.0);
-    for (ck, corr) in correlations.iter().enumerate() {
-        let j_has_i = load_j.iter().any(|(idx, _)| *idx == corr.sigma_i);
-        let j_has_j = load_j.iter().any(|(idx, _)| *idx == corr.sigma_j);
-        let k_has_i = load_k.iter().any(|(idx, _)| *idx == corr.sigma_i);
-        let k_has_j = load_k.iter().any(|(idx, _)| *idx == corr.sigma_j);
-        if (j_has_i && j_has_j) || (k_has_i && k_has_j) {
-            continue;
-        }
-        let Some(&si) = sigma_values.get(corr.sigma_i) else {
+    for (a, b, c) in cross_terms(load_j, load_k, correlations) {
+        let at = |i: usize| sigma_values.get(i).copied();
+        let (Some(si), Some(sj)) = (at(correlations[c].sigma_i), at(correlations[c].sigma_j))
+        else {
             return T::from_f64(f64::NAN);
         };
-        let Some(&sj) = sigma_values.get(corr.sigma_j) else {
-            return T::from_f64(f64::NAN);
-        };
-        let cov_ij = rho(ck) * si * sj;
-        let ci_j = load_j.iter().find(|(idx, _)| *idx == corr.sigma_i).map(|(_, coeff)| *coeff);
-        let cj_k = load_k.iter().find(|(idx, _)| *idx == corr.sigma_j).map(|(_, coeff)| *coeff);
-        if let (Some(ci), Some(cj)) = (ci_j, cj_k) {
-            cov = cov + ci * cj * cov_ij;
-        }
-
-        let cj_j = load_j.iter().find(|(idx, _)| *idx == corr.sigma_j).map(|(_, coeff)| *coeff);
-        let ci_k = load_k.iter().find(|(idx, _)| *idx == corr.sigma_i).map(|(_, coeff)| *coeff);
-        if let (Some(cj), Some(ci)) = (cj_j, ci_k) {
-            cov = cov + cj * ci * cov_ij;
-        }
+        cov = cov + load_j[a].1 * load_k[b].1 * (rho(c) * si * sj);
     }
     cov
+}
+
+/// The terms of [`cross_observation_covariance`], each `ρ_c·(a·σ)(b·σ)`: the positions of `a`
+/// among row `j`'s loadings and of `b` among row `k`'s, and the correlation `c`. A row holding
+/// both of a correlation's slots owns it as a within-observation term.
+pub(crate) fn cross_terms<'a, T>(
+    load_j: &'a [(usize, T)], load_k: &'a [(usize, T)], correlations: &'a [ResidualCorrelation],
+) -> impl Iterator<Item = (usize, usize, usize)> + 'a {
+    let at = |l: &[(usize, T)], slot: usize| l.iter().position(|(i, _)| *i == slot);
+    correlations.iter().enumerate().flat_map(move |(c, corr)| {
+        let (ji, jj) = (at(load_j, corr.sigma_i), at(load_j, corr.sigma_j));
+        let (ki, kj) = (at(load_k, corr.sigma_i), at(load_k, corr.sigma_j));
+        let own = (ji.is_some() && jj.is_some()) || (ki.is_some() && kj.is_some());
+        let terms = if own { [None, None] } else { [ji.zip(kj), jj.zip(ki)] };
+        terms.into_iter().flatten().map(move |(a, b)| (a, b, c))
+    })
+}
+
+/// Whether `block_sigma`'s `correlations` pair any two rows (the first `match_partners` finds).
+pub(crate) fn couples_rows(
+    loadings: impl Fn(usize) -> Vec<(usize, f64)>, subject: &Subject,
+    correlations: &[ResidualCorrelation],
+) -> bool {
+    let (times, raw) = (&subject.obs_times, &subject.obs_raw_times);
+    let n = subject.observations.len();
+    (0..n).any(|j| {
+        (j + 1..n).any(|k| {
+            same_residual_block(times, raw, &subject.occasions, &subject.obs_l2, j, k)
+                && loadings_share_correlation(&loadings(j), &loadings(k), correlations)
+        })
+    })
+}
+
+/// How a residual covariance couples two rows (`coupled_entries`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Coupling {
+    /// A `block_sigma` pair: `cross_terms`.
+    Sigma,
+    /// A `correlation` line: `C(ρ)·Σ_s (a_s·σ_s)(b_s·σ_s)`.
+    Serial(SerialShape),
+}
+
+/// Every entry `R_jk`, `j < k`, that `cov` can write for `subject`, whose rows load the σ slots
+/// `loadings` names (their values are not read). A pair both kinds couple is listed twice, its
+/// entry their sum. `None` for a population without its residual blocks.
+pub(crate) fn coupled_entries(
+    loadings: &[Vec<(usize, f64)>], subject: &Subject, n_sigma: usize, cov: ResidualCov<'_>,
+) -> Option<Vec<(usize, usize, Coupling)>> {
+    let mut out: Vec<(usize, usize, Coupling)> = match_partners(
+        loadings,
+        &subject.obs_times,
+        &subject.obs_raw_times,
+        &subject.occasions,
+        &subject.obs_l2,
+        &vec![0.0; n_sigma],
+        cov.pairs,
+    )
+    .into_iter()
+    .map(|(j, k, _)| (j, k, Coupling::Sigma))
+    .collect();
+    if let Some(serial) = cov.serial {
+        let pairs = serial_pairs_shape(
+            serial.kind,
+            &subject.obs_rgroup,
+            &subject.obs_times,
+            &subject.obs_raw_times,
+            loadings.len(),
+        )?;
+        out.extend(pairs.into_iter().map(|(j, k, shape)| (j, k, Coupling::Serial(shape))));
+    }
+    Some(out)
 }
 
 /// Do observations `j` and `k` share at least one `block_sigma` cross
@@ -1832,6 +1860,26 @@ impl SerialShape {
             }
             SerialShape::Power(e) if e == 0.0 => T::from_f64(1.0),
             SerialShape::Power(e) => rho.pow(T::from_f64(e)),
+        }
+    }
+
+    /// `C(ρ)` and `C'(ρ)`. The slope of `ρᵉ`, `0 < e < 1`, is infinite at `ρ = 0`, which a
+    /// caller's start or a profile can hold: it reads 0, as a recorded power's does, so that the
+    /// subject's other derivatives stay exact.
+    pub(crate) fn coefficient_d1(self, rho: f64) -> (f64, f64) {
+        match self {
+            SerialShape::Linear => (rho, 1.0),
+            SerialShape::IntPower(0) => (1.0, 0.0),
+            SerialShape::IntPower(lag) => {
+                let below = rho.powi(lag - 1);
+                (below * rho, lag as f64 * below)
+            }
+            SerialShape::Power(e) if e == 0.0 => (1.0, 0.0),
+            SerialShape::Power(e) if rho == 0.0 => (0.0, if e == 1.0 { 1.0 } else { 0.0 }),
+            SerialShape::Power(e) => {
+                let c = rho.powf(e);
+                (c, e * c / rho)
+            }
         }
     }
 }
