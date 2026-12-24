@@ -29,22 +29,20 @@
 
 #[path = "kernel_jit_fixed.rs"]
 pub mod fixed;
+#[cfg(test)]
+#[path = "kernel_jit_lanes.rs"]
+mod lanes;
 #[path = "kernel_jit_matrix.rs"]
 pub mod matrix;
 #[path = "kernel_jit_loop.rs"]
 pub mod ode_loop;
-#[path = "kernel_jit_reach.rs"]
-pub mod reach;
-#[cfg(any(test, feature = "test-support"))]
-pub use ode_loop::{REPLAYED, REPLAY_FROM_FULL};
-#[cfg(test)]
-#[path = "kernel_jit_lanes.rs"]
-mod lanes;
 #[cfg(test)]
 #[path = "kernel_jit_plan_tests.rs"]
 mod plan_tests;
+#[path = "kernel_jit_reach.rs"]
+pub mod reach;
 #[path = "kernel_jit_simd.rs"]
-mod simd;
+pub(super) mod simd;
 pub use fixed::{record_fixed, record_repeat, Found, SolveFn};
 pub use matrix::{record_mat, MatOp};
 
@@ -3654,9 +3652,8 @@ pub struct Tiered {
     entries: usize,
     /// Whether this is a rows reverse kernel ([`Self::new_rows`]).
     rows: bool,
-    /// The doubles a call of a taped pair ([`ir::taped`]) keeps; its buffer is the forward's
-    /// `adj` and the reverse's `base`.
-    tape: usize,
+    /// The doubles a call of a taped pair keeps, and each seed of a rows one ([`ir::taped`]).
+    tape: [usize; 2],
     /// Itself, for the compile queue ([`compile_queue`]).
     me: std::sync::Weak<Tiered>,
     /// How a kernel too large for one native frame is cut into segments ([`SegPlan`]), made at
@@ -3721,17 +3718,17 @@ pub const TIER3_MAX_INSTS: usize = 4096;
 
 impl Tiered {
     pub fn new(f: Func, layout: Layout, n_in: usize, rev: bool, prefix: usize) -> Arc<Self> {
-        Self::build(f, layout, n_in, rev, prefix, None, 0)
+        Self::build(f, layout, n_in, rev, prefix, None, [0; 2])
     }
 
     /// [`Self::new`] for a rows reverse kernel splitting its slot table at `entries`.
     fn new_rows(f: Func, layout: Layout, n_in: usize, prefix: usize, entries: usize) -> Arc<Self> {
-        Self::build(f, layout, n_in, true, prefix, Some(entries), 0)
+        Self::build(f, layout, n_in, true, prefix, Some(entries), [0; 2])
     }
 
     fn build(
         f: Func, layout: Layout, n_in: usize, rev: bool, prefix: usize, entries: Option<usize>,
-        tape: usize,
+        tape: [usize; 2],
     ) -> Arc<Self> {
         let f = f.into_kernel();
         let n_insts = f.insts.len();
@@ -4071,11 +4068,22 @@ pub enum Sweep {
     /// [`Sweep::Forward`] keeping what its reverse reads of it, in the reverse kernels' calling
     /// convention with the tape as the adjoint buffer ([`ir::taped`]).
     Taped,
-    /// [`Sweep::Reverse`], [`Sweep::Curvature`] and [`Sweep::Gradient`] from that tape, passed as
-    /// the value buffer.
-    TapeReverse,
-    TapeCurvature,
-    TapeGradient,
+    /// The reverse from the tape of a forward at the given layout, whose leading lanes the
+    /// kernel's own are; the tape is passed as the value buffer.
+    FromTape(Back, Layout),
+    /// [`Sweep::TangentRows`] and [`Sweep::TangentReverseRows`] over tapes kept in the call's own
+    /// buffers: an ODE loop's bodies.
+    TapedRows,
+    FromTapeRows,
+}
+
+/// The reverses a tape serves, as [`Sweep`] names them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Back {
+    Reverse,
+    TangentReverse,
+    Curvature,
+    Gradient,
 }
 
 impl Sweep {
@@ -4084,32 +4092,40 @@ impl Sweep {
         self != Sweep::Forward
     }
 
-    /// The widest reverse a forward at `layout` keeps its tape for.
-    fn widest(layout: Layout) -> Sweep {
-        if layout.lanes() > 1 {
-            Sweep::Gradient
-        } else {
-            Sweep::Reverse
+    /// This reverse read off the tape of a forward at `hi`.
+    fn from_tape(self, hi: Layout) -> Option<Sweep> {
+        let back = match self {
+            Sweep::Reverse => Back::Reverse,
+            Sweep::TangentReverse => Back::TangentReverse,
+            Sweep::Curvature => Back::Curvature,
+            Sweep::Gradient => Back::Gradient,
+            _ => return None,
+        };
+        Some(Sweep::FromTape(back, hi))
+    }
+
+    /// The sweep as a chunk's kernels run it. A chunk's forward leaves its inputs in the plan's
+    /// slots, so only at the value layout, where the primal's own function calls are most of the
+    /// work, does it keep a tape besides.
+    fn of_chunk(self, layout: Layout) -> Sweep {
+        match self {
+            Sweep::Taped if layout.lanes() > 1 => Sweep::Forward,
+            Sweep::FromTape(back, hi) if hi.lanes() > 1 => match back {
+                Back::Reverse => Sweep::Reverse,
+                Back::TangentReverse => Sweep::TangentReverse,
+                Back::Curvature => Sweep::Curvature,
+                Back::Gradient => Sweep::Gradient,
+            },
+            s => s,
         }
     }
 
-    /// This reverse read off a tape.
-    fn from_tape(self) -> Option<Sweep> {
+    /// The sweep as an ODE loop's bodies run it: a rows run keeps tapes.
+    fn of_body(self) -> Sweep {
         match self {
-            Sweep::Reverse => Some(Sweep::TapeReverse),
-            Sweep::Curvature => Some(Sweep::TapeCurvature),
-            Sweep::Gradient => Some(Sweep::TapeGradient),
-            _ => None,
-        }
-    }
-
-    /// The reverse a kernel of a taped pair is built with (for the forward, any that reads it).
-    fn taped_back(self) -> Option<Sweep> {
-        match self {
-            Sweep::Taped | Sweep::TapeReverse => Some(Sweep::Reverse),
-            Sweep::TapeCurvature => Some(Sweep::Curvature),
-            Sweep::TapeGradient => Some(Sweep::Gradient),
-            _ => None,
+            Sweep::TangentRows => Sweep::TapedRows,
+            Sweep::TangentReverseRows => Sweep::FromTapeRows,
+            s => s,
         }
     }
 
@@ -4274,6 +4290,102 @@ impl ChunkProgram {
         }
     }
 
+    /// `code`'s folded forward over `layout`, its tangent lanes too.
+    fn forward_ir(&self, layout: Layout, code: &[Flat], rank: Option<&Rank>) -> Func {
+        let base = layout.base();
+        let f = ir::forward(code, self.n_regs, base);
+        let f = fold_chunk(&f, base, &self.spec_at(base, rank));
+        let f = match layout.tan {
+            0 => f,
+            k => ir::tangent_packed(&f, k as usize, base.lanes(), false),
+        };
+        ir::dedup_calls(&f, 0).0
+    }
+
+    /// The reverse `back` of `code` over `layout`, and a rows kernel's table split.
+    fn reverse_ir(
+        &self, layout: Layout, back: Back, code: &[Flat], rank: Option<&Rank>,
+    ) -> Option<(Func, Option<usize>)> {
+        let g = match back {
+            Back::Reverse => ir::reverse(&self.forward_ir(layout, code, rank)),
+            Back::TangentReverse => {
+                let base = layout.base();
+                let g = ir::reverse(&self.forward_ir(base, code, rank));
+                ir::tangent_packed(&g, layout.tan as usize, base.lanes(), false)
+            }
+            Back::Curvature | Back::Gradient => {
+                let s = if back == Back::Gradient { Sweep::Gradient } else { Sweep::Curvature };
+                let first = self.forward_ir(layout, code, rank);
+                return self.curved(layout, s, code, &first).map(|(g, _, e)| (g, e));
+            }
+        };
+        Some((ir::dedup_calls(&g, 0).0, None))
+    }
+
+    /// The kernels that share one evaluation of `code` ([`ir::taped`]): the forward over `layout`
+    /// that keeps its tape, or a reverse over `layout` from a tape.
+    fn taped(
+        &self, layout: Layout, sweep: Sweep, code: &[Flat], rank: Option<&Rank>,
+    ) -> Option<Arc<Tiered>> {
+        if matches!(sweep, Sweep::TapedRows | Sweep::FromTapeRows) {
+            let l = layout.lanes();
+            let f = self.forward_ir(layout, code, rank);
+            let (g, _, k) = ir::tangent_reverse_rows(&f, self.n_in, l)?;
+            let reader = ir::Reader::new(&ir::dedup_calls(&g, 0).0, l, Some(k * l));
+            let t = ir::taped(&ir::tangent_rows(&f)?.0, l, &[reader], 1, 0, true)?;
+            let ((f, p), entries) =
+                if sweep == Sweep::TapedRows { (t.fwd, None) } else { (t.rev, Some(k)) };
+            return Some(Tiered::build(f, layout, self.n_in, true, p, entries, t.len));
+        }
+        let (want, hi) = match sweep {
+            Sweep::FromTape(back, hi) => (Some((back, layout)), hi),
+            _ => (None, layout),
+        };
+        // What a forward at `hi` keeps its values for, and the kernel's own reverse.
+        let n = hi.n as usize;
+        let first = Layout { m: 0, ..hi };
+        let mut readers = match (hi.tan, hi.th || hi.wide) {
+            (0, false) if n > 0 && first.lanes() == 1 + n => vec![(Back::Gradient, first)],
+            (0, _) => vec![],
+            _ => vec![(Back::TangentReverse, hi)],
+        };
+        if hi != first || readers.is_empty() || hi.tan > 0 {
+            readers.insert(0, (Back::Reverse, hi));
+        }
+        if n > 0 && !hi.wide {
+            readers.push((Back::Reverse, Layout::F64));
+        }
+        let keep = readers.len();
+        let which = want.map(|w| {
+            readers.iter().position(|r| *r == w).unwrap_or_else(|| {
+                readers.push(w);
+                readers.len() - 1
+            })
+        });
+        let mut entries = Vec::new();
+        let rs = readers
+            .iter()
+            .map(|&(back, lay)| {
+                let (g, e) = self.reverse_ir(lay, back, code, rank.filter(|_| lay.th))?;
+                entries.push(e);
+                Some(ir::Reader::new(&g, lay.lanes(), None))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let t = ir::taped(
+            &self.forward_ir(hi, code, rank),
+            hi.lanes(),
+            &rs,
+            keep,
+            which.unwrap_or(0),
+            false,
+        )?;
+        let ((f, p), e) = match which {
+            Some(w) => (t.rev, entries[w]),
+            None => (t.fwd, None),
+        };
+        Some(Tiered::build(f, layout, self.n_in, true, p, e, t.len))
+    }
+
     /// The [`Sweep::Curvature`] or [`Sweep::Gradient`] reverse of `code` (whose folded forward at
     /// `layout` is `first`), its forward prefix, and a rows kernel's table split: `None` off a
     /// first-order layout.
@@ -4331,7 +4443,10 @@ impl ChunkProgram {
         // reverse one more), not its calling convention (#2980).
         let order = match sweep {
             Sweep::TangentRows => layout.order() + 1,
-            Sweep::TangentReverseRows => layout.order() + 2,
+            Sweep::TangentReverseRows | Sweep::TapedRows | Sweep::FromTapeRows => {
+                layout.order() + 2
+            }
+            Sweep::FromTape(_, hi) => hi.order() + 1,
             _ => layout.order() + rev as usize,
         };
         let gate = order.min(GATE_ORDERS - 1);
@@ -4340,6 +4455,14 @@ impl ChunkProgram {
             Some(c) => c.as_slice(),
             None => self.code.as_slice(),
         };
+        if matches!(
+            sweep,
+            Sweep::Taped | Sweep::FromTape(..) | Sweep::TapedRows | Sweep::FromTapeRows
+        ) {
+            let k = self.taped(layout, sweep, code, rank.as_ref());
+            c.insert(key.clone(), k.clone());
+            return k;
+        }
         // A tangent layout's kernel is the base layout's, differentiated forward along its
         // directions (`ir::tangent_packed`).
         let base = layout.base();
@@ -4380,36 +4503,10 @@ impl ChunkProgram {
             c.insert(key.clone(), k.clone());
             return k;
         }
-        if let Some(back) = sweep.taped_back() {
-            // The tape is laid out for the widest sweep that reads it.
-            let built = (layout.tan == 0).then(|| {
-                let one = |s: Sweep| {
-                    let (g, entries) = match s {
-                        Sweep::Reverse => (ir::dedup_calls(&ir::reverse(&f), 0).0, None),
-                        s => self.curved(layout, s, code, &f).map(|(g, _, e)| (g, e))?,
-                    };
-                    let (g, prefix) = ir::shared_first(&g);
-                    Some((g, prefix, entries))
-                };
-                let wide = one(Sweep::widest(layout))?;
-                let pairs = simd::packs(&wide.0, layout.lanes(), true, wide.1);
-                let pairs = pairs.as_ref().map_or(&[][..], |p| &p.members[..]);
-                let h = one(back)?;
-                let t = ir::taped(&f, (&wide.0, wide.1), pairs, (&h.0, h.1))?;
-                Some(if sweep == Sweep::Taped {
-                    Tiered::build(t.fwd, layout, self.n_in, true, 0, None, t.len)
-                } else {
-                    Tiered::build(t.rev, layout, self.n_in, true, t.prefix, h.2, t.len)
-                })
-            });
-            let k = built.flatten();
-            c.insert(key.clone(), k.clone());
-            return k;
-        }
         if matches!(sweep, Sweep::Curvature | Sweep::Gradient) {
             let k = self
                 .curved(layout, sweep, code, &f)
-                .map(|(f, p, entries)| Tiered::build(f, layout, self.n_in, true, p, entries, 0));
+                .map(|(f, p, e)| Tiered::build(f, layout, self.n_in, true, p, e, [0; 2]));
             c.insert(key.clone(), k.clone());
             return k;
         }
@@ -4484,7 +4581,9 @@ impl Interp {
                 Inst::Load { arg, off } => {
                     let (i, lane) = (off as usize / lanes, off as usize % lanes);
                     match arg {
-                        ir::TAPE | ir::TAPE_PAIR => *base.add(off as usize),
+                        _ if let Some(adj) = ir::tape_in_adj(arg, false) => {
+                            *if adj { adjp } else { base }.offset(off as i32 as isize)
+                        }
                         0 => *base.add(slot(i) + lane),
                         2 if lane == 0 => *lits.add(i),
                         2 | 6 => 0.0,
@@ -4524,7 +4623,9 @@ impl Interp {
                     let (j, lane) = (off as usize / lanes, off as usize % lanes);
                     let y = r(v);
                     match arg {
-                        ir::TAPE | ir::TAPE_PAIR => *adjp.add(off as usize) = y,
+                        _ if let Some(adj) = ir::tape_in_adj(arg, true) => {
+                            *if adj { adjp } else { base }.offset(off as i32 as isize) = y
+                        }
                         3 => *base.add(slot(n_in + j) + lane) = y,
                         4 if rev => *adjp.add(slot(j) + lane) = y,
                         // A tangent-rows kernel's output tangents (#2980); no reverse kernel
@@ -4610,17 +4711,9 @@ impl std::ops::Deref for Fns<'_> {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    /// Test switch: keep forwards without a tape, the oracle of a taped one.
-    pub static UNTAPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Taped forwards run again without one for a reverse the tape does not serve.
-    pub static RETAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// The doubles the chunk calls of `fns` keep in a taped forward.
 fn tape_len(fns: &[Kern]) -> usize {
-    fns.iter().map(|k| if let Kern::Chunk(k) = k { k.tape } else { 0 }).sum()
+    fns.iter().map(|k| if let Kern::Chunk(k) = k { k.tape[0] } else { 0 }).sum()
 }
 
 /// A plan step's kernels at one layout.
@@ -5824,8 +5917,8 @@ pub struct Fwd {
     layout: Layout,
     buf: Vec<f64>,
     logs: Vec<CallLog>,
-    /// Every chunk call's tape, in order, when the forward ran [`Sweep::Taped`] kernels.
-    tape: Option<Vec<f64>>,
+    /// Every chunk call's tape, in order ([`Sweep::Taped`]).
+    tape: Vec<f64>,
 }
 
 impl Fwd {
@@ -5838,7 +5931,7 @@ impl Fwd {
 impl Drop for Fwd {
     fn drop(&mut self) {
         give(std::mem::take(&mut self.buf));
-        self.tape.take().map(give);
+        give(std::mem::take(&mut self.tape));
         for lg in self.logs.drain(..) {
             if let CallLog::Ode(lg) = lg {
                 lg.give();
@@ -5932,25 +6025,18 @@ impl Plan {
                         prog.get_ranked(Layout { tan: 1, ..layout }, Sweep::TangentReverse, rank)
                     })
                     .map(Kern::Chunk),
-                Call::Chunk { prog, .. } => prog.get_ranked(layout, sweep, rank).map(Kern::Chunk),
+                Call::Chunk { prog, .. } => {
+                    prog.get_ranked(layout, sweep.of_chunk(layout), rank).map(Kern::Chunk)
+                }
                 Call::Loop { spec, .. }
                     if !rank.is_none_or(|r| spec.sub_plans().iter().all(|p| p.take_rank(r))) =>
                 {
                     None
                 }
                 Call::Loop { spec, .. } => match spec {
-                    // A tangent-rows forward runs an ODE loop's bodies as rows kernels too
-                    // (`ode_loop::run_loop_rows`); its reverse per seed at one tangent.
-                    CallKind::Ode(s) if sweep == Sweep::TangentRows => {
-                        ode_loop::LoopKernels::resolve(s, layout, Sweep::TangentRows, rank)
-                            .map(Kern::Loop)
-                    }
-                    CallKind::Ode(s) if sweep == Sweep::TangentReverseRows => {
-                        ode_loop::LoopKernels::resolve(s, layout, Sweep::TangentReverseRows, rank)
-                            .map(Kern::Loop)
-                    }
                     CallKind::Ode(s) => {
-                        ode_loop::LoopKernels::resolve(s, layout, sweep, rank).map(Kern::Loop)
+                        ode_loop::LoopKernels::resolve(s, layout, sweep.of_body(), rank)
+                            .map(Kern::Loop)
                     }
                     CallKind::Fixed(f) => Some(Kern::Fixed(f.clone())),
                     CallKind::Repeat(r) => Some(Kern::Repeat(r.clone())),
@@ -6013,7 +6099,7 @@ impl Plan {
                             lits.as_ptr(),
                         )
                     };
-                    at += k.tape;
+                    at += k.tape[0];
                     if guard.is_some_and(|g| buf[g as usize * l] != 1.0) {
                         return Some(false);
                     }
@@ -6071,13 +6157,7 @@ impl Plan {
                         return None;
                     }
                     if want && reach::enabled() {
-                        reach::note_run(
-                            layout,
-                            log.w(),
-                            log.steps(),
-                            log.lane_bytes(),
-                            log.bytes(),
-                        );
+                        reach::note_run(layout, l, log.steps(), log.tape_bytes(), log.bytes());
                     }
                     if let Some(lg) = logs.as_deref_mut() {
                         lg.push(CallLog::Ode(log));
@@ -6181,7 +6261,8 @@ impl Plan {
     /// one; taken, so one gradient reads it. Its slots are the ones [`Self::forward_kept`] would
     /// compute (the same chunks over the same inputs), a chunk-only plan having no run logs.
     pub fn adopt(&self, owner: usize, layout: Layout, theta: &[f64], eta: &[f64]) -> Option<Fwd> {
-        if !self.chunky || layout != self.layout {
+        // (A value-layout chunk's reverse reads a tape, which an inner run does not keep.)
+        if !self.chunky || layout != self.layout || layout.lanes() == 1 {
             return None;
         }
         let me = self as *const Plan as usize;
@@ -6197,7 +6278,7 @@ impl Plan {
         let k = t.remove(&owner)?;
         #[cfg(any(test, feature = "test-support"))]
         ADOPTS.with(|c| c.set(c.get() + 1));
-        Some(Fwd { plan: me, layout, buf: k.buf, logs: Vec::new(), tape: None })
+        Some(Fwd { plan: me, layout, buf: k.buf, logs: Vec::new(), tape: Vec::new() })
     }
 
     /// The forward over any `layout`: η's and θ's lanes from `u` and `params` (laid out at
@@ -6460,17 +6541,6 @@ impl Plan {
                     // seed `s`'s tangents of them.
                     let blocks = 1 + seeds;
                     let (wi, wo) = (args.len() * l, outs.len() * l);
-                    let mut inputs = Vec::with_capacity(wi);
-                    let mut tin = Vec::with_capacity(seeds * wi);
-                    for &a in args {
-                        inputs.extend_from_slice(&sh[a as usize * l..(a as usize + 1) * l]);
-                    }
-                    for sd in 0..seeds {
-                        for &a in args {
-                            let o = sd * 2 * need + a as usize * l;
-                            tin.extend_from_slice(&ts[o..o + l]);
-                        }
-                    }
                     let mut out_adj = Vec::with_capacity(blocks * wo);
                     for &o in outs {
                         out_adj.extend_from_slice(
@@ -6483,34 +6553,11 @@ impl Plan {
                             out_adj.extend_from_slice(&ts[at..at + l]);
                         }
                     }
-                    let lgs: Option<Vec<&ode_loop::Log>> = r
-                        .logs
-                        .iter()
-                        .map(|lg| match &lg[li] {
-                            CallLog::Ode(x) => Some(x),
-                            CallLog::Fixed(_) => None,
-                        })
-                        .collect();
-                    let Some(lgs) = lgs else {
-                        if debug() {
-                            eprintln!("kjit: rows reverse: a loop call without its log");
-                        }
+                    let CallLog::Ode(log) = &r.logs[0][li] else {
                         return false;
                     };
                     let mut in_adj = vec![0.0; blocks * wi];
-                    if !ode_loop::run_loop_rev_rows(
-                        spec,
-                        rk,
-                        l,
-                        &inputs,
-                        &tin,
-                        &lgs,
-                        &out_adj,
-                        &mut in_adj,
-                    ) {
-                        if debug() {
-                            eprintln!("kjit: rows reverse: loop reverse failed");
-                        }
+                    if !ode_loop::run_loop_rev(spec, rk, log, blocks, &out_adj, &mut in_adj) {
                         return false;
                     }
                     for (j, &a) in args.iter().enumerate() {
@@ -6759,27 +6806,20 @@ impl Plan {
                     let mut tout = vec![0.0; seeds * w_out];
                     #[cfg(any(test, feature = "test-support"))]
                     note_rows(2);
-                    let mut lgs: Vec<ode_loop::Log> =
-                        (0..seeds).map(|_| ode_loop::Log::take()).collect();
+                    let mut log = ode_loop::Log::take();
                     if !ode_loop::run_loop_rows(
-                        spec,
-                        lk,
-                        l,
-                        &inputs,
-                        &tin,
-                        seeds,
-                        &mut out,
-                        &mut tout,
-                        &mut auto,
-                        Some(&mut lgs),
+                        spec, lk, l, &inputs, &tin, seeds, &mut out, &mut tout, &mut auto, &mut log,
                     ) {
                         return None;
                     }
-                    if let Some(lg) = lgs.first().filter(|_| reach::enabled()) {
-                        reach::note_run(layout, lg.w(), lg.steps(), lg.lane_bytes(), lg.bytes());
+                    if reach::enabled() {
+                        let w = l * (1 + seeds);
+                        reach::note_run(layout, w, log.steps(), log.tape_bytes(), log.bytes());
                     }
-                    for (sd, lg) in lgs.into_iter().enumerate() {
-                        logs[sd].push(CallLog::Ode(lg));
+                    // The one run is every seed's.
+                    let mut log = Some(log);
+                    for lg in logs.iter_mut() {
+                        lg.push(log.take().map_or(CallLog::Fixed(None), CallLog::Ode));
                     }
                     for (j, &o) in outs.iter().enumerate() {
                         let o = o as usize;
@@ -6914,18 +6954,7 @@ impl Plan {
     /// one-hot), kept for reverse passes: `None` when a loop call fails. The guard is not
     /// judged here ([`Self::kept_guard`]).
     pub fn forward_kept(&self, layout: Layout, u: &[f64], params: &[f64]) -> Option<Fwd> {
-        // The value and first-order layouts keep a tape for their reverses; a higher one, of
-        // hundreds of lanes a value, keeps the ODE steps' checkpoints instead (#3078).
-        let first = !layout.th && layout.m == 0 && layout.tan == 0;
-        #[cfg(any(test, feature = "test-support"))]
-        let first = first && !UNTAPED.with(std::cell::Cell::get);
-        self.kept(layout, u, params, first)
-    }
-
-    fn kept(&self, layout: Layout, u: &[f64], params: &[f64], tape: bool) -> Option<Fwd> {
-        let kept = if tape { self.fns(layout, Sweep::Taped) } else { None };
-        let taped = kept.is_some();
-        let fwd = kept.or_else(|| self.fns(layout, Sweep::Forward))?;
+        let fwd = self.fns(layout, Sweep::Taped)?;
         let mut tape = take(tape_len(&fwd));
         let l = layout.lanes();
         let ins = (self.n_eta + self.n_theta) * l;
@@ -6936,13 +6965,7 @@ impl Plan {
         // A failed guard stops the forward early: `buf` started zeroed, so the guard's slot
         // still reads `0` ([`Self::kept_guard`]).
         match self.forward_logged(&fwd, &mut buf, layout, Some(&mut logs), &mut tape) {
-            Some(_) => Some(Fwd {
-                plan: self as *const Plan as usize,
-                layout,
-                buf,
-                logs,
-                tape: taped.then_some(tape),
-            }),
+            Some(_) => Some(Fwd { plan: self as *const Plan as usize, layout, buf, logs, tape }),
             None => {
                 give(buf);
                 give(tape);
@@ -7156,30 +7179,14 @@ impl Plan {
         if !prefix_layout(layout, f.layout) {
             return false;
         }
-        // This plan's own reverse of a taped forward reads the tape; a narrower layout or a cut
-        // evaluates the forward values it reads again.
-        let own = layout == f.layout && f.plan == self as *const Plan as usize;
-        let taped = f.tape.as_ref().filter(|_| own).zip(sweep.from_tape());
-        let taped = taped.and_then(|(t, s)| Some((t, self.fns(layout, s)?)));
-        let (tape, rev) = match taped {
-            Some((t, k)) => (Some(t), k),
-            None => match self.fns(layout, sweep) {
-                Some(k) => (None, k),
-                None => return false,
-            },
+        // The reverse reads what the forward kept; a cut's chunks, which are not the forward's,
+        // evaluate the values they read again from its slots.
+        let own = f.plan == self as *const Plan as usize;
+        let kernels = sweep.from_tape(f.layout).filter(|_| own).unwrap_or(sweep);
+        let Some(rev) = self.fns(layout, kernels) else {
+            return false;
         };
-        if tape.is_none() && f.tape.is_some() && f.logs.iter().any(|g| matches!(g, CallLog::Ode(_)))
-        {
-            // A taped run holds no checkpoint to integrate its steps from again.
-            #[cfg(any(test, feature = "test-support"))]
-            RETAKEN.with(|c| c.set(c.get() + 1));
-            let hl = f.layout.lanes();
-            let (u, p) = f.buf.split_at(self.n_eta * hl);
-            return self.kept(f.layout, u, p, false).is_some_and(|again| {
-                self.sweep_back_from(&again, layout, sweep, seeds, u_bar, p_bar, du_bar)
-            });
-        }
-        let mut at = tape.map_or(0, Vec::len);
+        let mut at = f.tape.len();
         let l = layout.lanes();
         let hl = f.layout.lanes();
         let need = self.n_slots * l;
@@ -7212,10 +7219,10 @@ impl Plan {
                 match (c, k) {
                     (Call::Chunk { idx, lits, .. }, Kern::Chunk(k)) if sweep == Sweep::Gradient => {
                         k.doubled(idx, self.n_slots as u32, &mut table);
-                        at -= k.tape;
-                        let from = match tape {
-                            Some(t) => t[at..at + k.tape].as_ptr() as *mut f64,
-                            None => buf.as_mut_ptr(),
+                        at -= k.tape[0];
+                        let from = match k.tape[0] {
+                            0 => buf.as_mut_ptr(),
+                            n => f.tape[at..at + n].as_ptr() as *mut f64,
                         };
                         // SAFETY: as below, the second block's slots `n_slots` on: `adj` holds
                         // both.
@@ -7240,10 +7247,10 @@ impl Plan {
                             buf.len(),
                             adj.len()
                         );
-                        at -= k.tape;
-                        let from = match tape {
-                            Some(t) => t[at..at + k.tape].as_ptr() as *mut f64,
-                            None => buf.as_mut_ptr(),
+                        at -= k.tape[0];
+                        let from = match k.tape[0] {
+                            0 => buf.as_mut_ptr(),
+                            n => f.tape[at..at + n].as_ptr() as *mut f64,
                         };
                         // SAFETY: as `forward_into`; each seed's `adj` block is laid out like
                         // `buf`. A reverse from the tape only reads it.
@@ -7297,31 +7304,8 @@ impl Plan {
                             }
                         };
                         let ok = match (spec, k, &f.logs[li]) {
-                            (CallKind::Ode(spec), Kern::Loop(rk), CallLog::Ode(lg))
-                                if tape.is_some() =>
-                            {
-                                ode_loop::run_loop_from_tape(
-                                    spec,
-                                    rk,
-                                    l,
-                                    lg,
-                                    seeds,
-                                    &out_adj,
-                                    &mut in_adj,
-                                )
-                            }
                             (CallKind::Ode(spec), Kern::Loop(rk), CallLog::Ode(lg)) => {
-                                ode_loop::run_loop_rev(
-                                    spec,
-                                    rk,
-                                    l,
-                                    &inputs,
-                                    lg,
-                                    hl,
-                                    seeds,
-                                    &out_adj,
-                                    &mut in_adj,
-                                )
+                                ode_loop::run_loop_rev(spec, rk, lg, seeds, &out_adj, &mut in_adj)
                             }
                             _ if sweep == Sweep::Gradient => {
                                 let (o1, o2) = out_adj.split_at(out_adj.len() / 2);
@@ -7830,11 +7814,16 @@ pub fn lower_chunk_opt(
                         };
                         let out = match f.insts[m0 as usize] {
                             Inst::Load { arg, off } => {
-                                let (i, mut lane) = (off as usize / lanes, off as usize % lanes);
+                                let (i, mut lane) =
+                                    (off as usize / lanes, (off as usize % lanes) as i32);
                                 let a = match arg {
-                                    ir::TAPE_PAIR => {
-                                        lane = off as usize;
-                                        base
+                                    _ if let Some(adj) = ir::tape_in_adj(arg, false) => {
+                                        lane = off as i32;
+                                        if adj {
+                                            adjp?
+                                        } else {
+                                            base
+                                        }
                                     }
                                     0 => slot_addr(&mut b, &mut offs, &mut addr, adjp, i, false),
                                     4 => slot_addr(&mut b, &mut offs, &mut addr, adjp, i, true),
@@ -7848,15 +7837,20 @@ pub fn lower_chunk_opt(
                                     ),
                                     _ => return None,
                                 };
-                                Some(b.ins().load(types::F64X2, fl, a, (lane * 8) as i32))
+                                Some(b.ins().load(types::F64X2, fl, a, lane * 8))
                             }
                             Inst::Store { arg, off, .. } => {
-                                let (j, mut lane) = (off as usize / lanes, off as usize % lanes);
+                                let (j, mut lane) =
+                                    (off as usize / lanes, (off as usize % lanes) as i32);
                                 let x = vop(&mut b, &mut v, &mut splats, 0);
                                 let a = match arg {
-                                    ir::TAPE_PAIR => {
-                                        lane = off as usize;
-                                        adjp?
+                                    _ if let Some(adj) = ir::tape_in_adj(arg, true) => {
+                                        lane = off as i32;
+                                        if adj {
+                                            adjp?
+                                        } else {
+                                            base
+                                        }
                                     }
                                     3 => slot_addr(
                                         &mut b,
@@ -7877,7 +7871,7 @@ pub fn lower_chunk_opt(
                                     ),
                                     _ => return None,
                                 };
-                                b.ins().store(fl, x, a, (lane * 8) as i32);
+                                b.ins().store(fl, x, a, lane * 8);
                                 None
                             }
                             Inst::Add(..) => {
@@ -7957,14 +7951,15 @@ pub fn lower_chunk_opt(
                 let r = |x: ir::V| v[x as usize].expect("an operand before its reader");
                 let out = match *inst {
                     Inst::Load { arg, off } => {
-                        let (i, lane) = (off as usize / lanes, off as usize % lanes);
+                        let (i, lane) = (off as usize / lanes, (off as usize % lanes) as i32);
                         match arg {
-                            ir::TAPE | ir::TAPE_PAIR => {
-                                b.ins().load(types::F64, fl, base, off as i32 * 8)
+                            _ if let Some(adj) = ir::tape_in_adj(arg, false) => {
+                                let a = if adj { adjp? } else { base };
+                                b.ins().load(types::F64, fl, a, off as i32 * 8)
                             }
                             0 => {
                                 let a = slot_addr(&mut b, &mut offs, &mut addr, adjp, i, false);
-                                b.ins().load(types::F64, fl, a, (lane * 8) as i32)
+                                b.ins().load(types::F64, fl, a, lane * 8)
                             }
                             // A literal: the pool holds values only; its derivative lanes are zeros
                             // (folded away unless strict, which must still read them as zero).
@@ -7972,12 +7967,12 @@ pub fn lower_chunk_opt(
                             2 => b.ins().f64const(0.0),
                             4 if rev => {
                                 let a = slot_addr(&mut b, &mut offs, &mut addr, adjp, i, true);
-                                b.ins().load(types::F64, fl, a, (lane * 8) as i32)
+                                b.ins().load(types::F64, fl, a, lane * 8)
                             }
                             7 if rev => {
                                 let a =
                                     slot_addr(&mut b, &mut offs, &mut addr, adjp, n_in + i, true);
-                                b.ins().load(types::F64, fl, a, (lane * 8) as i32)
+                                b.ins().load(types::F64, fl, a, lane * 8)
                             }
                             // The literals' adjoints: discarded (read as zero, never stored).
                             6 if rev => b.ins().f64const(0.0),
@@ -7985,11 +7980,11 @@ pub fn lower_chunk_opt(
                         }
                     }
                     Inst::Store { arg, off, v: x } => {
-                        let (j, mut lane) = (off as usize / lanes, off as usize % lanes);
+                        let (j, mut lane) = (off as usize / lanes, (off as usize % lanes) as i32);
                         let a = match arg {
-                            ir::TAPE | ir::TAPE_PAIR => {
-                                lane = off as usize;
-                                adjp
+                            _ if let Some(adj) = ir::tape_in_adj(arg, true) => {
+                                lane = off as i32;
+                                Some(if adj { adjp? } else { base })
                             }
                             3 => {
                                 Some(slot_addr(&mut b, &mut offs, &mut addr, adjp, n_in + j, false))
@@ -8006,7 +8001,7 @@ pub fn lower_chunk_opt(
                             _ => return None,
                         };
                         if let Some(a) = a {
-                            b.ins().store(fl, r(x), a, (lane * 8) as i32);
+                            b.ins().store(fl, r(x), a, lane * 8);
                         }
                         r(x)
                     }

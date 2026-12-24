@@ -150,9 +150,9 @@ impl RefSpec {
             | Sweep::Curvature
             | Sweep::Gradient
             | Sweep::Taped
-            | Sweep::TapeReverse
-            | Sweep::TapeCurvature
-            | Sweep::TapeGradient => return false,
+            | Sweep::FromTape(..)
+            | Sweep::TapedRows
+            | Sweep::FromTapeRows => return false,
         };
         let lb = layout.base_lanes();
         for sd in 0..seeds {

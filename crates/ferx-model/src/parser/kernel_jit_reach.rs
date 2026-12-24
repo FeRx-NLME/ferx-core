@@ -1268,7 +1268,7 @@ mod tests {
         }
     }
 
-    /// The bytes of the saved lanes a logged forward of `rec` keeps at `lay`.
+    /// The bytes a kept forward of `rec` keeps for its reverse at `lay`.
     fn log_lane_bytes(rec: Recording, lay: Layout) -> usize {
         use super::super::CallLog;
         let plan = rec.plan(lay, 2, 0).expect("plans");
@@ -1279,14 +1279,13 @@ mod tests {
             u[k * l + 1 + k] = 1.0;
         }
         let fwd = plan.forward_kept(lay, &u, &[]).expect("runs");
-        fwd.logs.iter().map(|c| if let CallLog::Ode(lg) = c { lg.lane_bytes() } else { 0 }).sum()
+        fwd.logs.iter().map(|c| if let CallLog::Ode(lg) = c { lg.tape_bytes() } else { 0 }).sum()
     }
 
-    /// A log keeps the lanes its readers can read: where a state carries one direction of two,
-    /// the saved slots hold that lane and the value, not every lane. The same fixture's reverse
-    /// replays them bit for bit against the full log (asserted in every replay of a test
-    /// build), and the pruned log is smaller than the unpruned one at the first-order and the
-    /// packed second-order layout. Mutation: a log keeping every lane gives equal bytes.
+    /// A tape holds the lanes that can be nonzero: where a state carries one direction of two, that
+    /// lane and the value, not every lane. The derivatives are the unpruned run's bit for bit and
+    /// the pruned tape is smaller, at the first-order and the packed second-order layout.
+    /// Mutation: a body's kernels folded with every input dense give equal bytes.
     #[test]
     fn a_pruned_run_keeps_only_the_live_lanes_in_its_log() {
         let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);

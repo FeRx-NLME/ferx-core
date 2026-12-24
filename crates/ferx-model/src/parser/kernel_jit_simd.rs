@@ -26,11 +26,11 @@ pub(super) enum Node {
 }
 
 /// A function's packs and the order its nodes are emitted in.
-pub(super) struct Packs {
+pub(in super::super) struct Packs {
     /// Per instruction: its pack and lane, when packed.
     pub(super) of: Vec<Option<(u32, u8)>>,
     /// Each pack's members, lane 0 then lane 1.
-    pub(super) members: Vec<[V; 2]>,
+    pub(in super::super) members: Vec<[V; 2]>,
     /// Every node, in an order that respects each node's operands and memory order; the
     /// nodes of a reverse's forward prefix all come before its seed loop's.
     pub(super) order: Vec<Node>,
@@ -96,14 +96,16 @@ fn mem_class(arg: u8) -> Option<u8> {
         0 | 3 => Some(0),
         4 | 7 => Some(1),
         // Written by a forward alone and read by a reverse alone: never both in one function.
-        ir::TAPE_PAIR => Some(2),
+        a if ir::tape_pair(a) => Some(2),
         _ => None,
     }
 }
 
 /// The packs of `f` (`lanes` lanes per slot; with `rev`, its first `prefix` instructions are
 /// the reverse's forward, the rest its seed loop's body). `None` when nothing packs.
-pub(super) fn packs(f: &ir::Func, lanes: usize, rev: bool, prefix: usize) -> Option<Packs> {
+pub(in super::super) fn packs(
+    f: &ir::Func, lanes: usize, rev: bool, prefix: usize,
+) -> Option<Packs> {
     let insts = &f.insts;
     let n = insts.len();
     // A host call runs on a queue its instructions fill in program order: left scalar.
@@ -161,7 +163,7 @@ pub(super) fn packs(f: &ir::Func, lanes: usize, rev: bool, prefix: usize) -> Opt
     for (arg, off) in keys {
         let lane = off as usize % lanes;
         let first =
-            if arg == ir::TAPE_PAIR { off % 2 == 0 } else { lane % 2 == 1 && lane + 1 < lanes };
+            if ir::tape_pair(arg) { off % 2 == 0 } else { lane % 2 == 1 && lane + 1 < lanes };
         if !first {
             continue;
         }
@@ -233,7 +235,7 @@ pub(super) fn packs(f: &ir::Func, lanes: usize, rev: bool, prefix: usize) -> Opt
     let mut stores: HashMap<(u8, u32), V> = HashMap::new();
     for (at, i) in insts.iter().enumerate() {
         if let Inst::Store { arg, off, .. } = *i {
-            if arg == ir::TAPE_PAIR || (arg == 3 && (!rev || prefix == 0)) || (arg == 4 && rev) {
+            if ir::tape_pair(arg) || (arg == 3 && (!rev || prefix == 0)) || (arg == 4 && rev) {
                 stores.insert((arg, off), at as V);
             }
         }
@@ -242,7 +244,7 @@ pub(super) fn packs(f: &ir::Func, lanes: usize, rev: bool, prefix: usize) -> Opt
     keys.sort_unstable();
     for (arg, off) in keys {
         let straddles =
-            if arg == ir::TAPE_PAIR { off % 2 == 1 } else { off as usize % lanes + 1 >= lanes };
+            if ir::tape_pair(arg) { off % 2 == 1 } else { off as usize % lanes + 1 >= lanes };
         if straddles {
             continue;
         }
