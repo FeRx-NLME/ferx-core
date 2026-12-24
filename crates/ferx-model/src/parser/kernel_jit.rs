@@ -4050,15 +4050,13 @@ pub enum Sweep {
     /// do.
     Curvature,
     /// [`Sweep::Reverse`] and [`Sweep::Curvature`] of one first-order forward in one walk, as
-    /// two seeds: the kernels run both reverses on one recomputed forward
-    /// (`ir::join_reverses`), and an ODE run's log is regenerated once
-    /// ([`Plan::reverse_gradient_from`]).
+    /// two seeds: the kernels run both reverses on one forward (`ir::join_reverses`,
+    /// [`Plan::reverse_gradient_from`]).
     Gradient,
     /// The forward at a base layout and, per seed, its tangent along that seed's input
     /// tangents (#2980): the kernel runs its primal once per call and its tangent once per
     /// seed (`ir::tangent_rows`), each seed's tangents in its own buffer laid out like the
-    /// forward's — the reverse kernels' calling convention, read as tangents. A plan's loop
-    /// calls take their forward at one tangent per seed instead ([`Plan::forward_rows`]).
+    /// forward's — the reverse kernels' calling convention, read as tangents.
     TangentRows,
     /// [`Sweep::TangentRows`]'s reverse: forward over reverse with the adjoint seed every seed
     /// shares, at a base layout (`ir::tangent_reverse_rows`). Values and adjoints run once per
@@ -4322,68 +4320,62 @@ impl ChunkProgram {
         Some((ir::dedup_calls(&g, 0).0, None))
     }
 
-    /// The kernels that share one evaluation of `code` ([`ir::taped`]): the forward over `layout`
-    /// that keeps its tape, or a reverse over `layout` from a tape.
+    /// The kernels that share one evaluation of `code` ([`ir::taped`]), `sweep` over `layout` one
+    /// of them: the forward that keeps its tape and the reverses that read it, each with its
+    /// layout and sweep. `None` where there is no such reverse.
+    #[allow(clippy::type_complexity)]
     fn taped(
         &self, layout: Layout, sweep: Sweep, code: &[Flat], rank: Option<&Rank>,
-    ) -> Option<Arc<Tiered>> {
-        if matches!(sweep, Sweep::TapedRows | Sweep::FromTapeRows) {
+    ) -> Option<Vec<((Layout, Sweep), Option<Arc<Tiered>>)>> {
+        let rows = matches!(sweep, Sweep::TapedRows | Sweep::FromTapeRows);
+        let hi = if let Sweep::FromTape(_, hi) = sweep { hi } else { layout };
+        let f = self.forward_ir(hi, code, rank);
+        let mut keys = vec![(hi, if rows { Sweep::TapedRows } else { Sweep::Taped })];
+        // What the forward keeps its values for, and `sweep`'s own reverse; a rows kernel's table
+        // split.
+        let (mut readers, mut entries) = (Vec::new(), vec![None]);
+        let (f, keep) = if rows {
             let l = layout.lanes();
-            let f = self.forward_ir(layout, code, rank);
             let (g, _, k) = ir::tangent_reverse_rows(&f, self.n_in, l)?;
-            let reader = ir::Reader::new(&ir::dedup_calls(&g, 0).0, l, Some(k * l));
-            let t = ir::taped(&ir::tangent_rows(&f)?.0, l, &[reader], 1, 0, true)?;
-            let ((f, p), entries) =
-                if sweep == Sweep::TapedRows { (t.fwd, None) } else { (t.rev, Some(k)) };
-            return Some(Tiered::build(f, layout, self.n_in, true, p, entries, t.len));
-        }
-        let (want, hi) = match sweep {
-            Sweep::FromTape(back, hi) => (Some((back, layout)), hi),
-            _ => (None, layout),
-        };
-        // What a forward at `hi` keeps its values for, and the kernel's own reverse.
-        let n = hi.n as usize;
-        let first = Layout { m: 0, ..hi };
-        let mut readers = match (hi.tan, hi.th || hi.wide) {
-            (0, false) if n > 0 && first.lanes() == 1 + n => vec![(Back::Gradient, first)],
-            (0, _) => vec![],
-            _ => vec![(Back::TangentReverse, hi)],
-        };
-        if hi != first || readers.is_empty() || hi.tan > 0 {
-            readers.insert(0, (Back::Reverse, hi));
-        }
-        if n > 0 && !hi.wide {
-            readers.push((Back::Reverse, Layout::F64));
-        }
-        let keep = readers.len();
-        let which = want.map(|w| {
-            readers.iter().position(|r| *r == w).unwrap_or_else(|| {
-                readers.push(w);
-                readers.len() - 1
-            })
-        });
-        let mut entries = Vec::new();
-        let rs = readers
-            .iter()
-            .map(|&(back, lay)| {
+            readers.push(ir::Reader::new(&ir::dedup_calls(&g, 0).0, l, Some(k * l)));
+            entries.push(Some(k));
+            keys.push((layout, Sweep::FromTapeRows));
+            (ir::tangent_rows(&f)?.0, 1)
+        } else {
+            let n = hi.n as usize;
+            let first = Layout { m: 0, ..hi };
+            let mut backs = match (hi.tan, hi.th || hi.wide) {
+                (0, false) if n > 0 && first.lanes() == 1 + n => vec![(Back::Gradient, first)],
+                (0, _) => vec![],
+                _ => vec![(Back::TangentReverse, hi)],
+            };
+            if hi != first || backs.is_empty() || hi.tan > 0 {
+                backs.insert(0, (Back::Reverse, hi));
+            }
+            if n > 0 && !hi.wide {
+                backs.push((Back::Reverse, Layout::F64));
+            }
+            let keep = backs.len();
+            if let Sweep::FromTape(back, _) = sweep {
+                if !backs.contains(&(back, layout)) {
+                    backs.push((back, layout));
+                }
+            }
+            for (back, lay) in backs {
                 let (g, e) = self.reverse_ir(lay, back, code, rank.filter(|_| lay.th))?;
+                readers.push(ir::Reader::new(&g, lay.lanes(), None));
                 entries.push(e);
-                Some(ir::Reader::new(&g, lay.lanes(), None))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let t = ir::taped(
-            &self.forward_ir(hi, code, rank),
-            hi.lanes(),
-            &rs,
-            keep,
-            which.unwrap_or(0),
-            false,
-        )?;
-        let ((f, p), e) = match which {
-            Some(w) => (t.rev, entries[w]),
-            None => (t.fwd, None),
+                keys.push((lay, Sweep::FromTape(back, hi)));
+            }
+            (f, keep)
         };
-        Some(Tiered::build(f, layout, self.n_in, true, p, e, t.len))
+        let t = ir::taped(&f, hi.lanes(), &readers, keep, rows);
+        let kernels = std::iter::once(Some(t.fwd)).chain(t.rev).zip(entries).zip(&keys).map(
+            |((k, e), (lay, _))| {
+                k.map(|(f, p)| Tiered::build(f, *lay, self.n_in, true, p, e, t.len))
+            },
+        );
+        Some(keys.iter().copied().zip(kernels.collect::<Vec<_>>()).collect())
     }
 
     /// The [`Sweep::Curvature`] or [`Sweep::Gradient`] reverse of `code` (whose folded forward at
@@ -4430,7 +4422,9 @@ impl ChunkProgram {
     fn get_ranked(&self, layout: Layout, sweep: Sweep, rank: Option<&Rank>) -> Option<Arc<Tiered>> {
         let sweep = sweep.at(layout);
         let rev = sweep.rev();
-        let rank = rank.filter(|_| layout.th).cloned();
+        // A tape's layout is its forward's, direction order and all.
+        let of = if let Sweep::FromTape(_, hi) = sweep { hi } else { layout };
+        let rank = rank.filter(|_| of.th).cloned();
         let key = (layout, sweep, rank);
         let mut c = self.compiled.lock().unwrap();
         if let Some(k) = c.get(&key) {
@@ -4459,9 +4453,12 @@ impl ChunkProgram {
             sweep,
             Sweep::Taped | Sweep::FromTape(..) | Sweep::TapedRows | Sweep::FromTapeRows
         ) {
-            let k = self.taped(layout, sweep, code, rank.as_ref());
-            c.insert(key.clone(), k.clone());
-            return k;
+            for ((lay, s), k) in
+                self.taped(layout, sweep, code, rank.as_ref()).into_iter().flatten()
+            {
+                c.entry((lay, s, rank.clone())).or_insert(k);
+            }
+            return c.entry(key.clone()).or_insert(None).clone();
         }
         // A tangent layout's kernel is the base layout's, differentiated forward along its
         // directions (`ir::tangent_packed`).
@@ -5891,7 +5888,7 @@ fn mat_rows_off() -> bool {
 
 /// A plan's forward along several directions at once, kept for its reverse
 /// ([`Plan::forward_rows`], [`Plan::reverse_rows`]): every slot's values, per seed every slot's
-/// tangents, per seed every loop call's log (#2980).
+/// tangents, and every loop call's log, an ODE run's with the first seed's (#2980).
 pub struct RowsFwd {
     plan: usize,
     layout: Layout,
@@ -6422,8 +6419,8 @@ impl Plan {
     /// shares (#2980, [`Sweep::TangentReverseRows`]): the inputs' adjoints (`u_bar`, `p_bar`:
     /// η's then θ's lanes at the forward's layout) and, per seed, their tangents along that
     /// seed's direction (`ut_bar`, `pt_bar`, seed-major). Each chunk runs the shared reverse once
-    /// and each seed's tangent of it; a loop call runs per seed (forward over reverse at one
-    /// tangent, its own log). `false` where a chunk has no such kernel or a loop call fails.
+    /// and each seed's tangent of it, as an ODE call's bodies do; another loop call runs per
+    /// seed (forward over reverse at one tangent, its own log). `false` where a chunk has no such kernel or a loop call fails.
     #[allow(clippy::too_many_arguments)]
     pub fn reverse_rows(
         &self, r: &RowsFwd, du_bar: &[f64], dut_bar: Option<&[f64]>, u_bar: &mut [f64],

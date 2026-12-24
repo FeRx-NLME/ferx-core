@@ -2970,6 +2970,65 @@ fn every_reverse_a_tape_serves_is_the_forward_derivative() {
     eprintln!("worst reverse vs forward: {worst:.2e}");
 }
 
+/// A run whose tape fills goes on in another leg, and the reverse makes an earlier leg's tape by
+/// running it again (#3078): the adjoints of a run of one leg **bit for bit**, on every stepper
+/// family with rejected steps and in-step read-outs, along one layout and along rows, while the
+/// log holds no more than one step's tape.
+///
+/// Mutations: `Log::retake` not setting a body's clock, or starting from another leg's slots.
+#[test]
+fn a_run_of_many_legs_reverses_bit_for_bit_like_one_of_one() {
+    let _resets = resets_shared();
+    use crate::ode::solver::OdeMethod;
+    for m in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P] {
+        let _rec = begin();
+        let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
+        let y = case_ode_interp(m)(&et);
+        let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
+        let plan = rec.plan(l2(), 2, 0).expect("plans");
+        let no = plan.n_out();
+        let run = |leg: usize| {
+            ode_loop::LEG_AT.with(|c| c.set(leg));
+            let mut bits = Vec::new();
+            let (mut steps, mut tape) = (0, 0);
+            for lay in [Layout::F64, l2()] {
+                let l = lay.lanes();
+                let mut u = vec![0.0; 2 * l];
+                for k in 0..2 {
+                    u[k * l] = [0.9, 0.6][k];
+                    if l > 1 {
+                        u[k * l + 1 + k] = 1.0;
+                    }
+                }
+                let fwd = plan.forward_kept(lay, &u, &[]).expect("runs");
+                for lg in &fwd.logs {
+                    if let CallLog::Ode(lg) = lg {
+                        steps += lg.steps();
+                        tape += lg.tape_bytes();
+                    }
+                }
+                let du: Vec<f64> = (0..no * l).map(|i| (1.0 + 0.7 * i as f64).sin()).collect();
+                let mut g = vec![0.0; 2 * l];
+                assert!(plan.reverse_from(&fwd, lay, 1, &mut g, &mut [], &du));
+                bits.extend(g.iter().map(|x| x.to_bits()));
+            }
+            let tu = [1.0, 0.0, 0.0, 1.0];
+            let rf = plan.forward_rows(Layout::F64, &[0.9, 0.6], &[], &tu, 2).expect("rows run");
+            let du: Vec<f64> = (0..no).map(|i| (1.0 + 0.7 * i as f64).sin()).collect();
+            let (mut g, mut t) = ([0.0; 2], [0.0; 4]);
+            assert!(plan.reverse_rows(&rf, &du, None, &mut g, &mut [], &mut t, &mut []));
+            bits.extend(g.iter().chain(&t).map(|x| x.to_bits()));
+            ode_loop::LEG_AT.with(|c| c.set(usize::MAX));
+            (bits, steps, tape)
+        };
+        let ((one, steps, whole), (many, _, kept)) = (run(usize::MAX), run(1));
+        assert!(steps > 8, "{m:?}: {steps} steps");
+        assert!(one.iter().all(|&b| f64::from_bits(b).is_finite()), "{m:?}");
+        assert_eq!(one, many, "{m:?}");
+        assert!(4 * kept < whole, "{m:?}: {kept} B of {whole} B");
+    }
+}
+
 /// [`release_pool_thread_caches`] run on a pool leaves every one of its workers holding no plan
 /// handle or buffer (#3077). The tighter ODE scope's pool (the covariance step's stencil, the
 /// settle check, the stagnation guard's decrement) is cached for the next caller, and a phase

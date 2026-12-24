@@ -1995,34 +1995,33 @@ impl Reader {
     }
 }
 
-/// A forward and a reverse of it that share one evaluation ([`taped`]), each with the count of
-/// its leading instructions a call's seeds share.
+/// A forward and its reverses that share one evaluation ([`taped`]), each with the count of its
+/// leading instructions a call's seeds share.
 pub(super) struct Taped {
     pub fwd: (Func, usize),
-    pub rev: (Func, usize),
+    /// Per reader; `None` where it reads what the forward does not keep.
+    pub rev: Vec<Option<(Func, usize)>>,
     /// The doubles one call keeps: its own, and per seed of a rows call.
     pub len: [usize; 2],
 }
 
-/// The reverse `readers[which]` of `f` cut where its forward ends: `f` (over `lanes` lanes a
+/// The reverses `readers` of `f` cut where their forward ends: `f` (over `lanes` lanes a
 /// slot) with every forward value the adjoints read stored to the tape, and the adjoints alone,
-/// those values loaded back. A step's reverse is `X̄ᵢ = f_x(Xᵢ)ᵀ k̄ᵢ` at the forward's own stage
+/// those values loaded back: a step's reverse is `X̄ᵢ = f_x(Xᵢ)ᵀ k̄ᵢ` at the forward's own stage
 /// values, so nothing of the forward is evaluated a second time. A constant, a literal and a
 /// condition are made again instead of kept.
 ///
 /// The tape holds what any of the first `keep` `readers` reads, so one forward serves them all:
 /// the narrower sweeps of a wide layout, whose lanes are the leading ones of its slots, as well.
-/// `rows`: `f` is a rows forward ([`tangent_rows`]) and its one reader a rows reverse. `None`
-/// where the reverse reads what none of them keeps.
-pub(super) fn taped(
-    f: &Func, lanes: usize, readers: &[Reader], keep: usize, which: usize, rows: bool,
-) -> Option<Taped> {
+/// `rows`: `f` is a rows forward ([`tangent_rows`]) and its one reader a rows reverse.
+pub(super) fn taped(f: &Func, lanes: usize, readers: &[Reader], keep: usize, rows: bool) -> Taped {
     let lanes = lanes as u32;
     // The keeping readers' forwards, then `f`, then a further reader's: a value more than one
     // holds is there once. A host call is its arguments' values, and is made again where an
     // output of it is first read after another call.
     let mut fwd = Func::new(f.n_args);
-    let mut seen = std::collections::HashMap::<(Inst, usize), V>::new();
+    let mut seen =
+        std::collections::HashMap::<(Inst, usize), V, super::kernel_jit::FxBuild>::default();
     let mut calls: Vec<(Vec<V>, Inst)> = Vec::new();
     let mut last = usize::MAX;
     let mut stores = Vec::new();
@@ -2163,26 +2162,29 @@ pub(super) fn taped(
             }
         }
     }
-    let r = &readers[which];
-    let need = reads(r, &maps[which]);
-    let mut rev = Func::new(r.g.n_args);
-    let mut back = vec![V::MAX; n];
-    for i in (0..n).filter(|&i| need[i]) {
-        back[i] = rev.push(match fwd.insts[i] {
-            Inst::Load { arg: 2, off } => Inst::Load { arg: 2, off: off / lanes * r.lanes },
-            inst if again(i) => remap(inst, |x| back[x as usize]),
-            _ => {
-                let (arg, off) = at[i]?;
-                Inst::Load { arg, off }
-            }
-        });
-    }
-    let shared = rev.insts.len();
-    let mut map: Vec<V> =
-        maps[which].iter().map(|&v| back.get(v as usize).copied().unwrap_or(V::MAX)).collect();
-    for &inst in &r.g.insts[r.prefix..] {
-        map.push(rev.push(remap(inst, |x| map[x as usize])));
-    }
+    let reverse = |r: &Reader, of: &[V]| {
+        let need = reads(r, of);
+        let mut rev = Func::new(r.g.n_args);
+        let mut back = vec![V::MAX; n];
+        for i in (0..n).filter(|&i| need[i]) {
+            back[i] = rev.push(match fwd.insts[i] {
+                Inst::Load { arg: 2, off } => Inst::Load { arg: 2, off: off / lanes * r.lanes },
+                inst if again(i) => remap(inst, |x| back[x as usize]),
+                _ => {
+                    let (arg, off) = at[i]?;
+                    Inst::Load { arg, off }
+                }
+            });
+        }
+        let shared = rev.insts.len();
+        let mut map: Vec<V> =
+            of.iter().map(|&v| back.get(v as usize).copied().unwrap_or(V::MAX)).collect();
+        for &inst in &r.g.insts[r.prefix..] {
+            map.push(rev.push(remap(inst, |x| map[x as usize])));
+        }
+        Some(if rows { split_per_seed(&rev, of_seed) } else { (rev, shared) })
+    };
+    let rev = readers.iter().zip(&maps).map(|(r, of)| reverse(r, of)).collect();
     for (i, a) in at.iter().enumerate() {
         if let Some((arg, off)) = *a {
             stores.push(Inst::Store { arg, off, v: i as V });
@@ -2191,12 +2193,8 @@ pub(super) fn taped(
     for s in stores {
         fwd.push(s);
     }
-    let (fwd, rev) = if rows {
-        (split_per_seed(&fwd, of_seed), split_per_seed(&rev, of_seed))
-    } else {
-        ((fwd, 0), (rev, shared))
-    };
-    Some(Taped { fwd, rev, len: len.map(|l| l as usize) })
+    let fwd = if rows { split_per_seed(&fwd, of_seed) } else { (fwd, 0) };
+    Taped { fwd, rev, len: len.map(|l| l as usize) }
 }
 
 /// The forward `f` differentiated along one direction, laid out for a multi-seed call
