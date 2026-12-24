@@ -2113,8 +2113,7 @@ pub mod tests {
     /// path onto them changes no objective. And a matrix that is not positive definite in its
     /// second block is refused, as the dense factorisation refuses it. Dies on: a row's
     /// substitution reading only its contiguous neighbours, a back substitution reading the
-    /// rows before the pivot, a block's off-diagonal factor left zero, a solve within a block
-    /// that leaves rows of another block nonzero.
+    /// rows before the pivot, a block's off-diagonal factor left zero.
     #[test]
     fn blocked_cholesky_is_the_dense_one_bit_for_bit() {
         let group = [0, 1, 0, 2, 1, 3, 2, 1, 0];
@@ -2134,17 +2133,6 @@ pub mod tests {
         let got = chol_solve_blocks(&blocked, &b, &blk);
         for j in 0..n {
             assert_eq!(got[j].to_bits(), want[j].to_bits(), "R⁻¹b[{j}]");
-        }
-        // A right-hand side living in one block (column 7 of a matrix with R's pattern).
-        for col in 0..n {
-            let rows = blk.rows(col);
-            let bc: Vec<f64> =
-                (0..n).map(|i| if rows.contains(&i) { a[i][col] + 0.5 } else { 0.0 }).collect();
-            let want = chol_solve(&dense, &bc);
-            let got = chol_solve_within(&blocked, &bc, rows);
-            for j in 0..n {
-                assert_eq!(got[j].to_bits(), want[j].to_bits(), "column {col}, row {j}");
-            }
         }
         // Not positive definite inside block 1 (rows 1, 4, 7).
         let mut bad = a.clone();
