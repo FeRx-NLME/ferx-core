@@ -1941,6 +1941,102 @@ pub(super) fn join_reverses(a: &Func, pa: usize, b: &Func, pb: usize, up: u32) -
     (out, prefix)
 }
 
+/// The argument a taped pair ([`taped`]) keeps its values in.
+pub(super) const TAPE: u8 = 8;
+
+/// A forward and its reverse that share one evaluation ([`taped`]).
+pub(super) struct Taped {
+    pub fwd: Func,
+    pub rev: Func,
+    /// The reverse's leading instructions every seed shares: its tape loads.
+    pub prefix: usize,
+    /// The doubles one call keeps.
+    pub len: usize,
+}
+
+/// The reverse `g` of `f` cut where its forward ends (its first `prefix` instructions): `f`
+/// with every forward value the adjoints read stored to [`TAPE`], and the adjoints alone, those
+/// values loaded back. A step's reverse is `X̄ᵢ = f_x(Xᵢ)ᵀ k̄ᵢ` at the forward's own stage values, so
+/// nothing of the forward is evaluated a second time, and every bit is `g`'s. A constant, a
+/// literal and a condition are made again instead of kept. `None` where the adjoints read the
+/// forward's own buffer.
+pub(super) fn taped(f: &Func, g: &Func, prefix: usize) -> Option<Taped> {
+    // `g`'s forward, then `f`'s: the values both hold are there once. A host call's
+    // instructions are tied by order, so the k-th of either is the k-th of the other.
+    let mut fwd = Func::new(g.n_args);
+    let mut seen = std::collections::HashMap::<(Inst, u32), V>::new();
+    let mut maps = [vec![V::MAX; prefix], vec![V::MAX; f.insts.len()]];
+    let mut stores = Vec::new();
+    for (map, insts) in maps.iter_mut().zip([&g.insts[..prefix], &f.insts[..]]) {
+        let mut hosts = 0;
+        for (i, &inst) in insts.iter().enumerate() {
+            let inst = match remap(inst, |x| map[x as usize]) {
+                Inst::Store { arg, off, v } => {
+                    stores.push(Inst::Store { arg, off, v });
+                    continue;
+                }
+                // Commutative to the bit.
+                Inst::Add(x, y) => Inst::Add(x.min(y), x.max(y)),
+                Inst::Mul(x, y) => Inst::Mul(x.min(y), x.max(y)),
+                i => i,
+            };
+            let host = matches!(inst, Inst::HostArg(_) | Inst::Host(_) | Inst::HostOut(_));
+            hosts += host as u32;
+            map[i] =
+                *seen.entry((inst, if host { hosts } else { 0 })).or_insert_with(|| fwd.push(inst));
+        }
+    }
+    let n = fwd.insts.len();
+    let mut cond = vec![false; n];
+    for (i, inst) in fwd.insts.iter().enumerate() {
+        cond[i] = match *inst {
+            Inst::Cmp(..) | Inst::And(..) | Inst::Or(..) => true,
+            Inst::Select(_, a, _) | Inst::StopGrad(a) => cond[a as usize],
+            _ => false,
+        };
+    }
+    let again =
+        |i: usize| cond[i] || matches!(fwd.insts[i], Inst::Const(_) | Inst::Load { arg: 2, .. });
+    let mut need = vec![false; n];
+    for inst in &g.insts[prefix..] {
+        if matches!(*inst, Inst::Load { arg: 0 | 1 | 3, .. } | Inst::Store { arg: 3, .. }) {
+            return None;
+        }
+        let (ops, k) = operands(inst);
+        for &o in ops[..k].iter().filter(|&&o| (o as usize) < prefix) {
+            need[maps[0][o as usize] as usize] = true;
+        }
+    }
+    for i in (0..n).rev().filter(|&i| again(i)) {
+        if need[i] {
+            let (ops, k) = operands(&fwd.insts[i]);
+            ops[..k].iter().for_each(|&o| need[o as usize] = true);
+        }
+    }
+    let mut rev = Func::new(g.n_args);
+    let mut back = vec![V::MAX; n];
+    let mut len = 0;
+    for i in (0..n).filter(|&i| need[i]) {
+        back[i] = rev.push(if again(i) {
+            remap(fwd.insts[i], |x| back[x as usize])
+        } else {
+            stores.push(Inst::Store { arg: TAPE, off: len, v: i as V });
+            len += 1;
+            Inst::Load { arg: TAPE, off: len - 1 }
+        });
+    }
+    let shared = rev.insts.len();
+    let mut map: Vec<V> = maps[0].iter().map(|&v| back[v as usize]).collect();
+    for &inst in &g.insts[prefix..] {
+        let v = rev.push(remap(inst, |x| map[x as usize]));
+        map.push(v);
+    }
+    for s in stores {
+        fwd.push(s);
+    }
+    Some(Taped { fwd, rev, prefix: shared, len: len as usize })
+}
+
 /// The forward `f` differentiated along one direction, laid out for a multi-seed call
 /// (#2980): the tangent of argument `a` is argument `n + a` at the same offsets ([`tangent`]
 /// at `k = 1`), which the reverse kernels' calling convention binds to a per-seed buffer; and

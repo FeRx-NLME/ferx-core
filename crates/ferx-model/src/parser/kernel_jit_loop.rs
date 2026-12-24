@@ -883,6 +883,8 @@ pub struct LoopKernels {
     /// Per body, per variable, the lanes that can be nonzero (`live_lanes`): a log keeps only
     /// those.
     live: Live,
+    /// The bodies are taped forwards ([`super::Sweep::Taped`]).
+    taped: bool,
 }
 
 /// The live lanes of every body's variables, laid out as the bodies are (`LoopKernels::body`).
@@ -1153,7 +1155,8 @@ impl LoopKernels {
             forced: spec.methods.iter().map(|m| m.forced.iter().map(lv).collect()).collect(),
             jumps: spec.jumps.iter().map(lv).collect(),
         };
-        Some(Arc::new(LoopKernels { rhs_f64, methods, forced, sw_f64, jumps, sl, t, live }))
+        let taped = sweep == Sweep::Taped;
+        Some(Arc::new(LoopKernels { rhs_f64, methods, forced, sw_f64, jumps, sl, t, live, taped }))
     }
 }
 
@@ -1170,13 +1173,15 @@ pub enum Entry {
     Ckpt,
     /// Method `m`'s body `kind` (0 start, 1 step, 2 accept, `4 + j` forced step `j`) ran with
     /// carried region `r` current and the clock at `(t, dt)`; or, `kind` 3, jump `m` (#2649).
-    /// Before it, the slots of saves `save..save + n_save` took the lanes logged with them.
+    /// Before it, the slots of saves `save..save + n_save` took the lanes logged with them; in a
+    /// taped run it kept its values from `save` on.
     Body { m: usize, kind: u8, r: u8, t: f64, dt: f64, save: u32, n_save: u32 },
     /// The current state became output point `idx` of the hard (`saveat`) or soft list.
     Point { soft: bool, idx: usize, diverged: bool },
     /// An in-step read-out of method `m`'s continuous extension: component `i` of soft sample
-    /// `idx`, at abscissa `theta` of a step of size `dt` (both constants of the reverse).
-    Interp { m: usize, idx: usize, i: usize, theta: f64, dt: f64 },
+    /// `idx`, at abscissa `theta` of a step of size `dt` (both constants of the reverse), off
+    /// carried region `r`.
+    Interp { m: usize, idx: usize, i: usize, theta: f64, dt: f64, r: u8 },
 }
 
 /// Where a loop run's lanes live: one buffer of slots,
@@ -1305,6 +1310,10 @@ pub struct Log {
     l: usize,
     seeds: usize,
     caps: Vec<f64>,
+    /// What the bodies of a run over taped kernels kept for their reverse ([`run_loop_from_tape`]),
+    /// `tape_len` doubles of it; such a log holds no saves.
+    tape: Vec<f64>,
+    tape_len: usize,
     /// Test builds keep every body's inputs as the log did before #3078, laid out as a replay
     /// regenerates them, and per entry where its block starts: each replay is checked against
     /// it, and [`REPLAY_FROM_FULL`] reverses from it instead.
@@ -1357,6 +1366,7 @@ impl Log {
         self.saves.clear();
         self.at.clear();
         self.vals.clear();
+        self.tape_len = 0;
         #[cfg(any(test, feature = "test-support"))]
         {
             self.full.clear();
@@ -1388,7 +1398,7 @@ impl Log {
     pub(crate) fn bytes(&self) -> usize {
         self.entries.len() * std::mem::size_of::<Entry>()
             + self.saves.len() * 4
-            + (self.vals.len() + self.caps.len()) * 8
+            + (self.vals.len() + self.caps.len() + self.tape_len) * 8
     }
     /// The bytes the log held before #3078: every body's inputs.
     #[cfg(test)]
@@ -1479,6 +1489,7 @@ struct RunState {
 struct LogMark {
     entries: usize,
     saves: usize,
+    tape: usize,
     #[cfg(any(test, feature = "test-support"))]
     full: usize,
 }
@@ -1492,6 +1503,7 @@ impl LoopRun {
             return LogMark {
                 entries: 0,
                 saves: 0,
+                tape: 0,
                 #[cfg(any(test, feature = "test-support"))]
                 full: 0,
             };
@@ -1500,6 +1512,7 @@ impl LoopRun {
         LogMark {
             entries: log.entries.len(),
             saves: log.saves.len(),
+            tape: log.tape_len,
             #[cfg(any(test, feature = "test-support"))]
             full: log.full.len(),
         }
@@ -1521,6 +1534,7 @@ impl LoopRun {
             }
         }
         log.entries.truncate(m.entries);
+        log.tape_len = m.tape;
         if let Some(&o) = log.at.get(m.saves) {
             log.vals.truncate(o);
         }
@@ -1636,12 +1650,35 @@ impl LoopRun {
     fn run(&self, b: &LoopBody, k: &Tiered, table: &[u32], m: usize, kind: u8, r: usize) -> bool {
         let l = self.l;
         let mut buf = self.buf.borrow_mut();
+        // A taped kernel's tape, in the argument a forward does not read.
+        let mut tape = std::ptr::null_mut();
         let logging = {
             let mut st = self.st.borrow_mut();
             let st = &mut *st;
-            if let Some(log) = st.log.as_mut() {
+            let ts = self.sl.t;
+            if self.kern.taped {
+                let log = st.log.as_mut().expect("a taped run keeps its log");
+                let at = log.tape_len;
+                log.tape_len += k.tape;
+                if log.tape.len() < log.tape_len {
+                    log.tape.resize(2 * log.tape_len, 0.0);
+                }
+                tape = log.tape[at..].as_mut_ptr();
+                let (t, dt) = (buf[ts * l], buf[(ts + 1) * l]);
+                log.entries.push(Entry::Body {
+                    m,
+                    kind,
+                    r: r as u8,
+                    t,
+                    dt,
+                    save: at as u32,
+                    n_save: 0,
+                });
+                #[cfg(any(test, feature = "test-support"))]
+                log.full_at.push(usize::MAX);
+                false
+            } else if let Some(log) = st.log.as_mut() {
                 let save = log.saves.len();
-                let ts = self.sl.t;
                 let live = self.kern.live(l, m, kind);
                 for (v, (&s, &read)) in table[..b.n_vars].iter().zip(b.reads.iter()).enumerate() {
                     let s = s as usize;
@@ -1696,7 +1733,7 @@ impl LoopRun {
             self.sl.total
         );
         // SAFETY: every slot in `table` is below `sl.total`, whose `l` lanes each `buf` holds,
-        // laid out as the kernel's layout reads them.
+        // laid out as the kernel's layout reads them; `tape` has room for the kernel's own.
         match self.rows.as_ref() {
             // SAFETY: as above, each seed's block of `tb` laid out like `buf`.
             Some(r) => unsafe {
@@ -1709,9 +1746,7 @@ impl LoopRun {
                     b.lits.as_ptr(),
                 )
             },
-            None => unsafe {
-                k.call(buf.as_mut_ptr(), std::ptr::null_mut(), table.as_ptr(), b.lits.as_ptr())
-            },
+            None => unsafe { k.call(buf.as_mut_ptr(), tape, table.as_ptr(), b.lits.as_ptr()) },
         }
         if logging {
             // An output is known unless it is a copy of a variable a replay does not hold
@@ -1877,7 +1912,7 @@ impl sol::LaneHook for Hook {
         let st = &mut *st;
         let (m, idx) = (st.active_m, st.soft.len() / (n * l));
         if let Some(log) = st.log.as_mut() {
-            log.push(Entry::Interp { m, idx, i, theta, dt });
+            log.push(Entry::Interp { m, idx, i, theta, dt, r: st.active_cur as u8 });
         }
         if st.pend.len() != n * l {
             st.pend.clear();
@@ -2294,23 +2329,14 @@ fn rev_linear_entry(
                 }
             }
         }
-        Entry::Interp { m, idx: k, i, theta, dt } => {
+        Entry::Interp { m, idx: k, i, theta, dt, .. } => {
             let mb = &spec.methods[*m];
             let cl = mb.c * l;
             if cbar.len() != nb * cl {
                 cbar.clear();
                 cbar.resize(nb * cl, 0.0);
             }
-            // The sample is `a_u·u_old[i] + Σ_j a_j·carried[j]`: probe each coefficient.
-            probe.clear();
-            probe.resize(mb.c, 0.0);
-            let a_u = mb.cl.interp(sol::Carried::new(probe, 1), *theta, 1.0, *dt, *i);
-            a_c.clear();
-            for j in 0..mb.c {
-                probe[j] = 1.0;
-                a_c.push(mb.cl.interp(sol::Carried::new(probe, 1), *theta, 0.0, *dt, *i));
-                probe[j] = 0.0;
-            }
+            let a_u = interp_coefs(mb, *theta, *dt, *i, probe, a_c);
             let at = (n_hard + k) * nl + i * l;
             for b in 0..nb {
                 for x in 0..l {
@@ -2324,6 +2350,23 @@ fn rev_linear_entry(
         }
         _ => unreachable!("only the linear entries"),
     }
+}
+
+/// The coefficients of component `i` of method `mb`'s continuous extension, by unit probes: the
+/// sample is `a_u·u_old[i] + Σ_j coef[j]·carried[j]`. Returns `a_u`.
+fn interp_coefs(
+    mb: &MethodBodies, theta: f64, dt: f64, i: usize, probe: &mut Vec<f64>, coef: &mut Vec<f64>,
+) -> f64 {
+    probe.clear();
+    probe.resize(mb.c, 0.0);
+    let a_u = mb.cl.interp(sol::Carried::new(probe, 1), theta, 1.0, dt, i);
+    coef.clear();
+    for j in 0..mb.c {
+        probe[j] = 1.0;
+        coef.push(mb.cl.interp(sol::Carried::new(probe, 1), theta, 0.0, dt, i));
+        probe[j] = 0.0;
+    }
+    a_u
 }
 
 /// A reverse's view of its log's body inputs (#3078): the span between two checkpoints that
@@ -2716,6 +2759,105 @@ pub fn run_loop_rev(
         }
     }
     for b in [ubar, capbar, cbar, base, adj, probe, a_c] {
+        give_buf(b);
+    }
+    true
+}
+
+/// The reverse of a taped run ([`super::Sweep::Taped`]) over `rev`, the bodies' reverses from their
+/// tapes: the discrete adjoint of the steps as they were taken, each body's at the values its
+/// forward kept, so the run is integrated once. The adjoints live in the run's own slots
+/// ([`Slots`]), one block per seed, and each body reads and adds to them in place through the
+/// forward's index table: `du` of its outputs in, its inputs' and captures' out. Everything
+/// else is as [`run_loop_rev`].
+pub fn run_loop_from_tape(
+    spec: &LoopSpec, rev: &LoopKernels, l: usize, log: &Log, seeds: usize, out_adj: &[f64],
+    in_adj: &mut [f64],
+) -> bool {
+    if log.l != l || log.seeds != 0 {
+        return false;
+    }
+    let (sl, nl) = (rev.sl, spec.n * l);
+    let stride = sl.total * l;
+    let mut adj = take_buf();
+    adj.resize(seeds * stride, 0.0);
+    let fill = |adj: &mut [f64], at: usize, slots: usize| {
+        for a in adj.chunks_exact_mut(stride) {
+            a[at * l..(at + slots) * l].fill(0.0);
+        }
+    };
+    let out_w = out_adj.len() / seeds;
+    let n_hard = spec.saveat.len();
+    let (mut probe, mut coef) = (take_buf(), take_buf());
+    for e in log.entries.iter().rev() {
+        match *e {
+            Entry::Point { soft, idx, diverged } => {
+                let at = (if soft { n_hard + idx } else { idx }) * nl;
+                for (a, g) in adj.chunks_exact_mut(stride).zip(out_adj.chunks_exact(out_w)) {
+                    for (x, &g) in a[sl.u * l..][..nl].iter_mut().zip(&g[at..at + nl]) {
+                        *x += if diverged { g * f64::NAN } else { g };
+                    }
+                }
+            }
+            Entry::Interp { m, idx, i, theta, dt, r } => {
+                let mb = &spec.methods[m];
+                let a_u = interp_coefs(mb, theta, dt, i, &mut probe, &mut coef);
+                let (at, c0) = ((n_hard + idx) * nl + i * l, sl.carried[r as usize]);
+                for (a, g) in adj.chunks_exact_mut(stride).zip(out_adj.chunks_exact(out_w)) {
+                    for (x, &g) in g[at..at + l].iter().enumerate() {
+                        a[(sl.u + i) * l + x] += g * a_u;
+                        for (j, &c) in coef.iter().enumerate() {
+                            a[(c0 + j) * l + x] += g * c;
+                        }
+                    }
+                }
+            }
+            // The carried state starts fresh: nothing before it is read through it.
+            Entry::NewStepper { .. } => fill(&mut adj, sl.carried[0], sl.t - sl.carried[0]),
+            Entry::Ckpt => {}
+            Entry::Begin => break,
+            Entry::Body { m, kind, r, save, .. } => {
+                let (b, k, table) = rev.body(spec, m, kind, r as usize);
+                if kind == 3 {
+                    // The state after a jump is the copy of what the jump wrote.
+                    for a in adj.chunks_exact_mut(stride) {
+                        a.copy_within(sl.u * l..sl.u * l + nl, sl.carried[0] * l);
+                    }
+                    fill(&mut adj, sl.u, spec.n);
+                } else {
+                    // The region the body read is dead after it: its adjoints start here.
+                    fill(&mut adj, sl.carried[r as usize], spec.methods[m].c);
+                }
+                let tape = log.tape[save as usize..][..k.tape].as_ptr() as *mut f64;
+                // SAFETY: `table` names slots below `sl.total`, each seed's block of `adj` holds
+                // as many, and the kernel reads `k.tape` doubles of its tape.
+                unsafe {
+                    k.call_seeds(
+                        tape,
+                        adj.as_mut_ptr(),
+                        stride,
+                        seeds,
+                        table.as_ptr(),
+                        b.lits.as_ptr(),
+                    )
+                };
+                match kind {
+                    // An accept writes the state without reading it.
+                    2 => fill(&mut adj, sl.u, spec.n),
+                    3 => fill(&mut adj, sl.carried[0], spec.n),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let in_w = in_adj.len() / seeds;
+    for (a, g) in adj.chunks_exact(stride).zip(in_adj.chunks_exact_mut(in_w)) {
+        let (u, caps) = (&a[sl.u * l..][..nl], &a[sl.caps * l..][..spec.n_caps * l]);
+        for (x, &g) in g.iter_mut().zip(u.iter().chain(caps)) {
+            *x += g;
+        }
+    }
+    for b in [adj, probe, coef] {
         give_buf(b);
     }
     true

@@ -508,9 +508,12 @@ impl MatSpec {
             // The value layout's reverse with a tangent per lane past the value.
             Sweep::Curvature => tables(Layout::F64),
             // Forwards (a tangent-rows forward runs a matrix call at one tangent per seed).
-            Sweep::Forward | Sweep::TangentRows | Sweep::TangentReverseRows | Sweep::Gradient => {
-                return false
-            }
+            Sweep::Forward
+            | Sweep::TangentRows
+            | Sweep::TangentReverseRows
+            | Sweep::Gradient
+            | Sweep::Taped
+            | Sweep::FromTape => return false,
         };
         debug_assert!(in_adj.iter().all(|v| v.to_bits() == 0), "accumulates from +0");
         let lb = if sweep == Sweep::Curvature { 1 } else { layout.base_lanes() };

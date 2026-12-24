@@ -3654,6 +3654,9 @@ pub struct Tiered {
     entries: usize,
     /// Whether this is a rows reverse kernel ([`Self::new_rows`]).
     rows: bool,
+    /// The doubles a call of a taped pair ([`ir::taped`]) keeps; its buffer is the forward's
+    /// `adj` and the reverse's `base`.
+    tape: usize,
     /// Itself, for the compile queue ([`compile_queue`]).
     me: std::sync::Weak<Tiered>,
     /// How a kernel too large for one native frame is cut into segments ([`SegPlan`]), made at
@@ -3718,6 +3721,18 @@ pub const TIER3_MAX_INSTS: usize = 4096;
 
 impl Tiered {
     pub fn new(f: Func, layout: Layout, n_in: usize, rev: bool, prefix: usize) -> Arc<Self> {
+        Self::build(f, layout, n_in, rev, prefix, None, 0)
+    }
+
+    /// [`Self::new`] for a rows reverse kernel splitting its slot table at `entries`.
+    fn new_rows(f: Func, layout: Layout, n_in: usize, prefix: usize, entries: usize) -> Arc<Self> {
+        Self::build(f, layout, n_in, true, prefix, Some(entries), 0)
+    }
+
+    fn build(
+        f: Func, layout: Layout, n_in: usize, rev: bool, prefix: usize, entries: Option<usize>,
+        tape: usize,
+    ) -> Arc<Self> {
         let f = f.into_kernel();
         let n_insts = f.insts.len();
         Arc::new_cyclic(|me| Tiered {
@@ -3735,32 +3750,9 @@ impl Tiered {
             calls: AtomicUsize::new(0),
             tier: std::sync::atomic::AtomicU8::new(0),
             modules: Mutex::new(Vec::new()),
-            entries: 0,
-            rows: false,
-        })
-    }
-
-    /// [`Self::new`] for a rows reverse kernel splitting its slot table at `entries`.
-    fn new_rows(f: Func, layout: Layout, n_in: usize, prefix: usize, entries: usize) -> Arc<Self> {
-        let f = f.into_kernel();
-        let n_insts = f.insts.len();
-        Arc::new_cyclic(|me| Tiered {
-            me: me.clone(),
-            spill: OnceLock::new(),
-            want: std::sync::atomic::AtomicU8::new(0),
-            queued: std::sync::atomic::AtomicBool::new(false),
-            prefix,
-            f: Mutex::new(Some(Arc::new(f))),
-            n_insts,
-            layout,
-            n_in,
-            rev: true,
-            native: std::sync::atomic::AtomicUsize::new(0),
-            calls: AtomicUsize::new(0),
-            tier: std::sync::atomic::AtomicU8::new(0),
-            modules: Mutex::new(Vec::new()),
-            entries,
-            rows: true,
+            entries: entries.unwrap_or(0),
+            rows: entries.is_some(),
+            tape,
         })
     }
 
@@ -4076,6 +4068,11 @@ pub enum Sweep {
     /// call, each seed's tangents once per seed; its calls pass the chunk's slot table doubled
     /// ([`Plan::reverse_rows`]).
     TangentReverseRows,
+    /// [`Sweep::Forward`] keeping what its reverse reads of it, in the reverse kernels' calling
+    /// convention with the tape as the adjoint buffer ([`ir::taped`]).
+    Taped,
+    /// [`Sweep::Reverse`] from that tape, passed as the value buffer.
+    FromTape,
 }
 
 impl Sweep {
@@ -4348,6 +4345,19 @@ impl ChunkProgram {
             c.insert(key.clone(), k.clone());
             return k;
         }
+        if matches!(sweep, Sweep::Taped | Sweep::FromTape) {
+            let g = ir::reverse(&f);
+            let prefix = f.insts.iter().filter(|i| !matches!(i, Inst::Store { .. })).count();
+            let (g, prefix) = ir::dedup_calls(&g, prefix);
+            let pair = (layout.tan == 0).then(|| ir::taped(&f, &g, prefix)).flatten().map(|t| {
+                let k = |f, p| Tiered::build(f, layout, self.n_in, true, p, None, t.len);
+                (k(t.fwd, 0), k(t.rev, t.prefix))
+            });
+            let (a, b) = pair.unzip();
+            c.insert((layout, Sweep::Taped, key.2.clone()), a.clone());
+            c.insert((layout, Sweep::FromTape, key.2.clone()), b.clone());
+            return if sweep == Sweep::Taped { a } else { b };
+        }
         if sweep == Sweep::TangentReverse {
             // The base layout's reverse, differentiated forward along the layout's directions:
             // the adjoint arguments get tangent lanes packed as the values' are, so the
@@ -4419,6 +4429,7 @@ impl Interp {
                 Inst::Load { arg, off } => {
                     let (i, lane) = (off as usize / lanes, off as usize % lanes);
                     match arg {
+                        ir::TAPE => *base.add(off as usize),
                         0 => *base.add(slot(i) + lane),
                         2 if lane == 0 => *lits.add(i),
                         2 | 6 => 0.0,
@@ -4458,6 +4469,7 @@ impl Interp {
                     let (j, lane) = (off as usize / lanes, off as usize % lanes);
                     let y = r(v);
                     match arg {
+                        ir::TAPE => *adjp.add(off as usize) = y,
                         3 => *base.add(slot(n_in + j) + lane) = y,
                         4 if rev => *adjp.add(slot(j) + lane) = y,
                         // A tangent-rows kernel's output tangents (#2980); no reverse kernel
@@ -4541,6 +4553,11 @@ impl std::ops::Deref for Fns<'_> {
             Fns::Own(v) => v,
         }
     }
+}
+
+/// The doubles the chunk calls of `fns` keep in a taped forward.
+fn tape_len(fns: &[Kern]) -> usize {
+    fns.iter().map(|k| if let Kern::Chunk(k) = k { k.tape } else { 0 }).sum()
 }
 
 /// A plan step's kernels at one layout.
@@ -5744,6 +5761,8 @@ pub struct Fwd {
     layout: Layout,
     buf: Vec<f64>,
     logs: Vec<CallLog>,
+    /// Every chunk call's tape, in order, when the forward ran [`Sweep::Taped`] kernels.
+    tape: Option<Vec<f64>>,
 }
 
 impl Fwd {
@@ -5756,6 +5775,7 @@ impl Fwd {
 impl Drop for Fwd {
     fn drop(&mut self) {
         give(std::mem::take(&mut self.buf));
+        self.tape.take().map(give);
         for lg in self.logs.drain(..) {
             if let CallLog::Ode(lg) = lg {
                 lg.give();
@@ -5880,7 +5900,7 @@ impl Plan {
     /// The forward over `layout` into `buf` (`n_slots × lanes`), η and θ already in place:
     /// see [`Self::forward_logged`].
     fn forward_into(&self, fns: &[Kern], buf: &mut [f64], layout: Layout) -> Option<bool> {
-        self.forward_logged(fns, buf, layout, None)
+        self.forward_logged(fns, buf, layout, None, &mut [])
     }
 
     /// [`Self::forward_into`], keeping each loop call's run log when `logs` asks. `None` when
@@ -5889,7 +5909,10 @@ impl Plan {
     /// started zeroed).
     fn forward_logged(
         &self, fns: &[Kern], buf: &mut [f64], layout: Layout, mut logs: Option<&mut Vec<CallLog>>,
+        tape: &mut [f64],
     ) -> Option<bool> {
+        debug_assert_eq!(tape.len(), tape_len(fns));
+        let mut at = 0;
         if let Some(lg) = logs.as_deref_mut() {
             lg.clear();
         }
@@ -5918,9 +5941,16 @@ impl Plan {
                     // SAFETY: every slot in `idx` is below `n_slots`; the kernel reads its
                     // inputs' live lanes and its literals, and writes its outputs' lanes, at
                     // the layout it was built for, which is `buf`'s.
+                    // A taped kernel writes its own `k.tape` doubles of `tape` besides.
                     unsafe {
-                        k.call(buf.as_mut_ptr(), std::ptr::null_mut(), idx.as_ptr(), lits.as_ptr())
+                        k.call(
+                            buf.as_mut_ptr(),
+                            tape.as_mut_ptr().add(at),
+                            idx.as_ptr(),
+                            lits.as_ptr(),
+                        )
                     };
+                    at += k.tape;
                     if guard.is_some_and(|g| buf[g as usize * l] != 1.0) {
                         return Some(false);
                     }
@@ -6104,7 +6134,7 @@ impl Plan {
         let k = t.remove(&owner)?;
         #[cfg(any(test, feature = "test-support"))]
         ADOPTS.with(|c| c.set(c.get() + 1));
-        Some(Fwd { plan: me, layout, buf: k.buf, logs: Vec::new() })
+        Some(Fwd { plan: me, layout, buf: k.buf, logs: Vec::new(), tape: None })
     }
 
     /// The forward over any `layout`: η's and θ's lanes from `u` and `params` (laid out at
@@ -6805,7 +6835,7 @@ impl Plan {
         let mut buf = Buf::new(self.n_slots * l);
         buf[..self.n_eta * l].copy_from_slice(&u[..self.n_eta * l]);
         buf[self.n_eta * l..ins].copy_from_slice(&params[..self.n_theta * l]);
-        self.forward_logged(&fwd, &mut buf, layout, None)?;
+        self.forward_logged(&fwd, &mut buf, layout, None, &mut [])?;
         for (i, &o) in self.outs.iter().enumerate() {
             let o = o as usize * l;
             du[i * l..(i + 1) * l].copy_from_slice(&buf[o..o + l]);
@@ -6821,7 +6851,10 @@ impl Plan {
     /// one-hot), kept for reverse passes: `None` when a loop call fails. The guard is not
     /// judged here ([`Self::kept_guard`]).
     pub fn forward_kept(&self, layout: Layout, u: &[f64], params: &[f64]) -> Option<Fwd> {
-        let fwd = self.fns(layout, Sweep::Forward)?;
+        let kept = if layout.lanes() == 1 { self.fns(layout, Sweep::Taped) } else { None };
+        let taped = kept.is_some();
+        let fwd = kept.or_else(|| self.fns(layout, Sweep::Forward))?;
+        let mut tape = take(tape_len(&fwd));
         let l = layout.lanes();
         let ins = (self.n_eta + self.n_theta) * l;
         let mut buf = take(self.n_slots * l);
@@ -6830,10 +6863,17 @@ impl Plan {
         let mut logs = Vec::new();
         // A failed guard stops the forward early: `buf` started zeroed, so the guard's slot
         // still reads `0` ([`Self::kept_guard`]).
-        match self.forward_logged(&fwd, &mut buf, layout, Some(&mut logs)) {
-            Some(_) => Some(Fwd { plan: self as *const Plan as usize, layout, buf, logs }),
+        match self.forward_logged(&fwd, &mut buf, layout, Some(&mut logs), &mut tape) {
+            Some(_) => Some(Fwd {
+                plan: self as *const Plan as usize,
+                layout,
+                buf,
+                logs,
+                tape: taped.then_some(tape),
+            }),
             None => {
                 give(buf);
+                give(tape);
                 None
             }
         }
@@ -7044,9 +7084,16 @@ impl Plan {
         if !prefix_layout(layout, f.layout) {
             return false;
         }
-        let Some(rev) = self.fns(layout, sweep) else {
+        // This plan's own reverse of a taped forward reads the tape; another sweep, a narrower
+        // layout or a cut evaluates the forward values it reads again.
+        let tape = f.tape.as_ref().filter(|_| {
+            sweep == Sweep::Reverse && layout == f.layout && f.plan == self as *const Plan as usize
+        });
+        let kernels = if tape.is_some() { Sweep::FromTape } else { sweep };
+        let Some(rev) = self.fns(layout, kernels) else {
             return false;
         };
+        let mut at = tape.map_or(0, Vec::len);
         let l = layout.lanes();
         let hl = f.layout.lanes();
         let need = self.n_slots * l;
@@ -7102,11 +7149,16 @@ impl Plan {
                             buf.len(),
                             adj.len()
                         );
+                        at -= k.tape;
+                        let from = match tape {
+                            Some(t) => t[at..at + k.tape].as_ptr() as *mut f64,
+                            None => buf.as_mut_ptr(),
+                        };
                         // SAFETY: as `forward_into`; each seed's `adj` block is laid out like
-                        // `buf`.
+                        // `buf`. A reverse from the tape only reads it.
                         unsafe {
                             k.call_seeds(
-                                buf.as_mut_ptr(),
+                                from,
                                 adj.as_mut_ptr(),
                                 need,
                                 seeds,
@@ -7154,6 +7206,19 @@ impl Plan {
                             }
                         };
                         let ok = match (spec, k, &f.logs[li]) {
+                            (CallKind::Ode(spec), Kern::Loop(rk), CallLog::Ode(lg))
+                                if tape.is_some() =>
+                            {
+                                ode_loop::run_loop_from_tape(
+                                    spec,
+                                    rk,
+                                    l,
+                                    lg,
+                                    seeds,
+                                    &out_adj,
+                                    &mut in_adj,
+                                )
+                            }
                             (CallKind::Ode(spec), Kern::Loop(rk), CallLog::Ode(lg)) => {
                                 ode_loop::run_loop_rev(
                                     spec,
@@ -7795,6 +7860,7 @@ pub fn lower_chunk_opt(
                     Inst::Load { arg, off } => {
                         let (i, lane) = (off as usize / lanes, off as usize % lanes);
                         match arg {
+                            ir::TAPE => b.ins().load(types::F64, fl, base, off as i32 * 8),
                             0 => {
                                 let a = slot_addr(&mut b, &mut offs, &mut addr, adjp, i, false);
                                 b.ins().load(types::F64, fl, a, (lane * 8) as i32)
@@ -7818,8 +7884,12 @@ pub fn lower_chunk_opt(
                         }
                     }
                     Inst::Store { arg, off, v: x } => {
-                        let (j, lane) = (off as usize / lanes, off as usize % lanes);
+                        let (j, mut lane) = (off as usize / lanes, off as usize % lanes);
                         let a = match arg {
+                            ir::TAPE => {
+                                lane = off as usize;
+                                adjp
+                            }
                             3 => {
                                 Some(slot_addr(&mut b, &mut offs, &mut addr, adjp, n_in + j, false))
                             }
