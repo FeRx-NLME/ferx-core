@@ -87,14 +87,30 @@ Both are preconditioned: the mass matrix is the inverse of the chain's running c
 
 `FitResult::saem_gradient_kernel` (and `-fit.yaml`) reports the transitions run and declined, the divergences in the averaging phase, the mean leapfrog steps, the averaging phase's mean acceptance and the median step size; a warning names more than 1 % divergences there, a mean acceptance below 0.6, or a step size at its floor.
 
-Measured against `nonmem` (the automatic stop, 1000 averaging iterations, two chains; gap = importance-sampled −2 log L above the reference):
+Measured at the defaults (automatic stop, 1000 averaging iterations, two chains), 20 seeds, one thread. Gap = FOCE/Laplace −2 log L at the estimates above the best of the 60 fits of that model:
 
-| | `nonmem` | `hmc` |
-|---|---|---|
-| `two_cpt_oral_cov`, 20 seeds at the optimum | 10 (8 in the V1–KA trap) | **20** (none) |
-| pk2_big stand-in, mean gap (5 seeds) | +0.20 (sd 0.19) | **−0.09** (sd 0.11) |
-| `warfarin_iov_saem`, mean gap (5 seeds) | +0.19 (sd 0.14) | **+0.02** (sd 0.01) |
-| CPU per fit, pk2s | 27.3 s | **23.8 s** |
+| | `nonmem` | `hmc` | `mala` |
+|---|---|---|---|
+| `two_cpt_oral_cov`, seeds within 0.5 of the best | 10 (7 more than 5 above) | **20** | **20** |
+| `two_cpt_oral_cov`, mean gap (sd) | +10.7 (15.0) | +0.05 (0.04) | +0.04 (0.03) |
+| `two_cpt_oral_cov`, SAEM time | 1.77 s | **1.09 s** | 1.23 s |
+| `warfarin_iov_saem`, seeds within 0.5 of the best | 17 | **20** | **20** |
+| `warfarin_iov_saem`, mean gap (sd) | +0.32 (0.35) | +0.03 (0.02) | +0.05 (0.03) |
+| `warfarin_iov_saem`, SAEM time | 1.09 s | **0.92 s** | 1.04 s |
+
+#### Precision for the work {#kernel-efficiency}
+
+What a kernel is worth is how precisely the estimates come out for what it costs: the inverse of (variance of the estimates over 40 seeds × instructions), averaged over the parameters on the log scale, with 300 + 300 iterations and relative to `hmc`:
+
+| | `hmc` | `mala` | `nuts` | `nonmem` | `rw` |
+|---|---|---|---|---|---|
+| `two_cpt_oral_cov` | 1 | 0.84 | 0.48 | 0.07 | 0.02 |
+| `warfarin_iov_saem` | 1 | 0.86 | 0.64 | 0.21 | 0.10 |
+| `warfarin_ode` | 1 | 0.95 | 0.91 | 0.84 | 0.32 |
+
+#### Earlier measurements {#kernel-earlier}
+
+These were taken before the gradient came from one backward pass, the step from dual averaging, and the jump from the chain's own draws; the pk2_big stand-in's data set was not kept, so its rows were not repeated.
 
 On `two_cpt_oral_cov` the subjects' posteriors are correlated along the V1–KA direction, which the random walks follow poorly; the drawn ηs then pull Ω and θ toward the trade-off mode. The preset's independence jump (f-SAEM's proposal, or M1 under IOV) ties HMC alone on `two_cpt_oral_cov` and pk2s and is what brings `warfarin_iov_saem` from +0.09 to +0.02. One chain instead of two halves the cost but failed a pk2s seed (+4.6, exploration at its maximum), and a shorter averaging phase loses ~0.02–0.03 per halving on every model while saving little where exploration dominates, so both stay as NONMEM has them. NUTS reaches HMC's quality on `two_cpt_oral_cov` at ~25 % more CPU. MALA (`saem_kernel = mala`, `mala 3, imh 1`) ties HMC: `two_cpt_oral_cov` 20 / 20 seeds at its optimum in 1.9 against 1.8 s, `warfarin_iov_saem` +0.02 in 1.6 against 1.5 s, and the pk2_big stand-in −0.05 against −0.09 (within seed noise) in **21.9 against 26.3 s** (median of five seeds; its exploration stop fires sooner, K1 1640 against 2360). `mala 1` is cheaper still but mixes too little: pk2s +0.37 and `warfarin_iov_saem` +0.21, one seed of five off its optimum on each; `mala 5` costs more for nothing (pk2s 36.6 s). So the preset runs three. An η-only move on the IOV model, κ left to its own random walk, was worse than `nonmem` (+0.50): the joint move matters.
 
@@ -134,7 +150,7 @@ Measured on ferx with these defaults merged onto main (hashed SAEM streams, `mst
 | wiov (5) | +0.82 (sd 0.50) | **+0.14** (sd 0.12) | 540–580 | 1.0 → 2.7 s |
 | two_cpt_oral_cov (20) | 10 / 20 within 0.5 of the optimum, 9 / 20 in the V1–KA trap (> +5) | 7 / 20 within 0.5, 12 / 20 in the trap | 490–890 | 0.8 → 3.1 s |
 
-`two_cpt_oral_cov` ends in a V1–KA trade-off mode on about half the seeds under either schedule; the difference between the two (3 seeds of 20) is within binomial noise, but leans the way two chains' lower per-iteration noise would suggest (less of the wandering that lets a single chain leave the ridge). On the earlier base, one chain against two at the new schedule measured +1.22 → +0.73 on pk2s and +0.42 → +0.11 on wiov.
+With `saem_kernel = nonmem`, `two_cpt_oral_cov` ends in a V1–KA trade-off mode on about half the seeds under either schedule (the default `hmc` does not, see [gradient kernels](#gradient-kernels)); the difference between the two (3 seeds of 20) is within binomial noise, but leans the way two chains' lower per-iteration noise would suggest (less of the wandering that lets a single chain leave the ridge). On the earlier base, one chain against two at the new schedule measured +1.22 → +0.73 on pk2s and +0.42 → +0.11 on wiov.
 
 Fixed exploration lengths, measured with 250 averaging iterations on the stand-in (15 seeds, median gap): 150 → +5.17, 500 → +2.00, 1500 → +1.97; the 100-iteration batch-means rule this replaces, +3.00.
 
