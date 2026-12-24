@@ -2918,6 +2918,78 @@ fn a_checkpointed_ode_log_reverses_bit_for_bit_like_the_full_log() {
     }
 }
 
+/// A reverse that reads the values its forward kept (`ir::taped`) is the reverse that evaluates
+/// them again, **bit for bit**: every sweep a first-order forward serves (one gradient, the
+/// curvature rows, both joined) and the value layout's, on every stepper family with in-step
+/// read-outs, at a loose tolerance whose trial steps are rejected and at two points, and on
+/// straight-line, linear-solve and fixed-point plans. No taped forward is run a second time.
+///
+/// Mutations, each caught here: `LoopRun::rewind` keeping a rejected step's tape or entry; the
+/// carried region not cleared before a body's reverse; a read-out's adjoint put in the other
+/// region; `shared_first` dropped, so that a narrower sweep misses a value (`RETAKEN`).
+#[test]
+fn a_taped_forward_reverses_bit_for_bit_like_an_untaped_one() {
+    let _resets = resets_shared();
+    use crate::ode::solver::OdeMethod;
+    type Case = Box<dyn Fn(&[Tr]) -> Vec<Tr>>;
+    let mut cases: Vec<(String, Case)> = vec![
+        ("expm".into(), Box::new(case_expm)),
+        ("solve".into(), Box::new(case_solve)),
+        ("fixed".into(), Box::new(case_fixed)),
+    ];
+    for m in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P] {
+        cases.push((format!("{m:?}"), Box::new(case_ode_interp(m))));
+    }
+    let l1 = Layout { n: 2, ..Layout::F64 };
+    for (name, f) in &cases {
+        let _rec = begin();
+        let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
+        let y = f(&et);
+        let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
+        let plan = rec.plan(l1, 2, 0).expect("plans");
+        let run = |eta: [f64; 2], untaped: bool| -> Vec<u64> {
+            UNTAPED.with(|c| c.set(untaped));
+            let mut bits = Vec::new();
+            for lay in [Layout::F64, l1] {
+                let l = lay.lanes();
+                let mut u = vec![0.0; 2 * l];
+                for k in 0..2 {
+                    u[k * l] = eta[k];
+                    if l > 1 {
+                        u[k * l + 1 + k] = 1.0;
+                    }
+                }
+                let fwd = plan.forward_kept(lay, &u, &[]).expect("runs");
+                assert_eq!(fwd.tape.is_none(), untaped, "{name}");
+                bits.extend(fwd.buf.iter().map(|x| x.to_bits()));
+                // Two seeds, of two different weights an output.
+                let w = plan.n_out() * l;
+                let du: Vec<f64> = (0..2 * w).map(|i| (1.0 + 0.7 * i as f64).sin()).collect();
+                let mut g = vec![0.0; 4 * l];
+                assert!(plan.reverse_from(&fwd, lay, 2, &mut g, &mut [], &du), "{name}");
+                bits.extend(g.iter().map(|x| x.to_bits()));
+                if l > 1 {
+                    let mut c = vec![0.0; 2 * l];
+                    assert!(plan.reverse_curvature_from(&fwd, &mut c, &mut [], &du[w..]), "{name}");
+                    bits.extend(c.iter().map(|x| x.to_bits()));
+                    let mut j = vec![0.0; 4 * l];
+                    assert!(plan.reverse_gradient_from(&fwd, &mut j, &mut [], &du), "{name}");
+                    bits.extend(j.iter().map(|x| x.to_bits()));
+                }
+            }
+            UNTAPED.with(|c| c.set(false));
+            bits
+        };
+        for eta in [[0.15, -0.1], [0.9, 0.6]] {
+            RETAKEN.with(|c| c.set(0));
+            let (got, want) = (run(eta, false), run(eta, true));
+            assert_eq!(RETAKEN.with(std::cell::Cell::get), 0, "{name}: a forward was run again");
+            assert!(got.iter().all(|&b| f64::from_bits(b).is_finite()), "{name}: finite");
+            assert_eq!(got, want, "{name} at {eta:?}");
+        }
+    }
+}
+
 /// [`release_pool_thread_caches`] run on a pool leaves every one of its workers holding no plan
 /// handle or buffer (#3077). The tighter ODE scope's pool (the covariance step's stencil, the
 /// settle check, the stagnation guard's decrement) is cached for the next caller, and a phase

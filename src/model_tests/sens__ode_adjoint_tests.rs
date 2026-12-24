@@ -15026,7 +15026,7 @@ fn a_rejected_step_with_non_finite_stages_matches_reconverged_fd() {
 fn checkpointed_loop_logs_give_the_full_logs_derivatives_bit_for_bit() {
     use crate::ode::solver::OdeMethod;
     use crate::parser::model_parser::rhs_regcode::kernel_jit::{
-        REPLAYED, REPLAY_FROM_FULL, ROWS_RUNS,
+        REPLAYED, REPLAY_FROM_FULL, ROWS_RUNS, UNTAPED,
     };
     let mm = |method: OdeMethod| {
         let mut model = parse_model_string(MM_ODE).unwrap();
@@ -15082,6 +15082,11 @@ fn checkpointed_loop_logs_give_the_full_logs_derivatives_bit_for_bit() {
         assert!(replayed > 0, "{name}: no body was replayed");
         assert!(rows > 0, "{name}: the covariance bases must take the rows loop");
         assert!(got.iter().all(|&b| f64::from_bits(b).is_finite()), "{name}: finite");
+        // The gradient's own reverses read a tape; without one they replay the checkpoint.
+        UNTAPED.with(|c| c.set(true));
+        let (untaped, _) = run(false);
+        UNTAPED.with(|c| c.set(false));
+        assert_eq!(got, untaped, "{name}: from the tape, and without one");
         assert_eq!(got.len(), want.len());
         for (i, (a, b)) in got.iter().zip(&want).enumerate() {
             assert_eq!(
