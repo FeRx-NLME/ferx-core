@@ -18332,3 +18332,94 @@ fn line_search_returns_the_accepted_probes_solved_modes() {
         });
     assert_eq!((alpha, solved.is_none()), (0.0, true));
 }
+
+/// With several κ per occasion a segment has fewer inputs than its subject has random effects,
+/// and its steps run along the inputs' own directions (`ode_loop::Basis`): the FOCEI packed
+/// gradient of such a subject against the reconverged differences. A nonlinear elimination, a lag time and a switch time a κ moves, an infusion, a
+/// steady-state dose, and a dose into what the occasion before left. The stiff steppers' bodies
+/// are `a_segment_along_its_own_directions_is_the_one_along_the_etas`'s.
+///
+/// Measured worst `|a − fd| / (1 + |fd|)` at `ode_reltol = 1e-10`: 3.2e-6 (`rk45`), 3.7e-6
+/// (`rodas5p`, 100 s of differences, so not run here).
+///
+/// Mutations, each red here: `run_loop_rev` without `Jᵀȳ_η`, without `gather`, or without the
+/// curvature's `expand`; `run_loop` without `expand`.
+#[test]
+fn a_kappa_rich_ode_subjects_gradient_matches_the_reconverged_differences() {
+    use crate::estimation::parameterization::{pack_with_bounds, PackedStart};
+    const MODEL: &str = r#"
+[parameters]
+  theta TVVM(8.0, 0.1, 100.0)
+  theta TVKM(3.0, 0.1, 50.0)
+  theta TVV(20.0, 1.0, 200.0)
+  theta TVKA(1.1, 0.05, 10.0)
+  theta TVLAG(0.4, 0.01, 2.0)
+  theta TVSW(3.2, 0.5, 6.0)
+  omega ETA_VM ~ 0.09
+  omega ETA_V ~ 0.05
+  kappa K_VM ~ 0.04
+  kappa K_KM ~ 0.03
+  kappa K_V ~ 0.02
+  kappa K_KA ~ 0.05
+  kappa K_LAG ~ 0.02
+  kappa K_SW ~ 0.01
+  sigma PROP ~ 0.02
+[individual_parameters]
+  VM = TVVM * exp(ETA_VM + K_VM)
+  KM = TVKM * exp(K_KM)
+  V = TVV * exp(ETA_V + K_V)
+  KA = TVKA * exp(K_KA)
+  LAGTIME = TVLAG * exp(K_LAG)
+  SW = TVSW * exp(K_SW)
+[structural_model]
+  ode(obs_cmt=central, states=[depot, central])
+[odes]
+  IND = if (TAD > SW) 1.4 else 1.0
+  d/dt(depot) = -KA * depot
+  d/dt(central) = KA * depot - IND * VM * (central / V) / (KM + central / V)
+[scaling]
+  obs_scale = V
+[error_model]
+  DV ~ proportional(PROP)
+[fit_options]
+  method = focei
+  iov_column = OCC
+  ode_method = rk45
+  ode_reltol = 1e-10
+  ode_abstol = 1e-12
+"#;
+    // A steady-state oral dose; an infusion into the central state; an oral dose on top.
+    const DATA: &str = "\
+ID,TIME,DV,EVID,AMT,CMT,RATE,II,SS,OCC
+1,0,.,1,60,1,0,12,1,1
+1,1,3.1,0,.,2,.,.,.,1
+1,5,2.0,0,.,2,.,.,.,1
+1,12,.,1,50,2,25,.,.,2
+1,13.5,3.4,0,.,2,.,.,.,2
+1,18,1.2,0,.,2,.,.,.,2
+1,24,.,1,80,1,0,.,.,3
+1,26,3.3,0,.,2,.,.,.,3
+1,30,1.9,0,.,2,.,.,.,3
+";
+    let file = std::env::temp_dir().join(format!("ferx_kappa_rich_{}.csv", std::process::id()));
+    std::fs::write(&file, DATA).expect("writes");
+    let model = crate::parser::model_parser::parse_model_string(MODEL).expect("parses");
+    let pop = crate::read_nonmem_csv(&file, None, Some("OCC")).expect("reads");
+    let _ = std::fs::remove_file(&file);
+    assert!(crate::sens::provider::analytic_outer_gradient_available(&model));
+    let (p, s) = (&model.default_params, &pop.subjects[0]);
+    let PackedStart { packed: x, bounds, .. } = pack_with_bounds(p);
+    use crate::parser::model_parser::rhs_regcode::kernel_jit::OWN_SEGMENTS;
+    OWN_SEGMENTS.with(|c| c.set(0));
+    let (g, stacked, stage) = nested_packed_gradient(&model, s, true, 1e-8);
+    assert!(OWN_SEGMENTS.with(std::cell::Cell::get) > 0, "no segment ran along its own inputs");
+    assert_eq!(stacked.len(), 2 + 3 * 6);
+    let warm = DVector::zeros(stacked.len());
+    let fd = subject_reconverged_fd_gradient(&x, p, &model, s, &warm, &bounds, &stage);
+    assert_eq!(g.len(), fd.len());
+    for (i, (a, f)) in g.iter().zip(&fd).enumerate() {
+        assert!(a.is_finite() && f.is_finite(), "x{i}: {a} vs {f}");
+        let e = (a - f).abs() / (1.0 + f.abs());
+        assert!(e < 2e-5, "x{i} ({}): {a} vs {f}, {e:.1e}", nested_packed_block(p, i));
+    }
+}
