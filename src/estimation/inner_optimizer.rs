@@ -2712,10 +2712,10 @@ fn find_ebe_routed(
 
     // The two cold solves screen the same Sobol starts on the same objective, and a screen
     // descent reads neither solve's incumbent: the first one's descents are handed to the
-    // second through this cell, local to the call, so nothing outlives it (an unwind
-    // included) or reaches another subject.
-    let screen_share: RefCell<Option<Vec<ScreenDescent>>> = RefCell::new(None);
-    let solve = |cold_seed: bool, share: Option<&RefCell<Option<Vec<ScreenDescent>>>>| {
+    // second, with the values both have walked, through this, local to the call, so nothing
+    // outlives it (an unwind included) or reaches another subject.
+    let cold_share = ColdShare::default();
+    let solve = |cold_seed: bool, share: Option<&ColdShare>| {
         find_ebe_solve(
             model,
             subject,
@@ -2754,7 +2754,7 @@ fn find_ebe_routed(
     // policy says it came from a solve.
     let genuinely_warm = policy.is_warm(eta_init);
     let both = !(genuinely_warm || policy.seed == InnerHessianSeed::None);
-    let share = both.then_some(&screen_share);
+    let share = both.then_some(&cold_share);
     let normal = solve(false, share).expect("an unforced solve always returns a result");
     if !both {
         return normal;
@@ -2838,6 +2838,50 @@ fn same_bits(k: &[u64], e: &[f64]) -> bool {
     k.len() == e.len() && k.iter().zip(e).all(|(&b, &x)| b == x.to_bits())
 }
 
+/// The value of every walk a search integrated, by the exact bits of its point: the objective is a
+/// pure function of the point there, so a point met again (a screened start, a probe) is not
+/// integrated again. A walk that kept an unfinished segment or a clamped step is not held: the
+/// finite-difference gradient reads those counters ([`ebe_gradient_fd`]) and must meet them again.
+/// Nor is one that abandoned a timeline: the fit reports how many did.
+/// It goes with the solve, and a full one takes no more.
+#[derive(Default)]
+struct Walked(RefCell<std::collections::HashMap<Vec<u64>, f64>>);
+
+impl Walked {
+    /// A memory bound only: 0.3 MB at 30 random effects.
+    const MAX: usize = 1024;
+
+    /// The value held for `e`, or `walk`'s. A model whose value drives no solver
+    /// ([`crate::stats::likelihood::plan_value_bit_equal`]) is evaluated again for less than
+    /// holding its values costs.
+    fn or_walk(&self, model: &CompiledModel, e: &[f64], walk: impl FnOnce() -> f64) -> f64 {
+        if crate::stats::likelihood::plan_value_bit_equal(model) {
+            return walk();
+        }
+        let key: Vec<u64> = e.iter().map(|x| x.to_bits()).collect();
+        if let Some(&v) = self.0.borrow().get(&key) {
+            return v;
+        }
+        let (v, stats) = crate::ode::solver::with_solver_stats(walk);
+        let mut held = self.0.borrow_mut();
+        let clean = stats.kept_unfinished_segments() == 0
+            && stats.kept_clamped_steps() == 0
+            && stats.abandoned_non_finite_timeline == 0;
+        if clean && held.len() < Self::MAX {
+            held.insert(key, v);
+        }
+        v
+    }
+}
+
+/// What the two cold solves of [`find_ebe_routed`] share.
+#[derive(Default)]
+struct ColdShare {
+    /// The first one's screen descents.
+    screen: RefCell<Option<Vec<ScreenDescent>>>,
+    walked: Walked,
+}
+
 /// One inner solve. `cold_seed = false` is the normal solve: the policy's Hessian seed is
 /// used only on a genuinely warm start. `cold_seed = true` forces the seed onto a cold start,
 /// and returns `None` without solving when the seed declines (a policy without one, not the
@@ -2856,9 +2900,9 @@ fn find_ebe_solve(
     schedule: Option<&pk::event_driven::EventSchedule>,
     policy: InnerSolvePolicy,
     cold_seed: bool,
-    // `find_ebe_impl`'s two cold solves share one screen: the first fills the cell with its
-    // descents, the second takes them. `None`: screen for this solve alone.
-    screen_share: Option<&RefCell<Option<Vec<ScreenDescent>>>>,
+    // `find_ebe_impl`'s two cold solves share one screen, the first filling the cell with its
+    // descents and the second taking them, and their walks. `None`: for this solve alone.
+    share: Option<&ColdShare>,
     // Where a predicted `eta_init` came from ([`find_ebe_cached_from`]).
     predicted_from: Option<PredictedFrom<'_>>,
 ) -> Option<EbeResult> {
@@ -3028,6 +3072,8 @@ fn find_ebe_solve(
     // repeat is worth skipping; a closed form re-walks for less than the lookup costs.
     let best_walk: RefCell<KeptWalks> = RefCell::new(KeptWalks::default());
     let track_walks = model.ode_spec.is_some();
+    let own = Walked::default();
+    let walked = share.map_or(&own, |s| &s.walked);
     let obj = |e: &[f64]| -> f64 {
         if let Some(v) = memo_get(e) {
             return v;
@@ -3038,13 +3084,13 @@ fn find_ebe_solve(
             return v;
         }
         let held = best_walk.borrow().held(e);
-        let v = if let Some(v) = held {
-            v
-        } else {
-            let v = obj_uncached(e);
-            best_walk.borrow_mut().offer(e, v, &pred_recycle.borrow());
-            v
-        };
+        let v = held.unwrap_or_else(|| {
+            walked.or_walk(model, e, || {
+                let v = obj_uncached(e);
+                best_walk.borrow_mut().offer(e, v, &pred_recycle.borrow());
+                v
+            })
+        });
         memo_put(e, v);
         v
     };
@@ -3635,7 +3681,7 @@ fn find_ebe_solve(
         // `inner_screen = 0`, at the price of `N` objective evaluations and up to
         // `SCREEN_MAX_DESCENTS` descents per cold solve.
         if policy.screen > 0 {
-            let shared = screen_share.and_then(|c| c.borrow_mut().take());
+            let shared = share.and_then(|c| c.screen.borrow_mut().take());
             let descents: Vec<ScreenDescent> = match shared {
                 Some(d) => d,
                 None => {
@@ -3655,8 +3701,8 @@ fn find_ebe_solve(
                         metric,
                         &mut known,
                     );
-                    if let Some(c) = screen_share {
-                        *c.borrow_mut() = Some(d.clone());
+                    if let Some(c) = share {
+                        *c.screen.borrow_mut() = Some(d.clone());
                     }
                     d
                 }
@@ -4272,11 +4318,12 @@ fn find_ebe_iov_seeded(
         key.extend(p.iter().map(|x| x.to_bits()));
         m.push((key, v));
     };
+    let walked = Walked::default();
     let obj = |p: &[f64]| -> f64 {
         if let Some(v) = memo_get(p) {
             return v;
         }
-        let v = obj_uncached(p);
+        let v = walked.or_walk(model, p, || obj_uncached(p));
         memo_put(p, v);
         v
     };
@@ -7735,7 +7782,7 @@ pub(super) fn note_mode(known: &mut Vec<Mode>, exit: InnerExit, end: &[f64], nll
 /// The #2013 screen's descents: [`screen_walk`] over [`screen_pool`], each descent one inner
 /// minimisation, which returns a mode of `known` it is on its way to and adds a new one. Each ends
 /// at a mode whatever the solve's incumbent and its metric are, so the two cold solves of
-/// `find_ebe_impl` share them (`find_ebe_solve`'s `screen_share`).
+/// `find_ebe_impl` share them ([`ColdShare`]).
 #[allow(clippy::too_many_arguments)]
 fn screen_descents(
     obj: &dyn Fn(&[f64]) -> f64, agrad: &dyn Fn(&[f64]) -> Vec<f64>,
