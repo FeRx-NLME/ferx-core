@@ -4163,8 +4163,7 @@ pub(crate) fn mixture_mu_ref_means(
 /// `omegas[c]`. `None` for a θ that is FIX, no pair's, or serves no class of any weight.
 pub(crate) fn mixture_mu_shifts<'a>(
     pairs: &[MixtureMuRefPair], theta_fixed: &[bool], resp: &[Vec<f64>],
-    eta_at: impl Fn(usize, usize) -> &'a [f64], omegas: &[&DMatrix<f64>], gamma: f64,
-    room: &[(f64, f64)],
+    eta_at: impl Fn(usize, usize) -> &'a [f64], omegas: &[&DMatrix<f64>], room: &[(f64, f64)],
 ) -> Vec<Option<f64>> {
     let mut means = vec![None; room.len()];
     for pair in pairs {
@@ -4198,7 +4197,7 @@ pub(crate) fn mixture_mu_shifts<'a>(
             ShiftClass { weight, mean, omega, theta }
         })
         .collect();
-    joint_mu_shift(&classes, means, gamma, room)
+    joint_mu_shift(&classes, means, room)
 }
 
 /// Whether the f-SAEM independent-MH kernel ([`crate::estimation::saem_imh`])
@@ -5607,6 +5606,9 @@ pub fn run_saem(
     // reporting, because the estimate then did not come from the group the
     // user configured (#918 review).
     let mut cov_group_skipped = vec![0usize; cov_mu_groups.len()];
+    // Per η of a group, the mean its last solve left (`ShiftClass::mean`): zero under a group
+    // with a free intercept.
+    let mut group_eta_rest = vec![0.0f64; n_eta];
 
     // Per-subject `EventSchedule` cache, built once for the whole fit.
     //
@@ -6712,9 +6714,12 @@ pub fn run_saem(
                 let moving = |t: usize| !init_params.theta_fixed.get(t).copied().unwrap_or(false);
                 let steps = {
                     let n = state.etas.len() as f64;
-                    let mean: Vec<f64> = (0..n_eta)
+                    let mut mean: Vec<f64> = (0..n_eta)
                         .map(|j| state.etas.iter().map(|e| e[j]).sum::<f64>() / n)
                         .collect();
+                    for &e in &cov_group_etas {
+                        mean[e] = group_eta_rest[e];
+                    }
                     let mut means = vec![None; n_theta];
                     let mut theta = vec![None; n_eta];
                     for &(t, e) in mu_ref_pairs.iter().filter(|p| moving(p.0)) {
@@ -6728,7 +6733,7 @@ pub fn run_saem(
                         })
                         .collect();
                     let class = ShiftClass { weight: 1.0, mean, omega: &state.omega_mat, theta };
-                    joint_mu_shift(&[class], means, gamma, &room)
+                    joint_mu_shift(&[class], means, &room)
                 };
                 for &(theta_idx, eta_idx) in &mu_ref_pairs {
                     let Some(step) = steps[theta_idx] else { continue };
@@ -6808,6 +6813,13 @@ pub fn run_saem(
                                 group.solve_exact(population, &input)
                             }
                         };
+                        group.mean_left(
+                            &theta_now,
+                            solved.as_ref().unwrap_or(&theta_now),
+                            population,
+                            &state.etas,
+                            &mut group_eta_rest,
+                        );
                         // Pinning happens below, inside this `Some` arm, so a
                         // skipped group leaves its thetas free for
                         // `theta_sigma_mstep_light` — no freeze, but the run is
@@ -6951,7 +6963,6 @@ pub fn run_saem(
                     &resp,
                     |i, _c| state.etas[i].as_slice(),
                     &omegas,
-                    gamma,
                     &room,
                 );
                 for pair in &mix_mu_ref_pairs {

@@ -61,24 +61,29 @@ fn exact(subjects: &[(usize, f64, f64)], classes: usize, b: f64) -> (Vec<f64>, f
     (means.iter().map(|m| m.0 - slope * (m.1 - b)).collect(), slope)
 }
 
-fn check(method: &str, classes: usize, tvb: &str, tol: f64) {
+/// Short runs: the model is linear in η on the log scale, so the chains mix at once. IMP is
+/// within 1.1e-2 of the maximum here and within 1.1e-4 after 150 iterations.
+fn short(method: &str) -> String {
+    match method {
+        "saem" => "  n_exploration = 60\n  n_convergence = 100\n  saem_ofv = focei\n".to_string(),
+        m => format!("  {m}_iterations = 40\n  {m}_samples = 100\n"),
+    }
+}
+
+fn check(method: &str, classes: usize, tva: &str, tvb: &str, tol: f64) {
     let (subjects, file) = data(classes);
     let (want, slope) = exact(&subjects, classes, HELD_B.ln());
     let (thetas, mixture, a) = match classes {
-        1 => ("  theta TVA1(3.0, 0.01, 100.0)\n", "", "TVA1 * exp(ETA_A)"),
+        1 => (format!("  theta TVA1{tva}\n"), "", "TVA1 * exp(ETA_A)"),
         _ => (
             "  theta TVA1(3.0, 0.01, 500.0)\n  theta TVA2(30.0, 0.01, 500.0)\n  \
-             theta MIXL(0.1, -10.0, 10.0)\n",
+             theta MIXL(0.1, -10.0, 10.0)\n"
+                .to_string(),
             "[mixture]\n  nsub = 2\n  logit(1) = MIXL\n",
             "if (MIXNUM == 1) TVA1 * exp(ETA_A) else TVA2 * exp(ETA_A)",
         ),
     };
-    // Short: linear in η on the log scale, so the chains mix at once.
-    let short = match method {
-        "saem" => "  n_exploration = 60\n  n_convergence = 100\n  saem_ofv = focei\n".to_string(),
-        // IMP is within 1.1e-2 of the maximum here and within 1.1e-4 after 150 iterations.
-        m => format!("  {m}_iterations = 40\n  {m}_samples = 100\n"),
-    };
+    let short = short(method);
     let text = format!(
         "[parameters]\n{thetas}  theta TVB{tvb}\n  \
          block_omega (ETA_A, ETA_B) = [0.1, 0.03, 0.1]\n  sigma ADD ~ 0.1 (sd)\n{mixture}\
@@ -108,39 +113,146 @@ fn check(method: &str, classes: usize, tvb: &str, tol: f64) {
 }
 
 const FIXED: &str = "(6.0, 0.1, 100.0) FIX";
+const WIDE: &str = "(3.0, 0.01, 100.0)";
 const BOUNDED: &str = "(5.5, 0.1, 6.0)";
 
 #[test]
 fn saem_beside_a_fixed_typical_value() {
-    check("saem", 1, FIXED, 0.02);
+    check("saem", 1, WIDE, FIXED, 0.02);
 }
 
 #[test]
 fn saem_beside_a_bounded_typical_value() {
-    check("saem", 1, BOUNDED, 0.02);
+    check("saem", 1, WIDE, BOUNDED, 0.02);
 }
 
 #[test]
 fn imp_beside_a_fixed_typical_value() {
-    check("imp", 1, FIXED, 0.02);
+    check("imp", 1, WIDE, FIXED, 0.02);
 }
 
 #[test]
 fn imp_beside_a_bounded_typical_value() {
-    check("imp", 1, BOUNDED, 0.02);
+    check("imp", 1, WIDE, BOUNDED, 0.02);
 }
 
 #[test]
 fn impmap_beside_a_fixed_typical_value() {
-    check("impmap", 1, FIXED, 0.02);
+    check("impmap", 1, WIDE, FIXED, 0.02);
 }
 
 #[test]
 fn a_saem_mixture_beside_a_fixed_typical_value() {
-    check("saem", 2, FIXED, 0.02);
+    check("saem", 2, WIDE, FIXED, 0.02);
 }
 
 #[test]
 fn an_imp_mixture_beside_a_fixed_typical_value() {
-    check("imp", 2, FIXED, 0.02);
+    check("imp", 2, WIDE, FIXED, 0.02);
+}
+
+/// TVA's own bound lies between its maximum (1.51) and the free effect's own mean (1.83): a step
+/// that meets the bound on the way must come off it.
+#[test]
+fn imp_leaves_a_bound_met_on_the_way() {
+    check("imp", 1, "(1.2, 0.01, 1.65)", FIXED, 0.02);
+}
+
+#[test]
+fn saem_leaves_a_bound_met_on_the_way() {
+    check("saem", 1, "(1.2, 0.01, 1.65)", FIXED, 0.02);
+}
+
+/// `B = TVB·(X/70)^TH·exp(ETA_B)`, a covariate mu-reference group, correlated with the plain
+/// `A = TVA·exp(ETA_A)`. With `TVB` free the maximum has `log TVA` at the mean `log A` record;
+/// with it held, `log TVA` and `TH` maximise the bivariate normal likelihood jointly.
+fn check_group(method: &str, tvb_fixed: bool, tol: f64) {
+    let (subjects, file) = data(1);
+    let x = |i: usize| (50.0 + ((i * 37) % 60) as f64) / 70.0;
+    let rows = std::fs::read_to_string(file.path()).expect("read");
+    let mut with_x = tempfile::Builder::new().suffix(".csv").tempfile().expect("temp file");
+    let mut shifted = Vec::new();
+    for (i, &(_, a, b)) in subjects.iter().enumerate() {
+        shifted.push((a, b + 0.5 * x(i).ln(), x(i).ln()));
+    }
+    for (k, line) in rows.lines().enumerate() {
+        if k == 0 {
+            writeln!(with_x, "{line},X").expect("write");
+            continue;
+        }
+        let f: Vec<f64> = line.split(',').map(|v| v.parse().expect("number")).collect();
+        let xi = x(f[0] as usize - 1);
+        let dv = f[2] + if f[1] >= 10.0 { 0.5 * xi.ln() } else { 0.0 };
+        writeln!(with_x, "{},{},{dv},0,0,{xi}", f[0], f[1], xi = 70.0 * xi).expect("write");
+    }
+    with_x.flush().expect("flush");
+    let n = shifted.len() as f64;
+    // At slope `h`: the maximising `log TVA` and the generalised variance.
+    let at = |h: f64| {
+        let r: Vec<(f64, f64)> =
+            shifted.iter().map(|&(a, b, lx)| (a, b - HELD_B.ln() - h * lx)).collect();
+        let (ma, mr) =
+            (r.iter().map(|v| v.0).sum::<f64>() / n, r.iter().map(|v| v.1).sum::<f64>() / n);
+        let sxy: f64 = r.iter().map(|v| (v.0 - ma) * (v.1 - mr)).sum();
+        let sxx: f64 = r.iter().map(|v| (v.1 - mr).powi(2)).sum();
+        let (slope, saa) = (sxy / sxx, r.iter().map(|v| (v.0 - ma).powi(2)).sum::<f64>());
+        (ma - slope * mr, r.iter().map(|v| v.1 * v.1).sum::<f64>() * (saa - slope * sxy))
+    };
+    let own = shifted.iter().map(|v| v.0).sum::<f64>() / n;
+    let want = if tvb_fixed {
+        let (mut lo, mut hi) = (-5.0f64, 5.0f64);
+        for _ in 0..200 {
+            let (p, q) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+            if at(p).1 < at(q).1 {
+                hi = q;
+            } else {
+                lo = p;
+            }
+        }
+        at(lo).0
+    } else {
+        own
+    };
+    let short = short(method);
+    let fix = if tvb_fixed { " FIX" } else { "" };
+    let text = format!(
+        "[parameters]\n  theta TVA(3.0, 0.01, 100.0)\n  theta TVB(6.0, 0.1, 100.0){fix}\n  \
+         theta TH(0.1, -10.0, 10.0)\n  block_omega (ETA_A, ETA_B) = [0.1, 0.03, 0.1]\n  \
+         sigma ADD ~ 0.1 (sd)\n[covariates]\n  X continuous\n[individual_parameters]\n  \
+         A = TVA * exp(ETA_A)\n  B = TVB * (X / 70)^TH * exp(ETA_B)\n\
+         [structural_model]\n  y = if (TIME < 10) log(A) else log(B)\n\
+         [error_model]\n  DV ~ additive(ADD)\n\
+         [fit_options]\n  method = {method}\n  covariance = false\n{short}"
+    );
+    let parsed = parse_full_model(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let population = ferx_core::read_nonmem_csv(with_x.path(), None, None).expect("well formed");
+    let options = ferx_core::types::FitOptions { verbose: false, ..parsed.fit_options.clone() };
+    let fit = ferx_core::fit(&parsed.model, &population, &parsed.model.default_params, &options)
+        .expect("the fit runs");
+    let got = fit.theta[0].ln();
+    println!("{method}, TVB fixed {tvb_fixed}: got {got:.5} want {want:.5} own {own:.5}");
+    if tvb_fixed {
+        assert!((own - want).abs() > 0.1, "the fixture separates the two: {own}, {want}");
+    }
+    assert!(got.is_finite() && (got - want).abs() < tol, "log TVA {got}, not {want}");
+}
+
+#[test]
+fn imp_beside_a_covariate_group() {
+    check_group("imp", false, 0.02);
+}
+
+#[test]
+fn saem_beside_a_covariate_group() {
+    check_group("saem", false, 0.02);
+}
+
+#[test]
+fn imp_beside_a_covariate_group_with_a_fixed_typical_value() {
+    check_group("imp", true, 0.03);
+}
+
+#[test]
+fn saem_beside_a_covariate_group_with_a_fixed_typical_value() {
+    check_group("saem", true, 0.03);
 }

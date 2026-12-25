@@ -1802,6 +1802,9 @@ fn run_mcem(
     // loop — silence here reads as a converged estimate of a theta that never
     // left its initial value (#918 review).
     let mut cov_group_skipped = vec![0usize; cov_mu_groups.len()];
+    // Per η of a group, the mean its last solve left (`ShiftClass::mean`): zero under a group
+    // with a free intercept.
+    let mut group_eta_rest = vec![0.0f64; n_eta];
 
     // The lowest −2 log L any iteration reached, for `fit()`'s rise check (#2652).
     let mut lowest_iteration_objective: Option<f64> = None;
@@ -2427,8 +2430,13 @@ fn run_mcem(
             let room: Vec<(f64, f64)> = (0..n_theta)
                 .map(|t| (log_theta_lower[t] - log_theta[t], log_theta_upper[t] - log_theta[t]))
                 .collect();
+            for (group, _) in cov_mu_groups.iter().zip(&group_can_step).filter(|(_, &can)| can) {
+                for m in &group.members {
+                    eta_bar[m.eta_idx] = group_eta_rest[m.eta_idx];
+                }
+            }
             let class = ShiftClass { weight: 1.0, mean: eta_bar, omega: &omega_mat, theta };
-            let steps = joint_mu_shift(&[class], means, 1.0, &room);
+            let steps = joint_mu_shift(&[class], means, &room);
             for &(t, e) in &mu_ref_pairs {
                 let Some(step) = steps[t] else { continue };
                 let before = log_theta[t];
@@ -2525,6 +2533,13 @@ fn run_mcem(
                 } else {
                     group.solve_exact(population, &input)
                 };
+                group.mean_left(
+                    &theta_now,
+                    solved.as_ref().unwrap_or(&theta_now),
+                    population,
+                    &eta_means,
+                    &mut group_eta_rest,
+                );
                 // `can_step` cleared this group before the pin, so a `None`
                 // here means the solve became inadmissible partway — the
                 // thetas are pinned and nothing else will move them this
@@ -3553,7 +3568,6 @@ fn run_mcem_mixture(
             &pmix,
             |i, c| draws_by_class[c][i].mean.as_slice(),
             &vec![&omega_mat; draws_by_class.len()],
-            1.0,
             &room,
         );
         // Pin the class-aware mu-ref θ the shift can move: it is their sole owner,
