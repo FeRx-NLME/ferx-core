@@ -6065,8 +6065,18 @@ pub(crate) const UNPROFILED_VERIFY_GAIN: f64 = 3e-5;
 /// (`gradient_run_has_reachable_stops`) and its own noise floor. A mixture takes the
 /// incumbent-seeded legs (#2745), each class's inner solve at the leg tolerance, but not
 /// the [`LegStart`] passes, which score the single-population objective.
-pub(crate) fn unprofiled_verify_applies(algo: nlopt::Algorithm, reachable_stops: bool) -> bool {
-    matches!(algo, nlopt::Algorithm::Lbfgs | nlopt::Algorithm::Slsqp) && !reachable_stops
+///
+/// `fixed_ebe_gradient` ([`serves_fixed_ebe_gradient`]) adds MMA, whose tolerance stop on that
+/// biased gradient is no more a minimum than L-BFGS's.
+pub(crate) fn unprofiled_verify_applies(
+    algo: nlopt::Algorithm, reachable_stops: bool, fixed_ebe_gradient: bool,
+) -> bool {
+    let verified = match algo {
+        nlopt::Algorithm::Lbfgs | nlopt::Algorithm::Slsqp => true,
+        nlopt::Algorithm::Mma => fixed_ebe_gradient,
+        _ => false,
+    };
+    verified && !reachable_stops
 }
 
 /// Does a stop need a verification leg before it may be called converged (#2462)? Every
@@ -6188,6 +6198,21 @@ pub(crate) const UNPROFILED_LEG_SETTLED_PREDICTION: f64 = 1e-10;
 /// prediction: a model the decrement is not formed for runs its leg as before.
 pub(crate) fn leg_settles_on_prediction(predicted_gain: Option<f64>) -> bool {
     predicted_gain.is_some_and(|g| g <= UNPROFILED_LEG_SETTLED_PREDICTION)
+}
+
+/// The options a #2462 verification leg runs at: the fit's own, with the tight inner
+/// tolerance, and the reconverged gradient where the fit's outer gradient holds the EBEs
+/// fixed ([`serves_fixed_ebe_gradient`]). That gradient omits the EBE response, so its zero is
+/// not the objective's: L-BFGS stops where the bias cancels the slope, and a leg on the same
+/// gradient stops there again, gaining nothing, and verifies a point that is no minimum.
+fn verify_leg_options(model: &CompiledModel, options: &FitOptions) -> FitOptions {
+    let reconverge_gradient_interval =
+        if serves_fixed_ebe_gradient(model) { 1 } else { options.reconverge_gradient_interval };
+    FitOptions {
+        inner_tol: options.inner_tol.min(UNPROFILED_VERIFY_INNER_TOL),
+        reconverge_gradient_interval,
+        ..options.clone()
+    }
 }
 
 /// One unprofiled verification leg as the loop judges it (#2462).
@@ -6853,11 +6878,12 @@ fn optimize_nlopt_attempt_probed(
     // objectives at the user's tolerance; `leg_first` is the leg's first feasible
     // objective, for its gain.
     let verify_on = unprofiled_verify_enabled()
-        && unprofiled_verify_applies(algo, gradient_run_has_reachable_stops(options));
-    let leg_options = FitOptions {
-        inner_tol: options.inner_tol.min(UNPROFILED_VERIFY_INNER_TOL),
-        ..options.clone()
-    };
+        && unprofiled_verify_applies(
+            algo,
+            gradient_run_has_reachable_stops(options),
+            serves_fixed_ebe_gradient(model),
+        );
+    let leg_options = verify_leg_options(model, options);
     let in_leg = std::cell::Cell::new(false);
     // The first leg's objective scale (`cap_factor`); later legs see the OFV itself.
     let obj_scale = std::cell::Cell::new(1.0_f64);
@@ -12003,6 +12029,23 @@ fn sens_check_enabled() -> bool {
     std::env::var("FERX_SENS_CHECK").map(|v| v == "1").unwrap_or(false)
 }
 
+/// Whether a model without an exact outer gradient takes the fixed-EBE one in
+/// [`population_gradient`]: no IOV, whose variance components need the EBE response, and no
+/// data term whose curvature moves with η
+/// (`gauss_newton::fixed_ebe_score_drops_ebe_response`, #1778).
+fn fixed_ebe_gradient_allowed(model: &CompiledModel) -> bool {
+    model.n_kappa == 0
+        && !crate::estimation::gauss_newton::fixed_ebe_score_drops_ebe_response(model)
+}
+
+/// Whether [`population_gradient`] serves `model` the fixed-EBE gradient when
+/// `reconverge_gradient_interval` does not ask for the reconverged one: `gradient = fd`, or a
+/// model outside the adjoint's scope, that [`fixed_ebe_gradient_allowed`] lets through.
+fn serves_fixed_ebe_gradient(model: &CompiledModel) -> bool {
+    !crate::sens::provider::analytic_outer_gradient_available(model)
+        && fixed_ebe_gradient_allowed(model)
+}
+
 /// Population gradient dispatcher. IOV models (`n_kappa > 0`) and TTE / discrete
 /// models with η (#1778) use the EBE-reconverging FD gradient — their weakly-identified
 /// variance components / η-dependent data-term curvature need it — and everything else
@@ -12224,10 +12267,7 @@ fn population_gradient_with_agq_evaluation(
     // reconverged path (see focei-slsqp-fixed-ebe-gradient-bias). A TTE / discrete
     // model with η reconverges on every eval: its fixed-EBE score is biased, not just
     // noisy, and stalls every gradient optimizer short of the optimum (#1778).
-    if model.n_kappa > 0
-        || force_reconverge
-        || crate::estimation::gauss_newton::fixed_ebe_score_drops_ebe_response(model)
-    {
+    if force_reconverge || !fixed_ebe_gradient_allowed(model) {
         reconverged_fd_gradient(x, init_params, model, population, ehs, kappas, bounds, options)
     } else {
         ad_population_gradient(
