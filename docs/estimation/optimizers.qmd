@@ -731,7 +731,7 @@ IOV models (`kappa`/`block_kappa`) always reconverge regardless of this setting.
 
 ### A stop on the fixed-EBE gradient is verified on the reconverged one {#fixed-ebe-stop-verified}
 
-Where the omitted term cancels the true slope, the fixed-EBE gradient is zero at a point that is no minimum, and an optimizer stops there. So before `nlopt_lbfgs` (`lbfgs`, `bfgs`), `slsqp` or `mma` may report `converged: true` on that gradient, ferx restarts it from the stop with the reconverged gradient and a tight inner tolerance (the [verification legs](#gradient-stop-verification)). The restart of an `mma` fit runs L-BFGS, because MMA at an optimum does not stop. This applies to FOCE / FOCEI fits with `gradient = fd`, or on a model outside the [exact gradient](#analytic-foce-focei-gradient-analytical-pk-models)'s scope, unless `reconverge_gradient_interval = 1` already reconverges every gradient. A `[mixture]` model is not affected: its finite differences re-solve the modes already. It does not need the covariance step. A fit with the exact gradient keeps it in the restart.
+Where the omitted term cancels the true slope, the fixed-EBE gradient is zero at a point that is no minimum, and an optimizer stops there. So before `nlopt_lbfgs` (`lbfgs`, `bfgs`), `slsqp` or `mma` may report `converged: true` on that gradient, ferx restarts it from the stop with the reconverged gradient and a tight inner tolerance (the [verification legs](#gradient-stop-verification)). The restart of an `mma` fit runs L-BFGS, because MMA at an optimum does not stop. This applies to FOCE / FOCEI fits with `gradient = fd`, or on a model outside the [exact gradient](#analytic-foce-focei-gradient-analytical-pk-models)'s scope, unless `reconverge_gradient_interval = 1` already reconverges every gradient. A `[mixture]` model keeps its own finite differences, which re-solve the modes already. It does not need the covariance step. A fit with the exact gradient keeps it in the restart.
 
 The fit reports `converged: false`, with a warning, when the restart cannot judge the stop:
 
@@ -739,7 +739,7 @@ The fit reports `converged: false`, with a warning, when the restart cannot judg
 - the finite-difference gradient could not be formed for some parameters, because the objective could not be evaluated on either side of the estimate;
 - the stop itself could not be evaluated at the tight tolerance, because too many subjects' EBEs did not converge.
 
-The last two happen mostly on ODE models, where under `gradient = fd` the inner solves use finite differences as well. Such a fit can be far from its optimum. On `mm_oral`, `slsqp` ends 12.6 OFV units above it from the bundled start and up to 192 to 224 from starts 20–40% away, and all of them are reported as not converged. A fit that did reach its optimum can be reported as not converged for the same reasons.
+The last two happen mostly on ODE models, where under `gradient = fd` the inner solves use finite differences as well. Such a fit can be far from its optimum. On `mm_oral`, `slsqp` ends 12.6 OFV units above it from the bundled start and up to 192 to 224 from starts 20–40% away, and all of them are reported as not converged. A fit that did reach its optimum can be reported as not converged for the same reasons. When the stop itself could not be evaluated and the restart ended no lower, the fit keeps the stop.
 
 Before, these fits reported the stall as converged. Measured with `gradient = fd` and `optimizer = nlopt_lbfgs` on the bundled examples (macOS arm64):
 
@@ -750,7 +750,7 @@ Before, these fits reported the stall as converged. Measured with `gradient = fd
 | `two_cpt_oral_cov` | −1176.99 | −1199.33 | −1199.33 |
 | `three_cpt_iv` | −711.33 | −711.86 | −711.86 |
 
-The restart costs `2·n` population re-solves per gradient for `n` free parameters, so these fits are slower than before, and a wide model much slower: `warfarin_dcm`, with 141 network weights, went from 1.4 s to 464 s under `gradient = fd`. That includes `optimizer = auto`, which picks L-BFGS above 64 free parameters. The exact gradient (`gradient = auto`, the default) reaches the same optimum in a fraction of the time: drop `gradient = fd` unless you need it.
+The restart costs `2·n` population re-solves per gradient for `n` free parameters, so these fits are slower than before, and a wide model much slower: `warfarin_dcm`, with 141 network weights, went from 1.4 s to 464 s under `gradient = fd`. That includes `optimizer = auto`, which picks L-BFGS above 64 free parameters. Above that size the fit warns that the restart ran and why it is slow. The exact gradient (`gradient = auto`, the default) reaches the same optimum in a fraction of the time: drop `gradient = fd` unless you need it.
 
 ---
 
