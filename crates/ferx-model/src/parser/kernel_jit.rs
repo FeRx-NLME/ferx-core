@@ -198,6 +198,8 @@ pub struct Rec {
     code: Vec<Flat>,
     n_regs: u32,
     cse: HashMap<Key, u32, FxBuild>,
+    /// `cse`'s entries in the order they came, so in the order of their registers.
+    made: Vec<(Key, u32)>,
     /// Why the recording failed, and whose failure it is ([`FailScope`]).
     failed: Option<(String, FailScope)>,
     /// Whether any register that depends on an input recorded a value that was not finite: the
@@ -423,7 +425,21 @@ impl Rec {
                 self.trace.push((k, d, true));
             }
         }
+        self.share(k, d);
+    }
+    fn share(&mut self, k: Key, d: u32) {
         self.cse.insert(k, d);
+        self.made.push((k, d));
+    }
+    /// Forget what the registers from `n` on hold.
+    fn unshare(&mut self, n: u32) {
+        while let Some((k, d)) = self.made.pop_if(|(_, d)| *d >= n) {
+            self.cse.remove(&k);
+            if k.0 == T_K {
+                self.lits.remove(&d);
+            }
+        }
+        self.vals.truncate(n as usize);
     }
     /// What [`Self::restore`] needs to undo everything recorded after this point.
     fn snapshot(&self) -> Snapshot {
@@ -457,9 +473,7 @@ impl Rec {
         self.nonfinite = s.nonfinite;
         self.trace.truncate(s.trace);
         self.at = s.at;
-        self.cse.retain(|_, d| *d < n);
-        self.lits.retain(|d| *d < n);
-        self.vals.truncate(n as usize);
+        self.unshare(n);
     }
     /// The registers from `n` on were a cut body's, which exist only inside it: nothing outside
     /// may share them, and the next instruction takes the first again. How many there were is a
@@ -470,9 +484,7 @@ impl Rec {
             self.made(k, n);
         }
         self.n_regs = n;
-        self.cse.retain(|_, d| *d < n);
-        self.lits.retain(|d| *d < n);
-        self.vals.truncate(n as usize);
+        self.unshare(n);
         if let Some(o) = self.on_u.as_mut() {
             o.truncate(n as usize);
         }
@@ -760,7 +772,7 @@ impl Tr {
                         r.pool.push(c);
                         r.code.push(Flat::LoadSeed { d, k: idx });
                         r.lits.insert(d);
-                        r.cse.insert(key, d);
+                        r.share(key, d);
                         d
                     }
                 }
