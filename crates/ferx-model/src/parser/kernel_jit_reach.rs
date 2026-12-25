@@ -870,6 +870,98 @@ mod tests {
         }
     }
 
+    /// A recorded segment takes the escalation guard's decision, and its log is the solve that was
+    /// returned: the explicit one, where the stiff one was held at `min_dt` or did not finish. The
+    /// decision against a dual solve's, the saves, an in-step sample and their lanes against a
+    /// recording under that method alone (bit for bit), the reverse of each against its lanes, and
+    /// a run along two directions at once (`forward_rows`, `reverse_rows`) against the lanes.
+    /// Mutations: a second solve that keeps the points of the first (`Hook::begin`); the guard
+    /// blind to a stiff attempt held at `min_dt`.
+    #[test]
+    fn a_recorded_segment_returns_the_solve_the_guard_keeps() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        use crate::ode::solver::OdeMethod;
+        use crate::sens::dual2::Dual2;
+        use crate::sens::num::PkNum;
+        fn solve<T: PkNum>(
+            e: [T; 2], rate: f64, max_steps: usize, method: OdeMethod, record: bool,
+        ) -> (Vec<T>, crate::ode::solver::OdeSolverStats) {
+            let k = |c: f64| T::from_f64(c);
+            let opts = OdeSolverOptions {
+                min_dt: 1e-2,
+                initial_dt: 1e-2,
+                max_steps,
+                method,
+                ..Default::default()
+            };
+            let p = [k(rate) * e[0].exp()];
+            let u0 = [k(1.0) + e[1], k(0.0), k(0.0)];
+            let rhs = |u: &[T], p: &[T], _t: T, du: &mut [T]| {
+                du[0] = u[1] * k(10.0);
+                du[1] = u[0] * k(-10.0);
+                du[2] = (u[0] - u[2]) * p[0];
+            };
+            let (mut auto, mut st) = (OdeAutoSwitchState::default(), Default::default());
+            let (span, hard, soft) = ((0.0, 1.0), [1.0], [0.55]);
+            let (h, s) = if record {
+                T::ode_segment(&rhs, &u0, span, &p, &hard, &soft, &opts, &mut auto)
+                    .expect("records as a loop call")
+            } else {
+                crate::ode::solver::integrate_resolved_g(
+                    &rhs,
+                    &u0,
+                    span,
+                    &p,
+                    &hard,
+                    &soft,
+                    &opts,
+                    Some(&mut st),
+                    &mut auto,
+                )
+            };
+            (h.iter().chain(&s).flat_map(|x| x.u.clone()).collect(), st)
+        }
+        let lay = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let recorded = |rate: f64, max_steps: usize, method: OdeMethod| {
+            FORCE.with(|f| f.set(true));
+            let _rec = begin();
+            let (y, _) = solve([Tr::eta(0, 0.0), Tr::eta(1, 0.0)], rate, max_steps, method, true);
+            end(Some(y.iter().map(|x| x.reg()).collect())).expect("records")
+        };
+        let kept = OdeMethod::Rk45;
+        for (rate, max_steps) in [(60.0, 10_000), (100.0, 10_000), (100.0, 20)] {
+            let at = [Dual2::<2>::var(0.0, 0), Dual2::<2>::var(0.0, 1)];
+            let (_, st) = solve(at, rate, max_steps, OdeMethod::Auto, false);
+            assert_eq!((st.auto_stiff_segments, st.auto_stiff_rejected), (1, 1), "{st:?}");
+            let auto = || recorded(rate, max_steps, OdeMethod::Auto);
+            let (lanes, grads) = lanes_and_grads_at(auto(), lay, 2, &[0.0; 2]);
+            let alone = lanes_and_grads_at(recorded(rate, max_steps, kept), lay, 2, &[0.0; 2]);
+            assert_eq!((&lanes, &grads), (&alone.0, &alone.1), "rate {rate}, {max_steps}");
+            let plan = auto().plan(Layout::F64, 2, 0).expect("plans");
+            let rows =
+                plan.forward_rows(Layout::F64, &[0.0; 2], &[], &[1.0, 0.0, 0.0, 1.0], 2).unwrap();
+            let mut worst = [0.0f64; 3];
+            for (i, w) in lanes.iter().enumerate() {
+                let [a, b] = [0, 1].map(|sd| plan.rows_out(&rows, i, sd));
+                let mut bar = vec![0.0; lanes.len()];
+                bar[i] = 1.0;
+                let (mut ub, mut ut) = ([0.0; 2], [0.0; 4]);
+                assert!(plan.reverse_rows(&rows, &bar, None, &mut ub, &mut [], &mut ut, &mut []));
+                let got = [grads[i][..].to_vec(), vec![a.1[0], b.1[0]], ub.to_vec()];
+                assert_eq!(a.0[0], w[0]);
+                for (at, got) in got.iter().enumerate() {
+                    for (g, w) in got.iter().zip(&w[1..]) {
+                        let gap = (g - w).abs() / (1.0 + w.abs());
+                        assert!(gap.is_finite());
+                        worst[at] = worst[at].max(gap);
+                    }
+                }
+            }
+            eprintln!("rate {rate}, {max_steps}: reverse, rows, their reverse vs lanes {worst:?}");
+            assert!(worst.iter().all(|w| *w < 1e-13), "rate {rate}, {max_steps}: {worst:?}");
+        }
+    }
+
     /// A recorded segment of one, two and three decaying states is the dual solve by the same
     /// method, at its end and at an in-step sample. One state is its own case: every
     /// number a stepper carries, a stiff attempt's verdict too, is then a block of the length
@@ -972,25 +1064,33 @@ mod tests {
     /// feed each other in a ring (its factors fill in, and the declared order, hub first, fills
     /// them whole) swaps nothing at any step. A state that follows another fast and holds it
     /// back (no mass balance: `W` has a positive entry off its diagonal) swaps: that attempt and
-    /// the run's later ones are the pivoting step's.
+    /// the run's later ones are the pivoting step's. So does one that another holds back without
+    /// an answer: no two states depend on each other, and the rows swap all the same.
     ///
     /// Mutations, each red here: `filled` without the fill-in; the swap verdict read as a
-    /// singular matrix (the steps shrink); the pivoting step recorded without the swaps.
+    /// singular matrix (the steps shrink); the pivoting step recorded without the swaps; the
+    /// verdict left to the blocks of states that depend on each other (the last model).
     #[test]
     fn a_stiff_solve_down_the_diagonal_is_the_pivoting_one() {
         let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
         use crate::ode::solver::OdeMethod as M;
-        let record = |method: M, hub: bool, at: [f64; 2], reltol: f64| {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Model {
+            Hub,
+            HeldBack,
+            OneWay,
+        }
+        let record = |method: M, model: Model, at: [f64; 2], reltol: f64| {
             FORCE.with(|f| f.set(true));
             let _rec = begin();
             let (e0, e1) = (Tr::eta(0, at[0]), Tr::eta(1, at[1]));
             let k = |c: f64| Tr::from_f64(c);
             let p = [k(40.0) * e0.exp(), k(3.0) * e1.exp()];
-            let n = if hub { 5 } else { 3 };
+            let n = if model == Model::Hub { 5 } else { 3 };
             let mut u = vec![k(0.0); n];
             u[0] = k(1.0) + k(0.2) * e1;
             let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
-                if hub {
+                if model == Model::Hub {
                     du[0] = -(k(4.0) * p[0] * u[0]) - k(0.3) * u[0] / (k(1.0) + u[0]);
                     for i in 1..5 {
                         let out = p[0] * u[i] * k(1.0 / i as f64);
@@ -999,8 +1099,13 @@ mod tests {
                         du[i] = p[0] * u[0] - out + p[1] * (u[before] - u[i]);
                     }
                 } else {
-                    du[0] = -(k(0.4) * u[1]) - p[1] * u[0];
-                    du[1] = k(100.0) * p[0] * (u[0] - u[1]);
+                    if model == Model::HeldBack {
+                        du[0] = -(k(0.4) * u[1]) - p[1] * u[0];
+                        du[1] = k(100.0) * p[0] * (u[0] - u[1]);
+                    } else {
+                        du[0] = -p[1] * u[0];
+                        du[1] = k(5.0) - p[0] * u[0] - p[1] * u[1];
+                    }
                     du[2] = p[1] * u[0] * u[0] - k(0.5) * u[2];
                 }
             };
@@ -1014,34 +1119,37 @@ mod tests {
         };
         let first = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
         let swapped = || super::super::ode_loop::SWAPPED.with(|c| c.replace([0; 2]));
-        let (mut worst, mut fd_gap) = (0.0f64, 0.0f64);
+        let (mut worst, mut fd_gap) = (0.0f64, [0.0f64; 3]);
         for m in [M::Rosenbrock23, M::Rodas4, M::Rodas5P] {
-            for hub in [true, false] {
+            for model in [Model::Hub, Model::HeldBack, Model::OneWay] {
                 for lay in [first, Layout { m: 3, ..first }] {
                     let run = |dense: bool| {
                         crate::sens::linsolve::DENSE_SOLVE.with(|c| c.set(dense));
-                        let rec = record(m, hub, [0.1, 0.1], 1e-4);
+                        let rec = record(m, model, [0.1, 0.1], 1e-4);
                         crate::sens::linsolve::DENSE_SOLVE.with(|c| c.set(false));
                         swapped();
                         (lanes_and_grads(rec, lay, 2), swapped())
                     };
                     let ((d, none), (b, some)) = (run(true), run(false));
                     assert_eq!(none, [0; 2], "the dense step swaps in its own solve");
-                    assert_eq!(some.map(|n| n > 0), [!hub; 2], "{m:?} hub {hub}: {some:?} swapped");
+                    // The one-way model has no block to swap in.
+                    let takes = [model != Model::Hub, model == Model::HeldBack];
+                    assert_eq!(some.map(|n| n > 0), takes, "{m:?} {model:?}: {some:?} swapped");
                     // The values, and so the steps, are the dense solve's to the bit.
                     for (x, y) in d.0.iter().zip(&b.0) {
-                        assert_eq!(x[0].to_bits(), y[0].to_bits(), "{m:?} hub {hub}");
+                        assert_eq!(x[0].to_bits(), y[0].to_bits(), "{m:?} {model:?}");
                     }
                     let both = d.0.iter().chain(&d.1).flatten();
                     for (x, y) in both.zip(b.0.iter().chain(&b.1).flatten()) {
-                        assert!(x.is_finite() && y.is_finite(), "{m:?} hub {hub}: {x} vs {y}");
+                        assert!(x.is_finite() && y.is_finite(), "{m:?} {model:?}: {x} vs {y}");
                         let gap = (x - y).abs() / (1.0 + x.abs());
                         worst = worst.max(gap); // nan-ok: both finite just above
-                        assert!(gap < 1e-13, "{m:?} hub {hub} {lay:?}: {x} vs {y}");
+                        assert!(gap < 1e-13, "{m:?} {model:?} {lay:?}: {x} vs {y}");
                     }
                 }
                 let h = 1e-4;
-                let at = |e: [f64; 2]| lanes_and_grads_at(record(m, hub, e, 1e-9), first, 2, &e).0;
+                let at =
+                    |e: [f64; 2]| lanes_and_grads_at(record(m, model, e, 1e-9), first, 2, &e).0;
                 let mid = at([0.1, 0.1]);
                 for k in 0..2 {
                     let step = |s: f64| {
@@ -1051,15 +1159,17 @@ mod tests {
                     };
                     for (o, (a, b)) in step(1.0).iter().zip(&step(-1.0)).enumerate() {
                         let (got, want) = (mid[o][1 + k], (a[0] - b[0]) / (2.0 * h));
-                        assert!(got.is_finite() && want.is_finite(), "{m:?} hub {hub} {o},{k}");
-                        fd_gap = fd_gap.max((got - want).abs()); // nan-ok: both finite just above
+                        assert!(got.is_finite() && want.is_finite(), "{m:?} {model:?} {o},{k}");
+                        let gap = &mut fd_gap[model as usize];
+                        *gap = gap.max((got - want).abs()); // nan-ok: both finite just above
                     }
                 }
             }
         }
-        eprintln!("worst against the dense solve {worst:.1e}, against differences {fd_gap:.1e}");
-        // Measured 1.6e-15 and 9.4e-8.
-        assert!(fd_gap < 5e-7, "{fd_gap:.1e}");
+        eprintln!("worst against the dense solve {worst:.1e}, against differences {fd_gap:?}");
+        // Measured 2.9e-15, and 9.4e-8 on the first two models; 9.1e-7 on the last, whose states
+        // move by more: the differences' own error (`reltol / h` is 1e-5 of a state).
+        assert!(fd_gap[0].max(fd_gap[1]) < 5e-7 && fd_gap[2] < 3e-6, "{fd_gap:?}");
     }
 
     /// The derivatives' solves swap rows where a block of states that depend on each other does,

@@ -49,7 +49,8 @@ pub struct LoopBody {
 }
 
 /// A method's step as bodies: `start` and `step`, `[u, carried, t, dt] → carried`, and
-/// `accept`, `[carried] → [carried, u_new]` (the stepper's own accept: RK45's `k7 → k1`).
+/// `accept`, `[carried] → [carried, u_new]` (the stepper's own accept: RK45's `k7 → k1`). Each
+/// writes what is read after it alone (`Reads`).
 pub struct MethodBodies {
     method: OdeMethod,
     /// The carried state's length.
@@ -2832,7 +2833,9 @@ mod tests {
         assert_eq!(m.accept.outs, [0, 1, 18, 19]);
         assert_eq!(m.accept.fresh, [12..14, 16..18]);
         assert_eq!(m.step.fresh, [0..2]);
-        assert!(!m.step.outs.contains(&2), "nothing reads the second stage");
+        // All but the second stage: the error norm, the state and, of the sixth stage's state
+        // (14, 15) alone, the stiffness estimate, which a `NaN` would switch off unseen.
+        assert_eq!(m.step.outs, (0..18).filter(|k| ![2, 3].contains(k)).collect::<Vec<u32>>());
         let soft = segment(2, 0.8, 3.0, &[0.7]);
         assert_eq!(soft.bodies.methods[0].accept.fresh, [0..2, 12..14, 16..18]);
         let k = LoopKernels::resolve(&bare, Layout::F64, Sweep::Taped, None).expect("resolves");
