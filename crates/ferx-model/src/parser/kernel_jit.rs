@@ -2163,16 +2163,30 @@ impl Recording {
 
 /// The folding pass, with `known(arg, off)` saying which loaded lanes are fixed constants.
 pub fn fold_with(src: &Func, known: impl Fn(u8, u32) -> Option<f64>) -> Func {
-    fold_with_prefix(src, 0, known).0
+    fold_with_prefix(src, 0, false, known).0
 }
 
-/// [`fold_with`], and how many instructions `src`'s first `prefix` became.
+/// `src` once nothing differentiates it again, and how many instructions its first `prefix`
+/// became: a stopped value is its operand and `x` less it is zero, so what a recording adds for its
+/// derivatives alone (`linsolve`'s refinement, whose value cancels) leaves the values.
+pub fn settled(src: Func, prefix: usize) -> (Func, usize) {
+    let (f, prefix) = fold_with_prefix(&src, prefix, true, |_, _| None);
+    ir::dedup_calls(f, prefix)
+}
+
+/// [`fold_with`], and how many instructions `src`'s first `prefix` became; `last`: as
+/// [`settled`].
 fn fold_with_prefix(
-    src: &Func, prefix: usize, known: impl Fn(u8, u32) -> Option<f64>,
+    src: &Func, prefix: usize, last: bool, known: impl Fn(u8, u32) -> Option<f64>,
 ) -> (Func, usize) {
     let mut kept = 0;
     let mut out = Func::new(src.n_args);
     let mut map: Vec<ir::V> = Vec::with_capacity(src.insts.len());
+    // A condition kept as a number (`c ? 1 : 0`) and compared with `0` again is the condition, or
+    // its negation: per instruction of `src` whether it is the negation of what `map` says, and
+    // per one of `out` the condition its number stands for.
+    let mut not: Vec<bool> = Vec::with_capacity(src.insts.len());
+    let mut flag: HashMap<ir::V, (ir::V, bool), FxBuild> = HashMap::default();
     let mut konst: Vec<Option<f64>> = Vec::new();
     let mut zero: Option<ir::V> = None;
     let mut one: Option<ir::V> = None;
@@ -2194,6 +2208,22 @@ fn fold_with_prefix(
         v
     };
     for &i in &src.insts {
+        let mut negated = false;
+        // The one instruction a negation is made again for: a use no rule below takes.
+        let (ops, k) = ir::operands(&i);
+        let taken = match i {
+            Inst::Select(..) => 1,
+            Inst::And(a, b) | Inst::Or(a, b) if not[a as usize] && not[b as usize] => 2,
+            _ => 0,
+        };
+        for &x in &ops[taken.min(k)..k] {
+            if std::mem::take(&mut not[x as usize]) {
+                let z = kc(&mut out, &mut konst, 0.0);
+                let o = kc(&mut out, &mut konst, 1.0);
+                let v = push(&mut out, &mut konst, Inst::Select(map[x as usize], o, z));
+                map[x as usize] = push(&mut out, &mut konst, Inst::Cmp(ir::Cc::Eq, v, z));
+            }
+        }
         let m = |x: ir::V| map[x as usize];
         let is = |konst: &Vec<Option<f64>>, x: ir::V, c: f64| konst[x as usize] == Some(c);
         let v = match i {
@@ -2224,9 +2254,14 @@ fn fold_with_prefix(
                 }
             }
             Inst::Sub(a, b) => {
+                // `x − stop(x)` carries a derivative and no value. A model's own `x − x` is not
+                // one: it is `NaN` for a non-finite `x`.
+                let jet = last && matches!(src.insts[b as usize], Inst::StopGrad(_));
                 let (a, b) = (m(a), m(b));
                 if is(&konst, b, 0.0) {
                     a
+                } else if jet && a == b {
+                    kc(&mut out, &mut konst, 0.0)
                 } else if is(&konst, a, 0.0) {
                     push(&mut out, &mut konst, Inst::Neg(b))
                 } else {
@@ -2250,12 +2285,19 @@ fn fold_with_prefix(
                 }
             }
             Inst::Select(c, a, b) => {
-                let (c, a, b) = (m(c), m(a), m(b));
+                let neg = not[c as usize];
+                let (c, a, b) = if neg { (m(c), m(b), m(a)) } else { (m(c), m(a), m(b)) };
                 if a == b || (konst[a as usize].is_some() && konst[a as usize] == konst[b as usize])
                 {
                     a
                 } else {
-                    push(&mut out, &mut konst, Inst::Select(c, a, b))
+                    let v = push(&mut out, &mut konst, Inst::Select(c, a, b));
+                    match (konst[a as usize], konst[b as usize]) {
+                        (Some(1.0), Some(0.0)) => _ = flag.insert(v, (c, false)),
+                        (Some(0.0), Some(1.0)) => _ = flag.insert(v, (c, true)),
+                        _ => {}
+                    }
+                    v
                 }
             }
             Inst::Abs(a) => push(&mut out, &mut konst, Inst::Abs(m(a))),
@@ -2265,19 +2307,34 @@ fn fold_with_prefix(
             Inst::Powf(a, b) => push(&mut out, &mut konst, Inst::Powf(m(a), m(b))),
             Inst::HostArg(a) => push(&mut out, &mut konst, Inst::HostArg(m(a))),
             Inst::Host(_) | Inst::HostOut(_) => push(&mut out, &mut konst, i),
+            Inst::StopGrad(a) if last => m(a),
             Inst::StopGrad(a) => push(&mut out, &mut konst, Inst::StopGrad(m(a))),
             Inst::Gamma { kind, i, j, a, x } => {
                 push(&mut out, &mut konst, Inst::Gamma { kind, i, j, a: m(a), x: m(x) })
             }
-            Inst::Cmp(cc, a, b) => push(&mut out, &mut konst, Inst::Cmp(cc, m(a), m(b))),
-            Inst::And(a, b) => push(&mut out, &mut konst, Inst::And(m(a), m(b))),
-            Inst::Or(a, b) => push(&mut out, &mut konst, Inst::Or(m(a), m(b))),
+            Inst::Cmp(cc, a, b) => match flag.get(&m(a)) {
+                Some(&(c, neg))
+                    if matches!(cc, ir::Cc::Eq | ir::Cc::Ne) && is(&konst, m(b), 0.0) =>
+                {
+                    negated = neg != (cc == ir::Cc::Eq);
+                    c
+                }
+                _ => push(&mut out, &mut konst, Inst::Cmp(cc, m(a), m(b))),
+            },
+            // Of two negations, the negation of the other operation.
+            Inst::And(a, b) | Inst::Or(a, b) => {
+                negated = not[a as usize];
+                let and = matches!(i, Inst::And(..)) != negated;
+                let of = if and { Inst::And } else { Inst::Or };
+                push(&mut out, &mut konst, of(m(a), m(b)))
+            }
             Inst::Store { arg, off, v } => {
                 push(&mut out, &mut konst, Inst::Store { arg, off, v: m(v) })
             }
             Inst::Const(_) => push(&mut out, &mut konst, i),
         };
         map.push(v);
+        not.push(negated);
         if map.len() == prefix {
             kept = out.insts.len();
         }
@@ -3841,6 +3898,7 @@ impl Tiered {
         f: Func, layout: Layout, n_in: usize, rev: bool, prefix: usize, entries: Option<usize>,
         tape: [usize; 2],
     ) -> Arc<Self> {
+        let (f, prefix) = settled(f, prefix);
         let f = f.into_kernel();
         let n_insts = f.insts.len();
         Arc::new_cyclic(|me| Tiered {
@@ -4516,7 +4574,7 @@ impl ChunkProgram {
         let prefix = f.insts.iter().filter(|i| !matches!(i, Inst::Store { .. })).count();
         let (f, prefix) = ir::tangent_packed_prefix(&ir::reverse(&f), n, 1, false, prefix);
         let spec = self.spec_at(layout, None);
-        let (f, prefix) = fold_with_prefix(&f, prefix, chunk_known(layout, &spec));
+        let (f, prefix) = fold_with_prefix(&f, prefix, false, chunk_known(layout, &spec));
         if sweep == Sweep::Curvature {
             let (f, prefix) = ir::dedup_calls(f, prefix);
             return Some((f, prefix, None));
@@ -8316,6 +8374,76 @@ mod seg_tests {
         assert!((1..=2 * plan.segs.len()).contains(&cut), "{cut}");
         assert!(plan.slots >= M && plan.slots <= M + cut);
         assert!(plan.segs.iter().all(|&(lo, hi)| hi - lo <= SEG_INSTS));
+    /// A recording's guard is a chain of conditions kept as `0`/`1` numbers and compared with `0`
+    /// again. Folded, each is its comparison, a run of negations one `Or` negated at the end; and
+    /// `x − stop(x)`, what a solve's refinement adds to a value, is nothing. The same bits on
+    /// every side of every condition, `NaN` included. Mutations: `¬a ∧ ¬b` folded to `¬(a ∧ b)`, a
+    /// negated select that keeps its arms, and a negation read as the condition each differ.
+    #[test]
+    fn a_guard_chain_folds_to_its_comparisons() {
+        use super::super::Unary as Op;
+        use Flat::*;
+        let code = [
+            LoadState { d: 0, i: 0 },
+            LoadState { d: 1, i: 1 },
+            LoadState { d: 2, i: 2 },
+            LoadK { d: 3, c: 0.5 },
+            Unary { d: 4, op: Op::Abs, a: 0 },
+            Cmp { d: 5, cc: ir::Cc::Lt, a: 4, b: 3 },
+            Not { d: 6, a: 5 },
+            Unary { d: 7, op: Op::Abs, a: 1 },
+            Cmp { d: 8, cc: ir::Cc::Lt, a: 7, b: 3 },
+            Not { d: 9, a: 8 },
+            And { d: 10, a: 6, b: 9 },
+            Cmp { d: 11, cc: ir::Cc::Gt, a: 2, b: 3 },
+            Not { d: 12, a: 10 },
+            Deriv { state: 0, a: 10 },
+            // One negated, one not; two negated under `Or`; a select on a negation.
+            And { d: 13, a: 10, b: 11 },
+            Deriv { state: 1, a: 13 },
+            Or { d: 14, a: 6, b: 9 },
+            Deriv { state: 2, a: 14 },
+            Select { d: 15, c: 6, a: 0, b: 1 },
+            Deriv { state: 3, a: 15 },
+            Deriv { state: 4, a: 12 },
+            Unary { d: 16, op: Op::StopGrad, a: 1 },
+            Sub { d: 17, a: 1, b: 16 },
+            Add { d: 18, a: 0, b: 17 },
+            Deriv { state: 5, a: 18 },
+            // A model's own `x − x`.
+            Sub { d: 19, a: 1, b: 1 },
+            Deriv { state: 6, a: 19 },
+        ];
+        let raw = ir::forward(&code, 20, Layout::F64);
+        let folded = settled(raw.clone(), 0).0;
+        let run = |f: &Func, x: [f64; 3]| {
+            let (mut u, mut du) = (x.to_vec(), vec![0.0; 7]);
+            ir::interpret(f, &mut [&mut u, &mut [], &mut [], &mut du]);
+            du.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        };
+        let at = [0.0, 0.25, -0.25, 1.0, -2.0, f64::NAN, f64::INFINITY];
+        for a in at {
+            for b in at {
+                for c in at {
+                    // `x − stop(x)` of a non-finite `x` is the one value the folding changes (to
+                    // none); a model's own `x − x` is `NaN` there, as it is without it.
+                    let x = [a, b, c];
+                    let (mut raw, mut folded) = (run(&raw, x), run(&folded, x));
+                    assert_eq!(f64::from_bits(folded[6]).is_nan(), !b.is_finite(), "{x:?}");
+                    if !b.is_finite() {
+                        (raw[5], folded[5]) = (0, 0);
+                    }
+                    assert_eq!(raw, folded, "{x:?}");
+                }
+            }
+        }
+        let cmps = |f: &Func| f.insts.iter().filter(|i| matches!(i, Inst::Cmp(..))).count();
+        // The three comparisons, and one negation made again for the mixed `And`.
+        assert_eq!((cmps(&raw), cmps(&folded)), (13, 4));
+        let subs = |i: &&Inst| matches!(i, Inst::Sub(..) | Inst::StopGrad(_));
+        assert_eq!(folded.insts.iter().filter(subs).count(), 1, "the model's own");
+    }
+
         let mut small = sum_func(l);
         small.insts.truncate(SEG_MIN_INSTS);
         assert!(SegPlan::new(&small, false, 0).is_none());

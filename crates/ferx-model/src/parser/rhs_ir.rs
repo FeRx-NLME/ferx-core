@@ -2091,6 +2091,7 @@ impl Reader {
     /// `rows`: a rows reverse ([`tangent_reverse_rows`]), whose adjoints are the offsets from
     /// there on of the arguments its values are in.
     pub(super) fn new(g: Func, lanes: usize, rows: Option<usize>) -> Self {
+        let g = super::kernel_jit::settled(g, 0).0;
         let (g, prefix) = split_per_seed(g, |i| match i {
             Inst::Load { arg, off } => match rows {
                 Some(from) => matches!(arg, 0 | 4) && off as usize >= from,
@@ -2122,6 +2123,7 @@ pub(super) struct Taped {
 /// the narrower sweeps of a wide layout, whose lanes are the leading ones of its slots, as well.
 /// `rows`: `f` is a rows forward ([`tangent_rows`]) and its one reader a rows reverse.
 pub(super) fn taped(f: Func, lanes: usize, readers: Vec<Reader>, keep: usize, rows: bool) -> Taped {
+    let f = super::kernel_jit::settled(f, 0).0;
     let lanes = lanes as u32;
     // The keeping readers' forwards, then `f`, then a further reader's: a value more than one
     // holds is there once. A host call is its arguments' values, and is made again where an

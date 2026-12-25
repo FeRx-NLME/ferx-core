@@ -2792,6 +2792,30 @@ mod tests {
         }
     }
 
+    /// A step hands on what is read: RK45's next step reads the last stage (its first) and the
+    /// state, so an accept writes those alone and a reverse starts the adjoints of those alone;
+    /// the in-step read-outs add the step's first stage. The step keeps for its reverse the
+    /// stages' states (12), the rate and the step's own two factors (`dt`, `dt·a21`), and nothing
+    /// for the adjoints of the clock and of the tableau, which nothing reads. Mutations: an accept that writes the whole carried state, a clock with a
+    /// derivative, and a kernel whose dead instructions count as readers (the tape is 27, the stages' slopes in it) each
+    /// fail here; a read left out of `CarriedLayout::reads` meets the `NaN` that `LoopRun::run`
+    /// leaves in tests.
+    #[test]
+    fn a_step_hands_on_only_what_is_read() {
+        let bare = segment(2, 0.8, 3.0, &[]);
+        let m = &bare.bodies.methods[0];
+        assert_eq!((m.method, m.c), (OdeMethod::Rk45, 18));
+        assert_eq!(m.start.outs, [0, 1]);
+        assert_eq!(m.accept.outs, [0, 1, 18, 19]);
+        assert_eq!(m.accept.fresh, [12..14, 16..18]);
+        assert_eq!(m.step.fresh, [0..2]);
+        assert!(!m.step.outs.contains(&2), "nothing reads the second stage");
+        let soft = segment(2, 0.8, 3.0, &[0.7]);
+        assert_eq!(soft.bodies.methods[0].accept.fresh, [0..2, 12..14, 16..18]);
+        let k = LoopKernels::resolve(&bare, Layout::F64, Sweep::Taped, None).expect("resolves");
+        assert_eq!(k.methods[0][1].tape, [15, 0]);
+    }
+
     /// A call's slot tables follow from its shape alone, so every layout of a plan and every
     /// subject whose segment has the same shape share one copy (#3079: on e7070 the per-plan,
     /// per-layout copies peaked at 658 MB against 0.34 MB distinct). Dies when `resolve` builds

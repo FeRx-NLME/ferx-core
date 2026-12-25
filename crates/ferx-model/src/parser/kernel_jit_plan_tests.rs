@@ -3773,3 +3773,36 @@ fn a_transit_series_and_a_division_over_the_same_registers_are_two_nodes() {
     close(out[1][1], 1.0 / y, "division ∂/∂η₀");
     close(out[1][2], -a / (y * y), "division ∂/∂η₁");
 }
+
+/// The compiled `a mod b` is the native evaluator's, an infinite divisor included: the value is the
+/// `f64` one to the bit, and the derivatives are the dual's, on lanes and in the reverse. The jet's
+/// `b − stop(b)` was `NaN` there and took the value with it. Mutation: `x − stop(x)` left to the
+/// arithmetic in a finished kernel (`settled`) -> `1.3 mod ∞` is `NaN`.
+#[test]
+fn a_compiled_mod_is_the_native_one_at_an_infinite_divisor_too() {
+    use super::super::super::{
+        compile_bytecode, eval_bytecode, eval_bytecode_g, BinOp, Expression,
+    };
+    use crate::sens::dual2::Dual2;
+    let operand = |i| Box::new(Expression::VariableIdx(i));
+    let bc = compile_bytecode(&Expression::BinOp(operand(0), BinOp::Mod, operand(1)));
+    let lay = Layout { n: 1, m: 0, th: false, wide: false, tan: 0 };
+    for (a, b) in [(1.3, 2.5), (7.1, 2.5), (-3.4, 2.5), (1.3, f64::INFINITY), (0.0, f64::INFINITY)]
+    {
+        let (_rec, eta) = (begin(), [a]);
+        let vars = [Tr::eta(0, a), Tr::theta(0, b)];
+        let y = eval_bytecode_g(&bc, &[], &[], &[], &vars, &[], &mut Vec::new());
+        let plan = end(Some(vec![y.reg()])).expect("records").plan(lay, 1, 1).expect("plans");
+        let value = eval_bytecode(&bc, &[], &[], &[], &[a, b], &[], &mut Vec::new());
+        let vars = [Dual2::<1>::var(a, 0), Dual2::constant(b)];
+        let native = eval_bytecode_g(&bc, &[], &[], &[], &vars, &[], &mut Vec::new());
+        assert!(value.is_finite() && native.grad == [1.0], "{a} mod {b}: {native:?}");
+        let fwd = plan.forward_kept(lay, &[a, 1.0], &[b, 0.0]).expect("runs");
+        assert_eq!(plan.kept_out(&fwd, 0), [value, native.grad[0]], "{a} mod {b}");
+        let own = plan.forward_kept(Layout::F64, &eta, &[b]).expect("runs on values");
+        assert_eq!(plan.kept_out(&own, 0), [value], "{a} mod {b}: on values");
+        let mut back = [0.0];
+        assert!(plan.reverse_from(&own, Layout::F64, 1, &mut back, &mut [0.0], &[1.0]));
+        assert_eq!(back, native.grad, "{a} mod {b}: the reverse");
+    }
+}
