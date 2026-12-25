@@ -1499,11 +1499,25 @@ pub(super) fn reverse(fwd: &Func) -> Func {
         };
         map[i] = b.push(m);
     }
-    // Adjoints, indexed by forward instruction.
-    let mut adj: Vec<Option<V>> = vec![None; fwd.insts.len()];
-    // The condition the instruction being differentiated is live under, in `b`.
-    let mut live: Option<V> = None;
-    fn acc(b: &mut Func, adj: &mut [Option<V>], live: Option<V>, x: V, d: V, negate: bool) {
+    // Adjoints, indexed by forward instruction: a value and whether the adjoint is its negative.
+    // The rules below are linear in the adjoint, so its sign passes through them, and rounding is
+    // the same for both signs: `x + (−y)` is `x − y`, `(−x)/y` is `−(x/y)`.
+    let mut adj: Vec<Option<(V, bool)>> = vec![None; fwd.insts.len()];
+    // The condition the instruction being differentiated is live under, in `b`, and the sign of
+    // its adjoint.
+    let mut live: (Option<V>, bool) = (None, false);
+    fn add(b: &mut Func, sum: Option<(V, bool)>, (d, neg): (V, bool)) -> (V, bool) {
+        match sum {
+            None => (d, neg),
+            Some((s, n)) if n == neg => (b.push(Inst::Add(s, d)), n),
+            Some((s, false)) => (b.push(Inst::Sub(s, d)), false),
+            Some((s, true)) => (b.push(Inst::Sub(d, s)), false),
+        }
+    }
+    fn acc(
+        b: &mut Func, adj: &mut [Option<(V, bool)>], (live, neg): (Option<V>, bool), x: V, d: V,
+        negate: bool,
+    ) {
         // A dead arm's derivative is an exact zero, whatever its values were.
         let d = match live {
             Some(c) => {
@@ -1513,12 +1527,7 @@ pub(super) fn reverse(fwd: &Func) -> Func {
             None => d,
         };
         let slot = &mut adj[x as usize];
-        *slot = Some(match (*slot, negate) {
-            (None, false) => d,
-            (None, true) => b.push(Inst::Neg(d)),
-            (Some(s), false) => b.push(Inst::Add(s, d)),
-            (Some(s), true) => b.push(Inst::Sub(s, d)),
-        });
+        *slot = Some(add(b, *slot, (d, negate != neg)));
     }
     let mut stores: Vec<_> = last_store.into_iter().collect();
     stores.sort_unstable_by_key(|&((a, o), _)| (a, o));
@@ -1526,14 +1535,14 @@ pub(super) fn reverse(fwd: &Func) -> Func {
         let seed = b.push(Inst::Load { arg: n + arg, off });
         acc(&mut b, &mut adj, live, v, seed, false);
     }
-    let mut loads: Vec<((u8, u32), V)> = Vec::new();
+    let mut loads: Vec<((u8, u32), (V, bool))> = Vec::new();
     for i in (0..fwd.insts.len()).rev() {
-        let Some(g) = adj[i] else { continue };
+        let Some((g, neg)) = adj[i] else { continue };
         let fw = |x: V| map[x as usize];
-        live = fwd.live.get(i).copied().flatten().map(fw);
+        live = (fwd.live.get(i).copied().flatten().map(fw), neg);
         match fwd.insts[i] {
             // A load is never emitted in an arm (the prologue loads every input).
-            Inst::Load { arg, off } => loads.push(((arg, off), g)),
+            Inst::Load { arg, off } => loads.push(((arg, off), (g, neg))),
             Inst::Const(_) | Inst::Store { .. } | Inst::Cmp(..) | Inst::And(..) | Inst::Or(..) => {}
             // A host call's outputs are constants of the computation, as is a stopped value.
             Inst::HostArg(_) | Inst::Host(_) | Inst::HostOut(_) | Inst::StopGrad(_) => {}
@@ -1671,14 +1680,14 @@ pub(super) fn reverse(fwd: &Func) -> Func {
         }
     }
     // One read-modify-write per input location, however many loads read it.
-    let mut by_loc: std::collections::BTreeMap<(u8, u32), V> = Default::default();
+    let mut by_loc: std::collections::BTreeMap<(u8, u32), (V, bool)> = Default::default();
     for (loc, g) in loads {
-        let e = by_loc.entry(loc).or_insert(V::MAX);
-        *e = if *e == V::MAX { g } else { b.push(Inst::Add(*e, g)) };
+        let sum = add(&mut b, by_loc.get(&loc).copied(), g);
+        by_loc.insert(loc, sum);
     }
     for ((arg, off), g) in by_loc {
         let old = b.push(Inst::Load { arg: n + arg, off });
-        let s = b.push(Inst::Add(old, g));
+        let (s, _) = add(&mut b, Some((old, false)), g);
         b.push(Inst::Store { arg: n + arg, off, v: s });
     }
     b
