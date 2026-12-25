@@ -14337,41 +14337,60 @@ fn an_mma_leg_stops_at_the_optimum() {
 /// its one leg saw a zero gradient and gained nothing.
 ///
 /// Which way a fit goes from such a start is platform-dependent, so the assertion is on the
-/// verdict: converged only at the optimum.
+/// verdict: converged only at the optimum. That takes 14 s on macOS arm64 and 1029 s in the
+/// `Tests + coverage` job, so it runs nightly;
+/// [`a_leg_that_cannot_judge_a_stop_does_not_verify_it_per_pr`] is the per-PR copy.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_leg_that_cannot_judge_a_stop_does_not_verify_it() {
+    converges_only_at_the_optimum("mm_iv", [1.3, 0.7, 1.2, 1.0], Optimizer::NloptLbfgs, None);
+    converges_only_at_the_optimum("mm_oral", [0.75, 0.75, 1.4, 1.4], Optimizer::Slsqp, None);
+    converges_only_at_the_optimum("mm_oral", [1.3, 0.7, 1.2, 0.8], Optimizer::Slsqp, None);
+}
+
+/// Per PR: the case whose leg starts on a rejected point, and the one whose gradient cannot be
+/// formed. The budget bounds the time on a platform that goes another way.
+#[test]
+fn a_leg_that_cannot_judge_a_stop_does_not_verify_it_per_pr() {
+    converges_only_at_the_optimum("mm_iv", [1.3, 0.7, 1.2, 1.0], Optimizer::NloptLbfgs, Some(20));
+    converges_only_at_the_optimum("mm_oral", [1.3, 0.7, 1.2, 0.8], Optimizer::Slsqp, Some(20));
+}
+
+/// Fit `examples/{name}` under `gradient = fd` from its initial θ times `scale`: converged only
+/// within 0.01 of the exact gradient's optimum.
+fn converges_only_at_the_optimum(
+    name: &str, scale: [f64; 4], optimizer: Optimizer, fd_maxiter: Option<usize>,
+) {
     use crate::types::GradientMethod::{Auto, Fd};
-    for (name, scale, optimizer) in [
-        ("mm_iv", [1.3, 0.7, 1.2, 1.0], Optimizer::NloptLbfgs),
-        ("mm_oral", [0.75, 0.75, 1.4, 1.4], Optimizer::Slsqp),
-        ("mm_oral", [1.3, 0.7, 1.2, 0.8], Optimizer::Slsqp),
-    ] {
-        let prep =
-            crate::prepare_run(&format!("examples/{name}.ferx"), Some(&format!("data/{name}.csv")))
-                .expect("prepares");
-        let mut model = prep.parsed.model;
-        let mut init = prep.init_params.clone();
-        for (t, s) in init.theta.iter_mut().zip(scale) {
-            *t *= s;
-        }
-        let mut fit = |method, optimizer| {
-            model.gradient_method = method;
-            let opts = FitOptions {
-                verbose: false,
-                run_covariance_step: false,
-                optimizer,
-                ..prep.parsed.fit_options.clone()
-            };
-            with_verify_leg(true, || optimize_population(&model, &prep.population, &init, &opts))
-        };
-        let (exact, _) = fit(Auto, Optimizer::NloptLbfgs);
-        assert!(exact.converged && exact.ofv.is_finite(), "{name}: {:?}", exact.warnings);
-        let (fd, legs) = fit(Fd, optimizer);
-        let above = fd.ofv - exact.ofv;
-        eprintln!("MEASURE {name}: {above:+.4}, converged {}, {legs:?}", fd.converged);
-        assert!(!legs.is_empty() && above.is_finite(), "{name}: fixture runs a leg");
-        assert!(!fd.converged || above < 1e-2, "{name}: converged {above:+.4} above the optimum");
+    let prep =
+        crate::prepare_run(&format!("examples/{name}.ferx"), Some(&format!("data/{name}.csv")))
+            .expect("prepares");
+    let mut model = prep.parsed.model;
+    let mut init = prep.init_params.clone();
+    for (t, s) in init.theta.iter_mut().zip(scale) {
+        *t *= s;
     }
+    let mut fit = |method, optimizer, maxiter| {
+        model.gradient_method = method;
+        let file = prep.parsed.fit_options.clone();
+        let opts = FitOptions {
+            verbose: false,
+            run_covariance_step: false,
+            optimizer,
+            outer_maxiter: Option::unwrap_or(maxiter, file.outer_maxiter),
+            ..file
+        };
+        with_verify_leg(true, || optimize_population(&model, &prep.population, &init, &opts))
+    };
+    let (exact, _) = fit(Auto, Optimizer::NloptLbfgs, None);
+    assert!(exact.converged && exact.ofv.is_finite(), "{name}: {:?}", exact.warnings);
+    let (fd, legs) = fit(Fd, optimizer, fd_maxiter);
+    let above = fd.ofv - exact.ofv;
+    eprintln!("MEASURE {name}: {above:+.4}, converged {}, {legs:?}", fd.converged);
+    assert!(above.is_finite());
+    // A capped fit can spend its budget before a leg.
+    assert!(fd_maxiter.is_some() || !legs.is_empty(), "{name}: fixture runs a leg");
+    assert!(!fd.converged || above < 1e-2, "{name}: converged {above:+.4} above the optimum");
 }
 
 /// The population gradient reports how many of its own coordinates no probe could form
@@ -14485,40 +14504,45 @@ fn a_settled_leg_with_no_gradient_or_no_start_is_not_verified() {
     assert_eq!(run(vec![spent]), (PolishEnd::Settled, false));
 }
 
-/// A leg whose start the EBE guard rejected does not replace a lower stop (#3722). Under
-/// `gradient = fd` with a budget of 20, SLSQP stops on `mm_oral` at −340.69 (macOS arm64); the
-/// leg cannot score that point, starts elsewhere, and the fit reported 371.97.
+/// Legs that never scored the stop, because the EBE guard rejected the first one's start, do
+/// not replace it by a worse point (#3722): the fit reports the stop, its gradient and its EBEs,
+/// as not converged. `mm_oral` with `gradient = fd`, `slsqp` and a budget of 20 went from
+/// −340.69 to 371.97 on macOS arm64 and improves on Linux, so the loss is forced here
+/// (`UNPROFILED_VERIFY_LOSE_THE_STOP`).
 #[test]
-fn a_leg_that_never_scored_the_stop_does_not_replace_it_by_a_worse_point() {
+fn legs_that_never_scored_the_stop_do_not_replace_it_by_a_worse_point() {
     let prep =
-        crate::prepare_run("examples/mm_oral.ferx", Some("data/mm_oral.csv")).expect("prepares");
-    let mut model = prep.parsed.model;
-    model.gradient_method = crate::types::GradientMethod::Fd;
+        crate::prepare_run("examples/one_cpt_infusion.ferx", Some("data/one_cpt_infusion.csv"))
+            .expect("prepares");
     let opts = FitOptions {
         verbose: false,
         run_covariance_step: false,
-        optimizer: Optimizer::Slsqp,
-        outer_maxiter: 20,
+        optimizer: Optimizer::NloptLbfgs,
         ..prep.parsed.fit_options.clone()
     };
     let fit = |leg| {
         with_verify_leg(leg, || {
-            optimize_population(&model, &prep.population, &prep.init_params, &opts)
+            optimize_population(&prep.parsed.model, &prep.population, &prep.init_params, &opts)
         })
     };
-    let ((stop, _), (after, legs)) = (fit(false), fit(true));
-    eprintln!("MEASURE mm_oral maxiter 20: {} -> {}, {legs:?}", stop.ofv, after.ofv);
-    assert!(!legs.is_empty() && stop.ofv.is_finite(), "fixture: a leg ran");
+    let (stop, _) = fit(false);
+    UNPROFILED_VERIFY_LOSE_THE_STOP.with(|c| c.set(true));
+    let (after, legs) = fit(true);
+    UNPROFILED_VERIFY_LOSE_THE_STOP.with(|c| c.set(false));
+    eprintln!("MEASURE lost stop: {} -> {}, {legs:?}", stop.ofv, after.ofv);
     assert!(legs[0].first.is_none(), "fixture: its start was rejected");
     let lowest = legs.iter().filter_map(|l| l.best).fold(f64::INFINITY, |a, b| {
         assert!(b.is_finite());
         a.min(b)
     });
     assert!(lowest > stop.ofv + 0.1, "fixture: the legs ended above the stop: {lowest}");
-    assert!(after.ofv <= stop.ofv + 0.1, "{} is worse than the stop's {}", after.ofv, stop.ofv);
-    assert!(!after.converged);
+    assert!(stop.converged && !after.converged);
     assert_eq!(after.params.theta, stop.params.theta);
+    assert_eq!(after.ofv, stop.ofv);
     assert_eq!(after.final_gradient, stop.final_gradient, "the stop's own gradient");
+    assert_eq!(after.eta_hats, stop.eta_hats, "the stop's own EBEs");
+    let warned = |w: &String| w.contains("stopped at a point that could not be verified");
+    assert!(after.warnings.iter().any(warned), "{:?}", after.warnings);
 
     let lost = |end, scored, legs| legs_lost_the_stop(end, scored, -340.69, legs);
     let (settled, rejected) = (PolishEnd::Settled, Some(PolishEnd::StartRejected));

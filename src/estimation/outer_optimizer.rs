@@ -6319,7 +6319,7 @@ pub(crate) fn unprofiled_verify_legs(
 /// when the first leg never `scored` the stop because the guard rejected its start: it ran from
 /// elsewhere, so ending above the stop is not the difference between the two tolerances, which
 /// is what a leg that did score it shows. On `mm_oral` (`gradient = fd`, `slsqp`, a budget of
-/// 20) the fit went from −340.69 to 371.97. Asked after the last leg, because a later one can
+/// 20, macOS arm64) the fit went from −340.69 to 371.97. Asked after the last leg, because a later one can
 /// still pass the stop: with the default budget they reach −440.79 there. An end within
 /// [`LATCH_MAX_PREDICTED_GAIN`] is the same point, and keeps its verdict.
 pub(crate) fn legs_lost_the_stop(
@@ -6545,6 +6545,11 @@ thread_local! {
     /// Test switch: every #2462 leg after the first kept one is treated as not kept, so a
     /// dropped leg is followed by another whatever the last digits of the objective do.
     pub(crate) static UNPROFILED_VERIFY_DROP_LATER_LEGS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Test switch: the legs lose the stop (#3722). The first starts off it, at 0.3 more on the
+    /// first packed coordinate, and is marked as guard-rejected there; every leg takes one
+    /// evaluation and reports a tolerance stop. Which real fits do so differs by platform.
+    pub(crate) static UNPROFILED_VERIFY_LOSE_THE_STOP: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
     /// The #2462 legs `optimize_nlopt_attempt` ran on this thread, for the tests.
     pub(crate) static UNPROFILED_VERIFY_LEGS: std::cell::RefCell<Vec<UnprofiledLeg>> =
@@ -8269,6 +8274,12 @@ fn optimize_nlopt_attempt_probed(
                     ))
                 }
             };
+            #[cfg(test)]
+            let lose = UNPROFILED_VERIFY_LOSE_THE_STOP.with(|c| c.get());
+            #[cfg(test)]
+            if lose && kept_leg_best.is_none() {
+                start_x[0] += 0.3 / scale[0];
+            }
             let mut state = opt_slot.take()?.recover_user_data();
             x0.copy_from_slice(&start_x);
             state.prev_x = start_x;
@@ -8329,10 +8340,21 @@ fn optimize_nlopt_attempt_probed(
             // The first leg's own stops (`verify_on` excludes the reachable ones).
             leg.set_xtol_rel(1e-12).unwrap();
             leg.set_ftol_rel(1e-12).unwrap();
+            #[cfg(test)]
+            if lose {
+                leg.set_maxeval(1).unwrap();
+            }
             in_leg.set(true);
             let r = leg.optimize(&mut x0);
             in_leg.set(false);
             opt_slot = Some(leg);
+            #[cfg(test)]
+            let r = if lose {
+                leg_start_rejected.set(kept_leg_best.is_none());
+                r.map(|(_, f)| (nlopt::SuccessState::XtolReached, f))
+            } else {
+                r
+            };
             let best = leg_best.borrow().get().map(|b| b.ofv);
             let first = leg_first.get().filter(|_| !leg_start_rejected.get());
             let gain = first.zip(best).map_or(f64::NAN, |(f, b)| f - b);
