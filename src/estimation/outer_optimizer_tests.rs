@@ -14207,6 +14207,10 @@ fn a_verification_leg_reconverges_only_a_fixed_ebe_gradient() {
 /// carries each to the exact-gradient optimum. The covariance step is off, so no Newton
 /// decrement or eigenvalue can be what tells the two apart.
 ///
+/// Both bounds were set from macOS arm64 runs only: the stall is asserted above 5 OFV units
+/// (smallest measured 30.0) and the verified fit within 1e-3 of the optimum (largest measured
+/// 6.5e-10).
+///
 /// The controls: without the leg the same fit still stops high and reports converged, so the
 /// pair straddles the fix; and the exact-gradient fit stays converged at the optimum.
 #[test]
