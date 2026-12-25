@@ -648,6 +648,10 @@ kept beside it as `optimizer_stop` (#2785), and the two can disagree in either d
 - an `FtolReached`, an `XtolReached`, or that same accepted `Failure` is **not** converged when the
   estimates are not a stationary point of the objective.
 
+A stop on the fixed-EBE gradient (`gradient = fd`) is first
+[re-run on the reconverged gradient](#fixed-ebe-stop-verified), with or without a covariance
+step.
+
 The second check is made by the covariance step. At the estimates it takes the gradient `g`
 of the objective, at the modes it reconverges, and with the Hessian `H` it has just built it
 forms the **Newton decrement** `½·gᵀH⁻¹g`: the OFV a Newton step from the estimates is
@@ -708,7 +712,7 @@ decrement reads 7.8e−14 to 8.6e−8 and every fit stays converged (`ci-fast` b
 
 ## Fixed-EBE gradient bias and `reconverge_gradient_interval`
 
-By default, gradient-based optimizers (`slsqp`, `lbfgs`, etc.) hold each subject's EBEs fixed while computing the population gradient. This is cheap but omits the response of the inner solution to θ and Ω. On ill-conditioned models the omitted term causes `slsqp` to stall well above the `bobyqa` optimum.
+By default, gradient-based optimizers (`slsqp`, `lbfgs`, etc.) hold each subject's EBEs fixed while computing the population gradient. This is cheap but omits the response of the inner solution to θ and Ω. On ill-conditioned models the omitted term causes `slsqp` to stall well above the `bobyqa` optimum. A stop on this gradient is [verified on the reconverged one](#fixed-ebe-stop-verified) before it is reported converged. The timings below predate that check.
 
 Set `reconverge_gradient_interval = 1` to re-solve the inner loop at every gradient evaluation, recovering the full gradient surface at roughly **5–6× cost**. A value of `N` reconverges every Nth evaluation and uses the cheap gradient in between — often enough to close most of the gap:
 
@@ -720,6 +724,21 @@ Set `reconverge_gradient_interval = 1` to re-solve the inner loop at every gradi
 | `bobyqa` (derivative-free) | 65,598 | 315 s |
 
 On this cefepime 2-compartment dataset `bobyqa` reaches a near-optimal solution faster than any reconverged `slsqp` setting. The reconverged gradient is most useful when derivative-free search is too slow (high parameter count) or when a gradient optimizer is required for other reasons.
+
+### A stop on the fixed-EBE gradient is verified on the reconverged one {#fixed-ebe-stop-verified}
+
+Where the omitted term cancels the true slope, the fixed-EBE gradient is zero at a point that is no minimum, and an optimizer stops there. So before `nlopt_lbfgs` (`lbfgs`, `bfgs`), `slsqp` or `mma` may report `converged: true` on that gradient, ferx restarts it from the stop with the reconverged gradient and a tight inner tolerance, and keeps the lower point. This applies to FOCE / FOCEI fits with `gradient = fd`, or on a model outside the [exact gradient](#analytic-foce-focei-gradient-analytical-pk-models)'s scope, whatever `reconverge_gradient_interval` says. It does not need the covariance step. A fit whose `maxiter` runs out during the restart reports `converged: false`. A fit with the exact gradient is unchanged.
+
+Before, these fits reported the stall as converged. Measured with `gradient = fd` and `optimizer = nlopt_lbfgs` on the bundled examples (macOS arm64):
+
+| Example | OFV before (`converged: true`) | OFV now | Exact gradient |
+|---|---:|---:|---:|
+| `mm_iv` | −218.32 | −336.60 | −336.60 |
+| `one_cpt_infusion` | −621.82 | −660.59 | −660.59 |
+| `two_cpt_oral_cov` | −1176.99 | −1199.33 | −1199.33 |
+| `three_cpt_iv` | −711.33 | −711.86 | −711.86 |
+
+The restart costs `2·n` population re-solves per gradient, so these fits are slower than before. The exact gradient (`gradient = auto`, the default) reaches the same optimum in a fraction of the time: drop `gradient = fd` unless you need it.
 
 IOV models (`kappa`/`block_kappa`) always reconverge regardless of this setting. Even so, a *pure* `slsqp` cold-start on an IOV model can terminate a few OFV units above the minimum, and the exact stopping point is platform-dependent (the re-converged FD gradient's summation order differs across architectures — issue #160). Prefer `optimizer = bobyqa` or a `method = [saem, focei]` chain for IOV fits; both reach the minimum platform-independently. See [Inter-Occasion Variability](../model-file/iov.qmd#limitations).
 

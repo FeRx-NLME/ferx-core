@@ -14159,11 +14159,114 @@ fn unprofiled_stop_needs_verify_takes_every_stop_that_could_be_reported_converge
 #[test]
 fn unprofiled_verify_applies_to_foce_gradient_fits_only() {
     use nlopt::Algorithm as A;
-    assert!(unprofiled_verify_applies(A::Lbfgs, false));
-    assert!(unprofiled_verify_applies(A::Slsqp, false));
-    assert!(!unprofiled_verify_applies(A::Bobyqa, false));
-    assert!(!unprofiled_verify_applies(A::Mma, false));
-    assert!(!unprofiled_verify_applies(A::Lbfgs, true), "AGQ");
+    for fixed_ebe in [false, true] {
+        assert!(unprofiled_verify_applies(A::Lbfgs, false, fixed_ebe));
+        assert!(unprofiled_verify_applies(A::Slsqp, false, fixed_ebe));
+        assert!(!unprofiled_verify_applies(A::Bobyqa, false, fixed_ebe));
+        assert!(!unprofiled_verify_applies(A::Lbfgs, true, fixed_ebe), "AGQ");
+        assert!(!unprofiled_verify_applies(A::Mma, true, fixed_ebe), "AGQ");
+    }
+    // MMA's own stop stands on an exact gradient, and is verified on the biased one.
+    assert!(!unprofiled_verify_applies(A::Mma, false, false));
+    assert!(unprofiled_verify_applies(A::Mma, false, true));
+}
+
+/// A verification leg takes the reconverged gradient exactly where the fit's own is the
+/// fixed-EBE one, whatever interval the user set. The negatives keep the user's interval: an
+/// exact gradient, which an interval of 1 would replace by finite differences, and a model
+/// whose FD gradient already reconverges (IOV; a TTE endpoint, #1778).
+#[test]
+fn a_verification_leg_reconverges_only_a_fixed_ebe_gradient() {
+    let read = |name: &str| {
+        std::fs::read_to_string(format!("examples/{name}.ferx")).expect("the example reads")
+    };
+    let interval = |src: &str, fd: bool, user: usize| {
+        let mut model = crate::parser::model_parser::parse_model_string(src).expect("parses");
+        if fd {
+            model.gradient_method = crate::types::GradientMethod::Fd;
+        }
+        let options = FitOptions { reconverge_gradient_interval: user, ..FitOptions::default() };
+        let leg = verify_leg_options(&model, &options);
+        assert_eq!(leg.inner_tol, UNPROFILED_VERIFY_INNER_TOL);
+        leg.reconverge_gradient_interval
+    };
+    let closed_form = read("one_cpt_infusion");
+    let iov = read("warfarin_iov");
+    // `block_sigma` × SDE is outside the adjoint's scope (#3126), so it takes the fixed-EBE
+    // gradient without `gradient = fd`; the same SDE with a diagonal Σ is inside it.
+    let sde = read("warfarin_sde");
+    let sde_dense = sde
+        .replace(
+            "  sigma PROP_ERR ~ 0.01 (sd)\n",
+            "  block_sigma (PROP_ERR, ADD_ERR) = [0.01, 0.004, 0.04]\n",
+        )
+        .replace("proportional(PROP_ERR)", "combined(PROP_ERR, ADD_ERR)");
+    assert_ne!(sde, sde_dense, "fixture moved");
+    for user in [0, 10] {
+        assert_eq!(interval(&closed_form, true, user), 1, "gradient = fd");
+        assert_eq!(interval(&sde_dense, false, user), 1, "outside the adjoint");
+        assert_eq!(interval(&closed_form, false, user), user, "exact");
+        assert_eq!(interval(&sde, false, user), user, "SDE inside the adjoint");
+        assert_eq!(interval(&iov, true, user), user, "IOV");
+        #[cfg(feature = "survival")]
+        assert_eq!(interval(&read("tte_exponential"), true, user), user, "TTE");
+    }
+}
+
+/// `gradient = fd` with an explicit gradient optimizer. The fixed-EBE gradient omits the EBE
+/// response, so L-BFGS, SLSQP and MMA stop tens of OFV units above the optimum of
+/// `one_cpt_infusion` (measured on macOS arm64: +38.9, +34.4 and +30.0), and a leg on the same
+/// gradient gained 0 there and called the stop converged. The leg's reconverged gradient
+/// carries each to the exact-gradient optimum. The covariance step is off, so no Newton
+/// decrement or eigenvalue can be what tells the two apart.
+///
+/// The controls: without the leg the same fit still stops high and reports converged, so the
+/// pair straddles the fix; and the exact-gradient fit stays converged at the optimum.
+#[test]
+fn a_fixed_ebe_gradient_stall_is_not_reported_converged() {
+    let prep =
+        crate::prepare_run("examples/one_cpt_infusion.ferx", Some("data/one_cpt_infusion.csv"))
+            .expect("prepares");
+    let mut model = prep.parsed.model;
+    let mut fit = |method, optimizer, leg: bool| {
+        model.gradient_method = method;
+        let opts = FitOptions {
+            verbose: false,
+            run_covariance_step: false,
+            optimizer,
+            ..prep.parsed.fit_options.clone()
+        };
+        with_verify_leg(leg, || {
+            optimize_population(&model, &prep.population, &prep.init_params, &opts)
+        })
+    };
+    use crate::types::GradientMethod::{Auto, Fd};
+    let (exact, _) = fit(Auto, Optimizer::NloptLbfgs, true);
+    assert!(exact.converged && exact.ofv.is_finite(), "{:?}", exact.warnings);
+    for optimizer in [Optimizer::NloptLbfgs, Optimizer::Slsqp, Optimizer::Mma] {
+        let (stalled, _) = fit(Fd, optimizer, false);
+        let (verified, legs) = fit(Fd, optimizer, true);
+        eprintln!(
+            "{optimizer:?}: without the leg {:+.4} converged {}; with it {:+.3e} converged {}, \
+             leg gains {:?}",
+            stalled.ofv - exact.ofv,
+            stalled.converged,
+            verified.ofv - exact.ofv,
+            verified.converged,
+            legs.iter().map(|l| l.gain).collect::<Vec<_>>(),
+        );
+        assert!(
+            stalled.converged && stalled.ofv - exact.ofv > 5.0,
+            "{optimizer:?}: the fixture must still stall without the leg"
+        );
+        assert!(
+            verified.converged && (verified.ofv - exact.ofv).abs() < 1e-3,
+            "{optimizer:?}: ends {:+.4} from the optimum, converged {}: {:?}",
+            verified.ofv - exact.ofv,
+            verified.converged,
+            verified.warnings
+        );
+    }
 }
 
 /// Every exit of the #2462 loop, with the legs scripted.
