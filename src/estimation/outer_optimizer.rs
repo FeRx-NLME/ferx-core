@@ -6315,14 +6315,22 @@ pub(crate) fn unprofiled_verify_legs(
 }
 
 /// Does the fit go back to the stop its verification legs started from, at `stop_ofv`, rather
-/// than keep the lowest of them (#3722)? Asked when the first leg's start was guard-rejected:
-/// that leg never scored the stop and ran from elsewhere, so ending above it is not the
-/// difference between the two tolerances. On `mm_oral` (`gradient = fd`, `slsqp`, a budget of
+/// than keep the lowest of them, at `legs_ofv` (#3722)? `Some` with the verdict if so. Only
+/// when the first leg never `scored` the stop because the guard rejected its start: it ran from
+/// elsewhere, so ending above the stop is not the difference between the two tolerances, which
+/// is what a leg that did score it shows. On `mm_oral` (`gradient = fd`, `slsqp`, a budget of
 /// 20) the fit went from −340.69 to 371.97. Asked after the last leg, because a later one can
 /// still pass the stop: with the default budget they reach −440.79 there. An end within
 /// [`LATCH_MAX_PREDICTED_GAIN`] is the same point, and keeps its verdict.
-pub(crate) fn legs_lost_the_stop(stop_ofv: f64, legs_ofv: Option<f64>) -> bool {
-    legs_ofv.is_some_and(|l| l > stop_ofv + LATCH_MAX_PREDICTED_GAIN)
+pub(crate) fn legs_lost_the_stop(
+    end: PolishEnd, scored: bool, stop_ofv: f64, legs_ofv: Option<f64>,
+) -> Option<PolishEnd> {
+    let above = legs_ofv.is_some_and(|l| l > stop_ofv + LATCH_MAX_PREDICTED_GAIN);
+    (above && !scored).then_some(match end {
+        // Settled somewhere else: nothing verified the stop.
+        PolishEnd::Settled | PolishEnd::LegCapReached { .. } => PolishEnd::StartRejected,
+        _ => end,
+    })
 }
 
 /// Is a finished #2462 verification leg's incumbent the one the fit keeps (#2507)? The first
@@ -8152,7 +8160,7 @@ fn optimize_nlopt_attempt_probed(
             .then(|| costly_restart_warning(n_free))
             .flatten();
         let mut costly = costly.into_iter();
-        let unscored_stop = std::cell::RefCell::new(None);
+        let first_stop = std::cell::RefCell::new(None);
         let mut run_leg = |left: u32| {
             if plateau_tracker.lock().unwrap().2 == 0 {
                 return None;
@@ -8345,8 +8353,8 @@ fn optimize_nlopt_attempt_probed(
                 *best_seen.lock().unwrap() = leg_best.borrow().clone();
             }
             kept_best_seen.set(kept_leg_best);
-            if leg_start_rejected.get() {
-                *unscored_stop.borrow_mut() = stop.or(unscored_stop.take());
+            if let Some(stop) = stop {
+                *first_stop.borrow_mut() = Some((first.is_some(), stop));
             }
             *last_gradient.lock().unwrap() = live.0;
             *best_solve.lock().unwrap() = live.1;
@@ -8369,16 +8377,13 @@ fn optimize_nlopt_attempt_probed(
             &budget_left,
             &mut run_leg,
         );
-        if let Some((ofv, point, (gradient, solve))) = unscored_stop.take() {
-            if legs_lost_the_stop(ofv, kept_best_seen.get()) {
+        if let Some((scored, (ofv, point, (gradient, solve)))) = first_stop.take() {
+            if let Some(end) = legs_lost_the_stop(warm.1, scored, ofv, kept_best_seen.get()) {
                 *best_seen.lock().unwrap() = point;
                 *last_gradient.lock().unwrap() = gradient;
                 *best_solve.lock().unwrap() = solve;
                 kept_best_seen.set(Some(ofv));
-                if matches!(warm.1, PolishEnd::Settled | PolishEnd::LegCapReached { .. }) {
-                    warm.1 = PolishEnd::StartRejected;
-                }
-                warm.2 = false;
+                (warm.1, warm.2) = (end, false);
             }
         }
         let warm_leg = warm.0;
