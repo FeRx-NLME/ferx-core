@@ -695,6 +695,10 @@ impl ErrorSpec {
     }
 
     fn dvar_df_general(&self, cmt: usize, f: f64, sigma: &[f64]) -> f64 {
+        // One look-up of the endpoint, not one for each question below.
+        if let Some((em, own, n)) = self.endpoint(cmt, sigma) {
+            return ErrorSpec::Single(em).dvar_df_general(cmt, f, &own[..n]);
+        }
         // Guard-aware derivative: where `variance_at` replaces the raw variance by
         // the constant `MIN_VARIANCE` (`variance_is_guarded`: NaN, ≤ 0 or
         // subnormal — e.g. `f = 0` under proportional error) the variance is
@@ -1057,26 +1061,27 @@ impl ErrorSpec {
     ) -> f64 {
         match self {
             ErrorSpec::Single(em) => score(*em, f_pred, sigma),
-            ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. } => {
-                match map.get(&cmt) {
-                    Some(ep) => {
-                        // Slice length is tied to the endpoint's error model
-                        // (1 for additive/proportional, 2 for combined); the max
-                        // is 2, so a stack buffer avoids a per-observation alloc.
-                        let n = ep.error_model.n_sigma();
-                        let mut buf = [0.0f64; 2];
-                        for (k, slot) in buf.iter_mut().take(n.min(2)).enumerate() {
-                            match ep.sigma_idx.get(k).and_then(|&i| sigma.get(i)) {
-                                Some(&v) => *slot = v,
-                                None => return f64::NAN, // malformed spec / sigma length
-                            }
-                        }
-                        score(ep.error_model, f_pred, &buf[..n.min(2)])
-                    }
-                    None => f64::NAN,
-                }
-            }
+            _ => match self.endpoint(cmt, sigma) {
+                Some((em, sg, n)) => score(em, f_pred, &sg[..n]),
+                None => f64::NAN,
+            },
         }
+    }
+
+    /// The endpoint registered for `cmt`: its error model and that model's own sigmas (one for
+    /// additive and proportional, two for combined; on the stack, as it is read per observation).
+    /// `None` for `Single`, an unregistered `cmt` and a malformed spec or sigma length.
+    fn endpoint(&self, cmt: usize, sigma: &[f64]) -> Option<(ErrorModel, [f64; 2], usize)> {
+        let (ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. }) = self else {
+            return None;
+        };
+        let ep = map.get(&cmt)?;
+        let n = ep.error_model.n_sigma().min(2);
+        let mut own = [0.0; 2];
+        for (k, slot) in own.iter_mut().take(n).enumerate() {
+            *slot = *sigma.get(*ep.sigma_idx.get(k)?)?;
+        }
+        Some((ep.error_model, own, n))
     }
 }
 
