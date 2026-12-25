@@ -30,6 +30,7 @@
 //! `parity` in `src/sens/ode_adjoint_tests.rs`.
 #![allow(clippy::needless_range_loop)]
 
+use crate::math::PortableMath;
 use crate::ode::predictions::{input_rate_consumes_cmt, OdeReadout, OdeSpec, PreparedForcings};
 use crate::ode::solver::{solve_ode_g_certified, solve_ode_g_with_auto_state, OdeAutoSwitchState};
 use crate::pk::absorption::{InputRateForcing, PreparedInputRate};
@@ -684,7 +685,7 @@ pub fn ltbs_readout<T: crate::sens::num::PkNum>(p: T) -> T {
         crate::pk::ltbs_log_g(p)
     } else {
         // At or below the floor: `ln` of the floor itself (`guard_floor`).
-        T::from_f64(crate::pk::LTBS_FLOOR.ln())
+        T::from_f64(crate::pk::LTBS_FLOOR.pln())
     }
 }
 

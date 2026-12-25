@@ -1,3 +1,4 @@
+use crate::math::PortableMath;
 use crate::pk;
 use crate::stats::residual_error::{residual_rd, residual_rd2, ResidualCov};
 use crate::stats::special::log_normal_cdf;
@@ -1034,7 +1035,7 @@ pub fn individual_nll_into_prepared_with_schedule_frozen(
                         let frem_sigma = sigma_values[fc.covariate_sigma_index];
                         let frem_v = (frem_sigma * frem_sigma).max(1e-12);
                         let resid = y - frem_pred;
-                        data_ll += resid * resid / frem_v + frem_v.ln();
+                        data_ll += resid * resid / frem_v + frem_v.pln();
                         continue;
                     }
                 }
@@ -1059,7 +1060,7 @@ pub fn individual_nll_into_prepared_with_schedule_frozen(
                 data_ll += -2.0 * m3_logcdf(y, f_pred, v.sqrt(), cens);
             } else {
                 let resid = y - f_pred;
-                data_ll += resid * resid / v + v.ln();
+                data_ll += resid * resid / v + v.pln();
             }
         }
     }
@@ -1258,7 +1259,7 @@ pub fn obs_nll_subject_from_preds_with_semantics(
                         let frem_sigma = sigma_values[fc.covariate_sigma_index];
                         let frem_v = (frem_sigma * frem_sigma).max(1e-12);
                         let resid = y - frem_pred;
-                        nll += 0.5 * (resid * resid / frem_v + frem_v.ln());
+                        nll += 0.5 * (resid * resid / frem_v + frem_v.pln());
                         continue;
                     }
                 }
@@ -1294,7 +1295,7 @@ pub fn obs_nll_subject_from_preds_with_semantics(
             if model.bloq_in_force().is_censored_row(cens) {
                 nll += -m3_logcdf(y, f, v.sqrt(), cens);
             } else {
-                nll += 0.5 * (v.ln() + (y - f).powi(2) / v);
+                nll += 0.5 * (v.pln() + (y - f).powi(2) / v);
             }
         }
     }
@@ -1435,7 +1436,7 @@ pub fn ekf_rows(
 #[inline]
 pub fn ruv_scale_from(eta: &[f64], residual_error_eta: Option<usize>) -> f64 {
     match residual_error_eta {
-        Some(k) => eta.get(k).map(|&e| (2.0 * e).exp()).unwrap_or(1.0),
+        Some(k) => eta.get(k).map(|&e| (2.0 * e).pexp()).unwrap_or(1.0),
         None => 1.0,
     }
 }
@@ -2789,7 +2790,7 @@ pub fn gaussian_foce_accum(
             }
         }
         let r = subject.observations[j] - f;
-        let term = r * r / v + v.ln();
+        let term = r * r / v + v.pln();
         if let Some(t) = row_terms.as_deref_mut() {
             t[j] = term;
         }
@@ -2964,7 +2965,7 @@ pub fn chol_log_det(l: &DMatrix<f64>) -> f64 {
     for i in 0..n {
         let lii = l[(i, i)];
         if lii > 0.0 {
-            ld += lii.ln();
+            ld += lii.pln();
         } else {
             return SUBJECT_SENTINEL_NLL;
         }
@@ -4198,7 +4199,7 @@ pub fn individual_nll_iov_frozen_in<K: AsRef<[f64]>>(
                 data_ll += -2.0 * m3_logcdf(y, f_pred, v.sqrt(), cens);
             } else {
                 let resid = y - f_pred;
-                data_ll += resid * resid / v + v.ln();
+                data_ll += resid * resid / v + v.pln();
             }
         }
     }

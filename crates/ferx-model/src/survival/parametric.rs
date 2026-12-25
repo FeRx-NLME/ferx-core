@@ -18,6 +18,7 @@
 //
 // All functions guard against t ≤ 0 to avoid log/pow domain errors.
 
+use crate::math::PortableMath;
 use crate::sens::num::NonRecRead;
 use crate::sens::num::PkNum;
 use crate::types::HazardFamily;
@@ -137,7 +138,7 @@ pub fn median_survival(family: HazardFamily, params: &[f64]) -> f64 {
         HazardFamily::Exponential => {
             let lambda = params[0];
             let loghr = params.get(1).copied().unwrap_or(0.0);
-            let eff = lambda * loghr.exp();
+            let eff = lambda * loghr.pexp();
             if eff > 0.0 {
                 LN_2 / eff
             } else {
@@ -148,11 +149,11 @@ pub fn median_survival(family: HazardFamily, params: &[f64]) -> f64 {
             let scale = params[0];
             let shape = params[1];
             let loghr = params.get(2).copied().unwrap_or(0.0);
-            let exp_lhr = loghr.exp();
+            let exp_lhr = loghr.pexp();
             // H(T) = (T/scale)^shape * exp(loghr) = ln2
             // T = scale * (ln2 / exp(loghr))^(1/shape)
             if scale > 0.0 && shape > 0.0 && exp_lhr > 0.0 {
-                scale * (LN_2 / exp_lhr).powf(1.0 / shape)
+                scale * (LN_2 / exp_lhr).ppowf(1.0 / shape)
             } else {
                 f64::NAN
             }
@@ -161,7 +162,7 @@ pub fn median_survival(family: HazardFamily, params: &[f64]) -> f64 {
             let alpha = params[0];
             let gamma = params[1];
             let loghr = params.get(2).copied().unwrap_or(0.0);
-            let exp_lhr = loghr.exp();
+            let exp_lhr = loghr.pexp();
             if alpha <= 0.0 || !(exp_lhr > 0.0) {
                 return f64::NAN;
             }
@@ -181,7 +182,7 @@ pub fn median_survival(family: HazardFamily, params: &[f64]) -> f64 {
                 //     diagnostic path (#805).
                 let x = LN_2 * gamma / (alpha * exp_lhr);
                 if x > -1.0 {
-                    x.ln_1p() / gamma
+                    x.pln_1p() / gamma
                 } else {
                     f64::NAN
                 }
@@ -202,7 +203,7 @@ pub fn mean_survival(family: HazardFamily, params: &[f64]) -> f64 {
         HazardFamily::Exponential => {
             let lambda = params[0];
             let loghr = params.get(1).copied().unwrap_or(0.0);
-            let eff = lambda * loghr.exp();
+            let eff = lambda * loghr.pexp();
             if eff > 0.0 {
                 1.0 / eff
             } else {
@@ -217,7 +218,7 @@ pub fn mean_survival(family: HazardFamily, params: &[f64]) -> f64 {
             if matches!(family, HazardFamily::Gompertz) && params[1] == 0.0 {
                 let alpha = params[0];
                 let loghr = params.get(2).copied().unwrap_or(0.0);
-                let exp_lhr = loghr.exp();
+                let exp_lhr = loghr.pexp();
                 return if alpha > 0.0 && exp_lhr > 0.0 {
                     1.0 / (alpha * exp_lhr)
                 } else {
@@ -244,7 +245,7 @@ pub fn mean_survival(family: HazardFamily, params: &[f64]) -> f64 {
             for i in 0..n {
                 let t = (i as f64 + 0.5) * dt;
                 let (_, cum_h) = hazard_and_cum_hazard(family, t, params);
-                sum += (-cum_h).exp();
+                sum += (-cum_h).pexp();
             }
             sum * dt
         }
@@ -260,13 +261,13 @@ pub fn sample_event_time(family: HazardFamily, params: &[f64], u: f64) -> f64 {
     // Clamp away from 0 and 1: Standard distribution can yield exactly 0, making
     // -ln(0) = +∞.  Callers should prefer Open01; this is a defence-in-depth guard.
     let u = u.clamp(f64::EPSILON, 1.0 - f64::EPSILON);
-    let neg_log_u = -u.ln(); // -log U, always positive for u ∈ (0,1)
+    let neg_log_u = -u.pln(); // -log U, always positive for u ∈ (0,1)
     let t = match family {
         HazardFamily::Exponential => {
             let lambda = params[0];
             let loghr = params.get(1).copied().unwrap_or(0.0);
             // H(T) = lambda*exp(loghr)*T = -log U  →  T = -log(U) / (lambda*exp(loghr))
-            neg_log_u / (lambda * loghr.exp())
+            neg_log_u / (lambda * loghr.pexp())
         }
         HazardFamily::Weibull => {
             let scale = params[0];
@@ -274,13 +275,13 @@ pub fn sample_event_time(family: HazardFamily, params: &[f64], u: f64) -> f64 {
             let loghr = params.get(2).copied().unwrap_or(0.0);
             // H(T) = (T/scale)^shape * exp(loghr) = -log U
             // T = scale * (-log U / exp(loghr))^(1/shape)
-            scale * (neg_log_u / loghr.exp()).powf(1.0 / shape)
+            scale * (neg_log_u / loghr.pexp()).ppowf(1.0 / shape)
         }
         HazardFamily::Gompertz => {
             let alpha = params[0];
             let gamma = params[1];
             let loghr = params.get(2).copied().unwrap_or(0.0);
-            let exp_loghr = loghr.exp();
+            let exp_loghr = loghr.pexp();
             if gamma == 0.0 {
                 // γ=0: degenerate to Exponential; H(T) = alpha*exp(loghr)*T = -log U
                 return neg_log_u / (alpha * exp_loghr);
@@ -298,7 +299,7 @@ pub fn sample_event_time(family: HazardFamily, params: &[f64], u: f64) -> f64 {
             if inner <= 0.0 {
                 return f64::MAX;
             }
-            inner.ln() / gamma
+            inner.pln() / gamma
         }
     };
     if t.is_finite() && t > 0.0 {
@@ -316,11 +317,11 @@ pub fn sample_conditional_event_time(
     family: HazardFamily, params: &[f64], entry_time: f64, u: f64,
 ) -> f64 {
     let u = u.clamp(f64::EPSILON, 1.0 - f64::EPSILON);
-    let neg_log_u = -u.ln();
+    let neg_log_u = -u.pln();
     let t = match family {
         HazardFamily::Exponential => {
             let loghr = params.get(1).copied().unwrap_or(0.0);
-            let eff_lambda = params[0] * loghr.exp();
+            let eff_lambda = params[0] * loghr.pexp();
             // Memoryless with PH: effective rate is lambda*exp(loghr); shift by entry_time.
             entry_time + neg_log_u / eff_lambda
         }
@@ -328,25 +329,25 @@ pub fn sample_conditional_event_time(
             let scale = params[0];
             let shape = params[1];
             let loghr = params.get(2).copied().unwrap_or(0.0);
-            let exp_lhr = loghr.exp();
+            let exp_lhr = loghr.pexp();
             // H(T) - H(entry) = -log U
             // (T/scale)^shape * exp_lhr - (entry/scale)^shape * exp_lhr = neg_log_u
             // (T/scale)^shape = (entry/scale)^shape + neg_log_u / exp_lhr
-            let h_entry = (entry_time / scale).powf(shape);
+            let h_entry = (entry_time / scale).ppowf(shape);
             let h_target = h_entry + neg_log_u / exp_lhr;
-            scale * h_target.powf(1.0 / shape)
+            scale * h_target.ppowf(1.0 / shape)
         }
         HazardFamily::Gompertz => {
             let alpha = params[0];
             let gamma = params[1];
             let loghr = params.get(2).copied().unwrap_or(0.0);
-            let exp_loghr = loghr.exp();
+            let exp_loghr = loghr.pexp();
             if gamma == 0.0 {
                 // γ=0: memoryless Exponential limit; shift by entry_time
                 return entry_time + neg_log_u / (alpha * exp_loghr);
             }
             // exp(gamma*T) = exp(gamma*entry) + neg_log_u * gamma / (alpha * exp_loghr)
-            let exp_entry = (gamma * entry_time).exp();
+            let exp_entry = (gamma * entry_time).pexp();
             let inner = exp_entry + neg_log_u * gamma / (alpha * exp_loghr);
             // As in `sample_event_time`, γ < 0 has a cure fraction beyond `entry`: inner ≤ 0 means
             // −log U exceeds the remaining cumulative hazard H(∞) − H(entry), so there is no event.
@@ -355,7 +356,7 @@ pub fn sample_conditional_event_time(
             if inner <= 0.0 {
                 return f64::MAX;
             }
-            inner.ln() / gamma
+            inner.pln() / gamma
         }
     };
     if t.is_finite() && t > entry_time {

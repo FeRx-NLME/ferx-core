@@ -632,9 +632,9 @@ fn individual_nll_prepared_matches_the_wrapper_it_replaced() {
 /// again, which is why the pre-fill is there.
 #[test]
 fn buffered_mh_proposal_matches_the_allocating_form() {
+    use ferx_model::dist::StandardNormal;
     use nalgebra::DVector;
     use rand::prelude::*;
-    use rand_distr::StandardNormal;
 
     // A diagonal Ω and a correlated block Ω — the second is the one where a
     // wrong `gemm` operand order or a stale buffer would actually show.

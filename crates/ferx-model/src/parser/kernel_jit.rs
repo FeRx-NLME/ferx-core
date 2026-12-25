@@ -43,6 +43,7 @@ mod plan_tests;
 pub mod reach;
 #[path = "kernel_jit_simd.rs"]
 pub(super) mod simd;
+use crate::math::PortableMath;
 pub use fixed::{record_fixed, record_repeat, Found, SolveFn};
 pub use matrix::{record_mat, MatOp};
 
@@ -898,7 +899,7 @@ impl Tr {
         Tr::mk(v, r, true)
     }
     fn sin(self) -> Self {
-        self.unary(T_SIN, Unary::Sin, self.v.sin())
+        self.unary(T_SIN, Unary::Sin, self.v.psin())
     }
     /// The `k`-th derivative of `f` at `self` ([`crate::sens::num::JetFn`]): a different-route
     /// derivative, so the recording is not `exact`.
@@ -1086,16 +1087,16 @@ impl PkNum for Tr {
         Self::k(x)
     }
     fn exp(self) -> Self {
-        self.unary(T_EXP, Unary::Exp, self.v.exp())
+        self.unary(T_EXP, Unary::Exp, self.v.pexp())
     }
     fn ln(self) -> Self {
-        self.unary(T_LN, Unary::LnRaw, self.v.ln())
+        self.unary(T_LN, Unary::LnRaw, self.v.pln())
     }
     fn abs(self) -> Self {
         self.unary(T_ABS, Unary::Abs, self.v.abs())
     }
     fn pow(self, e: Self) -> Self {
-        let v = self.v.powf(e.v);
+        let v = self.v.ppowf(e.v);
         if !self.dep && !e.dep {
             return Self::k(v);
         }
@@ -1144,16 +1145,16 @@ impl PkNum for Tr {
         self.exprel_k(0)
     }
     fn inv_logit(self) -> Self {
-        self.unary(T_INVLOGIT, Unary::InvLogit, 1.0 / (1.0 + (-self.v).exp()))
+        self.unary(T_INVLOGIT, Unary::InvLogit, 1.0 / (1.0 + (-self.v).pexp()))
     }
     fn logit(self) -> Self {
-        self.unary(T_LOGIT, Unary::Logit, (self.v / (1.0 - self.v)).ln())
+        self.unary(T_LOGIT, Unary::Logit, (self.v / (1.0 - self.v)).pln())
     }
     fn cos(self) -> Self {
-        self.unary(T_COS, Unary::Cos, self.v.cos())
+        self.unary(T_COS, Unary::Cos, self.v.pcos())
     }
     fn acos(self) -> Self {
-        self.unary(T_ACOS, Unary::Acos, self.v.acos())
+        self.unary(T_ACOS, Unary::Acos, self.v.pacos())
     }
     fn ln_gamma(self) -> Self {
         self.unary(T_LNGAMMA, Unary::LnGamma, crate::stats::special::ln_gamma(self.v))
@@ -1374,7 +1375,7 @@ impl crate::sens::num::vm::VmArith for Tr {
     }
     fn ln_vm(self) -> Self {
         let v = if self.v >= 1e-30 { self.v } else { 1e-30 };
-        self.unary(T_LN_VM, Unary::Ln, v.ln())
+        self.unary(T_LN_VM, Unary::Ln, v.pln())
     }
 }
 
@@ -2092,7 +2093,7 @@ impl Recording {
                         v(a) / c
                     }
                 }
-                Flat::Pow { a, e, .. } => v(a).powf(v(e)),
+                Flat::Pow { a, e, .. } => v(a).ppowf(v(e)),
                 Flat::Select { c, a, b, .. } => {
                     if v(c) != 0.0 {
                         v(a)
@@ -2103,17 +2104,17 @@ impl Recording {
                 Flat::Gate { b, .. } => v(b),
                 Flat::GammaPq { a, x, kind, i, j, .. } => kind.partial(v(a), v(x), i, j),
                 Flat::Unary { a, op, .. } => match op {
-                    Unary::Exp => v(a).exp(),
-                    Unary::Ln => (if v(a) >= 1e-30 { v(a) } else { 1e-30 }).ln(),
+                    Unary::Exp => v(a).pexp(),
+                    Unary::Ln => (if v(a) >= 1e-30 { v(a) } else { 1e-30 }).pln(),
                     Unary::Abs => v(a).abs(),
                     Unary::Sqrt => v(a).sqrt(),
                     Unary::SqrtRhs => (if v(a) >= 0.0 { v(a) } else { 0.0 }).sqrt(),
-                    Unary::InvLogit => 1.0 / (1.0 + (-v(a)).exp()),
-                    Unary::Logit => (v(a) / (1.0 - v(a))).ln(),
-                    Unary::Cos => v(a).cos(),
-                    Unary::Acos => v(a).acos(),
-                    Unary::LnRaw => v(a).ln(),
-                    Unary::Sin => v(a).sin(),
+                    Unary::InvLogit => 1.0 / (1.0 + (-v(a)).pexp()),
+                    Unary::Logit => (v(a) / (1.0 - v(a))).pln(),
+                    Unary::Cos => v(a).pcos(),
+                    Unary::Acos => v(a).pacos(),
+                    Unary::LnRaw => v(a).pln(),
+                    Unary::Sin => v(a).psin(),
                     Unary::Digamma => crate::stats::special::digamma(v(a)),
                     Unary::Trigamma => crate::stats::special::trigamma(v(a)),
                     Unary::Tetragamma => crate::stats::special::tetragamma(v(a)),
@@ -4722,7 +4723,7 @@ impl Interp {
                 Inst::Ceil(a) => r(a).ceil(),
                 Inst::Call1(ir::Shim1::Sqrt, a) => r(a).sqrt(),
                 Inst::Call1(s, a) => (s.f())(r(a)),
-                Inst::Powf(a, b) => r(a).powf(r(b)),
+                Inst::Powf(a, b) => r(a).ppowf(r(b)),
                 Inst::Gamma { kind, i, j, a, x: y } => (ir::gamma_shim(kind, i, j))(r(a), r(y)),
                 Inst::Cmp(cc, a, b) => f64::from(u8::from(cc.holds(r(a), r(b)))),
                 Inst::And(a, b) => f64::from(u8::from(r(a) != 0.0 && r(b) != 0.0)),

@@ -245,9 +245,9 @@ fn chain_to_phi_accumulates() {
 /// `elbo_tests::mc_kl_kernel_converges_to_the_closed_form`.
 #[test]
 fn closed_form_kl_matches_monte_carlo() {
+    use ferx_model::dist::{Distribution, StandardNormal};
     use rand::rngs::StdRng;
     use rand::SeedableRng;
-    use rand_distr::{Distribution, StandardNormal};
 
     let omega = omega_2x2();
     let fr = FullRank::new(2);
@@ -415,9 +415,9 @@ fn log_density_is_a_normalized_gaussian() {
 
     // Entropy identity: ½·log|2πe·S|.
     let entropy_want = 0.5 * (log_det + 2.0 * (std::f64::consts::TAU.ln() + 1.0));
+    use ferx_model::dist::{Distribution, StandardNormal};
     use rand::rngs::StdRng;
     use rand::SeedableRng;
-    use rand_distr::{Distribution, StandardNormal};
     let mut rng = StdRng::seed_from_u64(7);
     let n = 200_000;
     let mut acc = 0.0;

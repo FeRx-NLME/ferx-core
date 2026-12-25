@@ -484,7 +484,12 @@ fn the_advised_line_converges_and_resolves_the_warning() {
     assert!(without.converged && by_id.converged);
     assert_eq!(dw_warnings(&without).len(), 1, "{:#?}", without.warnings);
     assert!((by_occ.ofv - without.ofv).abs() < 1e-4, "{}", by_occ.ofv);
-    assert_eq!(rho(&by_occ), 0.3, "an inert ρ stays where it started");
+    // Up to the last bits of packing and unpacking it (measured 1.1e-16).
+    assert!(
+        (rho(&by_occ) - 0.3).abs() < 1e-14,
+        "an inert ρ stays where it started: {}",
+        rho(&by_occ)
+    );
     // Inert, so its decorrelated residuals are the IWRES of the model without it:
     // the same statistic (measured 0.9675346 both), and the warning names `by ID`.
     assert!(by_occ.dw_statistic.is_finite());

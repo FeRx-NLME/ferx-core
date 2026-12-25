@@ -25,6 +25,7 @@
 //! over `T` ([`implied_shape`]), so its jets are those of the exact root.
 
 use super::DensityKind;
+use crate::math::PortableMath;
 use crate::sens::jet::DualT;
 use crate::sens::num::{BranchCmp as B, HostFn, JetFn, PkNum};
 
@@ -217,7 +218,7 @@ fn gev_moments<T: PkNum>(xi: T) -> (T, T) {
 pub(super) fn latent_neg2_logpdf<T: PkNum>(kind: DensityKind, z: T, w: T, s: &[T]) -> T {
     use DensityKind as K;
     let inf = c::<T>(f64::INFINITY);
-    let ln2pi = c::<T>(std::f64::consts::TAU.ln());
+    let ln2pi = c::<T>(std::f64::consts::TAU.pln());
     let one = c::<T>(1.0);
     let two = c::<T>(2.0);
     if !w.br_cmp_c(B::Gt, 0.0) {
@@ -343,11 +344,11 @@ pub(super) fn latent_neg2_logpdf<T: PkNum>(kind: DensityKind, z: T, w: T, s: &[T
             }
             let one_m = one - u * u;
             let lf = match kind {
-                K::Biweight => c::<T>((15.0f64 / 16.0).ln()) + two * one_m.ln(),
-                K::Triweight => c::<T>((35.0f64 / 32.0).ln()) + c::<T>(3.0) * one_m.ln(),
-                K::Epanechnikov => c::<T>(0.75f64.ln()) + one_m.ln(),
-                K::Cosine => c::<T>((PI / 4.0).ln()) + (c::<T>(PI / 2.0) * u).cos().ln(),
-                K::Semicircle => c::<T>((2.0 / PI).ln()) + c::<T>(0.5) * one_m.ln(),
+                K::Biweight => c::<T>((15.0f64 / 16.0).pln()) + two * one_m.ln(),
+                K::Triweight => c::<T>((35.0f64 / 32.0).pln()) + c::<T>(3.0) * one_m.ln(),
+                K::Epanechnikov => c::<T>(0.75f64.pln()) + one_m.ln(),
+                K::Cosine => c::<T>((PI / 4.0).pln()) + (c::<T>(PI / 2.0) * u).cos().ln(),
+                K::Semicircle => c::<T>((2.0 / PI).pln()) + c::<T>(0.5) * one_m.ln(),
                 _ => (one - u.abs()).ln(),
             };
             c::<T>(-2.0) * (lf - sig.ln())
@@ -388,14 +389,14 @@ pub(super) fn latent_neg2_logpdf<T: PkNum>(kind: DensityKind, z: T, w: T, s: &[T
             let om = one + w;
             // Nakagami: ln p = ln 2 + m ln m − lnΓ(m) − m ln Ω + (2m − 1) ln η − mη²/Ω.
             let eta = z.exp();
-            pos(c::<T>(2f64.ln()) + m * m.ln() - m.ln_gamma() - m * om.ln() + (two * m - one) * z
+            pos(c::<T>(2f64.pln()) + m * m.ln() - m.ln_gamma() - m * om.ln() + (two * m - one) * z
                 - m * eta * eta / om)
         }
         K::Rayleigh => {
             // Weibull k = 2 with mean 1: σ = √(2/π).
             let s2 = 2.0 / PI;
             let eta = z.exp();
-            pos(z - c::<T>(s2.ln()) - eta * eta * c(1.0 / (2.0 * s2)))
+            pos(z - c::<T>(s2.pln()) - eta * eta * c(1.0 / (2.0 * s2)))
         }
         K::Weibull => {
             let Some(k) = weibull_k(w) else {
@@ -528,7 +529,7 @@ pub(super) fn latent_neg2_logpdf<T: PkNum>(kind: DensityKind, z: T, w: T, s: &[T
 /// `m⁻¹(η)`), at variance or scale `w` and shapes `s`. `NaN` when the parameters admit no
 /// distribution.
 pub(super) fn sample_eta(kind: DensityKind, w: f64, s: &[f64], rng: &mut impl rand::Rng) -> f64 {
-    use rand_distr::{
+    use crate::dist::{
         Beta, Cauchy, ChiSquared, Distribution, Gamma, Gumbel, InverseGaussian,
         NormalInverseGaussian, Poisson, StandardNormal, Uniform,
     };
@@ -547,12 +548,12 @@ pub(super) fn sample_eta(kind: DensityKind, w: f64, s: &[f64], rng: &mut impl ra
         }
         K::Logistic => {
             let u = draw_u(rng);
-            (3.0 * w).sqrt() / PI * (u / (1.0 - u)).ln()
+            (3.0 * w).sqrt() / PI * (u / (1.0 - u)).pln()
         }
         K::Laplace => {
             let b = (w / 2.0).sqrt();
             let u = draw_u(rng) - 0.5;
-            -b * u.signum() * (1.0 - 2.0 * u.abs()).ln()
+            -b * u.signum() * (1.0 - 2.0 * u.abs()).pln()
         }
         K::Cauchy => Cauchy::new(0.0, w.sqrt()).map_or(f64::NAN, |d| d.sample(rng)),
         K::Gumbel => {
@@ -573,10 +574,10 @@ pub(super) fn sample_eta(kind: DensityKind, w: f64, s: &[f64], rng: &mut impl ra
         }
         K::PGeneralizedGaussian => {
             let p = s[0];
-            let a = (w * (special::ln_gamma(1.0 / p) - special::ln_gamma(3.0 / p)).exp()).sqrt();
+            let a = (w * (special::ln_gamma(1.0 / p) - special::ln_gamma(3.0 / p)).pexp()).sqrt();
             let g = Gamma::new(1.0 / p, 1.0).map_or(f64::NAN, |d| d.sample(rng));
             let sign = if draw_u(rng) < 0.5 { -1.0 } else { 1.0 };
-            sign * a * g.powf(1.0 / p)
+            sign * a * g.ppowf(1.0 / p)
         }
         K::GeneralizedExtremeValue => {
             let xi = s[0];
@@ -584,10 +585,10 @@ pub(super) fn sample_eta(kind: DensityKind, w: f64, s: &[f64], rng: &mut impl ra
             let sigma = (w / vr).sqrt();
             let mu = -sigma * m1;
             // x = μ + σ((−ln U)^{−ξ} − 1)/ξ = μ + σ·expm1(−ξ ln(−ln U))/ξ.
-            let l = -(-draw_u(rng).ln()).ln();
+            let l = -(-draw_u(rng).pln()).pln();
             mu + sigma * expm1_over(l, xi)
         }
-        K::Arcsine => (2.0 * w).sqrt() * (PI * draw_u(rng)).cos(),
+        K::Arcsine => (2.0 * w).sqrt() * (PI * draw_u(rng)).pcos(),
         K::Uniform => (3.0 * w).sqrt() * (2.0 * draw_u(rng) - 1.0),
         K::Biweight | K::Triweight | K::Epanechnikov | K::Semicircle => {
             let (shape, v1) = match kind {
@@ -602,11 +603,11 @@ pub(super) fn sample_eta(kind: DensityKind, w: f64, s: &[f64], rng: &mut impl ra
         K::Cosine => {
             let sig = (w / (1.0 - 8.0 / (PI * PI))).sqrt();
             // F(u) = (1 + sin(πu/2))/2 ⇒ u = (2/π) asin(2U − 1).
-            sig * 2.0 / PI * (2.0 * draw_u(rng) - 1.0).asin()
+            sig * 2.0 / PI * (2.0 * draw_u(rng) - 1.0).pasin()
         }
         K::SymTriangular => (6.0 * w).sqrt() * (draw_u(rng) + draw_u(rng) - 1.0),
         K::Gamma | K::ChiSq => Gamma::new(1.0 / w, w).map_or(f64::NAN, |d| d.sample(rng)),
-        K::Exponential => -draw_u(rng).ln(),
+        K::Exponential => -draw_u(rng).pln(),
         K::Erlang => Gamma::new(s[0], 1.0 / s[0]).map_or(f64::NAN, |d| d.sample(rng)),
         K::InvGamma => {
             let alpha = 2.0 + 1.0 / w;
@@ -614,12 +615,12 @@ pub(super) fn sample_eta(kind: DensityKind, w: f64, s: &[f64], rng: &mut impl ra
         }
         K::LogNormal => {
             let n: f64 = StandardNormal.sample(rng);
-            (w.sqrt() * n).exp()
+            (w.sqrt() * n).pexp()
         }
         K::LogNormalMean => {
-            let s2 = w.ln_1p();
+            let s2 = w.pln_1p();
             let n: f64 = StandardNormal.sample(rng);
-            (-0.5 * s2 + s2.sqrt() * n).exp()
+            (-0.5 * s2 + s2.sqrt() * n).pexp()
         }
         K::Chi => {
             let Some(m) = nakagami_m(w) else {
@@ -627,20 +628,20 @@ pub(super) fn sample_eta(kind: DensityKind, w: f64, s: &[f64], rng: &mut impl ra
             };
             Gamma::new(m, (1.0 + w) / m).map_or(f64::NAN, |d| d.sample(rng).sqrt())
         }
-        K::Rayleigh => (2.0f64 / PI).sqrt() * (-2.0 * draw_u(rng).ln()).sqrt(),
+        K::Rayleigh => (2.0f64 / PI).sqrt() * (-2.0 * draw_u(rng).pln()).sqrt(),
         K::Weibull => {
             let Some(k) = weibull_k(w) else {
                 return f64::NAN;
             };
-            let lam = (-special::ln_gamma(1.0 + 1.0 / k)).exp();
-            lam * (-draw_u(rng).ln()).powf(1.0 / k)
+            let lam = (-special::ln_gamma(1.0 + 1.0 / k)).pexp();
+            lam * (-draw_u(rng).pln()).ppowf(1.0 / k)
         }
         K::Frechet => {
             let Some(a) = frechet_alpha(w) else {
                 return f64::NAN;
             };
-            let sc = (-special::ln_gamma(1.0 - 1.0 / a)).exp();
-            sc * (-draw_u(rng).ln()).powf(-1.0 / a)
+            let sc = (-special::ln_gamma(1.0 - 1.0 / a)).pexp();
+            sc * (-draw_u(rng).pln()).ppowf(-1.0 / a)
         }
         K::InverseGaussian => {
             InverseGaussian::new(1.0, 1.0 / w).map_or(f64::NAN, |d| d.sample(rng))
@@ -674,14 +675,14 @@ pub(super) fn sample_eta(kind: DensityKind, w: f64, s: &[f64], rng: &mut impl ra
                     let mut s = 0.0;
                     for k in 1..=20 {
                         let a = ((2 * k - 1) as f64).powi(2) * PI * PI;
-                        s += (-a / (8.0 * x * x)).exp();
+                        s += (-a / (8.0 * x * x)).pexp();
                     }
                     (2.0 * PI).sqrt() / x * s
                 } else {
                     let mut s = 0.0;
                     for k in 1..=20 {
                         let kf = k as f64;
-                        s += if k % 2 == 1 { 1.0 } else { -1.0 } * (-2.0 * kf * kf * x * x).exp();
+                        s += if k % 2 == 1 { 1.0 } else { -1.0 } * (-2.0 * kf * kf * x * x).pexp();
                     }
                     1.0 - 2.0 * s
                 }
@@ -704,17 +705,17 @@ pub(super) fn sample_eta(kind: DensityKind, w: f64, s: &[f64], rng: &mut impl ra
         K::Pareto => {
             let a = 1.0 + (1.0 + 1.0 / w).sqrt();
             let xm = (a - 1.0) / a;
-            xm * draw_u(rng).powf(-1.0 / a)
+            xm * draw_u(rng).ppowf(-1.0 / a)
         }
         K::GeneralizedPareto => {
             let xi = (1.0 - 1.0 / w) / 2.0;
             let sigma = 1.0 - xi;
             // x = σ·((1 − U)^{−ξ} − 1)/ξ = σ·expm1(−ξ ln(1 − U))/ξ.
-            sigma * expm1_over(-(1.0 - draw_u(rng)).ln(), xi)
+            sigma * expm1_over(-(1.0 - draw_u(rng)).pln(), xi)
         }
         K::LogUniform => {
-            let (a, b) = (s[0].ln(), s[1].ln());
-            (a + (b - a) * draw_u(rng)).exp()
+            let (a, b) = (s[0].pln(), s[1].pln());
+            (a + (b - a) * draw_u(rng)).pexp()
         }
         K::Beta => {
             let mu = s[0];
@@ -724,8 +725,8 @@ pub(super) fn sample_eta(kind: DensityKind, w: f64, s: &[f64], rng: &mut impl ra
         K::LogitNormal => {
             let mu = s[0];
             let n: f64 = StandardNormal.sample(rng);
-            let z = (mu / (1.0 - mu)).ln() + w.sqrt() * n;
-            1.0 / (1.0 + (-z).exp())
+            let z = (mu / (1.0 - mu)).pln() + w.sqrt() * n;
+            1.0 / (1.0 + (-z).pexp())
         }
     }
 }
@@ -849,7 +850,7 @@ pub(super) fn ln_ncx2_series<T: PkNum>(y: T, k: T, lam: T) -> T {
     let lchi = |kk: T| {
         (kk * c(0.5) - one) * y.ln()
             - y * c(0.5)
-            - kk * c(0.5 * 2f64.ln())
+            - kk * c(0.5 * 2f64.pln())
             - (kk * c(0.5)).ln_gamma()
     };
     if hl.br_cmp_c(B::Eq, 0.0) {
@@ -906,7 +907,7 @@ pub(super) fn effect_moments(kind: DensityKind, w: f64, s: &[f64]) -> Option<(f6
         K::Rayleigh => Some((1.0, 4.0 / PI - 1.0)),
         K::Beta => Some((*s.first()?, w)),
         // Median 1, ln η ~ N(0, ω): mean e^{ω/2}, variance (e^ω − 1)·e^ω.
-        K::LogNormal => Some(((0.5 * w).exp(), w.exp_m1() * w.exp())),
+        K::LogNormal => Some(((0.5 * w).pexp(), w.pexp_m1() * w.pexp())),
         K::Logistic
         | K::Laplace
         | K::Gumbel
@@ -997,7 +998,7 @@ pub(super) fn eta_cdf<T: PkNum>(kind: DensityKind, x: T, w: T, s: &[T]) -> Optio
             let (h, n) = (0.02, 2300);
             let mut acc = zero;
             for i in 0..=n {
-                let du = sd * c((-40.0 + h * i as f64).exp());
+                let du = sd * c((-40.0 + h * i as f64).pexp());
                 let wt = if i == 0 || i == n { 0.5 } else { 1.0 };
                 acc = acc + c::<T>(wt * h) * eta_log_pdf(kind, x - du, w, s).exp() * du;
             }

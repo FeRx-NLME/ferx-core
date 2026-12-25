@@ -14,6 +14,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use super::num::PkNum;
+use crate::math::PortableMath;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 use std::sync::OnceLock;
 
@@ -292,14 +293,14 @@ impl<const P: usize, const ORD: usize, const L: usize> PkNum for Taylor<P, ORD, 
     crate::sens::num::plain_pknum_methods!();
     crate::sens::num::plain_sin_exprel!();
     fn exp(self) -> Self {
-        let e = self.c[0].exp();
+        let e = self.c[0].pexp();
         self.compose(&[e; MAX_ORD + 1][..=ORD])
     }
     fn ln(self) -> Self {
         // `d_k = (−1)^{k−1} (k−1)! / x^k`.
         let x = self.c[0];
         let mut d = [0.0; MAX_ORD + 1];
-        d[0] = x.ln();
+        d[0] = x.pln();
         let mut f = 1.0 / x;
         for k in 1..=ORD {
             d[k] = f;
@@ -318,7 +319,7 @@ impl<const P: usize, const ORD: usize, const L: usize> PkNum for Taylor<P, ORD, 
         let mut d = [0.0; MAX_ORD + 1];
         let mut a = 1.0;
         for k in 0..=ORD {
-            d[k] = a * x.powf(0.5 - k as f64);
+            d[k] = a * x.ppowf(0.5 - k as f64);
             a *= 0.5 - k as f64;
         }
         // The value as `f64::sqrt` computes it.
@@ -332,12 +333,12 @@ impl<const P: usize, const ORD: usize, const L: usize> PkNum for Taylor<P, ORD, 
             let (a, n) = (self.c[0], e.c[0]);
             if a == 0.0 {
                 // `x¹` is `x`, whose slope at zero is `1`; every other exponent is flat (#3158).
-                return if n == 1.0 { self } else { Self::constant(a.powf(n)) };
+                return if n == 1.0 { self } else { Self::constant(a.ppowf(n)) };
             }
             let mut d = [0.0; MAX_ORD + 1];
             let mut fall = 1.0;
             for k in 0..=ORD {
-                d[k] = fall * a.powf(n - k as f64);
+                d[k] = fall * a.ppowf(n - k as f64);
                 fall *= n - k as f64;
             }
             return self.compose(&d[..=ORD]);
@@ -352,7 +353,7 @@ impl<const P: usize, const ORD: usize, const L: usize> PkNum for Taylor<P, ORD, 
         }
     }
     fn inv_logit(self) -> Self {
-        let u = 1.0 / (1.0 + (-self.c[0]).exp());
+        let u = 1.0 / (1.0 + (-self.c[0]).pexp());
         let v = u * (1.0 - u);
         let d = [
             u,
@@ -367,7 +368,7 @@ impl<const P: usize, const ORD: usize, const L: usize> PkNum for Taylor<P, ORD, 
         // `ln x − ln(1 − x)`: `d_k = (k−1)!·((−1)^{k−1}/x^k + 1/(1−x)^k)`.
         let x = self.c[0];
         let mut d = [0.0; MAX_ORD + 1];
-        d[0] = (x / (1.0 - x)).ln();
+        d[0] = (x / (1.0 - x)).pln();
         let mut fact = 1.0;
         for k in 1..=ORD {
             if k > 1 {
@@ -379,7 +380,7 @@ impl<const P: usize, const ORD: usize, const L: usize> PkNum for Taylor<P, ORD, 
         self.compose(&d[..=ORD])
     }
     fn cos(self) -> Self {
-        let (s, c) = self.c[0].sin_cos();
+        let (s, c) = self.c[0].psin_cos();
         let d = [c, -s, -c, s, c];
         self.compose(&d[..=ORD])
     }
@@ -387,11 +388,11 @@ impl<const P: usize, const ORD: usize, const L: usize> PkNum for Taylor<P, ORD, 
         let x = self.c[0];
         let s = 1.0 - x * x;
         let d = [
-            x.acos(),
-            -s.powf(-0.5),
-            -x * s.powf(-1.5),
-            -(1.0 + 2.0 * x * x) * s.powf(-2.5),
-            -3.0 * x * (2.0 * x * x + 3.0) * s.powf(-3.5),
+            x.pacos(),
+            -s.ppowf(-0.5),
+            -x * s.ppowf(-1.5),
+            -(1.0 + 2.0 * x * x) * s.ppowf(-2.5),
+            -3.0 * x * (2.0 * x * x + 3.0) * s.ppowf(-3.5),
         ];
         self.compose(&d[..=ORD])
     }

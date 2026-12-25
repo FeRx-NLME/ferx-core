@@ -20,6 +20,7 @@
 //! `solve_ode_dense` and [`solve_ode_g`]) and [`solve_ode_until_threshold`] (event-time
 //! root-finding). `make_stepper` is the single place a method name selects an implementation.
 
+use crate::math::PortableMath;
 use crate::sens::num::NonRecRead;
 use crate::sens::num::PkNum;
 
@@ -149,6 +150,14 @@ impl OdeAutoSwitchState {
         self.rk_stiff = 0;
         self.rk_nonstiff = 0;
     }
+}
+
+/// `err_norm^(-err_exp)`, the step-size controller's factor before its safety margin. As
+/// `exp(-e·ln x)` rather than a power: it runs once per step, where the portable `powf`
+/// (17.7 ns against 5.6 ns) cost 10% of a fit, and a step size needs no last-digit accuracy.
+#[inline]
+fn error_step_scale(err_norm: f64, err_exp: f64) -> f64 {
+    (-err_exp * err_norm.pln()).pexp()
 }
 
 /// Step-shrink factor applied when the local error estimate is non-finite (NaN/∞). The
@@ -2247,7 +2256,7 @@ pub fn plain_attempts<T: PkNum, S: Stepper<T> + ?Sized>(
         let factor = if !err_norm.is_finite() {
             NONFINITE_ERR_SHRINK_FACTOR
         } else if err_norm > 1e-15 {
-            0.9 * err_norm.powf(-err_exp)
+            0.9 * error_step_scale(err_norm, err_exp)
         } else {
             5.0
         };
@@ -2720,7 +2729,7 @@ pub fn integrate_dense_g<T: PkNum>(
         let factor = if !err_norm.is_finite() {
             NONFINITE_ERR_SHRINK_FACTOR
         } else if err_norm > 1e-15 {
-            safety * err_norm.powf(-err_exp)
+            safety * error_step_scale(err_norm, err_exp)
         } else {
             5.0
         };
@@ -3265,7 +3274,7 @@ pub fn until_threshold_with(
         let factor = if !err_norm.is_finite() {
             NONFINITE_ERR_SHRINK_FACTOR
         } else if err_norm > 1e-15 {
-            safety * err_norm.powf(-err_exp)
+            safety * error_step_scale(err_norm, err_exp)
         } else {
             5.0
         };

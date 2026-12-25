@@ -23,6 +23,7 @@
 //! Gaussian term), so it is exact.
 
 use ferx_model::internal::EtaDensityInternal;
+use ferx_model::math::PortableMath;
 
 use crate::sens::jet::DualT;
 use crate::sens::num::PkNum;
@@ -63,7 +64,7 @@ pub(crate) struct DensityMstep {
 /// `logit((θ − lo)/(hi − lo))`, and back.
 fn to_unit(theta: f64, lo: f64, hi: f64) -> f64 {
     let u = ((theta - lo) / (hi - lo)).clamp(1e-12, 1.0 - 1e-12);
-    (u / (1.0 - u)).ln()
+    (u / (1.0 - u)).pln()
 }
 
 fn from_unit<T: PkNum>(phi: T, lo: f64, hi: f64) -> T {
@@ -258,7 +259,7 @@ impl BlockPrior {
         let Some(ch) = om.clone().cholesky() else {
             return f64::NEG_INFINITY;
         };
-        let log_det = 2.0 * ch.l().diagonal().iter().map(|v| v.ln()).sum::<f64>();
+        let log_det = 2.0 * ch.l().diagonal().iter().map(|v| v.pln()).sum::<f64>();
         match self {
             BlockPrior::InverseWishart { nu, lambda } => {
                 let oi = ch.inverse();
@@ -272,12 +273,12 @@ impl BlockPrior {
             }
             BlockPrior::Lkj { eta, a, b } => {
                 let d: Vec<f64> = (0..om.nrows()).map(|i| om[(i, i)]).collect();
-                let log_det_r = log_det - d.iter().map(|v| v.ln()).sum::<f64>();
+                let log_det_r = log_det - d.iter().map(|v| v.pln()).sum::<f64>();
                 let mut lp = (eta - 1.0) * log_det_r;
                 for (i, &w) in d.iter().enumerate() {
-                    lp += -(a + 1.0) * w.ln() - b[i] / w;
+                    lp += -(a + 1.0) * w.pln() - b[i] / w;
                 }
-                lp - 0.5 * (n - 1.0) * d.iter().map(|v| v.ln()).sum::<f64>()
+                lp - 0.5 * (n - 1.0) * d.iter().map(|v| v.pln()).sum::<f64>()
             }
             BlockPrior::Diagonal(_) => unreachable!("returned above"),
         }
@@ -297,7 +298,7 @@ pub(crate) fn mh_group_omega_prior(
     d: &EtaDensity, etas: &[Vec<f64>], omega: &mut DMatrix<f64>, theta: &[f64], prior: &BlockPrior,
     step: f64, rng: &mut impl rand::Rng,
 ) -> bool {
-    use rand_distr::{Distribution, StandardNormal, Uniform};
+    use ferx_model::dist::{Distribution, StandardNormal, Uniform};
     let n = d.etas().len();
     let diag = d.diagonal_omega();
     let layout = GroupLayout {
@@ -311,9 +312,9 @@ pub(crate) fn mh_group_omega_prior(
         let mut log_det = 0.0;
         let mut log_jac = 0.0;
         for (i, row) in l.iter().enumerate() {
-            log_det += 2.0 * row[i].ln();
+            log_det += 2.0 * row[i].pln();
             // ψ → Ω: the log-Cholesky Jacobian, or for a diagonal block ωᵢ = e^{2ψᵢ}'s.
-            log_jac += if diag { 2.0 } else { (n - i + 1) as f64 } * row[i].ln();
+            log_jac += if diag { 2.0 } else { (n - i + 1) as f64 } * row[i].pln();
         }
         let lm = DMatrix::from_fn(n, n, |i, j| l[i][j]);
         let om = &lm * lm.transpose();
@@ -334,7 +335,7 @@ pub(crate) fn mh_group_omega_prior(
     );
     let (l0, l1) = (log_target(&psi0), log_target(&psi1));
     let log_u =
-        Uniform::new(0.0f64, 1.0).map_or(0.0, |u| u.sample(rng)).max(f64::MIN_POSITIVE).ln();
+        Uniform::new(0.0f64, 1.0).map_or(0.0, |u| u.sample(rng)).max(f64::MIN_POSITIVE).pln();
     if l1.is_finite() && log_u < l1 - l0 {
         let mut theta_scratch = theta.to_vec();
         unpack(d, &layout, &psi1, omega, &mut theta_scratch);
@@ -356,7 +357,7 @@ fn pack(d: &EtaDensity, l: &GroupLayout, omega: &DMatrix<f64>, theta: &[f64]) ->
         for i in 0..n {
             for j in 0..=i {
                 if i == j {
-                    v.push(chol[(i, i)].ln());
+                    v.push(chol[(i, i)].pln());
                 } else if !l.diag {
                     v.push(chol[(i, j)]);
                 }
@@ -478,7 +479,7 @@ fn group_log_density<T: PkNum>(
         })
         .collect();
     let corr = correction_g(&[local], &zt, |a, b| oi[a][b], |k| shape_vals[k]);
-    let ln_2pi = std::f64::consts::TAU.ln();
+    let ln_2pi = std::f64::consts::TAU.pln();
     c(-0.5) * (q + log_det + c(n as f64 * ln_2pi) + corr)
 }
 

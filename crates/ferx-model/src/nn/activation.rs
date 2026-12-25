@@ -7,6 +7,7 @@
 //! thresholds), and the exporter in [`super::export`] runs in a build without
 //! `nn` — the build ferx-r ships.
 
+use crate::math::PortableMath;
 /// Element-wise activation functions for hidden / output layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activation {
@@ -60,14 +61,14 @@ impl Activation {
                 if x > 20.0 {
                     x
                 } else if x < -20.0 {
-                    x.exp()
+                    x.pexp()
                 } else {
-                    (1.0 + x.exp()).ln()
+                    (1.0 + x.pexp()).pln()
                 }
             }
-            Activation::Tanh => x.tanh(),
+            Activation::Tanh => x.ptanh(),
             Activation::Sigmoid => sigmoid(x),
-            Activation::Exp => x.exp(),
+            Activation::Exp => x.pexp(),
         }
     }
 
@@ -115,12 +116,12 @@ impl Activation {
                 } else {
                     // `exp_m1` keeps the small-`y` end accurate, where `exp(y) - 1`
                     // would lose most of its significant digits to cancellation.
-                    Some(y.exp_m1().ln())
+                    Some(y.pexp_m1().pln())
                 }
             }
-            Activation::Tanh => (y.abs() < 1.0).then(|| y.atanh()),
-            Activation::Sigmoid => (y > 0.0 && y < 1.0).then(|| (y / (1.0 - y)).ln()),
-            Activation::Exp => (y > 0.0).then(|| y.ln()),
+            Activation::Tanh => (y.abs() < 1.0).then(|| y.patanh()),
+            Activation::Sigmoid => (y > 0.0 && y < 1.0).then(|| (y / (1.0 - y)).pln()),
+            Activation::Exp => (y > 0.0).then(|| y.pln()),
         }
     }
 
@@ -152,14 +153,14 @@ impl Activation {
             }
             Activation::Softplus => sigmoid(x),
             Activation::Tanh => {
-                let t = x.tanh();
+                let t = x.ptanh();
                 1.0 - t * t
             }
             Activation::Sigmoid => {
                 let s = sigmoid(x);
                 s * (1.0 - s)
             }
-            Activation::Exp => x.exp(),
+            Activation::Exp => x.pexp(),
         }
     }
 }
@@ -171,9 +172,9 @@ impl Activation {
 #[inline]
 pub fn sigmoid(x: f64) -> f64 {
     if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
+        1.0 / (1.0 + (-x).pexp())
     } else {
-        let ex = x.exp();
+        let ex = x.pexp();
         ex / (1.0 + ex)
     }
 }

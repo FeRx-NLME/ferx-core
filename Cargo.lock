@@ -560,7 +560,6 @@ dependencies = [
  "nalgebra",
  "nlopt",
  "rand 0.10.3",
- "rand_distr",
  "rayon",
  "regex",
  "serde",
@@ -584,6 +583,7 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "csv",
+ "libm",
  "nalgebra",
  "rand 0.10.3",
  "rand_distr",
@@ -605,6 +605,7 @@ dependencies = [
  "ferx-core",
  "ferx-tools",
  "libc",
+ "libm",
  "nalgebra",
  "rand 0.10.3",
  "serde",
@@ -619,6 +620,7 @@ version = "0.5.0"
 dependencies = [
  "csv",
  "ferx-core",
+ "libm",
  "nalgebra",
  "rand 0.10.3",
  "rayon",
@@ -1368,6 +1370,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f45c644a9f3a386f9288625d9f0c1e999e1acf07a37df35d0516c7f199d9cb2"
 dependencies = [
  "approx",
+ "libm",
  "num-complex",
  "num-traits",
  "wide",

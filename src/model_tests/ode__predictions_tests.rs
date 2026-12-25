@@ -14390,8 +14390,8 @@ fn an_ss_record_resets_the_absorption_forcing_in_both_walkers() {
 fn the_ss_equilibration_trough_is_bit_identical_under_the_reset_gate() {
     let dose = DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0);
     let kernels: [(InputRateKind, &[usize], [f64; 2], [u64; 1]); 2] = [
-        (InputRateKind::FirstOrder, &[ARG_1], [0.15, 0.0], [4634618751664397139]),
-        (InputRateKind::Transit, &[ARG_1, ARG_2], [3.0, 6.0], [4635133047215333974]),
+        (InputRateKind::FirstOrder, &[ARG_1], [0.15, 0.0], [4634618751664397140]),
+        (InputRateKind::Transit, &[ARG_1, ARG_2], [3.0, 6.0], [4635133047215333972]),
     ];
     for (kind, slots, args, bits) in kernels {
         let mut ode = first_order_one_cpt_spec();

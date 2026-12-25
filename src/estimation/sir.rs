@@ -8,6 +8,7 @@
 //! more robust than the asymptotic covariance matrix.
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::cold_sort::ColdSort;
 use crate::diagnostics::EngineError;
@@ -23,10 +24,10 @@ use crate::estimation::uncertainty_samples::{
     log_abs_jacobian_natural, logit_theta_coords, to_draw_scale, LogitThetaCoord,
 };
 use crate::types::*;
+use ferx_model::dist::{ChiSquared, Distribution, StandardNormal, WeightedIndex};
 use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use rand_distr::{weighted::WeightedIndex, ChiSquared, Distribution, StandardNormal};
 
 pub(crate) use crate::estimation::sir_settings::percentile_ci;
 pub use crate::estimation::sir_settings::{SirDiagnostics, SirDrawOutcome, SirSettings};
@@ -523,13 +524,13 @@ fn describe_direction(eigenvectors: &DMatrix<f64>, col: usize, names: &[String])
 /// (`sir_df = normal`) the multivariate normal, whose t formulas are `∞ / ∞` (#1819).
 fn proposal_log_density(nu: f64, d: f64, log_det: f64, quad_form: f64) -> f64 {
     let (log_norm, log_kernel) = if nu.is_infinite() {
-        (-(d / 2.0) * (2.0 * std::f64::consts::PI).ln(), -0.5 * quad_form)
+        (-(d / 2.0) * (2.0 * std::f64::consts::PI).pln(), -0.5 * quad_form)
     } else {
         (
             lgamma((nu + d) / 2.0)
                 - lgamma(nu / 2.0)
-                - (d / 2.0) * (nu * std::f64::consts::PI).ln(),
-            -((nu + d) / 2.0) * (1.0 + quad_form / nu).ln(),
+                - (d / 2.0) * (nu * std::f64::consts::PI).pln(),
+            -((nu + d) / 2.0) * (1.0 + quad_form / nu).pln(),
         )
     };
     log_norm - 0.5 * log_det + log_kernel
@@ -733,11 +734,11 @@ pub(crate) fn condition_free_proposal(
         },
     )?;
     // `|Σ| = |C| · Π dᵢ²`.
-    let log_det_scale: f64 = scales.iter().flatten().map(|di| 2.0 * di.ln()).sum();
+    let log_det_scale: f64 = scales.iter().flatten().map(|di| 2.0 * di.pln()).sum();
 
     Ok(ConditionedProposal {
         chol,
-        log_det: lambdas.iter().map(|l| l.ln()).sum::<f64>() + log_det_scale,
+        log_det: lambdas.iter().map(|l| l.pln()).sum::<f64>() + log_det_scale,
         null_dirs,
         capped_dirs: capped.into_iter().map(|(_, d)| d).collect(),
     })
@@ -1269,7 +1270,7 @@ fn run_sir_in_box(
         )));
     }
 
-    let weights: Vec<f64> = log_weights.iter().map(|lw| (lw - max_log_w).exp()).collect();
+    let weights: Vec<f64> = log_weights.iter().map(|lw| (lw - max_log_w).pexp()).collect();
     let sum_w: f64 = weights.iter().sum();
     let normalized_weights: Vec<f64> = weights.iter().map(|w| w / sum_w).collect();
 
@@ -1633,7 +1634,7 @@ fn lgamma(x: f64) -> f64 {
         sum += c / (xm1 + (i + 1) as f64);
     }
     let t = xm1 + G + 0.5;
-    0.5 * (2.0 * std::f64::consts::PI).ln() + (xm1 + 0.5) * t.ln() - t + sum.ln()
+    0.5 * (2.0 * std::f64::consts::PI).pln() + (xm1 + 0.5) * t.pln() - t + sum.pln()
 }
 
 #[cfg(test)]

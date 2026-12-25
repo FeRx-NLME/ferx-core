@@ -82,6 +82,7 @@
 //! and without a group.
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::parser::model_parser::{eval_typical_value, CovariateSnapshot};
 use crate::types::{CompiledModel, CovariateMuRef, MuTransform, Population, Subject};
@@ -133,7 +134,7 @@ impl GroupMember<'_> {
         match self.transform {
             MuTransform::Log => {
                 if a.is_finite() && a > 0.0 {
-                    a.ln()
+                    a.pln()
                 } else {
                     f64::NAN
                 }
@@ -984,8 +985,8 @@ impl CovariateMuGroup<'_> {
         }
         let w = prior_weight(input.omega);
         let packs = |t: usize| input.theta_packs_log.get(t).copied().unwrap_or(true);
-        let pack = |t: usize, v: f64| if packs(t) { v.max(1e-10).ln() } else { v };
-        let unpack = |t: usize, v: f64| if packs(t) { v.exp() } else { v };
+        let pack = |t: usize, v: f64| if packs(t) { v.max(1e-10).pln() } else { v };
+        let unpack = |t: usize, v: f64| if packs(t) { v.pexp() } else { v };
         let d = free.len();
         let x0: Vec<f64> = free.iter().map(|&t| pack(t, input.theta[t])).collect();
         let lower: Vec<f64> = free
@@ -997,7 +998,7 @@ impl CovariateMuGroup<'_> {
             .map(|&t| {
                 let hi = input.theta_upper.get(t).copied().unwrap_or(1e9);
                 if packs(t) {
-                    hi.min(1e9).ln()
+                    hi.min(1e9).pln()
                 } else {
                     hi
                 }

@@ -65,7 +65,7 @@ fn kernel_oracle() -> (DVector<f64>, DMatrix<f64>, Vec<f64>) {
 fn mvn_sims(mu: &DVector<f64>, sigma: &DMatrix<f64>, k: usize, seed: u64) -> DMatrix<f64> {
     let l = nalgebra::Cholesky::new(sigma.clone()).expect("PD").l();
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = Normal::new(0.0, 1.0).unwrap();
+    let normal = StandardNormal;
     let n = mu.len();
     let mut sims = DMatrix::<f64>::zeros(n, k);
     for c in 0..k {

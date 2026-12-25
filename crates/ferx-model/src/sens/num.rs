@@ -4,6 +4,7 @@
 //! `parser::kernel_jit::Tr`). The same source is monomorphised for each numeric type.
 
 use super::dual2::Dual2;
+use crate::math::PortableMath;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 /// Size above which a dual's arithmetic is called out of line rather than inlined at every
@@ -224,8 +225,8 @@ impl JetFn {
             JetFn::LogNormCdf => crate::stats::special::log_normal_cdf_jet(x),
             JetFn::InvMills => crate::stats::special::inv_mills_jet(x),
             JetFn::ExpM1 => {
-                let e = x.exp();
-                [x.exp_m1(), e, e, e, e]
+                let e = x.pexp();
+                [x.pexp_m1(), e, e, e, e]
             }
             JetFn::Exprel => std::array::from_fn(|m| crate::ode::linear::exprel_k(x, m)),
             JetFn::LnGamma => {
@@ -885,7 +886,7 @@ macro_rules! plain_sin_exprel {
         #[inline]
         fn sin(self) -> Self {
             let v = $crate::sens::num::NonRecording::val(self);
-            let (s, c) = (v.sin(), v.cos());
+            let (s, c) = v.psin_cos();
             self.lift4(s, c, -s, -c, s)
         }
         #[inline]
@@ -999,11 +1000,11 @@ impl PkNum for f64 {
     plain_pknum_methods!();
     #[inline]
     fn exp(self) -> Self {
-        f64::exp(self)
+        crate::math::exp(self)
     }
     #[inline]
     fn ln(self) -> Self {
-        f64::ln(self)
+        crate::math::ln(self)
     }
     #[inline]
     fn sqrt(self) -> Self {
@@ -1011,7 +1012,7 @@ impl PkNum for f64 {
     }
     #[inline]
     fn pow(self, e: Self) -> Self {
-        f64::powf(self, e)
+        crate::math::powf(self, e)
     }
     #[inline]
     fn abs(self) -> Self {
@@ -1019,23 +1020,23 @@ impl PkNum for f64 {
     }
     #[inline]
     fn inv_logit(self) -> Self {
-        1.0 / (1.0 + f64::exp(-self))
+        1.0 / (1.0 + crate::math::exp(-self))
     }
     #[inline]
     fn logit(self) -> Self {
-        f64::ln(self / (1.0 - self))
+        crate::math::ln(self / (1.0 - self))
     }
     #[inline]
     fn cos(self) -> Self {
-        f64::cos(self)
+        crate::math::cos(self)
     }
     #[inline]
     fn sin(self) -> Self {
-        f64::sin(self)
+        crate::math::sin(self)
     }
     #[inline]
     fn acos(self) -> Self {
-        f64::acos(self)
+        crate::math::acos(self)
     }
     #[inline]
     fn guard_floor(self, lo: f64) -> Self {

@@ -1175,7 +1175,7 @@ fn preflight_is_executable_and_lists_every_group() {
         ("check", 6),
         // ferx-core ci,markov,nn · ferx-core ci --lib (#2075) · ci,markov,nn --lib (#3041) · members · ferx-cli without
         // search (#3187)
-        ("clippy", 5),
+        ("clippy", 6),
         ("rustdoc", 2),    // ferx-core rustdoc · members
         ("docs", 2),       // cargo test -p docs-lint · cargo clippy -p docs-lint
         ("patterns", 2),   // cargo test -p patterns-lint · cargo clippy -p patterns-lint (#2634)

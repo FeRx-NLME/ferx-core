@@ -30,6 +30,7 @@
 //! early stopping would simply trade under-convergence for a noisy last iterate.
 
 use ferx_model::internal::{CompiledModelInternal, EtaDensityInternal};
+use ferx_model::math::PortableMath;
 
 use crate::stats::stacked_layout::{kappa_offset, stacked_width};
 use nalgebra::DVector;
@@ -483,7 +484,7 @@ fn write_omega_block(
     for (slot, (i, j)) in
         crate::estimation::parameterization::lower_tri_iter(omega.dim(), diagonal).enumerate()
     {
-        x[start + slot] = if i == j { l[(i, j)].max(1e-10).ln() } else { l[(i, j)] };
+        x[start + slot] = if i == j { l[(i, j)].max(1e-10).pln() } else { l[(i, j)] };
     }
 }
 
@@ -908,7 +909,7 @@ pub fn run_vi(
         // apply the same information twice, exactly as for Ω above.
         let sigma_next = sigma_mstep.and_then(|k| {
             let slot = layout.sigma_start() + k;
-            closed_form_sigma(x[slot].exp(), grad_x[slot], n_obs_total)
+            closed_form_sigma(x[slot].pexp(), grad_x[slot], n_obs_total)
         });
         if let Some(k) = sigma_mstep {
             grad_x[layout.sigma_start() + k] = 0.0;
@@ -917,7 +918,7 @@ pub fn run_vi(
         if let (Some(k), Some(next)) = (sigma_mstep, sigma_next) {
             // Packed as `ln σ` (see `pack_params`). Written before `clamp_to_bounds` so the
             // maximizer still picks up the σ runaway guard every other estimator gets.
-            x[layout.sigma_start() + k] = next.ln();
+            x[layout.sigma_start() + k] = next.pln();
         }
         // Project *before* the closed-form Ω is written below, not after. The two
         // blocks want different treatment: `θ`/`σ` are stepped by Adam and need the

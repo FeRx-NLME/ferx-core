@@ -17,6 +17,7 @@
 //! perturbed coherently (they share one packed vector).
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::api::ParamBlock;
 use crate::diagnostics::EngineError;
@@ -25,9 +26,9 @@ use crate::estimation::parameterization::{
     PackedBounds, PackedStart,
 };
 use crate::types::{FitResult, ModelParameters, OmegaMatrix, SigmaVector, ThetaTransform};
+use ferx_model::dist::StandardNormal;
 use nalgebra::{DMatrix, DVector};
 use rand::{Rng, RngExt};
-use rand_distr::StandardNormal;
 
 /// How parameter-uncertainty draws are produced.
 ///
@@ -202,7 +203,7 @@ pub(crate) fn fit_packed_estimate<'a>(
     let unpackable = v.iter().zip(&kinds).all(|(&x, &kind)| {
         x.is_finite()
             && (kind != crate::estimation::parameterization::PackedCoordKind::OmegaDiagonal
-                || x >= f64::MIN_POSITIVE.ln())
+                || x >= f64::MIN_POSITIVE.pln())
     });
     if !unpackable {
         return PackedEstimate::Stale;
@@ -396,7 +397,7 @@ pub(crate) struct LogitThetaCoord {
 impl LogitThetaCoord {
     fn theta_of(self, x: f64) -> f64 {
         if self.log_packed {
-            x.exp()
+            x.pexp()
         } else {
             x
         }
@@ -405,7 +406,7 @@ impl LogitThetaCoord {
     /// Packed coordinate → logit scale.
     pub(crate) fn x_to_y(self, x: f64) -> f64 {
         let t = self.theta_of(x);
-        (t / (1.0 - t)).ln()
+        (t / (1.0 - t)).pln()
     }
 
     /// Logit scale → packed coordinate. `ln(inv_logit(y))` is written as
@@ -420,9 +421,9 @@ impl LogitThetaCoord {
         if y > LOGIT_DRAW_LIMIT {
             f64::INFINITY
         } else if self.log_packed {
-            -(-y).exp().ln_1p()
+            -(-y).pexp().pln_1p()
         } else {
-            1.0 / (1.0 + (-y).exp())
+            1.0 / (1.0 + (-y).pexp())
         }
     }
 
@@ -432,7 +433,7 @@ impl LogitThetaCoord {
         if self.log_packed {
             // `1 − e^x` as `−expm1(x)`: exact near θ → 1 (x → 0⁻), where
             // `1.0 - x.exp()` cancels.
-            -x.exp_m1()
+            -x.pexp_m1()
         } else {
             x * (1.0 - x)
         }
@@ -519,7 +520,7 @@ pub(crate) fn from_draw_scale(y: &mut [f64], coords: &[LogitThetaCoord]) {
 /// the Jacobian SIR adds to its importance weights so that drawing on the
 /// logit scale changes the proposal but not the target (#1548).
 pub(crate) fn log_abs_jacobian(x: &[f64], coords: &[LogitThetaCoord]) -> f64 {
-    coords.iter().map(|c| c.dx_dy(x[c.index]).abs().ln()).sum()
+    coords.iter().map(|c| c.dx_dy(x[c.index]).abs().pln()).sum()
 }
 
 /// `ln |det ∂n/∂x|` over the **free** packed coordinates, where `n` is the
@@ -596,7 +597,7 @@ pub(crate) fn log_abs_jacobian_natural_g<T: crate::sens::num::PkNum>(
             // ln(1 − tanh² z) = ln 4 − 2|z| − 2·ln(1 + e^{−2|z|}): finite at any z.
             let z = x[i];
             let a = if z.br_cmp_c(crate::sens::num::BranchCmp::Ge, 0.0) { z } else { -z };
-            let ln4 = T::from_f64(4.0f64.ln());
+            let ln4 = T::from_f64(4.0f64.pln());
             out = out + (ln4 - two * a - two * (T::from_f64(1.0) + (-two * a).exp()).ln());
         }
     }

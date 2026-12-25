@@ -556,7 +556,7 @@ fn the_block_lognormal_is_the_multivariate_lognormal() {
     let mut xs = Vec::with_capacity(n);
     for _ in 0..n {
         let zz = nalgebra::DVector::from_fn(2, |_, _| {
-            rand_distr::Distribution::sample(&rand_distr::StandardNormal, &mut rng)
+            crate::dist::Distribution::sample(&crate::dist::StandardNormal, &mut rng)
         });
         let mut e: Vec<f64> = (&chol * zz).iter().copied().collect();
         redraw_latents(std::slice::from_ref(&d), &omega, &[], &mut e, &mut rng);
@@ -1125,7 +1125,7 @@ fn copula_draws_pass_ks(n: usize) {
     let mut draws = Vec::with_capacity(n);
     for _ in 0..n {
         let z = DVector::from_fn(2, |_, _| {
-            rand_distr::Distribution::sample(&rand_distr::StandardNormal, &mut rng)
+            crate::dist::Distribution::sample(&crate::dist::StandardNormal, &mut rng)
         });
         let mut eta: Vec<f64> = (&l * z).iter().copied().collect();
         redraw_latents(&m.eta_densities, om, &p.theta, &mut eta, &mut rng);

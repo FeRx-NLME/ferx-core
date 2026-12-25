@@ -55,9 +55,10 @@
 //!    accepts 0 of 200 proposals. Hence the defensive mixture, and the fixed
 //!    inflation [`IMH_INFLATE`] on Γ.
 
+use ferx_model::dist::StandardNormal;
+use ferx_model::math::PortableMath;
 use nalgebra::DMatrix;
 use rand::{Rng, RngExt};
-use rand_distr::StandardNormal;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::estimation::inner_optimizer::analytic_eta_nll_gradient;
@@ -307,8 +308,8 @@ impl ImhProposal {
         if self.defensive <= 0.0 {
             return self.log_main(eta);
         }
-        let a = self.log_main(eta) + (1.0 - self.defensive).ln();
-        let b = self.log_prior(eta) + self.defensive.ln();
+        let a = self.log_main(eta) + (1.0 - self.defensive).pln();
+        let b = self.log_prior(eta) + self.defensive.pln();
         log_sum_exp2(a, b)
     }
 
@@ -371,15 +372,15 @@ fn log_sum_exp2(a: f64, b: f64) -> f64 {
         // either way there is no usable density here.
         return m;
     }
-    m + ((a - m).exp() + (b - m).exp()).ln()
+    m + ((a - m).pexp() + (b - m).pexp()).pln()
 }
 
 /// `log` of the main component's normalising constant, minus the shared
 /// `−(p/2)·log(2π)`: `½·log|Σ⁻¹| = Σ log L_ii − (p/2)·log c`.
 fn log_norm_main_component(chol_l: &DMatrix<f64>, inflate: f64) -> f64 {
     let p = chol_l.nrows() as f64;
-    let half_log_det_prec: f64 = (0..chol_l.nrows()).map(|i| chol_l[(i, i)].ln()).sum();
-    half_log_det_prec - 0.5 * p * inflate.ln()
+    let half_log_det_prec: f64 = (0..chol_l.nrows()).map(|i| chol_l[(i, i)].pln()).sum();
+    half_log_det_prec - 0.5 * p * inflate.pln()
 }
 
 // ---------------------------------------------------------------------------
@@ -817,7 +818,7 @@ pub(crate) fn imh_steps(
         nll_ns += t0.elapsed().as_nanos() as u64;
         let log_q_prop = prop.log_q(&eta_prop);
         let log_alpha = (nll - nll_prop) + (log_q_cur - log_q_prop);
-        let log_u: f64 = rng.random::<f64>().ln();
+        let log_u: f64 = rng.random::<f64>().pln();
         if log_alpha.is_finite() && log_u < log_alpha {
             eta.copy_from_slice(&eta_prop);
             nll = nll_prop;

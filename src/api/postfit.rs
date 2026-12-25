@@ -14,6 +14,7 @@ use crate::stats::likelihood::{
 use crate::stats::residual_error::compute_iwres_with_correlations;
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 use nalgebra::{DMatrix, DVector};
 
 pub(crate) use crate::types::is_last_estimating_stage;
@@ -406,7 +407,7 @@ pub(crate) fn factor_signs(
                         };
                         let ((u0, d0), (u1, d1)) = (slope(0.0), slope(0.5));
                         let unit = |u: f64, d: f64| {
-                            let c = (u.abs().ln() - d.abs().ln()) / (2.0 * H);
+                            let c = (u.abs().pln() - d.abs().pln()) / (2.0 * H);
                             c.is_finite() && (c.abs() - 1.0).abs() < 1e-5
                         };
                         for (r, &i) in params.iter().enumerate() {
@@ -464,7 +465,7 @@ fn eta_level(cov: f64, w_ii: f64, w_jj: f64) -> f64 {
 /// (`Cov(e^{η_i}, η_j) = ω_ij e^{ω_ii/2}`, `Var(e^{η_i}) = e^{ω_ii}(e^{ω_ii} − 1)`).
 /// Not symmetric: `i` is the log-normal index (#3256).
 fn ln_add(cov: f64, w_ii: f64, w_jj: f64) -> f64 {
-    let den = (w_jj * w_ii.exp_m1()).sqrt();
+    let den = (w_jj * w_ii.pexp_m1()).sqrt();
     if den > 0.0 {
         cov / den
     } else {
@@ -477,9 +478,9 @@ fn ln_add(cov: f64, w_ii: f64, w_jj: f64) -> f64 {
 fn closed_form(ln_i: bool, ln_j: bool, cov: f64, w_ii: f64, w_jj: f64) -> f64 {
     match (ln_i, ln_j) {
         (true, true) => {
-            let den = ((w_ii.exp() - 1.0) * (w_jj.exp() - 1.0)).sqrt();
+            let den = ((w_ii.pexp() - 1.0) * (w_jj.pexp() - 1.0)).sqrt();
             if den > 0.0 {
-                (cov.exp() - 1.0) / den
+                (cov.pexp() - 1.0) / den
             } else {
                 0.0
             }
@@ -1679,7 +1680,7 @@ pub(crate) fn theta_boundary_side(est: f64, lower: f64, upper: f64) -> Option<(&
     if theta_packs_log(lower) {
         let lo = lower.max(1e-10);
         let hi = upper.min(1e9);
-        let (pe, pl, pu) = (est.max(1e-10).ln(), lo.ln(), hi.ln());
+        let (pe, pl, pu) = (est.max(1e-10).pln(), lo.pln(), hi.pln());
         let range = pu - pl;
         if range <= 0.0 {
             return None;
@@ -1730,11 +1731,11 @@ fn boundary_estimates(params: &ModelParameters) -> Vec<(String, f64, f64, &'stat
             // never declared (or cannot relax past the internal cap).
             if theta_guard_is_internal(params, i, side) {
                 // Internal theta guards exist only on the log-packed path.
-                let packed_est = est.max(1e-10).ln();
+                let packed_est = est.max(1e-10).pln();
                 let packed_bound = if side == "lower" {
-                    params.theta_lower[i].max(1e-10).ln()
+                    params.theta_lower[i].max(1e-10).pln()
                 } else {
-                    params.theta_upper[i].min(1e9).ln()
+                    params.theta_upper[i].min(1e9).pln()
                 };
                 if packed_guard_eq(packed_est, packed_bound) {
                     continue;

@@ -50,6 +50,7 @@ use crate::estimation::parameterization::packed_fixed_mask;
 #[cfg(test)]
 pub(crate) use crate::estimation::prior_import::expand_prior_from_fit;
 use crate::types::{CompiledModel, ModelParameters, PriorSpread, PriorSummary};
+use ferx_model::math::PortableMath;
 
 pub(crate) use crate::estimation::prior_import::{coordinate_table, CoordInfo, PriorScale};
 
@@ -321,7 +322,7 @@ fn packed_sd(
         // scale (a factor ½ when the declaration is a variance and the packed
         // coordinate is ln(SD)).
         PriorScale::Log | PriorScale::HalfLog => {
-            (1.0 + rse * rse).ln().sqrt() * scale.log_spread_factor()
+            (1.0 + rse * rse).pln().sqrt() * scale.log_spread_factor()
         }
     };
     if !(sd > 0.0) || !sd.is_finite() {

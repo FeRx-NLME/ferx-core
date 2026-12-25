@@ -7,6 +7,7 @@
 //! unary rule is one line and the Hessian is always `φ′x″ + φ″ x′⊗x′`.
 #![allow(clippy::needless_range_loop, clippy::suspicious_arithmetic_impl)]
 
+use crate::math::PortableMath;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 #[derive(Clone, Copy, Debug)]
@@ -42,7 +43,7 @@ impl<const N: usize> Dual2<N> {
     }
 
     pub fn exp(self) -> Self {
-        let v = self.value.exp();
+        let v = self.value.pexp();
         self.lift2(v, v, v)
     }
 
@@ -57,7 +58,7 @@ impl<const N: usize> Dual2<N> {
     }
 
     pub fn cos(self) -> Self {
-        let (s, c) = self.value.sin_cos();
+        let (s, c) = self.value.psin_cos();
         self.lift2(c, -s, -c)
     }
 
@@ -66,12 +67,12 @@ impl<const N: usize> Dual2<N> {
         let x = self.value;
         let om = (1.0 - x * x).max(1e-12);
         let s = om.sqrt();
-        self.lift2(x.clamp(-1.0, 1.0).acos(), -1.0 / s, -x / (om * s))
+        self.lift2(x.clamp(-1.0, 1.0).pacos(), -1.0 / s, -x / (om * s))
     }
 
     pub fn ln(self) -> Self {
         let inv = 1.0 / self.value;
-        self.lift2(self.value.ln(), inv, -inv * inv)
+        self.lift2(self.value.pln(), inv, -inv * inv)
     }
 
     pub fn ln_gamma(self) -> Self {
@@ -91,9 +92,9 @@ impl<const N: usize> Dual2<N> {
         let (n, a) = (e.value, self.value);
         if a == 0.0 {
             // `x¹` is `x`, whose slope at zero is `1`; every other exponent is flat (#3158).
-            return if n == 1.0 { self } else { Self::constant(a.powf(n)) };
+            return if n == 1.0 { self } else { Self::constant(a.ppowf(n)) };
         }
-        self.lift2(a.powf(n), n * a.powf(n - 1.0), n * (n - 1.0) * a.powf(n - 2.0))
+        self.lift2(a.ppowf(n), n * a.ppowf(n - 1.0), n * (n - 1.0) * a.ppowf(n - 2.0))
     }
 
     pub fn abs(self) -> Self {

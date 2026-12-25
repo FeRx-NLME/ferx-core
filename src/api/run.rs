@@ -8,6 +8,7 @@ use crate::io::datareader::{
 };
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -39,7 +40,7 @@ pub(crate) fn log_transform_observations(pop: &mut Population) -> usize {
             if *v <= 0.0 {
                 n_nonpos += 1;
             }
-            *v = v.max(crate::pk::LTBS_FLOOR).ln();
+            *v = v.max(crate::pk::LTBS_FLOOR).pln();
         }
     }
     n_nonpos

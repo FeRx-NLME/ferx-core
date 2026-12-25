@@ -3,6 +3,7 @@
 /// All functions operate on dose-normalised concentrations (divide raw obs by dose
 /// before passing in). Times are assumed to be sorted ascending.
 use crate::types::Subject;
+use ferx_model::math::PortableMath;
 
 /// Per-subject NCA results.  `None` fields indicate the quantity could not be
 /// estimated (too few points, failed R² check, etc.).
@@ -32,7 +33,7 @@ fn logdown_trapezoid(y0: f64, y1: f64, dt: f64) -> f64 {
     if y1 >= y0 || y0 <= 0.0 || y1 <= 0.0 {
         0.5 * (y0 + y1) * dt
     } else {
-        (y0 - y1) / (y0.ln() - y1.ln()) * dt
+        (y0 - y1) / (y0.pln() - y1.pln()) * dt
     }
 }
 
@@ -120,7 +121,7 @@ pub fn terminal_slope_frac(
         .iter()
         .zip(concs.iter())
         .filter(|(_, &c)| c.is_finite() && c > threshold && c > 0.0)
-        .map(|(&t, &c)| (t, c.ln()))
+        .map(|(&t, &c)| (t, c.pln()))
         .collect();
 
     if pts.len() < min_pts {
@@ -176,7 +177,7 @@ pub fn backextrapolate_c0(times: &[f64], concs: &[f64]) -> Option<f64> {
         .zip(concs.iter())
         .filter(|(_, &c)| c.is_finite() && c > 0.0)
         .take(4)
-        .map(|(&t, &c)| (t, c.ln()))
+        .map(|(&t, &c)| (t, c.pln()))
         .collect();
 
     if pts.len() < 2 {
@@ -185,7 +186,7 @@ pub fn backextrapolate_c0(times: &[f64], concs: &[f64]) -> Option<f64> {
 
     // Fit log-linear to first few points, extrapolate to t=0.
     let (_, intercept, _) = ols_slope(&pts)?;
-    let c0 = intercept.exp();
+    let c0 = intercept.pexp();
     if c0.is_finite() && c0 > 0.0 {
         Some(c0)
     } else {
@@ -237,7 +238,7 @@ pub fn wagner_nelson_ka(times: &[f64], concs: &[f64], cl_f: f64, v_f: f64) -> Op
             let a = 1.0 - absorbed_frac;
             if a > 0.05 && a < 1.0 {
                 // Only absorption phase (A still meaningful)
-                Some((t, a.ln()))
+                Some((t, a.pln()))
             } else {
                 None
             }
@@ -300,14 +301,14 @@ pub fn biexponential_peel(
     // Use the last (min_pts + 1) points for terminal regression (max 5).
     let n_terminal = (min_pts + 1).min(5).min(valid_pts.len() / 2);
     let terminal_pts: Vec<(f64, f64)> =
-        valid_pts[valid_pts.len() - n_terminal..].iter().map(|&(t, c)| (t, c.ln())).collect();
+        valid_pts[valid_pts.len() - n_terminal..].iter().map(|&(t, c)| (t, c.pln())).collect();
 
     let (slope_term, intercept_term, r2_term) = ols_slope(&terminal_pts)?;
     if slope_term >= 0.0 || r2_term < 0.8 {
         return None;
     }
     let beta = -slope_term;
-    let b_cap = intercept_term.exp();
+    let b_cap = intercept_term.pexp();
 
     // Step 2: compute residuals on the EARLY points (all except terminal).
     // These are the points dominated by the distribution phase.
@@ -315,10 +316,10 @@ pub fn biexponential_peel(
     let residuals: Vec<(f64, f64)> = early_pts
         .iter()
         .filter_map(|&(t, c)| {
-            let terminal_contrib = b_cap * (-beta * t).exp();
+            let terminal_contrib = b_cap * (-beta * t).pexp();
             let resid = c - terminal_contrib;
             if resid > 0.0 {
-                Some((t, resid.ln()))
+                Some((t, resid.pln()))
             } else {
                 None
             }
@@ -335,7 +336,7 @@ pub fn biexponential_peel(
         return None;
     }
     let alpha = -slope;
-    let a_cap = intercept.exp();
+    let a_cap = intercept.pexp();
 
     // Require well-separated phases
     if alpha / beta < min_separation {
@@ -404,13 +405,13 @@ pub fn nca_one_cpt_oral(subject: &Subject) -> SubjectNca {
     let ka = if let (Some(cl), Some(v)) = (cl_f, v_f) {
         wagner_nelson_ka(&times_shifted, &concs_shifted, cl, v).or_else(|| {
             if tmax_shifted > 0.0 {
-                Some((2.0_f64).ln() / (0.5 * tmax_shifted))
+                Some((2.0_f64).pln() / (0.5 * tmax_shifted))
             } else {
                 None
             }
         })
     } else if tmax_shifted > 0.0 {
-        Some((2.0_f64).ln() / (0.5 * tmax_shifted))
+        Some((2.0_f64).pln() / (0.5 * tmax_shifted))
     } else {
         None
     };

@@ -20,6 +20,7 @@ use crate::io::output::{
     distribution_shapes, eta_effect_quantiles, eta_type, resolved_eta_distribution, sigma_cv_pct,
     sigma_row_at,
 };
+use crate::math::PortableMath;
 use crate::types::*;
 
 /// One value of an estimate entry, tagged with how the YAML prints it.
@@ -871,7 +872,7 @@ pub fn se_held(result: &FitResult, kind: ParameterKind, i: usize) -> Option<Held
 /// above `var ≈ 709.78` this is `+∞` (YAML: [`yaml_cv_pct`]).
 pub fn cv_pct(var: f64) -> f64 {
     if var > 0.0 {
-        var.exp_m1().sqrt() * 100.0
+        var.pexp_m1().sqrt() * 100.0
     } else {
         0.0
     }

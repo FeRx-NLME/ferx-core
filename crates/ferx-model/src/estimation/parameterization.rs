@@ -1,3 +1,4 @@
+use crate::math::PortableMath;
 use crate::types::{
     CompiledModel, ModelParameters, MuTransform, OmegaMatrix, ResidualCorrelation, SigmaVector,
 };
@@ -41,7 +42,7 @@ pub fn theta_packs_log(theta_lower: f64) -> bool {
 #[inline]
 pub fn theta_from_packed(x: f64, theta_lower: f64) -> f64 {
     if theta_packs_log(theta_lower) {
-        x.exp()
+        x.pexp()
     } else {
         x
     }
@@ -81,12 +82,13 @@ impl EmPacking {
         let mask: Vec<bool> = init.theta_lower.iter().map(|&lo| theta_packs_log(lo)).collect();
         let pack = |i: usize, t: f64, log_t: fn(f64) -> f64| if mask[i] { log_t(t) } else { t };
         let log_theta: Vec<f64> =
-            (0..theta.len()).map(|i| pack(i, theta[i], |t| t.max(1e-10).ln())).collect();
-        let log_sigma: Vec<f64> = sigma.iter().map(|&s| s.max(1e-10).ln()).collect();
-        let mut log_theta_lower: Vec<f64> =
-            (0..theta.len()).map(|i| pack(i, init.theta_lower[i], |t| t.max(1e-10).ln())).collect();
+            (0..theta.len()).map(|i| pack(i, theta[i], |t| t.max(1e-10).pln())).collect();
+        let log_sigma: Vec<f64> = sigma.iter().map(|&s| s.max(1e-10).pln()).collect();
+        let mut log_theta_lower: Vec<f64> = (0..theta.len())
+            .map(|i| pack(i, init.theta_lower[i], |t| t.max(1e-10).pln()))
+            .collect();
         let mut log_theta_upper: Vec<f64> =
-            (0..theta.len()).map(|i| pack(i, init.theta_upper[i], |t| t.min(1e9).ln())).collect();
+            (0..theta.len()).map(|i| pack(i, init.theta_upper[i], |t| t.min(1e9).pln())).collect();
         let mut log_sigma_lower = vec![-8.0f64; sigma.len()];
         let mut log_sigma_upper = vec![5.0f64; sigma.len()];
         for i in 0..theta.len() {
@@ -365,7 +367,7 @@ pub const OMEGA_CHOL_OFFDIAG_PACKED_UPPER: f64 = 10.0;
 /// at rails the current constant is not.
 #[inline]
 pub fn rail_variance_at(rail: f64) -> f64 {
-    (2.0 * rail).exp()
+    (2.0 * rail).pexp()
 }
 
 /// Would a **free** Ω / Ω_IOV / `[mixture]`-Ω Cholesky diagonal whose squared
@@ -484,13 +486,13 @@ pub fn pack_rho(rho: f64) -> f64 {
 /// is a range the user has to know the edges of. See [`rho_within_unit`].
 #[inline]
 pub fn pack_rho_fixed(rho: f64) -> f64 {
-    rho_within_unit(rho).atanh()
+    rho_within_unit(rho).patanh()
 }
 
 /// Inverse of [`pack_rho`]: `ρ = tanh(z)`.
 #[inline]
 pub fn unpack_rho(z: f64) -> f64 {
-    z.tanh()
+    z.ptanh()
 }
 
 /// Chain factor `dρ/dz = 1 − ρ²` for the Fisher-z coordinate, applied by every
@@ -642,7 +644,7 @@ pub fn pack_params_with_moves(params: &ModelParameters) -> (Vec<f64>, Vec<PackMo
     for (i, &th) in params.theta.iter().enumerate() {
         if theta_packs_log(params.theta_lower[i]) {
             let idx = v.len();
-            v.push(floor_for_log(&mut moves, idx, th, as_declared).ln());
+            v.push(floor_for_log(&mut moves, idx, th, as_declared).pln());
         } else {
             v.push(th);
         }
@@ -665,7 +667,7 @@ pub fn pack_params_with_moves(params: &ModelParameters) -> (Vec<f64>, Vec<PackMo
     for (i, j) in lower_tri_iter(n_eta, params.omega.diagonal) {
         if i == j {
             let idx = v.len();
-            v.push(floor_for_log(&mut moves, idx, l[(i, j)], omega_report).ln());
+            v.push(floor_for_log(&mut moves, idx, l[(i, j)], omega_report).pln());
         } else if params.omega.free_mask[(i, j)] {
             v.push(l[(i, j)]);
         } else {
@@ -676,7 +678,7 @@ pub fn pack_params_with_moves(params: &ModelParameters) -> (Vec<f64>, Vec<PackMo
     // Sigma: log-transformed
     for &sig in &params.sigma.values {
         let idx = v.len();
-        v.push(floor_for_log(&mut moves, idx, sig, as_declared).ln());
+        v.push(floor_for_log(&mut moves, idx, sig, as_declared).pln());
     }
 
     // IOV omega: diagonal elements as log; off-diagonal as-is (mirrors BSV omega).
@@ -686,7 +688,7 @@ pub fn pack_params_with_moves(params: &ModelParameters) -> (Vec<f64>, Vec<PackMo
         for (i, j) in lower_tri_iter(iov.dim(), iov.diagonal) {
             if i == j {
                 let idx = v.len();
-                v.push(floor_for_log(&mut moves, idx, l[(i, j)], iov_report).ln());
+                v.push(floor_for_log(&mut moves, idx, l[(i, j)], iov_report).pln());
             } else if iov.free_mask[(i, j)] {
                 v.push(l[(i, j)]);
             } else {
@@ -708,12 +710,12 @@ pub fn pack_params_with_moves(params: &ModelParameters) -> (Vec<f64>, Vec<PackMo
         for &(c, e) in &mix.omega_override_addr {
             let idx = v.len();
             let d = mix.omega[c].chol[(e, e)];
-            v.push(floor_for_log(&mut moves, idx, d, as_variance).ln());
+            v.push(floor_for_log(&mut moves, idx, d, as_variance).pln());
         }
         for &(c, si) in &mix.sigma_override_addr {
             let idx = v.len();
             let d = mix.sigma[c].values[si];
-            v.push(floor_for_log(&mut moves, idx, d, as_declared).ln());
+            v.push(floor_for_log(&mut moves, idx, d, as_declared).pln());
         }
     }
 
@@ -787,7 +789,7 @@ pub fn unpack_params(v: &[f64], template: &ModelParameters) -> ModelParameters {
     // one loop covers both cases (same packed order as `pack_params`).
     let mut l = DMatrix::zeros(n_eta, n_eta);
     for (i, j) in lower_tri_iter(n_eta, template.omega.diagonal) {
-        l[(i, j)] = if i == j { v[idx].exp() } else { v[idx] };
+        l[(i, j)] = if i == j { v[idx].pexp() } else { v[idx] };
         idx += 1;
     }
     let omega = OmegaMatrix::from_chol_factor(
@@ -808,7 +810,7 @@ pub fn unpack_params(v: &[f64], template: &ModelParameters) -> ModelParameters {
     // Sigma
     let sigma_values: Vec<f64> = (0..n_sigma)
         .map(|_| {
-            let val = v[idx].exp();
+            let val = v[idx].pexp();
             idx += 1;
             val
         })
@@ -821,7 +823,7 @@ pub fn unpack_params(v: &[f64], template: &ModelParameters) -> ModelParameters {
         if iov_tmpl.diagonal {
             let mut variances = Vec::with_capacity(n_iov);
             for _ in 0..n_iov {
-                let chol_diag = v[idx].exp();
+                let chol_diag = v[idx].pexp();
                 idx += 1;
                 variances.push(chol_diag * chol_diag);
             }
@@ -829,7 +831,7 @@ pub fn unpack_params(v: &[f64], template: &ModelParameters) -> ModelParameters {
         } else {
             let mut l = DMatrix::zeros(n_iov, n_iov);
             for (i, j) in lower_tri_iter(n_iov, false) {
-                l[(i, j)] = if i == j { v[idx].exp() } else { v[idx] };
+                l[(i, j)] = if i == j { v[idx].pexp() } else { v[idx] };
                 idx += 1;
             }
             Some(OmegaMatrix::from_chol_factor(
@@ -908,10 +910,10 @@ pub fn mixture_from_base(
         omega,
         sigma,
         packed_omega.iter().map(|&x| {
-            let chol_diag = x.exp();
+            let chol_diag = x.pexp();
             chol_diag * chol_diag
         }),
-        packed_sigma.iter().map(|&x| x.exp()),
+        packed_sigma.iter().map(|&x| x.pexp()),
     )
 }
 
@@ -1328,7 +1330,7 @@ impl PackingKind {
     /// The same back-transforms [`unpack_params`] applies, entry by entry.
     pub fn unpack(self, x: f64) -> f64 {
         match self {
-            PackingKind::Log | PackingKind::LogCholDiag => x.exp(),
+            PackingKind::Log | PackingKind::LogCholDiag => x.pexp(),
             PackingKind::Identity | PackingKind::CholOffdiag => x,
             PackingKind::FisherZ => unpack_rho(x),
         }
@@ -1786,7 +1788,7 @@ pub fn theta_outside_declared_range(
         }
         // A log-packed bound unpacks as `exp(ln(bound))`, one ULP either side of it (#2896):
         // what a fit reports for an estimate on the bound, so it is inside.
-        let rt = |b: f64| if theta_packs_log(lower) { b.ln().exp() } else { b };
+        let rt = |b: f64| if theta_packs_log(lower) { b.pln().pexp() } else { b };
         let (side, bound) = if lower.is_finite() && value < lower.min(rt(lower)) {
             (BoxSide::Below, lower)
         } else if upper.is_finite() && value > upper.max(rt(upper)) {
@@ -1887,8 +1889,8 @@ fn unpinned_bounds(template: &ModelParameters) -> PackedBounds {
     for i in 0..n_theta {
         let (lo, hi) = theta_representable_range(template, i);
         if theta_packs_log(template.theta_lower[i]) {
-            lower.push(lo.ln());
-            upper.push(hi.ln());
+            lower.push(lo.pln());
+            upper.push(hi.pln());
         } else {
             lower.push(lo);
             upper.push(hi);
@@ -2162,14 +2164,14 @@ pub fn compute_mu_k(model: &CompiledModel, theta: &[f64], enabled: bool) -> Vec<
             {
                 let theta_val = theta[theta_idx];
                 mu[eta_idx] = match mu_ref.transform {
-                    MuTransform::Log => theta_val.max(1e-10).ln(),
+                    MuTransform::Log => theta_val.max(1e-10).pln(),
                     MuTransform::Identity | MuTransform::Logit => theta_val,
                     // θ is on the (0,1) probability scale here; the mu scale is
                     // its logit. Clamped away from the open interval's ends so a
                     // theta pinned at a 0/1 bound cannot produce ±inf.
                     MuTransform::LogitProbability => {
                         let p = theta_val.clamp(1e-10, 1.0 - 1e-10);
-                        (p / (1.0 - p)).ln()
+                        (p / (1.0 - p)).pln()
                     }
                 };
             }
@@ -2948,7 +2950,7 @@ pub mod tests {
             // checked at the ULP scale it actually has.
             assert_eq!(
                 start.packed[idx].to_bits(),
-                rho.atanh().to_bits(),
+                rho.patanh().to_bits(),
                 "a FIX-ed ρ = {rho} must pack as atanh(ρ) with no rail applied"
             );
             let seen = unpack_params(&start.packed, &t).residual_correlations[0].rho;

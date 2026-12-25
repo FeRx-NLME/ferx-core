@@ -45,6 +45,7 @@
 //! so a recording guards it, and every special function is a recorded primitive (`JetFn`,
 //! `gamma_pq`) or a `HostFn` root refined by Newton steps over `T`.
 
+use crate::math::PortableMath;
 use crate::sens::jet::DualT;
 use crate::sens::num::{BranchCmp as B, JetFn, PkNum};
 use nalgebra::{DMatrix, DVector};
@@ -164,8 +165,8 @@ impl DomainMap {
     pub(crate) fn apply(self, z: f64) -> f64 {
         match self {
             DomainMap::Identity => z,
-            DomainMap::Exp => z.exp(),
-            DomainMap::InvLogit => 1.0 / (1.0 + (-z).exp()),
+            DomainMap::Exp => z.pexp(),
+            DomainMap::InvLogit => 1.0 / (1.0 + (-z).pexp()),
         }
     }
 
@@ -173,8 +174,8 @@ impl DomainMap {
     pub(crate) fn invert(self, eta: f64) -> f64 {
         match self {
             DomainMap::Identity => eta,
-            DomainMap::Exp => eta.ln(),
-            DomainMap::InvLogit => (eta / (1.0 - eta)).ln(),
+            DomainMap::Exp => eta.pln(),
+            DomainMap::InvLogit => (eta / (1.0 - eta)).pln(),
         }
     }
 }
@@ -531,12 +532,12 @@ pub fn latent_of_effect(d: &crate::types::EtaDistribution, x: f64) -> f64 {
     let Some(kind) = DensityKind::from_name(&d.kind) else {
         return f64::NAN;
     };
-    let pos = |v: f64| if v > 0.0 { v.ln() } else { f64::NAN };
+    let pos = |v: f64| if v > 0.0 { v.pln() } else { f64::NAN };
     match d.truncation {
         Some((Some(lo), Some(hi))) => {
             let u = (x - lo) / (hi - lo);
             if u > 0.0 && u < 1.0 {
-                (u / (1.0 - u)).ln()
+                (u / (1.0 - u)).pln()
             } else {
                 f64::NAN
             }
@@ -546,7 +547,7 @@ pub fn latent_of_effect(d: &crate::types::EtaDistribution, x: f64) -> f64 {
         _ => match kind.map() {
             DomainMap::Identity => x,
             DomainMap::Exp => pos(x),
-            DomainMap::InvLogit if x > 0.0 && x < 1.0 => (x / (1.0 - x)).ln(),
+            DomainMap::InvLogit if x > 0.0 && x < 1.0 => (x / (1.0 - x)).pln(),
             DomainMap::InvLogit => f64::NAN,
         },
     }
@@ -567,9 +568,9 @@ pub fn effect_of_latent(d: &crate::types::EtaDistribution, z: f64) -> f64 {
         return f64::NAN;
     };
     match d.truncation {
-        Some((Some(lo), Some(hi))) => lo + (hi - lo) / (1.0 + (-z).exp()),
-        Some((Some(lo), None)) => lo + z.exp(),
-        Some((None, Some(hi))) => hi - z.exp(),
+        Some((Some(lo), Some(hi))) => lo + (hi - lo) / (1.0 + (-z).pexp()),
+        Some((Some(lo), None)) => lo + z.pexp(),
+        Some((None, Some(hi))) => hi - z.pexp(),
         _ => kind.map().apply(z),
     }
 }
@@ -724,8 +725,8 @@ pub(crate) fn effect_quantiles_at(
     let map = kind.map();
     let at = |z: f64| match map {
         DomainMap::Identity => z,
-        DomainMap::Exp => z.exp(),
-        DomainMap::InvLogit => 1.0 / (1.0 + (-z).exp()),
+        DomainMap::Exp => z.pexp(),
+        DomainMap::InvLogit => 1.0 / (1.0 + (-z).pexp()),
     };
     // The latent bracket: the whole of ℝ mapped onto (0, ∞) / (0, 1) at ±700; on ℝ a
     // scale-relative ±40·√ω, widened until it holds every target (a heavy tail).
@@ -834,7 +835,7 @@ fn group_correction_g<T: PkNum>(
     d: &EtaDensity, eta: &[T], oi: &impl Fn(usize, usize) -> T, theta: &impl Fn(usize) -> T,
 ) -> T {
     let c = |v: f64| T::from_f64(v);
-    let ln_2pi = c(std::f64::consts::TAU.ln());
+    let ln_2pi = c(std::f64::consts::TAU.pln());
     let mut q = c(0.0);
     for &a in &d.etas {
         for &b in &d.etas {
@@ -1462,7 +1463,7 @@ pub fn correction_jets(
 fn sample_truncated(
     d: &EtaDensity, t: Truncation, w: f64, shapes: &[f64], rng: &mut impl rand::Rng,
 ) -> f64 {
-    use rand_distr::{Distribution, Uniform};
+    use crate::dist::{Distribution, Uniform};
     let ks = &shapes[..d.kind.shapes().len()];
     let val = |b: Bound| match b {
         Bound::Open => None,
@@ -1495,10 +1496,10 @@ fn sample_truncated(
     match (lo, hi) {
         (Some(lo), Some(hi)) => {
             let p = ((x - lo) / (hi - lo)).clamp(1e-300, 1.0 - 1e-16);
-            (p / (1.0 - p)).ln()
+            (p / (1.0 - p)).pln()
         }
-        (Some(lo), None) => (x - lo).max(1e-300).ln(),
-        (None, Some(hi)) => (hi - x).max(1e-300).ln(),
+        (Some(lo), None) => (x - lo).max(1e-300).pln(),
+        (None, Some(hi)) => (hi - x).max(1e-300).pln(),
         (None, None) => x,
     }
 }
@@ -1536,9 +1537,9 @@ fn margin_quantile(kind: DensityKind, u: f64, w: f64, s: &[f64]) -> f64 {
 /// Draw the BSV latents shared by simulation and the NPDE reference.
 pub fn draw_eta_latents(
     model: &crate::types::CompiledModel, params: &crate::types::ModelParameters,
-    factor: &DMatrix<f64>, normal: rand_distr::Normal<f64>, rng: &mut impl rand::Rng,
+    factor: &DMatrix<f64>, normal: crate::dist::StandardNormal, rng: &mut impl rand::Rng,
 ) -> Vec<f64> {
-    use rand_distr::Distribution;
+    use crate::dist::Distribution;
     let z = DVector::from_fn(model.n_eta, |_, _| normal.sample(rng));
     let mut eta: Vec<f64> = (factor * z).iter().copied().collect();
     redraw_latents(&model.eta_densities, &params.omega.matrix, &params.theta, &mut eta, rng);
@@ -1555,7 +1556,7 @@ pub fn redraw_latents(
     densities: &[EtaDensity], omega: &DMatrix<f64>, theta: &[f64], eta: &mut [f64],
     rng: &mut impl rand::Rng,
 ) {
-    use rand_distr::{ChiSquared, Distribution};
+    use crate::dist::{ChiSquared, Distribution};
     for d in densities {
         let a = d.etas[0];
         let shapes: Vec<f64> = d.shape_thetas.iter().map(|&k| theta[k]).collect();
@@ -1568,12 +1569,12 @@ pub fn redraw_latents(
         if d.kind == DensityKind::LogNormalMean && d.etas.len() > 1 {
             // MvLogNormal: ln η ~ N(−diag(S)/2, S), S = ln(1 + Ω): redraw from S's factor.
             let n = d.etas.len();
-            let sm = DMatrix::from_fn(n, n, |i, j| omega[(d.etas[i], d.etas[j])].ln_1p());
+            let sm = DMatrix::from_fn(n, n, |i, j| omega[(d.etas[i], d.etas[j])].pln_1p());
             let Some(l) = sm.clone().cholesky().map(|c| c.l()) else {
                 continue;
             };
             let zs = DVector::from_fn(n, |_, _| {
-                rand_distr::Distribution::sample(&rand_distr::StandardNormal, rng)
+                crate::dist::Distribution::sample(&crate::dist::StandardNormal, rng)
             });
             let x = l * zs;
             for i in 0..n {

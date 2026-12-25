@@ -6,11 +6,12 @@ use crate::estimation::outer_optimizer::optimize_population;
 use crate::estimation::parameterization::theta_packs_log;
 use crate::estimation::saem;
 use crate::pk;
+use ferx_model::dist::{Distribution, StandardNormal};
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 use nalgebra::{DMatrix, DVector};
 use rand::SeedableRng;
-use rand_distr::{Distribution, Normal};
 use std::time::Instant;
 
 /// Where a run's optimizer trace is written when `FitOptions::optimizer_trace`
@@ -690,12 +691,12 @@ pub(crate) fn perturb_init(
         base_seed,
         &[start_idx as u64],
     ));
-    let normal = Normal::new(0.0_f64, 1.0_f64).expect("normal dist");
+    let normal = StandardNormal;
     let mut p = params.clone();
     for (i, t) in p.theta.iter_mut().enumerate() {
         let lower = p.theta_lower.get(i).copied().unwrap_or(0.0);
         if theta_packs_log(lower) {
-            *t *= (sigma * normal.sample(&mut rng)).exp();
+            *t *= (sigma * normal.sample(&mut rng)).pexp();
         } else {
             *t += sigma * normal.sample(&mut rng);
         }
@@ -3245,7 +3246,7 @@ fn fit_inner(
     // endpoint-only fit's BIC is finite.
     let bic = ic_ofv
         .filter(|_| n_obs > 0)
-        .map(|o| o + n_params as f64 * (n_obs as f64).ln())
+        .map(|o| o + n_params as f64 * (n_obs as f64).pln())
         .filter(|v| v.is_finite());
     // Delattre class tally behind the BIC variants (#1177): the same packed
     // held mask `n_params` was counted from, split by segment.

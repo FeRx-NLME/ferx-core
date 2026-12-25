@@ -37,6 +37,7 @@
 //! them. Use FOCE / FOCEI for those.
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::cold_sort::ColdSort;
 use crate::estimation::covariate_mu_ref::{resolve_covariate_mu_groups, GroupStepInput};
@@ -71,10 +72,10 @@ use crate::pk::EventPkParams;
 use crate::stats::likelihood::obs_nll_subject_into_with_schedule;
 use crate::stats::stacked_layout::{kappa_range, stacked_width};
 use crate::types::*;
+use ferx_model::dist::{Distribution, StandardNormal};
 use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
-use rand_distr::{Distribution, StandardNormal};
 
 /// Positive-definite floor for free Ω diagonals (matches the SAEM constant).
 const OMEGA_DIAG_FLOOR: f64 = 1e-6;
@@ -709,12 +710,12 @@ impl McemObjectiveTrail {
         let floor = objective_floor(objectives);
         let material = |se: f64| MCEM_SETTLE_MIN_GAP.max(MCEM_SETTLE_NOISE_RATIO * se);
         let fall = previous_floor - floor - sampling_bias_excess(previous_mc_se, mc_se);
-        if fall > material(mc_se.hypot(previous_mc_se)) {
+        if fall > material(mc_se.phypot(previous_mc_se)) {
             return McemSettling::Falling { window, previous_floor, floor, previous_mc_se, mc_se };
         }
         // Filtered first: `f64::max` would discard a `NaN` SE and leave the bare minimum.
         match marginal.filter(|m| m.value.is_finite() && m.mc_se.is_finite()) {
-            Some(marginal) if floor - marginal.value > material(mc_se.hypot(marginal.mc_se)) => {
+            Some(marginal) if floor - marginal.value > material(mc_se.phypot(marginal.mc_se)) => {
                 McemSettling::AboveMarginal { window, floor, marginal, mc_se }
             }
             _ => McemSettling::Settled,
@@ -2290,12 +2291,12 @@ fn run_mcem(
                 })
                 .collect();
             let mut theta_nat: Vec<f64> = (0..n_theta)
-                .map(|i| if theta_packs_log_mask[i] { log_theta[i].exp() } else { log_theta[i] })
+                .map(|i| if theta_packs_log_mask[i] { log_theta[i].pexp() } else { log_theta[i] })
                 .collect();
             dm.maximise(model, &weighted, &mut omega_mat, &mut theta_nat);
             for &t in &density_owned {
                 log_theta[t] =
-                    if theta_packs_log_mask[t] { theta_nat[t].ln() } else { theta_nat[t] };
+                    if theta_packs_log_mask[t] { theta_nat[t].pln() } else { theta_nat[t] };
             }
         }
 
@@ -2324,12 +2325,12 @@ fn run_mcem(
             let weighted: Vec<(&[f64], f64)> =
                 segs.iter().map(|(e, w)| (e.as_slice(), w / n_occ_total as f64)).collect();
             let mut theta_nat: Vec<f64> = (0..n_theta)
-                .map(|i| if theta_packs_log_mask[i] { log_theta[i].exp() } else { log_theta[i] })
+                .map(|i| if theta_packs_log_mask[i] { log_theta[i].pexp() } else { log_theta[i] })
                 .collect();
             dm.maximise(model, &weighted, cur, &mut theta_nat);
             for t in dm.owned_thetas() {
                 log_theta[t] =
-                    if theta_packs_log_mask[t] { theta_nat[t].ln() } else { theta_nat[t] };
+                    if theta_packs_log_mask[t] { theta_nat[t].pln() } else { theta_nat[t] };
             }
         }
 
@@ -2361,7 +2362,7 @@ fn run_mcem(
         // M-step, so pinning it anyway freezes those thetas for the whole
         // iteration with nothing left to move them (#918 review).
         let theta_now_premstep: Vec<f64> = (0..n_theta)
-            .map(|i| if theta_packs_log_mask[i] { log_theta[i].exp() } else { log_theta[i] })
+            .map(|i| if theta_packs_log_mask[i] { log_theta[i].pexp() } else { log_theta[i] })
             .collect();
         let group_can_step: Vec<bool> = cov_mu_groups
             .iter()
@@ -2465,17 +2466,17 @@ fn run_mcem(
         if !cov_mu_groups.is_empty() {
             let unpack_all = |lt: &[f64]| -> Vec<f64> {
                 (0..n_theta)
-                    .map(|i| if theta_packs_log_mask[i] { lt[i].exp() } else { lt[i] })
+                    .map(|i| if theta_packs_log_mask[i] { lt[i].pexp() } else { lt[i] })
                     .collect()
             };
             let pack_one = |i: usize, v: f64| -> f64 {
                 if theta_packs_log_mask[i] {
-                    v.max(1e-10).ln()
+                    v.max(1e-10).pln()
                 } else {
                     v
                 }
             };
-            let sigma_now: Vec<f64> = log_sigma.iter().map(|s| s.exp()).collect();
+            let sigma_now: Vec<f64> = log_sigma.iter().map(|s| s.pexp()).collect();
             for (gi, group) in cov_mu_groups.iter().enumerate() {
                 // Not pinned above, so the weighted M-step already owned these
                 // thetas this iteration; running the group step on top would be
@@ -2592,9 +2593,9 @@ fn run_mcem(
         }
 
         theta_cur = (0..n_theta)
-            .map(|i| if theta_packs_log_mask[i] { log_theta[i].exp() } else { log_theta[i] })
+            .map(|i| if theta_packs_log_mask[i] { log_theta[i].pexp() } else { log_theta[i] })
             .collect();
-        sigma_cur = log_sigma.iter().map(|&s| s.exp()).collect();
+        sigma_cur = log_sigma.iter().map(|&s| s.pexp()).collect();
 
         // Warm-start next iteration's inner loop from this iteration's modes —
         // only when we actually ran the inner loop this iteration (IMP skips it
@@ -3055,7 +3056,7 @@ fn run_mcem_mixture(
         density_mstep.as_ref().map(|d| d.owned_thetas()).unwrap_or_default();
     let unpack_theta = |i: usize, v: f64| -> f64 {
         if theta_packs_log_mask[i] {
-            v.exp()
+            v.pexp()
         } else {
             v
         }
@@ -3621,7 +3622,7 @@ fn run_mcem_mixture(
         }
 
         theta_cur = (0..n_theta).map(|i| unpack_theta(i, log_theta[i])).collect();
-        sigma_cur = log_sigma.iter().map(|&v| v.exp()).collect();
+        sigma_cur = log_sigma.iter().map(|&v| v.pexp()).collect();
 
         // (b) mixing coefficients from the class responsibilities.
         mix.rbar = pmix.clone();
@@ -3636,7 +3637,7 @@ fn run_mcem_mixture(
         );
         for &j in &mix.mixing_theta_idx {
             log_theta[j] =
-                if theta_packs_log_mask[j] { theta_cur[j].max(1e-12).ln() } else { theta_cur[j] };
+                if theta_packs_log_mask[j] { theta_cur[j].max(1e-12).pln() } else { theta_cur[j] };
         }
 
         // (c) Ω (class-shared): responsibility-weighted second moment, masked/floored.
@@ -3679,7 +3680,7 @@ fn run_mcem_mixture(
             for &t in &density_owned {
                 theta_cur[t] = theta_nat[t];
                 log_theta[t] =
-                    if theta_packs_log_mask[t] { theta_nat[t].ln() } else { theta_nat[t] };
+                    if theta_packs_log_mask[t] { theta_nat[t].pln() } else { theta_nat[t] };
             }
         }
 
@@ -4749,7 +4750,7 @@ fn theta_sigma_weighted_mstep(
 
     let unpack_thetas = |packed: &[f64]| -> Vec<f64> {
         (0..n_theta)
-            .map(|i| if theta_packs_log_mask[i] { packed[i].exp() } else { packed[i] })
+            .map(|i| if theta_packs_log_mask[i] { packed[i].pexp() } else { packed[i] })
             .collect()
     };
 
@@ -4778,7 +4779,7 @@ fn theta_sigma_weighted_mstep(
     // Σₖ w̃ₖ · obs_nll(yᵢ | ηᵢₖ, θ, σ).
     let obj = |xv: &[f64], grad: Option<&mut [f64]>, _: &mut ()| -> f64 {
         let th: Vec<f64> = unpack_thetas(&xv[..n_theta]);
-        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.exp()).collect();
+        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.pexp()).collect();
         let ev = begin(&th);
         match grad {
             Some(g) => {
@@ -4808,7 +4809,7 @@ fn theta_sigma_weighted_mstep(
 
     let fused = |xv: &[f64]| -> Option<ValueGradInfo> {
         let th: Vec<f64> = unpack_thetas(&xv[..n_theta]);
-        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.exp()).collect();
+        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.pexp()).collect();
         let mut out = weighted_mstep_score(
             model,
             population,
@@ -4888,13 +4889,13 @@ fn theta_sigma_weighted_mstep_mixture(
 
     let unpack_thetas = |packed: &[f64]| -> Vec<f64> {
         (0..n_theta)
-            .map(|i| if theta_packs_log_mask[i] { packed[i].exp() } else { packed[i] })
+            .map(|i| if theta_packs_log_mask[i] { packed[i].pexp() } else { packed[i] })
             .collect()
     };
 
     let obj = |xv: &[f64], grad: Option<&mut [f64]>, _: &mut ()| -> f64 {
         let th: Vec<f64> = unpack_thetas(&xv[..n_theta]);
-        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.exp()).collect();
+        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.pexp()).collect();
         if let Some(g) = grad {
             let per_subj: Vec<(f64, Vec<f64>)> = crate::par::map_init(
                 population.subjects.len(),

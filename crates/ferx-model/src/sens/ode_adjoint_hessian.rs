@@ -35,6 +35,7 @@
 
 use super::*;
 use crate::estimation::parameterization::{packed_segments, rho_packed_start, theta_packs_log};
+use crate::math::PortableMath;
 use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
 use crate::sens::focei_kernel::{chol_logdet, focei_htilde, OmegaT};
 use crate::sens::num::vm::Layout;
@@ -1031,7 +1032,7 @@ impl<'a> CovPlan<'a> {
         let nz = nn_z.map_or(0, |z| z.iter().map(Vec::len).sum());
         let n_th = template.theta.len();
         let logp = |m: usize| theta_packs_log(template.theta_lower[m]);
-        let th: Vec<f64> = (0..n_th).map(|m| if logp(m) { x[m].exp() } else { x[m] }).collect();
+        let th: Vec<f64> = (0..n_th).map(|m| if logp(m) { x[m].pexp() } else { x[m] }).collect();
         let d1: Vec<f64> = (0..n_th).map(|m| if logp(m) { th[m] } else { 1.0 }).collect();
         let d2: Vec<f64> = (0..n_th).map(|m| if logp(m) { th[m] } else { 0.0 }).collect();
         let second = matches!(objective, Objective::Agq { exact: true, .. });

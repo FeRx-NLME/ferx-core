@@ -129,7 +129,6 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 rayon = "1.10"
 rand = "0.10"
-rand_distr = "0.6"
 # Trimmed feature set: the model-text patterns need Unicode `\w`/`\s`/`\b` and `(?i)` case
 # folding (the keyword gate in the parser is pinned to agree with them on NBSP, `K`
 # (Kelvin), `İ`, ...), but never `\p{..}` classes, scripts or the perf-only engines.

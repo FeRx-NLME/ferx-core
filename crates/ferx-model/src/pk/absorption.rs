@@ -10,6 +10,7 @@
 //! convention), so `sens/ode_provider.rs` records them into compiled plans with **exact
 //! analytic** FOCE/FOCEI/Bayes sensitivities, not finite differences (#430).
 
+use crate::math::PortableMath;
 #[cfg(test)]
 use crate::sens::num::NonRecording;
 use crate::sens::num::PkNum;
@@ -1033,7 +1034,7 @@ impl PreparedInputRate<f64> {
             }
             PreparedInputRate::InverseGaussian { mat, inv_2cv2mat, .. } => {
                 let (z1, z2, two_lambda_over_mu) = ig_cdf_terms(mat, inv_2cv2mat, s);
-                mat * (normal_cdf_g(z1) - (two_lambda_over_mu + log_normal_cdf_g(z2)).exp())
+                mat * (normal_cdf_g(z1) - (two_lambda_over_mu + log_normal_cdf_g(z2)).pexp())
             }
             _ => return f64::NAN,
         };

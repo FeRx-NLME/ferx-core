@@ -1,4 +1,5 @@
 use crate::cold_sort::ColdSort;
+use crate::math::PortableMath;
 use crate::stats::likelihood::SUBJECT_SENTINEL_NLL;
 use crate::types::{ErrorModel, ErrorSpec, ResidualCorrelation, SigmaType, Subject, SubjectResult};
 use nalgebra::DMatrix;
@@ -203,7 +204,7 @@ pub fn power_loading(f: f64, p: f64) -> (f64, f64, f64) {
         return (0.0, if p == 1.0 { 1.0 } else { 0.0 }, 0.0);
     }
     let s = if f < 0.0 { -1.0 } else { 1.0 };
-    let ap1 = a.powf(p - 1.0);
+    let ap1 = a.ppowf(p - 1.0);
     (s * ap1 * a, p * ap1, p * (p - 1.0) * s * ap1 / a)
 }
 
@@ -313,7 +314,7 @@ pub enum LoadingForm {
 /// The [`LoadingForm::InvExp`] coefficient `exp(−f)`.
 #[inline]
 fn inv_exp_loading(f: f64) -> f64 {
-    (-f).exp()
+    (-f).pexp()
 }
 
 impl LoadingForm {
@@ -1163,7 +1164,7 @@ pub fn gaussian_obs_nll_scaled(
             }
         };
         let resid = y - f;
-        nll += 0.5 * (v.ln() + resid * resid / v);
+        nll += 0.5 * (v.pln() + resid * resid / v);
     }
     // #2440: with no prediction floor a non-finite prediction makes a NaN here, and
     // the `ruv_mult` θ gradient differences this against a finite base NLL — a NaN
@@ -1830,7 +1831,7 @@ fn serial_pairs(
         let step: Vec<f64> = std::iter::once(1.0)
             .chain(rows.windows(2).map(|w| match serial.kind {
                 Cs | Ar1 => serial.rho,
-                Car1 => serial.rho.powf(time(w[1]) - time(w[0])),
+                Car1 => serial.rho.ppowf(time(w[1]) - time(w[0])),
             }))
             .collect();
         for (a, &j) in rows.iter().enumerate() {
@@ -1891,7 +1892,7 @@ impl SerialShape {
             SerialShape::Power(e) if e == 0.0 => (1.0, 0.0),
             SerialShape::Power(e) if rho == 0.0 => (0.0, if e == 1.0 { 1.0 } else { 0.0 }),
             SerialShape::Power(e) => {
-                let c = rho.powf(e);
+                let c = rho.ppowf(e);
                 (c, e * c / rho)
             }
         }
@@ -4807,8 +4808,8 @@ pub mod tests {
     /// The classic split would fail both by an order of magnitude.
     #[test]
     fn grouped_dw_is_calibrated_on_white_noise_at_the_naproxen_layout() {
+        use crate::dist::{Distribution, StandardNormal};
         use rand::SeedableRng;
-        use rand_distr::{Distribution, Normal};
         let mut lengths: Vec<usize> = Vec::new();
         for (len, count) in [(2usize, 8usize), (3, 12), (4, 10), (5, 6)] {
             lengths.extend(std::iter::repeat_n(len, count));
@@ -4841,7 +4842,7 @@ pub mod tests {
             .sum();
         assert_eq!(n_series, 36, "one series per arm");
         let mut rng = rand::rngs::SmallRng::seed_from_u64(2798);
-        let normal = Normal::new(0.0, 1.0).unwrap();
+        let normal = StandardNormal;
         let n_draws = 4000;
         let (mut sum, mut below, mut above) = (0.0, 0usize, 0usize);
         for _ in 0..n_draws {

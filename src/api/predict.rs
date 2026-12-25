@@ -5,6 +5,8 @@ use crate::diagnostics::{first_error, EngineError};
 use crate::pk;
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+#[cfg(feature = "survival")]
+use ferx_model::math::PortableMath;
 
 /// Predict concentrations for a population using given parameters (no random effects).
 ///
@@ -738,7 +740,7 @@ fn predict_survival_rows(
                         id: subject.id.clone(),
                         cmt: *cmt,
                         time: t,
-                        survival: (-cum_row[i]).exp(),
+                        survival: (-cum_row[i]).pexp(),
                         cum_hazard: cum_row[i],
                         hazard: h_row[i],
                         cif: cif[k][i],

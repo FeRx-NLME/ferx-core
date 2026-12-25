@@ -4,6 +4,7 @@
 
 pub mod parametric;
 
+use crate::math::PortableMath;
 use parametric::hazard_and_cum_hazard_g;
 pub use parametric::{
     cum_hazard, hazard_and_cum_hazard, mean_survival, median_survival,
@@ -650,7 +651,7 @@ pub fn deviance_residual(delta: f64, dh: f64) -> f64 {
     if delta == 0.0 {
         return -(2.0 * dh).sqrt();
     }
-    let radicand = dh - delta - delta * dh.ln();
+    let radicand = dh - delta - delta * dh.pln();
     (delta - dh).signum() * (2.0 * radicand).sqrt()
 }
 
@@ -679,7 +680,7 @@ pub fn tte_record_diagnostics(
         let (coxsnell, martingale, deviance, pit) = match by_index[index] {
             Some((dh, is_event)) => {
                 let delta = if is_event { 1.0 } else { 0.0 };
-                (dh, delta - dh, deviance_residual(delta, dh), (-dh).exp())
+                (dh, delta - dh, deviance_residual(delta, dh), (-dh).pexp())
             }
             None => (f64::NAN, f64::NAN, f64::NAN, f64::NAN),
         };
@@ -1122,7 +1123,7 @@ pub fn draw_ode_tte_latent<R: rand::Rng>(
          points validate this before sampling",
     );
     let u: f64 = rng.sample(rand::distr::Open01);
-    let threshold = -u.ln();
+    let threshold = -u.pln();
     // Integrated exactly as `ode_cumhaz_hazard` does (#1575, #1920), so a simulated event
     // time is consistent with the fitted hazard.
     let pk = EndpointStatePk::new(model, subject, theta, eta);
@@ -1360,7 +1361,7 @@ fn simulate_ode_rtte_stream<R: rand::Rng>(
         }
     }
     let start = results.len();
-    let exp1 = |rng: &mut R| -rng.sample::<f64, _>(rand::distr::Open01).ln();
+    let exp1 = |rng: &mut R| -rng.sample::<f64, _>(rand::distr::Open01).pln();
     let mut level = exp1(rng);
     let (mut n_events, mut truncated) = (0usize, false);
     let walked = crate::ode::predictions::ode_walk_chz_thresholds(
@@ -1794,7 +1795,7 @@ pub fn cif_curves(cum_hazards: &[Vec<f64>]) -> (Vec<Vec<f64>>, Vec<f64>) {
     let s_all: Vec<f64> = (0..n_grid)
         .map(|i| {
             let h_tot: f64 = (0..n_cause).map(|k| cum_hazards[k][i]).sum();
-            (-h_tot).exp()
+            (-h_tot).pexp()
         })
         .collect();
 

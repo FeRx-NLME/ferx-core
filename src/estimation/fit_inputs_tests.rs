@@ -989,7 +989,7 @@ mod fitted_population_1783 {
             } else if cols[2] != "." {
                 let dv: f64 = cols[2].parse().unwrap();
                 assert!(dv > 0.0, "the fixture has no DV ≤ 0 to floor");
-                cols[2] = format!("{:?}", dv.ln());
+                cols[2] = format!("{:?}", ferx_model::math::ln(dv));
             }
             out.push_str(&cols.join(","));
             out.push('\n');

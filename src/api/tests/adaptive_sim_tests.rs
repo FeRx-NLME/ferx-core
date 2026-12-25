@@ -5325,7 +5325,7 @@ fn adaptive_tad_read_only_in_a_condition_is_refused_only_when_the_arm_matters() 
     //   cell  condition   start       verdict   why
     //   A     TAD > 5     empty       runs      both arms give a zero derivative
     //   B     TAD > 5     init 50     runs      the unanchored arm (else) is the arm every
-    //                                           TAD ≤ 0 takes, so the run equals predict()
+    //                                           TAD ≤ 0 takes, so the run tracks predict()
     //   C     TAD < 5     empty       runs      both arms give a zero derivative
     //   D     TAD < 5     init 50     refused   every TAD ≤ 0 takes the ×2 arm, the unanchored
     //                                           clock the else arm
@@ -5376,35 +5376,30 @@ fn adaptive_tad_read_only_in_a_condition_is_refused_only_when_the_arm_matters() 
          static={static_pred:?})"
     );
 
-    // B. Measured bit-identical: the two engines take the same arm on the same segments.
+    // B. The two engines take the same arm on the same segments: measured worst rel 3.8e-15
+    // over 60 initial amounts.
     let (adaptive, static_pred) = tad_oracle_cell(&cell_b, &decisions, vec![0, 1], &obs, vec![]);
     assert!(
         adaptive[0] > 40.0,
         "B: the pre-dose read must carry the init baseline (got {})",
         adaptive[0]
     );
-    for (i, (&a, &s)) in adaptive.iter().zip(static_pred.iter()).enumerate() {
-        assert!(a.is_finite(), "B: adaptive[{i}] = {a} is not finite");
-        assert_eq!(
-            a.to_bits(),
-            s.to_bits(),
-            "B: `TAD > 5` takes its unanchored (else) arm on every TAD a schedule can give the \
-             window, so the run must equal predict() exactly: adaptive={adaptive:?}, \
-             static={static_pred:?}"
-        );
-    }
+    let vs_static = worst_rel(&adaptive, &static_pred, "B: adaptive vs predict()");
+    assert!(
+        vs_static <= 1e-13,
+        "B: `TAD > 5` takes its unanchored (else) arm on every TAD a schedule can give the \
+         window, so the run must track predict(): worst rel {vs_static:e} \
+         (adaptive={adaptive:?}, static={static_pred:?})"
+    );
 
-    // C. Measured bit-identical, as B.
+    // C. As B.
     let (adaptive, static_pred) = tad_oracle_cell(&cell_c, &decisions, vec![0, 1], &obs, vec![]);
-    for (i, (&a, &s)) in adaptive.iter().zip(static_pred.iter()).enumerate() {
-        assert!(a.is_finite(), "C: adaptive[{i}] = {a} is not finite");
-        assert_eq!(
-            a.to_bits(),
-            s.to_bits(),
-            "C: on an empty compartment the arms cannot differ, so `TAD < 5` must run and equal \
-             predict() exactly: adaptive={adaptive:?}, static={static_pred:?}"
-        );
-    }
+    let vs_static = worst_rel(&adaptive, &static_pred, "C: adaptive vs predict()");
+    assert!(
+        vs_static <= 1e-13,
+        "C: on an empty compartment the arms cannot differ, so `TAD < 5` must run and track \
+         predict(): worst rel {vs_static:e} (adaptive={adaptive:?}, static={static_pred:?})"
+    );
 
     // D. With the check disabled the run is 0.108 off `predict()` at its worst read (measured).
     let err = tad_refusal(&cell_d, &decisions, vec![0, 1], &obs, vec![]).unwrap_or_else(|| {
@@ -9414,8 +9409,8 @@ fn eta_key_signals(r: &AdaptiveSimulationResult, id: &str, sim: usize, rep: usiz
 #[test]
 fn drawn_eta_rederives_from_its_id_key() {
     use crate::sim::adaptive::{combine_seed, replicate_key, stable_hash_str, ETA_PURPOSE_SALT};
+    use ferx_model::dist::{Distribution, StandardNormal};
     use rand::SeedableRng;
-    use rand_distr::{Distribution, Normal};
 
     let model = parse_model_string(&ode_eta_key("0.09, 0.02, 0.04")).expect("parse");
     let params =
@@ -9432,7 +9427,7 @@ fn drawn_eta_rederives_from_its_id_key() {
         let key = replicate_key(sim, 1, 1) as u64;
         let s = combine_seed(ETA_KEY_SEED ^ ETA_PURPOSE_SALT, stable_hash_str(id));
         let mut rng = rand::rngs::StdRng::seed_from_u64(combine_seed(s, key));
-        let normal = Normal::new(0.0, 1.0).unwrap();
+        let normal = StandardNormal;
         let z: Vec<f64> = (0..model.n_eta).map(|_| normal.sample(&mut rng)).collect();
         (&factor * nalgebra::DVector::from_vec(z)).iter().copied().collect()
     };

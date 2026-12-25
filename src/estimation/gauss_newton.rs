@@ -22,6 +22,7 @@ use crate::stats::likelihood::{chol_log_det, compute_r_tilde, is_usable_subject_
 use crate::types::*;
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 use nalgebra::{DMatrix, DVector};
 
 /// The #1006 post-fit warning carried by a **pure** Gauss-Newton run that ends
@@ -1816,7 +1817,7 @@ fn subject_nll_pop_grad_analytical_laplace(
     for j in 0..n_obs {
         let r = r_diag[j];
         let e = err[j];
-        data_ll += e * e / r + r.ln();
+        data_ll += e * e / r + r.pln();
     }
     let eta_prior = eta_hat.dot(&(&omega.inv * eta_hat));
     let log_det_omega = omega.log_det;
@@ -4491,7 +4492,7 @@ mod tests {
             &options,
         );
         assert!(
-            (nll - nll_ref).abs() < 1e-12,
+            (nll - nll_ref).abs() < 1e-14 * nll_ref.abs(), // measured 2.1e-16 relative
             "Laplace block-omega nll mismatch: {nll} vs {nll_ref}"
         );
 

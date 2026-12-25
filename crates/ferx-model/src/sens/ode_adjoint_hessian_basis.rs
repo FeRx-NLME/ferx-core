@@ -21,6 +21,7 @@
 //! way: both are checked per subject at every occasion's κ and every covariate state (#3638).
 
 use super::*;
+use crate::math::PortableMath;
 use crate::types::MuTransform;
 
 /// A plan input: η slot `k`, or parameter slot `i` (θ, then the network outputs under the
@@ -225,8 +226,8 @@ impl MuFold {
             return None;
         }
         let inv = |t: MuTransform, u: f64| match t {
-            MuTransform::Log => u.exp(),
-            MuTransform::Logit => 1.0 / (1.0 + (-u).exp()),
+            MuTransform::Log => u.pexp(),
+            MuTransform::Logit => 1.0 / (1.0 + (-u).pexp()),
             _ => u,
         };
         let slots: Vec<usize> = spec.lines.iter().map(|l| l.1).collect();

@@ -50,7 +50,7 @@ fn model() -> CompiledModel {
 /// targeted TDM), so the design carries η; otherwise every subject gets 100.
 fn population(n: usize, adaptive: bool, seed: u64) -> Population {
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = Normal::new(0.0, 1.0).unwrap();
+    let normal = StandardNormal;
     let subjects = (0..n)
         .map(|i| {
             let cl = f64::exp(0.5 * normal.sample(&mut rng));

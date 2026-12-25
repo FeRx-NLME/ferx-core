@@ -19,6 +19,7 @@
 //! `pk_param_fn` and every sibling closure in place after the fact — off the
 //! table.
 
+use crate::math::PortableMath;
 use std::collections::HashMap;
 
 use crate::diagnostics::{Diagnostic, EngineError};
@@ -1973,7 +1974,7 @@ pub fn residual_values(
             if crate::stats::residual_error::variance_is_guarded(raw) {
                 return 0.0;
             }
-            model.sim_residual_variance(subject, j, f, sigma, correlations, scale, m).ln()
+            model.sim_residual_variance(subject, j, f, sigma, correlations, scale, m).pln()
         })
         .collect()
 }
