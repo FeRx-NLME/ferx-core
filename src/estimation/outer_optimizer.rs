@@ -6240,9 +6240,6 @@ pub(crate) struct UnprofiledLeg {
     /// How many coordinates of the gradient at its best point were left at 0 because no
     /// finite-difference probe could be scored (#3718).
     pub(crate) unformed: usize,
-    /// The first leg, its start guard-rejected, ended no lower than the stop it was to verify,
-    /// which the fit therefore keeps (#3722). Another leg would start there again and repeat it.
-    pub(crate) discarded: bool,
 }
 
 /// The #2462 verification legs: [`drive_legs`] settling on [`unprofiled_leg_settles`].
@@ -6264,7 +6261,6 @@ pub(crate) fn unprofiled_verify_legs(
     let mut prev_best: Option<f64> = None;
     // The last leg's: its start was guard-rejected, and its [`UnprofiledLeg::unformed`].
     let (mut start_rejected, mut unformed) = (false, 0usize);
-    let discarded = std::cell::Cell::new(false);
     let mut legs_run = 0usize;
     let ((last, _, last_net, _, _), end) = drive_legs(
         (first, true, None, None, false),
@@ -6273,7 +6269,7 @@ pub(crate) fn unprofiled_verify_legs(
             if UNPROFILED_VERIFY_NEVER_SETTLE.with(|c| c.get()) {
                 return false;
             }
-            discarded.get() || unprofiled_leg_settles(gain, s.2, s.3, s.4)
+            unprofiled_leg_settles(gain, s.2, s.3, s.4)
         },
         |s: &Step| {
             if s.1 {
@@ -6287,7 +6283,6 @@ pub(crate) fn unprofiled_verify_legs(
             let l = leg(left)?;
             legs_run += 1;
             (start_rejected, unformed) = (l.first.is_none(), l.unformed);
-            discarded.set(l.discarded);
             let net = prev_best.zip(l.best).map(|(p, b)| p - b);
             // Only from the second leg: the first leg's incumbent was scored at the loose
             // tolerance, so the gap to it is not the objective's resolution at this one.
@@ -6319,9 +6314,19 @@ pub(crate) fn unprofiled_verify_legs(
     (last, end, verified, last_net)
 }
 
+/// Does the fit go back to the stop its verification legs started from, at `stop_ofv`, rather
+/// than keep the lowest of them (#3722)? Asked when the first leg's start was guard-rejected:
+/// that leg never scored the stop and ran from elsewhere, so ending above it is not the
+/// difference between the two tolerances. On `mm_oral` (`gradient = fd`, `slsqp`, a budget of
+/// 20) the fit went from −340.69 to 371.97. Asked after the last leg, because a later one can
+/// still pass the stop: with the default budget they reach −440.79 there. An end within
+/// [`LATCH_MAX_PREDICTED_GAIN`] is the same point, and keeps its verdict.
+pub(crate) fn legs_lost_the_stop(stop_ofv: f64, legs_ofv: Option<f64>) -> bool {
+    legs_ofv.is_some_and(|l| l > stop_ofv + LATCH_MAX_PREDICTED_GAIN)
+}
+
 /// Is a finished #2462 verification leg's incumbent the one the fit keeps (#2507)? The first
-/// leg with a feasible evaluation is, unless the caller withholds it
-/// ([`UnprofiledLeg::discarded`]); a later one only when it ended strictly lower than the
+/// leg with a feasible evaluation is (but see [`legs_lost_the_stop`]); a later one only when it ended strictly lower than the
 /// incumbent kept so far, since both are at the leg tolerance and the fit restores the lowest
 /// point it evaluated (#59).
 ///
@@ -8147,6 +8152,7 @@ fn optimize_nlopt_attempt_probed(
             .then(|| costly_restart_warning(n_free))
             .flatten();
         let mut costly = costly.into_iter();
+        let unscored_stop = std::cell::RefCell::new(None);
         let mut run_leg = |left: u32| {
             if plateau_tracker.lock().unwrap().2 == 0 {
                 return None;
@@ -8297,13 +8303,12 @@ fn optimize_nlopt_attempt_probed(
                 MIXTURE_LEG_START_MODES
                     .with(|m| m.borrow_mut().push(state.cached_etas_by_class.clone()));
             }
-            // What the fit goes back to if this leg is not kept: before any was, the stop's own.
-            if kept_leg_state.is_none() {
-                kept_leg_state = Some((
-                    last_gradient.lock().unwrap().clone(),
-                    best_solve.lock().unwrap().clone(),
-                ));
-            }
+            // The stop with its own gradient and EBE state, for [`legs_lost_the_stop`].
+            let stop = kept_leg_best.is_none().then(|| {
+                let state =
+                    (last_gradient.lock().unwrap().clone(), best_solve.lock().unwrap().clone());
+                (before, best_seen.lock().unwrap().clone(), state)
+            });
             *leg_best.borrow_mut() = BestPoint::new();
             leg_first.set(None);
             leg_start_rejected.set(false);
@@ -8324,9 +8329,7 @@ fn optimize_nlopt_attempt_probed(
             let first = leg_first.get().filter(|_| !leg_start_rejected.get());
             let gain = first.zip(best).map_or(f64::NAN, |(f, b)| f - b);
             // The first leg's incumbent replaces the loose one: the two are at different
-            // tolerances, and the loose one can be lower by its noise alone. Not when the
-            // leg's start was rejected: it never scored the stop, so ending above it is no
-            // noise (#3722: `mm_oral` went from −340.69 to 371.97). A later leg's
+            // tolerances, and the loose one can be lower by its noise alone. A later leg's
             // replaces it only when lower; otherwise the kept leg's gradient and EBE state
             // go back in, which this leg's improving evaluations overwrote
             // ([`keep_verify_leg`]).
@@ -8338,24 +8341,16 @@ fn optimize_nlopt_attempt_probed(
             });
             #[cfg(not(test))]
             let judged = best;
-            let discarded = kept_leg_best.is_none()
-                && leg_start_rejected.get()
-                && best.is_some_and(|b| b >= before);
-            let judged = judged.filter(|_| !discarded);
             if keep_verify_leg(&mut kept_leg_best, &mut kept_leg_state, judged, &mut live) {
                 *best_seen.lock().unwrap() = leg_best.borrow().clone();
             }
             kept_best_seen.set(kept_leg_best);
+            if leg_start_rejected.get() {
+                *unscored_stop.borrow_mut() = stop.or(unscored_stop.take());
+            }
             *last_gradient.lock().unwrap() = live.0;
             *best_solve.lock().unwrap() = live.1;
-            let outcome = UnprofiledLeg {
-                ret: r,
-                gain,
-                best,
-                first,
-                unformed: leg_unformed.get(),
-                discarded,
-            };
+            let outcome = UnprofiledLeg { ret: r, gain, best, first, unformed: leg_unformed.get() };
             #[cfg(test)]
             UNPROFILED_VERIFY_LEGS.with(|v| v.borrow_mut().push(outcome));
             if options.verbose {
@@ -8367,13 +8362,25 @@ fn optimize_nlopt_attempt_probed(
             }
             Some(outcome)
         };
-        let warm = unprofiled_verify_legs(
+        let mut warm = unprofiled_verify_legs(
             first_leg,
             first_needs_verify,
             leg_needs_verify,
             &budget_left,
             &mut run_leg,
         );
+        if let Some((ofv, point, (gradient, solve))) = unscored_stop.take() {
+            if legs_lost_the_stop(ofv, kept_best_seen.get()) {
+                *best_seen.lock().unwrap() = point;
+                *last_gradient.lock().unwrap() = gradient;
+                *best_solve.lock().unwrap() = solve;
+                kept_best_seen.set(Some(ofv));
+                if matches!(warm.1, PolishEnd::Settled | PolishEnd::LegCapReached { .. }) {
+                    warm.1 = PolishEnd::StartRejected;
+                }
+                warm.2 = false;
+            }
+        }
         let warm_leg = warm.0;
         drive_leg_passes(
             warm,

@@ -14382,6 +14382,10 @@ fn a_leg_that_cannot_judge_a_stop_does_not_verify_it() {
 /// does the reconverged one at the ordinary inner settings.
 #[test]
 fn the_population_gradient_reports_its_own_unformed_coordinates() {
+    let log = OuterFdDeclineLog::new(1);
+    log.record_unformed(&GatedDiff { grad: vec![0.0; 4], nonfinite: vec![1], missing: vec![0, 3] });
+    assert_eq!(log.unformed.load(std::sync::atomic::Ordering::Relaxed), 3, "both kinds");
+
     let prep = crate::prepare_run("examples/one_cpt_iv.ferx", Some("data/one_cpt_iv.csv"))
         .expect("prepares");
     let (model, pop, params) = (&prep.parsed.model, &prep.population, &prep.init_params);
@@ -14446,7 +14450,6 @@ fn a_settled_leg_with_no_gradient_or_no_start_is_not_verified() {
         best: Some(best),
         first,
         unformed,
-        discarded: false,
     };
     let run = |legs: Vec<UnprofiledLeg>| {
         let mut it = legs.into_iter();
@@ -14477,11 +14480,6 @@ fn a_settled_leg_with_no_gradient_or_no_start_is_not_verified() {
     // Every leg's start rejected, each ending lower: the cap, for the same reason.
     let falling = (0..MAX_POLISH_LEGS).map(|k| leg(fail, -(k as f64), None, 0)).collect();
     assert_eq!(run(falling), (PolishEnd::StartRejected, false));
-    // A discarded first leg ends the loop: the next would start at the same point again.
-    let discarded = UnprofiledLeg { discarded: true, ..leg(fail, 74.29, None, 0) };
-    let again = leg(fail, 1.0, Some(1.0), 0);
-    assert_eq!(run(vec![discarded, again]), (PolishEnd::StartRejected, false));
-    assert_eq!(run(vec![leg(fail, 74.29, None, 0), again]), (PolishEnd::Settled, true));
     // A leg the budget ended keeps its budget verdict.
     let spent = leg(Ok((S::MaxEvalReached, 0.0)), 1.0, None, 3);
     assert_eq!(run(vec![spent]), (PolishEnd::Settled, false));
@@ -14511,7 +14509,22 @@ fn a_leg_that_never_scored_the_stop_does_not_replace_it_by_a_worse_point() {
     let ((stop, _), (after, legs)) = (fit(false), fit(true));
     eprintln!("MEASURE mm_oral maxiter 20: {} -> {}, {legs:?}", stop.ofv, after.ofv);
     assert!(!legs.is_empty() && stop.ofv.is_finite(), "fixture: a leg ran");
+    assert!(legs[0].first.is_none(), "fixture: its start was rejected");
+    let lowest = legs.iter().filter_map(|l| l.best).fold(f64::INFINITY, |a, b| {
+        assert!(b.is_finite());
+        a.min(b)
+    });
+    assert!(lowest > stop.ofv + 0.1, "fixture: the legs ended above the stop: {lowest}");
     assert!(after.ofv <= stop.ofv + 0.1, "{} is worse than the stop's {}", after.ofv, stop.ofv);
+    assert!(!after.converged);
+    assert_eq!(after.params.theta, stop.params.theta);
+    assert_eq!(after.final_gradient, stop.final_gradient, "the stop's own gradient");
+
+    // An end no higher than the scoring's own spread is the same point; no leg, nothing lost.
+    assert!(legs_lost_the_stop(-340.69, Some(371.97)));
+    assert!(!legs_lost_the_stop(-340.69, Some(-440.79)));
+    assert!(!legs_lost_the_stop(-340.69, Some(-340.65)));
+    assert!(!legs_lost_the_stop(-340.69, None));
 }
 
 /// The slow re-run of a wide model's stop is announced once (#3721), above 64 free
@@ -14591,7 +14604,6 @@ fn unprofiled_verify_legs_settle_cap_and_budget() {
                     best,
                     first: best.map(|b: f64| b + gain),
                     unformed: 0,
-                    discarded: false,
                 })
             },
         );
