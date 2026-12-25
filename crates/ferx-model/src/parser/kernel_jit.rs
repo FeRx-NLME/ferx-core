@@ -242,11 +242,11 @@ pub struct Rec {
     /// The plans this recording serves ([`recorded`]): it keeps its hash-consing decisions
     /// (`trace`), from which a template of it can replay another subject's recording.
     family: Option<SubjectKey>,
-    trace: Vec<Step>,
-    /// Replaying ([`recorded`]): the template whose decisions it takes, the next one, and the
-    /// family's other templates.
+    trace: Trace,
+    /// Replaying ([`recorded`]): the template whose decisions it takes, where the next one is,
+    /// and the family's other templates.
     replay: Option<Arc<Template>>,
-    at: usize,
+    at: TraceAt,
     alts: Arc<Vec<Arc<Template>>>,
     /// Plan it without keeping a template ([`recorded`]: its family's structure keeps changing).
     transient: bool,
@@ -265,15 +265,94 @@ pub struct Snapshot {
     guarded: std::collections::HashSet<(u32, bool), FxBuild>,
     declined: usize,
     nonfinite: bool,
-    trace: usize,
-    at: usize,
+    trace: TraceAt,
+    at: TraceAt,
 }
 
 /// A hash-consing key: tag, operands, immediate.
 pub type Key = (u8, u32, u32, u64);
+
 /// One hash-consing decision of a recording: the key, its register, and whether it was made
 /// there (a miss) rather than shared.
 pub type Step = (Key, u32, bool);
+
+/// A recording's hash-consing decisions in order, each in a word: its tag, `made`, and its two
+/// operands and register as differences from the register of the decision before, which are
+/// small; or `WIDE` and where it is in `wide`, for one that has an immediate or does not fit. A
+/// stiff loop body takes tens of thousands, and a [`Step`] is four words.
+#[derive(Default)]
+pub struct Trace {
+    words: Vec<u64>,
+    wide: Vec<Step>,
+    reg: u32,
+}
+
+/// A place in a [`Trace`]: how many words and wide decisions are before it, and the register of
+/// the one before it.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct TraceAt {
+    word: usize,
+    wide: usize,
+    reg: u32,
+}
+
+impl Trace {
+    const WIDE: u64 = 1 << 63;
+    /// The bits of a difference.
+    const BITS: u32 = 18;
+
+    fn end(&self) -> TraceAt {
+        TraceAt { word: self.words.len(), wide: self.wide.len(), reg: self.reg }
+    }
+    fn push(&mut self, s: Step) {
+        let ((tag, a, b, imm), d, made) = s;
+        let half = 1 << (Self::BITS - 1);
+        let diff = |x: u32| x.wrapping_sub(self.reg).wrapping_add(half);
+        let (da, dd) = (diff(a), diff(d));
+        // Most decisions have no second operand: zero, whatever the registers around it.
+        let db = if b == 0 { 0 } else { diff(b) };
+        let fits = (da | db | dd) >> Self::BITS == 0 && (b == 0) == (db == 0);
+        self.words.push(if imm == 0 && fits {
+            let head = u64::from(tag) << 1 | u64::from(made);
+            [da, db, dd].iter().fold(head, |w, &x| w << Self::BITS | u64::from(x))
+        } else {
+            self.wide.push(s);
+            Self::WIDE | (self.wide.len() - 1) as u64
+        });
+        self.reg = d;
+    }
+    /// The decision at `at` and where the next one is; `None` at the end.
+    #[inline]
+    fn get(&self, at: TraceAt) -> Option<(Step, TraceAt)> {
+        let w = *self.words.get(at.word)?;
+        if w & Self::WIDE != 0 {
+            let s = self.wide[at.wide];
+            return Some((s, TraceAt { word: at.word + 1, wide: at.wide + 1, reg: s.1 }));
+        }
+        let from = at.reg.wrapping_sub(1 << (Self::BITS - 1));
+        let field = |k: u32| (w >> (k * Self::BITS)) as u32 & ((1 << Self::BITS) - 1);
+        let reg = |k: u32| from.wrapping_add(field(k));
+        let b = if field(1) == 0 { 0 } else { reg(1) };
+        let head = w >> (3 * Self::BITS);
+        let s = (((head >> 1) as u8, reg(2), b, 0), reg(0), head & 1 != 0);
+        Some((s, TraceAt { word: at.word + 1, wide: at.wide, reg: s.1 }))
+    }
+    /// The decisions before `at` are `o`'s first.
+    fn agrees(&self, o: &Trace, at: TraceAt) -> bool {
+        o.words.get(..at.word).is_some_and(|w| self.words.get(..at.word) == Some(w))
+            && o.wide.get(..at.wide).is_some_and(|w| self.wide.get(..at.wide) == Some(w))
+    }
+    fn truncate(&mut self, at: TraceAt) {
+        self.words.truncate(at.word);
+        self.wide.truncate(at.wide);
+        self.reg = at.reg;
+    }
+    fn kept(mut self) -> Self {
+        self.words.shrink_to_fit();
+        self.wide.shrink_to_fit();
+        self
+    }
+}
 
 impl Rec {
     /// Note the instruction just pushed as dependent on the state variables, when it reads one.
@@ -302,23 +381,29 @@ impl Rec {
         if k.0 != T_K {
             if let Some(t) = &self.replay {
                 let at = self.at;
-                let meets = |o: &Template| o.trace.get(at).is_some_and(|e| e.0 == k);
-                if !meets(t) {
-                    let next = self
-                        .alts
-                        .iter()
-                        .find(|o| meets(o) && o.trace.get(..at) == t.trace.get(..at))
-                        .cloned();
-                    if next.is_none() {
-                        self.failed.get_or_insert((TEMPLATE_MISMATCH.into(), FailScope::Subject));
-                    }
-                    self.replay = next;
+                let meets = |o: &Template| o.trace.get(at).filter(|(e, _)| e.0 == k);
+                let mut step = meets(t);
+                if step.is_none() {
+                    let agrees = |o: &&Arc<Template>| t.trace.agrees(&o.trace, at);
+                    // The word at `at` is cheap to read and the prefix is not: one that differs
+                    // from this template's is read first. A wide word is an index, which may be
+                    // equal for unequal decisions.
+                    let differs = |o: &&Arc<Template>| {
+                        let w = o.trace.words.get(at.word);
+                        w.is_some_and(|w| {
+                            w & Trace::WIDE != 0 || t.trace.words.get(at.word) != Some(w)
+                        })
+                    };
+                    let mut alts = self.alts.iter().filter(differs).filter(agrees);
+                    let next = alts.find(|o| meets(o).is_some());
+                    step = next.and_then(|o| meets(o));
+                    self.replay = next.cloned();
                 }
-            }
-            if let Some(t) = &self.replay {
-                let (_, d, made) = t.trace[self.at];
-                self.at += 1;
-                return (!made).then_some(d);
+                if let Some(((_, d, made), next)) = step {
+                    self.at = next;
+                    return (!made).then_some(d);
+                }
+                self.failed.get_or_insert((TEMPLATE_MISMATCH.into(), FailScope::Subject));
             }
         }
         let hit = self.cse.get(&k).copied();
@@ -352,7 +437,7 @@ impl Rec {
             guarded: self.guarded.clone(),
             declined: self.declined,
             nonfinite: self.nonfinite,
-            trace: self.trace.len(),
+            trace: self.trace.end(),
             at: self.at,
         }
     }
@@ -375,6 +460,22 @@ impl Rec {
         self.cse.retain(|_, d| *d < n);
         self.lits.retain(|d| *d < n);
         self.vals.truncate(n as usize);
+    }
+    /// The registers from `n` on were a cut body's, which exist only inside it: nothing outside
+    /// may share them, and the next instruction takes the first again. How many there were is a
+    /// decision of the template trace, as a register's number is of the ones after it.
+    fn free_regs(&mut self, n: u32) {
+        let k = (T_BODY, n, self.n_regs, 0);
+        if self.shared(k).is_none() {
+            self.made(k, n);
+        }
+        self.n_regs = n;
+        self.cse.retain(|_, d| *d < n);
+        self.lits.retain(|d| *d < n);
+        self.vals.truncate(n as usize);
+        if let Some(o) = self.on_u.as_mut() {
+            o.truncate(n as usize);
+        }
     }
     /// Drop the instructions from `at` on, and the masks walked over them; returns them.
     fn cut(&mut self, at: usize) -> Vec<Flat> {
@@ -612,6 +713,8 @@ pub const T_GATE: u8 = 32;
 const T_TRANSIT_SERIES: u8 = 36;
 /// The bytecode VM's floored `ln` (`VmArith::ln_vm`, #3193): not `T_LN`, the unguarded one.
 const T_LN_VM: u8 = 37;
+/// The end of a loop body ([`Rec::free_regs`]).
+const T_BODY: u8 = 38;
 /// A comparison: this plus its `ir::Cc`.
 pub const T_CMP: u8 = 40;
 
@@ -1429,7 +1532,7 @@ pub struct Tie {
     family: Option<SubjectKey>,
     raw: Vec<Flat>,
     raw_marks: Vec<usize>,
-    trace: Vec<Step>,
+    trace: Trace,
     replayed: Option<Arc<Template>>,
     /// Keep no template of it ([`Rec::transient`]).
     transient: bool,
@@ -1464,7 +1567,7 @@ pub fn end(outs: Option<Vec<u32>>) -> Result<Recording, (String, FailScope)> {
         // Every decision the template's, and every instruction, output, guard and mark as its:
         // the recording a fresh run would make, its literals and loop calls aside.
         let p = &t.rec;
-        let same = r.at == t.trace.len()
+        let same = r.at == t.trace.end()
             && (r.n_regs, &outs, r.guard, &r.marks) == (p.n_regs, &p.outs, p.guard, &t.raw_marks)
             && (&r.eta_regs, &r.theta_regs) == (&p.eta_regs, &p.theta_regs)
             && (r.ode, r.declined, p.slot_dirs.is_empty()) == (p.ode, p.declined, true)
@@ -1499,7 +1602,7 @@ pub fn end(outs: Option<Vec<u32>>) -> Result<Recording, (String, FailScope)> {
             family: Some(f),
             raw: r.code,
             raw_marks: r.marks,
-            trace: r.trace,
+            trace: r.trace.kept(),
             replayed: None,
             transient: false,
         },
@@ -2075,7 +2178,6 @@ fn fold_with_prefix(
     let mut one: Option<ir::V> = None;
     let push = |out: &mut Func, konst: &mut Vec<Option<f64>>, i: Inst| -> ir::V {
         out.insts.push(i);
-        out.live.push(None);
         konst.push(match i {
             Inst::Const(b) => Some(f64::from_bits(b)),
             _ => None,
@@ -3625,12 +3727,13 @@ unsafe impl Sync for ChunkKernel {}
 /// kernel the fit calls a few dozen times is never compiled, one it calls millions of times is optimized.
 pub struct Tiered {
     /// The folded scalar function (#3076): read by the interpreter, by each tier's compile and
-    /// once by [`SegPlan::new`], so it is dropped (`None`) once the kernel's final tier
+    /// once by [`SegPlan::new`], so it is dropped once the kernel's final tier
     /// ([`Self::final_tier`]) is compiled — nothing reads it after that. An interpreting call
     /// holds its own `Arc` for the length of the call, so a compile that swaps the final entry
     /// point in on another thread cannot free the function under it. Kept while the kernel is
-    /// still below its final tier, including after a failed or panicked compile.
-    f: Mutex<Option<Arc<Func>>>,
+    /// still below its final tier, including after a failed or panicked compile: as built
+    /// until native code serves, packed from then on.
+    f: Mutex<Ir>,
     /// The function's instruction count, which outlives it: what picks the last tier.
     n_insts: usize,
     layout: Layout,
@@ -3662,6 +3765,14 @@ pub struct Tiered {
     /// The highest tier the calls so far have earned, and whether a compile is queued.
     want: std::sync::atomic::AtomicU8,
     queued: std::sync::atomic::AtomicBool,
+}
+
+/// A kernel's function ([`Tiered::f`]).
+struct Ir {
+    /// As the interpreter runs it: until the first tier is compiled.
+    open: Option<Arc<Func>>,
+    /// For the later tiers' compiles: from the first tier to the final one.
+    packed: Option<ir::Packed>,
 }
 
 /// Compile the tier `k` has earned, on the calling thread. The call that crosses a promotion
@@ -3738,7 +3849,7 @@ impl Tiered {
             want: std::sync::atomic::AtomicU8::new(0),
             queued: std::sync::atomic::AtomicBool::new(false),
             prefix,
-            f: Mutex::new(Some(Arc::new(f))),
+            f: Mutex::new(Ir { open: Some(Arc::new(f)), packed: None }),
             n_insts,
             layout,
             n_in,
@@ -3878,10 +3989,16 @@ impl Tiered {
             };
             self.tier.store(want, Relaxed);
             // The final tier's entry point is in: nothing reads the function again (#3076).
-            // A failed compile leaves the kernel on its previous entry point, which may be the
-            // interpreter, so it keeps the function.
-            if compiled && want >= self.final_tier() {
-                *self.f.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            // Below it only the next tier's compile does. A failed compile leaves the kernel on
+            // its previous entry point, which may be the interpreter, so it keeps the function.
+            if compiled {
+                let mut f = self.lock_ir();
+                let open = f.open.take();
+                if want >= self.final_tier() {
+                    f.packed = None;
+                } else if let Some(open) = open {
+                    f.packed = Some(ir::Packed::new(&open));
+                }
             }
         }
     }
@@ -3958,7 +4075,12 @@ impl Tiered {
 
     /// The function, while the kernel still holds it (until its final tier is compiled).
     fn ir(&self) -> Option<Arc<Func>> {
-        self.f.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        let f = self.lock_ir();
+        f.open.clone().or_else(|| f.packed.as_ref().map(|p| Arc::new(p.unpack())))
+    }
+
+    fn lock_ir(&self) -> std::sync::MutexGuard<'_, Ir> {
+        self.f.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The last tier this kernel is ever compiled to: the backtracking allocator's only up to
@@ -4297,7 +4419,7 @@ impl ChunkProgram {
             0 => f,
             k => ir::tangent_packed(&f, k as usize, base.lanes(), false),
         };
-        ir::dedup_calls(&f, 0).0
+        ir::dedup_calls(f, 0).0
     }
 
     /// The reverse `back` of `code` over `layout`, and a rows kernel's table split.
@@ -4317,7 +4439,7 @@ impl ChunkProgram {
                 return self.curved(layout, s, code, &first).map(|(g, _, e)| (g, e));
             }
         };
-        Some((ir::dedup_calls(&g, 0).0, None))
+        Some((ir::dedup_calls(g, 0).0, None))
     }
 
     /// The kernels that share one evaluation of `code` ([`ir::taped`]), `sweep` over `layout` one
@@ -4337,7 +4459,7 @@ impl ChunkProgram {
         let (f, keep) = if rows {
             let l = layout.lanes();
             let (g, _, k) = ir::tangent_reverse_rows(&f, self.n_in, l)?;
-            readers.push(ir::Reader::new(&ir::dedup_calls(&g, 0).0, l, Some(k * l)));
+            readers.push(ir::Reader::new(ir::dedup_calls(g, 0).0, l, Some(k * l)));
             entries.push(Some(k));
             keys.push((layout, Sweep::FromTapeRows));
             (ir::tangent_rows(&f)?.0, 1)
@@ -4363,13 +4485,13 @@ impl ChunkProgram {
             }
             for (back, lay) in backs {
                 let (g, e) = self.reverse_ir(lay, back, code, rank.filter(|_| lay.th))?;
-                readers.push(ir::Reader::new(&g, lay.lanes(), None));
+                readers.push(ir::Reader::new(g, lay.lanes(), None));
                 entries.push(e);
                 keys.push((lay, Sweep::FromTape(back, hi)));
             }
             (f, keep)
         };
-        let t = ir::taped(&f, hi.lanes(), &readers, keep, rows);
+        let t = ir::taped(f, hi.lanes(), readers, keep, rows);
         let kernels = std::iter::once(Some(t.fwd)).chain(t.rev).zip(entries).zip(&keys).map(
             |((k, e), (lay, _))| {
                 k.map(|(f, p)| Tiered::build(f, *lay, self.n_in, true, p, e, t.len))
@@ -4396,7 +4518,7 @@ impl ChunkProgram {
         let spec = self.spec_at(layout, None);
         let (f, prefix) = fold_with_prefix(&f, prefix, chunk_known(layout, &spec));
         if sweep == Sweep::Curvature {
-            let (f, prefix) = ir::dedup_calls(&f, prefix);
+            let (f, prefix) = ir::dedup_calls(f, prefix);
             return Some((f, prefix, None));
         }
         let stored = |i: &Inst| match *i {
@@ -4485,7 +4607,7 @@ impl ChunkProgram {
                 );
             }
             let k = built.map(|(g, prefix, entries)| {
-                let (g, prefix) = ir::dedup_calls(&g, prefix);
+                let (g, prefix) = ir::dedup_calls(g, prefix);
                 Tiered::new_rows(g, layout, self.n_in, prefix, entries)
             });
             c.insert(key.clone(), k.clone());
@@ -4494,7 +4616,7 @@ impl ChunkProgram {
         if sweep == Sweep::TangentRows {
             // At a base layout only: the seeds are the directions.
             let k = (layout.tan == 0).then(|| ir::tangent_rows(&f)).flatten().map(|(g, prefix)| {
-                let (g, prefix) = ir::dedup_calls(&g, prefix);
+                let (g, prefix) = ir::dedup_calls(g, prefix);
                 Tiered::new(g, layout, self.n_in, true, prefix)
             });
             c.insert(key.clone(), k.clone());
@@ -4521,7 +4643,7 @@ impl ChunkProgram {
                 false,
                 prefix,
             );
-            let (f, prefix) = ir::dedup_calls(&f, prefix);
+            let (f, prefix) = ir::dedup_calls(f, prefix);
             let k = Some(Tiered::new(f, layout, self.n_in, true, prefix));
             c.insert(key.clone(), k.clone());
             return k;
@@ -4538,7 +4660,7 @@ impl ChunkProgram {
             0
         };
         let f = if rev { ir::reverse(&f) } else { f };
-        let (f, prefix) = ir::dedup_calls(&f, prefix);
+        let (f, prefix) = ir::dedup_calls(f, prefix);
         let k = Some(Tiered::new(f, layout, self.n_in, rev, prefix));
         c.insert(key.clone(), k.clone());
         k
@@ -5224,7 +5346,7 @@ pub struct Template {
     /// family keeps, never replayed).
     raw: Vec<Flat>,
     raw_marks: Vec<usize>,
-    trace: Vec<Step>,
+    trace: Trace,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -8269,6 +8391,12 @@ mod seg_tests {
             let idx: Vec<u32> = (0..=m as u32).collect();
             let inp: Vec<f64> = (0..(m + 1) * l).map(|k| 0.5 + (k as f64 * 0.37).sin()).collect();
             let mut want = inp.clone();
+            // As built until native code serves, packed from then on.
+            let held = || {
+                let f = t.lock_ir();
+                (f.open.is_some(), f.packed.is_some())
+            };
+            assert_eq!(held(), (true, false), "{m} inputs: as built before a call");
             // SAFETY: `idx` names `m + 1` lane blocks of `want`.
             assert!(unsafe {
                 t.interpret(
@@ -8282,6 +8410,7 @@ mod seg_tests {
             });
             let want = want[m * l];
             assert!(want.is_finite() && want != inp[m * l]);
+            assert_eq!(held(), (true, false), "{m} inputs: as built while interpreted");
             let mut buf = inp.clone();
             for n in 1..=last_calls + 16 {
                 buf[m * l] = 0.0;
@@ -8290,6 +8419,9 @@ mod seg_tests {
                     t.call(buf.as_mut_ptr(), std::ptr::null_mut(), idx.as_ptr(), [].as_ptr())
                 };
                 assert_eq!(buf[m * l].to_bits(), want.to_bits(), "{m} inputs, call {n}");
+                if t.tier.load(Relaxed) == 1 {
+                    assert_eq!(held(), (false, true), "{m} inputs, call {n}: packed with code");
+                }
                 if n == TIER2_CALLS {
                     assert_eq!(t.tier.load(Relaxed), 2, "{m} inputs at tier 2");
                     assert_eq!(t.ir().is_none(), last == 2, "{m} inputs: function after tier 2");

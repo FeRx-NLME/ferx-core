@@ -378,8 +378,9 @@ pub struct Func {
     pub(super) insts: Vec<Inst>,
     pub(super) n_args: u8,
     /// Per instruction: the condition under which its value is used — the arm of an `if` it
-    /// was emitted in (the conjunction, for nested ones), or `None` outside every arm. What
-    /// [`reverse`] masks a dead arm's derivatives with.
+    /// was emitted in (the conjunction, for nested ones), or `None` outside every arm, as past
+    /// its end: a function without `if`s has none. What [`reverse`] masks a dead arm's
+    /// derivatives with.
     pub(super) live: Vec<Option<V>>,
     /// The condition the next instruction is emitted under.
     cur: Option<V>,
@@ -390,8 +391,11 @@ impl Func {
         Func { insts: Vec::new(), n_args, live: Vec::new(), cur: None }
     }
     fn push(&mut self, i: Inst) -> V {
+        if self.cur.is_some() {
+            self.live.resize(self.insts.len(), None);
+            self.live.push(self.cur);
+        }
         self.insts.push(i);
-        self.live.push(self.cur);
         (self.insts.len() - 1) as V
     }
     fn k(&mut self, c: f64) -> V {
@@ -430,6 +434,109 @@ impl Func {
         self.live = Vec::new();
         self.insts.shrink_to_fit();
         self
+    }
+}
+
+/// `x` seven bits a byte, the lowest first: a small number is one.
+pub(super) fn put_varint(to: &mut Vec<u8>, mut x: u32) {
+    while x >= 0x80 {
+        to.push(x as u8 | 0x80);
+        x >>= 7;
+    }
+    to.push(x as u8);
+}
+
+/// The [`put_varint`] at `from[*at..]`, `at` moved past it.
+#[inline]
+pub(super) fn take_varint(from: &[u8], at: &mut usize) -> u32 {
+    let (mut x, mut s) = (0, 0);
+    loop {
+        let y = from[*at];
+        *at += 1;
+        x |= u32::from(y & 0x7f) << s;
+        if y < 0x80 {
+            return x;
+        }
+        s += 7;
+    }
+}
+
+/// `x − from` as a number that is small where the two are near, either way ([`undiff`] back).
+pub(super) fn diff(x: u32, from: u32) -> u32 {
+    let y = x.wrapping_sub(from) as i32;
+    (y << 1 ^ y >> 31) as u32
+}
+
+#[inline]
+pub(super) fn undiff(d: u32, from: u32) -> u32 {
+    from.wrapping_add(d >> 1 ^ (d & 1).wrapping_neg())
+}
+
+/// A kernel's function while nothing runs it: per instruction which of the function's distinct
+/// ones it is, operands and offset aside, then those as differences. A few bytes for sixteen.
+pub(super) struct Packed {
+    n_args: u8,
+    n: usize,
+    kinds: Vec<Inst>,
+    bytes: Vec<u8>,
+}
+
+impl Packed {
+    /// `f`, of a kernel ([`Func::into_kernel`]).
+    pub(super) fn new(f: &Func) -> Self {
+        let mut seen: std::collections::HashMap<Inst, u32, super::kernel_jit::FxBuild> =
+            Default::default();
+        let mut p =
+            Packed { n_args: f.n_args, n: f.insts.len(), kinds: Vec::new(), bytes: Vec::new() };
+        let mut last = 0;
+        for (i, &inst) in f.insts.iter().enumerate() {
+            let (ops, k) = operands(&inst);
+            let mut kind = remap(inst, |_| 0);
+            let off = match &mut kind {
+                Inst::Load { off, .. } | Inst::Store { off, .. } => Some(std::mem::take(off)),
+                _ => None,
+            };
+            let id = *seen.entry(kind).or_insert_with(|| {
+                p.kinds.push(kind);
+                p.kinds.len() as u32 - 1
+            });
+            put_varint(&mut p.bytes, id);
+            for &x in &ops[..k] {
+                put_varint(&mut p.bytes, i as u32 - x);
+            }
+            if let Some(off) = off {
+                put_varint(&mut p.bytes, diff(off, last));
+                last = off;
+            }
+        }
+        p.kinds.shrink_to_fit();
+        p.bytes.shrink_to_fit();
+        p
+    }
+    pub(super) fn unpack(&self) -> Func {
+        let mut f = Func::new(self.n_args);
+        f.insts.reserve_exact(self.n);
+        let (at, mut last) = (std::cell::Cell::new(0), 0);
+        let take = || {
+            let mut p = at.get();
+            let x = take_varint(&self.bytes, &mut p);
+            at.set(p);
+            x
+        };
+        for i in 0..self.n as u32 {
+            let kind = self.kinds[take() as usize];
+            let mut inst = remap(kind, |_| i - take());
+            if let Inst::Load { off, .. } | Inst::Store { off, .. } = &mut inst {
+                last = undiff(take(), last);
+                *off = last;
+            }
+            f.insts.push(inst);
+        }
+        f
+    }
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes.len() + self.kinds.len() * std::mem::size_of::<Inst>()
     }
 }
 
@@ -1286,51 +1393,33 @@ pub(super) fn forward(code: &[Flat], n_regs: usize, layout: Layout) -> Func {
 /// tangent). Only on a function with no `if` arms (every `live` is `None`, as [`tangent`] and
 /// [`reverse`] leave a folded chunk), so the first occurrence dominates the repeat; the
 /// returned `prefix` counts what stays of the first `prefix` instructions.
-pub(super) fn dedup_calls(f: &Func, prefix: usize) -> (Func, usize) {
+pub(super) fn dedup_calls(mut f: Func, prefix: usize) -> (Func, usize) {
     if f.live.iter().any(Option::is_some) {
-        return (f.clone(), prefix);
+        return (f, prefix);
     }
-    let mut out = Func::new(f.n_args);
+    f.live = Vec::new();
     let mut map: Vec<V> = Vec::with_capacity(f.insts.len());
     let mut seen: std::collections::HashMap<V, Vec<(Shim1, V)>> = Default::default();
-    let mut kept_prefix = 0;
-    for (i, &inst) in f.insts.iter().enumerate() {
-        let m = |x: V| map[x as usize];
-        let inst = match inst {
-            Inst::Load { .. } | Inst::Const(_) | Inst::Host(_) | Inst::HostOut(_) => inst,
-            Inst::Add(x, y) => Inst::Add(m(x), m(y)),
-            Inst::Sub(x, y) => Inst::Sub(m(x), m(y)),
-            Inst::Mul(x, y) => Inst::Mul(m(x), m(y)),
-            Inst::Div(x, y) => Inst::Div(m(x), m(y)),
-            Inst::Neg(x) => Inst::Neg(m(x)),
-            Inst::Abs(x) => Inst::Abs(m(x)),
-            Inst::Floor(x) => Inst::Floor(m(x)),
-            Inst::Ceil(x) => Inst::Ceil(m(x)),
-            Inst::Call1(s, x) => Inst::Call1(s, m(x)),
-            Inst::Powf(x, y) => Inst::Powf(m(x), m(y)),
-            Inst::Gamma { kind, i, j, a, x } => Inst::Gamma { kind, i, j, a: m(a), x: m(x) },
-            Inst::Cmp(c, x, y) => Inst::Cmp(c, m(x), m(y)),
-            Inst::And(x, y) => Inst::And(m(x), m(y)),
-            Inst::Or(x, y) => Inst::Or(m(x), m(y)),
-            Inst::Select(c, x, y) => Inst::Select(m(c), m(x), m(y)),
-            Inst::StopGrad(x) => Inst::StopGrad(m(x)),
-            Inst::HostArg(x) => Inst::HostArg(m(x)),
-            Inst::Store { arg, off, v } => Inst::Store { arg, off, v: m(v) },
-        };
+    let (mut n, mut kept_prefix) = (0, 0);
+    for i in 0..f.insts.len() {
+        let inst = remap(f.insts[i], |x| map[x as usize]);
         if let Inst::Call1(s, x) = inst {
             let at = seen.entry(x).or_default();
             if let Some(&(_, v)) = at.iter().find(|(t, _)| *t == s) {
                 map.push(v);
                 continue;
             }
-            at.push((s, out.insts.len() as V));
+            at.push((s, n as V));
         }
-        map.push(out.push(inst));
+        map.push(n as V);
+        f.insts[n] = inst;
+        n += 1;
         if i < prefix {
             kept_prefix += 1;
         }
     }
-    (out, kept_prefix)
+    f.insts.truncate(n);
+    (f, kept_prefix)
 }
 
 /// `ln x` of a power's base for the exponent's derivative, and whether it applies (`x > 0`).
@@ -1628,7 +1717,7 @@ pub(super) fn tangent(f: &Func, k: usize, prefix: usize) -> (Func, usize) {
     let mut tan: Vec<Tan> = vec![None; f.insts.len()];
     let mut emitted = 0;
     for (i, inst) in f.insts.iter().enumerate() {
-        b.cur = f.live[i].map(|c| map[c as usize]);
+        b.cur = f.live.get(i).copied().flatten().map(|c| map[c as usize]);
         let fw = |x: V| map[x as usize];
         // The value: the instruction, remapped (a store is emitted after its tangents).
         let m = match *inst {
@@ -1842,7 +1931,7 @@ fn remap(inst: Inst, m: impl Fn(V) -> V) -> Inst {
 /// by operand, so a call any of whose arguments is per seed moves whole. The result carries no
 /// dead-arm conditions: they mask a reverse transform's derivatives, and these functions are
 /// only run, never transformed again.
-fn split_per_seed(g: &Func, per_seed: impl Fn(Inst) -> bool) -> (Func, usize) {
+fn split_per_seed(g: Func, per_seed: impl Fn(Inst) -> bool) -> (Func, usize) {
     let mut dep = vec![false; g.insts.len()];
     let mut call_dep = false;
     let mut after_host = false;
@@ -1878,15 +1967,16 @@ fn split_per_seed(g: &Func, per_seed: impl Fn(Inst) -> bool) -> (Func, usize) {
         }
     }
     let mut out = Func::new(g.n_args);
+    out.insts.reserve_exact(g.insts.len());
     let mut map = vec![V::MAX; g.insts.len()];
     for pass in [false, true] {
         for (i, &inst) in g.insts.iter().enumerate() {
             if dep[i] == pass {
-                map[i] = out.push(remap(inst, |x| map[x as usize]));
+                map[i] = out.insts.len() as V;
+                out.insts.push(remap(inst, |x| map[x as usize]));
             }
         }
     }
-    out.live = vec![None; out.insts.len()];
     let prefix = dep.iter().filter(|d| !**d).count();
     (out, prefix)
 }
@@ -1983,7 +2073,7 @@ pub(super) struct Reader {
 impl Reader {
     /// `rows`: a rows reverse ([`tangent_reverse_rows`]), whose adjoints are the offsets from
     /// there on of the arguments its values are in.
-    pub(super) fn new(g: &Func, lanes: usize, rows: Option<usize>) -> Self {
+    pub(super) fn new(g: Func, lanes: usize, rows: Option<usize>) -> Self {
         let (g, prefix) = split_per_seed(g, |i| match i {
             Inst::Load { arg, off } => match rows {
                 Some(from) => matches!(arg, 0 | 4) && off as usize >= from,
@@ -2014,7 +2104,7 @@ pub(super) struct Taped {
 /// The tape holds what any of the first `keep` `readers` reads, so one forward serves them all:
 /// the narrower sweeps of a wide layout, whose lanes are the leading ones of its slots, as well.
 /// `rows`: `f` is a rows forward ([`tangent_rows`]) and its one reader a rows reverse.
-pub(super) fn taped(f: &Func, lanes: usize, readers: &[Reader], keep: usize, rows: bool) -> Taped {
+pub(super) fn taped(f: Func, lanes: usize, readers: Vec<Reader>, keep: usize, rows: bool) -> Taped {
     let lanes = lanes as u32;
     // The keeping readers' forwards, then `f`, then a further reader's: a value more than one
     // holds is there once. A host call is its arguments' values, and is made again where an
@@ -2081,6 +2171,7 @@ pub(super) fn taped(f: &Func, lanes: usize, readers: &[Reader], keep: usize, row
     if readers.len() == keep {
         number(&f.insts, lanes, &mut fwd);
     }
+    drop((seen, f));
     let n = fwd.insts.len();
     // Which values are conditions, and which are a seed's own.
     let (mut cond, mut own) = (vec![false; n], vec![false; n]);
@@ -2182,9 +2273,9 @@ pub(super) fn taped(f: &Func, lanes: usize, readers: &[Reader], keep: usize, row
         for &inst in &r.g.insts[r.prefix..] {
             map.push(rev.push(remap(inst, |x| map[x as usize])));
         }
-        Some(if rows { split_per_seed(&rev, of_seed) } else { (rev, shared) })
+        Some(if rows { split_per_seed(rev, of_seed) } else { (rev, shared) })
     };
-    let rev = readers.iter().zip(&maps).map(|(r, of)| reverse(r, of)).collect();
+    let rev = readers.into_iter().zip(&maps).map(|(r, of)| reverse(&r, of)).collect();
     for (i, a) in at.iter().enumerate() {
         if let Some((arg, off)) = *a {
             stores.push(Inst::Store { arg, off, v: i as V });
@@ -2193,7 +2284,7 @@ pub(super) fn taped(f: &Func, lanes: usize, readers: &[Reader], keep: usize, row
     for s in stores {
         fwd.push(s);
     }
-    let fwd = if rows { split_per_seed(&fwd, of_seed) } else { (fwd, 0) };
+    let fwd = if rows { split_per_seed(fwd, of_seed) } else { (fwd, 0) };
     Taped { fwd, rev, len: len.map(|l| l as usize) }
 }
 
@@ -2208,7 +2299,7 @@ pub(super) fn tangent_rows(f: &Func) -> Option<(Func, usize)> {
     let n = f.n_args;
     // The literals' tangents (argument `n + 2`) are zeros, so reading them reads no tangent.
     Some(split_per_seed(
-        &g,
+        g,
         |i| matches!(i, Inst::Load { arg, .. } | Inst::Store { arg, .. } if arg >= n && arg != n + 2),
     ))
 }
@@ -2239,15 +2330,16 @@ pub(super) fn tangent_reverse_rows(
         })
         .max()
         .unwrap_or(0);
-    let (g, _) = tangent(&reverse(f), 1, 0);
+    let (mut g, _) = tangent(&reverse(f), 1, 0);
+    g.n_args = n;
+    g.live = Vec::new();
     // Entry `e`'s copy in the table's second half.
     let k = (n_in + n_out) as u32;
     let up = |off: u32| off + k * l as u32;
-    let mut h = Func::new(n);
-    for &inst in &g.insts {
-        let inst = match inst {
+    for inst in &mut g.insts {
+        *inst = match *inst {
             // Values: the primal (inputs 0, outputs 3, literals 2) unchanged.
-            Inst::Load { arg: 0 | 2, .. } => inst,
+            Inst::Load { arg: 0 | 2, .. } => continue,
             // Adjoints: the shared buffer's second half.
             Inst::Load { arg: 4, off } => Inst::Load { arg: 0, off: up(off) },
             Inst::Load { arg: 7, off } => Inst::Load { arg: 0, off: up(off) + (n_in * l) as u32 },
@@ -2269,12 +2361,10 @@ pub(super) fn tangent_reverse_rows(
                 Inst::Const(0f64.to_bits())
             }
             Inst::Load { .. } | Inst::Store { .. } => return None,
-            i => i,
+            _ => continue,
         };
-        h.insts.push(inst);
-        h.live.push(None);
     }
-    let (g, prefix) = split_per_seed(&h, of_seed);
+    let (g, prefix) = split_per_seed(g, of_seed);
     Some((g, prefix, n_in + n_out))
 }
 
@@ -2292,7 +2382,7 @@ pub(super) fn tangent_packed(f: &Func, k: usize, l: usize, seed_tangents: bool) 
 pub(super) fn tangent_packed_prefix(
     f: &Func, k: usize, l: usize, seed_tangents: bool, prefix: usize,
 ) -> (Func, usize) {
-    let (t, emitted) = tangent(f, k, prefix);
+    let (mut out, emitted) = tangent(f, k, prefix);
     let n = f.n_args;
     let wl = (l * (1 + k)) as u32;
     let (l32, k32) = (l as u32, k as u32);
@@ -2306,27 +2396,18 @@ pub(super) fn tangent_packed_prefix(
             (arg - n, i * wl + l32 + lane * k32 + j)
         }
     };
-    let mut out = Func::new(n);
-    out.insts = t
-        .insts
-        .iter()
-        .map(|inst| match *inst {
-            Inst::Load { arg, off } if arg == n + 2 && !seed_tangents => {
-                let _ = off;
-                Inst::Const(0f64.to_bits())
+    out.n_args = n;
+    for inst in &mut out.insts {
+        match inst {
+            Inst::Load { arg, .. } if *arg == n + 2 && !seed_tangents => {
+                *inst = Inst::Const(0f64.to_bits());
             }
-            Inst::Load { arg, off } => {
-                let (arg, off) = place(arg, off);
-                Inst::Load { arg, off }
+            Inst::Load { arg, off } | Inst::Store { arg, off, .. } => {
+                (*arg, *off) = place(*arg, *off);
             }
-            Inst::Store { arg, off, v } => {
-                let (arg, off) = place(arg, off);
-                Inst::Store { arg, off, v }
-            }
-            i => i,
-        })
-        .collect();
-    out.live = t.live.clone();
+            _ => {}
+        }
+    }
     (out, emitted)
 }
 

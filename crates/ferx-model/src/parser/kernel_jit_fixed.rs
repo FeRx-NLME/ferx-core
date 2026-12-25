@@ -438,6 +438,7 @@ fn record_sub(
         }
     }
     for c in outer {
+        super::ode_loop::fail_stale(c, start_reg);
         if !caps.contains(&c) {
             caps.push(c);
         }
