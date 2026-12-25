@@ -972,34 +972,26 @@ impl DoseAttr {
     /// ODE-only) and on the compartment existing. `alag` and `lagtime` both map
     /// to [`DoseAttr::Lag`], matching the existing bare `alag`/`lagtime` aliases.
     pub fn from_indexed_name(name: &str) -> Option<(DoseAttr, usize)> {
-        // The prefixes are mutually exclusive — no name starts with two of them,
-        // and none is a prefix of another (`lagtime`/`alag`/`f`/`d`/`r` all differ
-        // in their first byte except the two lag aliases, which are disjoint) — so
-        // the iteration order does not affect the result.
-        for (prefix, attr) in [
-            ("lagtime", DoseAttr::Lag),
-            ("alag", DoseAttr::Lag),
-            ("f", DoseAttr::F),
-            ("d", DoseAttr::Duration),
-            ("r", DoseAttr::Rate),
-        ] {
-            let Some(head) = name.get(..prefix.len()) else {
-                continue;
-            };
-            if head.eq_ignore_ascii_case(prefix) {
-                let suffix = &name[prefix.len()..];
-                // The suffix must be a pure positive integer; `f_bio`, `cl`, etc.
-                // (non-numeric or empty suffixes) are not attributes.
-                if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
-                    if let Ok(cmt) = suffix.parse::<usize>() {
-                        if cmt >= 1 {
-                            return Some((attr, cmt));
-                        }
-                    }
-                }
-            }
+        // The prefixes differ in their first byte, so it picks the one to test (this runs over
+        // every parameter name at every prediction, through `has_lagtime`).
+        let (prefix, attr) = match name.as_bytes().first()?.to_ascii_lowercase() {
+            b'l' => ("lagtime", DoseAttr::Lag),
+            b'a' => ("alag", DoseAttr::Lag),
+            b'f' => ("f", DoseAttr::F),
+            b'd' => ("d", DoseAttr::Duration),
+            b'r' => ("r", DoseAttr::Rate),
+            _ => return None,
+        };
+        let suffix = name
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &name[prefix.len()..])?;
+        // The suffix must be a pure positive integer; `f_bio`, `cl`, etc.
+        // (non-numeric or empty suffixes) are not attributes.
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
-        None
+        suffix.parse().ok().filter(|&cmt| cmt >= 1).map(|cmt| (attr, cmt))
     }
 }
 
@@ -4264,7 +4256,7 @@ impl RuvMagnitude {
     /// The per-sigma programs endpoint `key` reads: its own when the block has an
     /// entry for it, else the single-endpoint tables.
     fn fns_for_key(&self, key: usize) -> (&[Option<RuvMagFn>], &[Option<PredMagnitude>]) {
-        match self.per_endpoint.get(&key) {
+        match by_cmt(&self.per_endpoint, key) {
             Some(ep) => (&ep.per_sigma, &ep.per_sigma_pred),
             None => (&self.per_sigma, &self.per_sigma_pred),
         }
@@ -4647,6 +4639,12 @@ impl AnalyticReadout {
     }
 }
 
+/// The entry of `cmt` in a map keyed by compartment or endpoint. A model has a handful, read for
+/// every observation of every evaluation: passing over them costs less than hashing the key.
+pub(crate) fn by_cmt<V>(map: &HashMap<usize, V>, cmt: usize) -> Option<&V> {
+    map.iter().find(|&(&k, _)| k == cmt).map(|(_, v)| v)
+}
+
 /// How the structural model's raw output is mapped to the observed `DV`.
 ///
 /// Set by the `[scaling]` block in `.ferx` model files. The convention is
@@ -4725,7 +4723,7 @@ impl ScalingSpec {
             Self::None => return 1.0,
             Self::ScalarScale(k) => *k,
             Self::ExpressionScale { scale_fn, .. } => scale_fn(theta, eta, covariates, pk),
-            Self::PerCmt(map) => match map.get(&cmt) {
+            Self::PerCmt(map) => match by_cmt(map, cmt) {
                 // Nested PerCmt is rejected at parse time; a hand-constructed CompiledModel
                 // that bypasses validation lands here and gets NaN (loud failure → NaN OFV)
                 // rather than 1.0, which would silently mis-scale a release-build fit (PR #85).

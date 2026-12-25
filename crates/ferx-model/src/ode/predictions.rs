@@ -3355,7 +3355,7 @@ impl OdeReadout {
                 let _time_guard = crate::parser::model_parser::ModelTimeGuard::enter(time);
                 out_fn(state, pk_params_flat, theta, eta, covariates)
             }
-            OdeReadout::PerCmt(map) => match map.get(&obs_cmt) {
+            OdeReadout::PerCmt(map) => match crate::types::by_cmt(map, obs_cmt) {
                 Some(r) => {
                     let _time_guard = crate::parser::model_parser::ModelTimeGuard::enter(time);
                     (r.out_fn)(state, pk_params_flat, theta, eta, covariates)

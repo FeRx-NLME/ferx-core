@@ -15956,6 +15956,16 @@ pub fn build_y_output_fn(
     // post-integration).
     let n_cov = cov_names.len();
     let cov_names_for_fn = cov_names.clone();
+    // The individual parameters the readout names (variable, pk slot): it runs per observation,
+    // and the others would be copied for nothing.
+    let read_slots: Vec<(usize, usize)> = indiv_to_pk
+        .iter()
+        .enumerate()
+        .map(|(i, &pk_slot)| (n_states + i, pk_slot))
+        .filter(|&(var, _)| {
+            bc.ops.iter().any(|op| matches!(op, Op::PushVar(v) if *v as usize == var))
+        })
+        .collect();
 
     let out_fn: crate::ode::OdeOutputFn = Box::new(
         move |state: &[f64],
@@ -15978,9 +15988,9 @@ pub fn build_y_output_fn(
 
                 // Indiv params from pk_params_flat via the pre-computed slot
                 // plan; OOB slots leave the var at 0.0.
-                for (i, &pk_slot) in indiv_to_pk.iter().enumerate() {
+                for &(var, pk_slot) in &read_slots {
                     if let (Some(dst), Some(&val)) =
-                        (scratch.y_vars.get_mut(n_states + i), pk_params_flat.get(pk_slot))
+                        (scratch.y_vars.get_mut(var), pk_params_flat.get(pk_slot))
                     {
                         *dst = val;
                     }

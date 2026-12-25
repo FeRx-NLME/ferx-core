@@ -1,6 +1,8 @@
 use crate::cold_sort::ColdSort;
 use crate::stats::likelihood::SUBJECT_SENTINEL_NLL;
-use crate::types::{ErrorModel, ErrorSpec, ResidualCorrelation, SigmaType, Subject, SubjectResult};
+use crate::types::{
+    by_cmt, ErrorModel, ErrorSpec, ResidualCorrelation, SigmaType, Subject, SubjectResult,
+};
 use nalgebra::DMatrix;
 
 /// The value a residual variance is replaced by when it cannot be scored
@@ -406,7 +408,7 @@ impl ErrorSpec {
         let (model, slots) = match self {
             ErrorSpec::Single(em) => (em, [(n_sigma > 0).then_some(0), (n_sigma > 1).then_some(1)]),
             ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. } => {
-                match map.get(&cmt) {
+                match by_cmt(map, cmt) {
                     Some(ep) => (
                         &ep.error_model,
                         [ep.sigma_idx.first().copied(), ep.sigma_idx.get(1).copied()],
@@ -754,7 +756,7 @@ impl ErrorSpec {
         let (em, prop_sigma) = match self {
             ErrorSpec::Single(em) => (*em, sigma.first().copied().unwrap_or(0.0)),
             ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. } => {
-                match map.get(&cmt) {
+                match by_cmt(map, cmt) {
                     Some(ep) => (
                         ep.error_model,
                         ep.sigma_idx.first().and_then(|&i| sigma.get(i)).copied().unwrap_or(0.0),
@@ -787,7 +789,7 @@ impl ErrorSpec {
         match self {
             ErrorSpec::Single(_) => Some(0),
             ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. } => {
-                map.get(&cmt)?.sigma_idx.first().copied()
+                by_cmt(map, cmt)?.sigma_idx.first().copied()
             }
         }
     }
@@ -857,7 +859,7 @@ impl ErrorSpec {
         let (em, prop_sigma) = match self {
             ErrorSpec::Single(em) => (*em, sigma.first().copied().unwrap_or(0.0)),
             ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. } => {
-                match map.get(&cmt) {
+                match by_cmt(map, cmt) {
                     Some(ep) => (
                         ep.error_model,
                         ep.sigma_idx.first().and_then(|&i| sigma.get(i)).copied().unwrap_or(0.0),
@@ -940,7 +942,7 @@ impl ErrorSpec {
         let stype = match self {
             ErrorSpec::Single(em) => em.sigma_types().get(k).copied(),
             ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. } => {
-                match map.get(&cmt) {
+                match by_cmt(map, cmt) {
                     Some(ep) => ep
                         .sigma_idx
                         .iter()
@@ -1075,7 +1077,7 @@ impl ErrorSpec {
         let (ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. }) = self else {
             return None;
         };
-        let ep = map.get(&cmt)?;
+        let ep = by_cmt(map, cmt)?;
         let n = ep.error_model.n_sigma().min(2);
         let mut own = [0.0; 2];
         for (k, slot) in own.iter_mut().take(n).enumerate() {
