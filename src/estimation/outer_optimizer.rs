@@ -5935,6 +5935,13 @@ pub(crate) enum PolishEnd {
     /// could not take a gain the local model says is there, so the stop is not verified. Set by the caller from the
     /// last `needs_polish` decision, not by [`drive_legs`].
     Stalled { predicted: f64 },
+    /// A verification leg settled where `coordinates` of its finite-difference gradient could
+    /// not be formed (#3718), so the stop is not verified. Set by [`unprofiled_verify_legs`],
+    /// not by [`drive_legs`].
+    GradientUnformed { coordinates: usize },
+    /// The last verification leg could not evaluate the point it was to verify (#3718): the EBE
+    /// guard rejected its start. Set by [`unprofiled_verify_legs`], not by [`drive_legs`].
+    StartRejected,
     /// A leg was wanted but could not start (no feasible point to polish from, #1617);
     /// the verdict is left to the paths that handle that run.
     Skipped,
@@ -6067,7 +6074,7 @@ pub(crate) const UNPROFILED_VERIFY_GAIN: f64 = 3e-5;
 /// the [`LegStart`] passes, which score the single-population objective.
 ///
 /// `fixed_ebe_gradient` ([`serves_fixed_ebe_gradient`]) adds MMA, whose tolerance stop on that
-/// biased gradient is no more a minimum than L-BFGS's.
+/// biased gradient is no more a minimum than L-BFGS's; its legs run L-BFGS.
 pub(crate) fn unprofiled_verify_applies(
     algo: nlopt::Algorithm, reachable_stops: bool, fixed_ebe_gradient: bool,
 ) -> bool {
@@ -6206,8 +6213,11 @@ pub(crate) fn leg_settles_on_prediction(predicted_gain: Option<f64>) -> bool {
 /// not the objective's: L-BFGS stops where the bias cancels the slope, and a leg on the same
 /// gradient stops there again, gaining nothing, and verifies a point that is no minimum.
 fn verify_leg_options(model: &CompiledModel, options: &FitOptions) -> FitOptions {
-    let reconverge_gradient_interval =
-        if serves_fixed_ebe_gradient(model) { 1 } else { options.reconverge_gradient_interval };
+    let reconverge_gradient_interval = if serves_fixed_ebe_gradient(model, options) {
+        1
+    } else {
+        options.reconverge_gradient_interval
+    };
     FitOptions {
         inner_tol: options.inner_tol.min(UNPROFILED_VERIFY_INNER_TOL),
         reconverge_gradient_interval,
@@ -6219,13 +6229,17 @@ fn verify_leg_options(model: &CompiledModel, options: &FitOptions) -> FitOptions
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct UnprofiledLeg {
     pub(crate) ret: NloptReturn,
-    /// The leg's own gain: its first feasible objective minus its best, `NaN` with none.
+    /// The leg's own gain: its first objective minus its best, `NaN` when it had no feasible
+    /// evaluation or its start was guard-rejected: a gain from another point measures nothing.
     pub(crate) gain: f64,
     /// The leg's best objective at its tolerance, `None` with no feasible evaluation.
     pub(crate) best: Option<f64>,
     /// The leg's first feasible objective — its cold-seeded score of the incumbent it
-    /// starts from — `None` with no feasible evaluation.
+    /// starts from — `None` with no feasible evaluation or a guard-rejected start.
     pub(crate) first: Option<f64>,
+    /// How many coordinates of the gradient at its best point were left at 0 because no
+    /// finite-difference probe could be scored (#3718).
+    pub(crate) unformed: usize,
 }
 
 /// The #2462 verification legs: [`drive_legs`] settling on [`unprofiled_leg_settles`].
@@ -6245,6 +6259,8 @@ pub(crate) fn unprofiled_verify_legs(
     // resolution measured at this leg's start, is the first leg)
     type Step = (NloptReturn, bool, Option<f64>, Option<f64>, bool);
     let mut prev_best: Option<f64> = None;
+    // The last leg's: its start was guard-rejected, and its [`UnprofiledLeg::unformed`].
+    let (mut start_rejected, mut unformed) = (false, 0usize);
     let mut legs_run = 0usize;
     let ((last, _, last_net, _, _), end) = drive_legs(
         (first, true, None, None, false),
@@ -6266,6 +6282,7 @@ pub(crate) fn unprofiled_verify_legs(
         |left| {
             let l = leg(left)?;
             legs_run += 1;
+            (start_rejected, unformed) = (l.first.is_none(), l.unformed);
             let net = prev_best.zip(l.best).map(|(p, b)| p - b);
             // Only from the second leg: the first leg's incumbent was scored at the loose
             // tolerance, so the gap to it is not the objective's resolution at this one.
@@ -6281,6 +6298,19 @@ pub(crate) fn unprofiled_verify_legs(
         },
     );
     let verified = matches!(end, PolishEnd::Settled) && needs_verify(&last);
+    // A leg that never stood on the incumbent says nothing about it (#3718): it can end above
+    // it only because it started elsewhere, which the net-change test reads as settled.
+    let end = match end {
+        PolishEnd::Settled if !verified => end,
+        PolishEnd::Settled | PolishEnd::LegCapReached { .. } if start_rejected => {
+            PolishEnd::StartRejected
+        }
+        // A zero the stencil could not form reads as a stationary coordinate, so this leg
+        // gained nothing because it saw no slope, not because there is none.
+        PolishEnd::Settled if unformed > 0 => PolishEnd::GradientUnformed { coordinates: unformed },
+        _ => end,
+    };
+    let verified = verified && end == PolishEnd::Settled;
     (last, end, verified, last_net)
 }
 
@@ -6543,6 +6573,24 @@ pub(crate) fn unprofiled_verify_cap_warning(last_gain: f64, last_net: Option<f64
          from its own first evaluation, so it is not reported as converged; re-run from \
          these estimates."
     )
+}
+
+/// The warning for [`PolishEnd::GradientUnformed`].
+pub(crate) fn gradient_unformed_warning(coordinates: usize) -> String {
+    format!(
+        "Outer optimization stopped where the finite-difference gradient could not be formed \
+         for {coordinates} parameter(s): the objective could not be evaluated on either side \
+         of the estimate. The stop may be far from the optimum, so it is not reported as \
+         converged. Remove `gradient = fd` if it is set, or use `optimizer = bobyqa`."
+    )
+}
+
+/// The warning for [`PolishEnd::StartRejected`].
+pub(crate) fn verify_start_rejected_warning() -> String {
+    "Outer optimization stopped at a point that could not be verified: at a tight inner \
+     tolerance too many subjects' EBEs did not converge there, so it is not reported as \
+     converged. Remove `gradient = fd` if it is set, or use `optimizer = bobyqa`."
+        .to_string()
 }
 
 /// [`optimize_nlopt_attempt`] with its own covariance step.
@@ -6881,9 +6929,16 @@ fn optimize_nlopt_attempt_probed(
         && unprofiled_verify_applies(
             algo,
             gradient_run_has_reachable_stops(options),
-            serves_fixed_ebe_gradient(model),
+            serves_fixed_ebe_gradient(model, options),
         );
     let leg_options = verify_leg_options(model, options);
+    // MMA's legs run L-BFGS (#3718). MMA at an optimum meets neither 1e-12 tolerance and has
+    // no line search to fail, so with the stagnation guard off, as it is in a leg, it runs to
+    // `maxeval`: `two_cpt_iv` spent 107 s there to gain 5e-8 and was reported not converged.
+    let leg_algo = match algo {
+        nlopt::Algorithm::Mma => nlopt::Algorithm::Lbfgs,
+        _ => algo,
+    };
     let in_leg = std::cell::Cell::new(false);
     // The first leg's objective scale (`cap_factor`); later legs see the OFV itself.
     let obj_scale = std::cell::Cell::new(1.0_f64);
@@ -6892,6 +6947,10 @@ fn optimize_nlopt_attempt_probed(
     let first_gradient = std::cell::Cell::new(true);
     let leg_best = std::cell::RefCell::new(BestPoint::new());
     let leg_first: std::cell::Cell<Option<f64>> = std::cell::Cell::new(None);
+    // Whether the leg's start was guard-rejected, so `leg_first` is another point's (#3718).
+    let leg_start_rejected = std::cell::Cell::new(false);
+    // How many coordinates of the gradient at `leg_best` no probe could form (#3718).
+    let leg_unformed = std::cell::Cell::new(0usize);
     // Set when the #2093 basin probe ends a leg. Such a stop belongs to the basin-shift
     // restart, not to a verification leg: on `final_ebe_solve`'s starved warfarin fit the
     // probe stopped at 620.8 to restart from a cold re-solve's lower basin, and legs from
@@ -7392,6 +7451,7 @@ fn optimize_nlopt_attempt_probed(
                     };
                     if ofv < global_best {
                         *last_gradient_cl.lock().unwrap() = Some(grad_raw.clone());
+                        leg_unformed.set(declines.unformed.load(Ordering::Relaxed));
                     }
                 }
             }
@@ -7541,7 +7601,11 @@ fn optimize_nlopt_attempt_probed(
         // after the basin probe below, which a latch would otherwise skip.
         let mut leg_settled: Option<f64> = None;
         if in_verify_leg {
-            if !guarded {
+            if guarded {
+                if leg_first.get().is_none() {
+                    leg_start_rejected.set(true);
+                }
+            } else {
                 #[cfg(test)]
                 LEG_FEASIBLE_EVALS.with(|c| c.set(c.get() + 1));
                 leg_best.borrow_mut().observe(state.n_evals, xs, ofv, ofv_clean);
@@ -7812,7 +7876,7 @@ fn optimize_nlopt_attempt_probed(
         if crate::estimation::trace::is_active() {
             let step_norm = if step > 0.0 { Some(step) } else { None };
             let method_str = crate::estimation::trace::method_label(options);
-            let optimizer_str = match algo {
+            let optimizer_str = match if in_verify_leg { leg_algo } else { algo } {
                 nlopt::Algorithm::Bobyqa => "bobyqa",
                 nlopt::Algorithm::Mma => "mma",
                 nlopt::Algorithm::Lbfgs => "nlopt_lbfgs",
@@ -8192,7 +8256,10 @@ fn optimize_nlopt_attempt_probed(
             }
             *leg_best.borrow_mut() = BestPoint::new();
             leg_first.set(None);
-            let mut leg = nlopt::Nlopt::new(algo, n, &objective, nlopt::Target::Minimize, state);
+            leg_start_rejected.set(false);
+            leg_unformed.set(0);
+            let mut leg =
+                nlopt::Nlopt::new(leg_algo, n, &objective, nlopt::Target::Minimize, state);
             leg.set_lower_bounds(&lower_s).unwrap();
             leg.set_upper_bounds(&upper_s).unwrap();
             leg.set_maxeval(left).unwrap();
@@ -8204,7 +8271,8 @@ fn optimize_nlopt_attempt_probed(
             in_leg.set(false);
             opt_slot = Some(leg);
             let best = leg_best.borrow().get().map(|b| b.ofv);
-            let gain = leg_first.get().zip(best).map_or(f64::NAN, |(f, b)| f - b);
+            let first = leg_first.get().filter(|_| !leg_start_rejected.get());
+            let gain = first.zip(best).map_or(f64::NAN, |(f, b)| f - b);
             // The first leg's incumbent replaces the loose one: the two are at different
             // tolerances, and the loose one can be lower by its noise alone. A later leg's
             // replaces it only when lower; otherwise the kept leg's gradient and EBE state
@@ -8224,7 +8292,7 @@ fn optimize_nlopt_attempt_probed(
             kept_best_seen.set(kept_leg_best);
             *last_gradient.lock().unwrap() = live.0;
             *best_solve.lock().unwrap() = live.1;
-            let outcome = UnprofiledLeg { ret: r, gain, best, first: leg_first.get() };
+            let outcome = UnprofiledLeg { ret: r, gain, best, first, unformed: leg_unformed.get() };
             #[cfg(test)]
             UNPROFILED_VERIFY_LEGS.with(|v| v.borrow_mut().push(outcome));
             if options.verbose {
@@ -8512,6 +8580,16 @@ fn optimize_nlopt_attempt_probed(
             converged = false;
             stationarity_check_pending = false;
             warnings.push(polish_stalled_warning(predicted));
+        }
+        PolishEnd::GradientUnformed { coordinates } => {
+            converged = false;
+            stationarity_check_pending = false;
+            warnings.push(gradient_unformed_warning(coordinates));
+        }
+        PolishEnd::StartRejected => {
+            converged = false;
+            stationarity_check_pending = false;
+            warnings.push(verify_start_rejected_warning());
         }
         PolishEnd::NotNeeded | PolishEnd::Settled | PolishEnd::Skipped => {}
     }
@@ -10000,17 +10078,38 @@ fn optimize_bfgs(
 /// each trial point) move it freely. Re-converging the inner loop inside the
 /// FD stencil restores the correct descent direction. See issue #101 rec #2.
 ///
-/// This costs `2·n_free` inner-loop solves per gradient, so it is gated to IOV
-/// models (`model.n_kappa > 0`) and to TTE / discrete models with η, whose fixed-EBE
-/// score drops a log|H̃| term (`gauss_newton::fixed_ebe_score_drops_ebe_response`,
-/// #1778); every other path keeps the cheap analytical fixed-EBE gradient, which
-/// already converges OMEGA correctly (issue #99).
+/// This costs `2·n_free` inner-loop solves per gradient. Without an exact gradient, IOV
+/// models (`model.n_kappa > 0`) and TTE / discrete models with η, whose fixed-EBE score
+/// drops a log|H̃| term (`gauss_newton::fixed_ebe_score_drops_ebe_response`, #1778), take it
+/// at every evaluation. Every other model takes the cheap fixed-EBE gradient, except where
+/// `reconverge_gradient_interval` asks for this one and in a verification leg
+/// ([`verify_leg_options`], #3718).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reconverged_fd_gradient(
     x: &[f64], init_params: &ModelParameters, model: &CompiledModel, population: &Population,
     warm_etas: &[DVector<f64>], warm_kappas: &[Vec<DVector<f64>>], bounds: &PackedBounds,
     options: &FitOptions,
 ) -> Vec<f64> {
+    reconverged_fd_difference(
+        x,
+        init_params,
+        model,
+        population,
+        warm_etas,
+        warm_kappas,
+        bounds,
+        options,
+    )
+    .grad
+}
+
+/// [`reconverged_fd_gradient`] with the coordinates it could not form.
+#[allow(clippy::too_many_arguments)]
+fn reconverged_fd_difference(
+    x: &[f64], init_params: &ModelParameters, model: &CompiledModel, population: &Population,
+    warm_etas: &[DVector<f64>], warm_kappas: &[Vec<DVector<f64>>], bounds: &PackedBounds,
+    options: &FitOptions,
+) -> GatedDiff {
     let fixed = packed_fixed_mask(init_params);
     let warm = joint_warm_starts(warm_etas, warm_kappas);
     let probe = |xv: &[f64], tol: f64| {
@@ -10025,7 +10124,7 @@ pub(crate) fn reconverged_fd_gradient(
     // Same bounded central-difference policy as the per-subject reconverged-FD gradients —
     // shared so the `eps`/clamp/missing-probe convention can't drift (#466 review round 4 #8).
     let floor = fd_step_floors(init_params, model);
-    central_diff_until_cancel(x, &fixed, &floor, bounds, &options.cancel, eval, tight).grad
+    central_diff_until_cancel(x, &fixed, &floor, bounds, &options.cancel, eval, tight)
 }
 
 /// [`central_diff_packed_gated`] for a stencil whose probes re-solve the inner loop and so
@@ -10426,7 +10525,8 @@ fn reporting_fd_gradient(
 ///
 /// A coordinate whose difference is not finite — both probes usable, but the quotient
 /// overflowed — is left at 0 and listed in `GatedDiff::nonfinite`, so a caller that must
-/// not read a 0 there can decline (#3097).
+/// not read a 0 there can decline (#3097). One left at 0 for want of a usable probe is listed
+/// in `GatedDiff::missing` (#3718).
 pub(crate) fn central_diff_packed_gated(
     x: &[f64], fixed: &[bool], floor: &[f64], bounds: &PackedBounds, eval: impl Fn(&[f64]) -> f64,
     tight: Option<&dyn Fn(&[f64]) -> Option<f64>>,
@@ -10435,6 +10535,7 @@ pub(crate) fn central_diff_packed_gated(
     let eps = 1e-4;
     let mut grad = vec![0.0_f64; n];
     let mut nonfinite = Vec::new();
+    let mut missing = Vec::new();
     let mut xw = x.to_vec();
     let usable = crate::stats::likelihood::is_usable_subject_nll;
     let mut centre: Option<f64> = None;
@@ -10493,10 +10594,14 @@ pub(crate) fn central_diff_packed_gated(
         xw[k] = x[k];
         let d = match (usable(fp), usable(fm)) {
             (true, true) => (fp - fm) / denom,
-            (false, false) => continue,
+            (false, false) => {
+                missing.push(k);
+                continue;
+            }
             (plus, _) => {
                 let f0 = *centre.get_or_insert_with(|| eval(x));
                 if !usable(f0) {
+                    missing.push(k);
                     continue;
                 }
                 if plus {
@@ -10512,15 +10617,17 @@ pub(crate) fn central_diff_packed_gated(
             nonfinite.push(k);
         }
     }
-    GatedDiff { grad, nonfinite }
+    GatedDiff { grad, nonfinite, missing }
 }
 
-/// `central_diff_packed_gated`'s gradient, and the coordinates it zeroed for a non-finite
-/// difference (#3097).
+/// `central_diff_packed_gated`'s gradient, and the coordinates it zeroed: for a non-finite
+/// difference (#3097), or for want of a usable probe (#3718).
 pub(crate) struct GatedDiff {
     pub(crate) grad: Vec<f64>,
     /// Ascending; each is 0 in `grad`.
     pub(crate) nonfinite: Vec<usize>,
+    /// Ascending; each is 0 in `grad`, which here says nothing about the slope.
+    pub(crate) missing: Vec<usize>,
 }
 
 /// [`central_diff_packed_gated`] without the gate: the difference every coordinate took before
@@ -11321,6 +11428,9 @@ pub(crate) struct OuterFdDeclineLog {
     /// count, not a per-subject flag: the same subject declining at two blown-up trials is
     /// two skipped salvages.
     skipped_salvages: AtomicUsize,
+    /// How many coordinates of the **last** population gradient were left at 0 because no
+    /// finite-difference probe could be scored (`GatedDiff::missing`, #3718).
+    unformed: AtomicUsize,
     /// Per declined subject, the [`DeclineCause`]s it declined for over the fit, one bit
     /// each: a subject can decline at its mode system on some trial points and in its
     /// recording on others (#2713).
@@ -11390,6 +11500,7 @@ impl OuterFdDeclineLog {
             repelled: (0..n_subjects).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             guarded: (0..n_subjects).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             skipped_salvages: AtomicUsize::new(0),
+            unformed: AtomicUsize::new(0),
             causes: (0..n_subjects).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
             #[cfg(test)]
             forced: (0..n_subjects).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
@@ -12038,12 +12149,15 @@ fn fixed_ebe_gradient_allowed(model: &CompiledModel) -> bool {
         && !crate::estimation::gauss_newton::fixed_ebe_score_drops_ebe_response(model)
 }
 
-/// Whether [`population_gradient`] serves `model` the fixed-EBE gradient when
-/// `reconverge_gradient_interval` does not ask for the reconverged one: `gradient = fd`, or a
-/// model outside the adjoint's scope, that [`fixed_ebe_gradient_allowed`] lets through.
-fn serves_fixed_ebe_gradient(model: &CompiledModel) -> bool {
+/// Whether a fit's outer gradient holds the EBEs fixed: `gradient = fd`, or a model outside
+/// the adjoint's scope, that [`fixed_ebe_gradient_allowed`] lets through. Not a mixture, whose
+/// finite differences re-solve every class's modes (`mixture::mixture_gradient_fd`), and not a
+/// fit that already reconverges at every evaluation.
+fn serves_fixed_ebe_gradient(model: &CompiledModel, options: &FitOptions) -> bool {
     !crate::sens::provider::analytic_outer_gradient_available(model)
         && fixed_ebe_gradient_allowed(model)
+        && model.mixture.is_none()
+        && options.reconverge_gradient_interval != 1
 }
 
 /// Population gradient dispatcher. IOV models (`n_kappa > 0`) and TTE / discrete
@@ -12094,6 +12208,7 @@ fn population_gradient_with_agq_evaluation(
 ) -> Vec<f64> {
     let reconverge = reconverge_this_eval(options, *grad_eval_idx);
     *grad_eval_idx += 1;
+    declines.unformed.store(0, Ordering::Relaxed);
     // AGQ minimises a *different* objective (the quadrature marginal, not the FOCE/Laplace
     // one), so every analytic and fixed-EBE gradient below — all of them closed forms of
     // the FOCE marginal — is simply the gradient of the wrong function. Feeding one to the
@@ -12268,7 +12383,18 @@ fn population_gradient_with_agq_evaluation(
     // model with η reconverges on every eval: its fixed-EBE score is biased, not just
     // noisy, and stalls every gradient optimizer short of the optimum (#1778).
     if force_reconverge || !fixed_ebe_gradient_allowed(model) {
-        reconverged_fd_gradient(x, init_params, model, population, ehs, kappas, bounds, options)
+        let d = reconverged_fd_difference(
+            x,
+            init_params,
+            model,
+            population,
+            ehs,
+            kappas,
+            bounds,
+            options,
+        );
+        declines.unformed.store(d.missing.len(), Ordering::Relaxed);
+        d.grad
     } else {
         ad_population_gradient(
             x,
