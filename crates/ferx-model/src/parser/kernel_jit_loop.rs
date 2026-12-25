@@ -57,6 +57,8 @@ pub struct MethodBodies {
     accept: LoopBody,
     /// The step with switch `k`'s arm forced to its side `pos`, at `2k + pos` (#2649): the
     /// steps that locate a crossing integrate the field on the arm before it throughout.
+    /// Then, for a stepper that solves, each of these steps with the solves' row swaps
+    /// (`linsolve::Pivoting`), [`Self::swapping`].
     forced: Vec<LoopBody>,
 }
 
@@ -66,6 +68,13 @@ struct Bodies {
     methods: Vec<MethodBodies>,
     /// Per switch `k` and side, at `2k + pos`, the jump `[u, t] → u⁺` ([`jump_tr`]).
     jumps: Vec<LoopBody>,
+}
+
+impl MethodBodies {
+    /// Step body `kind` (1, or `4 + j`) with its solves' row swaps, of `n_sw` switches' steps.
+    fn swapping(kind: usize, n_sw: usize) -> usize {
+        4 + 2 * n_sw + if kind == 1 { 0 } else { kind - 3 }
+    }
 }
 
 /// One ODE segment of a recording.
@@ -781,9 +790,18 @@ pub(super) fn record_segment(
                 out
             })
         };
+        let cl = sol::CarriedLayout::of(n, m, !interp_at.is_empty());
+        debug_assert!(cl.u_new_at() + n <= c);
         let (start, after) = body(&vec![0.0; c], true, None, &mut caps);
         let (step, stepped) = body(&after, false, None, &mut caps);
-        let forced = (0..2 * n_sw).map(|jm| body(&after, false, Some(jm), &mut caps).0).collect();
+        let mut forced: Vec<Pending> =
+            (0..2 * n_sw).map(|jm| body(&after, false, Some(jm), &mut caps).0).collect();
+        if matches!(cl, sol::CarriedLayout::Ros { .. }) && crate::sens::linsolve::pattern_couples(n)
+        {
+            let _swaps = crate::sens::linsolve::Pivoting::set();
+            let steps = std::iter::once(None).chain((0..2 * n_sw).map(Some));
+            forced.extend(steps.map(|jm| body(&after, false, jm, &mut caps).0));
+        }
         let (accept, _) = record_body(&stepped, &mut caps, |v| {
             let mut sb = sol::make_step_body::<Tr>(n, m);
             sb.set_dense_required(!interp_at.is_empty());
@@ -794,8 +812,6 @@ pub(super) fn record_segment(
             out.extend_from_slice(&sb.u_new()[..n]);
             out
         });
-        let cl = sol::CarriedLayout::of(n, m, !interp_at.is_empty());
-        debug_assert!(cl.u_new_at() + n <= c);
         staged.push(Staged { method: m, c, cl, start, step, accept, forced });
     }
     if rec(|r| r.failed.is_some()) {
@@ -1095,7 +1111,7 @@ impl LoopKernels {
     /// Body `kind` of method `m` (0 start, 1 step, 2 accept, `4 + j` forced step `j`; 3 jump
     /// `m`) with carried region `r` current: the body, its kernel, its index table.
     fn body<'a>(
-        &'a self, spec: &'a LoopSpec, m: usize, kind: u8, r: usize,
+        &'a self, spec: &'a LoopSpec, m: usize, kind: u16, r: usize,
     ) -> (&'a LoopBody, &'a Tiered, &'a [u32]) {
         match kind {
             0..=2 => {
@@ -1195,7 +1211,7 @@ pub enum Entry {
     /// Method `m`'s body `kind` (0 start, 1 step, 2 accept, `4 + j` forced step `j`) ran with
     /// carried region `r` current and the clock at `(t, dt)`; or, `kind` 3, jump `m` (#2649). It
     /// kept its values from `tape` on (`Log::tape`).
-    Body { m: usize, kind: u8, r: u8, t: f64, dt: f64, tape: usize },
+    Body { m: usize, kind: u16, r: u8, t: f64, dt: f64, tape: usize },
     /// The current state became output point `idx` of the hard (`saveat`) or soft list.
     Point { soft: bool, idx: usize, diverged: bool },
     /// An in-step read-out of method `m`'s continuous extension: component `i` of soft sample
@@ -1757,7 +1773,7 @@ impl LoopRun {
 
     /// Run `b`'s kernel `k` in place through `table` (carried region `r` current); `false` when
     /// its guard fails. A run that keeps a log logs the body and what it kept.
-    fn run(&self, b: &LoopBody, k: &Tiered, table: &[u32], m: usize, kind: u8, r: usize) -> bool {
+    fn run(&self, b: &LoopBody, k: &Tiered, table: &[u32], m: usize, kind: u16, r: usize) -> bool {
         let l = self.l;
         let mut buf = self.buf.borrow_mut();
         let mut st = self.st.borrow_mut();
@@ -1888,6 +1904,7 @@ impl sol::LaneHook for Hook {
             m,
             cl,
             started: false,
+            swaps: false,
             cur: 0,
             attempt_mark: None,
         })
@@ -2052,6 +2069,9 @@ struct Lanes {
     cl: sol::CarriedLayout,
     /// Whether the carried state holds a step start for the current `(u, t)`.
     started: bool,
+    /// An attempt's solves had to swap rows: the steps after it are the swapping ones too, not
+    /// each tried without first.
+    swaps: bool,
     u_new: Vec<f64>,
     /// Which carried region holds the current state.
     cur: usize,
@@ -2065,8 +2085,8 @@ impl Lanes {
     /// regions swap.
     fn body(&mut self, kind: usize) {
         let run = &self.run;
-        let (b, k, table) = run.kern.body(&run.spec, self.m, kind as u8, self.cur);
-        if !run.run(b, k, table, self.m, kind as u8, self.cur) {
+        let (b, k, table) = run.kern.body(&run.spec, self.m, kind as u16, self.cur);
+        if !run.run(b, k, table, self.m, kind as u16, self.cur) {
             run.fail();
         }
         self.cur = 1 - self.cur;
@@ -2096,7 +2116,24 @@ impl sol::Stepper<f64> for Lanes {
         }
         let force = self.run.st.borrow().force;
         self.attempt_mark = Some(self.run.mark());
-        self.body(force.map_or(1, |j| 4 + j));
+        let kind = force.map_or(1, |j| 4 + j);
+        let swapping = MethodBodies::swapping(kind, self.run.spec.bodies.jumps.len() / 2);
+        #[cfg(test)]
+        if self.swaps && kind >= 4 {
+            FORCED_SWAPS.with(|c| c.set(c.get() + 1));
+        }
+        self.body(if self.swaps { swapping } else { kind });
+        if self.value(|c| self.cl.swaps(c)) {
+            self.swaps = true;
+            #[cfg(test)]
+            SWAPPED.with(|c| c.set(c.get() + 1));
+            // The step again from where it started, with its solves' row swaps.
+            if let Some(m) = &self.attempt_mark {
+                self.run.rewind(m);
+            }
+            self.cur = 1 - self.cur;
+            self.body(swapping);
+        }
         self.started = true;
         self.run.st.borrow_mut().active_cur = self.cur;
         let (l, base) = (self.run.l, self.run.sl.carried[self.cur]);
@@ -2146,6 +2183,14 @@ impl sol::Stepper<f64> for Lanes {
     fn stiffness_indicator(&self, dt: f64) -> Option<f64> {
         self.value(|c| self.cl.stiffness(c, dt))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The attempts of this thread's runs that took the step with the row swaps.
+    pub(super) static SWAPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The steps forced to a switch's arm that swapped rows.
+    pub(super) static FORCED_SWAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Run a loop call over `kern` (at `kern`'s layout, `l` lanes): `inputs` its inputs' lanes
