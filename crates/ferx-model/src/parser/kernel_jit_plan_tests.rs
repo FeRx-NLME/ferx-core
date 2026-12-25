@@ -1136,6 +1136,122 @@ fn the_vector_tiers_agree_bit_for_bit_with_the_scalar_ones() {
     }
 }
 
+/// What reads a pack's first member pulls the second up to it, and with that everything the
+/// second reads. What that waits for in memory comes along, in its order: the store to a loaded
+/// place, the accesses through another argument that may be the same place, and a host call
+/// with its arguments. Mutation: any of these orders dropped.
+#[test]
+fn a_pack_keeps_the_order_of_the_host_queue_and_of_aliased_places() {
+    let load = |arg, off| Inst::Load { arg, off };
+    let store = |off, v| Inst::Store { arg: 4, off, v };
+    // Eight operations at `at..at + 8` that read `x` and `y`.
+    let chain = |x: ir::V, y: ir::V, at: ir::V| {
+        let squares = (at + 1..at + 7).map(|v| Inst::Mul(v, v));
+        [Inst::Mul(x, x), Inst::Mul(at, y)].into_iter().chain(squares)
+    };
+    let lu = Inst::Host(crate::sens::num::HostFn::LuFactor);
+    for between in [
+        vec![store(2, 1), load(4, 2)],
+        vec![load(7, 1), store(2, 1), load(7, 2), store(3, 1), load(7, 0)],
+        vec![Inst::HostArg(2), Inst::HostArg(1), lu, Inst::HostOut(0)],
+    ] {
+        let mut insts = vec![load(0, 0), load(0, 1), load(0, 2)];
+        insts.extend(chain(0, 1, 3));
+        // The first chain's end is read before `between`, the second chain reads its last.
+        let (first, from) = (10, 12);
+        insts.push(Inst::Add(first, 1));
+        insts.extend(&between);
+        let last = insts.len() as ir::V;
+        insts.extend(chain(last - 1, last - 1, last));
+        insts.extend([store(0, first), store(1, last + 7), store(5, 11)]);
+        let mut f = Func::new(8);
+        f.insts = insts;
+        let p = simd::packs(&f, 1, true, 0).expect("the chains pack");
+        assert!(p.members.contains(&[first, last + 7]), "{:?}", p.members);
+        let at = |v| p.order.iter().position(|&n| n == simd::Node::Scalar(v)).expect("a scalar");
+        assert!((from..last).map(at).is_sorted(), "{between:?}: {:?}", p.order);
+    }
+}
+
+/// Neighbouring slots that run the same operations are packed too, at the value layout, along one
+/// direction (no two tangent lanes to pair) and along three (the value and the odd lane), with
+/// the scalar code's bits, forward and multi-seed reverse. Of the two pairs of results
+/// `(p, q)`, `(r, s)`, `q` reads `r` and `s` reads `p`: each pairs up alone, both together are a
+/// cycle. Kills: a gather with its lanes swapped, the second pair taken too, a call's distinct
+/// adjoint slots ordered as one.
+#[test]
+fn neighbouring_slots_are_packed_with_the_scalar_bits() {
+    let _resets = resets_shared();
+    // `d = ((x·x·by)²)²` over registers `at..at + 5`.
+    let chain = |x: u32, by: u32, at: u32| {
+        [(x, x), (at, by), (at + 1, at + 1), (at + 2, at + 2), (at + 3, x)]
+            .into_iter()
+            .zip(at..)
+            .map(|((a, b), d)| Flat::Mul { d, a, b })
+            .collect::<Vec<_>>()
+    };
+    let mut code: Vec<Flat> = (0..5).map(|i| Flat::LoadState { d: i, i }).collect();
+    let (p, q, r, s) = (5, 10, 15, 20);
+    code.extend([chain(0, 4, p), chain(2, 4, r), chain(1, r + 4, q), chain(3, p + 4, s)].concat());
+    code.extend((0..4).zip([p, q, r, s]).map(|(state, at)| Flat::Deriv { state, a: at + 4 }));
+    let cp = ChunkProgram {
+        code,
+        n_regs: 25,
+        spec: vec![(DirMask::ALL, u16::MAX); 5],
+        n_in: 5,
+        compiled: Mutex::new(HashMap::new()),
+        restricted: Mutex::new(HashMap::new()),
+    };
+    let (idx, lits): (Vec<u32>, _) = ((0..9).collect(), [0.0f64]);
+    for n in [0, 1, 3] {
+        let layout = Layout { n, ..Layout::F64 };
+        let l = layout.lanes();
+        let slots = || -> Vec<f64> {
+            (0..9 * l).map(|c| if c < 5 * l { 0.8 + 0.013 * c as f64 } else { 0.0 }).collect()
+        };
+        let (seeds, stride) = (3, 9 * l);
+        let adjoints = || -> Vec<f64> {
+            (0..seeds * stride)
+                .map(|c| if c % stride < 5 * l { 0.0 } else { 0.3 + 0.17 * c as f64 })
+                .collect()
+        };
+        for sweep in [Sweep::Forward, Sweep::Reverse] {
+            let t = cp.get(layout, sweep).expect("a kernel");
+            let rev = sweep == Sweep::Reverse;
+            let f = t.ir().unwrap();
+            let packed = simd::packs(&f, l, rev, t.prefix).expect("packs");
+            // The pairs of squares of two neighbouring inputs.
+            let square = |v: ir::V| match f.insts[v as usize] {
+                Inst::Mul(a, b) if a == b => match f.insts[a as usize] {
+                    Inst::Load { off, .. } => Some(off),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let pairs = packed.members.iter().filter(|m| square(m[0]).is_some());
+            if !rev {
+                assert_eq!(pairs.count(), 1, "{n}: one pair of the two");
+            }
+            let (mut b0, mut b1, mut a0, mut a1) = (slots(), slots(), adjoints(), adjoints());
+            let (i, c) = (idx.as_ptr(), lits.as_ptr());
+            unsafe { t.interpret(b0.as_mut_ptr(), a0.as_mut_ptr(), i, c, seeds, stride) };
+            t.promote(false, "speed");
+            if rev {
+                unsafe { t.call_seeds(b1.as_mut_ptr(), a1.as_mut_ptr(), stride, seeds, i, c) };
+            } else {
+                unsafe { t.call(b1.as_mut_ptr(), std::ptr::null_mut(), i, c) };
+            }
+            let (want, got) = if rev { (a0, a1) } else { (b0, b1) };
+            assert!(want.iter().all(|x| x.is_finite()));
+            assert!(rev || want[5 * l..].iter().all(|&x| x != 0.0));
+            assert!(!rev || want[..5 * l].iter().all(|&x| x != 0.0), "a live adjoint");
+            for (k, (a, b)) in want.iter().zip(&got).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{n} {sweep:?}: element {k}");
+            }
+        }
+    }
+}
+
 /// A covariate map's fingerprint ties each value to its name and does not depend on the map's
 /// iteration order: hashing values alone, in iteration order, let swapped values collide and
 /// equal maps key apart at random (#2786).

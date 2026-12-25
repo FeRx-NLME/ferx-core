@@ -3842,6 +3842,9 @@ struct Ir {
     open: Option<Arc<Func>>,
     /// For the later tiers' compiles: from the first tier to the final one.
     packed: Option<ir::Packed>,
+    /// Its vector operations, for the tiers still to come (`None` before the first; the inner
+    /// one: nothing packs).
+    packs: Option<Option<Arc<simd::Packs>>>,
 }
 
 /// Compile the tier `k` has earned, on the calling thread. The call that crosses a promotion
@@ -3919,7 +3922,7 @@ impl Tiered {
             want: std::sync::atomic::AtomicU8::new(0),
             queued: std::sync::atomic::AtomicBool::new(false),
             prefix,
-            f: Mutex::new(Ir { open: Some(Arc::new(f)), packed: None }),
+            f: Mutex::new(Ir { open: Some(Arc::new(f)), packed: None, packs: None }),
             n_insts,
             layout,
             n_in,
@@ -4065,7 +4068,7 @@ impl Tiered {
                 let mut f = self.lock_ir();
                 let open = f.open.take();
                 if want >= self.final_tier() {
-                    f.packed = None;
+                    (f.packed, f.packs) = (None, None);
                 } else if let Some(open) = open {
                     f.packed = Some(ir::Packed::new(&open));
                 }
@@ -4179,8 +4182,18 @@ impl Tiered {
             return false;
         };
         let plan = self.spill.get_or_init(|| SegPlan::new(&f, self.rev, self.prefix)).as_ref();
-        let Some(k) =
-            lower_chunk_opt(&f, self.layout, self.n_in, self.rev, self.prefix, quick, opt, plan)
+        let held = self.lock_ir().packs.clone();
+        // A segment is lowered scalar, over its own instructions.
+        let packs = held.unwrap_or_else(|| {
+            let lanes = self.layout.lanes();
+            let packs = || simd::packs(&f, lanes, self.rev, self.prefix).map(Arc::new);
+            let packs = plan.is_none().then(packs).flatten();
+            self.lock_ir().packs = Some(packs.clone());
+            packs
+        });
+        let packs = packs.as_deref();
+        let (layout, n_in, rev, prefix) = (self.layout, self.n_in, self.rev, self.prefix);
+        let Some(k) = lower_chunk_opt(&f, layout, n_in, rev, prefix, quick, opt, plan, packs)
         else {
             return false;
         };
@@ -7800,7 +7813,7 @@ pub fn plan_isa(quick: bool, opt: &str) -> Option<cranelift_codegen::isa::OwnedT
 #[allow(clippy::too_many_arguments)]
 pub fn lower_chunk_opt(
     f: &Func, layout: Layout, n_in: usize, rev: bool, prefix: usize, quick: bool, opt: &str,
-    spill: Option<&SegPlan>,
+    spill: Option<&SegPlan>, pk: Option<&simd::Packs>,
 ) -> Option<ChunkKernel> {
     use super::ir::Shim1;
     use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlagsData, Signature, Value};
@@ -7920,15 +7933,13 @@ pub fn lower_chunk_opt(
             };
             // The lane-parallel operations as `f64x2` ones ([`simd`]), every other instruction as
             // it is, in the packs' order.
-            // A segment is lowered scalar, over its own instructions.
-            let packs = if seg { None } else { simd::packs(f, lanes, rev, prefix) };
-            let order: Vec<simd::Node> = match &packs {
+            let order: Vec<simd::Node> = match pk {
                 Some(p) => p.order.clone(),
                 None => (lo as ir::V..hi as ir::V).map(simd::Node::Scalar).collect(),
             };
-            let pk = packs.as_ref();
             let mut pv: Vec<Option<Value>> = vec![None; pk.map_or(0, |p| p.members.len())];
             let mut splats: HashMap<ir::V, Value, FxBuild> = HashMap::default();
+            let mut gathers: HashMap<(ir::V, ir::V), Value, FxBuild> = HashMap::default();
             // An instruction's scalar value: a packed one's lane (a store's, its stored value's).
             fn scalar(
                 b: &mut FunctionBuilder, f: &Func, pk: Option<&simd::Packs>,
@@ -7977,10 +7988,10 @@ pub fn lower_chunk_opt(
                         let pks = pk.expect("packs");
                         let [m0, m1] = pks.members[p as usize];
                         // Operand `j` as a vector: its pack's, or one shared value splatted.
-                        let vop = |b: &mut FunctionBuilder,
-                                   v: &mut Vec<Option<Value>>,
-                                   splats: &mut HashMap<ir::V, Value, FxBuild>,
-                                   j: usize|
+                        let mut vop = |b: &mut FunctionBuilder,
+                                       v: &mut Vec<Option<Value>>,
+                                       splats: &mut HashMap<ir::V, Value, FxBuild>,
+                                       j: usize|
                          -> Value {
                             let (x0, x1) = (
                                 simd::operand(&f.insts[m0 as usize], j),
@@ -7994,9 +8005,19 @@ pub fn lower_chunk_opt(
                                 let s = b.ins().splat(types::F64X2, x);
                                 splats.insert(x0, s);
                                 s
-                            } else {
-                                let (q, _) = pks.of[x0 as usize].expect("a paired operand");
+                            } else if let Some((q, _)) = pks.of[x0 as usize]
+                                .filter(|&(q, l)| l == 0 && pks.members[q as usize][1] == x1)
+                            {
                                 pv[q as usize].expect("a pack before its readers")
+                            } else if let Some(&s) = gathers.get(&(x0, x1)) {
+                                s
+                            } else {
+                                let (a, c) =
+                                    (scalar(b, f, pk, v, &pv, x0), scalar(b, f, pk, v, &pv, x1));
+                                let s = b.ins().scalar_to_vector(types::F64X2, a);
+                                let s = b.ins().insertlane(s, c, 1);
+                                gathers.insert((x0, x1), s);
+                                s
                             }
                         };
                         let out = match f.insts[m0 as usize] {

@@ -966,6 +966,8 @@ pub(super) fn record_segment(
     }
     let end_save = span_caps[1].is_some() && saveat.last() == Some(&t_span.1);
     // A moving end shifts every state, by the directions it carries.
+    // Kept though no test tells it apart: an end that moves is a capture as well (`span_caps`),
+    // and reaches the states through the clock and the last step from there.
     let span_dirs = span
         .iter()
         .flat_map(|(a, b)| [a, b])

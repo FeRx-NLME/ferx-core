@@ -1,5 +1,5 @@
 //! Two-lane SIMD for a chunk's scalar function (#2786): the lane-parallel arithmetic of a
-//! dual's tangent lanes, as `f64x2` operations.
+//! dual's tangent lanes, and the same arithmetic on neighbouring slots, as `f64x2` operations.
 //!
 //! A chunk's [`Func`] is scalar — one instruction per lane of every dual operation — and a
 //! slot's lanes are contiguous in the buffer. So the same operation on two neighbouring lanes,
@@ -7,7 +7,9 @@
 //! operation. [`packs`] finds them bottom-up from the slots' loads, the way an SLP vectorizer
 //! does: a pair of loads of lanes `k`, `k + 1` of a slot is a pack; a pair of instructions of
 //! the same operation whose operands are, position by position, a pack or one shared value is
-//! a pack; a pair of stores of a pack's lanes to neighbouring lanes is one vector store. Each
+//! a pack; a pair of stores of a pack's lanes to neighbouring lanes is one vector store. What
+//! that leaves scalar, all of a value kernel, is paired top-down from the stores to
+//! neighbouring slots ([`across`]): a system's states run the same operations. Each
 //! lane computes exactly its scalar instruction — the same IEEE operation on the same operands,
 //! nothing reassociated — so the vector code gives the scalar tier's bits.
 //!
@@ -15,8 +17,8 @@
 //! order of the packs and the remaining scalars ([`Packs::order`]) that keeps every memory
 //! access and host call in program order relative to the ones it could alias.
 use super::ir::{self, Inst, Shim1, V};
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use super::FxBuild;
+use std::collections::{HashMap, HashSet};
 
 /// One node of the vectorized function: a scalar instruction or a pack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,27 +103,174 @@ fn mem_class(arg: u8) -> Option<u8> {
     }
 }
 
-/// The packs of `f` (`lanes` lanes per slot; with `rev`, its first `prefix` instructions are
-/// the reverse's forward, the rest its seed loop's body). `None` when nothing packs.
+/// The packs being built.
+struct Growing<'a> {
+    insts: &'a [Inst],
+    users: Vec<Vec<V>>,
+    of: Vec<Option<(u32, u8)>>,
+    members: Vec<[V; 2]>,
+    /// Per instruction a depth: above its operands' and, in a pack, its partner's. Two of one
+    /// depth depend on each other in no way, their packs' other members included.
+    depth: Vec<u32>,
+    /// [`Self::joins`]'s: the depths it changed, and the instructions whose users are to follow.
+    raised: Vec<(V, u32)>,
+    follow: Vec<V>,
+}
+
+impl<'a> Growing<'a> {
+    fn new(insts: &'a [Inst]) -> Self {
+        let n = insts.len();
+        let (mut users, mut depth) = (vec![Vec::new(); n], vec![0; n]);
+        for (at, i) in insts.iter().enumerate() {
+            let (ops, k) = operands(i);
+            for &o in &ops[..k] {
+                users[o as usize].push(at as V);
+                depth[at] = depth[at].max(depth[o as usize] + 1);
+            }
+        }
+        let (of, members) = (vec![None; n], Vec::new());
+        Growing { insts, users, of, members, depth, raised: Vec::new(), follow: Vec::new() }
+    }
+
+    fn add(&mut self, m: [V; 2]) -> u32 {
+        let p = self.members.len() as u32;
+        self.of[m[0] as usize] = Some((p, 0));
+        self.of[m[1] as usize] = Some((p, 1));
+        self.members.push(m);
+        p
+    }
+
+    /// `(x, y)` is a pack, in this order.
+    fn paired(&self, x: V, y: V) -> bool {
+        self.of[x as usize].is_some_and(|(p, l)| l == 0 && self.members[p as usize][1] == y)
+    }
+
+    /// Whether `x` and `y` can be one pack beside the others: neither is computed from the
+    /// other, a pack's members taken as one instruction. The shallower goes down to the
+    /// deeper's depth and what reads it below that; where this comes back to the two, one is
+    /// computed from the other. Refused too where it moves more than a bounded number.
+    fn joins(&mut self, x: V, y: V) -> bool {
+        let at = self.depth[x as usize].max(self.depth[y as usize]);
+        self.raise([x, y], at);
+        while let Some(i) = self.follow.pop() {
+            let below = self.depth[i as usize] + 1;
+            for k in 0..self.users[i as usize].len() {
+                let u = self.users[i as usize][k];
+                if self.depth[u as usize] >= below {
+                    continue;
+                }
+                if u == x || u == y || self.raised.len() > 256 {
+                    self.follow.clear();
+                    while let Some((i, was)) = self.raised.pop() {
+                        self.depth[i as usize] = was;
+                    }
+                    return false;
+                }
+                let both = self.of[u as usize].map_or([u, u], |(p, _)| self.members[p as usize]);
+                self.raise(both, below);
+            }
+        }
+        self.raised.clear();
+        true
+    }
+
+    fn raise(&mut self, both: [V; 2], to: u32) {
+        for i in both {
+            let was = std::mem::replace(&mut self.depth[i as usize], to);
+            if was != to {
+                self.raised.push((i, was));
+                self.follow.push(i);
+            }
+        }
+    }
+}
+
+/// Packs across slots, of what the tangent lanes' packs leave (the values, an odd lane): a
+/// system's states run the same operations on neighbouring slots (a step's stage sums, their
+/// transposes). From each pair of stores to neighbouring slots up through the operands, two of
+/// the same operation at a time; two values that do not pair are gathered into a vector for the
+/// pack that reads them. A tree stays where it takes fewer instructions than its scalars, with
+/// its gathers, its splats and the second lanes read out of it counted.
+fn across(
+    g: &mut Growing<'_>, lanes: usize, region: &dyn Fn(usize) -> u8,
+    last_store: &[[Option<u32>; 3]],
+) {
+    let insts = g.insts;
+    let mut stores: Vec<((u8, u32), V)> = (insts.iter())
+        .filter_map(|i| match *i {
+            Inst::Store { arg, off, v } => Some(((arg, off), v)),
+            _ => None,
+        })
+        .collect();
+    stores.sort_unstable();
+    let at: HashMap<(u8, u32), V, FxBuild> = stores.iter().copied().collect();
+    // The pairs in one register already: splats, gathers.
+    let mut made: HashSet<(V, V), FxBuild> = HashSet::default();
+    let mut work = Vec::new();
+    for ((arg, off), x) in stores {
+        let next = off + if ir::tape_pair(arg) { 1 } else { lanes as u32 };
+        let Some(&y) = at.get(&(arg, next)) else { continue };
+        let first = g.members.len();
+        let (mut cost, mut new) = (0isize, Vec::new());
+        work.push((x, y));
+        while let Some((x, y)) = work.pop() {
+            if g.paired(x, y) || made.contains(&(x, y)) {
+                continue;
+            }
+            let (i, j) = (&insts[x as usize], &insts[y as usize]);
+            let alike = match (i, j) {
+                (Inst::Load { arg: p, off: o }, Inst::Load { arg: q, off: r }) => {
+                    ir::tape_pair(*p)
+                        && p == q
+                        && *r == o + 1
+                        && last_store[x as usize] == last_store[y as usize]
+                }
+                _ => vector_op(i) && same_op(i, j),
+            };
+            let free = x != y && g.of[x as usize].is_none() && g.of[y as usize].is_none();
+            if !(alike && free && region(x as usize) == region(y as usize) && g.joins(x, y)) {
+                made.insert((x, y));
+                new.push((x, y));
+                cost += 1;
+                continue;
+            }
+            g.add([x, y]);
+            cost -= 1;
+            let ((o0, k), (o1, _)) = (operands(i), operands(j));
+            work.extend((0..k).map(|j| (o0[j], o1[j])));
+        }
+        for m in &g.members[first..] {
+            cost += g.users[m[1] as usize].iter().any(|&u| g.of[u as usize].is_none()) as isize;
+        }
+        if cost >= 0 {
+            for m in g.members.drain(first..).flatten() {
+                g.of[m as usize] = None;
+            }
+            new.iter().for_each(|p| _ = made.remove(p));
+        }
+    }
+}
+
+/// The packs of `f`, and the order they are run in ([`pairs`]).
 pub(in super::super) fn packs(
     f: &ir::Func, lanes: usize, rev: bool, prefix: usize,
 ) -> Option<Packs> {
+    let (of, members) = pairs(f, lanes, rev, prefix)?;
+    let order = schedule(&f.insts, &of, &members)?;
+    Some(Packs { of, members, order })
+}
+
+/// Per instruction its pack and lane, and each pack's members.
+type Pairs = (Vec<Option<(u32, u8)>>, Vec<[V; 2]>);
+
+/// The packs of `f` (`lanes` lanes per slot; with `rev`, its first `prefix` instructions are
+/// the reverse's forward, the rest its seed loop's body). `None` when nothing packs.
+pub(in super::super) fn pairs(
+    f: &ir::Func, lanes: usize, rev: bool, prefix: usize,
+) -> Option<Pairs> {
     let insts = &f.insts;
     let n = insts.len();
-    // A host call runs on a queue its instructions fill in program order: left scalar.
-    if lanes < 3
-        || insts.iter().any(|i| matches!(i, Inst::Host(_) | Inst::HostArg(_) | Inst::HostOut(_)))
-    {
-        return None;
-    }
     let region = |i: usize| (rev && i >= prefix) as u8;
-    let mut users: Vec<Vec<V>> = vec![Vec::new(); n];
-    for (at, i) in insts.iter().enumerate() {
-        let (ops, k) = operands(i);
-        for &o in &ops[..k] {
-            users[o as usize].push(at as V);
-        }
-    }
     // The last store into each buffer before an instruction, to keep a pair of loads from
     // straddling one.
     let mut last_store: Vec<[Option<u32>; 3]> = Vec::with_capacity(n);
@@ -136,21 +285,11 @@ pub(in super::super) fn packs(
             }
         }
     }
-    let mut of: Vec<Option<(u32, u8)>> = vec![None; n];
-    let mut members: Vec<[V; 2]> = Vec::new();
+    let mut g = Growing::new(insts);
     let mut work: Vec<u32> = Vec::new();
-    fn add(
-        of: &mut [Option<(u32, u8)>], members: &mut Vec<[V; 2]>, m: [V; 2], work: &mut Vec<u32>,
-    ) {
-        let p = members.len() as u32;
-        of[m[0] as usize] = Some((p, 0));
-        of[m[1] as usize] = Some((p, 1));
-        members.push(m);
-        work.push(p);
-    }
     // Seeds: the loads of neighbouring lanes of a slot, paired from lane 1 (lane 0, the value,
     // is computed apart from its tangents).
-    let mut loads: HashMap<(u8, u32), V> = HashMap::new();
+    let mut loads: HashMap<(u8, u32), V, FxBuild> = HashMap::default();
     for (at, i) in insts.iter().enumerate() {
         if let Inst::Load { arg, off } = *i {
             if mem_class(arg).is_some() {
@@ -162,8 +301,11 @@ pub(in super::super) fn packs(
     keys.sort_unstable();
     for (arg, off) in keys {
         let lane = off as usize % lanes;
-        let first =
-            if ir::tape_pair(arg) { off % 2 == 0 } else { lane % 2 == 1 && lane + 1 < lanes };
+        let first = if ir::tape_pair(arg) {
+            off % 2 == 0 && lanes >= 3
+        } else {
+            lane % 2 == 1 && lane + 1 < lanes
+        };
         if !first {
             continue;
         }
@@ -176,63 +318,44 @@ pub(in super::super) fn packs(
         {
             continue;
         }
-        add(&mut of, &mut members, [a, b], &mut work);
+        work.push(g.add([a, b]));
     }
-    // Whether `to` depends on `from` (`from < to`): a backward walk from `to`, bounded.
-    let depends = |to: V, from: V| -> bool {
-        let mut stack = vec![to];
-        let mut seen = 0usize;
-        while let Some(x) = stack.pop() {
-            if x == from {
-                return true;
-            }
-            seen += 1;
-            if seen > 256 {
-                return true;
-            }
-            let (ops, k) = operands(&insts[x as usize]);
-            for &o in &ops[..k] {
-                if o >= from {
-                    stack.push(o);
-                }
-            }
-        }
-        false
-    };
     // Grow: the users of a pack's lanes that pair up.
     while let Some(p) = work.pop() {
-        let [p0, p1] = members[p as usize];
-        for &u0 in &users[p0 as usize] {
-            if of[u0 as usize].is_some() || !vector_op(&insts[u0 as usize]) {
+        let [p0, p1] = g.members[p as usize];
+        for rank in 0..g.users[p0 as usize].len() {
+            let u0 = g.users[p0 as usize][rank];
+            if g.of[u0 as usize].is_some() || !vector_op(&insts[u0 as usize]) {
                 continue;
             }
             let (ops0, k) = operands(&insts[u0 as usize]);
-            let found = users[p1 as usize].iter().copied().find(|&u1| {
+            // The lanes were emitted alike: the partner is likeliest where its lane is.
+            let len = g.users[p1 as usize].len();
+            let found = (rank..len).chain(0..rank.min(len)).find_map(|at| {
+                let u1 = g.users[p1 as usize][at];
                 if u1 == u0
-                    || of[u1 as usize].is_some()
+                    || g.of[u1 as usize].is_some()
                     || !same_op(&insts[u0 as usize], &insts[u1 as usize])
                     || region(u0 as usize) != region(u1 as usize)
                 {
-                    return false;
+                    return None;
                 }
                 let (ops1, _) = operands(&insts[u1 as usize]);
                 let fits = (0..k).all(|j| {
                     let (x0, x1) = (ops0[j], ops1[j]);
                     // A shared operand is a splat — unless it is one of the new pair.
-                    (x0 == x1 && x0 != u0 && x0 != u1)
-                        || of[x0 as usize]
-                            .is_some_and(|(q, l)| l == 0 && members[q as usize][1] == x1)
+                    (x0 == x1 && x0 != u0 && x0 != u1) || g.paired(x0, x1)
                 });
-                let (lo, hi) = (u0.min(u1), u0.max(u1));
-                fits && !depends(hi, lo)
+                (fits && g.joins(u0, u1)).then_some(u1)
             });
             if let Some(u1) = found {
-                add(&mut of, &mut members, [u0, u1], &mut work);
+                work.push(g.add([u0, u1]));
             }
         }
     }
+    across(&mut g, lanes, &region, &last_store);
     // Stores of a pack's lanes to neighbouring lanes of a slot.
-    let mut stores: HashMap<(u8, u32), V> = HashMap::new();
+    let mut stores: HashMap<(u8, u32), V, FxBuild> = HashMap::default();
     for (at, i) in insts.iter().enumerate() {
         if let Inst::Store { arg, off, .. } = *i {
             if ir::tape_pair(arg) || (arg == 3 && (!rev || prefix == 0)) || (arg == 4 && rev) {
@@ -251,7 +374,7 @@ pub(in super::super) fn packs(
         let (Some(&a), Some(&b)) = (stores.get(&(arg, off)), stores.get(&(arg, off + 1))) else {
             continue;
         };
-        if of[a as usize].is_some() || of[b as usize].is_some() {
+        if g.of[a as usize].is_some() || g.of[b as usize].is_some() {
             continue;
         }
         let (Inst::Store { v: va, .. }, Inst::Store { v: vb, .. }) =
@@ -259,8 +382,7 @@ pub(in super::super) fn packs(
         else {
             continue;
         };
-        let paired = of[va as usize].is_some_and(|(q, l)| l == 0 && members[q as usize][1] == vb);
-        if !paired || region(a as usize) != region(b as usize) {
+        if !g.paired(va, vb) || region(a as usize) != region(b as usize) {
             continue;
         }
         // Nothing of the same buffer between them (an adjoint store reads back its slot).
@@ -272,125 +394,121 @@ pub(in super::super) fn packs(
         }) {
             continue;
         }
-        let p = members.len() as u32;
-        of[a as usize] = Some((p, 0));
-        of[b as usize] = Some((p, 1));
-        members.push([a, b]);
+        g.add([a, b]);
     }
-    if members.is_empty() {
-        return None;
-    }
-    let order = schedule(insts, &of, &members, rev, prefix)?;
-    Some(Packs { of, members, order })
+    let Growing { of, members, .. } = g;
+    (!members.is_empty()).then_some((of, members))
 }
 
-/// A topological order of the nodes, each as early as its operands allow and in program order
-/// otherwise; `None` on a cycle (a pack that would have to come before itself).
-fn schedule(
-    insts: &[Inst], of: &[Option<(u32, u8)>], members: &[[V; 2]], rev: bool, prefix: usize,
-) -> Option<Vec<Node>> {
+/// What waits for one argument's stores, or its loads: those since the last gate, and that gate.
+#[derive(Default)]
+struct Gate {
+    since: Vec<usize>,
+    at: Option<usize>,
+}
+
+/// An order of the nodes in which each follows what it reads and what it waits for in memory:
+/// the program's, a pack where its later member was or where it is first read. `None` on a cycle
+/// (a pack that would have to come before itself).
+fn schedule(insts: &[Inst], of: &[Option<(u32, u8)>], members: &[[V; 2]]) -> Option<Vec<Node>> {
     let n = insts.len();
     let np = members.len();
-    // Node ids: instructions `0..n` (a packed one stands for its pack), packs `n..n + np`.
-    let node = |i: usize| match of[i] {
-        Some((p, _)) => n + p as usize,
-        None => i,
-    };
-    let total = n + np;
-    // A node's anchor: where it was (a pack: its later member), its rank among the ready.
-    let mut anchor = vec![0usize; total];
-    let mut live = vec![false; total];
-    for i in 0..n {
-        if of[i].is_none() {
-            live[i] = true;
-            anchor[i] = i;
-        }
-    }
-    for (p, m) in members.iter().enumerate() {
-        live[n + p] = true;
-        anchor[n + p] = m[0].max(m[1]) as usize;
-    }
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); total];
-    let mut last_store: [Option<usize>; 3] = [None; 3];
-    let mut loads_since: [Vec<usize>; 3] = Default::default();
+    // Node ids: instructions `0..n` (a packed one stands for its pack), packs `n..n + np`, gates.
+    let node = |i: usize| of[i].map_or(i, |(p, _)| n + p as usize);
+    // Memory order. One argument's offsets are places apart (a call's table names each of its
+    // slots once), so there only an access to the same offset waits; another argument's may be
+    // any of them. What waits for all of an argument's accesses waits for a gate that does.
+    let mut waits: Vec<Vec<usize>> = vec![Vec::new(); n + np];
+    let mut places: HashMap<(u8, u32), Vec<(bool, usize)>, FxBuild> = HashMap::default();
+    let mut args: Vec<(u8, [Gate; 2])> = Vec::new();
+    // A host call runs on a queue its instructions fill and read in program order.
+    let mut host = None;
     for (at, i) in insts.iter().enumerate() {
         let d = node(at);
-        let (ops, k) = operands(i);
-        for &o in &ops[..k] {
-            let s = node(o as usize);
-            if s != d {
-                preds[d].push(s);
+        let (arg, off, store) = match *i {
+            Inst::Load { arg, off } => (arg, off, false),
+            Inst::Store { arg, off, .. } => (arg, off, true),
+            Inst::Host(_) | Inst::HostArg(_) | Inst::HostOut(_) => {
+                waits[d].extend(host.replace(d));
+                continue;
+            }
+            _ => continue,
+        };
+        let Some(c) = mem_class(arg) else { continue };
+        let place = places.entry((arg, off)).or_default();
+        waits[d].extend(place.iter().filter(|&&(st, s)| (st || store) && s != d).map(|x| x.1));
+        place.push((store, d));
+        for (_, g) in args.iter_mut().filter(|(a, _)| *a != arg && mem_class(*a) == Some(c)) {
+            // A load waits for the stores, a store for the loads too. The gate before this one
+            // is waited for by what is new: whoever asked for it came in between.
+            for g in &mut g[..1 + store as usize] {
+                if !g.since.is_empty() {
+                    g.at = Some(waits.len());
+                    waits.push(std::mem::take(&mut g.since));
+                }
+                waits[d].extend(g.at);
             }
         }
-        match *i {
-            Inst::Load { arg, .. } => {
-                if let Some(c) = mem_class(arg) {
-                    if let Some(s) = last_store[c as usize] {
-                        if s != d {
-                            preds[d].push(s);
-                        }
-                    }
-                    loads_since[c as usize].push(d);
-                }
-            }
-            Inst::Store { arg, .. } => {
-                if let Some(c) = mem_class(arg) {
-                    let c = c as usize;
-                    for &l in &loads_since[c] {
-                        if l != d {
-                            preds[d].push(l);
-                        }
-                    }
-                    loads_since[c].clear();
-                    if let Some(s) = last_store[c] {
-                        if s != d {
-                            preds[d].push(s);
-                        }
-                    }
-                    last_store[c] = Some(d);
-                }
-            }
-            _ => {}
-        }
+        let a = args.iter().position(|(a, _)| *a == arg).unwrap_or_else(|| {
+            args.push((arg, Default::default()));
+            args.len() - 1
+        });
+        args[a].1[1 - store as usize].since.push(d);
     }
-    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); total];
-    let mut indeg = vec![0usize; total];
-    for d in 0..total {
-        if !live[d] {
+    // Node `d`'s `k`-th predecessor: its instructions' operands, then what it waits for.
+    let before = |d: usize, mut k: usize| -> Option<usize> {
+        let m =
+            if d < n { [d as V, d as V] } else { members.get(d - n).copied().unwrap_or_default() };
+        let own = if d < n {
+            1
+        } else if d < n + np {
+            2
+        } else {
+            0
+        };
+        for &i in &m[..own] {
+            let (ops, len) = operands(&insts[i as usize]);
+            if k < len {
+                return Some(node(ops[k] as usize));
+            }
+            k -= len;
+        }
+        waits[d].get(k).copied()
+    };
+    // Per node: not met, or its predecessors under way, or placed.
+    let mut met = vec![0u8; waits.len()];
+    let mut order = Vec::with_capacity(n - np);
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    for at in 0..n {
+        let d = node(at);
+        // A pack's earlier member leaves it to the later one.
+        if met[d] != 0 || d >= n && (at as V) < members[d - n][0].max(members[d - n][1]) {
             continue;
         }
-        preds[d].sort_unstable();
-        preds[d].dedup();
-        for &s in &preds[d] {
-            succs[s].push(d);
-            indeg[d] += 1;
-        }
-    }
-    let region = |d: usize| (rev && anchor[d] >= prefix) as usize;
-    let mut order = Vec::with_capacity(total);
-    let mut ready: [BinaryHeap<Reverse<(usize, usize)>>; 2] =
-        [BinaryHeap::new(), BinaryHeap::new()];
-    for d in 0..total {
-        if live[d] && indeg[d] == 0 {
-            ready[region(d)].push(Reverse((anchor[d], d)));
-        }
-    }
-    for r in 0..2 {
-        while let Some(Reverse((_, d))) = ready[r].pop() {
-            order.push(if d >= n { Node::Pack((d - n) as u32) } else { Node::Scalar(d as V) });
-            for &s in &succs[d] {
-                indeg[s] -= 1;
-                if indeg[s] == 0 {
-                    let rs = region(s);
-                    // A forward-prefix node cannot wait on a seed-loop one.
-                    if rs < r {
-                        return None;
-                    }
-                    ready[rs].push(Reverse((anchor[s], s)));
+        met[d] = 1;
+        open.push((d, 0));
+        while let Some((d, k)) = open.last_mut() {
+            let d = *d;
+            let Some(b) = before(d, *k) else {
+                met[d] = 2;
+                open.pop();
+                if d < n {
+                    order.push(Node::Scalar(d as V));
+                } else if d < n + np {
+                    order.push(Node::Pack((d - n) as u32));
                 }
+                continue;
+            };
+            *k += 1;
+            match met[b] {
+                0 => {
+                    met[b] = 1;
+                    open.push((b, 0));
+                }
+                1 => return None,
+                _ => {}
             }
         }
     }
-    let want = live.iter().filter(|&&x| x).count();
-    (order.len() == want).then_some(order)
+    Some(order)
 }

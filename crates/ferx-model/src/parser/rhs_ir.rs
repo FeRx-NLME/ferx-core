@@ -2252,8 +2252,8 @@ pub(super) fn taped(f: Func, lanes: usize, readers: Vec<Reader>, keep: usize, ro
     let mut len = [0u32; 2];
     let of = |i: usize| usize::from(rows && own[i]);
     // The pairs the first reader's vector operations take.
-    let packs = super::kernel_jit::simd::packs(&readers[0].g, readers[0].lanes as usize, true, 0);
-    for &[a, b] in packs.iter().flat_map(|p| &p.members) {
+    let pairs = super::kernel_jit::simd::pairs(&readers[0].g, readers[0].lanes as usize, true, 0);
+    for &[a, b] in pairs.iter().flat_map(|(_, members)| members) {
         if a.max(b) as usize >= readers[0].prefix {
             continue;
         }
