@@ -311,8 +311,9 @@ pub fn earliest_reset_at_break(reset_times: &[f64], t_start: f64, t_next: f64) -
 /// near-equal entries: after each accepted step it saves every entry within `1e-12`, each
 /// under its own time and with the same state.
 pub fn segment_saveat(times: &[f64], t_start: f64, t_end: f64) -> Vec<f64> {
-    let mut saveat: Vec<f64> =
-        times.iter().copied().filter(|&t| reads_in_segment(t, t_start, t_end)).collect();
+    // Sized once: every time, and the segment's end.
+    let mut saveat: Vec<f64> = Vec::with_capacity(times.len() + 1);
+    saveat.extend(times.iter().copied().filter(|&t| reads_in_segment(t, t_start, t_end)));
     if saveat.is_empty() || (saveat.last().unwrap() - t_end).abs() > 1e-12 {
         saveat.push(t_end);
     }

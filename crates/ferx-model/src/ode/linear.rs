@@ -591,30 +591,41 @@ fn spectral_enabled() -> bool {
     }
 }
 
-pub(super) fn spectral<T: PkNum>(a: &[T], n: usize) -> Option<Spectral<T>> {
-    if n == 0 || n > 6 {
-        return None;
-    }
-    // The coupling graph: entry `r·n + c` is an edge unless it is a structural zero — value 0
-    // and no derivative ([`crate::sens::linsolve::structural_zero`], the convention the Padé
-    // kernels skip on). A rate whose value sits at 0 while it carries a jet is an edge: its
-    // derivative couples the compartments even where its value does not.
-    let present = a.iter().enumerate().fold(0u64, |m, (i, x)| {
+/// The coupling graph as `spectral` reads it: entry `r·n + c` is an edge unless it is a
+/// structural zero — value 0 and no derivative
+/// ([`crate::sens::linsolve::structural_zero`], the convention the Padé kernels skip on). A
+/// rate whose value sits at 0 while it carries a jet is an edge: its derivative couples the
+/// compartments even where its value does not.
+fn coupling<T: PkNum>(a: &[T]) -> u64 {
+    a.iter().enumerate().fold(0u64, |m, (i, x)| {
         if crate::sens::linsolve::structural_zero(*x) {
             m
         } else {
             m | (1 << i)
         }
-    });
-    #[cfg(any(test, feature = "test-support"))]
-    {
-        let ty = std::any::type_name::<T>();
-        let recorded = ty.ends_with("kernel_jit::Tr");
-        if recorded || ty == "f64" {
-            let down = downstream(present, n);
-            SPECTRAL_GRAPHS.with(|g| g.borrow_mut().push((recorded, down)));
-        }
+    })
+}
+
+/// Test seam ([`SPECTRAL_GRAPHS`]): the graph of every matrix put to the spectral form, a
+/// kept analysis's included.
+#[cfg(any(test, feature = "test-support"))]
+fn note_graph<T: PkNum>(a: &[T], n: usize) {
+    if n == 0 || n > 6 {
+        return;
     }
+    let ty = std::any::type_name::<T>();
+    let recorded = ty.ends_with("kernel_jit::Tr");
+    if recorded || ty == "f64" {
+        let down = downstream(coupling(a), n);
+        SPECTRAL_GRAPHS.with(|g| g.borrow_mut().push((recorded, down)));
+    }
+}
+
+pub(super) fn spectral<T: PkNum>(a: &[T], n: usize) -> Option<Spectral<T>> {
+    if n == 0 || n > 6 {
+        return None;
+    }
+    let present = coupling(a);
     // The analysis runs on `A`'s values ([`spectral_analysis`]), as a host call: a recording
     // type (#2786) runs it again on every evaluation and re-checks its decisions there.
     let mut args: Vec<T> = a[..n * n].to_vec();
@@ -1222,6 +1233,19 @@ fn reproduces_affine<T: PkNum>(
 ) -> bool {
     let n = x.len();
     rhs(x, params, T::from_f64(t), direct);
+    match n {
+        2 => rows_reproduce(a, b, x, direct, 2),
+        3 => rows_reproduce(a, b, x, direct, 3),
+        4 => rows_reproduce(a, b, x, direct, 4),
+        _ => rows_reproduce(a, b, x, direct, n),
+    }
+}
+
+/// [`reproduces_affine`]'s row sums against the right-hand side's `direct`. Inlined into each
+/// call so a literal `n` unrolls the loops.
+#[inline(always)]
+fn rows_reproduce<T: PkNum>(a: &[T], b: &[T], x: &[T], direct: &[T], n: usize) -> bool {
+    let (a, b, x, direct) = (&a[..n * n], &b[..n], &x[..n], &direct[..n]);
     (0..n).all(|i| {
         // A recording type (#2786) checks the values through its branch API, as the same
         // sums: its `A` is exact, so there is no jet cancellation to catch.
@@ -1308,7 +1332,13 @@ impl<T: PkNum> AffinePieces<T> {
         {
             return None;
         }
-        let sp = if spectral_enabled() { spectral(&a, n) } else { None };
+        let sp = if spectral_enabled() {
+            #[cfg(any(test, feature = "test-support"))]
+            note_graph(&a, n);
+            spectral(&a, n)
+        } else {
+            None
+        };
         // A length with derivatives needs every order the type carries, whatever `A`'s.
         let jet_orders = if T::JET_ORDER == 0 { 4 } else { T::JET_ORDER };
         Some(AffinePieces { a, b, sp, jet_orders })
@@ -1378,6 +1408,34 @@ impl<T: PkNum> AffinePieces<T> {
     }
 }
 
+/// One step of the spectral propagation, `next = Σ_k (e^{λ_k Δ} P_k x + φ(λ_k, Δ) P_k b)`,
+/// over `(λ, P, P·b, x)`. Inlined into each call so a literal `n` unrolls the loops.
+#[inline(always)]
+fn spectral_step<T: PkNum>(
+    (lambda, proj, pb, x): (&[T], &[T], &[T], &[T]), dt: T, jet_orders: usize, n: usize,
+    next: &mut [T],
+) {
+    let zero = T::from_f64(0.0);
+    let (next, x) = (&mut next[..n], &x[..n]);
+    let (lambda, proj, pb) = (&lambda[..n], &proj[..n * n * n], &pb[..n * n]);
+    next.fill(zero);
+    for k in 0..n {
+        let lam = lambda[k];
+        let z = lam * dt;
+        let e = z.exp();
+        // φ(λ, Δ) = (e^{λΔ} − 1)/λ = Δ·g(λΔ), lifted exactly ([`exprel_derivs`]).
+        let phi = dt * z.exprel(jet_orders);
+        let pk = &proj[k * n * n..(k + 1) * n * n];
+        for r in 0..n {
+            let mut px = zero;
+            for col in 0..n {
+                px = px + pk[r * n + col] * x[col];
+            }
+            next[r] = next[r] + e * px + phi * pb[k * n + r];
+        }
+    }
+}
+
 /// [`linear_segment_g`] on a reused workspace: every buffer a segment needs, so a fit's
 /// thousands of segments allocate their outputs and nothing else.
 fn segment_in<T: PkNum>(
@@ -1429,6 +1487,12 @@ fn segment_span<T: PkNum>(
         states,
         expms,
         live,
+        req,
+        order,
+        pos,
+        sp_key,
+        sp: sp_kept,
+        pb,
     } = ws;
 
     // ── Extract A (row-major n×n) and b at the midpoint: b = f(0), column j = (f(s·e_j) − b)/s.
@@ -1472,26 +1536,23 @@ fn segment_span<T: PkNum>(
     // maps each request (`saveat`, then `interp_at`) to its time. The last `saveat` time is
     // the span's end, which moves with it.
     let n_save = saveat.len();
-    let req: Vec<T> = saveat
-        .iter()
-        .chain(interp_at)
-        .enumerate()
-        .map(|(i, &t)| {
-            let tt = if span.is_some() && i + 1 == n_save && t.to_bits() == t1.to_bits() {
-                t1_t
-            } else {
-                T::from_f64(t)
-            };
-            if tt.br_cmp(Lt, t0_t) {
-                t0_t
-            } else if tt.br_cmp(Gt, t1_t) {
-                t1_t
-            } else {
-                tt
-            }
-        })
-        .collect();
-    let mut order: Vec<usize> = (0..req.len()).collect();
+    req.clear();
+    req.extend(saveat.iter().chain(interp_at).enumerate().map(|(i, &t)| {
+        let tt = if span.is_some() && i + 1 == n_save && t.to_bits() == t1.to_bits() {
+            t1_t
+        } else {
+            T::from_f64(t)
+        };
+        if tt.br_cmp(Lt, t0_t) {
+            t0_t
+        } else if tt.br_cmp(Gt, t1_t) {
+            t1_t
+        } else {
+            tt
+        }
+    }));
+    order.clear();
+    order.extend(0..req.len());
     if T::RECORDS_BRANCHES {
         order.sort_by(|&i, &j| {
             if req[i].br_cmp(Lt, req[j]) {
@@ -1506,7 +1567,8 @@ fn segment_span<T: PkNum>(
         order.sort_by(|&i, &j| req[i].plain().total_cmp(&req[j].plain()));
     }
     times.clear();
-    let mut pos = vec![0usize; req.len()];
+    pos.clear();
+    pos.resize(req.len(), 0);
     for (k, &i) in order.iter().enumerate() {
         if k == 0 || !req[i].br_cmp(Eq, *times.last().expect("one pushed")) {
             times.push(req[i]);
@@ -1524,7 +1586,19 @@ fn segment_span<T: PkNum>(
     // mid-segment sends that run (with the records it has made) to Padé, possibly on one
     // number type and not another — the two exact propagations agree to round-off.
     if spectral_enabled() {
-        if let Some(sp) = spectral(a, n) {
+        #[cfg(any(test, feature = "test-support"))]
+        note_graph(a, n);
+        // The form is a function of `A` alone, and a subject's segments mostly share `A`: the
+        // last one is kept, keyed by every bit of its matrix. A taped type answers `None`
+        // and analyses again, so its records are written.
+        let kept = sp_key.len() == a.len()
+            && a.iter().zip(sp_key.iter()).all(|(x, k)| x.same_bits_untaped(k) == Some(true));
+        if !kept {
+            *sp_kept = spectral(a, n);
+            sp_key.clear();
+            sp_key.extend_from_slice(a);
+        }
+        if let Some(sp) = sp_kept.as_ref() {
             // The derivative orders `φ` needs: none on a constant generator; else the type's
             // (every type in the crate carries at most 4; one that reports none gets all).
             let jet_orders = if a.iter().all(|v| v.is_constant()) {
@@ -1535,7 +1609,8 @@ fn segment_span<T: PkNum>(
                 T::JET_ORDER
             };
             // `P_i b`, once per segment.
-            let mut pb = vec![zero; n * n];
+            pb.clear();
+            pb.resize(n * n, zero);
             for k in 0..n {
                 let pk = &sp.proj[k * n * n..(k + 1) * n * n];
                 for r in 0..n {
@@ -1557,23 +1632,14 @@ fn segment_span<T: PkNum>(
                 T::chunk_mark();
                 let dt_t = t - t_prev;
                 if dt_t.br_cmp_c(Gt, 0.0) {
-                    for v in next.iter_mut().take(n) {
-                        *v = zero;
-                    }
-                    for k in 0..n {
-                        let lam = sp.lambda[k];
-                        let z = lam * dt_t;
-                        let e = z.exp();
-                        // φ(λ, Δ) = (e^{λΔ} − 1)/λ = Δ·g(λΔ), lifted exactly ([`exprel_derivs`]).
-                        let phi = dt_t * z.exprel(jet_orders);
-                        let pk = &sp.proj[k * n * n..(k + 1) * n * n];
-                        for r in 0..n {
-                            let mut px = zero;
-                            for col in 0..n {
-                                px = px + pk[r * n + col] * x[col];
-                            }
-                            next[r] = next[r] + e * px + phi * pb[k * n + r];
-                        }
+                    // The common compartment counts as literals, so the step unrolls at each
+                    // size ([`matmul_into`]'s device); the same operations in the same order.
+                    let step = (&sp.lambda[..], &sp.proj[..], &pb[..], &x[..]);
+                    match n {
+                        2 => spectral_step(step, dt_t, jet_orders, 2, next),
+                        3 => spectral_step(step, dt_t, jet_orders, 3, next),
+                        4 => spectral_step(step, dt_t, jet_orders, 4, next),
+                        _ => spectral_step(step, dt_t, jet_orders, n, next),
                     }
                     std::mem::swap(x, next);
                     t_prev = t;
@@ -1590,7 +1656,7 @@ fn segment_span<T: PkNum>(
             if ok {
                 #[cfg(any(test, feature = "test-support"))]
                 SPECTRAL_HITS.with(|c| c.set(c.get() + 1));
-                return Some(points(saveat, interp_at, &pos, states, n));
+                return Some(points(saveat, interp_at, pos, states, n));
             }
         }
     }
@@ -1736,7 +1802,7 @@ fn segment_span<T: PkNum>(
         states.extend_from_slice(x);
     }
 
-    Some(points(saveat, interp_at, &pos, states, n))
+    Some(points(saveat, interp_at, pos, states, n))
 }
 
 /// The save points of a propagation: request `i` (`saveat`, then `interp_at`) reads the state
@@ -1777,6 +1843,15 @@ struct LinWs<T> {
     expms: Vec<Expm<T>>,
     /// The segment's live states (not dormant), ascending: the exponential's rows.
     live: Vec<usize>,
+    /// The requested times, their ascending order, and each request's place in `times`.
+    req: Vec<T>,
+    order: Vec<usize>,
+    pos: Vec<usize>,
+    /// The last matrix analysed and its spectral form (`None`: that matrix takes Padé).
+    sp_key: Vec<T>,
+    sp: Option<Spectral<T>>,
+    /// `P_i b` of the segment.
+    pb: Vec<T>,
 }
 
 impl<T: PkNum> LinWs<T> {
@@ -1797,6 +1872,12 @@ impl<T: PkNum> LinWs<T> {
             states: Vec::new(),
             expms: Vec::new(),
             live: Vec::new(),
+            req: Vec::new(),
+            order: Vec::new(),
+            pos: Vec::new(),
+            sp_key: Vec::new(),
+            sp: None,
+            pb: Vec::new(),
         }
     }
     /// Every per-segment buffer at its size for `n` states, filled with `zero` (the values a

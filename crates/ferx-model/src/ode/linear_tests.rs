@@ -1784,3 +1784,49 @@ fn eigenvalues_2x2_solve_the_characteristic_polynomial() {
     }
     assert!(super::eigenvalues_2x2(0.0, 1.0, -1.0, 0.0).is_none());
 }
+
+/// A segment's spectral form is kept for the next segment with the same matrix. Alternating
+/// two matrices, and two seedings of one matrix's values, on one thread gives each run what a
+/// thread that has analysed nothing else gives, bit for bit.
+#[test]
+fn a_kept_spectral_form_follows_its_matrix_and_jets() {
+    type D = Dual2<2>;
+    // (values, the parameter seeded in dimension 0 and in dimension 1)
+    let runs: [([f64; 5], [usize; 2]); 4] = [
+        ([1.4, 0.12, 0.35, 0.18, 5.0], [0, 2]),
+        ([1.4, 0.31, 0.35, 0.18, 5.0], [0, 2]),
+        ([1.4, 0.31, 0.35, 0.18, 5.0], [1, 3]),
+        ([1.4, 0.12, 0.35, 0.18, 5.0], [0, 2]),
+    ];
+    let solve = |(base, seeds): ([f64; 5], [usize; 2])| -> Vec<u64> {
+        let p: Vec<D> = (0..5)
+            .map(|i| match seeds.iter().position(|&s| s == i) {
+                Some(d) => D::var(base[i], d),
+                None => D::from_f64(base[i]),
+            })
+            .collect();
+        let u0 = [D::from_f64(100.0), D::from_f64(3.0), D::from_f64(1.0)];
+        let (got, hits) = with_spectral(true, || {
+            linear_segment_g(&two_cpt_depot, &u0, (0.0, 6.0), &p, &[1.0, 6.0], &[]).unwrap().0
+        });
+        assert_eq!(hits, 1, "the fixture must take the spectral path");
+        got.iter()
+            .flat_map(|s| s.u.iter())
+            .flat_map(|v| {
+                let mut bits = vec![v.value.to_bits()];
+                bits.extend(v.grad.iter().map(|g| g.to_bits()));
+                bits.extend(v.hess.iter().flatten().map(|h| h.to_bits()));
+                bits
+            })
+            .collect()
+    };
+    let fresh: Vec<Vec<u64>> =
+        runs.iter().map(|&r| std::thread::spawn(move || solve(r)).join().unwrap()).collect();
+    for w in fresh.windows(2) {
+        assert_ne!(w[0], w[1], "neighbouring runs must differ, or a stale form would pass");
+    }
+    for (k, &r) in runs.iter().enumerate() {
+        assert_eq!(solve(r), fresh[k], "run {k} after a different matrix");
+        assert_eq!(solve(r), fresh[k], "run {k} on its own kept form");
+    }
+}
