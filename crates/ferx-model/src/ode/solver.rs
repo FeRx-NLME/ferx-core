@@ -1334,6 +1334,8 @@ impl<T: PkNum> Switches<'_, '_, T> {
         opts: &OdeSolverOptions,
     ) -> f64 {
         if let Some(h) = &self.hook {
+            // The attempt this one replaces leaves no trace (#3065).
+            stepper.on_reject();
             h.force(Some((k, pos)));
             let e = stepper.attempt(self.rhs, u, self.params, t, dt, opts);
             h.force(None);
@@ -1534,6 +1536,37 @@ impl CarriedLayout {
                 )
             }
         }
+    }
+    /// Which entries of the carried state (`c` of them, over `n` states) the driver reads after an
+    /// attempt, and which of those the continuous extension does: the reads whose derivatives
+    /// count. By running them with one block of `n` entries `NaN` at a time.
+    pub fn reads(&self, n: usize, c: usize) -> (Vec<bool>, Vec<bool>) {
+        // A Rosenbrock attempt's verdict, which no block's values stand for.
+        let flag = match *self {
+            CarriedLayout::Ros { n, method } => super::rosenbrock::ros_usable_at(n, method),
+            _ => c,
+        };
+        let base: Vec<f64> =
+            (0..c).map(|j| if j == flag { 1.0 } else { 1.0 + 0.37 * j as f64 }).collect();
+        let u = vec![1.0; n];
+        let opts = OdeSolverOptions::default();
+        let un = self.u_new_at();
+        let has_stiffness = self.stiffness(Carried::new(&base, 1), 1.0).is_some();
+        let (mut values, mut dense) = (vec![true; c], vec![false; c]);
+        for b in 0..c / n {
+            let mut v = base.clone();
+            v[b * n..(b + 1) * n].fill(f64::NAN);
+            let at = Carried::new(&v, 1);
+            let d = self.interp(at, 0.37, 1.0, 1.0, 0).is_nan();
+            let read = d
+                || b * n == un
+                || (b * n..(b + 1) * n).contains(&flag)
+                || self.err(at, &u, 1.0, &opts).is_nan()
+                || self.stiffness(at, 1.0).map_or(has_stiffness, f64::is_nan);
+            values[b * n..(b + 1) * n].fill(read);
+            dense[b * n..(b + 1) * n].fill(d);
+        }
+        (values, dense)
     }
     /// [`Stepper::stiffness_indicator`].
     pub fn stiffness(&self, c: Carried<'_>, dt: f64) -> Option<f64> {

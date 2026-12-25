@@ -870,6 +870,71 @@ mod tests {
         }
     }
 
+    /// A recorded segment of one, two and three decaying states is the dual solve by the same
+    /// method, at its end and at an in-step sample. One state is its own case: every
+    /// number a stepper carries, a stiff attempt's verdict too, is then a block of the length
+    /// `CarriedLayout::reads` probes by. Mutation: that verdict left to the probe (as it was),
+    /// or its block not kept.
+    #[test]
+    fn a_segment_of_few_states_is_the_dual_solve_by_every_method() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        use crate::sens::dual2::Dual2;
+        use crate::sens::num::PkNum;
+        fn system<T: PkNum>(n: usize, e: [T; 2]) -> (Vec<T>, [T; 1]) {
+            let u0 = (0..n).map(|j| T::from_f64(1.0 + j as f64) + e[1]).collect();
+            (u0, [T::from_f64(0.7) * e[0].exp()])
+        }
+        fn rhs<T: PkNum>(u: &[T], p: &[T], _t: T, du: &mut [T]) {
+            for j in 0..u.len() {
+                du[j] = -p[0] * u[j] * T::from_f64(1.0 + j as f64);
+            }
+        }
+        let (span, hard, soft) = ((0.0, 3.0), [3.0], [1.3]);
+        for method in METHODS {
+            let mut worst = 0.0f64;
+            for n in 1..=3 {
+                let opts = OdeSolverOptions { method, ..Default::default() };
+                let mut auto = OdeAutoSwitchState::default();
+                let (u0, p) = system(n, [Dual2::<2>::var(0.1, 0), Dual2::<2>::var(0.1, 1)]);
+                let (h, s) = crate::ode::solver::integrate_resolved_g(
+                    &rhs, &u0, span, &p, &hard, &soft, &opts, None, &mut auto,
+                );
+                FORCE.with(|f| f.set(true));
+                let rec = {
+                    let _rec = begin();
+                    let mut auto = OdeAutoSwitchState::default();
+                    let (u0, p) = system(n, [Tr::eta(0, 0.1), Tr::eta(1, 0.1)]);
+                    let (h, s) =
+                        Tr::ode_segment(&rhs, &u0, span, &p, &hard, &soft, &opts, &mut auto)
+                            .expect("records as a loop call");
+                    end(Some(h.iter().chain(&s).flat_map(|x| &x.u).map(|x| x.reg()).collect()))
+                        .expect("records")
+                };
+                let lay = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+                let (lanes, grads) = lanes_and_grads(rec, lay, 2);
+                let want = h.iter().chain(&s).flat_map(|x| &x.u);
+                for (j, (w, got)) in want.zip(&lanes).enumerate() {
+                    let at = format!("{method:?}, {n} states, output {j}");
+                    for (g, w) in got.iter().zip([w.value, w.grad[0], w.grad[1]]) {
+                        let gap = (g - w).abs();
+                        assert!(gap.is_finite(), "{at}");
+                        worst = worst.max(gap);
+                    }
+                    assert!(got[1] < -1e-3, "{at}: the rate moves it");
+                    for (g, w) in grads[j].iter().zip(&got[1..]) {
+                        let gap = (g - w).abs();
+                        assert!(gap < 1e-13, "{at}: reverse {gap:.1e}");
+                    }
+                }
+            }
+            eprintln!("few states, {method:?}: worst {worst:.1e}");
+            // Measured 0 for the explicit methods, 1.5e-9 at most for the stiff ones, whose dual solve
+            // differences the Jacobian the recording takes exactly.
+            let bound = if METHODS[2..5].contains(&method) { 2e-8 } else { 1e-300 };
+            assert!(worst < bound, "{method:?}: {worst:.1e}");
+        }
+    }
+
     /// The block solve's lanes are the dense elimination's to round-off, under every stepper,
     /// stiff or not (measured worst relative difference over these 24 cases: 0, bit-identical; the bound
     /// leaves a few ulp of headroom for another libm). Mutation:

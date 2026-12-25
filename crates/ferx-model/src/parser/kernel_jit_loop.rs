@@ -37,6 +37,10 @@ pub struct LoopBody {
     n_out: usize,
     /// Whether the body took a branch, so its last output is the guard.
     guarded: bool,
+    /// Where in the body's result (a carried state, a state after it) each output goes.
+    outs: Vec<u32>,
+    /// The carried numbers whose adjoints start at the body's reverse.
+    fresh: Vec<std::ops::Range<usize>>,
     /// Per output the inputs (variables, then captures, as a bitset over the body's inputs) its
     /// value can depend on: the body's structural Jacobian, for the counts diagnostic
     /// (`reach::out_deps`). Recorded for the right-hand side alone, and only while the
@@ -444,6 +448,7 @@ fn record_body_g(
             caps: cap_idx,
             n_out,
             guarded: guard.is_some(),
+            outs: (0..n_out as u32).collect(),
             reach,
             keep_deps,
         },
@@ -475,6 +480,8 @@ struct Pending {
     caps: Vec<usize>,
     n_out: usize,
     guarded: bool,
+    /// The outputs' places in what the body computes ([`Self::keeping`]).
+    outs: Vec<u32>,
     /// Per output the inputs it structurally depends on (`reach::out_deps`).
     reach: Box<[Box<[u64]>]>,
     /// Keep `reach` in the built body (the counts diagnostic).
@@ -537,9 +544,103 @@ impl Pending {
             caps: self.caps,
             n_out: self.n_out,
             guarded: self.guarded,
+            outs: self.outs,
+            fresh: Vec::new(),
             deps: if self.keep_deps { self.reach } else { Box::default() },
         }
     }
+
+    /// Which of its first `n_vars` inputs the body's outputs `keep` and its guard are computed
+    /// from, values included (a host call's arguments always are).
+    fn reads(&self, keep: impl Fn(usize) -> bool) -> Vec<bool> {
+        let outs = self.outs_r.iter().enumerate();
+        let mut need: std::collections::HashSet<u32, super::FxBuild> =
+            outs.filter(|&(k, _)| k >= self.n_out || keep(k)).map(|(_, &r)| r).collect();
+        for f in self.body.iter().rev() {
+            if def(f).is_none_or(|d| need.contains(&d)) {
+                need.extend(uses(f).into_iter().flatten());
+            }
+        }
+        self.ins[..self.n_vars].iter().map(|r| need.contains(r)).collect()
+    }
+
+    /// The body with the outputs `keep` alone, those not in `jets` as values only.
+    fn keeping(mut self, keep: impl Fn(usize) -> bool, jets: impl Fn(usize) -> bool) -> Pending {
+        let mut next = (self.body.iter().filter_map(def))
+            .chain(self.ins.iter().copied())
+            .chain(self.outs_r.iter().copied())
+            .max()
+            .map_or(0, |r| r + 1);
+        let guard = self.outs_r.split_off(self.n_out);
+        let mut regs = Vec::new();
+        for &k in self.outs.iter().filter(|&&k| keep(k as usize)) {
+            let mut r = self.outs_r[k as usize];
+            if !jets(k as usize) {
+                self.body.push(Flat::Unary { d: next, op: super::Unary::StopGrad, a: r });
+                (r, next) = (next, next + 1);
+            }
+            regs.push(r);
+        }
+        self.outs = self.outs.iter().copied().filter(|&k| keep(k as usize)).collect();
+        self.n_out = regs.len();
+        self.outs_r = regs;
+        self.outs_r.extend(guard);
+        self
+    }
+}
+
+/// What of a method's carried state is read, and by whom. The bodies hand each other the whole
+/// state; the numbers nothing reads are neither copied nor differentiated.
+struct Reads {
+    /// By the driver after an attempt, or as below: what a step writes.
+    stepped: Vec<bool>,
+    /// By the accept, or by the continuous extension: what of a step has derivatives.
+    jets: Vec<bool>,
+    /// By a step: what a start writes.
+    step: Vec<bool>,
+    /// By a start.
+    start: Vec<bool>,
+    /// By the body after an accept: what the accept writes besides the state.
+    accepted: Vec<bool>,
+}
+
+impl Reads {
+    /// The least fixed point over the bodies of `s`: what one keeps is what the next reads.
+    fn of(s: &Staged, n: usize, dense: bool) -> Reads {
+        let c = s.c;
+        let (driver, extension) = s.cl.reads(n, c);
+        let extension: Vec<bool> = extension.iter().map(|&x| x && dense).collect();
+        let or = |a: &mut [bool], b: &[bool]| a.iter_mut().zip(b).for_each(|(a, &b)| *a |= b);
+        let mut accepted = vec![false; c];
+        loop {
+            let mut jets = s.accept.reads(|k| k >= c || accepted[k]);
+            or(&mut jets, &extension);
+            let mut stepped = driver.clone();
+            or(&mut stepped, &jets);
+            let mut step = vec![false; c];
+            for b in s.forced.iter().chain([&s.step]) {
+                or(&mut step, &b.reads(|k| stepped[k])[n..n + c]);
+            }
+            let start = s.start.reads(|k| step[k])[n..n + c].to_vec();
+            let next = if s.cl.start_kept_on_accept() { &step } else { &start };
+            if *next == accepted {
+                return Reads { stepped, jets, step, start, accepted };
+            }
+            or(&mut accepted, next);
+        }
+    }
+}
+
+/// The runs of `true` in `x`.
+fn runs(x: &[bool]) -> Vec<std::ops::Range<usize>> {
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    for j in (0..x.len()).filter(|&j| x[j]) {
+        match out.last_mut() {
+            Some(r) if r.end == j => r.end += 1,
+            _ => out.push(j..j + 1),
+        }
+    }
+    out
 }
 
 /// A method's bodies, recorded and not yet built ([`Pending`]).
@@ -633,8 +734,8 @@ impl StateLanes {
         StateLanes { u, carried }
     }
 
-    /// Method `mi`'s bodies, built over these lanes.
-    fn build(&self, mi: usize, s: Staged, caps: CapDirs<'_>) -> MethodBodies {
+    /// Method `mi`'s bodies, built over these lanes; `dense`: the segment has in-step read-outs.
+    fn build(&self, mi: usize, s: Staged, dense: bool, caps: CapDirs<'_>) -> MethodBodies {
         let (n, c) = (self.u.len(), s.c);
         let cm = &self.carried[mi];
         let state_and_carried = |i: usize| {
@@ -656,14 +757,24 @@ impl StateLanes {
                 *m |= &x;
             }
         }
+        let reads = Reads::of(&s, n, dense);
+        let step = |b: Pending| {
+            let b = b.keeping(|k| reads.stepped[k], |k| reads.jets[k]);
+            LoopBody { fresh: runs(&reads.step), ..b.finish(caps, state_and_carried) }
+        };
+        let start = s.start.keeping(|k| reads.step[k], |_| true);
+        let accept = s.accept.keeping(|k| k >= c || reads.accepted[k], |_| true);
         MethodBodies {
             method: s.method,
             c,
             cl: s.cl,
-            start: s.start.finish(caps, state_and_carried),
-            step: s.step.finish(caps, state_and_carried),
-            accept: s.accept.finish(caps, |i| stepped[i].clone()),
-            forced: s.forced.into_iter().map(|b| b.finish(caps, state_and_carried)).collect(),
+            start: LoopBody { fresh: runs(&reads.start), ..start.finish(caps, state_and_carried) },
+            step: step(s.step),
+            accept: LoopBody {
+                fresh: runs(&reads.jets),
+                ..accept.finish(caps, |i| stepped[i].clone())
+            },
+            forced: s.forced.into_iter().map(step).collect(),
         }
     }
 }
@@ -853,9 +964,10 @@ pub(super) fn record_segment(
         let on_values =
             |p: &Pending| p.clone().finish(&|_| (DirMask::NONE, u16::MAX), |_| DirMask::NONE);
         let (staged, jumps_p) = (staged.clone(), jumps_p.clone());
+        let dense = !interp_at.is_empty();
         let bodies = move || Bodies {
             methods: (staged.into_iter().enumerate())
-                .map(|(mi, s)| lanes.build(mi, s, &of))
+                .map(|(mi, s)| lanes.build(mi, s, dense, &of))
                 .collect(),
             jumps: (jumps_p.into_iter())
                 .map(|j| j.finish(&of, |i| lanes.u.get(i).cloned().unwrap_or(DirMask::NONE)))
@@ -1250,7 +1362,7 @@ impl Slots {
 fn table(b: &LoopBody, sl: Slots, vars: &[usize], outs: &[usize]) -> Vec<u32> {
     let mut t: Vec<u32> = vars.iter().map(|&v| v as u32).collect();
     t.extend(b.caps.iter().map(|&c| (sl.caps + c) as u32));
-    t.extend(outs.iter().map(|&o| o as u32));
+    t.extend(b.outs.iter().map(|&k| outs[k as usize] as u32));
     if b.guarded {
         t.push(sl.guard as u32);
     }
@@ -1800,6 +1912,14 @@ impl LoopRun {
             }
             None => {
                 call_body(b, k, table, &mut buf, &mut Padded { v: vec![], front: 0 }, 0, 0, tape)
+            }
+        }
+        // What the body left out is read by nothing: a reader of it would meet a `NaN`.
+        #[cfg(test)]
+        if kind != 3 {
+            let (at, c) = (self.sl.carried[1 - r], self.spec.bodies.methods[m].c);
+            for k in (0..c).filter(|&k| !b.outs.contains(&(k as u32))) {
+                buf[(at + k) * l..(at + k + 1) * l].fill(f64::NAN);
             }
         }
         let ok = !b.guarded || buf[self.sl.guard * l] == 1.0;
@@ -2521,8 +2641,11 @@ fn run_loop_rev_g(
                     }
                     fill(&mut adj, sl.u, spec.n);
                 } else {
-                    // The region the body read is dead after it: its adjoints start here.
-                    fill(&mut adj, sl.carried[r as usize], spec.bodies.methods[m].c);
+                    // The region the body read is dead after it: its adjoints start here, those
+                    // anything reads.
+                    for f in &b.fresh {
+                        fill(&mut adj, sl.carried[r as usize] + f.start, f.len());
+                    }
                 }
                 let kept = &if whole { &log.tape } else { &again }[tape..];
                 // A gradient's two adjoints are one call's, through a doubled table; a rows
