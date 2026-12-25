@@ -1502,6 +1502,16 @@ impl CarriedLayout {
             _ => true,
         }
     }
+    /// Whether the last attempt has to be taken by the step recorded with its row swaps
+    /// (`linsolve::LU_SWAPS`).
+    pub fn swaps(&self, c: Carried<'_>) -> bool {
+        match *self {
+            CarriedLayout::Ros { n, method } => {
+                c.at(super::rosenbrock::ros_usable_at(n, method)) == crate::sens::linsolve::LU_SWAPS
+            }
+            _ => false,
+        }
+    }
     /// [`Stepper::interpolate_component`], `u_old_i` the component's start value.
     pub fn interp(&self, c: Carried<'_>, theta: f64, u_old_i: f64, dt: f64, i: usize) -> f64 {
         match *self {
