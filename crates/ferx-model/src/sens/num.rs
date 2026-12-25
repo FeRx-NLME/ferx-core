@@ -55,6 +55,8 @@ pub enum HostFn {
     PadeSquarings,
     /// A partial-pivoted LU factorization of the values (`sens::linsolve::lu_factor_host`).
     LuFactor,
+    /// The same down the diagonal where the signs allow it (`sens::linsolve::lu_diagonal_host`).
+    LuDiagonal,
     /// The forcing column's scale in an augmented generator (`ode::linear::forcing_scale`).
     ForcingScale,
     /// `[a.rem_euclid(b), a.div_euclid(b)]` of the model language's `mod`: the value and the
@@ -72,7 +74,7 @@ pub enum HostFn {
 
 impl HostFn {
     /// Every analysis, by index (a native call passes the index).
-    pub(crate) const ALL: [HostFn; 8] = [
+    pub(crate) const ALL: [HostFn; 9] = [
         HostFn::Spectral,
         HostFn::PadeSquarings,
         HostFn::LuFactor,
@@ -81,6 +83,7 @@ impl HostFn {
         HostFn::WeibullShape,
         HostFn::FrechetShape,
         HostFn::NakagamiShape,
+        HostFn::LuDiagonal,
     ];
     /// Exhaustive on purpose: a new analysis does not compile until it has an index (and
     /// [`Self::compute`] an arm), so it cannot be added half-wired.
@@ -94,6 +97,7 @@ impl HostFn {
             HostFn::WeibullShape => 5,
             HostFn::FrechetShape => 6,
             HostFn::NakagamiShape => 7,
+            HostFn::LuDiagonal => 8,
         }
     }
     pub(crate) fn from_index(i: u16) -> HostFn {
@@ -152,6 +156,7 @@ impl HostFn {
             HostFn::Spectral => crate::ode::linear::spectral_analysis(args, out),
             HostFn::PadeSquarings => crate::ode::linear::pade_squarings(args, out),
             HostFn::LuFactor => crate::sens::linsolve::lu_factor_host(args, out),
+            HostFn::LuDiagonal => crate::sens::linsolve::lu_diagonal_host(args, out),
             HostFn::ForcingScale => crate::ode::linear::forcing_scale(args, out),
             HostFn::RemEuclid => {
                 out.clear();

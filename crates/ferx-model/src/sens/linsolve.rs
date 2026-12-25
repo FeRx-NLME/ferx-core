@@ -280,6 +280,42 @@ pub fn lu_factor_host(args: &[f64], out: &mut Vec<f64>) {
     out.extend_from_slice(&m);
 }
 
+/// The [`HostFn::LuDiagonal`](crate::sens::num::HostFn) analysis: [`lu_factor_host`]'s output,
+/// from an elimination down the diagonal where that is as stable as partial pivoting.
+///
+/// Off-diagonal entries `≤ 0` and pivots `> 0` make the matrix an M-matrix, and an elimination
+/// step keeps the signs (it takes products of two entries `≤ 0` off them). Some positive weights
+/// of the rows then make every column's diagonal outweigh the rest of it, so pivoting on the
+/// weighted rows swaps nothing. For a mass balance those weights are the volumes that turn
+/// concentrations into amounts, whatever units the model is written in. Any other matrix gets
+/// partial pivoting.
+pub fn lu_diagonal_host(args: &[f64], out: &mut Vec<f64>) {
+    let n = args[args.len() - 1] as usize;
+    let a = &args[..n * n];
+    let tol = 1e-12 * a.iter().fold(0.0_f64, |s, x| s.max(x.abs())).max(1.0);
+    let signs = (0..n * n).all(|x| x / n == x % n || a[x] <= 0.0);
+    let mut m = a.to_vec();
+    let stands = signs
+        && (0..n).all(|c| {
+            let regular = m[c * n + c] > tol;
+            for r in c + 1..n {
+                let f = m[r * n + c] / m[c * n + c];
+                m[r * n + c] = f;
+                for j in c + 1..n {
+                    m[r * n + j] -= f * m[c * n + j];
+                }
+            }
+            regular
+        });
+    if !stands {
+        return lu_factor_host(args, out);
+    }
+    out.clear();
+    out.push(1.0);
+    out.extend((0..n).map(|c| c as f64));
+    out.extend_from_slice(&m);
+}
+
 /// A recording type's factorization (#2786): the values factored at run time by a host call —
 /// pivoting and all, as [`lu_factor_body`] does, so the plan holds at every point but a
 /// singular one — kept in `piv` with the matrix itself for [`lu_solve_recorded`].
@@ -365,10 +401,9 @@ impl Drop for Pivoting {
 /// diagonal, in the order that fills in least ([`least_fill`]), and touch the entries that
 /// order can make nonzero only.
 ///
-/// Partial pivoting swaps nothing where each column's diagonal outweighs the rest of it, and an
-/// elimination keeps that so. `W = I/(γh) − J` of a mass balance has it at every `h` and in every
-/// order (a column of `J` sums to what leaves the system, `≤ 0`), so the pattern of its factors
-/// is the model's structure. Where a pivot would move all the same the factorization says so
+/// `W = I/(γh) − J` of a mass balance needs no swap at any `h`, in any order and in any units
+/// ([`lu_diagonal_host`]), so the pattern of its factors is the model's structure. Where another
+/// model's pivot would move the factorization says so
 /// ([`LU_SWAPS`]) and the driver takes the step recorded with the swaps ([`Pivoting`]).
 fn down_the_diagonal(n: usize) -> bool {
     #[cfg(any(test, feature = "test-support"))]
@@ -529,7 +564,8 @@ fn block_host<T: PkNum>(a: &[T], n: usize, b: &[usize]) -> Vec<T> {
         args.extend(b.iter().map(|&j| a[i * n + j]));
     }
     args.push(T::from_f64(k as f64));
-    T::host(crate::sens::num::HostFn::LuFactor, &args)
+    use crate::sens::num::HostFn;
+    T::host(if down_the_diagonal(n) { HostFn::LuDiagonal } else { HostFn::LuFactor }, &args)
 }
 
 /// Keep block `b`'s factorization `out` ([`block_host`]) in `piv`'s block region: its LU at the
@@ -927,6 +963,55 @@ pub mod tests {
         assert_eq!(live(&blocks[0]), 3 * N - 2);
         assert_eq!(live(&(0..N).collect::<Vec<_>>()), N * N);
         assert!(blocks[0].iter().position(|&s| s == 0) >= Some(N - 2));
+    }
+
+    /// A mass balance swaps nothing in amounts or in concentrations, though partial pivoting
+    /// does swap in the latter; its factors solve it. A matrix of other signs, and a singular
+    /// one, get partial pivoting's own answer.
+    ///
+    /// Mutations: the pivoted host alone -> the concentrations' rows swap; the sign test left
+    /// out -> the last matrix is taken down its diagonal.
+    #[test]
+    fn a_mass_balance_needs_no_swap_in_any_units() {
+        // Three organs of volume 60, 0.5 and 4 exchanging with one another; `1/(γh) = 0.2`.
+        let (v, q) = ([60.0, 0.5, 4.0], [[0.0, 9.0, 2.0], [7.0, 0.0, 3.0], [4.0, 5.0, 0.0]]);
+        let w = |unit: [f64; 3]| -> Vec<f64> {
+            let mut w = vec![0.0; 9];
+            for i in 0..3 {
+                w[i * 3 + i] += 0.2;
+                for j in (0..3).filter(|&j| j != i) {
+                    // `q[i][j]` flows from `j` to `i` at `j`'s concentration.
+                    w[i * 3 + j] -= q[i][j] / v[j] * unit[j] / unit[i];
+                    w[j * 3 + j] += q[i][j] / v[j];
+                }
+            }
+            w
+        };
+        let run = |a: &[f64], f: fn(&[f64], &mut Vec<f64>)| {
+            let mut out = Vec::new();
+            f(&[a, &[3.0]].concat(), &mut out);
+            out
+        };
+        for (unit, swaps) in [([1.0; 3], false), (v, true)] {
+            let a = w(unit);
+            let (got, pivoted) = (run(&a, lu_diagonal_host), run(&a, lu_factor_host));
+            assert_eq!(got[..4], [1.0, 0.0, 1.0, 2.0]);
+            assert_eq!(pivoted[1..4] != [0.0, 1.0, 2.0], swaps, "{unit:?}");
+            for i in 0..3 {
+                for j in 0..3 {
+                    let at = |r: usize, c: usize| got[4 + r * 3 + c];
+                    let lu: f64 = (0..=i.min(j))
+                        .map(|k| if k == i { at(k, j) } else { at(i, k) * at(k, j) })
+                        .sum();
+                    assert!((lu - a[i * 3 + j]).abs() < 1e-14 * a[0].max(a[4]), "{i},{j}: {lu}");
+                }
+            }
+        }
+        let singular = [1.0, -1.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        assert_eq!(run(&singular, lu_diagonal_host)[0], 0.0);
+        let other = [1.0, 0.2, 0.0, 3.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        assert_eq!(run(&other, lu_diagonal_host), run(&other, lu_factor_host));
+        assert_eq!(run(&other, lu_diagonal_host)[1], 1.0);
     }
 
     /// The structural-zero skips in the factor and both substitutions are exact on a sparse

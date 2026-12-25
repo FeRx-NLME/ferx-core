@@ -905,9 +905,9 @@ mod tests {
     /// elimination with its row swaps, on every lane and in the reverse, and the first
     /// derivatives against differences of the values. A hub exchanging with four tissues that
     /// feed each other in a ring (its factors fill in, and the declared order, hub first, fills
-    /// them whole) swaps nothing at any step. A state that follows another fast, `W`'s largest
-    /// entry then off the diagonal, swaps: that attempt and the run's later ones are the
-    /// pivoting step's.
+    /// them whole) swaps nothing at any step. A state that follows another fast and holds it
+    /// back (no mass balance: `W` has a positive entry off its diagonal) swaps: that attempt and
+    /// the run's later ones are the pivoting step's.
     ///
     /// Mutations, each red here: `filled` without the fill-in; the swap verdict read as a
     /// singular matrix (the steps shrink); the pivoting step recorded without the swaps.
@@ -934,7 +934,7 @@ mod tests {
                         du[i] = p[0] * u[0] - out + p[1] * (u[before] - u[i]);
                     }
                 } else {
-                    du[0] = k(0.4) * u[1] - p[1] * u[0];
+                    du[0] = -(k(0.4) * u[1]) - p[1] * u[0];
                     du[1] = k(100.0) * p[0] * (u[0] - u[1]);
                     du[2] = p[1] * u[0] * u[0] - k(0.5) * u[2];
                 }
@@ -995,6 +995,77 @@ mod tests {
         eprintln!("worst against the dense solve {worst:.1e}, against differences {fd_gap:.1e}");
         // Measured 1.6e-15 and 9.4e-8.
         assert!(fd_gap < 5e-7, "{fd_gap:.1e}");
+    }
+
+    /// The swapping steps with a moving switch: the steps that locate the crossing are forced to
+    /// one arm, and each has its own swapping twin. Against the dense solve on every lane and in
+    /// the reverse.
+    ///
+    /// Mutations: `MethodBodies::swapping` always the unforced step -> the values differ; no
+    /// rewind before a retaken attempt -> the reverse does.
+    #[test]
+    fn a_step_forced_to_a_switchs_arm_swaps_too() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        use crate::ode::solver::OdeMethod as M;
+        use crate::sens::num::BranchCmp;
+        let lay = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let mut worst = 0.0f64;
+        for method in [M::Rosenbrock23, M::Rodas4, M::Rodas5P] {
+            for thr in [0.9, 0.6, 0.3] {
+                let run = |dense: bool| {
+                    FORCE.with(|f| f.set(true));
+                    crate::sens::linsolve::DENSE_SOLVE.with(|c| c.set(dense));
+                    let _rec = begin();
+                    let (e0, e1) = (Tr::eta(0, 0.1), Tr::eta(1, 0.1));
+                    let k = |c: f64| Tr::from_f64(c);
+                    let p = [k(40.0) * e0.exp(), e1.exp(), k(thr) * e1.exp()];
+                    // At rest against the fast exchange, so that a retaken attempt is accepted.
+                    let u = vec![k(1.0) + k(0.2) * e1, k(1.0) + k(0.2) * e1, k(0.0)];
+                    let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
+                        let (g, wide) = (u[0] - p[2], u.len() > 3);
+                        if !wide {
+                            crate::ode::solver::note_switches(1);
+                        }
+                        let bias = if wide { u[3] } else { k(0.0) };
+                        let r = Tr::select_if(BranchCmp::Gt, g + bias, k(0.0), k(1.0), k(3.0));
+                        du[0] = -(k(0.4) * u[1]) - r * p[1] * u[0];
+                        du[1] = k(100.0) * p[0] * (u[0] - u[1]);
+                        du[2] = p[1] * u[0] * u[0] - k(0.5) * u[2];
+                        if wide {
+                            du[3] = g;
+                        }
+                    };
+                    let opts = OdeSolverOptions {
+                        reltol: 1e-4,
+                        abstol: 1e-6,
+                        method,
+                        ..Default::default()
+                    };
+                    let mut auto = OdeAutoSwitchState::default();
+                    let (h, _) =
+                        Tr::ode_segment(&rhs, &u, (0.0, 3.0), &p, &[3.0], &[], &opts, &mut auto)
+                            .expect("records as a loop call");
+                    let rec = end(Some(h[0].u.iter().map(|x| x.reg()).collect())).expect("records");
+                    crate::sens::linsolve::DENSE_SOLVE.with(|c| c.set(false));
+                    super::super::ode_loop::FORCED_SWAPS.with(|c| c.set(0));
+                    let out = lanes_and_grads(rec, lay, 2);
+                    (out, super::super::ode_loop::FORCED_SWAPS.with(|c| c.get()))
+                };
+                let ((d, _), (b, forced)) = (run(true), run(false));
+                assert!(forced > 0, "{method:?} {thr}: no forced step swapped");
+                for (x, y) in d.0.iter().zip(&b.0) {
+                    assert_eq!(x[0].to_bits(), y[0].to_bits(), "{method:?} {thr}");
+                }
+                let both = d.0.iter().chain(&d.1).flatten();
+                for (x, y) in both.zip(b.0.iter().chain(&b.1).flatten()) {
+                    assert!(x.is_finite() && y.is_finite(), "{method:?} {thr}: {x} vs {y}");
+                    let gap = (x - y).abs() / (1.0 + x.abs());
+                    worst = worst.max(gap); // nan-ok: both finite just above
+                }
+            }
+        }
+        eprintln!("worst forced gap {worst:.1e}");
+        assert!(worst < 1e-12, "{worst:.1e}");
     }
 
     /// A moving switch (`u0`'s rate changes where `u0` crosses a threshold that depends on η1):

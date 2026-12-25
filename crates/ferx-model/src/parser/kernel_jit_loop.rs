@@ -1985,6 +1985,10 @@ impl sol::Stepper<f64> for Lanes {
         self.attempt_mark = Some(self.run.mark());
         let kind = force.map_or(1, |j| 4 + j);
         let swapping = MethodBodies::swapping(kind, self.run.spec.jumps.len() / 2);
+        #[cfg(test)]
+        if self.swaps && kind >= 4 {
+            FORCED_SWAPS.with(|c| c.set(c.get() + 1));
+        }
         self.body(if self.swaps { swapping } else { kind });
         if self.value(|c| self.cl.swaps(c)) {
             self.swaps = true;
@@ -2052,6 +2056,8 @@ impl sol::Stepper<f64> for Lanes {
 thread_local! {
     /// The attempts of this thread's runs that took the step with the row swaps.
     pub(super) static SWAPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The steps forced to a switch's arm that swapped rows.
+    pub(super) static FORCED_SWAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Run a loop call over `kern` (at `kern`'s layout, `l` lanes): `inputs` its inputs' lanes
