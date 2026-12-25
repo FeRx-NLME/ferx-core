@@ -61,8 +61,8 @@ pub struct MethodBodies {
     accept: LoopBody,
     /// The step with switch `k`'s arm forced to its side `pos`, at `2k + pos` (#2649): the
     /// steps that locate a crossing integrate the field on the arm before it throughout.
-    /// Then, for a stepper that solves, each of these steps with the solves' row swaps
-    /// (`linsolve::Pivoting`), [`Self::swapping`].
+    /// Then, for a stepper that solves, the step and these with the value solves' row swaps, and
+    /// where states are coupled again with the blocks' (`linsolve::Swaps`), [`Self::swapping`].
     forced: Vec<LoopBody>,
 }
 
@@ -75,9 +75,13 @@ struct Bodies {
 }
 
 impl MethodBodies {
-    /// Step body `kind` (1, or `4 + j`) with its solves' row swaps, of `n_sw` switches' steps.
-    fn swapping(kind: usize, n_sw: usize) -> usize {
-        4 + 2 * n_sw + if kind == 1 { 0 } else { kind - 3 }
+    /// Step body `kind` (1, or `4 + j`) at `level` of its solves' row swaps (`linsolve::Swaps`),
+    /// of `n_sw` switches' steps.
+    fn swapping(kind: usize, level: usize, n_sw: usize) -> usize {
+        match level {
+            0 => kind,
+            _ => 4 + 2 * n_sw + (level - 1) * (1 + 2 * n_sw) + kind.saturating_sub(3),
+        }
     }
 }
 
@@ -922,11 +926,14 @@ pub(super) fn record_segment(
         let (step, stepped) = body(&after, false, None, &mut caps);
         let mut forced: Vec<Pending> =
             (0..2 * n_sw).map(|jm| body(&after, false, Some(jm), &mut caps).0).collect();
-        if matches!(cl, sol::CarriedLayout::Ros { .. }) && crate::sens::linsolve::pattern_couples(n)
-        {
-            let _swaps = crate::sens::linsolve::Pivoting::set();
-            let steps = std::iter::once(None).chain((0..2 * n_sw).map(Some));
-            forced.extend(steps.map(|jm| body(&after, false, jm, &mut caps).0));
+        if matches!(cl, sol::CarriedLayout::Ros { .. }) {
+            use crate::sens::linsolve::{pattern_couples, Pivoting, Swaps};
+            let blocks = pattern_couples(n).then_some(Swaps::Blocks);
+            for swaps in std::iter::once(Swaps::Value).chain(blocks) {
+                let _swaps = Pivoting::set(swaps);
+                let steps = std::iter::once(None).chain((0..2 * n_sw).map(Some));
+                forced.extend(steps.map(|jm| body(&after, false, jm, &mut caps).0));
+            }
         }
         let (accept, _) = record_body(&stepped, &mut caps, |v| {
             let mut sb = sol::make_step_body::<Tr>(n, m);
@@ -2039,7 +2046,7 @@ impl sol::LaneHook for Hook {
             m,
             cl,
             started: false,
-            swaps: false,
+            swaps: 0,
             cur: 0,
             attempt_mark: None,
         })
@@ -2204,9 +2211,9 @@ struct Lanes {
     cl: sol::CarriedLayout,
     /// Whether the carried state holds a step start for the current `(u, t)`.
     started: bool,
-    /// An attempt's solves had to swap rows: the steps after it are the swapping ones too, not
-    /// each tried without first.
-    swaps: bool,
+    /// Whose rows an attempt's solves had to swap (a level of `linsolve::Swaps`): the steps after it
+    /// start there, not each at none.
+    swaps: usize,
     u_new: Vec<f64>,
     /// Which carried region holds the current state.
     cur: usize,
@@ -2252,22 +2259,26 @@ impl sol::Stepper<f64> for Lanes {
         let force = self.run.st.borrow().force;
         self.attempt_mark = Some(self.run.mark());
         let kind = force.map_or(1, |j| 4 + j);
-        let swapping = MethodBodies::swapping(kind, self.run.spec.bodies.jumps.len() / 2);
+        let n_sw = self.run.spec.bodies.jumps.len() / 2;
         #[cfg(test)]
-        if self.swaps && kind >= 4 {
+        if self.swaps > 0 && kind >= 4 {
             FORCED_SWAPS.with(|c| c.set(c.get() + 1));
         }
-        self.body(if self.swaps { swapping } else { kind });
-        if self.value(|c| self.cl.swaps(c)) {
-            self.swaps = true;
+        self.body(MethodBodies::swapping(kind, self.swaps, n_sw));
+        while self.value(|c| self.cl.swaps(c)) {
+            self.swaps += 1;
             #[cfg(test)]
-            SWAPPED.with(|c| c.set(c.get() + 1));
-            // The step again from where it started, with its solves' row swaps.
+            SWAPPED.with(|c| {
+                let mut n = c.get();
+                n[self.swaps - 1] += 1;
+                c.set(n);
+            });
+            // The step again from where it started, with the next solves' row swaps.
             if let Some(m) = &self.attempt_mark {
                 self.run.rewind(m);
             }
             self.cur = 1 - self.cur;
-            self.body(swapping);
+            self.body(MethodBodies::swapping(kind, self.swaps, n_sw));
         }
         self.started = true;
         self.run.st.borrow_mut().active_cur = self.cur;
@@ -2322,8 +2333,9 @@ impl sol::Stepper<f64> for Lanes {
 
 #[cfg(test)]
 thread_local! {
-    /// The attempts of this thread's runs that took the step with the row swaps.
-    pub(super) static SWAPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The attempts of this thread's runs that went on to the step with the value solves' row swaps,
+    /// and to the one with the blocks'.
+    pub(super) static SWAPPED: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
     /// The steps forced to a switch's arm that swapped rows.
     pub(super) static FORCED_SWAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

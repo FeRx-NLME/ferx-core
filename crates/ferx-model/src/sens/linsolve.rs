@@ -353,8 +353,8 @@ thread_local! {
     /// variables, which no longer say which entries are literal zeros; this does.
     static JAC_PATTERN: std::cell::RefCell<Option<Vec<bool>>> =
         const { std::cell::RefCell::new(None) };
-    /// The solves being recorded swap rows as the values' partial pivoting does ([`Pivoting`]).
-    static PIVOTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whose row swaps the solves being recorded take ([`Pivoting`]).
+    static PIVOTING: std::cell::Cell<Swaps> = const { std::cell::Cell::new(Swaps::None) };
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -380,20 +380,32 @@ impl Drop for JacPattern {
     }
 }
 
-/// Records the solves of its scope with their row swaps: the step a stepper takes where the
-/// one without them says [`LU_SWAPS`].
+/// Whose row swaps a recorded solve takes. A step recorded under one level says [`LU_SWAPS`] where
+/// it needs the next.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Swaps {
+    /// None: the value solve and the blocks' both down the diagonal, on the entries that can fill.
+    None,
+    /// The whole matrix's, which the value solve follows as the value path does; the derivatives'
+    /// solves stay down the diagonal of each block, by whose factors alone they are decided.
+    Value,
+    /// The blocks' too.
+    Blocks,
+}
+
+/// Records the solves of its scope with these row swaps.
 pub struct Pivoting(());
 
 impl Pivoting {
-    pub fn set() -> Pivoting {
-        PIVOTING.with(|p| p.set(true));
+    pub fn set(swaps: Swaps) -> Pivoting {
+        PIVOTING.with(|p| p.set(swaps));
         Pivoting(())
     }
 }
 
 impl Drop for Pivoting {
     fn drop(&mut self) {
-        PIVOTING.with(|p| p.set(false));
+        PIVOTING.with(|p| p.set(Swaps::None));
     }
 }
 
@@ -404,14 +416,19 @@ impl Drop for Pivoting {
 /// `W = I/(γh) − J` of a mass balance needs no swap at any `h`, in any order and in any units
 /// ([`lu_diagonal_host`]), so the pattern of its factors is the model's structure. Where another
 /// model's pivot would move the factorization says so
-/// ([`LU_SWAPS`]) and the driver takes the step recorded with the swaps ([`Pivoting`]).
+/// ([`LU_SWAPS`]) and the driver takes the step recorded with the swaps ([`Swaps::Blocks`]).
 fn down_the_diagonal(n: usize) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     if DENSE_SOLVE.with(|c| c.get()) {
         return false;
     }
-    !PIVOTING.with(|p| p.get())
+    PIVOTING.with(|p| p.get()) != Swaps::Blocks
         && JAC_PATTERN.with(|p| p.borrow().as_ref().is_some_and(|p| p.len() == n * n))
+}
+
+/// Whether the value solve too runs down the diagonal, no row of the whole matrix swapped.
+fn none_swapped(n: usize) -> bool {
+    down_the_diagonal(n) && PIVOTING.with(|p| p.get()) == Swaps::None
 }
 
 /// Whether the held pattern couples states both ways: only a block of two or more can swap.
@@ -653,6 +670,12 @@ pub fn lu_factor_flag_g<T: PkNum>(m: &mut [T], piv: &mut [T], n: usize) -> T {
     // Each block's factorization, the identity where `m` or the block is singular; the verdict
     // is the matrix's and every block's.
     let mut ok = ok;
+    if none_swapped(n) {
+        for c in 0..n {
+            let here = T::from_f64(c as f64);
+            ok = T::select_if(Eq, piv[c], here, ok, T::from_f64(LU_SWAPS));
+        }
+    }
     for b in &blocks {
         let k = b.len();
         let out = block_host(&m[..n * n], n, b);
@@ -734,7 +757,13 @@ fn lu_solve_recorded<T: PkNum>(piv: &[T], n: usize, b: &mut [T]) {
     let (pv, lu, a) = (&piv[..n], &piv[n..n + n * n], &piv[n + n * n..n + 2 * n * n]);
     let blocks = scc_blocks(a, n);
     let mut x0: Vec<T> = b.iter().map(|v| v.value_only()).collect();
-    lu_substitute(lu, pv, n, &mut x0);
+    if none_swapped(n) {
+        // No row was swapped ([`lu_factor_flag_g`]): the same operations on the entries the
+        // elimination can fill, the others exact zeros.
+        substitute_filled(lu, &filled(a, n, &(0..n).collect::<Vec<_>>()), &mut x0);
+    } else {
+        lu_substitute(lu, pv, n, &mut x0);
+    }
     // Refinement against the value factorization makes one more derivative order exact per
     // step; the reverse holds that factorization fixed, so it needs one step past the
     // forward's order. Step `k` is gated at order `k` (`RecHooks::order_gate`): a compiled
@@ -1327,5 +1356,37 @@ pub mod tests {
         let mut piv = vec![0.0; 2];
         assert!(!lu_factor_in_place_g::<f64>(&mut m, &mut piv, 2));
         assert!(solve_linear_system_g::<f64>(&a, &[1.0, 1.0], 2).is_none());
+    }
+
+    /// An infinite entry is singular wherever it stands, on the diagonal or off it: as a pivot it
+    /// made every solution zero, which a stepper takes for a system at rest. Both eliminations.
+    /// Mutation: a tolerance relative to what the elimination takes off a pivot.
+    #[test]
+    fn an_infinite_entry_is_singular() {
+        let w = [2.0, -0.5, -0.1, -0.3, 3.0, -0.2, -0.4, -0.6, 4.0];
+        for at in 0..9 {
+            for x in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+                let mut a = w;
+                a[at] = x;
+                let (mut m, mut piv) = (a, [0.0; 3]);
+                assert!(!lu_factor_in_place_g::<f64>(&mut m, &mut piv, 3), "{a:?}");
+                let mut out = Vec::new();
+                lu_diagonal_host(&a.iter().copied().chain([3.0]).collect::<Vec<_>>(), &mut out);
+                assert_eq!(out[0], 0.0, "{a:?}");
+            }
+            // A state alone in its row and column: no elimination meets the entry.
+            let mut a = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+            a[at] = f64::INFINITY;
+            assert!(solve_linear_system_g(&a, &[1.0; 3], 3).is_none(), "{a:?}");
+        }
+    }
+
+    /// `1 − 1` to rounding is no pivot: the steady state of a state that never leaves came out as
+    /// 1e18 from a tolerance that saw no number near one in its row. Mutation: as above.
+    #[test]
+    fn a_pivot_of_rounding_is_singular() {
+        for a in [[1.1e-16, 0.0, 0.7, 0.4], [0.7, 0.4, 1.1e-16, 0.0], [0.4, 0.7, 0.0, 1.1e-16]] {
+            assert!(solve_linear_system_g(&a, &[1.0, 1.0], 2).is_none(), "{a:?}");
+        }
     }
 }

@@ -1013,7 +1013,7 @@ mod tests {
             end(Some(hard[0].u.iter().map(|x| x.reg()).collect())).expect("records")
         };
         let first = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
-        let swapped = || super::super::ode_loop::SWAPPED.with(|c| c.replace(0));
+        let swapped = || super::super::ode_loop::SWAPPED.with(|c| c.replace([0; 2]));
         let (mut worst, mut fd_gap) = (0.0f64, 0.0f64);
         for m in [M::Rosenbrock23, M::Rodas4, M::Rodas5P] {
             for hub in [true, false] {
@@ -1026,8 +1026,8 @@ mod tests {
                         (lanes_and_grads(rec, lay, 2), swapped())
                     };
                     let ((d, none), (b, some)) = (run(true), run(false));
-                    assert_eq!(none, 0, "the dense step swaps in its own solve");
-                    assert_eq!(some > 0, !hub, "{m:?} hub {hub}: {some} attempts swapped");
+                    assert_eq!(none, [0; 2], "the dense step swaps in its own solve");
+                    assert_eq!(some.map(|n| n > 0), [!hub; 2], "{m:?} hub {hub}: {some:?} swapped");
                     // The values, and so the steps, are the dense solve's to the bit.
                     for (x, y) in d.0.iter().zip(&b.0) {
                         assert_eq!(x[0].to_bits(), y[0].to_bits(), "{m:?} hub {hub}");
@@ -1060,6 +1060,70 @@ mod tests {
         eprintln!("worst against the dense solve {worst:.1e}, against differences {fd_gap:.1e}");
         // Measured 1.6e-15 and 9.4e-8.
         assert!(fd_gap < 5e-7, "{fd_gap:.1e}");
+    }
+
+    /// The derivatives' solves swap rows where a block of states that depend on each other does,
+    /// not where the whole matrix does: against the step recorded with the whole matrix's swaps
+    /// from the start, every value, lane and adjoint to the bit. Either two compartments exchange by
+    /// their concentrations, the second a small volume (one block, regular down its diagonal, where
+    /// partial pivoting takes the larger entry below it), or a state feeds a pair faster than it
+    /// is lost (a block of its own, with nothing to swap with).
+    ///
+    /// Mutation, red here: the blocks' swaps taken with the whole matrix's.
+    #[test]
+    fn a_swap_of_the_whole_matrix_leaves_the_blocks_solves() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        use crate::ode::solver::OdeMethod as M;
+        use crate::sens::linsolve::{Pivoting, Swaps};
+        let first = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let run = |method: M, feeds: bool, lay: Layout, from: Swaps| {
+            FORCE.with(|f| f.set(true));
+            let level = Pivoting::set(from);
+            let _rec = begin();
+            let (e0, e1) = (Tr::eta(0, 0.1), Tr::eta(1, -0.2));
+            let k = |c: f64| Tr::from_f64(c);
+            let p = [k(30.0) * e0.exp(), k(3.0) * e1.exp()];
+            let u = [k(1.0) + k(0.2) * e1, k(0.5), k(0.1)];
+            let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
+                du[0] = -(p[1] * u[0]) / (k(1.0) + u[0]);
+                if feeds {
+                    du[1] = k(30.0) * p[0] * u[0] - p[1] * u[1] + k(0.3) * u[2];
+                    du[2] = k(0.2) * u[1] - p[1] * u[2];
+                } else {
+                    du[0] = du[0] - p[1] * (u[0] - u[1]);
+                    du[1] = k(30.0) * p[0] * (u[0] - u[1]);
+                    du[2] = p[1] * u[0] * u[0] - k(0.5) * u[2];
+                }
+            };
+            let opts =
+                OdeSolverOptions { reltol: 1e-4, abstol: 1e-6, method, ..Default::default() };
+            let mut auto = OdeAutoSwitchState::default();
+            let (h, _) = Tr::ode_segment(&rhs, &u, (0.0, 2.0), &p, &[2.0], &[], &opts, &mut auto)
+                .expect("records as a loop call");
+            let rec = end(Some(h[0].u.iter().map(|x| x.reg()).collect())).expect("records");
+            drop(level);
+            super::super::ode_loop::SWAPPED.with(|c| c.set([0; 2]));
+            let out = lanes_and_grads(rec, lay, 2);
+            (out, super::super::ode_loop::SWAPPED.with(|c| c.get()))
+        };
+        for method in [M::Rosenbrock23, M::Rodas4, M::Rodas5P] {
+            for feeds in [false, true] {
+                for lay in [first, Layout { m: 3, ..first }] {
+                    let at = format!("{method:?} feeds {feeds}");
+                    let (want, none) = run(method, feeds, lay, Swaps::Value);
+                    let (got, some) = run(method, feeds, lay, Swaps::None);
+                    assert_eq!(none, [0; 2], "{at}: a block swaps");
+                    assert!(some[0] > 0 && some[1] == 0, "{at}: {some:?} swapped");
+                    let all = |(l, g): &(Vec<Vec<f64>>, Vec<Vec<f64>>)| {
+                        l.iter().chain(g).flatten().copied().collect::<Vec<f64>>()
+                    };
+                    for (x, y) in all(&want).iter().zip(&all(&got)) {
+                        assert!(x.is_finite(), "{at}");
+                        assert_eq!(x.to_bits(), y.to_bits(), "{at}: {x} vs {y}");
+                    }
+                }
+            }
+        }
     }
 
     /// The swapping steps with a moving switch: the steps that locate the crossing are forced to
