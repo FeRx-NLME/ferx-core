@@ -803,12 +803,19 @@ mod tests {
     fn lanes_and_grads(
         rec: Recording, lay: Layout, n_eta: usize,
     ) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+        lanes_and_grads_at(rec, lay, n_eta, &vec![0.1; n_eta])
+    }
+
+    /// [`lanes_and_grads`] at the η given.
+    fn lanes_and_grads_at(
+        rec: Recording, lay: Layout, n_eta: usize, eta: &[f64],
+    ) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
         let n_out = rec.outs.len();
         let plan = rec.plan(lay, n_eta, 0).expect("plans");
         let l = lay.lanes();
         let mut u = vec![0.0; n_eta * l];
         for k in 0..n_eta {
-            u[k * l] = 0.1;
+            u[k * l] = eta[k];
             u[k * l + 1 + k] = 1.0;
         }
         let fwd = plan.forward_kept(lay, &u, &[]).expect("runs");
@@ -892,6 +899,102 @@ mod tests {
         }
         eprintln!("block vs dense worst relative lane difference {worst:e}");
         assert!(worst < 1e-12, "{worst:e}");
+    }
+
+    /// A stiff step's solves down the diagonal (`linsolve::least_fill`) against the dense
+    /// elimination with its row swaps, on every lane and in the reverse, and the first
+    /// derivatives against differences of the values. A hub exchanging with four tissues that
+    /// feed each other in a ring (its factors fill in, and the declared order, hub first, fills
+    /// them whole) swaps nothing at any step. A state that follows another fast, `W`'s largest
+    /// entry then off the diagonal, swaps: that attempt and the run's later ones are the
+    /// pivoting step's.
+    ///
+    /// Mutations, each red here: `filled` without the fill-in; the swap verdict read as a
+    /// singular matrix (the steps shrink); the pivoting step recorded without the swaps.
+    #[test]
+    fn a_stiff_solve_down_the_diagonal_is_the_pivoting_one() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        use crate::ode::solver::OdeMethod as M;
+        let record = |method: M, hub: bool, at: [f64; 2], reltol: f64| {
+            FORCE.with(|f| f.set(true));
+            let _rec = begin();
+            let (e0, e1) = (Tr::eta(0, at[0]), Tr::eta(1, at[1]));
+            let k = |c: f64| Tr::from_f64(c);
+            let p = [k(40.0) * e0.exp(), k(3.0) * e1.exp()];
+            let n = if hub { 5 } else { 3 };
+            let mut u = vec![k(0.0); n];
+            u[0] = k(1.0) + k(0.2) * e1;
+            let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
+                if hub {
+                    du[0] = -(k(4.0) * p[0] * u[0]) - k(0.3) * u[0] / (k(1.0) + u[0]);
+                    for i in 1..5 {
+                        let out = p[0] * u[i] * k(1.0 / i as f64);
+                        du[0] = du[0] + out;
+                        let before = if i == 1 { 4 } else { i - 1 };
+                        du[i] = p[0] * u[0] - out + p[1] * (u[before] - u[i]);
+                    }
+                } else {
+                    du[0] = k(0.4) * u[1] - p[1] * u[0];
+                    du[1] = k(100.0) * p[0] * (u[0] - u[1]);
+                    du[2] = p[1] * u[0] * u[0] - k(0.5) * u[2];
+                }
+            };
+            let opts =
+                OdeSolverOptions { reltol, abstol: 1e-2 * reltol, method, ..Default::default() };
+            let mut auto = OdeAutoSwitchState::default();
+            let (hard, _) =
+                Tr::ode_segment(&rhs, &u, (0.0, 2.0), &p, &[2.0], &[], &opts, &mut auto)
+                    .expect("records as a loop call");
+            end(Some(hard[0].u.iter().map(|x| x.reg()).collect())).expect("records")
+        };
+        let first = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let swapped = || super::super::ode_loop::SWAPPED.with(|c| c.replace(0));
+        let (mut worst, mut fd_gap) = (0.0f64, 0.0f64);
+        for m in [M::Rosenbrock23, M::Rodas4, M::Rodas5P] {
+            for hub in [true, false] {
+                for lay in [first, Layout { m: 3, ..first }] {
+                    let run = |dense: bool| {
+                        crate::sens::linsolve::DENSE_SOLVE.with(|c| c.set(dense));
+                        let rec = record(m, hub, [0.1, 0.1], 1e-4);
+                        crate::sens::linsolve::DENSE_SOLVE.with(|c| c.set(false));
+                        swapped();
+                        (lanes_and_grads(rec, lay, 2), swapped())
+                    };
+                    let ((d, none), (b, some)) = (run(true), run(false));
+                    assert_eq!(none, 0, "the dense step swaps in its own solve");
+                    assert_eq!(some > 0, !hub, "{m:?} hub {hub}: {some} attempts swapped");
+                    // The values, and so the steps, are the dense solve's to the bit.
+                    for (x, y) in d.0.iter().zip(&b.0) {
+                        assert_eq!(x[0].to_bits(), y[0].to_bits(), "{m:?} hub {hub}");
+                    }
+                    let both = d.0.iter().chain(&d.1).flatten();
+                    for (x, y) in both.zip(b.0.iter().chain(&b.1).flatten()) {
+                        assert!(x.is_finite() && y.is_finite(), "{m:?} hub {hub}: {x} vs {y}");
+                        let gap = (x - y).abs() / (1.0 + x.abs());
+                        worst = worst.max(gap); // nan-ok: both finite just above
+                        assert!(gap < 1e-13, "{m:?} hub {hub} {lay:?}: {x} vs {y}");
+                    }
+                }
+                let h = 1e-4;
+                let at = |e: [f64; 2]| lanes_and_grads_at(record(m, hub, e, 1e-9), first, 2, &e).0;
+                let mid = at([0.1, 0.1]);
+                for k in 0..2 {
+                    let step = |s: f64| {
+                        let mut e = [0.1, 0.1];
+                        e[k] += s * h;
+                        at(e)
+                    };
+                    for (o, (a, b)) in step(1.0).iter().zip(&step(-1.0)).enumerate() {
+                        let (got, want) = (mid[o][1 + k], (a[0] - b[0]) / (2.0 * h));
+                        assert!(got.is_finite() && want.is_finite(), "{m:?} hub {hub} {o},{k}");
+                        fd_gap = fd_gap.max((got - want).abs()); // nan-ok: both finite just above
+                    }
+                }
+            }
+        }
+        eprintln!("worst against the dense solve {worst:.1e}, against differences {fd_gap:.1e}");
+        // Measured 1.6e-15 and 9.4e-8.
+        assert!(fd_gap < 5e-7, "{fd_gap:.1e}");
     }
 
     /// A moving switch (`u0`'s rate changes where `u0` crosses a threshold that depends on η1):
