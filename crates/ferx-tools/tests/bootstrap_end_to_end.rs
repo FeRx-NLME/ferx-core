@@ -204,8 +204,11 @@ fn a_replicate_that_railed_still_gets_a_delta_ofv() {
 fn the_flat_parameter_vector_round_trips_through_a_real_model() {
     // `--update-inits` and `--dofv` both rebuild `ModelParameters` from the flat
     // vector rather than from a `FitResult`. Evaluating the rebuilt parameters
-    // must give back exactly the OFV they came from — the Δofv of a fit against
-    // itself is 0, which is the `--dofv` sanity check.
+    // must give back the OFV they came from: the Δofv of a fit against itself is 0,
+    // the `--dofv` sanity check. Not to the bit: each evaluation packs the positive
+    // parameters to the log scale and back. With the portable math library (#1688) a second
+    // `exp(ln(x))` moves the last bit of 0.3% of values (about one in a million with Apple's);
+    // a third moved none of 4 million. Measured Δ 2.9e-12 (macOS arm64 and Linux x86_64).
     let p = prepared();
     let options = eval_options(&p.parsed.fit_options);
 
@@ -214,12 +217,8 @@ fn the_flat_parameter_vector_round_trips_through_a_real_model() {
     let rebuilt = params_from_estimates(&p.init_params, &flat);
     let again = fit(&p.parsed.model, &p.population, &rebuilt, &options).expect("re-eval");
 
-    assert_eq!(
-        again.ofv.to_bits(),
-        evaluated.ofv.to_bits(),
-        "delta-ofv against the same parameters must be exactly 0, got {}",
-        again.ofv - evaluated.ofv
-    );
+    let delta = again.ofv - evaluated.ofv;
+    assert!(delta.abs() < 1e-10, "delta-ofv against the same parameters must be 0, got {delta:e}");
 }
 
 #[test]
