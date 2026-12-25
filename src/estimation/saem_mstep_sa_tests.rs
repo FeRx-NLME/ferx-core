@@ -807,7 +807,7 @@ fn the_mu_shift_keeps_phi_at_a_bound() {
                 bounds,
                 packs_log,
                 additive,
-                gamma,
+                gamma * eta_mean,
                 &mut etas,
                 &mut draws,
                 0,

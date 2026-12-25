@@ -850,6 +850,25 @@ impl CovariateMuGroup<'_> {
             .collect()
     }
 
+    /// Into `rest`, per member's η, its mean over the subjects at `theta_new`, `etas` being
+    /// those at `theta_old` and every `φ_i` held. A plain mu-referenced θ steps against this mean
+    /// ([`ShiftClass::mean`](super::mu_shift::ShiftClass::mean)): the group's own step is what
+    /// moves its η, so the mean before it is not what the plain θ will be beside. For a group
+    /// that skipped its step, `theta_new = theta_old`.
+    pub fn mean_left(
+        &self, theta_old: &[f64], theta_new: &[f64], population: &Population, etas: &[Vec<f64>],
+        rest: &mut [f64],
+    ) {
+        let deltas = self.recentre_deltas(theta_old, theta_new, population);
+        for (member, delta) in self.members.iter().zip(&deltas) {
+            let left = etas
+                .iter()
+                .zip(delta)
+                .map(|(eta, &d)| eta[member.eta_idx] - if d.is_finite() { d } else { 0.0 });
+            rest[member.eta_idx] = left.sum::<f64>() / etas.len() as f64;
+        }
+    }
+
     /// Apply [`Self::recentre_deltas`] to `eta`, one of subject `i`'s eta
     /// vectors (SAEM: the chain state and every extra draw; IMP: the proposal
     /// mean), and say whether any coordinate moved. The one place this

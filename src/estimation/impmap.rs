@@ -57,12 +57,13 @@ use crate::estimation::mstep_newton::{
     finite_value, fold_value_grad_info, newton_solve, nlopt_value_and_grad, NewtonTally,
     ValueGradInfo,
 };
+use crate::estimation::mu_shift::{joint_mu_shift, ShiftClass};
 use crate::estimation::outer_optimizer::{pop_nll, OuterResult};
 use crate::estimation::parameterization::{compute_mu_k, pack_params, EmPacking};
 use crate::estimation::pred_memo::{memoized, EvalMemo, MemoSlot, PredMemo};
 use crate::estimation::saem::{
     classify_mixture_mu_ref_pairs, classify_mu_ref_pairs, floor_omega_diagonal, fold_nll_grad,
-    get_mixture_mu_ref_pairs, mixture_mu_ref_means, mstep_budget, mstep_initial_step,
+    get_mixture_mu_ref_pairs, mixture_mu_shifts, mstep_budget, mstep_initial_step,
     mu_ref_pairs_for_cov_groups, MixtureMuRefPairs, MuRefPairs, MSTEP_FTOL_ABS, MSTEP_FTOL_REL,
 };
 use crate::pk::event_driven::EventSchedule;
@@ -1801,6 +1802,9 @@ fn run_mcem(
     // loop — silence here reads as a converged estimate of a theta that never
     // left its initial value (#918 review).
     let mut cov_group_skipped = vec![0usize; cov_mu_groups.len()];
+    // Per η of a group, the mean its last solve left (`ShiftClass::mean`): zero under a group
+    // with a free intercept.
+    let mut group_eta_rest = vec![0.0f64; n_eta];
 
     // The lowest −2 log L any iteration reached, for `fit()`'s rise check (#2652).
     let mut lowest_iteration_objective: Option<f64> = None;
@@ -2417,15 +2421,26 @@ fn run_mcem(
             // The shift actually applied per η (after the bound clamp), for the
             // IMP proposal recentre below.
             let mut applied = vec![0.0f64; n_eta];
-            for &(t, e) in &mu_ref_pairs {
-                // Weak-IIV mu-ref θ were already updated by the weighted M-step;
-                // their η-mean shift is ≈ 0 and uninformative — skip it.
-                if weak_mu_ref.contains(&t) {
-                    continue;
+            // Weak-IIV mu-ref θ were already updated by the weighted M-step;
+            // their η-mean shift is ≈ 0 and uninformative — they hold.
+            let (mut means, mut theta) = (vec![None; n_theta], vec![None; n_eta]);
+            for &(t, e) in mu_ref_pairs.iter().filter(|p| !weak_mu_ref.contains(&p.0)) {
+                (means[t], theta[e]) = (Some(eta_bar[e]), Some(t));
+            }
+            let room: Vec<(f64, f64)> = (0..n_theta)
+                .map(|t| (log_theta_lower[t] - log_theta[t], log_theta_upper[t] - log_theta[t]))
+                .collect();
+            for (group, _) in cov_mu_groups.iter().zip(&group_can_step).filter(|(_, &can)| can) {
+                for m in &group.members {
+                    eta_bar[m.eta_idx] = group_eta_rest[m.eta_idx];
                 }
+            }
+            let class = ShiftClass { weight: 1.0, mean: eta_bar, omega: &omega_mat, theta };
+            let steps = joint_mu_shift(&[class], means, &room);
+            for &(t, e) in &mu_ref_pairs {
+                let Some(step) = steps[t] else { continue };
                 let before = log_theta[t];
-                log_theta[t] =
-                    (log_theta[t] + eta_bar[e]).clamp(log_theta_lower[t], log_theta_upper[t]);
+                log_theta[t] = (log_theta[t] + step).clamp(log_theta_lower[t], log_theta_upper[t]);
                 applied[e] = log_theta[t] - before;
             }
             // Keep φ fixed across the shift (#1365); see `shift_draws`. The
@@ -2518,6 +2533,13 @@ fn run_mcem(
                 } else {
                     group.solve_exact(population, &input)
                 };
+                group.mean_left(
+                    &theta_now,
+                    solved.as_ref().unwrap_or(&theta_now),
+                    population,
+                    &eta_means,
+                    &mut group_eta_rest,
+                );
                 // `can_step` cleared this group before the pin, so a `None`
                 // here means the solve became inadmissible partway — the
                 // thetas are pinned and nothing else will move them this
@@ -3537,22 +3559,17 @@ fn run_mcem_mixture(
         //
         // Both inputs (`pmix`, `draws_by_class`) come from the E-step above, so
         // these are the same means the shift used when it ran after the M-step.
-        let mut mu_ref_shift: Vec<Option<f64>> = vec![None; n_theta];
-        for pair in &mix_mu_ref_pairs {
-            let eta_idx = pair.eta_idx;
-            let means = mixture_mu_ref_means(n_theta, &pair.theta_idx, &pmix, |i, c| {
-                draws_by_class[c][i].mean[eta_idx]
-            });
-            for (t, mean_eta) in means.iter().enumerate() {
-                let Some(mean_eta) = mean_eta else { continue };
-                if init_params.theta_fixed.get(t).copied().unwrap_or(false) {
-                    continue;
-                }
-                // `get_mixture_mu_ref_pairs` guarantees each θ is claimed by at
-                // most one pair, so this never overwrites another η's shift.
-                mu_ref_shift[t] = Some(*mean_eta);
-            }
-        }
+        let room: Vec<(f64, f64)> = (0..n_theta)
+            .map(|t| (log_theta_lower[t] - log_theta[t], log_theta_upper[t] - log_theta[t]))
+            .collect();
+        let mu_ref_shift = mixture_mu_shifts(
+            &mix_mu_ref_pairs,
+            &init_params.theta_fixed,
+            &pmix,
+            |i, c| draws_by_class[c][i].mean.as_slice(),
+            &vec![&omega_mat; draws_by_class.len()],
+            &room,
+        );
         // Pin the class-aware mu-ref θ the shift can move: it is their sole owner,
         // so NLopt optimizes only σ and the remaining θ (#996).
         let (pin_now, unpinned) = split_mu_ref_pins(&mu_ref_pinned, &mu_ref_shift);
