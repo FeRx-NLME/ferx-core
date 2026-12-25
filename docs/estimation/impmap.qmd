@@ -88,9 +88,7 @@ Each MCEM iteration, at the current parameters θ⁽ᵗ⁾, Ω⁽ᵗ⁾, σ⁽�
      $\log\theta \mathrel{+}= \tfrac1N\sum_i \sum_k \tilde w_{ik}\,\eta_{ik}$.
      Re-MAPing at the new θ drives the mean random effect toward zero, so this
      fixed-point iteration resolves the θ–η confounding that would otherwise
-     inflate Ω. Beside a correlated random effect whose own typical value is held
-     (`FIX`, on a bound, or not mu-referenced) the step is the joint one
-     [SAEM takes](saem.qmd#saem-mstep-closed-form).
+     inflate Ω.
    - **θ** (non-mu-ref) and **σ**: maximize the importance-weighted observation
      likelihood $\sum_i \sum_k \tilde w_{ik}\log p(y_i\mid\eta_{ik},\theta,\sigma)$
      with a derivative-free NLopt BOBYQA step
