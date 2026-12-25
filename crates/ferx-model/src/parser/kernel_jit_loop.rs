@@ -2509,6 +2509,7 @@ fn run_loop_g(
         *dst = src;
     }
     let nh = st.hard.len();
+    debug_assert_eq!(out.len(), nh + st.soft.len(), "a call writes all its results");
     out[..nh].copy_from_slice(&st.hard);
     out[nh..nh + st.soft.len()].copy_from_slice(&st.soft);
     if let (Some(io), Some(r)) = (rows, run.rows.as_ref()) {

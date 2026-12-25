@@ -5853,15 +5853,25 @@ fn add_slots(src: &[f64], slots: &[u32], l: usize, buf: &mut [f64]) {
     }
 }
 
-/// Write `src` (the lanes of `slots`, `l` each, in order) to the slots in `buf`: a run of
-/// consecutive slots as one copy ([`gather_slots`]'s inverse).
-fn scatter_slots(src: &[f64], slots: &[u32], l: usize, buf: &mut [f64]) {
-    let mut k = 0;
-    while k < slots.len() {
-        let (s, e) = (slots[k] as usize, run_end(slots, k));
-        buf[s * l..(s + e - k) * l].copy_from_slice(&src[k * l..e * l]);
-        k = e;
+/// The lanes of `slots` in order, in `buf` itself where they are one run, else copied to `tmp`.
+fn read_slots<'a>(buf: &'a [f64], slots: &[u32], l: usize, tmp: &'a mut Vec<f64>) -> &'a [f64] {
+    match slots.first() {
+        Some(&s) if run_end(slots, 0) == slots.len() => &buf[s as usize * l..][..slots.len() * l],
+        _ => {
+            tmp.clear();
+            gather_slots(buf, slots, l, tmp);
+            tmp
+        }
     }
+}
+
+/// `buf` up to a call's results and those: a plan numbers a call's results next to each other and
+/// after everything the call can read.
+fn call_slots<'a>(buf: &'a mut [f64], outs: &[u32], l: usize) -> (&'a [f64], &'a mut [f64]) {
+    debug_assert!(outs.is_empty() || run_end(outs, 0) == outs.len());
+    let at = outs.first().map_or(buf.len(), |&o| o as usize * l);
+    let (read, out) = buf.split_at_mut(at);
+    (read, &mut out[..outs.len() * l])
 }
 
 /// The end of the run of consecutive slots starting at `slots[k]`.
@@ -6322,19 +6332,15 @@ impl Plan {
                 ) => {
                     #[cfg(any(test, feature = "test-support"))]
                     CALLS_RUN.with(|n| n.set(n.get() + 1));
-                    let mut inputs = Buf::new(0);
-                    gather_slots(buf, args, l, &mut inputs.0);
-                    let mut out = Buf::new(outs.len() * l);
+                    let mut tmp = Buf::new(0);
+                    let (read, out) = call_slots(buf, outs, l);
+                    let inputs = read_slots(read, args, l, &mut tmp.0);
                     let mut flog = None;
                     let want = logs.is_some();
                     let ok = match k {
-                        Kern::Fixed(f) => {
-                            f.run(layout, &inputs, &mut out, want.then_some(&mut flog))
-                        }
-                        Kern::Repeat(r) => {
-                            r.run(layout, &inputs, &mut out, want.then_some(&mut flog))
-                        }
-                        Kern::Mat(m) => m.run(layout, &inputs, &mut out),
+                        Kern::Fixed(f) => f.run(layout, inputs, out, want.then_some(&mut flog)),
+                        Kern::Repeat(r) => r.run(layout, inputs, out, want.then_some(&mut flog)),
+                        Kern::Mat(m) => m.run(layout, inputs, out),
                         _ => false,
                     };
                     if !ok {
@@ -6343,14 +6349,13 @@ impl Plan {
                     if let Some(lg) = logs.as_deref_mut() {
                         lg.push(CallLog::Fixed(flog));
                     }
-                    scatter_slots(&out, outs, l, buf);
                 }
                 (Call::Loop { spec: CallKind::Ode(spec), args, outs }, Kern::Loop(lk)) => {
                     #[cfg(any(test, feature = "test-support"))]
                     CALLS_RUN.with(|n| n.set(n.get() + 1));
-                    let mut inputs = take(0);
-                    gather_slots(buf, args, l, &mut inputs);
-                    let mut out = take(outs.len() * l);
+                    let mut tmp = Buf::new(0);
+                    let (read, out) = call_slots(buf, outs, l);
+                    let inputs = read_slots(read, args, l, &mut tmp.0);
                     let want = logs.is_some();
                     let mut log =
                         if want { ode_loop::Log::take() } else { ode_loop::Log::default() };
@@ -6358,14 +6363,12 @@ impl Plan {
                         spec,
                         lk,
                         l,
-                        &inputs,
-                        &mut out,
+                        inputs,
+                        out,
                         &mut auto,
                         want.then_some(&mut log),
                     );
-                    give(inputs);
                     if !ok {
-                        give(out);
                         return None;
                     }
                     if want && reach::enabled() {
@@ -6374,8 +6377,6 @@ impl Plan {
                     if let Some(lg) = logs.as_deref_mut() {
                         lg.push(CallLog::Ode(log));
                     }
-                    scatter_slots(&out, outs, l, buf);
-                    give(out);
                 }
                 _ => return None,
             }
@@ -7479,12 +7480,16 @@ impl Plan {
                         k @ (Kern::Loop(_) | Kern::Fixed(_) | Kern::Repeat(_) | Kern::Mat(_)),
                     ) if li > 0 => {
                         li -= 1;
-                        let mut inputs = take(0);
-                        gather_slots(buf, args, l, &mut inputs);
-                        let mut out_adj = take(0);
-                        for sd in 0..seeds {
-                            gather_slots(&adj[sd * need..(sd + 1) * need], outs, l, &mut out_adj);
-                        }
+                        let (mut tmp, mut bars) = (Buf::new(0), Buf::new(0));
+                        let inputs = read_slots(buf, args, l, &mut tmp.0);
+                        let out_adj = if seeds == 1 {
+                            read_slots(&adj[..need], outs, l, &mut bars.0)
+                        } else {
+                            for a in adj.chunks_exact(need) {
+                                gather_slots(a, outs, l, &mut bars.0);
+                            }
+                            &bars[..]
+                        };
                         let mut in_adj = take(seeds * args.len() * l);
                         // One sweep of a call that is not an ODE run.
                         let sub = |sweep: Sweep,
@@ -7501,30 +7506,24 @@ impl Plan {
                                     CallLog::Fixed(Some(fl)),
                                 ) => rp.run_rev(layout, sweep, fl, seeds, out_adj, in_adj),
                                 (CallKind::Mat(_), Kern::Mat(m), CallLog::Fixed(_)) => {
-                                    let mut x = take(0);
-                                    gather_slots(buf, outs, l, &mut x);
-                                    let ok = m.run_rev(
-                                        layout, sweep, &inputs, &x, seeds, out_adj, in_adj,
-                                    );
-                                    give(x);
-                                    ok
+                                    let mut tmp = Buf::new(0);
+                                    let x = read_slots(buf, outs, l, &mut tmp.0);
+                                    m.run_rev(layout, sweep, inputs, x, seeds, out_adj, in_adj)
                                 }
                                 _ => false,
                             }
                         };
                         let ok = match (spec, k, &f.logs[li]) {
                             (CallKind::Ode(spec), Kern::Loop(rk), CallLog::Ode(lg)) => {
-                                ode_loop::run_loop_rev(spec, rk, lg, seeds, &out_adj, &mut in_adj)
+                                ode_loop::run_loop_rev(spec, rk, lg, seeds, out_adj, &mut in_adj)
                             }
                             _ if sweep == Sweep::Gradient => {
                                 let (o1, o2) = out_adj.split_at(out_adj.len() / 2);
                                 let (i1, i2) = in_adj.split_at_mut(args.len() * l);
                                 sub(Sweep::Reverse, 1, o1, i1) && sub(Sweep::Curvature, 1, o2, i2)
                             }
-                            _ => sub(sweep, seeds, &out_adj, &mut in_adj),
+                            _ => sub(sweep, seeds, out_adj, &mut in_adj),
                         };
-                        give(inputs);
-                        give(out_adj);
                         if !ok {
                             give(in_adj);
                             return false;
