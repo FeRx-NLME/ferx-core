@@ -7370,14 +7370,10 @@ impl Plan {
         let l = layout.lanes();
         let hl = f.layout.lanes();
         let need = self.n_slots * l;
-        // The forward at `layout`: the kept one, its trailing lanes dropped when it is wider.
-        let mut buf = if hl == l {
-            let mut b = take(f.buf.len());
-            b.copy_from_slice(&f.buf);
-            b
-        } else {
-            compact(&f.buf, hl, l)
-        };
+        // The forward at `layout`: the kept one, its trailing lanes dropped when it is wider. A
+        // reverse only reads it.
+        let narrow = (hl != l).then(|| compact(&f.buf, hl, l));
+        let buf: &[f64] = narrow.as_deref().unwrap_or(&f.buf);
         // The adjoint buffer, out of its thread-local for the sweep: a call's own sub-plans
         // (`fixed`) run their reverses inside this one.
         let mut a = ADJ.with(|c| std::mem::take(&mut *c.borrow_mut()));
@@ -7401,7 +7397,7 @@ impl Plan {
                         k.doubled(idx, self.n_slots as u32, &mut table);
                         at -= k.tape[0];
                         let from = match k.tape[0] {
-                            0 => buf.as_mut_ptr(),
+                            0 => buf.as_ptr() as *mut f64,
                             n => f.tape[at..at + n].as_ptr() as *mut f64,
                         };
                         // SAFETY: as below, the second block's slots `n_slots` on: `adj` holds
@@ -7429,11 +7425,11 @@ impl Plan {
                         );
                         at -= k.tape[0];
                         let from = match k.tape[0] {
-                            0 => buf.as_mut_ptr(),
+                            0 => buf.as_ptr() as *mut f64,
                             n => f.tape[at..at + n].as_ptr() as *mut f64,
                         };
                         // SAFETY: as `forward_into`; each seed's `adj` block is laid out like
-                        // `buf`. A reverse from the tape only reads it.
+                        // `buf`. A reverse writes adjoints alone, never what it reads from.
                         unsafe {
                             k.call_seeds(
                                 from,
@@ -7451,7 +7447,7 @@ impl Plan {
                     ) if li > 0 => {
                         li -= 1;
                         let mut inputs = take(0);
-                        gather_slots(&buf, args, l, &mut inputs);
+                        gather_slots(buf, args, l, &mut inputs);
                         let mut out_adj = take(0);
                         for sd in 0..seeds {
                             gather_slots(&adj[sd * need..(sd + 1) * need], outs, l, &mut out_adj);
@@ -7473,7 +7469,7 @@ impl Plan {
                                 ) => rp.run_rev(layout, sweep, fl, seeds, out_adj, in_adj),
                                 (CallKind::Mat(_), Kern::Mat(m), CallLog::Fixed(_)) => {
                                     let mut x = take(0);
-                                    gather_slots(&buf, outs, l, &mut x);
+                                    gather_slots(buf, outs, l, &mut x);
                                     let ok = m.run_rev(
                                         layout, sweep, &inputs, &x, seeds, out_adj, in_adj,
                                     );
@@ -7522,7 +7518,6 @@ impl Plan {
             true
         })();
         ADJ.with(|c| *c.borrow_mut() = a);
-        give(buf);
         ok
     }
 }
@@ -8374,6 +8369,11 @@ mod seg_tests {
         assert!((1..=2 * plan.segs.len()).contains(&cut), "{cut}");
         assert!(plan.slots >= M && plan.slots <= M + cut);
         assert!(plan.segs.iter().all(|&(lo, hi)| hi - lo <= SEG_INSTS));
+        let mut small = sum_func(l);
+        small.insts.truncate(SEG_MIN_INSTS);
+        assert!(SegPlan::new(&small, false, 0).is_none());
+    }
+
     /// A recording's guard is a chain of conditions kept as `0`/`1` numbers and compared with `0`
     /// again. Folded, each is its comparison, a run of negations one `Or` negated at the end; and
     /// `x − stop(x)`, what a solve's refinement adds to a value, is nothing. The same bits on
@@ -8442,11 +8442,6 @@ mod seg_tests {
         assert_eq!((cmps(&raw), cmps(&folded)), (13, 4));
         let subs = |i: &&Inst| matches!(i, Inst::Sub(..) | Inst::StopGrad(_));
         assert_eq!(folded.insts.iter().filter(subs).count(), 1, "the model's own");
-    }
-
-        let mut small = sum_func(l);
-        small.insts.truncate(SEG_MIN_INSTS);
-        assert!(SegPlan::new(&small, false, 0).is_none());
     }
 
     /// A kernel's first compiled tier is reached later the larger it is, the second with it
