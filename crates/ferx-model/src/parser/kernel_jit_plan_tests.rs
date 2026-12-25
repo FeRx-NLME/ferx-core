@@ -3165,6 +3165,190 @@ fn every_reverse_a_tape_serves_is_the_forward_derivative() {
     eprintln!("worst reverse vs forward: {worst:.2e}");
 }
 
+/// Two segments, the second from where the first ends, each with parameters of its own effects
+/// (as occasions have), one of them on `θ` alone: 8 η, at most 5 inputs a segment.
+fn case_two_occasions(
+    method: crate::ode::solver::OdeMethod, reltol: f64, e: &[Tr], th: &[Tr], saveat: [&[f64]; 2],
+) -> Vec<Tr> {
+    let k = Tr::from_f64;
+    let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
+        du[0] = -p[0] * u[0] - p[1] * u[0] * u[1];
+        du[1] = p[0] * u[0] - p[2] * p[2] * u[1];
+    };
+    let opts = crate::ode::solver::OdeSolverOptions {
+        reltol,
+        abstol: 1e-2 * reltol,
+        method,
+        auto_switch: false,
+        ..Default::default()
+    };
+    let mut auto = crate::ode::solver::OdeAutoSwitchState::default();
+    let mut u = [k(1.0) + k(0.1) * th[1], k(0.4)];
+    let mut out = Vec::new();
+    for o in 0..2 {
+        let x = &e[2 + 3 * o..];
+        let p = [
+            th[0] * (e[0] + x[0]).exp(),
+            k(0.5) * (e[1] * x[1] + x[2]).exp(),
+            k(0.6) + k(0.2) * th[1],
+        ];
+        let (hard, soft) =
+            Tr::ode_segment(&rhs, &u, (0.0, 3.0), &p, saveat[0], saveat[1], &opts, &mut auto)
+                .expect("records as a loop call");
+        out.extend(hard.iter().chain(&soft).flat_map(|s| s.u.clone()));
+        let end = &hard[hard.len() - 1].u;
+        // A dose into the first state, its size on the second occasion's effect.
+        u = [end[0] + (k(0.3) * x[2]).exp(), end[1]];
+    }
+    out
+}
+
+/// A segment with fewer inputs than there are η runs along its own inputs' directions
+/// (`ode_loop::Basis`), and every first-order pass is the one along the η: the forward, the
+/// reverse, the curvature rows and both in one, η's and θ's adjoints, against the bodies over
+/// the η's directions (which a second-order forward still runs), and the first derivatives
+/// against central differences of the values. On every stepper family, with read-outs inside
+/// steps, and the first occasion's end the second's start, so every map is live on both sides.
+/// Coarse steps, some rejected, for the bodies; fine ones for the differences, whose steps move.
+///
+/// Mutations, each red here: the forward's `expand` or the reverse's `gather` skipped; the
+/// curvature's `expand` skipped; `Jᵀȳ_η` dropped; a θ-only input given no direction; the joined
+/// sweep's blocks taken the other way round.
+#[test]
+fn a_segment_along_its_own_directions_is_the_one_along_the_etas() {
+    let _resets = resets_shared();
+    use crate::ode::solver::OdeMethod;
+    const Q: usize = 8;
+    const H: f64 = 1e-3;
+    const TOL: f64 = 1e-13;
+    let (eta, theta) = ([0.15, -0.1, 0.2, 0.7, -0.3, -0.25, 0.4, 0.1], [0.8, 0.5]);
+    let l1 = Layout { n: Q as u16, ..Layout::F64 };
+    let two = Layout { m: (Q * (Q + 1) / 2) as u16, ..l1 };
+    let (mut gap, mut fd_gap) = (0.0f64, 0.0f64);
+    let methods = [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P];
+    for (m, reltol) in methods.iter().flat_map(|&m| [(m, 1e-3), (m, 1e-8)]) {
+        let _rec = begin();
+        let et: Vec<Tr> = (0..Q).map(|k| Tr::eta(k, eta[k])).collect();
+        let th: Vec<Tr> = (0..2).map(|j| Tr::theta(j, theta[j])).collect();
+        let y = case_two_occasions(m, reltol, &et, &th, [&[3.0], &[0.7, 1.3, 2.9]]);
+        let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
+        let plan = rec.plan(l1, Q, 2).expect("plans");
+        let own = plan.calls.iter().filter_map(|c| match c {
+            Call::Loop { spec: CallKind::Ode(s), .. } => Some(s.own_directions()),
+            _ => None,
+        });
+        assert_eq!(own.collect::<Vec<_>>(), [Some(4), Some(5)], "{m:?}");
+        let (l, no) = (1 + Q, plan.n_out());
+        let at = |lay: Layout, eta: &[f64], theta: &[f64]| {
+            let l = lay.lanes();
+            let (mut u, mut p) = (vec![0.0; Q * l], vec![0.0; 2 * l]);
+            for k in 0..Q {
+                u[k * l] = eta[k];
+                if l > 1 {
+                    u[k * l + 1 + k] = 1.0;
+                }
+            }
+            (0..2).for_each(|j| p[j * l] = theta[j]);
+            plan.forward_kept(lay, &u, &p).expect("runs")
+        };
+        let (one, wide) = (at(l1, &eta, &theta), at(two, &eta, &theta));
+        let mut check = |what: &str, got: f64, want: f64| {
+            assert!(got.is_finite() && want.is_finite(), "{m:?} {what}: {got} vs {want}");
+            let g = (got - want).abs() / (1.0 + want.abs());
+            gap = gap.max(g); // nan-ok: both asserted finite just above
+            assert!(g < TOL, "{m:?} {what}: {got} vs {want}, {g:.1e}");
+        };
+        for o in 0..no {
+            for (c, (a, b)) in
+                plan.kept_out(&one, o).iter().zip(plan.kept_out(&wide, o)).enumerate()
+            {
+                check(&format!("output {o} lane {c}"), *a, *b);
+            }
+        }
+        // The reverse, seeded on every lane, off either forward.
+        let w = |i: usize| (1.0 + 0.7 * i as f64).sin();
+        let back = |f: &Fwd, du: &[f64]| {
+            let (mut u, mut p) = (vec![0.0; Q * l], vec![0.0; 2 * l]);
+            assert!(plan.reverse_from(f, l1, 1, &mut u, &mut p, du));
+            u.chunks(l).chain(p.chunks(l)).map(|x| x[0]).collect::<Vec<f64>>()
+        };
+        let du: Vec<f64> = (0..no * l).map(w).collect();
+        let grad = back(&wide, &du);
+        back(&one, &du).iter().zip(&grad).for_each(|(a, b)| check("reverse", *a, *b));
+        // The curvature rows, row `k` a reverse of its own off the second-order forward.
+        let dw: Vec<f64> = (0..no * l).map(|i| w(3 * i + 1)).collect();
+        let rows: Vec<Vec<f64>> = (0..Q)
+            .map(|k| {
+                let mut du = vec![0.0; no * l];
+                for o in 0..no {
+                    (du[o * l], du[o * l + 1 + k]) = (dw[o * l + 1 + k], dw[o * l]);
+                }
+                back(&wide, &du)
+            })
+            .collect();
+        let (mut u, mut p) = (vec![0.0; Q * l], vec![0.0; 2 * l]);
+        assert!(plan.reverse_curvature_from(&one, &mut u, &mut p, &dw));
+        let (mut u2, mut p2) = (vec![0.0; 2 * Q * l], vec![0.0; 4 * l]);
+        assert!(plan.reverse_gradient_from(&one, &mut u2, &mut p2, &[&du[..], &dw].concat()));
+        let alone: Vec<&[f64]> = u.chunks(l).chain(p.chunks(l)).collect();
+        let joined: Vec<&[f64]> = u2[Q * l..].chunks(l).chain(p2[2 * l..].chunks(l)).collect();
+        for x in 0..Q + 2 {
+            for (k, row) in rows.iter().enumerate() {
+                check(&format!("curvature {x},{k}"), alone[x][1 + k], row[x]);
+                check(&format!("joined curvature {x},{k}"), joined[x][1 + k], row[x]);
+            }
+        }
+        for (x, g) in u2[..Q * l].chunks(l).chain(p2[..2 * l].chunks(l)).enumerate() {
+            check(&format!("joined gradient {x}"), g[0], grad[x]);
+        }
+        // Against differences of the values, the steps free to move with them: the forward's
+        // `∂f/∂η`, and the reverse's `∇(Σ w·f)` in η and θ; and the curvature rows, seeded so,
+        // against differences of that gradient.
+        if reltol > 1e-6 {
+            continue;
+        }
+        let mut du = vec![0.0; no * l];
+        (0..no).for_each(|o| du[o * l] = w(o));
+        let grad = |e: &[f64], t: &[f64]| back(&at(l1, e, t), &du);
+        let (mut u, mut p) = (vec![0.0; Q * l], vec![0.0; 2 * l]);
+        assert!(plan.reverse_curvature_from(&one, &mut u, &mut p, &du));
+        let hess: Vec<&[f64]> = u.chunks(l).chain(p.chunks(l)).collect();
+        let g0 = grad(&eta, &theta);
+        let mut diff = |what: &str, got: f64, up: f64, down: f64| {
+            let want = (up - down) / (2.0 * H);
+            assert!(got.is_finite() && want.is_finite(), "{m:?} {what}: {got} vs {want}");
+            fd_gap = fd_gap.max((got - want).abs()); // nan-ok: both finite just above
+        };
+        for x in 0..Q + 2 {
+            let pt = |s: f64| {
+                let (mut e, mut t) = (eta, theta);
+                if x < Q {
+                    e[x] += s * H
+                } else {
+                    t[x - Q] += s * H
+                }
+                let f = at(Layout::F64, &e, &t);
+                let v: Vec<f64> = (0..no).map(|o| plan.kept_out(&f, o)[0]).collect();
+                (v, grad(&e, &t))
+            };
+            let ((up, gu), (dn, gd)) = (pt(1.0), pt(-1.0));
+            let sum = |v: &[f64]| v.iter().enumerate().map(|(o, v)| w(o) * v).sum::<f64>();
+            diff(&format!("gradient {x}"), g0[x], sum(&up), sum(&dn));
+            if x < Q {
+                for o in 0..no {
+                    diff(&format!("output {o},{x}"), plan.kept_out(&one, o)[1 + x], up[o], dn[o]);
+                }
+                for y in 0..Q + 2 {
+                    diff(&format!("curvature {y},{x}"), hess[y][1 + x], gu[y], gd[y]);
+                }
+            }
+        }
+    }
+    eprintln!("worst against the η's bodies {gap:.1e}, against differences {fd_gap:.1e}");
+    // Measured 1.2e-14 (`TOL` above) and 1.1e-4, the differences' own error.
+    assert!(fd_gap < 5e-4, "{fd_gap:.1e}");
+}
+
 /// A run whose tape fills goes on in another leg, and the reverse makes an earlier leg's tape by
 /// running it again (#3078): the adjoints of a run of one leg **bit for bit**, on every stepper
 /// family with rejected steps and in-step read-outs, along one layout and along rows, while the

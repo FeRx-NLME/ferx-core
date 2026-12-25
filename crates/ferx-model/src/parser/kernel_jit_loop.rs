@@ -87,6 +87,52 @@ pub struct LoopSpec {
     tables: OnceLock<Arc<LoopTables>>,
     /// Per state the η directions it can carry, at any time of the span (`StateLanes`).
     state_dirs: Vec<DirMask>,
+    /// The segment over its own inputs' directions, where they are fewer than the η's.
+    basis: Option<Basis>,
+}
+
+/// A segment's own tangent basis. A segment is a map `y = Φ(z)` of its inputs `z` (the state it
+/// starts from, its captures), so the η reach it only through `z_η`, whose rank is at most `z`'s
+/// length `d`: one unit direction per input spans every tangent, however many random effects
+/// there are (with a `κ` per occasion they outgrow a segment's inputs). The steps run along
+/// those `d`, and the chain rule at the call's boundary gives the η lanes, exactly:
+///
+/// ```text
+/// forward                y_η  = J·z_η                              J = ∂Φ/∂z
+/// reverse over forward   z̄_ηk = Jᵀȳ_ηk,  z̄ = ∇_z (ȳᵀΦ + Σ_b C_bᵀ·∂Φ/∂z_b),  C = Σ_k ȳ_ηk z_ηkᵀ
+/// curvature              ∂z̄/∂η_k = Jᵀ·∂ȳ/∂η_k + (∂²(ȳᵀΦ)/∂z²)·z_ηk
+/// ```
+///
+/// The step decisions read the values alone, so the steps are the same ones.
+struct Basis {
+    /// The segment, its bodies over the layout of `inputs.len()` directions.
+    spec: Arc<LoopSpec>,
+    /// Per direction the input it is.
+    inputs: Vec<usize>,
+    /// Per direction the η directions that input carries.
+    live: Vec<Vec<usize>>,
+    /// The η directions of the plan the segment belongs to.
+    n_eta: usize,
+}
+
+impl Basis {
+    /// `y += Σ_b j[b]·z_η[b]`: a row over this basis as one over the η, `z` the inputs' lanes, `l`
+    /// each.
+    fn expand(&self, j: &[f64], z: &[f64], l: usize, y: &mut [f64]) {
+        for ((&c, &i), live) in j.iter().zip(&self.inputs).zip(&self.live) {
+            if c != 0.0 {
+                let zb = &z[i * l + 1..(i + 1) * l];
+                live.iter().for_each(|&k| y[k] += c * zb[k]);
+            }
+        }
+    }
+    /// The transpose of [`Self::expand`]: `x[b] += Σ_k y[k]·z_η[b][k]`.
+    fn gather(&self, y: &[f64], z: &[f64], l: usize, x: &mut [f64]) {
+        for ((x, &i), live) in x.iter_mut().zip(&self.inputs).zip(&self.live) {
+            let zb = &z[i * l + 1..(i + 1) * l];
+            *x += live.iter().map(|&k| y[k] * zb[k]).sum::<f64>();
+        }
+    }
 }
 
 /// A right-hand side's structure: per state the states, and the captures, its derivative reads.
@@ -115,6 +161,11 @@ impl LoopSpec {
     /// Per state the η directions it can carry over the span.
     pub(super) fn state_dirs(&self) -> &[DirMask] {
         &self.state_dirs
+    }
+    /// The directions a first-order run is along where they are the segment's own ([`Basis`]).
+    #[cfg(test)]
+    pub(super) fn own_directions(&self) -> Option<usize> {
+        self.basis.as_ref().map(|b| b.inputs.len())
     }
     /// The states the call carries.
     pub(super) fn n_state(&self) -> usize {
@@ -397,6 +448,7 @@ pub(super) fn fail_stale(r: u32, start: u32) {
 
 /// A recorded body whose chunk program is not yet built: building it takes the lanes its input
 /// variables can carry, which follow from every body of the segment ([`Pending::finish`]).
+#[derive(Clone)]
 struct Pending {
     body: Vec<Flat>,
     ins: Vec<u32>,
@@ -420,6 +472,10 @@ fn capture_mask(masks: &[DirMask], r: u32) -> DirMask {
     masks.get(r as usize).cloned().unwrap_or(DirMask::NONE)
 }
 
+/// The directions of a captured register, and the one it is itself (`u16::MAX`: none), whose
+/// lane is one.
+type CapDirs<'a> = &'a dyn Fn(u32) -> (DirMask, u16);
+
 impl Pending {
     /// The directions of each output, given those of the body's inputs, variables then
     /// captures: an output carries what any input it depends on does.
@@ -441,25 +497,19 @@ impl Pending {
     }
 
     /// The body's inputs' directions: `vars` for its variables, then its captures'.
-    fn in_masks(&self, vars: Vec<DirMask>, masks: &[DirMask]) -> Vec<DirMask> {
+    fn in_masks(&self, vars: Vec<DirMask>, caps: CapDirs<'_>) -> Vec<DirMask> {
         let mut m = vars;
-        m.extend(self.ins[self.n_vars..].iter().map(|&r| capture_mask(masks, r)));
+        m.extend(self.ins[self.n_vars..].iter().map(|&r| caps(r).0));
         m
     }
 
     /// Build the chunk program; `var_mask(i)` is variable `i`'s directions.
-    fn finish(self, masks: &[DirMask], var_mask: impl Fn(usize) -> DirMask) -> LoopBody {
+    fn finish(self, caps: CapDirs<'_>, var_mask: impl Fn(usize) -> DirMask) -> LoopBody {
         let spec: Vec<(DirMask, u16)> = self
             .ins
             .iter()
             .enumerate()
-            .map(|(i, &r)| {
-                if i < self.n_vars {
-                    (var_mask(i), u16::MAX)
-                } else {
-                    (capture_mask(masks, r), u16::MAX)
-                }
-            })
+            .map(|(i, &r)| if i < self.n_vars { (var_mask(i), u16::MAX) } else { caps(r) })
             .collect();
         let mut cache = chunk_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (prog, lits) = build_chunk(&self.body, &self.ins, &self.outs_r, spec, &mut cache);
@@ -476,6 +526,7 @@ impl Pending {
 }
 
 /// A method's bodies, recorded and not yet built ([`Pending`]).
+#[derive(Clone)]
 struct Staged {
     method: OdeMethod,
     c: usize,
@@ -515,7 +566,7 @@ impl StateLanes {
     /// Jacobian does not, and a moving switch's saltation (the jump) adds the directions of its
     /// own inputs to the states it moves.
     fn reach(
-        rhs: &Pending, jumps: &[Pending], staged: &[Staged], u_in: Vec<DirMask>, masks: &[DirMask],
+        rhs: &Pending, jumps: &[Pending], staged: &[Staged], u_in: Vec<DirMask>, caps: CapDirs<'_>,
     ) -> StateLanes {
         let n = u_in.len();
         let mut u = u_in;
@@ -536,10 +587,10 @@ impl StateLanes {
             let mut grown = false;
             let mut vars = u.clone();
             vars.push(DirMask::NONE);
-            let du = rhs.out_masks(&rhs.in_masks(vars.clone(), masks));
+            let du = rhs.out_masks(&rhs.in_masks(vars.clone(), caps));
             grown |= grow(&mut u, &du);
             for j in jumps {
-                let moved = j.out_masks(&j.in_masks(vars.clone(), masks));
+                let moved = j.out_masks(&j.in_masks(vars.clone(), caps));
                 grown |= grow(&mut u, &moved);
             }
             for (s, cm) in staged.iter().zip(&mut carried) {
@@ -547,13 +598,13 @@ impl StateLanes {
                 let mut vars = u.clone();
                 vars.extend_from_slice(cm);
                 vars.extend([DirMask::NONE, DirMask::NONE]);
-                let started = s.start.out_masks(&s.start.in_masks(vars.clone(), masks));
-                let mut stepped = s.step.out_masks(&s.step.in_masks(vars.clone(), masks));
+                let started = s.start.out_masks(&s.start.in_masks(vars.clone(), caps));
+                let mut stepped = s.step.out_masks(&s.step.in_masks(vars.clone(), caps));
                 for f in &s.forced {
-                    let forced = f.out_masks(&f.in_masks(vars.clone(), masks));
+                    let forced = f.out_masks(&f.in_masks(vars.clone(), caps));
                     grow(&mut stepped, &forced);
                 }
-                let accepted = s.accept.out_masks(&s.accept.in_masks(stepped, masks));
+                let accepted = s.accept.out_masks(&s.accept.in_masks(stepped, caps));
                 grown |= grow(cm, &started);
                 grown |= grow(cm, &accepted[..c]);
                 grown |= grow(&mut u, &accepted[c..c + n]);
@@ -566,7 +617,7 @@ impl StateLanes {
     }
 
     /// Method `mi`'s bodies, built over these lanes.
-    fn build(&self, mi: usize, s: Staged, masks: &[DirMask]) -> MethodBodies {
+    fn build(&self, mi: usize, s: Staged, caps: CapDirs<'_>) -> MethodBodies {
         let (n, c) = (self.u.len(), s.c);
         let cm = &self.carried[mi];
         let state_and_carried = |i: usize| {
@@ -582,9 +633,9 @@ impl StateLanes {
         let mut sv = self.u.clone();
         sv.extend_from_slice(cm);
         sv.extend([DirMask::NONE, DirMask::NONE]);
-        let mut stepped = s.step.out_masks(&s.step.in_masks(sv.clone(), masks));
+        let mut stepped = s.step.out_masks(&s.step.in_masks(sv.clone(), caps));
         for f in &s.forced {
-            for (m, x) in stepped.iter_mut().zip(f.out_masks(&f.in_masks(sv.clone(), masks))) {
+            for (m, x) in stepped.iter_mut().zip(f.out_masks(&f.in_masks(sv.clone(), caps))) {
                 *m |= &x;
             }
         }
@@ -592,10 +643,10 @@ impl StateLanes {
             method: s.method,
             c,
             cl: s.cl,
-            start: s.start.finish(masks, state_and_carried),
-            step: s.step.finish(masks, state_and_carried),
-            accept: s.accept.finish(masks, |i| stepped[i].clone()),
-            forced: s.forced.into_iter().map(|b| b.finish(masks, state_and_carried)).collect(),
+            start: s.start.finish(caps, state_and_carried),
+            step: s.step.finish(caps, state_and_carried),
+            accept: s.accept.finish(caps, |i| stepped[i].clone()),
+            forced: s.forced.into_iter().map(|b| b.finish(caps, state_and_carried)).collect(),
         }
     }
 }
@@ -763,31 +814,58 @@ pub(super) fn record_segment(
         .filter(|x| x.dep)
         .fold(DirMask::NONE, |m, x| m | masks.get(x.r as usize).unwrap_or(&DirMask::NONE));
     let u_in: Vec<DirMask> = u0.iter().map(|x| masks[x.r as usize].clone() | &span_dirs).collect();
-    let reached = StateLanes::reach(&rhs_p, &jumps_p, &staged, u_in, &masks);
-    let lanes = if super::reach::pruning() { reached } else { StateLanes::dense(n, &staged) };
-    let state_lanes = |i: usize| lanes.u.get(i).cloned().unwrap_or(DirMask::NONE);
-    let sw_g = g_p.map(|g| g.finish(&masks, state_lanes));
-    let jumps: Vec<LoopBody> = jumps_p.into_iter().map(|j| j.finish(&masks, state_lanes)).collect();
-    let rhs_body = rhs_p.finish(&masks, state_lanes);
-    let methods: Vec<MethodBodies> =
-        staged.into_iter().enumerate().map(|(mi, s)| lanes.build(mi, s, &masks)).collect();
-    let spec = Arc::new(LoopSpec {
-        n,
-        n_caps: caps.len(),
-        rhs: rhs_body,
-        methods,
-        t_span,
-        span_caps,
-        end_save,
-        saveat: saveat.to_vec(),
-        interp_at: interp_at.to_vec(),
-        opts,
-        ov: sol::current_ode_override(),
-        sw_g,
-        jumps,
-        tables: OnceLock::new(),
-        state_dirs: lanes.u.clone(),
+    let build = |u_in: Vec<DirMask>, dirs: CapDirs<'_>, basis: Option<Basis>| {
+        let reached = StateLanes::reach(&rhs_p, &jumps_p, &staged, u_in, dirs);
+        let lanes = if super::reach::pruning() { reached } else { StateLanes::dense(n, &staged) };
+        let state_lanes = |i: usize| lanes.u.get(i).cloned().unwrap_or(DirMask::NONE);
+        // Run on values alone: one program, whatever the directions.
+        let on_values =
+            |p: &Pending| p.clone().finish(&|_| (DirMask::NONE, u16::MAX), |_| DirMask::NONE);
+        Arc::new(LoopSpec {
+            n,
+            n_caps: caps.len(),
+            rhs: on_values(&rhs_p),
+            methods: (staged.iter().cloned().enumerate())
+                .map(|(mi, s)| lanes.build(mi, s, dirs))
+                .collect(),
+            t_span,
+            span_caps,
+            end_save,
+            saveat: saveat.to_vec(),
+            interp_at: interp_at.to_vec(),
+            opts,
+            ov: sol::current_ode_override(),
+            sw_g: g_p.as_ref().map(on_values),
+            jumps: jumps_p.iter().map(|j| j.clone().finish(dirs, state_lanes)).collect(),
+            tables: OnceLock::new(),
+            state_dirs: lanes.u.clone(),
+            basis,
+        })
+    };
+    // The segment's own basis: a direction for each input that depends on θ or η.
+    let of_input: Vec<DirMask> = (u0.iter().map(|x| x.r as u32).chain(caps.iter().copied()))
+        .map(|r| capture_mask(&masks, r))
+        .collect();
+    let n_eta = rec(|r| r.eta_regs.iter().map(|&(_, k)| k + 1).max().unwrap_or(0));
+    let live = |m: &DirMask| (0..n_eta).filter(|&k| m.has(k)).collect::<Vec<_>>();
+    let own: Vec<usize> = (0..of_input.len()).filter(|&i| of_input[i] != DirMask::NONE).collect();
+    let all = of_input.iter().fold(DirMask::NONE, |a, m| a | m);
+    let basis = (own.len() < live(&all).len()).then(|| {
+        let dir = |i: usize| own.iter().position(|&x| x == i);
+        let mask = |i: usize| dir(i).map_or(DirMask::NONE, DirMask::eta);
+        let moved = span_caps.iter().flatten().fold(DirMask::NONE, |m, &c| m | &mask(n + c));
+        let dirs = |r: u32| match caps.iter().position(|&c| c == r) {
+            Some(c) => (mask(n + c), dir(n + c).map_or(u16::MAX, |b| b as u16)),
+            None => (DirMask::NONE, u16::MAX),
+        };
+        Basis {
+            spec: build((0..n).map(|i| mask(i) | &moved).collect(), &dirs, None),
+            live: own.iter().map(|&i| live(&of_input[i])).collect(),
+            inputs: own.clone(),
+            n_eta,
+        }
     });
+    let spec = build(u_in, &|r| (capture_mask(&masks, r), u16::MAX), basis);
     // The record-time values: a run at the value-only layout.
     let vals = rec(|r| r.vals.clone());
     let mut inputs: Vec<f64> = u0v.clone();
@@ -873,6 +951,10 @@ pub struct LoopKernels {
     /// The most a body keeps just below the run's slots and each seed's
     /// ([`super::Sweep::TapedRows`]).
     pad: [usize; 2],
+    /// The bodies are the segment's over its own directions ([`Basis`]).
+    own: bool,
+    /// The reverse the bodies are, off a tape.
+    back: Option<super::Back>,
 }
 
 /// A loop call's index tables: where each body reads and writes in the run's slots
@@ -1014,6 +1096,26 @@ impl LoopKernels {
     pub fn resolve(
         spec: &LoopSpec, layout: Layout, sweep: Sweep, rank: Option<&super::Rank>,
     ) -> Option<Arc<LoopKernels>> {
+        // The layout whose directions the run is along: a reverse's is its forward's. Values
+        // have none, and one set of kernels serves them.
+        let along = if let Sweep::FromTape(_, hi) = sweep { hi } else { layout };
+        let basis = spec.basis.as_ref().filter(|b| {
+            let first = Layout { n: along.n, ..Layout::F64 };
+            matches!(sweep, Sweep::Forward | Sweep::Taped | Sweep::FromTape(..))
+                && along == first
+                && [0, b.n_eta].contains(&(along.n as usize))
+        });
+        let at = |lay: Layout| match basis {
+            Some(b) if lay.n > 0 => Layout { n: b.inputs.len() as u16, ..lay },
+            _ => lay,
+        };
+        let sweep = match sweep {
+            Sweep::FromTape(back, hi) => Sweep::FromTape(back, at(hi)),
+            s => s,
+        };
+        let (layout, own) = (at(layout), basis.is_some());
+        let spec = basis.map_or(spec, |b| &b.spec);
+        let back = if let Sweep::FromTape(back, _) = sweep { Some(back) } else { None };
         let get = |b: &LoopBody| b.prog.get_ranked(layout, sweep, rank);
         let rhs_f64 = spec.rhs.prog.get(Layout::F64, Sweep::Forward)?;
         let methods = spec
@@ -1052,6 +1154,8 @@ impl LoopKernels {
             l,
             taped,
             pad,
+            own,
+            back,
         }))
     }
 }
@@ -1213,6 +1317,10 @@ pub struct Log {
     seeds: usize,
     /// The kernels that ran.
     kern: Option<Arc<LoopKernels>>,
+    /// Of a run along the segment's own directions ([`Basis`]): its outputs' lanes along them,
+    /// and its inputs' lanes along the η.
+    jac: Vec<f64>,
+    z: Vec<f64>,
 }
 
 thread_local! {
@@ -2025,7 +2133,39 @@ pub fn run_loop(
     spec: &Arc<LoopSpec>, kern: &Arc<LoopKernels>, l: usize, inputs: &[f64], out: &mut [f64],
     auto: &mut sol::OdeAutoSwitchState, log: Option<&mut Log>,
 ) -> bool {
-    run_loop_g(spec, kern, l, inputs, out, auto, log, None)
+    let Some(b) = spec.basis.as_ref().filter(|_| kern.own) else {
+        return run_loop_g(spec, kern, l, inputs, out, auto, log, None);
+    };
+    if l == 1 {
+        return run_loop_g(&b.spec, kern, 1, inputs, out, auto, log, None);
+    }
+    let w = kern.l;
+    let (mut own, mut jac) = (take_buf(), take_buf());
+    own.resize(spec.n_in() * w, 0.0);
+    jac.resize(spec.n_out() * w, 0.0);
+    for (x, z) in own.chunks_exact_mut(w).zip(inputs.chunks_exact(l)) {
+        x[0] = z[0];
+    }
+    for (d, &i) in b.inputs.iter().enumerate() {
+        own[i * w + 1 + d] = 1.0;
+    }
+    let mut log = log;
+    let ok = run_loop_g(&b.spec, kern, w, &own, &mut jac, auto, log.as_deref_mut(), None);
+    if ok {
+        for (y, j) in out.chunks_exact_mut(l).zip(jac.chunks_exact(w)) {
+            y.fill(0.0);
+            y[0] = j[0];
+            b.expand(&j[1..], inputs, l, &mut y[1..]);
+        }
+    }
+    if let Some(log) = log {
+        log.z.clear();
+        log.z.extend_from_slice(inputs);
+        std::mem::swap(&mut log.jac, &mut jac);
+    }
+    give_buf(own);
+    give_buf(jac);
+    ok
 }
 
 /// A loop call along `seeds` directions at once (#2980): `kern` the kernels at the base layout
@@ -2198,6 +2338,61 @@ fn interp_coefs(
 /// Of a rows run ([`run_loop_rows`], [`super::Sweep::FromTapeRows`]) block 0 is the adjoints'
 /// values, which every seed shares, and block `1 + s` seed `s`'s tangents of them.
 pub fn run_loop_rev(
+    spec: &LoopSpec, rev: &LoopKernels, log: &Log, blocks: usize, out_adj: &[f64],
+    in_adj: &mut [f64],
+) -> bool {
+    let Some(b) = spec.basis.as_ref().filter(|_| rev.own) else {
+        return run_loop_rev_g(spec, rev, log, blocks, out_adj, in_adj);
+    };
+    if rev.l == 1 {
+        return run_loop_rev_g(&b.spec, rev, log, blocks, out_adj, in_adj);
+    }
+    // The run's lanes, then the caller's.
+    let (w, l) = (rev.l, 1 + b.n_eta);
+    let (no, ni) = (spec.n_out(), spec.n_in());
+    let curved = |blk: usize| match rev.back {
+        Some(super::Back::Curvature) => true,
+        Some(super::Back::Gradient) => blk == 1,
+        _ => false,
+    };
+    let (mut oa, mut ia) = (take_buf(), take_buf());
+    oa.resize(blocks * no * w, 0.0);
+    ia.resize(blocks * ni * w, 0.0);
+    for (blk, (o, y)) in oa.chunks_exact_mut(no * w).zip(out_adj.chunks_exact(no * l)).enumerate() {
+        for (o, y) in o.chunks_exact_mut(w).zip(y.chunks_exact(l)) {
+            o[0] = y[0];
+            if !curved(blk) {
+                b.gather(&y[1..], &log.z, l, &mut o[1..]);
+            }
+        }
+    }
+    let ok = run_loop_rev_g(&b.spec, rev, log, blocks, &oa, &mut ia);
+    let adj = ia.chunks_exact(ni * w).zip(out_adj.chunks_exact(no * l));
+    for (blk, (z, (own, y))) in in_adj.chunks_exact_mut(ni * l).zip(adj).enumerate() {
+        for (z, own) in z.chunks_exact_mut(l).zip(own.chunks_exact(w)) {
+            z[0] += own[0];
+            if curved(blk) {
+                b.expand(&own[1..], &log.z, l, &mut z[1..]);
+            }
+        }
+        for (y, j) in y.chunks_exact(l).zip(log.jac.chunks_exact(w)) {
+            if y[1..].iter().all(|&g| g == 0.0) {
+                continue;
+            }
+            for (&i, &j) in b.inputs.iter().zip(&j[1..]) {
+                for (z, &g) in z[i * l + 1..(i + 1) * l].iter_mut().zip(&y[1..]) {
+                    *z += g * j;
+                }
+            }
+        }
+    }
+    give_buf(oa);
+    give_buf(ia);
+    ok
+}
+
+/// [`run_loop_rev`] over the directions `rev`'s bodies are along.
+fn run_loop_rev_g(
     spec: &LoopSpec, rev: &LoopKernels, log: &Log, blocks: usize, out_adj: &[f64],
     in_adj: &mut [f64],
 ) -> bool {
