@@ -109,6 +109,7 @@ use super::ir::{self, Func, Inst, Layout};
 use super::{Flat, Unary};
 use crate::sens::num::{PkNum, RecHooks};
 pub use ode_loop::LoopSpec;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::{Add, Div, Mul, Neg, Sub};
@@ -3901,19 +3902,21 @@ pub const TIER3_MAX_INSTS: usize = 4096;
 
 impl Tiered {
     pub fn new(f: Func, layout: Layout, n_in: usize, rev: bool, prefix: usize) -> Arc<Self> {
+        let (f, prefix) = settled(f, prefix);
         Self::build(f, layout, n_in, rev, prefix, None, [0; 2])
     }
 
     /// [`Self::new`] for a rows reverse kernel splitting its slot table at `entries`.
     fn new_rows(f: Func, layout: Layout, n_in: usize, prefix: usize, entries: usize) -> Arc<Self> {
+        let (f, prefix) = settled(f, prefix);
         Self::build(f, layout, n_in, true, prefix, Some(entries), [0; 2])
     }
 
+    /// Of a [`settled`] function.
     fn build(
         f: Func, layout: Layout, n_in: usize, rev: bool, prefix: usize, entries: Option<usize>,
         tape: [usize; 2],
     ) -> Arc<Self> {
-        let (f, prefix) = settled(f, prefix);
         let f = f.into_kernel();
         let n_insts = f.insts.len();
         Arc::new_cyclic(|me| Tiered {
@@ -4505,24 +4508,25 @@ impl ChunkProgram {
         ir::dedup_calls(f, 0).0
     }
 
-    /// The reverse `back` of `code` over `layout`, and a rows kernel's table split.
-    fn reverse_ir(
-        &self, layout: Layout, back: Back, code: &[Flat], rank: Option<&Rank>,
+    /// The reverse `back` of `code` over `layout`, and a rows kernel's table split; `forward`: the
+    /// layout's [`Self::forward_ir`].
+    fn reverse_ir<'f>(
+        &self, layout: Layout, back: Back, code: &[Flat], forward: impl Fn(Layout) -> Cow<'f, Func>,
     ) -> Option<(Func, Option<usize>)> {
         let g = match back {
-            Back::Reverse => ir::reverse(&self.forward_ir(layout, code, rank)),
+            Back::Reverse => ir::reverse(&forward(layout)),
             Back::TangentReverse => {
                 let base = layout.base();
-                let g = ir::reverse(&self.forward_ir(base, code, rank));
+                let g = ir::reverse(&forward(base));
                 ir::tangent_packed(&g, layout.tan as usize, base.lanes(), false)
             }
             Back::Curvature | Back::Gradient => {
                 let s = if back == Back::Gradient { Sweep::Gradient } else { Sweep::Curvature };
-                let first = self.forward_ir(layout, code, rank);
+                let first = forward(layout);
                 return self.curved(layout, s, code, &first).map(|(g, _, e)| (g, e));
             }
         };
-        Some((ir::dedup_calls(g, 0).0, None))
+        Some((g, None))
     }
 
     /// The kernels that share one evaluation of `code` ([`ir::taped`]), `sweep` over `layout` one
@@ -4542,7 +4546,7 @@ impl ChunkProgram {
         let (f, keep) = if rows {
             let l = layout.lanes();
             let (g, _, k) = ir::tangent_reverse_rows(&f, self.n_in, l)?;
-            readers.push(ir::Reader::new(ir::dedup_calls(g, 0).0, l, Some(k * l)));
+            readers.push(ir::Reader::new(g, l, Some(k * l)));
             entries.push(Some(k));
             keys.push((layout, Sweep::FromTapeRows));
             (ir::tangent_rows(&f)?.0, 1)
@@ -4566,8 +4570,12 @@ impl ChunkProgram {
                     backs.push((back, layout));
                 }
             }
+            let forward = |lay| match lay == hi {
+                true => Cow::Borrowed(&f),
+                false => Cow::Owned(self.forward_ir(lay, code, rank)),
+            };
             for (back, lay) in backs {
-                let (g, e) = self.reverse_ir(lay, back, code, rank.filter(|_| lay.th))?;
+                let (g, e) = self.reverse_ir(lay, back, code, &forward)?;
                 readers.push(ir::Reader::new(g, lay.lanes(), None));
                 entries.push(e);
                 keys.push((lay, Sweep::FromTape(back, hi)));
@@ -4597,11 +4605,12 @@ impl ChunkProgram {
         // at zero (or a seed's one) those of the first-order forward.
         let f = ir::forward(code, self.n_regs, Layout::F64);
         let prefix = f.insts.iter().filter(|i| !matches!(i, Inst::Store { .. })).count();
-        let (f, prefix) = ir::tangent_packed_prefix(&ir::reverse(&f), n, 1, false, prefix);
         let spec = self.spec_at(layout, None);
-        let (f, prefix) = fold_with_prefix(&f, prefix, false, chunk_known(layout, &spec));
+        let known = chunk_known(layout, &spec);
+        let zero = |arg, off| known(arg, off) == Some(0.0);
+        let (f, prefix) = ir::tangent_packed_prefix(&ir::reverse(&f), n, 1, false, prefix, zero);
+        let (f, prefix) = fold_with_prefix(&f, prefix, false, &known);
         if sweep == Sweep::Curvature {
-            let (f, prefix) = ir::dedup_calls(f, prefix);
             return Some((f, prefix, None));
         }
         let stored = |i: &Inst| match *i {
@@ -4690,7 +4699,6 @@ impl ChunkProgram {
                 );
             }
             let k = built.map(|(g, prefix, entries)| {
-                let (g, prefix) = ir::dedup_calls(g, prefix);
                 Tiered::new_rows(g, layout, self.n_in, prefix, entries)
             });
             c.insert(key.clone(), k.clone());
@@ -4698,17 +4706,18 @@ impl ChunkProgram {
         }
         if sweep == Sweep::TangentRows {
             // At a base layout only: the seeds are the directions.
-            let k = (layout.tan == 0).then(|| ir::tangent_rows(&f)).flatten().map(|(g, prefix)| {
-                let (g, prefix) = ir::dedup_calls(g, prefix);
-                Tiered::new(g, layout, self.n_in, true, prefix)
-            });
+            let k = (layout.tan == 0)
+                .then(|| ir::tangent_rows(&f))
+                .flatten()
+                .map(|(g, prefix)| Tiered::new(g, layout, self.n_in, true, prefix));
             c.insert(key.clone(), k.clone());
             return k;
         }
         if matches!(sweep, Sweep::Curvature | Sweep::Gradient) {
             let k = self
                 .curved(layout, sweep, code, &f)
-                .map(|(f, p, e)| Tiered::build(f, layout, self.n_in, true, p, e, [0; 2]));
+                .map(|(f, p, e)| (settled(f, p), e))
+                .map(|((f, p), e)| Tiered::build(f, layout, self.n_in, true, p, e, [0; 2]));
             c.insert(key.clone(), k.clone());
             return k;
         }
@@ -4725,8 +4734,8 @@ impl ChunkProgram {
                 base.lanes(),
                 false,
                 prefix,
+                |_, _| false,
             );
-            let (f, prefix) = ir::dedup_calls(f, prefix);
             let k = Some(Tiered::new(f, layout, self.n_in, true, prefix));
             c.insert(key.clone(), k.clone());
             return k;
@@ -4743,7 +4752,6 @@ impl ChunkProgram {
             0
         };
         let f = if rev { ir::reverse(&f) } else { f };
-        let (f, prefix) = ir::dedup_calls(f, prefix);
         let k = Some(Tiered::new(f, layout, self.n_in, rev, prefix));
         c.insert(key.clone(), k.clone());
         k
