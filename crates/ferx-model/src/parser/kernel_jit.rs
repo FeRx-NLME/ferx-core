@@ -5940,6 +5940,8 @@ thread_local! {
     /// Rows forwards, rows reverses and rows loop runs this thread completed (#2980): what a
     /// test reads to see the shared-primal path served rather than its per-direction fallback.
     pub static ROWS_RUNS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+    /// Segments this thread recorded along their own inputs' directions (`ode_loop::Basis`).
+    pub static OWN_SEGMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// One seed of a rows reverse through a chunk's per-direction forward over reverse at one

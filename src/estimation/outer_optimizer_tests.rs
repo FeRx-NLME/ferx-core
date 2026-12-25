@@ -18409,7 +18409,10 @@ ID,TIME,DV,EVID,AMT,CMT,RATE,II,SS,OCC
     assert!(crate::sens::provider::analytic_outer_gradient_available(&model));
     let (p, s) = (&model.default_params, &pop.subjects[0]);
     let PackedStart { packed: x, bounds, .. } = pack_with_bounds(p);
+    use crate::parser::model_parser::rhs_regcode::kernel_jit::OWN_SEGMENTS;
+    OWN_SEGMENTS.with(|c| c.set(0));
     let (g, stacked, stage) = nested_packed_gradient(&model, s, true, 1e-8);
+    assert!(OWN_SEGMENTS.with(std::cell::Cell::get) > 0, "no segment ran along its own inputs");
     assert_eq!(stacked.len(), 2 + 3 * 6);
     let warm = DVector::zeros(stacked.len());
     let fd = subject_reconverged_fd_gradient(&x, p, &model, s, &warm, &bounds, &stage);

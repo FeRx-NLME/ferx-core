@@ -794,6 +794,7 @@ pub(super) fn record_segment(
         return entry_state(u0, saveat, interp_at);
     }
     // A moving end is one more capture: no body reads it, the driver does.
+    let n_read = caps.len();
     let mut span_caps = [None, None];
     if let Some((a, b)) = span {
         for (k, x) in [a, b].into_iter().enumerate() {
@@ -842,29 +843,31 @@ pub(super) fn record_segment(
             basis,
         })
     };
-    // The segment's own basis: a direction for each input that depends on θ or η.
+    // The segment's own basis: a direction for each input a body reads that depends on θ or η
+    // (the driver reads a moving end as a value, so nothing varies along it here).
     let of_input: Vec<DirMask> = (u0.iter().map(|x| x.r as u32).chain(caps.iter().copied()))
         .map(|r| capture_mask(&masks, r))
         .collect();
     let n_eta = rec(|r| r.eta_regs.iter().map(|&(_, k)| k + 1).max().unwrap_or(0));
     let live = |m: &DirMask| (0..n_eta).filter(|&k| m.has(k)).collect::<Vec<_>>();
-    let own: Vec<usize> = (0..of_input.len()).filter(|&i| of_input[i] != DirMask::NONE).collect();
+    let own: Vec<usize> = (0..n + n_read).filter(|&i| of_input[i] != DirMask::NONE).collect();
     let all = of_input.iter().fold(DirMask::NONE, |a, m| a | m);
     let basis = (own.len() < live(&all).len()).then(|| {
         let dir = |i: usize| own.iter().position(|&x| x == i);
         let mask = |i: usize| dir(i).map_or(DirMask::NONE, DirMask::eta);
-        let moved = span_caps.iter().flatten().fold(DirMask::NONE, |m, &c| m | &mask(n + c));
         let dirs = |r: u32| match caps.iter().position(|&c| c == r) {
             Some(c) => (mask(n + c), dir(n + c).map_or(u16::MAX, |b| b as u16)),
             None => (DirMask::NONE, u16::MAX),
         };
         Basis {
-            spec: build((0..n).map(|i| mask(i) | &moved).collect(), &dirs, None),
+            spec: build((0..n).map(mask).collect(), &dirs, None),
             live: own.iter().map(|&i| live(&of_input[i])).collect(),
             inputs: own.clone(),
             n_eta,
         }
     });
+    #[cfg(any(test, feature = "test-support"))]
+    super::OWN_SEGMENTS.with(|c| c.set(c.get() + usize::from(basis.is_some())));
     let spec = build(u_in, &|r| (capture_mask(&masks, r), u16::MAX), basis);
     // The record-time values: a run at the value-only layout.
     let vals = rec(|r| r.vals.clone());

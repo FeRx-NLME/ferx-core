@@ -3226,7 +3226,10 @@ fn a_segment_along_its_own_directions_is_the_one_along_the_etas() {
     let two = Layout { m: (Q * (Q + 1) / 2) as u16, ..l1 };
     let (mut gap, mut fd_gap) = (0.0f64, 0.0f64);
     let methods = [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P];
-    for (m, reltol) in methods.iter().flat_map(|&m| [(m, 1e-3), (m, 1e-8)]) {
+    // Then with every body in a tape leg of its own, which the reverse makes again.
+    let cases = |&m| [(m, 1e-3, ode_loop::LEG), (m, 1e-8, ode_loop::LEG), (m, 1e-3, 1)];
+    for (m, reltol, leg) in methods.iter().flat_map(cases) {
+        ode_loop::LEG_AT.with(|c| c.set(leg));
         let _rec = begin();
         let et: Vec<Tr> = (0..Q).map(|k| Tr::eta(k, eta[k])).collect();
         let th: Vec<Tr> = (0..2).map(|j| Tr::theta(j, theta[j])).collect();
@@ -3252,6 +3255,13 @@ fn a_segment_along_its_own_directions_is_the_one_along_the_etas() {
             plan.forward_kept(lay, &u, &p).expect("runs")
         };
         let (one, wide) = (at(l1, &eta, &theta), at(two, &eta, &theta));
+        if leg == 1 {
+            let held = one.logs.iter().map(|lg| match lg {
+                CallLog::Ode(lg) => lg.tape_bytes(),
+                _ => 0,
+            });
+            assert_eq!(held.sum::<usize>(), 0, "{m:?}: the run is one leg");
+        }
         let mut check = |what: &str, got: f64, want: f64| {
             assert!(got.is_finite() && want.is_finite(), "{m:?} {what}: {got} vs {want}");
             let g = (got - want).abs() / (1.0 + want.abs());
@@ -3344,6 +3354,7 @@ fn a_segment_along_its_own_directions_is_the_one_along_the_etas() {
             }
         }
     }
+    ode_loop::LEG_AT.with(|c| c.set(ode_loop::LEG));
     eprintln!("worst against the η's bodies {gap:.1e}, against differences {fd_gap:.1e}");
     // Measured 1.2e-14 (`TOL` above) and 1.1e-4, the differences' own error.
     assert!(fd_gap < 5e-4, "{fd_gap:.1e}");
