@@ -385,7 +385,7 @@ fn record_body_g(
         vals.iter().map(|&v| Tr::mk(v, node(None, |d| Flat::LoadK { d, c: v }), true)).collect();
     let outs = f(&vars);
     let out_vals: Vec<f64> = outs.iter().map(|o| o.v).collect();
-    let (region, guard, pool) = rec(|r| {
+    let (region, guard, mut pool) = rec(|r| {
         let region = r.cut(start_code);
         let g = r.guard.take();
         r.guard = outer_guard;
@@ -396,7 +396,7 @@ fn record_body_g(
     });
     let var_regs: Vec<u32> = vars.iter().map(|v| v.r as u32).collect();
     let is_var = |r: u32| var_regs.contains(&r);
-    let body: Vec<Flat> =
+    let mut body: Vec<Flat> =
         region.into_iter().filter(|f| !matches!(f, Flat::LoadK { d, .. } if is_var(*d))).collect();
     // Captures: what the body reads that it does not define, past its variables.
     let mut ins: Vec<u32> = var_regs.clone();
@@ -421,6 +421,15 @@ fn record_body_g(
             ins.push(o);
         }
     }
+    // An outer literal is one here too, not an input with an adjoint (a model's `0.2` is the
+    // register of a tableau's).
+    let lits: Vec<(u32, f64)> = rec(|r| {
+        ins.iter().filter(|d| r.lits.contains(d)).map(|&d| (d, r.vals[d as usize])).collect()
+    });
+    ins.retain(|r| lits.iter().all(|(d, _)| d != r));
+    let first = pool.len() as u32;
+    pool.extend(lits.iter().map(|&(_, v)| v));
+    body.splice(0..0, (first..).zip(&lits).map(|(k, &(d, _))| Flat::LoadSeed { d, k }));
     for &r in &ins[var_regs.len()..] {
         fail_stale(r, start_reg);
         let at = match caps.iter().position(|&c| c == r as u32) {
@@ -885,7 +894,13 @@ pub(super) fn record_segment(
                 let mut sb = sol::make_step_body::<Tr>(n, m);
                 sb.set_dense_required(!interp_at.is_empty());
                 sb.set_carried(&v[n..n + c]);
-                let clock = StepClock { t: t0, dt: dt0, ts: v[n + c], dts: v[n + c + 1] };
+                // The driver's own numbers: no derivative goes through them.
+                let clock = StepClock {
+                    t: t0,
+                    dt: dt0,
+                    ts: v[n + c].value_only(),
+                    dts: v[n + c + 1].value_only(),
+                };
                 if start {
                     sb.start(rhs, &v[..n], params, &clock);
                 } else if let Some(jm) = force {

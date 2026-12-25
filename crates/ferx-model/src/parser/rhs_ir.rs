@@ -1393,15 +1393,32 @@ pub(super) fn forward(code: &[Flat], n_regs: usize, layout: Layout) -> Func {
 /// tangent). Only on a function with no `if` arms (every `live` is `None`, as [`tangent`] and
 /// [`reverse`] leave a folded chunk), so the first occurrence dominates the repeat; the
 /// returned `prefix` counts what stays of the first `prefix` instructions.
+///
+/// Instructions nothing reads go too: a reverse writes the adjoint of every operand, a literal's
+/// and a stopped value's as well, and a forward would keep the values those read ([`taped`]).
 pub(super) fn dedup_calls(mut f: Func, prefix: usize) -> (Func, usize) {
     if f.live.iter().any(Option::is_some) {
         return (f, prefix);
     }
     f.live = Vec::new();
+    let mut used = vec![false; f.insts.len()];
+    for (i, inst) in f.insts.iter().enumerate().rev() {
+        // No kernel stores a literal's adjoint (argument 6).
+        used[i] |= matches!(inst, Inst::HostArg(_) | Inst::Host(_))
+            || matches!(inst, Inst::Store { arg, .. } if *arg != 6);
+        if used[i] {
+            let (ops, k) = operands(inst);
+            ops[..k].iter().for_each(|&x| used[x as usize] = true);
+        }
+    }
     let mut map: Vec<V> = Vec::with_capacity(f.insts.len());
     let mut seen: std::collections::HashMap<V, Vec<(Shim1, V)>> = Default::default();
     let (mut n, mut kept_prefix) = (0, 0);
     for i in 0..f.insts.len() {
+        if !used[i] {
+            map.push(V::MAX);
+            continue;
+        }
         let inst = remap(f.insts[i], |x| map[x as usize]);
         if let Inst::Call1(s, x) = inst {
             let at = seen.entry(x).or_default();
@@ -1875,7 +1892,7 @@ pub(super) fn value_operands(inst: &Inst) -> Vec<V> {
 }
 
 /// An instruction's value operands.
-fn operands(inst: &Inst) -> ([V; 3], usize) {
+pub(super) fn operands(inst: &Inst) -> ([V; 3], usize) {
     match *inst {
         Inst::Load { .. } | Inst::Const(_) | Inst::Host(_) | Inst::HostOut(_) => ([0; 3], 0),
         Inst::Neg(x)

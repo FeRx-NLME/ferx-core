@@ -1524,6 +1524,7 @@ mod tests {
     /// A tape holds the lanes that can be nonzero: where a state carries one direction of two, that
     /// lane and the value, not every lane. The derivatives are the unpruned run's bit for bit and
     /// the pruned tape is smaller, at the first-order and the packed second-order layout.
+    /// Each state meets a parameter: one that meets constants alone is nothing a reverse reads.
     /// Mutation: a body's kernels folded with every input dense give equal bytes.
     #[test]
     fn a_pruned_run_keeps_only_the_live_lanes_in_its_log() {
@@ -1533,8 +1534,8 @@ mod tests {
             for lay in [first, Layout { m: 3, ..first }] {
                 let run = |prune: bool| {
                     NO_PRUNE.with(|f| f.set(!prune));
-                    let rec = chain_full(&[0, 1, 2], false, false, 1, m);
-                    let again = chain_full(&[0, 1, 2], false, false, 1, m);
+                    let rec = dosed(m, false);
+                    let again = dosed(m, false);
                     NO_PRUNE.with(|f| f.set(false));
                     (log_lane_bytes(again, lay), lanes_and_grads(rec, lay, 2))
                 };
