@@ -14533,11 +14533,17 @@ fn a_leg_that_never_scored_the_stop_does_not_replace_it_by_a_worse_point() {
     assert_eq!(after.params.theta, stop.params.theta);
     assert_eq!(after.final_gradient, stop.final_gradient, "the stop's own gradient");
 
-    // An end no higher than the scoring's own spread is the same point; no leg, nothing lost.
-    assert!(legs_lost_the_stop(-340.69, Some(371.97)));
-    assert!(!legs_lost_the_stop(-340.69, Some(-440.79)));
-    assert!(!legs_lost_the_stop(-340.69, Some(-340.65)));
-    assert!(!legs_lost_the_stop(-340.69, None));
+    let lost = |end, scored, legs| legs_lost_the_stop(end, scored, -340.69, legs);
+    let (settled, rejected) = (PolishEnd::Settled, Some(PolishEnd::StartRejected));
+    let capped = PolishEnd::LegCapReached { last_gain: 1.0 };
+    assert_eq!(lost(settled, false, Some(371.97)), rejected);
+    assert_eq!(lost(capped, false, Some(371.97)), rejected);
+    assert_eq!(lost(PolishEnd::BudgetSpent, false, Some(371.97)), Some(PolishEnd::BudgetSpent));
+    // Lower, or within the scoring's own spread; no leg; a leg that did score the stop.
+    assert_eq!(lost(settled, false, Some(-440.79)), None);
+    assert_eq!(lost(settled, false, Some(-340.65)), None);
+    assert_eq!(lost(settled, false, None), None);
+    assert_eq!(lost(settled, true, Some(371.97)), None);
 }
 
 /// The slow re-run of a wide model's stop is announced once (#3721), above 64 free
