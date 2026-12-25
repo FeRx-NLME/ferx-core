@@ -128,9 +128,31 @@ pub struct OdeAutoSwitchState {
     accepted_since_probe: usize,
     pub rk_stiff: usize,
     rk_nonstiff: usize,
+    /// The solve ends once its last `saveat` time is saved, short of the span's end
+    /// ([`Self::ending_at_last_save`]).
+    ends_at_last_save: bool,
 }
 
 impl OdeAutoSwitchState {
+    /// For a solve whose caller reads nothing after its last `saveat` time (the EKF's mean up
+    /// to the next record). The span still sets the first step, so the steps taken are those
+    /// of the full solve. A stiff attempt under `auto` runs to the end all the same: the
+    /// guard judges the whole of it (`integrate_resolved_g_inner`), and so does a run of
+    /// plain attempts on a registered native right-hand side, which no such caller has.
+    pub(crate) fn ending_at_last_save() -> Self {
+        Self { ends_at_last_save: true, ..Self::default() }
+    }
+
+    pub(crate) fn ends_at_last_save(&self) -> bool {
+        self.ends_at_last_save
+    }
+
+    /// Whether a solve of `opts` on the stepper `method` may end at its last `saveat` time.
+    fn may_end_early(&self, opts: &OdeSolverOptions, method: OdeMethod) -> bool {
+        self.ends_at_last_save
+            && (opts.method != OdeMethod::Auto || method == OdeMethod::EXPLICIT_FALLBACK)
+    }
+
     pub fn observe_rk45(&mut self, indicator: f64) -> bool {
         if !indicator.is_nan() && indicator > RK45_STIFFNESS_THRESHOLD {
             self.rk_stiff += 1;
@@ -2661,6 +2683,9 @@ pub fn integrate_dense_g<T: PkNum>(
                 results.push(SolPointG { t: saveat[save_idx], u: u.clone() });
                 save_idx += 1;
             }
+            if save_idx >= saveat.len() && auto_state.may_end_early(opts, method) {
+                break;
+            }
 
             if nonfinite_min_step {
                 consecutive_min_step_clamps += 1;
@@ -2776,7 +2801,9 @@ pub fn integrate_dense_g<T: PkNum>(
     // A segment that stopped short with a non-finite component in its carried state diverged
     // (#1539). Read by value only, like every other driver decision, so the `f64` and dual
     // solves agree on it.
-    let unfinished = t < tf - 1e-15;
+    // A solve that ended at its last `saveat` time finished what was asked of it.
+    let ended = save_idx >= saveat.len() && auto_state.may_end_early(opts, method);
+    let unfinished = t < tf - 1e-15 && !ended;
     let diverged = unfinished && u.iter().any(|v| !v.plain().is_finite());
     // Written once here rather than inside `record`, which cannot see which stepper is active.
     if let Some(s) = stats.as_deref_mut() {
