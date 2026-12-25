@@ -739,7 +739,7 @@ The fit reports `converged: false`, with a warning, when the restart cannot judg
 - the finite-difference gradient could not be formed for some parameters, because the objective could not be evaluated on either side of the estimate;
 - the stop itself could not be evaluated at the tight tolerance, because too many subjects' EBEs did not converge.
 
-The last two happen mostly on ODE models, where under `gradient = fd` the inner solves use finite differences as well. Such a fit can be far from its optimum. On `mm_oral`, `slsqp` ends 12.6 OFV units above it from the bundled start and up to 192 to 224 from starts 20–40% away, and all of them are reported as not converged. A fit that did reach its optimum can be reported as not converged for the same reasons. When the stop itself could not be evaluated and the restart ended no lower, the fit keeps the stop.
+The last two happen mostly on ODE models, where under `gradient = fd` the inner solves use finite differences as well. Such a fit can be far from its optimum. On `mm_oral`, `slsqp` ends 12.6 OFV units above it from the bundled start and up to 192 to 224 from starts 20–40% away, and all of them are reported as not converged. A fit that did reach its optimum can be reported as not converged for the same reasons. When the stop itself could not be evaluated and every restart ended above it, the fit keeps the stop.
 
 Before, these fits reported the stall as converged. Measured with `gradient = fd` and `optimizer = nlopt_lbfgs` on the bundled examples (macOS arm64):
 
