@@ -2524,18 +2524,19 @@ fn run_loop_g(
     true
 }
 
-/// The coefficients of component `i` of method `mb`'s continuous extension, by unit probes: the
-/// sample is `a_u·u_old[i] + Σ_j coef[j]·carried[j]`. Returns `a_u`.
+/// The coefficients of method `mb`'s continuous extension, by unit probes: component `i` of the
+/// sample is `a_u·u_old[i] + Σ_b coef[b]·carried[b·n + i]`, `n` the states, whichever `i` it is.
+/// Returns `a_u`.
 fn interp_coefs(
-    mb: &MethodBodies, theta: f64, dt: f64, i: usize, probe: &mut Vec<f64>, coef: &mut Vec<f64>,
+    mb: &MethodBodies, n: usize, theta: f64, dt: f64, probe: &mut Vec<f64>, coef: &mut Vec<f64>,
 ) -> f64 {
     probe.clear();
     probe.resize(mb.c, 0.0);
-    let a_u = mb.cl.interp(sol::Carried::new(probe, 1), theta, 1.0, dt, i);
+    let a_u = mb.cl.interp(sol::Carried::new(probe, 1), theta, 1.0, dt, 0);
     coef.clear();
-    for j in 0..mb.c {
+    for j in (0..mb.c).step_by(n) {
         probe[j] = 1.0;
-        coef.push(mb.cl.interp(sol::Carried::new(probe, 1), theta, 0.0, dt, i));
+        coef.push(mb.cl.interp(sol::Carried::new(probe, 1), theta, 0.0, dt, 0));
         probe[j] = 0.0;
     }
     a_u
@@ -2625,6 +2626,7 @@ fn run_loop_rev_g(
     let out_w = out_adj.len() / blocks;
     let n_hard = spec.saveat.len();
     let (mut probe, mut coef, mut twice) = (take_buf(), take_buf(), Vec::new());
+    let mut sample = (None, 0.0);
     // The leg whose tape is at hand, where the log has none of its own.
     let (whole, mut leg, mut again) = (log.len > 0, log.legs.len(), take_spare());
     for (at, e) in log.entries.iter().enumerate().rev() {
@@ -2638,14 +2640,20 @@ fn run_loop_rev_g(
                 }
             }
             Entry::Interp { m, idx, i, theta, dt, r } => {
-                let a_u =
-                    interp_coefs(&spec.bodies.methods[m], theta, dt, i, &mut probe, &mut coef);
+                let mb = &spec.bodies.methods[m];
+                // One set for a sample's components, which follow each other.
+                let key = (m, theta.to_bits(), dt.to_bits());
+                if sample.0 != Some(key) {
+                    let a_u = interp_coefs(mb, spec.n, theta, dt, &mut probe, &mut coef);
+                    sample = (Some(key), a_u);
+                }
+                let a_u = sample.1;
                 let (at, c0) = ((n_hard + idx) * nl + i * l, sl.carried[r as usize]);
                 for (a, g) in adj.chunks_exact_mut(stride).zip(out_adj.chunks_exact(out_w)) {
                     for (x, &g) in g[at..at + l].iter().enumerate() {
                         a[(sl.u + i) * l + x] += g * a_u;
-                        for (j, &c) in coef.iter().enumerate() {
-                            a[(c0 + j) * l + x] += g * c;
+                        for (b, &c) in coef.iter().enumerate().filter(|(_, &c)| c != 0.0) {
+                            a[(c0 + b * spec.n + i) * l + x] += g * c;
                         }
                     }
                 }
