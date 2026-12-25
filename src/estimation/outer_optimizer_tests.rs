@@ -14446,6 +14446,7 @@ fn a_settled_leg_with_no_gradient_or_no_start_is_not_verified() {
         best: Some(best),
         first,
         unformed,
+        discarded: false,
     };
     let run = |legs: Vec<UnprofiledLeg>| {
         let mut it = legs.into_iter();
@@ -14476,9 +14477,79 @@ fn a_settled_leg_with_no_gradient_or_no_start_is_not_verified() {
     // Every leg's start rejected, each ending lower: the cap, for the same reason.
     let falling = (0..MAX_POLISH_LEGS).map(|k| leg(fail, -(k as f64), None, 0)).collect();
     assert_eq!(run(falling), (PolishEnd::StartRejected, false));
+    // A discarded first leg ends the loop: the next would start at the same point again.
+    let discarded = UnprofiledLeg { discarded: true, ..leg(fail, 74.29, None, 0) };
+    let again = leg(fail, 1.0, Some(1.0), 0);
+    assert_eq!(run(vec![discarded, again]), (PolishEnd::StartRejected, false));
+    assert_eq!(run(vec![leg(fail, 74.29, None, 0), again]), (PolishEnd::Settled, true));
     // A leg the budget ended keeps its budget verdict.
     let spent = leg(Ok((S::MaxEvalReached, 0.0)), 1.0, None, 3);
     assert_eq!(run(vec![spent]), (PolishEnd::Settled, false));
+}
+
+/// A leg whose start the EBE guard rejected does not replace a lower stop (#3722). Under
+/// `gradient = fd` with a budget of 20, SLSQP stops on `mm_oral` at −340.69 (macOS arm64); the
+/// leg cannot score that point, starts elsewhere, and the fit reported 371.97.
+#[test]
+fn a_leg_that_never_scored_the_stop_does_not_replace_it_by_a_worse_point() {
+    let prep =
+        crate::prepare_run("examples/mm_oral.ferx", Some("data/mm_oral.csv")).expect("prepares");
+    let mut model = prep.parsed.model;
+    model.gradient_method = crate::types::GradientMethod::Fd;
+    let opts = FitOptions {
+        verbose: false,
+        run_covariance_step: false,
+        optimizer: Optimizer::Slsqp,
+        outer_maxiter: 20,
+        ..prep.parsed.fit_options.clone()
+    };
+    let fit = |leg| {
+        with_verify_leg(leg, || {
+            optimize_population(&model, &prep.population, &prep.init_params, &opts)
+        })
+    };
+    let ((stop, _), (after, legs)) = (fit(false), fit(true));
+    eprintln!("MEASURE mm_oral maxiter 20: {} -> {}, {legs:?}", stop.ofv, after.ofv);
+    assert!(!legs.is_empty() && stop.ofv.is_finite(), "fixture: a leg ran");
+    assert!(after.ofv <= stop.ofv + 0.1, "{} is worse than the stop's {}", after.ofv, stop.ofv);
+}
+
+/// The slow re-run of a wide model's stop is announced once (#3721), above 64 free
+/// parameters, and only where the re-run changes the gradient.
+#[test]
+fn a_costly_restart_is_announced_on_the_fixed_ebe_gradient_only() {
+    assert_eq!(costly_restart_warning(64), None);
+    let w = costly_restart_warning(65).expect("above the limit");
+    assert!(w.contains("re-solves every subject's EBEs 130 times"), "{w}");
+    assert!(w.contains("twice for each of 65 free parameters"), "{w}");
+    assert!(w.contains("can take most of the fit's time"), "{w}");
+    assert!(w.contains("If `gradient = fd` is set, removing it"), "{w}");
+    assert!(w.contains("where the model has one"), "{w}");
+
+    let prep =
+        crate::prepare_run("examples/one_cpt_infusion.ferx", Some("data/one_cpt_infusion.csv"))
+            .expect("prepares");
+    let mut model = prep.parsed.model;
+    let opts = FitOptions {
+        verbose: false,
+        run_covariance_step: false,
+        optimizer: Optimizer::NloptLbfgs,
+        ..prep.parsed.fit_options.clone()
+    };
+    let mut announced = |method, limit| {
+        model.gradient_method = method;
+        COSTLY_RESTART_ABOVE.with(|o| o.set(limit));
+        let (r, legs) = with_verify_leg(true, || {
+            optimize_population(&model, &prep.population, &prep.init_params, &opts)
+        });
+        COSTLY_RESTART_ABOVE.with(|o| o.set(None));
+        assert!(!legs.is_empty(), "fixture: a leg ran");
+        r.warnings.iter().filter(|w| w.contains("which can take most of the fit's time")).count()
+    };
+    use crate::types::GradientMethod::{Auto, Fd};
+    assert_eq!(announced(Fd, Some(0)), 1);
+    assert_eq!(announced(Fd, None), 0, "a small model");
+    assert_eq!(announced(Auto, Some(0)), 0, "the exact gradient");
 }
 
 /// Each veto's warning names its own cause and not the other's, the verdict, and the way out.
@@ -14520,6 +14591,7 @@ fn unprofiled_verify_legs_settle_cap_and_budget() {
                     best,
                     first: best.map(|b: f64| b + gain),
                     unformed: 0,
+                    discarded: false,
                 })
             },
         );

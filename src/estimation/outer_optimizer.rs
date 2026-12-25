@@ -6240,6 +6240,9 @@ pub(crate) struct UnprofiledLeg {
     /// How many coordinates of the gradient at its best point were left at 0 because no
     /// finite-difference probe could be scored (#3718).
     pub(crate) unformed: usize,
+    /// The first leg, its start guard-rejected, ended no lower than the stop it was to verify,
+    /// which the fit therefore keeps (#3722). Another leg would start there again and repeat it.
+    pub(crate) discarded: bool,
 }
 
 /// The #2462 verification legs: [`drive_legs`] settling on [`unprofiled_leg_settles`].
@@ -6261,6 +6264,7 @@ pub(crate) fn unprofiled_verify_legs(
     let mut prev_best: Option<f64> = None;
     // The last leg's: its start was guard-rejected, and its [`UnprofiledLeg::unformed`].
     let (mut start_rejected, mut unformed) = (false, 0usize);
+    let discarded = std::cell::Cell::new(false);
     let mut legs_run = 0usize;
     let ((last, _, last_net, _, _), end) = drive_legs(
         (first, true, None, None, false),
@@ -6269,7 +6273,7 @@ pub(crate) fn unprofiled_verify_legs(
             if UNPROFILED_VERIFY_NEVER_SETTLE.with(|c| c.get()) {
                 return false;
             }
-            unprofiled_leg_settles(gain, s.2, s.3, s.4)
+            discarded.get() || unprofiled_leg_settles(gain, s.2, s.3, s.4)
         },
         |s: &Step| {
             if s.1 {
@@ -6283,6 +6287,7 @@ pub(crate) fn unprofiled_verify_legs(
             let l = leg(left)?;
             legs_run += 1;
             (start_rejected, unformed) = (l.first.is_none(), l.unformed);
+            discarded.set(l.discarded);
             let net = prev_best.zip(l.best).map(|(p, b)| p - b);
             // Only from the second leg: the first leg's incumbent was scored at the loose
             // tolerance, so the gap to it is not the objective's resolution at this one.
@@ -6315,7 +6320,8 @@ pub(crate) fn unprofiled_verify_legs(
 }
 
 /// Is a finished #2462 verification leg's incumbent the one the fit keeps (#2507)? The first
-/// leg with a feasible evaluation is; a later one only when it ended strictly lower than the
+/// leg with a feasible evaluation is, unless the caller withholds it
+/// ([`UnprofiledLeg::discarded`]); a later one only when it ended strictly lower than the
 /// incumbent kept so far, since both are at the leg tolerance and the fit restores the lowest
 /// point it evaluated (#59).
 ///
@@ -6573,6 +6579,33 @@ pub(crate) fn unprofiled_verify_cap_warning(last_gain: f64, last_net: Option<f64
          from its own first evaluation, so it is not reported as converged; re-run from \
          these estimates."
     )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lowers [`costly_restart_warning`]'s limit, so a small fit can reach it.
+    pub(crate) static COSTLY_RESTART_ABOVE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The warning that a stop on the fixed-EBE gradient was re-run on the reconverged one where
+/// that is slow (#3721): above [`BOBYQA_MAX_DIM`](crate::types::BOBYQA_MAX_DIM) free
+/// parameters, where `optimizer = auto` takes L-BFGS on a finite-difference gradient too.
+/// `warfarin_dcm` (147) went from 1.4 s to 464 s.
+pub(crate) fn costly_restart_warning(n_free: usize) -> Option<String> {
+    #[cfg(not(test))]
+    let limit = crate::types::BOBYQA_MAX_DIM;
+    #[cfg(test)]
+    let limit = COSTLY_RESTART_ABOVE.with(|o| o.get()).unwrap_or(crate::types::BOBYQA_MAX_DIM);
+    (n_free > limit).then(|| {
+        format!(
+            "The optimizer's stop was verified on a gradient that re-solves every subject's \
+             EBEs {} times (twice for each of {n_free} free parameters), which can take most of \
+             the fit's time. If `gradient = fd` is set, removing it uses the exact gradient \
+             where the model has one, which needs no such re-run.",
+            2 * n_free
+        )
+    })
 }
 
 /// The warning for [`PolishEnd::GradientUnformed`].
@@ -8110,9 +8143,19 @@ fn optimize_nlopt_attempt_probed(
         let cold_at_stop = std::cell::RefCell::new(None::<FinalInnerSolve>);
         // Set for the first leg of a pass ([`leg_pass_applies`]).
         let next_start = std::cell::Cell::new(LegStart::Incumbent);
+        let costly = serves_fixed_ebe_gradient(model, options)
+            .then(|| costly_restart_warning(n_free))
+            .flatten();
+        let mut costly = costly.into_iter();
         let mut run_leg = |left: u32| {
             if plateau_tracker.lock().unwrap().2 == 0 {
                 return None;
+            }
+            if let Some(w) = costly.next() {
+                if verbose {
+                    eprintln!("{w}");
+                }
+                warnings.push(w);
             }
             let (best_x, before) = best_point().filter(|(x, _)| x.len() == n)?;
             // The point and modes the leg starts at: the incumbent and its own modes when the
@@ -8254,6 +8297,13 @@ fn optimize_nlopt_attempt_probed(
                 MIXTURE_LEG_START_MODES
                     .with(|m| m.borrow_mut().push(state.cached_etas_by_class.clone()));
             }
+            // What the fit goes back to if this leg is not kept: before any was, the stop's own.
+            if kept_leg_state.is_none() {
+                kept_leg_state = Some((
+                    last_gradient.lock().unwrap().clone(),
+                    best_solve.lock().unwrap().clone(),
+                ));
+            }
             *leg_best.borrow_mut() = BestPoint::new();
             leg_first.set(None);
             leg_start_rejected.set(false);
@@ -8274,7 +8324,9 @@ fn optimize_nlopt_attempt_probed(
             let first = leg_first.get().filter(|_| !leg_start_rejected.get());
             let gain = first.zip(best).map_or(f64::NAN, |(f, b)| f - b);
             // The first leg's incumbent replaces the loose one: the two are at different
-            // tolerances, and the loose one can be lower by its noise alone. A later leg's
+            // tolerances, and the loose one can be lower by its noise alone. Not when the
+            // leg's start was rejected: it never scored the stop, so ending above it is no
+            // noise (#3722: `mm_oral` went from −340.69 to 371.97). A later leg's
             // replaces it only when lower; otherwise the kept leg's gradient and EBE state
             // go back in, which this leg's improving evaluations overwrote
             // ([`keep_verify_leg`]).
@@ -8286,13 +8338,24 @@ fn optimize_nlopt_attempt_probed(
             });
             #[cfg(not(test))]
             let judged = best;
+            let discarded = kept_leg_best.is_none()
+                && leg_start_rejected.get()
+                && best.is_some_and(|b| b >= before);
+            let judged = judged.filter(|_| !discarded);
             if keep_verify_leg(&mut kept_leg_best, &mut kept_leg_state, judged, &mut live) {
                 *best_seen.lock().unwrap() = leg_best.borrow().clone();
             }
             kept_best_seen.set(kept_leg_best);
             *last_gradient.lock().unwrap() = live.0;
             *best_solve.lock().unwrap() = live.1;
-            let outcome = UnprofiledLeg { ret: r, gain, best, first, unformed: leg_unformed.get() };
+            let outcome = UnprofiledLeg {
+                ret: r,
+                gain,
+                best,
+                first,
+                unformed: leg_unformed.get(),
+                discarded,
+            };
             #[cfg(test)]
             UNPROFILED_VERIFY_LEGS.with(|v| v.borrow_mut().push(outcome));
             if options.verbose {
@@ -10586,30 +10649,15 @@ pub(crate) fn central_diff_packed_gated(
         if xp <= xm {
             continue;
         }
-        let denom = xp - xm;
         xw[k] = xp;
         let fp = eval(&xw);
         xw[k] = xm;
         let fm = eval(&xw);
         xw[k] = x[k];
-        let d = match (usable(fp), usable(fm)) {
-            (true, true) => (fp - fm) / denom,
-            (false, false) => {
-                missing.push(k);
-                continue;
-            }
-            (plus, _) => {
-                let f0 = *centre.get_or_insert_with(|| eval(x));
-                if !usable(f0) {
-                    missing.push(k);
-                    continue;
-                }
-                if plus {
-                    (fp - f0) / (xp - x[k])
-                } else {
-                    (f0 - fm) / (x[k] - xm)
-                }
-            }
+        let f0 = || *centre.get_or_insert_with(|| eval(x));
+        let Some(d) = difference_of_usable(fp, fm, f0, [xm, x[k], xp]) else {
+            missing.push(k);
+            continue;
         };
         if d.is_finite() {
             grad[k] = d;
@@ -10618,6 +10666,26 @@ pub(crate) fn central_diff_packed_gated(
         }
     }
     GatedDiff { grad, nonfinite, missing }
+}
+
+/// The difference of the probes `fp` and `fm` at `[xm, x, xp]`: central when both are usable
+/// ([`is_usable_subject_nll`](crate::stats::likelihood::is_usable_subject_nll)), one-sided
+/// against the centre value `f0` when one is, `None` when neither is, or the centre is not.
+pub(crate) fn difference_of_usable(
+    fp: f64, fm: f64, f0: impl FnOnce() -> f64, [xm, x, xp]: [f64; 3],
+) -> Option<f64> {
+    let usable = crate::stats::likelihood::is_usable_subject_nll;
+    match (usable(fp), usable(fm)) {
+        (true, true) => Some((fp - fm) / (xp - xm)),
+        (false, false) => None,
+        (plus, _) => Some(f0()).filter(|&f0| usable(f0)).map(|f0| {
+            if plus {
+                (fp - f0) / (xp - x)
+            } else {
+                (f0 - fm) / (x - xm)
+            }
+        }),
+    }
 }
 
 /// `central_diff_packed_gated`'s gradient, and the coordinates it zeroed: for a non-finite
@@ -11428,9 +11496,9 @@ pub(crate) struct OuterFdDeclineLog {
     /// count, not a per-subject flag: the same subject declining at two blown-up trials is
     /// two skipped salvages.
     skipped_salvages: AtomicUsize,
-    /// How many coordinates of the **last** population gradient were left at 0 because no
-    /// finite-difference probe could be scored (`GatedDiff::missing`, #3718).
-    unformed: AtomicUsize,
+    /// How many coordinates of the **last** population gradient were left at 0 because their
+    /// finite difference could not be formed (`GatedDiff`, #3718).
+    pub(crate) unformed: AtomicUsize,
     /// Per declined subject, the [`DeclineCause`]s it declined for over the fit, one bit
     /// each: a subject can decline at its mode system on some trial points and in its
     /// recording on others (#2713).
@@ -11484,6 +11552,11 @@ impl DeclineCause {
 }
 
 impl OuterFdDeclineLog {
+    /// Record how many coordinates the finite-difference gradient `d` left at 0 (#3718).
+    pub(crate) fn record_unformed(&self, d: &GatedDiff) {
+        self.unformed.store(d.missing.len() + d.nonfinite.len(), Ordering::Relaxed);
+    }
+
     pub(crate) fn new(n_subjects: usize) -> Self {
         Self {
             declined: (0..n_subjects).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
@@ -12151,7 +12224,7 @@ fn fixed_ebe_gradient_allowed(model: &CompiledModel) -> bool {
 
 /// Whether a fit's outer gradient holds the EBEs fixed: `gradient = fd`, or a model outside
 /// the adjoint's scope, that [`fixed_ebe_gradient_allowed`] lets through. Not a mixture, whose
-/// finite differences re-solve every class's modes (`mixture::mixture_gradient_fd`), and not a
+/// finite differences re-solve every class's modes (`mixture::mixture_fd_difference`), and not a
 /// fit that already reconverges at every evaluation.
 fn serves_fixed_ebe_gradient(model: &CompiledModel, options: &FitOptions) -> bool {
     !crate::sens::provider::analytic_outer_gradient_available(model)
@@ -12393,7 +12466,7 @@ fn population_gradient_with_agq_evaluation(
             bounds,
             options,
         );
-        declines.unformed.store(d.missing.len(), Ordering::Relaxed);
+        declines.record_unformed(&d);
         d.grad
     } else {
         ad_population_gradient(
