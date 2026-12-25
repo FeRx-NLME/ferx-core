@@ -25,6 +25,7 @@ use crate::ode::solver::{self as sol, OdeMethod, OdeSolverOptions, StepClock};
 use crate::ode::SolPointG;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::LazyLock;
 
 /// A recorded body: a chunk program over `[vars…, captures…]` → `[outputs…, guard]`.
 pub struct LoopBody {
@@ -59,14 +60,23 @@ pub struct MethodBodies {
     forced: Vec<LoopBody>,
 }
 
+/// A segment's bodies that carry lanes.
+struct Bodies {
+    /// Per method its bodies.
+    methods: Vec<MethodBodies>,
+    /// Per switch `k` and side, at `2k + pos`, the jump `[u, t] → u⁺` ([`jump_tr`]).
+    jumps: Vec<LoopBody>,
+}
+
 /// One ODE segment of a recording.
 pub struct LoopSpec {
     n: usize,
     n_caps: usize,
     /// `[u, t] → f(u, t)`.
     rhs: LoopBody,
-    /// Per method its bodies.
-    methods: Vec<MethodBodies>,
+    /// The steps and jumps along the directions the segment carries, built when a layout first
+    /// asks for them: one with a [`Basis`] may never.
+    bodies: LazyLock<Bodies, Box<dyn FnOnce() -> Bodies + Send>>,
     t_span: (f64, f64),
     /// The span's ends as captures, when they depend on the inputs (a lagged arrival, a
     /// window's end): the run reads them there instead of `t_span`.
@@ -81,8 +91,6 @@ pub struct LoopSpec {
     ov: Option<sol::OdeSolverOverride>,
     /// The moving switches' functions, `[u, t] → g`, run at the value layout (#2649).
     sw_g: Option<LoopBody>,
-    /// Per switch `k` and side, at `2k + pos`, the jump `[u, t] → u⁺` ([`jump_tr`]).
-    jumps: Vec<LoopBody>,
     /// The bodies' index tables, built at the first layout resolved ([`LoopKernels::resolve`]).
     tables: OnceLock<Arc<LoopTables>>,
     /// Per state the η directions it can carry, at any time of the span (`StateLanes`).
@@ -193,7 +201,7 @@ impl LoopSpec {
     /// Each method's step body (`[u, carried, t, dt] → carried`), for the lane-loop prototype's
     /// measurements (#3080).
     pub(super) fn step_programs(&self) -> Vec<(OdeMethod, Arc<ChunkProgram>)> {
-        self.methods.iter().map(|m| (m.method, m.step.prog.clone())).collect()
+        self.bodies.methods.iter().map(|m| (m.method, m.step.prog.clone())).collect()
     }
     /// The right-hand side body, `[u, t] → f(u, t)`.
     pub(super) fn rhs_program(&self) -> Arc<ChunkProgram> {
@@ -815,20 +823,33 @@ pub(super) fn record_segment(
         .filter(|x| x.dep)
         .fold(DirMask::NONE, |m, x| m | masks.get(x.r as usize).unwrap_or(&DirMask::NONE));
     let u_in: Vec<DirMask> = u0.iter().map(|x| masks[x.r as usize].clone() | &span_dirs).collect();
-    let build = |u_in: Vec<DirMask>, dirs: CapDirs<'_>, basis: Option<Basis>| {
-        let reached = StateLanes::reach(&rhs_p, &jumps_p, &staged, u_in, dirs);
+    // `dirs`: per capture its directions, and the one it is itself.
+    let build = |u_in: Vec<DirMask>, dirs: Vec<(DirMask, u16)>, basis: Option<Basis>| {
+        let caps_r = caps.clone();
+        let of = move |r: u32| {
+            let at = caps_r.iter().position(|&c| c == r);
+            at.map_or((DirMask::NONE, u16::MAX), |c| dirs[c].clone())
+        };
+        let reached = StateLanes::reach(&rhs_p, &jumps_p, &staged, u_in, &of);
         let lanes = if super::reach::pruning() { reached } else { StateLanes::dense(n, &staged) };
-        let state_lanes = |i: usize| lanes.u.get(i).cloned().unwrap_or(DirMask::NONE);
+        let state_dirs = lanes.u.clone();
         // Run on values alone: one program, whatever the directions.
         let on_values =
             |p: &Pending| p.clone().finish(&|_| (DirMask::NONE, u16::MAX), |_| DirMask::NONE);
+        let (staged, jumps_p) = (staged.clone(), jumps_p.clone());
+        let bodies = move || Bodies {
+            methods: (staged.into_iter().enumerate())
+                .map(|(mi, s)| lanes.build(mi, s, &of))
+                .collect(),
+            jumps: (jumps_p.into_iter())
+                .map(|j| j.finish(&of, |i| lanes.u.get(i).cloned().unwrap_or(DirMask::NONE)))
+                .collect(),
+        };
         Arc::new(LoopSpec {
             n,
             n_caps: caps.len(),
             rhs: on_values(&rhs_p),
-            methods: (staged.iter().cloned().enumerate())
-                .map(|(mi, s)| lanes.build(mi, s, dirs))
-                .collect(),
+            bodies: LazyLock::new(Box::new(bodies)),
             t_span,
             span_caps,
             end_save,
@@ -837,9 +858,8 @@ pub(super) fn record_segment(
             opts,
             ov: sol::current_ode_override(),
             sw_g: g_p.as_ref().map(on_values),
-            jumps: jumps_p.iter().map(|j| j.clone().finish(dirs, state_lanes)).collect(),
             tables: OnceLock::new(),
-            state_dirs: lanes.u.clone(),
+            state_dirs,
             basis,
         })
     };
@@ -855,12 +875,10 @@ pub(super) fn record_segment(
     let basis = (own.len() < live(&all).len()).then(|| {
         let dir = |i: usize| own.iter().position(|&x| x == i);
         let mask = |i: usize| dir(i).map_or(DirMask::NONE, DirMask::eta);
-        let dirs = |r: u32| match caps.iter().position(|&c| c == r) {
-            Some(c) => (mask(n + c), dir(n + c).map_or(u16::MAX, |b| b as u16)),
-            None => (DirMask::NONE, u16::MAX),
-        };
+        let dirs =
+            (n..n + caps.len()).map(|i| (mask(i), dir(i).map_or(u16::MAX, |b| b as u16))).collect();
         Basis {
-            spec: build((0..n).map(mask).collect(), &dirs, None),
+            spec: build((0..n).map(mask).collect(), dirs, None),
             live: own.iter().map(|&i| live(&of_input[i])).collect(),
             inputs: own.clone(),
             n_eta,
@@ -868,7 +886,7 @@ pub(super) fn record_segment(
     });
     #[cfg(any(test, feature = "test-support"))]
     super::OWN_SEGMENTS.with(|c| c.set(c.get() + usize::from(basis.is_some())));
-    let spec = build(u_in, &|r| (capture_mask(&masks, r), u16::MAX), basis);
+    let spec = build(u_in, of_input[n..].iter().map(|m| (m.clone(), u16::MAX)).collect(), basis);
     // The record-time values: a run at the value-only layout.
     let vals = rec(|r| r.vals.clone());
     let mut inputs: Vec<f64> = u0v.clone();
@@ -988,14 +1006,15 @@ impl LoopTables {
         let outs: Vec<usize> = (0..spec.n).map(|j| sl.carried[0] + j).collect();
         LoopTables {
             rhs_idx: (0..slots(&spec.rhs) as u32).collect(),
-            methods: spec.methods.iter().map(|mb| tables(spec, mb, sl)).collect(),
+            methods: spec.bodies.methods.iter().map(|mb| tables(spec, mb, sl)).collect(),
             forced: spec
+                .bodies
                 .methods
                 .iter()
                 .map(|mb| mb.forced.iter().map(|b| step_tables(spec, mb, b, sl)).collect())
                 .collect(),
             sw: spec.sw_g.as_ref().map(|b| (0..slots(b) as u32).collect()),
-            jumps: spec.jumps.iter().map(|b| table(b, sl, &vars, &outs)).collect(),
+            jumps: spec.bodies.jumps.iter().map(|b| table(b, sl, &vars, &outs)).collect(),
         }
     }
 }
@@ -1063,10 +1082,11 @@ impl LoopSpec {
     /// Every body's input structure (the bodies a directional layout's kernels fold:
     /// [`super::Plan::th_rank`]).
     pub(super) fn body_specs(&self) -> impl Iterator<Item = &[(DirMask, u16)]> {
-        self.methods
+        self.bodies
+            .methods
             .iter()
             .flat_map(|m| [&m.start, &m.step, &m.accept].into_iter().chain(&m.forced))
-            .chain(&self.jumps)
+            .chain(&self.bodies.jumps)
             .map(|b| b.prog.spec.as_slice())
     }
 }
@@ -1079,17 +1099,17 @@ impl LoopKernels {
     ) -> (&'a LoopBody, &'a Tiered, &'a [u32]) {
         match kind {
             0..=2 => {
-                let (mb, k) = (&spec.methods[m], kind as usize);
+                let (mb, k) = (&spec.bodies.methods[m], kind as usize);
                 (
                     [&mb.start, &mb.step, &mb.accept][k],
                     &self.methods[m][k],
                     &self.t.methods[m][r][k],
                 )
             }
-            3 => (&spec.jumps[m], &self.jumps[m], &self.t.jumps[m]),
+            3 => (&spec.bodies.jumps[m], &self.jumps[m], &self.t.jumps[m]),
             j => {
                 let j = j as usize - 4;
-                (&spec.methods[m].forced[j], &self.forced[m][j], &self.t.forced[m][j][r])
+                (&spec.bodies.methods[m].forced[j], &self.forced[m][j], &self.t.forced[m][j][r])
             }
         }
     }
@@ -1122,11 +1142,13 @@ impl LoopKernels {
         let get = |b: &LoopBody| b.prog.get_ranked(layout, sweep, rank);
         let rhs_f64 = spec.rhs.prog.get(Layout::F64, Sweep::Forward)?;
         let methods = spec
+            .bodies
             .methods
             .iter()
             .map(|m| Some([get(&m.start)?, get(&m.step)?, get(&m.accept)?]))
             .collect::<Option<Vec<_>>>()?;
         let forced = spec
+            .bodies
             .methods
             .iter()
             .map(|mb| mb.forced.iter().map(get).collect::<Option<Vec<_>>>())
@@ -1135,7 +1157,7 @@ impl LoopKernels {
             Some(b) => Some(b.prog.get(Layout::F64, Sweep::Forward)?),
             None => None,
         };
-        let jumps = spec.jumps.iter().map(get).collect::<Option<Vec<_>>>()?;
+        let jumps = spec.bodies.jumps.iter().map(get).collect::<Option<Vec<_>>>()?;
         let sl = Slots::of(spec);
         let t = spec.tables.get_or_init(|| interned(LoopTables::of(spec, sl))).clone();
         let taped = matches!(sweep, Sweep::Taped | Sweep::TapedRows);
@@ -1200,7 +1222,7 @@ impl Slots {
     pub fn of(spec: &LoopSpec) -> Slots {
         let (n, nc) = (spec.n, spec.n_caps);
         // A jump's new state goes into a carried region too.
-        let cm = spec.methods.iter().map(|m| m.c).max().unwrap_or(0).max(n);
+        let cm = spec.bodies.methods.iter().map(|m| m.c).max().unwrap_or(0).max(n);
         let t = n + 2 * cm;
         let caps = t + 2;
         let guard = caps + nc;
@@ -1828,14 +1850,14 @@ struct Hook(Rc<LoopRun>, RefCell<Vec<f64>>);
 impl sol::LaneHook for Hook {
     fn stepper(&self, _n: usize, method: OdeMethod) -> Box<dyn sol::Stepper<f64>> {
         let run = self.0.clone();
-        let m = match run.spec.methods.iter().position(|x| x.method == method) {
+        let m = match run.spec.bodies.methods.iter().position(|x| x.method == method) {
             Some(m) => m,
             None => {
                 run.fail();
                 0
             }
         };
-        let mb = &run.spec.methods[m];
+        let mb = &run.spec.bodies.methods[m];
         let (cl, c) = (mb.cl, mb.c);
         {
             let mut st = run.st.borrow_mut();
@@ -1914,7 +1936,7 @@ impl sol::LaneHook for Hook {
         }
         // Every lane off the continuous extension, which is linear in the lanes: the step's
         // carried state at that lane's stride, from the state it started at.
-        let cl = run.spec.methods[m].cl;
+        let cl = run.spec.bodies.methods[m].cl;
         let buf = run.buf.borrow();
         let base = sl.carried[st.active_cur] * l;
         for lane in 0..l {
@@ -1956,7 +1978,7 @@ impl sol::LaneHook for Hook {
         self.0.take_point(&mut st, soft, diverged);
     }
     fn switches(&self) -> usize {
-        self.0.spec.jumps.len() / 2
+        self.0.spec.bodies.jumps.len() / 2
     }
     fn force(&self, arm: Option<(usize, bool)>) {
         self.0.st.borrow_mut().force = arm.map(|(k, pos)| 2 * k + usize::from(pos));
@@ -2004,7 +2026,7 @@ impl sol::LaneHook for Hook {
             }
         }
         let (kern, table) = (&run.kern.jumps[m], &run.kern.t.jumps[m]);
-        if !run.run(&run.spec.jumps[m], kern, table, m, 3, 0) {
+        if !run.run(&run.spec.bodies.jumps[m], kern, table, m, 3, 0) {
             run.fail();
         }
         let src = sl.carried[0] * l;
@@ -2424,7 +2446,8 @@ fn run_loop_rev_g(
                 }
             }
             Entry::Interp { m, idx, i, theta, dt, r } => {
-                let a_u = interp_coefs(&spec.methods[m], theta, dt, i, &mut probe, &mut coef);
+                let a_u =
+                    interp_coefs(&spec.bodies.methods[m], theta, dt, i, &mut probe, &mut coef);
                 let (at, c0) = ((n_hard + idx) * nl + i * l, sl.carried[r as usize]);
                 for (a, g) in adj.chunks_exact_mut(stride).zip(out_adj.chunks_exact(out_w)) {
                     for (x, &g) in g[at..at + l].iter().enumerate() {
@@ -2454,7 +2477,7 @@ fn run_loop_rev_g(
                     fill(&mut adj, sl.u, spec.n);
                 } else {
                     // The region the body read is dead after it: its adjoints start here.
-                    fill(&mut adj, sl.carried[r as usize], spec.methods[m].c);
+                    fill(&mut adj, sl.carried[r as usize], spec.bodies.methods[m].c);
                 }
                 let kept = &if whole { &log.tape } else { &again }[tape..];
                 // A gradient's two adjoints are one call's, through a doubled table; a rows
