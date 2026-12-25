@@ -2169,6 +2169,37 @@ fn a_packed_function_unpacks_to_itself() {
     assert!(p.bytes() * 4 < whole, "{} B of {whole}", p.bytes());
 }
 
+/// A right-hand side that reads a value kept from another recording reads a register the
+/// recording never made: the body's capture of it fails the recording, where `live_code` once
+/// indexed past its registers. Mutation: `ode_loop::fail_stale` doing nothing -> a panic.
+#[test]
+fn a_value_from_another_recording_fails_the_recording() {
+    let _resets = resets_shared();
+    let stale = {
+        let _rec = begin();
+        let mut x = Tr::eta(0, 0.5);
+        for _ in 0..500 {
+            x = x + Tr::eta(0, 0.5);
+        }
+        end(Some(vec![x.reg()])).expect("records");
+        x
+    };
+    let _rec = begin();
+    let p = [Tr::eta(0, 0.1)];
+    let u0 = [Tr::from_f64(1.0) + p[0]];
+    let rhs = |u: &[Tr], _: &[Tr], _t: Tr, du: &mut [Tr]| du[0] = -stale * u[0] * u[0];
+    let opts = crate::ode::solver::OdeSolverOptions {
+        method: crate::ode::solver::OdeMethod::Rk45,
+        auto_switch: false,
+        ..Default::default()
+    };
+    let mut auto = crate::ode::solver::OdeAutoSwitchState::default();
+    let out = Tr::ode_segment(&rhs, &u0, (0.0, 1.0), &p, &[1.0], &[], &opts, &mut auto)
+        .map(|(hard, _)| hard.iter().flat_map(|s| s.u.iter().map(|v| v.reg())).collect());
+    let failed = end(out);
+    assert_eq!(failed.err().expect("the recording fails").1, FailScope::Subject);
+}
+
 /// A right-hand side that is not affine in the state is a decline of the exact linear path, not a
 /// failure of the recording: `affine_parts` says so (`false`), leaves no guard behind (its call on
 /// the state's placeholder would have required `u > 0.5` of the variable), and the recording

@@ -350,6 +350,7 @@ fn record_body_g(
         }
     }
     for &r in &ins[var_regs.len()..] {
+        fail_stale(r, start_reg);
         let at = match caps.iter().position(|&c| c == r as u32) {
             Some(i) => i,
             None => {
@@ -380,6 +381,18 @@ fn record_body_g(
         },
         out_vals,
     )
+}
+
+/// A register a body reads and does not define is a capture, so it was made before the body's
+/// first, `start`. A later one is nothing the recording holds (a value kept from another
+/// recording): fail the recording instead of indexing past it.
+pub(super) fn fail_stale(r: u32, start: u32) {
+    if r >= start {
+        let why = "a body reads a value from outside the recording".to_string();
+        rec(|x| {
+            x.failed.get_or_insert((why, FailScope::Subject));
+        });
+    }
 }
 
 /// A recorded body whose chunk program is not yet built: building it takes the lanes its input
@@ -1287,6 +1300,8 @@ impl Log {
                 Entry::Body { m, kind, r, t, dt, tape: at } => {
                     let (b, k, table) = kern.body(spec, m, kind, r as usize);
                     if kind == 3 {
+                        // As the run's jump: the lanes it does not write are copied into the
+                        // state too.
                         blocks.for_each(|a| a[sl.carried[0] * l..][..nl].fill(0.0));
                     }
                     buf[sl.t * l] = t;

@@ -425,6 +425,83 @@ fn a_clamp_on_a_state_is_served() {
     }
 }
 
+/// A variable that only an `if` block assigns (#3714): the statements' `vars` scratch kept one
+/// recording's registers for the next, which the `if` read as its value before the block, and
+/// `live_code` indexed past the code. Served and equal to reconverged FD, for a condition on the
+/// clock in either spelling and on a state (a moving switch). The integrator does not stop at a
+/// time the right-hand side tests, so across it the objective is rough at the scale of the
+/// tolerance: the FD of a clock cell takes a tighter solve and a wider step (at 1e-10 and 1e-3
+/// the gap is 2e-3, the same as for `kel = (if (T > 24.0) 1.3 else 1.0)*CL/V`).
+/// Mutation: drop the `vars.clear()` for recording types in `OdeRhsProgram::eval_rhs_g` -> the
+/// fit warns `W_PLAN_FD_FALLBACK`.
+#[test]
+fn a_variable_assigned_only_inside_an_if_is_served() {
+    use crate::types::{FitOptions, Population};
+    let src = "[parameters]\n  theta TVCL(0.2, 0.001, 10.0)\n  theta TVV(10.0, 0.1, 500.0)\n  \
+        theta TVKA(1.5, 0.01, 50.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.04\n  \
+        sigma PROP_ERR ~ 0.02 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  \
+        V = TVV * exp(ETA_V)\n  KA = TVKA\n[structural_model]\n  \
+        ode(obs_cmt=central, states=[depot, central])\n[odes]\n  \
+        if ({COND}) {\n    kel = 1.3*CL/V\n  } else {\n    kel = CL/V\n  }\n  \
+        d/dt(depot) = -KA * depot\n  d/dt(central) = KA * depot / V - kel * central\n\
+        [error_model]\n  DV ~ proportional(PROP_ERR)\n[fit_options]\n  ode_method = {METHOD}\n";
+    let conditions = ["T > 24.0", "TIME > 24.0", "central > 5.0"];
+    let cells: Vec<(&str, &str)> =
+        conditions.iter().flat_map(|&c| ["auto", "rk45", "rodas5p"].map(|m| (c, m))).collect();
+    let oracle = oracle_cells(cells.clone(), &[0, 4, 8]);
+    let times = [1.0, 4.0, 12.0, 23.0, 26.0, 36.0, 50.0];
+    for (cond, method) in cells {
+        let model =
+            parse_model_string(&src.replace("{COND}", cond).replace("{METHOD}", method)).unwrap();
+        let doses: Vec<_> =
+            (0..3).map(|k| DoseEvent::new(20.0 * k as f64, 100.0, 1, 0.0, false, 0.0)).collect();
+        let subjects = (1..=3)
+            .map(|i| {
+                let mut s = subject(&model, doses.clone(), &times, &[0.1, -0.05]);
+                s.id = i.to_string();
+                s
+            })
+            .collect();
+        let pop = Population {
+            subjects,
+            covariate_names: Vec::new(),
+            dv_column: "DV".to_string(),
+            input_columns: Vec::new(),
+            exclusions: None,
+            warnings: Vec::new(),
+        };
+        let opts =
+            FitOptions { outer_maxiter: 2, run_covariance_step: false, ..FitOptions::default() };
+        let r = crate::api::fit(&model, &pop, &model.default_params, &opts).expect("fit");
+        let bad: Vec<_> = r
+            .warnings
+            .iter()
+            .filter(|w| w.contains("W_PLAN_FD_FALLBACK") || w.contains("finite-difference inner"))
+            .collect();
+        assert!(bad.is_empty(), "{cond} {method}: {bad:?}");
+        if !oracle.contains(&(cond, method)) {
+            continue;
+        }
+        let ((rtol, atol), h, bound) = if cond.starts_with("central") {
+            // Measured 3.2e-7.
+            ((1e-10, 1e-12), 1e-3, 2e-6)
+        } else {
+            // Measured 2.1e-5.
+            ((1e-12, 1e-14), 1e-2, 1e-4)
+        };
+        let model = with_tol(model, rtol, atol);
+        let s = subject(&model, doses, &times, &[0.1, -0.05]);
+        let params = moved_params(&model);
+        let x = pack_params(&params);
+        let eta = ebe_for(&model, &s, &params, 1e-12, true);
+        let adj = subject_adjoint_packed_gradient(&model, &s, &params, &x, eta.as_slice(), true)
+            .expect("in adjoint scope");
+        let worst = fd_gap(&model, &s, &params, &adj, true, h);
+        eprintln!("{cond} {method}: worst relative difference {worst:.2e}");
+        assert!(worst < bound, "{cond} {method}: worst relative difference {worst:.2e}");
+    }
+}
+
 /// Reconverged FOCEI subject objective `Fᵢ(x)`, with the EBE re-solved at every `x`. This
 /// external oracle shares no derivative code with either gradient.
 fn reconverged_f(model: &CompiledModel, s: &Subject, template: &ModelParameters, x: &[f64]) -> f64 {

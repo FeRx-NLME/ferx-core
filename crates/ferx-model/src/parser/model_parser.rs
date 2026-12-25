@@ -34678,6 +34678,11 @@ impl OdeRhsProgram {
             reg.run(u, params, &seeds, du, stack);
             return;
         }
+        // As the compiled path's `stack`: a recording type's values are nodes of one recording,
+        // and both the lifted tail and an `if`'s untaken side read what `vars` holds.
+        if T::RECORDS_BRANCHES {
+            vars.clear();
+        }
         // Second-order duals evaluate the original statements. Their cache key would
         // be a bit-for-bit comparison of every key slot's Hessian block on every call —
         // as much memory traffic as the couple of divisions a lift saves (measured on

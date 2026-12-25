@@ -319,22 +319,8 @@ fn edit_distance(a: &str, b: &str) -> usize {
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-extern "C" {
-    /// mimalloc's, which its crate links but does not declare.
-    fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
-}
-
-/// `mi_option_purge_delay` of mimalloc v2.
-const PURGE_DELAY: std::ffi::c_int = 15;
-
-/// Give the pages a fit frees back to the system at once, so that its peak is what it holds and
-/// not what it held: mimalloc keeps them 10 ms by default, for every thread and through its
-/// allocation-heavy phases (120 -> 71 MB for an evaluation of the peak-memory probe's model on
-/// four threads). And no transparent huge pages, 2 MB each for a thread that touches a few KB.
-/// `MIMALLOC_PURGE_DELAY` in the environment still decides.
-fn return_freed_memory() {
-    // SAFETY: an option of the allocator, set while this is the only thread.
-    unsafe { mi_option_set_default(PURGE_DELAY, 0) };
+/// No transparent huge pages, 2 MB each for a thread that touches a few KB.
+fn no_huge_pages() {
     // SAFETY: a flag of this process, taking no pointers; where it is refused nothing changes.
     #[cfg(target_os = "linux")]
     unsafe {
@@ -343,7 +329,7 @@ fn return_freed_memory() {
 }
 
 fn main() {
-    return_freed_memory();
+    no_huge_pages();
     let raw_args: Vec<String> = env::args().collect();
     let args = normalize_args(&raw_args);
 
@@ -945,8 +931,8 @@ fn parse_inits_from_nca_flag(args: &[String]) -> Result<Option<NcaInit>, String>
 mod tests {
     use super::{
         bundle_label, check_summary_line, classify_first_arg, edit_distance, is_help_flag,
-        normalize_args, parse_check_args, parse_inits_from_nca_flag, parse_output_flag,
-        parse_output_format, parse_threads_flag, print_check_human, return_freed_memory, run_check,
+        no_huge_pages, normalize_args, parse_check_args, parse_inits_from_nca_flag,
+        parse_output_flag, parse_output_format, parse_threads_flag, print_check_human, run_check,
         run_summary, subcommand, unknown_tool_hint, CheckArgsError, EstimatesFormat, FirstArg,
         SEARCH_SUBCOMMANDS, SUBCOMMANDS,
     };
@@ -956,27 +942,13 @@ mod tests {
         std::iter::once("ferx").chain(extra.iter().copied()).map(String::from).collect()
     }
 
-    /// The option set by number is mimalloc's purge delay, 10 ms unless set, and a page freed
-    /// goes back at once; huge pages are off. Mutations: another `PURGE_DELAY`, or either call
-    /// dropped.
+    /// Mutation: the call dropped.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn freed_memory_goes_back_at_once() {
-        extern "C" {
-            fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
-        }
-        // SAFETY: reads an option of the allocator.
-        let delay = || unsafe { mi_option_get(super::PURGE_DELAY) };
-        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
-            assert_eq!(delay(), 10);
-            return_freed_memory();
-            assert_eq!(delay(), 0);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            return_freed_memory();
-            // SAFETY: reads a flag of this process.
-            assert_eq!(unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) }, 1);
-        }
+    fn huge_pages_are_off() {
+        no_huge_pages();
+        // SAFETY: reads a flag of this process.
+        assert_eq!(unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) }, 1);
     }
 
     #[test]

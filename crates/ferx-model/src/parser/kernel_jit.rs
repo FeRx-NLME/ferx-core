@@ -385,7 +385,17 @@ impl Rec {
                 let mut step = meets(t);
                 if step.is_none() {
                     let agrees = |o: &&Arc<Template>| t.trace.agrees(&o.trace, at);
-                    let next = self.alts.iter().filter(agrees).find(|o| meets(o).is_some());
+                    // The word at `at` is cheap to read and the prefix is not: one that differs
+                    // from this template's is read first. A wide word is an index, which may be
+                    // equal for unequal decisions.
+                    let differs = |o: &&Arc<Template>| {
+                        let w = o.trace.words.get(at.word);
+                        w.is_some_and(|w| {
+                            w & Trace::WIDE != 0 || t.trace.words.get(at.word) != Some(w)
+                        })
+                    };
+                    let mut alts = self.alts.iter().filter(differs).filter(agrees);
+                    let next = alts.find(|o| meets(o).is_some());
                     step = next.and_then(|o| meets(o));
                     self.replay = next.cloned();
                 }
@@ -3721,8 +3731,8 @@ pub struct Tiered {
     /// ([`Self::final_tier`]) is compiled — nothing reads it after that. An interpreting call
     /// holds its own `Arc` for the length of the call, so a compile that swaps the final entry
     /// point in on another thread cannot free the function under it. Kept while the kernel is
-    /// still below its final tier, including after a failed or panicked compile: packed,
-    /// and as it is besides while the interpreter runs it.
+    /// still below its final tier, including after a failed or panicked compile: as built
+    /// until native code serves, packed from then on.
     f: Mutex<Ir>,
     /// The function's instruction count, which outlives it: what picks the last tier.
     n_insts: usize,
@@ -3759,10 +3769,10 @@ pub struct Tiered {
 
 /// A kernel's function ([`Tiered::f`]).
 struct Ir {
-    /// `None` once the final tier is compiled.
-    packed: Option<ir::Packed>,
-    /// As the interpreter runs it: from the first call to the first tier's.
+    /// As the interpreter runs it: until the first tier is compiled.
     open: Option<Arc<Func>>,
+    /// For the later tiers' compiles: from the first tier to the final one.
+    packed: Option<ir::Packed>,
 }
 
 /// Compile the tier `k` has earned, on the calling thread. The call that crosses a promotion
@@ -3839,7 +3849,7 @@ impl Tiered {
             want: std::sync::atomic::AtomicU8::new(0),
             queued: std::sync::atomic::AtomicBool::new(false),
             prefix,
-            f: Mutex::new(Ir { packed: Some(ir::Packed::new(&f)), open: None }),
+            f: Mutex::new(Ir { open: Some(Arc::new(f)), packed: None }),
             n_insts,
             layout,
             n_in,
@@ -3983,9 +3993,11 @@ impl Tiered {
             // its previous entry point, which may be the interpreter, so it keeps the function.
             if compiled {
                 let mut f = self.lock_ir();
-                f.open = None;
+                let open = f.open.take();
                 if want >= self.final_tier() {
                     f.packed = None;
+                } else if let Some(open) = open {
+                    f.packed = Some(ir::Packed::new(&open));
                 }
             }
         }
@@ -4119,12 +4131,8 @@ impl Tiered {
         &self, base: *mut f64, adj: *mut f64, idx: *const u32, lits: *const f64, seeds: usize,
         stride: usize,
     ) -> bool {
-        let f = {
-            let mut f = self.lock_ir();
-            let Ir { packed: Some(p), open } = &mut *f else {
-                return false;
-            };
-            open.get_or_insert_with(|| Arc::new(p.unpack())).clone()
+        let Some(f) = self.ir() else {
+            return false;
         };
         interpret_func(
             &f,
@@ -8383,9 +8391,12 @@ mod seg_tests {
             let idx: Vec<u32> = (0..=m as u32).collect();
             let inp: Vec<f64> = (0..(m + 1) * l).map(|k| 0.5 + (k as f64 * 0.37).sin()).collect();
             let mut want = inp.clone();
-            // Whole only while the interpreter runs it.
-            let packed = || t.lock_ir().open.is_none();
-            assert!(packed(), "{m} inputs: packed before a call");
+            // As built until native code serves, packed from then on.
+            let held = || {
+                let f = t.lock_ir();
+                (f.open.is_some(), f.packed.is_some())
+            };
+            assert_eq!(held(), (true, false), "{m} inputs: as built before a call");
             // SAFETY: `idx` names `m + 1` lane blocks of `want`.
             assert!(unsafe {
                 t.interpret(
@@ -8399,7 +8410,7 @@ mod seg_tests {
             });
             let want = want[m * l];
             assert!(want.is_finite() && want != inp[m * l]);
-            assert!(!packed(), "{m} inputs: whole while interpreted");
+            assert_eq!(held(), (true, false), "{m} inputs: as built while interpreted");
             let mut buf = inp.clone();
             for n in 1..=last_calls + 16 {
                 buf[m * l] = 0.0;
@@ -8409,7 +8420,7 @@ mod seg_tests {
                 };
                 assert_eq!(buf[m * l].to_bits(), want.to_bits(), "{m} inputs, call {n}");
                 if t.tier.load(Relaxed) == 1 {
-                    assert!(packed(), "{m} inputs, call {n}: packed once native code serves");
+                    assert_eq!(held(), (false, true), "{m} inputs, call {n}: packed with code");
                 }
                 if n == TIER2_CALLS {
                     assert_eq!(t.tier.load(Relaxed), 2, "{m} inputs at tier 2");
