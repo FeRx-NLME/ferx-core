@@ -19,6 +19,7 @@ pub mod impmap;
 pub mod importance_sampling;
 pub(crate) mod inner_metric;
 pub mod inner_optimizer;
+pub(crate) mod mu_shift;
 pub(crate) use ferx_model::estimation::inner_settings;
 pub mod mixture;
 pub(crate) mod mstep_newton;
