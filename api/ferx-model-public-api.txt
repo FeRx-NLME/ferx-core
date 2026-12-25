@@ -1288,6 +1288,7 @@ pub fn ferx_model::sens::num::BranchCmp::holds(self, a: f64, b: f64) -> bool
 #[non_exhaustive] pub enum ferx_model::sens::num::HostFn
 pub ferx_model::sens::num::HostFn::ForcingScale
 pub ferx_model::sens::num::HostFn::FrechetShape
+pub ferx_model::sens::num::HostFn::LuDiagonal
 pub ferx_model::sens::num::HostFn::LuFactor
 pub ferx_model::sens::num::HostFn::NakagamiShape
 pub ferx_model::sens::num::HostFn::PadeSquarings
