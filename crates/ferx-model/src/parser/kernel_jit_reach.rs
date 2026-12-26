@@ -349,9 +349,11 @@ fn adjoint_needed(
                     used[k as usize % n] |= need[d as usize];
                 }
                 let mut st = needed_states(&adj, used);
-                // A jump may couple any states: the diagnostic does not follow it.
+                // A jump may couple any states and read what only the switch does: it is not
+                // followed, so every argument may matter.
                 if spec.has_switches() && any {
                     st = vec![true; n];
+                    args.iter().for_each(|&a| need[a as usize] = true);
                 }
                 let mut mark = |a: usize| need[args[a] as usize] = true;
                 for i in (0..n).filter(|&i| st[i]) {
@@ -1277,6 +1279,51 @@ mod tests {
         // Measured 2.9e-15, and 9.4e-8 on the first two models; 9.1e-7 on the last, whose states
         // move by more: the differences' own error (`reltol / h` is 1e-5 of a state).
         assert!(fd_gap[0].max(fd_gap[1]) < 5e-7 && fd_gap[2] < 3e-6, "{fd_gap:?}");
+    }
+
+    /// A state that a later segment reads in its switch's function alone, as the threshold, is
+    /// read: the crossing moves with it, and with it what the segment returns. Mutation: a
+    /// switched call's captures not all marked.
+    #[test]
+    fn a_state_only_a_later_switch_reads_is_read() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        FORCE.with(|f| f.set(true));
+        let _rec = begin();
+        let k = |c: f64| Tr::from_f64(c);
+        let grow = |u: &[Tr], _: &[Tr], _t: Tr, du: &mut [Tr]| {
+            du[0] = k(0.1) * u[0];
+            du[1] = k(-0.2) * u[1];
+        };
+        let u = [k(1.0) + Tr::eta(0, 0.1), k(1.0) + Tr::eta(1, 0.1)];
+        let opts = OdeSolverOptions::default();
+        let mut auto = OdeAutoSwitchState::default();
+        let (h, _) = Tr::ode_segment(&grow, &u, (0.0, 1.0), &[], &[1.0], &[], &opts, &mut auto)
+            .expect("records as a loop call");
+        // The next segment starts from state 1; its rate halves where it falls below state 0.
+        let sw = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
+            crate::ode::solver::note_switches(1);
+            let g = u[0] - k(0.5) * p[0];
+            let side = if u.len() > 2 { g + u[2] } else { g };
+            let on = Tr::select_if(crate::sens::num::BranchCmp::Gt, side, k(0.0), k(1.0), k(0.5));
+            du[0] = -(on * u[0]);
+            du[1] = k(-0.1) * u[1];
+            if du.len() > 2 {
+                du[2] = g;
+            }
+        };
+        let (p, start) = ([h[0].u[0]], [h[0].u[1], k(1.0)]);
+        let (h, _) = Tr::ode_segment(&sw, &start, (1.0, 3.0), &p, &[3.0], &[], &opts, &mut auto)
+            .expect("records as a loop call");
+        let y = [h[0].u[0].reg()];
+        let (found, switched) = rec(|r| {
+            let of = |c: &CallKind| matches!(c, CallKind::Ode(s) if s.has_switches());
+            let sites = call_sites(&r.code);
+            let need = adjoint_needed(&r.code, r.n_regs as usize, &r.loops, &y, &sites);
+            (need[&sites[0].0].clone(), r.loops.iter().any(of))
+        });
+        let _ = end(Some(y.to_vec()));
+        assert!(switched, "the second segment watches its switch");
+        assert_eq!(found, [true, true], "the first segment's states");
     }
 
     /// A guard that fails on the stages of a step no row of which is swapped, and which the driver
