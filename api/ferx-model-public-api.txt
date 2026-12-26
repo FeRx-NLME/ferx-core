@@ -2328,6 +2328,10 @@ pub ferx_model::types::SaemOfv::Agq
 pub ferx_model::types::SaemOfv::Focei
 pub ferx_model::types::SaemOfv::Imp
 pub ferx_model::types::SaemOfv::Saem
+pub enum ferx_model::types::SaemPx
+pub ferx_model::types::SaemPx::All
+pub ferx_model::types::SaemPx::Exploration
+pub ferx_model::types::SaemPx::Off
 pub enum ferx_model::types::ScaleAdaptation
 pub ferx_model::types::ScaleAdaptation::Interval
 pub ferx_model::types::ScaleAdaptation::RobbinsMonro
@@ -2917,6 +2921,7 @@ pub ferx_model::types::FitOptions::saem_ofv_pilot_samples: usize
 pub ferx_model::types::FitOptions::saem_ofv_samples: usize
 pub ferx_model::types::FitOptions::saem_omega_burnin: usize
 pub ferx_model::types::FitOptions::saem_px: bool
+pub ferx_model::types::FitOptions::saem_px_omega: ferx_model::types::SaemPx
 pub ferx_model::types::FitOptions::saem_scale_adaptation: ferx_model::types::ScaleAdaptation
 pub ferx_model::types::FitOptions::saem_scale_deadband: core::option::Option<(f64, f64)>
 pub ferx_model::types::FitOptions::saem_seed: core::option::Option<u64>
