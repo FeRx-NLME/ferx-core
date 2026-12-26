@@ -188,13 +188,8 @@ fn iov_saem_smoke_returns_finite_ofv() {
 /// gradient cap starved the omega step and the fit stalled at OFV ≈ 292 with the
 /// variance components pinned near their initial values.
 ///
-/// The cold-start SLSQP path uses a fixed-EBE FD gradient (the same gradient
-/// bias that motivated switching the default optimizer to BOBYQA in PR #155)
-/// and terminates at platform-dependent points a few OFV units above the true
-/// minimum: macOS arm64 reaches 307.8, Linux x86_64 stalls at 314.7. The
-/// SAEM→FOCEI chain tests above are the platform-independent reference. The
-/// tolerance here is therefore 10 OFV units — wide enough to absorb that
-/// platform gap while still catching the pre-fix stall at OFV ≈ 292. The
+/// The fit ends at 308.830464808 on macOS arm64 and Linux arm64 (NONMEM: 308.83). It used to
+/// stall at 314.7 on Linux x86_64 (#160), which the bound now rejects. The
 /// companion `omega_iov > 0.02` assertion guards the mechanism that #101
 /// rec #2 actually fixed (variance component moves off its 0.01 init).
 // Re-enabled (#335): cold-start SLSQP on this IOV model used to stall at OFV 343.5
@@ -206,12 +201,11 @@ fn iov_saem_smoke_returns_finite_ofv() {
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn iov_pure_slsqp_from_cold_start_reaches_minimum() {
     let focei = run_single(EstimationMethod::FoceI, Optimizer::Slsqp);
+    eprintln!("MEASURE pure SLSQP: OFV {:.9}", focei.ofv);
     assert!(
-        (focei.ofv - IOV_FOCEI_OFV).abs() < 10.0,
+        (focei.ofv - 308.8305).abs() < 1e-2,
         "pure FOCEI/SLSQP from the cold default start must reach the FOCEI \
-         minimum {:.2} (within 10 OFV units for platform-dependent SLSQP \
-         termination), got {:.4}",
-        IOV_FOCEI_OFV,
+         minimum 308.8305, got {:.4}",
         focei.ofv
     );
     // The fix is specifically about moving the IOV variance off its init: Ω_iov

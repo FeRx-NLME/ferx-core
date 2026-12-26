@@ -15835,7 +15835,7 @@ fn walk_twin_switch_fixture(
     )
     .expect("subject 136 reads");
     let subject = pop.subjects.into_iter().next().expect("one subject");
-    // [η_CL, η_V1, η_MTT, κ_1, κ_2] near the point, η_CL 0.1 below it: off the mode on the walk's
+    // [η_CL, η_V1, η_MTT, κ_1, κ_2] near the point, η_CL 0.2 below it: off the mode on the walk's
     // side, where the point itself sits on the switch to the last bit.
     let eta_hat = vec![
         -0.69135785086337447,

@@ -30892,7 +30892,7 @@ pub enum Op {
     /// the code a `[covariate_nn]` runs, on every evaluator.
     Tanh,
     Softplus,
-    /// `sin(x)` / `cos(x)` in radians (#2720): `f64::sin`/`f64::cos` on every
+    /// `sin(x)` / `cos(x)` in radians (#2720): `ferx_model::math`'s on every
     /// evaluator, the dual jets lifted from the same values.
     Sin,
     Cos,
@@ -32342,7 +32342,7 @@ pub fn apply_unary<T: crate::sens::num::vm::VmNum>(op: Op, v: T) -> T {
     }
 }
 
-/// `sin(x)` on any number type (#2720): the value is `f64::sin` bit for bit, and the
+/// `sin(x)` on any number type (#2720): the value is `PortableMath::psin` bit for bit, and the
 /// jet carries `sin⁽ⁿ⁾` through n = 4 (the covariance step's nested dual reads all four).
 #[inline]
 pub fn sin_g<T: crate::sens::num::PkNum>(x: T) -> T {

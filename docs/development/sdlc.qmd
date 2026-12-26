@@ -636,11 +636,13 @@ Linux. macOS fits used to differ, because the **OS math library** rounds the las
 bit of `exp`, `ln` or `pow` differently (#1688). Library code now calls portable
 versions instead: `ferx_model::math` for the functions and `ferx_model::dist` for
 random draws. `tools/preflight.sh clippy` rejects the standard library's methods in
-library code (`clippy.toml`). Test code may still use them, so a test that compares
-bits must take its expected value from `ferx_model::math`.
+library code (`clippy.toml`). It lints the libraries only: test code and the
+developer binaries in `src/bin/` may still use them, so a test that compares bits must
+take its expected value from `ferx_model::math`.
 
 A fit that differs between two platforms is now a defect, not a property of the
-platform. Numbers recorded before this change still name the platform they were
+platform. One exception remains: the matrix-product library picks its kernel by CPU, so an
+x86 CPU without fused multiply-add can still round differently. Numbers recorded before this change still name the platform they were
 measured on.
 
 To get a Linux number locally, run cargo through Docker:

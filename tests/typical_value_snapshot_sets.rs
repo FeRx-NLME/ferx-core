@@ -1631,9 +1631,8 @@ fn states_read_each_dose_attribute_at_its_own_record_not_the_first() {
 ///   engines integrating the same system. Bounds come from the Linux reference platform
 ///   (`tools/linux-test.sh`, Linux/aarch64, glibc 2.41), as the worst relative gap over the
 ///   four observations: 3.37e-7 at the default 1e-4/1e-6 and 4.78e-11 at 1e-8/1e-10, each
-///   bounded at ~10×. At 1e-12/1e-14 Linux measures 4.03e-16. The gap there is roundoff,
-///   not truncation, and the libm decides it, so macOS arm64 measures 3.99e-15 (its first
-///   two gaps match Linux to every printed digit). The 1e-14 bound is 25× the Linux value
+///   bounded at ~10×. At 1e-12/1e-14 it is 3.24e-15, roundoff and not truncation. macOS
+///   arm64 measures the same three gaps. The 1e-14 bound is 3× the measured value
 ///   and still nine orders below a lost dose. A dose quantity read at observation 1
 ///   (`MTT = −9` clamps the transit kernel) loses the drug and misses every bound by
 ///   orders of magnitude.
@@ -1687,6 +1686,7 @@ fn fit_ipred_is_the_prediction_of_the_population_fit_scores() {
             assert!(b.is_finite() && c.is_finite() && *c > 0.1, "live drug: {bad:?} vs {ctl:?}");
             worst = worst.max(((b - c) / c).abs());
         }
+        eprintln!("MEASURE rtol {reltol:e}: worst relative gap {worst:.3e}");
         assert!(
             worst <= bound,
             "rtol {reltol:e}: the two engines disagree by {worst:e} relative, beyond the \

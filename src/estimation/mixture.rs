@@ -4368,7 +4368,7 @@ mod tests {
             live = live.max(moved);
         }
         eprintln!("MEASURE #2906 salvaged vs whole-objective FD: worst rel {worst:e}; subject 0's terms move it by {live:e}");
-        // Measured 6.0e-4: the whole-objective difference is the noisier side.
+        // Measured 6.0e-4.
         assert!(worst < 1.5e-3, "salvaged vs FD worst rel {worst:e}");
         assert!(
             live > 100.0 * worst,
