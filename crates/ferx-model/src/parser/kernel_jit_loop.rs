@@ -103,8 +103,9 @@ pub struct LoopSpec {
     end_save: bool,
     saveat: Vec<f64>,
     interp_at: Vec<f64>,
-    /// The run ends at the last `saveat` time (`OdeAutoSwitchState::ending_at_last_save`).
-    ends_at_last_save: bool,
+    /// The detector state a solve with one of its own entered with
+    /// (`OdeAutoSwitchState::of_one_solve`); `None` for one that shares the plan's.
+    own_auto: Option<sol::OdeAutoSwitchState>,
     opts: OdeSolverOptions,
     /// The solver override `opts` were resolved under: a phase of the fit that arms another
     /// (a final inner loop or covariance step at tighter tolerances) must not run this call.
@@ -968,7 +969,7 @@ pub(super) fn record_segment(
         }
     }
     let end_save = span_caps[1].is_some() && saveat.last() == Some(&t_span.1);
-    let ends_at_last_save = auto.ends_at_last_save();
+    let own_auto = auto.is_of_one_solve().then_some(*auto);
     // A moving end shifts every state, by the directions it carries.
     // Kept though no test tells it apart: an end that moves is a capture as well (`span_caps`),
     // and reaches the states through the clock and the last step from there.
@@ -1011,7 +1012,7 @@ pub(super) fn record_segment(
             end_save,
             saveat: saveat.to_vec(),
             interp_at: interp_at.to_vec(),
-            ends_at_last_save,
+            own_auto,
             opts,
             ov: sol::current_ode_override(),
             sw_g: g_p.as_ref().map(on_values),
@@ -2487,15 +2488,10 @@ fn run_loop_g(
         &spec.saveat
     };
     let hook: Rc<dyn sol::LaneHook> = Rc::new(Hook(run.clone(), RefCell::new(Vec::new())));
-    // Such a segment's solve has a detector of its own, as on the generic paths, not the one
-    // the plan's segments share.
-    let mut own_auto;
-    let auto = if spec.ends_at_last_save {
-        own_auto = sol::OdeAutoSwitchState::ending_at_last_save();
-        &mut own_auto
-    } else {
-        auto
-    };
+    // A solve with a detector of its own keeps it, as on the generic paths, instead of the
+    // one the plan's segments share.
+    let mut own = spec.own_auto;
+    let auto = own.as_mut().unwrap_or(auto);
     let (hard, soft) = sol::with_lane_hook(hook, || {
         sol::integrate_nonlinear_f64(&rhs_f, &u0, t_span, saveat, &spec.interp_at, &spec.opts, auto)
     });

@@ -128,23 +128,29 @@ pub struct OdeAutoSwitchState {
     accepted_since_probe: usize,
     pub rk_stiff: usize,
     rk_nonstiff: usize,
-    /// The solve ends once its last `saveat` time is saved, short of the span's end
-    /// ([`Self::ending_at_last_save`]).
+    /// The state is one solve's own, not carried on to the next ([`Self::of_one_solve`]).
+    one_solve: bool,
+    /// The solve ends once its last `saveat` time is saved, short of the span's end.
     ends_at_last_save: bool,
 }
 
 impl OdeAutoSwitchState {
-    /// For a solve whose caller reads nothing after its last `saveat` time (the EKF's mean up
-    /// to the next record). The span still sets the first step, so the steps taken are those
-    /// of the full solve. A stiff attempt under `auto` runs to the end all the same: the
-    /// guard judges the whole of it (`integrate_resolved_g_inner`), and so does a run of
-    /// plain attempts on a registered native right-hand side, which no such caller has.
-    pub(crate) fn ending_at_last_save() -> Self {
-        Self { ends_at_last_save: true, ..Self::default() }
+    /// For a solve with a detector of its own (the EKF's mean from one record to the next),
+    /// on every path: a recorded plan shares one state among its segments, and keeps such a
+    /// call apart from it.
+    ///
+    /// With `ends_at_last_save` the caller reads nothing after the last `saveat` time. The
+    /// span still sets the first step, so the steps taken are those of the full solve. A stiff
+    /// attempt under `auto` runs to the end all the same: the guard judges the whole of it
+    /// (`integrate_resolved_g_inner`), and so does a run of plain attempts on a registered
+    /// native right-hand side, which no such caller has.
+    pub(crate) fn of_one_solve(ends_at_last_save: bool) -> Self {
+        Self { one_solve: true, ends_at_last_save, ..Self::default() }
     }
 
-    pub(crate) fn ends_at_last_save(&self) -> bool {
-        self.ends_at_last_save
+    /// Whether this is the state of [`Self::of_one_solve`].
+    pub(crate) fn is_of_one_solve(&self) -> bool {
+        self.one_solve
     }
 
     /// Whether a solve of `opts` on the stepper `method` may end at its last `saveat` time.

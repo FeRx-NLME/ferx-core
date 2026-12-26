@@ -293,9 +293,9 @@ fn kalman_update<T: VmNum>(
 /// recordings carry): the solve starts from the state flowed back by a moving start's jet, and
 /// its point at a moving end is flowed on by the end's. On `f64` both are no-ops.
 ///
-/// With `ends_early`, `saveat` stops short of the span's end and so does the solve: its steps are
-/// those of the full solve up to the last `saveat` time
-/// ([`OdeAutoSwitchState::ending_at_last_save`]).
+/// Each solve has a stiffness detector of its own ([`OdeAutoSwitchState::of_one_solve`]). With
+/// `ends_early`, `saveat` stops short of the span's end and so does the solve: its steps are those
+/// of the full solve up to the last `saveat` time.
 #[allow(clippy::too_many_arguments)]
 fn integrate_mean<T: VmNum, R: EkfRhs>(
     rhs: &R, active: &[(usize, T)], u: &[T], span: (T, T), params: &[T], anchors: Anchors<T>,
@@ -327,11 +327,7 @@ fn integrate_mean<T: VmNum, R: EkfRhs>(
         Some(d) => flow(u, t0, d, -d),
         None => u.to_vec(),
     };
-    let mut auto = if ends_early {
-        OdeAutoSwitchState::ending_at_last_save()
-    } else {
-        OdeAutoSwitchState::default()
-    };
+    let mut auto = OdeAutoSwitchState::of_one_solve(ends_early);
     // Uncertified closure: never the exact path (see `solve_ode`).
     let mut sol = solve_ode_g_with_auto_state(
         &f,
@@ -3794,11 +3790,7 @@ pub mod tests {
         let span = (0.0, 24.0);
         let solve = |rhs: &crate::ode::solver::RhsG<'_, f64>, method, early: bool| {
             let opts = OdeSolverOptions { method, ..OdeSolverOptions::default() };
-            let mut auto = if early {
-                OdeAutoSwitchState::ending_at_last_save()
-            } else {
-                OdeAutoSwitchState::default()
-            };
+            let mut auto = OdeAutoSwitchState::of_one_solve(early);
             with_solver_stats(|| {
                 solve_ode_g_with_auto_state(rhs, &[1.0], span, &[], &saveat, &opts, &mut auto)
             })
@@ -3838,7 +3830,7 @@ pub mod tests {
     ///
     /// Measured: 62 steps with 60 records against 1014 when each leg runs to the segment's
     /// end. Mutations: not asking [`integrate_mean`] to end early fails the `f64` count; a loop
-    /// call that does not keep the request (`LoopSpec::ends_at_last_save`) fails the replay's.
+    /// call that does not keep the request (`LoopSpec::own_auto`) fails the replay's.
     #[test]
     fn the_filter_integrates_each_leg_once() {
         use crate::ode::solver::with_solver_stats;
