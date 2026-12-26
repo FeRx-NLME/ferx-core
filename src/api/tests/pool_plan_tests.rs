@@ -568,6 +568,35 @@ fn a_scoped_pool_installs_the_inner_settings_on_every_worker() {
     assert_eq!(wrong, 0, "{wrong}/64 jobs read other inner settings");
 }
 
+/// A verification leg's pool lifts `gradient = fd` for the call and for the jobs it fans out,
+/// whether the options or the model asked for it, and for nothing else (#3721): not the caller
+/// afterwards, and not a call nested inside it.
+#[test]
+fn an_exact_gradient_pool_lifts_forced_fd_for_its_own_work_only() {
+    use crate::types::GradientMethod::{self, Fd};
+    let mut fd_model = crate::test_helpers::analytical_model(Fd);
+    for threads in [None, Some(3)] {
+        for model_flag in [true, false] {
+            fd_model.gradient_method = if model_flag { Fd } else { GradientMethod::Auto };
+            let model = &fd_model;
+            let options = FitOptions { threads, gradient_method: Fd, ..Default::default() };
+            let forced = || GradientMethod::forced_fd(model);
+            crate::pool::with_fit_scope(&options, || {
+                assert!(forced(), "the fit's own scope");
+                let exact = crate::pool::ExactGradientPool::lease(&options).expect("a pool");
+                let (here, jobs, nested) = exact.run(|| {
+                    let nested = crate::pool::with_fit_scope(&options, forced).expect("nested");
+                    (forced(), jobs_read(forced), nested)
+                });
+                assert!(!here && jobs.iter().all(|f| !f), "{threads:?} {model_flag}");
+                assert!(nested, "a nested call's own gradient = fd");
+                assert!(forced() && jobs_read(forced).iter().all(|f| *f), "after");
+            })
+            .expect("runs");
+        }
+    }
+}
+
 /// T3, both arms of `with_fit_scope`'s run-inline predicate in one test, and the ODE twin.
 ///
 /// (a) A call that asks for the *default* scope, made on a worker of a pool carrying another
