@@ -14539,9 +14539,19 @@ fn legs_that_never_scored_the_stop_do_not_replace_it_by_a_worse_point() {
         })
     };
     let (stop, _) = fit(false);
-    UNPROFILED_VERIFY_LOSE_THE_STOP.with(|c| c.set(true));
-    let (after, legs) = fit(true);
-    UNPROFILED_VERIFY_LOSE_THE_STOP.with(|c| c.set(false));
+    let lose = |rejected| {
+        HELD_SOLVE_AT_RESTORED.with(|c| c.set(None));
+        UNPROFILED_VERIFY_LOSE_THE_STOP.with(|c| c.set(Some(rejected)));
+        let r = fit(true);
+        UNPROFILED_VERIFY_LOSE_THE_STOP.with(|c| c.set(None));
+        r
+    };
+    // The same legs behind a first one that did score its start replace the stop.
+    let (replaced, legs) = lose(false);
+    assert!(legs[0].first.is_some() && replaced.ofv > stop.ofv + 0.1, "{}", replaced.ofv);
+    let (after, legs) = lose(true);
+    let held_at_restored = HELD_SOLVE_AT_RESTORED.with(|c| c.get());
+    assert_eq!(held_at_restored, Some(true), "the stop's own EBE state");
     eprintln!("MEASURE lost stop: {} -> {}, {legs:?}", stop.ofv, after.ofv);
     assert!(legs[0].first.is_none(), "fixture: its start was rejected");
     let lowest = legs.iter().filter_map(|l| l.best).fold(f64::INFINITY, |a, b| {
@@ -14562,12 +14572,59 @@ fn legs_that_never_scored_the_stop_do_not_replace_it_by_a_worse_point() {
     let capped = PolishEnd::LegCapReached { last_gain: 1.0 };
     assert_eq!(lost(settled, false, Some(371.97)), rejected);
     assert_eq!(lost(capped, false, Some(371.97)), rejected);
+    // Its gradient is missing at the legs' end, not at the stop the fit reports.
+    let unformed = PolishEnd::GradientUnformed { coordinates: 7 };
+    assert_eq!(lost(unformed, false, Some(371.97)), rejected);
+    assert_eq!(lost(unformed, false, Some(-440.79)), None);
     assert_eq!(lost(PolishEnd::BudgetSpent, false, Some(371.97)), Some(PolishEnd::BudgetSpent));
     // Lower, or within the scoring's own spread; no leg; a leg that did score the stop.
     assert_eq!(lost(settled, false, Some(-440.79)), None);
     assert_eq!(lost(settled, false, Some(-340.65)), None);
     assert_eq!(lost(settled, false, None), None);
     assert_eq!(lost(settled, true, Some(371.97)), None);
+}
+
+/// The unformed-coordinate count is read at the leg's best point, also where that point was
+/// first scored without a gradient and scores a little higher with one, as under SLSQP. A
+/// gradient at another, higher point leaves it alone.
+#[test]
+fn a_leg_counts_unformed_coordinates_at_its_best_point() {
+    let mut best = BestPoint::new();
+    assert!(gradient_is_at_the_incumbent(best.get(), &[1.0, 2.0], 5.0), "the first point");
+    best.observe(1, &[1.0, 2.0], 5.0, 5.0);
+    assert!(gradient_is_at_the_incumbent(best.get(), &[1.5, 2.0], 4.9), "a lower one");
+    assert!(gradient_is_at_the_incumbent(best.get(), &[1.0, 2.0], 5.01), "the same one again");
+    assert!(!gradient_is_at_the_incumbent(best.get(), &[1.5, 2.0], 5.0), "another one");
+}
+
+/// The same through a fit with `slsqp`, whose line search scores the points it accepts without
+/// a gradient first: a leg's count comes from the last gradient at its best point. It came
+/// from an earlier one, so a leg could report 0 where seven coordinates had no gradient
+/// (`mm_oral`, `gradient = fd`).
+#[test]
+fn an_slsqp_leg_counts_unformed_coordinates_at_its_best_point() {
+    let prep =
+        crate::prepare_run("examples/one_cpt_infusion.ferx", Some("data/one_cpt_infusion.csv"))
+            .expect("prepares");
+    let mut model = prep.parsed.model;
+    model.gradient_method = crate::types::GradientMethod::Fd;
+    let opts = FitOptions {
+        verbose: false,
+        run_covariance_step: false,
+        optimizer: Optimizer::Slsqp,
+        ..prep.parsed.fit_options.clone()
+    };
+    LEG_COUNT_AT_BEST.with(|c| c.borrow_mut().clear());
+    LEG_GRADIENT_POINTS.with(|p| *p.borrow_mut() = Some(Vec::new()));
+    with_verify_leg(true, || {
+        optimize_population(&model, &prep.population, &prep.init_params, &opts)
+    });
+    LEG_GRADIENT_POINTS.with(|p| *p.borrow_mut() = None);
+    let counts = LEG_COUNT_AT_BEST.with(|c| c.take());
+    eprintln!("MEASURE slsqp counts: {counts:?}");
+    let at_best: Vec<_> = counts.iter().filter_map(|&(n, at)| Some((n, at?))).collect();
+    assert!(at_best.iter().any(|&(_, at)| at > 1), "fixture: a leg moved: {counts:?}");
+    assert!(at_best.iter().all(|&(n, at)| n == at), "{counts:?}");
 }
 
 /// The slow re-run of a wide model's stop is announced once (#3721), above 64 free
@@ -14773,6 +14830,8 @@ fn a_spent_verification_budget_is_not_sent_to_the_plateau_check() {
     // The latched, budget-spent stop: final under the leg, judged without it.
     assert!(!stop_needs_plateau_check_after_legs(true, P::BudgetSpent, false, true, true));
     assert!(stop_needs_plateau_check_after_legs(false, P::BudgetSpent, false, true, true));
+    // Nor does a stop no leg scored.
+    assert!(!stop_needs_plateau_check_after_legs(true, P::StartRejected, false, true, true));
     // Every other end leaves #1530's rule as it was.
     for end in [P::NotNeeded, P::Settled, P::Skipped, P::LegCapReached { last_gain: 1.0 }] {
         assert!(stop_needs_plateau_check_after_legs(true, end, false, true, true));
